@@ -22,7 +22,7 @@ const REGEX_QWEN35_4: &str =
 pub enum PreTokenizer {
     /// Legacy SentencePiece (`' '` -> `'▁'`), used by Gemma 4.
     SentencePiece = 0,
-    /// Legacy GGUF Qwen GPT-2 pre-tokenizer (preserved verbatim for existing GGUF & `.aegon` files).
+    /// Qwen3.5/Qwen4 [`REGEX_QWEN35_4`]. Flag bits 0, so every existing GGUF and `.aegon` Qwen file uses it.
     LegacyQwenGpt2 = 0x10,
     /// Standard GPT-2 ByteLevel (`ByteLevel { use_regex: true }`, e.g. Granite 4.2).
     ByteLevelGpt2 = 1,
@@ -203,6 +203,91 @@ fn is_unicode_letter(c: char) -> bool {
             }
         })
         .is_err()
+}
+
+/// Unicode general category `M` (Mn, Mc, Me), Unicode 15.0.0. Qwen3.5/Qwen4 keep marks inside words.
+const MARK_RANGES: &[(u32, u32)] = &[
+    (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD), (0x05BF, 0x05BF), (0x05C1, 0x05C2),
+    (0x05C4, 0x05C5), (0x05C7, 0x05C7), (0x0610, 0x061A), (0x064B, 0x065F), (0x0670, 0x0670),
+    (0x06D6, 0x06DC), (0x06DF, 0x06E4), (0x06E7, 0x06E8), (0x06EA, 0x06ED), (0x0711, 0x0711),
+    (0x0730, 0x074A), (0x07A6, 0x07B0), (0x07EB, 0x07F3), (0x07FD, 0x07FD), (0x0816, 0x0819),
+    (0x081B, 0x0823), (0x0825, 0x0827), (0x0829, 0x082D), (0x0859, 0x085B), (0x0898, 0x089F),
+    (0x08CA, 0x08E1), (0x08E3, 0x0903), (0x093A, 0x093C), (0x093E, 0x094F), (0x0951, 0x0957),
+    (0x0962, 0x0963), (0x0981, 0x0983), (0x09BC, 0x09BC), (0x09BE, 0x09C4), (0x09C7, 0x09C8),
+    (0x09CB, 0x09CD), (0x09D7, 0x09D7), (0x09E2, 0x09E3), (0x09FE, 0x09FE), (0x0A01, 0x0A03),
+    (0x0A3C, 0x0A3C), (0x0A3E, 0x0A42), (0x0A47, 0x0A48), (0x0A4B, 0x0A4D), (0x0A51, 0x0A51),
+    (0x0A70, 0x0A71), (0x0A75, 0x0A75), (0x0A81, 0x0A83), (0x0ABC, 0x0ABC), (0x0ABE, 0x0AC5),
+    (0x0AC7, 0x0AC9), (0x0ACB, 0x0ACD), (0x0AE2, 0x0AE3), (0x0AFA, 0x0AFF), (0x0B01, 0x0B03),
+    (0x0B3C, 0x0B3C), (0x0B3E, 0x0B44), (0x0B47, 0x0B48), (0x0B4B, 0x0B4D), (0x0B55, 0x0B57),
+    (0x0B62, 0x0B63), (0x0B82, 0x0B82), (0x0BBE, 0x0BC2), (0x0BC6, 0x0BC8), (0x0BCA, 0x0BCD),
+    (0x0BD7, 0x0BD7), (0x0C00, 0x0C04), (0x0C3C, 0x0C3C), (0x0C3E, 0x0C44), (0x0C46, 0x0C48),
+    (0x0C4A, 0x0C4D), (0x0C55, 0x0C56), (0x0C62, 0x0C63), (0x0C81, 0x0C83), (0x0CBC, 0x0CBC),
+    (0x0CBE, 0x0CC4), (0x0CC6, 0x0CC8), (0x0CCA, 0x0CCD), (0x0CD5, 0x0CD6), (0x0CE2, 0x0CE3),
+    (0x0CF3, 0x0CF3), (0x0D00, 0x0D03), (0x0D3B, 0x0D3C), (0x0D3E, 0x0D44), (0x0D46, 0x0D48),
+    (0x0D4A, 0x0D4D), (0x0D57, 0x0D57), (0x0D62, 0x0D63), (0x0D81, 0x0D83), (0x0DCA, 0x0DCA),
+    (0x0DCF, 0x0DD4), (0x0DD6, 0x0DD6), (0x0DD8, 0x0DDF), (0x0DF2, 0x0DF3), (0x0E31, 0x0E31),
+    (0x0E34, 0x0E3A), (0x0E47, 0x0E4E), (0x0EB1, 0x0EB1), (0x0EB4, 0x0EBC), (0x0EC8, 0x0ECE),
+    (0x0F18, 0x0F19), (0x0F35, 0x0F35), (0x0F37, 0x0F37), (0x0F39, 0x0F39), (0x0F3E, 0x0F3F),
+    (0x0F71, 0x0F84), (0x0F86, 0x0F87), (0x0F8D, 0x0F97), (0x0F99, 0x0FBC), (0x0FC6, 0x0FC6),
+    (0x102B, 0x103E), (0x1056, 0x1059), (0x105E, 0x1060), (0x1062, 0x1064), (0x1067, 0x106D),
+    (0x1071, 0x1074), (0x1082, 0x108D), (0x108F, 0x108F), (0x109A, 0x109D), (0x135D, 0x135F),
+    (0x1712, 0x1715), (0x1732, 0x1734), (0x1752, 0x1753), (0x1772, 0x1773), (0x17B4, 0x17D3),
+    (0x17DD, 0x17DD), (0x180B, 0x180D), (0x180F, 0x180F), (0x1885, 0x1886), (0x18A9, 0x18A9),
+    (0x1920, 0x192B), (0x1930, 0x193B), (0x1A17, 0x1A1B), (0x1A55, 0x1A5E), (0x1A60, 0x1A7C),
+    (0x1A7F, 0x1A7F), (0x1AB0, 0x1ACE), (0x1B00, 0x1B04), (0x1B34, 0x1B44), (0x1B6B, 0x1B73),
+    (0x1B80, 0x1B82), (0x1BA1, 0x1BAD), (0x1BE6, 0x1BF3), (0x1C24, 0x1C37), (0x1CD0, 0x1CD2),
+    (0x1CD4, 0x1CE8), (0x1CED, 0x1CED), (0x1CF4, 0x1CF4), (0x1CF7, 0x1CF9), (0x1DC0, 0x1DFF),
+    (0x20D0, 0x20F0), (0x2CEF, 0x2CF1), (0x2D7F, 0x2D7F), (0x2DE0, 0x2DFF), (0x302A, 0x302F),
+    (0x3099, 0x309A), (0xA66F, 0xA672), (0xA674, 0xA67D), (0xA69E, 0xA69F), (0xA6F0, 0xA6F1),
+    (0xA802, 0xA802), (0xA806, 0xA806), (0xA80B, 0xA80B), (0xA823, 0xA827), (0xA82C, 0xA82C),
+    (0xA880, 0xA881), (0xA8B4, 0xA8C5), (0xA8E0, 0xA8F1), (0xA8FF, 0xA8FF), (0xA926, 0xA92D),
+    (0xA947, 0xA953), (0xA980, 0xA983), (0xA9B3, 0xA9C0), (0xA9E5, 0xA9E5), (0xAA29, 0xAA36),
+    (0xAA43, 0xAA43), (0xAA4C, 0xAA4D), (0xAA7B, 0xAA7D), (0xAAB0, 0xAAB0), (0xAAB2, 0xAAB4),
+    (0xAAB7, 0xAAB8), (0xAABE, 0xAABF), (0xAAC1, 0xAAC1), (0xAAEB, 0xAAEF), (0xAAF5, 0xAAF6),
+    (0xABE3, 0xABEA), (0xABEC, 0xABED), (0xFB1E, 0xFB1E), (0xFE00, 0xFE0F), (0xFE20, 0xFE2F),
+    (0x101FD, 0x101FD), (0x102E0, 0x102E0), (0x10376, 0x1037A), (0x10A01, 0x10A03), (0x10A05, 0x10A06),
+    (0x10A0C, 0x10A0F), (0x10A38, 0x10A3A), (0x10A3F, 0x10A3F), (0x10AE5, 0x10AE6), (0x10D24, 0x10D27),
+    (0x10EAB, 0x10EAC), (0x10EFD, 0x10EFF), (0x10F46, 0x10F50), (0x10F82, 0x10F85), (0x11000, 0x11002),
+    (0x11038, 0x11046), (0x11070, 0x11070), (0x11073, 0x11074), (0x1107F, 0x11082), (0x110B0, 0x110BA),
+    (0x110C2, 0x110C2), (0x11100, 0x11102), (0x11127, 0x11134), (0x11145, 0x11146), (0x11173, 0x11173),
+    (0x11180, 0x11182), (0x111B3, 0x111C0), (0x111C9, 0x111CC), (0x111CE, 0x111CF), (0x1122C, 0x11237),
+    (0x1123E, 0x1123E), (0x11241, 0x11241), (0x112DF, 0x112EA), (0x11300, 0x11303), (0x1133B, 0x1133C),
+    (0x1133E, 0x11344), (0x11347, 0x11348), (0x1134B, 0x1134D), (0x11357, 0x11357), (0x11362, 0x11363),
+    (0x11366, 0x1136C), (0x11370, 0x11374), (0x11435, 0x11446), (0x1145E, 0x1145E), (0x114B0, 0x114C3),
+    (0x115AF, 0x115B5), (0x115B8, 0x115C0), (0x115DC, 0x115DD), (0x11630, 0x11640), (0x116AB, 0x116B7),
+    (0x1171D, 0x1172B), (0x1182C, 0x1183A), (0x11930, 0x11935), (0x11937, 0x11938), (0x1193B, 0x1193E),
+    (0x11940, 0x11940), (0x11942, 0x11943), (0x119D1, 0x119D7), (0x119DA, 0x119E0), (0x119E4, 0x119E4),
+    (0x11A01, 0x11A0A), (0x11A33, 0x11A39), (0x11A3B, 0x11A3E), (0x11A47, 0x11A47), (0x11A51, 0x11A5B),
+    (0x11A8A, 0x11A99), (0x11C2F, 0x11C36), (0x11C38, 0x11C3F), (0x11C92, 0x11CA7), (0x11CA9, 0x11CB6),
+    (0x11D31, 0x11D36), (0x11D3A, 0x11D3A), (0x11D3C, 0x11D3D), (0x11D3F, 0x11D45), (0x11D47, 0x11D47),
+    (0x11D8A, 0x11D8E), (0x11D90, 0x11D91), (0x11D93, 0x11D97), (0x11EF3, 0x11EF6), (0x11F00, 0x11F01),
+    (0x11F03, 0x11F03), (0x11F34, 0x11F3A), (0x11F3E, 0x11F42), (0x13440, 0x13440), (0x13447, 0x13455),
+    (0x16AF0, 0x16AF4), (0x16B30, 0x16B36), (0x16F4F, 0x16F4F), (0x16F51, 0x16F87), (0x16F8F, 0x16F92),
+    (0x16FE4, 0x16FE4), (0x16FF0, 0x16FF1), (0x1BC9D, 0x1BC9E), (0x1CF00, 0x1CF2D), (0x1CF30, 0x1CF46),
+    (0x1D165, 0x1D169), (0x1D16D, 0x1D172), (0x1D17B, 0x1D182), (0x1D185, 0x1D18B), (0x1D1AA, 0x1D1AD),
+    (0x1D242, 0x1D244), (0x1DA00, 0x1DA36), (0x1DA3B, 0x1DA6C), (0x1DA75, 0x1DA75), (0x1DA84, 0x1DA84),
+    (0x1DA9B, 0x1DA9F), (0x1DAA1, 0x1DAAF), (0x1E000, 0x1E006), (0x1E008, 0x1E018), (0x1E01B, 0x1E021),
+    (0x1E023, 0x1E024), (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F), (0x1E130, 0x1E136), (0x1E2AE, 0x1E2AE),
+    (0x1E2EC, 0x1E2EF), (0x1E4EC, 0x1E4EF), (0x1E8D0, 0x1E8D6), (0x1E944, 0x1E94A), (0xE0100, 0xE01EF),
+];
+
+/// Exact regex `[\p{L}\p{M}]`, the word class of the Qwen3.5/Qwen4 pre-tokenizer.
+#[inline]
+fn is_unicode_letter_or_mark(c: char) -> bool {
+    let cp = c as u32;
+    is_unicode_letter(c)
+        || (cp >= 0x0300
+            && MARK_RANGES
+                .binary_search_by(|&(lo, hi)| {
+                    if cp < lo {
+                        std::cmp::Ordering::Greater
+                    } else if cp > hi {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .is_ok())
 }
 
 /// Exact Unicode General Category `Number` (`\p{N}`): `Nd | Nl | No`.
@@ -501,7 +586,22 @@ fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
 }
 
 /// Split `seg` using cl100k/Qwen regex (`max_digits = usize::MAX` for `\p{N}+`, `3` for `\p{N}{1,3}`).
-fn split_cl100k_regex<'a>(seg: &'a str, max_digits: usize, mut emit: impl FnMut(&'a str)) {
+fn split_cl100k_regex<'a>(seg: &'a str, max_digits: usize, emit: impl FnMut(&'a str)) {
+    split_cl100k_with(seg, max_digits, is_unicode_letter, emit);
+}
+
+/// [`REGEX_QWEN35_4`]: single `\p{N}`, and combining marks count as word characters.
+fn split_qwen35_regex<'a>(seg: &'a str, emit: impl FnMut(&'a str)) {
+    split_cl100k_with(seg, 1, is_unicode_letter_or_mark, emit);
+}
+
+/// Shared cl100k-style splitter; `is_word` is the letter class of the regex.
+fn split_cl100k_with<'a>(
+    seg: &'a str,
+    max_digits: usize,
+    is_word: impl Fn(char) -> bool,
+    mut emit: impl FnMut(&'a str),
+) {
     let bytes = seg.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -517,11 +617,11 @@ fn split_cl100k_regex<'a>(seg: &'a str, max_digits: usize, mut emit: impl FnMut(
         let after_first = i + ch.len_utf8();
 
         // 2. `[^\r\n\p{L}\p{N}]?\p{L}+`
-        if is_unicode_letter(ch) {
+        if is_word(ch) {
             let mut j = after_first;
             while j < len {
                 let c = seg[j..].chars().next().unwrap();
-                if is_unicode_letter(c) {
+                if is_word(c) {
                     j += c.len_utf8();
                 } else {
                     break;
@@ -533,11 +633,11 @@ fn split_cl100k_regex<'a>(seg: &'a str, max_digits: usize, mut emit: impl FnMut(
         }
         if ch != '\r' && ch != '\n' && !is_unicode_number(ch) && after_first < len {
             let next_c = seg[after_first..].chars().next().unwrap();
-            if is_unicode_letter(next_c) {
+            if is_word(next_c) {
                 let mut j = after_first + next_c.len_utf8();
                 while j < len {
                     let c = seg[j..].chars().next().unwrap();
-                    if is_unicode_letter(c) {
+                    if is_word(c) {
                         j += c.len_utf8();
                     } else {
                         break;
@@ -572,7 +672,7 @@ fn split_cl100k_regex<'a>(seg: &'a str, max_digits: usize, mut emit: impl FnMut(
             Some(after_first)
         } else if ch == ' ' && after_first < len {
             let nc = seg[after_first..].chars().next().unwrap();
-            if !is_unicode_ws(nc) && !is_unicode_letter(nc) && !is_unicode_number(nc) {
+            if !is_unicode_ws(nc) && !is_word(nc) && !is_unicode_number(nc) {
                 Some(after_first + nc.len_utf8())
             } else {
                 None
@@ -583,7 +683,7 @@ fn split_cl100k_regex<'a>(seg: &'a str, max_digits: usize, mut emit: impl FnMut(
         if let Some(mut j) = match_punct {
             while j < len {
                 let c = seg[j..].chars().next().unwrap();
-                if !is_unicode_ws(c) && !is_unicode_letter(c) && !is_unicode_number(c) {
+                if !is_unicode_ws(c) && !is_word(c) && !is_unicode_number(c) {
                     j += c.len_utf8();
                 } else {
                     break;
@@ -1210,7 +1310,12 @@ impl AegonTokenizer {
 
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         let mut out = Vec::new();
-        if add_bos && self.add_bos_default {
+        // MiniCPM5's chat template starts with `bos_token`, but its packs carry `add_bos_default=false`
+        // because raw text gets none. Callers render the template without it, so add it to chat prompts here.
+        // LFM3's template has one too; that is deliberately left alone (it costs LFM3 tool calls).
+        let template_bos = self.pre_tokenizer == PreTokenizer::ByteLevelCl100kNum3
+            && text.starts_with("<|im_start|>");
+        if add_bos && (self.add_bos_default || template_bos) {
             out.push(self.bos_id);
         }
         if text.is_empty() {
@@ -1444,73 +1549,7 @@ impl AegonTokenizer {
                 return;
             }
             PreTokenizer::LegacyQwenGpt2 => {
-                // Qwen/GPT-2 legacy pre-tokenization (unchanged for existing GGUF & .aegon files)
-                let bytes = seg.as_bytes();
-                let mut i = 0usize;
-                while i < bytes.len() {
-                    let start = i;
-                    let ch = seg[i..].chars().next().unwrap();
-                    if ch == '\n' || ch == '\r' {
-                        i += ch.len_utf8();
-                        while i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
-                            i += 1;
-                        }
-                    } else if ch == ' ' {
-                        i += 1;
-                        if i < bytes.len() {
-                            let next = seg[i..].chars().next().unwrap();
-                            if next.is_alphabetic() {
-                                while i < bytes.len() {
-                                    let c = seg[i..].chars().next().unwrap();
-                                    if c.is_alphabetic() {
-                                        i += c.len_utf8();
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            } else if next.is_ascii_digit() {
-                                i += 1;
-                            } else if !next.is_whitespace() {
-                                while i < bytes.len() {
-                                    let c = seg[i..].chars().next().unwrap();
-                                    if !c.is_whitespace() && !c.is_alphanumeric() {
-                                        i += c.len_utf8();
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    } else if ch.is_alphabetic() {
-                        while i < bytes.len() {
-                            let c = seg[i..].chars().next().unwrap();
-                            if c.is_alphabetic() {
-                                i += c.len_utf8();
-                            } else {
-                                break;
-                            }
-                        }
-                    } else if ch.is_ascii_digit() {
-                        i += 1;
-                    } else if ch.is_whitespace() {
-                        i += ch.len_utf8();
-                    } else {
-                        while i < bytes.len() {
-                            let c = seg[i..].chars().next().unwrap();
-                            if !c.is_whitespace() && !c.is_alphanumeric() {
-                                i += c.len_utf8();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    if i == start {
-                        // Numeric but not an ASCII digit or letter (e.g. '²', '½', '٣'): its own chunk,
-                        // like Qwen's single-character \p{N} split. Without this the loop never advances.
-                        i += ch.len_utf8();
-                    }
-                    self.encode_gpt2_chunk(&seg[start..i], out);
-                }
+                split_qwen35_regex(seg, |chunk| self.encode_gpt2_chunk(chunk, out));
                 return;
             }
             PreTokenizer::SentencePiece => {}
@@ -1771,8 +1810,7 @@ mod tests {
         assert_eq!(tok.eos_id, 301);
         assert!(!tok.add_bos_default);
 
-        // add_bos=true must NOT prepend BOS when add_bos_default=false
-        let ids = tok.encode("<|im_start|>hi hi 1234<|im_end|>", true);
+        let ids = tok.encode("<|im_start|>hi hi 1234<|im_end|>", false);
         assert_eq!(ids, vec![300, 256, 257, 242_u32.min(b' ' as u32), 258, b'3' as u32, b'4' as u32, 301]);
         assert_eq!(tok.decode(&ids), "<|im_start|>hi hi 1234<|im_end|>");
 
@@ -1780,7 +1818,59 @@ mod tests {
         let bin2 = tok.to_bytes();
         let tok2 = AegonTokenizer::from_bytes(&bin2).unwrap();
         assert_eq!(tok2.pre_tokenizer, PreTokenizer::ByteLevelCl100kNum3);
-        assert_eq!(tok2.encode("<|im_start|>hi hi 1234<|im_end|>", true), ids);
+        assert_eq!(tok2.encode("<|im_start|>hi hi 1234<|im_end|>", false), ids);
+
+        // MiniCPM5 chat prompts get the template's BOS (id 0) once; raw text and continuations get none.
+        let mut with_bos = vec![0];
+        with_bos.extend_from_slice(&ids);
+        assert_eq!(tok2.encode("<|im_start|>hi hi 1234<|im_end|>", true), with_bos);
+        assert_eq!(tok2.encode("hi hi", true), tok2.encode("hi hi", false));
+        // Other families keep relying on `add_bos_default` alone.
+        let mut lfm = AegonTokenizer::from_bytes(&bin2).unwrap();
+        lfm.pre_tokenizer = PreTokenizer::ByteLevelCl100kBase;
+        assert_ne!(lfm.encode("<|im_start|>hi", true).first(), Some(&0));
+    }
+
+    /// Expected pieces come from Qwen3.5-2B's HuggingFace `pre_tokenize_str`.
+    #[test]
+    fn qwen35_split_matches_official_regex() {
+        let split = |s: &str| {
+            let mut v = Vec::new();
+            split_qwen35_regex(s, |c| v.push(c.to_string()));
+            v
+        };
+        assert_eq!(
+            split("{\"name\": \"search_passages\", \"chapter_from\": 12}"),
+            ["{\"", "name", "\":", " \"", "search", "_passages", "\",", " \"", "chapter", "_from", "\":", " ", "1", "2", "}"]
+        );
+        assert_eq!(
+            split("self.kv_cache[i]\n\n  return x_y;\n"),
+            ["self", ".kv", "_cache", "[i", "]\n\n", " ", " return", " x", "_y", ";\n"]
+        );
+        assert_eq!(
+            split("\"she is kind\", it's DON'T"),
+            ["\"she", " is", " kind", "\",", " it", "'s", " DON", "'T"]
+        );
+        assert_eq!(
+            split("<function=find_words>\n<parameter=text>"),
+            ["<function", "=find", "_words", ">\n", "<parameter", "=text", ">"]
+        );
+        assert_eq!(
+            split("a  b\t\tc   "),
+            ["a", " ", " b", "\t", "\tc", "   "]
+        );
+        assert_eq!(
+            split("x² ½ 2026"),
+            ["x", "²", " ", "½", " ", "2", "0", "2", "6"]
+        );
+        assert_eq!(
+            split("हिन्दी में ข้อความ"),
+            ["हिन्दी", " में", " ข้อความ"]
+        );
+        assert_eq!(
+            split("e⃝x _́a"),
+            ["e⃝x", " _", "́a"]
+        );
     }
 
     #[test]
