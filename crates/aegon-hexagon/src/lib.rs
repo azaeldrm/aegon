@@ -653,6 +653,7 @@ const DENSE_LOGITS_HASH_PRIME: u64 = 0x100_0000_01b3;
 
 pub(crate) const AEGON_GEMV_FLAG_TOP2: u32 = 1;
 pub(crate) const AEGON_GEMV_FLAG_STRIPE: u32 = 2;
+pub(crate) const AEGON_GEMV_FLAG_HMX: u32 = 4;
 pub(crate) const DENSE_ARCH_GEMMA4: u32 = 0;
 pub(crate) const DENSE_ARCH_QWEN35: u32 = 1;
 pub(crate) const DENSE_STEP_FLAG_LM_HEAD_STRIPED: u32 = 1;
@@ -2114,6 +2115,48 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("PASS: hmx_f16 self-test"));
+    }
+
+    #[test]
+    fn hvx_host_hmx_sim_driver_and_gemma4_prefill() {
+        let dsp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dsp/aegon_dsp");
+        let src = dsp_dir.join("hmx_host_sim_verify.c");
+        let bin = std::env::temp_dir().join(format!(
+            "aegon_hmx_host_sim_verify_{}",
+            std::process::id()
+        ));
+        let status = Command::new("cc")
+            .args([
+                "-O0",
+                "-pthread",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unused-function",
+                "-Wno-psabi",
+                "-Werror",
+                "-I",
+            ])
+            .arg(&dsp_dir)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .arg("-lm")
+            .status()
+            .expect("compile hmx_host_sim_verify.c");
+        assert!(status.success(), "compiling hmx_host_sim_verify.c failed");
+
+        let out = Command::new(&bin)
+            .output()
+            .expect("run hmx_host_sim_verify");
+        let _ = std::fs::remove_file(&bin);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{stdout}");
+        assert!(
+            out.status.success(),
+            "hmx_host_sim_verify failed:\n{stdout}\n{stderr}"
+        );
+        assert!(stdout.contains("PASS: hmx_host_sim_verify"));
     }
 
     fn stripe_q4_matrix_rows(src: &[u8], sc_off: usize, rows: usize, cols: usize) -> Vec<u8> {

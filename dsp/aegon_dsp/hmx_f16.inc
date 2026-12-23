@@ -32,6 +32,7 @@
 
 #define HMX_TILE_BYTES          2048u
 #define HMX_MAX_BATCH           128u
+#define HMX_PREFILL_MIN_B       16u
 #define HMX_MAX_COLS            12288u
 #define HMX_MAX_NA              (HMX_MAX_BATCH / 32u)
 #define HMX_MAX_RING_SLOTS      8u
@@ -451,13 +452,6 @@ static __attribute__((noinline)) void hmx_expand_q4_32rows_kchunk(
 
     if (!striped) {
         for (uint32_t h = 0u; h < n_hvx; h++) {
-            if (h + 1u < n_hvx) {
-                // Prefetch next 128B nibble column across the 32 rows
-                const uint8_t *pf = qs_r0 + (size_t)(h + 1u) * 128u;
-                for (uint32_t o = 0u; o < 32u; o += 4u) {
-                    l2fetch_1d(pf + (size_t)o * q_stride, 128u);
-                }
-            }
             hmx_expand_q4_plain_8g(
                 dst_v + (size_t)h * (8u * 16u),
                 qs_r0 + (size_t)h * 128u,
@@ -699,6 +693,28 @@ static __attribute__((noinline)) void hmx_unpack_out_32rows(
 #define AEGON_HMX_COMPILED 0
 #endif
 
+// Test-only host simulator hook: enables the full HMX ring/K-chunk driver on PC using a scalar
+// C FP16 tile multiply model. Never enabled on Hexagon or production builds.
+#if AEGON_HMX_COMPILED || (defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__))
+#define AEGON_HMX_ACTIVE 1
+#else
+#define AEGON_HMX_ACTIVE 0
+#endif
+
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+// Fault-injection counter for host emulator tests:
+//   -1 = disabled; >= 0 = decrement on each HMX GEMM dispatch, abort mid-ring when reaching 0.
+static volatile int32_t g_hmx_sim_fail_after = -1;
+#endif
+
+static inline void hmx_spin_pause(void) {
+#ifdef __hexagon__
+    __asm__ volatile("pause(#16)");
+#elif defined(AEGON_HMX_HOST_SIM)
+    sched_yield();
+#endif
+}
+
 #if AEGON_HMX_COMPILED
 __attribute__((weak)) extern void *dlsym(void *h, const char *n);
 __attribute__((weak)) extern void *dlopen(const char *f, int m);
@@ -773,6 +789,9 @@ typedef struct {
     uint32_t        n_blocks;
     uint32_t        n_slots;
     uint32_t        accumulate;
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    uint32_t        sim_fail_block; // 0xffffffffu = no injected failure; else abort on this block
+#endif
 
     // VTCM pointers (all 2048B aligned)
     uint8_t        *bias_vtcm;
@@ -786,11 +805,16 @@ typedef struct {
     volatile uint32_t next_block __attribute__((aligned(64)));
     volatile uint32_t abort_flag __attribute__((aligned(64)));
     volatile uint32_t hmx_done   __attribute__((aligned(64)));
-    volatile uint32_t slot_state[HMX_MAX_RING_SLOTS] __attribute__((aligned(64)));
-    volatile uint32_t slot_block[HMX_MAX_RING_SLOTS] __attribute__((aligned(64)));
+    volatile uint32_t slot_state[HMX_MAX_RING_SLOTS]    __attribute__((aligned(64)));
+    volatile uint32_t slot_block[HMX_MAX_RING_SLOTS]    __attribute__((aligned(64)));
+    volatile uint32_t slot_expected[HMX_MAX_RING_SLOTS] __attribute__((aligned(64)));
 } hmx_gemm_job_t;
 
 static hmx_gemm_job_t g_hmx_job __attribute__((aligned(128)));
+
+static inline int hmx_is_ready(void) {
+    return __atomic_load_n(&g_hmx.ok, __ATOMIC_ACQUIRE) != 0u;
+}
 
 static inline uint64_t hmx_pack_init_out(void) {
     uint32_t hi = (g_hmx.step & 0xffu)
@@ -885,7 +909,25 @@ static void hmx_open(uint32_t enable) {
     if (__atomic_load_n(&g_hmx.ok, __ATOMIC_ACQUIRE) != 0u) {
         return;
     }
-#if !AEGON_HMX_COMPILED
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    if (!g_ctx.vtcm_base || g_ctx.vtcm_bytes < VTCM_HMX_END_BYTES) {
+        g_hmx.step = HMX_STEP_VTCM_SMALL;
+        g_hmx.last_rc = (int32_t)g_ctx.vtcm_bytes;
+        __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    g_hmx.ctx_id = 0x53494d31u; // "SIM1"
+    g_hmx.powered = 1u;
+    g_hmx.vtcm_base = (uint8_t *)g_ctx.vtcm_base + VTCM_HMX_OFF;
+    g_hmx.vtcm_bytes = g_ctx.vtcm_bytes - VTCM_HMX_OFF;
+    volatile uint32_t *bv = (volatile uint32_t *)g_hmx.vtcm_base;
+    for (uint32_t i = 0u; i < 32u; i++)  bv[i] = 0x3c00u;
+    for (uint32_t i = 32u; i < 512u; i++) bv[i] = 0u;
+    g_hmx.step = HMX_STEP_OK;
+    g_hmx.last_rc = 0;
+    __atomic_store_n(&g_hmx.ok, 1u, __ATOMIC_RELEASE);
+    return;
+#elif !AEGON_HMX_COMPILED
     g_hmx.step = HMX_STEP_NOT_COMPILED;
     g_hmx.last_rc = 0;
     __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
@@ -978,6 +1020,10 @@ static inline int hmx_ensure_locked(void) {
     }
     g_hmx.op_locked = 1u;
     return 1;
+#elif defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    if (__atomic_load_n(&g_hmx.ok, __ATOMIC_ACQUIRE) == 0u) return 0;
+    g_hmx.op_locked = 1u;
+    return 1;
 #else
     return 0;
 #endif
@@ -987,12 +1033,16 @@ static inline int hmx_ensure_locked(void) {
 // Execute one [32 x 32] FP16 HMX tile multiply-accumulate across `kt` depth tiles.
 // Splits kt > 32 into <=32-crouton packets so Rt[dC] (5 bits, max 31) never overflows.
 static __attribute__((always_inline)) inline void hmx_f16_mul_tiles(
-    uint32_t act_addr,
-    uint32_t wgt_addr,
+    const void *act_ptr,
+    const void *wgt_ptr,
     uint32_t kt,
-    uint32_t bias_addr,
-    uint32_t out_addr
+    const void *bias_ptr,
+    void *out_ptr
 ) {
+    uint32_t act_addr  = (uint32_t)(uintptr_t)act_ptr;
+    uint32_t wgt_addr  = (uint32_t)(uintptr_t)wgt_ptr;
+    uint32_t bias_addr = (uint32_t)(uintptr_t)bias_ptr;
+    uint32_t out_addr  = (uint32_t)(uintptr_t)out_ptr;
     __asm__ volatile("bias = mxmem2(%0)" :: "r"(bias_addr) : "memory");
     __asm__ volatile("mxclracc.hf" ::: "memory");
     uint32_t rem = kt;
@@ -1013,17 +1063,84 @@ static __attribute__((always_inline)) inline void hmx_f16_mul_tiles(
     __asm__ volatile("mxmem(%0,%1):after.hf = acc" :: "r"(out_addr), "r"(0u) : "memory");
 }
 
-// Wait until HMX has stored the tile at `out_addr`. HMX runs behind the issuing thread and `syncht`
+// Wait until HMX has stored the tile at `out_ptr`. HMX runs behind the issuing thread and `syncht`
 // does not wait for it (S24 Ultra: a pass timed with only `syncht` reads 0.05 us). A load from the
 // stored tile does. Other threads may read HMX output only after this.
-static inline void hmx_wait_tile(uint32_t out_addr) {
-    (void)*(volatile uint32_t *)(uintptr_t)(out_addr + HMX_TILE_BYTES - 4u);
+static inline void hmx_wait_tile(const void *out_ptr) {
+    (void)*(const volatile uint32_t *)((const uint8_t *)out_ptr + HMX_TILE_BYTES - 4u);
     thread_handoff_sync();
 }
 
 static inline void hmx_publish_output(hmx_gemm_job_t *j, uint32_t s) {
-    uint32_t out_a0 = (uint32_t)(uintptr_t)(j->ring_vtcm + (size_t)s * j->slot_stride_bytes + j->slot_wgt_bytes);
-    hmx_wait_tile(out_a0 + (j->na - 1u) * HMX_TILE_BYTES);
+    const uint8_t *out_p0 = j->ring_vtcm + (size_t)s * j->slot_stride_bytes + j->slot_wgt_bytes;
+    hmx_wait_tile(out_p0 + (size_t)(j->na - 1u) * HMX_TILE_BYTES);
+    __atomic_store_n(&j->slot_state[s], HMX_SLOT_OUT_READY, __ATOMIC_RELEASE);
+}
+#elif defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+// Test-only scalar C model of FP16 HMX [32 x 32] tile multiply across `kt` depth tiles.
+// Uses the exact PRM tile layouts produced by hmx_pack_act_pair_kchunk / hmx_expand_q4_32rows_kchunk
+// and consumed by hmx_unpack_out_32rows.
+static void hmx_f16_mul_tiles(
+    const void *act_ptr,
+    const void *wgt_ptr,
+    uint32_t kt,
+    const void *bias_ptr,
+    void *out_ptr
+) {
+    (void)bias_ptr;
+    const uint16_t *act_base = (const uint16_t *)act_ptr;
+    const uint16_t *wgt_base = (const uint16_t *)wgt_ptr;
+    uint16_t *out_h = (uint16_t *)out_ptr;
+    float acc[32][32];
+    for (uint32_t r = 0u; r < 32u; r++) {
+        for (uint32_t o = 0u; o < 32u; o++) acc[r][o] = 0.0f;
+    }
+    for (uint32_t g = 0u; g < kt; g++) {
+        const uint16_t *a_tile = act_base + (size_t)g * 1024u;
+        const uint16_t *w_tile = wgt_base + (size_t)g * 1024u;
+        float a_f[32][32];
+        float w_f[32][32];
+        for (uint32_t p = 0u; p < 16u; p++) {
+            const uint16_t *ap = a_tile + p * 64u;
+            uint32_t r0 = p * 2u;
+            uint32_t r1 = r0 + 1u;
+            for (uint32_t kk = 0u; kk < 32u; kk++) {
+                a_f[r0][kk] = emu_f16_to_f32(ap[2u * kk + 0u]);
+                a_f[r1][kk] = emu_f16_to_f32(ap[2u * kk + 1u]);
+            }
+        }
+        for (uint32_t kk = 0u; kk < 32u; kk++) {
+            const uint16_t *wk = w_tile + (kk >> 1) * 64u + (kk & 1u);
+            for (uint32_t o = 0u; o < 32u; o++) {
+                w_f[o][kk] = emu_f16_to_f32(wk[2u * o]);
+            }
+        }
+        for (uint32_t r = 0u; r < 32u; r++) {
+            for (uint32_t o = 0u; o < 32u; o++) {
+                float sum = acc[r][o];
+                for (uint32_t kk = 0u; kk < 32u; kk++) {
+                    sum += a_f[r][kk] * w_f[o][kk];
+                }
+                acc[r][o] = sum;
+            }
+        }
+    }
+    for (uint32_t p = 0u; p < 16u; p++) {
+        uint16_t *op = out_h + p * 64u;
+        uint32_t r0 = p * 2u;
+        uint32_t r1 = r0 + 1u;
+        for (uint32_t o = 0u; o < 32u; o++) {
+            op[2u * o + 0u] = f32_to_f16_bits(acc[r0][o]);
+            op[2u * o + 1u] = f32_to_f16_bits(acc[r1][o]);
+        }
+    }
+}
+
+static inline void hmx_wait_tile(const void *out_ptr) {
+    (void)out_ptr;
+}
+
+static inline void hmx_publish_output(hmx_gemm_job_t *j, uint32_t s) {
     __atomic_store_n(&j->slot_state[s], HMX_SLOT_OUT_READY, __ATOMIC_RELEASE);
 }
 #endif
@@ -1095,6 +1212,7 @@ static inline int hmx_try_convert_one_slot(hmx_gemm_job_t *j) {
                 b * 32u, j->rows, j->batch, j->na, j->accumulate
             );
             thread_handoff_sync();
+            __atomic_store_n(&j->slot_expected[s], b + j->n_slots, __ATOMIC_RELEASE);
             __atomic_store_n(&j->slot_state[s], HMX_SLOT_FREE, __ATOMIC_RELEASE);
             return 1;
         }
@@ -1109,17 +1227,91 @@ static inline void hmx_trip_timeout(hmx_gemm_job_t *j) {
     __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
 }
 
+// 2D L2 prefetch of an entire 32-row block (all 32 rows of nibbles + scales for [k0, k0 + k_len)).
+static inline void hmx_l2fetch_block(
+    const uint8_t *qs_all, const uint16_t *sc_all,
+    uint32_t r0, uint32_t cols, uint32_t k0, uint32_t k_len
+) {
+    const uint32_t q_stride = cols >> 1;
+    const uint32_t q_width  = k_len >> 1;
+    const uint32_t s_stride = (cols >> 5) * 2u;
+    const uint32_t s_width  = (k_len >> 5) * 2u;
+    l2fetch_2d(qs_all + (size_t)r0 * q_stride + (size_t)(k0 >> 1), q_width, q_stride, 32u);
+    l2fetch_2d((const uint8_t *)sc_all + (size_t)r0 * s_stride + (size_t)(k0 >> 5) * 2u, s_width, s_stride, 32u);
+}
+
+// Wait until ring slot `s = b % n_slots` is FREE and expects block `b`.
+// Returns 1 when acquired, 0 on abort/timeout.
+static inline int hmx_wait_slot_free(hmx_gemm_job_t *j, uint32_t b, uint32_t s) {
+    uint64_t t_start = read_utimer();
+    while (__atomic_load_n(&j->slot_state[s], __ATOMIC_ACQUIRE) != HMX_SLOT_FREE
+           || __atomic_load_n(&j->slot_expected[s], __ATOMIC_ACQUIRE) != b) {
+        if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return 0;
+        if (hmx_try_convert_one_slot(j)) continue;
+        if (read_utimer() - t_start > HMX_WAIT_TIMEOUT_TICKS) {
+            hmx_trip_timeout(j);
+            return 0;
+        }
+        hmx_spin_pause();
+    }
+    return 1;
+}
+
+// Thread-0 opportunistic single-block helper when the next HMX block `b` is not ready yet.
+// Only claims `nb` via CAS when `nb < b + n_slots` AND `slot[nb % n_slots]` is already (FREE, nb),
+// so Thread 0 never blocks waiting for a slot and cannot deadlock or stall HMX.
+static __attribute__((noinline)) int hmx_t0_try_help_one_block(
+    hmx_gemm_job_t *j, uint32_t cur_b, hmx_thr_scratch_t *scr
+) {
+    uint32_t nb = __atomic_load_n(&j->next_block, __ATOMIC_ACQUIRE);
+    if (nb >= j->n_blocks || nb >= cur_b + j->n_slots) return 0;
+    uint32_t hs = nb % j->n_slots;
+    if (__atomic_load_n(&j->slot_state[hs], __ATOMIC_ACQUIRE) != HMX_SLOT_FREE
+        || __atomic_load_n(&j->slot_expected[hs], __ATOMIC_ACQUIRE) != nb) {
+        return 0;
+    }
+    if (!__atomic_compare_exchange_n(&j->next_block, &nb, nb + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return 0;
+    }
+
+    uint8_t *dst_slot = j->ring_vtcm + (size_t)hs * j->slot_stride_bytes;
+    hmx_l2fetch_block(j->qs_all, j->sc_all, nb * 32u, j->cols, j->k0, j->k_len);
+    hmx_expand_q4_32rows_kchunk(
+        dst_slot, j->qs_all, j->sc_all, nb * 32u,
+        j->cols, j->k0, j->k_len, j->striped, scr
+    );
+    thread_handoff_sync();
+    __atomic_store_n(&j->slot_block[hs], nb, __ATOMIC_RELEASE);
+    __atomic_store_n(&j->slot_state[hs], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
+    return 1;
+}
+
 // Worker slice: pipelined Q4_G32 -> FP16 HMX GEMM for one K-chunk.
-// Thread 0 holds the HMX lock and consumes ready slots in order (b = 0..n_blocks-1).
-// Threads 1..n_threads-1 claim 32-row blocks atomically, expand weights into ring slots,
-// and convert finished FP16 output tiles to f32.
+// Thread 0 holds the HMX lock, consumes ready slots in order (b = 0..n_blocks-1),
+// and opportunistically expands a block when HMX would otherwise wait.
+// Threads 1..n_threads-1 prefetch the next 32-row block with l2fetch_2d one block ahead,
+// expand into ring slots, and convert finished FP16 output tiles to f32.
+//
+// Deadlock-freedom proof with two claimed blocks per worker (b_cur, b_next):
+//   1. Each worker claims b_cur before b_next via monotonic atomic next_block, so b_cur < b_next
+//      always holds. Therefore the globally smallest unexpanded block b_min is always some
+//      worker's b_cur (never anyone's b_next).
+//   2. Every block < b_min has already been expanded and published as WGT_READY, so Thread 0
+//      can consume all blocks < b_min without waiting on any worker, publishing their outputs
+//      as OUT_READY.
+//   3. Waiting workers (and Thread 0) convert any OUT_READY slot to FREE and advance
+//      slot_expected[s] to b_prev + n_slots. Thus slot[b_min % n_slots] is guaranteed to
+//      reach (FREE, b_min) in finite time.
+//   4. Thread 0 only helps on a block nb when nb < b + n_slots and slot[nb % n_slots] is
+//      already (FREE, nb), so Thread 0 never blocks on a slot.
+//   By induction on b_min = 0 .. n_blocks-1, every block completes with no cyclic waits.
 static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
     hmx_gemm_job_t *j = &g_hmx_job;
     hmx_thr_scratch_t *scr = &g_hmx_thr_scratch[tid];
     const uint32_t n_blocks = j->n_blocks;
     const uint32_t n_slots  = j->n_slots;
 
-#if !AEGON_HMX_COMPILED
+#if !AEGON_HMX_ACTIVE
     (void)scr;
     (void)n_blocks;
     (void)n_slots;
@@ -1130,13 +1322,26 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
     if (g_ctx.n_threads <= 1u) {
         uint8_t *wgt_ptr = j->ring_vtcm;
         uint8_t *out_ptr = wgt_ptr + j->slot_wgt_bytes;
-        uint32_t bias_a  = (uint32_t)(uintptr_t)j->bias_vtcm;
-        uint32_t act_a0  = (uint32_t)(uintptr_t)j->act_vtcm;
-        uint32_t wgt_a   = (uint32_t)(uintptr_t)wgt_ptr;
-        uint32_t out_a0  = (uint32_t)(uintptr_t)out_ptr;
-        uint32_t act_step = j->kt * HMX_TILE_BYTES;
+        const uint8_t *bias_p = j->bias_vtcm;
+        const uint8_t *act_p0 = j->act_vtcm;
+        size_t act_step = (size_t)j->kt * HMX_TILE_BYTES;
+
+        if (n_blocks > 0u) {
+            hmx_l2fetch_block(j->qs_all, j->sc_all, 0u, j->cols, j->k0, j->k_len);
+        }
 
         for (uint32_t b = 0u; b < n_blocks; b++) {
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+            if (b == j->sim_fail_block) {
+                g_hmx.step = HMX_STEP_RUNTIME_OFF;
+                __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&j->abort_flag, 1u, __ATOMIC_RELEASE);
+                return;
+            }
+#endif
+            if (b + 1u < n_blocks) {
+                hmx_l2fetch_block(j->qs_all, j->sc_all, (b + 1u) * 32u, j->cols, j->k0, j->k_len);
+            }
             hmx_expand_q4_32rows_kchunk(
                 wgt_ptr, j->qs_all, j->sc_all, b * 32u,
                 j->cols, j->k0, j->k_len, j->striped, scr
@@ -1144,11 +1349,11 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
             thread_handoff_sync();
             for (uint32_t ta = 0u; ta < j->na; ta++) {
                 hmx_f16_mul_tiles(
-                    act_a0 + ta * act_step, wgt_a, j->kt, bias_a,
-                    out_a0 + ta * HMX_TILE_BYTES
+                    act_p0 + (size_t)ta * act_step, wgt_ptr, j->kt, bias_p,
+                    out_ptr + (size_t)ta * HMX_TILE_BYTES
                 );
             }
-            hmx_wait_tile(out_a0 + (j->na - 1u) * HMX_TILE_BYTES);
+            hmx_wait_tile(out_ptr + (size_t)(j->na - 1u) * HMX_TILE_BYTES);
             hmx_unpack_out_32rows(
                 out_ptr, j->out, g_hmx_act.tok_scales,
                 b * 32u, j->rows, j->batch, j->na, j->accumulate
@@ -1159,39 +1364,56 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
 
     if (tid == 0u) {
         // HMX owner: consume blocks strictly in order b = 0..n_blocks-1
-        const uint32_t bias_a   = (uint32_t)(uintptr_t)j->bias_vtcm;
-        const uint32_t act_a0   = (uint32_t)(uintptr_t)j->act_vtcm;
-        const uint32_t act_step = j->kt * HMX_TILE_BYTES;
+        const uint8_t *bias_p   = j->bias_vtcm;
+        const uint8_t *act_p0   = j->act_vtcm;
+        const size_t   act_step = (size_t)j->kt * HMX_TILE_BYTES;
 
         // Publish block b-1 only after block b is queued, so waiting for b-1 does not idle HMX.
-        // If block b is not ready yet, publish first: a worker may need that slot to make progress.
+        // If block b is not ready yet, publish first, convert any finished output, or help expand one block.
         uint32_t pending = HMX_MAX_RING_SLOTS;
         for (uint32_t b = 0u; b < n_blocks; b++) {
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+            if (b == j->sim_fail_block) {
+                g_hmx.step = HMX_STEP_RUNTIME_OFF;
+                __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&j->abort_flag, 1u, __ATOMIC_RELEASE);
+                return;
+            }
+#endif
             uint32_t s = b % n_slots;
             uint64_t t_start = read_utimer();
             while (__atomic_load_n(&j->slot_state[s], __ATOMIC_ACQUIRE) != HMX_SLOT_WGT_READY
                    || __atomic_load_n(&j->slot_block[s], __ATOMIC_ACQUIRE) != b) {
-                if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
+                if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) {
+                    return;
+                }
                 if (pending < HMX_MAX_RING_SLOTS) {
                     hmx_publish_output(j, pending);
                     pending = HMX_MAX_RING_SLOTS;
+                    continue;
+                }
+                if (hmx_try_convert_one_slot(j)) {
+                    t_start = read_utimer();
+                    continue;
+                }
+                if (hmx_t0_try_help_one_block(j, b, scr)) {
+                    t_start = read_utimer();
                     continue;
                 }
                 if (read_utimer() - t_start > HMX_WAIT_TIMEOUT_TICKS) {
                     hmx_trip_timeout(j);
                     return;
                 }
-                __asm__ volatile("pause(#16)");
+                hmx_spin_pause();
             }
             thread_handoff_sync();
 
             uint8_t *slot_ptr = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
-            uint32_t wgt_a = (uint32_t)(uintptr_t)slot_ptr;
-            uint32_t out_a0 = (uint32_t)(uintptr_t)(slot_ptr + j->slot_wgt_bytes);
+            uint8_t *out_p0   = slot_ptr + j->slot_wgt_bytes;
             for (uint32_t ta = 0u; ta < j->na; ta++) {
                 hmx_f16_mul_tiles(
-                    act_a0 + ta * act_step, wgt_a, j->kt, bias_a,
-                    out_a0 + ta * HMX_TILE_BYTES
+                    act_p0 + (size_t)ta * act_step, slot_ptr, j->kt, bias_p,
+                    out_p0 + (size_t)ta * HMX_TILE_BYTES
                 );
             }
             if (pending < HMX_MAX_RING_SLOTS) hmx_publish_output(j, pending);
@@ -1205,49 +1427,35 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
         return;
     }
 
-    // HVX worker threads (tid >= 1): expand weights into ring slots & convert finished outputs
-    const size_t q_stride = (size_t)(j->cols >> 1);
-    const uint32_t n_workers = g_ctx.n_threads - 1u;
+    // HVX worker threads (tid >= 1): l2fetch_2d one block ahead + expand + output convert
+    uint32_t b_cur = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+    if (b_cur < n_blocks) {
+        hmx_l2fetch_block(j->qs_all, j->sc_all, b_cur * 32u, j->cols, j->k0, j->k_len);
+    }
 
-    for (;;) {
+    while (b_cur < n_blocks) {
         if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
-        // Free finished output slots first so the ring never backs up
+        // Free finished output slots while current l2fetch is in flight
         (void)hmx_try_convert_one_slot(j);
 
-        uint32_t b = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
-        if (b >= n_blocks) break;
-
-        uint32_t s = b % n_slots;
-        uint64_t t_start = read_utimer();
-        while (__atomic_load_n(&j->slot_state[s], __ATOMIC_ACQUIRE) != HMX_SLOT_FREE) {
-            if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
-            if (hmx_try_convert_one_slot(j)) continue;
-            if (read_utimer() - t_start > HMX_WAIT_TIMEOUT_TICKS) {
-                hmx_trip_timeout(j);
-                return;
-            }
-            __asm__ volatile("pause(#16)");
+        uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+        if (b_next < n_blocks) {
+            hmx_l2fetch_block(j->qs_all, j->sc_all, b_next * 32u, j->cols, j->k0, j->k_len);
         }
 
-        // Prefetch DDR nibbles for a future 32-row block ahead of us
-        uint32_t b_ahead = b + n_workers;
-        if (b_ahead < n_blocks) {
-            const uint8_t *pf = j->qs_all + (size_t)(b_ahead * 32u) * q_stride + (size_t)(j->k0 >> 1);
-            uint32_t pf_bytes = (j->k_len >> 1);
-            if (pf_bytes > 512u) pf_bytes = 512u;
-            for (uint32_t o = 0u; o < 32u; o += 4u) {
-                l2fetch_1d(pf + (size_t)o * q_stride, pf_bytes);
-            }
-        }
+        uint32_t s = b_cur % n_slots;
+        if (!hmx_wait_slot_free(j, b_cur, s)) return;
 
         uint8_t *slot_ptr = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
         hmx_expand_q4_32rows_kchunk(
-            slot_ptr, j->qs_all, j->sc_all, b * 32u,
+            slot_ptr, j->qs_all, j->sc_all, b_cur * 32u,
             j->cols, j->k0, j->k_len, j->striped, scr
         );
         thread_handoff_sync();
-        __atomic_store_n(&j->slot_block[s], b, __ATOMIC_RELEASE);
+        __atomic_store_n(&j->slot_block[s], b_cur, __ATOMIC_RELEASE);
         __atomic_store_n(&j->slot_state[s], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
+
+        b_cur = b_next;
     }
 
     // Drain all remaining outputs until HMX is done and every slot is FREE
@@ -1272,23 +1480,33 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
             hmx_trip_timeout(j);
             return;
         }
-        __asm__ volatile("pause(#16)");
+        hmx_spin_pause();
     }
 #endif
 }
 
-// Isolated benchmark worker slice: weight expansion ONLY across all threads.
+// Isolated benchmark worker slice: weight expansion with l2fetch_2d one block ahead.
 static __attribute__((noinline)) void run_hmx_bench_wexp_slice(uint32_t tid) {
     hmx_gemm_job_t *j = &g_hmx_job;
     hmx_thr_scratch_t *scr = &g_hmx_thr_scratch[tid];
     uint8_t *dst = j->ring_vtcm + (size_t)(tid % j->n_slots) * j->slot_stride_bytes;
-    for (;;) {
-        uint32_t b = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
-        if (b >= j->n_blocks) break;
+    const uint32_t n_blocks = j->n_blocks;
+
+    uint32_t b_cur = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+    if (b_cur < n_blocks) {
+        hmx_l2fetch_block(j->qs_all, j->sc_all, b_cur * 32u, j->cols, j->k0, j->k_len);
+    }
+
+    while (b_cur < n_blocks) {
+        uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+        if (b_next < n_blocks) {
+            hmx_l2fetch_block(j->qs_all, j->sc_all, b_next * 32u, j->cols, j->k0, j->k_len);
+        }
         hmx_expand_q4_32rows_kchunk(
-            dst, j->qs_all, j->sc_all, b * 32u,
+            dst, j->qs_all, j->sc_all, b_cur * 32u,
             j->cols, j->k0, j->k_len, j->striped, scr
         );
+        b_cur = b_next;
     }
 }
 
@@ -1343,6 +1561,9 @@ static inline void hmx_setup_kchunk_job(
     j->n_blocks          = rows >> 5;
     j->n_slots           = n_slots;
     j->accumulate        = accumulate;
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    j->sim_fail_block    = 0xffffffffu;
+#endif
     j->bias_vtcm         = g_hmx.vtcm_base;
     j->act_vtcm          = g_hmx.vtcm_base + HMX_TILE_BYTES;
     j->ring_vtcm         = j->act_vtcm + act_bytes;
@@ -1353,8 +1574,9 @@ static inline void hmx_setup_kchunk_job(
     j->abort_flag        = 0u;
     j->hmx_done          = 0u;
     for (uint32_t s = 0u; s < HMX_MAX_RING_SLOTS; s++) {
-        j->slot_state[s] = HMX_SLOT_FREE;
-        j->slot_block[s] = 0xffffffffu;
+        j->slot_state[s]    = HMX_SLOT_FREE;
+        j->slot_block[s]    = 0xffffffffu;
+        j->slot_expected[s] = s;
     }
 }
 
@@ -1383,7 +1605,7 @@ static void hmx_prepare_act_f32(const float *x_all, uint32_t batch, uint32_t col
     g_hmx_act.packed_valid = 1u;
 }
 
-// Driver: same arguments as dispatch_q4_gemm_b plus `striped`.
+// Driver: same arguments as dispatch_q4_gemm_b plus `striped` (l2fetch_2d only).
 // Uses activations registered by hmx_prepare_act_f32().
 // Returns 1 if completed on HMX, 0 if not handled (caller falls back to HVX).
 static int dispatch_q4_hmx_gemm_b(
@@ -1400,6 +1622,18 @@ static int dispatch_q4_hmx_gemm_b(
     hmx_plan_vtcm(cols, na, g_hmx.vtcm_bytes, &k_chunk, &n_slots);
     if (n_slots == 0u) return 0;
 
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    uint32_t fail_this_dispatch = 0u;
+    if (g_hmx_sim_fail_after >= 0) {
+        if (g_hmx_sim_fail_after == 0) {
+            fail_this_dispatch = 1u;
+            g_hmx_sim_fail_after = -1;
+        } else {
+            g_hmx_sim_fail_after--;
+        }
+    }
+#endif
+
     for (uint32_t k0 = 0u; k0 < cols; k0 += k_chunk) {
         uint32_t k_len = cols - k0;
         if (k_len > k_chunk) k_len = k_chunk;
@@ -1409,6 +1643,11 @@ static int dispatch_q4_hmx_gemm_b(
             rows, cols, batch, out, striped,
             k0, k_len, n_slots, (k0 > 0u) ? 1u : 0u
         );
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+        if (fail_this_dispatch && k0 == 0u) {
+            g_hmx_job.sim_fail_block = (g_hmx_job.n_blocks > 1u) ? 1u : 0u;
+        }
+#endif
 
         if (!(g_hmx_act.packed_valid && g_hmx_act.packed_k0 == k0 && g_hmx_act.packed_k_len == k_len)) {
             g_ctx.job_kind = JOB_KIND_HMX_PACK_ACT;
@@ -1460,7 +1699,7 @@ static void hmx_bench_breakdown(
     stats16[4] = read_utimer() - t0;
     stats16[3] = read_upcycle() - c0;
 
-    // 2. Isolated weight expansion ONLY timing (all rows x cols across all HVX threads)
+    // 2. Isolated weight expansion with l2fetch_2d one block ahead
     c0 = read_upcycle(); t0 = read_utimer();
     for (uint32_t k0 = 0u; k0 < cols; k0 += k_chunk) {
         uint32_t k_len = (cols - k0 > k_chunk) ? k_chunk : (cols - k0);
@@ -1472,25 +1711,28 @@ static void hmx_bench_breakdown(
     stats16[5] = read_upcycle() - c0;
 
     // 3. Isolated HMX ONLY timing (weights already expanded in VTCM slot 0, repeated rows/32 times per K-chunk)
-#if AEGON_HMX_COMPILED
+#if AEGON_HMX_ACTIVE
     {
         uint32_t n_blocks = rows >> 5;
-        uint32_t bias_a = (uint32_t)(uintptr_t)g_hmx.vtcm_base;
+        const uint8_t *bias_p = g_hmx.vtcm_base;
         c0 = read_upcycle(); t0 = read_utimer();
         for (uint32_t k0 = 0u; k0 < cols; k0 += k_chunk) {
             uint32_t k_len = (cols - k0 > k_chunk) ? k_chunk : (cols - k0);
             uint32_t kt = k_len >> 5;
-            uint32_t act_a0 = (uint32_t)(uintptr_t)(g_hmx.vtcm_base + HMX_TILE_BYTES);
-            uint32_t act_step = kt * HMX_TILE_BYTES;
-            uint32_t wgt_a = act_a0 + na * act_step;
-            uint32_t out_a0 = wgt_a + kt * HMX_TILE_BYTES;
+            const uint8_t *act_p0 = g_hmx.vtcm_base + HMX_TILE_BYTES;
+            size_t act_step = (size_t)kt * HMX_TILE_BYTES;
+            const uint8_t *wgt_p = act_p0 + (size_t)na * act_step;
+            uint8_t *out_p0 = (uint8_t *)wgt_p + (size_t)kt * HMX_TILE_BYTES;
             thread_handoff_sync();
             for (uint32_t b = 0u; b < n_blocks; b++) {
                 for (uint32_t ta = 0u; ta < na; ta++) {
-                    hmx_f16_mul_tiles(act_a0 + ta * act_step, wgt_a, kt, bias_a, out_a0 + ta * HMX_TILE_BYTES);
+                    hmx_f16_mul_tiles(
+                        act_p0 + (size_t)ta * act_step, wgt_p, kt, bias_p,
+                        out_p0 + (size_t)ta * HMX_TILE_BYTES
+                    );
                 }
             }
-            hmx_wait_tile(out_a0 + (na - 1u) * HMX_TILE_BYTES);
+            hmx_wait_tile(out_p0 + (size_t)(na - 1u) * HMX_TILE_BYTES);
         }
         stats16[8] = read_utimer() - t0;
         stats16[7] = read_upcycle() - c0;

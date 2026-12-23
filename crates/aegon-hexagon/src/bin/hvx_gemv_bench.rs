@@ -14,7 +14,7 @@ use aegon_core::quant::{
 use aegon_cpu::kernels::{q2_g32_gemv_pool, q2_g64_gemv_pool, q3_g32_gemv_pool, q4_g32_gemv_pool};
 use aegon_cpu::pool::CpuPool;
 use aegon_hexagon::fastrpc::{
-    format_hmx_init_status, read_hexagon_hmx_env, FastRpc, RemoteArg, RemoteBuf,
+    format_hmx_init_status, read_hexagon_hmx_env, read_hvx_udma_env, FastRpc, RemoteArg, RemoteBuf,
 };
 
 const UTIMER_HZ: f64 = 19_200_000.0;
@@ -4093,7 +4093,6 @@ fn run_hmx_bench_suite(
     handle: u64,
     shape_filter: Option<&str>,
     striped: bool,
-    use_l2fetch: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     const AEGON_GEMV_FLAG_STRIPE: u32 = 2;
     const AEGON_GEMV_FLAG_HMX_BENCH: u32 = 8;
@@ -4111,7 +4110,6 @@ fn run_hmx_bench_suite(
     const SAMPLES: usize = 5;
 
     let layout_tag = if striped { "striped" } else { "plain" };
-    let udma_req = if use_l2fetch { 3u32 } else { 1u32 };
     let base_flag = if striped { AEGON_GEMV_FLAG_STRIPE } else { 0u32 };
     let dummy_rpc = rpc.alloc_rpcmem(128)?;
     let mut keep_mapped: Vec<*mut u8> = Vec::new();
@@ -4195,7 +4193,7 @@ fn run_hmx_bench_suite(
                 sc_off as u32,
                 batch as u32,
                 va,
-                udma_req,
+                0u32,
                 0u32,
                 base_flag,
             ];
@@ -4229,7 +4227,7 @@ fn run_hmx_bench_suite(
                 sc_off as u32,
                 batch as u32,
                 va,
-                udma_req,
+                0u32,
                 0u32,
                 base_flag | AEGON_GEMV_FLAG_HMX_BENCH,
             ];
@@ -4297,7 +4295,6 @@ fn run_hmx_bench_suite(
             let hmx_gops = if hmx_s > 0.0 { ops / hmx_s / 1e9 } else { 0.0 };
             let hmx_only_gops = if hmx_only_s > 0.0 { ops / hmx_only_s / 1e9 } else { 0.0 };
             let spdup = if hmx_s > 0.0 { hvx_s / hmx_s } else { 0.0 };
-            // Effective weights/cycle/thread across 4 HVX threads (total weights = rows * cols)
             let w_per_cyc_thr = if wexp_cyc > 0.0 {
                 (rows as f64 * cols as f64) / (wexp_cyc * 4.0)
             } else {
@@ -4361,9 +4358,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let handle = rpc.open(uri)?;
     println!("Opened {uri} handle=0x{handle:016x}");
 
-    // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote (+ optional HMX via AEGON_HEXAGON_HMX)
+    // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote (+ UDMA + HMX via env)
+    let udma_flag = read_hvx_udma_env();
     let hmx_flag = read_hexagon_hmx_env();
-    let init_params = [4u32, 8u32 * 1024 * 1024, 0u32, hmx_flag];
+    let init_params = [4u32, 8u32 * 1024 * 1024, udma_flag, hmx_flag];
     let mut init_out = [0u64; 6];
     let mut init_args = [
         RemoteArg {
@@ -4380,12 +4378,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     ];
     rpc.invoke(handle, 2, 1, 1, &mut init_args)?;
+    let udma_hi = (init_out[4] >> 32) as u32;
+    let udma_on = (udma_hi & 0x3) == 0x3;
     println!(
-        "DSP init: status={} vtcm={:.2} MB threads={} power_vote_mask=0x{:x} | {}",
+        "DSP init: status={} vtcm={:.2} MB threads={} power_vote_mask=0x{:x} | UDMA={} (mode {}) | {}",
         init_out[0],
         init_out[1] as f64 / (1024.0 * 1024.0),
         init_out[2],
         init_out[3],
+        if udma_on { "on" } else { "off" },
+        (udma_hi >> 5) & 0x7,
         format_hmx_init_status(hmx_flag, init_out[5])
     );
 
@@ -4510,7 +4512,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .is_some();
     if bench_hmx {
         let striped = args_cli.iter().any(|a| a == "--striped");
-        let res = run_hmx_bench_suite(&rpc, handle, shape_filter, striped, bench_l2fetch);
+        let res = run_hmx_bench_suite(&rpc, handle, shape_filter, striped);
         rpc.close(handle);
         return res;
     }

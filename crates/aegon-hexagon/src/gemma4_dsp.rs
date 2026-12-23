@@ -21,7 +21,7 @@ use aegon_core::quant::{
     f16_to_f32, q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
 };
 use aegon_core::tokenizer::AegonTokenizer;
-use aegon_core::vision::{PrefillRow, PrefillSpan, flatten_spans, spans_len};
+use aegon_core::vision::{PrefillInput, PrefillRow, PrefillSpan, flatten_spans, spans_len};
 use aegon_core::weights::WeightSource;
 use aegon_cpu::kernels::gemv_view_pool;
 use crate::{grow_zeroed, rmsnorm_exact as rmsnorm};
@@ -135,6 +135,7 @@ pub struct Gemma4HexagonModel {
     pub vtcm_bytes: u64,
     pub dsp_threads: u32,
     pub power_vote_mask: u32,
+    pub hmx_on: bool,
     slabs: Vec<RpcSlab>,
     lm_head_ptr: *mut u8,
     lm_head_size: usize,
@@ -2004,6 +2005,7 @@ impl Gemma4HexagonModel {
             }
         };
         let stripe_on = hvx_stripe_enabled(init_out[1]);
+        let hmx_on = ((init_out[5] >> 40) & 1) != 0;
         let mut stripe_rearrange_dur = std::time::Duration::ZERO;
         let mut stripe_mat_count = 0usize;
 
@@ -2582,6 +2584,7 @@ impl Gemma4HexagonModel {
             vtcm_bytes: init_out[1],
             dsp_threads: init_out[2] as u32,
             power_vote_mask: init_out[3] as u32,
+            hmx_on,
             slabs,
             lm_head_ptr,
             lm_head_size,
@@ -2626,7 +2629,7 @@ impl Gemma4HexagonModel {
         self.lm_head_striped
     }
 
-    fn invoke_dsp_mat(
+    fn invoke_dsp_mat_ex(
         &self,
         dsp_va: u64,
         is_q3: bool,
@@ -2638,32 +2641,43 @@ impl Gemma4HexagonModel {
         batch: usize,
         x: &[f32],
         y: &mut [f32],
-    ) -> Result<u64, String> {
+        allow_hmx: bool,
+    ) -> Result<(u64, u64, u64), String> {
         let mut dummy_mat = 0u32;
         let mut stats = [0u64; 4];
         let stripe_flag = if striped { crate::AEGON_GEMV_FLAG_STRIPE } else { 0u32 };
         if is_q3 {
-            let params = [
-                rows as u32,
-                cols as u32,
-                hi_off,
-                sc_off,
-                batch as u32,
-                1u32,
-                dsp_va as u32,
-                u32::MAX,
-                0u32,
-                stripe_flag,
-            ];
-            let mut args = [
-                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
-                RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: batch * cols * 4 } },
-                RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
-                RemoteArg { buf: RemoteBuf { pv: y.as_mut_ptr().cast(), n_len: batch * rows * 4 } },
-                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
-            ];
-            self.rpc.invoke(self.dsp_handle, 19, 3, 2, &mut args)?;
-            Ok(stats[1])
+            // Method 19 supports up to 32 tokens per call; chunk larger prefill batches cleanly.
+            let mut total_ticks = 0u64;
+            let mut t0 = 0usize;
+            while t0 < batch {
+                let tb = (batch - t0).min(32);
+                let params = [
+                    rows as u32,
+                    cols as u32,
+                    hi_off,
+                    sc_off,
+                    tb as u32,
+                    1u32,
+                    dsp_va as u32,
+                    u32::MAX,
+                    0u32,
+                    stripe_flag,
+                ];
+                let x_sub = &x[t0 * cols..(t0 + tb) * cols];
+                let y_sub = &mut y[t0 * rows..(t0 + tb) * rows];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: x_sub.as_ptr() as *mut c_void, n_len: tb * cols * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
+                    RemoteArg { buf: RemoteBuf { pv: y_sub.as_mut_ptr().cast(), n_len: tb * rows * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+                ];
+                self.rpc.invoke(self.dsp_handle, 19, 3, 2, &mut args)?;
+                total_ticks += stats[1];
+                t0 += tb;
+            }
+            Ok((total_ticks, 0, 0))
         } else if batch == 1 {
             let params = [
                 rows as u32,
@@ -2683,8 +2697,10 @@ impl Gemma4HexagonModel {
                 RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
             ];
             self.rpc.invoke(self.dsp_handle, 3, 3, 2, &mut args)?;
-            Ok(stats[1])
+            Ok((stats[1], 0, 0))
         } else {
+            let try_hmx = allow_hmx && self.hmx_on && batch >= 16;
+            let flags = stripe_flag | if try_hmx { crate::AEGON_GEMV_FLAG_HMX } else { 0u32 };
             let params = [
                 rows as u32,
                 cols as u32,
@@ -2693,7 +2709,7 @@ impl Gemma4HexagonModel {
                 dsp_va as u32,
                 0u32,
                 0u32,
-                stripe_flag,
+                flags,
             ];
             let mut args = [
                 RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
@@ -2703,8 +2719,32 @@ impl Gemma4HexagonModel {
                 RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
             ];
             self.rpc.invoke(self.dsp_handle, 10, 3, 2, &mut args)?;
-            Ok(stats[1])
+            let (hmx_ran, hmx_fb) = if try_hmx {
+                if (stats[3] & 1) != 0 { (1, 0) } else { (0, 1) }
+            } else {
+                (0, 0)
+            };
+            Ok((stats[1], hmx_ran, hmx_fb))
         }
+    }
+
+    fn invoke_dsp_mat(
+        &self,
+        dsp_va: u64,
+        is_q3: bool,
+        striped: bool,
+        hi_off: u32,
+        sc_off: u32,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+        x: &[f32],
+        y: &mut [f32],
+    ) -> Result<u64, String> {
+        let (ticks, _, _) = self.invoke_dsp_mat_ex(
+            dsp_va, is_q3, striped, hi_off, sc_off, rows, cols, batch, x, y, false,
+        )?;
+        Ok(ticks)
     }
 
     fn invoke_dsp_mat_top2(
@@ -2910,6 +2950,8 @@ struct Gemma4PrefillProf {
     last: std::time::Duration,
     dsp_ticks: u64,
     sub_ticks: [u64; 7],
+    hmx_matmuls: u64,
+    hmx_fallbacks: u64,
 }
 
 impl Gemma4PrefillProf {
@@ -2918,7 +2960,7 @@ impl Gemma4PrefillProf {
         let dsp = crate::ticks_to_ms(self.dsp_ticks);
         let [qkv, attn, o, gu, geglu, down, ple] = self.sub_ticks.map(crate::ticks_to_ms);
         eprintln!(
-            "[prefill n={tokens} chunks={}] embed={:.1} ple_proj={:.1} rope={:.1} slabs={:.1} (dsp={dsp:.1} rpc={:.1}) last_token={:.1} ms | dsp: qkv={qkv:.1} attn={attn:.1} o={o:.1} gate_up={gu:.1} geglu={geglu:.1} down={down:.1} ple={ple:.1}",
+            "[prefill n={tokens} chunks={}] embed={:.1} ple_proj={:.1} rope={:.1} slabs={:.1} (dsp={dsp:.1} rpc={:.1}) last_token={:.1} ms | dsp: qkv={qkv:.1} attn={attn:.1} o={o:.1} gate_up={gu:.1} geglu={geglu:.1} down={down:.1} ple={ple:.1} | hmx: ran={} fallback={}",
             self.chunks,
             ms(self.embed),
             ms(self.ple),
@@ -2926,6 +2968,8 @@ impl Gemma4PrefillProf {
             ms(self.slabs),
             ms(self.slabs) - dsp,
             ms(self.last),
+            self.hmx_matmuls,
+            self.hmx_fallbacks,
         );
     }
 }
@@ -3799,26 +3843,126 @@ impl Gemma4HexagonSession {
         let ple_dim = cfg.hidden_size_per_layer_input;
         let ple_total = cfg.num_hidden_layers * ple_dim;
         let first_shared = cfg.first_kv_shared_layer();
+        let default_prefill_b = if model.hmx_on { 128usize } else { 32usize };
         let prefill_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(32usize)
-            .clamp(1, 32);
+            .unwrap_or(default_prefill_b)
+            .clamp(1, 128);
 
         let mut h_in_b = vec![0.0f32; prefill_b * hs];
         let mut h_out_b = vec![0.0f32; prefill_b * hs];
         let mut ple_tok_b = vec![0.0f32; if ple_dim > 0 { prefill_b * ple_total } else { 0 }];
         let mut ple_all_b = vec![0.0f32; if ple_dim > 0 { prefill_b * ple_total } else { 0 }];
         let mut aux_b = vec![0.0f32; prefill_b * (768 + MAX_SLAB_LAYERS * ple_dim)];
-        let mut tmp_norm = vec![0.0f32; ple_dim];
         let mut dummy_in = 0u32;
         let mut dummy_out = 0u32;
-        let mut stats = [0u64; 11];
+        let mut stats = [0u64; 13];
 
         let embed_scale = (hs as f32).sqrt();
         let tok_scale = (ple_dim as f32).sqrt();
         let mp_scale = (hs as f32).powf(-0.5);
         let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+
+        struct EmbedPleJob<'a> {
+            weights: &'a WeightSource,
+            rows: &'a [PrefillInput<'a>],
+            h_in_ptr: *mut f32,
+            ple_tok_ptr: *mut f32,
+            hs: usize,
+            ple_dim: usize,
+            ple_total: usize,
+            embed_scale: f32,
+            tok_scale: f32,
+            err: std::sync::Mutex<Option<String>>,
+        }
+        fn embed_ple_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
+            let ctx = unsafe { &*(ctx_ptr as *const EmbedPleJob<'_>) };
+            let b = ctx.rows.len();
+            let chunk = b.div_ceil(n_thr);
+            let t0 = tid * chunk;
+            let t1 = (t0 + chunk).min(b);
+            for t in t0..t1 {
+                let ht = unsafe {
+                    std::slice::from_raw_parts_mut(ctx.h_in_ptr.add(t * ctx.hs), ctx.hs)
+                };
+                let ple_tid = match ctx.rows[t].row {
+                    PrefillRow::Token(tok) => {
+                        if let Err(e) = ctx.weights.lookup_row_f32("embed", tok as usize, ht) {
+                            let mut g = ctx.err.lock().unwrap();
+                            if g.is_none() { *g = Some(e); }
+                            return;
+                        }
+                        for v in ht.iter_mut() {
+                            *v *= ctx.embed_scale;
+                        }
+                        tok as usize
+                    }
+                    PrefillRow::Embed(embed) => {
+                        ht.copy_from_slice(embed);
+                        0
+                    }
+                };
+                if ctx.ple_dim > 0 {
+                    let pt = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            ctx.ple_tok_ptr.add(t * ctx.ple_total),
+                            ctx.ple_total,
+                        )
+                    };
+                    if let Err(e) = ctx.weights.lookup_row_f32("ple", ple_tid, pt) {
+                        let mut g = ctx.err.lock().unwrap();
+                        if g.is_none() { *g = Some(e); }
+                        return;
+                    }
+                    for v in pt.iter_mut() {
+                        *v *= ctx.tok_scale;
+                    }
+                }
+            }
+        }
+
+        struct PleCombineJob<'a> {
+            ple_all_ptr: *mut f32,
+            ple_tok_ptr: *const f32,
+            ple_proj_norm: &'a [f32],
+            b: usize,
+            num_layers: usize,
+            ple_dim: usize,
+            ple_total: usize,
+            mp_scale: f32,
+            eps: f32,
+            inv_sqrt2: f32,
+        }
+        fn ple_combine_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
+            let ctx = unsafe { &*(ctx_ptr as *const PleCombineJob<'_>) };
+            let chunk = ctx.b.div_ceil(n_thr);
+            let t0 = tid * chunk;
+            let t1 = (t0 + chunk).min(ctx.b);
+            if t0 >= t1 {
+                return;
+            }
+            let mut tmp_norm = vec![0.0f32; ctx.ple_dim];
+            for t in t0..t1 {
+                let base = t * ctx.ple_total;
+                for l in 0..ctx.num_layers {
+                    let off = base + l * ctx.ple_dim;
+                    let sl = unsafe {
+                        std::slice::from_raw_parts_mut(ctx.ple_all_ptr.add(off), ctx.ple_dim)
+                    };
+                    for v in sl.iter_mut() {
+                        *v *= ctx.mp_scale;
+                    }
+                    rmsnorm(sl, ctx.ple_proj_norm, ctx.eps, &mut tmp_norm);
+                    let tok_s = unsafe {
+                        std::slice::from_raw_parts(ctx.ple_tok_ptr.add(off), ctx.ple_dim)
+                    };
+                    for i in 0..ctx.ple_dim {
+                        sl[i] = (tmp_norm[i] + tok_s[i]) * ctx.inv_sqrt2;
+                    }
+                }
+            }
+        }
 
         let mut prof = crate::dense_profile_enabled().then(Gemma4PrefillProf::default);
         let mut offset = 0usize;
@@ -3831,28 +3975,23 @@ impl Gemma4HexagonSession {
             }
             let is_final = offset + b == rows.len();
 
-            // 1. Lookup embeddings (+ PLE token rows, using id 0 for images) for all `b` rows
-            for t in 0..b {
-                let ht = &mut h_in_b[t * hs..(t + 1) * hs];
-                let ple_tid = match rows[offset + t].row {
-                    PrefillRow::Token(tok) => {
-                        model.weights.lookup_row_f32("embed", tok as usize, ht)?;
-                        for v in ht.iter_mut() {
-                            *v *= embed_scale;
-                        }
-                        tok as usize
-                    }
-                    PrefillRow::Embed(embed) => {
-                        ht.copy_from_slice(embed);
-                        0
-                    }
+            // 1. Parallel lookup of embeddings (+ PLE token rows, using id 0 for images) on cpu_pool
+            {
+                let job = EmbedPleJob {
+                    weights: &model.weights,
+                    rows: &rows[offset..offset + b],
+                    h_in_ptr: h_in_b.as_mut_ptr(),
+                    ple_tok_ptr: ple_tok_b.as_mut_ptr(),
+                    hs,
+                    ple_dim,
+                    ple_total,
+                    embed_scale,
+                    tok_scale,
+                    err: std::sync::Mutex::new(None),
                 };
-                if ple_dim > 0 {
-                    let pt = &mut ple_tok_b[t * ple_total..(t + 1) * ple_total];
-                    model.weights.lookup_row_f32("ple", ple_tid, pt)?;
-                    for v in pt.iter_mut() {
-                        *v *= tok_scale;
-                    }
+                self.cpu_pool.dispatch(&job, embed_ple_worker);
+                if let Some(e) = job.err.into_inner().unwrap() {
+                    return Err(e);
                 }
             }
 
@@ -3861,7 +4000,7 @@ impl Gemma4HexagonSession {
             // 2. Batched `ple_model_proj` across all `b` tokens (1 DSP Method 10 call when mapped!)
             if ple_dim > 0 {
                 if model.ple_mp_dsp_va != 0 {
-                    model.invoke_dsp_mat(
+                    let (_, hmx_ran, hmx_fb) = model.invoke_dsp_mat_ex(
                         model.ple_mp_dsp_va,
                         model.ple_mp_is_q3,
                         model.ple_mp_striped,
@@ -3872,7 +4011,12 @@ impl Gemma4HexagonSession {
                         b,
                         &h_in_b,
                         &mut ple_all_b,
+                        model.hmx_on,
                     )?;
+                    if let Some(p) = prof.as_mut() {
+                        p.hmx_matmuls += hmx_ran;
+                        p.hmx_fallbacks += hmx_fb;
+                    }
                 } else {
                     let ple_mp_view = model.weights.matrix("ple_model_proj")?;
                     for t in 0..b {
@@ -3889,20 +4033,19 @@ impl Gemma4HexagonSession {
                         );
                     }
                 }
-                for t in 0..b {
-                    let base = t * ple_total;
-                    for l in 0..cfg.num_hidden_layers {
-                        let sl = &mut ple_all_b[base + l * ple_dim..base + (l + 1) * ple_dim];
-                        for v in sl.iter_mut() {
-                            *v *= mp_scale;
-                        }
-                        rmsnorm(sl, &model.ple_proj_norm, cfg.rms_norm_eps, &mut tmp_norm);
-                        let tok_s = &ple_tok_b[base + l * ple_dim..base + (l + 1) * ple_dim];
-                        for i in 0..ple_dim {
-                            sl[i] = (tmp_norm[i] + tok_s[i]) * inv_sqrt2;
-                        }
-                    }
-                }
+                let combine_job = PleCombineJob {
+                    ple_all_ptr: ple_all_b.as_mut_ptr(),
+                    ple_tok_ptr: ple_tok_b.as_ptr(),
+                    ple_proj_norm: &model.ple_proj_norm,
+                    b,
+                    num_layers: cfg.num_hidden_layers,
+                    ple_dim,
+                    ple_total,
+                    mp_scale,
+                    eps: cfg.rms_norm_eps,
+                    inv_sqrt2,
+                };
+                self.cpu_pool.dispatch(&combine_job, ple_combine_worker);
             }
 
             let t_rope = std::time::Instant::now();
@@ -3978,9 +4121,11 @@ impl Gemma4HexagonSession {
                 model.rpc.invoke(model.dsp_handle, 13, 4, 3, &mut args)?;
                 if let Some(p) = prof.as_mut() {
                     p.dsp_ticks += stats[1];
-                    for (sum, v) in p.sub_ticks.iter_mut().zip(&stats[4..]) {
+                    for (sum, v) in p.sub_ticks.iter_mut().zip(&stats[4..11]) {
                         *sum += v;
                     }
+                    p.hmx_matmuls += stats[11];
+                    p.hmx_fallbacks += stats[12];
                 }
                 h_in_b[..b * hs].copy_from_slice(&h_out_b[..b * hs]);
             }
@@ -4911,6 +5056,7 @@ mod tests {
             vtcm_bytes: 0,
             dsp_threads: 4,
             power_vote_mask: 0,
+            hmx_on: false,
             slabs: Vec::new(),
             lm_head_ptr: std::ptr::null_mut(),
             lm_head_size: 0,
@@ -5052,6 +5198,7 @@ mod tests {
                 vtcm_bytes: 0,
                 dsp_threads: 4,
                 power_vote_mask: 0,
+                hmx_on: false,
                 slabs: Vec::new(),
                 lm_head_ptr: std::ptr::null_mut(),
                 lm_head_size: 0,
