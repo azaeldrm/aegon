@@ -19,7 +19,7 @@ mkdir -p "${OUT_DIR}/lib/arm64-v8a" "${OUT_DIR}/lib/x86_64" "${OUT_DIR}/dsp" "${
 echo "=== Building Hexagon v75 DSP skeleton (upstream LLVM) ==="
 "${LLVM_BIN}/clang" \
   --target=hexagon-unknown-unknown-elf \
-  -mcpu=hexagonv75 -mhvx=v75 -mhvx-length=128b \
+  -mcpu=hexagonv75 -mhvx=v75 -mhvx-length=128b -mhmx \
   -O3 -fno-math-errno -fno-trapping-math -ffinite-math-only -fPIC -shared -nostdlib \
   -fuse-ld=lld \
   -Wl,-soname,libaegon_dsp_skel.so \

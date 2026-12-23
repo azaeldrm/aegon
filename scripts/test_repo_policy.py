@@ -106,27 +106,45 @@ class VendorSdks(PolicyTest):
 
 
 class Hmx(PolicyTest):
-    def test_uses(self):
-        for path, line in (
-            ("dsp/aegon_dsp/q2_hvx.inc", "#include <hexagon_hmx_protos.h>"),
-            ("dsp/aegon_dsp/q2_hvx.inc", 'asm("mxmem(%0,%1):after.ub = acc");'),
-            ("dsp/aegon_dsp/q2_hvx.inc", 'asm("mxclracc.f");'),
-            ("dsp/aegon_dsp/q2_hvx.inc", "Q6_mxclracc_hf();"),
-            ("dsp/aegon_dsp/q2_hvx.inc", "qurt_hmx_lock(0);"),
-            ("crates/aegon-hexagon/src/lib.rs", 'const F: &str = "-mhmx";'),
-            ("scripts/build-android.sh", 'clang -mhmx "$SRC"'),
+    INC = "dsp/aegon_dsp/hmx_test.inc"
+    SOURCES = "// HMX provenance: Qualcomm 80-N2040-62 (public manual), LLVM (Apache-2.0)\n"
+
+    def test_clean_room_hmx_is_allowed(self):
+        for code in (
+            "#include <hmx_hexagon_protos.h>",
+            'asm("mxmem(%0,%1):after.hf = acc");',
+            "Q6_mxclracc_hf();",
         ):
-            with self.subTest(line):
-                self.assertCaught("hmx", self.append(path, f"\n{line}\n"), f"{path}:")
-        self.assertCaught("hmx", {"dsp/aegon_dsp/hmx_gemm.inc": b""}, "HMX file")
+            with self.subTest(code):
+                self.assertClean("hmx", {self.INC: (self.SOURCES + code + "\n").encode()})
+        user = b'#include "hmx_test.inc"\nint r = compute_resource_hmx_lock(c);\n'
+        self.assertClean("hmx", {self.INC: b"", "dsp/aegon_dsp/user.c": user})
 
-    def test_probe_may_look_up_symbols_but_not_run_hmx(self):
-        probe = policy.HMX_PROBE
-        self.assertClean("hmx", self.append(probe, "\nint r = qurt_hmx_lock(0);\n"))
-        self.assertCaught("hmx", self.append(probe, '\nasm("mxmem(r0,r1)=acc");\n'), "mxmem")
+    def test_hmx_must_name_its_sources(self):
+        for code in ('asm("mxclracc.hf");', 'asm("cvt.ub = acc(r2)");', "Q6_mxclracc_hf();"):
+            with self.subTest(code):
+                self.assertCaught("hmx", {self.INC: code.encode()}, "provenance")
 
-    def test_comments_are_allowed(self):
-        self.assertClean("hmx", self.append("dsp/aegon_dsp/q2_hvx.inc", "\n/* HVX only, no HMX */\n"))
+    def test_hmx_stays_in_dsp(self):
+        code = (self.SOURCES + 'const S: &str = "mxmem(r0,r1)=acc";\n').encode()
+        self.assertCaught("hmx", {"crates/aegon-hexagon/src/hmx.rs": code}, "outside dsp/")
+
+    def test_unlicensed_and_sdk_hmx(self):
+        for code in (
+            '#include "hmx-utils.h"',
+            '#include "hmx_utils.h"',
+            'const char *from = "haozixu/htp-ops-lib";',
+            "#include <hexagon_hmx_protos.h>",
+            '#include "hmx-ops.h"',
+        ):
+            with self.subTest(code):
+                self.assertCaught("hmx", {self.INC: (self.SOURCES + code + "\n").encode()}, self.INC)
+        for path in ("dsp/aegon_dsp/hmx-utils.h", "dsp/third_party/htp-ops-lib/ops.c"):
+            with self.subTest(path):
+                self.assertCaught("hmx", {path: b""}, "unlicensed HMX file")
+
+    def test_comments_may_name_what_we_avoid(self):
+        self.assertClean("hmx", self.append("dsp/aegon_dsp/q2_hvx.inc", "\n/* no hmx-utils.h, no mxmem here */\n"))
 
 
 class CargoLock(PolicyTest):

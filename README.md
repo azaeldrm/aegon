@@ -44,7 +44,7 @@ aegon-cli gemma-4-E2B.aegon "What does this say?" --image photo.ppm --backend vu
 ```bash
 ./scripts/setup-toolchain.sh
 ```
-Installs upstream LLVM 23.1.8 (with Hexagon backend) into `.toolchain/llvm` (gitignored).
+Builds upstream LLVM for Hexagon from a pinned commit into `.toolchain/llvm` (gitignored). The first run takes about 10 minutes on 24 cores and needs git, a C++17 compiler and python3. The commit is on LLVM main because release 23.1.8 has no HMX support.
 
 ## Build for Android (ARM64 + Hexagon v75)
 ```bash
