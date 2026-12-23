@@ -1784,9 +1784,11 @@ fn q35_moe_align128(x: usize) -> usize {
 }
 
 /// Checks whether a batched Method 16 pass of `batch` tokens fits inside the DSP's
-/// 4 MB `g_prefill_l2` scratch buffer (`Q4P_OFF_SCRATCH = 1700 KB`).
+/// `g_prefill_l2` scratch buffer (`Q4P_OFF_SCRATCH = 1700 KB`), including canonical
+/// `[batch][top_k][hs]` f32 MoE reduction (`5888 KB` total so `use_canonical == 1`).
 pub(crate) fn q35_moe_batch_fits_l2(cfg: &Qwen35Config, moe: &MoeFfnConfig, batch: usize) -> bool {
     const L2_BYTES: usize = 4096 * 1024;
+    const CANONICAL_L2_BYTES: usize = 5888 * 1024;
     const OFF_SCRATCH: usize = 1700 * 1024;
     if batch == 0 || batch > Q4_PREFILL_MAX_B {
         return false;
@@ -1822,7 +1824,8 @@ pub(crate) fn q35_moe_batch_fits_l2(cfg: &Qwen35Config, moe: &MoeFfnConfig, batc
     let r_end = OFF_SCRATCH
         + q35_moe_align128(batch * moe.num_experts * 4)
         + 2 * q35_moe_align128(batch * moe.shared_intermediate * 4);
-    r_end <= L2_BYTES
+    let exp_out_end = OFF_SCRATCH + q35_moe_align128(batch * moe.top_k * hs * 4);
+    r_end <= L2_BYTES && exp_out_end <= CANONICAL_L2_BYTES
 }
 
 pub(crate) fn compute_q35_moe_max_prefill_batch(

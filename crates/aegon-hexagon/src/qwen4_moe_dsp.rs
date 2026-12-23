@@ -51,6 +51,7 @@ pub(crate) const EXPERT_CACHE_SLAB_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const PREFETCH_POOL_WORKERS: usize = 2;
 pub(crate) const Q4_PREFILL_MAX_B: usize = 32;
 const Q4_PREFILL_L2_BYTES: usize = 4096 * 1024;
+const Q4_PREFILL_CANONICAL_L2_BYTES: usize = 5888 * 1024;
 const Q4P_OFF_SCRATCH: usize = 1700 * 1024;
 pub(crate) const Q4_PREFILL_MISS_CHUNK: usize = 11; // keeps FastRPC n_in + n_out <= 16 even with n_out = 3
 pub(crate) const MAX_VERIFY_BATCH: usize = 4;
@@ -1190,9 +1191,10 @@ fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
         return false;
     }
 
-    // Op 1: MoE gate_b + up_b
+    // Op 1: MoE gate_b + up_b + canonical [batch][top_k][hs] f32 reduction buffer
     let moe_end = Q4P_OFF_SCRATCH + 2 * q4p_align128(batch * cfg.moe_intermediate_size * 4);
-    moe_end <= Q4_PREFILL_L2_BYTES
+    let exp_out_end = Q4P_OFF_SCRATCH + q4p_align128(batch * cfg.num_experts_per_tok * hs * 4);
+    moe_end <= Q4_PREFILL_L2_BYTES && exp_out_end <= Q4_PREFILL_CANONICAL_L2_BYTES
 }
 
 /// Computes the largest safe Method 16 batch size `<= requested_b` that satisfies both
@@ -2695,7 +2697,7 @@ impl HexagonCacheEngine {
     }
 
     #[inline]
-    fn direct_pool(&self) -> Option<&PrefetchPool> {
+    pub(crate) fn direct_pool(&self) -> Option<&PrefetchPool> {
         self.direct_file.as_ref().map(|_| &self.prefetch_pool)
     }
 
@@ -3235,7 +3237,7 @@ impl HexagonCacheEngine {
         )
     }
 
-    fn plan_decode_layer<'a>(
+    pub(crate) fn plan_decode_layer<'a>(
         &mut self,
         storage: &[ExpertSlotStorage],
         weights: &'a WeightSource,
@@ -3407,7 +3409,7 @@ impl HexagonCacheEngine {
         })
     }
 
-    fn plan_grouped_batch<'a>(
+    pub(crate) fn plan_grouped_batch<'a>(
         &mut self,
         storage: &[ExpertSlotStorage],
         weights: &'a WeightSource,
@@ -3575,7 +3577,7 @@ impl HexagonCacheEngine {
         })
     }
 
-    fn hint_next_layer_experts(
+    pub(crate) fn hint_next_layer_experts(
         &mut self,
         storage: &[ExpertSlotStorage],
         weights: &WeightSource,
