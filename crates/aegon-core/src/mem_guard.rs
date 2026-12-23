@@ -177,6 +177,17 @@ pub fn read_mem_available_bytes() -> Option<u64> {
     }
 }
 
+/// Returns the active test override for `MemAvailable` (`Some(Some(bytes))` or `Some(None)`),
+/// or `None` when no [`ScopedMemAvailableOverride`] is active.
+#[inline]
+pub fn mem_available_override() -> Option<Option<u64>> {
+    match MEM_AVAILABLE_OVERRIDE.load(Ordering::Acquire) {
+        OVERRIDE_NONE => None,
+        OVERRIDE_MISSING => Some(None),
+        v => Some(Some(v)),
+    }
+}
+
 /// Returns the active test override for whether the Vulkan device shares system RAM, if any.
 #[inline]
 pub fn vk_shares_system_ram_override() -> Option<bool> {

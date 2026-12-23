@@ -22,9 +22,10 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config};
+use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config, with_moe_top_k};
 use aegon_core::dspark::{AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink, DSparkConfig};
 use aegon_core::mem_guard::{HybridMode, choose_hybrid_mode_live};
 use aegon_core::mtp::{
@@ -308,6 +309,8 @@ pub struct AegonEngine {
     /// (`0` when neither was provided).
     requested_max_context_len: usize,
     speculative_enabled: bool,
+    /// Experts per token for models loaded next; 0 = env, else the model's default.
+    moe_top_k: AtomicU32,
 }
 
 impl HybridBackendSession for Gemma4VulkanSession {
@@ -1915,6 +1918,7 @@ pub unsafe extern "C" fn aegon_engine_create(
             max_context_len: resolved_max_ctx,
             requested_max_context_len: requested_max_ctx,
             speculative_enabled: resolve_engine_speculative(spec_mode),
+            moe_top_k: AtomicU32::new(0),
         });
         unsafe { *out_engine = Box::into_raw(eng) };
         AegonStatus::Ok
@@ -1931,13 +1935,28 @@ pub unsafe extern "C" fn aegon_engine_destroy(engine: *mut AegonEngine) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_engine_set_moe_top_k(engine: *mut AegonEngine, top_k: u32) -> AegonStatus {
+    ffi_status_guard("aegon_engine_set_moe_top_k", AegonStatus::ErrBackend, || {
+        if engine.is_null() {
+            set_last_error("null engine passed to aegon_engine_set_moe_top_k");
+            return AegonStatus::ErrInvalidArg;
+        }
+        unsafe { &*engine }.moe_top_k.store(top_k, Ordering::Relaxed);
+        AegonStatus::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_model_load(
     engine: *mut AegonEngine,
     aegon_path: *const c_char,
     out_model: *mut *mut AegonModel,
 ) -> AegonStatus {
     ffi_status_guard("aegon_model_load", AegonStatus::ErrBackend, || {
-        unsafe { aegon_model_load_inner(engine, aegon_path, out_model) }
+        let top_k = unsafe { engine.as_ref() }.map_or(0, |e| e.moe_top_k.load(Ordering::Relaxed));
+        with_moe_top_k((top_k > 0).then_some(top_k as usize), || unsafe {
+            aegon_model_load_inner(engine, aegon_path, out_model)
+        })
     })
 }
 
@@ -1968,6 +1987,16 @@ unsafe fn aegon_model_load_inner(
         }
     };
     let arch = weights.arch();
+    if matches!(arch, ModelArch::Qwen35 | ModelArch::GqaDense) {
+        let top_k = |c: Result<Qwen35Config, String>| c.map(|c| c.moe.map(|m| m.top_k));
+        match (top_k(weights.load_qwen35_runtime_config()), top_k(weights.load_qwen35_config())) {
+            (Ok(Some(run)), Ok(Some(trained))) if run != trained => {
+                eprintln!("[aegon] experts per token: {run} (model trained with {trained})");
+            }
+            (Err(e), Ok(_)) => { set_last_error(e); return AegonStatus::ErrInvalidArg; }
+            _ => {}
+        }
+    }
     let vk_max_ctx = eng.max_context_len;
     let vk_cache = eng.vk_cache_path.as_deref();
     let (inner, active_backend, loaded_max_ctx) = match arch {
@@ -2079,7 +2108,7 @@ unsafe fn aegon_model_load_inner(
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Hybrid => {
-                let cfg = match weights.load_qwen35_config() {
+                let cfg = match weights.load_qwen35_runtime_config() {
                     Ok(c) => c,
                     Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
                 };
@@ -2096,10 +2125,15 @@ unsafe fn aegon_model_load_inner(
                     Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
                 };
                 let vk_pinned = if aegon_vulkan::vk_device_shares_system_ram() {
-                    match aegon_vulkan::planned_qwen35_vulkan_bytes(&weights, hybrid_max_ctx) {
-                        Ok(b) => b,
+                    let plan = match aegon_vulkan::plan_qwen35_vulkan_budget(&weights, hybrid_max_ctx) {
+                        Ok(p) => p,
                         Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                    };
+                    if let Some(refusal) = plan.refusal {
+                        set_last_error(refusal);
+                        return AegonStatus::ErrBackend;
                     }
+                    plan.total_planned_bytes
                 } else {
                     0
                 };

@@ -313,6 +313,14 @@ impl WeightSource {
         }
     }
 
+    /// The config an engine should run: [`Self::load_qwen35_config`] with the experts-per-token
+    /// setting applied (see [`crate::config::with_moe_top_k`]). Packing needs the stored config.
+    pub fn load_qwen35_runtime_config(&self) -> Result<Qwen35Config, String> {
+        let mut cfg = self.load_qwen35_config()?;
+        cfg.apply_runtime_moe_top_k(!matches!(self, Self::HfSafetensors(_)))?;
+        Ok(cfg)
+    }
+
     pub fn load_qwen35_config(&self) -> Result<Qwen35Config, String> {
         match self {
             Self::Gguf(g) => qwen35_config_from_gguf(g),
@@ -4520,5 +4528,199 @@ mod tests {
         assert_eq!(row1, [-0.5, 0.25, 6.0, -7.0]);
         ws.lookup_row_f32("m_f16", 1, &mut row1).unwrap();
         assert_eq!(row1, [-0.5, 0.25, 6.0, -7.0]);
+    }
+
+    #[test]
+    fn gqa_dense_moe_format_index_accepts_contract_and_validates() {
+        use crate::config::{MoeFfnConfig, Qwen35Config};
+        use crate::format::TENSOR_FLAG_EXPERT_ALIGN_4K;
+
+        let hs = 64usize;
+        let inter = 64usize;
+        let num_experts = 6usize;
+        let cfg = Qwen35Config {
+            num_hidden_layers: 3,
+            hidden_size: hs,
+            intermediate_size: 128,
+            vocab_size: 64,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 16,
+            rotary_dim: 16,
+            mrope_sections: [0, 0, 0],
+            rope_theta: 5_000_000.0,
+            rms_norm_eps: 1e-6,
+            full_attention_interval: 1,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+            qk_norm: false,
+            gated_attention: true,
+            attention_scale: 0.25,
+            conv_mix: None,
+            moe: Some(MoeFfnConfig {
+                num_experts,
+                top_k: 2,
+                expert_intermediate: inter,
+                shared_intermediate: 64,
+                first_moe_layer: 1,
+                routed_scaling: 3.66,
+                norm_eps: 1e-20,
+            }),
+        };
+        let cfg_bytes = cfg.to_json_bytes();
+
+        let p_q2 = ExpertDType::Q2G64.record_bytes(hs, inter);
+        let p_q3 = ExpertDType::Q3G32.record_bytes(hs, inter);
+        let p_q4 = ExpertDType::Q4G32.record_bytes(hs, inter);
+        let s_q2 = align_up(p_q2 as u64, EXPERT_ALIGN) as usize;
+        let s_q3 = align_up(p_q3 as u64, EXPERT_ALIGN) as usize;
+        let s_q4 = align_up(p_q4 as u64, EXPERT_ALIGN) as usize;
+
+        let make_padded = |payload_len: usize, stride: usize, tag: u8| -> Vec<u8> {
+            let mut v = vec![0u8; stride];
+            for (i, b) in v[..payload_len].iter_mut().enumerate() {
+                *b = tag.wrapping_add((i % 251) as u8);
+            }
+            v
+        };
+
+        // Layer 1: mixed Q2_G64 (eids 0,1,3,4) + Q3_G32 (eids 2,5), 4K aligned, had_log2=6
+        let mut l1_q2 = Vec::new();
+        for tag in [10u8, 11, 13, 14] {
+            l1_q2.extend_from_slice(&make_padded(p_q2, s_q2, tag));
+        }
+        let mut l1_q3 = Vec::new();
+        for tag in [12u8, 15] {
+            l1_q3.extend_from_slice(&make_padded(p_q3, s_q3, tag));
+        }
+        let l1_map_u16 = [
+            encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q2G64, 1).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q2G64, 2).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q2G64, 3).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 1).unwrap(),
+        ];
+        let l1_map_bytes: Vec<u8> = l1_map_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        // Layer 2: homogeneous Q4_G32, 4K aligned, had_log2=0
+        let mut l2_q4 = Vec::new();
+        for e in 0..num_experts {
+            l2_q4.extend_from_slice(&make_padded(p_q4, s_q4, 40 + e as u8));
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "aegon_gqa_dense_moe_idx_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::GqaDense, &cfg_bytes, b"").unwrap();
+            wr.add_tensor_with_flags(
+                "blk.1.exps_q2g64",
+                DType::Q2G64,
+                &[4, s_q2 as u64],
+                6 | TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &l1_q2,
+            )
+            .unwrap();
+            wr.add_tensor_with_flags(
+                "blk.1.exps_q3g32",
+                DType::Q3G32,
+                &[2, s_q3 as u64],
+                6 | TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &l1_q3,
+            )
+            .unwrap();
+            wr.add_tensor("blk.1.exps_map", DType::U16, &[num_experts as u64], &l1_map_bytes)
+                .unwrap();
+            wr.add_tensor_with_flags(
+                "blk.2.exps_q4g32",
+                DType::Q4G32,
+                &[num_experts as u64, s_q4 as u64],
+                TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &l2_q4,
+            )
+            .unwrap();
+            wr.finish().unwrap();
+        }
+
+        let ws = WeightSource::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(ws.arch(), ModelArch::GqaDense);
+        assert!(!ws.has_aegon_experts(0));
+        assert!(ws.has_aegon_experts(1));
+        assert!(ws.has_aegon_experts(2));
+        assert_eq!(ws.max_expert_bytes(), p_q4);
+        assert_eq!(ws.max_expert_padded_bytes(), s_q4);
+        assert_eq!(ws.layer_expert_had_log2(0), 0);
+        assert_eq!(ws.layer_expert_had_log2(1), 6);
+        assert_eq!(ws.layer_expert_had_log2(2), 0);
+        assert_eq!(
+            ws.layer_expert_dtypes(1).unwrap(),
+            vec![
+                ExpertDType::Q2G64,
+                ExpertDType::Q2G64,
+                ExpertDType::Q3G32,
+                ExpertDType::Q2G64,
+                ExpertDType::Q2G64,
+                ExpertDType::Q3G32,
+            ]
+        );
+        let loc_1_2 = ws.aegon_expert_location(1, 2).unwrap();
+        assert!(loc_1_2.aligned_4k);
+        assert_eq!(loc_1_2.file_offset % EXPERT_ALIGN, 0);
+        assert_eq!(loc_1_2.payload_len, p_q3);
+        assert_eq!(loc_1_2.padded_len, s_q3);
+        assert_eq!(ws.expert_bytes(1, 2).unwrap(), &l1_q3[..p_q3]);
+        assert_eq!(ws.expert_bytes(1, 5).unwrap(), &l1_q3[s_q3..s_q3 + p_q3]);
+        assert_eq!(ws.expert_bytes(2, 3).unwrap(), &l2_q4[3 * s_q4..3 * s_q4 + p_q4]);
+
+        // Reject expert tensor placed in dense layer 0 (< first_moe_layer)
+        let bad0 = std::env::temp_dir().join(format!(
+            "aegon_gqa_dense_moe_bad0_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let mut wr = AegonWriter::create(&bad0, ArchId::GqaDense, &cfg_bytes, b"").unwrap();
+            wr.add_tensor_with_flags(
+                "blk.0.exps_q4g32",
+                DType::Q4G32,
+                &[num_experts as u64, s_q4 as u64],
+                TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &l2_q4,
+            )
+            .unwrap();
+            wr.finish().unwrap();
+        }
+        assert!(WeightSource::open(&bad0).is_err());
+        let _ = std::fs::remove_file(&bad0);
+
+        // Reject expert tensor in a dense GqaDense archive without cfg.moe
+        let mut dense_cfg = cfg.clone();
+        dense_cfg.moe = None;
+        let bad_dense = std::env::temp_dir().join(format!(
+            "aegon_gqa_dense_nomoe_bad_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let mut wr = AegonWriter::create(&bad_dense, ArchId::GqaDense, &dense_cfg.to_json_bytes(), b"").unwrap();
+            wr.add_tensor_with_flags(
+                "blk.1.exps_q4g32",
+                DType::Q4G32,
+                &[num_experts as u64, s_q4 as u64],
+                TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &l2_q4,
+            )
+            .unwrap();
+            wr.finish().unwrap();
+        }
+        assert!(WeightSource::open(&bad_dense).is_err());
+        let _ = std::fs::remove_file(&bad_dense);
     }
 }

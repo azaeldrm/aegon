@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use aegon_core::config::{DenseLayerKind, Qwen35Config};
 use aegon_core::dspark::{AuxHiddenChunk, AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink};
-use aegon_core::format::{DATA_ALIGN, DType, align_up};
+use aegon_core::format::{DATA_ALIGN, DType, ExpertDType, align_up};
+use aegon_core::moe_cache::read_system_memory_effective;
 use aegon_core::handoff::{
     HandoffPhaseTimings, HandoffState, KvFormat, KvLayerF16, KvLayerQ8, KvStateHandoff, LayerState,
     RecurrentLayerState, VhfLayerRef, VhfLayerSpec, VhfTransferView, f16_head_major_to_q8g32,
@@ -28,12 +29,21 @@ use crate::ops::{
     MoeReducePush, MoeTopkPush, QkNormRopeQ8Push, RmsNormFusePush, RmsNormPush, ShortConvPush,
     SlabBuilder,
 };
+use crate::qwen35_moe_vk::{
+    BoundedPrefillGroup, MoeSlotPipelines, Qwen35BoundedModelData, Qwen35BoundedSessionState,
+    Qwen35MoeMode, Qwen35VkMoeBudgetPlan, VkAegonResidentLayer, dispatch_aegon_resident_decode,
+    dispatch_aegon_resident_prefill, pack_decode_buckets, plan_qwen35_vk_moe_budget_live,
+    record_bounded_decode_buckets, record_bounded_prefill_groups, resolve_bounded_wave_and_run,
+    upload_aegon_resident_layer, upload_lut_words, validate_aegon_dtype_dims,
+    validate_aegon_layer_had, weights_has_aegon_moe,
+};
 use crate::vk::{
     KvExportQ8Push, KvExportVhfPush, KvImportQ8Push, KvImportVhfPush, MatKind, MatSlice,
     MixedLmHeadChunk, PendingHostBuf, VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkHostBuf,
     VkPipelineObj, build_lm_head_chunks_auto, join_host_staging, push_matrix_auto,
     spawn_host_staging, vk_device_shares_system_ram,
 };
+use crate::vk_expert_cache::{ExpertFormatLayout, ExpertNames};
 
 const PREFILL_BATCH: usize = 128;
 const SPV_AUX_TAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_aux_tap.spv"));
@@ -115,6 +125,20 @@ enum VkFfnSpec {
         d_hi1_rel: u32,
         d_sc_rel: u32,
         expert_slabs: Vec<VkExpertSlabRange>,
+        shared: Option<VkSharedExpert>,
+    },
+    AegonMoeResident {
+        router_slab_idx: usize,
+        router_vec4: u32,
+        bias_f32: u32, // u32::MAX when absent
+        res: VkAegonResidentLayer,
+        shared: Option<VkSharedExpert>,
+    },
+    AegonMoeBounded {
+        router_slab_idx: usize,
+        router_vec4: u32,
+        bias_f32: u32, // u32::MAX when absent
+        had_log2: u32,
         shared: Option<VkSharedExpert>,
     },
 }
@@ -280,7 +304,9 @@ fn qwen35_layer_macs(cfg: &Qwen35Config, layer: &VkQwen35Layer, b: usize, pos0: 
         VkFfnSpec::Dense { gate, up, down, .. } => {
             mat(gate).saturating_add(mat(up)).saturating_add(mat(down))
         }
-        VkFfnSpec::Moe { shared, .. } => {
+        VkFfnSpec::Moe { shared, .. }
+        | VkFfnSpec::AegonMoeResident { shared, .. }
+        | VkFfnSpec::AegonMoeBounded { shared, .. } => {
             let mut acc = 0u64;
             if let Some(moe_cfg) = &cfg.moe {
                 let ne = moe_cfg.num_experts as u64;
@@ -317,6 +343,11 @@ pub struct Qwen35VulkanModel {
     num_kv_bufs: usize,     // One Q8_G32 KV buffer per FullAttn layer
     any_moe_down_had: bool,
     max_ctx: usize,
+    moe_mode: Qwen35MoeMode,
+    moe_slot_pipes: Option<MoeSlotPipelines>,
+    moe_expert_layouts: [ExpertFormatLayout; 4],
+    moe_lut_buf: Option<VkBuf>,
+    bounded_moe: Option<Qwen35BoundedModelData>,
 }
 
 unsafe impl Send for Qwen35VulkanModel {}
@@ -335,14 +366,21 @@ impl Qwen35VulkanModel {
     pub fn kv_total_bytes(&self, ctx: usize) -> usize {
         self.num_kv_bufs * Self::kv_bytes_per_layer(&self.cfg, ctx)
     }
+
+    /// Execution mode selected for MoE layers (`LegacyResident`, `AegonResident`, or `AegonBounded`).
+    #[inline]
+    pub fn moe_mode(&self) -> Qwen35MoeMode {
+        self.moe_mode
+    }
 }
 
-/// Metadata-only upper estimate of Vulkan device-local bytes required by a [`Qwen35VulkanModel`]
-/// (covering Qwen3.5, GqaDense, LFM, Granite, and GqaDense-MoE such as MiniCPM5-15B) plus its
-/// active [`Qwen35VulkanSession`] (all resident trunk + MoE expert slabs + `lm_head` + KV/state
-/// + scratch + prefill batch workspace). Allocates zero GPU buffers.
-pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
-    let cfg = weights.load_qwen35_config()?;
+/// Detailed metadata-only Vulkan memory & MoE mode plan for [`Qwen35VulkanModel`].
+/// Allocates zero GPU buffers.
+pub fn plan_qwen35_vulkan_budget(
+    weights: &WeightSource,
+    max_ctx: usize,
+) -> Result<Qwen35VkMoeBudgetPlan, String> {
+    let cfg = weights.load_qwen35_runtime_config()?;
     if cfg.full_attention_interval == 0 && cfg.conv_mix.is_none() {
         return Err("invalid full_attention_interval=0".into());
     }
@@ -357,8 +395,10 @@ pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
     let sandwich_norm = cfg.conv_mix.as_ref().is_some_and(|m| m.sandwich_norm);
     let head_gate_enabled = cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate);
     let sc_kernel = cfg.conv_mix.as_ref().map_or(0, |m| m.conv_kernel);
+    let is_aegon_moe = weights_has_aegon_moe(weights, &cfg);
 
-    let mut total = VK_CONTEXT_SCRATCH_BYTES;
+    let mut trunk = VK_CONTEXT_SCRATCH_BYTES;
+    let mut legacy_exp_bytes = 0u64;
     let mut st_f32 = 0u64;
     let mut num_kv_bufs = 0u64;
     let mut dn_layers = 0u64;
@@ -371,17 +411,17 @@ pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
         match kind {
             DenseLayerKind::FullAttn | DenseLayerKind::SlidingAttn => {
                 num_kv_bufs += 1;
-                total = total
+                trunk = trunk
                     .saturating_add(packed_f32_bytes(hs) as u64)
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_q.weight"))? as u64)
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_k.weight"))? as u64)
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_v.weight"))? as u64)
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_output.weight"))? as u64);
                 if cfg.qk_norm {
-                    total = total.saturating_add(2 * packed_f32_bytes(cfg.head_dim) as u64);
+                    trunk = trunk.saturating_add(2 * packed_f32_bytes(cfg.head_dim) as u64);
                 }
                 if head_gate_enabled {
-                    total = total.saturating_add(packed_f32_bytes(cfg.num_attention_heads * hs) as u64);
+                    trunk = trunk.saturating_add(packed_f32_bytes(cfg.num_attention_heads * hs) as u64);
                 }
             }
             DenseLayerKind::DeltaNet => {
@@ -389,7 +429,7 @@ pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
                 st_f32 = st_f32
                     .saturating_add((cfg.ssm_conv_kernel.saturating_sub(1) * qkv_dim) as u64)
                     .saturating_add((cfg.ssm_num_v_heads * d_k * d_v) as u64);
-                total = total
+                trunk = trunk
                     .saturating_add(packed_f32_bytes(hs) as u64)
                     .saturating_add(2 * packed_f32_bytes(cfg.ssm_num_v_heads * hs) as u64)
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_qkv.weight"))? as u64)
@@ -402,7 +442,7 @@ pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
             DenseLayerKind::ShortConv => {
                 sc_layers += 1;
                 st_f32 = st_f32.saturating_add((sc_kernel.saturating_sub(1) * hs) as u64);
-                total = total
+                trunk = trunk
                     .saturating_add(packed_f32_bytes(hs) as u64)
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.shortconv.in_proj.weight"))? as u64)
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.shortconv.out_proj.weight"))? as u64)
@@ -410,39 +450,46 @@ pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
             }
         }
         if sandwich_norm {
-            total = total.saturating_add(2 * packed_f32_bytes(hs) as u64);
+            trunk = trunk.saturating_add(2 * packed_f32_bytes(hs) as u64);
         }
 
         if cfg.is_moe_layer(l) {
             let moe = cfg.moe.as_ref().unwrap();
             let bias_name = format!("{p}.exp_probs_b.bias");
-            total = total
+            trunk = trunk
                 .saturating_add(packed_f32_bytes(hs) as u64)
                 .saturating_add(packed_f32_bytes(moe.num_experts * hs) as u64);
             if weights.has_tensor(&bias_name) {
-                total = total.saturating_add(packed_f32_bytes(moe.num_experts) as u64);
+                trunk = trunk.saturating_add(packed_f32_bytes(moe.num_experts) as u64);
             }
             if moe.shared_intermediate > 0 {
-                total = total
+                trunk = trunk
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_gate_shexp.weight"))? as u64)
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_up_shexp.weight"))? as u64)
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_down_shexp.weight"))? as u64);
             }
-            let gt = weights.aegon_expert_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
-            let ut = weights.aegon_expert_tensor(&format!("{p}.ffn_up_exps.weight"))?;
-            let dt = weights.aegon_expert_tensor(&format!("{p}.ffn_down_exps.weight"))?;
-            if dt.had_log2 > 0 {
-                any_moe_down_had = true;
+            if is_aegon_moe {
+                if weights.layer_expert_had_log2(l) > 0 {
+                    any_moe_down_had = true;
+                }
+            } else {
+                let gt = weights.aegon_expert_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
+                let ut = weights.aegon_expert_tensor(&format!("{p}.ffn_up_exps.weight"))?;
+                let dt = weights.aegon_expert_tensor(&format!("{p}.ffn_down_exps.weight"))?;
+                if dt.had_log2 > 0 {
+                    any_moe_down_had = true;
+                }
+                let (_, g_bytes, _, _) = expert_mat_layout(gt.dtype, gt.rows, gt.cols)?;
+                let (_, u_bytes, _, _) = expert_mat_layout(ut.dtype, ut.rows, ut.cols)?;
+                let (_, d_bytes, _, _) = expert_mat_layout(dt.dtype, dt.rows, dt.cols)?;
+                let u_base = align_up(g_bytes as u64, DATA_ALIGN);
+                let d_base = align_up(u_base.saturating_add(u_bytes as u64), DATA_ALIGN);
+                let exp_stride = align_up(d_base.saturating_add(d_bytes as u64), DATA_ALIGN);
+                legacy_exp_bytes =
+                    legacy_exp_bytes.saturating_add(exp_stride.saturating_mul(moe.num_experts as u64));
             }
-            let (_, g_bytes, _, _) = expert_mat_layout(gt.dtype, gt.rows, gt.cols)?;
-            let (_, u_bytes, _, _) = expert_mat_layout(ut.dtype, ut.rows, ut.cols)?;
-            let (_, d_bytes, _, _) = expert_mat_layout(dt.dtype, dt.rows, dt.cols)?;
-            let u_base = align_up(g_bytes as u64, DATA_ALIGN);
-            let d_base = align_up(u_base.saturating_add(u_bytes as u64), DATA_ALIGN);
-            let exp_stride = align_up(d_base.saturating_add(d_bytes as u64), DATA_ALIGN);
-            total = total.saturating_add(exp_stride.saturating_mul(moe.num_experts as u64));
         } else {
-            total = total
+            trunk = trunk
                 .saturating_add(packed_f32_bytes(hs) as u64)
                 .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_gate.weight"))? as u64)
                 .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_up.weight"))? as u64)
@@ -456,7 +503,7 @@ pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
     } else {
         "output.weight"
     };
-    total = total
+    trunk = trunk
         .saturating_add(packed_f32_bytes(hs) as u64)
         .saturating_add(packed_matrix_bytes(weights, lm_name)? as u64);
 
@@ -466,8 +513,8 @@ pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
     let kv_bytes = 2u64
         .saturating_mul(kv_q8_words.saturating_add(kv_sc_words))
         .saturating_mul(4);
-    total = total
-        .saturating_add(st_f32.saturating_mul(4))
+    let kv_and_state_bytes = st_f32
+        .saturating_mul(4)
         .saturating_add(num_kv_bufs.saturating_mul(kv_bytes));
 
     // Session decode/verify scratch + logits_dev + io_buf + prefill batch workspace.
@@ -518,13 +565,43 @@ pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
             + moe_per_tok) as u64,
     );
     let prefill_qm_bytes = prefill_b.saturating_mul((max_rot * 5 / 4) as u64);
-    total = total
+    let trunk_and_scratch_bytes = trunk
         .saturating_add(decode_act_f32.saturating_mul(4))
         .saturating_add(io_and_logits_f32.saturating_mul(4))
         .saturating_add(prefill_f32.saturating_mul(4))
         .saturating_add(prefill_qm_bytes);
 
-    Ok(total)
+    if is_aegon_moe {
+        plan_qwen35_vk_moe_budget_live(
+            weights,
+            &cfg,
+            vk_device_shares_system_ram(),
+            trunk_and_scratch_bytes,
+            kv_and_state_bytes,
+        )
+    } else {
+        Ok(Qwen35VkMoeBudgetPlan {
+            mode: Qwen35MoeMode::LegacyResident,
+            trunk_and_scratch_bytes,
+            kv_and_state_bytes,
+            all_resident_expert_bytes: legacy_exp_bytes,
+            planned_expert_bytes: legacy_exp_bytes,
+            total_planned_bytes: trunk_and_scratch_bytes
+                .saturating_add(kv_and_state_bytes)
+                .saturating_add(legacy_exp_bytes),
+            ceiling_bytes: None,
+            max_slot_stride: 0,
+            min_cache_slots: 0,
+            refusal: None,
+        })
+    }
+}
+
+/// Metadata-only upper estimate of Vulkan device-local bytes required by a [`Qwen35VulkanModel`]
+/// (covering Qwen3.5, GqaDense, LFM, Granite, and GqaDense-MoE such as MiniCPM5-15B) plus its
+/// active [`Qwen35VulkanSession`]. Allocates zero GPU buffers.
+pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
+    Ok(plan_qwen35_vulkan_budget(weights, max_ctx)?.total_planned_bytes)
 }
 
 impl Qwen35VulkanModel {
@@ -534,6 +611,7 @@ impl Qwen35VulkanModel {
             + self.moe_slabs.iter().map(|s| s.size).sum::<usize>()
             + self.lm_chunks.iter().map(|c| c.slab.size).sum::<usize>()
             + self.final_norm_slab.size
+            + self.moe_lut_buf.as_ref().map_or(0, |b| b.size)
     }
 
     /// Maximum storage buffer size across all weight slabs and lm_head chunks.
@@ -549,7 +627,7 @@ impl Qwen35VulkanModel {
     }
 
     pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
-        let cfg = weights.load_qwen35_config()?;
+        let cfg = weights.load_qwen35_runtime_config()?;
         if cfg.full_attention_interval == 0 && cfg.conv_mix.is_none() {
             return Err("invalid full_attention_interval=0".into());
         }
@@ -594,10 +672,18 @@ impl Qwen35VulkanModel {
                 return Err("conv_mix.head_gate and gated_attention cannot both be true".into());
             }
         }
+        let budget_plan = plan_qwen35_vulkan_budget(&weights, max_ctx)?;
         if vk_device_shares_system_ram() {
-            let planned = planned_qwen35_vulkan_bytes(&weights, max_ctx)?;
-            aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend hexagon"))?;
+            aegon_core::mem_guard::check_pinned_memory(
+                budget_plan.total_planned_bytes,
+                Some("try --backend hexagon"),
+            )?;
+            if let Some(refusal) = &budget_plan.refusal {
+                return Err(refusal.clone());
+            }
         }
+        let mem_at_load = read_system_memory_effective();
+        let moe_mode = budget_plan.mode;
         let sandwich_norm = cfg.conv_mix.as_ref().is_some_and(|m| m.sandwich_norm);
         let head_gate_enabled = cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate);
         let sc_kernel = cfg.conv_mix.as_ref().map_or(0, |m| m.conv_kernel);
@@ -639,6 +725,28 @@ impl Qwen35VulkanModel {
         let align_slack = DATA_ALIGN as usize;
         let mut slabs: Vec<VkBuf> = Vec::new();
         let mut moe_slabs: Vec<VkBuf> = Vec::new();
+        let mut moe_lut_words: Vec<u32> = Vec::new();
+        let mut bounded_expert_names: Vec<ExpertNames> = if moe_mode == Qwen35MoeMode::AegonBounded {
+            Vec::with_capacity(cfg.num_hidden_layers)
+        } else {
+            Vec::new()
+        };
+        let mut bounded_routers: Vec<Vec<f32>> = if moe_mode == Qwen35MoeMode::AegonBounded {
+            Vec::with_capacity(cfg.num_hidden_layers)
+        } else {
+            Vec::new()
+        };
+        let mut bounded_biases: Vec<Vec<f32>> = if moe_mode == Qwen35MoeMode::AegonBounded {
+            Vec::with_capacity(cfg.num_hidden_layers)
+        } else {
+            Vec::new()
+        };
+        let mut bounded_post_norms: Vec<Vec<f32>> = if moe_mode == Qwen35MoeMode::AegonBounded {
+            Vec::with_capacity(cfg.num_hidden_layers)
+        } else {
+            Vec::new()
+        };
+        let mut bounded_max_expert_bytes = 0usize;
         let mut exp_stage: Vec<u8> = Vec::new();
         let mut sb = SlabBuilder::new();
         let mut pending_release: Vec<String> = Vec::new();
@@ -842,21 +950,45 @@ impl Qwen35VulkanModel {
                     + if sandwich_norm { packed_f32_bytes(cfg.hidden_size) } else { 0 };
                 let router_slab_idx =
                     flush_if_needed(&mut slabs, &mut sb, &mut pending_release, router_group_bytes)?;
-                let post_attn_norm_f32 =
-                    sb.push_f32_vec(&weights, &format!("{p}.post_attention_norm.weight"))?;
+                let post_attn_norm_name = format!("{p}.post_attention_norm.weight");
+                let post_attn_norm_f32 = if moe_mode == Qwen35MoeMode::AegonBounded {
+                    let v = weights.read_f32_vec(&post_attn_norm_name)?;
+                    let off = sb.push_f32_slice(&v);
+                    bounded_post_norms.push(v);
+                    off
+                } else {
+                    sb.push_f32_vec(&weights, &post_attn_norm_name)?
+                };
                 let post_ffn_norm_f32 = if sandwich_norm {
                     sb.push_f32_vec(&weights, &format!("{p}.post_ffn_norm.weight"))?
                 } else {
                     u32::MAX
                 };
                 let router_name = format!("{p}.ffn_gate_inp.weight");
-                let router_f32 = sb.push_f32_vec(&weights, &router_name)?;
+                let router_f32 = if moe_mode == Qwen35MoeMode::AegonBounded {
+                    let v = weights.read_f32_vec(&router_name)?;
+                    let off = sb.push_f32_slice(&v);
+                    bounded_routers.push(v);
+                    off
+                } else {
+                    sb.push_f32_vec(&weights, &router_name)?
+                };
                 pending_release.push(router_name);
                 let bias_f32 = if has_bias {
-                    let b = sb.push_f32_vec(&weights, &bias_name)?;
+                    let b = if moe_mode == Qwen35MoeMode::AegonBounded {
+                        let v = weights.read_f32_vec(&bias_name)?;
+                        let off = sb.push_f32_slice(&v);
+                        bounded_biases.push(v);
+                        off
+                    } else {
+                        sb.push_f32_vec(&weights, &bias_name)?
+                    };
                     pending_release.push(bias_name);
                     b
                 } else {
+                    if moe_mode == Qwen35MoeMode::AegonBounded {
+                        bounded_biases.push(Vec::new());
+                    }
                     u32::MAX
                 };
 
@@ -889,131 +1021,227 @@ impl Qwen35VulkanModel {
                     None
                 };
 
-                // Pack all routed experts for this layer into <= 112 MiB resident device slabs,
-                // releasing source mmap pages immediately after each slab upload.
                 let g_name = format!("{p}.ffn_gate_exps.weight");
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
-                let gt = weights.aegon_expert_tensor(&g_name)?;
-                let ut = weights.aegon_expert_tensor(&u_name)?;
-                let dt = weights.aegon_expert_tensor(&d_name)?;
-                if gt.num_experts != moe.num_experts
-                    || ut.num_experts != moe.num_experts
-                    || dt.num_experts != moe.num_experts
-                {
-                    return Err(format!(
-                        "{p} expert count mismatch (gate={}, up={}, down={}, cfg={})",
-                        gt.num_experts, ut.num_experts, dt.num_experts, moe.num_experts
-                    ));
-                }
-                if gt.rows != moe.expert_intermediate
-                    || gt.cols != cfg.hidden_size
-                    || ut.rows != moe.expert_intermediate
-                    || ut.cols != cfg.hidden_size
-                    || dt.rows != cfg.hidden_size
-                    || dt.cols != moe.expert_intermediate
-                {
-                    return Err(format!(
-                        "{p} expert shape mismatch: gate={}x{} up={}x{} down={}x{} expected inter={} hs={}",
-                        gt.rows, gt.cols, ut.rows, ut.cols, dt.rows, dt.cols, moe.expert_intermediate, cfg.hidden_size
-                    ));
-                }
-                if gt.dtype != ut.dtype {
-                    return Err(format!("{p} gate/up expert dtype mismatch: {:?} vs {:?}", gt.dtype, ut.dtype));
-                }
-                if gt.had_log2 != ut.had_log2 {
-                    return Err(format!("{p} gate/up expert had_log2 mismatch: {} vs {}", gt.had_log2, ut.had_log2));
-                }
-                validate_moe_had(&g_name, gt.had_log2, cfg.hidden_size)?;
-                validate_moe_had(&d_name, dt.had_log2, moe.expert_intermediate)?;
-                if dt.had_log2 > 0 {
-                    any_moe_down_had = true;
-                }
-
-                let (gu_kind, g_bytes, g_hi1_off, g_sc_off) =
-                    expert_mat_layout(gt.dtype, gt.rows, gt.cols)?;
-                let (_, u_bytes, u_hi1_off, u_sc_off) =
-                    expert_mat_layout(ut.dtype, ut.rows, ut.cols)?;
-                let (down_kind, d_bytes, d_hi1_off, d_sc_off) =
-                    expert_mat_layout(dt.dtype, dt.rows, dt.cols)?;
-
-                let g_base = 0usize;
-                let u_base = align_up(g_bytes as u64, DATA_ALIGN) as usize;
-                let d_base = align_up((u_base + u_bytes) as u64, DATA_ALIGN) as usize;
-                let expert_stride_bytes = align_up((d_base + d_bytes) as u64, DATA_ALIGN) as usize;
-                let max_per_slab = max_slab_bytes / expert_stride_bytes;
-                if max_per_slab == 0 {
-                    return Err(format!(
-                        "{p} single expert size {expert_stride_bytes}B exceeds max slab {max_slab_bytes}B"
-                    ));
-                }
-                let n_slabs = (moe.num_experts + max_per_slab - 1) / max_per_slab;
-                let per_slab = (moe.num_experts + n_slabs - 1) / n_slabs;
-
-                let mut expert_slabs = Vec::with_capacity(n_slabs);
-                let mut e_start = 0usize;
-                while e_start < moe.num_experts {
-                    let e_end = (e_start + per_slab).min(moe.num_experts);
-                    let cnt = e_end - e_start;
-                    let raw_bytes = cnt * expert_stride_bytes;
-                    let upload_bytes = align_up(raw_bytes as u64, 256).max(256) as usize;
-                    exp_stage.resize(upload_bytes, 0);
-                    if upload_bytes > raw_bytes {
-                        exp_stage[raw_bytes..upload_bytes].fill(0);
+                match moe_mode {
+                    Qwen35MoeMode::AegonResident => {
+                        let (res, had_log2) = upload_aegon_resident_layer(
+                            &vk,
+                            &weights,
+                            l,
+                            cfg.hidden_size,
+                            moe.expert_intermediate,
+                            moe.num_experts,
+                            max_slab_bytes,
+                            &mut moe_slabs,
+                            &mut moe_lut_words,
+                            &mut exp_stage,
+                        )?;
+                        if had_log2 > 0 {
+                            any_moe_down_had = true;
+                        }
+                        (
+                            router_slab_idx,
+                            post_attn_norm_f32,
+                            router_slab_idx,
+                            post_ffn_norm_f32,
+                            VkFfnSpec::AegonMoeResident {
+                                router_slab_idx,
+                                router_vec4: router_f32 / 4,
+                                bias_f32,
+                                res,
+                                shared,
+                            },
+                        )
                     }
-                    for local_e in 0..cnt {
-                        let eid = e_start + local_e;
-                        let dst = &mut exp_stage[local_e * expert_stride_bytes..(local_e + 1) * expert_stride_bytes];
-                        let g_src = &gt.bytes[eid * gt.expert_stride..eid * gt.expert_stride + g_bytes];
-                        let u_src = &ut.bytes[eid * ut.expert_stride..eid * ut.expert_stride + u_bytes];
-                        let d_src = &dt.bytes[eid * dt.expert_stride..eid * dt.expert_stride + d_bytes];
-                        dst[g_base..g_base + g_bytes].copy_from_slice(g_src);
-                        dst[u_base..u_base + u_bytes].copy_from_slice(u_src);
-                        dst[d_base..d_base + d_bytes].copy_from_slice(d_src);
+                    Qwen35MoeMode::AegonBounded => {
+                        let had_log2 = weights.layer_expert_had_log2(l);
+                        validate_aegon_layer_had(
+                            l,
+                            had_log2,
+                            cfg.hidden_size,
+                            moe.expert_intermediate,
+                        )?;
+                        if had_log2 > 0 {
+                            any_moe_down_had = true;
+                        }
+                        let expert_dtypes = weights.layer_expert_dtypes(l)?;
+                        if expert_dtypes.len() != moe.num_experts {
+                            return Err(format!(
+                                "{p} .aegon expert_dtypes len {} != moe.num_experts {}",
+                                expert_dtypes.len(),
+                                moe.num_experts
+                            ));
+                        }
+                        let mut dtype_mask = 0u8;
+                        for &dt in &expert_dtypes {
+                            validate_aegon_dtype_dims(
+                                l,
+                                dt,
+                                cfg.hidden_size,
+                                moe.expert_intermediate,
+                            )?;
+                            dtype_mask |= 1u8 << dt.fmt_id();
+                            bounded_max_expert_bytes = bounded_max_expert_bytes
+                                .max(dt.record_bytes(cfg.hidden_size, moe.expert_intermediate));
+                        }
+                        bounded_max_expert_bytes = bounded_max_expert_bytes
+                            .max(weights.max_expert_bytes())
+                            .max(weights.max_expert_padded_bytes());
+                        bounded_expert_names.push(ExpertNames::aegon(
+                            had_log2,
+                            expert_dtypes,
+                            dtype_mask,
+                            g_name,
+                            u_name,
+                            d_name,
+                        ));
+                        (
+                            router_slab_idx,
+                            post_attn_norm_f32,
+                            router_slab_idx,
+                            post_ffn_norm_f32,
+                            VkFfnSpec::AegonMoeBounded {
+                                router_slab_idx,
+                                router_vec4: router_f32 / 4,
+                                bias_f32,
+                                had_log2,
+                                shared,
+                            },
+                        )
                     }
-                    let buf = vk.upload_device_buffer(&exp_stage[..upload_bytes])?;
-                    let moe_slab_idx = moe_slabs.len();
-                    moe_slabs.push(buf);
-                    expert_slabs.push(VkExpertSlabRange {
-                        moe_slab_idx,
-                        e_start: e_start as u32,
-                        e_end: e_end as u32,
-                    });
-                    // Release source mmap pages immediately so peak RSS stays near archive size.
-                    madvise_dontneed_slice(&gt.bytes[e_start * gt.expert_stride..e_end * gt.expert_stride]);
-                    madvise_dontneed_slice(&ut.bytes[e_start * ut.expert_stride..e_end * ut.expert_stride]);
-                    madvise_dontneed_slice(&dt.bytes[e_start * dt.expert_stride..e_end * dt.expert_stride]);
-                    e_start = e_end;
-                }
+                    Qwen35MoeMode::LegacyResident => {
+                        // Pack all routed experts for this layer into <= 112 MiB resident device slabs,
+                        // releasing source mmap pages immediately after each slab upload.
+                        let gt = weights.aegon_expert_tensor(&g_name)?;
+                        let ut = weights.aegon_expert_tensor(&u_name)?;
+                        let dt = weights.aegon_expert_tensor(&d_name)?;
+                        if gt.num_experts != moe.num_experts
+                            || ut.num_experts != moe.num_experts
+                            || dt.num_experts != moe.num_experts
+                        {
+                            return Err(format!(
+                                "{p} expert count mismatch (gate={}, up={}, down={}, cfg={})",
+                                gt.num_experts, ut.num_experts, dt.num_experts, moe.num_experts
+                            ));
+                        }
+                        if gt.rows != moe.expert_intermediate
+                            || gt.cols != cfg.hidden_size
+                            || ut.rows != moe.expert_intermediate
+                            || ut.cols != cfg.hidden_size
+                            || dt.rows != cfg.hidden_size
+                            || dt.cols != moe.expert_intermediate
+                        {
+                            return Err(format!(
+                                "{p} expert shape mismatch: gate={}x{} up={}x{} down={}x{} expected inter={} hs={}",
+                                gt.rows, gt.cols, ut.rows, ut.cols, dt.rows, dt.cols, moe.expert_intermediate, cfg.hidden_size
+                            ));
+                        }
+                        if gt.dtype != ut.dtype {
+                            return Err(format!("{p} gate/up expert dtype mismatch: {:?} vs {:?}", gt.dtype, ut.dtype));
+                        }
+                        if gt.had_log2 != ut.had_log2 {
+                            return Err(format!("{p} gate/up expert had_log2 mismatch: {} vs {}", gt.had_log2, ut.had_log2));
+                        }
+                        validate_moe_had(&g_name, gt.had_log2, cfg.hidden_size)?;
+                        validate_moe_had(&d_name, dt.had_log2, moe.expert_intermediate)?;
+                        if dt.had_log2 > 0 {
+                            any_moe_down_had = true;
+                        }
 
-                (
-                    router_slab_idx,
-                    post_attn_norm_f32,
-                    router_slab_idx,
-                    post_ffn_norm_f32,
-                    VkFfnSpec::Moe {
-                        router_slab_idx,
-                        router_vec4: router_f32 / 4,
-                        bias_f32,
-                        gu_kind,
-                        down_kind,
-                        gu_had_log2: gt.had_log2,
-                        down_had_log2: dt.had_log2,
-                        expert_stride_words: (expert_stride_bytes / 4) as u32,
-                        g_qs_rel: (g_base / 4) as u32,
-                        g_hi1_rel: ((g_base + g_hi1_off) / 4) as u32,
-                        g_sc_rel: ((g_base + g_sc_off) / 4) as u32,
-                        u_qs_rel: (u_base / 4) as u32,
-                        u_hi1_rel: ((u_base + u_hi1_off) / 4) as u32,
-                        u_sc_rel: ((u_base + u_sc_off) / 4) as u32,
-                        d_qs_rel: (d_base / 4) as u32,
-                        d_hi1_rel: ((d_base + d_hi1_off) / 4) as u32,
-                        d_sc_rel: ((d_base + d_sc_off) / 4) as u32,
-                        expert_slabs,
-                        shared,
-                    },
-                )
+                        let (gu_kind, g_bytes, g_hi1_off, g_sc_off) =
+                            expert_mat_layout(gt.dtype, gt.rows, gt.cols)?;
+                        let (_, u_bytes, u_hi1_off, u_sc_off) =
+                            expert_mat_layout(ut.dtype, ut.rows, ut.cols)?;
+                        let (down_kind, d_bytes, d_hi1_off, d_sc_off) =
+                            expert_mat_layout(dt.dtype, dt.rows, dt.cols)?;
+
+                        let g_base = 0usize;
+                        let u_base = align_up(g_bytes as u64, DATA_ALIGN) as usize;
+                        let d_base = align_up((u_base + u_bytes) as u64, DATA_ALIGN) as usize;
+                        let expert_stride_bytes = align_up((d_base + d_bytes) as u64, DATA_ALIGN) as usize;
+                        let max_per_slab = max_slab_bytes / expert_stride_bytes;
+                        if max_per_slab == 0 {
+                            return Err(format!(
+                                "{p} single expert size {expert_stride_bytes}B exceeds max slab {max_slab_bytes}B"
+                            ));
+                        }
+                        let n_slabs = (moe.num_experts + max_per_slab - 1) / max_per_slab;
+                        let per_slab = (moe.num_experts + n_slabs - 1) / n_slabs;
+
+                        let mut expert_slabs = Vec::with_capacity(n_slabs);
+                        let mut e_start = 0usize;
+                        while e_start < moe.num_experts {
+                            let e_end = (e_start + per_slab).min(moe.num_experts);
+                            let cnt = e_end - e_start;
+                            let raw_bytes = cnt * expert_stride_bytes;
+                            let upload_bytes = align_up(raw_bytes as u64, 256).max(256) as usize;
+                            exp_stage.resize(upload_bytes, 0);
+                            if upload_bytes > raw_bytes {
+                                exp_stage[raw_bytes..upload_bytes].fill(0);
+                            }
+                            for local_e in 0..cnt {
+                                let eid = e_start + local_e;
+                                let dst = &mut exp_stage[local_e * expert_stride_bytes..(local_e + 1) * expert_stride_bytes];
+                                let g_src = &gt.bytes[eid * gt.expert_stride..eid * gt.expert_stride + g_bytes];
+                                let u_src = &ut.bytes[eid * ut.expert_stride..eid * ut.expert_stride + u_bytes];
+                                let d_src = &dt.bytes[eid * dt.expert_stride..eid * dt.expert_stride + d_bytes];
+                                dst[g_base..g_base + g_bytes].copy_from_slice(g_src);
+                                dst[u_base..u_base + u_bytes].copy_from_slice(u_src);
+                                dst[d_base..d_base + d_bytes].copy_from_slice(d_src);
+                            }
+                            let buf = vk.upload_device_buffer(&exp_stage[..upload_bytes])?;
+                            let moe_slab_idx = moe_slabs.len();
+                            moe_slabs.push(buf);
+                            expert_slabs.push(VkExpertSlabRange {
+                                moe_slab_idx,
+                                e_start: e_start as u32,
+                                e_end: e_end as u32,
+                            });
+                            // Release source mmap pages immediately so peak RSS stays near archive size.
+                            madvise_dontneed_slice(&gt.bytes[e_start * gt.expert_stride..e_end * gt.expert_stride]);
+                            madvise_dontneed_slice(&ut.bytes[e_start * ut.expert_stride..e_end * ut.expert_stride]);
+                            madvise_dontneed_slice(&dt.bytes[e_start * dt.expert_stride..e_end * dt.expert_stride]);
+                            e_start = e_end;
+                        }
+
+                        (
+                            router_slab_idx,
+                            post_attn_norm_f32,
+                            router_slab_idx,
+                            post_ffn_norm_f32,
+                            VkFfnSpec::Moe {
+                                router_slab_idx,
+                                router_vec4: router_f32 / 4,
+                                bias_f32,
+                                gu_kind,
+                                down_kind,
+                                gu_had_log2: gt.had_log2,
+                                down_had_log2: dt.had_log2,
+                                expert_stride_words: (expert_stride_bytes / 4) as u32,
+                                g_qs_rel: (g_base / 4) as u32,
+                                g_hi1_rel: ((g_base + g_hi1_off) / 4) as u32,
+                                g_sc_rel: ((g_base + g_sc_off) / 4) as u32,
+                                u_qs_rel: (u_base / 4) as u32,
+                                u_hi1_rel: ((u_base + u_hi1_off) / 4) as u32,
+                                u_sc_rel: ((u_base + u_sc_off) / 4) as u32,
+                                d_qs_rel: (d_base / 4) as u32,
+                                d_hi1_rel: ((d_base + d_hi1_off) / 4) as u32,
+                                d_sc_rel: ((d_base + d_sc_off) / 4) as u32,
+                                expert_slabs,
+                                shared,
+                            },
+                        )
+                    }
+                }
             } else {
+                if moe_mode == Qwen35MoeMode::AegonBounded {
+                    bounded_expert_names.push(ExpertNames::dense_placeholder());
+                    bounded_routers.push(Vec::new());
+                    bounded_biases.push(Vec::new());
+                    bounded_post_norms.push(Vec::new());
+                }
                 let g_name = format!("{p}.ffn_gate.weight");
                 let u_name = format!("{p}.ffn_up.weight");
                 let d_name = format!("{p}.ffn_down.weight");
@@ -1097,6 +1325,63 @@ impl Qwen35VulkanModel {
         let lm_chunks = build_lm_head_chunks_auto(&vk, &weights, lm_name)?;
         release_matrix_pages(&weights, lm_name);
 
+        let (moe_slot_pipes, moe_expert_layouts, moe_lut_buf, bounded_moe) =
+            if moe_mode != Qwen35MoeMode::LegacyResident {
+                let moe = cfg.moe.as_ref().unwrap();
+                let pipes = MoeSlotPipelines::new(&vk)?;
+                let layouts = [
+                    ExpertFormatLayout::for_dtype(
+                        ExpertDType::Q2G64,
+                        cfg.hidden_size,
+                        moe.expert_intermediate,
+                    ),
+                    ExpertFormatLayout::for_dtype(
+                        ExpertDType::Q2G32,
+                        cfg.hidden_size,
+                        moe.expert_intermediate,
+                    ),
+                    ExpertFormatLayout::for_dtype(
+                        ExpertDType::Q3G32,
+                        cfg.hidden_size,
+                        moe.expert_intermediate,
+                    ),
+                    ExpertFormatLayout::for_dtype(
+                        ExpertDType::Q4G32,
+                        cfg.hidden_size,
+                        moe.expert_intermediate,
+                    ),
+                ];
+                let lut_buf = if moe_mode == Qwen35MoeMode::AegonResident {
+                    Some(upload_lut_words(&vk, &moe_lut_words)?)
+                } else {
+                    None
+                };
+                let bdata = if moe_mode == Qwen35MoeMode::AegonBounded {
+                    Some(Qwen35BoundedModelData {
+                        expert_names: bounded_expert_names,
+                        routers_f32: bounded_routers,
+                        biases_f32: bounded_biases,
+                        post_attn_norms_f32: bounded_post_norms,
+                        max_expert_bytes: bounded_max_expert_bytes,
+                        min_cache_slots: budget_plan.min_cache_slots,
+                        mem_at_load,
+                    })
+                } else {
+                    None
+                };
+                (Some(pipes), layouts, lut_buf, bdata)
+            } else {
+                let zero = ExpertFormatLayout {
+                    gate_words: 0,
+                    up_words: 0,
+                    gate_hi1_words: 0,
+                    gate_sc_words: 0,
+                    down_hi1_words: 0,
+                    down_sc_words: 0,
+                };
+                (None, [zero; 4], None, None)
+            };
+
         Ok(Self {
             weights,
             cfg,
@@ -1112,6 +1397,11 @@ impl Qwen35VulkanModel {
             num_kv_bufs,
             any_moe_down_had,
             max_ctx,
+            moe_mode,
+            moe_slot_pipes,
+            moe_expert_layouts,
+            moe_lut_buf,
+            bounded_moe,
         })
     }
 }
@@ -1125,6 +1415,12 @@ impl Qwen35VulkanModel {
 
 impl Drop for Qwen35VulkanModel {
     fn drop(&mut self) {
+        if let Some(pipes) = self.moe_slot_pipes.take() {
+            pipes.destroy(&self.vk);
+        }
+        if let Some(lut) = self.moe_lut_buf.take() {
+            self.vk.free_buffer(lut);
+        }
         for s in self.slabs.drain(..) {
             self.vk.free_buffer(s);
         }
@@ -1259,6 +1555,7 @@ pub struct Qwen35VulkanSession {
     handoff_staging: Option<VkHostBuf>,
     pending_staging: Option<PendingHostBuf>,
     last_handoff_phases: HandoffPhaseTimings,
+    bounded_moe: Option<Qwen35BoundedSessionState>,
     logits_valid: bool,
     pub logits: Vec<f32>,
 }
@@ -1396,6 +1693,50 @@ impl Qwen35VulkanSession {
         let argmax_val_buf = model.vk.alloc_buffer(vmax * 256 * 4, false)?;
         let argmax_idx_buf = model.vk.alloc_buffer(vmax * 256 * 4, false)?;
 
+        let bounded_moe = if let Some(bdata) = model.bounded_moe.as_ref() {
+            let moe_meta_bytes = moe_meta_buf.as_ref().map_or(0, |b| b.size) as u64;
+            let trunk_pinned = model.device_bytes() as u64
+                + act_buf.size as u64
+                + io_buf.size as u64
+                + logits_dev_buf.size as u64
+                + argmax_val_buf.size as u64
+                + argmax_idx_buf.size as u64
+                + moe_meta_bytes
+                + VK_CONTEXT_SCRATCH_BYTES;
+            let kv_pinned = state_bytes as u64
+                + (model.num_kv_bufs as u64).saturating_mul(kv_bytes.max(256) as u64);
+            match Qwen35BoundedSessionState::new(
+                Arc::clone(&model.vk),
+                &model.weights,
+                cfg,
+                bdata,
+                trunk_pinned,
+                kv_pinned,
+                vmax,
+            ) {
+                Ok(bs) => Some(bs),
+                Err(e) => {
+                    if let Some(sb) = state_buf {
+                        model.vk.free_buffer(sb);
+                    }
+                    for kb in kv_bufs {
+                        model.vk.free_buffer(kb);
+                    }
+                    if let Some(mm) = moe_meta_buf {
+                        model.vk.free_buffer(mm);
+                    }
+                    model.vk.free_buffer(act_buf);
+                    model.vk.free_buffer(io_buf);
+                    model.vk.free_buffer(logits_dev_buf);
+                    model.vk.free_buffer(argmax_val_buf);
+                    model.vk.free_buffer(argmax_idx_buf);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             max_ctx: effective_ctx,
             pos: 0,
@@ -1466,6 +1807,7 @@ impl Qwen35VulkanSession {
             handoff_staging: None,
             pending_staging: None,
             last_handoff_phases: HandoffPhaseTimings::default(),
+            bounded_moe,
             logits_valid: false,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
@@ -1473,6 +1815,9 @@ impl Qwen35VulkanSession {
     }
 
     pub fn reset(&mut self) {
+        if let Some(bs) = &mut self.bounded_moe {
+            bs.expert_cache.cancel_all_prefetches();
+        }
         self.pos = 0;
         self.rope_delta = 0;
         self.verify_pending_batch = 0;
@@ -1661,9 +2006,11 @@ impl Qwen35VulkanSession {
         let mut sc_idx = 0u32;
         let max_submit_macs = vk.max_submit_macs();
         let mut accum_macs = 0u64;
+        let is_bounded_moe = m.moe_mode == Qwen35MoeMode::AegonBounded;
+        let mut pending_lookahead_from_layer: Option<usize> = None;
         for (l_idx, layer) in m.layers.iter().enumerate() {
             let l_macs = qwen35_layer_macs(cfg, layer, b, pos0);
-            if accum_macs > 0 && accum_macs.saturating_add(l_macs) > max_submit_macs {
+            if !is_bounded_moe && accum_macs > 0 && accum_macs.saturating_add(l_macs) > max_submit_macs {
                 vk.split_submit()?;
                 accum_macs = 0;
             }
@@ -2216,6 +2563,709 @@ impl Qwen35VulkanSession {
                     vk.barrier();
                     if prof { vk.prof_mark("moe_red"); }
                 }
+                VkFfnSpec::AegonMoeResident {
+                    router_slab_idx,
+                    router_vec4,
+                    bias_f32,
+                    res: res_layer,
+                    shared,
+                } => {
+                    let moe_cfg = cfg.moe.as_ref().expect("MoE layer requires moe config");
+                    let moe_meta = self.moe_meta_buf.as_ref().expect("MoE layer requires moe_meta_buf");
+                    let pipes = m.moe_slot_pipes.as_ref().expect("AegonMoeResident requires moe_slot_pipes");
+                    let lut_buf = m.moe_lut_buf.as_ref().expect("AegonMoeResident requires moe_lut_buf");
+                    let router_slab = &m.slabs[*router_slab_idx];
+                    let num_exp_u = moe_cfg.num_experts as u32;
+                    let top_k_u = moe_cfg.top_k as u32;
+                    let exp_inter_u = moe_cfg.expert_intermediate as u32;
+
+                    if let Some(sh) = shared {
+                        let sh_in = if sh.gate.had_log2 > 0 {
+                            vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, sh.gate.had_log2)?;
+                            vk.barrier();
+                            self.off_rot
+                        } else {
+                            self.off_norm
+                        };
+                        vk.dispatch_mat_verify_glu(
+                            &m.slabs[sh.gu_slab_idx],
+                            &sh.gate,
+                            &sh.up,
+                            &self.act_buf,
+                            &self.act_buf,
+                            sh_in / 4,
+                            self.off_mlp_act,
+                            self.off_mlp_up,
+                            b_u,
+                            sh.gate.rows,
+                            0,
+                        )?;
+                    }
+                    vk.dispatch(
+                        &vk.p_f32_gemv,
+                        &[router_slab, &self.act_buf, &self.act_buf],
+                        &F32GemvPush {
+                            rows: num_exp_u,
+                            cols: hs_u,
+                            w_vec4_off: *router_vec4,
+                            x_vec4_off: self.off_norm / 4,
+                            y_f32_off: self.off_router_logits,
+                        },
+                        num_exp_u, b_u, 1,
+                    )?;
+                    vk.barrier();
+                    if prof { vk.prof_mark("moe_route"); }
+
+                    vk.dispatch(
+                        &vk.p_moe_topk,
+                        &[&self.act_buf, router_slab, moe_meta, moe_meta],
+                        &MoeTopkPush {
+                            num_experts: num_exp_u,
+                            top_k: top_k_u,
+                            logits_off: self.off_router_logits,
+                            bias_off: *bias_f32,
+                            ids_off: self.moe_ids_u32,
+                            weights_off: self.moe_w_f32,
+                            routed_scaling: moe_cfg.routed_scaling,
+                            norm_eps: moe_cfg.norm_eps,
+                        },
+                        b_u, 1, 1,
+                    )?;
+                    if let Some(sh) = shared {
+                        let sh_down_x = if sh.down.had_log2 > 0 {
+                            vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, b_u * sh.down.cols, sh.down.had_log2)?;
+                            vk.barrier();
+                            self.off_rot
+                        } else {
+                            self.off_mlp_act
+                        };
+                        vk.dispatch_mat_verify(
+                            &m.slabs[sh.down_slab_idx],
+                            &sh.down,
+                            None,
+                            &self.act_buf,
+                            &self.act_buf,
+                            sh_down_x / 4,
+                            self.off_o,
+                            b_u,
+                            sh.down.rows,
+                            1.0,
+                            0,
+                            0,
+                        )?;
+                    }
+                    vk.barrier();
+
+                    dispatch_aegon_resident_decode(
+                        vk,
+                        pipes,
+                        &m.moe_expert_layouts,
+                        &m.moe_slabs,
+                        lut_buf,
+                        &self.act_buf,
+                        moe_meta,
+                        res_layer,
+                        hs_u,
+                        exp_inter_u,
+                        top_k_u,
+                        b_u,
+                        self.off_norm,
+                        self.off_rot,
+                        self.off_moe_mid,
+                        self.off_moe_mid_rot,
+                        self.off_moe_out,
+                        self.moe_ids_u32,
+                        self.moe_w_f32,
+                        shared.is_some(),
+                        self.off_o,
+                        prof,
+                    )?;
+                }
+                VkFfnSpec::AegonMoeBounded {
+                    router_slab_idx,
+                    router_vec4,
+                    bias_f32,
+                    had_log2,
+                    shared,
+                } => {
+                    let moe_cfg = cfg.moe.as_ref().expect("MoE layer requires moe config");
+                    let moe_meta = self.moe_meta_buf.as_ref().expect("MoE layer requires moe_meta_buf");
+                    let pipes = m.moe_slot_pipes.as_ref().expect("AegonMoeBounded requires moe_slot_pipes");
+                    let bdata = m.bounded_moe.as_ref().expect("AegonMoeBounded requires bounded_moe");
+                    let bs = self.bounded_moe.as_mut().expect("AegonMoeBounded session state");
+                    let router_slab = &m.slabs[*router_slab_idx];
+                    let num_exp_u = moe_cfg.num_experts as u32;
+                    let top_k = moe_cfg.top_k;
+                    let top_k_u = top_k as u32;
+                    let exp_inter_u = moe_cfg.expert_intermediate as u32;
+                    let en = &bdata.expert_names[l_idx];
+                    let t_rec0 = if bs.profile { Some(std::time::Instant::now()) } else { None };
+
+                    if let Some(sh) = shared {
+                        let sh_in = if sh.gate.had_log2 > 0 {
+                            vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, sh.gate.had_log2)?;
+                            vk.barrier();
+                            self.off_rot
+                        } else {
+                            self.off_norm
+                        };
+                        vk.dispatch_mat_verify_glu(
+                            &m.slabs[sh.gu_slab_idx],
+                            &sh.gate,
+                            &sh.up,
+                            &self.act_buf,
+                            &self.act_buf,
+                            sh_in / 4,
+                            self.off_mlp_act,
+                            self.off_mlp_up,
+                            b_u,
+                            sh.gate.rows,
+                            0,
+                        )?;
+                    }
+                    vk.dispatch(
+                        &vk.p_f32_gemv,
+                        &[router_slab, &self.act_buf, &self.act_buf],
+                        &F32GemvPush {
+                            rows: num_exp_u,
+                            cols: hs_u,
+                            w_vec4_off: *router_vec4,
+                            x_vec4_off: self.off_norm / 4,
+                            y_f32_off: self.off_router_logits,
+                        },
+                        num_exp_u, b_u, 1,
+                    )?;
+                    vk.barrier();
+
+                    vk.dispatch(
+                        &vk.p_moe_topk,
+                        &[&self.act_buf, router_slab, moe_meta, moe_meta],
+                        &MoeTopkPush {
+                            num_experts: num_exp_u,
+                            top_k: top_k_u,
+                            logits_off: self.off_router_logits,
+                            bias_off: *bias_f32,
+                            ids_off: self.moe_ids_u32,
+                            weights_off: self.moe_w_f32,
+                            routed_scaling: moe_cfg.routed_scaling,
+                            norm_eps: moe_cfg.norm_eps,
+                        },
+                        b_u, 1, 1,
+                    )?;
+                    if let Some(sh) = shared {
+                        let sh_down_x = if sh.down.had_log2 > 0 {
+                            vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, b_u * sh.down.cols, sh.down.had_log2)?;
+                            vk.barrier();
+                            self.off_rot
+                        } else {
+                            self.off_mlp_act
+                        };
+                        vk.dispatch_mat_verify(
+                            &m.slabs[sh.down_slab_idx],
+                            &sh.down,
+                            None,
+                            &self.act_buf,
+                            &self.act_buf,
+                            sh_down_x / 4,
+                            self.off_o,
+                            b_u,
+                            sh.down.rows,
+                            1.0,
+                            0,
+                            0,
+                        )?;
+                    }
+                    vk.barrier();
+
+                    let routed_in = if *had_log2 > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, *had_log2)?;
+                        vk.barrier();
+                        self.off_rot
+                    } else {
+                        self.off_norm
+                    };
+
+                    // Read back selected expert IDs (and post-attn residual h for L+1 lookahead when B=1).
+                    vk.barrier_transfer();
+                    vk.cmd_copy(
+                        moe_meta,
+                        self.moe_ids_u32 as usize * 4,
+                        &bs.decode_io,
+                        bs.io_ids_u32 as usize * 4,
+                        b * top_k * 4,
+                    );
+                    let next_has_experts = b == 1
+                        && bs.lookahead
+                        && (l_idx + 1) < bdata.expert_names.len()
+                        && bdata.expert_names[l_idx + 1].has_experts;
+                    if next_has_experts {
+                        vk.cmd_copy(
+                            &self.act_buf,
+                            self.off_h as usize * 4,
+                            &bs.decode_io,
+                            bs.io_pred_h_f32 as usize * 4,
+                            hs * 4,
+                        );
+                    }
+                    if let Some(t) = t_rec0 {
+                        bs.prof_rec_ns += t.elapsed().as_nanos() as u64;
+                    }
+
+                    // Submit fused (prev experts + this trunk + router) and wait; overlap L-1->L lookahead.
+                    let t_w = if bs.profile { Some(std::time::Instant::now()) } else { None };
+                    if let Some(prev_l) = pending_lookahead_from_layer.take() {
+                        vk.submit_async()?;
+                        bs.expert_cache.retire_stale_prefetches(prev_l);
+                        bs.submit_next_layer_lookahead(
+                            &m.weights,
+                            bdata,
+                            prev_l,
+                            eps,
+                            moe_cfg.num_experts,
+                            top_k,
+                        );
+                        vk.wait_fence()?;
+                    } else {
+                        vk.submit_and_wait()?;
+                    }
+                    if let Some(t) = t_w {
+                        bs.prof_wait_ns += t.elapsed().as_nanos() as u64;
+                    }
+                    bs.expert_cache.finish_dgpu_demotes();
+                    bs.expert_cache.release_pf_staging();
+
+                    let t_r = if bs.profile { Some(std::time::Instant::now()) } else { None };
+                    let n_ids = b * top_k;
+                    unsafe {
+                        let src = (bs.decode_io.mapped as *const u32).add(bs.io_ids_u32 as usize);
+                        ptr::copy_nonoverlapping(src, bs.route_ids_host.as_mut_ptr(), n_ids);
+                        if next_has_experts {
+                            let psrc = (bs.decode_io.mapped as *const f32).add(bs.io_pred_h_f32 as usize);
+                            ptr::copy_nonoverlapping(psrc, bs.pred_hidden.as_mut_ptr(), hs);
+                        }
+                    }
+                    if let Some(t) = t_r {
+                        bs.prof_read_ids_ns += t.elapsed().as_nanos() as u64;
+                    }
+                    if next_has_experts {
+                        pending_lookahead_from_layer = Some(l_idx);
+                    }
+
+                    let can_single_fit = if b == 1
+                        && (vk.is_uma || top_k <= bs.expert_cache.miss_chunk_cap)
+                    {
+                        if let Some([c0, c1]) = bs.expert_cache.cache.class_capacities() {
+                            let mut n0 = 0usize;
+                            let mut n1 = 0usize;
+                            for &eid in &bs.route_ids_host[..top_k] {
+                                if bs.expert_cache.cache.class_of(l_idx, eid) == 0 {
+                                    n0 += 1;
+                                } else {
+                                    n1 += 1;
+                                }
+                            }
+                            n0 <= c0 && n1 <= c1
+                        } else {
+                            top_k <= bs.expert_cache.cache.capacity()
+                        }
+                    } else {
+                        false
+                    };
+
+                    if can_single_fit {
+                        let t_p = if bs.profile { Some(std::time::Instant::now()) } else { None };
+                        let hit_mask = bs.expert_cache.plan_resolve(
+                            &m.weights,
+                            l_idx,
+                            en,
+                            &bs.route_ids_host[..top_k],
+                            &mut bs.exp_locs[..top_k],
+                            &mut bs.stg_copies,
+                            &mut bs.pending_slots,
+                            &mut bs.miss_jobs,
+                        )?;
+                        if let Some(t) = t_p {
+                            bs.prof_plan_ns += t.elapsed().as_nanos() as u64;
+                        }
+                        bs.pf_stg_copies.clear();
+
+                        let do_overlap = bs.overlap_decode
+                            && hit_mask != 0
+                            && (!bs.miss_jobs.is_empty() || !bs.pending_slots.is_empty());
+
+                        if do_overlap {
+                            // Batch A: dispatch T1 hits asynchronously while CPU loads pending + misses.
+                            let t_rec_a = if bs.profile { Some(std::time::Instant::now()) } else { None };
+                            let mut raw_hits: Vec<(u32, usize, usize, ExpertDType)> = Vec::with_capacity(top_k);
+                            for k in 0..top_k {
+                                if ((hit_mask >> k) & 1) != 0 {
+                                    let eid = bs.route_ids_host[k] as usize;
+                                    let (sl, off) = bs.exp_locs[k];
+                                    raw_hits.push((k as u32, sl, off, en.dtype_of(eid)));
+                                }
+                            }
+                            let hit_buckets = pack_decode_buckets(&raw_hits, &mut bs.entries_host);
+                            let ent_bytes = bs.entries_host.len() * 4;
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    bs.entries_host.as_ptr() as *const u8,
+                                    bs.decode_io.mapped.add(bs.io_entries_u32 as usize * 4),
+                                    ent_bytes,
+                                );
+                            }
+                            vk.begin_batch()?;
+                            let (ent_buf, ent_base_u32) = if vk.is_uma {
+                                (&bs.decode_io, bs.io_entries_u32)
+                            } else {
+                                vk.cmd_copy(
+                                    &bs.decode_io,
+                                    bs.io_entries_u32 as usize * 4,
+                                    &bs.decode_dev_entries,
+                                    0,
+                                    ent_bytes,
+                                );
+                                vk.barrier_transfer();
+                                (&bs.decode_dev_entries, 0u32)
+                            };
+                            record_bounded_decode_buckets(
+                                vk,
+                                pipes,
+                                &m.moe_expert_layouts,
+                                &bs.expert_cache.slabs,
+                                &self.act_buf,
+                                moe_meta,
+                                ent_buf,
+                                ent_base_u32,
+                                &hit_buckets,
+                                *had_log2,
+                                hs_u,
+                                exp_inter_u,
+                                top_k_u,
+                                b_u,
+                                routed_in,
+                                self.off_moe_mid,
+                                self.off_moe_mid_rot,
+                                self.off_moe_out,
+                                self.moe_w_f32,
+                            )?;
+                            if let Some(t) = t_rec_a {
+                                bs.prof_rec_ns += t.elapsed().as_nanos() as u64;
+                            }
+                            vk.submit_async()?;
+
+                            // Overlap CPU miss/prefetch I/O with Batch A GPU execution.
+                            let t_io = if bs.profile { Some(std::time::Instant::now()) } else { None };
+                            for info in bs.pending_slots.drain(..) {
+                                bs.expert_cache.finish_pending_slot(
+                                    &m.weights,
+                                    l_idx,
+                                    en,
+                                    info,
+                                    &mut bs.pf_stg_copies,
+                                )?;
+                            }
+                            if !bs.miss_jobs.is_empty() {
+                                bs.expert_cache.execute_miss_jobs(&bs.pool, &bs.miss_jobs)?;
+                            }
+                            if let Some(t) = t_io {
+                                bs.prof_miss_io_ns += t.elapsed().as_nanos() as u64;
+                            }
+                            let t_wa = if bs.profile { Some(std::time::Instant::now()) } else { None };
+                            vk.wait_fence()?;
+                            if let Some(t) = t_wa {
+                                bs.prof_wait_ns += t.elapsed().as_nanos() as u64;
+                            }
+
+                            // Batch B: upload miss staging (dGPU) + dispatch miss slots (stays open!).
+                            let t_rec_b = if bs.profile { Some(std::time::Instant::now()) } else { None };
+                            vk.begin_batch()?;
+                            if !vk.is_uma && (!bs.stg_copies.is_empty() || !bs.pf_stg_copies.is_empty()) {
+                                bs.expert_cache
+                                    .record_dgpu_demote_copies(&bs.stg_copies, &bs.pf_stg_copies);
+                                for c in &bs.stg_copies {
+                                    vk.cmd_copy(
+                                        &bs.expert_cache.staging,
+                                        c.src_off,
+                                        &bs.expert_cache.slabs[c.dst_slab],
+                                        c.dst_off,
+                                        c.len,
+                                    );
+                                }
+                                for c in &bs.pf_stg_copies {
+                                    vk.cmd_copy(
+                                        &bs.expert_cache.prefetch_staging,
+                                        c.src_off,
+                                        &bs.expert_cache.slabs[c.dst_slab],
+                                        c.dst_off,
+                                        c.len,
+                                    );
+                                }
+                                vk.barrier_transfer();
+                            }
+                            let mut raw_misses: Vec<(u32, usize, usize, ExpertDType)> = Vec::with_capacity(top_k);
+                            for k in 0..top_k {
+                                if ((hit_mask >> k) & 1) == 0 {
+                                    let eid = bs.route_ids_host[k] as usize;
+                                    let (sl, off) = bs.exp_locs[k];
+                                    raw_misses.push((k as u32, sl, off, en.dtype_of(eid)));
+                                }
+                            }
+                            let miss_buckets = pack_decode_buckets(&raw_misses, &mut bs.entries_host);
+                            let ent_bytes = bs.entries_host.len() * 4;
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    bs.entries_host.as_ptr() as *const u8,
+                                    bs.decode_io.mapped.add(bs.io_entries_u32 as usize * 4),
+                                    ent_bytes,
+                                );
+                            }
+                            let (ent_buf, ent_base_u32) = if vk.is_uma {
+                                (&bs.decode_io, bs.io_entries_u32)
+                            } else {
+                                vk.cmd_copy(
+                                    &bs.decode_io,
+                                    bs.io_entries_u32 as usize * 4,
+                                    &bs.decode_dev_entries,
+                                    0,
+                                    ent_bytes,
+                                );
+                                vk.barrier_transfer();
+                                (&bs.decode_dev_entries, 0u32)
+                            };
+                            record_bounded_decode_buckets(
+                                vk,
+                                pipes,
+                                &m.moe_expert_layouts,
+                                &bs.expert_cache.slabs,
+                                &self.act_buf,
+                                moe_meta,
+                                ent_buf,
+                                ent_base_u32,
+                                &miss_buckets,
+                                *had_log2,
+                                hs_u,
+                                exp_inter_u,
+                                top_k_u,
+                                b_u,
+                                routed_in,
+                                self.off_moe_mid,
+                                self.off_moe_mid_rot,
+                                self.off_moe_out,
+                                self.moe_w_f32,
+                            )?;
+                            if let Some(t) = t_rec_b {
+                                bs.prof_rec_ns += t.elapsed().as_nanos() as u64;
+                            }
+                        } else {
+                            // Single-batch path: finish any misses/prefetches, then dispatch all top_k
+                            // slots into one batch that stays open into reduce + next layer's trunk!
+                            let t_io = if bs.profile { Some(std::time::Instant::now()) } else { None };
+                            for info in bs.pending_slots.drain(..) {
+                                bs.expert_cache.finish_pending_slot(
+                                    &m.weights,
+                                    l_idx,
+                                    en,
+                                    info,
+                                    &mut bs.pf_stg_copies,
+                                )?;
+                            }
+                            if !bs.miss_jobs.is_empty() {
+                                bs.expert_cache.execute_miss_jobs(&bs.pool, &bs.miss_jobs)?;
+                            }
+                            if let Some(t) = t_io {
+                                bs.prof_miss_io_ns += t.elapsed().as_nanos() as u64;
+                            }
+                            let t_rec_s = if bs.profile { Some(std::time::Instant::now()) } else { None };
+                            vk.begin_batch()?;
+                            if !vk.is_uma && (!bs.stg_copies.is_empty() || !bs.pf_stg_copies.is_empty()) {
+                                bs.expert_cache
+                                    .record_dgpu_demote_copies(&bs.stg_copies, &bs.pf_stg_copies);
+                                for c in &bs.stg_copies {
+                                    vk.cmd_copy(
+                                        &bs.expert_cache.staging,
+                                        c.src_off,
+                                        &bs.expert_cache.slabs[c.dst_slab],
+                                        c.dst_off,
+                                        c.len,
+                                    );
+                                }
+                                for c in &bs.pf_stg_copies {
+                                    vk.cmd_copy(
+                                        &bs.expert_cache.prefetch_staging,
+                                        c.src_off,
+                                        &bs.expert_cache.slabs[c.dst_slab],
+                                        c.dst_off,
+                                        c.len,
+                                    );
+                                }
+                                vk.barrier_transfer();
+                            }
+                            let mut raw_all: Vec<(u32, usize, usize, ExpertDType)> = Vec::with_capacity(top_k);
+                            for k in 0..top_k {
+                                let eid = bs.route_ids_host[k] as usize;
+                                let (sl, off) = bs.exp_locs[k];
+                                raw_all.push((k as u32, sl, off, en.dtype_of(eid)));
+                            }
+                            let all_buckets = pack_decode_buckets(&raw_all, &mut bs.entries_host);
+                            let ent_bytes = bs.entries_host.len() * 4;
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    bs.entries_host.as_ptr() as *const u8,
+                                    bs.decode_io.mapped.add(bs.io_entries_u32 as usize * 4),
+                                    ent_bytes,
+                                );
+                            }
+                            let (ent_buf, ent_base_u32) = if vk.is_uma {
+                                (&bs.decode_io, bs.io_entries_u32)
+                            } else {
+                                vk.cmd_copy(
+                                    &bs.decode_io,
+                                    bs.io_entries_u32 as usize * 4,
+                                    &bs.decode_dev_entries,
+                                    0,
+                                    ent_bytes,
+                                );
+                                vk.barrier_transfer();
+                                (&bs.decode_dev_entries, 0u32)
+                            };
+                            record_bounded_decode_buckets(
+                                vk,
+                                pipes,
+                                &m.moe_expert_layouts,
+                                &bs.expert_cache.slabs,
+                                &self.act_buf,
+                                moe_meta,
+                                ent_buf,
+                                ent_base_u32,
+                                &all_buckets,
+                                *had_log2,
+                                hs_u,
+                                exp_inter_u,
+                                top_k_u,
+                                b_u,
+                                routed_in,
+                                self.off_moe_mid,
+                                self.off_moe_mid_rot,
+                                self.off_moe_out,
+                                self.moe_w_f32,
+                            )?;
+                            if let Some(t) = t_rec_s {
+                                bs.prof_rec_ns += t.elapsed().as_nanos() as u64;
+                            }
+                        }
+                    } else {
+                        // Speculative verify (B=2..8) or tiny-cache multi-wave fallback for B=1.
+                        let mut eid_to_slots: Vec<Vec<u32>> = vec![Vec::new(); moe_cfg.num_experts];
+                        for slot_idx in 0..n_ids {
+                            let eid = bs.route_ids_host[slot_idx] as usize;
+                            eid_to_slots[eid].push(slot_idx as u32);
+                        }
+                        let mut unique_eids: Vec<usize> = Vec::new();
+                        let mut unique_u32: Vec<u32> = Vec::new();
+                        for (eid, slots) in eid_to_slots.iter().enumerate() {
+                            if !slots.is_empty() {
+                                unique_eids.push(eid);
+                                unique_u32.push(eid as u32);
+                            }
+                        }
+                        bs.expert_cache.prepare_layer_prefetches(l_idx, &unique_u32);
+                        let waves = bs.expert_cache.partition_waves(l_idx, &unique_eids);
+                        let io_entries_u32 = bs.io_entries_u32;
+                        let mut wave_entries_host: Vec<u32> = Vec::with_capacity(n_ids * 2);
+                        vk.begin_batch()?;
+                        for (wi, wave) in waves.iter().enumerate() {
+                            resolve_bounded_wave_and_run(
+                                vk,
+                                &m.weights,
+                                l_idx,
+                                en,
+                                wave,
+                                bs,
+                                true,
+                                |vk, ec, decode_io, decode_dev_entries, ready, _is_last_chunk| {
+                                    let mut raw: Vec<(u32, usize, usize, ExpertDType)> = Vec::new();
+                                    for &(sl, off, eid, dt) in ready {
+                                        for &slot_idx in &eid_to_slots[eid] {
+                                            raw.push((slot_idx, sl, off, dt));
+                                        }
+                                    }
+                                    let buckets = pack_decode_buckets(&raw, &mut wave_entries_host);
+                                    let ent_bytes = wave_entries_host.len() * 4;
+                                    unsafe {
+                                        ptr::copy_nonoverlapping(
+                                            wave_entries_host.as_ptr() as *const u8,
+                                            decode_io.mapped.add(io_entries_u32 as usize * 4),
+                                            ent_bytes,
+                                        );
+                                    }
+                                    let (ent_buf, ent_base_u32) = if vk.is_uma {
+                                        (decode_io, io_entries_u32)
+                                    } else {
+                                        vk.cmd_copy(
+                                            decode_io,
+                                            io_entries_u32 as usize * 4,
+                                            decode_dev_entries,
+                                            0,
+                                            ent_bytes,
+                                        );
+                                        vk.barrier_transfer();
+                                        (decode_dev_entries, 0u32)
+                                    };
+                                    record_bounded_decode_buckets(
+                                        vk,
+                                        pipes,
+                                        &m.moe_expert_layouts,
+                                        &ec.slabs,
+                                        &self.act_buf,
+                                        moe_meta,
+                                        ent_buf,
+                                        ent_base_u32,
+                                        &buckets,
+                                        *had_log2,
+                                        hs_u,
+                                        exp_inter_u,
+                                        top_k_u,
+                                        b_u,
+                                        routed_in,
+                                        self.off_moe_mid,
+                                        self.off_moe_mid_rot,
+                                        self.off_moe_out,
+                                        self.moe_w_f32,
+                                    )
+                                },
+                            )?;
+                            if wi + 1 < waves.len() {
+                                let t_w = if bs.profile { Some(std::time::Instant::now()) } else { None };
+                                vk.submit_and_wait()?;
+                                if let Some(t) = t_w {
+                                    bs.prof_wait_ns += t.elapsed().as_nanos() as u64;
+                                }
+                                bs.expert_cache.finish_dgpu_demotes();
+                                bs.expert_cache.release_pf_staging();
+                                vk.begin_batch()?;
+                            }
+                        }
+                        bs.expert_cache.retire_layer_predictions(l_idx);
+                    }
+
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_moe_reduce,
+                        &[&self.act_buf, &self.act_buf],
+                        &MoeReducePush {
+                            hs: hs_u,
+                            top_k: top_k_u,
+                            moe_out_off: self.off_moe_out,
+                            shared_off: if shared.is_some() { self.off_o } else { u32::MAX },
+                            dst_off: self.off_o,
+                            batch: b_u,
+                        },
+                        (hs_u + 63) / 64, b_u, 1,
+                    )?;
+                    vk.barrier();
+                    accum_macs = 0;
+                    bs.prof_layers += 1;
+                }
             }
 
             // Fused optional post_ffn RMSNorm + residual add (h += o) + next layer's attn_norm (or final_norm on last layer)!
@@ -2273,7 +3323,7 @@ impl Qwen35VulkanSession {
             let lm_macs = (cfg.vocab_size as u64)
                 .saturating_mul(hs as u64)
                 .saturating_mul(b as u64);
-            if accum_macs > 0 && accum_macs.saturating_add(lm_macs) > max_submit_macs {
+            if !is_bounded_moe && accum_macs > 0 && accum_macs.saturating_add(lm_macs) > max_submit_macs {
                 vk.split_submit()?;
             }
             if m.layers.is_empty() {
@@ -2381,9 +3431,26 @@ impl Qwen35VulkanSession {
             vk.cmd_copy(aux_dev, 0, aux_host, 0, b * self.aux_layers.len() * hs * 4);
         }
         let _ = q_u;
+        let _ = pending_lookahead_from_layer.take();
         let t_cpu2 = if prof { Some(std::time::Instant::now()) } else { None };
+        let t_final_w = if self.bounded_moe.as_ref().is_some_and(|bs| bs.profile) {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
 
         vk.submit_and_wait()?;
+        if let Some(bs) = &mut self.bounded_moe {
+            if let Some(t) = t_final_w {
+                bs.prof_wait_ns += t.elapsed().as_nanos() as u64;
+            }
+            bs.expert_cache.finish_dgpu_demotes();
+            bs.expert_cache.release_pf_staging();
+            bs.prof_tokens += b as u64;
+            let pinned = m.device_bytes() as u64
+                + bs.expert_cache.slabs.iter().map(|s| s.size as u64).sum::<u64>();
+            bs.expert_cache.maybe_check_t2_pressure(pinned);
+        }
         let t_cpu3 = if prof { Some(std::time::Instant::now()) } else { None };
         self.pos += b;
         self.verify_pending_batch = if set_pending_verify { b } else { 0 };
@@ -2744,7 +3811,10 @@ impl Qwen35VulkanSession {
 
         // Allocate temporary batched activation buffer (cap 4B, MoE, and aux-tapped prefill to 64 tok/submit
         // so thermally clamped mobile GPUs never trip Android's watchdog and aux scratch stays <= 2.5 MiB)
-        let default_batch = if cfg.hidden_size >= 2560 || cfg.moe.is_some() || aux_sink.is_some() {
+        let is_bounded_moe = m.moe_mode == Qwen35MoeMode::AegonBounded;
+        let default_batch = if is_bounded_moe {
+            32
+        } else if cfg.hidden_size >= 2560 || cfg.moe.is_some() || aux_sink.is_some() {
             64
         } else {
             PREFILL_BATCH
@@ -2813,6 +3883,22 @@ impl Qwen35VulkanSession {
         } else {
             None
         };
+        let (batch_meta_io, batch_meta_dev, bm_desc_u32, bm_read_ids_u32) =
+            if is_bounded_moe {
+                let moe = cfg.moe.as_ref().expect("bounded prefill requires moe config");
+                let desc_u32 = align16((bmax * moe.top_k) as u32);
+                let read_ids_u32 = align16(desc_u32 + (moe.num_experts * 3) as u32);
+                let io_words = align16(read_ids_u32 + (bmax * moe.top_k) as u32).max(64);
+                let io_b = vk.alloc_buffer(io_words as usize * 4, true)?;
+                let dev_b = if !vk.is_uma {
+                    Some(vk.alloc_buffer(read_ids_u32.max(64) as usize * 4, false)?)
+                } else {
+                    None
+                };
+                (Some(io_b), dev_b, desc_u32, read_ids_u32)
+            } else {
+                (None, None, 0u32, 0u32)
+            };
         let batch_aux_dev = if aux_sink.is_some() {
             Some(vk.alloc_buffer(bmax * n_aux * hs * 4, false)?)
         } else {
@@ -2906,7 +3992,7 @@ impl Qwen35VulkanSession {
                 let mut accum_macs = 0u64;
                 for (l_idx, layer) in m.layers.iter().enumerate() {
                     let l_macs = qwen35_layer_macs(cfg, layer, b, pos0);
-                    if accum_macs > 0 && accum_macs.saturating_add(l_macs) > max_submit_macs {
+                    if !is_bounded_moe && accum_macs > 0 && accum_macs.saturating_add(l_macs) > max_submit_macs {
                         vk.split_submit()?;
                         accum_macs = 0;
                     }
@@ -3374,6 +4460,331 @@ impl Qwen35VulkanSession {
                             )?;
                             vk.barrier();
                         }
+                        VkFfnSpec::AegonMoeResident {
+                            router_slab_idx,
+                            router_vec4,
+                            bias_f32,
+                            res: res_layer,
+                            shared,
+                        } => {
+                            let moe_cfg = cfg.moe.as_ref().expect("MoE layer requires moe config");
+                            let moe_meta = batch_moe_meta.as_ref().expect("MoE layer requires batch_moe_meta");
+                            let pipes = m.moe_slot_pipes.as_ref().expect("AegonMoeResident requires moe_slot_pipes");
+                            let lut_buf = m.moe_lut_buf.as_ref().expect("AegonMoeResident requires moe_lut_buf");
+                            let router_slab = &m.slabs[*router_slab_idx];
+                            let num_exp_u = moe_cfg.num_experts as u32;
+                            let top_k_u = moe_cfg.top_k as u32;
+                            let exp_inter_u = moe_cfg.expert_intermediate as u32;
+
+                            if let Some(sh) = shared {
+                                let sh_in = vk.prepare_batch_input(
+                                    &batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, sh.gate.had_log2, &[&sh.gate, &sh.up],
+                                )?;
+                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.gate, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_gate, b_u, sh.gate.rows)?;
+                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.up, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_up, b_u, sh.up.rows)?;
+                            }
+                            vk.dispatch(
+                                &vk.p_f32_gemv,
+                                &[router_slab, &batch_act, &batch_act],
+                                &F32GemvPush {
+                                    rows: num_exp_u,
+                                    cols: hs_u,
+                                    w_vec4_off: *router_vec4,
+                                    x_vec4_off: b_norm / 4,
+                                    y_f32_off: b_router_logits,
+                                },
+                                num_exp_u, b_u, 1,
+                            )?;
+                            vk.barrier();
+
+                            vk.dispatch(
+                                &vk.p_moe_topk,
+                                &[&batch_act, router_slab, moe_meta, moe_meta],
+                                &MoeTopkPush {
+                                    num_experts: num_exp_u,
+                                    top_k: top_k_u,
+                                    logits_off: b_router_logits,
+                                    bias_off: *bias_f32,
+                                    ids_off: bm_ids_u32,
+                                    weights_off: bm_w_f32,
+                                    routed_scaling: moe_cfg.routed_scaling,
+                                    norm_eps: moe_cfg.norm_eps,
+                                },
+                                b_u, 1, 1,
+                            )?;
+                            if let Some(sh) = shared {
+                                let sh_cnt = b_u * sh.gate.rows;
+                                vk.dispatch(
+                                    &vk.p_act_mul,
+                                    &[&batch_act, &batch_act, &batch_act],
+                                    &ActMulPush { count: sh_cnt, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 },
+                                    (sh_cnt + 63) / 64, 1, 1,
+                                )?;
+                            }
+                            vk.barrier();
+
+                            vk.dispatch(
+                                &vk.p_moe_group,
+                                &[moe_meta, moe_meta],
+                                &MoeGroupPush {
+                                    num_experts: num_exp_u,
+                                    batch: b_u,
+                                    top_k: top_k_u,
+                                    ids_off: bm_ids_u32,
+                                    counts_off: bm_counts_u32,
+                                    slots_off: bm_slots_u32,
+                                },
+                                num_exp_u, 1, 1,
+                            )?;
+                            if let Some(sh) = shared {
+                                let sh_down_x = vk.prepare_batch_input(
+                                    &batch_act, &batch_q, &batch_m, b_act, b_rot, sh.down.cols, b_u, sh.down.had_log2, &[&sh.down],
+                                )?;
+                                vk.dispatch_mat_gemm(&m.slabs[sh.down_slab_idx], &sh.down, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_down_x, b_o, b_u, sh.down.rows)?;
+                            }
+                            vk.barrier();
+
+                            dispatch_aegon_resident_prefill(
+                                vk,
+                                pipes,
+                                &m.moe_expert_layouts,
+                                &m.moe_slabs,
+                                lut_buf,
+                                &batch_act,
+                                moe_meta,
+                                res_layer,
+                                hs_u,
+                                exp_inter_u,
+                                top_k_u,
+                                b_u,
+                                b_norm,
+                                b_rot,
+                                b_moe_mid,
+                                b_moe_mid_rot,
+                                b_moe_out,
+                                bm_ids_u32,
+                                bm_w_f32,
+                                bm_counts_u32,
+                                bm_slots_u32,
+                                shared.is_some(),
+                                b_o,
+                            )?;
+                        }
+                        VkFfnSpec::AegonMoeBounded {
+                            router_slab_idx,
+                            router_vec4,
+                            bias_f32,
+                            had_log2,
+                            shared,
+                        } => {
+                            let moe_cfg = cfg.moe.as_ref().expect("MoE layer requires moe config");
+                            let moe_meta = batch_moe_meta.as_ref().expect("MoE layer requires batch_moe_meta");
+                            let io_meta = batch_meta_io.as_ref().expect("AegonMoeBounded prefill requires batch_meta_io");
+                            let pipes = m.moe_slot_pipes.as_ref().expect("AegonMoeBounded requires moe_slot_pipes");
+                            let bdata = m.bounded_moe.as_ref().expect("AegonMoeBounded requires bounded_moe");
+                            let bs = self.bounded_moe.as_mut().expect("AegonMoeBounded session state");
+                            let router_slab = &m.slabs[*router_slab_idx];
+                            let num_exp_u = moe_cfg.num_experts as u32;
+                            let top_k = moe_cfg.top_k;
+                            let top_k_u = top_k as u32;
+                            let exp_inter_u = moe_cfg.expert_intermediate as u32;
+                            let en = &bdata.expert_names[l_idx];
+
+                            if let Some(sh) = shared {
+                                let sh_in = vk.prepare_batch_input(
+                                    &batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, sh.gate.had_log2, &[&sh.gate, &sh.up],
+                                )?;
+                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.gate, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_gate, b_u, sh.gate.rows)?;
+                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.up, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_up, b_u, sh.up.rows)?;
+                            }
+                            vk.dispatch(
+                                &vk.p_f32_gemv,
+                                &[router_slab, &batch_act, &batch_act],
+                                &F32GemvPush {
+                                    rows: num_exp_u,
+                                    cols: hs_u,
+                                    w_vec4_off: *router_vec4,
+                                    x_vec4_off: b_norm / 4,
+                                    y_f32_off: b_router_logits,
+                                },
+                                num_exp_u, b_u, 1,
+                            )?;
+                            vk.barrier();
+
+                            vk.dispatch(
+                                &vk.p_moe_topk,
+                                &[&batch_act, router_slab, moe_meta, moe_meta],
+                                &MoeTopkPush {
+                                    num_experts: num_exp_u,
+                                    top_k: top_k_u,
+                                    logits_off: b_router_logits,
+                                    bias_off: *bias_f32,
+                                    ids_off: bm_ids_u32,
+                                    weights_off: bm_w_f32,
+                                    routed_scaling: moe_cfg.routed_scaling,
+                                    norm_eps: moe_cfg.norm_eps,
+                                },
+                                b_u, 1, 1,
+                            )?;
+                            if let Some(sh) = shared {
+                                let sh_cnt = b_u * sh.gate.rows;
+                                vk.dispatch(
+                                    &vk.p_act_mul,
+                                    &[&batch_act, &batch_act, &batch_act],
+                                    &ActMulPush { count: sh_cnt, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 },
+                                    (sh_cnt + 63) / 64, 1, 1,
+                                )?;
+                            }
+                            vk.barrier();
+
+                            if let Some(sh) = shared {
+                                let sh_down_x = vk.prepare_batch_input(
+                                    &batch_act, &batch_q, &batch_m, b_act, b_rot, sh.down.cols, b_u, sh.down.had_log2, &[&sh.down],
+                                )?;
+                                vk.dispatch_mat_gemm(&m.slabs[sh.down_slab_idx], &sh.down, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_down_x, b_o, b_u, sh.down.rows)?;
+                                vk.barrier();
+                            }
+
+                            let routed_in = if *had_log2 > 0 {
+                                vk.cmd_fwht(&batch_act, &batch_act, b_norm, b_rot, b_u * hs_u, *had_log2)?;
+                                vk.barrier();
+                                b_rot
+                            } else {
+                                b_norm
+                            };
+
+                            vk.barrier_transfer();
+                            vk.cmd_copy(
+                                moe_meta,
+                                bm_ids_u32 as usize * 4,
+                                io_meta,
+                                bm_read_ids_u32 as usize * 4,
+                                b * top_k * 4,
+                            );
+                            vk.submit_and_wait()?;
+                            bs.expert_cache.finish_dgpu_demotes();
+                            bs.expert_cache.release_pf_staging();
+
+                            let n_ids = b * top_k;
+                            let mut route_ids = vec![0u32; n_ids];
+                            unsafe {
+                                let src = (io_meta.mapped as *const u32).add(bm_read_ids_u32 as usize);
+                                ptr::copy_nonoverlapping(src, route_ids.as_mut_ptr(), n_ids);
+                            }
+
+                            let mut per_eid: Vec<Vec<u32>> = vec![Vec::new(); moe_cfg.num_experts];
+                            for tok in 0..b {
+                                for k in 0..top_k {
+                                    let eid = route_ids[tok * top_k + k] as usize;
+                                    per_eid[eid].push(((tok as u32) << 8) | (k as u32));
+                                }
+                            }
+                            let mut flat_slots: Vec<u32> = Vec::with_capacity(n_ids);
+                            let mut eid_sbase_cnt: Vec<(u32, u32)> = vec![(0, 0); moe_cfg.num_experts];
+                            let mut unique_eids: Vec<usize> = Vec::new();
+                            let mut unique_u32: Vec<u32> = Vec::new();
+                            for (eid, sls) in per_eid.iter().enumerate() {
+                                if !sls.is_empty() {
+                                    let sbase = flat_slots.len() as u32;
+                                    flat_slots.extend_from_slice(sls);
+                                    eid_sbase_cnt[eid] = (sbase, sls.len() as u32);
+                                    unique_eids.push(eid);
+                                    unique_u32.push(eid as u32);
+                                }
+                            }
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    flat_slots.as_ptr() as *const u8,
+                                    io_meta.mapped,
+                                    flat_slots.len() * 4,
+                                );
+                            }
+
+                            bs.expert_cache.prepare_layer_prefetches(l_idx, &unique_u32);
+                            let waves = bs.expert_cache.partition_waves(l_idx, &unique_eids);
+                            let meta_words_buf = batch_meta_dev.as_ref().unwrap_or(io_meta);
+                            let mut desc_host: Vec<u32> = Vec::with_capacity(moe_cfg.num_experts * 3);
+
+                            vk.begin_batch()?;
+                            if let Some(dev_meta) = batch_meta_dev.as_ref() {
+                                vk.cmd_copy(io_meta, 0, dev_meta, 0, flat_slots.len() * 4);
+                                vk.barrier_transfer();
+                            }
+                            for (wi, wave) in waves.iter().enumerate() {
+                                resolve_bounded_wave_and_run(
+                                    vk,
+                                    &m.weights,
+                                    l_idx,
+                                    en,
+                                    wave,
+                                    bs,
+                                    false,
+                                    |vk, ec, _, _, ready, _is_last_chunk| {
+                                        let mut groups: Vec<BoundedPrefillGroup> =
+                                            Vec::with_capacity(ready.len());
+                                        for &(sl, off, eid, dt) in ready {
+                                            let (sbase, cnt) = eid_sbase_cnt[eid];
+                                            if cnt > 0 {
+                                                groups.push(BoundedPrefillGroup {
+                                                    slab_idx: sl,
+                                                    dtype: dt,
+                                                    byte_off: off,
+                                                    sbase,
+                                                    cnt,
+                                                });
+                                            }
+                                        }
+                                        record_bounded_prefill_groups(
+                                            vk,
+                                            pipes,
+                                            &m.moe_expert_layouts,
+                                            &ec.slabs,
+                                            &batch_act,
+                                            moe_meta,
+                                            meta_words_buf,
+                                            &groups,
+                                            &mut desc_host,
+                                            bm_desc_u32,
+                                            *had_log2,
+                                            hs_u,
+                                            exp_inter_u,
+                                            top_k_u,
+                                            b_u,
+                                            routed_in,
+                                            b_moe_mid,
+                                            b_moe_mid_rot,
+                                            b_moe_out,
+                                            bm_w_f32,
+                                            Some((io_meta, bm_desc_u32 as usize * 4)),
+                                        )
+                                    },
+                                )?;
+                                if wi + 1 < waves.len() {
+                                    vk.submit_and_wait()?;
+                                    bs.expert_cache.finish_dgpu_demotes();
+                                    bs.expert_cache.release_pf_staging();
+                                    vk.begin_batch()?;
+                                }
+                            }
+                            bs.expert_cache.retire_layer_predictions(l_idx);
+
+                            vk.barrier();
+                            vk.dispatch(
+                                &vk.p_moe_reduce,
+                                &[&batch_act, &batch_act],
+                                &MoeReducePush {
+                                    hs: hs_u,
+                                    top_k: top_k_u,
+                                    moe_out_off: b_moe_out,
+                                    shared_off: if shared.is_some() { b_o } else { u32::MAX },
+                                    dst_off: b_o,
+                                    batch: b_u,
+                                },
+                                (hs_u + 63) / 64, b_u, 1,
+                            )?;
+                            vk.barrier();
+                            accum_macs = 0;
+                        }
                     }
 
                     let (next_w2_slab, next_w2_off) = if l_idx + 1 < m.layers.len() {
@@ -3425,7 +4836,7 @@ impl Qwen35VulkanSession {
 
                 if is_final_chunk {
                     let lm_macs = (cfg.vocab_size as u64).saturating_mul(hs as u64);
-                    if accum_macs > 0 && accum_macs.saturating_add(lm_macs) > max_submit_macs {
+                    if !is_bounded_moe && accum_macs > 0 && accum_macs.saturating_add(lm_macs) > max_submit_macs {
                         vk.split_submit()?;
                     }
                 }
@@ -3527,6 +4938,16 @@ impl Qwen35VulkanSession {
                 }
 
                 vk.submit_and_wait()?;
+                if let Some(bs) = &mut self.bounded_moe {
+                    bs.expert_cache.finish_dgpu_demotes();
+                    bs.expert_cache.release_pf_staging();
+                    if is_final_chunk {
+                        bs.expert_cache.retire_stale_prefetches(usize::MAX);
+                        let pinned = m.device_bytes() as u64
+                            + bs.expert_cache.slabs.iter().map(|s| s.size as u64).sum::<u64>();
+                        bs.expert_cache.check_t2_pressure_now(pinned);
+                    }
+                }
                 self.pos += b;
                 self.verify_pending_batch = 0;
                 self.aux_verify_rows = 0;
@@ -3596,6 +5017,12 @@ impl Qwen35VulkanSession {
         vk.free_buffer(batch_q);
         vk.free_buffer(batch_m);
         if let Some(b) = batch_moe_meta {
+            vk.free_buffer(b);
+        }
+        if let Some(b) = batch_meta_io {
+            vk.free_buffer(b);
+        }
+        if let Some(b) = batch_meta_dev {
             vk.free_buffer(b);
         }
         if let Some(b) = batch_aux_dev {
@@ -5913,6 +7340,9 @@ impl KvStateHandoff for Qwen35VulkanSession {
 impl Drop for Qwen35VulkanSession {
     fn drop(&mut self) {
         let vk = &self.model.vk;
+        if let Some(mut bs) = self.bounded_moe.take() {
+            bs.destroy_buffers(vk);
+        }
         let z = || VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() };
         if let Some(b1) = self.state_buf.take() {
             if b1.buffer != 0 { vk.free_buffer(b1); }

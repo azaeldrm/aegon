@@ -1710,8 +1710,10 @@ static int32_t  g_xb_q2_sum_x3[MAX_PREFILL_B][512]       __attribute__((aligned(
 static uint16_t g_xb_q2g64_sc[MAX_PREFILL_B][512]        __attribute__((aligned(128))); // f16(0.5 * x_scale) for batched Q2_G64
 static int32_t  g_xb_q2g64_sum_even_x3[MAX_PREFILL_B][256] __attribute__((aligned(128)));
 static int32_t  g_xb_q2g64_sum_odd_x3[MAX_PREFILL_B][256]  __attribute__((aligned(128)));
-// 4 MB L2/DDR-cached batched prefill activation scratchpad (supports B=32 across Gemma 4 E4B & Qwen3.5-4B via phase overlay!)
-static uint8_t  g_prefill_l2[4096u * 1024u] __attribute__((aligned(128)));
+// 5.75 MB L2/DDR-cached batched prefill activation scratchpad:
+// supports B=32 across Gemma 4 E4B / Qwen3.5-4B / Qwen4-35B AND canonical
+// [B=32][top_k=16][hs=2048] f32 MoE reduction (Q4P_OFF_SCRATCH=1700 KB + 4096 KB = 5796 KB).
+static uint8_t  g_prefill_l2[5888u * 1024u] __attribute__((aligned(128)));
 // Q2_G32 / Q3_G32 shared quarter-packed activation buffers (cols up to 12288 -> 4 quarters x 3072 B):
 static int8_t   g_x_q2g[4][3072]    __attribute__((aligned(128)));
 static uint16_t g_x_q2g_sc_hf[384]  __attribute__((aligned(128))); // f16(0.5 * x_scale) for exact (2*dot - {3,7}*sum) HVX path!

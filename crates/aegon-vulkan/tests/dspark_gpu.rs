@@ -1213,7 +1213,8 @@ fn real_dspark_gpu_minicpm5_2b() {
 #[test]
 #[ignore]
 fn real_dspark_gpu_minicpm5_15b() {
-    run_real_pair(&REAL_PAIRS[1]);
+    // The references come from the original model, trained with 16 experts per token.
+    aegon_core::config::with_moe_top_k(Some(16), || run_real_pair(&REAL_PAIRS[1]));
 }
 
 #[test]

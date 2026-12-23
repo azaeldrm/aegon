@@ -614,19 +614,25 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         local_hf_dirs=("MiniCPM5-15B-A2.5B",),
         license=APACHE_2_0,
         has_upstream_license_file=False,
-        arch_blurb="Sparse MoE decoder (15B total / 2.5B active parameters).",
+        arch_blurb=(
+            "28-layer sparse MoE decoder (15B total / 2.5B active parameters; 160 experts per "
+            "MoE layer plus one shared expert; trained with 16 active per token, Aegon runs 12 by default)."
+        ),
         expected_arch_id=4,
-        files={"q3_m": "MiniCPM5-15B-A2.5B-q3_m.aegon"},
+        files={"q2_m": "MiniCPM5-15B-A2.5B-q2_m.aegon"},
         drafter=None,
         vision=None,
-        backends=("hexagon",),
+        backends=("hybrid", "hexagon", "vulkan"),
         backend_notes=(
-            "**Hexagon v75 only on 12 GB phones (`BENCHMARKS.md §O2, §O4`):** Vulkan and "
-            "Hybrid are refused by the memory guard (`6.5 GB` pinned GPU memory)."
+            "**All three backends run on 12 GB phones (`BENCHMARKS.md §U`).** Routed experts are "
+            "streamed from flash through a bounded cache, so speed depends on free RAM: the main "
+            "figures below come from a freshly restarted phone with background apps closed. "
+            "`AEGON_MOE_TOP_K=16` uses all trained experts (closer to the original, slower). Vulkan and "
+            "Hybrid refuse to load below about 3.3 GiB of free memory; Hexagon needs the least."
         ),
         benchmark=BenchmarkQuoteSpec(
-            section_kind="o2",
-            section_ref="§O2 / §O4",
+            section_kind="scoreboard",
+            section_ref="§0 / §U",
             lookup_key="MiniCPM5-15B-A2.5B",
             gguf_origin_note=False,
         ),

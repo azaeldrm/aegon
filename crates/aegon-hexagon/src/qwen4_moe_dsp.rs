@@ -51,10 +51,11 @@ use crate::{
 };
 
 const LAYERS_PER_SLAB: usize = 8; // 40 layers -> 5 slabs (~216 MB each)
-const EXPERT_CACHE_SLAB_BYTES: usize = 256 * 1024 * 1024;
-const PREFETCH_POOL_WORKERS: usize = 2;
+pub(crate) const EXPERT_CACHE_SLAB_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const PREFETCH_POOL_WORKERS: usize = 2;
 pub(crate) const Q4_PREFILL_MAX_B: usize = 32;
 const Q4_PREFILL_L2_BYTES: usize = 4096 * 1024;
+const Q4_PREFILL_CANONICAL_L2_BYTES: usize = 5888 * 1024;
 const Q4P_OFF_SCRATCH: usize = 1700 * 1024;
 pub(crate) const Q4_PREFILL_MISS_CHUNK: usize = 11; // keeps FastRPC n_in + n_out <= 16 even with n_out = 3
 pub(crate) const MAX_VERIFY_BATCH: usize = 4;
@@ -1548,9 +1549,10 @@ fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
         return false;
     }
 
-    // Op 1: MoE gate_b + up_b
+    // Op 1: MoE gate_b + up_b + canonical [batch][top_k][hs] f32 reduction buffer
     let moe_end = Q4P_OFF_SCRATCH + 2 * q4p_align128(batch * cfg.moe_intermediate_size * 4);
-    moe_end <= Q4_PREFILL_L2_BYTES
+    let exp_out_end = Q4P_OFF_SCRATCH + q4p_align128(batch * cfg.num_experts_per_tok * hs * 4);
+    moe_end <= Q4_PREFILL_L2_BYTES && exp_out_end <= Q4_PREFILL_CANONICAL_L2_BYTES
 }
 
 /// Computes the largest safe Method 16 batch size `<= requested_b` that satisfies both
@@ -1718,11 +1720,11 @@ pub(crate) struct MissJob<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct StepExpertItem {
-    dsp_va: u32,
-    weight: f32,
-    slot_k: u8,
-    dtype: Option<ExpertDType>,
+pub(crate) struct StepExpertItem {
+    pub(crate) dsp_va: u32,
+    pub(crate) weight: f32,
+    pub(crate) slot_k: u8,
+    pub(crate) dtype: Option<ExpertDType>,
 }
 
 pub(crate) struct LayerExpertPlan<'a> {
@@ -1741,7 +1743,7 @@ pub(crate) struct LayerExpertPlan<'a> {
 }
 
 impl LayerExpertPlan<'_> {
-    fn hit_items(&self) -> Vec<StepExpertItem> {
+    pub(crate) fn hit_items(&self) -> Vec<StepExpertItem> {
         self.hits
             .iter()
             .zip(self.hit_dtypes.iter())
@@ -1754,7 +1756,7 @@ impl LayerExpertPlan<'_> {
             .collect()
     }
 
-    fn miss_items(&self) -> Vec<StepExpertItem> {
+    pub(crate) fn miss_items(&self) -> Vec<StepExpertItem> {
         self.miss_exec
             .iter()
             .zip(self.miss_dtypes.iter())
@@ -1767,7 +1769,7 @@ impl LayerExpertPlan<'_> {
             .collect()
     }
 
-    fn all_items(&self) -> Vec<StepExpertItem> {
+    pub(crate) fn all_items(&self) -> Vec<StepExpertItem> {
         let mut out = Vec::with_capacity(self.hits.len() + self.miss_exec.len());
         out.extend(self.hit_items());
         out.extend(self.miss_items());
@@ -1841,6 +1843,7 @@ fn validate_slot_payload_fits(
 
 /// Flush newly filled miss slots through FastRPC Method 6 in chunks of <= 16 buffers
 /// (respecting the FastRPC `n_in + n_out <= 16` limit when `top_k == 16` overflows Method 9/15).
+#[allow(dead_code)]
 pub(crate) fn sync_miss_ptrs_fastrpc(
     rpc: &FastRpc,
     dsp_handle: u64,
@@ -1864,7 +1867,7 @@ pub(crate) fn sync_miss_ptrs_fastrpc(
 
 /// Per-slot variant of [`sync_miss_ptrs_fastrpc`] so Method 6 never passes an oversized
 /// `n_len` for a small-pool slot when mixed with a large-pool miss in the same layer.
-fn sync_miss_ptrs_fastrpc_per_slot(
+pub(crate) fn sync_miss_ptrs_fastrpc_per_slot(
     rpc: &FastRpc,
     dsp_handle: u64,
     miss_ptrs: &[usize],
@@ -2056,7 +2059,7 @@ fn encode_group_n_toks(en: &ExpertNames, eid: u32, n_toks: u32) -> u32 {
     }
 }
 
-fn build_moe_step_desc(
+pub(crate) fn build_moe_step_desc(
     en: &ExpertNames,
     hs: usize,
     hc: usize,
@@ -2117,7 +2120,7 @@ fn build_moe_step_desc(
     s
 }
 
-fn build_prefill_moe_desc(
+pub(crate) fn build_prefill_moe_desc(
     en: &ExpertNames,
     batch: usize,
     hs: usize,
@@ -2244,12 +2247,13 @@ fn run_miss_chunk(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_miss_jobs(jobs: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
     run_miss_jobs_dio(jobs, en, slot_stride, None)
         .expect("run_miss_jobs failed");
 }
 
-fn run_miss_jobs_dio(
+pub(crate) fn run_miss_jobs_dio(
     jobs: &[MissJob<'_>],
     en: &ExpertNames,
     slot_stride: usize,
@@ -2299,6 +2303,7 @@ fn run_miss_jobs_dio(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_miss_jobs_in_scope<'scope, 'a>(
     s: &'scope std::thread::Scope<'scope, 'a>,
     jobs: &'a [MissJob<'a>],
@@ -2309,7 +2314,7 @@ pub(crate) fn run_miss_jobs_in_scope<'scope, 'a>(
         .expect("run_miss_jobs_in_scope failed");
 }
 
-fn run_miss_jobs_in_scope_dio<'scope, 'a>(
+pub(crate) fn run_miss_jobs_in_scope_dio<'scope, 'a>(
     s: &'scope std::thread::Scope<'scope, 'a>,
     jobs: &'a [MissJob<'a>],
     en: &'a ExpertNames,
@@ -2427,12 +2432,13 @@ fn run_miss_chunk_opt(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_miss_jobs_opt(jobs: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stride: usize) {
     run_miss_jobs_opt_dio(jobs, en, slot_stride, None)
         .expect("run_miss_jobs_opt failed");
 }
 
-fn run_miss_jobs_opt_dio(
+pub(crate) fn run_miss_jobs_opt_dio(
     jobs: &[Option<MissJob<'_>>],
     en: &ExpertNames,
     slot_stride: usize,
@@ -2483,6 +2489,7 @@ fn run_miss_jobs_opt_dio(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_miss_jobs_opt_in_scope<'scope, 'a>(
     s: &'scope std::thread::Scope<'scope, 'a>,
     jobs: &'a [Option<MissJob<'a>>],
@@ -2493,7 +2500,7 @@ pub(crate) fn run_miss_jobs_opt_in_scope<'scope, 'a>(
         .expect("run_miss_jobs_opt_in_scope failed");
 }
 
-fn run_miss_jobs_opt_in_scope_dio<'scope, 'a>(
+pub(crate) fn run_miss_jobs_opt_in_scope_dio<'scope, 'a>(
     s: &'scope std::thread::Scope<'scope, 'a>,
     jobs: &'a [Option<MissJob<'a>>],
     en: &'a ExpertNames,
@@ -2768,7 +2775,7 @@ impl HexagonCacheEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_with_tiers(
+    pub(crate) fn new_with_tiers(
         num_layers: usize,
         num_experts: usize,
         top_k: usize,
@@ -2806,7 +2813,7 @@ impl HexagonCacheEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_two_pool(
+    pub(crate) fn new_two_pool(
         num_layers: usize,
         num_experts: usize,
         top_k: usize,
@@ -2866,10 +2873,24 @@ impl HexagonCacheEngine {
     }
 
     #[inline]
-    fn set_mixed_expert_payloads(
+    pub(crate) fn set_mixed_expert_payloads(
         &mut self,
         hs: usize,
         inter: usize,
+        expert_names: &[ExpertNames],
+    ) {
+        self.set_mixed_expert_payloads_offset(hs, inter, 0, expert_names.len(), expert_names);
+    }
+
+    /// Variant of [`Self::set_mixed_expert_payloads`] for models whose MoE layers start at
+    /// `first_moe_layer > 0` (e.g. MiniCPM5-15B with dense layer 0 and MoE layers `1..28`).
+    #[inline]
+    pub(crate) fn set_mixed_expert_payloads_offset(
+        &mut self,
+        hs: usize,
+        inter: usize,
+        first_moe_layer: usize,
+        num_layers: usize,
         expert_names: &[ExpertNames],
     ) {
         self.dtype_record_bytes = [
@@ -2878,10 +2899,13 @@ impl HexagonCacheEngine {
             ExpertDType::Q3G32.record_bytes(hs, inter),
             ExpertDType::Q4G32.record_bytes(hs, inter),
         ];
-        self.layer_expert_dtypes = expert_names
-            .iter()
-            .map(|en| en.aegon_mixed_dtypes.clone())
-            .collect();
+        self.layer_expert_dtypes = vec![None; num_layers];
+        for (rel, en) in expert_names.iter().enumerate() {
+            let l = first_moe_layer + rel;
+            if l < num_layers {
+                self.layer_expert_dtypes[l] = en.aegon_mixed_dtypes.clone();
+            }
+        }
     }
 
     #[inline]
@@ -3031,7 +3055,7 @@ impl HexagonCacheEngine {
     }
 
     #[inline]
-    fn direct_pool(&self) -> Option<&PrefetchPool> {
+    pub(crate) fn direct_pool(&self) -> Option<&PrefetchPool> {
         self.direct_file.as_ref().map(|_| &self.prefetch_pool)
     }
 
@@ -3571,7 +3595,7 @@ impl HexagonCacheEngine {
         )
     }
 
-    fn plan_decode_layer<'a>(
+    pub(crate) fn plan_decode_layer<'a>(
         &mut self,
         storage: &[ExpertSlotStorage],
         weights: &'a WeightSource,
@@ -3743,7 +3767,7 @@ impl HexagonCacheEngine {
         })
     }
 
-    fn plan_grouped_batch<'a>(
+    pub(crate) fn plan_grouped_batch<'a>(
         &mut self,
         storage: &[ExpertSlotStorage],
         weights: &'a WeightSource,
@@ -3911,7 +3935,7 @@ impl HexagonCacheEngine {
         })
     }
 
-    fn hint_next_layer_experts(
+    pub(crate) fn hint_next_layer_experts(
         &mut self,
         storage: &[ExpertSlotStorage],
         weights: &WeightSource,
@@ -4048,10 +4072,10 @@ impl HexagonCacheEngine {
     }
 }
 
-struct Qwen4RpcSlab {
-    ptr: *mut u8,
-    size: usize,
-    dsp_va: u64,
+pub(crate) struct Qwen4RpcSlab {
+    pub(crate) ptr: *mut u8,
+    pub(crate) size: usize,
+    pub(crate) dsp_va: u64,
 }
 
 unsafe impl Send for Qwen4RpcSlab {}
@@ -4269,7 +4293,7 @@ fn build_prefetch_src(
     }
 }
 
-fn expert_dtype_label(dt: ExpertDType) -> &'static str {
+pub(crate) fn expert_dtype_label(dt: ExpertDType) -> &'static str {
     match dt {
         ExpertDType::Q2G64 => "Q2_G64",
         ExpertDType::Q2G32 => "Q2_G32",
@@ -4343,15 +4367,15 @@ fn analyze_expert_size_classes(
     ))
 }
 
-struct TwoPoolMeta {
-    info: TwoPoolClassInfo,
-    dtypes: [ExpertDType; 2],
-    floor_slots: [usize; 2],
-    pool_slabs: [Vec<(Qwen4RpcSlab, usize)>; 2],
-    pool_storage: [Vec<ExpertSlotStorage>; 2],
-    pool_bytes: [usize; 2],
-    top_k: usize,
-    large_pct_override: Option<f64>,
+pub(crate) struct TwoPoolMeta {
+    pub(crate) info: TwoPoolClassInfo,
+    pub(crate) dtypes: [ExpertDType; 2],
+    pub(crate) floor_slots: [usize; 2],
+    pub(crate) pool_slabs: [Vec<(Qwen4RpcSlab, usize)>; 2],
+    pub(crate) pool_storage: [Vec<ExpertSlotStorage>; 2],
+    pub(crate) pool_bytes: [usize; 2],
+    pub(crate) top_k: usize,
+    pub(crate) large_pct_override: Option<f64>,
 }
 
 /// Bounded statically-mapped `rpcmem` expert cache holding raw `Q2_K`/`Q2_G32`/`Q3_G32`/`Q4_G32`
@@ -4444,15 +4468,15 @@ fn compute_dsp_dynamic_va_reserve(cfg: &Qwen4MoeConfig, speculative_enabled: boo
 
 /// Abstract 32-bit CDSP VA region mapper used by [`allocate_slabs_with_va_reserve`] so both
 /// real FastRPC rpcmem slabs and host-side VA exhaustion regression tests run identical logic.
-trait DspSlabMapper {
+pub(crate) trait DspSlabMapper {
     type Handle;
     fn map_region(&mut self, bytes: usize, sync_for_cache: bool) -> Result<Self::Handle, String>;
     fn unmap_region(&mut self, handle: Self::Handle);
 }
 
-struct FastRpcSlabMapper<'a> {
-    rpc: &'a FastRpc,
-    dsp_handle: u64,
+pub(crate) struct FastRpcSlabMapper<'a> {
+    pub(crate) rpc: &'a FastRpc,
+    pub(crate) dsp_handle: u64,
 }
 
 impl DspSlabMapper for FastRpcSlabMapper<'_> {
@@ -4519,7 +4543,7 @@ impl DspSlabMapper for FastRpcSlabMapper<'_> {
 ///
 /// When a full slab fails to map against the VA ceiling, steps down slab size (down to 16 slots)
 /// while still holding the guard so we reclaim usable cache VA without starving dynamic RPCs.
-fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
+pub(crate) fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
     mapper: &mut M,
     target_slots: usize,
     slots_per_slab: usize,
@@ -4605,7 +4629,7 @@ fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
 /// `plan.pool_bytes`, stepping down slab size (down to 8 slots) when approaching the VA ceiling
 /// so both pools stay near the target split even when 32-bit VA is tighter than the RAM budget,
 /// and falling back to guaranteed per-class floors while still holding the VA guard.
-fn allocate_two_pool_slabs_with_va_reserve<M: DspSlabMapper>(
+pub(crate) fn allocate_two_pool_slabs_with_va_reserve<M: DspSlabMapper>(
     mapper: &mut M,
     plan: TwoPoolBudgetPlan,
     hard_floor: [usize; 2],
@@ -4718,8 +4742,26 @@ fn allocate_two_pool_slabs_with_va_reserve<M: DspSlabMapper>(
 
 impl HexagonExpertCache {
     #[inline]
-    fn slot_stride_for(max_expert_bytes: usize) -> usize {
+    pub(crate) fn slot_stride_for(max_expert_bytes: usize) -> usize {
         align_up((max_expert_bytes + 128) as u64, 4096) as usize
+    }
+
+    pub(crate) fn from_parts(
+        rpc: Arc<FastRpc>,
+        slabs: Vec<Qwen4RpcSlab>,
+        storage: Vec<ExpertSlotStorage>,
+        two_pool: Option<TwoPoolMeta>,
+        engine: HexagonCacheEngine,
+        total_bytes: usize,
+    ) -> Self {
+        Self {
+            rpc,
+            slabs,
+            storage,
+            two_pool,
+            engine,
+            total_bytes,
+        }
     }
 
     pub(crate) fn new_with_max_va(
@@ -4969,22 +5011,28 @@ impl HexagonExpertCache {
             storage.extend_from_slice(&pool_storage[1]);
 
             let cap = storage.len();
-            let experts_not_in_t1 = total_model_experts.saturating_sub(cap);
+            let experts_not_in_t1 = [
+                info.total_experts[0].saturating_sub(caps[0]),
+                info.total_experts[1].saturating_sub(caps[1]),
+            ];
             let layer_payload_bytes: Vec<usize> = expert_names
                 .iter()
                 .map(|en| en.max_payload_bytes())
                 .collect();
-            let t2_slot_stride = layer_payload_bytes
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(slot_stride)
-                .next_multiple_of(4096)
-                .min(slot_stride);
-            let ram_tier = MoeRamTier::from_env(
+            let t2_strides = [
+                dtypes[0]
+                    .record_bytes(cfg.hidden_size, cfg.moe_intermediate_size)
+                    .next_multiple_of(4096)
+                    .min(info.slot_strides[0]),
+                dtypes[1]
+                    .record_bytes(cfg.hidden_size, cfg.moe_intermediate_size)
+                    .next_multiple_of(4096)
+                    .min(info.slot_strides[1]),
+            ];
+            let ram_tier = MoeRamTier::from_env_two_class(
                 cfg.num_hidden_layers,
                 cfg.num_experts,
-                t2_slot_stride,
+                t2_strides,
                 experts_not_in_t1,
                 direct_file.is_some(),
             );

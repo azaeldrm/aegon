@@ -7,8 +7,12 @@ pub mod gemma4_dsp;
 pub mod mtp_gemma4_dsp;
 pub mod mtp_qwen35_dsp;
 pub mod qwen35_dsp;
+pub mod qwen35_moe_aegon;
 pub mod qwen4_moe_dsp;
 pub mod step_link;
+
+#[cfg(test)]
+mod qwen35_moe_det_tests;
 
 pub use dspark_dsp::{DSparkHexagonConfig, DSparkHexagonDrafter};
 pub use fastrpc::rpcmem_alloc_count;

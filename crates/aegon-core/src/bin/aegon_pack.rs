@@ -1,6 +1,6 @@
 //! `aegon-pack`: Streaming Safetensors or GGUF -> `.aegon` v1 quantizer, packer & 4 KiB repacker CLI.
 //! Usage:
-//!   aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] <hf_model_dir | model.gguf> <output.aegon>
+//!   aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] [--moe-mixed-pin-edge-layers <N>] <hf_model_dir | model.gguf> <output.aegon>
 //!   aegon-pack repack [--no-verify] <input.aegon> <output.aegon>
 
 use std::path::PathBuf;
@@ -8,12 +8,12 @@ use std::path::PathBuf;
 use aegon_core::gptq::{DEFAULT_MOE_MIXED_ALPHA, DEFAULT_MOE_MIXED_PIN_SUPER};
 use aegon_core::pack::{
     DEFAULT_HADAMARD_BLOCK, PackOptions, PackProfile, estimate_pack_plan, pack_file_with_vision,
-    parse_hadamard_block, repack_aegon_align_4k,
+    parse_hadamard_block, parse_trunk_hadamard_block, repack_aegon_align_4k,
 };
 
 const USAGE: &str = "\
 Usage:
-  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] [--dry-run] <hf_model_dir | model.gguf> [output.aegon]
+  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm | --moe-mixed-per-layer] [--moe-mixed-pin-super <N>] [--moe-mixed-pin-edge-layers <N>] [--trunk-gptq] [--trunk-hadamard-block <0|64|128>] [--copy-experts-from <existing.aegon>] [--dry-run] <hf_model_dir | model.gguf> [output.aegon]
   aegon-pack repack [--no-verify] <input.aegon> <output.aegon>";
 
 enum CliCmd {
@@ -85,7 +85,13 @@ fn parse_cli() -> Result<CliCmd, String> {
     let mut moe_mixed_budget: Option<f64> = None;
     let mut moe_mixed_alpha: Option<f64> = None;
     let mut moe_mixed_layer_norm = false;
+    let mut moe_mixed_per_layer = false;
     let mut moe_mixed_pin_super: Option<usize> = None;
+    let mut moe_mixed_pin_edge_layers: Option<usize> = None;
+    let mut trunk_gptq = false;
+    let mut trunk_had_log2: u32 = 0;
+    let mut explicit_trunk_had = false;
+    let mut copy_experts_from: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -179,6 +185,8 @@ fn parse_cli() -> Result<CliCmd, String> {
             moe_mixed_alpha = Some(v);
         } else if a == "--moe-mixed-layer-norm" {
             moe_mixed_layer_norm = true;
+        } else if a == "--moe-mixed-per-layer" {
+            moe_mixed_per_layer = true;
         } else if a == "--moe-mixed-pin-super" {
             i += 1;
             if i >= args.len() {
@@ -193,6 +201,43 @@ fn parse_cli() -> Result<CliCmd, String> {
                 .parse::<usize>()
                 .map_err(|_| format!("invalid --moe-mixed-pin-super '{val}'"))?;
             moe_mixed_pin_super = Some(v);
+        } else if a == "--moe-mixed-pin-edge-layers" {
+            i += 1;
+            if i >= args.len() {
+                return Err("--moe-mixed-pin-edge-layers requires a non-negative integer".into());
+            }
+            let v = args[i]
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --moe-mixed-pin-edge-layers '{}'", args[i]))?;
+            moe_mixed_pin_edge_layers = Some(v);
+        } else if let Some(val) = a.strip_prefix("--moe-mixed-pin-edge-layers=") {
+            let v = val
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --moe-mixed-pin-edge-layers '{val}'"))?;
+            moe_mixed_pin_edge_layers = Some(v);
+        } else if a == "--trunk-gptq" {
+            trunk_gptq = true;
+        } else if a == "--trunk-hadamard-block" {
+            i += 1;
+            if i >= args.len() {
+                return Err("--trunk-hadamard-block requires a value (0 | none | 64 | 128)".into());
+            }
+            trunk_had_log2 = parse_trunk_hadamard_block(&args[i])?;
+            explicit_trunk_had = true;
+        } else if let Some(val) = a.strip_prefix("--trunk-hadamard-block=") {
+            trunk_had_log2 = parse_trunk_hadamard_block(val)?;
+            explicit_trunk_had = true;
+        } else if a == "--copy-experts-from" {
+            i += 1;
+            if i >= args.len() || args[i].is_empty() {
+                return Err("--copy-experts-from requires an existing .aegon path".into());
+            }
+            copy_experts_from = Some(PathBuf::from(&args[i]));
+        } else if let Some(val) = a.strip_prefix("--copy-experts-from=") {
+            if val.is_empty() {
+                return Err("--copy-experts-from requires an existing .aegon path".into());
+            }
+            copy_experts_from = Some(PathBuf::from(val));
         } else if a == "--moe-g64" {
             explicit_moe_g64 = true;
         } else if a == "--mse" {
@@ -222,16 +267,39 @@ fn parse_cli() -> Result<CliCmd, String> {
     if calib_dir.is_none() && (calib_report.is_some() || calib_holdout.is_some()) {
         return Err("--calib-report and --calib-holdout/--calib-all-tokens require --calib".into());
     }
+    if explicit_trunk_had && !trunk_gptq {
+        return Err("--trunk-hadamard-block requires --trunk-gptq".into());
+    }
+    if trunk_gptq && calib_dir.is_none() && !dry_run {
+        return Err("--trunk-gptq requires --calib <dir> containing trunk_hess/".into());
+    }
+    if copy_experts_from.is_some() && moe_mixed_budget.is_some() {
+        return Err("--copy-experts-from cannot be combined with --moe-mixed".into());
+    }
     if moe_mixed_budget.is_none()
-        && (moe_mixed_alpha.is_some() || moe_mixed_layer_norm || moe_mixed_pin_super.is_some())
+        && (moe_mixed_alpha.is_some()
+            || moe_mixed_layer_norm
+            || moe_mixed_per_layer
+            || moe_mixed_pin_super.is_some()
+            || moe_mixed_pin_edge_layers.is_some())
     {
         return Err(
-            "--moe-mixed-alpha, --moe-mixed-layer-norm, and --moe-mixed-pin-super require --moe-mixed"
+            "--moe-mixed-alpha, --moe-mixed-layer-norm, --moe-mixed-per-layer, --moe-mixed-pin-super, and --moe-mixed-pin-edge-layers require --moe-mixed"
                 .into(),
         );
     }
+    if moe_mixed_per_layer && moe_mixed_layer_norm {
+        return Err(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-layer-norm".into(),
+        );
+    }
+    if moe_mixed_per_layer && moe_mixed_pin_edge_layers.unwrap_or(0) > 0 {
+        return Err(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-pin-edge-layers".into(),
+        );
+    }
     if let Some(b) = moe_mixed_budget {
-        if calib_dir.is_none() {
+        if calib_dir.is_none() && !dry_run {
             return Err("--moe-mixed requires --calib".into());
         }
         if !b.is_finite() || b <= 0.0 {
@@ -261,7 +329,12 @@ fn parse_cli() -> Result<CliCmd, String> {
         moe_mixed_budget,
         moe_mixed_alpha: alpha,
         moe_mixed_layer_norm,
+        moe_mixed_per_layer,
         moe_mixed_pin_super: moe_mixed_pin_super.unwrap_or(DEFAULT_MOE_MIXED_PIN_SUPER),
+        moe_mixed_pin_edge_layers: moe_mixed_pin_edge_layers.unwrap_or(0),
+        trunk_gptq,
+        trunk_had_log2,
+        copy_experts_from,
     };
     if dry_run {
         return Ok(CliCmd::DryRun {

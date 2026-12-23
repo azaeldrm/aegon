@@ -1399,8 +1399,13 @@ fn read_proc_status_kb(field: &str) -> Option<usize> {
     None
 }
 
+/// The reference logits come from the original model, so run its trained 16 experts per token.
 #[test]
 fn real_minicpm5_15b_q3m() {
+    aegon_core::config::with_moe_top_k(Some(16), check_real_minicpm5_15b_q3m);
+}
+
+fn check_real_minicpm5_15b_q3m() {
     let model_path = "/srv/code/aegon/.local/models/minicpm5-15b-q3m.aegon";
     let ref_prefix = "/srv/code/aegon/.local/missions/model-expansion/ref/minicpm5-15b";
     let label = "minicpm5-15b-q3m";

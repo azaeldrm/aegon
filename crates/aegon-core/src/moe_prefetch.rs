@@ -3561,6 +3561,9 @@ mod tests {
     fn concurrent_submit_and_cancel_never_underflows_queued_count() {
         use std::sync::atomic::AtomicBool;
         let num_slots = 4usize;
+        // Cancelling frees the slot just before it lowers the counter, so a resubmit in between
+        // may briefly read one above `num_slots`. An underflow wraps to a huge value.
+        let max_queued = num_slots + 1;
         let pool = Arc::new(PrefetchPool::new(num_slots, 1));
         let src = vec![0x5Au8; 64];
         let mut dsts = vec![vec![0u8; 64]; num_slots];
@@ -3574,13 +3577,13 @@ mod tests {
             while !s_cancel.load(Ordering::Relaxed) {
                 let q = p_cancel.queued_count();
                 assert!(
-                    q <= num_slots,
+                    q <= max_queued,
                     "queued_prefetches underflowed or exceeded slots: {q}"
                 );
                 let _ = p_cancel.cancel_all_queued();
                 let q2 = p_cancel.queued_count();
                 assert!(
-                    q2 <= num_slots,
+                    q2 <= max_queued,
                     "queued_prefetches underflowed after cancel_all_queued: {q2}"
                 );
             }
@@ -3600,7 +3603,7 @@ mod tests {
             }
             let q = pool.queued_count();
             assert!(
-                q <= num_slots,
+                q <= max_queued,
                 "queued_prefetches underflowed on submitter thread: {q}"
             );
         }

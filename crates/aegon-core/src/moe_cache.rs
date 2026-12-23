@@ -2223,6 +2223,15 @@ impl TwoPoolExpertCache {
     }
 
     #[inline]
+    pub fn freq_estimate(&self, key: ExpertKey) -> u8 {
+        if (key.layer as usize) >= self.num_layers || (key.expert as usize) >= self.num_experts {
+            return 0;
+        }
+        let c = self.class_of(key.layer as usize, key.expert);
+        self.pools[c].freq_estimate(key)
+    }
+
+    #[inline]
     pub fn peek(&self, layer: usize, expert: u32) -> Option<(usize, SlotState)> {
         if layer >= self.num_layers || (expert as usize) >= self.num_experts {
             return None;
@@ -2618,6 +2627,38 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.slot_key(slot),
             Self::TwoPool(tp) => tp.slot_key(slot),
+        }
+    }
+
+    #[inline]
+    pub fn freq_estimate(&self, key: ExpertKey) -> u8 {
+        match self {
+            Self::Single(c) => c.freq_estimate(key),
+            Self::TwoPool(tp) => tp.freq_estimate(key),
+        }
+    }
+
+    #[inline]
+    pub fn slot_class(&self, global_slot: usize) -> usize {
+        match self {
+            Self::Single(_) => 0,
+            Self::TwoPool(tp) => tp.slot_class(global_slot),
+        }
+    }
+
+    #[inline]
+    pub fn class_of(&self, layer: usize, expert: u32) -> usize {
+        match self {
+            Self::Single(_) => 0,
+            Self::TwoPool(tp) => tp.class_of(layer, expert),
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        match self {
+            Self::Single(c) => c.clear(),
+            Self::TwoPool(tp) => tp.clear(),
         }
     }
 
@@ -3032,6 +3073,22 @@ pub fn parse_proc_meminfo(contents: &str) -> Option<(u64, u64)> {
 pub fn read_system_memory() -> Option<(u64, u64)> {
     let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
     parse_proc_meminfo(&contents)
+}
+
+/// Read `(mem_total_bytes, mem_available_bytes)` honoring any active
+/// [`crate::mem_guard::ScopedMemAvailableOverride`]. When no override is active, behaves
+/// identically to [`read_system_memory`].
+pub fn read_system_memory_effective() -> Option<(u64, u64)> {
+    match crate::mem_guard::mem_available_override() {
+        None => read_system_memory(),
+        Some(None) => None,
+        Some(Some(avail)) => {
+            let total = read_system_memory()
+                .map(|(t, _)| t.max(avail))
+                .unwrap_or(avail);
+            Some((total, avail))
+        }
+    }
 }
 
 /// Device-class hard ceiling for total pinned memory (trunk + KV + expert slab) from `MemTotal`.

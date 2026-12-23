@@ -990,7 +990,7 @@ fn qwen35_max_hexagon_ctx_boundary_checks() {
         "minicpm5-2b-q4.aegon",
         "lfm3-1.7b-q4.aegon",
         "minicpm5-15b-q3m.aegon",
-        "lfm2.5-8b-q3m.aegon",
+        "lfm2.5-8b-q4.aegon",
         "unsloth/Qwen3.5-2B-Q4_K_M.gguf",
         "unsloth/Qwen3.5-4B-Q4_K_M.gguf",
     ] {
