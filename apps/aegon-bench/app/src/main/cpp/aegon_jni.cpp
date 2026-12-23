@@ -957,6 +957,32 @@ JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCreateSessi
     return to_handle(session);
 }
 
+JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeSetSampling(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jlong session_ptr,
+    jfloat temperature,
+    jfloat top_p,
+    jint top_k,
+    jlong seed
+) {
+    if (session_ptr == 0) {
+        throw_invalid_arg(env, "session_ptr must be non-null");
+        return;
+    }
+
+    const aegon_status_t status = aegon_session_set_sampling(
+        from_handle<aegon_session_t>(session_ptr),
+        temperature,
+        top_p,
+        top_k > 0 ? static_cast<uint32_t>(top_k) : 0u,
+        static_cast<uint64_t>(seed)
+    );
+    if (status != AEGON_OK) {
+        throw_aegon_exception(env, status, "aegon_session_set_sampling failed");
+    }
+}
+
 JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeResetSession(
     JNIEnv* /*env*/,
     jclass /*clazz*/,

@@ -3243,6 +3243,33 @@ pub unsafe extern "C" fn aegon_session_get_spec_stats(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_set_sampling(
+    session: *mut AegonSession,
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    seed: u64,
+) -> AegonStatus {
+    ffi_status_guard("aegon_session_set_sampling", AegonStatus::ErrBackend, || {
+        if session.is_null() {
+            set_last_error("null session argument to aegon_session_set_sampling");
+            return AegonStatus::ErrInvalidArg;
+        }
+        if !temperature.is_finite() {
+            set_last_error(format!("non-finite temperature value: {temperature}"));
+            return AegonStatus::ErrInvalidArg;
+        }
+        if !top_p.is_finite() {
+            set_last_error(format!("non-finite top_p value: {top_p}"));
+            return AegonStatus::ErrInvalidArg;
+        }
+        let s = unsafe { &mut *session };
+        s.sampler = Sampler::new(temperature, top_k as usize, top_p, seed);
+        AegonStatus::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
     ffi_void_guard("aegon_session_reset", || {
         if !session.is_null() {
@@ -7393,6 +7420,254 @@ mod tests {
         assert_eq!(unsafe { aegon_session_max_context(null_opts_sess) }, 64);
         unsafe { aegon_session_destroy(null_opts_sess) };
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn session_set_sampling_preserves_kv_repro_and_validates_args() {
+        use aegon_core::config::{ConvMixConfig, DenseLayerKind, Qwen35Config};
+        use aegon_core::format::{AegonWriter, ArchId, DType};
+
+        // Null session is rejected immediately.
+        assert_eq!(
+            unsafe { aegon_session_set_sampling(std::ptr::null_mut(), 0.7, 0.95, 64, 1) },
+            AegonStatus::ErrInvalidArg
+        );
+
+        let (hs, inter, nh, nkv, hd, vocab, conv_k) = (32, 64, 2, 1, 16, 32, 3);
+        let layer_kinds = vec![DenseLayerKind::FullAttn, DenseLayerKind::FullAttn];
+        let cfg = Qwen35Config {
+            vocab_size: vocab,
+            hidden_size: hs,
+            intermediate_size: inter,
+            num_hidden_layers: layer_kinds.len(),
+            num_attention_heads: nh,
+            num_key_value_heads: nkv,
+            head_dim: hd,
+            rotary_dim: hd,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            full_attention_interval: 1,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_v_heads: 0,
+            ssm_num_k_heads: 0,
+            ssm_inner_size: 0,
+            eos_token_ids: vec![0],
+            mrope_sections: [0, 0, 0],
+            tie_word_embeddings: true,
+            gated_attention: false,
+            qk_norm: true,
+            attention_scale: 1.0 / (hd as f32).sqrt(),
+            moe: None,
+            conv_mix: Some(ConvMixConfig {
+                layer_kinds: layer_kinds.clone(),
+                conv_kernel: conv_k,
+                sandwich_norm: false,
+                head_gate: false,
+                sliding_window: 0,
+                sliding_rope_theta: 0.0,
+            }),
+        };
+
+        let mut rng = 0x5A11_91E5u64;
+        let mut nf_scaled = |scale: f32| -> f32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32 / ((1u32 << 24) as f32) - 0.5) * scale
+        };
+        let mut mk_f32_scaled = |n: usize, scale: f32| -> Vec<u8> {
+            (0..n).flat_map(|_| nf_scaled(scale).to_le_bytes()).collect()
+        };
+        let ones = |n: usize| -> Vec<u8> {
+            (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect()
+        };
+
+        let dummy_tok = AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_tokens: [0; 256],
+            bos_id: 1,
+            eos_id: 0,
+            is_gpt2_byte_bpe: false,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelCl100kBase,
+        };
+
+        let path = tmp_file("set_sampling_synth.aegon");
+        let q_dim = nh * hd;
+        let kv_dim = nkv * hd;
+        let mut wr = AegonWriter::create(
+            &path,
+            ArchId::GqaDense,
+            &cfg.to_json_bytes(),
+            &dummy_tok.to_bytes(),
+        )
+        .unwrap();
+        wr.add_tensor("token_embd.weight", DType::F32, &[vocab as u64, hs as u64], &mk_f32_scaled(vocab * hs, 0.8)).unwrap();
+        wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &ones(hs)).unwrap();
+        for l in 0..layer_kinds.len() {
+            wr.add_tensor(&format!("blk.{l}.attn_norm.weight"), DType::F32, &[hs as u64], &ones(hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.post_attention_norm.weight"), DType::F32, &[hs as u64], &ones(hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_q.weight"), DType::F32, &[q_dim as u64, hs as u64], &mk_f32_scaled(q_dim * hs, 1.0)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_k.weight"), DType::F32, &[kv_dim as u64, hs as u64], &mk_f32_scaled(kv_dim * hs, 1.0)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_v.weight"), DType::F32, &[kv_dim as u64, hs as u64], &mk_f32_scaled(kv_dim * hs, 1.5)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_output.weight"), DType::F32, &[hs as u64, q_dim as u64], &mk_f32_scaled(hs * q_dim, 1.5)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_q_norm.weight"), DType::F32, &[hd as u64], &ones(hd)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_k_norm.weight"), DType::F32, &[hd as u64], &ones(hd)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.ffn_gate.weight"), DType::F32, &[inter as u64, hs as u64], &mk_f32_scaled(inter * hs, 0.1)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.ffn_up.weight"), DType::F32, &[inter as u64, hs as u64], &mk_f32_scaled(inter * hs, 0.1)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.ffn_down.weight"), DType::F32, &[hs as u64, inter as u64], &mk_f32_scaled(hs * inter, 0.1)).unwrap();
+        }
+        wr.finish().unwrap();
+
+        let mut engine: *mut AegonEngine = std::ptr::null_mut();
+        let e_opts = AegonEngineOpts {
+            backend: AegonBackend::Cpu,
+            num_threads: 1,
+            dsp_lib_dir: std::ptr::null(),
+            vk_cache_path: std::ptr::null(),
+            max_context_len: 0,
+            speculative_mode: AegonSpeculativeMode::Off as u32,
+        };
+        assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
+
+        let c_path = CString::new(path.to_string_lossy().as_ref()).unwrap();
+        let mut model: *mut AegonModel = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) }, AegonStatus::Ok);
+
+        // aegon_session_create continues accepting negative temperature (greedy) and top_p > 1.
+        let legacy_opts = AegonSessionOpts {
+            max_context_len: 64,
+            temperature: -0.5,
+            top_p: 1.5,
+            top_k: 0,
+            seed: 7,
+            speculative_mode: AegonSpeculativeMode::Off as u32,
+        };
+        let mut legacy_s: *mut AegonSession = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { aegon_session_create(model, &legacy_opts, &mut legacy_s) },
+            AegonStatus::Ok
+        );
+        unsafe { aegon_session_destroy(legacy_s) };
+
+        let greedy_opts = AegonSessionOpts {
+            max_context_len: 128,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 1,
+            speculative_mode: AegonSpeculativeMode::Off as u32,
+        };
+        let mut ref_s: *mut AegonSession = std::ptr::null_mut();
+        let mut mut_s: *mut AegonSession = std::ptr::null_mut();
+        let mut cold_s: *mut AegonSession = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_session_create(model, &greedy_opts, &mut ref_s) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_create(model, &greedy_opts, &mut mut_s) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_create(model, &greedy_opts, &mut cold_s) }, AegonStatus::Ok);
+
+        // Non-finite values are rejected in set_sampling and leave the existing sampler untouched.
+        let non_finite_cases = [
+            (f32::NAN, 0.95f32),
+            (f32::INFINITY, 0.95f32),
+            (f32::NEG_INFINITY, 0.95f32),
+            (0.7f32, f32::NAN),
+            (0.7f32, f32::INFINITY),
+            (0.7f32, f32::NEG_INFINITY),
+        ];
+        for (bad_t, bad_p) in non_finite_cases {
+            assert_eq!(
+                unsafe { aegon_session_set_sampling(mut_s, bad_t, bad_p, 16, 99) },
+                AegonStatus::ErrInvalidArg,
+                "set_sampling should reject non-finite temp={bad_t}, top_p={bad_p}"
+            );
+        }
+        unsafe {
+            assert_eq!((*mut_s).sampler.temperature, 0.0);
+            assert_eq!((*mut_s).sampler.top_p, 1.0);
+            assert_eq!((*mut_s).sampler.top_k, 0);
+        }
+
+        // Negative temperature (greedy) and top_p > 1 are accepted in set_sampling just as in session_create.
+        assert_eq!(unsafe { aegon_session_set_sampling(mut_s, -0.5, 1.5, 0, 1) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_set_sampling(mut_s, 0.0, 1.0, 0, 1) }, AegonStatus::Ok);
+
+        let run_turn = |s: *mut AegonSession, prompt: &[i32], steps: usize| -> Vec<i32> {
+            assert_eq!(unsafe { aegon_prefill(s, prompt.as_ptr(), prompt.len()) }, AegonStatus::Ok);
+            let mut out = Vec::with_capacity(steps);
+            for _ in 0..steps {
+                let mut tok = -1i32;
+                assert_eq!(unsafe { aegon_decode_step(s, &mut tok) }, AegonStatus::Ok);
+                out.push(tok);
+            }
+            out
+        };
+
+        // Turn 1 on both ref_s and mut_s under greedy.
+        let p1 = [1i32, 3, 5, 7, 9, 11, 13, 15];
+        let p2 = [2i32, 4, 6, 8];
+        let t1_ref = run_turn(ref_s, &p1, 8);
+        let t1_mut = run_turn(mut_s, &p1, 8);
+        assert_eq!(t1_ref, t1_mut);
+
+        let pos_before = unsafe { (*mut_s).inner.pos() };
+        let last_tok_before = unsafe { (*mut_s).last_token };
+        assert!(pos_before > p1.len());
+
+        // Switch mut_s to stochastic and back to greedy with different top_p/top_k/seed; KV & pos stay intact.
+        assert_eq!(unsafe { aegon_session_set_sampling(mut_s, 0.8, 0.9, 16, 123) }, AegonStatus::Ok);
+        assert_eq!(unsafe { (*mut_s).inner.pos() }, pos_before);
+        assert_eq!(unsafe { (*mut_s).last_token }, last_tok_before);
+
+        assert_eq!(unsafe { aegon_session_set_sampling(mut_s, 0.0, 0.0, 64, 999) }, AegonStatus::Ok);
+        assert_eq!(unsafe { (*mut_s).inner.pos() }, pos_before);
+        assert_eq!(unsafe { (*mut_s).last_token }, last_tok_before);
+
+        // Turn 2 continuation under greedy matches ref_s (which never called set_sampling) bit-for-bit.
+        let t2_ref = run_turn(ref_s, &p2, 10);
+        let t2_mut = run_turn(mut_s, &p2, 10);
+        assert_eq!(t2_ref, t2_mut, "continuation after set_sampling must match untouched session");
+        assert_eq!(unsafe { (*ref_s).inner.pos() }, unsafe { (*mut_s).inner.pos() });
+
+        // Sanity check: cold session with only p2 (no Turn 1 KV) does not match the warm continuation.
+        let t2_cold = run_turn(cold_s, &p2, 10);
+        assert_ne!(t2_mut, t2_cold, "continuation must depend on preserved Turn 1 KV cache");
+
+        // Seeded reproducibility: set_sampling with seed S gives the same stream as a fresh session with seed S.
+        let seeded_opts = AegonSessionOpts {
+            max_context_len: 128,
+            temperature: 1.2,
+            top_p: 0.95,
+            top_k: 32,
+            seed: 4242,
+            speculative_mode: AegonSpeculativeMode::Off as u32,
+        };
+        let mut fresh_seeded: *mut AegonSession = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_session_create(model, &seeded_opts, &mut fresh_seeded) }, AegonStatus::Ok);
+        let seeded_fresh_out = run_turn(fresh_seeded, &p1, 12);
+
+        unsafe { aegon_session_reset(mut_s) };
+        assert_eq!(unsafe { aegon_session_set_sampling(mut_s, 1.2, 0.95, 32, 4242) }, AegonStatus::Ok);
+        let seeded_via_set = run_turn(mut_s, &p1, 12);
+        assert_eq!(seeded_via_set, seeded_fresh_out, "set_sampling with seed S must match fresh session with seed S");
+
+        // Reset does NOT reseed the sampler: running again after reset continues the RNG stream.
+        unsafe { aegon_session_reset(mut_s) };
+        let after_reset_out = run_turn(mut_s, &p1, 12);
+        assert_ne!(after_reset_out, seeded_via_set, "aegon_session_reset must not reseed the sampler");
+
+        unsafe {
+            aegon_session_destroy(fresh_seeded);
+            aegon_session_destroy(cold_s);
+            aegon_session_destroy(mut_s);
+            aegon_session_destroy(ref_s);
+            aegon_model_free(model);
+            aegon_engine_destroy(engine);
+        }
         let _ = std::fs::remove_file(&path);
     }
 }

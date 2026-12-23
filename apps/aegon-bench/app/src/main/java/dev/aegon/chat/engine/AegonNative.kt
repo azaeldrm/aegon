@@ -158,6 +158,15 @@ object AegonNative {
     ): Long
 
     @JvmStatic
+    external fun nativeSetSampling(
+        sessionPtr: Long,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+    )
+
+    @JvmStatic
     external fun nativeResetSession(sessionPtr: Long)
 
     @JvmStatic

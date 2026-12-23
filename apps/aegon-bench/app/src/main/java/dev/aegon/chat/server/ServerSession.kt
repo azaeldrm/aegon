@@ -168,12 +168,10 @@ internal class ServerSession(
     val sanitizedMessages = request.messages.map(::sanitizeMessage)
     val sanitizedTools = request.tools.map(::sanitizeTool)
     val sanitizedChoice = sanitizeChoice(request.toolChoice)
-    val sampling = KvSampling(
-      temperature = request.temperature ?: currentSettings.temperature.toFloat(),
-      topP = request.topP ?: AegonEngine.DEFAULT_TOP_P,
-      topK = AegonEngine.DEFAULT_TOP_K,
-      seed = request.seed ?: 0L,
-    )
+    val temperature = request.temperature ?: currentSettings.temperature.toFloat()
+    val topP = request.topP ?: AegonEngine.DEFAULT_TOP_P
+    val topK = AegonEngine.DEFAULT_TOP_K
+    val seed = request.seed ?: 0L
     val maxTokens = (request.maxTokens ?: currentSettings.maxOutputTokens).coerceAtLeast(1)
 
     val engineState = engine.state.value
@@ -191,7 +189,6 @@ internal class ServerSession(
       templateFamily = templateFamily,
       tools = sanitizedTools,
       toolChoice = sanitizedChoice,
-      sampling = sampling,
       messages = sanitizedMessages,
     )
     lastKvDecision = decision
@@ -352,10 +349,10 @@ internal class ServerSession(
           engine.generate(
             prompt = prompt,
             maxTokens = maxTokens,
-            temperature = sampling.temperature,
-            topP = sampling.topP,
-            topK = sampling.topK,
-            seed = sampling.seed,
+            temperature = temperature,
+            topP = topP,
+            topK = topK,
+            seed = seed,
           ).collect { event ->
             when (event) {
               is GenerationEvent.Token -> {
@@ -416,7 +413,6 @@ internal class ServerSession(
                     templateFamily = templateFamily,
                     tools = sanitizedTools,
                     toolChoiceNone = sanitizedChoice is ApiToolChoice.None,
-                    sampling = sampling,
                     messages = sanitizedMessages,
                     answer = ApiMessage(
                       role = ApiRole.ASSISTANT,

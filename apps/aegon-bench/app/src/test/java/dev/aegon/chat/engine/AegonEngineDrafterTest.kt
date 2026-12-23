@@ -30,6 +30,14 @@ private data class RecordedSessionCreate(
   val speculativeMode: Int,
 )
 
+private data class RecordedSetSampling(
+  val sessionPtr: Long,
+  val temperature: Float,
+  val topP: Float,
+  val topK: Int,
+  val seed: Long,
+)
+
 private class FakeNativeBridge(
   var draftStatus: Int = AegonNative.STATUS_OK,
   var draftThrow: Throwable? = null,
@@ -45,6 +53,7 @@ private class FakeNativeBridge(
   val sessionCreates = CopyOnWriteArrayList<RecordedSessionCreate>()
   val createdSessions = CopyOnWriteArrayList<Long>()
   val destroyedSessions = CopyOnWriteArrayList<Long>()
+  val setSamplingCalls = CopyOnWriteArrayList<RecordedSetSampling>()
   val attachCalls = CopyOnWriteArrayList<Pair<Long, String>>()
   val generateCalls = CopyOnWriteArrayList<Long>()
   val modelMaxContextCalls = CopyOnWriteArrayList<String>()
@@ -101,6 +110,24 @@ private class FakeNativeBridge(
       ),
     )
     return id
+  }
+
+  override fun setSampling(
+    sessionPtr: Long,
+    temperature: Float,
+    topP: Float,
+    topK: Int,
+    seed: Long,
+  ) {
+    setSamplingCalls.add(
+      RecordedSetSampling(
+        sessionPtr = sessionPtr,
+        temperature = temperature,
+        topP = topP,
+        topK = topK,
+        seed = seed,
+      ),
+    )
   }
 
   override fun setDraftModel(sessionPtr: Long, draftDir: String): Int {
@@ -190,35 +217,53 @@ class AegonEngineDrafterTest {
   }
 
   @Test
-  fun attachesWhenCompleteAvoidsDoubleLoadOnCustomSamplingAndReattachesOnRecreation() = runTest {
+  fun attachesWhenCompleteUpdatesSamplingInPlaceAndKeepsSessionAndDrafterAlive() = runTest {
     val (modelFile, drafterDir) = createModelWithDrafter(complete = true)
     val bridge = FakeNativeBridge()
     val engine = newEngine(bridge)
     try {
       engine.load(modelFile.absolutePath, Backend.CPU, speculative = true)
-      // Lazy attach: load() creates session 101 without attaching yet so custom sampling doesn't load twice.
-      assertEquals(1, bridge.createdSessions.size)
+      // Lazy attach: load() creates session 101 without attaching yet.
+      assertEquals(listOf(101L), bridge.createdSessions)
       assertTrue(bridge.attachCalls.isEmpty())
 
-      // First generate uses non-default temperature -> recreates session 102 and attaches ONCE (never on 101).
+      // First generate uses non-default temperature -> updates session 101 in place and attaches ONCE.
       val events1 = engine.generate("hi", temperature = 0.2f).toList()
       assertTrue(events1.any { it is GenerationEvent.Token && it.text == "hello" })
       assertTrue(events1.any { it is GenerationEvent.Done })
-      assertEquals(listOf(102L to drafterDir.absolutePath), bridge.attachCalls)
-      assertEquals(listOf(101L), bridge.destroyedSessions)
+      assertEquals(listOf(101L), bridge.createdSessions)
+      assertTrue(bridge.destroyedSessions.isEmpty())
+      assertEquals(listOf(101L to drafterDir.absolutePath), bridge.attachCalls)
+      assertEquals(
+        listOf(RecordedSetSampling(101L, 0.2f, AegonEngine.DEFAULT_TOP_P, AegonEngine.DEFAULT_TOP_K, 0L)),
+        bridge.setSamplingCalls,
+      )
 
-      // Second turn + reset with same sampling keeps session 102 and does NOT re-attach.
+      // Second turn + reset with same sampling keeps session 101, skips setSampling, and does NOT re-attach.
       engine.reset()
       engine.generate("again", temperature = 0.2f).toList()
       assertEquals(1, bridge.attachCalls.size)
+      assertEquals(1, bridge.setSamplingCalls.size)
 
-      // Sampling change on turn 3 destroys 102, creates 103, and reattaches to 103.
-      engine.generate("creative", temperature = 0.9f).toList()
+      // Sampling changes across each field individually keep session 101 alive and drafter attached.
+      engine.generate("t3", temperature = 0.9f, topP = AegonEngine.DEFAULT_TOP_P, topK = AegonEngine.DEFAULT_TOP_K, seed = 0L).toList()
+      engine.generate("t4", temperature = 0.9f, topP = 0.8f, topK = AegonEngine.DEFAULT_TOP_K, seed = 0L).toList()
+      engine.generate("t5", temperature = 0.9f, topP = 0.8f, topK = 40, seed = 0L).toList()
+      engine.generate("t6", temperature = 0.9f, topP = 0.8f, topK = 40, seed = 77L).toList()
+      assertEquals(listOf(101L), bridge.createdSessions)
+      assertTrue(bridge.destroyedSessions.isEmpty())
+      assertEquals(listOf(101L to drafterDir.absolutePath), bridge.attachCalls)
       assertEquals(
-        listOf(102L to drafterDir.absolutePath, 103L to drafterDir.absolutePath),
-        bridge.attachCalls,
+        listOf(
+          RecordedSetSampling(101L, 0.2f, AegonEngine.DEFAULT_TOP_P, AegonEngine.DEFAULT_TOP_K, 0L),
+          RecordedSetSampling(101L, 0.9f, AegonEngine.DEFAULT_TOP_P, AegonEngine.DEFAULT_TOP_K, 0L),
+          RecordedSetSampling(101L, 0.9f, 0.8f, AegonEngine.DEFAULT_TOP_K, 0L),
+          RecordedSetSampling(101L, 0.9f, 0.8f, 40, 0L),
+          RecordedSetSampling(101L, 0.9f, 0.8f, 40, 77L),
+        ),
+        bridge.setSamplingCalls,
       )
-      assertEquals(listOf(101L, 102L), bridge.destroyedSessions)
+      assertEquals(listOf(101L, 101L, 101L, 101L, 101L, 101L), bridge.generateCalls)
     } finally {
       engine.close()
     }
@@ -308,11 +353,17 @@ class AegonEngineDrafterTest {
       engine.generate("turn 2").toList()
       assertEquals(1, bridge.attachCalls.size)
 
-      // Recreated session with throwing attacher also logs warning and still generates.
+      // Sampling change on turn 3 keeps same session and does NOT retry attach.
+      engine.generate("turn 3", temperature = 0.1f).toList()
+      assertEquals(1, bridge.attachCalls.size)
+      assertEquals(1, bridge.setSamplingCalls.size)
+
+      // Reloaded session with throwing attacher also logs warning and still generates.
       bridge.draftThrow = RuntimeException("native crash")
-      val events3 = engine.generate("turn 3", temperature = 0.1f).toList()
-      assertTrue(events3.any { it is GenerationEvent.Token && it.text == "hello" })
-      assertTrue(events3.any { it is GenerationEvent.Done })
+      engine.load(modelFile.absolutePath, Backend.CPU, speculative = true)
+      val events4 = engine.generate("turn 4", temperature = 0.1f).toList()
+      assertTrue(events4.any { it is GenerationEvent.Token && it.text == "hello" })
+      assertTrue(events4.any { it is GenerationEvent.Done })
       assertEquals(2, bridge.attachCalls.size)
       assertEquals(2, warnings.size)
       assertTrue(warnings[1].contains("native crash"))
@@ -355,11 +406,14 @@ class AegonEngineDrafterTest {
       assertEquals(AegonNative.SPECULATIVE_OFF, bridge.sessionCreates[0].speculativeMode)
       assertEquals(2048, bridge.sessionCreates[0].maxContextLen)
 
-      // Recreating session for custom sampling also passes speculativeMode explicitly.
+      // Custom sampling updates existing session in place without recreating it.
       engine.generate("hello", temperature = 0.1f).toList()
-      assertEquals(2, bridge.sessionCreates.size)
-      assertEquals(AegonNative.SPECULATIVE_OFF, bridge.sessionCreates[1].speculativeMode)
-      assertEquals(2048, bridge.sessionCreates[1].maxContextLen)
+      assertEquals(1, bridge.sessionCreates.size)
+      assertTrue(bridge.destroyedSessions.isEmpty())
+      assertEquals(
+        listOf(RecordedSetSampling(101L, 0.1f, AegonEngine.DEFAULT_TOP_P, AegonEngine.DEFAULT_TOP_K, 0L)),
+        bridge.setSamplingCalls,
+      )
 
       // Verify neither AegonNative nor AegonNativeBridge exposes any env-mutating method.
       val nativeMethodNames = AegonNative::class.java.declaredMethods.map { it.name }

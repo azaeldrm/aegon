@@ -19,13 +19,6 @@ class KvPrefixTest {
     speculative = true,
   )
 
-  private val baseSampling = KvSampling(
-    temperature = 0.7f,
-    topP = 0.95f,
-    topK = 64,
-    seed = 0L,
-  )
-
   private val weatherTool = ApiTool(
     name = "get_weather",
     description = "Get weather",
@@ -47,7 +40,6 @@ class KvPrefixTest {
       templateFamily = ChatTemplateFamily.QWEN35,
       tools = tools,
       toolChoiceNone = toolChoiceNone,
-      sampling = baseSampling,
       messages = messages,
       answer = answer,
       cachedTokens = cachedTokens,
@@ -67,7 +59,6 @@ class KvPrefixTest {
       templateFamily = ChatTemplateFamily.QWEN35,
       tools = listOf(weatherTool),
       toolChoice = ApiToolChoice.Required,
-      sampling = baseSampling,
       messages = listOf(
         ApiMessage(ApiRole.USER, "  Hello \n"),
         ApiMessage(ApiRole.ASSISTANT, "\n Hi there!  "),
@@ -122,7 +113,6 @@ class KvPrefixTest {
       templateFamily = ChatTemplateFamily.QWEN35,
       tools = listOf(weatherTool),
       toolChoice = ApiToolChoice.Named("get_weather"),
-      sampling = baseSampling,
       messages = listOf(
         ApiMessage(ApiRole.USER, "Hello"),
         clientEchoedAnswer,
@@ -153,7 +143,6 @@ class KvPrefixTest {
       templateFamily: ChatTemplateFamily = ChatTemplateFamily.QWEN35,
       tools: List<ApiTool> = listOf(weatherTool),
       toolChoice: ApiToolChoice = ApiToolChoice.Auto,
-      sampling: KvSampling = baseSampling,
       messages: List<ApiMessage> = validNextMessages,
     ): KvDecision = prefix.decide(
       engineLoaded = engineLoaded,
@@ -162,7 +151,6 @@ class KvPrefixTest {
       templateFamily = templateFamily,
       tools = tools,
       toolChoice = toolChoice,
-      sampling = sampling,
       messages = messages,
     )
 
@@ -206,23 +194,6 @@ class KvPrefixTest {
     assertEquals(
       KvDecision.Reset(KvMissReason.TOOLS_CHANGED),
       decide(tools = emptyList()),
-    )
-    // Sampling changes (each field)
-    assertEquals(
-      KvDecision.Reset(KvMissReason.SAMPLING_CHANGED),
-      decide(sampling = baseSampling.copy(temperature = 0.2f)),
-    )
-    assertEquals(
-      KvDecision.Reset(KvMissReason.SAMPLING_CHANGED),
-      decide(sampling = baseSampling.copy(topP = 0.8f)),
-    )
-    assertEquals(
-      KvDecision.Reset(KvMissReason.SAMPLING_CHANGED),
-      decide(sampling = baseSampling.copy(topK = 40)),
-    )
-    assertEquals(
-      KvDecision.Reset(KvMissReason.SAMPLING_CHANGED),
-      decide(sampling = baseSampling.copy(seed = 42L)),
     )
     // Prior message modified
     assertEquals(
@@ -295,7 +266,6 @@ class KvPrefixTest {
       templateFamily = ChatTemplateFamily.QWEN35,
       tools = listOf(weatherTool),
       toolChoice = ApiToolChoice.Auto,
-      sampling = baseSampling,
       messages = listOf(
         ApiMessage(ApiRole.USER, "Hello"),
         ApiMessage(ApiRole.ASSISTANT, "Hi there!"),
@@ -303,5 +273,11 @@ class KvPrefixTest {
       ),
     )
     assertTrue(decision is KvDecision.Reuse)
+  }
+
+  @Test
+  fun missReasonsDoNotInvalidateCacheOnSamplingChanges() {
+    // Sampling only affects token selection from logits, never the KV cache prefix.
+    assertTrue(KvMissReason.entries.none { it.name.contains("SAMPLING") })
   }
 }

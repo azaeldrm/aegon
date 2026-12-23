@@ -108,6 +108,10 @@ void aegon_model_free(aegon_model_t *model);
 aegon_status_t aegon_model_max_context(const aegon_engine_t *engine, const char *model_path, uint32_t *out_max_context);
 
 aegon_status_t aegon_session_create(aegon_model_t *model, const aegon_session_opts_t *opts, aegon_session_t **out_session);
+/* Replace the session's sampler in place without resetting KV cache, position, drafter, or spec state.
+ * Any already-verified speculative tokens still queued in the session are emitted before the new sampler is used. */
+aegon_status_t aegon_session_set_sampling(aegon_session_t *session, float temperature,
+                                          float top_p, uint32_t top_k, uint64_t seed);
 void aegon_session_reset(aegon_session_t *session);
 void aegon_session_destroy(aegon_session_t *session);
 

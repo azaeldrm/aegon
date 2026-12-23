@@ -12,13 +12,6 @@ internal data class KvLoadConfig(
   val speculative: Boolean,
 )
 
-internal data class KvSampling(
-  val temperature: Float,
-  val topP: Float,
-  val topK: Int,
-  val seed: Long,
-)
-
 internal enum class KvMissReason {
   EMPTY,
   GATE_USED_BY_OTHER,
@@ -27,7 +20,6 @@ internal enum class KvMissReason {
   TEMPLATE_CHANGED,
   TOOL_CHOICE_NONE_CHANGED,
   TOOLS_CHANGED,
-  SAMPLING_CHANGED,
   PREFIX_MISMATCH,
   ANSWER_MISMATCH,
   NO_NEW_MESSAGES,
@@ -54,7 +46,6 @@ internal class KvPrefix {
     val templateFamily: ChatTemplateFamily,
     val tools: List<ApiTool>,
     val toolChoiceNone: Boolean,
-    val sampling: KvSampling,
     val messages: List<ApiMessage>,
     val answer: ApiMessage,
     val cachedTokens: Int,
@@ -80,7 +71,6 @@ internal class KvPrefix {
     templateFamily: ChatTemplateFamily,
     tools: List<ApiTool>,
     toolChoiceNone: Boolean,
-    sampling: KvSampling,
     messages: List<ApiMessage>,
     answer: ApiMessage,
     cachedTokens: Int,
@@ -91,7 +81,6 @@ internal class KvPrefix {
       templateFamily = templateFamily,
       tools = tools.toList(),
       toolChoiceNone = toolChoiceNone,
-      sampling = sampling,
       messages = messages.toList(),
       answer = answer,
       cachedTokens = cachedTokens,
@@ -106,7 +95,6 @@ internal class KvPrefix {
     templateFamily: ChatTemplateFamily,
     tools: List<ApiTool>,
     toolChoice: ApiToolChoice,
-    sampling: KvSampling,
     messages: List<ApiMessage>,
   ): KvDecision {
     val snap = saved ?: return KvDecision.Reset(KvMissReason.EMPTY)
@@ -117,7 +105,6 @@ internal class KvPrefix {
     val choiceNone = toolChoice is ApiToolChoice.None
     if (snap.toolChoiceNone != choiceNone) return KvDecision.Reset(KvMissReason.TOOL_CHOICE_NONE_CHANGED)
     if (!toolsEqual(snap.tools, tools)) return KvDecision.Reset(KvMissReason.TOOLS_CHANGED)
-    if (snap.sampling != sampling) return KvDecision.Reset(KvMissReason.SAMPLING_CHANGED)
 
     val priorCount = snap.messages.size
     if (messages.size < priorCount) return KvDecision.Reset(KvMissReason.PREFIX_MISMATCH)

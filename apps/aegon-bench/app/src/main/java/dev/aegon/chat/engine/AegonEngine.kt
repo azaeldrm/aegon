@@ -79,6 +79,13 @@ internal interface AegonNativeBridge {
         seed: Long,
         speculativeMode: Int,
     ): Long
+    fun setSampling(
+        sessionPtr: Long,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+    )
     fun setDraftModel(sessionPtr: Long, draftDir: String): Int
     fun resetSession(sessionPtr: Long)
     fun destroySession(sessionPtr: Long)
@@ -145,6 +152,19 @@ private object DefaultAegonNativeBridge : AegonNativeBridge {
         topK,
         seed,
         speculativeMode,
+    )
+    override fun setSampling(
+        sessionPtr: Long,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+    ) = AegonNative.nativeSetSampling(
+        sessionPtr,
+        temperature,
+        topP,
+        topK,
+        seed,
     )
     override fun setDraftModel(sessionPtr: Long, draftDir: String): Int =
         AegonNative.nativeSetDraftModel(sessionPtr, draftDir)
@@ -245,8 +265,7 @@ class AegonEngine internal constructor(
     private val sessionPtr = AtomicLong(0L)
     private var currentSampling: SamplingConfig? = null
     // Tracks whether draft attachment has already been attempted for the current session so the
-    // ~150 MB drafter is attached once before first prefill and never double-loaded when the first
-    // message's sampling settings differ from the default session created in load().
+    // ~150 MB drafter is attached once before first prefill and stays attached across sampling updates.
     private var draftAttemptedForSession: Boolean = false
 
     private val currentCancelFlag = AtomicReference<AtomicBoolean?>(null)
@@ -636,18 +655,22 @@ class AegonEngine internal constructor(
         if (m == 0L) return 0L
 
         val existing = sessionPtr.get()
-        if (existing != 0L && currentSampling == desired) {
+        if (existing != 0L) {
+            if (currentSampling != desired) {
+                native.setSampling(
+                    sessionPtr = existing,
+                    temperature = desired.temperature,
+                    topP = desired.topP,
+                    topK = desired.topK,
+                    seed = desired.seed,
+                )
+                currentSampling = desired
+            }
             if (!draftAttemptedForSession) {
                 attachDraftModelForSessionLocked(existing)
                 draftAttemptedForSession = true
             }
             return existing
-        }
-
-        if (existing != 0L) {
-            sessionPtr.set(0L)
-            draftAttemptedForSession = false
-            native.destroySession(existing)
         }
 
         val currentState = _state.value

@@ -729,7 +729,7 @@ class ServerSessionTest {
   }
 
   @Test
-  fun kvMissesOnSamplingToolsToolChoiceNoneLengthAndChatInBetween() = runTest {
+  fun kvReusesAcrossSamplingChangesAndMissesOnToolsToolChoiceNoneLengthAndChatInBetween() = runTest {
     val engine = StrictFakeChatEngine()
     val gate = EngineGate()
     val m = model()
@@ -748,10 +748,16 @@ class ServerSessionTest {
     session.chat(ApiChatRequest(null, turn1Msgs, tools = listOf(sampleTool))).toList()
     assertEquals(0, engine.resetCount.get())
 
-    // Sampling change -> reset
-    session.chat(ApiChatRequest(null, turn2Msgs, tools = listOf(sampleTool), temperature = 0.2f)).toList()
-    assertEquals(KvDecision.Reset(KvMissReason.SAMPLING_CHANGED), session.lastKvDecision)
-    assertEquals(1, engine.resetCount.get())
+    // Sampling change -> REUSE (no reset, sends continuation)
+    session.chat(
+      ApiChatRequest(null, turn2Msgs, tools = listOf(sampleTool), temperature = 0.2f, topP = 0.8f, seed = 42L),
+    ).toList()
+    assertTrue(session.lastKvDecision is KvDecision.Reuse)
+    assertEquals(0, engine.resetCount.get())
+    assertTrue(engine.generateCalls.last().prompt.startsWith("CONT["))
+    assertEquals(0.2f, engine.generateCalls.last().temperature, 1e-6f)
+    assertEquals(0.8f, engine.generateCalls.last().topP, 1e-6f)
+    assertEquals(42L, engine.generateCalls.last().seed)
 
     // Tools change -> reset
     val turn3Msgs = turn2Msgs + listOf(
@@ -760,7 +766,7 @@ class ServerSessionTest {
     )
     session.chat(ApiChatRequest(null, turn3Msgs, tools = emptyList(), temperature = 0.2f)).toList()
     assertEquals(KvDecision.Reset(KvMissReason.TOOLS_CHANGED), session.lastKvDecision)
-    assertEquals(2, engine.resetCount.get())
+    assertEquals(1, engine.resetCount.get())
 
     // tool_choice Auto -> None -> reset
     val turn4Msgs = turn3Msgs + listOf(
@@ -771,7 +777,7 @@ class ServerSessionTest {
       ApiChatRequest(null, turn4Msgs, tools = emptyList(), toolChoice = ApiToolChoice.None, temperature = 0.2f),
     ).toList()
     assertEquals(KvDecision.Reset(KvMissReason.TOOL_CHOICE_NONE_CHANGED), session.lastKvDecision)
-    assertEquals(3, engine.resetCount.get())
+    assertEquals(2, engine.resetCount.get())
 
     // Hit maxTokens -> finishes with LENGTH, KV is cleared for next turn
     val turn5Msgs = turn4Msgs + listOf(
@@ -799,7 +805,7 @@ class ServerSessionTest {
       ApiChatRequest(null, turn6Msgs, tools = emptyList(), toolChoice = ApiToolChoice.None, temperature = 0.2f),
     ).toList()
     assertEquals(KvDecision.Reset(KvMissReason.EMPTY), session.lastKvDecision)
-    assertEquals(4, engine.resetCount.get())
+    assertEquals(3, engine.resetCount.get())
 
     // Chat runs in between on the same gate -> Server must detect GATE_USED_BY_OTHER and reset
     chat.sendMessage("Chat turn", m, settings)!!.join()
@@ -1166,6 +1172,13 @@ class ServerSessionTest {
         seed: Long,
         speculativeMode: Int,
       ): Long = 3L
+      override fun setSampling(
+        sessionPtr: Long,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+      ) {}
       override fun setDraftModel(sessionPtr: Long, draftDir: String): Int = AegonNative.STATUS_OK
       override fun resetSession(sessionPtr: Long) {}
       override fun destroySession(sessionPtr: Long) {}
@@ -1279,5 +1292,222 @@ class ServerSessionTest {
     j2.await()
 
     assertEquals(ServerActivity.Idle(waiting = 0), session.activity.value)
+  }
+
+  @Test
+  fun serverSessionWithRealAegonEngineReusesKvAndUpdatesSamplingInPlaceWithoutResetOrRecreate() = runTest {
+    data class SetSamplingRecord(
+      val sessionPtr: Long,
+      val temperature: Float,
+      val topP: Float,
+      val topK: Int,
+      val seed: Long,
+    )
+
+    val cacheDir = tempFolder.newFolder("vk_cache_sampling")
+    val modelFile = File(tempFolder.newFolder("models_sampling"), "Qwen3.5-2B-q3_m.aegon").apply {
+      writeBytes(ByteArray(32))
+    }
+
+    val createdSessions = CopyOnWriteArrayList<Long>()
+    val destroyedSessions = CopyOnWriteArrayList<Long>()
+    val resetSessions = CopyOnWriteArrayList<Long>()
+    val setSamplingCalls = CopyOnWriteArrayList<SetSamplingRecord>()
+    val generatedPrompts = CopyOnWriteArrayList<Pair<Long, String>>()
+    var nextSessionId = 200L
+    var totalPrefill = 0
+    var totalDecode = 0
+
+    val bridge = object : AegonNativeBridge {
+      override fun getLastError(): String = ""
+      override fun createEngine(
+        backend: Int,
+        numThreads: Int,
+        dspLibDir: String?,
+        vkCachePath: String?,
+        maxContextLen: Int,
+        speculativeMode: Int,
+      ): Long = 1L
+      override fun destroyEngine(enginePtr: Long) {}
+      override fun loadModel(enginePtr: Long, modelPath: String): Long = 2L
+      override fun freeModel(modelPtr: Long) {}
+      override fun modelHasVision(modelPtr: Long): Boolean = false
+      override fun modelMaxContext(enginePtr: Long, modelPath: String): Int = 0
+      override fun createSession(
+        modelPtr: Long,
+        maxContextLen: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+        speculativeMode: Int,
+      ): Long {
+        val id = ++nextSessionId
+        createdSessions.add(id)
+        return id
+      }
+      override fun setSampling(
+        sessionPtr: Long,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+      ) {
+        setSamplingCalls.add(SetSamplingRecord(sessionPtr, temperature, topP, topK, seed))
+      }
+      override fun setDraftModel(sessionPtr: Long, draftDir: String): Int = AegonNative.STATUS_OK
+      override fun resetSession(sessionPtr: Long) {
+        resetSessions.add(sessionPtr)
+      }
+      override fun destroySession(sessionPtr: Long) {
+        destroyedSessions.add(sessionPtr)
+      }
+      override fun sessionMaxContext(sessionPtr: Long): Int = 4096
+      override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
+        IntArray((textUtf8.size / 4).coerceAtLeast(1))
+      override fun generate(
+        sessionPtr: Long,
+        promptUtf8: ByteArray,
+        maxNewTokens: Int,
+        callback: TokenCallback?,
+      ): Boolean {
+        val prompt = String(promptUtf8, Charsets.UTF_8)
+        generatedPrompts.add(sessionPtr to prompt)
+        totalPrefill += 10
+        totalDecode += 2
+        callback?.onToken(1, "Reply ")
+        callback?.onToken(2, "#${generatedPrompts.size}")
+        return false
+      }
+      override fun generateMultimodal(
+        sessionPtr: Long,
+        promptUtf8: ByteArray,
+        imagesRgb: Array<ByteArray>,
+        widths: IntArray,
+        heights: IntArray,
+        maxTokensPerImage: IntArray,
+        maxNewTokens: Int,
+        callback: TokenCallback?,
+      ): Boolean = generate(sessionPtr, promptUtf8, maxNewTokens, callback)
+      override fun cancelGeneration(sessionPtr: Long) {}
+      override fun getStats(sessionPtr: Long): NativeStats =
+        NativeStats(AegonNative.BACKEND_CPU, totalPrefill, 5.0, totalDecode, 3.0, 0L)
+      override fun getVisionStats(sessionPtr: Long): NativeVisionStats = NativeVisionStats(0, 0, 0.0, 0)
+    }
+
+    val engine = AegonEngine(
+      cacheDirProvider = { cacheDir },
+      dspExtractor = { null },
+      native = bridge,
+    )
+    try {
+      val installed = InstalledModel(
+        id = modelFile.name,
+        file = modelFile,
+        allFiles = listOf(modelFile),
+        format = ModelFormat.AEGON,
+        sizeBytes = 32L,
+        familyLabel = "Qwen3.5 2B",
+        quantTag = "q3_m",
+        templateFamily = ChatTemplateFamily.QWEN35,
+      )
+      val session = newSession(
+        engine = engine,
+        models = { listOf(installed) },
+        settings = { AppSettings(backend = Backend.CPU, contextSize = 4096) },
+      )
+
+      // Turn 1: temperature = 0.7 (default)
+      val t1 = session.chat(
+        ApiChatRequest(
+          model = null,
+          messages = listOf(ApiMessage(ApiRole.USER, "Hello")),
+          temperature = 0.7f,
+        ),
+      ).toList()
+      assertEquals("Reply #1", t1.filterIsInstance<ApiChatEvent.Content>().joinToString("") { it.text })
+      assertEquals(KvDecision.Reset(KvMissReason.EMPTY), session.lastKvDecision)
+      assertEquals(listOf(201L), createdSessions)
+      assertTrue(generatedPrompts[0].second.startsWith("PROMPT["))
+
+      // Turn 2: different temperature (0.0) -> MUST Reuse, send ONLY continuation, update sampling in place!
+      val t2 = session.chat(
+        ApiChatRequest(
+          model = null,
+          messages = listOf(
+            ApiMessage(ApiRole.USER, "Hello"),
+            ApiMessage(ApiRole.ASSISTANT, "Reply #1"),
+            ApiMessage(ApiRole.USER, "Follow up"),
+          ),
+          temperature = 0.0f,
+        ),
+      ).toList()
+      assertEquals("Reply #2", t2.filterIsInstance<ApiChatEvent.Content>().joinToString("") { it.text })
+      assertTrue("Turn 2 must reuse KV on temperature change", session.lastKvDecision is KvDecision.Reuse)
+      assertEquals(listOf(201L), createdSessions)
+      assertTrue("Session must not be destroyed on temperature change", destroyedSessions.isEmpty())
+      assertTrue("Session must not be reset on temperature change", resetSessions.isEmpty())
+      assertEquals(201L, generatedPrompts[1].first)
+      assertEquals("CONT[QWEN35|choice=Auto]:[USER:Follow up]", generatedPrompts[1].second)
+      assertEquals(
+        listOf(SetSamplingRecord(201L, 0.0f, AegonEngine.DEFAULT_TOP_P, AegonEngine.DEFAULT_TOP_K, 0L)),
+        setSamplingCalls,
+      )
+
+      // Turn 3: different topP only -> still Reuse on same session 201!
+      val t3Msgs = listOf(
+        ApiMessage(ApiRole.USER, "Hello"),
+        ApiMessage(ApiRole.ASSISTANT, "Reply #1"),
+        ApiMessage(ApiRole.USER, "Follow up"),
+        ApiMessage(ApiRole.ASSISTANT, "Reply #2"),
+        ApiMessage(ApiRole.USER, "Third turn"),
+      )
+      val t3 = session.chat(
+        ApiChatRequest(
+          model = null,
+          messages = t3Msgs,
+          temperature = 0.0f,
+          topP = 0.85f,
+        ),
+      ).toList()
+      assertEquals("Reply #3", t3.filterIsInstance<ApiChatEvent.Content>().joinToString("") { it.text })
+      assertTrue("Turn 3 must reuse KV on topP change", session.lastKvDecision is KvDecision.Reuse)
+      assertEquals(listOf(201L), createdSessions)
+      assertTrue(destroyedSessions.isEmpty())
+      assertTrue(resetSessions.isEmpty())
+      assertEquals(201L, generatedPrompts[2].first)
+      assertEquals("CONT[QWEN35|choice=Auto]:[USER:Third turn]", generatedPrompts[2].second)
+      assertEquals(
+        SetSamplingRecord(201L, 0.0f, 0.85f, AegonEngine.DEFAULT_TOP_K, 0L),
+        setSamplingCalls.last(),
+      )
+
+      // Turn 4: different seed only -> still Reuse on same session 201!
+      val t4 = session.chat(
+        ApiChatRequest(
+          model = null,
+          messages = t3Msgs + listOf(
+            ApiMessage(ApiRole.ASSISTANT, "Reply #3"),
+            ApiMessage(ApiRole.USER, "Fourth turn"),
+          ),
+          temperature = 0.0f,
+          topP = 0.85f,
+          seed = 1234L,
+        ),
+      ).toList()
+      assertEquals("Reply #4", t4.filterIsInstance<ApiChatEvent.Content>().joinToString("") { it.text })
+      assertTrue("Turn 4 must reuse KV on seed change", session.lastKvDecision is KvDecision.Reuse)
+      assertEquals(listOf(201L), createdSessions)
+      assertTrue(destroyedSessions.isEmpty())
+      assertTrue(resetSessions.isEmpty())
+      assertEquals(201L, generatedPrompts[3].first)
+      assertEquals("CONT[QWEN35|choice=Auto]:[USER:Fourth turn]", generatedPrompts[3].second)
+      assertEquals(
+        SetSamplingRecord(201L, 0.0f, 0.85f, AegonEngine.DEFAULT_TOP_K, 1234L),
+        setSamplingCalls.last(),
+      )
+    } finally {
+      engine.close()
+    }
   }
 }
