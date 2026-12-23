@@ -14,6 +14,9 @@ and tokenizer are copied.
   aegon_pack --profile q4 <hf_dir> base.aegon
   scripts/calibrate-q4.py <hf_dir> base.aegon out.aegon --text <dir of .txt files> [--device cuda:0]
 
+Gemma 4: when Google publishes weights trained for 4 bits (`*-qat-q4_0-unquantized`), pack those instead. They
+already fit Q4_G32 exactly, so there is nothing to calibrate.
+
 `User: ... \\nAssistant: ...` text files are also used through the model's chat template. Generic tool-use
 chats are built in. Never calibrate on benchmark questions.
 """
@@ -51,13 +54,62 @@ NAMES = {
     "mlp.up_proj": "ffn_up",
     "mlp.down_proj": "ffn_down",
 }
+GEMMA4_NAMES = {
+    "self_attn.q_proj": "q",
+    "self_attn.k_proj": "k",
+    "self_attn.v_proj": "v",
+    "self_attn.o_proj": "o",
+    "mlp.gate_proj": "gate",
+    "mlp.up_proj": "up",
+    "mlp.down_proj": "down",
+    "per_layer_input_gate": "ple_gate",
+    "per_layer_projection": "ple_proj",
+}
 # Matrices that read the same input share one Hessian, collected at the first of them.
 SAME_INPUT = {
     "attn_k": "attn_q",
     "attn_v": "attn_q",
     "attn_gate": "attn_qkv",
     "ffn_up": "ffn_gate",
+    "k": "q",
+    "v": "q",
+    "up": "gate",
 }
+
+
+def pack_name(module: str, gemma4: bool = False) -> str | None:
+    """`.aegon` tensor name of an HF language-model matrix, or None. The pack may still lack it."""
+    if gemma4 and module.endswith("per_layer_model_projection"):
+        return "ple_model_proj"
+    parts = module.split(".")
+    if "layers" not in parts or "vision_tower" in parts or "audio_tower" in parts:
+        return None
+    i = parts.index("layers")
+    kind = (GEMMA4_NAMES if gemma4 else NAMES).get(".".join(parts[i + 2 :]))
+    if kind is None:
+        return None
+    return f"l{parts[i + 1]}.{kind}" if gemma4 else f"blk.{parts[i + 1]}.{kind}.weight"
+
+
+def hessian_key(target: str) -> str:
+    """The matrix whose inputs `target` shares (often itself)."""
+    head, _, kind = target.removesuffix(".weight").rpartition(".")
+    if not head or kind not in SAME_INPUT:
+        return target
+    return f"{head}.{SAME_INPUT[kind]}" + (".weight" if target.endswith(".weight") else "")
+
+
+def split_passes(sizes: dict[str, int], limit: int) -> list[list[str]]:
+    """Group Hessians into forward passes that each hold at most `limit` bytes (or one Hessian)."""
+    passes: list[list[str]] = []
+    used = limit + 1
+    for key, size in sizes.items():
+        if used + size > limit:
+            passes.append([])
+            used = 0
+        passes[-1].append(key)
+        used += size
+    return passes
 
 
 def _tool(name: str, description: str, **params: str) -> dict:
@@ -182,7 +234,7 @@ def best_scales(w, weight):
     groups = w.unflatten(-1, (-1, GROUP))
     top = groups.abs().amax(-1, keepdim=True) / 7
     best = best_err = None
-    for k in range(50, 106, 5):
+    for k in (*range(50, 106, 5), 87.5):  # 87.5: the largest weight is code -8, as in weights trained for 4 bits
         s = (top * k / 100).half().float()
         r = torch.where(s > 0, (groups / s).round().clamp(-8, 7), 0) * s
         err = ((r - groups).square() * weight.view(1, -1, GROUP)).sum(-1, keepdim=True)
@@ -225,6 +277,34 @@ def output_error(delta, w, hessian) -> float:
     return (((delta @ hessian) * delta).sum() / ((w @ hessian) * w).sum()).item()
 
 
+def load_model(hf_dir: Path, device: str, bf16: bool):
+    """The official weights in f32 (or bf16). Gemma 4's huge per-layer embedding table stays in bf16 on the CPU."""
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    gemma4 = AutoConfig.from_pretrained(hf_dir).model_type.startswith("gemma4")
+    dtype = torch.bfloat16 if gemma4 or bf16 else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(hf_dir, dtype=dtype).eval()
+    if not gemma4:
+        return model.to(device), False
+    for part in ("vision_tower", "audio_tower", "embed_vision", "embed_audio"):
+        if hasattr(model.model, part):
+            setattr(model.model, part, None)
+    table = None
+    for name, mod in model.named_modules():
+        if name.endswith("embed_tokens_per_layer"):
+            table = mod
+            continue
+        for p in mod.parameters(recurse=False):
+            p.data = p.data.to(device, None if bf16 else torch.float32)
+        for key, b in mod.named_buffers(recurse=False):
+            setattr(mod, key, b.to(device, torch.float32 if b.is_floating_point() and not bf16 else None))
+    if table is not None:
+        table.register_forward_pre_hook(lambda _m, x: (x[0].cpu(), *x[1:]))
+        table.register_forward_hook(lambda _m, _x, y: y.to(device))
+    return model, True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("hf_dir", type=Path)
@@ -233,29 +313,27 @@ def main() -> int:
     ap.add_argument("--text", type=Path, required=True, help="directory of calibration .txt files")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--damp", type=float, default=0.01)
+    ap.add_argument("--bf16", action="store_true", help="run the model in bf16: half the GPU memory")
+    ap.add_argument("--hessian-gb", type=float, default=8, help="GPU memory for statistics; less means more passes over the text")
     a = ap.parse_args()
     if a.out.exists():
         raise SystemExit(f"{a.out} exists; refusing to overwrite it")
 
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     torch.set_grad_enabled(False)
     started = time.time()
     table = read_q4_table(a.base)
     tok = AutoTokenizer.from_pretrained(a.hf_dir)
     docs = calibration_docs(tok, a.text)
-    model = AutoModelForCausalLM.from_pretrained(a.hf_dir, dtype=torch.float32).to(a.device).eval()
+    model, gemma4 = load_model(a.hf_dir, a.device, a.bf16)
 
     layers: dict[str, torch.nn.Module] = {}
     for name, mod in model.named_modules():
-        parts = name.split(".")
-        if isinstance(mod, torch.nn.Linear) and "layers" in parts:
-            i = parts.index("layers")
-            suffix = NAMES.get(".".join(parts[i + 2 :]))
-            target = f"blk.{parts[i + 1]}.{suffix}.weight"
-            if suffix and target in table:
-                layers[target] = mod
+        target = pack_name(name, gemma4) if isinstance(mod, torch.nn.Linear) else None
+        if target in table:
+            layers[target] = mod
     if not layers:
         raise SystemExit(f"{a.base}: no Q4_G32 layer matrices match {a.hf_dir}")
     head = model.get_output_embeddings()
@@ -263,9 +341,7 @@ def main() -> int:
         layers["output.weight"] = head
     groups: dict[str, list[str]] = collections.defaultdict(list)
     for target in layers:
-        prefix, suffix, _ = target.rsplit(".", 2) if target.startswith("blk.") else ("", "output", "")
-        first = SAME_INPUT.get(suffix, suffix)
-        groups[f"{prefix}.{first}.weight" if prefix else target].append(target)
+        groups[hessian_key(target)].append(target)
 
     hessians: dict[str, torch.Tensor] = {}
     counts: collections.Counter = collections.Counter()
@@ -281,13 +357,17 @@ def main() -> int:
 
         return hook
 
-    hooks = [layers[k].register_forward_pre_hook(collect(k)) for k in groups]
-    for ids in docs:
-        model(torch.tensor([ids], device=a.device), use_cache=False)  # full logits: the head needs every position
-    for h in hooks:
-        h.remove()
-    hessians = {k: (h / counts[k]).cpu() for k, h in hessians.items()}
-    torch.cuda.empty_cache()
+    done: dict[str, torch.Tensor] = {}
+    for keys in split_passes({k: 4 * layers[k].in_features ** 2 for k in groups}, int(a.hessian_gb * 1e9)):
+        hooks = [layers[k].register_forward_pre_hook(collect(k)) for k in keys]
+        for ids in docs:
+            model(torch.tensor([ids], device=a.device), use_cache=False)  # full logits: the head needs every position
+        for h in hooks:
+            h.remove()
+        done.update({k: (h / counts[k]).cpu() for k, h in hessians.items()})
+        hessians.clear()
+        torch.cuda.empty_cache()
+    hessians = done
     print(f"{len(docs)} documents, {sum(map(len, docs))} tokens, {len(layers)} matrices ({time.time() - started:.0f} s)", flush=True)
 
     tmp = a.out.with_name(a.out.name + ".tmp")
@@ -297,7 +377,7 @@ def main() -> int:
         with tmp.open("r+b") as f:
             for key, targets in groups.items():
                 h = hessians.pop(key).to(a.device)
-                weights = [layers[t].weight.data for t in targets]
+                weights = [layers[t].weight.data.float() for t in targets]
                 codes, scales = gptq(torch.cat(weights), h, a.damp)
                 row = 0
                 for t, w in zip(targets, weights):

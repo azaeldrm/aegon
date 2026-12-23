@@ -38,6 +38,22 @@ class ReadTable(unittest.TestCase):
         self.assertEqual(cal.scales_offset(4, 64), 128)
         self.assertEqual(cal.scales_offset(5, 64), 256)
 
+    def test_names_follow_the_architecture(self) -> None:
+        self.assertEqual(cal.pack_name("model.layers.3.mlp.up_proj"), "blk.3.ffn_up.weight")
+        self.assertEqual(cal.pack_name("model.language_model.layers.3.mlp.up_proj", True), "l3.up")
+        self.assertEqual(cal.pack_name("model.language_model.layers.3.per_layer_input_gate", True), "l3.ple_gate")
+        self.assertEqual(cal.pack_name("model.language_model.per_layer_model_projection", True), "ple_model_proj")
+        self.assertIsNone(cal.pack_name("model.vision_tower.encoder.layers.3.mlp.up_proj", True))
+        self.assertIsNone(cal.pack_name("model.language_model.layers.3.input_layernorm", True))
+
+    def test_matrices_with_the_same_input_share_statistics(self) -> None:
+        keys = {"blk.3.attn_v.weight": "blk.3.attn_q.weight", "l3.up": "l3.gate", "l3.down": "l3.down"}
+        for target, key in (keys | {"output.weight": "output.weight", "ple_model_proj": "ple_model_proj"}).items():
+            self.assertEqual(cal.hessian_key(target), key)
+
+    def test_statistics_are_split_into_passes_that_fit(self) -> None:
+        self.assertEqual(cal.split_passes({"a": 4, "b": 4, "c": 3, "d": 20, "e": 1}, 8), [["a", "b"], ["c"], ["d"], ["e"]])
+
 
 if __name__ == "__main__":
     unittest.main()

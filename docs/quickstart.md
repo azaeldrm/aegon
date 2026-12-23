@@ -155,7 +155,7 @@ aegon-pack --profile q4|q3_m|q3_s [--mmproj vision.gguf] <hf_model_dir | model.g
 
 ### Calibrated Q4 for small models
 
-Rounding to 4 bits can change what a small model decides. Qwen3.5-2B and MiniCPM5-2B stopped calling tools with plain rounding. `--profile q4` now picks the clipping that loses least, and `scripts/calibrate-q4.py` goes further: it runs the official weights on sample text and re-rounds the layer matrices (and a separate output head) of an existing pack to keep the outputs closest. Size, format and speed stay the same. It needs a CUDA GPU with room for the model in 32-bit floats, and takes 2-5 minutes for a 2B model.
+Rounding to 4 bits can change what a small model decides. Qwen3.5-2B and MiniCPM5-2B stopped calling tools with plain rounding. `--profile q4` now picks the clipping that loses least, and `scripts/calibrate-q4.py` goes further: it runs the official weights on sample text and re-rounds the layer matrices (and a separate output head) of an existing pack to keep the outputs closest. Size, format and speed stay the same. It needs a CUDA GPU with room for the model in 32-bit floats plus 8 GB, and takes 2-10 minutes for a 2B model. `--bf16` halves the model's share and `--hessian-gb` lowers the rest.
 
 ```bash
 ./target/release/aegon_pack --profile q4 Qwen3.5-2B/ base.aegon
@@ -163,3 +163,9 @@ scripts/calibrate-q4.py Qwen3.5-2B/ base.aegon Qwen3.5-2B-q4.aegon --text calibr
 ```
 
 `calibration_texts/` is any folder of varied `.txt` files (about 60 KB is enough). Don't put benchmark questions in it.
+
+### Weights trained for 4 bits
+
+If the model's maker publishes weights trained for 4 bits (QAT), pack those: they lose nothing in Q4. Google does for Gemma 4 (`google/gemma-4-E2B-it-qat-q4_0-unquantized`). Pass the vision file from the matching QAT repository (`google/gemma-4-E2B-it-qat-q4_0-gguf`), because its image projection differs from the original model's.
+
+Keep the model family in the file name (`gemma-4-…`): the app and the Expo binding choose the chat format from it.
