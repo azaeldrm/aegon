@@ -49,6 +49,12 @@ static inline HVX_VectorPred Q6_Q_not_Q(HVX_VectorPred a) {
     return q;
 }
 
+static inline HVX_VectorPred Q6_Q_and_QQ(HVX_VectorPred a, HVX_VectorPred b) {
+    HVX_VectorPred q;
+    for (uint32_t i = 0; i < 128; i++) q.b[i] = (uint8_t)(a.b[i] & b.b[i]);
+    return q;
+}
+
 static inline HVX_VectorPred Q6_Q_vcmp_gt_VwVw(HVX_Vector a, HVX_Vector b) {
     HVX_VectorPred q;
     for (int w = 0; w < 32; w++) {
@@ -563,6 +569,17 @@ static inline uint16_t emu_f32_to_f16_bits(float x) {
         if (exp > 15) return (uint16_t)(sign | 0x7bffu);
     }
     return (uint16_t)(sign | ((uint32_t)(exp + 15) << 10) | (round_mant >> 13));
+}
+
+static inline HVX_Vector Q6_Vhf_equals_Vh(HVX_Vector a) {
+    HVX_Vector out;
+    for (int i = 0; i < 64; i++) {
+        int16_t v;
+        memcpy(&v, a.b + i * 2, 2);
+        uint16_t h = emu_f32_to_f16_bits((float)v);
+        memcpy(out.b + i * 2, &h, 2);
+    }
+    return out;
 }
 
 static inline HVX_Vector Q6_Vhf_equals_Wqf32(HVX_VectorPair w) {

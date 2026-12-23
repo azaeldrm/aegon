@@ -715,6 +715,11 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_HMX_BENCH_WEXP          108u
 #define JOB_KIND_HMX_BENCH_OUTCVT        109u
 #define JOB_KIND_GEGLU_F32_B             110u
+#define JOB_KIND_HMX_ATTN_PACK_Q         111u
+#define JOB_KIND_HMX_ATTN_EXP_K          112u
+#define JOB_KIND_HMX_ATTN_SOFTMAX        113u
+#define JOB_KIND_HMX_ATTN_EXP_V          114u
+#define JOB_KIND_HMX_ATTN_ACC_O          115u
 
 // 2-bit per-projection weight dtype encoding (in LayerDesc::mat_dtypes)
 #define MAT_DTYPE_Q4_G32 0u
@@ -11703,6 +11708,11 @@ static void run_hmx_pack_act_slice(uint32_t tid);
 static void run_hmx_q4_gemm_b_slice(uint32_t tid);
 static void run_hmx_bench_wexp_slice(uint32_t tid);
 static void run_hmx_bench_outcvt_slice(uint32_t tid);
+static void run_hmx_attn_pack_q_slice(uint32_t tid);
+static void run_hmx_attn_exp_k_slice(uint32_t tid);
+static void run_hmx_attn_softmax_slice(uint32_t tid);
+static void run_hmx_attn_exp_v_slice(uint32_t tid);
+static void run_hmx_attn_acc_o_slice(uint32_t tid);
 static void hmx_release_op_lock(void);
 
 static inline void run_worker_job(uint32_t tid) {
@@ -11817,6 +11827,11 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_HMX_BENCH_WEXP:         run_hmx_bench_wexp_slice(tid); break;
         case JOB_KIND_HMX_BENCH_OUTCVT:       run_hmx_bench_outcvt_slice(tid); break;
         case JOB_KIND_GEGLU_F32_B:            run_geglu_f32_batch_slice(tid); break;
+        case JOB_KIND_HMX_ATTN_PACK_Q:        run_hmx_attn_pack_q_slice(tid); break;
+        case JOB_KIND_HMX_ATTN_EXP_K:         run_hmx_attn_exp_k_slice(tid); break;
+        case JOB_KIND_HMX_ATTN_SOFTMAX:       run_hmx_attn_softmax_slice(tid); break;
+        case JOB_KIND_HMX_ATTN_EXP_V:         run_hmx_attn_exp_v_slice(tid); break;
+        case JOB_KIND_HMX_ATTN_ACC_O:         run_hmx_attn_acc_o_slice(tid); break;
         default: break;
     }
 }
@@ -11953,6 +11968,7 @@ static inline uint32_t udma_runtime_ready(void) {
 }
 
 #include "hmx_f16.inc"
+#include "hmx_attn.inc"
 
 static void dispatch_q4_gemv(const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols, uint32_t row_stride, float *out) {
     g_ctx.job_kind = JOB_KIND_GEMV;
@@ -16869,6 +16885,81 @@ static __attribute__((noinline)) void gemma4_prefill_mat(
     }
 }
 
+static void run_gemma4_qkv_norm_rope_sub(
+    const uint8_t *slab, const layer_desc_t *L, uint32_t kv_fmt, float eps,
+    uint32_t n_heads, uint32_t n_kv, uint32_t rope_stride, uint32_t kv_stride,
+    const float *cos_base, const float *sin_base,
+    float *q_b, float *k_b, float *v_b,
+    float *kv_k_base, float *kv_v_base,
+    uint32_t t0, uint32_t tb, uint32_t pos0
+) {
+    uint32_t hd = L->head_dim;
+    uint32_t q_dim = L->q_dim;
+    uint32_t kv_dim = L->kv_dim;
+    g_ctx.job_kind = JOB_KIND_QKV_NORM_ROPE_B;
+    g_ctx.qkv_rope_job.mode = 0u;
+    g_ctx.qkv_rope_job.q_src = q_b + (size_t)t0 * q_dim;
+    g_ctx.qkv_rope_job.q_dst = NULL;
+    g_ctx.qkv_rope_job.gate_dst = NULL;
+    g_ctx.qkv_rope_job.k_src = (!L->is_kv_shared) ? (k_b + (size_t)t0 * kv_dim) : NULL;
+    g_ctx.qkv_rope_job.v_src = (!L->is_kv_shared) ? (v_b + (size_t)t0 * kv_dim) : NULL;
+    g_ctx.qkv_rope_job.q_nw = (const float *)(slab + L->q_norm_off);
+    g_ctx.qkv_rope_job.k_nw = (const float *)(slab + L->k_norm_off);
+    g_ctx.qkv_rope_job.cos_base = cos_base + (size_t)t0 * rope_stride;
+    g_ctx.qkv_rope_job.sin_base = sin_base + (size_t)t0 * rope_stride;
+    g_ctx.qkv_rope_job.kv_k_base = kv_k_base;
+    g_ctx.qkv_rope_job.kv_v_base = kv_v_base;
+    g_ctx.qkv_rope_job.eps = eps;
+    g_ctx.qkv_rope_job.batch = tb;
+    g_ctx.qkv_rope_job.n_heads = n_heads;
+    g_ctx.qkv_rope_job.n_kv = n_kv;
+    g_ctx.qkv_rope_job.hd = hd;
+    g_ctx.qkv_rope_job.rotary_dim = hd;
+    g_ctx.qkv_rope_job.rope_stride = rope_stride;
+    g_ctx.qkv_rope_job.kv_stride = kv_stride;
+    g_ctx.qkv_rope_job.kv_capacity = L->kv_capacity;
+    g_ctx.qkv_rope_job.is_sliding = L->is_sliding;
+    g_ctx.qkv_rope_job.pos0 = pos0 + t0;
+    g_ctx.qkv_rope_job.kv_fmt = kv_fmt;
+    dispatch_current_job();
+}
+
+static void run_gemma4_attn_hvx_chunked(
+    const layer_desc_t *L, uint32_t kv_fmt, uint32_t sw,
+    uint32_t n_heads, uint32_t n_kv, uint32_t kv_stride,
+    float *q_b, float *attn_b, float *scores,
+    float *kv_k_base, float *kv_v_base,
+    uint32_t t_base, uint32_t sub_batch, uint32_t pos0
+) {
+    uint32_t hd = L->head_dim;
+    uint32_t q_dim = L->q_dim;
+    for (uint32_t off_t = 0u; off_t < sub_batch; off_t += MAX_PREFILL_B) {
+        uint32_t tb = sub_batch - off_t;
+        if (tb > MAX_PREFILL_B) tb = MAX_PREFILL_B;
+        uint32_t t0 = t_base + off_t;
+        g_ctx.job_kind = JOB_KIND_ATTN_B;
+        g_ctx.attn_job.q_buf = q_b + (size_t)t0 * q_dim;
+        g_ctx.attn_job.kv_k_base = kv_k_base;
+        g_ctx.attn_job.kv_v_base = kv_v_base;
+        g_ctx.attn_job.gate_buf = NULL;
+        g_ctx.attn_job.attn_out = attn_b + (size_t)t0 * q_dim;
+        g_ctx.attn_job.scores_base = scores;
+        g_ctx.attn_job.attn_scale = 1.0f;
+        g_ctx.attn_job.n_heads = n_heads;
+        g_ctx.attn_job.n_kv = n_kv;
+        g_ctx.attn_job.hd = hd;
+        g_ctx.attn_job.kv_stride = kv_stride;
+        g_ctx.attn_job.kv_capacity = L->kv_capacity;
+        g_ctx.attn_job.is_sliding = L->is_sliding;
+        g_ctx.attn_job.batch = tb;
+        g_ctx.attn_job.pos0 = pos0 + t0;
+        g_ctx.attn_job.sliding_window = sw ? sw : L->kv_capacity;
+        g_ctx.attn_job.kv_fmt = kv_fmt;
+        g_ctx.attn_job.head_gate_buf = NULL;
+        dispatch_current_job();
+    }
+}
+
 // Method 13 HMX / large-batch (B up to 128) Gemma 4 slab prefill body.
 // Kept separate from run_gemma4_slab_batch_body so HMX-off (B <= 32) stays bit-identical and
 // both bodies keep small FastRPC stack frames (<= 1100 B).
@@ -16884,7 +16975,8 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
     const float *ple_slab,
     uint8_t *kv_buf,
     uint64_t sub_ticks[7],
-    uint64_t hmx_counts[2]
+    uint64_t hmx_counts[2],
+    uint64_t attn_sub[4]
 ) {
     uint32_t hs = sd->hidden_size;
     uint32_t inter = sd->intermediate_size;
@@ -16980,67 +17072,87 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
         uint64_t ts_qkv_mat = read_utimer();
         acc_qkv += ts_qkv_mat - ts0;
 
-        // 2. Norm + RoPE + KV write + Attention in sub-batches of MAX_PREFILL_B (32) so sliding-window
-        // KV rings (capacity = sliding_window + 32) never overwrite earlier tokens before they attend.
+        // 2. Norm + RoPE + KV write + Attention:
+        //    - Full layers (linear KV): write all `batch` K/V rows first, then attend at full `batch`
+        //      on HMX (Q8_G32, batch >= 16, HMX attn enabled) or HVX in sub-batches of 32.
+        //    - Sliding layers (ring capacity = sliding_window + 32): always keep sub-batches of at most
+        //      MAX_PREFILL_B (32) so early tokens attend before later tokens overwrite them.
         float *kv_k_base = (float *)(kv_buf + L->kv_k_off);
         float *kv_v_base = (float *)(kv_buf + L->kv_v_off);
         uint32_t kv_stride = n_kv * hd;
-        for (uint32_t t0 = 0u; t0 < batch; t0 += MAX_PREFILL_B) {
-            uint32_t tb = batch - t0;
-            if (tb > MAX_PREFILL_B) tb = MAX_PREFILL_B;
-            uint64_t tsa0 = read_utimer();
+        uint32_t eff_sw = sw ? sw : L->kv_capacity;
 
-            g_ctx.job_kind = JOB_KIND_QKV_NORM_ROPE_B;
-            g_ctx.qkv_rope_job.mode = 0u;
-            g_ctx.qkv_rope_job.q_src = q_b + (size_t)t0 * q_dim;
-            g_ctx.qkv_rope_job.q_dst = NULL;
-            g_ctx.qkv_rope_job.gate_dst = NULL;
-            g_ctx.qkv_rope_job.k_src = (!L->is_kv_shared) ? (k_b + (size_t)t0 * kv_dim) : NULL;
-            g_ctx.qkv_rope_job.v_src = (!L->is_kv_shared) ? (v_b + (size_t)t0 * kv_dim) : NULL;
-            g_ctx.qkv_rope_job.q_nw = (const float *)(slab + L->q_norm_off);
-            g_ctx.qkv_rope_job.k_nw = (const float *)(slab + L->k_norm_off);
-            g_ctx.qkv_rope_job.cos_base = cos_base + (size_t)t0 * rope_stride;
-            g_ctx.qkv_rope_job.sin_base = sin_base + (size_t)t0 * rope_stride;
-            g_ctx.qkv_rope_job.kv_k_base = kv_k_base;
-            g_ctx.qkv_rope_job.kv_v_base = kv_v_base;
-            g_ctx.qkv_rope_job.eps = eps;
-            g_ctx.qkv_rope_job.batch = tb;
-            g_ctx.qkv_rope_job.n_heads = n_heads;
-            g_ctx.qkv_rope_job.n_kv = n_kv;
-            g_ctx.qkv_rope_job.hd = hd;
-            g_ctx.qkv_rope_job.rotary_dim = hd;
-            g_ctx.qkv_rope_job.rope_stride = rope_stride;
-            g_ctx.qkv_rope_job.kv_stride = kv_stride;
-            g_ctx.qkv_rope_job.kv_capacity = L->kv_capacity;
-            g_ctx.qkv_rope_job.is_sliding = L->is_sliding;
-            g_ctx.qkv_rope_job.pos0 = pos0 + t0;
-            g_ctx.qkv_rope_job.kv_fmt = sd->kv_format;
-            dispatch_current_job();
+        if (!L->is_sliding) {
+            uint64_t tsa0 = read_utimer();
+            run_gemma4_qkv_norm_rope_sub(
+                slab, L, sd->kv_format, eps, n_heads, n_kv, rope_stride, kv_stride,
+                cos_base, sin_base, q_b, k_b, v_b, kv_k_base, kv_v_base, 0u, batch, pos0
+            );
             uint64_t tsa1 = read_utimer();
             acc_qkv += tsa1 - tsa0;
 
-            g_ctx.job_kind = JOB_KIND_ATTN_B;
-            g_ctx.attn_job.q_buf = q_b + (size_t)t0 * q_dim;
-            g_ctx.attn_job.kv_k_base = kv_k_base;
-            g_ctx.attn_job.kv_v_base = kv_v_base;
-            g_ctx.attn_job.gate_buf = NULL;
-            g_ctx.attn_job.attn_out = attn_b + (size_t)t0 * q_dim;
-            g_ctx.attn_job.scores_base = scores;
-            g_ctx.attn_job.attn_scale = 1.0f;
-            g_ctx.attn_job.n_heads = n_heads;
-            g_ctx.attn_job.n_kv = n_kv;
-            g_ctx.attn_job.hd = hd;
-            g_ctx.attn_job.kv_stride = kv_stride;
-            g_ctx.attn_job.kv_capacity = L->kv_capacity;
-            g_ctx.attn_job.is_sliding = L->is_sliding;
-            g_ctx.attn_job.batch = tb;
-            g_ctx.attn_job.pos0 = pos0 + t0;
-            g_ctx.attn_job.sliding_window = sw ? sw : L->kv_capacity;
-            g_ctx.attn_job.kv_fmt = sd->kv_format;
-            g_ctx.attn_job.head_gate_buf = NULL;
-            dispatch_current_job();
-            uint64_t tsa2 = read_utimer();
-            acc_attn += tsa2 - tsa1;
+            if (hmx_attn_can_handle(sd->kv_format, batch, hd)) {
+                if (!hmx_attn_q8_gqa(
+                        q_b, kv_k_base, kv_v_base, attn_b, 1.0f,
+                        n_heads, n_kv, hd, L->kv_capacity, 0u, batch, pos0, eff_sw, attn_sub)) {
+                    __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+                    g_hmx.step = HMX_STEP_RUNTIME_OFF;
+                    hmx_release_op_lock();
+                    hmx_counts[1]++;
+                    uint64_t tfb0 = read_utimer();
+                    run_gemma4_attn_hvx_chunked(
+                        L, sd->kv_format, sw, n_heads, n_kv, kv_stride,
+                        q_b, attn_b, scores, kv_k_base, kv_v_base, 0u, batch, pos0
+                    );
+                    attn_sub[3] += read_utimer() - tfb0;
+                }
+            } else {
+                uint64_t thv0 = read_utimer();
+                run_gemma4_attn_hvx_chunked(
+                    L, sd->kv_format, sw, n_heads, n_kv, kv_stride,
+                    q_b, attn_b, scores, kv_k_base, kv_v_base, 0u, batch, pos0
+                );
+                attn_sub[3] += read_utimer() - thv0;
+            }
+            acc_attn += read_utimer() - tsa1;
+        } else {
+            for (uint32_t t0 = 0u; t0 < batch; t0 += MAX_PREFILL_B) {
+                uint32_t tb = batch - t0;
+                if (tb > MAX_PREFILL_B) tb = MAX_PREFILL_B;
+                uint64_t tsa0 = read_utimer();
+                run_gemma4_qkv_norm_rope_sub(
+                    slab, L, sd->kv_format, eps, n_heads, n_kv, rope_stride, kv_stride,
+                    cos_base, sin_base, q_b, k_b, v_b, kv_k_base, kv_v_base, t0, tb, pos0
+                );
+                uint64_t tsa1 = read_utimer();
+                acc_qkv += tsa1 - tsa0;
+
+                if (hmx_attn_can_handle(sd->kv_format, tb, hd)) {
+                    if (!hmx_attn_q8_gqa(
+                            q_b + (size_t)t0 * q_dim, kv_k_base, kv_v_base,
+                            attn_b + (size_t)t0 * q_dim, 1.0f,
+                            n_heads, n_kv, hd, L->kv_capacity, 1u, tb, pos0 + t0, eff_sw, attn_sub)) {
+                        __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+                        g_hmx.step = HMX_STEP_RUNTIME_OFF;
+                        hmx_release_op_lock();
+                        hmx_counts[1]++;
+                        uint64_t tfb0 = read_utimer();
+                        run_gemma4_attn_hvx_chunked(
+                            L, sd->kv_format, sw, n_heads, n_kv, kv_stride,
+                            q_b, attn_b, scores, kv_k_base, kv_v_base, t0, tb, pos0
+                        );
+                        attn_sub[3] += read_utimer() - tfb0;
+                    }
+                } else {
+                    uint64_t thv0 = read_utimer();
+                    run_gemma4_attn_hvx_chunked(
+                        L, sd->kv_format, sw, n_heads, n_kv, kv_stride,
+                        q_b, attn_b, scores, kv_k_base, kv_v_base, t0, tb, pos0
+                    );
+                    attn_sub[3] += read_utimer() - thv0;
+                }
+                acc_attn += read_utimer() - tsa1;
+            }
         }
 
         // 3. O projection + fused post_attn_norm + residual + pre_ffn_norm -> f32 norm_b
@@ -17162,6 +17274,7 @@ static int op_run_gemma4_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     float *h_b = (float *)(g_prefill_l2 + 0u);
     uint64_t sub_ticks[7] = {0};
     uint64_t hmx_counts[2] = {0, 0};
+    uint64_t attn_sub[4] = {0, 0, 0, 0};
 
     __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
 
@@ -17172,7 +17285,7 @@ static int op_run_gemma4_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     int rc;
     if (batch > MAX_PREFILL_B || (batch >= HMX_PREFILL_MIN_B && hmx_is_ready())) {
         rc = run_gemma4_slab_batch_hmx_body(
-            slab, sd, sd->pos, batch, cos_s_b, sin_s_b, cos_f_b, sin_f_b, ple_slab, kv_buf, sub_ticks, hmx_counts
+            slab, sd, sd->pos, batch, cos_s_b, sin_s_b, cos_f_b, sin_f_b, ple_slab, kv_buf, sub_ticks, hmx_counts, attn_sub
         );
     } else {
         rc = run_gemma4_slab_batch_body(
@@ -17195,6 +17308,9 @@ static int op_run_gemma4_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     if (pra[n_in + 2].buf.nLen >= 13u * sizeof(uint64_t)) {
         stats[11] = hmx_counts[0];
         stats[12] = hmx_counts[1];
+    }
+    if (pra[n_in + 2].buf.nLen >= 17u * sizeof(uint64_t)) {
+        for (uint32_t k = 0u; k < 4u; k++) stats[13u + k] = attn_sub[k];
     }
     return 0;
 }

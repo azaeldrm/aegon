@@ -339,7 +339,7 @@ static int run_slab_chunk(
     uint32_t total_b,
     const float *h_in_all, float *h_out_all,
     uint8_t *kv_buf, size_t kv_bytes,
-    uint64_t stats[13]
+    uint64_t stats[17]
 ) {
     uint32_t hs = sd->hidden_size;
     uint32_t ple_dim = sd->ple_dim;
@@ -360,7 +360,7 @@ static int run_slab_chunk(
     }
 
     sd->pos = pos0;
-    memset(stats, 0, 13u * sizeof(uint64_t));
+    memset(stats, 0, 17u * sizeof(uint64_t));
     remote_arg pra[7];
     pra[0].buf.pv = slab;                                          pra[0].buf.nLen = (uint32_t)slab_bytes;
     pra[1].buf.pv = sd;                                            pra[1].buf.nLen = (uint32_t)sizeof(slab_desc_t);
@@ -368,7 +368,7 @@ static int run_slab_chunk(
     pra[3].buf.pv = (void *)(h_in_all + (size_t)pos0 * hs);        pra[3].buf.nLen = batch * hs * 4u;
     pra[4].buf.pv = (void *)(h_out_all + (size_t)pos0 * hs);       pra[4].buf.nLen = batch * hs * 4u;
     pra[5].buf.pv = kv_buf;                                        pra[5].buf.nLen = (uint32_t)kv_bytes;
-    pra[6].buf.pv = stats;                                         pra[6].buf.nLen = 13u * sizeof(uint64_t);
+    pra[6].buf.pv = stats;                                         pra[6].buf.nLen = 17u * sizeof(uint64_t);
 
     int rc = dsp_invoke(MAKE_SCALAR(13u, 4u, 3u), pra);
     free(aux);
@@ -484,7 +484,9 @@ static int test_gemma4_slab_prefill(void) {
     uint8_t *kv_buf    = (uint8_t *)xalloc_aligned(128u, kv_bytes);
 
     uint64_t init_out[6] = {0};
-    uint64_t stats[13] = {0};
+    uint64_t stats[17] = {0};
+    float *h_hmx_noattn = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
+    float *h_attn_fail  = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
 
     // 2a. HVX baseline (HMX off): 4 chunks of B=32
     if (call_op_init(4u, 8u * 1024u * 1024u, 0u, init_out) != 0) return 10;
@@ -609,19 +611,396 @@ static int test_gemma4_slab_prefill(void) {
         }
     }
 
+    // 2e. AEGON_HEXAGON_HMX_ATTN=0 (flags = 1 | 2): matmuls on HMX, attention on HVX
+    if (call_op_init(4u, 8u * 1024u * 1024u, 1u | 2u, init_out) != 0 || ((init_out[5] >> 40) & 1ULL) == 0ULL) {
+        fprintf(stderr, "FAIL: could not enable HMX with attn=0\n");
+        return 27;
+    }
+    if (g_hmx.attn_enabled != 0u) {
+        fprintf(stderr, "FAIL: expected g_hmx.attn_enabled == 0\n");
+        return 28;
+    }
+    memset(kv_buf, 0, kv_bytes);
+    {
+        int rc = run_slab_chunk(slab, slab_bytes, &sd, 0u, 128u, cos_s, sin_s, cos_f, sin_f, ple_all, total_b, h_in, h_hmx_noattn, kv_buf, kv_bytes, stats);
+        if (rc != 0 || stats[11] != 18ULL || stats[12] != 0ULL) {
+            fprintf(stderr, "FAIL: HMX attn=0 B=128 rc=%d ran=%llu fb=%llu\n",
+                rc, (unsigned long long)stats[11], (unsigned long long)stats[12]);
+            return 29;
+        }
+        double max_abs = 0.0, rel_rms = 0.0;
+        compute_diff_stats(h_hmx_noattn, h_hvx_b32, (size_t)total_b * hs, &max_abs, &rel_rms);
+        printf("GEMMA4_SLAB HMX_B128 (attn=off) vs HVX_B32: max_abs=%.6f rel_rms=%.6f hmx_ran=%llu\n",
+            max_abs, rel_rms, (unsigned long long)stats[11]);
+        if (!(rel_rms < 3.0e-2)) {
+            fprintf(stderr, "FAIL: HMX attn=off drifted: rel_rms=%.6f\n", rel_rms);
+            return 30;
+        }
+    }
+
+    // 2f. Forced mid-attention HMX failure inside Method 13 (fails on 3rd HMX attention call -> Layer 0 sub-batch 2)
+    if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready() || !g_hmx.attn_enabled) {
+        fprintf(stderr, "FAIL: could not re-enable HMX+attn\n");
+        return 31;
+    }
+    memset(kv_buf, 0, kv_bytes);
+    g_hmx_attn_sim_fail_after = 2;
+    {
+        int rc = run_slab_chunk(slab, slab_bytes, &sd, 0u, 128u, cos_s, sin_s, cos_f, sin_f, ple_all, total_b, h_in, h_attn_fail, kv_buf, kv_bytes, stats);
+        if (rc != 0 || stats[12] != 1ULL || hmx_is_ready()) {
+            fprintf(stderr, "FAIL: mid-attention failure inside Method 13: rc=%d ran=%llu fb=%llu ok=%d\n",
+                rc, (unsigned long long)stats[11], (unsigned long long)stats[12], hmx_is_ready());
+            return 32;
+        }
+        double max_abs = 0.0, rel_rms = 0.0;
+        compute_diff_stats(h_attn_fail, h_hvx_b32, (size_t)total_b * hs, &max_abs, &rel_rms);
+        printf("GEMMA4_SLAB FORCED_MID_ATTN_FAIL: max_abs=%.6f rel_rms=%.6f hmx_ran=%llu hmx_fb=%llu hmx_ok=%d\n",
+            max_abs, rel_rms, (unsigned long long)stats[11], (unsigned long long)stats[12], hmx_is_ready());
+        if (!(rel_rms < 3.0e-2)) {
+            fprintf(stderr, "FAIL: mid-attention failure output drifted: rel_rms=%.6f\n", rel_rms);
+            return 33;
+        }
+    }
+
     free(slab);
     free(cos_s); free(sin_s); free(cos_f); free(sin_f);
     free(h_in); free(ple_all);
     free(h_hvx_b32); free(h_hmx_b128); free(h_fail_b128); free(h_after_off);
+    free(h_hmx_noattn); free(h_attn_fail);
     free(h_b4_off); free(h_b4_on); free(kv_buf);
+    return 0;
+}
+
+// ============================================================================
+// Test 3: Standalone HMX Attention Verification vs f64 Reference AND HVX Path
+// ============================================================================
+static void attn_q8_f64_ref(
+    const float *q_buf,
+    const void *kv_k_base,
+    const void *kv_v_base,
+    float *out_ref,
+    float attn_scale,
+    uint32_t n_heads,
+    uint32_t n_kv,
+    uint32_t hd,
+    uint32_t kv_cap,
+    uint32_t is_sliding,
+    uint32_t batch,
+    uint32_t pos0,
+    uint32_t sw
+) {
+    uint32_t G = n_heads / n_kv;
+    uint32_t q_dim = n_heads * hd;
+    uint32_t kd = hd >> 5;
+    size_t sc_off = kv_q8_scale_offset(n_kv, kv_cap, hd);
+    const int8_t   *k_q  = (const int8_t *)kv_k_base;
+    const uint16_t *k_sc = (const uint16_t *)((const uint8_t *)kv_k_base + sc_off);
+    const int8_t   *v_q  = (const int8_t *)kv_v_base;
+    const uint16_t *v_sc = (const uint16_t *)((const uint8_t *)kv_v_base + sc_off);
+
+    uint32_t max_seq = pos0 + batch;
+    if (is_sliding && sw > 0u && max_seq > sw) max_seq = sw;
+    double *scores = (double *)malloc((size_t)max_seq * sizeof(double));
+    double *acc = (double *)malloc((size_t)hd * sizeof(double));
+
+    for (uint32_t bt = 0u; bt < batch; bt++) {
+        uint32_t p_cur = pos0 + bt;
+        uint32_t win = (is_sliding && sw > 0u) ? sw : (p_cur + 1u);
+        uint32_t start_pos = (p_cur + 1u > win) ? (p_cur + 1u - win) : 0u;
+        uint32_t seq_len = p_cur + 1u - start_pos;
+
+        for (uint32_t h = 0u; h < n_heads; h++) {
+            uint32_t kvh = h / G;
+            size_t head_slot_off = (size_t)kvh * kv_cap;
+            const float *qh = q_buf + (size_t)bt * q_dim + (size_t)h * hd;
+
+            double max_s = -1e300;
+            for (uint32_t si = 0u; si < seq_len; si++) {
+                uint32_t p = start_pos + si;
+                uint32_t slot = is_sliding ? (p % kv_cap) : p;
+                const int8_t   *kq = k_q  + (head_slot_off + slot) * hd;
+                const uint16_t *ks = k_sc + (head_slot_off + slot) * kd;
+                double dot = 0.0;
+                for (uint32_t g = 0u; g < kd; g++) {
+                    double s = (double)emu_f16_to_f32(ks[g]) / 127.0;
+                    for (uint32_t j = 0u; j < 32u; j++) {
+                        dot += (double)qh[g * 32u + j] * ((double)kq[g * 32u + j] * s);
+                    }
+                }
+                dot *= (double)attn_scale;
+                scores[si] = dot;
+                if (dot > max_s) max_s = dot;
+            }
+
+            for (uint32_t d = 0u; d < hd; d++) acc[d] = 0.0;
+            double sum_p = 0.0;
+            for (uint32_t si = 0u; si < seq_len; si++) {
+                double w = exp(scores[si] - max_s);
+                sum_p += w;
+                uint32_t p = start_pos + si;
+                uint32_t slot = is_sliding ? (p % kv_cap) : p;
+                const int8_t   *vq = v_q  + (head_slot_off + slot) * hd;
+                const uint16_t *vs = v_sc + (head_slot_off + slot) * kd;
+                for (uint32_t g = 0u; g < kd; g++) {
+                    double s = (double)emu_f16_to_f32(vs[g]) / 127.0;
+                    for (uint32_t j = 0u; j < 32u; j++) {
+                        acc[g * 32u + j] += w * ((double)vq[g * 32u + j] * s);
+                    }
+                }
+            }
+            float *dst = out_ref + (size_t)bt * q_dim + (size_t)h * hd;
+            double inv_sum = (sum_p > 0.0) ? (1.0 / sum_p) : 0.0;
+            for (uint32_t d = 0u; d < hd; d++) dst[d] = (float)(acc[d] * inv_sum);
+        }
+    }
+    free(scores);
+    free(acc);
+}
+
+static void run_hvx_attn_chunked_test(
+    const float *q_buf, const void *kv_k_base, const void *kv_v_base,
+    float *attn_out, float attn_scale,
+    uint32_t n_heads, uint32_t n_kv, uint32_t hd,
+    uint32_t kv_cap, uint32_t is_sliding, uint32_t batch, uint32_t pos0, uint32_t sw
+) {
+    float *scores = (float *)(g_l2_scratch + 320u * 1024u);
+    uint32_t q_dim = n_heads * hd;
+    uint32_t kv_stride = n_kv * hd;
+    for (uint32_t t0 = 0u; t0 < batch; t0 += MAX_PREFILL_B) {
+        uint32_t tb = batch - t0;
+        if (tb > MAX_PREFILL_B) tb = MAX_PREFILL_B;
+        g_ctx.job_kind = JOB_KIND_ATTN_B;
+        g_ctx.attn_job.q_buf = q_buf + (size_t)t0 * q_dim;
+        g_ctx.attn_job.kv_k_base = (void *)kv_k_base;
+        g_ctx.attn_job.kv_v_base = (void *)kv_v_base;
+        g_ctx.attn_job.gate_buf = NULL;
+        g_ctx.attn_job.attn_out = attn_out + (size_t)t0 * q_dim;
+        g_ctx.attn_job.scores_base = scores;
+        g_ctx.attn_job.attn_scale = attn_scale;
+        g_ctx.attn_job.n_heads = n_heads;
+        g_ctx.attn_job.n_kv = n_kv;
+        g_ctx.attn_job.hd = hd;
+        g_ctx.attn_job.kv_stride = kv_stride;
+        g_ctx.attn_job.kv_capacity = kv_cap;
+        g_ctx.attn_job.is_sliding = is_sliding;
+        g_ctx.attn_job.batch = tb;
+        g_ctx.attn_job.pos0 = pos0 + t0;
+        g_ctx.attn_job.sliding_window = sw ? sw : kv_cap;
+        g_ctx.attn_job.kv_fmt = KV_FMT_Q8;
+        g_ctx.attn_job.head_gate_buf = NULL;
+        dispatch_current_job();
+    }
+}
+
+static void fill_q8_kv_slot(
+    void *kv_base, uint32_t n_kv, uint32_t kv_cap, uint32_t hd,
+    uint32_t kvh, uint32_t slot, const float *row_f32
+) {
+    uint32_t kd = hd >> 5;
+    size_t sc_off = kv_q8_scale_offset(n_kv, kv_cap, hd);
+    int8_t   *q_dst  = (int8_t *)kv_base + ((size_t)kvh * kv_cap + slot) * hd;
+    uint16_t *sc_dst = (uint16_t *)((uint8_t *)kv_base + sc_off) + ((size_t)kvh * kv_cap + slot) * kd;
+    hvx_store_f32_as_kv_q8(row_f32, q_dst, sc_dst, hd);
+}
+
+static int run_one_attn_case(
+    const char *label,
+    uint32_t n_heads, uint32_t n_kv, uint32_t hd,
+    uint32_t kv_cap, uint32_t is_sliding, uint32_t sw,
+    uint32_t pos0, uint32_t batch,
+    uint32_t pattern, // 0=random, 1=one_dominant, 2=all_equal, 3=max_in_last_chunk
+    double tol_rel_rms,
+    uint64_t *rng
+) {
+    uint32_t q_dim = n_heads * hd;
+    size_t kv_bytes = kv_q8_tensor_bytes(n_kv, kv_cap, hd);
+    uint8_t *kv_k = (uint8_t *)xalloc_aligned(128u, kv_bytes);
+    uint8_t *kv_v = (uint8_t *)xalloc_aligned(128u, kv_bytes);
+    float *q_buf   = (float *)xalloc_aligned(128u, (size_t)batch * q_dim * sizeof(float));
+    float *out_ref = (float *)xalloc_aligned(128u, (size_t)batch * q_dim * sizeof(float));
+    float *out_hvx = (float *)xalloc_aligned(128u, (size_t)batch * q_dim * sizeof(float));
+    float *out_hmx = (float *)xalloc_aligned(128u, (size_t)batch * q_dim * sizeof(float));
+    float *tmp_row = (float *)xalloc_aligned(128u, (size_t)hd * sizeof(float));
+
+    // Poison entire KV buffer first to prove unwritten sliding slots are never read/included!
+    memset(kv_k, 0x7f, kv_bytes);
+    memset(kv_v, 0x7f, kv_bytes);
+
+    uint32_t p_end = pos0 + batch - 1u;
+    uint32_t fill_start = 0u;
+    if (is_sliding && p_end >= kv_cap) {
+        fill_start = p_end + 1u - kv_cap;
+    }
+
+    float qk_amp = (float)pow((double)hd, -0.25) * 0.9f;
+    for (uint32_t bt = 0u; bt < batch; bt++) {
+        for (uint32_t h = 0u; h < n_heads; h++) {
+            float *qh = q_buf + (size_t)bt * q_dim + (size_t)h * hd;
+            if (pattern == 1u || pattern == 2u || pattern == 3u) {
+                for (uint32_t d = 0u; d < hd; d++) {
+                    qh[d] = (d < 8u) ? 1.0f : rng_f32(rng, 0.05f);
+                }
+            } else {
+                float rsc = (bt % 3u == 0u) ? 2.5f : ((bt % 3u == 1u) ? 0.35f : 1.0f);
+                for (uint32_t d = 0u; d < hd; d++) qh[d] = rng_f32(rng, qk_amp * rsc);
+            }
+        }
+    }
+
+    for (uint32_t kvh = 0u; kvh < n_kv; kvh++) {
+        for (uint32_t p = fill_start; p <= p_end; p++) {
+            uint32_t slot = is_sliding ? (p % kv_cap) : p;
+            if (pattern == 1u) {
+                // One score dominates at slot p == pos0 / 2 (dot ~= +24 vs ~0 elsewhere)
+                uint32_t dom_p = (pos0 > 4u) ? (pos0 / 2u) : 0u;
+                for (uint32_t d = 0u; d < hd; d++) {
+                    tmp_row[d] = (p == dom_p && d < 8u) ? 3.0f : rng_f32(rng, 0.08f);
+                }
+            } else if (pattern == 2u) {
+                // All scores equal across every slot
+                for (uint32_t d = 0u; d < hd; d++) tmp_row[d] = (d < 8u) ? 0.25f : 0.0f;
+            } else if (pattern == 3u) {
+                // Maximum arrives ONLY in the last chunk (slots >= pos0): earlier chunks have -0.35, last chunk +1.5!
+                float val = (p >= pos0) ? 1.5f : -0.35f;
+                for (uint32_t d = 0u; d < hd; d++) {
+                    tmp_row[d] = (d < 8u) ? val : rng_f32(rng, 0.04f);
+                }
+            } else {
+                float ksc = (p % 17u == 0u) ? 2.2f : 1.0f;
+                for (uint32_t d = 0u; d < hd; d++) tmp_row[d] = rng_f32(rng, qk_amp * ksc);
+            }
+            fill_q8_kv_slot(kv_k, n_kv, kv_cap, hd, kvh, slot, tmp_row);
+
+            float vsc = (p % 19u == 0u) ? 3.0f : 1.0f;
+            for (uint32_t d = 0u; d < hd; d++) tmp_row[d] = rng_f32(rng, 0.8f * vsc);
+            fill_q8_kv_slot(kv_v, n_kv, kv_cap, hd, kvh, slot, tmp_row);
+        }
+    }
+
+    attn_q8_f64_ref(q_buf, kv_k, kv_v, out_ref, 1.0f, n_heads, n_kv, hd, kv_cap, is_sliding, batch, pos0, sw);
+    run_hvx_attn_chunked_test(q_buf, kv_k, kv_v, out_hvx, 1.0f, n_heads, n_kv, hd, kv_cap, is_sliding, batch, pos0, sw);
+
+    uint64_t attn_sub[4] = {0, 0, 0, 0};
+    int ran = hmx_attn_q8_gqa(
+        q_buf, kv_k, kv_v, out_hmx, 1.0f,
+        n_heads, n_kv, hd, kv_cap, is_sliding, batch, pos0, sw, attn_sub
+    );
+    if (!ran) {
+        fprintf(stderr, "FAIL: HMX attention returned 0 on %s\n", label);
+        return 40;
+    }
+
+    double hmx_mad = 0.0, hmx_rms = 0.0, hvx_mad = 0.0, hvx_rms = 0.0;
+    compute_diff_stats(out_hmx, out_ref, (size_t)batch * q_dim, &hmx_mad, &hmx_rms);
+    compute_diff_stats(out_hvx, out_ref, (size_t)batch * q_dim, &hvx_mad, &hvx_rms);
+    printf("ATTN %-34s | HMX vs f64: max=%.2e relRMS=%.2e | HVX vs f64: max=%.2e relRMS=%.2e\n",
+        label, hmx_mad, hmx_rms, hvx_mad, hvx_rms);
+
+    int rc = 0;
+    if (!(hmx_rms < tol_rel_rms)) {
+        fprintf(stderr, "FAIL: %s HMX relRMS=%.6f >= %.6f\n", label, hmx_rms, tol_rel_rms);
+        rc = 41;
+    }
+    free(kv_k); free(kv_v); free(q_buf); free(out_ref); free(out_hvx); free(out_hmx); free(tmp_row);
+    return rc;
+}
+
+static int test_hmx_attention_standalone(void) {
+    uint64_t init_out[6] = {0};
+    if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready() || !g_hmx.attn_enabled) {
+        fprintf(stderr, "FAIL: op_init for standalone HMX attn test failed\n");
+        return 35;
+    }
+    uint64_t rng = 0xA77E117020261223ULL;
+    int rc = 0;
+
+    // 1. Full layer with 40, 1000, and 5000 cached tokens at B = 16, 33, 128 (covering hd = 64, 128, 256, 512!)
+    const uint32_t cached_list[3] = { 40u, 1000u, 5000u };
+    const uint32_t batch_list[3]  = { 16u, 33u, 128u };
+    for (uint32_t ci = 0u; ci < 3u; ci++) {
+        uint32_t pos0 = cached_list[ci];
+        // Use hd=256/128/64 across cached counts so all hd paths run fast and thoroughly on host emulator
+        uint32_t hd = (ci == 0u) ? 256u : ((ci == 1u) ? 128u : 64u);
+        uint32_t n_heads = (ci == 2u) ? 4u : 8u;
+        uint32_t n_kv = (ci == 2u) ? 1u : 2u;
+        uint32_t cap = pos0 + 128u;
+        for (uint32_t bi = 0u; bi < 3u; bi++) {
+            uint32_t b = batch_list[bi];
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "full cached=%u B=%u hd=%u", pos0, b, hd);
+            rc = run_one_attn_case(lbl, n_heads, n_kv, hd, cap, 0u, 0u, pos0, b, 0u, 1.5e-2, &rng);
+            if (rc != 0) return rc;
+        }
+    }
+    // Also explicitly verify hd=512 (Gemma 4 full-layer head_dim!) at B=33, cached=128
+    rc = run_one_attn_case("full cached=128 B=33 hd=512", 8u, 2u, 512u, 256u, 0u, 0u, 128u, 33u, 0u, 1.5e-2, &rng);
+    if (rc != 0) return rc;
+
+    // 2. Sliding layer: before wrap, exactly at wrap, straddling wrap, and well past wrap (sw=128, cap=160)
+    rc = run_one_attn_case("sliding before-wrap pos0=32 B=32",   8u, 2u, 256u, 160u, 1u, 128u,  32u, 32u, 0u, 1.5e-2, &rng);
+    if (rc != 0) return rc;
+    rc = run_one_attn_case("sliding exact-wrap pos0=128 B=32",   8u, 2u, 256u, 160u, 1u, 128u, 128u, 32u, 0u, 1.5e-2, &rng);
+    if (rc != 0) return rc;
+    rc = run_one_attn_case("sliding straddle-wrap pos0=144 B=32",8u, 2u, 256u, 160u, 1u, 128u, 144u, 32u, 0u, 1.5e-2, &rng);
+    if (rc != 0) return rc;
+    rc = run_one_attn_case("sliding past-wrap pos0=512 B=32",    8u, 2u, 256u, 160u, 1u, 128u, 512u, 32u, 0u, 1.5e-2, &rng);
+    if (rc != 0) return rc;
+
+    // 3. Special score distributions: one dominant score, all equal scores, max only in last chunk (3 chunks!)
+    rc = run_one_attn_case("dist one-dominant pos0=2048 B=32",   4u, 1u, 128u, 2100u, 0u, 0u, 2048u, 32u, 1u, 1.5e-2, &rng);
+    if (rc != 0) return rc;
+    rc = run_one_attn_case("dist all-equal pos0=2048 B=32",      4u, 1u, 128u, 2100u, 0u, 0u, 2048u, 32u, 2u, 1.5e-2, &rng);
+    if (rc != 0) return rc;
+    rc = run_one_attn_case("dist last-chunk-max pos0=2048 B=32", 4u, 1u, 128u, 2100u, 0u, 0u, 2048u, 32u, 3u, 1.5e-2, &rng);
+    if (rc != 0) return rc;
+
+    // 4. Forced HMX failure mid-attention (fails on chunk 1 after chunk 0 already wrote attn_out)
+    {
+        uint32_t n_heads = 4u, n_kv = 1u, hd = 128u, pos0 = 2048u, batch = 64u, cap = 2120u;
+        uint32_t q_dim = n_heads * hd;
+        size_t kv_bytes = kv_q8_tensor_bytes(n_kv, cap, hd);
+        uint8_t *kv_k = (uint8_t *)xalloc_aligned(128u, kv_bytes);
+        uint8_t *kv_v = (uint8_t *)xalloc_aligned(128u, kv_bytes);
+        float *q_buf   = (float *)xalloc_aligned(128u, (size_t)batch * q_dim * 4u);
+        float *out_hvx = (float *)xalloc_aligned(128u, (size_t)batch * q_dim * 4u);
+        float *out_fb  = (float *)xalloc_aligned(128u, (size_t)batch * q_dim * 4u);
+        float *tmp_row = (float *)xalloc_aligned(128u, (size_t)hd * 4u);
+        for (size_t i = 0u; i < (size_t)batch * q_dim; i++) q_buf[i] = rng_f32(&rng, 0.3f);
+        for (uint32_t p = 0u; p < pos0 + batch; p++) {
+            for (uint32_t d = 0u; d < hd; d++) tmp_row[d] = rng_f32(&rng, 0.3f);
+            fill_q8_kv_slot(kv_k, n_kv, cap, hd, 0u, p, tmp_row);
+            for (uint32_t d = 0u; d < hd; d++) tmp_row[d] = rng_f32(&rng, 0.7f);
+            fill_q8_kv_slot(kv_v, n_kv, cap, hd, 0u, p, tmp_row);
+        }
+        run_hvx_attn_chunked_test(q_buf, kv_k, kv_v, out_hvx, 1.0f, n_heads, n_kv, hd, cap, 0u, batch, pos0, 0u);
+
+        uint64_t attn_sub[4] = {0};
+        g_hmx_attn_sim_fail_after = 1; // let chunk 0 run and write out_fb, fail on chunk 1!
+        int ran = hmx_attn_q8_gqa(q_buf, kv_k, kv_v, out_fb, 1.0f, n_heads, n_kv, hd, cap, 0u, batch, pos0, 0u, attn_sub);
+        if (ran != 0 || hmx_is_ready()) {
+            fprintf(stderr, "FAIL: standalone mid-attention failure did not abort & disable HMX (ran=%d ok=%d)\n",
+                ran, hmx_is_ready());
+            return 42;
+        }
+        // Redo whole attention on HVX in sub-batches of 32 (overwriting partial chunk-0 HMX output)
+        run_hvx_attn_chunked_test(q_buf, kv_k, kv_v, out_fb, 1.0f, n_heads, n_kv, hd, cap, 0u, batch, pos0, 0u);
+        if (memcmp(out_fb, out_hvx, (size_t)batch * q_dim * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL: standalone mid-attention HVX redo was not 0-bit identical to HVX\n");
+            return 43;
+        }
+        printf("ATTN forced-mid-attn-fail (chunk 1)   | aborted cleanly (hmx_ok=0), HVX redo 0-bit exact\n");
+        free(kv_k); free(kv_v); free(q_buf); free(out_hvx); free(out_fb); free(tmp_row);
+    }
     return 0;
 }
 
 int main(void) {
     int rc = test_hmx_driver_shapes();
     if (rc != 0) return rc;
+    rc = test_hmx_attention_standalone();
+    if (rc != 0) return rc;
     rc = test_gemma4_slab_prefill();
     if (rc != 0) return rc;
-    printf("PASS: hmx_host_sim_verify (driver + K-chunk + Gemma4 B=128 vs B=32 + B=4 guard + mid-slab failure)\n");
+    printf("PASS: hmx_host_sim_verify (driver + K-chunk + HMX attention + Gemma4 B=128 vs B=32 + B=4 guard + mid-slab/attn failure)\n");
     return 0;
 }

@@ -354,7 +354,15 @@ impl FastRpc {
         req_vtcm: u32,
     ) -> Result<[u64; 6], String> {
         let udma_flags = read_hvx_udma_env();
-        let hmx_flag = read_hexagon_hmx_env();
+        let hmx_enable = read_hexagon_hmx_env();
+        let hmx_attn = read_hexagon_hmx_attn_env();
+        let hmx_flag = if hmx_enable == 0 {
+            0u32
+        } else if hmx_attn == 0 {
+            1u32 | 2u32
+        } else {
+            1u32
+        };
         let init_params = [req_threads, req_vtcm, udma_flags, hmx_flag];
         let mut init_out = [0u64; 6];
         let mut init_args = [
@@ -431,6 +439,20 @@ pub(crate) fn parse_hexagon_hmx_env(val: Option<&str>) -> u32 {
     }
 }
 
+/// Read `AEGON_HEXAGON_HMX_ATTN` host toggle (ON by default; only meaningful when HMX is on):
+/// - `"0"` => 0 (HMX attention disabled; use HVX attention for A/B measurements)
+/// - unset / `"1"` / other => 1 (enable HMX attention when HMX is active)
+pub fn read_hexagon_hmx_attn_env() -> u32 {
+    parse_hexagon_hmx_attn_env(std::env::var("AEGON_HEXAGON_HMX_ATTN").ok().as_deref())
+}
+
+pub(crate) fn parse_hexagon_hmx_attn_env(val: Option<&str>) -> u32 {
+    match val {
+        Some("0") => 0,
+        _ => 1,
+    }
+}
+
 /// Format the one-line HMX state summary from `op_init` `out[5]`.
 pub fn format_hmx_init_status(requested: u32, out5: u64) -> String {
     let rc = (out5 & 0xFFFF_FFFF) as u32;
@@ -438,9 +460,12 @@ pub fn format_hmx_init_status(requested: u32, out5: u64) -> String {
     let step = hi & 0xFF;
     let ok = (hi & (1u32 << 8)) != 0;
     if ok {
+        if (requested & 2) != 0 {
+            return format!("HMX on (ctx=0x{rc:08x}, attn=off)");
+        }
         return format!("HMX on (ctx=0x{rc:08x})");
     }
-    if requested == 0 && step == 1 {
+    if (requested & 1) == 0 && step == 1 {
         return "HMX off: disabled by AEGON_HEXAGON_HMX=0".to_string();
     }
     let reason = match step {
@@ -781,8 +806,13 @@ mod tests {
         assert_eq!(parse_hexagon_hmx_env(None), 1);
         assert_eq!(parse_hexagon_hmx_env(Some("1")), 1);
         assert_eq!(parse_hexagon_hmx_env(Some("0")), 0);
+        assert_eq!(parse_hexagon_hmx_attn_env(None), 1);
+        assert_eq!(parse_hexagon_hmx_attn_env(Some("1")), 1);
+        assert_eq!(parse_hexagon_hmx_attn_env(Some("0")), 0);
         let on = format_hmx_init_status(1, ((1u64 << 8) << 32) | 0x7405_2930);
         assert!(on.starts_with("HMX on"), "got {on}");
+        let on_no_attn = format_hmx_init_status(1 | 2, ((1u64 << 8) << 32) | 0x7405_2930);
+        assert!(on_no_attn.contains("attn=off"), "got {on_no_attn}");
         let off_env = format_hmx_init_status(0, 1u64 << 32);
         assert!(off_env.contains("HMX off:"), "got {off_env}");
         let off_pwr = format_hmx_init_status(1, (5u64 << 32) | 0xFFFF_FFFD);

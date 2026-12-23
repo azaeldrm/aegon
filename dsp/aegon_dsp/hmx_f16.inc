@@ -738,6 +738,7 @@ static int      (*p_cr_hmx_unlock)(unsigned ctx);
 
 typedef struct {
     volatile uint32_t ok;
+    uint32_t attn_enabled;
     uint32_t step;
     int32_t  last_rc;
     uint32_t ctx_id;
@@ -899,13 +900,17 @@ static void hmx_close(void) {
     g_hmx_act.packed_valid = 0u;
 }
 
-static void hmx_open(uint32_t enable) {
+static void hmx_open(uint32_t flags) {
+    uint32_t enable = flags & 1u;
+    uint32_t attn_disable = (flags >> 1) & 1u;
     if (!enable) {
         hmx_close();
+        g_hmx.attn_enabled = 0u;
         g_hmx.step = HMX_STEP_DISABLED;
         g_hmx.last_rc = 0;
         return;
     }
+    g_hmx.attn_enabled = attn_disable ? 0u : 1u;
     if (__atomic_load_n(&g_hmx.ok, __ATOMIC_ACQUIRE) != 0u) {
         return;
     }

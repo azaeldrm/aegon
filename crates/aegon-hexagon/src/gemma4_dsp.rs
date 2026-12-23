@@ -2950,6 +2950,7 @@ struct Gemma4PrefillProf {
     last: std::time::Duration,
     dsp_ticks: u64,
     sub_ticks: [u64; 7],
+    attn_sub_ticks: [u64; 4], // expand, hmx, softmax, rest
     hmx_matmuls: u64,
     hmx_fallbacks: u64,
 }
@@ -2959,8 +2960,14 @@ impl Gemma4PrefillProf {
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
         let dsp = crate::ticks_to_ms(self.dsp_ticks);
         let [qkv, attn, o, gu, geglu, down, ple] = self.sub_ticks.map(crate::ticks_to_ms);
+        let [a_exp, a_hmx, a_sm, a_rest] = self.attn_sub_ticks.map(crate::ticks_to_ms);
+        let attn_detail = if self.attn_sub_ticks.iter().any(|&v| v > 0) {
+            format!(" (exp={a_exp:.1} hmx={a_hmx:.1} sm={a_sm:.1} rest={a_rest:.1})")
+        } else {
+            String::new()
+        };
         eprintln!(
-            "[prefill n={tokens} chunks={}] embed={:.1} ple_proj={:.1} rope={:.1} slabs={:.1} (dsp={dsp:.1} rpc={:.1}) last_token={:.1} ms | dsp: qkv={qkv:.1} attn={attn:.1} o={o:.1} gate_up={gu:.1} geglu={geglu:.1} down={down:.1} ple={ple:.1} | hmx: ran={} fallback={}",
+            "[prefill n={tokens} chunks={}] embed={:.1} ple_proj={:.1} rope={:.1} slabs={:.1} (dsp={dsp:.1} rpc={:.1}) last_token={:.1} ms | dsp: qkv={qkv:.1} attn={attn:.1}{attn_detail} o={o:.1} gate_up={gu:.1} geglu={geglu:.1} down={down:.1} ple={ple:.1} | hmx: ran={} fallback={}",
             self.chunks,
             ms(self.embed),
             ms(self.ple),
@@ -3857,7 +3864,7 @@ impl Gemma4HexagonSession {
         let mut aux_b = vec![0.0f32; prefill_b * (768 + MAX_SLAB_LAYERS * ple_dim)];
         let mut dummy_in = 0u32;
         let mut dummy_out = 0u32;
-        let mut stats = [0u64; 13];
+        let mut stats = [0u64; 17];
 
         let embed_scale = (hs as f32).sqrt();
         let tok_scale = (ple_dim as f32).sqrt();
@@ -4126,6 +4133,9 @@ impl Gemma4HexagonSession {
                     }
                     p.hmx_matmuls += stats[11];
                     p.hmx_fallbacks += stats[12];
+                    for (sum, v) in p.attn_sub_ticks.iter_mut().zip(&stats[13..17]) {
+                        *sum += v;
+                    }
                 }
                 h_in_b[..b * hs].copy_from_slice(&h_out_b[..b * hs]);
             }
