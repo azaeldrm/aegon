@@ -205,7 +205,7 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_rcpf_fast(HVX_Vector
 }
 
 // Pure-HVX v75 QF32 expf: Cody-Waite range reduction + degree-6 Horner -> < 2 ULP!
-static __attribute__((always_inline)) inline HVX_Vector hvx_expf_fast(HVX_Vector x) {
+static __attribute__((always_inline)) inline HVX_Vector hvx_expf_fast_qf32(HVX_Vector x) {
     HVX_Vector xc = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(x, hvx_splat_f32(88.0f)), hvx_splat_f32(-88.0f));
     HVX_Vector k = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc, hvx_splat_f32(1.4426950408889634f)));
     HVX_Vector rnd = Q6_V_vor_VV(
@@ -225,7 +225,11 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_expf_fast(HVX_Vector
     p = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(p, r), c_one));
     p = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(p, r), c_one));
     HVX_Vector v_scale = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(ki, Q6_V_vsplat_R(127)), 23);
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(p, v_scale));
+    return Q6_Vqf32_vmpy_VsfVsf(p, v_scale);
+}
+
+static __attribute__((always_inline)) inline HVX_Vector hvx_expf_fast(HVX_Vector x) {
+    return Q6_Vsf_equals_Vqf32(hvx_expf_fast_qf32(x));
 }
 
 static __attribute__((always_inline)) inline HVX_Vector hvx_sigmoid_fast(HVX_Vector x) {
@@ -720,6 +724,9 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_HMX_ATTN_SOFTMAX        113u
 #define JOB_KIND_HMX_ATTN_EXP_V          114u
 #define JOB_KIND_HMX_ATTN_ACC_O          115u
+#define JOB_KIND_HMX_FUSED_GU_GEGLU      116u
+#define JOB_KIND_HMX_FUSED_RESCALE_ACT   117u
+#define JOB_KIND_HMX_ATTN_SCAN_SC        118u
 
 // 2-bit per-projection weight dtype encoding (in LayerDesc::mat_dtypes)
 #define MAT_DTYPE_Q4_G32 0u
@@ -11713,6 +11720,9 @@ static void run_hmx_attn_exp_k_slice(uint32_t tid);
 static void run_hmx_attn_softmax_slice(uint32_t tid);
 static void run_hmx_attn_exp_v_slice(uint32_t tid);
 static void run_hmx_attn_acc_o_slice(uint32_t tid);
+static void run_hmx_fused_gu_geglu_slice(uint32_t tid);
+static void run_hmx_fused_rescale_act_slice(uint32_t tid);
+static void run_hmx_attn_scan_sc_slice(uint32_t tid);
 static void hmx_release_op_lock(void);
 
 static inline void run_worker_job(uint32_t tid) {
@@ -11832,6 +11842,9 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_HMX_ATTN_SOFTMAX:       run_hmx_attn_softmax_slice(tid); break;
         case JOB_KIND_HMX_ATTN_EXP_V:         run_hmx_attn_exp_v_slice(tid); break;
         case JOB_KIND_HMX_ATTN_ACC_O:         run_hmx_attn_acc_o_slice(tid); break;
+        case JOB_KIND_HMX_FUSED_GU_GEGLU:     run_hmx_fused_gu_geglu_slice(tid); break;
+        case JOB_KIND_HMX_FUSED_RESCALE_ACT:  run_hmx_fused_rescale_act_slice(tid); break;
+        case JOB_KIND_HMX_ATTN_SCAN_SC:       run_hmx_attn_scan_sc_slice(tid); break;
         default: break;
     }
 }
@@ -11898,7 +11911,9 @@ static void *hmx_sim_worker_trampoline(void *arg) {
 
 static inline void dispatch_current_job(void) {
 #ifdef AEGON_HMX_HOST_SIM
-    if (g_ctx.job_kind == JOB_KIND_HMX_Q4_GEMM_B && g_ctx.n_threads > 1u) {
+    if ((g_ctx.job_kind == JOB_KIND_HMX_Q4_GEMM_B
+         || g_ctx.job_kind == JOB_KIND_HMX_FUSED_GU_GEGLU)
+        && g_ctx.n_threads > 1u) {
         pthread_t th[MAX_WORKERS];
         uint32_t nt = g_ctx.n_threads;
         if (nt > MAX_WORKERS) nt = MAX_WORKERS;
@@ -17172,35 +17187,59 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
         uint64_t ts3 = read_utimer();
         acc_o += ts3 - ts2;
 
-        // 4. Batched MLP: gate + up share packed norm_b, 4-thread HVX f32 GeGLU -> down
+        // 4. Batched MLP: fused HMX gate/up -> f32/qf32 GeGLU -> VTCM FP16 down_act -> down
+        //    (zero DDR f32 round trip for gate, up, or GeGLU; falls back cleanly to HVX from intact norm_b).
         uint32_t gate_dt = mat_dtype_at(md, 4u), gate_st = mat_is_striped(md, 4u);
         uint32_t up_dt   = mat_dtype_at(md, 5u), up_st   = mat_is_striped(md, 5u);
         uint32_t down_dt = mat_dtype_at(md, 6u), down_st = mat_is_striped(md, 6u);
         uint32_t gu_had  = had_at(hp, 2u);
         uint32_t dn_had  = had_at(hp, 3u);
 
+        int mlp_fused_ok = 0;
         if (gemma4_hmx_mat_eligible(gate_dt, gu_had, inter, hs, batch)
-            || gemma4_hmx_mat_eligible(up_dt, gu_had, inter, hs, batch)) {
-            hmx_prepare_act_f32(norm_b, batch, hs);
+            && gemma4_hmx_mat_eligible(up_dt, gu_had, inter, hs, batch)
+            && gemma4_hmx_mat_eligible(down_dt, dn_had, hs, inter, batch)) {
+            if (dispatch_q4_hmx_fused_mlp_b(
+                    norm_b,
+                    slab + L->gate_qs_off, (const uint16_t *)(slab + L->gate_sc_off), gate_st,
+                    slab + L->up_qs_off,   (const uint16_t *)(slab + L->up_sc_off),   up_st,
+                    slab + L->down_qs_off, (const uint16_t *)(slab + L->down_sc_off), down_st,
+                    hs, inter, batch, mlp_o_b,
+                    &acc_gu, &acc_geglu, &acc_down)) {
+                hmx_counts[0] += 3u;
+                mlp_fused_ok = 1;
+            } else if (!hmx_is_ready()) {
+                hmx_release_op_lock();
+                hmx_counts[1]++;
+            }
         }
-        gemma4_prefill_mat(gate_dt, gate_st, gu_had, slab + L->gate_qs_off, slab + L->gate_hi_off, (const uint16_t *)(slab + L->gate_sc_off), norm_b, inter, hs, batch, mlp_gate_b, hmx_counts);
-        gemma4_prefill_mat(up_dt,   up_st,   gu_had, slab + L->up_qs_off,   slab + L->up_hi_off,   (const uint16_t *)(slab + L->up_sc_off),   norm_b, inter, hs, batch, mlp_up_b,   hmx_counts);
-        uint64_t ts4 = read_utimer();
-        acc_gu += ts4 - ts3;
+        if (!mlp_fused_ok) {
+            uint64_t tf3 = read_utimer();
+            if (gemma4_hmx_mat_eligible(gate_dt, gu_had, inter, hs, batch)
+                || gemma4_hmx_mat_eligible(up_dt, gu_had, inter, hs, batch)) {
+                hmx_prepare_act_f32(norm_b, batch, hs);
+            }
+            gemma4_prefill_mat(gate_dt, gate_st, gu_had, slab + L->gate_qs_off, slab + L->gate_hi_off, (const uint16_t *)(slab + L->gate_sc_off), norm_b, inter, hs, batch, mlp_gate_b, hmx_counts);
+            gemma4_prefill_mat(up_dt,   up_st,   gu_had, slab + L->up_qs_off,   slab + L->up_hi_off,   (const uint16_t *)(slab + L->up_sc_off),   norm_b, inter, hs, batch, mlp_up_b,   hmx_counts);
+            uint64_t tf4 = read_utimer();
+            acc_gu += tf4 - tf3;
 
-        dispatch_geglu_f32_b(mlp_gate_b, mlp_up_b, batch, inter);
-        uint64_t ts5 = read_utimer();
-        acc_geglu += ts5 - ts4;
+            dispatch_geglu_f32_b(mlp_gate_b, mlp_up_b, batch, inter);
+            uint64_t tf5 = read_utimer();
+            acc_geglu += tf5 - tf4;
 
-        if (gemma4_hmx_mat_eligible(down_dt, dn_had, hs, inter, batch)) {
-            hmx_prepare_act_f32(mlp_gate_b, batch, inter);
+            if (gemma4_hmx_mat_eligible(down_dt, dn_had, hs, inter, batch)) {
+                hmx_prepare_act_f32(mlp_gate_b, batch, inter);
+            }
+            gemma4_prefill_mat(down_dt, down_st, dn_had, slab + L->down_qs_off, slab + L->down_hi_off, (const uint16_t *)(slab + L->down_sc_off), mlp_gate_b, hs, inter, batch, mlp_o_b, hmx_counts);
+            acc_down += read_utimer() - tf5;
         }
-        gemma4_prefill_mat(down_dt, down_st, dn_had, slab + L->down_qs_off, slab + L->down_hi_off, (const uint16_t *)(slab + L->down_sc_off), mlp_gate_b, hs, inter, batch, mlp_o_b, hmx_counts);
 
         // 5 & 6. Batched PLE + Layer Scalar + next-layer pre_norm -> f32 norm_b
         const float *next_in_nw = (li + 1u < sd->num_layers)
             ? (const float *)(slab + sd->layers[li + 1u].in_norm_off)
             : NULL;
+        uint64_t ts_pfn = read_utimer();
         if (ple_dim > 0u) {
             uint32_t pg_dt = mat_dtype_at(md, 7u), pg_st = mat_is_striped(md, 7u), pg_had = had_at(hp, 4u);
             uint32_t pp_dt = mat_dtype_at(md, 8u), pp_st = mat_is_striped(md, 8u), pp_had = had_at(hp, 5u);
@@ -17209,18 +17248,35 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
                 NULL, NULL, eps, 1.0f, batch, hs, 0u, 0u
             );
             uint64_t ts6 = read_utimer();
-            acc_down += ts6 - ts5;
+            acc_down += ts6 - ts_pfn;
 
-            if (gemma4_hmx_mat_eligible(pg_dt, pg_had, ple_dim, hs, batch)) {
-                hmx_prepare_act_f32(h_b, batch, hs);
-            }
-            gemma4_prefill_mat(pg_dt, pg_st, pg_had, slab + L->ple_gate_qs_off, slab + L->ple_gate_hi_off, (const uint16_t *)(slab + L->ple_gate_sc_off), h_b, ple_dim, hs, batch, ple_gate_b, hmx_counts);
             const float *ple_l = ple_slab + (size_t)li * batch * ple_dim;
-            dispatch_geglu_f32_b(ple_gate_b, ple_l, batch, ple_dim);
-            if (gemma4_hmx_mat_eligible(pp_dt, pp_had, hs, ple_dim, batch)) {
-                hmx_prepare_act_f32(ple_gate_b, batch, ple_dim);
+            int ple_fused_ok = 0;
+            if (gemma4_hmx_mat_eligible(pg_dt, pg_had, ple_dim, hs, batch)
+                && gemma4_hmx_mat_eligible(pp_dt, pp_had, hs, ple_dim, batch)) {
+                if (dispatch_q4_hmx_fused_ple_b(
+                        h_b, ple_l,
+                        slab + L->ple_gate_qs_off, (const uint16_t *)(slab + L->ple_gate_sc_off), pg_st,
+                        slab + L->ple_proj_qs_off, (const uint16_t *)(slab + L->ple_proj_sc_off), pp_st,
+                        hs, ple_dim, batch, ple_proj_b)) {
+                    hmx_counts[0] += 2u;
+                    ple_fused_ok = 1;
+                } else if (!hmx_is_ready()) {
+                    hmx_release_op_lock();
+                    hmx_counts[1]++;
+                }
             }
-            gemma4_prefill_mat(pp_dt, pp_st, pp_had, slab + L->ple_proj_qs_off, slab + L->ple_proj_hi_off, (const uint16_t *)(slab + L->ple_proj_sc_off), ple_gate_b, hs, ple_dim, batch, ple_proj_b, hmx_counts);
+            if (!ple_fused_ok) {
+                if (gemma4_hmx_mat_eligible(pg_dt, pg_had, ple_dim, hs, batch)) {
+                    hmx_prepare_act_f32(h_b, batch, hs);
+                }
+                gemma4_prefill_mat(pg_dt, pg_st, pg_had, slab + L->ple_gate_qs_off, slab + L->ple_gate_hi_off, (const uint16_t *)(slab + L->ple_gate_sc_off), h_b, ple_dim, hs, batch, ple_gate_b, hmx_counts);
+                dispatch_geglu_f32_b(ple_gate_b, ple_l, batch, ple_dim);
+                if (gemma4_hmx_mat_eligible(pp_dt, pp_had, hs, ple_dim, batch)) {
+                    hmx_prepare_act_f32(ple_gate_b, batch, ple_dim);
+                }
+                gemma4_prefill_mat(pp_dt, pp_st, pp_had, slab + L->ple_proj_qs_off, slab + L->ple_proj_hi_off, (const uint16_t *)(slab + L->ple_proj_sc_off), ple_gate_b, hs, ple_dim, batch, ple_proj_b, hmx_counts);
+            }
             dispatch_norm_fuse_b_ex(
                 h_b, ple_proj_b, (const float *)(slab + L->post_ple_norm_off),
                 next_in_nw, next_in_nw ? norm_b : NULL, eps, L->layer_scalar, batch, hs, 0u, 0u
@@ -17233,7 +17289,7 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
                 next_in_nw, next_in_nw ? norm_b : NULL, eps, L->layer_scalar, batch, hs, 0u, 0u
             );
             uint64_t ts6 = read_utimer();
-            acc_down += ts6 - ts5;
+            acc_down += ts6 - ts_pfn;
         }
     }
 

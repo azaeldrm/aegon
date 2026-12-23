@@ -543,8 +543,8 @@ static int test_gemma4_slab_prefill(void) {
                 return 17;
             }
         }
-        if (!(rel_rms < 3.0e-2)) {
-            fprintf(stderr, "FAIL: overall GEMMA4 HMX B=128 vs HVX B=32 rel_rms=%.6f >= 3e-2\n", rel_rms);
+        if (!(rel_rms <= 0.0195)) {
+            fprintf(stderr, "FAIL: overall GEMMA4 HMX B=128 vs HVX B=32 rel_rms=%.6f > 0.0195\n", rel_rms);
             return 18;
         }
     }
@@ -565,7 +565,7 @@ static int test_gemma4_slab_prefill(void) {
         printf("GEMMA4_SLAB B=4 guard: 0-bit identical to HMX-off (hmx_ran=0)\n");
     }
 
-    // 2d. Forced mid-slab HMX failure (abort on 6th matmul -> Layer 0 `up` mid-ring!)
+    // 2d. Forced mid-slab HMX failure RIGHT BETWEEN gate/up and down (Layer 0: Q=0,K=1,V=2,O=3,fused_gu=4,down=5!)
     memset(kv_buf, 0, kv_bytes);
     g_hmx_sim_fail_after = 5;
     {
@@ -574,8 +574,8 @@ static int test_gemma4_slab_prefill(void) {
             fprintf(stderr, "FAIL: forced mid-slab failure returned rc=%d\n", rc);
             return 21;
         }
-        if (stats[11] != 5ULL || stats[12] != 1ULL) {
-            fprintf(stderr, "FAIL: forced mid-slab failure expected ran=5 fb=1, got ran=%llu fb=%llu\n",
+        if (stats[11] != 4ULL || stats[12] != 1ULL) {
+            fprintf(stderr, "FAIL: forced mid-slab failure (between gate/up and down) expected ran=4 fb=1, got ran=%llu fb=%llu\n",
                 (unsigned long long)stats[11], (unsigned long long)stats[12]);
             return 22;
         }
@@ -585,7 +585,7 @@ static int test_gemma4_slab_prefill(void) {
         }
         double max_abs = 0.0, rel_rms = 0.0;
         compute_diff_stats(h_fail_b128, h_hvx_b32, (size_t)total_b * hs, &max_abs, &rel_rms);
-        printf("GEMMA4_SLAB FORCED_MID_SLAB_FAIL (after 5): max_abs=%.6f rel_rms=%.6f hmx_ran=%llu hmx_fb=%llu hmx_ok=%d\n",
+        printf("GEMMA4_SLAB FORCED_MID_SLAB_FAIL (between gate/up & down): max_abs=%.6f rel_rms=%.6f hmx_ran=%llu hmx_fb=%llu hmx_ok=%d\n",
             max_abs, rel_rms, (unsigned long long)stats[11], (unsigned long long)stats[12], hmx_is_ready());
         if (!(rel_rms < 3.0e-2)) {
             fprintf(stderr, "FAIL: forced mid-slab failure output drifted: rel_rms=%.6f\n", rel_rms);
@@ -994,13 +994,389 @@ static int test_hmx_attention_standalone(void) {
     return 0;
 }
 
+// ============================================================================
+// Test 4: Exhaustive 65,536-value Bit-Identity Check for Vectorized FP16 Scale
+//         Conversion & Chunk Max Scan (`hmx_attn.inc`)
+// ============================================================================
+static int test_hmx_attn_f16_scale_all65536(void) {
+    const int32_t shifts[] = {
+        -25, -22, -18, -15, -14, -11, -10, -5, -2, -1,
+          0,   1,   2,   5,  10,  14,  15, 22, 25
+    };
+    const uint32_t n_shifts = (uint32_t)(sizeof(shifts) / sizeof(shifts[0]));
+    uint16_t *in_all  = (uint16_t *)xalloc_aligned(128u, 65536u * sizeof(uint16_t));
+    uint16_t *out_all = (uint16_t *)xalloc_aligned(128u, 65536u * sizeof(uint16_t));
+    for (uint32_t i = 0u; i < 65536u; i++) in_all[i] = (uint16_t)i;
+
+    for (uint32_t si = 0u; si < n_shifts; si++) {
+        int32_t p = shifts[si];
+        union { uint32_t u; float f; } pow2_u;
+        pow2_u.u = (uint32_t)(p + 127) << 23;
+        float mul_f = pow2_u.f;
+
+        for (uint32_t base = 0u; base < 65536u; base += 64u) {
+            HVX_Vector vin  = *(const HVX_Vector *)(in_all + base);
+            HVX_Vector vout = hmx_attn_scale_f16_pow2_v(vin, p);
+            *(HVX_Vector *)(out_all + base) = vout;
+        }
+
+        for (uint32_t i = 0u; i < 65536u; i++) {
+            uint16_t raw = (uint16_t)i;
+            uint32_t exp_bits = (raw >> 10) & 0x1fu;
+            uint16_t got = out_all[i];
+            if (exp_bits < 31u) {
+                // Every finite FP16 input (normals, subnormals, +0.0, -0.0): must be 100% bit-identical!
+                uint16_t ref = kv_f32_to_f16_rne(hmx_attn_f16_to_f32(raw) * mul_f);
+                if (got != ref) {
+                    fprintf(stderr, "FAIL: f16_scale_pow2_v mismatch raw=0x%04x shift=%d got=0x%04x ref=0x%04x\n",
+                        raw, p, got, ref);
+                    free(in_all); free(out_all);
+                    return 50;
+                }
+            } else {
+                // Inf / NaN
+                uint16_t sign = raw & 0x8000u;
+                uint16_t ref = ((raw & 0x03ffu) == 0u) ? (uint16_t)(sign | 0x7c00u) : (uint16_t)(sign | 0x7e00u);
+                if (got != ref) {
+                    fprintf(stderr, "FAIL: f16_scale_pow2_v spec mismatch raw=0x%04x shift=%d got=0x%04x ref=0x%04x\n",
+                        raw, p, got, ref);
+                    free(in_all); free(out_all);
+                    return 51;
+                }
+            }
+        }
+    }
+
+    // Verify vectorized max-finite-FP16 scan on all 65,536 values + unaligned + odd tail slices
+    struct { uint32_t off; uint32_t len; } scan_cases[] = {
+        { 0u, 65536u },          // all 65,536 values including +/-Inf and +/-NaN -> must return 0x7bff
+        { 0u, 1024u },           // subnormals + zero only -> must return 0x03ff
+        { 32768u, 1024u },       // negative subnormals + -0.0 -> must return 0x03ff
+        { 3u, 131u },            // unaligned pointer + non-multiple-of-64 length
+        { 0x7c00u, 1024u },      // +Inf and +NaN only -> must return 0x0000
+        { 0x7bf0u, 64u },        // straddling max finite (0x7bff) and Inf/NaN
+    };
+    for (uint32_t ci = 0u; ci < (uint32_t)(sizeof(scan_cases) / sizeof(scan_cases[0])); ci++) {
+        uint32_t off = scan_cases[ci].off;
+        uint32_t len = scan_cases[ci].len;
+        uint16_t ref = 0u;
+        for (uint32_t k = 0u; k < len; k++) {
+            uint16_t h = in_all[off + k] & 0x7fffu;
+            if (h < 0x7c00u && h > ref) ref = h;
+        }
+        uint16_t got = hmx_attn_max_finite_f16_slice(in_all + off, len);
+        if (got != ref) {
+            fprintf(stderr, "FAIL: max_finite_f16_slice case %u (off=%u len=%u) got=0x%04x ref=0x%04x\n",
+                ci, off, len, got, ref);
+            free(in_all); free(out_all);
+            return 52;
+        }
+    }
+
+    printf("ATTN_F16_SCALE all 65,536 inputs x %u shifts + max_finite scan: 0 mismatches (100%% bit-identical)\n",
+        n_shifts);
+    free(in_all);
+    free(out_all);
+    return 0;
+}
+
+// ============================================================================
+// Test 5: Standalone Fused HMX MLP (gate/up -> GEGLU -> down) vs HVX & f64 Ref
+//   - Batches 16, 17, 64, 127, 128 (plain & striped)
+//   - Extreme rows: exact zero, very small (1e-5 -> geglu ~1e-10), very large
+//     (500 -> geglu ~2.5e5 > FP16 max), mixed magnitude, and normal rows
+//   - VTCM planner checks for Gemma 4 E2B (1536x6144) and E4B (2560x10240)
+//   - Multi-K-chunk execution test (2 chunks of 1024)
+//   - Forced failure between gate/up and down + inside gate/up
+// ============================================================================
+static void run_hvx_mlp_ref(
+    const float *x,
+    const uint8_t *g_qs, const uint16_t *g_sc, uint32_t g_st,
+    const uint8_t *u_qs, const uint16_t *u_sc, uint32_t u_st,
+    const uint8_t *d_qs, const uint16_t *d_sc, uint32_t d_st,
+    uint32_t hs, uint32_t inter, uint32_t batch,
+    float *out_hvx
+) {
+    float *g_buf = (float *)xalloc_aligned(128u, (size_t)batch * inter * sizeof(float));
+    float *u_buf = (float *)xalloc_aligned(128u, (size_t)batch * inter * sizeof(float));
+    uint32_t qm_g = qmask_for_mat(MAT_DTYPE_Q4_G32, g_st);
+    uint32_t qm_u = qmask_for_mat(MAT_DTYPE_Q4_G32, u_st);
+    uint32_t qm_d = qmask_for_mat(MAT_DTYPE_Q4_G32, d_st);
+
+    for (uint32_t t0 = 0u; t0 < batch; t0 += MAX_PREFILL_B) {
+        uint32_t tb = batch - t0;
+        if (tb > MAX_PREFILL_B) tb = MAX_PREFILL_B;
+        dispatch_quant_xb_ex(x + (size_t)t0 * hs, tb, hs, qm_g | qm_u, 0u);
+        dispatch_mat_gemm_b_ex(MAT_DTYPE_Q4_G32, g_st, g_qs, NULL, g_sc, inter, hs, tb, g_buf + (size_t)t0 * inter);
+        dispatch_mat_gemm_b_ex(MAT_DTYPE_Q4_G32, u_st, u_qs, NULL, u_sc, inter, hs, tb, u_buf + (size_t)t0 * inter);
+    }
+    dispatch_geglu_f32_b(g_buf, u_buf, batch, inter);
+    for (uint32_t t0 = 0u; t0 < batch; t0 += MAX_PREFILL_B) {
+        uint32_t tb = batch - t0;
+        if (tb > MAX_PREFILL_B) tb = MAX_PREFILL_B;
+        dispatch_quant_xb_ex(g_buf + (size_t)t0 * inter, tb, inter, qm_d, 0u);
+        dispatch_mat_gemm_b_ex(MAT_DTYPE_Q4_G32, d_st, d_qs, NULL, d_sc, hs, inter, tb, out_hvx + (size_t)t0 * hs);
+    }
+    free(g_buf);
+    free(u_buf);
+}
+
+static void run_f64_mlp_ref(
+    const float *x,
+    const uint8_t *g_plain, const uint16_t *g_sc,
+    const uint8_t *u_plain, const uint16_t *u_sc,
+    const uint8_t *d_plain, const uint16_t *d_sc,
+    uint32_t hs, uint32_t inter, uint32_t batch,
+    float *out_ref
+) {
+    float *g_f = (float *)xalloc_aligned(128u, (size_t)batch * inter * sizeof(float));
+    float *u_f = (float *)xalloc_aligned(128u, (size_t)batch * inter * sizeof(float));
+    q4_gemm_f64_ref(g_plain, g_sc, x, inter, hs, batch, g_f);
+    q4_gemm_f64_ref(u_plain, u_sc, x, inter, hs, batch, u_f);
+    for (size_t i = 0u; i < (size_t)batch * inter; i++) {
+        double g = (double)g_f[i];
+        double u = (double)u_f[i];
+        double inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+        double act = 0.5 * g * (1.0 + tanh(inner)) * u;
+        g_f[i] = (float)act;
+    }
+    q4_gemm_f64_ref(d_plain, d_sc, g_f, hs, inter, batch, out_ref);
+    free(g_f);
+    free(u_f);
+}
+
+static int test_hmx_fused_mlp(void) {
+    uint64_t init_out[6] = {0};
+    if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) {
+        fprintf(stderr, "FAIL: op_init for fused MLP test failed\n");
+        return 60;
+    }
+
+    // 1. Verify VTCM layout planner on real Gemma 4 E2B & E4B dimensions
+    {
+        uint32_t kc = 0u, s_gu = 0u, s_dn = 0u, sc = 0u;
+        if (!hmx_plan_fused_mlp_vtcm(1536u, 6144u, 4u, g_hmx.vtcm_bytes, &kc, &s_gu, &s_dn, &sc)
+            || sc != 1u || kc != 6144u || s_gu < 4u || s_dn < 4u) {
+            fprintf(stderr, "FAIL: E2B fused MLP VTCM plan unexpected: kc=%u s_gu=%u s_dn=%u sc=%u\n", kc, s_gu, s_dn, sc);
+            return 61;
+        }
+        printf("FUSED_MLP_PLAN E2B (1536x6144 B=128): single_chunk=%u k_chunk=%u s_gu=%u s_dn=%u\n", sc, kc, s_gu, s_dn);
+
+        if (!hmx_plan_fused_mlp_vtcm(2560u, 10240u, 4u, g_hmx.vtcm_bytes, &kc, &s_gu, &s_dn, &sc)
+            || sc != 0u || (kc & 1023u) != 0u || s_gu < 4u || s_dn < 4u) {
+            fprintf(stderr, "FAIL: E4B fused MLP VTCM plan unexpected: kc=%u s_gu=%u s_dn=%u sc=%u\n", kc, s_gu, s_dn, sc);
+            return 62;
+        }
+        printf("FUSED_MLP_PLAN E4B (2560x10240 B=128): single_chunk=%u k_chunk=%u s_gu=%u s_dn=%u\n", sc, kc, s_gu, s_dn);
+    }
+
+    // 2. Test batches {16, 17, 64, 127, 128} with extreme rows (zero, tiny, huge, mixed, normal)
+    const uint32_t hs = 512u, inter = 1024u;
+    uint64_t rng = 0xF05ED11099887766ULL;
+    size_t gu_q_b = (size_t)inter * (hs >> 1);
+    size_t gu_s_b = (size_t)inter * (hs >> 5) * 2u;
+    size_t dn_q_b = (size_t)hs * (inter >> 1);
+    size_t dn_s_b = (size_t)hs * (inter >> 5) * 2u;
+
+    uint8_t *g_plain = (uint8_t *)xalloc_aligned(128u, gu_q_b);
+    uint8_t *g_st    = (uint8_t *)xalloc_aligned(128u, gu_q_b);
+    uint16_t *g_sc   = (uint16_t *)xalloc_aligned(128u, gu_s_b);
+    uint8_t *u_plain = (uint8_t *)xalloc_aligned(128u, gu_q_b);
+    uint8_t *u_st    = (uint8_t *)xalloc_aligned(128u, gu_q_b);
+    uint16_t *u_sc   = (uint16_t *)xalloc_aligned(128u, gu_s_b);
+    uint8_t *d_plain = (uint8_t *)xalloc_aligned(128u, dn_q_b);
+    uint8_t *d_st    = (uint8_t *)xalloc_aligned(128u, dn_q_b);
+    uint16_t *d_sc   = (uint16_t *)xalloc_aligned(128u, dn_s_b);
+
+    fill_q4_matrix_ex(g_plain, g_sc, inter, hs, &rng, 0.04f, 1u);
+    fill_q4_matrix_ex(u_plain, u_sc, inter, hs, &rng, 0.04f, 1u);
+    fill_q4_matrix_ex(d_plain, d_sc, hs, inter, &rng, 0.04f, 1u);
+    stripe_q4_rows(g_plain, g_st, inter, hs);
+    stripe_q4_rows(u_plain, u_st, inter, hs);
+    stripe_q4_rows(d_plain, d_st, hs, inter);
+
+    const uint32_t batches[] = { 16u, 17u, 64u, 127u, 128u };
+    for (uint32_t bi = 0u; bi < (uint32_t)(sizeof(batches) / sizeof(batches[0])); bi++) {
+        uint32_t B = batches[bi];
+        uint32_t striped = (bi & 1u);
+        const uint8_t *gq = striped ? g_st : g_plain;
+        const uint8_t *uq = striped ? u_st : u_plain;
+        const uint8_t *dq = striped ? d_st : d_plain;
+
+        float *x = (float *)xalloc_aligned(128u, (size_t)B * hs * sizeof(float));
+        for (uint32_t t = 0u; t < B; t++) {
+            float *xr = x + (size_t)t * hs;
+            if (t == 0u) {
+                for (uint32_t c = 0u; c < hs; c++) xr[c] = 0.0f;                      // exact zero row
+            } else if (t == 1u) {
+                for (uint32_t c = 0u; c < hs; c++) xr[c] = rng_f32(&rng, 1e-5f);      // very small -> geglu ~1e-10
+            } else if (t == 2u) {
+                for (uint32_t c = 0u; c < hs; c++) xr[c] = rng_f32(&rng, 500.0f);     // very large -> geglu > 65504
+            } else if (t == 3u) {
+                for (uint32_t c = 0u; c < hs; c++) xr[c] = (c < 256u) ? rng_f32(&rng, 1e-4f) : rng_f32(&rng, 200.0f);
+            } else {
+                float amp = (t % 3u == 0u) ? 2.5f : ((t % 3u == 1u) ? 0.3f : 1.0f);
+                for (uint32_t c = 0u; c < hs; c++) xr[c] = rng_f32(&rng, amp);
+            }
+        }
+
+        float *y_fused = (float *)xalloc_aligned(128u, (size_t)B * hs * sizeof(float));
+        float *y_hvx   = (float *)xalloc_aligned(128u, (size_t)B * hs * sizeof(float));
+        float *y_f64   = (float *)xalloc_aligned(128u, (size_t)B * hs * sizeof(float));
+        run_f64_mlp_ref(x, g_plain, g_sc, u_plain, u_sc, d_plain, d_sc, hs, inter, B, y_f64);
+        run_hvx_mlp_ref(x, gq, g_sc, striped, uq, u_sc, striped, dq, d_sc, striped, hs, inter, B, y_hvx);
+
+        uint64_t t_gu = 0, t_ge = 0, t_dn = 0;
+        int ok = dispatch_q4_hmx_fused_mlp_b(
+            x, gq, g_sc, striped, uq, u_sc, striped, dq, d_sc, striped,
+            hs, inter, B, y_fused, &t_gu, &t_ge, &t_dn
+        );
+        if (!ok) {
+            fprintf(stderr, "FAIL: fused MLP B=%u returned 0\n", B);
+            return 63;
+        }
+
+        // Check zero row is exact 0.0f and every row is finite with tight relRMS vs f64!
+        for (uint32_t c = 0u; c < hs; c++) {
+            if (y_fused[c] != 0.0f) {
+                fprintf(stderr, "FAIL: fused MLP B=%u zero row c=%u got %g != 0\n", B, c, y_fused[c]);
+                return 64;
+            }
+        }
+        double r_tiny = 0.0, r_huge = 0.0, r_mix = 0.0, r_norm = 0.0, r_hvx_norm = 0.0, dummy = 0.0;
+        compute_diff_stats(y_fused + 1u * hs, y_f64 + 1u * hs, hs, &dummy, &r_tiny);
+        compute_diff_stats(y_fused + 2u * hs, y_f64 + 2u * hs, hs, &dummy, &r_huge);
+        compute_diff_stats(y_fused + 3u * hs, y_f64 + 3u * hs, hs, &dummy, &r_mix);
+        compute_diff_stats(y_fused + 4u * hs, y_f64 + 4u * hs, (size_t)(B - 4u) * hs, &dummy, &r_norm);
+        compute_diff_stats(y_hvx   + 4u * hs, y_f64 + 4u * hs, (size_t)(B - 4u) * hs, &dummy, &r_hvx_norm);
+
+        for (size_t i = 0u; i < (size_t)B * hs; i++) {
+            if (!isfinite(y_fused[i])) {
+                fprintf(stderr, "FAIL: fused MLP B=%u non-finite at %zu\n", B, i);
+                return 65;
+            }
+        }
+        printf("FUSED_MLP B=%3u %-6s | vs f64 relRMS: tiny=%.2e huge=%.2e mix=%.2e norm=%.2e (HVX=%.2e)\n",
+            B, striped ? "stripe" : "plain", r_tiny, r_huge, r_mix, r_norm, r_hvx_norm);
+        if (!(r_tiny < 5e-3 && r_huge < 5e-3 && r_mix < 5e-3 && r_norm < 5e-3)) {
+            fprintf(stderr, "FAIL: fused MLP B=%u accuracy exceeded 5e-3\n", B);
+            return 66;
+        }
+        free(x); free(y_fused); free(y_hvx); free(y_f64);
+    }
+
+    // 3. Multi-K-chunk execution test (inter=2048, B=64, shrink vtcm_bytes to force k_chunk=1024 -> 2 chunks!)
+    {
+        uint32_t m_inter = 2048u, m_B = 64u;
+        size_t m_gu_q = (size_t)m_inter * (hs >> 1);
+        size_t m_gu_s = (size_t)m_inter * (hs >> 5) * 2u;
+        size_t m_dn_q = (size_t)hs * (m_inter >> 1);
+        size_t m_dn_s = (size_t)hs * (m_inter >> 5) * 2u;
+        uint8_t *mg_p = (uint8_t *)xalloc_aligned(128u, m_gu_q);
+        uint8_t *mg_s = (uint8_t *)xalloc_aligned(128u, m_gu_q);
+        uint16_t *mg_sc = (uint16_t *)xalloc_aligned(128u, m_gu_s);
+        uint8_t *mu_p = (uint8_t *)xalloc_aligned(128u, m_gu_q);
+        uint8_t *mu_s = (uint8_t *)xalloc_aligned(128u, m_gu_q);
+        uint16_t *mu_sc = (uint16_t *)xalloc_aligned(128u, m_gu_s);
+        uint8_t *md_p = (uint8_t *)xalloc_aligned(128u, m_dn_q);
+        uint8_t *md_s = (uint8_t *)xalloc_aligned(128u, m_dn_q);
+        uint16_t *md_sc = (uint16_t *)xalloc_aligned(128u, m_dn_s);
+        fill_q4_matrix_ex(mg_p, mg_sc, m_inter, hs, &rng, 0.03f, 1u);
+        fill_q4_matrix_ex(mu_p, mu_sc, m_inter, hs, &rng, 0.03f, 1u);
+        fill_q4_matrix_ex(md_p, md_sc, hs, m_inter, &rng, 0.03f, 1u);
+        stripe_q4_rows(mg_p, mg_s, m_inter, hs);
+        stripe_q4_rows(mu_p, mu_s, m_inter, hs);
+        stripe_q4_rows(md_p, md_s, hs, m_inter);
+
+        float *mx = (float *)xalloc_aligned(128u, (size_t)m_B * hs * 4u);
+        for (size_t i = 0u; i < (size_t)m_B * hs; i++) mx[i] = rng_f32(&rng, 1.5f);
+        float *my_fused = (float *)xalloc_aligned(128u, (size_t)m_B * hs * 4u);
+        float *my_f64   = (float *)xalloc_aligned(128u, (size_t)m_B * hs * 4u);
+        run_f64_mlp_ref(mx, mg_p, mg_sc, mu_p, mu_sc, md_p, md_sc, hs, m_inter, m_B, my_f64);
+
+        // Temporarily restrict vtcm_bytes to 560 KB (280 tiles) so 2048 splits into 2 chunks of 1024:
+        //   single_chunk needs 1 + 2*64 + 2*16 + 4*36 = 305 > 280 -> multi-chunk!
+        //   multi-chunk k_chunk=1024 needs 1 + 32 + 64 + 4*36 = 241 <= 280 -> 2 chunks!
+        uint32_t saved_vtcm = g_hmx.vtcm_bytes;
+        g_hmx.vtcm_bytes = 280u * HMX_TILE_BYTES;
+        uint32_t kc = 0u, s_gu = 0u, s_dn = 0u, sc = 0u;
+        int plan_ok = hmx_plan_fused_mlp_vtcm(hs, m_inter, 2u, g_hmx.vtcm_bytes, &kc, &s_gu, &s_dn, &sc);
+        if (!plan_ok || sc != 0u || kc != 1024u) {
+            g_hmx.vtcm_bytes = saved_vtcm;
+            fprintf(stderr, "FAIL: multi-K-chunk test plan failed: ok=%d sc=%u kc=%u\n", plan_ok, sc, kc);
+            return 67;
+        }
+        uint64_t t_gu = 0, t_ge = 0, t_dn = 0;
+        int ran = dispatch_q4_hmx_fused_mlp_b(
+            mx, mg_s, mg_sc, 1u, mu_s, mu_sc, 1u, md_s, md_sc, 1u,
+            hs, m_inter, m_B, my_fused, &t_gu, &t_ge, &t_dn
+        );
+        g_hmx.vtcm_bytes = saved_vtcm;
+        if (!ran) {
+            fprintf(stderr, "FAIL: multi-K-chunk fused MLP returned 0\n");
+            return 68;
+        }
+        double mad = 0.0, rms = 0.0;
+        compute_diff_stats(my_fused, my_f64, (size_t)m_B * hs, &mad, &rms);
+        printf("FUSED_MLP MULTI_K_CHUNK (512x2048 B=64 stripe kc=1024 s_gu=%u s_dn=%u): relRMS=%.2e\n",
+            s_gu, s_dn, rms);
+        if (!(rms < 5e-3)) {
+            fprintf(stderr, "FAIL: multi-K-chunk fused MLP relRMS=%.6f >= 5e-3\n", rms);
+            return 69;
+        }
+        free(mg_p); free(mg_s); free(mg_sc);
+        free(mu_p); free(mu_s); free(mu_sc);
+        free(md_p); free(md_s); free(md_sc);
+        free(mx); free(my_fused); free(my_f64);
+    }
+
+    // 4. Standalone forced failure BETWEEN gate/up and down (gate/up succeeds, down aborts!)
+    {
+        uint32_t B = 64u;
+        float *x = (float *)xalloc_aligned(128u, (size_t)B * hs * 4u);
+        for (size_t i = 0u; i < (size_t)B * hs; i++) x[i] = rng_f32(&rng, 1.1f);
+        float *y_hvx = (float *)xalloc_aligned(128u, (size_t)B * hs * 4u);
+        float *y_fb  = (float *)xalloc_aligned(128u, (size_t)B * hs * 4u);
+        run_hvx_mlp_ref(x, g_st, g_sc, 1u, u_st, u_sc, 1u, d_st, d_sc, 1u, hs, inter, B, y_hvx);
+
+        uint64_t t_gu = 0, t_ge = 0, t_dn = 0;
+        g_hmx_sim_fail_after = 1; // 0=gate/up succeeds, 1=down aborts mid-ring!
+        int ran = dispatch_q4_hmx_fused_mlp_b(
+            x, g_st, g_sc, 1u, u_st, u_sc, 1u, d_st, d_sc, 1u,
+            hs, inter, B, y_fb, &t_gu, &t_ge, &t_dn
+        );
+        if (ran != 0 || hmx_is_ready()) {
+            fprintf(stderr, "FAIL: forced failure between gate/up and down did not abort & disable HMX (ran=%d ok=%d)\n",
+                ran, hmx_is_ready());
+            return 70;
+        }
+        // Redo whole MLP on HVX from intact x (overwriting partial y_fb) -> must be 0-bit exact!
+        run_hvx_mlp_ref(x, g_st, g_sc, 1u, u_st, u_sc, 1u, d_st, d_sc, 1u, hs, inter, B, y_fb);
+        if (memcmp(y_fb, y_hvx, (size_t)B * hs * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL: HVX redo after between-gate_up-and-down failure was not 0-bit exact\n");
+            return 71;
+        }
+        printf("FUSED_MLP forced-fail-between-gate_up-and-down: aborted cleanly (hmx_ok=0), HVX redo 0-bit exact\n");
+        free(x); free(y_hvx); free(y_fb);
+    }
+
+    free(g_plain); free(g_st); free(g_sc);
+    free(u_plain); free(u_st); free(u_sc);
+    free(d_plain); free(d_st); free(d_sc);
+    return 0;
+}
+
 int main(void) {
-    int rc = test_hmx_driver_shapes();
+    int rc = test_hmx_attn_f16_scale_all65536();
+    if (rc != 0) return rc;
+    rc = test_hmx_driver_shapes();
+    if (rc != 0) return rc;
+    rc = test_hmx_fused_mlp();
     if (rc != 0) return rc;
     rc = test_hmx_attention_standalone();
     if (rc != 0) return rc;
     rc = test_gemma4_slab_prefill();
     if (rc != 0) return rc;
-    printf("PASS: hmx_host_sim_verify (driver + K-chunk + HMX attention + Gemma4 B=128 vs B=32 + B=4 guard + mid-slab/attn failure)\n");
+    printf("PASS: hmx_host_sim_verify (all-65536 f16 scale + driver + fused MLP + HMX attention + Gemma4 B=128 vs B=32 + B=4 guard + failures)\n");
     return 0;
 }

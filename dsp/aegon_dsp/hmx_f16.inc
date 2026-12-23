@@ -790,6 +790,11 @@ typedef struct {
     uint32_t        n_blocks;
     uint32_t        n_slots;
     uint32_t        accumulate;
+    // Optional fused PLE GEGLU mode (NULL for all standard GEMMs):
+    // when non-NULL, outcvt computes gelu_tanh(out) * fused_ple_src -> fused_dst_act_vtcm + blk_exp.
+    const float    *fused_ple_src;
+    uint8_t        *fused_dst_act_vtcm;
+    uint32_t        fused_dst_kt;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
     uint32_t        sim_fail_block; // 0xffffffffu = no injected failure; else abort on this block
 #endif
@@ -1201,6 +1206,291 @@ static __attribute__((noinline)) void run_hmx_pack_act_slice(uint32_t tid) {
     }
 }
 
+// ============================================================================
+// Fused HMX MLP (gate/up -> f32/qf32 GeGLU -> block-norm FP16 VTCM -> rescale -> down)
+// and Fused PLE (ple_gate -> f32/qf32 GeGLU(ple_l) -> block-norm FP16 VTCM -> rescale -> ple_proj)
+// ============================================================================
+// Per-block, per-token exact power-of-2 exponent for two-stage block-exponent normalization:
+//   -128 = block is all zeros (exact 0x0000 in VTCM);
+//   [-125..+126] = block values in VTCM are scaled by 2^(-e) so max |val| in [0.5, 1.0).
+static int8_t g_hmx_fused_blk_exp[HMX_MAX_COLS / 32u][HMX_MAX_BATCH] __attribute__((aligned(128)));
+static float  g_hmx_fused_gu_scales[HMX_MAX_BATCH] __attribute__((aligned(128)));
+
+typedef struct {
+    const uint8_t  *gate_qs;
+    const uint16_t *gate_sc;
+    const uint8_t  *up_qs;
+    const uint16_t *up_sc;
+    uint32_t        gate_striped;
+    uint32_t        up_striped;
+    uint32_t        hs;
+    uint32_t        inter;
+    uint32_t        batch;
+    uint32_t        k0;
+    uint32_t        k_len;
+    uint32_t        na;
+    uint32_t        kt_gu;
+    uint32_t        kt_dn;
+    uint32_t        n_blocks;
+    uint32_t        n_slots;
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    uint32_t        sim_fail_block;
+#endif
+    uint8_t        *bias_vtcm;
+    uint8_t        *gu_act_vtcm;
+    uint8_t        *down_act_vtcm;
+    uint8_t        *ring_vtcm;
+    uint32_t        slot_wgt_half_bytes;
+    uint32_t        slot_out_half_bytes;
+    uint32_t        slot_stride_bytes;
+
+    volatile uint32_t next_block __attribute__((aligned(64)));
+    volatile uint32_t abort_flag __attribute__((aligned(64)));
+    volatile uint32_t hmx_done   __attribute__((aligned(64)));
+    volatile uint32_t slot_state[HMX_MAX_RING_SLOTS]    __attribute__((aligned(64)));
+    volatile uint32_t slot_block[HMX_MAX_RING_SLOTS]    __attribute__((aligned(64)));
+    volatile uint32_t slot_expected[HMX_MAX_RING_SLOTS] __attribute__((aligned(64)));
+} hmx_fused_mlp_job_t;
+
+static hmx_fused_mlp_job_t g_hmx_fused_job __attribute__((aligned(128)));
+
+// Compute exact power-of-2 block exponent e in [-125, +126] for one 32-element f32 HVX vector
+// such that max_i |v[i] * 2^(-e)| in [0.5, 1.0), returning -128 when all lanes are exact zero.
+static inline int8_t hmx_vec32_pow2_exp(HVX_Vector v, float * __restrict out_inv) {
+    HVX_Vector vmax = Q6_V_vand_VV(v, Q6_V_vsplat_R(0x7fffffff));
+    vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 64));
+    vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 32));
+    vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 16));
+    vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 8));
+    vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 4));
+    uint32_t max_u = (uint32_t)Q6_R_vextract_VR(vmax, 0) & 0x7fffffffu;
+    if (max_u == 0u) {
+        *out_inv = 1.0f;
+        return (int8_t)-128;
+    }
+    uint32_t biased_exp = (max_u >> 23) & 0xffu;
+    if (biased_exp == 0xffu) {
+        *out_inv = 1.0f;
+        return (int8_t)0;
+    }
+    int32_t exp;
+    if (biased_exp == 0u) {
+        uint32_t m = max_u & 0x7fffffu;
+        exp = -126;
+        while ((m & 0x400000u) == 0u) { m <<= 1; exp--; }
+    } else {
+        exp = (int32_t)biased_exp - 127;
+    }
+    int32_t e_scale = exp + 1;
+    if (e_scale > 126)  e_scale = 126;
+    if (e_scale < -125) e_scale = -125;
+    union { uint32_t u; float f; } inv;
+    inv.u = (uint32_t)(-e_scale + 127) << 23;
+    *out_inv = inv.f;
+    return (int8_t)e_scale;
+}
+
+// Compute gelu_tanh(gate) * up in f32/qf32 directly from HMX FP16 output tiles for 32 output
+// columns (block `b`), normalize each 32-element token block to [0.5, 1.0), and store directly
+// into `down_act_vtcm` (HMX activation tile layout matches output tile layout with 0 transpose).
+static __attribute__((noinline)) void hmx_fused_geglu_pack_32cols(
+    const void * __restrict out_gate,
+    const void * __restrict out_up,
+    const float * __restrict gu_tok_scales,
+    uint8_t * __restrict down_act_vtcm,
+    uint32_t b,
+    uint32_t batch,
+    uint32_t na,
+    uint32_t kt_dn
+) {
+    const HVX_Vector v_one_hf = Q6_Vh_vsplat_R(0x3c00);
+    const HVX_Vector vz = Q6_V_vzero();
+    const HVX_Vector *tg_all = (const HVX_Vector *)out_gate;
+    const HVX_Vector *tu_all = (const HVX_Vector *)out_up;
+    int8_t *blk_exp = g_hmx_fused_blk_exp[b];
+
+    for (uint32_t ta = 0u; ta < na; ta++) {
+        const HVX_Vector *tg = tg_all + (size_t)ta * 16u;
+        const HVX_Vector *tu = tu_all + (size_t)ta * 16u;
+        HVX_Vector *dst = (HVX_Vector *)(down_act_vtcm + ((size_t)ta * kt_dn + b) * HMX_TILE_BYTES);
+        uint32_t t_base = ta * 32u;
+
+        for (uint32_t p = 0u; p < 16u; p++) {
+            uint32_t t0 = t_base + p * 2u;
+            if (t0 >= batch) {
+                dst[p] = vz;
+                continue;
+            }
+            uint32_t t1 = t0 + 1u;
+
+            HVX_VectorPair qg = Q6_Wqf32_vmpy_VhfVhf(tg[p], v_one_hf);
+            HVX_VectorPair qu = Q6_Wqf32_vmpy_VhfVhf(tu[p], v_one_hf);
+
+            HVX_Vector v_s0 = hvx_splat_f32(gu_tok_scales[t0]);
+            HVX_Vector g0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(qg)), v_s0));
+            HVX_Vector u0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(qu)), v_s0));
+            HVX_Vector a0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(g0), u0));
+            float inv0 = 1.0f;
+            blk_exp[t0] = hmx_vec32_pow2_exp(a0, &inv0);
+            HVX_Vector qa0 = Q6_Vqf32_vmpy_VsfVsf(a0, hvx_splat_f32(inv0));
+
+            HVX_Vector qa1 = vz;
+            if (t1 < batch) {
+                HVX_Vector v_s1 = hvx_splat_f32(gu_tok_scales[t1]);
+                HVX_Vector g1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(qg)), v_s1));
+                HVX_Vector u1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(qu)), v_s1));
+                HVX_Vector a1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(g1), u1));
+                float inv1 = 1.0f;
+                blk_exp[t1] = hmx_vec32_pow2_exp(a1, &inv1);
+                qa1 = Q6_Vqf32_vmpy_VsfVsf(a1, hvx_splat_f32(inv1));
+            }
+            dst[p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(qa1, qa0));
+        }
+    }
+}
+
+// Compute gelu_tanh(ple_gate) * ple_l directly from ple_gate HMX FP16 tiles + f32 ple_l,
+// writing block-normalized FP16 activation tiles straight into ple_proj's VTCM activation buffer.
+static __attribute__((noinline)) void hmx_fused_ple_geglu_pack_32cols(
+    const void * __restrict out_gate,
+    const float * __restrict ple_l,
+    const float * __restrict pg_tok_scales,
+    uint8_t * __restrict proj_act_vtcm,
+    uint32_t b,
+    uint32_t ple_dim,
+    uint32_t batch,
+    uint32_t na,
+    uint32_t kt_proj
+) {
+    const HVX_Vector v_one_hf = Q6_Vh_vsplat_R(0x3c00);
+    const HVX_Vector vz = Q6_V_vzero();
+    const HVX_Vector *tg_all = (const HVX_Vector *)out_gate;
+    const uint32_t ple_aligned = ((((uintptr_t)ple_l) | ((size_t)ple_dim * 4u)) & 127u) == 0u;
+    const uint32_t r0 = b * 32u;
+    int8_t *blk_exp = g_hmx_fused_blk_exp[b];
+
+    for (uint32_t ta = 0u; ta < na; ta++) {
+        const HVX_Vector *tg = tg_all + (size_t)ta * 16u;
+        HVX_Vector *dst = (HVX_Vector *)(proj_act_vtcm + ((size_t)ta * kt_proj + b) * HMX_TILE_BYTES);
+        uint32_t t_base = ta * 32u;
+
+        for (uint32_t p = 0u; p < 16u; p++) {
+            uint32_t t0 = t_base + p * 2u;
+            if (t0 >= batch) {
+                dst[p] = vz;
+                continue;
+            }
+            uint32_t t1 = t0 + 1u;
+
+            HVX_VectorPair qg = Q6_Wqf32_vmpy_VhfVhf(tg[p], v_one_hf);
+
+            HVX_Vector v_s0 = hvx_splat_f32(pg_tok_scales[t0]);
+            HVX_Vector g0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(qg)), v_s0));
+            const float *pl0 = ple_l + (size_t)t0 * ple_dim + r0;
+            HVX_Vector u0 = ple_aligned ? *(const HVX_Vector *)pl0 : hvx_load_unaligned(pl0);
+            HVX_Vector a0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(g0), u0));
+            float inv0 = 1.0f;
+            blk_exp[t0] = hmx_vec32_pow2_exp(a0, &inv0);
+            HVX_Vector qa0 = Q6_Vqf32_vmpy_VsfVsf(a0, hvx_splat_f32(inv0));
+
+            HVX_Vector qa1 = vz;
+            if (t1 < batch) {
+                HVX_Vector v_s1 = hvx_splat_f32(pg_tok_scales[t1]);
+                HVX_Vector g1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(qg)), v_s1));
+                const float *pl1 = ple_l + (size_t)t1 * ple_dim + r0;
+                HVX_Vector u1 = ple_aligned ? *(const HVX_Vector *)pl1 : hvx_load_unaligned(pl1);
+                HVX_Vector a1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(g1), u1));
+                float inv1 = 1.0f;
+                blk_exp[t1] = hmx_vec32_pow2_exp(a1, &inv1);
+                qa1 = Q6_Vqf32_vmpy_VsfVsf(a1, hvx_splat_f32(inv1));
+            }
+            dst[p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(qa1, qa0));
+        }
+    }
+}
+
+// 4-thread HVX VTCM-to-VTCM exponent-alignment pass:
+// Computes each token's exact row-max exponent E_row[t] across all kt_dn blocks, sets
+// g_hmx_act.tok_scales[t] = 2^(E_row[t]), and rescales each block g by exact power-of-2
+// 2^(-(E_row[t] - blk_exp[g][t])) in VTCM (skipping blocks already at E_row or zero).
+static __attribute__((noinline)) void run_hmx_fused_rescale_act_slice(uint32_t tid) {
+    const hmx_fused_mlp_job_t *j = &g_hmx_fused_job;
+    const uint32_t total_pairs = j->na * 16u;
+    const uint32_t batch = j->batch;
+    const uint32_t kt_dn = j->kt_dn;
+    const HVX_Vector vz = Q6_V_vzero();
+
+    for (uint32_t idx = tid; idx < total_pairs; idx += g_ctx.n_threads) {
+        uint32_t ta = idx >> 4;
+        uint32_t p  = idx & 15u;
+        uint32_t t0 = ta * 32u + p * 2u;
+        uint32_t t1 = t0 + 1u;
+
+        if (t0 >= batch) {
+            g_hmx_act.tok_scales[t0] = 1.0f;
+            g_hmx_act.tok_scales[t1] = 1.0f;
+            continue;
+        }
+        uint32_t has_t1 = (t1 < batch) ? 1u : 0u;
+
+        int32_t emax0 = -128;
+        int32_t emax1 = -128;
+        for (uint32_t g = 0u; g < kt_dn; g++) {
+            int32_t e0 = (int32_t)g_hmx_fused_blk_exp[g][t0];
+            if (e0 > emax0) emax0 = e0;
+            if (has_t1) {
+                int32_t e1 = (int32_t)g_hmx_fused_blk_exp[g][t1];
+                if (e1 > emax1) emax1 = e1;
+            }
+        }
+
+        if (emax0 == -128) {
+            g_hmx_act.tok_scales[t0] = 1.0f;
+        } else {
+            union { uint32_t u; float f; } s0;
+            s0.u = (uint32_t)(emax0 + 127) << 23;
+            g_hmx_act.tok_scales[t0] = s0.f;
+        }
+        if (has_t1 && emax1 != -128) {
+            union { uint32_t u; float f; } s1;
+            s1.u = (uint32_t)(emax1 + 127) << 23;
+            g_hmx_act.tok_scales[t1] = s1.f;
+        } else {
+            g_hmx_act.tok_scales[t1] = 1.0f;
+        }
+
+        HVX_Vector *act_ta = (HVX_Vector *)(j->down_act_vtcm + (size_t)ta * kt_dn * HMX_TILE_BYTES);
+        for (uint32_t g = 0u; g < kt_dn; g++) {
+            int32_t e0 = (int32_t)g_hmx_fused_blk_exp[g][t0];
+            uint16_t h0;
+            if (e0 == -128) {
+                h0 = 0x3c00u; // already 0.0 in VTCM
+            } else {
+                int32_t d0 = emax0 - e0;
+                h0 = (d0 <= 14) ? (uint16_t)((15 - d0) << 10) : 0x0000u;
+            }
+
+            uint16_t h1 = 0x3c00u;
+            if (has_t1) {
+                int32_t e1 = (int32_t)g_hmx_fused_blk_exp[g][t1];
+                if (e1 != -128) {
+                    int32_t d1 = emax1 - e1;
+                    h1 = (d1 <= 14) ? (uint16_t)((15 - d1) << 10) : 0x0000u;
+                }
+            }
+
+            if (h0 == 0x3c00u && h1 == 0x3c00u) continue;
+            if (h0 == 0x0000u && h1 == 0x0000u) {
+                act_ta[(size_t)g * 16u + p] = vz;
+                continue;
+            }
+            HVX_Vector v_mul = Q6_V_vsplat_R((int32_t)(((uint32_t)h1 << 16) | (uint32_t)h0));
+            HVX_Vector v = act_ta[(size_t)g * 16u + p];
+            act_ta[(size_t)g * 16u + p] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v, v_mul));
+        }
+    }
+}
+
 // Opportunistically claim and convert any slot in HMX_SLOT_OUT_READY.
 // Returns 1 if a slot was converted, 0 otherwise.
 static inline int hmx_try_convert_one_slot(hmx_gemm_job_t *j) {
@@ -1212,10 +1502,17 @@ static inline int hmx_try_convert_one_slot(hmx_gemm_job_t *j) {
             uint32_t b = __atomic_load_n(&j->slot_block[s], __ATOMIC_ACQUIRE);
             const uint8_t *slot_ptr = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
             const uint8_t *out_ptr = slot_ptr + j->slot_wgt_bytes;
-            hmx_unpack_out_32rows(
-                out_ptr, j->out, g_hmx_act.tok_scales,
-                b * 32u, j->rows, j->batch, j->na, j->accumulate
-            );
+            if (j->fused_ple_src) {
+                hmx_fused_ple_geglu_pack_32cols(
+                    out_ptr, j->fused_ple_src, g_hmx_act.tok_scales,
+                    j->fused_dst_act_vtcm, b, j->rows, j->batch, j->na, j->fused_dst_kt
+                );
+            } else {
+                hmx_unpack_out_32rows(
+                    out_ptr, j->out, g_hmx_act.tok_scales,
+                    b * 32u, j->rows, j->batch, j->na, j->accumulate
+                );
+            }
             thread_handoff_sync();
             __atomic_store_n(&j->slot_expected[s], b + j->n_slots, __ATOMIC_RELEASE);
             __atomic_store_n(&j->slot_state[s], HMX_SLOT_FREE, __ATOMIC_RELEASE);
@@ -1359,10 +1656,17 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
                 );
             }
             hmx_wait_tile(out_ptr + (size_t)(j->na - 1u) * HMX_TILE_BYTES);
-            hmx_unpack_out_32rows(
-                out_ptr, j->out, g_hmx_act.tok_scales,
-                b * 32u, j->rows, j->batch, j->na, j->accumulate
-            );
+            if (j->fused_ple_src) {
+                hmx_fused_ple_geglu_pack_32cols(
+                    out_ptr, j->fused_ple_src, g_hmx_act.tok_scales,
+                    j->fused_dst_act_vtcm, b, j->rows, j->batch, j->na, j->fused_dst_kt
+                );
+            } else {
+                hmx_unpack_out_32rows(
+                    out_ptr, j->out, g_hmx_act.tok_scales,
+                    b * 32u, j->rows, j->batch, j->na, j->accumulate
+                );
+            }
         }
         return;
     }
@@ -1566,6 +1870,9 @@ static inline void hmx_setup_kchunk_job(
     j->n_blocks          = rows >> 5;
     j->n_slots           = n_slots;
     j->accumulate        = accumulate;
+    j->fused_ple_src     = NULL;
+    j->fused_dst_act_vtcm = NULL;
+    j->fused_dst_kt      = 0u;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
     j->sim_fail_block    = 0xffffffffu;
 #endif
@@ -1766,6 +2073,587 @@ static void hmx_bench_breakdown(
         | ((uint64_t)(n_slots & 0xffu) << 32)
         | ((uint64_t)(g_hmx.step & 0xffu) << 40)
         | ((uint64_t)(k_chunks & 0xffu) << 48);
+}
+
+// ============================================================================
+// Step 8: Fused MLP Ring Pipeline (gate/up -> GEGLU -> VTCM down_act -> down)
+//         and Fused PLE Driver (ple_gate -> GEGLU(ple_l) -> ple_proj)
+// ============================================================================
+static inline void hmx_fused_trip_timeout(hmx_fused_mlp_job_t *j) {
+    __atomic_store_n(&j->abort_flag, 1u, __ATOMIC_RELEASE);
+    g_hmx.step = HMX_STEP_RUNTIME_OFF;
+    g_hmx.last_rc = -110;
+    __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+}
+
+static inline void hmx_fused_publish_output(hmx_fused_mlp_job_t *j, uint32_t s) {
+#if AEGON_HMX_COMPILED
+    const uint8_t *slot_p = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
+    const uint8_t *out_g  = slot_p + (size_t)2u * j->slot_wgt_half_bytes;
+    const uint8_t *out_u  = out_g + j->slot_out_half_bytes;
+    hmx_wait_tile(out_g + (size_t)(j->na - 1u) * HMX_TILE_BYTES);
+    hmx_wait_tile(out_u + (size_t)(j->na - 1u) * HMX_TILE_BYTES);
+#endif
+    __atomic_store_n(&j->slot_state[s], HMX_SLOT_OUT_READY, __ATOMIC_RELEASE);
+}
+
+static inline int hmx_fused_try_convert_one_slot(hmx_fused_mlp_job_t *j) {
+    for (uint32_t s = 0u; s < j->n_slots; s++) {
+        uint32_t expected = HMX_SLOT_OUT_READY;
+        if (__atomic_compare_exchange_n(
+                &j->slot_state[s], &expected, HMX_SLOT_CONVERTING,
+                0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            uint32_t b = __atomic_load_n(&j->slot_block[s], __ATOMIC_ACQUIRE);
+            const uint8_t *slot_p = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
+            const uint8_t *out_g  = slot_p + (size_t)2u * j->slot_wgt_half_bytes;
+            const uint8_t *out_u  = out_g + j->slot_out_half_bytes;
+            hmx_fused_geglu_pack_32cols(
+                out_g, out_u, g_hmx_fused_gu_scales,
+                j->down_act_vtcm, b, j->batch, j->na, j->kt_dn
+            );
+            thread_handoff_sync();
+            __atomic_store_n(&j->slot_expected[s], b + j->n_slots, __ATOMIC_RELEASE);
+            __atomic_store_n(&j->slot_state[s], HMX_SLOT_FREE, __ATOMIC_RELEASE);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline int hmx_fused_wait_slot_free(hmx_fused_mlp_job_t *j, uint32_t b, uint32_t s) {
+    uint64_t t_start = read_utimer();
+    while (__atomic_load_n(&j->slot_state[s], __ATOMIC_ACQUIRE) != HMX_SLOT_FREE
+           || __atomic_load_n(&j->slot_expected[s], __ATOMIC_ACQUIRE) != b) {
+        if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return 0;
+        if (hmx_fused_try_convert_one_slot(j)) continue;
+        if (read_utimer() - t_start > HMX_WAIT_TIMEOUT_TICKS) {
+            hmx_fused_trip_timeout(j);
+            return 0;
+        }
+        hmx_spin_pause();
+    }
+    return 1;
+}
+
+static __attribute__((noinline)) int hmx_fused_t0_try_help_one_block(
+    hmx_fused_mlp_job_t *j, uint32_t cur_b, hmx_thr_scratch_t *scr
+) {
+    uint32_t nb = __atomic_load_n(&j->next_block, __ATOMIC_ACQUIRE);
+    if (nb >= j->n_blocks || nb >= cur_b + j->n_slots) return 0;
+    uint32_t hs_s = nb % j->n_slots;
+    if (__atomic_load_n(&j->slot_state[hs_s], __ATOMIC_ACQUIRE) != HMX_SLOT_FREE
+        || __atomic_load_n(&j->slot_expected[hs_s], __ATOMIC_ACQUIRE) != nb) {
+        return 0;
+    }
+    if (!__atomic_compare_exchange_n(&j->next_block, &nb, nb + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return 0;
+    }
+
+    uint32_t r0 = j->k0 + nb * 32u;
+    uint8_t *slot_p = j->ring_vtcm + (size_t)hs_s * j->slot_stride_bytes;
+    hmx_l2fetch_block(j->gate_qs, j->gate_sc, r0, j->hs, 0u, j->hs);
+    hmx_l2fetch_block(j->up_qs,   j->up_sc,   r0, j->hs, 0u, j->hs);
+    hmx_expand_q4_32rows_kchunk(slot_p, j->gate_qs, j->gate_sc, r0, j->hs, 0u, j->hs, j->gate_striped, scr);
+    hmx_expand_q4_32rows_kchunk(slot_p + j->slot_wgt_half_bytes, j->up_qs, j->up_sc, r0, j->hs, 0u, j->hs, j->up_striped, scr);
+    thread_handoff_sync();
+    __atomic_store_n(&j->slot_block[hs_s], nb, __ATOMIC_RELEASE);
+    __atomic_store_n(&j->slot_state[hs_s], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid) {
+    hmx_fused_mlp_job_t *j = &g_hmx_fused_job;
+    hmx_thr_scratch_t *scr = &g_hmx_thr_scratch[tid];
+    const uint32_t n_blocks = j->n_blocks;
+    const uint32_t n_slots  = j->n_slots;
+
+#if !AEGON_HMX_ACTIVE
+    (void)scr; (void)n_blocks; (void)n_slots;
+    if (tid == 0u) __atomic_store_n(&j->abort_flag, 1u, __ATOMIC_RELEASE);
+    return;
+#else
+    if (g_ctx.n_threads <= 1u) {
+        uint8_t *wgt_g = j->ring_vtcm;
+        uint8_t *wgt_u = wgt_g + j->slot_wgt_half_bytes;
+        uint8_t *out_g = wgt_u + j->slot_wgt_half_bytes;
+        uint8_t *out_u = out_g + j->slot_out_half_bytes;
+        const uint8_t *bias_p = j->bias_vtcm;
+        const uint8_t *act_p0 = j->gu_act_vtcm;
+        size_t act_step = (size_t)j->kt_gu * HMX_TILE_BYTES;
+
+        if (n_blocks > 0u) {
+            hmx_l2fetch_block(j->gate_qs, j->gate_sc, j->k0, j->hs, 0u, j->hs);
+            hmx_l2fetch_block(j->up_qs,   j->up_sc,   j->k0, j->hs, 0u, j->hs);
+        }
+        for (uint32_t b = 0u; b < n_blocks; b++) {
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+            if (b == j->sim_fail_block) {
+                g_hmx.step = HMX_STEP_RUNTIME_OFF;
+                __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&j->abort_flag, 1u, __ATOMIC_RELEASE);
+                return;
+            }
+#endif
+            if (b + 1u < n_blocks) {
+                uint32_t rn = j->k0 + (b + 1u) * 32u;
+                hmx_l2fetch_block(j->gate_qs, j->gate_sc, rn, j->hs, 0u, j->hs);
+                hmx_l2fetch_block(j->up_qs,   j->up_sc,   rn, j->hs, 0u, j->hs);
+            }
+            uint32_t r0 = j->k0 + b * 32u;
+            hmx_expand_q4_32rows_kchunk(wgt_g, j->gate_qs, j->gate_sc, r0, j->hs, 0u, j->hs, j->gate_striped, scr);
+            hmx_expand_q4_32rows_kchunk(wgt_u, j->up_qs,   j->up_sc,   r0, j->hs, 0u, j->hs, j->up_striped,   scr);
+            thread_handoff_sync();
+            for (uint32_t ta = 0u; ta < j->na; ta++) {
+                hmx_f16_mul_tiles(act_p0 + (size_t)ta * act_step, wgt_g, j->kt_gu, bias_p, out_g + (size_t)ta * HMX_TILE_BYTES);
+            }
+            for (uint32_t ta = 0u; ta < j->na; ta++) {
+                hmx_f16_mul_tiles(act_p0 + (size_t)ta * act_step, wgt_u, j->kt_gu, bias_p, out_u + (size_t)ta * HMX_TILE_BYTES);
+            }
+            hmx_wait_tile(out_g + (size_t)(j->na - 1u) * HMX_TILE_BYTES);
+            hmx_wait_tile(out_u + (size_t)(j->na - 1u) * HMX_TILE_BYTES);
+            hmx_fused_geglu_pack_32cols(
+                out_g, out_u, g_hmx_fused_gu_scales,
+                j->down_act_vtcm, b, j->batch, j->na, j->kt_dn
+            );
+        }
+        return;
+    }
+
+    if (tid == 0u) {
+        const uint8_t *bias_p   = j->bias_vtcm;
+        const uint8_t *act_p0   = j->gu_act_vtcm;
+        const size_t   act_step = (size_t)j->kt_gu * HMX_TILE_BYTES;
+
+        uint32_t pending = HMX_MAX_RING_SLOTS;
+        for (uint32_t b = 0u; b < n_blocks; b++) {
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+            if (b == j->sim_fail_block) {
+                g_hmx.step = HMX_STEP_RUNTIME_OFF;
+                __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&j->abort_flag, 1u, __ATOMIC_RELEASE);
+                return;
+            }
+#endif
+            uint32_t s = b % n_slots;
+            uint64_t t_start = read_utimer();
+            while (__atomic_load_n(&j->slot_state[s], __ATOMIC_ACQUIRE) != HMX_SLOT_WGT_READY
+                   || __atomic_load_n(&j->slot_block[s], __ATOMIC_ACQUIRE) != b) {
+                if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
+                if (pending < HMX_MAX_RING_SLOTS) {
+                    hmx_fused_publish_output(j, pending);
+                    pending = HMX_MAX_RING_SLOTS;
+                    continue;
+                }
+                if (hmx_fused_try_convert_one_slot(j)) {
+                    t_start = read_utimer();
+                    continue;
+                }
+                if (hmx_fused_t0_try_help_one_block(j, b, scr)) {
+                    t_start = read_utimer();
+                    continue;
+                }
+                if (read_utimer() - t_start > HMX_WAIT_TIMEOUT_TICKS) {
+                    hmx_fused_trip_timeout(j);
+                    return;
+                }
+                hmx_spin_pause();
+            }
+            thread_handoff_sync();
+
+            uint8_t *slot_p = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
+            uint8_t *wgt_g  = slot_p;
+            uint8_t *wgt_u  = wgt_g + j->slot_wgt_half_bytes;
+            uint8_t *out_g  = wgt_u + j->slot_wgt_half_bytes;
+            uint8_t *out_u  = out_g + j->slot_out_half_bytes;
+            for (uint32_t ta = 0u; ta < j->na; ta++) {
+                hmx_f16_mul_tiles(act_p0 + (size_t)ta * act_step, wgt_g, j->kt_gu, bias_p, out_g + (size_t)ta * HMX_TILE_BYTES);
+            }
+            for (uint32_t ta = 0u; ta < j->na; ta++) {
+                hmx_f16_mul_tiles(act_p0 + (size_t)ta * act_step, wgt_u, j->kt_gu, bias_p, out_u + (size_t)ta * HMX_TILE_BYTES);
+            }
+            if (pending < HMX_MAX_RING_SLOTS) hmx_fused_publish_output(j, pending);
+            pending = s;
+        }
+        if (pending < HMX_MAX_RING_SLOTS) hmx_fused_publish_output(j, pending);
+
+        __atomic_store_n(&j->hmx_done, 1u, __ATOMIC_RELEASE);
+        while (hmx_fused_try_convert_one_slot(j)) {}
+        return;
+    }
+
+    // HVX worker threads (tid >= 1): l2fetch_2d one paired block ahead + expand gate&up + fused GEGLU pack
+    uint32_t b_cur = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+    if (b_cur < n_blocks) {
+        uint32_t r0 = j->k0 + b_cur * 32u;
+        hmx_l2fetch_block(j->gate_qs, j->gate_sc, r0, j->hs, 0u, j->hs);
+        hmx_l2fetch_block(j->up_qs,   j->up_sc,   r0, j->hs, 0u, j->hs);
+    }
+
+    while (b_cur < n_blocks) {
+        if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
+        (void)hmx_fused_try_convert_one_slot(j);
+
+        uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+        if (b_next < n_blocks) {
+            uint32_t rn = j->k0 + b_next * 32u;
+            hmx_l2fetch_block(j->gate_qs, j->gate_sc, rn, j->hs, 0u, j->hs);
+            hmx_l2fetch_block(j->up_qs,   j->up_sc,   rn, j->hs, 0u, j->hs);
+        }
+
+        uint32_t s = b_cur % n_slots;
+        if (!hmx_fused_wait_slot_free(j, b_cur, s)) return;
+
+        uint32_t r0 = j->k0 + b_cur * 32u;
+        uint8_t *slot_p = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
+        hmx_expand_q4_32rows_kchunk(slot_p, j->gate_qs, j->gate_sc, r0, j->hs, 0u, j->hs, j->gate_striped, scr);
+        hmx_expand_q4_32rows_kchunk(slot_p + j->slot_wgt_half_bytes, j->up_qs, j->up_sc, r0, j->hs, 0u, j->hs, j->up_striped, scr);
+        thread_handoff_sync();
+        __atomic_store_n(&j->slot_block[s], b_cur, __ATOMIC_RELEASE);
+        __atomic_store_n(&j->slot_state[s], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
+
+        b_cur = b_next;
+    }
+
+    uint64_t t_drain = read_utimer();
+    for (;;) {
+        if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
+        if (hmx_fused_try_convert_one_slot(j)) {
+            t_drain = read_utimer();
+            continue;
+        }
+        if (__atomic_load_n(&j->hmx_done, __ATOMIC_ACQUIRE) != 0u) {
+            uint32_t any_pending = 0u;
+            for (uint32_t s = 0u; s < n_slots; s++) {
+                if (__atomic_load_n(&j->slot_state[s], __ATOMIC_ACQUIRE) == HMX_SLOT_OUT_READY) {
+                    any_pending = 1u;
+                    break;
+                }
+            }
+            if (!any_pending) break;
+        }
+        if (read_utimer() - t_drain > HMX_WAIT_TIMEOUT_TICKS) {
+            hmx_fused_trip_timeout(j);
+            return;
+        }
+        hmx_spin_pause();
+    }
+#endif
+}
+
+// Plan VTCM layout for fused gate/up -> GEGLU -> down inside g_hmx.vtcm_bytes (3832 KB = 1916 tiles):
+//   - Single-chunk mode (preferred, e.g. E2B hs=1536, inter=6144, B=128):
+//       gate/up: bias (1) | down_act (na*kt_inter) | gu_act (na*kt_gu) | gu_ring (n_slots_gu * 2*(kt_gu+na))
+//       down:    bias (1) | down_act (na*kt_inter) | down_ring (reclaims gu_act: n_slots_dn * (kt_inter+na))
+//   - Multi-chunk mode (e.g. E4B hs=2560, inter=10240, B=128):
+//       gu_act stays resident across K-chunks of `k_chunk` (multiple of 1024 for striped down blk32):
+//       bias (1) | gu_act (na*kt_gu) | down_act (na*kt_c) | shared ring for gate/up then down.
+static inline int hmx_plan_fused_mlp_vtcm(
+    uint32_t hs, uint32_t inter, uint32_t na, uint32_t avail_bytes,
+    uint32_t *out_k_chunk, uint32_t *out_n_slots_gu, uint32_t *out_n_slots_dn, uint32_t *out_single_chunk
+) {
+    uint32_t avail_tiles = avail_bytes / HMX_TILE_BYTES;
+    uint32_t kt_gu = hs >> 5;
+    uint32_t kt_inter = inter >> 5;
+    uint32_t slot_gu = 2u * (kt_gu + na);
+
+    // 1. Try single K-chunk (k_chunk == inter, gu_act reclaimed before down)
+    uint32_t fixed_gu_1 = 1u + na * kt_inter + na * kt_gu;
+    uint32_t fixed_dn_1 = 1u + na * kt_inter;
+    uint32_t slot_dn_1  = kt_inter + na;
+    if (fixed_gu_1 + HMX_MIN_RING_SLOTS * slot_gu <= avail_tiles
+        && fixed_dn_1 + HMX_MIN_RING_SLOTS * slot_dn_1 <= avail_tiles) {
+        uint32_t s_gu = (avail_tiles - fixed_gu_1) / slot_gu;
+        uint32_t s_dn = (avail_tiles - fixed_dn_1) / slot_dn_1;
+        if (s_gu > HMX_MAX_RING_SLOTS) s_gu = HMX_MAX_RING_SLOTS;
+        if (s_dn > HMX_MAX_RING_SLOTS) s_dn = HMX_MAX_RING_SLOTS;
+        *out_k_chunk      = inter;
+        *out_n_slots_gu   = s_gu;
+        *out_n_slots_dn   = s_dn;
+        *out_single_chunk = 1u;
+        return 1;
+    }
+
+    // 2. Multi K-chunk (gu_act stays resident across chunks of `k_chunk`, multiple of 1024)
+    uint32_t base_gu = 1u + na * kt_gu;
+    if (base_gu + HMX_MIN_RING_SLOTS * slot_gu >= avail_tiles) return 0;
+    if (base_gu + HMX_MIN_RING_SLOTS * na >= avail_tiles) return 0;
+
+    uint32_t max_kt_gu = (avail_tiles - base_gu - HMX_MIN_RING_SLOTS * slot_gu) / na;
+    uint32_t max_kt_dn = (avail_tiles - base_gu - HMX_MIN_RING_SLOTS * na) / (na + HMX_MIN_RING_SLOTS);
+    uint32_t max_kt = (max_kt_gu < max_kt_dn) ? max_kt_gu : max_kt_dn;
+    max_kt &= ~31u; // multiple of 32 tiles = 1024 cols (striped blk32 boundary for down)
+    if (max_kt < 32u) return 0;
+
+    uint32_t k_chunk_max = max_kt << 5;
+    if (k_chunk_max > inter) k_chunk_max = inter;
+    uint32_t n_chunks = (inter + k_chunk_max - 1u) / k_chunk_max;
+    uint32_t balanced = (((inter + n_chunks - 1u) / n_chunks) + 1023u) & ~1023u;
+    uint32_t k_chunk = (balanced <= k_chunk_max) ? balanced : k_chunk_max;
+    uint32_t kt_c = k_chunk >> 5;
+    uint32_t fixed = base_gu + na * kt_c;
+    if (fixed >= avail_tiles) return 0;
+
+    uint32_t rem = avail_tiles - fixed;
+    uint32_t s_gu = rem / slot_gu;
+    uint32_t s_dn = rem / (kt_c + na);
+    if (s_gu < HMX_MIN_RING_SLOTS || s_dn < HMX_MIN_RING_SLOTS) return 0;
+    if (s_gu > HMX_MAX_RING_SLOTS) s_gu = HMX_MAX_RING_SLOTS;
+    if (s_dn > HMX_MAX_RING_SLOTS) s_dn = HMX_MAX_RING_SLOTS;
+    *out_k_chunk      = k_chunk;
+    *out_n_slots_gu   = s_gu;
+    *out_n_slots_dn   = s_dn;
+    *out_single_chunk = 0u;
+    return 1;
+}
+
+// Public driver: fused gate/up -> f32/qf32 GeGLU -> VTCM FP16 down_act -> down.
+// Returns 1 on success, 0 on unavailability or failure (caller redoes whole MLP on HVX from intact norm_b).
+// Timing: acc_gu = pack(norm_b) + fused gate/up/GEGLU ring; acc_geglu = VTCM rescale pass; acc_down = down ring.
+static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
+    const float *norm_b,
+    const uint8_t *gate_qs, const uint16_t *gate_sc, uint32_t gate_striped,
+    const uint8_t *up_qs,   const uint16_t *up_sc,   uint32_t up_striped,
+    const uint8_t *down_qs, const uint16_t *down_sc, uint32_t down_striped,
+    uint32_t hs, uint32_t inter, uint32_t batch,
+    float *mlp_o_b,
+    uint64_t *acc_gu, uint64_t *acc_geglu, uint64_t *acc_down
+) {
+    if (!hmx_can_handle(inter, hs, batch) || !hmx_can_handle(hs, inter, batch)) return 0;
+    if (!hmx_ensure_locked()) return 0;
+
+    const uint32_t na = (batch + 31u) >> 5;
+    const uint32_t kt_gu = hs >> 5;
+    uint32_t k_chunk = 0u, n_slots_gu = 0u, n_slots_dn = 0u, single_chunk = 0u;
+    if (!hmx_plan_fused_mlp_vtcm(hs, inter, na, g_hmx.vtcm_bytes, &k_chunk, &n_slots_gu, &n_slots_dn, &single_chunk)) {
+        return 0;
+    }
+
+    // Invalidate standard matmul activation cache (we own VTCM beyond bias tile).
+    g_hmx_act.packed_valid = 0u;
+    g_hmx_act.x_all = NULL;
+
+    uint8_t *bias_vtcm = g_hmx.vtcm_base;
+    uint8_t *down_act_vtcm;
+    uint8_t *gu_act_vtcm;
+    uint8_t *gu_ring_vtcm;
+    uint8_t *down_ring_vtcm;
+    if (single_chunk) {
+        down_act_vtcm  = bias_vtcm + HMX_TILE_BYTES;
+        gu_act_vtcm    = down_act_vtcm + (size_t)na * (k_chunk >> 5) * HMX_TILE_BYTES;
+        gu_ring_vtcm   = gu_act_vtcm + (size_t)na * kt_gu * HMX_TILE_BYTES;
+        down_ring_vtcm = gu_act_vtcm; // gu_act reclaimed before down runs
+    } else {
+        gu_act_vtcm    = bias_vtcm + HMX_TILE_BYTES;
+        down_act_vtcm  = gu_act_vtcm + (size_t)na * kt_gu * HMX_TILE_BYTES;
+        gu_ring_vtcm   = down_act_vtcm + (size_t)na * (k_chunk >> 5) * HMX_TILE_BYTES;
+        down_ring_vtcm = gu_ring_vtcm;
+    }
+
+    // Pack norm_b once into gu_act_vtcm and save per-token scales in g_hmx_fused_gu_scales.
+    uint64_t tp0 = read_utimer();
+    hmx_setup_kchunk_job(&g_hmx_job, norm_b, NULL, NULL, 32u, hs, batch, NULL, 0u, 0u, hs, 1u, 0u);
+    g_hmx_job.act_vtcm = gu_act_vtcm;
+    g_ctx.job_kind = JOB_KIND_HMX_PACK_ACT;
+    dispatch_current_job();
+    for (uint32_t t = 0u; t < batch; t++) g_hmx_fused_gu_scales[t] = g_hmx_act.tok_scales[t];
+    *acc_gu += read_utimer() - tp0;
+
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    uint32_t fail_gu_dispatch = 0u;
+    if (g_hmx_sim_fail_after >= 0) {
+        if (g_hmx_sim_fail_after == 0) {
+            fail_gu_dispatch = 1u;
+            g_hmx_sim_fail_after = -1;
+        } else {
+            g_hmx_sim_fail_after--;
+        }
+    }
+    uint32_t fail_dn_dispatch = 0u;
+    if (!fail_gu_dispatch && g_hmx_sim_fail_after >= 0) {
+        if (g_hmx_sim_fail_after == 0) {
+            fail_dn_dispatch = 1u;
+            g_hmx_sim_fail_after = -1;
+        } else {
+            g_hmx_sim_fail_after--;
+        }
+    }
+#endif
+
+    for (uint32_t k0 = 0u; k0 < inter; k0 += k_chunk) {
+        uint32_t k_len = inter - k0;
+        if (k_len > k_chunk) k_len = k_chunk;
+        uint32_t kt_dn = k_len >> 5;
+
+        // 1. Fused gate/up + f32/qf32 GeGLU -> block-normalized FP16 down_act_vtcm
+        uint64_t t0 = read_utimer();
+        hmx_fused_mlp_job_t *fj = &g_hmx_fused_job;
+        fj->gate_qs             = gate_qs;
+        fj->gate_sc             = gate_sc;
+        fj->up_qs               = up_qs;
+        fj->up_sc               = up_sc;
+        fj->gate_striped        = gate_striped;
+        fj->up_striped          = up_striped;
+        fj->hs                  = hs;
+        fj->inter               = inter;
+        fj->batch               = batch;
+        fj->k0                  = k0;
+        fj->k_len               = k_len;
+        fj->na                  = na;
+        fj->kt_gu               = kt_gu;
+        fj->kt_dn               = kt_dn;
+        fj->n_blocks            = kt_dn;
+        fj->n_slots             = n_slots_gu;
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+        fj->sim_fail_block      = (fail_gu_dispatch && k0 == 0u) ? ((kt_dn > 1u) ? 1u : 0u) : 0xffffffffu;
+#endif
+        fj->bias_vtcm           = bias_vtcm;
+        fj->gu_act_vtcm         = gu_act_vtcm;
+        fj->down_act_vtcm       = down_act_vtcm;
+        fj->ring_vtcm           = gu_ring_vtcm;
+        fj->slot_wgt_half_bytes = kt_gu * HMX_TILE_BYTES;
+        fj->slot_out_half_bytes = na * HMX_TILE_BYTES;
+        fj->slot_stride_bytes   = 2u * (kt_gu + na) * HMX_TILE_BYTES;
+        fj->next_block          = 0u;
+        fj->abort_flag          = 0u;
+        fj->hmx_done            = 0u;
+        for (uint32_t s = 0u; s < HMX_MAX_RING_SLOTS; s++) {
+            fj->slot_state[s]    = HMX_SLOT_FREE;
+            fj->slot_block[s]    = 0xffffffffu;
+            fj->slot_expected[s] = s;
+        }
+
+        g_ctx.job_kind = JOB_KIND_HMX_FUSED_GU_GEGLU;
+        dispatch_current_job();
+        uint64_t t1 = read_utimer();
+        *acc_gu += t1 - t0;
+        if (fj->abort_flag != 0u) {
+            return 0;
+        }
+
+        // 2. 4-thread HVX VTCM-to-VTCM exponent-alignment pass -> sets g_hmx_act.tok_scales
+        g_ctx.job_kind = JOB_KIND_HMX_FUSED_RESCALE_ACT;
+        dispatch_current_job();
+        uint64_t t2 = read_utimer();
+        *acc_geglu += t2 - t1;
+
+        // 3. Down projection reading down_act_vtcm directly (0 DDR reads for activation!)
+        hmx_setup_kchunk_job(
+            &g_hmx_job, NULL, down_qs, down_sc,
+            hs, inter, batch, mlp_o_b, down_striped,
+            k0, k_len, n_slots_dn, (k0 > 0u) ? 1u : 0u
+        );
+        g_hmx_job.act_vtcm  = down_act_vtcm;
+        g_hmx_job.ring_vtcm = down_ring_vtcm;
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+        if (fail_dn_dispatch && k0 == 0u) {
+            g_hmx_job.sim_fail_block = (g_hmx_job.n_blocks > 1u) ? 1u : 0u;
+        }
+#endif
+        g_ctx.job_kind = JOB_KIND_HMX_Q4_GEMM_B;
+        dispatch_current_job();
+        *acc_down += read_utimer() - t2;
+        if (g_hmx_job.abort_flag != 0u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Public driver: fused PLE (ple_gate -> gelu_tanh(ple_gate) * ple_l -> VTCM FP16 -> ple_proj).
+// Returns 1 on success, 0 if unavailable or failed (caller falls back to HVX from intact h_b & ple_l).
+static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
+    const float *h_b,
+    const float *ple_l,
+    const uint8_t *pg_qs, const uint16_t *pg_sc, uint32_t pg_striped,
+    const uint8_t *pp_qs, const uint16_t *pp_sc, uint32_t pp_striped,
+    uint32_t hs, uint32_t ple_dim, uint32_t batch,
+    float *ple_proj_b
+) {
+    if (!hmx_can_handle(ple_dim, hs, batch) || !hmx_can_handle(hs, ple_dim, batch)) return 0;
+    if (!hmx_ensure_locked()) return 0;
+
+    const uint32_t na = (batch + 31u) >> 5;
+    const uint32_t kt_pg = hs >> 5;
+    const uint32_t kt_pp = ple_dim >> 5;
+    const uint32_t avail_tiles = g_hmx.vtcm_bytes / HMX_TILE_BYTES;
+    const uint32_t fixed_pg = 1u + na * kt_pp + na * kt_pg;
+    const uint32_t fixed_pp = 1u + na * kt_pp;
+    const uint32_t slot_pg = kt_pg + na;
+    const uint32_t slot_pp = kt_pp + na;
+    if (fixed_pg + HMX_MIN_RING_SLOTS * slot_pg > avail_tiles) return 0;
+    if (fixed_pp + HMX_MIN_RING_SLOTS * slot_pp > avail_tiles) return 0;
+
+    uint32_t n_slots_pg = (avail_tiles - fixed_pg) / slot_pg;
+    uint32_t n_slots_pp = (avail_tiles - fixed_pp) / slot_pp;
+    if (n_slots_pg > HMX_MAX_RING_SLOTS) n_slots_pg = HMX_MAX_RING_SLOTS;
+    if (n_slots_pp > HMX_MAX_RING_SLOTS) n_slots_pp = HMX_MAX_RING_SLOTS;
+
+    g_hmx_act.packed_valid = 0u;
+    g_hmx_act.x_all = NULL;
+
+    uint8_t *bias_vtcm     = g_hmx.vtcm_base;
+    uint8_t *proj_act_vtcm = bias_vtcm + HMX_TILE_BYTES;
+    uint8_t *pg_act_vtcm   = proj_act_vtcm + (size_t)na * kt_pp * HMX_TILE_BYTES;
+    uint8_t *pg_ring_vtcm  = pg_act_vtcm + (size_t)na * kt_pg * HMX_TILE_BYTES;
+
+    // 1. Pack h_b into pg_act_vtcm
+    hmx_setup_kchunk_job(&g_hmx_job, h_b, NULL, NULL, 32u, hs, batch, NULL, 0u, 0u, hs, 1u, 0u);
+    g_hmx_job.act_vtcm = pg_act_vtcm;
+    g_ctx.job_kind = JOB_KIND_HMX_PACK_ACT;
+    dispatch_current_job();
+
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    uint32_t fail_pg = 0u, fail_pp = 0u;
+    if (g_hmx_sim_fail_after >= 0) {
+        if (g_hmx_sim_fail_after == 0) { fail_pg = 1u; g_hmx_sim_fail_after = -1; }
+        else { g_hmx_sim_fail_after--; }
+    }
+    if (!fail_pg && g_hmx_sim_fail_after >= 0) {
+        if (g_hmx_sim_fail_after == 0) { fail_pp = 1u; g_hmx_sim_fail_after = -1; }
+        else { g_hmx_sim_fail_after--; }
+    }
+#endif
+
+    // 2. Run ple_gate with fused GEGLU(ple_l) -> block-normalized proj_act_vtcm
+    hmx_setup_kchunk_job(
+        &g_hmx_job, h_b, pg_qs, pg_sc,
+        ple_dim, hs, batch, NULL, pg_striped,
+        0u, hs, n_slots_pg, 0u
+    );
+    g_hmx_job.act_vtcm           = pg_act_vtcm;
+    g_hmx_job.ring_vtcm          = pg_ring_vtcm;
+    g_hmx_job.fused_ple_src      = ple_l;
+    g_hmx_job.fused_dst_act_vtcm = proj_act_vtcm;
+    g_hmx_job.fused_dst_kt       = kt_pp;
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    if (fail_pg) g_hmx_job.sim_fail_block = (g_hmx_job.n_blocks > 1u) ? 1u : 0u;
+#endif
+    g_ctx.job_kind = JOB_KIND_HMX_Q4_GEMM_B;
+    dispatch_current_job();
+    if (g_hmx_job.abort_flag != 0u) return 0;
+
+    // 3. Rescale proj_act_vtcm exponents across all 4 threads
+    g_hmx_fused_job.down_act_vtcm = proj_act_vtcm;
+    g_hmx_fused_job.batch         = batch;
+    g_hmx_fused_job.na            = na;
+    g_hmx_fused_job.kt_dn         = kt_pp;
+    g_ctx.job_kind = JOB_KIND_HMX_FUSED_RESCALE_ACT;
+    dispatch_current_job();
+
+    // 4. Run ple_proj reading proj_act_vtcm directly (reclaiming pg_act_vtcm!)
+    hmx_setup_kchunk_job(
+        &g_hmx_job, NULL, pp_qs, pp_sc,
+        hs, ple_dim, batch, ple_proj_b, pp_striped,
+        0u, ple_dim, n_slots_pp, 0u
+    );
+    g_hmx_job.act_vtcm  = proj_act_vtcm;
+    g_hmx_job.ring_vtcm = pg_act_vtcm;
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    if (fail_pp) g_hmx_job.sim_fail_block = (g_hmx_job.n_blocks > 1u) ? 1u : 0u;
+#endif
+    g_ctx.job_kind = JOB_KIND_HMX_Q4_GEMM_B;
+    dispatch_current_job();
+    return (g_hmx_job.abort_flag == 0u) ? 1 : 0;
 }
 
 #endif // !AEGON_HMX_PACK_ONLY
