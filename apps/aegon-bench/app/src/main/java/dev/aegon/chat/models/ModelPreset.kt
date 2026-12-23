@@ -198,8 +198,8 @@ object Wave1Artifacts {
     sha256 = "80c5a42b1e908975634a0a46b2f27b289451171c0d2c2199f303b164f3ca5e9b",
   )
   val GEMMA_4_E2B_Q4 = FileDigest(
-    bytes = 2_950_986_496L,
-    sha256 = "2a6b516d6affc352c0fed3bfc77abc9ac23abeb3514c3ce635d1305cbcc5f4a1",
+    bytes = 2_952_169_344L,
+    sha256 = "ec927488dc9b6107f8c76b445edcbe60cec218f45a0bda723aefc0254b18d299",
   )
   val GEMMA_4_E4B_Q3_M = FileDigest(
     bytes = 4_164_508_288L,

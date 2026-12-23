@@ -463,11 +463,15 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         upstream_revision="4adf15748de9e1a0097b6274cee9c15836c41c37",
         weights_source=WeightsSource(
             kind="bf16_safetensors",
-            repo="google/gemma-4-E2B-it",
-            description="official upstream BF16 safetensors (`google/gemma-4-E2B-it`)",
-            revision="4adf15748de9e1a0097b6274cee9c15836c41c37",
+            repo="google/gemma-4-E2B-it-qat-q4_0-unquantized",
+            description=(
+                "official Google 4-bit QAT safetensors "
+                "(`google/gemma-4-E2B-it-qat-q4_0-unquantized`, Apache-2.0) for `q4`, "
+                "and official BF16 safetensors (`google/gemma-4-E2B-it`) for `q3_m`"
+            ),
+            revision="6befbaca7398925921802abd1f277b495b78b738",
         ),
-        local_hf_dirs=("gemma-4-E2B-it",),
+        local_hf_dirs=("gemma-4-E2B-it-qat-q4_0-unquantized", "gemma-4-E2B-it"),
         license=APACHE_2_0,
         has_upstream_license_file=False,
         arch_blurb=(
@@ -491,9 +495,9 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             ),
         ),
         vision=VisionSpec(
-            mmproj_upstream_repo="unsloth/gemma-4-E2B-it-GGUF",
-            mmproj_file="mmproj-F16.gguf",
-            mmproj_sha256="140be8d7849741f88c50757d529b84373ee8e27052cc2236855b537f4a8215fa",
+            mmproj_upstream_repo="google/gemma-4-E2B-it-qat-q4_0-gguf",
+            mmproj_file="gemma-4-E2B-it-mmproj.gguf",
+            mmproj_sha256="021059cce659fe7f9170d5599761d7bbaf644b798dab9503aca30dc43e6beb14",
         ),
         backends=("vulkan", "hexagon", "hybrid"),
         backend_notes=None,
