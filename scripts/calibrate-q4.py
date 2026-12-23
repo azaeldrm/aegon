@@ -8,7 +8,8 @@
 Plain rounding treats every weight as equally important. On small models that loses enough to change
 decisions (Qwen3.5-2B stopped calling tools). GPTQ measures which input directions each layer really
 uses and pushes the rounding error into the others. Same format, same size, same speed: only the 4-bit
-codes and scales of the layer matrices change; embeddings, norms, config and tokenizer are copied.
+codes and scales of the layer matrices (and a separate output head) change; embeddings, norms, config
+and tokenizer are copied.
 
   aegon_pack --profile q4 <hf_dir> base.aegon
   scripts/calibrate-q4.py <hf_dir> base.aegon out.aegon --text <dir of .txt files> [--device cuda:0]
@@ -257,10 +258,14 @@ def main() -> int:
                 layers[target] = mod
     if not layers:
         raise SystemExit(f"{a.base}: no Q4_G32 layer matrices match {a.hf_dir}")
+    head = model.get_output_embeddings()
+    if head.weight is not model.get_input_embeddings().weight and "output.weight" in table:
+        layers["output.weight"] = head
     groups: dict[str, list[str]] = collections.defaultdict(list)
     for target in layers:
-        blk, l, suffix, _ = target.split(".")
-        groups[f"{blk}.{l}.{SAME_INPUT.get(suffix, suffix)}.weight"].append(target)
+        prefix, suffix, _ = target.rsplit(".", 2) if target.startswith("blk.") else ("", "output", "")
+        first = SAME_INPUT.get(suffix, suffix)
+        groups[f"{prefix}.{first}.weight" if prefix else target].append(target)
 
     hessians: dict[str, torch.Tensor] = {}
     counts: collections.Counter = collections.Counter()
@@ -278,7 +283,7 @@ def main() -> int:
 
     hooks = [layers[k].register_forward_pre_hook(collect(k)) for k in groups]
     for ids in docs:
-        model(torch.tensor([ids], device=a.device), use_cache=False, logits_to_keep=1)
+        model(torch.tensor([ids], device=a.device), use_cache=False)  # full logits: the head needs every position
     for h in hooks:
         h.remove()
     hessians = {k: (h / counts[k]).cpu() for k, h in hessians.items()}

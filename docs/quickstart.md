@@ -155,7 +155,7 @@ aegon-pack --profile q4|q3_m|q3_s [--mmproj vision.gguf] <hf_model_dir | model.g
 
 ### Calibrated Q4 for small models
 
-Rounding to 4 bits can change what a small model decides. Qwen3.5-2B and MiniCPM5-2B stopped calling tools with plain rounding. `--profile q4` now picks the clipping that loses least, and `scripts/calibrate-q4.py` goes further: it runs the official weights on sample text and re-rounds the layer matrices of an existing pack to keep the outputs closest. Size, format and speed stay the same. It needs a CUDA GPU with room for the model in 32-bit floats, and takes 2-5 minutes for a 2B model.
+Rounding to 4 bits can change what a small model decides. Qwen3.5-2B and MiniCPM5-2B stopped calling tools with plain rounding. `--profile q4` now picks the clipping that loses least, and `scripts/calibrate-q4.py` goes further: it runs the official weights on sample text and re-rounds the layer matrices (and a separate output head) of an existing pack to keep the outputs closest. Size, format and speed stay the same. It needs a CUDA GPU with room for the model in 32-bit floats, and takes 2-5 minutes for a 2B model.
 
 ```bash
 ./target/release/aegon_pack --profile q4 Qwen3.5-2B/ base.aegon

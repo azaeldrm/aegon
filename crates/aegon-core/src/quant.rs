@@ -264,11 +264,24 @@ pub fn q4_row_stride_bytes(cols: usize) -> usize {
 }
 
 pub fn quantize_row_packed_q4_g32(src: &[f32], out_row: &mut [u8]) {
+    quantize_row_packed_q4_g32_with(src, out_row, quantize_row_q4_g32);
+}
+
+/// Like [`quantize_row_packed_q4_g32`], with the clipping search of [`quantize_row_q4_g32_mse`].
+pub fn quantize_row_packed_q4_g32_mse(src: &[f32], out_row: &mut [u8]) {
+    quantize_row_packed_q4_g32_with(src, out_row, quantize_row_q4_g32_mse);
+}
+
+fn quantize_row_packed_q4_g32_with(
+    src: &[f32],
+    out_row: &mut [u8],
+    quantize: fn(&[f32], &mut [u8], &mut [u16]),
+) {
     let cols = src.len();
     let n_groups = cols / 32;
     let (qs_part, sc_part) = out_row.split_at_mut(cols / 2);
     let mut sc_tmp = vec![0u16; n_groups];
-    quantize_row_q4_g32(src, qs_part, &mut sc_tmp);
+    quantize(src, qs_part, &mut sc_tmp);
     for (g, &h) in sc_tmp.iter().enumerate() {
         let b = h.to_le_bytes();
         sc_part[g * 2] = b[0];

@@ -33,7 +33,7 @@ use crate::quant::{
     bf16_to_f32, f16_to_f32, f32_to_f16, fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes,
     q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
     q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes, q4_row_stride_bytes,
-    quantize_row_packed_q4_g32, quantize_row_q2_g32, quantize_row_q2_g32_mse, quantize_row_q2_g64,
+    quantize_row_packed_q4_g32, quantize_row_packed_q4_g32_mse, quantize_row_q2_g32, quantize_row_q2_g32_mse, quantize_row_q2_g64,
     quantize_row_q3_g32, quantize_row_q4_g32, quantize_row_q4_g32_mse,
 };
 use crate::tokenizer::AegonTokenizer;
@@ -235,7 +235,7 @@ impl PackProfile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackOptions {
     pub profile: PackProfile,
-    /// MSE-optimal clipping on Q4_G32 trunk tensors (default). `false` with the `Q4` profile keeps plain max-abs
+    /// MSE-optimal clipping on Q4_G32 tensors (default). `false` with the `Q4` profile keeps plain max-abs
     /// rounding, which is faster but measurably less accurate; other profiles always clip.
     pub mse_q4: bool,
     /// Pack MoE routed experts using MSE-clipped `Q2_G64` (2.25 bpw, `-10%` slot size) instead of
@@ -1722,6 +1722,7 @@ fn pack_q4_rowpacked_streaming_info(
     src_name: &str,
     info: &StTensorInfo,
     dst_name: &str,
+    use_mse_q4: bool,
     verbose: bool,
     writer: &mut AegonWriter,
     stats: &mut PackStats,
@@ -1785,10 +1786,12 @@ fn pack_q4_rowpacked_streaming_info(
                             }
                             return;
                         }
-                        quantize_row_packed_q4_g32(
-                            &f32_row,
-                            &mut o_ch[r * row_out_bytes..(r + 1) * row_out_bytes],
-                        );
+                        let out_row = &mut o_ch[r * row_out_bytes..(r + 1) * row_out_bytes];
+                        if use_mse_q4 {
+                            quantize_row_packed_q4_g32_mse(&f32_row, out_row);
+                        } else {
+                            quantize_row_packed_q4_g32(&f32_row, out_row);
+                        }
                     }
                 });
             }
@@ -1817,6 +1820,7 @@ fn pack_q4_rowpacked_streaming(
     map: &HashMap<String, StTensorInfo>,
     src_name: &str,
     dst_name: &str,
+    use_mse_q4: bool,
     verbose: bool,
     writer: &mut AegonWriter,
     stats: &mut PackStats,
@@ -1825,7 +1829,7 @@ fn pack_q4_rowpacked_streaming(
     let info = map
         .get(src_name)
         .ok_or_else(|| PackError::Format(format!("missing tensor {src_name}")))?;
-    pack_q4_rowpacked_streaming_info(st, src_name, info, dst_name, verbose, writer, stats, tracker)
+    pack_q4_rowpacked_streaming_info(st, src_name, info, dst_name, use_mse_q4, verbose, writer, stats, tracker)
 }
 
 // ---------------------------------------------------------------------------
@@ -2277,6 +2281,7 @@ fn pack_gguf_matrix_general(
 fn pack_gguf_q4_rowpacked_streaming(
     w: &WeightSource,
     name: &str,
+    use_mse_q4: bool,
     verbose: bool,
     writer: &mut AegonWriter,
     stats: &mut PackStats,
@@ -2320,10 +2325,12 @@ fn pack_gguf_q4_rowpacked_streaming(
                             }
                             return;
                         }
-                        quantize_row_packed_q4_g32(
-                            &f32_row,
-                            &mut o_ch[r * row_out_bytes..(r + 1) * row_out_bytes],
-                        );
+                        let out_row = &mut o_ch[r * row_out_bytes..(r + 1) * row_out_bytes];
+                        if use_mse_q4 {
+                            quantize_row_packed_q4_g32_mse(&f32_row, out_row);
+                        } else {
+                            quantize_row_packed_q4_g32(&f32_row, out_row);
+                        }
                     }
                 });
             }
@@ -2743,9 +2750,9 @@ fn pack_from_weight_source(
             };
             let mut writer = AegonWriter::create(&tmp_path, ArchId::Gemma4Text, &cfg_bytes, &tok_bin)
                 .map_err(PackError::Io)?;
-            pack_gguf_q4_rowpacked_streaming(&w, "embed", verbose, &mut writer, &mut stats, tracker)?;
+            pack_gguf_q4_rowpacked_streaming(&w, "embed", use_mse_q4, verbose, &mut writer, &mut stats, tracker)?;
             if cfg.hidden_size_per_layer_input > 0 {
-                pack_gguf_q4_rowpacked_streaming(&w, "ple", verbose, &mut writer, &mut stats, tracker)?;
+                pack_gguf_q4_rowpacked_streaming(&w, "ple", use_mse_q4, verbose, &mut writer, &mut stats, tracker)?;
                 let b = pack_gguf_q4_soa(&w, "ple_model_proj", use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, "Packing ple_model_proj")?;
                 pack_gguf_f32(&w, "ple_proj_norm", &mut writer, &mut stats)?;
@@ -2888,6 +2895,7 @@ fn pack_from_weight_source(
             pack_gguf_q4_rowpacked_streaming(
                 &w,
                 "token_embd.weight",
+                use_mse_q4,
                 verbose,
                 &mut writer,
                 &mut stats,
@@ -3205,6 +3213,7 @@ fn pack_from_weight_source(
             pack_gguf_q4_rowpacked_streaming(
                 &w,
                 "token_embd.weight",
+                use_mse_q4,
                 verbose,
                 &mut writer,
                 &mut stats,
@@ -3223,6 +3232,7 @@ fn pack_from_weight_source(
                 pack_gguf_q4_rowpacked_streaming(
                     &w,
                     "per_layer_token_embd.weight",
+                    use_mse_q4,
                     verbose,
                     &mut writer,
                     &mut stats,
@@ -6013,6 +6023,7 @@ fn pack_from_hf_gqa_dense(
                 "model.embed_tokens.weight",
                 info,
                 "token_embd.weight",
+                use_mse_q4,
                 verbose,
                 &mut writer,
                 &mut stats,
@@ -6818,6 +6829,7 @@ fn pack_from_safetensors_dir(
         &map,
         "model.language_model.embed_tokens.weight",
         "embed",
+        use_mse_q4,
         verbose,
         &mut writer,
         &mut stats,
@@ -6833,6 +6845,7 @@ fn pack_from_safetensors_dir(
             &map,
             "model.language_model.embed_tokens_per_layer.weight",
             "ple",
+            use_mse_q4,
             verbose,
             &mut writer,
             &mut stats,
@@ -7659,7 +7672,7 @@ mod tests {
         let gguf = test_tmp_file("qwen35_mse_src.gguf");
         build_tiny_qwen35_gguf(&gguf);
         let src = WeightSource::open(&gguf).unwrap();
-        let names = ["blk.0.attn_qkv.weight", "blk.1.ffn_down.weight", "blk.3.attn_q.weight"];
+        let names = ["token_embd.weight", "blk.0.attn_qkv.weight", "blk.1.ffn_down.weight", "blk.3.attn_q.weight"];
         let mut errs = [0.0f64; 2];
         for (i, plain) in [true, false].into_iter().enumerate() {
             let out = test_tmp_file(&format!("qwen35_mse_{i}.aegon"));
