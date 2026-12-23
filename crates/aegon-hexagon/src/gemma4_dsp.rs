@@ -2899,6 +2899,37 @@ impl Gemma4VerifyProf {
     }
 }
 
+/// Where a prompt's prefill time goes (`AEGON_PROFILE=1`), summed over all chunks.
+#[derive(Default)]
+struct Gemma4PrefillProf {
+    chunks: usize,
+    embed: std::time::Duration,
+    ple: std::time::Duration,
+    rope: std::time::Duration,
+    slabs: std::time::Duration,
+    last: std::time::Duration,
+    dsp_ticks: u64,
+    sub_ticks: [u64; 7],
+}
+
+impl Gemma4PrefillProf {
+    fn emit(&self, tokens: usize) {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        let dsp = crate::ticks_to_ms(self.dsp_ticks);
+        let [qkv, attn, o, gu, geglu, down, ple] = self.sub_ticks.map(crate::ticks_to_ms);
+        eprintln!(
+            "[prefill n={tokens} chunks={}] embed={:.1} ple_proj={:.1} rope={:.1} slabs={:.1} (dsp={dsp:.1} rpc={:.1}) last_token={:.1} ms | dsp: qkv={qkv:.1} attn={attn:.1} o={o:.1} gate_up={gu:.1} geglu={geglu:.1} down={down:.1} ple={ple:.1}",
+            self.chunks,
+            ms(self.embed),
+            ms(self.ple),
+            ms(self.rope),
+            ms(self.slabs),
+            ms(self.slabs) - dsp,
+            ms(self.last),
+        );
+    }
+}
+
 impl Gemma4HexagonSession {
     pub fn new(model: Arc<Gemma4HexagonModel>, max_ctx: usize, cpu_threads: usize) -> Result<Self, String> {
         let cfg = &model.cfg;
@@ -3789,8 +3820,10 @@ impl Gemma4HexagonSession {
         let mp_scale = (hs as f32).powf(-0.5);
         let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
 
+        let mut prof = crate::dense_profile_enabled().then(Gemma4PrefillProf::default);
         let mut offset = 0usize;
         while offset < rows.len() {
+            let t_chunk = std::time::Instant::now();
             let b = (rows.len() - offset).min(prefill_b);
             let pos0 = self.pos;
             if pos0 + b > self.max_ctx {
@@ -3822,6 +3855,8 @@ impl Gemma4HexagonSession {
                     }
                 }
             }
+
+            let t_ple = std::time::Instant::now();
 
             // 2. Batched `ple_model_proj` across all `b` tokens (1 DSP Method 10 call when mapped!)
             if ple_dim > 0 {
@@ -3870,6 +3905,8 @@ impl Gemma4HexagonSession {
                 }
             }
 
+            let t_rope = std::time::Instant::now();
+
             // 3. Pack RoPE cos/sin for all `b` tokens: [cos_s(b*128), sin_s(b*128), cos_f(b*256), sin_f(b*256)]
             let off_cos_s = 0usize;
             let off_sin_s = b * 128;
@@ -3889,6 +3926,8 @@ impl Gemma4HexagonSession {
                     aux_b[off_sin_f + t * 256 + i] = ang.sin();
                 }
             }
+
+            let t_slabs = std::time::Instant::now();
 
             // 4. Execute all KV-producer slabs (0..first_shared) in batched Method 13!
             for slab in &model.slabs {
@@ -3937,8 +3976,23 @@ impl Gemma4HexagonSession {
                     RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
                 ];
                 model.rpc.invoke(model.dsp_handle, 13, 4, 3, &mut args)?;
+                if let Some(p) = prof.as_mut() {
+                    p.dsp_ticks += stats[1];
+                    for (sum, v) in p.sub_ticks.iter_mut().zip(&stats[4..]) {
+                        *sum += v;
+                    }
+                }
                 h_in_b[..b * hs].copy_from_slice(&h_out_b[..b * hs]);
             }
+
+            if let Some(p) = prof.as_mut() {
+                p.chunks += 1;
+                p.embed += t_ple - t_chunk;
+                p.ple += t_rope - t_ple;
+                p.rope += t_slabs - t_rope;
+                p.slabs += t_slabs.elapsed();
+            }
+            let t_final = std::time::Instant::now();
 
             // 5. On the final chunk, run KV-shared layers ONLY for the final token (b - 1), then lm_head!
             if is_final {
@@ -4050,8 +4104,14 @@ impl Gemma4HexagonSession {
                 self.logits_valid = false;
             }
 
+            if let Some(p) = prof.as_mut() {
+                p.last += t_final.elapsed();
+            }
             self.pos += b;
             offset += b;
+        }
+        if let Some(p) = prof {
+            p.emit(rows.len());
         }
         Ok(())
     }
