@@ -797,4 +797,122 @@ class ToolOutputParsersTest {
       }
     }
   }
+
+  @Test
+  fun orphanReasoningCloserNeverLeaksAcrossAllTemplateFamiliesAndChunkSplits() {
+    data class FamilyMarkers(
+      val family: ChatTemplateFamily,
+      val open: String,
+      val close: String,
+      val partial: String,
+      val toolCall: String,
+    )
+
+    val xmlCall =
+      "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+    val miniCpmCall =
+      "<function name=\"get_weather\"><param name=\"city\">Paris</param></function>"
+    val gemmaCall =
+      "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>"
+    val hermesCall =
+      "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>"
+
+    val specs = listOf(
+      FamilyMarkers(ChatTemplateFamily.QWEN35, "<think>", "</think>", "</thin", xmlCall),
+      FamilyMarkers(ChatTemplateFamily.QWEN4, "<think>", "</think>", "</thin", xmlCall),
+      FamilyMarkers(ChatTemplateFamily.LFM3, "<think>", "</think>", "</thin", xmlCall),
+      FamilyMarkers(ChatTemplateFamily.GRANITE4, "<think>", "</think>", "</thin", xmlCall),
+      FamilyMarkers(ChatTemplateFamily.MINICPM5, "<think>", "</think>", "</thin", miniCpmCall),
+      FamilyMarkers(ChatTemplateFamily.CHATML, "<think>", "</think>", "</thin", hermesCall),
+      FamilyMarkers(ChatTemplateFamily.AUTO, "<think>", "</think>", "</thin", hermesCall),
+      FamilyMarkers(ChatTemplateFamily.GEMMA4, "<|channel>thought\n", "<channel|>", "<channel|", gemmaCall),
+    )
+    assertEquals(ChatTemplateFamily.entries.toSet(), specs.map { it.family }.toSet())
+
+    val expectedCall = ParsedPart.Call(
+      "get_weather",
+      MiniJsonValue.Obj(mapOf("city" to MiniJsonValue.Str("Paris"))),
+    )
+
+    fun parseTwoChunks(
+      family: ChatTemplateFamily,
+      first: String,
+      second: String,
+      tools: List<ApiTool> = listOf(weatherTool),
+    ): List<ParsedPart> {
+      val p = ToolTemplates.of(family).parser(tools, ApiToolChoice.Auto)
+      return mergeAdjacent(p.feed(first) + p.feed(second) + p.finish())
+    }
+
+    for (spec in specs) {
+      val f = spec.family
+      val open = spec.open
+      val close = spec.close
+      val partial = spec.partial
+
+      // 1. Orphan closer at start, middle, end, and alone (both with and without tools).
+      for (tools in listOf(listOf(weatherTool), emptyList())) {
+        assertParsesIdenticallyAcrossSplits(f, "${close}Answer", listOf(ParsedPart.Content("Answer")), tools = tools)
+        assertParsesIdenticallyAcrossSplits(f, "Before ${close}after", listOf(ParsedPart.Content("Before after")), tools = tools)
+        assertParsesIdenticallyAcrossSplits(f, "Answer$close", listOf(ParsedPart.Content("Answer")), tools = tools)
+        assertParsesIdenticallyAcrossSplits(f, close, emptyList(), tools = tools)
+        assertParsesIdenticallyAcrossSplits(f, "${close}${close}Clean", listOf(ParsedPart.Content("Clean")), tools = tools)
+      }
+
+      // 2. Orphan closer split across 2 chunks at EVERY single character boundary inside `close`.
+      for (split in 1 until close.length) {
+        val left = close.substring(0, split)
+        val right = close.substring(split)
+        assertEquals(
+          "Split at $split ($f) start",
+          listOf(ParsedPart.Content("Answer")),
+          parseTwoChunks(f, left, "${right}Answer"),
+        )
+        assertEquals(
+          "Split at $split ($f) middle",
+          listOf(ParsedPart.Content("Hello world")),
+          parseTwoChunks(f, "Hello $left", "${right}world"),
+        )
+        assertEquals(
+          "Split at $split ($f) end",
+          listOf(ParsedPart.Content("Done")),
+          parseTwoChunks(f, "Done$left", right),
+        )
+      }
+
+      // 3. Orphan closer right before a tool call (with and without surrounding text/whitespace).
+      assertParsesIdenticallyAcrossSplits(
+        f,
+        "${close}${spec.toolCall}",
+        listOf(expectedCall),
+        tools = listOf(weatherTool),
+      )
+      assertParsesIdenticallyAcrossSplits(
+        f,
+        "Checking.\n${close}\n${spec.toolCall}",
+        listOf(ParsedPart.Content("Checking."), expectedCall),
+        tools = listOf(weatherTool),
+      )
+
+      // 4. Normal reasoning block remains completely unchanged (and trailing duplicate closer is dropped).
+      assertParsesIdenticallyAcrossSplits(
+        f,
+        "${open}step 1${close}Final",
+        listOf(ParsedPart.Reasoning("step 1"), ParsedPart.Content("Final")),
+      )
+      assertParsesIdenticallyAcrossSplits(
+        f,
+        "${open}step 1${close}${close}Final",
+        listOf(ParsedPart.Reasoning("step 1"), ParsedPart.Content("Final")),
+      )
+
+      // 5. Lone '<' or partial closer at EOF still comes out as plain text content.
+      assertParsesIdenticallyAcrossSplits(f, "<", listOf(ParsedPart.Content("<")))
+      assertParsesIdenticallyAcrossSplits(f, "hello<", listOf(ParsedPart.Content("hello<")))
+      assertParsesIdenticallyAcrossSplits(f, partial, listOf(ParsedPart.Content(partial)))
+      assertParsesIdenticallyAcrossSplits(f, "hello$partial", listOf(ParsedPart.Content("hello$partial")))
+      assertParsesIdenticallyAcrossSplits(f, "a${partial}x", listOf(ParsedPart.Content("a${partial}x")))
+      assertParsesIdenticallyAcrossSplits(f, "<$close", listOf(ParsedPart.Content("<")))
+    }
+  }
 }

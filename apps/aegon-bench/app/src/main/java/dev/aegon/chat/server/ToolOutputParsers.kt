@@ -64,6 +64,7 @@ internal class StreamingToolOutputParser(
   private val normalMarkers: List<String> = buildList {
     addAll(endTokens)
     add(reasoningOpen)
+    add(reasoningClose)
     addAll(callOpeners)
   }
 
@@ -155,6 +156,12 @@ internal class StreamingToolOutputParser(
         }
         return true
       }
+    }
+
+    // A stray closer (the model reasoned without opening a block) is never content.
+    if (cur.startsWith(reasoningClose)) {
+      buf.delete(0, reasoningClose.length)
+      return true
     }
 
     // 2. Check reasoning opener
