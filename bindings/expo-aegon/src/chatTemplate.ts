@@ -10,7 +10,15 @@ export type EdgeLlmMessage = {
   content: string;
 };
 
-export type ChatTemplateFamily = 'auto' | 'gemma4' | 'qwen35' | 'qwen4' | 'chatml';
+export type ChatTemplateFamily =
+  | 'auto'
+  | 'gemma4'
+  | 'qwen35'
+  | 'qwen4'
+  | 'lfm3'
+  | 'minicpm5'
+  | 'granite4'
+  | 'chatml';
 
 export interface FormatChatOptions {
   /** Explicit template family. Defaults to `'auto'` (inferred from `modelPath`). */
@@ -39,6 +47,20 @@ export function detectChatTemplate(
   }
   if (lower.includes('qwen3.5') || lower.includes('qwen3_5') || lower.includes('qwen')) {
     return 'qwen35';
+  }
+  if (lower.includes('lfm3') || lower.includes('lfm-3') || lower.includes('lfm_3')) {
+    return 'lfm3';
+  }
+  if (
+    lower.includes('minicpm5') ||
+    lower.includes('minicpm-5') ||
+    lower.includes('minicpm_5') ||
+    lower.includes('minicpm')
+  ) {
+    return 'minicpm5';
+  }
+  if (lower.includes('granite')) {
+    return 'granite4';
   }
   return 'chatml';
 }
@@ -77,8 +99,16 @@ export function formatChatMessages(
     out += `<|im_start|>${msg.role}\n${msg.content}<|im_end|>\n`;
   }
   out += '<|im_start|>assistant\n';
-  if ((family === 'qwen35' || family === 'qwen4') && !enableThinking) {
-    out += '<think>\n</think>\n';
+  if (family === 'qwen35' || family === 'qwen4') {
+    if (!enableThinking) {
+      out += '<think>\n</think>\n';
+    }
+  } else if (family === 'minicpm5') {
+    out += enableThinking ? '<think>\n' : '<think>\n\n</think>\n\n';
+  } else if (family === 'lfm3') {
+    out += enableThinking ? '<think>' : '<think></think>';
+  } else if (family === 'granite4') {
+    out += enableThinking ? '<think>\n' : '<think></think>';
   }
   return out;
 }

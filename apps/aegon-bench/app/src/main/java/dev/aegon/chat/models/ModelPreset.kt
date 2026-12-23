@@ -165,7 +165,7 @@ object Wave1Artifacts {
   )
   val MINICPM5_2B_Q4 = FileDigest(
     bytes = 1_419_352_320L,
-    sha256 = "79ac5ffee3036a2d9ec16f0f98fa892af35d0e5a85b717be6a71dbbb9caabb1f",
+    sha256 = "36fb101bea9e1f23b745bad35e9bb765928d84f6a0bd3a8acb0634eb7aa1cd1c",
   )
   val GRANITE_42_3B_Q4 = FileDigest(
     bytes = 2_061_488_128L,
@@ -183,7 +183,7 @@ object Wave1Artifacts {
   )
   val QWEN_35_2B_Q4 = FileDigest(
     bytes = 1_734_380_800L,
-    sha256 = "5f37f92c899ab59c807216784845875f320430aec74d256e7f113a4aead676ae",
+    sha256 = "1a9d491c99370848901b728df9f2d71c00ffec6a4cb3ffa90cd20a05bd35791d",
   )
   val QWEN_35_4B_Q3_M = FileDigest(
     bytes = 2_800_104_448L,
