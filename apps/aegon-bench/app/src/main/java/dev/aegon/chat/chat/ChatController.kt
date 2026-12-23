@@ -265,7 +265,7 @@ class ChatController internal constructor(
             }
 
             val effectiveFamily = if (settings.chatTemplate == ChatTemplateFamily.AUTO) {
-              ChatTemplate.detect(model.file.name)
+              ChatTemplate.detect(model.file)
             } else {
               settings.chatTemplate
             }

@@ -1,5 +1,7 @@
 package dev.aegon.chat.chat
 
+import dev.aegon.chat.models.AegonHeaderReader
+import java.io.File
 import java.util.Locale
 
 enum class ChatTemplateFamily {
@@ -45,6 +47,14 @@ object ChatTemplate {
       append(clean)
     }
   }
+
+  /**
+   * Infer the chat template family from a model [file]: reads the `.aegon` v1 binary header
+   * (`arch_id` and config JSON) first so renamed packs still get the right template, falling
+   * back to [detect] on [File.getName] for non-`.aegon` files or unrecognized generic headers.
+   */
+  fun detect(file: File): ChatTemplateFamily =
+    AegonHeaderReader.detectTemplateFamily(file) ?: detect(file.name)
 
   /**
    * Infer the chat template family from an `.aegon` model filename or path.

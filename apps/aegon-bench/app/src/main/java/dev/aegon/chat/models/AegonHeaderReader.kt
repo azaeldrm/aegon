@@ -1,5 +1,6 @@
 package dev.aegon.chat.models
 
+import dev.aegon.chat.chat.ChatTemplateFamily
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -33,6 +34,20 @@ object AegonHeaderReader {
   private const val SUPPORTED_VERSION = 1
   private const val MAX_CONFIG_JSON_BYTES = 4L * 1024L * 1024L
 
+  /** Matches `crates/aegon-core/src/format.rs` (`ArchId`). */
+  const val ARCH_GEMMA4_TEXT = 1
+  const val ARCH_QWEN_DENSE = 2
+  const val ARCH_QWEN_MOE = 3
+  const val ARCH_GQA_DENSE = 4
+
+  private const val MINICPM5_VOCAB_SIZE = 130_560
+  private const val GRANITE4_VOCAB_SIZE = 100_352
+
+  data class HeaderInfo(
+    val archId: Int,
+    val configJson: String,
+  )
+
   /**
    * Returns `true` if [file] is a valid `.aegon` v1 archive whose config JSON contains a
    * top-level `"vision"` key with a non-null value. Returns `false` for all other files.
@@ -42,8 +57,40 @@ object AegonHeaderReader {
     return hasTopLevelNonNullKey(configJson, "vision")
   }
 
+  /**
+   * Detects the chat template family from a `.aegon` v1 archive's binary header (`arch_id`) and
+   * config JSON, regardless of the filename. Returns `null` if [file] is not a valid `.aegon` v1
+   * file or if a generic `GqaDense` model cannot be identified from its config alone.
+   */
+  fun detectTemplateFamily(file: File): ChatTemplateFamily? {
+    val info = readHeader(file) ?: return null
+    return when (info.archId) {
+      ARCH_GEMMA4_TEXT -> ChatTemplateFamily.GEMMA4
+      ARCH_QWEN_DENSE -> ChatTemplateFamily.QWEN35
+      ARCH_QWEN_MOE -> {
+        if (readTopLevelInt(info.configJson, "vocab_size") == MINICPM5_VOCAB_SIZE) {
+          ChatTemplateFamily.MINICPM5
+        } else {
+          ChatTemplateFamily.QWEN4
+        }
+      }
+      ARCH_GQA_DENSE -> {
+        when {
+          hasTopLevelNonNullKey(info.configJson, "conv_mix") -> ChatTemplateFamily.LFM3
+          readTopLevelInt(info.configJson, "vocab_size") == MINICPM5_VOCAB_SIZE -> ChatTemplateFamily.MINICPM5
+          readTopLevelInt(info.configJson, "vocab_size") == GRANITE4_VOCAB_SIZE -> ChatTemplateFamily.GRANITE4
+          else -> null
+        }
+      }
+      else -> null
+    }
+  }
+
   /** Reads the UTF-8 config JSON blob from a `.aegon` v1 file, or returns `null` if invalid. */
-  fun readConfigJson(file: File): String? {
+  fun readConfigJson(file: File): String? = readHeader(file)?.configJson
+
+  /** Reads `arch_id` and the UTF-8 config JSON blob from a `.aegon` v1 file, or `null` if invalid. */
+  fun readHeader(file: File): HeaderInfo? {
     if (!file.isFile) return null
     val fileLen = file.length()
     if (fileLen < HEADER_SIZE) return null
@@ -60,6 +107,7 @@ object AegonHeaderReader {
         val version = bb.getInt(8)
         if (version != SUPPORTED_VERSION) return null
 
+        val archId = bb.getInt(12)
         val configOffset = bb.getLong(16)
         val configLen = bb.getLong(24)
         if (configOffset < HEADER_SIZE || configLen <= 0L || configLen > MAX_CONFIG_JSON_BYTES) {
@@ -70,7 +118,10 @@ object AegonHeaderReader {
         val configBytes = ByteArray(configLen.toInt())
         raf.seek(configOffset)
         raf.readFully(configBytes)
-        String(configBytes, StandardCharsets.UTF_8)
+        HeaderInfo(
+          archId = archId,
+          configJson = String(configBytes, StandardCharsets.UTF_8),
+        )
       }
     } catch (_: Throwable) {
       null
@@ -82,31 +133,39 @@ object AegonHeaderReader {
    * mapped to a non-null value. Ignores occurrences inside string literals or nested objects.
    */
   internal fun hasTopLevelNonNullKey(json: String, targetKey: String): Boolean {
+    val raw = readTopLevelRawValue(json, targetKey) ?: return false
+    return raw != "null"
+  }
+
+  /** Reads a top-level integer value for [targetKey] from a JSON object, or returns `null`. */
+  internal fun readTopLevelInt(json: String, targetKey: String): Int? =
+    readTopLevelRawValue(json, targetKey)?.toIntOrNull()
+
+  private fun readTopLevelRawValue(json: String, targetKey: String): String? {
     val scanner = JsonScanner(json)
     scanner.skipWhitespace()
-    if (!scanner.consume('{')) return false
+    if (!scanner.consume('{')) return null
     scanner.skipWhitespace()
-    if (scanner.peek() == '}') return false
+    if (scanner.peek() == '}') return null
 
     while (true) {
       scanner.skipWhitespace()
-      val key = scanner.readString() ?: return false
+      val key = scanner.readString() ?: return null
       scanner.skipWhitespace()
-      if (!scanner.consume(':')) return false
+      if (!scanner.consume(':')) return null
       scanner.skipWhitespace()
       if (key == targetKey) {
         val valueStart = scanner.pos
-        if (!scanner.skipValue()) return false
-        val rawValue = json.substring(valueStart, scanner.pos).trim()
-        return rawValue != "null"
+        if (!scanner.skipValue()) return null
+        return json.substring(valueStart, scanner.pos).trim()
       } else {
-        if (!scanner.skipValue()) return false
+        if (!scanner.skipValue()) return null
       }
       scanner.skipWhitespace()
       when {
         scanner.consume(',') -> continue
-        scanner.consume('}') -> return false
-        else -> return false
+        scanner.consume('}') -> return null
+        else -> return null
       }
     }
   }

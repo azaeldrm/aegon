@@ -161,7 +161,7 @@ internal class ServerSession(
       speculative = currentSettings.speculativeDecoding,
     )
     val templateFamily = if (currentSettings.chatTemplate == ChatTemplateFamily.AUTO) {
-      ChatTemplate.detect(model.file.name)
+      ChatTemplate.detect(model.file)
     } else {
       currentSettings.chatTemplate
     }

@@ -1,5 +1,6 @@
 package dev.aegon.chat.models
 
+import dev.aegon.chat.chat.ChatTemplate
 import dev.aegon.chat.chat.ChatTemplateFamily
 import java.io.File
 import java.io.IOException
@@ -107,7 +108,7 @@ class ModelStore(
         sizeBytes = file.length(),
         familyLabel = label.familyLabel,
         quantTag = label.quantTag,
-        templateFamily = label.templateFamily,
+        templateFamily = ChatTemplate.detect(file),
         presetId = preset?.id,
         hasVision = vision,
         vulkanOnly = vulkanOnly,
