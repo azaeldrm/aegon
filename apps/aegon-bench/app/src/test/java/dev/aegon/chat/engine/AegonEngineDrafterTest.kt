@@ -470,4 +470,61 @@ class AegonEngineDrafterTest {
       autoEngine.close()
     }
   }
+
+  @Test
+  fun lfm3DsparkAttachesOnVulkanAndSkipsCleanlyOnHexagonAndHybridWithoutBreakingInference() = runTest {
+    val modelsDir = tempFolder.newFolder("models_lfm3_engine")
+    val modelFile = File(modelsDir, "LFM3-1.7B-q4.aegon").apply { writeBytes(ByteArray(32) { 1 }) }
+    val drafterDir = File(DrafterStorage.draftersRoot(modelsDir), "LFM3-1.7B-q4").apply { mkdirs() }
+    File(drafterDir, DrafterStorage.CONFIG_FILE_NAME).writeText(
+      """{"architectures":["Lfm2DSparkDraftModel"],"hidden_size":2048,"block_size":9,"markov_rank":256}""",
+    )
+    File(drafterDir, DrafterStorage.DSPARK_WEIGHTS_FILE_NAME).writeBytes(ByteArray(64) { 2 })
+    DrafterStorage.writeCompleteMarker(drafterDir)
+
+    // 1) Vulkan: attaches DSpark drafter and generates cleanly.
+    val vkWarnings = mutableListOf<String>()
+    val vkBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.BACKEND_VULKAN)
+    val vkEngine = newEngine(vkBridge, vkWarnings)
+    try {
+      vkEngine.load(modelFile.absolutePath, Backend.VULKAN, speculative = true)
+      val events = vkEngine.generate("hello").toList()
+      assertTrue(events.any { it is GenerationEvent.Token && it.text == "hello" })
+      assertTrue(events.any { it is GenerationEvent.Done })
+      assertEquals(listOf(101L to drafterDir.absolutePath), vkBridge.attachCalls)
+      assertTrue(vkWarnings.isEmpty())
+    } finally {
+      vkEngine.close()
+    }
+
+    // 2) Hexagon: skips DSpark drafter (no nativeSetDraftModel call, no warning) and generates cleanly.
+    val hexWarnings = mutableListOf<String>()
+    val hexBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.BACKEND_HEXAGON)
+    val hexEngine = newEngine(hexBridge, hexWarnings)
+    try {
+      hexEngine.load(modelFile.absolutePath, Backend.HEXAGON, speculative = true)
+      val events = hexEngine.generate("hello").toList()
+      assertTrue(events.any { it is GenerationEvent.Token && it.text == "hello" })
+      assertTrue(events.any { it is GenerationEvent.Done })
+      assertTrue("DSpark must not attach on Hexagon", hexBridge.attachCalls.isEmpty())
+      assertTrue(hexWarnings.isEmpty())
+    } finally {
+      hexEngine.close()
+    }
+
+    // 3) Hybrid: skips DSpark drafter (no nativeSetDraftModel call, no warning) and generates cleanly.
+    val hybWarnings = mutableListOf<String>()
+    val hybBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.BACKEND_HYBRID)
+    val hybEngine = newEngine(hybBridge, hybWarnings)
+    try {
+      hybEngine.load(modelFile.absolutePath, Backend.HYBRID, speculative = true)
+      val events = hybEngine.generate("hello").toList()
+      assertTrue(events.any { it is GenerationEvent.Token && it.text == "hello" })
+      assertTrue(events.any { it is GenerationEvent.Done })
+      assertTrue("DSpark must not attach on Hybrid", hybBridge.attachCalls.isEmpty())
+      assertTrue(hybWarnings.isEmpty())
+    } finally {
+      hybEngine.close()
+    }
+  }
 }

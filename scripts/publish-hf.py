@@ -88,7 +88,7 @@ HF_API_HOST = "huggingface.co"
 
 @dataclasses.dataclass(frozen=True)
 class DrafterSpec:
-    kind: str  # "qwen_mtp" | "gemma_assistant"
+    kind: str  # "qwen_mtp" | "gemma_assistant" | "lfm3_dspark"
     config_relpath: str  # e.g. "drafter/config.json"
     weights_relpath: str  # e.g. "drafter/mtp.safetensors" or "drafter/model.safetensors"
     upstream_repo: str
@@ -114,7 +114,7 @@ class LicenseSpec:
 
 @dataclasses.dataclass(frozen=True)
 class BenchmarkQuoteSpec:
-    section_kind: str  # "scoreboard" (§0) | "o1" (§O1) | "o2" (§O2) | "r2" (§R2)
+    section_kind: str  # "scoreboard" (§0) | "o1" (§O1) | "o2" (§O2) | "r2" (§R2) | "t1" (§T1)
     section_ref: str  # e.g. "§0 (combining §§2, H3, I, L, M)" or "§O1"
     lookup_key: str  # heading or model prefix in BENCHMARKS.md
     gguf_origin_note: bool = False  # True for Qwen3.5/Gemma 4 phone numbers
@@ -153,6 +153,7 @@ class ModelEntry:
     extra_tags: tuple[str, ...] = ()
     drafter_omission_note: str | None = None
     in_app_catalog: bool = True  # listed in Aegon Bench's built-in download catalog
+    drafter_benchmark: BenchmarkQuoteSpec | None = None
 
 
 APACHE_2_0 = LicenseSpec(
@@ -195,11 +196,24 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         has_upstream_license_file=True,
         arch_blurb=(
             "24-layer hybrid short-convolution (`conv_L_cache=7`) + GQA (sliding and full "
-            "attention, 16 Q / 4 KV heads, hidden size 2048, vocab 128,000)."
+            "attention, 16 Q / 4 KV heads, hidden size 2048, vocab 128,000) with companion "
+            "DSpark speculative drafter."
         ),
         expected_arch_id=4,
         files={"q4": "LFM3-1.7B-q4.aegon"},
-        drafter=None,
+        drafter=DrafterSpec(
+            kind="lfm3_dspark",
+            config_relpath="drafter/config.json",
+            weights_relpath="drafter/model.safetensors",
+            upstream_repo="LiquidAI/LFM3-1.7B-DSpark",
+            description=(
+                "Official Liquid AI DSpark speculative drafter from "
+                "`LiquidAI/LFM3-1.7B-DSpark` (`drafter/config.json` + "
+                "`drafter/model.safetensors`). Used on Vulkan GPU (+344 MiB peak RSS on "
+                "S24 Ultra, drafting up to 7 tokens per round); skipped on Hexagon and "
+                "Hybrid where built-in n-gram drafting runs instead."
+            ),
+        ),
         vision=None,
         backends=("vulkan", "hexagon", "hybrid"),
         backend_notes=None,
@@ -209,7 +223,13 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             lookup_key="LFM3-1.7B",
             gguf_origin_note=False,
         ),
-        extra_tags=("lfm3",),
+        extra_tags=("lfm3", "dspark", "speculative"),
+        drafter_benchmark=BenchmarkQuoteSpec(
+            section_kind="t1",
+            section_ref="§T1",
+            lookup_key="LFM3-1.7B",
+            gguf_origin_note=False,
+        ),
     ),
     ModelEntry(
         id="minicpm5-2b",
@@ -1081,6 +1101,15 @@ def parse_benchmarks_for_model(bench_md_path: Path, spec: BenchmarkQuoteSpec) ->
             raise ValueError(f"Could not find §R2 table in {bench_md_path}")
         return header, rows
 
+    if spec.section_kind == "t1":
+        sec_idx = next((i for i, l in enumerate(lines) if l.startswith("**T1.")), None)
+        if sec_idx is None:
+            raise ValueError(f"Could not find '**T1.' table in {bench_md_path}")
+        header, rows = _extract_markdown_table(lines, sec_idx + 1)
+        if not header or not rows:
+            raise ValueError(f"Could not find §T1 table in {bench_md_path}")
+        return header, rows
+
     raise ValueError(f"Unsupported benchmark section_kind: {spec.section_kind!r}")
 
 
@@ -1271,6 +1300,8 @@ def render_model_card(
     license_origin: str | None,
     has_notice_file: bool,
     upstream_revision: str | None,
+    drafter_bench_header: list[str] | None = None,
+    drafter_bench_rows: list[list[str]] | None = None,
 ) -> str:
     """Render Hugging Face model card README.md for one repo."""
     pipeline_tag = "image-text-to-text" if entry.vision else "text-generation"
@@ -1453,6 +1484,27 @@ def render_model_card(
     lines.append("")
     lines.append(format_markdown_table(bench_header, bench_rows))
 
+    if entry.drafter_benchmark is not None and drafter_bench_header and drafter_bench_rows:
+        lines.append("")
+        lines.append(
+            f"### Companion DSpark Drafter on Vulkan (`BENCHMARKS.md` {entry.drafter_benchmark.section_ref})"
+        )
+        lines.append("")
+        lines.append(
+            "Greedy decode tok/s (`--temp 0`, 256 new tokens, `--max-ctx 2048`, medians of 3 pairs) "
+            "comparing plain Vulkan decode (`AEGON_SPECULATIVE=0`) against `LFM3-1.7B-DSpark` on "
+            "a hot/charging S24 Ultra (cool 1,000 MHz code pair: `43.4 -> 67.9 tok/s`). "
+            "Peak RSS rises from `1,187 MiB` plain to `1,531 MiB` with DSpark (`+344 MiB`, §T3); "
+            "outputs were byte-identical across all 37 plain/DSpark pairs (§T4)."
+        )
+        lines.append("")
+        lines.append(format_markdown_table(drafter_bench_header, drafter_bench_rows))
+        lines.append("")
+        lines.append(
+            "¹ GPU limit dipped to 366 MHz when the DSpark run started vs. 500–1,000 MHz "
+            "for its plain partner; kept in the medians (see `BENCHMARKS.md` §T1)."
+        )
+
     # Vision & Drafter Notes
     lines.append("")
     lines.append("## Vision & Speculative Decoding")
@@ -1466,10 +1518,17 @@ def render_model_card(
         lines.append("- **Vision:** Text-only model (no vision encoder).")
     if entry.drafter:
         lines.append(f"- **Drafter (`{entry.drafter.kind}`):** {entry.drafter.description}")
-        lines.append(
-            "  Aegon Bench downloads the `drafter/` files automatically alongside the model; "
-            "with `aegon-cli`, pass `--draft-model ./drafter`."
-        )
+        if entry.drafter.kind == "lfm3_dspark":
+            lines.append(
+                "  Aegon Bench downloads the `drafter/` files automatically alongside the model "
+                "and attaches DSpark on Vulkan GPU (skipping it on Hexagon and Hybrid to save "
+                "344 MiB RAM); with `aegon-cli`, pass `--backend vulkan --draft-model ./drafter`."
+            )
+        else:
+            lines.append(
+                "  Aegon Bench downloads the `drafter/` files automatically alongside the model; "
+                "with `aegon-cli`, pass `--draft-model ./drafter`."
+            )
     elif entry.drafter_omission_note:
         lines.append(f"- **Drafter:** {entry.drafter_omission_note}")
     else:
@@ -2005,8 +2064,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # Phase 1: Parse BENCHMARKS.md up front (fail loudly if any benchmark lookup fails)
     bench_tables: dict[str, tuple[list[str], list[list[str]]]] = {}
+    drafter_bench_tables: dict[str, tuple[list[str], list[list[str]]]] = {}
     for entry in selected:
         bench_tables[entry.id] = parse_benchmarks_for_model(args.bench_md, entry.benchmark)
+        if entry.drafter_benchmark is not None:
+            drafter_bench_tables[entry.id] = parse_benchmarks_for_model(
+                args.bench_md, entry.drafter_benchmark
+            )
 
     # Phase 2: Full validation (headers, drafters, SHA-256, GPU smoke) before uploading anything
     cache_path = args.sha_cache if args.sha_cache is not None else (out_root / ".sha256-cache.json")
@@ -2174,6 +2238,7 @@ def main(argv: list[str] | None = None) -> int:
             has_notice_file = True
 
         b_hdr, b_rows = bench_tables[prep.entry.id]
+        db_hdr, db_rows = drafter_bench_tables.get(prep.entry.id, (None, None))
         readme_text = render_model_card(
             entry=prep.entry,
             full_repo_id=prep.full_repo_id,
@@ -2184,6 +2249,8 @@ def main(argv: list[str] | None = None) -> int:
             license_origin=prep.license_origin,
             has_notice_file=has_notice_file,
             upstream_revision=prep.upstream_revision,
+            drafter_bench_header=db_hdr,
+            drafter_bench_rows=db_rows,
         )
         readme_path = prep.out_repo_dir / "README.md"
         readme_path.write_text(readme_text, encoding="utf-8")

@@ -102,7 +102,7 @@ object DeviceFit {
     return fitsInRam(
       modelBytes = size.bytes,
       totalRamBytes = totalRamBytes,
-      drafterBytes = preset.drafter?.expectedBytes ?: 0L,
+      drafterBytes = preset.drafter?.runtimeBytesForBackend(backend) ?: 0L,
       contextSize = contextSize,
       kvBytesPerToken = preset.kvBytesPerToken,
       backend = backend,

@@ -209,7 +209,26 @@ class ModelUrlValidatorTest {
       assertEquals(setOf(PackProfile.Q4), preset.artifacts.keys)
       assertEquals(PackProfile.Q4, preset.resolveProfile(PackProfile.Q3_M))
       assertFalse(preset.supportsVision)
-      assertNull(preset.drafter)
+      if (preset.id == ModelCatalog.LFM3_1_7B.id) {
+        val drafter = requireNotNull(preset.drafter)
+        assertEquals("lfm3-1.7b-dspark", drafter.id)
+        assertEquals(DrafterFormat.LFM3_DSPARK, drafter.format)
+        assertTrue(drafter.vulkanOnly)
+        assertEquals(DrafterStorage.DSPARK_WEIGHTS_FILE_NAME, drafter.weightsFileName)
+        assertEquals(830L, drafter.configExpectedBytes)
+        assertEquals(655_422_810L, drafter.weightsExpectedBytes)
+        assertEquals(Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES, drafter.estimatedRuntimeBytes)
+        assertEquals(
+          "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/config.json",
+          drafter.configUrl,
+        )
+        assertEquals(
+          "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/model.safetensors",
+          drafter.weightsUrl,
+        )
+      } else {
+        assertNull(preset.drafter)
+      }
       val q4 = requireNotNull(preset.artifacts[PackProfile.Q4])
       assertTrue("${preset.id} must have verified SHA-256", hexSha256Regex.matches(q4.sha256))
     }

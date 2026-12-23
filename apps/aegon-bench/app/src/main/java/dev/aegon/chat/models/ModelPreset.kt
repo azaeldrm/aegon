@@ -1,6 +1,7 @@
 package dev.aegon.chat.models
 
 import dev.aegon.chat.chat.ChatTemplateFamily
+import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.PackProfile
 import java.net.URI
 import java.net.URLDecoder
@@ -10,9 +11,13 @@ enum class ModelFormat(val extension: String, val displayName: String) {
   AEGON(".aegon", "AEGON"),
 }
 
-enum class DrafterFormat(val weightsFileName: String) {
+enum class DrafterFormat(
+  val weightsFileName: String,
+  val vulkanOnly: Boolean = false,
+) {
   GEMMA_ASSISTANT(DrafterStorage.GEMMA_WEIGHTS_FILE_NAME),
   QWEN_MTP(DrafterStorage.QWEN_WEIGHTS_FILE_NAME),
+  LFM3_DSPARK(DrafterStorage.DSPARK_WEIGHTS_FILE_NAME, vulkanOnly = true),
 }
 
 data class DrafterSpec(
@@ -27,9 +32,18 @@ data class DrafterSpec(
   val weightsExpectedSha256: String,
   val indexExpectedBytes: Long? = null,
   val indexExpectedSha256: String? = null,
+  val runtimeBytes: Long? = null,
 ) {
   val weightsFileName: String get() = format.weightsFileName
+  val vulkanOnly: Boolean get() = format.vulkanOnly
   val expectedBytes: Long get() = configExpectedBytes + weightsExpectedBytes
+  val estimatedRuntimeBytes: Long get() = runtimeBytes ?: expectedBytes
+
+  fun runtimeBytesForBackend(backend: Backend?): Long = when {
+    !vulkanOnly -> estimatedRuntimeBytes
+    backend == null || backend == Backend.VULKAN || backend == Backend.AUTO -> estimatedRuntimeBytes
+    else -> 0L
+  }
 
   /**
    * True when [weightsUrl] points directly to the assembled weights file (`model.safetensors` or
@@ -136,8 +150,8 @@ data class ModelPreset(
  * Single table of Wave 1 prebuilt `.aegon` artifact sizes and SHA-256 digests published under
  * `https://huggingface.co/AegonInfer/<repo>/resolve/main/<file>`.
  *
- * All 12 `.aegon` archives and 8 companion drafter files hold verified exact byte counts and
- * SHA-256 digests from `/srv/data/models/aegon/packs/hf-wave1/files.json`.
+ * All 12 `.aegon` archives and 10 companion drafter files hold verified exact byte counts and
+ * SHA-256 digests from `/srv/data/models/aegon/packs/hf-wave1/`.
  */
 object Wave1Artifacts {
   const val ORG_BASE_URL = "https://huggingface.co/AegonInfer"
@@ -197,6 +211,17 @@ object Wave1Artifacts {
   )
 
   // --- Direct-file companion drafters (exact bytes & SHA-256 verified via sha256sum) ---
+  val LFM3_1_7B_DRAFTER_CONFIG = FileDigest(
+    bytes = 830L,
+    sha256 = "b269559309577e43e5ee58ea03f7e53429cf56774615453a258b9331afc29320",
+  )
+  val LFM3_1_7B_DRAFTER_WEIGHTS = FileDigest(
+    bytes = 655_422_810L,
+    sha256 = "151e206e98a02544d33aa26771c7819042bb0800e18d97943de9fabcdf170f39",
+  )
+  /** Measured S24 Ultra Vulkan peak RSS delta for LFM3-1.7B-DSpark (1,187 -> 1,531 MiB; BENCHMARKS.md §T3). */
+  const val LFM3_1_7B_DRAFTER_RUNTIME_BYTES = 344L * 1024L * 1024L
+
   val QWEN_35_2B_DRAFTER_CONFIG = FileDigest(
     bytes = 2_908L,
     sha256 = "ed1c1723241f23f7f4e23430759cbd7dcfb4103cbdfe052bfe7626b57c2615b4",
@@ -247,6 +272,7 @@ object Wave1Artifacts {
     format: DrafterFormat,
     config: FileDigest,
     weights: FileDigest,
+    runtimeBytes: Long? = null,
   ): DrafterSpec = DrafterSpec(
     id = id,
     format = format,
@@ -257,13 +283,16 @@ object Wave1Artifacts {
     weightsUrl = fileUrl(repo, "drafter/${format.weightsFileName}"),
     weightsExpectedBytes = weights.bytes,
     weightsExpectedSha256 = weights.sha256,
+    runtimeBytes = runtimeBytes,
   )
 }
 
 /**
  * Curated Wave 1 dense models published as prebuilt `.aegon` archives under `AegonInfer` on
  * Hugging Face. Qwen3.5 and Gemma 4 archives embed vision and ship direct-file speculative
- * drafters (`drafter/config.json` + `drafter/mtp.safetensors` or `model.safetensors`).
+ * drafters (`drafter/config.json` + `drafter/mtp.safetensors` or `model.safetensors`);
+ * LFM3-1.7B ships its Vulkan-only DSpark companion drafter (`drafter/config.json` +
+ * `drafter/model.safetensors`).
  */
 object ModelCatalog {
   private fun presetOf(
@@ -313,6 +342,14 @@ object ModelCatalog {
         fileName = "LFM3-1.7B-q4.aegon",
         digest = Wave1Artifacts.LFM3_1_7B_Q4,
       ),
+    ),
+    drafter = Wave1Artifacts.directDrafter(
+      id = "lfm3-1.7b-dspark",
+      repo = "LFM3-1.7B-aegon",
+      format = DrafterFormat.LFM3_DSPARK,
+      config = Wave1Artifacts.LFM3_1_7B_DRAFTER_CONFIG,
+      weights = Wave1Artifacts.LFM3_1_7B_DRAFTER_WEIGHTS,
+      runtimeBytes = Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES,
     ),
   )
 

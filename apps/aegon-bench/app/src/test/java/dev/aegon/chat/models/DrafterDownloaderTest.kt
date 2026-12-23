@@ -692,4 +692,58 @@ class DrafterDownloaderTest {
       requestedPaths,
     )
   }
+
+  @Test
+  fun lfm3DsparkDirectFileFetchDownloadsConfigAndModelSafetensorsAndDetectsDsparkDir() {
+    val configBytes = """{"architectures":["Lfm2DSparkDraftModel"],"hidden_size":2048,"block_size":9,"markov_rank":256}"""
+      .toByteArray(StandardCharsets.UTF_8)
+    val weightsBytes = ByteArray(180_000) { ((it * 23 + 7) and 0xFF).toByte() }
+    val requestedPaths = CopyOnWriteArrayList<String>()
+
+    val baseUrl = startServer { req, out ->
+      requestedPaths.add(req.path)
+      val data = when (req.path) {
+        "/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/config.json" -> configBytes
+        "/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/model.safetensors" -> weightsBytes
+        else -> error("Unexpected path: ${req.path}")
+      }
+      serveFile(req, out, data)
+    }
+
+    val spec = DrafterSpec(
+      id = "lfm3-1.7b-dspark",
+      format = DrafterFormat.LFM3_DSPARK,
+      repoBaseUrl = "$baseUrl/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter",
+      configUrl = "$baseUrl/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/config.json",
+      configExpectedBytes = configBytes.size.toLong(),
+      configExpectedSha256 = sha256Hex(configBytes),
+      weightsUrl = "$baseUrl/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/model.safetensors",
+      weightsExpectedBytes = weightsBytes.size.toLong(),
+      weightsExpectedSha256 = sha256Hex(weightsBytes),
+    )
+    assertTrue(spec.isDirectWeightsFile)
+    assertTrue(spec.vulkanOnly)
+    assertEquals(DrafterStorage.DSPARK_WEIGHTS_FILE_NAME, spec.weightsFileName)
+
+    val result = newDownloader().download(spec, DownloadControl()) {}
+    assertTrue("Expected Success, got $result", result is DrafterDownloadResult.Success)
+    val stageDir = (result as DrafterDownloadResult.Success).stageDir
+    assertTrue(DrafterStorage.isCompleteStagingDir(stageDir, spec))
+    assertTrue(DrafterStorage.isDsparkDir(stageDir))
+    assertArrayEquals(configBytes, File(stageDir, DrafterStorage.CONFIG_FILE_NAME).readBytes())
+    assertArrayEquals(weightsBytes, File(stageDir, DrafterStorage.DSPARK_WEIGHTS_FILE_NAME).readBytes())
+    assertEquals(
+      listOf(
+        "/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/config.json",
+        "/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/model.safetensors",
+      ),
+      requestedPaths,
+    )
+
+    // Catalog LFM3-1.7B DSpark URLs pass AegonInfer-only DrafterUrlValidator.
+    val catalogDrafter = requireNotNull(ModelCatalog.LFM3_1_7B.drafter)
+    assertNull(DrafterUrlValidator.validate(catalogDrafter.repoBaseUrl))
+    assertNull(DrafterUrlValidator.validate(catalogDrafter.configUrl))
+    assertNull(DrafterUrlValidator.validate(catalogDrafter.weightsUrl))
+  }
 }

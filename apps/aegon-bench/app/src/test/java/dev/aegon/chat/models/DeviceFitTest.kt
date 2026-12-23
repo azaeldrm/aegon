@@ -61,9 +61,18 @@ class DeviceFitTest {
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_3B, PackProfile.Q4, ram8))
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_3B, PackProfile.Q4, ram6))
 
-    // LFM3-1.7B and MiniCPM5-2B fit even 6 GB phones.
+    // LFM3-1.7B (with 344 MiB runtime DSpark delta on Vulkan, 0 on Hexagon/Hybrid) and MiniCPM5-2B fit 6 GB phones.
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.VULKAN))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.HEXAGON))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.HYBRID))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.MINICPM5_2B, PackProfile.Q4, ram6))
+
+    val lfm3Drafter = requireNotNull(ModelCatalog.LFM3_1_7B.drafter)
+    assertEquals(Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES, lfm3Drafter.runtimeBytesForBackend(Backend.VULKAN))
+    assertEquals(Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES, lfm3Drafter.runtimeBytesForBackend(null))
+    assertEquals(0L, lfm3Drafter.runtimeBytesForBackend(Backend.HEXAGON))
+    assertEquals(0L, lfm3Drafter.runtimeBytesForBackend(Backend.HYBRID))
 
     // Gemma 4 E4B does not fit 8 GB.
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GEMMA_4_E4B, PackProfile.Q3_M, ram8))

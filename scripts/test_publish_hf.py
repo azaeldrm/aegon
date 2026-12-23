@@ -234,6 +234,90 @@ class PublishHfValidationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unknown dtype 9"):
                 publish_hf.validate_aegon_file(p, expected_arch_id=3, profile="q4", expect_vision=False)
 
+    def test_lfm3_dspark_registry_manifest_and_section_t_card(self) -> None:
+        entry = publish_hf.select_models(["lfm3-1.7b"], include_wave2=False)[0]
+        self.assertIsNotNone(entry.drafter)
+        assert entry.drafter is not None
+        self.assertEqual(entry.drafter.kind, "lfm3_dspark")
+        self.assertEqual(entry.drafter.config_relpath, "drafter/config.json")
+        self.assertEqual(entry.drafter.weights_relpath, "drafter/model.safetensors")
+        self.assertEqual(entry.drafter.upstream_repo, "LiquidAI/LFM3-1.7B-DSpark")
+        self.assertIsNotNone(entry.drafter_benchmark)
+        assert entry.drafter_benchmark is not None
+        self.assertEqual(entry.drafter_benchmark.section_kind, "t1")
+
+        bench_md = SCRIPT_PATH.parent.parent / "BENCHMARKS.md"
+        o1_hdr, o1_rows = publish_hf.parse_benchmarks_for_model(bench_md, entry.benchmark)
+        t1_hdr, t1_rows = publish_hf.parse_benchmarks_for_model(bench_md, entry.drafter_benchmark)
+        self.assertGreaterEqual(len(o1_rows), 3)
+        self.assertGreaterEqual(len(t1_rows), 10)
+        self.assertIn("DSpark", t1_hdr)
+
+        vfiles = [
+            publish_hf.ValidatedFile(
+                relpath="LFM3-1.7B-q4.aegon",
+                local_path=Path("LFM3-1.7B-q4.aegon"),
+                size=979_953_792,
+                sha256="494325178fe38bf4fd8cca35749993b7624d3439a85f84d31f69b0051f8c731a",
+                git_blob_sha1="0" * 40,
+                kind="model",
+                profile="q4",
+            ),
+            publish_hf.ValidatedFile(
+                relpath="drafter/config.json",
+                local_path=Path("drafter/config.json"),
+                size=830,
+                sha256="b269559309577e43e5ee58ea03f7e53429cf56774615453a258b9331afc29320",
+                git_blob_sha1="1" * 40,
+                kind="drafter_config",
+            ),
+            publish_hf.ValidatedFile(
+                relpath="drafter/model.safetensors",
+                local_path=Path("drafter/model.safetensors"),
+                size=655_422_810,
+                sha256="151e206e98a02544d33aa26771c7819042bb0800e18d97943de9fabcdf170f39",
+                git_blob_sha1="2" * 40,
+                kind="drafter_weights",
+            ),
+        ]
+        manifest = publish_hf.build_manifest(
+            entry=entry,
+            full_repo_id="AegonInfer/LFM3-1.7B-aegon",
+            validated_files=vfiles,
+            upstream_revision=entry.upstream_revision,
+        )
+        self.assertEqual(
+            manifest["drafter"],
+            {
+                "kind": "lfm3_dspark",
+                "dir": "drafter",
+                "upstream_repo": "LiquidAI/LFM3-1.7B-DSpark",
+                "config": "drafter/config.json",
+                "weights": "drafter/model.safetensors",
+            },
+        )
+        self.assertEqual(len(manifest["files"]), 3)
+
+        card = publish_hf.render_model_card(
+            entry=entry,
+            full_repo_id="AegonInfer/LFM3-1.7B-aegon",
+            validated_files=vfiles,
+            bench_header=o1_hdr,
+            bench_rows=o1_rows,
+            has_license_file=True,
+            license_origin="upstream",
+            has_notice_file=False,
+            upstream_revision=entry.upstream_revision,
+            drafter_bench_header=t1_hdr,
+            drafter_bench_rows=t1_rows,
+        )
+        self.assertIn("LiquidAI/LFM3-1.7B-DSpark", card)
+        self.assertIn("lfm3_dspark", card)
+        self.assertIn("BENCHMARKS.md` §T1", card)
+        self.assertIn("3.38×", card)
+        self.assertIn("+344 MiB", card)
+        self.assertIn("skipping it on Hexagon and Hybrid", card)
+
 
 if __name__ == "__main__":
     unittest.main()

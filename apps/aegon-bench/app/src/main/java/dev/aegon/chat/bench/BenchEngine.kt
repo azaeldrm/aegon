@@ -57,7 +57,7 @@ class NativeBenchEngine(context: Context) : BenchEngine {
     if (!modelFile.isFile) throw FileNotFoundException("Model file not found")
     val backend = processor.backend
     val dspDir = if (DspAssets.isRequiredFor(backend)) DspAssets.extract(appContext) else null
-    val hasDraftModel = DraftModelAttachment.resolveCompleteDir(modelFile) != null
+    val hasDraftModel = DraftModelAttachment.resolveCompleteDir(modelFile, backend) != null
     val vkCachePath = AegonEngine.vkCachePath(appContext)
 
     var engine = 0L
@@ -88,7 +88,7 @@ class NativeBenchEngine(context: Context) : BenchEngine {
             speculativeMode = AegonEngine.speculativeMode(speculative),
           )
         },
-        attach = { DraftModelAttachment.attachIfAvailable(it, modelFile, speculative = true) },
+        attach = { DraftModelAttachment.attachIfAvailable(it, modelFile, speculative = true, backend = backend) },
         destroy = AegonNative::nativeDestroySession,
       )
       session = opened.handle

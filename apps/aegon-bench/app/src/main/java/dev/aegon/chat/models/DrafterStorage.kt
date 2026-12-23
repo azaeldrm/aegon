@@ -69,6 +69,7 @@ object DrafterStorage {
   const val COMPLETE_MARKER = ".complete"
   const val CONFIG_FILE_NAME = "config.json"
   const val GEMMA_WEIGHTS_FILE_NAME = "model.safetensors"
+  const val DSPARK_WEIGHTS_FILE_NAME = "model.safetensors"
   const val QWEN_WEIGHTS_FILE_NAME = "mtp.safetensors"
 
   fun draftersRoot(modelsDir: File): File = File(modelsDir, DRAFTERS_DIR_NAME)
@@ -122,6 +123,29 @@ object DrafterStorage {
     if (!weights.isFile || weights.length() != spec.weightsExpectedBytes) return false
     return true
   }
+
+  /**
+   * Returns `true` if [dir]/config.json describes a DSpark speculative draft model (matching
+   * `DSparkConfig::is_dspark_json` in `crates/aegon-core/src/dspark.rs`).
+   */
+  fun isDsparkDir(dir: File): Boolean {
+    val configFile = File(dir, CONFIG_FILE_NAME)
+    if (!configFile.isFile || configFile.length() <= 0L || configFile.length() > MAX_CONFIG_JSON_BYTES) {
+      return false
+    }
+    val root = runCatching { MiniJson.parse(configFile.readText()) }.getOrNull() as? MiniJsonValue.Obj
+      ?: return false
+    val archs = root.entries["architectures"] as? MiniJsonValue.Arr
+    if (archs != null && archs.items.any { (it as? MiniJsonValue.Str)?.value?.contains("DSpark") == true }) {
+      return true
+    }
+    if ((root.entries["projector_type"] as? MiniJsonValue.Str)?.value == "dspark") {
+      return true
+    }
+    return root.entries.containsKey("markov_rank") && root.entries.containsKey("block_size")
+  }
+
+  private const val MAX_CONFIG_JSON_BYTES = 1024L * 1024L
 
   /**
    * Resolves the complete drafter directory for [modelFile] (only for `.aegon` models), or `null`

@@ -679,6 +679,7 @@ class AegonEngine internal constructor(
             sessionPtr = session,
             modelFile = modelFile,
             speculative = currentState.speculative,
+            backend = currentState.activeBackend ?: currentState.requestedBackend,
             attacher = { ptr, dir -> native.setDraftModel(ptr, dir) },
             lastErrorProvider = { native.getLastError() },
             warnLog = warnLog,

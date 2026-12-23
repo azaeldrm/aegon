@@ -46,12 +46,14 @@ fun interface DrafterDownloadRunner {
 /**
  * Downloads a companion draft model into `<modelsDir>/.drafters/.staging-<id>/`.
  *
- * - For Gemma Assistant (`config.json` + `model.safetensors`), delegates directly to [ModelDownloader]
- *   mechanics (`.part` + atomic rename, resume, pause, cancel, SHA-256).
- * - For Qwen MTP (`config.json` + `mtp.safetensors`), fetches `model.safetensors.index.json`,
- *   Range-reads only the shard headers for shards holding `mtp.*` tensors, validates header bounds
- *   and tensor lengths, streams only the `mtp.*` byte ranges directly to disk with exact byte-level
- *   resume, verifies SHA-256, and atomically finalizes `mtp.safetensors`.
+ * - For direct-file drafters — Gemma Assistant (`config.json` + `model.safetensors`), LFM3 DSpark
+ *   (`config.json` + `model.safetensors`), and pre-extracted Qwen MTP (`config.json` +
+ *   `mtp.safetensors`) — delegates directly to [ModelDownloader] mechanics (`.part` + atomic
+ *   rename, resume, pause, cancel, SHA-256).
+ * - For sharded Qwen MTP (`model.safetensors.index.json`), Range-reads only the shard headers for
+ *   shards holding `mtp.*` tensors, validates header bounds and tensor lengths, streams only the
+ *   `mtp.*` byte ranges directly to disk with exact byte-level resume, verifies SHA-256, and
+ *   atomically finalizes `mtp.safetensors`.
  */
 class DrafterDownloader(
   private val modelsDir: File,
