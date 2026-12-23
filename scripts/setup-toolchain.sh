@@ -31,9 +31,13 @@ if [ ! -x "${LLVM_DIR}/bin/clang" ]; then
   git -C "${WORK_DIR}/src" fetch -q --depth 1 https://github.com/llvm/llvm-project.git "${LLVM_COMMIT}"
   git -C "${WORK_DIR}/src" checkout -q --detach FETCH_HEAD
 
+  # clang and lld write their source location into every library they produce. Name the public
+  # repository, so that no build-machine path ends up in the DSP library (verify-aar.sh rejects those).
   echo "Building LLVM for Hexagon with ${JOBS} jobs..."
   cmake -G Ninja -S "${WORK_DIR}/src/llvm" -B "${WORK_DIR}/build" \
     -DCMAKE_BUILD_TYPE=Release \
+    -DLLVM_FORCE_VC_REPOSITORY=https://github.com/llvm/llvm-project \
+    -DLLVM_FORCE_VC_REVISION="${LLVM_COMMIT}" \
     -DCMAKE_INSTALL_PREFIX="${LLVM_DIR}.partial" \
     -DLLVM_TARGETS_TO_BUILD=Hexagon \
     -DLLVM_ENABLE_PROJECTS="clang;lld" \
