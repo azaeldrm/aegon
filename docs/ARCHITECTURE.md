@@ -63,7 +63,7 @@ The SDK and bench scripts copy native libraries into `src/main/jniLibs/` and `sr
 ## The rest
 
 - `include/aegon.h`: the public C header. `bindings/expo-aegon` keeps an identical tracked copy.
-- `scripts/`: checks (`check.py`, `repo_policy.py`, `test-all.py`), builds, package verification and Hugging Face publishing.
+- `scripts/`: checks (`check.py`, `repo_policy.py`, `test-all.py`), builds, package verification, Q4 calibration (`calibrate-q4.py`) and Hugging Face publishing.
 - `site/`: static website; see `site/README.md`.
 - `.local/` (gitignored): worktrees, models, caches and mission notes.
 

@@ -235,7 +235,8 @@ impl PackProfile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackOptions {
     pub profile: PackProfile,
-    /// Force MSE-optimal clipping on Q4_G32 tensors (also enabled automatically for non-`Q4` profiles).
+    /// MSE-optimal clipping on Q4_G32 trunk tensors (default). `false` with the `Q4` profile keeps plain max-abs
+    /// rounding, which is faster but measurably less accurate; other profiles always clip.
     pub mse_q4: bool,
     /// Pack MoE routed experts using MSE-clipped `Q2_G64` (2.25 bpw, `-10%` slot size) instead of
     /// `Q2_G32` (2.50 bpw). Enabled automatically for `Q3M`/`Q3S` profiles and via `--moe-g64`.
@@ -280,7 +281,7 @@ impl PackOptions {
     pub fn new(profile: PackProfile) -> Self {
         Self {
             profile,
-            mse_q4: !matches!(profile, PackProfile::Q4 | PackProfile::Bf16),
+            mse_q4: profile != PackProfile::Bf16,
             moe_q2_g64: matches!(profile, PackProfile::Q3M | PackProfile::Q3S),
             had_log2: DEFAULT_HADAMARD_BLOCK.trailing_zeros(),
             align_experts_4k: true,
@@ -7650,6 +7651,38 @@ mod tests {
             let _ = std::fs::remove_file(&out);
         }
         let _ = std::fs::remove_file(&gguf);
+    }
+
+    /// Plain max-abs Q4 made Qwen3.5-2B and MiniCPM5-2B stop calling tools, so `q4` must clip by default.
+    #[test]
+    fn pack_q4_profile_clips_by_default() {
+        let gguf = test_tmp_file("qwen35_mse_src.gguf");
+        build_tiny_qwen35_gguf(&gguf);
+        let src = WeightSource::open(&gguf).unwrap();
+        let names = ["blk.0.attn_qkv.weight", "blk.1.ffn_down.weight", "blk.3.attn_q.weight"];
+        let mut errs = [0.0f64; 2];
+        for (i, plain) in [true, false].into_iter().enumerate() {
+            let out = test_tmp_file(&format!("qwen35_mse_{i}.aegon"));
+            let mut opts = PackOptions::new(PackProfile::Q4);
+            if plain {
+                opts.mse_q4 = false;
+            }
+            pack_file(&gguf, &out, &opts, &mut |_| true).unwrap();
+            let ws = WeightSource::open(&out).unwrap();
+            for n in names {
+                let (rows, cols) = src.matrix_shape(n).unwrap();
+                let (mut a, mut b) = (vec![0.0f32; cols], vec![0.0f32; cols]);
+                for r in 0..rows {
+                    src.read_matrix_row_f32(n, r, &mut a).unwrap();
+                    ws.read_matrix_row_f32(n, r, &mut b).unwrap();
+                    errs[i] += a.iter().zip(&b).map(|(x, y)| ((x - y) as f64).powi(2)).sum::<f64>();
+                }
+            }
+            drop(ws);
+            let _ = std::fs::remove_file(&out);
+        }
+        let _ = std::fs::remove_file(&gguf);
+        assert!(errs[1] < 0.95 * errs[0], "default q4 error {} vs plain {}", errs[1], errs[0]);
     }
 
     #[test]

@@ -152,3 +152,14 @@ aegon-pack --profile q4|q3_m|q3_s [--mmproj vision.gguf] <hf_model_dir | model.g
 ```
 
 `--mmproj` adds a vision encoder for image input. Packing works the same on a PC, on the phone (`aegon-pack`), or inside an app (`AegonPacker.packFile` / `Aegon.packFile`).
+
+### Calibrated Q4 for small models
+
+Rounding to 4 bits can change what a small model decides. Qwen3.5-2B and MiniCPM5-2B stopped calling tools with plain rounding. `--profile q4` now picks the clipping that loses least, and `scripts/calibrate-q4.py` goes further: it runs the official weights on sample text and re-rounds the layer matrices of an existing pack to keep the outputs closest. Size, format and speed stay the same. It needs a CUDA GPU with room for the model in 32-bit floats, and takes 2-5 minutes for a 2B model.
+
+```bash
+./target/release/aegon_pack --profile q4 Qwen3.5-2B/ base.aegon
+scripts/calibrate-q4.py Qwen3.5-2B/ base.aegon Qwen3.5-2B-q4.aegon --text calibration_texts/
+```
+
+`calibration_texts/` is any folder of varied `.txt` files (about 60 KB is enough). Don't put benchmark questions in it.

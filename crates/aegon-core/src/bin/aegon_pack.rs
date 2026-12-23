@@ -196,7 +196,7 @@ fn parse_cli() -> Result<CliCmd, String> {
         } else if a == "--moe-g64" {
             explicit_moe_g64 = true;
         } else if a == "--mse" {
-            explicit_mse = true;
+            explicit_mse = true; // already the default; kept for existing scripts
         } else if a == "--legacy-expert-layout" {
             align_experts_4k = false;
         } else if a == "--align-experts-4k" {
@@ -246,7 +246,7 @@ fn parse_cli() -> Result<CliCmd, String> {
     }
     let opts = PackOptions {
         profile,
-        mse_q4: explicit_mse || !matches!(profile, PackProfile::Q4 | PackProfile::Bf16),
+        mse_q4: explicit_mse || profile != PackProfile::Bf16,
         moe_q2_g64: explicit_moe_g64 || matches!(profile, PackProfile::Q3M | PackProfile::Q3S),
         had_log2: if profile == PackProfile::Q2M {
             had_log2
