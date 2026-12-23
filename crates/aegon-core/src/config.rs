@@ -547,7 +547,7 @@ pub struct MoeFfnConfig {
 }
 
 /// Experts per token MiniCPM5-15B-A2.5B runs with by default. The model was trained with 16;
-/// 12 reads and computes less per token at a small quality cost (`BENCHMARKS.md` section S).
+/// 12 reads and computes less per token at a small quality cost (`BENCHMARKS.md` section U).
 pub const MINICPM5_15B_DEFAULT_TOP_K: usize = 12;
 
 thread_local! {
