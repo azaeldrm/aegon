@@ -1,6 +1,3 @@
-//! Zero-SDK, zero-dependency Vulkan 1.1 Compute runtime via `dlopen("libvulkan.so")` / `libvulkan.so.1`.
-//! Works identically across Qualcomm Adreno 750, MediaTek Mali-G710, and Linux desktop GPUs.
-
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -41,8 +38,6 @@ thread_local! {
     static VK_CACHE_PATH_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-/// Runs `f` with a thread-local Vulkan pipeline cache path override so any [`VkContext::new`]
-/// called synchronously inside `f` uses `path` without touching process environment variables.
 pub fn with_vk_cache_path<R>(path: Option<&Path>, f: impl FnOnce() -> R) -> R {
     struct RestoreGuard(Option<PathBuf>);
     impl Drop for RestoreGuard {
@@ -62,8 +57,6 @@ pub fn with_vk_cache_path<R>(path: Option<&Path>, f: impl FnOnce() -> R) -> R {
 
 static VK_ALLOC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Monotonic count of Vulkan buffer allocations made in this process (used by tests to verify
-/// that a rejected pre-flight memory check performed zero GPU allocations).
 #[inline]
 pub fn vk_alloc_count() -> u64 {
     VK_ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed)
@@ -87,11 +80,6 @@ fn keep_vk_driver_loaded(
     });
 }
 
-/// Returns `true` when the selected Vulkan physical device's `DEVICE_LOCAL` allocations draw
-/// from pinned system RAM (Android KGSL, `VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU`, or UMA /
-/// Lavapipe), and `false` for discrete GPUs with dedicated VRAM (e.g. desktop NVIDIA/AMD dGPU).
-///
-/// Honors [`aegon_core::mem_guard::ScopedVkUmaOverride`] in tests.
 pub fn vk_device_shares_system_ram() -> bool {
     if let Some(override_uma) = aegon_core::mem_guard::vk_shares_system_ram_override() {
         return override_uma;
@@ -220,12 +208,9 @@ fn probe_vk_device_shares_system_ram_desktop() -> Result<bool, String> {
                 | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
     });
     unsafe { destroy_instance(instance, ptr::null()) };
-    // Integrated GPU (1) always shares system RAM; Discrete GPU (2) has dedicated VRAM;
-    // Virtual (3) / CPU / Lavapipe (4) share system RAM when unified memory is reported.
     Ok(best_type == 1 || (best_type != 2 && has_unified_mem))
 }
 
-/// Metadata-only aligned byte size of a quantized weight matrix in Vulkan SoA layout.
 pub(crate) fn packed_matrix_bytes_u64(
     weights: &aegon_core::weights::WeightSource,
     name: &str,
@@ -242,7 +227,6 @@ pub(crate) fn packed_matrix_bytes_u64(
     Ok(aegon_core::format::align_up(sz as u64, aegon_core::format::DATA_ALIGN))
 }
 
-/// Metadata-only aligned byte size of an `f32` vector pushed into a Vulkan slab.
 #[inline]
 pub(crate) fn packed_f32_bytes_u64(elems: usize) -> u64 {
     aegon_core::format::align_up((elems as u64).saturating_mul(4), aegon_core::format::DATA_ALIGN)

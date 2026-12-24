@@ -53,7 +53,6 @@ fn engine_create_accepts_hybrid_backend_and_explicit_options() {
         aegon_engine_destroy(engine);
     }
 
-    // Invalid speculative_mode rejected cleanly.
     for bad_spec in [3u32, 99, u32::MAX] {
         let bad_opts = AegonEngineOpts {
             backend: AegonBackend::Cpu,

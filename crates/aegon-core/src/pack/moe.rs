@@ -1,10 +1,5 @@
-//! Routed experts: mixed-precision planning, quantizing and writing the expert records.
-
 use super::*;
 
-/// Validate that `src_path` is an existing `.aegon` archive of the exact same `GqaDense-MoE`
-/// model whose routed-expert records (`blk.L.exps_*` and `blk.L.exps_map`) match shapes,
-/// formats, alignment, and rotation rules so they can be copied byte-for-byte.
 pub(super) fn validate_copy_experts_source(
     src_path: &Path,
     cfg: &Qwen35Config,
@@ -201,8 +196,6 @@ pub(super) fn validate_copy_experts_source(
     Ok(af)
 }
 
-/// Copy one MoE layer's routed-expert records (`blk.L.exps_*`) and optional `blk.L.exps_map`
-/// byte-for-byte from a validated source `AegonFile` into `writer`.
 pub(super) fn copy_moe_layer_aegon_records(
     src_af: &AegonFile,
     layer: usize,
@@ -276,10 +269,6 @@ pub(super) fn copy_moe_layer_aegon_records(
     Ok(layer_bytes)
 }
 
-// ---------------------------------------------------------------------------
-// WeightSource (GGUF + HF Safetensors) shared packing helpers
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy)]
 pub(super) enum PackMatSrc<'a> {
     Gguf {
@@ -337,8 +326,6 @@ impl<'a> PackMatSrc<'a> {
     }
 }
 
-/// Optional test-only env hook `AEGON_PACK_TEST_MIXED_Q3_FRAC` (in `(0.0, 1.0)`) to emit a
-/// data-free mixed `Q2_G64`/`Q3_G32` per-expert layout pack for format/runtime verification.
 pub(super) fn parse_test_mixed_q3_frac_env() -> Result<Option<f64>, PackError> {
     let Ok(raw) = std::env::var("AEGON_PACK_TEST_MIXED_Q3_FRAC") else {
         return Ok(None);
@@ -360,7 +347,6 @@ pub(super) fn parse_test_mixed_q3_frac_env() -> Result<Option<f64>, PackError> {
     Ok(Some(v))
 }
 
-/// Deterministic interleaved `{Q2_G64, Q3_G32}` assignment with `~q3_frac` of experts in `Q3_G32`.
 pub(super) fn make_data_free_mixed_layer_dtypes(num_experts: usize, q3_frac: f64) -> Vec<ExpertDType> {
     if num_experts == 0 {
         return Vec::new();
@@ -383,8 +369,6 @@ pub(super) fn make_data_free_mixed_layer_dtypes(num_experts: usize, q3_frac: f64
         .collect()
 }
 
-/// Shared Stage 3 Pass 1: sensitivity scan + SuMoE `S_max` + shrunk MCKP mixed-precision planner
-/// for any MoE architecture (`Qwen4Moe`, `GqaDense-MoE`, etc.).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_moe_mixed_alloc<FL, FR>(
     first_moe_layer: usize,
@@ -526,8 +510,6 @@ fn rtn_quantize_matrix_with_mse(
     }
 }
 
-/// Shared per-expert record packer for one MoE layer (`blk.L.exps_*` + optional `blk.L.exps_map`),
-/// supporting both homogeneous and mixed `{Q2_G64, Q3_G32}` formats, with or without GPTQ calibration.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pack_moe_layer_aegon_records<FL>(
     layer: usize,
@@ -760,7 +742,6 @@ where
                 }
             }
 
-            // Write blk.L.exps_map ONLY when the layer is mixed (omitted when homogeneous).
             if !q2g64_eids.is_empty() && !q3g32_eids.is_empty() {
                 let mut map_bytes = vec![0u8; num_experts * 2];
                 for (local_idx, &eid) in q2g64_eids.iter().enumerate() {
@@ -1062,7 +1043,6 @@ where
     }
 }
 
-/// Emit calibration JSON report / stderr summary shared by Qwen4MoE and GqaDense-MoE packers.
 pub(super) fn emit_calib_report(
     calib_done_report: Option<CalibReport>,
     calib_applied_info: Option<(usize, f64)>,

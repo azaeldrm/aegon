@@ -1,8 +1,5 @@
-//! Image prompts.
-
 use super::*;
 
-/// `aegon_image_t`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AegonImage {
@@ -13,7 +10,6 @@ pub struct AegonImage {
     pub max_tokens: u32,
 }
 
-/// `aegon_vision_stats_t`
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AegonVisionStats {
@@ -93,7 +89,6 @@ unsafe fn prefill_multimodal_inner(
         set_last_error("this model file has no vision encoder");
         return AegonStatus::ErrInvalidArg;
     };
-    // Validate image markers first so `image_count` is bounded by `prompt` before allocating.
     let text = match vision.tokenize_around_images(
         s.inner.tokenizer(),
         &prompt,
@@ -131,7 +126,6 @@ unsafe fn prefill_multimodal_inner(
             set_last_error(format!("image {i} has no pixels or an invalid size"));
             return AegonStatus::ErrInvalidArg;
         };
-        // The last row may end before the full stride.
         let len = len.saturating_sub(stride.saturating_sub(row));
         let rgb = unsafe { std::slice::from_raw_parts(img.rgb, len) };
         match RgbImage::new(rgb, img.width as usize, img.height as usize, stride) {

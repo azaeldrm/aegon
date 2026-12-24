@@ -1,5 +1,3 @@
-//! `HybridBackendSession` for each engine session.
-
 use super::*;
 
 impl HybridBackendSession for Gemma4VulkanSession {

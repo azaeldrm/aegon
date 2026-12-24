@@ -26,7 +26,6 @@ impl Lcg {
 }
 
 fn synthetic_qwen4_moe_cfg(num_layers: usize, with_ple: bool) -> Qwen4MoeConfig {
-    // 3:1 DeltaNet : FullAttn pattern (every 4th layer is full attention)
     let recurrent_layers: Vec<bool> = (0..num_layers).map(|l| (l + 1) % 4 != 0).collect();
     Qwen4MoeConfig {
         vocab_size: 1024,
@@ -170,16 +169,15 @@ fn build_patterned_state(
 
 #[test]
 fn qwen4_moe_hexagon_layout_and_roundtrip_with_ple_and_ring_rotation() {
-    let cfg = synthetic_qwen4_moe_cfg(8, true); // 6 DeltaNet + 2 FullAttn + PLE
+    let cfg = synthetic_qwen4_moe_cfg(8, true);
     let pos = 137usize;
     let vk_cap = 512usize;
     let hex_cap = 256usize;
-    let prev_tokens = [248_044u32, 0x0123_4567u32]; // verifies full 32-bit u32 preservation
+    let prev_tokens = [248_044u32, 0x0123_4567u32];
 
     let src = build_patterned_state(&cfg, vk_cap, pos, prev_tokens);
     let layout = Qwen4MoeHexStateLayout::from_config(&cfg, hex_cap);
 
-    // Alignment invariants matching build_state_and_snap_layout
     assert_eq!(layout.total_bytes % 4096, 0);
     assert!(layout.has_ple);
     assert_eq!(layout.expected_handoff_slots(), 9);
@@ -205,7 +203,6 @@ fn qwen4_moe_hexagon_layout_and_roundtrip_with_ple_and_ring_rotation() {
     ));
     import_qwen4_moe_state_into_bytes(&layout, &mut hex_buf, &mut ple, hex_cap, &src).unwrap();
 
-    // Verify native Hexagon FP32 slot-major KV layout: [kv_cap][n_kv][head_dim]
     let n_kv = cfg.num_key_value_heads;
     let hd = cfg.head_dim;
     let kv_dim = n_kv * hd;
@@ -239,8 +236,6 @@ fn qwen4_moe_hexagon_layout_and_roundtrip_with_ple_and_ring_rotation() {
         }
     }
 
-    // Verify PLE state & ring-buffer rotation invariance on export:
-    // Rotate ple.conv_hist by shift=5 and set ring_pos=5; export must linearize back identically!
     let ple_mut = ple.as_mut().unwrap();
     assert_eq!(ple_mut.prev_tokens, prev_tokens);
     assert_eq!(ple_mut.ring_pos, 0);
@@ -331,37 +326,30 @@ fn qwen4_moe_hexagon_import_errors_leave_buffer_and_ple_unchanged() {
         assert_eq!(ple.as_ref().unwrap(), &orig_ple, "ple_state mutated on error");
     };
 
-    // 1. Arch mismatch
     let mut bad = good.clone();
     bad.arch = "qwen35".into();
     check_err(&bad, 128, &mut buf, &mut ple);
 
-    // 2. pos exceeds model kv_capacity
     let mut bad = good.clone();
     bad.pos = 129;
     check_err(&bad, 256, &mut buf, &mut ple);
 
-    // 3. pos exceeds session_max_ctx
     check_err(&good, 10, &mut buf, &mut ple);
 
-    // 4. Missing PLE slot
     let mut bad = good.clone();
     bad.layers.pop();
     check_err(&bad, 128, &mut buf, &mut ple);
 
-    // 5. Wrong layer kind (DeltaNet slot given Kv)
     let mut bad = good.clone();
     bad.layers[0] = bad.layers[3].clone();
     check_err(&bad, 128, &mut buf, &mut ple);
 
-    // 6. Sliding flag set on FullAttn
     let mut bad = good.clone();
     if let LayerState::Kv(kv) = &mut bad.layers[3] {
         kv.sliding = true;
     }
     check_err(&bad, 128, &mut buf, &mut ple);
 
-    // 7. Invalid PLE prev_tokens encoding (NaN / out of u16 range / fractional)
     for bad_val in [f32::NAN, -1.0, 65536.0, 1.5] {
         let mut bad = good.clone();
         if let LayerState::Recurrent(r) = bad.layers.last_mut().unwrap() {
@@ -370,7 +358,6 @@ fn qwen4_moe_hexagon_import_errors_leave_buffer_and_ple_unchanged() {
         check_err(&bad, 128, &mut buf, &mut ple);
     }
 
-    // 8. Wrong logits len
     let mut bad = good.clone();
     bad.logits.pop();
     check_err(&bad, 128, &mut buf, &mut ple);
@@ -416,7 +403,7 @@ fn qwen4_moe_35b_scale_hexagon_roundtrip_and_timing() {
     ple_conv[ple_conv_len - 1] = -2.25;
     layers.push(LayerState::Recurrent(RecurrentLayerState {
         conv: ple_conv,
-        s: vec![3.0, 51436.0, 0.0, 1234.0], // [248044, 1234]
+        s: vec![3.0, 51436.0, 0.0, 1234.0],
     }));
 
     let state = HandoffState {
@@ -435,13 +422,11 @@ fn qwen4_moe_35b_scale_hexagon_roundtrip_and_timing() {
         layout.ple_hc_hs,
     ));
 
-    // Warm up + measure import
     import_qwen4_moe_state_into_bytes(&layout, &mut hex_buf, &mut ple, kv_cap, &state).unwrap();
     let t0 = Instant::now();
     import_qwen4_moe_state_into_bytes(&layout, &mut hex_buf, &mut ple, kv_cap, &state).unwrap();
     let import_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-    // Warm up + measure export
     let mut out = HandoffState::default();
     export_qwen4_moe_state_from_bytes(&layout, &hex_buf, ple.as_ref(), pos, &state.logits, &mut out)
         .unwrap();
@@ -516,7 +501,6 @@ fn qwen4_moe_q8_layout_handoff_roundtrip_and_error_paths() {
     assert_eq!(q8_layout.total_bytes % 4096, 0);
     assert!(q8_layout.total_bytes < f32_layout.total_bytes);
 
-    // Alignment and no overlap
     let mut prev_end = 0usize;
     for off in &q8_layout.layers {
         match *off {
@@ -539,7 +523,6 @@ fn qwen4_moe_q8_layout_handoff_roundtrip_and_error_paths() {
     }
     assert!(prev_end <= q8_layout.total_bytes);
 
-    // 1. Q8 import (with different cap src_cap=96 -> dst_cap=64) -> Q8 export bit-exact
     let mut rng = Lcg(0xfeed_face);
     let mut q8_layers = Vec::new();
     for off in &q8_layout.layers {
@@ -562,7 +545,6 @@ fn qwen4_moe_q8_layout_handoff_roundtrip_and_error_paths() {
             }
         }
     }
-    // Trailing PLE slot
     let ple_conv_len = q8_layout.ple_state_len * q8_layout.ple_hc_hs;
     q8_layers.push(LayerState::Recurrent(RecurrentLayerState {
         conv: (0..ple_conv_len).map(|_| rng.f32()).collect(),
@@ -610,7 +592,6 @@ fn qwen4_moe_q8_layout_handoff_roundtrip_and_error_paths() {
         }
     }
 
-    // 2. FP16 LayerState::Kv import into Q8 mode -> matches core quantizer & dequant export
     let st_fp16 = build_patterned_state(&cfg, src_cap, pos, [42, 99]);
     let mut q8_from_fp16 = vec![0u8; q8_layout.total_bytes];
     let mut ple2 = None;
@@ -642,7 +623,6 @@ fn qwen4_moe_q8_layout_handoff_roundtrip_and_error_paths() {
         }
     }
 
-    // 3. Error paths leave state_bytes and ple_state completely untouched
     let sentinel = vec![0x6Du8; f32_layout.total_bytes];
     let mut untouched = sentinel.clone();
     let orig_ple = ple.clone();
@@ -675,8 +655,6 @@ fn qwen4_moe_max_hexagon_ctx_and_all_models_table() {
         assert!(ctx_q8 <= HEXAGON_MAX_CTX_Q8);
         assert!(ctx_q8 >= 32_768, "Qwen4-35B Q8 should unlock >= 32K context, got {ctx_q8}");
         assert!(ctx_q8 > ctx_fp * 2, "Qwen4-35B Q8 ({ctx_q8}) should be >2x FP32 ({ctx_fp})");
-        // Verify exact boundary: fits at ctx_q8 (slots * stride >= MOE_MIN_EXPERT_CACHE_BYTES),
-        // does NOT fit at ctx_q8 + 256 (free VA for cache drops below MOE_MIN_EXPERT_CACHE_BYTES).
         let (slots_ok, _, stride) = estimate_qwen4_moe_expert_slots(&ws, ctx_q8, KvFormat::Q8G32).unwrap();
         let (slots_over, _, _) = estimate_qwen4_moe_expert_slots(&ws, ctx_q8 + 256, KvFormat::Q8G32).unwrap();
         assert!(
@@ -701,7 +679,6 @@ fn qwen4_moe_max_hexagon_ctx_and_all_models_table() {
             aegon_hexagon::qwen4_moe_dsp::dsp_lm_head_max_ctx(&ws, KvFormat::Q8G32).unwrap(),
             ctx_q8
         );
-        // Model::load refuses max_ctx > max_fit with error naming both requested and largest that fits!
         let over_ctx = ctx_q8 + 256;
         let err = aegon_hexagon::qwen4_moe_dsp::Qwen4MoeHexagonModel::load(ws.clone(), "/nonexistent", over_ctx)
             .err()
@@ -710,7 +687,6 @@ fn qwen4_moe_max_hexagon_ctx_and_all_models_table() {
         assert!(err.contains(&ctx_q8.to_string()), "error must name largest fit {ctx_q8}: {err}");
     }
 
-    // Print metadata-only table for every model file in /srv/code/aegon/.local/models (zero weight reads)
     let models_dir = Path::new("/srv/code/aegon/.local/models");
     if !models_dir.exists() {
         return;

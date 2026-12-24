@@ -48,7 +48,6 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
     };
     eprintln!("Testing Vulkan on: {} (UMA={})", vk.device_name, vk.is_uma);
 
-    // 1. Test Q4_G32 GEMV & batched GEMM (batch=4) against exact float dot product
     let rows = 128usize;
     let cols = 512usize;
     let sc_off = q4_g32_scales_offset(rows, cols);
@@ -90,7 +89,6 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
     let x_buf = vk.upload_device_buffer(x_bytes).unwrap();
     let y_buf = vk.alloc_buffer(batch * rows * 4, true).unwrap();
 
-    // Q4 GEMV (token 0)
     vk.begin_batch().unwrap();
     vk.dispatch(
         &vk.p_q4_gemv,
@@ -123,7 +121,6 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
     }
     assert!(max_err < 1e-3, "vk_q4_gemv max_err={max_err}");
 
-    // Q4 GEMM (batch = 4 tokens)
     vk.begin_batch().unwrap();
     vk.dispatch(
         &vk.p_q4_gemm,
@@ -160,7 +157,6 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
     }
     assert!(max_gemm_err < 1e-3, "vk_q4_gemm max_err={max_gemm_err}");
 
-    // 2. Test lossless native Q2_K GEMV against exact dequantize_gguf_row(Q2K)
     let q2_rows = 32usize;
     let q2_cols = 512usize;
     let q2_stride = GgmlType::Q2K.row_bytes(q2_cols).unwrap();
@@ -168,7 +164,6 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
     for (i, b) in q2_raw.iter_mut().enumerate() {
         *b = ((i * 73 + 19) & 0xff) as u8;
     }
-    // Set valid finite f16 d / dmin in each 84B block
     let d_bits = aegon_core::quant::f32_to_f16(0.05).to_le_bytes();
     let dm_bits = aegon_core::quant::f32_to_f16(0.02).to_le_bytes();
     for blk in q2_raw.chunks_exact_mut(84) {
@@ -213,7 +208,6 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
     }
     assert!(max_q2_err < 1e-3, "vk_q2k_gemv max_err={max_q2_err}");
 
-    // 3. Test Q2_G32 (2.5 bpw SoA) GEMV against exact dequantized float dot product
     let q2g_rows = 64usize;
     let q2g_cols = 512usize;
     let q2g_sc_off = aegon_core::quant::q2_g32_scales_offset(q2g_rows, q2g_cols);
@@ -268,7 +262,6 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
             max_q2g_err = err;
         }
     }
-    // Also test fused Q2_G32 gate+up+SiLU (`p_q2g32_gemv_glu`)
     vk.begin_batch().unwrap();
     vk.dispatch(
         &vk.p_q2g32_gemv_glu,
@@ -328,7 +321,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
         vk.device_name, vk.is_uma, vk.has_dp4a
     );
 
-    // 1. Test hardware INT8 DP4A (vk_quant_act + vk_q4_gemm_dp4a) against FP32 reference
     if let Some(p_dp4a) = &vk.p_q4_gemm_dp4a {
         let rows = 128usize;
         let cols = 512usize;
@@ -447,7 +439,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
         eprintln!("Vulkan DP4A Q4xQ8 GEMM PASS: vs_q8_exact={max_abs_q8:.2e}, vs_f32={max_abs_f32:.4}");
         assert!(max_abs_q8 < 5e-3, "DP4A vs exact Q8xQ4 max_err={max_abs_q8}");
 
-        // Also verify 32x32 shared-memory tiled DP4A GEMM against the exact same Q8xQ4 reference
         if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
             let y_tiled_buf = vk.alloc_buffer(batch * rows * 4, true).unwrap();
             vk.begin_batch().unwrap();
@@ -482,7 +473,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
             vk.free_buffer(y_tiled_buf);
         }
 
-        // Also verify 64x32 FP16 f16vec4 tiled GEMM against exact FP32 Q4 dequant reference!
         if let Some(p_f16) = &vk.p_q4_gemm_f16 {
             let y_f16_buf = vk.alloc_buffer(batch * rows * 4, true).unwrap();
             vk.begin_batch().unwrap();
@@ -521,7 +511,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
             vk.free_buffer(y_f16_buf);
         }
 
-        // Also verify fused gate+up+GeGLU/SiLU decode shader (`p_q4_gemv_glu`) against FP32 reference!
         {
             let y_glu_buf = vk.alloc_buffer(rows * 4, true).unwrap();
             for mode in [0u32, 1u32] {
@@ -568,7 +557,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
         vk.free_buffer(y_buf);
     }
 
-    // 2. Test Q8_G32 KV cache (vk_qknorm_rope_q8 + vk_attn_q8) vs FP32 (vk_qknorm_rope + vk_attn)
     let n_heads = 8u32;
     let n_kv = 2u32;
     let hd = 256u32;
@@ -680,7 +668,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
     vk.free_buffer(kv_f32);
     vk.free_buffer(kv_q8);
 
-    // 3. Fused MoE top_k reduction + shared-expert scale (`vk_hc_ops` mode = 4)
     let hs = 2048usize;
     let top_k = 8usize;
     let sh_scale = 0.73f32;
@@ -728,7 +715,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
     vk.free_buffer(hc_buf);
     assert!(max_moe_err < 1e-5, "vk_hc_ops mode=4 max_err={max_moe_err}");
 
-    // 4. Test fused Post-RMSNorm + Residual Add + Layer Scalar + Next Pre-RMSNorm (`p_rmsnorm_fuse`)
     {
         let batch = 3usize;
         let n = 1536usize;
@@ -825,7 +811,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
         vk.free_buffer(w2_buf);
     }
 
-    // 5. Test zero-idle coalesced `p_q4_gemv_flat` & `p_q4_gemv_glu_flat` across all non-64 group shapes!
     for &(rows, cols) in &[(64usize, 256usize), (64, 1536), (64, 2560), (32, 9216)] {
         let n_groups = cols / 32;
         let sz = q4_g32_total_bytes(rows, cols);
@@ -869,7 +854,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
             ptr::copy_nonoverlapping(ple_host.as_ptr() as *const u8, y_buf.mapped.add(rows * 4), rows * 4);
         }
 
-        // Plain GEMV via dispatch_q4_gemv (hits p_q4_gemv_flat!)
         vk.begin_batch().unwrap();
         vk.dispatch_q4_gemv(
             &w_buf, &x_buf, &y_buf,
@@ -893,7 +877,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
         }
         assert!(max_err < 1e-3, "p_q4_gemv_flat ({rows}x{cols}) max_err={max_err} first_bad={bad_info:?} y0..4={:?}", &y_got[..4]);
 
-        // Fused gelu_tanh(y) * ple via add_to_y = rows
         vk.begin_batch().unwrap();
         vk.dispatch_q4_gemv(
             &w_buf, &x_buf, &y_buf,
@@ -914,7 +897,6 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
         }
         assert!(max_ple_err < 1e-3, "p_q4_gemv_flat+ple ({rows}x{cols}) max_err={max_ple_err}");
 
-        // Fused gate+up+GLU via dispatch_q4_gemv_glu (hits p_q4_gemv_glu_flat for cols>=1536!)
         if cols >= 1536 {
             for mode in [0u32, 1u32] {
                 vk.begin_batch().unwrap();
@@ -985,7 +967,6 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
         let sc_off = aegon_core::quant::q3_g32_scales_offset(rows, cols);
         let mat_bytes_len = aegon_core::quant::q3_g32_total_bytes(rows, cols);
 
-        // Generate two distinct deterministic matrices (gate & up) packed into ONE slab
         let mut wg_f32 = vec![0.0f32; rows * cols];
         let mut wu_f32 = vec![0.0f32; rows * cols];
         for r in 0..rows {
@@ -1002,7 +983,6 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
         assert_eq!(wg_q3.len(), mat_bytes_len);
         assert_eq!(wu_q3.len(), mat_bytes_len);
 
-        // Pack both into one 128B-aligned slab to verify both zero & non-zero offsets!
         let u_byte_off = aegon_core::format::align_up(
             mat_bytes_len as u64,
             aegon_core::format::DATA_ALIGN,
@@ -1018,7 +998,6 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
         let u_hi1_w = ((u_byte_off + hi1_off) / 4) as u32;
         let u_sc_w = ((u_byte_off + sc_off) / 4) as u32;
 
-        // Exact dequantized matrices for FP32 GEMV/GLU reference
         let mut wg_deq = vec![0.0f32; rows * cols];
         let mut wu_deq = vec![0.0f32; rows * cols];
         for r in 0..rows {
@@ -1061,7 +1040,6 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
         let q_buf = vk.alloc_buffer(max_batch * n_groups * 32, true).unwrap();
         let m_buf = vk.alloc_buffer(max_batch * n_groups * 8, true).unwrap();
 
-        // 1. Plain GEMV (alpha = 0.75, add_to_y = 0) on both W_g and W_u
         let alpha = 0.75f32;
         vk.begin_batch().unwrap();
         vk.cmd_q3g32_gemv(
@@ -1115,7 +1093,6 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
             "vk_q3g32_gemv ({rows}x{cols}) max_abs_diff={shape_gemv_err}"
         );
 
-        // Also verify vk_q3g32_gemv matches aegon_cpu::kernels::q3_g32_gemv_pool on exact Q8-quantized x
         {
             let mut xq = vec![0i8; cols];
             let mut xsc = vec![0.0f32; n_groups];
@@ -1161,7 +1138,6 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
             );
         }
 
-        // 2. GEMV with add_to_y > 0 (Gemma 4 PLE gelu_tanh epilogue)
         unsafe {
             ptr::copy_nonoverlapping(
                 ple_host.as_ptr() as *const u8,
@@ -1202,7 +1178,6 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
             "vk_q3g32_gemv+ple ({rows}x{cols}) max_abs_diff={shape_ple_err}"
         );
 
-        // 3. Fused Q3_G32 GEMV+GLU (mode = 0 SiLU & mode = 1 GeLU_tanh)
         for mode in [0u32, 1u32] {
             vk.begin_batch().unwrap();
             vk.cmd_q3g32_gemv_glu(
@@ -1249,7 +1224,6 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
             );
         }
 
-        // 4. Batched Q3_G32 INT8 DP4A Tiled GEMM paired with vk_quant_act.comp
         let mut xq = vec![0i8; cols];
         let mut xsc = vec![0.0f32; n_groups];
         let mut xsum = vec![0i32; n_groups];
@@ -1507,7 +1481,6 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
             let stride = if batch == 33 { y_stride_pad } else { rows };
             let tot_grp = (batch * n_groups) as u32;
 
-            // 1. Plain Q2_G32 DP4A GEMM vs per-token vk_q2g32_gemv (both FP32 x and Q8-matched x)
             vk.begin_batch().unwrap();
             vk.dispatch(
                 &vk.p_quant_act,
@@ -1611,7 +1584,6 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                 "vk_q2g32_gemm_dp4a vs fp32 gemv ({rows}x{cols}, batch={batch}) max_abs_diff={diff}"
             );
 
-            // 2. Fused gate+up+SiLU Q2_G32 DP4A GEMM vs per-token vk_q2g32_gemv_glu
             vk.begin_batch().unwrap();
             vk.cmd_q2g32_gemm_dp4a_glu(
                 &w_buf,
@@ -1676,7 +1648,6 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                 "vk_q2g32_gemm_dp4a_glu vs gemv_glu ({rows}x{cols}, batch={batch}) max_abs_diff={glu_diff}"
             );
 
-            // 3. Exact FP32 multi-token vk_q2g32_gemm & vk_q2g32_gemm_glu vs per-token GEMV
             vk.begin_batch().unwrap();
             vk.dispatch(
                 &vk.p_q2g32_gemm,
@@ -1700,7 +1671,6 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
             let y_f32_got = unsafe {
                 std::slice::from_raw_parts(y_gemm_buf.mapped as *const f32, batch * stride)
             };
-            // Re-run reference gemv into y_ref_buf (y_ref_buf currently holds glu ref)
             vk.begin_batch().unwrap();
             for t in 0..batch {
                 vk.dispatch(
@@ -1737,7 +1707,6 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                 "vk_q2g32_gemm (FP32) vs gemv ({rows}x{cols}, batch={batch}) max_abs_diff={f32_diff}"
             );
 
-            // Also test indirect token gather via idx_off (shuffled token order)
             let idx_buf = vk.alloc_buffer((batch * 4).max(256), true).unwrap();
             let mut perm: Vec<u32> = (0..batch as u32).map(|t| (t * 7 + 3) % (batch as u32)).collect();
             unsafe {
@@ -1845,7 +1814,6 @@ fn vulkan_fwht_and_fused_quant_accuracy() {
 
     for &had_log2 in &[6u32, 7u32] {
         for &dim in &dims {
-            // Include heavy-tailed outliers to stress dynamic range & butterfly order
             let mut x_host = vec![0.0f32; dim];
             let mut w_host = vec![0.0f32; dim];
             for c in 0..dim {
@@ -1868,7 +1836,6 @@ fn vulkan_fwht_and_fused_quant_accuracy() {
             let x_buf = vk.upload_device_buffer(x_bytes).unwrap();
             let y_buf = vk.alloc_buffer(dim * 4, true).unwrap();
 
-            // 1. Out-of-place FWHT vs aegon_core::quant::fwht_inplace
             vk.begin_batch().unwrap();
             vk.cmd_fwht(&x_buf, &y_buf, 0, 0, dim as u32, had_log2).unwrap();
             vk.submit_and_wait().unwrap();
@@ -1885,7 +1852,6 @@ fn vulkan_fwht_and_fused_quant_accuracy() {
                 1u32 << had_log2
             );
 
-            // 2. Dot product invariance: dot(W·H, x·H_gpu) == dot(W, x) to FP32 precision
             let mut w_rot = w_host.clone();
             aegon_core::quant::hadamard_rotate_rows(&mut w_rot, 1, dim, had_log2);
             let dot_unrot: f64 = (0..dim).map(|c| w_host[c] as f64 * x_host[c] as f64).sum();
@@ -1898,7 +1864,6 @@ fn vulkan_fwht_and_fused_quant_accuracy() {
                 1u32 << had_log2
             );
 
-            // 3. In-place involution: H * (H * x) == x
             vk.begin_batch().unwrap();
             vk.cmd_fwht(&y_buf, &y_buf, 0, 0, dim as u32, had_log2).unwrap();
             vk.submit_and_wait().unwrap();
@@ -1914,7 +1879,6 @@ fn vulkan_fwht_and_fused_quant_accuracy() {
                 1u32 << had_log2
             );
 
-            // 4. Fused vk_quant_act_had vs separate vk_fwht + vk_quant_act (batched = 3)
             let batch = 3usize;
             let mut xb_host = vec![0.0f32; batch * dim];
             for t in 0..batch {
@@ -2080,7 +2044,6 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                     had_log2,
                 };
 
-                // Dequantized rotated weights for exact FP32 reference
                 let mut wg_deq = vec![0.0f32; rows * cols];
                 let mut wu_deq = vec![0.0f32; rows * cols];
                 let sc_row_bytes = if is_g64 { (cols / 64) * 2 } else { (cols / 32) * 2 };
@@ -2136,7 +2099,7 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                 }
 
                 let w_buf = vk.upload_device_buffer(&slab_bytes).unwrap();
-                let act_elems = max_batch * cols * 2; // [x_unrot | x_rot]
+                let act_elems = max_batch * cols * 2;
                 let act_buf = vk.alloc_buffer(act_elems * 4, true).unwrap();
                 unsafe {
                     ptr::copy_nonoverlapping(
@@ -2153,7 +2116,6 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                 let q_buf = vk.alloc_buffer(max_batch * n_q8 * 32, true).unwrap();
                 let m_buf = vk.alloc_buffer(max_batch * n_q8 * 8, true).unwrap();
 
-                // 1. Plain GEMV (alpha = 0.75 & 1.0) with online GPU FWHT when had_log2 > 0
                 let alpha = 0.75f32;
                 vk.begin_batch().unwrap();
                 let x_off = if had_log2 > 0 {
@@ -2190,7 +2152,6 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                     "{label} GEMV (had={had_log2}, {rows}x{cols}) max_err={shape_gemv_err}"
                 );
 
-                // 2. GEMV + PLE gelu_tanh epilogue (add_to_y > 0)
                 unsafe {
                     ptr::copy_nonoverlapping(
                         ple_host.as_ptr() as *const u8,
@@ -2226,7 +2187,6 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                     "{label} GEMV+PLE (had={had_log2}, {rows}x{cols}) max_err={shape_ple_err}"
                 );
 
-                // 3. Fused GEMV+GLU (mode = 0 SiLU & mode = 1 GeLU_tanh)
                 for mode in [0u32, 1u32] {
                     vk.begin_batch().unwrap();
                     vk.dispatch_mat_gemv_glu(
@@ -2266,7 +2226,6 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                     );
                 }
 
-                // 4. Batched DP4A GEMM (prepare_batch_input fuses FWHT + Q8_G32 quant!) vs CPU kernels
                 let mut xq = vec![0i8; cols];
                 let mut xsc = vec![0.0f32; n_q8];
                 let mut xsum = vec![0i32; n_q8];
@@ -2421,7 +2380,7 @@ fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
         fn next_f16_finite(&mut self) -> u16 {
             let raw = (self.next_u32() & 0xFFFF) as u16;
             if (raw & 0x7C00) == 0x7C00 {
-                raw & !0x0400 // turn Inf/NaN into finite
+                raw & !0x0400
             } else {
                 raw
             }
@@ -2429,50 +2388,41 @@ fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
     }
     let mut rng = Rng(0xA360_1234_5678_9ABC);
 
-    // --- 1. Exhaustive edge-value groups for BOTH Import (Vhf -> Q8_G32) and Export (Q8_G32 -> Vhf) ---
     let n_kv = 2usize;
     let hd = 256usize;
     let cap = 32usize;
-    let pos = 19usize; // partial lane/WG blocks
+    let pos = 19usize;
     let kv_dim = n_kv * hd;
     let q8_words = cap * (kv_dim / 4);
     let sc_words = cap * (kv_dim / 64);
 
     let mut lin_f16 = vec![0u16; n_kv * cap * hd];
-    // Fill random finite FP16 across all live slots first.
     for v in &mut lin_f16 {
         *v = rng.next_f16_finite();
     }
 
-    // Inject targeted edge-case 32-element groups into head 0, slots 0..16:
     let set_group = |buf: &mut [u16], h: usize, slot: usize, grp: usize, vals: &[u16; 32]| {
         let o = (h * cap + slot) * hd + grp * 32;
         buf[o..o + 32].copy_from_slice(vals);
     };
-    // Group 0: all +0.0
     set_group(&mut lin_f16, 0, 0, 0, &[0x0000; 32]);
-    // Group 1: all -0.0
     set_group(&mut lin_f16, 0, 0, 1, &[0x8000; 32]);
-    // Group 2: mixed +0.0 / -0.0
     let mut g_z = [0u16; 32];
     for i in 0..32 {
         g_z[i] = if i & 1 == 0 { 0x0000 } else { 0x8000 };
     }
     set_group(&mut lin_f16, 0, 0, 2, &g_z);
-    // Group 3: all tiny positive subnormals (0x0001..0x0020) -> subnormal amax!
     let mut g_den = [0u16; 32];
     for i in 0..32 {
         g_den[i] = (i as u16) + 1;
     }
     set_group(&mut lin_f16, 0, 0, 3, &g_den);
-    // Group 4: mixed +/- subnormals up to 0x03FF / 0x83FF
     let mut g_den2 = [0u16; 32];
     for i in 0..32 {
         let mag = if i == 31 { 0x03FF } else { ((i * 31 + 1) as u16) & 0x03FF };
         g_den2[i] = mag | if i & 1 == 1 { 0x8000 } else { 0 };
     }
     set_group(&mut lin_f16, 0, 0, 4, &g_den2);
-    // Group 5: +-max (65504.0 = 0x7BFF, -65504.0 = 0xFBFF) + subnormals + zeros
     let mut g_max = [0u16; 32];
     for i in 0..32 {
         g_max[i] = match i % 5 {
@@ -2484,12 +2434,10 @@ fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
         };
     }
     set_group(&mut lin_f16, 0, 0, 5, &g_max);
-    // Group 6: all-equal groups (positive normal, negative normal, subnormal, max)
     set_group(&mut lin_f16, 0, 0, 6, &[f32_to_f16_fast(1.375); 32]);
     set_group(&mut lin_f16, 0, 0, 7, &[f32_to_f16_fast(-0.3); 32]);
     set_group(&mut lin_f16, 0, 1, 0, &[0x0001; 32]);
     set_group(&mut lin_f16, 0, 1, 1, &[0xFBFF; 32]);
-    // Group: all NaN (qNaN, sNaN, -NaN)
     let mut g_nan = [0x7E00u16; 32];
     for i in 0..32 {
         g_nan[i] = match i % 3 {
@@ -2499,31 +2447,26 @@ fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
         };
     }
     set_group(&mut lin_f16, 0, 1, 2, &g_nan);
-    // Group: mixed NaN + finite values (NaN must be ignored in amax and quantized to 0!)
     let mut g_nan_mix = [f32_to_f16_fast(2.5); 32];
     g_nan_mix[0] = 0x7E00;
     g_nan_mix[7] = 0xFE01;
     g_nan_mix[15] = f32_to_f16_fast(-4.0);
     g_nan_mix[31] = 0x7C01;
     set_group(&mut lin_f16, 0, 1, 3, &g_nan_mix);
-    // Group: +-Inf mixed with finite (amax=+Inf -> inv=0 -> all codes 0, sc=0x7C00)
     let mut g_inf = [f32_to_f16_fast(1.0); 32];
     g_inf[3] = 0x7C00;
     g_inf[9] = 0xFC00;
     set_group(&mut lin_f16, 0, 1, 4, &g_inf);
-    // Groups: exact halfway ties (k + 0.5) / 127 * amax across even/odd k, +/-!
-    // With amax = 127.0 (exact in FP16 = 0x57F0!), value (k + 0.5) is exact in FP16 for k <= 126!
     let mut g_ties_pos = [0u16; 32];
     let mut g_ties_neg = [0u16; 32];
     g_ties_pos[0] = f32_to_f16_fast(127.0);
     g_ties_neg[0] = f32_to_f16_fast(-127.0);
     for i in 1..32 {
-        g_ties_pos[i] = f32_to_f16_fast((i as f32) - 0.5); // 0.5, 1.5, 2.5, ..., 30.5
-        g_ties_neg[i] = f32_to_f16_fast(-((i as f32) - 0.5)); // -0.5, -1.5, ..., -30.5
+        g_ties_pos[i] = f32_to_f16_fast((i as f32) - 0.5);
+        g_ties_neg[i] = f32_to_f16_fast(-((i as f32) - 0.5));
     }
     set_group(&mut lin_f16, 0, 1, 5, &g_ties_pos);
     set_group(&mut lin_f16, 0, 1, 6, &g_ties_neg);
-    // Non-power-of-two amax values (e.g. 3.0, 7.0, 0.3, 65504.0) to stress exact_f16_inv
     let mut g_npt = [0u16; 32];
     g_npt[0] = f32_to_f16_fast(3.0);
     for i in 1..32 {
@@ -2531,16 +2474,13 @@ fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
     }
     set_group(&mut lin_f16, 0, 1, 7, &g_npt);
 
-    // Pack into HVX Vhf bytes
     let mut vhf_in = vec![0u8; n_kv * cap * hd * 2];
     pack_f16_to_vhf_bytes(&lin_f16, &mut vhf_in);
 
-    // CPU reference Import: Vhf (lin_f16) -> Q8_G32
     let mut ref_q8 = vec![0u32; q8_words];
     let mut ref_sc = vec![0u32; sc_words];
     f16_head_major_to_q8g32(&lin_f16, n_kv, hd, cap, false, cap, false, 0..pos, &mut ref_q8, &mut ref_sc);
 
-    // GPU Import with non-zero aligned SSBO offsets!
     let align = (vk.min_storage_buffer_offset_alignment as usize).max(128);
     let in_off = align;
     let kv_off = align;
@@ -2602,22 +2542,18 @@ fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
         );
     }
 
-    // --- 2. Export (Q8_G32 -> Vhf) with edge q8=-128, subnormal/zero/max scales + SWA wrap & odd hd ---
-    // Test multiple shapes: hd=64 (1 block), hd=192 (3 blocks), hd=256 (4 blocks), hd=512 (8 blocks)
-    // and multiple ring/linear & cap mismatch scenarios!
     let cases: &[(usize, usize, usize, bool, usize, bool, usize)] = &[
-        // (n_kv, hd, src_cap, src_sliding, dst_cap, dst_sliding, pos)
         (1, 64, 32, false, 32, false, 1),
         (2, 64, 32, false, 32, false, 7),
         (1, 192, 64, false, 64, false, 63),
-        (2, 256, 640, true, 544, true, 37),    // SWA before wrap
-        (2, 256, 640, true, 544, true, 544),   // SWA exact dst_cap
-        (2, 256, 640, true, 544, true, 545),   // SWA +1 wrap
-        (2, 256, 640, true, 544, true, 700),   // SWA wrapped beyond src_cap
-        (2, 256, 640, true, 544, true, 1283),  // SWA multi-wrap
-        (2, 256, 544, true, 640, true, 700),   // Hex -> Vk SWA wrap (src_cap < dst_cap)
-        (2, 512, 16, true, 16, true, 37),      // small cap multi-wrap, hd=512
-        (4, 256, 130, false, 130, false, 129), // Qwen3.5-4B n_kv=4 partial block
+        (2, 256, 640, true, 544, true, 37),
+        (2, 256, 640, true, 544, true, 544),
+        (2, 256, 640, true, 544, true, 545),
+        (2, 256, 640, true, 544, true, 700),
+        (2, 256, 640, true, 544, true, 1283),
+        (2, 256, 544, true, 640, true, 700),
+        (2, 512, 16, true, 16, true, 37),
+        (4, 256, 130, false, 130, false, 129),
     ];
 
     for &(cn_kv, chd, src_cap, src_sl, dst_cap, dst_sl, cpos) in cases {
@@ -2629,14 +2565,12 @@ fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
         for w in &mut src_q8 {
             *w = rng.next_u32();
         }
-        // Inject -128 (0x80) bytes and zero bytes into slot 0 to verify clamp(-127)
         src_q8[0] = 0x80_81_7F_00;
         for w in &mut src_sc {
             let lo = rng.next_f16_finite() & 0x7FFF;
             let hi = rng.next_f16_finite() & 0x7FFF;
             *w = (lo as u32) | ((hi as u32) << 16);
         }
-        // Edge scales: zero (0x0000), smallest subnormal (0x0001), largest subnormal (0x03FF), max finite (0x7BFF)
         src_sc[0] = 0x0001_0000;
         if src_sc.len() > 1 {
             src_sc[1] = 0x7BFF_03FF;
@@ -2648,7 +2582,6 @@ fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
         let live_range = live_start..cpos;
         let dst_stride = if dst_sl { cpos.min(dst_cap) } else { cpos };
 
-        // CPU reference Export: Q8_G32 -> canonical f16 -> Vhf bytes
         let mut ref_f16 = vec![0u16; cn_kv * dst_cap * chd];
         q8g32_to_f16_head_major(
             &src_q8, &src_sc, cn_kv, chd, src_cap, src_sl, dst_cap, dst_sl, live_range.clone(),
@@ -2664,7 +2597,6 @@ fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
             }
         }
 
-        // GPU Export
         let kv_b = vk.alloc_host_cached_buffer((cq8_w + csc_w) * 4).unwrap();
         let out_b = vk.alloc_host_cached_buffer(ref_vhf.len()).unwrap();
         unsafe {
@@ -2714,8 +2646,6 @@ fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
             }
         }
 
-        // Also roundtrip that exact GPU-exported Vhf through GPU Import into a fresh Q8_G32 buffer
-        // and verify bit-for-bit equality against CPU f16_head_major_to_q8g32!
         let dq8_w = dst_cap * (ckv_dim / 4);
         let dsc_w = dst_cap * (ckv_dim / 64);
         let mut ref_imp_q8 = vec![0u32; dq8_w];
@@ -2813,19 +2743,18 @@ fn vk_kv_q8_export_import_bit_exact_random_and_edges() {
     let mut rng = Rng(0xA360_0832_C0DE_0001);
 
     let cases: &[(usize, usize, usize, bool, usize, bool, usize)] = &[
-        // (n_kv, hd, src_cap, src_sliding, dst_cap, dst_sliding, pos)
         (1, 64, 32, false, 32, false, 1),
         (2, 64, 32, false, 32, false, 7),
         (1, 128, 48, false, 64, false, 48),
         (1, 192, 64, false, 64, false, 63),
-        (2, 256, 640, true, 544, true, 37),    // SWA before wrap
-        (2, 256, 640, true, 544, true, 544),   // SWA exact dst_cap
-        (2, 256, 640, true, 544, true, 545),   // SWA +1 wrap
-        (2, 256, 640, true, 544, true, 700),   // SWA wrapped beyond src_cap
-        (2, 256, 640, true, 544, true, 1283),  // SWA multi-wrap
-        (2, 256, 544, true, 640, true, 700),   // Hex -> Vk SWA wrap (src_cap < dst_cap)
-        (2, 512, 16, true, 16, true, 37),      // small cap multi-wrap, hd=512
-        (4, 256, 130, false, 130, false, 129), // Qwen3.5-4B n_kv=4 partial block
+        (2, 256, 640, true, 544, true, 37),
+        (2, 256, 640, true, 544, true, 544),
+        (2, 256, 640, true, 544, true, 545),
+        (2, 256, 640, true, 544, true, 700),
+        (2, 256, 640, true, 544, true, 1283),
+        (2, 256, 544, true, 640, true, 700),
+        (2, 512, 16, true, 16, true, 37),
+        (4, 256, 130, false, 130, false, 129),
     ];
 
     let align = (vk.min_storage_buffer_offset_alignment as usize).max(128);
@@ -2835,7 +2764,6 @@ fn vk_kv_q8_export_import_bit_exact_random_and_edges() {
         let csc_w = src_cap * (ckv_dim / 64);
         let mut src_q8: Vec<u32> = (0..cq8_w).map(|_| rng.next_u32()).collect();
         let mut src_sc: Vec<u32> = (0..csc_w).map(|_| rng.next_u32()).collect();
-        // Inject edge byte patterns (-128, -127, 127, 0) and edge scale bit patterns
         src_q8[0] = 0x80_81_7F_00;
         src_sc[0] = 0x7FFF_0000;
 
@@ -2845,10 +2773,8 @@ fn vk_kv_q8_export_import_bit_exact_random_and_edges() {
         let live_range = live_start..cpos;
         let dst_stride = if dst_sl { cpos.min(dst_cap) } else { cpos };
 
-        // CPU reference Export: slot-major -> head-major (with stride = dst_stride)
         let mut ref_q = vec![0u8; cn_kv * dst_stride * chd];
         let mut ref_sc = vec![0u16; cn_kv * dst_stride * (chd / 32)];
-        // Note: q8g32_slot_to_head_major uses dst_cap as head stride; verify per-live-slot match!
         let mut ref_q_full = vec![0u8; cn_kv * dst_cap * chd];
         let mut ref_sc_full = vec![0u16; cn_kv * dst_cap * (chd / 32)];
         q8g32_slot_to_head_major(
@@ -2939,8 +2865,6 @@ fn vk_kv_q8_export_import_bit_exact_random_and_edges() {
             }
         }
 
-        // Roundtrip through GPU Import into a fresh slot-major Q8_G32 buffer and verify
-        // bit-for-bit equality against BOTH the original live rows AND CPU q8g32_head_to_slot_major!
         let dq8_w = src_cap * (ckv_dim / 4);
         let dsc_w = src_cap * (ckv_dim / 64);
         let mut ref_imp_q8 = vec![0u32; dq8_w];
@@ -3093,7 +3017,6 @@ fn test_qknorm_rope_mrope_matches_cpu() {
         ptr::copy_nonoverlapping(norms.as_ptr() as *const u8, param_buf.mapped, norms.len() * 4);
     }
 
-    // Dispatch batched vk_qknorm_rope_q8 with M-RoPE table
     vk.begin_batch().unwrap();
     vk.dispatch(
         &vk.p_qknorm_rope_q8,
@@ -3116,7 +3039,6 @@ fn test_qknorm_rope_mrope_matches_cpu() {
 
     let got_q_batch = unsafe { std::slice::from_raw_parts(out_q8.mapped as *const f32, batch * q_dim) };
 
-    // Also test single-token vk_qknorm_rope on token 4 ([4, 5, 6])
     let tok4_rope_off = rope_off;
     host_in[tok4_rope_off as usize + 2] = ropes[4][0] as f32;
     host_in[tok4_rope_off as usize + 3] = ropes[4][1] as f32;
@@ -3221,7 +3143,6 @@ fn desc_cache_buffer_reuse_safety() {
         eps: 1e-6,
     };
 
-    // 1. Verify cache hit on repeated dispatch with identical buffers.
     let x0 = vk.alloc_buffer(n * 4, true).unwrap();
     unsafe {
         let xp = std::slice::from_raw_parts_mut(x0.mapped as *mut f32, n);
@@ -3243,8 +3164,6 @@ fn desc_cache_buffer_reuse_safety() {
     assert!(ev2 > ev1, "free_buffer must evict cached descriptor sets");
     assert_eq!(live2, 0, "expected 0 live entries after freeing x0, got {live2}");
 
-    // 2. Repeated alloc -> dispatch -> free with changing signs/values so driver reuses
-    // VkBuffer handles; every output must match the newly allocated buffer, never stale data.
     for round in 0..32u32 {
         let xb = vk.alloc_buffer(n * 4, true).unwrap();
         let sign = if (round & 1) == 0 { 1.0f32 } else { -1.0f32 };
@@ -3277,8 +3196,6 @@ fn desc_cache_buffer_reuse_safety() {
         assert_eq!(live_now, 0, "round {round}: cache entry leaked after free_buffer");
     }
 
-    // 3. Verify custom pipeline shares the 3-binding descriptor set cleanly with p_rmsnorm,
-    //    survives destroy_compute_pipeline, and evicts when x_tmp is freed.
     let custom_pipe = vk
         .create_compute_pipeline(
             include_bytes!(concat!(env!("OUT_DIR"), "/vk_rmsnorm.spv")),
@@ -3321,8 +3238,6 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
         ((seed >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0
     };
 
-    // Test Q2_G64 and Q3_G32 at exact Qwen4-35B MoE dimensions:
-    // gate/up: (512, 2048), down: (2048, 512)
     for &(rows, cols) in &[(512usize, 2048usize), (2048usize, 512usize)] {
         let max_b = 7usize;
         let x_host: Vec<f32> = (0..max_b * cols).map(|_| next_f32() * 0.5).collect();
@@ -3338,7 +3253,6 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
             ptr::copy_nonoverlapping(perm.as_ptr(), idx_buf.mapped as *mut u32, perm.len());
         }
 
-        // --- Q2_G64 ---
         let g_f32: Vec<f32> = (0..rows * cols).map(|_| next_f32() * 0.25).collect();
         let u_f32: Vec<f32> = (0..rows * cols).map(|_| next_f32() * 0.25).collect();
         let gq = aegon_core::quant::quantize_matrix_q2_g64(&g_f32, rows, cols);
@@ -3356,7 +3270,6 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
         while raw2.len() % 256 != 0 { raw2.push(0); }
         let w_q2 = vk.upload_device_buffer(&raw2).unwrap();
 
-        // Q2_G64 moe_gemv vs reference gemv
         vk.begin_batch().unwrap();
         vk.dispatch(
             &vk.p_q2g64_moe_gemv,
@@ -3382,7 +3295,6 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
         let diff = got.iter().zip(rref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(diff < 1e-4, "q2g64_moe_gemv ({rows}x{cols}) max_diff={diff}");
 
-        // Q2_G64 moe_gemm (batch=1..7) & moe_gemm_glu (batch=1..7, with idx_off=3)
         for &b in &[1usize, 2, 3, 4, 7] {
             vk.begin_batch().unwrap();
             vk.dispatch(
@@ -3447,7 +3359,6 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
         }
         vk.free_buffer(w_q2);
 
-        // --- Q3_G32 ---
         let gq3 = aegon_core::quant::quantize_matrix_q3_g32(&g_f32, rows, cols);
         let uq3 = aegon_core::quant::quantize_matrix_q3_g32(&u_f32, rows, cols);
         let q3_hi_off = aegon_core::quant::q3_g32_hi1_offset(rows, cols);
@@ -3585,7 +3496,6 @@ fn split_submit_bit_exact() {
         eps: 1e-6,
     };
 
-    // 1. Reference: single submission
     unsafe { ptr::copy_nonoverlapping(init_x.as_ptr(), a_buf.mapped as *mut f32, n); }
     vk.begin_batch().unwrap();
     for r in 0..rounds {
@@ -3598,7 +3508,6 @@ fn split_submit_bit_exact() {
     vk.submit_and_wait().unwrap();
     let ref_out = unsafe { std::slice::from_raw_parts(a_buf.mapped as *const f32, n) }.to_vec();
 
-    // 2. Multi-submit: split_submit() between every dispatch without fence waits
     let splits_before = vk.split_submit_count();
     unsafe { ptr::copy_nonoverlapping(init_x.as_ptr(), a_buf.mapped as *mut f32, n); }
     vk.begin_batch().unwrap();
@@ -3654,7 +3563,6 @@ fn sync_range_tracker_compute_barrier_does_not_clear_transfer_hazards() {
     let buf: VkBuffer = 0x1000;
     let sz = 1024u64;
 
-    // 1. Compute write -> barrier() -> Transfer read MUST panic (RAW).
     let raw_res = std::panic::catch_unwind(|| {
         let mut t = SyncRangeTracker::default();
         t.on_begin();
@@ -3664,7 +3572,6 @@ fn sync_range_tracker_compute_barrier_does_not_clear_transfer_hazards() {
     });
     assert!(raw_res.is_err(), "compute write -> barrier() -> transfer read must be flagged as RAW");
 
-    // 2. Compute write -> barrier_transfer() -> Transfer read MUST succeed.
     {
         let mut t = SyncRangeTracker::default();
         t.on_begin();
@@ -3675,8 +3582,6 @@ fn sync_range_tracker_compute_barrier_does_not_clear_transfer_hazards() {
         t.on_wait_fence();
     }
 
-    // 3. Compute write -> barrier() -> Compute read -> barrier_transfer() -> Transfer read MUST succeed,
-    //    whereas Compute write -> barrier() -> Compute read -> Transfer read MUST still panic.
     let chained_res = std::panic::catch_unwind(|| {
         let mut t = SyncRangeTracker::default();
         t.on_begin();
@@ -3690,7 +3595,6 @@ fn sync_range_tracker_compute_barrier_does_not_clear_transfer_hazards() {
         "compute write -> barrier() -> compute read -> transfer read must still flag RAW"
     );
 
-    // 4. Compute read -> barrier() -> Transfer write MUST panic (WAR).
     let war_res = std::panic::catch_unwind(|| {
         let mut t = SyncRangeTracker::default();
         t.on_begin();
@@ -3700,7 +3604,6 @@ fn sync_range_tracker_compute_barrier_does_not_clear_transfer_hazards() {
     });
     assert!(war_res.is_err(), "compute read -> barrier() -> transfer write must be flagged as WAR");
 
-    // 5. Compute write -> barrier() -> Transfer write MUST panic (WAW).
     let waw_res = std::panic::catch_unwind(|| {
         let mut t = SyncRangeTracker::default();
         t.on_begin();
@@ -3710,7 +3613,6 @@ fn sync_range_tracker_compute_barrier_does_not_clear_transfer_hazards() {
     });
     assert!(waw_res.is_err(), "compute write -> barrier() -> transfer write must be flagged as WAW");
 
-    // 6. Transfer write -> barrier() -> Compute read MUST still panic (RAW).
     let t2c_res = std::panic::catch_unwind(|| {
         let mut t = SyncRangeTracker::default();
         t.on_begin();
@@ -3755,7 +3657,6 @@ fn vk_pipeline_cache_uses_explicit_and_scoped_paths() {
         "expected scoped pipeline cache file to be written at {}",
         scoped_path.display()
     );
-    // Verify thread-local override was restored to None after with_vk_cache_path exited.
     assert!(VK_CACHE_PATH_OVERRIDE.with(|cell| cell.borrow().is_none()));
 
     let _ = std::fs::remove_file(&explicit_path);

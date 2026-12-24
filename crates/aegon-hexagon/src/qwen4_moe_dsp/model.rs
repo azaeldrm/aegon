@@ -1,5 +1,3 @@
-//! The loaded model: weights in rpcmem and expert names.
-
 use super::*;
 
 pub(super) struct PleLayerWeights {
@@ -277,14 +275,12 @@ unsafe impl Send for Qwen4MoeHexagonModel {}
 unsafe impl Sync for Qwen4MoeHexagonModel {}
 
 impl Qwen4MoeHexagonModel {
-    /// Total statically-mapped `rpcmem` bytes owned by the model (dense trunk slabs + `lm_head`).
     #[inline]
     pub fn pinned_trunk_bytes(&self) -> u64 {
         let slabs: u64 = self.slabs.iter().map(|s| s.size as u64).sum();
         slabs.saturating_add(self.lm_head_size as u64)
     }
 
-    /// KV cache format selected at model load (`AEGON_HEX_KV`).
     #[inline]
     pub fn kv_format(&self) -> KvFormat {
         self.kv_format
@@ -319,8 +315,6 @@ impl Qwen4MoeHexagonModel {
         };
         let mut max_expert_bytes = weights.max_expert_bytes();
 
-        // 1. Persistent state buffer layout (DeltaNet conv_hist + s_mat, Full Attn KV)
-        //    + per-step DeltaNet snapshot layout for Method 18 rollback in speculative verify
         let state_snap_layout = build_state_and_snap_layout(&cfg, max_ctx, kv_format);
         let state_layout = Qwen4MoeHexStateLayout::from_config_with_format(&cfg, max_ctx, kv_format);
         debug_assert_eq!(state_layout.total_bytes, state_snap_layout.state_total_bytes);
@@ -330,7 +324,6 @@ impl Qwen4MoeHexagonModel {
         let state_total_bytes = state_snap_layout.state_total_bytes;
         let snap_step_stride = state_snap_layout.snap_step_stride;
 
-        // Fail cleanly BEFORE opening FastRPC or allocating rpcmem if state/KV alone exceeds ceiling.
         check_mandatory_pinned_for_mem(0, state_total_bytes as u64, 0, mem_at_load)
             .map_err(|e| e.to_string())?;
 
@@ -339,7 +332,6 @@ impl Qwen4MoeHexagonModel {
         let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
         let dsp_handle = rpc.open(uri)?;
 
-        // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote (+ UDMA self-probe, ON by default; AEGON_HVX_UDMA=0 opts out)
         let init_out = match rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024) {
             Ok(out) => out,
             Err(e) => {
@@ -360,7 +352,6 @@ impl Qwen4MoeHexagonModel {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let sh_inter = cfg.shared_expert_intermediate_size;
 
-        // 2. Pack 40-layer dense trunk into 5 statically-mapped rpcmem slabs (~216 MB each)
         let mut slabs: Vec<Qwen4RpcSlab> = Vec::new();
         let mut trunk_pinned_so_far = 0u64;
         let mut layer_descs = Vec::with_capacity(cfg.num_hidden_layers);
@@ -639,7 +630,6 @@ impl Qwen4MoeHexagonModel {
             start = end;
         }
 
-        // 3. Statically map lm_head (~286 MB Q4_G32) on Hexagon for ~11 ms logit projection
         let mut lm_head_ptr = std::ptr::null_mut();
         let mut lm_head_size = 0usize;
         let mut lm_head_dsp_va = 0u64;
@@ -736,8 +726,6 @@ impl Qwen4MoeHexagonModel {
         self.dsp_lease.yield_resources(&self.rpc, self.dsp_handle);
     }
 
-    /// Zero-copy view of layer `layer`'s RAM-resident F32 router gate matrix
-    /// (`[num_experts, hidden_size]`), already stored 128B-aligned in `self.slabs`.
     #[inline]
     pub(super) fn layer_router_f32(&self, layer: usize) -> &[f32] {
         let slab_idx = layer / LAYERS_PER_SLAB;

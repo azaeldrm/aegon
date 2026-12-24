@@ -1,5 +1,3 @@
-//! Minimal zero-dependency JSON parser for config.json, safetensors headers, and tokenizer.json.
-
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -97,7 +95,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
-        self.pos += 1; // '{'
+        self.pos += 1;
         let mut map = HashMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -130,7 +128,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.pos += 1; // '['
+        self.pos += 1;
         let mut arr = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -163,9 +161,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
-        self.pos += 1; // '"'
+        self.pos += 1;
         let start = self.pos;
-        // Fast path: no escapes
         let mut fast = start;
         while fast < self.bytes.len() {
             let b = self.bytes[fast];
@@ -227,7 +224,6 @@ impl<'a> Parser<'a> {
                     other => return Err(format!("invalid escape \\{}", other as char)),
                 }
             } else {
-                // Multi-byte UTF-8 sequence
                 let ch_start = self.pos - 1;
                 let width = if b < 0x80 {
                     1

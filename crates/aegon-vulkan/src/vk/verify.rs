@@ -1,13 +1,8 @@
-//! Bit-exact batched matmuls for speculative verify: kernel variants, lazily built pipelines and dispatch.
-
 use super::*;
 
-/// Runtime-selectable Q4_G32 B=5..16 DP4A verify kernel variant (`AEGON_VK_Q4_VERIFY_B16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q4VerifyB16Variant {
-    /// 64-lane coalesced register-accumulator kernel (4 rows plain / 2 GLU, 4.25 KB write-once LDS, TB in {8, 12, 16}).
     Lane,
-    /// Legacy B=5..8 baseline (`vk_q4_verify_dp4a_b8`, chunked B<=4 fallback for B=9..16).
     B8,
 }
 
@@ -32,7 +27,6 @@ impl Q4VerifyB16Variant {
         }
     }
 
-    /// The variant named by `AEGON_VK_Q4_VERIFY_B16`, or `None` for the default (`Lane`).
     pub fn from_env() -> Result<Option<Self>, String> {
         match std::env::var("AEGON_VK_Q4_VERIFY_B16") {
             Ok(v) if !v.trim().is_empty() => Self::parse(&v).map(Some).ok_or_else(|| {
@@ -43,7 +37,6 @@ impl Q4VerifyB16Variant {
     }
 }
 
-/// Runtime-selectable Q3_G32 & Q4_G32 verify kernel candidate (`AEGON_VK_VERIFY_KERNEL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyKernel {
     Cur,
@@ -71,7 +64,6 @@ impl VerifyKernel {
         }
     }
 
-    /// The kernel named by `AEGON_VK_VERIFY_KERNEL`, or `None` to choose by device.
     pub fn from_env() -> Result<Option<Self>, String> {
         match std::env::var("AEGON_VK_VERIFY_KERNEL") {
             Ok(v) if !v.trim().is_empty() => Self::parse(&v).map(Some).ok_or_else(|| {
@@ -105,12 +97,10 @@ pub struct VerifyCandidatePipelines {
 
 #[derive(Default)]
 pub(super) struct Dp4aB8Pipelines {
-    // Indexed by `batch - 5` for legacy specialized T_SPEC in 5..=8; lazily compiled on first use.
     pub(super) q4_gemm: [Option<VkPipelineObj>; 4],
     pub(super) q4_glu: [Option<VkPipelineObj>; 4],
     pub(super) q3_gemm: [Option<VkPipelineObj>; 4],
     pub(super) q3_glu: [Option<VkPipelineObj>; 4],
-    // Indexed by `n_tb - 2` for Q4 B=5..16 (N_TB in 2..=4 => TB in {8, 12, 16}); lazily compiled.
     pub(super) q4_lane_gemm: [Option<VkPipelineObj>; 3],
     pub(super) q4_lane_glu: [Option<VkPipelineObj>; 3],
 }
@@ -137,7 +127,6 @@ impl VkContext {
             ));
         }
         if last.is_some() {
-            // Kernels since the last barrier may still be reading the previous input.
             self.barrier_raw();
         }
         self.dispatch(
@@ -159,7 +148,6 @@ impl VkContext {
         Ok(())
     }
 
-    /// Human-readable description of the active verify kernel and Q4 B=5..16 variant.
     pub fn verify_kernel_label(&self) -> String {
         match self.verify_kernel {
             VerifyKernel::Cur => "cur".to_string(),
@@ -167,7 +155,6 @@ impl VkContext {
         }
     }
 
-    /// Count of lazily compiled B=5..16 dp4a verify pipelines (0 until B>=5 is dispatched).
     pub fn dp4a_b8_compiled_count(&self) -> usize {
         let g = self.dp4a_b8_pipes.lock().unwrap();
         g.q4_gemm.iter().filter(|p| p.is_some()).count()
@@ -258,7 +245,6 @@ impl VkContext {
         Ok(pipe)
     }
 
-    /// Query `VK_KHR_pipeline_executable_properties` statistics for a lazy Q4 B=5..16 DP4A variant.
     pub fn q4_b16_pipeline_stats(
         &self,
         variant: Q4VerifyB16Variant,
@@ -278,7 +264,6 @@ impl VkContext {
         self.pipeline_stats(&pipe)
     }
 
-    /// Dispatch a Q4_G32 or Q3_G32 plain verify GEMM using an explicit candidate pipeline set.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_verify_mat_with(
         &self,
@@ -318,7 +303,6 @@ impl VkContext {
         )
     }
 
-    /// Dispatch a Q4_G32 or Q3_G32 plain verify GEMM with an explicit Q4 B=5..16 DP4A variant.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_verify_mat_with_b16(
         &self,
@@ -470,7 +454,6 @@ impl VkContext {
         }
     }
 
-    /// Dispatch a Q4_G32 or Q3_G32 fused GLU verify GEMM using an explicit candidate pipeline set.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_verify_glu_with(
         &self,
@@ -506,7 +489,6 @@ impl VkContext {
         )
     }
 
-    /// Dispatch a Q4_G32 or Q3_G32 fused GLU verify GEMM with an explicit Q4 B=5..16 DP4A variant.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_verify_glu_with_b16(
         &self,
@@ -657,9 +639,6 @@ impl VkContext {
         }
     }
 
-    /// Unified bit-exact GEMV/GEMM dispatcher for B = 1..4 (and arbitrary batch).
-    /// Both `forward_token` (batch=1) and `forward_verify_batch` (batch=1..4) use the exact same
-    /// shader pipeline & arithmetic so every verified row is bit-identical to plain decode!
     pub fn dispatch_mat_verify(
         &self,
         slab: &VkBuf,
@@ -679,7 +658,6 @@ impl VkContext {
         if rows == 0 || batch == 0 {
             return Ok(());
         }
-        // If user opted into non-default F16 or flat16 decode via env var, stay bit-exact with it.
         if (self.f16_decode || self.use_flat_gemv) && mat.kind == MatKind::Q4G32 {
             let x_stride_v4 = mat.cols >> 2;
             for t in 0..batch {
@@ -805,7 +783,6 @@ impl VkContext {
         }
     }
 
-    /// Unified bit-exact fused gate+up+SiLU/GeLU dispatcher for B = 1..4 (and arbitrary batch).
     pub fn dispatch_mat_verify_glu(
         &self,
         slab: &VkBuf,

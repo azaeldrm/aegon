@@ -303,8 +303,6 @@ fn cli_mmproj_flags_match_library() {
     }
 }
 
-/// Pack a real text + mmproj pair and compare every vision tensor against the source GGUF.
-/// Set `AEGON_TEST_TEXT_GGUF` and `AEGON_TEST_VISION_GGUF` to run.
 #[test]
 #[ignore]
 fn pack_real_pair_and_compare_every_vision_tensor() {

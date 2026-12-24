@@ -1,12 +1,3 @@
-//! Native MTP drafter oracle verifier, offline acceptance ablation harness, and standalone phone benchmark.
-//!
-//! Usage:
-//!   mtp_accept --oracle /tmp/claude-1000/w3-mtp
-//!   mtp_accept --model <gemma4-e2b|gemma4-e4b|qwen35-2b|qwen35-4b|all> [--threads 6] [--tokens 64] [--k 3]
-//!   mtp_accept --dump-trace --model <name> --out <trace.bin> [--threads 6] [--tokens 64]
-//!   mtp_accept --ablate --model <name> --trace <trace.bin> [--threads 6]
-//!   mtp_accept --bench --trace <trace.bin> --mtp <dir> [--quant q4|q4mse|q8] [--shortlist 32768] [--threads 4] [--steps 120]
-
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -58,8 +49,6 @@ const PROMPTS: [(&str, &str); 6] = [
     ),
 ];
 
-/// Optional 7th long prompt (~320 tokens) stored in Qwen traces strictly for the 0/64/128/256/all
-/// prompt-window ablation (excluded from the 6-prompt standard overall numbers).
 const LONG_WINDOW_PROMPT: (&str, &str) = (
     "long_window_320",
     "Read the following engineering briefing carefully and then write a concise action plan covering the three highest-priority items and their deadlines.\n\n\
@@ -152,17 +141,11 @@ fn max_abs_err(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
-// ============================================================================
-// Saved Trace Format (reused for fast offline ablations & target-free phone bench)
-// ============================================================================
-
 struct PromptTrace {
     name: String,
     prompt_ids: Vec<u32>,
     gen_ids: Vec<u32>,
-    /// Gemma4: `[gen_len * H]`; Qwen3.5: `[(prompt_len + gen_len - 1) * H]`
     hiddens: Vec<f32>,
-    /// Gemma4 only: `[total_kv_len * n_kv * head_dim]`
     sl_k: Vec<f32>,
     sl_v: Vec<f32>,
     fl_k: Vec<f32>,
@@ -170,7 +153,7 @@ struct PromptTrace {
 }
 
 struct SavedTrace {
-    arch: u32, // 0 = Gemma4, 1 = Qwen35
+    arch: u32,
     hidden_size: usize,
     vocab_size: usize,
     n_kv_heads: usize,
@@ -330,7 +313,6 @@ fn dump_gemma4_trace(
             next_tok = argmax(&session.logits);
         }
 
-        // Capture the full linear KV trajectory [0..session.pos) from the two shared layers
         let total_kv = session.pos;
         let (sl_view, fl_view) = session.shared_kv_views()?;
         let sl_stride = n_kv * hd_s;
@@ -408,7 +390,6 @@ fn dump_qwen35_trace(
     let mut prompts = Vec::new();
     let mut embeds: HashMap<u32, Vec<f32>> = HashMap::new();
 
-    // Include the 6 standard prompts + 7th long prompt (~320 tokens) for window ablation
     let mut all_p: Vec<(&str, &str)> = PROMPTS.to_vec();
     all_p.push(LONG_WINDOW_PROMPT);
 
@@ -487,10 +468,6 @@ fn dump_qwen35_trace(
     Ok(())
 }
 
-// ============================================================================
-// Multi-K Scoring & Confidence AUROC / Threshold Analysis
-// ============================================================================
-
 #[derive(Default, Clone)]
 struct MultiKScore {
     n_steps: usize,
@@ -544,7 +521,6 @@ impl MultiKScore {
 }
 
 struct ConfSample {
-    /// True iff prefix up to and including this step was accepted
     accepted: bool,
     prob: f32,
     margin: f32,
@@ -607,8 +583,6 @@ fn report_confidence(label: &str, rounds: &[Vec<ConfSample>], k_eval: usize) {
         if rej_n > 0 { rej_m_sum / rej_n as f64 } else { 0.0 },
     );
 
-    // Threshold sweep for early stopping: stop drafting after first token with prob < thresh
-    // (or skip remaining steps in the round once a token's confidence drops below thresh)
     let total_acc: usize = rounds
         .iter()
         .map(|r| r.iter().take(k_eval).filter(|s| s.accepted).count())
@@ -799,7 +773,6 @@ fn score_gemma4_fast_on_trace(
     for p in trace.prompts.iter().take(6) {
         fast.reset();
         let plen = p.prompt_ids.len();
-        // Push prompt KV slots [0..plen)
         fast.push_kv_range(
             0,
             plen,
@@ -1017,7 +990,6 @@ fn ablate_qwen35(
     let ref_score = score_qwen35_ref_on_trace(&trace, Path::new(mtp_dir), &ws, threads, 6)?;
     ref_score.print_summary("F32 ref (full 248K head)");
 
-    // 1. Quantization format sweep (full head) + shortlist sweep (16K, 32K, 64K, full)
     let mut conf_rounds = Vec::new();
     for (qname, fmt) in [
         ("Q8_G32", MtpQuantFormat::Q8G32),
@@ -1066,7 +1038,6 @@ fn ablate_qwen35(
             }
         }
 
-        // Prompt-window ablation on Q4_G32 (32K+hist): 0 / 64 / 128 / 256 / all
         if matches!(fmt, MtpQuantFormat::Q4G32) {
             fast.set_shortlist_n(32_768);
             println!("\n  [Prompt window ablation on {label} Q4_G32 32K+hist, 6 standard prompts]:");
@@ -1104,10 +1075,6 @@ fn ablate_qwen35(
     report_confidence(&format!("{label} Q4_G32 32K+hist"), &conf_rounds, 6);
     Ok(())
 }
-
-// ============================================================================
-// Standalone Phone-Ready Benchmark Mode (ZERO target model dependency!)
-// ============================================================================
 
 #[derive(Default, Clone, Copy)]
 struct ProcMemKb {
@@ -1180,7 +1147,6 @@ fn run_bench(
 
         let mut out_toks = Vec::with_capacity(k);
         let mut out_conf = Vec::with_capacity(k);
-        // Warmup 5 rounds
         for i in 0..5 {
             let idx = i % p.gen_ids.len();
             let h = &p.hiddens[idx * trace.hidden_size..(idx + 1) * trace.hidden_size];
@@ -1227,14 +1193,11 @@ fn run_bench(
             mem_after.vm_hwm as f64 / 1024.0,
         );
     } else {
-        // Standalone Qwen3.5 benchmark: construct an exact-shape Q4_G32 shortlist head [shortlist_n, H]
-        // (zero target model file needed!) to measure real MTP layer + N-row head bandwidth & latency.
         let cfg = Qwen35MtpConfig::from_file(mtp_dir.join("config.json"))?;
         let h = cfg.hidden_size;
         let eff_n = shortlist_n.min(cfg.vocab_size);
         let synth_row: Vec<f32> = (0..h).map(|i| ((i as f32) * 0.031).sin() * 0.1).collect();
         let one_row_q4 = quantize_matrix_q4_g32(&synth_row, 1, h);
-        // Tile synthetic Q4_G32 rows into a realistic SoA buffer of exact size [eff_n, h]
         let sc_off = aegon_core::quant::q4_g32_scales_offset(eff_n, h);
         let total_head_bytes = aegon_core::quant::q4_g32_total_bytes(eff_n, h);
         let mut head_bytes = vec![0u8; total_head_bytes];
@@ -1324,10 +1287,6 @@ fn run_bench(
     }
     Ok(())
 }
-
-// ============================================================================
-// Oracle & Legacy Full-Target Acceptance Modes (preserved from w3-mtp)
-// ============================================================================
 
 fn verify_gemma4_oracle(oracle_dir: &Path, name: &str) -> Result<(), String> {
     let fixture_path = oracle_dir.join(format!("oracle_{name}.bin"));
@@ -1944,9 +1903,6 @@ fn main() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Fast-vs-reference acceptance parity test across all 6 prompts for all 4 models.
-    /// Verifies that the recommended quantized drafters stay within 2.0 percentage points
-    /// overall (`P(d1)` and overall `K=3` acceptance rate `mean_k(3)/3`) of the f32 reference.
     #[test]
     fn fast_vs_reference_within_2pp_all_4_models() {
         let trace_dir = Path::new("/tmp/claude-1000/w3-mtp");

@@ -1,5 +1,3 @@
-//! `aegon_pack_file*`.
-
 use super::*;
 
 #[unsafe(no_mangle)]

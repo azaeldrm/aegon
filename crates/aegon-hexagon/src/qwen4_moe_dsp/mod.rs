@@ -1,14 +1,3 @@
-//! Bare-metal 100%-Hexagon-v75 Qwen4-35B-A3B MoE (+ 20B Engram) backend.
-//!
-//! Zero CPU matrix math in the 40-layer forward pass:
-//! - Dense trunk (~1.08 GB in 5 statically-mapped `rpcmem` slabs) + `lm_head` (~286 MB) + persistent
-//!   DeltaNet/GQA state (~152 MB) execute on Hexagon v75 4-HVX + 8 MB VTCM.
-//! - Top-8 `Q2_K` routed experts execute directly on Hexagon v75 4-HVX (lossless pure-HVX `Q2_K` kernel,
-//!   2 experts per HVX thread!) backed by a bounded static `rpcmem` LRU cache (~1.5 GB = ~1,500 hot
-//!   experts) fed from zero-copy `mmap` on cache misses with per-slot FastRPC cache coherence.
-//! - Fused `Method 9` completes Layer `l`'s 8 experts AND Layer `l+1`'s dense trunk in ONE RPC call,
-//!   keeping `h_streams`, `mixed_in`, and `shexp_out` hot in Hexagon L2 cache across layers 1..39!
-
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -75,16 +64,16 @@ pub use budget::*;
 pub use ple::*;
 pub use session::*;
 
-const LAYERS_PER_SLAB: usize = 8; // 40 layers -> 5 slabs (~216 MB each)
+const LAYERS_PER_SLAB: usize = 8;
 pub(crate) const EXPERT_CACHE_SLAB_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const PREFETCH_POOL_WORKERS: usize = 2;
 pub(crate) const Q4_PREFILL_MAX_B: usize = 32;
 const Q4_PREFILL_L2_BYTES: usize = 4096 * 1024;
 const Q4_PREFILL_CANONICAL_L2_BYTES: usize = 5888 * 1024;
 const Q4P_OFF_SCRATCH: usize = 1700 * 1024;
-pub(crate) const Q4_PREFILL_MISS_CHUNK: usize = 11; // keeps FastRPC n_in + n_out <= 16 even with n_out = 3
+pub(crate) const Q4_PREFILL_MISS_CHUNK: usize = 11;
 pub(crate) const MAX_VERIFY_BATCH: usize = 4;
-const MAX_RESTORE_ENTRIES: usize = 64; // matches DSP Method 18 qwen35_restore_desc_t
+const MAX_RESTORE_ENTRIES: usize = 64;
 pub(crate) const MAX_BATCH_LOOKAHEAD_EXPERTS: usize = 24;
 
 pub(crate) const Q4_LAYER_FLAG_STD_RESIDUAL: u32 = 1 << 0;
@@ -103,15 +92,11 @@ pub(crate) const Q4P_FLAG_EXP_Q4_STRIPE: u32 = 1 << 6;
 pub(crate) const Q4P_FLAG_EXP_Q3_STRIPE: u32 = 1 << 7;
 pub(crate) const Q4P_FLAG_EXP_DN_Q4_STRIPE: u32 = 1 << 8;
 
-// Single-token routed-expert mode tags in `Qwen4MoeStepDesc::gate_is_q4k`
-// (matching `q4_dispatch_single_token_experts` in `dsp/aegon_dsp/skel_qwen4_moe.inc`).
 const Q4_EXP_MODE_AEGON_Q2G32: u32 = 2;
 const Q4_EXP_MODE_AEGON_Q2G64: u32 = 3;
 const Q4_EXP_MODE_AEGON_Q3G32: u32 = 4;
 const Q4_EXP_MODE_AEGON_MIXED: u32 = 5;
 
-// Method 16 op_code=1 expert-dtype flag bits in `Qwen4PrefillDesc::flags`
-// (matching `qwen4_moe_async.inc`; bits 6..8 are reserved for Q4P_FLAG_EXP_*_STRIPE).
 const Q4P_FLAG_IS_G64: u32 = 8;
 const Q4P_FLAG_IS_Q3G32: u32 = 1 << 9;
 const Q4P_FLAG_MIXED_DTYPE: u32 = 1 << 10;

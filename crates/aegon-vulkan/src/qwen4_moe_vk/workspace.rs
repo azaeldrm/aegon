@@ -1,5 +1,3 @@
-//! Buffers for batched prefill and verify, and small per-step types.
-
 use super::*;
 
 #[derive(Clone)]
@@ -33,7 +31,6 @@ pub(super) struct BatchWorkspace {
     pub(super) m_buf: VkBuf,
     pub(super) meta_buf: VkBuf,
     pub(super) io_buf: VkBuf,
-    // f32 offsets in act_buf
     pub(super) off_h_streams: u32,
     pub(super) off_hc_norm: u32,
     pub(super) off_hc_down_inj: u32,
@@ -59,20 +56,17 @@ pub(super) struct BatchWorkspace {
     pub(super) off_exp_down: u32,
     pub(super) off_rot: u32,
     pub(super) off_exp_in_rot: u32,
-    // uvec4 / vec2 offsets in q_buf / m_buf
     pub(super) q_trunk_u4: u32,
     pub(super) q_exp_in_u4: u32,
     pub(super) q_exp_act_u4: u32,
     pub(super) m_trunk_v2: u32,
     pub(super) m_exp_in_v2: u32,
     pub(super) m_exp_act_v2: u32,
-    // u32 offsets in meta_buf (and io_buf + io_meta_u32)
     pub(super) meta_sh_u32: u32,
     pub(super) meta_assign_tok_u32: u32,
     pub(super) meta_tok_idx_u32: u32,
     pub(super) meta_tok_w_u32: u32,
     pub(super) meta_total_bytes: usize,
-    // f32/u32 offsets in io_buf
     pub(super) io_h_streams_f32: u32,
     pub(super) io_router_f32: u32,
     pub(super) io_shdot_f32: u32,

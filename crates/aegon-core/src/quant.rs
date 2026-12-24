@@ -1,27 +1,10 @@
-//! Quantization primitives: BF16/F16 conversion and `Q4_G32` / `Q8_G32` SoA formats.
-//!
-//! `Q4_G32` SoA layout for a `[rows, cols]` matrix (cols must be a multiple of 32):
-//! - `qs`: `[rows, cols / 2]` bytes (aligned to 128 bytes).
-//!   Within each 32-element group (16 bytes `b[0..16]`):
-//!     - `b[j] & 0x0F` = `u4` (`q + 8`, range `0..=15`) for element `j` (`0..16`)
-//!     - `b[j] >> 4`   = `u4` (`q + 8`, range `0..=15`) for element `j + 16` (`16..32`)
-//! - `scales`: starts at `align_up(rows * cols / 2, 128)`, `[rows, cols / 32]` IEEE-754 `f16` (u16 LE).
-//!
-//! Why this exact layout?
-//! - On Hexagon v75 HVX (128B): 1 aligned 128B load fetches 8 groups (256 weights); `vand(0x0F)` and `vlsrh(4)`
-//!   feed directly into `V6_vrmpybusv_acc_128B` with zero shuffles.
-//! - On ARM64 NEON/sdot: 1 aligned 16B load fetches 1 group (32 weights); low/high nibbles feed directly into `sdot`.
-//! - On Vulkan GPU: coalesced `uvec4` loads map directly to `OpSDotKHR`.
-
 use crate::format::{DATA_ALIGN, align_up};
 
-/// Convert IEEE-754 BF16 bits to f32.
 #[inline]
 pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-/// Convert IEEE-754 binary16 (f16) bits to f32.
 #[inline]
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
@@ -31,7 +14,6 @@ pub fn f16_to_f32(h: u16) -> f32 {
         if mant == 0 {
             f32::from_bits(sign)
         } else {
-            // Subnormal
             let mut m = mant;
             let mut e: i32 = -14;
             while (m & 0x400) == 0 {
@@ -50,7 +32,6 @@ pub fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
-/// Convert f32 to IEEE-754 binary16 (f16) bits (round-to-nearest-even).
 #[inline]
 pub fn f32_to_f16(x: f32) -> u16 {
     let bits = x.to_bits();
@@ -71,7 +52,6 @@ pub fn f32_to_f16(x: f32) -> u16 {
         let m = (mant | 0x80_0000) >> (14 - e);
         return sign | (m as u16);
     }
-    // Round to nearest
     let round = mant + 0x1000;
     if round >= 0x80_0000 {
         let e2 = e + 1;
@@ -93,7 +73,6 @@ pub fn q4_g32_total_bytes(rows: usize, cols: usize) -> usize {
     q4_g32_scales_offset(rows, cols) + rows * (cols / 32) * 2
 }
 
-/// Quantize a single row of `cols` f32 values into Q4_G32 (`qs_row`: `cols/2` bytes, `scales_row`: `cols/32` f16).
 pub fn quantize_row_q4_g32(src: &[f32], qs_row: &mut [u8], scales_row: &mut [u16]) {
     let cols = src.len();
     debug_assert_eq!(cols % 32, 0);
@@ -110,7 +89,6 @@ pub fn quantize_row_q4_g32(src: &[f32], qs_row: &mut [u8], scales_row: &mut [u16
                 amax = a;
             }
         }
-        // Symmetric range [-8, +7] mapped to unsigned [0, 15] via q + 8
         let scale = if amax > 0.0 { amax / 7.0 } else { 0.0 };
         let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
         scales_row[g] = f32_to_f16(scale);
@@ -124,11 +102,6 @@ pub fn quantize_row_q4_g32(src: &[f32], qs_row: &mut [u8], scales_row: &mut [u16
     }
 }
 
-/// Quantize a single row of `cols` f32 values into Q4_G32 with MSE-optimal scale clipping
-/// (grid search over scale multipliers `0.65..=1.05` in 0.05 steps, consistent with stored f16 scale).
-///
-/// The search also tries `max / 8`: weights trained for 4 bits (QAT) already sit on a `max / 7` or `max / 8`
-/// grid (the largest weight is code +7 or -8), so those two scales store them without loss.
 pub fn quantize_row_q4_g32_mse(src: &[f32], qs_row: &mut [u8], scales_row: &mut [u16]) {
     let cols = src.len();
     debug_assert_eq!(cols % 32, 0);
@@ -184,7 +157,6 @@ pub fn quantize_row_q4_g32_mse(src: &[f32], qs_row: &mut [u8], scales_row: &mut 
     }
 }
 
-/// Quantize a full `[rows, cols]` f32 matrix into Q4_G32 SoA byte buffer.
 pub fn quantize_matrix_q4_g32(src: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     assert_eq!(src.len(), rows * cols);
     assert_eq!(cols % 32, 0);
@@ -208,7 +180,6 @@ pub fn quantize_matrix_q4_g32(src: &[f32], rows: usize, cols: usize) -> Vec<u8> 
     out
 }
 
-/// Dequantize a single Q4_G32 row (from row-packed format: `qs_row` + `scales_row` bytes) into `dst`.
 pub fn dequantize_row_q4_g32(qs_row: &[u8], scales_bytes: &[u8], dst: &mut [f32]) {
     let cols = dst.len();
     let n_groups = cols / 32;
@@ -227,8 +198,6 @@ pub fn dequantize_row_q4_g32(qs_row: &[u8], scales_bytes: &[u8], dst: &mut [f32]
     }
 }
 
-/// Quantize a single row of `cols` f32 values into Q8_G32 (`qs_row`: `cols` i8, `scales_row`: `cols/32` f16).
-/// Also returns `sums` (sum of quantized i8 per group, useful for Q4_G32 zero-point correction).
 pub fn quantize_act_q8_g32(src: &[f32], qs_out: &mut [i8], scales_out: &mut [f32], sums_out: &mut [i32]) {
     let cols = src.len();
     debug_assert_eq!(cols % 32, 0);
@@ -257,9 +226,6 @@ pub fn quantize_act_q8_g32(src: &[f32], qs_out: &mut [i8], scales_out: &mut [f32
     }
 }
 
-/// Layout of row-interleaved Q4_G32 for giant lookup tables (embed_tokens, embed_tokens_per_layer)
-/// where each row is read independently by token_id (no cross-row stride seek!).
-/// Row `r` = `[qs: cols/2 bytes][scales: cols/32 * 2 bytes]` (exact contiguous row!).
 #[inline]
 pub fn q4_row_stride_bytes(cols: usize) -> usize {
     cols / 2 + (cols / 32) * 2
@@ -269,7 +235,6 @@ pub fn quantize_row_packed_q4_g32(src: &[f32], out_row: &mut [u8]) {
     quantize_row_packed_q4_g32_with(src, out_row, quantize_row_q4_g32);
 }
 
-/// Like [`quantize_row_packed_q4_g32`], with the clipping search of [`quantize_row_q4_g32_mse`].
 pub fn quantize_row_packed_q4_g32_mse(src: &[f32], out_row: &mut [u8]) {
     quantize_row_packed_q4_g32_with(src, out_row, quantize_row_q4_g32_mse);
 }
@@ -297,14 +262,6 @@ pub fn dequantize_row_packed_q4_g32(row_bytes: &[u8], dst: &mut [f32]) {
     dequantize_row_q4_g32(qs_part, sc_part, dst);
 }
 
-/// `Q2_G32` symmetric 2.5 bpw SoA layout (44.4% smaller than `Q4_G32` for dense trunk / `lm_head`):
-/// - `qs`: `[rows, cols / 4]` bytes (128B aligned). Each 32-element group uses 8 bytes `b[0..8]`:
-///     - bits `[1:0]` = element `j` (`0..8`)
-///     - bits `[3:2]` = element `j + 8` (`8..16`)
-///     - bits `[5:4]` = element `j + 16` (`16..24`)
-///     - bits `[7:6]` = element `j + 24` (`24..32`)
-///   Value `u2 ∈ {0, 1, 2, 3}` decodes symmetrically as `(2 * u2 - 3) * (scale * 0.5) = (u2 - 1.5) * scale`.
-/// - `scales`: starts at `align_up(rows * cols / 4, 128)`, `[rows, cols / 32]` f16 LE.
 #[inline]
 pub fn q2_g32_scales_offset(rows: usize, cols: usize) -> usize {
     align_up((rows * (cols / 4)) as u64, DATA_ALIGN) as usize
@@ -327,7 +284,6 @@ pub fn quantize_row_q2_g32(row: &[f32], qs_dst: &mut [u8], sc_dst: &mut [u16]) {
                 amax = a;
             }
         }
-        // Symmetric levels: {-1.5, -0.5, +0.5, +1.5} * scale => scale = amax / 1.5
         let scale = if amax > 0.0 { amax / 1.5 } else { 0.0 };
         let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
         sc_dst[g] = f32_to_f16(scale);
@@ -358,10 +314,6 @@ pub fn dequantize_row_q2_g32(qs: &[u8], sc_bytes: &[u8], dst: &mut [f32]) {
     }
 }
 
-/// Canonical in-place normalized block-diagonal Sylvester Fast Walsh-Hadamard Transform (`H_B`, `B = 1 << log2_block`).
-///
-/// Orthogonal and symmetric (`H_B · H_B = I`): `dot(W · H, x · H) == dot(W, x)`.
-/// Requires `x.len() % (1 << log2_block) == 0`. `log2_block == 0` is a no-op.
 pub fn fwht_inplace(x: &mut [f32], log2_block: u32) {
     if log2_block == 0 {
         return;
@@ -397,8 +349,6 @@ pub fn fwht_inplace(x: &mut [f32], log2_block: u32) {
     }
 }
 
-/// Apply normalized block-diagonal FWHT (`B = 1 << log2_block`) along the input (cols) dimension
-/// of every row in row-major `w[rows, cols]`.
 pub fn hadamard_rotate_rows(w: &mut [f32], rows: usize, cols: usize, log2_block: u32) {
     assert_eq!(w.len(), rows * cols);
     if log2_block == 0 {
@@ -417,7 +367,6 @@ pub fn hadamard_rotate_rows(w: &mut [f32], rows: usize, cols: usize, log2_block:
     }
 }
 
-/// Find the f16 scale minimizing symmetric 2-bit (`{-1.5, -0.5, +0.5, +1.5} * s`) group MSE.
 #[inline]
 pub(crate) fn find_q2_mse_scale(blk: &[f32]) -> (u16, f32) {
     let mut amax = 0.0f32;
@@ -466,16 +415,13 @@ pub(crate) fn find_q2_mse_scale(blk: &[f32]) -> (u16, f32) {
         }
     }
 
-    // Grid search over amax-based scale multipliers (0.20..=1.05 in 0.05 steps)
     for k in 4..=21 {
         eval_cand(blk, (k as f32 * 0.05) * base_s, &mut best_err, &mut best_h, &mut best_s);
     }
-    // RMS-anchored candidates (critical for heavy-tailed groups with outliers)
     for &m in &[0.55f32, 0.70, 0.85, 0.95, 1.00, 1.05, 1.15, 1.30] {
         eval_cand(blk, m * rms, &mut best_err, &mut best_h, &mut best_s);
     }
 
-    // Up to 2 closed-form Lloyd-Max refinement steps: s* = sum(x * q) / sum(q^2)
     for _ in 0..2 {
         if best_s <= 0.0 {
             break;
@@ -501,8 +447,6 @@ pub(crate) fn find_q2_mse_scale(blk: &[f32]) -> (u16, f32) {
     (best_h, best_s)
 }
 
-/// Quantize a single row of `cols` f32 values into `Q2_G32` using MSE-optimal scale clipping
-/// (same byte layout as [`quantize_row_q2_g32`]).
 pub fn quantize_row_q2_g32_mse(row: &[f32], qs_dst: &mut [u8], sc_dst: &mut [u16]) {
     let cols = row.len();
     debug_assert_eq!(cols % 32, 0);
@@ -530,7 +474,6 @@ pub fn quantize_row_q2_g32_mse(row: &[f32], qs_dst: &mut [u8], sc_dst: &mut [u16
     }
 }
 
-/// Quantize a full `[rows, cols]` f32 matrix into MSE-clipped `Q2_G32` SoA byte buffer.
 pub fn quantize_matrix_q2_g32(w: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     assert_eq!(w.len(), rows * cols);
     assert_eq!(cols % 32, 0);
@@ -560,15 +503,6 @@ pub fn quantize_matrix_q2_g32(w: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     out
 }
 
-/// `Q2_G64` symmetric 2.25 bpw SoA layout (`cols % 64 == 0`):
-/// - `qs`: `[rows, cols / 4]` bytes from offset 0. Per 64-element group, 16 bytes `b[0..16]`:
-///     - bits `[1:0]` = element `j` (`0..16`)
-///     - bits `[3:2]` = element `j + 16` (`16..32`)
-///     - bits `[5:4]` = element `j + 32` (`32..48`)
-///     - bits `[7:6]` = element `j + 48` (`48..64`)
-///   Value `u2 ∈ {0, 1, 2, 3}` decodes symmetrically as `(u2 - 1.5) * scale`.
-/// - `scales`: starts at `align_up(rows * cols / 4, 128)`, `[rows, cols / 64]` f16 LE.
-/// - Total size aligned up to 128 bytes.
 #[inline]
 pub fn q2_g64_scales_offset(rows: usize, cols: usize) -> usize {
     align_up((rows * (cols / 4)) as u64, DATA_ALIGN) as usize
@@ -580,7 +514,6 @@ pub fn q2_g64_total_bytes(rows: usize, cols: usize) -> usize {
     align_up((sc_off + rows * (cols / 64) * 2) as u64, DATA_ALIGN) as usize
 }
 
-/// Quantize a single row of `cols` f32 values into MSE-clipped `Q2_G64` (`cols % 64 == 0`).
 pub fn quantize_row_q2_g64(row: &[f32], qs_dst: &mut [u8], sc_dst: &mut [u16]) {
     let cols = row.len();
     debug_assert_eq!(cols % 64, 0);
@@ -608,7 +541,6 @@ pub fn quantize_row_q2_g64(row: &[f32], qs_dst: &mut [u8], sc_dst: &mut [u16]) {
     }
 }
 
-/// Dequantize a single `Q2_G64` row (`qs`: `cols/4` bytes, `sc_bytes`: `(cols/64)*2` LE f16 bytes) into `dst`.
 pub fn dequantize_row_q2_g64(qs: &[u8], sc_bytes: &[u8], dst: &mut [f32]) {
     let cols = dst.len();
     debug_assert_eq!(cols % 64, 0);
@@ -627,7 +559,6 @@ pub fn dequantize_row_q2_g64(qs: &[u8], sc_bytes: &[u8], dst: &mut [f32]) {
     }
 }
 
-/// Quantize a full `[rows, cols]` f32 matrix into MSE-clipped `Q2_G64` SoA byte buffer.
 pub fn quantize_matrix_q2_g64(w: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     assert_eq!(w.len(), rows * cols);
     assert_eq!(cols % 64, 0);
@@ -657,18 +588,6 @@ pub fn quantize_matrix_q2_g64(w: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     out
 }
 
-/// `Q3_G32` symmetric 8-level 3.500 bpw 3-plane SoA layout (`cols % 32 == 0`, `n_groups = cols / 32`):
-/// - Quantized level `u3 ∈ {0..=7}` decodes as `(u3 as f32 - 3.5) * w_scale`.
-/// - Plane 1 (`lo2_plane`, offset `0`, size `rows * (cols / 4)` bytes):
-///     `lo2[r*(cols/4) + g*8 + j] = (u3[j]&3) | ((u3[j+8]&3)<<2) | ((u3[j+16]&3)<<4) | ((u3[j+24]&3)<<6)`
-/// - Plane 2 (`hi1_plane`, offset `q3_g32_hi1_offset(rows, cols)`, size `rows * (cols / 8)` bytes):
-///     Nibble-paired for 1-cycle HVX `Q6_Wb_vshuffoe_VbVb` and 1-load coalesced Vulkan `uint`:
-///     For `k ∈ 0..4`:
-///       `lo_nib = (msb(2k)<<0) | (msb(2k+8)<<1) | (msb(2k+16)<<2) | (msb(2k+24)<<3)`
-///       `hi_nib = (msb(2k+1)<<0) | (msb(2k+9)<<1) | (msb(2k+17)<<2) | (msb(2k+25)<<3)`
-///       `hi1[r*(cols/8) + g*4 + k] = lo_nib | (hi_nib << 4)`
-/// - Plane 3 (`scales`, offset `q3_g32_scales_offset(rows, cols)`, size `rows * n_groups * 2` bytes, f16 LE).
-/// - Total size: `align_up(sc_off + rows * n_groups * 2, 128)`.
 #[inline]
 pub fn q3_g32_hi1_offset(rows: usize, cols: usize) -> usize {
     align_up((rows * (cols / 4)) as u64, DATA_ALIGN) as usize
@@ -686,7 +605,6 @@ pub fn q3_g32_total_bytes(rows: usize, cols: usize) -> usize {
     align_up((sc_off + rows * (cols / 32) * 2) as u64, DATA_ALIGN) as usize
 }
 
-/// Find the f16 scale minimizing symmetric 3-bit (`{-3.5, -2.5, ..., +3.5} * s`) group MSE.
 #[inline]
 pub(crate) fn find_q3_mse_scale(blk: &[f32]) -> (u16, f32) {
     let mut amax = 0.0f32;
@@ -728,9 +646,6 @@ pub(crate) fn find_q3_mse_scale(blk: &[f32]) -> (u16, f32) {
     (best_h, best_s)
 }
 
-/// Quantize a single row of `cols` f32 values into `Q3_G32` using MSE-optimal scale clipping
-/// (`k ∈ 11..=21` over `0.05 * k * (amax / 3.5)`), storing the rounded f16 scale and quantizing
-/// indices with `f16_to_f32(sc_out[g])` for 100% consistency.
 pub fn quantize_row_q3_g32(src: &[f32], lo2_out: &mut [u8], hi1_out: &mut [u8], sc_out: &mut [u16]) {
     let cols = src.len();
     debug_assert_eq!(cols % 32, 0);
@@ -780,7 +695,6 @@ pub fn quantize_row_q3_g32(src: &[f32], lo2_out: &mut [u8], hi1_out: &mut [u8], 
     }
 }
 
-/// Quantize a full `[rows, cols]` f32 matrix into the 3-plane 128B-aligned `Q3_G32` SoA byte buffer.
 pub fn quantize_matrix_q3_g32(src: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     assert_eq!(src.len(), rows * cols);
     assert_eq!(cols % 32, 0);
@@ -812,7 +726,6 @@ pub fn quantize_matrix_q3_g32(src: &[f32], rows: usize, cols: usize) -> Vec<u8> 
     out
 }
 
-/// Dequantize a single `Q3_G32` row (`sc_f16`: `&[u16]` IEEE-754 f16 bits) into `out`.
 pub fn dequantize_row_q3_g32(lo2: &[u8], hi1: &[u8], sc_f16: &[u16], out: &mut [f32]) {
     let cols = out.len();
     debug_assert_eq!(cols % 32, 0);
@@ -844,7 +757,6 @@ pub fn dequantize_row_q3_g32(lo2: &[u8], hi1: &[u8], sc_f16: &[u16], out: &mut [
     }
 }
 
-/// Dequantize a single `Q3_G32` row where scales are stored as little-endian `f16` bytes (`2 * n_groups`).
 pub fn dequantize_row_q3_g32_bytes(lo2: &[u8], hi1: &[u8], sc_bytes: &[u8], out: &mut [f32]) {
     let cols = out.len();
     debug_assert_eq!(cols % 32, 0);
@@ -889,7 +801,6 @@ mod tests {
         }
     }
 
-    /// Weights trained for 4 bits sit on a grid whose extreme is code +7 or -8; clipping must find it.
     #[test]
     fn q4_g32_mse_stores_qat_weights_without_loss() {
         for (lo, hi) in [(-7i32, 7i32), (-8, 7), (-8, 5)] {
@@ -931,7 +842,6 @@ mod tests {
             let dot_q = dot_u4_i8 - 8 * xsum[g];
             acc += (dot_q as f32) * wsc * xsc[g];
         }
-        // Verify exact match against dequantized Q4 weights * quantized Q8 activations
         let mut w_deq = vec![0.0f32; n];
         dequantize_row_q4_g32(&mat[..n / 2], &mat[sc_off..sc_off + (n / 32) * 2], &mut w_deq);
         let mut ref_deq = 0.0f32;
@@ -990,7 +900,6 @@ mod tests {
             st ^= st << 13;
             st ^= st >> 7;
             st ^= st << 17;
-            // (0, 1]
             (((st >> 40) as u32) as f32 + 1.0) / ((1u32 << 24) as f32 + 1.0)
         };
         let mut out = Vec::with_capacity(n);
@@ -1009,7 +918,6 @@ mod tests {
 
     #[test]
     fn q3_g32_pack_dequant_and_dot_accuracy() {
-        // 1. Exact bit-level verification of lo2 + nibble-paired hi1 for all 32 positions and all 8 levels
         let mut exact_levels = [0.0f32; 32];
         let mut expected_u3 = [0u8; 32];
         for i in 0..32 {
@@ -1022,7 +930,6 @@ mod tests {
         let mut sc = [0u16; 1];
         quantize_row_q3_g32(&exact_levels, &mut lo2, &mut hi1, &mut sc);
         assert_eq!(f16_to_f32(sc[0]), 1.0);
-        // Independently verify every packed bit in lo2 and hi1 against the spec
         for j in 0..8 {
             let exp_lo2 = (expected_u3[j] & 3)
                 | ((expected_u3[j + 8] & 3) << 2)
@@ -1048,7 +955,6 @@ mod tests {
             assert!((deq32[i] - exact_levels[i]).abs() < 1e-6, "deq mismatch at {i}");
         }
 
-        // 2. Multi-row matrix packing, 128B alignment, dot accuracy, and SQNR > 14.0 dB for cols=1536 and cols=2560
         for &cols in &[1536usize, 2560usize] {
             let rows = 4usize;
             let w = gen_gaussian(rows * cols, 0x9e37_79b9_7f4a_7c15 ^ (cols as u64));
@@ -1080,7 +986,6 @@ mod tests {
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
 
-                // Dequantize & measure SQNR
                 let mut w_deq = vec![0.0f32; cols];
                 dequantize_row_q3_g32(lo2_r, hi1_r, &sc_u16, &mut w_deq);
                 let mut w_deq_b = vec![0.0f32; cols];
@@ -1095,7 +1000,6 @@ mod tests {
                     err_pow += e * e;
                 }
 
-                // Exact integer dot product formula: (dot_u3 - 3.5 * xsum) * wsc * xsc
                 let mut acc = 0.0f32;
                 for g in 0..n_groups {
                     let wsc = f16_to_f32(sc_u16[g]);
@@ -1183,7 +1087,6 @@ mod tests {
                     1usize << log2_b
                 );
 
-                // H·H = I
                 let mut hhx = hx.clone();
                 fwht_inplace(&mut hhx, log2_b);
                 let mut err_sq = 0.0f64;
@@ -1198,7 +1101,6 @@ mod tests {
                     1usize << log2_b
                 );
 
-                // dot(W·H, x·H) == dot(W, x)
                 let mut hw = w.clone();
                 hadamard_rotate_rows(&mut hw, 1, n, log2_b);
                 let dot_orig: f64 = w.iter().zip(&x).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
@@ -1216,7 +1118,6 @@ mod tests {
 
     #[test]
     fn q2_g64_bit_layout_and_dot_accuracy() {
-        // Exact bit-level test for all 64 positions
         let mut exact = [0.0f32; 64];
         let mut exp_u2 = [0u8; 64];
         for i in 0..64 {
@@ -1242,7 +1143,6 @@ mod tests {
             assert!((deq[i] - exact[i]).abs() < 1e-6);
         }
 
-        // Matrix packing + Q8_G32 activation dot equivalence
         let rows = 8;
         let cols = 512;
         let w = gen_gaussian(rows * cols, 0x243f_6a88_85a3_08d3);
@@ -1358,10 +1258,8 @@ mod tests {
             }
             _ => unreachable!(),
         }
-        // Weight SQNR in rotated domain equals weight SQNR in original domain because H is orthogonal
         let w_sqnr = sqnr_db(&w_work, &w_deq);
 
-        // Output GEMV SQNR (y = W·x with Q8_G32 activations, as CPU path does)
         let mut y_ref = Vec::with_capacity(xs.len() * rows);
         let mut y_hat = Vec::with_capacity(xs.len() * rows);
         let mut xq = vec![0i8; cols];
@@ -1400,11 +1298,9 @@ mod tests {
         (w_sqnr, y_sqnr)
     }
 
-    /// Generate heavy-tailed matrix (Student-t-like mixture + outlier columns) and heavy-tailed activations.
     fn gen_heavy_tailed_test_data(rows: usize, cols: usize, n_acts: usize) -> (Vec<f32>, Vec<Vec<f32>>) {
         let mut w = gen_gaussian(rows * cols, 0xfeed_face_cafe_babe);
         let g2 = gen_gaussian(rows * cols, 0x1111_2222_3333_4444);
-        // Student-t-like heavy tails (divide by chi-like denominator) + 2% outlier columns (8x)
         for r in 0..rows {
             for c in 0..cols {
                 let idx = r * cols + c;
@@ -1418,7 +1314,6 @@ mod tests {
         let mut xs = Vec::with_capacity(n_acts);
         for a in 0..n_acts {
             let mut x = gen_gaussian(cols, 0xdead_beef_0000_0000 ^ (a as u64 * 0x9e37));
-            // Inject classic LLM outlier activation channels (15x-25x spikes on ~1.5% channels)
             for c in 0..cols {
                 if c % 64 == 7 {
                     x[c] = (if (c + a) % 2 == 0 { 1.0 } else { -1.0 }) * 20.0 + x[c];
@@ -1456,7 +1351,6 @@ mod tests {
         eprintln!("  rot64 MSE     Q3_G32:  W={w_r64_q3:6.2} dB   GEMV={y_r64_q3:6.2} dB");
         eprintln!("  rot128 MSE    Q3_G32:  W={w_r128_q3:6.2} dB   GEMV={y_r128_q3:6.2} dB");
 
-        // Assert rotated MSE Q2 decisively beats unrotated min-max Q2 on both weights and GEMV
         assert!(
             w_r64_g32 > w_mm + 2.0,
             "rot64 MSE Q2_G32 ({w_r64_g32:.2}) should beat unrot minmax ({w_mm:.2}) by >2 dB"
@@ -1517,7 +1411,6 @@ mod tests {
             eprintln!("  rot128 MSE   Q3_G32:  W={w_r128_q3:6.2} dB   GEMV={y_r128_q3:6.2} dB");
         };
 
-        // 1. Gemma-4 E4B BF16 safetensors
         let st_path = Path::new("/srv/code/aegon/.local/models/gemma-4-E4B-it/model.safetensors");
         if st_path.exists() {
             let mut f = File::open(st_path).unwrap();
@@ -1564,7 +1457,6 @@ mod tests {
             }
         }
 
-        // 2. Qwen3.5-4B GGUF
         let gguf_path = Path::new("/srv/code/aegon/.local/models/unsloth/Qwen3.5-4B-Q4_K_M.gguf");
         if gguf_path.exists() {
             let g = GgufFile::open(gguf_path).unwrap();

@@ -1,7 +1,3 @@
-//! Stable C ABI (`libaegon.so` matching `include/aegon.h`).
-//! Supports CPU (`aegon-cpu`), Hexagon v75 NPU (`aegon-hexagon`), Vulkan Compute (`aegon-vulkan`),
-//! and Hybrid (Vulkan prefill + Hexagon decode) backends seamlessly.
-
 pub mod hybrid;
 pub mod hybrid_moe;
 mod multimodal;

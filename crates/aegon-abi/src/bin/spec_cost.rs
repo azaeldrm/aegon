@@ -1,18 +1,3 @@
-//! Measures the real cost of `forward_verify_batch` for B = 1..4 (or `SPEC_BATCHES`, up to 16)
-//! against plain decode.
-//!
-//! Runs a plain greedy decode (recording tokens and exact logits), then replays the same token
-//! stream through interleaved verify batches and commits them all, checking every verified row's
-//! logits BIT-FOR-BIT against plain decode.
-//!
-//! Usage: spec_cost <model> <vulkan|hexagon> [dsp_dir] [tokens] [prompt]
-//! Environment:
-//!   SPEC_BATCHES=1-16   Comma-separated sizes or lo-hi ranges (default: 1-4; max 16)
-//!   SPEC_ROUNDS=<N>     Minimum timed+warmup steps per B when SPEC_BATCHES is set (default: 7)
-//!   SPEC_ARGMAX=1       Also benchmarks the greedy (argmax) API on dense sessions
-//!   SPEC_ARGMAX=2       Adds a fresh session running greedy first, then full-score second
-//!   AEGON_VK_Q4_VERIFY_B16=lane|b8   Select Q4_G32 B=5..16 Vulkan DP4A kernel variant
-
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -50,7 +35,6 @@ fn flush_all() {
     let _ = std::io::stderr().flush();
 }
 
-/// `(median, p10)` in milliseconds.
 fn summary(v: &mut [f64]) -> (f64, f64) {
     if v.is_empty() {
         return (f64::NAN, f64::NAN);
@@ -59,8 +43,6 @@ fn summary(v: &mut [f64]) -> (f64, f64) {
     (v[v.len() / 2], v[v.len() / 10])
 }
 
-/// Parse `SPEC_BATCHES` (e.g. `1-16`, `1,4,8,12,16`, `1-4,8,12,16`).
-/// Returns `(batches_sorted_unique, interleaved_order, explicit_env)`.
 fn parse_spec_batches() -> Result<(Vec<usize>, Vec<usize>, bool), String> {
     let Ok(raw) = std::env::var("SPEC_BATCHES") else {
         return Ok((vec![1, 2, 3, 4], vec![4, 1, 2, 3], false));
@@ -95,7 +77,6 @@ fn parse_spec_batches() -> Result<(Vec<usize>, Vec<usize>, bool), String> {
     if sorted.is_empty() {
         return Err("SPEC_BATCHES produced an empty list".into());
     }
-    // Interleave large and small batch sizes (max, min, max-1, min+1, ...) so thermal drift affects all B evenly.
     let mut order = Vec::with_capacity(sorted.len());
     let mut lo = 0usize;
     let mut hi = sorted.len() - 1;
@@ -154,7 +135,7 @@ macro_rules! measure {
         let target_rounds = if explicit {
             min_rounds * order.len()
         } else {
-            usize::MAX // single pass up to n, matching legacy default
+            usize::MAX
         };
         if explicit {
             eprintln!("[full] running {min_rounds} interleaved rounds x {} sizes ({target_rounds} steps)...", order.len());
@@ -171,7 +152,6 @@ macro_rules! measure {
             }
             let b = order[round % order.len()];
             if at + b > n {
-                // Reuse the recorded token stream seamlessly from the start of generation.
                 s.reset();
                 s.prefill_tokens(ids)?;
                 at = 0;
@@ -210,7 +190,6 @@ macro_rules! measure {
                 flush_all();
             }
         }
-        // The first two steps of each size pay for allocation and warm-up.
         for v in ms.iter_mut().chain([&mut plain]) {
             if v.len() > 2 {
                 v.drain(..2);

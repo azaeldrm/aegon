@@ -1,7 +1,3 @@
-//! Regression tests for MiniCPM5-15B long-context (`pos >= 1288, kv_cap = 2048`)
-//! speculative verification on Hexagon v75 (`Method 8/9/14/15/16/27`) and
-//! `StepLink` (`Method 27`) quiescence + ARM64 cache-coherency invariants.
-
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -18,8 +14,6 @@ fn mailbox() -> Box<StepLinkMem> {
     unsafe { Box::new(std::mem::zeroed()) }
 }
 
-/// Stand-in for DSP `op_step_link_serve` (Method 27) that tracks whether Method 27 is
-/// currently active on `dsp_handle` so tests can assert zero overlap with Method 16.
 fn tracking_fake_dsp(
     mem: usize,
     calls: Arc<AtomicUsize>,
@@ -79,9 +73,6 @@ fn tracking_fake_dsp(
     })
 }
 
-/// Regression check: `Qwen35MoeSessionState::invoke_moe_step` must flush CPU caches for
-/// `miss_ptrs` (`cache_write_back`) before `link.post(...)`, matching `qwen4_moe_dsp/step.rs`,
-/// and both MoE sessions must pause `step_link` before entering batched Method 12/16 paths.
 #[test]
 fn qwen35_moe_step_link_flushes_miss_ptrs_and_quiesces_before_batch() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -176,14 +167,12 @@ fn step_link_pause_prevents_method16_overlap_and_resumes() {
     }
     .unwrap();
 
-    // Pause right after init (matching open_step_link_raw) -> idempotent when called twice.
     link.pause().unwrap();
     assert!(!link.is_serving());
     assert!(!in_flight.load(Ordering::SeqCst));
     link.pause().unwrap();
     assert!(!link.is_serving());
 
-    // Alternate 20 single-token rounds (multiple layers per round) + pause + simulated Method 16.
     for round in 0..20usize {
         for layer in 0..4usize {
             let mut step = [0u8; STEP_BYTES];
@@ -202,7 +191,6 @@ fn step_link_pause_prevents_method16_overlap_and_resumes() {
         assert!(!link.is_serving());
         assert!(!in_flight.load(Ordering::SeqCst));
 
-        // Simulate Method 12/16 running concurrently on the same dsp_handle:
         other_rpc.store(true, Ordering::SeqCst);
         let concurrent = in_flight.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(1));
@@ -212,14 +200,12 @@ fn step_link_pause_prevents_method16_overlap_and_resumes() {
             "Method 27 remained in-flight while Method 16 ran (round {round})"
         );
     }
-    // 1 initial check + 20 resumed rounds = 21 Method 27 invokes total.
     assert_eq!(calls.load(Ordering::SeqCst), 21);
     drop(link);
 }
 
 #[test]
 fn step_link_pause_handles_idle_timeout_race_and_surfaces_0x68_error() {
-    // 1. Idle timeout racing with pause() must return Ok and resume cleanly.
     {
         let mut mem = mailbox();
         let p: *mut StepLinkMem = &mut *mem;
@@ -259,7 +245,6 @@ fn step_link_pause_handles_idle_timeout_race_and_surfaces_0x68_error() {
         drop(link);
     }
 
-    // 2. If Method 27 fails with 0x00000068 (ECONNRESET), error surfaces clearly.
     {
         let mut mem = mailbox();
         let p: *mut StepLinkMem = &mut *mem;
@@ -278,7 +263,7 @@ fn step_link_pause_handles_idle_timeout_race_and_surfaces_0x68_error() {
                     in_flight,
                     overlap,
                     other_rpc,
-                    2, // fail on the 2nd Method 27 call
+                    2,
                     Duration::from_millis(50),
                 ),
             )

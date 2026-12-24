@@ -1,10 +1,5 @@
-//! Reordered attention heads, and expert tensors from Hugging Face checkpoints.
-
 use super::*;
 
-/// Permutation of head dimensions for LFM3 full-attention partial RoPE:
-/// maps source `[0..r_half, half..half+r_half, r_half..half, half+r_half..head_dim]` to `[0..head_dim]`
-/// so Aegon's prefix partial RoPE `(d, d + rotary_dim/2)` with `theta^(rotary_dim/head_dim)` is exact.
 pub(super) fn lfm3_rope_reorder_perm(head_dim: usize, rotary_dim: usize) -> Vec<usize> {
     let half = head_dim / 2;
     let r_half = rotary_dim / 2;

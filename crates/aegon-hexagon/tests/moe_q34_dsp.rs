@@ -157,17 +157,16 @@ fn moe_q34_config_validation_accepts_minicpm5_and_lfm25_and_rejects_bad_shapes()
     bad_hs.hidden_size = 4096;
     assert!(validate_qwen35_hexagon_config(&bad_hs).is_err());
 
-    // C3-01: MoE trunk fixed g_l2_scratch limits (attn_out<=4096, k/v<=2048, shexp<=2048)
     let mut bad_qdim = minicpm5_15b_moe_config();
-    bad_qdim.num_attention_heads = 64; // q_dim = 64 * 128 = 8192 > 4096
+    bad_qdim.num_attention_heads = 64;
     assert!(validate_qwen35_hexagon_config(&bad_qdim).is_err());
 
     let mut bad_kvdim = minicpm5_15b_moe_config();
-    bad_kvdim.num_key_value_heads = 32; // kv_dim = 32 * 128 = 4096 > 2048
+    bad_kvdim.num_key_value_heads = 32;
     assert!(validate_qwen35_hexagon_config(&bad_kvdim).is_err());
 
     let mut bad_shexp = minicpm5_15b_moe_config();
-    bad_shexp.moe.as_mut().unwrap().shared_intermediate = 4096; // > 2048
+    bad_shexp.moe.as_mut().unwrap().shared_intermediate = 4096;
     assert!(validate_qwen35_hexagon_config(&bad_shexp).is_err());
 }
 
@@ -179,7 +178,6 @@ fn minicpm5_15b_vhf_kv_handoff_roundtrip_28_layers() {
     assert_eq!(layout.layers.len(), 28);
     assert_eq!(layout.conv_len, 0);
     assert_eq!(layout.s_len, 0);
-    // 28 layers * 2 (K+V) * 2 kv_heads * 2048 ctx * 128 hd * 2B = 58,720,256 B (~56 MiB)
     assert!(layout.total_bytes >= 58_720_256 && layout.total_bytes < 60 * 1024 * 1024);
     for off in &layout.layers {
         assert!(matches!(off, Qwen35HexLayerOff::FullAttn { .. }));
@@ -207,7 +205,6 @@ fn minicpm5_15b_vhf_kv_handoff_roundtrip_28_layers() {
         src_state.layers.push(LayerState::Kv(kv));
     }
 
-    // 1. Canonical import -> export roundtrip
     let mut hex_buf = vec![0u8; layout.total_bytes];
     import_qwen35_state_into_bytes(&layout, &mut hex_buf, cap, &src_state).unwrap();
     let mut roundtrip = HandoffState::default();
@@ -224,7 +221,6 @@ fn minicpm5_15b_vhf_kv_handoff_roundtrip_28_layers() {
         }
     }
 
-    // 2. Zero-shuffle direct Vhf transfer view import -> byte-exact!
     let vhf_layers = build_qwen35_hexagon_vhf_layers(&layout, &hex_buf, pos).unwrap();
     let view = VhfTransferView {
         arch: "qwen35",
@@ -280,7 +276,6 @@ fn hvx_host_moe_q34_real_archive_experts_match_aegon_core() {
     let hs = 2048usize;
     let inter = 512usize;
 
-    // Deterministic synthetic input vector
     let mut x = vec![0.0f32; hs];
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
     for v in &mut x {
@@ -329,7 +324,6 @@ fn hvx_host_moe_q34_real_archive_experts_match_aegon_core() {
         }
     };
 
-    // Test BOTH real Layer 1 Expert 0 (Q4_G32, fmt=6) AND real Layer 3 Expert 0 (Q3_G32, fmt=7)!
     for &(layer, eid, exp_fmt, is_q3) in &[(1usize, 0usize, 6u32, false), (3usize, 0usize, 7u32, true)] {
         let gv = weights.expert_matrix(&format!("blk.{layer}.ffn_gate_exps.weight"), eid).unwrap();
         let uv = weights.expert_matrix(&format!("blk.{layer}.ffn_up_exps.weight"), eid).unwrap();
@@ -423,7 +417,6 @@ fn minicpm5_15b_q3m_real_archive_contract_and_va_budget() {
     assert_eq!(moe.shared_intermediate, 512);
     assert_eq!(moe.first_moe_layer, 1);
 
-    // Verify Layer 0 dense tensors + Layers 1..27 MoE trunk & mixed Q4/Q3 3D expert tensors
     let mut n_q4_layers = 0usize;
     let mut n_q3_layers = 0usize;
     for l in 0..cfg.num_hidden_layers {
@@ -464,7 +457,6 @@ fn minicpm5_15b_q3m_real_archive_contract_and_va_budget() {
                 assert_eq!(gt.dtype, DType::Q3G32, "layer {l} should be Q3G32");
                 n_q3_layers += 1;
             }
-            // Spot-check zero-copy expert_matrix view
             match weights.expert_matrix(&format!("{p}.ffn_gate_exps.weight"), 0).unwrap() {
                 TensorView::AegonQ4Soa { bytes, .. } if expect_q4 => {
                     assert_eq!(bytes.len(), q4_g32_total_bytes(512, 2048));
@@ -479,11 +471,9 @@ fn minicpm5_15b_q3m_real_archive_contract_and_va_budget() {
     assert_eq!(n_q4_layers, 4);
     assert_eq!(n_q3_layers, 23);
 
-    // Check output_norm + untied output.weight + VA budget at max_ctx=2048
     let _ = weights.read_f32_vec("output_norm.weight").unwrap();
     let lm_sz = weights.q4_soa_size_bytes("output.weight").unwrap() as u64;
     let state_layout = Qwen35HexStateLayout::from_config(&cfg, 2048);
-    // Conservative upper bound on static trunk slabs (~500 MB) + lm_head (~143 MB)
     let est_static = 520 * 1024 * 1024u64 + lm_sz;
     check_qwen35_hexagon_memory_budget(est_static, state_layout.total_bytes as u64, 0).unwrap();
     let va_for_cache = HEXAGON_MAX_MAPPED_RPCMEM_BYTES - est_static - state_layout.total_bytes as u64;

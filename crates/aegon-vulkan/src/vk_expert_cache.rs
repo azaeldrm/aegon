@@ -1,10 +1,3 @@
-//! Reusable bounded Vulkan MoE expert cache (`T1` pinned slabs + `T2` reclaimable RAM tier +
-//! `O_DIRECT` + `L+1` async lookahead prefetch), shared by `qwen4_moe_vk` and `qwen35_vk`.
-//!
-//! Supports both uniform single-pool caches (`ExpertCachePolicy::Single`, exact legacy Qwen4
-//! behavior) and two-size-class pools (`ExpertCachePolicy::TwoPool`, e.g. mixed `Q2_G64`/`Q3_G32`
-//! `.aegon` packs) without wasting pinned GPU slots.
-
 use std::ptr;
 use std::sync::Arc;
 
@@ -32,8 +25,8 @@ use aegon_cpu::pool::CpuPool;
 
 use crate::vk::{VkBuf, VkContext};
 
-pub(crate) const VK_EXPERT_SLAB_BYTES: usize = 112 * 1024 * 1024; // Strictly <= 112 MiB per SSBO for Adreno 750 / Mali!
-pub(crate) const VK_PREFETCH_STG_SLOTS: usize = 16; // Host-visible dGPU staging ring for L+1 async lookahead
+pub(crate) const VK_EXPERT_SLAB_BYTES: usize = 112 * 1024 * 1024;
+pub(crate) const VK_PREFETCH_STG_SLOTS: usize = 16;
 
 #[inline]
 pub(crate) fn lookahead_env_enabled() -> bool {
@@ -133,15 +126,11 @@ impl ExpertFormatLayout {
 }
 
 pub(crate) struct ExpertNames {
-    /// `false` for dense (non-MoE) layers (e.g. layer 0 in MiniCPM5-15B).
     pub has_experts: bool,
     pub is_aegon: bool,
     pub exps_had: u32,
-    /// Per-expert dtype for `.aegon` layers (`len == num_experts`); empty for dense or GGUF layers.
     pub expert_dtypes: Vec<ExpertDType>,
-    /// Bitmask of `1u8 << dt.fmt_id()` present in this `.aegon` layer (`0` for dense or GGUF).
     pub dtype_mask: u8,
-    // GGUF fallback metadata (unused when `is_aegon == true` or `!has_experts`):
     pub gate: String,
     pub up: String,
     pub down: String,
@@ -268,10 +257,6 @@ pub(crate) struct TwoPoolAnalysis {
     pub key_classes: Vec<u8>,
 }
 
-/// Inspect all MoE layers' expert records and determine whether two-size-class pools should
-/// activate: returns `Some` iff all MoE layers are `.aegon` experts and there are **exactly two**
-/// distinct 4 KiB-aligned slot strides across the model (e.g. `Q2_G64` + `Q3_G32`).
-/// Uniform files (1 stride), GGUF files, and 3+-stride files return `None` (exact single-pool).
 pub(crate) fn analyze_vk_expert_size_classes(
     expert_names: &[ExpertNames],
     hs: usize,
@@ -356,14 +341,13 @@ pub(crate) struct VkCacheLayoutPlan {
 pub(crate) struct VkExpertCache {
     pub(crate) vk: Arc<VkContext>,
     pub(crate) slabs: Vec<VkBuf>,
-    pub(crate) slot_locs: Vec<(usize, usize)>, // slot -> (slab_idx, byte_off)
-    pub(crate) slot_strides: Vec<usize>,       // slot -> exact aligned class stride (s0 or s1)
-    pub(crate) staging: VkBuf,                 // Ping-pong host-visible staging for demand misses on dGPU (256B on UMA)
+    pub(crate) slot_locs: Vec<(usize, usize)>,
+    pub(crate) slot_strides: Vec<usize>,
+    pub(crate) staging: VkBuf,
     pub(crate) miss_chunk_cap: usize,
-    pub(crate) slot_stride: usize,             // Max aligned slot stride (staging / T2 stride)
+    pub(crate) slot_stride: usize,
     pub(crate) cache: ExpertCachePolicy,
     pub(crate) two_pool_strides: Option<[usize; 2]>,
-    // L+1 async lookahead + optional single-thread big-core O_DIRECT I/O worker + reclaimable T2 RAM tier
     pub(crate) lookahead: bool,
     pub(crate) direct_file: Option<DirectExpertFile>,
     pub(crate) ram_tier: Option<Arc<MoeRamTier>>,
@@ -371,21 +355,20 @@ pub(crate) struct VkExpertCache {
     layer_expert_dtypes: Vec<Vec<ExpertDType>>,
     layer_gguf_payload_bytes: Vec<usize>,
     pub(crate) prefetch_pool: Option<PrefetchPool>,
-    pub(crate) prefetch_staging: VkBuf, // Host-visible dGPU prefetch staging ring (256B on UMA or lookahead off)
+    pub(crate) prefetch_staging: VkBuf,
     slot_to_pf_stg: Vec<u16>,
     slot_pf_from_t2: Vec<bool>,
     slot_uma_t2_filled: Vec<bool>,
     pf_stg_busy: [bool; VK_PREFETCH_STG_SLOTS],
     pf_stg_to_release: Vec<usize>,
-    pub(crate) active_pf_slots: Vec<(usize, usize, u32)>, // (slot, target_layer, eid)
+    pub(crate) active_pf_slots: Vec<(usize, usize, u32)>,
     pub(crate) gate: PrefetchGate,
     pub(crate) les_stats: PrefetchLesStats,
     last_la_submit: Option<(usize, std::time::Instant)>,
-    // dGPU-only readback staging for demoting evicted VRAM slots into T2 (256B on UMA or T2 off)
     demote_staging: VkBuf,
     demote_cap: usize,
     slot_pending_demote: Vec<Option<(ExpertKey, u8)>>,
-    in_flight_demotes: Vec<(ExpertKey, u8, usize)>, // (old_key, old_freq, demote_stg_off)
+    in_flight_demotes: Vec<(ExpertKey, u8, usize)>,
 }
 
 impl VkExpertCache {
@@ -435,8 +418,6 @@ impl VkExpertCache {
         })
     }
 
-    /// Variant of [`Self::compute_layout_and_plan`] supporting custom `min_slots` (for tiny
-    /// synthetic models with `< 64` total experts) and honoring `ScopedVkUmaOverride` on desktop.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_layout_and_plan_custom(
         hw_is_uma: bool,
@@ -540,7 +521,6 @@ impl VkExpertCache {
         let effective_uma = vk.is_uma
             || aegon_core::mem_guard::vk_shares_system_ram_override() == Some(true);
 
-        // Determine total approved slab byte budget (honoring mem_guard clamping on UMA).
         let mut effective_budget_bytes = (budget.slab_budget_bytes as u64).max(slot_stride as u64);
         let mut shrunk_by_mem_guard = false;
         if effective_uma {
@@ -569,7 +549,6 @@ impl VkExpertCache {
             }
         }
 
-        // Check whether two-size-class pools should activate (mixed .aegon packs with 2 strides).
         let two_pool_analysis = analyze_vk_expert_size_classes(expert_names, hs, moe_inter, num_experts);
 
         let mut slabs: Vec<VkBuf> = Vec::new();
@@ -588,8 +567,6 @@ impl VkExpertCache {
                 read_q3_pool_pct_env(),
             )
         {
-            // Two-pool slab allocation: interleave Pool 0 (small stride s0) and Pool 1 (large
-            // stride s1) so an OOM mid-allocation preserves the target split instead of starving Pool 1.
             let strides = tp_plan.slot_strides;
             let per_slab = tp_plan.slots_per_slab;
             let mut rem = tp_plan.target_slots;
@@ -635,7 +612,6 @@ impl VkExpertCache {
                 }
             }
 
-            // Verify both pools met at least their hard decode floor; otherwise clean up & fail.
             let hard_floor = [
                 top_k
                     .max(1)
@@ -702,7 +678,6 @@ impl VkExpertCache {
                 64 * top_k.max(1),
             ))
         } else {
-            // Exact legacy single-pool slab allocation path (uniform files & GGUF unchanged).
             let mut slab_slot_counts: Vec<usize> = Vec::new();
             if shrunk_by_mem_guard {
                 let total_slots = (effective_budget_bytes as usize / slot_stride).max(1);
@@ -846,10 +821,8 @@ impl VkExpertCache {
             }
         };
         let prefetch_pool = if direct_file.is_some() {
-            // Single dedicated big-core I/O thread serving both demand misses and L+1 prefetches.
             Some(PrefetchPool::new_direct(if lookahead { cap } else { 0 }))
         } else if lookahead {
-            // Legacy mmap / GGUF path unchanged.
             Some(PrefetchPool::new(cap, 2))
         } else {
             None
@@ -924,9 +897,6 @@ impl VkExpertCache {
             .unwrap_or(0)
     }
 
-    /// On dGPU with T2 enabled, issue `cmd_copy(slab -> demote_staging)` for any evicted VRAM
-    /// slots about to be overwritten by `stg_copies`/`pf_stg_copies`, followed by a transfer
-    /// barrier so readback completes before the overwrite. No-op on UMA or when T2 is disabled.
     pub(crate) fn record_dgpu_demote_copies(
         &mut self,
         stg_copies: &[StagingCopy],
@@ -961,9 +931,6 @@ impl VkExpertCache {
         }
     }
 
-    /// After `vk.wait_fence()` completes a GPU batch that ran [`Self::record_dgpu_demote_copies`],
-    /// copy each read-back evicted expert from `demote_staging` into T2, checking `cache.peek`
-    /// so we never create a duplicate with T1.
     pub(crate) fn finish_dgpu_demotes(&mut self) {
         if self.in_flight_demotes.is_empty() {
             return;
@@ -993,9 +960,6 @@ impl VkExpertCache {
         self.in_flight_demotes.clear();
     }
 
-    /// Two-pass UMA T2 resolution for a set of `(caller_idx, slot, eid)` misses:
-    /// resolves T2-present keys first (swap/take_into) so demoting T2-miss victims can never
-    /// self-evict a sibling T2 hit in the same layer/wave!
     fn resolve_uma_misses_against_t2(
         &self,
         layer: usize,
@@ -1123,8 +1087,6 @@ impl VkExpertCache {
         (cap / 2).max(16).min(cap).min(512)
     }
 
-    /// Partition `unique_eids` of `layer` into waves guaranteed to fit inside `self.cache`
-    /// (respecting per-class pool capacities in `TwoPool` mode as well as tiny caches).
     pub(crate) fn partition_waves(&self, layer: usize, unique_eids: &[usize]) -> Vec<Vec<usize>> {
         if unique_eids.is_empty() {
             return Vec::new();
@@ -1216,7 +1178,6 @@ impl VkExpertCache {
         }
     }
 
-    /// Release dGPU prefetch staging slots after the GPU batch that copied from them has completed.
     #[inline]
     pub(crate) fn release_pf_staging(&mut self) {
         for s in self.pf_stg_to_release.drain(..) {
@@ -1224,7 +1185,6 @@ impl VkExpertCache {
         }
     }
 
-    /// Release dGPU staging index associated with `slot` (no-op on UMA).
     #[inline]
     fn release_pf_slot_staging(&mut self, slot: usize) {
         let s = self.slot_to_pf_stg[slot];
@@ -1234,7 +1194,6 @@ impl VkExpertCache {
         }
     }
 
-    /// Return a dGPU T2-sourced prefetch sitting in `prefetch_staging` back to T2 before cancelling.
     fn return_t2_pf_staging(&self, slot: usize) {
         let s = self.slot_to_pf_stg[slot];
         if s != u16::MAX
@@ -1255,7 +1214,6 @@ impl VkExpertCache {
         }
     }
 
-    /// Cancel and wait for ALL in-flight prefetches (safe before `reset()`, `Drop`, or capacity recovery).
     pub(crate) fn cancel_all_prefetches(&mut self) {
         if self.prefetch_pool.is_some() {
             let drained: Vec<(usize, usize, u32)> = self.active_pf_slots.drain(..).collect();
@@ -1297,7 +1255,6 @@ impl VkExpertCache {
         self.release_pf_staging();
     }
 
-    /// LES Rule 1 (start-of-layer prefetch hygiene, **100% non-blocking**).
     pub(crate) fn prepare_layer_prefetches(&mut self, layer: usize, picked_eids: &[u32]) {
         if let Some((tgt, t0)) = self.last_la_submit
             && tgt == layer
@@ -1422,7 +1379,6 @@ impl VkExpertCache {
         }
     }
 
-    /// Release remaining T1 and T2 prediction protections for `layer` once `layer` has planned.
     #[inline]
     pub(crate) fn retire_layer_predictions(&mut self, layer: usize) {
         let _ = self.cache.retire_predicted_for_layer(layer);
@@ -1431,7 +1387,6 @@ impl VkExpertCache {
         }
     }
 
-    /// Non-blocking harvest of finished or queued-stale prefetches from layers `<= cur_layer`.
     pub(crate) fn retire_stale_prefetches(&mut self, cur_layer: usize) {
         if self.active_pf_slots.is_empty() || self.prefetch_pool.is_none() {
             return;
@@ -1506,7 +1461,6 @@ impl VkExpertCache {
         }
     }
 
-    /// Submit a single non-resident flash prefetch for `(target_layer, eid_u32)`.
     fn submit_one_flash_prefetch(
         &mut self,
         weights: &WeightSource,
@@ -1546,7 +1500,6 @@ impl VkExpertCache {
             )
         };
 
-        // Demote any displaced T1 victim to T2 before overwriting (UMA directly; dGPU deferred).
         if let Some(ref t2) = self.ram_tier {
             if is_uma {
                 if let Some(ev) = ev_opt {
@@ -1627,7 +1580,6 @@ impl VkExpertCache {
         }
     }
 
-    /// Submit confidence-gated `L+1` async prefetches (LES Rules 2 & 3).
     pub(crate) fn submit_lookahead_prefetches(
         &mut self,
         weights: &WeightSource,
@@ -1684,7 +1636,6 @@ impl VkExpertCache {
         self.last_la_submit = Some((target_layer, std::time::Instant::now()));
     }
 
-    /// LES Rule 4 (prediction-guided warm-up at the end of prefill).
     pub(crate) fn submit_warmup_prefetches(
         &mut self,
         weights: &WeightSource,
@@ -1770,7 +1721,6 @@ impl VkExpertCache {
             .observe_protected(self.cache.pred_protected_count(), t2_prot);
     }
 
-    /// Complete a demanded `PrefetchPending(slot)` according to the ownership handoff protocol.
     pub(crate) fn finish_pending_slot(
         &mut self,
         weights: &WeightSource,
@@ -1922,8 +1872,6 @@ impl VkExpertCache {
         Ok(())
     }
 
-    /// Phase 1 (< 2 us, zero blocking I/O): resolve `top_k <= 64` experts through
-    /// `ExpertCachePolicy::plan_single`. Returns `hit_mask: u64` and fills `out_jobs`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_resolve(
         &mut self,
@@ -2097,7 +2045,6 @@ impl VkExpertCache {
         Ok(hit_mask)
     }
 
-    /// Resolve a wave of grouped batch assignments through `ExpertCachePolicy::plan_grouped`.
     pub(crate) fn plan_grouped_wave(
         &mut self,
         layer: usize,
@@ -2137,8 +2084,6 @@ impl VkExpertCache {
         Ok(())
     }
 
-    /// Build CPU `MissJob`s and dGPU `stg_copies` for a chunk of missed groups (`<= miss_chunk_cap`)
-    /// using ping-pong staging bank `bank` (`0` or `1`, unused on UMA).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_grouped_miss_chunk(
         &mut self,
@@ -2228,8 +2173,6 @@ impl VkExpertCache {
         Ok(())
     }
 
-    /// Execute demand miss jobs via the dedicated `O_DIRECT` thread (for 4 KiB-aligned `.aegon`)
-    /// or multi-threaded `CpuPool` mmap copy (legacy / GGUF).
     pub(crate) fn execute_miss_jobs(&mut self, pool: &CpuPool, jobs: &[MissJob]) -> Result<(), String> {
         if jobs.is_empty() {
             return Ok(());

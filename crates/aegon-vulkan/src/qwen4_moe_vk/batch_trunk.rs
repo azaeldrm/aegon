@@ -1,12 +1,6 @@
-//! Batched trunk layers: matmul dispatch, hyper-connection mixing, attention and recurrent layers.
-
 use super::*;
 
 impl Qwen4MoeVulkanSession {
-    /// Whether to use INT8 DP4A Q8-quantized activations in batched Qwen4 MoE prefill (`B >= 8`).
-    /// Off by default because Qwen4-35B-A3B has 40 layers of 256-expert top-8 routing where Q8
-    /// activation noise flips marginal router choices; opt-in via `AEGON_VK_MOE_DP4A=1`.
-    /// Speculative verify (`B <= 4`) ALWAYS uses exact FP32 multi-token GEMM for lossless `--temp 0`.
     #[inline]
     pub(super) fn use_moe_dp4a(vk: &VkContext, b_u: u32) -> bool {
         b_u >= 8
@@ -25,8 +19,6 @@ impl Qwen4MoeVulkanSession {
     fn mat_uses_dp4a(vk: &VkContext, m: &MatSlice, b_u: u32) -> bool {
         match m.kind {
             MatKind::Q4G32 => Self::use_q4_dp4a(vk, b_u),
-            // Keep DP4A for prefill (b_u >= 8) so Q3/Q2-trunk prefill speed is preserved;
-            // speculative verify (b_u < 8) always uses exact FP32 activations.
             _ => b_u >= 8 && m.needs_dp4a_quant(vk, b_u),
         }
     }
@@ -506,7 +498,6 @@ impl Qwen4MoeVulkanSession {
         let kv_dim = (cfg.num_key_value_heads * cfg.head_dim) as u32;
         let eps = cfg.rms_norm_eps;
 
-        // 1. Batched HC Attn mix -> ws.off_mixed [B, hs] + ws.off_hc_inj [B, hc]
         self.record_hc_mix_batch(
             ws,
             b_u,
@@ -517,7 +508,6 @@ impl Qwen4MoeVulkanSession {
             true,
         )?;
 
-        // 2. DeltaNet or Full GQA
         match &layer.spec {
             VkQwen4Spec::DeltaNet {
                 qkv_gate,
@@ -559,7 +549,6 @@ impl Qwen4MoeVulkanSession {
                 vk.barrier();
 
                 if let Some(sbufs) = snap_bufs {
-                    // Speculative verify path: step token-by-token and snapshot DeltaNet state after t = 0..b-2
                     let c_bytes = (cfg.ssm_conv_kernel - 1) * (qkv_dim as usize) * 4;
                     let s_bytes =
                         cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim() * 4;
@@ -634,7 +623,6 @@ impl Qwen4MoeVulkanSession {
                         }
                     }
                 } else {
-                    // Batched prefill path: ONE strided Conv1D+SiLU+Z-extract + ONE L1/L2-resident DeltaNet!
                     vk.dispatch(
                         &vk.p_qwen4_conv_silu,
                         &[&ws.act_buf, slab, &self.state_buf, &ws.act_buf],
@@ -810,8 +798,6 @@ impl Qwen4MoeVulkanSession {
                         scale: 1.0 / (cfg.head_dim as f32).sqrt(),
                     },
                     b_u,
-                    // Same split as plain decode, also for prefill: batched and
-                    // token-by-token prompts must give identical results.
                     None,
                 )?;
                 vk.barrier();
@@ -832,7 +818,6 @@ impl Qwen4MoeVulkanSession {
             }
         }
 
-        // 3. Inject attn output into 4 HC streams
         vk.dispatch(
             &vk.p_hc_ops_batch,
             &[&ws.act_buf, &ws.meta_buf],
@@ -856,7 +841,6 @@ impl Qwen4MoeVulkanSession {
         )?;
         vk.barrier();
 
-        // 4. Batched HC FFN mix -> ws.off_mixed [B, hs] + ws.off_hc_inj [B, hc]
         self.record_hc_mix_batch(
             ws,
             b_u,
@@ -867,7 +851,6 @@ impl Qwen4MoeVulkanSession {
             true,
         )?;
 
-        // 5. Batched Router (exact F32 -> ws.io_buf) + Shared Expert gate scalar (exact F32 -> ws.io_buf)
         vk.dispatch(
             &vk.p_f32_gemv,
             &[slab, &ws.act_buf, &ws.io_buf],
@@ -907,7 +890,6 @@ impl Qwen4MoeVulkanSession {
             );
         } else if self.lookahead && l + 1 < cfg.num_hidden_layers {
             vk.barrier_transfer();
-            // Copy representative token's HC-mixed hidden state (token 0 for verify B<=4, last token for prefill)
             let rep_tok = if b_u <= 4 { 0 } else { b_u - 1 };
             vk.cmd_copy(
                 &ws.act_buf,

@@ -1,7 +1,3 @@
-//! Qwen4-35B-A3B MoE (+ 20B Engram PLE + 4-stream Hyper-Connections) exact CPU inference engine.
-//! Supports 30 Gated DeltaNet (`sigmoid` gate) + 10 Full GQA layers, 256-expert Top-8 MoE + gated
-//! shared expert, and zero-copy `mmap` multi-shard GGUF (`Q2_K` / `Q8_0` / `BF16` / `IQ4_NL`).
-
 use std::sync::Arc;
 
 use aegon_core::config::Qwen4MoeConfig;
@@ -61,7 +57,6 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
-/// Grouped RMSNorm: applies `hc_count` independent RMSNorms of width `group_size` (2048).
 #[inline]
 fn group_rmsnorm(x: &[f32], weight: &[f32], group_size: usize, eps: f32, out: &mut [f32]) {
     let n_groups = x.len() / group_size;
@@ -76,7 +71,6 @@ fn group_rmsnorm(x: &[f32], weight: &[f32], group_size: usize, eps: f32, out: &m
     }
 }
 
-/// Apply standard half-split RoPE to the first `rotary_dim` dimensions of `vec` (rest are NoPE).
 #[inline]
 fn apply_partial_rope(vec: &mut [f32], rotary_dim: usize, cos: &[f32], sin: &[f32]) {
     let half = rotary_dim / 2;
@@ -91,32 +85,32 @@ fn apply_partial_rope(vec: &mut [f32], rotary_dim: usize, cos: &[f32], sin: &[f3
 }
 
 struct PleLayerWeights {
-    key_proj: String,   // [2048 -> 8192]
-    value_proj: String, // [2048 -> 2048]
+    key_proj: String,
+    value_proj: String,
     norm_key: Vec<f32>,
     norm_query: Vec<f32>,
     norm_conv: Vec<f32>,
-    conv1d: Vec<f32>,   // [8192 * 4] (dequantized from BF16 once at load)
+    conv1d: Vec<f32>,
 }
 
 enum LayerSpec {
     DeltaNet {
-        attn_qkv_gate: String,  // [2048 -> 12288] = [Q(2048), K(2048), V(4096), Z(4096)]
+        attn_qkv_gate: String,
         in_had: u32,
-        ssm_beta_alpha: Vec<f32>, // [64 * 2048], always F32, never rotated
-        ssm_out: String,          // [4096 -> 2048]
+        ssm_beta_alpha: Vec<f32>,
+        ssm_out: String,
         out_had: u32,
-        ssm_conv1d: Vec<f32>,   // [qkv_dim * 4]
-        ssm_a: Vec<f32>,        // [32], already negative (-exp(A_log)) in GGUF
-        ssm_dt_bias: Vec<f32>,  // [32]
-        ssm_norm: Vec<f32>,     // [128]
+        ssm_conv1d: Vec<f32>,
+        ssm_a: Vec<f32>,
+        ssm_dt_bias: Vec<f32>,
+        ssm_norm: Vec<f32>,
     },
     FullAttn {
-        attn_q: String, // [2048 -> 8192] = per-head [q(256), gate(256)]
-        attn_k: String, // [2048 -> 512]
-        attn_v: String, // [2048 -> 512]
+        attn_q: String,
+        attn_k: String,
+        attn_v: String,
         in_had: u32,
-        attn_o: String, // [4096 -> 2048]
+        attn_o: String,
         out_had: u32,
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
@@ -130,24 +124,23 @@ enum LayerSpec {
 struct Qwen4MoeLayer {
     ple: Option<PleLayerWeights>,
     hc_attn_norm: Vec<f32>,
-    hc_attn_down_inject: String, // [8192 -> 260]
-    hc_attn_up: String,          // [256 -> 8192]
+    hc_attn_down_inject: String,
+    hc_attn_up: String,
     spec: LayerSpec,
     hc_ffn_norm: Vec<f32>,
-    hc_ffn_down_inject: String, // [8192 -> 260]
-    hc_ffn_up: String,          // [256 -> 8192]
-    // MoE router + 256 routed experts + gated shared expert
-    router: Vec<f32>,         // [256 * 2048], always F32, never rotated
-    ffn_gate_exps: String,    // 3D [2048, 512, 256] (GGUF)
-    ffn_up_exps: String,      // 3D [2048, 512, 256] (GGUF)
-    ffn_down_exps: String,    // 3D [512, 2048, 256] (GGUF)
-    has_aegon_exps: bool,     // blk.{l}.exps_* in .aegon (homogeneous or mixed)
-    exps_had: u32,            // shared had_log2 on blk.{l}.exps_* (0 for GGUF / unrotated)
-    shexp_gate_inp: Vec<f32>, // [2048]
-    shexp_gate: String,       // [2048 -> 512]
-    shexp_up: String,         // [2048 -> 512]
+    hc_ffn_down_inject: String,
+    hc_ffn_up: String,
+    router: Vec<f32>,
+    ffn_gate_exps: String,
+    ffn_up_exps: String,
+    ffn_down_exps: String,
+    has_aegon_exps: bool,
+    exps_had: u32,
+    shexp_gate_inp: Vec<f32>,
+    shexp_gate: String,
+    shexp_up: String,
     shexp_in_had: u32,
-    shexp_down: String,       // [512 -> 2048]
+    shexp_down: String,
     shexp_down_had: u32,
 }
 
@@ -307,8 +300,8 @@ impl Qwen4MoeCpuModel {
 }
 
 struct DeltaNetState {
-    conv_hist: Vec<f32>, // [(kernel - 1) * qkv_dim]
-    s_mat: Vec<f32>,     // [n_v_heads * d_k * d_v]
+    conv_hist: Vec<f32>,
+    s_mat: Vec<f32>,
 }
 
 struct FullAttnState {
@@ -322,16 +315,13 @@ enum LayerState {
 }
 
 struct PleState {
-    prev_tokens: [u32; 2], // [t-2, t-1], initialized to ple_eos_token_id
-    conv_hist: Vec<f32>,   // [short_conv_state_len * hc_hs] ring buffer
+    prev_tokens: [u32; 2],
+    conv_hist: Vec<f32>,
     ring_pos: usize,
     state_len: usize,
     dilation: usize,
 }
 
-/// Run Top-K `.aegon` MoE experts (`Q2_G64`, `Q2_G32`, `Q3_G32`, `Q4_G32`, homogeneous or
-/// per-expert mixed via `blk.{layer}.exps_map`) in parallel across `CpuPool`.
-/// `xq/xsc/xsum` must already be rotated with `had_log2` (once per layer); down input is rotated per expert.
 pub fn run_aegon_moe_experts_parallel(
     pool: &CpuPool,
     weights: &WeightSource,
@@ -493,8 +483,6 @@ pub fn run_aegon_moe_experts_parallel(
     Ok(())
 }
 
-/// Shared helper to run Top-K routed experts in parallel across `CpuPool` threads
-/// (1 expert per thread when `top_k == 8`, zero barriers between gate/up/down!).
 pub fn run_moe_experts_parallel(
     pool: &CpuPool,
     weights: &WeightSource,
@@ -508,8 +496,8 @@ pub fn run_moe_experts_parallel(
     xsum: &[i32],
     inter: usize,
     hs: usize,
-    expert_outs: &mut [f32], // [top_k * hs]
-    out_sum: &mut [f32],     // [hs], accumulated into!
+    expert_outs: &mut [f32],
+    out_sum: &mut [f32],
 ) -> Result<(), String> {
     let top_k = selected.len();
     let mut gate_views = Vec::with_capacity(top_k);
@@ -546,7 +534,6 @@ pub fn run_moe_experts_parallel(
 
         let mut k = tid;
         while k < c.top_k {
-            // 1. gate + up + silu(gate) * up
             if let (
                 TensorView::Gguf { ggml_type: gt, bytes: gb, cols: gc, .. },
                 TensorView::Gguf { ggml_type: ut, bytes: ub, cols: uc, .. },
@@ -611,45 +598,39 @@ pub struct Qwen4MoeCpuSession {
     pool: CpuPool,
     states: Vec<LayerState>,
     ple_state: Option<PleState>,
-    // 4-stream Hyper-Connection state [hc_count * hidden_size = 8192]
     h_streams: Vec<f32>,
     hc_norm_buf: Vec<f32>,
-    hc_down_inj: Vec<f32>, // [hc_lowrank + hc_count = 260]
-    hc_down_act: Vec<f32>, // [hc_lowrank = 256]
-    hc_up_buf: Vec<f32>,   // [8192]
-    mixed_in: Vec<f32>,    // [2048]
-    // PLE scratch
-    ple_emb: Vec<f32>,     // [2048]
-    ple_key: Vec<f32>,     // [8192]
-    ple_key_n: Vec<f32>,   // [8192]
-    ple_query_n: Vec<f32>, // [8192]
-    ple_val: Vec<f32>,     // [2048]
-    ple_gv: Vec<f32>,      // [8192]
-    ple_gv_n: Vec<f32>,    // [8192]
-    // DeltaNet scratch
-    qkv_gate_buf: Vec<f32>, // [12288]
-    beta_alpha: Vec<f32>,   // [64]
-    conv_out: Vec<f32>,     // [8192]
-    ssm_y: Vec<f32>,        // [4096]
-    // Full GQA scratch
-    q_gate_buf: Vec<f32>, // [8192]
-    q_buf: Vec<f32>,      // [4096]
-    gate_attn: Vec<f32>,  // [4096]
-    k_buf: Vec<f32>,      // [512]
-    v_buf: Vec<f32>,      // [512]
-    attn_out: Vec<f32>,   // [4096]
-    sublayer_out: Vec<f32>, // [2048]
-    // MoE scratch
-    router_logits: Vec<f32>, // [256]
-    shexp_gate: Vec<f32>,    // [512]
-    shexp_up: Vec<f32>,      // [512]
-    shexp_down: Vec<f32>,    // [2048]
-    expert_outs: Vec<f32>,   // [8 * 2048]
+    hc_down_inj: Vec<f32>,
+    hc_down_act: Vec<f32>,
+    hc_up_buf: Vec<f32>,
+    mixed_in: Vec<f32>,
+    ple_emb: Vec<f32>,
+    ple_key: Vec<f32>,
+    ple_key_n: Vec<f32>,
+    ple_query_n: Vec<f32>,
+    ple_val: Vec<f32>,
+    ple_gv: Vec<f32>,
+    ple_gv_n: Vec<f32>,
+    qkv_gate_buf: Vec<f32>,
+    beta_alpha: Vec<f32>,
+    conv_out: Vec<f32>,
+    ssm_y: Vec<f32>,
+    q_gate_buf: Vec<f32>,
+    q_buf: Vec<f32>,
+    gate_attn: Vec<f32>,
+    k_buf: Vec<f32>,
+    v_buf: Vec<f32>,
+    attn_out: Vec<f32>,
+    sublayer_out: Vec<f32>,
+    router_logits: Vec<f32>,
+    shexp_gate: Vec<f32>,
+    shexp_up: Vec<f32>,
+    shexp_down: Vec<f32>,
+    expert_outs: Vec<f32>,
     scores: Vec<f32>,
     qsa_q_buf: Vec<f32>,
     qsa_k_buf: Vec<f32>,
     qsa_indices: Vec<usize>,
-    // Quantized activation scratch (covers up to 8192)
     rot_buf: Vec<f32>,
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
@@ -792,7 +773,6 @@ impl Qwen4MoeCpuSession {
         );
     }
 
-    /// Hyper-Connection pre-mix: computes `self.mixed_in` (`[hs]`) and returns `inj_weights` (`[hc_count]`).
     fn run_hc_mix(
         &mut self,
         weights: &WeightSource,
@@ -855,7 +835,6 @@ impl Qwen4MoeCpuSession {
             &mut self.hc_up_buf,
         );
 
-        // mixed_in[d] = mean_{s=0..hc}(sigmoid(up[s*hs + d]) * hc_norm[s*hs + d])
         self.mixed_in.fill(0.0);
         for s in 0..hc {
             let off = s * hs;
@@ -884,7 +863,6 @@ impl Qwen4MoeCpuSession {
         let t1 = ple_st.prev_tokens[1] as u64;
         let t2 = ple_st.prev_tokens[0] as u64;
 
-        // Update 2-token history (reset after EOS per _shift_right_ignore_eos)
         if token_id == cfg.ple_eos_token_id {
             ple_st.prev_tokens = [cfg.ple_eos_token_id; 2];
         } else {
@@ -892,7 +870,6 @@ impl Qwen4MoeCpuSession {
             ple_st.prev_tokens[1] = token_id;
         }
 
-        // Hash 8 bigrams + 8 trigrams -> gather 16 rows x 128 dims from 20B Engram table
         let m0 = cfg.ple_layer_multipliers[0];
         let m1 = cfg.ple_layer_multipliers[1];
         let m2 = cfg.ple_layer_multipliers[2];
@@ -917,7 +894,6 @@ impl Qwen4MoeCpuSession {
             )?;
         }
 
-        // key = group_rmsnorm(ple_key(emb), norm_key), val = ple_value(emb), query = group_rmsnorm(H, norm_query)
         let emb_dim = self.ple_emb.len();
         quantize_act_q8_g32(
             &self.ple_emb,
@@ -967,11 +943,10 @@ impl Qwen4MoeCpuSession {
 
         group_rmsnorm(&self.ple_gv, &ple_w.norm_conv, hs, eps, &mut self.ple_gv_n);
 
-        // Dilated causal depthwise Conv1D (kernel=4, dilation=3) + SiLU -> H += gv + conv
         let ple_st = self.ple_state.as_mut().unwrap();
-        let k_sz = cfg.ple_conv_kernel; // 4
-        let dil = ple_st.dilation;      // 3
-        let st_len = ple_st.state_len;  // 9
+        let k_sz = cfg.ple_conv_kernel;
+        let dil = ple_st.dilation;
+        let st_len = ple_st.state_len;
         let r0 = ple_st.ring_pos;
         let r1 = (r0 + dil) % st_len;
         let r2 = (r0 + 2 * dil) % st_len;
@@ -985,7 +960,6 @@ impl Qwen4MoeCpuSession {
             self.h_streams[c] += self.ple_gv[c] + silu(conv);
         }
 
-        // Write current gv_n into ring buffer slot r0 and advance
         ple_st.conv_hist[r0 * hc_hs..(r0 + 1) * hc_hs].copy_from_slice(&self.ple_gv_n);
         ple_st.ring_pos = (r0 + 1) % st_len;
         Ok(())
@@ -1002,7 +976,6 @@ impl Qwen4MoeCpuSession {
         let hc = cfg.hc_count;
         let eps = cfg.rms_norm_eps;
 
-        // 1. Token embedding -> repeat across 4 Hyper-Connection streams
         model
             .weights
             .lookup_row_f32("token_embd.weight", token_id as usize, &mut self.mixed_in)?;
@@ -1010,7 +983,6 @@ impl Qwen4MoeCpuSession {
             self.h_streams[s * hs..(s + 1) * hs].copy_from_slice(&self.mixed_in);
         }
 
-        // Precompute RoPE cos/sin for Full Attention layers
         let pos_f = pos as f32;
         for (i, &inv_f) in model.inv_freq.iter().enumerate() {
             let ang = pos_f * inv_f;
@@ -1018,16 +990,13 @@ impl Qwen4MoeCpuSession {
             self.sin_buf[i] = ang.sin();
         }
 
-        // 2. 40 Hybrid MoE Layers
         for l in 0..cfg.num_hidden_layers {
             let layer = &model.layers[l];
 
-            // 2a. Optional 20B Engram PLE injection (before attn HC at layer 1)
             if let Some(ple_w) = &layer.ple {
                 self.run_ple_layer(token_id, ple_w)?;
             }
 
-            // 2b. Attention Hyper-Connection mix
             let attn_inj = self.run_hc_mix(
                 &model.weights,
                 &layer.hc_attn_norm,
@@ -1036,7 +1005,6 @@ impl Qwen4MoeCpuSession {
                 true,
             )?;
 
-            // 2c. Gated DeltaNet or Full GQA
             match (&layer.spec, &mut self.states[l]) {
                 (
                     LayerSpec::DeltaNet {
@@ -1060,7 +1028,6 @@ impl Qwen4MoeCpuSession {
                     let d_k = cfg.ssm_state_size;
                     let d_v = cfg.ssm_v_head_dim();
 
-                    // Unrotated F32 beta/alpha projection
                     f32_gemv(ssm_beta_alpha, 2 * n_vh, hs, &self.mixed_in, &mut self.beta_alpha);
 
                     prep_act_rot(
@@ -1085,7 +1052,6 @@ impl Qwen4MoeCpuSession {
                     let beta_raw = &self.beta_alpha[0..n_vh];
                     let alpha_raw = &self.beta_alpha[n_vh..2 * n_vh];
 
-                    // Causal depthwise Conv1D (kernel=4) + SiLU
                     let hist_len = k_sz - 1;
                     for c in 0..qkv_dim {
                         let w = &ssm_conv1d[c * k_sz..(c + 1) * k_sz];
@@ -1102,7 +1068,6 @@ impl Qwen4MoeCpuSession {
                     dn.conv_hist[(hist_len - 1) * qkv_dim..hist_len * qkv_dim]
                         .copy_from_slice(qkv_raw);
 
-                    // Split Q, K, V
                     let qk_dim = n_kh * d_k;
                     let q_all = &self.conv_out[0..qk_dim];
                     let k_all = &self.conv_out[qk_dim..2 * qk_dim];
@@ -1116,7 +1081,7 @@ impl Qwen4MoeCpuSession {
                     let mut norm_h = [0.0f32; 128];
 
                     for h in 0..n_vh {
-                        let kh = h % n_kh; // GGUF tiled V-head mapping
+                        let kh = h % n_kh;
                         let q_src = &q_all[kh * d_k..(kh + 1) * d_k];
                         let k_src = &k_all[kh * d_k..(kh + 1) * d_k];
                         let v_src = &v_all[h * d_v..(h + 1) * d_v];
@@ -1164,7 +1129,6 @@ impl Qwen4MoeCpuSession {
                             }
                         }
 
-                        // CRITICAL QWEN4 DIFFERENCE: output_gate_type = "sigmoid" (NOT silu!)
                         rmsnorm(&out_h[..d_v], ssm_norm, eps, &mut norm_h[..d_v]);
                         let z_h = &z_buf[h * d_v..(h + 1) * d_v];
                         let y_dst = &mut self.ssm_y[h * d_v..(h + 1) * d_v];
@@ -1211,7 +1175,6 @@ impl Qwen4MoeCpuSession {
                     let n_kv = cfg.num_key_value_heads;
                     let q_dim = n_heads * hd;
 
-                    // Update QSA Indexer compressed key groups with unrotated mixed_in (if present)
                     if !idx_k_norm.is_empty() && model.weights.has_tensor(idx_k_proj) {
                         prep_act_rot(
                             &self.mixed_in[..hs],
@@ -1230,7 +1193,6 @@ impl Qwen4MoeCpuSession {
                         fa.indexer.push_key(pos, &self.qsa_k_buf, idx_k_norm, cfg.rotary_dim, &model.inv_freq, eps);
                     }
 
-                    // Shared input rotation (once) + Q8 quant for Q, K, V
                     prep_act_rot(
                         &self.mixed_in[..hs],
                         *in_had,
@@ -1277,7 +1239,6 @@ impl Qwen4MoeCpuSession {
                         self.k_buf[kh * hd..(kh + 1) * hd].copy_from_slice(&tmp[..hd]);
                     }
 
-                    // Store K/V into lazily paged Q8_G32 KV cache (3.8x smaller than F32!)
                     fa.kv.write(pos, &self.k_buf, &self.v_buf);
 
                     let seq_len = pos + 1;
@@ -1363,7 +1324,6 @@ impl Qwen4MoeCpuSession {
                 _ => unreachable!(),
             }
 
-            // 2d. Inject attention output into 4 Hyper-Connection streams
             for s in 0..hc {
                 let w = attn_inj[s];
                 let off = s * hs;
@@ -1372,7 +1332,6 @@ impl Qwen4MoeCpuSession {
                 }
             }
 
-            // 2e. FFN Hyper-Connection mix
             let ffn_inj = self.run_hc_mix(
                 &model.weights,
                 &layer.hc_ffn_norm,
@@ -1381,7 +1340,6 @@ impl Qwen4MoeCpuSession {
                 true,
             )?;
 
-            // 2f. Sparse MoE Router (always unrotated F32 -> softmax -> Top-8 -> normalize)
             f32_gemv(&layer.router, cfg.num_experts, hs, &self.mixed_in, &mut self.router_logits);
             let max_r = self.router_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut sum_r = 0.0f32;
@@ -1394,7 +1352,6 @@ impl Qwen4MoeCpuSession {
                 *r *= inv_r;
             }
 
-            // Select top-K experts (K = 8)
             let top_k = cfg.num_experts_per_tok;
             let mut top: [(usize, f32); 16] = [(0, f32::NEG_INFINITY); 16];
             for (eid, &prob) in self.router_logits.iter().enumerate() {
@@ -1413,7 +1370,6 @@ impl Qwen4MoeCpuSession {
                 pair.1 *= inv_top;
             }
 
-            // 2g. Shared Expert (gated by sigmoid(dot(unrotated mixed_in, shexp_gate_inp)))
             let sh_inter = cfg.shared_expert_intermediate_size;
             let mut sh_dot = 0.0f32;
             for d in 0..hs {
@@ -1421,7 +1377,6 @@ impl Qwen4MoeCpuSession {
             }
             let sh_scale = sigmoid(sh_dot);
 
-            // Rotate mixed_in once for shared expert gate/up (and reuse for routed experts if had matches!)
             prep_act_rot(
                 &self.mixed_in[..hs],
                 layer.shexp_in_had,
@@ -1447,7 +1402,6 @@ impl Qwen4MoeCpuSession {
             for i in 0..sh_inter {
                 self.shexp_gate[i] = silu(self.shexp_gate[i]) * self.shexp_up[i];
             }
-            // Save quantized mixed_in for routed experts BEFORE overwriting act_q!
             let mut mixed_q = [0i8; 2048];
             let mut mixed_sc = [0.0f32; 64];
             let mut mixed_sum = [0i32; 64];
@@ -1485,7 +1439,6 @@ impl Qwen4MoeCpuSession {
                 self.sublayer_out[d] = sh_scale * self.shexp_down[d];
             }
 
-            // 2h. Top-K Routed Experts in parallel (`.aegon` homogeneous/mixed with optional Hadamard, or zero-copy GGUF)
             if layer.has_aegon_exps {
                 run_aegon_moe_experts_parallel(
                     &self.pool,
@@ -1520,7 +1473,6 @@ impl Qwen4MoeCpuSession {
                 )?;
             }
 
-            // 2i. Inject MoE output into 4 Hyper-Connection streams
             for s in 0..hc {
                 let w = ffn_inj[s];
                 let off = s * hs;
@@ -1535,7 +1487,6 @@ impl Qwen4MoeCpuSession {
             return Ok(());
         }
 
-        // 3. Final Hyper-Connection collapse (output_hc_norm/down/up -> [2048]) + lm_head
         self.run_hc_mix(
             &model.weights,
             &model.output_hc_norm,
@@ -1745,7 +1696,6 @@ mod tests {
             )
             .unwrap();
 
-            // Reference: dequantize each expert with its own format and compute exact dot against Q8 activations
             let mut x_qdeq = vec![0.0f32; hs];
             for g in 0..(hs / 32) {
                 for j in 0..32 {
@@ -1804,7 +1754,7 @@ mod tests {
 
         let hs = 64usize;
         let hc = 2usize;
-        let hc_hs = hs * hc; // 128
+        let hc_hs = hs * hc;
         let hc_lr = 32usize;
         let inter = 64usize;
         let n_experts = 4usize;
@@ -1880,7 +1830,6 @@ mod tests {
             out
         };
 
-        // Pre-generate shared trunk and expert weights
         let exp_w: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = (0..n_experts)
             .map(|e| {
                 let mut wg = gen_vec(inter * hs, 1000 + e as u64 * 3, 0.2);
@@ -1926,7 +1875,6 @@ mod tests {
 
             match expert_mode {
                 0 => {
-                    // Homogeneous Q3_G32 (no map)
                     let stride = ExpertDType::Q3G32.record_bytes(hs, inter);
                     let mut blob = Vec::new();
                     for (wg, wu, wd) in &exp_w {
@@ -1935,9 +1883,8 @@ mod tests {
                     wr.add_tensor_with_flags("blk.0.exps_q3g32", DType::Q3G32, &[n_experts as u64, stride as u64], 6, &blob).unwrap();
                 }
                 1 => {
-                    // Same Q3_G32 experts, permuted local order with exps_map -> MUST produce bit-identical logits!
                     let stride = ExpertDType::Q3G32.record_bytes(hs, inter);
-                    let perm = [3usize, 1, 0, 2]; // local_idx -> eid
+                    let perm = [3usize, 1, 0, 2];
                     let mut blob = Vec::new();
                     let mut map_u16 = [0u16; 4];
                     for (local_idx, &eid) in perm.iter().enumerate() {
@@ -1950,7 +1897,6 @@ mod tests {
                     wr.add_tensor("blk.0.exps_map", DType::U16, &[n_experts as u64], &map_bytes).unwrap();
                 }
                 _ => {
-                    // Truly mixed: experts 0, 2 -> Q2_G64; experts 1, 3 -> Q3_G32
                     let s2 = ExpertDType::Q2G64.record_bytes(hs, inter);
                     let s3 = ExpertDType::Q3G32.record_bytes(hs, inter);
                     let mut b2 = Vec::new();
@@ -2002,9 +1948,7 @@ mod tests {
             let _ = std::fs::remove_file(&p);
         }
 
-        // Homogeneous Q3_G32 == permuted exps_map Q3_G32 bit-for-bit!
         assert_eq!(logits_hom, logits_map, "permuted map with same dtype must match homogeneous logits bit-for-bit");
-        // Truly mixed Q2_G64 + Q3_G32 produces finite logits close to all-Q3_G32 (both approximate the same weights)
         assert!(logits_mix.iter().all(|v| v.is_finite()));
         let max_l = logits_hom
             .iter()

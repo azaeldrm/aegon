@@ -1,5 +1,3 @@
-//! `aegon_session_*`.
-
 use super::*;
 
 #[inline]
@@ -16,7 +14,6 @@ pub(super) fn speculative_room_step_down(
     r
 }
 
-/// Parse `AEGON_SPEC_MAX_K` (`1..=7`, default `3`), used only for dense Gemma 4 / Qwen3.5 Vulkan sessions.
 pub(super) fn parse_spec_max_k_str(val: Option<&str>) -> usize {
     val.and_then(|v| v.trim().parse::<usize>().ok())
         .map(|k| k.clamp(1, aegon_core::spec_policy::MAX_DRAFT_K))
@@ -48,7 +45,6 @@ pub struct AegonSession {
     pub(super) vtcm_bytes: u64,
     pub(super) last_token: Option<u32>,
     pub(super) last_hidden: Vec<f32>,
-    // Lossless speculative decoding state (N-gram + optional native MTP drafter)
     pub(super) speculative_enabled: bool,
     pub(super) spec_max_k: usize,
     pub(super) drafter: NgramDrafter,

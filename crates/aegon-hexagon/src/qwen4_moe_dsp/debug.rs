@@ -1,5 +1,3 @@
-//! Comparing batched verify with single steps, layer by layer.
-
 use super::*;
 
 impl Qwen4MoeHexagonSession {
@@ -59,7 +57,6 @@ impl Qwen4MoeHexagonSession {
         model.rpc.invoke(model.dsp_handle, 16, n_in, 1, &mut args)
     }
 
-    /// Print and reset the DSP's own time per trunk step (`AEGON_PROFILE=1`), in ms per 40 layers.
     pub(super) fn report_trunk_steps(&self, label: &str) {
         let mut ticks = [0u64; Q4_TRUNK_STEPS.len() + 1];
         // SAFETY: plain integers, viewed as bytes for the call.
@@ -168,9 +165,6 @@ impl Qwen4MoeHexagonSession {
         Ok(entries)
     }
 
-    /// Phone-side diagnostic triggered ONLY when `AEGON_HEXAGON_VERIFY_DEBUG=1`.
-    /// Runs shadow single-token decode against the exact same pre-state, restores state, runs the
-    /// batched verify pass, and reports the first layer + stage (or final logits) with any bit diff.
     pub(super) fn forward_verify_batch_debug(
         &mut self,
         model: &Arc<Qwen4MoeHexagonModel>,
@@ -194,7 +188,6 @@ impl Qwen4MoeHexagonSession {
         let single_log = self.read_dbg_log(model)?;
         Self::dbg_probe_ctrl(model, 0, 0, 0, false, 0, 0, None, None)?;
 
-        // Restore exact pre-step state so the batched run starts identically
         self.pos = pos0;
         self.h_streams.copy_from_slice(&saved_h);
         self.ple_state = saved_ple;

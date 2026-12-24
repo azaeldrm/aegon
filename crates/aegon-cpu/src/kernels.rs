@@ -1,5 +1,3 @@
-//! CPU compute kernels (f32 RMSNorm, GeLU, RoPE, Q4_G32 GEMV with ARM64 NEON/dotprod fast path).
-
 use aegon_core::gguf::GgmlType;
 use aegon_core::gguf_quant::dot_gguf_row;
 use aegon_core::quant::{
@@ -37,14 +35,11 @@ pub fn rmsnorm_noscale(x: &[f32], eps: f32, out: &mut [f32]) {
 
 #[inline]
 pub fn gelu_pytorch_tanh(x: f32) -> f32 {
-    // 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-    const K: f32 = 0.797_884_56; // sqrt(2 / pi)
+    const K: f32 = 0.797_884_56;
     let inner = K * (x + 0.044715 * x * x * x);
     0.5 * x * (1.0 + inner.tanh())
 }
 
-/// Apply standard half-split RoPE to a single head vector `[0..head_dim]`.
-/// `cos` and `sin` have length `head_dim / 2`.
 #[inline]
 pub fn apply_rope_head(vec: &mut [f32], cos: &[f32], sin: &[f32]) {
     let half = vec.len() / 2;
@@ -58,8 +53,6 @@ pub fn apply_rope_head(vec: &mut [f32], cos: &[f32], sin: &[f32]) {
     }
 }
 
-/// Inner dot product for one Q4_G32 row (`qs_row`: `cols/2` bytes, `scales_row`: `cols/32` f16 LE bytes)
-/// against quantized activation (`xq`: `cols` i8, `xsc`: `cols/32` f32, `xsum`: `cols/32` i32).
 #[inline]
 pub fn dot_q4_g32_row(
     qs_row: &[u8],
@@ -136,7 +129,6 @@ unsafe fn dot_q4_g32_row_aarch64_sdot(
     let mut g = 0usize;
     unsafe {
         while g + 2 <= n_groups {
-            // Hardware ARM64 f16 -> f32 conversion (fcvt s, h)
             let h0 = *s_ptr.add(g);
             let h1 = *s_ptr.add(g + 1);
             let wsc0: f32;
@@ -213,7 +205,6 @@ fn gemv_soa_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Multi-threaded Q4_G32 SoA GEMV using a persistent `CpuPool` (zero thread spawn overhead).
 pub fn q4_g32_gemv_pool(
     pool: &CpuPool,
     mat_bytes: &[u8],
@@ -340,9 +331,6 @@ fn gemv_gguf_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Inner dot product for one `Q3_G32` row (`lo2_row`: `cols/4` bytes, `hi1_row`: `cols/8` bytes,
-/// `scales_bytes`: `cols/32` f16 LE bytes) against quantized activation (`xq`: `cols` i8,
-/// `xsc`: `cols/32` f32, `xsum`: `cols/32` i32).
 #[inline]
 pub fn dot_q3_g32_row(
     lo2_row: &[u8],
@@ -431,7 +419,6 @@ fn gemv_q3_soa_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Multi-threaded `Q3_G32` 3-plane SoA GEMV using a persistent `CpuPool`.
 pub fn q3_g32_gemv_pool(
     pool: &CpuPool,
     mat_bytes: &[u8],
@@ -465,7 +452,6 @@ pub fn q3_g32_gemv_pool(
     }
 }
 
-/// Simple F32 matrix-vector product `out[0..rows] = w[rows, cols] @ x[0..cols]`.
 #[inline]
 pub fn f32_gemv(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
     for r in 0..rows {
@@ -478,8 +464,6 @@ pub fn f32_gemv(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32])
     }
 }
 
-/// Inner dot product for one `Q2_G32` row (`qs_row`: `cols/4` bytes, `scales_bytes`: `cols/32` f16 LE bytes)
-/// against quantized Q8_G32 activation (`xq`: `cols` i8, `xsc`: `cols/32` f32, `xsum`: `cols/32` i32).
 #[inline]
 pub fn dot_q2_g32_row(
     qs_row: &[u8],
@@ -510,8 +494,6 @@ pub fn dot_q2_g32_row(
     acc
 }
 
-/// Inner dot product for one `Q2_G64` row (`qs_row`: `cols/4` bytes, `scales_bytes`: `cols/64` f16 LE bytes)
-/// against quantized Q8_G32 activation (`xq`: `cols` i8, `xsc`: `cols/32` f32, `xsum`: `cols/32` i32).
 #[inline]
 pub fn dot_q2_g64_row(
     qs_row: &[u8],
@@ -570,7 +552,6 @@ fn gemv_q2_g32_soa_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Multi-threaded `Q2_G32` SoA GEMV using a persistent `CpuPool`.
 pub fn q2_g32_gemv_pool(
     pool: &CpuPool,
     mat_bytes: &[u8],
@@ -621,7 +602,6 @@ fn gemv_q2_g64_soa_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Multi-threaded `Q2_G64` SoA GEMV using a persistent `CpuPool`.
 pub fn q2_g64_gemv_pool(
     pool: &CpuPool,
     mat_bytes: &[u8],
@@ -652,7 +632,6 @@ pub fn q2_g64_gemv_pool(
     }
 }
 
-/// Single-row dot product for any `TensorView` (`.aegon` quantized SoA / row-packed or `.gguf`/BF16).
 #[inline]
 pub fn dot_view_row(
     view: TensorView<'_>,
@@ -728,7 +707,6 @@ pub fn dot_view_row(
     }
 }
 
-/// Unified multi-threaded GEMV over `.aegon` (`Q4_G32`, `Q3_G32`, `Q2_G32`, `Q2_G64`) or native `.gguf` (`Q4_K`/`Q6_K`/`Q4_0`/`Q8_0`/`BF16`/`F32`).
 pub fn gemv_view_pool(
     pool: &CpuPool,
     view: TensorView<'_>,
@@ -908,9 +886,6 @@ fn gemm_batch_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Unified multi-threaded batched GEMM over `batch` tokens (`out`: `[batch, rows]`,
-/// `x_f32`/`xq`: `[batch, cols]`, `xsc`/`xsum`: `[batch, cols/32]`). Reads each weight row once
-/// across all `batch` tokens and is bit-identical to calling `gemv_view_pool` per token.
 pub fn gemm_view_pool(
     pool: &CpuPool,
     view: TensorView<'_>,
@@ -1058,7 +1033,6 @@ pub fn gemm_view_pool(
     }
 }
 
-/// Multi-threaded Q4_G32 SoA GEMV: `out[0..rows] = mat[rows, cols] @ x[0..cols]`.
 pub fn q4_g32_gemv_mt(
     mat_bytes: &[u8],
     rows: usize,
@@ -1111,7 +1085,6 @@ pub fn q4_g32_gemv_mt(
     });
 }
 
-/// Multi-threaded row-packed Q4_G32 GEMV (used for tied `embed` / `lm_head`).
 pub fn q4_rowpacked_gemv_mt(
     mat_bytes: &[u8],
     rows: usize,
@@ -1228,7 +1201,6 @@ mod tests {
         quantize_act_q8_g32(&x, &mut xq, &mut xsc, &mut xsum);
         let pool = CpuPool::new(4);
 
-        // Q2_G32
         let mat32 = quantize_matrix_q2_g32(&w, rows, cols);
         let sc32_off = q2_g32_scales_offset(rows, cols);
         let mut out32 = vec![0.0f32; rows];
@@ -1257,7 +1229,6 @@ mod tests {
             assert!((out32[r] - ref_val).abs() < 1e-3, "q2_g32 row {r}: {} vs {ref_val}", out32[r]);
         }
 
-        // Q2_G64
         let mat64 = quantize_matrix_q2_g64(&w, rows, cols);
         let sc64_off = q2_g64_scales_offset(rows, cols);
         let mut out64 = vec![0.0f32; rows];
@@ -1298,7 +1269,6 @@ mod tests {
             st ^= st << 13;
             st ^= st >> 7;
             st ^= st << 17;
-            // Uniform [-1, 1]
             ((st >> 40) as f32 / (1u32 << 23) as f32) - 1.0
         };
         let mut w = vec![0.0f32; rows * cols];
@@ -1336,7 +1306,6 @@ mod tests {
             let mut xsum = vec![0i32; cols / 32];
             quantize_act_q8_g32(&x_rot, &mut xq, &mut xsc, &mut xsum);
 
-            // Q3_G32 rotated GEMV vs unrotated f32 ref (>14 dB)
             let m_q3 = quantize_matrix_q3_g32(&w_rot, rows, cols);
             let mut y_q3 = vec![0.0f32; rows];
             gemv_view_pool(
@@ -1352,7 +1321,6 @@ mod tests {
             let sqnr_q3 = 10.0 * (sig_pow / err_q3.max(1e-30)).log10();
             assert!(sqnr_q3 > 14.0, "log2_b={log2_b}: rotated Q3 GEMV SQNR={sqnr_q3:.2} dB");
 
-            // Q2_G64 rotated GEMV vs unrotated f32 ref (>8.5 dB)
             let m_q2 = quantize_matrix_q2_g64(&w_rot, rows, cols);
             let mut y_q2 = vec![0.0f32; rows];
             gemv_view_pool(

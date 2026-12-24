@@ -1,17 +1,3 @@
-//! Staged hybrid Qwen4-35B-A3B MoE parity & lifecycle tests.
-//!
-//! 1. `qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip`: ALWAYS runs on host without GPU
-//!    or model weights. Exercises synthetic Qwen4 MoE state (FullAttn KV + DeltaNet conv/S + PLE
-//!    dilated conv1d + prev_tokens + logits) through Hexagon pure byte import/export AND verifies
-//!    staged drop-before-init order, exact token parity, multi-turn, speculative verify, reset,
-//!    and separate transition stats.
-//! 2. `qwen4_moe_vulkan_staged_parity_and_hexagon_roundtrip`: uses `/tmp/Qwen4-35B-A3B.aegon` on
-//!    a Vulkan GPU when present and GPU memory allows (skips cleanly and PRINTS a message if
-//!    absent or Vulkan/VRAM unavailable). Verifies:
-//!    - Vulkan prefill -> export -> Hexagon byte import -> Hexagon byte export is bit-exact!
-//!    - First Vulkan session + model are 100% dropped BEFORE decode Vulkan stand-in loads!
-//!    - Continued decode after handoff equals an uninterrupted Vulkan session token for token!
-
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,10 +72,6 @@ fn assert_handoff_bit_exact(a: &HandoffState, b: &HandoffState) {
     }
 }
 
-// =================================================================================================
-// 1. Always-on synthetic test (zero GPU, zero model file)
-// =================================================================================================
-
 #[test]
 fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
     let cfg = Qwen4MoeConfig {
@@ -163,7 +145,6 @@ fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
         layout: Qwen4MoeHexStateLayout,
         max_ctx: usize,
         pos: usize,
-        /// Hexagon-format byte buffer storing DeltaNet + FP32 FullAttn KV.
         state_bytes: Vec<u8>,
         ple: Option<Qwen4MoePleState>,
         logits: Vec<f32>,
@@ -204,7 +185,6 @@ fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
             if self.pos >= self.max_ctx {
                 return Err("context full".into());
             }
-            // Mutate PLE ring + prev_tokens deterministically
             let ple = self.ple.as_mut().unwrap();
             let ngram = (tok.wrapping_mul(17)
                 ^ ple.prev_tokens[1].wrapping_mul(31)
@@ -220,7 +200,6 @@ fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
             }
             ple.ring_pos = (r0 + 1) % ple.state_len;
 
-            // Mutate DeltaNet & FullAttn KV in state_bytes
             let mut acc = new_val;
             for (l, off) in self.layout.layers.iter().enumerate() {
                 match *off {
@@ -241,7 +220,6 @@ fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
                         k_off,
                         v_off,
                     } => {
-                        // Store FP16-representable value into FP32 slot-major KV
                         let kv_dim = self.layout.n_kv * self.layout.head_dim;
                         let kv_f16 = f32_to_f16_fast(acc);
                         let kv_f32 = aegon_core::quant::f16_to_f32(kv_f16);
@@ -249,7 +227,6 @@ fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
                         let vo = v_off + self.pos * kv_dim * 4;
                         self.state_bytes[ko..ko + 4].copy_from_slice(&kv_f32.to_le_bytes());
                         self.state_bytes[vo..vo + 4].copy_from_slice(&(-kv_f32).to_le_bytes());
-                        // Sum over all live KV positions 0..=pos
                         let mut ksum = 0.0f32;
                         for p in 0..=self.pos {
                             let o = k_off + p * kv_dim * 4;
@@ -433,7 +410,6 @@ fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
     staged.prefill_tokens(&prompt).unwrap();
     reference.prefill_tokens(&prompt).unwrap();
 
-    // Verify strict drop-before-init order
     let evs = tracker.events.lock().unwrap().clone();
     assert_eq!(
         evs,
@@ -447,7 +423,6 @@ fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
     assert!(!tracker.ever_both.load(Ordering::SeqCst));
     assert_eq!(staged.logits(), reference.logits());
 
-    // Continue 12 decode steps + turn 2 prefill + 6 decode steps — must match token for token!
     let mut tok = argmax(staged.logits());
     for step in 0..12 {
         staged.forward_token(tok, true).unwrap();
@@ -472,12 +447,6 @@ fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
     assert_eq!(stats.prefill_on_decode_tokens, 20);
 }
 
-// =================================================================================================
-// 2. Real Qwen4-35B-A3B.aegon Vulkan staged parity + Hexagon byte roundtrip test
-// =================================================================================================
-
-/// Wrapper around `Qwen4MoeVulkanModel` that tracks live count via an `Arc<AtomicUsize>` to prove
-/// the prefill Vulkan model is completely dropped BEFORE the decode stand-in loads.
 struct TrackedVkModel {
     inner: Arc<Qwen4MoeVulkanModel>,
     live: Arc<AtomicUsize>,
@@ -487,7 +456,6 @@ struct TrackedVkModel {
 
 impl Drop for TrackedVkModel {
     fn drop(&mut self) {
-        // Ensure inner Arc is dropped BEFORE decrementing live count!
         let strong = Arc::strong_count(&self.inner);
         assert_eq!(
             strong, 1,
@@ -502,7 +470,6 @@ impl Drop for TrackedVkModel {
 struct TrackedVkSession {
     inner: Qwen4MoeVulkanSession,
     _tracked_model: Arc<TrackedVkModel>,
-    /// On export from prefill, also verifies exact Hexagon byte-buffer round-trip!
     hex_roundtrip_checked: Arc<AtomicBool>,
     is_prefill: bool,
 }
@@ -517,7 +484,6 @@ impl KvStateHandoff for TrackedVkSession {
         self.inner.export_state(out)?;
         let vk_exp_ms = t_vk_exp.elapsed().as_secs_f64() * 1e3;
         if self.is_prefill {
-            // Prove Vulkan export -> Hexagon byte import -> Hexagon byte export round-trip is bit-exact!
             let cfg = &self.inner.model.cfg;
             let layout = Qwen4MoeHexStateLayout::from_config(cfg, self.inner.max_ctx);
             let mut hex_buf = vec![0u8; layout.total_bytes];
@@ -642,7 +608,6 @@ impl StagedHybridFactory for VkStandInFactory {
     }
 
     fn load_decode_model(&self, max_ctx: usize) -> Result<Arc<TrackedVkModel>, String> {
-        // Strict invariant: prefill Vulkan model + session MUST already be dropped!
         assert_eq!(
             self.prefill_live.load(Ordering::SeqCst),
             0,
@@ -749,8 +714,6 @@ Repeat the exact mission verification code and explain why releasing GPU slabs b
 
     let t_total = Instant::now();
 
-    // --- Phase A: Uninterrupted Vulkan reference (dropped completely before Phase B to keep VRAM low) ---
-    // Only missing model/device or GPU allocation failures may skip; prefill/decode failures MUST fail the test.
     let t_ref = Instant::now();
     let (ref_t1_tokens, ref_t1_logits, ref_t2_tokens, ref_t2_logits) = {
         let ref_model = match Qwen4MoeVulkanModel::load(weights.clone(), TEST_MAX_CTX) {
@@ -773,7 +736,6 @@ Repeat the exact mission verification code and explain why releasing GPU slabs b
             }
         };
 
-        // Turn 1: prefill + 48 decode steps (keep feeding greedy token even if EOS appears).
         ref_sess
             .prefill_tokens(&prompt_tokens)
             .expect("Vulkan reference turn-1 prefill failed");
@@ -791,7 +753,6 @@ Repeat the exact mission verification code and explain why releasing GPU slabs b
             t1_logits.push(ref_sess.logits.clone());
         }
 
-        // Turn 2: ~12-token follow-up prefill + 16 decode steps.
         ref_sess
             .prefill_tokens(&followup_tokens)
             .expect("Vulkan reference turn-2 prefill failed");
@@ -813,7 +774,6 @@ Repeat the exact mission verification code and explain why releasing GPU slabs b
     };
     let ref_s = t_ref.elapsed().as_secs_f64();
 
-    // --- Phase B: Staged Hybrid (Vulkan prefill -> export + Hexagon byte roundtrip -> FULL drop -> Vulkan stand-in decode) ---
     let prefill_live = Arc::new(AtomicUsize::new(0));
     let decode_live = Arc::new(AtomicUsize::new(0));
     let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
@@ -862,7 +822,6 @@ Repeat the exact mission verification code and explain why releasing GPU slabs b
         vec!["vk_prefill_load", "vk_prefill_drop", "vk_decode_load"]
     );
 
-    // Check Turn 1 post-prefill + 48 decode steps (tokens AND max abs logit diff at EVERY step).
     let mut staged_t1_tokens = Vec::with_capacity(T1_DECODE_STEPS + 1);
     let t1_prefill_diff = max_abs_diff(&ref_t1_logits[0], staged_sess.logits());
     let mut cur = argmax(staged_sess.logits());
@@ -895,7 +854,6 @@ Repeat the exact mission verification code and explain why releasing GPU slabs b
         );
     }
 
-    // Turn 2: ~12-token follow-up prefilled on the decode side (no Vulkan reload!) + 16 decode steps.
     staged_sess
         .prefill_tokens(&followup_tokens)
         .expect("staged turn-2 follow-up prefill failed");

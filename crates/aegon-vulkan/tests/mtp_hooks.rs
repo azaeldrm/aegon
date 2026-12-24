@@ -47,8 +47,6 @@ fn argmax(v: &[f32]) -> u32 {
     best as u32
 }
 
-/// Computes `lm_head @ hidden` on CPU (with optional softcap) for a sample of vocab rows
-/// to prove `verify_hidden` is the exact post-final-norm vector feeding `lm_head`.
 fn check_hidden_against_logits_cpu(
     weights: &WeightSource,
     lm_head_name: &str,
@@ -89,9 +87,6 @@ fn check_hidden_against_logits_cpu(
     let max_vk = max_abs_diff(&recomputed, &vk_sub);
     let cos_cpu = cosine_sim(&recomputed, &cpu_sub);
     let cos_vk_cpu = cosine_sim(&vk_sub, &cpu_sub);
-    // On GGUF models, Vulkan re-quantizes every layer from GGUF Q4_K/Q6_K to Q4_G32,
-    // so vk_logits vs cpu_logits naturally has ~0.983 cosine while recomputed lm_head @ verify_hidden
-    // matches vk_logits to >0.995 and tracks cpu_logits within 0.01 of vk_logits itself.
     assert!(
         cos_vk > 0.995 && max_vk < 2.5,
         "{label}: hidden->lm_head vs vk_logits mismatch: cos={cos_vk:.6} max_diff={max_vk:.4}"
@@ -119,7 +114,6 @@ fn test_qwen35_mtp_hooks_vs_cpu() {
 
     let mut vk_sess = Qwen35VulkanSession::new(Arc::clone(&vk_model), 256).unwrap();
 
-    // 1. Default window == 0: zero-cost off, prefill_hidden returns empty
     vk_sess.prefill_tokens(&ids).unwrap();
     let (fp0, sl0) = vk_sess.prefill_hidden();
     assert_eq!(fp0, 0);
@@ -134,8 +128,6 @@ fn test_qwen35_mtp_hooks_vs_cpu() {
         "token_embd.weight"
     };
 
-    // 2. Test set_prefill_hidden_window(n) with n = 5 and compare each captured hidden state
-    //    against sequential forward_token verify_hidden(0)!
     let win = 5usize;
     vk_sess.reset();
     vk_sess.set_prefill_hidden_window(win);
@@ -145,12 +137,10 @@ fn test_qwen35_mtp_hooks_vs_cpu() {
     let (first_pos, pf_slice) = vk_sess.prefill_hidden();
     assert_eq!(first_pos, ids.len() - win);
     assert_eq!(pf_slice.len(), win * hs);
-    // Last token in prefill_hidden must be bit-identical to verify_hidden(0)!
     assert_eq!(&pf_slice[(win - 1) * hs..], vk_sess.verify_hidden(0));
 
     let pf_captured = pf_slice.to_vec();
 
-    // Sequential forward_token reference on Vulkan to check every window slot
     let mut vk_seq = Qwen35VulkanSession::new(Arc::clone(&vk_model), 256).unwrap();
     for (i, &tid) in ids.iter().enumerate() {
         let in_win = i >= first_pos;
@@ -167,7 +157,6 @@ fn test_qwen35_mtp_hooks_vs_cpu() {
         }
     }
 
-    // 3. Test verify_hidden across forward_verify_batch + partial acceptance (keep = 2 of 4)
     let mut cur = argmax(&vk_sess.logits);
     let mut draft = vec![cur];
     for k in 1..4u32 {
@@ -178,14 +167,12 @@ fn test_qwen35_mtp_hooks_vs_cpu() {
     let ver_h0 = vk_sess.verify_hidden(0).to_vec();
     let ver_h1 = vk_sess.verify_hidden(1).to_vec();
 
-    // Partial accept keep=2 of 4, then run another token
     vk_sess.commit_verify(4, 2).unwrap();
     cur = argmax(&out_logits[1]);
     vk_sess.forward_token(cur, true).unwrap();
     let post_h = vk_sess.verify_hidden(0).to_vec();
     let post_vk_logits = vk_sess.logits.clone();
 
-    // Load or compute CPU reference logits for prefill, verify[0..2], and post-partial-accept
     let mut kb = RefKeyBuilder::new("mtp_hooks::qwen35_cpu_ref");
     kb.field_path("model", Path::new(QWEN2B_Q4_PATH))
         .field_u64("max_ctx", 256)
@@ -328,7 +315,6 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
     let (pf_vk_sk, pf_vk_sv) = extract_cpu_kv_slots(&vk_state, last_sliding, from, to);
     let (pf_vk_fk, pf_vk_fv) = extract_cpu_kv_slots(&vk_state, last_full, from, to);
 
-    // 3. Verify batch B=4, partial accept keep=2, then continue with 2 more tokens
     let cur = argmax(&vk_sess.logits);
     let draft = [
         cur,
@@ -357,7 +343,6 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
     let (post_vk_sk, post_vk_sv) = extract_cpu_kv_slots(&vk_state, last_sliding, p_start, p_end);
     let (post_vk_fk, post_vk_fv) = extract_cpu_kv_slots(&vk_state, last_full, p_start, p_end);
 
-    // Load or compute CPU reference outputs
     struct Gemma4HooksCpuRef {
         pf_logits: Vec<f32>,
         pf_sk: Vec<f32>,
@@ -454,7 +439,6 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
         },
     );
 
-    // 1. Check verify_hidden(0) after prefill
     check_hidden_against_logits_cpu(
         &w_head,
         "embed",
@@ -465,7 +449,6 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
         &format!("gemma4 {path} prefill verify_hidden(0)"),
     );
 
-    // 2. Check read_mtp_kv on last 4 prefill slots against Gemma4CpuSession
     let is_aegon = path.ends_with(".aegon");
     let kv_cpu_tol = if is_aegon { 0.995 } else { 0.975 };
     for (tag, vk_v, cpu_v, self_v) in [
@@ -487,7 +470,6 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
         );
     }
 
-    // 3b. Check verify_hidden(0..2) against CPU
     check_hidden_against_logits_cpu(
         &w_head,
         "embed",
@@ -507,7 +489,6 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
         &format!("gemma4 {path} verify_hidden(1)"),
     );
 
-    // Check read_mtp_kv on the 4 newly committed slots spanning partial accept boundary!
     for (tag, vk_v, cpu_v, self_v) in [
         ("sliding_k", &slots.sliding_k, &cpu_ref.post_sk, &post_vk_sk),
         ("sliding_v", &slots.sliding_v, &cpu_ref.post_sv, &post_vk_sv),
@@ -527,10 +508,8 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
         );
     }
 
-    // 4. Measure read_mtp_kv timings for 1..=4 slots (must be well under 1 ms!)
     let mut med_us = [0.0f64; 4];
     let mut p10_us = [0.0f64; 4];
-    // Warm up staging buffer
     vk_sess.read_mtp_kv(p_end - 4, p_end, &mut slots).unwrap();
     for k in 1..=4usize {
         let iters = 20;
@@ -555,7 +534,6 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
         p10_us[0], med_us[0], p10_us[1], med_us[1], p10_us[2], med_us[2], p10_us[3], med_us[3]
     );
 
-    // 5. Eviction & sliding ring wrap-around test (on E2B where sliding_window = 512)
     if test_wrap_evict {
         let sw = cfg.sliding_window;
         assert!(sw < max_ctx, "need max_ctx > sliding_window for wrap/evict test");
@@ -564,18 +542,15 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
         vk_sess.prefill_tokens(&filler).unwrap();
         assert_eq!(vk_sess.pos, sw + 10);
 
-        // Position 0 is evicted (pos - sw = 10 > 0) -> MUST return Err!
         let err = vk_sess.read_mtp_kv(0, 4, &mut slots);
         assert!(err.is_err(), "expected eviction Err for pos 0 when pos={} sw={sw}", vk_sess.pos);
         let err2 = vk_sess.read_mtp_kv(9, 12, &mut slots);
         assert!(err2.is_err(), "expected eviction Err for pos 9 when pos={} sw={sw}", vk_sess.pos);
 
-        // Boundary position `pos - sw` (10) IS valid, and reading across ring wrap boundary works!
         vk_sess.read_mtp_kv(10, 14, &mut slots).unwrap();
         assert_eq!(slots.sliding_k.len(), 4 * cfg.num_key_value_heads * cfg.head_dim);
         vk_sess.read_mtp_kv(sw - 2, sw + 2, &mut slots).unwrap();
         assert_eq!(slots.sliding_k.len(), 4 * cfg.num_key_value_heads * cfg.head_dim);
-        // Also verify wrap-around slots match full KV export of vk_sess itself!
         let mut vk_st = HandoffState::default();
         vk_sess.export_state(&mut vk_st).unwrap();
         let (exp_sk, exp_sv) = extract_cpu_kv_slots(&vk_st, last_sliding, sw - 2, sw + 2);

@@ -1,14 +1,3 @@
-//! GPU Vulkan Compute Qwen3.5 MTP drafter (`Qwen3_5MultiTokenPredictor`).
-//!
-//! Architecture: one full-attention decoder layer with its own Q8_G32 KV cache on the GPU,
-//! taking `fc(concat(rmsnorm(embed(tok)), rmsnorm(hidden)))`, followed by the target's existing
-//! `lm_head` matrix on rows `0..shortlist_n` (plus an optional gathered extra set of token IDs
-//! seen in the prompt and output).
-//!
-//! All `k` draft steps — plus any pending committed `(token, hidden)` pairs from the previous
-//! verify round — execute inside ONE Vulkan command buffer submission on the target session's
-//! `VkContext`, reading back only `k` token IDs and top-1 softmax probabilities.
-
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
@@ -42,7 +31,6 @@ const BATCH_CHUNK_CAP: usize = 64;
 const MAX_EXTRA_SHORTLIST: usize = 2048;
 const SHORTLIST_REDUCE_BLOCKS: u32 = 64;
 
-/// Runtime configuration for `Qwen35MtpVulkanDrafter` (quantization, shortlist size, extra gathered set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Qwen35MtpGpuConfig {
     pub quant_fmt: MtpQuantFormat,
@@ -51,10 +39,6 @@ pub struct Qwen35MtpGpuConfig {
 }
 
 impl Qwen35MtpGpuConfig {
-    /// Recommended defaults by expected phone tok/s (at ~50 GB/s DRAM bandwidth):
-    /// - 2B (`hidden_size <= 2048`): `Q8_G32 + 64K + extra` (67.9 MiB VRAM, best tok/s & acceptance).
-    /// - 4B (`hidden_size > 2048`): `Q4_G32 + 64K + extra` (74.3 MiB VRAM, beats Q8 on expected tok/s
-    ///   while saving 57.5 MiB and staying within ~1.0 pp of CPU K=3 acceptance).
     pub const DEFAULT_SHORTLIST_N: usize = 65_536;
     pub const DEFAULT_USE_EXTRA: bool = true;
 
@@ -75,9 +59,6 @@ impl Qwen35MtpGpuConfig {
         }
     }
 
-    /// Parse overrides from `AEGON_MTP_QWEN_QUANT` (`q4|q8|q4_mse`),
-    /// `AEGON_MTP_SHORTLIST` (positive integer rows), and `AEGON_MTP_EXTRA_HEAD` (`0|1`),
-    /// starting from [`Self::default_for_hidden`].
     pub fn from_env_for_hidden(hidden_size: usize) -> Result<Self, String> {
         let mut cfg = Self::default_for_hidden(hidden_size);
         if let Ok(v) = std::env::var("AEGON_MTP_QWEN_QUANT") {
@@ -129,13 +110,9 @@ impl Qwen35MtpGpuConfig {
     }
 }
 
-/// Source for the target model's tied token embedding + `lm_head` matrix on the GPU.
 pub enum Qwen35TargetHeadGpu {
-    /// Directly borrow the target `Qwen35VulkanModel::lm_chunks()` (0 extra VRAM).
     TargetModel(Arc<Qwen35VulkanModel>),
-    /// Standalone quantized chunks (for phone benchmarks & quant-format tests).
     OwnedChunks(Vec<MixedLmHeadChunk>),
-    /// Standalone F32 table `[vocab, hidden_size]` (for synthetic GPU vs CPU tests).
     OwnedF32 {
         buf: VkBuf,
         vocab: u32,
@@ -266,7 +243,6 @@ fn push_mtp_matrix(
     }
 }
 
-/// GPU Vulkan implementation of Qwen3.5's single-layer MTP drafter with its own Q8_G32 KV cache.
 pub struct Qwen35MtpVulkanDrafter {
     pub cfg: Qwen35MtpConfig,
     pub quant_fmt: MtpQuantFormat,
@@ -280,12 +256,10 @@ pub struct Qwen35MtpVulkanDrafter {
     draft_dir: Option<PathBuf>,
     head_gpu: Qwen35TargetHeadGpu,
 
-    // Weight slabs (split into attn + mlp so every buffer stays strictly < 80 MiB on Adreno)
     attn_slab: VkBuf,
     mlp_slab: VkBuf,
     weight_bytes: usize,
 
-    // Norms inside attn_slab (pre_fc_norm_embedding and pre_fc_norm_hidden are contiguous!)
     pre_fc_norms_f32: u32,
     input_layernorm_f32: u32,
     q_norm_f32: u32,
@@ -293,7 +267,6 @@ pub struct Qwen35MtpVulkanDrafter {
     post_attention_layernorm_f32: u32,
     norm_f32: u32,
 
-    // Linear layers
     fc: MtpMatLoc,
     q_proj: MtpMatLoc,
     k_proj: MtpMatLoc,
@@ -303,7 +276,6 @@ pub struct Qwen35MtpVulkanDrafter {
     up_proj: MtpMatLoc,
     down_proj: MtpMatLoc,
 
-    // Own Q8_G32 KV cache on the GPU
     kv_buf: VkBuf,
     kv_k_q8_off: u32,
     kv_k_sc_off: u32,
@@ -312,21 +284,17 @@ pub struct Qwen35MtpVulkanDrafter {
     gpu_kv_len: usize,
     rope_offset: usize,
 
-    // Deferred commit queue (batched directly into the next draft() command buffer submit)
     pending_tokens: Vec<u32>,
     pending_hiddens: Vec<f32>,
 
-    // Optional gathered extra token IDs >= shortlist_n seen in prompt/output
     extra_ids: Vec<u32>,
     extra_ids_dirty: bool,
 
-    // Device scratch & logits buffers + host-visible I/O staging buffer
     act_buf: VkBuf,
     logits_buf: VkBuf,
     logits_cap: usize,
     io_buf: VkBuf,
 
-    // Element (f32 / u32) offsets inside act_buf
     off_concat_in: u32,
     off_concat_out: u32,
     off_x: u32,
@@ -350,7 +318,6 @@ pub struct Qwen35MtpVulkanDrafter {
     off_part_tok: u32,
     off_part_sum: u32,
 
-    // Element (f32 / u32) offsets inside io_buf
     io_commit_h: u32,
     io_commit_toks: u32,
     io_hidden_in: u32,
@@ -366,7 +333,6 @@ pub struct Qwen35MtpVulkanDrafter {
 unsafe impl Send for Qwen35MtpVulkanDrafter {}
 
 impl Qwen35MtpVulkanDrafter {
-    /// Load and validate a GPU Qwen3.5 MTP drafter attached to a target `Qwen35VulkanModel`.
     pub fn load_for_target(
         dir: impl AsRef<Path>,
         model: Arc<Qwen35VulkanModel>,
@@ -405,7 +371,6 @@ impl Qwen35MtpVulkanDrafter {
         FastQwen35MtpDrafter::validate_against_target(cfg, target)
     }
 
-    /// Construct from parsed config, safetensors, GPU target head source, and runtime options.
     pub fn from_parts(
         vk: Arc<VkContext>,
         cfg: Qwen35MtpConfig,
@@ -441,7 +406,6 @@ impl Qwen35MtpVulkanDrafter {
 
         let pipes = Qwen35MtpPipelines::create(&vk)?;
 
-        // 1. Pack norms + attention/fc weights into attn_slab (< 55 MiB even for 4B Q8).
         let mut attn_sb = SlabBuilder::new();
         let pre_e = read_zero_centered_norm_ref(st, "mtp.pre_fc_norm_embedding.weight", h)?;
         let pre_h = read_zero_centered_norm_ref(st, "mtp.pre_fc_norm_hidden.weight", h)?;
@@ -506,7 +470,6 @@ impl Qwen35MtpVulkanDrafter {
         let attn_bytes = attn_sb.data.len();
         let attn_slab = attn_sb.upload(&vk)?;
 
-        // 2. Pack SwiGLU MLP weights into mlp_slab (< 75 MiB even for 4B Q8).
         let mut mlp_sb = SlabBuilder::new();
         let gate_proj = push_mtp_matrix(
             &mut mlp_sb,
@@ -539,7 +502,6 @@ impl Qwen35MtpVulkanDrafter {
         let mlp_slab = mlp_sb.upload(&vk)?;
         let weight_bytes = attn_bytes + mlp_bytes;
 
-        // 3. Allocate MTP's own Q8_G32 KV cache buffer.
         let kv_q8_words = max_ctx * (kv_dim / 4);
         let kv_sc_words = max_ctx * (kv_dim / 64);
         let kv_k_q8_off = 0u32;
@@ -554,7 +516,6 @@ impl Qwen35MtpVulkanDrafter {
             vk.fill_zero_sync(&[(&kv_buf, kv_total_bytes)])?;
         }
 
-        // 4. Allocate device scratch (sized for BATCH_CHUNK_CAP batched commits + B=1 draft step).
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
         let mut cur = 0u32;
         let off_concat_in = cur;
@@ -608,7 +569,6 @@ impl Qwen35MtpVulkanDrafter {
         let logits_cap = eff_shortlist + MAX_EXTRA_SHORTLIST;
         let logits_buf = vk.alloc_buffer((logits_cap * 4).max(256), false)?;
 
-        // 5. Allocate host-visible I/O staging buffer.
         let io_commit_h = 0u32;
         let io_commit_toks = align16(io_commit_h + (BATCH_CHUNK_CAP * h) as u32);
         let io_hidden_in = align16(io_commit_toks + BATCH_CHUNK_CAP as u32);
@@ -697,13 +657,11 @@ impl Qwen35MtpVulkanDrafter {
         })
     }
 
-    /// Logical committed KV length (includes pending commits not yet flushed to GPU).
     #[inline]
     pub fn kv_len(&self) -> usize {
         self.gpu_kv_len + self.pending_tokens.len()
     }
 
-    /// KV slots already written to GPU `kv_buf`.
     #[inline]
     pub fn gpu_kv_len(&self) -> usize {
         self.gpu_kv_len
@@ -722,17 +680,14 @@ impl Qwen35MtpVulkanDrafter {
         &self.extra_ids
     }
 
-    /// Device memory occupied by the drafter's quantized linear weights and norms.
     pub fn weight_vram_bytes(&self) -> usize {
         self.weight_bytes
     }
 
-    /// Device memory occupied by the drafter's own Q8_G32 KV cache.
     pub fn kv_vram_bytes(&self) -> usize {
         self.kv_buf.size
     }
 
-    /// Total device + scratch VRAM allocated by the GPU drafter (excluding target model buffers).
     pub fn total_vram_bytes(&self) -> usize {
         self.attn_slab.size
             + self.mlp_slab.size
@@ -742,7 +697,6 @@ impl Qwen35MtpVulkanDrafter {
             + self.io_buf.size
     }
 
-    /// Estimated weight + shortlist head DRAM bytes read per drafted token (excluding tiny KV/scratch).
     pub fn estimated_bytes_per_token(&self) -> usize {
         let h = self.cfg.hidden_size;
         let head_row_bytes = match &self.head_gpu {
@@ -771,12 +725,10 @@ impl Qwen35MtpVulkanDrafter {
         }
     }
 
-    /// Last GPU timestamp breakdown collected when `AEGON_VK_PROFILE=1` (total ms, per-stage ms).
     pub fn last_profile(&self) -> Option<&(f64, Vec<(&'static str, f64)>)> {
         self.last_profile.as_ref()
     }
 
-    /// Change the active head prefix size (`shortlist_n <= vocab_size`) and reallocate `logits_buf` if needed.
     pub fn set_shortlist_n(&mut self, n: usize) -> Result<(), String> {
         let eff = n.min(self.cfg.vocab_size).max(1);
         self.shortlist_n = eff;
@@ -813,11 +765,6 @@ impl Qwen35MtpVulkanDrafter {
         }
     }
 
-    /// Batched prompt fill from a trailing window `[first_pos, first_pos + window_tokens.len())`
-    /// matching `FastQwen35MtpDrafter::prefill_prompt_window`.
-    ///
-    /// Runs up to 256 prompt pairs in ONE Vulkan command buffer submit (chunked by 64 inside the
-    /// command buffer with a transient staging upload when `n_pairs > 64`).
     pub fn prefill_prompt_window(
         &mut self,
         all_prompt_tokens: &[u32],
@@ -862,7 +809,6 @@ impl Qwen35MtpVulkanDrafter {
         self.run_append_kv_submit(pair_tokens, pair_hiddens)
     }
 
-    /// Convenience batched prompt fill matching `FastQwen35MtpDrafter::prefill_prompt`.
     pub fn prefill_prompt(
         &mut self,
         prompt_tokens: &[u32],
@@ -894,8 +840,6 @@ impl Qwen35MtpVulkanDrafter {
         self.run_append_kv_submit(pair_tokens, pair_hiddens)
     }
 
-    /// Flush any queued `commit` pairs onto GPU `kv_buf` immediately (used by tests / state checks;
-    /// normal decode never needs to call this because `draft()` batches pending commits directly).
     pub fn flush_pending(&mut self) -> Result<(), String> {
         if self.pending_tokens.is_empty() {
             return Ok(());
@@ -910,7 +854,6 @@ impl Qwen35MtpVulkanDrafter {
         res
     }
 
-    /// Read back active GPU KV cache `[0..gpu_kv_len]` dequantized to f32 (for testing & parity checks).
     pub fn read_kv_f32(&mut self, out_k: &mut Vec<f32>, out_v: &mut Vec<f32>) -> Result<(), String> {
         self.flush_pending()?;
         let n = self.gpu_kv_len;
@@ -1023,8 +966,6 @@ impl Qwen35MtpVulkanDrafter {
         Ok(())
     }
 
-    /// Compare live GPU KV state (`kv_len`, `rope_offset`, `extra_ids`, and dequantized KV slots)
-    /// against another `Qwen35MtpVulkanDrafter`.
     pub fn state_equals(&mut self, other: &mut Self) -> Result<bool, String> {
         self.flush_pending()?;
         other.flush_pending()?;
@@ -1242,8 +1183,6 @@ impl Qwen35MtpVulkanDrafter {
                 hidden_f32_off
             };
 
-            // Contiguous prefix rows [0 .. prefix_n) via single-token FP32-activation GEMV
-            // (avoids per-step dp4a activation quant dispatch/barrier and preserves full FP32 logit precision).
             for c in chunks {
                 if c.row_start >= prefix_n {
                     continue;
@@ -1262,7 +1201,6 @@ impl Qwen35MtpVulkanDrafter {
                 )?;
             }
 
-            // Optional gathered extra rows (>= prefix_n seen in prompt/output).
             if n_extra > 0 {
                 for c in chunks {
                     if c.row_start + c.mat.rows <= prefix_n {
@@ -1341,9 +1279,6 @@ impl Qwen35MtpVulkanDrafter {
         }
     }
 
-    /// Record a batched KV-only append chunk (`1..=BATCH_CHUNK_CAP` pairs) into the currently open
-    /// command buffer. Reads tokens from `src_buf[src_toks_byte_off..]` and hiddens from
-    /// `src_buf[src_hids_byte_off..]`, writing K & V into `self.kv_buf` at `start_slot..+batch`.
     fn record_append_kv_chunk(
         &self,
         src_buf: &VkBuf,
@@ -1384,7 +1319,6 @@ impl Qwen35MtpVulkanDrafter {
         self.dispatch_target_embed(self.off_commit_toks, self.off_concat_in, 2 * h_u, b_u, None)?;
         vk.barrier();
 
-        // Pre-FC RMSNorms on [embed, hidden] for all `batch` pairs in one dispatch.
         vk.dispatch(
             &vk.p_rmsnorm_batch,
             &[&self.act_buf, &self.attn_slab, &self.act_buf],
@@ -1446,7 +1380,6 @@ impl Qwen35MtpVulkanDrafter {
         )?;
         vk.barrier();
 
-        // K-norm + partial RoPE + Q8_G32 KV write only (n_heads = 0 skips Q completely).
         vk.dispatch(
             &vk.p_qknorm_rope_q8,
             &[&self.act_buf, &self.attn_slab, &self.act_buf, &self.kv_buf],
@@ -1483,7 +1416,6 @@ impl Qwen35MtpVulkanDrafter {
         Ok(())
     }
 
-    /// Submit one batched KV-only fill for `tokens.len()` pairs in ONE command buffer submit.
     fn run_append_kv_submit(&mut self, tokens: &[u32], hiddens: &[f32]) -> Result<(), String> {
         let n = tokens.len();
         if n == 0 {
@@ -1531,8 +1463,6 @@ impl Qwen35MtpVulkanDrafter {
             )?;
             self.vk.submit_and_wait()?;
         } else {
-            // Allocate one transient host-visible staging buffer so the entire 256-token prompt
-            // fill executes in ONE Vulkan command buffer submit (in chunks of BATCH_CHUNK_CAP).
             let toks_bytes = ((n * 4) + 63) & !63;
             let hids_bytes = n * h * 4;
             let staging = self.vk.alloc_buffer(toks_bytes + hids_bytes, true)?;
@@ -1569,8 +1499,6 @@ impl Qwen35MtpVulkanDrafter {
         Ok(())
     }
 
-    /// Run any queued `commit` pairs + `k_max` draft steps in ONE Vulkan command buffer submission,
-    /// optionally copying out the final step's post-`mtp.norm` hidden state (for tests).
     pub fn draft_with_hidden(
         &mut self,
         last_token: u32,
@@ -1608,8 +1536,6 @@ impl Qwen35MtpVulkanDrafter {
 
         self.record_history_token(last_token);
 
-        // If pending commits exceed BATCH_CHUNK_CAP (e.g. a very long multi-turn prefill), flush
-        // the leading excess first so the remaining <= BATCH_CHUNK_CAP batch into this submit.
         if self.pending_tokens.len() > BATCH_CHUNK_CAP {
             let excess = self.pending_tokens.len() - BATCH_CHUNK_CAP;
             let ex_toks: Vec<u32> = self.pending_tokens.drain(..excess).collect();
@@ -1633,7 +1559,6 @@ impl Qwen35MtpVulkanDrafter {
         };
         let upload_extra = n_extra > 0 && self.extra_ids_dirty;
 
-        // Populate host-visible io_buf BEFORE begin_batch().
         unsafe {
             if n_pending > 0 {
                 ptr::copy_nonoverlapping(
@@ -1682,7 +1607,6 @@ impl Qwen35MtpVulkanDrafter {
             vk.prof_begin();
         }
 
-        // 0. Upload extra shortlist IDs (only when new IDs >= shortlist_n arrived).
         if upload_extra {
             vk.cmd_copy(
                 &self.io_buf,
@@ -1693,7 +1617,6 @@ impl Qwen35MtpVulkanDrafter {
             );
         }
 
-        // 1. Batched pending commits right inside this draft submission (zero separate submit!).
         if n_pending > 0 {
             self.record_append_kv_chunk(
                 &self.io_buf,
@@ -1708,8 +1631,6 @@ impl Qwen35MtpVulkanDrafter {
             }
         }
 
-        // 2. Stage initial hidden state into act_buf[off_concat_in + H] and initial token into off_tok_buf.
-        // Placed AFTER pending commits so record_append_kv_chunk never aliases off_concat_in.
         vk.cmd_copy(
             &self.io_buf,
             self.io_hidden_in as usize * 4,
@@ -1730,7 +1651,6 @@ impl Qwen35MtpVulkanDrafter {
             let cur_slot = base_kv_len as u32 + step;
             let cur_rope_pos = self.rope_offset as u32 + cur_slot;
 
-            // A. Fetch target embedding for tok_buf[step] into act_buf[off_concat_in..+H].
             let known = if step == 0 { Some(last_token) } else { None };
             self.dispatch_target_embed(self.off_tok_buf + step, self.off_concat_in, 0, 1, known)?;
             vk.barrier();
@@ -1738,7 +1658,6 @@ impl Qwen35MtpVulkanDrafter {
                 vk.prof_mark("mtp_embed");
             }
 
-            // B. Pre-FC RMSNorms on [embed, cur_h] -> off_concat_out -> fc -> off_x -> input_layernorm -> off_norm.
             vk.dispatch(
                 &vk.p_rmsnorm_batch,
                 &[&self.act_buf, &self.attn_slab, &self.act_buf],
@@ -1783,7 +1702,6 @@ impl Qwen35MtpVulkanDrafter {
                 vk.prof_mark("mtp_fc");
             }
 
-            // C. Q/K/V projections + Q/K RMSNorm + partial RoPE + Q8_G32 KV write.
             self.dispatch_mat(
                 &self.attn_slab,
                 self.q_proj,
@@ -1846,7 +1764,6 @@ impl Qwen35MtpVulkanDrafter {
                 vk.prof_mark("mtp_qkv");
             }
 
-            // D. Causal GQA with sigmoid output gate over MTP's own Q8_G32 KV cache.
             vk.dispatch_attn_q8(
                 &self.act_buf,
                 &self.kv_buf,
@@ -1878,7 +1795,6 @@ impl Qwen35MtpVulkanDrafter {
                 vk.prof_mark("mtp_attn");
             }
 
-            // E. o_proj + fused (x += o) + post_attention_layernorm -> off_norm.
             self.dispatch_mat(
                 &self.attn_slab,
                 self.o_proj,
@@ -1911,7 +1827,6 @@ impl Qwen35MtpVulkanDrafter {
                 vk.prof_mark("mtp_o_proj");
             }
 
-            // F. Fused SwiGLU MLP + down_proj + fused (x += down) + mtp.norm -> off_concat_in + H.
             match (self.gate_proj, self.up_proj) {
                 (MtpMatLoc::Q8(g), MtpMatLoc::Q8(u)) => {
                     vk.dispatch(
@@ -1944,7 +1859,7 @@ impl Qwen35MtpVulkanDrafter {
                         self.off_mlp_tmp,
                         1,
                         inter_u,
-                        0, // SiLU
+                        0,
                     )?;
                 }
                 _ => unreachable!("gate_proj and up_proj always share quant format"),
@@ -1982,14 +1897,12 @@ impl Qwen35MtpVulkanDrafter {
                 vk.prof_mark("mtp_mlp");
             }
 
-            // G. Target lm_head shortlist [0..prefix_n) + optional gathered extra_ids.
             self.dispatch_lm_head_shortlist(self.off_concat_in + h_u, n_extra)?;
             vk.barrier();
             if prof {
                 vk.prof_mark("mtp_head");
             }
 
-            // H. 2-stage deterministic argmax + online top-1 softmax probability.
             vk.dispatch(
                 &pipes.shortlist_s1,
                 &[&self.logits_buf, &self.act_buf, &self.act_buf],
@@ -2033,7 +1946,6 @@ impl Qwen35MtpVulkanDrafter {
             }
         }
 
-        // 3. Read back only k token IDs + k probabilities (and optional final hidden state).
         vk.barrier_transfer();
         vk.cmd_copy(
             &self.act_buf,
@@ -2064,8 +1976,6 @@ impl Qwen35MtpVulkanDrafter {
             self.last_profile = vk.prof_collect_ms();
         }
 
-        // Pending commits + step 0 ground-truth slot are now committed on GPU; speculative
-        // slots 1..k_max are discarded automatically (matching FastQwen35MtpDrafter::draft).
         self.pending_tokens.clear();
         self.pending_hiddens.clear();
         self.gpu_kv_len = base_kv_len + 1;
@@ -2114,8 +2024,6 @@ impl MtpDrafter for Qwen35MtpVulkanDrafter {
         )
     }
 
-    /// Queue accepted `(token, hidden)` pairs without submitting a command buffer.
-    /// They are batched into the next `draft()` submission automatically.
     fn commit(&mut self, accepted_tokens: &[u32], real_hiddens: &[f32]) -> Result<(), String> {
         let h = self.cfg.hidden_size;
         if real_hiddens.len() != accepted_tokens.len() * h {

@@ -1,5 +1,3 @@
-//! `HexagonExpertCache`: the rpcmem slabs behind the slots and their DSP mappings.
-
 use super::*;
 
 pub(crate) struct Qwen4RpcSlab {
@@ -11,8 +9,6 @@ pub(crate) struct Qwen4RpcSlab {
 unsafe impl Send for Qwen4RpcSlab {}
 unsafe impl Sync for Qwen4RpcSlab {}
 
-/// Narrow local cache interface used by `Qwen4MoeHexagonSession`, backed by
-/// `aegon_core::moe_cache::ExpertCache` (TinyLFU-SLRU) + `aegon_core::moe_prefetch::PrefetchPool`.
 pub(crate) trait MoeExpertStore {
     fn slot_stride(&self) -> usize;
     fn slot_count(&self) -> usize;
@@ -232,9 +228,6 @@ pub(crate) fn expert_dtype_label(dt: ExpertDType) -> &'static str {
     }
 }
 
-/// Inspect `expert_names` across all layers and return two-pool metadata if, and ONLY if,
-/// the file's experts have exactly two distinct aligned slot strides.
-/// Uniform files (1 stride) and 3+-stride/GGUF files return `None` and stay on single-pool.
 pub(super) fn analyze_expert_size_classes(
     cfg: &Qwen4MoeConfig,
     expert_names: &[ExpertNames],
@@ -308,10 +301,6 @@ pub(crate) struct TwoPoolMeta {
     pub(crate) large_pct_override: Option<f64>,
 }
 
-/// Bounded statically-mapped `rpcmem` expert cache holding raw `Q2_K`/`Q2_G32`/`Q3_G32`/`Q4_G32`
-/// experts (`gate + up + down`) directly addressable by Hexagon v75 4-HVX, backed by
-/// `aegon_core::moe_cache::ExpertCachePolicy` (TinyLFU-SLRU, single-pool or two-size-class) +
-/// `PrefetchPool`.
 pub(crate) struct HexagonExpertCache {
     pub(super) rpc: Arc<FastRpc>,
     pub(super) slabs: Vec<Qwen4RpcSlab>,
@@ -323,9 +312,6 @@ pub(crate) struct HexagonExpertCache {
 
 unsafe impl Send for HexagonExpertCache {}
 
-/// Compute the exact `(full_slabs, slots_per_full_slab, rem_slots)` slab layout for a bounded
-/// CDSP VA budget `max_va_bytes`, filling the trailing remainder slab instead of wasting up to
-/// `EXPERT_CACHE_SLAB_BYTES - 1` of free VA, and capping total slots at `total_model_experts`.
 pub fn plan_expert_cache_slabs_for_va(
     max_va_bytes: usize,
     slot_stride: usize,
@@ -342,10 +328,6 @@ pub fn plan_expert_cache_slabs_for_va(
     (full_slabs, slots_per_slab, rem_slots)
 }
 
-/// Compute the 32-bit CDSP VA headroom (bytes) to keep free after `HexagonExpertCache`
-/// maps its slabs, so dynamic FastRPC `RemoteArg` mappings (Method 3 single-token `logits`,
-/// Method 16 batched prefill buffers, and Method 10 speculative verify `verify_logits_batch`
-/// + `verify_mixed_b`) never exhaust 32-bit CDSP VA.
 pub(super) fn compute_dsp_dynamic_va_reserve_with(
     cfg: &Qwen4MoeConfig,
     speculative_enabled: bool,
@@ -396,8 +378,6 @@ pub(super) fn compute_dsp_dynamic_va_reserve(cfg: &Qwen4MoeConfig, speculative_e
     compute_dsp_dynamic_va_reserve_with(cfg, speculative_enabled, env_override_mb)
 }
 
-/// Abstract 32-bit CDSP VA region mapper used by [`allocate_slabs_with_va_reserve`] so both
-/// real FastRPC rpcmem slabs and host-side VA exhaustion regression tests run identical logic.
 pub(crate) trait DspSlabMapper {
     type Handle;
     fn map_region(&mut self, bytes: usize, sync_for_cache: bool) -> Result<Self::Handle, String>;
@@ -467,12 +447,6 @@ impl DspSlabMapper for FastRpcSlabMapper<'_> {
     }
 }
 
-/// Allocate expert cache slabs up to `target_slots` while holding a temporary contiguous
-/// `va_reserve_bytes` guard in 32-bit CDSP VA, then release the guard so dynamic FastRPC
-/// invocations (Method 3/10/16) always have >= `va_reserve_bytes` of contiguous 32-bit VA free.
-///
-/// When a full slab fails to map against the VA ceiling, steps down slab size (down to 16 slots)
-/// while still holding the guard so we reclaim usable cache VA without starving dynamic RPCs.
 pub(crate) fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
     mapper: &mut M,
     target_slots: usize,
@@ -484,7 +458,6 @@ pub(crate) fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
     const MIN_STEP_SLOTS: usize = 8;
     const MIN_CACHE_SLOTS: usize = 16;
 
-    // 1. Reserve a contiguous VA guard BEFORE taking any expert cache slab.
     let mut guard = if va_reserve_bytes > 0 {
         Some(mapper.map_region(va_reserve_bytes, false).map_err(|e| {
             format!(
@@ -496,9 +469,6 @@ pub(crate) fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
         None
     };
 
-    // 2. Greedily map full slabs, then step down slab size if we hit the VA ceiling with the
-    //    guard held, so a smaller trunk cannot eat the dynamic VA reserve and we don't waste an
-    //    entire 256 MiB slab when e.g. 192 MiB fits above the reserve.
     let mut allocated: Vec<(M::Handle, usize)> = Vec::new();
     let mut total_slots = 0usize;
     let mut rem_slots = target_slots;
@@ -522,7 +492,6 @@ pub(crate) fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
         }
     }
 
-    // 3. Graceful fallback slab if device RAM or 32-bit DSP VA is tight (still holding the guard).
     if total_slots < MIN_CACHE_SLOTS {
         for (h, _) in allocated.drain(..) {
             mapper.unmap_region(h);
@@ -544,7 +513,6 @@ pub(crate) fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
         }
     }
 
-    // 4. Release the temporary VA guard so the full contiguous reserve is free for runtime RPCs.
     if let Some(g) = guard.take() {
         mapper.unmap_region(g);
     }
@@ -552,13 +520,6 @@ pub(crate) fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
     Ok(allocated)
 }
 
-/// Interleaved two-pool slab allocator holding the same temporary contiguous `va_reserve_bytes`
-/// 32-bit CDSP VA guard as [`allocate_slabs_with_va_reserve`].
-///
-/// Allocates slabs proportionally between class 0 (small) and class 1 (large) according to
-/// `plan.pool_bytes`, stepping down slab size (down to 8 slots) when approaching the VA ceiling
-/// so both pools stay near the target split even when 32-bit VA is tighter than the RAM budget,
-/// and falling back to guaranteed per-class floors while still holding the VA guard.
 pub(crate) fn allocate_two_pool_slabs_with_va_reserve<M: DspSlabMapper>(
     mapper: &mut M,
     plan: TwoPoolBudgetPlan,
@@ -593,8 +554,6 @@ pub(crate) fn allocate_two_pool_slabs_with_va_reserve<M: DspSlabMapper>(
             break;
         }
         let c = if can0 && can1 {
-            // Prioritize whichever pool is below its floor first, then whichever is further
-            // behind its target byte share.
             if alloc_slots[0] < plan.floor_slots[0] && alloc_slots[1] >= plan.floor_slots[1] {
                 0
             } else if alloc_slots[1] < plan.floor_slots[1] && alloc_slots[0] >= plan.floor_slots[0] {
@@ -629,10 +588,6 @@ pub(crate) fn allocate_two_pool_slabs_with_va_reserve<M: DspSlabMapper>(
         }
     }
 
-    // Tight VA fallback: if either pool fell below its floor (e.g. a stepped-down slab in one
-    // pool consumed VA needed by the other pool's floor), release and map guaranteed floor slabs
-    // for BOTH pools (trying preferred verify floors first, then hard decode floors) while still
-    // holding the VA guard.
     if alloc_slots[0] < plan.floor_slots[0] || alloc_slots[1] < plan.floor_slots[1] {
         for c in 0..2 {
             for (h, _) in allocated[c].drain(..) {
@@ -859,8 +814,6 @@ impl HexagonExpertCache {
         let slab_plan = budget.slab_plan;
         let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
 
-        // `slab_plan` already enforces the 4.25 GiB / MemAvailable-2.5 GiB pinned ceiling;
-        // only allow `mem_guard` to shrink further (e.g. higher AEGON_MEM_MARGIN_MB), never expand.
         let floor_slots = (cfg.num_experts_per_tok * 2)
             .max(64)
             .min(total_model_experts.max(1));
@@ -1192,14 +1145,6 @@ impl HexagonExpertCache {
         ))
     }
 
-    /// Release at least `release_bytes` of statically mapped CDSP VA from the tail of the
-    /// expert cache so a drafter can map into the 32-bit CDSP window.
-    ///
-    /// Drains all in-flight prefetches first, drops whole slabs, re-allocates a smaller
-    /// remainder slab when dropping whole slabs over-frees by at least one slot, preserves all
-    /// surviving hot experts in kept slabs, and marks dropped-slab experts absent.
-    /// Returns an error without modifying the cache if keeping `min_slots` (or per-class floors
-    /// in two-pool mode) is impossible.
     pub(crate) fn release_va(
         &mut self,
         dsp_handle: u64,
@@ -1228,7 +1173,6 @@ impl HexagonExpertCache {
             ));
         }
 
-        // Stop all background prefetch workers before unmapping any slab.
         self.engine.drain_prefetches();
 
         let mut freed_bytes = 0usize;
@@ -1247,8 +1191,6 @@ impl HexagonExpertCache {
 
         let kept_slots = self.storage.len();
 
-        // If dropping whole slabs freed more than needed, re-allocate a smaller remainder slab
-        // so we waste < 1 slot instead of up to a whole EXPERT_CACHE_SLAB_BYTES slab.
         let over_freed = freed_bytes.saturating_sub(release_bytes);
         let mut rem_slots = (over_freed / slot_stride)
             .min(total_model_experts.saturating_sub(kept_slots));
@@ -1316,7 +1258,6 @@ impl HexagonExpertCache {
             ));
         }
 
-        // Partition the byte reduction across both pools proportionally to their surplus above floor.
         let mut target_drop_bytes = [0usize; 2];
         if max_releasable > 0 {
             let d1 = ((release_bytes as f64) * (surplus_bytes[1] as f64) / (max_releasable as f64))
@@ -1367,7 +1308,6 @@ impl HexagonExpertCache {
             }
             kept_caps[c] = meta.pool_storage[c].len();
 
-            // Re-allocate a smaller remainder slab if popping a whole slab over-freed below target_keep.
             let mut rem_slots = target_keep.saturating_sub(kept_caps[c]);
             let slots_per_slab = (EXPERT_CACHE_SLAB_BYTES / stride).max(1);
             while rem_slots > 0 {
@@ -1411,8 +1351,6 @@ impl HexagonExpertCache {
         Ok(freed_bytes)
     }
 
-    /// Re-grow expert cache slabs up to `target_max_va_bytes` (capped at `total_model_experts`)
-    /// when a drafter fails to load or is detached. Preserves all currently cached experts.
     pub(crate) fn restore_va(
         &mut self,
         dsp_handle: u64,
@@ -1678,7 +1616,6 @@ impl MoeExpertStore for HexagonExpertCache {
 
 impl Drop for HexagonExpertCache {
     fn drop(&mut self) {
-        // Protocol step 5: drain all background PrefetchPool workers BEFORE unmapping/freeing slabs!
         self.engine.drain_prefetches();
         for s in &self.slabs {
             if s.dsp_va != 0 {

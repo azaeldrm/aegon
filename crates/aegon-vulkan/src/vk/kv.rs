@@ -1,22 +1,16 @@
-//! K/V handoff kernels: export and import as FP16 or Q8.
-
 use super::*;
 
 impl VkContext {
-    /// Whether both GPU KV Vhf export and import compute pipelines are available.
     #[inline]
     pub fn has_kv_vhf_pipelines(&self) -> bool {
         self.p_kv_export_vhf.is_some() && self.p_kv_import_vhf.is_some()
     }
 
-    /// Whether both GPU KV Q8_G32 export and import compute pipelines are available.
     #[inline]
     pub fn has_kv_q8_pipelines(&self) -> bool {
         self.p_kv_export_q8.is_some() && self.p_kv_import_q8.is_some()
     }
 
-    /// Record GPU Q8_G32 -> Hexagon Vhf FP16 export dispatch(es) for one K or V tensor,
-    /// chunking `pos_count` if needed to stay within `maxComputeWorkGroupCount[0]`.
     pub fn cmd_kv_export_vhf(
         &self,
         kv_buf: &VkBuf,
@@ -63,8 +57,6 @@ impl VkContext {
         Ok(())
     }
 
-    /// Record GPU Hexagon Vhf FP16 -> Q8_G32 import dispatch(es) for one K or V tensor,
-    /// chunking `pos_count` if needed to stay within `maxComputeWorkGroupCount[0]`.
     pub fn cmd_kv_import_vhf(
         &self,
         in_buf: &VkBuf,
@@ -111,8 +103,6 @@ impl VkContext {
         Ok(())
     }
 
-    /// Record GPU Q8_G32 slot-major -> Hexagon Q8_G32 head-major export dispatch(es) for one K or V
-    /// tensor, chunking `pos_count` if needed to stay within `maxComputeWorkGroupCount[0]`.
     pub fn cmd_kv_export_q8(
         &self,
         kv_buf: &VkBuf,
@@ -159,8 +149,6 @@ impl VkContext {
         Ok(())
     }
 
-    /// Record GPU Hexagon Q8_G32 head-major -> Q8_G32 slot-major import dispatch(es) for one K or V
-    /// tensor, chunking `pos_count` if needed to stay within `maxComputeWorkGroupCount[0]`.
     pub fn cmd_kv_import_q8(
         &self,
         in_buf: &VkBuf,

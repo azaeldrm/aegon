@@ -1,8 +1,5 @@
-//! Per-layer embeddings and the n-gram lookups that run ahead of a token.
-
 use super::*;
 
-/// Host-side per-session PLE / 20B Engram state (identical semantics on Vulkan and Hexagon).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Qwen4MoePleState {
     pub prev_tokens: [u32; 2],
@@ -12,8 +9,6 @@ pub struct Qwen4MoePleState {
     pub dilation: usize,
 }
 
-/// Rows of the n-gram embedding table for `token_id`: the bigram heads, then the trigram heads.
-/// `prev` holds the two tokens before it, oldest first.
 pub(super) fn ngram_rows(cfg: &Qwen4MoeConfig, token_id: u32, prev: [u32; 2]) -> impl Iterator<Item = usize> + '_ {
     let m = &cfg.ple_layer_multipliers;
     let bi = (token_id as u64).wrapping_mul(m[0]) ^ (prev[1] as u64).wrapping_mul(m[1]);
@@ -31,7 +26,6 @@ pub(super) fn next_prev_tokens(cfg: &Qwen4MoeConfig, token_id: u32, prev: [u32; 
 
 pub(super) type PleState = Qwen4MoePleState;
 
-/// The part of the n-gram step that depends only on the tokens, not on the hidden state.
 pub(super) struct NgramPrep {
     pub(super) key_n: Vec<f32>,
     pub(super) val: Vec<f32>,
@@ -62,11 +56,9 @@ impl NgramPrep {
     }
 }
 
-/// A running `start_ngram_prep`; dropping it waits for the thread, which uses the CPU pool.
 pub(super) struct NgramAhead(pub(super) Option<std::thread::JoinHandle<Result<Vec<NgramPrep>, String>>>);
 
 impl NgramAhead {
-    /// The results, once; `None` if there were none to compute or they were already taken.
     pub(super) fn take(&mut self) -> Option<Result<Vec<NgramPrep>, String>> {
         let t = self.0.take()?;
         Some(t.join().unwrap_or_else(|_| Err("n-gram thread panicked".into())))
@@ -108,8 +100,6 @@ impl Qwen4MoePleState {
     }
 }
 
-/// Per-step PLE/Engram state snapshot bank (`MAX_VERIFY_BATCH - 1 = 3` slots) for
-/// lossless rollback in `commit_verify(batch_len, keep_tokens)`.
 pub(super) struct PleVerifySnapshots {
     pub(super) slots: Vec<PleState>,
 }
@@ -126,14 +116,12 @@ impl PleVerifySnapshots {
         }
     }
 
-    /// Capture live `ple` right after verify step `step_idx` (`0..batch-2`).
     pub(super) fn capture_step(&mut self, step_idx: usize, ple: &PleState) {
         debug_assert!(step_idx < MAX_VERIFY_BATCH - 1);
         self.ensure_for(ple);
         self.slots[step_idx].copy_from(ple);
     }
 
-    /// Restore live `ple` to the exact state after `keep_tokens` (`1..batch_len`).
     pub(super) fn restore_kept(&self, keep_tokens: usize, ple: &mut PleState) -> Result<(), String> {
         let idx = keep_tokens
             .checked_sub(1)

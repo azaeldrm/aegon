@@ -1,24 +1,3 @@
-//! Reclaimable T2 anonymous RAM tier for MoE experts evicted from the pinned T1 cache.
-//!
-//! Sits between the pinned T1 expert cache (Vulkan SSBO / Hexagon `rpcmem`) and flash (T3,
-//! `O_DIRECT`):
-//! - **Storage**: Anonymous `mmap` chunks (default 128 MiB, grown lazily chunk by chunk; never
-//!   allocated up front). Single-size models split each chunk into fixed `slot_stride`-byte slots;
-//!   mixed two-size models assign each chunk to class 0 (`small_slot_stride`) or class 1
-//!   (`slot_stride`) on demand and move chunks between classes when empty.
-//! - **Zero duplicates (Tideway-style)**: An expert lives in T1 or T2, never both. Eviction from
-//!   T1 demotes bytes into T2; a T2 hit copies bytes into T1 and immediately frees the T2 slot
-//!   (or atomically swaps in place via [`MoeRamTier::swap_or_demote`]).
-//! - **Reclaim**: Whole chunks are released with `madvise(MADV_DONTNEED)` followed by `munmap`
-//!   (NEVER `MADV_PAGEOUT`, because 2-bit quantized weights do not compress in zRAM) when live
-//!   `MemAvailable` drops under pressure or immediately on [`trim_all_ram_tiers`] /
-//!   `aegon_trim_memory(level)`.
-//! - **Eviction inside T2**: O(1) intrusive doubly-linked LRU with a 4-candidate tail frequency
-//!   scan (matching `ExpertCache`), plus coldest-chunk selection when shrinking under pressure.
-//! - **Thread safety**: All chunk state and `mmap` lifetimes are protected by a leaf `Mutex`, and
-//!   active tiers register a `Weak<MoeRamTier>` globally so Android's UI thread can call
-//!   `aegon_trim_memory(level)` safely while inference runs on a worker thread.
-
 use crate::moe_cache::{
     ExpertKey, HeadroomStatus, PINNED_HEADROOM_RESERVE_BYTES, TURN_HEADROOM_MIN_BYTES,
     read_system_memory, recheck_pinned_headroom_with,
@@ -30,19 +9,13 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 const NONE_IDX: u32 = u32::MAX;
-const DIRECT_KEY_LIMIT: usize = 1 << 18; // 262,144 keys
+const DIRECT_KEY_LIMIT: usize = 1 << 18;
 const VICTIM_SCAN_WINDOW: usize = 4;
 
-/// Default anonymous `mmap` chunk size (128 MiB; within the 128–256 MiB design window).
 pub const DEFAULT_T2_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 
-/// Default minimum interval between decode-time `/proc/meminfo` pressure checks (2 seconds).
 pub const DEFAULT_PRESSURE_CHECK_INTERVAL_MS: u64 = 2000;
 
-/// Trim level constants matching Android `ComponentCallbacks2::TRIM_MEMORY_*`.
-/// - `level >= TRIM_LEVEL_BACKGROUND` (40): immediately drop ALL T2 chunks across active tiers.
-/// - `TRIM_LEVEL_MODERATE <= level < TRIM_LEVEL_BACKGROUND`: run immediate pressure check.
-/// - `level < TRIM_LEVEL_MODERATE`: no-op.
 pub const TRIM_LEVEL_MODERATE: i32 = 10;
 pub const TRIM_LEVEL_UI_HIDDEN: i32 = 20;
 pub const TRIM_LEVEL_BACKGROUND: i32 = 40;
@@ -61,19 +34,13 @@ const _: () = {
     );
 };
 
-/// Mode toggle controlled by `AEGON_MOE_RAM_TIER_MB=auto|0|<N>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RamTierMode {
-    /// Enabled ONLY when the direct I/O path is active (with legacy `mmap`, the OS page cache
-    /// already acts as T2, so anonymous T2 would double-buffer).
     Auto,
-    /// Disabled (`AEGON_MOE_RAM_TIER_MB=0`): exact Stage 2b behaviour.
     Disabled,
-    /// Fixed upper cap in MiB (still capped by remaining experts and still shrinks under pressure).
     FixedMb(usize),
 }
 
-/// Parse an `AEGON_MOE_RAM_TIER_MB` string (`auto`, `0`/`off`/`false`, or `<N>` MiB).
 pub fn parse_ram_tier_mode(raw: Option<&str>) -> RamTierMode {
     let Some(v) = raw else {
         return RamTierMode::Auto;
@@ -98,38 +65,22 @@ pub fn parse_ram_tier_mode(raw: Option<&str>) -> RamTierMode {
     RamTierMode::Auto
 }
 
-/// Read `AEGON_MOE_RAM_TIER_MB` from the environment (`auto` by default).
 pub fn ram_tier_mode_from_env() -> RamTierMode {
     let raw = std::env::var("AEGON_MOE_RAM_TIER_MB").ok();
     parse_ram_tier_mode(raw.as_deref())
 }
 
-/// Configuration for [`MoeRamTier`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RamTierConfig {
     pub num_layers: usize,
     pub num_experts: usize,
-    /// Fixed byte stride per slot in single-size mode, or the larger (class 1) slot stride in
-    /// two-class mode (typically 4096-aligned `padded_len`).
     pub slot_stride: usize,
-    /// Optional smaller (class 0) slot stride in bytes (`0` = single-size mode, exact legacy
-    /// behaviour). When `0 < small_slot_stride < slot_stride`, experts with
-    /// `payload_len <= small_slot_stride` are stored in class-0 chunks and larger experts in
-    /// class-1 chunks.
     pub small_slot_stride: usize,
-    /// Hard upper cap in bytes (`min(fixed_cap, experts_not_in_t1 * slot_stride)`).
     pub max_bytes: u64,
-    /// Target anonymous `mmap` chunk size (defaults to [`DEFAULT_T2_CHUNK_BYTES`] = 128 MiB).
     pub chunk_bytes: usize,
-    /// Minimum `MemAvailable` reserve kept free when growing/shrinking (defaults to Stage 1
-    /// [`PINNED_HEADROOM_RESERVE_BYTES`] = 2.5 GiB).
     pub reserve_bytes: u64,
-    /// Live headroom margin passed to [`recheck_pinned_headroom_with`] (defaults to Stage 1
-    /// [`TURN_HEADROOM_MIN_BYTES`] = 1.5 GiB).
     pub turn_headroom_margin_bytes: u64,
-    /// Minimum milliseconds between decode-time `/proc/meminfo` checks (defaults to 2000 ms).
     pub pressure_check_interval_ms: u64,
-    /// Register in the process-wide trim registry used by `aegon_trim_memory`.
     pub register_global: bool,
 }
 
@@ -154,8 +105,6 @@ impl RamTierConfig {
         }
     }
 
-    /// Configure a two-size-class RAM tier with `small_slot_stride < large_slot_stride`.
-    /// Collapses cleanly to single-size mode if `small_slot_stride == 0 || small_slot_stride >= large_slot_stride`.
     pub const fn new_two_class(
         num_layers: usize,
         num_experts: usize,
@@ -183,7 +132,6 @@ impl RamTierConfig {
     }
 }
 
-/// Snapshot of T2 RAM tier counters for `AEGON_PROFILE=1` and unit tests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RamTierStats {
     pub hits: u64,
@@ -211,10 +159,6 @@ impl RamTierStats {
     }
 }
 
-// ---------------------------------------------------------------------------
-// OS anonymous mmap / MADV_DONTNEED / munmap helpers
-// ---------------------------------------------------------------------------
-
 #[cfg(unix)]
 mod unix_anon {
     use std::ffi::{c_int, c_void};
@@ -228,8 +172,6 @@ mod unix_anon {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     const MAP_ANONYMOUS: c_int = 0x1000;
     const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
-    // Linux/Android MADV_DONTNEED = 4: immediately discards anonymous pages without zRAM pageout.
-    // NEVER use MADV_PAGEOUT (21) for quantized weights!
     const MADV_DONTNEED: c_int = 4;
 
     unsafe extern "C" {
@@ -296,10 +238,6 @@ mod unix_anon {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Internal zero-alloc O(1) index, intrusive lists, and chunk storage
-// ---------------------------------------------------------------------------
 
 enum T2KeyIndex {
     Direct {
@@ -390,7 +328,6 @@ struct T2SlotNode {
     state: T2SlotState,
     prev: u32,
     next: u32,
-    /// Layer ID for which this slot is prediction-protected (`NONE_IDX` = not protected).
     protected_for_layer: u32,
 }
 
@@ -411,8 +348,8 @@ impl T2SlotNode {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SlotList {
-    head: u32, // MRU
-    tail: u32, // LRU
+    head: u32,
+    tail: u32,
     len: usize,
 }
 
@@ -536,8 +473,6 @@ impl RamTierState {
             self.slots[slot].protected_for_layer = layer as u32;
             return true;
         }
-        // Also bound dynamically to at most half the currently resident capacity so small
-        // lazily-grown T2 tiers still keep evictable headroom.
         let resident_slots = self.resident_slots(slots_per_chunk);
         let dyn_cap = self
             .max_pred_protected
@@ -650,11 +585,9 @@ impl RamTierState {
     }
 
     fn find_lru_victim(&self, cls: usize) -> Option<usize> {
-        // Pass 1: prefer un-protected slots (protect predicted experts until consumed/retired).
         if let Some(s) = self.find_lru_victim_inner(cls, false) {
             return Some(s);
         }
-        // Pass 2: clean fallback if every resident slot is protected (prevents deadlock/exhaustion).
         self.find_lru_victim_inner(cls, true)
     }
 
@@ -685,7 +618,6 @@ impl RamTierState {
         best_slot
     }
 
-    /// Find an already-resident chunk of `cls` that currently has zero occupied slots.
     fn find_empty_chunk(&self, cls: usize) -> Option<usize> {
         self.chunks.iter().position(|c_opt| {
             c_opt
@@ -694,8 +626,6 @@ impl RamTierState {
         })
     }
 
-    /// Reassign an empty resident chunk (`occupied == 0`) from its current class to `new_cls`
-    /// without any `mmap`/`munmap` syscall.
     fn reassign_empty_chunk(
         &mut self,
         chunk_idx: usize,
@@ -735,8 +665,6 @@ impl RamTierState {
         }
     }
 
-    /// Starvation guard: if `to_cls` owns zero chunks and all resident chunks belong to `from_cls`,
-    /// evict the coldest chunk of `from_cls` and reassign it to `to_cls` in place (zero syscalls).
     fn reclaim_coldest_chunk_for_class(
         &mut self,
         from_cls: usize,
@@ -821,7 +749,6 @@ impl RamTierState {
         let Some(chunk_idx) = self.chunks.iter().position(|c| c.is_none()) else {
             return false;
         };
-        // Check live MemAvailable right before mmap so we never grow past MemAvailable - reserve.
         if let Some((_, mem_avail)) = mem_reader() {
             let needed = cfg.reserve_bytes.saturating_add(chunk_mmap_bytes as u64);
             if mem_avail < needed {
@@ -907,11 +834,8 @@ impl RamTierState {
         freed
     }
 
-    /// Pick the coldest allocated chunk across all classes: prefer an empty chunk
-    /// (`occupied == 0`), then chunks with no prediction-protected slots, then the chunk with
-    /// the oldest `last_touch_seq`.
     fn pick_coldest_chunk(&self) -> Option<usize> {
-        let mut best: Option<(usize, bool, bool, u64)> = None; // (idx, is_empty, has_no_prot, last_touch_seq)
+        let mut best: Option<(usize, bool, bool, u64)> = None;
         for (idx, c_opt) in self.chunks.iter().enumerate() {
             let Some(c) = c_opt else { continue };
             let is_empty = c.occupied == 0;
@@ -988,7 +912,6 @@ impl RamTierState {
         if (key.layer as usize) >= cfg.num_layers || (key.expert as usize) >= cfg.num_experts {
             return false;
         }
-        // Defensive: if already present, overwrite in place if same class, else move to `cls`.
         if let Some(existing) = self.key_index.get(key) {
             if self.slots[existing].class as usize == cls {
                 let dst = self.slot_ptr(existing, max_slots_per_chunk, class_strides);
@@ -1054,7 +977,6 @@ impl RamTierState {
                 None => return false,
             }
         } else {
-            // No chunks resident and MemAvailable/cap prevented growing chunk 0: drop silently.
             return false;
         };
 
@@ -1076,10 +998,6 @@ impl RamTierState {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Process-wide trim registry (for C ABI `aegon_trim_memory`)
-// ---------------------------------------------------------------------------
-
 static LIVE_TIERS: OnceLock<Mutex<Vec<Weak<MoeRamTier>>>> = OnceLock::new();
 
 fn registry() -> &'static Mutex<Vec<Weak<MoeRamTier>>> {
@@ -1092,17 +1010,6 @@ fn register_tier(tier: &Arc<MoeRamTier>) {
     guard.push(Arc::downgrade(tier));
 }
 
-/// Reclaim T2 RAM across all active [`MoeRamTier`] instances in the process.
-///
-/// Level semantics match Android `ComponentCallbacks2::TRIM_MEMORY_*`:
-/// - `level >= 40` ([`TRIM_LEVEL_BACKGROUND`], `TRIM_MEMORY_MODERATE`, `TRIM_MEMORY_COMPLETE`,
-///   and `onLowMemory()`): immediately drops ALL T2 anonymous chunks (`MADV_DONTNEED` + `munmap`).
-/// - `10 <= level < 40` ([`TRIM_LEVEL_MODERATE`] .. [`TRIM_LEVEL_UI_HIDDEN`]): triggers an
-///   immediate `/proc/meminfo` pressure check on each active tier and frees whole chunks if needed.
-/// - `level < 10`: no-op.
-///
-/// Safe to call from any thread (including Android's UI thread while decode runs on a worker).
-/// Returns total bytes released across all active tiers.
 pub fn trim_all_ram_tiers(level: i32) -> u64 {
     if level < TRIM_LEVEL_MODERATE {
         return 0;
@@ -1131,11 +1038,6 @@ pub fn trim_all_ram_tiers(level: i32) -> u64 {
     total_freed
 }
 
-// ---------------------------------------------------------------------------
-// MoeRamTier
-// ---------------------------------------------------------------------------
-
-/// Shared, thread-safe reclaimable T2 RAM tier for MoE experts.
 pub struct MoeRamTier {
     cfg: RamTierConfig,
     num_classes: usize,
@@ -1151,12 +1053,6 @@ pub struct MoeRamTier {
 }
 
 impl MoeRamTier {
-    /// Construct a T2 RAM tier according to `AEGON_MOE_RAM_TIER_MB` (`auto|0|<N>`).
-    ///
-    /// - `auto`: enabled ONLY when `direct_io_active` is `true` and `experts_not_in_t1 > 0`.
-    /// - `0`: always returns `None` (exact Stage 2b behaviour).
-    /// - `<N>`: fixed cap of `N` MiB (clamped to `experts_not_in_t1 * slot_stride`, still shrinks
-    ///   under `MemAvailable` pressure).
     pub fn from_env(
         num_layers: usize,
         num_experts: usize,
@@ -1174,11 +1070,6 @@ impl MoeRamTier {
         )
     }
 
-    /// Construct a two-size-class T2 RAM tier according to `AEGON_MOE_RAM_TIER_MB` (`auto|0|<N>`),
-    /// for mixed-precision models with two distinct expert record strides
-    /// `slot_strides = [small_stride, large_stride]`.
-    ///
-    /// Collapses cleanly to single-size mode when only one size class is present or overflows T1.
     pub fn from_env_two_class(
         num_layers: usize,
         num_experts: usize,
@@ -1196,7 +1087,6 @@ impl MoeRamTier {
         )
     }
 
-    /// Construct a two-size-class T2 RAM tier for an explicit [`RamTierMode`].
     pub fn from_mode_two_class(
         num_layers: usize,
         num_experts: usize,
@@ -1247,7 +1137,6 @@ impl MoeRamTier {
             return Self::from_mode(num_layers, num_experts, s0, r0, direct_io_active, mode);
         }
         let mut cfg = RamTierConfig::new_two_class(num_layers, num_experts, s0, s1, max_bytes);
-        // Clamp chunk size if fixed cap is smaller than 2 chunks so both size classes can coexist.
         if max_bytes >= 2 * s1_aligned && max_bytes / (cfg.chunk_bytes as u64) < 2 {
             cfg.chunk_bytes = ((max_bytes / 2) as usize).max(s1_aligned as usize);
         } else if (cfg.chunk_bytes as u64) > max_bytes {
@@ -1256,7 +1145,6 @@ impl MoeRamTier {
         Some(Self::new(cfg))
     }
 
-    /// Construct a T2 RAM tier for an explicit [`RamTierMode`].
     pub fn from_mode(
         num_layers: usize,
         num_experts: usize,
@@ -1286,19 +1174,16 @@ impl MoeRamTier {
             return None;
         }
         let mut cfg = RamTierConfig::new(num_layers, num_experts, slot_stride, max_bytes);
-        // Clamp chunk size if fixed cap is smaller than 128 MiB so at least 1 chunk can grow.
         if (cfg.chunk_bytes as u64) > max_bytes {
             cfg.chunk_bytes = max_bytes as usize;
         }
         Some(Self::new(cfg))
     }
 
-    /// Create a new `MoeRamTier` reading live system memory from `/proc/meminfo`.
     pub fn new(cfg: RamTierConfig) -> Arc<Self> {
         Self::with_mem_reader(cfg, Arc::new(read_system_memory))
     }
 
-    /// Create a new `MoeRamTier` with an injected memory reader (for deterministic pressure tests).
     pub fn with_mem_reader(
         cfg: RamTierConfig,
         mem_reader: Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
@@ -1332,7 +1217,6 @@ impl MoeRamTier {
                 let eff_chunk_target = target_chunk.min(max_chunk_by_cap);
                 let spc = (eff_chunk_target / cfg.slot_stride).max(1);
                 let raw_chunk_bytes = spc.saturating_mul(cfg.slot_stride);
-                // Page-align mmap length (exact multiple of 4096).
                 let chunk_mmap_bytes = raw_chunk_bytes.next_multiple_of(4096);
                 let max_chunks = if cfg.max_bytes < chunk_mmap_bytes as u64 {
                     0
@@ -1421,7 +1305,6 @@ impl MoeRamTier {
         self.state.lock().unwrap().chunks_by_class
     }
 
-    /// Check whether `key` is currently resident in T2 (does not modify stats or LRU).
     pub fn contains(&self, key: ExpertKey) -> bool {
         if (key.layer as usize) >= self.cfg.num_layers
             || (key.expert as usize) >= self.cfg.num_experts
@@ -1432,8 +1315,6 @@ impl MoeRamTier {
         st.key_index.get(key).is_some()
     }
 
-    /// Protect `key` in T2 from eviction until its predicted layer consumes or retires it.
-    /// Returns `true` if `key` is resident in T2 AND was successfully protected (within cap).
     pub fn protect_predicted(&self, key: ExpertKey) -> bool {
         if (key.layer as usize) >= self.cfg.num_layers
             || (key.expert as usize) >= self.cfg.num_experts
@@ -1452,8 +1333,6 @@ impl MoeRamTier {
         )
     }
 
-    /// Single-lock check: returns `true` if `key` is currently resident in T2, and also marks it
-    /// prediction-protected (if under cap) so it is not evicted before `key.layer` runs.
     pub fn contains_and_protect(&self, key: ExpertKey) -> bool {
         if (key.layer as usize) >= self.cfg.num_layers
             || (key.expert as usize) >= self.cfg.num_experts
@@ -1473,7 +1352,6 @@ impl MoeRamTier {
         true
     }
 
-    /// Returns `true` if `key` is currently resident in T2 and prediction-protected.
     pub fn is_pred_protected(&self, key: ExpertKey) -> bool {
         if (key.layer as usize) >= self.cfg.num_layers
             || (key.expert as usize) >= self.cfg.num_experts
@@ -1486,7 +1364,6 @@ impl MoeRamTier {
             .is_some_and(|s| st.slots[s].protected_for_layer != NONE_IDX)
     }
 
-    /// Release eviction protection on all T2 slots protected for `layer`.
     pub fn retire_predicted_for_layer(&self, layer: usize) -> usize {
         let mut st = self.state.lock().unwrap();
         let target = layer as u32;
@@ -1508,7 +1385,6 @@ impl MoeRamTier {
         retired
     }
 
-    /// Release eviction protection on all prediction-protected T2 slots across all layers.
     pub fn retire_all_predicted(&self) -> usize {
         let mut st = self.state.lock().unwrap();
         let retired = st.pred_protected_slots.len();
@@ -1522,14 +1398,10 @@ impl MoeRamTier {
         retired
     }
 
-    /// Current number of prediction-protected slots in T2.
     pub fn pred_protected_count(&self) -> usize {
         self.state.lock().unwrap().pred_protected_slots.len()
     }
 
-    /// Look up `key` in T2: on hit, copy its exact bytes into `dst` AND immediately remove it
-    /// from T2 (preserving the Tideway zero-duplicates invariant), returning `Some(payload_len)`.
-    /// On miss, increments the miss counter and returns `None`.
     pub fn take_into(&self, key: ExpertKey, dst: &mut [u8]) -> Option<usize> {
         if (key.layer as usize) >= self.cfg.num_layers
             || (key.expert as usize) >= self.cfg.num_experts
@@ -1555,9 +1427,6 @@ impl MoeRamTier {
         Some(payload_len)
     }
 
-    /// Demote an expert evicted from T1 into T2, lazily growing a chunk if free slots are
-    /// exhausted and `MemAvailable >= reserve + chunk_bytes`, otherwise evicting a cold T2 slot.
-    /// Returns `true` if stored, `false` if dropped (e.g. 0 chunks allowed under low memory).
     pub fn demote(&self, key: ExpertKey, src: &[u8], freq: u8) -> bool {
         let mut st = self.state.lock().unwrap();
         st.demote_locked(
@@ -1574,13 +1443,6 @@ impl MoeRamTier {
         )
     }
 
-    /// Atomic T1↔T2 swap-or-demote for an evicted T1 slot being reused for `new_key`:
-    /// - If `new_key` is in T2: swaps `t1_slot_buf` (`old_key`'s bytes) with `new_key`'s bytes
-    ///   (in place via a 4 KiB stack buffer when both experts belong to the same size class, or
-    ///   across classes when they differ), replaces `new_key` with `old_key` in T2, and returns
-    ///   `true` (T2 hit — zero chance of self-eviction!).
-    /// - If `new_key` is NOT in T2: demotes `old_key` (`&t1_slot_buf[..old_len]`) into T2 and
-    ///   returns `false` (T2 miss — caller loads `new_key` from flash into `t1_slot_buf`).
     pub fn swap_or_demote(
         &self,
         old_key: ExpertKey,
@@ -1611,7 +1473,6 @@ impl MoeRamTier {
                 };
 
                 if old_cls_opt == Some(stored_cls) {
-                    // Same size class: zero-alloc 4 KiB stack-buffer swap in place.
                     let t2_ptr =
                         st.slot_ptr(slot_idx, self.max_slots_per_chunk, self.class_strides);
                     let common = old_len.min(stored_len);
@@ -1654,7 +1515,6 @@ impl MoeRamTier {
 
                     st.key_index.remove(new_key);
                     st.clear_pred_protected(slot_idx, self.max_slots_per_chunk);
-                    // Defensive: remove duplicate old_key if somehow present.
                     if let Some(dup) = st.key_index.get(old_key) {
                         st.key_index.remove(old_key);
                         st.remove_slot(dup, self.max_slots_per_chunk);
@@ -1673,13 +1533,11 @@ impl MoeRamTier {
                     st.hits += 1;
                     return true;
                 } else if let Some(old_cls) = old_cls_opt {
-                    // Cross-class swap: copy old_key into old_cls and promote new_key from stored_cls.
                     if let Some(dup) = st.key_index.get(old_key) {
                         st.key_index.remove(old_key);
                         st.remove_slot(dup, self.max_slots_per_chunk);
                     }
                     if let Some(dst_slot) = st.pop_free(old_cls) {
-                        // Zero-alloc fast path: free slot already available in old_cls.
                         let dst_ptr =
                             st.slot_ptr(dst_slot, self.max_slots_per_chunk, self.class_strides);
                         let src_ptr =
@@ -1706,8 +1564,6 @@ impl MoeRamTier {
                         st.hits += 1;
                         return true;
                     }
-                    // Fallback when old_cls has no free slot: free new_key's slot first (so its
-                    // chunk can move to old_cls if now empty), then demote old_key cleanly.
                     let old_bytes = t1_slot_buf[..old_len].to_vec();
                     let src_ptr =
                         st.slot_ptr(slot_idx, self.max_slots_per_chunk, self.class_strides);
@@ -1731,7 +1587,6 @@ impl MoeRamTier {
                     st.hits += 1;
                     return true;
                 } else {
-                    // No old_key to demote: promote new_key and free its slot.
                     let src_ptr =
                         st.slot_ptr(slot_idx, self.max_slots_per_chunk, self.class_strides);
                     unsafe {
@@ -1763,7 +1618,6 @@ impl MoeRamTier {
         false
     }
 
-    /// Remove `key` from T2 if present (defensive helper to uphold zero duplicates).
     pub fn remove(&self, key: ExpertKey) -> bool {
         if (key.layer as usize) >= self.cfg.num_layers
             || (key.expert as usize) >= self.cfg.num_experts
@@ -1779,8 +1633,6 @@ impl MoeRamTier {
         true
     }
 
-    /// Time-throttled pressure check for decode (cheap fast path: reads `/proc/meminfo` at most
-    /// once every `pressure_check_interval_ms`, default 2 seconds). Returns chunks freed.
     pub fn maybe_check_pressure(&self, pinned_bytes: u64) -> usize {
         let now_ms = self.created_at.elapsed().as_millis() as u64;
         let last = self.last_check_ms.load(Ordering::Relaxed);
@@ -1797,15 +1649,10 @@ impl MoeRamTier {
         self.check_pressure_now(pinned_bytes)
     }
 
-    /// Unconditional pressure check (called between turns alongside `recheck_pinned_headroom`).
-    /// Frees whole chunks (`MADV_DONTNEED` + `munmap`) whenever `MemAvailable` drops below the
-    /// shrink trigger (`reserve_bytes - chunk_bytes`) or `recheck_pinned_headroom` reports `Low`.
-    /// Returns the number of chunks freed.
     pub fn check_pressure_now(&self, pinned_bytes: u64) -> usize {
         self.check_pressure_inner(pinned_bytes).0
     }
 
-    /// Same as [`Self::check_pressure_now`], returning total bytes freed.
     pub fn check_pressure_now_bytes(&self, pinned_bytes: u64) -> u64 {
         self.check_pressure_inner(pinned_bytes).1
     }
@@ -1821,8 +1668,6 @@ impl MoeRamTier {
             None,
             sys_mem,
         );
-        // Hysteresis of 1 chunk below `reserve_bytes` prevents grow/shrink oscillation when T2
-        // stops growing cleanly at `MemAvailable == reserve_bytes`.
         let shrink_trigger = self
             .cfg
             .reserve_bytes
@@ -1863,8 +1708,6 @@ impl MoeRamTier {
         (freed_chunks, freed_bytes)
     }
 
-    /// Immediately release ALL resident chunks (`MADV_DONTNEED` + `munmap`).
-    /// Returns total bytes freed.
     pub fn trim_all(&self) -> u64 {
         let mut st = self.state.lock().unwrap();
         st.trim_all(self.max_slots_per_chunk, self.slots_per_chunk)
@@ -1904,10 +1747,6 @@ impl Drop for MoeRamTier {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1940,14 +1779,10 @@ mod tests {
         assert_eq!(parse_ram_tier_mode(Some("512")), RamTierMode::FixedMb(512));
         assert_eq!(parse_ram_tier_mode(Some("2048")), RamTierMode::FixedMb(2048));
 
-        // Auto is enabled ONLY when direct I/O is active
         assert!(MoeRamTier::from_mode(4, 32, 4096, 64, false, RamTierMode::Auto).is_none());
         assert!(MoeRamTier::from_mode(4, 32, 4096, 64, true, RamTierMode::Auto).is_some());
-        // Disabled is always None
         assert!(MoeRamTier::from_mode(4, 32, 4096, 64, true, RamTierMode::Disabled).is_none());
-        // Zero remaining experts (everything fits in T1) -> None
         assert!(MoeRamTier::from_mode(4, 32, 4096, 0, true, RamTierMode::Auto).is_none());
-        // FixedMb caps max_bytes
         let t = MoeRamTier::from_mode(4, 256, 8192, 500, true, RamTierMode::FixedMb(1)).unwrap();
         assert_eq!(t.max_bytes(), 1024 * 1024);
     }
@@ -1958,11 +1793,10 @@ mod tests {
         let payload_len = 7500usize;
         let avail = Arc::new(AtomicU64::new(16 * 1024 * 1024 * 1024));
         let mut cfg = RamTierConfig::new(4, 32, slot_stride, 64 * 1024);
-        cfg.chunk_bytes = 32 * 1024; // 4 slots per chunk, max 2 chunks = 8 slots
+        cfg.chunk_bytes = 32 * 1024;
         cfg.register_global = false;
         let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(24 * 1024 * 1024 * 1024, avail));
 
-        // Lazily starts with 0 bytes allocated!
         assert_eq!(t2.bytes_resident(), 0);
         assert_eq!(t2.chunks_resident(), 0);
 
@@ -1980,19 +1814,16 @@ mod tests {
         assert!(t2.contains(k1));
         assert_eq!(t2.stats().demotions, 2);
 
-        // Promote k0 back into a T1 buffer: must be byte-identical AND removed from T2 (no dup).
         let mut dst = vec![0xEEu8; slot_stride];
         assert_eq!(t2.take_into(k0, &mut dst), Some(payload_len));
         assert_eq!(&dst[..payload_len], p0.as_slice());
         assert!(!t2.contains(k0), "no-duplicates: promoted key must be removed from T2");
         assert!(t2.contains(k1));
 
-        // Second lookup of k0 is now a miss.
         assert_eq!(t2.take_into(k0, &mut dst), None);
         assert_eq!(t2.stats().hits, 1);
         assert_eq!(t2.stats().misses, 1);
 
-        // Atomic swap_or_demote: slot currently holds k0, we want k1 (which is in T2).
         let mut slot_buf = vec![0u8; slot_stride];
         slot_buf[..payload_len].copy_from_slice(&p0);
         assert!(t2.swap_or_demote(k0, 9, payload_len, k1, payload_len, &mut slot_buf));
@@ -2000,7 +1831,6 @@ mod tests {
         assert!(t2.contains(k0));
         assert!(!t2.contains(k1));
 
-        // Promote k0 back out and verify byte-identical after swap!
         let mut check = vec![0u8; slot_stride];
         assert_eq!(t2.take_into(k0, &mut check), Some(payload_len));
         assert_eq!(&check[..payload_len], p0.as_slice());
@@ -2010,8 +1840,8 @@ mod tests {
     #[test]
     fn lazy_chunk_growth_and_hard_cap_limits() {
         let slot_stride = 4096usize;
-        let chunk_bytes = 16 * 1024usize; // 4 slots per chunk
-        let max_bytes = 48 * 1024u64; // max 3 chunks = 12 slots
+        let chunk_bytes = 16 * 1024usize;
+        let max_bytes = 48 * 1024u64;
         let avail = Arc::new(AtomicU64::new(16 * 1024 * 1024 * 1024));
         let mut cfg = RamTierConfig::new(2, 64, slot_stride, max_bytes);
         cfg.chunk_bytes = chunk_bytes;
@@ -2035,7 +1865,6 @@ mod tests {
         assert_eq!(t2.chunks_resident(), 3);
         assert_eq!(t2.bytes_resident(), max_bytes);
 
-        // Inserting more experts must NOT exceed max_bytes; it evicts inside T2 instead.
         for e in 12..20u32 {
             assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, slot_stride), 2));
         }
@@ -2054,39 +1883,34 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
         let slot_stride = 4096usize;
-        let chunk_bytes = 128 * 1024usize; // 128 KiB test chunks (32 slots each)
+        let chunk_bytes = 128 * 1024usize;
         let max_chunks = 6usize;
         let avail = Arc::new(AtomicU64::new(5 * GIB));
 
         let mut cfg = RamTierConfig::new(2, 256, slot_stride, (max_chunks * chunk_bytes) as u64);
         cfg.chunk_bytes = chunk_bytes;
-        cfg.reserve_bytes = 2560 * MIB; // 2.5 GiB
-        cfg.turn_headroom_margin_bytes = 1536 * MIB; // 1.5 GiB
-        cfg.register_global = true; // also test global trim_all_ram_tiers!
+        cfg.reserve_bytes = 2560 * MIB;
+        cfg.turn_headroom_margin_bytes = 1536 * MIB;
+        cfg.register_global = true;
         let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(12 * GIB, Arc::clone(&avail)));
 
-        // Fill all 6 chunks (6 * 32 = 192 slots) while MemAvailable is ample (5 GiB).
         for e in 0..192u32 {
             assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, slot_stride), 1));
         }
         assert_eq!(t2.chunks_resident(), 6);
 
-        // Simulate mild pressure: MemAvailable drops to 2.5 GiB - 256 KiB -> deficit = 256 KiB -> free 2 chunks!
         avail.store(cfg.reserve_bytes - (2 * chunk_bytes) as u64, Ordering::Release);
         let freed = t2.check_pressure_now(3 * GIB);
         assert_eq!(freed, 2);
         assert_eq!(t2.chunks_resident(), 4);
         assert_eq!(t2.stats().chunks_freed_pressure, 2);
 
-        // Under low MemAvailable (< reserve + chunk), new demotions must NOT grow new chunks!
         assert!(t2.demote(ExpertKey::new(1, 0), &make_pattern(1, 0, slot_stride), 3));
         assert_eq!(t2.chunks_resident(), 4);
 
-        // Global trim below background (level=5): no-op.
         assert_eq!(trim_all_ram_tiers(5), 0);
         assert_eq!(t2.chunks_resident(), 4);
 
-        // Global trim at TRIM_MEMORY_BACKGROUND (40): must immediately free ALL remaining chunks!
         let freed_bytes = trim_all_ram_tiers(TRIM_LEVEL_BACKGROUND);
         assert!(freed_bytes >= (4 * chunk_bytes) as u64);
         assert_eq!(t2.chunks_resident(), 0);
@@ -2094,7 +1918,6 @@ mod tests {
         assert_eq!(t2.stats().slots_occupied, 0);
         assert_eq!(t2.stats().chunks_freed_trim, 4);
 
-        // After trim, if MemAvailable recovers, T2 can lazily grow again cleanly.
         avail.store(6 * GIB, Ordering::Release);
         assert!(t2.demote(ExpertKey::new(1, 1), &make_pattern(1, 1, slot_stride), 4));
         assert_eq!(t2.chunks_resident(), 1);
@@ -2105,7 +1928,6 @@ mod tests {
 
     #[test]
     fn zipf_stress_test_t1_t2_no_duplicates_and_byte_exact_against_file() {
-        // Deterministic xorshift64* PRNG
         struct Rng(u64);
         impl Rng {
             fn next_u64(&mut self) -> u64 {
@@ -2124,11 +1946,10 @@ mod tests {
         let num_layers = 4usize;
         let num_experts = 64usize;
         let top_k = 4usize;
-        let t1_cap = 32usize; // 12.5% of 256 total experts
+        let t1_cap = 32usize;
         let slot_stride = 4096usize;
-        let payload_len = 3777usize; // deliberately unaligned payload < slot_stride
+        let payload_len = 3777usize;
 
-        // Authoritative "file" bytes for all 256 experts
         let mut file_blobs: Vec<Vec<u8>> = Vec::with_capacity(num_layers * num_experts);
         for l in 0..num_layers {
             for e in 0..num_experts as u32 {
@@ -2149,13 +1970,12 @@ mod tests {
             num_layers,
             num_experts,
             slot_stride,
-            (96 * slot_stride) as u64, // 3 chunks x 32 slots = 96 T2 slots
+            (96 * slot_stride) as u64,
         );
         cfg.chunk_bytes = 32 * slot_stride;
         cfg.register_global = false;
         let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(24 * 1024 * 1024 * 1024, Arc::clone(&avail)));
 
-        // Build Zipf(s=1.0) CDF
         let mut cdf = Vec::with_capacity(num_experts);
         let mut acc = 0.0;
         for r in 1..=num_experts {
@@ -2170,7 +1990,6 @@ mod tests {
         let mut out = [SlotDecision::Hit(0); 4];
 
         for step in 0..400usize {
-            // Simulate a mid-run pressure dip and a full trim to stress recovery!
             if step == 200 {
                 avail.store(cfg.reserve_bytes - (2 * cfg.chunk_bytes) as u64, Ordering::Release);
                 let _ = t2.check_pressure_now(0);
@@ -2194,10 +2013,8 @@ mod tests {
                 t1_cache.plan_single(layer, &chosen, &mut out).unwrap();
                 let evictions: Vec<_> = t1_cache.last_evictions().to_vec();
 
-                // Map slot -> eviction record
                 let find_ev = |slot: usize| evictions.iter().copied().find(|ev| ev.slot == slot);
 
-                // Two-pass Miss handling (T2-present keys first, then flash misses)
                 let mut flash_misses = Vec::new();
                 for (i, &dec) in out.iter().enumerate() {
                     if let SlotDecision::Miss(slot) = dec {
@@ -2228,12 +2045,10 @@ mod tests {
                     if let Some(ev) = ev_opt {
                         t2.demote(ev.key, &t1_mem[slot][..payload_len], ev.freq);
                     }
-                    // Load from "flash"
                     let blob = &file_blobs[(new_key.layer as usize) * num_experts + (new_key.expert as usize)];
                     t1_mem[slot][..payload_len].copy_from_slice(blob);
                 }
 
-                // Verify EVERY served expert matches authoritative file bytes!
                 for (i, &dec) in out.iter().enumerate() {
                     let slot = dec.slot();
                     let expected = &file_blobs[layer * num_experts + chosen[i] as usize];
@@ -2245,7 +2060,6 @@ mod tests {
                     );
                 }
 
-                // Verify strict zero-duplicates invariant: T1 ∩ T2 == ∅!
                 for s in 0..t1_cap {
                     if let Some(k) = t1_cache.slot_key(s) {
                         assert!(
@@ -2268,20 +2082,17 @@ mod tests {
     fn t2_prediction_protection_prevents_eviction_and_releases_cleanly() {
         let slot_stride = 4096usize;
         let payload = 2048usize;
-        // 1 chunk of 8 slots -> max_pred_protected = 2.
         let mut cfg = RamTierConfig::new(4, 32, slot_stride, (8 * slot_stride) as u64);
         cfg.chunk_bytes = 8 * slot_stride;
         cfg.reserve_bytes = 0;
         cfg.register_global = false;
         let t2 = MoeRamTier::new(cfg);
 
-        // Fill all 8 slots on layer 0.
         for e in 0..8u32 {
             let blob = vec![(e + 1) as u8; payload];
             assert!(t2.demote(ExpertKey::new(0, e), &blob, 1));
         }
 
-        // Protect (0, 0) (oldest LRU tail!) and (0, 1).
         let k0 = ExpertKey::new(0, 0);
         let k1 = ExpertKey::new(0, 1);
         assert!(t2.protect_predicted(k0));
@@ -2290,7 +2101,6 @@ mod tests {
         assert!(t2.is_pred_protected(k1));
         assert_eq!(t2.pred_protected_count(), 2);
 
-        // Demote 12 new cold experts on layer 2 -> must NEVER evict protected k0 or k1!
         for e in 0..12u32 {
             let blob = vec![(100 + e) as u8; payload];
             assert!(t2.demote(ExpertKey::new(2, e), &blob, 0));
@@ -2298,19 +2108,16 @@ mod tests {
             assert!(t2.contains(k1), "protected T2 key k1 evicted at e={e}");
         }
 
-        // Consuming k0 via take_into releases its protection immediately.
         let mut dst = vec![0u8; payload];
         assert_eq!(t2.take_into(k0, &mut dst), Some(payload));
         assert_eq!(dst, vec![1u8; payload]);
         assert_eq!(t2.pred_protected_count(), 1);
         assert!(!t2.is_pred_protected(k0));
 
-        // Retiring layer 0 releases k1's protection.
         assert_eq!(t2.retire_predicted_for_layer(0), 1);
         assert_eq!(t2.pred_protected_count(), 0);
         assert!(!t2.is_pred_protected(k1));
 
-        // Once unprotected, further demotions can evict k1 cleanly without deadlock.
         for e in 12..24u32 {
             let blob = vec![(150 + e) as u8; payload];
             assert!(t2.demote(ExpertKey::new(3, e), &blob, 5));
@@ -2322,11 +2129,10 @@ mod tests {
     fn two_class_both_classes_filled_empty_chunk_migration_and_hard_cap() {
         let small_stride = 4096usize;
         let large_stride = 8192usize;
-        let chunk_bytes = 32 * 1024usize; // 8 small slots/chunk OR 4 large slots/chunk
-        let max_bytes = (3 * chunk_bytes) as u64; // max 3 chunks total
+        let chunk_bytes = 32 * 1024usize;
+        let max_bytes = (3 * chunk_bytes) as u64;
         let avail = Arc::new(AtomicU64::new(16 * 1024 * 1024 * 1024));
 
-        // Mode constructor checks: auto gating, disabled, single-class collapse, two-class active.
         assert!(
             MoeRamTier::from_mode_two_class(4, 32, [4096, 8192], [10, 10], false, RamTierMode::Auto)
                 .is_none()
@@ -2357,8 +2163,6 @@ mod tests {
         assert_eq!(t2.max_chunks(), 3);
         assert_eq!(t2.bytes_resident(), 0);
 
-        // Fill 2 small chunks (16 small experts) + 1 large chunk (4 large experts) = 20 experts
-        // (single-size 8 KiB would only hold 12 experts in the same 96 KiB cap!).
         for e in 0..16u32 {
             assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, 3900), 2));
         }
@@ -2370,7 +2174,6 @@ mod tests {
         assert_eq!(t2.stats().slots_occupied, 20);
         assert_eq!(t2.stats().chunks_allocated, 3);
 
-        // Additional demotions in both classes must NEVER exceed max_bytes.
         for e in 16..24u32 {
             assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, 3900), 4));
             assert!(t2.bytes_resident() <= max_bytes);
@@ -2382,8 +2185,6 @@ mod tests {
         assert_eq!(t2.chunks_resident_by_class(), [2, 1]);
         assert_eq!(t2.bytes_resident(), max_bytes);
 
-        // Promote all 8 entries from one small chunk out -> chunk becomes empty (occupied == 0).
-        // Next large demotion must reuse that empty chunk with ZERO new mmap allocations!
         let mut dst = vec![0u8; large_stride];
         let mut taken = 0usize;
         for e in 0..24u32 {
@@ -2397,7 +2198,6 @@ mod tests {
         }
         assert_eq!(taken, 16);
         let allocs_before = t2.stats().chunks_allocated;
-        // Demote 5 new large experts: 4 fill the migrated empty chunk (zero new allocs!).
         for e in 10..14u32 {
             assert!(t2.demote(ExpertKey::new(2, e), &make_pattern(2, e, 7800), 2));
         }
@@ -2405,8 +2205,6 @@ mod tests {
         assert_eq!(t2.chunks_resident_by_class(), [1, 2]);
         assert_eq!(t2.bytes_resident(), max_bytes);
 
-        // Verify starvation guard: even if class 0 fills ALL 3 chunks first, class 1 can reclaim
-        // a cold class-0 chunk and never gets stuck with 0 capacity.
         let _ = t2.trim_all();
         assert_eq!(t2.chunks_resident_by_class(), [0, 0]);
         for e in 0..24u32 {
@@ -2426,7 +2224,7 @@ mod tests {
         let large_stride = 8192usize;
         let small_len = 3700usize;
         let large_len = 7500usize;
-        let chunk_bytes = 16 * 1024usize; // 4 small slots/chunk OR 2 large slots/chunk
+        let chunk_bytes = 16 * 1024usize;
         let avail = Arc::new(AtomicU64::new(16 * 1024 * 1024 * 1024));
         let mut cfg = RamTierConfig::new_two_class(4, 32, small_stride, large_stride, (2 * chunk_bytes) as u64);
         cfg.chunk_bytes = chunk_bytes;
@@ -2446,7 +2244,6 @@ mod tests {
         assert!(t2.demote(l0, &pl0, 2));
         assert_eq!(t2.chunks_resident_by_class(), [1, 1]);
 
-        // 1. Same-class swap (small <-> small)
         let mut buf = vec![0u8; large_stride];
         buf[..small_len].copy_from_slice(&ps1);
         assert!(t2.swap_or_demote(s1, 4, small_len, s0, small_len, &mut buf));
@@ -2454,7 +2251,6 @@ mod tests {
         assert!(t2.contains(s1));
         assert!(!t2.contains(s0));
 
-        // 2. Cross-class swap with free slots available (large in T1 <-> small in T2)
         buf.fill(0);
         buf[..large_len].copy_from_slice(&pl1);
         assert!(t2.swap_or_demote(l1, 5, large_len, s1, small_len, &mut buf));
@@ -2462,14 +2258,12 @@ mod tests {
         assert!(t2.contains(l1));
         assert!(!t2.contains(s1));
 
-        // 3. Cross-class swap when target class (large) is FULL (2/2 occupied: l0 & l1)
-        //    Swap large l2 (currently in T1) with small s2 (placed in T2) -> hits fallback path!
         let s2 = ExpertKey::new(0, 3);
         let l2 = ExpertKey::new(1, 3);
         let ps2 = make_pattern(0, 3, small_len);
         let pl2 = make_pattern(1, 3, large_len);
         assert!(t2.demote(s2, &ps2, 1));
-        assert_eq!(t2.stats().slots_occupied, 3); // l0, l1 (class 1 full: 2/2) + s2 (class 0: 1/4)
+        assert_eq!(t2.stats().slots_occupied, 3);
         buf.fill(0);
         buf[..large_len].copy_from_slice(&pl2);
         assert!(t2.swap_or_demote(l2, 6, large_len, s2, small_len, &mut buf));
@@ -2478,7 +2272,6 @@ mod tests {
         assert!(!t2.contains(s2));
         assert!(t2.bytes_resident() <= (2 * chunk_bytes) as u64);
 
-        // Verify byte-exact recovery of l2 after cross-class swap (and class 0 chunk moved to class 1!)
         buf.fill(0);
         assert_eq!(t2.take_into(l2, &mut buf), Some(large_len));
         assert_eq!(&buf[..large_len], pl2.as_slice());
@@ -2492,7 +2285,7 @@ mod tests {
         const GIB: u64 = 1024 * MIB;
         let small_stride = 4096usize;
         let large_stride = 8192usize;
-        let chunk_bytes = 64 * 1024usize; // 16 small / 8 large per chunk
+        let chunk_bytes = 64 * 1024usize;
         let max_chunks = 4usize;
         let avail = Arc::new(AtomicU64::new(5 * GIB));
 
@@ -2509,7 +2302,6 @@ mod tests {
         cfg.register_global = true;
         let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(12 * GIB, Arc::clone(&avail)));
 
-        // Grow 2 small chunks (older) + 2 large chunks (newer).
         for e in 0..32u32 {
             assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, small_stride), 1));
         }
@@ -2519,19 +2311,16 @@ mod tests {
         assert_eq!(t2.chunks_resident_by_class(), [2, 2]);
         assert_eq!(t2.bytes_resident(), (4 * chunk_bytes) as u64);
 
-        // Pressure deficit of 2 chunks frees the 2 coldest chunks (the 2 small chunks).
         avail.store(cfg.reserve_bytes - (2 * chunk_bytes) as u64, Ordering::Release);
         assert_eq!(t2.check_pressure_now(3 * GIB), 2);
         assert_eq!(t2.chunks_resident(), 2);
         assert_eq!(t2.chunks_resident_by_class(), [0, 2]);
         assert_eq!(t2.stats().chunks_freed_pressure, 2);
 
-        // Under low MemAvailable, demoting a small expert must NOT grow a new chunk.
         assert!(t2.demote(ExpertKey::new(2, 0), &make_pattern(2, 0, small_stride), 3));
         assert_eq!(t2.chunks_resident(), 2);
         assert_eq!(t2.chunks_resident_by_class(), [1, 1]);
 
-        // Global background trim releases ALL remaining chunks from BOTH classes.
         let freed = trim_all_ram_tiers(TRIM_LEVEL_BACKGROUND);
         assert!(freed >= (2 * chunk_bytes) as u64);
         assert_eq!(t2.chunks_resident(), 0);
@@ -2567,7 +2356,6 @@ mod tests {
         let small_payload = 3800usize;
         let large_payload = 7600usize;
 
-        // 2/3 small, 1/3 large interleaved (matching MiniCPM5-15B format-test pack).
         let mut key_classes = vec![0u8; num_layers * num_experts];
         let mut file_blobs: Vec<Vec<u8>> = Vec::with_capacity(num_layers * num_experts);
         for l in 0..num_layers {
@@ -2590,8 +2378,8 @@ mod tests {
         );
         let mut t1_mem = vec![vec![0u8; large_stride]; caps[0] + caps[1]];
 
-        let chunk_bytes = 64 * 1024usize; // 16 small or 8 large per chunk
-        let max_bytes = (4 * chunk_bytes) as u64; // 4 chunks = 256 KiB cap
+        let chunk_bytes = 64 * 1024usize;
+        let max_bytes = (4 * chunk_bytes) as u64;
         let avail = Arc::new(AtomicU64::new(16 * 1024 * 1024 * 1024));
         let mut cfg = RamTierConfig::new_two_class(
             num_layers,

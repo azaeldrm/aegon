@@ -1,5 +1,3 @@
-//! Prefill, the decode step with its speculative loop, and text generation.
-
 use super::*;
 
 #[inline]
@@ -22,11 +20,9 @@ pub(super) fn flush_qwen_pending(s: &mut AegonSession) -> Result<f64, String> {
             drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens)
         }
         Some(MtpSessionDrafter::Qwen35Gpu(drafter)) => {
-            // Queued inside the GPU drafter and batched into the next draft() submit.
             drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens)
         }
         Some(MtpSessionDrafter::Qwen35Npu(drafter)) => {
-            // Queued inside the NPU drafter and batched into the next Method 31 draft() call.
             drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens)
         }
         _ => {
@@ -69,7 +65,6 @@ fn flush_dspark_cpu_aux(s: &mut AegonSession) -> Result<(usize, f64), String> {
     Ok((count, t0.elapsed().as_secs_f64() * 1e3))
 }
 
-/// Prefill `spans`, update the statistics and sample the first new token.
 pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
     let count = spans_len(spans);
     let prev_pos = s.inner.pos();
@@ -202,12 +197,10 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
                     }
                 }
                 MtpSessionDrafter::Gemma4Gpu(drafter) => {
-                    // GPU drafter reads target session's kv_buf directly; no readback or mirror sync.
                     drafter.set_kv_len(new_pos);
                     Ok(())
                 }
                 MtpSessionDrafter::Gemma4Npu(drafter) => {
-                    // NPU drafter reads target session's kv_dsp_va directly; no readback or mirror sync.
                     drafter.set_kv_len(new_pos);
                     Ok(())
                 }
@@ -284,8 +277,6 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
                     };
                     let drafter = s.mtp_drafter.as_mut().unwrap();
                     if has_image {
-                        // The drafter only takes token ids, so anchor it on the text after the
-                        // last image. It attends by relative position, which is contiguous there.
                         let tail: &[u32] = match spans.last() {
                             Some(PrefillSpan::Tokens(tokens)) => tokens,
                             _ => &[],
@@ -311,15 +302,12 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
                         if win_h.len() == win_toks.len() * hs {
                             do_prefill_window(drafter, &toks_u32, first_pos, win_toks, win_h, true)
                         } else {
-                            // Fallback: no window captured, advance rope_offset cleanly.
                             do_prefill_window(drafter, &toks_u32, new_pos, &[], &[], true)
                         }
                     } else if captured == count
                         && first_pos == prev_pos
                         && prev_last_hidden.as_ref().map_or(false, |h| h.len() == hs)
                     {
-                        // Multi-turn contiguous prefill: commit exact (h_{p-1}, tok_p) pairs
-                        // so drafter KV matches a fresh drafter fed the concatenated history.
                         let prev_h = prev_last_hidden.as_deref().unwrap();
                         s.mtp_commit_tokens.clear();
                         s.mtp_commit_hiddens.clear();
@@ -343,7 +331,6 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
                             _ => unreachable!(),
                         }
                     } else {
-                        // Long follow-up turn exceeding the capture window: re-anchor on suffix.
                         let offset = first_pos.saturating_sub(prev_pos).min(count);
                         let win_toks = &toks_u32[offset..count];
                         if captured == win_toks.len() {
@@ -381,14 +368,12 @@ pub(super) fn decode_step_inner(
     out_next_token: &mut i32,
     max_emit_budget: usize,
 ) -> AegonStatus {
-    // Fast path: emit an already verified speculative token from the queue.
     if let Some(tok) = s.pending_tokens.pop_front() {
         s.decode_tokens += 1;
         *out_next_token = tok as i32;
         return AegonStatus::Ok;
     }
 
-    // Drafting, sampling and waking up for DSP/GPU results are all slower on the little cores.
     let _fast = FastCoreGuard::new();
 
     let tok = match s.last_token {
@@ -420,7 +405,6 @@ pub(super) fn decode_step_inner(
             .map(|h| h.disable_ngram)
             .unwrap_or(false);
 
-        // 1. N-gram match first when free and competitive against plain + active MTP/DSpark.
         if !disable_ngram {
             s.drafter.draft_adaptive(&mut s.draft_buf);
             if !s.draft_buf.is_empty() {
@@ -436,7 +420,6 @@ pub(super) fn decode_step_inner(
             }
         }
 
-        // 2. Otherwise MTP drafter (if attached and not paused) using AdaptiveSpecPolicy (or test forced K).
         let mtp_active = s.mtp_drafter.is_some()
             && (!s.dspark_paused_for_session
                 || s.test_hooks
@@ -454,9 +437,6 @@ pub(super) fn decode_step_inner(
                 Some(k) => (DraftPlan { k, is_probe: true }, true),
                 None => (s.spec_policy.choose_draft_k(room), false),
             };
-            // On Hexagon NPU DSpark (which lacks a DSP-side aux gather buffer), tear down aux
-            // taps on pause to avoid per-step DSP ingest; Vulkan GPU and CPU DSpark keep aux
-            // gathered cheaply so they can recover mid-turn and on follow-up turns.
             if !is_forced
                 && s.spec_policy.is_paused()
                 && !s.dspark_paused_for_session
@@ -483,8 +463,6 @@ pub(super) fn decode_step_inner(
                         }
                     }
                 }
-                // Flush any large gathered aux backlog before timing the steady-state draft pass
-                // (still billed to total decode_ms and spec_stats.draft_ms).
                 if !s.dspark_cpu_aux_buf.is_empty() {
                     match flush_dspark_cpu_aux(s) {
                         Ok((rows, ms)) => {
@@ -565,7 +543,6 @@ pub(super) fn decode_step_inner(
             }
         }
 
-        // Optional test hook: inject wrong draft token to exercise partial/full rejection paths.
         if !s.draft_buf.is_empty() {
             if let Some(ref hooks) = s.test_hooks {
                 if !hooks.corrupt_pos_pattern.is_empty() {
@@ -737,8 +714,6 @@ pub(super) fn decode_step_inner(
                 MtpSessionDrafter::Qwen35(_)
                 | MtpSessionDrafter::Qwen35Gpu(_)
                 | MtpSessionDrafter::Qwen35Npu(_) => {
-                    // Defer Qwen3.5 commits lazily until the next MTP draft or Turn 2 prefill
-                    // so plain/N-gram/end-of-turn steps pay zero CPU/GPU/NPU MTP layer cost.
                     if !qwen_step0_committed {
                         s.qwen_pending_tokens.push(tok);
                         s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
@@ -816,7 +791,6 @@ pub(super) fn decode_step_inner(
         return AegonStatus::Ok;
     }
 
-    // Plain decode step (K = 0).
     let mut plain_flush_ms = 0.0;
     if !s.dspark_paused_for_session {
         if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {

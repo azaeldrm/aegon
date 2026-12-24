@@ -1,5 +1,3 @@
-//! Descriptor set cache.
-
 use super::*;
 
 pub(super) const DESC_CACHE_MAX_SETS: usize = 2048;
@@ -72,7 +70,6 @@ pub(super) struct DescCacheState {
 }
 
 impl VkContext {
-    /// Descriptor-set cache counters `(hits, misses, evictions, live_entries)`.
     pub fn desc_cache_stats(&self) -> (u64, u64, u64, usize) {
         let st = self.desc_cache.lock().unwrap();
         (st.hits, st.misses, st.evictions, st.entries.len())

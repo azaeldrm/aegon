@@ -1,15 +1,3 @@
-//! Native Gemma 4 Assistant (MTP) reference CPU drafter in f32.
-//!
-//! Architecture (`Gemma4AssistantForCausalLM`, 4 layers, hidden=256):
-//! - Has NO KV cache of its own: cross-attends to the target model's last non-shared
-//!   sliding-attention KV cache (layers 0..2) and last non-shared full-attention KV cache (layer 3).
-//! - Input = `concat(scaled_target_embed(last_token), last_hidden)` -> `pre_projection` ->
-//!   4 Q-only Gemma 4 decoder layers (constant `position_id` across the draft round) ->
-//!   `model.norm` -> `post_projection` (next backbone hidden state) and centroid-masked
-//!   `lm_head` (top-32 of 2048 clusters, 4096 candidate tokens) for logits / argmax.
-//! - Target hidden state is taken AFTER the target model's final RMSNorm.
-//! - Keeps plain structs with zero target-session types so GPU/DSP ports can match it directly.
-
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
@@ -154,14 +142,14 @@ struct Gemma4MtpLayer {
     is_sliding: bool,
     head_dim: usize,
     input_layernorm: Vec<f32>,
-    q_proj: Vec<f32>, // [num_heads * head_dim, hidden_size]
-    q_norm: Vec<f32>, // [head_dim]
-    o_proj: Vec<f32>, // [hidden_size, num_heads * head_dim]
+    q_proj: Vec<f32>,
+    q_norm: Vec<f32>,
+    o_proj: Vec<f32>,
     post_attention_layernorm: Vec<f32>,
     pre_feedforward_layernorm: Vec<f32>,
-    gate_proj: Vec<f32>, // [intermediate_size, hidden_size]
-    up_proj: Vec<f32>,   // [intermediate_size, hidden_size]
-    down_proj: Vec<f32>, // [hidden_size, intermediate_size]
+    gate_proj: Vec<f32>,
+    up_proj: Vec<f32>,
+    down_proj: Vec<f32>,
     post_feedforward_layernorm: Vec<f32>,
     layer_scalar: f32,
 }
@@ -170,25 +158,23 @@ struct Gemma4MaskedEmbedder {
     num_centroids: usize,
     top_k: usize,
     vocab_size_per_centroid: usize,
-    centroids: Vec<f32>,     // [num_centroids, hidden_size]
-    token_ordering: Vec<u32>, // [vocab_size]
+    centroids: Vec<f32>,
+    token_ordering: Vec<u32>,
 }
 
-/// Reference f32 CPU implementation of `Gemma4AssistantForCausalLM`.
 pub struct Gemma4MtpDrafter {
     pub cfg: Gemma4MtpConfig,
     pub disk_bytes: u64,
     pub tensor_bytes: u64,
-    pre_projection: Vec<f32>,  // [hidden_size, 2 * backbone_hidden_size]
-    post_projection: Vec<f32>, // [backbone_hidden_size, hidden_size]
+    pre_projection: Vec<f32>,
+    post_projection: Vec<f32>,
     layers: Vec<Gemma4MtpLayer>,
-    norm: Vec<f32>,         // [hidden_size]
-    embed_tokens: Vec<f32>, // [vocab_size, hidden_size], tied lm_head
+    norm: Vec<f32>,
+    embed_tokens: Vec<f32>,
     masked_embedder: Option<Gemma4MaskedEmbedder>,
     inv_freq_sliding: Vec<f32>,
     inv_freq_full: Vec<f32>,
 
-    // Reusable scratch buffers
     concat_buf: Vec<f32>,
     h: Vec<f32>,
     norm_buf: Vec<f32>,
@@ -213,7 +199,6 @@ pub struct Gemma4MtpDrafter {
 }
 
 impl Gemma4MtpDrafter {
-    /// Load `config.json` and `model.safetensors` from `dir`.
     pub fn load_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
         let cfg = Gemma4MtpConfig::from_file(dir.join("config.json"))?;
@@ -221,7 +206,6 @@ impl Gemma4MtpDrafter {
         Self::from_parts(cfg, &mut st)
     }
 
-    /// Construct from a parsed config and opened safetensors reader.
     pub fn from_parts(cfg: Gemma4MtpConfig, st: &mut SafetensorsFile) -> Result<Self, String> {
         let h = cfg.hidden_size;
         let bh = cfg.backbone_hidden_size;
@@ -300,13 +284,11 @@ impl Gemma4MtpDrafter {
             None
         };
 
-        // Sliding RoPE inv_freq: standard 1 / theta^(2k / head_dim)
         let half_s = cfg.head_dim / 2;
         let inv_freq_sliding: Vec<f32> = (0..half_s)
             .map(|k| 1.0 / cfg.rope_theta_sliding.powf((2 * k) as f32 / cfg.head_dim as f32))
             .collect();
 
-        // Full RoPE inv_freq: proportional RoPE (first `rope_angles` rotate with denominator `global_head_dim`, rest 0.0 -> NoPE)
         let half_f = cfg.global_head_dim / 2;
         let rope_angles =
             ((cfg.partial_rotary_factor_full * cfg.global_head_dim as f32) / 2.0) as usize;
@@ -369,7 +351,6 @@ impl Gemma4MtpDrafter {
         })
     }
 
-    /// Static memory and per-token linear multiply-add cost (excluding KV-length-dependent attention).
     pub fn cost_metrics(&self) -> MtpDrafterCost {
         let h = self.cfg.hidden_size as u64;
         let bh = self.cfg.backbone_hidden_size as u64;
@@ -382,7 +363,6 @@ impl Gemma4MtpDrafter {
             + self.embed_tokens.len();
         let mut macs: u64 = 0;
 
-        // pre_projection + post_projection
         macs += h * (2 * bh);
         macs += bh * h;
 
@@ -399,7 +379,6 @@ impl Gemma4MtpDrafter {
                 + layer.down_proj.len()
                 + layer.post_feedforward_layernorm.len()
                 + 1;
-            // q_proj + o_proj + gate_proj + up_proj + down_proj
             macs += q_dim * h + h * q_dim + 3 * inter * h;
         }
 
@@ -407,7 +386,6 @@ impl Gemma4MtpDrafter {
         if let Some(me) = &self.masked_embedder {
             f32_elems += me.centroids.len();
             u32_elems += me.token_ordering.len();
-            // centroids GEMV + top_k * vocab_per_centroid dot products
             macs += (me.num_centroids as u64) * h
                 + ((me.top_k * me.vocab_size_per_centroid) as u64) * h;
         } else {
@@ -422,7 +400,6 @@ impl Gemma4MtpDrafter {
         }
     }
 
-    /// Attention multiply-adds for one drafted token given target KV lengths (sliding clamped to `sliding_window`).
     pub fn attention_macs(&self, kv_len_sliding: usize, kv_len_full: usize) -> u64 {
         let nh = self.cfg.num_attention_heads as u64;
         let eff_s = kv_len_sliding.min(self.cfg.sliding_window) as u64;
@@ -430,19 +407,11 @@ impl Gemma4MtpDrafter {
         let mut macs = 0u64;
         for layer in &self.layers {
             let kv_t = if layer.is_sliding { eff_s } else { eff_f };
-            // Q*K^T + attn_weights*V = 2 * nh * kv_t * head_dim
             macs += 2 * nh * kv_t * (layer.head_dim as u64);
         }
         macs
     }
 
-    /// Run one Gemma 4 Assistant step on a pre-scaled target embedding `[backbone_hidden_size]`
-    /// and backbone hidden state `[backbone_hidden_size]`.
-    ///
-    /// Writes `post_projection(draft_hidden)` into `out_next_hidden`.
-    /// If `out_logits` is `Some`, fills full `[vocab_size]` logits (using centroid-masked
-    /// scatter with `mask_value = min(selected) - 1.0`, matching HuggingFace `Gemma4AssistantMaskedEmbedder`).
-    /// Returns the greedy `argmax` token ID.
     pub fn step_raw(
         &mut self,
         scaled_token_embed: &[f32],
@@ -490,12 +459,10 @@ impl Gemma4MtpDrafter {
             ));
         }
 
-        // 1. concat([scaled_token_embed, prev_hidden]) -> pre_projection -> h[256]
         self.concat_buf[..bh].copy_from_slice(scaled_token_embed);
         self.concat_buf[bh..2 * bh].copy_from_slice(prev_hidden);
         f32_gemv(&self.pre_projection, h, 2 * bh, &self.concat_buf, &mut self.h);
 
-        // 2. Precompute RoPE cos/sin for constant position_id
         let pos_f = position_id as f32;
         for (i, &inv_f) in self.inv_freq_sliding.iter().enumerate() {
             let ang = pos_f * inv_f;
@@ -513,7 +480,6 @@ impl Gemma4MtpDrafter {
             self.scores_buf.resize(max_kv_len, 0.0);
         }
 
-        // 3. Four Q-only KV-shared decoder layers
         for layer in &self.layers {
             let hd = layer.head_dim;
             let q_dim = n_heads * hd;
@@ -522,7 +488,6 @@ impl Gemma4MtpDrafter {
             let gqa_group = n_heads / n_kv;
             let kv_stride = n_kv * hd;
 
-            // --- Attention ---
             rmsnorm(&self.h, &layer.input_layernorm, eps, &mut self.norm_buf);
             f32_gemv(&layer.q_proj, q_dim, h, &self.norm_buf, &mut self.q_buf[..q_dim]);
 
@@ -571,7 +536,6 @@ impl Gemma4MtpDrafter {
                     for d in 0..hd {
                         dot += qh[d] * kh[d];
                     }
-                    // Gemma 4 attention scaling = 1.0
                     self.scores_buf[t] = dot;
                     if dot > max_s {
                         max_s = dot;
@@ -610,7 +574,6 @@ impl Gemma4MtpDrafter {
                 self.h[i] += self.norm_buf[i];
             }
 
-            // --- GeGLU MLP ---
             rmsnorm(
                 &self.h,
                 &layer.pre_feedforward_layernorm,
@@ -633,7 +596,6 @@ impl Gemma4MtpDrafter {
                 self.h[i] += self.norm_buf[i];
             }
 
-            // --- Layer scalar ---
             if layer.layer_scalar != 1.0 {
                 let s = layer.layer_scalar;
                 for v in &mut self.h {
@@ -642,11 +604,9 @@ impl Gemma4MtpDrafter {
             }
         }
 
-        // 4. Final RMSNorm -> draft_hidden (in self.norm_buf) -> post_projection -> out_next_hidden
         rmsnorm(&self.h, &self.norm, eps, &mut self.norm_buf);
         f32_gemv(&self.post_projection, bh, h, &self.norm_buf, out_next_hidden);
 
-        // 5. Logits / argmax via centroid-masked embedder (or full tied lm_head)
         let best_tok = if let Some(me) = &self.masked_embedder {
             f32_gemv(
                 &me.centroids,
@@ -751,10 +711,6 @@ impl Gemma4MtpDrafter {
         Ok(best_tok)
     }
 
-    /// Draft `k` greedy tokens starting from `(last_token, last_hidden)` at constant `position_id`,
-    /// cross-attending to the target's `(sliding_kv, full_kv)`.
-    ///
-    /// `embed_scaled` fills `out[0..backbone_hidden_size]` with the target's `embed(tok) * sqrt(backbone_hidden_size)`.
     pub fn draft<F>(
         &mut self,
         last_token: u32,
@@ -781,7 +737,6 @@ impl Gemma4MtpDrafter {
             ));
         }
 
-        // Split borrow cleanly by using local scratch buffers on the stack/Vecs
         let mut embed_buf = std::mem::take(&mut self.embed_scratch);
         let mut cur_h = std::mem::take(&mut self.cur_hidden);
         let mut nxt_h = std::mem::take(&mut self.next_hidden);
@@ -813,11 +768,6 @@ impl Gemma4MtpDrafter {
     }
 }
 
-// ============================================================================
-// Shared SIMD Kernels (Q8_G32, Q4_G32 AVX2/NEON, Sparse BF16 Dot)
-// ============================================================================
-
-/// Quantized linear matrix (`Q4_G32` or `Q8_G32` SoA) shared by fast Gemma4 and Qwen3.5 drafters.
 pub struct QuantMatrix {
     pub fmt: MtpQuantFormat,
     pub rows: usize,
@@ -997,7 +947,6 @@ unsafe fn dot_q8_g32_row_x86_avx2_f16c(
     let mut g = 0usize;
     unsafe {
         while g + 4 <= n_groups {
-            // Convert 4 f16 scales at once via hardware F16C!
             let h4 = _mm_loadl_epi64(s_ptr.add(g) as *const __m128i);
             let f4 = _mm_cvtph_ps(h4);
             let mut wsc = [0.0f32; 4];
@@ -1305,12 +1254,8 @@ fn q4_avx2_gemv_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Minimum matrix multiply-adds to justify waking `CpuPool` condvar worker threads.
-/// Smaller matrices (e.g. Gemma 4's `256 x 256` or `256 x 1024`) execute faster inline on thread 0.
 const MIN_PARALLEL_MACS: usize = 524_288;
 
-/// Multi-threaded quantized GEMV (`Q4_G32` / `Q8_G32`) using NEON `sdot` on `aarch64`,
-/// AVX2+F16C on `x86_64`, and scalar fallback elsewhere.
 pub(crate) fn quant_gemv_pool(
     pool: &CpuPool,
     mat: &QuantMatrix,
@@ -1385,7 +1330,6 @@ pub(crate) fn quant_gemv_pool(
     }
 }
 
-/// Fast SIMD dot product between `f32` query slice and `f16` (`u16`) key slice (for `f16` KV attention).
 #[inline]
 pub(crate) fn dot_f32_f16_u16(q: &[f32], k_f16: &[u16]) -> f32 {
     #[cfg(target_arch = "aarch64")]
@@ -1487,7 +1431,6 @@ unsafe fn dot_f32_f16_u16_avx2(q: &[f32], k_f16: &[u16]) -> f32 {
     }
 }
 
-/// Fast SIMD `out[d] += w * f16_to_f32(v_f16[d])` (for `f16` KV attention).
 #[inline]
 pub(crate) fn axpy_f32_f16_u16(w: f32, v_f16: &[u16], out: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
@@ -1572,8 +1515,6 @@ unsafe fn axpy_f32_f16_u16_avx2(w: f32, v_f16: &[u16], out: &mut [f32]) {
     }
 }
 
-/// SIMD dot product between a raw BF16 row (`2 * x.len()` LE bytes, e.g. from mmap'd safetensors)
-/// and an `f32` vector `x`.
 #[cfg(test)]
 pub(crate) fn dot_bf16_bytes_f32(bf16_raw: &[u8], x: &[f32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
@@ -1668,7 +1609,6 @@ unsafe fn dot_bf16_bytes_f32_avx2(bf16_raw: &[u8], x: &[f32]) -> f32 {
     }
 }
 
-/// SIMD dot product between a raw F32 row (`4 * x.len()` LE bytes) and `x`.
 #[inline]
 fn dot_f32_bytes_f32(f32_raw: &[u8], x: &[f32]) -> f32 {
     let mut acc = 0.0f32;
@@ -1678,7 +1618,6 @@ fn dot_f32_bytes_f32(f32_raw: &[u8], x: &[f32]) -> f32 {
     acc
 }
 
-/// SIMD dot product between a raw F16 row (`2 * x.len()` LE bytes) and `x`.
 #[inline]
 fn dot_f16_bytes_f32(f16_raw: &[u8], x: &[f32]) -> f32 {
     let mut acc = 0.0f32;
@@ -1688,12 +1627,6 @@ fn dot_f16_bytes_f32(f16_raw: &[u8], x: &[f32]) -> f32 {
     acc
 }
 
-// ============================================================================
-// Fast Quantized Gemma 4 Assistant Drafter (Low-RAM, Mmap Sparse Embed, f16 KV Mirror)
-// ============================================================================
-
-/// Extra slack slots in the sliding-window ring buffer so rolling back up to `SLIDING_ROLLBACK_SLACK`
-/// tokens past a `sliding_window` (512) wrap boundary never clobbers still-valid earlier tokens.
 const SLIDING_ROLLBACK_SLACK: usize = 64;
 
 struct FastGemma4Layer {
@@ -1720,14 +1653,12 @@ struct FastMaskedEmbedder {
     token_ordering: Vec<u32>,
 }
 
-/// Compact `f16` mirror of a single target KV cache layer.
 struct KvMirrorF16 {
     is_sliding: bool,
     window: usize,
-    ring_cap: usize, // window + SLIDING_ROLLBACK_SLACK for sliding, max_ctx for full
+    ring_cap: usize,
     n_kv_heads: usize,
     head_dim: usize,
-    /// Layout: `[slot, n_kv_heads, head_dim]` in IEEE-754 f16 (`u16`).
     k: Vec<u16>,
     v: Vec<u16>,
 }
@@ -1781,11 +1712,8 @@ impl KvMirrorF16 {
     }
 }
 
-/// Source for the target model's scaled backbone token embeddings (`embed(tok) * sqrt(backbone_H)`).
 pub enum Gemma4EmbedSource {
-    /// Zero-copy target `.gguf` or `.aegon` `WeightSource` (`embed` tensor).
     TargetWeights(WeightSource),
-    /// Standalone in-memory table of pre-scaled embeddings (for target-free phone benchmarks / tests).
     Table {
         hidden_size: usize,
         entries: HashMap<u32, Vec<f32>>,
@@ -1927,25 +1855,14 @@ fn sparse_head_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Fast quantized CPU implementation of Gemma 4 Assistant (`Gemma4AssistantForCausalLM`).
-///
-/// - Quantizes linear layers (`Q4_G32` or `Q8_G32`) row-by-row on load without allocating full `f32` matrices.
-/// - Keeps the 134 MB `model.embed_tokens.weight` zero-copy mmap'd from `model.safetensors` and reads only
-///   the 4096 selected candidate rows per drafted token using NEON/AVX2 SIMD.
-/// - Maintains a compact `f16` mirror of the target's last non-shared sliding & full KV layers, updated
-///   incrementally with `[pos_from, pos_to)` and supporting wrap-safe `rollback(pos)`.
-/// - Zero heap allocation per drafted token.
 pub struct FastGemma4MtpDrafter {
     pub cfg: Gemma4MtpConfig,
     pub quant_fmt: MtpQuantFormat,
-    /// Optional confidence threshold in `(0, 1]` to stop drafting early before `k_max` (`0.0` = disabled).
     pub confidence_threshold: f32,
-    /// Current valid KV mirror length (`positions 0..kv_len`).
     kv_len: usize,
 
     pool: CpuPool,
     embed_src: Gemma4EmbedSource,
-    /// Zero-copy mmap'd safetensors backing `model.embed_tokens.weight` (sparse head reads).
     st: Arc<SafetensorsFile>,
     embed_dtype: SafetensorDtype,
     embed_row_bytes: usize,
@@ -1962,7 +1879,6 @@ pub struct FastGemma4MtpDrafter {
     sl_kv: KvMirrorF16,
     fl_kv: KvMirrorF16,
 
-    // Preallocated zero-allocation scratch buffers
     concat_buf: Vec<f32>,
     h: Vec<f32>,
     norm_buf: Vec<f32>,
@@ -1991,11 +1907,8 @@ pub struct FastGemma4MtpDrafter {
 }
 
 impl FastGemma4MtpDrafter {
-    /// Recommended quantization format for Gemma 4 Assistant (`Q8_G32`: ~12 MiB, <0.7 ms/tok,
-    /// within 1.2 pp of f32 reference on both E2B and E4B).
     pub const RECOMMENDED_QUANT: MtpQuantFormat = MtpQuantFormat::Q8G32;
 
-    /// Validate `cfg` against the target model's `Gemma4Config`.
     pub fn validate_against_target(
         cfg: &Gemma4MtpConfig,
         target: &Gemma4Config,
@@ -2033,7 +1946,6 @@ impl FastGemma4MtpDrafter {
         Ok(())
     }
 
-    /// Load and validate a fast quantized Gemma 4 Assistant drafter for a specific target model.
     pub fn load_for_target(
         dir: impl AsRef<Path>,
         target_cfg: &Gemma4Config,
@@ -2056,8 +1968,6 @@ impl FastGemma4MtpDrafter {
         )
     }
 
-    /// Load a fast quantized Gemma 4 Assistant drafter with a custom/standalone embedding source
-    /// (e.g., for target-free phone benchmarks or synthetic tests).
     pub fn load_standalone(
         dir: impl AsRef<Path>,
         embed_src: Gemma4EmbedSource,
@@ -2071,7 +1981,6 @@ impl FastGemma4MtpDrafter {
         Self::from_parts(cfg, st, embed_src, fmt, max_ctx, num_threads)
     }
 
-    /// Construct from parsed config + mmap'd/in-memory `SafetensorsFile`.
     pub fn from_parts(
         cfg: Gemma4MtpConfig,
         st: Arc<SafetensorsFile>,
@@ -2092,14 +2001,10 @@ impl FastGemma4MtpDrafter {
             QuantMatrix::from_safetensors(&st, "post_projection.weight", bh, h, fmt, n_thr)?;
         let norm = st.read_f32_checked_ref("model.norm.weight", &[h])?;
 
-        // Validate and locate mmap'd model.embed_tokens.weight (never copied to heap!)
         let (emb_info, emb_raw) =
             st.tensor_bytes_checked("model.embed_tokens.weight", &[vocab, h])?;
         let embed_dtype = emb_info.dtype;
         let embed_row_bytes = h * embed_dtype.elem_bytes();
-        // Record pointer offset relative to st's raw slice by verifying via tensor_bytes on use;
-        // store byte offset inside raw tensor slice = 0 (we fetch pointer via tensor_bytes on step,
-        // or store start offset relative to the base tensor slice).
         let _ = emb_raw.len();
         let embed_offset = 0usize;
 
@@ -2311,8 +2216,6 @@ impl FastGemma4MtpDrafter {
         self.kv_len
     }
 
-    /// Compare live sliding + full KV mirror contents against another drafter (used to verify
-    /// state parity after mixed rounds vs a fresh drafter fed the same real history).
     pub fn state_equals(&self, other: &Self) -> bool {
         if self.kv_len != other.kv_len {
             return false;
@@ -2336,7 +2239,6 @@ impl FastGemma4MtpDrafter {
             && self.fl_kv.v[..fl_len] == other.fl_kv.v[..fl_len]
     }
 
-    /// Heap bytes occupied by quantized weights + norms + token_ordering (excludes zero-copy mmap'd embedding table).
     pub fn quantized_weight_bytes(&self) -> usize {
         let mut total = self.pre_projection.byte_len()
             + self.post_projection.byte_len()
@@ -2360,13 +2262,10 @@ impl FastGemma4MtpDrafter {
         total
     }
 
-    /// Heap bytes occupied by the compact `f16` KV mirrors.
     pub fn kv_mirror_bytes(&self) -> usize {
         self.sl_kv.byte_len() + self.fl_kv.byte_len()
     }
 
-    /// Incrementally copy target KV slots `[pos_from, pos_to)` from target `KvCacheView`s into
-    /// the drafter's compact `f16` KV mirrors and update `kv_len = pos_to`.
     pub fn sync_kv_from_views(
         &mut self,
         pos_from: usize,
@@ -2411,8 +2310,6 @@ impl FastGemma4MtpDrafter {
         Ok(())
     }
 
-    /// Incrementally push flat contiguous `[n * n_kv * head_dim]` target KV slices for positions
-    /// `[pos_from, pos_to)` directly into the compact `f16` mirrors.
     pub fn push_kv_range(
         &mut self,
         pos_from: usize,
@@ -2451,8 +2348,6 @@ impl FastGemma4MtpDrafter {
         Ok(())
     }
 
-    /// Run one quantized forward step using internal `f16` KV mirrors at `position_id`.
-    /// Returns `(argmax_token, top1_softmax_prob, top1_minus_top2_margin)`. Zero allocations.
     pub fn step_internal(
         &mut self,
         scaled_token_embed: &[f32],
@@ -2467,7 +2362,6 @@ impl FastGemma4MtpDrafter {
         let n_heads = self.cfg.num_attention_heads;
         let kv_len = self.kv_len;
 
-        // 1. concat([embed, prev_hidden]) -> quantize -> pre_projection -> h
         self.concat_buf[..bh].copy_from_slice(scaled_token_embed);
         self.concat_buf[bh..2 * bh].copy_from_slice(prev_hidden);
         quantize_act_q8_g32(
@@ -2485,7 +2379,6 @@ impl FastGemma4MtpDrafter {
             &mut self.h,
         );
 
-        // 2. Precompute RoPE cos/sin for constant position_id
         let pos_f = position_id as f32;
         for (i, &inv_f) in self.inv_freq_sliding.iter().enumerate() {
             let ang = pos_f * inv_f;
@@ -2498,7 +2391,6 @@ impl FastGemma4MtpDrafter {
             self.sin_f[i] = ang.sin();
         }
 
-        // 3. Four Q-only KV-shared decoder layers
         for layer in &self.layers {
             let hd = layer.head_dim;
             let q_dim = n_heads * hd;
@@ -2605,7 +2497,6 @@ impl FastGemma4MtpDrafter {
                 self.h[i] += self.norm_buf[i];
             }
 
-            // --- GeGLU MLP ---
             rmsnorm(
                 &self.h,
                 &layer.pre_feedforward_layernorm,
@@ -2669,7 +2560,6 @@ impl FastGemma4MtpDrafter {
             }
         }
 
-        // 4. Final RMSNorm -> post_projection + sparse centroid-masked head (mmap'd BF16 rows)
         rmsnorm(&self.h, &self.norm, eps, &mut self.norm_buf);
         quantize_act_q8_g32(
             &self.norm_buf[..h],
@@ -2741,7 +2631,6 @@ impl FastGemma4MtpDrafter {
             self.pool.dispatch(&ctx, sparse_head_worker);
         }
 
-        // Find top-1, top-2, and softmax probability over the active candidates (zero alloc)
         let mut best_tok = 0u32;
         let mut best_v = f32::NEG_INFINITY;
         let mut second_v = f32::NEG_INFINITY;
@@ -2772,7 +2661,6 @@ impl FastGemma4MtpDrafter {
         Ok((best_tok, top1_prob, margin))
     }
 
-    /// Draft up to `k_max` tokens while also returning per-token `(top1_prob, margin)` for ablations.
     pub fn draft_with_stats(
         &mut self,
         last_token: u32,
@@ -2837,7 +2725,6 @@ impl MtpDrafter for FastGemma4MtpDrafter {
         out_tokens: &mut Vec<u32>,
         out_confidence: &mut Vec<f32>,
     ) -> Result<(), String> {
-        // Zero allocation: avoid touching a third Vec by reusing inline loop
         out_tokens.clear();
         out_confidence.clear();
         if k_max == 0 {
@@ -2891,8 +2778,6 @@ impl MtpDrafter for FastGemma4MtpDrafter {
                 self.cfg.backbone_hidden_size
             ));
         }
-        // Gemma 4 Assistant has no KV cache of its own; target KV slots are synced incrementally
-        // via `sync_kv_from_views` / `push_kv_range`.
         Ok(())
     }
 
@@ -2944,7 +2829,6 @@ mod tests {
     fn f16_kv_helpers_match_scalar() {
         for n in [7usize, 8, 16, 33, 128, 256, 512] {
             let q: Vec<f32> = (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013).collect();
-            // Finite half floats with both signs and a spread of exponents.
             let k: Vec<u16> = (0..n)
                 .map(|i| ((i as u16 % 2) << 15) | ((8 + (i as u16 % 12)) << 10) | (i as u16 * 73 % 1024))
                 .collect();
@@ -2973,7 +2857,6 @@ mod tests {
         let mut xsum = vec![0i32; cols / 32];
         quantize_act_q8_g32(&x_f32, &mut xq, &mut xsc, &mut xsum);
 
-        // Q8_G32
         let mut wq8 = vec![0u8; cols];
         let mut sc8 = vec![0u8; (cols / 32) * 2];
         aegon_core::mtp_weights::quantize_row_q8_g32(&w_f32, &mut wq8, &mut sc8);
@@ -2985,7 +2868,6 @@ mod tests {
             "q8 simd={simd_q8} scalar={ref_q8}"
         );
 
-        // Q4_G32 via QuantMatrix + quant_gemv_pool
         let mut qs4 = vec![0u8; cols / 2];
         let mut sc4_u16 = vec![0u16; cols / 32];
         quantize_row_q4_g32(&w_f32, &mut qs4, &mut sc4_u16);
@@ -3013,7 +2895,6 @@ mod tests {
             out_q4[0]
         );
 
-        // BF16 sparse dot
         let raw_bf16 = bf16_bytes(&w_f32);
         let simd_bf16 = dot_bf16_bytes_f32(&raw_bf16, &x_f32);
         let ref_bf16 = dot_bf16_bytes_f32_scalar(&raw_bf16, &x_f32);
@@ -3068,7 +2949,6 @@ mod tests {
 
     #[test]
     fn fast_gemma4_sliding_window_wrap_past_512_and_rollback_matches_reference() {
-        // Synthetic drafter with cols divisible by 32 and real sliding_window = 512!
         let bh = 32usize;
         let h = 32usize;
         let inter = 32usize;
@@ -3184,15 +3064,12 @@ mod tests {
             FastGemma4MtpDrafter::from_parts(cfg, st_fast, embed_src, MtpQuantFormat::Q8G32, 640, 2)
                 .unwrap();
 
-        // Push 550 tokens incrementally (wraps past 512 sliding window!), then push 10 speculative
-        // tokens (550..560) and roll back to 550!
         let total = 560usize;
         let sl_k_all = fill(total * hd_s, 100.0);
         let sl_v_all = fill(total * hd_s, 200.0);
         let fl_k_all = fill(total * hd_f, 300.0);
         let fl_v_all = fill(total * hd_f, 400.0);
 
-        // Incremental chunks: [0..500), [500..550), [550..560), then rollback(550)
         fast_d
             .push_kv_range(0, 500, &sl_k_all[..500 * hd_s], &sl_v_all[..500 * hd_s], &fl_k_all[..500 * hd_f], &fl_v_all[..500 * hd_f])
             .unwrap();
@@ -3212,7 +3089,6 @@ mod tests {
         let mut conf_before = Vec::new();
         fast_d.draft(7, &h0, 3, &mut fast_before_spec, &mut conf_before).unwrap();
 
-        // Write speculative slots 550..560 (wraps past 512+slack check) and roll back to 550
         fast_d
             .push_kv_range(
                 550,
@@ -3233,7 +3109,6 @@ mod tests {
         assert_eq!(fast_before_spec, fast_after_rb, "rollback across >512 wrap must be exact");
         assert_eq!(conf_before, conf_after);
 
-        // Compare against f32 reference at kv_len = 550 (sliding window = 512 -> positions 38..550)
         let sl_ref_view = KvCacheView {
             is_sliding: false,
             capacity: total,
@@ -3402,7 +3277,6 @@ mod tests {
         assert_eq!(d1, d2);
         assert!(d1.iter().all(|&t| (t as usize) < 16));
 
-        // Verify sparse argmax matches full-logits argmax
         let mut emb0 = vec![0.0f32; 8];
         embed_fn(5, &mut emb0).unwrap();
         let mut nxt = vec![0.0f32; 8];
@@ -3449,7 +3323,7 @@ mod tests {
         let zeros = |n: usize| bf16_bytes(&vec![0.0f32; n]);
         let ones = |n: usize| bf16_bytes(&vec![1.0f32; n]);
         let mut ordering: Vec<i64> = (0..vocab as i64).collect();
-        ordering[7] = vocab as i64; // out-of-range (>= vocab)
+        ordering[7] = vocab as i64;
         let ordering_bytes = i64_bytes(&ordering);
 
         let blob = encode_safetensors(&[

@@ -11,7 +11,6 @@ pub fn run_cpu_probe() -> String {
         .unwrap_or(1);
     let _ = writeln!(out, "  Logical CPUs: {n_cpus}");
 
-    // 1. Multi-threaded streaming LPDDR5X read bandwidth (64 MB buffer)
     let buf_bytes = 64 * 1024 * 1024;
     let buf: Arc<Vec<u64>> = Arc::new(vec![0x5A5A_A5A5_1234_5678u64; buf_bytes / 8]);
     let iters = 6usize;
@@ -63,7 +62,6 @@ pub fn run_cpu_probe() -> String {
         );
     }
 
-    // 2. Single-thread & multi-thread ARM64 INT8 sdot (dotprod) & smmla (i8mm) compute
     #[cfg(target_arch = "aarch64")]
     {
         for &threads in &[1usize, 4, n_cpus] {
@@ -81,7 +79,6 @@ pub fn run_cpu_probe() -> String {
                 chk ^= h.join().unwrap_or(0);
             }
             let dt = t0.elapsed().as_secs_f64();
-            // Each iter executes 8 sdot instructions; each sdot does 16 MACs = 32 OPs -> 256 OPs/iter
             let total_ops = (threads as f64) * (loop_iters as f64) * 256.0;
             let gops = total_ops / dt / 1e9;
             let _ = writeln!(
@@ -92,7 +89,6 @@ pub fn run_cpu_probe() -> String {
             );
         }
 
-        // smmla (i8mm): 2x8 * 8x2 = 32 MACs = 64 OPs per instruction, 8 instructions/iter = 512 OPs/iter
         for &threads in &[1usize, 4, n_cpus] {
             if threads > n_cpus {
                 continue;

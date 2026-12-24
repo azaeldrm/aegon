@@ -239,7 +239,6 @@ fn gqa_dense_state_layout_and_vhf_roundtrip_all_four_shapes() {
             layers.push(LayerState::Kv(kv));
         }
 
-        // Verify Vhf pack/unpack roundtrip on hd=64 & hd=128
         let hd = cfg.head_dim;
         let row: Vec<u16> = (0..hd).map(|_| f32_to_f16_fast(rng.f32() * 2.0)).collect();
         let mut packed = vec![0u8; hd * 2];
@@ -273,7 +272,6 @@ fn gqa_dense_state_layout_and_vhf_roundtrip_all_four_shapes() {
             }
         }
 
-        // Direct Vhf fast-path import/export parity
         let vhf_layers = build_qwen35_hexagon_vhf_layers(&layout, &buf, pos)
             .unwrap_or_else(|e| panic!("{name}: build Vhf layers failed: {e}"));
         let view = VhfTransferView {
@@ -334,11 +332,9 @@ fn gqa_dense_config_validation_and_memory_budget() {
     assert!(validate_qwen35_hexagon_config(&bad).is_err());
 
     let mut bad = minicpm5_2b_config();
-    bad.full_attention_interval = 4; // DeltaNet present with ssm_* == 0
+    bad.full_attention_interval = 4;
     assert!(validate_qwen35_hexagon_config(&bad).is_err());
 
-    // C3-02: dims with % 512 == 256 are valid for plain Q4 (8-group tail); they are rejected
-    // only for multi-format / FWHT weights (see c3_02_norm_quant_tails_reject_only_multi_format).
     let mut bad_hs_256 = minicpm5_2b_config();
     bad_hs_256.hidden_size = 768;
     assert!(validate_qwen35_hexagon_config(&bad_hs_256).is_ok());
@@ -348,12 +344,10 @@ fn gqa_dense_config_validation_and_memory_budget() {
     assert!(validate_qwen35_hexagon_config(&bad_inter_256).is_ok());
 
     let mut bad_qdim_256 = granite_3b_config();
-    bad_qdim_256.num_attention_heads = 12; // 12 * 64 = 768 (% 512 == 256), divisible by n_kv=4
+    bad_qdim_256.num_attention_heads = 12;
     bad_qdim_256.num_key_value_heads = 4;
     assert!(validate_qwen35_hexagon_config(&bad_qdim_256).is_ok());
 
-    // Memory budget check: MiniCPM5-2B (~1.17 GiB slabs+state) & Granite 3B (~1.89 GiB) fit;
-    // Granite 8B Q4 (~4.69 GiB) & Q3 (~3.66 GiB) fail early with a clear message.
     let m2b_slabs = 1_170_000_000u64;
     let m2b_state = Qwen35HexStateLayout::from_config(&minicpm5_2b_config(), 2048).total_bytes as u64;
     assert!(check_qwen35_hexagon_memory_budget(m2b_slabs, m2b_state, 0).is_ok());
@@ -409,7 +403,7 @@ fn c3_02_norm_quant_tails_reject_only_multi_format() {
     use aegon_core::weights::WeightSource;
 
     let mut cfg = minicpm5_2b_config();
-    cfg.hidden_size = 768; // % 512 == 256
+    cfg.hidden_size = 768;
     let write = |tag: &str, dtype: DType, bytes: usize| -> WeightSource {
         let p = std::env::temp_dir().join(format!("aegon_c302_{tag}_{}.aegon", std::process::id()));
         {
@@ -426,7 +420,6 @@ fn c3_02_norm_quant_tails_reject_only_multi_format() {
     let q3 = write("q3", DType::Q3G32, q3_g32_total_bytes(512, 768));
     assert!(validate_qwen35_hexagon_norm_quant_tails(&cfg, &q3).is_err());
 
-    // 512-aligned widths never need the check, whatever the format.
     let mut aligned = minicpm5_2b_config();
     aligned.hidden_size = 1024;
     aligned.intermediate_size = 4096;

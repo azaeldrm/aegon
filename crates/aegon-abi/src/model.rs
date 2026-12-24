@@ -1,5 +1,3 @@
-//! `aegon_model_*` and `aegon_tokenize`.
-
 use super::*;
 
 pub(super) enum ModelInner {
@@ -20,8 +18,6 @@ pub(super) enum ModelInner {
 }
 
 impl ModelInner {
-    /// True iff sessions created from this model support multimodal image-span prefill.
-    /// Must stay in sync with `SessionInner::supports_prefill_spans` / `prefill_spans`.
     pub(super) fn supports_vision(&self) -> bool {
         matches!(
             self,
@@ -36,8 +32,6 @@ impl ModelInner {
         )
     }
 
-    /// The vision encoder runs on the GPU for every backend but the CPU one: Hexagon has no
-    /// vision kernels, and the GPU is far faster than the CPU cores.
     pub(super) fn vision_device(&self) -> VisionDevice {
         match self {
             ModelInner::Gemma4Cpu(_) | ModelInner::Qwen35Cpu(_) | ModelInner::Qwen4MoeCpu(_) => VisionDevice::Cpu,
@@ -81,13 +75,10 @@ pub struct AegonModel {
     pub(super) vision: Option<Arc<VisionRuntime>>,
     pub(super) num_threads: usize,
     pub(super) active_backend: AegonBackend,
-    /// Fixed context length the model was loaded with on Hexagon/Vulkan/Hybrid (`None` on CPU,
-    /// where sessions allocate KV caches independently for any requested context length).
     pub(super) loaded_max_ctx: Option<usize>,
     pub(super) speculative_enabled: bool,
 }
 
-/// Best-effort metadata-only lookup of a model's declared maximum context length.
 fn declared_model_max_context(weights: &WeightSource, path: &Path) -> Option<usize> {
     fn from_config_bytes(bytes: &[u8]) -> Option<usize> {
         let root = aegon_core::json::parse_json(bytes).ok()?;

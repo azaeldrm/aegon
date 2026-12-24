@@ -1,10 +1,7 @@
-//! Cheap counters for where MoE decode time goes (`AEGON_PROFILE=1`; no cost otherwise).
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-/// What is being timed. With `AEGON_MOE_REPLAY=1` every decoded token runs twice from the same state:
-/// `NORMAL`, then `WARM` with all its experts already in memory. `UNTIMED` is the rewind in between.
 pub const NORMAL: usize = 0;
 pub const WARM: usize = 1;
 pub const UNTIMED: usize = 2;
@@ -14,7 +11,6 @@ pub fn set_phase(phase: usize) {
     PHASE.store(phase, Relaxed);
 }
 
-/// A number of events and their total time, per phase.
 pub struct Timer {
     n: [AtomicU64; 3],
     ns: [AtomicU64; 3],
@@ -32,31 +28,23 @@ impl Timer {
         self.n[p].fetch_add(1, Relaxed);
         self.ns[p].fetch_add(ns, Relaxed);
     }
-    /// `(events, milliseconds)` of one phase since the last call.
     pub fn take(&self, phase: usize) -> (u64, f64) {
         (self.n[phase].swap(0, Relaxed), self.ns[phase].swap(0, Relaxed) as f64 / 1e6)
     }
 }
 
-/// Decode thread: whole steps, DSP calls, final logits, waiting for background loads, and blocking
-/// on demand loads (`overlap` = the part of demand loading that ran while the DSP was also busy).
 pub static STEP: Timer = Timer::new();
 pub static RPC: Timer = Timer::new();
 pub static LOGITS: Timer = Timer::new();
 pub static WAIT_PREFETCH: Timer = Timer::new();
 pub static DEMAND_SYNC: Timer = Timer::new();
 pub static DEMAND_OVERLAP: Timer = Timer::new();
-/// The DSP call inside `DEMAND_OVERLAP`; the rest of the overlap is waiting for loads.
 pub static RPC_OVERLAP: Timer = Timer::new();
-/// Predicting the next layer's experts and queueing their loads.
 pub static PREDICT: Timer = Timer::new();
-/// Reading and applying the n-gram embedding rows (on the CPU).
 pub static NGRAM_ROWS: Timer = Timer::new();
-/// DSP-side clock: expert maths, and everything else in a layer (attention, router, shared expert).
 pub static DSP_EXPERTS: Timer = Timer::new();
 pub static DSP_TRUNK: Timer = Timer::new();
 pub static DSP_HEAD: Timer = Timer::new();
-/// One expert load, split by who did it and whether its file pages were already in RAM.
 pub static DEMAND_RAM: Timer = Timer::new();
 pub static DEMAND_FLASH: Timer = Timer::new();
 pub static PREFETCH_RAM: Timer = Timer::new();
@@ -67,13 +55,11 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("AEGON_PROFILE").is_ok_and(|v| v != "0" && !v.is_empty()))
 }
 
-/// Start time when profiling is on.
 #[inline]
 pub fn start() -> Option<Instant> {
     on().then(Instant::now)
 }
 
-/// True when at least 90% of the pages of a mapped file range are in RAM.
 #[cfg(unix)]
 pub fn in_ram(ptr: *const u8, len: usize) -> bool {
     unsafe extern "C" {
@@ -91,7 +77,6 @@ pub fn in_ram(_ptr: *const u8, _len: usize) -> bool {
     false
 }
 
-/// Print per-token averages of both phases since the last call and reset.
 pub fn report(label: &str) {
     for (phase, name) in [(NORMAL, "normal"), (WARM, "warm")] {
         let (steps, total) = STEP.take(phase);
@@ -112,7 +97,6 @@ pub fn report(label: &str) {
         if steps == 0 {
             continue;
         }
-        // The decode thread only ever waits for loads in these three places.
         let stall = wait.1 + sync.1 + (overlap.1 - rpc_ov.1);
         let step = total / t;
         eprintln!(

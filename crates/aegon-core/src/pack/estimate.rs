@@ -1,10 +1,4 @@
-//! Output size estimates.
-
 use super::*;
-
-// ---------------------------------------------------------------------------
-// Output-byte estimators (for accurate, monotonic progress fractions)
-// ---------------------------------------------------------------------------
 
 pub(super) fn est_gguf_rowpacked(w: &WeightSource, name: &str) -> u64 {
     w.matrix_shape(name)
@@ -73,11 +67,6 @@ pub(super) fn est_st_trunk(
         .unwrap_or(0)
 }
 
-// ---------------------------------------------------------------------------
-// Shared WeightSource packer (GGUF + HF Qwen3.5 / Qwen4MoE safetensors)
-// ---------------------------------------------------------------------------
-
-/// Dry-run header and size plan produced by [`estimate_pack_plan`] without writing output tensors.
 #[derive(Debug, Clone)]
 pub struct PackPlanEstimate {
     pub arch: ModelArch,
@@ -89,7 +78,6 @@ pub struct PackPlanEstimate {
     pub skipped: Option<HfSkippedSummary>,
 }
 
-/// Estimate total on-disk bytes for routed MoE experts under `--moe-mixed <budget>`.
 pub(super) fn estimate_mixed_moe_expert_bytes(
     n_moe_layers: usize,
     num_experts: usize,
@@ -133,14 +121,11 @@ pub(super) fn estimate_mixed_moe_expert_bytes(
     };
     let mut bytes = (n_q2 as u64) * s_q2 + (n_q3 as u64) * s_q3;
     if n_q2 > 0 && n_q3 > 0 {
-        // Upper bound on blk.L.exps_map metadata across MoE layers.
         bytes += (n_moe_layers as u64) * (num_experts as u64) * 2;
     }
     Ok((bytes, n_q3, n_q2))
 }
 
-/// Validate an input `.gguf` or HF Qwen3.5 / Qwen4MoE / GqaDense safetensors folder and run the
-/// exact header/size estimator without performing quantization or writing output files.
 pub fn estimate_pack_plan(input: &Path, opts: &PackOptions) -> Result<PackPlanEstimate, PackError> {
     let meta = std::fs::metadata(input)
         .map_err(|e| PackError::Io(format!("stat {}: {e}", input.display())))?;
@@ -207,25 +192,25 @@ pub fn estimate_pack_plan(input: &Path, opts: &PackOptions) -> Result<PackPlanEs
         ModelArch::Qwen35 => {
             let cfg = w.load_qwen35_config().map_err(PackError::Format)?;
             let mut est_total = est_gguf_rowpacked(&w, "token_embd.weight");
-            let mut tensor_count = 2usize; // token_embd + output_norm
+            let mut tensor_count = 2usize;
             if !cfg.tie_word_embeddings {
                 est_total += est_gguf_q4(&w, "output.weight");
                 tensor_count += 1;
             }
             for l in 0..cfg.num_hidden_layers {
                 let p = format!("blk.{l}");
-                tensor_count += 2; // attn_norm + post_attention_norm
+                tensor_count += 2;
                 if cfg.is_full_attention(l) {
                     est_total += est_gguf_trunk(&w, &format!("{p}.attn_q.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnQk);
                     est_total += est_gguf_trunk(&w, &format!("{p}.attn_k.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnQk);
                     est_total += est_gguf_trunk(&w, &format!("{p}.attn_v.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnVo);
                     est_total += est_gguf_trunk(&w, &format!("{p}.attn_output.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnVo);
-                    tensor_count += 6; // q, k, v, o, q_norm, k_norm
+                    tensor_count += 6;
                 } else {
                     est_total += est_gguf_trunk(&w, &format!("{p}.attn_qkv.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
                     est_total += est_gguf_trunk(&w, &format!("{p}.attn_gate.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
                     est_total += est_gguf_trunk(&w, &format!("{p}.ssm_out.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
-                    tensor_count += 9; // qkv, gate, out, alpha, beta, conv1d, a, dt_bias, norm
+                    tensor_count += 9;
                 }
                 est_total += est_gguf_trunk(&w, &format!("{p}.ffn_gate.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
                 est_total += est_gguf_trunk(&w, &format!("{p}.ffn_up.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
@@ -258,7 +243,7 @@ pub fn estimate_pack_plan(input: &Path, opts: &PackOptions) -> Result<PackPlanEs
                 exp_payload_bytes
             };
             let mut est_total = est_gguf_rowpacked(&w, "token_embd.weight");
-            let mut tensor_count = 4usize; // token_embd + output_hc_{norm,down,up}
+            let mut tensor_count = 4usize;
             if !cfg.tie_word_embeddings {
                 est_total += est_gguf_q4(&w, "output.weight");
                 tensor_count += 1;
@@ -297,7 +282,7 @@ pub fn estimate_pack_plan(input: &Path, opts: &PackOptions) -> Result<PackPlanEs
                 est_total += est_moe_trunk(&format!("{p}.ffn_gate_shexp.weight"), l, TrunkKind::SharedExpert);
                 est_total += est_moe_trunk(&format!("{p}.ffn_up_shexp.weight"), l, TrunkKind::SharedExpert);
                 est_total += est_moe_trunk(&format!("{p}.ffn_down_shexp.weight"), l, TrunkKind::SharedExpert);
-                tensor_count += 8; // hc_ffn(3) + gate_inp(2) + shexp(3)
+                tensor_count += 8;
                 if cfg.has_ple(l) {
                     est_total += est_gguf_q4(&w, &format!("{p}.ple_key.weight"));
                     est_total += est_gguf_q4(&w, &format!("{p}.ple_value.weight"));
@@ -307,7 +292,7 @@ pub fn estimate_pack_plan(input: &Path, opts: &PackOptions) -> Result<PackPlanEs
                     let uniform_q2g32 =
                         (cfg.num_experts as u64) * (ExpertDType::Q2G32.record_bytes(hs, moe_inter) as u64);
                     est_total += ((uniform_q2g32 as f64) * budget).round() as u64;
-                    tensor_count += 3; // upper bound: exps_q2g64 + exps_q3g32 + exps_map
+                    tensor_count += 3;
                 } else {
                     est_total += (cfg.num_experts as u64) * (exp_stride as u64);
                     tensor_count += 1;

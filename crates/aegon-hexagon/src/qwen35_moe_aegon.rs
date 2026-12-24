@@ -1,13 +1,3 @@
-//! GqaDense-MoE (MiniCPM5-15B) `.aegon` 2D expert support for Hexagon v75:
-//! - Layer expert inspection for homogeneous (`Q2_G64`/`Q2_G32`/`Q3_G32`) and mixed (`exps_map`)
-//!   4 KiB-aligned `.aegon` packs with per-layer Hadamard rotation (`had_log2 = 6`), while keeping
-//!   old 3D `ffn_{gate,up,down}_exps.weight` packs unchanged.
-//! - Two-size-class expert cache pools (`TwoPoolExpertCache`), 4 KiB `O_DIRECT` bounce reads,
-//!   reclaimable `MoeRamTier` (T2), and L+1 prefetch via `HexagonExpertCache`.
-//! - Single-source-of-truth cache + 32-bit CDSP VA reserve (`737e722`) planner shared between
-//!   `planned_qwen35_hexagon_bytes` and `Qwen35HexagonSession` so planned pinned bytes match
-//!   what load + session really pins.
-
 use std::sync::Arc;
 
 use aegon_core::config::{MoeFfnConfig, Qwen35Config};
@@ -40,8 +30,6 @@ use crate::validate_had_log2;
 
 const LEGACY_3D_RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
 
-/// Whether speculative decoding VA headroom should be reserved for `Qwen35` MoE sessions.
-/// Defaults to `true` unless `AEGON_SPECULATIVE=0` / `false`, matching Qwen4 MoE.
 #[inline]
 pub(crate) fn qwen35_speculative_wanted() -> bool {
     std::env::var("AEGON_SPECULATIVE")
@@ -49,10 +37,6 @@ pub(crate) fn qwen35_speculative_wanted() -> bool {
         .unwrap_or(true)
 }
 
-/// Pure 32-bit CDSP dynamic VA headroom reserve (`737e722`) for `Qwen35` MoE sessions so
-/// dynamic FastRPC `RemoteArg` mappings (Method 3 single-token logits, Method 16 batched
-/// prefill, and Method 10 speculative verify `logits_batch` + `verify_norm`) never exhaust
-/// 32-bit CDSP VA.
 pub(crate) fn compute_qwen35_dsp_dynamic_va_reserve_with(
     cfg: &Qwen35Config,
     speculative_enabled: bool,
@@ -97,10 +81,6 @@ pub(crate) fn compute_qwen35_dsp_dynamic_va_reserve_with(
     non_spec.saturating_add(spec_extra) as usize
 }
 
-/// Inspect one GqaDense-MoE layer's routed experts, supporting both:
-/// 1. New `.aegon` 2D expert records (`blk.L.exps_q2g64` / `exps_q2g32` / `exps_q3g32`, optional
-///    `blk.L.exps_map`, optional `had_log2` rotation).
-/// 2. Legacy 3D tensors (`blk.L.ffn_{gate,up,down}_exps.weight`, unrotated `Q3_G32`/`Q4_G32`).
 pub(crate) fn inspect_qwen35_moe_layer_experts(
     weights: &WeightSource,
     cfg: &Qwen35Config,
@@ -276,12 +256,6 @@ pub(crate) fn inspect_qwen35_moe_layer_experts(
     }
 }
 
-/// Inspect GqaDense-MoE `expert_names` (indexed by `layer - moe.first_moe_layer`) and return
-/// two-pool metadata if, and ONLY if, all MoE layers use `.aegon` 2D experts and there are
-/// **exactly two** distinct aligned slot strides across the model.
-///
-/// `key_classes` is indexed by global `layer * moe.num_experts + eid` over `0..cfg.num_hidden_layers`
-/// (with unused `0` entries for dense layers `0..moe.first_moe_layer`), matching `ExpertKey`.
 pub(crate) fn analyze_qwen35_expert_size_classes(
     cfg: &Qwen35Config,
     moe: &MoeFfnConfig,
@@ -348,8 +322,6 @@ pub(crate) fn analyze_qwen35_expert_size_classes(
     ))
 }
 
-/// Two-pool counterpart to [`compute_q35_moe_max_prefill_batch`]: clamps batch `B` so **both**
-/// size-class pools satisfy `min(B * top_k, max_layer_experts[c]) + 16 <= pool_caps[c]` and L2 fits.
 pub(crate) fn compute_q35_moe_max_prefill_batch_two_pool(
     cfg: &Qwen35Config,
     moe: &MoeFfnConfig,
@@ -384,9 +356,6 @@ pub(crate) fn compute_q35_moe_max_prefill_batch_for_cache(
     }
 }
 
-/// Build `Qwen4MoeStepDesc` for single-token decode (Methods 9/14/15/27), supporting both
-/// `.aegon` 2D layers (homogeneous or mixed Q2_G64/Q2_G32/Q3_G32 with Hadamard rotation) and
-/// legacy 3D striped Q3_G32/Q4_G32 layers.
 pub(crate) fn build_qwen35_moe_step_desc(
     en: &ExpertNames,
     hs: usize,
@@ -425,8 +394,6 @@ pub(crate) fn build_qwen35_moe_step_desc(
     }
 }
 
-/// Build `Qwen4PrefillDesc` (op_code = 1) for Method 16 batched prefill / speculative verify,
-/// supporting both `.aegon` 2D layers and legacy 3D striped layers.
 pub(crate) fn build_qwen35_prefill_moe_desc(
     en: &ExpertNames,
     batch: usize,
@@ -487,8 +454,6 @@ pub(crate) enum Qwen35MoeCacheGeometry {
     },
 }
 
-/// Complete, pure cache plan shared by `planned_qwen35_hexagon_bytes` and
-/// `Qwen35MoeSessionState::new`.
 #[derive(Clone, Debug)]
 pub(crate) struct Qwen35MoeCachePlan {
     pub(crate) all_aegon: bool,
@@ -541,13 +506,6 @@ impl Qwen35BudgetEnv {
     }
 }
 
-/// Pure single-source-of-truth planner for `Qwen35` MoE expert cache budgets.
-///
-/// - For `.aegon` 2D packs: enforces the 32-bit CDSP VA window minus dynamic VA reserve
-///   (`737e722`), the Qwen4 pinned-memory ceiling (`min(device_cap, MemAvailable - 2.5 GiB)`
-///   minus `static_mapped_bytes`), `mem_guard::clamp_moe_cache_budget`, and two-size-class
-///   pool partitioning when the pack has exactly two distinct expert slot strides.
-/// - For legacy 3D packs: preserves the exact pre-existing single-pool formula unchanged.
 pub(crate) fn plan_qwen35_moe_cache_with(
     cfg: &Qwen35Config,
     moe: &MoeFfnConfig,
@@ -564,7 +522,6 @@ pub(crate) fn plan_qwen35_moe_cache_with(
     let max_verify_b = max_verify_batch_for_config(cfg);
 
     if !all_aegon {
-        // Legacy 3D pack path: preserve pre-existing calculation verbatim.
         let slot_stride = align_up((max_expert_bytes + 128) as u64, 4096);
         let floor_slots = (moe.top_k * 2).max(32).min(total_model_experts.max(1));
         let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
@@ -734,7 +691,6 @@ pub(crate) fn plan_qwen35_moe_cache_with(
         };
     }
 
-    // Uniform `.aegon` 2D pack (1 size class, e.g. all Q2_G64 or all Q3_G32):
     let slot_stride = HexagonExpertCache::slot_stride_for(max_expert_bytes) as u64;
     let floor_slots = (moe.top_k * 2).max(32).min(total_model_experts.max(1));
     let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
@@ -794,12 +750,6 @@ pub(crate) fn plan_qwen35_moe_cache_with(
     }
 }
 
-/// Allocate and map `HexagonExpertCache` for an `.aegon` 2D GqaDense-MoE model with:
-/// - two-size pools (when mixed Q2_G64/Q3_G32) or single-pool (when uniform)
-/// - 32-bit CDSP VA reserve guard (`737e722`)
-/// - 4 KiB `O_DIRECT` bounce reads (`DirectExpertFile`)
-/// - reclaimable T2 RAM tier (`MoeRamTier`)
-/// - layer-offset-aware mixed expert payload sizing (`first_moe_layer > 0` safe).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_qwen35_aegon_expert_cache(
     rpc: Arc<FastRpc>,
@@ -1030,8 +980,6 @@ pub(crate) fn build_qwen35_aegon_expert_cache(
     }
 }
 
-/// Structured breakdown returned by [`planned_qwen35_hexagon_budget_report`] for verification
-/// tables and pinned-memory regression tests.
 #[derive(Clone, Debug)]
 pub struct Qwen35HexagonBudgetReport {
     pub static_mapped_bytes: u64,
@@ -1044,7 +992,6 @@ pub struct Qwen35HexagonBudgetReport {
     pub single_pool_stride: usize,
 }
 
-/// Build a [`Qwen35HexagonBudgetReport`] from `static_mapped` and an optional MoE cache plan.
 pub(crate) fn budget_report_from_plan(
     static_mapped_bytes: u64,
     plan: Option<&Qwen35MoeCachePlan>,
@@ -1091,8 +1038,6 @@ pub(crate) fn budget_report_from_plan(
     }
 }
 
-/// Metadata-only pinned-memory and expert-pool breakdown for `Qwen35` (including MiniCPM5-15B).
-/// Shares the exact layout and cache planner with [`crate::planned_qwen35_hexagon_bytes`].
 pub fn planned_qwen35_hexagon_budget_report(
     weights: &WeightSource,
     max_ctx: usize,
@@ -1204,7 +1149,7 @@ mod tests {
     fn analyze_size_classes_offsets_layer0_dense_and_counts_only_moe_layers() {
         let cfg = minicpm5_test_cfg();
         let moe = cfg.moe.as_ref().unwrap();
-        let names = synthetic_mixed_minicpm5_expert_names(40); // 40 Q3 + 120 Q2 per MoE layer
+        let names = synthetic_mixed_minicpm5_expert_names(40);
 
         let (info, dtypes, key_classes) =
             analyze_qwen35_expert_size_classes(&cfg, moe, &names).expect("must detect two-pool");
@@ -1213,10 +1158,9 @@ mod tests {
         assert_eq!(info.total_experts, [27 * 120, 27 * 40]);
         assert_eq!(info.max_layer_experts, [120, 40]);
         assert_eq!(key_classes.len(), 28 * 160);
-        // Layer 0 is dense -> untouched 0s; Layer 1 starts at offset 160.
         assert!(key_classes[0..160].iter().all(|&c| c == 0));
-        assert!(key_classes[160..200].iter().all(|&c| c == 1)); // eids 0..40 are Q3
-        assert!(key_classes[200..320].iter().all(|&c| c == 0)); // eids 40..160 are Q2
+        assert!(key_classes[160..200].iter().all(|&c| c == 1));
+        assert!(key_classes[200..320].iter().all(|&c| c == 0));
     }
 
     #[test]
@@ -1264,7 +1208,6 @@ mod tests {
             );
             prev_planned = total_planned;
 
-            // Simulate actual slab allocation against the exact 32-bit DSP VA window!
             if let Qwen35MoeCacheGeometry::TwoPool {
                 plan: tp,
                 hard_floor,
@@ -1291,7 +1234,6 @@ mod tests {
                     actual_bytes as u64, plan.planned_cache_bytes,
                     "free={free_tenths}/10 GiB: actual pinned cache bytes must match planned exactly"
                 );
-                // Confirm the 64 MiB dynamic verify VA reserve is STILL free after allocation!
                 let verify_guard = va
                     .map_region(plan.va_reserve_bytes, false)
                     .expect("64 MiB verify VA reserve must remain free after cache mapping");
@@ -1306,19 +1248,14 @@ mod tests {
     fn two_pool_max_prefill_batch_clamps_both_classes() {
         let cfg = minicpm5_test_cfg();
         let moe = cfg.moe.as_ref().unwrap();
-        // Pool 0 has 600 slots, Pool 1 has only 80 slots (max_layer = [120, 40]):
-        // B=32 needs min(512, 120)+16=136 in pool 0 (fits) and min(512, 40)+16=56 in pool 1 (fits)!
         assert_eq!(
             compute_q35_moe_max_prefill_batch_two_pool(&cfg, moe, [600, 80], [120, 40], 32),
             32
         );
-        // If pool 1 has a layer with 160 Q3 experts and only 80 slots:
-        // B=4 needs 64 + 16 = 80 <= 80 -> caps cleanly at B=4!
         assert_eq!(
             compute_q35_moe_max_prefill_batch_two_pool(&cfg, moe, [600, 80], [160, 160], 32),
             4
         );
-        // Verify single-token step descriptor packs all 16 mixed dtypes into up_is_q4k.
         let names = synthetic_mixed_minicpm5_expert_names(8);
         let items: Vec<StepExpertItem> = (0..16)
             .map(|k| StepExpertItem {

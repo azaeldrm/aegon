@@ -1,16 +1,3 @@
-//! Verification and benchmarking harness for DSpark CPU drafter.
-//!
-//! Modes:
-//! 1. `ref-round0 <hf_target_dir> <hf_draft_dir> <ref_prefix> [--threads N]`
-//!    Checks F32 drafter round 0 against `<ref_prefix>.aux.f32`, `<ref_prefix>.base.f32`, and `<ref_prefix>.json`.
-//! 2. `ref-rounds <target_aegon> <hf_draft_dir> <ref_json> [--hf-head <hf_target_dir>] [--threads N]`
-//!    Teacher-forces every case's `seq` through `target_aegon`, ingests aux states, and compares every
-//!    round's drafted tokens and confidence logits against `<ref_json>`.
-//! 3. `eval-q4 <target_aegon> <hf_draft_dir> <ref_json> [--threads N] [--max-gen N] [--long-prompt-len N]`
-//!    Generates greedy rollouts on `<target_aegon>` for the reference prompts (plus an optional long
-//!    prompt > 1024 tokens), then measures tokens/round and draft latency across `f32`, `q8`, `q4`
-//!    and context windows `full`, `1024`, `512`, `256`.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -57,7 +44,6 @@ fn parse_ref_json(path: &str) -> Result<(usize, Vec<usize>, Vec<RefCase>), Strin
         .and_then(|v| v.as_obj())
         .ok_or("missing cases object")?;
     let mut names: Vec<String> = cases_obj.keys().cloned().collect();
-    // Preserve gen_dspark.py order so cases[0] is always "math" (matching .aux.f32/.base.f32)
     names.sort_by_key(|n| match n.as_str() {
         "math" => (0, n.clone()),
         "code" => (1, n.clone()),
@@ -435,7 +421,6 @@ fn cmd_eval_q4(args: &[String]) -> Result<(), String> {
     let mut sess = Qwen35CpuSession::new(Arc::clone(&model), max_ctx, threads);
     sess.set_aux_hidden_layers(&layers)?;
 
-    // Roll out greedy sequences on the Q4 target once and record committed aux hidden states
     let mut rollouts: Vec<(String, usize, Vec<u32>, Vec<f32>)> = Vec::new();
     for c in &cases {
         let prompt = &c.seq[..c.prompt_len];
@@ -454,19 +439,14 @@ fn cmd_eval_q4(args: &[String]) -> Result<(), String> {
             next = argmax(&sess.logits);
             seq.push(next);
         }
-        // Ingest final token's aux if needed (only seq[..seq.len()-1] have target aux; last is un-fed)
-        // Ensure aux has at least seq.len()-1 rows; add last row too so next_p == seq.len() stays valid
         sess.forward_token(*seq.last().unwrap(), false)?;
         sink.aux.extend_from_slice(sess.verify_aux_hidden(0));
         rollouts.push((c.name.clone(), c.prompt_len, seq, sink.aux));
     }
 
-    // Also add one long context rollout (> 1024 tokens) so 256/512/1024 windows actually truncate!
     if long_len > 0 {
-        // Repeat the math prompt body + generated context to reach ~long_len tokens cleanly
         let mut long_prompt = Vec::with_capacity(long_len);
         let base_c = &cases[0];
-        // Start with BOS/chat prefix from math, pad middle with repeated tokens from cases, end with math prompt
         long_prompt.extend_from_slice(&base_c.seq[..base_c.prompt_len.min(8)]);
         while long_prompt.len() + base_c.seq.len() < long_len {
             long_prompt.extend_from_slice(&base_c.seq[1..]);
@@ -512,7 +492,6 @@ fn cmd_eval_q4(args: &[String]) -> Result<(), String> {
         let head = DSparkTargetHead::from_weight_source(WeightSource::open(&PathBuf::from(target_aegon))?);
         let mut drafter = DSparkCpuDrafter::from_loader(&loader, head, fmt, max_ctx, threads)?;
         let wb_mb = drafter.weight_bytes() as f64 / (1024.0 * 1024.0);
-        // Evaluate on the 3 reference prompts (full context)
         let (per_case, avg_tpr, avg_ms) = eval_drafter_on_rollouts(&mut drafter, &rollouts[..3], None)?;
         let parts: Vec<String> = per_case
             .iter()
@@ -527,7 +506,6 @@ fn cmd_eval_q4(args: &[String]) -> Result<(), String> {
             avg_ms
         );
 
-        // Context window sensitivity on the long rollout (> 1024 tokens) for Q4 and F32
         if rollouts.len() > 3 && matches!(fmt, DSparkQuantFormat::F32 | DSparkQuantFormat::Q4G32) {
             let mut win_parts = Vec::new();
             for win in [None, Some(1024), Some(512), Some(256)] {

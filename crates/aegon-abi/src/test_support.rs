@@ -1,21 +1,12 @@
-//! Rust-only functions for the integration tests and benchmark tools. Not part of the C ABI.
-
 use super::*;
 
-/// Optional deterministic test controls for forcing draft lengths and wrong drafts.
 #[derive(Clone, Debug, Default)]
 pub struct SpecTestHooks {
-    /// Repeating sequence of K values (`0..=3`) forced for MTP steps (empty = use adaptive policy).
     pub forced_k_pattern: Vec<usize>,
-    /// If true, bypass N-gram drafting so MTP + `forced_k_pattern` runs on every step.
     pub disable_ngram: bool,
-    /// Optional repeating pattern of draft positions to corrupt (`Some(idx)` flips `draft[idx]`,
-    /// forcing a mismatch at `idx`; `None` leaves drafts intact).
     pub corrupt_pos_pattern: Vec<Option<usize>>,
 }
 
-/// Rust-only helper for CLI/diagnostics: returns hybrid handoff telemetry if this session
-/// uses the hybrid backend, without changing the stable C ABI `aegon_stats_t` layout.
 pub unsafe fn session_hybrid_stats(session: *const AegonSession) -> Option<HybridHandoffStats> {
     if session.is_null() {
         return None;
@@ -24,8 +15,6 @@ pub unsafe fn session_hybrid_stats(session: *const AegonSession) -> Option<Hybri
     s.inner.hybrid_stats()
 }
 
-/// Rust-only helper for CLI/diagnostics: returns staged hybrid MoE telemetry (separating
-/// Vulkan load/release and Hexagon init from pure state handoff) without changing C ABI.
 pub unsafe fn session_staged_hybrid_stats(session: *const AegonSession) -> Option<StagedHybridStats> {
     if session.is_null() {
         return None;
@@ -34,7 +23,6 @@ pub unsafe fn session_staged_hybrid_stats(session: *const AegonSession) -> Optio
     s.inner.staged_hybrid_stats()
 }
 
-/// Rust-only test helper: configure forced K patterns and/or draft corruption on a session.
 pub unsafe fn session_set_spec_test_hooks(
     session: *mut AegonSession,
     hooks: Option<SpecTestHooks>,
@@ -46,7 +34,6 @@ pub unsafe fn session_set_spec_test_hooks(
     }
 }
 
-/// Rust-only test helper: override `speculative_enabled` on an existing session without mutating env.
 pub unsafe fn session_set_speculative_enabled(session: *mut AegonSession, enabled: bool) {
     if !session.is_null() {
         let s = unsafe { &mut *session };
@@ -54,7 +41,6 @@ pub unsafe fn session_set_speculative_enabled(session: *mut AegonSession, enable
     }
 }
 
-/// Rust-only test helper: current target token position of the session.
 pub unsafe fn session_pos(session: *const AegonSession) -> usize {
     if session.is_null() {
         return 0;
@@ -62,7 +48,6 @@ pub unsafe fn session_pos(session: *const AegonSession) -> usize {
     unsafe { &*session }.inner.pos()
 }
 
-/// Rust-only test helper: copy post-final-norm hidden state for `row`.
 pub unsafe fn session_verify_hidden(session: *const AegonSession, row: usize) -> Vec<f32> {
     if session.is_null() {
         return Vec::new();
@@ -70,14 +55,12 @@ pub unsafe fn session_verify_hidden(session: *const AegonSession, row: usize) ->
     unsafe { &*session }.inner.verify_hidden(row).to_vec()
 }
 
-/// Rust-only test helper: configure trailing prefill hidden window.
 pub unsafe fn session_set_prefill_hidden_window(session: *mut AegonSession, n: usize) {
     if !session.is_null() {
         unsafe { &mut *session }.inner.set_prefill_hidden_window(n);
     }
 }
 
-/// Rust-only test helper: copy trailing prefill hidden window `(first_pos, flat_hiddens)`.
 pub unsafe fn session_prefill_hidden(session: *const AegonSession) -> (usize, Vec<f32>) {
     if session.is_null() {
         return (0, Vec::new());
@@ -86,7 +69,6 @@ pub unsafe fn session_prefill_hidden(session: *const AegonSession) -> (usize, Ve
     (fp, sl.to_vec())
 }
 
-/// Rust-only test helper: read Gemma 4 MTP KV slots `[from, to)` from the session.
 pub unsafe fn session_read_mtp_kv(
     session: *mut AegonSession,
     from: usize,
@@ -99,7 +81,6 @@ pub unsafe fn session_read_mtp_kv(
     unsafe { &mut *session }.inner.read_mtp_kv(from, to, out)
 }
 
-/// Rust-only test helper: query whether the session's adaptive speculation policy is currently paused.
 pub unsafe fn session_spec_policy_is_paused(session: *const AegonSession) -> bool {
     if session.is_null() {
         return false;
@@ -107,7 +88,6 @@ pub unsafe fn session_spec_policy_is_paused(session: *const AegonSession) -> boo
     unsafe { (*session).spec_policy.is_paused() }
 }
 
-/// Rust-only test helper: query how many skipped aux rows are currently staged in the DSpark GPU gather buffer.
 pub unsafe fn session_dspark_gpu_gathered_rows(session: *const AegonSession) -> usize {
     if session.is_null() {
         return 0;
@@ -118,9 +98,6 @@ pub unsafe fn session_dspark_gpu_gathered_rows(session: *const AegonSession) -> 
     }
 }
 
-/// Rust-only test helper: prime the session's policy with unprofitable observations so the next
-/// decode step organically enters a recoverable pause (used by parity tests to exercise real
-/// mid-turn pause -> aux-gather -> wake-up probe -> recovery through the C ABI).
 pub unsafe fn session_test_prime_recoverable_pause(session: *mut AegonSession, disable_ngram: bool) {
     if session.is_null() {
         return;
@@ -133,8 +110,6 @@ pub unsafe fn session_test_prime_recoverable_pause(session: *mut AegonSession, d
             corrupt_pos_pattern: Vec::new(),
         });
     }
-    // Feed marginal-losing observations (not cost_impossible, so periodic wake-up probes remain active
-    // at INITIAL_PROBE_INTERVAL = 24 and recover organically on the next strong probe!).
     s.spec_policy.record_plain(4.0);
     s.spec_policy.record_plain(4.0);
     for _ in 0..4 {
@@ -143,9 +118,6 @@ pub unsafe fn session_test_prime_recoverable_pause(session: *mut AegonSession, d
     }
 }
 
-/// Rust-only test helper: wrap an existing `Gemma4VulkanSession` in an `AegonSession`
-/// (allows tests to reuse one loaded Vulkan model across Vulkan + Hybrid tests without
-/// exceeding driver VkInstance limits).
 pub fn session_create_vk_gemma4(
     model_path: PathBuf,
     vk: Gemma4VulkanSession,
@@ -200,7 +172,6 @@ pub fn session_create_vk_gemma4(
     }))
 }
 
-/// Rust-only test helper: wrap an existing `Qwen35VulkanSession` in an `AegonSession`.
 pub fn session_create_vk_qwen35(
     model_path: PathBuf,
     vk: Qwen35VulkanSession,
@@ -255,7 +226,6 @@ pub fn session_create_vk_qwen35(
     }))
 }
 
-/// Rust-only test helper: compare the session's live Gemma 4 MTP drafter state against a fresh drafter.
 pub unsafe fn session_gemma4_drafter_state_equals(
     session: *const AegonSession,
     fresh: &FastGemma4MtpDrafter,
@@ -317,7 +287,6 @@ pub unsafe fn session_gemma4_drafter_state_equals(
     }
 }
 
-/// Per-position K/V relative L2 comparison result between GPU and CPU Qwen3.5 MTP drafters.
 #[derive(Debug, Clone, Copy)]
 pub struct Qwen35KvDiffStats {
     pub positions: usize,
@@ -330,7 +299,6 @@ pub struct Qwen35KvDiffStats {
     pub passed: bool,
 }
 
-/// Compare two flat `[kv_len, kv_dim]` K/V caches position-by-position using relative L2 error.
 pub fn qwen35_compare_kv_per_position(
     k_a: &[f32],
     v_a: &[f32],
@@ -406,11 +374,6 @@ pub fn qwen35_compare_kv_per_position(
     }
 }
 
-/// Per-position K/V tolerance between GPU Q8_G32 KV and CPU f16 KV (`FastQwen35MtpDrafter`).
-/// Calibrated just above measured real-model activation/weight quantization noise (see `s2-finish-report.md`):
-/// - Q8 GPU vs Q8 CPU: measured max K=0.0353, V=0.0437 across 224 slots -> tol (0.06, 0.06).
-/// - Q4 GPU vs Q8 CPU: measured max K=0.2323, V=0.1497 across 224 slots -> tol (0.28, 0.20).
-/// Swapped/neighbour-replaced/shifted KV corruptions measure 0.41-2.34 (2.4-39x above tol).
 pub fn qwen35_gpu_vs_cpu_kv_tol(quant_fmt: MtpQuantFormat) -> (f64, f64) {
     match quant_fmt {
         MtpQuantFormat::Q8G32 => (0.06, 0.06),
@@ -418,9 +381,6 @@ pub fn qwen35_gpu_vs_cpu_kv_tol(quant_fmt: MtpQuantFormat) -> (f64, f64) {
     }
 }
 
-/// Rust-only test helper: compare the session's live Qwen3.5 MTP drafter state against a fresh
-/// CPU drafter (`kv_len`, `rope_offset`, `extra_ids`, and every KV position of K and V).
-/// Returns `(matched, Some(kv_diff_stats))` for GPU drafter or `(matched, None)` for CPU drafter.
 pub unsafe fn session_qwen35_drafter_state_diff(
     session: *mut AegonSession,
     fresh: &FastQwen35MtpDrafter,
@@ -496,7 +456,6 @@ pub unsafe fn session_qwen35_drafter_state_diff(
     }
 }
 
-/// Rust-only test helper: compare the session's live Qwen3.5 MTP drafter state against a fresh drafter.
 pub unsafe fn session_qwen35_drafter_state_equals(
     session: *mut AegonSession,
     fresh: &FastQwen35MtpDrafter,
@@ -504,8 +463,6 @@ pub unsafe fn session_qwen35_drafter_state_equals(
     unsafe { session_qwen35_drafter_state_diff(session, fresh).0 }
 }
 
-/// Rust-only test helper: exact bit-for-bit state parity between a session's live GPU Qwen3.5 MTP
-/// drafter and a fresh `Qwen35MtpVulkanDrafter` fed the same history.
 pub unsafe fn session_qwen35_gpu_drafter_state_equals(
     session: *mut AegonSession,
     fresh_gpu: &mut Qwen35MtpVulkanDrafter,
@@ -523,8 +480,6 @@ pub unsafe fn session_qwen35_gpu_drafter_state_equals(
     }
 }
 
-/// Rust-only test helper: read back the active GPU KV cache `[0..kv_len * kv_dim]` of a Qwen3.5
-/// session (for corruption/bite tests).
 pub unsafe fn session_qwen35_gpu_read_kv(
     session: *mut AegonSession,
     out_k: &mut Vec<f32>,
@@ -543,9 +498,6 @@ pub unsafe fn session_qwen35_gpu_read_kv(
     }
 }
 
-/// Rust-only test helper: wrap a GPU-visible `HybridSession<Gemma4VulkanSession, Gemma4VulkanSession>`
-/// in an `AegonSession` so host tests exercise the full `aegon_prefill`/`aegon_decode_step`/MTP pipeline
-/// through `HybridSession` without Hexagon hardware.
 pub fn session_create_hybrid_vk_gemma4(
     model_path: PathBuf,
     hybrid: HybridSession<Gemma4VulkanSession, Gemma4VulkanSession>,
@@ -597,9 +549,6 @@ pub fn session_create_hybrid_vk_gemma4(
     }))
 }
 
-/// Rust-only test helper: wrap a GPU-visible `HybridSession<Qwen35VulkanSession, Qwen35VulkanSession>`
-/// in an `AegonSession` so host tests exercise the full `aegon_prefill`/`aegon_decode_step`/MTP pipeline
-/// through `HybridSession` without Hexagon hardware.
 pub fn session_create_hybrid_vk_qwen35(
     model_path: PathBuf,
     hybrid: HybridSession<Qwen35VulkanSession, Qwen35VulkanSession>,

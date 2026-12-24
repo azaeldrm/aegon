@@ -1,7 +1,3 @@
-//! 100%-GPU Vulkan Compute Gemma 4 (E4B / E2B) inference engine.
-//! Executes all 42 layers (SWA + Full Attention, KV-sharing, PLE, GeGLU, layer_scalar) +
-//! `final_norm` + `lm_head` in ONE Vulkan command buffer submission per token.
-
 use std::ptr;
 use std::sync::Arc;
 
@@ -26,8 +22,8 @@ use crate::vk::{
     push_matrix_auto, spawn_host_staging, vk_device_shares_system_ram,
 };
 
-const LAYERS_PER_SLAB: usize = 2; // Keep every slab < 110 MiB (strictly below Adreno/Mali 128 MiB maxStorageBufferRange)
-const PREFILL_BATCH: usize = 128; // 128-token batched prefill via coalesced low-LDS 32x32 DP4A GEMM
+const LAYERS_PER_SLAB: usize = 2;
+const PREFILL_BATCH: usize = 128;
 
 struct VkGemma4Layer {
     slab_idx: usize,
@@ -57,8 +53,6 @@ struct VkGemma4Layer {
     ple_proj: Option<MatSlice>,
 }
 
-/// Deterministic MAC estimate for one Gemma 4 layer at batch `b` and starting KV position `pos0`,
-/// used to split long GPU submissions at layer boundaries without wall-clock checks.
 fn gemma4_layer_macs(cfg: &Gemma4Config, layer: &VkGemma4Layer, l: usize, b: usize, pos0: usize) -> u64 {
     let b64 = b as u64;
     let mat = |m: &MatSlice| (m.rows as u64).saturating_mul(m.cols as u64).saturating_mul(b64);
@@ -105,9 +99,6 @@ pub struct Gemma4VulkanModel {
 unsafe impl Send for Gemma4VulkanModel {}
 unsafe impl Sync for Gemma4VulkanModel {}
 
-/// Metadata-only upper estimate of Vulkan device-local bytes required by a [`Gemma4VulkanModel`]
-/// plus its active [`Gemma4VulkanSession`] (resident weight slabs, `lm_head`, Q8 KV cache,
-/// activation/IO scratch, and prefill batch workspace). Allocates zero GPU buffers.
 pub fn planned_gemma4_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
     let cfg = weights.load_gemma4_config()?;
     let hs = cfg.hidden_size;
@@ -141,7 +132,6 @@ pub fn planned_gemma4_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
         }
     }
 
-    // Final norm slab + optional PLE projection + chunked lm_head ("embed").
     total = total.saturating_add(packed_f32_bytes_u64(hs));
     if ple_dim > 0 {
         total = total
@@ -150,7 +140,6 @@ pub fn planned_gemma4_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
     }
     total = total.saturating_add(packed_matrix_bytes_u64(weights, "embed")?);
 
-    // Session Q8_G32 KV cache.
     let mut kv_u32 = 0u64;
     for l in 0..first_shared {
         let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
@@ -167,7 +156,6 @@ pub fn planned_gemma4_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
     }
     total = total.saturating_add(kv_u32.saturating_mul(4));
 
-    // Session decode/verify scratch + logits_dev + io_buf + prefill batch workspace.
     let inter = cfg.max_intermediate_size();
     let max_hd = cfg.head_dim.max(cfg.global_head_dim);
     let max_q = cfg.num_attention_heads * max_hd;
@@ -209,8 +197,6 @@ impl Gemma4VulkanModel {
         let tokenizer = weights.load_tokenizer()?;
         let vk = Arc::new(VkContext::new()?);
 
-        // Compute Q8_G32 KV cache offsets for producer layers (< first_kv_shared_layer)
-        // 3.76x smaller than FP32: 123.7 MiB -> 32.9 MiB at 2K ctx (unlocks 8K+ ctx in one < 112 MiB buffer!)
         let first_shared = cfg.first_kv_shared_layer();
         let mut kv_u32 = 0usize;
         let mut prod_kv_offs = vec![(0u32, 0u32, 0u32, 0u32, 0u32); first_shared];
@@ -354,13 +340,10 @@ impl Gemma4VulkanModel {
         })
     }
 
-    /// Borrow the target's tied embedding / `lm_head` GPU chunks (`[vocab_size, hidden_size]`).
     pub fn lm_chunks(&self) -> &[MixedLmHeadChunk] {
         &self.lm_chunks
     }
 
-    /// Return the GPU KV buffer offsets and capacities for the last non-shared sliding layer
-    /// and last non-shared full layer, used directly by the GPU Gemma 4 MTP drafter.
     pub fn mtp_kv_layout(&self) -> Result<Gemma4MtpKvLayout, String> {
         let cfg = &self.cfg;
         let first_shared = cfg.first_kv_shared_layer();
@@ -398,7 +381,6 @@ impl Gemma4VulkanModel {
     }
 }
 
-/// GPU Q8_G32 KV cache layout for one target Gemma 4 layer bound directly by the GPU MTP drafter.
 #[derive(Clone, Copy, Debug)]
 pub struct Gemma4MtpKvLayerLayout {
     pub k_q8_off: u32,
@@ -410,7 +392,6 @@ pub struct Gemma4MtpKvLayerLayout {
     pub n_kv_heads: u32,
 }
 
-/// Paired sliding + full target KV cache layout for the GPU Gemma 4 MTP drafter.
 #[derive(Clone, Copy, Debug)]
 pub struct Gemma4MtpKvLayout {
     pub sliding: Gemma4MtpKvLayerLayout,
@@ -453,10 +434,10 @@ pub struct Gemma4VulkanSession {
     pub pos: usize,
     kv_buf: VkBuf,
     act_buf: VkBuf,
-    io_buf: VkBuf, // host-visible: [h_batch(VMAX*hs), ple_batch(VMAX*total_ple), ids(16), logits(vocab)]
-    logits_dev_buf: VkBuf, // device-local: VMAX * vocab_size f32
-    argmax_val_buf: VkBuf, // device-local: VMAX * 256 f32
-    argmax_idx_buf: VkBuf, // device-local: VMAX * 256 u32
+    io_buf: VkBuf,
+    logits_dev_buf: VkBuf,
+    argmax_val_buf: VkBuf,
+    argmax_idx_buf: VkBuf,
     off_h: u32,
     off_norm: u32,
     off_q_in: u32,
@@ -475,7 +456,7 @@ pub struct Gemma4VulkanSession {
     io_ids_u32: u32,
     io_logits_f32: u32,
     io_hidden_f32: u32,
-    verify_io_buf: Option<VkBuf>, // lazily allocated only for full-logits B > 1
+    verify_io_buf: Option<VkBuf>,
     verify_h_tmp: Vec<f32>,
     verify_ple_tmp: Vec<f32>,
     verify_hidden_buf: Vec<f32>,
@@ -579,12 +560,10 @@ impl Gemma4VulkanSession {
         self.verify_hidden_rows = 0;
     }
 
-    /// Borrow the session's device-local Q8_G32 KV cache buffer directly (used by GPU MTP drafter).
     pub fn kv_buf(&self) -> &VkBuf {
         &self.kv_buf
     }
 
-    /// Read-only variant of `read_mtp_kv` using a temporary staging buffer (used by test helpers).
     pub fn read_mtp_kv_readonly(
         &self,
         from: usize,
@@ -599,9 +578,6 @@ impl Gemma4VulkanSession {
         res
     }
 
-    /// Post-final-norm hidden state (`len == hidden_size`) for `row` of the last
-    /// `forward_verify_batch` / `forward_verify_argmax`, or `row == 0` after `forward_token` /
-    /// `forward_token_argmax` / `prefill_tokens`.
     pub fn verify_hidden(&self, row: usize) -> &[f32] {
         let hs = self.model.cfg.hidden_size;
         assert!(
@@ -612,10 +588,6 @@ impl Gemma4VulkanSession {
         &self.verify_hidden_buf[row * hs..(row + 1) * hs]
     }
 
-    /// Read K and V of the last non-shared sliding layer and last non-shared full layer for
-    /// positions `[from, to)`, dequantized to f32 `[slot, kv_heads, head_dim]` matching
-    /// `Gemma4CpuSession`. Returns `Err` if `[from, to)` is invalid or includes positions already
-    /// evicted from the sliding window.
     pub fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
         let mut staging = self.mtp_kv_staging.take();
         let res = self.read_mtp_kv_with_staging(from, to, out, &mut staging);
@@ -844,9 +816,6 @@ impl Gemma4VulkanSession {
         Ok(())
     }
 
-    /// Unified bit-exact Gemma 4 forward pass for `tokens.len() in 1..=8`.
-    /// Both plain decode (`B=1`) and speculative verify (`B=1..8`) execute the exact same shaders,
-    /// fusion schedule, and GPU softcapping/argmax so every verified row is bit-identical to plain decode!
     fn run_forward_batch(&mut self, tokens: &[u32], out_mode: Gemma4OutMode<'_>) -> Result<(), String> {
         let b = tokens.len();
         if b == 0 || b > VMAX {
@@ -859,7 +828,6 @@ impl Gemma4VulkanSession {
         self.run_forward_rows(&rows[..b], out_mode)
     }
 
-    /// Forward pass of `run_forward_batch` for tokens or ready image rows.
     fn run_forward_rows(&mut self, rows: &[PrefillRow<'_>], out_mode: Gemma4OutMode<'_>) -> Result<(), String> {
         let b = rows.len();
         debug_assert!((1..=VMAX).contains(&b));
@@ -895,7 +863,6 @@ impl Gemma4VulkanSession {
         let tok_scale = (ple_dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
         for t in 0..b {
             let hs_sl = &mut self.verify_h_tmp[t * hs..(t + 1) * hs];
-            // Image rows are used as they are, with id 0 for the per-layer embedding.
             let tid = match rows[t] {
                 PrefillRow::Token(tid) => {
                     m.weights.lookup_row_f32("embed", tid as usize, hs_sl)?;
@@ -911,7 +878,6 @@ impl Gemma4VulkanSession {
             };
             if ple_dim > 0 {
                 let ps = &mut self.verify_ple_tmp[t * active_ple..(t + 1) * active_ple];
-                // lookup_row_f32 expects full ple_total slice when max_layers < num_hidden_layers
                 if max_layers == cfg.num_hidden_layers {
                     m.weights.lookup_row_f32("ple", tid, ps)?;
                 } else {
@@ -949,7 +915,6 @@ impl Gemma4VulkanSession {
         vk.barrier_transfer();
         if prof { vk.prof_mark("upload"); }
 
-        // Overlap layer 0's pre-attn RMSNorm with ple_model_proj (both read off_h, write disjoint targets)!
         if max_layers > 0 {
             let l0 = &m.layers[0];
             vk.dispatch(
@@ -1030,7 +995,6 @@ impl Gemma4VulkanSession {
             let q_dim = n_heads * hd;
             let kv_stride = n_kv * hd;
 
-            // off_norm ALREADY holds rmsnorm(h, layer.in_norm) from pre-loop (l=0) or prior layer's fused epilogue!
             let qkv_x = if layer.q.had_log2 > 0 {
                 vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, layer.q.had_log2)?;
                 vk.barrier();
@@ -1048,7 +1012,6 @@ impl Gemma4VulkanSession {
             vk.barrier();
             if prof { vk.prof_mark("qkv"); }
 
-            // Single 2D batched Q/K norm + RoPE + V unit-norm + KV write across all b_u tokens!
             let (rope_angles, rope_theta) = if layer.is_sliding {
                 (hd / 2, cfg.rope_theta_sliding)
             } else {
@@ -1090,7 +1053,6 @@ impl Gemma4VulkanSession {
             vk.barrier();
             if prof { vk.prof_mark("rope"); }
 
-            // Single 2D batched GQA Attention (Q8_G32 KV cache, Gemma 4 scale = 1.0!)
             let start_pos = if layer.is_sliding && (pos0 as u32 + 1) > sw {
                 (pos0 as u32 + 1) - sw
             } else {
@@ -1126,7 +1088,6 @@ impl Gemma4VulkanSession {
             vk.barrier();
             if prof { vk.prof_mark("attn"); }
 
-            // O proj -> FUSED(post_attn_norm + residual add + pre_ffn_norm)
             let o_x = if layer.o.had_log2 > 0 {
                 vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_attn_out, self.off_rot, b_u * layer.o.cols, layer.o.had_log2)?;
                 vk.barrier();
@@ -1156,7 +1117,6 @@ impl Gemma4VulkanSession {
             vk.barrier();
             if prof { vk.prof_mark("norm"); }
 
-            // Fused GeGLU MLP -> down
             let mlp_x = if layer.gate.had_log2 > 0 {
                 vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, layer.gate.had_log2)?;
                 vk.barrier();
@@ -1190,7 +1150,6 @@ impl Gemma4VulkanSession {
             vk.barrier();
             if prof { vk.prof_mark("ffn_down"); }
 
-            // Determine next pre-norm weights (next layer's in_norm, or final_norm on last layer)
             let (next_w2_slab, next_w2_off) = if l + 1 < max_layers {
                 let nl = &m.layers[l + 1];
                 (&m.slabs[nl.slab_idx], nl.in_norm_f32)
@@ -1200,7 +1159,6 @@ impl Gemma4VulkanSession {
                 (slab, u32::MAX)
             };
 
-            // Per-Layer Embedding (PLE) residual + layer_scalar + next pre-norm fusion
             if let (Some(pg), Some(pp)) = (&layer.ple_gate, &layer.ple_proj) {
                 vk.dispatch(
                     &vk.p_rmsnorm_fuse,
@@ -1219,7 +1177,6 @@ impl Gemma4VulkanSession {
                     b_u, 1, 1,
                 )?;
                 vk.barrier();
-                // FUSED(ple_gate GEMM + gelu_tanh * ple_all[t, l]) for all b_u tokens!
                 let p_off = self.off_ple_all + (l * ple_dim) as u32;
                 let pg_x = if pg.had_log2 > 0 {
                     vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_h, self.off_rot, b_u * pg.cols, pg.had_log2)?;
@@ -1252,7 +1209,6 @@ impl Gemma4VulkanSession {
                 };
                 vk.dispatch_mat_verify(slab, pp, None, &self.act_buf, &self.act_buf, pp_x / 4, self.off_o, b_u, hs_u, 1.0, 0, 0)?;
                 vk.barrier();
-                // FUSED(post_ple_norm + residual add + layer.scalar + next in_norm/final_norm)
                 vk.dispatch(
                     &vk.p_rmsnorm_fuse,
                     &[&self.act_buf, slab, next_w2_slab],
@@ -1384,7 +1340,6 @@ impl Gemma4VulkanSession {
                 }
                 Gemma4OutMode::NoLogits => {}
             }
-            // Piggyback post-final-norm hidden states (only b * hs * 4 bytes, <= 40 KB) onto existing readback.
             vk.barrier_transfer();
             vk.cmd_copy(
                 &self.act_buf,
@@ -1481,16 +1436,12 @@ impl Gemma4VulkanSession {
         self.run_forward_rows(&[row], mode)
     }
 
-    /// Single-token greedy decode using the exact same unified forward pass + GPU softcap & argmax.
     pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
         let mut ids = Vec::with_capacity(1);
         self.run_forward_batch(&[token_id], Gemma4OutMode::Argmax(&mut ids))?;
         Ok(ids[0])
     }
 
-    /// High-throughput batched Vulkan prefill for Gemma 4 supporting mixed token and image spans.
-    /// Runs ONLY the KV-producer layers (`0..first_kv_shared_layer`) across all prefix rows in chunks,
-    /// then runs the final prompt row through all layers + `lm_head`.
     pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
         let hs = self.model.cfg.hidden_size;
         for span in spans {
@@ -1618,7 +1569,6 @@ impl Gemma4VulkanSession {
                 }
                 vk.barrier_transfer();
 
-                // Batched GPU PLE projection across all B tokens (first_shared producer layers only!)
                 if let Some(mp) = &m.ple_model_proj {
                     let prod_ple_u = prod_ple as u32;
                     let tot_ple = b_u * prod_ple_u;
@@ -1652,7 +1602,6 @@ impl Gemma4VulkanSession {
                     vk.barrier();
                 }
 
-                // Pre-compute layer 0's pre-attention RMSNorm; subsequent layers fuse into prior layer's epilogue!
                 if first_shared > 0 {
                     let l0 = &m.layers[0];
                     vk.dispatch(
@@ -1690,8 +1639,6 @@ impl Gemma4VulkanSession {
                     let inter_u = layer.gate.rows;
                     let tot_inter = b_u * inter_u;
 
-                    // b_norm already holds rmsnorm(b_h, layer.in_norm)!
-                    // Batched Q, K, V GEMMs (fused FWHT + Q8 quant -> hardware DP4A when supported)
                     let km = layer.k.as_ref().unwrap();
                     let vm = layer.v.as_ref().unwrap();
                     let qkv_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, layer.q.had_log2, &[&layer.q, km, vm])?;
@@ -1700,8 +1647,6 @@ impl Gemma4VulkanSession {
                     vk.dispatch_mat_gemm(slab, vm, None, &batch_act, &batch_q, &batch_m, &batch_act, qkv_x, b_v, b_u, kv_stride)?;
                     vk.barrier();
 
-                    // 100% parallel 2D-batched Q/K norm + RoPE + Q8_G32 KV write + Attention at ALL context lengths!
-                    // Sliding-window KV ring has cap = sliding_window + PREFILL_BATCH (zero read/write collision!)
                     let (rope_angles, rope_theta) = if layer.is_sliding {
                         (hd / 2, cfg.rope_theta_sliding)
                     } else {
@@ -1753,7 +1698,6 @@ impl Gemma4VulkanSession {
                     )?;
                     vk.barrier();
 
-                    // Batched O proj -> FUSED(post_attn_norm + residual add + pre_ffn_norm)
                     let o_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_attn, b_rot, layer.o.cols, b_u, layer.o.had_log2, &[&layer.o])?;
                     vk.dispatch_mat_gemm(slab, &layer.o, None, &batch_act, &batch_q, &batch_m, &batch_act, o_x, b_o, b_u, hs_u)?;
                     vk.barrier();
@@ -1775,7 +1719,6 @@ impl Gemma4VulkanSession {
                     )?;
                     vk.barrier();
 
-                    // Batched GeGLU MLP -> down -> FUSED(post_ffn_norm + residual add)
                     let mlp_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, layer.gate.had_log2, &[&layer.gate, &layer.up])?;
                     vk.dispatch_mat_gemm(slab, &layer.gate, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, b_gate, b_u, inter_u)?;
                     vk.dispatch_mat_gemm(slab, &layer.up, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, b_up, b_u, inter_u)?;
@@ -1798,7 +1741,6 @@ impl Gemma4VulkanSession {
                         (slab, u32::MAX)
                     };
 
-                    // Batched PLE residual + layer_scalar + next in_norm fusion
                     if let (Some(pg), Some(pp)) = (&layer.ple_gate, &layer.ple_proj) {
                         vk.dispatch(
                             &vk.p_rmsnorm_fuse,
@@ -1822,7 +1764,6 @@ impl Gemma4VulkanSession {
                         let pg_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_h, b_rot, pg.cols, b_u, pg.had_log2, &[pg])?;
                         vk.dispatch_mat_gemm(slab, pg, None, &batch_act, &batch_q, &batch_m, &batch_act, pg_x, b_ple_gate, b_u, ple_u)?;
                         vk.barrier();
-                        // Single 2D strided dispatch across ALL b_u tokens (replaces b_u separate dispatches!)
                         vk.dispatch(
                             &vk.p_act_mul,
                             &[&batch_act, &batch_act, &batch_act],
@@ -1893,7 +1834,6 @@ impl Gemma4VulkanSession {
         vk.free_buffer(batch_m);
         res?;
 
-        // Run the final prompt row through all layers + final_norm + lm_head
         self.forward_row(last_row, true)
     }
 
@@ -1901,22 +1841,16 @@ impl Gemma4VulkanSession {
         self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
     }
 
-    /// Returns whether speculative verification of `batch_len` tokens (`1..=8`) can roll back cleanly
-    /// in O(1) without overwriting live sliding-window KV slots.
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
         let sw = self.model.cfg.sliding_window;
         if batch_len < 1 || batch_len > VMAX || self.pos + batch_len > self.max_ctx {
             return false;
         }
-        // A batch may wrap around the KV ring as long as it only overwrites positions that have
-        // already left the sliding window, so rejected tokens never destroy live entries.
         let cap = (sw + PREFILL_BATCH).min(self.model.max_ctx);
         sw == 0 || self.pos + batch_len <= cap || cap >= sw + batch_len
     }
 
-    /// Batched speculative verification for Gemma 4 (`1 <= tokens.len() <= 8`) in ONE Vulkan submission,
-    /// returning full GPU-softcapped FP32 logits bit-identical to `forward_token` (for sampled `temp > 0`).
     pub fn forward_verify_batch(
         &mut self,
         tokens: &[u32],
@@ -1925,8 +1859,6 @@ impl Gemma4VulkanSession {
         self.run_forward_batch(tokens, Gemma4OutMode::FullLogitsBatch(out_logits))
     }
 
-    /// Batched greedy speculative verification (`1 <= tokens.len() <= 8`): runs the exact same forward
-    /// pass + 2-stage GPU softcap & argmax (first-index-wins), reading back only `B` u32 token IDs!
     pub fn forward_verify_argmax(
         &mut self,
         tokens: &[u32],
@@ -1935,7 +1867,6 @@ impl Gemma4VulkanSession {
         self.run_forward_batch(tokens, Gemma4OutMode::Argmax(out_ids))
     }
 
-    /// O(1) zero-copy rollback for Gemma 4 speculative verification!
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         debug_assert!(keep_tokens >= 1 && keep_tokens <= batch_len);
         let pos0 = self.pos - batch_len;
@@ -1957,7 +1888,6 @@ impl Gemma4VulkanSession {
             self.model.vk.free_host_buffer(old);
             grown
         } else {
-            // Reserve 50% headroom so multi-turn growth does not thrash vkAllocateMemory.
             bytes.saturating_add(bytes / 2).max(bytes)
         };
         let buf = self.model.vk.alloc_host_cached_buffer(alloc_bytes)?;
@@ -1967,7 +1897,6 @@ impl Gemma4VulkanSession {
 }
 
 const MAX_HANDOFF_BATCH_VHF_BYTES: usize = 16 * 1024 * 1024;
-/// Upper bound on the padding before each staged tensor (`minStorageBufferOffsetAlignment` <= 256).
 const STAGING_ALIGN_SLACK: usize = 256;
 
 #[inline]
@@ -1993,7 +1922,6 @@ fn aligned_kv_subrange(
     (base, range, q8_rel, sc_rel)
 }
 
-/// Contiguous slot runs (1 or 2 if ring-wrapped) covering `positions` in a cache of capacity `cap`.
 fn slot_runs(positions: std::ops::Range<usize>, cap: usize, sliding: bool) -> (std::ops::Range<usize>, Option<std::ops::Range<usize>>) {
     kv_slot_runs(positions, cap, sliding)
 }
@@ -2012,7 +1940,6 @@ impl Gemma4VulkanSession {
         out.logits.resize(self.logits.len(), 0.0);
         out.logits.copy_from_slice(&self.logits);
 
-        // Reuse existing KvLayerF16 / KvLayerQ8 allocations when shapes match.
         out.layers.truncate(first_shared);
         for l in 0..first_shared {
             let layer = &self.model.layers[l];
@@ -2147,7 +2074,6 @@ impl Gemma4VulkanSession {
             positions: std::ops::Range<usize>,
         }
 
-        // Push sliding tasks first, full-attention tasks last so `Vec::pop` schedules largest tasks first.
         let mut small_tasks = Vec::with_capacity(first_shared * 2);
         let mut big_tasks = Vec::new();
         const POS_CHUNK: usize = 256;
@@ -2339,7 +2265,6 @@ impl KvStateHandoff for Gemma4VulkanSession {
         let n_kv = cfg.num_key_value_heads;
         let sw = cfg.sliding_window;
 
-        // Validate completely before mutating session state.
         if st.arch != "gemma4" {
             return Err(format!("gemma4 vulkan import: arch mismatch {:?} != \"gemma4\"", st.arch));
         }
@@ -2543,7 +2468,6 @@ impl KvStateHandoff for Gemma4VulkanSession {
                 positions: std::ops::Range<usize>,
             }
 
-            // Split `dst_words` into disjoint per-layer `(k_q8, k_sc, v_q8, v_sc)` slices safely.
             let mut small_tasks = Vec::with_capacity(first_shared * 2);
             let mut big_tasks = Vec::new();
             const POS_CHUNK: usize = 256;
@@ -2796,7 +2720,6 @@ impl KvStateHandoff for Gemma4VulkanSession {
     }
 
     fn prepare_vhf_export(&mut self, end_pos: usize, dst_specs: Option<&[Option<VhfLayerSpec>]>) {
-        // Only the first handoff needs this; later turns reuse or grow the buffer.
         if self.handoff_staging.is_some()
             || self.pending_staging.is_some()
             || !(self.model.vk.has_kv_vhf_pipelines() || self.model.vk.has_kv_q8_pipelines())
@@ -3173,7 +3096,6 @@ impl KvStateHandoff for Gemma4VulkanSession {
         let n_kv = cfg.num_key_value_heads;
         let sw = cfg.sliding_window;
 
-        // Validate completely before mutating session state or GPU buffers.
         if view.arch != "gemma4" {
             return Err(format!("gemma4 vulkan vhf import: arch mismatch {:?} != \"gemma4\"", view.arch));
         }

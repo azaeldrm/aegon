@@ -1,35 +1,3 @@
-//! DSpark parallel block speculative drafter configuration, tensor loader, and target aux-hidden tap.
-//!
-//! Supports the 5-layer DSpark drafter family (`MiniCPM5-2B-DSpark`, `MiniCPM5-15B-A2.5B-DSpark`,
-//! `LFM2.5-8B-A1B-DSpark`) across CPU, Vulkan (`mx-vk`), and Hexagon (`mx-hex`) backends.
-//!
-//! # Target Aux-Hidden Tap Contract (for CPU, Vulkan, and Hexagon)
-//!
-//! DSpark conditions on the target model's residual stream after `target_layer_ids` (block output
-//! after the FFN residual add, before the next layer and before any final `output_norm`). For 5
-//! layers at `hidden_size = 2048`, one token is `5 * 2048 * 4 = 40 KiB` in `f32`, so long prompts
-//! must **never** materialize `[prompt_len, aux_dim]` in RAM.
-//!
-//! Target sessions expose:
-//! - `supports_aux_hidden(&self) -> bool`
-//! - `set_aux_hidden_layers(&mut self, layers: &[usize])`: empty slice disables capture with zero
-//!   allocations and zero runtime overhead.
-//! - `prefill_tokens_with_aux` / `prefill_spans_with_aux(..., aux_sink: Option<&mut dyn AuxHiddenSink>)`:
-//!   processes prefill in micro-chunks (e.g. `<= 64` tokens, `<= 2.5 MiB`) and invokes
-//!   `sink.on_aux_chunk(start_pos, count, chunk)` once per chunk.
-//!   - If `sink.prefers_device_buffer()` is `false` (CPU drafter or cross-device target -> CPU
-//!     drafter), the target supplies `AuxHiddenChunk::HostF32(&[f32])` with layout
-//!     `[count, num_tap_layers, hidden_size]` row-major.
-//!   - If `sink.prefers_device_buffer()` is `true` (GPU target + GPU drafter on `mx-vk`, or NPU
-//!     target + NPU drafter on `mx-hex`), the target may supply `AuxHiddenChunk::DeviceBuffer`
-//!     pointing directly at its on-device chunk buffer (Vulkan `vk::Buffer::as_raw()` or Hexagon
-//!     DSP VA) so `fc -> hidden_norm -> K/V` runs on device without host readback.
-//! - `verify_aux_hidden(&self, row: usize) -> &[f32]`: returns `[num_tap_layers * hidden_size]` for
-//!   `row in 0..B` after `forward_token` (`B = 1`) or `forward_verify_batch` (`B = 1..=8`). Callers
-//!   only ingest committed rows `0..keep_tokens` after `commit_verify`.
-//! - `verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView>`: optional zero-readback view
-//!   of the same `B` verify rows on GPU/NPU.
-
 use std::path::Path;
 
 use crate::config::Qwen35Config;
@@ -43,60 +11,36 @@ use crate::quant::{
     q4_g32_scales_offset, q4_g32_total_bytes, quantize_row_q4_g32, quantize_row_q4_g32_mse,
 };
 
-/// Element dtype for an on-device aux-hidden buffer (`AuxHiddenChunk::DeviceBuffer`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuxHiddenDtype {
     F32,
     F16,
 }
 
-/// On-device view of `rows` (`1..=8`) verify/decode aux-hidden rows for GPU/NPU drafters.
-///
-/// Layout: `[rows, num_tap_layers, hidden_size]` row-major with `row_stride_bytes` between rows.
-/// Valid immediately after `forward_token` / `forward_verify_batch` / `commit_verify` until the
-/// next target forward call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuxHiddenDeviceView {
-    /// Opaque backend buffer handle (`vk::Buffer::as_raw()` on Vulkan, DSP VA on Hexagon).
     pub handle: u64,
-    /// Byte offset of row 0 inside `handle`.
     pub byte_offset: u64,
-    /// Byte stride between consecutive token rows (`>= num_tap_layers * hidden_size * elem_bytes`).
     pub row_stride_bytes: usize,
-    /// Number of valid rows (`B`) written by the last forward/verify step.
     pub rows: usize,
-    /// Element dtype stored in the device buffer.
     pub dtype: AuxHiddenDtype,
 }
 
-/// One chunk of tapped target aux-hidden states covering `start_pos .. start_pos + count`.
-///
-/// Layout: `[count, num_tap_layers, hidden_size]` row-major (each token's concatenated layer
-/// outputs in the exact order passed to `set_aux_hidden_layers`).
 #[derive(Debug, Clone, Copy)]
 pub enum AuxHiddenChunk<'a> {
-    /// Host `f32` slice of length `count * num_tap_layers * hidden_size`.
     HostF32(&'a [f32]),
-    /// On-device buffer valid for the duration of `AuxHiddenSink::on_aux_chunk`.
     DeviceBuffer {
-        /// Opaque backend buffer handle (`vk::Buffer::as_raw()` on Vulkan, DSP VA on Hexagon).
         handle: u64,
-        /// Byte offset of position `start_pos` inside `handle`.
         byte_offset: u64,
-        /// Element dtype stored in the device buffer.
         dtype: AuxHiddenDtype,
     },
 }
 
-/// Streaming consumer of target aux-hidden chunks during prefill.
 pub trait AuxHiddenSink {
-    /// Return `true` if this sink can consume `AuxHiddenChunk::DeviceBuffer` on the same device
-    /// as the target (e.g. Vulkan target + Vulkan DSpark drafter) without host readback.
     fn prefers_device_buffer(&self) -> bool {
         false
     }
 
-    /// Consume `count` consecutive token positions starting at `start_pos`.
     fn on_aux_chunk(
         &mut self,
         start_pos: usize,
@@ -104,11 +48,9 @@ pub trait AuxHiddenSink {
         chunk: AuxHiddenChunk<'_>,
     ) -> Result<(), String>;
 
-    /// Roll back any previously ingested positions past `pos` (used on prefill fallback/error).
     fn rollback(&mut self, _pos: usize) {}
 }
 
-/// Parsed and validated configuration for a DSpark speculative draft model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DSparkConfig {
     pub architecture: String,
@@ -131,7 +73,6 @@ pub struct DSparkConfig {
 }
 
 impl DSparkConfig {
-    /// Return `true` if `config.json` bytes describe a DSpark draft model.
     pub fn is_dspark_json(bytes: &[u8]) -> bool {
         let Ok(root) = parse_json(bytes) else {
             return false;
@@ -151,7 +92,6 @@ impl DSparkConfig {
         root.get("markov_rank").is_some() && root.get("block_size").is_some()
     }
 
-    /// Return `true` if `dir` contains a DSpark `config.json`.
     pub fn is_dspark_dir(dir: &Path) -> bool {
         let cfg_path = dir.join("config.json");
         let Ok(bytes) = std::fs::read(&cfg_path) else {
@@ -160,7 +100,6 @@ impl DSparkConfig {
         Self::is_dspark_json(&bytes)
     }
 
-    /// Parse and strictly validate a DSpark `config.json`.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
         let root = parse_json(bytes)?;
         if !Self::is_dspark_json(bytes) {
@@ -335,7 +274,6 @@ impl DSparkConfig {
             }
         }
 
-        // Structural invariants
         if vocab_size == 0 || hidden_size == 0 || intermediate_size == 0 || num_hidden_layers == 0 {
             return Err("DSpark config has zero dimension or layer count".into());
         }
@@ -415,13 +353,11 @@ impl DSparkConfig {
         Self::from_json_bytes(&bytes)
     }
 
-    /// Concatenated target aux-hidden dimension per token (`target_layer_ids.len() * hidden_size`).
     #[inline]
     pub fn aux_dim(&self) -> usize {
         self.target_layer_ids.len() * self.hidden_size
     }
 
-    /// Validate that this DSpark draft model belongs to `target` (rejects cross-model pairings).
     pub fn validate_against_target(&self, target: &Qwen35Config) -> Result<(), String> {
         if self.vocab_size != target.vocab_size {
             return Err(format!(
@@ -463,8 +399,6 @@ impl DSparkConfig {
                 self.rms_norm_eps, target.rms_norm_eps
             ));
         }
-        // A target with partial RoPE (LFM3) stores the folded base `theta^(rotary_dim / head_dim)`.
-        // The drafter rotates the whole head, so compare against the unfolded base.
         let target_theta = if target.rotary_dim > 0 && target.rotary_dim < target.head_dim {
             let unfold = target.head_dim as f64 / target.rotary_dim as f64;
             (target.rope_theta as f64).powf(unfold) as f32
@@ -478,8 +412,6 @@ impl DSparkConfig {
             ));
         }
         if self.architecture.contains("Lfm2") {
-            // LFM3 drafters reuse this architecture name; head_dim and rope_theta above tell LFM2.5
-            // and LFM3 pairings apart.
             if target.conv_mix.is_none() {
                 return Err(
                     "DSpark LFM draft model requires an LFM target (target has no conv_mix)".into(),
@@ -510,8 +442,6 @@ impl DSparkConfig {
         Ok(())
     }
 
-    /// Permutation mapping non-neox interleaved RoPE pairs `(2i, 2i+1)` into standard half-split
-    /// pairs `(i, i + head_dim/2)`: `perm[i] = 2*i` for `i < half`, `perm[half + i] = 2*i + 1`.
     pub fn non_neox_perm(head_dim: usize) -> Vec<usize> {
         let half = head_dim / 2;
         let mut perm = Vec::with_capacity(head_dim);
@@ -525,7 +455,6 @@ impl DSparkConfig {
     }
 }
 
-/// Logical tensor identifier for a DSpark draft model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DSparkTensor {
     Fc,
@@ -632,11 +561,6 @@ impl DSparkTensor {
     }
 }
 
-/// Shared DSpark safetensors loader for CPU, Vulkan, and Hexagon backends.
-///
-/// Validates all tensors up front and transparently applies the non-neox RoPE head permutation
-/// (`[0, 2, 4, ..., 1, 3, 5, ...]`) to `q_proj`, `k_proj`, `q_norm`, and `k_norm` when
-/// `!cfg.rope_is_neox_style`.
 pub struct DSparkLoader {
     cfg: DSparkConfig,
     st: SafetensorsFile,
@@ -644,7 +568,6 @@ pub struct DSparkLoader {
 }
 
 impl DSparkLoader {
-    /// Open a DSpark HuggingFace directory (`config.json` + `model.safetensors`).
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
         let cfg = DSparkConfig::from_file(dir.join("config.json"))?;
@@ -659,7 +582,6 @@ impl DSparkLoader {
         Self::from_parts(cfg, st)
     }
 
-    /// Construct from an already-parsed config and safetensors reader (useful for tests).
     pub fn from_parts(cfg: DSparkConfig, st: SafetensorsFile) -> Result<Self, String> {
         let all = DSparkTensor::all_for_config(&cfg);
         for &t in &all {
@@ -704,7 +626,6 @@ impl DSparkLoader {
         self.st.total_tensor_bytes()
     }
 
-    /// Resource summary for a single DSpark draft block pass (`g = block_size`).
     pub fn cost(&self) -> MtpDrafterCost {
         let c = &self.cfg;
         let hs = c.hidden_size as u64;
@@ -742,8 +663,6 @@ impl DSparkLoader {
         }
     }
 
-    /// Read a 1D vector (or `[1, N]` tensor such as `ConfWeight`) as `Vec<f32>`.
-    /// Automatically reorders `q_norm` and `k_norm` when `!cfg.rope_is_neox_style`.
     pub fn read_vector_f32(&self, tensor: DSparkTensor) -> Result<Vec<f32>, String> {
         let name = tensor.name();
         let shape = tensor.expected_shape(&self.cfg);
@@ -759,7 +678,6 @@ impl DSparkLoader {
         }
     }
 
-    /// Read a single logical row `row` of a 2D tensor into `dst[0..cols]` (with non-neox reorder).
     pub fn read_matrix_row_f32(
         &self,
         tensor: DSparkTensor,
@@ -785,7 +703,6 @@ impl DSparkLoader {
             .map_err(|e| format!("DSpark tensor '{name}' row {row}: {e}"))
     }
 
-    /// Read a full 2D matrix as row-major `Vec<f32>` (with non-neox per-head row reorder).
     pub fn read_matrix_f32(&self, tensor: DSparkTensor) -> Result<Vec<f32>, String> {
         let name = tensor.name();
         let shape = tensor.expected_shape(&self.cfg);
@@ -813,8 +730,6 @@ impl DSparkLoader {
         Ok(out)
     }
 
-    /// Stream a 2D matrix row-by-row as `f32` in logical (reordered) order without materializing
-    /// the full matrix. Ideal for Vulkan/Hexagon staging upload or custom quantization.
     pub fn stream_matrix_rows_f32<F>(&self, tensor: DSparkTensor, mut f: F) -> Result<(), String>
     where
         F: FnMut(usize, &[f32]) -> Result<(), String>,
@@ -841,7 +756,6 @@ impl DSparkLoader {
         Ok(())
     }
 
-    /// Stream-quantize a 2D tensor into `Q8_G32` SoA bytes (with non-neox reorder and multithreading).
     pub fn quantize_matrix_q8_g32(
         &self,
         tensor: DSparkTensor,
@@ -885,7 +799,6 @@ impl DSparkLoader {
         Ok((out, rows, cols))
     }
 
-    /// Stream-quantize a 2D tensor into `Q4_G32` SoA bytes (with non-neox reorder and multithreading).
     pub fn quantize_matrix_q4_g32(
         &self,
         tensor: DSparkTensor,
@@ -1111,11 +1024,9 @@ mod tests {
         let lfm_target = make_lfm25_target();
         lfm.validate_against_target(&lfm_target).unwrap();
 
-        // Cross-target mismatches must fail clearly
         assert!(mc.validate_against_target(&lfm_target).is_err());
         assert!(lfm.validate_against_target(&mc_target).is_err());
 
-        // LFM3: 128-wide heads, half of each rotated, folded base 1e6^(64/128) = 1000
         let mut lfm3_target = lfm_target.clone();
         lfm3_target.intermediate_size = 6144;
         lfm3_target.num_attention_heads = 16;
@@ -1131,15 +1042,12 @@ mod tests {
         lfm3.head_dim = 128;
         lfm3.rope_theta = 1_000_000.0;
         lfm3.validate_against_target(&lfm3_target).unwrap();
-        // The drafter's base must match the unfolded one, not the folded one
         let mut folded = lfm3.clone();
         folded.rope_theta = 1000.0;
         assert!(folded.validate_against_target(&lfm3_target).is_err());
-        // LFM2.5 and LFM3 drafters are not interchangeable
         assert!(lfm.validate_against_target(&lfm3_target).is_err());
         assert!(lfm3.validate_against_target(&lfm_target).is_err());
 
-        // Non-DSpark config must not detect as DSpark
         assert!(!DSparkConfig::is_dspark_json(
             br#"{"model_type":"qwen3_5","hidden_size":2048}"#
         ));
@@ -1167,12 +1075,11 @@ mod tests {
             eos_token_ids: vec![],
         };
 
-        let q_dim = cfg.num_attention_heads * cfg.head_dim; // 16
-        let kv_dim = cfg.num_key_value_heads * cfg.head_dim; // 8
-        let hs = cfg.hidden_size; // 32
-        let inter = cfg.intermediate_size; // 64
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let hs = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
 
-        // Fill q_proj rows with row index, k_proj rows with 100 + row index, v_proj with 200 + row index
         let mut q_proj = vec![0.0f32; q_dim * hs];
         for r in 0..q_dim {
             for c in 0..hs {
@@ -1226,7 +1133,6 @@ mod tests {
         let st = SafetensorsFile::from_bytes(raw).unwrap();
         let loader = DSparkLoader::from_parts(cfg, st).unwrap();
 
-        // q_norm / k_norm permuted as [0, 2, 4, 6, 1, 3, 5, 7]
         assert_eq!(
             loader.read_vector_f32(DSparkTensor::LayerQNorm(0)).unwrap(),
             vec![0.0, 2.0, 4.0, 6.0, 1.0, 3.0, 5.0, 7.0]
@@ -1236,7 +1142,6 @@ mod tests {
             vec![10.0, 12.0, 14.0, 16.0, 11.0, 13.0, 15.0, 17.0]
         );
 
-        // q_proj permuted per head (head 0: 0,2,4,6,1,3,5,7; head 1: 8,10,12,14,9,11,13,15)
         let qm = loader.read_matrix_f32(DSparkTensor::LayerQProj(0)).unwrap();
         let got_q_rows: Vec<f32> = (0..q_dim).map(|r| qm[r * hs]).collect();
         assert_eq!(
@@ -1244,7 +1149,6 @@ mod tests {
             vec![0.0, 2.0, 4.0, 6.0, 1.0, 3.0, 5.0, 7.0, 8.0, 10.0, 12.0, 14.0, 9.0, 11.0, 13.0, 15.0]
         );
 
-        // stream_matrix_rows_f32 matches read_matrix_f32
         let mut streamed_rows = Vec::new();
         loader
             .stream_matrix_rows_f32(DSparkTensor::LayerQProj(0), |_r, row| {
@@ -1254,12 +1158,10 @@ mod tests {
             .unwrap();
         assert_eq!(streamed_rows, got_q_rows);
 
-        // v_proj is NEVER reordered
         let vm = loader.read_matrix_f32(DSparkTensor::LayerVProj(0)).unwrap();
         let got_v_rows: Vec<f32> = (0..kv_dim).map(|r| vm[r * hs]).collect();
         assert_eq!(got_v_rows, vec![200.0, 201.0, 202.0, 203.0, 204.0, 205.0, 206.0, 207.0]);
 
-        // Quantize helpers succeed with non-neox reorder
         let (q8, r8, c8) = loader.quantize_matrix_q8_g32(DSparkTensor::LayerQProj(0), 2).unwrap();
         assert_eq!((r8, c8), (q_dim, hs));
         assert!(!q8.is_empty());

@@ -189,11 +189,9 @@ fn c_abi_pack_file_roundtrip_progress_and_matches_library() {
     }
     assert_eq!(state.stages.len(), state.fractions.len());
 
-    // Matches Rust library byte-for-byte
     pack_file(&gguf, &out_rs, &PackOptions::new(PackProfile::Q3M), &mut |_| true).unwrap();
     assert_eq!(std::fs::read(&out_c).unwrap(), std::fs::read(&out_rs).unwrap());
 
-    // Also works with NULL progress callback
     let out_null_cb = tmp_file("gemma4_null_cb.aegon");
     let c_out_null = CString::new(out_null_cb.to_string_lossy().as_ref()).unwrap();
     let status_null = unsafe {
@@ -247,7 +245,6 @@ fn c_abi_pack_file_cancel_and_error_codes() {
         .into_owned();
     assert!(!err_msg.is_empty());
 
-    // Null pointer -> ErrInvalidArg
     let st_null = unsafe {
         aegon_pack_file(
             std::ptr::null(),
@@ -259,7 +256,6 @@ fn c_abi_pack_file_cancel_and_error_codes() {
     };
     assert_eq!(st_null, AegonStatus::ErrInvalidArg);
 
-    // Missing file -> ErrIo
     let c_missing = CString::new("/tmp/aegon_definitely_missing_input_file.gguf").unwrap();
     let st_io = unsafe {
         aegon_pack_file(
@@ -272,7 +268,6 @@ fn c_abi_pack_file_cancel_and_error_codes() {
     };
     assert_eq!(st_io, AegonStatus::ErrIo);
 
-    // Invalid magic -> ErrFormat
     let bad_file = tmp_file("bad_magic.gguf");
     std::fs::write(&bad_file, b"NOT_A_GGUF_FILE_AT_ALL_12345").unwrap();
     let c_bad = CString::new(bad_file.to_string_lossy().as_ref()).unwrap();
@@ -305,16 +300,11 @@ fn parse_spec_max_k_defaults_and_clamps() {
 
 #[test]
 fn speculative_room_step_down_respects_verify_cap_and_context_edge() {
-    // Verify cap = 3 (K <= 2): must step down from max_k=3 and max_k=7 to 2, never 0.
     assert_eq!(speculative_room_step_down(128, 10, 3, |b| b <= 3), 2);
     assert_eq!(speculative_room_step_down(128, 10, 7, |b| b <= 3), 2);
-    // Verify cap = 8 (DSpark K=7): honors max_k=7 instead of clipping to 3.
     assert_eq!(speculative_room_step_down(128, 10, 7, |b| b <= 8), 7);
-    // Verify cap = 2 (K=1): steps down to 1.
     assert_eq!(speculative_room_step_down(128, 10, 7, |b| b <= 2), 1);
-    // Verify cap = 1 (no speculation): returns 0.
     assert_eq!(speculative_room_step_down(128, 10, 3, |b| b <= 1), 0);
-    // Near max_ctx: clamps to max_ctx - (pos + 1).
     assert_eq!(speculative_room_step_down(128, 125, 7, |b| b <= 8), 2);
     assert_eq!(speculative_room_step_down(128, 127, 7, |b| b <= 8), 0);
 }
@@ -438,7 +428,6 @@ fn dspark_abi_spec_parity_followup_rollback_and_reset() {
     }
     wr.finish().unwrap();
 
-    // Build matching synthetic DSpark directory
     let draft_dir = tmp_file("dspark_draft_dir");
     let bad_dir = tmp_file("dspark_bad_dir");
     std::fs::create_dir_all(&draft_dir).unwrap();
@@ -525,14 +514,12 @@ fn dspark_abi_spec_parity_followup_rollback_and_reset() {
     unsafe { (*base_s).speculative_enabled = false };
     unsafe { (*spec_s).speculative_enabled = true };
 
-    // 1. Mismatched DSpark target must fail clearly
     let c_bad = CString::new(bad_dir.to_string_lossy().as_ref()).unwrap();
     assert_eq!(
         unsafe { aegon_session_set_draft_model(spec_s, c_bad.as_ptr()) },
         AegonStatus::ErrFormat
     );
 
-    // 2. Valid DSpark dir attaches with max_k=7 and FixedPass cost model
     let c_draft = CString::new(draft_dir.to_string_lossy().as_ref()).unwrap();
     assert_eq!(
         unsafe { aegon_session_set_draft_model(spec_s, c_draft.as_ptr()) },
@@ -541,7 +528,6 @@ fn dspark_abi_spec_parity_followup_rollback_and_reset() {
     unsafe {
         assert_eq!((*spec_s).spec_max_k, 7);
         assert_eq!((*spec_s).spec_policy.cost_model(), DraftCostModel::FixedPass);
-        // Force K=7, 5, 3 and inject corruptions at pos 0 (full reject), pos 2 (partial reject), and None
         (*spec_s).test_hooks = Some(SpecTestHooks {
             disable_ngram: true,
             forced_k_pattern: vec![7, 5, 3],
@@ -576,7 +562,6 @@ fn dspark_abi_spec_parity_followup_rollback_and_reset() {
     assert_eq!(unsafe { aegon_session_get_spec_stats(spec_s, &mut stats) }, AegonStatus::Ok);
     assert!(stats.mtp_rounds >= 3, "expected DSpark verify rounds, got {stats:?}");
 
-    // 3. Reset and rerun Turn 1 -> must match Turn 1 bit-for-bit
     unsafe {
         aegon_session_reset(base_s);
         aegon_session_reset(spec_s);
@@ -586,7 +571,6 @@ fn dspark_abi_spec_parity_followup_rollback_and_reset() {
     assert_eq!(b1, b1_after);
     assert_eq!(b1, s1_after, "Post-reset Turn 1 SPEC on != SPEC off");
 
-    // 4. Detach draft model restores PerToken and clears aux layers
     unsafe {
         aegon_session_reset(spec_s);
         assert_eq!(aegon_session_set_draft_model(spec_s, std::ptr::null()), AegonStatus::Ok);
@@ -682,7 +666,6 @@ fn build_tiny_qwen35_vision_aegon(path: &Path) {
         min_tokens: 1,
         max_tokens: 16,
     };
-    // Inject "vision" key into the config JSON object.
     let base_json = String::from_utf8(target_cfg.to_json_bytes()).unwrap();
     let trimmed = base_json.trim_end();
     let cfg_with_vision = format!(
@@ -749,7 +732,6 @@ fn build_tiny_qwen35_vision_aegon(path: &Path) {
         wr.add_tensor(&format!("blk.{l}.ffn_up.weight"), DType::F32, &[inter as u64, hs as u64], &zeros(inter * hs)).unwrap();
         wr.add_tensor(&format!("blk.{l}.ffn_down.weight"), DType::F32, &[hs as u64, inter as u64], &zeros(hs * inter)).unwrap();
     }
-    // Vision tensors (1 ViT layer, patch=2, merge=2, h=4, out_dim=hs).
     let (vh, vff, vp, merge_dim) = (4usize, 4usize, 2usize, 16usize);
     wr.add_tensor("v.patch_embd.weight", DType::F32, &[vp as u64, vp as u64, 3, vh as u64], &zeros(vp * vp * 3 * vh)).unwrap();
     wr.add_tensor("v.patch_embd.weight.1", DType::F32, &[vp as u64, vp as u64, 3, vh as u64], &zeros(vp * vp * 3 * vh)).unwrap();
@@ -787,7 +769,6 @@ fn staged_hybrid_reports_no_vision_and_rejects_multimodal_before_encoding() {
     let model_inner = ModelInner::Qwen35StagedHybrid(Arc::new(staged_model));
     assert!(!model_inner.supports_vision());
 
-    // Mirror aegon_model_load gating: vision must be None for staged hybrid.
     let vision_for_model = if model_inner.supports_vision() {
         Some(Arc::new(VisionRuntime::new(vw.clone(), model_inner.vision_device(), 1, None)))
     } else {
@@ -804,7 +785,6 @@ fn staged_hybrid_reports_no_vision_and_rejects_multimodal_before_encoding() {
     };
     assert_eq!(unsafe { aegon_model_has_vision(&aegon_model) }, 0);
 
-    // Even if a non-span session had a VisionRuntime attached, prefill must fail before encoding.
     let mut s_ptr: *mut AegonSession = std::ptr::null_mut();
     let s_opts = AegonSessionOpts { max_context_len: 64, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1, speculative_mode: 0 };
     assert_eq!(
@@ -858,7 +838,6 @@ fn multimodal_prefill_error_does_not_count_vision_encode_stats_but_keeps_load_ms
     assert_eq!(unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) }, AegonStatus::Ok);
     assert_eq!(unsafe { aegon_model_has_vision(model) }, 1);
 
-    // Tiny max_context_len = 4 so the 8x8 image (4..=9 tokens + boundary tokens) fails run_prefill with ErrContextFull.
     let small_opts = AegonSessionOpts { max_context_len: 4, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1, speculative_mode: 0 };
     let mut small_sess: *mut AegonSession = std::ptr::null_mut();
     assert_eq!(unsafe { aegon_session_create(model, &small_opts, &mut small_sess) }, AegonStatus::Ok);
@@ -893,7 +872,6 @@ fn multimodal_prefill_error_does_not_count_vision_encode_stats_but_keeps_load_ms
         "encoder must remain cached after failed prefill"
     );
 
-    // Larger session succeeds and reuses the already-loaded encoder (load_ms == 0).
     let ok_opts = AegonSessionOpts { max_context_len: 64, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1, speculative_mode: 0 };
     let mut ok_sess: *mut AegonSession = std::ptr::null_mut();
     assert_eq!(unsafe { aegon_session_create(model, &ok_opts, &mut ok_sess) }, AegonStatus::Ok);
@@ -1073,7 +1051,6 @@ impl SyntheticQwen35DraftFixture {
             std::fs::write(path, &bytes).unwrap();
         };
 
-        // 1. DSpark draft dir
         let dspark_dir = tmp_file(&format!("{tag}_dspark"));
         std::fs::create_dir_all(&dspark_dir).unwrap();
         let rank = 32usize;
@@ -1106,7 +1083,6 @@ impl SyntheticQwen35DraftFixture {
         }
         write_safetensors(&dspark_dir.join("model.safetensors"), &ds_tensors);
 
-        // 2. Qwen3.5 MTP draft dir
         let qwen_mtp_dir = tmp_file(&format!("{tag}_qwen_mtp"));
         std::fs::create_dir_all(&qwen_mtp_dir).unwrap();
         let q_cfg_json = format!(
@@ -1132,7 +1108,6 @@ impl SyntheticQwen35DraftFixture {
         ];
         write_safetensors(&qwen_mtp_dir.join("mtp.safetensors"), &q_tensors);
 
-        // 3. Invalid non-DSpark dir (bad config.json) & valid config missing mtp.safetensors
         let invalid_non_dspark_dir = tmp_file(&format!("{tag}_bad_mtp"));
         std::fs::create_dir_all(&invalid_non_dspark_dir).unwrap();
         std::fs::write(invalid_non_dspark_dir.join("config.json"), b"{not valid json").unwrap();
@@ -1173,9 +1148,6 @@ fn dspark_paused_for_session_allows_turn2_prefill_and_decode() {
     let c_dspark = CString::new(fx.dspark_dir.to_string_lossy().as_ref()).unwrap();
     assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_dspark.as_ptr()) }, AegonStatus::Ok);
 
-    // Disable N-gram so adaptive policy runs on DSpark; feed unprofitable FixedPass observations
-    // so the very next decode_step_inner organically triggers `dspark_paused_for_session = true`
-    // (and calls `set_aux_hidden_layers(&[])` + `drafter.reset()`).
     unsafe {
         (*spec_s).test_hooks = Some(SpecTestHooks {
             forced_k_pattern: Vec::new(),
@@ -1217,12 +1189,10 @@ fn dspark_paused_for_session_allows_turn2_prefill_and_decode() {
         );
     }
 
-    // Turn 2 prefill + decode must succeed (flushing buffered aux rows cleanly) and match bit-for-bit.
     let b2 = run_turn(base_s, &p2, 8);
     let s2 = run_turn(spec_s, &p2, 8);
     assert_eq!(b2, s2, "Turn 2 mismatch after DSpark pause");
 
-    // Resetting clears the pause and re-enables DSpark drafting cleanly.
     unsafe {
         aegon_session_reset(base_s);
         aegon_session_reset(spec_s);
@@ -1273,8 +1243,6 @@ fn draft_model_detach_error_isolation_and_dspark_to_qwen35_switch() {
     let c_missing = CString::new(fx.missing_weights_mtp_dir.to_string_lossy().as_ref()).unwrap();
     let c_empty = CString::new("").unwrap();
 
-    // 1. Attach DSpark, mark paused, detach via NULL and via "", then reset:
-    //    dspark_tap_layers and dspark_paused_for_session must be cleared so reset does NOT re-enable taps.
     for detach_ptr in [std::ptr::null(), c_empty.as_ptr()] {
         assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_dspark.as_ptr()) }, AegonStatus::Ok);
         unsafe {
@@ -1287,7 +1255,6 @@ fn draft_model_detach_error_isolation_and_dspark_to_qwen35_switch() {
             assert!((*spec_s).dspark_tap_layers.is_empty());
             assert!(!(*spec_s).dspark_paused_for_session);
         }
-        // Prefill + decode after detach+reset must NOT capture aux hiddens.
         let p = [1i32, 2, 3, 4];
         assert_eq!(unsafe { aegon_prefill(spec_s, p.as_ptr(), p.len()) }, AegonStatus::Ok);
         let mut tok = -1i32;
@@ -1296,7 +1263,6 @@ fn draft_model_detach_error_isolation_and_dspark_to_qwen35_switch() {
         unsafe { aegon_session_reset(spec_s) };
     }
 
-    // 2. Active DSpark must remain completely intact if attaching an invalid non-DSpark dir fails.
     assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_dspark.as_ptr()) }, AegonStatus::Ok);
     assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_bad.as_ptr()) }, AegonStatus::ErrFormat);
     assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_missing.as_ptr()) }, AegonStatus::ErrIo);
@@ -1329,8 +1295,6 @@ fn draft_model_detach_error_isolation_and_dspark_to_qwen35_switch() {
     assert_eq!(unsafe { aegon_session_get_spec_stats(spec_s, &mut st) }, AegonStatus::Ok);
     assert!(st.mtp_rounds > 0);
 
-    // 3. Switch directly from DSpark -> Qwen3.5 MTP (without prior detach):
-    //    must clear DSpark taps/pause and reconfigure spec_max_k/drafter/policy to PerToken.
     unsafe {
         aegon_session_reset(base_s);
         aegon_session_reset(spec_s);
@@ -1368,7 +1332,6 @@ fn draft_model_detach_error_isolation_and_dspark_to_qwen35_switch() {
 
 #[test]
 fn ffi_rejects_invalid_enum_values_negative_tokens_and_oversized_slices() {
-    // 1. Invalid backend enum values passed through RawAegonEngineOpts -> ErrInvalidArg (no UB).
     for bad_backend in [-1 as c_int, 5, 999, c_int::MIN, c_int::MAX] {
         let raw = RawAegonEngineOpts {
             backend: bad_backend,
@@ -1391,7 +1354,6 @@ fn ffi_rejects_invalid_enum_values_negative_tokens_and_oversized_slices() {
         assert!(err.contains("invalid backend"), "unexpected err: {err}");
     }
 
-    // 2. Invalid pack profile enum values -> ErrInvalidArg (no UB).
     let c_in = CString::new("/tmp/does_not_matter_in.gguf").unwrap();
     let c_out = CString::new("/tmp/does_not_matter_out.aegon").unwrap();
     for bad_profile in [-1 as c_int, 3, 42, c_int::MIN, c_int::MAX] {
@@ -1418,7 +1380,6 @@ fn ffi_rejects_invalid_enum_values_negative_tokens_and_oversized_slices() {
         assert_eq!(st2, AegonStatus::ErrInvalidArg, "profile={bad_profile}");
     }
 
-    // 3. Negative token IDs and oversized slice lengths in aegon_prefill / aegon_tokenize / multimodal.
     let path = tmp_file("ffi_hardening_model.aegon");
     build_tiny_qwen35_vision_aegon(&path);
     let mut engine: *mut AegonEngine = std::ptr::null_mut();
@@ -1431,7 +1392,6 @@ fn ffi_rejects_invalid_enum_values_negative_tokens_and_oversized_slices() {
     let mut sess: *mut AegonSession = std::ptr::null_mut();
     assert_eq!(unsafe { aegon_session_create(model, &s_opts, &mut sess) }, AegonStatus::Ok);
 
-    // Negative token ID rejected without advancing session position.
     let bad_toks = [1i32, -1, 2];
     assert_eq!(
         unsafe { aegon_prefill(sess, bad_toks.as_ptr(), bad_toks.len()) },
@@ -1445,7 +1405,6 @@ fn ffi_rejects_invalid_enum_values_negative_tokens_and_oversized_slices() {
     );
     assert_eq!(unsafe { session_pos(sess) }, 0);
 
-    // Oversized slice length rejected before from_raw_parts.
     let huge_i32_len = (isize::MAX as usize) / std::mem::size_of::<i32>() + 1;
     let dummy_tok = 1i32;
     assert_eq!(
@@ -1484,7 +1443,6 @@ fn ffi_rejects_invalid_enum_values_negative_tokens_and_oversized_slices() {
         AegonStatus::ErrInvalidArg
     );
 
-    // Oversized prompt_len / image_count / invalid image dimensions in multimodal prefill.
     let dummy_px = [0u8; 3];
     let huge_img = AegonImage {
         rgb: dummy_px.as_ptr(),
@@ -1532,7 +1490,6 @@ fn ffi_rejects_invalid_enum_values_negative_tokens_and_oversized_slices() {
         AegonStatus::ErrInvalidArg
     );
 
-    // 4. Panic guard catches panics cleanly instead of aborting across extern "C".
     let st_panic = ffi_status_guard("test_panic", AegonStatus::ErrBackend, || {
         panic!("synthetic ffi panic")
     });
@@ -1591,7 +1548,6 @@ fn session_speculative_mode_inherits_engine_and_allows_explicit_override() {
             unsafe { aegon_session_destroy(sess) };
         }
 
-        // Invalid session speculative_mode is rejected.
         let bad_s_opts = AegonSessionOpts {
             max_context_len: 64,
             temperature: 0.0,
@@ -1617,13 +1573,11 @@ fn session_speculative_mode_inherits_engine_and_allows_explicit_override() {
 
 #[test]
 fn choose_hexagon_max_ctx_enforces_explicit_and_default_rules() {
-    // Explicit requests within limit are used as is for both dense and MoE.
     assert_eq!(choose_hexagon_max_ctx(1024, 8192, 9472, false), Ok(1024));
     assert_eq!(choose_hexagon_max_ctx(16384, 8192, 65536, false), Ok(16384));
     assert_eq!(choose_hexagon_max_ctx(16384, 8192, 45568, true), Ok(16384));
     assert_eq!(choose_hexagon_max_ctx(9472, 8192, 9472, false), Ok(9472));
 
-    // Explicit requests above limit fail clearly without clamping silently.
     let err = choose_hexagon_max_ctx(16384, 8192, 9472, false).unwrap_err();
     assert!(err.contains("16384"), "missing requested in err: {err}");
     assert!(err.contains("9472"), "missing limit in err: {err}");
@@ -1632,7 +1586,6 @@ fn choose_hexagon_max_ctx_enforces_explicit_and_default_rules() {
     assert!(err_zero.contains("4096"), "missing requested in err: {err_zero}");
     assert!(err_zero.contains('0'), "missing limit in err: {err_zero}");
 
-    // No explicit request: dense defaults to min(8192, limit), MoE defaults to min(4096, limit).
     assert_eq!(choose_hexagon_max_ctx(0, 8192, 65536, false), Ok(8192));
     assert_eq!(choose_hexagon_max_ctx(0, 8192, 4096, false), Ok(4096));
     assert_eq!(choose_hexagon_max_ctx(0, 8192, 45568, true), Ok(4096));
@@ -1640,7 +1593,6 @@ fn choose_hexagon_max_ctx_enforces_explicit_and_default_rules() {
     assert!(choose_hexagon_max_ctx(0, 8192, 0, false).is_err());
     assert!(choose_hexagon_max_ctx(0, 8192, 0, true).is_err());
 
-    // Engine env/opt resolution distinguishes explicit requests from default 8192.
     assert_eq!(resolve_engine_max_ctx_with_env(4096, None), (4096, 4096));
     assert_eq!(resolve_engine_max_ctx_with_env(4096, Some("16384")), (4096, 4096));
     assert_eq!(resolve_engine_max_ctx_with_env(64, None), (256, 256));
@@ -1750,7 +1702,6 @@ fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
     let eng_cpu = make_eng(AegonBackend::Cpu, 0);
     let eng_auto = make_eng(AegonBackend::Auto, 0);
 
-    // Null args -> ErrInvalidArg.
     let mut out: u32 = 999;
     assert_eq!(
         unsafe { aegon_model_max_context(std::ptr::null(), c_with.as_ptr(), &mut out) },
@@ -1766,7 +1717,6 @@ fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
         AegonStatus::ErrInvalidArg
     );
 
-    // Missing file -> ErrIo.
     out = 999;
     assert_eq!(
         unsafe { aegon_model_max_context(eng_hex, c_missing.as_ptr(), &mut out) },
@@ -1774,7 +1724,6 @@ fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
     );
     assert_eq!(out, 0);
 
-    // Model with declared max_position_embeddings = 32768.
     let mut hex_max: u32 = 0;
     assert_eq!(
         unsafe { aegon_model_max_context(eng_hex, c_with.as_ptr(), &mut hex_max) },
@@ -1798,7 +1747,6 @@ fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
         assert_eq!(declared, 32768);
     }
 
-    // Model without declared max: VULKAN/CPU/AUTO return Ok with 0 ("no known limit").
     for eng in [eng_vk, eng_cpu, eng_auto] {
         let mut declared: u32 = 123;
         assert_eq!(
@@ -1808,7 +1756,6 @@ fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
         assert_eq!(declared, 0);
     }
 
-    // Unsupported Hexagon geometry: HEXAGON/HYBRID return ErrBackend + 0 (never ambiguous with Ok + 0).
     for eng in [eng_hex, eng_hyb] {
         let mut lim: u32 = 123;
         assert_eq!(
@@ -1820,7 +1767,6 @@ fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
         assert!(!err.is_empty());
     }
 
-    // Explicit request above Hexagon limit fails cleanly before touching DSP.
     let eng_hex_over = make_eng(AegonBackend::Hexagon, 65536);
     let mut model = std::ptr::null_mut();
     assert_eq!(
@@ -1862,8 +1808,6 @@ fn session_max_ctx_clamps_to_loaded_model_and_reports_via_aegon_session_max_cont
     build_tiny_qwen35_vision_aegon(&path);
     let c_path = CString::new(path.to_string_lossy().as_ref()).unwrap();
 
-    // 1. CPU model has no model-level cap: sessions larger than engine max_context_len keep
-    // their requested size, and session max_context_len == 0 / NULL stays 2048.
     let e_opts = AegonEngineOpts {
         backend: AegonBackend::Cpu,
         num_threads: 1,
@@ -1900,9 +1844,6 @@ fn session_max_ctx_clamps_to_loaded_model_and_reports_via_aegon_session_max_cont
         aegon_engine_destroy(engine);
     }
 
-    // 2. Fixed-context model (loaded_max_ctx = 64): sessions requesting > 64 (including
-    // default 0 -> 2048 and NULL opts) succeed and report the reduced context via
-    // aegon_session_max_context.
     let ws = WeightSource::open(&path).unwrap();
     let staged = Qwen35StagedHybridModel::load_qwen35(ws, String::new(), 64).unwrap();
     let fixed_model = AegonModel {
@@ -1955,7 +1896,6 @@ fn session_set_sampling_preserves_kv_repro_and_validates_args() {
     use aegon_core::config::{ConvMixConfig, DenseLayerKind, Qwen35Config};
     use aegon_core::format::{AegonWriter, ArchId, DType};
 
-    // Null session is rejected immediately.
     assert_eq!(
         unsafe { aegon_session_set_sampling(std::ptr::null_mut(), 0.7, 0.95, 64, 1) },
         AegonStatus::ErrInvalidArg
@@ -2066,7 +2006,6 @@ fn session_set_sampling_preserves_kv_repro_and_validates_args() {
     let mut model: *mut AegonModel = std::ptr::null_mut();
     assert_eq!(unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) }, AegonStatus::Ok);
 
-    // aegon_session_create continues accepting negative temperature (greedy) and top_p > 1.
     let legacy_opts = AegonSessionOpts {
         max_context_len: 64,
         temperature: -0.5,
@@ -2097,7 +2036,6 @@ fn session_set_sampling_preserves_kv_repro_and_validates_args() {
     assert_eq!(unsafe { aegon_session_create(model, &greedy_opts, &mut mut_s) }, AegonStatus::Ok);
     assert_eq!(unsafe { aegon_session_create(model, &greedy_opts, &mut cold_s) }, AegonStatus::Ok);
 
-    // Non-finite values are rejected in set_sampling and leave the existing sampler untouched.
     let non_finite_cases = [
         (f32::NAN, 0.95f32),
         (f32::INFINITY, 0.95f32),
@@ -2119,7 +2057,6 @@ fn session_set_sampling_preserves_kv_repro_and_validates_args() {
         assert_eq!((*mut_s).sampler.top_k, 0);
     }
 
-    // Negative temperature (greedy) and top_p > 1 are accepted in set_sampling just as in session_create.
     assert_eq!(unsafe { aegon_session_set_sampling(mut_s, -0.5, 1.5, 0, 1) }, AegonStatus::Ok);
     assert_eq!(unsafe { aegon_session_set_sampling(mut_s, 0.0, 1.0, 0, 1) }, AegonStatus::Ok);
 
@@ -2134,7 +2071,6 @@ fn session_set_sampling_preserves_kv_repro_and_validates_args() {
         out
     };
 
-    // Turn 1 on both ref_s and mut_s under greedy.
     let p1 = [1i32, 3, 5, 7, 9, 11, 13, 15];
     let p2 = [2i32, 4, 6, 8];
     let t1_ref = run_turn(ref_s, &p1, 8);
@@ -2145,7 +2081,6 @@ fn session_set_sampling_preserves_kv_repro_and_validates_args() {
     let last_tok_before = unsafe { (*mut_s).last_token };
     assert!(pos_before > p1.len());
 
-    // Switch mut_s to stochastic and back to greedy with different top_p/top_k/seed; KV & pos stay intact.
     assert_eq!(unsafe { aegon_session_set_sampling(mut_s, 0.8, 0.9, 16, 123) }, AegonStatus::Ok);
     assert_eq!(unsafe { (*mut_s).inner.pos() }, pos_before);
     assert_eq!(unsafe { (*mut_s).last_token }, last_tok_before);
@@ -2154,17 +2089,14 @@ fn session_set_sampling_preserves_kv_repro_and_validates_args() {
     assert_eq!(unsafe { (*mut_s).inner.pos() }, pos_before);
     assert_eq!(unsafe { (*mut_s).last_token }, last_tok_before);
 
-    // Turn 2 continuation under greedy matches ref_s (which never called set_sampling) bit-for-bit.
     let t2_ref = run_turn(ref_s, &p2, 10);
     let t2_mut = run_turn(mut_s, &p2, 10);
     assert_eq!(t2_ref, t2_mut, "continuation after set_sampling must match untouched session");
     assert_eq!(unsafe { (*ref_s).inner.pos() }, unsafe { (*mut_s).inner.pos() });
 
-    // Sanity check: cold session with only p2 (no Turn 1 KV) does not match the warm continuation.
     let t2_cold = run_turn(cold_s, &p2, 10);
     assert_ne!(t2_mut, t2_cold, "continuation must depend on preserved Turn 1 KV cache");
 
-    // Seeded reproducibility: set_sampling with seed S gives the same stream as a fresh session with seed S.
     let seeded_opts = AegonSessionOpts {
         max_context_len: 128,
         temperature: 1.2,
@@ -2182,7 +2114,6 @@ fn session_set_sampling_preserves_kv_repro_and_validates_args() {
     let seeded_via_set = run_turn(mut_s, &p1, 12);
     assert_eq!(seeded_via_set, seeded_fresh_out, "set_sampling with seed S must match fresh session with seed S");
 
-    // Reset does NOT reseed the sampler: running again after reset continues the RNG stream.
     unsafe { aegon_session_reset(mut_s) };
     let after_reset_out = run_turn(mut_s, &p1, 12);
     assert_ne!(after_reset_out, seeded_via_set, "aegon_session_reset must not reseed the sampler");

@@ -1,16 +1,3 @@
-//! Stored CPU-oracle reference cache for GPU and Hexagon(-sim) parity tests.
-//!
-//! Eliminates redundant CPU forward passes when comparing GPU/Hexagon outputs against
-//! the CPU oracle across repeated test runs, while preserving bit-exact values and
-//! keeping the CPU oracle as the sole source of truth.
-//!
-//! Environment variables:
-//! - `AEGON_TEST_REF_DIR`: cache root directory (default: `<repo>/.local/test-ref-cache`).
-//! - `AEGON_TEST_REF`:
-//!   - unset / `use` / `on`: load valid entry if present, otherwise compute on CPU and store.
-//!   - `recompute`: always compute on CPU and atomically overwrite cache entry.
-//!   - `off`: disable cache completely (always compute on CPU; never read or write).
-
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -25,13 +12,9 @@ include!(concat!(env!("OUT_DIR"), "/cpu_oracle_hash.rs"));
 
 const ENTRY_MAGIC: &[u8; 8] = b"AEGTREF1";
 const FORMAT_VERSION: &str = "v1";
-const HEADER_LEN: usize = 8 + 8 + 32 + 32; // magic + payload_len + payload_sha256 + key_sha256
+const HEADER_LEN: usize = 8 + 8 + 32 + 32;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-// ---------------------------------------------------------------------------
-// Std-only SHA-256 (FIPS 180-4)
-// ---------------------------------------------------------------------------
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -181,10 +164,6 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-// ---------------------------------------------------------------------------
-// Cache configuration & atomic file write
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheMode {
     Use,
@@ -212,7 +191,6 @@ pub fn cache_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    // Resolve `<repo>/.local/test-ref-cache`, sharing the main repo `.local` across worktrees.
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(ws_root) = manifest.parent().and_then(|p| p.parent()) {
         if let Some(wt_parent) = ws_root.parent() {
@@ -263,10 +241,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Fast content-based file & directory identity (cached by path + size + mtime)
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FileMetaKey {
     canonical: String,
@@ -297,7 +271,6 @@ fn compute_fast_file_hash(path: &Path, size: u64) -> Result<String, String> {
             hasher.update(&buf[..n]);
         }
     } else {
-        // Sample first 4 MiB, middle 4 MiB, last 4 MiB, plus 16 evenly spaced 64 KiB windows.
         let mut read_window = |offset: u64, len: usize| -> Result<(), String> {
             let clamped = len.min(size.saturating_sub(offset) as usize);
             if clamped == 0 {
@@ -331,9 +304,6 @@ fn compute_fast_file_hash(path: &Path, size: u64) -> Result<String, String> {
     Ok(hex_encode(&hasher.finalize()))
 }
 
-/// Returns a deterministic identity string (`size:<hex_hash>`) for a file or directory.
-/// For large model files, the content hash is cached on disk and in memory keyed by
-/// `(canonical_path, size, mtime)` so repeated runs do not re-read GBs from disk.
 pub fn path_identity(path: &Path) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
     if meta.is_dir() {
@@ -431,10 +401,6 @@ fn file_identity(path: &Path) -> Result<String, String> {
     Ok(id)
 }
 
-// ---------------------------------------------------------------------------
-// Cache Key Builder
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefKey {
     pub digest: [u8; 32],
@@ -517,10 +483,6 @@ impl RefKeyBuilder {
         RefKey { digest, hex }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Bit-exact binary codec (RefWriter / RefReader)
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 pub struct RefWriter {
@@ -767,10 +729,6 @@ impl<'a> RefReader<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Load / Store / Get-or-Compute API
-// ---------------------------------------------------------------------------
-
 pub fn entry_path(namespace: &str, key: &RefKey) -> PathBuf {
     cache_dir().join(namespace).join(format!("{}.ref", key.hex))
 }
@@ -907,7 +865,6 @@ mod tests {
 
     #[test]
     fn ref_cache_roundtrip_and_corrupt_entry_recomputes() {
-        // Test bit-exact codec + checksum + corruption rejection using a temp dir without mutating env.
         let mut kb = RefKeyBuilder::new("unit_test_roundtrip");
         kb.field_str("prompt", "hello").field_u64("steps", 4);
         let key = kb.finish();
@@ -923,12 +880,10 @@ mod tests {
             assert_eq!(a.to_bits(), b.to_bits());
         }
 
-        // Verify different key produces different digest.
         let mut kb2 = RefKeyBuilder::new("unit_test_roundtrip");
         kb2.field_str("prompt", "hello").field_u64("steps", 5);
         assert_ne!(key.digest, kb2.finish().digest);
 
-        // Verify full header + checksum corruption detection on a temporary file.
         let tmp_dir = std::env::temp_dir().join(format!(
             "aegon_test_ref_unit_{}",
             std::process::id()
@@ -944,7 +899,6 @@ mod tests {
         blob.extend_from_slice(&payload);
         atomic_write(&entry, &blob).unwrap();
 
-        // Corrupt a single payload bit -> sha256 mismatch.
         let mut corrupt = fs::read(&entry).unwrap();
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0x01;

@@ -1,29 +1,3 @@
-//! Generic hybrid prefill+decode session engine (e.g. Adreno Vulkan prefill + Hexagon v75 decode).
-//!
-//! Operates strictly against [`aegon_core::handoff::KvStateHandoff`] and [`HybridBackendSession`],
-//! keeping control flow, multi-turn synchronization, memory release (`AEGON_HYBRID_KEEP_VK`),
-//! context-limit enforcement, and speculative-decode delegation independent of concrete backends.
-//!
-//! ## Environment Knobs
-//! - `AEGON_HYBRID_KEEP_VK` (default `1`):
-//!   - `1` (true): keep the Vulkan model and session resident across turns for fast multi-turn
-//!     prefill (resyncing Hexagon → Vulkan before long follow-up prompts).
-//!   - `0` (false): after the first Vulkan prefill + handoff, drop the Vulkan session, release
-//!     the reusable `HandoffState` staging buffers, and drop the Vulkan model's weight slabs
-//!     if no other live session holds an `Arc` to it. Subsequent turns prefill directly on Hexagon.
-//! - `AEGON_HYBRID_PREFILL_MIN_TOKENS` (default `32`):
-//!   - Prefill chunks shorter than this threshold run directly on the decode backend (Hexagon)
-//!     without incurring a state handoff.
-//!   - Prefill chunks `>=` this threshold run on the prefill backend (Vulkan) when resident.
-//! - `AEGON_HYBRID_VERBOSE` (default `0`):
-//!   - When non-zero (`1`/`true`), logs each handoff (direction, `[gpu]`/`[cpu]`, positions,
-//!     payload bytes, total time and phase split `gpu`, `memcpy`, `sync` in ms), short-prefill
-//!     bypasses, and Vulkan release events to `stderr`.
-//! - `AEGON_HYBRID_GPU_HANDOFF` (default `1`):
-//!   - `1` (true): use direct GPU compute `Vhf` export/import + single-memcpy handoff when both
-//!     backends support it (falling back automatically to CPU if unsupported).
-//!   - `0` (false): force the canonical CPU reference handoff path.
-
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -54,18 +28,12 @@ fn gpu_handoff_enabled_from_env() -> bool {
         .unwrap_or(true)
 }
 
-/// Runtime knobs controlling [`HybridSession`] lifecycle and routing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HybridConfig {
-    /// `AEGON_HYBRID_KEEP_VK` (default `true`): keep prefill backend resident across turns.
     pub keep_prefill: bool,
-    /// `AEGON_HYBRID_PREFILL_MIN_TOKENS` (default `32`): minimum chunk size routed to prefill backend.
     pub prefill_min_tokens: usize,
-    /// `AEGON_HYBRID_VERBOSE` (default `false`): log handoff details to `stderr`.
     pub verbose: bool,
-    /// Label for the prefill backend in verbose logs (e.g. `"vulkan"`).
     pub prefill_label: &'static str,
-    /// Label for the decode backend in verbose logs (e.g. `"hexagon"`).
     pub decode_label: &'static str,
 }
 
@@ -82,7 +50,6 @@ impl Default for HybridConfig {
 }
 
 impl HybridConfig {
-    /// Load hybrid lifecycle configuration from environment variables.
     pub fn from_env() -> Self {
         let keep_prefill = std::env::var("AEGON_HYBRID_KEEP_VK")
             .map(|v| {
@@ -116,7 +83,6 @@ impl HybridConfig {
     }
 }
 
-/// Cumulative handoff and routing telemetry for a [`HybridSession`].
 #[derive(Clone, Debug, Default)]
 pub struct HybridHandoffStats {
     pub handoff_count: u32,
@@ -140,8 +106,6 @@ impl HybridHandoffStats {
     }
 }
 
-/// Model pair holding a permanently resident decode model (`H`) alongside a releasable
-/// prefill model slot (`V`) and the consistent context ceiling `min(vk_max_ctx, hex_max_ctx)`.
 pub struct HybridModelSlot<V, H> {
     pub decode: Arc<H>,
     pub prefill: Arc<Mutex<Option<Arc<V>>>>,
@@ -157,16 +121,10 @@ impl<V: Send + Sync + 'static, H> HybridModelSlot<V, H> {
         }
     }
 
-    /// Acquire a shared reference to the prefill model if it has not been released.
     pub fn acquire_prefill(&self) -> Option<Arc<V>> {
         self.prefill.lock().ok().and_then(|g| g.as_ref().map(Arc::clone))
     }
 
-    /// Build a release hook for a session created from this model pair.
-    ///
-    /// When invoked (after the session drops its own prefill session holding `Arc<V>`),
-    /// drops the slot's `Arc<V>` **only if** `Arc::strong_count == 1` (no other session
-    /// holds a reference), immediately freeing the Vulkan weight slabs.
     pub fn make_release_hook(&self) -> Box<dyn FnMut() -> bool + Send> {
         let slot = Arc::clone(&self.prefill);
         Box::new(move || {
@@ -183,7 +141,6 @@ impl<V: Send + Sync + 'static, H> HybridModelSlot<V, H> {
     }
 }
 
-/// Operations required from a backend session participating in [`HybridSession`].
 pub trait HybridBackendSession: KvStateHandoff {
     fn max_ctx(&self) -> usize;
     fn pos(&self) -> usize;
@@ -253,17 +210,12 @@ pub trait HybridBackendSession: KvStateHandoff {
         (0, &[])
     }
 
-    /// True if this backend can tap intermediate layer residuals for DSpark (`set_aux_hidden_layers`,
-    /// `prefill_*_with_aux`, `verify_aux_hidden`).
     fn supports_aux_hidden(&self) -> bool {
         false
     }
 
-    /// Release NPU fast resources (VTCM, HVX workers, HMX context, turbo power) when idle between
-    /// turns, keeping all model weights and KV cache resident. No-op on CPU/Vulkan backends.
     fn yield_npu(&mut self) {}
 
-    /// Configure tapped target layer indices for DSpark (`&[]` disables capture with zero overhead).
     fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
         if layers.is_empty() {
             Ok(())
@@ -272,13 +224,10 @@ pub trait HybridBackendSession: KvStateHandoff {
         }
     }
 
-    /// Concatenated post-layer residual stream `[num_tap_layers * hidden_size]` for `row` of the
-    /// last `forward_token` (`row == 0`) or `forward_verify_batch` (`row < B`).
     fn verify_aux_hidden(&self, _row: usize) -> &[f32] {
         &[]
     }
 
-    /// Optional zero-readback device view of verify/decode aux-hidden rows (GPU/NPU drafters).
     fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
         None
     }
@@ -317,26 +266,16 @@ pub trait HybridBackendSession: KvStateHandoff {
     fn hint_draft_tokens(&self, _tokens: &[u32]) {}
 }
 
-/// Generic hybrid session pairing a fast prefill backend `P` (e.g. Adreno Vulkan)
-/// with an efficient decode backend `D` (e.g. Hexagon v75 NPU).
-///
-/// Invariant: after every successful public call, `decode` holds the authoritative
-/// session position, KV/recurrent state, and latest logits.
 pub struct HybridSession<P, D> {
     prefill: Option<P>,
     decode: D,
     max_ctx: usize,
     config: HybridConfig,
-    /// True when `prefill` (if present) holds identical state to `decode` at `decode.pos()`.
     prefill_in_sync: bool,
-    /// Controlled by `AEGON_HYBRID_GPU_HANDOFF` (default `true`): direct GPU Vhf fast path.
     gpu_handoff: bool,
-    /// Reusable handoff staging buffer (allocated once, reused across turns; freed on `KEEP_VK=0` drop).
     handoff_buf: HandoffState,
-    /// Optional hook to release the shared prefill model slot once no session holds an `Arc`.
     on_drop_prefill: Option<Box<dyn FnMut() -> bool + Send>>,
     stats: HybridHandoffStats,
-    /// MTP hook state preserved across prefill->decode handoff and optional prefill drop.
     prefill_hidden_window: usize,
     cached_last_hidden: Vec<f32>,
     cached_prefill_hidden_first_pos: usize,
@@ -479,8 +418,6 @@ where
         self.last_prefill_on_prefill = false;
     }
 
-    /// Drop the prefill session and staging, and the model's weight slabs if nothing else holds them.
-    /// Returns whether the slabs were freed. Later prefills run on the decode backend.
     fn release_prefill(&mut self) -> bool {
         self.prefill = None;
         self.prefill_in_sync = false;
@@ -510,7 +447,6 @@ where
         spans: &[PrefillSpan<'_>],
         mut aux_sink: Option<&mut dyn AuxHiddenSink>,
     ) -> Result<(), String> {
-        // Validate all image spans before mutating state, resyncing, or falling back on errors.
         let expected_dim = self.decode.hidden_size();
         for span in spans {
             if let PrefillSpan::Image(embeds) = *span {
@@ -523,8 +459,6 @@ where
         }
         let start_pos = self.decode.pos();
         let end_pos = start_pos.saturating_add(total);
-        // Reject prompts that fill or exceed max_ctx up front: pos == max_ctx leaves no room
-        // to decode the sampled next token (and Gemma 4 Vulkan prefill requires pos + len < max_ctx).
         if end_pos >= self.max_ctx {
             return Err(format!(
                 "context full: hybrid pos={} + prefill={} >= max_ctx={}",
@@ -534,7 +468,6 @@ where
             ));
         }
 
-        // Route short chunks (or all chunks after Vulkan drop) directly to the decode backend.
         if self.prefill.is_none() || total < self.config.prefill_min_tokens {
             if self.config.verbose {
                 if self.prefill.is_none() {
@@ -565,13 +498,10 @@ where
             return Ok(());
         }
 
-        // Long prefill with prefill backend resident.
         let mut dropped_now = false;
         {
             let p = self.prefill.as_mut().unwrap();
 
-            // 1. If decode has advanced past prefill (decode steps or short prefills happened),
-            //    resync decode -> prefill before running batched prefill.
             if !self.prefill_in_sync || p.pos() != start_pos {
                 if start_pos == 0 {
                     p.reset();
@@ -634,7 +564,6 @@ where
                 self.prefill_in_sync = true;
             }
 
-            // 2. Run batched prefill on the prefill backend.
             if self.gpu_handoff && p.supports_vhf_handoff() && self.decode.supports_vhf_handoff() {
                 p.prepare_vhf_export(end_pos, self.decode.vhf_layer_specs().as_deref());
             }
@@ -643,8 +572,6 @@ where
                 None => p.prefill_spans_with_aux(spans, None),
             };
             if let Err(e) = pre_res {
-                // `decode` has not been touched and still holds the state at `start_pos`, so it can
-                // take the whole chunk. A lost Vulkan device never recovers: stop using the session.
                 if let Some(sink) = aux_sink.as_mut() {
                     sink.rollback(start_pos);
                 }
@@ -659,7 +586,6 @@ where
                 self.stats.prefill_on_decode_tokens += total as u64;
                 return Ok(());
             }
-            // 3. Handoff updated state + logits from prefill -> decode.
             let (phases, bytes, total_ms, cpu_split) = match run_state_handoff(
                 p,
                 &mut self.decode,
@@ -686,8 +612,6 @@ where
                 ));
             }
 
-            // Capture post-norm hidden states from the prefill backend before any KEEP_VK=0 drop,
-            // only after handoff and position verification have succeeded.
             let vh = p.verify_hidden(0);
             self.cached_last_hidden.clear();
             self.cached_last_hidden.extend_from_slice(vh);
@@ -757,8 +681,6 @@ where
             }
         }
 
-        // 4. If AEGON_HYBRID_KEEP_VK=0, drop the prefill session, free staging buffers,
-        //    and release the prefill model's weight slabs if no other session holds an Arc.
         if dropped_now {
             let model_freed = self.release_prefill();
             if self.config.verbose {
@@ -798,13 +720,10 @@ where
         self.decode.forward_token_argmax(token_id)
     }
 
-    /// Maximum draft tokens (`0..=3`) that can be verified on the decode backend
-    /// without exceeding the hybrid session's consistent `max_ctx`.
     pub fn speculative_room(&self) -> usize {
         self.speculative_room_up_to(3)
     }
 
-    /// Maximum draft tokens (`0..=max_k`) supported by the decode backend within `max_ctx`.
     pub fn speculative_room_up_to(&self, max_k: usize) -> usize {
         let mut r = self.max_ctx.saturating_sub(self.decode.pos() + 1).min(max_k);
         while r >= 1 && !self.decode.can_speculative_verify(1 + r) {
@@ -862,8 +781,6 @@ where
         self.decode.hint_draft_tokens(tokens);
     }
 
-    /// Post-final-norm hidden state for `row` of the last verify batch, or `row == 0` after
-    /// `forward_token` / `prefill_tokens` (from whichever side processed the step).
     pub fn verify_hidden(&self, row: usize) -> &[f32] {
         if self.last_step_from_prefill {
             assert_eq!(
@@ -876,7 +793,6 @@ where
         }
     }
 
-    /// Configure the trailing prompt hidden-state window on both prefill and decode sides.
     pub fn set_prefill_hidden_window(&mut self, n: usize) {
         self.prefill_hidden_window = n;
         self.decode.set_prefill_hidden_window(n);
@@ -889,7 +805,6 @@ where
         }
     }
 
-    /// Post-final-norm prompt hidden states from whichever side processed the last `prefill_tokens`.
     pub fn prefill_hidden(&self) -> (usize, &[f32]) {
         if self.last_prefill_on_prefill {
             (self.cached_prefill_hidden_first_pos, &self.cached_prefill_hidden)
@@ -898,13 +813,11 @@ where
         }
     }
 
-    /// True if all active sides of this hybrid session support the DSpark aux-hidden tap.
     pub fn supports_aux_hidden(&self) -> bool {
         self.decode.supports_aux_hidden()
             && self.prefill.as_ref().map_or(true, |p| p.supports_aux_hidden())
     }
 
-    /// Configure DSpark aux-hidden tap layers on both decode and prefill sides.
     pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
         self.decode.set_aux_hidden_layers(layers)?;
         if let Some(p) = &mut self.prefill {
@@ -916,18 +829,14 @@ where
         Ok(())
     }
 
-    /// Verify/decode aux-hidden row from the decode backend (prefill streams via `prefill_*_with_aux`).
     pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
         self.decode.verify_aux_hidden(row)
     }
 
-    /// Optional zero-readback device view of verify/decode aux-hidden rows from the decode backend.
     pub fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
         self.decode.verify_aux_hidden_device()
     }
 
-    /// Read Gemma 4 MTP KV slots `[from, to)` from whichever side processed the prompt (when still
-    /// resident and in sync) or from the decode side after handoff / decode / prefill release.
     pub fn read_mtp_kv(
         &mut self,
         from: usize,
@@ -943,8 +852,6 @@ where
     }
 }
 
-/// Execute a state handoff from `src` to `dst`, preferring the direct GPU `Vhf` fast path when
-/// enabled and supported by both sides, and falling back seamlessly to canonical `HandoffState`.
 fn run_state_handoff<S: KvStateHandoff, D: KvStateHandoff>(
     src: &mut S,
     dst: &mut D,
@@ -963,7 +870,6 @@ fn run_state_handoff<S: KvStateHandoff, D: KvStateHandoff>(
                 return Ok((phases, bytes, total_ms, None));
             }
             Ok(None) => {
-                // Automatic fallback to canonical CPU reference path.
             }
             Err(e) => {
                 return Err(format!("hybrid handoff {src_label}->{dst_label} gpu vhf failed: {e}"));
@@ -996,16 +902,12 @@ fn run_state_handoff<S: KvStateHandoff, D: KvStateHandoff>(
     Ok((phases, bytes, exp_ms + imp_ms, Some((exp_ms, imp_ms))))
 }
 
-/// Process memory footprint parsed from Linux/Android `/proc/self/status` (in KiB).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcMemoryKiB {
-    /// Peak resident set size (`VmHWM`).
     pub vm_hwm_kib: Option<u64>,
-    /// Current resident set size (`VmRSS`).
     pub vm_rss_kib: Option<u64>,
 }
 
-/// Parse `VmHWM` and `VmRSS` (KiB) from `/proc/self/status` text.
 pub fn parse_proc_status_memory_kib(status_text: &str) -> ProcMemoryKiB {
     let mut mem = ProcMemoryKiB::default();
     for line in status_text.lines() {
@@ -1018,7 +920,6 @@ pub fn parse_proc_status_memory_kib(status_text: &str) -> ProcMemoryKiB {
     mem
 }
 
-/// Read peak and current RSS from `/proc/self/status` (Linux & Android, zero crates).
 pub fn read_proc_self_memory_kib() -> Option<ProcMemoryKiB> {
     let text = std::fs::read_to_string("/proc/self/status").ok()?;
     let mem = parse_proc_status_memory_kib(&text);
@@ -1039,24 +940,17 @@ mod tests {
     const MOCK_VOCAB: usize = 64;
     const MOCK_HEAD_DIM: usize = 4;
 
-    /// Deterministic stateful mock backend implementing both `HybridBackendSession`
-    /// and `KvStateHandoff` (with both attention KV and DeltaNet recurrent layers + speculative verify).
     struct MockSession {
         max_ctx: usize,
         pos: usize,
         rope_delta: i64,
-        /// Rolling hash of all tokens processed (stored in both KV slot and recurrent state).
         history: Vec<u32>,
         state_acc: f32,
         logits: Vec<f32>,
-        /// Saved state for speculative rollback (`pos` -> `(history_len, state_acc)`).
         verify_snaps: Vec<(usize, f32)>,
         prefill_calls: usize,
-        /// Fail this prefill call (1-based) after half its tokens, like a lost GPU device.
         fail_prefill_call: usize,
-        /// Fail this import_state call (1-based).
         fail_import_call: usize,
-        /// Corrupt self.pos after this import_state call (1-based) to trigger pos mismatch.
         corrupt_import_pos_call: usize,
         decode_calls: usize,
         export_calls: usize,
@@ -1112,7 +1006,6 @@ mod tests {
             self.history.push(tok);
             self.pos += 1;
             let r_mix = (rope[0] as f32) * 0.0625 + (rope[1] as f32) * 0.03125 + (rope[2] as f32) * 0.015625;
-            // Deterministic state transition sensitive to order, slot, and M-RoPE coordinates.
             self.state_acc = (self.state_acc * 0.75 + (tok as f32) * 0.125 + r_mix)
                 .rem_euclid(1024.0);
             for d in 0..MOCK_HEAD_DIM {
@@ -1326,7 +1219,6 @@ mod tests {
 
         let mut reference = MockSession::new(256, None);
 
-        // Turn 1: 60-token prefill (>= 32 -> prefill backend + handoff) -> decode 16
         let turn1: Vec<u32> = (1..=60).map(|x| x % 50).collect();
         hybrid.prefill_tokens(&turn1).unwrap();
         reference.prefill_tokens(&turn1).unwrap();
@@ -1345,9 +1237,8 @@ mod tests {
             tok = greedy_argmax(hybrid.logits());
         }
         assert_eq!(hybrid.pos(), 76);
-        assert_eq!(hybrid.prefill().unwrap().pos(), 60); // stayed behind until needed
+        assert_eq!(hybrid.prefill().unwrap().pos(), 60);
 
-        // Turn 2: 10-token short prefill (< 32 -> runs directly on decode backend, NO handoff)
         let turn2: Vec<u32> = (100..110).map(|x| x % 50).collect();
         hybrid.prefill_tokens(&turn2).unwrap();
         reference.prefill_tokens(&turn2).unwrap();
@@ -1366,7 +1257,6 @@ mod tests {
         }
         assert_eq!(hybrid.pos(), 94);
 
-        // Turn 3: 40-token long prefill (>= 32 -> resync decode->prefill, prefill on prefill backend, handoff prefill->decode)
         let turn3: Vec<u32> = (200..240).map(|x| x % 50).collect();
         hybrid.prefill_tokens(&turn3).unwrap();
         reference.prefill_tokens(&turn3).unwrap();
@@ -1391,7 +1281,6 @@ mod tests {
 
     #[test]
     fn failed_prefill_falls_back_to_decode_backend() {
-        // fail_at 1: fresh prompt. fail_at 2: second turn, after decode has moved on.
         for fail_at in [1usize, 2] {
             let drops = Arc::new(AtomicUsize::new(0));
             let slot = HybridModelSlot::new(Arc::new(DropCounter(Arc::clone(&drops))), Arc::new(()), 256);
@@ -1442,14 +1331,12 @@ mod tests {
         );
         let mut reference = MockSession::new(256, None);
 
-        // Short prefill (< 32) does NOT drop Vulkan yet.
         let short_t: Vec<u32> = vec![1, 2, 3, 4, 5];
         hybrid.prefill_tokens(&short_t).unwrap();
         reference.prefill_tokens(&short_t).unwrap();
         assert!(hybrid.has_prefill());
         assert_eq!(drops.load(Ordering::SeqCst), 0);
 
-        // First long prefill (>= 32) triggers resync + prefill + handoff, then drops session & model!
         let long_t: Vec<u32> = (10..50).collect();
         hybrid.prefill_tokens(&long_t).unwrap();
         reference.prefill_tokens(&long_t).unwrap();
@@ -1460,7 +1347,6 @@ mod tests {
         assert!(slot.acquire_prefill().is_none());
         assert_eq!(hybrid.logits(), reference.logits());
 
-        // Later long prefill runs cleanly on decode backend without error.
         let long_t2: Vec<u32> = (60..100).collect();
         hybrid.prefill_tokens(&long_t2).unwrap();
         reference.prefill_tokens(&long_t2).unwrap();
@@ -1495,11 +1381,9 @@ mod tests {
         let prompt: Vec<u32> = (0..20).collect();
         s1.prefill_tokens(&prompt).unwrap();
         assert!(!s1.has_prefill());
-        // Model must NOT be dropped while s2 still holds an Arc.
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         assert!(slot.acquire_prefill().is_some());
 
-        // Now s2 runs its first prefill and drops its prefill session -> model is freed!
         s2.prefill_tokens(&prompt).unwrap();
         assert!(!s2.has_prefill());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -1521,7 +1405,6 @@ mod tests {
         );
         assert_eq!(hybrid.max_ctx(), 64);
 
-        // Prompts >= max_ctx are rejected up front so there is always room to decode.
         let at_limit: Vec<u32> = vec![1; 64];
         let err = hybrid.prefill_tokens(&at_limit).unwrap_err();
         assert!(err.contains("context full"), "unexpected err: {err}");
@@ -1537,7 +1420,6 @@ mod tests {
         assert_eq!(hybrid.pos(), 63);
         assert_eq!(hybrid.speculative_room(), 0);
 
-        // One final decode step fills pos -> 64, then the next fails with context full.
         hybrid.forward_token(2, true).unwrap();
         assert_eq!(hybrid.pos(), 64);
 
@@ -1565,7 +1447,6 @@ mod tests {
         hybrid.prefill_tokens(&turn1).unwrap();
         reference.prefill_tokens(&turn1).unwrap();
 
-        // Verify a 3-token batch [t0, d1, d2] on decode side, commit only 2 tokens!
         assert_eq!(hybrid.speculative_room(), 3);
         let mut verify_logits = Vec::new();
         hybrid
@@ -1577,7 +1458,6 @@ mod tests {
         assert_eq!(hybrid.pos(), 22);
         assert_eq!(hybrid.logits(), reference.logits());
 
-        // Turn 2 long prefill must resync the committed 22 tokens from decode -> prefill.
         let turn2: Vec<u32> = (30..50).collect();
         hybrid.prefill_tokens(&turn2).unwrap();
         reference.prefill_tokens(&turn2).unwrap();
@@ -1623,8 +1503,6 @@ Threads:\t8
             cfg,
             None,
         );
-        // MockSession has default supports_vhf_handoff() == false, so even with gpu_handoff=true
-        // it automatically falls back to CPU export_state/import_state cleanly.
         hybrid.set_gpu_handoff(true);
         assert!(hybrid.gpu_handoff());
         let t1: Vec<u32> = (1..=20).collect();
@@ -1632,7 +1510,6 @@ Threads:\t8
         assert_eq!(hybrid.handoff_stats().handoff_count, 1);
         assert_eq!(hybrid.handoff_stats().gpu_handoff_count, 0);
 
-        // Explicitly disabling GPU handoff also runs the CPU path.
         hybrid.set_gpu_handoff(false);
         assert!(!hybrid.gpu_handoff());
         hybrid.forward_token(7, true).unwrap();
@@ -1660,13 +1537,11 @@ Threads:\t8
         );
         let mut reference = MockSession::new(256, None);
 
-        // Invalid image width is rejected before changing state or dropping prefill backend.
         let bad_img = ImageEmbeds { data: vec![1.0; 6], dim: 2, grid_w: 3, grid_h: 1 };
         assert!(hybrid.prefill_spans(&[PrefillSpan::Image(&bad_img)]).is_err());
         assert_eq!(hybrid.pos(), 0);
         assert!(hybrid.has_prefill());
 
-        // Turn 1: mixed text + 6x4 image + text (30 rows >= 16 -> prefill backend + handoff)
         let img = ImageEmbeds {
             data: (0..24 * MOCK_HEAD_DIM).map(|i| (i % 17) as f32 + 1.0).collect(),
             dim: MOCK_HEAD_DIM,
@@ -1685,14 +1560,12 @@ Threads:\t8
         assert_eq!(hybrid.logits(), reference.logits());
         assert_eq!(hybrid.handoff_stats().prefill_to_decode_count, 1);
 
-        // Decode 4 tokens on decode backend with rope_delta = -18
         for t in [7u32, 8, 9, 10] {
             hybrid.forward_token(t, true).unwrap();
             reference.forward_token(t, true).unwrap();
             assert_eq!(hybrid.logits(), reference.logits());
         }
 
-        // Turn 2: short image span (2x2 = 4 rows < 16 -> runs directly on decode backend)
         let img_small = ImageEmbeds {
             data: (0..4 * MOCK_HEAD_DIM).map(|i| (i % 11) as f32 + 2.0).collect(),
             dim: MOCK_HEAD_DIM,
@@ -1705,7 +1578,6 @@ Threads:\t8
         assert_eq!(hybrid.logits(), reference.logits());
         assert_eq!(hybrid.handoff_stats().prefill_to_decode_count, 1);
 
-        // Turn 3: long text turn (20 >= 16 -> decode->prefill resync must carry rope_delta = -20!)
         let turn3: Vec<u32> = (20..40).collect();
         hybrid.prefill_tokens(&turn3).unwrap();
         reference.prefill_tokens(&turn3).unwrap();
@@ -1717,7 +1589,6 @@ Threads:\t8
 
     #[test]
     fn failed_handoff_or_pos_mismatch_does_not_commit_stats_or_hidden_cache() {
-        // Case 1: handoff import fails on Turn 2 after Turn 1 succeeded.
         let cfg = HybridConfig {
             keep_prefill: true,
             prefill_min_tokens: 8,
@@ -1738,12 +1609,10 @@ Threads:\t8
         };
         assert_eq!(hybrid.handoff_stats().prefill_on_prefill_tokens, 10);
 
-        // Decode one token so last_step_from_prefill becomes false (verify_hidden reads decode).
         hybrid.forward_token(42, true).unwrap();
         let decode_vh = hybrid.verify_hidden(0).to_vec();
         assert_ne!(decode_vh, saved_vh);
 
-        // Turn 2 long prefill fails at prefill -> decode handoff.
         let turn2: Vec<u32> = (20..30).collect();
         let err = hybrid.prefill_tokens(&turn2).unwrap_err();
         assert!(err.contains("simulated handoff import failure"), "unexpected: {err}");
@@ -1751,7 +1620,6 @@ Threads:\t8
         assert_eq!(hybrid.verify_hidden(0), decode_vh.as_slice());
         assert_eq!(hybrid.prefill_hidden(), (saved_fp, saved_ph.as_slice()));
 
-        // Case 2: position mismatch on Turn 1 handoff must not commit stats or caches.
         let mut decode2 = MockSession::new(128, None);
         decode2.corrupt_import_pos_call = 1;
         let mut hybrid2 = HybridSession::new(Some(MockSession::new(128, None)), decode2, cfg, None);
@@ -1808,7 +1676,6 @@ Threads:\t8
         }
 
         let mut buf = HandoffState::default();
-        // Receiver accepts Q8, sender exports Q8 -> uses export_state_q8 only.
         let mut src = Q8Mock { accepts_q8: true, supports_q8_export: true, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 12 };
         let mut dst = Q8Mock { accepts_q8: true, supports_q8_export: true, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 0 };
         run_state_handoff(&mut src, &mut dst, &mut buf, false, "src", "dst").unwrap();
@@ -1817,7 +1684,6 @@ Threads:\t8
         assert!(dst.got_q8_import);
         assert_eq!(dst.pos, 12);
 
-        // Receiver accepts Q8, sender returns Ok(false) -> falls back to export_state.
         let mut src_no_q8 = Q8Mock { accepts_q8: false, supports_q8_export: false, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 7 };
         let mut dst2 = Q8Mock { accepts_q8: true, supports_q8_export: false, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 0 };
         run_state_handoff(&mut src_no_q8, &mut dst2, &mut buf, false, "src", "dst").unwrap();
@@ -1826,7 +1692,6 @@ Threads:\t8
         assert!(!dst2.got_q8_import);
         assert_eq!(dst2.pos, 7);
 
-        // Receiver does not accept Q8 -> calls export_state directly.
         let mut src3 = Q8Mock { accepts_q8: true, supports_q8_export: true, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 5 };
         let mut dst3 = Q8Mock { accepts_q8: false, supports_q8_export: true, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 0 };
         run_state_handoff(&mut src3, &mut dst3, &mut buf, false, "src", "dst").unwrap();

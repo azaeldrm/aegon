@@ -1,5 +1,3 @@
-//! Model configurations (Gemma 4 & Qwen3.5) parsed from HuggingFace `config.json` or GGUF metadata.
-
 use std::collections::HashMap;
 
 use crate::gguf::{GgufFile, GgufValue};
@@ -10,8 +8,6 @@ pub enum ModelArch {
     Gemma4,
     Qwen35,
     Qwen4Moe,
-    /// Generic pre-norm GQA + SwiGLU decoders (Llama, Granite). Runs on the Qwen3.5 dense engines
-    /// with every layer set to full attention; see the attention flags on [`Qwen35Config`].
     GqaDense,
 }
 
@@ -29,23 +25,19 @@ pub struct Qwen4MoeConfig {
     pub rope_theta: f32,
     pub rms_norm_eps: f32,
     pub recurrent_layers: Vec<bool>,
-    // QSA Sparse Attention Indexer
     pub indexer_n_heads: usize,
     pub indexer_head_dim: usize,
     pub indexer_budget: usize,
     pub indexer_compress_ratio: usize,
-    // Gated DeltaNet
     pub ssm_conv_kernel: usize,
     pub ssm_state_size: usize,
     pub ssm_num_k_heads: usize,
     pub ssm_num_v_heads: usize,
     pub ssm_inner_size: usize,
-    // MoE
     pub num_experts: usize,
     pub num_experts_per_tok: usize,
     pub moe_intermediate_size: usize,
     pub shared_expert_intermediate_size: usize,
-    // 20B Engram PLE
     pub ple_layers: Vec<usize>,
     pub ple_ngram_size: usize,
     pub ple_heads_per_ngram: usize,
@@ -198,12 +190,6 @@ impl Qwen4MoeConfig {
         })
     }
 
-    /// Parse HuggingFace `config.json` (with nested `text_config`) into `Qwen4MoeConfig`,
-    /// rejecting unsupported settings with a clear error.
-    ///
-    /// Note on `ple_layer_ids`: HF uses 1-based layer numbering (`[2]` = 2nd layer), whereas the
-    /// safetensors weights (`model.language_model.layers.1.ple.*`), GGUF (`qwen4exp.ple.layers = [1]`),
-    /// and runtime (`cfg.has_ple(1)`) are 0-based. We convert `id -> id - 1` and validate bounds.
     #[allow(clippy::too_many_arguments)]
     pub fn from_hf_config(
         root: &JsonValue,
@@ -377,7 +363,6 @@ impl Qwen4MoeConfig {
             ));
         }
 
-        // Convert 1-based HF `ple_layer_ids` (e.g. [2]) -> 0-based `ple_layers` (e.g. [1]).
         let mut ple_layers = Vec::new();
         if let Some(arr) = tc.get("ple_layer_ids").and_then(JsonValue::as_arr) {
             for item in arr {
@@ -528,34 +513,23 @@ fn collect_qwen_eos_ids(
     out
 }
 
-/// Mixture-of-experts FFN: sigmoid router, top-k choice on `score + bias`, normalized weights,
-/// SwiGLU experts and an optional always-on shared expert.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MoeFfnConfig {
     pub num_experts: usize,
-    /// Experts run per token.
     pub top_k: usize,
     pub expert_intermediate: usize,
-    /// Intermediate size of the shared expert; 0 when the model has none.
     pub shared_intermediate: usize,
-    /// Layers before this one keep the dense `intermediate_size` FFN.
     pub first_moe_layer: usize,
-    /// Multiplier on the normalized expert weights.
     pub routed_scaling: f32,
-    /// Added to the sum of the chosen scores before dividing.
     pub norm_eps: f32,
 }
 
-/// Experts per token MiniCPM5-15B-A2.5B runs with by default. The model was trained with 16;
-/// 12 reads and computes less per token at a small quality cost (`BENCHMARKS.md` section U).
 pub const MINICPM5_15B_DEFAULT_TOP_K: usize = 12;
 
 thread_local! {
     static MOE_TOP_K: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Runs `f` with an explicit experts-per-token setting for every model loaded on this thread
-/// inside it. `None` keeps the read-only env `AEGON_MOE_TOP_K`, else the model's default.
 pub fn with_moe_top_k<R>(top_k: Option<usize>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<usize>);
     impl Drop for Restore {
@@ -567,8 +541,6 @@ pub fn with_moe_top_k<R>(top_k: Option<usize>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Experts per token to run: explicit setting, then env, then `default`. A request must be in
-/// `1..=native`: scores beyond the trained count were never used by the model.
 fn resolve_moe_top_k(
     explicit: Option<usize>,
     env: Option<&str>,
@@ -593,7 +565,6 @@ fn resolve_moe_top_k(
 pub enum DenseLayerKind {
     DeltaNet,
     FullAttn,
-    /// Full attention limited to the last `ConvMixConfig::sliding_window` tokens.
     SlidingAttn,
     ShortConv,
 }
@@ -616,20 +587,13 @@ impl DenseLayerKind {
     }
 }
 
-/// Decoders that mix gated short convolutions with attention (LFM2.5, LFM3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConvMixConfig {
-    /// One entry per layer; replaces the `full_attention_interval` rule.
     pub layer_kinds: Vec<DenseLayerKind>,
-    /// Width of the causal depthwise convolution.
     pub conv_kernel: usize,
-    /// RMSNorm on each branch output before the residual add.
     pub sandwich_norm: bool,
-    /// One sigmoid gate per attention head (`attn_head_gate.weight`).
     pub head_gate: bool,
-    /// Tokens a sliding layer sees, the current one included; 0 when there are no sliding layers.
     pub sliding_window: usize,
-    /// RoPE base of sliding layers, which rotate the whole head.
     pub sliding_rope_theta: f32,
 }
 
@@ -644,7 +608,6 @@ pub struct Qwen35Config {
     pub num_key_value_heads: usize,
     pub head_dim: usize,
     pub rotary_dim: usize,
-    /// Interleaved M-RoPE section counts `[temporal, height, width]` (sum = `rotary_dim / 2`).
     pub mrope_sections: [usize; 3],
     pub rope_theta: f32,
     pub rms_norm_eps: f32,
@@ -655,20 +618,14 @@ pub struct Qwen35Config {
     pub ssm_inner_size: usize,
     pub tie_word_embeddings: bool,
     pub eos_token_ids: Vec<u32>,
-    /// RMSNorm on each Q and K head before RoPE (`attn_q_norm` / `attn_k_norm` tensors exist).
     pub qk_norm: bool,
-    /// `attn_q` outputs per-head `[q, gate]` pairs and `sigmoid(gate)` scales the attention output.
     pub gated_attention: bool,
-    /// Factor applied to `q . k` before softmax (`1 / sqrt(head_dim)` unless the model overrides it).
     pub attention_scale: f32,
-    /// Experts replace the dense FFN from `first_moe_layer` on.
     pub moe: Option<MoeFfnConfig>,
-    /// Short-convolution and sliding-attention layers.
     pub conv_mix: Option<ConvMixConfig>,
 }
 
 impl Qwen35Config {
-    /// Default experts per token of a packed model: the trained count, except for MiniCPM5-15B.
     fn default_moe_top_k(&self, moe: &MoeFfnConfig) -> usize {
         let minicpm5_15b = self.num_hidden_layers == 28
             && self.hidden_size == 2048
@@ -677,9 +634,6 @@ impl Qwen35Config {
         if minicpm5_15b { MINICPM5_15B_DEFAULT_TOP_K } else { moe.top_k }
     }
 
-    /// Replaces the trained `moe.top_k` with the one to run. The chosen experts' weights are
-    /// normalized over the smaller set by every backend, so nothing else changes.
-    /// `packed` is false for original weights, which keep the trained count unless told otherwise.
     pub(crate) fn apply_runtime_moe_top_k(&mut self, packed: bool) -> Result<(), String> {
         let Some(moe) = &self.moe else { return Ok(()) };
         let default = if packed { self.default_moe_top_k(moe) } else { moe.top_k };
@@ -694,7 +648,6 @@ impl Qwen35Config {
         self.moe.as_ref().is_some_and(|m| layer >= m.first_moe_layer)
     }
 
-    /// Row count of `attn_q.weight`: doubled when the sigmoid output gate is packed with Q.
     #[inline]
     pub fn attn_q_rows(&self) -> usize {
         self.num_attention_heads * self.head_dim * if self.gated_attention { 2 } else { 1 }
@@ -719,7 +672,6 @@ impl Qwen35Config {
         self.layer_kind(layer) == DenseLayerKind::FullAttn
     }
 
-    /// `(rotary_dim, rope_theta)` of an attention layer.
     #[inline]
     pub fn rope_for_layer(&self, layer: usize) -> (usize, f32) {
         match &self.conv_mix {
@@ -752,7 +704,6 @@ impl Qwen35Config {
 
     pub fn to_json_bytes(&self) -> Vec<u8> {
         let eos: Vec<String> = self.eos_token_ids.iter().map(|x| x.to_string()).collect();
-        // Written only when they differ from Qwen3.5, so Qwen3.5 archives stay byte-identical.
         let mut attn = String::new();
         if !self.qk_norm {
             attn.push_str(",\"qk_norm\":false");
@@ -936,8 +887,6 @@ impl Qwen35Config {
         })
     }
 
-    /// Parse HuggingFace `config.json` (with nested `text_config`) into `Qwen35Config`,
-    /// rejecting unsupported settings with a clear error.
     pub fn from_hf_config(
         root: &JsonValue,
         gen_cfg: Option<&JsonValue>,
@@ -1340,9 +1289,6 @@ impl Gemma4Config {
         }
     }
 
-    /// Returns the producer layer index whose KV cache `layer` reads from.
-    /// For non-shared layers (< first_kv_shared_layer), returns `layer`.
-    /// For shared layers (>= first_kv_shared_layer), returns the last non-shared layer of the same LayerType.
     pub fn kv_cache_layer(&self, layer: usize) -> usize {
         let first_shared = self.first_kv_shared_layer();
         if layer < first_shared {
@@ -1358,30 +1304,18 @@ impl Gemma4Config {
     }
 }
 
-/// Generic Multi-Token Prediction (MTP) metadata parsed from GGUF KV metadata
-/// (`{arch}.nextn_predict_layers`) or HuggingFace `config.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MtpMetadata {
-    /// Architecture prefix from GGUF `general.architecture` (if present).
     pub arch: Option<String>,
-    /// Base number of transformer layers (`n_layer`), so llama.cpp `nextn` layers live at
-    /// `blk.{num_base_layers + i}.nextn.*`.
     pub num_base_layers: usize,
-    /// Declared number of native MTP prediction layers (`0` when absent).
     pub nextn_predict_layers: usize,
 }
 
 impl MtpMetadata {
-    /// Extract MTP metadata from a parsed [`GgufFile`].
     pub fn from_gguf(gguf: &GgufFile) -> Self {
         Self::from_gguf_kv(&gguf.metadata, 0)
     }
 
-    /// Extract MTP metadata from a GGUF key-value map.
-    ///
-    /// Checks `{arch}.nextn_predict_layers` (llama.cpp standard), plus fallback keys
-    /// `nextn_predict_layers` and `mtp.num_predict_layers`, and reads `{arch}.block_count`
-    /// for `num_base_layers`.
     pub fn from_gguf_kv(metadata: &HashMap<String, GgufValue>, fallback_num_layers: usize) -> Self {
         let arch = metadata
             .get("general.architecture")
@@ -1417,7 +1351,6 @@ impl MtpMetadata {
         }
     }
 
-    /// Extract MTP metadata from HuggingFace / `.aegon` JSON config bytes.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
         let root = parse_json(bytes)?;
         let tc = root.get("text_config").unwrap_or(&root);

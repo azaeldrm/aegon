@@ -1,14 +1,3 @@
-//! Hexagon v75 NPU Gemma 4 Assistant (MTP) drafter (`Gemma4AssistantForCausalLM`).
-//!
-//! Runs all `k` draft tokens in ONE FastRPC call (Method 31, `MTP_SUBOP_GEMMA4_DRAFT = 4`),
-//! reading the target session's committed Zero-Shuffle FP16 (`Vhf`) KV cache (`kv_dsp_va`) and
-//! tied target embedding rows (`lm_head_dsp_va`) directly in place on the Hexagon DSP with zero
-//! KV readback or mirror duplication.
-//!
-//! At load time, `model.embed_tokens.weight` (`[vocab, 256]`) is permuted into cluster order
-//! (`token_ordering[c * per_centroid + j]`) and quantized to `Q8_G32` SoA (`~68 MiB`) so each
-//! selected centroid is a contiguous `128 x 256` (`34 KB`) UDMA burst on HVX.
-
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -146,7 +135,6 @@ impl Default for MtpDraftOut {
 
 const _: () = assert!(std::mem::size_of::<MtpDraftOut>() == 136);
 
-/// Byte offsets of all trunk norms, Q8_G32 matrices, centroids, and token ordering in the slab.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gemma4MtpSlabLayout {
@@ -291,9 +279,6 @@ fn write_u32_at(slab: &mut [u8], off: u32, vals: &[u32]) {
     }
 }
 
-/// Pack all Gemma 4 MTP trunk norms, Q8_G32 matrices, centroids, and token ordering into `slab`.
-/// Returns `(layer_scalars, token_ordering)` where `token_ordering` is non-empty when
-/// `cfg.use_ordered_embeddings` is true.
 #[doc(hidden)]
 pub fn pack_gemma4_mtp_trunk_into(
     st: &SafetensorsFile,
@@ -404,9 +389,6 @@ pub fn pack_gemma4_mtp_trunk_into(
     Ok((layer_scalars, token_ordering))
 }
 
-/// Pack `model.embed_tokens.weight` (`[vocab, h]`) into `Q8_G32` SoA inside `dst`.
-/// When `token_ordering` is non-empty, row `r` of `dst` holds token `token_ordering[r]`
-/// (cluster-ordered so every cluster `c` is a contiguous `per_centroid x h` block).
 #[doc(hidden)]
 pub fn pack_gemma4_mtp_head_q8_into(
     st: &SafetensorsFile,
@@ -489,7 +471,6 @@ pub fn pack_gemma4_mtp_head_q8_into(
     Ok(sc_off)
 }
 
-/// Fill `[cos_s(hd/2), sin_s(hd/2), cos_f(ghd/2), sin_f(ghd/2)]` for constant `position_id`.
 #[doc(hidden)]
 pub fn fill_gemma4_mtp_rope_cs(
     position_id: usize,
@@ -514,7 +495,6 @@ pub fn fill_gemma4_mtp_rope_cs(
     }
 }
 
-/// Compute `(inv_freq_sliding, inv_freq_full)` matching `Gemma4MtpDrafter` proportional RoPE.
 #[doc(hidden)]
 pub fn compute_gemma4_mtp_inv_freq(cfg: &Gemma4MtpConfig) -> (Vec<f32>, Vec<f32>) {
     let half_s = cfg.head_dim / 2;
@@ -539,10 +519,6 @@ pub fn compute_gemma4_mtp_inv_freq(cfg: &Gemma4MtpConfig) -> (Vec<f32>, Vec<f32>
     (inv_freq_sliding, inv_freq_full)
 }
 
-/// Hexagon v75 NPU implementation of Gemma 4 Assistant (`Gemma4AssistantForCausalLM`).
-///
-/// Field drop order matters: `head_map` and `weight_map` are declared *before* `model` so both
-/// static rpcmem mappings are unmapped and freed while `model.dsp_handle` is still open.
 pub struct Gemma4MtpDspDrafter {
     pub cfg: Gemma4MtpConfig,
     pub confidence_threshold: f32,
@@ -559,7 +535,6 @@ pub struct Gemma4MtpDspDrafter {
     sw_desc: HexagonKvLayerDesc,
     fl_desc: HexagonKvLayerDesc,
 
-    // Dropped before `model` so unmap_static/free_rpcmem run while dsp_handle is valid.
     head_map: RpcmemMapping,
     weight_map: RpcmemMapping,
     model: Arc<Gemma4HexagonModel>,
@@ -575,9 +550,6 @@ pub struct Gemma4MtpDspDrafter {
 unsafe impl Send for Gemma4MtpDspDrafter {}
 
 impl Gemma4MtpDspDrafter {
-    /// Load and validate a Hexagon NPU Gemma 4 Assistant drafter attached to a target
-    /// [`Gemma4HexagonModel`]. Reuses the target's mapped `lm_head_dsp_va` and session `kv_dsp_va`
-    /// directly in place with zero KV readback.
     pub fn load_for_target(
         dir: impl AsRef<Path>,
         model: Arc<Gemma4HexagonModel>,
@@ -853,8 +825,6 @@ impl Gemma4MtpDspDrafter {
         }
     }
 
-    /// Draft up to `k_max` greedy tokens in ONE FastRPC call reading directly from the target
-    /// session's committed DSP KV cache at `kv_len = sess.pos`.
     pub fn draft_with_session(
         &mut self,
         sess: &Gemma4HexagonSession,
@@ -870,7 +840,6 @@ impl Gemma4MtpDspDrafter {
         self.draft_with_kv(last_token, last_hidden, k_max, kv_va, sess.pos, out_tokens, out_confidence)
     }
 
-    /// Draft up to `k_max` greedy tokens using an explicit target DSP `kv_va` and `kv_len`.
     pub fn draft_with_kv(
         &mut self,
         last_token: u32,
@@ -1119,7 +1088,6 @@ mod tests {
         let sc_off = pack_gemma4_mtp_head_q8_into(&st, vocab, h, &ordering, 2, &mut dst).unwrap();
         assert_eq!(sc_off, q8_g32_scales_offset(vocab, h));
 
-        // Verify ordered row r holds dequantized weights of token `ordering[r]`.
         let n_g = h / 32;
         for (dst_r, &tok) in ordering.iter().enumerate() {
             for g in 0..n_g {
@@ -1145,7 +1113,6 @@ mod tests {
         let (inv_s, inv_f) = compute_gemma4_mtp_inv_freq(&cfg);
         assert_eq!(inv_s.len(), 128);
         assert_eq!(inv_f.len(), 256);
-        // First 64 angles of full layer rotate, remaining 192 are NoPE (inv_freq == 0.0 -> cos=1, sin=0)
         assert!(inv_f[63] > 0.0);
         assert_eq!(inv_f[64], 0.0);
         let mut buf = vec![0.0f32; cfg.head_dim + cfg.global_head_dim];

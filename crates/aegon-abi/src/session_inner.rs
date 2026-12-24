@@ -1,5 +1,3 @@
-//! `SessionInner`: one interface over every backend's session.
-
 use super::*;
 
 pub(super) enum SessionInner {

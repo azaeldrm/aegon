@@ -1,5 +1,3 @@
-//! Vulkan compute vision encoders for Gemma 4 (`gemma4v`) and Qwen3.5 (`qwen3vl_merger`).
-
 mod gemma4;
 mod ops;
 mod qwen35;
@@ -15,7 +13,6 @@ use crate::vk::VkContext;
 
 use self::ops::{VisionPipelines, VisionWorkspace};
 
-/// Timing and GPU memory summary of a single `encode` or `encode_with_taps` call.
 #[derive(Clone, Debug)]
 pub struct VisionEncodeProfile {
     pub submit_ms: Vec<f64>,
@@ -28,10 +25,6 @@ enum Impl {
     Qwen35(qwen35::Qwen35VulkanVision),
 }
 
-/// Vulkan compute vision encoder sharing a [`VkContext`] with the text model or creating its own.
-///
-/// Transient activation workspaces are reused across calls to avoid repeated `vkAllocateMemory`
-/// stalls and can be freed explicitly via [`Self::release_workspace`] or automatically on [`Drop`].
 pub struct VulkanVisionEncoder {
     cfg: VisionConfig,
     vk: Arc<VkContext>,
@@ -43,7 +36,6 @@ pub struct VulkanVisionEncoder {
 }
 
 impl VulkanVisionEncoder {
-    /// Load vision weights onto `vk`, or create a standalone [`VkContext`] when `vk` is `None`.
     pub fn load(weights: &VisionWeights, vk: Option<Arc<VkContext>>) -> Result<Self, String> {
         let vk = match vk {
             Some(ctx) => ctx,
@@ -90,12 +82,10 @@ impl VulkanVisionEncoder {
         &self.vk
     }
 
-    /// Whether the active GEMM pipeline uses native FP16 arithmetic.
     pub fn using_f16(&self) -> bool {
         self.pipes.as_ref().is_some_and(VisionPipelines::using_f16)
     }
 
-    /// Persistent GPU memory held by weights (bytes).
     pub fn weight_bytes(&self) -> usize {
         match &self.inner {
             Impl::Gemma4(e) => e.weight_bytes(),
@@ -103,17 +93,14 @@ impl VulkanVisionEncoder {
         }
     }
 
-    /// High-water GPU memory observed across `load` and all `encode` calls (weights + workspace).
     pub fn peak_gpu_bytes(&self) -> usize {
         self.peak_gpu_bytes.load(Ordering::Relaxed)
     }
 
-    /// Timing and memory profile of the most recent `encode` / `encode_with_taps` call.
     pub fn last_profile(&self) -> Option<VisionEncodeProfile> {
         self.last_profile.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Release transient activation workspace buffers while keeping weights loaded.
     pub fn release_workspace(&self) {
         if let Ok(mut guard) = self.workspace.lock() {
             if let Some(ws) = guard.take() {
@@ -122,14 +109,10 @@ impl VulkanVisionEncoder {
         }
     }
 
-    /// Encode normalized planar RGB `[3][height][width]` pixels into decoder-ready embeddings.
-    /// Both `width` and `height` must be positive multiples of `patch_size * merge`.
     pub fn encode(&self, pixels: &[f32], width: usize, height: usize) -> Result<ImageEmbeds, String> {
         self.encode_inner(pixels, width, height, None)
     }
 
-    /// Same as [`Self::encode`], invoking `tap(name, values)` for intermediate activations:
-    /// `"patch"`, `"layer.N"`, `"pooled"` (Gemma 4) / `"merged_in"` (Qwen3.5), and `"out"`.
     pub fn encode_with_taps(
         &self,
         pixels: &[f32],

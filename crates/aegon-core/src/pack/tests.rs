@@ -3,31 +3,26 @@ use super::*;
 #[test]
 fn pack_profile_layer_and_col_policy() {
     let n_layers = 42usize;
-    // q4: never Q3
     for l in 0..n_layers {
         assert!(!PackProfile::Q4.want_q3_mlp(l, n_layers));
         assert!(!PackProfile::Q4.want_q3_attn(l, n_layers));
     }
-    // q3_m: middle layers 1..40 MLP only, never attn
     for l in 0..n_layers {
         let expected_mid = l >= 1 && l < n_layers - 2;
         assert_eq!(PackProfile::Q3M.want_q3_mlp(l, n_layers), expected_mid);
         assert!(!PackProfile::Q3M.want_q3_attn(l, n_layers));
     }
-    // q3_s: middle layers 1..40 both MLP and attn
     for l in 0..n_layers {
         let expected_mid = l >= 1 && l < n_layers - 2;
         assert_eq!(PackProfile::Q3S.want_q3_mlp(l, n_layers), expected_mid);
         assert_eq!(PackProfile::Q3S.want_q3_attn(l, n_layers), expected_mid);
     }
-    // Layer 0 and final 2 layers always Q4
     assert!(!PackProfile::Q3S.want_q3_mlp(0, 42));
     assert!(!PackProfile::Q3S.want_q3_mlp(40, 42));
     assert!(!PackProfile::Q3S.want_q3_mlp(41, 42));
     assert!(PackProfile::Q3S.want_q3_mlp(1, 42));
     assert!(PackProfile::Q3S.want_q3_mlp(39, 42));
 
-    // Column alignment eligibility (keeps ple_proj cols=256 in Q4_G32)
     assert!(!PackProfile::eligible_q3_cols(256));
     assert!(!PackProfile::eligible_q3_cols(384));
     assert!(PackProfile::eligible_q3_cols(512));
@@ -43,7 +38,6 @@ fn q2_m_policy_and_trunk_bpw_targets() {
     assert_eq!(parse_hadamard_block("128").unwrap(), 7);
     assert!(parse_hadamard_block("32").is_err());
 
-    // Group Hadamard eligibility: only Q2M sets flags, and only when every member is divisible by B
     assert_eq!(PackProfile::Q4.trunk_group_had_log2(6, &[2048, 2048]), 0);
     assert_eq!(PackProfile::Q3M.trunk_group_had_log2(6, &[2048, 2048]), 0);
     assert_eq!(PackProfile::Q3S.trunk_group_had_log2(6, &[2048, 2048]), 0);
@@ -52,7 +46,6 @@ fn q2_m_policy_and_trunk_bpw_targets() {
     assert_eq!(PackProfile::Q2M.trunk_group_had_log2(7, &[2560, 192]), 0);
     assert_eq!(PackProfile::Q2M.trunk_group_had_log2(6, &[2560, 192]), 6);
 
-    // Exhaustive decision table for Q2M: each TrunkKind x edge/middle x eligible/ineligible cols
     let n = 40usize;
     let edge_layers = [0usize, n - 2, n - 1];
     let mid_layers = [1usize, 3, 20, n - 3];
@@ -63,7 +56,6 @@ fn q2_m_policy_and_trunk_bpw_targets() {
         TrunkKind::Mlp,
         TrunkKind::SharedExpert,
     ];
-    // Edge layers: Q4_G32 for EVERY trunk kind and column width
     for &l in &edge_layers {
         for &k in &all_kinds {
             for &c in &[16usize, 32, 64, 256, 384, 512, 2048, 4096, 6144] {
@@ -75,9 +67,7 @@ fn q2_m_policy_and_trunk_bpw_targets() {
             }
         }
     }
-    // Middle layers:
     for &l in &mid_layers {
-        // SharedExpert & FullAttnVo: always Q4_G32 regardless of cols
         for &k in &[TrunkKind::SharedExpert, TrunkKind::FullAttnVo] {
             for &c in &[32usize, 64, 256, 512, 2048, 4096] {
                 assert_eq!(
@@ -87,7 +77,6 @@ fn q2_m_policy_and_trunk_bpw_targets() {
                 );
             }
         }
-        // FullAttnQk & SlidingOrDeltaNet: Q3_G32 when cols eligible (>=512 && %512==0), else Q4_G32
         for &k in &[TrunkKind::FullAttnQk, TrunkKind::SlidingOrDeltaNet] {
             for &c in &[512usize, 1536, 2048, 4096] {
                 assert_eq!(
@@ -104,7 +93,6 @@ fn q2_m_policy_and_trunk_bpw_targets() {
                 );
             }
         }
-        // Dense Mlp: Q2_G64 when %64==0, Q2_G32 when %32==0, else Q4_G32
         for &c in &[64usize, 256, 512, 2048, 6144] {
             assert_eq!(
                 PackProfile::Q2M.trunk_quant(l, n, TrunkKind::Mlp, c),
@@ -122,7 +110,6 @@ fn q2_m_policy_and_trunk_bpw_targets() {
         assert_eq!(PackProfile::Q2M.trunk_quant(l, n, TrunkKind::Mlp, 16), MatrixQuant::Q4G32);
     }
 
-    // Non-Q2M profiles keep existing behavior across all TrunkKind variants
     for &l in &[0usize, 1, 3, n - 2, n - 1] {
         for &k in &all_kinds {
             assert_eq!(PackProfile::Q4.trunk_quant(l, n, k, 2048), MatrixQuant::Q4G32);
@@ -141,7 +128,6 @@ fn q2_m_policy_and_trunk_bpw_targets() {
         }
     }
 
-    // 1. Qwen3.5-2B (24L, hs=2048, inter=6144, full attn every 4th layer)
     let mut st_qwen2b = PackStats::default();
     for l in 0..24usize {
         let is_full = (l + 1) % 4 == 0;
@@ -172,7 +158,6 @@ fn q2_m_policy_and_trunk_bpw_targets() {
         "Qwen3.5-2B trunk bpw={bpw_qwen2b:.3} outside 2.75..=3.05"
     );
 
-    // 2. Gemma4-E4B (42L, hs=2560, inter=10240, full attn every 6th layer, 18 shared KV layers)
     let mut st_gemma = PackStats::default();
     for l in 0..42usize {
         let is_full = (l + 1) % 6 == 0;
@@ -205,7 +190,6 @@ fn q2_m_policy_and_trunk_bpw_targets() {
     );
 }
 
-// Minimal zero-dependency GGUF v3 builder for unit testing all 3 packer architectures.
 struct TestGgufBuilder {
     kvs: Vec<(String, Vec<u8>)>,
     tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
@@ -383,7 +367,6 @@ fn build_tiny_gemma4_gguf(path: &Path) {
     b.kv_u32("tokenizer.ggml.bos_token_id", 2);
     b.kv_u32("tokenizer.ggml.eos_token_id", 1);
 
-    // dims are [cols, rows] in GGUF order
     b.add_f32_tensor("token_embd.weight", &[512, 8], 1);
     b.add_f32_tensor("per_layer_token_embd.weight", &[1024, 8], 2);
     b.add_f32_tensor("per_layer_model_proj.weight", &[512, 1024], 3);
@@ -516,7 +499,6 @@ fn build_tiny_qwen4_moe_gguf(path: &Path) {
             b.add_f32_tensor(&format!("blk.{l}.ple_norm_conv.weight"), &[64], s + 22);
             b.add_f32_tensor(&format!("blk.{l}.ple_conv1d.weight"), &[32], s + 23);
         }
-        // 3D expert tensors [cols, rows, num_experts]
         b.add_f32_tensor(&format!("blk.{l}.ffn_gate_exps.weight"), &[64, 64, 10], s + 24);
         b.add_f32_tensor(&format!("blk.{l}.ffn_up_exps.weight"), &[64, 64, 10], s + 25);
         b.add_f32_tensor(&format!("blk.{l}.ffn_down_exps.weight"), &[64, 64, 10], s + 26);
@@ -564,12 +546,10 @@ fn pack_file_gemma4_profiles_progress_and_roundtrip() {
         let ws = WeightSource::open(&out).unwrap();
         assert_eq!(ws.arch(), ModelArch::Gemma4);
         if profile == PackProfile::Q2M {
-            // Edge layers (0, 2, 3) -> rotated Q4_G32
             for t in ["l0.gate", "l0.q", "l2.gate", "l3.gate", "l3.q", "l3.o"] {
                 assert!(!ws.is_q3_g32(t) && !ws.is_q2_g64(t) && !ws.is_q2_g32(t), "{t} must be Q4_G32");
                 assert_eq!(ws.hadamard_log2(t), 6, "{t} must be rotated");
             }
-            // Middle sliding layer 1: MLP -> rotated Q2_G64, sliding attn -> rotated Q3_G32
             assert!(ws.is_q2_g64("l1.gate"));
             assert!(ws.is_q3_g32("l1.q"));
             assert!(ws.is_q3_g32("l1.k"));
@@ -577,7 +557,6 @@ fn pack_file_gemma4_profiles_progress_and_roundtrip() {
             assert!(ws.is_q3_g32("l1.o"));
             assert_eq!(ws.hadamard_log2("l1.gate"), 6);
             assert_eq!(ws.hadamard_log2("l1.q"), 6);
-            // PLE never rotated, stays Q4
             assert!(!ws.is_q3_g32("l1.ple_proj"));
             assert!(!ws.is_q2_g64("l1.ple_proj"));
             assert_eq!(ws.hadamard_log2("l1.ple_proj"), 0);
@@ -591,7 +570,6 @@ fn pack_file_gemma4_profiles_progress_and_roundtrip() {
             assert_eq!(ws.is_q3_g32("l1.gate"), matches!(profile, PackProfile::Q3M | PackProfile::Q3S));
             assert_eq!(ws.is_q3_g32("l1.q"), matches!(profile, PackProfile::Q3S));
             assert_eq!(ws.hadamard_log2("l1.gate"), 0);
-            // ple_proj has cols=256 so always Q4 even in Q3S
             assert!(!ws.is_q3_g32("l1.ple_proj"));
         }
 
@@ -621,14 +599,12 @@ fn pack_file_qwen35_profiles_progress_and_roundtrip() {
         let ws = WeightSource::open(&out).unwrap();
         assert_eq!(ws.arch(), ModelArch::Qwen35);
         if profile == PackProfile::Q2M {
-            // Middle DeltaNet layer 1: MLP -> Q2_G64, DeltaNet projections -> Q3_G32
             assert!(ws.is_q2_g64("blk.1.ffn_gate.weight"));
             assert!(ws.is_q3_g32("blk.1.attn_qkv.weight"));
             assert!(ws.is_q3_g32("blk.1.attn_gate.weight"));
             assert!(ws.is_q3_g32("blk.1.ssm_out.weight"));
             assert_eq!(ws.hadamard_log2("blk.1.ffn_gate.weight"), 6);
             assert_eq!(ws.hadamard_log2("blk.1.attn_qkv.weight"), 6);
-            // Edge layer 3 (last 2): Q4_G32 (rotated)
             for t in [
                 "blk.0.ffn_gate.weight",
                 "blk.2.ffn_gate.weight",
@@ -655,7 +631,6 @@ fn pack_file_qwen35_profiles_progress_and_roundtrip() {
     let _ = std::fs::remove_file(&gguf);
 }
 
-/// Plain max-abs Q4 made Qwen3.5-2B and MiniCPM5-2B stop calling tools, so `q4` must clip by default.
 #[test]
 fn pack_q4_profile_clips_by_default() {
     let gguf = test_tmp_file("qwen35_mse_src.gguf");
@@ -725,10 +700,6 @@ fn pack_file_qwen4_moe_q2g32_progress_and_roundtrip() {
 
 #[test]
 fn pack_file_qwen4_moe_q2m_stage1_allocation() {
-    // 6-layer Qwen4 MoE with cols=512 (Q3-eligible):
-    //   edge layers: 0 (DeltaNet), 4 (DeltaNet), 5 (FullAttn) -> all Q4_G32
-    //   middle DeltaNet: 1, 2 -> attn_qkv_gate & ssm_out Q3_G32; shexp Q4_G32
-    //   middle FullAttn: 3    -> attn_q & attn_k Q3_G32; attn_v & attn_output Q4_G32; shexp Q4_G32
     let gguf = test_tmp_file("qwen4_moe_6l.gguf");
     let mut b = TestGgufBuilder::new();
     let n_layers = 6usize;
@@ -799,18 +770,15 @@ fn pack_file_qwen4_moe_q2m_stage1_allocation() {
         assert_eq!(ws.hadamard_log2(name), 6, "{name} must have had_log2=6");
     };
 
-    // Non-trunk stays unrotated Q4_G32
     assert_eq!(ws.hadamard_log2("token_embd.weight"), 0);
     assert_eq!(ws.hadamard_log2("output.weight"), 0);
     assert!(!ws.is_q3_g32("output.weight"));
 
     for l in 0..n_layers {
         let p = format!("blk.{l}");
-        // Shared expert: Q4_G32 (rotated) in EVERY layer
         assert_q4_rot(&format!("{p}.ffn_gate_shexp.weight"));
         assert_q4_rot(&format!("{p}.ffn_up_shexp.weight"));
         assert_q4_rot(&format!("{p}.ffn_down_shexp.weight"));
-        // Routed experts: rotated Q2_G32
         assert_eq!(ws.hadamard_log2(&format!("{p}.exps_q2g32")), 6);
 
         let is_edge = l == 0 || l + 2 >= n_layers;
@@ -828,7 +796,6 @@ fn pack_file_qwen4_moe_q2m_stage1_allocation() {
             assert_q4_rot(&format!("{p}.attn_v.weight"));
             assert_q4_rot(&format!("{p}.attn_output.weight"));
         } else {
-            // Middle full-attention: Q/K = Q3_G32, V/O = Q4_G32, all sharing qkv_had=6
             assert_q3_rot(&format!("{p}.attn_q.weight"));
             assert_q3_rot(&format!("{p}.attn_k.weight"));
             assert_q4_rot(&format!("{p}.attn_v.weight"));
@@ -847,7 +814,6 @@ fn pack_file_cancel_deletes_partial_output() {
     let out = test_tmp_file("gemma4_cancel.aegon");
     let tmp = tmp_path_for(&out);
 
-    // Cancel mid-way once fraction > 0.25 (after tmp file has been created and written to)
     let mut last_frac = 0.0f32;
     let err = pack_file(&gguf, &out, &PackOptions::new(PackProfile::Q3M), &mut |p| {
         last_frac = p.fraction;
@@ -860,7 +826,6 @@ fn pack_file_cancel_deletes_partial_output() {
     assert!(!out.exists(), "cancelled pack must not create output file");
     assert!(!tmp.exists(), "cancelled pack must delete partial .tmp file");
 
-    // Cancel immediately at 0.0 when an existing output file is present: must leave existing intact
     std::fs::write(&out, b"existing-sentinel").unwrap();
     let err2 = pack_file(&gguf, &out, &PackOptions::new(PackProfile::Q4), &mut |_| false)
         .unwrap_err();
@@ -900,13 +865,13 @@ fn build_tiny_vision_gguf(
     }
     b.add_f16_tensor("mm.input_projection.weight", &[64, out_dim as u64], 10);
     b.add_f32_tensor("v.blk.0.ln1.weight", &[64], 11);
-    b.add_bf16_tensor("v.blk.0.attn_q.weight", &[64, 64], 12); // Google's own mmproj files are BF16
+    b.add_bf16_tensor("v.blk.0.attn_q.weight", &[64, 64], 12);
     b.add_f16_tensor("v.patch_embd.weight", &[16, 16, 3, 64], 13);
     let pos_dims: &[u64] = if projector == "gemma4v" { &[64, 8, 2] } else { &[64, 16] };
     if pos_overflow {
         let n: usize = pos_dims.iter().map(|&d| d as usize).product();
         let mut vals = vec![1.0f32; n];
-        vals[0] = 100_000.0; // overflows f16 max (65504)
+        vals[0] = 100_000.0;
         b.add_f32_tensor_vals("v.position_embd.weight", pos_dims, &vals);
     } else {
         b.add_f32_tensor("v.position_embd.weight", pos_dims, 14);
@@ -927,12 +892,10 @@ fn pack_file_with_vision_roundtrip_gemma4_and_qwen35() {
     build_tiny_vision_gguf(&gemma_vis, "gemma4v", 512, false, true);
     build_tiny_vision_gguf(&gemma_vis_ovf, "gemma4v", 512, true, false);
 
-    // Text-only pack has no vision block.
     pack_file(&gemma_txt, &gemma_out_txt, &PackOptions::new(PackProfile::Q4), &mut |_| true).unwrap();
     let ws_txt = WeightSource::open(&gemma_out_txt).unwrap();
     assert!(VisionWeights::from_model(&ws_txt).unwrap().is_none());
 
-    // Gemma 4 + Gemma vision round-trip (position_embd downcast to F16, audio excluded).
     let mut events = Vec::new();
     let summary = pack_file_with_vision(
         &gemma_txt,
@@ -978,7 +941,6 @@ fn pack_file_with_vision_roundtrip_gemma4_and_qwen35() {
         }
     }
 
-    // Overflowing v.position_embd.weight stays F32 byte-for-byte.
     pack_file_with_vision(
         &gemma_txt,
         Some(&gemma_vis_ovf),
@@ -994,7 +956,6 @@ fn pack_file_with_vision_roundtrip_gemma4_and_qwen35() {
     assert!(!is_f16, "overflowing position_embd must remain F32");
     assert_eq!(bytes, src_ovf.raw("v.position_embd.weight").unwrap().0);
 
-    // Qwen3.5 + Qwen vision round-trip.
     let qwen_txt = test_tmp_file("vis_rt_qwen_txt.gguf");
     let qwen_vis = test_tmp_file("vis_rt_qwen_vis.gguf");
     let qwen_out = test_tmp_file("vis_rt_qwen.aegon");
@@ -1170,7 +1131,6 @@ fn write_synthetic_calib_dir(
 
     let rank = (hidden / 4).max(4);
     for l in 0..layers {
-        // Correlated low-rank + noise basis so Hessian has strong off-diagonal structure
         let basis: Vec<f32> = (0..rank * hidden).map(|_| next_norm()).collect();
         let mut x_bytes = Vec::with_capacity(tokens * hidden * 2);
         let mut eids = Vec::with_capacity(tokens * topk);
@@ -1220,7 +1180,6 @@ fn pack_file_qwen4_moe_without_calib_is_byte_identical() {
     let bytes_b = std::fs::read(&out_b).unwrap();
     assert_eq!(bytes_a, bytes_b, "non-calib packing must be deterministic and byte-identical");
 
-    // Independently verify expert 0 of layer 0 matches direct Hadamard + quantize_row_q2_g32_mse
     let src = WeightSource::open(&gguf).unwrap();
     let dst = WeightSource::open(&out_a).unwrap();
     let exp0 = dst.aegon_q2g32_expert(0, 0).unwrap();
@@ -1448,10 +1407,9 @@ fn pack_hf_granite_sharded_and_llama_single_shard_and_bf16() {
     assert!(!ws.has_tensor("blk.0.attn_q_norm.weight"));
     assert!(ws.has_tensor("output.weight"));
 
-    // BF16 profile keeps exact raw BF16 bytes and exposes TensorView::Gguf(BF16)
     let sum_bf16 = pack_file(&dir, &out_bf16, &PackOptions::new(PackProfile::Bf16), &mut |_| true).unwrap();
     assert_eq!(sum_bf16.arch, ModelArch::GqaDense);
-    assert_eq!(sum_bf16.stats.bf16_tensors, 9); // embed + lm_head + 7 trunk
+    assert_eq!(sum_bf16.stats.bf16_tensors, 9);
     let ws_bf16 = WeightSource::open(&out_bf16).unwrap();
     assert!(matches!(
         ws_bf16.matrix("blk.0.attn_q.weight").unwrap(),
@@ -1462,7 +1420,6 @@ fn pack_hf_granite_sharded_and_llama_single_shard_and_bf16() {
         TensorView::Gguf { ggml_type: crate::gguf::GgmlType::BF16, rows: 260, cols: 64, .. }
     ));
 
-    // Single-shard model-00000-of-00001.safetensors without index.json (Llama)
     let llama_cfg = r#"{
             "model_type": "llama",
             "vocab_size": 260,
@@ -1536,7 +1493,6 @@ fn pack_hf_gqa_rejects_unsupported_config_options() {
         assert!(!out.exists());
     }
 
-    // Also reject unexpected bias tensor even when config doesn't set attention_bias=true
     build_tiny_hf_gqa_dir(&dir, &base(""), true, true);
     let err = pack_file(&dir, &out, &PackOptions::new(PackProfile::Q4), &mut |_| true)
         .expect_err("bias tensor must be rejected");
@@ -1571,7 +1527,6 @@ fn repack_synthetic_qwen35_and_gemma4_is_byte_identical() {
 
 #[test]
 fn pack_file_qwen4_moe_with_synthetic_calib_gptq_and_report() {
-    // Build a synthetic Qwen4 MoE GGUF with realistic Gaussian expert weights (hs=128, moe_inter=128)
     let gguf = test_tmp_file("qwen4_moe_gptq.gguf");
     let hs = 128usize;
     let moe_inter = 128usize;
@@ -1671,7 +1626,6 @@ fn pack_file_qwen4_moe_with_synthetic_calib_gptq_and_report() {
         opts_gptq.calib_report = Some(report_path.clone());
         let sum_gptq = pack_file(&gguf, &out_gptq, &opts_gptq, &mut |_| true).unwrap();
 
-        // Exact same archive byte size, stats, and Hadamard flags
         assert_eq!(sum_gptq.output_bytes, sum_rtn.output_bytes);
         assert_eq!(sum_gptq.stats, sum_rtn.stats);
 
@@ -1680,7 +1634,6 @@ fn pack_file_qwen4_moe_with_synthetic_calib_gptq_and_report() {
         let exps_tensor = if use_g64 { "blk.0.exps_q2g64" } else { "blk.0.exps_q2g32" };
         assert_eq!(ws.hadamard_log2(exps_tensor), 6);
 
-        // Verify JSON report parses and GPTQ reduces held-out output error
         let rep_str = std::fs::read_to_string(&report_path).unwrap();
         let rep_json = parse_json(rep_str.as_bytes()).unwrap();
         assert_eq!(rep_json.get("split").and_then(|v| v.as_str()), Some("holdout"));
@@ -1698,7 +1651,6 @@ fn pack_file_qwen4_moe_with_synthetic_calib_gptq_and_report() {
             );
         }
 
-        // Also test --calib-all-tokens (no report, fits all 640 tokens)
         let out_all = test_tmp_file(&format!("qwen4_moe_gptq_all_{tag}.aegon"));
         let mut opts_all = opts_rtn.clone();
         opts_all.calib_dir = Some(calib_dir.clone());
@@ -1789,11 +1741,9 @@ fn pack_file_qwen4_moe_mixed_precision_roundtrip_and_report() {
         b.add_f32_tensor(&format!("blk.{l}.ffn_gate_shexp.weight"), &[hs as u64, moe_inter as u64], s + 15);
         b.add_f32_tensor(&format!("blk.{l}.ffn_up_shexp.weight"), &[hs as u64, moe_inter as u64], s + 16);
         b.add_f32_tensor(&format!("blk.{l}.ffn_down_shexp.weight"), &[moe_inter as u64, hs as u64], s + 17);
-        // Make expert scales vary so both layers get mixed allocations
         let wg = gen_gauss(hs * moe_inter * n_experts, 0.08);
         let wu = gen_gauss(hs * moe_inter * n_experts, 0.08);
         let mut wd = gen_gauss(moe_inter * hs * n_experts, 0.08);
-        // Boost expert 0 in layer 0 and expert 1 in layer 1 so they are clear Q3 winners
         let boost_e = if l == 0 { 0 } else { 1 };
         for v in &mut wd[boost_e * hs * moe_inter..(boost_e + 1) * hs * moe_inter] {
             *v *= 4.0;
@@ -1812,7 +1762,6 @@ fn pack_file_qwen4_moe_mixed_precision_roundtrip_and_report() {
     let out_mix_repacked = test_tmp_file("qwen4_moe_s3mix_repacked.aegon");
     let rep_path = test_tmp_file("qwen4_moe_s3mix_report.json");
 
-    // Reject --moe-mixed without --calib
     let mut bad_opts = PackOptions::new(PackProfile::Q2M);
     bad_opts.moe_mixed_budget = Some(1.00);
     assert!(matches!(
@@ -1835,7 +1784,6 @@ fn pack_file_qwen4_moe_mixed_precision_roundtrip_and_report() {
     .unwrap();
     assert_progress_monotonic_to_one(&events);
 
-    // Also pack legacy (non-4K-aligned) mixed pack and verify repack_aegon_align_4k matches aligned pack byte-for-byte
     let mut opts_leg = opts.clone();
     opts_leg.align_experts_4k = false;
     opts_leg.calib_report = None;
@@ -1891,7 +1839,6 @@ fn pack_file_qwen4_moe_mixed_precision_roundtrip_and_report() {
         total_q2g64 += n_q2;
     }
     assert!(total_q3 > 0 && total_q2g64 > 0);
-    // Boosted experts (L0,E0) and (L1,E1) should be Q3_G32
     assert_eq!(ws.expert_dtype(0, 0).unwrap(), ExpertDType::Q3G32);
     assert_eq!(ws.expert_dtype(1, 1).unwrap(), ExpertDType::Q3G32);
 
@@ -1934,9 +1881,9 @@ fn build_tiny_hf_minicpm5_moe_dir(
     let exp_inter = 64usize;
     let sh_inter = n_shared * exp_inter;
     let vocab = 260usize;
-    let q_rows = 128usize; // gated: 2 * (4 * 16)
-    let kv_dim = 32usize;  // 2 * 16
-    let q_dim = 64usize;   // 4 * 16
+    let q_rows = 128usize;
+    let kv_dim = 32usize;
+    let q_dim = 64usize;
 
     let make_bf16 = |n: usize, seed: usize| -> Vec<u8> {
         let mut out = Vec::with_capacity(n * 2);
@@ -1991,7 +1938,6 @@ fn build_tiny_hf_minicpm5_moe_dir(
         }
     }
 
-    // Split across 2 shards with index.json to test sharded streaming.
     let split = owned.len() / 2;
     let s0 = "model-00001-of-00002.safetensors";
     let s1 = "model-00002-of-00002.safetensors";
@@ -2019,7 +1965,6 @@ fn build_tiny_hf_minicpm5_moe_dir(
 
 #[test]
 fn pack_hf_minicpm5_moe_profiles_and_3d_layout() {
-    // 6 layers: layer 0 dense, layers 1..=5 MoE -> in q3m: edge MoE layers {1,2,4,5} are Q4, middle {3} is Q3!
     let cfg_json = r#"{
             "model_type": "minicpm5_moe",
             "vocab_size": 260,
@@ -2049,7 +1994,6 @@ fn pack_hf_minicpm5_moe_profiles_and_3d_layout() {
     let dir = test_tmp_file("hf_minicpm5_moe");
     build_tiny_hf_minicpm5_moe_dir(&dir, cfg_json, 6, 1, 6, 1, false);
 
-    // 1. Q3M: edge MoE layers (1,2,4,5) Q4, middle (3) Q3; trunk/shared/layer0/head Q4
     let out_q3m = test_tmp_file("hf_minicpm5_moe_q3m.aegon");
     let mut events = Vec::new();
     let sum = pack_file(&dir, &out_q3m, &PackOptions::new(PackProfile::Q3M), &mut |p| {
@@ -2073,7 +2017,6 @@ fn pack_hf_minicpm5_moe_profiles_and_3d_layout() {
     assert_eq!(moe.routed_scaling, 3.66);
     assert_eq!(moe.norm_eps, 1e-20);
 
-    // Layer 0 dense FFN Q4; attention Q4 everywhere
     assert!(ws.has_tensor("blk.0.ffn_gate.weight"));
     assert!(!ws.has_tensor("blk.0.ffn_gate_exps.weight"));
     assert!(!ws.is_q3_g32("blk.0.ffn_gate.weight"));
@@ -2086,7 +2029,6 @@ fn pack_hf_minicpm5_moe_profiles_and_3d_layout() {
         assert_eq!((g.num_experts, g.rows, g.cols, g.had_log2), (6, 64, 64, 0));
         assert_eq!(g.expert_stride % 128, 0);
         assert_eq!(g.bytes.len(), 6 * g.expert_stride);
-        // Every expert addressable by offset via WeightSource::expert_matrix
         for e in 0..6 {
             let v = ws.expert_matrix(&format!("blk.{l}.ffn_down_exps.weight"), e).unwrap();
             match expected_dt {
@@ -2099,7 +2041,6 @@ fn pack_hf_minicpm5_moe_profiles_and_3d_layout() {
         assert_eq!(ws.read_f32_vec(&format!("blk.{l}.exp_probs_b.bias")).unwrap().len(), 6);
     }
 
-    // 2. Q4, Q2M (rotated Q2_G32 experts), and BF16 profiles
     let out_q4 = test_tmp_file("hf_minicpm5_moe_q4.aegon");
     pack_file(&dir, &out_q4, &PackOptions::new(PackProfile::Q4), &mut |_| true).unwrap();
     let ws_q4 = WeightSource::open(&out_q4).unwrap();
@@ -2194,7 +2135,6 @@ fn pack_hf_minicpm5_moe_rejects_unsupported_configs_and_biases() {
         assert!(matches!(err, PackError::Format(_)), "case {i}: {err:?}");
     }
 
-    // Extra .bias tensor rejected even when config has valid options
     build_tiny_hf_minicpm5_moe_dir(&dir, &base(""), 2, 1, 4, 1, true);
     let err = pack_file(&dir, &out, &PackOptions::new(PackProfile::Q4), &mut |_| true)
         .expect_err("extra .bias tensor must be rejected");
@@ -2228,7 +2168,6 @@ fn build_tiny_hf_lfm3_dir(dir: &Path, config_json: &str, extra_conv_bias: bool) 
         }
         out
     };
-    // Distinctive per-row values for Q/K and per-element values for q_norm/k_norm to test permutation!
     let make_tagged_rows_bf16 = |rows: usize, cols: usize| -> Vec<u8> {
         let mut out = Vec::with_capacity(rows * cols * 2);
         for r in 0..rows {
@@ -2253,7 +2192,6 @@ fn build_tiny_hf_lfm3_dir(dir: &Path, config_json: &str, extra_conv_bias: bool) 
     owned.push(("model.embed_tokens.weight".into(), "BF16".into(), vec![vocab as u64, hs as u64], make_bf16(vocab * hs, 1)));
     owned.push(("model.embedding_norm.weight".into(), "BF16".into(), vec![hs as u64], make_bf16(hs, 2)));
 
-    // 4 layers: conv, full_attention, sliding_attention, conv
     let kinds = ["conv", "full_attention", "sliding_attention", "conv"];
     for (l, &k) in kinds.iter().enumerate() {
         let p = format!("model.layers.{l}");
@@ -2321,8 +2259,6 @@ fn pack_hf_lfm3_reorder_and_config_validation() {
     assert_eq!(cm.sliding_window, 256);
     assert_eq!(cm.sliding_rope_theta, 10000.0);
 
-    // Full-attention layer 1 q_norm/k_norm ARE reordered [0..4, 8..12, 4..8, 12..16];
-    // Sliding-attention layer 2 q_norm/k_norm are NOT reordered!
     let perm = [0usize, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15];
     let qn_full = ws.read_f32_vec("blk.1.attn_q_norm.weight").unwrap();
     let qn_slide = ws.read_f32_vec("blk.2.attn_q_norm.weight").unwrap();
@@ -2332,7 +2268,6 @@ fn pack_hf_lfm3_reorder_and_config_validation() {
         assert_eq!(qn_full[d], expected_full, "full q_norm[{d}]");
         assert_eq!(qn_slide[d], expected_slide, "slide q_norm[{d}]");
     }
-    // Full-attention layer 1 attn_q rows are reordered per head; layer 2 is untouched
     let mut row = vec![0.0f32; 64];
     for h in 0..4 {
         for d in 0..16 {
@@ -2349,7 +2284,6 @@ fn pack_hf_lfm3_reorder_and_config_validation() {
     assert_eq!(ws.read_f32_vec("blk.1.post_op_norm.weight").unwrap().len(), 64);
     assert_eq!(ws.read_f32_vec("blk.1.post_ffn_norm.weight").unwrap().len(), 64);
 
-    // Rejection tests: conv_bias=true, bad rope_type, extra conv bias tensor
     let bad_conv_bias = valid_cfg.replace("\"conv_bias\": false", "\"conv_bias\": true");
     let bad_rope = valid_cfg.replace("\"rope_type\": \"default\"", "\"rope_type\": \"yarn\"");
     let out_bad = test_tmp_file("hf_lfm3_bad.aegon");
@@ -2452,13 +2386,11 @@ fn pack_hf_lfm2_moe_profiles_and_validation() {
     assert_eq!(moe.norm_eps, 1e-6);
     assert_eq!(moe.routed_scaling, 1.0);
     assert_eq!(cfg.conv_mix.as_ref().unwrap().conv_kernel, 3);
-    // Edge MoE layers (1,2,4,5) Q4; middle MoE layer (3) Q3
     assert_eq!(ws.aegon_expert_tensor("blk.1.ffn_gate_exps.weight").unwrap().dtype, DType::Q4G32);
     assert_eq!(ws.aegon_expert_tensor("blk.3.ffn_gate_exps.weight").unwrap().dtype, DType::Q3G32);
     assert_eq!(ws.aegon_expert_tensor("blk.5.ffn_gate_exps.weight").unwrap().dtype, DType::Q4G32);
     assert!(!ws.has_tensor("blk.3.ffn_gate_shexp.weight"));
 
-    // Reject norm_topk_prob=false
     std::fs::write(dir.join("config.json"), cfg_json.replace("\"norm_topk_prob\": true", "\"norm_topk_prob\": false")).unwrap();
     let out_bad = test_tmp_file("hf_lfm2_moe_bad.aegon");
     assert!(pack_file(&dir, &out_bad, &PackOptions::new(PackProfile::Q4), &mut |_| true).is_err());
@@ -2474,7 +2406,6 @@ fn pack_and_repack_qwen4_moe_4k_alignment_roundtrip() {
     let gguf = test_tmp_file("qwen4_moe_align4k.gguf");
     build_tiny_qwen4_moe_gguf(&gguf);
 
-    // Test both Q2_G32 (unrotated Q4 profile), Q2_G64 (Q3M profile), and rotated Q2_G32 (Q2M profile)
     for (tag, profile, moe_g64) in [
         ("q2g32", PackProfile::Q4, false),
         ("q2g64", PackProfile::Q3M, true),
@@ -2500,7 +2431,6 @@ fn pack_and_repack_qwen4_moe_4k_alignment_roundtrip() {
         assert_eq!(rep_sum.aligned_expert_tensors, 2);
         assert_eq!(rep_sum.total_experts_verified, 20);
 
-        // Idempotency: repacking an already-aligned archive succeeds and matches byte-for-byte
         let rep_sum2 = repack_aegon_align_4k(&repacked_path, &repacked2_path, true, false).unwrap();
         assert_eq!(rep_sum2.output_bytes, rep_sum.output_bytes);
         assert_eq!(
@@ -2508,14 +2438,12 @@ fn pack_and_repack_qwen4_moe_4k_alignment_roundtrip() {
             std::fs::read(&repacked2_path).unwrap()
         );
 
-        // Freshly packed aligned file and repacked legacy file must be byte-for-byte identical!
         assert_eq!(
             std::fs::read(&aligned_path).unwrap(),
             std::fs::read(&repacked_path).unwrap(),
             "aligned pack and repacked legacy archive diverged for {tag}"
         );
 
-        // Reject overwriting source in place
         assert!(repack_aegon_align_4k(&legacy_path, &legacy_path, true, false).is_err());
 
         let ws_legacy = WeightSource::open(&legacy_path).unwrap();
@@ -2531,7 +2459,6 @@ fn pack_and_repack_qwen4_moe_4k_alignment_roundtrip() {
             assert_eq!(ws_aligned.hadamard_log2(&tname), exp_had);
             assert_eq!(ws_repacked.hadamard_log2(&tname), exp_had);
 
-            // Inspect raw TensorEntry flags and padding on aligned file
             if let WeightSource::Aegon(af_leg) = &ws_legacy {
                 let (el, _) = af_leg.tensor(&tname).unwrap();
                 assert!(!el.is_expert_align_4k());
@@ -2568,7 +2495,6 @@ fn pack_and_repack_qwen4_moe_4k_alignment_roundtrip() {
                     align_up(loc_leg.payload_len as u64, EXPERT_ALIGN)
                 );
 
-                // Payload slices returned by legacy and aligned loaders must be byte-identical
                 let (s_leg, s_al, s_rep) = if moe_g64 {
                     (
                         ws_legacy.aegon_q2g64_expert(l, eid).unwrap(),
@@ -2597,7 +2523,6 @@ fn pack_and_repack_qwen4_moe_4k_alignment_roundtrip() {
 
 #[test]
 fn pack_hf_gqa_dense_moe_stage3_gptq_mixed_estimator_and_repack() {
-    // 4 layers: layer 0 dense, layers 1..4 MoE (6 experts, top_k=2, hs=64, exp_inter=64)
     let cfg_json = r#"{
             "model_type": "minicpm5_moe",
             "vocab_size": 260,
@@ -2627,7 +2552,6 @@ fn pack_hf_gqa_dense_moe_stage3_gptq_mixed_estimator_and_repack() {
     let dir = test_tmp_file("hf_gqa_moe_stage3");
     build_tiny_hf_minicpm5_moe_dir(&dir, cfg_json, 4, 1, 6, 1, false);
 
-    // 1. Estimator works for GqaDense-MoE across budgets 1.0 / 1.15 / 1.3 / 1.4 (all-Q3)
     let mut prev_bytes = 0u64;
     for (budget, expect_mixed) in [(1.00, true), (1.15, true), (1.30, true), (1.40, false)] {
         let mut opts = PackOptions::new(PackProfile::Q2M);
@@ -2645,8 +2569,6 @@ fn pack_hf_gqa_dense_moe_stage3_gptq_mixed_estimator_and_repack() {
         }
     }
 
-    // 2. Build synthetic calibration capture omitting layer00.* (first_moe_layer=1),
-    //    with topk=2, experts=6, layers=4, and routing weights scaled by 3.66.
     let calib_dir = test_tmp_file("hf_gqa_moe_stage3_calib");
     let _ = std::fs::remove_dir_all(&calib_dir);
     std::fs::create_dir_all(&calib_dir).unwrap();
@@ -2670,7 +2592,6 @@ fn pack_hf_gqa_dense_moe_stage3_gptq_mixed_estimator_and_repack() {
         let mut xb = Vec::with_capacity(n_tok * hs * 2);
         let mut eb = Vec::with_capacity(n_tok * topk);
         let mut wb = Vec::with_capacity(n_tok * topk * 2);
-        // Correlated low-rank + strong-channel activations so GPTQ beats RTN substantially.
         let mut basis = vec![0.0f32; 8 * hs];
         for v in &mut basis {
             *v = next_f();
@@ -2690,7 +2611,6 @@ fn pack_hf_gqa_dense_moe_stage3_gptq_mixed_estimator_and_repack() {
             let e1 = ((t + l + 3) % num_experts) as u8;
             eb.push(e0);
             eb.push(e1);
-            // Final multipliers including 3.66 scaling
             wb.extend_from_slice(&f32_to_f16(0.65 * 3.66).to_le_bytes());
             wb.extend_from_slice(&f32_to_f16(0.35 * 3.66).to_le_bytes());
         }
@@ -2701,7 +2621,6 @@ fn pack_hf_gqa_dense_moe_stage3_gptq_mixed_estimator_and_repack() {
     }
     assert!(!calib_dir.join("layer00.x.f16").exists());
 
-    // 3. Calibrated GPTQ pack with report lowers FFN e2e error vs RTN
     let out_gptq = test_tmp_file("hf_gqa_moe_stage3_gptq.aegon");
     let rep_path = test_tmp_file("hf_gqa_moe_stage3_report.json");
     let mut opts_gptq = PackOptions::new(PackProfile::Q2M);
@@ -2720,7 +2639,6 @@ fn pack_hf_gqa_dense_moe_stage3_gptq_mixed_estimator_and_repack() {
     );
     assert_eq!(rep_val.get("layers").unwrap().as_arr().unwrap().len(), 3);
 
-    // 4. Mixed pack (budget=1.15, 4K-aligned & legacy) + repack roundtrip
     let out_mix_4k = test_tmp_file("hf_gqa_moe_stage3_mix_4k.aegon");
     let out_mix_leg = test_tmp_file("hf_gqa_moe_stage3_mix_leg.aegon");
     let out_mix_repack_same = test_tmp_file("hf_gqa_moe_stage3_mix_repack_same.aegon");
@@ -2765,7 +2683,6 @@ fn pack_hf_gqa_dense_moe_stage3_gptq_mixed_estimator_and_repack() {
     assert_eq!(total_q3, 9, "budget=1.15 on 18 experts should upgrade 50% (9) to Q3_G32");
     assert_eq!(total_q2, 9);
 
-    // repack copies already-4K-aligned new-layout pack unchanged, and converts legacy to match 4K byte-for-byte
     let rep_same = repack_aegon_align_4k(&out_mix_4k, &out_mix_repack_same, true, false).unwrap();
     assert_eq!(rep_same.input_bytes, rep_same.output_bytes);
     assert_eq!(
@@ -2780,7 +2697,6 @@ fn pack_hf_gqa_dense_moe_stage3_gptq_mixed_estimator_and_repack() {
         "repack of legacy new-layout pack must match 4K-aligned pack byte-for-byte"
     );
 
-    // 5. All-Q3 budget (1.40x) upgrades all 18 experts to Q3_G32 and omits blk.L.exps_map
     let out_all_q3 = test_tmp_file("hf_gqa_moe_stage3_allq3.aegon");
     let mut opts_all_q3 = opts_mix.clone();
     opts_all_q3.moe_mixed_budget = Some(1.40);
@@ -2791,7 +2707,6 @@ fn pack_hf_gqa_dense_moe_stage3_gptq_mixed_estimator_and_repack() {
         assert!(!ws_q3.has_tensor(&format!("blk.{l}.exps_map")));
     }
 
-    // 6. Old 3D pack still works through repack_aegon_align_4k
     let out_old_3d = test_tmp_file("hf_gqa_moe_stage3_old3d.aegon");
     let out_old_3d_rep = test_tmp_file("hf_gqa_moe_stage3_old3d_rep.aegon");
     pack_file(&dir, &out_old_3d, &PackOptions::new(PackProfile::Q3M), &mut |_| true).unwrap();
@@ -2820,7 +2735,6 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
     use crate::gptq::write_triu_f64_hessian;
     use crate::quant::dequantize_row_q4_g32;
 
-    // 4 layers: layer 0 dense, layers 1..4 MoE (6 experts, top_k=2, hs=64, attn_o=64, inter=128, exp=64, shared=64)
     let cfg_json = r#"{
             "model_type": "minicpm5_moe",
             "vocab_size": 260,
@@ -2850,7 +2764,6 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
     let dir = test_tmp_file("hf_gqa_moe_trunk_gptq");
     build_tiny_hf_minicpm5_moe_dir(&dir, cfg_json, 4, 1, 6, 1, false);
 
-    // 1. Build base mixed pack (Q2_G64 + Q3_G32 experts, unrotated RTN trunk) via calib
     let calib_dir = test_tmp_file("hf_gqa_moe_trunk_gptq_calib");
     let _ = std::fs::remove_dir_all(&calib_dir);
     let th_dir = calib_dir.join("trunk_hess");
@@ -2891,7 +2804,6 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
         std::fs::write(calib_dir.join(format!("{pfx}.w.f16")), wb).unwrap();
     }
 
-    // Helper to create strongly correlated SPD Hessian H = (1/M) X^T X
     let mut make_corr_hess = |cols: usize| -> Vec<f64> {
         let m = cols * 3;
         let mut basis = vec![0.0f64; 4 * cols];
@@ -2949,7 +2861,6 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
     let h_lm = make_corr_hess(64);
     write_triu_f64_hessian(&th_dir.join("lm_head_in.triu.f64"), &h_lm, 64).unwrap();
 
-    // Pack base mixed archive (unrotated RTN trunk)
     let out_base = test_tmp_file("hf_gqa_moe_trunk_base.aegon");
     let mut opts_base = PackOptions::new(PackProfile::Q2M);
     opts_base.calib_dir = Some(calib_dir.clone());
@@ -2958,7 +2869,6 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
     opts_base.moe_mixed_pin_super = 1;
     pack_file(&dir, &out_base, &opts_base, &mut |_| true).unwrap();
 
-    // 2. Pack trunk GPTQ (unrotated, had=0) + copy experts from base
     let out_t0 = test_tmp_file("hf_gqa_moe_trunk_t0.aegon");
     let mut opts_t0 = PackOptions::new(PackProfile::Q2M);
     opts_t0.calib_dir = Some(calib_dir.clone());
@@ -2967,7 +2877,6 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
     opts_t0.copy_experts_from = Some(out_base.clone());
     pack_file(&dir, &out_t0, &opts_t0, &mut |_| true).unwrap();
 
-    // 3. Pack trunk GPTQ + Had64 (had=6) + copy experts from base
     let out_t64 = test_tmp_file("hf_gqa_moe_trunk_t64.aegon");
     let mut opts_t64 = PackOptions::new(PackProfile::Q2M);
     opts_t64.calib_dir = Some(calib_dir.clone());
@@ -2978,12 +2887,10 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
     assert!(est_t64.estimated_payload_bytes > 0);
     pack_file(&dir, &out_t64, &opts_t64, &mut |_| true).unwrap();
 
-    // Verify flags & exact byte-for-byte expert copy
     let af_base = AegonFile::open(&out_base).unwrap();
     let af_t0 = AegonFile::open(&out_t0).unwrap();
     let af_t64 = AegonFile::open(&out_t64).unwrap();
 
-    // lm_head is ALWAYS unrotated
     assert_eq!(af_t0.tensor("output.weight").unwrap().0.had_log2(), 0);
     assert_eq!(af_t64.tensor("output.weight").unwrap().0.had_log2(), 0);
 
@@ -3006,7 +2913,6 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
                 assert_eq!(af_t0.tensor(&name).unwrap().0.had_log2(), 0);
                 assert_eq!(af_t64.tensor(&name).unwrap().0.had_log2(), 6, "{name}");
             }
-            // Byte-for-byte expert records & exps_map copy
             for fmt in ExpertDType::ALL {
                 let name = fmt.tensor_name(l);
                 match af_base.tensor(&name) {
@@ -3035,7 +2941,6 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
         }
     }
 
-    // Verify GPTQ (both t0 and t64) strictly lowers weighted output MSE vs RTN on blk.0.attn_k & lm_head
     let shards = StShardSet::open(&dir).unwrap();
     let eval_q4_mse = |af: &AegonFile, aegon_name: &str, hf_name: &str, h: &[f64]| -> f64 {
         let (e, b) = af.tensor(aegon_name).unwrap();
@@ -3059,7 +2964,6 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
                 &mut row_q,
             );
             if had > 0 {
-                // W_rot = W R => deq W = W_rot R (R is symmetric orthogonal)
                 fwht_inplace(&mut row_q, had);
             }
             for c in 0..cols {
@@ -3085,21 +2989,16 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
     let mse_lm_t64 = eval_q4_mse(&af_t64, "output.weight", "lm_head.weight", &h_lm);
     assert!(mse_lm_t64 < mse_lm_rtn * 0.80, "lm_head GPTQ MSE {mse_lm_t64:.3e} vs RTN {mse_lm_rtn:.3e}");
 
-    // 4. Negative validation checks
     let out_bad = test_tmp_file("hf_gqa_moe_trunk_bad.aegon");
-    // (a) trunk_had_log2 without trunk_gptq
     let mut bad1 = PackOptions::new(PackProfile::Q2M);
     bad1.trunk_had_log2 = 6;
     assert!(pack_file(&dir, &out_bad, &bad1, &mut |_| true).is_err());
-    // (b) copy_experts_from combined with moe_mixed_budget
     let mut bad2 = opts_t64.clone();
     bad2.moe_mixed_budget = Some(1.0);
     assert!(pack_file(&dir, &out_bad, &bad2, &mut |_| true).is_err());
-    // (c) copy_experts_from alignment mismatch (source is 4K, requested legacy)
     let mut bad3 = opts_t64.clone();
     bad3.align_experts_4k = false;
     assert!(pack_file(&dir, &out_bad, &bad3, &mut |_| true).is_err());
-    // (d) copy_experts_from mismatched model dimensions (num_experts=4 vs 6)
     let cfg_mismatch = cfg_json.replace("\"n_routed_experts\": 6", "\"n_routed_experts\": 4");
     let dir_mm = test_tmp_file("hf_gqa_moe_trunk_mm");
     build_tiny_hf_minicpm5_moe_dir(&dir_mm, &cfg_mismatch, 4, 1, 4, 1, false);
@@ -3107,7 +3006,6 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
     bad4.copy_experts_from = Some(out_base.clone());
     assert!(pack_file(&dir_mm, &out_bad, &bad4, &mut |_| true).is_err());
 
-    // (e) unfactorizable (all-zero) trunk Hessian errors naming the Hessian file (never silently falls back to RTN)
     write_triu_f64_hessian(&th_dir.join("layer00.attn_in.triu.f64"), &vec![0.0f64; 64 * 64], 64).unwrap();
     let err_bad_h = pack_file(&dir, &out_bad, &opts_t64, &mut |_| true).unwrap_err();
     let err_bad_h_msg = err_bad_h.to_string();
@@ -3116,13 +3014,10 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
         "expected trunk Hessian error to name layer00.attn_in.triu.f64, got: {err_bad_h_msg}"
     );
 
-    // (f) --moe-mixed-per-layer end-to-end packing (equal Q3 counts + remainder rule) and flag conflicts
     let out_per_layer = test_tmp_file("hf_gqa_moe_per_layer.aegon");
     let mut opts_pl = PackOptions::new(PackProfile::Q2M);
     opts_pl.calib_dir = Some(calib_dir.clone());
     opts_pl.calib_holdout = Some(false);
-    // 3 MoE layers × 6 experts = 18 experts; each upgrade adds 0.5/18x.
-    // budget = 0.90 + 10/36 + 1e-6 -> 10 Q3 total => L1: 4, L2: 3, L3: 3
     opts_pl.moe_mixed_budget = Some(0.90 + 10.0 / 36.0 + 1e-4);
     opts_pl.moe_mixed_per_layer = true;
     opts_pl.moe_mixed_pin_super = 0;
@@ -3141,11 +3036,9 @@ fn pack_hf_gqa_dense_moe_trunk_gptq_had64_and_copy_experts() {
     assert_eq!(q3_counts, vec![4, 3, 3], "expected equal Q3 counts with remainder on L1");
     let _ = std::fs::remove_file(&out_per_layer);
 
-    // Flag conflict: --moe-mixed-per-layer + --moe-mixed-layer-norm rejected
     let mut bad_pl_ln = opts_pl.clone();
     bad_pl_ln.moe_mixed_layer_norm = true;
     assert!(pack_file(&dir, &out_bad, &bad_pl_ln, &mut |_| true).is_err());
-    // Flag conflict: --moe-mixed-per-layer without --moe-mixed rejected
     let mut bad_pl_nobudget = PackOptions::new(PackProfile::Q2M);
     bad_pl_nobudget.moe_mixed_per_layer = true;
     assert!(pack_file(&dir, &out_bad, &bad_pl_nobudget, &mut |_| true).is_err());

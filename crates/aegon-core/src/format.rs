@@ -1,12 +1,3 @@
-//! `.aegon` v1 zero-copy mmap container format.
-//!
-//! Layout:
-//! - Bytes [0..4096): FileHeader (little-endian, 4KB aligned)
-//! - Tensor table: `tensor_count` * 128-byte `TensorEntry`
-//! - Config JSON + Tokenizer JSON blobs (128-byte aligned)
-//! - Tensor payload region: every tensor starts on a 128-byte boundary for direct HVX/NEON/Vulkan loads
-//!   (4096-byte boundary when `TENSOR_FLAG_EXPERT_ALIGN_4K` is set).
-
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -16,8 +7,6 @@ pub const AEGON_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 4096;
 pub const TENSOR_ENTRY_SIZE: usize = 128;
 pub const DATA_ALIGN: u64 = 128;
-/// 4 KiB alignment used for MoE expert tensors and per-expert strides so each expert
-/// can be fetched with a single `O_DIRECT` pread.
 pub const EXPERT_ALIGN: u64 = 4096;
 
 #[repr(u32)]
@@ -26,7 +15,6 @@ pub enum ArchId {
     Gemma4Text = 1,
     QwenDense = 2,
     QwenMoE = 3,
-    /// Generic GQA + SwiGLU decoder (Llama, Granite); config is a `Qwen35Config` JSON.
     GqaDense = 4,
 }
 
@@ -48,21 +36,11 @@ pub enum DType {
     F32 = 0,
     F16 = 1,
     BF16 = 2,
-    /// Group-32 symmetric 8-bit SoA: qs [rows, cols] i8 (128B aligned) + scales [rows, cols/32] f16
     Q8G32 = 3,
-    /// Group-32 symmetric 4-bit SoA: qs [rows, cols/2] u8 (low=el 0..15, high=el 16..31, u4=q+8)
-    /// followed by 128B-aligned scales [rows, cols/32] f16.
     Q4G32 = 4,
-    /// Group-32 symmetric 2.5 bpw SoA: qs [rows, cols/4] u8 followed by 128B-aligned scales f16.
     Q2G32 = 5,
-    /// Group-32 symmetric 3.5 bpw 3-plane SoA:
-    /// - lo2 [rows, cols/4] u8 (128B aligned)
-    /// - hi1 [rows, cols/8] u8 nibble-paired (128B aligned)
-    /// - scales [rows, cols/32] f16 LE (128B aligned)
     Q3G32 = 6,
-    /// Group-64 symmetric 2.25 bpw SoA: qs [rows, cols/4] u8 followed by 128B-aligned scales [rows, cols/64] f16 LE.
     Q2G64 = 7,
-    /// Little-endian unsigned 16-bit integer lookup/index table (e.g. `blk.L.exps_map`).
     U16 = 8,
 }
 
@@ -83,9 +61,6 @@ impl DType {
     }
 }
 
-/// Per-expert quantization format for Qwen4 MoE routed experts in `.aegon` archives.
-///
-/// Discriminants match the 2-bit `fmt_id` in `blk.L.exps_map` entries (`(fmt_id << 14) | local_idx`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExpertDType {
@@ -149,7 +124,6 @@ impl ExpertDType {
         format!("blk.{layer}.{}", self.tensor_suffix())
     }
 
-    /// Byte size of one `[rows, cols]` SoA matrix in this format.
     #[inline]
     pub fn matrix_bytes(self, rows: usize, cols: usize) -> usize {
         match self {
@@ -160,29 +134,24 @@ impl ExpertDType {
         }
     }
 
-    /// Byte size of the `gate` (`[inter, hs]`) or `up` (`[inter, hs]`) matrix in an expert record.
     #[inline]
     pub fn gate_bytes(self, hs: usize, inter: usize) -> usize {
         self.matrix_bytes(inter, hs)
     }
 
-    /// Byte size of the `down` (`[hs, inter]`) matrix in an expert record.
     #[inline]
     pub fn down_bytes(self, hs: usize, inter: usize) -> usize {
         self.matrix_bytes(hs, inter)
     }
 
-    /// Total byte size of one expert record (`gate | up | down`) for `(hs, inter)`.
     #[inline]
     pub fn record_bytes(self, hs: usize, inter: usize) -> usize {
         2 * self.matrix_bytes(inter, hs) + self.matrix_bytes(hs, inter)
     }
 }
 
-/// Maximum local expert index representable in the 14-bit field of `blk.L.exps_map`.
 pub const EXPS_MAP_MAX_LOCAL_IDX: usize = 0x3FFF;
 
-/// Encode a `blk.L.exps_map` `u16` entry: `(fmt_id << 14) | local_idx`.
 #[inline]
 pub fn encode_expert_map_entry(dtype: ExpertDType, local_idx: usize) -> Result<u16, String> {
     if local_idx > EXPS_MAP_MAX_LOCAL_IDX {
@@ -193,7 +162,6 @@ pub fn encode_expert_map_entry(dtype: ExpertDType, local_idx: usize) -> Result<u
     Ok(((dtype.fmt_id() as u16) << 14) | (local_idx as u16))
 }
 
-/// Decode a `blk.L.exps_map` `u16` entry into `(ExpertDType, local_idx)`.
 #[inline]
 pub fn decode_expert_map_entry(entry: u16) -> (ExpertDType, usize) {
     let fmt_id = (entry >> 14) as u8;
@@ -202,13 +170,8 @@ pub fn decode_expert_map_entry(entry: u16) -> (ExpertDType, usize) {
     (dtype, local_idx)
 }
 
-/// Low 4 bits of `TensorEntry::flags` encode the Hadamard rotation `log2(block_size)` (0, 6, or 7).
 pub const TENSOR_FLAG_HAD_MASK: u32 = 0x0f;
-/// Bit 4 of `TensorEntry::flags`: tensor starts on a 4 KiB (`EXPERT_ALIGN`) file offset and
-/// per-expert stride (`shape[1]` for 2D `exps_q2g*`, or `data_size / shape[0]` for 3D `*_exps.weight`)
-/// is padded up to a 4 KiB multiple with trailing zero bytes so each expert is `O_DIRECT`-ready.
 pub const TENSOR_FLAG_EXPERT_ALIGN_4K: u32 = 1 << 4;
-/// Mask of all currently defined `TensorEntry::flags` bits.
 pub const TENSOR_FLAG_VALID_MASK: u32 = TENSOR_FLAG_HAD_MASK | TENSOR_FLAG_EXPERT_ALIGN_4K;
 
 const _: () = {
@@ -244,10 +207,6 @@ const _: () = {
     }
 };
 
-/// Validate `TensorEntry::flags`:
-/// - bits `[3:0]` = `had_log2` must be `0` (none), `6` (B=64), or `7` (B=128)
-/// - bit `4` = `TENSOR_FLAG_EXPERT_ALIGN_4K`
-/// - bits `[31:5]` are reserved and must be `0`.
 #[inline]
 pub fn validate_tensor_flags(flags: u32) -> Result<(), String> {
     if (flags & !TENSOR_FLAG_VALID_MASK) != 0 {
@@ -284,13 +243,11 @@ pub struct TensorEntry {
 }
 
 impl TensorEntry {
-    /// Returns the Hadamard rotation `log2(block_size)` encoded in `flags[3:0]` (0 = unrotated, 6 = B64, 7 = B128).
     #[inline]
     pub fn had_log2(&self) -> u32 {
         self.flags & TENSOR_FLAG_HAD_MASK
     }
 
-    /// Returns true when this tensor uses 4 KiB-aligned file offsets and per-expert strides.
     #[inline]
     pub fn is_expert_align_4k(&self) -> bool {
         (self.flags & TENSOR_FLAG_EXPERT_ALIGN_4K) != 0
@@ -381,8 +338,6 @@ pub const fn align_up(v: u64, align: u64) -> u64 {
     (v + align - 1) & !(align - 1)
 }
 
-/// Parsed header with raw `arch_id` (used by container-level tools like the repacker so
-/// archives from newer branches with additional `ArchId`s can still be streamed safely).
 #[derive(Debug, Clone, Copy)]
 pub struct RawFileHeader {
     pub version: u32,
@@ -472,7 +427,6 @@ impl FileHeader {
     }
 }
 
-/// Zero-dependency POSIX `mmap` wrapper for zero-copy `.aegon` weight access.
 pub struct MmapFile {
     ptr: *mut u8,
     len: usize,
@@ -559,15 +513,12 @@ pub(crate) struct LayerExpertTable {
     pub slots: Vec<ExpertSlot>,
 }
 
-/// Parsed zero-copy `.aegon` archive backed by `mmap`.
 pub struct AegonFile {
     pub mmap: MmapFile,
     pub header: FileHeader,
     pub tensors: Vec<TensorEntry>,
     tensor_map: std::collections::HashMap<String, usize>,
     path: PathBuf,
-    /// Precomputed `(hidden_size, expert_intermediate_size)` for MoE archives
-    /// (`ArchId::QwenMoE` and `ArchId::GqaDense` with `cfg.moe`), parsed once at open time.
     moe_expert_dims: Option<(usize, usize)>,
     pub(crate) moe_experts: std::collections::HashMap<usize, LayerExpertTable>,
     pub(crate) max_expert_bytes: usize,
@@ -597,8 +548,6 @@ fn build_moe_expert_index(
     ),
     String,
 > {
-    // Parse MoE dimensions once for payload length & validation (`ArchId::QwenMoE` and
-    // `ArchId::GqaDense` with `cfg.moe`).
     struct MoeCfgCheck {
         num_experts: usize,
         hidden_size: usize,
@@ -645,7 +594,6 @@ fn build_moe_expert_index(
     };
     let moe_expert_dims = cfg_check.as_ref().map(|c| (c.hidden_size, c.expert_inter));
 
-    // Collect all layers that mention any blk.L.exps_* tensor.
     #[derive(Default)]
     struct RawLayer {
         fmts: [Option<usize>; 4],
@@ -687,7 +635,6 @@ fn build_moe_expert_index(
                 ));
             }
         }
-        // (n_rows, payload_len, padded_stride, data_offset)
         let mut present: [Option<(usize, usize, usize, u64)>; 4] = [None; 4];
         let mut present_count = 0usize;
         let mut total_rows = 0usize;
@@ -972,8 +919,6 @@ impl AegonFile {
         &self.path
     }
 
-    /// Unpadded `gate + up + down` byte length for one MoE expert of `dtype`,
-    /// derived once from the archive's `Qwen4MoeConfig` or `Qwen35Config::moe`.
     #[inline]
     pub fn moe_expert_payload_bytes(&self, dtype: DType) -> Option<usize> {
         let (hs, inter) = self.moe_expert_dims?;
@@ -986,7 +931,6 @@ impl AegonFile {
         }
     }
 
-    /// Returns true if any tensor in the archive carries `TENSOR_FLAG_EXPERT_ALIGN_4K`.
     pub fn has_aligned_4k_experts(&self) -> bool {
         self.tensors.iter().any(|t| t.is_expert_align_4k())
     }
@@ -1028,7 +972,6 @@ impl AegonFile {
     }
 }
 
-/// Streaming writer for creating `.aegon` v1 files without holding the full model in RAM.
 pub struct AegonWriter {
     file: File,
     arch_id: ArchId,
@@ -1043,7 +986,6 @@ pub struct AegonWriter {
 impl AegonWriter {
     pub fn create(path: &Path, arch_id: ArchId, config_json: &[u8], tokenizer_json: &[u8]) -> Result<Self, String> {
         let mut file = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-        // Reserve 4 KB header
         let zeros = [0u8; HEADER_SIZE];
         file.write_all(&zeros).map_err(|e| e.to_string())?;
         let mut cursor = HEADER_SIZE as u64;
@@ -1130,7 +1072,6 @@ impl AegonWriter {
         Ok(())
     }
 
-    /// Stream a large tensor (like 2.8B PLE table) row-by-row without allocating the whole tensor in RAM.
     pub fn begin_streaming_tensor(&mut self, name: &str, dtype: DType, shape: &[u64]) -> Result<usize, String> {
         self.begin_streaming_tensor_with_flags(name, dtype, shape, 0)
     }
@@ -1210,7 +1151,6 @@ impl AegonWriter {
     }
 }
 
-/// Helper to read a slice of bytes from a file at offset.
 pub fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), String> {
     file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     file.read_exact(buf).map_err(|e| e.to_string())
@@ -1222,7 +1162,6 @@ mod tests {
 
     #[test]
     fn tensor_entry_legacy_zero_flags_and_roundtrip() {
-        // Legacy entry with bytes [120..128) all zero decodes with flags == 0 and had_log2() == 0
         let mut raw = [0u8; TENSOR_ENTRY_SIZE];
         raw[..7].copy_from_slice(b"l0.gate");
         raw[64..68].copy_from_slice(&(DType::Q4G32 as u32).to_le_bytes());
@@ -1240,7 +1179,6 @@ mod tests {
         assert_eq!(decoded.had_log2(), 0);
         assert_eq!(decoded.encode(), raw);
 
-        // Round-trip valid flags (0, 6, 7, and combinations with EXPERT_ALIGN_4K) and DType::Q2G64 = 7
         assert_eq!(DType::Q2G64 as u32, 7);
         assert_eq!(DType::from_u32(7).unwrap(), DType::Q2G64);
         for &fl in &[
@@ -1270,7 +1208,6 @@ mod tests {
             assert_eq!(dec.dtype, DType::Q2G64);
         }
 
-        // Reject invalid had_log2 and nonzero reserved bits (bit 5+)
         for &bad in &[1u32, 2, 5, 8, 15, 1 << 5, (1 << 5) | 6, 0x8000_0000] {
             let mut bad_raw = raw;
             bad_raw[120..124].copy_from_slice(&bad.to_le_bytes());
@@ -1280,7 +1217,6 @@ mod tests {
             );
         }
 
-        // Reject EXPERT_ALIGN_4K with unaligned data_offset or unaligned expert stride
         {
             let bad_off = TensorEntry {
                 name: "blk.0.exps_q2g64".into(),
@@ -1373,7 +1309,6 @@ mod tests {
         ));
         let payload = vec![0u8; 16];
 
-        // 1. Writer accepts 63-byte name and rejects 64-byte name (both add_tensor & streaming).
         let p_ok = base.with_extension("ok.aegon");
         {
             let mut wr = AegonWriter::create(&p_ok, ArchId::QwenDense, b"{}", b"").unwrap();
@@ -1388,7 +1323,6 @@ mod tests {
         let ok_bytes = std::fs::read(&p_ok).unwrap();
         let _ = std::fs::remove_file(&p_ok);
 
-        // 2. TensorEntry::decode rejects ndim > 4.
         let bad_ndim = TensorEntry {
             name: "x".into(),
             dtype: DType::F32,
@@ -1400,7 +1334,6 @@ mod tests {
         };
         assert!(TensorEntry::decode(&bad_ndim.encode()).is_err());
 
-        // Helper to write mutated archive bytes and verify AegonFile::open returns Err.
         let check_open_err = |tag: &str, bytes: &[u8]| {
             let p = base.with_extension(format!("{tag}.aegon"));
             std::fs::write(&p, bytes).unwrap();
@@ -1409,31 +1342,26 @@ mod tests {
             assert!(res.is_err(), "expected AegonFile::open error for {tag}");
         };
 
-        // 3. Overflowing tensor table offset + count.
         let mut mut_tbl = ok_bytes.clone();
         mut_tbl[48..56].copy_from_slice(&u64::MAX.to_le_bytes());
         mut_tbl[56..60].copy_from_slice(&1u32.to_le_bytes());
         check_open_err("tbl_overflow", &mut_tbl);
 
-        // 4. Out-of-bounds config range.
         let mut mut_cfg = ok_bytes.clone();
         mut_cfg[16..24].copy_from_slice(&(ok_bytes.len() as u64).to_le_bytes());
         mut_cfg[24..32].copy_from_slice(&16u64.to_le_bytes());
         check_open_err("cfg_oob", &mut_cfg);
 
-        // 5. Overflowing config range.
         let mut mut_cfg_ovf = ok_bytes.clone();
         mut_cfg_ovf[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
         mut_cfg_ovf[24..32].copy_from_slice(&4u64.to_le_bytes());
         check_open_err("cfg_overflow", &mut_cfg_ovf);
 
-        // 6. Out-of-bounds tokenizer range.
         let mut mut_tok = ok_bytes.clone();
         mut_tok[32..40].copy_from_slice(&(ok_bytes.len() as u64 - 4).to_le_bytes());
         mut_tok[40..48].copy_from_slice(&16u64.to_le_bytes());
         check_open_err("tok_oob", &mut_tok);
 
-        // 7. Tensor with wrapping data_size (u64::MAX) returns Err from AegonFile::tensor (no panic).
         let mut mut_tsize = ok_bytes.clone();
         let tbl_off = u64::from_le_bytes(mut_tsize[48..56].try_into().unwrap()) as usize;
         mut_tsize[tbl_off + 112..tbl_off + 120].copy_from_slice(&u64::MAX.to_le_bytes());

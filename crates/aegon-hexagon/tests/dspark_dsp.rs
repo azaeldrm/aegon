@@ -1,11 +1,3 @@
-//! Host HVX emulator & parity tests for the Hexagon v75 NPU DSpark drafter
-//! (`dsp/aegon_dsp/dspark_hvx.inc`, FastRPC Method 31 sub-ops 5/6).
-//!
-//! Compiles the real `dsp/aegon_dsp/aegon_dsp_skel.c` (including `dspark_hvx.inc`) through
-//! `dsp/aegon_dsp/hvx_host_emu.h` and invokes `aegon_dsp_skel_handle_invoke` with `MAP_32BIT`
-//! buffers so every 32-bit DSP VA, Q4_G32 striped GEMM, Zero-Shuffle FP16 `Vhf` GQA attention,
-//! Markov head, and confidence head runs through the exact production Hexagon C code.
-
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -753,8 +745,6 @@ impl EmuDSpark {
         out
     }
 
-    /// Extract the live window `[start_pos, ctx_len)` in chronological order across all layers,
-    /// KV heads, and K/V halves, using `slot = pos % kv_slot_cap`.
     fn read_live_kv_window(&mut self) -> Vec<u8> {
         let raw = self.read_kv_bytes();
         let kv_win = self.kv_layout.kv_window;
@@ -791,10 +781,6 @@ impl Drop for EmuDSpark {
         let _ = self.child.wait();
     }
 }
-
-// ---------------------------------------------------------------------------
-// Synthetic DSpark fixture writer
-// ---------------------------------------------------------------------------
 
 struct Rng(u64);
 impl Rng {
@@ -926,7 +912,6 @@ fn run_real_model_parity(
     ws.lookup_row_f32("token_embd.weight", anchor_tok as usize, &mut anchor_embed)
         .expect("lookup anchor_embed");
 
-    // Pack real striped Q4 weight slab
     let slab_layout = DSparkSlabLayout::compute(&cfg).expect("slab layout");
     let kv_layout = DSparkKvLayout::compute(&cfg, DSPARK_DEFAULT_KV_WINDOW).expect("kv layout");
     let mut weight_slab = vec![0u8; slab_layout.total_bytes];
@@ -934,7 +919,6 @@ fn run_real_model_parity(
         pack_dspark_weight_slab_into(&loader, &mask_embed, &slab_layout, false, 6, &mut weight_slab)
             .expect("pack weight slab");
 
-    // Extract target lm_head as Q4_G32 SoA + stripe (exact production Hexagon mapping)
     let lm_bytes_len = q4_g32_total_bytes(cfg.vocab_size, cfg.hidden_size);
     let lm_sc_off = q4_g32_scales_offset(cfg.vocab_size, cfg.hidden_size) as u32;
     let mut lm_striped = vec![0u8; lm_bytes_len];
@@ -944,7 +928,6 @@ fn run_real_model_parity(
     assert_eq!((lm_r, lm_c), (cfg.vocab_size, cfg.hidden_size));
     stripe_q4_g32_in_place(&mut lm_striped, cfg.vocab_size, cfg.hidden_size);
 
-    // Spawn host HVX emulator
     let mut emu = EmuDSpark::spawn(
         tag,
         cfg.clone(),
@@ -958,14 +941,12 @@ fn run_real_model_parity(
         aux_all.len() * 4,
     );
 
-    // Ingest in two chunks to exercise incremental ingestion (host path then device VA path)
     let split = prompt_len / 2;
     emu.ingest(0, split, &aux_all[..split * cfg.aux_dim()], false);
     emu.ingest(split, prompt_len - split, &aux_all[split * cfg.aux_dim()..], true);
 
     let full_k = *k_values.iter().max().unwrap();
 
-    // CPU Q4G32 reference drafter on the exact same target WeightSource (cached by inputs + CPU oracle hash)
     let mut kb = RefKeyBuilder::new("dspark_dsp::real_model_parity_cpu_q4");
     kb.field_path("dspark_dir", &dspark_dir)
         .field_path("target_aegon", &aegon_path)
@@ -1037,7 +1018,6 @@ fn run_real_model_parity(
         "[{tag}] conf_logit drift too high: {max_logit_err}"
     );
 
-    // Verify truncated k < g matches full_k prefix bit-for-bit
     for &k in k_values {
         if k < full_k {
             let (toks_k, logits_k, probs_k) = emu.draft(anchor_tok, &anchor_embed, k);
@@ -1057,7 +1037,6 @@ fn run_real_model_parity(
         }
     }
 
-    // Verify full device-VA ingest produces bit-identical results to mixed host/device ingest
     emu.reset();
     emu.ingest(0, prompt_len, &aux_all, true);
     let (dev_toks, dev_logits, _) = emu.draft(anchor_tok, &anchor_embed, full_k);
@@ -1071,10 +1050,6 @@ fn run_real_model_parity(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[test]
 fn dspark_dsp_memory_budget_and_15b_expert_slot_accounting() {
     let cases = [
@@ -1083,7 +1058,7 @@ fn dspark_dsp_memory_budget_and_15b_expert_slot_accounting() {
         ("MiniCPM5-15B", "MiniCPM5-15B-A2.5B-DSpark", 0usize, 7usize),
     ];
     let va_limit = (2.3 * 1024.0 * 1024.0 * 1024.0) as usize;
-    let slot_stride_15b = 1_773_568usize; // minicpm5-15b-q3m.aegon measured expert cache slot stride
+    let slot_stride_15b = 1_773_568usize;
 
     for (name, sub, dense_target_bytes, k_eval) in cases {
         let dir = Path::new(REAL_HF_DIR).join(sub);
@@ -1209,7 +1184,6 @@ fn hvx_host_dspark_synthetic_wrap_rollback_reset_device_va_and_layouts() {
     }
     write_safetensors_f32(&tmp_dir.join("model.safetensors"), &tensors);
 
-    // Target embed + lm_head (untied, quantized to Q4_G32)
     let embed_f32 = make_vec(vocab * hs, 0.0, 0.2);
     let lm_f32 = make_vec(vocab * hs, 0.0, 0.2);
     let lm_plain = quantize_matrix_q4_soa(vocab, hs, &lm_f32);
@@ -1217,7 +1191,6 @@ fn hvx_host_dspark_synthetic_wrap_rollback_reset_device_va_and_layouts() {
     stripe_q4_g32_in_place(&mut lm_striped, vocab, hs);
     let lm_sc_off = q4_g32_scales_offset(vocab, hs) as u32;
 
-    // Dequantize target lm_head back to f32 for exact Q4 target-head parity in CPU drafter
     let mut lm_deq = vec![0.0f32; vocab * hs];
     let q_stride = hs / 2;
     let sc_stride = (hs / 32) * 2;
@@ -1240,7 +1213,6 @@ fn hvx_host_dspark_synthetic_wrap_rollback_reset_device_va_and_layouts() {
         pack_dspark_weight_slab_into(&loader, mask_embed, &slab_layout, false, 2, &mut weight_slab)
             .unwrap();
 
-    // P = 25 > kv_window (16): exercises context ring wrap!
     let p_len = 25usize;
     let aux_a = make_vec(p_len * aux_dim, 0.0, 0.5);
     let anchor_tok = 17u32;
@@ -1265,7 +1237,6 @@ fn hvx_host_dspark_synthetic_wrap_rollback_reset_device_va_and_layouts() {
     let cpu_det = cpu.draft_detailed(anchor_tok, block_size).unwrap();
     let (cpu_toks, cpu_logits) = (cpu_det.tokens, cpu_det.conf_logits);
 
-    // 1. Striped lm_head + host ingest (chunked 11 + 14 across ring wrap)
     let mut emu_st = EmuDSpark::spawn(
         "synth_st",
         cfg.clone(),
@@ -1290,7 +1261,6 @@ fn hvx_host_dspark_synthetic_wrap_rollback_reset_device_va_and_layouts() {
     assert_eq!(st_toks, cpu_toks, "synthetic wrap tokens mismatch vs CPU Q4G32");
     assert!(max_err < 0.05, "synthetic wrap conf_logit drift {max_err}");
 
-    // 2. Truncated k = 3 < block_size (5) matches prefix of k = 5 bit-exact
     let (k3_toks, k3_logits, k3_probs) = emu_st.draft(anchor_tok, anchor_embed, 3);
     assert_eq!(k3_toks, st_toks[..3]);
     for i in 0..3 {
@@ -1298,7 +1268,6 @@ fn hvx_host_dspark_synthetic_wrap_rollback_reset_device_va_and_layouts() {
         assert_eq!(k3_probs[i].to_bits(), st_probs[i].to_bits());
     }
 
-    // 3. Plain (non-striped) lm_head + device VA ingest == striped + host ingest (bit-exact!)
     let mut emu_pl = EmuDSpark::spawn(
         "synth_pl",
         cfg.clone(),
@@ -1323,7 +1292,6 @@ fn hvx_host_dspark_synthetic_wrap_rollback_reset_device_va_and_layouts() {
         );
     }
 
-    // 4. Rollback to pos 10 (inside non-wrapped region after reset, and verify overwriting works)
     emu_st.reset();
     let aux_b = make_vec(15 * aux_dim, 0.0, 0.5);
     emu_st.ingest(0, 15, &aux_b, false);
@@ -1352,9 +1320,6 @@ fn hvx_host_dspark_synthetic_wrap_rollback_reset_device_va_and_layouts() {
 
 #[test]
 fn hvx_host_dspark_sliding_kv_ring_rollback_past_window_and_wrap() {
-    // Tests both power-of-two and non-power-of-two ring capacities and both head_dim=64/128:
-    //  - (kv_window=16, block_size=5, hd=64)  -> kv_slot_cap = 32 (power-of-two)
-    //  - (kv_window=24, block_size=5, hd=128) -> kv_slot_cap = 48 (non-power-of-two, like 528/544)
     for (case_idx, &(kv_window, block_size, hd)) in [(16usize, 5usize, 64usize), (24, 5, 128)]
         .iter()
         .enumerate()
@@ -1481,11 +1446,6 @@ fn hvx_host_dspark_sliding_kv_ring_rollback_past_window_and_wrap() {
             max_len * aux_dim * 4,
         );
 
-        // Helper: drive both emulators to `base_pos`, then on `emu_test` ingest `block_size`
-        // speculative tokens (first `accept_k` real, rest poison), run `draft()` at the
-        // speculative tip `base_pos + block_size`, roll back to `base_pos + accept_k`,
-        // verify live KV + draft output match fresh `emu_ref` bit-identically, then continue
-        // with 3 more tokens and verify again.
         let mut check_scenario = |label: &str, base_pos: usize, accept_k: usize| {
             let kept_pos = base_pos + accept_k;
             let reject_k = block_size - accept_k;
@@ -1503,11 +1463,9 @@ fn hvx_host_dspark_sliding_kv_ring_rollback_past_window_and_wrap() {
             if reject_k > 0 {
                 emu_test.ingest(kept_pos, reject_k, &aux_poison[..reject_k * aux_dim], true);
             }
-            // Also run draft() at the speculative tip so ephemeral block slots are written too!
             let _ = emu_test.draft(anchor_tok, anchor_embed, block_size);
             emu_test.rollback(kept_pos);
 
-            // Fresh reference that never ingested/drafted the rejected tokens
             emu_ref.reset();
             emu_ref.ingest(0, kept_pos, &aux_real[..kept_pos * aux_dim], false);
 
@@ -1541,7 +1499,6 @@ fn hvx_host_dspark_sliding_kv_ring_rollback_past_window_and_wrap() {
                 );
             }
 
-            // Continue with 3 real continuation tokens and verify bit-identical outputs again
             emu_test.ingest(kept_pos, 3, &aux_cont[..3 * aux_dim], false);
             emu_ref.ingest(kept_pos, 3, &aux_cont[..3 * aux_dim], false);
             let (t2_toks, t2_logits, _) = emu_test.draft(anchor_tok, anchor_embed, block_size);
@@ -1559,20 +1516,15 @@ fn hvx_host_dspark_sliding_kv_ring_rollback_past_window_and_wrap() {
             }
         };
 
-        // 1. Crossing kv_window from just below kv_window (full rejection)
         check_scenario("cross_window_full_reject", kv_window - 2, 0);
-        // 2. Past kv_window: full rejection and partial rejection
         check_scenario("past_window_full_reject", kv_window + 5, 0);
         check_scenario("past_window_partial_reject", kv_window + 5, 2);
-        // 3. Exact wrap-around crossing a multiple of kv_slot_cap during the draft!
         check_scenario("wrap_cap_full_reject", cap - 2, 0);
         check_scenario("wrap_cap_partial_land_exact_cap", cap - 2, 2);
         check_scenario("wrap_cap_partial_past_cap", cap - 2, 3);
-        // 4. Crossing a second multiple (2 * kv_slot_cap)
         check_scenario("wrap_2x_cap_full_reject", 2 * cap - 3, 0);
         check_scenario("wrap_2x_cap_partial_reject", 2 * cap - 3, 2);
 
-        // 5. Verify DSP op_dspark rejects an undersized kv_slot_cap (missing guard slots) with -2
         let mut bad_desc = emu_test.base_desc(DSPARK_SUBOP_INGEST);
         bad_desc.n_tokens = 1;
         bad_desc.kv_slot_cap = (kv_window + block_size) as u32;
@@ -1623,14 +1575,6 @@ fn hvx_host_dspark_real_minicpm5_15b_matches_cpu_q4() {
 
 #[test]
 fn hvx_host_dspark_moe_va_limit_and_mid_session_release_decode_identical() {
-    // End-to-end host HVX emulator test on REAL minicpm5-15b-q3m.aegon Layer 1 (Q4_G32) experts
-    // with an enforced mapped-bytes VA limit:
-    //  1. MoE expert slabs fill va_limit - 16 MiB headroom; run warm MoE decode step BEFORE release.
-    //  2. Mapping the drafter WITHOUT releasing expert-cache VA FAILS (rc = -12).
-    //  3. Mid-session release of Slab 1 + smaller remainder Slab 1' re-allocation + reload of
-    //     dropped experts -> warm MoE decode step AFTER release is 0-bit identical to BEFORE.
-    //  4. Mapping the drafter + 1.25 MiB aux_tap WITH release SUCCEEDS inside va_limit, and runs
-    //     real DSpark INGEST + DRAFT (Method 31 sub-ops 5/6) matching CPU Q4G32.
     let model_path = Path::new(REAL_MODELS_DIR).join("minicpm5-15b-q3m.aegon");
     if !model_path.exists() {
         eprintln!("skipping hvx_host_dspark_moe_va_limit test: minicpm5-15b-q3m.aegon missing");
@@ -1639,10 +1583,9 @@ fn hvx_host_dspark_moe_va_limit_and_mid_session_release_decode_identical() {
     let ws = WeightSource::open(&model_path).expect("open minicpm5-15b-q3m.aegon");
     let cfg = ws.load_qwen35_config().expect("load 15B config");
     let moe = cfg.moe.as_ref().expect("15B moe config");
-    let hs = cfg.hidden_size; // 2048
-    let inter = moe.expert_intermediate; // 512
+    let hs = cfg.hidden_size;
+    let inter = moe.expert_intermediate;
 
-    // Read & word-stripe 32 real Layer 1 Q4_G32 experts from minicpm5-15b-q3m.aegon
     let get_q4_exp = |eid: usize| -> (Vec<u8>, usize, usize) {
         let g = match ws.expert_matrix("blk.1.ffn_gate_exps.weight", eid).unwrap() {
             aegon_core::weights::TensorView::AegonQ4Soa { bytes, .. } => bytes.to_vec(),
@@ -1676,7 +1619,6 @@ fn hvx_host_dspark_moe_va_limit_and_mid_session_release_decode_identical() {
     let slot_stride = ((slot0_probe.len() + 4095) / 4096) * 4096;
     assert_eq!(slot_stride, 1_773_568);
 
-    // Build a tiny synthetic DSpark fixture so the emulator also executes real Method 31 draft
     let d_hs = 256usize;
     let d_inter = 512usize;
     let d_nh = 4usize;
@@ -1764,12 +1706,11 @@ fn hvx_host_dspark_moe_va_limit_and_mid_session_release_decode_identical() {
         pack_dspark_weight_slab_into(&loader, mask_emb, &slab_layout, false, 2, &mut weight_slab)
             .unwrap();
 
-    // Enforce VA limit: Slab 0 (16 slots = 27.06 MiB) + Slab 1 (16 slots = 27.06 MiB) + 16 MiB headroom
     const HEADROOM: usize = 16 * 1024 * 1024;
-    let slab_bytes = 16 * slot_stride; // 28,377,088 B
+    let slab_bytes = 16 * slot_stride;
     let va_limit = 2 * slab_bytes + HEADROOM;
-    let drafter_va_need = 18 * 1024 * 1024; // 18 MiB (> 16 MiB headroom!)
-    let aux_tap_bytes = 1_310_720usize; // 1.25 MiB
+    let drafter_va_need = 18 * 1024 * 1024;
+    let aux_tap_bytes = 1_310_720usize;
 
     let mut emu = EmuDSpark::spawn_with_va_limit(
         "moe_va_lim",
@@ -1785,11 +1726,9 @@ fn hvx_host_dspark_moe_va_limit_and_mid_session_release_decode_identical() {
         Some(va_limit),
     );
 
-    // 1. Allocate Slab 0 (16 slots) + Slab 1 (16 slots), filling va_limit - 16 MiB headroom
     let slab0_va = emu.alloc_moe_slab(0, slab_bytes).expect("alloc Slab 0");
     let slab1_va = emu.alloc_moe_slab(1, slab_bytes).expect("alloc Slab 1");
 
-    // Populate real Layer 1 Q4 experts 0..16 in Slab 0 and 16..24 in Slab 1
     let mut exp_blobs: Vec<Vec<u8>> = Vec::with_capacity(24);
     for eid in 0..24usize {
         let (blob, gb, ub) = get_q4_exp(eid);
@@ -1802,56 +1741,48 @@ fn hvx_host_dspark_moe_va_limit_and_mid_session_release_decode_identical() {
         exp_blobs.push(blob);
     }
 
-    // Warm MoE decode step BEFORE mid-session release: 8 experts from Slab 0 + 8 from Slab 1
     let x_in = make_vec(hs, 0.0, 0.3);
     let top_w: Vec<f32> = (0..16).map(|k| 0.04 + (k as f32) * 0.005).collect();
     let mut vas_before = Vec::with_capacity(16);
     for k in 0..8usize {
-        vas_before.push(slab0_va + (k * slot_stride) as u32); // experts 0..8 in Slab 0
+        vas_before.push(slab0_va + (k * slot_stride) as u32);
     }
     for k in 0..8usize {
-        vas_before.push(slab1_va + (k * slot_stride) as u32); // experts 16..24 in Slab 1
+        vas_before.push(slab1_va + (k * slot_stride) as u32);
     }
     let out_before = emu.run_moe_q34_b1(
         hs as u32,
         inter as u32,
         gate_bytes as u32,
         up_bytes as u32,
-        6, // EXP_FMT_Q4_STRIPE
+        6,
         6,
         &vas_before,
         &top_w,
         &x_in,
     );
 
-    // 2. Attempting to map drafter WITHOUT releasing expert-cache VA MUST FAIL (-12)
     assert_eq!(
         emu.map_extra_va(0, drafter_va_need),
         Err(-12),
         "mapping drafter without releasing expert-cache VA must fail under enforced VA limit"
     );
 
-    // 3. Mid-session release: free Slab 1 (16 slots = 27.06 MiB), re-allocate smaller remainder
-    //    Slab 1' of 5 slots (8.46 MiB => net 11 slots = 18.61 MiB freed >= 18 MiB drafter need!).
     emu.free_moe_slab(1);
     let rem_slots = 5usize;
     let slab1_rem_va = emu
         .alloc_moe_slab(1, rem_slots * slot_stride)
         .expect("alloc smaller remainder Slab 1'");
 
-    // Keep experts 0..8 untouched in Slab 0 (warm hits!), reload dropped experts 16..24 into
-    // Slab 0 slots 8..15 (evicting cold 8..15) and remainder Slab 1' slots (testing both!).
     let mut vas_after = Vec::with_capacity(16);
     for k in 0..8usize {
-        vas_after.push(slab0_va + (k * slot_stride) as u32); // untouched warm Slab 0 hits!
+        vas_after.push(slab0_va + (k * slot_stride) as u32);
     }
     for k in 0..5usize {
-        // Reload experts 16..21 into remainder Slab 1' slots 0..5
         emu.write_moe_slot(1, k * slot_stride, &exp_blobs[16 + k]);
         vas_after.push(slab1_rem_va + (k * slot_stride) as u32);
     }
     for k in 5..8usize {
-        // Reload experts 21..24 into Slab 0 slots 8..11
         emu.write_moe_slot(0, (8 + k - 5) * slot_stride, &exp_blobs[16 + k]);
         vas_after.push(slab0_va + ((8 + k - 5) * slot_stride) as u32);
     }
@@ -1877,13 +1808,11 @@ fn hvx_host_dspark_moe_va_limit_and_mid_session_release_decode_identical() {
         );
     }
 
-    // 4. Now mapping drafter (18 MiB) AND aux_tap (1.25 MiB) SUCCEEDS inside va_limit!
     emu.map_extra_va(0, drafter_va_need)
         .expect("mapping drafter after VA release must succeed");
     emu.map_extra_va(1, aux_tap_bytes)
         .expect("mapping aux_tap inside 16 MiB headroom must succeed");
 
-    // And run a real DSpark INGEST + DRAFT pass through Method 31 sub-ops 5/6
     let aux_toks = make_vec(8 * d_aux_dim, 0.0, 0.4);
     emu.ingest(0, 8, &aux_toks, true);
     let anchor_tok = 9u32;
@@ -1892,7 +1821,6 @@ fn hvx_host_dspark_moe_va_limit_and_mid_session_release_decode_identical() {
     assert_eq!(toks.len(), d_block);
     assert!(probs.iter().all(|&p| p.is_finite() && (0.0..=1.0).contains(&p)));
 
-    // Clean detach + restore check
     emu.unmap_extra_va(1);
     emu.unmap_extra_va(0);
     emu.free_moe_slab(1);

@@ -1,5 +1,3 @@
-//! Reference CPU vision encoders for Gemma 4 (`gemma4v`) and Qwen3.5 (`qwen3vl_merger`).
-
 mod gemma4;
 mod ops;
 mod qwen35;
@@ -14,7 +12,6 @@ enum Impl {
     Qwen35(qwen35::Qwen35Vision),
 }
 
-/// CPU reference vision encoder backed by the persistent [`CpuPool`].
 pub struct VisionEncoder {
     cfg: VisionConfig,
     inner: Impl,
@@ -22,7 +19,6 @@ pub struct VisionEncoder {
 }
 
 impl VisionEncoder {
-    /// Load vision weights from a GGUF or `.aegon` container and initialize a thread pool.
     pub fn load(weights: &VisionWeights, num_threads: usize) -> Result<Self, String> {
         let cfg = weights.cfg.clone();
         let inner = match cfg.arch {
@@ -40,14 +36,10 @@ impl VisionEncoder {
         &self.cfg
     }
 
-    /// Encode normalized planar RGB `[3][height][width]` pixels into decoder-ready embeddings.
-    /// Both `width` and `height` must be positive multiples of `patch_size * merge`.
     pub fn encode(&self, pixels: &[f32], width: usize, height: usize) -> Result<ImageEmbeds, String> {
         self.encode_inner(pixels, width, height, None)
     }
 
-    /// Same as [`Self::encode`], invoking `tap(name, values)` for intermediate activations:
-    /// `"patch"`, `"layer.N"`, `"pooled"` (Gemma 4) / `"merged_in"` (Qwen3.5), and `"out"`.
     pub fn encode_with_taps(
         &self,
         pixels: &[f32],

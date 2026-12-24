@@ -1,5 +1,3 @@
-//! C structs and enums of `aegon.h`.
-
 use super::*;
 
 #[repr(C)]
@@ -102,9 +100,6 @@ pub struct AegonEngineOpts {
     pub speculative_mode: u32,
 }
 
-/// ABI-identical mirror of `AegonEngineOpts` with `backend` as a raw `c_int` so
-/// `aegon_engine_create` can read and validate the discriminant without creating
-/// a Rust enum value (which would be UB for an out-of-range C `int`).
 #[repr(C)]
 pub(super) struct RawAegonEngineOpts {
     pub(super) backend: c_int,

@@ -1,16 +1,3 @@
-//! Real-model C ABI parity test for LFM3-1.7B + Q4 DSpark on Vulkan.
-//!
-//! Covers:
-//! 1. Greedy (`temp = 0.0`) crossing the 256-token sliding-attention window and hitting max-token limit.
-//! 2. Sampled (`temp = 0.7`, seeds 42, 1337, 2026) — bit-identical token IDs `SPEC=1 == SPEC=0`.
-//! 3. Two-turn follow-up conversation (greedy and sampled) — identical token IDs on both turns.
-//! 4. Mid-turn pause and organic recovery via GPU aux-gather buffer — identical token IDs.
-//! 5. Stopping cleanly at EOS (short answer) and at the max-token limit.
-//!
-//! Run on GPU 1:
-//!   AEGON_VK_DEVICE=1 CARGO_TARGET_DIR=/tmp/aegon-target-lfm3-dflash2-p \
-//!     cargo test --locked --release -p aegon-abi --test lfm3_dspark_parity -- --ignored --nocapture --test-threads=1
-
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 
@@ -171,13 +158,8 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
 
     let chat = ChatTemplate::Lfm3;
 
-    // -------------------------------------------------------------------------
-    // 1. Greedy (> 256 tokens, crossing sliding-attention window, hitting max-token limit)
-    //    + Turn 2 follow-up + short EOS-stopping prompt!
-    // -------------------------------------------------------------------------
     let (base_g, spec_g) = create_pair(model, &draft_c, 0.0, 42, 2048);
 
-    // 1a. Crossing 256-token window (300 tokens, max-token limit)
     let p_long = chat.format_user_turn(
         "Write a complete Python implementation of merge sort and binary search with detailed docstrings, complexity analysis, and comprehensive unit tests.",
         false,
@@ -194,7 +176,6 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
         st_g.mtp_rounds, st_g.ngram_rounds, st_g.plain_steps
     );
 
-    // 1b. Two-turn follow-up on the same session
     let p_turn2 = chat.format_followup_turn(
         "Now add an iterative version of merge sort in Python and compare its memory usage.",
         false,
@@ -204,7 +185,6 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
     assert_eq!(spec_t2, base_t2, "Greedy Turn 2 follow-up SPEC ON != SPEC OFF");
     eprintln!("[parity] 1b. Greedy Turn 2 ({} tok): EXACT", spec_t2.len());
 
-    // 1c. Stopping at EOS cleanly (after session reset)
     unsafe {
         aegon_session_reset(base_g);
         aegon_session_reset(spec_g);
@@ -225,9 +205,6 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
         aegon_session_destroy(spec_g);
     }
 
-    // -------------------------------------------------------------------------
-    // 2. Sampled (temperature = 0.7, 3 seeds: 42, 1337, 2026), including two turns!
-    // -------------------------------------------------------------------------
     let p_samp1 = chat.format_user_turn(
         "Explain how a magnetic compass works and write a short Python helper to convert bearings.",
         false,
@@ -259,9 +236,6 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // 3. Mid-turn pause -> GPU aux-gather buffer -> organic wake-up recovery!
-    // -------------------------------------------------------------------------
     let (base_p, spec_p) = create_pair(model, &draft_c, 0.0, 42, 2048);
     let p_pause_str = chat.format_user_turn(
         "Write a Python function that merges two sorted lists, with a docstring and tests.",
@@ -277,9 +251,6 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
         AegonStatus::Ok
     );
 
-    // Prime the policy into a recoverable pause right before decoding begins;
-    // during ~24 plain steps it must stay paused and stage aux rows in `aux_gather_buf`,
-    // then organically wake up on a periodic probe and finish drafting actively!
     unsafe { session_test_prime_recoverable_pause(spec_p, true) };
 
     let mut base_out = Vec::with_capacity(160);

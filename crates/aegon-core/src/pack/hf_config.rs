@@ -1,5 +1,3 @@
-//! Hugging Face `config.json` of the dense and MoE GQA families.
-
 use super::*;
 
 fn push_u32_or_list(v: &JsonValue, out: &mut Vec<u32>) {
@@ -202,8 +200,6 @@ pub(super) fn parse_hf_gqa_dense_config(
                     "unsupported lfm3 partial_rotary_factor={full_prf} for head_dim={head_dim}"
                 )));
             }
-            // Equivalent base for prefix partial RoPE after Q/K head-dim permutation:
-            // full_theta^(2d / head_dim) == adj_theta^(2d / rotary_dim).
             let adj_theta = full_theta.powf(rdim as f64 / head_dim as f64) as f32;
             (rdim, adj_theta)
         };

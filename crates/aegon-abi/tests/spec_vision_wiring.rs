@@ -1,11 +1,3 @@
-//! Drafting in a conversation that has an image, checked token for token against plain decoding
-//! through the C API on the CPU and Vulkan backends.
-//!
-//! Qwen3.5 text after an image sits at a smaller rotary position than its KV slot, so a draft
-//! check that uses the slot as the position passes every text-only test and fails here.
-//!
-//! Skips when a packed vision model, its draft model or a Vulkan device is absent.
-
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::Path;
 

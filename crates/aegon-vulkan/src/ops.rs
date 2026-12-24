@@ -1,5 +1,3 @@
-//! Shared strongly-typed push-constant descriptors & slab builder for Vulkan compute pipelines.
-
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::quant::q4_g32_scales_offset;
 use aegon_core::weights::WeightSource;
@@ -28,7 +26,7 @@ pub struct Q4GemvGluPush {
     pub u_sc_word_off: u32,
     pub x_vec4_off: u32,
     pub y_f32_off: u32,
-    pub mode: u32, // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+    pub mode: u32,
 }
 
 #[repr(C)]
@@ -126,7 +124,7 @@ pub struct Q2g32GemvGluPush {
     pub u_sc_word_off: u32,
     pub x_vec4_off: u32,
     pub y_f32_off: u32,
-    pub mode: u32, // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+    pub mode: u32,
 }
 
 #[repr(C)]
@@ -686,7 +684,7 @@ pub struct VerifyGemmGluPush {
     pub y_f32_off: u32,
     pub batch: u32,
     pub y_row_stride: u32,
-    pub mode: u32, // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+    pub mode: u32,
 }
 
 #[repr(C)]
@@ -831,7 +829,7 @@ pub struct DeltaNetVerifyPush {
     pub qkv_stride: u32,
     pub z_stride: u32,
     pub ab_stride: u32,
-    pub flags: u32, // bit 0 = save_snap, bit 1 = skip_y
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -1086,8 +1084,6 @@ pub struct Q4MatLoc {
     pub cols: u32,
 }
 
-/// Host staging builder that packs Q4_G32 matrices & F32 vectors into a single aligned byte slab,
-/// then uploads to a `DEVICE_LOCAL` Vulkan storage buffer.
 pub struct SlabBuilder {
     pub data: Vec<u8>,
 }
@@ -1102,7 +1098,6 @@ impl SlabBuilder {
         self.data.resize(aligned, 0);
     }
 
-    /// Pack a 2D weight matrix as Q4_G32 SoA and return its word offsets.
     pub fn push_q4_matrix(&mut self, weights: &WeightSource, name: &str) -> Result<Q4MatLoc, String> {
         if weights.is_q2_g32(name) || weights.is_q2_g64(name) {
             return Err(format!("push_q4_matrix called on Q2 tensor '{name}'; use push_matrix_auto"));
@@ -1121,7 +1116,6 @@ impl SlabBuilder {
         })
     }
 
-    /// Pack a row slice `[row_start .. row_start + row_count)` of a 2D weight matrix as Q4_G32 SoA.
     pub fn push_q4_matrix_rows(
         &mut self,
         weights: &WeightSource,
@@ -1152,7 +1146,6 @@ impl SlabBuilder {
         })
     }
 
-    /// Pack an F32 vector/matrix and return its `f32` element offset (`byte_off / 4`).
     pub fn push_f32_vec(&mut self, weights: &WeightSource, name: &str) -> Result<u32, String> {
         self.align_cursor();
         let start = self.data.len();
@@ -1164,7 +1157,6 @@ impl SlabBuilder {
         Ok((start / 4) as u32)
     }
 
-    /// Pack an already-in-memory F32 slice and return its `f32` element offset.
     pub fn push_f32_slice(&mut self, slice: &[f32]) -> u32 {
         self.align_cursor();
         let start = self.data.len();
@@ -1175,8 +1167,6 @@ impl SlabBuilder {
         (start / 4) as u32
     }
 
-    /// Pack a pre-quantized Q4_G32 SoA byte buffer (`[rows, cols/2]` nibbles + aligned `[rows, cols/32]` f16)
-    /// and return its word offsets.
     pub fn push_q4_soa_bytes(&mut self, raw: &[u8], rows: usize, cols: usize) -> Q4MatLoc {
         self.align_cursor();
         let start = self.data.len();
@@ -1190,8 +1180,6 @@ impl SlabBuilder {
         }
     }
 
-    /// Pack a pre-quantized Q8_G32 SoA byte buffer (`[rows, cols]` i8 + aligned `[rows, cols/32]` f16)
-    /// and return its word offsets.
     pub fn push_q8_soa_bytes(&mut self, raw: &[u8], rows: usize, cols: usize) -> Q8MatLoc {
         self.align_cursor();
         let start = self.data.len();
@@ -1205,7 +1193,6 @@ impl SlabBuilder {
         }
     }
 
-    /// Pack a `u32` slice and return its `u32` element offset.
     pub fn push_u32_slice(&mut self, slice: &[u32]) -> u32 {
         self.align_cursor();
         let start = self.data.len();
@@ -1223,8 +1210,6 @@ impl SlabBuilder {
     }
 }
 
-/// One row-slice chunk of a large `lm_head` matrix kept strictly <= 112 MiB so every Vulkan
-/// storage buffer obeys Adreno/Mali `maxStorageBufferRange = 128 MiB`.
 pub struct LmHeadChunk {
     pub slab: VkBuf,
     pub mat: Q4MatLoc,

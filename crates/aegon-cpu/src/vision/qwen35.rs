@@ -1,9 +1,3 @@
-//! Qwen3.5 CPU reference vision encoder (`qwen3vl_merger`).
-//!
-//! Activations (per Hugging Face `Qwen3_5VisionConfig` and `modeling_qwen3_5.py`):
-//! - ViT block MLP (`Qwen3_5VisionMLP`): `gelu_pytorch_tanh` (`hidden_act = "gelu_pytorch_tanh"`).
-//! - Patch merger MLP (`Qwen3_5VisionPatchMerger`, `mm.0 -> GELU -> mm.2`): exact erf GELU (`nn.GELU()`).
-
 use aegon_core::vision::ImageEmbeds;
 use aegon_core::vision_model::{VisionConfig, VisionWeights};
 
@@ -31,9 +25,9 @@ struct Qwen35Layer {
 
 pub(crate) struct Qwen35Vision {
     cfg: VisionConfig,
-    patch_weight: WeightMatrix, // sum of v.patch_embd.weight + v.patch_embd.weight.1
+    patch_weight: WeightMatrix,
     patch_bias: Vec<f32>,
-    pos_embd: Vec<f32>, // [pos_side * pos_side, hidden_size]
+    pos_embd: Vec<f32>,
     pos_side: usize,
     layers: Vec<Qwen35Layer>,
     post_ln_w: Vec<f32>,
@@ -52,7 +46,6 @@ impl Qwen35Vision {
         let p = cfg.patch_size;
         let merge_dim = h * cfg.merge * cfg.merge;
 
-        // Still image temporal Conv3D(kt=2) is the sum of the two Conv2D kernels plus bias.
         let p_dims = weights.dims("v.patch_embd.weight")?;
         if p_dims != [p, p, 3, h] {
             return Err(format!(
@@ -154,7 +147,6 @@ impl Qwen35Vision {
         let n_out = grid_w * grid_h;
         let merge_dim = h * merge * merge;
 
-        // Extract patches directly in 2x2 spatial-merge-block order.
         let patch_dim = 3 * p * p;
         let mut patch_buf = vec![0.0f32; n_patches * patch_dim];
         extract_patches_block_order(pixels, width, height, p, merge, &mut patch_buf);
@@ -170,7 +162,6 @@ impl Qwen35Vision {
             &mut hidden,
         );
 
-        // Add align-corners bilinearly interpolated position embeddings in the same 2x2 block order.
         add_bilinear_pos_embed_block_order(
             &mut hidden,
             &self.pos_embd,
@@ -184,7 +175,6 @@ impl Qwen35Vision {
             cb("patch", &hidden);
         }
 
-        // Precompute vision 2D RoPE cos/sin in 2x2 block order.
         let (rope_cos, rope_sin) =
             precompute_qwen_rope(pw, ph, merge, hd, self.cfg.rope_theta());
 
@@ -199,7 +189,6 @@ impl Qwen35Vision {
         let mut ffn_buf = vec![0.0f32; n_patches * ff];
 
         for (il, layer) in self.layers.iter().enumerate() {
-            // Attention block: LayerNorm -> fused QKV -> vision RoPE -> attention -> proj -> residual.
             layernorm_rows(&hidden, &layer.ln1_w, &layer.ln1_b, n_patches, h, eps, &mut norm_buf);
             linear_nt(
                 pool,
@@ -234,7 +223,6 @@ impl Qwen35Vision {
             );
             add_inplace(&mut hidden, &proj_buf);
 
-            // FFN block: LayerNorm -> up -> gelu_pytorch_tanh -> down -> residual.
             layernorm_rows(&hidden, &layer.ln2_w, &layer.ln2_b, n_patches, h, eps, &mut norm_buf);
             linear_nt(
                 pool,
@@ -262,14 +250,11 @@ impl Qwen35Vision {
             }
         }
 
-        // Post-LayerNorm per patch; tokens are already in 2x2 block order so reshaping views
-        // each 2x2 block as a contiguous `4 * hidden_size` row.
         layernorm_rows(&hidden, &self.post_ln_w, &self.post_ln_b, n_patches, h, eps, &mut norm_buf);
         if let Some(cb) = tap.as_deref_mut() {
             cb("merged_in", &norm_buf);
         }
 
-        // PatchMerger MLP: mm.0 -> exact erf GELU (`nn.GELU()`) -> mm.2.
         let mut m0 = vec![0.0f32; n_out * merge_dim];
         linear_nt(pool, &norm_buf, n_out, &self.mm0_w, Some(&self.mm0_b), None, &mut m0);
         gelu_erf_inplace(&mut m0);
@@ -300,7 +285,6 @@ fn load_vec(weights: &VisionWeights, name: &str, expected: usize) -> Result<Vec<
     Ok(v)
 }
 
-/// Extract `p x p` patches from planar RGB `[3][H][W]` in `merge x merge` spatial-merge-block order.
 pub(crate) fn extract_patches_block_order(
     pixels: &[f32],
     width: usize,
@@ -342,8 +326,6 @@ pub(crate) fn extract_patches_block_order(
     }
 }
 
-/// Align-corners bilinear interpolation of `[side, side, h]` position table, emitted in
-/// `merge x merge` block order and added into `hidden`.
 pub(crate) fn add_bilinear_pos_embed_block_order(
     hidden: &mut [f32],
     pos_embd: &[f32],
@@ -403,8 +385,6 @@ pub(crate) fn add_bilinear_pos_embed_block_order(
     }
 }
 
-/// Precompute Qwen3.5 vision RoPE cos/sin `[n_patches, head_dim/2]` in 2x2 block order.
-/// First `head_dim/4` angles use `y`, second `head_dim/4` use `x`.
 pub(crate) fn precompute_qwen_rope(
     pw: usize,
     ph: usize,
@@ -454,19 +434,10 @@ mod tests {
 
     #[test]
     fn bilinear_pos_embed_align_corners_hand_checked() {
-        // 2x2 table of 1-dim values:
-        // (0,0)=0, (0,1)=2
-        // (1,0)=4, (1,1)=6
-        // Interpolate to pw=4, ph=2 with merge=2 (so grid is 2x1 blocks of 2x2):
-        // x coords [0, 1, 2, 3] map to sx = [0, 1/3, 2/3, 1]
-        // y coords [0, 1] map to sy = [0, 1]
-        // Exact values at (y, x): 4*sy + 2*sx
         let table = [0.0f32, 2.0, 4.0, 6.0];
         let mut out = vec![0.0f32; 8];
         add_bilinear_pos_embed_block_order(&mut out, &table, 2, 4, 2, 2, 1);
 
-        // Block 0 (bx=0): (y=0,x=0), (y=0,x=1), (y=1,x=0), (y=1,x=1)
-        // Block 1 (bx=1): (y=0,x=2), (y=0,x=3), (y=1,x=2), (y=1,x=3)
         let expected = [
             0.0,
             2.0 / 3.0,
@@ -484,7 +455,6 @@ mod tests {
 
     #[test]
     fn block_order_patch_extraction_matches_2x2_layout() {
-        // 1x1 patch size, 4x2 image, 3 channels where value = c*100 + y*10 + x
         let (w, h) = (4, 2);
         let mut pixels = vec![0.0f32; 3 * w * h];
         for c in 0..3 {
@@ -496,7 +466,6 @@ mod tests {
         }
         let mut out = vec![0.0f32; 8 * 3];
         extract_patches_block_order(&pixels, w, h, 1, 2, &mut out);
-        // Token order should be (0,0), (0,1), (1,0), (1,1), (0,2), (0,3), (1,2), (1,3)
         let coords = [(0, 0), (0, 1), (1, 0), (1, 1), (0, 2), (0, 3), (1, 2), (1, 3)];
         for (t, &(y, x)) in coords.iter().enumerate() {
             assert_eq!(out[t * 3], (y * 10 + x) as f32);

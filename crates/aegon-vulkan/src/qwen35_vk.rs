@@ -1,7 +1,3 @@
-//! 100%-GPU Vulkan Compute Qwen3.5 (2B / 4B) inference engine.
-//! Executes all 24/32 hybrid layers (3:1 Gated DeltaNet + Full GQA) + `final_norm` + `lm_head`
-//! in ONE single Vulkan command buffer submission per token (zero per-op CPU-GPU sync stalls!).
-
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
@@ -67,10 +63,10 @@ enum VkLayerSpec {
         k: MatSlice,
         v: MatSlice,
         o: MatSlice,
-        q_norm_f32: u32, // u32::MAX when !cfg.qk_norm
-        k_norm_f32: u32, // u32::MAX when !cfg.qk_norm
-        head_gate_vec4: u32, // u32::MAX when !head_gate
-        sliding_window: u32, // 0 for FullAttn, >0 for SlidingAttn
+        q_norm_f32: u32,
+        k_norm_f32: u32,
+        head_gate_vec4: u32,
+        sliding_window: u32,
         rotary_dim: u32,
         rope_theta: f32,
         kv_buf_idx: usize,
@@ -109,7 +105,7 @@ enum VkFfnSpec {
     Moe {
         router_slab_idx: usize,
         router_vec4: u32,
-        bias_f32: u32, // u32::MAX when absent
+        bias_f32: u32,
         gu_kind: MatKind,
         down_kind: MatKind,
         gu_had_log2: u32,
@@ -130,14 +126,14 @@ enum VkFfnSpec {
     AegonMoeResident {
         router_slab_idx: usize,
         router_vec4: u32,
-        bias_f32: u32, // u32::MAX when absent
+        bias_f32: u32,
         res: VkAegonResidentLayer,
         shared: Option<VkSharedExpert>,
     },
     AegonMoeBounded {
         router_slab_idx: usize,
         router_vec4: u32,
-        bias_f32: u32, // u32::MAX when absent
+        bias_f32: u32,
         had_log2: u32,
         shared: Option<VkSharedExpert>,
     },
@@ -149,9 +145,9 @@ struct VkQwen35Layer {
     post_attn_norm_slab_idx: usize,
     post_ffn_norm_slab_idx: usize,
     attn_norm_f32: u32,
-    post_op_norm_f32: u32, // u32::MAX when !sandwich_norm
+    post_op_norm_f32: u32,
     post_attn_norm_f32: u32,
-    post_ffn_norm_f32: u32, // u32::MAX when !sandwich_norm
+    post_ffn_norm_f32: u32,
     spec: VkLayerSpec,
     ffn: VkFfnSpec,
 }
@@ -257,8 +253,6 @@ fn packed_f32_bytes(elems: usize) -> usize {
     align_up((elems * 4) as u64, DATA_ALIGN) as usize
 }
 
-/// Deterministic MAC estimate for one Qwen3.5/GqaDense/LFM/Granite layer at batch `b`
-/// and starting KV position `pos0`, used to split long GPU submissions at layer boundaries.
 fn qwen35_layer_macs(cfg: &Qwen35Config, layer: &VkQwen35Layer, b: usize, pos0: usize) -> u64 {
     let b64 = b as u64;
     let hs = cfg.hidden_size as u64;
@@ -339,8 +333,8 @@ pub struct Qwen35VulkanModel {
     final_norm_slab: VkBuf,
     final_norm_f32: u32,
     lm_chunks: Vec<MixedLmHeadChunk>,
-    state_total_f32: usize, // DeltaNet state only (0 for pure full-attention GqaDense)
-    num_kv_bufs: usize,     // One Q8_G32 KV buffer per FullAttn layer
+    state_total_f32: usize,
+    num_kv_bufs: usize,
     any_moe_down_had: bool,
     max_ctx: usize,
     moe_mode: Qwen35MoeMode,
@@ -354,7 +348,6 @@ unsafe impl Send for Qwen35VulkanModel {}
 unsafe impl Sync for Qwen35VulkanModel {}
 
 impl Qwen35VulkanModel {
-    /// Bytes required per full-attention layer for a Q8_G32 KV buffer at `ctx` tokens.
     pub fn kv_bytes_per_layer(cfg: &Qwen35Config, ctx: usize) -> usize {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let q8_words = ctx * (kv_dim / 4);
@@ -362,20 +355,16 @@ impl Qwen35VulkanModel {
         2 * (q8_words + sc_words) * 4
     }
 
-    /// Total Q8_G32 KV cache bytes across all full-attention layers at `ctx` tokens.
     pub fn kv_total_bytes(&self, ctx: usize) -> usize {
         self.num_kv_bufs * Self::kv_bytes_per_layer(&self.cfg, ctx)
     }
 
-    /// Execution mode selected for MoE layers (`LegacyResident`, `AegonResident`, or `AegonBounded`).
     #[inline]
     pub fn moe_mode(&self) -> Qwen35MoeMode {
         self.moe_mode
     }
 }
 
-/// Detailed metadata-only Vulkan memory & MoE mode plan for [`Qwen35VulkanModel`].
-/// Allocates zero GPU buffers.
 pub fn plan_qwen35_vulkan_budget(
     weights: &WeightSource,
     max_ctx: usize,
@@ -497,7 +486,6 @@ pub fn plan_qwen35_vulkan_budget(
         }
     }
 
-    // Final norm + lm_head chunks.
     let lm_name = if cfg.tie_word_embeddings {
         "token_embd.weight"
     } else {
@@ -507,7 +495,6 @@ pub fn plan_qwen35_vulkan_budget(
         .saturating_add(packed_f32_bytes(hs) as u64)
         .saturating_add(packed_matrix_bytes(weights, lm_name)? as u64);
 
-    // Session state + Q8_G32 KV buffers.
     let kv_q8_words = (max_ctx as u64).saturating_mul((kv_dim / 4) as u64);
     let kv_sc_words = (max_ctx as u64).saturating_mul((kv_dim / 64) as u64);
     let kv_bytes = 2u64
@@ -517,7 +504,6 @@ pub fn plan_qwen35_vulkan_budget(
         .saturating_mul(4)
         .saturating_add(num_kv_bufs.saturating_mul(kv_bytes));
 
-    // Session decode/verify scratch + logits_dev + io_buf + prefill batch workspace.
     let moe_shared_inter = cfg.moe.as_ref().map(|m| m.shared_intermediate).unwrap_or(0);
     let mlp_inter = inter.max(moe_shared_inter);
     let qkv_span = qkv_dim
@@ -550,7 +536,6 @@ pub fn plan_qwen35_vulkan_budget(
     let io_and_logits_f32 = ((vmax + 1) as u64)
         .saturating_mul(cfg.vocab_size as u64)
         .saturating_add(((2 * vmax + 1) * hs) as u64);
-    // Prefill batch workspace (default batch_cap is 32 when MoE, else PREFILL_BATCH=128).
     let prefill_b = if cfg.moe.is_some() { 32u64 } else { PREFILL_BATCH as u64 };
     let prefill_f32 = prefill_b.saturating_mul(
         (4 * hs
@@ -597,15 +582,11 @@ pub fn plan_qwen35_vulkan_budget(
     }
 }
 
-/// Metadata-only upper estimate of Vulkan device-local bytes required by a [`Qwen35VulkanModel`]
-/// (covering Qwen3.5, GqaDense, LFM, Granite, and GqaDense-MoE such as MiniCPM5-15B) plus its
-/// active [`Qwen35VulkanSession`]. Allocates zero GPU buffers.
 pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
     Ok(plan_qwen35_vulkan_budget(weights, max_ctx)?.total_planned_bytes)
 }
 
 impl Qwen35VulkanModel {
-    /// Total device memory bytes allocated for resident model weights (trunk + MoE experts + lm_head).
     pub fn device_bytes(&self) -> usize {
         self.slabs.iter().map(|s| s.size).sum::<usize>()
             + self.moe_slabs.iter().map(|s| s.size).sum::<usize>()
@@ -614,7 +595,6 @@ impl Qwen35VulkanModel {
             + self.moe_lut_buf.as_ref().map_or(0, |b| b.size)
     }
 
-    /// Maximum storage buffer size across all weight slabs and lm_head chunks.
     pub fn max_slab_bytes(&self) -> usize {
         self.slabs
             .iter()
@@ -719,8 +699,6 @@ impl Qwen35VulkanModel {
             }
         }
 
-        // Pack layers into DEVICE_LOCAL Vulkan slabs strictly <= 112 MiB (< 128 MiB Adreno/Mali SSBO limit),
-        // computing exact tensor sizes and releasing source mmap pages after each slab upload.
         let max_slab_bytes = (vk.max_storage_buffer_range as usize).min(112 * 1024 * 1024);
         let align_slack = DATA_ALIGN as usize;
         let mut slabs: Vec<VkBuf> = Vec::new();
@@ -1112,8 +1090,6 @@ impl Qwen35VulkanModel {
                         )
                     }
                     Qwen35MoeMode::LegacyResident => {
-                        // Pack all routed experts for this layer into <= 112 MiB resident device slabs,
-                        // releasing source mmap pages immediately after each slab upload.
                         let gt = weights.aegon_expert_tensor(&g_name)?;
                         let ut = weights.aegon_expert_tensor(&u_name)?;
                         let dt = weights.aegon_expert_tensor(&d_name)?;
@@ -1199,7 +1175,6 @@ impl Qwen35VulkanModel {
                                 e_start: e_start as u32,
                                 e_end: e_end as u32,
                             });
-                            // Release source mmap pages immediately so peak RSS stays near archive size.
                             madvise_dontneed_slice(&gt.bytes[e_start * gt.expert_stride..e_end * gt.expert_stride]);
                             madvise_dontneed_slice(&ut.bytes[e_start * ut.expert_stride..e_end * ut.expert_stride]);
                             madvise_dontneed_slice(&dt.bytes[e_start * dt.expert_stride..e_end * dt.expert_stride]);
@@ -1313,7 +1288,6 @@ impl Qwen35VulkanModel {
             }
         }
 
-        // Pack final_norm + row-chunked lm_head (each chunk <= 112 MiB < 128 MiB Adreno/Mali SSBO limit)
         let mut norm_sb = SlabBuilder::new();
         let final_norm_f32 = norm_sb.push_f32_vec(&weights, "output_norm.weight")?;
         let final_norm_slab = norm_sb.upload(&vk)?;
@@ -1407,7 +1381,6 @@ impl Qwen35VulkanModel {
 }
 
 impl Qwen35VulkanModel {
-    /// Borrow the target's `lm_head` GPU chunks (`[vocab_size, hidden_size]`).
     pub fn lm_chunks(&self) -> &[MixedLmHeadChunk] {
         &self.lm_chunks
     }
@@ -1443,9 +1416,6 @@ impl Drop for Qwen35VulkanModel {
 const VMAX_BASE: usize = 8;
 const VMAX_DENSE: usize = 16;
 
-/// Maximum verify batch size for a `Qwen35Config`. Dense non-MoE, non-DeltaNet models
-/// (e.g. LFM3-1.7B, LFM2.5, MiniCPM5-2B, Granite) support up to 16 rows for tree/block verify;
-/// MoE and DeltaNet models keep 8 so their replay/routing buffers do not grow unnecessarily.
 #[inline]
 fn session_vmax(cfg: &Qwen35Config) -> usize {
     if cfg.moe.is_some() {
@@ -1494,11 +1464,10 @@ pub struct Qwen35VulkanSession {
     kv_v_q8: u32,
     kv_v_sc: u32,
     act_buf: VkBuf,
-    io_buf: VkBuf, // host-visible: [h_in(align16(hs)), logits(vocab), ids(16), h_batch(VMAX*hs), hidden(VMAX*hs), rope_meta(16)]
-    logits_dev_buf: VkBuf, // device-local: VMAX * vocab_size f32
-    argmax_val_buf: VkBuf, // device-local: VMAX * 256 f32
-    argmax_idx_buf: VkBuf, // device-local: VMAX * 256 u32
-    // f32 offsets inside act_buf (all 16-float aligned for vec4 access, sized for VMAX = 8!)
+    io_buf: VkBuf,
+    logits_dev_buf: VkBuf,
+    argmax_val_buf: VkBuf,
+    argmax_idx_buf: VkBuf,
     off_h: u32,
     off_norm: u32,
     off_qkv: u32,
@@ -1511,7 +1480,6 @@ pub struct Qwen35VulkanSession {
     off_mlp_act: u32,
     off_mlp_up: u32,
     off_rot: u32,
-    // MoE decode/verify scratch regions inside act_buf and metadata buffer
     moe_meta_buf: Option<VkBuf>,
     off_router_logits: u32,
     off_moe_mid: u32,
@@ -1519,12 +1487,10 @@ pub struct Qwen35VulkanSession {
     off_moe_out: u32,
     moe_ids_u32: u32,
     moe_w_f32: u32,
-    // Per-DeltaNet-layer replay region inside act_buf: [qkv(VMAX*qkv_dim), alpha(VMAX*n_vh), beta(VMAX*n_vh)]
     off_dn_replay: u32,
     dn_replay_qkv_stride: u32,
     dn_replay_ab_stride: u32,
     dn_replay_layer_stride: u32,
-    // Per-ShortConv-layer replay region inside act_buf: [u(VMAX*hs)]
     off_sc_replay: u32,
     sc_replay_layer_stride: u32,
     off_rope: u32,
@@ -1533,9 +1499,8 @@ pub struct Qwen35VulkanSession {
     io_ids_u32: u32,
     io_h_batch_f32: u32,
     io_hidden_f32: u32,
-    // Lazily allocated only when b > 1 speculative verification is used
-    verify_io_buf: Option<VkBuf>,   // host-visible: VMAX * vocab_size f32 (only for full-logits B>1)
-    verify_snap_buf: Option<VkBuf>, // exact same size/layout as state_buf (t=0 post-step snapshot)
+    verify_io_buf: Option<VkBuf>,
+    verify_snap_buf: Option<VkBuf>,
     verify_pending_batch: usize,
     verify_h_tmp: Vec<f32>,
     verify_hidden_buf: Vec<f32>,
@@ -1543,7 +1508,6 @@ pub struct Qwen35VulkanSession {
     prefill_hidden_window: usize,
     prefill_hidden_first_pos: usize,
     prefill_hidden_buf: Vec<f32>,
-    // Optional DSpark aux-hidden tap (zero allocations & zero cost when aux_layers is empty)
     aux_layers: Vec<usize>,
     aux_layer_slot: Vec<Option<u32>>,
     aux_host_readback: bool,
@@ -1589,8 +1553,6 @@ impl Qwen35VulkanSession {
             ));
         }
 
-        // On UMA (Adreno), host_visible=true is DEVICE_LOCAL|HOST_VISIBLE; on discrete GPUs,
-        // host_visible=false puts state_buf & kv_bufs in fast GDDR VRAM instead of PCIe RAM!
         let host_vis_state = model.vk.is_uma;
         let state_buf = if state_bytes > 0 {
             Some(model.vk.alloc_buffer(state_bytes, host_vis_state)?)
@@ -1861,8 +1823,6 @@ impl Qwen35VulkanSession {
         Ok(p as u32)
     }
 
-    /// Unified bit-exact forward pass for `tokens.len() in 1..=self.vmax`.
-    /// Every single shader, arithmetic order, and reduction matches bit-for-bit across B = 1..=vmax!
     fn run_forward_batch(
         &mut self,
         tokens: &[u32],
@@ -1881,8 +1841,6 @@ impl Qwen35VulkanSession {
         self.run_forward_rows(&rows[..b], [rope0; 3], out_mode, set_pending_verify)
     }
 
-    /// Forward pass of `run_forward_batch` for tokens or ready image rows. `rope` is the rotary
-    /// position of the first row. Only a single row may have three different values.
     fn run_forward_rows(
         &mut self,
         rows: &[PrefillRow<'_>],
@@ -1981,7 +1939,6 @@ impl Qwen35VulkanSession {
         vk.barrier_transfer();
         if prof { vk.prof_mark("upload"); }
 
-        // Pre-compute layer 0's pre-attention RMSNorm; subsequent layers fuse it into prior layer's FFN epilogue!
         if !m.layers.is_empty() {
             let l0 = &m.layers[0];
             vk.dispatch(
@@ -2074,7 +2031,6 @@ impl Qwen35VulkanSession {
                     vk.barrier();
                     if prof { vk.prof_mark("conv"); }
 
-                    // vk_deltanet_verify has fixed 4-token shared arrays, so chunk >4 tokens in groups of 4.
                     let mut t_off = 0u32;
                     while t_off < b_u {
                         let chunk = (b_u - t_off).min(4);
@@ -2298,7 +2254,6 @@ impl Qwen35VulkanSession {
                 }
             }
 
-            // Fused optional post_op RMSNorm + residual add (h += o) + post-attention RMSNorm
             vk.dispatch(
                 &vk.p_rmsnorm_fuse,
                 &[&self.act_buf, post_op_norm_slab, post_attn_norm_slab],
@@ -2785,7 +2740,6 @@ impl Qwen35VulkanSession {
                         self.off_norm
                     };
 
-                    // Read back selected expert IDs (and post-attn residual h for L+1 lookahead when B=1).
                     vk.barrier_transfer();
                     vk.cmd_copy(
                         moe_meta,
@@ -2811,7 +2765,6 @@ impl Qwen35VulkanSession {
                         bs.prof_rec_ns += t.elapsed().as_nanos() as u64;
                     }
 
-                    // Submit fused (prev experts + this trunk + router) and wait; overlap L-1->L lookahead.
                     let t_w = if bs.profile { Some(std::time::Instant::now()) } else { None };
                     if let Some(prev_l) = pending_lookahead_from_layer.take() {
                         vk.submit_async()?;
@@ -2894,7 +2847,6 @@ impl Qwen35VulkanSession {
                             && (!bs.miss_jobs.is_empty() || !bs.pending_slots.is_empty());
 
                         if do_overlap {
-                            // Batch A: dispatch T1 hits asynchronously while CPU loads pending + misses.
                             let t_rec_a = if bs.profile { Some(std::time::Instant::now()) } else { None };
                             let mut raw_hits: Vec<(u32, usize, usize, ExpertDType)> = Vec::with_capacity(top_k);
                             for k in 0..top_k {
@@ -2953,7 +2905,6 @@ impl Qwen35VulkanSession {
                             }
                             vk.submit_async()?;
 
-                            // Overlap CPU miss/prefetch I/O with Batch A GPU execution.
                             let t_io = if bs.profile { Some(std::time::Instant::now()) } else { None };
                             for info in bs.pending_slots.drain(..) {
                                 bs.expert_cache.finish_pending_slot(
@@ -2976,7 +2927,6 @@ impl Qwen35VulkanSession {
                                 bs.prof_wait_ns += t.elapsed().as_nanos() as u64;
                             }
 
-                            // Batch B: upload miss staging (dGPU) + dispatch miss slots (stays open!).
                             let t_rec_b = if bs.profile { Some(std::time::Instant::now()) } else { None };
                             vk.begin_batch()?;
                             if !vk.is_uma && (!bs.stg_copies.is_empty() || !bs.pf_stg_copies.is_empty()) {
@@ -3057,8 +3007,6 @@ impl Qwen35VulkanSession {
                                 bs.prof_rec_ns += t.elapsed().as_nanos() as u64;
                             }
                         } else {
-                            // Single-batch path: finish any misses/prefetches, then dispatch all top_k
-                            // slots into one batch that stays open into reduce + next layer's trunk!
                             let t_io = if bs.profile { Some(std::time::Instant::now()) } else { None };
                             for info in bs.pending_slots.drain(..) {
                                 bs.expert_cache.finish_pending_slot(
@@ -3154,7 +3102,6 @@ impl Qwen35VulkanSession {
                             }
                         }
                     } else {
-                        // Speculative verify (B=2..8) or tiny-cache multi-wave fallback for B=1.
                         let mut eid_to_slots: Vec<Vec<u32>> = vec![Vec::new(); moe_cfg.num_experts];
                         for slot_idx in 0..n_ids {
                             let eid = bs.route_ids_host[slot_idx] as usize;
@@ -3268,7 +3215,6 @@ impl Qwen35VulkanSession {
                 }
             }
 
-            // Fused optional post_ffn RMSNorm + residual add (h += o) + next layer's attn_norm (or final_norm on last layer)!
             let (next_w2_slab, next_w2_off) = if l_idx + 1 < m.layers.len() {
                 let nl = &m.layers[l_idx + 1];
                 (&m.slabs[nl.attn_slab_idx], nl.attn_norm_f32)
@@ -3296,8 +3242,6 @@ impl Qwen35VulkanSession {
             vk.barrier();
             if prof { vk.prof_mark("norm"); }
 
-            // Optional DSpark aux-hidden tap: runs right after post-FFN residual add (in parallel
-            // with next layer's projections, zero extra barriers!).
             if let Some(slot) = self.aux_layer_slot.get(l_idx).copied().flatten() {
                 let p_tap = self.p_aux_tap.as_ref().expect("aux tap pipeline");
                 let aux_dev = self.aux_verify_dev.as_ref().expect("aux verify dev buffer");
@@ -3406,7 +3350,6 @@ impl Qwen35VulkanSession {
                 }
                 Qwen35OutMode::NoLogits => {}
             }
-            // Piggyback post-final-norm hidden states (only b * hs * 4 bytes, <= 40 KB) onto existing readback.
             vk.barrier_transfer();
             vk.cmd_copy(
                 &self.act_buf,
@@ -3544,36 +3487,25 @@ impl Qwen35VulkanSession {
         Ok(())
     }
 
-    /// Returns whether speculative verification of `batch_len` tokens (`1..=self.vmax`) fits within `max_ctx`.
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
         batch_len >= 1 && batch_len <= self.vmax && self.pos + batch_len <= self.max_ctx
     }
 
-    /// Batched multi-token speculative verification (`tokens.len() = M in 1..=8`), returning full
-    /// FP32 logits bit-identical to `forward_token` (required for sampled `temp > 0` decoding).
     pub fn forward_verify_batch(&mut self, tokens: &[u32], out_logits: &mut Vec<Vec<f32>>) -> Result<(), String> {
         self.run_forward_batch(tokens, Qwen35OutMode::FullLogitsBatch(out_logits), true)
     }
 
-    /// Batched greedy speculative verification (`tokens.len() = M in 1..=8`): runs the exact same
-    /// forward pass + 2-stage GPU argmax (first-index-wins), reading back only `M` u32 token IDs!
     pub fn forward_verify_argmax(&mut self, tokens: &[u32], out_ids: &mut Vec<u32>) -> Result<(), String> {
         self.run_forward_batch(tokens, Qwen35OutMode::Argmax(out_ids), true)
     }
 
-    /// Single-token greedy decode using the exact same unified forward pass + GPU argmax.
     pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
         let mut ids = Vec::with_capacity(1);
         self.run_forward_batch(&[token_id], Qwen35OutMode::Argmax(&mut ids), false)?;
         Ok(ids[0])
     }
 
-    /// Commit `keep_tokens` (`1..=batch_len`) from the just-completed `forward_verify_batch` or `forward_verify_argmax`.
-    /// - `keep_tokens == batch_len`: ZERO-cost no-op!
-    /// - `keep_tokens == 1`: ZERO-copy `state_buf <-> verify_snap_buf` pointer swap!
-    /// - `1 < keep_tokens < batch_len`: swap to post-(t=0) snapshot + lightweight `keep_tokens - 1`
-    ///   Conv+DeltaNet-only state replay (no GEMMs, no norms, no attention, bit-exact to `forward_token`).
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         debug_assert!(keep_tokens >= 1 && keep_tokens <= batch_len);
         if keep_tokens < 1 || keep_tokens > batch_len {
@@ -3592,10 +3524,8 @@ impl Qwen35VulkanSession {
             return Ok(());
         }
         let pos0 = self.pos - batch_len;
-        // Text verification advances KV slots and rotary positions 1:1, so `rope_delta` stays valid after rollback.
         self.pos = pos0 + keep_tokens;
         if let (Some(state_buf), Some(sb)) = (self.state_buf.as_mut(), self.verify_snap_buf.as_mut()) {
-            // Instantly restore exact post-(t=0) conv_hist & DeltaNet S with ZERO bytes copied!
             std::mem::swap(state_buf, sb);
             if keep_tokens > 1 {
                 let m = &self.model;
@@ -3627,7 +3557,7 @@ impl Qwen35VulkanSession {
                                 &[&self.act_buf, slab, state_buf, &self.act_buf, state_buf],
                                 &ConvSiluVerifyPush {
                                     qkv_dim: qkv_u,
-                                    in_off: qkv_off + qkv_u, // start at t = 1
+                                    in_off: qkv_off + qkv_u,
                                     w_off: *ssm_conv1d_f32,
                                     hist_off: *state_conv_f32,
                                     out_off: self.off_conv,
@@ -3652,8 +3582,8 @@ impl Qwen35VulkanSession {
                                         k_off: self.off_conv + qk_u + t_off * qkv_u,
                                         v_off: self.off_conv + 2 * qk_u + t_off * qkv_u,
                                         z_off: self.off_z,
-                                        alpha_off: alpha_off + (1 + t_off) * n_vh, // start at t = 1 + t_off
-                                        beta_off: beta_off + (1 + t_off) * n_vh,   // start at t = 1 + t_off
+                                        alpha_off: alpha_off + (1 + t_off) * n_vh,
+                                        beta_off: beta_off + (1 + t_off) * n_vh,
                                         ssm_a_off: *ssm_a_f32,
                                         dt_bias_off: *ssm_dt_bias_f32,
                                         ssm_norm_off: *ssm_norm_f32,
@@ -3665,7 +3595,7 @@ impl Qwen35VulkanSession {
                                         qkv_stride: qkv_u,
                                         z_stride: inner_u,
                                         ab_stride: n_vh,
-                                        flags: 2, // skip_y = 1, save_snap = 0
+                                        flags: 2,
                                     },
                                     n_vh, 1, 1,
                                 )?;
@@ -3683,13 +3613,13 @@ impl Qwen35VulkanSession {
                                 &ShortConvPush {
                                     hs: hs_u,
                                     kernel: *kernel,
-                                    in_off: u_off + hs_u, // start at t = 1
+                                    in_off: u_off + hs_u,
                                     w_off: *conv_w_f32,
                                     hist_off: *state_conv_f32,
                                     out_off: self.off_attn_out,
                                     u_save_off: u32::MAX,
                                     batch: replay_n,
-                                    flags: 2, // replay_only = 1
+                                    flags: 2,
                                 },
                                 (hs_u + 63) / 64, 1, 1,
                             )?;
@@ -3703,8 +3633,6 @@ impl Qwen35VulkanSession {
         Ok(())
     }
 
-    /// Batched multi-token GPU prefill supporting mixed token and image spans (interleaved M-RoPE).
-    /// Uses `vk_q4_gemm.comp`, which reads each Q4_G32 weight matrix only once per 4-token register tile.
     pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
         self.prefill_spans_with_aux(spans, None)
     }
@@ -3809,8 +3737,6 @@ impl Qwen35VulkanSession {
         let kv_u = kv_dim as u32;
         let eps = cfg.rms_norm_eps;
 
-        // Allocate temporary batched activation buffer (cap 4B, MoE, and aux-tapped prefill to 64 tok/submit
-        // so thermally clamped mobile GPUs never trip Android's watchdog and aux scratch stays <= 2.5 MiB)
         let is_bounded_moe = m.moe_mode == Qwen35MoeMode::AegonBounded;
         let default_batch = if is_bounded_moe {
             32
@@ -4002,7 +3928,6 @@ impl Qwen35VulkanSession {
                     let post_attn_norm_slab = &m.slabs[layer.post_attn_norm_slab_idx];
                     let post_ffn_norm_slab = &m.slabs[layer.post_ffn_norm_slab_idx];
 
-                    // b_norm already holds rmsnorm(b_h, layer.attn_norm)!
                     match &layer.spec {
                         VkLayerSpec::DeltaNet {
                             qkv, gate, ssm_out,
@@ -4010,7 +3935,6 @@ impl Qwen35VulkanSession {
                             state_conv_f32, state_s_f32,
                         } => {
                             let state_buf = self.state_buf.as_ref().expect("DeltaNet layer requires state_buf");
-                            // Fused FWHT + Q8 quant -> 32x32 tiled DP4A GEMM for qkv & gate + unrotated F32 GEMM for alpha & beta!
                             let in_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, qkv.had_log2, &[qkv, gate])?;
                             vk.dispatch_mat_gemm(attn_slab, qkv, None, &batch_act, &batch_q, &batch_m, &batch_act, in_x, b_qkv, b_u, qkv.rows)?;
                             vk.dispatch_mat_gemm(attn_slab, gate, None, &batch_act, &batch_q, &batch_m, &batch_act, in_x, b_z, b_u, gate.rows)?;
@@ -4038,7 +3962,6 @@ impl Qwen35VulkanSession {
                             )?;
                             vk.barrier();
 
-                            // ONE batched Conv1D dispatch + ONE L1/L2-resident batched DeltaNet dispatch for ALL b_u tokens!
                             vk.dispatch(
                                 &vk.p_conv_silu,
                                 &[&batch_act, attn_slab, state_buf, &batch_act],
@@ -4083,7 +4006,6 @@ impl Qwen35VulkanSession {
                             )?;
                             vk.barrier();
 
-                            // Batched ssm_out GEMM
                             let out_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_attn, b_rot, ssm_out.cols, b_u, ssm_out.had_log2, &[ssm_out])?;
                             vk.dispatch_mat_gemm(attn_slab, ssm_out, None, &batch_act, &batch_q, &batch_m, &batch_act, out_x, b_o, b_u, ssm_out.rows)?;
                             vk.barrier();
@@ -4223,7 +4145,6 @@ impl Qwen35VulkanSession {
                         }
                     }
 
-                    // Fused optional post_op RMSNorm + residual add + post-attention RMSNorm
                     vk.dispatch(
                         &vk.p_rmsnorm_fuse,
                         &[&batch_act, post_op_norm_slab, post_attn_norm_slab],
@@ -5034,15 +4955,11 @@ impl Qwen35VulkanSession {
         res
     }
 
-    /// True: this Vulkan session implements the DSpark aux-hidden tap.
     #[inline]
     pub fn supports_aux_hidden(&self) -> bool {
         true
     }
 
-    /// Control whether `verify_aux_hidden` host readback is performed on each decode/verify step.
-    /// Defaults to `true` (so CPU drafters work out of the box); set to `false` when using a
-    /// same-device GPU drafter (`DSparkVulkanDrafter`) for zero-readback operation.
     pub fn set_aux_host_readback(&mut self, enable: bool) {
         self.aux_host_readback = enable;
         if !enable {
@@ -5053,7 +4970,6 @@ impl Qwen35VulkanSession {
         }
     }
 
-    /// Configure target layer indices tapped for DSpark (`&[]` disables capture with zero cost).
     pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
         let vk = &self.model.vk;
         let cfg = &self.model.cfg;
@@ -5111,8 +5027,6 @@ impl Qwen35VulkanSession {
         Ok(())
     }
 
-    /// Tapped aux-hidden vector (`len == aux_layers.len() * hidden_size`) for `row in 0..B` of the
-    /// last `forward_token` / `forward_verify_batch` / `forward_verify_argmax` (requires host readback enabled).
     pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
         let stride = self.aux_layers.len() * self.model.cfg.hidden_size;
         if self.aux_layers.is_empty()
@@ -5124,7 +5038,6 @@ impl Qwen35VulkanSession {
         &self.aux_verify_host[row * stride..(row + 1) * stride]
     }
 
-    /// Zero-readback on-device view of the last decode/verify step's `B` aux-hidden rows.
     pub fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
         if self.aux_layers.is_empty() || self.aux_verify_rows == 0 {
             return None;
@@ -5139,9 +5052,6 @@ impl Qwen35VulkanSession {
         })
     }
 
-    /// Post-final-norm hidden state (`len == hidden_size`) for `row` of the last
-    /// `forward_verify_batch` / `forward_verify_argmax`, or `row == 0` after `forward_token` /
-    /// `forward_token_argmax` / `prefill_tokens`.
     pub fn verify_hidden(&self, row: usize) -> &[f32] {
         let hs = self.model.cfg.hidden_size;
         assert!(
@@ -5152,8 +5062,6 @@ impl Qwen35VulkanSession {
         &self.verify_hidden_buf[row * hs..(row + 1) * hs]
     }
 
-    /// Configure how many trailing tokens of the next `prefill_tokens` call have their
-    /// post-final-norm hidden states captured (default `0` = off with zero cost).
     pub fn set_prefill_hidden_window(&mut self, n: usize) {
         self.prefill_hidden_window = n;
         if n == 0 {
@@ -5162,8 +5070,6 @@ impl Qwen35VulkanSession {
         }
     }
 
-    /// Returns `(first_pos, flat_slice)` of post-final-norm hidden states (`count * hidden_size`)
-    /// captured for up to the last `n` tokens of the last `prefill_tokens` call.
     pub fn prefill_hidden(&self) -> (usize, &[f32]) {
         (self.prefill_hidden_first_pos, &self.prefill_hidden_buf)
     }
@@ -5186,9 +5092,6 @@ impl Qwen35VulkanSession {
         self.run_forward_rows(&[row], rope, mode, false)
     }
 
-    /// Read back the exact live GPU `state_buf` and per-layer live KV cache ranges (`0..self.pos`)
-    /// into `out_bytes` via a single batched GPU copy to a cached host staging buffer, returning
-    /// the per-layer slice descriptors inside `out_bytes` ordered by layer index.
     pub fn read_live_state_and_kv(
         &mut self,
         out_bytes: &mut Vec<u8>,
@@ -5212,7 +5115,7 @@ impl Qwen35VulkanSession {
         if state_bytes > 0 {
             cursor += state_bytes;
         }
-        let mut kv_copies: Vec<(usize, usize, usize, usize)> = Vec::new(); // (kv_buf_idx, src_off, dst_off, len)
+        let mut kv_copies: Vec<(usize, usize, usize, usize)> = Vec::new();
         for (l, layer) in self.model.layers.iter().enumerate() {
             match &layer.spec {
                 VkLayerSpec::FullAttn { kv_buf_idx, .. } => {
@@ -5321,7 +5224,6 @@ impl Qwen35VulkanSession {
 }
 
 const MAX_QWEN35_HANDOFF_BATCH_VHF_BYTES: usize = 16 * 1024 * 1024;
-/// Upper bound on the padding before each staged tensor (`minStorageBufferOffsetAlignment` <= 256).
 const STAGING_ALIGN_SLACK: usize = 256;
 
 #[inline]
@@ -5882,12 +5784,6 @@ impl KvStateHandoff for Qwen35VulkanSession {
         true
     }
 
-    /// Export Qwen3.5 Vulkan state to canonical [`HandoffState`]:
-    /// - Full-attention layers: Q8_G32 slot-major (`kv_bufs[i]`: `K_q8 | K_sc | V_q8 | V_sc`)
-    ///   dequantized to canonical FP16 head-major `[n_kv][self.max_ctx][head_dim]` (linear).
-    /// - Gated DeltaNet layers: bit-exact f32 `memcpy` — Vulkan `vk_conv_silu.comp` stores
-    ///   `[(conv_kernel - 1)][qkv_dim]` oldest-row-first and `vk_deltanet.comp` stores
-    ///   `[n_v_heads][d_k][d_v]` row-major, both identical to canonical layout.
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
         self.export_state_inner(out, false)
     }
@@ -5897,8 +5793,6 @@ impl KvStateHandoff for Qwen35VulkanSession {
         Ok(true)
     }
 
-    /// Import canonical [`HandoffState`] into this Vulkan session (requantizing FP16 KV to Q8_G32
-    /// and copying DeltaNet f32 state in parallel across layers/K/V). On error `self` is unchanged.
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
         let cfg = &self.model.cfg;
         validate_qwen35_handoff(cfg, self.max_ctx, st)?;
@@ -6203,7 +6097,6 @@ impl KvStateHandoff for Qwen35VulkanSession {
     }
 
     fn prepare_vhf_export(&mut self, end_pos: usize, dst_specs: Option<&[Option<VhfLayerSpec>]>) {
-        // Only the first handoff needs this; later turns reuse or grow the buffer.
         if self.handoff_staging.is_some()
             || self.pending_staging.is_some()
             || !(self.model.vk.has_kv_vhf_pipelines() || self.model.vk.has_kv_q8_pipelines())
@@ -6390,7 +6283,6 @@ impl KvStateHandoff for Qwen35VulkanSession {
             }
         }
 
-        // Copy recurrent state via staging on UMA (uncached WC) OR discrete GPU DEVICE_LOCAL!
         let copy_dn_via_staging = self.state_buf.as_ref().is_some_and(|sb| vk.is_uma || sb.mapped.is_null()) && state_bytes > 0;
         let dn_stage_off = if copy_dn_via_staging {
             cursor = qwen35_align_up(cursor, stage_align);
@@ -6659,7 +6551,6 @@ impl KvStateHandoff for Qwen35VulkanSession {
             return Ok(None);
         }
 
-        // Validate completely before mutating session state or GPU buffers.
         if view.arch != "qwen35" {
             return Err(format!("qwen35 vulkan vhf import: arch mismatch {:?} != \"qwen35\"", view.arch));
         }
@@ -7019,7 +6910,6 @@ impl KvStateHandoff for Qwen35VulkanSession {
         let total_staging_bytes = cursor;
         let mut phases = HandoffPhaseTimings { used_gpu: true, ..Default::default() };
 
-        // 1. Stage live KV bytes + run GPU import shader (if GPU fails, recurrent/pos/logits untouched).
         if pos > 0 && total_staging_bytes > 0 {
             self.ensure_handoff_staging(total_staging_bytes)?;
             let staging = self.handoff_staging.as_ref().unwrap();
@@ -7278,7 +7168,6 @@ impl KvStateHandoff for Qwen35VulkanSession {
             phases.gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
         }
 
-        // 2. Upload DeltaNet/ShortConv recurrent state into state_buf (direct memcpy on UMA, staged GPU copy on discrete DEVICE_LOCAL).
         if !dn_plans.is_empty() {
             let state_bytes = self.model.state_total_f32 * 4;
             let state_mapped_null = self.state_buf.as_ref().unwrap().mapped.is_null();
@@ -7417,7 +7306,6 @@ mod tests {
         };
         let tok_bytes = tok.to_bytes();
 
-        // 1. full_attention_interval == 0 with conv_mix == None MUST be rejected by both planner and load.
         let p_none = std::env::temp_dir().join(format!("aegon_vk_q35_fai0_none_{}.aegon", std::process::id()));
         {
             let wr = AegonWriter::create(&p_none, ArchId::GqaDense, &base_cfg.to_json_bytes(), &tok_bytes).unwrap();
@@ -7429,8 +7317,6 @@ mod tests {
         assert!(err_load.contains("invalid full_attention_interval=0"), "unexpected load err: {err_load}");
         let _ = std::fs::remove_file(&p_none);
 
-        // 2. full_attention_interval == 0 with conv_mix == Some(...) MUST pass the interval check
-        //    (and fail later only on missing layer weights, matching planned_qwen35_vulkan_bytes).
         let mut cfg_cm = base_cfg;
         cfg_cm.conv_mix = Some(ConvMixConfig {
             layer_kinds: vec![DenseLayerKind::ShortConv, DenseLayerKind::FullAttn],

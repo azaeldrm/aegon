@@ -1,44 +1,12 @@
-//! Backend-neutral session state handoff (Lever #4: Adreno Vulkan prefill → Hexagon decode).
-//!
-//! A session that can hand its state to another backend implements [`KvStateHandoff`]. The
-//! exchange format is [`HandoffState`]: the canonical per-layer state, close to the Hexagon
-//! backend's native layout (head-major FP16), and every backend converts at its own boundary.
-//!
-//! ## Canonical layouts
-//! - **Attention KV** ([`KvLayerF16`]): IEEE-754 FP16 bits, head-major `[n_kv][cap][head_dim]`
-//!   for both K and V, plain linear order within a head. (The Hexagon zero-shuffle `Vhf` cache
-//!   uses the same head-major slots but interleaves each 64-element block, elements 0..32 in even
-//!   and 32..64 in odd halfword lanes, as written by `hvx_store_f32_as_vhf`; the Hexagon backend
-//!   packs/unpacks that at its boundary.) For a sliding-window
-//!   layer (`sliding == true`) the cache is a ring: absolute position `p` lives in slot
-//!   `p % cap`. Otherwise position `p` lives in slot `p`.
-//! - **Recurrent state** ([`RecurrentLayerState`], Gated DeltaNet): `conv` is the causal conv1d
-//!   history `[(conv_kernel - 1)][qkv_dim]` f32, oldest row first; `s` is the recurrent matrix
-//!   `[n_v_heads][d_k][d_v]` f32. Backends whose native layout differs must transpose at their
-//!   own boundary and document it.
-//!
-//! [`HandoffState::layers`] is indexed by the backend's *state slot*: for Gemma 4 the KV producer
-//! layers `0..first_kv_shared_layer` (KV-shared layers own no state); for Qwen3.5 every decoder
-//! layer in order (full-attention layers carry `Kv`, DeltaNet layers `Recurrent`). Future
-//! architectures (e.g. Qwen4 MoE) reuse the same two variants.
-//!
-//! Only slots holding live positions need to be valid: an exporter may leave stale slots as-is
-//! and an importer must only read positions `live_range(pos)`.
-
 use crate::quant::f16_to_f32;
 
-/// One attention KV-producer layer in canonical FP16 head-major `[n_kv][cap][head_dim]` layout.
 #[derive(Clone, Debug, Default)]
 pub struct KvLayerF16 {
     pub n_kv: usize,
     pub head_dim: usize,
-    /// Number of slots per head.
     pub cap: usize,
-    /// Ring buffer (sliding window): position `p` is stored in slot `p % cap`.
     pub sliding: bool,
-    /// FP16 bits, `n_kv * cap * head_dim` elements.
     pub k: Vec<u16>,
-    /// FP16 bits, `n_kv * cap * head_dim` elements.
     pub v: Vec<u16>,
 }
 
@@ -48,7 +16,6 @@ impl KvLayerF16 {
         Self { n_kv, head_dim, cap, sliding, k: vec![0; n], v: vec![0; n] }
     }
 
-    /// Resize (keeping allocations when the shape is unchanged).
     pub fn reshape(&mut self, n_kv: usize, head_dim: usize, cap: usize, sliding: bool) {
         self.n_kv = n_kv;
         self.head_dim = head_dim;
@@ -59,49 +26,35 @@ impl KvLayerF16 {
         self.v.resize(n, 0);
     }
 
-    /// Absolute positions that are live after `pos` tokens have been processed.
     #[inline]
     pub fn live_range(&self, pos: usize) -> std::ops::Range<usize> {
         let start = if self.sliding { pos.saturating_sub(self.cap) } else { 0 };
         start..pos
     }
 
-    /// Slot holding absolute position `p`.
     #[inline]
     pub fn slot(&self, p: usize) -> usize {
         if self.sliding { p % self.cap } else { p }
     }
 
-    /// Element offset of `(head, slot)` in `k` / `v`.
     #[inline]
     pub fn offset(&self, head: usize, slot: usize) -> usize {
         (head * self.cap + slot) * self.head_dim
     }
 }
 
-/// Element format of a backend's KV cache.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvFormat {
-    /// Hexagon zero-shuffle FP16 (`Vhf`) in transfer views, linear FP16 in [`HandoffState`].
     #[default]
     F16,
-    /// `Q8_G32`: same numbers as Vulkan's KV (see "Vulkan Q8_G32 KV layout" below), head-major.
     Q8G32,
 }
 
-/// One attention KV-producer layer in head-major `Q8_G32`.
-///
-/// `k` / `v` hold `i8` values `[n_kv][cap][head_dim]`; `k_sc` / `v_sc` hold one FP16 `amax` per
-/// 32-element group, `[n_kv][cap][head_dim / 32]`. A slot carries the same bytes as the matching
-/// Vulkan slot-major row, so moving KV between the backends only reorders rows.
-/// Dequant: `x = max(q, -127) / 127 * amax`.
 #[derive(Clone, Debug, Default)]
 pub struct KvLayerQ8 {
     pub n_kv: usize,
     pub head_dim: usize,
-    /// Number of slots per head.
     pub cap: usize,
-    /// Ring buffer (sliding window): position `p` is stored in slot `p % cap`.
     pub sliding: bool,
     pub k: Vec<u8>,
     pub v: Vec<u8>,
@@ -116,7 +69,6 @@ impl KvLayerQ8 {
         kv
     }
 
-    /// Resize (keeping allocations when the shape is unchanged).
     pub fn reshape(&mut self, n_kv: usize, head_dim: usize, cap: usize, sliding: bool) {
         debug_assert_eq!(head_dim % 64, 0, "Q8_G32 KV needs head_dim % 64 == 0");
         self.n_kv = n_kv;
@@ -131,55 +83,40 @@ impl KvLayerQ8 {
     }
 }
 
-/// Byte layout of one K or V tensor stored as head-major `Q8_G32` in a single buffer region:
-/// `i8` values at offset 0, then the FP16 scales at [`kv_q8_scale_offset`].
 #[inline]
 pub fn kv_q8_scale_offset(n_kv: usize, cap: usize, head_dim: usize) -> usize {
     (n_kv * cap * head_dim).next_multiple_of(128)
 }
 
-/// Total bytes of one K or V tensor in the layout of [`kv_q8_scale_offset`].
 #[inline]
 pub fn kv_q8_tensor_bytes(n_kv: usize, cap: usize, head_dim: usize) -> usize {
     kv_q8_scale_offset(n_kv, cap, head_dim) + n_kv * cap * (head_dim / 32) * 2
 }
 
-/// Gated DeltaNet recurrent state of one layer.
 #[derive(Clone, Debug, Default)]
 pub struct RecurrentLayerState {
-    /// conv1d history `[(conv_kernel - 1)][qkv_dim]` f32, oldest row first.
     pub conv: Vec<f32>,
-    /// Recurrent matrix `[n_v_heads][d_k][d_v]` f32.
     pub s: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
 pub enum LayerState {
     Kv(KvLayerF16),
-    /// `Q8_G32` KV, only written by [`KvStateHandoff::export_state_q8`].
     KvQ8(KvLayerQ8),
     Recurrent(RecurrentLayerState),
-    /// The layer owns no state (e.g. a KV-shared layer when a backend chooses to index every layer).
     None,
 }
 
-/// Full transferable session state.
 #[derive(Clone, Debug, Default)]
 pub struct HandoffState {
-    /// Architecture tag (e.g. `"gemma4"`, `"qwen35"`); importers reject a mismatch.
     pub arch: String,
-    /// Number of tokens already processed (the next token is written at `pos`).
     pub pos: usize,
-    /// Rotary position offset (`next_rope_pos - pos`) after multimodal M-RoPE image spans.
     pub rope_delta: i64,
-    /// Per state-slot layer state (see module docs for indexing).
     pub layers: Vec<LayerState>,
-    /// Logits of the last processed token (empty when not computed).
     pub logits: Vec<f32>,
 }
 
 impl HandoffState {
-    /// Bytes of state payload (for logging and RAM accounting).
     pub fn payload_bytes(&self) -> usize {
         let mut b = self.logits.len() * 4;
         for l in &self.layers {
@@ -196,16 +133,11 @@ impl HandoffState {
     }
 }
 
-/// Phase timing breakdown (in milliseconds) for a session state handoff.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HandoffPhaseTimings {
-    /// GPU compute dispatch + wait (or host/device transfer wait) in ms.
     pub gpu_ms: f64,
-    /// Host memcpy and/or CPU layout/quant conversion in ms.
     pub memcpy_ms: f64,
-    /// Cache synchronization (Vulkan flush/invalidate + FastRPC Method 6) in ms.
     pub sync_ms: f64,
-    /// True when the GPU direct Vhf fast path was used; false for the CPU reference path.
     pub used_gpu: bool,
 }
 
@@ -224,25 +156,16 @@ impl HandoffPhaseTimings {
     }
 }
 
-/// Per-layer KV geometry and element format describing a backend's native KV layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VhfLayerSpec {
     pub n_kv: usize,
     pub head_dim: usize,
     pub cap: usize,
     pub sliding: bool,
-    /// Format the receiver stores; the exporter must produce exactly this one.
     pub format: KvFormat,
 }
 
-/// One layer in a direct zero-intermediate-copy Vhf handoff view.
 pub enum VhfLayerRef<'a> {
-    /// Hexagon HVX zero-shuffle `Vhf` FP16 bytes in head-major
-    /// `[n_kv][head_stride_slots][head_dim * 2]` order, where each 64-element block packs
-    /// elements `0..32` into even halfwords and `32..64` into odd halfwords (little-endian).
-    ///
-    /// Live positions `live_range` are stored at slot `p % cap` when `sliding == true`, or `p`
-    /// when `sliding == false`. `live_slots` is `min(pos, cap)` when `sliding`, else `pos`.
     Kv {
         n_kv: usize,
         head_dim: usize,
@@ -253,9 +176,6 @@ pub enum VhfLayerRef<'a> {
         k: &'a [u8],
         v: &'a [u8],
     },
-    /// Head-major `Q8_G32`: `k` / `v` are `i8` `[n_kv][head_stride_slots][head_dim]`, `k_sc` /
-    /// `v_sc` are little-endian FP16 `[n_kv][head_stride_slots][head_dim / 32]`. Slot rules and
-    /// `live_slots` are the same as for `Kv`.
     KvQ8 {
         n_kv: usize,
         head_dim: usize,
@@ -268,29 +188,22 @@ pub enum VhfLayerRef<'a> {
         k_sc: &'a [u8],
         v_sc: &'a [u8],
     },
-    /// Gated DeltaNet recurrent state as raw little-endian f32 bytes (`conv` oldest-first,
-    /// `s` `[n_v_heads][d_k][d_v]`).
     Recurrent {
         conv_bytes: &'a [u8],
         s_bytes: &'a [u8],
     },
-    /// Layer owns no state.
     None,
 }
 
-/// Borrowed full session state in Hexagon-native `Vhf` format, enabling single-memcpy
-/// Vulkan staging <-> Hexagon rpcmem transfers without an intermediate canonical buffer.
 pub struct VhfTransferView<'a> {
     pub arch: &'a str,
     pub pos: usize,
-    /// Rotary position offset (`next_rope_pos - pos`) after multimodal M-RoPE image spans.
     pub rope_delta: i64,
     pub layers: &'a [VhfLayerRef<'a>],
     pub logits: &'a [f32],
 }
 
 impl VhfTransferView<'_> {
-    /// Live payload bytes carried by this transfer view (only live KV slots + recurrent + logits).
     pub fn live_payload_bytes(&self) -> u64 {
         let mut b = (self.logits.len() * 4) as u64;
         for l in self.layers {
@@ -311,7 +224,6 @@ impl VhfTransferView<'_> {
     }
 }
 
-/// Contiguous slot runs (1, or 2 when ring-wrapped) covering `positions` in a cache of capacity `cap`.
 #[inline]
 pub fn kv_slot_runs(
     positions: std::ops::Range<usize>,
@@ -333,8 +245,6 @@ pub fn kv_slot_runs(
     }
 }
 
-/// Pack linear IEEE-754 FP16 elements (`src.len() % 64 == 0`) into Hexagon HVX zero-shuffle
-/// `Vhf` little-endian bytes (even halfwords = `0..32`, odd halfwords = `32..64` per 64-elem block).
 #[inline]
 pub fn pack_f16_to_vhf_bytes(src: &[u16], dst: &mut [u8]) {
     debug_assert_eq!(src.len() % 64, 0);
@@ -349,8 +259,6 @@ pub fn pack_f16_to_vhf_bytes(src: &[u16], dst: &mut [u8]) {
     }
 }
 
-/// Unpack Hexagon HVX zero-shuffle `Vhf` little-endian bytes (`dst.len() % 64 == 0`) back to
-/// linear IEEE-754 FP16 `u16` elements. Exact inverse of [`pack_f16_to_vhf_bytes`].
 #[inline]
 pub fn unpack_vhf_bytes_to_f16(src: &[u8], dst: &mut [u16]) {
     debug_assert_eq!(dst.len() % 64, 0);
@@ -365,45 +273,27 @@ pub fn unpack_vhf_bytes_to_f16(src: &[u8], dst: &mut [u16]) {
     }
 }
 
-/// A session whose state can be moved to or from another backend's session of the same model.
 pub trait KvStateHandoff {
-    /// Architecture tag written into [`HandoffState::arch`].
     fn handoff_arch(&self) -> &'static str;
-    /// Write this session's state into `out`, reusing its allocations where possible.
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String>;
-    /// Replace this session's state with `st`. On error the session must be left reset or unchanged.
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String>;
 
-    /// Whether [`Self::import_state`] takes [`LayerState::KvQ8`] layers.
     fn accepts_q8_state(&self) -> bool {
         false
     }
 
-    /// Like [`Self::export_state`] with KV layers as [`LayerState::KvQ8`] (no dequantization).
-    /// Returns `Ok(false)`, leaving `out` unspecified, when this backend's KV is not `Q8_G32`.
     fn export_state_q8(&mut self, _out: &mut HandoffState) -> Result<bool, String> {
         Ok(false)
     }
 
-    /// Whether this session supports direct Hexagon-native `Vhf` transfer (GPU compute export/import
-    /// or direct rpcmem memcpy). Defaults to `false` (falls back to canonical [`HandoffState`]).
     fn supports_vhf_handoff(&self) -> bool {
         false
     }
 
-    /// Optional per-layer KV geometry for direct `Vhf` transfer (`Some(spec)` for KV layers,
-    /// `None` for non-KV/recurrent layers). Used by a GPU exporter to remap SWA rings directly
-    /// into the receiver's slot order.
     fn vhf_layer_specs(&self) -> Option<Vec<Option<VhfLayerSpec>>> {
         None
     }
 
-    /// Export state directly into a borrowed [`VhfTransferView`] (e.g., GPU shader -> `HOST_CACHED`
-    /// staging, or Hexagon cache-sync -> borrowed `rpcmem`) and pass it to `consumer` so the
-    /// receiver can import with a single memcpy and zero intermediate buffers.
-    ///
-    /// Returns `Ok(Some((combined_timings, live_payload_bytes)))` when handled, or `Ok(None)` to
-    /// fall back to [`Self::export_state`] / [`Self::import_state`].
     fn export_vhf_with(
         &mut self,
         _dst_specs: Option<&[Option<VhfLayerSpec>]>,
@@ -412,13 +302,8 @@ pub trait KvStateHandoff {
         Ok(None)
     }
 
-    /// Hint, sent before a prefill that will end at `end_pos`, that an [`Self::export_vhf_with`]
-    /// follows. Backends may allocate staging in the background so the handoff does not wait for it.
     fn prepare_vhf_export(&mut self, _end_pos: usize, _dst_specs: Option<&[Option<VhfLayerSpec>]>) {}
 
-    /// Import state directly from a borrowed [`VhfTransferView`]. On error the session must be
-    /// left reset or unchanged. Returns `Ok(Some(timings))` when handled, or `Ok(None)` to fall
-    /// back to canonical [`HandoffState`].
     fn import_vhf(
         &mut self,
         _view: &VhfTransferView<'_>,
@@ -426,14 +311,11 @@ pub trait KvStateHandoff {
         Ok(None)
     }
 
-    /// Phase timing breakdown of the most recent `export_state` / `import_state` / `*_vhf` call.
     fn last_handoff_phases(&self) -> HandoffPhaseTimings {
         HandoffPhaseTimings::default()
     }
 }
 
-/// Copy the live positions of `src` into `dst` (same `n_kv` / `head_dim`), remapping slots when the
-/// capacities or ring modes differ. Errors when `dst` cannot hold the live window.
 pub fn copy_kv_remap(src: &KvLayerF16, dst: &mut KvLayerF16, pos: usize) -> Result<(), String> {
     if src.n_kv != dst.n_kv || src.head_dim != dst.head_dim {
         return Err(format!(
@@ -466,14 +348,8 @@ pub fn copy_kv_remap(src: &KvLayerF16, dst: &mut KvLayerF16, pos: usize) -> Resu
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------------
-// Fast FP16 <-> F32 (branch-light, auto-vectorizable). Round-to-nearest-even on the normal range.
-// ---------------------------------------------------------------------------------------------
-
-/// f32 → f16 bits, branch-light (normals, subnormals, overflow → inf). NaN maps to a quiet NaN.
 #[inline(always)]
 pub fn f32_to_f16_fast(x: f32) -> u16 {
-    // Algorithm after F. Giesen's "float_to_half_fast3_rtne".
     let f32infty: u32 = 255 << 23;
     let f16max: u32 = (127 + 16) << 23;
     let denorm_magic_bits: u32 = ((127 - 15) + (23 - 10) + 1) << 23;
@@ -494,18 +370,6 @@ pub fn f32_to_f16_fast(x: f32) -> u16 {
     (o | (sign >> 16)) as u16
 }
 
-// ---------------------------------------------------------------------------------------------
-// Vulkan Q8_G32 KV layout (vk_qknorm_rope_q8.comp / vk_attn_q8.comp):
-//   q8: u32 words, slot-major `[cap][n_kv * hd / 4]`, each word = packSnorm4x8(x / amax)
-//       (byte i = round(clamp(x_i / amax, -1, 1) * 127) as i8, little-endian lanes).
-//   sc: u32 words, slot-major `[cap][n_kv * hd / 64]`, each word = packHalf2x16(amax_g0, amax_g1)
-//       (one f16 amax per 32-element group, low half = even group).
-//   Dequant: x = max(q / 127, -1) * amax.
-// ---------------------------------------------------------------------------------------------
-
-/// Q8_G32 slot-major → canonical FP16 head-major for absolute positions `positions` of one K or V
-/// tensor. `q8` / `sc` are the tensor's word arrays (starting at slot 0); `src_cap` / `src_sliding`
-/// describe the Vulkan slot mapping; `dst` describes the canonical layer (its `k` or `v` is `out`).
 pub fn q8g32_to_f16_head_major(
     q8: &[u32],
     sc: &[u32],
@@ -549,8 +413,6 @@ pub fn q8g32_to_f16_head_major(
     }
 }
 
-/// Canonical FP16 head-major → Vulkan Q8_G32 slot-major for absolute positions `positions`
-/// (inverse of [`q8g32_to_f16_head_major`], same quantizer as the Vulkan KV write shader).
 pub fn f16_head_major_to_q8g32(
     src: &[u16],
     n_kv: usize,
@@ -601,8 +463,6 @@ pub fn f16_head_major_to_q8g32(
     }
 }
 
-/// Reorder Vulkan slot-major `Q8_G32` rows of one K or V tensor into head-major `q8_out` / `sc_out`
-/// for `positions`. The output has `dst_cap` slots per head.
 #[allow(clippy::too_many_arguments)]
 pub fn q8g32_slot_to_head_major(
     q8: &[u32],
@@ -638,7 +498,6 @@ pub fn q8g32_slot_to_head_major(
     }
 }
 
-/// Exact inverse of [`q8g32_slot_to_head_major`].
 #[allow(clippy::too_many_arguments)]
 pub fn q8g32_head_to_slot_major(
     q8_in: &[u8],
@@ -692,8 +551,6 @@ mod tests {
         for _ in 0..200_000 {
             let x = r.f() * 70000.0 * r.f().abs().powi(6);
             let (a, b) = (f32_to_f16_fast(x), f32_to_f16(x));
-            // The reference rounds ties up and truncates subnormals; the fast path is true RNE, so
-            // allow 1 ulp where it is at least as close to x.
             assert!(a.abs_diff(b) <= 1, "x={x}");
             if a != b {
                 let (ea, eb) = ((f16_to_f32(a) - x).abs(), (f16_to_f32(b) - x).abs());
@@ -708,7 +565,7 @@ mod tests {
     #[test]
     fn q8_roundtrip_with_ring_remap() {
         let (n_kv, hd, cap) = (2usize, 128usize, 16usize);
-        let pos = 37usize; // ring wrapped twice
+        let pos = 37usize;
         let mut r = Lcg(1);
         let mut canon = KvLayerF16::new(n_kv, hd, cap, true);
         for x in canon.k.iter_mut() {
@@ -746,7 +603,6 @@ mod tests {
         q8g32_slot_to_head_major(
             &q8, &sc, n_kv, hd, vk_cap, true, hex_cap, true, live.clone(), &mut kv.k, &mut kv.k_sc,
         );
-        // Dequantizing the head-major copy matches the existing FP16 exporter.
         let mut f16s = vec![0u16; n_kv * hex_cap * hd];
         q8g32_to_f16_head_major(&q8, &sc, n_kv, hd, vk_cap, true, hex_cap, true, live.clone(), &mut f16s);
         for (i, &h) in f16s.iter().enumerate() {

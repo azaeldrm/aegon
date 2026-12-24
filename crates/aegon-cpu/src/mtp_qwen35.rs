@@ -1,19 +1,3 @@
-//! Native Qwen3.5 MTP reference CPU drafter in f32.
-//!
-//! Architecture (`Qwen3_5MultiTokenPredictor`, 1 full-attention decoder layer with its OWN KV cache):
-//! - Input: `e_norm = rmsnorm(embed(tok), pre_fc_norm_embedding)`,
-//!   `h_norm = rmsnorm(hidden, pre_fc_norm_hidden)`,
-//!   `x = fc(concat(e_norm, h_norm))` (`[H]`).
-//! - Runs 1 Qwen3.5 full-attention decoder layer (interleaved `[q, gate]` projection,
-//!   Q/K RMSNorm, partial half-split RoPE, causal GQA over MTP's own KV cache,
-//!   sigmoid output gate, SwiGLU MLP).
-//! - Applies `mtp.norm` -> output hidden state (used for BOTH target tied `lm_head` AND
-//!   fed back as `hidden` to the next draft step).
-//! - HuggingFace `Qwen3_5RMSNorm` stores zero-centered weights (`1.0 + weight`); this loader
-//!   adds `1.0` to all 7 norm vectors on load so runtime uses standard `rmsnorm`.
-//! - Target hidden state is taken AFTER the target model's final `output_norm`.
-//! - Supports `rollback(new_kv_len)` to discard speculative KV slots after partial/full rejection.
-
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -194,7 +178,6 @@ fn read_zero_centered_norm(
     Ok(w)
 }
 
-/// Reference f32 CPU implementation of Qwen3.5's single-layer MTP drafter with its own KV cache.
 pub struct Qwen35MtpDrafter {
     pub cfg: Qwen35MtpConfig,
     pub disk_bytes: u64,
@@ -203,29 +186,26 @@ pub struct Qwen35MtpDrafter {
     kv_len: usize,
     pool: Option<CpuPool>,
 
-    // Weights (all 7 norm vectors already shifted by +1.0 for zero-centered Qwen3_5RMSNorm)
-    pre_fc_norm_embedding: Vec<f32>, // [H]
-    pre_fc_norm_hidden: Vec<f32>,    // [H]
-    fc: Vec<f32>,                    // [H, 2*H]
-    input_layernorm: Vec<f32>,       // [H]
-    q_proj: Vec<f32>,                // [n_heads * head_dim * 2, H]
-    k_proj: Vec<f32>,                // [n_kv_heads * head_dim, H]
-    v_proj: Vec<f32>,                // [n_kv_heads * head_dim, H]
-    o_proj: Vec<f32>,                // [H, n_heads * head_dim]
-    q_norm: Vec<f32>,                // [head_dim]
-    k_norm: Vec<f32>,                // [head_dim]
+    pre_fc_norm_embedding: Vec<f32>,
+    pre_fc_norm_hidden: Vec<f32>,
+    fc: Vec<f32>,
+    input_layernorm: Vec<f32>,
+    q_proj: Vec<f32>,
+    k_proj: Vec<f32>,
+    v_proj: Vec<f32>,
+    o_proj: Vec<f32>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
     post_attention_layernorm: Vec<f32>,
-    gate_proj: Vec<f32>,             // [inter, H]
-    up_proj: Vec<f32>,               // [inter, H]
-    down_proj: Vec<f32>,             // [H, inter]
-    norm: Vec<f32>,                  // [H]
-    inv_freq: Vec<f32>,              // [rotary_dim / 2]
+    gate_proj: Vec<f32>,
+    up_proj: Vec<f32>,
+    down_proj: Vec<f32>,
+    norm: Vec<f32>,
+    inv_freq: Vec<f32>,
 
-    // MTP's own KV cache: [max_ctx, n_kv_heads * head_dim]
     kv_k: Vec<f32>,
     kv_v: Vec<f32>,
 
-    // Reusable scratch buffers
     concat_buf: Vec<f32>,
     x_buf: Vec<f32>,
     norm_buf: Vec<f32>,
@@ -249,7 +229,6 @@ pub struct Qwen35MtpDrafter {
 }
 
 impl Qwen35MtpDrafter {
-    /// Load `config.json` and `mtp.safetensors` from `dir`.
     pub fn load_dir(
         dir: impl AsRef<Path>,
         max_ctx: usize,
@@ -261,7 +240,6 @@ impl Qwen35MtpDrafter {
         Self::from_parts(cfg, &mut st, max_ctx, num_threads)
     }
 
-    /// Construct from a parsed config and opened safetensors reader.
     pub fn from_parts(
         cfg: Qwen35MtpConfig,
         st: &mut SafetensorsFile,
@@ -362,13 +340,6 @@ impl Qwen35MtpDrafter {
         self.kv_len = 0;
     }
 
-    /// Roll back the MTP layer's own KV cache to `new_kv_len` (must be `<= self.kv_len`).
-    ///
-    /// During a K-token draft round starting at committed length `C`:
-    /// - Step 1 writes slot `C` using the ground-truth `(last_hidden, last_token)` -> permanently valid (`C + 1`).
-    /// - Steps `2..=K` write speculative slots `C + 1 .. C + K` using drafted tokens & MTP hidden states.
-    /// After target verification, call `rollback(C + 1)` to discard all speculative slots, then
-    /// advance the MTP KV cache with the real target hidden states for any accepted draft tokens.
     pub fn rollback(&mut self, new_kv_len: usize) {
         assert!(
             new_kv_len <= self.kv_len,
@@ -378,8 +349,6 @@ impl Qwen35MtpDrafter {
         self.kv_len = new_kv_len;
     }
 
-    /// Static memory and per-token linear multiply-add cost.
-    /// If `include_lm_head` is true, adds the target's tied `lm_head` GEMV (`vocab_size * hidden_size`).
     pub fn cost_metrics(&self, include_lm_head: bool) -> MtpDrafterCost {
         let h = self.cfg.hidden_size as u64;
         let inter = self.cfg.intermediate_size as u64;
@@ -402,7 +371,6 @@ impl Qwen35MtpDrafter {
             + self.down_proj.len()
             + self.norm.len();
 
-        // fc + q_proj(2*q_dim) + k_proj + v_proj + o_proj + gate/up/down MLP
         let mut macs = h * (2 * h)
             + (2 * q_dim) * h
             + kv_dim * h
@@ -421,14 +389,10 @@ impl Qwen35MtpDrafter {
         }
     }
 
-    /// Attention multiply-adds for one drafted token at MTP KV length `kv_len` (inclusive of current token).
     pub fn attention_macs(&self, kv_len: usize) -> u64 {
         2 * (self.cfg.num_attention_heads as u64) * (kv_len as u64) * (self.cfg.head_dim as u64)
     }
 
-    /// Run one MTP forward step on `(token_embed, prev_hidden)`, appending K/V to the MTP KV cache
-    /// at slot `self.kv_len` with RoPE position `rope_pos`, advancing `self.kv_len += 1`, and writing
-    /// the post-`mtp.norm` hidden state into `out_hidden`.
     pub fn step_embed(
         &mut self,
         token_embed: &[f32],
@@ -462,7 +426,6 @@ impl Qwen35MtpDrafter {
 
         let pool = self.pool.as_ref();
 
-        // 1. Pre-FC RMSNorms + concat([enorm(embed), hnorm(hidden)]) -> fc
         rmsnorm(
             token_embed,
             &self.pre_fc_norm_embedding,
@@ -477,7 +440,6 @@ impl Qwen35MtpDrafter {
         );
         f32_gemv_pool(pool, &self.fc, h, 2 * h, &self.concat_buf, &mut self.x_buf);
 
-        // 2. Precompute partial RoPE cos/sin at rope_pos
         let pos_f = rope_pos as f32;
         for (i, &inv_f) in self.inv_freq.iter().enumerate() {
             let ang = pos_f * inv_f;
@@ -485,7 +447,6 @@ impl Qwen35MtpDrafter {
             self.sin_buf[i] = ang.sin();
         }
 
-        // 3. Full-attention sublayer with output sigmoid gate
         rmsnorm(&self.x_buf, &self.input_layernorm, eps, &mut self.norm_buf);
         f32_gemv_pool(
             pool,
@@ -525,7 +486,6 @@ impl Qwen35MtpDrafter {
             kh.copy_from_slice(&self.head_tmp);
         }
 
-        // Append K, V at slot self.kv_len
         let slot = self.kv_len;
         let kv_off = slot * kv_dim;
         self.kv_k[kv_off..kv_off + kv_dim].copy_from_slice(&self.k_buf);
@@ -578,7 +538,6 @@ impl Qwen35MtpDrafter {
             self.x_buf[i] += self.o_buf[i];
         }
 
-        // 4. SwiGLU MLP + residual
         rmsnorm(
             &self.x_buf,
             &self.post_attention_layernorm,
@@ -616,13 +575,10 @@ impl Qwen35MtpDrafter {
             self.x_buf[i] += self.mlp_down[i];
         }
 
-        // 5. Final MTP RMSNorm -> out_hidden
         rmsnorm(&self.x_buf, &self.norm, eps, out_hidden);
         Ok(())
     }
 
-    /// Prefill one committed pair `(target_hidden_at_pos, next_token_at_pos_plus_1)` into MTP's KV cache
-    /// without computing logits. Uses `rope_pos = self.kv_len + 1` (shifted by +1 from target hidden pos).
     pub fn prefill_step<FE>(
         &mut self,
         next_token: u32,
@@ -644,12 +600,6 @@ impl Qwen35MtpDrafter {
         res
     }
 
-    /// Draft `k` greedy tokens starting from `(last_token, last_hidden)` using `rope_pos = self.kv_len + 1 + step`.
-    ///
-    /// Appends `k` entries to the MTP KV cache:
-    /// - Slot `old_kv_len` (step 0) is computed from the real `(last_hidden, last_token)`.
-    /// - Slots `old_kv_len + 1 .. old_kv_len + k` (steps `1..k`) are speculative.
-    /// Call `rollback(old_kv_len + 1)` after verification to discard the speculative slots.
     pub fn draft<FE, FL>(
         &mut self,
         last_token: u32,
@@ -667,7 +617,6 @@ impl Qwen35MtpDrafter {
         self.draft_at_pos(last_token, last_hidden, start_rope_pos, k, embed_fn, lm_head_argmax, out)
     }
 
-    /// Same as [`Self::draft`] with an explicit starting RoPE position.
     pub fn draft_at_pos<FE, FL>(
         &mut self,
         last_token: u32,
@@ -718,10 +667,6 @@ impl Qwen35MtpDrafter {
     }
 }
 
-// ============================================================================
-// Fast Quantized Qwen3.5 MTP Drafter (Q4/Q8 weights, f16 KV, Shortlist Head)
-// ============================================================================
-
 fn read_zero_centered_norm_ref(
     st: &SafetensorsFile,
     name: &str,
@@ -734,15 +679,11 @@ fn read_zero_centered_norm_ref(
     Ok(w)
 }
 
-/// Source for Qwen3.5 target embeddings and tied/untied LM head.
 pub enum Qwen35HeadSource {
-    /// Zero-copy target `.gguf` or `.aegon` `WeightSource`.
     TargetWeights {
         weights: WeightSource,
         lm_head_name: String,
     },
-    /// Standalone target-free benchmark head: pre-extracted trace embeddings + owned quantized
-    /// `Q4_G32` head of shape `[head_rows, hidden_size]` so phone benchmarks run without a target model.
     Standalone {
         hidden_size: usize,
         entries: HashMap<u32, Vec<f32>>,
@@ -882,7 +823,6 @@ impl Qwen35HeadSource {
                         ))
                     }
                     other => {
-                        // Fallback for non-row-packed layouts: evaluate full vocab
                         let rows = match other {
                             TensorView::AegonQ4Soa { rows, .. }
                             | TensorView::AegonQ3Soa { rows, .. }
@@ -978,29 +918,18 @@ fn reduce_shortlist_stats(
     (best_tok, top1_prob, margin)
 }
 
-/// Fast quantized CPU implementation of Qwen3.5's single-layer MTP drafter.
-///
-/// - Quantizes all 8 linear matrices (`Q4_G32` or `Q8_G32`) row-by-row on load without keeping `f32` copies.
-/// - Stores its own KV cache in compact `f16` with `rollback(pos)` and batched `prefill_prompt`.
-/// - Evaluates the tied target `lm_head` over a fast frequency-ordered prefix `0..shortlist_n` union
-///   every token ID seen in the prompt and generated text so far.
-/// - Zero heap allocation per drafted token.
 pub struct FastQwen35MtpDrafter {
     pub cfg: Qwen35MtpConfig,
     pub quant_fmt: MtpQuantFormat,
-    /// Number of base vocabulary rows `[0..shortlist_n)` scored in the head (e.g. `32_768` or full `vocab_size`).
     pub shortlist_n: usize,
-    /// Optional confidence threshold in `(0, 1]` to stop drafting early (`0.0` = disabled).
     pub confidence_threshold: f32,
     pub max_ctx: usize,
     kv_len: usize,
-    /// RoPE position counter corresponding to the next KV slot (`rope_pos = rope_offset + kv_len`).
     rope_offset: usize,
 
     pool: CpuPool,
     head_src: Qwen35HeadSource,
 
-    // Norms (pre-shifted +1.0 for zero-centered Qwen3_5RMSNorm)
     pre_fc_norm_embedding: Vec<f32>,
     pre_fc_norm_hidden: Vec<f32>,
     input_layernorm: Vec<f32>,
@@ -1009,7 +938,6 @@ pub struct FastQwen35MtpDrafter {
     post_attention_layernorm: Vec<f32>,
     norm: Vec<f32>,
 
-    // Quantized linear layers
     fc: QuantMatrix,
     q_proj: QuantMatrix,
     k_proj: QuantMatrix,
@@ -1020,16 +948,13 @@ pub struct FastQwen35MtpDrafter {
     down_proj: QuantMatrix,
     inv_freq: Vec<f32>,
 
-    // Compact f16 own KV cache: [max_ctx, kv_dim]
     kv_k: Vec<u16>,
     kv_v: Vec<u16>,
 
-    // Dynamic shortlist tracking for tokens >= shortlist_n in prompt + generated history
     extra_ids: Vec<u32>,
     extra_logits: Vec<f32>,
     prefix_logits: Vec<f32>,
 
-    // Preallocated zero-allocation scratch buffers
     concat_buf: Vec<f32>,
     x_buf: Vec<f32>,
     norm_buf: Vec<f32>,
@@ -1058,18 +983,12 @@ pub struct FastQwen35MtpDrafter {
 const MAX_EXTRA_SHORTLIST: usize = 2048;
 
 impl FastQwen35MtpDrafter {
-    /// Recommended accuracy-preserving quantization format for Qwen3.5 MTP (`Q8_G32` stays within
-    /// <1.8 pp overall of f32 reference across K=1..3 on both 2B and 4B).
     pub const RECOMMENDED_QUANT: MtpQuantFormat = MtpQuantFormat::Q8G32;
 
-    /// Recommended base head shortlist size (`65_536` + prompt/generated history IDs).
-    /// Callers targeting strict <=3 ms/tok on lower-bandwidth CPUs may use `32_768`.
     pub const RECOMMENDED_SHORTLIST_N: usize = 65_536;
 
-    /// Recommended prompt KV prefill window (last 256 prompt tokens).
     pub const RECOMMENDED_PROMPT_WINDOW: usize = 256;
 
-    /// Validate `cfg` against the target model's `Qwen35Config`.
     pub fn validate_against_target(
         cfg: &Qwen35MtpConfig,
         target: &Qwen35Config,
@@ -1107,7 +1026,6 @@ impl FastQwen35MtpDrafter {
         Ok(())
     }
 
-    /// Load and validate a fast quantized Qwen3.5 MTP drafter for a specific target model.
     pub fn load_for_target(
         dir: impl AsRef<Path>,
         target_cfg: &Qwen35Config,
@@ -1133,7 +1051,6 @@ impl FastQwen35MtpDrafter {
         Self::from_parts(cfg, &st, head_src, fmt, shortlist_n, max_ctx, num_threads)
     }
 
-    /// Load a fast quantized Qwen3.5 MTP drafter with a standalone head source (for phone benchmarks / tests).
     pub fn load_standalone(
         dir: impl AsRef<Path>,
         head_src: Qwen35HeadSource,
@@ -1148,7 +1065,6 @@ impl FastQwen35MtpDrafter {
         Self::from_parts(cfg, &st, head_src, fmt, shortlist_n, max_ctx, num_threads)
     }
 
-    /// Construct from parsed config + mmap'd/in-memory `SafetensorsFile`.
     pub fn from_parts(
         cfg: Qwen35MtpConfig,
         st: &SafetensorsFile,
@@ -1311,28 +1227,23 @@ impl FastQwen35MtpDrafter {
         self.rope_offset
     }
 
-    /// Active K cache slice (`[0..kv_len * kv_dim]`, f16 bits). Used by state checks.
     #[inline]
     pub fn kv_k_f16(&self) -> &[u16] {
         let kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
         &self.kv_k[..self.kv_len * kv_dim]
     }
 
-    /// Active V cache slice (`[0..kv_len * kv_dim]`, f16 bits). Used by state checks.
     #[inline]
     pub fn kv_v_f16(&self) -> &[u16] {
         let kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
         &self.kv_v[..self.kv_len * kv_dim]
     }
 
-    /// Active dynamic extra shortlist token IDs. Used by state checks.
     #[inline]
     pub fn extra_ids(&self) -> &[u32] {
         &self.extra_ids
     }
 
-    /// Compare live MTP KV cache state, RoPE offset, and active shortlist history against another
-    /// drafter (used to verify state parity after mixed rounds vs a fresh drafter).
     pub fn state_equals(&self, other: &Self) -> bool {
         if self.kv_len != other.kv_len || self.rope_offset != other.rope_offset {
             return false;
@@ -1351,11 +1262,6 @@ impl FastQwen35MtpDrafter {
         a == b
     }
 
-    /// Fill MTP KV from a trailing window `[first_pos, first_pos + window_tokens.len())` of a
-    /// prefill call (matching `prefill_hidden()`'s `(first_pos, slice)` output).
-    ///
-    /// When `reset_history` is true (Turn 1), clears `extra_ids` first; otherwise preserves
-    /// previously recorded shortlist tokens. Always records `all_prompt_tokens` into `extra_ids`.
     pub fn prefill_prompt_window(
         &mut self,
         all_prompt_tokens: &[u32],
@@ -1400,7 +1306,6 @@ impl FastQwen35MtpDrafter {
         res
     }
 
-    /// Heap bytes occupied by quantized drafter linear weights + norms.
     pub fn quantized_weight_bytes(&self) -> usize {
         self.fc.byte_len()
             + self.q_proj.byte_len()
@@ -1420,12 +1325,10 @@ impl FastQwen35MtpDrafter {
                 * 4
     }
 
-    /// Heap bytes occupied by the compact `f16` MTP KV cache.
     pub fn kv_bytes(&self) -> usize {
         (self.kv_k.len() + self.kv_v.len()) * 2
     }
 
-    /// Change the active head prefix size (`shortlist_n <= vocab_size`) and resize `prefix_logits` if needed.
     pub fn set_shortlist_n(&mut self, n: usize) {
         let eff = n.min(self.cfg.vocab_size).max(1);
         self.shortlist_n = eff;
@@ -1445,12 +1348,6 @@ impl FastQwen35MtpDrafter {
         }
     }
 
-    /// Batched prompt fill from target prompt tokens `prompt_tokens[0..L]` and their post-`output_norm`
-    /// target hidden states `prompt_hiddens[0..L * H]` (flat contiguous slice).
-    ///
-    /// Fills the MTP KV cache with the last `max_window` pairs `(h_i, t_{i+1})` for `i in start..L-1`,
-    /// where `start = (L - 1).saturating_sub(max_window)` (pass `usize::MAX` for full prompt, `0` for no prompt KV).
-    /// Always records all `prompt_tokens` into the dynamic head shortlist history.
     pub fn prefill_prompt(
         &mut self,
         prompt_tokens: &[u32],
@@ -1493,9 +1390,6 @@ impl FastQwen35MtpDrafter {
         res
     }
 
-    /// Adds one (token, hidden) pair to the KV cache. The drafter has a single layer, so
-    /// its keys and values need neither attention nor the MLP. Leaves the quantized layer
-    /// input in `act_*` and the RoPE tables ready for `step_embed_internal`.
     fn append_kv(
         &mut self,
         token_embed: &[f32],
@@ -1515,7 +1409,6 @@ impl FastQwen35MtpDrafter {
             ));
         }
 
-        // 1. Pre-FC RMSNorms + concat([enorm(e), hnorm(h)]) -> quantize -> fc
         rmsnorm(
             token_embed,
             &self.pre_fc_norm_embedding,
@@ -1543,7 +1436,6 @@ impl FastQwen35MtpDrafter {
             &mut self.x_buf,
         );
 
-        // 2. Precompute partial RoPE cos/sin
         let pos_f = rope_pos as f32;
         for (i, &inv_f) in self.inv_freq.iter().enumerate() {
             let ang = pos_f * inv_f;
@@ -1551,7 +1443,6 @@ impl FastQwen35MtpDrafter {
             self.sin_buf[i] = ang.sin();
         }
 
-        // 3. Full-attention sublayer with sigmoid output gate
         rmsnorm(&self.x_buf, &self.input_layernorm, eps, &mut self.norm_buf);
         quantize_act_q8_g32(
             &self.norm_buf[..h],
@@ -1588,7 +1479,6 @@ impl FastQwen35MtpDrafter {
             kh.copy_from_slice(&self.head_tmp);
         }
 
-        // Append K, V in compact f16 at slot self.kv_len
         let slot = self.kv_len;
         let kv_off = slot * kv_dim;
         for i in 0..kv_dim {
@@ -1695,7 +1585,6 @@ impl FastQwen35MtpDrafter {
             self.x_buf[i] += self.o_buf[i];
         }
 
-        // 4. SwiGLU MLP + residual
         rmsnorm(
             &self.x_buf,
             &self.post_attention_layernorm,
@@ -1745,15 +1634,10 @@ impl FastQwen35MtpDrafter {
             self.x_buf[i] += self.mlp_down[i];
         }
 
-        // 5. Final MTP RMSNorm -> out_hidden
         rmsnorm(&self.x_buf, &self.norm, eps, out_hidden);
         Ok(())
     }
 
-    /// Draft up to `k_max` tokens while also returning per-token `(top1_prob, margin)` for ablations.
-    ///
-    /// Step 0 commits slot `old_kv_len` (ground-truth `(last_hidden, last_token)`). Speculative slots
-    /// from steps `1..k_max` are rolled back automatically at the end so `kv_len == old_kv_len + 1`.
     pub fn draft_with_stats(
         &mut self,
         last_token: u32,
@@ -1822,7 +1706,6 @@ impl FastQwen35MtpDrafter {
             Ok(())
         })();
 
-        // Always discard speculative slots from steps >= 1, keeping the ground-truth slot from step 0.
         if self.kv_len > committed_after_step0 {
             self.kv_len = committed_after_step0;
         }
@@ -1908,11 +1791,6 @@ impl MtpDrafter for FastQwen35MtpDrafter {
         res
     }
 
-    /// Commit `a` newly accepted draft tokens `[d_0, ..., d_{a-1}]` paired with the target's real
-    /// post-`output_norm` hidden states `[h_0, ..., h_{a-1}]` produced when verifying `[last_token, d_0, ...]`.
-    /// (Note: `(last_hidden, last_token)` was already committed at step 0 of `draft()`, while the
-    /// final bonus/correction token and its producing hidden state will be committed by step 0 of
-    /// the next `draft()` call.)
     fn commit(&mut self, accepted_tokens: &[u32], real_hiddens: &[f32]) -> Result<(), String> {
         let h = self.cfg.hidden_size;
         if real_hiddens.len() != accepted_tokens.len() * h {
@@ -1990,7 +1868,6 @@ mod tests {
         let err = FastQwen35MtpDrafter::validate_against_target(&drafter_cfg, &target).unwrap_err();
         assert!(err.contains("hidden_size"), "unexpected err: {err}");
 
-        // Synthetic end-to-end test of prefill_prompt + draft + commit + rollback
         let h = 32usize;
         let inter = 64usize;
         let vocab = 32usize;
@@ -2080,7 +1957,6 @@ mod tests {
         fast.prefill_prompt(&prompt_toks, &prompt_h, usize::MAX).unwrap();
         assert_eq!(fast.kv_len(), 3);
 
-        // Filling the KV cache without attention and MLP leaves the same bits as a full step.
         let filled = (fast.kv_k[..3 * 16].to_vec(), fast.kv_v[..3 * 16].to_vec());
         fast.rollback(0);
         let (mut embed, mut out) = (vec![0.0f32; h], vec![0.0f32; h]);
@@ -2095,12 +1971,10 @@ mod tests {
         let mut d1 = Vec::new();
         let mut c1 = Vec::new();
         fast.draft(5, &prompt_h[3 * h..4 * h], 3, &mut d1, &mut c1).unwrap();
-        // Draft keeps step-0 ground-truth slot, rolling back speculative steps 1..2 -> kv_len == 4
         assert_eq!(fast.kv_len(), 4);
         assert_eq!(d1.len(), 3);
         assert!(c1.iter().all(|&p| p > 0.0 && p <= 1.0));
 
-        // Roll back to 3 and re-draft -> must be identical
         fast.rollback(3);
         let mut d2 = Vec::new();
         let mut c2 = Vec::new();
@@ -2108,7 +1982,6 @@ mod tests {
         assert_eq!(d1, d2);
         assert_eq!(c1, c2);
 
-        // Commit 2 accepted tokens -> kv_len advances from 4 to 6
         let acc_h = fill(2 * h, 50.0);
         fast.commit(&d1[..2], &acc_h).unwrap();
         assert_eq!(fast.kv_len(), 6);
@@ -2189,7 +2062,6 @@ mod tests {
             Ok(best_t)
         };
 
-        // Prefill 2 committed tokens
         let h0 = fill(8, 30.0);
         let h1 = fill(8, 31.0);
         let h2 = fill(8, 32.0);
@@ -2197,13 +2069,11 @@ mod tests {
         drafter.prefill_step(2, &h1, embed_fn).unwrap();
         assert_eq!(drafter.kv_len(), 2);
 
-        // Draft 3 tokens -> kv_len becomes 5
         let mut d1 = Vec::new();
         drafter.draft(3, &h2, 3, embed_fn, lm_argmax, &mut d1).unwrap();
         assert_eq!(drafter.kv_len(), 5);
         assert_eq!(d1.len(), 3);
 
-        // Roll back to kv_len=2 and re-draft -> must be bit-identical!
         drafter.rollback(2);
         assert_eq!(drafter.kv_len(), 2);
         let mut d2 = Vec::new();
@@ -2272,7 +2142,6 @@ mod tests {
         ]);
         let st = SafetensorsFile::from_bytes(blob).unwrap();
 
-        // Build an untied .aegon target archive where output.weight is Q4_G32 SoA.
         let embed_f32 = fill(vocab * h, 10.0);
         let head_f32 = fill(vocab * h, 20.0);
         let rs = q4_row_stride_bytes(h);
@@ -2306,7 +2175,7 @@ mod tests {
                 lm_head_name: "output.weight".into(),
             },
             MtpQuantFormat::Q4G32,
-            4, // shortlist_n < vocab_size: previously failed with "prefix_logits buffer too small"
+            4,
             64,
             1,
         )

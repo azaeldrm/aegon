@@ -1,11 +1,3 @@
-//! Persistent 4-HVX + 8 MB VTCM Hexagon v75 Qwen3.5 (2B / 4B) backend.
-//!
-//! Executes the 3:1 hybrid Gated DeltaNet + Full GQA architecture natively on Hexagon v75:
-//! - Contiguous `rpcmem` weight slabs (6 layers / ~240–330 MB each) statically mapped via `remote_mem_map`.
-//! - Persistent statically-mapped `rpcmem` state buffer holding DeltaNet Conv1D histories, `[128x128]`
-//!   per-head recurrent matrices, and Full-Attention KV caches.
-//! - Statically-mapped `lm_head` slab for 25 GB/s HVX logit projection.
-
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,16 +49,12 @@ use crate::{
 };
 
 const MAX_SLAB_LAYERS: usize = 16;
-const LAYERS_PER_SLAB: usize = 6; // 24 -> 4 slabs (~240 MB), 32 -> 6 slabs (~330 MB), 42 -> 7 slabs
-pub const MAX_VERIFY_BATCH_DELTANET: usize = 4; // 3 snapshot slots (exact 634fa44 budget for Qwen3.5)
-pub const MAX_VERIFY_BATCH_NO_DELTANET: usize = 8; // 7 snapshot slots (DSpark K <= 7 for non-DeltaNet)
+const LAYERS_PER_SLAB: usize = 6;
+pub const MAX_VERIFY_BATCH_DELTANET: usize = 4;
+pub const MAX_VERIFY_BATCH_NO_DELTANET: usize = 8;
 const MAX_VERIFY_BATCH: usize = MAX_VERIFY_BATCH_NO_DELTANET;
 const AEGON_AUX_TAP_MAX_LAYERS: usize = 8;
 
-/// Maximum speculative verify batch size for `cfg`:
-/// - Any DeltaNet layer => `4` (3 snapshot slots, matching commit `634fa44` so Qwen3.5 2B/4B/9B
-///   do not lose tens/hundreds of MiB of DSP VA & RAM to unused DeltaNet snapshot slots).
-/// - No DeltaNet layers (GqaDense, MiniCPM5, LFM3, LFM2.5) => `8` (7 snapshot slots, DSpark `K <= 7`).
 #[inline]
 pub fn max_verify_batch_for_config(cfg: &Qwen35Config) -> usize {
     let has_deltanet = (0..cfg.num_hidden_layers)
@@ -78,7 +66,6 @@ pub fn max_verify_batch_for_config(cfg: &Qwen35Config) -> usize {
     }
 }
 
-/// Compute `(max_verify_batch, snap_step_stride, snap_total_bytes)` for `cfg`, `kv_capacity`, and `fmt`.
 pub fn qwen35_snap_budget_bytes_with_format(
     cfg: &Qwen35Config,
     kv_capacity: usize,
@@ -122,13 +109,10 @@ pub fn qwen35_snap_budget_bytes_with_format(
     (max_b, snap_step_stride, snap_total_bytes)
 }
 
-/// Compute `(max_verify_batch, snap_step_stride, snap_total_bytes)` for `cfg` and `kv_capacity`
-/// in legacy `F16` (`Vhf`) format.
 pub fn qwen35_snap_budget_bytes(cfg: &Qwen35Config, kv_capacity: usize) -> (usize, usize, u64) {
     qwen35_snap_budget_bytes_with_format(cfg, kv_capacity, KvFormat::F16)
 }
 
-/// Exact static CDSP mapped-VA footprint (`static_mapped_bytes`) accounted by `Qwen35HexagonModel::load`.
 pub fn qwen35_static_mapped_bytes(
     total_slab_bytes: u64,
     lm_head_size: usize,
@@ -149,15 +133,8 @@ pub fn qwen35_static_mapped_bytes(
         })
 }
 
-/// Conservative usable 32-bit CDSP SMMU VA window for statically mapped rpcmem (~2.3 GiB).
-///
-/// MoE backends size their expert cache from this value. Raising it would mostly pin more RAM, so
-/// dense models use the measured [`HEXAGON_DENSE_MAPPED_RPCMEM_BYTES`] instead.
 pub const HEXAGON_MAX_MAPPED_RPCMEM_BYTES: u64 = 2355 * 1024 * 1024;
 
-/// VA window for dense models, including the dynamic FastRPC reserve. Measured on an S24 Ultra:
-/// 3017 MiB statically mapped (Qwen3.5-4B Q4, 32K Q8 KV, DSP `lm_head`) plus live speculative
-/// verify buffers (64 MiB reserve) worked.
 pub const HEXAGON_DENSE_MAPPED_RPCMEM_BYTES: u64 = 3084 * 1024 * 1024;
 
 pub(crate) fn hexagon_window_bytes(has_moe: bool) -> u64 {
@@ -180,10 +157,6 @@ pub const QWEN35_SLAB_FLAG_HEAD_GATE: u32 = 1 << 3;
 pub const QWEN35_SLAB_FLAG_DUAL_ROPE: u32 = 1 << 4;
 pub const QWEN35_SLAB_FLAG_KV_Q8: u32 = 1 << 5;
 
-/// The DSP norm/residual/quant kernels only have a 256-element (8-group) tail for plain,
-/// unrotated Q4_G32 activations. Multi-format (Q3/Q2/striped Q4) and FWHT paths process
-/// 512-element blocks, so any activation width with `cols % 512 == 256` would silently drop
-/// its last 256 elements there (review C3-02). Reject those weight/format combinations.
 pub fn validate_qwen35_hexagon_norm_quant_tails(
     cfg: &Qwen35Config,
     weights: &WeightSource,
@@ -234,7 +207,6 @@ pub fn validate_qwen35_hexagon_norm_quant_tails(
     Ok(())
 }
 
-/// Validate that `cfg` fits the Hexagon v75 Qwen3.5 / GqaDense / LFM (dense or MoE) DSP kernel limits.
 pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> {
     if cfg.num_hidden_layers == 0 {
         return Err("Hexagon Qwen3.5/GqaDense requires num_hidden_layers > 0".into());
@@ -407,9 +379,6 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     Ok(())
 }
 
-/// Fail early before allocating gigabytes of rpcmem when mandatory mapped DSP memory
-/// (weight slabs + KV/DeltaNet state + verify snapshots + dynamic VA reserve) exceeds the 32-bit
-/// CDSP VA window.
 pub fn check_qwen35_hexagon_memory_budget_with_reserve(
     total_slab_bytes: u64,
     state_total_bytes: u64,
@@ -436,8 +405,6 @@ pub fn check_qwen35_hexagon_memory_budget_with_reserve(
     Ok(())
 }
 
-/// Convenience wrapper for [`check_qwen35_hexagon_memory_budget_with_reserve`] using the default
-/// 64 MiB speculative dynamic VA reserve and the conservative (MoE) window.
 pub fn check_qwen35_hexagon_memory_budget(
     total_slab_bytes: u64,
     state_total_bytes: u64,
@@ -452,26 +419,14 @@ pub fn check_qwen35_hexagon_memory_budget(
     )
 }
 
-/// Byte offsets of one decoder layer's persistent state inside Hexagon's `state_ptr` rpcmem buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qwen35HexLayerOff {
-    /// Zero-shuffle HVX `Vhf` FP16 head-major `[n_kv][kv_capacity][head_dim]` K and V caches.
-    /// Within each 64-element (128B) HVX vector, linear elements `0..32` occupy even halfword lanes
-    /// (`2*j`) and elements `32..64` occupy odd halfword lanes (`2*j + 1`), matching
-    /// `hvx_store_f32_as_vhf` and `Q6_Wqf32_vmpy_VhfVhf` in `dsp/aegon_dsp/skel_*.inc`.
     FullAttn { k_off: usize, v_off: usize },
-    /// Sliding-window zero-shuffle HVX `Vhf` FP16 head-major ring `[n_kv][cap][head_dim]`
-    /// (`cap == sliding_window`, token `p` stored at ring slot `p % cap`).
     SlidingAttn { k_off: usize, v_off: usize, cap: usize },
-    /// Gated DeltaNet f32 state: `conv` (`[(ssm_conv_kernel - 1)][qkv_dim]`, oldest row first) and
-    /// `s` (`[ssm_num_v_heads][d_k][d_v]`, row-major) — identical to canonical layout.
     DeltaNet { conv_off: usize, s_off: usize },
-    /// Causal gated ShortConv f32 state: `conv` (`[(conv_kernel - 1)][hidden_size]`, oldest row
-    /// first; canonical `RecurrentLayerState.s` is empty).
     ShortConv { conv_off: usize, conv_len: usize },
 }
 
-/// Exact byte layout of Hexagon's persistent Qwen3.5 / LFM rpcmem state buffer (`state_ptr`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Qwen35HexStateLayout {
     pub vocab_size: usize,
@@ -580,12 +535,6 @@ impl Qwen35HexStateLayout {
     }
 }
 
-/// Pack one linear FP16 head row (`hd` u16 elements, `hd % 64 == 0`) into Hexagon HVX zero-shuffle
-/// `Vhf` little-endian bytes (`hd * 2` bytes).
-///
-/// Mirrors `hvx_store_f32_as_vhf` (`Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(qf_odd, qf_even))`):
-/// within each 64-element (128B) HVX vector, linear elements `0..32` map to even halfword lanes
-/// (`2*j`) and linear elements `32..64` map to odd halfword lanes (`2*j + 1`).
 #[inline]
 pub fn vhf_pack_f16_row_to_le_bytes(src_linear: &[u16], dst_vhf_bytes: &mut [u8]) {
     debug_assert!(src_linear.len() % 64 == 0);
@@ -602,8 +551,6 @@ pub fn vhf_pack_f16_row_to_le_bytes(src_linear: &[u16], dst_vhf_bytes: &mut [u8]
     }
 }
 
-/// Unpack one Hexagon HVX zero-shuffle `Vhf` little-endian byte row (`hd * 2` bytes, `hd % 64 == 0`)
-/// into canonical linear FP16 order (`hd` u16 elements). Inverse of [`vhf_pack_f16_row_to_le_bytes`].
 #[inline]
 pub fn vhf_unpack_le_bytes_to_f16_row(src_vhf_bytes: &[u8], dst_linear: &mut [u16]) {
     debug_assert!(dst_linear.len() % 64 == 0);
@@ -648,8 +595,6 @@ fn copy_le_bytes_to_f32(src: &[u8], dst: &mut [f32]) {
     }
 }
 
-/// Pure host-testable import of canonical [`HandoffState`] into a Hexagon `state_ptr` byte buffer.
-/// Validates all shapes/bounds before writing any byte; on error `state_bytes` is untouched.
 pub fn import_qwen35_state_into_bytes(
     layout: &Qwen35HexStateLayout,
     state_bytes: &mut [u8],
@@ -1080,7 +1025,6 @@ pub fn import_qwen35_state_into_bytes(
     Ok(())
 }
 
-/// Pure host-testable export from a Hexagon `state_ptr` byte buffer into canonical [`HandoffState`].
 pub fn export_qwen35_state_from_bytes(
     layout: &Qwen35HexStateLayout,
     state_bytes: &[u8],
@@ -1307,8 +1251,6 @@ pub fn export_qwen35_state_from_bytes(
     Ok(())
 }
 
-/// Pure host-testable export from a `Q8_G32` Qwen3.5 Hexagon `state_ptr` buffer into
-/// [`HandoffState`] with [`LayerState::KvQ8`] layers (zero dequantization).
 pub fn export_qwen35_state_q8_from_bytes(
     layout: &Qwen35HexStateLayout,
     state_bytes: &[u8],
@@ -1533,12 +1475,6 @@ pub fn export_qwen35_state_q8_from_bytes(
     Ok(())
 }
 
-/// Pure host-testable zero-conversion import of a pre-packed [`VhfTransferView`] into a Qwen3.5
-/// Hexagon `state_ptr` byte buffer (`state_bytes`). Validates all shapes/bounds before writing
-/// any byte; on error `state_bytes` is untouched.
-///
-/// Full-attention KV layers are copied with one contiguous `memcpy` per head (or per tensor when
-/// contiguous), and DeltaNet `conv`/`s` tensors are copied directly as raw little-endian bytes.
 pub fn import_qwen35_vhf_into_bytes(
     layout: &Qwen35HexStateLayout,
     state_bytes: &mut [u8],
@@ -2029,7 +1965,6 @@ pub fn import_qwen35_vhf_into_bytes(
     Ok(())
 }
 
-/// Build zero-copy borrowed [`VhfLayerRef`] views directly over Qwen3.5 Hexagon `state_ptr` bytes.
 pub fn build_qwen35_hexagon_vhf_layers<'a>(
     layout: &Qwen35HexStateLayout,
     state_bytes: &'a [u8],
@@ -2147,11 +2082,6 @@ pub struct AegonAuxTapCfg {
 }
 const _: () = assert!(std::mem::size_of::<AegonAuxTapCfg>() == 48);
 
-/// Tracks which session (`session_id >= 1`, or `0` when DSP `g_aux_tap` is disabled) owns the
-/// global DSP `g_aux_tap` register on a shared [`Qwen35HexagonModel`] handle.
-///
-/// In the normal single-session case (with or without taps), `ensure_active` executes a single
-/// `AtomicU64::load(Acquire)` and performs zero mutex or FastRPC calls.
 #[doc(hidden)]
 pub struct AuxTapOwnerTracker {
     next_id: AtomicU64,
@@ -2176,8 +2106,6 @@ impl AuxTapOwnerTracker {
         self.owner.load(Ordering::Acquire)
     }
 
-    /// Ensure DSP `g_aux_tap` reflects `session_id`'s desired config (`Some(cfg)` or `None` for
-    /// disabled) before running a DSP forward/verify/prefill step.
     pub fn ensure_active<F>(
         &self,
         session_id: u64,
@@ -2202,9 +2130,6 @@ impl AuxTapOwnerTracker {
         Ok(())
     }
 
-    /// Disable DSP `g_aux_tap` only if `session_id` currently owns it (called before freeing a
-    /// session's tap rpcmem on `set_aux_hidden_layers` or `Drop`). Leaves another session's active
-    /// tap completely untouched.
     pub fn release_if_owner<F>(&self, session_id: u64, mut send: F) -> Result<(), String>
     where
         F: FnMut(&AegonAuxTapCfg) -> Result<(), String>,
@@ -2222,7 +2147,6 @@ impl AuxTapOwnerTracker {
         Ok(())
     }
 
-    /// Install a newly configured tap for `session_id` and mark it as current owner.
     pub fn install<F>(
         &self,
         session_id: u64,
@@ -2246,7 +2170,6 @@ struct Qwen35LayerDesc {
     is_full_attn: u32,
     attn_norm_off: u32,
     post_attn_norm_off: u32,
-    // DeltaNet / ShortConv offsets
     qkv_qs_off: u32,
     qkv_sc_off: u32,
     gate_dn_qs_off: u32,
@@ -2263,7 +2186,6 @@ struct Qwen35LayerDesc {
     state_s_off: u32,
     snap_conv_off: u32,
     snap_s_off: u32,
-    // Full / Sliding Attention offsets
     q_qs_off: u32,
     q_sc_off: u32,
     k_qs_off: u32,
@@ -2276,7 +2198,6 @@ struct Qwen35LayerDesc {
     k_norm_off: u32,
     kv_k_off: u32,
     kv_v_off: u32,
-    // SwiGLU MLP offsets
     ffn_gate_qs_off: u32,
     ffn_gate_sc_off: u32,
     ffn_up_qs_off: u32,
@@ -2380,8 +2301,6 @@ struct MoeTrunkSlab {
 unsafe impl Send for MoeTrunkSlab {}
 unsafe impl Sync for MoeTrunkSlab {}
 
-/// Compact 8-bit sigmoid+bias router for L+1 lookahead prefetch on GqaDense+MoE models.
-/// Predictions only influence early expert prefetching, never the DSP-computed routing.
 pub(crate) struct BiasRouterI8 {
     weights: Vec<i8>,
     scales: Vec<f32>,
@@ -2496,12 +2415,9 @@ impl BiasRouterI8 {
 struct Qwen35MoeModelData {
     moe_cfg: MoeFfnConfig,
     trunk_slabs: Vec<MoeTrunkSlab>,
-    /// Indexed by `layer - moe_cfg.first_moe_layer`.
     layer_descs: Vec<Qwen4LayerDesc>,
-    /// Indexed by `layer - moe_cfg.first_moe_layer`.
     expert_names: Vec<ExpertNames>,
     max_expert_bytes: usize,
-    /// Indexed by `layer - moe_cfg.first_moe_layer`.
     lookahead_routers: Vec<BiasRouterI8>,
 }
 
@@ -2510,9 +2426,6 @@ fn q35_moe_align128(x: usize) -> usize {
     (x + 127) & !127
 }
 
-/// Checks whether a batched Method 16 pass of `batch` tokens fits inside the DSP's
-/// `g_prefill_l2` scratch buffer (`Q4P_OFF_SCRATCH = 1700 KB`), including canonical
-/// `[batch][top_k][hs]` f32 MoE reduction (`5888 KB` total so `use_canonical == 1`).
 pub(crate) fn q35_moe_batch_fits_l2(cfg: &Qwen35Config, moe: &MoeFfnConfig, batch: usize) -> bool {
     const L2_BYTES: usize = 4096 * 1024;
     const CANONICAL_L2_BYTES: usize = 5888 * 1024;
@@ -2580,11 +2493,6 @@ pub struct SlidingRestoreLayer {
     pub cap: usize,
 }
 
-/// Build DSP Method 18 restore entries for all sliding-window layers overwritten at `abs_pos`.
-///
-/// In `KvFormat::F16`: emits 2 entries per `(layer, head)` (K row, V row, `head_dim * 2` bytes).
-/// In `KvFormat::Q8G32`: emits 4 entries per `(layer, head)` (K q row + K scale row, V q row +
-/// V scale row), matching the Q8 snapshot layout in `COMMON.md`.
 pub fn build_sliding_restore_entries(
     layers: &[SlidingRestoreLayer],
     fmt: KvFormat,
@@ -2909,10 +2817,6 @@ fn qwen35_static_weight_breakdown(
     })
 }
 
-/// Largest Qwen3.5 / GqaDense / LFM / MiniCPM5 context (multiple of 256) whose mapped DSP memory
-/// fits inside its VA window (`hexagon_window_bytes`) together with weights, verify snapshots,
-/// `StepLinkMem`, minimum MoE expert cache (for MoE models), `drafter_reserve_bytes`, and the
-/// commit `737e722` dynamic VA reserve. Metadata-only (zero weight reads or allocations).
 pub fn max_hexagon_ctx(
     weights: &WeightSource,
     fmt: KvFormat,
@@ -2957,10 +2861,6 @@ pub fn max_hexagon_ctx(
     }))
 }
 
-/// Largest Qwen3.5 / GqaDense / LFM / MiniCPM5 context (multiple of 256,
-/// `<= max_hexagon_ctx(weights, fmt, 0)`) for which optional DSP `lm_head` mapping is still
-/// attempted by [`Qwen35HexagonModel::load`] and counted by
-/// [`planned_qwen35_hexagon_bytes_with_format`]. Metadata-only.
 pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usize, String> {
     let cfg = weights.load_qwen35_runtime_config()?;
     validate_qwen35_hexagon_config(&cfg)?;
@@ -3016,9 +2916,6 @@ pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usiz
     }))
 }
 
-/// Metadata-only estimate of `(cache_slots, total_model_experts, slot_stride)` for a
-/// Qwen3.5/GqaDense MoE model at `(max_ctx, fmt)` inside the 32-bit CDSP VA window.
-/// Returns `Ok(None)` for dense models.
 pub fn estimate_qwen35_moe_expert_slots(
     weights: &WeightSource,
     max_ctx: usize,
@@ -3054,8 +2951,6 @@ pub fn estimate_qwen35_moe_expert_slots(
     Ok(Some((slots, wb.total_model_experts, wb.slot_stride as usize)))
 }
 
-/// Metadata-only pinned-memory and expert-pool breakdown for `Qwen35` (including MiniCPM5-15B)
-/// for an explicit [`KvFormat`].
 pub fn planned_qwen35_hexagon_budget_report_with_format(
     weights: &WeightSource,
     max_ctx: usize,
@@ -3142,7 +3037,6 @@ pub fn planned_qwen35_hexagon_budget_report_with_format(
     }
 }
 
-/// Metadata-only pinned-memory and expert-pool breakdown for `Qwen35` (including MiniCPM5-15B).
 pub fn planned_qwen35_hexagon_budget_report(
     weights: &WeightSource,
     max_ctx: usize,
@@ -3151,8 +3045,6 @@ pub fn planned_qwen35_hexagon_budget_report(
     planned_qwen35_hexagon_budget_report_with_format(weights, max_ctx, fmt)
 }
 
-/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
-/// [`Qwen35HexagonModel`] plus its active [`Qwen35HexagonSession`] for an explicit [`KvFormat`].
 pub fn planned_qwen35_hexagon_bytes_with_format(
     weights: &WeightSource,
     max_ctx: usize,
@@ -3162,11 +3054,6 @@ pub fn planned_qwen35_hexagon_bytes_with_format(
         .map(|r| r.total_planned_bytes)
 }
 
-/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
-/// [`Qwen35HexagonModel`] (Qwen3.5, GqaDense, LFM, Granite, or GqaDense-MoE such as MiniCPM5-15B)
-/// plus its active [`Qwen35HexagonSession`] (dense/MoE trunk slabs, optional `lm_head`, metadata,
-/// KV/recurrent state, verify snapshots, `StepLinkMem`, and MoE expert cache).
-/// Performs zero FastRPC or `rpcmem` allocations.
 pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
     let fmt = hex_kv_format_from_env()?;
     planned_qwen35_hexagon_bytes_with_format(weights, max_ctx, fmt)
@@ -3201,7 +3088,6 @@ impl Qwen35HexagonModel {
             "output.weight".to_string()
         };
 
-        // Compute persistent state buffer layout (DeltaNet conv_hist + s_mat, Full/Sliding Attn K/V)
         let qkv_dim = cfg.ssm_qkv_dim();
         let d_k = cfg.ssm_state_size;
         let d_v = cfg.ssm_v_head_dim();
@@ -3311,8 +3197,6 @@ impl Qwen35HexagonModel {
             None
         };
 
-        // Phase 1: lay out all dense & MoE trunk slab descriptors and check total mapped rpcmem
-        // budget BEFORE opening FastRPC or allocating any rpcmem buffers.
         let dense_layer_end = cfg
             .moe
             .as_ref()
@@ -3532,8 +3416,6 @@ impl Qwen35HexagonModel {
             start = end;
         }
 
-        // Phase 1b: lay out MoE trunk slabs (layers `first_moe_layer..num_hidden_layers`)
-        // and inspect per-layer 3D expert formats (Q3_G32 and/or Q4_G32 mixed in one model).
         struct MoeTrunkSlabPlan {
             start: usize,
             end: usize,
@@ -3618,7 +3500,6 @@ impl Qwen35HexagonModel {
                         ..Default::default()
                     };
 
-                    // Always allocate attn_norm first so every subsequent optional offset is > 0.
                     d.hc_attn_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_norm.weight"))?;
                     d.hc_ffn_norm_off = alloc_f32(&mut cursor, &format!("{p}.post_attention_norm.weight"))?;
                     if is_sc {
@@ -3735,7 +3616,6 @@ impl Qwen35HexagonModel {
                         pack_had_log2(&mut d.had_log2_pack, 3, sd_had);
                     }
 
-                    // Inspect routed experts (new 4 KiB-aligned .aegon 2D or legacy 3D Q3_G32/Q4_G32).
                     let en = inspect_qwen35_moe_layer_experts(&weights, &cfg, moe, l)?;
                     moe_max_expert_bytes = moe_max_expert_bytes.max(en.max_payload_bytes());
                     moe_expert_names.push(en);
@@ -3780,13 +3660,11 @@ impl Qwen35HexagonModel {
             hexagon_window_bytes(has_moe),
         )?;
 
-        // Phase 2: open FastRPC, init persistent HVX pool + VTCM, then allocate & populate slabs.
         let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
         rpc.enable_unsigned_pd()?;
         let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
         let dsp_handle = rpc.open(uri)?;
 
-        // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote (+ UDMA self-probe, ON by default; AEGON_HVX_UDMA=0 opts out)
         let init_out = match rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024) {
             Ok(out) => out,
             Err(e) => {
@@ -3966,7 +3844,6 @@ impl Qwen35HexagonModel {
             });
         }
 
-        // Phase 2b: allocate, populate, stripe, and statically map MoE trunk slabs.
         let moe = if has_moe {
             let moe_cfg = cfg.moe.clone().unwrap();
             let hs = cfg.hidden_size;
@@ -4090,7 +3967,6 @@ impl Qwen35HexagonModel {
             None
         };
 
-        // Statically map lm_head on Hexagon (~285 MB for 2B, ~357 MB for 4B) for 25 GB/s logit projection
         let mut lm_head_ptr = std::ptr::null_mut();
         let mut lm_head_size = 0usize;
         let mut lm_head_dsp_va = 0u64;
@@ -4219,9 +4095,6 @@ impl Qwen35HexagonModel {
             .map(|k| 1.0 / cfg.rope_theta.powf((2 * k) as f32 / cfg.rotary_dim as f32))
             .collect();
 
-        // Static read-only metadata rpcmem for Method 29 (one-call step):
-        // [Qwen35SlabDesc; num_slabs] | final_norm[hs]
-        // Synced ONCE at model load via Method 6 (n_in=1, n_out=0), read-only forever.
         let mut meta_ptr: *mut u8 = std::ptr::null_mut();
         let mut meta_size: usize = 0;
         let mut meta_dsp_va: u64 = 0;
@@ -4324,13 +4197,11 @@ impl Qwen35HexagonModel {
         })
     }
 
-    /// KV cache format selected at model load (`AEGON_HEX_KV`).
     #[inline]
     pub fn kv_format(&self) -> KvFormat {
         self.kv_format
     }
 
-    /// Whether the statically mapped DSP `lm_head` uses the word-striped layout.
     #[inline]
     pub fn lm_head_striped(&self) -> bool {
         self.lm_head_striped
@@ -4484,8 +4355,6 @@ impl Qwen35HexagonModel {
         }
     }
 
-    /// Returns `(lm_head_dsp_va, lm_head_sc_off)` when the target's tied Q4_G32 `lm_head` is
-    /// statically mapped in 32-bit Hexagon DSP VA (reused zero-copy by the NPU MTP drafter).
     #[inline]
     pub(crate) fn lm_head_dsp_info(&self) -> Option<(u32, u32)> {
         if self.cfg.tie_word_embeddings
@@ -4499,8 +4368,6 @@ impl Qwen35HexagonModel {
         }
     }
 
-    /// Returns `(lm_head_dsp_va, lm_head_sc_off, lm_head_striped)` for any Q4_G32 `lm_head`
-    /// statically mapped in 32-bit Hexagon DSP VA (works for both tied and untied targets).
     #[inline]
     pub(crate) fn lm_head_dsp_info_any(&self) -> Option<(u32, u32, bool)> {
         if !self.lm_head_is_q3
@@ -4550,8 +4417,6 @@ impl Drop for Qwen35HexagonModel {
     }
 }
 
-/// Fill one token's 128-float Hexagon RoPE table (`aux[0..half]` = cos, `aux[64..64+half]` = sin)
-/// using Qwen3.5 interleaved M-RoPE axes.
 #[inline]
 pub fn fill_qwen35_mrope_aux(
     inv_freq: &[f32],
@@ -4575,7 +4440,6 @@ fn fill_qwen35_sliding_rope_aux(inv_freq: &[f32], rope: RopePos, aux_128: &mut [
     }
 }
 
-/// Fill `[full: b * 128 | optional sliding: b * 128]` into `aux_buf`, returning total floats written.
 fn fill_qwen35_aux_batch(
     model: &Qwen35HexagonModel,
     ropes: &[RopePos],
@@ -4626,8 +4490,6 @@ impl Qwen35MoeSessionState {
         let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
         let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
 
-        // Map StepLinkMem BEFORE expert cache slabs (737e722) so all session-lifetime static
-        // buffers are placed in 32-bit CDSP VA before the cache takes slabs.
         let (step_link, step_link_mem) = match open_step_link_raw(&model.rpc, model.dsp_handle) {
             Ok((link, mem)) => (Some(link), Some(mem)),
             Err(_) => (None, None),
@@ -4784,9 +4646,6 @@ impl Qwen35MoeSessionState {
         Ok(())
     }
 
-    /// Release enough statically mapped expert-cache VA so `drafter_va_bytes` fits inside
-    /// `HEXAGON_MAX_MAPPED_RPCMEM_BYTES` while preserving the 16 MiB runtime VA headroom
-    /// (for `aux_tap` + transient RPC buffers) and the minimum required expert slot count.
     fn reserve_va_for_drafter(
         &mut self,
         model: &Qwen35HexagonModel,
@@ -4826,8 +4685,6 @@ impl Qwen35MoeSessionState {
         res
     }
 
-    /// Restore expert-cache VA up to the full `HEXAGON_MAX_MAPPED_RPCMEM_BYTES - static - va_reserve`
-    /// budget (e.g. after a drafter fails to load or is detached).
     fn restore_drafter_va(
         &mut self,
         model: &Qwen35HexagonModel,
@@ -4863,7 +4720,6 @@ impl Qwen35MoeSessionState {
         let dio_stats = self.expert_cache.direct_io_stats();
         let t2_stats = self.expert_cache.ram_tier_stats();
         self.expert_cache.drain_prefetches();
-        // Stop DSP step_link worker before unmapping the mailbox rpcmem.
         self.step_link.take();
         if let Some((ptr, va)) = self.step_link_mem.take() {
             let sz = std::mem::size_of::<StepLinkMem>();
@@ -5055,7 +4911,6 @@ impl Qwen35MoeSessionState {
             return Ok(());
         }
 
-        // FastRPC fallback: enforce n_in + n_out <= 16 (n_out = 3, base n_in = 2 => <= 11 inline syncs).
         let (inline_ptrs, inline_lens): (&[usize], &[usize]) = if miss_ptrs.len() > 11 {
             sync_miss_ptrs_fastrpc_per_slot(
                 &model.rpc,
@@ -5967,7 +5822,6 @@ impl Qwen35HexagonSession {
         })
     }
 
-    /// Total statically-mapped `rpcmem` bytes currently held by this session + its model.
     #[inline]
     pub fn pinned_bytes(&self) -> u64 {
         let moe_bytes = self.moe.as_ref().map_or(0u64, |m| {
@@ -6001,10 +5855,6 @@ impl Qwen35HexagonSession {
         self.verify_norm.fill(0.0);
         self.prefill_hidden_first_pos = 0;
         self.prefill_hidden_buf.clear();
-        // Drain any dirty Hexagon L2 lines of `state_ptr` before CPU zeroes it; otherwise
-        // the subsequent Method 6 (in=1) cache clean-invalidate can flush stale DSP L2
-        // DeltaNet state on top of the CPU-written zeros (exposed when DSP top-2 skips
-        // the 1-4 MB logits output write that previously evicted L2).
         let mut drain_args = [RemoteArg {
             buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
         }];
@@ -6016,17 +5866,12 @@ impl Qwen35HexagonSession {
         let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args);
     }
 
-    /// Final hidden state AFTER the target's final RMSNorm, length `hidden_size`, for row `row`
-    /// of the last `forward_verify_batch` / `forward_verify_batch_greedy`, or row `0` after
-    /// `forward_token` or the end of `prefill_tokens`.
     #[inline]
     pub fn verify_hidden(&self, row: usize) -> &[f32] {
         let hs = self.model.cfg.hidden_size;
         &self.verify_norm[row * hs..(row + 1) * hs]
     }
 
-    /// Configure how many trailing post-final-norm hidden states `prefill_tokens` retains
-    /// (`0` = disabled, default, zero cost).
     #[inline]
     pub fn set_prefill_hidden_window(&mut self, n: usize) {
         self.prefill_hidden_window = n;
@@ -6036,21 +5881,16 @@ impl Qwen35HexagonSession {
         }
     }
 
-    /// Post-final-norm hidden states for up to the last `n` tokens of the last `prefill_tokens`
-    /// call: returns `(first_pos, flat_slice)` where `flat_slice.len() == count * hidden_size`.
     #[inline]
     pub fn prefill_hidden(&self) -> (usize, &[f32]) {
         (self.prefill_hidden_first_pos, &self.prefill_hidden_buf)
     }
 
-    /// True: Hexagon target sessions support tapping intermediate layer residuals for DSpark
-    /// across both dense (Methods 7/12/29) and MoE (Methods 9/15/16/`step_link`) layers.
     #[inline]
     pub fn supports_aux_hidden(&self) -> bool {
         true
     }
 
-    /// Configured tapped layer indices (empty when disabled).
     #[inline]
     pub fn aux_hidden_layers(&self) -> &[usize] {
         &self.aux_hidden_layers
@@ -6108,9 +5948,6 @@ impl Qwen35HexagonSession {
             .ensure_active(self.session_id, desired, |cfg| self.send_aux_tap_cfg(cfg))
     }
 
-    /// Configure target layer indices whose post-FFN-residual hidden states are tapped into a
-    /// statically mapped DSP rpcmem buffer (`[B, num_taps, hs]` F32). Passing `&[]` disables
-    /// capture on the DSP (only if this session owns it) and frees the buffer with zero runtime overhead.
     pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
         let n_layers = self.model.cfg.num_hidden_layers;
         if layers.len() > AEGON_AUX_TAP_MAX_LAYERS {
@@ -6132,7 +5969,6 @@ impl Qwen35HexagonSession {
             seen.push(l);
         }
 
-        // Disable first on DSP ONLY if this session currently owns g_aux_tap, before freeing rpcmem.
         self.model
             .aux_tap_tracker
             .release_if_owner(self.session_id, |cfg| self.send_aux_tap_cfg(cfg))?;
@@ -6216,8 +6052,6 @@ impl Qwen35HexagonSession {
         self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)
     }
 
-    /// Concatenated post-layer residual stream `[num_tap_layers * hidden_size]` for `row` of the
-    /// last `forward_token` (`row == 0`) or `forward_verify_batch` (`row < B`).
     pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
         if self.aux_hidden_layers.is_empty()
             || self.aux_tap_ptr.is_null()
@@ -6237,8 +6071,6 @@ impl Qwen35HexagonSession {
         &all[row * aux_dim..(row + 1) * aux_dim]
     }
 
-    /// Zero-readback DSP device view of the verify/decode aux-hidden rows (`1..=8`) for an
-    /// on-DSP DSpark drafter (`DSparkHexagonDrafter`).
     pub fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
         if self.aux_hidden_layers.is_empty() || self.aux_tap_dsp_va == 0 || self.aux_tap_rows == 0
         {
@@ -6254,11 +6086,6 @@ impl Qwen35HexagonSession {
         })
     }
 
-    /// Reserve `drafter_va_bytes` inside the 32-bit CDSP VA window (`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`)
-    /// while preserving the 16 MiB runtime VA headroom (for `aux_tap` + transient RPC buffers).
-    /// On MoE sessions, releases expert-cache slabs from the tail (re-allocating a smaller
-    /// remainder slab when over-freed) and recomputes `max_prefill_batch`. On dense sessions,
-    /// validates that `static_mapped_bytes + drafter_va_bytes + 16 MiB` fits.
     pub fn reserve_va_for_drafter(&mut self, drafter_va_bytes: usize) -> Result<(), String> {
         const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
         if let (Some(moe_sess), Some(moe_data)) = (self.moe.as_mut(), self.model.moe.as_ref()) {
@@ -6284,8 +6111,6 @@ impl Qwen35HexagonSession {
         }
     }
 
-    /// Restore any expert-cache VA previously released for a drafter (e.g. if drafter load
-    /// failed or after detaching the draft model).
     pub fn restore_drafter_va(&mut self) {
         if let (Some(moe_sess), Some(moe_data)) = (self.moe.as_mut(), self.model.moe.as_ref()) {
             moe_sess.restore_drafter_va(&self.model, moe_data);
@@ -6320,9 +6145,6 @@ impl Qwen35HexagonSession {
             && self.model.meta_dsp_va != 0
     }
 
-    /// Single-FastRPC whole-model greedy step (`B=1..=8`) via Method 29 (`op_run_dense_step`).
-    /// Writes post-final-RMSNorm hidden states into `self.verify_norm[0..b * hs]` (for MTP
-    /// `verify_hidden`) and greedy token IDs into `out_tokens`.
     fn run_onecall_step(&mut self, tokens: &[u32], out_tokens: &mut [u32], is_verify: bool) -> Result<(), String> {
         let b = tokens.len();
         let max_b = self.model.max_verify_batch;
@@ -6474,7 +6296,6 @@ impl Qwen35HexagonSession {
         let vocab = self.model.cfg.vocab_size;
         let max_b = self.model.max_verify_batch;
         let aux_per_tok = if self.model.sliding_inv_freq.is_some() { 256 } else { 128 };
-        // `run_onecall_step` sizes only the buffers it uses, so check each one.
         grow_zeroed(&mut self.verify_h_in, max_b * hs);
         grow_zeroed(&mut self.verify_h_out, max_b * hs);
         grow_zeroed(&mut self.verify_norm, max_b * hs);
@@ -6528,8 +6349,6 @@ impl Qwen35HexagonSession {
         Ok(p as u32)
     }
 
-    /// Shared internal verify batch execution. When `want_full_logits` is false and DSP top-2 is enabled,
-    /// populates `self.verify_top2[0..b]` without allocating or reading back `B * vocab` scores.
     fn forward_verify_batch_raw(&mut self, tokens: &[u32], want_full_logits: bool) -> Result<Option<Qwen35VerifyProf>, String> {
         let b = tokens.len();
         let max_b = self.model.max_verify_batch;
@@ -6733,9 +6552,6 @@ impl Qwen35HexagonSession {
         }))
     }
 
-    /// Batched speculative verification for Qwen3.5 (`1..=4` tokens) on Hexagon v75 4-HVX + 8 MB VTCM!
-    /// Captures per-step DeltaNet snapshots (`t = 0..B-2`) inside Method 12 while L2-hot so `commit_verify`
-    /// restores state in `< 0.8 ms` on 4 HVX threads (Method 18) with ZERO layer replay!
     pub fn forward_verify_batch(
         &mut self,
         tokens: &[u32],
@@ -6767,9 +6583,6 @@ impl Qwen35HexagonSession {
         Ok(())
     }
 
-    /// Additive greedy-verify batch API: executes the exact same DSP verify pass as
-    /// `forward_verify_batch`, returning DSP top-2 argmax IDs without copying 4 MB of scores
-    /// when `AEGON_HEX_ARGMAX != 0`.
     pub fn forward_verify_batch_greedy(
         &mut self,
         tokens: &[u32],
@@ -6827,10 +6640,6 @@ impl Qwen35HexagonSession {
         self.forward_verify_batch_greedy(tokens, out_tokens)
     }
 
-    /// Commit `keep_tokens` (`1..=batch_len`) from the just-completed `forward_verify_batch`.
-    /// - When `keep_tokens == batch_len`: 0 ms NO-OP!
-    /// - When `keep_tokens < batch_len`: invokes DSP Method 18 (4-HVX parallel restore of snapshot
-    ///   `keep_tokens - 1` into `state_dsp_va` in `< 0.8 ms`, zero host cache flush!).
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         debug_assert!(keep_tokens >= 1 && keep_tokens <= batch_len);
         if keep_tokens < 1 || keep_tokens > batch_len {
@@ -6846,7 +6655,6 @@ impl Qwen35HexagonSession {
         }
         self.verify_pending_batch = 0;
         let pos0 = self.pos - batch_len;
-        // Text verification advances KV slots and rotary positions 1:1, so `rope_delta` stays valid after rollback.
         self.pos = pos0 + keep_tokens;
         if keep_tokens == batch_len {
             return Ok(());
@@ -6923,12 +6731,10 @@ impl Qwen35HexagonSession {
         Ok(())
     }
 
-    /// Batched 4-HVX INT8 `vrmpybusv` prefill supporting mixed token and image spans (interleaved M-RoPE).
     pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
         self.prefill_spans_with_aux(spans, None)
     }
 
-    /// Prefill tokens while streaming tapped aux-hidden chunks (`<= 32` tokens per chunk) to `aux_sink`.
     pub fn prefill_tokens_with_aux(
         &mut self,
         tokens: &[u32],
@@ -6937,10 +6743,6 @@ impl Qwen35HexagonSession {
         self.prefill_spans_with_aux(&[PrefillSpan::Tokens(tokens)], aux_sink)
     }
 
-    /// Prefill spans while streaming tapped aux-hidden chunks (`<= 32` tokens per chunk) to `aux_sink`.
-    /// When `sink.prefers_device_buffer()` is true and aux layers are configured, delivers a zero-readback
-    /// `AuxHiddenChunk::DeviceBuffer` pointing directly at `self.aux_tap_dsp_va`; otherwise syncs the
-    /// chunk to host and delivers `AuxHiddenChunk::HostF32`. Calls `sink.rollback(start_pos)` on error.
     pub fn prefill_spans_with_aux(
         &mut self,
         spans: &[PrefillSpan<'_>],
@@ -7276,8 +7078,6 @@ impl Qwen35HexagonSession {
         self.forward_row(PrefillRow::Token(token_id), [rp; 3], compute_logits)
     }
 
-    /// Greedy plain-decode fast path: computes top-2 on the DSP for `lm_head` (skipping the 1 MB
-    /// logits transfer and CPU scan) when `AEGON_HEX_ARGMAX != 0`.
     pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
         self.model.ensure_dsp_active()?;
         if self.can_dsp_onecall() {
@@ -7497,12 +7297,6 @@ impl KvStateHandoff for Qwen35HexagonSession {
         "qwen35"
     }
 
-    /// Export Hexagon `state_ptr` into canonical [`HandoffState`]:
-    /// - Invokes FastRPC Method 6 with `(n_in = 0, n_out = 1)` on `state_ptr` so FastRPC flushes
-    ///   DSP L1/L2 caches and invalidates CPU D-cache before CPU reads DSP-written rpcmem
-    ///   (exact reverse of the `(n_in = 1, n_out = 0)` host->DSP sync in `reset()` / `import_state`).
-    /// - Unpacks HVX zero-shuffle `Vhf` KV caches back to canonical linear FP16 head-major and
-    ///   copies DeltaNet `conv`/`s` f32 tensors directly.
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
         let mut phases = HandoffPhaseTimings::default();
         let t_sync = std::time::Instant::now();
@@ -7524,13 +7318,6 @@ impl KvStateHandoff for Qwen35HexagonSession {
         res
     }
 
-    /// Import canonical [`HandoffState`] into Hexagon `state_ptr`:
-    /// - Packs canonical linear FP16 head-major KV into Hexagon HVX zero-shuffle `Vhf` head-major
-    ///   (remapping capacities when Vulkan `cap` != Hexagon `kv_capacity`) and copies DeltaNet
-    ///   `conv`/`s` f32 tensors directly.
-    /// - Flushes CPU->DSP cache via Method 6 `(n_in = 1, n_out = 0)` (same path as `reset()`).
-    /// - Invalidates any pending speculative verify snapshot (`verify_pending_batch = 0`) so
-    ///   Method 18 DeltaNet restore can never restore pre-import state.
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
         let mut phases = HandoffPhaseTimings::default();
         if self.pos > 0 {
@@ -7757,8 +7544,6 @@ mod tests {
         for e in 0..4 {
             router[e * hs + e] = 1.5;
         }
-        // Expert 7 has zero weights (sigmoid(0)=0.5) but large positive bias (+0.6 -> score 1.1),
-        // so bias MUST lift expert 7 into #1 ahead of any unweighted expert!
         let mut bias = vec![0.0f32; num_experts];
         bias[7] = 0.6;
         let r8 = BiasRouterI8::new(&router, Some(&bias), num_experts);
@@ -7769,11 +7554,10 @@ mod tests {
         r8.predict_batch(&h1, 1, 2, 2, &mut out, &mut scratch);
         assert_eq!(out, vec![7, 0]);
 
-        // Batch voting across 3 tokens: expert 7 wins all 3, expert 1 wins 2, expert 2 wins 1
         let h3 = [
-            0.0f32, 1.0, 0.0, 0.0, // top-2: 7, 1
-            0.0f32, 1.0, 0.0, 0.0, // top-2: 7, 1
-            0.0f32, 0.0, 1.0, 0.0, // top-2: 7, 2
+            0.0f32, 1.0, 0.0, 0.0,
+            0.0f32, 1.0, 0.0, 0.0,
+            0.0f32, 0.0, 1.0, 0.0,
         ];
         r8.predict_batch(&h3, 3, 2, 3, &mut out, &mut scratch);
         assert_eq!(out, vec![7, 1, 2]);
@@ -7817,9 +7601,7 @@ mod tests {
         };
         let m = minicpm.moe.as_ref().unwrap();
         assert!(q35_moe_batch_fits_l2(&minicpm, m, 32));
-        // With ~950 cache slots (~1.62 GiB VA), full B=32 prefill fits comfortably (160 + 16 <= 950).
         assert_eq!(compute_q35_moe_max_prefill_batch(&minicpm, m, 950, 32), 32);
-        // Tight cache (80 slots): B=4 needs <= 64 + 16 = 80 slots -> caps cleanly at B=4!
         assert_eq!(compute_q35_moe_max_prefill_batch(&minicpm, m, 80, 32), 4);
 
         let lfm = Qwen35Config {
@@ -7888,7 +7670,6 @@ mod tests {
             let (max_b, stride, snap_bytes) = qwen35_snap_budget_bytes(cfg, kv_cap);
             assert_eq!(max_b, MAX_VERIFY_BATCH_DELTANET, "{name} must keep B<=4 (3 snapshot slots)");
 
-            // Exact commit 634fa44 formula: 128B-aligned conv_hist + s_mat per DeltaNet layer, 3 slots rounded to 4096B.
             let state_layout = Qwen35HexStateLayout::from_config(cfg, kv_cap);
             let mut cursor_634 = 0u64;
             for off in &state_layout.layers {
@@ -7930,7 +7711,6 @@ mod tests {
             );
         }
 
-        // Non-DeltaNet models (LFM3 ShortConv+SlidingAttn, MiniCPM5 FullAttn) keep max_verify_batch = 8 (7 slots).
         let lfm3 = Qwen35Config {
             vocab_size: 65536,
             hidden_size: 2048,
@@ -7993,7 +7773,6 @@ mod tests {
             c
         };
 
-        // 1. Single untapped session: zero RPCs across 10 steps.
         let s_plain = tracker.alloc_session_id();
         for _ in 0..10 {
             tracker
@@ -8008,7 +7787,6 @@ mod tests {
         assert_eq!(tracker.current_owner(), 0);
         assert_eq!(dsp_cfg.num_taps, 0);
 
-        // 2. Single tapped session: 1 install RPC, 0 extra RPCs across 10 steps.
         let s_a = tracker.alloc_session_id();
         let cfg_a = make_cfg(0x1000_0000, &[0, 2, 3]);
         tracker
@@ -8032,7 +7810,6 @@ mod tests {
         }
         assert_eq!(rpc_calls, 1, "single tapped session must incur 0 extra RPCs per step");
 
-        // 3. Untapped session runs after tapped A -> disables global tap so it never writes into A's buffer!
         tracker
             .ensure_active(s_plain, None, |c| {
                 rpc_calls += 1;
@@ -8045,7 +7822,6 @@ mod tests {
         assert_eq!(dsp_cfg.num_taps, 0);
         assert_eq!(dsp_cfg.tap_buf_dsp_va, 0);
 
-        // Second step on untapped session -> 0 extra RPCs.
         tracker
             .ensure_active(s_plain, None, |c| {
                 rpc_calls += 1;
@@ -8055,7 +7831,6 @@ mod tests {
             .unwrap();
         assert_eq!(rpc_calls, 2);
 
-        // Session A runs again -> re-installs its tap config once.
         tracker
             .ensure_active(s_a, Some(&cfg_a), |c| {
                 rpc_calls += 1;
@@ -8067,7 +7842,6 @@ mod tests {
         assert_eq!(tracker.current_owner(), s_a);
         assert_eq!(dsp_cfg.tap_buf_dsp_va, 0x1000_0000);
 
-        // 4. Session B (tapped) installs its own tap; dropping session A must NOT touch B!
         let s_b = tracker.alloc_session_id();
         let cfg_b = make_cfg(0x2000_0000, &[1, 3, 5]);
         tracker
@@ -8081,7 +7855,6 @@ mod tests {
         assert_eq!(tracker.current_owner(), s_b);
         assert_eq!(dsp_cfg.tap_buf_dsp_va, 0x2000_0000);
 
-        // Drop A (not current owner) -> 0 RPCs, B's tap stays live.
         tracker
             .release_if_owner(s_a, |c| {
                 rpc_calls += 1;
@@ -8093,7 +7866,6 @@ mod tests {
         assert_eq!(tracker.current_owner(), s_b);
         assert_eq!(dsp_cfg.tap_buf_dsp_va, 0x2000_0000);
 
-        // B's next step incurs 0 RPCs because B still owns the DSP tap.
         tracker
             .ensure_active(s_b, Some(&cfg_b), |c| {
                 rpc_calls += 1;
@@ -8103,7 +7875,6 @@ mod tests {
             .unwrap();
         assert_eq!(rpc_calls, 4);
 
-        // 5. Session C installs (taking ownership), then drops (owner -> must send zero-cfg before freeing VA).
         let s_c = tracker.alloc_session_id();
         let cfg_c = make_cfg(0x3000_0000, &[0, 1]);
         tracker
@@ -8128,7 +7899,6 @@ mod tests {
         assert_eq!(dsp_cfg.num_taps, 0);
         assert_eq!(dsp_cfg.tap_buf_dsp_va, 0);
 
-        // B runs next -> re-installs its own tap cleanly (never sees stale rows!).
         tracker
             .ensure_active(s_b, Some(&cfg_b), |c| {
                 rpc_calls += 1;

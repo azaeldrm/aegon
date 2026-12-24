@@ -1,5 +1,3 @@
-//! Reading missed experts from flash into cache slots, and flushing them for the DSP.
-
 use super::*;
 
 #[inline]
@@ -25,7 +23,6 @@ pub(crate) fn stripe_expert_slot_in_place(dst: &mut [u8], spec: ExpertStripeSpec
     }
 }
 
-/// Guard every load site against writing an oversized expert into a smaller size-class slot.
 #[inline]
 pub(super) fn validate_slot_payload_fits(
     payload_bytes: usize,
@@ -44,8 +41,6 @@ pub(super) fn validate_slot_payload_fits(
     Ok(())
 }
 
-/// Flush newly filled miss slots through FastRPC Method 6 in chunks of <= 16 buffers
-/// (respecting the FastRPC `n_in + n_out <= 16` limit when `top_k == 16` overflows Method 9/15).
 #[allow(dead_code)]
 pub(crate) fn sync_miss_ptrs_fastrpc(
     rpc: &FastRpc,
@@ -68,8 +63,6 @@ pub(crate) fn sync_miss_ptrs_fastrpc(
     Ok(())
 }
 
-/// Per-slot variant of [`sync_miss_ptrs_fastrpc`] so Method 6 never passes an oversized
-/// `n_len` for a small-pool slot when mixed with a large-pool miss in the same layer.
 pub(crate) fn sync_miss_ptrs_fastrpc_per_slot(
     rpc: &FastRpc,
     dsp_handle: u64,
@@ -231,7 +224,6 @@ fn run_miss_chunk(
     let d_off = u_off + u_len;
     let stripe = en.stripe_spec();
 
-    // Bit i: was the i-th expert already in the file cache before we asked for it?
     let mut ram = 0u32;
     if moe_prof::on() {
         for (i, job) in slice.iter().enumerate() {

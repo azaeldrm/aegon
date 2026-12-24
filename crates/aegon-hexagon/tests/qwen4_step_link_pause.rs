@@ -1,17 +1,7 @@
-//! Regression tests for C3-07a: `Qwen4MoeHexagonSession` safe `StepLink` (Method 27) pause
-//! before Method 6 (`reset` / `export_state` / `import_state`) and before Method 3 / Method 8,
-//! plus DSP host-emu verification that
-//! `decode -> StepLink pause -> state export -> reset/clobber -> state import -> StepLink resume -> decode`
-//! and per-Method-8 `StepLink` pause/resume produce 0-bit identical outputs.
-
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// Structural guard matching `tests/moe_long_verify.rs`: ensure `Qwen4MoeHexagonSession`
-/// unconditionally pauses `StepLink` before Method 6 in `reset`, `export_state`, and
-/// `import_state`, and before Method 8 (`invoke_layer_start`) and Method 3
-/// (`compute_final_logits`).
 #[test]
 fn qwen4_moe_session_pauses_step_link_before_method6_and_method3_8() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -22,7 +12,6 @@ fn qwen4_moe_session_pauses_step_link_before_method6_and_method3_8() {
         })
         .concat();
 
-    // 1. reset() must call pause_step_link() before drain_dsp_state() / Method 6.
     let reset_start = src
         .find("impl Qwen4MoeHexagonSession")
         .and_then(|o| src[o..].find("pub fn reset(&mut self)").map(|r| o + r))
@@ -46,7 +35,6 @@ fn qwen4_moe_session_pauses_step_link_before_method6_and_method3_8() {
         "reset() must pause step_link before Method 6"
     );
 
-    // 2. export_state() must call pause_step_link() before Method 6.
     let export_start = src
         .find("fn export_state(&mut self, out: &mut HandoffState)")
         .expect("find export_state");
@@ -66,7 +54,6 @@ fn qwen4_moe_session_pauses_step_link_before_method6_and_method3_8() {
         "export_state() must pause step_link before Method 6"
     );
 
-    // 3. import_state() must call pause_step_link() before drain_dsp_state() and Method 6.
     let import_end = src[import_start..]
         .find("impl Drop for Qwen4MoeHexagonSession")
         .map(|o| import_start + o)
@@ -86,7 +73,6 @@ fn qwen4_moe_session_pauses_step_link_before_method6_and_method3_8() {
         "import_state() must pause step_link before drain_dsp_state() and Method 6"
     );
 
-    // 4. invoke_layer_start() must pause step_link before Method 8.
     let m8_start = src
         .find("fn invoke_layer_start(")
         .expect("find invoke_layer_start");
@@ -106,7 +92,6 @@ fn qwen4_moe_session_pauses_step_link_before_method6_and_method3_8() {
         "invoke_layer_start must pause step_link before Method 8"
     );
 
-    // 5. compute_final_logits() must pause step_link before Method 3.
     let m3_start = src
         .find("fn compute_final_logits(&mut self,")
         .expect("find compute_final_logits");

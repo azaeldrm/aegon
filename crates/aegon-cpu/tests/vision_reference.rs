@@ -1,6 +1,3 @@
-//! Reference verification of CPU vision encoders against independent Hugging Face
-//! `transformers` oracle taps (`AEGON_VISION_ORACLE` + `AEGON_VISION_MODELS`).
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;

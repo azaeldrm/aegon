@@ -1,11 +1,6 @@
-//! Replays an `AEGON_MOE_TRACE` file through the real `ExpertCache` and reports, per decoded token,
-//! where each expert load would come from for different RAM sizes.
-//!
-//! `moe_sim <trace> <tier1_slots> <ram_slots,ram_slots,...> [lookahead 0|1]`
 use aegon_core::moe_cache::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// LRU set of experts held in ordinary RAM.
 struct Lru {
     cap: usize,
     clock: u64,
@@ -59,7 +54,6 @@ fn main() {
         let (mut tokens, mut lookups) = (0u64, 0u64);
         let mut plan = GroupedPlan::with_capacity(256, 1024);
         let mut base = CacheStats::default();
-        // Returns (cold, found in page cache, found in victim cache) and updates both models.
         let mut load = |keys: &mut Vec<u64>, slot: usize, k: u64| {
             let cold = seen.insert(k);
             let p = page.at.contains_key(&k);

@@ -19,7 +19,6 @@ const RPC_POLL_QOS: u32 = 3;
 const RPCMEM_HEAP_ID_SYSTEM: c_int = 25;
 const RPCMEM_DEFAULT_FLAGS: u32 = 1;
 
-// Qualcomm XO timer (utimer) runs at 19.2 MHz on Snapdragon SoCs.
 const UTIMER_HZ: f64 = 19_200_000.0;
 
 unsafe extern "C" {
@@ -205,7 +204,6 @@ impl Cdsprpc {
     }
 }
 
-/// RAII wrapper around an `rpcmem` system-heap buffer allocated via `libcdsprpc.so`.
 pub struct RpcmemBuf {
     rpc: Cdsprpc,
     loaded_from: &'static str,
@@ -248,8 +246,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "=== AEGON HEXAGON CDSP PROBE ===");
 
-    // Set ADSP_LIBRARY_PATH and DSP_LIBRARY_PATH at most once per process before dlopen(libcdsprpc.so)
-    // so cdsprpcd finds our unsigned DSP .so without risking concurrent setenv/getenv UB.
     let requested = if dsp_dir.is_empty() {
         None
     } else {
@@ -292,7 +288,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
     };
     let _ = writeln!(out, "Loaded FastRPC library: {lib_path}");
 
-    // 1. Query CDSP hardware capabilities
     let attrs: &[(u32, &str)] = &[
         (0, "DOMAIN_SUPPORT"),
         (1, "UNSIGNED_PD_SUPPORT"),
@@ -349,7 +344,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         );
     }
 
-    // 2. Enable Unsigned PD on CDSP
     let mut unsigned_cfg = RemoteRpcControlUnsignedModule {
         domain: CDSP_DOMAIN_ID,
         enable: 1,
@@ -367,8 +361,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         rc_u as u32
     );
 
-    // 3. Open our zero-SDK LLVM-compiled Hexagon v75 skel
-    // Try _modver=1.0 multi-domain URI first, then fallback URIs for diagnostics
     let uris: &[(&str, u32)] = &[
         ("file:///libaegon_probe_skel.so?aegon_probe_skel_handle_invoke&_modver=1.0&_dom=cdsp", 2),
         ("file:///libaegon_probe_skel.so?aegon_probe_skel_invoke&_dom=cdsp", 0),
@@ -397,7 +389,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         return out;
     }
 
-    // 4. Method 0 (+base): PING + Latency (Default vs PM_QOS vs POLL_QOS)
     let _ = writeln!(out, "\n--- Method 0: PING & FastRPC Latency ---");
     let magic: u32 = 0x1357_2468;
     let mut ping_out = [0u64; 4];
@@ -418,7 +409,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
     let sc_ping = remote_scalars_make(method_base, 1, 1);
     let rc_ping = unsafe { (rpc.remote_handle64_invoke)(handle, sc_ping, args.as_mut_ptr()) };
 
-    // Verify expected LCG checksum
     let mut expected_acc = magic;
     for _ in 0..1000 {
         expected_acc = expected_acc.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -431,7 +421,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         rc_ping as u32, ping_out[0], expected_word, ping_out[1], ping_out[2], ping_out[3]
     );
 
-    // Measure round-trip latency under default, PM_QOS, and POLL_QOS
     let qos_modes: &[(&str, Option<(u32, u32)>)] = &[
         ("default", None),
         ("RPC_PM_QOS(100us)", Some((RPC_PM_QOS, 100))),
@@ -452,7 +441,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
                 )
             };
         }
-        // Warmup
         for _ in 0..10 {
             let _ = unsafe { (rpc.remote_handle64_invoke)(handle, sc_ping, args.as_mut_ptr()) };
         }
@@ -465,7 +453,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         let _ = writeln!(out, "  FastRPC RTT [{label:<20}]: {avg_us:.1} us/call");
     }
 
-    // 5. Method 1: Probe QURT/HAP runtime symbols
     let _ = writeln!(out, "\n--- Method 1: DSP Runtime Symbols & VTCM Query ---");
     let mut sym_out = [0u32; 8];
     let mut sym_args = [RemoteArg {
@@ -520,7 +507,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         sym_out[1] as i32, sym_out[2], sym_out[3], sym_out[4], sym_out[5], sym_out[6], sym_out[7]
     );
 
-    // 6. Method 2: HVX 128B INT8 dot4 verification
     let _ = writeln!(out, "\n--- Method 2: HVX 128B INT8 Dot4 Verification ---");
     let n_bytes: usize = 64 * 1024;
     let buf_a = unsafe { (rpc.rpcmem_alloc)(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, n_bytes as c_int) };
@@ -594,7 +580,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         }
     }
 
-    // 7. Method 3: VTCM acquisition + bandwidth + HVX INT8 MAC benchmark
     let _ = writeln!(out, "\n--- Method 3: VTCM Acquisition & HVX Ceiling (Single HVX Thread) ---");
     let req_bytes: u32 = if total_vtcm_mb >= 8 {
         8 * 1024 * 1024
@@ -642,7 +627,7 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         let mac_vecs = (vtcm_out[1] / 128).min(512) as f64;
         let total_macs = mac_vecs * 128.0 * (vtcm_iters as f64 * 4.0);
         let mac_s = vtcm_out[7] as f64 / UTIMER_HZ;
-        let mac_gops = (total_macs * 2.0) / mac_s / 1e9; // 1 MAC = 2 OPs (mul+add)
+        let mac_gops = (total_macs * 2.0) / mac_s / 1e9;
         let mac_mhz = (vtcm_out[6] as f64 / mac_s) / 1e6;
         let macs_per_cyc = total_macs / (vtcm_out[6] as f64).max(1.0);
         let _ = writeln!(
@@ -656,7 +641,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         );
     }
 
-    // 8. Method 4: DDR Streaming Read BW from Hexagon HVX
     let _ = writeln!(out, "\n--- Method 4: LPDDR5X Streaming Read BW from Hexagon HVX (1 Thread) ---");
     let ddr_bytes: usize = 16 * 1024 * 1024;
     let ddr_iters: u32 = 8;
@@ -700,7 +684,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         unsafe { (rpc.rpcmem_free)(ddr_buf) };
     }
 
-    // 9. Method 5 (+base = 7): Multi-threaded 1/2/4-HVX Ceiling Benchmarks (VTCM BW, HVX INT8 GOPS, DDR BW w/ & w/o l2fetch)
     let _ = writeln!(out, "\n--- Method 5: Multi-Threaded HVX Ceilings (1, 2, 4 HVX Contexts) ---");
     let mt_ddr_bytes: usize = 32 * 1024 * 1024;
     let mt_buf = unsafe { (rpc.rpcmem_alloc)(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, mt_ddr_bytes as c_int) };
@@ -769,7 +752,6 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         unsafe { (rpc.rpcmem_free)(mt_buf) };
     }
 
-    // 10. Method 6 (multi-domain 8): HMX Unsigned-PD Unlock Probe
     let _ = writeln!(out, "\n--- Method 6: HMX Unsigned-PD Runtime & Power Probe ---");
     let mut hmx_out = [0u32; 16];
     let mut hmx_args = [RemoteArg {

@@ -1,6 +1,3 @@
-//! Compact binary BPE tokenizer (`AEGTOK1`) compiled from HuggingFace `tokenizer.json`.
-//! Loads in ~5 ms on mobile with zero JSON parsing overhead.
-
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
@@ -8,7 +5,6 @@ use crate::json::{JsonValue, parse_json};
 
 const TOK_MAGIC: [u8; 8] = *b"AEGTOK1\0";
 
-/// Known HuggingFace ByteLevel regex strings.
 const REGEX_NUM_1_3: &str = r"\p{N}{1,3}";
 const REGEX_CL100K_QWEN: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -17,20 +13,13 @@ const REGEX_CL100K_BASE: &str =
 const REGEX_QWEN35_4: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// Pre-tokenizer variant encoded in bits `[4:2]` of the trailing `AEGTOK1` flags byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreTokenizer {
-    /// Legacy SentencePiece (`' '` -> `'▁'`), used by Gemma 4.
     SentencePiece = 0,
-    /// Qwen3.5/Qwen4 [`REGEX_QWEN35_4`]. Flag bits 0, so every existing GGUF and `.aegon` Qwen file uses it.
     LegacyQwenGpt2 = 0x10,
-    /// Standard GPT-2 ByteLevel (`ByteLevel { use_regex: true }`, e.g. Granite 4.2).
     ByteLevelGpt2 = 1,
-    /// MiniCPM5 sequence: `Split(\p{N}{1,3})` -> `Split(cl100k/Qwen)` -> `ByteLevel(use_regex=false)`.
     ByteLevelCl100kNum3 = 2,
-    /// `Split(cl100k/Qwen)` -> `ByteLevel(use_regex=false)`.
     ByteLevelCl100k = 3,
-    /// Standard tiktoken `cl100k_base` (`\p{N}{1,3}` inline) -> `ByteLevel(use_regex=false)` (e.g. LFM2.5, LFM3).
     ByteLevelCl100kBase = 4,
 }
 
@@ -94,21 +83,16 @@ const _: () = {
 pub struct AegonTokenizer {
     pub vocab: Vec<String>,
     pub token_to_id: HashMap<String, u32>,
-    /// (left_id, right_id) -> (rank, merged_id)
     pub merges: HashMap<(u32, u32), (u32, u32)>,
     pub special_tokens: Vec<(String, u32)>,
     pub byte_tokens: [u32; 256],
     pub bos_id: u32,
     pub eos_id: u32,
-    /// True for GPT-2 / Qwen byte-level BPE (`Ġ` = space, `Ċ` = newline); false for SentencePiece (`▁`).
     pub is_gpt2_byte_bpe: bool,
-    /// Whether BOS should be prepended by default for this model family.
     pub add_bos_default: bool,
-    /// Pre-tokenizer variant used to split text segments before BPE merging.
     pub pre_tokenizer: PreTokenizer,
 }
 
-/// Precomputed GPT-2 `bytes_to_unicode()` table.
 const GPT2_BYTE_TO_CHAR: [char; 256] = {
     let mut table = ['\0'; 256];
     let mut extra = 0u32;
@@ -131,7 +115,6 @@ const GPT2_BYTE_TO_CHAR: [char; 256] = {
     table
 };
 
-/// Precomputed inverse for U+0100..U+0144 (68 non-printable bytes).
 const GPT2_EXTRA_TO_BYTE: [u8; 68] = {
     let mut table = [0u8; 68];
     let mut extra = 0usize;
@@ -149,7 +132,6 @@ const GPT2_EXTRA_TO_BYTE: [u8; 68] = {
     table
 };
 
-/// Standard GPT-2 `bytes_to_unicode()` bijective mapping (256 bytes -> printable Unicode chars).
 #[inline]
 fn gpt2_byte_to_char(b: u8) -> char {
     GPT2_BYTE_TO_CHAR[b as usize]
@@ -171,8 +153,6 @@ fn gpt2_char_to_byte(c: char) -> Option<u8> {
     None
 }
 
-/// Code points that have Unicode `Alphabetic` (and not `Number`) but are NOT in General Category
-/// `L` (`\p{L}`), e.g., combining vowel signs (`Mc`/`Mn`) and enclosed letters (`So`).
 const NON_LETTER_ALPHABETIC: &[(u32, u32)] = &[
     (0x0345, 0x0345), (0x0363, 0x036F), (0x05B0, 0x05BD), (0x05BF, 0x05BF), (0x05C1, 0x05C2), (0x05C4, 0x05C5), (0x05C7, 0x05C9), (0x0610, 0x061A),
     (0x064B, 0x0657), (0x0659, 0x065F), (0x0670, 0x0670), (0x06D6, 0x06DC), (0x06E1, 0x06E4), (0x06E7, 0x06E8), (0x06ED, 0x06ED), (0x0711, 0x0711),
@@ -209,7 +189,6 @@ const NON_LETTER_ALPHABETIC: &[(u32, u32)] = &[
     (0x1E947, 0x1E947), (0x1F130, 0x1F149), (0x1F150, 0x1F169), (0x1F170, 0x1F189),
 ];
 
-/// Exact Unicode General Category `Letter` (`\p{L}`): `Lu | Ll | Lt | Lm | Lo`.
 #[inline]
 fn is_unicode_letter(c: char) -> bool {
     let cp = c as u32;
@@ -235,7 +214,6 @@ fn is_unicode_letter(c: char) -> bool {
         .is_err()
 }
 
-/// Unicode general category `M` (Mn, Mc, Me), Unicode 15.0.0. Qwen3.5/Qwen4 keep marks inside words.
 const MARK_RANGES: &[(u32, u32)] = &[
     (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD), (0x05BF, 0x05BF), (0x05C1, 0x05C2),
     (0x05C4, 0x05C5), (0x05C7, 0x05C7), (0x0610, 0x061A), (0x064B, 0x065F), (0x0670, 0x0670),
@@ -339,7 +317,6 @@ const _: () = {
     }
 };
 
-/// Exact regex `[\p{L}\p{M}]`, the word class of the Qwen3.5/Qwen4 pre-tokenizer.
 #[inline]
 fn is_unicode_letter_or_mark(c: char) -> bool {
     let cp = c as u32;
@@ -358,13 +335,11 @@ fn is_unicode_letter_or_mark(c: char) -> bool {
                 .is_ok())
 }
 
-/// Exact Unicode General Category `Number` (`\p{N}`): `Nd | Nl | No`.
 #[inline]
 fn is_unicode_number(c: char) -> bool {
     c.is_numeric()
 }
 
-/// Exact regex `\s` (Unicode `White_Space`).
 #[inline]
 fn is_unicode_ws(c: char) -> bool {
     c.is_whitespace()
@@ -477,7 +452,6 @@ fn detect_hf_pre_tokenizer(root: &JsonValue) -> Result<PreTokenizer, String> {
                 items.len()
             ))
         }
-        // Gemma 4 SentencePiece-style pre_tokenizer: Split on literal " "
         "Split" => {
             let is_space_split = pre
                 .get("pattern")
@@ -494,7 +468,6 @@ fn detect_hf_pre_tokenizer(root: &JsonValue) -> Result<PreTokenizer, String> {
     }
 }
 
-/// Match `'s|'t|'re|'ve|'m|'ll|'d` at byte index `i` (case-sensitive if `!ci`, ASCII case-insensitive if `ci`).
 #[inline]
 fn match_contraction(bytes: &[u8], i: usize, ci: bool) -> Option<usize> {
     if bytes.get(i) != Some(&b'\'') {
@@ -514,14 +487,11 @@ fn match_contraction(bytes: &[u8], i: usize, ci: bool) -> Option<usize> {
     None
 }
 
-/// Split `seg` using GPT-2 regex:
-/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
 fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
     let bytes = seg.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     while i < len {
-        // 1. Case-sensitive English contractions
         if let Some(m) = match_contraction(bytes, i, false) {
             emit(&seg[i..i + m]);
             i += m;
@@ -531,7 +501,6 @@ fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
         let ch = seg[i..].chars().next().unwrap();
         let after_first = i + ch.len_utf8();
 
-        // 2. ` ?\p{L}+`
         if is_unicode_letter(ch) {
             let mut j = after_first;
             while j < len {
@@ -562,7 +531,6 @@ fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
                 i = j;
                 continue;
             }
-            // 3. ` ?\p{N}+` (with leading space)
             if is_unicode_number(next_c) {
                 let mut j = after_first + next_c.len_utf8();
                 while j < len {
@@ -577,7 +545,6 @@ fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
                 i = j;
                 continue;
             }
-            // 4. ` ?[^\s\p{L}\p{N}]+` (with leading space)
             if !is_unicode_ws(next_c) {
                 let mut j = after_first + next_c.len_utf8();
                 while j < len {
@@ -594,7 +561,6 @@ fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
             }
         }
 
-        // 3. `\p{N}+` (no leading space)
         if is_unicode_number(ch) {
             let mut j = after_first;
             while j < len {
@@ -610,7 +576,6 @@ fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
             continue;
         }
 
-        // 4. `[^\s\p{L}\p{N}]+` (no leading space)
         if !is_unicode_ws(ch) {
             let mut j = after_first;
             while j < len {
@@ -626,7 +591,6 @@ fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
             continue;
         }
 
-        // 5 & 6. `\s+(?!\S)|\s+`
         let mut j = after_first;
         let mut prev_j = start;
         while j < len {
@@ -639,13 +603,10 @@ fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
             }
         }
         let end = if j == len {
-            // Reached EOF: `\s+(?!\S)` matches entire whitespace run
             j
         } else if prev_j > start {
-            // 2+ whitespace chars followed by `\S`: `\s+(?!\S)` backtracks 1 char
             prev_j
         } else {
-            // Single whitespace char followed by `\S`: falls through to `\s+`
             j
         };
         emit(&seg[start..end]);
@@ -653,17 +614,14 @@ fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
     }
 }
 
-/// Split `seg` using cl100k/Qwen regex (`max_digits = usize::MAX` for `\p{N}+`, `3` for `\p{N}{1,3}`).
 fn split_cl100k_regex<'a>(seg: &'a str, max_digits: usize, emit: impl FnMut(&'a str)) {
     split_cl100k_with(seg, max_digits, is_unicode_letter, emit);
 }
 
-/// [`REGEX_QWEN35_4`]: single `\p{N}`, and combining marks count as word characters.
 fn split_qwen35_regex<'a>(seg: &'a str, emit: impl FnMut(&'a str)) {
     split_cl100k_with(seg, 1, is_unicode_letter_or_mark, emit);
 }
 
-/// Shared cl100k-style splitter; `is_word` is the letter class of the regex.
 fn split_cl100k_with<'a>(
     seg: &'a str,
     max_digits: usize,
@@ -674,7 +632,6 @@ fn split_cl100k_with<'a>(
     let len = bytes.len();
     let mut i = 0usize;
     while i < len {
-        // 1. Case-insensitive English contractions
         if let Some(m) = match_contraction(bytes, i, true) {
             emit(&seg[i..i + m]);
             i += m;
@@ -684,7 +641,6 @@ fn split_cl100k_with<'a>(
         let ch = seg[i..].chars().next().unwrap();
         let after_first = i + ch.len_utf8();
 
-        // 2. `[^\r\n\p{L}\p{N}]?\p{L}+`
         if is_word(ch) {
             let mut j = after_first;
             while j < len {
@@ -717,7 +673,6 @@ fn split_cl100k_with<'a>(
             }
         }
 
-        // 3. `\p{N}+` or `\p{N}{1,3}`
         if is_unicode_number(ch) {
             let mut j = after_first;
             let mut count = 1usize;
@@ -735,7 +690,6 @@ fn split_cl100k_with<'a>(
             continue;
         }
 
-        // 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
         let match_punct = if !is_unicode_ws(ch) {
             Some(after_first)
         } else if ch == ' ' && after_first < len {
@@ -765,8 +719,6 @@ fn split_cl100k_with<'a>(
             continue;
         }
 
-        // 5, 6, 7. `\s*[\r\n]+|\s+(?!\S)|\s+`
-        // Scan maximal whitespace run and track last `\r`/`\n` position and penultimate ws start.
         let mut j = after_first;
         let mut prev_j = start;
         let mut last_nl_end = if ch == '\r' || ch == '\n' {
@@ -788,16 +740,12 @@ fn split_cl100k_with<'a>(
             }
         }
         let end = if let Some(nl_end) = last_nl_end {
-            // 5. `\s*[\r\n]+`
             nl_end
         } else if j == len {
-            // 6. `\s+(?!\S)` at EOF
             j
         } else if prev_j > start {
-            // 6. `\s+(?!\S)` with 2+ ws chars before `\S`
             prev_j
         } else {
-            // 7. `\s+`
             j
         };
         emit(&seg[start..end]);
@@ -805,7 +753,6 @@ fn split_cl100k_with<'a>(
     }
 }
 
-/// First-stage isolated split on `\p{N}{1,3}`, then second-stage `split_cl100k_regex`.
 fn split_num3_then_cl100k<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
     let len = seg.len();
     let mut i = 0usize;
@@ -839,14 +786,10 @@ fn split_num3_then_cl100k<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
 }
 
 impl AegonTokenizer {
-    /// Compile a HuggingFace `tokenizer.json` into our compact `AEGTOK1` binary blob.
-    /// Keeps exact legacy output for Gemma 4 SentencePiece tokenizers.
     pub fn compile_hf_json(json_bytes: &[u8]) -> Result<Vec<u8>, String> {
         Self::compile_hf_json_with_config(json_bytes, None, None, None)
     }
 
-    /// Compile a HuggingFace `tokenizer.json` with optional `bos_id`, `eos_id`, and
-    /// `add_bos_default` overrides sourced from `config.json` / chat template metadata.
     pub fn compile_hf_json_with_config(
         json_bytes: &[u8],
         bos_override: Option<u32>,
@@ -863,7 +806,6 @@ impl AegonTokenizer {
             .and_then(|v| v.as_obj())
             .ok_or("missing model.vocab")?;
 
-        // Special / added tokens (must be scanned first so vocab covers IDs beyond model.vocab)
         let mut special_tokens: Vec<(String, u32)> = Vec::new();
         let mut max_added_id = 0usize;
         if let Some(arr) = root.get("added_tokens").and_then(|v| v.as_arr()) {
@@ -882,7 +824,6 @@ impl AegonTokenizer {
                 }
             }
         }
-        // Longest-first for greedy matching
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         let mut max_vocab_id = vocab_obj.len();
@@ -909,7 +850,6 @@ impl AegonTokenizer {
             }
         }
 
-        // Byte fallback tokens <0x00>..<0xFF> (SentencePiece only)
         let mut byte_tokens = [0u32; 256];
         if !is_byte_level {
             for b in 0..256usize {
@@ -920,7 +860,6 @@ impl AegonTokenizer {
             }
         }
 
-        // BPE merges
         let merges_arr = model
             .get("merges")
             .and_then(|v| v.as_arr())
@@ -970,7 +909,6 @@ impl AegonTokenizer {
             .or_else(|| lookup_special("<|im_end|>"))
             .unwrap_or(1);
 
-        // Serialize AEGTOK1 binary
         let mut out = Vec::with_capacity(10 * 1024 * 1024);
         out.extend_from_slice(&TOK_MAGIC);
         out.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
@@ -997,7 +935,6 @@ impl AegonTokenizer {
             out.extend_from_slice(&(b.len() as u16).to_le_bytes());
             out.extend_from_slice(b);
         }
-        // Only emit the trailing flags byte when needed so legacy Gemma 4 blobs stay byte-identical.
         if is_byte_level || add_bos_override.is_some() {
             let add_bos_def = add_bos_override.unwrap_or(!is_byte_level);
             let flags: u8 = (is_byte_level as u8)
@@ -1008,9 +945,6 @@ impl AegonTokenizer {
         Ok(out)
     }
 
-    /// Load a Qwen3.5 / Qwen4 HuggingFace tokenizer directory (`tokenizer.json` or
-    /// `tokenizer-compat/tokenizer.json`, plus optional `tokenizer_config.json`) into an
-    /// `AegonTokenizer` matching the GGUF `AEGTOK1` layout byte-for-byte.
     pub fn from_hf_qwen_dir(
         model_dir: &std::path::Path,
         pad_vocab_size: usize,
@@ -1057,9 +991,6 @@ impl AegonTokenizer {
             .and_then(JsonValue::as_obj)
             .ok_or("missing model.vocab")?;
 
-        // Collect added/special tokens from tokenizer.json, then merge any additional entries from
-        // tokenizer_config.json's `added_tokens_decoder` (e.g. Qwen3.5 audio/TTS control tokens
-        // present in tokenizer_config.json and GGUF).
         let mut added_by_id: HashMap<u32, String> = HashMap::new();
         if let Some(arr) = root.get("added_tokens").and_then(JsonValue::as_arr) {
             for item in arr {
@@ -1092,7 +1023,6 @@ impl AegonTokenizer {
 
         let mut special_tokens: Vec<(String, u32)> =
             added_by_id.iter().map(|(&id, s)| (s.clone(), id)).collect();
-        // Longest-first, breaking ties by ascending ID (matches GgufFile::build_tokenizer stable sort).
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
 
         let mut max_id = vocab_obj.len();
@@ -1205,7 +1135,6 @@ impl AegonTokenizer {
         })
     }
 
-    /// Serialize an already-loaded tokenizer (e.g. from GGUF) into compact `AEGTOK1` binary format.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut merges_sorted: Vec<(u32, u32, u32, u32)> = self
             .merges
@@ -1249,7 +1178,6 @@ impl AegonTokenizer {
         out
     }
 
-    /// Deserialize `AEGTOK1` binary blob (fast startup on mobile).
     pub fn from_bytes(buf: &[u8]) -> Result<Self, String> {
         if buf.len() < 28 + 256 * 4 || buf[0..8] != TOK_MAGIC {
             return Err("invalid AEGTOK1 magic".into());
@@ -1284,7 +1212,6 @@ impl AegonTokenizer {
             *bt = read_u32(buf, &mut p)?;
         }
 
-        // Validate counts against remaining bytes before allocating to prevent OOM on corrupt blobs.
         let min_vocab_bytes = vocab_len
             .checked_mul(2)
             .ok_or_else(|| "AEGTOK1 vocab_len overflow".to_string())?;
@@ -1378,9 +1305,6 @@ impl AegonTokenizer {
 
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         let mut out = Vec::new();
-        // MiniCPM5's chat template starts with `bos_token`, but its packs carry `add_bos_default=false`
-        // because raw text gets none. Callers render the template without it, so add it to chat prompts here.
-        // LFM3's template has one too; that is deliberately left alone (it costs LFM3 tool calls).
         let template_bos = self.pre_tokenizer == PreTokenizer::ByteLevelCl100kNum3
             && text.starts_with("<|im_start|>");
         if add_bos && (self.add_bos_default || template_bos) {
@@ -1394,7 +1318,6 @@ impl AegonTokenizer {
             return out;
         }
 
-        // Single-pass O(N) special-token splitter indexed by 1-byte / 2-byte prefix.
         let mut first_byte = [false; 256];
         let mut has_len1 = false;
         let mut prefix2: Vec<(u16, u32)> = Vec::new();
@@ -1416,7 +1339,6 @@ impl AegonTokenizer {
             }
         }
         if use_prefix2 {
-            // Sort by (2-byte prefix, longest-first descending length, original index).
             prefix2.sort_unstable_by(|&(k1, i1), &(k2, i2)| {
                 k1.cmp(&k2)
                     .then_with(|| {
@@ -1497,7 +1419,6 @@ impl AegonTokenizer {
         if ids.len() < 2 {
             return;
         }
-        // Small-piece fast path: zero heap allocations for typical word pieces.
         if ids.len() <= 32 {
             while ids.len() >= 2 {
                 let mut best_rank = u32::MAX;
@@ -1521,7 +1442,6 @@ impl AegonTokenizer {
             return;
         }
 
-        // O(L log L) doubly-linked list + min-heap on (rank, left_idx) for exact leftmost tie-breaking.
         let n = ids.len();
         let mut tok = std::mem::take(ids);
         let mut prev: Vec<usize> = (0..n)
@@ -1623,7 +1543,6 @@ impl AegonTokenizer {
             PreTokenizer::SentencePiece => {}
         }
 
-        // Gemma 4 normalizer: replace ' ' with '▁' (U+2581)
         let norm = seg.replace(' ', "▁");
         if norm.is_empty() {
             return;
@@ -1663,7 +1582,6 @@ impl AegonTokenizer {
             }
             return String::from_utf8_lossy(&raw).into_owned();
         }
-        // Byte fallback token <0xXX>
         if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
             if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
                 return String::from_utf8_lossy(&[b]).into_owned();
@@ -1720,7 +1638,6 @@ impl AegonTokenizer {
 mod tests {
     use super::*;
 
-    /// Byte-level BPE tokenizer with only the 256 byte tokens and no merges.
     fn byte_only_gpt2() -> AegonTokenizer {
         let mut vocab = Vec::with_capacity(256);
         let mut token_to_id = HashMap::new();
@@ -1882,24 +1799,20 @@ mod tests {
         assert_eq!(ids, vec![300, 256, 257, 242_u32.min(b' ' as u32), 258, b'3' as u32, b'4' as u32, 301]);
         assert_eq!(tok.decode(&ids), "<|im_start|>hi hi 1234<|im_end|>");
 
-        // Round-trip through to_bytes -> from_bytes preserves pre_tokenizer
         let bin2 = tok.to_bytes();
         let tok2 = AegonTokenizer::from_bytes(&bin2).unwrap();
         assert_eq!(tok2.pre_tokenizer, PreTokenizer::ByteLevelCl100kNum3);
         assert_eq!(tok2.encode("<|im_start|>hi hi 1234<|im_end|>", false), ids);
 
-        // MiniCPM5 chat prompts get the template's BOS (id 0) once; raw text and continuations get none.
         let mut with_bos = vec![0];
         with_bos.extend_from_slice(&ids);
         assert_eq!(tok2.encode("<|im_start|>hi hi 1234<|im_end|>", true), with_bos);
         assert_eq!(tok2.encode("hi hi", true), tok2.encode("hi hi", false));
-        // Other families keep relying on `add_bos_default` alone.
         let mut lfm = AegonTokenizer::from_bytes(&bin2).unwrap();
         lfm.pre_tokenizer = PreTokenizer::ByteLevelCl100kBase;
         assert_ne!(lfm.encode("<|im_start|>hi", true).first(), Some(&0));
     }
 
-    /// Expected pieces come from Qwen3.5-2B's HuggingFace `pre_tokenize_str`.
     #[test]
     fn qwen35_split_matches_official_regex() {
         let split = |s: &str| {
@@ -1972,7 +1885,6 @@ mod tests {
         );
         let bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
         let tok = AegonTokenizer::from_bytes(&bin).unwrap();
-        // 65 'a's + 'b' (> 32 so hits O(L log L) heap path): 16 * "aaaa" (257) + "ab" (258)
         let mut s = "a".repeat(65);
         s.push('b');
         let ids = tok.encode(&s, false);
@@ -2022,7 +1934,6 @@ mod tests {
         .unwrap();
         let tok = AegonTokenizer::from_bytes(&bin).unwrap();
         assert_eq!(tok.pre_tokenizer, PreTokenizer::ByteLevelCl100kBase);
-        // "12345" must split as "123" + "45" (NOT "1234" + "5") because inline \p{N}{1,3}.
         let ids = tok.encode("<|startoftext|><think></think>12345", false);
         assert_eq!(ids, vec![300, 301, 302, 257, 258]);
         assert_eq!(tok.decode(&ids), "<|startoftext|><think></think>12345");
@@ -2075,7 +1986,6 @@ mod tests {
             }
         }
 
-        // 8K-token prompt speed sanity check
         let big = "The quick brown fox jumps over 12345 lazy dogs in 2026! <not_special> foo_bar(x) \n".repeat(450);
         let t0 = std::time::Instant::now();
         let ids = tok.encode(&big, false);
@@ -2102,7 +2012,6 @@ mod tests {
         let valid = tok.to_bytes();
         assert!(AegonTokenizer::from_bytes(&valid).is_ok());
 
-        // Every truncation strictly before the trailing flags byte must return Err (no panic).
         for cut in 0..valid.len() - 1 {
             assert!(
                 AegonTokenizer::from_bytes(&valid[..cut]).is_err(),
@@ -2111,7 +2020,6 @@ mod tests {
             );
         }
 
-        // Bogus huge vocab_len / merges_len / special_len must fail without OOM or panic.
         for field_off in [8usize, 12, 16] {
             let mut corrupt = valid.clone();
             corrupt[field_off..field_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -2121,7 +2029,6 @@ mod tests {
             );
         }
 
-        // Bogus vocab entry string length extending past EOF.
         let mut bad_str = valid.clone();
         let vocab_start = 28 + 256 * 4;
         bad_str[vocab_start..vocab_start + 2].copy_from_slice(&u16::MAX.to_le_bytes());

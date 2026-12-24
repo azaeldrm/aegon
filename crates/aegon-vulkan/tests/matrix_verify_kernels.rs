@@ -1,7 +1,3 @@
-//! Independent CPU-reference & bit-exactness verification for every Vulkan matrix verify kernel
-//! (plain and GLU, both SiLU and GeLU modes, alpha + fused PLE epilogue, Q2_G32, Q2_G64, Q3_G32,
-//! Q4_G32, Q4 flat8, and all candidate kernels across real model widths and odd row counts).
-
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::quant::{
     dequantize_row_q2_g32, dequantize_row_q2_g64, dequantize_row_q3_g32_bytes,
@@ -254,7 +250,6 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
     let mut rng = Rng(0x51A7_9E37_79B9_7F4A);
     let mut failures = Vec::new();
 
-    // 1. Test Q2_G32, Q2_G64, and Q4 flat8 via dispatch_mat_verify / dispatch_mat_verify_glu
     for &(kind, rows, cols) in &[
         (MatKind::Q2G32, 35usize, 1536usize),
         (MatKind::Q2G32, 64, 2560),
@@ -262,8 +257,8 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         (MatKind::Q2G64, 35, 1536),
         (MatKind::Q2G64, 64, 2560),
         (MatKind::Q2G64, 37, 6144),
-        (MatKind::Q4G32, 64, 256),  // Q4 flat8 (n_groups == 8, rows % 32 == 0)
-        (MatKind::Q4G32, 128, 256), // Q4 flat8 larger
+        (MatKind::Q4G32, 64, 256),
+        (MatKind::Q4G32, 128, 256),
     ] {
         let mut slab_bytes = Vec::new();
         let m_gate = push_synthetic_mat(&mut rng, kind, rows, cols, &mut slab_bytes);
@@ -277,7 +272,6 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         let ple_data: Vec<f32> = (0..max_b * rows).map(|_| rng.f32(1.0)).collect();
         let x_buf = vk.alloc_buffer(x_data.len() * 4, true).unwrap();
         unsafe { std::ptr::copy_nonoverlapping(x_data.as_ptr(), x_buf.mapped as *mut f32, x_data.len()) };
-        // y_buf holds [0..max_b*rows] output + [ple_off..ple_off+max_b*rows] ple input
         let ple_off = (max_b * rows + 64) as u32;
         let y_buf = vk.alloc_buffer(((ple_off as usize) + max_b * rows) * 4, true).unwrap();
         unsafe {
@@ -288,7 +282,6 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
             );
         }
 
-        // Plain (alpha=1.0, no PLE) and Plain (alpha=0.025, fused PLE)
         for &(tag, alpha, use_ple) in &[("plain", 1.0f32, false), ("ple", 0.025f32, true)] {
             let cpu = cpu_plain(
                 &slab_bytes,
@@ -349,7 +342,6 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
             }
         }
 
-        // GLU both modes (skip for Q4 flat8 256-col check)
         if cols >= 1536 {
             for mode in 0..=1u32 {
                 let cpu = cpu_glu(&slab_bytes, &m_gate, &m_up, &x_data, max_b, mode);
@@ -410,16 +402,12 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         vk.free_buffer(y_buf);
     }
 
-    // 1. Ensure lazy B=5..8 dp4a pipelines are NOT compiled after startup or B<=4 dispatches.
     assert_eq!(
         vk.dp4a_b8_compiled_count(),
         0,
         "B=5..8 dp4a pipelines must stay uncompiled when only B<=4 has been dispatched"
     );
 
-    // 2. Test ALL Q3_G32 and Q4_G32 candidates (and every Q4 B=5..16 DP4A variant) across real
-    //    dense-model widths, non-multiples of 64 groups, odd row counts not divisible by any tile,
-    //    and every B = 1..=16!
     let mut cands = Vec::new();
     for &k in VerifyKernel::ALL {
         match vk.build_verify_candidate(k, false) {
@@ -434,12 +422,12 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         (MatKind::Q3G32, 37, 2560),
         (MatKind::Q3G32, 19, 6144),
         (MatKind::Q3G32, 17, 10240),
-        (MatKind::Q4G32, 35, 1536),  // 48 groups (< 64)
-        (MatKind::Q4G32, 67, 2048),  // 64 groups, odd rows not divisible by 2/4/5/8/10/16/32
-        (MatKind::Q4G32, 37, 2080),  // 65 groups (odd & non-multiple of 64!)
-        (MatKind::Q4G32, 37, 2560),  // 80 groups (non-multiple of 64)
-        (MatKind::Q4G32, 19, 6144),  // 192 groups, odd rows
-        (MatKind::Q4G32, 17, 10240), // 320 groups, odd rows
+        (MatKind::Q4G32, 35, 1536),
+        (MatKind::Q4G32, 67, 2048),
+        (MatKind::Q4G32, 37, 2080),
+        (MatKind::Q4G32, 37, 2560),
+        (MatKind::Q4G32, 19, 6144),
+        (MatKind::Q4G32, 17, 10240),
     ];
 
     for &(kind, rows, cols) in test_shapes {
@@ -450,7 +438,7 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         slab_bytes.resize(aligned, 0);
         let slab = vk.upload_device_buffer(&slab_bytes).unwrap();
 
-        let max_b = 16usize; // covers B=1..4 + all B=5..16 variants (and Q3 B=5..8 + chunked B=9..16)
+        let max_b = 16usize;
         let x_data: Vec<f32> = (0..max_b * cols).map(|_| rng.f32(1.2)).collect();
         let ple_data: Vec<f32> = (0..max_b * rows).map(|_| rng.f32(1.0)).collect();
         let x_buf = vk.alloc_buffer(x_data.len() * 4, true).unwrap();
@@ -481,7 +469,6 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                 &[Q4VerifyB16Variant::B8]
             };
 
-            // Plain + PLE
             for (tag, alpha, use_ple, cpu_ref) in [
                 ("plain", 1.0f32, false, &cpu_p),
                 ("ple", 0.03125f32, true, &cpu_ple),
@@ -554,7 +541,6 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                 }
             }
 
-            // GLU mode 0 (SiLU) and mode 1 (GeLU)
             for (mode, cpu_ref) in [(0u32, &cpu_g0), (1u32, &cpu_g1)] {
                 let mut b1_ref = vec![0.0f32; max_b * rows];
                 for t in 0..max_b {

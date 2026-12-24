@@ -1,5 +1,3 @@
-//! Prompts with images: splitting at markers, running the vision encoder and prefilling the result.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -14,10 +12,8 @@ use aegon_vulkan::vk::{VkContext, with_vk_cache_path};
 
 use crate::AegonBackend;
 
-/// Where the vision encoder runs.
 pub(crate) enum VisionDevice {
     Cpu,
-    /// On the GPU, in the text model's context when it has one. Falls back to the CPU.
     Vulkan(Option<Arc<VkContext>>),
 }
 
@@ -26,8 +22,6 @@ enum Encoder {
     Vulkan(VulkanVisionEncoder),
 }
 
-/// The vision part of a loaded model. The encoder is built on the first image, so text-only use
-/// of a vision model costs no extra memory or load time.
 pub(crate) struct VisionRuntime {
     weights: VisionWeights,
     device: VisionDevice,
@@ -51,8 +45,6 @@ impl Default for VisionTotals {
     }
 }
 
-/// The caller's thread count, or half the cores when it is left at 0. One thread, the session
-/// default, would take close to a minute per image.
 fn encoder_threads(requested: usize) -> usize {
     match requested {
         0 => std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 12),
@@ -93,7 +85,6 @@ impl VisionRuntime {
         self.load_cpu()
     }
 
-    /// Encode `images` in order and add their cost to `totals`.
     pub(crate) fn encode(
         &self,
         images: &[(RgbImage<'_>, Option<usize>)],
@@ -102,8 +93,6 @@ impl VisionRuntime {
         if images.is_empty() {
             return Ok(Vec::new());
         }
-        // Held for the whole call: sessions of one model share the encoder.
-        // Keep the loaded encoder inside `slot` so errors in preprocess/encode never drop it.
         let mut slot = self.encoder.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             let t_load = Instant::now();
@@ -158,8 +147,6 @@ impl VisionRuntime {
         }
     }
 
-    /// Tokenize the text around each marker. Piece `i` ends with the begin-image token of image `i`
-    /// and piece `i + 1` starts with its end-image token.
     pub(crate) fn tokenize_around_images(
         &self,
         tokenizer: &AegonTokenizer,
@@ -200,7 +187,6 @@ pub(crate) fn split_prompt(prompt: &str, image_count: usize) -> Result<Vec<&str>
     Ok(parts)
 }
 
-/// Text pieces and images in prompt order.
 pub(crate) fn interleave<'a>(text: &'a [Vec<u32>], images: &'a [ImageEmbeds]) -> Vec<PrefillSpan<'a>> {
     let mut spans = Vec::with_capacity(text.len() + images.len());
     for (i, ids) in text.iter().enumerate() {
@@ -214,7 +200,6 @@ pub(crate) fn interleave<'a>(text: &'a [Vec<u32>], images: &'a [ImageEmbeds]) ->
     spans
 }
 
-/// Read a binary PPM (`P6`, 8 bits per channel) for the command-line tool: width, height, RGB bytes.
 pub fn parse_ppm(bytes: &[u8]) -> Result<(u32, u32, &[u8]), String> {
     let mut pos = 0usize;
     let mut field = || -> Result<&str, String> {
@@ -353,23 +338,19 @@ mod tests {
         let rgb = vec![128u8; 8 * 8 * 3];
         let img = RgbImage::new(&rgb, 8, 8, 0).unwrap();
 
-        // First call loads the encoder and succeeds.
         let mut t1 = VisionTotals::default();
         let embeds = rt.encode(&[(img, Some(8))], &mut t1).unwrap();
         assert_eq!(embeds.len(), 1);
         assert!(rt.is_loaded());
         assert_eq!(t1.images, 1);
 
-        // Trigger a preprocess error while encoder is already loaded.
         rt.weights.cfg.image_std = [0.0; 3];
         let mut t2 = VisionTotals::default();
         assert!(rt.encode(&[(img, Some(8))], &mut t2).is_err());
-        // Encoder must remain cached in `self.encoder`, not dropped!
         assert!(rt.is_loaded(), "encoder was dropped on preprocess error");
         assert_eq!(t2.images, 0);
         assert_eq!(t2.load_ms, 0.0);
 
-        // Restore valid config: subsequent encode reuses cached encoder (load_ms == 0).
         rt.weights.cfg.image_std = [0.5; 3];
         let mut t3 = VisionTotals::default();
         assert!(rt.encode(&[(img, Some(8))], &mut t3).is_ok());

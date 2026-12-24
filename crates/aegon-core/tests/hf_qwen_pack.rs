@@ -199,10 +199,6 @@ fn write_qwen_tokenizer_files(dir: &Path, in_compat_subdir: bool, nfc_normalizer
     fs::write(dir.join("tokenizer_config.json"), tok_cfg).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Minimal GGUF writer for synthetic parity comparison
-// ---------------------------------------------------------------------------
-
 struct GgufBuilder {
     kvs: Vec<(String, Vec<u8>)>,
     tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
@@ -421,9 +417,6 @@ fn assert_aegon_files_identical(path_a: &Path, path_b: &Path) {
     }
 }
 
-/// Build a synthetic Qwen3.5 HF safetensors directory AND an equivalent BF16 GGUF,
-/// with `n_v = 2 * n_k` (exercising V-head permutation), 4 layers (3 DeltaNet + 1 FullAttn),
-/// and skipped vision/MTP tensors.
 fn build_synthetic_qwen35_pair(hf_dir: &Path, gguf_path: &Path) {
     let vocab = 272usize;
     let hs = 512usize;
@@ -437,11 +430,11 @@ fn build_synthetic_qwen35_pair(hf_dir: &Path, gguf_path: &Path) {
     let ssm_v_heads = 4usize;
     let ssm_state = 64usize;
     let ssm_v_dim = 64usize;
-    let ssm_inner = ssm_v_heads * ssm_v_dim; // 256
-    let qk_rows = 2 * ssm_k_heads * ssm_state; // 256
-    let qkv_dim = qk_rows + ssm_inner; // 512
+    let ssm_inner = ssm_v_heads * ssm_v_dim;
+    let qk_rows = 2 * ssm_k_heads * ssm_state;
+    let qkv_dim = qk_rows + ssm_inner;
     let conv_k = 4usize;
-    let v_perm = [0usize, 2, 1, 3]; // n_k=2, n_v=4 -> ratio=2
+    let v_perm = [0usize, 2, 1, 3];
 
     let cfg_json = format!(
         r#"{{
@@ -620,7 +613,6 @@ fn build_synthetic_qwen35_pair(hf_dir: &Path, gguf_path: &Path) {
         }
     }
 
-    // Intentionally skipped vision + MTP tensors
     st.push(StSpec { name: "model.visual.pos_embed.weight".into(), dtype: "BF16", shape: vec![4, 4], data: bf16_vec(16, 900, 0.1) });
     st.push(StSpec { name: "mtp.fc.weight".into(), dtype: "BF16", shape: vec![4, 4], data: bf16_vec(16, 901, 0.1) });
 
@@ -628,19 +620,11 @@ fn build_synthetic_qwen35_pair(hf_dir: &Path, gguf_path: &Path) {
     gb.write(gguf_path);
 }
 
-/// Build a synthetic sharded Qwen4-MoE HF folder AND an equivalent BF16 GGUF, exercising:
-/// - 2 safetensors shards + index json
-/// - `ple_layer_ids: [2]` -> layer 1, 4 numeric ngram shards (`shard_0..3`), `I64` PLE metadata
-/// - hyper-connection `down + inject` concatenation & `+1.0` norms
-/// - DeltaNet with `n_v = 2 * n_k` V-head perm, `in_proj_qkv + in_proj_z`, `in_proj_b + in_proj_a`
-/// - Full attention + skipped `indexer.*`
-/// - `gate_up_proj` split into `ffn_gate_exps` / `ffn_up_exps` + `down_proj`
-/// - `tokenizer-compat/tokenizer.json`, skipped vision + MTP tensors
 fn build_synthetic_qwen4_moe_pair(hf_dir: &Path, gguf_path: &Path) {
     let vocab = 272usize;
     let hs = 128usize;
     let hc_cnt = 4usize;
-    let hc_hs = hc_cnt * hs; // 512
+    let hc_hs = hc_cnt * hs;
     let hc_lr = 64usize;
     let n_layers = 4usize;
     let n_heads = 4usize;
@@ -651,9 +635,9 @@ fn build_synthetic_qwen4_moe_pair(hf_dir: &Path, gguf_path: &Path) {
     let ssm_v_heads = 4usize;
     let ssm_state = 32usize;
     let ssm_v_dim = 32usize;
-    let ssm_inner = ssm_v_heads * ssm_v_dim; // 128
-    let qk_rows = 2 * ssm_k_heads * ssm_state; // 128
-    let qkv_dim = qk_rows + ssm_inner; // 256
+    let ssm_inner = ssm_v_heads * ssm_v_dim;
+    let qk_rows = 2 * ssm_k_heads * ssm_state;
+    let qkv_dim = qk_rows + ssm_inner;
     let conv_k = 4usize;
     let v_perm = [0usize, 2, 1, 3];
     let n_exp = 4usize;
@@ -663,11 +647,11 @@ fn build_synthetic_qwen4_moe_pair(hf_dir: &Path, gguf_path: &Path) {
     let idx_n_heads = 2usize;
     let idx_head_dim = 32usize;
     let ple_ngram = 3usize;
-    let ple_hpn = 2usize; // (3-1)*2 = 4 heads
-    let ple_hdim = 32usize; // ple_embed_dim = 128
+    let ple_hpn = 2usize;
+    let ple_hdim = 32usize;
     let ple_embed_dim = (ple_ngram - 1) * ple_hpn * ple_hdim;
     let ple_shards = 4usize;
-    let ple_rows_per_shard = 16usize; // 64 total rows
+    let ple_rows_per_shard = 16usize;
     let ple_mults = [101i64, 203, 307];
     let ple_offsets = [0i64, 15, 31, 47];
     let ple_vsizes = [15i64, 16, 16, 17];
@@ -793,7 +777,6 @@ fn build_synthetic_qwen4_moe_pair(hf_dir: &Path, gguf_path: &Path) {
     gb.add_bf16("output_hc_down.weight", &[hc_hs as u64, hc_lr as u64], ohc_d);
     gb.add_bf16("output_hc_up.weight", &[hc_lr as u64, hc_hs as u64], ohc_u);
 
-    // 4 engram shards split across shard0 and shard1 (numeric order 0..4)
     let mut engram_all = Vec::with_capacity(ple_shards * ple_rows_per_shard * ple_hdim * 2);
     for s in 0..ple_shards {
         let raw = bf16_vec(ple_rows_per_shard * ple_hdim, 50 + s as u32, 0.25);
@@ -906,7 +889,6 @@ fn build_synthetic_qwen4_moe_pair(hf_dir: &Path, gguf_path: &Path) {
                 gb.add_f32(&format!("{bp}.{g_s}"), &[head_dim as u64], &p1);
             }
 
-            // Indexer tensors (skipped during packing, matching GGUF)
             let iq_rows = idx_n_heads * idx_head_dim;
             let ik_rows = idx_head_dim;
             let iqk = bf16_vec((iq_rows + ik_rows) * hs, sd + 26, 0.2);
@@ -917,7 +899,6 @@ fn build_synthetic_qwen4_moe_pair(hf_dir: &Path, gguf_path: &Path) {
             dst.push(StSpec { name: format!("{lp}.self_attn.indexer.k_layernorm.weight"), dtype: "BF16", shape: vec![idx_head_dim], data: ikn });
         }
 
-        // MoE router + shared expert + routed experts
         let rtr = bf16_vec(n_exp * hs, sd + 30, 0.2);
         let sh_rtr = bf16_vec(hs, sd + 31, 0.2);
         let sh_g = bf16_vec(sh_inter * hs, sd + 32, 0.3);
@@ -934,7 +915,6 @@ fn build_synthetic_qwen4_moe_pair(hf_dir: &Path, gguf_path: &Path) {
         gb.add_bf16(&format!("{bp}.ffn_up_shexp.weight"), &[hs as u64, sh_inter as u64], sh_u);
         gb.add_bf16(&format!("{bp}.ffn_down_shexp.weight"), &[sh_inter as u64, hs as u64], sh_d);
 
-        // Experts: gate_up_proj [n_exp, 2*moe_inter, hs], down_proj [n_exp, hs, moe_inter]
         let gu_all = bf16_vec(n_exp * 2 * moe_inter * hs, sd + 40, 0.3);
         let dn_all = bf16_vec(n_exp * hs * moe_inter, sd + 41, 0.3);
         let mut g_gate = Vec::with_capacity(n_exp * moe_inter * hs * 2);
@@ -951,7 +931,6 @@ fn build_synthetic_qwen4_moe_pair(hf_dir: &Path, gguf_path: &Path) {
         gb.add_bf16(&format!("{bp}.ffn_up_exps.weight"), &[hs as u64, moe_inter as u64, n_exp as u64], g_up);
         gb.add_bf16(&format!("{bp}.ffn_down_exps.weight"), &[moe_inter as u64, hs as u64, n_exp as u64], dn_all);
 
-        // PLE weights on layer 1 (from 1-based ple_layer_ids: [2])
         if l == 1 {
             let pk = bf16_vec(hc_hs * ple_embed_dim, sd + 50, 0.25);
             let pv = bf16_vec(hs * ple_embed_dim, sd + 51, 0.25);
@@ -974,7 +953,6 @@ fn build_synthetic_qwen4_moe_pair(hf_dir: &Path, gguf_path: &Path) {
         }
     }
 
-    // Intentionally skipped vision + MTP tensors
     shard1.push(StSpec { name: "model.visual.blocks.0.attn.qkv.weight".into(), dtype: "BF16", shape: vec![4, 4], data: bf16_vec(16, 910, 0.1) });
     shard1.push(StSpec { name: "mtp.layers.0.mlp.gate.weight".into(), dtype: "BF16", shape: vec![4, 4], data: bf16_vec(16, 911, 0.1) });
 
@@ -1088,7 +1066,6 @@ fn hf_qwen_rejects_unconsumed_tensor_and_unsupported_configs() {
     let gguf = dir.join("qwen35.gguf");
     build_synthetic_qwen35_pair(&hf_dir, &gguf);
 
-    // 1. Add an unexpected unconsumed tensor -> must fail clearly
     let bad_st = hf_dir.join("model.safetensors");
     let orig_bytes = fs::read(&bad_st).unwrap();
     let hdr_len = u64::from_le_bytes(orig_bytes[0..8].try_into().unwrap()) as usize;
@@ -1118,10 +1095,8 @@ fn hf_qwen_rejects_unconsumed_tensor_and_unsupported_configs() {
         err.contains("unexpected_extra"),
         "expected unconsumed tensor name in error, got: {err}"
     );
-    // Restore safetensors
     fs::write(&bad_st, orig_bytes).unwrap();
 
-    // 2. Reject unsupported config settings
     let good_cfg = fs::read_to_string(hf_dir.join("config.json")).unwrap();
     for (needle, repl, expect_sub) in [
         ("\"attention_bias\": false", "\"attention_bias\": true", "attention_bias"),
@@ -1136,7 +1111,6 @@ fn hf_qwen_rejects_unconsumed_tensor_and_unsupported_configs() {
         assert!(e.contains(expect_sub), "unexpected error for {repl}: {e}");
     }
 
-    // 3. Reject ple_layer_ids: [0] in Qwen4MoE config
     let q4_bad = r#"{
       "model_type": "qwen4_moe",
       "text_config": {
@@ -1155,7 +1129,6 @@ fn hf_qwen_rejects_unconsumed_tensor_and_unsupported_configs() {
         .expect("must reject 0 in 1-based ple_layer_ids");
     assert!(e.contains("ple_layer_ids"), "unexpected error: {e}");
 
-    // 4. Reject non-matching layer_types vs full_attention_interval in Qwen3.5
     let q35_bad = good_cfg.replace(
         r#"["linear_attention", "linear_attention", "linear_attention", "full_attention"]"#,
         r#"["full_attention", "linear_attention", "linear_attention", "full_attention"]"#,
@@ -1168,10 +1141,6 @@ fn hf_qwen_rejects_unconsumed_tensor_and_unsupported_configs() {
 
     let _ = fs::remove_dir_all(&dir);
 }
-
-// ---------------------------------------------------------------------------
-// Real-model verification tests (ignored by default; run explicitly during verification)
-// ---------------------------------------------------------------------------
 
 fn vec_stats(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     assert_eq!(a.len(), b.len());
@@ -1273,7 +1242,6 @@ fn compare_packed_aegon(label: &str, hf_path: &Path, gguf_path: &Path) {
             "  DIFF {name:36} dtype={dt:?} diff_bytes={db}/{tot} max_f32_diff={mfd:.3e}"
         );
     }
-    // Only tiny FP rounding (<= 1e-6) in F32 `ssm_a` (-exp(A_log) libm vs Python/PyTorch) is acceptable.
     for (name, dt, _, _, mfd) in &diffs {
         assert!(
             name.ends_with(".ssm_a") && *dt == DType::F32 && *mfd <= 1e-5,
@@ -1324,7 +1292,6 @@ fn verify_real_qwen4_views_tokenizer_and_dry_run() {
     let ws_hf = WeightSource::open_hf_dir(hf_dir).unwrap();
     let ws_gguf = WeightSource::open(gguf_path).unwrap();
 
-    // 1. Config JSON exact parity
     let cfg_hf = ws_hf.load_qwen4_moe_config().unwrap();
     let cfg_gguf = ws_gguf.load_qwen4_moe_config().unwrap();
     let j_hf = String::from_utf8(cfg_hf.to_json_bytes()).unwrap();
@@ -1332,7 +1299,6 @@ fn verify_real_qwen4_views_tokenizer_and_dry_run() {
     println!("Qwen4 config JSON match: {}", j_hf == j_gguf);
     assert_eq!(j_hf, j_gguf, "Qwen4 config JSON must match GGUF field-for-field");
 
-    // 2. Tokenizer byte parity + corpus encode/decode agreement
     let tok_hf = ws_hf.load_tokenizer().unwrap();
     let tok_gguf = ws_gguf.load_tokenizer().unwrap();
     let b_hf = tok_hf.to_bytes();
@@ -1381,7 +1347,6 @@ fn verify_real_qwen4_views_tokenizer_and_dry_run() {
     }
     println!("Qwen4 tokenizer corpus check: {texts_checked} files, {total_tokens_checked} tokens, 0 mismatches");
 
-    // 3. Dry-run estimate_pack_plan (uniform + Stage 3 mixed)
     let mut opts_u = PackOptions::new(PackProfile::Q2M);
     opts_u.moe_q2_g64 = true;
     let est_u = estimate_pack_plan(hf_dir, &opts_u).unwrap();
@@ -1402,7 +1367,6 @@ fn verify_real_qwen4_views_tokenizer_and_dry_run() {
         est_m.estimated_payload_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     );
 
-    // 4. Compare trunk tensors across ALL 40 layers + globals
     struct ClassAgg {
         count: usize,
         worst_max_abs: f64,
@@ -1517,7 +1481,6 @@ fn verify_real_qwen4_views_tokenizer_and_dry_run() {
     }
     let mut aggs = cmp.aggs;
 
-    // 5. Experts: 6 layers x 32 experts per layer (gate, up, down)
     let deq_view = |v: TensorView<'_>| -> Vec<f32> {
         let TensorView::Gguf { ggml_type, bytes, rows, cols } = v else {
             panic!("expected Gguf view");
@@ -1532,7 +1495,6 @@ fn verify_real_qwen4_views_tokenizer_and_dry_run() {
     for &l in &[0usize, 1, 7, 19, 31, 39] {
         let p = format!("blk.{l}");
         for e in (0..cfg_hf.num_experts).step_by(8) {
-            // 256 / 8 = 32 experts per layer
             for (cls, suf) in [
                 ("40_ffn_gate_exps (Q2_K 6Lx32E)", "ffn_gate_exps.weight"),
                 ("41_ffn_up_exps (Q2_K 6Lx32E)", "ffn_up_exps.weight"),
@@ -1548,7 +1510,6 @@ fn verify_real_qwen4_views_tokenizer_and_dry_run() {
         ws_hf.release_layer_expert_pages(l);
     }
 
-    // 6. Engram: 14 shards including 0, 1, 2, 10, 100, 127 (32 rows each)
     let engram_shards = [0usize, 1, 2, 10, 11, 19, 50, 63, 64, 99, 100, 110, 126, 127];
     let rows_per_shard = 1_250_028usize;
     let mut ra = vec![0.0f32; 128];

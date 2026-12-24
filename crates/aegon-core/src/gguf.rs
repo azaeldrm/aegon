@@ -1,6 +1,3 @@
-//! Clean-room zero-dependency GGUF v2/v3 binary container parser backed by `MmapFile`.
-//! Directly loads HuggingFace / Unsloth `.gguf` files with zero external dependencies.
-
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -52,7 +49,6 @@ impl GgmlType {
         }
     }
 
-    /// (block_elements, block_bytes)
     pub fn block_layout(self) -> Option<(usize, usize)> {
         match self {
             Self::F32 => Some((1, 4)),
@@ -98,7 +94,6 @@ pub enum GgufValue {
     U64(u64),
     I64(i64),
     F64(f64),
-    /// Lazy array slice inside the mmap: (elem_type, count, data_byte_offset)
     Array { elem_type: u32, count: usize, offset: usize },
 }
 
@@ -143,16 +138,16 @@ impl GgufValue {
 #[derive(Debug, Clone)]
 pub struct GgufTensorInfo {
     pub name: String,
-    pub dims: Vec<u64>, // GGUF order: dims[0] = innermost (cols), dims[1] = rows, dims[2] = experts
+    pub dims: Vec<u64>,
     pub ggml_type: GgmlType,
     pub shard_idx: usize,
-    pub data_offset: usize, // absolute byte offset in shard mmap
+    pub data_offset: usize,
     pub data_size: usize,
 }
 
 pub struct GgufFile {
-    pub mmap: MmapFile,            // shard 0 (holds metadata & tokenizer)
-    pub extra_shards: Vec<MmapFile>, // shards 1..N-1 for split GGUFs
+    pub mmap: MmapFile,
+    pub extra_shards: Vec<MmapFile>,
     pub version: u32,
     pub metadata: HashMap<String, GgufValue>,
     pub tensors: Vec<GgufTensorInfo>,
@@ -356,7 +351,6 @@ impl GgufFile {
             });
         }
 
-        // Transparently load sibling shards for split GGUFs (`*-00001-of-0000N.gguf`)
         let split_count = metadata
             .get("split.count")
             .and_then(GgufValue::as_u64)
@@ -542,7 +536,6 @@ impl GgufFile {
         self.tensor_map.contains_key(name)
     }
 
-    /// Build `AegonTokenizer` directly from GGUF embedded `tokenizer.ggml.*` metadata!
     pub fn build_tokenizer(&self) -> Result<AegonTokenizer, String> {
         let vocab = self
             .meta_string_array("tokenizer.ggml.tokens")
@@ -560,7 +553,6 @@ impl GgufFile {
                     byte_tokens[b as usize] = id as u32;
                 }
             }
-            // GGML token_type: 3 = CONTROL, 4 = USER_DEFINED
             if let Some(ref tt) = token_types {
                 if id < tt.len() && (tt[id] == 3 || tt[id] == 4) && !tok.is_empty() {
                     special_tokens.push((tok.clone(), id as u32));

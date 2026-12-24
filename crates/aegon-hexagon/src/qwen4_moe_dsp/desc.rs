@@ -1,5 +1,3 @@
-//! Descriptors shared with the DSP, and building them. The layouts must match `dsp/aegon_dsp/`.
-
 use super::*;
 
 #[repr(C)]
@@ -25,13 +23,11 @@ pub(crate) struct Qwen4LayerDesc {
     pub(crate) rms_norm_eps: f32,
     pub(crate) slab_dsp_va: u32,
     pub(crate) state_dsp_va: u32,
-    // HC Attn (or standard attn_norm_off when Q4_LAYER_FLAG_STD_RESIDUAL)
     pub(crate) hc_attn_norm_off: u32,
     pub(crate) hc_attn_down_qs_off: u32,
     pub(crate) hc_attn_down_sc_off: u32,
     pub(crate) hc_attn_up_qs_off: u32,
     pub(crate) hc_attn_up_sc_off: u32,
-    // DeltaNet (is_full_attn == 0)
     pub(crate) qkv_gate_qs_off: u32,
     pub(crate) qkv_gate_sc_off: u32,
     pub(crate) beta_alpha_f32_off: u32,
@@ -43,7 +39,6 @@ pub(crate) struct Qwen4LayerDesc {
     pub(crate) ssm_norm_off: u32,
     pub(crate) state_conv_off: u32,
     pub(crate) state_s_off: u32,
-    // Full Attn (is_full_attn == 1)
     pub(crate) q_qs_off: u32,
     pub(crate) q_sc_off: u32,
     pub(crate) k_qs_off: u32,
@@ -56,13 +51,11 @@ pub(crate) struct Qwen4LayerDesc {
     pub(crate) k_norm_off: u32,
     pub(crate) kv_k_off: u32,
     pub(crate) kv_v_off: u32,
-    // HC FFN (or standard post_attn_norm_off when Q4_LAYER_FLAG_STD_RESIDUAL)
     pub(crate) hc_ffn_norm_off: u32,
     pub(crate) hc_ffn_down_qs_off: u32,
     pub(crate) hc_ffn_down_sc_off: u32,
     pub(crate) hc_ffn_up_qs_off: u32,
     pub(crate) hc_ffn_up_sc_off: u32,
-    // Router (exact F32) + Shared Expert
     pub(crate) router_f32_off: u32,
     pub(crate) shexp_gate_inp_off: u32,
     pub(crate) shexp_gate_qs_off: u32,
@@ -82,7 +75,6 @@ pub(crate) struct Qwen4LayerDesc {
     pub(crate) shexp_gate_hi_off: u32,
     pub(crate) shexp_up_hi_off: u32,
     pub(crate) shexp_down_hi_off: u32,
-    // Generic MoE extensions (0 for Qwen4-35B)
     pub(crate) layer_flags: u32,
     pub(crate) attention_scale: f32,
     pub(crate) router_bias_f32_off: u32,
@@ -218,13 +210,11 @@ pub(super) fn q4p_align128(x: usize) -> usize {
     (x + 127) & !127
 }
 
-/// Names of the DSP's `Q4T_*` trunk step timers, in order.
 pub(super) const Q4_TRUNK_STEPS: [&str; 16] = [
     "hc_norm", "hc_down", "hc_up", "hc_mix", "qkv", "beta", "conv", "deltanet", "ssm_out", "attn_qkv", "attn",
     "attn_out", "inject", "router", "topk", "shexp",
 ];
 
-/// Hexagon's 19.2 MHz `utimer` ticks to nanoseconds.
 pub(crate) fn utimer_ns(ticks: u64) -> u64 {
     ticks * 10_000 / 192
 }

@@ -1,10 +1,4 @@
-//! Reading safetensors files and shard sets.
-
 use super::*;
-
-// ---------------------------------------------------------------------------
-// Safetensors helpers
-// ---------------------------------------------------------------------------
 
 pub(super) struct StTensorInfo {
     pub(super) dtype: String,
@@ -116,17 +110,12 @@ pub(super) fn read_tensor_f32(file: &mut File, info: &StTensorInfo) -> Result<Ve
 pub(super) fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
     if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
-        // Quiet NaN
         return ((bits >> 16) as u16) | 0x0040;
     }
     let lsb = (bits >> 16) & 1;
     let rounding_bias = 0x7FFF + lsb;
     ((bits.wrapping_add(rounding_bias)) >> 16) as u16
 }
-
-// ---------------------------------------------------------------------------
-// Sharded Safetensors reader & HF GqaDense (Llama / Granite) packer
-// ---------------------------------------------------------------------------
 
 pub(super) struct StShardSet {
     pub(super) files: Vec<File>,

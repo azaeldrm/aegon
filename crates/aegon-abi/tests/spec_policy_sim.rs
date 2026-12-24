@@ -1,10 +1,3 @@
-//! Multi-seed parallel simulator driving the REAL `AdaptiveSpecPolicy` and `NgramDrafter`
-//! over recorded LFM3-1.7B + Q4 DSpark traces.
-//!
-//! Run with:
-//!   CARGO_TARGET_DIR=/tmp/aegon-target-lfm3-dflash2-p \
-//!     cargo test --locked --release -p aegon-abi --test spec_policy_sim -- --ignored --nocapture
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -15,11 +8,8 @@ use aegon_core::spec_policy::{AdaptiveSpecPolicy, DraftCostModel, MAX_DRAFT_K};
 
 const DEFAULT_TRACE_ROOT: &str = "/srv/code/aegon/.local/missions/lfm3-dflash2/traces";
 
-/// S24 Ultra measured target verify medians (ms) for B = 1..=8 (index = K = B - 1).
 const S24_TARGET_MS: [f64; 8] = [24.1, 27.2, 32.5, 33.7, 47.4, 45.4, 46.2, 45.3];
 
-/// Assumed S24 Ultra DSpark draft round latency (ms) for k in 1..=7 given per-extra-token slope.
-/// Stage 0 measured 16.3-17.5 ms for k <= 3; for k > 3: 17.0 + slope * (k - 3).
 #[inline]
 fn s24_draft_ms(k: usize, slope: f64) -> f64 {
     debug_assert!((1..=7).contains(&k));
@@ -125,7 +115,6 @@ fn load_split_traces(root: &Path, split: &str) -> Vec<TraceData> {
     paths.iter().map(|p| load_trace(p)).collect()
 }
 
-/// Deterministic PRNG (xorshift64*).
 #[derive(Clone)]
 struct Rng(u64);
 impl Rng {
@@ -146,7 +135,6 @@ impl Rng {
         let v = self.next_u64() >> 11;
         (v as f64) / ((1u64 << 53) as f64)
     }
-    /// Approximate standard normal via Box-Muller.
     #[inline]
     fn next_normal(&mut self) -> f64 {
         let u1 = self.next_f64().max(1e-12);
@@ -157,12 +145,11 @@ impl Rng {
 
 #[derive(Clone, Copy)]
 struct NoiseCfg {
-    jitter_std: f64,      // e.g. 0.05 (~5%)
-    spike_prob: f64,      // e.g. 0.02 (~1 spike per 50 steps)
-    spike_min: f64,       // 2.0
-    spike_max: f64,       // 8.0
-    thermal_end_mult: f64, // 1.0 (cool) or 2.0 (slow drift to 2x heat)
-    /// Per-plain-step overhead (ms) while paused with aux-gather active, and one-time wake ingest cost (ms/row).
+    jitter_std: f64,
+    spike_prob: f64,
+    spike_min: f64,
+    spike_max: f64,
+    thermal_end_mult: f64,
     pause_plain_extra_ms: f64,
     pause_wake_ms_per_row: f64,
 }
@@ -180,7 +167,6 @@ impl NoiseCfg {
     }
 }
 
-/// Evaluate exact n-gram verification match against trace steps starting at `idx`.
 fn verify_ngram(turn: &TurnData, eos_ids: &[u32], idx: usize, draft: &[u32]) -> (usize, bool) {
     let mut acc = 0usize;
     let mut hit_eos = false;
@@ -229,7 +215,6 @@ impl RunMetrics {
     }
 }
 
-/// Simulate plain decoding (K=0 always, zero aux tap) with the given noise/drift realization.
 fn sim_plain(trace: &TraceData, noise: NoiseCfg, seed: u64) -> RunMetrics {
     let mut rng = Rng::new(seed);
     let total_pos: usize = trace.turns.iter().map(|t| t.steps.len()).sum();
@@ -249,7 +234,6 @@ fn sim_plain(trace: &TraceData, noise: NoiseCfg, seed: u64) -> RunMetrics {
     m
 }
 
-/// Simulate fixed-K DSpark (without n-gram) for `k in 1..=7`.
 fn sim_fixed_k(trace: &TraceData, k_fixed: usize, slope: f64, noise: NoiseCfg, seed: u64) -> RunMetrics {
     let mut rng = Rng::new(seed);
     let total_pos: usize = trace.turns.iter().map(|t| t.steps.len()).sum();
@@ -285,8 +269,6 @@ fn sim_fixed_k(trace: &TraceData, k_fixed: usize, slope: f64, noise: NoiseCfg, s
     m
 }
 
-/// Exact DP oracle over noiseless expected timings (scaled by mean drift factor) choosing at
-/// each position the optimal action among plain (K=0), DSpark (K=1..=7), or free N-gram match.
 fn sim_oracle_tok_s(trace: &TraceData, slope: f64, thermal_end_mult: f64) -> f64 {
     let total_pos: usize = trace.turns.iter().map(|t| t.steps.len()).sum();
     let mut total_ms = 0.0f64;
@@ -298,11 +280,9 @@ fn sim_oracle_tok_s(trace: &TraceData, slope: f64, thermal_end_mult: f64) -> f64
         ngram_history.extend_from_slice(&turn.prompt_tokens);
         ngram_history.push(turn.first_token);
         let n = turn.steps.len();
-        // Precompute best n-gram match at each position if history matches.
-        let mut ng_acc = vec![(0usize, 0usize); n]; // (k, acc)
+        let mut ng_acc = vec![(0usize, 0usize); n];
         let mut hist = ngram_history.clone();
         for i in 0..n {
-            // Find longest suffix match (n=4,3,2) in last 2048 tokens for oracle
             let len = hist.len();
             let search_start = len.saturating_sub(2048);
             'outer: for ng_n in [4usize, 3, 2] {
@@ -327,15 +307,12 @@ fn sim_oracle_tok_s(trace: &TraceData, slope: f64, thermal_end_mult: f64) -> f64
             hist.push(turn.steps[i].target_next);
         }
 
-        // DP backward from n -> 0 minimizing total ms
         let mut dp = vec![f64::INFINITY; n + 1];
         dp[n] = 0.0;
         for i in (0..n).rev() {
             let prog = (done_pos + i) as f64 / total_pos.max(1) as f64;
             let heat = 1.0 + (thermal_end_mult - 1.0) * prog;
-            // Plain K=0
             let mut best = S24_TARGET_MS[0] * heat + dp[i + 1];
-            // DSpark K=1..=7
             let rem = n - i;
             for k in 1..=7.min(rem) {
                 let acc = turn.steps[i].match_len.min(k);
@@ -345,7 +322,6 @@ fn sim_oracle_tok_s(trace: &TraceData, slope: f64, thermal_end_mult: f64) -> f64
                     best = cost;
                 }
             }
-            // N-gram (free draft, verify cost S24_TARGET_MS[k])
             let (ng_k, ng_a) = ng_acc[i];
             if ng_k > 0 {
                 for k in 1..=ng_k {
@@ -369,7 +345,6 @@ fn sim_oracle_tok_s(trace: &TraceData, slope: f64, thermal_end_mult: f64) -> f64
     total_toks as f64 / (total_ms * 1e-3)
 }
 
-/// Drive the CURRENT `AdaptiveSpecPolicy` + `NgramDrafter` exactly as `aegon-abi` does.
 fn sim_policy(trace: &TraceData, slope: f64, noise: NoiseCfg, seed: u64) -> RunMetrics {
     let mut rng = Rng::new(seed);
     let mut policy = AdaptiveSpecPolicy::with_max_k_and_cost_model(MAX_DRAFT_K, DraftCostModel::FixedPass);
@@ -383,7 +358,6 @@ fn sim_policy(trace: &TraceData, slope: f64, noise: NoiseCfg, seed: u64) -> RunM
 
     for (ti, turn) in trace.turns.iter().enumerate() {
         if ti > 0 {
-            // Turn 2 prefill flushes any gathered aux rows and notifies the policy of a new turn.
             if gathered_rows > 0 {
                 let prog = done_pos as f64 / total_pos.max(1) as f64;
                 let d_mult = noise.sample_mult(&mut rng, prog);
@@ -402,7 +376,6 @@ fn sim_policy(trace: &TraceData, slope: f64, noise: NoiseCfg, seed: u64) -> RunM
             let room = MAX_DRAFT_K.min(rem);
             let prog = (done_pos + idx) as f64 / total_pos.max(1) as f64;
 
-            // 1. N-gram check (policy-gated against plain AND active DSpark rate!)
             draft_buf.clear();
             let mut ran_ngram = false;
             if room >= 1 {
@@ -415,7 +388,6 @@ fn sim_policy(trace: &TraceData, slope: f64, noise: NoiseCfg, seed: u64) -> RunM
                     let t_mult = noise.sample_mult(&mut rng, prog);
                     let verify_ms = S24_TARGET_MS[k] * t_mult;
                     let emitted = (1 + acc).min(rem);
-                    // Stashing pending aux rows to gather buffer costs ~pause_plain_extra_ms once per step
                     m.total_ms += verify_ms + noise.pause_plain_extra_ms;
                     gathered_rows += emitted;
                     m.tokens += emitted;
@@ -434,7 +406,6 @@ fn sim_policy(trace: &TraceData, slope: f64, noise: NoiseCfg, seed: u64) -> RunM
                 continue;
             }
 
-            // 2. MTP / DSpark path (recoverable pause!)
             if room >= 1 {
                 let plan = policy.choose_draft_k(room);
                 if plan.k > 0 {
@@ -491,7 +462,6 @@ fn sim_policy(trace: &TraceData, slope: f64, noise: NoiseCfg, seed: u64) -> RunM
                 }
             }
 
-            // 3. Plain decode step (with aux-gather copy overhead while DSpark is attached)
             let t_mult = noise.sample_mult(&mut rng, prog);
             let plain_ms = S24_TARGET_MS[0] * t_mult;
             m.total_ms += plain_ms + noise.pause_plain_extra_ms;
@@ -746,7 +716,6 @@ fn run_policy_simulator() {
         spike_min: 2.0,
         spike_max: 8.0,
         thermal_end_mult: 1.0,
-        // Model realistic S24 Ultra pause aux-gather copy (~0.15 ms/plain step) + wake-up ingest (~0.15 ms/row)
         pause_plain_extra_ms: 0.15,
         pause_wake_ms_per_row: 0.15,
     };
@@ -764,7 +733,6 @@ fn run_policy_simulator() {
         }
     }
 
-    // Thermal drift (1x -> 2x) check at slope = 1.0
     let r_heat_tune = run_suite(&tune, 1.0, noise_heat, num_seeds);
     print_suite(&format!("TUNE THERMAL 1x->2x (slope=1.0, {num_seeds} seeds)"), &r_heat_tune);
     if !only_tune {
@@ -772,7 +740,6 @@ fn run_policy_simulator() {
         print_suite(&format!("HELDOUT THERMAL 1x->2x (slope=1.0, {num_seeds} seeds)"), &r_heat_ho);
     }
 
-    // Worst-case torture traces (256 and 1024 tokens where drafting never pays)
     let torture = vec![
         synthetic_unprofitable_trace("torture_p00_256", 0.0, 256),
         synthetic_unprofitable_trace("torture_p20_256", 0.20, 256),

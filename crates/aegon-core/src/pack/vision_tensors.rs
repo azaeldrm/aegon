@@ -1,10 +1,4 @@
-//! Vision encoder tensors.
-
 use super::*;
-
-// ---------------------------------------------------------------------------
-// Vision encoder packing helpers
-// ---------------------------------------------------------------------------
 
 pub(super) struct PlannedVisionTensor {
     pub(super) name: String,
@@ -53,7 +47,6 @@ pub(super) fn validate_vision_compat(
     Ok(())
 }
 
-/// True if every F32 value in `raw_f32` is finite and converts to F16 with max error < 1e-3 * max_abs.
 fn can_downcast_f32_to_f16(raw_f32: &[u8]) -> bool {
     if raw_f32.is_empty() || raw_f32.len() % 4 != 0 {
         return false;

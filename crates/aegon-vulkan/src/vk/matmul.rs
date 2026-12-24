@@ -1,10 +1,6 @@
-//! Matmul, activation quantizer and FWHT dispatch.
-
 use super::*;
 
 impl VkContext {
-    /// (`n_groups=8`, 8x lane utilization on Gemma 4 `ple_proj`), and register-diet MLP-4 64-lane
-    /// `p_q4_gemv` elsewhere (full `flat16` opt-in via `AEGON_VK_FLAT_GEMV=2`).
     pub fn dispatch_q4_gemv(
         &self,
         slab: &VkBuf,
@@ -43,8 +39,6 @@ impl VkContext {
         )
     }
 
-    /// Smart fused gate+up+GLU Q4_G32 GEMV dispatcher (2-row register-diet MLP-4 default;
-    /// `flat16` opt-in via `AEGON_VK_FLAT_GEMV=2`).
     pub fn dispatch_q4_gemv_glu(
         &self,
         slab: &VkBuf,
@@ -73,7 +67,6 @@ impl VkContext {
         )
     }
 
-    /// Dispatch Q3_G32 (3.500 bpw planar SoA) single-token GEMV (`vk_q3g32_gemv.spv`, 4 rows/WG).
     pub fn cmd_q3g32_gemv(
         &self,
         slab: &VkBuf,
@@ -94,7 +87,6 @@ impl VkContext {
         )
     }
 
-    /// Dispatch fused gate+up+SiLU/GeLU Q3_G32 GEMV (`vk_q3g32_gemv_glu.spv`).
     pub fn cmd_q3g32_gemv_glu(
         &self,
         slab: &VkBuf,
@@ -115,9 +107,6 @@ impl VkContext {
         )
     }
 
-    /// Dispatch INT8 DP4A Q3_G32 GEMM: uses 32x32 tiled (`vk_q3g32_gemm_dp4a_tiled.spv`) for
-    /// `batch >= 8` prefill and 4x4 untiled (`vk_q3g32_gemm_dp4a.spv`) for `batch = 2..7` speculative
-    /// verification (8x higher WG occupancy on Adreno 750!). Falls back to per-token `cmd_q3g32_gemv`.
     pub fn cmd_q3g32_gemm_dp4a_tiled(
         &self,
         slab: &VkBuf,
@@ -185,9 +174,6 @@ impl VkContext {
         }
     }
 
-    /// Dispatch Q2_G32 INT8 DP4A GEMM (`vk_q2g32_gemm_dp4a.spv`: 16 rows x 4 tokens/WG,
-    /// 100% lane utilization on both cols=512 and cols=2048). Falls back cleanly to per-token
-    /// `vk_q2g32_gemv.spv` on Vulkan 1.1 devices without DP4A.
     pub fn cmd_q2g32_gemm_dp4a(
         &self,
         slab: &VkBuf,
@@ -233,8 +219,6 @@ impl VkContext {
         }
     }
 
-    /// Dispatch fused gate+up+SiLU Q2_G32 INT8 DP4A GEMM (`vk_q2g32_gemm_dp4a_glu.spv`:
-    /// 8 rows x 4 tokens/WG). Falls back to per-token `vk_q2g32_gemv_glu.spv` on Vulkan 1.1.
     pub fn cmd_q2g32_gemm_dp4a_glu(
         &self,
         slab: &VkBuf,
@@ -281,8 +265,6 @@ impl VkContext {
         }
     }
 
-    /// Dispatch block-diagonal FP32 FWHT (`had_log2 = 6` -> B=64, `had_log2 = 7` -> B=128).
-    /// No-op if `had_log2 == 0` or `total_elems == 0`. Supports both out-of-place and in-place.
     pub fn cmd_fwht(
         &self,
         x_buf: &VkBuf,
@@ -312,8 +294,6 @@ impl VkContext {
         )
     }
 
-    /// Quantize FP32 activations into `Q8_G32` (`q_buf` + `m_buf`), fusing online FWHT rotation
-    /// into a single dispatch (`vk_quant_act_had.spv`) whenever `had_log2 > 0`.
     pub fn cmd_quant_act(
         &self,
         x_buf: &VkBuf,
@@ -363,7 +343,6 @@ impl VkContext {
         }
     }
 
-    /// Dispatch Q2_G32 (2.500 bpw SoA) single-token GEMV (`vk_q2g32_gemv.spv`, 16 rows/WG).
     pub fn cmd_q2g32_gemv(
         &self,
         slab: &VkBuf,
@@ -384,7 +363,6 @@ impl VkContext {
         )
     }
 
-    /// Dispatch fused gate+up+SiLU/GeLU Q2_G32 GEMV (`vk_q2g32_gemv_glu.spv`).
     pub fn cmd_q2g32_gemv_glu(
         &self,
         slab: &VkBuf,
@@ -405,8 +383,6 @@ impl VkContext {
         )
     }
 
-    /// Dispatch INT8 DP4A Q2_G32 GEMM (32x32 tiled for `batch >= 8`, 4x4 `vk_q2g32_trunk_gemm_dp4a`
-    /// for `batch = 2..7`, per-token `cmd_q2g32_gemv` fallback when DP4A is unavailable).
     pub fn cmd_q2g32_gemm_dp4a_tiled(
         &self,
         slab: &VkBuf,
@@ -473,7 +449,6 @@ impl VkContext {
         }
     }
 
-    /// Dispatch Q2_G64 (2.250 bpw SoA) single-token GEMV (`vk_q2g64_gemv.spv`, 4 rows/WG).
     pub fn cmd_q2g64_gemv(
         &self,
         slab: &VkBuf,
@@ -494,7 +469,6 @@ impl VkContext {
         )
     }
 
-    /// Dispatch fused gate+up+SiLU/GeLU Q2_G64 GEMV (`vk_q2g64_gemv_glu.spv`).
     pub fn cmd_q2g64_gemv_glu(
         &self,
         slab: &VkBuf,
@@ -515,8 +489,6 @@ impl VkContext {
         )
     }
 
-    /// Dispatch INT8 DP4A Q2_G64 GEMM (32x32 tiled for `batch >= 8`, 4x4 for `batch = 2..7`,
-    /// per-token `cmd_q2g64_gemv` fallback when DP4A is unavailable).
     pub fn cmd_q2g64_gemm_dp4a_tiled(
         &self,
         slab: &VkBuf,
@@ -583,10 +555,6 @@ impl VkContext {
         }
     }
 
-    /// Prepare batched input activations (`batch * cols` floats at `x_f32_off`) for a group of matrices
-    /// sharing `had_log2`. When all matrices use DP4A (the standard path), fuses FWHT + Q8_G32 quant
-    /// into ONE `vk_quant_act_had` dispatch with zero extra FP32 DRAM round-trip.
-    /// Returns the f32 offset to pass to `dispatch_mat_gemm` for any non-DP4A fallback consumer.
     pub fn prepare_batch_input(
         &self,
         act_buf: &VkBuf,
@@ -609,12 +577,10 @@ impl VkContext {
             }
             Ok(x_f32_off)
         } else if any_dp4a && !any_f32 {
-            // Hot path: fuse FWHT + Q8_G32 quant into a single dispatch!
             self.cmd_quant_act(act_buf, q_buf, m_buf, x_f32_off, 0, 0, total_elems, had_log2)?;
             self.barrier();
             Ok(x_f32_off)
         } else {
-            // Fallback path when at least one consumer needs rotated FP32 (e.g. non-DP4A or Q4 F16 GEMM)
             self.cmd_fwht(act_buf, act_buf, x_f32_off, rot_f32_off, total_elems, had_log2)?;
             self.barrier();
             if any_dp4a {
@@ -625,7 +591,6 @@ impl VkContext {
         }
     }
 
-    /// Unified mixed-precision batched GEMM dispatcher (`Q4_G32`, `Q3_G32`, `Q2_G32`, `Q2_G64`).
     pub fn dispatch_mat_gemm(
         &self,
         slab: &VkBuf,
@@ -788,7 +753,6 @@ impl VkContext {
         }
     }
 
-    /// Unified mixed-precision single-token GEMV dispatcher (`Q4_G32`, `Q3_G32`, `Q2_G32`, `Q2_G64`).
     pub fn dispatch_mat_gemv(
         &self,
         slab: &VkBuf,
@@ -867,8 +831,6 @@ impl VkContext {
         }
     }
 
-    /// Unified mixed-precision fused gate+up+GLU dispatcher (`Q4_G32`, `Q3_G32`, `Q2_G32`, `Q2_G64`,
-    /// or safe mixed fallback).
     pub fn dispatch_mat_gemv_glu(
         &self,
         slab: &VkBuf,

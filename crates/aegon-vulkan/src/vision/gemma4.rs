@@ -1,5 +1,3 @@
-//! Gemma 4 Vulkan vision encoder (`gemma4v`).
-
 use std::time::Instant;
 
 use aegon_core::quant::f16_to_f32;
@@ -64,7 +62,7 @@ struct Gemma4Layer {
 
 pub(crate) struct Gemma4VulkanVision {
     cfg: VisionConfig,
-    weights_ref: VisionWeights, // mmap-backed reference for reading only active pos_embd rows
+    weights_ref: VisionWeights,
     pos_size: usize,
     w_slabs: Vec<VkBuf>,
     param_buf: VkBuf,
@@ -97,7 +95,6 @@ impl Gemma4VulkanVision {
             ));
         }
         let pos_size = pos_dims[1];
-        // Validate raw tensor accessibility up front.
         let _ = weights.raw("v.position_embd.weight")?;
 
         let mut f16_sb = F16SlabBuilder::new(vk);
@@ -263,7 +260,6 @@ impl Gemma4VulkanVision {
         let n_out = grid_w * grid_h;
         let patch_dim = 3 * p * p;
 
-        // Precompute RoPE table [n_patches, hd] + active 2D pos embeddings [(pw + ph), h].
         let rope_data = precompute_gemma4_rope_packed(pw, ph, hd, self.cfg.rope_theta());
         let pos_xy = self.read_active_pos_xy(pw, ph)?;
         let pos_xy_off_f32 = rope_data.len();
@@ -348,7 +344,6 @@ impl Gemma4VulkanVision {
             vk.barrier_transfer();
         }
 
-        // Extract raster patches [3, H, W] -> [n_patches, 3*p*p], project, add 2D position embd.
         dispatch_elem(
             vk,
             pipes,
@@ -425,7 +420,6 @@ impl Gemma4VulkanVision {
         for (il, layer) in self.layers.iter().enumerate() {
             start_batch(&mut batch_open)?;
 
-            // ln1: hidden -> norm
             dispatch_norm(
                 vk,
                 pipes,
@@ -445,7 +439,6 @@ impl Gemma4VulkanVision {
             )?;
             vk.barrier();
 
-            // Q, K, V read norm_buf and write disjoint slices of buf_aux1 (no inter-GEMM barriers).
             for (proj, y_off) in [
                 (layer.attn_q, q_off),
                 (layer.attn_k, k_off),
@@ -470,7 +463,6 @@ impl Gemma4VulkanVision {
             }
             vk.barrier();
 
-            // Fused per-head Q/K RMSNorm + 2D RoPE and unscaled V RMSNorm in-place on buf_aux1.
             vk.dispatch_ranges(
                 &pipes.gemma4_qkv_norm_rope,
                 &[
@@ -495,9 +487,6 @@ impl Gemma4VulkanVision {
             )?;
             vk.barrier();
 
-            // Bidirectional FlashAttention (scale 1.0): buf_aux1 -> buf_aux2.
-            // Keep attention in FP32 because Gemma 4 uses scale 1.0 where FP16 Q*K rounding
-            // gets exponentially amplified by softmax.
             dispatch_attn(
                 vk,
                 pipes,
@@ -522,7 +511,6 @@ impl Gemma4VulkanVision {
             )?;
             vk.barrier();
 
-            // attn_out: buf_aux2 -> buf_norm.
             dispatch_gemm(
                 vk,
                 pipes,
@@ -541,7 +529,6 @@ impl Gemma4VulkanVision {
             )?;
             vk.barrier();
 
-            // attn_post_norm + residual add into hidden.
             dispatch_norm(
                 vk,
                 pipes,
@@ -561,7 +548,6 @@ impl Gemma4VulkanVision {
             )?;
             vk.barrier();
 
-            // ln2: hidden -> norm.
             dispatch_norm(
                 vk,
                 pipes,
@@ -581,7 +567,6 @@ impl Gemma4VulkanVision {
             )?;
             vk.barrier();
 
-            // ffn_gate (buf_aux1) and ffn_up (buf_aux2) both read buf_norm (no barrier between).
             dispatch_gemm(
                 vk,
                 pipes,
@@ -616,7 +601,6 @@ impl Gemma4VulkanVision {
             )?;
             vk.barrier();
 
-            // gelu_pytorch_tanh(gate) * up in-place on buf_aux1.
             dispatch_elem(
                 vk,
                 pipes,
@@ -639,7 +623,6 @@ impl Gemma4VulkanVision {
             )?;
             vk.barrier();
 
-            // ffn_down: buf_aux1 -> buf_norm.
             dispatch_gemm(
                 vk,
                 pipes,
@@ -658,7 +641,6 @@ impl Gemma4VulkanVision {
             )?;
             vk.barrier();
 
-            // ffn_post_norm + residual add into hidden.
             dispatch_norm(
                 vk,
                 pipes,
@@ -690,7 +672,6 @@ impl Gemma4VulkanVision {
             }
         }
 
-        // Spatial merge x merge average pooling scaled by sqrt(h) (+ optional std_bias/std_scale).
         start_batch(&mut batch_open)?;
         let (has_std, sb_off, ss_off) = match (self.std_bias_off, self.std_scale_off) {
             (Some(b), Some(s)) => (1u32, b, s),
@@ -725,7 +706,6 @@ impl Gemma4VulkanVision {
             start_batch(&mut batch_open)?;
         }
 
-        // Unscaled RMSNorm -> mm.input_projection.
         dispatch_norm(
             vk,
             pipes,
@@ -791,8 +771,6 @@ impl Gemma4VulkanVision {
     }
 }
 
-/// Packed Gemma 4 2D axial RoPE table `[pw * ph, head_dim]`:
-/// per token `[cos_x (quarter), sin_x (quarter), cos_y (quarter), sin_y (quarter)]`.
 fn precompute_gemma4_rope_packed(pw: usize, ph: usize, head_dim: usize, theta: f32) -> Vec<f32> {
     let spatial_dim = head_dim / 2;
     let quarter = head_dim / 4;

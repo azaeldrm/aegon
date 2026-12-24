@@ -1,6 +1,3 @@
-//! The batched recurrent kernels used for decode and draft checking must give the
-//! same result as the prefill kernels, on every GPU (some drivers miscompile them).
-
 use aegon_vulkan::ops::{ConvSiluPush, ConvSiluVerifyPush, DeltaNetPush, DeltaNetVerifyPush};
 use aegon_vulkan::vk::{VkBuf, VkContext};
 
@@ -27,7 +24,6 @@ fn read(b: &VkBuf, n: usize) -> Vec<f32> {
     unsafe { std::slice::from_raw_parts(b.mapped as *const f32, n) }.to_vec()
 }
 
-/// Largest difference relative to the largest reference value.
 fn rel_err(what: &str, reference: &[f32], got: &[f32]) -> f32 {
     let peak = reference.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let (mut worst, mut at) = (0.0f32, 0);

@@ -1,10 +1,5 @@
-//! Checking a config, and working out memory, context and expert slot budgets.
-
 use super::*;
 
-/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
-/// Validate that `cfg` fits the fixed `g_l2_scratch` and `g_q4_*` buffers in the
-/// Hexagon v75 Qwen4 MoE trunk (`run_qwen4_trunk_inplace`) and expert kernels.
 pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), String> {
     if cfg.num_hidden_layers == 0 {
         return Err("Hexagon Qwen4 MoE requires num_hidden_layers > 0".into());
@@ -291,10 +286,6 @@ fn qwen4_moe_static_weight_breakdown(
     })
 }
 
-/// Largest Qwen4 MoE context (multiple of 256) whose mapped DSP memory fits inside
-/// [`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`] together with weights, DeltaNet verify snapshots,
-/// `StepLinkMem`, minimum expert cache ([`MOE_MIN_EXPERT_CACHE_BYTES`]), `drafter_reserve_bytes`,
-/// and the commit `737e722` dynamic VA reserve. Metadata-only (zero weight reads or allocations).
 pub fn max_hexagon_ctx(
     weights: &WeightSource,
     fmt: KvFormat,
@@ -327,9 +318,6 @@ pub fn max_hexagon_ctx(
     }))
 }
 
-/// Largest Qwen4 MoE context (multiple of 256, `<= max_hexagon_ctx(weights, fmt, 0)`) for which
-/// DSP `lm_head` mapping is attempted. Qwen4 MoE always maps eligible DSP `lm_head` across all
-/// fitting contexts, so this equals [`max_hexagon_ctx`] when `lm_head` is DSP-eligible.
 pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usize, String> {
     let cfg = weights.load_qwen4_moe_config()?;
     validate_qwen4_moe_hexagon_config(&cfg)?;
@@ -340,9 +328,6 @@ pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usiz
     max_hexagon_ctx(weights, fmt, 0)
 }
 
-/// Metadata-only estimate of `(cache_slots, total_model_experts, slot_stride)` for Qwen4 MoE at
-/// `(max_ctx, fmt)` inside [`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`], subtracting only the KV cost of
-/// `max_ctx` plus the commit `737e722` dynamic VA reserve.
 pub fn estimate_qwen4_moe_expert_slots(
     weights: &WeightSource,
     max_ctx: usize,
@@ -381,8 +366,6 @@ pub fn estimate_qwen4_moe_expert_slots(
     Ok((slots, wb.total_model_experts, wb.slot_stride as usize))
 }
 
-/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
-/// [`Qwen4MoeHexagonModel`] plus its active [`Qwen4MoeHexagonSession`] for an explicit [`KvFormat`].
 pub fn planned_qwen4_moe_hexagon_bytes_with_format(
     weights: &WeightSource,
     max_ctx: usize,
@@ -402,8 +385,6 @@ pub fn planned_qwen4_moe_hexagon_bytes_with_format(
     static_total = static_total.saturating_add(align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096));
     let va_reserve = compute_dsp_dynamic_va_reserve(&cfg, spec_on) as u64;
 
-    // Expert cache planned size: bounded by 32-bit CDSP VA window (minus dynamic VA reserve),
-    // explicit env budget, and available system RAM (avail - margin - static), floored at minimum slots.
     let cache_bytes = if wb.max_expert_bytes > 0 {
         let va_rem = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
             .saturating_sub(static_total.saturating_add(va_reserve));
@@ -447,9 +428,6 @@ pub fn planned_qwen4_moe_hexagon_bytes_with_format(
     Ok(static_total.saturating_add(cache_bytes))
 }
 
-/// [`Qwen4MoeHexagonModel`] plus its active [`Qwen4MoeHexagonSession`] (40-layer trunk slabs,
-/// optional `lm_head`, KV/DeltaNet state, verify snapshots, `StepLinkMem`, and expert cache).
-/// Performs zero FastRPC or `rpcmem` allocations.
 pub fn planned_qwen4_moe_hexagon_bytes(
     weights: &WeightSource,
     max_ctx: usize,

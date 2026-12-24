@@ -1,5 +1,3 @@
-//! Token sampler (greedy argmax, temperature, top-k, top-p nucleus) with xorshift64*.
-
 pub struct Sampler {
     pub temperature: f32,
     pub top_k: usize,
@@ -68,7 +66,6 @@ impl Sampler {
             *v *= inv_sum;
         }
 
-        // Top-p cutoff
         let mut cut = cands.len();
         if self.top_p > 0.0 && self.top_p < 1.0 {
             let mut cum = 0.0f32;

@@ -1,6 +1,3 @@
-//! Zero-SDK, zero-dependency Vulkan 1.1 Compute backend (`dlopen("libvulkan.so")`).
-//! Targets Qualcomm Adreno 750, MediaTek Mali-G710, and desktop Linux Vulkan GPUs.
-
 pub mod dspark_vk;
 pub mod gemma4_vk;
 pub mod mtp_gemma4_vk;

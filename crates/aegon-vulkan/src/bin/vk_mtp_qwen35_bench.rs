@@ -1,11 +1,3 @@
-//! Standalone GPU Qwen3.5 MTP drafter benchmark (`vk_mtp_qwen35_bench`).
-//!
-//! Requires zero model files: synthesizes exact Qwen3.5-2B (`H=2048, inter=6144, 8/2 heads`)
-//! and Qwen3.5-4B (`H=2560, inter=9216, 16/4 heads`) drafter shapes, realistic multi-chunk
-//! Q4_G32 target `lm_head` slabs (`vocab=248320`), and own Q8_G32 KV cache, then reports
-//! latency for `k = 1, 3, 5, 8` (plus batched `commit(3) + draft(k)` and 256-token prompt fill,
-//! with per-stage GPU timestamps when `AEGON_VK_PROFILE=1`).
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -238,11 +230,9 @@ fn bench_variant(
         read_kgsl_clk(),
     );
 
-    // Measure 256-token batched prompt fill once.
     {
         let p_toks: Vec<u32> = (0..257).map(|i| (i * 19 + 3) as u32).collect();
         let p_hids: Vec<f32> = (0..257 * h).map(|i| ((i as f32) * 0.03).sin() * 0.3).collect();
-        // Warmup
         drafter.prefill_prompt(&p_toks, &p_hids, 256).unwrap();
         let mut samples = Vec::with_capacity(5);
         for _ in 0..5 {
@@ -253,7 +243,6 @@ fn bench_variant(
         println!("  prompt_fill(256): wall med={:.3} ms", median(samples));
     }
 
-    // Re-register extra IDs after prefill_prompt reset.
     let register_extra = |d: &mut Qwen35MtpVulkanDrafter| {
         for i in 0..n_extra_hist {
             d.record_history_token((shortlist_n + i * 37) as u32);
@@ -268,7 +257,6 @@ fn bench_variant(
     }
 
     for &kv_len in kv_lens {
-        // Fill KV to kv_len once.
         let p_toks: Vec<u32> = (0..kv_len + 1).map(|i| (i * 13 + 1) as u32 % 16384).collect();
         let p_hids: Vec<f32> = (0..(kv_len + 1) * h).map(|i| ((i as f32) * 0.05).cos() * 0.25).collect();
         drafter.prefill_prompt(&p_toks, &p_hids, kv_len).unwrap();
@@ -324,7 +312,6 @@ fn bench_variant(
             }
         }
 
-        // Also report batched commit(3) + draft(k=3) in ONE submit at kv_len=512.
         if kv_len == 512 {
             let mut wall_c = Vec::with_capacity(iters);
             let mut gpu_c = Vec::with_capacity(iters);

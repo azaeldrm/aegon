@@ -1,15 +1,3 @@
-//! 100%-GPU Vulkan Compute DSpark parallel block speculative drafter (`DSparkVulkanDrafter`).
-//!
-//! Executes on the target `Qwen35VulkanModel`'s `VkContext`:
-//! - Context update (`fc -> hidden_norm -> 5x (k_proj/v_proj + k_norm + RoPE -> Q8_G32 KV)`) runs
-//!   directly from the target's on-device aux-hidden buffer with zero host readback, and is fused
-//!   into the draft pass's single Vulkan command buffer submission.
-//! - 5-layer pre-norm Qwen3-style draft block with bidirectional Q8_G32 attention over `0..P+g`.
-//! - Borrows the target model's `lm_chunks` on GPU (zero extra VRAM) and caches the constant mask
-//!   embedding on device (only the 1-row `anchor` embedding is copied per draft).
-//! - Fused GPU Markov walk + confidence head (`Q8_G32` `markov_w1`/`markov_w2`), reading back only
-//!   `k_keep` token IDs and confidences.
-
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
@@ -42,8 +30,6 @@ const SPV_MTP_Q8_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_mtp_
 const MAX_AUX_CHUNK: usize = 64;
 const MARKOV_S1_BLOCKS: u32 = 256;
 
-/// Weight quantization format for `DSparkVulkanDrafter`'s `fc` and 5 transformer layers.
-/// `markov_w1` and `markov_w2` are always stored in `Q8_G32` for acceptance fidelity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DSparkGpuQuant {
     Q4G32,
@@ -67,7 +53,6 @@ impl DSparkGpuQuant {
     }
 }
 
-/// Detailed GPU draft output (for reference verification against `ref/dspark/ref/`).
 pub struct DSparkGpuDraftDetailed {
     pub tokens: Vec<u32>,
     pub conf_logits: Vec<f32>,
@@ -75,7 +60,6 @@ pub struct DSparkGpuDraftDetailed {
     pub base_logits: Vec<f32>,
 }
 
-/// Phase timing breakdown (in milliseconds) from `draft_profiled`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DSparkGpuTiming {
     pub ctx_ms: f64,
@@ -174,7 +158,6 @@ struct PendingDevAux {
     buf_size: usize,
 }
 
-/// GPU Vulkan Compute runner for 5-layer DSpark parallel block speculative drafters.
 pub struct DSparkVulkanDrafter {
     pub cfg: DSparkConfig,
     pub quant: DSparkGpuQuant,
@@ -197,10 +180,8 @@ pub struct DSparkVulkanDrafter {
     markov_w2_slab: VkBuf,
     markov_w2: Q8MatLoc,
 
-    // Pre-uploaded constant mask embeddings [(block_size - 1) * hidden_size]
     mask_dev_buf: VkBuf,
 
-    // Context Q8_G32 KV cache (allocated lazily on first context ingest)
     ctx_kv_bufs: Vec<VkBuf>,
     kv_cap: usize,
     kv_q8_words: usize,
@@ -211,15 +192,11 @@ pub struct DSparkVulkanDrafter {
     kv_v_sc: u32,
     ctx_len: usize,
     pending_dev_aux: Option<PendingDevAux>,
-    // Lazily allocated device-local staging buffer for gathering aux rows across
-    // consecutive non-draft steps (pause, N-gram, plain refresh) so `fc + 5x k/v`
-    // runs in one batched pass on wake-up instead of B=1 per plain step.
     aux_gather_buf: Option<VkBuf>,
     aux_gather_cap: usize,
     aux_gather_start_pos: usize,
     aux_gather_count: usize,
 
-    // Device scratch & tiny host-visible IO buffer
     act_buf: VkBuf,
     batch_q: VkBuf,
     batch_m: VkBuf,
@@ -227,7 +204,6 @@ pub struct DSparkVulkanDrafter {
     io_buf: VkBuf,
     aux_upload_buf: Option<VkBuf>,
 
-    // f32/u32 offsets inside act_buf (16-float aligned)
     off_h: u32,
     off_norm: u32,
     off_q: u32,
@@ -248,7 +224,6 @@ pub struct DSparkVulkanDrafter {
     off_s1_val: u32,
     off_s1_idx: u32,
 
-    // Offsets inside io_buf (in f32/u32 elements)
     io_anchor_f32: u32,
     io_tok_u32: u32,
     io_conf_logit_f32: u32,
@@ -304,10 +279,8 @@ fn push_dspark_mat(
 }
 
 impl DSparkVulkanDrafter {
-    /// Default on-device weight quantization for DSpark transformer layers (`Q4_G32`; Markov head stays `Q8_G32`).
     pub const RECOMMENDED_QUANT: DSparkGpuQuant = DSparkGpuQuant::Q4G32;
 
-    /// Load a DSpark draft model from `dir` on the target `Qwen35VulkanModel`'s `VkContext`.
     pub fn load_for_target(
         dir: impl AsRef<Path>,
         target_model: Arc<Qwen35VulkanModel>,
@@ -359,14 +332,12 @@ impl DSparkVulkanDrafter {
             Ok(slabs.len())
         };
 
-        // 1. Pack fc, hidden_norm, final_norm
         let fc_need = mat_packed_bytes(quant, hs, aux_dim) + 2 * f32_packed_bytes(hs);
         let fc_slab_idx = flush_if_needed(&mut slabs, &mut sb, fc_need)?;
         let fc_mat = push_dspark_mat(&mut sb, &loader, DSparkTensor::Fc, quant, num_threads)?;
         let hidden_norm_f32 = sb.push_f32_slice(&loader.read_vector_f32(DSparkTensor::HiddenNorm)?);
         let final_norm_f32 = sb.push_f32_slice(&loader.read_vector_f32(DSparkTensor::Norm)?);
 
-        // 2. Pack all draft transformer layers into <= 112 MiB slabs
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let attn_need = f32_packed_bytes(hs)
@@ -440,7 +411,6 @@ impl DSparkVulkanDrafter {
             slabs.push(sb.upload(vk)?);
         }
 
-        // 3. Pack markov_w1 (Q8_G32) + confidence head (F32) into markov_w1_slab, and markov_w2 (Q8_G32) into markov_w2_slab
         let (w1_bytes, w1_r, w1_c) =
             loader.quantize_matrix_q8_g32(DSparkTensor::MarkovW1, num_threads)?;
         let conf_w = loader.read_vector_f32(DSparkTensor::ConfWeight)?;
@@ -470,7 +440,6 @@ impl DSparkVulkanDrafter {
             }
         }
 
-        // 4. Pre-upload constant mask embeddings [(g - 1) * hs] once using target's embedding table
         let mut mask_row = vec![0.0f32; hs];
         target_model.weights.lookup_row_f32(
             "token_embd.weight",
@@ -486,7 +455,6 @@ impl DSparkVulkanDrafter {
         }
         let mask_dev_buf = vk.upload_device_buffer(&mask_blob)?;
 
-        // 5. Compute lazy KV geometry (allocated on first ingest/draft)
         let kv_cap = max_ctx + g;
         let kv_q8_words = kv_cap * (kv_dim / 4);
         let kv_sc_words = kv_cap * (kv_dim / 64);
@@ -502,7 +470,6 @@ impl DSparkVulkanDrafter {
             ));
         }
 
-        // 6. Allocate compact device scratch & host IO buffers
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
         let bmax = MAX_AUX_CHUNK.max(g);
         let mut cur = 0u32;
@@ -617,7 +584,6 @@ impl DSparkVulkanDrafter {
         })
     }
 
-    /// Total device bytes held by DSpark weight slabs (including Markov Q8 w1/w2 & mask embedding).
     pub fn device_weight_bytes(&self) -> usize {
         self.slabs.iter().map(|s| s.size).sum::<usize>()
             + self.markov_w1_slab.size
@@ -625,7 +591,6 @@ impl DSparkVulkanDrafter {
             + self.mask_dev_buf.size
     }
 
-    /// Maximum single weight storage buffer size (strictly `<= 112 MiB`).
     pub fn max_slab_bytes(&self) -> usize {
         self.slabs
             .iter()
@@ -635,7 +600,6 @@ impl DSparkVulkanDrafter {
             .unwrap_or(0)
     }
 
-    /// Q8_G32 context KV bytes required for `ctx` positions across all draft layers.
     pub fn kv_bytes_for_ctx(&self, ctx: usize) -> usize {
         let cap = ctx + self.cfg.block_size;
         let kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
@@ -644,12 +608,10 @@ impl DSparkVulkanDrafter {
         self.cfg.num_hidden_layers * 2 * (q8_w + sc_w) * 4
     }
 
-    /// Device bytes currently allocated for lazy context KV buffers (`0` before first ingest).
     pub fn kv_allocated_bytes(&self) -> usize {
         self.ctx_kv_bufs.iter().map(|b| b.size).sum()
     }
 
-    /// Number of committed context positions currently tracked (including gathered and deferred ranges).
     #[inline]
     pub fn ctx_len(&self) -> usize {
         if let Some(p) = self.pending_dev_aux {
@@ -661,7 +623,6 @@ impl DSparkVulkanDrafter {
         }
     }
 
-    /// Number of aux rows currently staged in the device gather buffer (waiting for batched ingest).
     #[inline]
     pub fn gathered_aux_rows(&self) -> usize {
         self.aux_gather_count
@@ -711,9 +672,6 @@ impl DSparkVulkanDrafter {
         Ok(())
     }
 
-    /// Defer a target device aux-hidden range so it is fused into the next `draft()` submission
-    /// (zero extra Vulkan submits!). Caller MUST call `flush_pending_aux()` before overwriting the
-    /// target's aux device buffer on a non-draft step (plain/N-gram/Turn-2 prefill).
     pub fn defer_device_aux(
         &mut self,
         start_pos: usize,
@@ -761,9 +719,6 @@ impl DSparkVulkanDrafter {
         Ok(())
     }
 
-    /// Copy any deferred target device aux rows into the drafter's device-local gather buffer
-    /// (avoiding B=1 `fc + 5x k/v` passes across consecutive plain or N-gram steps).
-    /// When the gather buffer fills up, it flushes in one batched pass.
     pub fn stash_pending_aux(&mut self) -> Result<(), String> {
         let Some(p) = self.pending_dev_aux.take() else {
             return Ok(());
@@ -800,8 +755,6 @@ impl DSparkVulkanDrafter {
         Ok(())
     }
 
-    /// Ingest all rows currently staged in `aux_gather_buf` into the drafter's KV cache in
-    /// batched chunks of up to `MAX_AUX_CHUNK` rows.
     pub fn flush_gathered_aux(&mut self) -> Result<(), String> {
         if self.aux_gather_count == 0 {
             return Ok(());
@@ -836,8 +789,6 @@ impl DSparkVulkanDrafter {
         Ok(())
     }
 
-    /// Flush any gathered and deferred target device aux ranges immediately (must be called before
-    /// the target overwrites `aux_verify_dev` on Turn-2 prefill or external ingest).
     pub fn flush_pending_aux(&mut self) -> Result<(), String> {
         if self.aux_gather_count > 0 {
             self.flush_gathered_aux()?;
@@ -848,7 +799,6 @@ impl DSparkVulkanDrafter {
         self.ingest_aux_device_with_size(p.start_pos, p.count, p.handle, p.byte_offset, p.buf_size)
     }
 
-    /// Immediately ingest `count` aux-hidden rows from an on-device F32 buffer (zero readback).
     pub fn ingest_aux_device(
         &mut self,
         start_pos: usize,
@@ -897,8 +847,6 @@ impl DSparkVulkanDrafter {
         Ok(())
     }
 
-    /// Ingest `count` aux-hidden rows from a host `f32` slice (`[count, aux_dim]`, e.g. for tests
-    /// against PyTorch `aux.f32` or cross-device fallback).
     pub fn ingest_aux_host(
         &mut self,
         start_pos: usize,
@@ -1047,7 +995,6 @@ impl DSparkVulkanDrafter {
             "DSparkVulkanDrafter borrowed aux buf_size={buf_size} smaller than required range"
         );
 
-        // Borrow target's VkBuffer handle for the duration of this command recording (never freed).
         let aux_ref = VkBuf {
             buffer: handle,
             memory: 0,
@@ -1055,7 +1002,6 @@ impl DSparkVulkanDrafter {
             mapped: ptr::null_mut(),
         };
 
-        // 1. fc(aux -> off_ctx_raw)
         let fc_slab = &self.slabs[self.fc_slab_idx];
         let mut pre_q = false;
         if matches!(self.fc_mat, DMat::Q4(_)) && b_u > 8 {
@@ -1091,7 +1037,6 @@ impl DSparkVulkanDrafter {
         )?;
         vk.barrier();
 
-        // 2. hidden_norm(off_ctx_raw -> off_ctx)
         vk.dispatch(
             &vk.p_rmsnorm,
             &[&self.act_buf, fc_slab, &self.act_buf],
@@ -1108,7 +1053,6 @@ impl DSparkVulkanDrafter {
         )?;
         vk.barrier();
 
-        // 3. All 5 layers' k_proj + v_proj in ONE parallel wave (1 prepare_batch_input + 1 barrier!)
         let mut kv_pre_q = false;
         if b_u > 8 {
             if let Some(DMat::Q4(ms)) = self.layers.first().map(|l| l.k_proj) {
@@ -1163,7 +1107,6 @@ impl DSparkVulkanDrafter {
         }
         vk.barrier();
 
-        // 4. All 5 layers' k_norm + RoPE + Q8_G32 KV write into ctx_kv_bufs[l] at start_pos in ONE wave!
         let n_kv_u = c.num_key_value_heads as u32;
         let hd_u = c.head_dim as u32;
         for (l, layer) in self.layers.iter().enumerate() {
@@ -1208,8 +1151,6 @@ impl DSparkVulkanDrafter {
         Ok(())
     }
 
-    /// Run one parallel DSpark block pass (fusing any deferred context update into the same single
-    /// Vulkan submission) and output up to `k_max.min(block_size)` draft tokens and probabilities.
     pub fn draft(
         &mut self,
         anchor_token: u32,
@@ -1220,8 +1161,6 @@ impl DSparkVulkanDrafter {
         self.draft_impl(anchor_token, k_max, out_tokens, out_confidence, None, None)
     }
 
-    /// Run one full DSpark block pass returning tokens, raw confidence logits, confidence
-    /// probabilities, and `base_logits` (`[k_keep * vocab_size]`) for reference verification.
     pub fn draft_detailed(
         &mut self,
         anchor_token: u32,
@@ -1247,8 +1186,6 @@ impl DSparkVulkanDrafter {
         })
     }
 
-    /// Measure per-phase GPU wall time (context update, 5 draft layers, target lm_head, Markov walk)
-    /// by running with GPU timestamps if enabled or synchronized phase checkpoints (for benchmarks).
     pub fn draft_profiled(
         &mut self,
         anchor_token: u32,
@@ -1284,21 +1221,18 @@ impl DSparkVulkanDrafter {
         }
         let vk = Arc::clone(&self.target_model.vk);
 
-        // Phase 1: 5 draft layers
         let t1 = std::time::Instant::now();
         vk.begin_batch()?;
         self.record_block_layers_cmds(self.ctx_len)?;
         vk.submit_and_wait()?;
         let layers_ms = t1.elapsed().as_secs_f64() * 1e3;
 
-        // Phase 2: target lm_head
         let t2 = std::time::Instant::now();
         vk.begin_batch()?;
         self.record_lm_head_cmds(k_keep)?;
         vk.submit_and_wait()?;
         let head_ms = t2.elapsed().as_secs_f64() * 1e3;
 
-        // Phase 3: Markov walk + confidences
         let t3 = std::time::Instant::now();
         vk.begin_batch()?;
         self.record_markov_cmds(anchor_token, k_keep)?;
@@ -1333,7 +1267,6 @@ impl DSparkVulkanDrafter {
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let total_kv = (p_ctx + g) as u32;
 
-        // Assemble block input [anchor_emb, mask_emb * (g - 1)] into act_buf[off_h]
         vk.cmd_copy(
             &self.io_buf,
             self.io_anchor_f32 as usize * 4,
@@ -1352,7 +1285,6 @@ impl DSparkVulkanDrafter {
         }
         vk.barrier_transfer();
 
-        // Layer 0 input_layernorm (subsequent layers fuse into prior layer's FFN residual add!)
         if let Some(l0) = self.layers.first() {
             vk.dispatch(
                 &vk.p_rmsnorm,
@@ -1377,10 +1309,6 @@ impl DSparkVulkanDrafter {
             let mlp_down_slab = &self.slabs[layer.mlp_down_slab_idx];
             let kvb = &self.ctx_kv_bufs[l_idx];
 
-            // 1. Q, K, V projections
-            // For Q4 with g <= 16 (covers MiniCPM5 g=7 and LFM2.5 g=9), chunk into <= 8 via
-            // dispatch_mat_verify (dp4a_b8 + dp4a[1]) rather than the M=64 prefill GEMM, which
-            // wastes tile compute on g=9. Grouping Q/K/V per chunk reuses verify activation quant.
             if matches!(layer.q_proj, DMat::Q4(_)) && g_u <= 16 {
                 let mut t_off = 0u32;
                 while t_off < g_u {
@@ -1437,7 +1365,6 @@ impl DSparkVulkanDrafter {
             }
             vk.barrier();
 
-            // 2. Q/K RMSNorm + RoPE (pos = P..P+g-1) + temporary block K/V write at kv_slot = P
             vk.dispatch(
                 &vk.p_qknorm_rope_q8,
                 &[&self.act_buf, attn_slab, &self.act_buf, kvb],
@@ -1472,7 +1399,6 @@ impl DSparkVulkanDrafter {
             )?;
             vk.barrier();
 
-            // 3. Bidirectional GQA-shared FlashDecoding attention over 0..P+g (no causal mask)
             let g_ratio = c.num_attention_heads / c.num_key_value_heads;
             let gh = (g_ratio as u32).min(4);
             let n_hg = ((g_ratio as u32) + gh - 1) / gh;
@@ -1535,7 +1461,6 @@ impl DSparkVulkanDrafter {
                 vk.barrier();
             }
 
-            // 4. o_proj
             if let DMat::Q4(om) = layer.o_proj {
                 if g_u <= 16 {
                     let mut t_off = 0u32;
@@ -1567,7 +1492,6 @@ impl DSparkVulkanDrafter {
             }
             vk.barrier();
 
-            // 5. Fused residual add (h += o) + post_attention_layernorm
             vk.dispatch(
                 &vk.p_rmsnorm_fuse,
                 &[&self.act_buf, attn_slab, mlp_gu_slab],
@@ -1588,7 +1512,6 @@ impl DSparkVulkanDrafter {
             )?;
             vk.barrier();
 
-            // 6. SwiGLU FFN: gate + up + SiLU
             match (layer.gate_proj, layer.up_proj) {
                 (DMat::Q4(gm), DMat::Q4(um)) if g_u <= 16 => {
                     let mut t_off = 0u32;
@@ -1661,7 +1584,6 @@ impl DSparkVulkanDrafter {
                 }
             }
 
-            // 7. down_proj
             if let DMat::Q4(dm) = layer.down_proj {
                 if g_u <= 16 {
                     let mut t_off = 0u32;
@@ -1693,7 +1615,6 @@ impl DSparkVulkanDrafter {
             }
             vk.barrier();
 
-            // 8. Fused residual add (h += o) + next layer input_layernorm (or final norm on last layer)
             let (next_w2_slab, next_w2_off) = if l_idx + 1 < self.layers.len() {
                 let nl = &self.layers[l_idx + 1];
                 (&self.slabs[nl.attn_slab_idx], nl.input_ln_f32)
@@ -1890,8 +1811,6 @@ impl DSparkVulkanDrafter {
         }
 
         let vk = Arc::clone(&self.target_model.vk);
-        // If gathered rows exist alongside a pending target slice (or exceed one chunk), flush the
-        // gathered buffer first; otherwise fuse <= MAX_AUX_CHUNK gathered rows directly into draft().
         if self.aux_gather_count > 0
             && (self.pending_dev_aux.is_some() || self.aux_gather_count > MAX_AUX_CHUNK)
         {
@@ -1914,7 +1833,6 @@ impl DSparkVulkanDrafter {
             None
         };
 
-        // ONE single Vulkan command buffer submission for pending context update + 5 layers + lm_head + Markov walk!
         let rec_res = (|| -> Result<(), String> {
             vk.begin_batch()?;
             if let Some((start_pos, count, handle, byte_offset, buf_size)) = pending {

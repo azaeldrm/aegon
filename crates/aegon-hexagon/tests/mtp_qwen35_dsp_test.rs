@@ -1,15 +1,3 @@
-//! Host HVX emulator & parity tests for the Hexagon Qwen3.5 MTP drafter (Method 31).
-//!
-//! Compiles the exact `AEGON_TOP2_BEGIN..END` and `AEGON_MTP_QWEN35_BEGIN..END` C blocks from
-//! `dsp/aegon_dsp/aegon_dsp_skel.c` through `dsp/aegon_dsp/hvx_host_emu.h` with the same
-//! `-O3 -fno-math-errno -fno-trapping-math -ffinite-math-only` flags used for `libaegon_dsp_skel.so`,
-//! and verifies:
-//! 1. `mtp_dequant_q4_row` matches `aegon_core::quant::dequantize_row_q4_g32` bit-for-bit.
-//! 2. `mtp_shortlist_sum_exp_slice` + `aegon_top2_update_slice` + `extra_ids` merge match the CPU
-//!    reference across ties, duplicates, out-of-range IDs, NaN/Inf, and `-20.0` cutoff boundaries.
-//! 3. End-to-end synthetic single-layer Qwen3.5 MTP commit, draft, accept/reject/rollback,
-//!    extra shortlist hits, and probability gate match `FastQwen35MtpDrafter` (`Q4G32`).
-
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -398,18 +386,17 @@ fn mtp_shortlist_hvx_reduce_matches_cpu_on_ties_extra_cutoff_and_nonfinite() {
         for v in &mut prefix {
             *v = lcg(&mut seed) * 40.0 - 15.0;
         }
-        // Plant exact tie inside prefix (lowest ID must win) + cutoff boundary + NaN
         if sl_n > 200 {
             prefix[77] = 12.25;
             prefix[199] = 12.25;
-            prefix[50] = -7.74; // d = -19.99 > -20
-            prefix[51] = -7.76; // d = -20.01 <= -20
+            prefix[50] = -7.74;
+            prefix[51] = -7.76;
             prefix[99] = f32::NAN;
         }
         let extra_ids = vec![
             (sl_n + 10) as u32,
-            5u32,                   // < sl_n, must be ignored
-            (vocab + 3) as u32,     // >= vocab, must be ignored
+            5u32,
+            (vocab + 3) as u32,
             (sl_n + 42) as u32,
         ];
         let extra_logits = vec![12.25f32, 999.0, 999.0, 12.50];
@@ -417,7 +404,6 @@ fn mtp_shortlist_hvx_reduce_matches_cpu_on_ties_extra_cutoff_and_nonfinite() {
         let (got_tok, got_bits, got_prob) =
             call_host_shortlist(&prefix, vocab, &extra_ids, &extra_logits, align_off);
 
-        // Reference matching FastQwen35MtpDrafter::reduce_shortlist_stats
         let mut best_tok = 0u32;
         let mut best_v = f32::NEG_INFINITY;
         for (i, &v) in prefix.iter().enumerate() {
@@ -461,7 +447,6 @@ fn mtp_shortlist_hvx_reduce_matches_cpu_on_ties_extra_cutoff_and_nonfinite() {
     }
 }
 
-/// Build an in-memory safetensors blob with deterministic Qwen3.5 MTP weights.
 fn build_synthetic_mtp_safetensors(cfg: &Qwen35MtpConfig, seed: &mut u64) -> Vec<u8> {
     let h = cfg.hidden_size;
     let inter = cfg.intermediate_size;
@@ -535,7 +520,6 @@ fn mtp_vhf_kv_pack_unpack_and_dsp_pipeline_vs_cpu_drafter_accept_reject_rollback
     let max_ctx = 64usize;
     let mut seed = 0x51a7_7e57_0001_0002u64;
 
-    // 1. Build synthetic Q4_G32 SoA target lm_head + matching standalone CPU head source
     let q_stride = h / 2;
     let n_groups = h / 32;
     let sc_off = q4_g32_scales_offset(vocab, h);
@@ -558,7 +542,6 @@ fn mtp_vhf_kv_pack_unpack_and_dsp_pipeline_vs_cpu_drafter_accept_reject_rollback
             lm_soa[o] = b[0];
             lm_soa[o + 1] = b[1];
         }
-        // Dequantize through the actual DSP C mtp_dequant_q4_row for exact parity
         let deq = if r < 16 || r == 700 {
             call_host_dequant(vocab, h, r, &lm_soa[..vocab * q_stride], &lm_sc_u16)
         } else {
@@ -573,7 +556,6 @@ fn mtp_vhf_kv_pack_unpack_and_dsp_pipeline_vs_cpu_drafter_accept_reject_rollback
         entries.insert(r as u32, deq);
     }
 
-    // Verify Vhf head-major KV pack/unpack round-trip used by Qwen35MtpDspDrafter::read_kv_f32
     let f16_in: Vec<u16> = (0..cfg.head_dim)
         .map(|i| aegon_core::quant::f32_to_f16((i as f32 - 32.0) * 0.125))
         .collect();
@@ -583,8 +565,6 @@ fn mtp_vhf_kv_pack_unpack_and_dsp_pipeline_vs_cpu_drafter_accept_reject_rollback
     vhf_unpack_le_bytes_to_f16_row(&vhf_bytes, &mut f16_out);
     assert_eq!(f16_in, f16_out);
 
-    // 2. Build synthetic safetensors and instantiate two FastQwen35MtpDrafter (Q4G32) instances:
-    //    verify accept/reject/rollback + shortlist + extra_ids + probability gate invariants.
     let st_blob = build_synthetic_mtp_safetensors(&cfg, &mut seed);
     let st = SafetensorsFile::from_bytes(st_blob).expect("parse synthetic safetensors");
 
@@ -646,14 +626,12 @@ fn mtp_vhf_kv_pack_unpack_and_dsp_pipeline_vs_cpu_drafter_accept_reject_rollback
     assert_eq!(d_live.kv_len(), 4);
     assert!(d_live.extra_ids().contains(&700));
 
-    // Round 1: draft 3 -> speculative slots 5,6 discarded automatically, slot 4 kept (kv_len=5)
     let h_last = prompt_h[4 * h..5 * h].to_vec();
     let (mut t1, mut p1) = (Vec::new(), Vec::new());
     d_live.draft(9, &h_last, 3, &mut t1, &mut p1).unwrap();
     assert_eq!(t1.len(), 3);
     assert_eq!(d_live.kv_len(), 5);
 
-    // Partial accept (1 draft accepted) -> commit 1 accepted pair, then verify state equals fresh
     let mut h_acc = vec![0.0f32; h];
     for v in &mut h_acc {
         *v = lcg(&mut seed);
@@ -662,7 +640,6 @@ fn mtp_vhf_kv_pack_unpack_and_dsp_pipeline_vs_cpu_drafter_accept_reject_rollback
     d_fresh.commit(&[9, t1[0]], &[h_last.as_slice(), h_acc.as_slice()].concat()).unwrap();
     assert!(d_live.state_equals(&d_fresh));
 
-    // Probability gate: threshold 0.99 stops after 1 token when synthetic probs are uniform (~1/512)
     d_live.confidence_threshold = 0.99;
     let (mut t2, mut p2) = (Vec::new(), Vec::new());
     d_live.draft(12, &h_acc, 3, &mut t2, &mut p2).unwrap();
@@ -672,10 +649,6 @@ fn mtp_vhf_kv_pack_unpack_and_dsp_pipeline_vs_cpu_drafter_accept_reject_rollback
     let _ = f16_to_f32(f16_out[0]);
 }
 
-/// Full end-to-end host verification of the exact packed DSP weight slab (`pack_mtp_weight_slab_into`),
-/// C `mtp_dequant_q4_row`, `fill_mtp_rope_cs`, Vhf head-major KV cache, and C `mtp_shortlist_sum_exp_slice`
-/// + `aegon_top2_update_slice` vs `FastQwen35MtpDrafter` (Q4G32) across prefill, draft(3),
-/// accept, reject/rollback, extra shortlist hits, and probability gating.
 #[test]
 fn dsp_packed_slab_end_to_end_matches_cpu_drafter_tokens_and_state() {
     use aegon_core::quant::{f32_to_f16, quantize_act_q8_g32};
@@ -705,7 +678,6 @@ fn dsp_packed_slab_end_to_end_matches_cpu_drafter_tokens_and_state() {
     let max_ctx = 32usize;
     let mut seed = 0xabcd_ef01_2345_6789u64;
 
-    // 1. Build target lm_head in Q4_G32 SoA + matching CPU head source
     let q_stride = h / 2;
     let n_groups = h / 32;
     let sc_off = q4_g32_scales_offset(vocab, h);
@@ -737,14 +709,12 @@ fn dsp_packed_slab_end_to_end_matches_cpu_drafter_tokens_and_state() {
         entries.insert(r as u32, d);
     }
 
-    // 2. Pack synthetic safetensors into the EXACT DSP weight slab via pack_mtp_weight_slab_into
     let st_blob = build_synthetic_mtp_safetensors(&cfg, &mut seed);
     let st = SafetensorsFile::from_bytes(st_blob).unwrap();
     let layout = MtpSlabLayout::compute(&cfg, MtpQuantFormat::Q4G32).unwrap();
     let mut slab = vec![0u8; layout.total_bytes];
     pack_mtp_weight_slab_into(&st, &cfg, MtpQuantFormat::Q4G32, &layout, 2, &mut slab).unwrap();
 
-    // 3. Create reference FastQwen35MtpDrafter (Q4G32) using exact same weights & shortlist
     let sl_sc_off = q4_g32_scales_offset(shortlist_n, h);
     let mut head_bytes = vec![0u8; q4_g32_total_bytes(shortlist_n, h)];
     head_bytes[..shortlist_n * q_stride].copy_from_slice(&lm_soa[..shortlist_n * q_stride]);
@@ -775,7 +745,6 @@ fn dsp_packed_slab_end_to_end_matches_cpu_drafter_tokens_and_state() {
     )
     .unwrap();
 
-    // Helpers reading directly out of the packed DSP slab + Vhf KV buffer
     let read_f32_slice = |off: u32, len: usize| -> Vec<f32> {
         slab[off as usize..off as usize + len * 4]
             .chunks_exact(4)
@@ -801,7 +770,6 @@ fn dsp_packed_slab_end_to_end_matches_cpu_drafter_tokens_and_state() {
         .map(|k| 1.0 / cfg.rope_theta.powf((2 * k) as f32 / cfg.rotary_dim as f32))
         .collect();
 
-    // Vhf head-major KV cache [n_kv, max_ctx, hd] x 2 bytes
     let mut kv_k_vhf = vec![0u8; n_kv * max_ctx * hd * 2];
     let mut kv_v_vhf = vec![0u8; n_kv * max_ctx * hd * 2];
     let mut dsp_kv_len = 0usize;
@@ -936,7 +904,6 @@ fn dsp_packed_slab_end_to_end_matches_cpu_drafter_tokens_and_state() {
         let mut nxt_h = vec![0.0f32; h];
         rmsnorm(&x, &fin_nw, cfg.rms_norm_eps, &mut nxt_h);
 
-        // Score shortlist [0..shortlist_n) through target lm_head SoA + C HVX shortlist reducer
         let mut xq = vec![0i8; h];
         let mut xsc = vec![0.0f32; h / 32];
         let mut xsum = vec![0i32; h / 32];
@@ -955,7 +922,6 @@ fn dsp_packed_slab_end_to_end_matches_cpu_drafter_tokens_and_state() {
         Some((nxt_h, pred, prob))
     };
 
-    // Prefill 4 prompt tokens (3 pairs) on both CPU drafter and DSP slab pipeline
     let prompt_toks = vec![4u32, 9, 15, 22];
     let mut prompt_h = vec![0.0f32; 4 * h];
     for v in &mut prompt_h {
@@ -977,7 +943,6 @@ fn dsp_packed_slab_end_to_end_matches_cpu_drafter_tokens_and_state() {
     }
     assert_eq!(dsp_kv_len, cpu.kv_len());
 
-    // Draft K=3 on both and compare every token + prob + post-rollback KV cache!
     let h_last = &prompt_h[3 * h..4 * h];
     let (mut cpu_toks, mut cpu_probs) = (Vec::new(), Vec::new());
     cpu.draft(31, h_last, 3, &mut cpu_toks, &mut cpu_probs).unwrap();
@@ -1016,7 +981,6 @@ fn dsp_packed_slab_end_to_end_matches_cpu_drafter_tokens_and_state() {
         );
     }
 
-    // Verify unpacked Vhf KV matches CPU f16 KV across all committed slots (0..4)
     let cpu_k = cpu.kv_k_f16();
     let cpu_v = cpu.kv_v_f16();
     let mut f16_tmp = vec![0u16; hd];

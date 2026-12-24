@@ -1,5 +1,3 @@
-//! Qwen3.5 Vulkan vision encoder (`qwen3vl_merger`).
-
 use std::time::Instant;
 
 use aegon_core::vision::ImageEmbeds;
@@ -84,8 +82,6 @@ impl Qwen35VulkanVision {
         let mut f16_sb = F16SlabBuilder::new(vk);
         let mut f32_pb = F32ParamBuilder::new();
 
-        // Keep both temporal Conv3D(kt=2) kernels in raw F16 and sum their FP32 outputs, avoiding
-        // F16 re-quantization of (w0 + w1).
         let patch_w0 = f16_sb.push_conv2d(weights, "v.patch_embd.weight", h, 3, p, p)?;
         let patch_w1 = f16_sb.push_conv2d(weights, "v.patch_embd.weight.1", h, 3, p, p)?;
         let patch_b = f32_pb.push_tensor(weights, "v.patch_embd.bias", h)?;
@@ -273,7 +269,6 @@ impl Qwen35VulkanVision {
             vk.barrier_transfer();
         }
 
-        // Extract patches in 2x2 merge block order, project + bias, add bilinear position embd.
         dispatch_elem(
             vk,
             pipes,
@@ -367,7 +362,6 @@ impl Qwen35VulkanVision {
         for (il, layer) in self.layers.iter().enumerate() {
             start_batch(&mut batch_open)?;
 
-            // ln1: hidden -> norm
             dispatch_norm(
                 vk,
                 pipes,
@@ -387,7 +381,6 @@ impl Qwen35VulkanVision {
             )?;
             vk.barrier();
 
-            // Fused QKV: norm -> buf_aux1 [n_patches, 3*h]
             dispatch_gemm(
                 vk,
                 pipes,
@@ -406,7 +399,6 @@ impl Qwen35VulkanVision {
             )?;
             vk.barrier();
 
-            // In-place Qwen 2D RoPE on Q and K slices of buf_aux1.
             vk.dispatch_ranges(
                 &pipes.qwen_rope,
                 &[
@@ -426,7 +418,6 @@ impl Qwen35VulkanVision {
             )?;
             vk.barrier();
 
-            // Bidirectional FlashAttention reading strided Q/K/V directly from buf_aux1 -> buf_aux2.
             dispatch_attn(
                 vk,
                 pipes,
@@ -451,9 +442,6 @@ impl Qwen35VulkanVision {
             )?;
             vk.barrier();
 
-            // attn_out + bias + fused residual add directly into hidden.
-            // Qwen3.5 ViT layers amplify 1e-3 perturbations across sink patches (layers 9..23),
-            // so the trunk uses FP32 compute on F16 weights while the merger uses FP16.
             dispatch_gemm(
                 vk,
                 pipes,
@@ -472,7 +460,6 @@ impl Qwen35VulkanVision {
             )?;
             vk.barrier();
 
-            // ln2: hidden -> norm
             dispatch_norm(
                 vk,
                 pipes,
@@ -492,7 +479,6 @@ impl Qwen35VulkanVision {
             )?;
             vk.barrier();
 
-            // ffn_up + bias + fused gelu_pytorch_tanh: norm -> buf_aux1 [n_patches, ff]
             dispatch_gemm(
                 vk,
                 pipes,
@@ -511,8 +497,6 @@ impl Qwen35VulkanVision {
             )?;
             vk.barrier();
 
-            // ffn_down + bias + fused residual add directly into hidden.
-            // Keep ffn_down in FP32 because gelu(ffn_up) is unnormalized and reaches large outliers.
             dispatch_gemm(
                 vk,
                 pipes,
@@ -543,7 +527,6 @@ impl Qwen35VulkanVision {
             }
         }
 
-        // Post-LayerNorm per patch; block order makes [n_patches, h] contiguous [n_out, merge_dim].
         start_batch(&mut batch_open)?;
         dispatch_norm(
             vk,
@@ -571,7 +554,6 @@ impl Qwen35VulkanVision {
             start_batch(&mut batch_open)?;
         }
 
-        // Merger MLP: mm.0 + bias + exact erf GELU -> mm.2 + bias.
         dispatch_gemm(
             vk,
             pipes,
@@ -636,8 +618,6 @@ impl Qwen35VulkanVision {
     }
 }
 
-/// Packed Qwen3.5 2D RoPE table `[pw * ph, head_dim]` in `merge x merge` block order:
-/// per token `[cos (half), sin (half)]` where first `quarter` use `y` and second `quarter` use `x`.
 fn precompute_qwen_rope_packed(
     pw: usize,
     ph: usize,

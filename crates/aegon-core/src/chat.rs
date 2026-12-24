@@ -1,5 +1,3 @@
-//! Chat prompt templates for supported model families (Gemma 4, Qwen, MiniCPM5, Granite 4.2, LFM2.5, LFM3).
-
 use std::path::Path;
 
 use crate::config::ModelArch;
@@ -17,7 +15,6 @@ pub enum ChatTemplate {
 }
 
 impl ChatTemplate {
-    /// Detect the chat template from model architecture and tokenizer metadata.
     pub fn detect(arch: ModelArch, tok: &AegonTokenizer) -> Self {
         match arch {
             ModelArch::Gemma4 => Self::Gemma4,
@@ -49,7 +46,6 @@ impl ChatTemplate {
         }
     }
 
-    /// Detect the chat template from an opened [`WeightSource`].
     pub fn from_weights(weights: &WeightSource) -> Result<Self, String> {
         let arch = weights.arch();
         match arch {
@@ -62,13 +58,11 @@ impl ChatTemplate {
         }
     }
 
-    /// Detect the chat template directly from a `.aegon` or `.gguf` file path.
     pub fn from_path(path: &Path) -> Result<Self, String> {
         let ws = WeightSource::open(path)?;
         Self::from_weights(&ws)
     }
 
-    /// Format a single-user-turn prompt ready for generation (`think = false` is default).
     pub fn format_user_turn(self, user: &str, think: bool) -> String {
         match self {
             Self::Gemma4 => {
@@ -113,7 +107,6 @@ impl ChatTemplate {
         }
     }
 
-    /// Format a follow-up user turn appended to an active session after the assistant stopped at EOS.
     pub fn format_followup_turn(self, user: &str, think: bool) -> String {
         match self {
             Self::Gemma4 => format!("<turn|>\n<|turn>user\n{user}<turn|>\n<|turn>model\n"),
@@ -179,7 +172,6 @@ mod tests {
 
     #[test]
     fn minicpm5_and_granite_match_official_jinja_templates() {
-        // MiniCPM5 thinking off / on (matches apply_chat_template byte-for-byte)
         assert_eq!(
             ChatTemplate::MiniCpm5.format_user_turn("Hello", false),
             "<s><|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -195,7 +187,6 @@ mod tests {
             "<s><|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHi there!<|im_end|>\n<|im_start|>user\nFollow up<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
 
-        // Granite 4.2 thinking off / on (matches apply_chat_template byte-for-byte)
         assert_eq!(
             ChatTemplate::Granite.format_user_turn("Hello", false),
             "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>"

@@ -1,5 +1,3 @@
-//! Weights on the GPU: what is uploaded, how much memory it needs, and loading it.
-
 use super::*;
 
 pub(super) enum VkQwen4Spec {
@@ -61,7 +59,7 @@ pub struct Qwen4MoeVulkanModel {
     pub vk: Arc<VkContext>,
     pub(super) slabs: Vec<VkBuf>,
     pub(super) layers: Vec<VkQwen4Layer>,
-    pub(super) routers_f32: Vec<Vec<f32>>, // RAM-resident F32 router matrices [num_experts * hidden_size] for L+1 lookahead
+    pub(super) routers_f32: Vec<Vec<f32>>,
     pub(super) expert_names: Vec<ExpertNames>,
     pub(super) expert_layouts: [ExpertFormatLayout; 4],
     pub(super) max_expert_bytes: usize,
@@ -80,9 +78,6 @@ pub struct Qwen4MoeVulkanModel {
 unsafe impl Send for Qwen4MoeVulkanModel {}
 unsafe impl Sync for Qwen4MoeVulkanModel {}
 
-/// Metadata-only upper estimate of Vulkan device-local bytes required by a [`Qwen4MoeVulkanModel`]
-/// plus its active [`Qwen4MoeVulkanSession`] (dense trunk slabs, `lm_head`, KV/DeltaNet state,
-/// scratch, and planned expert cache). Allocates zero GPU buffers.
 pub fn planned_qwen4_moe_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
     let cfg = weights.load_qwen4_moe_config()?;
     let hs = cfg.hidden_size;
@@ -162,7 +157,6 @@ pub fn planned_qwen4_moe_vulkan_bytes(weights: &WeightSource, max_ctx: usize) ->
         }
     }
 
-    // Output HC + lm_head chunks.
     let lm_name = if cfg.tie_word_embeddings {
         "token_embd.weight"
     } else {
@@ -174,7 +168,6 @@ pub fn planned_qwen4_moe_vulkan_bytes(weights: &WeightSource, max_ctx: usize) ->
         .saturating_add(packed_matrix_bytes_u64(weights, "output_hc_up.weight")?)
         .saturating_add(packed_matrix_bytes_u64(weights, lm_name)?);
 
-    // Session state + FullAttn Q8_G32 KV + decode scratch + prefill BatchWorkspace (bmax = 64).
     let kv_layer_bytes = 2u64
         .saturating_mul(
             (max_ctx as u64)
@@ -209,8 +202,6 @@ pub fn planned_qwen4_moe_vulkan_bytes(weights: &WeightSource, max_ctx: usize) ->
         .saturating_add(batch_f32.saturating_mul(4))
         .saturating_add(batch_qm);
 
-    // Planned expert cache: clamp both default auto cache and explicit AEGON_MOE_CACHE_MB /
-    // AEGON_EXPERT_CACHE_MB against avail - margin - static (floor at minimum working slot count).
     if max_expert_bytes > 0 {
         let slot_stride = align_up(max_expert_bytes as u64, 4096);
         let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
@@ -249,7 +240,6 @@ pub fn planned_qwen4_moe_vulkan_bytes(weights: &WeightSource, max_ctx: usize) ->
 }
 
 impl Qwen4MoeVulkanModel {
-    /// Total pinned Vulkan buffer bytes owned by the model (dense trunk slabs + `lm_slab` + `lm_head` chunks).
     #[inline]
     pub fn pinned_trunk_bytes(&self) -> u64 {
         let slabs: u64 = self.slabs.iter().map(|s| s.size as u64).sum();
@@ -289,8 +279,6 @@ impl Qwen4MoeVulkanModel {
         let d_v = cfg.ssm_v_head_dim();
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
 
-        // Keep DeltaNet state in state_buf (~63 MiB) and each FullAttn Q8_G32 KV cache in its own
-        // per-layer VkBuf (~2.1 MiB each at 2K, ~34 MiB at 32K) strictly below Adreno 128 MiB limit!
         let mut st_f32 = 0usize;
         let mut num_full_attn = 0usize;
         let kv_q8_words = max_ctx * (kv_dim / 4);

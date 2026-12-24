@@ -1,11 +1,3 @@
-//! Mixed-format `.aegon` resident & bounded `VkExpertCache` MoE execution for GqaDense-MoE
-//! (`Qwen35VulkanModel` / `Qwen35VulkanSession`, e.g. MiniCPM5-15B-A2.5B).
-//!
-//! Both **resident** (single-submit, GPU-side routing) and **bounded** (`VkExpertCache` T1 + T2 +
-//! `O_DIRECT` + `L+1` lookahead, 1 submit per MoE layer) share the exact same `vk_moe_slot_*`
-//! compute shader arithmetic so outputs are **bit-identical** across resident vs bounded and
-//! across single-token decode (`B = 1`) vs speculative verify (`B = 1..8`).
-
 use std::ptr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -96,9 +88,6 @@ const _: () = {
     );
 };
 
-/// Lazily-created slot-table compute pipelines for all 4 `.aegon` expert formats x 4 modes:
-/// `0 = resident decode/verify`, `1 = resident prefill`, `2 = bounded decode/verify`,
-/// `3 = bounded prefill`.
 pub(crate) struct MoeSlotPipelines {
     pub glu: [[VkPipelineObj; 4]; 4],
     pub down: [[VkPipelineObj; 4]; 4],
@@ -179,18 +168,13 @@ impl MoeSlotPipelines {
     }
 }
 
-/// Execution mode selected for a `Qwen35VulkanModel`'s MoE layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qwen35MoeMode {
-    /// Non-MoE model, or legacy 3D resident MoE (`ffn_{gate,up,down}_exps.weight`).
     LegacyResident,
-    /// New `.aegon` record-layout MoE with all experts resident in GPU slabs (single-submit).
     AegonResident,
-    /// New `.aegon` record-layout MoE backed by bounded `VkExpertCache` (T1 + T2 + `O_DIRECT`).
     AegonBounded,
 }
 
-/// Complete metadata-only Vulkan memory & mode plan for `Qwen35VulkanModel`.
 #[derive(Debug, Clone)]
 pub struct Qwen35VkMoeBudgetPlan {
     pub mode: Qwen35MoeMode,
@@ -205,8 +189,6 @@ pub struct Qwen35VkMoeBudgetPlan {
     pub refusal: Option<String>,
 }
 
-/// Returns `true` if `weights` uses the new `.aegon` per-expert record layout (`blk.L.exps_*`)
-/// for its MoE layers (as opposed to legacy 3D `ffn_{gate,up,down}_exps.weight`).
 pub(crate) fn weights_has_aegon_moe(weights: &WeightSource, cfg: &Qwen35Config) -> bool {
     let Some(_) = &cfg.moe else {
         return false;
@@ -216,9 +198,6 @@ pub(crate) fn weights_has_aegon_moe(weights: &WeightSource, cfg: &Qwen35Config) 
         .is_some_and(|l| weights.has_aegon_experts(l))
 }
 
-/// Pure, testable planner deciding `LegacyResident` / `AegonResident` / `AegonBounded` and
-/// computing planned bytes against the Qwen4 pinned ceiling (`min(4.25 GiB, MemAvailable - 2.5 GiB)`
-/// on 12 GB phones) and `mem_guard`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_qwen35_vk_moe_budget_with(
     is_aegon_moe: bool,
@@ -296,7 +275,6 @@ pub fn plan_qwen35_vk_moe_budget_with(
         };
     }
 
-    // Bounded mode: compute exact staging + cache budget via `plan_pinned_budget_with`.
     let miss_chunk_cap = if is_uma {
         16usize
     } else {
@@ -390,7 +368,6 @@ pub fn plan_qwen35_vk_moe_budget_with(
     }
 }
 
-/// Compute resident `.aegon` expert byte footprint (slabs + LUT) and max single-expert byte size.
 pub(crate) fn estimate_aegon_moe_resident_bytes(
     weights: &WeightSource,
     cfg: &Qwen35Config,
@@ -443,7 +420,6 @@ pub(crate) fn estimate_aegon_moe_resident_bytes(
     Ok((total, max_exp, num_moe_layers * moe.num_experts, any_had))
 }
 
-/// Live helper reading current env vars & `/proc/meminfo` (honoring test overrides).
 pub(crate) fn plan_qwen35_vk_moe_budget_live(
     weights: &WeightSource,
     cfg: &Qwen35Config,
@@ -512,25 +488,19 @@ pub(crate) fn plan_qwen35_vk_moe_budget_live(
     ))
 }
 
-/// One `(slab, dtype)` bucket in a resident mixed `.aegon` MoE layer.
 pub(crate) struct VkAegonResidentBucket {
     pub moe_slab_idx: usize,
     pub dtype: ExpertDType,
     pub count: u32,
-    /// Word offset in `moe_lut_buf` of `[num_experts]` LUT (`eid -> word_off` or `u32::MAX`).
     pub decode_lut_off: u32,
-    /// Word offset in `moe_lut_buf` of `[count * 2]` pairs `(eid, word_off)`.
     pub prefill_pairs_off: u32,
 }
 
-/// Resident mixed `.aegon` MoE layer metadata (GPU-side routing, single-submit).
 pub(crate) struct VkAegonResidentLayer {
     pub had_log2: u32,
     pub buckets: Vec<VkAegonResidentBucket>,
 }
 
-/// Upload all `.aegon` experts of layer `l` into `moe_slabs` grouped by `ExpertDType`,
-/// appending LUT tables to `lut_words`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn upload_aegon_resident_layer(
     vk: &VkContext,
@@ -670,7 +640,6 @@ pub(crate) fn validate_aegon_dtype_dims(
     Ok(())
 }
 
-/// Dispatch resident mixed `.aegon` MoE experts for decode / speculative verify (`B = 1..8`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_aegon_resident_decode(
     vk: &VkContext,
@@ -815,7 +784,6 @@ pub(crate) fn dispatch_aegon_resident_decode(
     Ok(())
 }
 
-/// Dispatch resident mixed `.aegon` MoE experts for grouped batched prefill (`B <= 64`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_aegon_resident_prefill(
     vk: &VkContext,
@@ -953,7 +921,6 @@ pub(crate) fn dispatch_aegon_resident_prefill(
     Ok(())
 }
 
-/// Model-level metadata for bounded `.aegon` MoE execution (shared across sessions).
 pub(crate) struct Qwen35BoundedModelData {
     pub expert_names: Vec<ExpertNames>,
     pub routers_f32: Vec<Vec<f32>>,
@@ -964,7 +931,6 @@ pub(crate) struct Qwen35BoundedModelData {
     pub mem_at_load: Option<(u64, u64)>,
 }
 
-/// Session-level bounded `.aegon` MoE cache + reusable zero-alloc scratch + profiler.
 pub(crate) struct Qwen35BoundedSessionState {
     pub expert_cache: VkExpertCache,
     pub pool: CpuPool,
@@ -972,14 +938,11 @@ pub(crate) struct Qwen35BoundedSessionState {
     pub lookahead: bool,
     pub overlap_decode: bool,
     pub profile: bool,
-    // Host-visible buffer for bounded decode/verify:
-    //   [ids_readback (VMAX * top_k u32), pred_h_readback (hs f32), entries (VMAX * top_k * 2 u32)]
     pub decode_io: VkBuf,
-    pub decode_dev_entries: VkBuf, // Device-local entries buffer on dGPU (256B on UMA)
+    pub decode_dev_entries: VkBuf,
     pub io_ids_u32: u32,
     pub io_pred_h_f32: u32,
     pub io_entries_u32: u32,
-    // Reusable CPU scratch
     pub route_ids_host: Vec<u32>,
     pub pred_hidden: Vec<f32>,
     pub pred_norm_scratch: Vec<f32>,
@@ -991,7 +954,6 @@ pub(crate) struct Qwen35BoundedSessionState {
     pub pending_slots: Vec<PendingSlotInfo>,
     pub miss_jobs: Vec<MissJob>,
     pub entries_host: Vec<u32>,
-    // Per-token CPU breakdown counters (nanoseconds)
     pub prof_tokens: u64,
     pub prof_layers: u64,
     pub prof_rec_ns: u64,
@@ -1199,8 +1161,6 @@ impl Qwen35BoundedSessionState {
         }
     }
 
-    /// Predict top-`top_k` experts for `target_layer` using sigmoid + bias routing from
-    /// `self.pred_hidden` and submit confidence-gated `L+1` lookahead prefetches.
     pub(crate) fn submit_next_layer_lookahead(
         &mut self,
         weights: &WeightSource,
@@ -1275,7 +1235,6 @@ fn dot_f32_8(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// Sigmoid + optional `e_score_correction_bias` top-K prediction for GqaDense-MoE `L+1` lookahead.
 #[allow(clippy::too_many_arguments)]
 fn predict_sigmoid_bias_topk(
     hidden: &[f32],
@@ -1334,9 +1293,6 @@ fn predict_sigmoid_bias_topk(
     k
 }
 
-/// Group `(slot_idx, slab_idx, byte_off, dtype)` decode/verify entries by `(slab_idx, dtype)`
-/// into contiguous `(slot_idx, e_base)` pairs in `entries_host`, returning
-/// `(slab_idx, dtype, entry_u32_off, count)` buckets.
 pub(crate) fn pack_decode_buckets(
     raw: &[(u32, usize, usize, ExpertDType)],
     entries_host: &mut Vec<u32>,
@@ -1371,8 +1327,6 @@ pub(crate) fn pack_decode_buckets(
     buckets
 }
 
-/// Record bounded decode/verify expert dispatches (`SPEC_MODE = 2`) for a set of `(slab, dt)` buckets
-/// whose `(slot_idx, e_base)` entries were copied into `entries_buf` (starting at `entries_base_u32`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_bounded_decode_buckets(
     vk: &VkContext,
@@ -1484,7 +1438,6 @@ pub(crate) fn record_bounded_decode_buckets(
     Ok(())
 }
 
-/// One bounded prefill expert group `(slab_idx, dtype, byte_off, packed_slots[(tok << 8) | k])`.
 pub(crate) struct BoundedPrefillGroup {
     pub slab_idx: usize,
     pub dtype: ExpertDType,
@@ -1493,9 +1446,6 @@ pub(crate) struct BoundedPrefillGroup {
     pub cnt: u32,
 }
 
-/// Record bounded grouped prefill dispatches (`SPEC_MODE = 3`) for a wave/chunk of experts.
-/// `meta_words_buf` holds both the flat `slots` (`(tok << 8) | k`) and the group descriptors
-/// `(cnt, sbase, e_base)` written by CPU.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_bounded_prefill_groups(
     vk: &VkContext,
@@ -1551,7 +1501,6 @@ pub(crate) fn record_bounded_prefill_groups(
         buckets.push((slab, dt, rel_off, n_grps, max_m));
     }
 
-    // Copy group descriptors into io/meta buffer.
     if let Some((io_buf, io_byte_off)) = copy_desc_from_io {
         let byte_len = desc_host.len() * 4;
         unsafe {
@@ -1667,11 +1616,6 @@ pub(crate) fn record_bounded_prefill_groups(
     Ok(())
 }
 
-/// Helper to execute all grouped misses + pending prefetches for a bounded wave (decode/verify B>1
-/// OR prefill B<=64), cleanly handling chunked dGPU staging or direct UMA fills.
-///
-/// Calls `on_ready_chunk` once for each ready batch of `(slab_idx, byte_off, eid, dtype)` groups
-/// while their cache slots are guaranteed resident and pinned!
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_bounded_wave_and_run<F>(
     vk: &VkContext,
@@ -1761,7 +1705,6 @@ where
             }
         }
 
-        // Complete all pending prefetches.
         if !pending_infos.is_empty() {
             let t_io = if prof_on { Some(Instant::now()) } else { None };
             for info in pending_infos.drain(..) {
@@ -1779,8 +1722,6 @@ where
         }
 
         if is_uma {
-            // On UMA, CPU writes directly into mapped slabs — no staging cap! Load ALL misses in
-            // one batch and execute the entire wave in ONE single GPU dispatch!
             let mut miss_jobs = Vec::with_capacity(grouped_plan.miss_groups.len());
             let mut stg_copies = Vec::new();
             let t_io = if prof_on { Some(Instant::now()) } else { None };
@@ -1818,7 +1759,6 @@ where
             return Ok(());
         }
 
-        // Discrete GPU: upload pending + misses in chunks of `miss_chunk_cap`.
         let n_miss = grouped_plan.miss_groups.len();
         if n_miss == 0 {
             if !pf_stg_copies.is_empty() {
@@ -1939,7 +1879,6 @@ where
     res
 }
 
-/// Upload static LUT words into a single `DEVICE_LOCAL` `VkBuf` (256B minimum).
 pub(crate) fn upload_lut_words(vk: &VkContext, words: &[u32]) -> Result<VkBuf, String> {
     let mut sb = SlabBuilder::new();
     let f32_view: &[f32] = unsafe {

@@ -1,11 +1,3 @@
-//! Stack guard for the real Hexagon build.
-//!
-//! The FastRPC server thread has a 16 KB stack and the widest GEMM leaves use 9-10 KB of it, so the
-//! slab bodies above them and the attention chain must stay small. Host tests cannot see an overflow
-//! (host stacks are megabytes), so this compiles the v75 library exactly like
-//! `scripts/build-android.sh` and checks frame sizes in the disassembly.
-//! Skipped when the upstream LLVM toolchain (`scripts/setup-toolchain.sh`) is not installed.
-
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
@@ -40,7 +32,7 @@ fn parse(dis: &str) -> HashMap<String, Func> {
                 Some(h) => u32::from_str_radix(h, 16).unwrap(),
                 None => imm.parse().unwrap(),
             };
-            f.frame = f.frame.max(bytes + 8); // + saved FP/LR
+            f.frame = f.frame.max(bytes + 8);
         }
         if line.contains("call") || line.contains("jump") {
             if let Some((target, _)) = line.rsplit_once('<').and_then(|(_, t)| t.split_once('>')) {
@@ -53,7 +45,6 @@ fn parse(dis: &str) -> HashMap<String, Func> {
     funcs
 }
 
-/// Deepest direct-call chain in bytes (the kernels checked here have no recursion).
 fn depth(funcs: &HashMap<String, Func>, name: &str) -> u32 {
     let Some(f) = funcs.get(name) else { return 0 };
     f.frame + f.calls.iter().map(|c| depth(funcs, c)).max().unwrap_or(0)
@@ -105,7 +96,6 @@ fn dsp_frames_fit_the_fastrpc_stack() {
     assert!(out.status.success());
     let funcs = parse(&String::from_utf8_lossy(&out.stdout));
 
-    // Frames that stay live while the GEMM leaves run.
     for (name, max) in [
         ("run_qwen35_slab_batch_body", 1100),
         ("run_qwen35_slab_b1_body", 1700),
@@ -128,8 +118,6 @@ fn dsp_frames_fit_the_fastrpc_stack() {
             f.frame
         );
     }
-    // Whole job chains, run by the server thread below those bodies: attention including its deepest
-    // kernel, and batched GEMM including the 3-token leaf used by odd verify batches.
     for (name, max) in [
         ("run_attn_slice", 8500),
         ("run_attn_batch_slice", 8800),
@@ -141,7 +129,6 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         let d = depth(&funcs, name);
         assert!(d > 5000 && d <= max, "{name}: chain {d} B, limit {max} B");
     }
-    // HMX job slices keep large scratch in static BSS / VTCM, so their call chains stay tiny.
     for (name, max) in [
         ("run_hmx_pack_act_slice", 2048),
         ("run_hmx_q4_gemm_b_slice", 2048),

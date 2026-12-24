@@ -1,15 +1,5 @@
-//! Shared vision types: what a vision encoder returns and how image embeddings enter prefill.
-//!
-//! Every engine builds its input rows on the CPU, so a prompt is a list of [`PrefillSpan`]s that
-//! [`flatten_spans`] turns into one row per KV slot: a token id or a ready embedding, plus the
-//! rotary position of that row.
-
-/// Text that callers put in a prompt where an image goes. The engine replaces each one, in order,
-/// with the model's begin-image token, the image embeddings and the end-image token.
 pub const IMAGE_MARKER: &str = "<__aegon_image__>";
 
-/// Output of a vision encoder: `grid_w * grid_h` rows of `dim` values in row-major grid order.
-/// Rows are ready to use as decoder inputs (never multiply them by the token embedding scale).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageEmbeds {
     pub data: Vec<f32>,
@@ -41,22 +31,18 @@ impl ImageEmbeds {
     }
 }
 
-/// One piece of a prompt, in order.
 #[derive(Clone, Copy, Debug)]
 pub enum PrefillSpan<'a> {
     Tokens(&'a [u32]),
     Image(&'a ImageEmbeds),
 }
 
-/// Input of one KV slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PrefillRow<'a> {
     Token(u32),
-    /// Image row. Gemma 4 uses token id 0 (padding) for its per-layer embedding lookup.
     Embed(&'a [f32]),
 }
 
-/// Rotary position of one row as (temporal, height, width). All three are equal for text.
 pub type RopePos = [u32; 3];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,7 +51,6 @@ pub struct PrefillInput<'a> {
     pub rope: RopePos,
 }
 
-/// Total KV slots used by `spans`.
 pub fn spans_len(spans: &[PrefillSpan<'_>]) -> usize {
     spans
         .iter()
@@ -76,12 +61,6 @@ pub fn spans_len(spans: &[PrefillSpan<'_>]) -> usize {
         .sum()
 }
 
-/// Expand `spans` into one input per KV slot, starting at rotary position `rope0`.
-/// Returns the inputs and the rotary position of the next row.
-///
-/// With `mrope` (Qwen3.5) an image at position `p` uses `(p, p + row, p + col)` and the text after
-/// it continues at `p + max(grid_w, grid_h)`, so the rotary position falls behind the KV slot.
-/// Without it (Gemma 4) every row advances the position by one.
 pub fn flatten_spans<'a>(spans: &[PrefillSpan<'a>], rope0: u32, mrope: bool) -> (Vec<PrefillInput<'a>>, u32) {
     let mut out = Vec::with_capacity(spans_len(spans));
     let mut p = rope0;
@@ -109,8 +88,6 @@ pub fn flatten_spans<'a>(spans: &[PrefillSpan<'a>], rope0: u32, mrope: bool) -> 
     (out, p)
 }
 
-/// Which of the three [`RopePos`] values rotary pair `i` uses, for interleaved M-RoPE
-/// (`sections` is `qwen35.rope.dimension_sections`, e.g. `[11, 11, 10]`).
 pub fn mrope_axis(i: usize, sections: [usize; 3]) -> usize {
     match i % 3 {
         1 if i < 3 * sections[1] => 1,

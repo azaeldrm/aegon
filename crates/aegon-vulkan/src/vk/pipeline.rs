@@ -1,5 +1,3 @@
-//! Compute pipelines: creation, statistics and destruction.
-
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -12,9 +10,6 @@ pub struct VkPipelineObj {
 }
 
 impl VkContext {
-    /// Build a standalone set of Q3_G32 + Q4_G32 (plain & GLU) verify candidate pipelines.
-    /// Set `capture_stats = true` to request `VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR`
-    /// when `self.has_pipe_exec_props` is true.
     pub fn build_verify_candidate(
         &self,
         kind: VerifyKernel,
@@ -176,8 +171,6 @@ impl VkContext {
         }
     }
 
-    /// Create a single compute pipeline from SPIR-V bytes with u32 specialization constants.
-    /// Caller destroys it via `destroy_compute_pipeline`.
     pub fn create_compute_pipeline_spec(
         &self,
         spv: &[u8],
@@ -324,8 +317,6 @@ impl VkContext {
         Ok(VkPipelineObj { dsl, layout, pipeline, num_bindings, owns_layout })
     }
 
-    /// Query `VK_KHR_pipeline_executable_properties` statistics for a pipeline created with
-    /// `capture_stats = true`. Returns `Ok(vec![])` if the driver does not support the extension.
     pub fn pipeline_stats(&self, pipe: &VkPipelineObj) -> Result<Vec<PipelineExecReport>, String> {
         let (Some(get_props), Some(get_stats)) = (self.get_pipe_exec_props, self.get_pipe_exec_stats) else {
             return Ok(Vec::new());
@@ -406,8 +397,6 @@ impl VkContext {
         Ok(reports)
     }
 
-    /// Compile a SPIR-V compute shader into a standalone pipeline with `num_bindings` storage
-    /// buffers and `push_bytes` of push constants. Caller destroys it via `destroy_compute_pipeline`.
     pub fn create_compute_pipeline(
         &self,
         spv: &[u8],
@@ -429,6 +418,4 @@ impl VkContext {
     }
 }
 
-/// Host staging being allocated on a helper thread while the GPU runs a prefill.
-/// `vkAllocateMemory` of 60-150 MB takes tens of ms on Adreno.
 pub type PendingHostBuf = std::thread::JoinHandle<Result<VkHostBuf, String>>;

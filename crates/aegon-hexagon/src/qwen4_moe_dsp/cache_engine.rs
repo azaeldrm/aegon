@@ -1,5 +1,3 @@
-//! `HexagonCacheEngine`: which experts sit in which slot, prefetching and the RAM tier.
-
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -8,7 +6,6 @@ pub(crate) struct ExpertSlotStorage {
     pub(crate) slab_idx: usize,
     #[allow(dead_code)]
     pub(crate) offset: usize,
-    /// Aligned byte capacity of this slot (equals the class stride in two-pool mode).
     pub(crate) stride: usize,
     pub(crate) ptr: *mut u8,
     pub(crate) dsp_va: u32,
@@ -17,10 +14,6 @@ pub(crate) struct ExpertSlotStorage {
 unsafe impl Send for ExpertSlotStorage {}
 unsafe impl Sync for ExpertSlotStorage {}
 
-/// Pure-Rust Hexagon MoE cache engine combining `aegon_core::moe_cache::ExpertCachePolicy`
-/// (single-pool or two-size-class TinyLFU-SLRU) + `aegon_core::moe_prefetch::PrefetchPool` +
-/// per-slot Hexagon FastRPC cache-coherence tracking (`needs_dsp_sync`). Decoupled from `FastRpc`
-/// for full host testing.
 pub(crate) struct HexagonCacheEngine {
     pub(crate) cache: ExpertCachePolicy,
     pub(super) direct_file: Option<DirectExpertFile>,
@@ -29,13 +22,8 @@ pub(crate) struct HexagonCacheEngine {
     pub(super) layer_expert_dtypes: Vec<Option<Vec<ExpertDType>>>,
     pub(super) layer_payload_bytes: Vec<usize>,
     pub(crate) prefetch_pool: PrefetchPool,
-    /// Nominal slot stride (exact stride in single-pool mode; max class stride in two-pool mode).
-    /// All per-slot operations use `storage[slot].stride` so small-class slots are never overrun.
     pub(crate) slot_stride: usize,
-    /// `true` whenever ARM64 (or background `PrefetchPool`) wrote new bytes into `slot`
-    /// that have not yet been passed in `miss_ptrs` to FastRPC for CDSP L2 invalidation.
     pub(crate) needs_dsp_sync: Vec<bool>,
-    /// Active `(slot, payload_bytes, target_layer, eid, stripe)` currently in `SlotState::Prefetching`.
     pub(super) inflight_slots: Vec<(usize, usize, usize, u32, ExpertStripeSpec)>,
     pub(super) gate: PrefetchGate,
     pub(super) les_stats: PrefetchLesStats,
@@ -103,7 +91,6 @@ impl HexagonCacheEngine {
     ) -> Self {
         let cfg = ExpertCacheConfig::new(num_layers, num_experts, top_k, capacity);
         let prefetch_pool = if direct_file.is_some() {
-            // Single dedicated big-core I/O thread for aligned O_DIRECT reads (demand + prefetch).
             PrefetchPool::new_direct(capacity)
         } else {
             PrefetchPool::new(capacity, prefetch_workers)
@@ -197,8 +184,6 @@ impl HexagonCacheEngine {
         self.set_mixed_expert_payloads_offset(hs, inter, 0, expert_names.len(), expert_names);
     }
 
-    /// Variant of [`Self::set_mixed_expert_payloads`] for models whose MoE layers start at
-    /// `first_moe_layer > 0` (e.g. MiniCPM5-15B with dense layer 0 and MoE layers `1..28`).
     #[inline]
     pub(crate) fn set_mixed_expert_payloads_offset(
         &mut self,
@@ -244,16 +229,12 @@ impl HexagonCacheEngine {
             .unwrap_or(0)
     }
 
-    /// Resolve a T1 miss batch against T2 (two-pass: T2-present keys first via atomic
-    /// swap/take_into so demoting T2-miss victims can never self-evict a sibling T2 hit!).
-    /// Marks `filled[i] = true` for every `(i, slot, new_key)` satisfied from T2 (already copied
-    /// into `storage[slot].ptr` with 128-byte HVX tail zeroed).
     pub(super) fn resolve_misses_against_t2(
         &self,
         storage: &[ExpertSlotStorage],
         layer: usize,
         default_payload_bytes: usize,
-        misses: &[(usize, usize, u32)], // (caller_idx, slot, eid)
+        misses: &[(usize, usize, u32)],
         evictions: &[EvictedSlot],
         filled: &mut [bool],
     ) {
@@ -270,7 +251,6 @@ impl HexagonCacheEngine {
             default_payload_bytes
         };
 
-        // Pass A: satisfy all keys currently in T2 first (zero T2 evictions / frees T2 slots).
         for &(ci, slot, eid) in misses {
             let new_key = ExpertKey::new(layer, eid);
             if !t2.contains(new_key) {
@@ -319,7 +299,6 @@ impl HexagonCacheEngine {
             }
         }
 
-        // Pass B: remaining misses (demote any displaced T1 victim to T2; record T2 miss).
         for &(ci, slot, eid) in misses {
             if filled[ci] {
                 continue;
@@ -419,9 +398,6 @@ impl HexagonCacheEngine {
         self.zero_hvx_tail(storage, slot, payload_bytes);
     }
 
-    /// Non-blocking harvest of completed/failed background prefetches so finished slots
-    /// immediately become `Ready` (preserving `prefetched_unused` for hit/waste stats and
-    /// preserving `needs_dsp_sync[slot] = true` until first DSP execution!).
     pub(crate) fn reap_completed_prefetches(&mut self, storage: &[ExpertSlotStorage]) {
         let mut i = 0;
         while i < self.inflight_slots.len() {
@@ -447,15 +423,6 @@ impl HexagonCacheEngine {
         }
     }
 
-    /// LES Rule 1 (start-of-layer prefetch hygiene, **100% non-blocking**):
-    /// - Updates the measured layer compute window EMA if we submitted prefetches for `layer`.
-    /// - Cancels **queued** stale prefetches (`target_layer < layer`, or `target_layer == layer`
-    ///   with `eid` not in `picked_eids`) so they do not clog the single UFS queue.
-    /// - For experts `layer` **did** pick whose prefetch is still **queued** (not started), cancels
-    ///   it immediately so `plan_single`/`plan_grouped` serves it as a prioritized demand read!
-    /// - Reaps already-`Ready` slots into `SlotState::Ready` (0 wait) while preserving
-    ///   `needs_dsp_sync[slot] = true` and future-layer (`target_layer > layer`) protections.
-    /// - Never blocks on any `Running` prefetch!
     fn prepare_layer_prefetches(
         &mut self,
         storage: &[ExpertSlotStorage],
@@ -498,7 +465,6 @@ impl HexagonCacheEngine {
 
             let is_picked = target_layer == layer && picked_eids.contains(&eid);
             if !is_picked {
-                // Stale prediction: cancel if queued, reap if ready, NEVER block if Running!
                 if self.prefetch_pool.cancel_slot(slot) {
                     self.cache.prefetch_cancel_queued(slot);
                     self.needs_dsp_sync[slot] = false;
@@ -525,7 +491,6 @@ impl HexagonCacheEngine {
                     }
                 }
             } else {
-                // Needed by `layer`!
                 match self.prefetch_pool.try_ready(slot) {
                     PrefetchStatus::Ready => {
                         self.finish_prefetched_slot(storage, slot, payload_bytes, stripe);
@@ -534,13 +499,11 @@ impl HexagonCacheEngine {
                     }
                     PrefetchStatus::InFlight => {
                         if self.prefetch_pool.cancel_slot(slot) {
-                            // Still queued: cancel and let demand jump ahead!
                             self.cache.prefetch_cancel_queued(slot);
                             self.needs_dsp_sync[slot] = false;
                             self.les_stats.cancelled_for_demand += 1;
                             self.inflight_slots.swap_remove(i);
                         } else {
-                            // Actively running right now: wait ONLY for this slot in await_pending_slot.
                             i += 1;
                         }
                     }
@@ -554,7 +517,6 @@ impl HexagonCacheEngine {
         }
     }
 
-    /// Release remaining T1 and T2 prediction protections for `layer`.
     #[inline]
     fn retire_layer_predictions(&mut self, layer: usize) {
         let _ = self.cache.retire_predicted_for_layer(layer);
@@ -563,7 +525,6 @@ impl HexagonCacheEngine {
         }
     }
 
-    /// Wait/cancel all remaining in-flight prefetches cleanly per the `PrefetchPool` protocol.
     pub(crate) fn cancel_all_inflight(&mut self) {
         while let Some((slot, _, _, _, _)) = self.inflight_slots.pop() {
             let was_queued = self.prefetch_pool.cancel_slot(slot);
@@ -583,9 +544,6 @@ impl HexagonCacheEngine {
         self.last_la_submit = None;
     }
 
-    /// Wait ONLY for a demanded `PrefetchPending(slot)` and complete the handoff back to caller.
-    /// Returns `true` if `slot` now holds valid weights (zero copy needed), or `false` if the
-    /// prefetch failed/cancelled and the caller must populate `slot` synchronously.
     pub(crate) fn await_pending_slot_with_stripe(
         &mut self,
         storage: &[ExpertSlotStorage],
@@ -637,7 +595,6 @@ impl HexagonCacheEngine {
         self.await_pending_slot_with_stripe(storage, slot, payload_bytes, ExpertStripeSpec::default())
     }
 
-    /// Submit one non-resident flash prefetch into a reserved T1 slot.
     fn submit_one_flash_prefetch<F>(
         &mut self,
         storage: &[ExpertSlotStorage],
@@ -695,8 +652,6 @@ impl HexagonCacheEngine {
         }
     }
 
-    /// Reserve and submit confidence-gated async background prefetches for `(next_layer, predicted)`
-    /// (LES Rules 2 & 3). Experts already in T1 or T2 are protected at zero flash I/O cost.
     pub(super) fn submit_prefetches_gated<F>(
         &mut self,
         storage: &[ExpertSlotStorage],
@@ -716,20 +671,17 @@ impl HexagonCacheEngine {
         let mut issued = 0usize;
 
         for &(eid, prob) in predicted {
-            // 1. Already in T1: protect from eviction at 0 I/O cost.
             if self.cache.peek(next_layer, eid).is_some() {
                 let _ = self.cache.protect_predicted(next_layer, eid);
                 self.les_stats.resident_protected += 1;
                 continue;
             }
-            // 2. Already in T2: protect in T2 at 0 flash I/O / 0 T1 eviction cost.
             if let Some(ref t2) = self.ram_tier
                 && t2.contains_and_protect(ExpertKey::new(next_layer, eid))
             {
                 self.les_stats.resident_protected += 1;
                 continue;
             }
-            // 3. Needs flash read: apply confidence × timing gate when `use_gate == true`.
             if use_gate
                 && !self.gate.should_prefetch_flash(
                     prob,
@@ -764,8 +716,6 @@ impl HexagonCacheEngine {
         issued
     }
 
-    /// Reserve and submit ungated async background prefetches with striping metadata for
-    /// `(next_layer, predicted_eids)` (used by GqaDense+MoE and unit tests).
     pub(crate) fn submit_prefetches_with_stripe<F>(
         &mut self,
         storage: &[ExpertSlotStorage],
@@ -784,9 +734,6 @@ impl HexagonCacheEngine {
         })
     }
 
-    /// LES Rule 4 (prediction-guided warm-up at the end of prefill):
-    /// Protects top already-resident T1/T2 experts and queues top non-resident experts in layer
-    /// order `0, 1, 2, ...` within the gate so decode token 1 does not start cold.
     pub(super) fn submit_warmup_prefetches<F>(
         &mut self,
         storage: &[ExpertSlotStorage],
@@ -803,7 +750,6 @@ impl HexagonCacheEngine {
         if let Some(ref t2) = self.ram_tier {
             t2.retire_all_predicted();
         }
-        // Cancel any leftover queued prefetches from prefill (non-blocking).
         let mut i = 0usize;
         while i < self.inflight_slots.len() {
             let (slot, payload_bytes, _, _, stripe) = self.inflight_slots[i];
@@ -822,7 +768,6 @@ impl HexagonCacheEngine {
         }
         self.last_la_submit = None;
 
-        // Protect top already-resident T1/T2 experts across layers.
         let per_layer_prot_cap = self.gate.cfg.warmup_max_per_layer.max(2);
         for (layer, preds) in per_layer_preds.iter().enumerate() {
             let mut protected_in_layer = 0usize;
@@ -1134,7 +1079,6 @@ impl HexagonCacheEngine {
 
         let mut used_rank_mask = [0u16; Q4_PREFILL_MAX_B];
 
-        // Snapshot group descriptors out of `grouped_plan` so we can mutably complete pending slots
         for gi in 0..n_groups {
             let eg = self.grouped_plan.groups[gi];
             let slot = eg.slot;
@@ -1332,9 +1276,6 @@ impl HexagonCacheEngine {
         self.prefetch_pool.drain_all();
     }
 
-    /// Rebuild slot policy & prefetch pool after shrinking (`kept_slots < old_cap`) and/or
-    /// appending fresh empty slots (`kept_slots..new_cap`). Preserves surviving resident
-    /// experts in `0..kept_slots` and marks all dropped slots absent.
     pub(crate) fn resize_slots(&mut self, kept_slots: usize, new_cap: usize) {
         debug_assert!(self.inflight_slots.is_empty());
         if kept_slots < self.cache.capacity() {
@@ -1353,9 +1294,6 @@ impl HexagonCacheEngine {
         };
     }
 
-    /// Two-pool counterpart to [`Self::resize_slots`]: shrinks each pool to `kept_caps[c]`
-    /// (preserving surviving residents in `0..kept_caps[c]`), then grows to `new_caps[c]`
-    /// while preserving per-slot `needs_dsp_sync` flags across pool-0 offset shifts.
     pub(crate) fn resize_two_pool_slots(
         &mut self,
         old_caps: [usize; 2],

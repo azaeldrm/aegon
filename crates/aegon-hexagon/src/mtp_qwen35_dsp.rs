@@ -1,14 +1,3 @@
-//! Hexagon v75 NPU Qwen3.5 MTP drafter (`Qwen3_5MultiTokenPredictor`).
-//!
-//! Architecture: one full-attention decoder layer with its own Zero-Shuffle FP16 (`Vhf`) KV cache
-//! in Hexagon rpcmem, taking `fc(concat(rmsnorm(embed(tok)), rmsnorm(hidden)))`, followed by the
-//! target's statically mapped `lm_head_dsp_va` on prefix rows `0..shortlist_n` plus optional
-//! gathered `extra_ids` seen in the prompt and output.
-//!
-//! All `k` draft steps — plus any deferred committed `(token, hidden)` pairs from the previous
-//! verify round — execute inside ONE FastRPC call (Method 31, `MTP_SUBOP_QWEN35_DRAFT`), reusing
-//! the target's mapped `lm_head_dsp_va` for both token embeddings and shortlist scoring (zero copy).
-
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,7 +28,6 @@ pub const MTP_LM_HEAD_LAYOUT_STRIPED: u32 = 1;
 pub const MTP_MAX_DRAFT_K: usize = 16;
 pub const MTP_MAX_EXTRA_SHORTLIST: usize = 2048;
 
-/// Runtime configuration for [`Qwen35MtpDspDrafter`] (quantization, shortlist size, extra set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Qwen35MtpDspConfig {
     pub quant_fmt: MtpQuantFormat,
@@ -51,9 +39,6 @@ impl Qwen35MtpDspConfig {
     pub const DEFAULT_SHORTLIST_N: usize = 65_536;
     pub const DEFAULT_USE_EXTRA: bool = true;
 
-    /// Default configuration by target hidden size:
-    /// - 4B (`hidden_size > 2048`): `Q4_G32 + 64K + extra` (~65 MiB weights, runs on Hexagon NPU).
-    /// - 2B (`hidden_size <= 2048`): `Q8_G32 + 64K + extra` (reserved for future Q8 HVX path).
     pub fn default_for_hidden(hidden_size: usize) -> Self {
         let quant_fmt = if hidden_size > 2048 {
             MtpQuantFormat::Q4G32
@@ -67,9 +52,6 @@ impl Qwen35MtpDspConfig {
         }
     }
 
-    /// Parse overrides from `AEGON_MTP_QWEN_QUANT` (`q4|q8|q4_mse`),
-    /// `AEGON_MTP_SHORTLIST` (positive integer rows), and `AEGON_MTP_EXTRA_HEAD` (`0|1`),
-    /// starting from [`Self::default_for_hidden`].
     pub fn from_env_for_hidden(hidden_size: usize) -> Result<Self, String> {
         let mut cfg = Self::default_for_hidden(hidden_size);
         if let Ok(v) = std::env::var("AEGON_MTP_QWEN_QUANT") {
@@ -116,7 +98,6 @@ impl Qwen35MtpDspConfig {
         Ok(cfg)
     }
 
-    /// True if this quantization format is supported on the Hexagon NPU.
     #[inline]
     pub fn is_supported_on_dsp(&self) -> bool {
         matches!(
@@ -211,7 +192,6 @@ impl Default for MtpDraftOut {
 
 const _: () = assert!(std::mem::size_of::<MtpDraftOut>() == 136);
 
-/// Byte offsets of all 7 norms and 8 linear matrices inside the MTP weight slab.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MtpSlabLayout {
@@ -321,8 +301,6 @@ impl MtpSlabLayout {
     }
 }
 
-/// RAII wrapper for an rpcmem buffer statically mapped into 32-bit Hexagon DSP VA.
-/// Guarantees cleanup on any failure path during load as well as on drop/replacement.
 pub(crate) struct RpcmemMapping {
     rpc: Arc<FastRpc>,
     ptr: *mut u8,
@@ -353,7 +331,6 @@ impl RpcmemMapping {
         unsafe { std::slice::from_raw_parts(self.ptr, self.size) }
     }
 
-    /// Flush CPU writes via Method 6 `(in=1, out=0)` and map statically into 32-bit DSP VA.
     pub(crate) fn sync_and_map(&mut self, dsp_handle: u64, label: &str) -> Result<u32, String> {
         let fd = self
             .rpc
@@ -500,7 +477,6 @@ pub fn pack_mtp_weight_slab_into(
     Ok(())
 }
 
-/// Fill one step's 128-float `[cos[0..64], sin[0..64]]` RoPE table for Qwen3.5 MTP partial RoPE.
 #[doc(hidden)]
 #[inline]
 pub fn fill_mtp_rope_cs(inv_freq: &[f32], rope_pos: usize, dst: &mut [f32]) {
@@ -518,10 +494,6 @@ pub fn fill_mtp_rope_cs(inv_freq: &[f32], rope_pos: usize, dst: &mut [f32]) {
     }
 }
 
-/// Hexagon v75 NPU implementation of Qwen3.5's single-layer MTP drafter.
-///
-/// Field drop order matters: `kv_map` and `weight_map` are declared *before* `model` so both
-/// rpcmem static mappings are unmapped and freed while `model.dsp_handle` is still open.
 pub struct Qwen35MtpDspDrafter {
     pub cfg: Qwen35MtpConfig,
     pub quant_fmt: MtpQuantFormat,
@@ -540,7 +512,6 @@ pub struct Qwen35MtpDspDrafter {
     lm_head_sc_off: u32,
     lm_head_layout: u32,
 
-    // Dropped before `model` so unmap_static/free_rpcmem run while dsp_handle is valid.
     kv_map: RpcmemMapping,
     weight_map: RpcmemMapping,
     model: Arc<Qwen35HexagonModel>,
@@ -549,14 +520,11 @@ pub struct Qwen35MtpDspDrafter {
     dsp_kv_len: usize,
     rope_offset: usize,
 
-    // Deferred commit queue (batched directly into the next Method 31 DRAFT call)
     pending_tokens: Vec<u32>,
     pending_hiddens: Vec<f32>,
 
-    // Dynamic extra shortlist token IDs >= shortlist_n seen in prompt/output
     extra_ids: Vec<u32>,
 
-    // Reusable host staging buffers (zero per-step allocation)
     call_hiddens: Vec<f32>,
     call_rope_cs: Vec<f32>,
     profile: bool,
@@ -565,8 +533,6 @@ pub struct Qwen35MtpDspDrafter {
 unsafe impl Send for Qwen35MtpDspDrafter {}
 
 impl Qwen35MtpDspDrafter {
-    /// Load and validate a Hexagon NPU Qwen3.5 MTP drafter attached to a target [`Qwen35HexagonModel`].
-    /// Reuses the target's mapped `lm_head_dsp_va` with zero copy.
     pub fn load_for_target(
         dir: impl AsRef<Path>,
         model: Arc<Qwen35HexagonModel>,
@@ -641,7 +607,6 @@ impl Qwen35MtpDspDrafter {
         let st = SafetensorsFile::open(dir.join("mtp.safetensors"))?;
         let layout = MtpSlabLayout::compute(&cfg, dsp_cfg.quant_fmt)?;
 
-        // 1. Allocate & populate weight slab directly in rpcmem (RAII frees on any error).
         let mut weight_map = RpcmemMapping::alloc_zeroed(Arc::clone(&model.rpc), layout.total_bytes)?;
         pack_mtp_weight_slab_into(
             &st,
@@ -653,7 +618,6 @@ impl Qwen35MtpDspDrafter {
         )?;
         let weight_va = weight_map.sync_and_map(model.dsp_handle, "mtp_qwen35_weights")?;
 
-        // 2. Allocate & map MTP's own KV cache ([n_kv, max_ctx, hd] x 2 in model's KV format).
         let kv_half_bytes = align_up(
             hex_kv_tensor_bytes(kv_format, false, n_kv, max_ctx, hd) as u64,
             DATA_ALIGN,
@@ -705,13 +669,11 @@ impl Qwen35MtpDspDrafter {
         FastQwen35MtpDrafter::validate_against_target(cfg, target)
     }
 
-    /// Logical committed KV length (includes deferred commits not yet flushed to DSP).
     #[inline]
     pub fn kv_len(&self) -> usize {
         self.dsp_kv_len + self.pending_tokens.len()
     }
 
-    /// KV slots already written into DSP `kv_map`.
     #[inline]
     pub fn dsp_kv_len(&self) -> usize {
         self.dsp_kv_len
@@ -914,8 +876,6 @@ impl Qwen35MtpDspDrafter {
         Ok(())
     }
 
-    /// Batched prompt fill from a trailing window `[first_pos, first_pos + window_tokens.len())`
-    /// matching [`FastQwen35MtpDrafter::prefill_prompt_window`].
     pub fn prefill_prompt_window(
         &mut self,
         all_prompt_tokens: &[u32],
@@ -957,7 +917,6 @@ impl Qwen35MtpDspDrafter {
         self.run_commit_rpc(&window_tokens[1..l], &window_hiddens[..n_pairs * h])
     }
 
-    /// Batched prompt fill matching [`FastQwen35MtpDrafter::prefill_prompt`].
     pub fn prefill_prompt(
         &mut self,
         prompt_tokens: &[u32],
@@ -987,8 +946,6 @@ impl Qwen35MtpDspDrafter {
         self.run_commit_rpc(&prompt_tokens[start + 1..l], &prompt_hiddens[start * h..n_pairs * h])
     }
 
-    /// Flush any deferred `commit` pairs onto DSP `kv_map` immediately (normal decode batches
-    /// pending commits into the next `draft()` FastRPC call with zero extra round-trip).
     pub fn flush_pending(&mut self) -> Result<(), String> {
         if self.pending_tokens.is_empty() {
             return Ok(());
@@ -1003,8 +960,6 @@ impl Qwen35MtpDspDrafter {
         res
     }
 
-    /// Read back active DSP KV cache `[0..kv_len * kv_dim]` as f32 (for parity tests).
-    /// Drains dirty Hexagon L2 lines via Method 6 `(in=0, out=1)` before CPU reads `kv_map`.
     pub fn read_kv_f32(&mut self, out_k: &mut Vec<f32>, out_v: &mut Vec<f32>) -> Result<(), String> {
         self.flush_pending()?;
         let n = self.dsp_kv_len;
@@ -1105,7 +1060,6 @@ impl Qwen35MtpDspDrafter {
         Ok(ak == bk && av == bv)
     }
 
-    /// Set the optional top-1 softmax probability gate (`0.0` disables early stopping).
     pub fn set_confidence_threshold(&mut self, threshold: f32) {
         self.confidence_threshold = threshold.clamp(0.0, 1.0);
     }
@@ -1152,7 +1106,6 @@ impl MtpDrafter for Qwen35MtpDspDrafter {
             0
         };
 
-        // Pack [pending_hiddens..., last_hidden] and all (n_commit + k_max) RoPE tables once.
         self.call_hiddens.clear();
         self.call_hiddens.reserve((n_commit + 1) * h);
         self.call_hiddens.extend_from_slice(&self.pending_hiddens);
@@ -1240,7 +1193,6 @@ impl MtpDrafter for Qwen35MtpDspDrafter {
             .map_err(|e| format!("Method 31 MTP_SUBOP_QWEN35_DRAFT failed: {e}"))?;
         let wall_ms = elapsed_ms(t0);
 
-        // Commit succeeded: clear pending queue and advance dsp_kv_len to committed slot (step 0).
         self.pending_tokens.clear();
         self.pending_hiddens.clear();
         self.dsp_kv_len = out.kv_len_after_commit as usize;
@@ -1353,7 +1305,6 @@ mod tests {
         let cfg = synthetic_cfg(2560, 9216);
         let l4 = MtpSlabLayout::compute(&cfg, MtpQuantFormat::Q4G32).unwrap();
         assert_eq!(l4.total_bytes % 4096, 0);
-        // Qwen3.5-4B Q4_G32 weights + 7 norms = ~64.7 MiB
         assert!(l4.total_bytes > 60 * 1024 * 1024 && l4.total_bytes < 70 * 1024 * 1024);
         for off in [
             l4.pre_fc_norm_e_off,
@@ -1383,7 +1334,6 @@ mod tests {
             assert_eq!(off as u64 % DATA_ALIGN, 0, "offset {off} not 128B aligned");
         }
 
-        // Future Q8_G32 layout readiness check
         let l8 = MtpSlabLayout::compute(&cfg, MtpQuantFormat::Q8G32).unwrap();
         assert_eq!(l8.total_bytes % 4096, 0);
         assert!(l8.total_bytes > 120 * 1024 * 1024 && l8.total_bytes < 130 * 1024 * 1024);

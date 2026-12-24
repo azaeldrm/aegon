@@ -1,20 +1,15 @@
-//! Buffers: allocation, copies, fills, host caches and staging.
-
 use super::*;
 
 pub struct VkBuf {
     pub buffer: VkBuffer,
     pub memory: VkDeviceMemory,
     pub size: usize,
-    pub mapped: *mut u8, // non-null if host-visible
+    pub mapped: *mut u8,
 }
 
 unsafe impl Send for VkBuf {}
 unsafe impl Sync for VkBuf {}
 
-/// Host-visible Vulkan staging buffer tracking cacheability & coherency properties
-/// so non-coherent `HOST_CACHED` buffers on Adreno/mobile GPUs can be explicitly
-/// invalidated before CPU reads and flushed after CPU writes.
 pub struct VkHostBuf {
     pub buf: VkBuf,
     pub is_coherent: bool,
@@ -40,9 +35,6 @@ impl VkContext {
         None
     }
 
-    /// Allocate a Vulkan storage buffer. Prefers UMA (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`)
-    /// on integrated/mobile GPUs; on discrete GPUs uses pure `DEVICE_LOCAL` VRAM for GPU buffers
-    /// and system-RAM `HOST_VISIBLE | HOST_COHERENT` for host-visible buffers (never saturating 256 MB BAR!).
     pub fn alloc_buffer(&self, size: usize, host_visible: bool) -> Result<VkBuf, String> {
         self.check_not_lost()?;
         VK_ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -77,8 +69,6 @@ impl VkContext {
                     reqs.size,
                 )
             } else {
-                // On discrete GPUs, prefer HOST_VISIBLE | HOST_COHERENT | HOST_CACHED system RAM
-                // (PCIe-snooped write-back RAM: 100x faster logits readback than uncached WC!).
                 (0..self.mem_props.memory_type_count)
                     .find(|&i| {
                         let mt = self.mem_props.memory_types[i as usize];
@@ -125,7 +115,6 @@ impl VkContext {
         };
         let mut memory: VkDeviceMemory = 0;
         let mut rc = unsafe { (self.alloc_memory)(self.device, &mai, ptr::null(), &mut memory) };
-        // If DEVICE_LOCAL VRAM is exhausted (e.g. shared workstation GPU), gracefully fall back to HOST_VISIBLE system RAM!
         if rc != VK_SUCCESS && !host_visible {
             if let Some(sys_idx) = self.find_mem_type(
                 reqs.memory_type_bits,
@@ -174,10 +163,6 @@ impl VkContext {
         Ok(VkBuf { buffer, memory, size: alloc_sz, mapped })
     }
 
-    /// Allocate a host-visible Vulkan staging buffer strongly preferring `HOST_CACHED` memory
-    /// so CPU reads (e.g. Vulkan -> Hexagon KV handoff on Adreno) run at full cached DRAM speed
-    /// instead of uncached write-combining speed. Tracks `is_coherent` so callers invalidate
-    /// before CPU reads and flush after CPU writes when non-coherent.
     pub fn alloc_host_cached_buffer(&self, size: usize) -> Result<VkHostBuf, String> {
         self.check_not_lost()?;
         VK_ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -220,8 +205,6 @@ impl VkContext {
         let dl = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
         let mem_idx = if self.is_uma {
-            // On mobile UMA (Adreno/Mali), prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED
-            // (coherent first, then non-coherent which Adreno exposes for fast CPU reads).
             find_exact(dl | hv | hc | coh, 0)
                 .or_else(|| find_exact(dl | hv | hc, 0))
                 .or_else(|| find_exact(hv | hc | coh, 0))
@@ -230,7 +213,6 @@ impl VkContext {
                 .or_else(|| find_exact(hv | coh, 0))
                 .or_else(|| find_exact(hv, 0))
         } else {
-            // On discrete GPUs, keep staging in system RAM (non-DEVICE_LOCAL) so 256 MB BAR is untouched.
             find_exact(hv | hc | coh, dl)
                 .or_else(|| find_exact(hv | hc, dl))
                 .or_else(|| find_exact(hv | coh, dl))
@@ -289,7 +271,6 @@ impl VkContext {
         self.free_buffer(hbuf.buf);
     }
 
-    /// Invalidate CPU caches for a GPU-written host buffer range (no-op if `HOST_COHERENT`).
     pub fn invalidate_host_buf(&self, hbuf: &VkHostBuf, offset: usize, len: usize) -> Result<(), String> {
         self.check_not_lost()?;
         if hbuf.is_coherent || len == 0 {
@@ -314,7 +295,6 @@ impl VkContext {
         self.check_vk(rc, "vkInvalidateMappedMemoryRanges")
     }
 
-    /// Flush CPU writes for a host buffer range before GPU reads (no-op if `HOST_COHERENT`).
     pub fn flush_host_buf(&self, hbuf: &VkHostBuf, offset: usize, len: usize) -> Result<(), String> {
         self.check_not_lost()?;
         if hbuf.is_coherent || len == 0 {
@@ -339,7 +319,6 @@ impl VkContext {
         self.check_vk(rc, "vkFlushMappedMemoryRanges")
     }
 
-    /// Upload host bytes into a `DEVICE_LOCAL` buffer (zero-copy memcpy on UMA; fast staging copy on dGPU).
     pub fn upload_device_buffer(&self, bytes: &[u8]) -> Result<VkBuf, String> {
         if self.is_uma {
             let buf = self.alloc_buffer(bytes.len(), true)?;
@@ -354,7 +333,6 @@ impl VkContext {
         Ok(dev)
     }
 
-    /// Copy a sub-range from host-visible `src` to `dst` inside the active command batch.
     pub fn cmd_copy(&self, src: &VkBuf, src_off: usize, dst: &VkBuf, dst_off: usize, len: usize) {
         #[cfg(debug_assertions)]
         {
@@ -379,7 +357,6 @@ impl VkContext {
         self.submit_and_wait()
     }
 
-    /// Zero-fill a GPU buffer (4-byte aligned size) inside the active command batch.
     pub fn cmd_fill_zero(&self, dst: &VkBuf, dst_off: usize, len: usize) {
         if len == 0 {
             return;
@@ -396,7 +373,6 @@ impl VkContext {
         unsafe { (self.cmd_fill_buffer)(self.cur_cmd_buf(), dst.buffer, dst_off as VkDeviceSize, len as VkDeviceSize, 0) };
     }
 
-    /// Synchronously zero-fill one or more GPU buffers (used for DEVICE_LOCAL state/KV reset).
     pub fn fill_zero_sync(&self, bufs: &[(&VkBuf, usize)]) -> Result<(), String> {
         self.begin_batch()?;
         for &(b, len) in bufs {
@@ -438,15 +414,12 @@ impl VkContext {
     }
 }
 
-/// Start allocating a staging buffer of `bytes` plus 50% headroom for later turns.
 pub fn spawn_host_staging(vk: &std::sync::Arc<VkContext>, bytes: usize) -> Option<PendingHostBuf> {
     let vk = std::sync::Arc::clone(vk);
     std::thread::Builder::new()
         .name("aegon-vk-staging".into())
         .spawn(move || {
             let b = vk.alloc_host_cached_buffer(bytes.saturating_add(bytes / 2))?;
-            // Read one byte per page now, so the handoff copy does not take the page faults.
-            // Reads only: a write could leave dirty cache lines over later GPU output.
             for off in (0..bytes.min(b.buf.size)).step_by(4096) {
                 unsafe { std::ptr::read_volatile(b.buf.mapped.add(off)) };
             }
@@ -455,7 +428,6 @@ pub fn spawn_host_staging(vk: &std::sync::Arc<VkContext>, bytes: usize) -> Optio
         .ok()
 }
 
-/// Wait for a pending allocation. Failure yields `None`; the caller then allocates synchronously.
 pub fn join_host_staging(pending: &mut Option<PendingHostBuf>) -> Option<VkHostBuf> {
     pending.take()?.join().ok()?.ok()
 }

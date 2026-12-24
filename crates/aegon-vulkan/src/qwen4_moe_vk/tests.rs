@@ -46,7 +46,6 @@ fn qwen4_moe_vk_batched_prefill_and_verify_e2e() {
         model.cfg.ple_layers,
     );
 
-    // ~100-token grounded prompt with repeated identifiers so NgramDrafter gets real matches
     let prompt = concat!(
         "<|im_start|>user\n",
         "Telemetry Entry 1: Mission ORION-9472 launched from Pad 39A with fuel pressure 412.5 psi.\n",
@@ -66,7 +65,6 @@ fn qwen4_moe_vk_batched_prefill_and_verify_e2e() {
     let n_gen = 32usize;
     let n_layers = model.cfg.num_hidden_layers as f64;
 
-    // 1. Baseline: fresh session with per-token forward_token prefill + 32 greedy tokens
     let (ref_logits, ref_tokens, ref_prefill_s, ref_decode_s) = {
         let mut s_ref = Qwen4MoeVulkanSession::new(Arc::clone(&model), 1024, 4)
             .expect("create baseline session");
@@ -106,7 +104,6 @@ fn qwen4_moe_vk_batched_prefill_and_verify_e2e() {
         (logits_snap, out_toks, prefill_s, decode_s)
     };
 
-    // 2. Batched prefill_tokens on a fresh session + 32 greedy decode tokens
     let (batched_prefill_s, prefill_routed, prefill_unique, _bat_toks) = {
         let mut s_bat = Qwen4MoeVulkanSession::new(Arc::clone(&model), 1024, 4)
             .expect("create batched session");
@@ -156,7 +153,6 @@ fn qwen4_moe_vk_batched_prefill_and_verify_e2e() {
         (prefill_s, ra, ur, out_toks)
     };
 
-    // 3. Speculative verify path on a fresh session: NgramDrafter + forced-wrong drafts for rollback!
     {
         let mut s_ver = Qwen4MoeVulkanSession::new(Arc::clone(&model), 1024, 4)
             .expect("create verify session");
@@ -188,16 +184,12 @@ fn qwen4_moe_vk_batched_prefill_and_verify_e2e() {
             let max_d = rem.min(3);
             draft_buf.clear();
 
-            // Inject deliberate wrong drafts on early steps to guarantee all rollback paths (keep=1, 2, 3) run!
             if step_idx == 0 && max_d >= 3 {
-                // Force immediate rejection at draft 0 -> keep = 1
                 draft_buf.extend_from_slice(&[1, 2, 3]);
             } else if step_idx == 1 && max_d >= 3 && out_toks.len() + 1 < ref_tokens.len() {
-                // Force accept draft 0, reject draft 1 -> keep = 2
                 let true_next = ref_tokens[out_toks.len()];
                 draft_buf.extend_from_slice(&[true_next, (true_next + 7) % 1000 + 10, 42]);
             } else if step_idx == 2 && max_d >= 3 && out_toks.len() + 2 < ref_tokens.len() {
-                // Force accept drafts 0 & 1, reject draft 2 -> keep = 3
                 let t0 = ref_tokens[out_toks.len()];
                 let t1 = ref_tokens[out_toks.len() + 1];
                 draft_buf.extend_from_slice(&[t0, t1, (t1 + 11) % 1000 + 10]);
@@ -273,7 +265,6 @@ fn qwen4_moe_vk_batched_prefill_and_verify_e2e() {
             "32-token greedy decode via forward_verify_batch+commit_verify diverged from plain greedy decode!"
         );
     }
-    // 4. L+1 Lookahead ON vs OFF exact-output equivalence (--temp 0) + prefetch hit/waste metrics
     {
         let (off_logits, off_tokens, off_stats) = {
             let mut s_off = Qwen4MoeVulkanSession::new_with_lookahead(
@@ -534,7 +525,6 @@ fn synthetic_qwen4_moe_vk_mixed_experts_cpu_and_batch_parity() {
             let exps = &layer_exp_w[l];
             match expert_mode {
                 0 => {
-                    // Homogeneous Q3_G32 (no map)
                     let stride = ExpertDType::Q3G32.record_bytes(hs, inter);
                     let mut blob = Vec::new();
                     for (wg, wu, wd) in exps {
@@ -543,7 +533,6 @@ fn synthetic_qwen4_moe_vk_mixed_experts_cpu_and_batch_parity() {
                     wr.add_tensor_with_flags(&ExpertDType::Q3G32.tensor_name(l), DType::Q3G32, &[n_experts as u64, stride as u64], had, &blob).unwrap();
                 }
                 1 => {
-                    // Permuted Q3_G32 with exps_map -> bit-identical to homogeneous
                     let stride = ExpertDType::Q3G32.record_bytes(hs, inter);
                     let perm = [4usize, 1, 5, 0, 3, 2];
                     let mut blob = Vec::new();
@@ -558,7 +547,6 @@ fn synthetic_qwen4_moe_vk_mixed_experts_cpu_and_batch_parity() {
                     wr.add_tensor(&format!("{p}.exps_map"), DType::U16, &[n_experts as u64], &map_bytes).unwrap();
                 }
                 _ => {
-                    // Layer 0: all 4 formats mixed; Layer 1: Q2_G64 + Q3_G32 mixed
                     let dtypes: [ExpertDType; 6] = if l == 0 {
                         [
                             ExpertDType::Q2G64,
@@ -638,7 +626,6 @@ fn synthetic_qwen4_moe_vk_mixed_experts_cpu_and_batch_parity() {
         (l1, l10, sess.logits.clone())
     };
 
-    // 2. Vulkan on mixed model: token-by-token (lookahead ON & OFF), batched prefill, and verify batch
     let vk_mix_model = Arc::new(
         Qwen4MoeVulkanModel::load(WeightSource::open(&p_mix).unwrap(), 64).unwrap(),
     );
@@ -672,7 +659,6 @@ fn synthetic_qwen4_moe_vk_mixed_experts_cpu_and_batch_parity() {
         (l10, ver_logits[verify_toks.len() - 1].clone())
     };
 
-    // 3. Homogeneous Q3_G32 vs permuted exps_map Q3_G32 on Vulkan (decode + batched prefill)
     let run_vk_both = |p: &Path| -> (Vec<f32>, Vec<f32>) {
         let m = Arc::new(Qwen4MoeVulkanModel::load(WeightSource::open(p).unwrap(), 64).unwrap());
         let mut s1 = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&m), 64, 2, true).unwrap();
@@ -872,14 +858,12 @@ fn synthetic_qwen4_moe_vk_rotated_lm_head_decode_parity() {
     assert_eq!(model.lm_chunks[0].mat.had_log2, 6);
 
     let prompt = [2u32, 5, 7, 3];
-    // Cold-cache forward_token hits the async-overlap branch on first misses; subsequent warm steps hit the zero-miss branch.
     let mut s_tok = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 32, 2, false).unwrap();
     let mut tok_logits = Vec::new();
     for &t in &prompt {
         s_tok.forward_token(t, true).unwrap();
         tok_logits.push(s_tok.logits.clone());
     }
-    // Reset and run again with warm expert cache so every token takes the zero-miss branch!
     s_tok.reset();
     let mut warm_logits = Vec::new();
     for &t in &prompt {
@@ -887,7 +871,6 @@ fn synthetic_qwen4_moe_vk_rotated_lm_head_decode_parity() {
         warm_logits.push(s_tok.logits.clone());
     }
 
-    // Batched prefill (LogitsMode::LastOnly) + verify batch (LogitsMode::All)
     let mut s_bat = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 32, 2, false).unwrap();
     s_bat.prefill_tokens(&prompt).unwrap();
     let bat_last = s_bat.logits.clone();
@@ -1031,7 +1014,6 @@ fn synthetic_qwen4_moe_vk_q3_q2_trunk_verify_batch_parity() {
         for l in 0..n_layers {
             let p = format!("blk.{l}");
             let s0 = 10 + (l as u64) * 20;
-            // Mix Q3G32, Q2G32, Q2G64 across trunk projections, including FWHT had_log2=6 on layer 0.
             let had = if l == 0 { 6u32 } else { 0u32 };
             wr.add_tensor(&format!("{p}.hc_attn_norm.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
             wr.add_tensor_with_flags(&format!("{p}.hc_attn_down_inject.weight"), DType::Q3G32, &[(hc_lr + hc) as u64, hc_hs as u64], had, &q_mat(DType::Q3G32, hc_lr + hc, hc_hs, s0, had)).unwrap();
@@ -1071,7 +1053,6 @@ fn synthetic_qwen4_moe_vk_q3_q2_trunk_verify_batch_parity() {
     let prompt = [2u32, 5, 7, 3, 11, 4, 9, 6, 13, 8];
     let verify_toks = [10u32, 12, 3, 14];
 
-    // Sequential single-token decode (FP32 GEMV) over prompt + verify tokens
     let mut s_tok = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
     for (i, &t) in prompt.iter().enumerate() {
         s_tok.forward_token(t, i + 1 == prompt.len()).unwrap();
@@ -1083,7 +1064,6 @@ fn synthetic_qwen4_moe_vk_q3_q2_trunk_verify_batch_parity() {
         tok_ver_logits.push(s_tok.logits.clone());
     }
 
-    // Speculative verify batch (B=4 < 8) from identical prompt state — must match FP32 decode tightly!
     let mut s_ver = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
     for (i, &t) in prompt.iter().enumerate() {
         s_ver.forward_token(t, i + 1 == prompt.len()).unwrap();
@@ -1092,7 +1072,6 @@ fn synthetic_qwen4_moe_vk_q3_q2_trunk_verify_batch_parity() {
     s_ver.forward_verify_batch(&verify_toks, &mut bat_ver_logits).unwrap();
     s_ver.commit_verify(verify_toks.len(), verify_toks.len()).unwrap();
 
-    // Batched prefill (B=10 >= 8) exercises the preserved DP4A prefill path for non-Q4 trunk mats.
     let mut s_pre = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
     s_pre.prefill_tokens(&prompt).unwrap();
     let bat_prefill_last = s_pre.logits.clone();

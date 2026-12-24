@@ -1,6 +1,3 @@
-//! Qwen3.5 (2B / 4B) exact CPU inference engine (3:1 Gated DeltaNet + Full GQA).
-//! Serves as both the bit-exact verification oracle for Hexagon/Vulkan and a fast ARM64 `dotprod` backend.
-
 use std::sync::Arc;
 
 use aegon_core::config::{DenseLayerKind, MoeFfnConfig, Qwen35Config};
@@ -95,7 +92,6 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
-/// Apply standard half-split RoPE to the first `rotary_dim` dimensions of `vec` (rest are NoPE).
 #[inline]
 fn apply_partial_rope(vec: &mut [f32], rotary_dim: usize, cos: &[f32], sin: &[f32]) {
     let half = rotary_dim / 2;
@@ -114,17 +110,17 @@ enum LayerSpec {
         attn_qkv: String,
         attn_gate: String,
         in_had: u32,
-        ssm_alpha: Vec<f32>, // [n_v_heads * hidden_size], always F32, never rotated
-        ssm_beta: Vec<f32>,  // [n_v_heads * hidden_size], always F32, never rotated
+        ssm_alpha: Vec<f32>,
+        ssm_beta: Vec<f32>,
         ssm_out: String,
         out_had: u32,
-        ssm_conv1d: Vec<f32>, // [qkv_dim * kernel]
-        ssm_a: Vec<f32>,      // [n_v_heads], already negative (-exp(A_log)) in GGUF
-        ssm_dt_bias: Vec<f32>, // [n_v_heads]
-        ssm_norm: Vec<f32>,   // [v_head_dim]
+        ssm_conv1d: Vec<f32>,
+        ssm_a: Vec<f32>,
+        ssm_dt_bias: Vec<f32>,
+        ssm_norm: Vec<f32>,
     },
     FullAttn {
-        attn_q: String, // outputs [cfg.attn_q_rows()]: per-head [q, gate] if gated_attention, else [q]
+        attn_q: String,
         attn_k: String,
         attn_v: String,
         in_had: u32,
@@ -132,9 +128,7 @@ enum LayerSpec {
         out_had: u32,
         q_norm: Option<Vec<f32>>,
         k_norm: Option<Vec<f32>>,
-        /// 0 for full causal attention; > 0 for sliding-window attention (current token included).
         sliding_window: usize,
-        /// Per-head scalar output gate `[num_attention_heads * hidden_size]` F32 (LFM3).
         head_gate: Option<Vec<f32>>,
     },
     ShortConv {
@@ -142,15 +136,11 @@ enum LayerSpec {
         in_had: u32,
         out_proj: String,
         out_had: u32,
-        /// Depthwise causal conv weights `[hidden_size * kernel]`, row-major `[d * k + j]`, `j = 0` oldest.
         conv_w: Vec<f32>,
         kernel: usize,
     },
 }
 
-/// Route a single token's normalized hidden state `x` (`[hs]`) via sigmoid logits + additive
-/// choice bias (`bias` affects ONLY expert selection; exact ties go to the lower expert index)
-/// and return the `top_k` `(expert_idx, weight)` pairs in deterministic choice order.
 pub fn route_moe_sigmoid_topk(
     router_w: &[f32],
     router_bias: &[f32],
@@ -193,9 +183,6 @@ pub fn route_moe_sigmoid_topk(
     }
 }
 
-/// Execute `selected` routed SwiGLU experts in parallel over `pool` for any `.aegon` / BF16 3D
-/// expert tensor format, then accumulate weighted outputs into `out_sum[..hs]` in deterministic
-/// `selected` order.
 #[allow(clippy::too_many_arguments)]
 fn run_moe_experts_view_parallel(
     pool: &CpuPool,
@@ -664,7 +651,6 @@ impl Qwen35CpuModel {
         })
     }
 
-    /// Look up an unscaled target token embedding from `token_embd.weight`.
     pub fn embed_token(&self, token_id: u32, out: &mut [f32]) -> Result<(), String> {
         let hs = self.cfg.hidden_size;
         if out.len() != hs {
@@ -677,7 +663,6 @@ impl Qwen35CpuModel {
             .lookup_row_f32("token_embd.weight", token_id as usize, out)
     }
 
-    /// Project a normalized hidden state `[hidden_size]` through the target's (tied) LM head.
     pub fn lm_head_logits(
         &self,
         pool: &CpuPool,
@@ -709,8 +694,8 @@ impl Qwen35CpuModel {
 }
 
 struct DeltaNetState {
-    conv_hist: Vec<f32>, // [(kernel - 1) * qkv_dim], oldest first
-    s_mat: Vec<f32>,     // [n_v_heads * d_k * d_v]
+    conv_hist: Vec<f32>,
+    s_mat: Vec<f32>,
 }
 
 struct FullKvCache {
@@ -720,7 +705,6 @@ struct FullKvCache {
 }
 
 struct ShortConvState {
-    /// Causal depthwise conv history `[(kernel - 1) * hidden_size]`, time-major oldest-row-first.
     hist: Vec<f32>,
 }
 
@@ -739,17 +723,13 @@ const _: () = assert!(
 );
 
 struct ShortConvVerifySnap {
-    /// History snapshot right before token 0 of the batch.
     hist_pre: Vec<f32>,
-    /// `u = B * x` for tokens `0..B` (`B_MAX * hidden_size`), replayed on partial commit rollback.
     u_batch: Vec<f32>,
 }
 
 struct DeltaNetVerifySnap {
-    /// Post-`t=0` snapshots of `conv_hist` and `s_mat` for O(1) swap rollback.
     conv_t0: Vec<f32>,
     s_t0: Vec<f32>,
-    /// Saved inputs for `t = 1..B` (`(B_MAX - 1)` entries) for exact `commit_verify` replay.
     qkv_tail: Vec<f32>,
     alpha_tail: Vec<f32>,
     beta_tail: Vec<f32>,
@@ -786,9 +766,7 @@ struct Qwen35VerifyScratch {
     act_sc: Vec<f32>,
     act_sum: Vec<i32>,
     logits: Vec<f32>,
-    /// Indexed by layer `l` (Some for DeltaNet layers, None otherwise).
     dn_snaps: Vec<Option<DeltaNetVerifySnap>>,
-    /// Indexed by layer `l` (Some for ShortConv layers, None otherwise).
     sc_snaps: Vec<Option<ShortConvVerifySnap>>,
 }
 
@@ -886,7 +864,6 @@ impl Qwen35VerifyScratch {
     }
 }
 
-/// Exact single-token causal depthwise ShortConv step (shared by decode, prefill, and verify batch).
 fn shortconv_step_cpu(
     hs: usize,
     kernel: usize,
@@ -925,7 +902,6 @@ fn shortconv_step_cpu(
     }
 }
 
-/// Exact single-token Conv1D + Gated DeltaNet state update (shared by batched verify and rollback replay).
 #[allow(clippy::too_many_arguments)]
 fn deltanet_step_cpu(
     cfg: &Qwen35Config,
@@ -1244,8 +1220,6 @@ impl Qwen35CpuSession {
         }
     }
 
-    /// Post-`output_norm` hidden state for row `row` of the last `forward_verify_batch`, or
-    /// `row == 0` after `forward_token(_, true)` / `prefill_tokens`.
     pub fn verify_hidden(&self, row: usize) -> &[f32] {
         let hs = self.model.cfg.hidden_size;
         assert!(
@@ -1256,8 +1230,6 @@ impl Qwen35CpuSession {
         &self.verify_hidden_buf[row * hs..(row + 1) * hs]
     }
 
-    /// Configure how many trailing post-`output_norm` hidden states `prefill_tokens` retains
-    /// (`0` = disabled, zero overhead).
     pub fn set_prefill_hidden_window(&mut self, n: usize) {
         self.prefill_hidden_window = n;
         if n == 0 {
@@ -1266,20 +1238,14 @@ impl Qwen35CpuSession {
         }
     }
 
-    /// Post-`output_norm` hidden states captured during the last `prefill_tokens` call:
-    /// `(first_pos, flat_slice)` with length `count * hidden_size`.
     pub fn prefill_hidden(&self) -> (usize, &[f32]) {
         (self.prefill_hidden_first_pos, &self.prefill_hidden_buf)
     }
 
-    /// True: `Qwen35CpuSession` supports tapping intermediate layer residual streams for DSpark.
     pub fn supports_aux_hidden(&self) -> bool {
         true
     }
 
-    /// Configure target layers whose post-block residual stream (`h` after FFN residual add) is
-    /// tapped during prefill (`prefill_*_with_aux`) and decode/verify (`verify_aux_hidden`).
-    /// Passing `&[]` disables capture and frees scratch memory (zero overhead).
     pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
         let n_layers = self.model.cfg.num_hidden_layers;
         let hs = self.model.cfg.hidden_size;
@@ -1315,14 +1281,10 @@ impl Qwen35CpuSession {
         Ok(())
     }
 
-    /// Currently configured aux-hidden tap layers (empty when disabled).
     pub fn aux_hidden_layers(&self) -> &[usize] {
         &self.aux_hidden_layers
     }
 
-    /// Concatenated post-layer residual stream `[num_tap_layers * hidden_size]` for `row` of the
-    /// last `forward_token` (`row == 0`) or `forward_verify_batch` (`row < B`).
-    /// Returns `&[]` when aux capture is disabled or `row` is out of range.
     pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
         if self.aux_hidden_layers.is_empty() || row >= self.verify_aux_hidden_rows {
             return &[];
@@ -1337,9 +1299,6 @@ impl Qwen35CpuSession {
             && self.pos + batch_len <= self.max_ctx
     }
 
-    /// Roll back `self.pos` to `new_pos` (must be `<= self.pos`).
-    /// Note: Full-attention KV entries past `new_pos` are logically discarded; DeltaNet recurrent
-    /// states are not snapshot-restored by this helper.
     pub fn rollback_pos(&mut self, new_pos: usize) {
         assert!(
             new_pos <= self.pos,
@@ -1350,18 +1309,14 @@ impl Qwen35CpuSession {
         self.logits_valid = false;
     }
 
-    /// Post-`output_norm` hidden state from the most recent `forward_token(_, true)`.
     pub fn last_hidden(&self) -> &[f32] {
         &self.norm_buf
     }
 
-    /// Pre-`output_norm` hidden state from the most recent `forward_token`.
     pub fn last_hidden_pre_norm(&self) -> &[f32] {
         &self.h
     }
 
-    /// Compute and copy the post-`output_norm` hidden state of the most recent `forward_token`
-    /// into `out` (works even when `compute_logits == false`, e.g. during prompt prefill).
     pub fn copy_last_hidden(&self, out: &mut [f32]) {
         rmsnorm(
             &self.h,
@@ -1371,7 +1326,6 @@ impl Qwen35CpuSession {
         );
     }
 
-    /// Read-only view of a full-attention layer's KV cache (`None` for DeltaNet layers).
     pub fn kv_layer_view(&self, layer_idx: usize) -> Option<KvCacheView<'_>> {
         match self.states.get(layer_idx)? {
             LayerState::FullAttn(kv) => Some(KvCacheView {
@@ -1387,7 +1341,6 @@ impl Qwen35CpuSession {
         }
     }
 
-    /// Project a normalized hidden state through the target's tied LM head using this session's thread pool.
     pub fn compute_lm_head(
         &mut self,
         hidden: &[f32],
@@ -1566,7 +1519,6 @@ impl Qwen35CpuSession {
         let hs = cfg.hidden_size;
         let eps = cfg.rms_norm_eps;
 
-        // 1. Token embedding lookup (no sqrt(hs) scaling in Qwen3.5) or ready image row
         match row {
             PrefillRow::Token(token_id) => {
                 model
@@ -1578,7 +1530,6 @@ impl Qwen35CpuSession {
             }
         }
 
-        // Precompute interleaved M-RoPE cos/sin for Full Attention (and optional Sliding Attention) layers
         let sections = cfg.mrope_sections;
         for (i, &inv_f) in model.inv_freq.iter().enumerate() {
             let ang = rope[mrope_axis(i, sections)] as f32 * inv_f;
@@ -1594,7 +1545,6 @@ impl Qwen35CpuSession {
             }
         }
 
-        // 2. Hybrid Transformer Layers (3:1 Gated DeltaNet + Full GQA)
         for l in 0..cfg.num_hidden_layers {
             let layer = &model.layers[l];
             rmsnorm(&self.h, &layer.attn_norm, eps, &mut self.norm_buf);
@@ -1624,11 +1574,9 @@ impl Qwen35CpuSession {
                     let d_k = cfg.ssm_state_size;
                     let d_v = cfg.ssm_v_head_dim();
 
-                    // Unrotated F32 alpha / beta projections (always read from unrotated norm_buf)
                     f32_gemv(ssm_alpha, n_vh, hs, &self.norm_buf, &mut self.alpha_buf);
                     f32_gemv(ssm_beta, n_vh, hs, &self.norm_buf, &mut self.beta_buf);
 
-                    // Shared input rotation (once) + Q8 quant for attn_qkv and attn_gate
                     prep_act_rot(
                         &self.norm_buf,
                         *in_had,
@@ -1652,8 +1600,7 @@ impl Qwen35CpuSession {
                         &mut self.z_buf,
                     );
 
-                    // Causal depthwise Conv1D (kernel=4) + SiLU
-                    let hist_len = k_sz - 1; // 3
+                    let hist_len = k_sz - 1;
                     for c in 0..qkv_dim {
                         let w = &ssm_conv1d[c * k_sz..(c + 1) * k_sz];
                         let mut sum = w[k_sz - 1] * self.qkv_buf[c];
@@ -1662,7 +1609,6 @@ impl Qwen35CpuSession {
                         }
                         self.conv_out[c] = silu(sum);
                     }
-                    // Shift conv history: [0] <- [1] <- [2] <- qkv_buf
                     for t in 0..hist_len - 1 {
                         let (dst_part, src_part) = dn.conv_hist.split_at_mut((t + 1) * qkv_dim);
                         dst_part[t * qkv_dim..(t + 1) * qkv_dim]
@@ -1671,7 +1617,6 @@ impl Qwen35CpuSession {
                     dn.conv_hist[(hist_len - 1) * qkv_dim..hist_len * qkv_dim]
                         .copy_from_slice(&self.qkv_buf);
 
-                    // Split Q, K, V
                     let qk_dim = n_kh * d_k;
                     let q_all = &self.conv_out[0..qk_dim];
                     let k_all = &self.conv_out[qk_dim..2 * qk_dim];
@@ -1690,7 +1635,6 @@ impl Qwen35CpuSession {
                         let k_src = &k_all[kh * d_k..(kh + 1) * d_k];
                         let v_src = &v_all[h * d_v..(h + 1) * d_v];
 
-                        // L2-normalize q and k (with q_scale = 1/sqrt(d_k))
                         let q_sq: f32 = q_src.iter().map(|&x| x * x).sum();
                         let q_inv = q_scale / (q_sq + 1e-6).sqrt();
                         for i in 0..d_k {
@@ -1702,14 +1646,12 @@ impl Qwen35CpuSession {
                             kn[i] = k_src[i] * k_inv;
                         }
 
-                        // Decay g = ssm_a[h] * softplus(alpha[h] + dt_bias[h])  (ssm_a < 0)
                         let g = ssm_a[h] * softplus(self.alpha_buf[h] + ssm_dt_bias[h]);
                         let decay = g.exp();
                         let beta = sigmoid(self.beta_buf[h]);
 
                         let s_mat = &mut dn.s_mat[h * d_k * d_v..(h + 1) * d_k * d_v];
 
-                        // 1. Decay S and retrieve r = S^T k
                         ret.fill(0.0);
                         for i in 0..d_k {
                             let row = &mut s_mat[i * d_v..(i + 1) * d_v];
@@ -1721,7 +1663,6 @@ impl Qwen35CpuSession {
                             }
                         }
 
-                        // 2. Delta update u = beta * (v - r); S += k * u^T; o = S^T q
                         out_h.fill(0.0);
                         for j in 0..d_v {
                             ret[j] = beta * (v_src[j] - ret[j]);
@@ -1737,7 +1678,6 @@ impl Qwen35CpuSession {
                             }
                         }
 
-                        // 3. Gated RMSNorm: rmsnorm(o, ssm_norm) * silu(z_h)
                         rmsnorm(&out_h, ssm_norm, eps, &mut norm_h);
                         let z_h = &self.z_buf[h * d_v..(h + 1) * d_v];
                         let y_dst = &mut self.ssm_y[h * d_v..(h + 1) * d_v];
@@ -1746,7 +1686,6 @@ impl Qwen35CpuSession {
                         }
                     }
 
-                    // Output projection ssm_out + residual
                     prep_act_rot(
                         &self.ssm_y[..inner],
                         *out_had,
@@ -1823,7 +1762,6 @@ impl Qwen35CpuSession {
                         f32_gemv(hg_w, n_heads, hs, &self.norm_buf[..hs], &mut self.head_gate_buf[..n_heads]);
                     }
 
-                    // Extract Q (and optional sigmoid output gate), apply optional q_norm + RoPE
                     let mut tmp = vec![0.0f32; hd];
                     for head in 0..n_heads {
                         let q_src = if cfg.gated_attention {
@@ -1843,7 +1781,6 @@ impl Qwen35CpuSession {
                         self.q_buf[head * hd..(head + 1) * hd].copy_from_slice(&tmp);
                     }
 
-                    // Optional K norm + RoPE + write KV cache
                     for head in 0..n_kv {
                         let kh = &mut self.k_buf[head * hd..(head + 1) * hd];
                         if let Some(kn) = k_norm.as_deref() {
@@ -1858,7 +1795,6 @@ impl Qwen35CpuSession {
                     kv.k[kv_off..kv_off + kv.kv_dim].copy_from_slice(&self.k_buf);
                     kv.v[kv_off..kv_off + kv.kv_dim].copy_from_slice(&self.v_buf);
 
-                    // GQA attention with configured attention_scale and optional sliding window
                     let scale = cfg.attention_scale;
                     let seq_len = pos + 1;
                     let t_start = if *sliding_window > 0 {
@@ -1912,7 +1848,6 @@ impl Qwen35CpuSession {
                         }
                     }
 
-                    // O projection + optional post_op_norm + residual
                     prep_act_rot(
                         &self.attn_out[..q_dim],
                         *out_had,
@@ -2003,7 +1938,6 @@ impl Qwen35CpuSession {
                 _ => unreachable!(),
             }
 
-            // 3. FFN (Dense SwiGLU or MoE) + residual
             rmsnorm(&self.h, &layer.post_attn_norm, eps, &mut self.norm_buf);
             match &layer.ffn {
                 FfnSpec::Dense {
@@ -2210,7 +2144,6 @@ impl Qwen35CpuSession {
         }
         self.verify_aux_hidden_rows = if self.aux_hidden_layers.is_empty() { 0 } else { 1 };
 
-        // 4. Final RMSNorm + LM Head
         if compute_logits {
             rmsnorm(&self.h, &model.final_norm, eps, &mut self.norm_buf);
             self.verify_hidden_buf[..hs].copy_from_slice(&self.norm_buf);
@@ -2231,9 +2164,6 @@ impl Qwen35CpuSession {
         Ok(())
     }
 
-    /// Batched speculative verification for `B = 1..=4` tokens, reading each weight matrix once
-    /// across all `B` tokens and producing bit-for-bit identical logits, hidden states, KV cache,
-    /// and DeltaNet recurrent state to sequential `forward_token` calls.
     pub fn forward_verify_batch(
         &mut self,
         tokens: &[u32],
@@ -2288,7 +2218,6 @@ impl Qwen35CpuSession {
             .unwrap_or_else(|| Box::new(Qwen35VerifyScratch::new(cfg)));
 
         let res = (|| -> Result<(), String> {
-            // 1. Token embeddings
             for (t, &tok) in tokens.iter().enumerate() {
                 model.weights.lookup_row_f32(
                     "token_embd.weight",
@@ -2297,7 +2226,6 @@ impl Qwen35CpuSession {
                 )?;
             }
 
-            // Precompute RoPE cos/sin (text only: equal positions on all three axes)
             let mut cos_b = vec![0.0f32; b * half_r];
             let mut sin_b = vec![0.0f32; b * half_r];
             for t in 0..b {
@@ -2324,7 +2252,6 @@ impl Qwen35CpuSession {
 
             let mut head_tmp = vec![0.0f32; hd];
 
-            // 2. Hybrid Transformer Layers
             for l in 0..cfg.num_hidden_layers {
                 let layer = &model.layers[l];
                 for t in 0..b {
@@ -2770,7 +2697,6 @@ impl Qwen35CpuSession {
                     _ => unreachable!(),
                 }
 
-                // 3. FFN (Dense SwiGLU or MoE) + residual
                 for t in 0..b {
                     rmsnorm(
                         &scratch.h[t * hs..(t + 1) * hs],
@@ -3045,7 +2971,6 @@ impl Qwen35CpuSession {
             }
             self.verify_aux_hidden_rows = if self.aux_hidden_layers.is_empty() { 0 } else { b };
 
-            // 4. Final RMSNorm + LM Head
             for t in 0..b {
                 rmsnorm(
                     &scratch.h[t * hs..(t + 1) * hs],
@@ -3095,9 +3020,6 @@ impl Qwen35CpuSession {
         res
     }
 
-    /// Commit `keep_tokens` (`1..=batch_len`) from the last `forward_verify_batch`, restoring
-    /// DeltaNet recurrent states (via O(1) swap with post-`t=0` snapshot + replay of `keep_tokens-1`
-    /// steps) when `keep_tokens < batch_len`.
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         if batch_len == 0 || batch_len != self.verify_last_batch_len {
             return Err(format!(
@@ -3590,13 +3512,11 @@ mod tests {
                     assert_eq!(a, c, "combo={idx} B={b} row={t} logits mismatch");
                 }
 
-                // KV layer views exist for every layer
                 for l in 0..model.cfg.num_hidden_layers {
                     let kv = bat.kv_layer_view(l).expect("full attn layer must expose KV view");
                     assert_eq!(kv.kv_len, prefix.len() + b);
                 }
 
-                // Handoff export -> import works with ssm_* == 0
                 let mut hs = HandoffState::default();
                 bat.export_state(&mut hs).unwrap();
                 let mut dst = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
@@ -3604,7 +3524,6 @@ mod tests {
                 assert_eq!(dst.pos, bat.pos);
                 dst.forward_token(2, true).unwrap();
                 bat.forward_token(2, true).unwrap();
-                // f16 KV handoff preserves logit direction and argmax
                 let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
                 for (&x, &y) in dst.logits.iter().zip(bat.logits.iter()) {
                     dot += (x as f64) * (y as f64);
@@ -3638,10 +3557,6 @@ mod tests {
         };
         let hs = 4usize;
         let x = [1.0f32, 0.0, 0.0, 0.0];
-        // Logits = first column of router_w: [-1.0, 1.0, 0.5, 0.0, -2.0]
-        // Sigmoids: s0=0.2689, s1=0.7311, s2=0.6225, s3=0.5, s4=0.1192
-        // Without bias, top-2 would be (1, 2). Give expert 4 a huge bias (+2.0) so choice picks (4, 1),
-        // while weights MUST still use raw sigmoids s4 and s1 (NOT s4 + bias!).
         let mut router_w = vec![0.0f32; 5 * hs];
         let logits_col = [-1.0f32, 1.0, 0.5, 0.0, -2.0];
         for (e, &v) in logits_col.iter().enumerate() {
@@ -3661,11 +3576,8 @@ mod tests {
         let exp_w1 = (s1 / denom) * 3.66;
         assert!((sel[0].1 - exp_w4).abs() < 1e-6, "got {} expected {}", sel[0].1, exp_w4);
         assert!((sel[1].1 - exp_w1).abs() < 1e-6, "got {} expected {}", sel[1].1, exp_w1);
-        // Crucial: even though expert 4 had higher choice score, its weight is strictly smaller than expert 1!
         assert!(sel[0].1 < sel[1].1);
 
-        // Exact ties: all logits identical (0.0) and biases identical (including -0.0 vs +0.0)
-        // Lower indices (0, 1, 2) must win in ascending index order.
         let moe_tie = MoeFfnConfig {
             num_experts: 6,
             top_k: 3,
@@ -3937,9 +3849,6 @@ mod tests {
 
     #[test]
     fn moe_ffn_verify_batch_bit_exact_across_formats_and_shapes() {
-        // 1) Mixed Q4+Q3 experts with shared expert (MiniCPM5-like: layer 0 dense, layer 1 Q4 MoE, layer 2 Q3 MoE)
-        // 2) Rotated Q2_G32 experts with NO shared expert (LFM2.5-like: 8 experts, top-4, shared=0)
-        // 3) BF16 MoE with shared expert
         let cases = [
             ("mixed_q4q3", SynthExpFmt::MixedQ4Q3, 6usize, 2usize, 64usize, 64usize, 1usize, 3usize),
             ("rot_q2_noshared", SynthExpFmt::RotatedQ2, 8usize, 4usize, 64usize, 0usize, 0usize, 2usize),
@@ -3958,7 +3867,6 @@ mod tests {
             let model = Arc::new(Qwen35CpuModel::load(ws).unwrap());
             let _ = std::fs::remove_file(&path);
 
-            // Thread-count invariance (1 vs 4 threads)
             let mut s1 = Qwen35CpuSession::new(Arc::clone(&model), 32, 1);
             let mut s4 = Qwen35CpuSession::new(Arc::clone(&model), 32, 4);
             s1.prefill_tokens(&prefix).unwrap();
@@ -3967,7 +3875,6 @@ mod tests {
             let b4: Vec<u32> = s4.logits.iter().map(|v| v.to_bits()).collect();
             assert_eq!(b1, b4, "{tag}: 1-thread vs 4-thread logits must be bit-identical");
 
-            // Verify B=1..=4 bit-exact against sequential forward_token + commit_verify rollback
             for b in 1..=4 {
                 let mut seq = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
                 let mut bat = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
@@ -4021,7 +3928,6 @@ mod tests {
 
             shortconv_step_cpu(hs, k, &conv_w, &mut hist, &bcx, &mut y_out, None);
 
-            // Direct causal depthwise reference: c_t[d] = sum_{j=0..k-1} w[d][j] * u_{t-(k-1)+j}[d]
             for d in 0..hs {
                 let mut acc = 0.0f32;
                 for j in 0..k {
@@ -4041,9 +3947,6 @@ mod tests {
 
     #[test]
     fn lfm3_partial_rope_reorder_dot_product_equivalence() {
-        // Verify official LFM3 zero-tail partial RoPE (pairs (d, d+64) for d<32, base 1e6, dim 128)
-        // produces identical q.k dot products to Aegon's prefix partial RoPE (rotary_dim=64, theta=1000)
-        // on head-reordered [0..32, 64..96, 32..64, 96..128] q and k.
         let hd = 128usize;
         let rdim = 64usize;
         let half = hd / 2;
@@ -4065,7 +3968,6 @@ mod tests {
             .collect();
 
         for (pq, pk) in [(0usize, 0usize), (7, 3), (255, 19), (512, 300)] {
-            // Official LFM3 zero-tail RoPE
             let mut q1 = q_orig.clone();
             let mut k1 = k_orig.clone();
             let cos_q1: Vec<f32> = lfm3_inv.iter().map(|&f| (pq as f32 * f).cos()).collect();
@@ -4076,7 +3978,6 @@ mod tests {
             apply_partial_rope(&mut k1, hd, &cos_k1, &sin_k1);
             let dot_ref: f32 = q1.iter().zip(k1.iter()).map(|(a, b)| a * b).sum();
 
-            // Aegon prefix RoPE on permuted q, k
             let mut q2: Vec<f32> = perm.iter().map(|&i| q_orig[i]).collect();
             let mut k2: Vec<f32> = perm.iter().map(|&i| k_orig[i]).collect();
             let cos_q2: Vec<f32> = aegon_inv.iter().map(|&f| (pq as f32 * f).cos()).collect();
@@ -4197,7 +4098,6 @@ mod tests {
         let model = Arc::new(Qwen35CpuModel::load(ws).unwrap());
         let _ = std::fs::remove_file(&path);
 
-        // Prompt LONGER than the 256-token sliding window (265 tokens)
         let prefix: Vec<u32> = (0..265).map(|i| (i % vocab) as u32).collect();
         let batch = [5u32, 9, 13, 17];
 
@@ -4220,7 +4120,6 @@ mod tests {
                 assert_eq!(a, c, "LFM3 sw=256 B={b} row={t} verify logits mismatch");
             }
             if b >= 2 {
-                // Rollback to keep=2 (or 1 when b==2) and verify ShortConv + SlidingAttn stay bit-exact!
                 let keep = if b >= 3 { 2 } else { 1 };
                 bat.commit_verify(b, keep).unwrap();
                 assert_eq!(bat.pos, prefix.len() + keep);
@@ -4237,7 +4136,6 @@ mod tests {
             }
         }
 
-        // State handoff after > 256 tokens: verify ShortConv (Recurrent with empty s) + SlidingAttn (ring cap 256)
         let mut src = Qwen35CpuSession::new(Arc::clone(&model), 300, 2);
         src.prefill_tokens(&prefix).unwrap();
         let mut hs_state = HandoffState::default();
@@ -4409,7 +4307,6 @@ mod tests {
         let aux_dim = tap_layers.len() * hs;
         let prompt: Vec<u32> = (0..140).map(|i| ((i * 7 + 3) % vocab) as u32).collect();
 
-        // 1. Chunked prefill across 140 tokens (64 + 64 + 12) matches token-by-token aux tap bit-for-bit
         let mut pre = Qwen35CpuSession::new(Arc::clone(&model), 200, 2);
         pre.set_aux_hidden_layers(&tap_layers).unwrap();
         let mut sink = RecordingSink { chunks: Vec::new(), aux: Vec::new() };
@@ -4430,7 +4327,6 @@ mod tests {
             "chunked prefill aux tap must match sequential bit-for-bit"
         );
 
-        // 2. Verify B=1..=8 logits and verify_aux_hidden match sequential bit-for-bit
         let batch_toks: [u32; 8] = [1, 5, 2, 9, 3, 11, 4, 7];
         assert!(pre.can_speculative_verify(8));
         let mut bat_logits = Vec::new();
@@ -4449,7 +4345,6 @@ mod tests {
             );
         }
 
-        // 3. Disabling aux tap clears buffers and returns empty slice
         pre.set_aux_hidden_layers(&[]).unwrap();
         assert!(pre.verify_aux_hidden(0).is_empty());
         assert!(pre.set_aux_hidden_layers(&[99]).is_err());
@@ -4656,7 +4551,6 @@ mod tests {
             }
         };
 
-        // 1. Homogeneous parity against 3D layout across Q2_G64, Q3_G32, Q4_G32 (both rotated had=6 and unrotated had=0)
         let prompt = [2u32, 7, 13, 5, 19];
         for (tag, edt, had) in [
             ("q2g64_rot", ExpertDType::Q2G64, 6u32),
@@ -4712,7 +4606,6 @@ mod tests {
             let _ = std::fs::remove_file(&p3d);
             let _ = std::fs::remove_file(&ppk);
 
-            // Sequential decode parity
             let mut s3 = Qwen35CpuSession::new(Arc::clone(&m3), 64, 2);
             let mut sp = Qwen35CpuSession::new(Arc::clone(&mp), 64, 2);
             for (i, &t) in prompt.iter().enumerate() {
@@ -4727,7 +4620,6 @@ mod tests {
                 "{tag}: packed-record decode logits diverged from 3D layout"
             );
 
-            // Batched prefill parity
             let mut b3 = Qwen35CpuSession::new(Arc::clone(&m3), 64, 2);
             let mut bp = Qwen35CpuSession::new(Arc::clone(&mp), 64, 2);
             b3.prefill_tokens(&prompt).unwrap();
@@ -4740,8 +4632,6 @@ mod tests {
             );
         }
 
-        // 2. Mixed layer (Q2_G64 + Q3_G32 + Q4_G32 with exps_map, layer 1 had=6, layer 2 had=0):
-        //    decode and prefill must be finite and bit-identical to each other.
         let pmix = std::env::temp_dir().join(format!("aegon_cpu_gqa_mixed_{}.aegon", std::process::id()));
         {
             let mut wm = AegonWriter::create(&pmix, ArchId::GqaDense, &cfg_bytes, &tok_bytes).unwrap();
@@ -4812,7 +4702,7 @@ mod tests {
         let shared_inter = 128usize;
         let num_experts = 6usize;
         let top_k = 2usize;
-        let num_layers = 3usize; // L0 dense, L1..L2 MoE
+        let num_layers = 3usize;
         let first_moe_layer = 1usize;
         let n_heads = 4usize;
         let n_kv = 2usize;
@@ -4995,7 +4885,6 @@ mod tests {
             ));
             let mut wr = AegonWriter::create(&p, ArchId::GqaDense, &cfg_bytes, &tok_bytes).unwrap();
             wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, hs as u64], &make_q4_rp(vocab, hs, 1)).unwrap();
-            // lm_head stays unrotated (had_log2 = 0)
             let lm_dt = if trunk_bf16 { DType::BF16 } else { DType::Q4G32 };
             let lm_bytes = if trunk_bf16 {
                 make_bf16_mat(vocab, hs, 2, 0)
@@ -5042,7 +4931,6 @@ mod tests {
                     add_trunk(&mut wr, &format!("{pfx}.ffn_up_shexp.weight"), shared_inter, hs, 90 + l, trunk_had);
                     add_trunk(&mut wr, &format!("{pfx}.ffn_down_shexp.weight"), hs, shared_inter, 100 + l, trunk_had);
 
-                    // Mixed Q2_G64 + Q3_G32 rotated (had_log2=6) 4K-aligned 2D expert records + exps_map
                     let dts = [ExpertDType::Q2G64, ExpertDType::Q3G32, ExpertDType::Q2G64, ExpertDType::Q3G32, ExpertDType::Q2G64, ExpertDType::Q3G32];
                     let exp_had = 6u32;
                     let mut map_u16 = vec![0u16; num_experts];
@@ -5087,7 +4975,6 @@ mod tests {
         let p_q4_r = build_file("q4_rot64", 6, false, false);
         let p_bad = build_file("bad_qkv", 6, false, true);
 
-        // Mismatched q/k/v had_log2 must be rejected cleanly
         assert!(Qwen35CpuModel::load(WeightSource::open(&p_bad).unwrap()).is_err());
 
         let m_bf_u = Arc::new(Qwen35CpuModel::load(WeightSource::open(&p_bf_u).unwrap()).unwrap());
@@ -5099,7 +4986,6 @@ mod tests {
         }
 
         let prompt = [3u32, 11, 19, 7, 25];
-        // 1. Exact BF16 rotation invariance proof (W R @ R x == W x across all trunk & shared layers)
         let mut s_bf_u = Qwen35CpuSession::new(Arc::clone(&m_bf_u), 64, 2);
         let mut s_bf_r = Qwen35CpuSession::new(Arc::clone(&m_bf_r), 64, 2);
         for (i, &t) in prompt.iter().enumerate() {
@@ -5113,8 +4999,6 @@ mod tests {
             "BF16 rotated trunk had64 must match unrotated BF16 trunk: cos={cos_bf:.6}"
         );
 
-        // 2. Q4_G32 rotated trunk + shared + mixed packed experts: decode == prefill bit-for-bit
-        //    and close to BF16 reference (only 4-bit quantization noise).
         let mut s_q4_u = Qwen35CpuSession::new(Arc::clone(&m_q4_u), 64, 2);
         let mut s_q4_r = Qwen35CpuSession::new(Arc::clone(&m_q4_r), 64, 2);
         for (i, &t) in prompt.iter().enumerate() {

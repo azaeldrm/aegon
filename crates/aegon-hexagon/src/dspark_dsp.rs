@@ -1,14 +1,3 @@
-//! Hexagon v75 NPU DSpark parallel block speculative drafter (FastRPC Method 31, subops 5/6).
-//!
-//! Runs the 5-layer bidirectional DSpark draft model, the target's already-mapped `lm_head`
-//! (zero-copy VA reuse, computing ONLY the `k` requested rows), and the sequential Markov +
-//! confidence heads inside ONE FastRPC call (`DSPARK_SUBOP_DRAFT`).
-//!
-//! Context ingestion (`DSPARK_SUBOP_INGEST`) accepts either a target DSP virtual address
-//! (`AuxHiddenChunk::DeviceBuffer`, zero host readback when the target runs on Hexagon) or host
-//! `f32` slices (`AuxHiddenChunk::HostF32`, for hybrid / non-DSP prefill backends), storing FP16
-//! Zero-Shuffle `Vhf` context K/V in a bounded ring buffer (default `512` positions -> `2.5–5.2 MiB`).
-
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,16 +24,11 @@ pub const DSPARK_MAX_BLOCK: usize = 16;
 pub const DSPARK_LM_HEAD_PLAIN: u32 = 0;
 pub const DSPARK_LM_HEAD_STRIPED: u32 = 1;
 
-/// Default FP16 context KV ring window (`512` retains 92–100% of full-context acceptance
-/// across MiniCPM5-2B/15B and LFM2.5-8B while using only 2.6–5.2 MiB of DSP VA).
 pub const DSPARK_DEFAULT_KV_WINDOW: usize = 512;
 
-/// Runtime configuration for [`DSparkHexagonDrafter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DSparkHexagonConfig {
-    /// Context KV ring window in positions (default `512`, overridable via `AEGON_DSPARK_CTX_WINDOW`).
     pub kv_window: usize,
-    /// Use MSE-optimal Q4_G32 scale search while packing the striped weight slab.
     pub mse_q4: bool,
 }
 
@@ -189,14 +173,11 @@ impl Default for DSparkOut {
 
 const _: () = assert!(std::mem::size_of::<DSparkOut>() == 8 + DSPARK_MAX_BLOCK * 12);
 
-/// Word-stripe a `Q4_G32` SoA matrix in place for `q4_stripe_hvx.inc` (`cols` multiple of 256).
-/// Scales (`buf[q4_g32_scales_offset(rows, cols)..]`) are untouched.
 pub fn stripe_q4_g32_in_place(buf: &mut [u8], rows: usize, cols: usize) {
     debug_assert_eq!(cols % 256, 0);
     q4_stripe_rearrange_in_place(buf, rows, cols);
 }
 
-/// Byte offsets of every tensor inside the DSpark Q4 striped weight slab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DSparkSlabLayout {
     pub total_bytes: usize,
@@ -315,7 +296,6 @@ impl DSparkSlabLayout {
     }
 }
 
-/// Byte layout of the DSpark FP16 Vhf context KV ring slab (+ fallback `base_logits` buffer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DSparkKvLayout {
     pub kv_window: usize,
@@ -335,12 +315,6 @@ impl DSparkKvLayout {
                 "DSparkKvLayout: kv_window ({kv_window}) must be in 1..=2048"
             ));
         }
-        // Ring capacity must hold:
-        //  1) `kv_window` live context slots `[ctx_len - kv_window, ctx_len)`,
-        //  2) `max_draft_k` (= `cfg.block_size`) guard slots so unverified draft tokens ingested
-        //     before verification/rollback never overwrite a live slot, and
-        //  3) `cfg.block_size` ephemeral draft-block slots written during `DSPARK_SUBOP_DRAFT`.
-        // Aligned to 16 (>= 16) so `hvx_attn_gqa_fp16`'s 16-slot prefetch wrap stays in bounds.
         let max_draft_k = cfg.block_size;
         let min_slots = kv_window + max_draft_k + cfg.block_size;
         let kv_slot_cap = align_up(min_slots as u64, 16).max(16) as usize;
@@ -356,7 +330,6 @@ impl DSparkKvLayout {
         let kv_only_bytes = (cfg.num_hidden_layers as u64 * layer_stride) as usize;
         let base_logits_off = align_up(kv_only_bytes as u64, DATA_ALIGN);
         let base_bytes = (cfg.block_size * cfg.vocab_size * 4) as u64;
-        // Allocate fallback base_logits only when block_size * vocab * 4 exceeds 4 MiB g_prefill_l2.
         let need_fallback = base_bytes > (4096 * 1024);
         let total_bytes = align_up(
             base_logits_off + if need_fallback { base_bytes } else { 0 },
@@ -375,8 +348,6 @@ impl DSparkKvLayout {
     }
 }
 
-/// Pack all DSpark norms, cached `mask_embed`, and word-striped `Q4_G32` matrices into `slab`.
-/// Applies non-neox RoPE head reordering automatically via [`DSparkLoader`].
 pub fn pack_dspark_weight_slab_into(
     loader: &DSparkLoader,
     mask_embed: &[f32],
@@ -472,7 +443,6 @@ pub fn pack_dspark_weight_slab_into(
     Ok(conf_bias)
 }
 
-/// Fill one position's 128-float `[cos[0..64], sin[0..64]]` RoPE table for DSpark.
 #[inline]
 pub fn fill_dspark_rope_cs(inv_freq: &[f32], pos: usize, dst: &mut [f32]) {
     debug_assert!(dst.len() >= 128 && inv_freq.len() <= 64);
@@ -489,7 +459,6 @@ pub fn fill_dspark_rope_cs(inv_freq: &[f32], pos: usize, dst: &mut [f32]) {
     }
 }
 
-/// Memory footprint summary for a DSpark drafter on Hexagon v75.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DSparkDspMemorySummary {
     pub weight_slab_bytes: usize,
@@ -499,7 +468,6 @@ pub struct DSparkDspMemorySummary {
     pub bytes_touched_per_draft_k: usize,
 }
 
-/// Compute exact DSP VA footprint and per-draft DRAM bytes touched for `k` drafted tokens.
 pub fn estimate_dspark_dsp_memory(
     cfg: &DSparkConfig,
     kv_window: usize,
@@ -530,10 +498,6 @@ pub fn estimate_dspark_dsp_memory(
     })
 }
 
-/// Hexagon v75 NPU implementation of the DSpark parallel block speculative drafter.
-///
-/// Field drop order matters: `kv_map` and `weight_map` are declared *before* `model` so both
-/// rpcmem static mappings are unmapped and freed while `model.dsp_handle` is still open.
 pub struct DSparkHexagonDrafter {
     pub cfg: DSparkConfig,
     pub dsp_cfg: DSparkHexagonConfig,
@@ -548,18 +512,14 @@ pub struct DSparkHexagonDrafter {
     lm_head_sc_off: u32,
     lm_head_layout: u32,
 
-    // Dropped before `model` so unmap_static/free_rpcmem run while dsp_handle is valid.
     kv_map: RpcmemMapping,
     weight_map: RpcmemMapping,
     model: Arc<Qwen35HexagonModel>,
 
     inv_freq: Vec<f32>,
     ctx_len: usize,
-    /// Exclusive upper bound of logical positions written into the KV ring since `reset()`,
-    /// including ephemeral draft-block slots (`ctx_len + block_size`).
     high_water_written: usize,
 
-    // Reusable host staging buffers (zero per-step allocation)
     anchor_embed_buf: Vec<f32>,
     call_rope_cs: Vec<f32>,
     prefers_device_prefill: bool,
@@ -569,8 +529,6 @@ pub struct DSparkHexagonDrafter {
 unsafe impl Send for DSparkHexagonDrafter {}
 
 impl DSparkHexagonDrafter {
-    /// Load and validate a Hexagon NPU DSpark drafter attached to a target [`Qwen35HexagonModel`].
-    /// Reuses the target's mapped `lm_head_dsp_va` with zero copy.
     pub fn load_for_target(
         dir: impl AsRef<Path>,
         model: Arc<Qwen35HexagonModel>,
@@ -626,13 +584,11 @@ impl DSparkHexagonDrafter {
         let slab_layout = DSparkSlabLayout::compute(&cfg)?;
         let kv_layout = DSparkKvLayout::compute(&cfg, dsp_cfg.kv_window)?;
 
-        // Lookup cached mask token embedding from target's WeightSource (works for tied & untied).
         let mut mask_embed = vec![0.0f32; hs];
         model
             .weights
             .lookup_row_f32("token_embd.weight", cfg.mask_token_id as usize, &mut mask_embed)?;
 
-        // 1. Allocate & populate Q4 striped weight slab directly in rpcmem.
         let mut weight_map =
             RpcmemMapping::alloc_zeroed(Arc::clone(&model.rpc), slab_layout.total_bytes)?;
         let conf_bias = pack_dspark_weight_slab_into(
@@ -645,7 +601,6 @@ impl DSparkHexagonDrafter {
         )?;
         let weight_va = weight_map.sync_and_map(model.dsp_handle, "dspark_weights")?;
 
-        // 2. Allocate & map FP16 Vhf context KV ring slab (+ optional fallback base_logits).
         let mut kv_map =
             RpcmemMapping::alloc_zeroed(Arc::clone(&model.rpc), kv_layout.total_bytes)?;
         let kv_va = kv_map.sync_and_map(model.dsp_handle, "dspark_kv")?;
@@ -896,7 +851,6 @@ impl DSparkHexagonDrafter {
         Ok(())
     }
 
-    /// Ingest `count` committed target aux-hidden rows from host `f32` memory.
     pub fn ingest_aux_context(
         &mut self,
         start_pos: usize,
@@ -906,8 +860,6 @@ impl DSparkHexagonDrafter {
         self.ingest_inner(start_pos, count, Some(aux_f32), 0)
     }
 
-    /// Ingest `count` committed target aux-hidden rows directly from a 32-bit Hexagon DSP VA
-    /// (zero host readback when target runs on Hexagon).
     pub fn ingest_aux_device(
         &mut self,
         start_pos: usize,
@@ -922,8 +874,6 @@ impl DSparkHexagonDrafter {
         self.ingest_inner(start_pos, count, None, va32)
     }
 
-    /// Run ONE FastRPC call (`DSPARK_SUBOP_DRAFT`) to propose `k_max.min(block_size)` candidate
-    /// tokens and their calibrated acceptance probabilities (`sigmoid(conf_logit)`).
     pub fn draft(
         &mut self,
         anchor_token: u32,
@@ -1067,23 +1017,20 @@ mod tests {
 
     #[test]
     fn moe_va_limit_set_draft_fails_without_release_and_passes_with_release_and_restore() {
-        // Synthetic MoE sizing that mimics 15B slab geometry scaled down for fast unit execution:
-        // slot_stride = 1 MiB, static = 80 MiB, VA limit = 656 MiB => free_va = 560 MiB (16 MiB headroom).
-        // EXPERT_CACHE_SLAB_BYTES = 256 MiB -> 2 full slabs (256+256) + 48 MiB remainder = 560 slots.
         const MIB: usize = 1024 * 1024;
         const HEADROOM: usize = 16 * MIB;
         let va_limit = 656 * MIB;
         let static_bytes = 80 * MIB;
         let drafter_weight_bytes = 180 * MIB;
         let drafter_kv_bytes = 6 * MIB;
-        let drafter_total = drafter_weight_bytes + drafter_kv_bytes; // 186 MiB
-        let aux_tap_bytes = 1_310_720usize; // 32 * 5 * 2048 * 4 = 1.25 MiB
+        let drafter_total = drafter_weight_bytes + drafter_kv_bytes;
+        let aux_tap_bytes = 1_310_720usize;
 
         let guard = TestVaGuard::new(va_limit);
         guard.reserve_static_mapped(static_bytes);
 
         let free_va = va_limit - static_bytes - HEADROOM;
-        let max_expert_bytes = MIB - 4096; // align_up(max_expert_bytes + 128, 4096) == 1 MiB
+        let max_expert_bytes = MIB - 4096;
         let mut cache = HexagonExpertCache::new_with_max_va(
             Arc::clone(&guard.rpc),
             1,
@@ -1100,7 +1047,6 @@ mod tests {
         assert_eq!(cache.total_bytes(), 560 * MIB);
         assert_eq!(guard.mapped_bytes(), static_bytes + 560 * MIB);
 
-        // 1. Without releasing expert cache VA, mapping the drafter MUST FAIL (only 16 MiB left).
         let mut w_fail =
             RpcmemMapping::alloc_zeroed(Arc::clone(&guard.rpc), drafter_weight_bytes).unwrap();
         assert!(
@@ -1109,14 +1055,11 @@ mod tests {
         );
         drop(w_fail);
 
-        // 2. Refusing to drop below min_slots leaves cache completely untouched.
         let err = cache.release_va(1, 540 * MIB, 32, 27 * 160);
         assert!(err.is_err(), "release violating min_slots must fail");
         assert_eq!(cache.slot_count(), 560);
         assert_eq!(cache.total_bytes(), 560 * MIB);
 
-        // 3. Releasing drafter_total (186 MiB) pops the 48 MiB remainder slab + 256 MiB slab 1
-        //    (304 MiB freed) and re-allocates a 118 MiB remainder slab => exact 186 MiB freed!
         let freed = cache
             .release_va(1, drafter_total, 32, 27 * 160)
             .expect("release_va for drafter");
@@ -1124,7 +1067,6 @@ mod tests {
         assert_eq!(cache.slot_count(), 560 - 186);
         assert_eq!(cache.total_bytes(), (560 - 186) * MIB);
 
-        // 4. Now mapping drafter (weight + KV) AND aux_tap (1.25 MiB) SUCCEEDS inside VA limit!
         let mut w_ok =
             RpcmemMapping::alloc_zeroed(Arc::clone(&guard.rpc), drafter_weight_bytes).unwrap();
         let w_va = w_ok.sync_and_map(1, "dspark_weights").expect("map drafter weights");
@@ -1141,7 +1083,6 @@ mod tests {
         assert_eq!(remaining_headroom, HEADROOM - aux_tap_bytes);
         assert!(remaining_headroom >= 14 * MIB);
 
-        // 5. Simulate drafter detach / load failure -> drop mappings and restore full cache.
         drop(aux_ok);
         drop(kv_ok);
         drop(w_ok);
@@ -1167,7 +1108,6 @@ mod tests {
         let dmem = estimate_dspark_dsp_memory(&dcfg, DSPARK_DEFAULT_KV_WINDOW, dcfg.block_size)
             .expect("estimate 15B dspark mem");
 
-        // Real Layer 1 (Q4_G32) and Layer 3 (Q3_G32) expert descriptors from minicpm5-15b-q3m.aegon
         let hs = cfg.hidden_size;
         let inter = moe.expert_intermediate;
         let make_en = |layer: usize, is_q3: bool| -> ExpertNames {
@@ -1202,15 +1142,13 @@ mod tests {
                 down_bytes: sz(&d_name),
             }
         };
-        let en1 = make_en(1, false); // Q4_G32
-        let en3 = make_en(3, true); // Q3_G32
+        let en1 = make_en(1, false);
+        let en3 = make_en(3, true);
         let max_exp_bytes = (en1.gate_bytes + en1.up_bytes + en1.down_bytes)
             .max(en3.gate_bytes + en3.up_bytes + en3.down_bytes);
         let slot_stride = align_up((max_exp_bytes + 128) as u64, 4096) as usize;
         assert_eq!(slot_stride, 1_773_568);
 
-        // Give the cache 315 slots (2 full 256 MiB slabs = 151+151 + 13-slot remainder = 558.7 MiB)
-        // + 16 MiB headroom = 574.7 MiB test VA limit.
         const HEADROOM: usize = 16 * 1024 * 1024;
         let initial_cache_va = 315 * slot_stride;
         let va_limit = initial_cache_va + HEADROOM;
@@ -1230,8 +1168,6 @@ mod tests {
         .expect("init 15B expert cache");
         assert_eq!(cache.slot_count(), 315);
 
-        // Warm the cache across BOTH Slab 0 (slots 0..151) and Slab 1/2 (slots 151..315)
-        // by loading 160 Layer 1 experts + 128 Layer 3 experts = 288 experts (> 151 slots!).
         let weights_one = [1.0f32; 16];
         let mut ref_payloads: std::collections::HashMap<(usize, u32), Vec<u8>> =
             std::collections::HashMap::new();
@@ -1261,18 +1197,15 @@ mod tests {
                 ref_payloads.insert((3, eid), slice.to_vec());
             }
         }
-        // Issue active async prefetches for Layer 3 experts 128..144 before mid-session release!
         let pref_eids: Vec<u32> = (128..144).collect();
         let issued = cache.hint_next_layer_experts(&ws, 3, &en3, &pref_eids);
         assert!(issued > 0, "expected active prefetches before mid-session release");
 
-        // Without release, mapping the real 232.62 MiB 15B DSpark drafter MUST FAIL.
         let mut fail_w =
             RpcmemMapping::alloc_zeroed(Arc::clone(&guard.rpc), dmem.weight_slab_bytes).unwrap();
         assert!(fail_w.sync_and_map(1, "dspark_15b_w").is_err());
         drop(fail_w);
 
-        // Mid-session release for the exact 15B DSpark VA need (232.62 MiB = 138 slots).
         let min_slots = (moe.top_k * 2).max(32);
         let freed = cache
             .release_va(1, dmem.total_dsp_va_bytes, min_slots, total_model_experts)
@@ -1282,13 +1215,11 @@ mod tests {
         assert_eq!(cache.slot_count(), 315 - 138);
         assert_eq!(freed, 138 * slot_stride);
 
-        // Verify max_prefill_batch recomputation reflects the new 177-slot capacity.
         let b_after = compute_q35_moe_max_prefill_batch(&cfg, moe, cache.slot_count(), 32);
-        assert_eq!(b_after, 32); // 160 + 16 = 176 <= 177!
+        assert_eq!(b_after, 32);
         let b_tight = compute_q35_moe_max_prefill_batch(&cfg, moe, 80, 32);
         assert_eq!(b_tight, 4);
 
-        // Map real 15B DSpark weight + KV slabs AND 1.25 MiB aux_tap -> MUST SUCCEED!
         let mut w_ok =
             RpcmemMapping::alloc_zeroed(Arc::clone(&guard.rpc), dmem.weight_slab_bytes).unwrap();
         w_ok.sync_and_map(1, "dspark_15b_w").expect("map 15B drafter weights");
@@ -1299,11 +1230,6 @@ mod tests {
             RpcmemMapping::alloc_zeroed(Arc::clone(&guard.rpc), 1_310_720).unwrap();
         aux_ok.sync_and_map(1, "aux_tap").expect("map 15B aux_tap");
 
-        // Verify warm cache integrity after mid-session release:
-        // - Layer 1 experts 0..16 (in kept Slab 0!) must still be pure hits (0 misses)
-        //   with byte-exact payloads matching pre-release bytes.
-        // - Layer 3 experts 16..32 (which lived in dropped Slab 1!) must cleanly miss and
-        //   reload byte-exact payloads matching pre-release bytes.
         let kept_eids: Vec<u32> = (0..16).collect();
         let plan_kept = cache
             .plan_decode_layer(&ws, 1, &en1, &kept_eids, &weights_one)
@@ -1327,7 +1253,6 @@ mod tests {
         for (j_idx, job) in plan_drop.miss_jobs.iter().enumerate() {
             let reloaded =
                 unsafe { std::slice::from_raw_parts(job.dst_addr as *const u8, slot_stride) };
-            // Find which expert in dropped_eids matched this miss_exec entry by verifying exact byte equality
             let matched = dropped_eids.iter().any(|&eid| {
                 ref_payloads
                     .get(&(3, eid))
@@ -1337,7 +1262,6 @@ mod tests {
             assert!(matched, "reloaded expert miss_job[{j_idx}] did not match pre-release bytes");
         }
 
-        // Restore cache after detaching drafter
         drop(aux_ok);
         drop(kv_ok);
         drop(w_ok);
@@ -1349,7 +1273,7 @@ mod tests {
     #[test]
     fn dense_and_moe_full_va_budget_accounting_with_16mib_headroom() {
         const HEADROOM: u64 = 16 * 1024 * 1024;
-        const AUX_TAP: u64 = 32 * 5 * 2048 * 4; // 1.25 MiB
+        const AUX_TAP: u64 = 32 * 5 * 2048 * 4;
         assert!(AUX_TAP < HEADROOM);
 
         let pairs = [

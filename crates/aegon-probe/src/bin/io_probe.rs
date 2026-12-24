@@ -1,8 +1,3 @@
-//! Standalone storage & `O_DIRECT` capability probe CLI (`aegon-io-probe`).
-//!
-//! Usage:
-//!   aegon-io-probe [--file <path>] [--offset <bytes>] [--len <bytes>] [--iters <N>] [--no-vulkan] [path]
-
 use std::path::PathBuf;
 
 use aegon_probe::io_probe::{IoProbeConfig, run_io_probe};

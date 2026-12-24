@@ -1,38 +1,3 @@
-//! Layer-ahead (`L+1`) MoE router prediction and async I/O prefetch worker pool.
-//!
-//! # 1. Router prediction (`L+1` lookahead)
-//! [`predict_router_topk`] and [`predict_router_topk_with_scores`] estimate layer `L+1`'s top-K
-//! experts from layer `L`'s residual hidden state (specifically the post-layer-`L` residual
-//! hidden vector before layer `L+1`'s attention/norm, or the pre-MoE residual approximation)
-//! using layer `L+1`'s RAM-resident F32 router matrix `[num_experts, hidden_size]` and optional
-//! RMSNorm weight `[hidden_size]`. Because attention updates are typically small perturbations
-//! on the residual stream, predicting `K = top_k` or `K = top_k + margin` lets UFS reads overlap
-//! a full layer ahead of execution.
-//!
-//! # 2. Async I/O worker pool (`PrefetchPool`) — Ownership & Handoff Protocol
-//! To guarantee **zero data races** without copying through intermediate buffers, callers MUST
-//! follow this strict per-slot ownership protocol with [`crate::moe_cache::ExpertCache`]:
-//!
-//! 1. **Reserve**: On the orchestration thread, call `cache.prefetch_reserve(layer, eid)` ->
-//!    `Some(slot)`. The cache marks `slot` as `SlotState::Prefetching` so no demand miss or
-//!    other prefetch can evict or alias `slot`.
-//! 2. **Submit (handoff to pool)**: Call `unsafe { pool.submit(job) }`. While the job is
-//!    `Queued` or `Running`, the worker thread has **exclusive write ownership** of `dst[..len]`.
-//!    Neither the CPU nor GPU/DSP may read or write `dst[..len]`.
-//! 3. **Consume (handoff back to caller)**:
-//!    - Poll non-blocking with `pool.try_ready(slot)` or block with `pool.wait_slot(slot)`.
-//!    - On `PrefetchOutcome::Ready`: the worker's `Release` store synchronizes-with the caller's
-//!      `Acquire` load, making all written bytes in `dst[..len]` visible. Call
-//!      `cache.prefetch_complete(slot)` and read `slot`.
-//!    - On `PrefetchOutcome::Cancelled` or `PrefetchOutcome::Failed(_)`: no worker will touch
-//!      `dst[..len]` again. If the slot was demanded, fill `dst[..len]` synchronously and call
-//!      `cache.prefetch_complete(slot)`; otherwise call `cache.prefetch_cancel(slot)`.
-//! 4. **Cancel**: To abort a queued prefetch, call `pool.cancel_and_wait(slot)` (which cancels
-//!    immediately if queued, or waits for the worker to finish if already mid-read) BEFORE
-//!    calling `cache.prefetch_cancel(slot)`.
-//! 5. **Teardown**: Drop `PrefetchPool` (or call `pool.drain_all()`) BEFORE freeing any backend
-//!    slabs or unmapping source weight files.
-
 use crate::moe_cache::ExpertKey;
 use crate::moe_prof;
 use crate::moe_ram_tier::MoeRamTier;
@@ -48,11 +13,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-// ---------------------------------------------------------------------------
-// 1. L+1 Router Top-K Prediction
-// ---------------------------------------------------------------------------
-
-/// Compute dot product of two equal-length `f32` slices using 8-way unrolled accumulators.
 #[inline]
 fn dot_f32_chunked(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
@@ -85,7 +45,6 @@ fn dot_f32_chunked(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// Apply standard RMSNorm (`x[i] * inv_rms * w[i]`) into `dst`.
 #[inline]
 fn rms_norm_into(hidden: &[f32], weight: &[f32], eps: f32, dst: &mut [f32]) {
     let n = hidden.len();
@@ -98,21 +57,6 @@ fn rms_norm_into(hidden: &[f32], weight: &[f32], eps: f32, dst: &mut [f32]) {
     }
 }
 
-/// Predict the top-`K` (`K = out_experts.len().min(num_experts)`) experts for layer `L+1`
-/// from layer `L`'s residual hidden state, returning `(count_written)` in descending score order.
-///
-/// # Arguments
-/// - `hidden`: Layer `L`'s post-MoE residual hidden vector `[hidden_size]` (or pre-MoE residual
-///   approximation when prefetching before layer `L`'s MoE finishes).
-/// - `norm_weight`: Optional layer `L+1` RMSNorm weight `[hidden_size]`. If `Some(w)`, applies
-///   `hidden[i] * inv_rms * w[i]` into `scratch` before routing. If `None`, uses `hidden`
-///   directly (positive scalar RMS scaling is monotonic and does not affect top-K order).
-/// - `rms_norm_eps`: Epsilon for RMSNorm (ignored when `norm_weight` is `None`).
-/// - `router_weight`: Row-major `[num_experts, hidden_size]` F32 router gate matrix for layer `L+1`.
-/// - `num_experts`: Number of rows in `router_weight`.
-/// - `out_experts`: Output buffer for top-`K` expert IDs (e.g. length `top_k` or `top_k + margin`).
-/// - `out_scores`: Optional parallel buffer receiving the raw router logits (length >= `K` if `Some`).
-/// - `scratch`: Reusable scratch vector for RMSNorm (zero heap alloc after warmup).
 pub fn predict_router_topk_with_scores(
     hidden: &[f32],
     norm_weight: Option<&[f32]>,
@@ -160,9 +104,6 @@ pub fn predict_router_topk_with_scores(
     k
 }
 
-/// Predict the top-`K` experts for layer `L+1` and compute their exact full-vocabulary softmax
-/// router probabilities `p_i = exp(s_i - max_s) / sum_j exp(s_j - max_s)` in a single pass
-/// (zero heap allocation). Output is sorted in descending probability order.
 #[allow(clippy::too_many_arguments)]
 pub fn predict_router_topk_with_probs(
     hidden: &[f32],
@@ -212,9 +153,6 @@ pub fn predict_router_topk_with_probs(
     k
 }
 
-/// The `out_experts.len()` highest-scoring experts, best first; ties go to the smaller expert ID.
-/// When `out_probs` is `Some`, also computes exact full-softmax probabilities in one pass via
-/// online log-sum-exp (`max_s`, `sum_exp`).
 fn top_k_by_score_and_probs(
     scores: impl Iterator<Item = f32>,
     out_experts: &mut [u32],
@@ -222,7 +160,6 @@ fn top_k_by_score_and_probs(
     mut out_probs: Option<&mut [f32]>,
 ) {
     let k = out_experts.len();
-    // Maintain a descending-sorted top-K buffer. Fast stack path for k <= 32.
     let mut top_stack = [(u32::MAX, f32::NEG_INFINITY); 32];
     let mut top_heap: Vec<(u32, f32)> = if k > 32 {
         vec![(u32::MAX, f32::NEG_INFINITY); k]
@@ -253,7 +190,6 @@ fn top_k_by_score_and_probs(
             }
         }
         let last = top[k - 1];
-        // Strictly higher score wins; ties break deterministically toward smaller expert ID.
         if score > last.1 || (score == last.1 && (eid as u32) < last.0) {
             let mut pos = k - 1;
             while pos > 0 {
@@ -293,9 +229,6 @@ fn top_k_by_score_and_probs(
     }
 }
 
-/// A layer's router in 8-bit, for predictions only. The `f32` router of one layer is 2 MB, so reading
-/// it for every layer costs more time than the arithmetic; this is a quarter of the size.
-/// A slightly different guess only changes which experts are loaded early, never the output.
 pub struct RouterI8 {
     weights: Vec<i8>,
     scales: Vec<f32>,
@@ -303,7 +236,6 @@ pub struct RouterI8 {
 }
 
 impl RouterI8 {
-    /// Quantize `[num_experts, hidden_size]` weights, one scale per expert.
     pub fn new(router_weight: &[f32], num_experts: usize) -> Self {
         let hidden_size = router_weight.len() / num_experts.max(1);
         let mut weights = Vec::with_capacity(num_experts * hidden_size);
@@ -316,7 +248,6 @@ impl RouterI8 {
         Self { weights, scales, hidden_size }
     }
 
-    /// Predict the top experts for `hidden`, best first. `scratch` is reused between calls.
     pub fn predict(
         &self,
         hidden: &[f32],
@@ -329,7 +260,6 @@ impl RouterI8 {
         if k == 0 {
             return 0;
         }
-        // Largest range that cannot overflow the 32-bit sum, whatever the weights are.
         let range = (i32::MAX as f32 / 128.0 / self.hidden_size as f32).min(32767.0).floor();
         let x_scale = hidden.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30) / range;
         scratch.clear();
@@ -342,8 +272,6 @@ impl RouterI8 {
         k
     }
 
-    /// Predict the top experts for `hidden`, best first, along with their full-vocabulary softmax
-    /// router probabilities (`out_probs`).
     pub fn predict_with_probs(
         &self,
         hidden: &[f32],
@@ -369,34 +297,14 @@ impl RouterI8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 1b. LES-Style Confidence Gate, Prefill Warm-Up Planner & Telemetry
-// ---------------------------------------------------------------------------
-
-/// Default minimum expected value `p_router * p_lands` required to submit a flash prefetch.
-/// Calibrated on 256-expert Qwen4-35B-A3B full-vocabulary softmax probabilities (uniform = 1/256
-/// ≈ 0.0039; 0.009 ≈ 2.3× uniform, cutting wasted prefetches ~3–9× while preserving high hit rate).
 pub const DEFAULT_PREFETCH_MIN_P: f32 = 0.009;
 
-/// Default maximum flash prefetches submitted per layer when confidence gating is enabled.
 pub const DEFAULT_PREFETCH_MAX_PER_LAYER: usize = 4;
 
-/// Default maximum total flash prefetches queued at the end of prefill to warm up decode token 1.
 pub const DEFAULT_PREFETCH_WARMUP_MAX: usize = 16;
 
-/// Default maximum flash warm-up prefetches per layer at the end of prefill.
 pub const DEFAULT_PREFETCH_WARMUP_PER_LAYER: usize = 2;
 
-/// Configuration for the LES-style prefetch confidence gate.
-///
-/// Controlled via environment variables:
-/// - `AEGON_MOE_PREFETCH_GATE=1|0` (default `0`: ungated prefetch was faster on the S24 Ultra
-///   and on PC; `1`/`true`/`on` enables the confidence x timing gate).
-/// - `AEGON_MOE_PREFETCH_MIN_P=<f32>` (default [`DEFAULT_PREFETCH_MIN_P`]).
-/// - `AEGON_MOE_PREFETCH_MAX=<usize>` (default [`DEFAULT_PREFETCH_MAX_PER_LAYER`] when gated,
-///   unlimited when gate is off unless explicitly specified).
-/// - `AEGON_MOE_PREFETCH_WARMUP_MAX=<usize>` (default [`DEFAULT_PREFETCH_WARMUP_MAX`]; `0` disables
-///   post-prefill warm-up).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrefetchGateConfig {
     pub enabled: bool,
@@ -419,15 +327,12 @@ impl Default for PrefetchGateConfig {
 }
 
 impl PrefetchGateConfig {
-    /// Parse gate configuration from optional raw strings (pure helper for unit tests).
     pub fn parse_from(
         gate_raw: Option<&str>,
         min_p_raw: Option<&str>,
         max_raw: Option<&str>,
         warmup_raw: Option<&str>,
     ) -> Self {
-        // Off by default: on the S24 Ultra (UFS 4.0, Hexagon) and on PC NVMe, ungated async
-        // prefetch overlapped with compute decoded faster (Stage 5: G64 prose 10.18 vs 9.12 tok/s).
         let enabled = matches!(
             gate_raw.map(str::trim),
             Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
@@ -456,7 +361,6 @@ impl PrefetchGateConfig {
         }
     }
 
-    /// Read gate configuration from process environment variables.
     pub fn from_env() -> Self {
         let gate = std::env::var("AEGON_MOE_PREFETCH_GATE").ok();
         let min_p = std::env::var("AEGON_MOE_PREFETCH_MIN_P").ok();
@@ -471,30 +375,6 @@ impl PrefetchGateConfig {
     }
 }
 
-/// Stateful LES prefetch confidence gate and layer-window estimator.
-///
-/// # Expected-Value Model (ProMoE "GoodPred" style)
-/// For a predicted expert with full-vocabulary softmax router probability `p` that is not
-/// already resident in T1 or T2:
-///
-/// ```text
-/// t_finish = (io_depth_ahead + 1) * ema_read_us
-/// ratio    = t_finish / layer_window_us
-/// p_lands  = clamp((1.50 - ratio) / 0.75, 0.0, 1.0)
-/// EV       = p * p_lands
-/// ```
-///
-/// - `io_depth_ahead` is the number of I/O jobs already queued or running on the single flash
-///   worker thread plus the number of flash prefetches already accepted in the current submit.
-/// - `ema_read_us` is the worker's measured EWMA flash read latency (alpha = 1/8).
-/// - `layer_window_us` is the measured EWMA time from submitting layer `L+1`'s prefetches until
-///   layer `L+1` needs its experts (layer `L` MoE + layer `L+1` trunk).
-/// - When `t_finish <= 0.75 * layer_window_us`, `p_lands = 1.0` (read lands well ahead of need).
-/// - When `t_finish >= 1.50 * layer_window_us`, `p_lands = 0.0` (unlikely to land in time; skip
-///   so we don't clog the single UFS queue).
-/// - Between `0.75` and `1.50`, `p_lands` decays linearly to model read/compute variance.
-/// - A flash prefetch is submitted iff `submitted_this_layer < max_per_layer` and
-///   `EV >= min_expected_prob` (or unconditionally up to `max_per_layer` when `enabled == false`).
 #[derive(Debug, Clone)]
 pub struct PrefetchGate {
     pub cfg: PrefetchGateConfig,
@@ -503,7 +383,6 @@ pub struct PrefetchGate {
 }
 
 impl PrefetchGate {
-    /// Default initial layer compute window before the first measurement (1.5 ms).
     pub const INITIAL_WINDOW_US: f64 = 1500.0;
 
     pub fn new(cfg: PrefetchGateConfig) -> Self {
@@ -523,7 +402,6 @@ impl PrefetchGate {
         self.ema_window_us
     }
 
-    /// Update the EWMA layer-to-layer compute window (`elapsed_us`, clamped to `[50, 50_000]` µs).
     pub fn record_window_us(&mut self, elapsed_us: f64) {
         if !elapsed_us.is_finite() || elapsed_us <= 0.0 {
             return;
@@ -537,8 +415,6 @@ impl PrefetchGate {
         self.window_samples += 1;
     }
 
-    /// Estimate the probability `p_lands` in `[0.0, 1.0]` that a flash read queued behind
-    /// `io_depth_ahead` pending jobs will land before `window_us` elapses.
     #[inline]
     pub fn chance_to_land(ema_read_us: f64, io_depth_ahead: usize, window_us: f64) -> f32 {
         let t_finish = (io_depth_ahead + 1) as f64 * ema_read_us.max(1.0);
@@ -552,7 +428,6 @@ impl PrefetchGate {
         }
     }
 
-    /// Return `true` iff a non-resident predicted expert should be submitted as a flash prefetch.
     #[inline]
     pub fn should_prefetch_flash(
         &self,
@@ -574,7 +449,6 @@ impl PrefetchGate {
     }
 }
 
-/// Candidate `(layer, expert, prob)` produced by warm-up planning.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrefetchCandidate {
     pub layer: usize,
@@ -582,15 +456,6 @@ pub struct PrefetchCandidate {
     pub prob: f32,
 }
 
-/// Plan prediction-guided post-prefill warm-up flash prefetches in layer order `0..num_layers`.
-///
-/// - `per_layer_preds[l]` contains `(eid, prob)` pairs for layer `l` from the last prefill token,
-///   sorted descending by `prob`.
-/// - `is_resident(layer, eid)` returns `true` if the expert is already in T1 or T2 (callers
-///   protect resident experts directly at zero I/O cost and skip flash queuing).
-/// - Each layer `l` gets an estimated decode-start arrival window of `(l + 1) * layer_window_us`,
-///   so earliest layers (`0, 1, 2, ...`) are prioritized on the FIFO flash thread and bounded by
-///   `max_total_flash` and `gate.cfg.warmup_max_per_layer`.
 pub fn plan_prefill_warmup<F>(
     per_layer_preds: &[Vec<(u32, f32)>],
     gate: &PrefetchGate,
@@ -639,7 +504,6 @@ where
     out
 }
 
-/// Per-session LES prefetch hygiene telemetry (printed behind `AEGON_PROFILE=1`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrefetchLesStats {
     pub submitted: u64,
@@ -672,8 +536,6 @@ impl PrefetchLesStats {
     }
 }
 
-/// Convenience wrapper over [`predict_router_topk_with_scores`] when caller does not need scores
-/// or a persistent RMSNorm scratch buffer.
 pub fn predict_router_topk(
     hidden: &[f32],
     norm_weight: Option<&[f32]>,
@@ -695,24 +557,13 @@ pub fn predict_router_topk(
     )
 }
 
-// ---------------------------------------------------------------------------
-// 2. OS I/O helpers (madvise, big-core pinning, statx DIOALIGN, O_DIRECT + bounce)
-// ---------------------------------------------------------------------------
-
-/// Mode toggle controlled by `AEGON_MOE_DIRECT_IO=auto|1|0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectIoMode {
-    /// Use `O_DIRECT` on one big-core I/O thread when the `.aegon` file has 4 KiB-aligned experts;
-    /// fall back cleanly to legacy mmap / buffered reads otherwise.
     Auto,
-    /// Force `O_DIRECT` (`AEGON_MOE_DIRECT_IO=1`); return an error if the file is unaligned or
-    /// `open(O_DIRECT)` fails.
     Force,
-    /// Disable `O_DIRECT` (`AEGON_MOE_DIRECT_IO=0`): keep exact legacy mmap / buffered behaviour.
     Off,
 }
 
-/// Parse a `AEGON_MOE_DIRECT_IO` value (`auto`, `1`/`true`/`on`/`force`, `0`/`false`/`off`).
 pub fn parse_direct_io_mode(raw: Option<&str>) -> DirectIoMode {
     let Some(v) = raw else {
         return DirectIoMode::Auto;
@@ -736,16 +587,13 @@ pub fn parse_direct_io_mode(raw: Option<&str>) -> DirectIoMode {
     }
 }
 
-/// Read `AEGON_MOE_DIRECT_IO` from the environment (`auto` by default).
 pub fn direct_io_mode_from_env() -> DirectIoMode {
     let raw = std::env::var("AEGON_MOE_DIRECT_IO").ok();
     parse_direct_io_mode(raw.as_deref())
 }
 
-/// Initial FNV-1a 64-bit basis for `AEGON_LOGITS_HASH=1`.
 pub const LOGITS_HASH_INIT: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// Fold a step's raw `f32` logits bits into an FNV-1a 64-bit running hash.
 #[inline]
 pub fn logits_hash_fold(mut h: u64, logits: &[f32]) -> u64 {
     for &v in logits {
@@ -754,7 +602,6 @@ pub fn logits_hash_fold(mut h: u64, logits: &[f32]) -> u64 {
     h
 }
 
-/// Returns `true` when `AEGON_LOGITS_HASH=1` (or `true`) is set in the environment.
 #[inline]
 pub fn logits_hash_env_enabled() -> bool {
     std::env::var("AEGON_LOGITS_HASH")
@@ -765,13 +612,11 @@ pub fn logits_hash_env_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Pure helper selecting the highest-capacity (then highest-max-freq, then highest-ID) online CPU.
 #[cfg(test)]
 fn pick_big_core_from_entries(entries: &[(usize, u64, u64)]) -> Option<usize> {
     rank_big_cores_from_entries(entries).first().copied()
 }
 
-/// Discover the highest-capacity online CPU from `/sys/devices/system/cpu/cpu*`.
 #[cfg(any(target_os = "android", test))]
 fn discover_big_core_cpus() -> Option<Vec<usize>> {
     let cpu_dir = Path::new("/sys/devices/system/cpu");
@@ -811,8 +656,6 @@ fn discover_big_core_cpus() -> Option<Vec<usize>> {
     Some(rank_big_cores_from_entries(&entries)).filter(|v| !v.is_empty())
 }
 
-/// All online CPUs ordered best-first (capacity, then max freq, then ID), so pinning can fall
-/// back to the next big core when the kernel refuses one (e.g. outside the process cpuset).
 #[cfg(any(target_os = "android", test))]
 fn rank_big_cores_from_entries(entries: &[(usize, u64, u64)]) -> Vec<usize> {
     let mut v: Vec<(usize, u64, u64)> = entries.to_vec();
@@ -820,8 +663,6 @@ fn rank_big_cores_from_entries(entries: &[(usize, u64, u64)]) -> Vec<usize> {
     v.into_iter().map(|(cpu, _, _)| cpu).collect()
 }
 
-/// Pin the current thread to the highest-capacity big core on Android via raw `sched_setaffinity`.
-/// No-op on non-Android platforms.
 #[cfg(target_os = "android")]
 fn pin_current_thread_to_big_core() -> Option<usize> {
     use std::ffi::c_long;
@@ -839,9 +680,8 @@ fn pin_current_thread_to_big_core() -> Option<usize> {
     {
         let ranked = discover_big_core_cpus()?;
         let bits_per_word = usize::BITS as usize;
-        // Only try cores at the top capacity level first, then the rest, best-first.
         for cpu in ranked {
-            let mut mask = [0usize; 16]; // 1024 CPUs on 64-bit
+            let mut mask = [0usize; 16];
             let word = cpu / bits_per_word;
             if word >= mask.len() {
                 continue;
@@ -868,7 +708,6 @@ fn pin_current_thread_to_big_core() -> Option<usize> {
     None
 }
 
-/// Direct I/O alignment requirements queried via `statx(STATX_DIOALIGN)` (fallback: 4096).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DioAlignInfo {
     mem_align: usize,
@@ -968,7 +807,6 @@ fn probe_dio_align(path: &Path) -> DioAlignInfo {
         return default;
     }
     if stx.stx_dio_mem_align == 0 || stx.stx_dio_offset_align == 0 {
-        // Filesystem explicitly reports O_DIRECT is unsupported (e.g., tmpfs).
         return default;
     }
     let mem_align = (stx.stx_dio_mem_align as usize)
@@ -994,7 +832,6 @@ fn probe_dio_align(_path: &Path) -> DioAlignInfo {
     }
 }
 
-/// Snapshot of direct-I/O path counters for profiling and verification.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DirectIoStatsSnapshot {
     pub direct_reads: u64,
@@ -1024,18 +861,12 @@ struct DirectExpertFileInner {
     stats: DirectIoStats,
 }
 
-/// Shared file handle for aligned MoE expert `O_DIRECT` reads with permanent per-file fallback
-/// to an aligned bounce buffer (on `EINVAL`/`EFAULT` from direct-to-dst reads) and buffered `pread`.
 #[derive(Clone)]
 pub struct DirectExpertFile {
     inner: Arc<DirectExpertFileInner>,
 }
 
 impl DirectExpertFile {
-    /// Open `path` according to `mode`:
-    /// - `DirectIoMode::Off`: buffered only (`has_direct() == false`).
-    /// - `DirectIoMode::Auto`: open `O_DIRECT` when supported; log once and fall back to buffered on error.
-    /// - `DirectIoMode::Force`: open `O_DIRECT`; log and return `Err` if `open(O_DIRECT)` fails.
     pub fn open(path: &Path, mode: DirectIoMode) -> io::Result<Self> {
         let buffered = File::open(path)?;
         let align = probe_dio_align(path);
@@ -1098,25 +929,20 @@ impl DirectExpertFile {
         (self.inner.mem_align, self.inner.offset_align)
     }
 
-    /// Force the aligned bounce buffer path (useful for A/B benchmarking in `moe_io_bench`).
     pub fn set_force_bounce(&self, force: bool) {
         self.inner.force_bounce.store(force, Ordering::Release);
     }
 
-    /// Force buffered `pread` fallback (useful for A/B benchmarking in `moe_io_bench`).
     pub fn set_force_buffered(&self, force: bool) {
         self.inner.force_buffered.store(force, Ordering::Release);
     }
 
-    /// Simulate an OS errno (e.g. `22` = `EINVAL`, `14` = `EFAULT`) on direct-to-dst `pread`
-    /// to test the permanent bounce-buffer fallback path deterministically. Pass `0` to disable.
     pub fn set_simulate_direct_errno(&self, errno: i32) {
         self.inner
             .simulate_direct_errno
             .store(errno, Ordering::Release);
     }
 
-    /// Return a point-in-time snapshot of direct / bounce / buffered read counters.
     pub fn stats(&self) -> DirectIoStatsSnapshot {
         DirectIoStatsSnapshot {
             direct_reads: self.inner.stats.direct_reads.load(Ordering::Relaxed),
@@ -1126,7 +952,6 @@ impl DirectExpertFile {
         }
     }
 
-    /// Reset all read counters to zero.
     pub fn reset_stats(&self) {
         self.inner.stats.direct_reads.store(0, Ordering::Relaxed);
         self.inner.stats.bounce_reads.store(0, Ordering::Relaxed);
@@ -1134,7 +959,6 @@ impl DirectExpertFile {
         self.inner.stats.bytes_read.store(0, Ordering::Relaxed);
     }
 
-    /// Human-readable active I/O path label for profile logs.
     pub fn active_path_label(&self) -> &'static str {
         if self.is_using_buffered() {
             "buffered"
@@ -1146,13 +970,6 @@ impl DirectExpertFile {
     }
 }
 
-/// Open a [`DirectExpertFile`] for `weights` according to `mode`.
-///
-/// - `DirectIoMode::Off`: returns `Ok(None)` (keep exact legacy mmap path).
-/// - `DirectIoMode::Auto`: returns `Ok(Some(df))` when `weights` is a 4 KiB-aligned `.aegon`
-///   archive and `O_DIRECT` open succeeds; otherwise logs once and returns `Ok(None)` for mmap fallback.
-/// - `DirectIoMode::Force`: returns `Ok(Some(df))` or `Err(...)` if the archive is not 4 KiB-aligned
-///   or `open(O_DIRECT)` fails.
 pub fn open_direct_expert_file_for_weights_with_mode(
     weights: &crate::weights::WeightSource,
     mode: DirectIoMode,
@@ -1184,7 +1001,6 @@ pub fn open_direct_expert_file_for_weights_with_mode(
             if df.has_direct() {
                 Ok(Some(df))
             } else {
-                // Auto mode and O_DIRECT open failed (already logged once): fall back to legacy mmap.
                 Ok(None)
             }
         }
@@ -1195,14 +1011,12 @@ pub fn open_direct_expert_file_for_weights_with_mode(
     }
 }
 
-/// Convenience wrapper reading `AEGON_MOE_DIRECT_IO` from the environment.
 pub fn open_direct_expert_file_for_weights(
     weights: &crate::weights::WeightSource,
 ) -> Result<Option<DirectExpertFile>, String> {
     open_direct_expert_file_for_weights_with_mode(weights, direct_io_mode_from_env())
 }
 
-/// Lazily allocated, page-aligned 4–16 MiB bounce buffer owned exclusively by the I/O thread.
 struct AlignedBounceBuf {
     ptr: *mut u8,
     cap: usize,
@@ -1287,13 +1101,6 @@ fn read_via_bounce(
     Ok(())
 }
 
-/// Read one MoE expert into `dst` (capacity `dst_cap >= payload_len`):
-/// 1. Direct `O_DIRECT` `pread` straight into `dst[..padded_len]` when `dst`, `offset`, `padded_len`
-///    are aligned and `dst_cap >= padded_len`.
-/// 2. On `EINVAL`/`EFAULT` (e.g. `get_user_pages` refused on `rpcmem`/KGSL/BAR), permanently switch
-///    this file to the 4–16 MiB aligned bounce buffer (`O_DIRECT` -> bounce -> `memcpy` `payload_len`).
-/// 3. If `O_DIRECT` is unavailable or fails even into the bounce buffer (or the offset is unaligned),
-///    fall back cleanly to buffered `pread` of exact `payload_len` bytes.
 fn read_expert_into(
     file: &DirectExpertFile,
     bounce: &mut AlignedBounceBuf,
@@ -1344,7 +1151,6 @@ fn read_expert_into(
                         return Ok(());
                     }
                     Err(e) if matches!(e.raw_os_error(), Some(14 | 22)) => {
-                        // EFAULT (14) or EINVAL (22): e.g. get_user_pages refused on rpcmem/KGSL/PCIe BAR.
                         file.inner.force_bounce.store(true, Ordering::Release);
                         if !file.inner.bounce_logged.swap(true, Ordering::AcqRel) {
                             eprintln!(
@@ -1352,13 +1158,11 @@ fn read_expert_into(
                                 e.raw_os_error().unwrap_or(-1)
                             );
                         }
-                        // Immediately retry this read via bounce buffer below.
                     }
                     Err(e) => return Err(e),
                 }
             }
 
-            // Aligned bounce buffer O_DIRECT -> memcpy exact payload_len bytes to dst.
             match read_via_bounce(df, bounce, mem_align, offset, payload_len, effective_padded, dst) {
                 Ok(()) => {
                     file.inner.stats.bounce_reads.fetch_add(1, Ordering::Relaxed);
@@ -1369,7 +1173,6 @@ fn read_expert_into(
                     return Ok(());
                 }
                 Err(e) if matches!(e.raw_os_error(), Some(1 | 22 | 95)) => {
-                    // EPERM (1) / EINVAL (22) / EOPNOTSUPP (95) even on heap-aligned bounce buffer.
                     file.inner.force_buffered.store(true, Ordering::Release);
                     if !file.inner.buffered_logged.swap(true, Ordering::AcqRel) {
                         eprintln!(
@@ -1377,7 +1180,6 @@ fn read_expert_into(
                             e.raw_os_error().unwrap_or(-1)
                         );
                     }
-                    // Immediately retry via buffered pread below.
                 }
                 Err(e) => return Err(e),
             }
@@ -1394,7 +1196,6 @@ fn read_expert_into(
     Ok(())
 }
 
-/// Issue non-blocking `madvise(MADV_WILLNEED)` for the page-aligned range covering `[ptr, ptr+len)`.
 #[cfg(unix)]
 pub fn madvise_willneed(ptr: *const u8, len: usize) {
     unsafe extern "C" {
@@ -1416,7 +1217,6 @@ pub fn madvise_willneed(ptr: *const u8, len: usize) {
 #[cfg(not(unix))]
 pub fn madvise_willneed(_ptr: *const u8, _len: usize) {}
 
-/// File handle pair for `pread` prefetching with optional `O_DIRECT` + automatic buffered fallback.
 #[derive(Clone)]
 pub struct PrefetchFile {
     buffered: Arc<File>,
@@ -1424,11 +1224,6 @@ pub struct PrefetchFile {
 }
 
 impl PrefetchFile {
-    /// Open `path` for async `pread` prefetching.
-    ///
-    /// When `try_direct` is `true` (or env `AEGON_PREFETCH_ODIRECT=1` is set) on Linux/Android
-    /// x86_64/aarch64, attempts to also open an `O_DIRECT` descriptor; any open failure or
-    /// unaligned read transparently falls back to buffered `pread`.
     pub fn open(path: &Path, try_direct: bool) -> io::Result<Self> {
         let buffered = Arc::new(File::open(path)?);
         let want_direct = try_direct
@@ -1443,7 +1238,6 @@ impl PrefetchFile {
         Ok(Self { buffered, direct })
     }
 
-    /// Wrap an already-opened buffered `Arc<File>` without `O_DIRECT`.
     pub fn from_buffered(file: Arc<File>) -> Self {
         Self {
             buffered: file,
@@ -1517,12 +1311,8 @@ fn pread_exact(_file: &File, _offset: u64, _dst: &mut [u8]) -> io::Result<()> {
     ))
 }
 
-// ---------------------------------------------------------------------------
-// 3. Async Prefetch Worker Pool
-// ---------------------------------------------------------------------------
-
 const SLOT_IDLE: u8 = 0;
-const SLOT_CLAIMED: u8 = 1; // transient producer state while updating generation & pushing
+const SLOT_CLAIMED: u8 = 1;
 const SLOT_QUEUED: u8 = 2;
 const SLOT_RUNNING: u8 = 3;
 const SLOT_DONE: u8 = 4;
@@ -1530,35 +1320,23 @@ const SLOT_CANCELLED: u8 = 5;
 
 const NUM_WAIT_STRIPES: usize = 64;
 
-/// Non-blocking status returned by [`PrefetchPool::try_ready`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefetchStatus {
-    /// No prefetch job has been submitted for this slot.
     Idle,
-    /// Job is queued or currently being executed by a worker thread.
     InFlight,
-    /// Job finished successfully; bytes in `dst[..len]` are visible (`Acquire`).
     Ready,
-    /// Job was cancelled before a worker started copying.
     Cancelled,
-    /// Job failed with OS error code (`errno`, or `-1` if unknown).
     Failed(i32),
 }
 
-/// Terminal outcome returned by [`PrefetchPool::wait_slot`] and [`PrefetchPool::cancel_and_wait`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefetchOutcome {
-    /// No prefetch was active for this slot.
     Idle,
-    /// Copy completed intact; bytes in `dst[..len]` are visible (`Acquire`).
     Ready,
-    /// Job was cancelled before execution.
     Cancelled,
-    /// Job failed with OS error code (`errno`, or `-1` if unknown).
     Failed(i32),
 }
 
-/// Errors returned by [`PrefetchPool::submit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefetchSubmitError {
     SlotOutOfRange { slot: usize, num_slots: usize },
@@ -1586,41 +1364,29 @@ impl fmt::Display for PrefetchSubmitError {
 
 impl std::error::Error for PrefetchSubmitError {}
 
-/// Source of bytes for a [`PrefetchJob`].
 #[derive(Clone)]
 pub enum PrefetchSrc {
-    /// Contiguous mmap slice `[ptr .. ptr + len)`. Worker issues `madvise(MADV_WILLNEED)`
-    /// before copying into `dst`.
     Mmap { ptr: usize, len: usize },
-    /// Up to 3 non-contiguous mmap segments (e.g., GGUF `gate + up + down`) packed
-    /// sequentially into `dst`.
     MmapSegments {
         segments: [(usize, usize); 3],
         count: usize,
     },
-    /// File-backed `pread` (`FileExt::read_at`) from `(file, offset, len)`.
     FileRead {
         file: Arc<File>,
         offset: u64,
         len: usize,
     },
-    /// File-backed `pread` with optional `O_DIRECT` (when 4096-aligned) and automatic
-    /// buffered fallback.
     FileReadOptDirect {
         file: PrefetchFile,
         offset: u64,
         len: usize,
     },
-    /// Aligned `.aegon` expert read through [`DirectExpertFile`] (`O_DIRECT` straight into `dst`,
-    /// automatic permanent bounce-buffer fallback on `EINVAL`/`EFAULT`, buffered fallback if needed).
     DirectRead {
         file: DirectExpertFile,
         offset: u64,
         payload_len: usize,
         padded_len: usize,
     },
-    /// Lookup order on a T1 miss: try reclaimable T2 RAM tier first (`take_into` -> memcpy + free
-    /// T2 copy to keep zero duplicates), falling back to `O_DIRECT` flash read on T2 miss.
     RamTierOrDirect {
         ram_tier: Arc<MoeRamTier>,
         key: ExpertKey,
@@ -1652,10 +1418,6 @@ impl PrefetchSrc {
     }
 }
 
-/// Try to satisfy a T1 miss (demand or prefetch) from the reclaimable T2 RAM tier before falling
-/// back to flash (`O_DIRECT` / mmap). On hit, copies `payload_len` bytes into `dst`, removes the
-/// entry from T2 (zero duplicates), records into `moe_prof::DEMAND_RAM` / `PREFETCH_RAM`, and
-/// returns `true`.
 #[inline]
 pub fn try_promote_from_ram_tier(
     ram_tier: Option<&MoeRamTier>,
@@ -1678,10 +1440,6 @@ pub fn try_promote_from_ram_tier(
     hit
 }
 
-/// Atomic T1↔T2 swap-or-demote helper for a T1 slot that just evicted `old_key` and is being
-/// filled with `new_key`. On T2 hit for `new_key`, swaps bytes in place, records into
-/// `moe_prof::DEMAND_RAM` / `PREFETCH_RAM`, and returns `true` (no flash read needed). On T2
-/// miss, demotes `old_key` into T2 and returns `false` (caller falls back to flash).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn swap_or_demote_ram_tier(
@@ -1709,8 +1467,6 @@ pub fn swap_or_demote_ram_tier(
     hit
 }
 
-/// Synchronous demand-miss read request routed through the dedicated big-core direct I/O thread
-/// with strict priority over queued `L+1` prefetches.
 pub struct DirectReadReq {
     pub file: DirectExpertFile,
     pub offset: u64,
@@ -1723,7 +1479,6 @@ pub struct DirectReadReq {
 // SAFETY: caller guarantees exclusive write access to `dst[..dst_cap]` until `read_demand*` returns.
 unsafe impl Send for DirectReadReq {}
 
-/// Async copy job targeting one reserved cache slot.
 pub struct PrefetchJob {
     pub slot: usize,
     pub src: PrefetchSrc,
@@ -1794,19 +1549,18 @@ struct PoolShared {
     pinned_cpu: AtomicI32,
     queued_prefetches: AtomicUsize,
     running_io: AtomicUsize,
-    /// Measured EWMA per-flash-read latency in 0.01 µs units (alpha = 1/8).
     ema_read_us_x100: AtomicU64,
 }
 
 impl PoolShared {
     #[cfg(target_os = "android")]
-    const DEFAULT_EMA_READ_US_X100: u64 = 120_000; // 1.20 ms (S24 Ultra UFS 4.0 O_DIRECT)
+    const DEFAULT_EMA_READ_US_X100: u64 = 120_000;
     #[cfg(not(target_os = "android"))]
-    const DEFAULT_EMA_READ_US_X100: u64 = 50_000; // 0.50 ms (desktop NVMe)
+    const DEFAULT_EMA_READ_US_X100: u64 = 50_000;
 
     #[inline]
     fn record_read_duration(&self, elapsed: std::time::Duration) {
-        let sample = ((elapsed.as_nanos() / 10) as u64).clamp(100, 5_000_000); // 1 µs .. 50 ms
+        let sample = ((elapsed.as_nanos() / 10) as u64).clamp(100, 5_000_000);
         let mut cur = self.ema_read_us_x100.load(Ordering::Relaxed);
         for _ in 0..4 {
             let next = (cur.saturating_mul(7).saturating_add(sample)) / 8;
@@ -1831,7 +1585,6 @@ impl PoolShared {
 
     fn run_worker(&self, pin_big_core: bool) {
         if pin_big_core {
-            // Always publish the outcome (-1 = not pinned) so `new_direct` stops waiting.
             let pinned = pin_current_thread_to_big_core().map_or(-1, |cpu| cpu as i32);
             self.pinned_cpu.store(pinned, Ordering::Release);
         }
@@ -1841,9 +1594,6 @@ impl PoolShared {
                 Demand(DemandJob),
                 Prefetch(PrefetchJob),
             }
-            // Pop and claim under the queue lock. Demand reads ALWAYS jump ahead of queued
-            // prefetches. `submit` publishes a slot's next generation under the same lock, so a
-            // stale cancelled entry can never claim a resubmitted slot.
             let item = {
                 let mut q = self.queue.lock().unwrap();
                 loop {
@@ -2041,8 +1791,6 @@ fn execute_copy(job: &PrefetchJob, bounce: &mut AlignedBounceBuf) -> io::Result<
     }
 }
 
-/// Background worker thread pool for overlapping `L+1` MoE expert loads with GPU/DSP compute,
-/// or a single big-core-pinned direct I/O thread serving both demand misses and `L+1` prefetches.
 pub struct PrefetchPool {
     shared: Arc<PoolShared>,
     workers: Vec<JoinHandle<()>>,
@@ -2050,15 +1798,10 @@ pub struct PrefetchPool {
 }
 
 impl PrefetchPool {
-    /// Spawn `num_workers` background I/O threads serving up to `num_slots` cache slots (legacy mmap path).
     pub fn new(num_slots: usize, num_workers: usize) -> Self {
         Self::new_inner(num_slots, num_workers.max(1), false)
     }
 
-    /// Spawn **one** dedicated direct-I/O thread (`aegon-dio-io`), pinned to the highest-capacity
-    /// big core on Android (no-op elsewhere). Serves both prioritized demand misses
-    /// ([`Self::read_demand_batch`]) and async `L+1` prefetches ([`Self::submit`]) without
-    /// multi-core UFS queue contention.
     pub fn new_direct(num_slots: usize) -> Self {
         Self::new_inner(num_slots, 1, true)
     }
@@ -2082,7 +1825,6 @@ impl PrefetchPool {
             }),
             queue_cv: Condvar::new(),
             shutting_down: AtomicBool::new(false),
-            // -2 = pinning still pending on the direct I/O thread.
             pinned_cpu: AtomicI32::new(if is_direct { -2 } else { -1 }),
             queued_prefetches: AtomicUsize::new(0),
             running_io: AtomicUsize::new(0),
@@ -2104,8 +1846,6 @@ impl PrefetchPool {
             workers.push(h);
         }
         if is_direct {
-            // Wait (bounded) for the I/O thread to report its core, so callers and logs see the
-            // real `pinned_cpu` instead of racing the thread start.
             let t0 = Instant::now();
             while shared.pinned_cpu.load(Ordering::Acquire) == -2
                 && t0.elapsed() < Duration::from_millis(200)
@@ -2142,37 +1882,28 @@ impl PrefetchPool {
         self.workers.len()
     }
 
-    /// Number of prefetch jobs currently queued (not yet started by the worker).
     #[inline]
     pub fn queued_count(&self) -> usize {
         self.shared.queued_prefetches.load(Ordering::Acquire)
     }
 
-    /// Total pending I/O depth (`queued_prefetches + currently_running_io`).
     #[inline]
     pub fn pending_io_depth(&self) -> usize {
         self.shared.queued_prefetches.load(Ordering::Acquire)
             + self.shared.running_io.load(Ordering::Acquire)
     }
 
-    /// Measured EWMA per-flash-read duration in microseconds.
     #[inline]
     pub fn ema_read_us(&self) -> f64 {
         self.shared.ema_read_us_x100.load(Ordering::Relaxed) as f64 * 0.01
     }
 
-    /// Returns `true` if `slot` currently has a queued (not yet started) prefetch job.
     #[inline]
     pub fn is_slot_queued(&self, slot: usize) -> bool {
         slot < self.shared.slots.len()
             && self.shared.slots[slot].state.load(Ordering::Acquire) == SLOT_QUEUED
     }
 
-    /// Execute a synchronous demand-miss batch on the dedicated I/O thread with strict priority
-    /// over any queued prefetch jobs. Blocks until all requests complete or the first error occurs.
-    ///
-    // SAFETY: every request's `dst[..dst_cap]` must be valid, writable, and exclusively owned by
-    // the caller for the duration of this call.
     pub unsafe fn read_demand_batch(&self, reqs: Vec<DirectReadReq>) -> io::Result<()> {
         if reqs.is_empty() {
             return Ok(());
@@ -2211,17 +1942,10 @@ impl PrefetchPool {
         }
     }
 
-    /// Convenience wrapper for a single prioritized demand-miss read.
-    // SAFETY: same contract as `read_demand_batch`.
     pub unsafe fn read_demand(&self, req: DirectReadReq) -> io::Result<()> {
         unsafe { self.read_demand_batch(vec![req]) }
     }
 
-    /// Submit a prefetch copy job for `job.slot`.
-    // SAFETY: the caller holds the exclusive write reservation of `job.slot`
-    // (`ExpertCache::prefetch_reserve`), so nothing else touches `job.dst[..job.len]` until
-    // `wait_slot` or `cancel_and_wait` returns, and a mapped source stays valid and unmodified
-    // until the job reaches a terminal state.
     pub unsafe fn submit(&self, job: PrefetchJob) -> Result<(), PrefetchSubmitError> {
         if self.shared.shutting_down.load(Ordering::Acquire) {
             return Err(PrefetchSubmitError::PoolShutdown);
@@ -2242,7 +1966,6 @@ impl PrefetchPool {
         }
 
         let sync = &self.shared.slots[job.slot];
-        // Transition terminal/idle state -> SLOT_CLAIMED so no concurrent submit can race.
         loop {
             let cur = sync.state.load(Ordering::Acquire);
             if cur == SLOT_CLAIMED || cur == SLOT_QUEUED || cur == SLOT_RUNNING {
@@ -2275,7 +1998,6 @@ impl PrefetchPool {
         Ok(())
     }
 
-    /// Non-blocking status check for `slot` (lock-free `Acquire` load).
     #[inline]
     pub fn try_ready(&self, slot: usize) -> PrefetchStatus {
         let sync = &self.shared.slots[slot];
@@ -2295,8 +2017,6 @@ impl PrefetchPool {
         }
     }
 
-    /// Block until `slot`'s prefetch job reaches a terminal state (`Ready`, `Cancelled`, `Failed`,
-    /// or `Idle`). Lock-free fast path when the job has already completed!
     pub fn wait_slot(&self, slot: usize) -> PrefetchOutcome {
         let sync = &self.shared.slots[slot];
         if let Some(out) = decode_terminal(sync, sync.state.load(Ordering::Acquire)) {
@@ -2313,12 +2033,6 @@ impl PrefetchPool {
         }
     }
 
-    /// Attempt non-blocking cancellation of a **queued** job for `slot`.
-    ///
-    /// Returns `true` if the job was cancelled before any worker claimed it (in which case no
-    /// worker will touch `slot`'s buffer). Returns `false` if the job is already `Running`,
-    /// `Done`, `Cancelled`, or `Idle` — callers must still call `wait_slot(slot)` before reusing
-    /// `slot` if it was `Running` (or use [`Self::cancel_and_wait`]).
     pub fn cancel_slot(&self, slot: usize) -> bool {
         let sync = &self.shared.slots[slot];
         if sync
@@ -2340,9 +2054,6 @@ impl PrefetchPool {
         }
     }
 
-    /// Cancel `slot` if still queued, or wait for its in-flight worker copy to finish.
-    ///
-    /// Upon return, no worker thread holds any reference to `slot`'s destination buffer.
     pub fn cancel_and_wait(&self, slot: usize) -> PrefetchOutcome {
         if self.cancel_slot(slot) {
             return PrefetchOutcome::Cancelled;
@@ -2350,8 +2061,6 @@ impl PrefetchPool {
         self.wait_slot(slot)
     }
 
-    /// Reset a quiescent slot back to `Idle` (optional housekeeping; `submit` also accepts
-    /// `Done` / `Cancelled` slots directly).
     pub fn reset_slot(&self, slot: usize) {
         let sync = &self.shared.slots[slot];
         let cur = sync.state.load(Ordering::Acquire);
@@ -2365,7 +2074,6 @@ impl PrefetchPool {
         }
     }
 
-    /// Cancel every currently queued job across the pool (does not interrupt jobs already running).
     pub fn cancel_all_queued(&self) -> usize {
         let mut cancelled = 0usize;
         for (slot, sync) in self.shared.slots.iter().enumerate() {
@@ -2388,8 +2096,6 @@ impl PrefetchPool {
         cancelled
     }
 
-    /// Cancel all queued jobs and wait for every running job to finish so all slot buffers are
-    /// guaranteed quiescent.
     pub fn drain_all(&self) {
         self.cancel_all_queued();
         for slot in 0..self.shared.slots.len() {
@@ -2439,10 +2145,6 @@ fn decode_terminal(sync: &SlotSync, state: u8) -> Option<PrefetchOutcome> {
         _ => None,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -2508,14 +2210,13 @@ mod tests {
         let (mut same, mut scratch, mut scratch_i) = (0, Vec::new(), Vec::new());
         for t in 0..50 {
             let mut hidden: Vec<f32> = (0..hs).map(|_| rnd()).collect();
-            hidden[t] = 40.0; // Real hidden states have a few very large values.
+            hidden[t] = 40.0;
             let (mut a, mut b) = ([0u32; 8], [0u32; 8]);
             predict_router_topk_with_scores(&hidden, None, 1e-6, &router, experts, &mut a, None, &mut scratch);
             assert_eq!(small.predict(&hidden, &mut b, None, &mut scratch_i), 8);
             same += b.iter().filter(|e| a.contains(e)).count();
         }
         assert!(same >= 390, "only {same} of 400 predictions agree");
-        // The largest possible sum must not overflow.
         let ones = RouterI8::new(&vec![-1.0; 4 * hs], 4);
         let mut score = [0.0f32; 1];
         ones.predict(&vec![-3.0; hs], &mut [0], Some(&mut score), &mut scratch_i);
@@ -2524,7 +2225,7 @@ mod tests {
 
     #[test]
     fn router_prediction_matches_naive_reference_with_and_without_norm() {
-        let hidden_size = 259; // deliberately non-multiple of 8 to test tail loop
+        let hidden_size = 259;
         let num_experts = 256;
         let hidden: Vec<f32> = (0..hidden_size)
             .map(|i| ((i as f32 * 0.37).sin()) * 1.3 - 0.15)
@@ -2536,7 +2237,6 @@ mod tests {
             .map(|i| ((i as f32 * 0.0137).sin()) * 0.5)
             .collect();
 
-        // Without norm, k = 8
         let mut out_ids = [0u32; 8];
         let mut out_sc = [0.0f32; 8];
         let mut scratch = Vec::new();
@@ -2557,7 +2257,6 @@ mod tests {
             assert!((out_sc[i] - ref_no_norm[i].1).abs() < 1e-4);
         }
 
-        // With RMSNorm, k = 12 (top_k + margin)
         let mut out_ids_12 = [0u32; 12];
         let mut out_sc_12 = [0.0f32; 12];
         let n2 = predict_router_topk_with_scores(
@@ -2584,7 +2283,6 @@ mod tests {
         let num_slots = 8usize;
         let mut slabs = vec![0u8; num_slots * slot_len];
 
-        // Create a temporary file with deterministic chunks.
         let tmp_path = std::env::temp_dir().join(format!(
             "aegon_prefetch_test_{}.bin",
             std::process::id()
@@ -2601,7 +2299,6 @@ mod tests {
         let pf = PrefetchFile::open(&tmp_path, true).unwrap();
         let pool = PrefetchPool::new(num_slots, 4);
 
-        // Slot 0: Mmap contiguous copy
         let dst0 = slabs.as_mut_ptr();
         unsafe {
             pool.submit(PrefetchJob {
@@ -2616,7 +2313,6 @@ mod tests {
             .unwrap();
         }
 
-        // Slot 1: MmapSegments (3-way GGUF gate+up+down style)
         let s_a = &src_data[0..4096];
         let s_b = &src_data[slot_len..slot_len + 4096];
         let s_c = &src_data[2 * slot_len..2 * slot_len + 8192];
@@ -2642,7 +2338,6 @@ mod tests {
             .unwrap();
         }
 
-        // Slot 2: FileRead (buffered pread)
         let dst2 = unsafe { slabs.as_mut_ptr().add(2 * slot_len) };
         unsafe {
             pool.submit(PrefetchJob {
@@ -2658,7 +2353,6 @@ mod tests {
             .unwrap();
         }
 
-        // Slot 3: FileReadOptDirect (tries O_DIRECT if aligned, else falls back cleanly)
         let dst3 = unsafe { slabs.as_mut_ptr().add(3 * slot_len) };
         unsafe {
             pool.submit(PrefetchJob {
@@ -2708,7 +2402,6 @@ mod tests {
         const NUM_CLIENT_THREADS: usize = 8;
         const OPS_PER_THREAD: usize = 150;
 
-        // Build 128 distinct source blobs + a backing temp file for pread jobs.
         let mut blobs = vec![0u8; NUM_BLOBS * SLOT_LEN];
         let mut blob_hashes = [0u64; NUM_BLOBS];
         for b in 0..NUM_BLOBS {
@@ -2730,7 +2423,6 @@ mod tests {
         }
         let file = Arc::new(File::open(&tmp_path).unwrap());
 
-        // Allocate slab memory owned for the entire duration of the test (freed after pool drops).
         let mut slab_mem = vec![0xAAu8; NUM_SLOTS * SLOT_LEN];
         let slab_base = slab_mem.as_mut_ptr() as usize;
         let blobs_base = blobs.as_ptr() as usize;
@@ -2739,8 +2431,6 @@ mod tests {
         let ready_count = Arc::new(AtomicUsize::new(0));
         let cancel_count = Arc::new(AtomicUsize::new(0));
 
-        // Each client thread owns a disjoint partition of 8 slots (mirroring exclusive
-        // reservation from ExpertCache) and hammers submit / try_ready / cancel_and_wait / wait_slot.
         let mut handles = Vec::new();
         for tid in 0..NUM_CLIENT_THREADS {
             let pool = Arc::clone(&pool);
@@ -2759,14 +2449,12 @@ mod tests {
                 };
 
                 for iter in 0..OPS_PER_THREAD {
-                    // Submit a burst of up to 4 disjoint slots in this thread's partition.
                     let burst = ((next_u64() as usize) % 4) + 1;
                     let mut active: Vec<(usize, usize)> = Vec::with_capacity(burst);
                     for j in 0..burst {
                         let slot = slot_start + ((iter + j) % slot_count);
                         let blob_id = (next_u64() as usize) % NUM_BLOBS;
                         let dst = (slab_base + slot * SLOT_LEN) as *mut u8;
-                        // Poison slot before handoff so a stale read would fail checksum!
                         unsafe {
                             ptr::write_bytes(dst, 0xCC, SLOT_LEN);
                         }
@@ -2794,13 +2482,11 @@ mod tests {
                         active.push((slot, blob_id));
                     }
 
-                    // Randomly cancel ~35% of jobs and wait on the rest; verify checksums!
                     for (slot, blob_id) in active {
                         let do_cancel = (next_u64() % 100) < 35;
                         let outcome = if do_cancel {
                             pool.cancel_and_wait(slot)
                         } else {
-                            // Also exercise non-blocking try_ready polling occasionally.
                             if pool.try_ready(slot) == PrefetchStatus::Ready {
                                 PrefetchOutcome::Ready
                             } else {
@@ -2838,7 +2524,6 @@ mod tests {
         }
         pool.drain_all();
         drop(pool);
-        // Keep slab_mem and blobs alive until after pool drops.
         drop(slab_mem);
         drop(blobs);
         let _ = std::fs::remove_file(&tmp_path);
@@ -2859,13 +2544,11 @@ mod tests {
         let pool = PrefetchPool::new(num_slots, 2);
         let mut slabs = vec![0u8; num_slots * slot_len];
 
-        // Synthetic weight blobs for layer 1 experts 0..4
         let mut src_blobs = vec![0u8; 4 * slot_len];
         for e in 0..4 {
             src_blobs[e * slot_len..(e + 1) * slot_len].fill((e as u8) + 0x11);
         }
 
-        // Speculatively reserve & submit layer 1 experts 0..4 while layer 0 is active
         let mut l0_out = [SlotDecision::Hit(0); 4];
         cache.plan_single(0, &[0, 1, 2, 3], &mut l0_out).unwrap();
 
@@ -2873,7 +2556,6 @@ mod tests {
         for e in 0..4u32 {
             let slot = cache.prefetch_reserve(1, e).expect("probation slot available");
             assert_eq!(cache.slot_state(slot), SlotState::Prefetching);
-            // Verify L+1 prefetch did NOT clobber any of layer 0's pinned slots!
             for d in l0_out {
                 assert_ne!(slot, d.slot());
             }
@@ -2892,7 +2574,6 @@ mod tests {
             prefetched_slots.push((e, slot));
         }
 
-        // Now execute layer 1 demanding [0, 1, 2, 3]
         let mut l1_out = [SlotDecision::Hit(0); 4];
         let sum = cache.plan_single(1, &[0, 1, 2, 3], &mut l1_out).unwrap();
         assert_eq!(sum.prefetch_pending, 4);
@@ -2939,7 +2620,6 @@ mod tests {
     fn real_fs_temp_path(tag: &str) -> std::path::PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        // Place under target/ (real ext4/F2FS filesystem, NOT tmpfs) so O_DIRECT is supported.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp_dio_tests");
         let _ = std::fs::create_dir_all(&dir);
@@ -2959,7 +2639,6 @@ mod tests {
         assert_eq!(parse_direct_io_mode(Some("false")), DirectIoMode::Off);
         assert_eq!(parse_direct_io_mode(Some("off")), DirectIoMode::Off);
 
-        // Snapdragon 8 Gen 3 style capacities: 2 little (300), 5 mid (750), 1 prime (1024)
         let cpus = [
             (0, 300, 2265600),
             (1, 300, 2265600),
@@ -2969,30 +2648,24 @@ mod tests {
         ];
         assert_eq!(pick_big_core_from_entries(&cpus), Some(7));
 
-        // Without cpu_capacity (all 0), tie-break on max freq then CPU ID
         let no_cap = [(0, 0, 2400000), (3, 0, 3400000), (2, 0, 3400000)];
         assert_eq!(pick_big_core_from_entries(&no_cap), Some(3));
         assert_eq!(pick_big_core_from_entries(&[]), None);
-        // Fallback order when the best core is refused: capacity, then freq, then ID.
         assert_eq!(
             rank_big_cores_from_entries(&[(0, 300, 2000), (7, 1024, 3300), (4, 900, 3000), (5, 900, 3000)]),
             vec![7, 5, 4, 0]
         );
 
-        // Host sysfs discovery should not panic
         let _ = discover_big_core_cpus();
     }
 
     #[test]
     fn direct_io_aligned_bounce_einval_and_legacy_unaligned_byte_identical() {
         let tmp_path = real_fs_temp_path("all_paths");
-        let padded_len = 16384usize; // 4 * 4096
-        let payload_len = 14000usize; // deliberately < padded_len to verify padding safety
+        let padded_len = 16384usize;
+        let payload_len = 14000usize;
         let n_experts = 4usize;
 
-        // Build deterministic file:
-        // [0 .. 4 * 16384): 4 aligned experts (offset % 4096 == 0, trailing pad bytes = 0x00)
-        // [65536 + 1920 .. 65536 + 1920 + payload_len): legacy unaligned expert at 1920 mod 4096
         let legacy_off = (n_experts * padded_len + 1920) as u64;
         let total_size = legacy_off as usize + padded_len;
         let mut file_bytes = vec![0u8; total_size];
@@ -3002,9 +2675,7 @@ mod tests {
                 file_bytes[base + i] =
                     (((e + 1).wrapping_mul(73) ^ i.wrapping_mul(31) ^ (i >> 6)) & 0xFF) as u8;
             }
-            // Trailing [payload_len..padded_len) stays 0x00 (matching 4 KiB-aligned packer)
         }
-        // Copy expert 2's exact payload to the legacy unaligned offset (1920 mod 4096)
         let ref_exp2 = file_bytes[2 * padded_len..2 * padded_len + payload_len].to_vec();
         file_bytes[legacy_off as usize..legacy_off as usize + payload_len]
             .copy_from_slice(&ref_exp2);
@@ -3019,13 +2690,12 @@ mod tests {
         assert!(pool.is_direct());
         assert_eq!(pool.num_workers(), 1);
 
-        // (1) Aligned direct O_DIRECT read (both demand + async prefetch) into 4096-aligned slots
         let df_direct = DirectExpertFile::open(&tmp_path, DirectIoMode::Force)
             .expect("O_DIRECT must open on real filesystem under target/");
         assert!(df_direct.has_direct());
         assert!(!df_direct.is_using_bounce());
 
-        let slot0 = AlignedTestBuf::new(padded_len + 4096, 0xEE); // extra guard page after slot
+        let slot0 = AlignedTestBuf::new(padded_len + 4096, 0xEE);
         let slot1 = AlignedTestBuf::new(padded_len + 4096, 0xEE);
         unsafe {
             pool.read_demand(DirectReadReq {
@@ -3053,7 +2723,6 @@ mod tests {
         }
         assert_eq!(pool.wait_slot(1), PrefetchOutcome::Ready);
 
-        // Verify byte-exact payload AND untouched guard page beyond padded_len
         assert_eq!(&slot0.as_slice()[..payload_len], ref_exp2.as_slice());
         assert!(
             slot0.as_slice()[padded_len..].iter().all(|&b| b == 0xEE),
@@ -3071,9 +2740,8 @@ mod tests {
         assert_eq!(st_dir.buffered_reads, 0);
         assert_eq!(st_dir.bytes_read, (2 * padded_len) as u64);
 
-        // (2) Forced bounce fallback: simulate EINVAL (22) on direct-to-dst pread
         let df_bounce = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
-        df_bounce.set_simulate_direct_errno(22); // EINVAL
+        df_bounce.set_simulate_direct_errno(22);
         let slot_b0 = AlignedTestBuf::new(padded_len + 4096, 0xDD);
         let slot_b1 = AlignedTestBuf::new(padded_len + 4096, 0xDD);
         unsafe {
@@ -3091,7 +2759,6 @@ mod tests {
             df_bounce.is_using_bounce(),
             "EINVAL must permanently switch file to bounce buffer"
         );
-        // Disable simulated error; file must STAY in bounce mode permanently!
         df_bounce.set_simulate_direct_errno(0);
         unsafe {
             pool.submit(PrefetchJob {
@@ -3109,7 +2776,6 @@ mod tests {
         }
         assert_eq!(pool.wait_slot(2), PrefetchOutcome::Ready);
 
-        // Bounce copies exact payload_len bytes (leaving [payload_len..) untouched!)
         assert_eq!(&slot_b0.as_slice()[..payload_len], ref_exp2.as_slice());
         assert_eq!(&slot_b1.as_slice()[..payload_len], ref_exp2.as_slice());
         assert!(
@@ -3122,7 +2788,6 @@ mod tests {
         assert_eq!(st_b.buffered_reads, 0);
         assert_eq!(st_b.bytes_read, (2 * padded_len) as u64);
 
-        // (3) Legacy unaligned offset (1920 mod 4096) falls back cleanly to buffered pread
         let slot_u = AlignedTestBuf::new(padded_len, 0xCC);
         unsafe {
             pool.read_demand(DirectReadReq {
@@ -3138,7 +2803,6 @@ mod tests {
         assert_eq!(&slot_u.as_slice()[..payload_len], ref_exp2.as_slice());
         assert_eq!(df_direct.stats().buffered_reads, 1);
 
-        // (4) DirectIoMode::Off (AEGON_MOE_DIRECT_IO=0) never opens O_DIRECT, stays buffered
         let df_off = DirectExpertFile::open(&tmp_path, DirectIoMode::Off).unwrap();
         assert!(!df_off.has_direct());
         assert!(df_off.is_using_buffered());
@@ -3161,7 +2825,6 @@ mod tests {
         assert_eq!(st_off.buffered_reads, 1);
         assert_eq!(st_off.bytes_read, payload_len as u64);
 
-        // Byte-identical across all 4 paths!
         assert_eq!(
             fnv1a_64(&slot0.as_slice()[..payload_len]),
             fnv1a_64(&slot_b0.as_slice()[..payload_len])
@@ -3187,7 +2850,6 @@ mod tests {
         let aligned_path = real_fs_temp_path("aegon_aligned");
         let legacy_path = real_fs_temp_path("aegon_legacy");
 
-        // Tiny valid .aegon files: one with EXPERT_ALIGN_4K, one legacy unaligned
         let cfg_json = b"{}";
         let tok_json = b"{}";
         let exp_data = vec![0x42u8; 2 * 4096];
@@ -3207,7 +2869,6 @@ mod tests {
         {
             let mut w =
                 AegonWriter::create(&legacy_path, ArchId::QwenMoE, cfg_json, tok_json).unwrap();
-            // Add a small 128-byte dummy tensor first so experts start unaligned (not % 4096)
             w.add_tensor("blk.0.dummy", DType::F32, &[32], &[0u8; 128])
                 .unwrap();
             w.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, 4096], &exp_data)
@@ -3218,7 +2879,6 @@ mod tests {
         let ws_aligned = WeightSource::open(&aligned_path).unwrap();
         let ws_legacy = WeightSource::open(&legacy_path).unwrap();
 
-        // Off (AEGON_MOE_DIRECT_IO=0): both return None -> legacy mmap path unchanged
         assert!(
             open_direct_expert_file_for_weights_with_mode(&ws_aligned, DirectIoMode::Off)
                 .unwrap()
@@ -3230,7 +2890,6 @@ mod tests {
                 .is_none()
         );
 
-        // Auto: aligned returns Some(DirectExpertFile with direct), legacy returns None
         let auto_aligned =
             open_direct_expert_file_for_weights_with_mode(&ws_aligned, DirectIoMode::Auto)
                 .unwrap()
@@ -3242,7 +2901,6 @@ mod tests {
                 .is_none()
         );
 
-        // Force (AEGON_MOE_DIRECT_IO=1): aligned succeeds, legacy returns Err
         let force_aligned =
             open_direct_expert_file_for_weights_with_mode(&ws_aligned, DirectIoMode::Force)
                 .unwrap()
@@ -3285,7 +2943,6 @@ mod tests {
         t2_cfg.register_global = false;
         let t2 = MoeRamTier::new(t2_cfg);
 
-        // Put expert (0, 0) in T2; leave expert (0, 1) only on flash.
         let k0 = ExpertKey::new(0, 0);
         let k1 = ExpertKey::new(0, 1);
         assert!(t2.demote(k0, &file_bytes[..payload_len], 3));
@@ -3293,7 +2950,6 @@ mod tests {
         let dst0 = AlignedTestBuf::new(padded_len, 0xCC);
         let dst1 = AlignedTestBuf::new(padded_len, 0xDD);
 
-        // Slot 0: T2 hit -> zero flash reads, removes k0 from T2!
         unsafe {
             pool.submit(PrefetchJob {
                 slot: 0,
@@ -3316,7 +2972,6 @@ mod tests {
         assert_eq!(t2.stats().hits, 1);
         assert_eq!(df.stats().direct_reads, 0, "T2 hit must not touch flash");
 
-        // Slot 1: T2 miss -> falls back to O_DIRECT flash read!
         unsafe {
             pool.submit(PrefetchJob {
                 slot: 1,
@@ -3355,12 +3010,10 @@ mod tests {
         let mut router_w: Vec<f32> = (0..num_experts * hidden_size)
             .map(|i| ((i as f32 * 0.041).cos()) * 0.4)
             .collect();
-        // Give expert 7 a clearly strongest alignment with `hidden` so i8 quantization agrees on rank 0.
         for d in 0..hidden_size {
             router_w[7 * hidden_size + d] = hidden[d] * 0.5;
         }
 
-        // Exact reference softmax over all num_experts.
         let mut all_scores: Vec<(u32, f32)> = (0..num_experts)
             .map(|e| {
                 let row = &router_w[e * hidden_size..(e + 1) * hidden_size];
@@ -3400,7 +3053,6 @@ mod tests {
             }
         }
 
-        // RouterI8::predict_with_probs agrees closely on probabilities too.
         let ri8 = RouterI8::new(&router_w, num_experts);
         let mut eids_i8 = [0u32; 8];
         let mut probs_i8 = [0.0f32; 8];
@@ -3436,9 +3088,6 @@ mod tests {
             .map(|_| AlignedTestBuf::new(padded_len, 0xEE))
             .collect();
 
-        // Pause the single worker inside a large burst by queuing 8 slots back-to-back,
-        // then immediately cancel the last slot (which is queued behind earlier slots)
-        // and serve it via prioritized `read_demand`.
         for s in 0..n_blobs {
             unsafe {
                 pool.submit(PrefetchJob {
@@ -3455,14 +3104,12 @@ mod tests {
                 .unwrap();
             }
         }
-        // Cancel whichever slots are still queued (never blocks on running slot).
         let mut cancelled_slots = Vec::new();
         for s in (0..n_blobs).rev() {
             if pool.cancel_slot(s) {
                 cancelled_slots.push(s);
             }
         }
-        // Serve every cancelled slot via demand read (jumps ahead on I/O thread).
         for &s in &cancelled_slots {
             unsafe {
                 pool.read_demand(DirectReadReq {
@@ -3476,7 +3123,6 @@ mod tests {
                 .unwrap();
             }
         }
-        // Wait for any already-running slots individually.
         for s in 0..n_blobs {
             if !cancelled_slots.contains(&s) {
                 assert_eq!(pool.wait_slot(s), PrefetchOutcome::Ready);
@@ -3495,12 +3141,8 @@ mod tests {
 
     #[test]
     fn prefetch_gate_expected_value_and_env_parsing() {
-        // Timing model ramp checks: window = 2000 us, read = 1000 us.
-        // depth 0 -> t_finish = 1000 us -> ratio 0.50 <= 0.75 -> p_lands = 1.0
         assert!((PrefetchGate::chance_to_land(1000.0, 0, 2000.0) - 1.0).abs() < 1e-6);
-        // depth 1 -> t_finish = 2000 us -> ratio 1.00 -> p_lands = (1.50 - 1.00)/0.75 = 2/3
         assert!((PrefetchGate::chance_to_land(1000.0, 1, 2000.0) - (2.0 / 3.0)).abs() < 1e-5);
-        // depth 2 -> t_finish = 3000 us -> ratio 1.50 -> p_lands = 0.0
         assert_eq!(PrefetchGate::chance_to_land(1000.0, 2, 2000.0), 0.0);
 
         let cfg = PrefetchGateConfig::parse_from(Some("1"), Some("0.10"), Some("3"), Some("12"));
@@ -3510,18 +3152,12 @@ mod tests {
         assert_eq!(cfg.warmup_max_total, 12);
 
         let gate = PrefetchGate::new(cfg);
-        // High prob (0.20) at depth 0 (p_lands=1.0) -> EV 0.20 >= 0.10 -> pass
         assert!(gate.should_prefetch_flash(0.20, 1000.0, 0, 2000.0, 0));
-        // Marginal prob (0.12) at depth 1 (p_lands=0.667) -> EV 0.08 < 0.10 -> gated out!
         assert!(!gate.should_prefetch_flash(0.12, 1000.0, 1, 2000.0, 1));
-        // Very high prob (0.25) at depth 1 (p_lands=0.667) -> EV 0.167 >= 0.10 -> pass!
         assert!(gate.should_prefetch_flash(0.25, 1000.0, 1, 2000.0, 1));
-        // Queue too deep (depth 2 -> p_lands=0.0) -> gated out even at prob=0.99!
         assert!(!gate.should_prefetch_flash(0.99, 1000.0, 2, 2000.0, 1));
-        // Max per layer cap (submitted=3 == max=3) -> blocked
         assert!(!gate.should_prefetch_flash(0.99, 100.0, 0, 2000.0, 3));
 
-        // AEGON_MOE_PREFETCH_GATE=0 disables threshold & default max cap.
         let cfg_off = PrefetchGateConfig::parse_from(Some("0"), None, None, None);
         assert!(!cfg_off.enabled);
         assert_eq!(cfg_off.max_per_layer, usize::MAX);
@@ -3542,11 +3178,8 @@ mod tests {
         gate.record_window_us(2000.0);
 
         let preds = vec![
-            // Layer 0: eid 1 is already resident, eid 2 (0.30) & eid 3 (0.15) pass, eid 4 (0.04) gated out
             vec![(1u32, 0.40f32), (2, 0.30), (3, 0.15), (4, 0.04)],
-            // Layer 1: eid 5 (0.25) & eid 6 (0.20) pass, eid 7 capped by warmup_max_per_layer=2
             vec![(5, 0.25), (6, 0.20), (7, 0.18)],
-            // Layer 2: eid 8 (0.35) fills total cap=5; eid 9 skipped
             vec![(8, 0.35), (9, 0.30)],
         ];
 
@@ -3562,8 +3195,6 @@ mod tests {
     fn concurrent_submit_and_cancel_never_underflows_queued_count() {
         use std::sync::atomic::AtomicBool;
         let num_slots = 4usize;
-        // Cancelling frees the slot just before it lowers the counter, so a resubmit in between
-        // may briefly read one above `num_slots`. An underflow wraps to a huge value.
         let max_queued = num_slots + 1;
         let pool = Arc::new(PrefetchPool::new(num_slots, 1));
         let src = vec![0x5Au8; 64];

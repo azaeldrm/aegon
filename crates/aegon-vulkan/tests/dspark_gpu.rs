@@ -107,12 +107,6 @@ fn read_f32_file(path: &Path) -> Vec<f32> {
         .collect()
 }
 
-/// Synthetic end-to-end GPU test for:
-/// 1. `Qwen35VulkanSession` aux-hidden tap (chunked prefill > 64 tok + verify B=1..=8 vs sequential,
-///    and zero-cost disable `&[]`).
-/// 2. `DSparkVulkanDrafter` lazy KV allocation, `<= 112 MiB` slab bound, `DeviceBuffer` prefill
-///    streaming == `HostF32` ingest, `defer_device_aux` == immediate `ingest_aux_device`,
-///    `rollback(pos)` + `reset()`, non-neox RoPE, and tight parity against `DSparkCpuDrafter` Q8.
 #[test]
 fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     let (hs, inter, nh, nkv, hd, vocab, conv_k) = (128usize, 256usize, 2usize, 2usize, 64usize, 128usize, 3usize);
@@ -228,7 +222,6 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     }
     wr.finish().unwrap();
 
-    // Build matching 2-layer non-neox DSpark draft directory
     let rank = 64usize;
     let tap_layers = [0usize, 2, 3];
     let aux_dim = tap_layers.len() * hs;
@@ -267,7 +260,6 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     let ws = WeightSource::open(&target_path).expect("open target");
     let model = Arc::new(Qwen35VulkanModel::load(ws, 512).expect("load vk target"));
 
-    // --- 1. Target Aux-Hidden Tap: chunked prefill (>64 tok) + verify B=1..=8 vs sequential ---
     let prompt: Vec<u32> = (0..70).map(|i| ((i * 7 + 3) % (vocab - 1) + 1) as u32).collect();
     let verify_toks: Vec<u32> = vec![5, 9, 13, 17, 21, 25, 29, 33];
 
@@ -322,12 +314,10 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
         assert!(vcos > 0.9995 && err < 0.2, "verify B=8 aux tap row {j} cos={vcos} max_err={err}");
     }
 
-    // Disabling aux tap frees buffers & returns empty slices cleanly.
     sess_chk.set_aux_hidden_layers(&[]).unwrap();
     assert!(sess_chk.verify_aux_hidden(0).is_empty());
     assert!(sess_chk.verify_aux_hidden_device().is_none());
 
-    // --- 2. DSparkVulkanDrafter: lazy KV, slab bound, DeviceBuffer == HostF32, defer == immediate, rollback/reset, parity vs CPU Q8 ---
     let mut gpu_dev = DSparkVulkanDrafter::load_for_target(
         &draft_dir,
         Arc::clone(&model),
@@ -354,7 +344,6 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     )
     .expect("load gpu drafter 2");
 
-    // Stream via DeviceBuffer (zero host readback) on sess_dev
     let mut sess_dev = Qwen35VulkanSession::new(Arc::clone(&model), 512).unwrap();
     sess_dev.set_aux_host_readback(false);
     sess_dev.set_aux_hidden_layers(&tap_layers).unwrap();
@@ -362,7 +351,6 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     assert_eq!(gpu_dev.ctx_len(), prompt.len());
     assert!(gpu_dev.kv_allocated_bytes() > 0, "KV should allocate on first ingest");
 
-    // Ingest same aux via HostF32 on gpu_host
     gpu_host.ingest_aux_host(0, prompt.len(), &host_sink.rows).unwrap();
     assert_eq!(gpu_host.ctx_len(), prompt.len());
 
@@ -377,7 +365,6 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     assert!(max_dh < 1e-4, "DeviceBuffer vs HostF32 base_logits diff={max_dh}");
     assert_eq!(det_dev.tokens, det_host.tokens);
 
-    // Compare defer_device_aux (fused into draft) vs immediate ingest_aux_device
     let mut ids = Vec::new();
     sess_dev.forward_verify_argmax(&verify_toks[..4], &mut ids).unwrap();
     sess_dev.commit_verify(4, 3).unwrap();
@@ -399,7 +386,6 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     assert!(max_fi < 1e-5, "deferred vs immediate device aux diff={max_fi}");
     assert_eq!(det_fused.tokens, det_imm.tokens);
 
-    // Test rollback(prompt.len()) matches det_dev bit-for-bit
     gpu_dev.rollback(prompt.len());
     assert_eq!(gpu_dev.ctx_len(), prompt.len());
     let det_rb = gpu_dev.draft_detailed(42, 7).unwrap();
@@ -412,14 +398,12 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
         .fold(0.0f32, f32::max);
     assert!(max_rb < 1e-5, "rollback base_logits diff={max_rb}");
 
-    // Test reset() + re-ingest matches det_dev bit-for-bit
     gpu_dev.reset();
     assert_eq!(gpu_dev.ctx_len(), 0);
     gpu_dev.ingest_aux_host(0, prompt.len(), &host_sink.rows).unwrap();
     let det_rs = gpu_dev.draft_detailed(42, 7).unwrap();
     assert_eq!(det_rs.tokens, det_dev.tokens);
 
-    // Compare GPU Q8G32 vs CPU DSparkCpuDrafter Q8G32
     let ws2 = WeightSource::open(&target_path).unwrap();
     let mut cpu_d = DSparkCpuDrafter::load(
         &draft_dir,
@@ -444,12 +428,9 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
         "[synth] GPU Q8 vs CPU Q8: base_logits cos={cos_gpu_cpu:.6} (gpu_nan={gpu_nan} cpu_nan={cpu_nan} gpu0={:?} cpu0={:?}), conf_max_err={max_conf_err:.5}, gpu_toks={:?}, cpu_toks={:?}",
         &det_dev.base_logits[..4], &det_cpu.base_logits[..4], det_dev.tokens, det_cpu.tokens
     );
-    // GPU target lm_chunks are Q4_G32 while CPU WeightSource reads raw BF16 directly,
-    // so ~0.997 cosine similarity is expected on random synthetic weights.
     assert!(cos_gpu_cpu > 0.995, "GPU Q8 vs CPU Q8 base_logits cos={cos_gpu_cpu}");
     assert!(max_conf_err < 0.05, "GPU Q8 vs CPU Q8 conf_max_err={max_conf_err}");
 
-    // --- 3. Split-K attention path (P = 320 > split_min = 256) vs CPU Q8 ---
     let long_p: Vec<u32> = (0..320).map(|i| ((i * 11 + 5) % (vocab - 1) + 1) as u32).collect();
     sess_dev.reset();
     gpu_dev.reset();
@@ -467,7 +448,6 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     let cos_320 = cosine_sim(&det_gpu_320.base_logits, &det_cpu_320.base_logits);
     assert!(cos_320 > 0.995, "split-K P=320 GPU Q8 vs CPU Q8 cos={cos_320}");
 
-    // --- 4. Bit-exact SPEC ON vs SPEC OFF lossless parity (tokens + KV/ShortConv state + Turn 2 + reset) ---
     let mut sess_plain = Qwen35VulkanSession::new(Arc::clone(&model), 512).unwrap();
     let p1: Vec<u32> = (0..18).map(|i| ((i * 5 + 2) % (vocab - 1) + 1) as u32).collect();
     let p2: Vec<u32> = (0..10).map(|i| ((i * 9 + 7) % (vocab - 1) + 1) as u32).collect();
@@ -546,13 +526,11 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     sess_dev.export_state(&mut st_spec).unwrap();
     assert_handoff_state_eq("Turn 2 KV+ShortConv state", &st_plain, &st_spec);
 
-    // Reset + re-run Turn 1 must match bit-for-bit
     sess_dev.reset();
     gpu_dev.reset();
     let spec_t1_after_reset = run_spec_turn(&mut sess_dev, &mut gpu_dev, &p1, 24);
     assert_eq!(spec_t1_after_reset, plain_t1, "Post-reset Turn 1 SPEC ON != SPEC OFF");
 
-    // --- 5. Q4G32 drafter exercises borrowed aux VkBuf through quant_act/verify in SyncRangeTracker ---
     let mut gpu_q4_dev = DSparkVulkanDrafter::load_for_target(
         &draft_dir,
         Arc::clone(&model),
@@ -570,10 +548,8 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     )
     .expect("load Q4G32 gpu drafter (host)");
     sess_dev.reset();
-    // count > 8 hits prepare_batch_input(&aux_ref) + dispatch_mat_gemm
     sess_dev.prefill_tokens_with_aux(&prompt, Some(&mut gpu_q4_dev)).unwrap();
     gpu_q4_host.ingest_aux_host(0, prompt.len(), &host_sink.rows).unwrap();
-    // count <= 8 hits dispatch_mat_verify(&aux_ref) via both deferred and immediate paths
     let mut q4_ids = Vec::new();
     sess_dev.forward_verify_argmax(&verify_toks[..4], &mut q4_ids).unwrap();
     sess_dev.commit_verify(4, 3).unwrap();
@@ -586,14 +562,12 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     let det_q4_host = gpu_q4_host.draft_detailed(17, 7).unwrap();
     assert_eq!(det_q4_dev.tokens, det_q4_host.tokens);
 
-    // --- 6. Device aux-gather buffer (stash_pending_aux across plain steps + fused wake-up + rollback) ---
     sess_dev.reset();
     gpu_q4_dev.reset();
     gpu_q4_host.reset();
     sess_dev.prefill_tokens_with_aux(&prompt, Some(&mut gpu_q4_dev)).unwrap();
     gpu_q4_host.ingest_aux_host(0, prompt.len(), &host_sink.rows).unwrap();
     let mut seq_gather_tok = argmax_slice(&sess_dev.logits);
-    // Simulate 10 paused plain steps: stash_pending_aux gathers rows into device buffer without running fc+KV!
     for _ in 0..10 {
         gpu_q4_dev.stash_pending_aux().unwrap();
         let pos_before = sess_dev.pos;
@@ -606,13 +580,11 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     }
     assert_eq!(gpu_q4_dev.gathered_aux_rows(), 9);
     assert_eq!(gpu_q4_dev.ctx_len(), prompt.len() + 10);
-    // Test rollback trimming into gathered buffer
     let rb_pos = prompt.len() + 6;
     gpu_q4_dev.rollback(rb_pos);
     gpu_q4_host.rollback(rb_pos);
     assert_eq!(gpu_q4_dev.ctx_len(), rb_pos);
     assert_eq!(gpu_q4_dev.gathered_aux_rows(), 6);
-    // Wake-up draft() fuses the 6 gathered rows into one submission and matches immediate ingest!
     let det_g_dev = gpu_q4_dev.draft_detailed(seq_gather_tok, 7).unwrap();
     let det_g_host = gpu_q4_host.draft_detailed(seq_gather_tok, 7).unwrap();
     assert_eq!(gpu_q4_dev.gathered_aux_rows(), 0);
@@ -779,7 +751,7 @@ fn run_real_pair(pair: &RealPair) {
     let ws = WeightSource::open(Path::new(pair.target_aegon)).expect("open target");
     let model = Arc::new(Qwen35VulkanModel::load(ws, max_ctx).expect("load vk target"));
     let eos_ids = model.cfg.eos_token_ids.clone();
-    let max_k = gamma.min(7); // target verify batch VMAX=8 -> k <= 7
+    let max_k = gamma.min(7);
 
     eprintln!("\n==================== {} ====================", pair.name);
     eprintln!(
@@ -787,12 +759,10 @@ fn run_real_pair(pair: &RealPair) {
         pair.target_aegon, pair.draft_hf, gamma, max_k, tap_layers
     );
 
-    // 1. Plain baseline (SPEC OFF, aux tap DISABLED) across the 3 prompts (160 tokens each)
     let mut sess_plain = Qwen35VulkanSession::new(Arc::clone(&model), max_ctx).unwrap();
     let mut baseline_seqs: Vec<Vec<u32>> = Vec::new();
     let mut baseline_toks_s: Vec<f64> = Vec::new();
     let gen_tokens = 160usize;
-    // Warmup 1 step so GPU clocks/caches settle
     sess_plain.prefill_tokens(&cases[0].seq[..cases[0].prompt_len]).unwrap();
     let _ = sess_plain.forward_token_argmax(cases[0].round0_anchor).unwrap();
     sess_plain.reset();
@@ -821,7 +791,6 @@ fn run_real_pair(pair: &RealPair) {
         baseline_toks_s.push(tps);
     }
 
-    // 2. Test BOTH Q4G32 (default) and Q8G32
     for quant in [DSparkGpuQuant::Q4G32, DSparkGpuQuant::Q8G32] {
         let mut drafter = DSparkVulkanDrafter::load_for_target(
             pair.draft_hf,
@@ -846,7 +815,6 @@ fn run_real_pair(pair: &RealPair) {
             drafter.kv_bytes_for_ctx(8192) as f64 / (1024.0 * 1024.0),
         );
 
-        // 2a. Round-0 ref exactness on math prompt's exact BF16 ref_aux
         let p0 = cases[0].prompt_len;
         drafter.ingest_aux_host(0, p0, &ref_aux).unwrap();
         let det0 = drafter.draft_detailed(cases[0].round0_anchor, gamma).unwrap();
@@ -883,7 +851,6 @@ fn run_real_pair(pair: &RealPair) {
         let min_cos = if quant == DSparkGpuQuant::Q8G32 { 0.985 } else { 0.97 };
         assert!(base_cos > min_cos, "round-0 base_logits cosine too low: {base_cos} (min {min_cos})");
 
-        // 2b. Full rollout with OWN Vulkan target tap (DeviceBuffer zero-readback + fused draft)
         let mut sess_spec = Qwen35VulkanSession::new(Arc::clone(&model), max_ctx).unwrap();
         sess_spec.set_aux_host_readback(false);
         sess_spec.set_aux_hidden_layers(&tap_layers).unwrap();
@@ -893,7 +860,6 @@ fn run_real_pair(pair: &RealPair) {
         let mut v_batch = Vec::with_capacity(max_k + 1);
         let mut v_ids = Vec::with_capacity(max_k + 1);
 
-        // Warm up drafter + target dp4a verify pipelines once before timing
         {
             let wp = &cases[0].seq[..cases[0].prompt_len.min(16)];
             sess_spec.prefill_tokens_with_aux(wp, Some(&mut drafter)).unwrap();
@@ -968,7 +934,6 @@ fn run_real_pair(pair: &RealPair) {
             sum_spec_tps += spec_tps;
             sum_plain_tps += baseline_toks_s[ci];
 
-            // Verify 100% bit-exact lossless SPEC parity!
             assert_eq!(
                 emitted, baseline_seqs[ci],
                 "{} {:?} case {} SPEC ON != SPEC OFF!",
@@ -988,8 +953,6 @@ fn run_real_pair(pair: &RealPair) {
                 rounds,
             );
 
-            // Collect 5 profiled drafts (after 1st case, at current P ~ 200) for phase split,
-            // re-deferring a real 4-row device aux slice each iteration so `ctx` reflects steady-state.
             if ci == 0 {
                 let _ = drafter.flush_pending_aux();
                 let saved_len = drafter.ctx_len();
@@ -1031,8 +994,6 @@ fn run_real_pair(pair: &RealPair) {
             prof_accum.total_ms / pc,
         );
 
-        // Teacher-forced on the reference text, full-block drafts: tokens/round is directly
-        // comparable with the reference (the rollouts above follow the quantized target's own text).
         for c in &cases {
             sess_spec.reset();
             drafter.reset();
@@ -1053,9 +1014,7 @@ fn run_real_pair(pair: &RealPair) {
             eprintln!("  [FORCE] {:7} tpr={:.2} (ref={:.2})  rounds={}", c.name, tpr, c.ref_tok_per_round, rounds);
         }
 
-        // 2c. Long-context (P >= 1152), rollback, reset, and Turn-2 follow-up on Q4G32
         if quant == DSparkGpuQuant::Q4G32 {
-            // Build 1152-token prompt by repeating math sequence
             let mut long_prompt = Vec::with_capacity(1152);
             while long_prompt.len() < 1152 {
                 let take = (1152 - long_prompt.len()).min(cases[0].seq.len());
@@ -1063,7 +1022,6 @@ fn run_real_pair(pair: &RealPair) {
             }
             let followup = &cases[1].seq[..cases[1].prompt_len];
 
-            // Plain reference: long_prompt (32 gen) + followup (32 gen)
             sess_plain.reset();
             sess_plain.prefill_tokens(&long_prompt).unwrap();
             let mut p_tok = argmax_slice(&sess_plain.logits);
@@ -1082,13 +1040,11 @@ fn run_real_pair(pair: &RealPair) {
                 plain_t2.push(p_tok2);
             }
 
-            // Spec run: long_prompt (32 gen) + rollback check + flush + followup (32 gen)
             sess_spec.reset();
             drafter.reset();
             sess_spec.prefill_tokens_with_aux(&long_prompt, Some(&mut drafter)).unwrap();
             assert_eq!(drafter.ctx_len(), 1152);
 
-            // Warm up 1 draft and average 5 profiled drafts at P=1152 for steady-state long-ctx GPU timing
             let anchor_1152 = argmax_slice(&sess_spec.logits);
             let _ = drafter.draft_profiled(anchor_1152, max_k, &mut draft_toks, &mut draft_conf).unwrap();
             let mut t_long = DSparkGpuTiming::default();
@@ -1136,7 +1092,6 @@ fn run_real_pair(pair: &RealPair) {
             assert_eq!(spec_t1, plain_t1, "{} long_1152 Turn 1 SPEC mismatch!", pair.name);
             assert_eq!(sess_spec.pos, 1152 + plain_t1.len() - 1);
 
-            // Follow-up Turn 2: flush deferred aux before prefill!
             drafter.flush_pending_aux().unwrap();
             assert_eq!(drafter.ctx_len(), sess_spec.pos);
             sess_spec.prefill_tokens_with_aux(followup, Some(&mut drafter)).unwrap();
@@ -1173,7 +1128,6 @@ fn run_real_pair(pair: &RealPair) {
             }
             assert_eq!(spec_t2, plain_t2, "{} long_1152 Turn 2 follow-up SPEC mismatch!", pair.name);
 
-            // Rollback + reset check
             let before_rb = drafter.ctx_len();
             drafter.rollback(before_rb.saturating_sub(10));
             assert_eq!(drafter.ctx_len(), before_rb.saturating_sub(10));
@@ -1213,7 +1167,6 @@ fn real_dspark_gpu_minicpm5_2b() {
 #[test]
 #[ignore]
 fn real_dspark_gpu_minicpm5_15b() {
-    // The references come from the original model, trained with 16 experts per token.
     aegon_core::config::with_moe_top_k(Some(16), || run_real_pair(&REAL_PAIRS[1]));
 }
 

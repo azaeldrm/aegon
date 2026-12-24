@@ -1,7 +1,3 @@
-//! `aegon-cli`: Command-line runner & benchmark for `.aegon` / `.gguf` models
-//! (CPU, Hexagon v75, Vulkan Compute, and Hybrid Vulkan-prefill + Hexagon-decode).
-//! Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...
-
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::Write;
 use std::path::Path;
@@ -296,7 +292,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Generation error: {}", last_err());
         gen_err = true;
     }
-    // Multi-turn: each --followup continues the same session with a new user turn.
     if !gen_err {
         for (ti, f) in followups.iter().enumerate() {
             let turn = match chat_tmpl {

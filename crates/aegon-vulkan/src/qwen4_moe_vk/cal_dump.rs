@@ -1,10 +1,3 @@
-//! Debug-only binary calibration dump writer for Qwen4 MoE (`AEGON_CAL_DUMP=<dir>`).
-//!
-//! Writes per-layer binary streams matching `calib-format.md`:
-//! - `layer{L:02}.x.f16`: `N × hidden` little-endian IEEE f16 (pre-Hadamard `mixed_in`).
-//! - `layer{L:02}.eid.u8`: `N × topk` u8 expert ids in runtime top-k order.
-//! - `layer{L:02}.w.f16`: `N × topk` little-endian IEEE f16 normalized routing weights.
-
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -191,7 +184,6 @@ mod tests {
                         ((l + tok + 19) % 256, 0.2),
                         ((l + tok + 200) % 256, 0.1),
                     ];
-                    // Test weight_scale != 1.0 (matches run_batch_chunk path)
                     w.record_token(l, &x, &sel, 0.5).expect("record_token");
                 }
             }
@@ -199,7 +191,6 @@ mod tests {
             assert_eq!(w.tokens_per_layer(), &vec![3u64; num_layers]);
         }
 
-        // Verify layer 00 and layer 39 files, sizes, and exact contents
         for &l in &[0usize, 20, 39] {
             let x_bytes = fs::read(dir.join(format!("layer{l:02}.x.f16"))).unwrap();
             let eid_bytes = fs::read(dir.join(format!("layer{l:02}.eid.u8"))).unwrap();

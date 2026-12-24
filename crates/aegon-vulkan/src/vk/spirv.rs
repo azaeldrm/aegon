@@ -1,6 +1,3 @@
-//! Compiled shaders from `shaders/`, embedded by `build.rs`.
-
-// Embedded SPIR-V shaders validated by spirv-val at compile time
 pub(super) const SPV_Q4_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv.spv"));
 pub(super) const SPV_Q4_GEMV_FLAT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv_flat.spv"));
 pub(super) const SPV_Q4_GEMV_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv_f16.spv"));

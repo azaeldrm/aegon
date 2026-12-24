@@ -1,15 +1,3 @@
-//! Standalone Android / Linux storage & direct-I/O capability probe.
-//!
-//! Checks in a few seconds:
-//! 1. Legacy Linux AIO (`io_setup` / `io_destroy`, raw syscalls — tests seccomp allowlist on Android)
-//! 2. `/sys/block/sda/queue/nr_hw_queues` (plus other `sd*`/`nvme*`/`mmcblk*`/`dm-*` and the block
-//!    device backing the target file)
-//! 3. `statx(STATX_DIOALIGN)` (raw syscall — prints `dio_mem_align` / `dio_offset_align`)
-//! 4. `O_DIRECT` `pread` of an aligned file range into:
-//!    (a) a 4 KiB-aligned heap buffer
-//!    (b) an `rpcmem` buffer via `libcdsprpc.so` (reusing `crate::fastrpc::RpcmemBuf`)
-//!    (c) a mapped Vulkan `HOST_VISIBLE` buffer (reusing `crate::vulkan_probe::VkMappedHostBuf`)
-
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::{CString, c_int, c_long, c_void};
 use std::fmt::Write as _;
@@ -104,18 +92,12 @@ const _: () = {
     assert!(std::mem::offset_of!(Statx, stx_dio_read_offset_align) == 180, "struct statx.stx_dio_read_offset_align offset must be 180");
 };
 
-/// Configuration for [`run_io_probe`].
 #[derive(Debug, Clone)]
 pub struct IoProbeConfig {
-    /// Target file to probe. When `None`, a temporary 4 MiB file is created and removed automatically.
     pub file: Option<PathBuf>,
-    /// Byte offset to read (must be 4 KiB-aligned for `O_DIRECT`).
     pub offset: u64,
-    /// Byte length to read per iteration (must be a 4 KiB multiple for `O_DIRECT`).
     pub len: usize,
-    /// Number of timed `O_DIRECT` `pread` iterations per buffer type.
     pub iters: usize,
-    /// Skip the Vulkan `HOST_VISIBLE` buffer test if true.
     pub skip_vulkan: bool,
 }
 
@@ -124,7 +106,7 @@ impl Default for IoProbeConfig {
         Self {
             file: None,
             offset: 0,
-            len: 1024 * 1024, // 1 MiB (close to one MoE expert)
+            len: 1024 * 1024,
             iters: 16,
             skip_vulkan: false,
         }
@@ -226,7 +208,6 @@ fn print_block_queue_info(out: &mut String, label: &str, queue_dir: &Path) {
 fn probe_block_queues(out: &mut String, target_path: &Path, stx: Option<&Statx>) {
     let _ = writeln!(out, "\n[2] Block device hardware queues (/sys/block/*/queue/nr_hw_queues)");
 
-    // Always report /sys/block/sda explicitly (the primary UFS LUN on Snapdragon/S24 Ultra)
     let sda_q = Path::new("/sys/block/sda/queue");
     if sda_q.exists() {
         print_block_queue_info(out, "/sys/block/sda", sda_q);
@@ -234,7 +215,6 @@ fn probe_block_queues(out: &mut String, target_path: &Path, stx: Option<&Statx>)
         let _ = writeln!(out, "  /sys/block/sda: not present");
     }
 
-    // Scan /sys/block for sd*, nvme*, mmcblk*, dm-*, ufs*
     match std::fs::read_dir("/sys/block") {
         Ok(rd) => {
             let mut names: Vec<String> = rd
@@ -263,7 +243,6 @@ fn probe_block_queues(out: &mut String, target_path: &Path, stx: Option<&Statx>)
         }
     }
 
-    // Trace the block device backing `target_path`
     if let Some(s) = stx {
         let dev_id = format!("{}:{}", s.stx_dev_major, s.stx_dev_minor);
         let _ = writeln!(out, "  target_file: {} (dev={dev_id})", target_path.display());
@@ -302,7 +281,6 @@ fn probe_block_queues(out: &mut String, target_path: &Path, stx: Option<&Statx>)
         match std::fs::canonicalize(&dev_link) {
             Ok(sys_dev) => {
                 let _ = writeln!(out, "  sysfs_dev: {}", sys_dev.display());
-                // Direct queue (whole disk / dm-*) or parent queue (partition)
                 let direct_q = sys_dev.join("queue");
                 if direct_q.exists() {
                     print_block_queue_info(out, "  target_dev", &direct_q);
@@ -316,7 +294,6 @@ fn probe_block_queues(out: &mut String, target_path: &Path, stx: Option<&Statx>)
                         print_block_queue_info(out, &format!("  target_parent({pname})"), &pq);
                     }
                 }
-                // If backed by dm-*, also inspect slaves (e.g. dm-default-key -> sda38 -> sda)
                 let slaves_dir = sys_dev.join("slaves");
                 if let Ok(slaves) = std::fs::read_dir(&slaves_dir) {
                     for sl in slaves.flatten() {
@@ -500,12 +477,10 @@ impl Drop for TempProbeFile {
     }
 }
 
-/// Run the full storage / `O_DIRECT` / AIO / `statx` capability probe and return a formatted report.
 pub fn run_io_probe(cfg: &IoProbeConfig) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "=== AEGON STORAGE & O_DIRECT PROBE ===");
 
-    // Prepare target file (existing or auto-generated temp file)
     let temp_guard: Option<TempProbeFile>;
     let target_path: PathBuf = match &cfg.file {
         Some(p) => {
@@ -530,16 +505,12 @@ pub fn run_io_probe(cfg: &IoProbeConfig) -> String {
     };
     let _keep_alive = &temp_guard;
 
-    // 1. Legacy AIO syscalls
     probe_aio_syscalls(&mut out);
 
-    // 3 (query statx early so we can also use stx_dev_major:minor in section 2)
     let stx_res = call_statx(&target_path);
 
-    // 2. Block device hardware queues
     probe_block_queues(&mut out, &target_path, stx_res.as_ref().ok());
 
-    // 3. statx(STATX_DIOALIGN)
     let _ = writeln!(out, "\n[3] statx(STATX_DIOALIGN) for {}", target_path.display());
     let file_size = match &stx_res {
         Ok(stx) => {
@@ -565,7 +536,6 @@ pub fn run_io_probe(cfg: &IoProbeConfig) -> String {
         }
     };
 
-    // 4. O_DIRECT pread into (a) heap, (b) rpcmem, (c) Vulkan HOST_VISIBLE
     let _ = writeln!(out, "\n[4] O_DIRECT pread tests");
     let offset = cfg.offset & !4095;
     let avail = file_size.saturating_sub(offset) as usize;
@@ -622,7 +592,6 @@ pub fn run_io_probe(cfg: &IoProbeConfig) -> String {
         ref_bytes: &ref_bytes,
     };
 
-    // (a) Page-aligned heap buffer
     match AlignedHeapBuf::new(len) {
         Ok(mut heap_buf) => bench_odirect_into(&mut out, "(a) heap_aligned_4k", &spec, heap_buf.as_mut_slice()),
         Err(e) => {
@@ -630,7 +599,6 @@ pub fn run_io_probe(cfg: &IoProbeConfig) -> String {
         }
     }
 
-    // (b) rpcmem buffer (via existing crate::fastrpc::RpcmemBuf)
     match crate::fastrpc::RpcmemBuf::alloc(len) {
         Ok(mut rpc_buf) => {
             let from = rpc_buf.loaded_from();
@@ -642,7 +610,6 @@ pub fn run_io_probe(cfg: &IoProbeConfig) -> String {
         }
     }
 
-    // (c) Mapped Vulkan HOST_VISIBLE buffer (via existing crate::vulkan_probe::VkMappedHostBuf)
     if cfg.skip_vulkan {
         let _ = writeln!(out, "  (c) vulkan_host_visible: skipped (--no-vulkan)");
     } else {
@@ -676,7 +643,7 @@ mod tests {
             offset: 0,
             len: 256 * 1024,
             iters: 4,
-            skip_vulkan: true, // keep unit test headless/GPU-free
+            skip_vulkan: true,
         };
         let report = run_io_probe(&cfg);
         assert!(report.contains("Legacy Linux AIO"));

@@ -1,5 +1,3 @@
-//! `run_batch_chunk`: one batch of tokens through every layer.
-
 use super::*;
 
 impl Qwen4MoeVulkanSession {
@@ -29,7 +27,6 @@ impl Qwen4MoeVulkanSession {
         let b_u = b as u32;
         let n_assigns = b * top_k;
 
-        // 1. Embeddings for all b tokens -> ws.io_buf[io_h_streams_f32 ..]
         for (t, &tok) in tokens.iter().enumerate() {
             model
                 .weights
@@ -126,7 +123,6 @@ impl Qwen4MoeVulkanSession {
                 }
             }
 
-            // Read back router logits [B, num_experts] + shared expert gate scalars [B]
             for bk in &mut buckets {
                 bk.clear();
             }
@@ -215,7 +211,6 @@ impl Qwen4MoeVulkanSession {
             self.total_routed_assignments += n_assigns as u64;
             self.total_unique_expert_reads += unique_eids.len() as u64;
 
-            // Start-of-layer LES prefetch hygiene before grouped waves for layer `l`.
             {
                 let picked_u32: Vec<u32> = unique_eids.iter().map(|&e| e as u32).collect();
                 self.expert_cache.prepare_layer_prefetches(l, &picked_u32);
@@ -259,15 +254,12 @@ impl Qwen4MoeVulkanSession {
                         }
                     }
 
-                    // Resolve this wave via aegon_core::moe_cache::ExpertCache::plan_grouped
                     self.expert_cache.plan_grouped_wave(
                         l,
                         &wave_assignments,
                         &mut grouped_plan,
                     )?;
 
-                    // Partition groups into: hits (including instant-ready UMA prefetches),
-                    // pending (still in-flight or needing dGPU staging copy), and misses.
                     let is_uma = vk.is_uma;
                     let mut hit_groups: Vec<VkExpertGroup> =
                         Vec::with_capacity(grouped_plan.hit_groups.len() + grouped_plan.pending_groups.len());
@@ -302,8 +294,6 @@ impl Qwen4MoeVulkanSession {
                         });
                     }
 
-                    // Pending prefetches: promote already-ready UMA prefetches straight to hits;
-                    // others wait in parallel with Submit A and run right after!
                     let mut remaining_pending_gis: Vec<usize> =
                         Vec::with_capacity(grouped_plan.pending_groups.len());
                     for &gi in &grouped_plan.pending_groups {
@@ -412,7 +402,6 @@ impl Qwen4MoeVulkanSession {
                         });
                     }
 
-                    // Upload metadata (sh_scales, assign_tok, tok_assign_idx, tok_assign_w) to ws.io_buf
                     unsafe {
                         let base = (ws.io_buf.mapped as *mut u32).add(ws.io_meta_u32 as usize);
                         for t in 0..b {
@@ -442,7 +431,6 @@ impl Qwen4MoeVulkanSession {
                     }
 
                     if miss_ranges.is_empty() && n_pending == 0 {
-                        // 100% cache hit wave: ONE GPU submission!
                         let t_gpu = std::time::Instant::now();
                         let do_vk_prof = vk.is_profiling();
                         vk.begin_batch()?;
@@ -502,9 +490,6 @@ impl Qwen4MoeVulkanSession {
                             self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64;
                         }
                     } else if overlap_enabled {
-                        // Double-buffered GPU + UFS pipeline!
-                        // Submit A (async): copy meta + quant/gather + Shared Expert (if wave 0) + ALL HIT experts
-                        // WHILE CPU completes any PrefetchPending slots AND reads miss_chunk[0] into bank 0!
                         let t_gpu = std::time::Instant::now();
                         let do_vk_prof = vk.is_profiling();
                         miss_jobs_cur.clear();
@@ -700,7 +685,6 @@ impl Qwen4MoeVulkanSession {
                             self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64;
                         }
                     } else {
-                        // Overlap disabled: synchronous chunk-by-chunk execution
                         let t_gpu = std::time::Instant::now();
                         vk.begin_batch()?;
                         vk.cmd_copy(

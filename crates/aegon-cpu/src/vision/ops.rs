@@ -1,13 +1,9 @@
-//! Shared CPU primitives for vision encoders: F16/F32 weight storage, blocked GEMM,
-//! norms, GELU variants, 2D RoPE helpers, and multi-threaded bidirectional attention.
-
 use aegon_core::quant::f16_to_f32;
 use aegon_core::vision_model::VisionWeights;
 
 use crate::kernels::{apply_rope_head, gelu_pytorch_tanh};
 use crate::pool::CpuPool;
 
-/// Dense weight matrix stored in row-major `[rows, cols]` (`[out_features, in_features]`) order.
 pub enum WeightData {
     F16(Vec<u16>),
     F32(Vec<f32>),
@@ -20,7 +16,6 @@ pub struct WeightMatrix {
 }
 
 impl WeightMatrix {
-    /// Load a 2D weight tensor from `VisionWeights`, verifying `[cols, rows]` GGUF dimensions.
     pub fn load(
         weights: &VisionWeights,
         name: &str,
@@ -36,7 +31,6 @@ impl WeightMatrix {
         Self::load_raw(weights, name, expected_rows, expected_cols)
     }
 
-    /// Load a 4D Conv2D weight `[kw, kh, in_ch, out_ch]` (GGUF order) as `[out_ch, in_ch * kh * kw]`.
     pub fn load_conv2d(
         weights: &VisionWeights,
         name: &str,
@@ -98,8 +92,6 @@ impl WeightMatrix {
     }
 }
 
-/// High-accuracy `erf(x)` for exact GELU (`nn.GELU()` with `approximate='none'`).
-/// Uses Abramowitz & Stegun 7.1.26 (max error < 1.5e-7, accurate to ~1 ULP in f32).
 #[inline]
 pub fn erf_approx(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
@@ -112,28 +104,24 @@ pub fn erf_approx(x: f64) -> f64 {
     sign * (1.0 - poly * (-ax * ax).exp())
 }
 
-/// Exact erf-based GELU (`0.5 * x * (1 + erf(x / sqrt(2)))`).
 #[inline]
 pub fn gelu_erf(x: f32) -> f32 {
     let e = erf_approx((x as f64) * std::f64::consts::FRAC_1_SQRT_2);
     (0.5 * (x as f64) * (1.0 + e)) as f32
 }
 
-/// Apply `gelu_pytorch_tanh` in place.
 pub fn gelu_tanh_inplace(xs: &mut [f32]) {
     for v in xs.iter_mut() {
         *v = gelu_pytorch_tanh(*v);
     }
 }
 
-/// Apply exact `gelu_erf` in place.
 pub fn gelu_erf_inplace(xs: &mut [f32]) {
     for v in xs.iter_mut() {
         *v = gelu_erf(*v);
     }
 }
 
-/// RMSNorm across each row of `[n_rows, dim]`. If `weight` is `None`, applies unscaled RMSNorm.
 pub fn rmsnorm_rows(
     x: &[f32],
     weight: Option<&[f32]>,
@@ -166,7 +154,6 @@ pub fn rmsnorm_rows(
     }
 }
 
-/// Standard LayerNorm with weight and bias across each row of `[n_rows, dim]`.
 pub fn layernorm_rows(
     x: &[f32],
     weight: &[f32],
@@ -200,7 +187,6 @@ pub fn layernorm_rows(
     }
 }
 
-/// Elementwise `dst[i] += src[i]`.
 pub fn add_inplace(dst: &mut [f32], src: &[f32]) {
     debug_assert_eq!(dst.len(), src.len());
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
@@ -208,8 +194,6 @@ pub fn add_inplace(dst: &mut [f32], src: &[f32]) {
     }
 }
 
-/// Clamp `src` into `dst` when `[lo, hi]` restricts finite f32 values.
-/// Returns a slice to use as input (either `src` directly if unbounded, or `dst`).
 pub fn clamp_input<'a>(src: &'a [f32], lo: f32, hi: f32, dst: &'a mut [f32]) -> &'a [f32] {
     if lo == f32::MIN && hi == f32::MAX {
         return src;
@@ -221,8 +205,6 @@ pub fn clamp_input<'a>(src: &'a [f32], lo: f32, hi: f32, dst: &'a mut [f32]) -> 
     dst
 }
 
-/// Gemma 4 2D axial RoPE: first half of head_dim rotates by x, second half by y,
-/// using half-split pairs inside each half.
 pub fn apply_gemma4_rope_2d(
     x: &mut [f32],
     seq_len: usize,
@@ -254,8 +236,6 @@ pub fn apply_gemma4_rope_2d(
     }
 }
 
-/// Qwen 3.5 vision RoPE: full half-split `(i, i + head_dim/2)` across `head_dim`,
-/// where `cos`/`sin` pack `[y_freqs (head_dim/4), x_freqs (head_dim/4)]` per token.
 pub fn apply_qwen_rope_2d(
     x: &mut [f32],
     seq_len: usize,
@@ -280,12 +260,9 @@ pub fn apply_qwen_rope_2d(
     }
 }
 
-// --- Blocked multi-threaded GEMM: C[M, N] = A[M, K] * B[N, K]^T (+ bias, + out_clamp) ---
-
 const KC: usize = 256;
 const NR: usize = 16;
 
-/// Unpack a `[nr_valid, kc]` tile from row-major `B[N, K]` into `bp[kc, NR]` (zero-padded columns).
 #[inline]
 fn pack_b_panel(b: &WeightMatrix, n0: usize, nr_valid: usize, k0: usize, kc: usize, bp: &mut [f32]) {
     let k_total = b.cols;
@@ -458,14 +435,11 @@ unsafe fn gemm_strip_avx2(
     }
 }
 
-/// `acc + a * b`, fused where the target always has it (aarch64), so the loops below vectorize well.
 #[inline(always)]
 fn fmadd(a: f32, b: f32, acc: f32) -> f32 {
     if cfg!(target_arch = "aarch64") { a.mul_add(b, acc) } else { acc + a * b }
 }
 
-/// Portable tile kernel: `R` rows by `NR` columns in fixed-size arrays, which the compiler turns
-/// into SIMD code (NEON on phones).
 #[inline(always)]
 fn gemm_tile_portable<const R: usize>(a_rows: [&[f32]; R], bp: &[f32], acc: &mut [[f32; NR]; R]) {
     for (k, b_row) in bp.chunks_exact(NR).enumerate().take(a_rows[0].len()) {
@@ -505,7 +479,6 @@ fn gemm_strip_portable(
             &a[s..s + kc]
         });
         let mut acc = [[0.0f32; NR]; R];
-        // Threads own disjoint column strips, so only this strip's columns may be touched.
         let c_row = |r: usize| unsafe {
             std::slice::from_raw_parts_mut(c_ptr.add((row0 + r) * n_total + n0), nr_valid)
         };
@@ -597,7 +570,6 @@ fn gemm_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
             k0 += kc;
         }
 
-        // Apply optional bias and output clamp on this thread's column strip.
         if let Some(bias) = ctx.bias {
             let b_slice = &bias[n0..n0 + nr_valid];
             for row in 0..ctx.m {
@@ -620,7 +592,6 @@ fn gemm_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Computes `out[M, N] = a[M, K] * b[N, K]^T` (+ optional `bias` + optional `out_clamp`).
 pub fn linear_nt(
     pool: &CpuPool,
     a: &[f32],
@@ -665,8 +636,6 @@ pub fn linear_nt(
         pool.dispatch(&ctx, gemm_worker);
     }
 }
-
-// --- Multi-threaded bidirectional attention (split over threads by query rows) ---
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -758,8 +727,8 @@ fn axpy_f32(dst: &mut [f32], src: &[f32], w: f32, use_avx2: bool) {
 
 struct AttnCtx<'a> {
     q: &'a [f32],
-    kh: &'a [f32], // [num_heads, seq_len, head_dim]
-    vh: &'a [f32], // [num_heads, seq_len, head_dim]
+    kh: &'a [f32],
+    vh: &'a [f32],
     out_ptr: *mut f32,
     seq_len: usize,
     num_heads: usize,
@@ -820,8 +789,6 @@ fn attn_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Full bidirectional multi-head self-attention, split over `CpuPool` threads by query rows.
-/// Inputs and output are `[seq_len, num_heads * head_dim]`.
 pub fn bidirectional_attention(
     pool: &CpuPool,
     q: &[f32],
@@ -839,7 +806,6 @@ pub fn bidirectional_attention(
     debug_assert_eq!(v.len(), seq_len * hidden);
     debug_assert_eq!(out.len(), seq_len * hidden);
 
-    // Pack K and V into head-major `[num_heads, seq_len, head_dim]` for contiguous per-head access.
     let mut kh = vec![0.0f32; seq_len * hidden];
     let mut vh = vec![0.0f32; seq_len * hidden];
     let head_stride = seq_len * head_dim;
@@ -901,7 +867,6 @@ mod tests {
             let got = erf_approx(x);
             assert!((got - expected).abs() < 2e-7, "erf({x}): got {got} expected {expected}");
         }
-        // gelu_erf(0) = 0, gelu_erf(1) = 0.5 * (1 + erf(1/sqrt(2))) = 0.84134475
         assert!((gelu_erf(0.0)).abs() < 1e-7);
         assert!((gelu_erf(1.0) - 0.84134475).abs() < 1e-6);
         assert!((gelu_erf(-1.0) - (-0.15865525)).abs() < 1e-6);
@@ -909,7 +874,6 @@ mod tests {
 
     #[test]
     fn rmsnorm_and_layernorm_hand_checked() {
-        // x = [3, 4], mean_sq = 12.5, rms = sqrt(12.5) = 3.5355339
         let x = [3.0f32, 4.0];
         let w = [2.0f32, 0.5];
         let mut out = [0.0f32; 2];
@@ -922,7 +886,6 @@ mod tests {
         assert!((out[0] - 3.0 * inv).abs() < 1e-6);
         assert!((out[1] - 4.0 * inv).abs() < 1e-6);
 
-        // LayerNorm on [1, 3]: mean = 2, var = 1, normalized = [-1, 1]
         let lx = [1.0f32, 3.0];
         let lw = [2.0f32, 3.0];
         let lb = [0.5f32, -0.5];
@@ -934,7 +897,7 @@ mod tests {
     #[test]
     fn linear_nt_matches_naive_with_bias_and_clamp() {
         let pool = CpuPool::new(4);
-        let (m, k, n) = (9, 270, 37); // non-multiples of 4, KC, NR
+        let (m, k, n) = (9, 270, 37);
         let a: Vec<f32> = (0..m * k).map(|i| ((i as f32 * 0.13).sin()) * 0.7).collect();
         let b_vals: Vec<f32> = (0..n * k).map(|i| ((i as f32 * 0.29).cos()) * 0.5).collect();
         let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 10.0) * 0.1).collect();
@@ -959,7 +922,6 @@ mod tests {
         }
     }
 
-    /// Phones use the portable kernels; check them here even when this machine has AVX2.
     #[test]
     fn portable_kernels_match_naive() {
         let (m, k, n) = (9, 270, 37);
@@ -986,17 +948,13 @@ mod tests {
 
     #[test]
     fn gemma4_and_qwen_rope_2d_hand_checked() {
-        // head_dim = 8 => half = 4, quarter = 2
-        // Rotate by pi/2 on x (cos=0, sin=1) and 0 on y (cos=1, sin=0)
         let mut xg = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         apply_gemma4_rope_2d(&mut xg, 1, 1, 8, &[0.0, 0.0], &[1.0, 1.0], &[1.0, 1.0], &[0.0, 0.0]);
-        // First half [1,2,3,4]: pairs (0,2)->(-3,1), (1,3)->(-4,2). Second half unchanged.
         let exp_g = [-3.0, -4.0, 1.0, 2.0, 5.0, 6.0, 7.0, 8.0];
         for (a, b) in xg.iter().zip(exp_g.iter()) {
             assert!((a - b).abs() < 1e-6, "gemma4 rope: {xg:?} vs {exp_g:?}");
         }
 
-        // Qwen: pairs (0,4),(1,5) use y (0 deg -> identity), pairs (2,6),(3,7) use x (90 deg -> (-v2, v1))
         let mut xq = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         apply_qwen_rope_2d(&mut xq, 1, 1, 8, &[1.0, 1.0, 0.0, 0.0], &[0.0, 0.0, 1.0, 1.0]);
         let exp_q = [1.0, 2.0, -7.0, -8.0, 5.0, 6.0, 3.0, 4.0];
@@ -1008,9 +966,6 @@ mod tests {
     #[test]
     fn bidirectional_attention_hand_checked() {
         let pool = CpuPool::new(2);
-        // 2 tokens, 1 head, head_dim = 2, scale = 1.0
-        // Q = [[1, 0], [0, 1]], K = [[1, 0], [0, 1]], V = [[2, 4], [6, 8]]
-        // Scores for q0: [1, 0] -> softmax: [e/(e+1), 1/(e+1)]
         let q = [1.0, 0.0, 0.0, 1.0];
         let k = [1.0, 0.0, 0.0, 1.0];
         let v = [2.0, 4.0, 6.0, 8.0];

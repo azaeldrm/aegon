@@ -1,10 +1,3 @@
-//! DSpark parallel block speculative drafter CPU runner (F32 reference + fast Q8/Q4 quantized).
-//!
-//! Runs the 5-layer bidirectional Qwen3-style DSpark draft model conditioned on target
-//! intermediate-layer aux-hidden states (`AuxHiddenSink`), sharing the target's token embedding
-//! and LM head. Supports `MiniCPM5-2B-DSpark`, `MiniCPM5-15B-A2.5B-DSpark`, and
-//! `LFM2.5-8B-A1B-DSpark` (including non-neox RoPE head reordering handled by [`DSparkLoader`]).
-
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,21 +13,15 @@ use crate::kernels::{dot_q4_g32_row, gemm_view_pool, rmsnorm};
 use crate::mtp_gemma4::{axpy_f32_f16_u16, dot_f32_f16_u16, dot_q8_g32_row};
 use crate::pool::CpuPool;
 
-/// Weight quantization format for [`DSparkCpuDrafter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DSparkQuantFormat {
-    /// Full F32 reference weights and F32 context KV cache.
     F32,
-    /// Symmetric 8-bit group-32 weights and F16 context KV cache.
     Q8G32,
-    /// Symmetric 4-bit group-32 weights (fast max-abs) and F16 context KV cache.
     Q4G32,
-    /// Symmetric 4-bit group-32 weights (MSE-optimal scale) and F16 context KV cache.
     Q4G32Mse,
 }
 
 impl DSparkQuantFormat {
-    /// Default runtime quantization format (`Q4G32Mse` / `Q4G32` or overridden via `AEGON_DSPARK_QUANT`).
     pub fn from_env_or(default: Self) -> Self {
         match std::env::var("AEGON_DSPARK_QUANT")
             .ok()
@@ -415,7 +402,7 @@ fn mat_gemm_pool(
 }
 
 struct MarkovArgmaxCtx {
-    kind: u8, // 0=F32, 1=Q8, 2=Q4
+    kind: u8,
     p0: *const u8,
     p1: *const u8,
     base_ptr: *const f32,
@@ -567,14 +554,11 @@ fn markov_w2_argmax_pool(
     best_i
 }
 
-/// Target model embedding and LM-head provider shared with [`DSparkCpuDrafter`].
 pub enum DSparkTargetHead {
-    /// Packed `.aegon` or `.gguf` target archive.
     WeightSource {
         ws: WeightSource,
         lm_head_name: String,
     },
-    /// Official HuggingFace safetensors directory (for BF16 reference verification against `gen_dspark.py`).
     HfSafetensors {
         embed_file: SafetensorsFile,
         embed_name: String,
@@ -583,7 +567,6 @@ pub enum DSparkTargetHead {
         vocab_size: usize,
         hidden_size: usize,
     },
-    /// Synthetic in-memory F32 tables for unit tests.
     InMemoryF32 {
         vocab_size: usize,
         hidden_size: usize,
@@ -602,8 +585,6 @@ impl DSparkTargetHead {
         Self::WeightSource { ws, lm_head_name }
     }
 
-    /// Open a HuggingFace target directory (single `model.safetensors` or sharded
-    /// `model.safetensors.index.json`) for exact BF16 embedding and LM-head evaluation.
     pub fn from_hf_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
         let cfg_bytes = std::fs::read(dir.join("config.json"))
@@ -963,16 +944,13 @@ enum CtxKvStorage {
     F16 { k: Vec<Vec<u16>>, v: Vec<Vec<u16>> },
 }
 
-/// Detailed output from [`DSparkCpuDrafter::draft_detailed`] (for reference verification).
 pub struct DSparkDraftDetailed {
     pub tokens: Vec<u32>,
     pub conf_logits: Vec<f32>,
     pub conf_probs: Vec<f32>,
-    /// Flat `[k_keep * vocab_size]` base logits (before Markov residual).
     pub base_logits: Vec<f32>,
 }
 
-/// Fast CPU runner for DSpark parallel block speculative draft models.
 pub struct DSparkCpuDrafter {
     pub cfg: DSparkConfig,
     pub fmt: DSparkQuantFormat,
@@ -983,22 +961,19 @@ pub struct DSparkCpuDrafter {
     pool: CpuPool,
     target_head: DSparkTargetHead,
 
-    // Weights
     fc: DSparkMatrix,
     hidden_norm: Vec<f32>,
     norm: Vec<f32>,
     layers: Vec<DSparkLayerWeights>,
     markov_w1: DSparkMatrix,
     markov_w2: DSparkMatrix,
-    conf_w: Vec<f32>, // [hidden_size + markov_rank]
+    conf_w: Vec<f32>,
     conf_bias: f32,
-    inv_freq: Vec<f32>,   // [head_dim / 2]
-    mask_embed: Vec<f32>, // [hidden_size] cached target embed for mask_token_id
+    inv_freq: Vec<f32>,
+    mask_embed: Vec<f32>,
 
-    // Context KV cache (populated from target aux hidden states)
     ctx_kv: CtxKvStorage,
 
-    // Reusable scratch buffers
     h_buf: Vec<f32>,
     n_buf: Vec<f32>,
     q_buf: Vec<f32>,
@@ -1014,13 +989,11 @@ pub struct DSparkCpuDrafter {
     scores_buf: Vec<f32>,
     cos_buf: Vec<f32>,
     sin_buf: Vec<f32>,
-    // Context ingest scratch (up to INGEST_CHUNK tokens)
     ingest_ctx: Vec<f32>,
     ingest_k: Vec<f32>,
     ingest_v: Vec<f32>,
     ingest_cos: Vec<f32>,
     ingest_sin: Vec<f32>,
-    // Quantized activation scratch
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
     act_sum: Vec<i32>,
@@ -1029,10 +1002,8 @@ pub struct DSparkCpuDrafter {
 const DSPARK_INGEST_CHUNK: usize = 64;
 
 impl DSparkCpuDrafter {
-    /// Recommended runtime quantization format (validated in `w3-core-report.md`).
     pub const RECOMMENDED_QUANT: DSparkQuantFormat = DSparkQuantFormat::Q4G32;
 
-    /// Load a DSpark drafter from an HF folder (`config.json` + `model.safetensors`).
     pub fn load(
         draft_dir: impl AsRef<Path>,
         target_head: DSparkTargetHead,
@@ -1044,7 +1015,6 @@ impl DSparkCpuDrafter {
         Self::from_loader(&loader, target_head, fmt, max_ctx, num_threads)
     }
 
-    /// Construct from an already-opened [`DSparkLoader`] (supports both disk and synthetic tests).
     pub fn from_loader(
         loader: &DSparkLoader,
         target_head: DSparkTargetHead,
@@ -1165,7 +1135,6 @@ impl DSparkCpuDrafter {
         })
     }
 
-    /// Total in-memory weight bytes (excluding target embedding/LM-head and KV cache).
     pub fn weight_bytes(&self) -> usize {
         let mut total = self.fc.byte_len()
             + self.markov_w1.byte_len()
@@ -1188,14 +1157,11 @@ impl DSparkCpuDrafter {
         total
     }
 
-    /// Number of target context positions currently stored in this drafter's KV cache.
     #[inline]
     pub fn ctx_len(&self) -> usize {
         self.ctx_len
     }
 
-    /// Optionally restrict attention during drafting to only the last `window` context positions
-    /// (`None` = attend over all `0..ctx_len`). Absolute RoPE positions are preserved.
     pub fn set_context_window(&mut self, window: Option<usize>) {
         self.context_window = window;
     }
@@ -1223,9 +1189,6 @@ impl DSparkCpuDrafter {
         }
     }
 
-    /// Ingest `count` committed target aux-hidden rows (`[count, aux_dim]`) starting at `start_pos`
-    /// into every draft layer's context KV cache (`ctx = RMSNorm(fc * aux)` -> `k_proj/k_norm/rope`,
-    /// `v_proj`). Never passes context through the 5 draft transformer layers.
     pub fn ingest_aux_context(
         &mut self,
         start_pos: usize,
@@ -1270,7 +1233,6 @@ impl DSparkCpuDrafter {
             let pos0 = start_pos + offset;
             let aux_sl = &aux_f32[offset * aux_dim..(offset + chunk) * aux_dim];
 
-            // 1. proj = aux @ fc.T, then ctx = RMSNorm(proj, hidden_norm)
             self.quantize_batch(aux_sl, chunk, aux_dim);
             let aux_ng = aux_dim / 32;
             mat_gemm_pool(
@@ -1296,7 +1258,6 @@ impl DSparkCpuDrafter {
                 }
             }
 
-            // Precompute RoPE cos/sin for positions pos0..pos0+chunk
             for t in 0..chunk {
                 let p = (pos0 + t) as f32;
                 for i in 0..half {
@@ -1306,7 +1267,6 @@ impl DSparkCpuDrafter {
                 }
             }
 
-            // 2. Quantize ctx once, then project K/V for each draft layer
             if self.fmt != DSparkQuantFormat::F32 {
                 let hs_ng = hs / 32;
                 for t in 0..chunk {
@@ -1342,7 +1302,6 @@ impl DSparkCpuDrafter {
                     &mut self.ingest_v[..chunk * kv_dim],
                 );
 
-                // Per-head k_norm + RoPE, then store into ctx_kv[l]
                 let mut k_tmp = [0.0f32; 256];
                 for t in 0..chunk {
                     let cos_t = &self.ingest_cos[t * half..(t + 1) * half];
@@ -1382,8 +1341,6 @@ impl DSparkCpuDrafter {
         Ok(())
     }
 
-    /// Run one parallel DSpark block pass and emit up to `k_max.min(block_size)` candidate tokens
-    /// plus per-token acceptance probabilities (`sigmoid(conf_logit)`) in `[0, 1]`.
     pub fn draft(
         &mut self,
         anchor_token: u32,
@@ -1394,8 +1351,6 @@ impl DSparkCpuDrafter {
         self.draft_impl(anchor_token, k_max, out_tokens, out_confidence, None, false)
     }
 
-    /// Run one full DSpark block pass returning tokens, raw confidence logits, confidence
-    /// probabilities, and base logits (`[k_keep * vocab_size]`) for reference verification.
     pub fn draft_detailed(
         &mut self,
         anchor_token: u32,
@@ -1457,14 +1412,12 @@ impl DSparkCpuDrafter {
         let gqa_group = nh / n_kv;
         let attn_scale = 1.0 / (hd as f32).sqrt();
 
-        // 1. Embed [anchor, mask * (g - 1)] using the target's embedding table
         self.target_head
             .lookup_embed(anchor_token, &mut self.h_buf[..hs])?;
         for t in 1..g {
             self.h_buf[t * hs..(t + 1) * hs].copy_from_slice(&self.mask_embed);
         }
 
-        // Precompute RoPE cos/sin for positions P .. P + g
         for t in 0..g {
             let pos_f = (p_ctx + t) as f32;
             for i in 0..half {
@@ -1489,7 +1442,6 @@ impl DSparkCpuDrafter {
         let inter_ng = inter / 32;
         let mut head_tmp = [0.0f32; 256];
 
-        // 2. Five bidirectional Qwen3-style draft layers (block K/V discarded after each layer)
         for l in 0..self.cfg.num_hidden_layers {
             for t in 0..g {
                 rmsnorm(
@@ -1540,7 +1492,6 @@ impl DSparkCpuDrafter {
                 &mut self.v_buf[..g * kv_dim],
             );
 
-            // Q/K RMSNorm + half-split RoPE at P..P+g
             for t in 0..g {
                 let cos_t = &self.cos_buf[t * half..(t + 1) * half];
                 let sin_t = &self.sin_buf[t * half..(t + 1) * half];
@@ -1560,7 +1511,6 @@ impl DSparkCpuDrafter {
                 }
             }
 
-            // Bidirectional attention over [ctx_start..P, block 0..g] (NO causal mask)
             self.attn_out[..g * q_dim].fill(0.0);
             for t in 0..g {
                 for qh in 0..nh {
@@ -1640,7 +1590,6 @@ impl DSparkCpuDrafter {
                 }
             }
 
-            // O projection + residual
             if self.fmt != DSparkQuantFormat::F32 {
                 for t in 0..g {
                     quantize_act_q8_g32(
@@ -1665,7 +1614,6 @@ impl DSparkCpuDrafter {
                 self.h_buf[i] += self.o_buf[i];
             }
 
-            // Post-attention norm + SwiGLU MLP + residual
             for t in 0..g {
                 rmsnorm(
                     &self.h_buf[t * hs..(t + 1) * hs],
@@ -1732,7 +1680,6 @@ impl DSparkCpuDrafter {
             }
         }
 
-        // 3. Final RMSNorm (only rows 0..k_keep needed for LM head + Markov head)
         for t in 0..k_keep {
             rmsnorm(
                 &self.h_buf[t * hs..(t + 1) * hs],
@@ -1742,11 +1689,9 @@ impl DSparkCpuDrafter {
             );
         }
 
-        // 4. Base logits via target LM head (batched GEMM across k_keep rows)
         if self.base_logits.len() < k_keep * vocab {
             self.base_logits.resize(k_keep * vocab, 0.0);
         }
-        // Target LM head may be Q4/Q3/BF16/F32; quantize activations when using WeightSource.
         if matches!(self.target_head, DSparkTargetHead::WeightSource { .. }) && hs % 32 == 0 {
             for t in 0..k_keep {
                 quantize_act_q8_g32(
@@ -1767,7 +1712,6 @@ impl DSparkCpuDrafter {
             &mut self.base_logits[..k_keep * vocab],
         )?;
 
-        // 5. Sequential Markov head + Confidence head for s = 0..k_keep
         let rank = self.cfg.markov_rank;
         let rank_ng = rank / 32;
         let mut prev = anchor_token;
@@ -1974,7 +1918,6 @@ mod tests {
                 .unwrap()
             };
 
-            // 1. Chunked ingest (3 + 4 + 5) == single-shot ingest (12) bit-for-bit
             let mut d_one = mk_drafter(DSparkQuantFormat::F32);
             d_one.ingest_aux_context(0, 12, &aux_all).unwrap();
             let r_one = d_one.draft_detailed(3, cfg.block_size).unwrap();
@@ -1994,7 +1937,6 @@ mod tests {
                 r_chk.base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             );
 
-            // 2. Rollback from 12 -> 7 and re-ingest 7..12 gives identical drafts & logits
             d_chk.rollback(7);
             assert_eq!(d_chk.ctx_len(), 7);
             d_chk
@@ -2007,7 +1949,6 @@ mod tests {
                 r_rb.base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             );
 
-            // 3. Reset -> re-ingest 0..12 gives identical drafts & logits
             d_chk.reset();
             assert_eq!(d_chk.ctx_len(), 0);
             d_chk.ingest_aux_context(0, 12, &aux_all).unwrap();
@@ -2018,7 +1959,6 @@ mod tests {
                 r_rst.base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             );
 
-            // 4. Q8 and Q4 base logits match F32 with high cosine
             for fmt in [DSparkQuantFormat::Q8G32, DSparkQuantFormat::Q4G32] {
                 let mut dq = mk_drafter(fmt);
                 dq.ingest_aux_context(0, 12, &aux_all).unwrap();
@@ -2048,14 +1988,11 @@ mod tests {
             .map(|i| ((i as f32) * 0.23 + 0.4).cos())
             .collect();
 
-        // Craft a safetensors buffer whose JSON header length is not a multiple of 4 so the
-        // F32 tensor data begins on an unaligned address (addr % 4 != 0).
         let raw_w: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut header_json = format!(
             r#"{{"lm_head.weight":{{"dtype":"F32","shape":[{vocab},{hs}],"data_offsets":[0,{}]}}}}"#,
             raw_w.len()
         );
-        // Ensure (8 + header_json.len()) % 4 != 0 by padding spaces inside JSON if needed.
         while (8 + header_json.len()) % 4 == 0 {
             header_json.push(' ');
         }
@@ -2111,7 +2048,6 @@ mod tests {
         let (loader, embed, lm_head) = make_tiny_dspark(true);
         let cfg = loader.cfg().clone();
 
-        // 1. InMemoryF32 with wrong vocab_size or wrong hidden_size
         let res_bad_vocab = DSparkCpuDrafter::from_loader(
             &loader,
             DSparkTargetHead::InMemoryF32 {
@@ -2140,7 +2076,6 @@ mod tests {
         );
         assert!(res_bad_hs.is_err());
 
-        // 2. WeightSource (.aegon) with padded vocab_size > drafter vocab_size
         let bad_vocab = cfg.vocab_size + 8;
         let p = std::env::temp_dir().join(format!(
             "aegon_test_dspark_bad_head_{}.aegon",
@@ -2175,7 +2110,6 @@ mod tests {
         );
         assert!(res_ws.is_err());
 
-        // 3. HfSafetensors with mismatched shape
         let raw_bad_st = build_synthetic_safetensors(&[(
             "model.embed_tokens.weight",
             &[cfg.vocab_size + 2, cfg.hidden_size],
@@ -2198,7 +2132,6 @@ mod tests {
         );
         assert!(res_hf.is_err());
 
-        // Sanity: valid shape succeeds
         let _ok = DSparkCpuDrafter::from_loader(
             &loader,
             DSparkTargetHead::InMemoryF32 {

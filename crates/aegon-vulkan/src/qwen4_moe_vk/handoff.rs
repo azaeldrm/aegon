@@ -1,5 +1,3 @@
-//! Exporting and importing session state for the backend handoff.
-
 use super::*;
 
 const QWEN4_MOE_HANDOFF_ARCH: &str = "qwen4_moe";
@@ -157,8 +155,6 @@ impl Qwen4MoeVulkanSession {
             }
         }
 
-        // Copy live 0..pos Q8_G32 KV sub-ranges from DEVICE_LOCAL kv_bufs into a single temporary
-        // host-visible staging buffer in one GPU batch.
         let align16 = |x: usize| (x + 15) & !15;
         let live_q8_words = pos * (kv_dim / 4);
         let live_sc_words = pos * (kv_dim / 64);
@@ -412,28 +408,15 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
         true
     }
 
-    /// Export Qwen4 MoE Vulkan state into canonical [`HandoffState`]:
-    /// - FullAttn layers (`kv_bufs[i]`, `DEVICE_LOCAL` Q8_G32 slot-major): copies live `0..pos`
-    ///   sub-ranges into a temporary host-visible staging buffer in one GPU batch, then dequantizes
-    ///   in parallel to canonical FP16 head-major `[n_kv][self.max_ctx][head_dim]`.
-    /// - DeltaNet layers (`state_buf`, host-visible f32): direct bit-exact `memcpy` of
-    ///   `conv_hist` (oldest-row-first) and `s_state` (`[n_v_heads][d_k][d_v]`).
-    /// - PLE/Engram state (when `!cfg.ple_layers.is_empty()`): trailing state slot
-    ///   `layers[num_hidden_layers]` holds linearized `conv_hist` (rotated so `ring_pos = 0`)
-    ///   and exact u16-pair encoded `prev_tokens: [u32; 2]`.
-    /// - Logits: copied when `logits_valid`, cleared otherwise.
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
         self.export_state_inner(out, false)
     }
 
-    /// Direct `Q8_G32` head-major export (no dequantization; tightly sized to `pos` slots).
     fn export_state_q8(&mut self, out: &mut HandoffState) -> Result<bool, String> {
         self.export_state_inner(out, true)?;
         Ok(true)
     }
 
-    /// Import canonical [`HandoffState`] into Qwen4 MoE Vulkan session.
-    /// Validates all shapes before mutating any GPU or host state; on error the session is untouched.
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let vk = &self.model.vk;

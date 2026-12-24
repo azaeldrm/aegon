@@ -1,15 +1,9 @@
-//! Image validation, target-size calculation, Pillow-compatible bicubic resampling, and
-//! normalization to planar RGB `[3][height][width]` for vision encoders.
-
 use crate::vision_model::{VisionArch, VisionConfig};
 
-/// Maximum accepted width or height for an input image.
 pub const MAX_IMAGE_SIDE: usize = 16384;
 
-/// Fixed-point fractional bits used by Pillow's resampling kernel (`32 - 8 - 2`).
 const PRECISION_BITS: u32 = 22;
 
-/// Borrowed, validated 8-bit RGB image buffer (top-to-bottom rows, 3 bytes per pixel).
 #[derive(Clone, Copy, Debug)]
 pub struct RgbImage<'a> {
     rgb: &'a [u8],
@@ -19,7 +13,6 @@ pub struct RgbImage<'a> {
 }
 
 impl<'a> RgbImage<'a> {
-    /// Validate an RGB buffer. `stride == 0` uses tightly packed rows (`width * 3`).
     pub fn new(rgb: &'a [u8], width: usize, height: usize, stride: usize) -> Result<Self, String> {
         if width == 0 || height == 0 {
             return Err(format!("image dimensions must be non-zero, got {width}x{height}"));
@@ -76,7 +69,6 @@ impl<'a> RgbImage<'a> {
     }
 }
 
-/// Normalized planar RGB tensor `[3][height][width]` ready for patch embedding.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatchInput {
     pub pixels: Vec<f32>,
@@ -84,8 +76,6 @@ pub struct PatchInput {
     pub height: usize,
 }
 
-/// When raising the short edge of a thin image to `factor` pushes the area over `max_pixels`,
-/// shorten the long edge to the largest aligned size that fits.
 fn limit_long_edge(mut w: usize, mut h: usize, factor: usize, max_pixels: u64) -> (usize, usize) {
     if (w as u64) * (h as u64) > max_pixels {
         let f = factor as u64;
@@ -98,8 +88,6 @@ fn limit_long_edge(mut w: usize, mut h: usize, factor: usize, max_pixels: u64) -
     (w, h)
 }
 
-/// Gemma 4 target size, as in Google's reference image processor: the largest size that keeps the
-/// aspect ratio and fits `max_tokens`. Small images are enlarged, since the model is trained that way.
 fn target_size_gemma4(w: usize, h: usize, factor: usize, max_tokens: usize) -> (usize, usize) {
     let (wf, hf, f) = (w as f64, h as f64, factor as f64);
     let target_px = (max_tokens * factor * factor) as f64;
@@ -114,8 +102,6 @@ fn target_size_gemma4(w: usize, h: usize, factor: usize, max_tokens: usize) -> (
     (cols * factor, rows * factor)
 }
 
-/// Qwen3.5 `smart_resize` for still images (`n_frames = temporal_factor = 1`, f64 math,
-/// round-half-to-even), followed by a long-edge cap so thin images stay within the token budget.
 fn target_size_qwen35(
     w: usize,
     h: usize,
@@ -150,11 +136,6 @@ fn target_size_qwen35(
     }
 }
 
-/// Compute the resized `(width, height)` for an input image of size `w`x`h`.
-///
-/// Both output sides are multiples of `cfg.patch_size * cfg.merge`. `max_tokens` overrides
-/// `cfg.max_tokens` after clamping to the model family's supported range (`70..=1120` for
-/// Gemma 4, `8..=4096` for Qwen3.5).
 pub fn target_size(
     cfg: &VisionConfig,
     w: usize,
@@ -184,7 +165,6 @@ pub fn target_size(
     }
 }
 
-/// Pillow bicubic filter kernel (`a = -0.5`, support `[-2, 2]`).
 #[inline]
 fn bicubic_kernel(x: f64) -> f64 {
     let x = x.abs();
@@ -205,9 +185,7 @@ fn clip_u8(v: i32) -> u8 {
 
 struct ResampleCoeffs {
     ksize: usize,
-    /// `(first_src_idx, count)` for each output pixel.
     bounds: Vec<(usize, usize)>,
-    /// Fixed-point (`2^PRECISION_BITS`) weights laid out as `[out_size][ksize]`.
     weights: Vec<i32>,
 }
 
@@ -241,7 +219,6 @@ fn precompute_bicubic_coeffs(in_size: usize, out_size: usize) -> ResampleCoeffs 
         let dst = &mut weights[out_i * ksize..out_i * ksize + count];
         for j in 0..count {
             let norm = if sum != 0.0 { row_f64[j] / sum } else { row_f64[j] };
-            // Match Pillow's +/-0.5 then truncate-toward-zero fixed-point rounding.
             let rounded = norm * fxp_scale + if norm < 0.0 { -0.5 } else { 0.5 };
             dst[j] = rounded as i32;
         }
@@ -322,8 +299,6 @@ fn resample_vertical(
     out
 }
 
-/// Resize an RGB image using Pillow-compatible separable bicubic resampling (`a = -0.5`,
-/// 22-bit fixed-point arithmetic). Skips any axis whose size is unchanged.
 pub fn resize_rgb_bicubic(img: &RgbImage<'_>, dst_w: usize, dst_h: usize) -> Vec<u8> {
     let need_h = dst_w != img.width;
     let need_v = dst_h != img.height;
@@ -393,7 +368,6 @@ fn normalize_planar_rgb(
     }
 }
 
-/// Resize `img` to the model's target size and normalize into planar RGB `[3][height][width]`.
 pub fn preprocess(
     cfg: &VisionConfig,
     img: &RgbImage<'_>,
@@ -491,7 +465,6 @@ mod tests {
         buf
     }
 
-    // Reference outputs generated with Pillow 13.0.0 Image.resize(..., Image.Resampling.BICUBIC).
     const EXPECTED_DOWNSCALE_11X9_TO_5X4: &[u8] = &[
         96, 116, 105, 145, 127, 110, 125, 131, 55, 99, 105, 91, 138, 131, 121, 125, 135, 114,
         107, 135, 141, 132, 111, 176, 131, 121, 153, 108, 119, 167, 134, 124, 156, 127, 122, 108,
@@ -546,7 +519,6 @@ mod tests {
             let got = resize_rgb_bicubic(&img, dw, dh);
             assert_eq!(got.as_slice(), expected, "mismatch on {name}");
 
-            // Same result when input rows carry trailing padding bytes.
             let pad_stride = sw * 3 + 7;
             let mut strided = vec![0xAAu8; sh * pad_stride];
             for y in 0..sh {
@@ -565,8 +537,7 @@ mod tests {
     #[test]
     fn target_sizes_gemma4() {
         let cfg = gemma4_cfg();
-        let factor = cfg.patch_size * cfg.merge; // 48
-        // Expected sizes come from `get_aspect_ratio_preserving_size` in Hugging Face transformers.
+        let factor = cfg.patch_size * cfg.merge;
         let cases = [
             ((640, 488), None, (912, 672)),
             ((4000, 3000), None, (912, 672)),
@@ -578,7 +549,6 @@ mod tests {
             ((900, 500), None, (1056, 576)),
             ((600, 900), None, (624, 960)),
             ((20000, 10), None, (13440, 48)),
-            // Caller limits are clamped to 70..=1120.
             ((5000, 40), Some(10), (3360, 48)),
             ((4000, 3000), Some(9999), (1824, 1344)),
         ];
@@ -593,7 +563,7 @@ mod tests {
     #[test]
     fn target_sizes_qwen35() {
         let cfg = qwen35_cfg();
-        let factor = cfg.patch_size * cfg.merge; // 32
+        let factor = cfg.patch_size * cfg.merge;
         let cases = [
             ((640, 488), (640, 480)),
             ((4000, 3000), (1152, 864)),
@@ -611,16 +581,13 @@ mod tests {
             assert!((8..=1024).contains(&toks), "qwen35 {w}x{h} -> {toks} tokens");
         }
 
-        // Round-half-to-even check: 48/32 = 1.5 -> 2 (even), 80/32 = 2.5 -> 2 (even).
         assert_eq!(target_size(&cfg, 48, 320, None), (64, 320));
         assert_eq!(target_size(&cfg, 80, 320, None), (64, 320));
 
-        // Very thin image with tight max_tokens stays at or under max.
         let (tw, th) = target_size(&cfg, 5000, 40, Some(100));
         assert_eq!((tw, th), (3200, 32));
         assert_eq!((tw / factor) * (th / factor), 100);
 
-        // Caller max clamping to 8..=4096.
         let (tw_lo, th_lo) = target_size(&cfg, 5000, 40, Some(1));
         assert_eq!((tw_lo, th_lo), (256, 32));
         assert_eq!((tw_lo / factor) * (th_lo / factor), 8);
@@ -638,22 +605,18 @@ mod tests {
         assert!(RgbImage::new(&buf, MAX_IMAGE_SIDE + 1, 1, 0).is_err());
         assert!(RgbImage::new(&buf, 1, MAX_IMAGE_SIDE + 1, 0).is_err());
         assert!(RgbImage::new(&buf[..11], 2, 2, 0).is_err());
-        assert!(RgbImage::new(&buf, 2, 2, 5).is_err()); // stride < width * 3
-        assert!(RgbImage::new(&buf, 2, 2, usize::MAX).is_err()); // overflow
-        assert!(RgbImage::new(&buf, 2, 1, usize::MAX).is_err()); // > isize::MAX
-        // Strided buffer too short for second row.
+        assert!(RgbImage::new(&buf, 2, 2, 5).is_err());
+        assert!(RgbImage::new(&buf, 2, 2, usize::MAX).is_err());
+        assert!(RgbImage::new(&buf, 2, 1, usize::MAX).is_err());
         assert!(RgbImage::new(&buf[..15], 2, 2, 10).is_err());
-        // Tight strided buffer: (2-1)*10 + 6 = 16 bytes is valid.
         let ok = RgbImage::new(&buf[..16], 2, 2, 10).unwrap();
         assert_eq!((ok.width(), ok.height(), ok.stride()), (2, 2, 10));
 
-        // Unchanged-size preprocess normalizes planar [3][H][W] accurately.
         let cfg = qwen35_cfg();
         let w = 96;
         let h = 96;
         let stride = w * 3 + 5;
         let mut raw = vec![0u8; h * stride];
-        // Pixel (0, 0) = (0, 128, 255), pixel (1, 0) = (255, 0, 51)
         raw[0] = 0;
         raw[1] = 128;
         raw[2] = 255;

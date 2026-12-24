@@ -1,10 +1,3 @@
-//! Standalone GPU Gemma 4 MTP drafter benchmark (`vk_mtp_gemma4_bench`).
-//!
-//! Requires zero model files: synthesizes exact Gemma 4 E2B (`bh=1536`) and E4B (`bh=2560`)
-//! drafter shapes (`vocab=262144, centroids=2048, top_k=32, h=256, inter=2048, 4 layers`),
-//! realistic multi-chunk Q4_G32 target embedding slabs, and Q8_G32 target KV buffers, then
-//! reports latency for `k = 1, 3, 5, 8` (plus per-stage GPU timestamps when `AEGON_VK_PROFILE=1`).
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -64,7 +57,6 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn fill_bf16_pattern(n: usize, rng: &mut Rng, scale: f32) -> Vec<u8> {
-    // Fill 4096-elem pattern and tile quickly so 64M elements build in ~20 ms on phone CPU.
     let pat_len = 4096usize.min(n);
     let mut pat = Vec::with_capacity(pat_len * 2);
     for _ in 0..pat_len {
@@ -393,7 +385,6 @@ fn bench_variant(
     for &kv_len in kv_lens {
         println!("-- kv_len={kv_len} --");
         for &k in &[1usize, 3, 5, 8] {
-            // Warmup
             for _ in 0..3 {
                 drafter
                     .draft_with_kv(42, &hidden, k, &kv_buf, kv_len, &mut ids, &mut probs)

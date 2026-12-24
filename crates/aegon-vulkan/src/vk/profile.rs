@@ -1,5 +1,3 @@
-//! GPU timestamps.
-
 use super::*;
 
 pub(super) struct VkTsProfiler {
@@ -50,7 +48,6 @@ impl VkContext {
         }
     }
 
-    /// Reads accumulated per-label GPU milliseconds after `wait_fence()`.
     pub fn prof_collect_ms(&self) -> Option<(f64, Vec<(&'static str, f64)>)> {
         let p = self.profiler.as_ref()?;
         let m = p.marks.lock().unwrap();

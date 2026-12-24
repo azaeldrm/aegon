@@ -1,6 +1,3 @@
-//! Bit-exactness & Turbo bandwidth benchmark for Hexagon v75 4-HVX Q4_G32 GEMV.
-//! Tests exact Gemma 4 E4B `gate_proj` shape: [10240, 2560] (~14.75 MB).
-
 use std::ffi::c_void;
 use std::time::Instant;
 
@@ -21,7 +18,6 @@ const UTIMER_HZ: f64 = 19_200_000.0;
 const UDMA_CANARY_FLOATS: usize = 64;
 const UDMA_CANARY_BITS: u32 = 0xDEAD_BEEF;
 const UDMA_MAX_ABS_TOL: f32 = 0.0006;
-/// `lm_head` shapes: the l2fetch kernel itself can pass 0.0006 vs CPU; UDMA must still match l2fetch to 1e-6.
 const LM_HEAD_CPU_TOL: f32 = 1e-3;
 
 #[repr(C)]
@@ -216,7 +212,6 @@ fn run_udma_bench_suite(
 
     println!("\n=== UDMA Ping-Pong vs l2fetch Benchmark (Q4_G32, Q3_G32, Q2_G32) ===");
     for &(rows, cols) in shapes {
-        // Deterministic weights & activations shared across all 3 formats for this shape
         let mut w_f32 = vec![0.0f32; rows * cols];
         for (i, w) in w_f32.iter_mut().enumerate() {
             let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
@@ -235,7 +230,6 @@ fn run_udma_bench_suite(
             std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, x_rpc, cols * 4);
         }
 
-        // ---- 1. Q4_G32 (Method 3) ----
         {
             let sc_off = q4_g32_scales_offset(rows, cols);
             let total = q4_g32_total_bytes(rows, cols);
@@ -304,7 +298,6 @@ fn run_udma_bench_suite(
             rpc.free_rpcmem(mat_rpc);
         }
 
-        // ---- 2. Q3_G32 (Method 19, batch=1) ----
         {
             let hi1_off = q3_g32_hi1_offset(rows, cols);
             let sc_off = q3_g32_scales_offset(rows, cols);
@@ -374,7 +367,6 @@ fn run_udma_bench_suite(
             rpc.free_rpcmem(mat_rpc);
         }
 
-        // ---- 3. Q2_G32 (Method 11, extended 6-u32 params) ----
         {
             let sc_off = q2_g32_scales_offset(rows, cols);
             let total = q2_g32_total_bytes(rows, cols);
@@ -466,8 +458,6 @@ fn run_udma_glu_bench_suite(
     handle: u64,
     pool: &CpuPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Gemma4-like (GeGLU) and Qwen-like (SwiGLU) fused gate+up+GLU+quant shapes.
-    // All cols are multiples of 512 (valid for both Q4_G32 and Q3_G32) and rows multiples of 32.
     let cases: &[(usize, usize, bool, &str)] = &[
         (6144, 1536, false, "Gemma4-E2B-GeGLU"),
         (10240, 2560, false, "Gemma4-E4B-GeGLU"),
@@ -500,7 +490,6 @@ fn run_udma_glu_bench_suite(
             std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, x_rpc, cols * 4);
         }
 
-        // ---- 1. Q4_G32 fused GLU+quant (dst_is_q3=0) ----
         {
             let sc_off = q4_g32_scales_offset(rows, cols);
             let total = q4_g32_total_bytes(rows, cols);
@@ -532,9 +521,9 @@ fn run_udma_glu_bench_suite(
                     cols as u32,
                     0u32,
                     sc_off as u32,
-                    0u32, // is_q3 = 0
+                    0u32,
                     if is_silu { 1u32 } else { 0u32 },
-                    0u32, // dst_is_q3 = 0
+                    0u32,
                     n_it,
                     mode,
                 ];
@@ -592,7 +581,6 @@ fn run_udma_glu_bench_suite(
             rpc.free_rpcmem(up_rpc);
         }
 
-        // ---- 2. Q3_G32 fused GLU+quant (dst_is_q3=1) ----
         {
             let hi1_off = q3_g32_hi1_offset(rows, cols);
             let sc_off = q3_g32_scales_offset(rows, cols);
@@ -625,9 +613,9 @@ fn run_udma_glu_bench_suite(
                     cols as u32,
                     hi1_off as u32,
                     sc_off as u32,
-                    1u32, // is_q3 = 1
+                    1u32,
                     if is_silu { 1u32 } else { 0u32 },
-                    1u32, // dst_is_q3 = 1
+                    1u32,
                     n_it,
                     mode,
                 ];
@@ -698,7 +686,6 @@ fn run_udma_batch_bench_suite(
     handle: u64,
     pool: &CpuPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Real Gemma 4 E2B/E4B & Qwen3.5 2B/4B SpecVerify shapes + odd-row boundary checks
     let cases: &[(usize, usize, &[usize])] = &[
         (10240, 2560, &[2, 3, 4, 8, 16, 32]),
         (2560, 10240, &[2, 3, 4, 8, 16, 32]),
@@ -709,10 +696,6 @@ fn run_udma_batch_bench_suite(
         (1537, 1536,  &[2, 3, 4, 8, 16, 32]),
     ];
     let max_b = 32usize;
-    // The strict tolerance covers SpecVerify (B <= 4) on every shape and all batches on [10240x2560].
-    // The wide-batch sweep on the other shapes reaches tokens whose f16-scale rounding in the HVX
-    // kernel itself (l2fetch path included, see `l2_cpu`) exceeds 6e-4; UDMA must still match
-    // l2fetch exactly there.
     let cpu_tol = |rows: usize, cols: usize, batch: usize| -> f32 {
         if batch <= 4 || (rows, cols) == (10240, 2560) { UDMA_MAX_ABS_TOL } else { 1e-3 }
     };
@@ -739,7 +722,6 @@ fn run_udma_batch_bench_suite(
             std::ptr::copy_nonoverlapping(x_all.as_ptr() as *const u8, x_rpc, max_b * cols * 4);
         }
 
-        // ---- 1. Q4_G32 Batched GEMM (Method 10) ----
         {
             let sc_off = q4_g32_scales_offset(rows, cols);
             let total = q4_g32_total_bytes(rows, cols);
@@ -812,7 +794,6 @@ fn run_udma_batch_bench_suite(
             rpc.free_rpcmem(mat_rpc);
         }
 
-        // ---- 2. Q3_G32 Batched GEMM (Method 19, batch>1) ----
         {
             let hi1_off = q3_g32_hi1_offset(rows, cols);
             let sc_off = q3_g32_scales_offset(rows, cols);
@@ -887,8 +868,6 @@ fn run_udma_batch_bench_suite(
     Ok(())
 }
 
-/// Quantize a synthetic `[rows, cols]` Q4_G32 matrix in small row chunks so large `lm_head`
-/// shapes (e.g. `65536 x 2560`) never allocate a 671 MB temporary `Vec<f32>`.
 fn quantize_synthetic_q4_g32_chunked(rows: usize, cols: usize) -> Vec<u8> {
     let sc_off = q4_g32_scales_offset(rows, cols);
     let total = q4_g32_total_bytes(rows, cols);
@@ -921,8 +900,6 @@ fn run_udma_tile_sweep_suite(
     handle: u64,
     pool: &CpuPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Sweep UDMA tile_rows caps (64/128/256) across Q4/Q3/Q2 GEMV and Q4/Q3 batched GEMM (B=2,4).
-    // Production default stays 64; VTCM slot budgets still bound effective tile_rows cleanly.
     let shapes: &[(usize, usize)] = &[
         (6144, 1536),
         (6144, 2048),
@@ -959,7 +936,6 @@ fn run_udma_tile_sweep_suite(
             std::ptr::copy_nonoverlapping(x_all.as_ptr() as *const u8, x_rpc, max_b * cols * 4);
         }
 
-        // ---- 1. Q4_G32 GEMV (Method 3) + Batched B=2,4 (Method 10) ----
         {
             let sc_off = q4_g32_scales_offset(rows, cols);
             let total = q4_g32_total_bytes(rows, cols);
@@ -1067,7 +1043,6 @@ fn run_udma_tile_sweep_suite(
             rpc.free_rpcmem(mat_rpc);
         }
 
-        // ---- 2. Q3_G32 GEMV & Batched B=2,4 (Method 19) ----
         {
             let hi1_off = q3_g32_hi1_offset(rows, cols);
             let sc_off = q3_g32_scales_offset(rows, cols);
@@ -1132,7 +1107,6 @@ fn run_udma_tile_sweep_suite(
             rpc.free_rpcmem(mat_rpc);
         }
 
-        // ---- 3. Q2_G32 GEMV (Method 11, 7-u32 params) ----
         {
             let sc_off = q2_g32_scales_offset(rows, cols);
             let total = q2_g32_total_bytes(rows, cols);
@@ -1198,8 +1172,6 @@ fn run_udma_lm_head_bench_suite(
     handle: u64,
     pool: &CpuPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Large-vocab lm_head shapes (65536 rows x hidden_size 2560/2048/1536):
-    // Q4_G32 GEMV (Method 3) + Batched B=1..4 (Method 10), comparing l2fetch vs UDMA (cap=64, 128).
     let shapes: &[(usize, usize)] = &[
         (65536, 2560),
         (65536, 2048),
@@ -1242,7 +1214,6 @@ fn run_udma_lm_head_bench_suite(
         let mat_bytes = total as f64;
         let mut stats = [0u64; 4];
 
-        // ---- 1. Method 3 Q4_G32 GEMV (B=1) ----
         {
             let y_ref = &y_ref_all[..rows];
             let mut run_m3 = |mode: u32, cap: u32, n_it: u32| -> Result<(f64, f64, u64), Box<dyn std::error::Error>> {
@@ -1285,7 +1256,6 @@ fn run_udma_lm_head_bench_suite(
             }
         }
 
-        // ---- 2. Method 10 Q4_G32 Batched GEMM (B=1..4) ----
         for batch in 1..=max_b {
             let y_ref = &y_ref_all[..batch * rows];
             let mut run_m10 = |udma_req: u32, cap: u32, n_it: usize| -> Result<(f64, f64, f64, u64), Box<dyn std::error::Error>> {
@@ -1369,16 +1339,11 @@ fn compare_bits_exact(got: &[f32], exp: &[f32]) -> (usize, usize, u32, u32, f32)
     (mismatches, first_idx, first_got, first_exp, max_abs)
 }
 
-/// Real-silicon bit-for-bit verification of batched GEMM (B=2, 3, 4) against single-row GEMV
-/// across Q4_G32 and Q3_G32, both UDMA (bypass=1, bypass=0) and l2fetch, on all 4 dense model
-/// shapes plus odd row tails and PLE cols=256 shapes.
 fn run_verify_batch_exact_suite(
     rpc: &FastRpc,
     handle: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // (label, rows, cols, run_q3)
     let shapes: &[(&str, usize, usize, bool)] = &[
-        // Dense model FFN & attention shapes (Gemma 4 E2B/E4B, Qwen3.5-2B/4B)
         ("E4B_gate",  10240,  2560, true),
         ("E4B_down",   2560, 10240, true),
         ("E2B_gate",   6144,  1536, true),
@@ -1392,18 +1357,15 @@ fn run_verify_batch_exact_suite(
         ("Q4B_attnO",  2560,  4096, true),
         ("E2B_attnKV",  512,  1536, true),
         ("Q2B_attn",   2560,  2048, true),
-        // Odd row tails across all rem_hvx dispatch paths
         ("odd_2560",     17,  2560, true),
         ("odd_1536",     33,  1536, true),
         ("odd_9216",     17,  9216, true),
         ("odd_6144",     17,  6144, true),
         ("odd_10240",    17, 10240, true),
         ("odd_512",      17,   512, true),
-        // Gemma 4 PLE cols=256 shapes (Q4_G32 only)
         ("E2B_ple",    1536,   256, false),
         ("E4B_ple",    2560,   256, false),
         ("odd_256",      17,   256, false),
-        // Qwen4-35B-A3B MoE dense trunk & shared-expert Q4_G32 shapes (incl. cols=512 & cols=256)
         ("Q4M_hcDn",    260,  8192, false),
         ("Q4M_hcUp",   8192,   256, false),
         ("Q4M_shDn",   2048,   512, false),
@@ -1437,7 +1399,6 @@ fn run_verify_batch_exact_suite(
 
         let bench_iters = if rows >= 2048 && cols >= 1536 { 10u32 } else { 3u32 };
 
-        // ---- 1. Q4_G32: Method 3 (single-row) vs Method 10 (batched B=2,3,4) ----
         {
             let sc_off = q4_g32_scales_offset(rows, cols);
             let total = q4_g32_total_bytes(rows, cols);
@@ -1560,7 +1521,6 @@ fn run_verify_batch_exact_suite(
             rpc.free_rpcmem(mat_rpc);
         }
 
-        // ---- 2. Q3_G32: Method 19 B=1 (single-row) vs Method 19 B=2,3,4 ----
         if run_q3 {
             let hi1_off = q3_g32_hi1_offset(rows, cols);
             let sc_off = q3_g32_scales_offset(rows, cols);
@@ -1665,7 +1625,6 @@ fn run_verify_batch_exact_suite(
         rpc.free_rpcmem(y_rpc);
     }
 
-    // ---- 3. Q2_G32 & Q2_G64 Trunk + Multi-Token MoE (Method 23 moe_mode=0 & moe_mode=1) ----
     println!("\n=== Bit-for-Bit Batched (B=2,3,4) vs Single-Row (B=1) Verification (Q2_G32 & Q2_G64 Trunk + MoE) ===");
     let q2_shapes: &[(&str, bool, usize, usize, u32)] = &[
         ("Q2G32_expGU_h0", false,  512, 2048, 0),
@@ -1865,8 +1824,8 @@ fn q2_g32_gemv_ref(mat: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f
 
 fn gqa_attn_f32_ref(
     q: &[f32],
-    k: &[f32], // head-major [n_kv][kv_cap][hd]
-    v: &[f32], // head-major [n_kv][kv_cap][hd]
+    k: &[f32],
+    v: &[f32],
     n_heads: usize,
     n_kv: usize,
     hd: usize,
@@ -1967,7 +1926,6 @@ fn run_experts_bench_suite(
     let inter = 512usize;
     let num_pool_experts = 64usize;
 
-    // 256 finite non-zero f16 scales (positive & negative, varied magnitudes)
     let mut scale_lut = [0u16; 256];
     for i in 0..256usize {
         let sign = if (i & 1) == 0 { 1.0f32 } else { -1.0f32 };
@@ -2140,12 +2098,10 @@ fn run_q4_short_bench_suite(
         label: &'static str,
         rows: usize,
         cols: usize,
-        mode: u32, // 0=GEMV l2fetch, 1=GEMV UDMA, 2=GLU l2fetch, 3=GLU UDMA
+        mode: u32,
         num_pool: usize,
         iters: u32,
     }
-    // Pool sizes >= 36 MB per shape (except quick odd-row verification cases) so all weights
-    // stream from DDR past L2+SLC while keeping total wall time well under 30 s on phone.
     let cases: &[Q4ShortCase] = &[
         Q4ShortCase { label: "gemv_2048x512_l2",  rows: 2048, cols: 512,  mode: 0, num_pool: 64, iters: 64 },
         Q4ShortCase { label: "gemv_2048x512_udma", rows: 2048, cols: 512, mode: 1, num_pool: 64, iters: 64 },
@@ -2208,8 +2164,8 @@ fn run_q4_short_bench_suite(
             mat_bytes as u32,
             c.num_pool as u32,
             c.iters,
-            0u32, // auto UDMA default mode
-            1u32, // SwiGLU
+            0u32,
+            1u32,
             0u32,
         ];
         let mut stats = [0u64; 8];
@@ -2277,16 +2233,12 @@ fn run_q4_short_bench_suite(
     Ok(())
 }
 
-/// Rearrange Q4_G32 nibble payload into the striped word layout expected by Method 30
-/// (matches `q4_stripe_rearrange_weights` in `q4_stripe_hvx.inc`; scales unchanged).
 fn q4_stripe_rearrange_matrix(legacy_mat: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     let mut striped = legacy_mat.to_vec();
     aegon_hexagon::q4_stripe_rearrange_in_place(&mut striped, rows, cols);
     striped
 }
 
-/// Rearrange Q3_G32 `lo2` and `hi1` payloads into the 2-way striped word layout
-/// expected by Method 30 subop=1/2 (matches `q3_stripe_rearrange_weights` in `q3_stripe_hvx.inc`; scales unchanged).
 fn q3_stripe_rearrange_matrix(legacy_mat: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     let mut striped = legacy_mat.to_vec();
     aegon_hexagon::q3_stripe_rearrange_in_place(&mut striped, rows, cols);
@@ -2384,7 +2336,6 @@ fn run_q4_stripe_bench_suite(
 
         let mut stats = [0u64; 4];
 
-        // Collect exact B=1 reference outputs (Method 3 UDMA) for every token 0..max_b
         let mut y_ref_b1 = vec![0.0f32; max_b * rows];
         for t in 0..max_b {
             fill_output_with_canary(y_old_rpc, rows);
@@ -2463,13 +2414,11 @@ fn run_q4_stripe_bench_suite(
                 Ok((st[1], (st[3] >> 32) as u32))
             };
 
-            // Warmup + initial canary check
             for _ in 0..warmup {
                 let _ = run_old(true)?;
                 let _ = run_new(true)?;
             }
 
-            // Interleaved timed repeats (alternate old-first vs new-first)
             for rep in 0..repeats {
                 let check = rep + 1 == repeats;
                 if (rep & 1) == 0 {
@@ -2628,7 +2577,6 @@ fn run_q3_stripe_bench_suite(
 
         let mut stats = [0u64; 4];
 
-        // Exact B=1 reference (Method 19) for every token 0..max_b
         let mut y_ref_b1 = vec![0.0f32; max_b * rows];
         for t in 0..max_b {
             fill_output_with_canary(y_old_rpc, rows);
@@ -2773,20 +2721,19 @@ fn run_glu_stripe_bench_suite(
     shape_filter: Option<&str>,
     use_l2fetch: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // (label, rows=inter, cols=hs, is_silu, dst_dtype: 0=Q4, 1=Q3, dst_had_log2)
     let shapes_q3: &[(&str, usize, usize, u32, u32, u32)] = &[
-        ("10240x2560", 10240, 2560, 0, 1, 0), // Gemma 4 E4B GeGLU
-        ("9216x2560",   9216, 2560, 1, 1, 0), // Qwen3.5-4B SwiGLU
-        ("6144x2048",   6144, 2048, 1, 1, 0), // Qwen3.5-2B SwiGLU
-        ("6144x1536",   6144, 1536, 0, 1, 0), // Gemma 4 E2B L1..14 GeGLU
-        ("12288x1536", 12288, 1536, 0, 1, 0), // Gemma 4 E2B L15..32 GeGLU
+        ("10240x2560", 10240, 2560, 0, 1, 0),
+        ("9216x2560",   9216, 2560, 1, 1, 0),
+        ("6144x2048",   6144, 2048, 1, 1, 0),
+        ("6144x1536",   6144, 1536, 0, 1, 0),
+        ("12288x1536", 12288, 1536, 0, 1, 0),
     ];
     let shapes_q4: &[(&str, usize, usize, u32, u32, u32)] = &[
-        ("10240x2560", 10240, 2560, 0, 0, 0), // Gemma 4 E4B edge L0/L40/L41
-        ("9216x2560",   9216, 2560, 1, 0, 0), // Qwen3.5-4B edge L0/L30/L31
-        ("6144x2048",   6144, 2048, 1, 0, 0), // Qwen3.5-2B edge L0/L22/L23
-        ("6144x1536",   6144, 1536, 0, 0, 0), // Gemma 4 E2B edge L0
-        ("12288x1536", 12288, 1536, 0, 0, 0), // Gemma 4 E2B edge L33/L34
+        ("10240x2560", 10240, 2560, 0, 0, 0),
+        ("9216x2560",   9216, 2560, 1, 0, 0),
+        ("6144x2048",   6144, 2048, 1, 0, 0),
+        ("6144x1536",   6144, 1536, 0, 0, 0),
+        ("12288x1536", 12288, 1536, 0, 0, 0),
     ];
     let shapes = if is_q3 { shapes_q3 } else { shapes_q4 };
     let tag = if is_q3 { "Q3_GLU" } else { "Q4_GLU" };
@@ -3063,7 +3010,6 @@ fn run_prefill_stripe_bench_suite(
         let mut sync_new = [RemoteArg { buf: RemoteBuf { pv: mat_new_rpc.cast(), n_len: total } }];
         rpc.invoke(handle, 6, 1, 0, &mut sync_new)?;
 
-        // Collect B=1 exact ref for every token 0..max_b
         let mut y_ref_b1 = vec![0.0f32; max_b * rows];
         let mut stats = [0u64; 4];
         for t in 0..max_b {
@@ -3216,8 +3162,6 @@ fn run_prefill_stripe_bench_suite(
     Ok(())
 }
 
-/// Repeat one large Q4 GEMV and compare every result bit for bit, with and without an idle step-link call
-/// spinning on another DSP thread. Catches results that depend on how the DSP schedules its threads.
 fn run_link_stress(rpc: &FastRpc, handle: u64) -> Result<(), Box<dyn std::error::Error>> {
     use aegon_hexagon::step_link::{METHOD_STEP_LINK_SERVE, StepLinkMem};
     let (rows, cols, secs) = (8192usize, 2048usize, 6u64);
@@ -3256,7 +3200,6 @@ fn run_link_stress(rpc: &FastRpc, handle: u64) -> Result<(), Box<dyn std::error:
     let mut y_ref = vec![0.0f32; rows];
     gemv(3, &mut y_ref)?;
     let mut bad_total = 0u64;
-    // Idle limit of the link call in 19.2 MHz ticks: 0 = no link; short limits start and end it all the time.
     let full = (secs * 19_200_000) as u32;
     for (name, udma, idle_ticks) in [
         ("udma, no link", 1, 0),
@@ -3494,7 +3437,7 @@ fn invoke_q8_bench_call(
     y_out: &mut [f32],
 ) -> Result<[u64; 8], Box<dyn std::error::Error>> {
     let params: [u32; 14] = [
-        3u32, // MTP_SUBOP_Q8_BENCH
+        3u32,
         mode,
         rows as u32,
         cols as u32,
@@ -3578,7 +3521,6 @@ fn run_q8_gate_bench_suite(
         scale_lut[i] = f32_to_f16(sign * mag);
     }
 
-    // Part 1: On-device odd-row & extreme (-128/127) verification (UDMA == l2fetch == ref oracle, 0 diff bits)
     println!("\n--- Part 1: On-Device Odd-Row & Extreme (-128/127) Verification ---");
     let edge_cases: &[(&str, usize, usize, bool)] = &[
         ("odd_ext_259x256",  259,  256, true),
@@ -3633,7 +3575,6 @@ fn run_q8_gate_bench_suite(
         }
     }
 
-    // Part 2: Interleaved DDR-streaming benchmark (median of 35 samples per shape, UDMA vs l2fetch)
     const SAMPLES: usize = 35;
     const MIN_POOL_BYTES: usize = 36 * 1024 * 1024;
     println!("\n--- Part 2: Interleaved DDR-Streaming Per-Shape Benchmark (median of {SAMPLES}, pool >= 36 MB) ---");
@@ -3673,7 +3614,6 @@ fn run_q8_gate_bench_suite(
         if num_pool < 4 {
             num_pool = 4;
         }
-        // Keep num_pool even so disjoint slot_u / slot_l pairs walk the full >= 36 MB pool cleanly
         if (num_pool & 1) == 1 {
             num_pool += 1;
         }
@@ -3682,12 +3622,10 @@ fn run_q8_gate_bench_suite(
         let mut pool = MappedRpcBuf::alloc(rpc, handle, pool_bytes)?;
         {
             let slice = pool.as_mut_slice();
-            // Fill slot 0 with full pseudo-random Q8 matrix, then copy with distinct salt per slot for fast setup
             fill_q8_matrix_blob(&mut slice[0..stride], sh.rows, sh.cols, 0xB200_0000 + si as u64, &scale_lut, false);
             for s in 1..num_pool {
                 let dst_off = s * stride;
                 slice.copy_within(0..stride, dst_off);
-                // Mutate first/last byte so every slot is unique
                 slice[dst_off] = slice[dst_off].wrapping_add(s as u8);
             }
         }
@@ -3697,7 +3635,6 @@ fn run_q8_gate_bench_suite(
             .map(|i| (i as f32 * 0.17 + si as f32).sin() * 0.65 + (i as f32 * 0.053).cos() * 0.35)
             .collect();
 
-        // Exactness check on slot 0: UDMA == l2fetch == ref_oracle (0 differing bits) + CPU scalar tolerance
         let mut y_ref = vec![0.0f32; sh.rows];
         let mut y_l2 = vec![0.0f32; sh.rows];
         let mut y_udma = vec![0.0f32; sh.rows];
@@ -3716,7 +3653,6 @@ fn run_q8_gate_bench_suite(
             .map(|(&h, (&c, &l1))| (h - c).abs() / (1.0f32 + l1))
             .fold(0.0f32, f32::max);
 
-        // 2 warmup interleaved pairs
         for w in 0..2usize {
             let su = (2 * w) % num_pool;
             let sl = (2 * w + 1) % num_pool;
@@ -3724,7 +3660,6 @@ fn run_q8_gate_bench_suite(
             let _ = invoke_q8_bench_call(rpc, handle, 0, sh.rows, sh.cols, pool.va_u32(), sc_off, stride, num_pool, 1, 0, 0, 0, sl, 0, &x, &[], &mut y_l2)?;
         }
 
-        // 35 interleaved DDR samples (disjoint slots + alternating order per sample)
         let mut udma_ms_samples = Vec::with_capacity(SAMPLES);
         let mut l2_ms_samples = Vec::with_capacity(SAMPLES);
         for k in 0..SAMPLES {
@@ -3774,7 +3709,6 @@ fn run_q8_gate_bench_suite(
         }
     }
 
-    // Part 2b: Gemma 4 Clustered Embedding Head: 32 x [128, 256] gathered from real 2048-cluster (262144 x 256 = 71.3 MB) table
     let (cl_udma_med, cl_l2_med) = {
         let total_clusters = 2048usize;
         let rows_per_cl = 128usize;
@@ -3786,7 +3720,6 @@ fn run_q8_gate_bench_suite(
 
         let mut emb = MappedRpcBuf::alloc(rpc, handle, stride)?;
         {
-            // Fill first 16 clusters with random bytes, tile across 2048 clusters (~0.1s setup)
             let slice = emb.as_mut_slice();
             let block_rows = 16 * rows_per_cl;
             let block_q = block_rows * cols;
@@ -3838,7 +3771,6 @@ fn run_q8_gate_bench_suite(
         let mut canary_bad = st_ref[4] + st_l2[4] + st_udma[4];
         let mut uflags = (st_udma[3] >> 32) as u32;
 
-        // Warmup
         for w in 0..2usize {
             let cu = make_cids(100 + 2 * w);
             let cl = make_cids(100 + 2 * w + 1);
@@ -3891,7 +3823,6 @@ fn run_q8_gate_bench_suite(
         (u_med, l_med)
     };
 
-    // Part 2c: Activation quantization overhead probe (quant_each=1 vs quant_each=0 on [2048, 256] and [2048, 2048])
     println!("\n--- Part 2c: Activation Q8 Quantization Overhead Probe (quant_each=1 - quant_each=0) ---");
     for &(label, rows, cols) in &[("quant_256", 2048usize, 256usize), ("quant_2048", 2048usize, 2048usize)] {
         let (sc_off, _t, stride, _) = q8_g32_layout(rows, cols);
@@ -3916,16 +3847,12 @@ fn run_q8_gate_bench_suite(
         println!("  {:<14} [{:4}x{:<4}] q0={:.4}ms q1={:.4}ms -> quant_delta={:+.4}ms ({:+.1} us)", label, rows, cols, m0, m1, m1 - m0, (m1 - m0) * 1e3);
     }
 
-    // Part 3: Summed 3-token draft matrix time estimates for all 3 real drafters
     println!("\n--- Part 3: Summed 3-Token Draft Matrix Estimates (from measured medians) ---");
     let get = |r: usize, c: usize| -> (f64, f64, f64) {
         let v = &res_map[&(r, c)];
         (v.udma_ms, v.l2_ms, v.udma_ms.min(v.l2_ms))
     };
 
-    // Gemma 4 E2B (per token: pre[256x3072], 3x q[1024x256], 3x o[256x1024], 1x q[2048x256],
-    // 1x o[256x2048], 8x gu[2048x256], 4x down[256x2048], centroids[2048x256], head[32x128x256];
-    // post_proj[1536x256] runs on steps 0..K-2 => 2x for K=3, 3x if full)
     let sum_g4 = |name: &str, pre_cols: usize, post_rows: usize| {
         let (pre_u, pre_l, pre_b) = get(256, pre_cols);
         let (qs_u, qs_l, qs_b) = get(1024, 256);
@@ -3936,8 +3863,6 @@ fn run_q8_gate_bench_suite(
         let (h4k_u, h4k_l, h4k_b) = get(4096, 256);
         let cl_b = cl_udma_med.min(cl_l2_med);
 
-        // Per token without post_proj:
-        // 1*pre + 3*q_slid + 3*o_slid + 10*(2048x256: 1 q_full + 8 gate/up + 1 centroids) + 5*(256x2048: 1 o_full + 4 down) + head
         let tok_u = pre_u + 3.0 * qs_u + 3.0 * os_u + 10.0 * qf_u + 5.0 * of_u + cl_udma_med;
         let tok_l = pre_l + 3.0 * qs_l + 3.0 * os_l + 10.0 * qf_l + 5.0 * of_l + cl_l2_med;
         let tok_b = pre_b + 3.0 * qs_b + 3.0 * os_b + 10.0 * qf_b + 5.0 * of_b + cl_b;
@@ -3967,7 +3892,6 @@ fn run_q8_gate_bench_suite(
     sum_g4("Gemma4-E2B", 3072, 1536);
     sum_g4("Gemma4-E4B", 5120, 2560);
 
-    // Qwen3.5-2B Q8_G32 trunk (1L): fc[2048x4096] + q[4096x2048] + 2*kv[512x2048] + o[2048x2048] + 2*gu[6144x2048] + down[2048x6144]
     {
         let (fc_u, fc_l, fc_b) = get(2048, 4096);
         let (q_u, q_l, q_b) = get(4096, 2048);
@@ -4001,9 +3925,6 @@ fn run_q8_gate_bench_suite(
     Ok(())
 }
 
-/// Exact f64 CPU reference for Q4_G32 batched GEMM:
-///   out[t * rows + r] = sum_k ((q(r, k) * f16_to_f64(scale(r, k/32))) * x[t * cols + k])
-/// computed from the dequantized Q4_G32 weights and the original f32 activations.
 fn cpu_q4_g32_gemm_f64_ref(
     mat_plain: &[u8],
     sc_off: usize,
@@ -4020,7 +3941,6 @@ fn cpu_q4_g32_gemm_f64_ref(
         .unwrap_or(4);
     let mut out = vec![0.0f64; batch * rows];
 
-    // Partition rows across worker threads (each writes disjoint columns r of out[t * rows + r])
     let chunk_rows = (rows + n_threads - 1) / n_threads;
     let partials: Vec<(usize, Vec<f64>)> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -4195,7 +4115,6 @@ fn run_hmx_bench_suite(
                 &x_all[..batch * cols],
             );
 
-            // 1. HVX reference output + canary check
             fill_output_with_canary(y_hvx_rpc, n_out);
             let p_hvx = [
                 rows as u32,
@@ -4230,7 +4149,6 @@ fn run_hmx_bench_suite(
             let y_hvx = unsafe { std::slice::from_raw_parts(y_hvx_rpc as *const f32, n_out) };
             let (hvx_mad, hvx_rms) = error_vs_f64_ref(y_hvx, &ref_f64);
 
-            // 2. HMX breakdown bench: 1 warmup + SAMPLES runs
             let p_hmx = [
                 rows as u32,
                 cols as u32,
@@ -4368,7 +4286,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let handle = rpc.open(uri)?;
     println!("Opened {uri} handle=0x{handle:016x}");
 
-    // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote (+ UDMA + HMX via env)
     let udma_flag = read_hvx_udma_env();
     let hmx_flag = read_hexagon_hmx_env();
     let init_params = [4u32, 8u32 * 1024 * 1024, udma_flag, hmx_flag];
@@ -4401,7 +4318,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         format_hmx_init_status(hmx_flag, init_out[5])
     );
 
-    // Dedicated UDMA probe + GEMV (AEGON_BENCH_UDMA=1) and/or fused GLU (AEGON_BENCH_UDMA_GLU=1) mode
     let bench_udma = std::env::var("AEGON_BENCH_UDMA")
         .ok()
         .filter(|v| !v.is_empty() && v != "0")
@@ -4562,7 +4478,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let pool = CpuPool::new(8);
     if !only_sub3 {
-    // Prepare exact Gemma 4 E4B `gate_proj` matrix [10240, 2560]
     let rows = 10240usize;
     let cols = 2560usize;
     let sc_off = q4_g32_scales_offset(rows, cols);
@@ -4578,13 +4493,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let x: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.13).sin()) * 0.7).collect();
 
-    // CPU reference
     let mut xq = vec![0i8; cols];
     let mut xsc = vec![0.0f32; cols / 32];
     let mut xsum = vec![0i32; cols / 32];
     quantize_act_q8_g32(&x, &mut xq, &mut xsc, &mut xsum);
     let mut y_ref = vec![0.0f32; rows];
-    q4_g32_gemv_pool(&pool, &mat_cpu, rows, cols, &xq, &xsc, &xsum, &mut y_ref); // warmup
+    q4_g32_gemv_pool(&pool, &mat_cpu, rows, cols, &xq, &xsc, &xsum, &mut y_ref);
     let t_cpu = Instant::now();
     for _ in 0..10 {
         q4_g32_gemv_pool(&pool, &mat_cpu, rows, cols, &xq, &xsc, &xsum, &mut y_ref);
@@ -4593,7 +4507,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cpu_gbps = (total as f64) / (cpu_ms * 1e-3) / 1e9;
     println!("CPU 8T Q4_G32 GEMV [{rows}x{cols}]: {cpu_ms:.3} ms ({cpu_gbps:.2} GB/s)");
 
-    // Copy matrix, x, y into rpcmem
     let mat_rpc = rpc.alloc_rpcmem(total)?;
     let x_rpc = rpc.alloc_rpcmem(cols * 4)?;
     let y_rpc = rpc.alloc_rpcmem(rows * 4)?;
@@ -4623,12 +4536,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     ];
 
-    // Warmup
     let warmup_p = [rows as u32, cols as u32, sc_off as u32, 2u32];
     args[2].buf.pv = warmup_p.as_ptr() as *mut c_void;
     rpc.invoke(handle, 3, 3, 2, &mut args)?;
 
-    // Timed run
     args[2].buf.pv = params.as_ptr() as *mut c_void;
     let t_wall = Instant::now();
     rpc.invoke(handle, 3, 3, 2, &mut args)?;
@@ -4658,7 +4569,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         y_dsp[worst_i], y_ref[worst_i]
     );
 
-    // Probe Batched B=32 Q4_G32 GEMM (VTCM-backed prefill throughput in GOPS!)
     {
         let batch = 32usize;
         let x_b_rpc = rpc.alloc_rpcmem(batch * cols * 4)?;
@@ -4678,7 +4588,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             RemoteArg { buf: RemoteBuf { pv: y_b_rpc.cast(), n_len: batch * rows * 4 } },
             RemoteArg { buf: RemoteBuf { pv: b_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&b_stats) } },
         ];
-        rpc.invoke(handle, 10, 3, 2, &mut b_args)?; // warmup
+        rpc.invoke(handle, 10, 3, 2, &mut b_args)?;
         let t_b = Instant::now();
         let b_iters = 10;
         let mut b_ticks = 0u64;
@@ -4706,7 +4616,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.free_rpcmem(y_b_rpc);
     }
 
-    // Probe Batched B=32 Q4_G32 GEMM for exact Gemma 4 E2B shape [6144 x 1536]
     {
         let batch = 32usize;
         let e2b_rows = 6144usize;
@@ -4749,7 +4658,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             RemoteArg { buf: RemoteBuf { pv: y_b_rpc.cast(), n_len: batch * e2b_rows * 4 } },
             RemoteArg { buf: RemoteBuf { pv: b_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&b_stats) } },
         ];
-        rpc.invoke(handle, 10, 3, 2, &mut b_args)?; // warmup
+        rpc.invoke(handle, 10, 3, 2, &mut b_args)?;
         let t_b = Instant::now();
         let b_iters = 10;
         let mut b_ticks = 0u64;
@@ -4778,7 +4687,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.free_rpcmem(y_b_rpc);
     }
 
-    // Verify single-DRAM-pass B = 2, 3, 4 speculative verify GEMM exactness + zero OOB writes across all shapes!
     for &(v_rows, v_cols, v_label) in &[
         (2560usize, 256usize, "ple_proj-256"),
         (1024usize, 1536usize, "e2b-1536"),
@@ -4800,7 +4708,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mat_v_rpc = rpc.alloc_rpcmem(v_total)?;
         unsafe { std::ptr::copy_nonoverlapping(mat_v.as_ptr(), mat_v_rpc, v_total) };
 
-        // 4 DISTINCT token inputs + CPU references
         let mut xs_v = vec![0.0f32; 4 * v_cols];
         let mut refs_v = vec![0.0f32; 4 * v_rows];
         let mut xq_v = vec![0i8; v_cols];
@@ -4860,7 +4767,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.free_rpcmem(y_v_rpc);
     }
 
-    // Probe pure-HVX Q2_G32 GEMV (Method 11) for exact Qwen4 MoE shapes [512 x 2048] and [2048 x 512]
     for &(q2_rows, q2_cols) in &[(512usize, 2048usize), (2048usize, 512usize)] {
         let q2_sc_off = q2_g32_scales_offset(q2_rows, q2_cols);
         let q2_total = q2_g32_total_bytes(q2_rows, q2_cols);
@@ -4894,7 +4800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             RemoteArg { buf: RemoteBuf { pv: y_q2_rpc.cast(), n_len: q2_rows * 4 } },
             RemoteArg { buf: RemoteBuf { pv: q2_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&q2_stats) } },
         ];
-        rpc.invoke(handle, 11, 3, 2, &mut q2_args)?; // warmup
+        rpc.invoke(handle, 11, 3, 2, &mut q2_args)?;
         let q2_iters = 50usize;
         let mut q2_ticks = 0u64;
         let mut q2_cycles = 0u64;
@@ -4929,8 +4835,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.free_rpcmem(y_q2_rpc);
     }
 
-    // Probe Zero-Shuffle Native FP16 Head-Major GQA Attention (Method 17):
-    // Oracle verification vs CPU FP32 reference (must be < 2e-3) + latency & effective GB/s!
     let attn_cases: &[(usize, usize, usize, usize, bool, usize, usize, &str)] = &[
         (8, 2, 256, 1024, false, 0, 1024, "E4B-sliding/Qwen35-2B"),
         (16, 4, 256, 1024, false, 0, 1024, "Qwen35-4B-full"),
@@ -4954,7 +4858,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             k_cpu[i] = rk * 1.1;
             v_cpu[i] = rv * 0.8;
         }
-        // Spike one token per KV head so softmax exercises both sharp peaks and tiny tail weights!
         for kvh in 0..n_kv {
             let peak_slot = if is_sliding { (start_pos + 17) % kv_cap } else { start_pos + 17 };
             let qh = &q_cpu[(kvh * (n_heads / n_kv)) * hd..(kvh * (n_heads / n_kv) + 1) * hd];
@@ -5002,7 +4905,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             RemoteArg { buf: RemoteBuf { pv: kv_hf_rpc.cast(), n_len: kv_hf_bytes } },
             RemoteArg { buf: RemoteBuf { pv: a_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&a_stats) } },
         ];
-        rpc.invoke(handle, 17, 4, 3, &mut a_args)?; // warmup
+        rpc.invoke(handle, 17, 4, 3, &mut a_args)?;
 
         a_args[3].buf.pv = run_p.as_ptr() as *mut c_void;
         let t_a = Instant::now();
@@ -5043,8 +4946,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.free_rpcmem(kv_hf_rpc);
     }
 
-    // Probe pure-HVX Q3_G32 GEMV (B=1) + Batched GEMM (B=2, 3, 4, 32) via Method 19 across all target shapes!
-    // Oracle verification against aegon_cpu::kernels::q3_g32_gemv_pool (max_abs_diff < 5e-4) + GB/s & GOPS + OOB check!
     let q3_cases: &[(usize, usize, &str)] = &[
         (1024, 1536, "e2b-1536"),
         (1024, 2048, "blk64-2048"),
@@ -5067,7 +4968,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mat_q3 = quantize_matrix_q3_g32(&w_q3, q3_rows, q3_cols);
         drop(w_q3);
 
-        // Prepare 32 distinct token inputs + CPU oracle references (first 4 distinct + cycled across 32)
         let max_b = 32usize;
         let mut xs_q3 = vec![0.0f32; max_b * q3_cols];
         let mut refs_q3 = vec![0.0f32; 4 * q3_rows];
@@ -5150,7 +5050,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 },
             ];
-            rpc.invoke(handle, 19, 3, 2, &mut q3_args)?; // warmup
+            rpc.invoke(handle, 19, 3, 2, &mut q3_args)?;
 
             q3_args[2].buf.pv = q3_run.as_ptr() as *mut c_void;
             let t_q3 = Instant::now();
@@ -5215,10 +5115,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rpc.free_rpcmem(mat_rpc);
     rpc.free_rpcmem(x_rpc);
     rpc.free_rpcmem(y_rpc);
-    } // end !only_sub3
+    }
 
-    // === Sub-3-Bit + Hadamard (FWHT + Q2_G32 + Q2_G64 + Fused Q2 GLU) ===
-    // 1. Pure-HVX FWHT Oracle & Benchmark (Method 22)
     println!("\n=== Method 22: Pure-HVX FWHT (B=64 / B=128) Oracle & Benchmark ===");
     for &(cols_h, had_log2, batch_h) in &[
         (2048usize, 6u32, 1usize),
@@ -5280,7 +5178,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.free_rpcmem(y_h_rpc);
     }
 
-    // 2. Pure-HVX Q2_G32 & Q2_G64 Trunk GEMV + Batched GEMM + Fused FWHT (Method 23)
     println!("\n=== Method 23: Pure-HVX Q2_G32 / Q2_G64 Trunk GEMV & GEMM + FWHT Oracle & Benchmark ===");
     let q2_shapes: &[(&str, bool, usize, usize, u32, &[usize])] = &[
         ("Q2_G32_512_odd_h6",  false,   513,   512, 6, &[1, 2, 3, 4, 8]),
@@ -5439,7 +5336,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.free_rpcmem(y_q2_rpc);
     }
 
-    // 3. Fused Q2_G32 / Q2_G64 Gate+Up+GLU+FWHT+Quant+Down Oracle & Benchmark (Method 24)
     println!("\n=== Method 24: Fused Q2 Gate+Up+GLU+FWHT+Quant+Down Oracle & Benchmark ===");
     let glu_cases: &[(&str, bool, bool, usize, usize, u32, u32)] = &[
         ("Q2_G32_GeGLU_h6",  false, false,  2048, 1024, 6, 6),
@@ -5558,13 +5454,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "DSP 4-HVX Fused GLU [{label:<17}] [{hs}->{inter}->{hs}]: {:.3} ms -> {gbps:5.2} GB/s  max_abs_diff={max_diff:.6}",
             dsp_s * 1e3
         );
-        // Two-stage Q2 GEMV -> GLU (hvx_gelu_tanh via x*sigmoid_fast(2u)) -> FWHT -> Q8_G32
-        // re-quant -> down GEMV compares DSP f16 activation scales (x_sc_hf = f16(0.5*scale))
-        // and fast GeLU against the CPU f32-scale / exact f32::tanh reference. Even sub-1e-3
-        // deltas from f16 x_sc rounding or fast-tanh vs f32::tanh occasionally flip an
-        // intermediate int8 Q8_G32 bucket by +/-1 after FWHT, adding up to ~1e-2 at the down
-        // projection output (verified via hvx_host_verify op=5: Q2_G32_GeGLU_h6 drops from
-        // 7.52e-3 to 8e-6 when the reference uses the same f16 x_sc + hvx_gelu_tanh).
         if max_diff >= 1.5e-2 {
             return Err(format!("Fused Q2 GLU oracle failed on {label}: max_abs_diff={max_diff:.6}").into());
         }

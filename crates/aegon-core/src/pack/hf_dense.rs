@@ -1,5 +1,3 @@
-//! Packing the GQA families from safetensors.
-
 use super::*;
 
 pub(super) fn estimate_hf_gqa_dense_plan(
@@ -70,7 +68,7 @@ pub(super) fn estimate_hf_gqa_dense_plan(
         None
     };
 
-    let mut tensor_count = 2usize; // token_embd + output_norm
+    let mut tensor_count = 2usize;
     let mut est_total = if profile == PackProfile::Bf16 {
         let mut t = shards
             .info("model.embed_tokens.weight")
@@ -98,7 +96,7 @@ pub(super) fn estimate_hf_gqa_dense_plan(
         }
         t
     };
-    est_total += (cfg.hidden_size as u64) * 4; // output_norm
+    est_total += (cfg.hidden_size as u64) * 4;
 
     let n_moe_layers = cfg
         .moe
@@ -129,7 +127,7 @@ pub(super) fn estimate_hf_gqa_dense_plan(
     for l in 0..cfg.num_hidden_layers {
         let pfx = format!("model.layers.{l}");
         let kind = cfg.layer_kind(l);
-        tensor_count += 2; // attn_norm + post_attention_norm
+        tensor_count += 2;
         est_total += (cfg.hidden_size as u64) * 8;
         if cfg.conv_mix.as_ref().is_some_and(|m| m.sandwich_norm) {
             tensor_count += 2;
@@ -196,7 +194,7 @@ pub(super) fn estimate_hf_gqa_dense_plan(
             if let Some(moe) = cfg.moe.as_ref().filter(|_| cfg.is_moe_layer(l)) {
                 est_total += (moe.num_experts as u64) * (cfg.hidden_size as u64) * 4;
                 est_total += (moe.num_experts as u64) * 4;
-                tensor_count += 2; // router + bias
+                tensor_count += 2;
                 if moe.shared_intermediate > 0 {
                     est_total += est_fixed(&format!("{pfx}.mlp.shared_experts.gate_proj.weight"));
                     est_total += est_fixed(&format!("{pfx}.mlp.shared_experts.up_proj.weight"));
@@ -603,7 +601,6 @@ pub(super) fn pack_from_hf_gqa_dense(
             (0, 0, ExpertDType::Q2G32, false)
         };
 
-    // Stage 3 Pass 1 (GqaDense-MoE): shared sensitivity scan + MCKP allocator, or data-free test hook.
     let mixed_plan: Option<MixedAllocPlan> = if copy_experts_af.is_none()
         && use_aegon_expert_records
         && let Some(moe) = cfg.moe.as_ref()

@@ -3,9 +3,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Replace the placeholder body of `aegon_sdot4_acc(uint, uint, int)` in disassembled SPIR-V 1.6
-/// with hardware `OpSDotAccSat %int %vx %vy %va PackedVectorFormat4x8Bit`, matching the exact
-/// declared `OpFunctionParameter` IDs so operand order is 100% deterministic.
 fn patch_dp4a_spirv_asm(asm: &str) -> String {
     assert!(
         asm.contains("OpCapability Shader"),
@@ -57,7 +54,6 @@ fn patch_dp4a_spirv_asm(asm: &str) -> String {
                 out.push('\n');
                 in_fn = false;
             }
-            // Drop placeholder instructions inside aegon_sdot4_acc
             continue;
         }
         out.push_str(line);
@@ -200,7 +196,6 @@ fn main() {
         assert!(val_status.success(), "spirv-val failed for {name}.spv");
     }
 
-    // Build Vulkan 1.1 shaders (KV handoff + unified bit-exact verify/decode + GPU argmax)
     for name in [
         "vk_kv_export_vhf",
         "vk_kv_import_vhf",
@@ -271,7 +266,6 @@ fn main() {
         assert!(val_status.success(), "spirv-val failed for {name}.spv");
     }
 
-    // Build SPIR-V 1.6 hardware INT8 DP4A verify kernels
     for name in [
         "vk_q3g32_verify_dp4a",
         "vk_q3g32_verify_dp4a_glu",
@@ -335,7 +329,6 @@ fn main() {
         assert!(st.success(), "spirv-val failed for {name}.spv");
     }
 
-    // Build Vulkan 1.2 native FP16 (f16vec4) compute shaders
     for name in [
         "vk_q4_gemm_f16",
         "vk_q4_gemv_f16",
@@ -363,7 +356,6 @@ fn main() {
         assert!(val_status.success(), "spirv-val failed for {name}.spv");
     }
 
-    // Build SPIR-V 1.6 hardware INT8 DP4A shaders (OpSDotAccSat)
     for name in [
         "vk_q4_gemm_dp4a",
         "vk_q4_gemm_dp4a_tiled",

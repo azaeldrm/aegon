@@ -1,5 +1,3 @@
-//! Q8 K/V attention dispatch, soft cap and argmax.
-
 use super::*;
 
 pub const ATTN_Q8_SPLIT_MIN: u32 = 64;
@@ -45,7 +43,6 @@ pub fn attn_q8_splits(n: u32, split_min: u32, max_split: u32) -> u32 {
 
 #[inline]
 pub fn attn_q8_spec_gh(g: u32, heads_per_wg: u32) -> (usize, u32) {
-    // Never 8: on Adreno 750 that variant gives wrong sums and is 2x slower.
     let target = g.min(heads_per_wg.clamp(1, 4));
     if target <= 1 {
         (0, 1)
@@ -68,14 +65,11 @@ pub fn attn_q8_spec_hd(hd: u32) -> Option<usize> {
 }
 
 impl VkContext {
-    /// Shared split-K attention scratch buffer (~4 MiB) owned by `VkContext`.
     #[inline]
     pub fn attn_scratch_buf(&self) -> &VkBuf {
         &self.attn_scratch_buf
     }
 
-    /// Dispatch Q8_G32 attention with device policy (`AEGON_VK_ATTN`, split/head settings)
-    /// and optional per-call split cap (e.g. `Some(1)` for prefill batches).
     pub fn dispatch_attn_q8(
         &self,
         q_buf: &VkBuf,
@@ -93,7 +87,6 @@ impl VkContext {
         self.dispatch_attn_q8_with(q_buf, kv_buf, gate_buf, out_buf, pc, batch, cfg)
     }
 
-    /// Dispatch Q8_G32 attention with an explicit `AttnQ8Config` (used by tests & benchmarks).
     pub fn dispatch_attn_q8_with(
         &self,
         q_buf: &VkBuf,
@@ -279,7 +272,6 @@ impl VkContext {
         Ok(())
     }
 
-    /// Dispatch GPU softcap (`tanh(clamp(v * inv_cap, -20, 20)) * cap`), in-place or out-of-place.
     pub fn cmd_softcap(
         &self,
         in_buf: &VkBuf,
@@ -303,9 +295,6 @@ impl VkContext {
         )
     }
 
-    /// Dispatch 2-stage GPU ArgMax with exact first-index-wins tie-breaking and optional softcapping.
-    /// `part_val_buf` and `part_idx_buf` must hold at least `batch * 256` floats/u32s.
-    /// Writes `batch` winning u32 token IDs to `out_ids_buf[out_u32_off .. out_u32_off + batch]`.
     pub fn cmd_argmax(
         &self,
         logits_buf: &VkBuf,

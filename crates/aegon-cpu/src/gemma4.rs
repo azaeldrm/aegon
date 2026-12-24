@@ -1,6 +1,3 @@
-//! Gemma 4 E4B (Text Decoder) exact CPU inference engine.
-//! Serves as both the bit-exact verification oracle for Hexagon/Vulkan and a fast ARM64 `dotprod` backend.
-
 use std::sync::Arc;
 
 use aegon_core::config::{Gemma4Config, LayerType};
@@ -107,7 +104,6 @@ pub struct Gemma4CpuModel {
     ple_proj_norm: Vec<f32>,
     ple_model_proj_had: u32,
     layers: Vec<LayerWeightsRef>,
-    /// Precomputed RoPE inv_freq for sliding (`head_dim/2`) and full (`global_head_dim/2`).
     inv_freq_sliding: Vec<f32>,
     inv_freq_full: Vec<f32>,
 }
@@ -207,13 +203,11 @@ impl Gemma4CpuModel {
             });
         }
 
-        // Sliding RoPE inv_freq: standard 1 / theta^(2k / head_dim)
         let half_s = cfg.head_dim / 2;
         let inv_freq_sliding: Vec<f32> = (0..half_s)
             .map(|k| 1.0 / cfg.rope_theta_sliding.powf((2 * k) as f32 / cfg.head_dim as f32))
             .collect();
 
-        // Full RoPE inv_freq: proportional RoPE (first `rope_angles` rotate with denominator `global_head_dim`, rest 0.0 -> NoPE)
         let half_f = cfg.global_head_dim / 2;
         let rope_angles = ((cfg.partial_rotary_factor_full * cfg.global_head_dim as f32) / 2.0) as usize;
         let inv_freq_full: Vec<f32> = (0..half_f)
@@ -239,7 +233,6 @@ impl Gemma4CpuModel {
         })
     }
 
-    /// Look up the target token embedding scaled by `sqrt(hidden_size)`, matching Gemma 4's input scaling.
     pub fn embed_token_scaled(&self, token_id: u32, out: &mut [f32]) -> Result<(), String> {
         let hs = self.cfg.hidden_size;
         if out.len() != hs {
@@ -256,7 +249,6 @@ impl Gemma4CpuModel {
         Ok(())
     }
 
-    /// Index of the last non-shared sliding-attention KV owner layer.
     pub fn last_sliding_kv_layer(&self) -> Option<usize> {
         let first_shared = self.cfg.first_kv_shared_layer();
         (0..first_shared)
@@ -264,7 +256,6 @@ impl Gemma4CpuModel {
             .find(|&l| self.cfg.layer_types[l] == LayerType::Sliding)
     }
 
-    /// Index of the last non-shared full-attention KV owner layer.
     pub fn last_full_kv_layer(&self) -> Option<usize> {
         let first_shared = self.cfg.first_kv_shared_layer();
         (0..first_shared)
@@ -273,13 +264,11 @@ impl Gemma4CpuModel {
     }
 }
 
-/// Per-layer KV cache (only allocated for the non-shared producer layers `0..first_kv_shared_layer`).
 struct LayerKvCache {
     is_sliding: bool,
-    capacity: usize, // sliding_window for sliding, max_ctx for full
+    capacity: usize,
     n_kv_heads: usize,
     head_dim: usize,
-    /// Layout: `[slot, n_kv_heads, head_dim]`
     k: Vec<f32>,
     v: Vec<f32>,
 }
@@ -319,7 +308,6 @@ const _: () = assert!(
     "GEMMA4_CPU_VERIFY_MAX_B must lie within speculative verify range 2..=MAX_DRAFT_K+1"
 );
 
-/// Lazily allocated scratch buffers for batched speculative verification (`B = 2..=4`).
 struct Gemma4VerifyScratch {
     h: Vec<f32>,
     norm: Vec<f32>,
@@ -340,8 +328,6 @@ struct Gemma4VerifyScratch {
     act_sc: Vec<f32>,
     act_sum: Vec<i32>,
     logits: Vec<f32>,
-    /// Per non-shared layer backup of overwritten sliding-window KV slots for `t = 1..B`.
-    /// Empty for full-attention layers. For sliding layers: `[(k_slot, v_slot); GEMMA4_CPU_VERIFY_MAX_B - 1]`.
     kv_backup_k: Vec<Vec<f32>>,
     kv_backup_v: Vec<Vec<f32>>,
 }
@@ -405,10 +391,9 @@ pub struct Gemma4CpuSession {
     pub pos: usize,
     kv_caches: Vec<LayerKvCache>,
 
-    // Reusable scratch buffers
     h: Vec<f32>,
     norm_buf: Vec<f32>,
-    ple_all: Vec<f32>, // [num_layers * ple_dim]
+    ple_all: Vec<f32>,
     ple_tok: Vec<f32>,
     q_buf: Vec<f32>,
     k_buf: Vec<f32>,
@@ -425,7 +410,6 @@ pub struct Gemma4CpuSession {
     sin_s: Vec<f32>,
     cos_f: Vec<f32>,
     sin_f: Vec<f32>,
-    // Quantized activation scratch (sized to max(hidden, intermediate))
     rot_buf: Vec<f32>,
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
@@ -514,8 +498,6 @@ impl Gemma4CpuSession {
         self.verify_last_batch_len = 0;
     }
 
-    /// Post-`final_norm` hidden state for row `row` of the last `forward_verify_batch`, or
-    /// `row == 0` after `forward_token(_, true)` / `prefill_tokens`.
     pub fn verify_hidden(&self, row: usize) -> &[f32] {
         let hs = self.model.cfg.hidden_size;
         assert!(
@@ -526,8 +508,6 @@ impl Gemma4CpuSession {
         &self.verify_hidden_buf[row * hs..(row + 1) * hs]
     }
 
-    /// Read K and V of the last non-shared sliding layer and last non-shared full layer for
-    /// positions `[from, to)`, laid out as f32 `[slot, kv_heads, head_dim]`.
     pub fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
         if from > to {
             return Err(format!("read_mtp_kv: invalid range [{from}, {to})"));
@@ -590,8 +570,6 @@ impl Gemma4CpuSession {
             && self.pos + batch_len <= self.max_ctx
     }
 
-    /// Roll back the session position to `new_pos` (must be `<= self.pos`).
-    /// For sliding-window layers, positions evicted past `sliding_window` cannot be recovered.
     pub fn rollback_pos(&mut self, new_pos: usize) {
         assert!(
             new_pos <= self.pos,
@@ -601,17 +579,14 @@ impl Gemma4CpuSession {
         self.pos = new_pos;
     }
 
-    /// Post-`final_norm` hidden state from the most recent `forward_token(_, true)`.
     pub fn last_hidden(&self) -> &[f32] {
         &self.norm_buf
     }
 
-    /// Pre-`final_norm` hidden state from the most recent `forward_token`.
     pub fn last_hidden_pre_norm(&self) -> &[f32] {
         &self.h
     }
 
-    /// Read-only view of a KV-owner layer's cache (`layer_idx < first_kv_shared_layer`).
     pub fn kv_layer_view(&self, layer_idx: usize) -> Option<KvCacheView<'_>> {
         let kv = self.kv_caches.get(layer_idx)?;
         Some(KvCacheView {
@@ -625,8 +600,6 @@ impl Gemma4CpuSession {
         })
     }
 
-    /// Read-only views of the target's last non-shared `(sliding_kv, full_kv)` caches,
-    /// used by the Gemma 4 Assistant MTP drafter.
     pub fn shared_kv_views(&self) -> Result<(KvCacheView<'_>, KvCacheView<'_>), String> {
         let sl_idx = self
             .model
@@ -668,9 +641,6 @@ impl Gemma4CpuSession {
         self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
     }
 
-    /// Run one token at `self.pos`, advancing `self.pos += 1`.
-    /// When `compute_logits == false` (intermediate prefill tokens), layers `>= first_kv_shared_layer`
-    /// and `lm_head` are skipped since KV-shared layers never write to KV caches!
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         self.forward_row(PrefillRow::Token(token_id), compute_logits)
     }
@@ -684,7 +654,6 @@ impl Gemma4CpuSession {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
 
-        // 1. Token embedding * sqrt(hidden_size), or ready image row as-is.
         let ple_token_id = match row {
             PrefillRow::Token(token_id) => {
                 model.weights.lookup_row_f32("embed", token_id as usize, &mut self.h)?;
@@ -700,7 +669,6 @@ impl Gemma4CpuSession {
             }
         };
 
-        // 2. Per-Layer Embeddings (PLE): token lookup (id 0 for images) + model projection of `self.h`
         let ple_dim = cfg.hidden_size_per_layer_input;
         if ple_dim > 0 {
             model.weights.lookup_row_f32("ple", ple_token_id as usize, &mut self.ple_tok)?;
@@ -709,7 +677,6 @@ impl Gemma4CpuSession {
                 *v *= tok_scale;
             }
 
-            // Context projection: ple_model_proj(inputs_embeds) * (1 / sqrt(hidden_size))
             prep_act_rot(
                 &self.h[..hs],
                 model.ple_model_proj_had,
@@ -749,7 +716,6 @@ impl Gemma4CpuSession {
             }
         }
 
-        // 3. Precompute RoPE cos/sin for this position
         let pos_f = pos as f32;
         for (i, &inv_f) in model.inv_freq_sliding.iter().enumerate() {
             let ang = pos_f * inv_f;
@@ -762,7 +728,6 @@ impl Gemma4CpuSession {
             self.sin_f[i] = ang.sin();
         }
 
-        // 4. Transformer layers (skip KV-shared layers >= first_kv_shared_layer when compute_logits == false!)
         let max_layers = if compute_logits {
             cfg.num_hidden_layers
         } else {
@@ -780,7 +745,6 @@ impl Gemma4CpuSession {
             let shared = cfg.is_kv_shared(l);
             let kv_idx = cfg.kv_cache_layer(l);
 
-            // --- Attention Block ---
             rmsnorm(&self.h, &lw.in_norm, cfg.rms_norm_eps, &mut self.norm_buf);
             prep_act_rot(
                 &self.norm_buf[..hs],
@@ -796,7 +760,6 @@ impl Gemma4CpuSession {
                 &self.norm_buf[..hs]
             };
 
-            // Q projection
             let q_view = model.weights.matrix(&lw.q_name)?;
             gemv_view_pool(
                 &self.pool,
@@ -808,7 +771,6 @@ impl Gemma4CpuSession {
                 &mut self.q_buf[..q_dim],
             );
 
-            // Q norm + RoPE per head
             let (cos, sin) = if is_sliding {
                 (&self.cos_s[..hd / 2], &self.sin_s[..hd / 2])
             } else {
@@ -822,7 +784,6 @@ impl Gemma4CpuSession {
                 sl.copy_from_slice(&head_tmp);
             }
 
-            // K, V projections + norms + RoPE + KV cache write (only for non-shared layers!)
             if !shared {
                 let k_view = model.weights.matrix(lw.k_name.as_ref().unwrap())?;
                 let v_view = model.weights.matrix(lw.v_name.as_ref().unwrap())?;
@@ -858,7 +819,6 @@ impl Gemma4CpuSession {
                 self.kv_caches[kv_idx].write_pos(pos, &self.k_buf[..kv_dim], &self.v_buf[..kv_dim]);
             }
 
-            // GQA Attention (Gemma 4 scaling = 1.0!)
             let kv_cache = &self.kv_caches[kv_idx];
             let start_pos = if is_sliding && pos + 1 > kv_cache.capacity {
                 pos + 1 - kv_cache.capacity
@@ -885,13 +845,11 @@ impl Gemma4CpuSession {
                     for d in 0..hd {
                         dot += qh[d] * kh[d];
                     }
-                    // Gemma 4 attention scaling = 1.0
                     self.scores_buf[t] = dot;
                     if dot > max_s {
                         max_s = dot;
                     }
                 }
-                // Softmax
                 let mut sum_exp = 0.0f32;
                 for t in 0..seq_len {
                     let e = (self.scores_buf[t] - max_s).exp();
@@ -916,7 +874,6 @@ impl Gemma4CpuSession {
                 }
             }
 
-            // O projection + post_attention_layernorm + residual
             prep_act_rot(
                 &self.attn_out[..q_dim],
                 lw.o_had,
@@ -945,7 +902,6 @@ impl Gemma4CpuSession {
                 self.h[i] += self.norm_buf[i];
             }
 
-            // --- MLP (GeGLU) Block ---
             rmsnorm(&self.h, &lw.pre_ffn_norm, cfg.rms_norm_eps, &mut self.norm_buf);
             prep_act_rot(
                 &self.norm_buf[..hs],
@@ -1012,7 +968,6 @@ impl Gemma4CpuSession {
                 self.h[i] += self.norm_buf[i];
             }
 
-            // --- PLE Residual Injection ---
             if ple_dim > 0 {
                 prep_act_rot(
                     &self.h[..hs],
@@ -1070,7 +1025,6 @@ impl Gemma4CpuSession {
                 }
             }
 
-            // --- Layer Scalar ---
             if lw.scalar != 1.0 {
                 for v in &mut self.h {
                     *v *= lw.scalar;
@@ -1078,7 +1032,6 @@ impl Gemma4CpuSession {
             }
         }
 
-        // 5. Final RMSNorm + tied LM head + logit softcapping
         if compute_logits {
             rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
             self.verify_hidden_buf[..hs].copy_from_slice(&self.norm_buf);
@@ -1114,9 +1067,6 @@ impl Gemma4CpuSession {
         Ok(())
     }
 
-    /// Batched speculative verification for `B = 1..=4` tokens, reading each weight matrix once
-    /// across all `B` tokens and producing bit-for-bit identical logits, hidden states, and KV
-    /// cache to sequential `forward_token` calls.
     pub fn forward_verify_batch(
         &mut self,
         tokens: &[u32],
@@ -1161,7 +1111,6 @@ impl Gemma4CpuSession {
             .unwrap_or_else(|| Box::new(Gemma4VerifyScratch::new(cfg, &self.kv_caches)));
 
         let res = (|| -> Result<(), String> {
-            // 1. Token embeddings * sqrt(hidden_size)
             let embed_scale = (hs as f32).sqrt();
             for (t, &tok) in tokens.iter().enumerate() {
                 let ht = &mut scratch.h[t * hs..(t + 1) * hs];
@@ -1171,7 +1120,6 @@ impl Gemma4CpuSession {
                 }
             }
 
-            // 2. Per-Layer Embeddings (PLE)
             if ple_dim > 0 {
                 let tok_scale = (ple_dim as f32).sqrt();
                 for (t, &tok) in tokens.iter().enumerate() {
@@ -1226,7 +1174,6 @@ impl Gemma4CpuSession {
                 }
             }
 
-            // 3. Precompute RoPE cos/sin for positions start_pos..start_pos + b
             let half_s = cfg.head_dim / 2;
             let half_f = cfg.global_head_dim / 2;
             let mut cos_s_b = vec![0.0f32; b * half_s];
@@ -1250,7 +1197,6 @@ impl Gemma4CpuSession {
             let max_hd = cfg.head_dim.max(cfg.global_head_dim);
             let mut head_tmp = vec![0.0f32; max_hd];
 
-            // 4. Transformer layers
             for l in 0..cfg.num_hidden_layers {
                 let lw = &model.layers[l];
                 let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
@@ -1322,7 +1268,6 @@ impl Gemma4CpuSession {
                     );
                 }
 
-                // Per-token Q/K norm + RoPE + KV write (with sliding backup) + causal GQA
                 let gqa_group = n_heads / n_kv;
                 let kv_stride = n_kv * hd;
                 for t in 0..b {
@@ -1434,7 +1379,6 @@ impl Gemma4CpuSession {
                     }
                 }
 
-                // O projection + post_attention_layernorm + residual
                 prep_act_rot_batch(
                     &scratch.attn_out[..b * q_dim],
                     b,
@@ -1473,7 +1417,6 @@ impl Gemma4CpuSession {
                     }
                 }
 
-                // MLP (GeGLU)
                 for t in 0..b {
                     rmsnorm(
                         &scratch.h[t * hs..(t + 1) * hs],
@@ -1561,7 +1504,6 @@ impl Gemma4CpuSession {
                     }
                 }
 
-                // PLE residual injection
                 if ple_dim > 0 {
                     prep_act_rot_batch(
                         &scratch.h[..b * hs],
@@ -1635,7 +1577,6 @@ impl Gemma4CpuSession {
                     }
                 }
 
-                // Layer scalar
                 if lw.scalar != 1.0 {
                     for v in &mut scratch.h[..b * hs] {
                         *v *= lw.scalar;
@@ -1643,7 +1584,6 @@ impl Gemma4CpuSession {
                 }
             }
 
-            // 5. Final RMSNorm + tied LM head + logit softcapping
             for t in 0..b {
                 rmsnorm(
                     &scratch.h[t * hs..(t + 1) * hs],
@@ -1700,8 +1640,6 @@ impl Gemma4CpuSession {
         res
     }
 
-    /// Commit `keep_tokens` (`1..=batch_len`) from the last `forward_verify_batch`, restoring any
-    /// overwritten sliding-window KV slots for rejected positions `keep_tokens..batch_len`.
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         if batch_len == 0 || batch_len != self.verify_last_batch_len {
             return Err(format!(
@@ -1825,7 +1763,6 @@ impl KvStateHandoff for Gemma4CpuSession {
             ));
         }
 
-        // Validate all layers before mutating any state.
         for (l, (ls, cache)) in st.layers.iter().zip(self.kv_caches.iter()).enumerate() {
             let LayerState::Kv(src) = ls else {
                 return Err(format!("gemma4 cpu import: layer {l} is not LayerState::Kv"));

@@ -1,5 +1,3 @@
-//! The session: creation, reset, memory checks, prefill and speculative verify entry points.
-
 use super::*;
 
 pub struct Qwen4MoeVulkanSession {
@@ -10,7 +8,7 @@ pub struct Qwen4MoeVulkanSession {
     pub(super) state_buf: VkBuf,
     pub(super) kv_bufs: Vec<VkBuf>,
     pub(super) act_buf: VkBuf,
-    pub(super) io_buf: VkBuf, // [h_streams(8192), router_logits(256), sh_dot(16), exp_w(16), hidden(2048), logits(vocab)]
+    pub(super) io_buf: VkBuf,
     pub(super) expert_cache: VkExpertCache,
     pub(super) lookahead: bool,
     pub(super) grouped_plan: GroupedPlan,
@@ -21,12 +19,10 @@ pub struct Qwen4MoeVulkanSession {
     pub(super) prefill_last_preds: Vec<Vec<(u32, f32)>>,
     pub(super) recording_prefill_preds: bool,
     pub(super) ple_state: Option<PleState>,
-    // Lazily allocated speculative verify workspace & rollback snapshots (each snap VkBuf <= 63 MiB!)
     verify_ws: Option<BatchWorkspace>,
     pub(super) verify_snap_bufs: Vec<VkBuf>,
     pub(super) verify_ple_snaps: Vec<PleState>,
     pub(super) verify_ple_snaps_valid: bool,
-    // f32 offsets inside act_buf
     pub(super) off_h_streams: u32,
     pub(super) off_hc_norm: u32,
     pub(super) off_hc_down_inj: u32,
@@ -73,7 +69,6 @@ pub struct Qwen4MoeVulkanSession {
     pub(super) vk_prof_dec_assigns: [u64; 4],
     pub(super) total_routed_assignments: u64,
     pub(super) total_unique_expert_reads: u64,
-    // PLE CPU scratch
     pub(super) h_streams_host: Vec<f32>,
     pub(super) emb_tmp: Vec<f32>,
     pub(super) ple_emb: Vec<f32>,
@@ -205,7 +200,6 @@ impl Qwen4MoeVulkanSession {
         let trunk_pinned = model_trunk_pinned
             .saturating_add(act_bytes as u64)
             .saturating_add(io_bytes as u64);
-        // Reserve space for the 3 lazy DeltaNet verify snapshot buffers when speculative verify is on.
         let verify_snap_reserve = if speculative_wanted && model.state_total_f32 > 0 {
             3u64.saturating_mul(state_bytes.max(256) as u64)
         } else {
@@ -222,7 +216,6 @@ impl Qwen4MoeVulkanSession {
             model_trunk_pinned,
         );
 
-        // Plan and validate the hard pinned ceiling BEFORE allocating any session VkBufs.
         let cache_layout = VkExpertCache::compute_layout_and_plan(
             model.vk.is_uma,
             model.max_expert_bytes,
@@ -440,7 +433,6 @@ impl Qwen4MoeVulkanSession {
         }
     }
 
-    /// Opt-in debug calibration capture into `dir` (equivalent to `AEGON_CAL_DUMP=<dir>`).
     pub fn enable_cal_dump(&mut self, dir: &Path) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let writer = CalDumpWriter::create(
@@ -450,7 +442,6 @@ impl Qwen4MoeVulkanSession {
             cfg.num_experts_per_tok,
             cfg.num_experts,
         )?;
-        // Drop any cached verify workspace so it reallocates with full `io_hidden_f32` if used.
         if let Some(ws) = self.verify_ws.take() {
             ws.free(&self.model.vk);
         }
@@ -458,7 +449,6 @@ impl Qwen4MoeVulkanSession {
         Ok(())
     }
 
-    /// Flush calibration dump streams and return the captured token count (or 0 if disabled).
     pub fn flush_cal_dump(&mut self) -> Result<u64, String> {
         if let Some(cal) = &mut self.cal_dump {
             cal.flush()?;
@@ -477,13 +467,11 @@ impl Qwen4MoeVulkanSession {
         }
     }
 
-    /// Returns detailed `ExpertCache` statistics (hits, misses, evictions, promotions, prefetch metrics).
     #[inline]
     pub fn cache_stats(&self) -> CacheStats {
         self.expert_cache.stats()
     }
 
-    /// Returns `(cache_hits, cache_misses, total_routed_assignments, total_unique_expert_reads)`.
     #[inline]
     pub fn expert_cache_stats(&self) -> (u64, u64, u64, u64) {
         let st = self.expert_cache.stats();
@@ -495,8 +483,6 @@ impl Qwen4MoeVulkanSession {
         )
     }
 
-    /// Returns whether batched speculative verification of `batch_len` tokens (`1..=4`) can roll back
-    /// cleanly with zero layer replay.
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
         batch_len >= 1
@@ -505,7 +491,6 @@ impl Qwen4MoeVulkanSession {
             && self.model.cfg.ple_layers.len() <= 1
     }
 
-    /// Total pinned Vulkan buffer bytes currently held by this session + its model.
     #[inline]
     pub fn pinned_bytes(&self) -> u64 {
         let kv: u64 = self.kv_bufs.iter().map(|b| b.size as u64).sum();
@@ -528,9 +513,6 @@ impl Qwen4MoeVulkanSession {
             .saturating_add(ws_bytes)
     }
 
-    /// Between-turn headroom re-check (shrinks reclaimable T2 chunks under pressure; never frees
-    /// T1 slabs per token; logs a warning if live `MemAvailable` remains below
-    /// [`TURN_HEADROOM_MIN_BYTES`] or pinned exceeds cap).
     fn recheck_turn_headroom(&self) {
         let pinned = self.pinned_bytes();
         let _ = self.expert_cache.check_t2_pressure_now(pinned);
@@ -553,8 +535,6 @@ impl Qwen4MoeVulkanSession {
         }
     }
 
-    /// Batched expert-grouped Vulkan MoE prefill (`B = 32` default; override via
-    /// `AEGON_VK_MOE_PREFILL_B` in `1..=64`). Computes logits only for the final token.
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         if tokens.is_empty() {
             return Ok(());
@@ -630,10 +610,6 @@ impl Qwen4MoeVulkanSession {
         res
     }
 
-    /// Batched multi-token speculative verification (`tokens.len() in 1..=4`):
-    /// Shares expert reads across all draft tokens via the grouped MoE runner, returns ALL
-    /// `tokens.len()` logit vectors, and snapshots DeltaNet + Conv1D + PLE state after `t = 0..b-2`
-    /// so `commit_verify(batch_len, keep_tokens)` rolls back with ZERO layer replay!
     pub fn forward_verify_batch(
         &mut self,
         tokens: &[u32],
@@ -662,24 +638,18 @@ impl Qwen4MoeVulkanSession {
         }
         if self.verify_snap_bufs.is_empty() && model.state_total_f32 > 0 {
             let state_bytes = (model.state_total_f32 * 4).max(256);
-            // 3 separate VkBufs (<= 63 MiB each, strictly under mobile 128 MiB storage limit!)
             for _ in 0..(VMAX - 1) {
                 self.verify_snap_bufs
                     .push(model.vk.alloc_buffer(state_bytes, true)?);
             }
         }
 
-        // Temporarily take `verify_ws` out so `run_batch_chunk` can borrow `&mut self` cleanly.
         let ws = self.verify_ws.take().unwrap();
         let res = self.run_batch_chunk(&ws, tokens, LogitsMode::All, true, Some(logits_out));
         self.verify_ws = Some(ws);
         res
     }
 
-    /// Commit `keep_tokens` (`1..=batch_len`) from the just-completed `forward_verify_batch`.
-    /// - When `keep_tokens == batch_len` (all drafts accepted): zero-cost no-op.
-    /// - When `keep_tokens < batch_len`: restores DeltaNet + Conv1D + PLE state from snapshot
-    ///   `keep_tokens - 1` and rolls `self.pos` back (FullAttn KV slots `0..pos0+keep_tokens` are exact).
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         if keep_tokens == 0 || keep_tokens > batch_len {
             return Err(format!(
@@ -717,7 +687,6 @@ impl Qwen4MoeVulkanSession {
 
 impl Drop for Qwen4MoeVulkanSession {
     fn drop(&mut self) {
-        // Snapshot live stats before teardown cancellation so Drop doesn't distort counters.
         let st = self.expert_cache.stats();
         let les = self.expert_cache.les_stats;
         let t1_prot = self.expert_cache.cache.pred_protected_count();
@@ -727,7 +696,6 @@ impl Drop for Qwen4MoeVulkanSession {
             .as_ref()
             .map(|t| t.pred_protected_count())
             .unwrap_or(0);
-        // Stop/drain all async prefetch workers BEFORE freeing any buffers or dropping model mmap!
         self.expert_cache.cancel_all_prefetches();
         if self.profile && self.prof_tokens > 0 {
             let n = self.prof_tokens as f64;
@@ -908,7 +876,7 @@ fn compute_single_act_offsets(
     let off_hc_down_inj = cur; cur = align16(cur + (lr + hc_count) as u32);
     let off_hc_down_act = cur; cur = align16(cur + lr as u32);
     let off_exp_w = cur; cur = align16(cur + 16);
-    let off_hc_inj = cur; cur = align16(cur + 16); // Guaranteed at off_exp_w + 16 for fused mode=5!
+    let off_hc_inj = cur; cur = align16(cur + 16);
     assert_eq!(
         off_hc_inj,
         off_exp_w + 16,

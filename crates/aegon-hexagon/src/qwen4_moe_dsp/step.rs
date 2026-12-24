@@ -1,5 +1,3 @@
-//! One token at a time: layer start, MoE step and logits.
-
 use super::*;
 
 impl Qwen4MoeHexagonSession {
@@ -59,8 +57,6 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    /// Compute the token-only part of the n-gram step for `tokens` on another thread while layer 0 runs.
-    /// Until the result is taken or dropped, nothing else may use `self.pool`.
     pub(super) fn start_ngram_prep(&self, tokens: &[u32]) -> NgramAhead {
         let first = self.model.ple_weights.iter().position(|w| w.is_some());
         let (Some(layer), Some(st)) = (first, &self.ple_state) else { return NgramAhead(None) };
@@ -68,7 +64,6 @@ impl Qwen4MoeHexagonSession {
         NgramAhead(Some(std::thread::spawn(move || {
             let cfg = &model.cfg;
             let ple_w = model.ple_weights[layer].as_ref().ok_or("missing PLE weights")?;
-            // The rows are scattered over gigabytes. Ask for all of them before waiting for the first.
             let mut p = prev;
             for &tok in &tokens {
                 for row in ngram_rows(cfg, tok, p) {
@@ -85,7 +80,6 @@ impl Qwen4MoeHexagonSession {
         })))
     }
 
-    /// The results of `start_ngram_prep`, or the same work done now for any further n-gram layer.
     pub(super) fn ngram_prep(&self, ahead: &mut NgramAhead, tokens: &[u32], ple_w: &PleLayerWeights) -> Result<Vec<NgramPrep>, String> {
         let t = moe_prof::start();
         let res = ahead.take().unwrap_or_else(|| {
@@ -113,9 +107,6 @@ impl Qwen4MoeHexagonSession {
         want_lookahead_hidden: bool,
         route_out: &mut Qwen4RouteOut,
     ) -> Result<(), String> {
-        // C3-07a: never overlap Method 8 with a serving Method 27 on the same handle. A no-op when
-        // already paused (e.g. by the previous token's Method 3); Method 27 re-arms lazily on the
-        // next MoE step. S24 Ultra A/B: decode change within run-to-run noise (-2%, n=4/arm).
         self.pause_step_link()?;
         let mut desc = model.layer_descs[layer];
         desc.pos = pos as u32;
@@ -247,7 +238,6 @@ impl Qwen4MoeHexagonSession {
             }
             return Ok(());
         }
-        // Respect FastRPC n_in + n_out <= 16 limit (2 fixed in + 3 fixed out = 5 -> max 11 inline misses).
         let (inline_miss_ptrs, inline_miss_lens): (&[usize], &[usize]) = if miss_ptrs.len() > 11 {
             sync_miss_ptrs_fastrpc_per_slot(
                 &model.rpc,
@@ -398,7 +388,6 @@ impl Qwen4MoeHexagonSession {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
 
-        // 3. Final output_hc collapse (~0.1 ms)
         let h_tmp = std::mem::take(&mut self.h_streams);
         let mut m_tmp = std::mem::take(&mut self.mixed_in);
         let collapse_res = self.collapse_output_hc_single(model, &h_tmp, &mut m_tmp);
@@ -406,9 +395,7 @@ impl Qwen4MoeHexagonSession {
         self.mixed_in = m_tmp;
         collapse_res?;
 
-        // 4. Static lm_head on Hexagon v75 (~11 ms at 25 GB/s!)
         if model.lm_head_dsp_va != 0 {
-            // C3-07a: pause Method 27 before Method 3 (see invoke_layer_start).
             self.pause_step_link()?;
             let gemv_params = [
                 cfg.vocab_size as u32,
@@ -477,8 +464,6 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    /// Batched `output_hc` collapse + Method 10 4-HVX `lm_head` GEMM for `batch` (`2..=4`) tokens:
-    /// streams the 286 MB `lm_head` ONCE from LPDDR5X for all draft tokens!
     pub(super) fn compute_final_logits_batch(
         &mut self,
         model: &Qwen4MoeHexagonModel,
@@ -588,8 +573,6 @@ impl Qwen4MoeHexagonSession {
         self.forward_token_once(token_id, compute_logits)
     }
 
-    /// Measurement only (`AEGON_MOE_REPLAY=1`): run the token, rewind, and run it again with every
-    /// expert it needs already in memory. The second run's time is what a token costs without loads.
     fn forward_token_twice(&mut self, token_id: u32) -> Result<(), String> {
         let model = Arc::clone(&self.model);
         moe_prof::set_phase(moe_prof::UNTIMED);
@@ -633,7 +616,6 @@ impl Qwen4MoeHexagonSession {
 
         let mut ngram = self.start_ngram_prep(&[token_id]);
 
-        // 1. Token embedding -> repeat across 4 HC streams
         model
             .weights
             .lookup_row_f32("token_embd.weight", token_id as usize, &mut self.mixed_in)?;
@@ -641,7 +623,6 @@ impl Qwen4MoeHexagonSession {
             self.h_streams[s * hs..(s + 1) * hs].copy_from_slice(&self.mixed_in);
         }
 
-        // Precompute RoPE cos/sin
         let pos_f = pos as f32;
         for (i, &inv_f) in model.inv_freq.iter().enumerate() {
             let ang = pos_f * inv_f;
@@ -649,7 +630,6 @@ impl Qwen4MoeHexagonSession {
             self.aux_buf[64 + i] = ang.sin();
         }
 
-        // 2. 40 Layers — 100% Hexagon v75 4-HVX with Async DSP + UFS Miss Pipelining + L+1 Lookahead!
         let mut route = Qwen4RouteOut::default();
         let mut next_route = Qwen4RouteOut::default();
         let mut stats = [0u64; 4];
@@ -670,8 +650,6 @@ impl Qwen4MoeHexagonSession {
             let en = &model.expert_names[l];
             let slot_stride = self.expert_cache.slot_stride();
 
-            // Partition Layer l's experts into cached hits vs PrefetchPending vs demand misses
-            // (pins Layer l's slots to current_epoch so L+1 prefetch below never clobbers them!)
             let plan = self.expert_cache.plan_decode_layer(
                 &model.weights,
                 l,
@@ -680,19 +658,14 @@ impl Qwen4MoeHexagonSession {
                 &route.top_w[..top_k],
             )?;
 
-            // Capture last prefill token's layer-0 router choices for post-prefill decode warm-up.
             if self.recording_prefill_preds && l == 0 {
                 let slot_vec = &mut self.prefill_last_preds[0];
                 slot_vec.clear();
                 for k in 0..top_k {
-                    // top_w is normalized over top-k (~0.6 of full softmax mass on Qwen4-35B).
                     slot_vec.push((route.top_idx[k], route.top_w[k] * 0.6));
                 }
             }
 
-            // L+1 Lookahead: predict Layer l+1's top-K + softmax probabilities from Layer l's
-            // residual hidden state (`g_q4_mixed_in`) using Layer l+1's RAM-resident 8-bit router,
-            // and submit confidence-gated PrefetchPool jobs to overlap with Layer l's MoE + Layer l+1's trunk!
             if self.lookahead_enabled && have_lookahead_hidden && l + 1 < cfg.num_hidden_layers {
                 let t = moe_prof::start();
                 predict_batch_lookahead_with_probs(
@@ -751,7 +724,6 @@ impl Qwen4MoeHexagonSession {
             };
 
             if plan.miss_exec.is_empty() {
-                // Fast path (100% DSP-coherent cache hit): 1-RPC Method 9!
                 let hit_items = plan.hit_items();
                 let step = make_base_step(&hit_items, true);
                 self.invoke_moe_step(
@@ -766,8 +738,6 @@ impl Qwen4MoeHexagonSession {
                     &mut stats,
                 )?;
             } else if plan.miss_jobs.is_empty() {
-                // All non-hit experts were already prefetched into RAM: zero UFS copy, 1-RPC Method 9
-                // with FastRPC cache coherence sync via `plan.miss_ptrs`!
                 let all_exec = plan.all_items();
                 let step = make_base_step(&all_exec, true);
                 self.invoke_moe_step(
@@ -782,7 +752,6 @@ impl Qwen4MoeHexagonSession {
                     &mut stats,
                 )?;
             } else if plan.hits.len() < 4 || plan.miss_jobs.len() < 2 {
-                // Balanced 1-RPC Method 9: avoids second RPC + 4-HVX imbalance on 1-miss or cold layers!
                 let t = moe_prof::start();
                 run_miss_jobs_dio(
                     &plan.miss_jobs,
@@ -807,7 +776,6 @@ impl Qwen4MoeHexagonSession {
                     &mut stats,
                 )?;
             } else {
-                // Partial hit: TRUE concurrent Hexagon v75 (Method 14 hits) + ARM64 UFS (misses)!
                 let hit_items = plan.hit_items();
                 let hit_step = make_base_step(&hit_items, false);
                 let t = moe_prof::start();
@@ -867,7 +835,6 @@ impl Qwen4MoeHexagonSession {
                     moe_prof::DEMAND_OVERLAP.add(t);
                 }
 
-                // Complete ONLY missed/prefetched-sync experts + HC inject + fused next_layer via Method 15!
                 let miss_items = plan.miss_items();
                 let miss_step = make_base_step(&miss_items, true);
                 self.invoke_moe_step(

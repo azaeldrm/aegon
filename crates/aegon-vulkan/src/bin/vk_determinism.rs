@@ -1,18 +1,3 @@
-//! Determinism checker for Vulkan `Qwen35VulkanModel` (LFM3, Qwen3.5, MiniCPM5, Granite, etc.).
-//!
-//! Usage:
-//!   vk_determinism <model.aegon> <prompt file> <repeats> [decode steps, default 4]
-//!
-//! In one process, repeats:
-//!   1. `session.reset()`
-//!   2. `session.prefill_tokens(&prompt_tokens)`
-//!   3. Hash exact logits bits and every live per-layer state/KV buffer range
-//!   4. Run `decode_steps` single-token decodes with a fixed token list (repeat 0's greedy argmax),
-//!      hashing logits bits at each step
-//!
-//! Prints one line per repeat (`ok` or the FIRST differing stage, layer, differing value count,
-//! and max abs difference) plus a final summary count.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -162,7 +147,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2048);
 
-    // Load model with enough context for prompt + decode steps.
     let tmp_tok = weights.load_tokenizer()?;
     let formatted_prompt = if std::env::var("AEGON_RAW_PROMPT").map(|v| v == "1").unwrap_or(false) {
         raw_prompt.clone()
@@ -241,7 +225,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut first_diff: Option<String> = None;
 
-        // 1. Check per-layer state/KV buffer ranges in layer order.
         for (idx, s) in slices.iter().enumerate() {
             let cur_sub = &cur_state_bytes[s.byte_offset..s.byte_offset + s.byte_len];
             let h = fnv1a_64(cur_sub);
@@ -257,7 +240,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 2. Check prefill logits if all layer states/KV matched.
         if first_diff.is_none() && prefill_logits_hash != ref_prefill_logits_hash {
             let (n_diff, max_abs) = diff_f32_slices(&session.logits, &ref_prefill_logits);
             first_diff = Some(format!(
@@ -271,7 +253,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ));
         }
 
-        // 3. Run fixed decode steps and check logits at each step.
         for (step, &tok) in fixed_decode_tokens.iter().enumerate() {
             session.forward_token(tok, true)?;
             if first_diff.is_none() {

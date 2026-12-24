@@ -1,10 +1,3 @@
-//! Standalone synthetic Vulkan Q8_G32 attention benchmark (`vk_attn_bench`).
-//!
-//! Runs with no model files: times old vs new attention using GPU timestamps (median of warm
-//! iterations) across Gemma 4 E2B/E4B and Qwen3.5-2B/4B (plus Qwen4-35B) shapes, sweeps
-//! split-min, max-split, and heads-per-workgroup, prints pipeline stats if offered, and prints
-//! a one-line max error vs old.
-
 use aegon_core::quant::f32_to_f16;
 use aegon_vulkan::ops::AttnQ8Push;
 use aegon_vulkan::vk::{AttnQ8Config, VkBuf, VkContext};
@@ -296,7 +289,6 @@ fn print_pipeline_stats(vk: &VkContext) {
     };
     show("attn_q8_old", &vk.p_attn_q8_old);
     show("attn_q8_combine", &vk.p_attn_q8_combine);
-    // p_attn_q8_new rows are [1, 2, 4] heads; cols are [64, 128, 256, 512] hd
     show("new_gh4_hd64", &vk.p_attn_q8_new[2][aegon_vulkan::vk::attn_q8_spec_hd(64).unwrap()]);
     show("new_gh4_hd128", &vk.p_attn_q8_new[2][aegon_vulkan::vk::attn_q8_spec_hd(128).unwrap()]);
     show("new_gh4_hd256", &vk.p_attn_q8_new[2][aegon_vulkan::vk::attn_q8_spec_hd(256).unwrap()]);
@@ -346,7 +338,7 @@ fn main() {
     };
 
     let shapes: &[AttnShape] = if quick {
-        &[SHAPES[0], SHAPES[1], SHAPES[5]] // E2B_256, E2B_512, Q35_4B
+        &[SHAPES[0], SHAPES[1], SHAPES[5]]
     } else {
         SHAPES
     };
@@ -366,7 +358,6 @@ fn main() {
     let max_batch = *batches.last().unwrap();
     let kv_cap = max_seq + max_batch;
 
-    // Warm GPU clocks out of idle P-state before timing the first shape
     {
         let warm = build_synth(&vk, &mut rng, SHAPES[1], kv_cap, 4);
         let pc = make_push(SHAPES[1], &warm, max_seq);
@@ -400,7 +391,7 @@ fn main() {
         for &batch in batches {
             let mut cfg_new = cfg_new_default;
             if batch == 32 {
-                cfg_new.max_split = 1; // prefill policy
+                cfg_new.max_split = 1;
             }
             for &seq in seqs {
                 let pc = make_push(shape, &synth, seq);

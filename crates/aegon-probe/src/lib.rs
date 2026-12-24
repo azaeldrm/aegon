@@ -13,12 +13,10 @@ pub fn run_all_probes(dsp_dir: &str) -> String {
     report
 }
 
-// Minimal hand-written JNI bridge (zero external crates) for Android APK sandbox test.
 #[repr(C)]
 pub struct JNINativeInterface {
     _reserved: [*const c_void; 4],
     _pad1: [*const c_void; 163],
-    // Index 167 = NewStringUTF, Index 169 = GetStringUTFChars, Index 170 = ReleaseStringUTFChars
     new_string_utf: unsafe extern "C" fn(*mut *const JNINativeInterface, *const c_char) -> *mut c_void,
     _pad2: *const c_void,
     get_string_utf_chars: unsafe extern "C" fn(*mut *const JNINativeInterface, *mut c_void, *mut u8) -> *const c_char,

@@ -1,5 +1,3 @@
-//! Writing one tensor from GGUF.
-
 use super::*;
 
 pub(super) fn pack_gguf_f32(
@@ -78,7 +76,6 @@ pub(super) fn pack_gguf_matrix_general(
     stats: &mut PackStats,
 ) -> Result<u64, PackError> {
     let (rows, cols) = w.matrix_shape(name).map_err(PackError::Format)?;
-    // Fast path for legacy unrotated Q4 / Q3 (byte-identical to pre-sub3 behavior)
     if had_log2 == 0 {
         match quant {
             MatrixQuant::Q4G32 => {

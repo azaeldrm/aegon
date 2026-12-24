@@ -1,5 +1,3 @@
-//! Minimal zero-SDK FastRPC client (`dlopen("libcdsprpc.so")`).
-
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,8 +7,6 @@ static RPCMEM_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 static FAST_RPC_DSP_DIR: OnceLock<Option<String>> = OnceLock::new();
 const DSP_SEARCH_SUFFIX: &str = ";/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
 
-/// Monotonic count of Hexagon `rpcmem` allocations made in this process (used by tests to verify
-/// that a rejected pre-flight memory check performed zero `rpcmem` allocations).
 #[inline]
 pub fn rpcmem_alloc_count() -> u64 {
     RPCMEM_ALLOC_COUNT.load(Ordering::Relaxed)
@@ -122,14 +118,6 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
     }
 }
 
-/// Initializes `ADSP_LIBRARY_PATH` and `DSP_LIBRARY_PATH` at most once per process before
-/// `dlopen("libcdsprpc.so")`.
-///
-/// Qualcomm's `libcdsprpc.so` reads these variables from the process environment to locate
-/// unsigned Hexagon DSP skeletons. Because POSIX `setenv()` is not thread-safe against concurrent
-/// `getenv()` calls, we guard it with a process-wide [`OnceLock`] and never mutate the
-/// environment afterwards. Subsequent loads with a different non-empty `dsp_dir` log a warning
-/// and keep the initially configured path.
 fn init_dsp_library_path_once_with(
     slot: &OnceLock<Option<String>>,
     dsp_dir: Option<&str>,
@@ -159,12 +147,6 @@ fn init_dsp_library_path_once_with(
 }
 
 impl FastRpc {
-    /// Load `libcdsprpc.so` and resolve FastRPC symbols.
-    ///
-    /// If `dsp_dir` is provided on the first call in this process, sets `ADSP_LIBRARY_PATH` and
-    /// `DSP_LIBRARY_PATH` once (guarded by [`OnceLock`]) before `dlopen("libcdsprpc.so")`. Later
-    /// calls never call `setenv()` again; passing a different directory logs a warning and is
-    /// ignored.
     pub fn load(dsp_dir: Option<&str>) -> Result<Self, String> {
         if let Some(warn) = init_dsp_library_path_once_with(&FAST_RPC_DSP_DIR, dsp_dir, |val| {
             if let Ok(v) = CString::new(val) {
@@ -268,7 +250,6 @@ impl FastRpc {
         res
     }
 
-    /// `invoke` without the profile timer, for calls that stay open across many steps.
     pub fn invoke_untimed(
         &self,
         handle: u64,
@@ -345,7 +326,6 @@ impl FastRpc {
     pub fn map_static(&self, fd: c_int, vaddr: u64, size: usize) -> Result<u64, String> {
         let f = self.remote_mem_map.ok_or("remote_mem_map missing")?;
         let mut rva = 0u64;
-        // flags = 0 (REMOTE_MAP_MEM_STATIC writeback cached)
         let rc = unsafe { f(CDSP_DOMAIN_ID, fd, 0, vaddr, size, &mut rva) };
         if rc == 0 {
             Ok(rva)
@@ -362,11 +342,6 @@ impl FastRpc {
         }
     }
 
-    /// Initialize persistent HVX pool + VTCM via Method 2 (`op_init`), passing the
-    /// `AEGON_HVX_UDMA` mode (`1`=default on with `src_bypass=1`, `0`=off, `2`=on with `src_bypass=0`)
-    /// and the `AEGON_HEXAGON_HMX` toggle (`1`=default on, `0`=off).
-    /// On UDMA or HMX failure the DSP falls back safely to l2fetch / HVX and init still succeeds.
-    /// Prints diagnostic lines to stderr for UDMA and HMX state.
     pub fn dsp_init_with_udma(
         &self,
         dsp_handle: u64,
@@ -376,9 +351,6 @@ impl FastRpc {
         self.dsp_init_with_udma_quiet(dsp_handle, req_threads, req_vtcm, true)
     }
 
-    /// Same as [`Self::dsp_init_with_udma`], retrying briefly if VTCM is transiently busy
-    /// (e.g. another NPU runtime finishing an inference call) and optionally suppressing
-    /// per-turn stderr status banners on re-acquire.
     pub fn dsp_init_with_udma_quiet(
         &self,
         dsp_handle: u64,
@@ -454,8 +426,6 @@ impl FastRpc {
         Ok(init_out)
     }
 
-    /// Release VTCM, persistent HVX workers, HMX compute resource, and CDSP power votes via
-    /// Method 5 (`op_shutdown`), leaving all mapped `rpcmem` weights and KV cache intact in DDR.
     pub fn dsp_shutdown(&self, dsp_handle: u64) {
         let mut dummy = [0u64; 1];
         let mut args = [RemoteArg {
@@ -468,12 +438,6 @@ impl FastRpc {
     }
 }
 
-/// Read `AEGON_HEXAGON_KEEP_NPU` host toggle (OFF by default):
-/// - `"1"` / `"true"` / `"yes"` => keep VTCM, HVX workers, HMX context, and power votes pinned
-///   while the model is idle between calls (legacy behavior).
-/// - unset / `"0"` / other => release NPU fast resources automatically after model load and after
-///   each `prefill()` / `generate()` call so other NPU runtimes (e.g. QNN/LiteRT) can use the NPU
-///   between turns without unloading Aegon weights or KV cache.
 pub fn read_hexagon_keep_npu_env() -> bool {
     parse_hexagon_keep_npu_env(std::env::var("AEGON_HEXAGON_KEEP_NPU").ok().as_deref())
 }
@@ -485,9 +449,6 @@ pub(crate) fn parse_hexagon_keep_npu_env(val: Option<&str>) -> bool {
     )
 }
 
-/// Tracks whether a Hexagon DSP model currently holds NPU fast resources (VTCM, persistent HVX
-/// worker locks, HMX compute resource, and CDSP turbo power votes), enabling zero-overhead
-/// automatic release between turns and lazy re-acquire on the next op.
 pub struct DspResourceLease {
     active: AtomicBool,
     lock: Mutex<()>,
@@ -517,8 +478,6 @@ impl DspResourceLease {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Ensure NPU fast resources are acquired before invoking DSP compute ops.
-    /// Fast path is a single atomic load (~1 ns) when already active.
     pub fn ensure_active(&self, rpc: &FastRpc, dsp_handle: u64) -> Result<(), String> {
         if self.active.load(Ordering::Acquire) {
             return Ok(());
@@ -563,7 +522,6 @@ impl DspResourceLease {
         unreachable!()
     }
 
-    /// Release NPU fast resources when idle between calls unless `AEGON_HEXAGON_KEEP_NPU=1`.
     pub fn yield_resources(&self, rpc: &FastRpc, dsp_handle: u64) {
         if read_hexagon_keep_npu_env() || !self.active.load(Ordering::Acquire) {
             return;
@@ -584,10 +542,6 @@ impl DspResourceLease {
     }
 }
 
-/// Read `AEGON_HVX_UDMA` host toggle once (ON by default):
-/// - unset / `"1"` / other => 1 (enable UDMA with DDR descriptors, `src_bypass=1`, 1.5M-weight cutoff)
-/// - `"0"` => 0 (opt out, pure l2fetch behavior)
-/// - `"2"` => 2 (enable UDMA with `src_bypass=0`)
 pub fn read_hvx_udma_env() -> u32 {
     parse_hvx_udma_env(std::env::var("AEGON_HVX_UDMA").ok().as_deref())
 }
@@ -600,9 +554,6 @@ pub(crate) fn parse_hvx_udma_env(val: Option<&str>) -> u32 {
     }
 }
 
-/// Read `AEGON_HEXAGON_HMX` host toggle (ON by default):
-/// - `"0"` => 0 (HMX disabled, pure HVX)
-/// - unset / `"1"` / other => 1 (enable HMX when supported by DSP)
 pub fn read_hexagon_hmx_env() -> u32 {
     parse_hexagon_hmx_env(std::env::var("AEGON_HEXAGON_HMX").ok().as_deref())
 }
@@ -614,9 +565,6 @@ pub(crate) fn parse_hexagon_hmx_env(val: Option<&str>) -> u32 {
     }
 }
 
-/// Read `AEGON_HEXAGON_HMX_ATTN` host toggle (ON by default; only meaningful when HMX is on):
-/// - `"0"` => 0 (HMX attention disabled; use HVX attention for A/B measurements)
-/// - unset / `"1"` / other => 1 (enable HMX attention when HMX is active)
 pub fn read_hexagon_hmx_attn_env() -> u32 {
     parse_hexagon_hmx_attn_env(std::env::var("AEGON_HEXAGON_HMX_ATTN").ok().as_deref())
 }
@@ -628,7 +576,6 @@ pub(crate) fn parse_hexagon_hmx_attn_env(val: Option<&str>) -> u32 {
     }
 }
 
-/// Format the one-line HMX state summary from `op_init` `out[5]`.
 pub fn format_hmx_init_status(requested: u32, out5: u64) -> String {
     let rc = (out5 & 0xFFFF_FFFF) as u32;
     let hi = (out5 >> 32) as u32;
@@ -762,12 +709,11 @@ pub(crate) mod test_va_rpc {
         let mut st = state().lock().unwrap();
         let aligned = size.max(4096).next_multiple_of(4096);
         if st.mapped_bytes.saturating_add(aligned) > st.va_limit {
-            return -12; // ENOMEM / CDSP 32-bit VA exhausted
+            return -12;
         }
         let rva = st.next_rva;
         let next = rva.saturating_add(aligned as u64);
         if next > u32::MAX as u64 {
-            // Wrap around only when mapped_bytes fits (test recycling of VA window).
             st.next_rva = 0x0100_0000;
         }
         let rva = st.next_rva;
@@ -883,16 +829,13 @@ mod tests {
 
         let before = INVOKE_CALLS.load(Ordering::SeqCst);
         let mut args = [RemoteArg { h: 0 }; 2];
-        // Undersized args slice must fail before touching the C function pointer.
         assert!(rpc.invoke_untimed(1, 2, 2, 1, &mut args).is_err());
         assert!(rpc.invoke(1, 2, 1, 2, &mut args).is_err());
-        // Out-of-range method / n_in / n_out must fail.
         assert!(rpc.invoke_untimed(1, 32, 0, 0, &mut args).is_err());
         assert!(rpc.invoke_untimed(1, 2, 256, 0, &mut args).is_err());
         assert!(rpc.invoke_untimed(1, 2, 0, 256, &mut args).is_err());
         assert_eq!(INVOKE_CALLS.load(Ordering::SeqCst), before);
 
-        // Valid call succeeds.
         rpc.invoke_untimed(1, 2, 1, 1, &mut args).unwrap();
         assert_eq!(INVOKE_CALLS.load(Ordering::SeqCst), before + 1);
     }
@@ -935,7 +878,6 @@ mod tests {
         let slot: OnceLock<Option<String>> = OnceLock::new();
         let mut applied = Vec::new();
 
-        // First call with non-empty dir applies env once.
         let warn1 = init_dsp_library_path_once_with(&slot, Some("/app/files/dsp"), |v| {
             applied.push(v.to_owned());
         });
@@ -945,21 +887,18 @@ mod tests {
             vec!["/app/files/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"]
         );
 
-        // Second call with the same dir is a silent no-op.
         let warn2 = init_dsp_library_path_once_with(&slot, Some("/app/files/dsp"), |v| {
             applied.push(v.to_owned());
         });
         assert!(warn2.is_none());
         assert_eq!(applied.len(), 1);
 
-        // Third call with a different dir must NOT mutate env and returns a warning.
         let warn3 = init_dsp_library_path_once_with(&slot, Some("/other/dsp"), |v| {
             applied.push(v.to_owned());
         });
         assert!(warn3.as_deref().is_some_and(|w| w.contains("/other/dsp")));
         assert_eq!(applied.len(), 1);
 
-        // A slot first initialized with None/empty locks out future env mutation too.
         let empty_slot: OnceLock<Option<String>> = OnceLock::new();
         let mut applied_empty = Vec::new();
         assert!(
@@ -1015,7 +954,7 @@ mod tests {
                     let out = unsafe { std::slice::from_raw_parts_mut((*pra.add(1)).buf.pv as *mut u64, 6) };
                     let rem = BUSY_LEFT.load(Ordering::SeqCst);
                     if rem > 0 && BUSY_LEFT.compare_exchange(rem, rem - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                        out[0] = 1; // transient VTCM busy
+                        out[0] = 1;
                     } else {
                         out[0] = 0;
                         out[1] = 8 * 1024 * 1024;
@@ -1055,23 +994,19 @@ mod tests {
 
         let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
         assert!(!lease.is_active());
-        // Retries through 2 transient VTCM-busy responses and succeeds on the 3rd attempt.
         lease.ensure_active(&rpc, 1).unwrap();
         assert!(lease.is_active());
         assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 3);
 
-        // Fast path does not invoke op_init again.
         lease.ensure_active(&rpc, 1).unwrap();
         assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 3);
 
-        // Yield calls op_shutdown once and flips inactive; second yield is a no-op.
         lease.yield_resources(&rpc, 1);
         assert!(!lease.is_active());
         assert_eq!(SHUTDOWN_CALLS.load(Ordering::SeqCst), 1);
         lease.yield_resources(&rpc, 1);
         assert_eq!(SHUTDOWN_CALLS.load(Ordering::SeqCst), 1);
 
-        // Next call lazily re-acquires cleanly.
         lease.ensure_active(&rpc, 1).unwrap();
         assert!(lease.is_active());
         assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 4);

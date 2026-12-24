@@ -1,14 +1,3 @@
-//! Host HVX emulator & CPU-oracle verification tests for Wave 2 LFM models:
-//! - LFM3-1.7B: ShortConv (k=7), FullAttn (rot=64, theta=1000), SlidingAttn (rot=128, theta=10000,
-//!   window=256), sandwich norms, per-head sigmoid gate, dual RoPE, Method 29 one-call + DSP argmax,
-//!   sliding ring wrap (> 256 tokens) & lossless Method 18 rollback.
-//! - LFM2.5-8B-A1B: Dense ShortConv (k=3) + MoE FullAttn & MoE ShortConv (k=3) trunks, 32 experts
-//!   (top_k=4, inter=1792, no shared expert, sigmoid+bias router), step_link (Method 27) vs Method 16
-//!   0-bit identity, Method 18 rollback, exact free-VA expert cache slot budget.
-//! - Target-side aux-hidden tap (DSpark contract) across dense (Methods 7/12/29) and MoE
-//!   (Methods 9/15/16/step_link).
-//! - Canonical `HandoffState` and zero-shuffle `VhfTransferView` roundtrips against `Qwen35CpuSession`.
-
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -847,9 +836,6 @@ fn build_dual_rope_aux(cfg: &Qwen35Config, pos0: usize, b: usize) -> Vec<f32> {
     aux
 }
 
-// ============================================================================
-// Test 1: Config validation & exact LFM2.5-8B expert cache VA budget
-// ============================================================================
 #[test]
 fn test_lfm3_and_lfm25_config_and_cache_budget() {
     for path in [LFM3_Q4_PATH, LFM3_Q3M_PATH, LFM25_Q4_PATH, LFM25_Q3M_PATH] {
@@ -871,7 +857,6 @@ fn test_lfm3_and_lfm25_config_and_cache_budget() {
             let n_fl = state_layout.layers.iter().filter(|l| matches!(l, Qwen35HexLayerOff::FullAttn { .. })).count();
             assert_eq!((n_sc, n_fl), (18, 6), "{path} layer count mismatch");
 
-            // Compute exact static VA footprint + expert cache slot count out of 22 * 32 = 704 experts!
             let hs = cfg.hidden_size;
             let exp_inter = moe.expert_intermediate;
             let mut max_exp_bytes = 0usize;
@@ -890,7 +875,6 @@ fn test_lfm3_and_lfm25_config_and_cache_budget() {
             }
             let slot_stride = align_up((max_exp_bytes + 128) as u64, 4096) as usize;
             let lm_bytes = align_up(q4_g32_total_bytes(cfg.vocab_size, hs) as u64, 4096);
-            // Approximate exact static slabs (2 dense layers + 22 MoE trunks)
             let dense_slab_bytes = 2u64 * (
                 q4_g32_total_bytes(3 * hs, hs)
                 + q4_g32_total_bytes(hs, hs)
@@ -925,7 +909,6 @@ fn test_lfm3_and_lfm25_config_and_cache_budget() {
         }
     }
 
-    // Negative validation checks
     let mut bad = WeightSource::open(Path::new(LFM3_Q4_PATH)).unwrap().load_qwen35_config().unwrap();
     bad.conv_mix.as_mut().unwrap().conv_kernel = 9;
     assert!(validate_qwen35_hexagon_config(&bad).is_err());
@@ -934,16 +917,11 @@ fn test_lfm3_and_lfm25_config_and_cache_budget() {
     assert!(validate_qwen35_hexagon_config(&bad).is_err());
 }
 
-// ============================================================================
-// Test 2: Canonical HandoffState & Zero-Shuffle Vhf roundtrip vs Qwen35CpuSession
-// ============================================================================
 #[test]
 fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
-    // Part A: Real LFM3-1.7B past pos = 256 (tests SlidingAttn ring wrap + ShortConv k=7 + FullAttn)
     let ws = WeightSource::open(Path::new(LFM3_Q4_PATH)).unwrap();
     let cfg = ws.load_qwen35_config().unwrap();
     let model = std::sync::Arc::new(Qwen35CpuModel::load(ws).unwrap());
-    // Prefill 265 tokens (> sliding window 256!) + 1 follow-up token on CPU (cached by inputs + CPU oracle hash)
     let prompt: Vec<u32> = (0..265u32).map(|i| 100 + (i * 37) % 1000).collect();
     let mut kb = RefKeyBuilder::new("lfm_dsp::lfm3_handoff_cpu_prefill");
     kb.field_path("model", Path::new(LFM3_Q4_PATH))
@@ -970,7 +948,6 @@ fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
     );
     assert_eq!(exported.pos, 265);
     assert_eq!(exported.layers.len(), 24);
-    // Check layer kinds in exported HandoffState
     match &exported.layers[0] {
         LayerState::Recurrent(r) => {
             assert_eq!(r.conv.len(), 6 * 2048);
@@ -986,7 +963,6 @@ fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
         _ => panic!("LFM3 layer 4 must be SlidingAttn Kv"),
     }
 
-    // Roundtrip: CPU -> Hexagon state_bytes -> VhfTransferView -> Hexagon state_bytes 2 -> HandoffState -> CPU B
     let layout = Qwen35HexStateLayout::from_config(&cfg, 320);
     let mut hex_bytes_1 = vec![0xA5u8; layout.total_bytes];
     import_qwen35_state_into_bytes(&layout, &mut hex_bytes_1, 320, &exported).unwrap();
@@ -1005,7 +981,6 @@ fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
     let mut re_exported = HandoffState::default();
     export_qwen35_state_from_bytes(&layout, &hex_bytes_2, exported.pos, &exported.logits, &mut re_exported).unwrap();
 
-    // Verify every live entry matches bit-identically between exported and re_exported!
     assert_eq!(re_exported.pos, exported.pos);
     for (l, (a, b)) in exported.layers.iter().zip(re_exported.layers.iter()).enumerate() {
         match (a, b) {
@@ -1030,9 +1005,6 @@ fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
         }
     }
 
-    // Import into two fresh CPU sessions (one direct from CPU export, one after full Hexagon + Vhf roundtrip):
-    // 1) Direct CPU->CPU vs CPU->Hexagon->Vhf->CPU must be 0-bit identical!
-    // 2) Both must match the original FP32-KV CPU session to > 0.9995 cosine (FP32->FP16 KV precision).
     let mut sess_direct = Qwen35CpuSession::new(std::sync::Arc::clone(&model), 320, 4);
     sess_direct.import_state(&exported).unwrap();
     let mut sess_b = Qwen35CpuSession::new(std::sync::Arc::clone(&model), 320, 4);
@@ -1044,7 +1016,6 @@ fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
     eprintln!("[lfm3-handoff pos=265] FP32-KV vs FP16-Vhf-roundtrip cos={c:.6}");
     assert!(c > 0.9995, "LFM3 post-handoff (pos=265) logits cosine too low: {c}");
 
-    // Part B: LFM2.5-8B layout & canonical/Vhf roundtrip (ShortConv k=3 + FullAttn)
     let ws25 = WeightSource::open(Path::new(LFM25_Q4_PATH)).unwrap();
     let cfg25 = ws25.load_qwen35_config().unwrap();
     let layout25 = Qwen35HexStateLayout::from_config(&cfg25, 128);
@@ -1111,7 +1082,6 @@ fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
     }
 }
 
-/// Helper: pack 3 real LFM3 layers (0=ShortConv k=7, 2=FullAttn, 4=SlidingAttn w=256) into a DSP slab.
 struct Lfm3RealSlab {
     cfg: Qwen35Config,
     slab_bytes: Vec<u8>,
@@ -1135,7 +1105,7 @@ fn build_lfm3_real_3layer_slab(ws: &WeightSource, max_ctx: usize) -> Lfm3RealSla
     let cm = cfg.conv_mix.as_ref().unwrap();
     let k = cm.conv_kernel;
     let sw = cm.sliding_window;
-    let layers = [0usize, 2usize, 4usize]; // ShortConv, FullAttn, SlidingAttn
+    let layers = [0usize, 2usize, 4usize];
 
     let mut slab_bytes = Vec::new();
     let mut st_cur = 0u64;
@@ -1289,7 +1259,6 @@ fn build_lfm3_real_3layer_slab(ws: &WeightSource, max_ctx: usize) -> Lfm3RealSla
     }
 }
 
-/// Independent Rust CPU oracle running the exact same 3 real LFM3 layers (0, 2, 4).
 fn run_lfm3_3layer_cpu_oracle(
     ws: &WeightSource,
     cfg: &Qwen35Config,
@@ -1329,7 +1298,6 @@ fn run_lfm3_3layer_cpu_oracle(
             let n = rmsnorm_cpu(&h, &an, eps);
 
             let op_out = if l == 0 {
-                // ShortConv k=7
                 let bcx = gemv_cpu_weight(&pool, ws, &format!("{p}.shortconv.in_proj.weight"), &n, 3 * hs);
                 let cw = ws.read_f32_vec(&format!("{p}.shortconv.conv.weight")).unwrap();
                 let mut y = vec![0.0f32; hs];
@@ -1431,10 +1399,6 @@ fn run_lfm3_3layer_cpu_oracle(
     outs
 }
 
-// ============================================================================
-// Test 3: Real LFM3-1.7B layers on HVX emulator vs CPU oracle, >256 sliding wrap,
-//         B=1 vs B=4 & B=8 0-bit exact, and lossless Method 18 rollback past pos=256!
-// ============================================================================
 #[test]
 fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
     let ws = WeightSource::open(Path::new(LFM3_Q4_PATH)).unwrap();
@@ -1445,7 +1409,6 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
     let hd = built.cfg.head_dim;
     let sw = built.cfg.conv_mix.as_ref().unwrap().sliding_window;
 
-    // 265 prompt tokens (> 256 sliding window!) + 8 verify tokens
     let prompt: Vec<u32> = (0..265u32).map(|i| 200 + (i * 53) % 2000).collect();
     let verify_toks: [u32; 8] = [301, 412, 523, 634, 745, 856, 967, 1078];
     let followup_tok: u32 = 1555;
@@ -1460,7 +1423,6 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
     sd.slab_dsp_va = slab_va;
     sd.state_dsp_va = state_va;
 
-    // 1. Batched prefill of 265 tokens (Method 12 in chunks of 32)
     let mut off = 0usize;
     let mut last_prefill_h = Vec::new();
     while off < prompt.len() {
@@ -1487,10 +1449,8 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
         off += b;
     }
 
-    // Save post-prompt (pos=265) state bytes for sequential vs batched vs rollback comparisons
     let state_at_265 = emu.read_mem(state_va, built.state_bytes);
 
-    // 2. Compare pos=265 output against independent Rust CPU oracle (real weights, wrapped sliding window!)
     let mut all_cpu_toks = prompt.clone();
     all_cpu_toks.extend_from_slice(&verify_toks[..4]);
     let mut kb = RefKeyBuilder::new("lfm_dsp::lfm3_3layer_cpu_oracle");
@@ -1524,7 +1484,6 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
     eprintln!("[lfm3-dsp vs cpu] pos=264 (wrapped sliding window 256) cos={c264:.6}");
     assert!(c264 > 0.999, "LFM3 pos=264 DSP vs CPU cosine too low: {c264}");
 
-    // 3. Sequential Method 7 (B=1) for 8 tokens from pos=265..273, recording intermediate states!
     let mut seq_h = Vec::new();
     let mut seq_states = Vec::new();
     for t in 0..8 {
@@ -1549,7 +1508,6 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
         seq_states.push(emu.read_mem(state_va, built.state_bytes));
     }
 
-    // 4. Batched Method 12 (B=4 AND B=8) from pos=265 with snapshots -> assert 0-bit exact with Method 7!
     for &b_test in &[4usize, 8usize] {
         emu.write_mem(state_va, &state_at_265);
         let mut h_in = vec![0.0f32; b_test * hs];
@@ -1576,13 +1534,11 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
             );
         }
 
-        // 5. Verify lossless Method 18 rollback (ShortConv + wrapped SlidingAttn ring!) for keep in 1..b_test!
         let state_after_batch = emu.read_mem(state_va, built.state_bytes);
         let keeps: Vec<usize> = if b_test == 4 { vec![1, 2, 3] } else { vec![1, 5] };
         for keep in keeps {
             emu.write_mem(state_va, &state_after_batch);
 
-            // Restore ShortConv state from snap slot (keep - 1)
             let mut rdesc = TestRestoreDesc {
                 state_dsp_va: state_va,
                 snap_slot_dsp_va: snap_va + ((keep - 1) * built.snap_step_stride) as u32,
@@ -1598,7 +1554,6 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
             let (rc, _) = emu.invoke(18, &[as_bytes(&rdesc)], &[16]);
             assert_eq!(rc, 0);
 
-            // Restore overwritten sliding-window ring slots for rejected t in keep..b_test
             let row_bytes = (hd * 2) as u32;
             for t in keep..b_test {
                 let ring_slot = (265 + t) % sw;
@@ -1627,7 +1582,6 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
                 assert_eq!(rc, 0);
             }
 
-            // Run followup token at pos = 265 + keep and compare 0-bit exact against clean sequential state!
             let mut f_in = vec![0.0f32; hs];
             ws.lookup_row_f32("token_embd.weight", followup_tok as usize, &mut f_in).unwrap();
             let f_aux = build_dual_rope_aux(&built.cfg, 265 + keep, 1);
@@ -1641,7 +1595,6 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
             assert_eq!(rc, 0);
             let h_after_rb = bytes_to_f32_vec(&rb_outs[0]);
 
-            // Compare against running followup_tok from clean sequential state seq_states[keep - 1]
             emu.write_mem(state_va, &seq_states[keep - 1]);
             let (rc, clean_outs) = emu.invoke(
                 7,
@@ -1659,9 +1612,6 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
     }
 }
 
-// ============================================================================
-// Test 4: LFM3 Method 29 (one-call decode & verify + DSP argmax) + Target Aux Tap
-// ============================================================================
 #[test]
 fn test_lfm3_method29_onecall_and_aux_tap() {
     let ws = WeightSource::open(Path::new(LFM3_Q4_PATH)).unwrap();
@@ -1669,7 +1619,6 @@ fn test_lfm3_method29_onecall_and_aux_tap() {
     let hs = built.cfg.hidden_size;
     let final_norm = ws.read_f32_vec("output_norm.weight").unwrap();
 
-    // Real tied token_embd.weight sliced to first 2048 rows (striped Q4_G32) for fast emulator lm_head
     let vocab_sub = 2048usize;
     let full_emb_sz = ws.q4_soa_size_bytes("token_embd.weight").unwrap();
     let mut full_emb = vec![0u8; full_emb_sz];
@@ -1690,7 +1639,6 @@ fn test_lfm3_method29_onecall_and_aux_tap() {
     let lm_va = emu.alloc(lm_sub.len());
     emu.write_mem(lm_va, &lm_sub);
 
-    // Static meta buffer: [TestQwen35SlabDesc | final_norm]
     let mut sd = built.slab_desc;
     sd.slab_dsp_va = slab_va;
     let fn_off = align_up(std::mem::size_of::<TestQwen35SlabDesc>() as u64, 128) as usize;
@@ -1701,7 +1649,6 @@ fn test_lfm3_method29_onecall_and_aux_tap() {
     let meta_va = emu.alloc(meta_size);
     emu.write_mem(meta_va, &meta);
 
-    // Configure aux tap for layers [0, 4] (ShortConv + SlidingAttn)
     let aux_dim = 2 * hs;
     let tap_bytes = align_up((8 * aux_dim * 4) as u64, 4096) as usize;
     let tap_va = emu.alloc(tap_bytes);
@@ -1725,7 +1672,7 @@ fn test_lfm3_method29_onecall_and_aux_tap() {
         ws.lookup_row_f32("token_embd.weight", tok as usize, &mut h_in).unwrap();
         let aux = build_dual_rope_aux(&built.cfg, t, 1);
         let ddesc = TestDenseStepDesc {
-            arch: 1, // DENSE_ARCH_QWEN35
+            arch: 1,
             batch: 1,
             pos0: t as u32,
             num_slabs: 1,
@@ -1738,7 +1685,7 @@ fn test_lfm3_method29_onecall_and_aux_tap() {
             final_norm_dsp_va: meta_va + fn_off as u32,
             lm_head_dsp_va: lm_va,
             lm_head_sc_off: sub_sc_off as u32,
-            flags: 1, // DENSE_STEP_FLAG_LM_HEAD_STRIPED
+            flags: 1,
             ..Default::default()
         };
         let (rc, outs) = emu.invoke(
@@ -1750,7 +1697,6 @@ fn test_lfm3_method29_onecall_and_aux_tap() {
         let norm_out = bytes_to_f32_vec(&outs[0]);
         let t2: DspTop2 = unsafe { std::ptr::read_unaligned(outs[1].as_ptr() as *const DspTop2) };
         let tap_row = bytes_to_f32_vec(&emu.read_mem(tap_va, aux_dim * 4));
-        // Verify tapped layer 4 residual matches rmsnorm -> norm_out!
         let check_norm = rmsnorm_cpu(&tap_row[hs..2 * hs], &final_norm, built.cfg.rms_norm_eps);
         assert!(cos_sim(&check_norm, &norm_out) > 0.999999);
         seq_norms.push(norm_out);
@@ -1758,7 +1704,6 @@ fn test_lfm3_method29_onecall_and_aux_tap() {
         seq_taps.push(tap_row);
     }
 
-    // Reset state, run Method 29 B=4 -> assert 0-bit exact norm_out, top2_out, AND aux_tap!
     let zeros = vec![0u8; built.state_bytes];
     emu.write_mem(state_va, &zeros);
     let mut h_in_b = vec![0.0f32; 4 * hs];
@@ -1807,7 +1752,6 @@ fn test_lfm3_method29_onecall_and_aux_tap() {
         assert_exact_f32_bits(&tap_b[t * aux_dim..(t + 1) * aux_dim], &seq_taps[t], &format!("M29 aux_tap tok {t}"));
     }
 
-    // Disable aux tap -> zero tap buffer -> run Method 29 -> verify ZERO bytes written!
     emu.set_aux_tap(&TestAuxTapCfg::default());
     let zero_tap = vec![0u8; 4 * aux_dim * 4];
     emu.write_mem(tap_va, &zero_tap);
@@ -1822,11 +1766,6 @@ fn test_lfm3_method29_onecall_and_aux_tap() {
     assert!(tap_after.iter().all(|&b| b == 0), "disabled aux tap must not write");
 }
 
-// ============================================================================
-// Test 5: Real LFM2.5-8B-A1B layers (0=Dense ShortConv k=3, 2=MoE FullAttn,
-//         3=MoE ShortConv k=3) vs CPU oracle, step_link (Method 27) vs Method 16
-//         0-bit exact, Method 18 rollback, and dense+MoE aux-hidden tap!
-// ============================================================================
 #[test]
 fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     let ws = WeightSource::open(Path::new(LFM25_Q4_PATH)).unwrap();
@@ -1839,16 +1778,14 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     let top_k = moe.top_k;
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-    let k_len = cfg.conv_mix.as_ref().unwrap().conv_kernel; // 3
+    let k_len = cfg.conv_mix.as_ref().unwrap().conv_kernel;
     let max_ctx = 64usize;
 
-    // 1. Build Layer 0 (Dense ShortConv k=3) slab + Layer 2 (MoE FullAttn) + Layer 3 (MoE ShortConv k=3) trunk slab
     let mut dense_slab = Vec::new();
     let mut moe_slab = Vec::new();
     let mut st_cur = 0u64;
     let mut sn_cur = 0u64;
 
-    // State offsets: L0 ShortConv, L2 FullAttn KV, L3 ShortConv
     let l0_sc_off = align_up(st_cur, DATA_ALIGN) as u32;
     st_cur = l0_sc_off as u64 + ((k_len - 1) * hs * 4) as u64;
     let l0_sn_off = align_up(sn_cur, DATA_ALIGN) as u32;
@@ -1867,7 +1804,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     let state_bytes = align_up(st_cur, 4096) as usize;
     let snap_step_stride = align_up(sn_cur, DATA_ALIGN) as usize;
 
-    // Pack Layer 0 (Dense ShortConv)
     let mut l0d = TestQwen35LayerDesc {
         layer_idx: 0,
         is_full_attn: QWEN35_LAYER_SHORTCONV,
@@ -1919,7 +1855,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     };
     dense_sd.layers[0] = l0d;
 
-    // Pack Layer 2 (MoE FullAttn) + Layer 3 (MoE ShortConv) trunks
     let pack_moe_trunk = |l: usize, slab: &mut Vec<u8>| -> TestQwen4LayerDesc {
         let p = format!("blk.{l}");
         let is_sc = l == 3;
@@ -1983,7 +1918,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     let mut l2d = pack_moe_trunk(2, &mut moe_slab);
     let mut l3d = pack_moe_trunk(3, &mut moe_slab);
 
-    // Pack all 32 Q4_G32 striped experts for layers 2 and 3 (~380 MB in low-32 host RAM -> fits easily in 2 GB MAP_32BIT!)
     let gate_bytes = q4_g32_total_bytes(exp_inter, hs);
     let up_bytes = gate_bytes;
     let down_bytes = q4_g32_total_bytes(hs, exp_inter);
@@ -2006,9 +1940,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     l3d.slab_dsp_va = moe_va;
     l3d.state_dsp_va = state_va;
 
-    // Load only the experts actually routed on our 4 test tokens + followup (keeps emulator RAM tiny & fast!)
-    // Pre-compute CPU oracle for layers 0, 2, 3 (cached by inputs + CPU oracle hash) to get both
-    // reference hidden states AND exact active expert set!
     let toks: [u32; 4] = [101, 202, 303, 404];
     let followup_tok: u32 = 505;
     let mut kb = RefKeyBuilder::new("lfm_dsp::lfm25_3layer_cpu_oracle");
@@ -2057,7 +1988,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
                     let mut h = vec![0.0f32; hs];
                     ws.lookup_row_f32("token_embd.weight", tok as usize, &mut h).unwrap();
 
-                    // Layer 0: Dense ShortConv
                     {
                         let an = ws.read_f32_vec("blk.0.attn_norm.weight").unwrap();
                         let pan = ws.read_f32_vec("blk.0.post_attention_norm.weight").unwrap();
@@ -2084,7 +2014,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
                         for i in 0..hs { h[i] += fd[i]; }
                     }
 
-                    // Layers 2 (MoE FullAttn) and 3 (MoE ShortConv)
                     for (mi, &l) in [2usize, 3usize].iter().enumerate() {
                         let p = format!("blk.{l}");
                         let an = ws.read_f32_vec(&format!("{p}.attn_norm.weight")).unwrap();
@@ -2196,8 +2125,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
             },
         );
 
-    // Allocate & pack ALL 32 experts for layers 2 and 3 (just in case DSP picks a slightly different tie-break,
-    // 64 experts * 6 MB = 384 MB fits comfortably in MAP_32BIT!)
     let mut exp_va_map: [Vec<u32>; 2] = [vec![0u32; n_exp], vec![0u32; n_exp]];
     let mut load_expert = |emu: &mut HvxEmuClient, mi: usize, l: usize, eid: usize| -> u32 {
         if exp_va_map[mi][eid] != 0 {
@@ -2225,7 +2152,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         }
     }
 
-    // Configure aux tap for layers [0, 2, 3] (crosses Dense -> MoE FullAttn -> MoE ShortConv!)
     let aux_dim = 3 * hs;
     let tap_bytes = align_up((8 * aux_dim * 4) as u64, 4096) as usize;
     let tap_va = emu.alloc(tap_bytes);
@@ -2241,7 +2167,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     tap_cfg.tap_layers[2] = 3;
     emu.set_aux_tap(&tap_cfg);
 
-    // 2. Run B=1 sequential via Method 7 (L0) + Method 8 (L2 start) + step_link Method 27 (L2->L3->out)!
     emu.step_link_start(mbox_va);
     let mut sl_seq = 0u32;
     let mut seq_h = Vec::new();
@@ -2254,7 +2179,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         let aux = build_dual_rope_aux(&cfg, t, 1);
         let dummy = [0u8; 4];
 
-        // Layer 0 (Method 7)
         dense_sd.pos = t as u32;
         dense_sd.snap_dsp_va = 0;
         let (rc, outs0) = emu.invoke(
@@ -2265,7 +2189,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         assert_eq!(rc, 0);
         let h_after_l0 = bytes_to_f32_vec(&outs0[0]);
 
-        // Layer 2 start (Method 8)
         let mut l2 = l2d;
         l2.pos = t as u32;
         let (rc, outs8) = emu.invoke(
@@ -2276,7 +2199,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         assert_eq!(rc, 0);
         let r2: TestQwen4RouteOut = unsafe { std::ptr::read_unaligned(outs8[0].as_ptr() as *const TestQwen4RouteOut) };
 
-        // Layer 2 MoE + fused Layer 3 ShortConv trunk via step_link Method 9
         let mut step2 = TestQwen4MoeStepDesc {
             top_k: top_k as u32,
             hs: hs as u32,
@@ -2322,7 +2244,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         let r3_bytes = emu.read_mem(mbox_va + 1408, 128);
         let r3: TestQwen4RouteOut = unsafe { std::ptr::read_unaligned(r3_bytes.as_ptr() as *const TestQwen4RouteOut) };
 
-        // Layer 3 MoE finish (return_h_streams = 1) via step_link Method 9
         let mut step3 = TestQwen4MoeStepDesc {
             top_k: top_k as u32,
             hs: hs as u32,
@@ -2350,11 +2271,9 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         let h_final = bytes_to_f32_vec(&emu.read_mem(mbox_va + 1536, hs * 4));
         let tap_row = bytes_to_f32_vec(&emu.read_mem(tap_va, aux_dim * 4));
 
-        // Verify CPU oracle cosine similarity!
         let c = cos_sim(&h_final, &cpu_final[t]);
         eprintln!("[lfm2.5-dsp vs cpu] tok={t} (L0 SC + L2 MoE FullAttn + L3 MoE SC) cos={c:.6}");
         assert!(c > 0.999, "LFM2.5 tok {t} DSP vs CPU cos too low: {c}");
-        // Verify aux tap slot 0 == h_after_l0 and slot 2 == h_final (0-bit exact!)
         assert_exact_f32_bits(&tap_row[0..hs], &h_after_l0, &format!("LFM2.5 tap L0 tok {t}"));
         assert_exact_f32_bits(&tap_row[2 * hs..3 * hs], &h_final, &format!("LFM2.5 tap L3 tok {t}"));
 
@@ -2363,7 +2282,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         seq_states.push(emu.read_mem(state_va, state_bytes));
     }
 
-    // 3. Reset state -> run B=4 batched verify via Method 12 (L0) + Method 16 (L2 + L3) with snapshots!
     let zeros = vec![0u8; state_bytes];
     emu.write_mem(state_va, &zeros);
     let mut h_in_b = vec![0.0f32; 4 * hs];
@@ -2373,7 +2291,6 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     let aux_b = build_dual_rope_aux(&cfg, 0, 4);
     let dummy = [0u8; 4];
 
-    // Layer 0 (Method 12 with snapshot!)
     dense_sd.pos = 0;
     dense_sd.snap_dsp_va = snap_va;
     dense_sd.snap_step_stride = snap_step_stride as u32;
@@ -2385,11 +2302,10 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     assert_eq!(rc, 0);
     let h_after_l0_b = bytes_to_f32_vec(&outs12[0]);
 
-    // Layer 2 trunk (Method 16 op_code=0)
     let pdesc_t2 = TestQwen4PrefillDesc {
         op_code: 0,
         batch: 4,
-        flags: 1, // load_h_in
+        flags: 1,
         hs: hs as u32,
         hc: 1,
         inter: exp_inter as u32,
@@ -2428,12 +2344,11 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         by_exp.into_values().collect()
     };
 
-    // Layer 2 MoE + fused Layer 3 ShortConv trunk (with snapshot!)
     let g2 = build_groups(&mut emu, 0, 2, &outs_t2[0]);
     let pdesc_m2 = TestQwen4PrefillDesc {
         op_code: 1,
         batch: 4,
-        flags: Q4P_FLAG_EXP_Q4_STRIPE | 1 | 2 | 16, // prequant + inject + fuse_next
+        flags: Q4P_FLAG_EXP_Q4_STRIPE | 1 | 2 | 16,
         hs: hs as u32,
         hc: 1,
         inter: exp_inter as u32,
@@ -2454,12 +2369,11 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     );
     assert_eq!(rc, 0);
 
-    // Layer 3 MoE finish (return_h_out)
     let g3 = build_groups(&mut emu, 1, 3, &outs_m2[0]);
     let pdesc_m3 = TestQwen4PrefillDesc {
         op_code: 1,
         batch: 4,
-        flags: Q4P_FLAG_EXP_Q4_STRIPE | 1 | 2 | 4, // prequant + inject + return_h_out
+        flags: Q4P_FLAG_EXP_Q4_STRIPE | 1 | 2 | 4,
         hs: hs as u32,
         hc: 1,
         inter: exp_inter as u32,
@@ -2478,13 +2392,11 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     let batch_h = bytes_to_f32_vec(&outs_m3[0]);
     let batch_taps = bytes_to_f32_vec(&emu.read_mem(tap_va, 4 * aux_dim * 4));
 
-    // Assert 0-bit exact identity between B=1 (Method 7 + step_link) and B=4 (Method 12 + Method 16)!
     for t in 0..4 {
         assert_exact_f32_bits(&batch_h[t * hs..(t + 1) * hs], &seq_h[t], &format!("LFM2.5 B=4 vs B=1 tok {t}"));
         assert_exact_f32_bits(&batch_taps[t * aux_dim..(t + 1) * aux_dim], &seq_taps[t], &format!("LFM2.5 aux_tap B=4 vs B=1 tok {t}"));
     }
 
-    // 4. Verify Method 18 rollback for keep = 1, 2, 3 on BOTH L0 dense ShortConv AND L3 MoE ShortConv!
     let state_after_batch = emu.read_mem(state_va, state_bytes);
     let mut f_in = vec![0.0f32; hs];
     ws.lookup_row_f32("token_embd.weight", followup_tok as usize, &mut f_in).unwrap();
@@ -2567,27 +2479,18 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     emu.step_link_stop(mbox_va, sl_seq);
 }
 
-// ============================================================================
-// Test 6: DSP-side snapshot overflow guards (Fix 1.1)
-// Rejects any verify batch above the model's snapshot slot limit without
-// touching memory past the snapshot buffer:
-//   - DeltaNet (Method 12, Method 29, Method 16): B <= 4 (3 slots); B = 5 -> -2
-//   - ShortConv (Method 12, Method 16): B <= 8 (7 slots); B = 9 -> -2
-// ============================================================================
 #[test]
 fn test_dsp_snapshot_batch_bounds_guards() {
     let mut emu = HvxEmuClient::spawn();
     let hs = 256usize;
     let dummy = [0u8; 4];
 
-    // Allocate dummy buffers + canary snapshot buffer (all 0xA5 bytes)
     let slab_va = emu.alloc(4096);
     let state_va = emu.alloc(4096);
     let snap_va = emu.alloc(4096);
     let canary = vec![0xA5u8; 4096];
     emu.write_mem(snap_va, &canary);
 
-    // 1. Method 12 (op_run_qwen35_slab_prefill): DeltaNet layer + snap_dsp_va != 0 + batch = 5 -> -2
     let mut sd_dn = TestQwen35SlabDesc {
         num_layers: 1,
         hidden_size: hs as u32,
@@ -2613,7 +2516,7 @@ fn test_dsp_snapshot_batch_bounds_guards() {
         sliding_window: 0,
         layers: [TestQwen35LayerDesc::default(); MAX_SLAB_LAYERS],
     };
-    sd_dn.layers[0].is_full_attn = 0; // QWEN35_LAYER_DELTANET = 0
+    sd_dn.layers[0].is_full_attn = 0;
 
     let aux_5 = vec![0.0f32; 5 * 128];
     let h_5 = vec![0.0f32; 5 * hs];
@@ -2625,9 +2528,8 @@ fn test_dsp_snapshot_batch_bounds_guards() {
     assert_eq!(rc, -2, "Method 12 must reject DeltaNet batch=5 when snap_dsp_va != 0");
     assert_eq!(emu.read_mem(snap_va, 4096), canary, "Method 12 must not touch snap buffer on rejection");
 
-    // 2. Method 12: ShortConv layer + snap_dsp_va != 0 + batch = 9 -> -2
     let mut sd_sc = sd_dn;
-    sd_sc.layers[0].is_full_attn = 3; // QWEN35_LAYER_SHORTCONV = 3
+    sd_sc.layers[0].is_full_attn = 3;
     let aux_9 = vec![0.0f32; 9 * 128];
     let h_9 = vec![0.0f32; 9 * hs];
     let (rc, _) = emu.invoke(
@@ -2638,12 +2540,11 @@ fn test_dsp_snapshot_batch_bounds_guards() {
     assert_eq!(rc, -2, "Method 12 must reject ShortConv batch=9 when snap_dsp_va != 0");
     assert_eq!(emu.read_mem(snap_va, 4096), canary, "Method 12 ShortConv must not touch snap buffer on rejection");
 
-    // 3. Method 29 (op_run_dense_step, DENSE_ARCH_QWEN35): DeltaNet slab + snap_dsp_va != 0 + batch = 5 -> -2
     let meta_va = emu.alloc(4096);
     emu.write_mem(meta_va, as_bytes(&sd_dn));
     let lm_va = emu.alloc(4096);
     let ddesc = TestDenseStepDesc {
-        arch: 1, // DENSE_ARCH_QWEN35
+        arch: 1,
         batch: 5,
         pos0: 0,
         num_slabs: 1,
@@ -2668,7 +2569,6 @@ fn test_dsp_snapshot_batch_bounds_guards() {
     assert_eq!(rc, -2, "Method 29 must reject DeltaNet batch=5 when snap_dsp_va != 0");
     assert_eq!(emu.read_mem(snap_va, 4096), canary, "Method 29 must not touch snap buffer on rejection");
 
-    // 4. Method 16 (q4p_run_trunk_batch, op_code=0): DeltaNet layer + snap_dsp_va != 0 + batch = 5 -> -2
     let mut pdesc_dn = TestQwen4PrefillDesc {
         op_code: 0,
         batch: 5,
@@ -2686,7 +2586,7 @@ fn test_dsp_snapshot_batch_bounds_guards() {
     pdesc_dn.layer.hidden_size = hs as u32;
     pdesc_dn.layer.hc_count = 1;
     pdesc_dn.layer.is_full_attn = 0;
-    pdesc_dn.layer.layer_flags = Q4_LAYER_FLAG_STD_RESIDUAL; // DeltaNet (not ShortConv)
+    pdesc_dn.layer.layer_flags = Q4_LAYER_FLAG_STD_RESIDUAL;
     let (rc, _) = emu.invoke(
         16,
         &[as_bytes(&pdesc_dn), slice_as_bytes(&aux_5), slice_as_bytes(&h_5)],
@@ -2695,7 +2595,6 @@ fn test_dsp_snapshot_batch_bounds_guards() {
     assert_eq!(rc, -2, "Method 16 must reject Qwen4 DeltaNet batch=5 when snap_dsp_va != 0");
     assert_eq!(emu.read_mem(snap_va, 4096), canary, "Method 16 DeltaNet must not touch snap buffer on rejection");
 
-    // 5. Method 16: ShortConv layer + snap_dsp_va != 0 + batch = 9 -> -2
     let mut pdesc_sc = pdesc_dn;
     pdesc_sc.batch = 9;
     pdesc_sc.layer.layer_flags = Q4_LAYER_FLAG_STD_RESIDUAL | Q4_LAYER_FLAG_SHORTCONV;
@@ -2708,15 +2607,6 @@ fn test_dsp_snapshot_batch_bounds_guards() {
     assert_eq!(emu.read_mem(snap_va, 4096), canary, "Method 16 ShortConv must not touch snap buffer on rejection");
 }
 
-// ============================================================================
-// Test 7: Multi-session g_aux_tap ownership isolation on real DSP (Fix 1.2)
-// Drives the production AuxTapOwnerTracker against one shared DSP instance
-// with 3 sessions (tapped A, tapped B, untapped C):
-//   - single-session hot path: 0 extra Method 30 RPCs
-//   - untapped C never overwrites A's tap buffer
-//   - dropping non-owner A does not disable B's active tap
-//   - dropping owner A2 disables global tap; B re-installs cleanly on next step
-// ============================================================================
 #[test]
 fn test_aux_tap_multi_session_isolation_dsp() {
     use aegon_hexagon::qwen35_dsp::{AegonAuxTapCfg, AuxTapOwnerTracker};
@@ -2784,7 +2674,6 @@ fn test_aux_tap_multi_session_isolation_dsp() {
         assert_eq!(rc, 0);
     };
 
-    // First collect ground-truth reference taps for session B's 3-token trajectory [55, 66, 88].
     let ref_cfg = make_cfg(tap_ref_va);
     let mut ref_b_taps = Vec::new();
     let mut dummy_cnt = 0usize;
@@ -2793,7 +2682,6 @@ fn test_aux_tap_multi_session_isolation_dsp() {
         run_tok(&mut emu, state_ref, p, tok);
         ref_b_taps.push(bytes_to_f32_vec(&emu.read_mem(tap_ref_va, aux_dim * 4)));
     }
-    // Reset DSP global tap before starting tracker test.
     let zero_cfg = AegonAuxTapCfg::default();
     send_cfg(&mut emu, &mut dummy_cnt, &zero_cfg).unwrap();
 
@@ -2806,7 +2694,6 @@ fn test_aux_tap_multi_session_isolation_dsp() {
     let cfg_a = make_cfg(tap_a_va);
     let cfg_b = make_cfg(tap_b_va);
 
-    // 1. Session A installs tap & runs 2 steps -> 1 RPC total (0 extra RPCs on step 2).
     tracker.install(s_a, &cfg_a, |c| send_cfg(&mut emu, &mut cfg_rpcs, c)).unwrap();
     tracker.ensure_active(s_a, Some(&cfg_a), |c| send_cfg(&mut emu, &mut cfg_rpcs, c)).unwrap();
     run_tok(&mut emu, state_a, 0, 11);
@@ -2816,7 +2703,6 @@ fn test_aux_tap_multi_session_isolation_dsp() {
     let tap_a_after_22 = emu.read_mem(tap_a_va, aux_dim * 4);
     assert!(bytes_to_f32_vec(&tap_a_after_22).iter().any(|&v| v != 0.0));
 
-    // 2. Untapped session C runs -> clears global tap (cfg_rpcs=2) so A's buffer is UNTOUCHED!
     tracker.ensure_active(s_c, None, |c| send_cfg(&mut emu, &mut cfg_rpcs, c)).unwrap();
     assert_eq!(cfg_rpcs, 2);
     run_tok(&mut emu, state_c, 0, 99);
@@ -2826,7 +2712,6 @@ fn test_aux_tap_multi_session_isolation_dsp() {
         "untapped session C must never write into session A's tap buffer"
     );
 
-    // 3. Session B installs tap & runs token 55 -> matches ref_b_taps[0], A's buffer still untouched.
     tracker.install(s_b, &cfg_b, |c| send_cfg(&mut emu, &mut cfg_rpcs, c)).unwrap();
     assert_eq!(cfg_rpcs, 3);
     tracker.ensure_active(s_b, Some(&cfg_b), |c| send_cfg(&mut emu, &mut cfg_rpcs, c)).unwrap();
@@ -2836,7 +2721,6 @@ fn test_aux_tap_multi_session_isolation_dsp() {
     assert_exact_f32_bits(&tap_b_0, &ref_b_taps[0], "session B step 0 aux tap");
     assert_eq!(emu.read_mem(tap_a_va, aux_dim * 4), tap_a_after_22);
 
-    // 4. Drop non-owner session A while B owns -> 0 RPCs! B runs token 66 with 0 RPCs & fresh rows!
     tracker.release_if_owner(s_a, |c| send_cfg(&mut emu, &mut cfg_rpcs, c)).unwrap();
     assert_eq!(cfg_rpcs, 3, "dropping non-owner session A must not clear B's active tap");
     tracker.ensure_active(s_b, Some(&cfg_b), |c| send_cfg(&mut emu, &mut cfg_rpcs, c)).unwrap();
@@ -2845,8 +2729,6 @@ fn test_aux_tap_multi_session_isolation_dsp() {
     let tap_b_1 = bytes_to_f32_vec(&emu.read_mem(tap_b_va, aux_dim * 4));
     assert_exact_f32_bits(&tap_b_1, &ref_b_taps[1], "session B step 1 aux tap after non-owner A drop");
 
-    // 5. New session A2 takes ownership, runs, then drops (owner -> sends zero-cfg).
-    //    B's next step re-installs cfg_b and captures fresh step 2 rows (NOT stale step 1 rows!).
     let s_a2 = tracker.alloc_session_id();
     let cfg_a2 = make_cfg(tap_a2_va);
     tracker.install(s_a2, &cfg_a2, |c| send_cfg(&mut emu, &mut cfg_rpcs, c)).unwrap();

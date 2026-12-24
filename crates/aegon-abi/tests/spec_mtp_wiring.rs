@@ -1,22 +1,3 @@
-//! End-to-end integration tests for MTP + N-gram speculative wiring across CPU, Vulkan,
-//! and GPU-visible Hybrid (`HybridSession<Vulkan, Vulkan>`) on all four dense models:
-//!   - Gemma 4 E2B (`/tmp/gemma-4-E2B.aegon`)
-//!   - Gemma 4 E4B (`/srv/code/aegon/.local/models/unsloth/gemma-4-E4B-it-Q4_K_M.gguf`)
-//!   - Qwen3.5-2B  (`/srv/code/aegon/.local/models/unsloth/Qwen3.5-2B-Q4_K_M.gguf`)
-//!   - Qwen3.5-4B  (`/srv/code/aegon/.local/models/unsloth/Qwen3.5-4B-Q4_K_M.gguf`)
-//!
-//! Covers:
-//!   1. Clear error handling (missing/mismatched drafter dirs, mid-session attach, detach).
-//!   2. Greedy parity vs `AEGON_SPECULATIVE=0` over 128 tokens (two-turn prose & grounded prompt).
-//!   3. Forced K patterns & forced wrong drafts (0/1/2-accept partial rejection, sliding-window
-//!      wrap past 512 on Gemma 4, DeltaNet rollback on Qwen3.5).
-//!   4. Sampled decoding (`temp > 0`) with fixed seed identical to `AEGON_SPECULATIVE=0`.
-//!   5. Drafter state parity after mixed rounds vs a fresh drafter fed the same real history.
-//!   6. Cross-check against CPU reference so Vulkan plain+spec cannot both be wrong in the same way.
-//!   7. GPU-visible Hybrid multi-turn parity (both `keep_prefill=true` and `keep_prefill=false`).
-//!
-//! Skips cleanly when a model file, drafter directory, or Vulkan device is absent.
-
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -250,12 +231,6 @@ impl Drop for CpuModelGuard {
     }
 }
 
-/// Core speculative parity battery shared by CPU and Vulkan sessions:
-/// - two-turn prose (64 + 64 = 128 tok), greedy
-/// - grounded prompt (128 tok), greedy
-/// - forced K patterns + forced wrong drafts (0/1/2-accept rejections, DeltaNet rollback)
-/// - optional sliding-window wrap (>512 tokens) on Gemma 4
-/// - sampled decoding (`temp = 0.8, seed = 1337`, 2 turns)
 fn run_parity_battery<FNew, FTok>(
     label: &str,
     is_qwen: bool,
@@ -271,7 +246,6 @@ fn run_parity_battery<FNew, FTok>(
     let t2 = format_turn2(is_qwen, PROSE_TURN2);
     let grounded = format_turn1(is_qwen, GROUNDED_PROMPT);
 
-    // 1. Two-turn prose (64 + 64 = 128 tokens), greedy.
     let s_plain = make_session(0.0, 42, false, None);
     let plain_t1 = run_generate(s_plain, &t1, 64);
     let plain_t2 = run_generate(s_plain, &t2, 64);
@@ -297,7 +271,6 @@ fn run_parity_battery<FNew, FTok>(
         mtp_stats.plain_steps,
     );
 
-    // 2. Grounded prompt (128 tokens), greedy.
     unsafe {
         aegon_session_reset(s_plain);
         aegon_session_reset(s_mtp);
@@ -321,7 +294,6 @@ fn run_parity_battery<FNew, FTok>(
         g_stats.plain_steps,
     );
 
-    // 3. Forced K patterns + forced wrong drafts (partial/full rejection + DeltaNet rollback).
     unsafe {
         aegon_session_reset(s_plain);
         aegon_session_reset(s_mtp);
@@ -347,7 +319,6 @@ fn run_parity_battery<FNew, FTok>(
         "[{label}] forced wrong drafts must cause rejections"
     );
 
-    // 4. Sliding-window wrap (>512 tokens) on Gemma 4 with forced partial rejections.
     if run_sliding_wrap && !is_qwen {
         unsafe {
             aegon_session_reset(s_plain);
@@ -396,7 +367,6 @@ fn run_parity_battery<FNew, FTok>(
         eprintln!("[{label}] sliding-window wrap (pos 520..544) with forced rejections EXACT");
     }
 
-    // 5. Sampled decoding (temp=0.8, seed=1337, 2 turns) with forced K + wrong drafts.
     let s_sp_plain = make_session(0.8, 1337, false, None);
     let s_sp_mtp = make_session(0.8, 1337, true, Some(draft_dir));
     unsafe {
@@ -511,8 +481,6 @@ fn check_vk_vs_cpu_reference<FNew>(
     );
 }
 
-/// Full Vulkan + Hybrid + drafter state parity + CPU reference check for a Gemma 4 model,
-/// loading ONE `Gemma4VulkanModel` (1 VkInstance total for this model).
 fn run_vulkan_and_hybrid_gemma4(label: &str, model_path: &str, draft_dir: &str) {
     if !Path::new(model_path).is_file() || !Path::new(draft_dir).is_dir() {
         eprintln!("[skip] {label}: missing model or drafter");
@@ -536,8 +504,6 @@ fn run_vulkan_and_hybrid_gemma4(label: &str, model_path: &str, draft_dir: &str) 
         s
     };
 
-    // 1. Vulkan parity battery (128 tok prose, 128 tok grounded, forced K & wrong drafts,
-    //    sliding-window wrap past 512, sampled temp=0.8 seed=1337).
     run_parity_battery(
         &format!("vk-{label}"),
         false,
@@ -547,7 +513,6 @@ fn run_vulkan_and_hybrid_gemma4(label: &str, model_path: &str, draft_dir: &str) 
         |text, bos| vm.tokenizer.encode(text, bos),
     );
 
-    // 2. Drafter state parity after mixed rounds vs fresh drafter on same real history.
     {
         let prompt1 = format_turn1(false, GROUNDED_PROMPT);
         let prompt2 = format_turn2(false, PROSE_TURN2);
@@ -617,7 +582,6 @@ fn run_vulkan_and_hybrid_gemma4(label: &str, model_path: &str, draft_dir: &str) 
         unsafe { aegon_session_destroy(s) };
     }
 
-    // 3. GPU-visible Hybrid (3 turns: long->short->long, both keep_prefill=true and false).
     {
         let t1 = format_turn1(false, PROSE_TURN1);
         let t2 = format_turn2(false, "Summarize in 10 words.");
@@ -700,12 +664,9 @@ fn run_vulkan_and_hybrid_gemma4(label: &str, model_path: &str, draft_dir: &str) 
         }
     }
 
-    // 4. Cross-check Vulkan MTP against CPU reference.
     check_vk_vs_cpu_reference(&format!("vk-{label}"), model_path, draft_dir, false, make_vk);
 }
 
-/// Full Vulkan + Hybrid + drafter state parity + CPU reference check for a Qwen3.5 model,
-/// loading ONE `Qwen35VulkanModel` (1 VkInstance total for this model).
 fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) {
     if !Path::new(model_path).is_file() || !Path::new(draft_dir).is_dir() {
         eprintln!("[skip] {label}: missing model or drafter");
@@ -729,8 +690,6 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
         s
     };
 
-    // 1. Vulkan parity battery (128 tok prose, 128 tok grounded, forced K & wrong drafts
-    //    hitting DeltaNet rollback, sampled temp=0.8 seed=1337).
     run_parity_battery(
         &format!("vk-{label}"),
         true,
@@ -740,7 +699,6 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
         |text, bos| vm.tokenizer.encode(text, bos),
     );
 
-    // 2. Drafter state parity after mixed rounds vs fresh drafter on same real history.
     {
         let prompt1 = format_turn1(true, GROUNDED_PROMPT);
         let prompt2 = format_turn2(true, PROSE_TURN2);
@@ -830,14 +788,12 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
                 cpu_ok && unsafe { session_qwen35_drafter_state_equals(s, &fresh) },
                 "[vk-{label}] GPU Qwen3.5 MTP drafter state != fresh CPU drafter (stats={st:?})"
             );
-            // Exact bit-for-bit parity against a fresh GPU drafter on the same real history.
             assert!(
                 unsafe { session_qwen35_gpu_drafter_state_equals(s, &mut fresh_gpu) },
                 "[vk-{label}] GPU Qwen3.5 MTP drafter state != fresh GPU drafter (exact)"
             );
             eprintln!("[vk-{label}] GPU vs fresh GPU drafter state parity EXACT (pos={pos2})");
 
-            // Bite tests: swapped positions, neighbour replacement, and 1-slot shift MUST all fail!
             let (mut k_gpu, mut v_gpu) = (Vec::new(), Vec::new());
             assert!(unsafe { session_qwen35_gpu_read_kv(s, &mut k_gpu, &mut v_gpu) });
             let k_cpu: Vec<f32> = fresh.kv_k_f16().iter().map(|&x| f16_to_f32(x)).collect();
@@ -846,7 +802,6 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
             let n_slots = st.positions;
             assert!(n_slots >= 20);
 
-            // (a) Swapped positions (10 <-> 11)
             let (mut k_swap, mut v_swap) = (k_gpu.clone(), v_gpu.clone());
             for d in 0..kv_dim {
                 k_swap.swap(10 * kv_dim + d, 11 * kv_dim + d);
@@ -860,7 +815,6 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
                 "[vk-{label}] bite test (swapped pos 10<->11) unexpectedly passed! {st_swap:?}"
             );
 
-            // (b) One position replaced by its neighbour (pos 10 <- pos 11)
             let (mut k_rep, mut v_rep) = (k_gpu.clone(), v_gpu.clone());
             for d in 0..kv_dim {
                 k_rep[10 * kv_dim + d] = k_gpu[11 * kv_dim + d];
@@ -874,7 +828,6 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
                 "[vk-{label}] bite test (neighbour replace pos 10<-11) unexpectedly passed! {st_rep:?}"
             );
 
-            // (c) Entire KV shifted by one slot
             let mut k_shift = vec![0.0f32; k_gpu.len()];
             let mut v_shift = vec![0.0f32; v_gpu.len()];
             k_shift[kv_dim..].copy_from_slice(&k_gpu[..k_gpu.len() - kv_dim]);
@@ -905,7 +858,6 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
         unsafe { aegon_session_destroy(s) };
     }
 
-    // 3. GPU-visible Hybrid (3 turns: long->short->long, both keep_prefill=true and false).
     {
         let t1 = format_turn1(true, PROSE_TURN1);
         let t2 = format_turn2(true, "Summarize in 10 words.");
@@ -988,7 +940,6 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
         }
     }
 
-    // 4. Cross-check Vulkan MTP against CPU reference.
     check_vk_vs_cpu_reference(&format!("vk-{label}"), model_path, draft_dir, true, make_vk);
 }
 
@@ -999,7 +950,6 @@ fn draft_model_validation_errors_are_clear_and_never_crash() {
     };
     let s = guard.create_session(256, 0.0, 42, true, None);
 
-    // 1. Missing directory -> ErrIo
     let missing = CString::new("/tmp/aegon_nonexistent_draft_dir_99999").unwrap();
     assert_eq!(
         unsafe { aegon_session_set_draft_model(s, missing.as_ptr()) },
@@ -1007,7 +957,6 @@ fn draft_model_validation_errors_are_clear_and_never_crash() {
     );
     assert!(!last_err().is_empty());
 
-    // 2. Wrong architecture (Gemma 4 drafter on Qwen3.5 target) -> ErrFormat
     if Path::new(E2B_DRAFT).is_dir() {
         let wrong_arch = CString::new(E2B_DRAFT).unwrap();
         assert_eq!(
@@ -1017,7 +966,6 @@ fn draft_model_validation_errors_are_clear_and_never_crash() {
         assert!(!last_err().is_empty());
     }
 
-    // 3. Wrong size (Qwen3.5-4B drafter on Qwen3.5-2B target) -> ErrFormat
     if Path::new(Q4B_DRAFT).is_dir() {
         let wrong_size = CString::new(Q4B_DRAFT).unwrap();
         assert_eq!(
@@ -1027,12 +975,10 @@ fn draft_model_validation_errors_are_clear_and_never_crash() {
         assert!(last_err().contains("mismatch"), "expected mismatch error, got: {}", last_err());
     }
 
-    // 4. Null/empty detach -> Ok
     assert_eq!(unsafe { aegon_session_set_draft_model(s, std::ptr::null()) }, AegonStatus::Ok);
     let empty = CString::new("").unwrap();
     assert_eq!(unsafe { aegon_session_set_draft_model(s, empty.as_ptr()) }, AegonStatus::Ok);
 
-    // 5. Attaching mid-conversation (pos > 0) -> ErrInvalidArg
     let tok = [1i32];
     assert_eq!(unsafe { aegon_prefill(s, tok.as_ptr(), 1) }, AegonStatus::Ok);
     if Path::new(Q2B_DRAFT).is_dir() {

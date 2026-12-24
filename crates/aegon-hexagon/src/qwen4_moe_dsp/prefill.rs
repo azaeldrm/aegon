@@ -1,5 +1,3 @@
-//! Batched prefill.
-
 use super::*;
 
 impl Qwen4MoeHexagonSession {
@@ -92,10 +90,6 @@ impl Qwen4MoeHexagonSession {
         model.rpc.invoke(model.dsp_handle, 16, n_in, n_out, &mut args)
     }
 
-    /// Shared 40-layer Method 16 batched chunk runner used by both `prefill_tokens` (B <= 32)
-    /// and `forward_verify_batch` (B = 2..=4, with per-step DeltaNet & PLE snapshot capture).
-    /// Fuses Layer `l`'s final MoE chunk with Layer `l+1`'s batched dense trunk (flags bit 4)
-    /// whenever Layer `l+1` has no host PLE, cutting FastRPC round-trips by 38/step on 40L models.
     pub(super) fn run_method16_chunk(
         &mut self,
         model: &Qwen4MoeHexagonModel,
@@ -121,7 +115,6 @@ impl Qwen4MoeHexagonSession {
 
         let mut ngram = self.start_ngram_prep(chunk_toks);
 
-        // 1. Embeddings + RoPE tables for all `batch` tokens
         for (t, &tok) in chunk_toks.iter().enumerate() {
             model
                 .weights
@@ -139,7 +132,6 @@ impl Qwen4MoeHexagonSession {
             }
         }
 
-        // 2. 40 Layers: Fused Batched Dense Trunk + Double-Buffered Expert-Grouped Q2_G32/Q2_G64 MoE!
         let mut trunk_already_run = false;
         let mut have_la_mixed = false;
         for l in 0..cfg.num_hidden_layers {
@@ -303,8 +295,6 @@ impl Qwen4MoeHexagonSession {
                 have_la_mixed = want_la;
             }
 
-            // Group all batch * top_k routed pairs by unique expert_id and plan hits/pending/misses
-            // (pins Layer l's slots to current_epoch before submitting L+1 lookahead prefetches!)
             let en = &model.expert_names[l];
             let slot_stride = self.expert_cache.slot_stride();
             let plan = self.expert_cache.plan_grouped_batch(
@@ -315,7 +305,6 @@ impl Qwen4MoeHexagonSession {
                 top_k,
             )?;
 
-            // Capture last prefill token's layer-0 router choices for post-prefill warm-up.
             if need_final_h && !capture_snaps && l == 0 && batch > 0 {
                 let r_last = &routes[batch - 1];
                 let slot_vec = &mut self.prefill_last_preds[0];
@@ -325,8 +314,6 @@ impl Qwen4MoeHexagonSession {
                 }
             }
 
-            // L+1 Lookahead: submit confidence-gated predicted experts for Layer l+1 to overlap
-            // with Layer l's Method 16 MoE chunks + Layer l+1's fused dense trunk!
             if have_la_mixed && l + 1 < cfg.num_hidden_layers {
                 if need_final_h && !capture_snaps && batch > 0 {
                     let last_h = &self.lookahead_mixed_b[(batch - 1) * hs..batch * hs];
@@ -416,7 +403,6 @@ impl Qwen4MoeHexagonSession {
             }
 
             if miss_ranges.is_empty() {
-                // 100% cache hit: single Method 16 (op=1) RPC (+ optional fused Layer l+1 trunk)!
                 let flags = 1u32 | 2u32 | if !can_fuse_next && next_needs_h { 4u32 } else { 0u32 };
                 let desc = make_moe_desc(plan.hit_groups.len(), flags, can_fuse_next);
                 let h_out_opt = if !can_fuse_next && next_needs_h {
@@ -445,7 +431,6 @@ impl Qwen4MoeHexagonSession {
                     next_la_opt,
                 )?;
             } else {
-                // Double-buffered pipeline: overlap Hexagon DSP chunk execution with ARM64 UFS loads!
                 let dio_pool = self.expert_cache.direct_pool();
                 let first_miss_range = miss_ranges[0].clone();
                 let did_prequant = if !plan.hit_groups.is_empty() {
@@ -565,11 +550,6 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    /// High-throughput batched expert-grouped MoE prefill (Method 16, up to B=32 tokens/pass;
-    /// configurable via `AEGON_HEXAGON_PREFILL_B`, automatically clamped to L2 & cache headroom)
-    /// for `.aegon` Q2_G32 models with double-buffered DSP + UFS miss pipelining!
-    /// Falls back cleanly to `forward_token` (which still uses Method 14+15 async overlap)
-    /// for GGUF models, short prompts (< 4 tokens), or unsupported configs.
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         self.model.ensure_dsp_active()?;
         if tokens.is_empty() {
@@ -687,11 +667,10 @@ impl Qwen4MoeHexagonSession {
                 self.expert_cache.slot_count()
             );
         }
-        moe_prof::report("prefill"); // Start decode with clean counters.
+        moe_prof::report("prefill");
         if self.profile {
             self.report_trunk_steps("prefill");
         }
-        // Prediction-guided warm-up for decode token 1 (lossless: only affects what is cached).
         if self.lookahead_enabled {
             let _ = self.expert_cache.submit_warmup_prefetches(
                 &model.weights,

@@ -1,14 +1,3 @@
-//! Synthetic (no-model-files) and real-model GPU vs CPU tests for `Gemma4MtpVulkanDrafter`.
-//!
-//! Covers:
-//! 1. Synthetic small drafter + Q8_G32 KV (wrapped sliding window, `kv_len` = 0, 1, 63, 64, 65, 600, 1500,
-//!    `k` = 1..=8) for both `Q8G32` and `Bf16Split` candidate heads: hidden state parity, exact top-1
-//!    token IDs, and probability agreement against `FastGemma4MtpDrafter`.
-//! 2. Target embedding row-fetch across Q4_G32, Q3_G32, Q2_G32, Q2_G64, multi-chunk slabs, and Hadamard rotation.
-//! 3. Real Gemma 4 E2B and E4B models: 3 prompts (>= 60 positions) feeding identical tokens + hidden states
-//!    into CPU and GPU drafters (both Q8 and BF16 candidate heads), verifying top-1 agreement and
-//!    `k = 3` acceptance within 1.5 percentage points of the CPU drafter.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -73,8 +62,6 @@ fn f32_to_bf16_le_bytes(v: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Pack one Q8_G32 KV row (matching `vk_qknorm_rope_q8.comp` `packSnorm4x8` + `packHalf2x16(amax)`)
-/// and return the exact dequantized f32 values so CPU and GPU see identical KV entries.
 fn pack_kv_q8_row(src: &[f32], kv_words: &mut [u32], q8_off: usize, sc_off: usize) -> Vec<f32> {
     let n = src.len();
     let n_grp = n / 32;
@@ -155,8 +142,6 @@ fn build_synthetic_drafter_safetensors(cfg: &Gemma4MtpConfig, seed: u64, q8_exac
     push_f32_tensor(&mut rng, &mut owned_bytes, "post_projection.weight".into(), vec![bh, h], 0.06, 0.0, q8_exact);
     push_f32_tensor(&mut rng, &mut owned_bytes, "model.norm.weight".into(), vec![h], 0.1, 1.0, false);
 
-    // Build realistic clustered embed_tokens & centroids so top-1 candidates have clear margins
-    // (avoiding near-zero random-noise ties over 8 autoregressive steps).
     let mut cent_vecs = vec![0.0f32; cfg.num_centroids.max(1) * h];
     for c in 0..cfg.num_centroids.max(1) {
         for d in 0..h {
@@ -383,8 +368,6 @@ fn build_synthetic_kv(
 fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
     let vk = Arc::new(VkContext::new().expect("Vulkan context required"));
 
-    // Realistic Gemma 4 head dims (256 sliding, 512 full, 512 sliding window, 4 layers) with
-    // compact vocab/centroids/backbone so the test runs in < 2s with zero model files.
     let cfg = Gemma4MtpConfig {
         backbone_hidden_size: 256,
         hidden_size: 128,
@@ -416,7 +399,6 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
     let mut f32_ref = Gemma4MtpDrafter::from_parts(cfg.clone(), &mut st_ref).unwrap();
     let st = Arc::new(SafetensorsFile::from_bytes(st_bytes).unwrap());
 
-    // Build shared synthetic pre-scaled target embeddings [vocab, bh].
     let bh = cfg.backbone_hidden_size;
     let vocab = cfg.vocab_size;
     let mut rng = Rng::new(0xBEEF_5678);
@@ -433,7 +415,7 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
     }
 
     let max_ctx = 1600usize;
-    let sl_cap = cfg.sliding_window + 128; // 640 (same as target Gemma4VulkanModel)
+    let sl_cap = cfg.sliding_window + 128;
     let fl_cap = max_ctx;
 
     let mut cpu = FastGemma4MtpDrafter::from_parts(
@@ -450,7 +432,6 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
     )
     .unwrap();
 
-    // Build full 1500-position KV cache once on GPU and mirror into CPU.
     let max_kv_len = 1500usize;
     let (kv_buf, kv_layout, sl_k, sl_v, fl_k, fl_v) =
         build_synthetic_kv(&vk, &cfg, sl_cap, fl_cap, max_kv_len, 0xABCD_9999);
@@ -481,9 +462,7 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
             *x = ((i as f32 * 0.37).sin()) * 0.6;
         }
 
-        // Test kv_len = 0 (warm-up path) plus all required lengths including wrapped sliding windows.
         for &kv_len in &[0usize, 1, 63, 64, 65, 600, 1500] {
-            // Re-sync CPU mirror to exact 0..kv_len (rolling back / resetting cleanly).
             cpu.reset();
             if kv_len > 0 {
                 let sl_stride = cfg.num_key_value_heads * cfg.head_dim;
@@ -499,8 +478,6 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
                 .unwrap();
             }
 
-            // Build fresh KV buffer containing ONLY positions 0..kv_len so sliding ring slots match
-            // what the target session has at position `kv_len` (since kv_len=1500 overwrote earlier ring slots!).
             let (cur_kv_buf, _, _, _, _, _) = if kv_len == max_kv_len {
                 (
                     VkBuf {
@@ -521,7 +498,6 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
 
             let last_tok = ((kv_len * 17 + 5) % vocab) as u32;
 
-            // Check k = 1..=8 (and hidden state parity at k=1 and k=8).
             let ks: &[usize] = if kv_len == 600 || kv_len == 1500 || kv_len == 64 {
                 &[1, 2, 3, 4, 5, 6, 7, 8]
             } else {
@@ -529,8 +505,6 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
             };
 
             for &k in ks {
-                // Compare against exact F32 reference `Gemma4MtpDrafter` (no i8 activation quant!)
-                // AND against `FastGemma4MtpDrafter` (Q8_G32 + i8 act quant).
                 let sl_view = KvCacheView {
                     is_sliding: false,
                     capacity: max_kv_len,
@@ -586,7 +560,6 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
                 )
                 .unwrap();
 
-                // Check hidden state parity at every k against exact F32 ref!
                 {
                     let mut cur_h = init_hidden.clone();
                     let mut nxt_h = vec![0.0f32; bh];
@@ -622,7 +595,6 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
                 }
 
                 if gpu_ids != ref_ids {
-                    // Check if the first differing step had a near-zero logit tie (< 5e-3) in F32 ref.
                     let mut cur_h = init_hidden.clone();
                     let mut nxt_h = vec![0.0f32; bh];
                     let mut logits = vec![0.0f32; vocab];
@@ -675,8 +647,6 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
 fn target_embed_row_fetch_all_quant_formats_and_hadamard() {
     let vk = Arc::new(VkContext::new().expect("Vulkan context required"));
 
-    // Tiny 1-layer unmasked drafter where we test TargetEmbedGpu::OwnedChunks across
-    // Q4_G32, Q3_G32, Q2_G32, Q2_G64, multi-chunk split, and had_log2=6 FWHT.
     let bh = 128usize;
     let vocab = 64usize;
     let cfg = Gemma4MtpConfig {
@@ -730,7 +700,6 @@ fn target_embed_row_fetch_all_quant_formats_and_hadamard() {
             }
         }
 
-        // Split into 2 chunks (0..32 and 32..64) and compute exact expected dequantized rows.
         let half = vocab / 2;
         let mut chunks = Vec::new();
         let mut expected_rows = HashMap::with_capacity(vocab);
@@ -914,7 +883,6 @@ fn target_embed_row_fetch_all_quant_formats_and_hadamard() {
         )
         .unwrap();
 
-        // Test token in chunk 0 (tok=5) and token in chunk 1 (tok=47).
         for &start_tok in &[5u32, 47u32] {
             let mut c_ids = Vec::new();
             let mut c_p = Vec::new();
@@ -978,7 +946,7 @@ fn eval_real_model(label: &str, model_path: &str, draft_dir: &str) {
         "Explain the difference between TCP and UDP in computer networking, and give two concrete examples of protocols using each.",
         "Write a short Python function that merges two sorted lists without using built-in sort, then explain its time complexity.",
     ];
-    let gen_tokens = 28usize; // 3 prompts * (28 - 3) = 75 evaluated k=3 positions (>= 60)
+    let gen_tokens = 28usize;
 
     struct Gemma4PromptRun {
         p_init: usize,

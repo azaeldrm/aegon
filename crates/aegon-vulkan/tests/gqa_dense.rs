@@ -121,15 +121,14 @@ fn assert_bits_eq(label: &str, a: &[f32], b: &[f32]) {
     }
 }
 
-/// Build a minimal valid `AEGTOK1\0` binary tokenizer with `vocab_size` tokens.
 fn make_minimal_tokenizer(vocab_size: usize) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"AEGTOK1\0");
-    out.extend_from_slice(&(vocab_size as u32).to_le_bytes()); // vocab_len
-    out.extend_from_slice(&0u32.to_le_bytes()); // merges_len
-    out.extend_from_slice(&0u32.to_le_bytes()); // special_len
-    out.extend_from_slice(&1u32.to_le_bytes()); // bos_id
-    out.extend_from_slice(&2u32.to_le_bytes()); // eos_id
+    out.extend_from_slice(&(vocab_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
     for b in 0..256u32 {
         out.extend_from_slice(&b.min((vocab_size.saturating_sub(1)) as u32).to_le_bytes());
     }
@@ -139,7 +138,7 @@ fn make_minimal_tokenizer(vocab_size: usize) -> Vec<u8> {
         out.extend_from_slice(&(sb.len() as u16).to_le_bytes());
         out.extend_from_slice(sb);
     }
-    out.push(0u8); // flags
+    out.push(0u8);
     out
 }
 
@@ -322,7 +321,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
         vk_model.max_slab_bytes()
     );
 
-    // 20 prompt tokens (triggers DP4A tiled prefill path) + 4 decode tokens
     let prompt: Vec<u32> = (0..20u32).map(|i| (i * 7 + 3) % spec.vocab_size as u32).collect();
     let extra: [u32; 4] = [
         5 % spec.vocab_size as u32,
@@ -331,7 +329,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
         63 % spec.vocab_size as u32,
     ];
 
-    // 1. Sequential GPU (and optional CPU parity)
     let mut vk_seq = Qwen35VulkanSession::new(Arc::clone(&vk_model), 128).unwrap();
     let mut cpu_seq = cpu_model.as_ref().map(|m| Qwen35CpuSession::new(Arc::clone(m), 128, 2));
 
@@ -362,7 +359,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
         None
     };
 
-    // Capture sequential reference logits + hidden states for the 4 extra tokens
     let mut seq_logits = Vec::with_capacity(extra.len());
     let mut seq_hidden = Vec::with_capacity(extra.len());
     for &tid in &extra {
@@ -382,7 +378,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
         seq_hidden.push(vk_seq.verify_hidden(0).to_vec());
     }
 
-    // 2. Batched prefill (DP4A) vs token-by-token GPU + prefill hidden window hook
     let mut vk_pf = Qwen35VulkanSession::new(Arc::clone(&vk_model), 128).unwrap();
     let win = 4usize;
     vk_pf.set_prefill_hidden_window(win);
@@ -407,7 +402,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
         spec.name
     );
     assert_eq!(argmax(&vk_pf.logits), argmax(&prompt_logits_seq), "{}: prefill argmax mismatch", spec.name);
-    // Continued decode after batched prefill must also match sequential decode
     vk_pf.forward_token(extra[0], true).unwrap();
     let cos_pf_dec = cosine_sim(&vk_pf.logits, &seq_logits[0]);
     assert!(
@@ -416,7 +410,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
         spec.name
     );
 
-    // 3. Single-token argmax path matches argmax(logits)
     let mut vk_am = Qwen35VulkanSession::new(Arc::clone(&vk_model), 128).unwrap();
     for &tid in &prompt {
         vk_am.forward_token(tid, false).unwrap();
@@ -427,7 +420,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
         assert_bits_eq(&format!("{} forward_token_argmax hidden step={step}", spec.name), vk_am.verify_hidden(0), &seq_hidden[step]);
     }
 
-    // 4. Speculative verify B=2, 3, 4 vs sequential: BIT-EXACT logits, argmax, hidden states, and commit/rollback!
     for &b in &[2usize, 3, 4] {
         let mut vk_ver = Qwen35VulkanSession::new(Arc::clone(&vk_model), 128).unwrap();
         for &tid in &prompt {
@@ -441,11 +433,9 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
             assert_bits_eq(&format!("{} verify B={b} row={t} hidden", spec.name), vk_ver.verify_hidden(t), &seq_hidden[t]);
         }
 
-        // Test commit_verify rollback for keep = 1, 2 (when b > 2), and full b
         let keep = if b > 2 { 2 } else { 1 };
         vk_ver.commit_verify(b, keep).unwrap();
         assert_eq!(vk_ver.pos, prompt.len() + keep);
-        // Next token after rollback must be BIT-EXACT to seq_logits[keep]!
         vk_ver.forward_token(extra[keep], true).unwrap();
         assert_bits_eq(
             &format!("{} post-rollback keep={keep}/B={b} logits", spec.name),
@@ -453,7 +443,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
             &seq_logits[keep],
         );
 
-        // Also test forward_verify_argmax + full commit
         let mut vk_va = Qwen35VulkanSession::new(Arc::clone(&vk_model), 128).unwrap();
         for &tid in &prompt {
             vk_va.forward_token(tid, false).unwrap();
@@ -474,7 +463,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
         }
     }
 
-    // 5. KV handoff round-trip: canonical HandoffState + GPU Vhf fast path (cross-capacity 128 -> 64)
     let mut src_sess = Qwen35VulkanSession::new(Arc::clone(&vk_model), 128).unwrap();
     for (i, &tid) in prompt.iter().enumerate() {
         src_sess.forward_token(tid, i + 1 == prompt.len()).unwrap();
@@ -496,7 +484,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
     );
     assert_eq!(argmax(&dst_canon.logits), argmax(&seq_logits[0]), "{}: canonical handoff argmax", spec.name);
 
-    // GPU Vhf export -> import round-trip
     let mut dst_vhf = Qwen35VulkanSession::new(Arc::clone(&vk_model), 64).unwrap();
     let dst_specs = dst_vhf.vhf_layer_specs();
     let vhf_res = src_sess
@@ -531,7 +518,6 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
 
 fn synthetic_specs() -> [SynthSpec; 4] {
     [
-        // 1. head_dim=64, Granite 3B exact head layout (40/8, G=5), non-default scale=1/64, tied, Q4
         SynthSpec {
             name: "hd64_g5_granite3b_q4",
             seed: 0x1111_2222_3333_4444,
@@ -548,7 +534,6 @@ fn synthetic_specs() -> [SynthSpec; 4] {
             tie_word_embeddings: true,
             quant: SynthQuant::Q4,
         },
-        // 2. head_dim=128, gated WITHOUT qk_norm (MiniCPM5-15B MoE attention pattern), untied, non-default scale, Q4
         SynthSpec {
             name: "hd128_gated_nonorm_untied_q4",
             seed: 0x2222_3333_4444_5555,
@@ -565,7 +550,6 @@ fn synthetic_specs() -> [SynthSpec; 4] {
             tie_word_embeddings: false,
             quant: SynthQuant::Q4,
         },
-        // 3. head_dim=64, qk_norm WITHOUT gate, non-default scale=0.25, tied, Q3
         SynthSpec {
             name: "hd64_qknorm_nogate_q3",
             seed: 0x3333_4444_5555_6666,
@@ -582,7 +566,6 @@ fn synthetic_specs() -> [SynthSpec; 4] {
             tie_word_embeddings: true,
             quant: SynthQuant::Q3,
         },
-        // 4. head_dim=128, MiniCPM5-2B head layout (16/2, G=8), untied, Q3
         SynthSpec {
             name: "hd128_g8_minicpm_untied_q3",
             seed: 0x4444_5555_6666_7777,
@@ -738,7 +721,6 @@ fn run_real_model_oracle(model_path: &str, ref_prefix: &str, label: &str) {
             None
         };
 
-        // Vulkan batched prefill + greedy decode
         vk_sess.reset();
         vk_sess.prefill_tokens(&ids).unwrap();
         let vk_logits0 = vk_sess.logits.clone();
@@ -754,7 +736,6 @@ fn run_real_model_oracle(model_path: &str, ref_prefix: &str, label: &str) {
 
         let cos_bf16 = bf16_row0.as_ref().map(|r0| cosine_sim(&vk_logits0, r0));
 
-        // Compare against CPU oracle when available (cap CPU prompt length to keep test runtime bounded)
         let cpu_len_cap = if vk_model.cfg.hidden_size >= 4096 { 16 } else { 64 };
         let mut cos_cpu_str = String::from("n/a");
         let mut cos_cpu_bf16_str = String::from("n/a");
@@ -774,8 +755,6 @@ fn run_real_model_oracle(model_path: &str, ref_prefix: &str, label: &str) {
                 if let Some(r0) = bf16_row0.as_ref() {
                     cos_cpu_bf16_str = format!("{:.6}", cosine_sim(&cpu_logits, r0));
                 }
-                // If batched DP4A prefill diverges slightly more than 0.99 (e.g. Q3M activation quant),
-                // verify token-by-token Vulkan vs CPU as well.
                 if cos_cpu <= 0.99 {
                     vk_sess.reset();
                     for (i, &tid) in ids.iter().enumerate() {
@@ -816,7 +795,6 @@ fn run_real_model_oracle(model_path: &str, ref_prefix: &str, label: &str) {
         }
     }
 
-    // Verify B=2..4 bit-exactness on real model using raw_france prompt
     if let Some(obj) = ref_root.get("raw_france") {
         let ids: Vec<u32> = obj
             .get("ids")
@@ -1102,8 +1080,6 @@ fn write_synth_moe(spec: &SynthMoeSpec) -> PathBuf {
                 let stride = aegon_expert_matrix_stride(edt, rows, cols).unwrap();
                 let mut blob = vec![0u8; spec.num_experts * stride];
                 for e in 0..spec.num_experts {
-                    // For zero-router tiebreak, make higher-index experts wildly larger so picking
-                    // the wrong expert immediately fails parity.
                     let e_sc = if spec.zero_router_tiebreak && e >= spec.top_k {
                         sc * 8.0
                     } else {
@@ -1151,10 +1127,8 @@ fn verify_synth_moe(spec: &SynthMoeSpec) {
         vk_model.max_slab_bytes()
     );
 
-    // 14 tokens exercises multi-tile (8 + 6) grouped prefill in SPEC_GROUPED=1!
     let prompt: Vec<u32> = (0..14).map(|i| ((i * 19 + 5) % spec.vocab_size) as u32).collect();
 
-    // 1. Sequential GPU vs CPU oracle
     let mut cpu = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 2);
     for (i, &tid) in prompt.iter().enumerate() {
         cpu.forward_token(tid, i + 1 == prompt.len()).unwrap();
@@ -1183,7 +1157,6 @@ fn verify_synth_moe(spec: &SynthMoeSpec) {
         spec.name
     );
 
-    // 2. Grouped batched prefill vs sequential GPU (including prefill_hidden window)
     let mut vk_pf = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
     vk_pf.set_prefill_hidden_window(4);
     vk_pf.prefill_tokens(&prompt).unwrap();
@@ -1206,7 +1179,6 @@ fn verify_synth_moe(spec: &SynthMoeSpec) {
     let cos_hid = cosine_sim(last_hid, vk_seq.verify_hidden(0));
     assert!(cos_hid > 0.9999, "{}: prefill_hidden vs seq verify_hidden cos={cos_hid:.6}", spec.name);
 
-    // 3. forward_token_argmax matches full logits argmax
     let next_tok = argmax(&vk_seq.logits);
     let mut vk_am = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
     vk_am.prefill_tokens(&prompt).unwrap();
@@ -1214,7 +1186,6 @@ fn verify_synth_moe(spec: &SynthMoeSpec) {
     vk_pf.forward_token(next_tok, true).unwrap();
     assert_eq!(am_id, argmax(&vk_pf.logits), "{}: forward_token_argmax mismatch", spec.name);
 
-    // 4. Verify B=2, 3, 4 bit-exact vs sequential + rollback commit_verify(keep=1, keep=2)
     let draft: Vec<u32> = (0..4).map(|i| ((i * 23 + 11) % spec.vocab_size) as u32).collect();
     for b in 2..=4 {
         let mut s_ref = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
@@ -1246,7 +1217,6 @@ fn verify_synth_moe(spec: &SynthMoeSpec) {
             assert_eq!(ver_ids[t], argmax(&ref_logits[t]), "{}: verify_argmax B={b} row={t}", spec.name);
         }
 
-        // Rollback to keep=1 and verify next token is bit-exact
         s_ver.commit_verify(b, 1).unwrap();
         assert_eq!(s_ver.pos, prompt.len() + 1);
         let follow = ((b * 7 + 3) % spec.vocab_size) as u32;
@@ -1261,7 +1231,6 @@ fn verify_synth_moe(spec: &SynthMoeSpec) {
         assert_bits_eq(&format!("{} rollback B={b} keep=1", spec.name), &s_ver.logits, &s_rb.logits);
     }
 
-    // 5. Canonical + GPU Vhf handoff round-trip
     let mut state = HandoffState::default();
     vk_seq.export_state(&mut state).unwrap();
     let mut vk_can = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
@@ -1399,7 +1368,6 @@ fn read_proc_status_kb(field: &str) -> Option<usize> {
     None
 }
 
-/// The reference logits come from the original model, so run its trained 16 experts per token.
 #[test]
 fn real_minicpm5_15b_q3m() {
     aegon_core::config::with_moe_top_k(Some(16), check_real_minicpm5_15b_q3m);
@@ -1585,7 +1553,6 @@ fn check_real_minicpm5_15b_q3m() {
         }
     }
 
-    // Verify B=4 + rollback bit-exact + Vhf handoff round-trip + sustained decode benchmark
     if let Some(obj) = ref_root.get("raw_france") {
         let ids: Vec<u32> = obj
             .get("ids")
@@ -1627,7 +1594,6 @@ fn check_real_minicpm5_15b_q3m() {
         assert_bits_eq(&format!("{label} post-rollback keep=2"), &vk_sess.logits, &seq[2]);
         eprintln!("[{label}] verify B=4 + rollback BIT-EXACT PASS");
 
-        // GPU Vhf handoff round-trip
         let mut vk_sess2 = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
         let dst_specs = vk_sess2.vhf_layer_specs();
         let vhf_res = vk_sess
@@ -1641,7 +1607,6 @@ fn check_real_minicpm5_15b_q3m() {
         assert_eq!(argmax(&vk_sess2.logits), argmax(&vk_sess.logits), "{label}: vhf handoff argmax");
         eprintln!("[{label}] Vhf handoff PASS (cos={cos_vhf:.6}, argmax match)");
 
-        // Warmed 64-token decode speed benchmark on GPU 1
         let mut tok = argmax(&vk_sess.logits);
         for _ in 0..4 {
             tok = vk_sess.forward_token_argmax(tok).unwrap();
@@ -1657,7 +1622,6 @@ fn check_real_minicpm5_15b_q3m() {
             dt * 1e3 / 64.0
         );
 
-        // Warmed 256-token grouped prefill speed benchmark on GPU 1
         let pf_ids: Vec<u32> = (0..256).map(|i| ids[i % ids.len()]).collect();
         vk_sess.reset();
         vk_sess.prefill_tokens(&pf_ids[..64]).unwrap();
@@ -1867,9 +1831,6 @@ fn write_synth_conv_mix(spec: &SynthConvMixSpec) -> PathBuf {
 
 #[test]
 fn synth_conv_mix_lfm_suite() {
-    // 1. Exact 256-token sliding window boundary test (1-layer SlidingAttn, prompt len = 300 > 256).
-    // At index 299, window sees 44..=299: mutating index 43 MUST produce bit-identical logits in
-    // decode AND across chunked prefill splits; mutating index 44 MUST change logits.
     {
         let spec = SynthConvMixSpec {
             name: "sliding_boundary_256",
@@ -1899,11 +1860,10 @@ fn synth_conv_mix_lfm_suite() {
 
         let base_prompt: Vec<u32> = (0..300).map(|i| ((i * 17 + 3) % 128) as u32).collect();
         let mut mut_out_win = base_prompt.clone();
-        mut_out_win[43] = (mut_out_win[43] + 1) % 128; // index 43 < 299 - 255 = 44 (OUTSIDE window at pos 299)
+        mut_out_win[43] = (mut_out_win[43] + 1) % 128;
         let mut mut_in_win = base_prompt.clone();
-        mut_in_win[44] = (mut_in_win[44] + 1) % 128; // index 44 == 299 - 255 (FIRST token INSIDE window at pos 299)
+        mut_in_win[44] = (mut_in_win[44] + 1) % 128;
 
-        // CPU oracle vs GPU decode at pos 299
         let mut cpu = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 2);
         cpu.prefill_tokens(&base_prompt).unwrap();
 
@@ -1914,13 +1874,11 @@ fn synth_conv_mix_lfm_suite() {
         assert!(cos_cpu > 0.9999, "sliding_boundary_256: GPU vs CPU cos={cos_cpu:.6}");
         assert_eq!(argmax(&vk_base.logits), argmax(&cpu.logits));
 
-        // Decode with index 43 mutated -> BIT-IDENTICAL at index 299!
         let mut vk_out_dec = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
         vk_out_dec.prefill_tokens(&mut_out_win[..299]).unwrap();
         vk_out_dec.forward_token(mut_out_win[299], true).unwrap();
         assert_bits_eq("sliding boundary decode idx=43 masked", &vk_out_dec.logits, &vk_base.logits);
 
-        // Prefill chunk splits crossing 256 boundary: [300], [150, 150], [250, 50], [256, 44]
         for splits in [&[300usize][..], &[150, 150][..], &[250, 50][..], &[256, 44][..]] {
             let mut s_a = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
             let mut s_b = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
@@ -1939,7 +1897,6 @@ fn synth_conv_mix_lfm_suite() {
             assert!(cos_pf > 0.999, "sliding boundary splits={splits:?} vs CPU cos={cos_pf:.6}");
         }
 
-        // Index 44 mutated MUST change logits at index 299!
         let mut vk_in = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
         vk_in.prefill_tokens(&mut_in_win).unwrap();
         let mut vk_pf_base = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
@@ -1949,8 +1906,6 @@ fn synth_conv_mix_lfm_suite() {
         eprintln!("[PASS] synth sliding_boundary_256: idx=43 BIT-EXACT masked across decode & all chunk splits, idx=44 diff={diff_in:.5}, cos_cpu={cos_cpu:.6}");
     }
 
-    // 2. LFM3-like full model: ShortConv(k=7) + FullAttn(rot64, theta=1000) + ShortConv(k=7) + SlidingAttn(win=256, rot128, theta=10000),
-    // sandwich_norm=true, head_gate=true, prompt len = 300 (> 256), verify B=2..8 + rollback, canonical & Vhf handoff!
     {
         let spec = SynthConvMixSpec {
             name: "lfm3_like_k7_sw256",
@@ -1987,7 +1942,6 @@ fn synth_conv_mix_lfm_suite() {
         let prompt: Vec<u32> = (0..300).map(|i| ((i * 29 + 7) % 128) as u32).collect();
         let draft: Vec<u32> = (0..8).map(|i| ((i * 13 + 11) % 128) as u32).collect();
 
-        // CPU oracle vs GPU batched prefill vs GPU chunked prefill (100 + 170 + 30) vs sequential
         let mut cpu = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 2);
         cpu.prefill_tokens(&prompt).unwrap();
 
@@ -2015,7 +1969,6 @@ fn synth_conv_mix_lfm_suite() {
         assert_eq!(argmax(&vk_pf.logits), argmax(&cpu.logits));
         assert_eq!(argmax(&vk_seq.logits), argmax(&cpu.logits));
 
-        // Verify B=2, 4, 8 bit-exact vs sequential + rollback keep=1 and keep=3 at pos=300 (>256!)
         let mut s_ref = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
         s_ref.prefill_tokens(&prompt).unwrap();
         let mut seq_logits = Vec::new();
@@ -2044,7 +1997,6 @@ fn synth_conv_mix_lfm_suite() {
                 assert_eq!(ver_ids[t], argmax(&seq_logits[t]), "lfm3 verify_argmax B={b} row={t}");
             }
 
-            // Rollback keep=1 (zero-copy snap swap) and keep=min(3, b-1) (ShortConv replay)
             let keep = if b >= 4 { 3 } else { 1 };
             s_ver.commit_verify(b, keep).unwrap();
             assert_eq!(s_ver.pos, prompt.len() + keep);
@@ -2060,7 +2012,6 @@ fn synth_conv_mix_lfm_suite() {
             assert_bits_eq(&format!("lfm3 rollback B={b} keep={keep}"), &s_ver.logits, &s_rb.logits);
         }
 
-        // Handoff at pos=300 (>256): Canonical (Vk -> Vk, Vk -> CPU, CPU -> Vk) + GPU Vhf (Vk -> Vk)
         let mut st = HandoffState::default();
         vk_seq.export_state(&mut st).unwrap();
         assert_eq!(st.pos, 300);
@@ -2113,7 +2064,6 @@ fn synth_conv_mix_lfm_suite() {
         assert_eq!(argmax(&vk_vhf.logits), argmax(&vk_seq.logits));
     }
 
-    // 3. LFM2.5-like model: ShortConv(k=3) + FullAttn + MoE (8 experts, top-4, no shared, mixed Q4+Q3)
     {
         let spec = SynthConvMixSpec {
             name: "lfm25_like_k3_moe",
@@ -2176,7 +2126,6 @@ fn synth_conv_mix_lfm_suite() {
         assert_eq!(argmax(&vk_seq.logits), argmax(&cpu.logits));
         assert_eq!(argmax(&vk_pf.logits), argmax(&vk_seq.logits));
 
-        // Verify B=2, 4, 8 + rollback keep=1, 2, 5 bit-exact
         let mut s_ref = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
         s_ref.prefill_tokens(&prompt).unwrap();
         let mut seq_logits = Vec::new();
@@ -2204,7 +2153,6 @@ fn synth_conv_mix_lfm_suite() {
             assert_bits_eq(&format!("lfm25 rollback B={b} keep={keep}"), &s_ver.logits, &s_rb.logits);
         }
 
-        // Canonical (Vk -> CPU) and GPU Vhf (Vk -> Vk) handoff
         let mut st = HandoffState::default();
         vk_seq.export_state(&mut st).unwrap();
         let mut cpu_from_vk = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 2);
@@ -2409,7 +2357,6 @@ fn run_real_lfm_model(model_path: &str, ref_prefix: &str, label: &str, needle_ma
         }
     }
 
-    // Verify B=4 + rollback bit-exact + GPU Vhf handoff + warmed benchmarks
     if let Some(obj) = ref_root.get("needle") {
         let ids: Vec<u32> = obj
             .get("ids")
@@ -2427,7 +2374,6 @@ fn run_real_lfm_model(model_path: &str, ref_prefix: &str, label: &str, needle_ma
             .map(|x| x.as_u64().unwrap() as u32)
             .collect();
 
-        // Prefill the full needle (>256 tokens so sliding window is active!) then verify B=4 + rollback + Vhf!
         vk_sess.reset();
         vk_sess.prefill_tokens(&ids).unwrap();
         let mut seq = Vec::new();
@@ -2448,7 +2394,6 @@ fn run_real_lfm_model(model_path: &str, ref_prefix: &str, label: &str, needle_ma
         assert_bits_eq(&format!("{label} post-rollback keep=2"), &vk_sess.logits, &seq[2]);
         eprintln!("[{label}] verify B=4 + rollback (past needle len={}) BIT-EXACT PASS", ids.len());
 
-        // GPU Vhf handoff round-trip past sliding window
         let mut vk_sess2 = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
         let dst_specs = vk_sess2.vhf_layer_specs();
         let vhf_res = vk_sess
@@ -2462,7 +2407,6 @@ fn run_real_lfm_model(model_path: &str, ref_prefix: &str, label: &str, needle_ma
         assert_eq!(argmax(&vk_sess2.logits), argmax(&vk_sess.logits), "{label}: vhf handoff argmax");
         eprintln!("[{label}] Vhf handoff@{pos} PASS (cos={cos_vhf:.6}, argmax match)", pos = vk_sess.pos - 1);
 
-        // Warmed 64-token decode speed benchmark on GPU 1
         let mut tok = argmax(&vk_sess.logits);
         for _ in 0..4 {
             tok = vk_sess.forward_token_argmax(tok).unwrap();
@@ -2478,7 +2422,6 @@ fn run_real_lfm_model(model_path: &str, ref_prefix: &str, label: &str, needle_ma
             dt * 1e3 / 64.0
         );
 
-        // Warmed 256-token prefill speed benchmark on GPU 1
         let pf_ids: Vec<u32> = (0..256).map(|i| ids[i % ids.len()]).collect();
         vk_sess.reset();
         vk_sess.prefill_tokens(&pf_ids[..64]).unwrap();

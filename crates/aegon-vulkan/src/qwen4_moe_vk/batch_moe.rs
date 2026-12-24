@@ -1,5 +1,3 @@
-//! Batched routed experts: grouped dispatch in waves, then the reduction into the residual streams.
-
 use super::*;
 
 impl Qwen4MoeVulkanSession {
@@ -65,9 +63,6 @@ impl Qwen4MoeVulkanSession {
         }
     }
 
-    /// Record Shared Expert (if `run_shared`) + a contiguous wave of grouped routed experts (`groups`).
-    /// All groups in `groups` occupy contiguous assignment rows `[wave_a_start .. wave_a_end)` in
-    /// `ws.off_exp_act` / `ws.off_exp_down`, enabling 1-dispatch Q8 quantization & zero-race parallelism.
     pub(super) fn record_moe_groups_wave(
         &self,
         ws: &BatchWorkspace,
@@ -108,8 +103,6 @@ impl Qwen4MoeVulkanSession {
         let exps_had = if en.is_aegon() { en.exps_had } else { 0 };
         let exp_in_off = if exps_had > 0 { ws.off_exp_in_rot } else { ws.off_mixed };
 
-        // Step 0 (once per layer): rotate routed expert input (if exps_had > 0), quantize & gather Q8
-        // for routed experts (if any format in this layer uses DP4A), and launch Shared Expert gate+up!
         if do_quant_and_gather {
             if exps_had > 0 {
                 vk.cmd_fwht(
@@ -196,7 +189,6 @@ impl Qwen4MoeVulkanSession {
             vk.prof_mark("pre_w0_rot_sh");
         }
 
-        // Compute contiguous assignment span [wave_a_start .. wave_a_end) and wave dtype flags
         let (wave_a_start, wave_a_end, wave_needs_act_mul, wave_needs_down_q8) = if groups.is_empty() {
             (0u32, 0u32, false, false)
         } else {
@@ -217,7 +209,6 @@ impl Qwen4MoeVulkanSession {
             (a_min, a_max, need_mul, need_q8)
         };
 
-        // Wave 1: Shared Expert SwiGLU + Routed Expert Gate+Up (+ fused SiLU where available)
         if run_shared {
             vk.dispatch(
                 &vk.p_act_mul,
@@ -238,8 +229,6 @@ impl Qwen4MoeVulkanSession {
         }
 
         if en.is_aegon() {
-            // Group dispatches by ExpertDType so consecutive dispatches share the same VkPipeline.
-            // On homogeneous layers (single bit in dtype_mask) this visits all groups in original order.
             for &dt in &ExpertDType::ALL {
                 if (en.dtype_mask & (1u8 << dt.fmt_id())) == 0 {
                     continue;
@@ -554,7 +543,6 @@ impl Qwen4MoeVulkanSession {
             }
         }
 
-        // Wave 1.5: Prepare Shared Expert down input + Routed Expert act (SwiGLU / FWHT / Q8 quant)
         let sh_down_x = if run_shared {
             Self::prepare_trunk_batch_input(
                 vk,
@@ -676,7 +664,6 @@ impl Qwen4MoeVulkanSession {
             vk.prof_mark("pre_w15_fwht");
         }
 
-        // Wave 2: Shared Expert Down + Routed Expert Down
         if run_shared {
             Self::dispatch_mat_gemm_batch(
                 vk,
@@ -976,7 +963,6 @@ impl Qwen4MoeVulkanSession {
         let hc_hs = cfg.hc_hidden_size() as u32;
         let top_k = cfg.num_experts_per_tok as u32;
 
-        // Deterministic MoE reduction + Shared Expert scale + 4-stream HC injection
         vk.dispatch(
             &vk.p_hc_ops_batch,
             &[&ws.act_buf, &ws.meta_buf],

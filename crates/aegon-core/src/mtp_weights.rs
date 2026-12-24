@@ -1,9 +1,3 @@
-//! Minimal zero-dependency safetensors reader for native MTP drafter weights.
-//!
-//! Supports zero-copy POSIX `mmap` backing (for sparse reads of Gemma 4's 134 MB embedding table
-//! and low-RAM streaming quantization to `Q4_G32` / `Q8_G32`) as well as in-memory byte buffers
-//! for synthetic unit tests.
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -16,7 +10,6 @@ use crate::quant::{
     quantize_row_q4_g32, quantize_row_q4_g32_mse,
 };
 
-/// Supported tensor element dtypes in safetensors files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafetensorDtype {
     F32,
@@ -61,12 +54,10 @@ impl SafetensorDtype {
     }
 }
 
-/// Metadata for a single tensor in a safetensors file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafetensorInfo {
     pub dtype: SafetensorDtype,
     pub shape: Vec<usize>,
-    /// Byte range relative to the start of the raw data section (`8 + header_len`).
     pub start: u64,
     pub end: u64,
 }
@@ -81,19 +72,16 @@ impl SafetensorInfo {
     }
 }
 
-/// Byte offset of the `f16` scale plane inside a `Q8_G32` SoA matrix buffer (`[rows, cols]` i8 + `[rows, cols/32]` f16).
 #[inline]
 pub fn q8_g32_scales_offset(rows: usize, cols: usize) -> usize {
     align_up((rows * cols) as u64, DATA_ALIGN) as usize
 }
 
-/// Total byte size of a `Q8_G32` SoA matrix buffer (`cols` must be a multiple of 32).
 #[inline]
 pub fn q8_g32_total_bytes(rows: usize, cols: usize) -> usize {
     q8_g32_scales_offset(rows, cols) + rows * (cols / 32) * 2
 }
 
-/// Quantize a single row of `cols` f32 values into symmetric `Q8_G32` (`qs_row`: `cols` i8, `scales_row`: `cols/32` f16 LE).
 #[inline]
 pub fn quantize_row_q8_g32(src: &[f32], qs_row: &mut [u8], scales_row: &mut [u8]) {
     let cols = src.len();
@@ -123,7 +111,6 @@ pub fn quantize_row_q8_g32(src: &[f32], qs_row: &mut [u8], scales_row: &mut [u8]
     }
 }
 
-/// Decode one row of raw safetensors bytes (`BF16`, `F16`, or `F32`) into `dst[0..cols]`.
 #[inline]
 pub fn decode_raw_f32_row(dtype: SafetensorDtype, raw: &[u8], dst: &mut [f32]) -> Result<(), String> {
     let n = dst.len();
@@ -175,7 +162,6 @@ enum Backing {
     Bytes(Vec<u8>),
 }
 
-/// Reader for a single `.safetensors` file (zero-copy `mmap` on Unix, or in-memory bytes).
 pub struct SafetensorsFile {
     backing: Backing,
     file_size: u64,
@@ -184,7 +170,6 @@ pub struct SafetensorsFile {
 }
 
 impl SafetensorsFile {
-    /// Open a `.safetensors` file from disk using zero-copy `mmap` (on Unix) and parse its JSON header.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         #[cfg(unix)]
         {
@@ -251,7 +236,6 @@ impl SafetensorsFile {
         }
     }
 
-    /// Parse a `.safetensors` buffer already in memory (useful for tests).
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         let file_size = bytes.len() as u64;
         if file_size < 8 {
@@ -298,7 +282,6 @@ impl SafetensorsFile {
         self.tensors.keys().map(|s| s.as_str())
     }
 
-    /// Zero-copy slice of raw tensor payload bytes (available when backed by `mmap` or in-memory bytes).
     pub fn tensor_bytes(&self, name: &str) -> Result<(&SafetensorInfo, &[u8]), String> {
         let info = self
             .tensors
@@ -315,7 +298,6 @@ impl SafetensorsFile {
         }
     }
 
-    /// Zero-copy slice of raw tensor payload bytes with exact shape validation.
     pub fn tensor_bytes_checked(
         &self,
         name: &str,
@@ -359,7 +341,6 @@ impl SafetensorsFile {
         Ok((info, raw))
     }
 
-    /// Read a floating-point tensor (`F32`, `BF16`, or `F16`) and convert it to `Vec<f32>`.
     pub fn read_f32(&mut self, name: &str) -> Result<Vec<f32>, String> {
         let (info, raw) = self.read_raw(name)?;
         let numel = info.numel();
@@ -369,7 +350,6 @@ impl SafetensorsFile {
         Ok(out)
     }
 
-    /// Read a floating-point tensor and verify its exact shape.
     pub fn read_f32_checked(
         &mut self,
         name: &str,
@@ -388,7 +368,6 @@ impl SafetensorsFile {
         self.read_f32(name)
     }
 
-    /// Read a floating-point tensor directly via `&self` (when backed by `mmap` or bytes).
     pub fn read_f32_checked_ref(
         &self,
         name: &str,
@@ -401,22 +380,16 @@ impl SafetensorsFile {
         Ok(out)
     }
 
-    /// Read an integer index tensor (`I64` or `I32`) as `Vec<u32>`.
     pub fn read_u32_indices(&mut self, name: &str) -> Result<Vec<u32>, String> {
         let (info, raw) = self.read_raw(name)?;
         parse_u32_indices(name, info.dtype, info.numel(), &raw)
     }
 
-    /// Read an integer index tensor (`I64` or `I32`) via `&self` (when backed by `mmap` or bytes).
     pub fn read_u32_indices_ref(&self, name: &str) -> Result<Vec<u32>, String> {
         let (info, raw) = self.tensor_bytes(name)?;
         parse_u32_indices(name, info.dtype, info.numel(), raw)
     }
 
-    /// Stream-quantize a 2D `[rows, cols]` floating-point tensor directly from zero-copy mmap/bytes
-    /// into a `Q4_G32` SoA byte buffer without ever allocating a full `[rows, cols]` `f32` matrix.
-    ///
-    /// Uses up to `num_threads` worker threads when `rows >= 256` for fast load-time quantization.
     pub fn quantize_tensor_q4_g32(
         &self,
         name: &str,
@@ -539,9 +512,6 @@ impl SafetensorsFile {
         Ok(out)
     }
 
-    /// Stream-quantize a 2D `[rows, cols]` floating-point tensor directly from zero-copy mmap/bytes
-    /// into a `Q8_G32` SoA byte buffer (`[rows, cols]` i8 + aligned `[rows, cols/32]` f16) without
-    /// allocating a full `[rows, cols]` `f32` matrix.
     pub fn quantize_tensor_q8_g32(
         &self,
         name: &str,
@@ -653,8 +623,6 @@ fn advise_dontneed_slice(base: &[u8], sub: &[u8]) {
     let base_end = base_addr + base.len();
     let sub_addr = sub.as_ptr() as usize;
     let sub_end = sub_addr + sub.len();
-    // Only advise pages completely inside `sub` (round start UP, end DOWN to 4KB page boundary)
-    // so we never drop an adjacent tensor sharing a partial page.
     let page = 4096usize;
     let p_start = (sub_addr + page - 1) & !(page - 1);
     let p_end = sub_end & !(page - 1);
@@ -787,7 +755,6 @@ fn parse_header(
     Ok(map)
 }
 
-/// Serialize a list of tensors into a valid safetensors byte buffer (for unit tests).
 pub fn encode_safetensors(tensors: &[(&str, SafetensorDtype, &[usize], &[u8])]) -> Vec<u8> {
     let mut data = Vec::new();
     let mut entries = Vec::with_capacity(tensors.len());
@@ -843,7 +810,6 @@ mod tests {
             i64_raw.extend_from_slice(&v.to_le_bytes());
         }
 
-        // 4x64 matrix in BF16 for streaming Q4_G32 / Q8_G32 test
         let mat_f32: Vec<f32> = (0..4 * 64)
             .map(|i| ((i as f32) * 0.13).sin() * 1.5)
             .collect();

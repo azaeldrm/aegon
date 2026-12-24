@@ -123,8 +123,6 @@ fn build_patterned_state(cfg: &Qwen35Config, kv_cap: usize, pos: usize) -> Hando
     }
 }
 
-/// Software model of `hvx_store_f32_as_vhf` + `Q6_Wqf32_vmpy_VhfVhf` + `hvx_attn_fp16_finalize_256`
-/// from `dsp/aegon_dsp/aegon_dsp_skel.c`.
 #[test]
 fn vhf_pack_unpack_matches_hvx_vmpy_semantics() {
     let hd = 256usize;
@@ -140,7 +138,6 @@ fn vhf_pack_unpack_matches_hvx_vmpy_semantics() {
     vhf_pack_f16_row_to_le_bytes(&k_lin, &mut k_vhf_bytes);
     vhf_pack_f16_row_to_le_bytes(&v_lin, &mut v_vhf_bytes);
 
-    // 1. Exact lane permutation check for each 64-element (128B) HVX vector.
     for blk in 0..(hd / 64) {
         let base_u16 = blk * 64;
         let base_b = blk * 128;
@@ -152,12 +149,10 @@ fn vhf_pack_unpack_matches_hvx_vmpy_semantics() {
         }
     }
 
-    // 2. Roundtrip unpack is bit-exact.
     let mut k_unpacked = vec![0u16; hd];
     vhf_unpack_le_bytes_to_f16_row(&k_vhf_bytes, &mut k_unpacked);
     assert_eq!(k_unpacked, k_lin);
 
-    // 3. Simulate Q6_Wqf32_vmpy_VhfVhf for Q*K^T and P*V -> hvx_attn_fp16_finalize_256.
     let mut dot_vhf = 0.0f32;
     let mut dot_lin = 0.0f32;
     let w_hf = f32_to_f16_fast(0.375);
@@ -172,9 +167,7 @@ fn vhf_pack_unpack_matches_hvx_vmpy_semantics() {
             let k_o = f16_to_f32(u16::from_le_bytes([k_vhf_bytes[bo + 2], k_vhf_bytes[bo + 3]]));
             let v_e = f16_to_f32(u16::from_le_bytes([v_vhf_bytes[bo], v_vhf_bytes[bo + 1]]));
             let v_o = f16_to_f32(u16::from_le_bytes([v_vhf_bytes[bo + 2], v_vhf_bytes[bo + 3]]));
-            // Q6_Wqf32_vmpy_VhfVhf: .lo = even * even, .hi = odd * odd
             dot_vhf += q_e * k_e + q_o * k_o;
-            // hvx_attn_fp16_finalize_256 stores .lo -> oh_v[2*blk] (0..32) and .hi -> oh_v[2*blk+1] (32..64)
             out_vhf[blk * 64 + j] = w_f32 * v_e;
             out_vhf[blk * 64 + 32 + j] = w_f32 * v_o;
         }
@@ -188,7 +181,7 @@ fn vhf_pack_unpack_matches_hvx_vmpy_semantics() {
 
 #[test]
 fn hexagon_layout_caps_8192_vs_2048_and_deltanet_parity() {
-    let cfg = synthetic_qwen35_config(8); // 6 DeltaNet + 2 FullAttn
+    let cfg = synthetic_qwen35_config(8);
     let pos = 317usize;
     let vk_cap = 8192usize;
     let hex_cap = 2048usize;
@@ -196,7 +189,6 @@ fn hexagon_layout_caps_8192_vs_2048_and_deltanet_parity() {
     let src = build_patterned_state(&cfg, vk_cap, pos);
     let layout = Qwen35HexStateLayout::from_config(&cfg, hex_cap);
 
-    // Alignment invariants matching Qwen35HexagonModel::load
     assert_eq!(layout.total_bytes % 4096, 0);
     for off in &layout.layers {
         match *off {
@@ -221,13 +213,11 @@ fn hexagon_layout_caps_8192_vs_2048_and_deltanet_parity() {
     let mut hex_buf = vec![0xEEu8; layout.total_bytes];
     import_qwen35_state_into_bytes(&layout, &mut hex_buf, hex_cap, &src).unwrap();
 
-    // Spot-check DeltaNet raw bytes directly (no ring, no transpose)
     let qkv_dim = cfg.ssm_qkv_dim();
     let d_k = cfg.ssm_state_size;
     let d_v = cfg.ssm_v_head_dim();
     for (l, (off, ls)) in layout.layers.iter().zip(src.layers.iter()).enumerate() {
         if let (Qwen35HexLayerOff::DeltaNet { conv_off, s_off }, LayerState::Recurrent(r)) = (off, ls) {
-            // Check oldest row (row 0) and newest row (row 2) of conv history
             for row in [0usize, 1, 2] {
                 for c in [0usize, 17, qkv_dim - 1] {
                     let idx = row * qkv_dim + c;
@@ -236,7 +226,6 @@ fn hexagon_layout_caps_8192_vs_2048_and_deltanet_parity() {
                     assert_eq!(got.to_bits(), r.conv[idx].to_bits(), "conv mismatch l={l} row={row} c={c}");
                 }
             }
-            // Check S[h][i][j] row-major layout
             for h in [0usize, cfg.ssm_num_v_heads - 1] {
                 for i in [0usize, 37, d_k - 1] {
                     for j in [0usize, 63, d_v - 1] {
@@ -250,7 +239,6 @@ fn hexagon_layout_caps_8192_vs_2048_and_deltanet_parity() {
         }
     }
 
-    // Export back from Hexagon byte buffer (cap = 2048)
     let mut exported = HandoffState::default();
     export_qwen35_state_from_bytes(&layout, &hex_buf, pos, &src.logits, &mut exported).unwrap();
     assert_eq!(exported.arch, "qwen35");
@@ -260,7 +248,6 @@ fn hexagon_layout_caps_8192_vs_2048_and_deltanet_parity() {
         assert_eq!(a.to_bits(), b.to_bits());
     }
 
-    // Verify every live KV slot and every DeltaNet float matches bit-exact, AND remap cap 2048 -> 8192
     for (l, (s_ls, e_ls)) in src.layers.iter().zip(exported.layers.iter()).enumerate() {
         match (s_ls, e_ls) {
             (LayerState::Kv(skv), LayerState::Kv(ekv)) => {
@@ -283,7 +270,6 @@ fn hexagon_layout_caps_8192_vs_2048_and_deltanet_parity() {
                         );
                     }
                 }
-                // Remap Hexagon cap=2048 back into Vulkan cap=8192
                 let mut remapped = KvLayerF16::new(cfg.num_key_value_heads, cfg.head_dim, vk_cap, false);
                 copy_kv_remap(ekv, &mut remapped, pos).unwrap();
                 for h in 0..cfg.num_key_value_heads {
@@ -318,35 +304,29 @@ fn hexagon_import_errors_leave_buffer_unchanged() {
 
     let good = build_patterned_state(&cfg, 512, 32);
 
-    // 1. Arch mismatch
     let mut bad = good.clone();
     bad.arch = "gemma4".to_string();
     assert!(import_qwen35_state_into_bytes(&layout, &mut buf, 256, &bad).is_err());
     assert!(buf.iter().all(|&b| b == sentinel));
 
-    // 2. pos exceeds model kv_capacity
     let mut bad = good.clone();
     bad.pos = 257;
     assert!(import_qwen35_state_into_bytes(&layout, &mut buf, 512, &bad).is_err());
     assert!(buf.iter().all(|&b| b == sentinel));
 
-    // 3. pos exceeds session_max_ctx (< model kv_capacity)
     assert!(import_qwen35_state_into_bytes(&layout, &mut buf, 16, &good).is_err());
     assert!(buf.iter().all(|&b| b == sentinel));
 
-    // 4. Wrong layer count
     let mut bad = good.clone();
     bad.layers.pop();
     assert!(import_qwen35_state_into_bytes(&layout, &mut buf, 256, &bad).is_err());
     assert!(buf.iter().all(|&b| b == sentinel));
 
-    // 5. Wrong layer kind (DeltaNet slot given Kv)
     let mut bad = good.clone();
     bad.layers[0] = bad.layers[3].clone();
     assert!(import_qwen35_state_into_bytes(&layout, &mut buf, 256, &bad).is_err());
     assert!(buf.iter().all(|&b| b == sentinel));
 
-    // 6. Sliding flag set on FullAttn layer
     let mut bad = good.clone();
     if let LayerState::Kv(kv) = &mut bad.layers[3] {
         kv.sliding = true;
@@ -354,7 +334,6 @@ fn hexagon_import_errors_leave_buffer_unchanged() {
     assert!(import_qwen35_state_into_bytes(&layout, &mut buf, 256, &bad).is_err());
     assert!(buf.iter().all(|&b| b == sentinel));
 
-    // 7. DeltaNet conv length mismatch
     let mut bad = good.clone();
     if let LayerState::Recurrent(r) = &mut bad.layers[0] {
         r.conv.pop();
@@ -362,7 +341,6 @@ fn hexagon_import_errors_leave_buffer_unchanged() {
     assert!(import_qwen35_state_into_bytes(&layout, &mut buf, 256, &bad).is_err());
     assert!(buf.iter().all(|&b| b == sentinel));
 
-    // 8. Wrong logits length
     let mut bad = good.clone();
     bad.logits.pop();
     assert!(import_qwen35_state_into_bytes(&layout, &mut buf, 256, &bad).is_err());
@@ -377,7 +355,6 @@ fn hexagon_2k_positions_timing_and_roundtrip() {
     let hex_cap = 2048usize;
 
     let layout = Qwen35HexStateLayout::from_config(&cfg, hex_cap);
-    // Construct realistic 2B state (populate only live 0..2048 quickly)
     let n_kv = cfg.num_key_value_heads;
     let hd = cfg.head_dim;
     let conv_len = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim();
@@ -414,20 +391,18 @@ fn hexagon_2k_positions_timing_and_roundtrip() {
     };
 
     let mut hex_buf = vec![0u8; layout.total_bytes];
-    // Warm up + measure import
     import_qwen35_state_into_bytes(&layout, &mut hex_buf, hex_cap, &state).unwrap();
     let t0 = Instant::now();
     import_qwen35_state_into_bytes(&layout, &mut hex_buf, hex_cap, &state).unwrap();
     let import_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-    // Warm up + measure export
     let mut out = HandoffState::default();
     export_qwen35_state_from_bytes(&layout, &hex_buf, pos, &state.logits, &mut out).unwrap();
     let t1 = Instant::now();
     export_qwen35_state_from_bytes(&layout, &hex_buf, pos, &state.logits, &mut out).unwrap();
     let export_ms = t1.elapsed().as_secs_f64() * 1e3;
 
-    let live_kv_bytes = 6 * 2 * n_kv * pos * hd * 2; // 6 full-attn layers, K+V, FP16
+    let live_kv_bytes = 6 * 2 * n_kv * pos * hd * 2;
     let dn_bytes = 18 * (conv_len + s_len) * 4;
     let logits_bytes = cfg.vocab_size * 4;
     eprintln!(
@@ -439,7 +414,6 @@ fn hexagon_2k_positions_timing_and_roundtrip() {
         (live_kv_bytes + dn_bytes + logits_bytes) as f64 / (1024.0 * 1024.0),
     );
 
-    // Spot-check bit-exactness across all 24 layers
     for (l, (a, b)) in state.layers.iter().zip(out.layers.iter()).enumerate() {
         match (a, b) {
             (LayerState::Kv(akv), LayerState::Kv(bkv)) => {
@@ -485,7 +459,6 @@ fn qwen35_cpu_hexagon_byte_roundtrip_end_to_end() {
     let prompt_tokens = model.tokenizer.encode(prompt, true);
     assert!(prompt_tokens.len() >= 10);
 
-    // Session A: reference prefill + 4 greedy decode tokens
     let mut sess_a = Qwen35CpuSession::new(Arc::clone(&model), 256, 0);
     for (i, &t) in prompt_tokens.iter().enumerate() {
         sess_a.forward_token(t, i + 1 == prompt_tokens.len()).unwrap();
@@ -503,7 +476,6 @@ fn qwen35_cpu_hexagon_byte_roundtrip_end_to_end() {
         a_toks.push(cur);
     }
 
-    // Session B: same prefill -> export -> Hexagon byte layout -> export -> Session C import
     let mut sess_b = Qwen35CpuSession::new(Arc::clone(&model), 256, 0);
     for (i, &t) in prompt_tokens.iter().enumerate() {
         sess_b.forward_token(t, i + 1 == prompt_tokens.len()).unwrap();
@@ -519,7 +491,6 @@ fn qwen35_cpu_hexagon_byte_roundtrip_end_to_end() {
     export_qwen35_state_from_bytes(&hex_layout, &hex_buf, exported.pos, &exported.logits, &mut hex_exported)
         .unwrap();
 
-    // Verify Hexagon byte-layout roundtrip reproduces the exported HandoffState bit-exact
     assert_eq!(hex_exported.arch, exported.arch);
     assert_eq!(hex_exported.pos, exported.pos);
     assert_eq!(hex_exported.layers.len(), exported.layers.len());
@@ -569,7 +540,6 @@ fn qwen35_cpu_hexagon_byte_roundtrip_end_to_end() {
         prompt_tokens.len()
     );
     assert_eq!(c_toks, a_toks, "CPU tokens after Hexagon byte-layout roundtrip diverged");
-    // CPU native KV is FP32, so FP32->FP16->FP32 roundtrip introduces expected FP16 quantization delta.
     assert!(max_diff < 0.5, "CPU FP32->FP16 step1 logits max_abs_diff {max_diff} >= 0.5");
 }
 
@@ -579,7 +549,6 @@ fn qwen35_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
     let hex_cap = 2048usize;
     let layout = Qwen35HexStateLayout::from_config(&cfg, hex_cap);
 
-    // 1. Bit-exact roundtrip at partial pos=317
     let pos = 317usize;
     let canon = build_patterned_state(&cfg, hex_cap, pos);
     let mut ref_buf = vec![0x99u8; layout.total_bytes];
@@ -597,7 +566,6 @@ fn qwen35_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
     import_qwen35_vhf_into_bytes(&layout, &mut direct_buf, hex_cap, &view).unwrap();
     assert_eq!(direct_buf, ref_buf, "direct Vhf import must match canonical bit-for-bit");
 
-    // Validation error leaves buffer untouched
     let sentinel = vec![0x33u8; layout.total_bytes];
     let mut untouched = sentinel.clone();
     let bad = VhfTransferView {
@@ -610,7 +578,6 @@ fn qwen35_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
     assert!(import_qwen35_vhf_into_bytes(&layout, &mut untouched, hex_cap, &bad).is_err());
     assert_eq!(untouched, sentinel);
 
-    // 2. Host 2K direct Vhf memcpy timing
     let src_2k = vec![0x42u8; layout.total_bytes];
     let mut dst_2k = vec![0u8; layout.total_bytes];
     let layers_2k = build_qwen35_hexagon_vhf_layers(&layout, &src_2k, hex_cap).unwrap();
@@ -652,7 +619,6 @@ fn qwen35_hexagon_mrope_aux_and_rope_delta_validation() {
         assert_eq!(aux[64 + i].to_bits(), ang.sin().to_bits(), "sin mismatch at pair {i}");
     }
 
-    // Valid negative rope_delta passes; pos + rope_delta < 0 is rejected without mutating bytes.
     let cfg = synthetic_qwen35_config(4);
     let layout = Qwen35HexStateLayout::from_config(&cfg, 64);
     let mut st = build_patterned_state(&cfg, 64, 30);
@@ -662,7 +628,7 @@ fn qwen35_hexagon_mrope_aux_and_rope_delta_validation() {
 
     let sentinel = vec![0x7Au8; layout.total_bytes];
     let mut untouched = sentinel.clone();
-    st.rope_delta = -31; // 30 + (-31) = -1 < 0
+    st.rope_delta = -31;
     assert!(import_qwen35_state_into_bytes(&layout, &mut untouched, 64, &st).is_err());
     assert_eq!(untouched, sentinel);
 
@@ -700,7 +666,6 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
         export_qwen35_state_q8_from_bytes, qwen35_snap_budget_bytes_with_format,
     };
 
-    // Mixed FullAttn + SlidingAttn + ShortConv config (like LFM3)
     let mut cfg = synthetic_qwen35_config(4);
     cfg.head_dim = 128;
     cfg.num_key_value_heads = 2;
@@ -718,7 +683,7 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
         head_gate: false,
     });
     let max_ctx = 64usize;
-    let pos = 45usize; // wrapped sliding ring (cap=16)
+    let pos = 45usize;
 
     let q8_layout = Qwen35HexStateLayout::from_config_with_format(&cfg, max_ctx, KvFormat::Q8G32);
     let f16_layout = Qwen35HexStateLayout::from_config_with_format(&cfg, max_ctx, KvFormat::F16);
@@ -726,7 +691,6 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
     assert_eq!(q8_layout.total_bytes % 4096, 0);
     assert!(q8_layout.total_bytes < f16_layout.total_bytes);
 
-    // Check alignment and non-overlap of every layer region
     let mut prev_end = 0usize;
     for off in &q8_layout.layers {
         match *off {
@@ -754,13 +718,11 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
     }
     assert!(prev_end <= q8_layout.total_bytes);
 
-    // Verify sliding snapshot budget uses Q8 snapshot slot size
     let (_, stride_q8, _) = qwen35_snap_budget_bytes_with_format(&cfg, max_ctx, KvFormat::Q8G32);
     let (_, stride_f16, _) = qwen35_snap_budget_bytes_with_format(&cfg, max_ctx, KvFormat::F16);
     assert!(stride_q8 > 0 && stride_f16 > 0);
     assert_eq!(stride_q8 % (DATA_ALIGN as usize), 0);
 
-    // Build Q8 state with DIFFERENT caps (sliding src cap = 24 != 16, full src cap = 96 != 64)
     let mut rng = Lcg(0x9e37_79b9);
     let mut layers = Vec::new();
     for off in &q8_layout.layers {
@@ -798,7 +760,6 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
     let mut q8_buf = vec![0u8; q8_layout.total_bytes];
     import_qwen35_state_into_bytes(&q8_layout, &mut q8_buf, max_ctx, &st_q8).unwrap();
 
-    // Roundtrip via export_qwen35_state_q8_from_bytes -> bit-exact on all live slots!
     let mut out_q8 = HandoffState::default();
     export_qwen35_state_q8_from_bytes(&q8_layout, &q8_buf, pos, &logits, &mut out_q8).unwrap();
     for (l, (sa, sb)) in st_q8.layers.iter().zip(out_q8.layers.iter()).enumerate() {
@@ -829,7 +790,6 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
         }
     }
 
-    // VhfTransferView::KvQ8 roundtrip
     let q8_vhf = build_qwen35_hexagon_vhf_layers(&q8_layout, &q8_buf, pos).unwrap();
     assert!(matches!(q8_vhf[1], VhfLayerRef::KvQ8 { .. }));
     assert!(matches!(q8_vhf[2], VhfLayerRef::KvQ8 { .. }));
@@ -838,7 +798,6 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
     import_qwen35_vhf_into_bytes(&q8_layout, &mut q8_buf2, max_ctx, &q8_view).unwrap();
     assert_eq!(q8_buf2, q8_buf);
 
-    // FP16 LayerState::Kv import into Q8 mode matches core quantizer & dequant export
     let mut fp16_layers = Vec::new();
     for off in &q8_layout.layers {
         match *off {
@@ -888,7 +847,6 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
         }
     }
 
-    // Error paths leave destination untouched:
     let f16_buf = vec![0u8; f16_layout.total_bytes];
     let f16_vhf = build_qwen35_hexagon_vhf_layers(&f16_layout, &f16_buf, pos).unwrap();
     let f16_view = VhfTransferView { arch: "qwen35", pos, rope_delta: 0, layers: &f16_vhf, logits: &[] };
@@ -924,7 +882,6 @@ fn qwen35_q8_sliding_rollback_restore_entries_exact() {
     let state_len = (sl.kv_v_off as usize) + kv_b;
     let snap_len = (sl.snap_v_off as usize) + sn_b;
 
-    // Position 19 overwrites ring_slot = 19 % 16 = 3.
     let abs_pos = 19usize;
     let ring_slot = abs_pos % cap;
     let mut state = vec![0u8; state_len];
@@ -933,7 +890,6 @@ fn qwen35_q8_sliding_rollback_restore_entries_exact() {
     }
     let original_state = state.clone();
 
-    // Save snapshot of ring_slot = 3 (matching DSP Q8 snapshot layout in COMMON.md)
     let mut snap = vec![0u8; snap_len];
     let kv_sc_off = kv_q8_scale_offset(n_kv, cap, hd);
     let sn_sc_off = kv_q8_scale_offset(n_kv, 1, hd);
@@ -946,14 +902,12 @@ fn qwen35_q8_sliding_rollback_restore_entries_exact() {
             let ks = kv_base + kv_sc_off + (h * cap + ring_slot) * sc_row_b;
             let ss = sn_base + sn_sc_off + h * sc_row_b;
             snap[ss..ss + sc_row_b].copy_from_slice(&state[ks..ks + sc_row_b]);
-            // Clobber ring_slot in state with speculative token data
             state[kq..kq + hd].fill(0xEE);
             state[ks..ks + sc_row_b].fill(0xDD);
         }
     }
     assert_ne!(state, original_state);
 
-    // Build Q8 restore entries and apply them (exact simulation of DSP Method 18)
     let mut entries = Vec::new();
     build_sliding_restore_entries(&[sl], KvFormat::Q8G32, n_kv, hd, abs_pos, &mut entries);
     assert_eq!(entries.len(), n_kv * 4, "Q8 sliding restore emits 4 entries per head (K q+sc, V q+sc)");
@@ -965,11 +919,9 @@ fn qwen35_q8_sliding_rollback_restore_entries_exact() {
     }
     assert_eq!(state, original_state, "Q8 sliding rollback must restore state bit-for-bit");
 
-    // Below cap (no eviction): 0 entries
     build_sliding_restore_entries(&[sl], KvFormat::Q8G32, n_kv, hd, cap - 1, &mut entries);
     assert!(entries.is_empty());
 
-    // F16 emits 2 entries per head (K + V)
     build_sliding_restore_entries(&[sl], KvFormat::F16, n_kv, hd, abs_pos, &mut entries);
     assert_eq!(entries.len(), n_kv * 2);
 }
@@ -983,7 +935,6 @@ fn qwen35_max_hexagon_ctx_boundary_checks() {
     };
     use aegon_hexagon::{HEXAGON_MAX_CTX_FP, HEXAGON_MAX_CTX_Q8};
 
-    // Check dense models + MoE models in .local/models when present
     for fname in [
         "granite-4.2-3b-q4.aegon",
         "granite-4.2-3b-q3m.aegon",
@@ -1028,10 +979,6 @@ fn qwen35_max_hexagon_ctx_boundary_checks() {
         }
     }
 
-    // Qwen3.5-4B specific DSP lm_head checks:
-    // - At 2048 FP, 2048 Q8, and 32768 Q8 it must plan WITH lm_head (measured on an S24 Ultra).
-    // - At max_hexagon_ctx Q8 it drops lm_head.
-    // - drafter_reserve_bytes > 0 must NOT pull lm_head into max_hexagon_ctx.
     let q4b_path = Path::new("/srv/code/aegon/.local/models/unsloth/Qwen3.5-4B-Q4_K_M.gguf");
     if q4b_path.exists() {
         let ws = WeightSource::open(q4b_path).unwrap();

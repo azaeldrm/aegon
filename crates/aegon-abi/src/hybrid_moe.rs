@@ -1,42 +1,3 @@
-//! Staged hybrid prefill+decode engine for large MoE models (e.g. Qwen4-35B-A3B).
-//!
-//! Unlike dense models ([`crate::hybrid::HybridSession`]) where Vulkan and Hexagon can stay
-//! resident simultaneously, Qwen4-35B-A3B's Vulkan weights + expert cache (~5.6–6.7 GB) and
-//! Hexagon weights + expert cache (~2.2–2.6 GB) would exceed a 12 GB Android device's `lmkd`
-//! headroom if ever co-resident.
-//!
-//! ## Strict Non-Overlapping Lifecycle
-//! 1. Model load (`StagedHybridModel::new`) opens only lightweight metadata (`WeightSource` mmap,
-//!    config, tokenizer) — neither Vulkan nor Hexagon is initialized yet.
-//! 2. On the first prefill:
-//!    - **Short prompt** (`tokens.len() < prefill_min_tokens`, controlled by
-//!      `AEGON_HYBRID_PREFILL_MIN_TOKENS`, default `32`): skips Vulkan entirely and initializes
-//!      Hexagon directly.
-//!    - **Long prompt** (`tokens.len() >= prefill_min_tokens`):
-//!      1. Load Vulkan model & session.
-//!      2. Run batched Vulkan prefill.
-//!      3. Export canonical [`HandoffState`] to host RAM.
-//!      4. **Drop the Vulkan session AND Vulkan model completely** (freeing weight slabs,
-//!         expert cache slabs, staging buffers, `PrefetchPool` / `CpuPool` threads, and `VkContext`).
-//!      5. **Only after Vulkan is fully dropped**, initialize the Hexagon model & session.
-//!      6. Import [`HandoffState`] into Hexagon and immediately drop the host staging payload.
-//!      7. Decode and all subsequent turns run exclusively on Hexagon.
-//!
-//! ## Policy Decisions
-//! - **`reset()` after release**: resets the Hexagon session in place; Vulkan is never reloaded
-//!   while Hexagon is resident. Subsequent prompts run directly on Hexagon.
-//! - **Multiple sessions on one model**: serialized through `StagedHybridModel`'s transition lock.
-//!   Once any session initializes Hexagon, all other (existing or newly created) sessions on the
-//!   same model attach directly to the resident `Arc<DecodeModel>` and never load Vulkan alongside
-//!   Hexagon.
-//! - **Partial failure (e.g. Hexagon init fails after Vulkan was dropped)**: Vulkan is already
-//!   dropped, the host `HandoffState` is freed, the model stays `Idle` (no leaked handles), and
-//!   the session enters `Failed(msg)` so any follow-up call returns a clear error with no crash,
-//!   panic, or fake success.
-//! - **Honest telemetry**: [`StagedHybridStats`] tracks `prefill_load_ms`, `prefill_exec_ms`,
-//!   `handoff_export_ms`, `handoff_import_ms`, `prefill_release_ms`, and `decode_init_ms`
-//!   separately so transition cost is never disguised as a tiny state-copy number.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -58,18 +19,12 @@ use crate::hybrid::{
     HybridBackendSession, HybridConfig, HybridHandoffStats, read_proc_self_memory_kib,
 };
 
-/// Configuration knobs for [`StagedHybridSession`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedHybridConfig {
-    /// `AEGON_HYBRID_PREFILL_MIN_TOKENS` (default `32`): prompts shorter than this skip Vulkan
-    /// and start directly on Hexagon.
     pub prefill_min_tokens: usize,
-    /// `AEGON_HYBRID_VERBOSE` (default `false`): log RSS before drop, after drop, and after
-    /// Hexagon init plus per-phase timings to `stderr`.
     pub verbose: bool,
     pub prefill_label: &'static str,
     pub decode_label: &'static str,
-    /// Whether speculative verification snapshot buffers should be reserved on session creation.
     pub speculative: bool,
 }
 
@@ -98,57 +53,37 @@ impl StagedHybridConfig {
     }
 }
 
-/// Detailed telemetry for a [`StagedHybridSession`].
-///
-/// Separates pure state transfer (`handoff_export_ms` + `handoff_import_ms`) from backend
-/// lifecycle costs (`prefill_load_ms`, `prefill_release_ms`, `decode_init_ms`).
 #[derive(Clone, Debug, Default)]
 pub struct StagedHybridStats {
     pub handoff_count: u32,
     pub prefill_to_decode_count: u32,
-    /// Wall time spent loading the prefill model and creating its session (ms).
     pub prefill_load_ms: f64,
-    /// Wall time spent running prefill forward pass on the prefill backend (ms).
     pub prefill_exec_ms: f64,
-    /// Pure state handoff: exporting state from prefill backend to host `HandoffState` (ms).
     pub handoff_export_ms: f64,
-    /// Pure state handoff: importing host `HandoffState` into decode backend (ms).
     pub handoff_import_ms: f64,
-    /// Wall time spent dropping the prefill session AND prefill model (ms).
     pub prefill_release_ms: f64,
-    /// Wall time spent initializing the decode model AND session after prefill release (ms).
     pub decode_init_ms: f64,
-    /// Payload size of transferred `HandoffState` (bytes).
     pub total_handoff_bytes: u64,
     pub prefill_on_prefill_tokens: u64,
     pub prefill_on_decode_tokens: u64,
     pub prefill_released: bool,
-    /// True if the first prompt was `< prefill_min_tokens` (or model already had decode resident)
-    /// and skipped loading the prefill backend entirely.
     pub skipped_prefill_backend: bool,
-    /// `/proc/self/status` `VmRSS` (KiB) right before dropping Vulkan session + model.
     pub rss_before_drop_kib: Option<u64>,
-    /// `/proc/self/status` `VmRSS` (KiB) right after dropping Vulkan session + model.
     pub rss_after_drop_kib: Option<u64>,
-    /// `/proc/self/status` `VmRSS` (KiB) right after initializing Hexagon model + session.
     pub rss_after_decode_init_kib: Option<u64>,
 }
 
 impl StagedHybridStats {
-    /// Pure state export + import time (ms), excluding Vulkan drop and Hexagon init.
     #[inline]
     pub fn state_handoff_ms(&self) -> f64 {
         self.handoff_export_ms + self.handoff_import_ms
     }
 
-    /// Time to drop Vulkan and initialize Hexagon (ms), excluding state export/import.
     #[inline]
     pub fn stage_transition_ms(&self) -> f64 {
         self.prefill_release_ms + self.decode_init_ms
     }
 
-    /// Summary compatible with existing [`HybridHandoffStats`] consumers (e.g. `aegon-cli`).
-    /// Note: callers that want release/init breakdown separately should read [`StagedHybridStats`].
     pub fn to_hybrid_handoff_stats(&self) -> HybridHandoffStats {
         HybridHandoffStats {
             handoff_count: self.handoff_count,
@@ -165,7 +100,6 @@ impl StagedHybridStats {
     }
 }
 
-/// Backend loader abstraction for [`StagedHybridModel`] / [`StagedHybridSession`].
 pub trait StagedHybridFactory: Send + Sync + 'static {
     type PrefillModel: Send + Sync + 'static;
     type PrefillSession: HybridBackendSession;
@@ -210,13 +144,11 @@ pub trait StagedHybridFactory: Send + Sync + 'static {
         0
     }
 
-    /// Whether the decode session produced by this factory accepts [`aegon_core::handoff::LayerState::KvQ8`].
     fn decode_accepts_q8_state(&self) -> bool {
         false
     }
 }
 
-/// Production factory for Qwen4-35B-A3B MoE: Adreno Vulkan prefill -> Hexagon v75 decode.
 pub struct Qwen4MoeStagedFactory {
     weights: WeightSource,
     dsp_lib_dir: String,
@@ -304,8 +236,6 @@ enum ModelStage<DM> {
     Decode(Arc<DM>),
 }
 
-/// Shared staged model controller enforcing that `PrefillModel` and `DecodeModel` are NEVER
-/// co-resident across any session created from this model.
 pub struct StagedHybridModel<F: StagedHybridFactory> {
     factory: F,
     pub tokenizer: AegonTokenizer,
@@ -330,7 +260,6 @@ impl<F: StagedHybridFactory> StagedHybridModel<F> {
         }
     }
 
-    /// Returns `true` once the decode model (Hexagon) has been initialized and made resident.
     pub fn has_decode_model(&self) -> bool {
         matches!(*self.stage.lock().unwrap_or_else(|e| e.into_inner()), ModelStage::Decode(_))
     }
@@ -369,8 +298,6 @@ impl Qwen4MoeHybridModel {
     }
 }
 
-/// Staged hybrid factory for Qwen3.5 / GqaDense / GqaDense-MoE (e.g. MiniCPM5-15B-MoE):
-/// Adreno Vulkan prefill -> host export -> full Vulkan drop -> Hexagon v75 decode.
 pub struct Qwen35StagedFactory {
     weights: WeightSource,
     dsp_lib_dir: String,
@@ -463,15 +390,12 @@ impl Qwen35StagedHybridModel {
         let cfg = weights.load_qwen35_runtime_config()?;
         let tokenizer = weights.load_tokenizer()?;
         let eos_token_ids = cfg.eos_token_ids;
-        // Both models load later, so keep the count this load was asked for.
         let moe_top_k = cfg.moe.as_ref().map(|m| m.top_k);
         let factory = Qwen35StagedFactory::new(weights, dsp_lib_dir, vk_cache_path, moe_top_k);
         Ok(Self::new(factory, tokenizer, eos_token_ids, max_ctx))
     }
 }
 
-/// Staged hybrid factory for Gemma 4 when simultaneous Vulkan + Hexagon does not fit RAM:
-/// Adreno Vulkan prefill -> host export -> full Vulkan drop -> Hexagon v75 decode.
 pub struct Gemma4StagedFactory {
     weights: WeightSource,
     dsp_lib_dir: String,
@@ -566,9 +490,6 @@ enum SessionStage<DS> {
     Failed(String),
 }
 
-/// Staged hybrid session: runs one-shot Vulkan prefill -> host export -> full Vulkan drop ->
-/// Hexagon init -> state import, then stays exclusively on Hexagon for decode, speculative
-/// verification, follow-up turns, and `reset()`.
 pub struct StagedHybridSession<F: StagedHybridFactory> {
     model: Arc<StagedHybridModel<F>>,
     max_ctx: usize,
@@ -713,11 +634,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         }
     }
 
-    /// Reset the session:
-    /// - If Hexagon is already active, resets Hexagon in place (Hexagon-only from now on; never
-    ///   reloads Vulkan).
-    /// - If unstarted, no-op.
-    /// - If previously failed, clears failure back to `Unstarted` so a caller can retry cleanly.
     pub fn reset(&mut self) {
         match &mut self.stage {
             SessionStage::Decode(ds) => {
@@ -738,7 +654,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         }
     }
 
-    /// Ensure the session has an initialized decode backend (skipping Vulkan).
     fn ensure_decode_direct(&mut self, reason: &str) -> Result<(), String> {
         if let SessionStage::Failed(ref msg) = self.stage {
             return Err(msg.clone());
@@ -819,8 +734,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
             SessionStage::Decode(ds) => {
                 let start_pos = ds.pos();
                 let end_pos = start_pos.saturating_add(tokens.len());
-                // Reject prompts that fill or exceed max_ctx up front: pos == max_ctx leaves no
-                // room to decode the sampled next token (and Gemma 4 Vulkan prefill requires pos + len < max_ctx).
                 if end_pos >= self.max_ctx {
                     return Err(format!(
                         "context full: hybrid moe pos={} + prefill={} >= max_ctx={}",
@@ -854,7 +767,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
             ));
         }
 
-        // Short prompt: skip Vulkan completely and start directly on Hexagon.
         if tokens.len() < self.config.prefill_min_tokens {
             let reason = format!(
                 "prompt {} < min_tokens {}",
@@ -870,9 +782,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
             return Ok(());
         }
 
-        // Hold the model transition lock across the entire Vulkan load -> prefill -> export ->
-        // drop -> Hexagon init sequence so two sessions can NEVER have Vulkan and Hexagon
-        // co-resident at the same time.
         let mut guard = self.model.stage.lock().unwrap_or_else(|e| e.into_inner());
         if let ModelStage::Decode(ref existing) = *guard {
             let dm = Arc::clone(existing);
@@ -916,7 +825,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
             return Ok(());
         }
 
-        // 1. Load prefill backend (Vulkan) model + session.
         let t_load = Instant::now();
         let pm = match self.model.factory.load_prefill_model(self.model.max_ctx) {
             Ok(m) => m,
@@ -950,7 +858,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         };
         let prefill_load_ms = t_load.elapsed().as_secs_f64() * 1e3;
 
-        // 2. Run batched prefill on Vulkan.
         let t_pf = Instant::now();
         if let Err(e) = ps.prefill_tokens(tokens) {
             drop(ps);
@@ -967,7 +874,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         }
         let prefill_exec_ms = t_pf.elapsed().as_secs_f64() * 1e3;
 
-        // 3. Export state to host RAM (prefer Q8_G32 directly when the decode side accepts it).
         let mut handoff = HandoffState::default();
         let t_exp = Instant::now();
         let exp_res = if self.model.factory.decode_accepts_q8_state() {
@@ -996,10 +902,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         let export_ms = t_exp.elapsed().as_secs_f64() * 1e3;
         let handoff_bytes = handoff.payload_bytes() as u64;
 
-        // 4. Measure RSS before drop, then FULLY drop Vulkan session AND Vulkan model.
-        //    Runtime check (not debug-only): if any external Arc clone to the Vulkan model
-        //    survives after dropping the session, refuse to initialize Hexagon so both
-        //    models can never be co-resident on a 12 GB device.
         let rss_before_drop = read_proc_self_memory_kib().and_then(|m| m.vm_rss_kib);
         let t_rel = Instant::now();
         drop(ps);
@@ -1031,7 +933,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         let release_ms = t_rel.elapsed().as_secs_f64() * 1e3;
         let rss_after_drop = read_proc_self_memory_kib().and_then(|m| m.vm_rss_kib);
 
-        // 5. ONLY NOW initialize Hexagon model and session.
         let t_init = Instant::now();
         let dm = match self.model.factory.load_decode_model(self.model.max_ctx) {
             Ok(m) => m,
@@ -1087,7 +988,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         *guard = ModelStage::Decode(Arc::clone(&dm));
         drop(guard);
 
-        // 6. Import HandoffState into Hexagon and immediately drop host payload.
         let t_imp = Instant::now();
         let imp_res = ds.import_state(&handoff);
         drop(handoff);
@@ -1239,8 +1139,6 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         self.speculative_room_up_to(3)
     }
 
-    /// Maximum draft tokens (`0..=max_k`) supported by the decode backend within `max_ctx`,
-    /// stepping down when the backend's verify batch cap is smaller than `1 + max_k`.
     pub fn speculative_room_up_to(&self, max_k: usize) -> usize {
         let SessionStage::Decode(ds) = &self.stage else {
             return 0;
@@ -1621,7 +1519,6 @@ mod tests {
 
         fn load_decode_model(&self, _max_ctx: usize) -> Result<Arc<MockModel>, String> {
             self.log.record("decode_model_load");
-            // Critical invariant check: Vulkan MUST already be dropped BEFORE Hexagon init starts!
             assert_eq!(
                 self.log.prefill_models_live.load(Ordering::SeqCst),
                 0,
@@ -1726,7 +1623,6 @@ mod tests {
         let prompt: Vec<u32> = (1..=40).map(|i| i % 29).collect();
         sess.prefill_tokens(&prompt).unwrap();
 
-        // Exact lifecycle order check: prefill session + model dropped BEFORE decode model load!
         let evs = log.snapshot();
         assert_eq!(
             evs,
@@ -1749,7 +1645,6 @@ mod tests {
         assert_eq!(log.decode_sessions_live.load(Ordering::SeqCst), 1);
         assert_eq!(sess.vtcm_bytes(), 8 * 1024 * 1024);
 
-        // Compare logits & continued decode + turn 2 against uninterrupted reference.
         let ref_log = Arc::new(LifecycleLog::default());
         let ref_model = Arc::new(MockModel {
             is_prefill: false,
@@ -1780,7 +1675,6 @@ mod tests {
             tok = argmax(sess.logits());
         }
 
-        // Turn 2 (even >= prefill_min_tokens) stays strictly on decode backend!
         let turn2: Vec<u32> = (5..=25).collect();
         sess.prefill_tokens(&turn2).unwrap();
         reference.prefill_tokens(&turn2).unwrap();
@@ -1843,7 +1737,6 @@ mod tests {
         assert_eq!(sess.pos(), 0);
         assert!(sess.staged_stats().prefill_released);
 
-        // Even a long prompt after reset runs on decode backend (never reloads Vulkan).
         let long2: Vec<u32> = (1..=20).collect();
         sess.prefill_tokens(&long2).unwrap();
         assert_eq!(log.prefill_loads.load(Ordering::SeqCst), 1);
@@ -1866,23 +1759,19 @@ mod tests {
             ..Default::default()
         };
 
-        // Create two sessions while model is Idle.
         let mut s1 = StagedHybridSession::new(Arc::clone(&model), 256, 0, cfg.clone()).unwrap();
         let mut s2 = StagedHybridSession::new(Arc::clone(&model), 256, 0, cfg.clone()).unwrap();
 
-        // s1 triggers staged prefill -> drop -> decode init.
         s1.prefill_tokens(&[1, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
         assert_eq!(log.prefill_loads.load(Ordering::SeqCst), 1);
         assert_eq!(log.decode_loads.load(Ordering::SeqCst), 1);
 
-        // s2 prefills long prompt: must attach directly to resident decode model, NEVER reload Vulkan!
         s2.prefill_tokens(&[10, 11, 12, 13, 14, 15, 16, 17, 18]).unwrap();
         assert_eq!(log.prefill_loads.load(Ordering::SeqCst), 1);
         assert_eq!(log.decode_loads.load(Ordering::SeqCst), 1);
         assert!(!log.ever_both_resident.load(Ordering::SeqCst));
         assert!(s2.staged_stats().skipped_prefill_backend);
 
-        // s3 created after decode is already resident attaches immediately.
         let s3 = StagedHybridSession::new(Arc::clone(&model), 256, 0, cfg).unwrap();
         assert_eq!(s3.vtcm_bytes(), 8 * 1024 * 1024);
         assert_eq!(log.prefill_loads.load(Ordering::SeqCst), 1);
@@ -1918,7 +1807,6 @@ mod tests {
         assert_eq!(log.decode_models_live.load(Ordering::SeqCst), 0);
         assert!(!model.has_decode_model());
 
-        // Follow-up calls fail cleanly with no crash or fake success.
         assert_eq!(sess.pos(), 0);
         assert!(sess.logits().is_empty());
         assert_eq!(sess.speculative_room(), 0);
@@ -1928,7 +1816,6 @@ mod tests {
 
     #[test]
     fn prefill_load_failure_and_decode_session_failure_are_clean() {
-        // 1. Vulkan load fails
         let log1 = Arc::new(LifecycleLog::default());
         let f1 = MockFactory::new(Arc::clone(&log1));
         f1.fail_prefill_load.store(true, Ordering::SeqCst);
@@ -1945,7 +1832,6 @@ mod tests {
         assert_eq!(log1.prefill_models_live.load(Ordering::SeqCst), 0);
         assert_eq!(log1.decode_models_live.load(Ordering::SeqCst), 0);
 
-        // 2. Hexagon session create fails after Vulkan dropped
         let log2 = Arc::new(LifecycleLog::default());
         let f2 = MockFactory::new(Arc::clone(&log2));
         f2.fail_decode_session.store(true, Ordering::SeqCst);
@@ -1987,7 +1873,6 @@ mod tests {
             err.contains("release incomplete") && err.contains("refusing to initialize hexagon"),
             "unexpected error: {err}"
         );
-        // Critical invariant: decode backend was NEVER initialized while Vulkan Arc survived!
         assert_eq!(log.decode_loads.load(Ordering::SeqCst), 0);
         assert_eq!(log.decode_models_live.load(Ordering::SeqCst), 0);
         assert_eq!(log.prefill_sessions_live.load(Ordering::SeqCst), 0);
@@ -1997,7 +1882,6 @@ mod tests {
         assert!(sess.is_failed());
         assert!(!sess.staged_stats().prefill_released);
 
-        // Subsequent calls fail cleanly with no crash or fake success.
         assert_eq!(sess.pos(), 0);
         assert!(sess.logits().is_empty());
         assert_eq!(sess.speculative_room(), 0);
@@ -2021,7 +1905,6 @@ mod tests {
         };
         let mut sess = StagedHybridSession::new(Arc::clone(&model), 16, 0, cfg).unwrap();
 
-        // Exact max_ctx prompt while Unstarted must fail before loading Vulkan or Hexagon.
         let full_prompt: Vec<u32> = (1..=16).collect();
         let err = sess.prefill_tokens(&full_prompt).unwrap_err();
         assert!(err.contains("context full"), "unexpected error: {err}");
@@ -2029,12 +1912,10 @@ mod tests {
         assert_eq!(log.prefill_loads.load(Ordering::SeqCst), 0);
         assert_eq!(log.decode_loads.load(Ordering::SeqCst), 0);
 
-        // Prompt leaving room for at least 1 decoded token succeeds.
         let ok_prompt: Vec<u32> = (1..=10).collect();
         sess.prefill_tokens(&ok_prompt).unwrap();
         assert_eq!(sess.pos(), 10);
 
-        // Follow-up filling exact max_ctx in Decode stage must also be rejected.
         let fill_rest: Vec<u32> = (11..=16).collect();
         let err2 = sess.prefill_tokens(&fill_rest).unwrap_err();
         assert!(err2.contains("context full"), "unexpected error: {err2}");
@@ -2045,7 +1926,6 @@ mod tests {
     fn speculative_room_steps_down_against_verify_cap_and_max_k() {
         let log = Arc::new(LifecycleLog::default());
         let factory = MockFactory::new(Arc::clone(&log));
-        // Verify cap = 3 (K <= 2), so batch=4 (K=3) is unsupported while K=2 is valid.
         factory.max_verify_batch.store(3, Ordering::SeqCst);
         let model = Arc::new(StagedHybridModel::new(factory, dummy_tokenizer(), vec![0], 32));
         let cfg = StagedHybridConfig {
@@ -2058,7 +1938,6 @@ mod tests {
         assert_eq!(sess.speculative_room(), 2);
         assert_eq!(sess.speculative_room_up_to(7), 2);
 
-        // With verify cap = 8, speculative_room_up_to(7) reaches 7 while default speculative_room() stays 3.
         let log2 = Arc::new(LifecycleLog::default());
         let factory2 = MockFactory::new(Arc::clone(&log2));
         factory2.max_verify_batch.store(8, Ordering::SeqCst);
@@ -2074,7 +1953,6 @@ mod tests {
         assert_eq!(sess2.speculative_room(), 3);
         assert_eq!(sess2.speculative_room_up_to(7), 7);
 
-        // Near max_ctx: pos = 28 -> max_ctx - (pos + 1) = 3.
         let more: Vec<u32> = (5..=28).collect();
         sess2.prefill_tokens(&more).unwrap();
         assert_eq!(sess2.pos(), 28);

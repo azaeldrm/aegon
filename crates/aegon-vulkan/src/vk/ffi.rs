@@ -1,5 +1,3 @@
-//! The part of the Vulkan 1.1 C API used here: types, constants, structs and function pointers.
-
 use super::*;
 
 pub(super) const RTLD_NOW: c_int = 2;
@@ -34,12 +32,8 @@ pub type VkQueryPool = u64;
 pub(super) const VK_SUCCESS: VkResult = 0;
 pub(super) const VK_ERROR_DEVICE_LOST: VkResult = -4;
 
-/// Target maximum MACs per single Vulkan queue submission (~80-100 ms at full Adreno 750 clock,
-/// staying well below mobile GPU watchdog / KGSL `ft_long_ib_detect` limits even at 1/5 clock).
 pub const VK_MAX_SUBMIT_MACS: u64 = 40_000_000_000;
 
-/// Approximate device-local scratch allocated by [`VkContext::new`] (`verify_q8_buf` +
-/// `verify_meta_buf` + `attn_scratch_buf` ≈ 4.7 MiB).
 pub const VK_CONTEXT_SCRATCH_BYTES: u64 = 5 * 1024 * 1024;
 
 pub(super) const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
@@ -231,10 +225,10 @@ pub(super) struct VkPhysicalDeviceProperties {
     driver_version: u32,
     vendor_id: u32,
     device_id: u32,
-    pub(super) device_type: u32, // 1=Integrated, 2=Discrete, 3=Virtual, 4=CPU
+    pub(super) device_type: u32,
     pub(super) device_name: [c_char; 256],
     pipeline_cache_uuid: [u8; 16],
-    pub(super) limits_raw: [u64; 63], // 504 bytes, 8-byte aligned (offset 296 in C ABI)
+    pub(super) limits_raw: [u64; 63],
     sparse_raw: [u8; 20],
 }
 
@@ -321,7 +315,6 @@ pub(super) struct VkDeviceQueueCreateInfo {
     pub(super) p_queue_priorities: *const f32,
 }
 
-/// Same layout, sType and values in `VK_KHR_global_priority` and `VK_EXT_global_priority`.
 #[repr(C)]
 pub(super) struct VkDeviceQueueGlobalPriorityCreateInfo {
     pub(super) s_type: u32,

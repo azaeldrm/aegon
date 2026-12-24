@@ -1,5 +1,3 @@
-//! Shared Vulkan vision primitives: pipelines, weight slab builders, RAII buffers, and dispatchers.
-
 use std::ops::Deref;
 use std::ptr;
 
@@ -267,7 +265,6 @@ pub struct WorkspaceReq {
     pub norm_host_on_uma: bool,
 }
 
-/// Reusable transient activation workspace; freed on `release_workspace` or encoder `Drop`.
 pub struct VisionWorkspace {
     pub buf_hidden: VkBuf,
     pub buf_norm: VkBuf,
@@ -374,7 +371,6 @@ impl VisionWorkspace {
     }
 }
 
-/// RAII wrapper around `VkBuf` so partially allocated workspaces are freed on error.
 pub struct OwnedBuf<'a> {
     vk: &'a VkContext,
     buf: Option<VkBuf>,
@@ -413,7 +409,6 @@ impl Drop for OwnedBuf<'_> {
     }
 }
 
-/// Location of a row-major `[rows, cols]` F16 weight matrix inside the F16 slab list.
 #[derive(Clone, Copy)]
 pub struct F16MatLoc {
     pub slab_idx: usize,
@@ -423,8 +418,6 @@ pub struct F16MatLoc {
     pub cols: u32,
 }
 
-/// Packs F16 matrices into <= 112 MiB storage slabs so every buffer obeys mobile
-/// `maxStorageBufferRange = 128 MiB`.
 pub struct F16SlabBuilder<'a> {
     vk: &'a VkContext,
     max_slab_bytes: usize,
@@ -456,7 +449,6 @@ impl<'a> F16SlabBuilder<'a> {
         Ok(())
     }
 
-    /// Push a 2D weight tensor verifying `[expected_cols, expected_rows]` GGUF order.
     pub fn push_matrix(
         &mut self,
         weights: &VisionWeights,
@@ -473,7 +465,6 @@ impl<'a> F16SlabBuilder<'a> {
         self.push_raw_tensor(weights, name, expected_rows, expected_cols)
     }
 
-    /// Push a 4D Conv2D weight `[kw, kh, in_ch, out_ch]` as `[out_ch, in_ch * kh * kw]`.
     pub fn push_conv2d(
         &mut self,
         weights: &VisionWeights,
@@ -548,7 +539,6 @@ impl<'a> F16SlabBuilder<'a> {
             ));
         }
 
-        // Align current offset to 16 bytes (uvec4 boundary).
         let aligned = (self.cur.len() + 15) & !15;
         if aligned + total > self.max_slab_bytes {
             self.flush_cur()?;
@@ -596,7 +586,6 @@ impl Drop for F16SlabBuilder<'_> {
     }
 }
 
-/// Packs 1D F32 weights (norms, biases, position tables) into one device-local F32 buffer.
 pub struct F32ParamBuilder {
     data: Vec<f32>,
 }
@@ -778,7 +767,6 @@ pub fn dispatch_elem(
     )
 }
 
-/// Write `src` f32 slice into `dst` (direct memcpy on UMA; staging copy inside active batch on dGPU).
 pub fn write_f32_to_host(buf: &VkBuf, offset_f32: usize, src: &[f32]) {
     debug_assert!(!buf.mapped.is_null());
     debug_assert!((offset_f32 + src.len()) * 4 <= buf.size);
@@ -788,7 +776,6 @@ pub fn write_f32_to_host(buf: &VkBuf, offset_f32: usize, src: &[f32]) {
     }
 }
 
-/// Read `count` f32 values from a host-visible buffer.
 pub fn read_f32_from_host(buf: &VkBuf, offset_f32: usize, count: usize) -> Vec<f32> {
     debug_assert!(!buf.mapped.is_null());
     debug_assert!((offset_f32 + count) * 4 <= buf.size);
@@ -800,7 +787,6 @@ pub fn read_f32_from_host(buf: &VkBuf, offset_f32: usize, count: usize) -> Vec<f
     out
 }
 
-/// Read back `count` f32 values from `gpu_buf` (already synchronized or via a quick copy submit on dGPU).
 pub fn download_f32(
     vk: &VkContext,
     gpu_buf: &VkBuf,

@@ -1,5 +1,3 @@
-//! `VkContext`: the device, its pipelines and its state, and tearing them down.
-
 use super::*;
 
 pub struct VkContext {
@@ -22,7 +20,6 @@ pub struct VkContext {
     pub(super) instance: VkInstance,
     pub(super) device: VkDevice,
     pub(super) queue: VkQueue,
-    /// System-wide queue priority the driver accepted; `None` is the driver's normal priority.
     pub global_priority: Option<GlobalPriority>,
     pub(super) cmd_pool: VkCommandPool,
     pub(super) cmd_bufs: std::sync::Mutex<Vec<VkCommandBuffer>>,
@@ -48,7 +45,6 @@ pub struct VkContext {
     pub(super) last_verify_quant: std::sync::Mutex<Option<(VkBuffer, u32, u32, u32)>>,
     #[cfg(debug_assertions)]
     pub(super) sync_tracker: std::sync::Mutex<SyncRangeTracker>,
-    // Built-in compute pipelines
     pub p_q4_gemv: VkPipelineObj,
     pub p_q4_gemv_flat: VkPipelineObj,
     pub p_q4_gemv_glu: VkPipelineObj,
@@ -133,7 +129,6 @@ pub struct VkContext {
     pub p_moe_q3_down: [VkPipelineObj; 2],
     pub p_moe_q2g32_glu: [VkPipelineObj; 2],
     pub p_moe_q2g32_down: [VkPipelineObj; 2],
-    // Function pointers
     pub(super) destroy_instance: PfnDestroyInstance,
     pub(super) destroy_device: PfnDestroyDevice,
     pub(super) create_buffer: PfnCreateBuffer,
@@ -183,7 +178,6 @@ pub struct VkContext {
 unsafe impl Send for VkContext {}
 unsafe impl Sync for VkContext {}
 
-/// System-wide GPU queue priority (`VK_QUEUE_GLOBAL_PRIORITY_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobalPriority {
     Low,
@@ -198,9 +192,6 @@ impl GlobalPriority {
         }
     }
 
-    /// `AEGON_VK_GLOBAL_PRIORITY=low|medium|default`. Android defaults to `low`: the
-    /// phone draws its screen with the same GPU, and at normal priority a running batch (0.6 s in
-    /// prefill) blocks every frame. At `low` the driver interrupts it for them.
     pub(super) fn from_env() -> Result<Option<Self>, String> {
         match std::env::var("AEGON_VK_GLOBAL_PRIORITY").as_deref() {
             Err(_) | Ok("") => Ok(cfg!(target_os = "android").then_some(Self::Low)),
@@ -217,13 +208,10 @@ impl VkContext {
         Self::new_inner(false, None)
     }
 
-    /// Create a Vulkan context with an explicit on-disk pipeline cache path (`None` or empty
-    /// falls back to the thread-local [`with_vk_cache_path`] override, else a hashed temp file).
     pub fn new_with_cache_path(cache_path: Option<&Path>) -> Result<Self, String> {
         Self::new_inner(false, cache_path)
     }
 
-    /// Create a Vulkan context with GPU timestamp queries always enabled (for standalone benchmarking).
     pub fn new_for_bench() -> Result<Self, String> {
         Self::new_inner(true, None)
     }

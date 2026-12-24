@@ -1,5 +1,3 @@
-//! Opening the driver and building every pipeline.
-
 use super::*;
 
 impl VkContext {
@@ -73,8 +71,6 @@ impl VkContext {
         let get_qf_props: PfnGetPhysicalDeviceQueueFamilyProperties = unsafe { load_vk_proc(get_proc, instance, "vkGetPhysicalDeviceQueueFamilyProperties")? };
         let create_device: PfnCreateDevice = unsafe { load_vk_proc(get_proc, instance, "vkCreateDevice")? };
 
-        // Desktop NVIDIA drivers disappear from the device list after about 10 create/destroy
-        // cycles in one process, so one idle instance is kept open to keep the driver loaded.
         #[cfg(not(target_os = "android"))]
         {
             keep_vk_driver_loaded(create_instance, enum_phys, &ici);
@@ -89,8 +85,6 @@ impl VkContext {
         let mut phys_devs = vec![ptr::null_mut(); dev_cnt as usize];
         unsafe { enum_phys(instance, &mut dev_cnt, phys_devs.as_mut_ptr()) };
 
-        // Pick physical device: AEGON_VK_DEVICE=<index> overrides default ranking
-        // (Discrete(2) > Integrated(1) > Virtual(3) > CPU(4)).
         let mut best_phys = phys_devs[0];
         let mut best_rank = 0u32;
         let mut best_type = 0u32;
@@ -124,10 +118,10 @@ impl VkContext {
                 let mut props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
                 unsafe { get_phys_props(pd, &mut props) };
                 let rank = match props.device_type {
-                    2 => 40, // Discrete GPU
-                    1 => 30, // Integrated GPU (Adreno, Mali, Intel/AMD iGPU)
-                    3 => 20, // Virtual GPU
-                    _ => 10, // CPU / Lavapipe
+                    2 => 40,
+                    1 => 30,
+                    3 => 20,
+                    _ => 10,
                 };
                 if rank > best_rank {
                     best_rank = rank;
@@ -142,7 +136,6 @@ impl VkContext {
             }
         }
 
-        // Parse VkPhysicalDeviceLimits from aligned limits_raw (offsets verified against vulkan_core.h).
         let lim_bytes = unsafe {
             std::slice::from_raw_parts(best_props.limits_raw.as_ptr() as *const u8, 504)
         };
@@ -174,8 +167,6 @@ impl VkContext {
 
         let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
         unsafe { get_phys_mem(best_phys, &mut mem_props) };
-        // True UMA on mobile/integrated GPUs (Adreno/Mali/iGPU: device_type == 1) or Lavapipe (4),
-        // NOT discrete GPUs (device_type == 2) whose HOST_VISIBLE|DEVICE_LOCAL BAR is only 256 MB!
         let has_unified_mem = (0..mem_props.memory_type_count as usize).any(|i| {
             let f = mem_props.memory_types[i].property_flags;
             (f & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
@@ -183,8 +174,6 @@ impl VkContext {
         });
         let is_uma = best_type != 2 && has_unified_mem;
 
-        // Query Vulkan 1.2 FP16 (shaderFloat16), Vulkan 1.3 INT8 DP4A (shaderIntegerDotProduct),
-        // and optional VK_KHR_pipeline_executable_properties.
         let dp4a_env_ok = std::env::var("AEGON_VK_DP4A")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
@@ -287,7 +276,6 @@ impl VkContext {
                 }
             }
         }
-        // Only pass actually enabled feature structs in VkDeviceCreateInfo.pNext
         f16_feat.shader_float16 = if has_f16 { 1 } else { 0 };
         f16_feat.shader_int8 = 0;
         f16_feat.p_next = ptr::null_mut();
@@ -363,7 +351,6 @@ impl VkContext {
                     global_priority = Some(want);
                     created = Some(d);
                 }
-                // The system may refuse it (VK_ERROR_NOT_PERMITTED); run at normal priority then.
                 Err(rc) => {
                     enabled_exts.pop();
                     if log_init {
@@ -499,7 +486,6 @@ impl VkContext {
             return Err(format!("vkCreateFence failed: {rc}"));
         }
 
-        // Large transient descriptor pool for dispatch_ranges / overflow fallback (reset only when used).
         let pool_size = VkDescriptorPoolSize {
             ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptor_count: 32768,
@@ -518,7 +504,6 @@ impl VkContext {
             return Err(format!("vkCreateDescriptorPool failed: {rc}"));
         }
 
-        // Persistent descriptor cache pool keyed by (dsl, buffers), invalidated on buffer/pipeline destroy.
         let cache_pool_size = VkDescriptorPoolSize {
             ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptor_count: (DESC_CACHE_MAX_SETS as u32) * 8,
@@ -580,7 +565,6 @@ impl VkContext {
             None
         };
 
-        // INT8 dot products make checking 4 tokens about half as expensive on Adreno.
         let verify_kernel = verify_kernel_env
             .unwrap_or(if has_dp4a { VerifyKernel::Dp4a } else { VerifyKernel::Cur });
         let (spv_q4_vg, spv_q4_vg_glu, spv_q3_vg, spv_q3_vg_glu, vg_bindings, vg_q4_push, vg_q4_glu_push, vg_q3_push, vg_q3_glu_push) = match verify_kernel {
@@ -612,7 +596,6 @@ impl VkContext {
                 )
             }
         };
-        // Persistent on-disk VkPipelineCache so Adreno/Mali/desktop drivers skip SPIR-V recompile on reload!
         let mut cache_sig: u64 = 0xcbf29ce484222325;
         for spv in [
             SPV_Q4_GEMV, SPV_Q4_GEMV_FLAT, SPV_Q4_GEMV_F16, SPV_Q4_GEMV_GLU, SPV_Q4_GEMV_GLU_FLAT, SPV_Q4_GEMV_GLU_F16,
@@ -662,10 +645,6 @@ impl VkContext {
         let mut pipe_cache: VkPipelineCache = 0;
         let _ = unsafe { create_pipe_cache(device, &pcci, ptr::null(), &mut pipe_cache) };
 
-        // Shared descriptor set layouts & pipeline layouts for 1..=8 SSBO bindings.
-        // Vulkan 1.1 guarantees maxPushConstantsSize >= 128; sharing identical set-0 DSL and
-        // push-constant range makes consecutive dispatches across different pipelines skip
-        // vkCmdBindDescriptorSets and share one cached VkDescriptorSet per buffer tuple.
         let shared_push_range = max_push_constants_size.min(128);
         let mut shared_dsls = [0u64; 9];
         let mut shared_layouts = [0u64; 9];
@@ -868,8 +847,6 @@ impl VkContext {
             && std::env::var("AEGON_VK_F16_DECODE").map(|v| v == "1").unwrap_or(false);
         let f16_prefill_ok = has_f16
             && std::env::var("AEGON_VK_F16_PREFILL").map(|v| v == "1").unwrap_or(false);
-        // Only enable zero-LDS 8-group flat path (cols=256 PLE proj) by default;
-        // full flat16 path is slower on Adreno 750's 64-wide subgroup shuffles (opt-in via AEGON_VK_FLAT_GEMV=2).
         let flat_mode: u32 = if f16_decode_ok {
             0
         } else {
@@ -1076,7 +1053,6 @@ impl VkContext {
         let p_moe_q2g32_glu = make_pipe_spec2(SPV_MOE_Q2G32_GLU, 4, moe_glu_push)?;
         let p_moe_q2g32_down = make_pipe_spec2(SPV_MOE_Q2G32_DOWN, 5, moe_down_push)?;
 
-        // Persist updated pipeline cache binary to disk (best-effort) and release handle
         if pipe_cache != 0 {
             let mut sz: usize = 0;
             if unsafe { get_pipe_cache_data(device, pipe_cache, &mut sz, ptr::null_mut()) } == VK_SUCCESS && sz > 0 && sz != init_cache.len() {
@@ -1269,7 +1245,6 @@ impl VkContext {
         };
         ctx.verify_q8_buf = ctx.alloc_buffer(512 * 1024, false)?;
         ctx.verify_meta_buf = ctx.alloc_buffer(128 * 1024, false)?;
-        // Split-K attention scratch: 16 splits * 8 tokens * 16 heads * (512 + 4 header) * 4B (~4.03 MiB)
         let attn_scratch_bytes = (16usize * 8 * 16 * (512 + 4) * 4)
             .min(ctx.max_storage_buffer_range as usize);
         ctx.attn_scratch_buf = ctx.alloc_buffer(attn_scratch_bytes, false)?;

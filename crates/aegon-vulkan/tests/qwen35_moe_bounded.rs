@@ -1,7 +1,3 @@
-//! End-to-end tests for GqaDense-MoE `.aegon` record layout (resident vs bounded, two-size-class
-//! expert cache pools, all decode/prefill/verify/aux/M-RoPE/handoff paths, CPU oracle parity,
-//! and Fake-UMA budget planning + refusal).
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -228,7 +224,7 @@ fn build_synthetic_aegon_moe_file(
     exp_inter: usize,
     num_experts: usize,
     top_k: usize,
-    layer_specs: &[(Vec<ExpertDType>, u32)], // for layers 1..=layer_specs.len()
+    layer_specs: &[(Vec<ExpertDType>, u32)],
 ) -> TempModelFile {
     let num_layers = 1 + layer_specs.len();
     let cfg = Qwen35Config {
@@ -309,8 +305,6 @@ fn build_synthetic_aegon_moe_file(
         } else {
             let moe = cfg.moe.as_ref().unwrap();
             let router: Vec<f32> = (0..moe.num_experts * hs).map(|_| rng.f32(0.12)).collect();
-            // Well-separated per-expert biases across both format classes so Q8 CPU vs FP32 GPU
-            // never flips an expert routing tie on random weights, while router dot products still vary by token.
             let bias: Vec<f32> = (0..moe.num_experts)
                 .map(|e| ((e % 4) as f32) * 0.25 + rng.f32(0.02))
                 .collect();
@@ -422,8 +416,6 @@ fn synthetic_gqa_dense_moe_q2g64_q3g32_all_paths_bit_identical_and_cpu_parity() 
     check_q2g64_q3g32_all_paths(4);
 }
 
-/// Same model, half the experts per token it was made with. (With 3, the third and fourth expert
-/// nearly tie in one step, so CPU and GPU may pick different ones; a file made with 3 does the same.)
 #[test]
 fn synthetic_gqa_dense_moe_reduced_top_k_all_paths_bit_identical_and_cpu_parity() {
     aegon_core::config::with_moe_top_k(Some(2), || check_q2g64_q3g32_all_paths(2));
@@ -431,7 +423,6 @@ fn synthetic_gqa_dense_moe_reduced_top_k_all_paths_bit_identical_and_cpu_parity(
 
 fn check_q2g64_q3g32_all_paths(top_k: usize) {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // 16 experts per layer: mix Q2_G64 (10) + Q3_G32 (6), layer 1 had_log2=6, layer 2 had_log2=0.
     let mut dtypes = Vec::with_capacity(16);
     for e in 0..16 {
         if e % 3 == 0 {
@@ -449,12 +440,10 @@ fn check_q2g64_q3g32_all_paths(top_k: usize) {
         &[(dtypes.clone(), 6), (dtypes, 0)],
     );
 
-    // 1. Load CPU oracle.
     let cpu_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&tmp.0).unwrap()).unwrap());
     let mut cpu_sess = Qwen35CpuSession::new(Arc::clone(&cpu_model), 64, 4);
     assert_eq!(cpu_model.cfg.moe.as_ref().unwrap().top_k, top_k);
 
-    // 2. Load Vulkan Resident (no AEGON_MOE_CACHE_MB override -> fits in VRAM -> AegonResident).
     let res_model = {
         let _env = EnvGuard::set(&[
             ("AEGON_MOE_CACHE_MB", None),
@@ -464,7 +453,6 @@ fn check_q2g64_q3g32_all_paths(top_k: usize) {
     };
     assert_eq!(res_model.moe_mode(), Qwen35MoeMode::AegonResident);
 
-    // 3. Load Vulkan Bounded via AEGON_MOE_CACHE_MB=2 (exercises TwoPool + O_DIRECT + lookahead).
     let bnd_model = {
         let _env = EnvGuard::set(&[
             ("AEGON_MOE_CACHE_MB", Some("2")),
@@ -475,7 +463,6 @@ fn check_q2g64_q3g32_all_paths(top_k: usize) {
     };
     assert_eq!(bnd_model.moe_mode(), Qwen35MoeMode::AegonBounded);
 
-    // --- Path A: Single-token decode (B=1) + argmax + CPU oracle parity ---
     let mut res_sess = Qwen35VulkanSession::new(Arc::clone(&res_model), 64).unwrap();
     let mut bnd_sess = {
         let _env = EnvGuard::set(&[("AEGON_MOE_CACHE_MB", Some("2"))]);
@@ -499,7 +486,6 @@ fn check_q2g64_q3g32_all_paths(top_k: usize) {
     let next_bnd_id = bnd_sess.forward_token_argmax(7).unwrap();
     assert_eq!(next_res_id, next_bnd_id, "argmax-only decode mismatch");
 
-    // --- Path B: Batched prefill (B=6) with DSpark aux-hidden (HostF32 & DeviceBuffer) + verify + commit ---
     res_sess.reset();
     bnd_sess.reset();
     res_sess.set_aux_hidden_layers(&[0, 1, 2]).unwrap();
@@ -524,7 +510,6 @@ fn check_q2g64_q3g32_all_paths(top_k: usize) {
     assert_bit_identical("prefill logits", &res_sess.logits, &bnd_sess.logits);
     assert_bit_identical("prefill aux host", &res_aux.host_data, &bnd_aux.host_data);
 
-    // DeviceBuffer aux sink path
     let mut res_dev_aux = CollectingAuxSink {
         host_data: Vec::new(),
         dev_chunks: 0,
@@ -545,7 +530,6 @@ fn check_q2g64_q3g32_all_paths(top_k: usize) {
     assert!(bnd_dev_aux.dev_chunks > 0);
     assert_bit_identical("prefill dev-aux logits", &res_sess.logits, &bnd_sess.logits);
 
-    // Speculative verify B=4 (full logits) + commit_verify(4, 2) + continuation decode
     let mut res_v = Vec::new();
     let mut bnd_v = Vec::new();
     let draft = [12u32, 23, 34, 45];
@@ -565,7 +549,6 @@ fn check_q2g64_q3g32_all_paths(top_k: usize) {
     bnd_sess.forward_token(17, true).unwrap();
     assert_bit_identical("post-commit(4,2) decode", &res_sess.logits, &bnd_sess.logits);
 
-    // Speculative verify argmax + commit_verify(4, 1) and commit_verify(4, 4)
     let mut res_va = Vec::new();
     let mut bnd_va = Vec::new();
     res_sess.forward_verify_argmax(&[2, 4, 6, 8], &mut res_va).unwrap();
@@ -582,7 +565,6 @@ fn check_q2g64_q3g32_all_paths(top_k: usize) {
     bnd_sess.forward_token(21, true).unwrap();
     assert_bit_identical("post-commit(4,4) decode", &res_sess.logits, &bnd_sess.logits);
 
-    // --- Path C: Image / M-RoPE prefill spans ---
     res_sess.reset();
     bnd_sess.reset();
     res_sess.set_aux_hidden_layers(&[]).unwrap();
@@ -607,7 +589,6 @@ fn check_q2g64_q3g32_all_paths(top_k: usize) {
     bnd_sess.forward_token(31, true).unwrap();
     assert_bit_identical("post-mrope decode", &res_sess.logits, &bnd_sess.logits);
 
-    // --- Path D: Handoff export_state / import_state ---
     let mut hs_state = HandoffState::default();
     bnd_sess.export_state(&mut hs_state).unwrap();
     let mut bnd_sess2 = {
@@ -624,7 +605,6 @@ fn check_q2g64_q3g32_all_paths(top_k: usize) {
 #[test]
 fn synthetic_gqa_dense_moe_q2g32_q4g32_bit_identical_and_cpu_parity() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Mix Q2_G32 + Q4_G32 with had_log2=6 to cover the remaining two shader families.
     let mut dtypes = Vec::with_capacity(12);
     for e in 0..12 {
         if e % 2 == 0 {
@@ -688,10 +668,6 @@ fn synthetic_gqa_dense_moe_q2g32_q4g32_bit_identical_and_cpu_parity() {
 #[test]
 fn synthetic_gqa_dense_moe_tiny_two_pool_waves_evictions_and_overlap() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Large enough experts (hs=512, exp_inter=512 -> Q2_G64 ~208 KiB, Q3_G32 ~324 KiB,
-    // 24 experts/layer * 2 layers = 48 experts ~12 MiB total) so AEGON_MOE_CACHE_MB=1 (~3-4 slots
-    // split across BOTH pools!) forces heavy multi-wave prefill, multi-wave verify, and evictions
-    // in BOTH pools on every single layer!
     let mut dtypes = Vec::with_capacity(24);
     for e in 0..24 {
         if e % 3 == 0 {
@@ -733,20 +709,17 @@ fn synthetic_gqa_dense_moe_tiny_two_pool_waves_evictions_and_overlap() {
         Qwen35VulkanSession::new(Arc::clone(&bnd_model), 64).unwrap()
     };
 
-    // 1. Multi-wave prefill (10 tokens * top_k=6 -> touches almost all 24 experts per layer)
     let prompt = [2u32, 7, 13, 19, 25, 31, 37, 43, 49, 55];
     res_sess.prefill_tokens(&prompt).unwrap();
     bnd_sess.prefill_tokens(&prompt).unwrap();
     assert_bit_identical("tiny-cache multi-wave prefill", &res_sess.logits, &bnd_sess.logits);
 
-    // 2. Multi-step decode forcing evictions in both pools
     for &tok in &[3u32, 18, 41, 60, 11, 28] {
         res_sess.forward_token(tok, true).unwrap();
         bnd_sess.forward_token(tok, true).unwrap();
         assert_bit_identical("tiny-cache decode", &res_sess.logits, &bnd_sess.logits);
     }
 
-    // 3. Multi-wave speculative verify B=4 + commit
     let mut rv = Vec::new();
     let mut bv = Vec::new();
     res_sess.forward_verify_batch(&[5, 16, 27, 38], &mut rv).unwrap();
@@ -760,7 +733,6 @@ fn synthetic_gqa_dense_moe_tiny_two_pool_waves_evictions_and_overlap() {
     bnd_sess.forward_token(9, true).unwrap();
     assert_bit_identical("tiny-cache post-commit", &res_sess.logits, &bnd_sess.logits);
 
-    // 4. Hit/miss overlap mode (AEGON_VK_MOE_OVERLAP=1) with moderate cache (4 MiB -> mix of hits & misses)
     let mut ov_sess = {
         let _env = EnvGuard::set(&[
             ("AEGON_MOE_CACHE_MB", Some("4")),
@@ -788,9 +760,6 @@ fn fake_uma_budget_sweep_and_refusal_zero_alloc() {
     const GIB: u64 = 1024 * 1024 * 1024;
     let free_points_gib = [3.3f64, 3.9, 4.5, 5.5, 7.0];
 
-    // 1. Pure planner sweep on MiniCPM5-15B-shaped numbers (12 GB phone MemTotal = 11.4 GiB):
-    //    trunk+KV+scratch ≈ 0.76 GiB, experts ≈ 4.50 GiB, slot_stride = 1,380,352 B (~1.316 MiB),
-    //    min_cache_slots = 64 (~84.25 MiB -> static + min_cache ≈ 0.84 GiB).
     let phone_total = (11.4 * GIB as f64) as u64;
     let trunk = 700 * 1024 * 1024u64;
     let kv = 64 * 1024 * 1024u64;
@@ -839,7 +808,6 @@ fn fake_uma_budget_sweep_and_refusal_zero_alloc() {
     }
     assert!(saw_refusal && saw_bounded);
 
-    // 2. Real-pack Fake-UMA sweep + zero-alloc refusal check if MiniCPM5-15B-A2.5B-q2_m.aegon is present.
     let real_path = PathBuf::from(
         "/srv/data/models/aegon/packs/hf-wave2/MiniCPM5-15B-A2.5B-aegon/MiniCPM5-15B-A2.5B-q2_m.aegon",
     );
@@ -905,7 +873,6 @@ fn real_pack_minicpm5_15b_bounded_vs_resident_parity_and_profile() {
         real_path.display()
     );
 
-    // Build a deterministic 600-token prompt with the ORION-9472 needle in the middle.
     let ws0 = WeightSource::open(&real_path).unwrap();
     let tok_for_enc = ws0.load_tokenizer().unwrap();
     let filler = "The quick brown fox jumps over the lazy dog near the quiet river bank while autumn leaves drift gently across the winding stone path. ";
@@ -933,7 +900,6 @@ fn real_pack_minicpm5_15b_bounded_vs_resident_parity_and_profile() {
     const N_GEN: usize = 64;
     const MAX_CTX: usize = 1024;
 
-    // 1. Resident reference run (all experts in RTX 3090 VRAM).
     let (res_prefill_logits, res_gen_ids, res_step_logits) = {
         let _env = EnvGuard::set(&[
             ("AEGON_MOE_CACHE_MB", None),
@@ -974,7 +940,6 @@ fn real_pack_minicpm5_15b_bounded_vs_resident_parity_and_profile() {
         (pf_logits, gen_ids, step_logits)
     };
 
-    // 2. Bounded run at AEGON_MOE_CACHE_MB=1500: verify BIT-IDENTICAL prefill + 64 decode logits!
     {
         let _env = EnvGuard::set(&[
             ("AEGON_MOE_CACHE_MB", Some("1500")),
@@ -1014,7 +979,6 @@ fn real_pack_minicpm5_15b_bounded_vs_resident_parity_and_profile() {
         );
     }
 
-    // 3. 40%-cache (~1800 MiB) CPU overhead profile: A/B/A/B compare overlap=0 vs overlap=1.
     for (run_idx, ov) in ["0", "1", "0", "1"].iter().enumerate() {
         let _env = EnvGuard::set(&[
             ("AEGON_MOE_CACHE_MB", Some("1800")),

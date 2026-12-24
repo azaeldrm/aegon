@@ -1,10 +1,4 @@
-//! Packing from a safetensors folder.
-
 use super::*;
-
-// ---------------------------------------------------------------------------
-// HuggingFace Safetensors directory packer (Gemma 4 + Llama / Granite)
-// ---------------------------------------------------------------------------
 
 pub(super) fn pack_from_safetensors_dir(
     model_dir: &Path,

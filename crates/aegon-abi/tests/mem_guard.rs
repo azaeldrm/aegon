@@ -1,5 +1,3 @@
-//! Integration tests for the pinned-memory pre-flight guard and GqaDense-MoE staged hybrid choice.
-
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -318,7 +316,6 @@ fn try_abi_load(path: &PathBuf, backend: AegonBackend) -> (AegonStatus, *mut aeg
     (st, model, engine, err)
 }
 
-/// The model is made with 2 experts per token: 1 loads, 3 is refused, 0 is the default.
 #[test]
 fn engine_moe_top_k_applies_to_the_next_model_load() {
     let tmp = build_tiny_gqa_dense_moe_file("top_k");
@@ -355,10 +352,8 @@ fn mem_guard_refuses_tiny_fake_mem_available_and_allocates_nothing() {
     assert!(planned_vk > 0, "expected positive planned_vk");
     assert!(planned_hex > 0, "expected positive planned_hex");
 
-    // Inject tiny fake MemAvailable (64 KiB) without touching /proc.
     let _mem = ScopedMemAvailableOverride::new(Some(64 * 1024));
 
-    // 1. Hexagon load must fail with ErrBackend and allocate zero rpcmem.
     let rpc_before = rpcmem_alloc_count();
     let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Hexagon);
     assert_eq!(st, AegonStatus::ErrBackend, "expected ErrBackend, err={err}");
@@ -368,7 +363,6 @@ fn mem_guard_refuses_tiny_fake_mem_available_and_allocates_nothing() {
     assert_eq!(rpcmem_alloc_count(), rpc_before, "Hexagon allocated rpcmem despite guard refusal");
     unsafe { aegon_engine_destroy(engine) };
 
-    // 2. UMA/Android Vulkan load must fail with ErrBackend and allocate zero Vulkan buffers.
     {
         let _uma = ScopedVkUmaOverride::new(true);
         let vk_before = vk_alloc_count();
@@ -380,7 +374,6 @@ fn mem_guard_refuses_tiny_fake_mem_available_and_allocates_nothing() {
         assert_eq!(vk_alloc_count(), vk_before, "Vulkan allocated buffers despite guard refusal");
         unsafe { aegon_engine_destroy(engine) };
 
-        // 3. Hybrid load must fail with ErrBackend and allocate neither Vulkan nor Hexagon buffers.
         let vk_before = vk_alloc_count();
         let rpc_before = rpcmem_alloc_count();
         let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Hybrid);
@@ -393,7 +386,6 @@ fn mem_guard_refuses_tiny_fake_mem_available_and_allocates_nothing() {
         unsafe { aegon_engine_destroy(engine) };
     }
 
-    // 4. Discrete GPU Vulkan load is NOT blocked by tiny fake MemAvailable (VRAM not counted).
     {
         let _dgpu = ScopedVkUmaOverride::new(false);
         let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Vulkan);
@@ -404,7 +396,6 @@ fn mem_guard_refuses_tiny_fake_mem_available_and_allocates_nothing() {
                 aegon_engine_destroy(engine);
             }
         } else {
-            // If this test host has no Vulkan device at all, make sure it did NOT fail from mem_guard.
             assert!(
                 !err.contains("pinned memory"),
                 "discrete GPU should not trigger pinned-memory guard, got: {err}"
@@ -421,7 +412,6 @@ fn gqa_dense_moe_hybrid_selects_staged_and_never_double_pins() {
     let planned_vk = planned_qwen35_vulkan_bytes(&weights, 2048).unwrap();
     let planned_hex = planned_qwen35_hexagon_bytes(&weights, 2048).unwrap();
 
-    // Pure hybrid decision: GqaDense-MoE always picks Staged even when sum fits comfortably.
     let mode = choose_hybrid_mode(
         true,
         planned_vk,
@@ -433,10 +423,6 @@ fn gqa_dense_moe_hybrid_selects_staged_and_never_double_pins() {
     .unwrap();
     assert_eq!(mode, HybridMode::Staged);
 
-    // End-to-end ABI load with ample fake MemAvailable and simulated UMA:
-    // Because GqaDense-MoE uses Qwen35StagedHybridModel, aegon_model_load succeeds lazily
-    // without allocating Vulkan or opening Hexagon simultaneously, and session_staged_hybrid_stats
-    // reports Some(...) confirming the staged path was chosen.
     let _mem = ScopedMemAvailableOverride::new(Some(16 * 1024 * 1024 * 1024));
     let _uma = ScopedVkUmaOverride::new(true);
     let vk_before = vk_alloc_count();
@@ -587,7 +573,6 @@ fn tiny_gqa_dense_moe_staged_lifecycle_drops_prefill_before_decode_and_matches_v
     let cfg = weights.load_qwen35_config().unwrap();
     let tok = weights.load_tokenizer().unwrap();
 
-    // Verify planned >= actual resident device_bytes on the GPU when Vulkan is present.
     let planned_vk = planned_qwen35_vulkan_bytes(&weights, 256).unwrap();
     let ref_model = match Qwen35VulkanModel::load(weights.clone(), 256) {
         Ok(m) => Arc::new(m),
@@ -671,7 +656,6 @@ fn aegon_cli_exits_nonzero_with_stderr_message_when_guard_refuses() {
 
 #[test]
 fn qwen35_moe_hexagon_clamps_cache_to_budget_and_refuses_below_floor() {
-    // Build a tiny GqaDense-MoE with 64 experts (> 32-slot floor) so clamping is observable.
     let cfg = Qwen35Config {
         vocab_size: 64,
         hidden_size: 512,
@@ -749,14 +733,11 @@ fn qwen35_moe_hexagon_clamps_cache_to_budget_and_refuses_below_floor() {
     let tmp = TempModelFile(path);
     let weights = WeightSource::open(&tmp.0).unwrap();
 
-    // Plentiful RAM: full 64-expert cache planned.
     let full_planned = {
         let _m = ScopedMemAvailableOverride::new(Some(16 * 1024 * 1024 * 1024));
         planned_qwen35_hexagon_bytes(&weights, 512).unwrap()
     };
 
-    // Each expert is ~112 KiB -> 64 experts ~7.2 MiB, 32-slot floor ~3.6 MiB.
-    // Give budget = full_planned - 1 MiB (tight, above floor) -> must clamp cleanly to <= budget!
     let margin = DEFAULT_MEM_MARGIN_BYTES;
     let tight_budget = full_planned - 1024 * 1024;
     let tight_avail = tight_budget + margin;
@@ -773,7 +754,6 @@ fn qwen35_moe_hexagon_clamps_cache_to_budget_and_refuses_below_floor() {
         );
         assert!(aegon_core::mem_guard::check_pinned_memory(clamped_planned, None).is_ok());
 
-        // Even with explicit AEGON_MOE_CACHE_MB=2048, must clamp to fit tight_budget instead of refusing.
         unsafe { std::env::set_var("AEGON_MOE_CACHE_MB", "2048") };
         let clamped_explicit = planned_qwen35_hexagon_bytes(&weights, 512).unwrap();
         unsafe { std::env::remove_var("AEGON_MOE_CACHE_MB") };
@@ -784,7 +764,6 @@ fn qwen35_moe_hexagon_clamps_cache_to_budget_and_refuses_below_floor() {
         assert!(aegon_core::mem_guard::check_pinned_memory(clamped_explicit, None).is_ok());
     }
 
-    // Below floor: budget = 512 KiB (cannot fit static + 32-slot floor) -> must refuse cleanly!
     {
         let _m = ScopedMemAvailableOverride::new(Some(margin + 512 * 1024));
         let floor_planned = planned_qwen35_hexagon_bytes(&weights, 512).unwrap();
@@ -943,7 +922,6 @@ fn qwen35_aegon_moe_bounded_trim_memory_and_hybrid_refusal() {
     wr.finish().unwrap();
     let tmp = TempModelFile(path);
 
-    // 1. Bounded Vulkan session populates T2 on T1 eviction; aegon_trim_memory(80) frees it.
     unsafe {
         std::env::set_var("AEGON_MOE_CACHE_MB", "1");
         std::env::set_var("AEGON_RAM_TIER", "64");
@@ -960,7 +938,6 @@ fn qwen35_aegon_moe_bounded_trim_memory_and_hybrid_refusal() {
         freed_while_alive > 0,
         "expected aegon_trim_memory(80) to free bounded Qwen35 T2 bytes, got 0"
     );
-    // Inference continues cleanly after T2 trim.
     sess.forward_token(19, true).unwrap();
     drop(sess);
     drop(model);
@@ -974,7 +951,6 @@ fn qwen35_aegon_moe_bounded_trim_memory_and_hybrid_refusal() {
         "dropping bounded Qwen35 session must release all T2 chunks before Hexagon loads"
     );
 
-    // 2. Fake-UMA refusal on AegonBackend::Vulkan and AegonBackend::Hybrid allocates 0 buffers.
     {
         let _uma = ScopedVkUmaOverride::new(true);
         let _mem = ScopedMemAvailableOverride::new(Some(64 * 1024));
@@ -994,4 +970,3 @@ fn qwen35_aegon_moe_bounded_trim_memory_and_hybrid_refusal() {
         unsafe { aegon_engine_destroy(eng) };
     }
 }
-

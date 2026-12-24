@@ -1,9 +1,5 @@
-//! Batch limits, grouping tokens by expert, and predicting the next layer's experts.
-
 use super::*;
 
-/// Checks whether every phase of DSP Method 16 (`q4p_hc_mix_batch`, DeltaNet, Full GQA,
-/// Router + Shared Expert, and MoE group FFN) fits inside `g_prefill_l2` (4096 KB) at `batch`.
 pub(super) fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
     if batch == 0 || batch > Q4_PREFILL_MAX_B {
         return false;
@@ -17,7 +13,6 @@ pub(super) fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
 
-    // Phase 1 & 4: HC mix
     let hc_end = Q4P_OFF_SCRATCH
         + q4p_align128(batch * hc_hs * 4)
         + q4p_align128(batch * (lr + hc) * 4)
@@ -27,7 +22,6 @@ pub(super) fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
         return false;
     }
 
-    // Phase 2a: DeltaNet (phase-overlaid)
     let has_recurrent = (0..cfg.num_hidden_layers).any(|l| cfg.is_recurrent(l));
     if has_recurrent {
         let qkv_gate_bytes = q4p_align128(batch * (qkv_dim + inner) * 4);
@@ -45,7 +39,6 @@ pub(super) fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
         }
     }
 
-    // Phase 2b: Full GQA (phase-overlaid)
     let has_full = (0..cfg.num_hidden_layers).any(|l| !cfg.is_recurrent(l));
     if has_full {
         let q_gate_bytes = q4p_align128(batch * q_dim * 2 * 4);
@@ -59,7 +52,6 @@ pub(super) fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
         }
     }
 
-    // Phase 5 & 6: Router + Shared Expert
     let r_end = Q4P_OFF_SCRATCH
         + q4p_align128(batch * cfg.num_experts * 4)
         + 2 * q4p_align128(batch * cfg.shared_expert_intermediate_size * 4);
@@ -67,14 +59,11 @@ pub(super) fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
         return false;
     }
 
-    // Op 1: MoE gate_b + up_b + canonical [batch][top_k][hs] f32 reduction buffer
     let moe_end = Q4P_OFF_SCRATCH + 2 * q4p_align128(batch * cfg.moe_intermediate_size * 4);
     let exp_out_end = Q4P_OFF_SCRATCH + q4p_align128(batch * cfg.num_experts_per_tok * hs * 4);
     moe_end <= Q4_PREFILL_L2_BYTES && exp_out_end <= Q4_PREFILL_CANONICAL_L2_BYTES
 }
 
-/// Computes the largest safe Method 16 batch size `<= requested_b` that satisfies both
-/// the DSP 4 MB `g_prefill_l2` scratch budget and expert cache slot pinning headroom.
 pub(super) fn compute_max_prefill_batch(cfg: &Qwen4MoeConfig, cache_slots: usize, requested_b: usize) -> usize {
     let cap_b = requested_b.clamp(1, Q4_PREFILL_MAX_B);
     for b in (1..=cap_b).rev() {
@@ -86,9 +75,6 @@ pub(super) fn compute_max_prefill_batch(cfg: &Qwen4MoeConfig, cache_slots: usize
     0
 }
 
-/// Two-pool variant of [`compute_max_prefill_batch`]: guarantees that for BOTH size classes,
-/// the worst-case unique experts a single layer can demand in batch `b` (`min(b * top_k, max_layer_experts[c])`)
-/// fits inside `class_caps[c]` with 16 slots of headroom so `plan_grouped` can never overflow either pool.
 pub(super) fn compute_max_prefill_batch_two_pool(
     cfg: &Qwen4MoeConfig,
     class_caps: [usize; 2],
@@ -141,8 +127,6 @@ pub(super) fn supports_method16_batch(cfg: &Qwen4MoeConfig, all_aegon_experts: b
         && top_k <= 16
 }
 
-/// Resolves canonical router rank `k` in `0..top_k` for `(tok, expert)` so batched
-/// grouped execution writes into the same rank slot as single-token decode (even with duplicate experts).
 #[inline]
 pub(super) fn resolve_tok_rank_k(
     routes: &[Qwen4RouteOut],
@@ -162,8 +146,6 @@ pub(super) fn resolve_tok_rank_k(
     0
 }
 
-/// Groups all `routes.len() * top_k` routed `(token, weight)` pairs by unique `expert_id`.
-/// Deterministic insertion order (first-seen expert order); pure Rust for host unit testing.
 #[cfg(test)]
 pub(super) fn group_routed_experts(
     routes: &[Qwen4RouteOut],
@@ -251,11 +233,8 @@ pub(crate) struct LayerExpertPlan<'a> {
     pub(super) hit_dtypes: Vec<Option<ExpertDType>>,
     pub(super) miss_dtypes: Vec<Option<ExpertDType>>,
     pub(crate) miss_ptrs: Vec<usize>,
-    /// DSP addresses of `miss_ptrs`.
     pub(crate) miss_vas: Vec<u32>,
-    /// Per-miss cache-coherence sync length (`(payload_bytes + 128).min(slot_stride)`), 1-to-1 with `miss_ptrs`.
     pub(crate) miss_sync_lens: Vec<usize>,
-    /// Per-miss destination slot stride (bytes), 1-to-1 with `miss_ptrs`.
     pub(crate) miss_slot_strides: Vec<usize>,
     pub(crate) miss_jobs: Vec<MissJob<'a>>,
 }
@@ -299,10 +278,7 @@ pub(crate) struct PrefillExpertPlan<'a> {
     pub(crate) hit_groups: Vec<Qwen4ExpGroup>,
     pub(crate) miss_groups: Vec<Qwen4ExpGroup>,
     pub(crate) miss_ptrs: Vec<usize>,
-    /// Per-miss FastRPC sync length (`(payload_bytes + 128).min(slot_stride)`), 1-to-1 with `miss_ptrs`.
     pub(crate) miss_sync_lens: Vec<usize>,
-    /// 1-to-1 with `miss_groups`: `Some(job)` for demand misses requiring copy, `None` for
-    /// background-prefetched slots already in RAM that only need FastRPC cache sync.
     pub(crate) miss_jobs: Vec<Option<MissJob<'a>>>,
 }
 
@@ -317,8 +293,6 @@ pub(crate) struct ExpertStripeSpec {
     pub(crate) down_bytes: usize,
 }
 
-/// Predict up to `max_candidates` unique `L+1` expert IDs for a batch of `B` residual hidden
-/// states (`mixed_in_b: [B * hs]`), prioritizing experts shared across multiple tokens in the batch.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn predict_batch_lookahead_experts(
     mixed_in_b: &[f32],
@@ -383,8 +357,6 @@ pub(crate) fn predict_batch_lookahead_experts(
     out_candidates.extend_from_slice(&seen[..take]);
 }
 
-/// Predict up to `max_candidates` unique `(eid, softmax_prob)` `L+1` experts for a batch of `B`
-/// residual hidden states using full-vocabulary softmax probabilities from [`RouterI8::predict_with_probs`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn predict_batch_lookahead_with_probs(
     mixed_in_b: &[f32],

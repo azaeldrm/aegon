@@ -1,5 +1,3 @@
-//! Writing one tensor from safetensors: BF16, Q3, Q4 (plain, GPTQ, row-packed) and general matrices.
-
 use super::*;
 
 pub(super) fn pack_bf16_streaming_info(
@@ -327,9 +325,6 @@ fn pack_q3_soa_tensor_info(
     Ok(len)
 }
 
-/// Quantize a 2D safetensors matrix as `Q4_G32 MSE + GPTQ` (with optional blockwise FWHT
-/// rotation `had_log2`) using precomputed upper-triangular `hinv_u` (`(H_rot + λI)^{-1} = U^T U`).
-/// Processes rows in cache-friendly batches across `num_threads` so even `lm_head` uses tiny RAM.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pack_q4_gptq_tensor_info(
     st: &mut File,
@@ -472,7 +467,6 @@ pub(super) fn pack_st_matrix_general_info(
     let rows = info.shape[0] as usize;
     let cols = info.shape[1] as usize;
 
-    // Fast path for legacy unrotated Q4 / Q3 (byte-identical to pre-sub3 behavior)
     if had_log2 == 0 {
         match quant {
             MatrixQuant::Q4G32 => {
@@ -824,8 +818,6 @@ pub(super) fn pack_st_matrix_general(
     )
 }
 
-/// Stream-quantize giant embedding tables (`embed_tokens`, `embed_tokens_per_layer`) in row-packed Q4_G32
-/// so each row is contiguous for O(1) lookup and peak RAM stays tiny.
 pub(super) fn pack_q4_rowpacked_streaming_info(
     st: &mut File,
     src_name: &str,

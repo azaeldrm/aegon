@@ -1,30 +1,18 @@
-//! Progress, errors, statistics and the pack summary.
-
 use super::*;
 
-/// Progress update emitted during `pack_file`.
 #[derive(Debug, Clone)]
 pub struct PackProgress {
-    /// Human-readable stage text (UTF-8).
     pub stage: String,
-    /// Output bytes written so far (estimated work completed).
     pub done: u64,
-    /// Total estimated output bytes (0 before header/metadata is parsed).
     pub total: u64,
-    /// Monotonically non-decreasing fraction in `[0.0, 1.0]`.
     pub fraction: f32,
 }
 
-/// Error type returned by `pack_file`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackError {
-    /// Packing was cancelled via the progress callback returning `false`.
     Cancelled,
-    /// Invalid arguments (e.g. non-file/non-directory path).
     InvalidArg(String),
-    /// Filesystem / I/O failure.
     Io(String),
-    /// Unsupported or malformed model/tensor format.
     Format(String),
 }
 
@@ -39,7 +27,6 @@ impl fmt::Display for PackError {
 
 impl std::error::Error for PackError {}
 
-/// Per-dtype tensor and byte statistics collected during packing.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PackStats {
     pub q3_tensors: usize,
@@ -77,7 +64,6 @@ impl PackStats {
         }
     }
 
-    /// Print the CLI tensor breakdown. `had_log2` is the effective Hadamard block (`0` when unrotated).
     pub fn print(&self, profile: PackProfile, use_mse_q4: bool, had_log2: u32) {
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
         let q4_total_t = self.q4_soa_tensors + self.q4_row_tensors;
@@ -167,7 +153,6 @@ impl PackStats {
     }
 }
 
-/// Summary returned upon successful completion of `pack_file`.
 #[derive(Debug, Clone)]
 pub struct PackSummary {
     pub arch: ModelArch,

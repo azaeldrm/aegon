@@ -1,9 +1,3 @@
-//! GPU Vulkan Compute Gemma 4 Assistant (MTP) drafter.
-//!
-//! Runs all `k` draft steps in a single Vulkan command buffer submission using the target
-//! session's `VkContext`, device-local Q8_G32 KV cache (`kv_buf`), and tied target embedding
-//! chunks (`lm_chunks`), reading back only `k` token IDs and top-1 softmax probabilities.
-
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
@@ -33,17 +27,13 @@ const SPV_MTP_CAND_ARGMAX_PROB: &[u8] =
 
 const MAX_DRAFT_K: usize = 16;
 
-/// Storage format for the drafter's `model.embed_tokens.weight` candidate head on the GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MtpHeadFormat {
-    /// Symmetric Q8_G32 (~68 MiB in a single storage buffer, half DRAM traffic).
     Q8G32,
-    /// Native BF16 split across two 64 MiB storage buffers (zero quantization error, strictly < 128 MiB/buf).
     Bf16Split,
 }
 
 impl MtpHeadFormat {
-    /// Parse `AEGON_MTP_HEAD` (`q8` or `bf16`), defaulting to `Q8G32`.
     pub fn from_env() -> Result<Self, String> {
         match std::env::var("AEGON_MTP_HEAD") {
             Err(_) => Ok(Self::Q8G32),
@@ -154,34 +144,26 @@ impl MtpPipelines {
     }
 }
 
-/// Source for the target model's token embeddings on the GPU.
 pub enum TargetEmbedGpu {
-    /// Directly borrow the target `Gemma4VulkanModel::lm_chunks` (0 extra VRAM).
     TargetModel(Arc<Gemma4VulkanModel>),
-    /// Standalone F32 embedding table `[vocab, backbone_hidden_size]` (for synthetic tests / bench).
     OwnedF32 {
         buf: VkBuf,
         vocab: u32,
         cols: u32,
-        /// Whether the stored rows are already multiplied by `sqrt(backbone_hidden_size)`.
         prescaled: bool,
     },
-    /// Standalone quantized chunks (for testing Q4/Q3/Q2 row-fetch without a full target model).
     OwnedChunks(Vec<MixedLmHeadChunk>),
 }
 
-/// GPU Vulkan implementation of Gemma 4 Assistant (`Gemma4AssistantForCausalLM`).
 pub struct Gemma4MtpVulkanDrafter {
     pub cfg: Gemma4MtpConfig,
     pub head_fmt: MtpHeadFormat,
-    /// Optional early-stop confidence threshold in `(0, 1]` (`0.0` = disabled).
     pub confidence_threshold: f32,
     vk: Arc<VkContext>,
     pipes: Option<MtpPipelines>,
     draft_dir: Option<PathBuf>,
     target_embed: TargetEmbedGpu,
     kv_layout: Gemma4MtpKvLayout,
-    /// Non-owning handle to the target session's `kv_buf` when used via the `MtpDrafter` trait.
     bound_kv_buf: Option<VkBuf>,
     kv_len: usize,
 
@@ -203,7 +185,6 @@ pub struct Gemma4MtpVulkanDrafter {
     act_buf: VkBuf,
     io_buf: VkBuf,
 
-    // Device scratch offsets (in u32 / f32 elements) inside `act_buf`
     off_concat: u32,
     off_cur_h: u32,
     off_h: u32,
@@ -221,7 +202,6 @@ pub struct Gemma4MtpVulkanDrafter {
     off_out_ids: u32,
     off_out_probs: u32,
 
-    // Host-visible offsets (in u32 / f32 elements) inside `io_buf`
     io_hidden_in: u32,
     io_tok_in: u32,
     io_out_ids: u32,
@@ -235,7 +215,6 @@ unsafe impl Send for Gemma4MtpVulkanDrafter {}
 
 #[inline]
 fn f32_to_bf16_bits(v: f32) -> u16 {
-    // Round-to-nearest-even to BF16 matching PyTorch / safetensors.
     let bits = v.to_bits();
     let exp = bits & 0x7F80_0000;
     if exp == 0x7F80_0000 {
@@ -256,7 +235,6 @@ fn mat_kind_code(k: MatKind) -> u32 {
 }
 
 impl Gemma4MtpVulkanDrafter {
-    /// Load and validate a GPU Gemma 4 Assistant drafter attached to a target `Gemma4VulkanModel`.
     pub fn load_for_target(
         dir: impl AsRef<Path>,
         model: Arc<Gemma4VulkanModel>,
@@ -289,7 +267,6 @@ impl Gemma4MtpVulkanDrafter {
         FastGemma4MtpDrafter::validate_against_target(cfg, target)
     }
 
-    /// Construct from parsed config, safetensors, GPU target embedding source, and target KV layout.
     pub fn from_parts(
         vk: Arc<VkContext>,
         cfg: Gemma4MtpConfig,
@@ -319,7 +296,6 @@ impl Gemma4MtpVulkanDrafter {
 
         let pipes = MtpPipelines::create(&vk)?;
 
-        // 1. Pack all linear layers (Q8_G32) and RMSNorm vectors (F32) into one ~12 MiB device slab.
         let mut sb = SlabBuilder::new();
         let pre_q8 = st.quantize_tensor_q8_g32("pre_projection.weight", h, 2 * bh, n_thr)?;
         let pre_projection = sb.push_q8_soa_bytes(&pre_q8, h, 2 * bh);
@@ -442,7 +418,6 @@ impl Gemma4MtpVulkanDrafter {
         let weight_bytes = sb.data.len() + order_buf.size;
         let weight_slab = sb.upload(&vk)?;
 
-        // 2. Upload drafter's candidate head (`model.embed_tokens.weight`) in Q8_G32 or 2-part BF16.
         let (head_lo, head_hi, head_q8_sc_word_off, head_vocab_half, head_bytes) = match head_fmt {
             MtpHeadFormat::Q8G32 => {
                 let q8 = st.quantize_tensor_q8_g32("model.embed_tokens.weight", vocab, h, n_thr)?;
@@ -494,7 +469,6 @@ impl Gemma4MtpVulkanDrafter {
             }
         };
 
-        // 3. Allocate small device-local activation scratch & host-visible I/O buffer.
         let max_hd = cfg.head_dim.max(cfg.global_head_dim);
         let max_q = cfg.num_attention_heads * max_hd;
         let cent_cap = masked.as_ref().map(|m| m.num_centroids as usize).unwrap_or(0);
@@ -598,7 +572,6 @@ impl Gemma4MtpVulkanDrafter {
         })
     }
 
-    /// Bind a non-owning target session KV buffer handle for `MtpDrafter::draft`.
     pub fn bind_target_kv(&mut self, kv_buf: &VkBuf) {
         self.bound_kv_buf = Some(VkBuf {
             buffer: kv_buf.buffer,
@@ -622,22 +595,18 @@ impl Gemma4MtpVulkanDrafter {
         self.draft_dir.as_deref()
     }
 
-    /// Device memory occupied by quantized linear weights, norms, and token ordering.
     pub fn weight_vram_bytes(&self) -> usize {
         self.weight_bytes
     }
 
-    /// Device memory occupied by the candidate head (`model.embed_tokens.weight`).
     pub fn head_vram_bytes(&self) -> usize {
         self.head_bytes
     }
 
-    /// Total device + scratch VRAM allocated by the GPU drafter (excluding target model buffers).
     pub fn total_vram_bytes(&self) -> usize {
         self.weight_bytes + self.head_bytes + self.act_buf.size + self.io_buf.size
     }
 
-    /// Last GPU timestamp breakdown collected when `AEGON_VK_PROFILE=1` (total ms, per-stage ms).
     pub fn last_profile(&self) -> Option<&(f64, Vec<(&'static str, f64)>)> {
         self.last_profile.as_ref()
     }
@@ -758,7 +727,6 @@ impl Gemma4MtpVulkanDrafter {
         }
     }
 
-    /// Run `k_max` draft steps in ONE Vulkan command buffer submission against `kv_buf` at `kv_len`.
     pub fn draft_with_kv(
         &mut self,
         last_token: u32,
@@ -781,7 +749,6 @@ impl Gemma4MtpVulkanDrafter {
         )
     }
 
-    /// Same as `draft_with_kv`, optionally copying out the final step's `post_projection` hidden state.
     pub fn draft_with_kv_and_hidden(
         &mut self,
         last_token: u32,
@@ -823,7 +790,6 @@ impl Gemma4MtpVulkanDrafter {
             }
         }
 
-        // Write initial hidden state & last_token into host-visible io_buf.
         unsafe {
             let base = self.io_buf.mapped as *mut f32;
             ptr::copy_nonoverlapping(
@@ -845,7 +811,6 @@ impl Gemma4MtpVulkanDrafter {
             vk.prof_begin();
         }
 
-        // Stage initial hidden state into act_buf[off_cur_h] and initial token into act_buf[off_tok_buf].
         vk.cmd_copy(
             &self.io_buf,
             self.io_hidden_in as usize * 4,
@@ -863,7 +828,6 @@ impl Gemma4MtpVulkanDrafter {
         vk.barrier_transfer();
 
         for step in 0..k_max as u32 {
-            // 1. Fetch & scale target embedding for tok_buf[step] directly into act_buf[off_concat..+bh].
             let known = if step == 0 { Some(last_token) } else { None };
             self.dispatch_target_embed(step, known)?;
             vk.barrier();
@@ -871,7 +835,6 @@ impl Gemma4MtpVulkanDrafter {
                 vk.prof_mark("mtp_embed");
             }
 
-            // 2. pre_projection([embed, cur_h]) -> h[256] + layer 0 input_layernorm -> norm_buf[256].
             self.dispatch_q8_gemv(self.pre_projection, self.off_concat, self.off_h)?;
             vk.barrier();
             if num_layers > 0 {
@@ -895,17 +858,14 @@ impl Gemma4MtpVulkanDrafter {
                 vk.prof_mark("mtp_pre");
             }
 
-            // 3. Four Q-only KV-shared decoder layers (constant position_id = kv_len).
             for l in 0..num_layers {
                 let layer = &self.layers[l];
                 let hd = layer.head_dim;
                 let q_dim = n_heads * hd;
 
-                // 3a. q_proj -> q_in
                 self.dispatch_q8_gemv(layer.q_proj, self.off_norm, self.off_q_in)?;
                 vk.barrier();
 
-                // 3b. Q-norm + RoPE (Q-only: gx = n_heads, never touches kv_buf).
                 let (rope_angles, rope_theta) = if layer.is_sliding {
                     (hd / 2, self.cfg.rope_theta_sliding)
                 } else {
@@ -951,7 +911,6 @@ impl Gemma4MtpVulkanDrafter {
                     vk.prof_mark("mtp_qkv");
                 }
 
-                // 3c. Cross-attention reading target's Q8_G32 kv_buf directly (scale = 1.0).
                 if kv_len == 0 {
                     vk.cmd_fill_zero(
                         &self.act_buf,
@@ -1007,7 +966,6 @@ impl Gemma4MtpVulkanDrafter {
                     vk.prof_mark("mtp_attn");
                 }
 
-                // 3d. o_proj + fused(post_attn_norm + residual + pre_ffn_norm).
                 self.dispatch_q8_gemv(layer.o_proj, self.off_attn_out, self.off_o)?;
                 vk.barrier();
                 vk.dispatch(
@@ -1033,7 +991,6 @@ impl Gemma4MtpVulkanDrafter {
                     vk.prof_mark("mtp_o_proj");
                 }
 
-                // 3e. Fused GeGLU MLP + down_proj + fused(post_ffn_norm + residual + scalar + next norm).
                 vk.dispatch(
                     &pipes.q8_gemv_glu,
                     &[&self.weight_slab, &self.act_buf, &self.act_buf],
@@ -1102,7 +1059,6 @@ impl Gemma4MtpVulkanDrafter {
                 vk.barrier();
             }
 
-            // 4. post_projection -> cur_h (for next step) + centroid scores (concurrent!).
             let need_post = (step + 1 < k_max as u32) || out_last_next_hidden.is_some();
             if need_post {
                 self.dispatch_q8_gemv(self.post_projection, self.off_norm, self.off_cur_h)?;
@@ -1115,7 +1071,6 @@ impl Gemma4MtpVulkanDrafter {
                 vk.prof_mark("mtp_post_cent");
             }
 
-            // 5. Top-K centroid selection (if masked).
             let (n_cands, per_centroid) = if let Some(ref m) = self.masked {
                 vk.dispatch(
                     &pipes.topk,
@@ -1139,7 +1094,6 @@ impl Gemma4MtpVulkanDrafter {
                 (self.cfg.vocab_size as u32, 0u32)
             };
 
-            // 6. Candidate head dot products (Q8_G32 or 2-part BF16).
             let (cand_pipe, head_hi_ref) = match self.head_fmt {
                 MtpHeadFormat::Q8G32 => (&pipes.cand_head_q8, &self.head_lo),
                 MtpHeadFormat::Bf16Split => (
@@ -1178,7 +1132,6 @@ impl Gemma4MtpVulkanDrafter {
                 vk.prof_mark("mtp_cand_head");
             }
 
-            // 7. Argmax + top-1 softmax probability -> writes tok_buf[step + 1], out_ids[step], out_probs[step].
             vk.dispatch(
                 &pipes.cand_argmax_prob,
                 &[&self.act_buf, &self.act_buf],
@@ -1203,7 +1156,6 @@ impl Gemma4MtpVulkanDrafter {
             }
         }
 
-        // 8. Copy only k token IDs + k probabilities (and optional final hidden) back to io_buf.
         vk.barrier_transfer();
         vk.cmd_copy(
             &self.act_buf,
@@ -1234,7 +1186,6 @@ impl Gemma4MtpVulkanDrafter {
             self.last_profile = vk.prof_collect_ms();
         }
 
-        // Read back k IDs and k probabilities from host-visible io_buf.
         let thresh = self.confidence_threshold;
         unsafe {
             let ids_ptr = (self.io_buf.mapped as *const u32).add(self.io_out_ids as usize);

@@ -1,8 +1,3 @@
-//! `aegon-pack`: Streaming Safetensors or GGUF -> `.aegon` v1 quantizer, packer & 4 KiB repacker CLI.
-//! Usage:
-//!   aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] [--moe-mixed-pin-edge-layers <N>] <hf_model_dir | model.gguf> <output.aegon>
-//!   aegon-pack repack [--no-verify] <input.aegon> <output.aegon>
-
 use std::path::PathBuf;
 
 use aegon_core::gptq::{DEFAULT_MOE_MIXED_ALPHA, DEFAULT_MOE_MIXED_PIN_SUPER};
@@ -75,7 +70,7 @@ fn parse_cli() -> Result<CliCmd, String> {
     let mut profile = PackProfile::Q4;
     let mut explicit_mse = false;
     let mut explicit_moe_g64 = false;
-    let mut had_log2 = DEFAULT_HADAMARD_BLOCK.trailing_zeros(); // 6 (B=64)
+    let mut had_log2 = DEFAULT_HADAMARD_BLOCK.trailing_zeros();
     let mut align_experts_4k = true;
     let mut dry_run = false;
     let mut mmproj: Option<PathBuf> = None;
@@ -241,7 +236,7 @@ fn parse_cli() -> Result<CliCmd, String> {
         } else if a == "--moe-g64" {
             explicit_moe_g64 = true;
         } else if a == "--mse" {
-            explicit_mse = true; // already the default; kept for existing scripts
+            explicit_mse = true;
         } else if a == "--legacy-expert-layout" {
             align_experts_4k = false;
         } else if a == "--align-experts-4k" {

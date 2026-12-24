@@ -1,6 +1,3 @@
-//! Unified zero-copy weight source supporting both native `.gguf` (HuggingFace/Unsloth)
-//! and `.aegon` v1 containers transparently via magic-byte detection.
-
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
@@ -25,16 +22,11 @@ use crate::quant::{
 };
 use crate::tokenizer::AegonTokenizer;
 
-/// On-disk location and sizing metadata for one packed MoE expert (`gate + up + down`) in an `.aegon` archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AegonExpertLocation {
-    /// Absolute byte offset of this expert in the `.aegon` file.
     pub file_offset: u64,
-    /// Exact unpadded payload length (`gate + up + down`) in bytes.
     pub payload_len: usize,
-    /// On-disk per-expert stride in bytes (`>= payload_len`; 4 KiB-multiple when `aligned_4k`).
     pub padded_len: usize,
-    /// True when `file_offset % 4096 == 0 && padded_len % 4096 == 0` (ready for a single `O_DIRECT` pread).
     pub aligned_4k: bool,
 }
 
@@ -94,9 +86,6 @@ pub enum WeightSource {
     HfSafetensors(Arc<HfSafetensorsSource>),
 }
 
-/// Compute the maximal page-aligned `[start, end)` address range wholly contained inside
-/// `[addr, addr + len)`. Partial leading and trailing pages are excluded so `madvise` never
-/// alters access advice on pages shared with a neighbouring tensor.
 #[inline]
 pub fn interior_page_range(addr: usize, len: usize, page_size: usize) -> Option<(usize, usize)> {
     if len == 0 || page_size == 0 || !page_size.is_power_of_two() {
@@ -211,8 +200,6 @@ fn dequantize_view_row(view: TensorView<'_>, r: usize, dst: &mut [f32]) -> Resul
     }
 }
 
-/// Per-expert byte stride inside a 3D `.aegon` MoE expert tensor (`shape = [num_experts, rows, cols]`).
-/// Every expert starts on a `DATA_ALIGN` (128-byte) boundary and has identical stride.
 #[inline]
 pub fn aegon_expert_matrix_stride(dtype: DType, rows: usize, cols: usize) -> Result<usize, String> {
     let raw = match dtype {
@@ -226,7 +213,6 @@ pub fn aegon_expert_matrix_stride(dtype: DType, rows: usize, cols: usize) -> Res
     Ok(align_up(raw as u64, DATA_ALIGN) as usize)
 }
 
-/// Metadata and zero-copy byte slice for a 3D `.aegon` MoE expert tensor `[num_experts, rows, cols]`.
 #[derive(Clone, Copy)]
 pub struct AegonExpertTensor<'a> {
     pub dtype: DType,
@@ -239,9 +225,6 @@ pub struct AegonExpertTensor<'a> {
 }
 
 impl WeightSource {
-    /// Auto-detect `.gguf` vs `.aegon` by magic bytes and open zero-copy `mmap`.
-    /// Rejects directories so runtime backends never accidentally load an HF safetensors folder
-    /// (use [`WeightSource::open_hf_dir`] in the packer instead).
     pub fn open(path: &Path) -> Result<Self, String> {
         let meta = std::fs::metadata(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         if meta.is_dir() {
@@ -265,12 +248,10 @@ impl WeightSource {
         }
     }
 
-    /// Explicitly open a HuggingFace Qwen3.5 / Qwen4MoE safetensors directory for packing.
     pub fn open_hf_dir(dir: &Path) -> Result<Self, String> {
         Ok(Self::HfSafetensors(Arc::new(HfSafetensorsSource::open(dir)?)))
     }
 
-    /// Access the underlying `HfSafetensorsSource`, if this `WeightSource` was opened via [`open_hf_dir`].
     pub fn hf_source(&self) -> Option<&HfSafetensorsSource> {
         match self {
             Self::HfSafetensors(h) => Some(h),
@@ -313,8 +294,6 @@ impl WeightSource {
         }
     }
 
-    /// The config an engine should run: [`Self::load_qwen35_config`] with the experts-per-token
-    /// setting applied (see [`crate::config::with_moe_top_k`]). Packing needs the stored config.
     pub fn load_qwen35_runtime_config(&self) -> Result<Qwen35Config, String> {
         let mut cfg = self.load_qwen35_config()?;
         cfg.apply_runtime_moe_top_k(!matches!(self, Self::HfSafetensors(_)))?;
@@ -337,7 +316,6 @@ impl WeightSource {
         }
     }
 
-    /// Path of the underlying `.aegon` file, if this `WeightSource` is backed by an `.aegon` archive.
     pub fn aegon_file_path(&self) -> Option<&Path> {
         match self {
             Self::Aegon(f) => Some(f.path()),
@@ -345,8 +323,6 @@ impl WeightSource {
         }
     }
 
-    /// Zero-copy payload slice for a single contiguous Q2_G32 MoE expert (`gate + up + down`) in `.aegon`.
-    /// Uses `shape[1]` (padded stride) strictly for indexing and returns the exact payload bytes.
     pub fn aegon_q2g32_expert(&self, layer: usize, expert_idx: usize) -> Result<&[u8], String> {
         match self {
             Self::Aegon(f) => {
@@ -359,8 +335,6 @@ impl WeightSource {
         }
     }
 
-    /// Zero-copy payload slice for a single contiguous Q2_G64 MoE expert (`gate + up + down`) in `.aegon`.
-    /// Uses `shape[1]` (padded stride) strictly for indexing and returns the exact payload bytes.
     pub fn aegon_q2g64_expert(&self, layer: usize, expert_idx: usize) -> Result<&[u8], String> {
         match self {
             Self::Aegon(f) => {
@@ -373,8 +347,6 @@ impl WeightSource {
         }
     }
 
-    /// Zero-copy payload slice for a single contiguous Q3_G32 MoE expert (`gate + up + down`) in `.aegon`.
-    /// Uses `shape[1]` (padded stride) strictly for indexing and returns the exact payload bytes.
     pub fn aegon_q3g32_expert(&self, layer: usize, expert_idx: usize) -> Result<&[u8], String> {
         match self {
             Self::Aegon(f) => {
@@ -387,7 +359,6 @@ impl WeightSource {
         }
     }
 
-    /// File-offset, payload length, padded length, and 4 KiB-alignment metadata for a Q2_G32 expert.
     pub fn aegon_q2g32_expert_location(
         &self,
         layer: usize,
@@ -404,7 +375,6 @@ impl WeightSource {
         }
     }
 
-    /// File-offset, payload length, padded length, and 4 KiB-alignment metadata for a Q2_G64 expert.
     pub fn aegon_q2g64_expert_location(
         &self,
         layer: usize,
@@ -421,7 +391,6 @@ impl WeightSource {
         }
     }
 
-    /// Returns true if `layer` has `.aegon` packed MoE expert tensors (homogeneous or mixed).
     pub fn has_aegon_experts(&self, layer: usize) -> bool {
         match self {
             Self::Aegon(f) => f.moe_experts.contains_key(&layer),
@@ -429,8 +398,6 @@ impl WeightSource {
         }
     }
 
-    /// Returns the Hadamard `log2(block_size)` shared by all `.aegon` expert tensors of `layer`
-    /// (`0` if unrotated, GGUF, or no expert tensors in `layer`).
     pub fn layer_expert_had_log2(&self, layer: usize) -> u32 {
         match self {
             Self::Aegon(f) => f.moe_experts.get(&layer).map(|t| t.had_log2).unwrap_or(0),
@@ -438,9 +405,6 @@ impl WeightSource {
         }
     }
 
-    /// Resolve a routed expert's storage format, on-disk location (`file_offset`, `payload_len`,
-    /// `padded_len`, `aligned_4k`), and layer Hadamard `had_log2` in an `.aegon` archive
-    /// (works for both homogeneous legacy/aligned files and mixed per-expert `blk.L.exps_map` files).
     pub fn expert_io_location(
         &self,
         layer: usize,
@@ -475,8 +439,6 @@ impl WeightSource {
         }
     }
 
-    /// File-offset, payload length, padded length, and 4 KiB-alignment metadata for `(layer, expert_idx)`
-    /// in an `.aegon` MoE archive (works for both homogeneous and mixed per-expert layers).
     pub fn aegon_expert_location(
         &self,
         layer: usize,
@@ -485,9 +447,6 @@ impl WeightSource {
         self.expert_io_location(layer, expert_idx).map(|(_, loc, _)| loc)
     }
 
-    /// Resolve a routed expert's storage format, absolute file byte offset, payload byte length,
-    /// and layer Hadamard `had_log2` in an `.aegon` archive (works for both homogeneous legacy
-    /// files and mixed per-expert `blk.L.exps_map` files).
     pub fn expert_location(
         &self,
         layer: usize,
@@ -497,13 +456,10 @@ impl WeightSource {
         Ok((dt, loc.file_offset, loc.payload_len, had))
     }
 
-    /// Cheap O(1) lookup of a single routed expert's `ExpertDType` in an `.aegon` archive.
     pub fn expert_dtype(&self, layer: usize, eid: usize) -> Result<ExpertDType, String> {
         self.expert_location(layer, eid).map(|(dt, _, _, _)| dt)
     }
 
-    /// Zero-copy slice for a single routed expert payload (`gate | up | down`) in an `.aegon`
-    /// archive, supporting both homogeneous and mixed per-expert layers (excludes any trailing 4 KiB padding).
     pub fn expert_bytes(&self, layer: usize, eid: usize) -> Result<&[u8], String> {
         match self {
             Self::Aegon(f) => {
@@ -518,8 +474,6 @@ impl WeightSource {
         }
     }
 
-    /// Maximum expert payload byte length across all layers and experts in an `.aegon` archive
-    /// (`0` if the archive has no `.aegon` MoE experts or is a GGUF file).
     pub fn max_expert_bytes(&self) -> usize {
         match self {
             Self::Aegon(f) => f.max_expert_bytes,
@@ -527,8 +481,6 @@ impl WeightSource {
         }
     }
 
-    /// Maximum on-disk padded expert stride across all layers and experts in an `.aegon` archive
-    /// (`>= max_expert_bytes()`, 4 KiB-multiple when `TENSOR_FLAG_EXPERT_ALIGN_4K` is set).
     pub fn max_expert_padded_bytes(&self) -> usize {
         match self {
             Self::Aegon(f) => f.max_expert_padded_bytes,
@@ -536,7 +488,6 @@ impl WeightSource {
         }
     }
 
-    /// Returns the `ExpertDType` of every routed expert `0..num_experts` in `layer`.
     pub fn layer_expert_dtypes(&self, layer: usize) -> Result<Vec<ExpertDType>, String> {
         match self {
             Self::Aegon(f) => {
@@ -560,7 +511,6 @@ impl WeightSource {
         }
     }
 
-    /// Map our canonical logical Gemma 4 tensor name to GGUF naming convention.
     fn map_to_gguf_name(logical: &str) -> String {
         match logical {
             "embed" => "token_embd.weight".to_string(),
@@ -599,7 +549,6 @@ impl WeightSource {
         }
     }
 
-    /// Exact byte length of a tensor when materialized as `f32` (metadata-only, zero allocation).
     pub fn f32_vec_bytes(&self, logical_name: &str) -> Result<usize, String> {
         match self {
             Self::Aegon(f) => {
@@ -616,7 +565,6 @@ impl WeightSource {
         }
     }
 
-    /// Read a 1D F32 vector (norms, layer_scalar) from `.aegon`, `.gguf`, or HF safetensors.
     pub fn read_f32_vec(&self, logical_name: &str) -> Result<Vec<f32>, String> {
         match self {
             Self::Aegon(f) => {
@@ -638,7 +586,6 @@ impl WeightSource {
         }
     }
 
-    /// Get a zero-copy 2D matrix view `[rows, cols]` for GEMV or embedding row lookup.
     pub fn matrix(&self, logical_name: &str) -> Result<TensorView<'_>, String> {
         match self {
             Self::Aegon(f) => {
@@ -694,7 +641,6 @@ impl WeightSource {
                 if info.dims.len() < 2 {
                     return Err(format!("GGUF tensor '{gname}' expected 2D, got {:?}", info.dims));
                 }
-                // GGUF dims are innermost-first: dims[0] = cols, dims[1] = rows!
                 let cols = info.dims[0] as usize;
                 let rows = info.dims[1] as usize;
                 Ok(TensorView::Gguf {
@@ -708,7 +654,6 @@ impl WeightSource {
         }
     }
 
-    /// Returns the Hadamard rotation `log2(block_size)` for `name` (0 for GGUF / unrotated / missing).
     pub fn hadamard_log2(&self, name: &str) -> u32 {
         match self {
             Self::Aegon(f) => f.tensor(name).map(|(e, _)| e.had_log2()).unwrap_or(0),
@@ -716,7 +661,6 @@ impl WeightSource {
         }
     }
 
-    /// Returns true when the tensor exists in an `.aegon` archive with `DType::Q3G32`.
     pub fn is_q3_g32(&self, name: &str) -> bool {
         match self {
             Self::Aegon(f) => f
@@ -727,7 +671,6 @@ impl WeightSource {
         }
     }
 
-    /// Returns true when the tensor exists in an `.aegon` archive with `DType::Q2G32`.
     pub fn is_q2_g32(&self, name: &str) -> bool {
         match self {
             Self::Aegon(f) => f
@@ -738,7 +681,6 @@ impl WeightSource {
         }
     }
 
-    /// Returns true when the tensor exists in an `.aegon` archive with `DType::Q2G64`.
     pub fn is_q2_g64(&self, name: &str) -> bool {
         match self {
             Self::Aegon(f) => f
@@ -749,8 +691,6 @@ impl WeightSource {
         }
     }
 
-    /// Inspect a 3D `.aegon` MoE expert tensor `[num_experts, rows, cols]` with contiguous
-    /// equally-sized experts addressed by `expert_idx * expert_stride`.
     pub fn aegon_expert_tensor(&self, name: &str) -> Result<AegonExpertTensor<'_>, String> {
         let Self::Aegon(f) = self else {
             return Err(format!("'{name}' is not in an .aegon archive"));
@@ -783,8 +723,6 @@ impl WeightSource {
         })
     }
 
-    /// Zero-copy 2D `[rows, cols]` slice of a 3D MoE expert tensor
-    /// (`[cols, rows, num_experts]` in GGUF; `[num_experts, rows, cols]` in `.aegon`).
     pub fn expert_matrix(&self, gguf_name: &str, expert_idx: usize) -> Result<TensorView<'_>, String> {
         match self {
             Self::Gguf(g) => {
@@ -858,29 +796,24 @@ impl WeightSource {
         }
     }
 
-    /// Drop clean mmap pages backing `name` when streaming from an HF safetensors directory.
-    /// No-op for `.aegon` and `.gguf`.
     pub fn release_tensor_pages(&self, name: &str) {
         if let Self::HfSafetensors(h) = self {
             h.release_tensor_pages(name);
         }
     }
 
-    /// Drop clean mmap pages backing rows `[row_start..row_end)` of `name` when streaming from HF.
     pub fn release_matrix_rows(&self, name: &str, row_start: usize, row_end: usize) {
         if let Self::HfSafetensors(h) = self {
             h.release_matrix_rows(name, row_start, row_end);
         }
     }
 
-    /// Drop clean mmap pages backing layer `layer`'s MoE expert tensors when streaming from HF.
     pub fn release_layer_expert_pages(&self, layer: usize) {
         if let Self::HfSafetensors(h) = self {
             h.release_layer_expert_pages(layer);
         }
     }
 
-    /// Ask the OS to start reading a row that [`lookup_row_f32`](Self::lookup_row_f32) will need soon.
     pub fn hint_row(&self, logical_name: &str, row_idx: usize) {
         let (bytes, stride, rows) = match self.matrix(logical_name) {
             Ok(TensorView::AegonQ4RowPacked { bytes, rows, cols }) => (bytes, q4_row_stride_bytes(cols), rows),
@@ -896,15 +829,12 @@ impl WeightSource {
         }
     }
 
-    /// Issue `MADV_WILLNEED` for a batch of scattered row indices of `logical_name`.
     pub fn hint_rows(&self, logical_name: &str, row_indices: &[u32]) {
         for &idx in row_indices {
             self.hint_row(logical_name, idx as usize);
         }
     }
 
-    /// Apply `MADV_RANDOM` strictly to the full pages wholly contained inside `logical_name`,
-    /// never touching any partial leading/trailing page shared with a neighbouring tensor.
     pub fn advise_tensor_random(&self, logical_name: &str) -> bool {
         let bytes = match self.matrix(logical_name) {
             Ok(TensorView::AegonQ4Soa { bytes, .. })
@@ -918,7 +848,6 @@ impl WeightSource {
         madvise_random_interior(bytes.as_ptr(), bytes.len())
     }
 
-    /// Dequantize a single row `row_idx` of a 2D embedding/PLE/weight matrix into `dst[0..cols]`.
     pub fn lookup_row_f32(&self, logical_name: &str, row_idx: usize, dst: &mut [f32]) -> Result<(), String> {
         if let Self::HfSafetensors(h) = self {
             let (rows, _) = h.matrix_shape(logical_name)?;
@@ -963,16 +892,10 @@ impl WeightSource {
         }
     }
 
-    /// Copy or repack a 2D weight matrix into a Hexagon-native `Q4_G32` SoA byte buffer.
-    /// - `.aegon` Q4_G32 SoA: direct memcpy (zero math!)
-    /// - `.gguf` Q4_0: 100% lossless byte shuffle (zero requantization!)
-    /// - `.gguf` Q4_K/Q6_K/Q5_K/Q8_0/BF16/F16/F32 or `.aegon` Q3_G32: fast parallel repack directly into `dst`!
     pub fn write_matrix_as_q4_soa(&self, logical_name: &str, dst: &mut [u8]) -> Result<(usize, usize), String> {
         self.write_matrix_as_q4_soa_impl(logical_name, dst, false)
     }
 
-    /// Same as [`write_matrix_as_q4_soa`](Self::write_matrix_as_q4_soa), but uses MSE-optimal
-    /// scale clipping (`quantize_row_q4_g32_mse`) whenever re-quantizing non-Q4_0 weights.
     pub fn write_matrix_as_q4_soa_mse(&self, logical_name: &str, dst: &mut [u8]) -> Result<(usize, usize), String> {
         self.write_matrix_as_q4_soa_impl(logical_name, dst, true)
     }
@@ -1137,7 +1060,6 @@ impl WeightSource {
                 let sc_all = &mut sc_rest[..rows * s_stride];
 
                 if ggml_type == GgmlType::Q4_0 {
-                    // 100% LOSSLESS zero-math AoS -> SoA byte shuffle!
                     let row_in = n_groups * 18;
                     for r in 0..rows {
                         let src_row = &bytes[r * row_in..(r + 1) * row_in];
@@ -1151,7 +1073,6 @@ impl WeightSource {
                         }
                     }
                 } else {
-                    // Parallel row dequantize -> Q4_G32 SoA pack
                     let row_in = ggml_type.row_bytes(cols)?;
                     let n_thr = std::thread::available_parallelism()
                         .map(|n| n.get())
@@ -1207,7 +1128,6 @@ impl WeightSource {
                 Ok((rows, cols))
             }
             TensorView::AegonQ4RowPacked { bytes, rows, cols } => {
-                // Zero-math lossless row-packed Q4_G32 -> SoA Q4_G32 byte split!
                 let sc_off = q4_g32_scales_offset(rows, cols);
                 let expected = q4_g32_total_bytes(rows, cols);
                 if dst.len() < expected {
@@ -1246,7 +1166,6 @@ impl WeightSource {
         }
     }
 
-    /// Byte size required for a `Q3_G32` 3-plane 128B-aligned SoA copy of `name`.
     pub fn q3_soa_size_bytes(&self, name: &str) -> Result<usize, String> {
         if let Self::HfSafetensors(h) = self {
             let (rows, cols) = h.matrix_shape(name)?;
@@ -1263,7 +1182,6 @@ impl WeightSource {
         }
     }
 
-    /// Byte size required for a `Q2_G32` 128B-aligned SoA copy of `name`.
     pub fn q2_g32_soa_size_bytes(&self, name: &str) -> Result<usize, String> {
         if let Self::HfSafetensors(h) = self {
             let (rows, cols) = h.matrix_shape(name)?;
@@ -1280,7 +1198,6 @@ impl WeightSource {
         }
     }
 
-    /// Byte size required for a `Q2_G64` 128B-aligned SoA copy of `name`.
     pub fn q2_g64_soa_size_bytes(&self, name: &str) -> Result<usize, String> {
         if let Self::HfSafetensors(h) = self {
             let (rows, cols) = h.matrix_shape(name)?;
@@ -1297,9 +1214,6 @@ impl WeightSource {
         }
     }
 
-    /// Copy or repack a 2D weight matrix into the 128B-aligned `Q2_G32` SoA byte buffer.
-    /// - `.aegon` `DType::Q2G32`: direct memcpy (zero math!)
-    /// - Any other source: parallel row-wise MSE `quantize_row_q2_g32_mse`.
     pub fn write_matrix_as_q2_g32_soa(&self, name: &str, dst: &mut [u8]) -> Result<(usize, usize), String> {
         let view = self.matrix(name)?;
         if let TensorView::AegonQ2G32Soa { bytes, rows, cols } = view {
@@ -1364,9 +1278,6 @@ impl WeightSource {
         Ok((rows, cols))
     }
 
-    /// Copy or repack a 2D weight matrix into the 128B-aligned `Q2_G64` SoA byte buffer.
-    /// - `.aegon` `DType::Q2G64`: direct memcpy (zero math!)
-    /// - Any other source: parallel row-wise MSE `quantize_row_q2_g64`.
     pub fn write_matrix_as_q2_g64_soa(&self, name: &str, dst: &mut [u8]) -> Result<(usize, usize), String> {
         let view = self.matrix(name)?;
         if let TensorView::AegonQ2G64Soa { bytes, rows, cols } = view {
@@ -1434,9 +1345,6 @@ impl WeightSource {
         Ok((rows, cols))
     }
 
-    /// Copy or repack a 2D weight matrix into the 3-plane 128B-aligned `Q3_G32` SoA byte buffer.
-    /// - `.aegon` `DType::Q3G32`: direct memcpy (zero math!)
-    /// - Any other source (`.gguf` or `.aegon` `Q4_G32`): parallel row-wise `quantize_row_q3_g32`!
     pub fn write_matrix_as_q3_soa(&self, name: &str, dst: &mut [u8]) -> Result<(usize, usize), String> {
         if let Self::HfSafetensors(h) = self {
             let (rows, cols) = h.matrix_shape(name)?;
@@ -1532,7 +1440,6 @@ impl WeightSource {
                 let hi1_stride = cols / 8;
                 let n_groups = cols / 32;
                 let sc_stride = n_groups * 2;
-                // Zero-fill alignment padding gaps so output bytes are deterministic
                 dst[rows * lo2_stride..hi1_off].fill(0);
                 dst[hi1_off + rows * hi1_stride..sc_off].fill(0);
                 dst[sc_off + rows * sc_stride..expected].fill(0);
@@ -1747,8 +1654,6 @@ impl WeightSource {
         })
     }
 
-    /// Read a single row `row` of any 2D matrix into `dst[0..cols]` (works for `.aegon`,
-    /// `.gguf`, and both direct and transformed HF safetensors matrices).
     pub fn read_matrix_row_f32(
         &self,
         logical_name: &str,
@@ -1762,7 +1667,6 @@ impl WeightSource {
         dequantize_view_row(view, row, dst)
     }
 
-    /// Convert a contiguous row slice `[row_start .. row_start + row_count)` of a 2D matrix into `Q4_G32` SoA.
     pub fn write_matrix_rows_as_q4_soa(
         &self,
         logical_name: &str,
@@ -1887,7 +1791,6 @@ impl WeightSource {
                 }
             }
             TensorView::AegonQ4RowPacked { bytes, .. } => {
-                // Zero-math lossless row-packed Q4_G32 -> SoA Q4_G32 slice split!
                 let row_stride = q4_row_stride_bytes(cols);
                 for r in 0..row_count {
                     let src = &bytes[(row_start + r) * row_stride..(row_start + r + 1) * row_stride];
@@ -1950,7 +1853,6 @@ fn gemma4_config_from_gguf(g: &GgufFile) -> Result<Gemma4Config, String> {
         (vs, pvs)
     };
 
-    // Parse sliding_window_pattern bool array
     let layer_types = if let Some(GgufValue::Array { elem_type: 7, count, offset }) =
         g.meta("gemma4.attention.sliding_window_pattern")
     {
@@ -1964,7 +1866,6 @@ fn gemma4_config_from_gguf(g: &GgufFile) -> Result<Gemma4Config, String> {
             .collect()
     };
 
-    // Detect partial_rotary_factor_full from `rope_freqs.weight` if present (entries <= 1e10 are rotary)
     let partial_rotary_factor_full = if let Ok((info, bytes)) = g.tensor("rope_freqs.weight") {
         let half = info.dims[0] as usize;
         let rot_pairs = bytes
@@ -2203,10 +2104,6 @@ fn qwen4_moe_config_from_gguf(g: &GgufFile) -> Result<Qwen4MoeConfig, String> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// HuggingFace sharded BF16/F16/F32 safetensors source for Qwen3.5 & Qwen4MoE
-// ---------------------------------------------------------------------------
-
 #[cfg(target_os = "linux")]
 fn madvise_dontneed_interior(ptr: *const u8, len: usize) -> bool {
     unsafe extern "C" {
@@ -2381,7 +2278,6 @@ enum LogicalHfTensor {
     },
 }
 
-/// Counts of intentionally skipped safetensors tensors when loading an HF directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HfSkippedSummary {
     pub vision_tensors: usize,
@@ -2395,8 +2291,6 @@ enum HfArchConfig {
     Qwen4Moe(Qwen4MoeConfig),
 }
 
-/// Streaming zero-copy mmap source over a HuggingFace safetensors directory for Qwen3.5 and
-/// Qwen4MoE, exposing the exact canonical GGUF/Aegon tensor names, shapes, and transforms.
 pub struct HfSafetensorsSource {
     shards: Vec<MmapFile>,
     arch_cfg: HfArchConfig,
@@ -2406,10 +2300,6 @@ pub struct HfSafetensorsSource {
     total_st_tensors: usize,
 }
 
-/// GGUF/llama.cpp V-head permutation for Gated DeltaNet when `n_v > n_k`:
-/// HF groups V-heads by K-head `(k, sub) -> k * ratio + sub`, whereas GGUF interleaves them
-/// `(sub, k) -> sub * n_k + k` so `gguf_v % n_k == k`.
-/// Returns `perm` such that `gguf[i] = hf[perm[i]]`, or `None` when `n_v == n_k`.
 fn ssm_v_head_perm(n_k: usize, n_v: usize) -> Result<Option<Vec<usize>>, String> {
     if n_k == 0 || n_v == 0 || n_v % n_k != 0 {
         return Err(format!("invalid SSM head counts n_k={n_k}, n_v={n_v}"));
@@ -2573,7 +2463,6 @@ fn open_hf_mmap_shards(
             })?;
             all.insert(tname.clone(), info);
         }
-        // Include any tensors present in shards but missing from index so accounting catches them.
         for smap in shard_maps {
             for (k, v) in smap {
                 all.entry(k).or_insert(v);
@@ -2621,7 +2510,6 @@ fn read_st_i64_vec(shards: &[MmapFile], info: &StShardTensor, name: &str) -> Res
 }
 
 impl HfSafetensorsSource {
-    /// Detect whether `config.json` in `model_dir` is a Qwen3.5 or Qwen4MoE HF checkpoint.
     pub fn detect_qwen_hf_arch(cfg_root: &JsonValue) -> Option<ModelArch> {
         let mt = cfg_root.get("model_type").and_then(JsonValue::as_str);
         let tmt = cfg_root
@@ -2639,7 +2527,6 @@ impl HfSafetensorsSource {
         }
     }
 
-    /// Open a HuggingFace Qwen3.5 or Qwen4MoE BF16/F16/F32 safetensors directory zero-copy via mmap.
     pub fn open(model_dir: &Path) -> Result<Self, String> {
         let cfg_path = model_dir.join("config.json");
         let cfg_bytes = std::fs::read(&cfg_path)
@@ -2728,7 +2615,6 @@ impl HfSafetensorsSource {
                 let v_head_dim = cfg.ssm_v_head_dim();
                 let v_perm = ssm_v_head_perm(cfg.ssm_num_k_heads, cfg.ssm_num_v_heads)?;
 
-                // Embeddings & output norm
                 let emb_name = format!("{lm_pfx}.embed_tokens.weight");
                 let emb = take_st(&emb_name, &st_tensors, &mut consumed)?;
                 check_float(&emb_name, &emb)?;
@@ -2837,7 +2723,6 @@ impl HfSafetensorsSource {
                             );
                         }
                     } else {
-                        // Gated DeltaNet
                         let qkv_n = format!("{lp}.linear_attn.in_proj_qkv.weight");
                         let qkv = take_st(&qkv_n, &st_tensors, &mut consumed)?;
                         check_float(&qkv_n, &qkv)?;
@@ -2995,7 +2880,6 @@ impl HfSafetensorsSource {
                             },
                         );
 
-                        // NOTE: ssm_norm is NOT zero-centered (no +1.0 offset)!
                         let sn_n = format!("{lp}.linear_attn.norm.weight");
                         let sn_info = take_st(&sn_n, &st_tensors, &mut consumed)?;
                         check_float(&sn_n, &sn_info)?;
@@ -3009,7 +2893,6 @@ impl HfSafetensorsSource {
                         );
                     }
 
-                    // Dense SwiGLU MLP
                     for (src_s, dst_s, er, ec) in [
                         ("mlp.gate_proj.weight", "ffn_gate.weight", inter, hs),
                         ("mlp.up_proj.weight", "ffn_up.weight", inter, hs),
@@ -3033,7 +2916,6 @@ impl HfSafetensorsSource {
                 HfArchConfig::Qwen35(cfg)
             }
             ModelArch::Qwen4Moe => {
-                // Pre-extract PLE I64 metadata tensors if ple_layer_ids is non-empty.
                 let mut ple_layer_multipliers = Vec::new();
                 let mut ple_head_offsets = Vec::new();
                 let mut ple_head_vocab_sizes = Vec::new();
@@ -3082,7 +2964,6 @@ impl HfSafetensorsSource {
                 let moe_inter = cfg.moe_intermediate_size;
                 let sh_inter = cfg.shared_expert_intermediate_size;
 
-                // Embeddings, lm_head, and output hyper-connection mixer
                 let emb_name = format!("{lm_pfx}.embed_tokens.weight");
                 let emb = take_st(&emb_name, &st_tensors, &mut consumed)?;
                 check_float(&emb_name, &emb)?;
@@ -3149,7 +3030,6 @@ impl HfSafetensorsSource {
                     },
                 );
 
-                // Sharded 20B Engram PLE table: concatenate in NUMERIC shard order 0..split_ngram_parts
                 if let Some(&ple_l) = cfg.ple_layers.first() {
                     let split_parts = tc
                         .get("split_ngram_parts")
@@ -3227,7 +3107,6 @@ impl HfSafetensorsSource {
                     let lp = format!("{lm_pfx}.layers.{l}");
                     let bp = format!("blk.{l}");
 
-                    // Attention & FFN Hyper-Connections
                     for (hf_hc, g_hc) in [
                         ("attn_hyper_connection", "hc_attn"),
                         ("mlp_hyper_connection", "hc_ffn"),
@@ -3435,7 +3314,6 @@ impl HfSafetensorsSource {
                             },
                         );
 
-                        // NOTE: ssm_norm is NOT zero-centered (no +1.0 offset)!
                         let sn_n = format!("{lp}.linear_attn.norm.weight");
                         let sn_info = take_st(&sn_n, &st_tensors, &mut consumed)?;
                         check_float(&sn_n, &sn_info)?;
@@ -3448,7 +3326,6 @@ impl HfSafetensorsSource {
                             },
                         );
                     } else {
-                        // Full gated GQA
                         let q_rows = cfg.num_attention_heads * cfg.head_dim * 2;
                         let kv_rows = cfg.num_key_value_heads * cfg.head_dim;
                         let o_cols = cfg.num_attention_heads * cfg.head_dim;
@@ -3488,8 +3365,6 @@ impl HfSafetensorsSource {
                             );
                         }
 
-                        // QSA Sparse-Attention Indexer: expose for verification/parity while
-                        // recording them as skipped by the packer (matching the GGUF pack route).
                         let idx_qk_n = format!("{lp}.self_attn.indexer.index_qk_proj.weight");
                         if st_tensors.contains_key(&idx_qk_n) {
                             let iq_rows = cfg.indexer_n_heads * cfg.indexer_head_dim;
@@ -3537,7 +3412,6 @@ impl HfSafetensorsSource {
                         }
                     }
 
-                    // MoE router, shared expert, and routed experts
                     let rtr_n = format!("{lp}.mlp.gate.weight");
                     let rtr = take_st(&rtr_n, &st_tensors, &mut consumed)?;
                     check_float(&rtr_n, &rtr)?;
@@ -3630,7 +3504,6 @@ impl HfSafetensorsSource {
                         },
                     );
 
-                    // Engram PLE projection & conv weights on the PLE layer(s)
                     if cfg.has_ple(l) {
                         let ple_dim = cfg.ple_embed_dim();
                         for (src_s, dst_s, er, ec) in [
@@ -3690,8 +3563,6 @@ impl HfSafetensorsSource {
             _ => unreachable!(),
         };
 
-        // Account for EVERY remaining tensor: only `model.visual.*` (vision) and `mtp.*` (MTP)
-        // may remain unconsumed; any other unexpected tensor is a hard error.
         let mut unexpected: Vec<String> = Vec::new();
         for name in st_tensors.keys() {
             if consumed.contains(name) {
@@ -3967,8 +3838,6 @@ impl HfSafetensorsSource {
         self.read_matrix_row_f32_entry(t, row, dst)
     }
 
-    /// Zero-copy `TensorView` for direct contiguous 2D HF matrices (returns Err for virtual
-    /// concatenated/permuted matrices, which should be read via `read_matrix_row_f32`).
     pub fn direct_matrix_view(&self, name: &str) -> Result<TensorView<'_>, String> {
         let t = self
             .logical
@@ -4003,7 +3872,6 @@ impl HfSafetensorsSource {
         }
     }
 
-    /// Zero-copy 2D `[rows, cols]` slice of a 3D MoE expert tensor (`gate`, `up`, or `down`).
     pub fn expert_matrix(&self, name: &str, expert_idx: usize) -> Result<TensorView<'_>, String> {
         let t = self
             .logical
@@ -4037,7 +3905,6 @@ impl HfSafetensorsSource {
         })
     }
 
-    /// Advise the kernel to drop clean page-cache pages for rows `[row_start..row_end)` of `name`.
     pub fn release_matrix_rows(&self, name: &str, row_start: usize, row_end: usize) {
         if row_end <= row_start {
             return;
@@ -4081,7 +3948,6 @@ impl HfSafetensorsSource {
         }
     }
 
-    /// Advise the kernel to drop clean pages backing every safetensors slice used by `name`.
     pub fn release_tensor_pages(&self, name: &str) {
         let Some(t) = self.logical.get(name) else {
             return;
@@ -4108,7 +3974,6 @@ impl HfSafetensorsSource {
         }
     }
 
-    /// Drop clean pages backing layer `layer`'s MoE expert tensors (`gate_up_proj` + `down_proj`).
     pub fn release_layer_expert_pages(&self, layer: usize) {
         self.release_tensor_pages(&format!("blk.{layer}.ffn_gate_exps.weight"));
         self.release_tensor_pages(&format!("blk.{layer}.ffn_down_exps.weight"));
@@ -4151,7 +4016,6 @@ mod tests {
         assert!(!ws.is_q3_g32("l0.gate"));
         assert!(!ws.is_q3_g32("missing"));
 
-        // Direct AegonQ3Soa view & memcpy path
         assert!(matches!(
             ws.matrix("l1.gate").unwrap(),
             TensorView::AegonQ3Soa { rows: 16, cols: 512, .. }
@@ -4161,7 +4025,6 @@ mod tests {
         assert_eq!(ws.write_matrix_as_q3_soa("l1.gate", &mut copy_q3).unwrap(), (rows, cols));
         assert_eq!(copy_q3, q3_bytes);
 
-        // Fallback repack Q4_G32 -> Q3_G32
         let mut repacked_q3 = vec![0u8; ws.q3_soa_size_bytes("l0.gate").unwrap()];
         assert_eq!(
             ws.write_matrix_as_q3_soa("l0.gate", &mut repacked_q3).unwrap(),
@@ -4169,7 +4032,6 @@ mod tests {
         );
         assert_eq!(repacked_q3.len(), q3_g32_total_bytes(rows, cols));
 
-        // Graceful fallback Q3_G32 -> Q4_G32 & row lookup
         let mut repacked_q4 = vec![0u8; ws.q4_soa_size_bytes("l1.gate").unwrap()];
         assert_eq!(
             ws.write_matrix_as_q4_soa("l1.gate", &mut repacked_q4).unwrap(),
@@ -4254,7 +4116,6 @@ mod tests {
         let s_q4g32 = ExpertDType::Q4G32.record_bytes(hs, inter);
         assert!(s_q2g64 < s_q2g32 && s_q2g32 < s_q3g32 && s_q3g32 < s_q4g32);
 
-        // Distinct deterministic payloads per expert so we verify exact slicing and offsets.
         let make_rec = |len: usize, tag: u8| -> Vec<u8> {
             (0..len).map(|i| tag.wrapping_add((i % 251) as u8)).collect()
         };
@@ -4263,7 +4124,6 @@ mod tests {
             "aegon_mixed_experts_rt_{}.aegon",
             std::process::id()
         ));
-        // Layer 0: legacy-style homogeneous Q2_G32 (flags=0, no exps_map)
         let l0_e0 = make_rec(s_q2g32, 10);
         let l0_e1 = make_rec(s_q2g32, 11);
         let l0_e2 = make_rec(s_q2g32, 12);
@@ -4273,14 +4133,12 @@ mod tests {
             l0_blob.extend_from_slice(b);
         }
 
-        // Layer 1: homogeneous Q3_G32 (had_log2=6, no exps_map)
         let l1_recs: Vec<Vec<u8>> = (0..4).map(|e| make_rec(s_q3g32, 20 + e as u8)).collect();
         let mut l1_blob = Vec::new();
         for b in &l1_recs {
             l1_blob.extend_from_slice(b);
         }
 
-        // Layer 2: mixed Q2_G64 (eids 0, 2) + Q3_G32 (eids 1, 3) with blk.2.exps_map (had_log2=6)
         let l2_e0 = make_rec(s_q2g64, 30);
         let l2_e1 = make_rec(s_q3g32, 31);
         let l2_e2 = make_rec(s_q2g64, 32);
@@ -4323,7 +4181,6 @@ mod tests {
         assert!(ws.has_aegon_experts(2));
         assert!(!ws.has_aegon_experts(3));
 
-        // Layer 0 (legacy homogeneous Q2_G32)
         assert_eq!(ws.layer_expert_had_log2(0), 0);
         assert_eq!(ws.layer_expert_dtypes(0).unwrap(), vec![ExpertDType::Q2G32; 4]);
         assert_eq!(ws.expert_bytes(0, 0).unwrap(), l0_e0.as_slice());
@@ -4333,7 +4190,6 @@ mod tests {
         assert_eq!((dt, len, had), (ExpertDType::Q2G32, s_q2g32, 0));
         assert!(off > 0);
 
-        // Layer 1 (homogeneous Q3_G32)
         assert_eq!(ws.layer_expert_had_log2(1), 6);
         assert_eq!(ws.layer_expert_dtypes(1).unwrap(), vec![ExpertDType::Q3G32; 4]);
         for e in 0..4 {
@@ -4341,7 +4197,6 @@ mod tests {
             assert_eq!(ws.aegon_q3g32_expert(1, e).unwrap(), l1_recs[e].as_slice());
         }
 
-        // Layer 2 (mixed Q2_G64 + Q3_G32)
         assert_eq!(ws.layer_expert_had_log2(2), 6);
         assert_eq!(
             ws.layer_expert_dtypes(2).unwrap(),
@@ -4386,13 +4241,11 @@ mod tests {
             assert!(res.is_err(), "expected validation failure for case '{tag}'");
         };
 
-        // 1. Two expert tensors without blk.0.exps_map
         check_err("missing_map", &|wr| {
             wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
             wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
         });
 
-        // 2. Duplicate (fmt, local_idx) in map
         check_err("dup_entry", &|wr| {
             wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
             wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
@@ -4405,7 +4258,6 @@ mod tests {
             wr.add_tensor("blk.0.exps_map", DType::U16, &[4], &map).unwrap();
         });
 
-        // 3. local_idx out of range
         check_err("oob_local_idx", &|wr| {
             wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
             wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
@@ -4418,7 +4270,6 @@ mod tests {
             wr.add_tensor("blk.0.exps_map", DType::U16, &[4], &map).unwrap();
         });
 
-        // 4. Map references absent format tensor
         check_err("absent_fmt", &|wr| {
             wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
             let map = u16_bytes(&[
@@ -4428,7 +4279,6 @@ mod tests {
             wr.add_tensor("blk.0.exps_map", DType::U16, &[2], &map).unwrap();
         });
 
-        // 5. Map length != sum of tensor rows
         check_err("len_mismatch", &|wr| {
             wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
             wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
@@ -4439,7 +4289,6 @@ mod tests {
             wr.add_tensor("blk.0.exps_map", DType::U16, &[2], &map).unwrap();
         });
 
-        // 6. Mismatched had_log2 between expert tensors in same layer
         check_err("mismatched_had", &|wr| {
             wr.add_tensor_with_flags("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], 6, &p_q2)
                 .unwrap();
@@ -4454,7 +4303,6 @@ mod tests {
             wr.add_tensor("blk.0.exps_map", DType::U16, &[4], &map).unwrap();
         });
 
-        // 7. Map with wrong DType (F16 instead of U16)
         check_err("wrong_map_dtype", &|wr| {
             wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
             let map = u16_bytes(&[
@@ -4464,13 +4312,11 @@ mod tests {
             wr.add_tensor("blk.0.exps_map", DType::F16, &[2], &map).unwrap();
         });
 
-        // 8. Map present with 0 expert tensors
         check_err("map_only", &|wr| {
             let map = u16_bytes(&[0u16, 1u16]);
             wr.add_tensor("blk.0.exps_map", DType::U16, &[2], &map).unwrap();
         });
 
-        // 9. Wrong dtype on expert tensor (exps_q3g32 tagged as Q2G32)
         check_err("wrong_exp_dtype", &|wr| {
             wr.add_tensor("blk.0.exps_q3g32", DType::Q2G32, &[2, s_q3 as u64], &p_q3).unwrap();
         });
@@ -4589,7 +4435,6 @@ mod tests {
             v
         };
 
-        // Layer 1: mixed Q2_G64 (eids 0,1,3,4) + Q3_G32 (eids 2,5), 4K aligned, had_log2=6
         let mut l1_q2 = Vec::new();
         for tag in [10u8, 11, 13, 14] {
             l1_q2.extend_from_slice(&make_padded(p_q2, s_q2, tag));
@@ -4608,7 +4453,6 @@ mod tests {
         ];
         let l1_map_bytes: Vec<u8> = l1_map_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
 
-        // Layer 2: homogeneous Q4_G32, 4K aligned, had_log2=0
         let mut l2_q4 = Vec::new();
         for e in 0..num_experts {
             l2_q4.extend_from_slice(&make_padded(p_q4, s_q4, 40 + e as u8));
@@ -4681,7 +4525,6 @@ mod tests {
         assert_eq!(ws.expert_bytes(1, 5).unwrap(), &l1_q3[s_q3..s_q3 + p_q3]);
         assert_eq!(ws.expert_bytes(2, 3).unwrap(), &l2_q4[3 * s_q4..3 * s_q4 + p_q4]);
 
-        // Reject expert tensor placed in dense layer 0 (< first_moe_layer)
         let bad0 = std::env::temp_dir().join(format!(
             "aegon_gqa_dense_moe_bad0_{}.aegon",
             std::process::id()
@@ -4701,7 +4544,6 @@ mod tests {
         assert!(WeightSource::open(&bad0).is_err());
         let _ = std::fs::remove_file(&bad0);
 
-        // Reject expert tensor in a dense GqaDense archive without cfg.moe
         let mut dense_cfg = cfg.clone();
         dense_cfg.moe = None;
         let bad_dense = std::env::temp_dir().join(format!(

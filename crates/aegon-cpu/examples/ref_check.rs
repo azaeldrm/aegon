@@ -1,6 +1,3 @@
-//! Reference verification against official Transformers BF16 outputs.
-//! Usage: ref_check <model.aegon> <ref.json> [--threads N] [case_name ...]
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -157,7 +154,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut session = Qwen35CpuSession::new(Arc::clone(&model), max_ctx, num_threads);
 
         let t0 = Instant::now();
-        // 1. Teacher-forced pass
         session.prefill_tokens(&ids)?;
         let step0_logits = session.logits.clone();
         let mut cos_sum = 0.0f64;
@@ -200,8 +196,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let cos_mean = cos_sum / (n_gen.max(1) as f64);
 
-        // 2. Free-running greedy pass (exact skip when all teacher-forced argmax match and no extended free_limit;
-        // otherwise O(1) rollback_pos for stateless full-attention models to avoid re-prefilling).
         let free_gen: Vec<u32> = if argmax_ok == n_gen && free_limit == n_gen {
             greedy.clone()
         } else {

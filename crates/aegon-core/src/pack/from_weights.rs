@@ -1,5 +1,3 @@
-//! Packing from a GGUF or `.aegon` weight source.
-
 use super::*;
 
 pub(super) fn pack_from_gguf(
@@ -492,7 +490,6 @@ pub(super) fn pack_from_weight_source(
                     Ok(())
                 };
 
-            // Stage 3 Pass 1: per-expert sensitivity + SuMoE S_max + shrunk knapsack allocation.
             let calib_ctx_ref = calib_ctx.as_ref().map(|(d, m, s)| (*d, m, s));
             let mixed_plan: Option<MixedAllocPlan> = plan_moe_mixed_alloc(
                 0,
@@ -753,7 +750,6 @@ pub(super) fn pack_from_weight_source(
                     pack_gguf_f32(&w, &format!("{p}.ple_conv1d.weight"), &mut writer, &mut stats)?;
                 }
 
-                // Stream-pack all MoE experts contiguously (gate+up+down).
                 let g_name = format!("{p}.ffn_gate_exps.weight");
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");

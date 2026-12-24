@@ -1,8 +1,5 @@
-//! Temporary output file and progress tracking.
-
 use super::*;
 
-/// Constructs `<output>.tmp` in the same directory so the final rename is atomic.
 pub fn tmp_path_for(output: &Path) -> PathBuf {
     let mut os = output.as_os_str().to_os_string();
     os.push(".tmp");

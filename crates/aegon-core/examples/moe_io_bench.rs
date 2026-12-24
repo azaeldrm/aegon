@@ -1,9 +1,3 @@
-//! How fast can single MoE experts be read? Random experts of an `.aegon` file, by access method and
-//! thread count, plus plain RAM copies and the engine's actual single-thread big-core direct I/O path
-//! (`direct` vs `bounce` vs `buffered`).
-//!
-//! Usage:
-//!   `moe_io_bench <model.aegon> [reads per case] [--engine|--raw]`
 use aegon_core::format::align_up;
 use aegon_core::moe_prefetch::{DirectExpertFile, DirectIoMode, DirectReadReq, PrefetchPool};
 use aegon_core::weights::{AegonExpertLocation, WeightSource};
@@ -114,7 +108,6 @@ fn run_engine_bench(model_path: &Path, w: &WeightSource, buf_fd: i32, picks: &[(
             }
             lats.push(t0.elapsed().as_secs_f64() * 1e3);
             std::hint::black_box(&dst);
-            // Spot-verify byte identity against mmap payload on first 4 reads (without faulting every expert).
             if lats.len() <= 4 {
                 let expected = unsafe { std::slice::from_raw_parts(mmap_ptr as *const u8, loc.payload_len) };
                 if &dst.as_slice()[..loc.payload_len] != expected {

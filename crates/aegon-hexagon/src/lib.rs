@@ -1,6 +1,3 @@
-//! Zero-SDK Qualcomm Hexagon v75 CDSP backend (`dlopen("libcdsprpc.so")`).
-//! Full persistent 4-HVX + 8 MB VTCM Gemma 4, Qwen3.5, and Qwen4 MoE DSP kernels.
-
 pub mod dspark_dsp;
 pub mod fastrpc;
 pub mod gemma4_dsp;
@@ -34,26 +31,16 @@ use aegon_core::quant::{
 };
 use aegon_core::weights::WeightSource;
 
-/// DSP KV format discriminants shared with `dsp/aegon_dsp/`.
 pub const KV_FMT_F32: u32 = 0;
 pub const KV_FMT_F16: u32 = 1;
 pub const KV_FMT_Q8: u32 = 2;
 
-/// Hard maximum context length in legacy `fp` (`F16` / `F32`) mode: per-thread DSP score scratch
-/// holds 16,384 floats.
 pub const HEXAGON_MAX_CTX_FP: usize = 16_384;
-/// Hard maximum context length in `q8` (`Q8_G32`) mode.
 pub const HEXAGON_MAX_CTX_Q8: usize = 65_536;
-/// Context sizing granularity returned by `max_hexagon_ctx`.
 pub const HEXAGON_CTX_GRANULARITY: usize = 256;
 
-/// Minimum MoE expert cache VA reservation (256 MiB = one `EXPERT_CACHE_SLAB_BYTES` slab, floored
-/// at per-model `floor_slots * slot_stride` and capped at total model experts) so long contexts
-/// cannot starve the routed-expert cache into per-token flash thrashing.
 pub const MOE_MIN_EXPERT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Parse `AEGON_HEX_KV`: `"q8"` (default when unset/empty) or `"fp"` (legacy F16 / Qwen4 F32).
-/// Any other value is an error.
 pub fn parse_hex_kv_format_str(val: Option<&str>) -> Result<KvFormat, String> {
     match val.map(str::trim) {
         None | Some("") => Ok(KvFormat::Q8G32),
@@ -65,7 +52,6 @@ pub fn parse_hex_kv_format_str(val: Option<&str>) -> Result<KvFormat, String> {
     }
 }
 
-/// Read `AEGON_HEX_KV` once per model load.
 pub fn hex_kv_format_from_env() -> Result<KvFormat, String> {
     match std::env::var("AEGON_HEX_KV") {
         Ok(v) => parse_hex_kv_format_str(Some(&v)),
@@ -76,7 +62,6 @@ pub fn hex_kv_format_from_env() -> Result<KvFormat, String> {
     }
 }
 
-/// Map [`KvFormat`] to the DSP descriptor integer (`KV_FMT_F32` / `KV_FMT_F16` / `KV_FMT_Q8`).
 #[inline]
 pub const fn hex_kv_format_to_dsp_u32(fmt: KvFormat, legacy_f32: bool) -> u32 {
     match fmt {
@@ -86,7 +71,6 @@ pub const fn hex_kv_format_to_dsp_u32(fmt: KvFormat, legacy_f32: bool) -> u32 {
     }
 }
 
-/// Hard maximum context allowed by DSP kernels for `fmt`.
 #[inline]
 pub const fn hex_kv_max_ctx_cap(fmt: KvFormat) -> usize {
     match fmt {
@@ -95,10 +79,6 @@ pub const fn hex_kv_max_ctx_cap(fmt: KvFormat) -> usize {
     }
 }
 
-/// Byte size of one K or V tensor in Hexagon `rpcmem` for `(fmt, legacy_f32, n_kv, cap, head_dim)`.
-///
-/// Single source of truth for state layouts, `planned_*_hexagon_bytes`, snapshot sizes, and
-/// import/export buffer bounds.
 #[inline]
 pub fn hex_kv_tensor_bytes(
     fmt: KvFormat,
@@ -114,10 +94,6 @@ pub fn hex_kv_tensor_bytes(
     }
 }
 
-/// Byte size of one K or V sliding-window verify snapshot entry (single token across `n_kv` heads).
-///
-/// For `Q8G32`: `i8 [n_kv][head_dim]` at offset 0, followed at `align128(n_kv * head_dim)` by
-/// `u16 [n_kv][head_dim / 32]`. For `F16`: `n_kv * head_dim * 2` bytes (`Vhf`).
 #[inline]
 pub fn hex_kv_snapshot_slot_bytes(fmt: KvFormat, n_kv: usize, head_dim: usize) -> usize {
     match fmt {
@@ -126,8 +102,6 @@ pub fn hex_kv_snapshot_slot_bytes(fmt: KvFormat, n_kv: usize, head_dim: usize) -
     }
 }
 
-/// Quantize one linear FP16 row (`src.len() == head_dim`, multiple of 32) into `Q8_G32`
-/// (`dst_q`: `head_dim` `i8` bytes, `dst_sc_le`: `(head_dim / 32) * 2` little-endian FP16 `amax`).
 #[inline]
 pub fn quantize_f16_row_to_q8g32(src: &[u16], dst_q: &mut [u8], dst_sc_le: &mut [u8]) {
     let hd = src.len();
@@ -153,8 +127,6 @@ pub fn quantize_f16_row_to_q8g32(src: &[u16], dst_q: &mut [u8], dst_sc_le: &mut 
     }
 }
 
-/// Dequantize one `Q8_G32` row (`src_q`: `head_dim` bytes, `src_sc_le`: `(head_dim / 32) * 2`
-/// LE FP16 bytes) into linear `f32` (`dst.len() == head_dim`).
 #[inline]
 pub fn dequantize_q8g32_row_to_f32(src_q: &[u8], src_sc_le: &[u8], dst: &mut [f32]) {
     let hd = dst.len();
@@ -174,7 +146,6 @@ pub fn dequantize_q8g32_row_to_f32(src_q: &[u8], src_sc_le: &[u8], dst: &mut [f3
     }
 }
 
-/// Dequantize one `Q8_G32` row into linear FP16 `u16` (`dst.len() == head_dim`).
 #[inline]
 pub fn dequantize_q8g32_row_to_f16(src_q: &[u8], src_sc_le: &[u8], dst: &mut [u16]) {
     let hd = dst.len();
@@ -194,7 +165,6 @@ pub fn dequantize_q8g32_row_to_f16(src_q: &[u8], src_sc_le: &[u8], dst: &mut [u1
     }
 }
 
-/// Copy `u16` scale slice into little-endian bytes (`dst.len() == src.len() * 2`).
 #[cfg(not(target_endian = "little"))]
 #[inline]
 pub(crate) fn copy_u16_to_le_bytes(src: &[u16], dst: &mut [u8]) {
@@ -204,7 +174,6 @@ pub(crate) fn copy_u16_to_le_bytes(src: &[u16], dst: &mut [u8]) {
     }
 }
 
-/// Copy little-endian bytes into `u16` scale slice (`src.len() == dst.len() * 2`).
 #[inline]
 pub(crate) fn copy_le_bytes_to_u16(src: &[u8], dst: &mut [u16]) {
     debug_assert_eq!(src.len(), dst.len() * 2);
@@ -222,11 +191,6 @@ pub(crate) fn copy_le_bytes_to_u16(src: &[u8], dst: &mut [u16]) {
     }
 }
 
-/// Copy one head-major `Q8_G32` K or V tensor (both `q` and little-endian `sc` planes) into a
-/// contiguous Hexagon `rpcmem` tensor region (`q` at offset 0, `sc` at [`kv_q8_scale_offset`]).
-///
-/// Uses one `copy_from_slice` per head per contiguous slot run (or one per tensor when contiguous),
-/// remapping ring/capacity differences cleanly without any dequant/re-quant conversion.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_q8g32_planes_to_hex_buf(
     src_q: &[u8],
@@ -299,7 +263,6 @@ pub(crate) fn copy_q8g32_planes_to_hex_buf(
     }
 }
 
-/// Same as [`copy_q8g32_planes_to_hex_buf`] when `src_sc` is a `&[u16]` slice (e.g. `KvLayerQ8`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_q8g32_u16sc_to_hex_buf(
     src_q: &[u8],
@@ -355,8 +318,6 @@ pub(crate) fn copy_q8g32_u16sc_to_hex_buf(
     }
 }
 
-/// Quantize a canonical head-major FP16 K or V tensor into a Hexagon `Q8_G32` `rpcmem` tensor
-/// region (`q` at offset 0, `sc` at [`kv_q8_scale_offset`]), remapping cap/ring when needed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_f16_to_hex_q8_buf(
     src_f16: &[u16],
@@ -417,8 +378,6 @@ pub(crate) fn quantize_f16_to_hex_q8_buf(
     }
 }
 
-/// Dequantize a Hexagon `Q8_G32` `rpcmem` tensor region into canonical head-major FP16 `dst_f16`
-/// (same `cap` and `sliding` as the Hexagon tensor).
 pub(crate) fn dequantize_hex_q8_buf_to_f16(
     src_tensor: &[u8],
     n_kv: usize,
@@ -449,8 +408,6 @@ pub(crate) fn dequantize_hex_q8_buf_to_f16(
     }
 }
 
-/// Copy live slots from a Hexagon `Q8_G32` `rpcmem` tensor region into `dst_q` / `dst_sc`
-/// (`KvLayerQ8` with matching `cap` and `sliding`).
 pub(crate) fn export_hex_q8_buf_to_planes(
     src_tensor: &[u8],
     n_kv: usize,
@@ -488,7 +445,6 @@ pub(crate) fn export_hex_q8_buf_to_planes(
     }
 }
 
-/// Whether speculative decoding VA headroom should be reserved (`AEGON_SPECULATIVE != "0"`).
 #[inline]
 pub(crate) fn hex_speculative_enabled() -> bool {
     std::env::var("AEGON_SPECULATIVE")
@@ -497,9 +453,6 @@ pub(crate) fn hex_speculative_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// Dynamic 32-bit CDSP VA headroom (commit `737e722` formula) to keep free for FastRPC
-/// `RemoteArg` mappings (single-token logits, batched prefill buffers, and speculative verify
-/// logits/hidden buffers).
 pub(crate) fn compute_dsp_dynamic_va_reserve_generic(
     vocab_size: usize,
     hidden_size: usize,
@@ -554,7 +507,6 @@ pub(crate) fn dsp_va_reserve_env_override_mb() -> Option<usize> {
         .and_then(|v| v.trim().parse::<usize>().ok())
 }
 
-/// Best-effort metadata-only lookup of a model's declared maximum position / context length.
 pub(crate) fn model_max_position(weights: &WeightSource) -> Option<usize> {
     match weights {
         WeightSource::Aegon(f) => {
@@ -585,19 +537,8 @@ pub(crate) fn model_max_position(weights: &WeightSource) -> Option<usize> {
     }
 }
 
-/// Legacy default context length used as the proven-working footprint baseline for optional
-/// DSP `lm_head` mapping on dense models (e.g. Gemma 4 E4B and Qwen3.5-4B already ran DSP
-/// `lm_head` at 2048 tokens in legacy FP mode even though their total VA exceeded the
-/// conservative [`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`] cap).
 pub const HEXAGON_LEGACY_DEFAULT_CTX: usize = 2048;
 
-/// Decides whether a dense Hexagon backend should attempt to map the optional DSP `lm_head`
-/// slab (falling back to CPU `lm_head` if FastRPC mapping fails).
-///
-/// Returns `true` when `lm_head_bytes > 0` and EITHER:
-/// 1. `mandatory_bytes + lm_head_bytes + va_reserve_bytes <= HEXAGON_DENSE_MAPPED_RPCMEM_BYTES`, OR
-/// 2. `state_kv_bytes <= legacy_2k_fp_state_kv_bytes` (state/KV footprint is no larger than the
-///    old 2K legacy-FP default that already ran DSP `lm_head` on device).
 #[inline]
 pub fn should_try_dsp_lm_head(
     mandatory_bytes: u64,
@@ -616,8 +557,6 @@ pub fn should_try_dsp_lm_head(
     fits_budget || state_kv_bytes <= legacy_2k_fp_state_kv_bytes
 }
 
-/// Upper bound on `max_hexagon_ctx` (multiple of 256):
-/// `min(model_max_position if known, 65536)` and `<= 16384` in `fp` mode.
 #[inline]
 pub(crate) fn max_ctx_ceiling(weights: &WeightSource, fmt: KvFormat) -> usize {
     let fmt_cap = hex_kv_max_ctx_cap(fmt);
@@ -625,7 +564,6 @@ pub(crate) fn max_ctx_ceiling(weights: &WeightSource, fmt: KvFormat) -> usize {
     fmt_cap.min(model_cap) & !(HEXAGON_CTX_GRANULARITY - 1)
 }
 
-/// Largest multiple of `256` in `0..=ceiling` for which `fits(ctx)` is true (0 if even 256 does not fit).
 pub(crate) fn binary_search_max_ctx(ceiling: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
     let hi_units = ceiling / HEXAGON_CTX_GRANULARITY;
     if hi_units == 0 || !fits(HEXAGON_CTX_GRANULARITY) {
@@ -736,8 +674,6 @@ pub(crate) fn hvx_stripe_enabled(vtcm_bytes: u64) -> bool {
         .unwrap_or(true)
 }
 
-/// Returns whether a weight matrix of `(dtype, rows, cols)` should be rearranged into the
-/// word-striped HVX layout in its rpcmem copy.
 #[inline]
 pub(crate) fn should_stripe_mat(dtype: u32, rows: usize, cols: usize) -> bool {
     if rows < 1536 || cols % 512 != 0 {
@@ -752,10 +688,6 @@ pub(crate) fn should_stripe_mat(dtype: u32, rows: usize, cols: usize) -> bool {
     }
 }
 
-/// Sequential IEEE-754 `f32` RMSNorm (`1.0 / sqrt(ss / n + eps)`) matching the DSP skeleton's
-/// `dsp_rmsnorm_exact` bit-for-bit across ARM64 and Hexagon v75.
-/// `aegon_cpu::kernels::rmsnorm` uses `powf(-0.5)`, which the DSP cannot reproduce: the two differ in the
-/// last bit for about a quarter of inputs, enough to flip a near-tied token now and then.
 #[inline]
 pub(crate) fn rmsnorm_exact(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();
@@ -777,8 +709,6 @@ pub(crate) fn ple_random_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// Process minor and major page fault counts from `getrusage(RUSAGE_SELF)`.
-/// Only invoked when `AEGON_PROFILE=1`.
 #[cfg(all(unix, target_pointer_width = "64"))]
 #[inline]
 pub(crate) fn process_page_faults() -> (u64, u64) {
@@ -799,10 +729,6 @@ pub(crate) fn process_page_faults() -> (u64, u64) {
     (0, 0)
 }
 
-/// Certify a DSP top-2 summary under Gemma 4's exact Padé [7/6] logit softcapping.
-/// Returns `Some(best_id)` when provably identical to `argmax_softcap_exact` on the full scores,
-/// or `None` when the caller must fall back to scanning full scores (non-finite values, saturation
-/// tie, or near-tie inside the Padé rounding envelope).
 #[inline]
 pub fn resolve_top2_softcap(top2: DspTop2, cap: f32) -> Option<u32> {
     if cap <= 0.0 {
@@ -857,7 +783,6 @@ pub(crate) fn hash_top2_entry(mut h: u64, argmax_id: u32, top2: DspTop2) -> u64 
     h
 }
 
-/// Grow `v` to at least `len` zero-filled entries; never shrinks.
 #[inline]
 pub(crate) fn grow_zeroed(v: &mut Vec<f32>, len: usize) {
     if v.len() < len {
@@ -913,8 +838,6 @@ pub(crate) fn validate_had_log2(name: &str, had_log2: u32, cols: usize) -> Resul
     match had_log2 {
         0 => Ok(0),
         6 | 7 => {
-            // Fused DSP FWHT/multi-format norm-quant kernels operate in 16-group (512-element)
-            // blocks without an 8-group tail, so cols must be a non-zero multiple of 512.
             if cols < 512 || cols % 512 != 0 {
                 return Err(format!(
                     "Hexagon FWHT requires cols >= 512 and cols % 512 == 0 for tensor '{name}' (got cols={cols}, hadamard_log2={had_log2})"
@@ -960,8 +883,6 @@ pub(crate) fn select_dsp_mat_dtype(weights: &WeightSource, name: &str, cols: usi
     MAT_DTYPE_Q4_G32
 }
 
-/// Measure & reserve a quantized weight matrix inside a contiguous rpcmem slab.
-/// Returns `(qs_off, hi_off, sc_off, dtype, had_log2)`.
 pub(crate) fn alloc_dsp_mat(
     weights: &WeightSource,
     cursor: &mut u64,
@@ -992,8 +913,6 @@ pub(crate) fn alloc_dsp_mat(
     Ok((off, hi, sc, dtype, had_log2))
 }
 
-/// Rearrange a Q4_G32 SoA weight matrix in-place inside its rpcmem copy into the 4-way
-/// word-striped layout expected by the striped HVX Q4 kernels (scales remain untouched).
 pub fn q4_stripe_rearrange_in_place(mat: &mut [u8], rows: usize, cols: usize) {
     debug_assert!(cols >= 256 && cols % 256 == 0);
     let q_stride = cols / 2;
@@ -1034,8 +953,6 @@ pub fn q4_stripe_rearrange_in_place(mat: &mut [u8], rows: usize, cols: usize) {
     }
 }
 
-/// Rearrange a Q3_G32 SoA weight matrix (`lo2` and `hi1` planes) in-place inside its rpcmem copy
-/// into the 2-way word-striped layout expected by the striped HVX Q3 kernels (scales unchanged).
 pub fn q3_stripe_rearrange_in_place(mat: &mut [u8], rows: usize, cols: usize) {
     debug_assert!(cols >= 512 && cols % 512 == 0);
     let lo_stride = cols / 4;
@@ -1098,7 +1015,6 @@ pub fn q3_stripe_rearrange_in_place(mat: &mut [u8], rows: usize, cols: usize) {
     }
 }
 
-/// Copy / repack a quantized weight matrix into its reserved rpcmem slab slot.
 pub(crate) fn copy_dsp_mat(
     weights: &WeightSource,
     buf: &mut [u8],
@@ -1127,8 +1043,6 @@ pub(crate) fn copy_dsp_mat(
     Ok(())
 }
 
-/// Copy a quantized weight matrix into its rpcmem slot and optionally rearrange it in-place
-/// (never mutating the underlying model file mmap). Returns the elapsed rearrangement time.
 pub(crate) fn copy_dsp_mat_striped(
     weights: &WeightSource,
     buf: &mut [u8],
@@ -1216,8 +1130,6 @@ mod tests {
         })
     }
 
-    /// Runs the real Q3_G32 kernels (GEMV and B=1..32 GEMM) against the previous kernels and the
-    /// scalar reference, with output canaries and strict 0-bit batched vs single-row checks.
     #[test]
     fn hvx_host_q3_g32_kernels_match_reference() {
         let out = Command::new(build_hvx_host_verify())
@@ -1233,9 +1145,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("Q3_SELF_TEST PASS"));
     }
 
-    /// Runs the real Q4_G32 kernels (single-row GEMV and batched B=1..8 GEMM across all dense
-    /// model shapes, odd row tails, rem_hvx=0..7, DDR + poisoned-tail VTCM, and fused batched
-    /// GLU packing) verifying strict 0-bit identity against the single-row kernel.
     #[test]
     fn hvx_host_q4_g32_kernels_match_single_row_bit_exact() {
         let out = Command::new(build_hvx_host_verify())
@@ -1251,10 +1160,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("Q4_SELF_TEST PASS"));
     }
 
-    /// Runs the fast Q2_G32 & Q2_G64 MoE expert kernels (`q2_experts_hvx.inc`) against the legacy
-    /// reference kernels across random and extreme inputs, all specialized shapes + odd row tails,
-    /// Hadamard modes 0/6/7, PROT_NONE end-of-mapping blob guards, output/scratch canaries, and
-    /// independent scalar CPU reference (<= 0.0006), verifying strict 0-bit identity.
     #[test]
     fn hvx_host_q2_experts_fast_match_legacy_bit_exact() {
         let out = Command::new(build_hvx_host_verify())
@@ -1270,9 +1175,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("Q2_EXPERTS_SELF_TEST PASS"));
     }
 
-    /// Runs the Q3_G32 routed-expert HVX leaves & mixed Q2_G64+Q2_G32+Q3_G32 layer dispatch
-    /// (`q3_experts_hvx.inc`) verifying strict 0-bit parity across M9 == M14+15 == M16,
-    /// scalar CPU reference, PROT_NONE blob-end guards, and output/scratch canaries.
     #[test]
     fn hvx_host_q3_experts_and_mixed_dispatch_match_reference() {
         let out = Command::new(build_hvx_host_verify())
@@ -1288,11 +1190,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("Q3_EXPERTS_SELF_TEST PASS"));
     }
 
-    /// Runs the fast Q4_G32 short-row kernels (`q4_short_hvx.inc`) against the legacy kernels
-    /// across cols={256, 512, 1024, 2048} (+ non-target 1536, 2560), odd/boundary row counts and
-    /// row sub-ranges [r0..r1), l2fetch + poisoned-tail VTCM paths, PROT_NONE blob-end guards,
-    /// output canaries, random & extreme inputs, and CPU reference (<= 0.0006), verifying strict
-    /// 0-bit identity.
     #[test]
     fn hvx_host_q4_short_fast_match_legacy_bit_exact() {
         let out = Command::new(build_hvx_host_verify())
@@ -1308,9 +1205,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("Q4_SHORT_SELF_TEST PASS"));
     }
 
-    /// Runs the Q8_G32 HVX kernels (`q8_g32_hvx.inc`) across all 8 column widths (256..=6144),
-    /// odd/even row counts and sub-ranges, extreme -128/127 int8 values, PROT_NONE guard pages,
-    /// output canaries, and all 14 drafter shapes with 4-thread slicing, verifying 0-bit identity.
     #[test]
     fn hvx_host_q8_g32_kernels_match_reference() {
         let out = Command::new(build_hvx_host_verify())
@@ -1450,7 +1344,6 @@ mod tests {
                 "HVX FWHT mismatch for cols={cols} had_log2={had_log2}: max_diff={max_diff:.2e}"
             );
 
-            // Involution property: H(H(x)) == x
             let y_inv = run_hvx_fwht(&y_hvx, had_log2);
             let inv_diff = y_inv
                 .iter()
@@ -1471,10 +1364,10 @@ mod tests {
             (7, 512, 6),
             (17, 1024, 7),
             (13, 1536, 6),
-            (9, 2048, 7),   // aligned cols % 2048 == 0 fast path
-            (15, 2560, 6),  // rem == 1 mod32 + safe tail
-            (11, 4096, 7),  // aligned
-            (5, 9216, 6),   // rem == 2 mod32 + safe tail
+            (9, 2048, 7),
+            (15, 2560, 6),
+            (11, 4096, 7),
+            (5, 9216, 6),
         ] {
             let w = synth_mat(rows, cols, rows * 31 + cols);
             let mat = quantize_matrix_q2_g32(&w, rows, cols);
@@ -1531,16 +1424,16 @@ mod tests {
     fn test_hvx_q2_g64_matches_aegon_cpu_all_alignments() {
         for &(rows, cols, had_log2) in &[
             (1usize, 512usize, 0u32),
-            (19, 512, 6),    // rem == 1, small sc_row_bytes (tests safe_raw + mod16!)
-            (17, 1024, 7),   // rem == 2
-            (17, 1536, 6),   // rem == 3
-            (13, 2048, 7),   // n_sb == 1 (odd n_sb branch), rem == 0
-            (15, 2560, 6),   // n_sb == 1, rem == 1 (Gemma4 E4B / Qwen3.5-4B)
-            (9, 4096, 7),    // cols % 4096 == 0 aligned fast path!
-            (11, 6144, 6),   // n_sb == 3 (paired + odd), rem == 0
-            (5, 8192, 7),    // cols % 4096 == 0 aligned fast path!
-            (7, 9216, 6),    // n_sb == 4, rem == 2 (Qwen3.5-4B down)
-            (7, 10240, 7),   // n_sb == 5, rem == 0 (Gemma4 E4B down)
+            (19, 512, 6),
+            (17, 1024, 7),
+            (17, 1536, 6),
+            (13, 2048, 7),
+            (15, 2560, 6),
+            (9, 4096, 7),
+            (11, 6144, 6),
+            (5, 8192, 7),
+            (7, 9216, 6),
+            (7, 10240, 7),
         ] {
             let w = synth_mat(rows, cols, rows * 17 + cols);
             let mat = quantize_matrix_q2_g64(&w, rows, cols);
@@ -1599,7 +1492,6 @@ mod tests {
         let cols = 1024usize;
         let had_log2 = 7u32;
         let mut w = synth_mat(rows, cols, 777);
-        // Inject heavy channel outliers across blocks typical of LLM MLP/attention layers
         for r in 0..rows {
             for blk in (0..cols).step_by(128) {
                 w[r * cols + blk + 13] *= 20.0;
@@ -1617,7 +1509,6 @@ mod tests {
             })
             .collect();
 
-        // Unrotated Q2_G64
         let mat_raw = quantize_matrix_q2_g64(&w, rows, cols);
         let y_raw = run_hvx_q2_gemv(
             3,
@@ -1635,7 +1526,6 @@ mod tests {
             .sum::<f32>()
             / rows as f32;
 
-        // Hadamard-rotated Q2_G64 (weights rotated at pack time, activations rotated by HVX FWHT!)
         let mut w_rot = w.clone();
         hadamard_rotate_rows(&mut w_rot, rows, cols, had_log2);
         let mat_rot = quantize_matrix_q2_g64(&w_rot, rows, cols);
@@ -1797,7 +1687,6 @@ mod tests {
             };
             let x_in: Vec<f32> = (0..hs).map(|i| ((i as f32 * 0.13).sin()) * 0.7).collect();
 
-            // Run actual HVX emulator (op == 5)
             let mut child = Command::new(bin)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1838,7 +1727,6 @@ mod tests {
                 .collect();
 
             let dsp_gelu_approx = |x: f32| -> f32 {
-                // Exact scalar mirror of skel_math.inc hvx_gelu_tanh -> hvx_sigmoid_fast -> hvx_expf_fast + hvx_rcpf_fast
                 let rcpf = |d: f32| -> f32 {
                     let mut y = f32::from_bits(0x7EF311C3u32.wrapping_sub(d.to_bits()));
                     for _ in 0..3 {
@@ -1979,13 +1867,10 @@ mod tests {
                 .zip(&y_ref_f16_dsp)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            // Tight check against matched f16 x_sc + DSP hvx_gelu_tanh/hvx_silu_fast oracle
-            // (at most a single +/-1 int8 rounding-boundary flip from HVX vs scalar f32 order):
             assert!(
                 d_f16_dsp < 2e-3,
                 "HVX 2-stage Q2 GLU kernel mismatch vs matched f16+dsp-act oracle on {label}: {d_f16_dsp:.6}"
             );
-            // Matches hvx_gemv_bench Method 24 tolerance vs f32-xsc + exact tanh/exp CPU oracle:
             assert!(
                 d_f32_exact < 1.5e-2,
                 "HVX 2-stage Q2 GLU mismatch vs f32+exact CPU oracle on {label}: {d_f32_exact:.6}"
@@ -2017,7 +1902,6 @@ mod tests {
         pack_mat_striped(&mut md, 4, false);
         assert!(!mat_is_striped(md, 4));
 
-        // Striping eligibility matrix
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2048, 1536));
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 6144, 2048));
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 10240, 2560));
@@ -2025,18 +1909,17 @@ mod tests {
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2048, 4096));
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2560, 9216));
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2560, 10240));
-        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 1024, 2048)); // rows < 1536
-        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 256, 2560));  // PLE gate
-        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 2560, 256));  // PLE proj
+        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 1024, 2048));
+        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 256, 2560));
+        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 2560, 256));
         assert!(should_stripe_mat(MAT_DTYPE_Q3_G32, 2048, 1536));
         assert!(should_stripe_mat(MAT_DTYPE_Q3_G32, 6144, 2048));
         assert!(should_stripe_mat(MAT_DTYPE_Q3_G32, 10240, 2560));
-        assert!(!should_stripe_mat(MAT_DTYPE_Q3_G32, 2560, 4096)); // Q3 cols >= 4096 stays plain
+        assert!(!should_stripe_mat(MAT_DTYPE_Q3_G32, 2560, 4096));
         assert!(!should_stripe_mat(MAT_DTYPE_Q3_G32, 2560, 10240));
         assert!(!should_stripe_mat(MAT_DTYPE_Q2_G32, 6144, 2048));
         assert!(!should_stripe_mat(MAT_DTYPE_Q2_G64, 6144, 2048));
 
-        // VTCM guard below VTCM_STRIPE_END_BYTES disables striping regardless of env
         assert!(!hvx_stripe_enabled(VTCM_STRIPE_END_BYTES - 1));
         assert!(!hvx_stripe_enabled(4 * 1024 * 1024));
 
@@ -2051,7 +1934,6 @@ mod tests {
         assert_eq!(validate_had_log2("ok7", 7, 2560).unwrap(), 7);
         assert!(validate_had_log2("bad_val", 5, 2560).is_err());
         assert!(validate_had_log2("bad_cols", 7, 64).is_err());
-        // cols % 512 == 256 would truncate the final 256 elements in DSP 16-group FWHT loops
         assert!(validate_had_log2("bad_cols_256", 6, 256).is_err());
         assert!(validate_had_log2("bad_cols_768", 7, 768).is_err());
         assert!(validate_had_log2("bad_cols_1792", 6, 1792).is_err());
@@ -2210,7 +2092,6 @@ mod tests {
                 }
             }
         }
-        // Scales untouched
         debug_assert_eq!(&src[sc_off..], &dst[sc_off..]);
         dst
     }
@@ -2264,7 +2145,7 @@ mod tests {
         let per_c = vocab / num_centroids;
         let top_k = 4usize;
         let sliding_window = 16usize;
-        let sw_cap = 20usize; // sliding_window + 4 => room for rollback + wrap!
+        let sw_cap = 20usize;
         let fl_cap = 96usize;
 
         let cfg = Gemma4MtpConfig {
@@ -2309,7 +2190,6 @@ mod tests {
             out
         };
 
-        // Synthetic Gemma 4 safetensors with non-trivial token_ordering permutation
         let mut owned_tensors: Vec<(String, SafetensorDtype, Vec<usize>, Vec<u8>)> = Vec::new();
         owned_tensors.push(("pre_projection.weight".into(), SafetensorDtype::F32, vec![h, 2 * bh], gen_f32_bytes(h * 2 * bh, 0.08, 0.0)));
         owned_tensors.push(("post_projection.weight".into(), SafetensorDtype::F32, vec![bh, h], gen_f32_bytes(bh * h, 0.08, 0.0)));
@@ -2344,7 +2224,6 @@ mod tests {
             .collect();
         let st = Arc::new(SafetensorsFile::from_bytes(encode_safetensors(&refs)).unwrap());
 
-        // Target Q4_G32 lm_head (both legacy and striped layouts!)
         let mut lm_f32 = vec![0.0f32; vocab * bh];
         for v in &mut lm_f32 {
             *v = next_f(0.12);
@@ -2354,13 +2233,11 @@ mod tests {
         let lm_striped = stripe_q4_matrix_rows(&lm_legacy, lm_sc_off, vocab, bh);
         let embed_scale = (bh as f32).sqrt();
 
-        // CPU embed table matches exact Q4-dequantized target rows * sqrt(bh)
         let mut embed_map = HashMap::with_capacity(vocab);
         for tok in 0..vocab {
             embed_map.insert(tok as u32, dequant_q4_row_cpu(&lm_legacy, lm_sc_off, tok, bh, embed_scale));
         }
 
-        // Pack NPU trunk slab + cluster-ordered Q8 head once (shared across 2 independent sessions!)
         let layout = Gemma4MtpSlabLayout::compute(&cfg).unwrap();
         let mut slab = vec![0u8; layout.total_bytes];
         let (layer_scalars, token_ordering) =
@@ -2370,7 +2247,6 @@ mod tests {
             pack_gemma4_mtp_head_q8_into(&st, vocab, h, &token_ordering, 2, &mut head).unwrap();
         let (inv_s, inv_f) = compute_gemma4_mtp_inv_freq(&cfg);
 
-        // Build 2 independent CPU drafters + 2 independent Vhf target KV caches (Session A & Session B)
         let mk_cpu = || {
             FastGemma4MtpDrafter::from_parts(
                 cfg.clone(),
@@ -2446,7 +2322,6 @@ mod tests {
             cpu.push_kv_range(pos0, pos0 + n, &sk, &sv, &fk, &fv).unwrap();
         };
 
-        // Poison rolled-back slots [kv_len .. kv_len + 3) with f16 NaN (0x7E00) so reading them explodes!
         let poison_rollback = |kv_buf: &mut [u8], kv_len: usize| {
             let nan_s = vec![0x7E00u16; hd_s];
             let nan_f = vec![0x7E00u16; hd_f];
@@ -2585,8 +2460,6 @@ mod tests {
             (toks, probs)
         };
 
-        // Drive 75 rounds x K=3 = 225 drafted tokens across:
-        // short ctx, window wrap (pos up to 52 > sw_cap=20), poisoned rollback, reset, 2 sessions, legacy & striped!
         let mut total_toks = 0usize;
         let mut matched_toks = 0usize;
         let mut step0_matched = 0usize;
@@ -2595,13 +2468,11 @@ mod tests {
         let mut pos_b = 0usize;
 
         for round in 0..75usize {
-            // Reset Session A at round 45 and re-grow from 0
             if round == 45 {
                 cpu_a.reset();
                 kv_a.fill(0);
                 pos_a = 0;
             }
-            // Interleave Session A (grows through short -> window wrap -> rollback) and Session B (separate context)
             let use_b = (round % 3) == 2;
             let (cpu, kv_buf, pos, salt) = if use_b {
                 if pos_b < 24 {
@@ -2619,7 +2490,6 @@ mod tests {
                 }
                 (&mut cpu_a, &mut kv_a, pos_a, 101u64)
             };
-            // Always poison rolled-back slots [pos .. pos+3) to prove zero OOB / rollback reads!
             poison_rollback(kv_buf, pos);
 
             let hidden: Vec<f32> = (0..bh)
@@ -2631,7 +2501,6 @@ mod tests {
             cpu.draft(last_tok, &hidden, 3, &mut cpu_toks, &mut cpu_probs).unwrap();
             let (npu_toks, npu_probs) = run_npu_emu(kv_buf, pos, last_tok, &hidden, 3, 0);
 
-            // Verify legacy == striped bit-for-bit on every 5th round!
             if round % 5 == 0 {
                 let (str_toks, str_probs) = run_npu_emu(kv_buf, pos, last_tok, &hidden, 3, 1);
                 assert_eq!(npu_toks, str_toks, "Gemma4 striped vs legacy token mismatch at round {round}");
@@ -2685,8 +2554,6 @@ mod tests {
         let q_dim = nh * hd;
         let kv_dim = n_kv * hd;
         let vocab = 512usize;
-        // FastQwen35MtpDrafter::Standalone evaluates full head_mat.rows; match shortlist_n = vocab here,
-        // and separately verify shortlist_n < vocab + extra_ids legacy==striped equivalence below.
         let shortlist_n = vocab;
         let kv_cap = 96usize;
         let extra_ids: Vec<u32> = Vec::new();
@@ -2742,7 +2609,6 @@ mod tests {
             .collect();
         let st = SafetensorsFile::from_bytes(encode_safetensors(&refs)).unwrap();
 
-        // Target Q4_G32 lm_head (legacy + striped)
         let mut lm_f32 = vec![0.0f32; vocab * hs];
         for v in &mut lm_f32 {
             *v = next_f(0.18);
@@ -2798,7 +2664,6 @@ mod tests {
         let mut cpu_a = mk_cpu();
         let mut cpu_b = mk_cpu();
 
-        // Pack REAL NPU Q8_G32 weight slab
         let layout = MtpSlabLayout::compute(&cfg, MtpQuantFormat::Q8G32).unwrap();
         let mut slab = vec![0u8; layout.total_bytes];
         pack_mtp_weight_slab_into(&st, &cfg, MtpQuantFormat::Q8G32, &layout, 2, &mut slab).unwrap();
@@ -2936,7 +2801,6 @@ mod tests {
         let mut kv_len_a = 0usize;
         let mut kv_len_b = 0usize;
 
-        // 70 rounds x K=3 = 210 drafted tokens across commits, rollback, reset, 2 sessions, legacy & striped
         for round in 0..70usize {
             if round == 40 {
                 cpu_a.reset();
@@ -2974,7 +2838,6 @@ mod tests {
             let (mut cpu_toks, mut cpu_probs) = (Vec::new(), Vec::new());
             cpu.draft(last_tok, &last_h, 3, &mut cpu_toks, &mut cpu_probs).unwrap();
             let cur_extra = cpu.extra_ids().to_vec();
-            // Rollback both CPU and NPU KV back to committed slot (ignoring speculative draft slots 1..2!)
             let kv_before = *kv_len;
             let mut kv_snap_for_stripe = kv_buf.clone();
             let (npu_toks, npu_probs, committed_kv) =
@@ -3000,7 +2863,6 @@ mod tests {
                 }
             }
 
-            // Simulate verify rollback: keep only `committed_kv - 1` (discard draft slots & poison them with NaN!)
             let keep = kv_before + ctoks.len();
             cpu.rollback(keep);
             *kv_len = keep;

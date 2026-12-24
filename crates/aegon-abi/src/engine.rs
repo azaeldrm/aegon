@@ -1,5 +1,3 @@
-//! `aegon_engine_*`: backend choice and context limits.
-
 use super::*;
 
 pub struct AegonEngine {
@@ -8,11 +6,8 @@ pub struct AegonEngine {
     pub(super) dsp_lib_dir: String,
     pub(super) vk_cache_path: Option<PathBuf>,
     pub(super) max_context_len: usize,
-    /// Explicit context request from `AegonEngineOpts::max_context_len` or `AEGON_MAX_CTX`
-    /// (`0` when neither was provided).
     requested_max_context_len: usize,
     pub(super) speculative_enabled: bool,
-    /// Experts per token for models loaded next; 0 = env, else the model's default.
     pub(super) moe_top_k: AtomicU32,
 }
 
@@ -32,9 +27,6 @@ const DEFAULT_ENGINE_MAX_CTX: usize = 8192;
 const DEFAULT_HEXAGON_DENSE_CTX: usize = 8192;
 const DEFAULT_HEXAGON_MOE_CTX: usize = 4096;
 
-/// Returns `(requested, resolved_default)` where `requested` is `0` when neither
-/// `opts.max_context_len` nor `AEGON_MAX_CTX` specified a context length, and
-/// `resolved_default` is the engine context cap used by Vulkan (defaulting to 8192).
 pub(super) fn resolve_engine_max_ctx_with_env(opt_max_ctx: u32, env_max_ctx: Option<&str>) -> (usize, usize) {
     if opt_max_ctx > 0 {
         let n = (opt_max_ctx as usize).max(256);
@@ -54,14 +46,6 @@ fn resolve_engine_max_ctx(opt_max_ctx: u32) -> (usize, usize) {
     resolve_engine_max_ctx_with_env(opt_max_ctx, env_val.as_deref())
 }
 
-/// Pure Hexagon / Hybrid context selection helper.
-///
-/// - Explicit request (`requested > 0`, from `opts.max_context_len` or `AEGON_MAX_CTX`):
-///   used as is; fails with a clear error naming both `requested` and `model_limit` if
-///   `requested > model_limit`. Never clamps silently.
-/// - No request (`requested == 0`): dense models use `min(engine_default, 8192, model_limit)`;
-///   MoE models use `min(engine_default, 4096, model_limit)` so the routed-expert cache retains
-///   its slots by default.
 pub(super) fn choose_hexagon_max_ctx(
     requested: usize,
     engine_default: usize,
@@ -91,7 +75,6 @@ pub(super) fn choose_hexagon_max_ctx(
     Ok(chosen)
 }
 
-/// Metadata-only query for a model's Hexagon maximum context and whether it is MoE.
 pub(super) fn hexagon_model_limit_and_moe(weights: &WeightSource) -> Result<(usize, bool), String> {
     let fmt = hex_kv_format_from_env()?;
     match weights.arch() {
@@ -121,11 +104,8 @@ pub(super) fn resolve_hexagon_ctx_for_engine(
     )
 }
 
-/// `true` for the Android x86_64 (emulator) build, which runs on the CPU backend only.
 const CPU_ONLY_BUILD: bool = cfg!(all(target_os = "android", target_arch = "x86_64"));
 
-/// Backend an engine actually uses in this build. A CPU-only build resolves `Auto` to `Cpu` up
-/// front (never probing FastRPC or an emulator's Vulkan driver) and rejects accelerator requests.
 pub(super) fn resolve_build_backend(backend: AegonBackend, cpu_only: bool) -> Result<AegonBackend, String> {
     match backend {
         AegonBackend::Auto if cpu_only => Ok(AegonBackend::Cpu),
@@ -156,7 +136,6 @@ pub unsafe extern "C" fn aegon_engine_create(
                 AegonSpeculativeMode::Default,
             )
         } else {
-            // Read via RawAegonEngineOpts so an invalid C enum value is validated cleanly without UB.
             let raw = unsafe { &*opts.cast::<RawAegonEngineOpts>() };
             let backend = match AegonBackend::try_from(raw.backend) {
                 Ok(b) => b,

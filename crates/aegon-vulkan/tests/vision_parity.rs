@@ -1,11 +1,3 @@
-//! Parity, oracle, determinism, and timing tests for `VulkanVisionEncoder`.
-//!
-//! Real-model tests are `#[ignore]` and read paths from environment variables:
-//! - `AEGON_VISION_MODELS`: directory containing `*-mmproj-F16.gguf`
-//! - `AEGON_VISION_IMAGES`: directory containing `*.ppm` test images
-//! - `AEGON_VISION_ORACLE`: directory containing Hugging Face oracle tap subdirectories
-//! - `AEGON_VK_DEVICE`: Vulkan physical device index
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,7 +48,6 @@ fn load_f32(path: &Path) -> Vec<f32> {
         .collect()
 }
 
-/// Read binary P6 PPM into interleaved RGB u8 plus `(width, height)`.
 fn load_ppm(path: &Path) -> (Vec<u8>, usize, usize) {
     let data = std::fs::read(path)
         .unwrap_or_else(|e| panic!("failed to read PPM {}: {e}", path.display()));
@@ -83,7 +74,6 @@ fn load_ppm(path: &Path) -> (Vec<u8>, usize, usize) {
     let h: usize = tokens[2].parse().unwrap();
     let maxv: usize = tokens[3].parse().unwrap();
     assert_eq!(maxv, 255);
-    // Single whitespace byte follows maxval in P6.
     i += 1;
     let expected = w * h * 3;
     assert_eq!(
@@ -95,7 +85,6 @@ fn load_ppm(path: &Path) -> (Vec<u8>, usize, usize) {
     (data[i..].to_vec(), w, h)
 }
 
-/// Bilinear resize RGB u8 to `(dst_w, dst_h)` and normalize to planar `[3][H][W]` in `[-1, 1]`.
 fn resize_normalize_ppm(path: &Path, dst_w: usize, dst_h: usize) -> Vec<f32> {
     let (rgb, src_w, src_h) = load_ppm(path);
     let plane = dst_w * dst_h;
@@ -127,7 +116,6 @@ fn resize_normalize_ppm(path: &Path, dst_w: usize, dst_h: usize) -> Vec<f32> {
                     + (wy0 * wx1) * rgb[i01 + c] as f32
                     + (wy1 * wx0) * rgb[i10 + c] as f32
                     + (wy1 * wx1) * rgb[i11 + c] as f32;
-                // (v / 255.0 - 0.5) / 0.5
                 out[c * plane + dst_idx] = (v / 255.0) * 2.0 - 1.0;
             }
         }
@@ -291,11 +279,9 @@ fn verify_model_against_cpu(model_stem: &str) {
         vk_enc.weight_bytes() as f64 / (1024.0 * 1024.0),
     );
 
-    // Verify invalid input rejection.
     assert!(vk_enc.encode(&[], 0, 0).is_err());
     assert!(vk_enc.encode(&vec![0.0; 3 * 100 * 100], 100, 100).is_err());
 
-    // 1. Every tap against CPU on all four PPM images across 768x576, portrait, and very wide.
     let cases = [
         ("shapes.ppm", 768usize, 576usize),
         ("newspaper.ppm", 768, 576),
@@ -346,8 +332,6 @@ fn verify_model_against_cpu(model_stem: &str) {
         }
     }
 
-    // 2. Determinism across two runs and after encoding a different size in between,
-    //    plus cold first-image (fresh workspace) and warm second-image timings.
     vk_enc.release_workspace();
     let e1 = vk_enc.encode(&shapes_768, 768, 576).unwrap();
     let p1 = vk_enc.last_profile().unwrap();

@@ -1,5 +1,3 @@
-//! Recording dispatches and barriers, and submitting command buffers.
-
 use super::*;
 
 impl VkContext {
@@ -40,7 +38,6 @@ impl VkContext {
         };
         let rc = unsafe { (self.begin_cmd_buf)(cb0, &bi) };
         self.check_vk(rc, "vkBeginCommandBuffer")?;
-        // Invalidate GPU L2 cache lines for any HOST_VISIBLE buffers written by CPU before this batch!
         let host_in_mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
@@ -67,9 +64,6 @@ impl VkContext {
         Ok(())
     }
 
-    /// Submit the current command buffer without waiting for a fence, then begin recording
-    /// into the next command buffer on the same queue. Keeps per-submission GPU time bounded
-    /// (avoiding mobile KGSL long-IB hangs when thermally throttled) without CPU stalls.
     pub fn split_submit(&self) -> Result<(), String> {
         self.check_not_lost()?;
         let cur_cb = self.cur_cmd_buf();
@@ -150,8 +144,6 @@ impl VkContext {
         self.active_cmd_idx.store(next_idx, std::sync::atomic::Ordering::Release);
         self.active_cmd_buf.store(next_cb, std::sync::atomic::Ordering::Release);
 
-        // Pipeline and descriptor bindings are scoped per command buffer in Vulkan;
-        // do NOT reset `desc_pool` here because earlier split CBs may still be in flight.
         {
             let mut st = self.desc_cache.lock().unwrap();
             st.last_pipeline = 0;
@@ -317,9 +309,6 @@ impl VkContext {
         Ok(())
     }
 
-    /// Dispatch a compute pipeline with explicit `(buffer, byte_offset, byte_range)` descriptors,
-    /// enforcing `min_storage_buffer_offset_alignment`, `max_storage_buffer_range`, and
-    /// `max_push_constants_size`.
     pub fn dispatch_ranges<T>(
         &self,
         pipe: &VkPipelineObj,

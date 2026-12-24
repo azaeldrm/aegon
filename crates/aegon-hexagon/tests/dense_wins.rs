@@ -34,7 +34,6 @@ fn cpu_argmax_ref(logits: &[f32], cap: f32) -> u32 {
     best_i as u32
 }
 
-/// Independent pure-Rust bit-exact scalar oracle for `DspTop2`.
 fn scalar_top2_ref(bits_slice: &[u32]) -> DspTop2 {
     let is_nf = |u: u32| (u & 0x7f80_0000) == 0x7f80_0000;
     let is_nan = |u: u32| (u & 0x7fff_ffff) > 0x7f80_0000;
@@ -91,9 +90,6 @@ fn scalar_top2_ref(bits_slice: &[u32]) -> DspTop2 {
     }
 }
 
-/// Extract the exact `AEGON_TOP2_BEGIN .. AEGON_TOP2_END` C implementation from `skel_top2_mtp.inc`
-/// and compile it through the host HVX emulator (`dsp/aegon_dsp/hvx_host_emu.h`) with the exact
-/// `-O3 -fno-math-errno -fno-trapping-math -ffinite-math-only` flags used for `libaegon_dsp_skel.so`.
 fn build_top2_host_driver() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -306,13 +302,11 @@ fn check_case_all_splits(batch_rows: &[Vec<f32>], label: &str) {
             let logits = &batch_rows[t];
             let top2 = top2_batch[t];
 
-            // 1. Exact bit-for-bit DspTop2 match against pure scalar reference!
             assert_eq!(
                 top2, ref_top2s[t],
                 "{label}: HVX prefilter diverged from scalar oracle (B={b} t={t} rows={rows} nt={nt} tile={tile} misalign={misalign})"
             );
 
-            // 2. Raw argmax (cap = 0.0, e.g. Qwen3.5)
             let expected_raw = cpu_argmax_ref(logits, 0.0);
             assert_eq!(
                 resolve_top2_softcap(top2, 0.0),
@@ -320,7 +314,6 @@ fn check_case_all_splits(batch_rows: &[Vec<f32>], label: &str) {
                 "{label}: raw mismatch (B={b} t={t} rows={rows} nt={nt} tile={tile} misalign={misalign})"
             );
 
-            // 3. Gemma softcap (cap = 30.0)
             let expected_cap = cpu_argmax_ref(logits, 30.0);
             if let Some(cert_id) = resolve_top2_softcap(top2, 30.0) {
                 assert_eq!(
@@ -367,7 +360,6 @@ fn dsp_top2_ties_nan_signed_zero_and_softcap_edge_cases() {
         check_case_all_splits(std::slice::from_ref(v), name);
     }
 
-    // Explicitly verify Gemma softcap certificate returns None on saturation tie & NaN
     let sat_res = run_c_top2_batch(&[(
         1,
         5,
@@ -410,25 +402,20 @@ fn dsp_top2_hvx_prefilter_ascending_descending_hidden_nonfinite_and_signed_zero(
     let neg_min_sub = f32::from_bits(0x8000_0001);
     let neg_nan = f32::from_bits(0xffc0_1234);
 
-    // 1. Strictly ascending across multiple 32-lane HVX vectors (every vector beats thresh)
     let asc_pos: Vec<f32> = (0..289).map(|i| i as f32 * 0.25).collect();
     check_case_all_splits(&[asc_pos], "ascending_pos_289");
 
     let asc_signed: Vec<f32> = (-200..201).map(|i| i as f32 * 0.5).collect();
     check_case_all_splits(&[asc_signed], "ascending_neg_to_pos_401");
 
-    // 2. Strictly descending (HVX prefilter skips every vector after the first!)
     let desc: Vec<f32> = (0..289).rev().map(|i| i as f32 * 0.25 - 50.0).collect();
     check_case_all_splits(&[desc], "descending_289");
 
-    // 3. All negative finite ascending & descending (exercises negative signed-ordered mapping)
     let all_neg_asc: Vec<f32> = (1..290).rev().map(|i| -(i as f32)).collect();
     check_case_all_splits(&[all_neg_asc], "all_neg_ascending_289");
     let all_neg_desc: Vec<f32> = (1..290).map(|i| -(i as f32)).collect();
     check_case_all_splits(&[all_neg_desc], "all_neg_descending_289");
 
-    // 4. Hidden non-finite (-Inf, -NaN, +NaN, +Inf) buried in lanes 0, 17, 31 of a late vector
-    //    after huge positive best/second so only the non-finite detector can trigger scalar!
     for &(label, nf_val) in &[
         ("hidden_neg_inf", f32::NEG_INFINITY),
         ("hidden_neg_nan", neg_nan),
@@ -444,41 +431,38 @@ fn dsp_top2_hvx_prefilter_ascending_descending_hidden_nonfinite_and_signed_zero(
         }
     }
 
-    // 5. Hidden spike in lanes 0, 15, 31 beating only second (not best) or beating best
     for &lane in &[0usize, 15, 31] {
         let mut v_sec = vec![-50.0f32; 193];
         v_sec[0] = 100.0;
         v_sec[1] = 10.0;
-        v_sec[96 + lane] = 50.0; // beats second only
+        v_sec[96 + lane] = 50.0;
         check_case_all_splits(&[v_sec], &format!("hidden_second_spike_lane{lane}"));
 
         let mut v_tie = vec![-50.0f32; 193];
         v_tie[0] = 100.0;
         v_tie[1] = 10.0;
-        v_tie[96 + lane] = 100.0; // exact tie with best in late vector
+        v_tie[96 + lane] = 100.0;
         check_case_all_splits(&[v_tie], &format!("hidden_best_tie_lane{lane}"));
     }
 
-    // 6. -0.0 / +0.0 / subnormals spanning 32-lane vector boundaries with second = +/-0.0 and -min_sub
     let mut v_zero_a = vec![-10.0f32; 131];
     v_zero_a[0] = 1.0;
-    v_zero_a[1] = -0.0; // second = -0.0
-    v_zero_a[64] = 0.0; // +0.0 in later vector (must stay exact: tie with -0.0, index 1 wins)
-    v_zero_a[96] = pos_min_sub; // strictly > +/-0.0 -> new second!
+    v_zero_a[1] = -0.0;
+    v_zero_a[64] = 0.0;
+    v_zero_a[96] = pos_min_sub;
     check_case_all_splits(&[v_zero_a], "hvx_signed_zero_to_pos_sub");
 
     let mut v_zero_b = vec![-10.0f32; 131];
     v_zero_b[0] = 1.0;
-    v_zero_b[1] = neg_min_sub; // second = -min_sub
-    v_zero_b[64 + 31] = -0.0; // -0.0 in lane 31 beats -min_sub!
-    v_zero_b[96] = 0.0; // +0.0 ties -0.0, index 95 must still win!
+    v_zero_b[1] = neg_min_sub;
+    v_zero_b[64 + 31] = -0.0;
+    v_zero_b[96] = 0.0;
     check_case_all_splits(&[v_zero_b], "hvx_neg_sub_to_signed_zero");
 
-    // 7. Extreme finite bounds (-FLT_MAX / +FLT_MAX)
     let mut v_ext = vec![-f32::MAX; 129];
     v_ext[0] = f32::MAX;
     v_ext[64 + 13] = -f32::MAX;
-    v_ext[96 + 7] = f32::from_bits(0x7f7f_fffe); // one ULP below +FLT_MAX
+    v_ext[96 + 7] = f32::from_bits(0x7f7f_fffe);
     check_case_all_splits(&[v_ext], "hvx_extreme_finite");
 }
 
@@ -522,7 +506,6 @@ fn dsp_top2_batched_b1_to_b4_and_remainders() {
 
 #[test]
 fn ple_interior_page_range_maths() {
-    // 4 KB pages
     assert_eq!(interior_page_range(0, 4096, 4096), Some((0, 4096)));
     assert_eq!(interior_page_range(4096, 8192, 4096), Some((4096, 12288)));
     assert_eq!(interior_page_range(4097, 8192, 4096), Some((8192, 12288)));
@@ -533,17 +516,14 @@ fn ple_interior_page_range_maths() {
     assert_eq!(interior_page_range(0, 4095, 4096), None);
     assert_eq!(interior_page_range(0, 0, 4096), None);
 
-    // 16 KB pages (Android 16 KB page devices)
     assert_eq!(interior_page_range(16384, 32768, 16384), Some((16384, 49152)));
     assert_eq!(interior_page_range(16384 + 128, 32768, 16384), Some((32768, 49152)));
     assert_eq!(interior_page_range(128, 32768 - 129, 16384), None);
 
-    // Invalid page sizes & overflow guards
     assert_eq!(interior_page_range(0, 8192, 0), None);
     assert_eq!(interior_page_range(0, 8192, 3000), None);
     assert_eq!(interior_page_range(usize::MAX - 10, 100, 4096), None);
 
-    // Invariant check: returned range [s, e) is ALWAYS page-aligned and strictly within [addr, addr + len)
     for &ps in &[4096usize, 16384usize] {
         for addr in (0..ps * 2).step_by(257) {
             for len in (0..ps * 4).step_by(509) {
@@ -555,12 +535,10 @@ fn ple_interior_page_range_maths() {
                         assert!(s >= addr);
                         assert!(e <= end);
                         assert!(e > s);
-                        // Maximal: cannot include the page before s or after e
                         assert!(s == 0 || s - ps < addr);
                         assert!(e + ps > end);
                     }
                     None => {
-                        // Verify no full page [p, p+ps) fits inside [addr, end)
                         let first = (addr + ps - 1) & !(ps - 1);
                         assert!(first + ps > end);
                     }

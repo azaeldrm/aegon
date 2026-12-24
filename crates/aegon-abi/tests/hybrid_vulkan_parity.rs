@@ -1,14 +1,3 @@
-//! Host multi-turn equivalence tests for [`HybridSession`] without Hexagon hardware.
-//!
-//! Instantiates `HybridSession` with Vulkan as both prefill and decode backends (two separate
-//! Vulkan sessions sharing one loaded model) and verifies that a multi-turn conversation:
-//!   Turn 1: 600-token prefill (>= threshold -> prefill side + handoff) -> 16 decode steps
-//!   Turn 2: 10-token prefill (< threshold -> decode side, no handoff) -> 8 decode steps
-//!   Turn 3: 100-token prefill (>= threshold -> resync decode->prefill + prefill + handoff) -> 16 decode steps
-//! produces the exact same greedy token stream as a single uninterrupted Vulkan session.
-//!
-//! Skips cleanly (prints a note and passes) when the model file or a Vulkan device is absent.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -59,7 +48,6 @@ fn run_multiturn_parity<S>(
     let t0 = Instant::now();
     let mut worst_logit_diff = 0.0f32;
 
-    // --- Turn 1: 600-token long prefill (>= 32) -> prefill backend + handoff -> decode 16 ---
     hybrid.prefill_tokens(turn1).expect("hybrid turn1 prefill");
     reference.prefill_tokens(turn1).expect("ref turn1 prefill");
 
@@ -93,7 +81,6 @@ fn run_multiturn_parity<S>(
         turn1_tokens.push(h_tok);
     }
 
-    // --- Turn 2: 10-token short prefill (< 32) -> decode backend directly, NO handoff -> decode 8 ---
     hybrid.prefill_tokens(turn2).expect("hybrid turn2 prefill");
     reference.prefill_tokens(turn2).expect("ref turn2 prefill");
 
@@ -134,7 +121,6 @@ fn run_multiturn_parity<S>(
         turn2_tokens.push(h_tok);
     }
 
-    // --- Turn 3: 100-token long prefill (>= 32) -> resync decode->prefill + prefill + handoff -> decode 16 ---
     hybrid.prefill_tokens(turn3).expect("hybrid turn3 prefill");
     reference.prefill_tokens(turn3).expect("ref turn3 prefill");
 
@@ -266,7 +252,6 @@ Summarize how Vulkan batched prefill cooperates with Hexagon decode across turns
         3,
     );
 
-    // Also verify AEGON_HYBRID_GPU_HANDOFF=0 (CPU reference path) produces exact 0.0 logit diff.
     let prefill_cpu = Gemma4VulkanSession::new(Arc::clone(&model), 2048, 0).expect("vk prefill cpu");
     let decode_cpu = Gemma4VulkanSession::new(Arc::clone(&model), 2048, 0).expect("vk decode cpu");
     let ref_cpu = Gemma4VulkanSession::new(Arc::clone(&model), 2048, 0).expect("vk ref cpu");
@@ -408,7 +393,6 @@ fn run_multimodal_multiturn_parity<S>(
         tok = argmax(hybrid.logits());
     }
 
-    // Turn 2: short text turn (< 32) on decode side directly
     hybrid.prefill_tokens(short_turn2).expect("hybrid turn2");
     reference.prefill_tokens(short_turn2).expect("ref turn2");
     assert_eq!(hybrid.handoff_stats().decode_to_prefill_count, 0);
@@ -421,7 +405,6 @@ fn run_multimodal_multiturn_parity<S>(
         tok = argmax(hybrid.logits());
     }
 
-    // Turn 3: long turn (>= 32) triggers decode->prefill resync (carrying rope_delta!) + prefill + handoff
     hybrid.prefill_tokens(long_turn3).expect("hybrid turn3");
     reference.prefill_tokens(long_turn3).expect("ref turn3");
     assert_eq!(hybrid.handoff_stats().decode_to_prefill_count, 1);

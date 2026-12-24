@@ -37,7 +37,6 @@ type VkFence = u64;
 
 const VK_SUCCESS: VkResult = 0;
 
-// Structure types
 const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
 const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
 const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
@@ -111,7 +110,6 @@ struct VkExtensionProperties {
     spec_version: u32,
 }
 
-// Define exact Vulkan 1.0 VkPhysicalDeviceProperties header + raw limits buffer.
 #[repr(C)]
 struct VkPhysicalDeviceProperties {
     api_version: u32,
@@ -496,8 +494,6 @@ type PfnFreeMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_voi
 type PfnDestroyDevice = unsafe extern "C" fn(VkDevice, *const c_void);
 type PfnDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void);
 
-/// RAII mapped Vulkan `HOST_VISIBLE | HOST_COHERENT` buffer (preferring `DEVICE_LOCAL` on UMA
-/// GPUs like Adreno) for testing direct I/O into GPU-mapped memory.
 pub struct VkMappedHostBuf {
     inst: VkInstance,
     dev: VkDevice,
@@ -909,7 +905,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
     unsafe { enum_phys(inst, &mut count, devs.as_mut_ptr()) };
     let phys = devs[0];
 
-    // Query properties + subgroup properties
     let mut sub_props = VkPhysicalDeviceSubgroupProperties {
         s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
         p_next: ptr::null_mut(),
@@ -939,7 +934,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         api & 0xfff
     );
     let read_u32 = |off: usize| -> u32 {
-        // 4 bytes of alignment padding between pipeline_cache_uuid (off 292) and VkPhysicalDeviceLimits (8B aligned at 296)
         (props2.properties.limits_raw[off / 8].to_ne_bytes()[off % 8..off % 8 + 4])
             .try_into()
             .map(u32::from_ne_bytes)
@@ -970,7 +964,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         max_invoc
     );
 
-    // Query extensions
     let mut ext_cnt = 0u32;
     unsafe { enum_exts(phys, ptr::null(), &mut ext_cnt, ptr::null_mut()) };
     let mut exts = vec![unsafe { std::mem::zeroed::<VkExtensionProperties>() }; ext_cnt as usize];
@@ -999,7 +992,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         "  ExternalMem: VK_KHR_external_memory_fd={has_ext_mem_fd} VK_EXT_external_memory_dma_buf={has_ext_mem_dmabuf} VK_ANDROID_external_memory_android_hardware_buffer={has_ext_mem_ahb} VK_EXT_external_memory_host={has_ext_mem_host}"
     );
 
-    // Query features chain
     let mut f_coop = VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
         s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
         p_next: ptr::null_mut(),
@@ -1049,7 +1041,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         f_coop.cooperative_matrix
     );
 
-    // Find compute queue family
     let mut qcnt = 0u32;
     unsafe { get_qprops(phys, &mut qcnt, ptr::null_mut()) };
     let mut qprops = vec![unsafe { std::mem::zeroed::<VkQueueFamilyProperties>() }; qcnt as usize];
@@ -1059,7 +1050,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         .position(|q| (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0)
         .ok_or("No compute queue family")? as u32;
 
-    // Create logical device enabling shaderFloat16 if supported
     let prio = 1.0f32;
     let qci = VkDeviceQueueCreateInfo {
         s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -1114,7 +1104,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         None
     };
 
-    // Allocate 64 MB input buffer + 4 KB output buffer
     let bw_bytes: u64 = 64 * 1024 * 1024;
     let out_bytes: u64 = 4096;
     let make_buf = |size: u64| -> Result<(VkBuffer, VkDeviceMemory), String> {
@@ -1164,7 +1153,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
     let (in_buf, in_mem) = make_buf(bw_bytes)?;
     let (out_buf, out_mem) = make_buf(out_bytes)?;
 
-    // Command pool & buffer
     let cpci = VkCommandPoolCreateInfo {
         s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         p_next: ptr::null(),
@@ -1183,7 +1171,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
     let mut cmd_buf: VkCommandBuffer = ptr::null_mut();
     unsafe { alloc_cb(dev, &cbai, &mut cmd_buf) };
 
-    // Helper to compile SPIR-V and run timed compute benchmark
     let run_shader = |spv: &[u8], bufs: &[(VkBuffer, u64)], pc_bytes: &[u8], groups: u32, runs: u32| -> Result<f64, String> {
         let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..bufs.len() as u32)
             .map(|i| VkDescriptorSetLayoutBinding {
@@ -1223,7 +1210,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         if unsafe { create_pl(dev, &plci, ptr::null(), &mut pl) } != VK_SUCCESS {
             return Err("vkCreatePipelineLayout failed".into());
         }
-        // Align SPIR-V words
         let words: Vec<u32> = spv
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -1343,7 +1329,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
             }
         };
 
-        // Warmup
         exec_once();
         let t0 = Instant::now();
         for _ in 0..runs {
@@ -1361,7 +1346,6 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         Ok(avg_s)
     };
 
-    // 1. GPU Streaming Read Bandwidth (64 MB x 8 iters)
     let num_vec4 = (bw_bytes / 16) as u32;
     let bw_iters = 8u32;
     let mut pc_bw = [0u8; 8];
@@ -1381,9 +1365,8 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         }
     }
 
-    // 2. GPU FP32 Peak FMA Compute
-    let fma_groups = 1024u32; // 262,144 threads
-    let fma_iters = 512u32;   // 512 FLOPs/iter -> 68.7 GFLOPs per dispatch
+    let fma_groups = 1024u32;
+    let fma_iters = 512u32;
     let pc_fma = fma_iters.to_le_bytes();
     match run_shader(SPV_FP32, &[(out_buf, out_bytes)], &pc_fma, fma_groups, 3) {
         Ok(dt) => {
@@ -1400,9 +1383,8 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         }
     }
 
-    // 3. GPU FP16 Peak FMA Compute
     if f_f16i8.shader_float16 != 0 {
-        let fp16_iters = 1024u32; // 137.4 GFLOPs per dispatch
+        let fp16_iters = 1024u32;
         let pc_fp16 = fp16_iters.to_le_bytes();
         match run_shader(SPV_FP16, &[(out_buf, out_bytes)], &pc_fp16, fma_groups, 3) {
             Ok(dt) => {

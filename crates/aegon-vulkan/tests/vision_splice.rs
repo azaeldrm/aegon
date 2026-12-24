@@ -1,11 +1,3 @@
-//! Proof tests for multimodal span prefill (`prefill_spans`) across CPU and Vulkan.
-//!
-//! All tests that load model weights are `#[ignore]` and read paths from environment variables:
-//! - `AEGON_GEMMA4_E2B_MODEL`: path to Gemma 4 E2B `.gguf` or `.aegon`
-//! - `AEGON_QWEN35_2B_MODEL`: path to Qwen3.5-2B `.gguf` or `.aegon`
-//! - `AEGON_SPLICE_BASELINE_DIR`: directory for bit-identical text-only baseline files
-//! - `AEGON_SPLICE_RECORD_BASELINE=1`: write baseline files instead of verifying against them
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,7 +49,6 @@ fn make_prompt(base: &[u32], len: usize) -> Vec<u32> {
     out
 }
 
-/// Deterministic pseudo-random `ImageEmbeds` scaled to match `target_rms`.
 fn make_random_embeds(grid_w: usize, grid_h: usize, dim: usize, target_rms: f32, seed: u64) -> ImageEmbeds {
     let n = grid_w * grid_h * dim;
     let mut state = seed;
@@ -167,7 +158,6 @@ fn proof1_text_only_baseline_gemma4_e2b() {
     );
     let sample = "<|turn>user\nExplain how deterministic attention and rotary positional embeddings preserve exact token parity across long prompts in a compact transformer decoder. ";
 
-    // CPU
     {
         let w = WeightSource::open(&model_path).expect("open weights");
         let model = Arc::new(Gemma4CpuModel::load(w).expect("load gemma4 cpu"));
@@ -186,7 +176,6 @@ fn proof1_text_only_baseline_gemma4_e2b() {
         check_or_record_baseline("gemma4_e2b_cpu", &toks, &steps);
     }
 
-    // Vulkan
     {
         let w = WeightSource::open(&model_path).expect("open weights");
         let model = Arc::new(Gemma4VulkanModel::load(w, 512).expect("load gemma4 vk"));
@@ -215,7 +204,6 @@ fn proof1_text_only_baseline_qwen35_2b() {
     );
     let sample = "<|im_start|>user\nExplain how gated recurrent layers and full attention cooperate across long prompts while keeping rotary positions deterministic. ";
 
-    // CPU
     {
         let w = WeightSource::open(&model_path).expect("open weights");
         let model = Arc::new(Qwen35CpuModel::load(w).expect("load qwen35 cpu"));
@@ -234,7 +222,6 @@ fn proof1_text_only_baseline_qwen35_2b() {
         check_or_record_baseline("qwen35_2b_cpu", &toks, &steps);
     }
 
-    // Vulkan
     {
         let w = WeightSource::open(&model_path).expect("open weights");
         let model = Arc::new(Qwen35VulkanModel::load(w, 512).expect("load qwen35 vk"));
@@ -274,8 +261,6 @@ fn proof2_real_token_embeds_equivalence_gemma4_e2b() {
         *v *= emb_scale;
     }
 
-    // Build 1x1 (tests len <= 2 short fallback) and 3x2 (tests batched prefill) from token id 0
-    // so the PLE id-0 lookup matches token id 0 identically.
     let img_1x1 = ImageEmbeds { data: tok0_scaled.clone(), dim: hs, grid_w: 1, grid_h: 1 };
     let mut data_3x2 = Vec::with_capacity(6 * hs);
     for _ in 0..6 {
@@ -286,7 +271,6 @@ fn proof2_real_token_embeds_equivalence_gemma4_e2b() {
     let pre = cpu_model.tokenizer.encode("<|turn>user\nDescribe:", true);
     let post = cpu_model.tokenizer.encode(" briefly.", false);
 
-    // 1. Short input (len <= 2): single image row and [token, image] on both CPU and Vulkan
     for (label, spans, tokens) in [
         ("gemma4-1x1-only", vec![PrefillSpan::Image(&img_1x1)], vec![0u32]),
         ("gemma4-tok-plus-1x1", vec![PrefillSpan::Tokens(&pre[..1]), PrefillSpan::Image(&img_1x1)], vec![pre[0], 0u32]),
@@ -304,7 +288,6 @@ fn proof2_real_token_embeds_equivalence_gemma4_e2b() {
         assert_eq!(max_abs_diff(&v_img.logits, &v_tok.logits), 0.0, "[{label}] Vulkan mismatch");
     }
 
-    // 2. Batched mixed prompt with 3x2 grid of token-0 embeddings
     let mut tok_all = pre.clone();
     tok_all.extend_from_slice(&[0; 6]);
     tok_all.extend_from_slice(&post);
@@ -322,7 +305,6 @@ fn proof2_real_token_embeds_equivalence_gemma4_e2b() {
     v_tok.prefill_tokens(&tok_all).unwrap();
     assert_eq!(max_abs_diff(&v_img.logits, &v_tok.logits), 0.0, "[gemma4-3x2] Vulkan mismatch");
 
-    // 3. Invalid width rejected before mutating state
     let bad = ImageEmbeds { data: vec![0.0; hs - 16], dim: hs - 16, grid_w: 1, grid_h: 1 };
     let prev_pos = v_img.pos;
     let prev_logits = v_img.logits.clone();
@@ -357,7 +339,6 @@ fn proof2_real_token_embeds_equivalence_qwen35_2b() {
     cpu_model.weights.lookup_row_f32("token_embd.weight", mid_tok as usize, &mut tok_emb).unwrap();
     let img_1x1 = ImageEmbeds { data: tok_emb.clone(), dim: hs, grid_w: 1, grid_h: 1 };
 
-    // 1. Short input (len <= 2) + batched mixed prompt with 1x1 image (same positions as text!)
     let mut tok_all = pre.clone();
     tok_all.push(mid_tok);
     tok_all.extend_from_slice(&post);
@@ -381,7 +362,6 @@ fn proof2_real_token_embeds_equivalence_qwen35_2b() {
         assert_eq!(max_abs_diff(&v_img.logits, &v_tok.logits), 0.0, "[{label}] Vulkan mismatch");
     }
 
-    // 2. Short 2x1 image (len == 2, non-uniform M-RoPE [p,p,p], [p,p,p+1]) CPU vs Vulkan
     let mut data_2x1 = Vec::with_capacity(2 * hs);
     let mut row2 = vec![0.0f32; hs];
     cpu_model.weights.lookup_row_f32("token_embd.weight", pre[0] as usize, &mut row2).unwrap();
@@ -393,14 +373,13 @@ fn proof2_real_token_embeds_equivalence_qwen35_2b() {
         let mut v_s = Qwen35VulkanSession::new(Arc::clone(&vk_model), 256).unwrap();
         c_s.prefill_spans(&[PrefillSpan::Image(&img_2x1)]).unwrap();
         v_s.prefill_spans(&[PrefillSpan::Image(&img_2x1)]).unwrap();
-        assert_eq!(c_s.rope_delta, 0); // 2 slots, max(2,1) = 2 -> delta 0
+        assert_eq!(c_s.rope_delta, 0);
         assert_eq!(v_s.rope_delta, 0);
         let cos = cosine_sim(&c_s.logits, &v_s.logits);
         assert_eq!(argmax(&c_s.logits), argmax(&v_s.logits), "[qwen35-2x1] top token mismatch");
         assert!(cos > 0.999, "[qwen35-2x1] cosine_sim {cos} <= 0.999");
     }
 
-    // 3. Larger 3x2 grid of real token embeddings: CPU vs Vulkan + verify rope_delta = -3 + speculative verify
     let mut data_3x2 = Vec::with_capacity(6 * hs);
     for k in 0..6 {
         let mut r = vec![0.0f32; hs];
@@ -420,7 +399,6 @@ fn proof2_real_token_embeds_equivalence_qwen35_2b() {
     assert_eq!(argmax(&c_s.logits), argmax(&v_s.logits), "[qwen35-3x2] top token mismatch");
     assert!(cos > 0.999, "[qwen35-3x2] cosine_sim {cos} <= 0.999");
 
-    // Verify forward_verify_batch + commit_verify with rope_delta = -3 matches single-step forward_token
     let mut v_ref = Qwen35VulkanSession::new(Arc::clone(&vk_model), 256).unwrap();
     v_ref.prefill_spans(&spans_3x2).unwrap();
     let draft = [argmax(&v_s.logits), post[0], post[1]];
@@ -440,7 +418,6 @@ fn proof2_real_token_embeds_equivalence_qwen35_2b() {
     assert_eq!(argmax(&v_s.logits), argmax(&v_ref.logits), "post-commit_verify argmax mismatch");
     assert!(cosine_sim(&v_s.logits, &v_ref.logits) > 0.9995);
 
-    // Invalid width rejected without mutating pos/rope_delta; reset clears rope_delta
     let bad = ImageEmbeds { data: vec![0.0; hs - 16], dim: hs - 16, grid_w: 1, grid_h: 1 };
     let prev_pos = v_s.pos;
     assert!(v_s.prefill_spans(&[PrefillSpan::Image(&bad)]).is_err());
@@ -464,7 +441,6 @@ fn proof3_mixed_6x4_cpu_vulkan_parity_both_families() {
             .expect("set AEGON_QWEN35_2B_MODEL to Qwen3.5-2B model path"),
     );
 
-    // --- Gemma 4 E2B ---
     {
         let cpu_m = Arc::new(Gemma4CpuModel::load(WeightSource::open(Path::new(&g_path)).unwrap()).unwrap());
         let vk_m = Arc::new(Gemma4VulkanModel::load(WeightSource::open(Path::new(&g_path)).unwrap(), 512).unwrap());
@@ -505,7 +481,6 @@ fn proof3_mixed_6x4_cpu_vulkan_parity_both_families() {
             tok = tc;
         }
 
-        // Follow-up turn
         c.prefill_tokens(&followup).unwrap();
         v.prefill_tokens(&followup).unwrap();
         let cos_f = cosine_sim(&c.logits, &v.logits);
@@ -525,7 +500,6 @@ fn proof3_mixed_6x4_cpu_vulkan_parity_both_families() {
         eprintln!("[proof3 gemma4 6x4] PASS: min_cos={min_cos:.6} (prefill={cos0:.6}, followup={cos_f:.6})");
     }
 
-    // --- Qwen3.5-2B ---
     {
         let cpu_m = Arc::new(Qwen35CpuModel::load(WeightSource::open(&q_path).unwrap()).unwrap());
         let vk_m = Arc::new(Qwen35VulkanModel::load(WeightSource::open(&q_path).unwrap(), 512).unwrap());
@@ -544,7 +518,6 @@ fn proof3_mixed_6x4_cpu_vulkan_parity_both_families() {
         let spans = [PrefillSpan::Tokens(&pre), PrefillSpan::Image(&img), PrefillSpan::Tokens(&post)];
         c.prefill_spans(&spans).unwrap();
         v.prefill_spans(&spans).unwrap();
-        // 6x4 = 24 KV slots, M-RoPE advances by max(6, 4) = 6 -> rope_delta = -18
         assert_eq!(c.rope_delta, -18);
         assert_eq!(v.rope_delta, -18);
 
@@ -571,7 +544,6 @@ fn proof3_mixed_6x4_cpu_vulkan_parity_both_families() {
         }
         assert!(cos_after8 > 0.999, "[qwen35 6x4] after 8 greedy tokens cos={cos_after8:.6} <= 0.999");
 
-        // Handoff round-trip preserves rope_delta on CPU and Vulkan
         let mut hs_buf = HandoffState::default();
         v.export_state(&mut hs_buf).unwrap();
         assert_eq!(hs_buf.rope_delta, -18);
@@ -579,7 +551,6 @@ fn proof3_mixed_6x4_cpu_vulkan_parity_both_families() {
         v_rt.import_state(&hs_buf).unwrap();
         assert_eq!(v_rt.rope_delta, -18);
 
-        // Follow-up turn on both original CPU, original Vulkan, and handoff-imported Vulkan
         c.prefill_tokens(&followup).unwrap();
         v.prefill_tokens(&followup).unwrap();
         v_rt.prefill_tokens(&followup).unwrap();

@@ -1,5 +1,3 @@
-//! One token at a time: trunk layers, routed experts, PLE and `forward_token`.
-
 use super::*;
 
 impl Qwen4MoeVulkanSession {
@@ -105,10 +103,8 @@ impl Qwen4MoeVulkanSession {
         let kv_dim = (cfg.num_key_value_heads * cfg.head_dim) as u32;
         let eps = cfg.rms_norm_eps;
 
-        // 1. HC Attn mix
         self.record_hc_mix(vk, slab, layer.hc_attn_norm_f32, layer.hc_attn_down, layer.hc_attn_up, true)?;
 
-        // 2. DeltaNet or Full GQA
         match &layer.spec {
             VkQwen4Spec::DeltaNet {
                 qkv_gate, beta_alpha_vec4, ssm_out,
@@ -336,7 +332,6 @@ impl Qwen4MoeVulkanSession {
             }
         }
 
-        // 3. Inject attn output into 4 HC streams
         vk.dispatch(
             &vk.p_hc_ops,
             &[&self.act_buf],
@@ -349,11 +344,8 @@ impl Qwen4MoeVulkanSession {
         )?;
         vk.barrier();
 
-        // 4. HC FFN mix
         self.record_hc_mix(vk, slab, layer.hc_ffn_norm_f32, layer.hc_ffn_down, layer.hc_ffn_up, true)?;
 
-        // 5. Router (exact F32 -> io_buf) + Shared Expert gate scalar (exact F32 -> io_buf),
-        //    overlapped with ONE-TIME FWHT rotation of off_mixed for shared & routed experts!
         vk.dispatch(
             &vk.p_f32_gemv,
             &[slab, &self.act_buf, &self.io_buf],
@@ -395,9 +387,6 @@ impl Qwen4MoeVulkanSession {
         Ok(())
     }
 
-    /// Predict layer `l + 1`'s top-k experts + softmax probabilities from `self.pred_hidden`
-    /// (snapshotted before GPU submit) and submit confidence-gated async `PrefetchPool` jobs
-    /// while GPU runs layer `l`'s final batch.
     pub(super) fn submit_next_layer_lookahead(&mut self, model: &Qwen4MoeVulkanModel, l: usize) {
         if !self.lookahead || l + 1 >= model.cfg.num_hidden_layers {
             return;
@@ -423,9 +412,6 @@ impl Qwen4MoeVulkanSession {
         );
     }
 
-    /// Record Shared Expert MLP (if `run_shared`) + subset of routed experts selected by `mask`
-    /// (`bit k == 1` runs expert `k`). Uses fused `*_gemv_glu` for `.aegon` experts
-    /// (`Q2_G64` / `Q2_G32` / `Q3_G32` / `Q4_G32`) and separate gate+up+SwiGLU for GGUF experts.
     fn record_experts_subset(
         &self,
         l: usize,
@@ -459,7 +445,6 @@ impl Qwen4MoeVulkanSession {
             self.off_exp_in_rot
         };
 
-        // Wave 1: Shared Expert fused gate+up+SiLU + selected routed experts (fused .aegon GLU or GGUF gate+up)
         if run_shared {
             vk.dispatch_mat_gemv_glu(
                 slab,
@@ -599,7 +584,6 @@ impl Qwen4MoeVulkanSession {
             vk.prof_mark(if l < 22 { "dec_w1_lo" } else { "dec_w1_hi" });
         }
 
-        // Wave 2a: SwiGLU needed ONLY for non-.aegon GGUF Q2_K/Q4_K experts (already fused for all .aegon formats!)
         if !en.is_aegon() && mask != 0 {
             for k in 0..top_k {
                 if (mask & (1u16 << k)) == 0 {
@@ -616,7 +600,6 @@ impl Qwen4MoeVulkanSession {
             vk.barrier();
         }
 
-        // Wave 2b: In-place FWHT rotation for down-projection inputs (concurrently across shared + active experts!)
         let rot_shexp_down = run_shared && layer.shexp_down.had_log2 > 0;
         let rot_exps_down = en.is_aegon() && en.exps_had > 0 && mask != 0;
         if rot_shexp_down || rot_exps_down {
@@ -645,7 +628,6 @@ impl Qwen4MoeVulkanSession {
             }
         }
 
-        // Wave 3: Shared Expert down + selected routed experts down concurrently!
         if run_shared {
             vk.dispatch_mat_gemv(
                 slab,
@@ -881,7 +863,6 @@ impl Qwen4MoeVulkanSession {
         let top_k = cfg.num_experts_per_tok;
         let moe_inter = cfg.moe_intermediate_size as u32;
 
-        // 1. Token embedding -> repeat across 4 HC streams -> io_buf[0..hc_hs]
         model.weights.lookup_row_f32("token_embd.weight", token_id as usize, &mut self.emb_tmp)?;
         for s in 0..hc {
             self.h_streams_host[s * hs..(s + 1) * hs].copy_from_slice(&self.emb_tmp);
@@ -935,7 +916,6 @@ impl Qwen4MoeVulkanSession {
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
             }
 
-            // Read back 256 router logits + 1 shared-expert gate scalar from io_buf
             let (sh_scale, top_slice) = {
                 let r_slice = unsafe {
                     std::slice::from_raw_parts(
@@ -984,7 +964,6 @@ impl Qwen4MoeVulkanSession {
                 (sigmoid(sh_dot), &selected[..top_k])
             };
 
-            // Snapshot layer l's HC-mixed hidden state BEFORE submitting any GPU batch that writes io_buf!
             if let Some(cal) = &mut self.cal_dump {
                 let x_slice = unsafe {
                     std::slice::from_raw_parts(
@@ -1001,7 +980,6 @@ impl Qwen4MoeVulkanSession {
                 }
             }
 
-            // Copy top_k router weights into io_buf for 1-dispatch GPU MoE reduction
             unsafe {
                 let w_dst = (self.io_buf.mapped as *mut f32).add(self.io_exp_w_f32 as usize);
                 for k in 0..top_k {
@@ -1009,7 +987,6 @@ impl Qwen4MoeVulkanSession {
                 }
             }
 
-            // Phase 1 (< 2 us): partition hits / prefetch-pending / misses via ExpertCache::plan_single
             let en = &model.expert_names[l];
             if vk.is_profiling() && en.is_aegon() {
                 for &(eid, _) in top_slice {
@@ -1036,8 +1013,6 @@ impl Qwen4MoeVulkanSession {
             pf_stg_copies.clear();
 
             if (n_misses > 0 || !pending_slots.is_empty()) && overlap_enabled {
-                // ASYNC OVERLAP: launch GPU Batch A (Shared Expert + all HIT experts) WHILE CPU
-                // reads missed experts + waits on any in-flight PrefetchPending slots in parallel!
                 let t_gpu = std::time::Instant::now();
                 let do_vk_prof = vk.is_profiling();
                 vk.begin_batch()?;
@@ -1072,7 +1047,6 @@ impl Qwen4MoeVulkanSession {
                     }
                 }
 
-                // GPU Batch B: readback evicted dGPU slots -> upload staging (dGPU only) + run remaining experts + reduce + inject + next trunk!
                 vk.begin_batch()?;
                 if do_vk_prof { vk.prof_begin(); }
                 if !stg_copies.is_empty() || !pf_stg_copies.is_empty() {
@@ -1091,7 +1065,6 @@ impl Qwen4MoeVulkanSession {
                 vk.barrier();
                 if do_vk_prof { vk.prof_mark(if l < 22 { "dec_w3_lo" } else { "dec_w3_hi" }); }
 
-                // Wave 4: ONE fused shared-expert scale + top_k MoE reduction + 4-stream HC injection!
                 vk.dispatch(
                     &vk.p_hc_ops,
                     &[&self.act_buf],
@@ -1139,7 +1112,6 @@ impl Qwen4MoeVulkanSession {
                 }
                 if do_vk_prof { vk.prof_mark(if can_fuse_next { "dec_trunk_fused" } else { "dec_lm_or_copy" }); }
                 vk.submit_async()?;
-                // Overlap L+1 router prediction & async UFS prefetch submission with GPU Batch B + L+1 trunk!
                 self.expert_cache.retire_stale_prefetches(l);
                 self.submit_next_layer_lookahead(&model, l);
                 vk.wait_fence()?;
@@ -1152,7 +1124,6 @@ impl Qwen4MoeVulkanSession {
                 self.expert_cache.release_pf_staging();
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
             } else {
-                // Zero-miss fast path (or overlap disabled): ONE single GPU submission!
                 if n_misses > 0 || !pending_slots.is_empty() {
                     let t_miss = std::time::Instant::now();
                     if n_misses > 0 {

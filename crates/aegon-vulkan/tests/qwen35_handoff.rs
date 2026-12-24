@@ -41,11 +41,6 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
-/// Mirror of Hexagon's exact `state_ptr` rpcmem byte layout (`aegon_hexagon::qwen35_dsp`):
-/// 128B-aligned tensors, HVX zero-shuffle `Vhf` 64-element lane interleave for K/V FP16 head-major,
-/// linear f32 for DeltaNet `conv` (oldest-first) and `s` (`[n_vh][d_k][d_v]`).
-/// (The production Hexagon implementation itself is directly unit-tested in
-/// `crates/aegon-hexagon/tests/qwen35_handoff.rs`.)
 fn hexagon_byte_layout_roundtrip(
     cfg: &Qwen35Config,
     hex_cap: usize,
@@ -107,7 +102,6 @@ fn hexagon_byte_layout_roundtrip(
         }
     };
 
-    // Write into Hexagon byte buffer
     let row_b = hd * 2;
     for ((is_full, off0, off1), ls) in offs.iter().zip(src.layers.iter()) {
         if *is_full {
@@ -131,7 +125,6 @@ fn hexagon_byte_layout_roundtrip(
         }
     }
 
-    // Read back from Hexagon byte buffer into HandoffState (cap = hex_cap)
     let mut out_layers = Vec::with_capacity(cfg.num_hidden_layers);
     for &(is_full, off0, off1) in &offs {
         if is_full {
@@ -228,7 +221,6 @@ fn qwen35_vk_q8g32_layout_and_cap_8192_vs_2048() {
         }
     }
 
-    // Pack into Vulkan single-buffer layout [K_q8 | K_sc | V_q8 | V_sc] at cap=8192
     let mut kv_buf = vec![0u32; 2 * (kv_q8_words + kv_sc_words)];
     let (k_q8, r1) = kv_buf.split_at_mut(kv_q8_words);
     let (k_sc, r2) = r1.split_at_mut(kv_sc_words);
@@ -236,7 +228,6 @@ fn qwen35_vk_q8g32_layout_and_cap_8192_vs_2048() {
     f16_head_major_to_q8g32(&hex_kv.k, n_kv, hd, hex_cap, false, vk_cap, false, 0..pos, k_q8, k_sc);
     f16_head_major_to_q8g32(&hex_kv.v, n_kv, hd, hex_cap, false, vk_cap, false, 0..pos, v_q8, v_sc);
 
-    // Export from Vulkan cap=8192 -> canonical cap=8192 -> copy_kv_remap to Hexagon cap=2048
     let mut vk_exported = KvLayerF16::new(n_kv, hd, vk_cap, false);
     q8g32_to_f16_head_major(k_q8, k_sc, n_kv, hd, vk_cap, false, vk_cap, false, 0..pos, &mut vk_exported.k);
     q8g32_to_f16_head_major(v_q8, v_sc, n_kv, hd, vk_cap, false, vk_cap, false, 0..pos, &mut vk_exported.v);
@@ -315,7 +306,6 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
         prompt.len()
     );
 
-    // Session A: reference prefill + 16 greedy decode steps
     let mut sess_a = Qwen35VulkanSession::new(Arc::clone(&model), 8192).unwrap();
     sess_a.prefill_tokens(&prompt).unwrap();
     let tok0_a = argmax(&sess_a.logits) as u32;
@@ -332,7 +322,6 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
         a_tokens.push(cur);
     }
 
-    // Session B: identical prefill at cap=8192 -> export_state
     let mut sess_b = Qwen35VulkanSession::new(Arc::clone(&model), 8192).unwrap();
     sess_b.prefill_tokens(&prompt).unwrap();
     let mut exported = HandoffState::default();
@@ -342,12 +331,9 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
     assert_eq!(exported.layers.len(), model.cfg.num_hidden_layers);
     assert_eq!(exported.logits.len(), model.cfg.vocab_size);
 
-    // Hexagon byte-layout roundtrip of the exported state (cap 8192 -> Hexagon 2048 -> back)
     let hex_roundtripped = hexagon_byte_layout_roundtrip(&model.cfg, 2048, &exported);
     assert_handoff_live_bit_exact(&exported, &hex_roundtripped);
 
-    // Verify GPU Vhf (FP16) export matches CPU reference exporter + pack_f16_to_vhf_bytes BIT FOR BIT
-    // and GPU Vhf import into cap=2048 produces exact 0.0 logit diff across 16 decode steps!
     assert!(sess_b.supports_vhf_handoff());
     let mut sess_gpu = Qwen35VulkanSession::new(Arc::clone(&model), 2048).unwrap();
     let dst_specs_q8 = sess_gpu.vhf_layer_specs().unwrap();
@@ -407,7 +393,6 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
 
     assert_eq!(sess_gpu.pos, prompt.len());
     assert_eq!(max_abs_diff(&a_prefill_logits, &sess_gpu.logits), 0.0);
-    // Bad import_vhf leaves sess_gpu completely unchanged
     let bad_view = VhfTransferView {
         arch: "gemma4",
         pos: prompt.len(),
@@ -432,13 +417,11 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
     assert_eq!(gpu_tokens, a_tokens, "Qwen3.5 GPU Vhf imported tokens diverged");
     drop(sess_gpu);
 
-    // Verify Q8_G32 path: export_state_q8 -> import_state(KvQ8) AND GPU Q8 view (cap=8192 -> cap=2048)
     assert!(sess_b.accepts_q8_state());
     let mut exported_q8 = HandoffState::default();
     assert!(sess_b.export_state_q8(&mut exported_q8).unwrap());
     assert_eq!(exported_q8.pos, prompt.len());
 
-    // Mixed dst_specs formats must error
     let mut mixed_specs = dst_specs_q8.clone();
     let kv_indices: Vec<usize> = mixed_specs
         .iter()
@@ -513,7 +496,6 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
         })
         .expect("qwen35 gpu q8 export+import")
         .expect("qwen35 gpu q8 active");
-    // Re-export and check byte-identical live rows!
     let mut re_gpu_q8 = HandoffState::default();
     assert!(sess_gpu_q8.export_state_q8(&mut re_gpu_q8).unwrap());
     for (l, (la, lb)) in exported_q8.layers.iter().zip(re_gpu_q8.layers.iter()).enumerate() {
@@ -546,7 +528,6 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
     assert_eq!(gpu_q8_tokens, a_tokens, "Qwen3.5 GPU Q8 imported tokens diverged");
     drop(sess_gpu_q8);
 
-    // CPU export_state_q8 -> import_state(KvQ8) into cap=2048
     let mut sess_cpu_q8 = Qwen35VulkanSession::new(Arc::clone(&model), 2048).unwrap();
     sess_cpu_q8.import_state(&exported_q8).unwrap();
     if kv_indices.len() >= 2 {
@@ -570,17 +551,14 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
     assert_eq!(cpu_q8_tokens, a_tokens, "Qwen3.5 CPU Q8 imported tokens diverged");
     drop(sess_cpu_q8);
 
-    // Fresh Session C (cap=2048 < 8192): import_state -> verify DeltaNet bit-exact -> greedy-decode 16
     let mut sess_c = Qwen35VulkanSession::new(Arc::clone(&model), 2048).unwrap();
     sess_c.import_state(&hex_roundtripped).unwrap();
     assert_eq!(sess_c.pos, prompt.len());
     assert_eq!(argmax(&sess_c.logits) as u32, tok0_a);
     assert_eq!(max_abs_diff(&a_prefill_logits, &sess_c.logits), 0.0);
 
-    // Speculative snapshot guard: commit_verify immediately after import_state must fail cleanly
     assert!(sess_c.commit_verify(2, 1).is_err());
 
-    // Immediately re-export Session C and confirm DeltaNet conv & S roundtrip BIT-EXACT (f32 copy)
     let mut reexported = HandoffState::default();
     sess_c.export_state(&mut reexported).unwrap();
     for (l, (ea, eb)) in exported.layers.iter().zip(reexported.layers.iter()).enumerate() {
@@ -594,13 +572,11 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
         }
     }
 
-    // Also test error handling leaves Session C completely intact
     let mut bad_state = hex_roundtripped.clone();
     bad_state.arch = "wrong".to_string();
     assert!(sess_c.import_state(&bad_state).is_err());
     assert_eq!(sess_c.pos, prompt.len());
 
-    // Greedy-decode 16 tokens on Session C
     let mut c_tokens = Vec::with_capacity(16);
     let mut c_step1_logits = Vec::new();
     let mut cur = argmax(&sess_c.logits) as u32;
@@ -625,7 +601,6 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
     assert!(step1_diff < 5e-3, "first-step logits max_abs_diff {step1_diff} >= 5e-3");
     assert_eq!(c_tokens, a_tokens, "16 greedy decoded tokens diverged:\n  A={a_tokens:?}\n  C={c_tokens:?}");
 
-    // Optional cross-backend parity: import Vulkan-exported state into Qwen35CpuSession
     let cpu_weights = WeightSource::open(model_path).expect("reopen GGUF for CPU");
     let cpu_model = Arc::new(Qwen35CpuModel::load(cpu_weights).expect("load Qwen3.5-2B CPU"));
     let mut cpu_sess = Qwen35CpuSession::new(cpu_model, 2048, 0);
@@ -677,11 +652,9 @@ fn run_qwen35_2k_timing(model_path: &str, label: &str) {
 
     let mut state = HandoffState::default();
     let mut sess_dst = Qwen35VulkanSession::new(Arc::clone(&model), 2048).unwrap();
-    // Cold warmup
     sess_src.export_state(&mut state).unwrap();
     sess_dst.import_state(&state).unwrap();
 
-    // Warm CPU reference path (median of 3)
     let mut cpu_exp = [0.0f64; 3];
     let mut cpu_imp = [0.0f64; 3];
     let mut cpu_exp_ph = HandoffPhaseTimings::default();
@@ -703,7 +676,6 @@ fn run_qwen35_2k_timing(model_path: &str, label: &str) {
     cpu_exp.sort_by(|a, b| a.total_cmp(b));
     cpu_imp.sort_by(|a, b| a.total_cmp(b));
 
-    // Warm GPU Vhf (FP16) path (median of 3)
     let dst_specs_q8 = sess_dst.vhf_layer_specs().unwrap();
     let dst_specs_f16: Vec<_> = dst_specs_q8
         .iter()
@@ -746,7 +718,6 @@ fn run_qwen35_2k_timing(model_path: &str, label: &str) {
     gpu_exp.sort_by(|a, b| a.total_cmp(b));
     gpu_imp.sort_by(|a, b| a.total_cmp(b));
 
-    // Warm GPU Q8 path (median of 3)
     let (_, gpu_q8_bytes) = sess_src
         .export_vhf_with(Some(&dst_specs_q8), &mut |view| sess_dst.import_vhf(view))
         .unwrap()
@@ -784,7 +755,6 @@ fn run_qwen35_2k_timing(model_path: &str, label: &str) {
     gpu_q8_exp.sort_by(|a, b| a.total_cmp(b));
     gpu_q8_imp.sort_by(|a, b| a.total_cmp(b));
 
-    // Warm CPU Q8 path (median of 3)
     let mut state_q8 = HandoffState::default();
     sess_src.export_state_q8(&mut state_q8).unwrap();
     sess_dst.import_state(&state_q8).unwrap();
@@ -985,7 +955,6 @@ fn qwen4_moe_vulkan_q8_state_handoff_roundtrip() {
     let _ = std::fs::remove_file(&path);
     let prompt = [2u32, 5, 7, 3, 11, 4, 9, 6, 13, 8];
 
-    // Reference session
     let mut sess_a = Qwen4MoeVulkanSession::new(Arc::clone(&model), 64, 2).unwrap();
     sess_a.prefill_tokens(&prompt).unwrap();
     let tok0 = argmax(&sess_a.logits) as u32;
@@ -993,7 +962,6 @@ fn qwen4_moe_vulkan_q8_state_handoff_roundtrip() {
     sess_a.forward_token(tok0, true).unwrap();
     let ref_step1 = sess_a.logits.clone();
 
-    // Export Q8 from cap=64, import into cap=32, verify byte-identical re-export + 0.0 logit diff!
     let mut sess_b = Qwen4MoeVulkanSession::new(Arc::clone(&model), 64, 2).unwrap();
     assert!(sess_b.accepts_q8_state());
     sess_b.prefill_tokens(&prompt).unwrap();
@@ -1020,7 +988,6 @@ fn qwen4_moe_vulkan_q8_state_handoff_roundtrip() {
     sess_c.forward_token(tok0, true).unwrap();
     assert_eq!(max_abs_diff(&sess_c.logits, &ref_step1), 0.0, "Qwen4 Q8 step1 logit diff != 0");
 
-    // FP16 export_state -> import_state still works, and mixed Kv/KvQ8 is rejected
     let mut st_f16 = HandoffState::default();
     sess_b.export_state(&mut st_f16).unwrap();
     let mut mixed = st_f16.clone();

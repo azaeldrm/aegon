@@ -21,7 +21,6 @@ impl Rng {
     }
 }
 
-/// Exact Q8_G32 packing matching `vk_qknorm_rope_q8.comp` (packSnorm4x8 + f16 amax per 32 elems).
 fn pack_q8_row(src: &[f32], dst_q8: &mut [u32], dst_sc: &mut [u32]) {
     let n = src.len();
     assert_eq!(n % 64, 0);
@@ -52,7 +51,6 @@ fn pack_q8_row(src: &[f32], dst_q8: &mut [u32], dst_sc: &mut [u32]) {
     }
 }
 
-/// Exact GLSL `unpackSnorm4x8` + `unpackHalf2x16` dequantization to f64.
 fn dequant_q8_table(
     kv_u32: &[u32],
     q8_off: usize,
@@ -232,7 +230,6 @@ fn build_kv_buffer(
             let base = h * hd;
             if is_peak {
                 if let Some(qdir) = q_ref_dir {
-                    // Strongly align K with Q so scores span a large range (~40+) and one token dominates
                     for d in 0..hd {
                         k_row[base + d] = qdir[d] * 3.5 + rng.next_f32(0.05);
                         v_row[base + d] = rng.next_f32(2.0);
@@ -301,12 +298,10 @@ fn attn_q8_accuracy_matrix() {
             let kv_stride = (n_kv * hd) as u32;
             let q_dim = n_heads * hd;
 
-            // Test both random and peaked distributions
             for &peaked in &[false, true] {
                 let q_host: Vec<f32> = (0..q_dim).map(|_| rng.next_f32(if peaked { 1.8 } else { 0.8 })).collect();
                 let gate_host: Vec<f32> = (0..q_dim).map(|_| rng.next_f32(3.0)).collect();
 
-                // Full (non-wrapped) KV buffer up to 4096 tokens
                 let full_cap = 4096usize;
                 let (kv_u32, k_q8_off, k_sc_off, v_q8_off, v_sc_off) =
                     build_kv_buffer(&mut rng, full_cap, n_kv, hd, peaked, Some(&q_host[..hd]));
@@ -326,7 +321,6 @@ fn attn_q8_accuracy_matrix() {
                     std::ptr::copy_nonoverlapping(gate_host.as_ptr(), gate_buf.mapped as *mut f32, q_dim);
                 }
 
-                // Also test ring-wrapped KV buffer (smaller cap, including odd cap=65 for hd=128 to hit unaligned fallback!)
                 let wrap_cap = if hd == 128 && n_kv == 1 { 65usize } else { 288usize };
                 let (kv_w_u32, wk_q8, wk_sc, wv_q8, wv_sc) =
                     build_kv_buffer(&mut rng, wrap_cap, n_kv, hd, peaked, Some(&q_host[..hd]));
@@ -341,19 +335,16 @@ fn attn_q8_accuracy_matrix() {
 
                 for &seq in &seqs {
                     for &wrapped in &[false, true] {
-                        // For wrapped, test sliding window wrapped around ring buffer
                         let (use_kv_buf, use_k_deq, use_v_deq, cap_u, is_sliding, start_pos, seq_len) =
                             if !wrapped {
                                 (&kv_buf, &k_deq, &v_deq, full_cap as u32, 0u32, 0u32, seq)
                             } else {
-                                // Choose is_sliding = 1 (window = kv_cap) for odd seqs, or explicit window < kv_cap for even
                                 let (isl, win) = if seq % 2 == 1 {
                                     (1u32, wrap_cap as u32)
                                 } else {
                                     let w = (wrap_cap as u32).saturating_sub(32).max(16);
                                     (w, w)
                                 };
-                                // Position well past wrap_cap so ring definitely wraps
                                 let p_cur = wrap_cap as u32 + seq + 17;
                                 let sp = (p_cur + 1).saturating_sub(win);
                                 let sl = (p_cur + 1) - sp;
@@ -407,7 +398,6 @@ fn attn_q8_accuracy_matrix() {
                                 1,
                             );
 
-                            // Run OLD kernel
                             vk.begin_batch().unwrap();
                             vk.dispatch_attn_q8_with(&q_buf, use_kv_buf, &gate_buf, &out_old_buf, &pc, 1, cfg_old).unwrap();
                             vk.submit_and_wait().unwrap();
@@ -468,7 +458,6 @@ fn attn_q8_accuracy_matrix() {
         }
     }
 
-    // Extra explicit unaligned offset check (hd=128, n_kv=1, kv_cap=65 -> k_sc_off=2080, v_q8_off=2210 not mult of 4)
     {
         let hd = 128usize;
         let n_kv = 1usize;
@@ -517,7 +506,6 @@ fn attn_q8_accuracy_matrix() {
         total_cases += 1;
     }
 
-    // Multi-block chunk coverage for split=1 (prefill path, including batch=32) and split=16 across batch=1, 4, 32.
     for &(n_heads, n_kv, hd, gate_on) in &[
         (8usize, 1usize, 256usize, false),
         (8, 1, 512, false),
@@ -640,22 +628,19 @@ fn attn_q8_batch_bit_exact() {
     let max_b = 8usize;
     let batches = [2usize, 3, 4, 8];
 
-    // Border scenarios: (label, is_sliding, kv_cap, pos0)
-    // pos0 is the absolute position of token 0 in the batch (so token t is at pos0 + t).
     let scenarios: &[(&str, u32, usize, u32)] = &[
-        ("block64_border",     0,   1200,  61), // n = 62..69 (straddles 64)
-        ("splitmin128_border", 0,   1200, 125), // n = 126..133 (straddles 128/129: S=1 -> S=3!)
-        ("split_3to4_border",  0,   1200, 189), // n = 190..197 (straddles 192: S=3 -> S=4!)
-        ("split_8to9_border",  0,   1200, 509), // n = 510..517 (straddles 512: S=8 -> S=9!)
-        ("split16_blk_border", 0,   1200, 1021), // n = 1022..1029 (straddles 1024: S=16, 1->2 blocks/chunk!)
-        ("ring_win_start",   512,    544, 509), // straddles sliding window onset (511->512->513..)
-        ("ring_cap_wrap",    512,    544, 541), // straddles kv_cap wrap (slot 543 -> 0)
-        ("ring_isslid1_wrap",  1,    192, 189), // is_sliding==1 (win=kv_cap=192), wraps cap & split border
-        ("ring_128_border",    1,    160, 125), // sliding ring straddling 128/129 S=1->S=3!
+        ("block64_border",     0,   1200,  61),
+        ("splitmin128_border", 0,   1200, 125),
+        ("split_3to4_border",  0,   1200, 189),
+        ("split_8to9_border",  0,   1200, 509),
+        ("split16_blk_border", 0,   1200, 1021),
+        ("ring_win_start",   512,    544, 509),
+        ("ring_cap_wrap",    512,    544, 541),
+        ("ring_isslid1_wrap",  1,    192, 189),
+        ("ring_128_border",    1,    160, 125),
     ];
 
     let shapes: &[(usize, usize, usize, u32)] = &[
-        // (hd, n_kv, g, heads_per_wg)
         (128, 2, 1, 4),
         (128, 2, 4, 4),
         (256, 2, 2, 4),
@@ -703,7 +688,6 @@ fn attn_q8_batch_bit_exact() {
                 let scale = if gate_on { 1.0f32 / (hd as f32).sqrt() } else { 1.0f32 };
                 let win = if is_sliding == 1 { kv_cap as u32 } else { is_sliding };
 
-                // Compute B=1 ground truth for each token t = 0..max_b-1 independently
                 let mut ref_b1 = vec![0.0f32; max_b * q_tok];
                 for t in 0..max_b {
                     let p_t = pos0 + t as u32;
@@ -734,7 +718,6 @@ fn attn_q8_batch_bit_exact() {
                     ref_b1[t * q_tok..(t + 1) * q_tok].copy_from_slice(got1);
                 }
 
-                // Compare B = 2, 3, 4, 8 against B=1 with exact to_bits() equality
                 let sp0 = if win != 0 && (pos0 + 1) > win { (pos0 + 1) - win } else { 0 };
                 let sl0 = (pos0 + 1) - sp0;
                 for &b in &batches {
@@ -786,7 +769,6 @@ fn attn_q8_batch_bit_exact() {
         vk.free_buffer(out_batch_buf);
     }
 
-    // Also verify heads_per_wg=2 vs heads_per_wg=4 bit-exactness for G=8
     for &hd in &[256usize, 512] {
         let n_kv = 1usize;
         let n_heads = 8usize;
@@ -847,7 +829,6 @@ fn attn_q8_hd64_granite3b_and_qknorm_rope_flags() {
     let vk = VkContext::new().expect("VkContext::new");
     let mut rng = Rng::new(0x6464_0040_0008_CAFE);
 
-    // 1. Granite 3B exact attention shape: n_heads=40, n_kv=8 (G=5), hd=64, scale=1/64, batch=1..=8
     let n_heads = 40usize;
     let n_kv = 8usize;
     let hd = 64usize;
@@ -872,7 +853,6 @@ fn attn_q8_hd64_granite3b_and_qknorm_rope_flags() {
 
     let cfg_new = AttnQ8Config { use_old: false, split_min: 64, max_split: 16, heads_per_wg: 4 };
     for &seq_len in &[1u32, 15, 16, 31, 32, 64, 65, 130, 200] {
-        // Sequential B=1
         let mut ref_b1 = vec![0.0f32; max_b * q_tok];
         for t in 0..max_b {
             let pc1 = AttnQ8Push {
@@ -901,7 +881,6 @@ fn attn_q8_hd64_granite3b_and_qknorm_rope_flags() {
             std::ptr::copy_nonoverlapping(out_b1.mapped as *const f32, ref_b1.as_mut_ptr(), max_b * q_tok);
         }
 
-        // Compare against f64 CPU oracle
         let cpu_ref = cpu_attn_ref_f64(
             &q_host, &k_deq, &v_deq, None, n_heads, n_kv, hd, kv_cap, 0, 0, seq_len, scale, max_b,
         );
@@ -911,7 +890,6 @@ fn attn_q8_hd64_granite3b_and_qknorm_rope_flags() {
             "hd=64 Granite 3B accuracy fail seq={seq_len}: rel_l2={rel_l2:.3e} max_abs={max_abs:.3e}"
         );
 
-        // Verify B=2, 4, 8 are bit-exact to sequential B=1
         for &b in &[2usize, 4, 8] {
             let pcb = AttnQ8Push {
                 n_heads: n_heads as u32,
@@ -949,7 +927,6 @@ fn attn_q8_hd64_granite3b_and_qknorm_rope_flags() {
     vk.free_buffer(out_b1);
     vk.free_buffer(out_bn);
 
-    // 2. Test vk_qknorm_rope_q8 with all 4 (qk_norm, gated) combinations at hd=64 and hd=128
     for &hd_t in &[64usize, 128] {
         let nh = 4usize;
         let nkv = 2usize;
@@ -1035,7 +1012,6 @@ fn attn_q8_hd64_granite3b_and_qknorm_rope_flags() {
                 let kv_got = unsafe { std::slice::from_raw_parts(kv_out.mapped as *const u32, kv_u32_len) };
                 let k_deq_got = dequant_q8_table(kv_got, 0, q8_w, cap, nkv, hd_t);
 
-                // CPU reference
                 for tok in 0..batch {
                     let cur_p = (pos0 + tok as u32) as f32;
                     for h in 0..nh {

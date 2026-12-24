@@ -1,12 +1,9 @@
-//! Lightweight zero-dependency persistent worker thread pool for GEMV row partitioning.
-//! Eliminates per-GEMV pthread create/join overhead (336 GEMVs per token in Gemma 4 E4B).
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 struct Job {
-    func: fn(usize, usize, usize), // (tid, num_threads, ctx_ptr)
+    func: fn(usize, usize, usize),
     ctx_ptr: usize,
     epoch: usize,
 }
@@ -17,11 +14,9 @@ struct Shared {
     cv: Condvar,
     done: AtomicUsize,
     stop: AtomicBool,
-    /// Copy of `job.epoch` that idle workers can poll without taking the lock.
     epoch: AtomicUsize,
 }
 
-/// Polls before an idle worker sleeps (tens of microseconds).
 const SPIN_BEFORE_SLEEP: usize = 1000;
 
 pub struct CpuPool {
@@ -50,7 +45,6 @@ impl CpuPool {
             workers.push(std::thread::spawn(move || {
                 let mut last_epoch = 0usize;
                 loop {
-                    // Jobs arrive in bursts (one per matrix), so poll briefly before sleeping.
                     for _ in 0..SPIN_BEFORE_SLEEP {
                         if sh.epoch.load(Ordering::Acquire) != last_epoch {
                             break;
@@ -80,8 +74,6 @@ impl CpuPool {
         self.shared.n_threads
     }
 
-    /// Execute `func(tid, n_threads, ctx)` across all `n_threads` synchronously.
-    /// Safety: caller ensures `ctx` remains valid until `dispatch` returns.
     pub fn dispatch<T>(&self, ctx: &T, func: fn(usize, usize, usize)) {
         let n = self.shared.n_threads;
         let ptr = (ctx as *const T) as usize;
@@ -121,9 +113,6 @@ impl Drop for CpuPool {
 
 fn noop_job(_: usize, _: usize, _: usize) {}
 
-/// Keeps the current thread off the slowest CPU cores until dropped, then restores its previous
-/// affinity. Threads spawned while it is held inherit the restriction for their lifetime.
-/// Does nothing on machines whose cores are all alike, or where the affinity cannot be changed.
 pub struct FastCoreGuard {
     saved: Option<u64>,
 }
@@ -156,7 +145,6 @@ impl Drop for FastCoreGuard {
     }
 }
 
-/// Bit mask of cores faster than the slowest one, or 0 when unknown or all equal.
 fn fast_core_mask() -> u64 {
     if !cfg!(target_arch = "aarch64") {
         return 0;
@@ -180,7 +168,6 @@ mod affinity {
         fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
     }
 
-    /// Affinity of the current thread, if it fits in 64 CPUs.
     pub fn get() -> Option<u64> {
         let mut m = [0u64; 16];
         let rc = unsafe { sched_getaffinity(0, std::mem::size_of_val(&m), m.as_mut_ptr()) };

@@ -1,12 +1,3 @@
-//! 100%-GPU Vulkan Compute Qwen4-35B-A3B MoE (+ 20B Engram) inference engine.
-//!
-//! - Dense trunk (~1.08 GB in 5 `DEVICE_LOCAL` Vulkan slabs) + `lm_head` (~286 MB) + persistent
-//!   DeltaNet/GQA state (~152 MB) execute on Vulkan GPU.
-//! - Routed experts execute directly on Vulkan GPU via Q2_G32 (`.aegon`) or Q2_K/Q4_K (GGUF)
-//!   kernels, backed by `aegon_core::moe_cache::ExpertCache` (TinyLFU-SLRU, bounded by a hard
-//!   total-pinned ceiling via `plan_slabs_pinned_for_mem`: <= 4.25 GiB on 12 GB phones / 12 GiB
-//!   host) and `L+1` async lookahead prefetching via `aegon_core::moe_prefetch::PrefetchPool`.
-
 use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -69,7 +60,7 @@ pub use model::*;
 use workspace::*;
 pub use session::*;
 
-const LAYERS_PER_SLAB: usize = 3; // Keep every slab <= 85 MiB (strictly below Adreno/Mali 128 MiB maxStorageBufferRange)
+const LAYERS_PER_SLAB: usize = 3;
 
 #[inline]
 fn silu(x: f32) -> f32 {

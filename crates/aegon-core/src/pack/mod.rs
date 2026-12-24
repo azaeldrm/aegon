@@ -1,9 +1,3 @@
-//! Streaming Safetensors or GGUF -> `.aegon` v1 quantizer & packer.
-//!
-//! Supports Gemma 4 (E2B / E4B), Qwen3.5, and Qwen4 MoE (including contiguous `Q2_G32` experts)
-//! with streaming low-RAM I/O, atomic `<output>.tmp` -> `<output>` writes, monotonic progress
-//! reporting, and prompt cancellation with partial-file cleanup.
-
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
@@ -75,11 +69,6 @@ use hf_tensors::*;
 use hf_dense::*;
 use from_safetensors::*;
 
-/// Stream-pack a GGUF file (or HuggingFace Safetensors directory) into an `.aegon` v1 archive.
-///
-/// Writes to `<output>.tmp` and renames atomically to `output` on success.
-/// `progress` is called monotonically from `0.0` up to `1.0`; returning `false` cancels
-/// packing promptly, deletes the partial `<output>.tmp`, and returns `Err(PackError::Cancelled)`.
 pub fn pack_file(
     input: &Path,
     output: &Path,
@@ -89,10 +78,6 @@ pub fn pack_file(
     pack_file_with_vision(input, None, output, opts, progress)
 }
 
-/// Stream-pack a text model and optional `mmproj` vision encoder GGUF into a single `.aegon` v1 archive.
-///
-/// When `vision` is `None`, the output is byte-identical to [`pack_file`]. When `vision` is `Some`,
-/// the vision file is opened and checked against the text model before any output bytes are written.
 pub fn pack_file_with_vision(
     input: &Path,
     vision: Option<&Path>,

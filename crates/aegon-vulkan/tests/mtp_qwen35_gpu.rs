@@ -1,15 +1,3 @@
-//! Synthetic (no-model-files) and real-model GPU vs CPU tests for `Qwen35MtpVulkanDrafter`.
-//!
-//! Covers:
-//! 1. Synthetic small drafter + own Q8_G32 KV cache: `kv_len` = 0, 1, 63, 64, 65, 256, 600,
-//!    `k` = 1..=8, `Q8G32` and `Q4G32`, batched `commit` inside `draft()`, `rollback`,
-//!    Turn 2 + `reset()`, image position offsets (`rope_offset`), and shortlist + extra gathered set.
-//! 2. Target `lm_head` + embed fetch across Q4_G32, Q3_G32, Q2_G32, Q2_G64, multi-chunk slabs,
-//!    Hadamard rotation (`had_log2 = 6`), and gathered `extra_head` across chunk boundaries.
-//! 3. Real Qwen3.5-2B (`Q4_K_M.gguf` and `q3_m.aegon`) and Qwen3.5-4B (`Q4_K_M.gguf`):
-//!    3 prompts (>= 60 positions) comparing CPU vs GPU across Q4/Q8 weights, 32K/64K shortlist,
-//!    and extra gathered set on/off, plus Turn 2 and reset parity.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -105,7 +93,6 @@ fn build_synthetic_qwen_safetensors(
     let kv_dim = cfg.num_key_value_heads * hd;
 
     let mut owned: Vec<(String, SafetensorDtype, Vec<usize>, Vec<u8>)> = Vec::new();
-    // Norms are zero-centered in Qwen3.5 safetensors (runtime adds +1.0).
     push_f32_tensor(&mut rng, &mut owned, "mtp.pre_fc_norm_embedding.weight".into(), vec![h], 0.08, 0.0, false);
     push_f32_tensor(&mut rng, &mut owned, "mtp.pre_fc_norm_hidden.weight".into(), vec![h], 0.08, 0.0, false);
     push_f32_tensor(&mut rng, &mut owned, "mtp.fc.weight".into(), vec![h, 2 * h], 0.05, 0.0, q8_exact);
@@ -165,7 +152,6 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
     let mut f32_ref = Qwen35MtpDrafter::from_parts(cfg.clone(), &mut st_ref, max_ctx, 2).unwrap();
     let st = SafetensorsFile::from_bytes(st_bytes).unwrap();
 
-    // Build structured embedding/lm_head table with clear top-1 margins to avoid random noise ties.
     let mut rng = Rng::new(0x1234_5678);
     let mut flat_emb = vec![0.0f32; vocab * h];
     for tok in 0..vocab {
@@ -249,12 +235,10 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
         (best_t, if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 })
     };
 
-    // Synthetic prompt sequence of 601 tokens + hidden states (covers kv_len 0..600).
     let mut p_rng = Rng::new(0x9876_5432);
     let seq_toks: Vec<u32> = (0..610).map(|i| ((i * 29 + 7) % vocab) as u32).collect();
     let seq_hids: Vec<f32> = (0..610 * h).map(|_| p_rng.f32(0.5)).collect();
 
-    // --- 1. Q8 GPU vs F32 CPU reference across kv_len = [0, 1, 63, 64, 65, 256, 600] & k = 1..=8 ---
     let mut gpu_q8 = make_gpu(MtpQuantFormat::Q8G32, vocab, false);
 
     for &kv_len in &[0usize, 1, 63, 64, 65, 256, 600] {
@@ -262,7 +246,6 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
         gpu_q8.reset();
 
         if kv_len > 0 {
-            // Batched prompt fill on GPU (exercises >64 staging chunking at kv_len=65, 256, 600!).
             gpu_q8
                 .prefill_prompt(
                     &seq_toks[..kv_len + 1],
@@ -329,7 +312,6 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
                 )
                 .unwrap();
 
-            // Draft commits step 0 and discards speculative steps 1..k.
             assert_eq!(gpu_q8.kv_len(), kv_len + 1);
 
             let (rl2, max_abs) = rel_l2(&gpu_last_h, &nxt_h);
@@ -347,7 +329,6 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
                 );
             }
             if k == 1 {
-                // Q8_G32 KV quantization introduces ~1e-3 relative error on attention V, very tight.
                 assert!(
                     rl2 < 5e-3 && max_abs < 3e-2,
                     "[Q8 kv_len={kv_len} k=1] hidden mismatch vs F32 ref: rel_l2={rl2:.4e} max_abs={max_abs:.4e}"
@@ -357,18 +338,15 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
         eprintln!("[synthetic Q8] kv_len={kv_len}: PASS across k=1..=8");
     }
 
-    // --- 2. Batched commit inside draft(), rollback, Turn 2, and reset() (both Q8 and Q4!) ---
     for &fmt in &[MtpQuantFormat::Q8G32, MtpQuantFormat::Q4G32] {
         let mut d_live = make_gpu(fmt, vocab, false);
         let mut d_fresh = make_gpu(fmt, vocab, false);
 
-        // Turn 1 prefill (10 tokens -> 9 KV slots)
         d_live
             .prefill_prompt(&seq_toks[..10], &seq_hids[..10 * h], usize::MAX)
             .unwrap();
         assert_eq!(d_live.kv_len(), 9);
 
-        // Round 1: draft k=4 -> keeps slot 9 (kv_len=10), then commit 3 accepted -> queued!
         let (mut g1, mut p1) = (Vec::new(), Vec::new());
         d_live
             .draft(seq_toks[10], &seq_hids[9 * h..10 * h], 4, &mut g1, &mut p1)
@@ -379,11 +357,9 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
         d_live
             .commit(&seq_toks[11..14], &seq_hids[10 * h..13 * h])
             .unwrap();
-        // Commit must be queued (0 GPU submits yet!)
         assert_eq!(d_live.kv_len(), 13);
         assert_eq!(d_live.gpu_kv_len(), 10);
 
-        // Roll back 1 slot inside pending queue, then re-commit it
         d_live.rollback(12);
         assert_eq!(d_live.kv_len(), 12);
         assert_eq!(d_live.gpu_kv_len(), 10);
@@ -392,7 +368,6 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
             .unwrap();
         assert_eq!(d_live.kv_len(), 13);
 
-        // Round 2: draft k=3 batches those 3 pending commits + step 0 into ONE submit -> gpu_kv_len == 14
         let (mut g2, mut p2) = (Vec::new(), Vec::new());
         d_live
             .draft(seq_toks[14], &seq_hids[13 * h..14 * h], 3, &mut g2, &mut p2)
@@ -400,7 +375,6 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
         assert_eq!(d_live.kv_len(), 14);
         assert_eq!(d_live.gpu_kv_len(), 14);
 
-        // Turn 2 contiguous commit (8 new prompt tokens) -> queued, flushed on next draft!
         d_live
             .commit(&seq_toks[15..23], &seq_hids[14 * h..22 * h])
             .unwrap();
@@ -413,7 +387,6 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
         assert_eq!(d_live.kv_len(), 23);
         assert_eq!(d_live.gpu_kv_len(), 23);
 
-        // Compare bit-identical KV state & next draft against fresh drafter fed 0..24 at once!
         d_fresh
             .prefill_prompt(&seq_toks[..24], &seq_hids[..24 * h], usize::MAX)
             .unwrap();
@@ -432,7 +405,6 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
             .unwrap();
         assert_eq!(g_live_next, g_fresh_next, "[{fmt:?}] next draft ids differ after Turn 2");
 
-        // Test reset(): after reset(), re-running Turn 1 must be bit-identical to original Turn 1!
         d_live.reset();
         assert_eq!(d_live.kv_len(), 0);
         assert_eq!(d_live.rope_offset(), 1);
@@ -454,10 +426,9 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
         eprintln!("[synthetic {fmt:?}] batched commit + rollback + Turn 2 + reset: PASS");
     }
 
-    // --- 3. Image position offsets (rope_offset > 1) ---
     {
         let mut gpu_img = make_gpu(MtpQuantFormat::Q8G32, vocab, false);
-        let first_pos = 120usize; // e.g., 120 image tokens preceded a 6-token text tail
+        let first_pos = 120usize;
         gpu_img
             .prefill_prompt_window(
                 &seq_toks[..20],
@@ -503,13 +474,10 @@ fn synthetic_gpu_matches_cpu_kv_lens_k1_to_8_commit_turn2_reset_and_rope_offset(
         eprintln!("[synthetic image rope_offset=121] PASS: {gpu_ids:?}");
     }
 
-    // --- 4. Shortlist prefix + gathered extra set (extra_ids >= shortlist_n) ---
     {
         let prefix_n = 256usize;
-        // Pick a high token ID >= prefix_n and boost its row strongly so it wins argmax if in extra_ids.
         let mut boosted_emb = flat_emb.clone();
         let high_tok = 777u32;
-        // Compute what hidden state step 0 produces, then align row 777 with that direction!
         let mut probe_gpu = make_gpu(MtpQuantFormat::Q8G32, vocab, false);
         let mut probe_h = vec![0.0f32; h];
         let (mut tmp_i, mut tmp_p) = (Vec::new(), Vec::new());
@@ -579,7 +547,7 @@ fn target_head_and_embed_all_quant_formats_and_hadamard() {
 
     let h = 128usize;
     let vocab = 128usize;
-    let prefix_n = 64usize; // split across 2 chunks: [0..64) and [64..128), extra_ids in chunk 1!
+    let prefix_n = 64usize;
     let cfg = Qwen35MtpConfig {
         vocab_size: vocab,
         hidden_size: h,
@@ -778,7 +746,6 @@ fn target_head_and_embed_all_quant_formats_and_hadamard() {
         )
         .unwrap();
 
-        // Prefill includes tokens from BOTH chunks (3, 12, 44 in chunk 0; 70, 95 in chunk 1!).
         gpu.prefill_prompt(&prompt_toks, &prompt_hids, usize::MAX).unwrap();
         assert_eq!(gpu.extra_ids(), &[70, 95]);
 
@@ -794,7 +761,6 @@ fn target_head_and_embed_all_quant_formats_and_hadamard() {
         )
         .unwrap();
 
-        // Run F32 reference with exact dequantized table and same shortlist (0..64 U {70, 95}).
         f32_ref.reset();
         let deq_embed = |tok: u32, out: &mut [f32]| -> Result<(), String> {
             out.copy_from_slice(&deq_table[tok as usize * h..(tok as usize + 1) * h]);
@@ -890,15 +856,14 @@ fn eval_real_model(
     let max_ctx = 2048usize;
     let model = Arc::new(Qwen35VulkanModel::load(ws.clone(), max_ctx).unwrap());
     let h = model.cfg.hidden_size;
-    let gen_steps = 40usize; // 40 positions x 3 prompts => 3 * (40 - 8) = 96 full k=8 positions!
+    let gen_steps = 40usize;
 
-    // 1. Collect ground-truth target traces (prompt tokens, prefill hidden window, generated tokens & hiddens).
     struct PromptTrace {
         prompt_ids: Vec<u32>,
         first_pos: usize,
         prefill_h: Vec<f32>,
-        gen_toks: Vec<u32>,     // len = gen_steps + 1 (tok_0 from prefill + gen_steps decoded)
-        gen_hids: Vec<Vec<f32>>, // gen_hids[i] produced gen_toks[i]
+        gen_toks: Vec<u32>,
+        gen_hids: Vec<Vec<f32>>,
     }
 
     let mut traces = Vec::with_capacity(prompts.len());
@@ -937,7 +902,6 @@ fn eval_real_model(
     }
     drop(sess);
 
-    // 2. Run CPU reference (FastQwen35MtpDrafter: Q8_G32 + 64K + extra), cached by trace + oracle hash.
     let mut trace_hasher = Sha256::new();
     for tr in &traces {
         trace_hasher.update(&(tr.prompt_ids.len() as u64).to_le_bytes());
@@ -1057,7 +1021,6 @@ fn eval_real_model(
         "  CPU Q8+64K+extra : P1={cpu_p1:5.2}%  K3={cpu_k3_pct:5.2}% ({cpu_k3_mean:.3})  K5={cpu_k5_mean:.3}  K8={cpu_k8_mean:.3}"
     );
 
-    // 3. Sweep GPU configs: Q8 vs Q4 (and Q4_MSE), 32K vs 64K, extra on vs off.
     let configs: &[(&str, MtpQuantFormat, usize, bool)] = &[
         ("Q8 + 64K + extra", MtpQuantFormat::Q8G32, 65_536, true),
         ("Q8 + 64K (no ex)", MtpQuantFormat::Q8G32, 65_536, false),
@@ -1125,9 +1088,7 @@ fn eval_real_model(
         let k8_m = ev.acc_k8 as f64 / n;
         let dk3 = k3_pct - cpu_k3_pct;
         let bpt_mb = gpu.estimated_bytes_per_token() as f64 / 1e6;
-        // Phone 50 GB/s bandwidth model: draft_ms/tok = bytes / 50e9 * 1000
         let est_draft_ms = bpt_mb / 50.0;
-        // Batched commit of avg accepted tokens reads fc+k+v (~25% of layer weight bytes) once per round.
         let est_commit_ms = (gpu.weight_vram_bytes() as f64 * 0.25 / 1e6) / 50.0;
         let tps_k3 = (1.0 + k3_m) / ((est_target_b4_ms + 3.0 * est_draft_ms + est_commit_ms) / 1000.0);
         let tps_k5 = (1.0 + k5_m) / ((est_target_b6_ms + 5.0 * est_draft_ms + est_commit_ms) / 1000.0);
@@ -1143,10 +1104,6 @@ fn eval_real_model(
         }
     }
 
-    // Matching-config GPU (Q8 + 64K + extra) must closely agree with CPU on top-1 and K=3.
-    // On `.aegon` checkpoints both share identical `lm_head` weights (tight ±1.5 pp); on `.gguf`
-    // CPU reads 6.56-bpw Q6_K while GPU borrows target's 4.50-bpw Q4_G32 `lm_chunks` (±3.5 pp per
-    // model, checked to ±1.5 pp mean across all checkpoints by the caller).
     let is_aegon = model_path.ends_with(".aegon");
     let min_delta = if is_aegon { -1.5 } else { -3.5 };
     assert!(
@@ -1158,7 +1115,6 @@ fn eval_real_model(
         "[{label}] GPU Q8+64K+extra ΔK3={q8_64k_delta:+.2} pp outside [{min_delta:+.1}, +3.5] pp vs CPU"
     );
 
-    // 4. Verify Turn 2 and reset() on the real model!
     {
         let mut gpu = Qwen35MtpVulkanDrafter::load_for_target(
             draft_dir,
@@ -1175,7 +1131,6 @@ fn eval_real_model(
         let (mut t1_ids, mut t1_p) = (Vec::new(), Vec::new());
         gpu.draft(tr0.gen_toks[0], &tr0.gen_hids[0], 3, &mut t1_ids, &mut t1_p)
             .unwrap();
-        // Simulate Turn 2 contiguous commit + draft
         let mut flat_h = Vec::with_capacity(2 * h);
         flat_h.extend_from_slice(&tr0.gen_hids[1]);
         flat_h.extend_from_slice(&tr0.gen_hids[2]);
@@ -1186,7 +1141,6 @@ fn eval_real_model(
         assert_eq!(t2_ids.len(), 3);
         assert!(t2_p.iter().all(|&p| p > 0.0 && p <= 1.0));
 
-        // Reset and replay Turn 1 -> must produce exact same Turn 1 draft!
         gpu.reset();
         gpu.prefill_prompt_window(&tr0.prompt_ids, tr0.first_pos, win_toks, &tr0.prefill_h, true)
             .unwrap();
@@ -1201,10 +1155,6 @@ fn eval_real_model(
 
 #[test]
 fn real_qwen35_2b_and_4b_ablation_and_acceptance_parity() {
-    // Estimated S24 Ultra (Adreno 750) target step times for expected tok/s ranking:
-    // Qwen3.5-2B Q4 (~1.28 GB): ~30 ms plain, ~40 ms B=4, ~47 ms B=6
-    // Qwen3.5-2B Q3 (~0.97 GB): ~25 ms plain, ~34 ms B=4, ~40 ms B=6
-    // Qwen3.5-4B Q4 (~2.74 GB): ~62 ms plain, ~82 ms B=4, ~96 ms B=6
     let mut deltas = Vec::new();
     if let Some(d) = eval_real_model(
         "Qwen3.5-2B-Q4_K_M",

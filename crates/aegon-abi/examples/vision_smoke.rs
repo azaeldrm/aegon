@@ -1,12 +1,3 @@
-//! Vision checks for a phone that has text models but no vision files, so nothing large is copied:
-//!
-//! - `embed <vision.aegon|mmproj.gguf> <image.ppm> <out.emb> [max_tokens]`: on a computer, encode an
-//!   image and save the result (about 2 MB).
-//! - `splice <text model> <in.emb> <vulkan|hexagon|hybrid> <dsp_dir> <question>`: on the phone,
-//!   answer a question about that image.
-//! - `encoder <gemma|qwen|mmproj.gguf> <scratch dir>`: on the phone, build a full-size encoder with made-up
-//!   weights, time it on the GPU and compare its output with the CPU encoder.
-
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -73,7 +64,6 @@ fn argmax(v: &[f32]) -> u32 {
     (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap_or(0) as u32
 }
 
-/// The two calls `answer` needs, shared by single sessions and `HybridSession`.
 trait Chat {
     fn prefill(&mut self, spans: &[PrefillSpan<'_>]) -> Result<u32, String>;
     fn step(&mut self, token: u32) -> Result<u32, String>;
@@ -168,13 +158,11 @@ fn answer(chat: &mut dyn Chat, tok: &AegonTokenizer, gemma: bool, image: &ImageE
     Ok(())
 }
 
-/// A vision GGUF with the real tensor shapes and repeatable random weights.
 fn write_synthetic(path: &Path, gemma: bool) -> Res<()> {
     let (h, ff, layers, heads, out) = if gemma { (768, 3072, 16, 12, 1536) } else { (1024, 4096, 24, 16, 2048) };
-    // (name, dims with the fastest first, half precision, scale: random in -scale..scale, or if <= 0 all equal to 1 + scale)
     let mut tensors: Vec<(String, Vec<usize>, bool, f32)> = Vec::new();
     let mut add = |n: String, d: &[usize], half: bool, s: f32| tensors.push((n, d.to_vec(), half, s));
-    let unit = |inputs: usize| (3.0 / inputs as f32).sqrt(); // keeps activations near unit size
+    let unit = |inputs: usize| (3.0 / inputs as f32).sqrt();
     add("v.patch_embd.weight".into(), &[16, 16, 3, h], true, unit(768));
     if gemma {
         add("v.position_embd.weight".into(), &[h, 10240, 2], false, 0.1);
@@ -210,8 +198,6 @@ fn write_synthetic(path: &Path, gemma: bool) -> Res<()> {
             }
         }
         if gemma {
-            // Small Q/K norms: with random weights, sharper attention turns tiny rounding differences
-            // into different outputs, which real weights don't do.
             for (n, d, s) in [("attn_q_norm", h / heads, -0.75), ("attn_k_norm", h / heads, -0.75), ("attn_post_norm", h, 0.0), ("ffn_post_norm", h, 0.0)] {
                 blk(&format!("{n}.weight"), &[d], false, s);
             }
@@ -247,7 +233,7 @@ fn write_synthetic(path: &Path, gemma: bool) -> Res<()> {
         text(&mut head, name);
         head.extend((dims.len() as u32).to_le_bytes());
         dims.iter().for_each(|&d| head.extend((d as u64).to_le_bytes()));
-        head.extend((*half as u32).to_le_bytes()); // GGML types: 0 = F32, 1 = F16
+        head.extend((*half as u32).to_le_bytes());
         head.extend((offset as u64).to_le_bytes());
         offset += size(dims, *half).next_multiple_of(32);
     }
@@ -281,7 +267,6 @@ fn encoder(family: &str, dir: &Path) -> Res<()> {
         file => VisionWeights::open_gguf(Path::new(file))?,
     };
     let gemma = weights.cfg.arch == VisionArch::Gemma4;
-    // The size the app uses for a 4:3 photo: 266 tokens for Gemma, 475 for Qwen.
     let (w, h) = if gemma { (912, 672) } else { (800, 608) };
     let pixels: Vec<f32> = (0..3 * w * h)
         .map(|i| {
@@ -313,7 +298,7 @@ fn encoder(family: &str, dir: &Path) -> Res<()> {
     };
     let worst = got.data.chunks(got.dim).zip(want.data.chunks(want.dim)).map(|(a, b)| cos(a, b)).fold(1.0, f64::min);
     let _ = std::fs::remove_file(&synthetic);
-    let ok = worst > 0.999; // also false for NaN
+    let ok = worst > 0.999;
     println!("[{family}] GPU vs CPU: worst token cosine {worst:.6} {}", if ok { "PASS" } else { "FAIL" });
     if ok { Ok(()) } else { Err("GPU and CPU encoders disagree".into()) }
 }

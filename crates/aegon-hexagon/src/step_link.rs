@@ -1,31 +1,18 @@
-//! One long FastRPC call that runs many single-token 35B steps from a mailbox in shared memory.
-//!
-//! A FastRPC call costs about 0.2 ms besides the DSP's own work, and a 35B token needs about 43 of them.
-//! Here a background thread sits in one call (Method 27) while the session writes requests to the mailbox
-//! and spins on the answer. The DSP side is `dsp/aegon_dsp/step_link.inc`.
-//!
-//! The CPU and DSP caches are not assumed to be coherent: each side writes back what it wrote and drops
-//! its copy of what it is about to read.
-
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const METHOD_STEP_LINK_SERVE: u32 = 27;
-/// The DSP leaves the call after this long without a request (20 ms at 19.2 MHz), so a pause between
-/// answers costs no power. The next request starts a new call.
 const IDLE_TICKS: u32 = 384_000;
 const STOP: u32 = u32::MAX;
 const MAX_SYNC: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(5);
-/// What the DSP answers to an unknown method; `StepLink::new` uses it to check that the link works.
 const RC_UNKNOWN_METHOD: i32 = -99;
 
 pub const STEP_BYTES: usize = 508;
 pub const ROUTE_BYTES: usize = 128;
 
-/// Mirrors `step_link_t` in `step_link.inc`.
 #[repr(C, align(128))]
 pub struct StepLinkMem {
     cmd_seq: AtomicU32,
@@ -89,12 +76,11 @@ const _: () = {
     );
 };
 
-/// Write the CPU's cached copy of `[ptr, ptr + len)` back to memory.
 pub fn cache_write_back(ptr: *const u8, len: usize) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: cache maintenance does not change memory contents; the caller owns the range.
     unsafe {
-        let mut p = ptr as usize & !63; // 64-byte lines on every Armv9 core
+        let mut p = ptr as usize & !63;
         while p < ptr as usize + len {
             std::arch::asm!("dc cvac, {}", in(reg) p, options(nostack, preserves_flags));
             p += 64;
@@ -105,7 +91,6 @@ pub fn cache_write_back(ptr: *const u8, len: usize) {
     let _ = (ptr, len);
 }
 
-/// Drop the CPU's cached copy of a range the DSP wrote. The CPU must not have unwritten changes in it.
 fn cache_invalidate(ptr: *const u8, len: usize) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: as above; user space only has "clean and invalidate", which is safe on clean lines.
@@ -124,9 +109,7 @@ fn cache_invalidate(ptr: *const u8, len: usize) {
 
 #[derive(Default)]
 struct Control {
-    /// Start serving, with this as the last finished sequence number.
     start: Option<u32>,
-    /// True while the worker thread is actively inside `serve(...)` (Method 27).
     in_serve: bool,
     quit: bool,
     error: Option<String>,
@@ -140,7 +123,6 @@ struct Shared {
     serving: AtomicBool,
 }
 
-/// Runs the serving call. Argument: `{ mailbox DSP address, last finished seq, idle limit }`.
 pub type ServeFn = Box<dyn Fn([u32; 3]) -> Result<(), String> + Send>;
 
 pub struct StepLink {
@@ -154,9 +136,6 @@ pub struct StepLink {
 unsafe impl Send for StepLink {}
 
 impl StepLink {
-    /// `mem` must be zeroed memory that outlives the link and is mapped on the DSP at `dsp_va`.
-    /// Checks the link with an empty request.
-    // SAFETY: `mem` must be valid for reads and writes, and nothing else may use it.
     pub unsafe fn new(mem: *mut StepLinkMem, dsp_va: u32, serve: ServeFn) -> Result<Self, String> {
         cache_write_back(mem.cast(), std::mem::size_of::<StepLinkMem>());
         let shared = Arc::new(Shared::default());
@@ -206,17 +185,11 @@ impl StepLink {
         self.shared.wake.notify_one();
     }
 
-    /// True if a Method 27 serving call is currently active or queued to start.
     #[inline]
     pub fn is_serving(&self) -> bool {
         self.shared.serving.load(Ordering::Acquire)
     }
 
-    /// Stop any active Method 27 serving call and wait until it has returned, while keeping the
-    /// worker thread and mapped mailbox alive for future `post()` calls.
-    ///
-    /// Prevents concurrent overlapping FastRPC invokes on the same `dsp_handle` when transitioning
-    /// from single-token `step_link` decode to other DSP methods (Method 3/6/8/10/12/16/31).
     pub fn pause(&mut self) -> Result<(), String> {
         {
             let mut c = self.shared.control.lock().unwrap();
@@ -254,9 +227,6 @@ impl StepLink {
         Ok(())
     }
 
-    /// Send a request without waiting. `sync_va` are the DSP addresses of expert slots the CPU has
-    /// refilled; the caller has already written them back with `cache_write_back`.
-    /// Uses a single uniform `sync_bytes` length for all slots (`sync_len_128` zeroed on every post).
     pub fn post(
         &mut self,
         method: u32,
@@ -268,9 +238,6 @@ impl StepLink {
         self.post_inner(method, step, aux, sync_va, sync_bytes, [0u16; MAX_SYNC])
     }
 
-    /// Send a request with explicit per-slot sync lengths (`sync_lens[i]`), rounded UP to 128-byte
-    /// units and validated against `slot_strides[i]` so the DSP never invalidates past a slot's slab.
-    /// Writes all 16 `sync_len_128` entries on every post (0 for unused slots).
     pub fn post_with_sync_lens(
         &mut self,
         method: u32,
@@ -353,7 +320,6 @@ impl StepLink {
         Ok(())
     }
 
-    /// Make the written request visible, sequence number last.
     fn publish(&mut self) {
         self.seq = self.seq.wrapping_add(1);
         cache_write_back(self.mem.cast(), std::mem::offset_of!(StepLinkMem, done_seq));
@@ -381,7 +347,6 @@ impl StepLink {
                 continue;
             }
             if !self.shared.serving.load(Ordering::Acquire) && !self.finished() {
-                // The call ended before it saw this request: it was idle too long, or it failed.
                 if let Some(e) = self.shared.control.lock().unwrap().error.take() {
                     return Err(format!("step link: {e}"));
                 }
@@ -395,7 +360,6 @@ impl StepLink {
         Ok(unsafe { (*self.mem).rc })
     }
 
-    /// Wait for the request sent last. `h_out` gets the first floats of the step's hidden output.
     pub fn wait(
         &mut self,
         stats: &mut [u64; 4],
@@ -451,7 +415,6 @@ pub(crate) struct RecordedStepLinkReq {
     pub step: [u8; STEP_BYTES],
 }
 
-/// Test-only stand-in for `op_step_link_serve` that records every request posted over `StepLink`.
 #[cfg(test)]
 pub(crate) fn fake_dsp_recorder(
     mem: usize,
@@ -502,7 +465,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    /// A stand-in for `op_step_link_serve`: adds the step's first byte to `aux` and returns it in `h_out`.
     fn fake_dsp(mem: usize, calls: Arc<AtomicUsize>, idle: Duration) -> ServeFn {
         Box::new(move |[va, mut last, _]| {
             assert_eq!(va, 0x1000);
@@ -577,7 +539,6 @@ mod tests {
         let mut mem = mailbox();
         let p: *mut StepLinkMem = &mut *mem;
         let calls = Arc::new(AtomicUsize::new(0));
-        // The pause is close to the idle limit, so requests also land while the call is ending.
         let idle = Duration::from_micros(200);
         let mut link = unsafe { StepLink::new(p, 0x1000, fake_dsp(p as usize, calls.clone(), idle)) }.unwrap();
         run_steps(&mut link, 1000, Duration::from_micros(150));
@@ -618,7 +579,6 @@ mod tests {
         let mut oversized = vec![0.0f32; 4 * 2048 + 1];
         let err = link.wait(&mut stats, None, &mut oversized).unwrap_err();
         assert!(err.contains("exceeds mailbox capacity"), "unexpected err: {err}");
-        // Link remains healthy for subsequent properly sized waits.
         run_steps(&mut link, 2, Duration::ZERO);
     }
 }

@@ -1,45 +1,12 @@
-//! Backend-agnostic Zipf/frequency-aware MoE expert cache slot policy.
-//!
-//! This module manages **slot allocation, eviction, epoch pinning, grouped-batch CSR planning,
-//! speculative prefetch reservation, and RAM budget/slab sizing** without owning any device or
-//! host buffer memory. Backends (Vulkan SSBO slabs, Hexagon FastRPC `rpcmem` slabs, CPU) map
-//! each `slot: usize` in `0..capacity` to their own `(slab_idx, byte_off)` or `(ptr, dsp_va)`.
-//!
-//! # Eviction policy: Frequency-Filtered Segmented LRU (TinyLFU-SLRU)
-//! - Slots are partitioned into two O(1) intrusive doubly-linked lists in a flat arena (zero
-//!   heap allocation on the hot path after construction):
-//!   - **Probation** (~12–15% of slots, at least `max(2 * top_k, 16)` clamped to `capacity`):
-//!     receives cold misses and speculative prefetches. Single-use experts cycle through
-//!     probation without disturbing hot experts.
-//!   - **Protected** (~85–88% of slots): holds repeatedly accessed hot experts.
-//! - A compact decayed frequency table tracks access counts per `(layer, expert)` (exact `Vec<u8>`
-//!   when `num_layers * num_experts <= 262_144`, otherwise a fixed-size 4-row Count-Min Sketch),
-//!   periodically halved so the policy adapts to phase shifts while preserving Zipf hot sets.
-//! - Promotions from Probation to Protected duel against Protected's LRU tail by frequency
-//!   (rejuvenating Protected's tail if it is strictly hotter), and victim selection inspects a
-//!   small tail window in Probation to avoid evicting recently demoted hot experts.
-//!
-//! # Epoch pinning & prefetch safety
-//! - Every `plan_single` / `plan_grouped` call advances `epoch` and pins every slot touched by
-//!   that plan so later misses in the same plan never evict a sibling hit or miss slot.
-//! - `prefetch_reserve` only evicts from `Free` or unpinned `Ready` slots in `Probation` (never
-//!   `Protected`, never `pin_epoch == current_epoch`, never `SlotState::Prefetching`).
-//! - Slots in `SlotState::Prefetching` are never evicted until the caller calls
-//!   `prefetch_complete(slot)` or `prefetch_cancel(slot)`, guaranteeing zero data races between
-//!   background prefetch workers and demand execution.
-
 use std::fmt;
 
 const NONE_IDX: u32 = u32::MAX;
-const DIRECT_KEY_LIMIT: usize = 1 << 18; // 262,144 keys (1 MiB index + 256 KiB freq table)
+const DIRECT_KEY_LIMIT: usize = 1 << 18;
 const VICTIM_SCAN_WINDOW: usize = 4;
 
-/// Default auto-sizing hard ceiling on hosts with large RAM (8 GiB).
 pub const AUTO_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024 * 1024;
-/// Fallback auto-sizing budget when `/proc/meminfo` is unavailable (1.5 GiB).
 pub const FALLBACK_CACHE_BYTES: usize = 1536 * 1024 * 1024;
 
-/// Strongly-typed MoE expert identifier supporting > 4096 experts and > 4096 layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExpertKey {
     pub layer: u32,
@@ -61,34 +28,18 @@ impl ExpertKey {
     }
 }
 
-/// Lifecycle state of a cache slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotState {
-    /// Slot is free and holds no expert.
     Empty,
-    /// Slot holds valid, ready-to-read expert weights.
     Ready,
-    /// Slot was reserved via `prefetch_reserve` and an async fill is in progress.
-    /// Consumers must wait on the corresponding prefetch job before reading, and the slot
-    /// cannot be evicted until `prefetch_complete` or `prefetch_cancel` is called.
     Prefetching,
 }
 
-/// Per-expert result of `ExpertCache::plan_single`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotDecision {
-    /// Expert is already resident and ready in `slot`.
     Hit(usize),
-    /// Expert is currently being prefetched into `slot`. Caller must wait on the prefetch
-    /// job before reading `slot`, then call `prefetch_complete(slot)` (or fill synchronously
-    /// on cancel/error).
     PrefetchPending(usize),
-    /// Expert missed; `slot` has been reserved and pinned for the current epoch.
-    /// Caller must load `(layer, expert)` weights into `slot` before executing it.
     Miss(usize),
-    /// Duplicate expert ID within the same `plan_single` call whose first occurrence was
-    /// `Miss(slot)`. Caller must execute it after `slot` is filled, without issuing a second
-    /// copy job.
     DuplicateMiss(usize),
 }
 
@@ -126,7 +77,6 @@ impl SlotDecision {
     }
 }
 
-/// Aggregate counts returned by `ExpertCache::plan_single`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SinglePlanSummary {
     pub hits: usize,
@@ -134,8 +84,6 @@ pub struct SinglePlanSummary {
     pub misses: usize,
 }
 
-/// Record of a `Ready` expert evicted from a T1 slot so callers (e.g. T2 RAM tier)
-/// can demote its bytes before the slot is overwritten.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvictedSlot {
     pub slot: usize,
@@ -143,7 +91,6 @@ pub struct EvictedSlot {
     pub freq: u8,
 }
 
-/// One routed `(token, expert, weight)` entry for `ExpertCache::plan_grouped`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpertAssignment {
     pub token: u32,
@@ -151,57 +98,37 @@ pub struct ExpertAssignment {
     pub weight: f32,
 }
 
-/// Cache status of a unique expert group in `GroupedPlan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupStatus {
-    /// Already cached and ready in `slot`.
     Hit,
-    /// Currently being prefetched into `slot`; wait on prefetcher before reading.
     PrefetchPending,
-    /// Missed; `slot` has been reserved and pinned for this epoch; caller must fill before reading.
     Miss,
 }
 
-/// One unique expert group produced by `ExpertCache::plan_grouped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertGroup {
     pub expert: u32,
     pub slot: usize,
     pub status: GroupStatus,
-    /// Start offset into `GroupedPlan::tokens` and `GroupedPlan::weights`.
     pub tok_offset: u32,
-    /// Number of tokens routed to `expert` in this batch.
     pub tok_count: u32,
 }
 
-/// Reusable CSR-style output buffer for `ExpertCache::plan_grouped`.
-///
-/// Construct once via `GroupedPlan::with_capacity(num_experts, max_assignments)` and reuse
-/// across layers and batches for zero per-call heap allocations on the hot path.
 #[derive(Debug, Default)]
 pub struct GroupedPlan {
-    /// Unique experts referenced in this layer's batch.
     pub groups: Vec<ExpertGroup>,
-    /// Indices into `groups` whose status is `GroupStatus::Hit`.
     pub hit_groups: Vec<usize>,
-    /// Indices into `groups` whose status is `GroupStatus::PrefetchPending`.
     pub pending_groups: Vec<usize>,
-    /// Indices into `groups` whose status is `GroupStatus::Miss`.
     pub miss_groups: Vec<usize>,
-    /// Flat CSR array of token indices (length == `assignments.len()`).
     pub tokens: Vec<u32>,
-    /// Flat CSR array of routing weights parallel to `tokens`.
     pub weights: Vec<f32>,
-    // Internal reusable scratch for O(N) counting-sort CSR build.
     eid_to_grp: Vec<u32>,
     counts: Vec<u32>,
     write_pos: Vec<u32>,
-    // Fallback scratch when expert IDs exceed DIRECT_KEY_LIMIT.
     order_scratch: Vec<usize>,
 }
 
 impl GroupedPlan {
-    /// Pre-allocate scratch buffers for up to `num_experts` and `max_assignments` (`B * top_k`).
     pub fn with_capacity(num_experts: usize, max_assignments: usize) -> Self {
         let max_groups = num_experts.min(max_assignments.max(1));
         let eid_len = if num_experts <= DIRECT_KEY_LIMIT {
@@ -223,14 +150,12 @@ impl GroupedPlan {
         }
     }
 
-    /// Token indices routed to `grp`.
     #[inline]
     pub fn group_tokens(&self, grp: &ExpertGroup) -> &[u32] {
         let s = grp.tok_offset as usize;
         &self.tokens[s..s + grp.tok_count as usize]
     }
 
-    /// Routing weights parallel to `group_tokens(grp)`.
     #[inline]
     pub fn group_weights(&self, grp: &ExpertGroup) -> &[f32] {
         let s = grp.tok_offset as usize;
@@ -238,8 +163,6 @@ impl GroupedPlan {
     }
 }
 
-/// Optional access trace (`AEGON_MOE_TRACE=<path>`): one line per planned layer (`S`/`G`, layer,
-/// unique experts) and per predicted expert (`P`, layer, expert). Replayed by `examples/moe_sim.rs`.
 fn trace(kind: char, layer: usize, experts: impl Iterator<Item = u32>) {
     use std::io::Write;
     static OUT: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> =
@@ -257,13 +180,11 @@ fn trace(kind: char, layer: usize, experts: impl Iterator<Item = u32>) {
         let _ = write!(w, " {e}");
     }
     let _ = writeln!(w);
-    // Statics are never dropped, so flush once per token.
     if layer + 1 == 40 {
         let _ = w.flush();
     }
 }
 
-/// Cumulative cache statistics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub hits: u64,
@@ -312,20 +233,15 @@ impl CacheStats {
     }
 }
 
-/// Errors returned by `ExpertCache` planning operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheError {
-    /// Output slice length passed to `plan_single` does not match `experts.len()`.
     OutputLenMismatch { expected: usize, got: usize },
-    /// Cache has fewer evictable slots than the number of distinct uncached experts
-    /// required in a single pinned epoch (including slots held by in-flight prefetches).
     InsufficientCapacity {
         needed_misses: usize,
         available_evictable: usize,
         capacity: usize,
         inflight_prefetches: usize,
     },
-    /// Key `(layer, expert)` is outside `(num_layers, num_experts)` configured on the cache.
     KeyOutOfRange {
         layer: usize,
         expert: u32,
@@ -365,15 +281,12 @@ impl fmt::Display for CacheError {
 
 impl std::error::Error for CacheError {}
 
-/// Static configuration for `ExpertCache`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertCacheConfig {
     pub num_layers: usize,
     pub num_experts: usize,
     pub top_k: usize,
     pub capacity: usize,
-    /// Optional explicit probation capacity; if `None`, auto-computed (~12.5% of capacity,
-    /// at least `max(2 * top_k, 16)` clamped to `capacity`).
     pub probation_capacity: Option<usize>,
 }
 
@@ -388,10 +301,6 @@ impl ExpertCacheConfig {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Internal zero-alloc O(1) data structures
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Segment {
@@ -409,14 +318,13 @@ struct SlotNode {
     next: u32,
     pin_epoch: u64,
     prefetched_unused: bool,
-    /// Layer ID for which this slot is prediction-protected (`NONE_IDX` = not protected).
     protected_for_layer: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SegmentList {
-    head: u32, // MRU
-    tail: u32, // LRU
+    head: u32,
+    tail: u32,
     len: usize,
 }
 
@@ -438,14 +346,11 @@ const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Zero-alloc after construction key -> slot index map.
 enum KeyIndex {
-    /// O(1) direct flat table when `num_layers * num_experts <= DIRECT_KEY_LIMIT`.
     Direct {
         table: Vec<u32>,
         num_experts: usize,
     },
-    /// Fixed-capacity open-addressed hash table with backward-shift deletion (no tombstones).
     Hashed {
         entries: Vec<(u64, u32)>,
         mask: usize,
@@ -462,7 +367,6 @@ impl KeyIndex {
                 };
             }
         }
-        // Load factor <= 0.25 guarantees short linear probe chains and zero resizes.
         let size = capacity.saturating_mul(4).next_power_of_two().max(16);
         Self::Hashed {
             entries: vec![(0, NONE_IDX); size],
@@ -568,8 +472,6 @@ impl KeyIndex {
     }
 }
 
-/// Decayed frequency estimator: exact `Vec<u8>` for normal MoE keyspaces, 4-row Count-Min Sketch
-/// for massive keyspaces (> 262,144 layer×expert pairs).
 enum FreqTable {
     Exact {
         counts: Vec<u8>,
@@ -578,7 +480,7 @@ enum FreqTable {
         decay_period: usize,
     },
     Sketch {
-        rows: Vec<u8>, // 4 * width
+        rows: Vec<u8>,
         mask: usize,
         width: usize,
         ops: usize,
@@ -588,8 +490,6 @@ enum FreqTable {
 
 impl FreqTable {
     fn new(num_layers: usize, num_experts: usize, capacity: usize) -> Self {
-        // Decay every ~16 * capacity demand accesses so Zipf skew builds clear separation
-        // while still adapting smoothly to workload shifts.
         let decay_period = capacity.saturating_mul(16).max(1024);
         if let Some(total) = num_layers.checked_mul(num_experts) {
             if total > 0 && total <= DIRECT_KEY_LIMIT {
@@ -709,11 +609,6 @@ impl FreqTable {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ExpertCache
-// ---------------------------------------------------------------------------
-
-/// Backend-agnostic Zipf/frequency-aware MoE expert cache slot policy.
 pub struct ExpertCache {
     num_layers: usize,
     num_experts: usize,
@@ -736,7 +631,6 @@ pub struct ExpertCache {
 }
 
 impl ExpertCache {
-    /// Create a new cache slot policy with `cfg.capacity` slots.
     pub fn new(cfg: ExpertCacheConfig) -> Self {
         let cap = cfg.capacity;
         let prob_cap = if cap == 0 {
@@ -747,11 +641,10 @@ impl ExpertCache {
             cap
         } else {
             let min_prob = cfg.top_k.saturating_mul(2).max(16);
-            let frac_prob = cap / 8; // 12.5% probation, 87.5% protected
+            let frac_prob = cap / 8;
             frac_prob.max(min_prob).min(cap)
         };
         let prot_cap = cap.saturating_sub(prob_cap);
-        // Bounded prediction-protected slot cap so predicted experts can never exhaust the cache.
         let max_pred_protected = if cap <= cfg.top_k.max(1) {
             0
         } else {
@@ -873,9 +766,6 @@ impl ExpertCache {
         slot < self.capacity && self.slots[slot].protected_for_layer != NONE_IDX
     }
 
-    /// Protect an already-resident `(layer, expert)` from eviction until `layer` consumes it
-    /// or [`Self::retire_predicted_for_layer`] retires `layer`. Bounded by `max_pred_protected`
-    /// so prediction protection can never exhaust slots. Returns `true` if protected.
     pub fn protect_predicted(&mut self, layer: usize, expert: u32) -> bool {
         if layer >= self.num_layers || (expert as usize) >= self.num_experts {
             return false;
@@ -890,8 +780,6 @@ impl ExpertCache {
         self.set_pred_protected(slot, layer)
     }
 
-    /// Release eviction protection on all slots protected for `layer`.
-    /// Call right after `layer` finishes planning so unpicked predictions become evictable again.
     pub fn retire_predicted_for_layer(&mut self, layer: usize) -> usize {
         let target = layer as u32;
         let mut retired = 0usize;
@@ -909,7 +797,6 @@ impl ExpertCache {
         retired
     }
 
-    /// Release eviction protection on all prediction-protected slots across all layers.
     pub fn retire_all_predicted(&mut self) -> usize {
         let retired = self.pred_protected_slots.len();
         for slot in self.pred_protected_slots.drain(..) {
@@ -957,15 +844,11 @@ impl ExpertCache {
         self.stats = CacheStats::default();
     }
 
-    /// Evictions recorded during the most recent `plan_single` or `plan_grouped` call.
-    /// Each entry was `SlotState::Ready` immediately before the call and has now been
-    /// reassigned to a demand miss slot (which the caller has not overwritten yet).
     #[inline]
     pub fn last_evictions(&self) -> &[EvictedSlot] {
         &self.last_evictions
     }
 
-    /// Decayed frequency estimate for `key` (0..=255).
     #[inline]
     pub fn freq_estimate(&self, key: ExpertKey) -> u8 {
         if (key.layer as usize) >= self.num_layers || (key.expert as usize) >= self.num_experts {
@@ -989,8 +872,6 @@ impl ExpertCache {
         }
     }
 
-    /// Clear all cached entries and frequency history. Caller must ensure no prefetch
-    /// workers are currently writing to any slot before calling `clear`.
     pub fn clear(&mut self) {
         self.key_index.clear();
         self.freq.clear();
@@ -1021,13 +902,6 @@ impl ExpertCache {
         self.epoch = self.epoch.wrapping_add(1).max(1);
     }
 
-    /// Resize the cache slot table to `new_capacity`, preserving resident `Ready` experts in
-    /// kept slots `0..new_capacity` (maintaining MRU->LRU order and frequency history) while
-    /// marking any experts in dropped slots `>= new_capacity` absent and putting any newly
-    /// added slots `old_capacity..new_capacity` onto the `Free` list.
-    ///
-    /// Caller must cancel/drain all in-flight prefetches before calling `resize_capacity`.
-    /// Returns the number of previously `Ready` experts dropped because their slot was `>= new_capacity`.
     pub fn resize_capacity(&mut self, new_capacity: usize) -> usize {
         debug_assert_eq!(
             self.inflight_prefetches, 0,
@@ -1120,8 +994,6 @@ impl ExpertCache {
             self.push_front(Segment::Protected, slot);
             occupied[slot] = true;
         }
-        // Surviving probation entries stay in MRU->LRU order; any overflow from protected
-        // goes ahead of them at the MRU end of probation so hot experts aren't evicted first.
         for &(slot, key) in surv_prob.iter().rev() {
             let s = &mut self.slots[slot];
             s.key = key;
@@ -1151,7 +1023,6 @@ impl ExpertCache {
         dropped
     }
 
-    /// Check whether `(layer, expert)` is currently cached (either `Ready` or `Prefetching`).
     #[inline]
     pub fn peek(&self, layer: usize, expert: u32) -> Option<(usize, SlotState)> {
         if layer >= self.num_layers || (expert as usize) >= self.num_experts {
@@ -1161,8 +1032,6 @@ impl ExpertCache {
         self.key_index.get(key).map(|s| (s, self.slots[s].state))
     }
 
-    /// Read-only pre-flight check for `plan_single` so multi-pool facades can validate every
-    /// pool before mutating any of them.
     fn check_single_capacity(&self, layer: usize, experts: &[u32]) -> Result<(), CacheError> {
         let mut unique_hits_ready = 0usize;
         let mut unique_misses = 0usize;
@@ -1198,12 +1067,6 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// Plan a single token's selected experts for `layer` with zero heap allocations.
-    ///
-    /// Pass 1 resolves all `Hit` and `PrefetchPending` experts and pins them to the new epoch.
-    /// Pass 2 reserves disjoint victim slots for all unique `Miss` experts (also pinned to this
-    /// epoch). Duplicate expert IDs in `experts` map to `DuplicateMiss(slot)` when missed so
-    /// callers do not issue duplicate copies.
     pub fn plan_single(
         &mut self,
         layer: usize,
@@ -1239,7 +1102,6 @@ impl ExpertCache {
             return Ok(SinglePlanSummary::default());
         }
 
-        // Pre-flight capacity check so errors leave cache state untouched.
         self.check_single_capacity(layer, experts)?;
 
         trace('S', layer, experts.iter().copied());
@@ -1252,7 +1114,6 @@ impl ExpertCache {
 
         let mut summary = SinglePlanSummary::default();
 
-        // Pass 1: resolve all hits and in-flight prefetches and pin them to `cur_epoch`.
         for (i, &eid) in experts.iter().enumerate() {
             let key = ExpertKey::new(layer, eid);
             if let Some(slot) = self.key_index.get(key) {
@@ -1270,18 +1131,15 @@ impl ExpertCache {
                     SlotState::Empty => unreachable!("empty slot present in key_index"),
                 }
             } else {
-                // Sentinel until Pass 2 assigns a victim slot.
                 out[i] = SlotDecision::Miss(usize::MAX);
             }
         }
 
-        // Pass 2: assign disjoint victim slots for misses.
         for (i, &eid) in experts.iter().enumerate() {
             if !matches!(out[i], SlotDecision::Miss(usize::MAX)) {
                 continue;
             }
             let key = ExpertKey::new(layer, eid);
-            // Defensive: duplicate expert ID in the same `experts` slice shares the same slot.
             if let Some(slot) = self.key_index.get(key) {
                 self.slots[slot].pin_epoch = cur_epoch;
                 out[i] = SlotDecision::DuplicateMiss(slot);
@@ -1297,7 +1155,6 @@ impl ExpertCache {
         Ok(summary)
     }
 
-    /// Build CSR groups in `plan` from `assignments` without mutating cache state.
     fn build_grouped_csr(
         num_experts: usize,
         assignments: &[ExpertAssignment],
@@ -1390,7 +1247,6 @@ impl ExpertCache {
         }
     }
 
-    /// Read-only capacity pre-flight check against a CSR `plan` built by `build_grouped_csr`.
     fn check_grouped_csr_capacity(&self, layer: usize, plan: &GroupedPlan) -> Result<(), CacheError> {
         let mut n_ready = 0usize;
         let mut n_pending = 0usize;
@@ -1423,7 +1279,6 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// Commit a pre-checked CSR `plan` into the cache.
     fn commit_grouped_csr(&mut self, layer: usize, plan: &mut GroupedPlan) {
         self.last_evictions.clear();
         self.epoch = self.epoch.wrapping_add(1);
@@ -1432,7 +1287,6 @@ impl ExpertCache {
         }
         let cur_epoch = self.epoch;
 
-        // Pass 1: pin all hits and in-flight prefetches.
         for (gi, grp) in plan.groups.iter_mut().enumerate() {
             let key = ExpertKey::new(layer, grp.expert);
             if let Some(slot) = self.key_index.get(key) {
@@ -1455,7 +1309,6 @@ impl ExpertCache {
             }
         }
 
-        // Pass 2: reserve disjoint victim slots for all unique misses.
         for &gi in &plan.miss_groups {
             let eid = plan.groups[gi].expert;
             let key = ExpertKey::new(layer, eid);
@@ -1467,10 +1320,6 @@ impl ExpertCache {
         }
     }
 
-    /// Group a batch of `B * top_k` `(token, expert, weight)` assignments by unique `expert`
-    /// into CSR layout in `plan`, resolving hits / pending prefetches / misses with epoch pinning.
-    ///
-    /// Performs zero heap allocations once `plan` has been warmed up via `GroupedPlan::with_capacity`.
     pub fn plan_grouped(
         &mut self,
         layer: usize,
@@ -1512,7 +1361,6 @@ impl ExpertCache {
         trace('G', layer, assignments.iter().map(|a| a.expert));
         Self::build_grouped_csr(self.num_experts, assignments, plan);
 
-        // Pre-flight capacity check so InsufficientCapacity never leaves partial mutations.
         if let Err(e) = self.check_grouped_csr_capacity(layer, plan) {
             plan.groups.clear();
             plan.tokens.clear();
@@ -1524,24 +1372,11 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// Reserve a low-priority slot in **Probation** for a speculative prefetch of `(layer, expert)`.
-    ///
-    /// Returns `None` if:
-    /// - `(layer, expert)` is already resident or already being prefetched,
-    /// - `(layer, expert)` is out of range, or
-    /// - no `Free` slot and no unpinned `Ready` slot in `Probation` is available (never evicts
-    ///   `Protected` hot entries, never evicts slots pinned to `current_epoch`, never evicts
-    ///   another in-flight `Prefetching` slot).
-    ///
-    /// On `Some(slot)`, the slot enters `SlotState::Prefetching` and is protected from eviction
-    /// until `prefetch_complete(slot)` or `prefetch_cancel(slot)` is called.
     pub fn prefetch_reserve(&mut self, layer: usize, expert: u32) -> Option<usize> {
         self.prefetch_reserve_with_eviction(layer, expert)
             .map(|(slot, _)| slot)
     }
 
-    /// Variant of [`Self::prefetch_reserve`] that also reports the evicted `Ready` entry (if any)
-    /// so callers with a T2 RAM tier can demote the displaced slot's bytes before overwriting it.
     pub fn prefetch_reserve_with_eviction(
         &mut self,
         layer: usize,
@@ -1556,14 +1391,9 @@ impl ExpertCache {
             return None;
         }
 
-        // Only allocate from Free or Probation; NEVER evict Protected hot entries or
-        // prediction-protected slots.
         let slot = if self.free.len > 0 {
             self.pop_free()
         } else {
-            // Skip slots pinned to the currently active epoch (so L+1 prefetch never
-            // clobbers a slot that layer L is still reading!), skip in-flight prefetches,
-            // and skip prediction-protected slots.
             self.find_victim_in_segment(Segment::Probation, self.epoch, false)?
         };
 
@@ -1587,10 +1417,6 @@ impl ExpertCache {
         Some((slot, evicted))
     }
 
-    /// Mark a `SlotState::Prefetching` slot as `SlotState::Ready` after its async I/O completes
-    /// (or after a caller fills it synchronously following a failed prefetch).
-    ///
-    /// Idempotent if the slot is already `Ready`.
     pub fn prefetch_complete(&mut self, slot: usize) {
         if slot >= self.capacity {
             return;
@@ -1601,18 +1427,10 @@ impl ExpertCache {
         }
     }
 
-    /// Cancel a `SlotState::Prefetching` reservation and return the slot to the `Free` list.
-    ///
-    /// # Safety / Protocol
-    /// Caller MUST guarantee no background worker thread will write to `slot`'s buffer after
-    /// calling this method (e.g., call `PrefetchPool::cancel_and_wait(slot)` first).
     pub fn prefetch_cancel(&mut self, slot: usize) {
         self.prefetch_cancel_inner(slot, false);
     }
 
-    /// Cancel a `SlotState::Prefetching` reservation that was aborted **while still queued**
-    /// (before any I/O started, via `PrefetchPool::cancel_slot`). Counts as `prefetch_cancelled`
-    /// rather than `prefetch_wasted` because no flash bandwidth was consumed.
     pub fn prefetch_cancel_queued(&mut self, slot: usize) {
         self.prefetch_cancel_inner(slot, true);
     }
@@ -1644,14 +1462,9 @@ impl ExpertCache {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Internal SLRU + frequency helpers
-    // -----------------------------------------------------------------------
-
     fn touch_hit(&mut self, slot: usize, key: ExpertKey, cur_epoch: u64) {
         let f = self.freq.increment(key);
         self.slots[slot].pin_epoch = cur_epoch;
-        // Consumption releases prediction protection immediately.
         self.clear_pred_protected(slot);
         if self.slots[slot].prefetched_unused {
             self.slots[slot].prefetched_unused = false;
@@ -1673,19 +1486,15 @@ impl ExpertCache {
                     self.push_front(Segment::Protected, slot);
                     self.stats.promotions += 1;
                 } else {
-                    // Duel against Protected's LRU tail by decayed frequency.
                     let ptail = self.protected.tail as usize;
                     let ptail_freq = self.freq.estimate(self.slots[ptail].key);
                     if f >= ptail_freq {
-                        // Promote `slot` into Protected, demote `ptail` to Probation MRU.
                         self.unlink(ptail);
                         self.push_front(Segment::Probation, ptail);
                         self.unlink(slot);
                         self.push_front(Segment::Protected, slot);
                         self.stats.promotions += 1;
                     } else {
-                        // `ptail` is strictly hotter: rejuvenate it to Protected MRU so colder
-                        // Protected entries can surface to the tail, and keep `slot` at Probation MRU.
                         self.move_to_front(Segment::Protected, ptail);
                         self.move_to_front(Segment::Probation, slot);
                     }
@@ -1699,9 +1508,6 @@ impl ExpertCache {
         let f = self.freq.increment(key);
         self.stats.misses += 1;
 
-        // Two-pass victim selection: protect prediction-protected experts from eviction while
-        // any non-protected unpinned slot exists; fall back cleanly to prediction-protected slots
-        // only if no other evictable slot exists (preventing deadlock / slot exhaustion).
         let slot = if self.free.len > 0 {
             self.pop_free()
         } else if let Some(v) = self.find_victim_in_segment(Segment::Probation, cur_epoch, false) {
@@ -1726,8 +1532,6 @@ impl ExpertCache {
         s.prefetched_unused = false;
         self.key_index.insert(key, slot);
 
-        // Placement: cold entries enter Probation; previously-hot entries with remembered high
-        // frequency can re-enter Protected directly if they beat Protected's LRU tail.
         if self.prot_cap > 0 {
             if self.protected.len < self.prot_cap && f >= 2 {
                 self.push_front(Segment::Protected, slot);
@@ -1769,10 +1573,6 @@ impl ExpertCache {
         }
     }
 
-    /// Scan from LRU tail of `seg` for an unpinned `Ready` slot, comparing up to
-    /// `VICTIM_SCAN_WINDOW` eligible candidates and returning the lowest-frequency one.
-    /// When `allow_pred_protected` is `false`, slots currently protected for an upcoming
-    /// predicted layer are skipped.
     fn find_victim_in_segment(
         &self,
         seg: Segment,
@@ -1799,7 +1599,6 @@ impl ExpertCache {
                     best_slot = Some(idx);
                     best_freq = f;
                     if f == 0 {
-                        // Can't beat 0 frequency; take LRU-most zero-freq entry immediately.
                         break;
                     }
                 }
@@ -1875,25 +1674,13 @@ impl ExpertCache {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Two-size-class expert cache facade (TwoPoolExpertCache & ExpertCachePolicy)
-// ---------------------------------------------------------------------------
-
-/// Two-size-class expert layout summary derived purely from a model file's expert table.
-///
-/// Class `0` is the smaller aligned slot stride (e.g. `Q2_G64`); class `1` is the larger aligned
-/// slot stride (e.g. `Q3_G32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TwoPoolClassInfo {
-    /// Aligned slot stride in bytes for class 0 (smaller) and class 1 (larger).
     pub slot_strides: [usize; 2],
-    /// Total number of experts in the model belonging to each class.
     pub total_experts: [usize; 2],
-    /// Maximum number of experts of each class in any single layer.
     pub max_layer_experts: [usize; 2],
 }
 
-/// Resolved per-class slot capacities, floors, and byte budgets for a two-pool expert cache.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TwoPoolBudgetPlan {
     pub total_budget_bytes: usize,
@@ -1902,7 +1689,6 @@ pub struct TwoPoolBudgetPlan {
     pub floor_slots: [usize; 2],
     pub pool_bytes: [usize; 2],
     pub slots_per_slab: [usize; 2],
-    /// Effective percentage (`0.0..=100.0`) of `total_budget_bytes` assigned to class 1 (large).
     pub large_pct: f64,
 }
 
@@ -1918,7 +1704,6 @@ impl TwoPoolBudgetPlan {
     }
 }
 
-/// Read optional `AEGON_MOE_Q3_POOL_PCT` override (`0.0..=100.0`).
 pub fn read_q3_pool_pct_env() -> Option<f64> {
     let raw = std::env::var("AEGON_MOE_Q3_POOL_PCT").ok()?;
     let trimmed = raw.trim();
@@ -1932,17 +1717,6 @@ pub fn read_q3_pool_pct_env() -> Option<f64> {
         .map(|v| v.clamp(0.0, 100.0))
 }
 
-/// Default byte share (`0.0..=100.0`) for class 1 (larger / higher-precision experts) computed
-/// purely from the file's per-class expert counts and slot strides.
-///
-/// Starting from byte-proportional share `b_c = N_c * S_c`, weighting the larger class by
-/// `sqrt(S_1 / S_0)` reflects two file-intrinsic properties: (1) each class-1 miss costs
-/// `S_1 / S_0` times more flash bandwidth than a class-0 miss, and (2) mixed-precision MoE
-/// packers assign higher precision to the higher-impact / higher-frequency experts.
-///
-/// Formula: `w0 = N0 * S0`, `w1 = N1 * S1 * sqrt(S1 / S0)`, `pct_large = 100 * w1 / (w0 + w1)`.
-/// Converges smoothly to count-proportional as `S1 -> S0`, and to 0%/100% as `N1 -> 0`/`N0 -> 0`.
-/// Override anytime via `AEGON_MOE_Q3_POOL_PCT`.
 pub fn default_two_pool_large_pct(info: TwoPoolClassInfo) -> f64 {
     let s0 = info.slot_strides[0] as f64;
     let s1 = info.slot_strides[1] as f64;
@@ -1966,11 +1740,6 @@ pub fn default_two_pool_large_pct(info: TwoPoolClassInfo) -> f64 {
     (100.0 * w1 / (b0 + w1)).clamp(0.0, 100.0)
 }
 
-/// Partition `total_budget_bytes` between class 0 (small) and class 1 (large) respecting:
-/// - `target_slots[0] * stride[0] + target_slots[1] * stride[1] <= total_budget_bytes`
-/// - per-class floors (guaranteeing single-token `top_k`, and speculative `verify_batch` + 16
-///   headroom whenever total budget permits)
-/// - per-class caps at `info.total_experts[c]` (redistributing any excess bytes to the other pool).
 pub fn plan_two_pool_budget(
     info: TwoPoolClassInfo,
     total_budget_bytes: usize,
@@ -2045,7 +1814,6 @@ pub fn plan_two_pool_budget(
     let small_slots = (rem_for_small / s0)
         .clamp(floor_slots[0], info.total_experts[0]);
 
-    // If small pool hit its model-wide expert cap, donate leftover bytes back to large pool.
     let used_bytes = small_slots
         .saturating_mul(s0)
         .saturating_add(large_slots.saturating_mul(s1));
@@ -2078,16 +1846,10 @@ pub fn plan_two_pool_budget(
     })
 }
 
-/// Two-size-class MoE expert cache facade over two disjoint [`ExpertCache`] instances.
-///
-/// Pool 0 (small stride) owns global slot indices `0..cap0`; Pool 1 (large stride) owns
-/// global slot indices `cap0..cap0+cap1`. Every `(layer, expert)` has a fixed class in `{0, 1}`
-/// so eviction, admission, promotion, and prefetch stay strictly isolated within its class.
 pub struct TwoPoolExpertCache {
     num_layers: usize,
     num_experts: usize,
     pools: [ExpertCache; 2],
-    /// Flat `[num_layers * num_experts]` map of `(layer, expert) -> class (0 or 1)`.
     key_classes: Vec<u8>,
     last_evictions: Vec<EvictedSlot>,
     assign_scratch: [Vec<ExpertAssignment>; 2],
@@ -2095,8 +1857,6 @@ pub struct TwoPoolExpertCache {
 }
 
 impl TwoPoolExpertCache {
-    /// Construct a two-pool cache with disjoint key classes (`key_classes.len() == num_layers * num_experts`,
-    /// each entry `0` or `1`) and per-class capacities `[cap0, cap1]`.
     pub fn new(
         num_layers: usize,
         num_experts: usize,
@@ -2309,8 +2069,6 @@ impl TwoPoolExpertCache {
         self.pools[c].prefetch_cancel_queued(local);
     }
 
-    /// Resize both pools independently, preserving surviving `Ready` residents in each pool's
-    /// kept local slots `0..new_caps[c]`. All in-flight prefetches must be drained first.
     pub fn resize_capacities(&mut self, new_caps: [usize; 2]) -> [usize; 2] {
         self.last_evictions.clear();
         let d0 = self.pools[0].resize_capacity(new_caps[0]);
@@ -2359,7 +2117,6 @@ impl TwoPoolExpertCache {
             return Ok(SinglePlanSummary::default());
         }
 
-        // Stack fast path for normal top_k <= 16 (zero heap alloc); Vec fallback otherwise.
         if experts.len() <= 16 {
             let mut eids = [[0u32; 16]; 2];
             let mut pos = [[0usize; 16]; 2];
@@ -2485,7 +2242,6 @@ impl TwoPoolExpertCache {
             self.assign_scratch[c].push(a);
         }
 
-        // Phase 1: build per-class CSR and check capacity on BOTH pools before mutating either.
         for c in 0..2 {
             ExpertCache::build_grouped_csr(
                 self.num_experts,
@@ -2499,7 +2255,6 @@ impl TwoPoolExpertCache {
 
         trace('G', layer, assignments.iter().map(|a| a.expert));
 
-        // Phase 2: commit both pools and merge their disjoint CSR plans into `plan`.
         self.last_evictions.clear();
         let cap0 = self.pools[0].capacity();
         for c in 0..2 {
@@ -2543,10 +2298,6 @@ impl TwoPoolExpertCache {
     }
 }
 
-/// Unified single-pool or two-pool expert cache policy.
-///
-/// Uniform files stay on [`Self::Single`] (exact unchanged [`ExpertCache`] fast path);
-/// files with two distinct expert slot strides use [`Self::TwoPool`].
 pub enum ExpertCachePolicy {
     Single(ExpertCache),
     TwoPool(TwoPoolExpertCache),
@@ -2775,31 +2526,16 @@ impl ExpertCachePolicy {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Memory budget & slab-count sizing helpers
-// ---------------------------------------------------------------------------
-
-/// Reserved OS / Android `lmkd` / kernel atomic-allocation headroom subtracted from
-/// `MemAvailable_at_load` when computing the hard pinned-memory ceiling (2.5 GiB).
 pub const PINNED_HEADROOM_RESERVE_BYTES: u64 = 2560 * 1024 * 1024;
 
-/// Hard device pinned-memory cap for <= 8 GB RAM class devices (2.75 GiB).
 pub const DEVICE_CAP_8GB_BYTES: u64 = 2816 * 1024 * 1024;
 
-/// Hard device pinned-memory cap for 12 GB RAM class devices (4.25 GiB).
-///
-/// Midpoint of the 4.0–4.5 GiB safety band for 12 GB Android phones (e.g. S24 Ultra,
-/// `MemTotal` ~11.4 GiB): counts trunk + KV + expert slab together so total pinned
-/// KGSL / `rpcmem` never starves the kernel or `lmkd`, while leaving room for T2 RAM.
 pub const DEVICE_CAP_12GB_BYTES: u64 = 4352 * 1024 * 1024;
 
-/// Hard device pinned-memory cap for 16 GB RAM class devices (7.0 GiB).
 pub const DEVICE_CAP_16GB_BYTES: u64 = 7 * 1024 * 1024 * 1024;
 
-/// Minimum usable expert-cache slot count required to run MoE inference without thrashing.
 pub const MIN_EXPERT_CACHE_SLOTS: usize = 64;
 
-/// Default minimum live `MemAvailable` headroom checked between generation turns (1.5 GiB).
 pub const TURN_HEADROOM_MIN_BYTES: u64 = 1536 * 1024 * 1024;
 
 const _: () = {
@@ -2815,12 +2551,6 @@ const _: () = {
     );
 };
 
-/// Slab allocation plan returned by `plan_slabs` / `plan_slabs_for_budget`.
-///
-/// Backends loop `0..plan.max_slabs`, allocating `plan.slab_bytes` per slab (plus an optional
-/// final `plan.remainder_bytes` slab when `plan.remainder_slots > 0`) and breaking gracefully
-/// on the first allocation failure; if fewer than 16 slots succeeded, they fall back to a
-/// single `plan.fallback_bytes` slab (`plan.fallback_slots` slots).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlabPlan {
     pub budget_bytes: usize,
@@ -2835,7 +2565,6 @@ pub struct SlabPlan {
 }
 
 impl SlabPlan {
-    /// Total bytes across all full slabs plus the optional remainder slab.
     #[inline]
     pub const fn total_planned_bytes(&self) -> usize {
         self.max_slabs
@@ -2843,7 +2572,6 @@ impl SlabPlan {
             .saturating_add(self.remainder_bytes)
     }
 
-    /// Total slots across all full slabs plus the optional remainder slab.
     #[inline]
     pub const fn total_planned_slots(&self) -> usize {
         self.max_slabs
@@ -2852,11 +2580,8 @@ impl SlabPlan {
     }
 }
 
-/// Error returned when a model's mandatory pinned allocations (`trunk + KV`) or the minimum
-/// usable expert cache cannot fit within the hard pinned-memory ceiling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinnedBudgetError {
-    /// Mandatory pinned memory (`trunk_pinned + kv_pinned`) alone exceeds the safe ceiling.
     MandatoryExceedsCeiling {
         trunk_pinned: u64,
         kv_pinned: u64,
@@ -2865,8 +2590,6 @@ pub enum PinnedBudgetError {
         mem_available: Option<u64>,
         t2_min: u64,
     },
-    /// Mandatory pinned memory fits, but `ceiling - trunk - kv` is below the minimum usable
-    /// expert cache (`min_slots * slot_bytes`).
     InsufficientSlabHeadroom {
         trunk_pinned: u64,
         kv_pinned: u64,
@@ -2955,7 +2678,6 @@ impl fmt::Display for PinnedBudgetError {
 
 impl std::error::Error for PinnedBudgetError {}
 
-/// Inputs for pure, side-effect-free pinned-memory budget resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinnedBudgetInput {
     pub slot_bytes: usize,
@@ -2963,43 +2685,26 @@ pub struct PinnedBudgetInput {
     pub trunk_pinned_bytes: u64,
     pub kv_pinned_bytes: u64,
     pub t2_min_bytes: u64,
-    /// Minimum usable cache slots (typically [`MIN_EXPERT_CACHE_SLOTS`] = 64).
     pub min_slots: usize,
-    /// Optional `AEGON_PINNED_CEILING_MB` override (MiB).
     pub pinned_ceiling_env_mb: Option<u64>,
-    /// Optional `AEGON_MOE_CACHE_MB` override (MiB).
     pub moe_cache_env_mb: Option<usize>,
-    /// Optional `AEGON_EXPERT_CACHE_MB` legacy alias override (MiB).
     pub legacy_cache_env_mb: Option<usize>,
-    /// `(MemTotal, MemAvailable_at_load)` from `/proc/meminfo`, or `None` if unavailable.
     pub sys_mem: Option<(u64, u64)>,
-    /// When `true` (always on Android), explicit `AEGON_MOE_CACHE_MB` / `AEGON_EXPERT_CACHE_MB`
-    /// requests are clamped so `trunk + KV + slab <= ceiling`. When `false` (desktop hosts
-    /// without `AEGON_PINNED_CEILING_MB`), explicit cache overrides are honored directly.
     pub clamp_explicit_to_ceiling: bool,
 }
 
-/// Result of resolving the MoE expert-slab budget under a hard total-pinned ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinnedBudgetPlan {
-    /// Effective hard ceiling for `trunk_pinned + kv_pinned + slab_budget`.
     pub ceiling_bytes: u64,
-    /// Mandatory trunk pinned bytes accounted for.
     pub trunk_pinned_bytes: u64,
-    /// Mandatory KV / recurrent-state pinned bytes accounted for.
     pub kv_pinned_bytes: u64,
-    /// T2 minimum reservation subtracted from `MemAvailable`.
     pub t2_min_bytes: u64,
-    /// Approved expert-slab budget in bytes.
     pub slab_budget_bytes: usize,
-    /// Original explicit request in bytes if it was clamped down to fit within the ceiling.
     pub clamped_from_explicit_bytes: Option<u64>,
-    /// Concrete slab allocation geometry strictly bounded by `slab_budget_bytes`.
     pub slab_plan: SlabPlan,
 }
 
 impl PinnedBudgetPlan {
-    /// Maximum total pinned bytes (trunk + KV + planned expert slabs) that can be allocated.
     #[inline]
     pub const fn total_planned_pinned_bytes(&self) -> u64 {
         self.trunk_pinned_bytes
@@ -3008,27 +2713,21 @@ impl PinnedBudgetPlan {
     }
 }
 
-/// Status returned by [`recheck_pinned_headroom`] / [`recheck_pinned_headroom_with`] at turn
-/// boundaries (used by Stage 3 to shrink reclaimable T2; never frees T1 slabs per token).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadroomStatus {
-    /// Live `MemAvailable` is above `margin_bytes` and `pinned_bytes <= effective_cap`.
     Safe {
         mem_total: u64,
         mem_available: u64,
         pinned_bytes: u64,
         margin_bytes: u64,
     },
-    /// Live `MemAvailable` dropped below `margin_bytes` or `pinned_bytes` exceeds the cap.
     Low {
         mem_total: u64,
         mem_available: u64,
         pinned_bytes: u64,
         margin_bytes: u64,
-        /// Bytes of headroom deficit (how much reclaimable memory should be freed to recover).
         deficit_bytes: u64,
     },
-    /// `/proc/meminfo` is unavailable on this platform.
     Unavailable,
 }
 
@@ -3047,9 +2746,6 @@ impl HeadroomStatus {
     }
 }
 
-/// Parse Linux `/proc/meminfo` text into `(mem_total_bytes, mem_available_bytes)`.
-///
-/// Falls back to `MemFree + Buffers + Cached` when `MemAvailable` is absent.
 pub fn parse_proc_meminfo(contents: &str) -> Option<(u64, u64)> {
     let mut mem_total_kb: Option<u64> = None;
     let mut mem_avail_kb: Option<u64> = None;
@@ -3082,15 +2778,11 @@ pub fn parse_proc_meminfo(contents: &str) -> Option<(u64, u64)> {
     Some((total, avail))
 }
 
-/// Read `(mem_total_bytes, mem_available_bytes)` from `/proc/meminfo` on Linux/Android.
 pub fn read_system_memory() -> Option<(u64, u64)> {
     let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
     parse_proc_meminfo(&contents)
 }
 
-/// Read `(mem_total_bytes, mem_available_bytes)` honoring any active
-/// [`crate::mem_guard::ScopedMemAvailableOverride`]. When no override is active, behaves
-/// identically to [`read_system_memory`].
 pub fn read_system_memory_effective() -> Option<(u64, u64)> {
     match crate::mem_guard::mem_available_override() {
         None => read_system_memory(),
@@ -3104,14 +2796,6 @@ pub fn read_system_memory_effective() -> Option<(u64, u64)> {
     }
 }
 
-/// Device-class hard ceiling for total pinned memory (trunk + KV + expert slab) from `MemTotal`.
-///
-/// Thresholds account for real Linux/Android `/proc/meminfo` `MemTotal` carveouts (~92–96% of
-/// nominal DRAM):
-/// - `<= 9 GiB` (<= 8 GB class, e.g. 7.5 GiB): `min(2.75 GiB, MemTotal * 40%)`
-/// - `(9, 13] GiB` (12 GB class, e.g. 11.4 GiB S24 Ultra): **`4.25 GiB`** (`4352 MiB`)
-/// - `(13, 19] GiB` (16 GB class, e.g. 15.2 GiB): **`7.00 GiB`** (`7168 MiB`)
-/// - `> 19 GiB` (>= 24 GB phones & desktop hosts): `min(MemTotal * 45%, AUTO_CACHE_MAX_BYTES (12 GiB))`
 pub fn device_pinned_cap_bytes(mem_total: u64) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     if mem_total <= 9 * GIB {
@@ -3127,10 +2811,6 @@ pub fn device_pinned_cap_bytes(mem_total: u64) -> u64 {
     }
 }
 
-/// Compute the hard ceiling for total pinned memory (trunk + KV + expert slab combined).
-///
-/// # Formula
-/// `ceiling = min(device_pinned_cap_bytes(mem_total), mem_available_at_load.saturating_sub(2.5 GiB + t2_min))`
 pub fn pinned_ceiling_bytes(mem_total: u64, mem_available_at_load: u64, t2_min: u64) -> u64 {
     let device_cap = device_pinned_cap_bytes(mem_total);
     let reserve = PINNED_HEADROOM_RESERVE_BYTES.saturating_add(t2_min);
@@ -3138,14 +2818,6 @@ pub fn pinned_ceiling_bytes(mem_total: u64, mem_available_at_load: u64, t2_min: 
     device_cap.min(avail_cap)
 }
 
-/// Reconstruct safe `(MemTotal, MemAvailable_before_model)` at session creation time given the
-/// `/proc/meminfo` snapshot taken before `Model::load` allocated `model_already_pinned` bytes
-/// and a fresh live reading.
-///
-/// - Prevents double-counting `model_already_pinned` on Android/UMA where `MemAvailable` already
-///   dropped when trunk slabs were allocated.
-/// - Prevents over-counting on discrete GPUs where VRAM does not reduce host `MemAvailable`.
-/// - Still honors fresh RAM pressure from other apps between `Model::load` and `Session::new`.
 pub fn effective_mem_at_load(
     mem_at_load: Option<(u64, u64)>,
     live_mem: Option<(u64, u64)>,
@@ -3164,7 +2836,6 @@ pub fn effective_mem_at_load(
     }
 }
 
-/// Pure check that mandatory `trunk_pinned_bytes + kv_pinned_bytes` fits within the safe ceiling.
 pub fn check_mandatory_pinned_with(
     trunk_pinned_bytes: u64,
     kv_pinned_bytes: u64,
@@ -3193,9 +2864,6 @@ pub fn check_mandatory_pinned_with(
     Ok(ceiling)
 }
 
-/// Live check that mandatory `trunk_pinned_bytes + kv_pinned_bytes` fits within the ceiling,
-/// using a caller-supplied `/proc/meminfo` snapshot (or `read_system_memory()`) and
-/// `AEGON_PINNED_CEILING_MB`.
 pub fn check_mandatory_pinned_for_mem(
     trunk_pinned_bytes: u64,
     kv_pinned_bytes: u64,
@@ -3211,7 +2879,6 @@ pub fn check_mandatory_pinned_for_mem(
     )
 }
 
-/// Pure pinned-memory budget planner counting trunk + KV + expert slab together under a hard ceiling.
 pub fn plan_pinned_budget_with(input: PinnedBudgetInput) -> Result<PinnedBudgetPlan, PinnedBudgetError> {
     assert!(input.slot_bytes > 0, "slot_bytes must be > 0");
     assert!(input.max_slab_bytes > 0, "max_slab_bytes must be > 0");
@@ -3293,12 +2960,6 @@ pub fn plan_pinned_budget_with(input: PinnedBudgetInput) -> Result<PinnedBudgetP
     })
 }
 
-/// Live pinned-memory budget planner using an explicit `/proc/meminfo` snapshot (e.g. from
-/// [`effective_mem_at_load`]) and environment overrides (`AEGON_PINNED_CEILING_MB`,
-/// `AEGON_MOE_CACHE_MB`, `AEGON_EXPERT_CACHE_MB`).
-///
-/// On Android (or whenever `AEGON_PINNED_CEILING_MB` is set), explicit cache overrides above
-/// `ceiling - trunk - kv` are clamped to fit and emit a warning on `stderr`.
 pub fn plan_slabs_pinned_for_mem(
     slot_bytes: usize,
     max_slab_bytes: usize,
@@ -3334,7 +2995,6 @@ pub fn plan_slabs_pinned_for_mem(
     Ok(plan)
 }
 
-/// Live pinned-memory budget planner reading `/proc/meminfo` directly.
 pub fn plan_slabs_pinned(
     slot_bytes: usize,
     max_slab_bytes: usize,
@@ -3352,12 +3012,6 @@ pub fn plan_slabs_pinned(
     )
 }
 
-/// Pure testable core of [`recheck_pinned_headroom`].
-///
-/// Because `pinned_bytes` is already allocated when this runs between turns, `mem_available`
-/// from `/proc/meminfo` already reflects our pinned footprint. Headroom is safe iff:
-/// 1. `mem_available >= margin_bytes` (default [`TURN_HEADROOM_MIN_BYTES`] = 1.5 GiB), and
-/// 2. `pinned_bytes <= effective_cap` (`AEGON_PINNED_CEILING_MB` or [`device_pinned_cap_bytes`]).
 pub fn recheck_pinned_headroom_with(
     pinned_bytes: u64,
     margin_bytes: u64,
@@ -3391,8 +3045,6 @@ pub fn recheck_pinned_headroom_with(
     }
 }
 
-/// Re-read `/proc/meminfo` between generation turns to check whether total pinned memory still
-/// leaves sufficient live headroom for OS / `lmkd` / reclaimable T2.
 pub fn recheck_pinned_headroom(pinned_bytes: u64, margin_bytes: u64) -> HeadroomStatus {
     recheck_pinned_headroom_with(
         pinned_bytes,
@@ -3402,12 +3054,6 @@ pub fn recheck_pinned_headroom(pinned_bytes: u64, margin_bytes: u64) -> Headroom
     )
 }
 
-/// Compute the automatic expert-cache byte ceiling from `(mem_total_bytes, mem_available_bytes)`.
-///
-/// Delegates to [`pinned_ceiling_bytes`] (with `t2_min = 0`) so legacy callers that do not
-/// pass trunk + KV bytes still respect the hard device ceiling (`<= 2.75 GiB` on 8 GB phones,
-/// `4.25 GiB` on 12 GB phones, `7.0 GiB` on 16 GB phones, `12.0 GiB` max on desktop hosts)
-/// and `MemAvailable - 2.5 GiB` safety reserve. Prefer [`plan_slabs_pinned`] for new code.
 pub fn auto_budget_bytes_for_mem(
     mem_total_bytes: u64,
     mem_available_bytes: u64,
@@ -3416,13 +3062,6 @@ pub fn auto_budget_bytes_for_mem(
     pinned_ceiling_bytes(mem_total_bytes, mem_available_bytes, 0).min(usize::MAX as u64) as usize
 }
 
-/// Resolve the expert cache byte budget from environment or system RAM.
-///
-/// Resolution order:
-/// 1. `AEGON_MOE_CACHE_MB` (preferred; integer MiB)
-/// 2. `AEGON_EXPERT_CACHE_MB` (legacy alias; integer MiB)
-/// 3. Auto-sizing from `/proc/meminfo` via [`auto_budget_bytes_for_mem`]
-/// 4. Fallback [`FALLBACK_CACHE_BYTES`] (1.5 GiB) if `/proc/meminfo` is unavailable
 pub fn cache_budget_bytes(slot_bytes: usize) -> usize {
     cache_budget_bytes_with(
         slot_bytes,
@@ -3432,7 +3071,6 @@ pub fn cache_budget_bytes(slot_bytes: usize) -> usize {
     )
 }
 
-/// Pure testable core of [`cache_budget_bytes`].
 pub fn cache_budget_bytes_with(
     slot_bytes: usize,
     moe_env_mb: Option<usize>,
@@ -3465,11 +3103,6 @@ fn read_env_u64(var: &str) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
-/// Compute slab geometry for an explicit `budget_bytes`, `slot_bytes` (aligned stride per slot),
-/// and backend-specific `max_slab_bytes` (e.g., 112 MiB on Vulkan/Adreno, 256 MiB on Hexagon).
-///
-/// Guarantees `total_planned_bytes() <= budget_bytes` and `fallback_bytes <= budget_bytes`
-/// whenever `budget_bytes >= slot_bytes`.
 pub fn plan_slabs_for_budget(
     budget_bytes: usize,
     slot_bytes: usize,
@@ -3506,22 +3139,16 @@ pub fn plan_slabs_for_budget(
     }
 }
 
-/// Convenience helper combining [`cache_budget_bytes`] and [`plan_slabs_for_budget`].
 pub fn plan_slabs(slot_bytes: usize, max_slab_bytes: usize) -> SlabPlan {
     let budget = cache_budget_bytes(slot_bytes);
     plan_slabs_for_budget(budget, slot_bytes, max_slab_bytes)
 }
-
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// Deterministic xorshift64* PRNG for reproducible Zipf traces.
     struct Rng(u64);
     impl Rng {
         fn new(seed: u64) -> Self {
@@ -3540,7 +3167,6 @@ mod tests {
         }
     }
 
-    /// Tiny CLOCK baseline matching the legacy Vulkan/Hexagon caches for head-to-head comparison.
     struct ClockBaseline {
         keys: Vec<u64>,
         used: Vec<bool>,
@@ -3617,7 +3243,6 @@ mod tests {
         }
     }
 
-    /// Build Zipf CDF over `n` items with skew `s`.
     fn zipf_cdf(n: usize, s: f64) -> Vec<f64> {
         let mut cdf = Vec::with_capacity(n);
         let mut acc = 0.0;
@@ -3641,10 +3266,9 @@ mod tests {
         let num_layers = 40usize;
         let num_experts = 256usize;
         let top_k = 8usize;
-        let total_experts = num_layers * num_experts; // 10,240
-        let num_tokens = 250usize; // 250 * 40 * 8 = 80,000 expert accesses
+        let total_experts = num_layers * num_experts;
+        let num_tokens = 250usize;
 
-        // Per-layer random permutation of Zipf ranks so hot experts are spread realistically.
         let mut rng = Rng::new(0xAE60_0420_CAFE_BABE);
         let mut perms: Vec<Vec<u32>> = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
@@ -3660,7 +3284,6 @@ mod tests {
             let cdf = zipf_cdf(num_experts, skew);
             let mut trace_rng = Rng::new(0x1234_5678_9ABC_DEF0 ^ (skew.to_bits()));
 
-            // Pre-generate deterministic trace: Vec<(layer, [u32; 8])>
             let mut trace: Vec<(usize, [u32; 8])> = Vec::with_capacity(num_tokens * num_layers);
             for _tok in 0..num_tokens {
                 for layer in 0..num_layers {
@@ -3717,7 +3340,7 @@ mod tests {
         let num_layers = 4;
         let num_experts = 512;
         let top_k = 8;
-        let cap = 128; // ~16 probation, ~112 protected
+        let cap = 128;
         let mut cache = ExpertCache::new(ExpertCacheConfig::new(
             num_layers,
             num_experts,
@@ -3726,7 +3349,6 @@ mod tests {
         ));
         let mut out = [SlotDecision::Hit(0); 8];
 
-        // Establish a hot working set of 64 experts (layer 0, experts 0..64) accessed 10 times each.
         for _ in 0..10 {
             for chunk in 0..8 {
                 let base = (chunk * 8) as u32;
@@ -3745,7 +3367,6 @@ mod tests {
         }
         assert!(cache.protected_len() >= 64);
 
-        // Now run a massive one-off scan burst of 400 cold experts (> 3x cache capacity!).
         for chunk in 0..50 {
             let base = 64 + (chunk * 8) as u32;
             let exps = [
@@ -3761,7 +3382,6 @@ mod tests {
             cache.plan_single(1, &exps, &mut out).unwrap();
         }
 
-        // Verify hot set survived intact!
         cache.reset_stats();
         for chunk in 0..8 {
             let base = (chunk * 8) as u32;
@@ -3783,7 +3403,6 @@ mod tests {
 
     #[test]
     fn epoch_pinning_and_duplicate_handling() {
-        // Capacity equals top_k = 8: every slot in a plan must be strictly distinct.
         let mut cache = ExpertCache::new(ExpertCacheConfig::new(2, 64, 8, 8));
         let mut out = [SlotDecision::Hit(0); 8];
 
@@ -3797,7 +3416,6 @@ mod tests {
             seen_slots[d.slot()] = true;
         }
 
-        // Replace 4 experts while keeping 4 hits: hits must keep their slots, misses take the other 4.
         let exps2 = [0, 2, 4, 6, 10, 11, 12, 13];
         let s2 = cache.plan_single(0, &exps2, &mut out).unwrap();
         assert_eq!(s2.hits, 4);
@@ -3813,7 +3431,6 @@ mod tests {
             seen2[d.slot()] = true;
         }
 
-        // Duplicate missed expert ID in same slice: first is Miss, second is DuplicateMiss(same slot).
         let exps_dup = [20, 20, 21, 22, 23, 24, 25, 26];
         let s_dup = cache.plan_single(1, &exps_dup, &mut out).unwrap();
         assert_eq!(s_dup.misses, 7);
@@ -3826,7 +3443,6 @@ mod tests {
         let mut cache = ExpertCache::new(ExpertCacheConfig::new(4, 256, 8, 128));
         let mut plan = GroupedPlan::with_capacity(256, 32 * 8);
 
-        // Build B=16 tokens x top_k=4 assignments with overlapping experts.
         let mut assignments = Vec::new();
         for tok in 0..16u32 {
             for k in 0..4u32 {
@@ -3840,14 +3456,12 @@ mod tests {
             }
         }
 
-        // First call: all unique experts are misses.
         cache.plan_grouped(0, &assignments, &mut plan).unwrap();
         assert!(plan.hit_groups.is_empty());
         assert_eq!(plan.miss_groups.len(), plan.groups.len());
         assert_eq!(plan.tokens.len(), assignments.len());
         assert_eq!(plan.weights.len(), assignments.len());
 
-        // Verify every assignment appears in CSR with exact token & weight, and all slots are unique.
         let mut reconstructed: Vec<(u32, u32, u32)> = Vec::new();
         let mut slot_set = std::collections::HashSet::new();
         let mut eid_set = std::collections::HashSet::new();
@@ -3871,7 +3485,6 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(reconstructed, expected);
 
-        // Second call with exact same assignments: 100% hits, same slots!
         let prev_slots: HashMap<u32, usize> =
             plan.groups.iter().map(|g| (g.expert, g.slot)).collect();
         cache.plan_grouped(0, &assignments, &mut plan).unwrap();
@@ -3885,7 +3498,6 @@ mod tests {
 
     #[test]
     fn large_expert_count_over_4096_and_hashed_index() {
-        // 64 layers x 8192 experts = 524,288 keys (> DIRECT_KEY_LIMIT -> exercises Hashed + Sketch).
         let mut cache = ExpertCache::new(ExpertCacheConfig::new(64, 8192, 8, 64));
         let mut out = [SlotDecision::Hit(0); 8];
 
@@ -3899,7 +3511,6 @@ mod tests {
         let slots2: Vec<usize> = out.iter().map(|d| d.slot()).collect();
         assert_eq!(slots1, slots2);
 
-        // Exercise backward-shift deletion heavily via evictions across many layers.
         for layer in 0..20 {
             for blk in 0..8 {
                 let base = 4096 + (blk * 8) as u32;
@@ -3916,7 +3527,6 @@ mod tests {
                 cache.plan_single(layer, &exps, &mut out).unwrap();
             }
         }
-        // Grouped plan fallback path (> DIRECT_KEY_LIMIT) also works cleanly.
         let mut gplan = GroupedPlan::with_capacity(8192, 16);
         let assigns = [
             ExpertAssignment { token: 0, expert: 8191, weight: 0.6 },
@@ -3935,11 +3545,10 @@ mod tests {
             num_experts: 128,
             top_k: 4,
             capacity: 20,
-            probation_capacity: Some(6), // 6 probation, 14 protected
+            probation_capacity: Some(6),
         });
         let mut out = [SlotDecision::Hit(0); 4];
 
-        // Fill all 14 Protected slots with hot experts (access twice each so they promote).
         for _ in 0..3 {
             for g in 0..4 {
                 let base = (g * 4) as u32;
@@ -3949,33 +3558,26 @@ mod tests {
         }
         assert_eq!(cache.protected_len(), 14);
 
-        // Reserve a prefetch for layer 1 expert 50.
         let pslot = cache.prefetch_reserve(1, 50).expect("should reserve probation slot");
         assert_eq!(cache.slot_state(pslot), SlotState::Prefetching);
         assert_eq!(cache.inflight_prefetches(), 1);
-        // Duplicate prefetch_reserve returns None.
         assert_eq!(cache.prefetch_reserve(1, 50), None);
 
-        // Concurrent demand access while still Prefetching returns PrefetchPending and counts prefetch_hit!
         let sum = cache.plan_single(1, &[50, 51, 52, 53], &mut out).unwrap();
         assert_eq!(sum.prefetch_pending, 1);
         assert_eq!(out[0], SlotDecision::PrefetchPending(pslot));
         assert_eq!(cache.stats().prefetch_hits, 1);
 
-        // Mark prefetch complete.
         cache.prefetch_complete(pslot);
         assert_eq!(cache.slot_state(pslot), SlotState::Ready);
         assert_eq!(cache.inflight_prefetches(), 0);
 
-        // Reserve and cancel a prefetch -> counts prefetch_wasted and returns slot to Free.
         let cslot = cache.prefetch_reserve(2, 99).expect("reserve cancelable slot");
         cache.prefetch_cancel(cslot);
         assert_eq!(cache.slot_state(cslot), SlotState::Empty);
         assert_eq!(cache.inflight_prefetches(), 0);
         assert_eq!(cache.stats().prefetch_wasted, 1);
 
-        // Fill ALL probation slots with in-flight prefetches; next prefetch_reserve must return
-        // None rather than evicting Protected!
         let mut reserved = Vec::new();
         for e in 60..80u32 {
             if let Some(s) = cache.prefetch_reserve(3, e) {
@@ -4008,16 +3610,13 @@ Cached:          2000000 kB
         assert_eq!(total, 11_953_766 * 1024);
         assert_eq!(avail, 7_130_316 * 1024);
 
-        let slot_bytes = 983_040; // ~960 KiB Q2_G32 expert
-        // 12 GB phone: ~11.4 GiB total, ~6.8 GiB avail -> hard 4.25 GiB pinned ceiling
+        let slot_bytes = 983_040;
         let b_12g = auto_budget_bytes_for_mem(total, avail, slot_bytes);
         assert_eq!(b_12g, DEVICE_CAP_12GB_BYTES as usize);
 
-        // 125 GB server -> capped at AUTO_CACHE_MAX_BYTES (12 GiB)
         let b_125g = auto_budget_bytes_for_mem(125 * GIB, 90 * GIB, slot_bytes);
         assert_eq!(b_125g, AUTO_CACHE_MAX_BYTES);
 
-        // Slab plan for Vulkan 112 MiB slabs
         let plan = plan_slabs_for_budget(b_12g, slot_bytes, 112 * 1024 * 1024);
         assert!(plan.slots_per_slab >= 100);
         assert_eq!(plan.slab_bytes, plan.slots_per_slab * slot_bytes);
@@ -4025,7 +3624,6 @@ Cached:          2000000 kB
         assert!(plan.total_planned_bytes() <= b_12g);
         assert_eq!(plan.fallback_slots, 64);
 
-        // Env precedence: AEGON_MOE_CACHE_MB overrides AEGON_EXPERT_CACHE_MB overrides auto.
         assert_eq!(
             cache_budget_bytes_with(slot_bytes, Some(4096), Some(2048), Some((total, avail))),
             4096 * 1024 * 1024
@@ -4044,17 +3642,13 @@ Cached:          2000000 kB
     fn pinned_ceiling_profiles_8g_12g_16g_24g_desktop() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
-        let slot_bytes = 983_040usize; // ~960 KiB Q2_G32 expert
+        let slot_bytes = 983_040usize;
         let vk_slab = 112 * 1024 * 1024;
         let hex_slab = 256 * 1024 * 1024;
-        // Realistic Qwen4-35B-A3B Q2_G64/Q2_G32 mandatory footprint (2K ctx):
-        // ~1.37 GiB trunk + lm_head, ~0.15 GiB DeltaNet + FullAttn KV
         let trunk = 1400 * MIB;
         let kv = 152 * MIB;
 
-        // 8 GB phone (MemTotal = 7.5 GiB): device cap = 2.75 GiB
         assert_eq!(device_pinned_cap_bytes(7680 * MIB), DEVICE_CAP_8GB_BYTES);
-        // Plenty free (5.5 GiB): min(2.75, 5.5 - 2.5) = 2.75 GiB -> 1.24 GiB slab
         assert_eq!(pinned_ceiling_bytes(7680 * MIB, 5632 * MIB, 0), DEVICE_CAP_8GB_BYTES);
         let p_8g_ok = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
@@ -4066,7 +3660,7 @@ Cached:          2000000 kB
             pinned_ceiling_env_mb: None,
             moe_cache_env_mb: None,
             legacy_cache_env_mb: None,
-            sys_mem: Some((7680 * MIB, 4608 * MIB)), // 4.5 GiB avail -> ceiling 2.0 GiB
+            sys_mem: Some((7680 * MIB, 4608 * MIB)),
             clamp_explicit_to_ceiling: true,
         })
         .expect("8 GB phone with 4.5 GiB avail should fit");
@@ -4074,10 +3668,8 @@ Cached:          2000000 kB
         assert_eq!(p_8g_ok.slab_budget_bytes as u64, 2048 * MIB - trunk - kv);
         assert!(p_8g_ok.total_planned_pinned_bytes() <= p_8g_ok.ceiling_bytes);
 
-        // 12 GB S24 Ultra (MemTotal = 11.40 GiB): device cap = 4.25 GiB
         let s24_total = 11_953_766 * 1024;
         assert_eq!(device_pinned_cap_bytes(s24_total), DEVICE_CAP_12GB_BYTES);
-        // Typical 6.8 GiB avail -> min(4.25, 4.30) = 4.25 GiB (NOT old 5.38 GiB!)
         let p_12g = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
             max_slab_bytes: vk_slab,
@@ -4096,7 +3688,6 @@ Cached:          2000000 kB
         assert!(p_12g.total_planned_pinned_bytes() <= DEVICE_CAP_12GB_BYTES);
         assert!(p_12g.slab_budget_bytes < 3 * GIB as usize);
 
-        // Wave 4 low MemAvailable (1.4 GiB and 1.8 GiB) -> ceiling saturates to 0 -> clean Err
         for &low_mb in &[1434u64, 1843u64] {
             let err = plan_pinned_budget_with(PinnedBudgetInput {
                 slot_bytes,
@@ -4118,26 +3709,22 @@ Cached:          2000000 kB
             ));
         }
 
-        // 16 GB phone (MemTotal = 15.2 GiB): device cap = 7.0 GiB
         let p16_total = 15_564 * MIB;
         assert_eq!(device_pinned_cap_bytes(p16_total), DEVICE_CAP_16GB_BYTES);
         assert_eq!(
             pinned_ceiling_bytes(p16_total, 10_240 * MIB, 0),
             DEVICE_CAP_16GB_BYTES
         );
-        // Tight 16 GB phone (6.0 GiB avail) -> avail-limited to 3.5 GiB
         assert_eq!(
             pinned_ceiling_bytes(p16_total, 6 * GIB, 0),
             3584 * MIB
         );
 
-        // 24 GB phone (MemTotal = 22.5 GiB): scales at ~45% (~10.125 GiB < 12 GiB max)
-        let p24_total = 23_040 * MIB; // 22.5 GiB
+        let p24_total = 23_040 * MIB;
         let cap_24g = device_pinned_cap_bytes(p24_total);
         assert!(cap_24g > 10 * GIB && cap_24g < 11 * GIB);
         assert_eq!(pinned_ceiling_bytes(p24_total, 16 * GIB, 0), cap_24g);
 
-        // 125 GB desktop (MemAvailable = 90 GiB): stays at existing 12 GiB cap
         let p_desk = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
             max_slab_bytes: vk_slab,
@@ -4161,13 +3748,12 @@ Cached:          2000000 kB
     fn pinned_budget_errors_t2_min_and_env_overrides() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
-        let slot_bytes = 983_040usize; // 960 KiB
+        let slot_bytes = 983_040usize;
         let hex_slab = 256 * 1024 * 1024;
         let s24_total = 11_953_766 * 1024;
         let trunk = 1400 * MIB;
         let kv = 152 * MIB;
 
-        // 1. Trunk + KV alone exceed ceiling -> MandatoryExceedsCeiling
         let err = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
             max_slab_bytes: hex_slab,
@@ -4175,7 +3761,7 @@ Cached:          2000000 kB
             kv_pinned_bytes: 512 * MIB,
             t2_min_bytes: 0,
             min_slots: MIN_EXPERT_CACHE_SLOTS,
-            pinned_ceiling_env_mb: Some(2048), // 2.0 GiB ceiling < 2.5 GiB mandatory
+            pinned_ceiling_env_mb: Some(2048),
             moe_cache_env_mb: None,
             legacy_cache_env_mb: None,
             sys_mem: Some((s24_total, 7 * GIB)),
@@ -4185,7 +3771,6 @@ Cached:          2000000 kB
         assert!(matches!(err, PinnedBudgetError::MandatoryExceedsCeiling { .. }));
         assert!(err.to_string().contains("refusing to allocate"));
 
-        // 2. Mandatory fits, but remaining (< 64 slots = 60 MiB) is too small -> InsufficientSlabHeadroom
         let err2 = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
             max_slab_bytes: hex_slab,
@@ -4193,7 +3778,7 @@ Cached:          2000000 kB
             kv_pinned_bytes: kv,
             t2_min_bytes: 0,
             min_slots: MIN_EXPERT_CACHE_SLOTS,
-            pinned_ceiling_env_mb: Some(1552 + 32), // only 32 MiB left < 60 MiB min
+            pinned_ceiling_env_mb: Some(1552 + 32),
             moe_cache_env_mb: None,
             legacy_cache_env_mb: None,
             sys_mem: Some((s24_total, 7 * GIB)),
@@ -4202,7 +3787,6 @@ Cached:          2000000 kB
         .unwrap_err();
         assert!(matches!(err2, PinnedBudgetError::InsufficientSlabHeadroom { .. }));
 
-        // 3. Tight remaining (128 MiB < 256 MiB Hexagon slab!) -> succeeds AND never exceeds 128 MiB!
         let p_tight = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
             max_slab_bytes: hex_slab,
@@ -4222,7 +3806,6 @@ Cached:          2000000 kB
         assert!(p_tight.slab_plan.fallback_bytes <= (128 * MIB) as usize);
         assert!(p_tight.total_planned_pinned_bytes() <= p_tight.ceiling_bytes);
 
-        // 4. t2_min reduces ceiling and slab budget dollar-for-dollar
         let p_no_t2 = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
             max_slab_bytes: hex_slab,
@@ -4233,7 +3816,7 @@ Cached:          2000000 kB
             pinned_ceiling_env_mb: None,
             moe_cache_env_mb: None,
             legacy_cache_env_mb: None,
-            sys_mem: Some((s24_total, 6 * GIB)), // 6.0 - 2.5 = 3.5 GiB
+            sys_mem: Some((s24_total, 6 * GIB)),
             clamp_explicit_to_ceiling: true,
         })
         .unwrap();
@@ -4242,7 +3825,7 @@ Cached:          2000000 kB
             max_slab_bytes: hex_slab,
             trunk_pinned_bytes: trunk,
             kv_pinned_bytes: kv,
-            t2_min_bytes: 512 * MIB, // 6.0 - 2.5 - 0.5 = 3.0 GiB
+            t2_min_bytes: 512 * MIB,
             min_slots: MIN_EXPERT_CACHE_SLOTS,
             pinned_ceiling_env_mb: None,
             moe_cache_env_mb: None,
@@ -4257,7 +3840,6 @@ Cached:          2000000 kB
             (512 * MIB) as usize
         );
 
-        // 5. Android explicit AEGON_MOE_CACHE_MB above ceiling -> clamped + flagged for warning
         let p_clamped = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
             max_slab_bytes: hex_slab,
@@ -4266,7 +3848,7 @@ Cached:          2000000 kB
             t2_min_bytes: 0,
             min_slots: MIN_EXPERT_CACHE_SLOTS,
             pinned_ceiling_env_mb: None,
-            moe_cache_env_mb: Some(8192), // 8 GiB explicit on 12 GB phone
+            moe_cache_env_mb: Some(8192),
             legacy_cache_env_mb: None,
             sys_mem: Some((s24_total, 7 * GIB)),
             clamp_explicit_to_ceiling: true,
@@ -4277,7 +3859,6 @@ Cached:          2000000 kB
         assert_eq!(p_clamped.clamped_from_explicit_bytes, Some(8192 * MIB));
         assert!(p_clamped.total_planned_pinned_bytes() <= DEVICE_CAP_12GB_BYTES);
 
-        // 6. Android explicit AEGON_EXPERT_CACHE_MB below ceiling -> honored unclamped
         let p_small_exp = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
             max_slab_bytes: hex_slab,
@@ -4295,7 +3876,6 @@ Cached:          2000000 kB
         assert_eq!(p_small_exp.slab_budget_bytes, (1024 * MIB) as usize);
         assert_eq!(p_small_exp.clamped_from_explicit_bytes, None);
 
-        // 7. Desktop explicit AEGON_MOE_CACHE_MB without AEGON_PINNED_CEILING_MB -> honored directly
         let p_desk_exp = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
             max_slab_bytes: hex_slab,
@@ -4304,7 +3884,7 @@ Cached:          2000000 kB
             t2_min_bytes: 0,
             min_slots: MIN_EXPERT_CACHE_SLOTS,
             pinned_ceiling_env_mb: None,
-            moe_cache_env_mb: Some(14336), // 14 GiB explicit on 125 GB PC
+            moe_cache_env_mb: Some(14336),
             legacy_cache_env_mb: None,
             sys_mem: Some((125 * GIB, 90 * GIB)),
             clamp_explicit_to_ceiling: false,
@@ -4313,7 +3893,6 @@ Cached:          2000000 kB
         assert_eq!(p_desk_exp.slab_budget_bytes, (14336 * MIB) as usize);
         assert_eq!(p_desk_exp.clamped_from_explicit_bytes, None);
 
-        // 8. Desktop WITH explicit AEGON_PINNED_CEILING_MB -> clamps explicit AEGON_MOE_CACHE_MB
         let p_desk_ceil = plan_pinned_budget_with(PinnedBudgetInput {
             slot_bytes,
             max_slab_bytes: hex_slab,
@@ -4340,7 +3919,6 @@ Cached:          2000000 kB
         let s24_total = 11_953_766 * 1024;
         let model_trunk = 1400 * MIB;
 
-        // UMA/Android immediate session creation: live_avail dropped by model_trunk -> no double count
         assert_eq!(
             effective_mem_at_load(
                 Some((s24_total, 6800 * MIB)),
@@ -4349,7 +3927,6 @@ Cached:          2000000 kB
             ),
             Some((s24_total, 6800 * MIB))
         );
-        // UMA/Android delayed session creation after another app ate 1 GiB -> tracks fresh pressure
         assert_eq!(
             effective_mem_at_load(
                 Some((s24_total, 6800 * MIB)),
@@ -4358,7 +3935,6 @@ Cached:          2000000 kB
             ),
             Some((s24_total, 6800 * MIB - GIB))
         );
-        // Desktop dGPU: VRAM alloc did not reduce host MemAvailable -> does not over-count
         assert_eq!(
             effective_mem_at_load(
                 Some((125 * GIB, 90 * GIB)),
@@ -4368,7 +3944,6 @@ Cached:          2000000 kB
             Some((125 * GIB, 90 * GIB))
         );
 
-        // Between-turn headroom re-check: safe when live avail >= 1.5 GiB and pinned <= device cap
         let ok = recheck_pinned_headroom_with(
             4 * GIB,
             TURN_HEADROOM_MIN_BYTES,
@@ -4378,7 +3953,6 @@ Cached:          2000000 kB
         assert!(ok.is_safe());
         assert_eq!(ok.deficit_bytes(), 0);
 
-        // Low live MemAvailable (Wave 4 1.4 GiB < 1.5 GiB margin) -> Low with exact deficit
         let low_avail = recheck_pinned_headroom_with(
             4 * GIB,
             TURN_HEADROOM_MIN_BYTES,
@@ -4388,7 +3962,6 @@ Cached:          2000000 kB
         assert!(!low_avail.is_safe());
         assert_eq!(low_avail.deficit_bytes(), (1536 - 1436) * MIB);
 
-        // Pinned exceeds device cap (e.g. 5 GiB > 4.25 GiB on 12 GB phone) -> Low
         let over_cap = recheck_pinned_headroom_with(
             5 * GIB,
             TURN_HEADROOM_MIN_BYTES,
@@ -4398,7 +3971,6 @@ Cached:          2000000 kB
         assert!(!over_cap.is_safe());
         assert_eq!(over_cap.deficit_bytes(), 5 * GIB - DEVICE_CAP_12GB_BYTES);
 
-        // Unavailable /proc/meminfo -> Unavailable (safe)
         let unavail = recheck_pinned_headroom_with(4 * GIB, TURN_HEADROOM_MIN_BYTES, None, None);
         assert_eq!(unavail, HeadroomStatus::Unavailable);
         assert!(unavail.is_safe());
@@ -4416,7 +3988,6 @@ Cached:          2000000 kB
         let pslot = cache.prefetch_reserve(0, 5).unwrap();
         let mut gplan = GroupedPlan::with_capacity(32, 16);
 
-        // Request 5 distinct experts when capacity is 4 -> Err(InsufficientCapacity), state untouched.
         let too_many = [
             ExpertAssignment { token: 0, expert: 1, weight: 0.2 },
             ExpertAssignment { token: 0, expert: 2, weight: 0.2 },
@@ -4430,7 +4001,6 @@ Cached:          2000000 kB
         ));
         assert_eq!(cache.slot_state(pslot), SlotState::Prefetching);
 
-        // Request 4 distinct experts including the in-flight prefetched expert 5 -> succeeds!
         let fits = [
             ExpertAssignment { token: 0, expert: 5, weight: 0.5 },
             ExpertAssignment { token: 1, expert: 5, weight: 0.5 },
@@ -4461,7 +4031,6 @@ Cached:          2000000 kB
         });
         assert!(cache.max_pred_protected() >= 2 && cache.max_pred_protected() <= 4);
 
-        // Fill cache with layer 0 experts.
         let mut dec = [SlotDecision::Hit(0); 4];
         for chunk in 0..4 {
             let base = (chunk * 4) as u32;
@@ -4471,8 +4040,6 @@ Cached:          2000000 kB
         }
         assert_eq!(cache.free_len(), 0);
 
-        // Protect existing LRU tail (0, 0) BEFORE prefetching (1, 50), so prefetch_reserve
-        // must skip (0, 0) and evict an unprotected slot instead!
         assert!(cache.protect_predicted(0, 0));
         let (slot_00, _) = cache.peek(0, 0).unwrap();
         assert!(cache.is_pred_protected(slot_00));
@@ -4482,7 +4049,6 @@ Cached:          2000000 kB
         assert!(cache.peek(0, 0).is_some(), "prefetch_reserve must not evict protected (0, 0)");
         assert_eq!(cache.pred_protected_count(), 2);
 
-        // Flood with 20 cold demand misses on layer 2 — neither protected expert may be evicted!
         for step in 0..5u32 {
             let base = 20 + step * 4;
             cache
@@ -4498,25 +4064,21 @@ Cached:          2000000 kB
             );
         }
 
-        // Another prefetch also must not evict protected experts.
         let pf2 = cache.prefetch_reserve(3, 60).expect("reserve second prefetch");
         cache.prefetch_complete(pf2);
         assert!(cache.peek(1, 50).is_some());
         assert!(cache.peek(0, 0).is_some());
 
-        // Consuming (1, 50) releases its protection immediately.
         cache.plan_single(1, &[50, 51, 52, 53], &mut dec).unwrap();
         assert!(matches!(dec[0], SlotDecision::Hit(s) if s == pf_slot));
         assert!(!cache.is_pred_protected(pf_slot));
         assert_eq!(cache.stats().prefetch_hits, 1);
 
-        // Retiring layer 0 releases (0, 0)'s protection while leaving layer 3's intact.
         let retired = cache.retire_predicted_for_layer(0);
         assert_eq!(retired, 1);
         assert!(!cache.is_pred_protected(slot_00));
         assert!(cache.is_pred_protected(pf2));
 
-        // Queued cancellation counts as cancelled (not wasted) and clears protection.
         let pf3 = cache.prefetch_reserve(3, 61).unwrap();
         assert!(cache.is_pred_protected(pf3));
         cache.prefetch_cancel_queued(pf3);
@@ -4547,7 +4109,6 @@ Cached:          2000000 kB
             let layer = step % num_layers;
             let mut picked = [0u32; 4];
             for k in 0..top_k {
-                // Mix hot (0..12) and cold (12..64) experts, distinct within layer.
                 loop {
                     let cand = if (next() % 100) < 60 {
                         (next() as usize % 12) as u32
@@ -4561,7 +4122,6 @@ Cached:          2000000 kB
                 }
             }
 
-            // Simulate start-of-layer prefetch hygiene: cancel queued stale or complete finished.
             let mut i = 0;
             while i < active_pf.len() {
                 let (slot, tgt_l) = active_pf[i];
@@ -4577,13 +4137,11 @@ Cached:          2000000 kB
                 }
             }
 
-            // Demand planning MUST ALWAYS succeed (no deadlock or slot exhaustion).
             cache.plan_single(layer, &picked, &mut dec).unwrap_or_else(|e| {
                 panic!("plan_single failed at step {step}: {e}");
             });
             cache.retire_predicted_for_layer(layer);
 
-            // Submit bounded L+1 predictions + resident protections.
             let next_l = (layer + 1) % num_layers;
             for _ in 0..top_k {
                 let eid = (next() as usize % num_experts) as u32;
@@ -4608,7 +4166,6 @@ Cached:          2000000 kB
         let num_layers = 4usize;
         let num_experts = 64usize;
         let top_k = 4usize;
-        // Even experts = class 0 (small, cap 16), odd experts = class 1 (large, cap 12).
         let mut classes = vec![0u8; num_layers * num_experts];
         for l in 0..num_layers {
             for e in 0..num_experts {
@@ -4617,7 +4174,6 @@ Cached:          2000000 kB
         }
         let mut tp = TwoPoolExpertCache::new(num_layers, num_experts, top_k, [16, 12], classes, 64);
 
-        // Warm 8 class-1 experts (odd: 1, 3, 5, 7, 9, 11, 13, 15) on layer 0.
         let mut dec = [SlotDecision::Hit(0); 4];
         for _ in 0..3 {
             tp.plan_single(0, &[1, 3, 5, 7], &mut dec).unwrap();
@@ -4630,7 +4186,6 @@ Cached:          2000000 kB
             }
         }
 
-        // Flood class-0 with 100 cold misses across all 4 layers (>> cap 16).
         for l in 0..num_layers {
             for chunk in 0..8u32 {
                 let base = chunk * 8;
@@ -4642,7 +4197,6 @@ Cached:          2000000 kB
             }
         }
 
-        // Every single warmed class-1 expert MUST still be resident (100% hit)!
         tp.reset_stats();
         let s1 = tp.plan_single(0, &[1, 3, 5, 7], &mut dec).unwrap();
         let s2 = tp.plan_single(0, &[9, 11, 13, 15], &mut dec).unwrap();
@@ -4652,7 +4206,6 @@ Cached:          2000000 kB
         assert_eq!(tp.class_stats()[1].misses, 0);
         assert_eq!(tp.class_stats()[0].hits + tp.class_stats()[0].misses, 0);
 
-        // Prefetch must also stay inside each key's class and never evict the other class.
         let pf0 = tp.prefetch_reserve(1, 0).expect("prefetch class 0");
         assert!(pf0 < 16);
         let pf1 = tp.prefetch_reserve(1, 1).expect("prefetch class 1");
@@ -4660,7 +4213,6 @@ Cached:          2000000 kB
         tp.prefetch_complete(pf0);
         tp.prefetch_complete(pf1);
 
-        // Grouped planning across mixed classes produces disjoint class-correct slots.
         let mut gplan = GroupedPlan::with_capacity(num_experts, 32);
         let assigns = vec![
             ExpertAssignment { token: 0, expert: 0, weight: 0.5 },
@@ -4681,14 +4233,14 @@ Cached:          2000000 kB
 
     #[test]
     fn twopool_floors_budget_ceiling_and_override_clamping() {
-        let s0 = 884_736usize; // Q2_G64 stride
-        let s1 = 1_380_352usize; // Q3_G32 stride
+        let s0 = 884_736usize;
+        let s1 = 1_380_352usize;
         let info = TwoPoolClassInfo {
             slot_strides: [s0, s1],
             total_experts: [8192, 2048],
             max_layer_experts: [236, 128],
         };
-        let budget = 2 * 1024 * 1024 * 1024usize; // 2 GiB
+        let budget = 2 * 1024 * 1024 * 1024usize;
         let max_slab = 256 * 1024 * 1024usize;
 
         for pct_opt in [None, Some(0.0), Some(10.0), Some(35.0), Some(50.0), Some(100.0)] {
@@ -4715,10 +4267,8 @@ Cached:          2000000 kB
             }
         }
 
-        // Tiny budget below hard floors is rejected cleanly.
         assert!(plan_two_pool_budget(info, 4 * 1024 * 1024, max_slab, 8, 4, None).is_err());
 
-        // Tight budget between hard_floor and verify_floor falls back to hard_floor (8 slots each).
         let tight = 8 * s0 + 8 * s1 + 4 * s0;
         let plan_tight = plan_two_pool_budget(info, tight, max_slab, 8, 4, Some(50.0)).unwrap();
         assert!(plan_tight.total_planned_bytes() <= tight);
@@ -4739,7 +4289,6 @@ Cached:          2000000 kB
         let mut tp = TwoPoolExpertCache::new(num_layers, num_experts, 4, [16, 12], classes, 32);
         let mut dec = [SlotDecision::Hit(0); 4];
 
-        // Fill 12 small (0..12) and 10 large (16..26) experts.
         tp.plan_single(0, &[0, 1, 2, 3], &mut dec).unwrap();
         tp.plan_single(0, &[4, 5, 6, 7], &mut dec).unwrap();
         tp.plan_single(0, &[8, 9, 10, 11], &mut dec).unwrap();
@@ -4747,7 +4296,6 @@ Cached:          2000000 kB
         tp.plan_single(0, &[20, 21, 22, 23], &mut dec).unwrap();
         tp.plan_single(0, &[24, 25, 16, 17], &mut dec).unwrap();
 
-        // Record which keys lived in kept local slots (0..8 for small, 0..6 for large).
         let mut kept_small = Vec::new();
         for e in 0..12u32 {
             if let Some((gs, SlotState::Ready)) = tp.peek(0, e)
@@ -4767,13 +4315,11 @@ Cached:          2000000 kB
         assert!(!kept_small.is_empty());
         assert!(!kept_large.is_empty());
 
-        // Shrink both pools to [8, 6].
         let dropped = tp.resize_capacities([8, 6]);
         assert!(dropped[0] > 0 && dropped[1] > 0);
         assert_eq!(tp.class_capacities(), [8, 6]);
         assert_eq!(tp.capacity(), 14);
 
-        // Surviving small residents stay at same local slot; surviving large residents shift by new cap0=8!
         for &(e, local) in &kept_small {
             assert_eq!(tp.peek(0, e), Some((local, SlotState::Ready)));
         }
@@ -4781,7 +4327,6 @@ Cached:          2000000 kB
             assert_eq!(tp.peek(0, e), Some((8 + local, SlotState::Ready)));
         }
 
-        // Regrow to [14, 10]: all surviving residents stay intact and new slots are usable.
         let dropped2 = tp.resize_capacities([14, 10]);
         assert_eq!(dropped2, [0, 0]);
         assert_eq!(tp.class_capacities(), [14, 10]);
@@ -4833,12 +4378,6 @@ Cached:          2000000 kB
         assert_eq!(legacy.stats(), wrapped.stats());
     }
 
-    /// Host-only trace simulation replaying real Qwen4-35B router traces against candidate
-    /// two-pool Q3 byte shares at 1.5, 2.0, and 2.25 GiB budgets.
-    ///
-    /// Run with:
-    /// `AEGON_TWOPOOL_SIM_CALIB=<calib dir> AEGON_TWOPOOL_SIM_MODEL=<mixed .aegon> \
-    /// cargo test -p aegon-core --release twopool_real_trace_sim -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn twopool_real_trace_sim() {
@@ -4854,7 +4393,6 @@ Cached:          2000000 kB
         assert!(calib_dir.exists(), "missing calib dir: {}", calib_dir.display());
         assert!(model_path.exists(), "missing mixed model: {}", model_path.display());
 
-        // 1. Parse meta.txt
         let meta = std::fs::read_to_string(calib_dir.join("meta.txt")).unwrap();
         let mut layers = 0usize;
         let mut topk = 0usize;
@@ -4882,7 +4420,6 @@ Cached:          2000000 kB
         }
         assert_eq!(doc_lens.iter().sum::<usize>(), total_tokens);
 
-        // 2. Read expert dtypes & strides from the real Stage 3 mixed archive
         let ws = WeightSource::open(model_path).unwrap();
         let cfg = ws.load_qwen4_moe_config().unwrap();
         let hs = cfg.hidden_size;
@@ -4928,7 +4465,6 @@ Cached:          2000000 kB
             total_c[1], min_layer_c[1], max_layer_c[1], s_q3, s_q3 as f64 / 1_048_576.0,
         );
 
-        // 3. Load all layerNN.eid.u8 traces
         let mut eids_by_layer: Vec<Vec<u8>> = Vec::with_capacity(layers);
         let mut accesses_by_class = [0u64; 2];
         for l in 0..layers {
@@ -4956,7 +4492,6 @@ Cached:          2000000 kB
             default_two_pool_large_pct(info)
         );
 
-        // Helper: replay all documents (cold reset per doc) AND continuous stream
         let replay = |mode_label: &str, budget_bytes: usize, pct_opt: Option<f64>, single_pool: bool| {
             let mut per_doc_hits = 0u64;
             let mut per_doc_misses = 0u64;

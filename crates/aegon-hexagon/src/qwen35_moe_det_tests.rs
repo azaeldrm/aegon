@@ -1,8 +1,3 @@
-//! Host-emulator determinism & cache-coherence stress tests for MiniCPM5-15B
-//! GqaDense+MoE (mixed Q2_G64/Q3_G32 + Hadamard 64, two-pool T1, two-class T2
-//! `MoeRamTier`, `DirectExpertFile` bounce I/O, L+1 async `PrefetchPool`, and
-//! Method 16 multi-batch prefill at `B = 32` for `top_k = 16, 12, 10`).
-
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::PathBuf;
@@ -207,7 +202,6 @@ impl HostDspEmu {
                 _so_path: so_path,
                 mu: std::sync::Mutex::new(()),
             };
-            // Initialize persistent 4-HVX pool + 8 MB VTCM (Method 2)
             let init_in: [u32; 3] = [4, 8 * 1024 * 1024, 0];
             let mut init_out: [u64; 4] = [0; 4];
             let mut args = [
@@ -287,9 +281,6 @@ fn add_q4_matrix(wr: &mut AegonWriter, name: &str, rows: usize, cols: usize, rng
         .unwrap();
 }
 
-/// Build a compact 4 KiB-aligned synthetic MiniCPM5 mixed Q2_G64/Q3_G32 `.aegon` pack
-/// with real `hs = 2048, exp_inter = 512, had_log2 = 6`, `n_moe_layers` MoE layers (`1..=n_moe_layers`),
-/// and `num_experts` routed experts per layer (alternating Q2_G64 and Q3_G32).
 fn build_synthetic_mixed_pack(
     n_moe_layers: usize,
     num_experts: usize,
@@ -384,7 +375,6 @@ fn build_synthetic_mixed_pack(
     .unwrap();
     let mut rng = Rng(0xDEADBEEF_1337_55AA);
 
-    // Minimal embeddings / final norm / lm_head
     add_q4_matrix(&mut wr, "token_embd.weight", vocab_size, hs, &mut rng);
     add_f32_vec(&mut wr, "output_norm.weight", &vec![1.0f32; hs]);
     add_q4_matrix(&mut wr, "output.weight", vocab_size, hs, &mut rng);
@@ -393,7 +383,6 @@ fn build_synthetic_mixed_pack(
     let q_dim = num_heads * head_dim;
     let kv_dim = num_kv_heads * head_dim;
 
-    // Layer 0 dense
     add_f32_vec(&mut wr, "blk.0.attn_norm.weight", &vec![1.0f32; hs]);
     add_f32_vec(&mut wr, "blk.0.post_attention_norm.weight", &vec![1.0f32; hs]);
     add_q4_matrix(&mut wr, "blk.0.attn_q.weight", q_rows, hs, &mut rng);
@@ -413,8 +402,6 @@ fn build_synthetic_mixed_pack(
     let mut tmp_gu = vec![0.0f32; exp_inter * hs];
     let mut tmp_dn = vec![0.0f32; hs * exp_inter];
 
-    // Pre-quantize 8 distinct Q2_G64 and 8 distinct Q3_G32 base records (fast!), then stamp each
-    // (layer, eid) with unique low-bit tweaks so every expert has globally unique bytes on disk.
     let mut make_base_rec = |is_q3: bool, r: &mut Rng| -> Vec<u8> {
         let dt = if is_q3 {
             ExpertDType::Q3G32
@@ -501,7 +488,6 @@ fn build_synthetic_mixed_pack(
             } else {
                 q2_pool[(eid + l) % q2_pool.len()].clone()
             };
-            // Stamp unique (layer, eid) fingerprint into first 4 packed quant bytes (always valid 2-bit codes)
             let tag = (((l as u32) << 16) ^ (eid as u32) ^ 0xA55A_3C3C).to_le_bytes();
             for i in 0..4 {
                 rec[i] ^= tag[i];
@@ -581,7 +567,6 @@ impl TwoPoolHarness {
         let df = open_direct_expert_file_for_weights_with_mode(weights, DirectIoMode::Auto)
             .unwrap()
             .expect("direct file expected");
-        // Exercise exact S24 Ultra EFAULT -> permanent aligned bounce buffer path!
         df.set_simulate_direct_errno(14);
 
         let mut bufs = Vec::new();
@@ -668,14 +653,6 @@ impl TwoPoolHarness {
     }
 }
 
-/// Shadow-DSP-cache stress test covering Suspects 1, 2, 3, and 4:
-/// - `hint_next_layer_experts` runs BEFORE the current layer's chunks finish
-/// - Tiny two-pool T1 (`[48, 48]`) + tiny two-class T2 `MoeRamTier` (demotes, promotes, swaps, evicts)
-/// - Real 4 KiB-aligned `.aegon` file + `DirectExpertFile` with `EFAULT` bounce buffer
-/// - Randomized prefetch timing delays + overlapped `run_miss_jobs_opt_in_scope_dio`
-/// - Tracks a shadow DSP view of every T1 slot (updated ONLY when `miss_ptrs` syncs that slot)
-///   and asserts 100% byte-exact expert weights + zeroed 128B HVX tails + exact `(tok, tok_k)`
-///   mapping BEFORE and AFTER every chunk across multi-batch prefill, verify, and decode.
 #[test]
 fn two_pool_ram_tier_prefetch_shadow_coherence_stress() {
     let n_moe = 3usize;
@@ -688,10 +665,6 @@ fn two_pool_ram_tier_prefetch_shadow_coherence_stress() {
         .map(|l| inspect_qwen35_moe_layer_experts(&weights, &cfg, moe, l).unwrap())
         .collect();
 
-    // Tiny two-pool T1: 48 Q2 slots + 48 Q3 slots across 3 layers * 32 experts/class = 96/class
-    // -> guarantees heavy T1 evictions every single batch!
-    // Tiny T2: 32 MiB max / 16 MiB chunks -> holds ~11-18 experts/chunk -> guarantees T2 demotes,
-    // promotes, swaps, AND T2 evictions!
     let mut h = TwoPoolHarness::new(
         &weights,
         &cfg,
@@ -711,16 +684,15 @@ fn two_pool_ram_tier_prefetch_shadow_coherence_stress() {
 
     for step in 0..18usize {
         let batch = match step % 6 {
-            0..=2 => 32usize, // multi-batch prefill B=32
-            3 => 4usize,      // verify B=4
-            _ => 1usize,      // decode B=1 after prefill
+            0..=2 => 32usize,
+            3 => 4usize,
+            _ => 1usize,
         };
         for rel in 0..n_moe {
             let l = moe.first_moe_layer + rel;
             let en = &expert_names[rel];
             let mut routes = vec![Qwen4RouteOut::default(); batch];
             for t in 0..batch {
-                // Pick `top_k` distinct experts (with occasional duplicate on decode step to test dedup)
                 let mut picked = Vec::with_capacity(top_k);
                 while picked.len() < top_k {
                     let e = rng.next_u32() % (num_experts as u32);
@@ -747,7 +719,6 @@ fn two_pool_ram_tier_prefetch_shadow_coherence_stress() {
                     )
                     .unwrap();
 
-                // Hint L+1 BEFORE executing current layer (exact production order!)
                 if rel + 1 < n_moe {
                     let hints: Vec<u32> = (0..12).map(|_| rng.next_u32() % (num_experts as u32)).collect();
                     let _ = h.engine.hint_next_layer_experts(
@@ -759,11 +730,9 @@ fn two_pool_ram_tier_prefetch_shadow_coherence_stress() {
                     );
                 }
 
-                // Execute demand misses
                 run_miss_jobs_dio(&plan.miss_jobs, en, max_slot_stride, h.engine.direct_pool())
                     .unwrap();
 
-                // Simulate FastRPC/StepLink cache sync for miss_ptrs ONLY
                 for (&ptr, &sync_len) in plan.miss_ptrs.iter().zip(&plan.miss_sync_lens) {
                     let slot = *h.slot_by_ptr.get(&ptr).expect("unknown miss ptr");
                     let cpu = unsafe {
@@ -772,11 +741,9 @@ fn two_pool_ram_tier_prefetch_shadow_coherence_stress() {
                     shadow_dsp[slot][..sync_len].copy_from_slice(&cpu[..sync_len]);
                 }
 
-                // Random delay to let L+1 prefetches race against decode execution
                 let delay_us = (rng.next_u32() % 250) as u64;
                 std::thread::sleep(Duration::from_micros(delay_us));
 
-                // Verify EVERY hit and miss_exec slot against ground truth AND shadow DSP cache!
                 let mut seen_k = [false; 16];
                 for &(va, w, sk) in plan.hits.iter().chain(plan.miss_exec.iter()) {
                     let k = sk as usize;
@@ -812,7 +779,6 @@ fn two_pool_ram_tier_prefetch_shadow_coherence_stress() {
                     .plan_grouped_batch(&h.storage, &weights, l, en, &routes, top_k)
                     .unwrap();
 
-                // Hint L+1 BEFORE executing current layer's chunks (exact qwen35_dsp.rs order!)
                 if rel + 1 < n_moe {
                     let hints: Vec<u32> = (0..24).map(|_| rng.next_u32() % (num_experts as u32)).collect();
                     let _ = h.engine.hint_next_layer_experts(
@@ -913,7 +879,6 @@ fn two_pool_ram_tier_prefetch_shadow_coherence_stress() {
 
                     for ci in 0..miss_ranges.len() {
                         let r_cur = miss_ranges[ci].clone();
-                        // Sync current chunk's miss_ptrs into Shadow DSP Cache
                         for (&ptr, &sync_len) in plan.miss_ptrs[r_cur.clone()]
                             .iter()
                             .zip(&plan.miss_sync_lens[r_cur.clone()])
@@ -1264,7 +1229,6 @@ fn run_prefill_emu_pass(
                 .plan_grouped_batch(&h.storage, weights, l, en, &routes, top_k)
                 .unwrap();
 
-            // Submit L+1 prefetch hints BEFORE executing current layer (production order!)
             if rel + 1 < n_moe {
                 let hints: Vec<u32> = (0..24)
                     .map(|_| rng.next_u32() % (moe.num_experts as u32))
@@ -1573,24 +1537,11 @@ fn count_bit_diffs(a: &[f32], b: &[f32]) -> (usize, f32) {
     (diffs, max_abs)
 }
 
-/// End-to-end host-emulator determinism test reproducing the exact S24 Ultra failure:
-/// multi-batch `B = 32` prefill (2 batches = 64 tokens) on MiniCPM5 shape (`hs = 2048`,
-/// `exp_inter = 512`, mixed Q2_G64/Q3_G32 + Hadamard 64) with tiny two-pool T1 + two-class
-/// T2 `MoeRamTier` + `DirectExpertFile` + L+1 async `PrefetchPool` across `top_k = 16, 12, 10`.
-///
-/// Before fixing `g_prefill_l2` canonical headroom, `32 * top_k * 2048 * 4 > 2396 KiB` for
-/// `top_k = 10, 12, 16`, so `q4p_run_moe_group_batch` silently drops to `use_canonical = 0`
-/// and accumulates experts into `shexp_out_b` in hit-vs-miss execution order — causing Run A
-/// and Run B (different cache residency / prefetch timing) to diverge on batch 2 and vs decode!
 #[test]
 fn minicpm5_dsp_prefill_b32_mixed_is_bit_exact_across_repeats_and_decode() {
     let emu = HostDspEmu::global();
     let _guard = emu.mu.lock().unwrap();
 
-    // 2 MoE layers x 48 experts (24 Q2_G64 + 24 Q3_G32 per layer = 48/class total):
-    // RunA uses [32, 32] T1 slots and RunB uses [40, 40] T1 slots, so batch 1 evicts
-    // different subsets of layer 1's experts during layer 2, producing different hit/miss
-    // partitions on batch 2 across all three top_k = 16, 12, 10 at B = 32!
     let n_moe = 2usize;
     let num_experts = 48usize;
     let batch = 32usize;
@@ -1615,7 +1566,6 @@ fn minicpm5_dsp_prefill_b32_mixed_is_bit_exact_across_repeats_and_decode() {
             *v = rng.f32(0.5);
         }
 
-        // Run A: tighter T1 cache + hint seed 1
         let out_a = run_prefill_emu_pass(
             emu,
             &weights,
@@ -1629,7 +1579,6 @@ fn minicpm5_dsp_prefill_b32_mixed_is_bit_exact_across_repeats_and_decode() {
             caps_a,
             0x1111_AAAA,
         );
-        // Run B: slightly larger T1 cache + hint seed 2 -> different hit/miss split on batch 2!
         let out_b = run_prefill_emu_pass(
             emu,
             &weights,
@@ -1643,8 +1592,6 @@ fn minicpm5_dsp_prefill_b32_mixed_is_bit_exact_across_repeats_and_decode() {
             caps_b,
             0x2222_BBBB,
         );
-        // Run C: sequential B=1 decode for the first 4 tokens on top_k=16 to verify bit-exact
-        // parity with B=1 decode alongside RunA == RunB across all 64 tokens for k=16, 12, 10.
         let (ab_diffs, ab_max) = count_bit_diffs(&out_a, &out_b);
         if top_k == 16 {
             let dec_toks = 4usize;
@@ -1722,8 +1669,6 @@ fn canonical_l2_batch_sizing_keeps_minicpm5_b32_and_clamps_oversized_top_k() {
             "MiniCPM5 top_k={top_k} must stay at B=32 with canonical 5888 KiB g_prefill_l2"
         );
     }
-    // Future oversized config (top_k=32 @ hs=2048 -> 32*32*8 KiB = 8192 KiB > 4188 KiB) must clamp
-    // instead of silently falling back to non-canonical group-order accumulation.
     let huge_moe = MoeFfnConfig {
         num_experts: 160,
         top_k: 32,

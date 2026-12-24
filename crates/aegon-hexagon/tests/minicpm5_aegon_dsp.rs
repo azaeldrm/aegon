@@ -1,13 +1,3 @@
-//! Host-emulator end-to-end verification for GqaDense-MoE (MiniCPM5-15B) in the new
-//! 4 KiB-aligned `.aegon` 2D expert layout (all Q2_G64, all Q3_G32, and mixed Q2_G64/Q3_G32
-//! with `had_log2 = 6` on routed experts only, layer 0 dense, top-16 of 160).
-//!
-//! Compares the real Hexagon v75 DSP skeleton (`dsp/aegon_dsp/aegon_dsp_skel.c`, via
-//! `dsp/aegon_dsp/hvx_minicpm5_aegon_verify.c` compiled with `-Werror`) directly against
-//! the Rust CPU oracle (`aegon_cpu::qwen35::Qwen35Model`) for decode, split StepLink decode
-//! (with per-slot `sync_len_128` bounds probing), batched prefill (B=6 & B=20), and
-//! speculative verify (B=4 + rollback).
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -196,7 +186,7 @@ fn build_synthetic_minicpm5_aegon_with_trunk_had(
     let num_experts = 160usize;
     let top_k = 16usize;
     let vocab_size = 256usize;
-    let num_layers = 3usize; // Layer 0 dense, Layers 1..2 MoE
+    let num_layers = 3usize;
     let had_log2 = 6u32;
 
     let cfg = Qwen35Config {
@@ -329,11 +319,6 @@ fn build_synthetic_minicpm5_aegon_with_trunk_had(
                 &mut rng,
             );
         } else {
-            // Partition the first 64 experts into 4 groups of 16 (each sharing one router row
-            // vector, with 12 Q2_G64 + 4 Q3_G32 per group in the mixed pack) and give the
-            // remaining 96 experts a negative bias. Different tokens pick different groups
-            // (exercising up to 64 unique experts per layer in batched prefill), while the
-            // 4-group margin prevents razor-thin FP16/F32 boundary flips at rank 16/17.
             let n_groups = 4usize;
             let group_rows: Vec<Vec<f32>> = (0..n_groups)
                 .map(|_| (0..hs).map(|_| rng.f32(0.12)).collect())
@@ -385,8 +370,6 @@ fn build_synthetic_minicpm5_aegon_with_trunk_had(
             let q2_stride = align_up(q2_rec as u64, 4096) as usize;
             let q3_stride = align_up(q3_rec as u64, 4096) as usize;
 
-            // Pre-quantize 16 distinct records per dtype so debug-mode test builds finish in < 1s
-            // while still storing all 160 real 4 KiB-aligned experts per MoE layer.
             let pool_n = 16usize;
             match layout {
                 SynthLayout::AllQ2G64 => {
@@ -426,7 +409,6 @@ fn build_synthetic_minicpm5_aegon_with_trunk_had(
                     .unwrap();
                 }
                 SynthLayout::MixedQ2G64Q3G32 => {
-                    // Mix Q2_G64 and Q3_G32 per expert (120 Q2 + 40 Q3 per layer, interleaved).
                     let q2_pool: Vec<Vec<u8>> = (0..pool_n)
                         .map(|_| make_expert_record(hs, exp_inter, had_log2, ExpertDType::Q2G64, &mut rng))
                         .collect();
@@ -782,7 +764,6 @@ fn write_dsp_fixture(
         (off as u32, sc_off as u32)
     };
 
-    // Layer 0 dense slab
     let mut dense_slab = Vec::new();
     let (k0, v0) = match state_layout.layers[0] {
         Qwen35HexLayerOff::FullAttn { k_off, v_off } => (k_off as u32, v_off as u32),
@@ -850,15 +831,14 @@ fn write_dsp_fixture(
     };
     dense_desc.layers[0] = ld0;
 
-    // MoE trunk slab (layers 1..num_hidden_layers)
     let mut moe_slab = Vec::new();
     let n_moe = cfg.num_hidden_layers - moe.first_moe_layer;
     let mut moe_descs = Vec::with_capacity(n_moe);
-    let layer_flags = (1u32 << 0) // STD_RESIDUAL
-        | (1u32 << 1)             // KV_FP16
-        | (1u32 << 2)             // NO_QK_NORM
-        | (1u32 << 4)             // ROUTER_SIGMOID_BIAS
-        | (1u32 << 5);            // NO_SHEXP_GATE
+    let layer_flags = (1u32 << 0)
+        | (1u32 << 1)
+        | (1u32 << 2)
+        | (1u32 << 4)
+        | (1u32 << 5);
 
     for l in moe.first_moe_layer..cfg.num_hidden_layers {
         let p = format!("blk.{l}");
@@ -936,7 +916,6 @@ fn write_dsp_fixture(
     let moe_slab_sz = align_up(moe_slab.len() as u64, 4096) as usize;
     moe_slab.resize(moe_slab_sz, 0);
 
-    // lm_head Q4_G32 SoA
     let lm_sz = weights.q4_soa_size_bytes("output.weight").unwrap();
     let lm_alloc = align_up(lm_sz as u64, 4096) as usize;
     let mut lm_head = vec![0u8; lm_alloc];
@@ -1047,7 +1026,6 @@ fn verify_layout_with_trunk_had_against_cpu_oracle(layout: SynthLayout, trunk_ha
     let cfg = weights.load_qwen35_runtime_config().unwrap();
     let top_k = cfg.moe.as_ref().unwrap().top_k;
 
-    // 1. Check budget report & two-pool detection
     {
         let _m = ScopedMemAvailableOverride::new(Some(16 * 1024 * 1024 * 1024));
         let rep = planned_qwen35_hexagon_budget_report(&weights, 64).unwrap();
@@ -1073,7 +1051,6 @@ fn verify_layout_with_trunk_had_against_cpu_oracle(layout: SynthLayout, trunk_ha
         }
     }
 
-    // 2. Run CPU oracle (`aegon_cpu::qwen35::Qwen35CpuModel`) over 6 tokens
     let tokens: Vec<u32> = (0..20u32).map(|i| (i * 11 + 5) % 256).collect();
     let n_tokens = 6usize;
     let cpu_model = Arc::new(Qwen35CpuModel::load(weights.clone()).unwrap());
@@ -1084,7 +1061,6 @@ fn verify_layout_with_trunk_had_against_cpu_oracle(layout: SynthLayout, trunk_ha
         cpu_logits.push(cpu_sess.logits.clone());
     }
 
-    // 3. Export fixture and run real DSP host emulator (decode, split StepLink, verify B=4 + rollback, prefill B=6 & B=20)
     let fix_path = TempFile(std::env::temp_dir().join(format!(
         "aegon_minicpm5_fix_{}_had{}_k{top_k}_{}.bin",
         layout.tag(),
@@ -1113,7 +1089,6 @@ fn verify_layout_with_trunk_had_against_cpu_oracle(layout: SynthLayout, trunk_ha
         output.status.code()
     );
 
-    // 4. Compare DSP logits against CPU oracle across all 6 tokens
     let raw_out = std::fs::read(&out_path.0).unwrap();
     assert_eq!(raw_out.len(), n_tokens * cfg.vocab_size * 4);
     let dsp_logits: Vec<f32> = raw_out
@@ -1132,8 +1107,6 @@ fn verify_layout_with_trunk_had_against_cpu_oracle(layout: SynthLayout, trunk_ha
             .fold(0.0f32, f32::max);
         let a_dsp = argmax(dl);
         let a_cpu = argmax(cl);
-        // Compute top-1 vs top-2 margin in CPU logits to distinguish genuine mismatches from
-        // random-weight near-ties (< 0.05 gap when max_abs is ~0.04 from FP16 activation scale).
         let mut top1 = f32::NEG_INFINITY;
         let mut top2 = f32::NEG_INFINITY;
         for &v in cl {
@@ -1195,7 +1168,6 @@ fn minicpm5_aegon_mixed_direct_io_4k_alignment_verified() {
     let (tmp_model, _) = build_synthetic_minicpm5_aegon(SynthLayout::MixedQ2G64Q3G32);
     let weights = WeightSource::open(&tmp_model.0).unwrap();
 
-    // Verify 4 KiB alignment metadata on layers 1 & 2 (layer 0 is dense)
     assert!(!weights.has_aegon_experts(0));
     assert!(weights.has_aegon_experts(1));
     assert!(weights.has_aegon_experts(2));
@@ -1208,7 +1180,6 @@ fn minicpm5_aegon_mixed_direct_io_4k_alignment_verified() {
         }
     }
 
-    // Verify DirectExpertFile opens cleanly in Auto mode and O_DIRECT bounce reads match mmap bit-for-bit
     if let Ok(Some(df)) = open_direct_expert_file_for_weights_with_mode(&weights, DirectIoMode::Auto)
     {
         let pool = PrefetchPool::new_direct(16);

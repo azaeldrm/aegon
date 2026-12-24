@@ -46,9 +46,6 @@ fn build_prompt_tokens(model: &Gemma4VulkanModel, min_len: usize) -> Vec<u32> {
     tokens
 }
 
-/// Exact Hexagon HVX `Vhf` pack + unpack roundtrip over a Hexagon-shaped byte buffer
-/// (SWA `cap = (sliding_window + 32).min(hex_max_ctx)`, full `cap = hex_max_ctx`),
-/// verifying bit-exact FP16 preservation from a real Vulkan export.
 fn verify_vulkan_export_through_hexagon_vhf_bytes(
     st: &HandoffState,
     model: &Gemma4VulkanModel,
@@ -72,11 +69,9 @@ fn verify_vulkan_export_through_hexagon_vhf_bytes(
             hex_max_ctx
         };
 
-        // 1. Remap into Hexagon capacity (mirrors Hexagon import cap/ring remap).
         let mut hex_lin = KvLayerF16::new(n_kv, hd, hex_cap, is_sliding);
         copy_kv_remap(vk_kv, &mut hex_lin, pos).expect("remap vk -> hex cap");
 
-        // 2. Pack into HVX Vhf byte layout (even/odd halfword interleave per 64-elem vector).
         let pack_vhf = |src: &[u16]| -> Vec<u8> {
             let mut dst = vec![0u8; src.len() * 2];
             for (s64, d128) in src.chunks_exact(64).zip(dst.chunks_exact_mut(128)) {
@@ -115,7 +110,6 @@ fn verify_vulkan_export_through_hexagon_vhf_bytes(
             v: unpack_vhf(&v_bytes),
         };
 
-        // 3. Remap back to Vulkan capacity and assert bit-exact FP16 across Hexagon's live window.
         let mut back_vk = KvLayerF16::new(n_kv, hd, vk_kv.cap, is_sliding);
         copy_kv_remap(&hex_back, &mut back_vk, pos).expect("remap hex -> vk cap");
 
@@ -160,7 +154,6 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
         model.cfg.sliding_window
     );
 
-    // Session A: reference prefill + 16 greedy decode tokens.
     let mut sess_a = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_a");
     sess_a.prefill_tokens(&prompt).expect("sess_a prefill");
     let a_step0_logits = sess_a.logits.clone();
@@ -178,7 +171,6 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     }
     drop(sess_a);
 
-    // Session B: prefill same prompt, export state.
     let mut sess_b = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_b");
     sess_b.prefill_tokens(&prompt).expect("sess_b prefill");
     let mut state = HandoffState::default();
@@ -188,12 +180,8 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     assert_eq!(state.layers.len(), model.cfg.first_kv_shared_layer());
     assert_eq!(state.logits.len(), model.cfg.vocab_size);
 
-    // Verify Vulkan export -> Hexagon Vhf byte layout -> back reproduces FP16 bit-exactly.
     verify_vulkan_export_through_hexagon_vhf_bytes(&state, &model, 2048);
 
-    // Verify GPU Vhf export matches CPU reference exporter + pack_f16_to_vhf_bytes BIT FOR BIT
-    // (including SWA ring wrap from Vulkan cap=640 into Hexagon cap=544!), AND GPU Vhf import
-    // produces exact 0.0 logit diff across 16 decode steps!
     assert!(sess_b.supports_vhf_handoff());
     let hex_specs: Vec<Option<VhfLayerSpec>> = (0..model.cfg.first_kv_shared_layer())
         .map(|l| {
@@ -276,15 +264,12 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     assert_eq!(tokens_gpu, tokens_a, "[{label}] GPU Vhf imported tokens diverged");
     drop(sess_gpu);
 
-    // Verify Q8_G32 CPU export_state_q8 / import_state AND GPU Q8 view (different caps + wrapped SWA ring)
-    // produce BIT-IDENTICAL live rows and 0.0 next-token logit diff!
     assert!(sess_b.accepts_q8_state());
     let mut state_q8 = HandoffState::default();
     assert!(sess_b.export_state_q8(&mut state_q8).expect("sess_b export_state_q8"));
     assert_eq!(state_q8.pos, prompt.len());
     assert_eq!(state_q8.layers.len(), model.cfg.first_kv_shared_layer());
 
-    // 1) CPU export_state_q8 -> import_state roundtrip
     let mut sess_q8_cpu = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_q8_cpu");
     sess_q8_cpu.import_state(&state_q8).expect("sess_q8_cpu import KvQ8");
     let mut state_q8_re = HandoffState::default();
@@ -322,7 +307,6 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     assert_eq!(tokens_q8_cpu, tokens_a, "[{label}] CPU Q8 imported tokens diverged");
     drop(sess_q8_cpu);
 
-    // 2) GPU Q8 view roundtrip with Hexagon SWA cap=544 != Vulkan cap=640 (wrapped ring!)
     let hex_specs_q8: Vec<Option<VhfLayerSpec>> = hex_specs
         .iter()
         .map(|s| s.map(|mut sp| { sp.format = KvFormat::Q8G32; sp }))
@@ -376,7 +360,6 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
         .expect("gpu q8 export+import")
         .expect("gpu q8 path active");
     assert_eq!(sess_gpu_q8.pos, prompt.len());
-    // Re-export and check live rows within Hexagon's cap are byte-identical!
     let mut state_gpu_q8_re = HandoffState::default();
     assert!(sess_gpu_q8.export_state_q8(&mut state_gpu_q8_re).expect("sess_gpu_q8 re-export"));
     for (l, ((la, lb), sp)) in state_q8.layers.iter().zip(state_gpu_q8_re.layers.iter()).zip(hex_specs_q8.iter()).enumerate() {
@@ -411,7 +394,6 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     assert_eq!(tokens_gpu_q8, tokens_a, "[{label}] GPU Q8 imported tokens diverged");
     drop(sess_gpu_q8);
 
-    // 3) GPU Q8 view roundtrip with EQUAL caps (Vulkan's own vhf_layer_specs() == KvFormat::Q8G32)
     let mut sess_gpu_eq = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_gpu_eq");
     let eq_specs = sess_gpu_eq.vhf_layer_specs().expect("vk vhf_layer_specs");
     assert!(eq_specs.iter().all(|s| s.unwrap().format == KvFormat::Q8G32));
@@ -423,7 +405,6 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     assert_eq!(max_abs_diff(&sess_gpu_eq.logits, &a_step1_logits), 0.0);
     drop(sess_gpu_eq);
 
-    // Fresh Session C: import state, greedy-decode 16 tokens.
     let mut sess_c = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_c");
     sess_c.import_state(&state).expect("sess_c import");
     assert_eq!(sess_c.pos, prompt.len());
@@ -457,7 +438,6 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     );
     drop(sess_c);
 
-    // Optional CPU cross-backend verification: import Vulkan's HandoffState into Gemma4CpuSession.
     if test_cpu {
         let cpu_ws = WeightSource::open(Path::new(model_path)).expect("open cpu weights");
         let cpu_model = Arc::new(Gemma4CpuModel::load(cpu_ws).expect("load cpu model"));
@@ -485,18 +465,15 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
         assert_eq!(cpu_tokens, tokens_a[..4], "{label}: CPU decode after Vulkan import diverged");
     }
 
-    // Measure 2K-position Vulkan export & import timings (warm, reusing staging + HandoffState).
     let extra = build_prompt_tokens(&model, max_ctx - sess_b.pos);
     sess_b.prefill_tokens(&extra).expect("sess_b prefill to 2048");
     assert_eq!(sess_b.pos, max_ctx);
 
     let mut st_2k = HandoffState::default();
-    // Cold/warmup pass (allocates staging & HandoffState Vecs)
     sess_b.export_state(&mut st_2k).expect("warmup 2k export");
     let mut sess_d = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_d");
     sess_d.import_state(&st_2k).expect("warmup 2k import");
 
-    // Warm passes (steady-state multi-turn cost, zero allocs; report median of 3)
     let mut exp_runs = [0.0f64; 3];
     let mut imp_runs = [0.0f64; 3];
     let mut cpu_exp_ph = HandoffPhaseTimings::default();
@@ -521,12 +498,10 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     let exp_ms = exp_runs[1];
     let imp_ms = imp_runs[1];
 
-    // Warm GPU Vhf direct path (Vulkan -> Hexagon-shaped staging -> Vulkan, median of 3)
     let mut gpu_exp_runs = [0.0f64; 3];
     let mut gpu_imp_runs = [0.0f64; 3];
     let mut gpu_exp_ph = HandoffPhaseTimings::default();
     let mut gpu_imp_ph = HandoffPhaseTimings::default();
-    // Cold warmup pass
     sess_b
         .export_vhf_with(Some(&hex_specs), &mut |view| sess_d.import_vhf(view))
         .expect("warmup gpu 2k")
@@ -560,7 +535,6 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     gpu_exp_runs.sort_by(|a, b| a.total_cmp(b));
     gpu_imp_runs.sort_by(|a, b| a.total_cmp(b));
 
-    // Warm GPU Q8 direct path (Vulkan -> Hexagon-shaped Q8 staging -> Vulkan, median of 3)
     let mut gpu_q8_exp_runs = [0.0f64; 3];
     let mut gpu_q8_imp_runs = [0.0f64; 3];
     let mut gpu_q8_exp_ph = HandoffPhaseTimings::default();
@@ -598,7 +572,6 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     gpu_q8_exp_runs.sort_by(|a, b| a.total_cmp(b));
     gpu_q8_imp_runs.sort_by(|a, b| a.total_cmp(b));
 
-    // Warm CPU Q8 path (export_state_q8 + import_state, median of 3)
     let mut st_2k_q8 = HandoffState::default();
     sess_b.export_state_q8(&mut st_2k_q8).expect("warmup 2k q8 export");
     sess_d.import_state(&st_2k_q8).expect("warmup 2k q8 import");
@@ -704,33 +677,28 @@ fn gemma4_vulkan_import_validation() {
     let mut valid = HandoffState::default();
     sess.export_state(&mut valid).expect("export");
 
-    // Wrong arch
     let mut bad = valid.clone();
     bad.arch = "qwen35".into();
     assert!(sess.import_state(&bad).is_err());
     assert_eq!(sess.pos, orig_pos);
     assert_eq!(sess.logits, orig_logits);
 
-    // pos > max_ctx
     let mut bad = valid.clone();
     bad.pos = max_ctx + 1;
     assert!(sess.import_state(&bad).is_err());
     assert_eq!(sess.pos, orig_pos);
 
-    // Wrong layer count (e.g. adding KV-shared layer)
     let mut bad = valid.clone();
     bad.layers.push(LayerState::None);
     assert!(sess.import_state(&bad).is_err());
     assert_eq!(sess.pos, orig_pos);
 
-    // Wrong logits length
     let mut bad = valid.clone();
     bad.logits.pop();
     assert!(sess.import_state(&bad).is_err());
     assert_eq!(sess.pos, orig_pos);
     assert_eq!(sess.logits, orig_logits);
 
-    // GPU import_vhf validation errors must also leave destination session completely unchanged!
     let bad_arch_view = VhfTransferView {
         arch: "qwen35",
         pos: orig_pos,
@@ -753,7 +721,6 @@ fn gemma4_vulkan_import_validation() {
     assert_eq!(sess.pos, orig_pos);
     assert_eq!(sess.logits, orig_logits);
 
-    // Mixed KV formats in dst_specs (export_vhf_with) must error!
     let mut mixed_specs = sess.vhf_layer_specs().expect("vk specs");
     if mixed_specs.len() >= 2 {
         mixed_specs[0].as_mut().unwrap().format = KvFormat::F16;
@@ -765,7 +732,6 @@ fn gemma4_vulkan_import_validation() {
         );
     }
 
-    // Mixed Kv + KvQ8 in HandoffState (import_state) must error and leave session unchanged!
     let mut valid_q8 = HandoffState::default();
     assert!(sess.export_state_q8(&mut valid_q8).expect("export_state_q8"));
     if valid.layers.len() >= 2 {

@@ -35,7 +35,7 @@ fn e4b_like_config() -> Gemma4Config {
         head_dim: 256,
         global_head_dim: 512,
         sliding_window: 512,
-        num_kv_shared_layers: 18, // first_kv_shared_layer = 24
+        num_kv_shared_layers: 18,
         hidden_size_per_layer_input: 256,
         vocab_size_per_layer_input: 262144,
         rms_norm_eps: 1e-6,
@@ -51,7 +51,6 @@ fn e4b_like_config() -> Gemma4Config {
 }
 
 fn small_gemma4_config() -> Gemma4Config {
-    // 6 total layers: 4 producer layers (3 SWA + 1 full) and 2 KV-shared layers (excluded).
     let layer_types = vec![
         LayerType::Sliding,
         LayerType::Sliding,
@@ -71,7 +70,7 @@ fn small_gemma4_config() -> Gemma4Config {
         head_dim: 256,
         global_head_dim: 512,
         sliding_window: 512,
-        num_kv_shared_layers: 2, // first_kv_shared_layer = 4
+        num_kv_shared_layers: 2,
         hidden_size_per_layer_input: 0,
         vocab_size_per_layer_input: 0,
         rms_norm_eps: 1e-6,
@@ -86,7 +85,6 @@ fn small_gemma4_config() -> Gemma4Config {
     }
 }
 
-/// Deterministic unique FP16-like u16 tag encoding `(layer, is_v, head, pos, dim)`.
 #[inline]
 fn tag_u16(layer: usize, is_v: usize, head: usize, pos: usize, dim: usize) -> u16 {
     let mut x = (layer as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -97,7 +95,6 @@ fn tag_u16(layer: usize, is_v: usize, head: usize, pos: usize, dim: usize) -> u1
     x ^= x >> 30;
     x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x ^= x >> 27;
-    // Avoid NaN/Inf exponent patterns (keep finite u16 bit patterns).
     let raw = (x as u16) & 0x7bff;
     raw | ((x as u16) & 0x8000)
 }
@@ -108,7 +105,6 @@ fn gemma4_hexagon_layout_invariants() {
     let max_ctx = 2048;
     let (layout, total_bytes) = compute_gemma4_hexagon_kv_layout(&cfg, max_ctx);
 
-    // KV-shared layers (24..42) must be excluded.
     assert_eq!(layout.len(), cfg.first_kv_shared_layer());
     assert_eq!(layout.len(), 24);
     assert_eq!(total_bytes % 4096, 0);
@@ -140,8 +136,6 @@ fn gemma4_hvx_vhf_pack_unpack_exact_lanes() {
         let mut vhf_bytes = vec![0u8; hd * 2];
         pack_linear_f16_to_hvx_vhf(&src, &mut vhf_bytes);
 
-        // Verify exact Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(qf_odd, qf_even)) lane order:
-        // per 64-element vector, even halfwords hold 0..32, odd halfwords hold 32..64.
         for blk in 0..hd / 64 {
             let s64 = &src[blk * 64..(blk + 1) * 64];
             let b128 = &vhf_bytes[blk * 128..(blk + 1) * 128];
@@ -163,16 +157,14 @@ fn gemma4_hvx_vhf_pack_unpack_exact_lanes() {
 fn gemma4_hexagon_vulkan_cap_mismatch_and_ring_wrap_roundtrip() {
     let cfg = small_gemma4_config();
     let vk_max_ctx = 8192usize;
-    let vk_swa_cap = cfg.sliding_window + 128; // 640 (Vulkan PREFILL_BATCH=128)
+    let vk_swa_cap = cfg.sliding_window + 128;
     let hex_max_ctx = 2048usize;
     let (hex_layout, hex_total_bytes) = compute_gemma4_hexagon_kv_layout(&cfg, hex_max_ctx);
     assert_eq!(hex_layout.len(), 4);
-    assert_eq!(hex_layout[0].cap, 544); // 512 + 32
+    assert_eq!(hex_layout[0].cap, 544);
     assert_eq!(hex_layout[3].cap, 2048);
 
-    // Test at both wrapped-SWA (pos = 700) and full Hexagon capacity (pos = 2048).
     for &pos in &[700usize, 2048usize] {
-        // Build Vulkan-shaped HandoffState (cap 640 SWA, cap 8192 full).
         let mut vk_state = HandoffState {
             arch: "gemma4".into(),
             pos,
@@ -197,7 +189,6 @@ fn gemma4_hexagon_vulkan_cap_mismatch_and_ring_wrap_roundtrip() {
             vk_state.layers.push(LayerState::Kv(kv));
         }
 
-        // Import Vulkan state -> Hexagon rpcmem byte buffer.
         let mut hex_buf = vec![0xA5u8; hex_total_bytes];
         import_gemma4_kv_to_hexagon_buf(
             &vk_state,
@@ -209,7 +200,6 @@ fn gemma4_hexagon_vulkan_cap_mismatch_and_ring_wrap_roundtrip() {
         )
         .expect("import should succeed");
 
-        // Verify raw HVX Vhf bytes at every live Hexagon slot directly.
         for (l, d) in hex_layout.iter().enumerate() {
             let start = if d.sliding { pos.saturating_sub(d.cap) } else { 0 };
             let mut tmp = vec![0u16; d.head_dim];
@@ -235,7 +225,6 @@ fn gemma4_hexagon_vulkan_cap_mismatch_and_ring_wrap_roundtrip() {
             }
         }
 
-        // Export Hexagon byte buffer -> canonical HandoffState.
         let mut hex_exported = HandoffState::default();
         export_gemma4_kv_from_hexagon_buf(&hex_buf, &hex_layout, pos, &vk_state.logits, &mut hex_exported)
             .expect("export should succeed");
@@ -244,8 +233,6 @@ fn gemma4_hexagon_vulkan_cap_mismatch_and_ring_wrap_roundtrip() {
         assert_eq!(hex_exported.logits, vk_state.logits);
         assert_eq!(hex_exported.layers.len(), hex_layout.len());
 
-        // Remap Hexagon-exported state back to Vulkan caps via copy_kv_remap and verify exact FP16
-        // equality across the entire Hexagon live window (which strictly covers sliding_window=512).
         for (l, d) in hex_layout.iter().enumerate() {
             let LayerState::Kv(src_vk) = &vk_state.layers[l] else { unreachable!() };
             let LayerState::Kv(from_hex) = &hex_exported.layers[l] else { unreachable!() };
@@ -270,10 +257,9 @@ fn gemma4_hexagon_vulkan_cap_mismatch_and_ring_wrap_roundtrip() {
 
 #[test]
 fn gemma4_q8_export_to_hexagon_buf_and_back_exact_fp16() {
-    // Simulates Vulkan Q8_G32 -> q8g32_to_f16_head_major -> Hexagon byte layout -> export -> exact FP16.
     let cfg = small_gemma4_config();
     let (hex_layout, hex_total_bytes) = compute_gemma4_hexagon_kv_layout(&cfg, 2048);
-    let pos = 620usize; // > 512 SWA window and > 544 Hexagon SWA cap
+    let pos = 620usize;
 
     let mut vk_exported = HandoffState {
         arch: "gemma4".into(),
@@ -363,13 +349,11 @@ fn gemma4_hexagon_import_validation_leaves_buf_unchanged() {
         }
     };
 
-    // 1. Arch mismatch
     let mut bad = make_valid(16);
     bad.arch = "qwen35".into();
     assert!(import_gemma4_kv_to_hexagon_buf(&bad, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut kv_buf).is_err());
     assert_eq!(kv_buf, sentinel);
 
-    // 2. pos > max_ctx (e.g. Vulkan at 3000 into Hexagon max_ctx=2048)
     let mut bad = make_valid(3000);
     if let LayerState::Kv(kv) = &mut bad.layers[3] {
         kv.reshape(2, 512, 8192, false);
@@ -377,20 +361,17 @@ fn gemma4_hexagon_import_validation_leaves_buf_unchanged() {
     assert!(import_gemma4_kv_to_hexagon_buf(&bad, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut kv_buf).is_err());
     assert_eq!(kv_buf, sentinel);
 
-    // 3. Including KV-shared layers (6 instead of 4 producer layers)
     let mut bad = make_valid(16);
     bad.layers.push(LayerState::None);
     bad.layers.push(LayerState::None);
     assert!(import_gemma4_kv_to_hexagon_buf(&bad, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut kv_buf).is_err());
     assert_eq!(kv_buf, sentinel);
 
-    // 4. Wrong LayerState variant
     let mut bad = make_valid(16);
     bad.layers[1] = LayerState::Recurrent(RecurrentLayerState::default());
     assert!(import_gemma4_kv_to_hexagon_buf(&bad, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut kv_buf).is_err());
     assert_eq!(kv_buf, sentinel);
 
-    // 5. Truncated sliding cap < sliding_window when pos > src.cap
     let mut bad = make_valid(600);
     if let LayerState::Kv(kv) = &mut bad.layers[0] {
         kv.reshape(2, 256, 256, true);
@@ -398,13 +379,11 @@ fn gemma4_hexagon_import_validation_leaves_buf_unchanged() {
     assert!(import_gemma4_kv_to_hexagon_buf(&bad, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut kv_buf).is_err());
     assert_eq!(kv_buf, sentinel);
 
-    // 6. Wrong logits length
     let mut bad = make_valid(16);
     bad.logits.pop();
     assert!(import_gemma4_kv_to_hexagon_buf(&bad, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut kv_buf).is_err());
     assert_eq!(kv_buf, sentinel);
 
-    // 7. pos == 0 with empty logits succeeds without touching kv_buf
     let mut zero = make_valid(0);
     zero.logits.clear();
     import_gemma4_kv_to_hexagon_buf(&zero, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut kv_buf)
@@ -419,7 +398,6 @@ fn gemma4_hexagon_e4b_2k_import_export_timing() {
     let (layout, total_bytes) = compute_gemma4_hexagon_kv_layout(&cfg, max_ctx);
     let pos = 2048usize;
 
-    // Vulkan-shaped state at 2K (SWA cap 640, full cap 8192 -> Hexagon cap 544 / 2048).
     let mut vk_state = HandoffState {
         arch: "gemma4".into(),
         pos,
@@ -433,13 +411,11 @@ fn gemma4_hexagon_e4b_2k_import_export_timing() {
             .collect(),
         logits: vec![0.0; cfg.vocab_size],
     };
-    // Touch pages
     let mut hex_buf = vec![0u8; total_bytes];
     let mut exported = HandoffState::default();
     import_gemma4_kv_to_hexagon_buf(&vk_state, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut hex_buf).unwrap();
     export_gemma4_kv_from_hexagon_buf(&hex_buf, &layout, pos, &vk_state.logits, &mut exported).unwrap();
 
-    // Warm runs (allocation-free)
     let t0 = Instant::now();
     import_gemma4_kv_to_hexagon_buf(&vk_state, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut hex_buf).unwrap();
     let import_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -448,7 +424,6 @@ fn gemma4_hexagon_e4b_2k_import_export_timing() {
     export_gemma4_kv_from_hexagon_buf(&hex_buf, &layout, pos, &vk_state.logits, &mut exported).unwrap();
     let export_ms = t1.elapsed().as_secs_f64() * 1e3;
 
-    // Also measure matching-cap fast path (Hexagon -> Hexagon)
     let t2 = Instant::now();
     import_gemma4_kv_to_hexagon_buf(&exported, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut hex_buf).unwrap();
     let import_same_cap_ms = t2.elapsed().as_secs_f64() * 1e3;
@@ -477,7 +452,6 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
     let max_ctx = 2048usize;
     let (layout, total_bytes) = compute_gemma4_hexagon_kv_layout(&cfg, max_ctx);
 
-    // 1. Bit-exact parity against canonical import across pre-wrap (300) and wrapped SWA (700) positions
     for &pos in &[300usize, 700usize] {
         let mut canon_state = HandoffState {
             arch: "gemma4".into(),
@@ -511,7 +485,6 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
         )
         .unwrap();
 
-        // Build packed live-only Vhf staging (exact format written by vk_kv_export_vhf.comp)
         let mut packed_k = Vec::with_capacity(layout.len());
         let mut packed_v = Vec::with_capacity(layout.len());
         for (l, d) in layout.iter().enumerate() {
@@ -566,7 +539,6 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
         .unwrap();
         assert_eq!(direct_buf, ref_buf, "direct Vhf import must match canonical bit-for-bit at pos={pos}");
 
-        // Zero-copy borrowed export view from direct_buf roundtrips bit-exact into a fresh buffer.
         let borrowed = build_gemma4_hexagon_vhf_layers(&direct_buf, &layout, pos).unwrap();
         let exp_view = VhfTransferView {
             arch: "gemma4",
@@ -587,7 +559,6 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
         .unwrap();
         assert_eq!(dst_buf, ref_buf, "borrowed Vhf export->import must match bit-for-bit at pos={pos}");
 
-        // Validation error leaves destination buffer untouched!
         let sentinel = vec![0x77u8; total_bytes];
         let mut untouched = sentinel.clone();
         let bad_view = VhfTransferView {
@@ -609,7 +580,6 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
         assert_eq!(untouched, sentinel);
     }
 
-    // 2. Host timing at 2K: direct Vhf memcpy into Hexagon E4B rpcmem buffer
     let pos = 2048usize;
     let src_buf = vec![0x3Cu8; total_bytes];
     let mut dst_buf = vec![0u8; total_bytes];
@@ -621,7 +591,6 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
         layers: &borrowed,
         logits: &[],
     };
-    // Warmup
     import_gemma4_vhf_to_hexagon_buf(&view, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut dst_buf).unwrap();
     let t0 = Instant::now();
     import_gemma4_vhf_to_hexagon_buf(&view, &layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut dst_buf).unwrap();
@@ -635,15 +604,13 @@ fn gemma4_mtp_kv_readback_ring_wrap_eviction_and_timing() {
     let max_ctx = 2048usize;
     let (layout, total_bytes) = compute_gemma4_hexagon_kv_layout(&cfg, max_ctx);
     let (sw_idx, fl_idx) = gemma4_mtp_kv_layer_indices(&layout).unwrap();
-    // E4B: 24 producer layers, layer_types repeats [S,S,S,S,S,F] -> last sliding=22, last full=23
     assert_eq!(sw_idx, 22);
     assert_eq!(fl_idx, 23);
     let sw_desc = layout[sw_idx];
     let fl_desc = layout[fl_idx];
-    assert_eq!(sw_desc.cap, 544); // sliding_window (512) + 32 rollback slack
+    assert_eq!(sw_desc.cap, 544);
     assert_eq!(fl_desc.cap, max_ctx);
 
-    // Populate kv_buf with deterministic HVX Vhf data up to pos=700 (past ring wrap at 544!)
     let mut kv_buf = vec![0u8; total_bytes];
     let pos = 700usize;
     let fill_pos = |buf: &mut [u8], layer_i: usize, desc: &aegon_hexagon::gemma4_dsp::HexagonKvLayerDesc, p: usize| {
@@ -662,7 +629,6 @@ fn gemma4_mtp_kv_readback_ring_wrap_eviction_and_timing() {
             }
         }
     };
-    // Fill sliding live window [700-544..700) and full [0..700)
     for p in (pos - sw_desc.cap)..pos {
         fill_pos(&mut kv_buf, sw_idx, &sw_desc, p);
     }
@@ -670,17 +636,14 @@ fn gemma4_mtp_kv_readback_ring_wrap_eviction_and_timing() {
         fill_pos(&mut kv_buf, fl_idx, &fl_desc, p);
     }
 
-    // 1. Eviction errors: sliding_window=512 -> earliest live is 700 - 512 = 188
     let mut slots = MtpKvSlots::default();
     assert!(read_gemma4_mtp_kv_from_buf(&kv_buf, &layout, cfg.sliding_window, pos, 187, 190, &mut slots).is_err());
     assert!(read_gemma4_mtp_kv_from_buf(&kv_buf, &layout, cfg.sliding_window, pos, 698, 701, &mut slots).is_err());
     assert!(read_gemma4_mtp_kv_from_buf(&kv_buf, &layout, cfg.sliding_window, pos, 699, 698, &mut slots).is_err());
 
-    // Empty range succeeds and clears output
     read_gemma4_mtp_kv_from_buf(&kv_buf, &layout, cfg.sliding_window, pos, 699, 699, &mut slots).unwrap();
     assert!(slots.sliding_k.is_empty() && slots.full_v.is_empty());
 
-    // 2. Range crossing physical ring boundary (542..546 wraps phys 542, 543, 0, 1) and boundary pos 188..192
     for &(from, to) in &[(188usize, 192usize), (542, 546), (696, 700)] {
         read_gemma4_mtp_kv_from_buf(&kv_buf, &layout, cfg.sliding_window, pos, from, to, &mut slots).unwrap();
         let n = to - from;
@@ -707,7 +670,6 @@ fn gemma4_mtp_kv_readback_ring_wrap_eviction_and_timing() {
             }
         }
 
-        // Also verify exact bit-for-bit match against DSP Method 25 raw byte packing + unpack_gemma4_mtp_kv_raw
         let mut raw = Vec::new();
         for (desc, is_v) in [(sw_desc, false), (sw_desc, true), (fl_desc, false), (fl_desc, true)] {
             let base = if is_v { desc.v_off } else { desc.k_off };
@@ -729,7 +691,6 @@ fn gemma4_mtp_kv_readback_ring_wrap_eviction_and_timing() {
         assert_eq!(slots_m25.full_v, slots.full_v);
     }
 
-    // 3. Measure host readback/unpack timing for 1 and 4 slots on E4B shape
     for n_slots in [1usize, 4usize] {
         let from = pos - n_slots;
         read_gemma4_mtp_kv_from_buf(&kv_buf, &layout, cfg.sliding_window, pos, from, pos, &mut slots).unwrap();
@@ -764,7 +725,6 @@ fn gemma4_mtp_kv_matches_cpu_session_including_partial_acceptance() {
         cpu.forward_token(tok, i + 1 == prompt_tokens.len()).unwrap();
     }
 
-    // Export CPU state (FP16 KV) -> import into Hexagon Vhf kv_buf -> read_mtp_kv
     let mut cpu_state = HandoffState::default();
     cpu.export_state(&mut cpu_state).unwrap();
     let mut kv_buf = vec![0u8; total_bytes];
@@ -809,8 +769,6 @@ fn gemma4_mtp_kv_matches_cpu_session_including_partial_acceptance() {
     };
     check_against_handoff(&cpu_state, 0, prompt_tokens.len(), &slots);
 
-    // Partial acceptance test: run 4 draft tokens (pos 4..8), roll back to keep 2 (pos 6),
-    // verify positions [4, 6) match CPU after the 2 accepted tokens and [4, 7) errors!
     let draft_tokens = [400u32, 500, 600, 700];
     let mut cpu_after_2 = HandoffState::default();
     for (i, &tok) in draft_tokens.iter().enumerate() {
@@ -831,7 +789,6 @@ fn gemma4_mtp_kv_matches_cpu_session_including_partial_acceptance() {
     )
     .unwrap();
 
-    // Commit only 2 of 4 -> effective session pos rolls back from 8 to 6
     let rolled_pos = 6usize;
     read_gemma4_mtp_kv_from_buf(&kv_buf, &layout, cfg.sliding_window, rolled_pos, 4, 6, &mut slots).unwrap();
     check_against_handoff(&cpu_after_2, 4, 6, &slots);
@@ -881,13 +838,12 @@ fn gemma4_q8_handoff_roundtrip_bit_exact_and_remap() {
     };
 
     let mut cfg = small_gemma4_config();
-    cfg.sliding_window = 16; // cap = (16 + 32).min(max_ctx) = 48
+    cfg.sliding_window = 16;
     let max_ctx = 96usize;
-    let pos = 73usize; // wrapped sliding ring!
+    let pos = 73usize;
     let (layout, total_bytes) =
         compute_gemma4_hexagon_kv_layout_with_format(&cfg, max_ctx, KvFormat::Q8G32);
 
-    // Build source state with DIFFERENT caps (sliding src cap = 64 != dst cap = 48; full src cap = 128 != 96)
     let mut src_layers = Vec::with_capacity(layout.len());
     let mut seed = 0x1234_5678_9abc_def0u64;
     let mut next_u32 = || -> u32 {
@@ -902,7 +858,6 @@ fn gemma4_q8_handoff_roundtrip_bit_exact_and_remap() {
             *b = v as u8;
         }
         for s in kv.k_sc.iter_mut().chain(kv.v_sc.iter_mut()) {
-            // Positive normal FP16 scales
             *s = (0x3800 + (next_u32() & 0x07FF)) as u16;
         }
         src_layers.push(LayerState::KvQ8(kv));
@@ -916,7 +871,6 @@ fn gemma4_q8_handoff_roundtrip_bit_exact_and_remap() {
         logits: logits.clone(),
     };
 
-    // 1. LayerState::KvQ8 -> Hexagon Q8 buffer (with cap remap & wrapped ring) -> export_state_q8
     let mut hex_buf = vec![0u8; total_bytes];
     import_gemma4_kv_to_hexagon_buf(
         &src_state,
@@ -958,7 +912,6 @@ fn gemma4_q8_handoff_roundtrip_bit_exact_and_remap() {
         }
     }
 
-    // 2. VhfTransferView::KvQ8 roundtrip (both matching layout and remapped cap/linear->sliding)
     let borrowed = build_gemma4_hexagon_vhf_layers(&hex_buf, &layout, pos).unwrap();
     for layer_ref in &borrowed {
         assert!(matches!(layer_ref, VhfLayerRef::KvQ8 { .. }));
@@ -990,7 +943,6 @@ fn gemma4_q8_handoff_roundtrip_bit_exact_and_remap() {
         assert_eq!(a.v_sc, b.v_sc);
     }
 
-    // 3. Linear-src -> sliding-dst Q8 Vhf view remap
     let mut lin_sc_k: Vec<Vec<u8>> = Vec::new();
     let mut lin_sc_v: Vec<Vec<u8>> = Vec::new();
     let mut lin_q_k: Vec<Vec<u8>> = Vec::new();
@@ -1081,7 +1033,6 @@ fn gemma4_q8_fp16_import_matches_core_quantizer_and_error_paths_untouched() {
     let (f16_layout, f16_total) =
         compute_gemma4_hexagon_kv_layout_with_format(&cfg, max_ctx, KvFormat::F16);
 
-    // Build canonical FP16 state and import into Q8 mode
     let mut fp16_layers = Vec::new();
     for (li, d) in q8_layout.iter().enumerate() {
         let mut kv = KvLayerF16::new(d.n_kv, d.head_dim, d.cap, d.sliding);
@@ -1116,7 +1067,6 @@ fn gemma4_q8_fp16_import_matches_core_quantizer_and_error_paths_untouched() {
     )
     .unwrap();
 
-    // Compare against aegon-core's f16_head_major_to_q8g32 -> q8g32_to_f16_head_major
     let mut exported_fp16 = HandoffState::default();
     export_gemma4_kv_from_hexagon_buf(&q8_buf, &q8_layout, pos, &fp16_state.logits, &mut exported_fp16).unwrap();
     for (l, (d, (sa, sb))) in q8_layout
@@ -1144,7 +1094,6 @@ fn gemma4_q8_fp16_import_matches_core_quantizer_and_error_paths_untouched() {
         }
     }
 
-    // Check read_gemma4_mtp_kv_from_buf in Q8 mode matches dequantized FP16 values!
     let (sw_idx, fl_idx) = gemma4_mtp_kv_layer_indices(&q8_layout).unwrap();
     let mut mtp_slots = MtpKvSlots::default();
     read_gemma4_mtp_kv_from_buf(&q8_buf, &q8_layout, cfg.sliding_window, pos, pos - 4, pos, &mut mtp_slots).unwrap();
@@ -1169,8 +1118,6 @@ fn gemma4_q8_fp16_import_matches_core_quantizer_and_error_paths_untouched() {
         }
     }
 
-    // Error paths MUST leave destination buffer completely untouched:
-    // (a) F16 VhfLayerRef::Kv into Q8 layout
     let f16_buf = vec![0u8; f16_total];
     let f16_refs = build_gemma4_hexagon_vhf_layers(&f16_buf, &f16_layout, pos).unwrap();
     let f16_view = VhfTransferView { arch: "gemma4", pos, rope_delta: 0, layers: &f16_refs, logits: &[] };
@@ -1180,7 +1127,6 @@ fn gemma4_q8_fp16_import_matches_core_quantizer_and_error_paths_untouched() {
     assert!(err.contains("format mismatch"), "unexpected err: {err}");
     assert_eq!(dst_q8, sentinel_q8);
 
-    // (b) Q8 VhfLayerRef::KvQ8 into F16 layout
     let q8_refs = build_gemma4_hexagon_vhf_layers(&q8_buf, &q8_layout, pos).unwrap();
     assert!(matches!(q8_refs[0], VhfLayerRef::KvQ8 { .. }));
     let q8_view = VhfTransferView { arch: "gemma4", pos, rope_delta: 0, layers: &q8_refs, logits: &[] };
@@ -1190,7 +1136,6 @@ fn gemma4_q8_fp16_import_matches_core_quantizer_and_error_paths_untouched() {
     assert!(err.contains("format mismatch"), "unexpected err: {err}");
     assert_eq!(dst_f16, sentinel_f16);
 
-    // (c) LayerState::KvQ8 into F16 layout
     let mut q8_st = HandoffState::default();
     aegon_hexagon::gemma4_dsp::export_gemma4_kv_q8_from_hexagon_buf(&q8_buf, &q8_layout, pos, &[], &mut q8_st).unwrap();
     assert!(import_gemma4_kv_to_hexagon_buf(&q8_st, &f16_layout, max_ctx, cfg.sliding_window, cfg.vocab_size, &mut dst_f16).is_err());
@@ -1232,11 +1177,9 @@ fn gemma4_max_hexagon_ctx_and_env_parsing() {
         assert!(ctx_fp <= HEXAGON_MAX_CTX_FP);
         assert!(ctx_q8 <= HEXAGON_MAX_CTX_Q8);
         assert!(ctx_q8 > ctx_fp, "Q8 max_ctx ({ctx_q8}) must exceed FP max_ctx ({ctx_fp})");
-        // Verify exact boundary: fits at returned value, does NOT fit at +256 (when below ceiling).
         let (_, kv_q8_ok) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, ctx_q8, KvFormat::Q8G32);
         let (_, kv_q8_over) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, ctx_q8 + 256, KvFormat::Q8G32);
         assert!(kv_q8_over > kv_q8_ok);
-        // Optional DSP lm_head: kept at every 32K preset, dropped only close to max_ctx.
         let lm_ctx_fp = dsp_lm_head_max_ctx(&ws, KvFormat::F16).unwrap();
         let lm_ctx_q8 = dsp_lm_head_max_ctx(&ws, KvFormat::Q8G32).unwrap();
         assert_eq!(lm_ctx_fp, ctx_fp, "E4B FP keeps DSP lm_head up to the fp cap");
@@ -1250,7 +1193,6 @@ fn gemma4_max_hexagon_ctx_and_env_parsing() {
         let planned_q8_2k = planned_gemma4_hexagon_bytes_with_format(&ws, 2048, KvFormat::Q8G32).unwrap();
         let planned_q8_32k = planned_gemma4_hexagon_bytes_with_format(&ws, 32768, KvFormat::Q8G32).unwrap();
         let planned_q8_max = planned_gemma4_hexagon_bytes_with_format(&ws, ctx_q8, KvFormat::Q8G32).unwrap();
-        // E4B at 2048 FP, 2048 Q8, and 32768 Q8 all plan WITH lm_head; at ctx_q8 it plans WITHOUT.
         let non_kv_fp_2k = planned_fp_2k - kv_fp_2k as u64;
         let non_kv_q8_2k = planned_q8_2k - kv_q8_2k as u64;
         let non_kv_q8_32k = planned_q8_32k - kv_q8_32k as u64;
@@ -1262,23 +1204,18 @@ fn gemma4_max_hexagon_ctx_and_env_parsing() {
             lm_bytes,
             "E4B FP@2048 vs Q8@max_ctx non-KV delta must equal lm_head ({lm_bytes} B)"
         );
-        // Base commit (8696b8f) planned_gemma4_hexagon_bytes(e4b, 2048) exact value:
-        // slabs + lm_head + ple_model_proj + meta + kv(2048, F16) = 2_659_860_480 B (verified below).
         assert!(planned_fp_2k > 2_500_000_000, "E4B FP@2048 must include 360 MiB lm_head: {planned_fp_2k}");
-        // Model::load refuses max_ctx > max_fit with error naming both requested and largest that fits!
         let over_ctx = ctx_q8 + 256;
         let err = aegon_hexagon::gemma4_dsp::Gemma4HexagonModel::load(ws.clone(), "/nonexistent", over_ctx)
             .err()
             .expect("Gemma4 load with max_ctx > max_fit must fail before FastRPC");
         assert!(err.contains(&over_ctx.to_string()), "err must name requested {over_ctx}: {err}");
         assert!(err.contains(&ctx_q8.to_string()), "err must name max_fit {ctx_q8}: {err}");
-        // drafter_reserve_bytes > 0 must NOT pull lm_head into max_hexagon_ctx (so E4B stays > 0).
         let ctx_with_reserve = max_hexagon_ctx(&ws, KvFormat::Q8G32, 512 * 1024 * 1024).unwrap();
         assert!(
             ctx_with_reserve > 0 && ctx_with_reserve < ctx_q8,
             "E4B with 512 MiB drafter reserve must stay > 0 and < {ctx_q8}, got {ctx_with_reserve}"
         );
-        // Budget check rejects huge KV + reserve
         assert!(check_gemma4_hexagon_memory_budget_with_reserve(
             HEXAGON_DENSE_MAPPED_RPCMEM_BYTES - 32 * 1024 * 1024,
             0,
@@ -1295,7 +1232,6 @@ fn gemma4_q8_mtp_kv_method25_raw_unpack_matches_buf_with_ring_wrap() {
         HexagonKvLayerDesc, compute_gemma4_hexagon_kv_layout_with_format,
     };
 
-    // n_kv = 3 (> 1), different sliding/full head_dims, sliding cap wraps across pos range.
     let mut cfg = small_gemma4_config();
     cfg.num_attention_heads = 6;
     cfg.num_key_value_heads = 3;
@@ -1310,9 +1246,8 @@ fn gemma4_q8_mtp_kv_method25_raw_unpack_matches_buf_with_ring_wrap() {
     let sw_desc = layout[sw_idx];
     let fl_desc = layout[fl_idx];
     assert!(sw_desc.n_kv > 1 && fl_desc.n_kv > 1);
-    assert_eq!(sw_desc.cap, cfg.sliding_window + 32); // 42
+    assert_eq!(sw_desc.cap, cfg.sliding_window + 32);
 
-    // Fill every Q8 quant byte and FP16 scale in sw_desc and fl_desc with distinct non-zero data.
     let mut kv_buf = vec![0u8; total_bytes];
     for (desc, seed_base) in [(sw_desc, 17u32), (fl_desc, 53u32)] {
         let hd = desc.head_dim;
@@ -1342,15 +1277,12 @@ fn gemma4_q8_mtp_kv_method25_raw_unpack_matches_buf_with_ring_wrap() {
         }
     }
 
-    // Read a range [from, to) that wraps around sw_desc.cap = 42: phys = 39, 40, 41, 0, 1, 2.
     let pos = 47;
     let from = 39;
     let to = 45;
     let n_slots = to - from;
     assert!(from % sw_desc.cap + n_slots > sw_desc.cap, "test must cross ring wrap");
 
-    // Simulate DSP Method 25 (`op_read_gemma4_mtp_kv`, kv_fmt = KV_FMT_Q8) exact raw output:
-    // [sw_k, sw_v, fl_k, fl_v], each [slot][head], row = q[hd] || sc[hd/32 * 2].
     let sw_row_b = sw_desc.head_dim + sw_desc.head_dim / 16;
     let fl_row_b = fl_desc.head_dim + fl_desc.head_dim / 16;
     let need_bytes = 2 * (n_slots * sw_desc.n_kv * sw_row_b + n_slots * fl_desc.n_kv * fl_row_b);
@@ -1407,7 +1339,6 @@ fn gemma4_q8_mtp_kv_method25_raw_unpack_matches_buf_with_ring_wrap() {
     assert_f32_bits_eq("full_k", &from_m25.full_k, &from_buf.full_k);
     assert_f32_bits_eq("full_v", &from_m25.full_v, &from_buf.full_v);
 
-    // Defensive error checks: truncated raw buffer and mismatched sliding/full formats.
     let mut err_out = MtpKvSlots::default();
     assert!(unpack_gemma4_mtp_kv_raw(&raw[..need_bytes - 1], &sw_desc, &fl_desc, n_slots, &mut err_out).is_err());
     let mut bad_fl = fl_desc;

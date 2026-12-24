@@ -1,13 +1,3 @@
-//! Persistent 4-HVX + 8 MB VTCM Hexagon v75 Gemma 4 E4B backend.
-//!
-//! Architecture:
-//! - Active 42-layer trunk (~2.17 GB) is partitioned into 6 contiguous `rpcmem` slabs (7 layers / ~360 MB each),
-//!   guaranteeing we stay safely inside Hexagon's 32-bit VA space AND matching the exact slab pattern for 35B MoE.
-//! - Persistent `rpcmem` KV cache (~52 MB for 24 producer layers up to `max_ctx=2048`).
-//! - Runs 7 complete Gemma 4 layers per FastRPC invocation (`6 * 62 us = 0.37 ms` total RPC overhead per token).
-//! - Token embeddings (`embed`, `ple`) remain zero-copy mmap'd (6 KB/token random lookup); tied `lm_head` runs on
-//!   persistent ARM64 `dotprod` CPU pool (or DSP).
-
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -39,7 +29,7 @@ use crate::{
 };
 
 const MAX_SLAB_LAYERS: usize = 16;
-const LAYERS_PER_SLAB: usize = 7; // 42 / 7 = 6 slabs (~360 MB each)
+const LAYERS_PER_SLAB: usize = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -168,7 +158,6 @@ pub struct Gemma4HexagonModel {
     ple_random: bool,
 }
 
-/// Per-producer-layer KV cache byte layout inside Hexagon `rpcmem` (`kv_ptr`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HexagonKvLayerDesc {
     pub k_off: usize,
@@ -181,21 +170,17 @@ pub struct HexagonKvLayerDesc {
 }
 
 impl HexagonKvLayerDesc {
-    /// Byte length of the K (or V) tensor for this layer.
     #[inline]
     pub fn tensor_bytes(&self) -> usize {
         hex_kv_tensor_bytes(self.format, false, self.n_kv, self.cap, self.head_dim)
     }
 
-    /// Byte offset of FP16 scales within one K (or V) tensor when `format == KvFormat::Q8G32`.
     #[inline]
     pub fn scale_offset(&self) -> usize {
         kv_q8_scale_offset(self.n_kv, self.cap, self.head_dim)
     }
 }
 
-/// Compute the exact Hexagon `rpcmem` KV cache layout for Gemma 4 producer layers
-/// (`0..cfg.first_kv_shared_layer()`) using `fmt`.
 pub fn compute_gemma4_hexagon_kv_layout_with_format(
     cfg: &Gemma4Config,
     max_ctx: usize,
@@ -234,8 +219,6 @@ pub fn compute_gemma4_hexagon_kv_layout_with_format(
     (layout, kv_total_bytes)
 }
 
-/// Compute the exact Hexagon `rpcmem` KV cache layout for Gemma 4 producer layers
-/// (`0..cfg.first_kv_shared_layer()`) in legacy `F16` (`Vhf`) format.
 pub fn compute_gemma4_hexagon_kv_layout(
     cfg: &Gemma4Config,
     max_ctx: usize,
@@ -243,12 +226,6 @@ pub fn compute_gemma4_hexagon_kv_layout(
     compute_gemma4_hexagon_kv_layout_with_format(cfg, max_ctx, KvFormat::F16)
 }
 
-/// Pack linear IEEE-754 FP16 elements (`src.len() % 64 == 0`) into Hexagon HVX zero-shuffle
-/// `Vhf` bytes (`hvx_store_f32_as_vhf` in `dsp/aegon_dsp/skel_math.inc`).
-///
-/// Within each 64-element (128-byte) HVX vector:
-/// - `src[k]` (`0..32`) -> even halfword `2*k` (`.lo` of `Q6_Wqf32_vmpy_VhfVhf`)
-/// - `src[32 + k]` (`0..32`) -> odd halfword `2*k + 1` (`.hi` of `Q6_Wqf32_vmpy_VhfVhf`)
 #[inline]
 pub fn pack_linear_f16_to_hvx_vhf(src: &[u16], dst_bytes: &mut [u8]) {
     debug_assert_eq!(src.len() % 64, 0);
@@ -263,8 +240,6 @@ pub fn pack_linear_f16_to_hvx_vhf(src: &[u16], dst_bytes: &mut [u8]) {
     }
 }
 
-/// Unpack Hexagon HVX zero-shuffle `Vhf` bytes (`dst.len() % 64 == 0`) back to linear FP16 `u16`s.
-/// Exact inverse of [`pack_linear_f16_to_hvx_vhf`].
 #[inline]
 pub fn unpack_hvx_vhf_to_linear_f16(src_bytes: &[u8], dst: &mut [u16]) {
     debug_assert_eq!(dst.len() % 64, 0);
@@ -339,8 +314,6 @@ fn import_one_layer_to_hex_slices(
     }
 }
 
-/// Pure byte-buffer import of a Gemma 4 [`HandoffState`] into Hexagon `rpcmem` KV bytes.
-/// Validates all invariants before modifying `kv_buf` (leaves `kv_buf` untouched on error).
 pub fn import_gemma4_kv_to_hexagon_buf(
     st: &HandoffState,
     layout: &[HexagonKvLayerDesc],
@@ -470,8 +443,6 @@ pub fn import_gemma4_kv_to_hexagon_buf(
         return Ok(());
     }
 
-    // Check monotonic non-overlapping layout (true for `compute_gemma4_hexagon_kv_layout`) so we
-    // can split `kv_buf` into disjoint mutable slices and parallelize safely with `thread::scope`.
     let monotonic = {
         let mut cur = 0usize;
         let mut ok = true;
@@ -714,13 +685,6 @@ pub fn import_gemma4_kv_to_hexagon_buf(
     Ok(())
 }
 
-/// Pure host-testable zero-conversion import of a pre-packed [`VhfTransferView`] into Gemma 4
-/// Hexagon `rpcmem` KV bytes (`kv_buf`).
-///
-/// Validates all shapes, caps, and bounds before touching `kv_buf` (leaves `kv_buf` untouched
-/// on error). When the GPU export shader has already remapped SWA rings to Hexagon's slot order
-/// (`src_cap == desc.cap && src_sliding == desc.sliding`, or linear full attention), each live
-/// contiguous head/tensor region is transferred with a single `memcpy`.
 pub fn import_gemma4_vhf_to_hexagon_buf(
     view: &VhfTransferView<'_>,
     layout: &[HexagonKvLayerDesc],
@@ -1061,7 +1025,6 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
     Ok(())
 }
 
-/// Build zero-copy borrowed [`VhfLayerRef`] views directly over Hexagon `rpcmem` KV bytes.
 pub fn build_gemma4_hexagon_vhf_layers<'a>(
     kv_buf: &'a [u8],
     layout: &[HexagonKvLayerDesc],
@@ -1125,7 +1088,6 @@ pub fn build_gemma4_hexagon_vhf_layers<'a>(
     Ok(layers)
 }
 
-/// Pure byte-buffer export of Gemma 4 Hexagon `rpcmem` KV bytes into canonical [`HandoffState`].
 pub fn export_gemma4_kv_from_hexagon_buf(
     kv_buf: &[u8],
     layout: &[HexagonKvLayerDesc],
@@ -1282,8 +1244,6 @@ pub fn export_gemma4_kv_from_hexagon_buf(
     Ok(())
 }
 
-/// Pure byte-buffer export of Gemma 4 Hexagon `Q8_G32` KV bytes into [`HandoffState`] with
-/// [`LayerState::KvQ8`] layers (zero dequantization).
 pub fn export_gemma4_kv_q8_from_hexagon_buf(
     kv_buf: &[u8],
     layout: &[HexagonKvLayerDesc],
@@ -1428,7 +1388,6 @@ pub fn export_gemma4_kv_q8_from_hexagon_buf(
 
 pub use aegon_core::mtp::MtpKvSlots;
 
-/// Returns `(last_sliding_idx, last_full_idx)` in `layout` (the non-shared KV producer layers).
 pub fn gemma4_mtp_kv_layer_indices(
     layout: &[HexagonKvLayerDesc],
 ) -> Result<(usize, usize), String> {
@@ -1488,7 +1447,6 @@ fn validate_mtp_kv_range(
     Ok(())
 }
 
-/// Packed per-(slot, head) byte width produced by DSP Method 25 (`op_read_gemma4_mtp_kv`).
 #[inline]
 fn gemma4_mtp_kv_raw_row_bytes(fmt: KvFormat, head_dim: usize) -> usize {
     match fmt {
@@ -1497,12 +1455,6 @@ fn gemma4_mtp_kv_raw_row_bytes(fmt: KvFormat, head_dim: usize) -> usize {
     }
 }
 
-/// Unpack raw Method 25 bytes `[sw_k, sw_v, fl_k, fl_v]` (each `[slot_idx][head]`) into `f32`
-/// `[slot, kv_heads, head_dim]` in `out`.
-///
-/// - `KvFormat::F16`: each row is `hd * 2` bytes in HVX `Vhf` lane layout.
-/// - `KvFormat::Q8G32`: each row is `hd` bytes of `i8` quants immediately followed by
-///   `(hd / 32) * 2` bytes (`hd / 16`) of LE FP16 scales (`row_bytes = hd + hd / 16`).
 pub fn unpack_gemma4_mtp_kv_raw(
     raw: &[u8],
     sw_desc: &HexagonKvLayerDesc,
@@ -1585,8 +1537,6 @@ pub fn unpack_gemma4_mtp_kv_raw(
     Ok(())
 }
 
-/// Pure byte-buffer extraction of Gemma 4 MTP KV slots for positions `[from, to)` directly from
-/// a Hexagon `kv_buf` (head-major HVX `Vhf` FP16 or `Q8_G32`). Used by host tests and bulk/fallback reads.
 pub fn read_gemma4_mtp_kv_from_buf(
     kv_buf: &[u8],
     layout: &[HexagonKvLayerDesc],
@@ -1676,8 +1626,6 @@ pub fn read_gemma4_mtp_kv_from_buf(
 unsafe impl Send for Gemma4HexagonModel {}
 unsafe impl Sync for Gemma4HexagonModel {}
 
-/// Metadata-only breakdown of Gemma 4 static mapped DSP weights:
-/// `(slabs_bytes, optional_lm_head_bytes, ple_mp_plus_meta_bytes)`.
 fn gemma4_static_weight_breakdown(
     weights: &WeightSource,
     cfg: &Gemma4Config,
@@ -1797,8 +1745,6 @@ fn gemma4_static_weight_breakdown(
     Ok((slabs_bytes, lm_head_bytes, aux_static_bytes))
 }
 
-/// Fail early when Gemma 4's mandatory mapped DSP memory (weight slabs + KV cache + dynamic VA
-/// reserve) exceeds the 32-bit CDSP VA window.
 pub fn check_gemma4_hexagon_memory_budget_with_reserve(
     weight_slab_bytes: u64,
     kv_total_bytes: u64,
@@ -1822,8 +1768,6 @@ pub fn check_gemma4_hexagon_memory_budget_with_reserve(
     Ok(())
 }
 
-/// Convenience wrapper for [`check_gemma4_hexagon_memory_budget_with_reserve`] using the default
-/// 64 MiB speculative dynamic VA reserve.
 pub fn check_gemma4_hexagon_memory_budget(
     weight_slab_bytes: u64,
     kv_total_bytes: u64,
@@ -1835,10 +1779,6 @@ pub fn check_gemma4_hexagon_memory_budget(
     )
 }
 
-/// Largest Gemma 4 context (multiple of 256) whose mapped DSP memory fits inside
-/// [`HEXAGON_DENSE_MAPPED_RPCMEM_BYTES`] together with weights, metadata, `drafter_reserve_bytes`,
-/// and the commit `737e722` dynamic VA reserve. Optional DSP `lm_head` is excluded (falls back
-/// to CPU `lm_head` when it does not fit). Metadata-only (zero weight reads or allocations).
 pub fn max_hexagon_ctx(
     weights: &WeightSource,
     fmt: KvFormat,
@@ -1867,9 +1807,6 @@ pub fn max_hexagon_ctx(
     }))
 }
 
-/// Largest Gemma 4 context (multiple of 256, `<= max_hexagon_ctx(weights, fmt, 0)`) for which
-/// optional DSP `lm_head` mapping is still attempted by [`Gemma4HexagonModel::load`] and counted
-/// by [`planned_gemma4_hexagon_bytes_with_format`]. Metadata-only.
 pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usize, String> {
     let cfg = weights.load_gemma4_config()?;
     let (slabs_bytes, lm_head_bytes, aux_static_bytes) =
@@ -1907,8 +1844,6 @@ pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usiz
     }))
 }
 
-/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
-/// [`Gemma4HexagonModel`] plus its active [`Gemma4HexagonSession`] for an explicit [`KvFormat`].
 pub fn planned_gemma4_hexagon_bytes_with_format(
     weights: &WeightSource,
     max_ctx: usize,
@@ -1945,10 +1880,6 @@ pub fn planned_gemma4_hexagon_bytes_with_format(
     Ok(mandatory.saturating_add(if use_dsp_lm { lm_head_bytes } else { 0 }))
 }
 
-/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
-/// [`Gemma4HexagonModel`] plus its active [`Gemma4HexagonSession`] (layer weight slabs,
-/// optional `lm_head` and `ple_model_proj` slabs, metadata slab, and KV cache).
-/// Performs zero FastRPC or `rpcmem` allocations.
 pub fn planned_gemma4_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
     let fmt = hex_kv_format_from_env()?;
     planned_gemma4_hexagon_bytes_with_format(weights, max_ctx, fmt)
@@ -1997,7 +1928,6 @@ impl Gemma4HexagonModel {
         let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
         let dsp_handle = rpc.open(uri)?;
 
-        // Initialize 4-HVX persistent pool + 8 MB VTCM + Turbo power vote (+ UDMA self-probe, ON by default; AEGON_HVX_UDMA=0 opts out)
         let init_out = match rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024) {
             Ok(out) => out,
             Err(e) => {
@@ -2008,13 +1938,10 @@ impl Gemma4HexagonModel {
         let stripe_on = hvx_stripe_enabled(init_out[1]);
         let hmx_on = ((init_out[5] >> 40) & 1) != 0;
         let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, true);
-        // Release VTCM, HVX workers, HMX context, and turbo power immediately after probing
-        // so other NPU runtimes (e.g. QNN) can run while slabs pack or while the model is idle.
         dsp_lease.yield_resources(&rpc, dsp_handle);
         let mut stripe_rearrange_dur = std::time::Duration::ZERO;
         let mut stripe_mat_count = 0usize;
 
-        // Compute KV cache byte layout for all non-shared producer layers (0..first_kv_shared_layer)
         let first_shared = cfg.first_kv_shared_layer();
         let (kv_layout, kv_total_bytes) =
             compute_gemma4_hexagon_kv_layout_with_format(&cfg, max_ctx, kv_format);
@@ -2024,7 +1951,6 @@ impl Gemma4HexagonModel {
             .map(|d| (d.k_off as u32, d.v_off as u32, d.cap as u32))
             .collect();
 
-        // Pack layers into contiguous rpcmem slabs of LAYERS_PER_SLAB layers each
         let mut slabs = Vec::new();
         let mut start = 0usize;
         while start < cfg.num_hidden_layers {
@@ -2032,7 +1958,6 @@ impl Gemma4HexagonModel {
             if start < first_shared && end > first_shared {
                 end = first_shared;
             }
-            // Pass 1: measure slab size
             let mut cursor = 0u64;
             let mut descs = [LayerDesc::default(); MAX_SLAB_LAYERS];
 
@@ -2221,7 +2146,6 @@ impl Gemma4HexagonModel {
             let slab_size = align_up(cursor, 4096) as usize;
             let ptr = rpc.alloc_rpcmem(slab_size)?;
 
-            // Pass 2: copy / repack tensors into rpcmem slab
             let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, slab_size) };
             let copy_norm = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
                 let v = weights.read_f32_vec(name)?;
@@ -2268,7 +2192,6 @@ impl Gemma4HexagonModel {
                 copy_slot(slab_slice, &format!("{p}.down"), d.down_qs_off, 6, cfg.hidden_size, layer_inter)?;
             }
 
-            // Flush CPU writes once into DDR and statically map slab into DSP VA space (0 per-token cache flush!)
             let mut dsp_va = 0u64;
             if let Ok(fd) = rpc.to_fd(ptr) {
                 let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: slab_size } }];
@@ -2308,8 +2231,6 @@ impl Gemma4HexagonModel {
             start = end;
         }
 
-        // Optionally offload tied `lm_head` (`embed`) into a static Hexagon slab (~377 MB for Gemma 4 E4B)
-        // for 25 GB/s HVX logit projection instead of CPU! Falls back gracefully to CPU if DSP VA space is full.
         let mut lm_head_ptr = std::ptr::null_mut();
         let mut lm_head_size = 0usize;
         let mut lm_head_dsp_va = 0u64;
@@ -2401,7 +2322,6 @@ impl Gemma4HexagonModel {
             }
         }
 
-        // Optionally offload `ple_model_proj` (~7-15 MB) into a static Hexagon slab for 32-token batched prefill!
         let mut ple_mp_ptr = std::ptr::null_mut();
         let mut ple_mp_size = 0usize;
         let mut ple_mp_dsp_va = 0u64;
@@ -2518,9 +2438,6 @@ impl Gemma4HexagonModel {
             let _ = weights.advise_tensor_random("ple");
         }
 
-        // Static read-only metadata rpcmem for Method 29 (one-call step):
-        // [SlabDesc; num_slabs] | final_norm[hs] | ple_proj_norm[ple_dim]
-        // Synced ONCE at model load via Method 6 (n_in=1, n_out=0), read-only forever.
         let mut meta_ptr: *mut u8 = std::ptr::null_mut();
         let mut meta_size: usize = 0;
         let mut meta_dsp_va: u64 = 0;
@@ -2623,13 +2540,11 @@ impl Gemma4HexagonModel {
         })
     }
 
-    /// KV cache format selected at model load (`AEGON_HEX_KV`).
     #[inline]
     pub fn kv_format(&self) -> KvFormat {
         self.kv_format
     }
 
-    /// Whether the statically mapped DSP `lm_head` uses the word-striped layout.
     #[inline]
     pub fn lm_head_striped(&self) -> bool {
         self.lm_head_striped
@@ -2653,7 +2568,6 @@ impl Gemma4HexagonModel {
         let mut stats = [0u64; 4];
         let stripe_flag = if striped { crate::AEGON_GEMV_FLAG_STRIPE } else { 0u32 };
         if is_q3 {
-            // Method 19 supports up to 32 tokens per call; chunk larger prefill batches cleanly.
             let mut total_ticks = 0u64;
             let mut t0 = 0usize;
             while t0 < batch {
@@ -2826,13 +2740,11 @@ impl Gemma4HexagonModel {
         &self.kv_layout
     }
 
-    /// Acquire VTCM, HVX workers, HMX context, and turbo power lazily if currently yielded.
     #[inline]
     pub fn ensure_dsp_active(&self) -> Result<(), String> {
         self.dsp_lease.ensure_active(&self.rpc, self.dsp_handle)
     }
 
-    /// Release NPU fast resources while keeping all mapped `rpcmem` weights and KV cache in DDR.
     #[inline]
     pub fn yield_dsp(&self) {
         self.dsp_lease.yield_resources(&self.rpc, self.dsp_handle);
@@ -2957,7 +2869,6 @@ impl Gemma4VerifyProf {
     }
 }
 
-/// Where a prompt's prefill time goes (`AEGON_PROFILE=1`), summed over all chunks.
 #[derive(Default)]
 struct Gemma4PrefillProf {
     chunks: usize,
@@ -2968,7 +2879,7 @@ struct Gemma4PrefillProf {
     last: std::time::Duration,
     dsp_ticks: u64,
     sub_ticks: [u64; 7],
-    attn_sub_ticks: [u64; 4], // expand, hmx, softmax, rest
+    attn_sub_ticks: [u64; 4],
     hmx_matmuls: u64,
     hmx_fallbacks: u64,
 }
@@ -3083,18 +2994,12 @@ impl Gemma4HexagonSession {
         }
     }
 
-    /// Final hidden state AFTER the target's final RMSNorm, length `hidden_size`, for row `row`
-    /// of the last `forward_verify_batch` / `forward_verify_batch_greedy`, or row `0` after
-    /// `forward_token(..., true)` or the end of `prefill_tokens`.
     #[inline]
     pub fn verify_hidden(&self, row: usize) -> &[f32] {
         let hs = self.model.cfg.hidden_size;
         &self.verify_norm[row * hs..(row + 1) * hs]
     }
 
-    /// Read K and V of the last non-shared sliding layer and the last non-shared full layer for
-    /// positions `[from, to)`, laid out as `f32` `[slot, kv_heads, head_dim]` (matching
-    /// `Gemma4CpuSession`). Returns an error for positions already evicted from the sliding window.
     pub fn read_mtp_kv(
         &mut self,
         from: usize,
@@ -3116,8 +3021,6 @@ impl Gemma4HexagonSession {
             return Ok(());
         }
 
-        // Fast path: DSP Method 25 copies only the requested slots directly from L2-hot
-        // kv_dsp_va (both F16 Vhf and Q8_G32, avoiding a full KV cache flush every draft round).
         if self.kv_dsp_va != 0 && n_slots <= 256 {
             self.model.ensure_dsp_active()?;
             let fmt = self.model.kv_format;
@@ -3170,7 +3073,6 @@ impl Gemma4HexagonSession {
             );
         }
 
-        // Bulk or non-static-VA fallback: flush kv_ptr if statically mapped and unpack directly.
         if self.kv_dsp_va != 0 {
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
@@ -3189,8 +3091,6 @@ impl Gemma4HexagonSession {
         )
     }
 
-    /// Returns whether speculative verification of `batch_len` (1..=4) tokens can roll back cleanly in O(1)
-    /// without overwriting live sliding-window KV slots.
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
         if batch_len < 1 || batch_len > 4 || self.pos + batch_len > self.max_ctx {
@@ -3204,7 +3104,6 @@ impl Gemma4HexagonSession {
         self.pos + batch_len <= cap || cap >= sw + batch_len
     }
 
-    /// Hint the OS (`MADV_WILLNEED`) to begin fetching PLE rows for drafted tokens early.
     #[inline]
     pub fn hint_ple_tokens(&self, tokens: &[u32]) {
         if self.model.ple_random && !tokens.is_empty() {
@@ -3232,9 +3131,6 @@ impl Gemma4HexagonSession {
                     && 4 * m.cfg.num_hidden_layers * ple_dim <= 65536))
     }
 
-    /// Single-FastRPC whole-model greedy step (`B=1..=4`) via Method 29 (`op_run_dense_step`).
-    /// Writes post-final-RMSNorm hidden states into `self.verify_norm[0..b * hs]` (for MTP
-    /// `verify_hidden` and rare Gemma softcap fallback) and greedy token IDs into `out_tokens`.
     fn run_onecall_step(&mut self, tokens: &[u32], out_tokens: &mut [u32]) -> Result<(), String> {
         let b = tokens.len();
         debug_assert!(b >= 1 && b <= 4 && out_tokens.len() >= b);
@@ -3441,9 +3337,6 @@ impl Gemma4HexagonSession {
         Ok(())
     }
 
-    /// Batched speculative verification for Gemma 4 (`1..=4` tokens) on Hexagon v75 4-HVX + 8 MB VTCM!
-    /// Shared internal verify batch execution. When `want_full_logits` is false and DSP top-2 is enabled,
-    /// populates `self.verify_top2[0..b]` without allocating or reading back `B * vocab` scores.
     fn forward_verify_batch_raw(&mut self, tokens: &[u32], want_full_logits: bool) -> Result<Option<Gemma4VerifyProf>, String> {
         let b = tokens.len();
         if b < 1 || b > 4 {
@@ -3463,8 +3356,6 @@ impl Gemma4HexagonSession {
         let ple_dim = cfg.hidden_size_per_layer_input;
         let ple_total = cfg.num_hidden_layers * ple_dim;
 
-        // Lazily allocate reusable verify buffers once (0 extra RAM when AEGON_SPECULATIVE=0, 0 per-step allocs!)
-        // `run_onecall_step` sizes only the buffers it uses, so check each one.
         grow_zeroed(&mut self.verify_h_in, 4 * hs);
         grow_zeroed(&mut self.verify_h_out, 4 * hs);
         grow_zeroed(&mut self.verify_norm, 4 * hs);
@@ -3483,12 +3374,10 @@ impl Gemma4HexagonSession {
         let mp_scale = (hs as f32).powf(-0.5);
         let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
 
-        // Issue concurrent MADV_WILLNEED for all batch PLE rows before the first lookup.
         if ple_dim > 0 && model.ple_random && b > 1 {
             model.weights.hint_rows("ple", tokens);
         }
 
-        // 1. Token embeddings + PLE token lookups for all `b` tokens
         for t in 0..b {
             let tok = tokens[t] as usize;
             let ht = &mut self.verify_h_in[t * hs..(t + 1) * hs];
@@ -3505,7 +3394,6 @@ impl Gemma4HexagonSession {
             }
         }
 
-        // 2. Batched `ple_model_proj` across all `b` tokens (1 DSP Method 10 call when mapped!)
         if ple_dim > 0 {
             if model.ple_mp_dsp_va != 0 {
                 ple_dsp_ticks = model.invoke_dsp_mat(
@@ -3563,7 +3451,6 @@ impl Gemma4HexagonSession {
             (0, 0)
         };
 
-        // 3. Pack RoPE cos/sin for all `b` tokens: [cos_s(b*128), sin_s(b*128), cos_f(b*256), sin_f(b*256)]
         let off_cos_s = 0usize;
         let off_sin_s = b * 128;
         let off_cos_f = b * 256;
@@ -3583,7 +3470,6 @@ impl Gemma4HexagonSession {
             }
         }
 
-        // 4. Execute ALL slabs (producer + KV-shared!) via Method 13 so EVERY token 0..b has exact final hidden state!
         let t_dsp0 = prof.then(std::time::Instant::now);
         let mut dsp_ticks = 0u64;
         let mut dsp_cycles = 0u64;
@@ -3643,7 +3529,6 @@ impl Gemma4HexagonSession {
         }
         let dsp_wall_ms = crate::elapsed_ms(t_dsp0);
 
-        // 5. Final RMSNorm on all `b` tokens + ONE batched `lm_head` Method 10 call + logit softcapping
         let t_lm0 = prof.then(std::time::Instant::now);
         let mut lm_dsp_ticks = 0u64;
         for t in 0..b {
@@ -3715,8 +3600,6 @@ impl Gemma4HexagonSession {
         }))
     }
 
-    /// Evaluates ALL slabs (including KV-shared layers) via Method 13 + batched `ple_model_proj` & `lm_head`
-    /// via Method 10, reading every weight row from LPDDR5X EXACTLY ONCE across all `B` tokens.
     pub fn forward_verify_batch(
         &mut self,
         tokens: &[u32],
@@ -3755,9 +3638,6 @@ impl Gemma4HexagonSession {
         Ok(())
     }
 
-    /// Additive greedy-verify batch API: executes the exact same DSP verify pass as
-    /// `forward_verify_batch`, returning DSP top-2 certificates (no 4 MB logits copy)
-    /// with exact full-score fallback whenever Gemma softcap requires it.
     pub fn forward_verify_batch_greedy(
         &mut self,
         tokens: &[u32],
@@ -3835,7 +3715,6 @@ impl Gemma4HexagonSession {
         self.forward_verify_batch_greedy(tokens, out_tokens)
     }
 
-    /// O(1) zero-copy rollback for Gemma 4 Hexagon speculative verification!
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         debug_assert!(keep_tokens >= 1 && keep_tokens <= batch_len);
         self.pos = self.pos - batch_len + keep_tokens;
@@ -3843,8 +3722,6 @@ impl Gemma4HexagonSession {
         Ok(())
     }
 
-    /// Batched 4-HVX + 8 MB VTCM prefill (`B = 32` rows per slab pass via DSP Method 13)
-    /// supporting mixed token and image spans.
     pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
         self.model.ensure_dsp_active()?;
         let hs = self.model.cfg.hidden_size;
@@ -4004,7 +3881,6 @@ impl Gemma4HexagonSession {
             }
             let is_final = offset + b == rows.len();
 
-            // 1. Parallel lookup of embeddings (+ PLE token rows, using id 0 for images) on cpu_pool
             {
                 let job = EmbedPleJob {
                     weights: &model.weights,
@@ -4026,7 +3902,6 @@ impl Gemma4HexagonSession {
 
             let t_ple = std::time::Instant::now();
 
-            // 2. Batched `ple_model_proj` across all `b` tokens (1 DSP Method 10 call when mapped!)
             if ple_dim > 0 {
                 if model.ple_mp_dsp_va != 0 {
                     let (_, hmx_ran, hmx_fb) = model.invoke_dsp_mat_ex(
@@ -4079,7 +3954,6 @@ impl Gemma4HexagonSession {
 
             let t_rope = std::time::Instant::now();
 
-            // 3. Pack RoPE cos/sin for all `b` tokens: [cos_s(b*128), sin_s(b*128), cos_f(b*256), sin_f(b*256)]
             let off_cos_s = 0usize;
             let off_sin_s = b * 128;
             let off_cos_f = b * 256;
@@ -4101,7 +3975,6 @@ impl Gemma4HexagonSession {
 
             let t_slabs = std::time::Instant::now();
 
-            // 4. Execute all KV-producer slabs (0..first_shared) in batched Method 13!
             for slab in &model.slabs {
                 if slab.start_layer >= first_shared {
                     break;
@@ -4115,7 +3988,6 @@ impl Gemma4HexagonSession {
 
                 let mut aux_f32_len = off_ple_slab;
                 if ple_dim > 0 {
-                    // Layout [li][t][ple_dim] so each layer's PLE is contiguous across all `b` tokens!
                     for li in 0..n_l {
                         let l = slab.start_layer + li;
                         for t in 0..b {
@@ -4171,13 +4043,11 @@ impl Gemma4HexagonSession {
             }
             let t_final = std::time::Instant::now();
 
-            // 5. On the final chunk, run KV-shared layers ONLY for the final token (b - 1), then lm_head!
             if is_final {
                 let last_t = b - 1;
                 let last_pos = pos0 + last_t;
                 self.h.copy_from_slice(&h_in_b[last_t * hs..b * hs]);
 
-                // Single-token RoPE for last_pos into self.aux_buf[0..768]
                 let pos_f = last_pos as f32;
                 for (i, &inv_f) in model.inv_freq_sliding.iter().enumerate() {
                     let ang = pos_f * inv_f;
@@ -4230,7 +4100,6 @@ impl Gemma4HexagonSession {
                     self.h.copy_from_slice(&self.h_out);
                 }
 
-                // Final RMSNorm + tied LM head + logit softcapping
                 rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
                 self.verify_norm[..hs].copy_from_slice(&self.norm_buf);
                 if model.lm_head_dsp_va != 0 {
@@ -4306,9 +4175,6 @@ impl Gemma4HexagonSession {
         self.forward_row(PrefillRow::Token(token_id), compute_logits)
     }
 
-    /// Greedy plain-decode fast path: computes top-2 on the DSP for `lm_head` (skipping the 1 MB
-    /// logits transfer and CPU softcap/scan), falling back to full scores if the Gemma softcap
-    /// certificate is inconclusive or if `AEGON_HEX_ARGMAX=0`.
     pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
         self.model.ensure_dsp_active()?;
         if self.can_dsp_onecall() {
@@ -4341,7 +4207,6 @@ impl Gemma4HexagonSession {
         let t_tok0 = prof.then(std::time::Instant::now);
         let flt0 = if prof { crate::process_page_faults() } else { (0, 0) };
         let mut ple_dsp_ticks = 0u64;
-        // 1. Token embedding lookup (zero-copy mmap) or ready image row
         let ple_tid = match row {
             PrefillRow::Token(token_id) => {
                 model.weights.lookup_row_f32("embed", token_id as usize, &mut self.h)?;
@@ -4357,7 +4222,6 @@ impl Gemma4HexagonSession {
             }
         };
 
-        // 2. Per-Layer Embeddings (PLE: mmap lookup using id 0 for images + ple_model_proj of `self.h`)
         let ple_dim = cfg.hidden_size_per_layer_input;
         if ple_dim > 0 {
             let ple_total = cfg.num_hidden_layers * ple_dim;
@@ -4419,7 +4283,6 @@ impl Gemma4HexagonSession {
             (0, 0)
         };
 
-        // 3. RoPE cos/sin into aux_buf[0..768]
         let pos_f = pos as f32;
         for (i, &inv_f) in model.inv_freq_sliding.iter().enumerate() {
             let ang = pos_f * inv_f;
@@ -4432,7 +4295,6 @@ impl Gemma4HexagonSession {
             self.aux_buf[512 + i] = ang.sin();
         }
 
-        // 4. Execute layer slabs on Hexagon v75 (4 HVX threads + 8 MB VTCM!)
         let t_dsp0 = prof.then(std::time::Instant::now);
         let mut dsp_ticks = 0u64;
         let mut dsp_cycles = 0u64;
@@ -4519,7 +4381,6 @@ impl Gemma4HexagonSession {
         }
         let dsp_wall_ms = crate::elapsed_ms(t_dsp0);
 
-        // 5. Final RMSNorm + tied LM head (Hexagon HVX slab when mapped, else ARM64 sdot pool) + logit softcapping
         let t_lm0 = prof.then(std::time::Instant::now);
         let mut lm_dsp_ticks = 0u64;
         let mut argmax_id = 0u32;
@@ -4645,7 +4506,6 @@ impl KvStateHandoff for Gemma4HexagonSession {
         let mut phases = HandoffPhaseTimings::default();
         if self.pos > 0 {
             let t_sync = std::time::Instant::now();
-            // Flush DSP L2 writes to DDR and invalidate ARM CPU cache (outbuf on method 6 no-op).
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
             }];
@@ -4690,7 +4550,6 @@ impl KvStateHandoff for Gemma4HexagonSession {
         phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
         if st.pos > 0 {
             let t_sync = std::time::Instant::now();
-            // Flush ARM CPU writes to DDR and invalidate DSP L2 cache (inbuf on method 6 no-op).
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
             }];
@@ -4865,7 +4724,6 @@ impl Drop for Gemma4HexagonSession {
     }
 }
 
-/// Exact Padé [7/6] logit softcapping used by Gemma 4 decode and verify paths.
 #[inline]
 pub(crate) fn softcap_logit(v: f32, cap: f32, inv_cap: f32) -> f32 {
     let x = v * inv_cap;
@@ -4881,7 +4739,6 @@ pub(crate) fn softcap_logit(v: f32, cap: f32, inv_cap: f32) -> f32 {
     cap * th
 }
 
-/// First-wins raw argmax (`v > best_val`, matching standard greedy decoding).
 #[inline]
 pub(crate) fn argmax_raw(logits: &[f32]) -> u32 {
     let mut best_i = 0usize;
@@ -4895,23 +4752,6 @@ pub(crate) fn argmax_raw(logits: &[f32]) -> u32 {
     best_i as u32
 }
 
-/// Provably exact greedy argmax under `softcap_logit(v, cap, 1/cap)` in O(1) softcap calls
-/// on the fast path, with an exact zero-copy fallback whenever saturation ties, near-ties
-/// within the IEEE-754 Padé [7/6] rounding non-monotonicity envelope, or non-finite values occur.
-///
-/// Proof of exactness:
-/// Exhaustive sweep over all IEEE-754 `f32` values in `[-5.0, 5.0]` shows the Padé [7/6]
-/// rational approximation `th(x)` has:
-/// - `th(x) == -1.0` for `x <= -4.97`, `th(x) == 1.0` for `x >= 4.97`, `th(x) <= 1.0` everywhere;
-/// - maximum downward rounding drop `max_{x1 < x2} (th(x1) - th(x2)) = 5.36441803e-7 < 1e-6`.
-/// Including final `cap * th` rounding (`<= 2 * f32::EPSILON * cap`), for any finite `v1 <= v2`:
-///   `softcap(v1) <= softcap(v2) + 2e-6 * cap`.
-/// Let `best_i` be the first index achieving `best_raw = max(logits)`, and `second_strict` be
-/// `max { v in logits : v < best_raw }`. If all values are finite and either `second_strict == -inf`
-/// (all entries equal) or `softcap(second_strict) + 1e-5 * cap < softcap(best_raw)`, then every
-/// index with `v < best_raw` has `softcap(v) < softcap(best_raw)` strictly, and every index with
-/// `v == best_raw` occurs at `k >= best_i` with `softcap(v) == softcap(best_raw)` so first-wins
-/// preserves `best_i`. Otherwise we run the exact zero-copy softcap scan.
 pub(crate) fn argmax_softcap_exact(logits: &[f32], cap: f32) -> u32 {
     if logits.is_empty() {
         return 0;
@@ -4950,7 +4790,6 @@ pub(crate) fn argmax_softcap_exact(logits: &[f32], cap: f32) -> u32 {
         }
     }
 
-    // Exact zero-copy fallback (saturation tie, near-tie near Padé rounding drop, or NaN/Inf).
     let mut exact_i = 0usize;
     let mut exact_v = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -4990,33 +4829,26 @@ mod tests {
         let cap = 30.0f32;
         let inv_cap = 1.0 / cap;
 
-        // 1. Normal separated logits (fast path: 2 softcap evals)
         let normal = vec![-10.0, 2.5, 14.2, 14.1, -0.5, 8.0];
         assert_eq!(argmax_softcap_exact(&normal, cap), naive_argmax_softcap(&normal, cap));
         assert_eq!(argmax_softcap_exact(&normal, 0.0), naive_argmax_softcap(&normal, 0.0));
 
-        // 2. Positive saturation tie: earlier smaller raw value (>= 4.97 * cap) MUST win!
         let sat_tie = vec![10.0, 150.0, 200.0, 500.0];
         assert_eq!(argmax_softcap_exact(&sat_tie, cap), 1);
         assert_eq!(argmax_softcap_exact(&sat_tie, cap), naive_argmax_softcap(&sat_tie, cap));
 
-        // 3. Negative saturation: all elements <= -4.97 * cap (index 0 must win)
         let neg_sat = vec![-200.0, -160.0, -150.0];
         assert_eq!(argmax_softcap_exact(&neg_sat, cap), 0);
         assert_eq!(argmax_softcap_exact(&neg_sat, cap), naive_argmax_softcap(&neg_sat, cap));
 
-        // 4. Exact raw tie below saturation: first-wins
         let raw_tie = vec![-1.0, 12.0, 5.0, 12.0];
         assert_eq!(argmax_softcap_exact(&raw_tie, cap), 1);
         assert_eq!(argmax_softcap_exact(&raw_tie, cap), naive_argmax_softcap(&raw_tie, cap));
 
-        // 5. All equal finite values
         let all_eq = vec![3.25; 16];
         assert_eq!(argmax_softcap_exact(&all_eq, cap), 0);
         assert_eq!(argmax_softcap_exact(&all_eq, cap), naive_argmax_softcap(&all_eq, cap));
 
-        // 6. IEEE-754 Padé [7/6] non-monotonicity inversion point:
-        //    x1 = -4.48534966 < x2 = -4.48533583, yet softcap(v1) > softcap(v2)!
         let v1 = -4.48534966f32 * cap;
         let v2 = -4.48533583f32 * cap;
         assert!(v1 < v2);
@@ -5029,7 +4861,6 @@ mod tests {
         );
         assert_eq!(argmax_softcap_exact(&pade_inv, cap), 2);
 
-        // 7. NaN and +/-Infinity handling
         let with_nan = vec![f32::NAN, -5.0, 3.0, f32::NAN];
         assert_eq!(argmax_softcap_exact(&with_nan, cap), naive_argmax_softcap(&with_nan, cap));
         let with_inf = vec![150.0, f32::INFINITY, 300.0];
@@ -5037,7 +4868,6 @@ mod tests {
         let all_nan = vec![f32::NAN, f32::NAN];
         assert_eq!(argmax_softcap_exact(&all_nan, cap), naive_argmax_softcap(&all_nan, cap));
 
-        // 8. Empty slice
         assert_eq!(argmax_softcap_exact(&[], cap), 0);
     }
 
@@ -5128,7 +4958,6 @@ mod tests {
         });
 
         let mut sess = Gemma4HexagonSession::new(model, 32, 1).unwrap();
-        // 1. Fresh session has logits_valid == false even if self.logits has non-zero data.
         sess.logits.fill(7.5);
         let mut exported = HandoffState::default();
         sess.export_state(&mut exported).unwrap();
@@ -5141,7 +4970,6 @@ mod tests {
         .unwrap();
         assert_eq!(vhf_len, 0, "fresh session VHF export must have empty logits");
 
-        // 2. Importing a state with logits marks logits_valid == true; export returns them.
         let mut st_with_logits = HandoffState::default();
         sess.export_state(&mut st_with_logits).unwrap();
         st_with_logits.logits = (0..cfg.vocab_size).map(|i| i as f32 * 0.25).collect();
@@ -5155,13 +4983,11 @@ mod tests {
         })
         .unwrap();
 
-        // 3. reset() invalidates logits even though self.logits still holds old values.
         sess.reset();
         let mut exported3 = HandoffState::default();
         sess.export_state(&mut exported3).unwrap();
         assert!(exported3.logits.is_empty(), "reset() must clear logits_valid");
 
-        // 4. Re-import valid logits, then commit_verify() must invalidate them.
         sess.import_state(&st_with_logits).unwrap();
         sess.pos = 4;
         sess.commit_verify(2, 1).unwrap();
@@ -5169,7 +4995,6 @@ mod tests {
         sess.export_state(&mut exported4).unwrap();
         assert!(exported4.logits.is_empty(), "commit_verify() must clear logits_valid");
 
-        // 5. Importing a state with empty logits keeps logits_valid == false.
         sess.import_state(&st_with_logits).unwrap();
         let mut st_no_logits = st_with_logits.clone();
         st_no_logits.logits.clear();
@@ -5291,7 +5116,6 @@ mod tests {
                 .all(|s| s.as_ref().unwrap().format == KvFormat::Q8G32)
         );
 
-        // Build an FP16 HandoffState with non-trivial data and import into the Q8 session.
         let mut st_fp = HandoffState::default();
         fp_sess.export_state(&mut st_fp).unwrap();
         st_fp.pos = 5;
@@ -5315,7 +5139,6 @@ mod tests {
         assert_eq!(st_q8.logits, st_fp.logits);
         assert!(st_q8.layers.iter().all(|l| matches!(l, LayerState::KvQ8 { .. })));
 
-        // Re-import Q8 state into Q8 session and verify VHF export exposes KvQ8 refs.
         q8_sess.reset();
         q8_sess.import_state(&st_q8).unwrap();
         q8_sess

@@ -1,6 +1,3 @@
-//! Vision encoder configuration and weights, read from an `mmproj` GGUF or from an `.aegon` file
-//! that embeds one. Tensor names are the GGUF names (`v.*`, `mm.*`) in both containers.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -14,9 +11,7 @@ use crate::weights::WeightSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisionArch {
-    /// `gemma4v`: RMSNorm ViT with clamped linears, 2D RoPE and 3x3 average pooling.
     Gemma4,
-    /// `qwen3vl_merger`: LayerNorm ViT with fused QKV, 2D RoPE and a 2x2 merger MLP.
     Qwen35,
 }
 
@@ -45,15 +40,12 @@ pub struct VisionConfig {
     pub num_layers: usize,
     pub num_heads: usize,
     pub patch_size: usize,
-    /// Patches per output token along each side (3 for Gemma 4 pooling, 2 for the Qwen merger).
     pub merge: usize,
-    /// Width of the output rows, equal to the text model's hidden size.
     pub out_dim: usize,
     pub norm_eps: f32,
     pub image_mean: [f32; 3],
     pub image_std: [f32; 3],
     pub min_tokens: usize,
-    /// Default limit on image tokens; callers may ask for a different one per image.
     pub max_tokens: usize,
 }
 
@@ -62,7 +54,6 @@ impl VisionConfig {
         self.hidden_size / self.num_heads
     }
 
-    /// Base of the encoder's 2D rotary embedding.
     pub fn rope_theta(&self) -> f32 {
         match self.arch {
             VisionArch::Gemma4 => 100.0,
@@ -104,7 +95,6 @@ impl VisionConfig {
                 .meta("clip.vision.attention.layer_norm_epsilon")
                 .and_then(|v| v.as_f32())
                 .unwrap_or(1e-6),
-            // Gemma 4 takes pixels in 0..1 and maps them to -1..1 itself, which is the same as 0.5/0.5.
             image_mean: [0.5; 3],
             image_std: [0.5; 3],
             min_tokens,
@@ -125,7 +115,6 @@ impl VisionConfig {
         Ok(())
     }
 
-    /// Value of the `"vision"` key in the `.aegon` config JSON.
     pub fn to_json(&self) -> String {
         let arr = |a: [f32; 3]| format!("[{},{},{}]", a[0], a[1], a[2]);
         format!(
@@ -171,19 +160,16 @@ impl VisionConfig {
     }
 }
 
-/// Image encoder tensors; audio ones are left out.
 fn is_encoder_tensor(name: &str) -> bool {
     name.starts_with("v.") || (name.starts_with("mm.") && !name.starts_with("mm.a."))
 }
 
 #[derive(Clone)]
 enum Source {
-    /// The file, and its BF16 encoder tensors converted to F16 (Google ships them as BF16; the engines read F16).
     Gguf(Arc<GgufFile>, Arc<HashMap<String, Vec<u8>>>),
     Aegon(Arc<AegonFile>),
 }
 
-/// Vision encoder weights, memory-mapped from either container.
 #[derive(Clone)]
 pub struct VisionWeights {
     pub cfg: VisionConfig,
@@ -191,7 +177,6 @@ pub struct VisionWeights {
 }
 
 impl VisionWeights {
-    /// Open an `mmproj` GGUF.
     pub fn open_gguf(path: &Path) -> Result<Self, String> {
         let g = GgufFile::open(path)?;
         let cfg = VisionConfig::from_gguf(&g)?;
@@ -204,7 +189,6 @@ impl VisionWeights {
         Ok(Self { cfg, source: Source::Gguf(Arc::new(g), Arc::new(halves)) })
     }
 
-    /// The encoder embedded in a loaded model, or `None` when the model is text-only.
     pub fn from_model(weights: &WeightSource) -> Result<Option<Self>, String> {
         let WeightSource::Aegon(f) = weights else { return Ok(None) };
         let root = parse_json(f.config_bytes())?;
@@ -221,7 +205,6 @@ impl VisionWeights {
         }
     }
 
-    /// Dimensions with the fastest-varying one first (GGUF order) in both containers.
     pub fn dims(&self, name: &str) -> Result<Vec<usize>, String> {
         Ok(match &self.source {
             Source::Gguf(g, _) => g.tensor(name)?.0.dims.iter().map(|&d| d as usize).collect(),
@@ -232,7 +215,6 @@ impl VisionWeights {
         })
     }
 
-    /// Raw little-endian bytes and whether they are F16 (`true`) or F32 (`false`).
     pub fn raw(&self, name: &str) -> Result<(&[u8], bool), String> {
         match &self.source {
             Source::Gguf(g, halves) => {
@@ -272,8 +254,6 @@ impl VisionWeights {
         })
     }
 
-    /// `(input_min, input_max, output_min, output_max)` of a Gemma 4 clamped linear, given its
-    /// name without `.weight`. Missing values mean no limit.
     pub fn clamp(&self, layer: &str) -> Result<[f32; 4], String> {
         let mut out = [f32::MIN, f32::MAX, f32::MIN, f32::MAX];
         for (slot, key) in out.iter_mut().zip(["input_min", "input_max", "output_min", "output_max"]) {
@@ -285,7 +265,6 @@ impl VisionWeights {
         Ok(out)
     }
 
-    /// Every encoder tensor, in file order (audio tensors are left out).
     pub fn tensor_names(&self) -> Vec<String> {
         let all: Vec<&str> = match &self.source {
             Source::Gguf(g, _) => g.tensors.iter().map(|t| t.name.as_str()).collect(),
@@ -325,7 +304,6 @@ mod tests {
         assert!(VisionConfig::from_json(&parse_json(b"{\"projector\":\"llava\"}").unwrap()).is_err());
     }
 
-    /// Needs the real files: set AEGON_VISION_MODELS to the folder with the `*-mmproj-F16.gguf` files.
     #[test]
     #[ignore]
     fn real_files_open() {

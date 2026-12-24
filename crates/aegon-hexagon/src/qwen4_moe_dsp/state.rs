@@ -1,32 +1,19 @@
-//! Handoff state: importing and exporting K/V and recurrent state as bytes.
-
 use super::*;
 
-/// Canonical [`HandoffState::arch`] tag for Qwen4-35B-A3B MoE (+ Engram PLE).
 pub const QWEN4_MOE_HANDOFF_ARCH: &str = "qwen4_moe";
 
-/// Per-layer byte offsets inside Hexagon's persistent `state_ptr` rpcmem buffer.
-///
-/// Native Hexagon layouts for Qwen4 MoE (`dsp/aegon_dsp/aegon_dsp_skel.c` & `qwen4_moe_async.inc`):
-/// - `DeltaNet`: `conv_hist` is `[(ssm_conv_kernel - 1) * qkv_dim]` f32 oldest-row-first;
-///   `s_state` is `[ssm_num_v_heads * d_k * d_v]` f32 row-major `[h][d_k][d_v]`.
-/// - `FullAttn`: `K` and `V` are **FP32 slot-major** `[kv_capacity][n_kv][head_dim]`
-///   (`kv_is_fp16 == 0u`, non-sliding linear slots `0..pos`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qwen4MoeHexLayerOff {
     FullAttn { k_off: usize, v_off: usize },
     DeltaNet { conv_off: usize, s_off: usize },
 }
 
-/// Exact byte layout of Hexagon's persistent Qwen4 MoE rpcmem state buffer (`state_ptr`)
-/// plus optional host-side PLE/Engram state dimensions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Qwen4MoeHexStateLayout {
     pub vocab_size: usize,
     pub n_kv: usize,
     pub head_dim: usize,
     pub kv_capacity: usize,
-    /// `KvFormat::F16` = legacy FP32 slot-major KV; `KvFormat::Q8G32` = head-major `Q8_G32` KV.
     pub format: KvFormat,
     pub conv_len: usize,
     pub s_len: usize,
@@ -104,13 +91,11 @@ impl Qwen4MoeHexStateLayout {
         Self::from_config_with_format(cfg, kv_capacity, KvFormat::F16)
     }
 
-    /// Bytes for one K or V tensor (FP32 slot-major in legacy `fp` mode, head-major `Q8_G32` in `q8` mode).
     #[inline]
     pub fn kv_tensor_bytes(&self) -> usize {
         hex_kv_tensor_bytes(self.format, true, self.n_kv, self.kv_capacity, self.head_dim)
     }
 
-    /// Expected `HandoffState::layers.len()` (`num_hidden_layers`, plus 1 trailing PLE slot when `has_ple`).
     #[inline]
     pub fn expected_handoff_slots(&self) -> usize {
         self.layers.len() + usize::from(self.has_ple)
@@ -182,11 +167,6 @@ fn decode_u32_pair_from_f32s(vals: &[f32]) -> Result<[u32; 2], String> {
     ])
 }
 
-/// Pure host-testable import of canonical [`HandoffState`] into a Hexagon Qwen4 MoE `state_ptr`
-/// byte buffer plus optional host-side PLE/Engram state.
-///
-/// Validates all shapes, bounds, and PLE encoding before writing any byte; on error both
-/// `state_bytes` and `ple_state` are left untouched.
 pub fn import_qwen4_moe_state_into_bytes(
     layout: &Qwen4MoeHexStateLayout,
     state_bytes: &mut [u8],
@@ -464,7 +444,6 @@ pub fn import_qwen4_moe_state_into_bytes(
             src_cap,
             dst_bytes,
         } => {
-            // Canonical FP16 head-major [n_kv][src_cap][hd] -> Hexagon FP32 slot-major [kv_cap][n_kv][hd]
             for p in 0..pos {
                 let slot_base = p * kv_dim;
                 for h in 0..n_kv {
@@ -554,8 +533,6 @@ pub fn import_qwen4_moe_state_into_bytes(
     Ok(())
 }
 
-/// Pure host-testable export from a Hexagon Qwen4 MoE `state_ptr` byte buffer plus optional
-/// host-side PLE/Engram state into canonical [`HandoffState`].
 pub fn export_qwen4_moe_state_from_bytes(
     layout: &Qwen4MoeHexStateLayout,
     state_bytes: &[u8],
@@ -722,7 +699,6 @@ pub fn export_qwen4_moe_state_from_bytes(
     let run_job = |job: Job<'_>| match job {
         Job::KvHalf { src_bytes, dst } => match layout.format {
             KvFormat::F16 => {
-                // Hexagon FP32 slot-major [kv_cap][n_kv][hd] -> Canonical FP16 head-major [n_kv][cap][hd]
                 for p in 0..pos {
                     let slot_base = p * kv_dim;
                     for h in 0..n_kv {
@@ -793,8 +769,6 @@ pub fn export_qwen4_moe_state_from_bytes(
     Ok(())
 }
 
-/// Pure host-testable export from a `Q8_G32` Hexagon Qwen4 MoE `state_ptr` buffer plus optional
-/// host-side PLE/Engram state into [`HandoffState`] with [`LayerState::KvQ8`] layers (zero dequant).
 pub fn export_qwen4_moe_state_q8_from_bytes(
     layout: &Qwen4MoeHexStateLayout,
     state_bytes: &[u8],
@@ -1025,8 +999,6 @@ pub(super) struct StateSnapLayout {
     pub(super) snap_step_stride: usize,
 }
 
-/// Computes persistent DSP state layout (DeltaNet `conv_hist`/`s_state` + Full-Attn KV)
-/// and per-step DeltaNet snapshot layout (128B aligned) for Method 18 rollback.
 pub(super) fn build_state_and_snap_layout(
     cfg: &Qwen4MoeConfig,
     max_ctx: usize,

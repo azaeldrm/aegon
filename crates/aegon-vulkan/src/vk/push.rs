@@ -1,5 +1,3 @@
-//! Push-constant structs. Each must match its shader.
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KvExportVhfPush {
@@ -97,7 +95,7 @@ pub struct Q3g32GemvGluPush {
     pub u_sc_word_off: u32,
     pub x_vec4_off: u32,
     pub y_f32_off: u32,
-    pub mode: u32, // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+    pub mode: u32,
 }
 
 #[repr(C)]

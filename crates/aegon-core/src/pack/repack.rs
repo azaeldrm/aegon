@@ -1,8 +1,5 @@
-//! Rewriting an `.aegon` file with 4 KiB aligned tensors.
-
 use super::*;
 
-/// Summary returned by [`repack_aegon_align_4k`].
 #[derive(Debug, Clone)]
 pub struct RepackSummary {
     pub input_bytes: u64,
@@ -159,17 +156,6 @@ fn read_aegon_header_and_entries(file: &mut File) -> Result<(RawFileHeader, Vec<
     Ok((header, entries))
 }
 
-/// Convert an existing `.aegon` v1 file to the 4 KiB-aligned MoE expert layout by streaming raw bytes
-/// (no re-quantization, ~4 MiB peak RAM).
-///
-/// - Packed 2D expert tensors (`blk.{l}.exps_q2g64` / `blk.{l}.exps_q2g32`): aligned to a 4 KiB file
-///   offset, with per-expert stride (`shape[1]`) padded up to a 4 KiB multiple with trailing zeros and
-///   `TENSOR_FLAG_EXPERT_ALIGN_4K` set.
-/// - 3D expert tensors (`*_exps.weight`) whose per-expert byte size is already a 4 KiB multiple
-///   (e.g., MiniCPM5 / GqaDense-MoE): aligned to a 4 KiB file offset with `TENSOR_FLAG_EXPERT_ALIGN_4K`.
-/// - All non-expert tensors, config JSON, and tokenizer bytes are copied byte-identically.
-/// - When `verify` is true, streams back both files to verify every non-expert tensor, every expert's
-///   payload bytes, trailing zero padding, and 4 KiB alignment before atomically renaming `<dst>.tmp`.
 pub fn repack_aegon_align_4k(
     src_path: &Path,
     dst_path: &Path,

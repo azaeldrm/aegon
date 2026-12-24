@@ -1,8 +1,5 @@
-//! Matrix slices by weight format, and how they are uploaded.
-
 use super::*;
 
-/// Quantization format of a weight matrix stored inside a Vulkan storage slab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MatKind {
     #[default]
@@ -12,8 +9,6 @@ pub enum MatKind {
     Q2G64,
 }
 
-/// Mixed-precision weight matrix slice inside a Vulkan storage slab
-/// (`Q4_G32`, `Q3_G32`, `Q2_G32`, or `Q2_G64`) with optional online Hadamard rotation (`had_log2`).
 #[derive(Clone, Copy, Default)]
 pub struct MatSlice {
     pub qs_word_off: u32,
@@ -76,8 +71,6 @@ fn validate_had_log2(name: &str, had_log2: u32, cols: usize) -> Result<(), Strin
     }
 }
 
-/// Pack a 2D weight matrix into a `SlabBuilder` in its native `.aegon` SoA format
-/// (`Q2_G64`, `Q2_G32`, `Q3_G32`, or `Q4_G32`), preserving its `had_log2` rotation flag.
 pub fn push_matrix_auto(
     sb: &mut crate::ops::SlabBuilder,
     weights: &aegon_core::weights::WeightSource,
@@ -155,8 +148,6 @@ pub fn push_matrix_auto(
     }
 }
 
-/// One row-slice chunk of a large `lm_head` matrix (`Q4_G32`, `Q3_G32`, `Q2_G32`, or `Q2_G64`),
-/// kept strictly <= 112 MiB so every Vulkan storage buffer obeys Adreno/Mali `maxStorageBufferRange = 128 MiB`.
 pub struct MixedLmHeadChunk {
     pub slab: VkBuf,
     pub mat: MatSlice,

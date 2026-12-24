@@ -48,7 +48,6 @@ fn state_and_snap_layout_is_aligned_and_disjoint() {
     let cfg = sample_qwen4_35b_cfg();
     let layout = build_state_and_snap_layout(&cfg, 2048, KvFormat::F16);
 
-    // 30 recurrent layers -> 60 restore entries (fits in 1 Method 18 RPC <= 64)
     assert_eq!(layout.restore_entries.len(), 60);
     assert!(layout.restore_entries.len() <= MAX_RESTORE_ENTRIES);
     assert_eq!(layout.state_total_bytes % 4096, 0);
@@ -78,7 +77,6 @@ fn state_and_snap_layout_is_aligned_and_disjoint() {
         assert!(w[0].1 <= w[1].0, "overlapping src ranges: {:?} vs {:?}", w[0], w[1]);
     }
 
-    // Full attention layers have (0, 0) snap offsets
     for l in 0..cfg.num_hidden_layers {
         if !cfg.is_recurrent(l) {
             assert_eq!(layout.layer_snap_offs[l], (0, 0));
@@ -92,23 +90,19 @@ fn method16_l2_and_cache_batch_sizing_supports_b32() {
     assert!(supports_method16_batch(&cfg, true));
     assert!(!supports_method16_batch(&cfg, false));
 
-    // B=32 fits inside 4096 KB g_prefill_l2 with phase overlay
     assert!(q4p_batch_fits_l2(&cfg, 32));
     assert!(!q4p_batch_fits_l2(&cfg, 33));
     assert!(!q4p_batch_fits_l2(&cfg, 0));
 
-    // 2 GB cache (~2168 slots) allows full B=32; user override to 16 is respected
     assert_eq!(compute_max_prefill_batch(&cfg, 2168, 32), 32);
     assert_eq!(compute_max_prefill_batch(&cfg, 2168, 16), 16);
 
-    // Tight cache slots clamp B so unique experts + 16 never exceed cache capacity
     assert_eq!(compute_max_prefill_batch(&cfg, 200, 32), 23);
     assert_eq!(compute_max_prefill_batch(&cfg, 64, 32), 6);
     assert_eq!(compute_max_prefill_batch(&cfg, 16, 32), 0);
 
-    // Oversized attention dimension cleanly clamps below B=32 (18 * 132 KB = 2376 KB <= 2396 KB, 19 exceeds)
     let mut big = cfg.clone();
-    big.num_attention_heads = 32; // q_dim = 8192 -> full-attn scratch exceeds 2396 KB at B=32
+    big.num_attention_heads = 32;
     assert!(!q4p_batch_fits_l2(&big, 32));
     assert!(!q4p_batch_fits_l2(&big, 19));
     assert!(q4p_batch_fits_l2(&big, 18));
@@ -119,12 +113,11 @@ fn method16_l2_and_cache_batch_sizing_supports_b32() {
 fn ple_verify_snapshots_restore_exact_step_state() {
     let eos = 248_044u32;
     let hc_hs = 16usize;
-    let state_len = 9usize; // (4 - 1) * 3
+    let state_len = 9usize;
     let dilation = 3usize;
     let mut live = PleState::new(eos, state_len, dilation, hc_hs);
     let mut snaps = PleVerifySnapshots::new();
 
-    // Simulate 4 speculative verify tokens including an EOS token in the middle
     let tokens = [101u32, 202u32, eos, 404u32];
     let mut expected_after: Vec<PleState> = Vec::new();
     for (t, &tok) in tokens.iter().enumerate() {
@@ -145,17 +138,14 @@ fn ple_verify_snapshots_restore_exact_step_state() {
         }
     }
 
-    // keep_tokens == 4 -> live already equals expected_after[3]
     assert_eq!(live, expected_after[3]);
 
-    // Test restoring to keep_tokens = 3, 2, 1
     for keep in [3usize, 2, 1] {
         let mut restored = live.clone();
         snaps.restore_kept(keep, &mut restored).unwrap();
         assert_eq!(restored, expected_after[keep - 1]);
     }
 
-    // Invalid keep_tokens = 0 or out-of-range returns Err
     let mut tmp = live.clone();
     assert!(snaps.restore_kept(0, &mut tmp).is_err());
     assert!(snaps.restore_kept(4, &mut tmp).is_err());
@@ -163,7 +153,6 @@ fn ple_verify_snapshots_restore_exact_step_state() {
 
 #[test]
 fn group_routed_experts_merges_shared_experts_across_batch() {
-    // B=4 draft verify batch with top_k=2 sharing experts 7 and 42
     let mut routes = [Qwen4RouteOut::default(); 4];
     routes[0].top_idx[0] = 7;  routes[0].top_w[0] = 0.6;
     routes[0].top_idx[1] = 42; routes[0].top_w[1] = 0.4;
@@ -178,18 +167,15 @@ fn group_routed_experts_merges_shared_experts_across_batch() {
     assert_eq!(eids, vec![7, 42, 99, 12]);
     assert_eq!(groups.len(), 4);
 
-    // Expert 7 shared by tokens 0, 1, 2 (at canonical ranks 0, 0, 1!)
     assert_eq!(groups[0].n_toks, 3);
     assert_eq!(&groups[0].tok_idx[..3], &[0, 1, 2]);
     assert_eq!(&groups[0].tok_k[..3], &[0, 0, 1]);
     assert_eq!(&groups[0].tok_w[..3], &[0.6, 0.7, 0.2]);
 
-    // Expert 42 shared by tokens 0, 2 (at canonical ranks 1, 0!)
     assert_eq!(groups[1].n_toks, 2);
     assert_eq!(&groups[1].tok_idx[..2], &[0, 2]);
     assert_eq!(&groups[1].tok_k[..2], &[1, 0]);
 
-    // Full B=32 batch all routing to expert 5 fits all 32 tokens
     let mut routes32 = vec![Qwen4RouteOut::default(); 32];
     for (t, r) in routes32.iter_mut().enumerate() {
         r.top_idx[0] = 5;
@@ -207,7 +193,6 @@ fn hexagon_cache_engine_prefetch_handoff_and_dsp_sync() {
     let payload_bytes = 512usize;
     let n_slots = 6usize;
 
-    // Allocate fake slab memory and map slots -> (slab_idx, offset, ptr, dsp_va)
     let mut slab0 = vec![0xAAu8; 3 * slot_stride];
     let mut slab1 = vec![0xAAu8; 3 * slot_stride];
     let mut storage = Vec::with_capacity(n_slots);
@@ -235,14 +220,12 @@ fn hexagon_cache_engine_prefetch_handoff_and_dsp_sync() {
     assert_eq!(storage[3].slab_idx, 1);
     assert_eq!(storage[4].offset, slot_stride);
 
-    // Source expert weight blobs (distinct byte patterns per expert)
     let src_blobs: Vec<Vec<u8>> = (0..16u8)
         .map(|e| vec![e.wrapping_mul(17).wrapping_add(3); payload_bytes])
         .collect();
 
     let mut engine = HexagonCacheEngine::new(4, 16, 2, n_slots, slot_stride, 2);
 
-    // 1. Submit L+1 lookahead prefetches for layer 1 experts [3, 7, 11]
     let issued = engine.submit_prefetches(&storage, 1, &[3, 7, 11], payload_bytes, |eid| {
         let b = &src_blobs[eid as usize];
         Some(PrefetchSrc::Mmap {
@@ -252,15 +235,11 @@ fn hexagon_cache_engine_prefetch_handoff_and_dsp_sync() {
     });
     assert_eq!(issued, 3);
     assert_eq!(engine.stats().prefetch_issued, 3);
-    // Simulate layer L compute overlapping with the background prefetch worker so the
-    // submitted prefetches actually land before layer L+1 plans (otherwise LES Rule 1
-    // intentionally cancels still-queued prefetches to serve them as demand reads).
     let pf_slots: Vec<usize> = engine.inflight_slots.iter().map(|&(s, _, _, _, _)| s).collect();
     for s in pf_slots {
         assert_eq!(engine.prefetch_pool.wait_slot(s), PrefetchOutcome::Ready);
     }
 
-    // 2. Plan layer 1 demanding [3, 7]: both must either be Hit (with needs_dsp_sync) or PrefetchPending
     let mut decisions = [SlotDecision::Hit(0); 2];
     engine
         .plan_single_with_retry(&storage, 1, &[3, 7], &mut decisions)
@@ -286,7 +265,6 @@ fn hexagon_cache_engine_prefetch_handoff_and_dsp_sync() {
             other => panic!("expected Hit or PrefetchPending for prefetched eid={eid}, got {other:?}"),
         }
     }
-    // Verify exact payload bytes AND zeroed 128-byte HVX tail in destination slots!
     for &(slot, eid) in &slots_used {
         let dst = unsafe { std::slice::from_raw_parts(storage[slot].ptr, slot_stride) };
         assert_eq!(&dst[..payload_bytes], src_blobs[eid as usize].as_slice());
@@ -297,7 +275,6 @@ fn hexagon_cache_engine_prefetch_handoff_and_dsp_sync() {
     }
     assert_eq!(engine.stats().prefetch_hits, 2);
 
-    // 3. Second use of [3, 7]: MUST be coherent Hits with needs_dsp_sync == false!
     engine
         .plan_single_with_retry(&storage, 1, &[3, 7], &mut decisions)
         .unwrap();
@@ -308,7 +285,6 @@ fn hexagon_cache_engine_prefetch_handoff_and_dsp_sync() {
         }
     }
 
-    // 4. Plan grouped batch over layer 1 including unused prefetched expert 11 + demand miss 12
     engine.assignments_buf.clear();
     engine.assignments_buf.push(ExpertAssignment { token: 0, expert: 11, weight: 0.6 });
     engine.assignments_buf.push(ExpertAssignment { token: 1, expert: 11, weight: 0.4 });
@@ -353,7 +329,6 @@ fn hexagon_cache_engine_cancels_inflight_on_tight_capacity() {
     let src = vec![0x55u8; payload_bytes];
     let mut engine = HexagonCacheEngine::new(4, 16, 4, n_slots, slot_stride, 1);
 
-    // Prefetch 2 experts for layer 1
     let _ = engine.submit_prefetches(&storage, 1, &[10, 11], payload_bytes, |_| {
         Some(PrefetchSrc::Mmap {
             ptr: src.as_ptr() as usize,
@@ -361,8 +336,6 @@ fn hexagon_cache_engine_cancels_inflight_on_tight_capacity() {
         })
     });
 
-    // Now demand 4 completely different experts for layer 0 (needs all 4 slots!)
-    // Must cancel any still-inflight prefetches cleanly and succeed!
     let mut decisions = [SlotDecision::Hit(0); 4];
     engine
         .plan_single_with_retry(&storage, 0, &[0, 1, 2, 3], &mut decisions)
@@ -375,31 +348,26 @@ fn hexagon_cache_engine_cancels_inflight_on_tight_capacity() {
 
 #[test]
 fn predict_batch_lookahead_prioritizes_shared_experts() {
-    // 8 experts, hidden_size = 4; router is orthogonal basis + scaled variants
     let hs = 4usize;
     let num_experts = 8usize;
     let mut router = vec![0.0f32; num_experts * hs];
-    // Expert 0 aligns with dim 0, Expert 1 with dim 1, Expert 2 with dim 2, Expert 3 with dim 3
     router[0 * hs + 0] = 2.0;
     router[1 * hs + 1] = 2.0;
     router[2 * hs + 2] = 2.0;
     router[3 * hs + 3] = 2.0;
-    // Expert 4 aligns weakly with dim 0+1
     router[4 * hs + 0] = 0.2;
     router[4 * hs + 1] = 0.2;
 
-    // Single token (B=1) favoring dim 2 then dim 0
     let h1 = [0.5f32, 0.0, 1.0, 0.0];
     let mut out = Vec::new();
     let mut scratch = Vec::new();
     predict_batch_lookahead_experts(&h1, 1, hs, &RouterI8::new(&router, num_experts), num_experts, 2, 2, &mut out, &mut scratch);
     assert_eq!(out, vec![2, 0]);
 
-    // Batch B=3: all 3 tokens pick expert 1; 2 tokens pick expert 0; 1 token picks expert 3
     let h3 = [
-        0.8f32, 1.0, 0.0, 0.0, // top-2: 1, 0
-        0.7f32, 1.0, 0.0, 0.0, // top-2: 1, 0
-        0.0f32, 1.0, 0.0, 0.9, // top-2: 1, 3
+        0.8f32, 1.0, 0.0, 0.0,
+        0.7f32, 1.0, 0.0, 0.0,
+        0.0f32, 1.0, 0.0, 0.9,
     ];
     predict_batch_lookahead_experts(&h3, 3, hs, &RouterI8::new(&router, num_experts), num_experts, 2, 3, &mut out, &mut scratch);
     assert_eq!(out, vec![1, 0, 3]);
@@ -462,8 +430,6 @@ fn hvx_host_qwen4_moe_batch_exact_and_scalar_ref() {
     );
 }
 
-// Exact mirrors of the C DSP helpers in `dsp/aegon_dsp/q3_experts_hvx.inc` so host tests
-// verify every byte size, offset, and bit field against the committed DSP math.
 fn dsp_aegon_q2g64_mat_layout(rows: u32, cols: u32) -> (u32, u32) {
     let sc_off = ((rows * (cols >> 2)) + 127) & !127;
     let total = ((sc_off + rows * ((cols >> 6) << 1)) + 127) & !127;
@@ -718,9 +684,9 @@ fn legacy_homogeneous_q2_descriptors_are_byte_identical() {
     cfg.num_hidden_layers = 2;
     cfg.num_experts = 8;
     cfg.num_experts_per_tok = 4;
-    let hs = cfg.hidden_size; // 2048
-    let hc = cfg.hc_count; // 4
-    let inter = cfg.moe_intermediate_size; // 512
+    let hs = cfg.hidden_size;
+    let hc = cfg.hc_count;
+    let inter = cfg.moe_intermediate_size;
 
     let path = std::env::temp_dir().join(format!(
         "aegon_hex_legacy_q2_{}.aegon",
@@ -740,7 +706,6 @@ fn legacy_homogeneous_q2_descriptors_are_byte_identical() {
     assert!(en_g32.is_aegon() && en_g64.is_aegon());
     assert_eq!(weights.max_expert_bytes(), ExpertDType::Q2G32.record_bytes(hs, inter));
 
-    // Legacy Q2_G32 single-token descriptor (Method 9 / 14 / 15) must be byte-identical.
     let items_g32 = [
         StepExpertItem { dsp_va: 0x1000_0000, weight: 0.40, slot_k: 0, dtype: Some(ExpertDType::Q2G32) },
         StepExpertItem { dsp_va: 0x1010_0000, weight: 0.30, slot_k: 1, dtype: Some(ExpertDType::Q2G32) },
@@ -774,7 +739,6 @@ fn legacy_homogeneous_q2_descriptors_are_byte_identical() {
     }
     assert_eq!(step_g32.as_bytes(), expected_step_g32.as_bytes());
 
-    // Legacy Q2_G64 single-token descriptor must be byte-identical.
     let items_g64 = [
         StepExpertItem { dsp_va: 0x2000_0000, weight: 0.65, slot_k: 0, dtype: Some(ExpertDType::Q2G64) },
         StepExpertItem { dsp_va: 0x2010_0000, weight: 0.35, slot_k: 2, dtype: Some(ExpertDType::Q2G64) },
@@ -806,7 +770,6 @@ fn legacy_homogeneous_q2_descriptors_are_byte_identical() {
     }
     assert_eq!(step_g64.as_bytes(), expected_step_g64.as_bytes());
 
-    // Legacy Method 16 Qwen4PrefillDesc must be byte-identical for Q2_G32 and Q2_G64.
     let p_g32 = build_prefill_moe_desc(&en_g32, 4, hs, hc, inter, 4, 5, 1 | 2);
     let expected_p_g32 = Qwen4PrefillDesc {
         op_code: 1,
@@ -837,7 +800,6 @@ fn legacy_homogeneous_q2_descriptors_are_byte_identical() {
     };
     assert_eq!(prefill_desc_bytes(&p_g64), prefill_desc_bytes(&expected_p_g64));
 
-    // Legacy Method 16 Qwen4ExpGroup must have bits [31:30] == 0 (byte-identical).
     let slot_stride = align_up((weights.max_expert_bytes() + 128) as u64, 4096) as usize;
     let mut slab = vec![0u8; 8 * slot_stride];
     let storage: Vec<ExpertSlotStorage> = (0..8)
@@ -862,7 +824,7 @@ fn legacy_homogeneous_q2_descriptors_are_byte_identical() {
     assert_eq!(plan_g32.miss_groups.len(), 3);
     let mut expected_grp = Qwen4ExpGroup {
         exp_dsp_va: plan_g32.miss_groups[1].exp_dsp_va,
-        n_toks: 2, // bits 31:30 == 0
+        n_toks: 2,
         tok_idx: [0; Q4_PREFILL_MAX_B],
         tok_k: [0; Q4_PREFILL_MAX_B],
         tok_w: [0.0; Q4_PREFILL_MAX_B],
@@ -884,11 +846,10 @@ fn homogeneous_q3g32_and_mixed_layer_descriptors_match_dsp_abi() {
     cfg.num_hidden_layers = 4;
     cfg.num_experts = 8;
     cfg.num_experts_per_tok = 8;
-    let hs = cfg.hidden_size; // 2048
-    let hc = cfg.hc_count; // 4
-    let inter = cfg.moe_intermediate_size; // 512
+    let hs = cfg.hidden_size;
+    let hc = cfg.hc_count;
+    let inter = cfg.moe_intermediate_size;
 
-    // Cross-check Rust ExpertDType math against exact C DSP `q3_experts_hvx.inc` formulas.
     let (_, g_q2g64) = dsp_aegon_q2g64_mat_layout(inter as u32, hs as u32);
     let (_, d_q2g64) = dsp_aegon_q2g64_mat_layout(hs as u32, inter as u32);
     let (_, g_q2g32) = dsp_aegon_q2g32_mat_layout(inter as u32, hs as u32);
@@ -944,7 +905,6 @@ fn homogeneous_q3g32_and_mixed_layer_descriptors_match_dsp_abi() {
     let en3 = inspect_layer_experts(&weights, &cfg, 3).unwrap();
     assert!(supports_method16_batch(&cfg, [en0.is_aegon(), en1.is_aegon(), en2.is_aegon(), en3.is_aegon()].into_iter().all(|x| x)));
 
-    // Verify per-expert `expert_location` lengths match DSP math for every layer & expert.
     for eid in 0..8 {
         let (dt, _off, len, had) = weights.expert_location(3, eid).unwrap();
         assert_eq!(dt, mixed_dtypes[eid]);
@@ -952,7 +912,6 @@ fn homogeneous_q3g32_and_mixed_layer_descriptors_match_dsp_abi() {
         assert_eq!(len, dt.record_bytes(hs, inter));
     }
 
-    // Homogeneous Q3_G32 (layer 2): gate_is_q4k == 4, Method 16 flag Q4P_FLAG_IS_Q3G32 (1<<9).
     let q3_items: Vec<StepExpertItem> = (0..4)
         .map(|k| StepExpertItem {
             dsp_va: 0x3000_0000 + (k as u32) * slot_stride as u32,
@@ -981,7 +940,6 @@ fn homogeneous_q3g32_and_mixed_layer_descriptors_match_dsp_abi() {
     assert_eq!(encode_group_n_toks(&en2, 0, 5), 5);
     assert_eq!(dsp_aegon_grp_dtype(encode_group_n_toks(&en2, 0, 5)), 0);
 
-    // Mixed layer (layer 3): Method 9 full (8 items), Method 14/15 split, and 16-item full bit-width.
     let mixed_items_8: Vec<StepExpertItem> = (0..8)
         .map(|k| StepExpertItem {
             dsp_va: 0x5000_0000 + (k as u32) * slot_stride as u32,
@@ -1004,7 +962,6 @@ fn homogeneous_q3g32_and_mixed_layer_descriptors_match_dsp_abi() {
         );
     }
 
-    // Method 14 (hits at ranks 0, 2, 3, 5, 7) + Method 15 (misses at ranks 1, 4, 6)
     let m14_items = [
         mixed_items_8[0],
         mixed_items_8[2],
@@ -1033,7 +990,6 @@ fn homogeneous_q3g32_and_mixed_layer_descriptors_match_dsp_abi() {
         assert_eq!(step_m15.exp_slot[i], it.slot_k);
     }
 
-    // Verify all 16 2-bit slots of `up_is_q4k` (including bits 31:30 for item 15).
     let items_16: Vec<StepExpertItem> = (0..16)
         .map(|i| StepExpertItem {
             dsp_va: 0x6000_0000 + (i as u32) * 4096,
@@ -1051,7 +1007,6 @@ fn homogeneous_q3g32_and_mixed_layer_descriptors_match_dsp_abi() {
         );
     }
 
-    // Method 16 mixed descriptor: flag Q4P_FLAG_MIXED_DTYPE (1<<10), Q2G64/Q3G32 clear, n_toks[31:30] per group.
     let pref_mix = build_prefill_moe_desc(&en3, 8, hs, hc, inter, 8, 8, 1 | 2);
     assert_eq!(pref_mix.flags, 1 | 2 | Q4P_FLAG_MIXED_DTYPE);
     assert_eq!(
@@ -1069,7 +1024,6 @@ fn homogeneous_q3g32_and_mixed_layer_descriptors_match_dsp_abi() {
 
     let _ = std::fs::remove_file(&path);
 
-    // Q4_G32 routed experts must be rejected explicitly on Hexagon (DSP rejects fmt_id 3).
     let q4_path = std::env::temp_dir().join(format!(
         "aegon_hex_q4_reject_{}.aegon",
         std::process::id()
@@ -1118,8 +1072,6 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
     let len_q3g32 = ExpertDType::Q3G32.record_bytes(hs, inter);
     assert!(len_q2g64 < len_q2g32 && len_q2g32 < len_q3g32);
 
-    // Layer 0 & Layer 1 mixed:
-    //   eids 0, 1 -> Q2G64; eids 2, 3 -> Q2G32; eids 4, 5, 6, 7 -> Q3G32
     let dtypes = vec![
         ExpertDType::Q2G64,
         ExpertDType::Q2G64,
@@ -1158,7 +1110,6 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
         .collect();
     let mut engine = HexagonCacheEngine::new(2, 8, 4, n_slots, slot_stride, 2);
 
-    // Start a real StepLink with a recording fake DSP to verify exact `sync_bytes` and descriptors.
     let mut mem: Box<StepLinkMem> = unsafe { Box::new(std::mem::zeroed()) };
     let mem_ptr: *mut StepLinkMem = &mut *mem;
     let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -1174,7 +1125,6 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
     let mut stats = [0u64; 4];
     let mut route_out = Qwen4RouteOut::default();
 
-    // Step 1: ONLY Q2_G64 misses (eids 0, 1) -> step_link sync_bytes == len_q2g64 + 128.
     let plan1 = engine
         .plan_decode_layer(&storage, &weights, 0, &en0, &[0, 1], &[0.6, 0.4])
         .unwrap();
@@ -1200,7 +1150,6 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
     .unwrap();
     link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
-    // Step 2: hit Q2_G64 (eid 0) + miss Q2_G32 (eid 2) -> sync_bytes == len_q2g32 + 128.
     let plan2 = engine
         .plan_decode_layer(&storage, &weights, 0, &en0, &[0, 2], &[0.5, 0.5])
         .unwrap();
@@ -1220,13 +1169,11 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
     .unwrap();
     link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
-    // Step 3: miss Q2_G32 (eid 3) + miss Q3_G32 (eid 4) -> per-slot sync_len_128 differs!
     let plan3 = engine
         .plan_decode_layer(&storage, &weights, 0, &en0, &[3, 4], &[0.3, 0.7])
         .unwrap();
     assert_eq!(plan3.miss_sync_lens, vec![len_q2g32 + 128, len_q3g32 + 128]);
     run_miss_jobs(&plan3.miss_jobs, &en0, slot_stride);
-    // Verify Q3_G32 payload was NOT truncated or zeroed at len_q2g64 / len_q2g32!
     let dst_q3 = unsafe { std::slice::from_raw_parts(plan3.miss_ptrs[1] as *const u8, slot_stride) };
     let src_q3 = weights.expert_bytes(0, 4).unwrap();
     assert_eq!(src_q3.len(), len_q3g32);
@@ -1245,7 +1192,6 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
     .unwrap();
     link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
-    // Step 4: 100% cache hit (eids 0, 4) -> n_sync == 0, sync_bytes == 0, all sync_len_128 == 0!
     let plan4 = engine
         .plan_decode_layer(&storage, &weights, 0, &en0, &[0, 4], &[0.4, 0.6])
         .unwrap();
@@ -1256,11 +1202,8 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
         .unwrap();
     link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
-    // Step 5: Async lookahead prefetch of mixed layer 1 [eid 0 (Q2_G64), eid 5 (Q3_G32)]!
     let issued = engine.hint_next_layer_experts(&storage, &weights, 1, &en1, &[0, 5]);
     assert_eq!(issued, 2);
-    // Allow background prefetch workers to start/complete before demand planning (LES Rule 1
-    // cancels still-queued prefetches so demand reads jump ahead).
     while engine.prefetch_pool.queued_count() > 0 {
         std::thread::yield_now();
     }
@@ -1288,8 +1231,6 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
     .unwrap();
     link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
-    // Step 6 (long-then-short staleness check): after Step 5 (2 slots: Q2_G64 + Q3_G32),
-    // post a 1-slot short Q2_G64 sync and verify entry [1..16] are all cleared to 0!
     link.post_with_sync_lens(
         9,
         step1.as_bytes(),
@@ -1301,12 +1242,10 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
     .unwrap();
     link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
-    // Step 7 (legacy wrapper `post()` zeroes all 16 sync_len_128 entries for fallback).
     link.post(9, step1.as_bytes(), &aux, &[plan5.miss_vas[0]], len_q2g64 + 128)
         .unwrap();
     link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
-    // Hard error on u16 overflow (> 65535 * 128 B) without modifying mailbox.
     let overflow_len = (u16::MAX as usize + 1) * 128;
     assert!(
         link.post_with_sync_lens(
@@ -1350,17 +1289,13 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
     assert_eq!(log[4].sync_len_128[..2], [u_q2g64, u_q3g32]);
     assert!(log[4].sync_len_128[2..].iter().all(|&v| v == 0));
     assert_eq!(&log[4].step, step5.as_bytes());
-    // Step 6: long-then-short staleness verified (slot 0 = Q2_G64, slot 1..16 = 0!)
     assert_eq!((log[5].method, log[5].n_sync, log[5].sync_bytes), (9, 1, (len_q2g64 + 128) as u32));
     assert_eq!(log[5].sync_len_128[0], u_q2g64);
     assert!(log[5].sync_len_128[1..].iter().all(|&v| v == 0));
-    // Step 7: legacy `post()` cleared all 16 sync_len_128 entries to 0
     assert_eq!((log[6].method, log[6].n_sync, log[6].sync_bytes), (9, 1, (len_q2g64 + 128) as u32));
     assert!(log[6].sync_len_128.iter().all(|&v| v == 0));
 
-    // Verify Method 16 grouped batch on mixed layer 0 packs per-group dtype bits and sync_lens!
     let mut routes = [Qwen4RouteOut::default(); 2];
-    // eid 0 (Q2G64, hit), eid 4 (Q3G32, hit), eid 6 (Q3G32, miss), eid 7 (Q3G32, miss)
     routes[0].top_idx[..2].copy_from_slice(&[0, 6]);
     routes[0].top_w[..2].copy_from_slice(&[0.6, 0.4]);
     routes[1].top_idx[..2].copy_from_slice(&[4, 6]);
@@ -1392,20 +1327,17 @@ fn mixed_layer_cache_reads_prefetch_and_step_link_sync_bytes() {
 fn hexagon_cache_engine_topk16_single_batch_and_mixed_q3_q4_stripe() {
     use aegon_core::quant::{q3_g32_total_bytes, q4_g32_total_bytes};
 
-    // MiniCPM5-15B-A2.5B shape: 28 layers, 160 experts, top_k = 16, hs = 2048, inter = 512.
-    // Use scaled-down valid striped dimensions (hs = 512, inter = 256) so test runs in < 50 ms
-    // while exercising exact Q3 & Q4 stripe rearrangement on prefetch completion + full 160/16 planning.
     let hs = 512usize;
     let inter = 256usize;
     let q4_g = q4_g32_total_bytes(inter, hs);
     let q4_d = q4_g32_total_bytes(hs, inter);
     let q4_tot = q4_g + q4_g + q4_d;
     let q3_g = q3_g32_total_bytes(inter, hs);
-    let q3_d = q4_g32_total_bytes(hs, inter); // inter=256 (not %512) -> Q4 down, Q3 gate/up!
+    let q3_d = q4_g32_total_bytes(hs, inter);
     let q3_tot = q3_g + q3_g + q3_d;
     let slot_stride = align_up((q4_tot.max(q3_tot) + 128) as u64, 4096) as usize;
 
-    let n_slots = 192usize; // > 160 unique experts so B=32 capped at 160 fits with headroom!
+    let n_slots = 192usize;
     let mut slab = vec![0u8; n_slots * slot_stride];
     let storage: Vec<ExpertSlotStorage> = (0..n_slots)
         .map(|i| ExpertSlotStorage {
@@ -1419,7 +1351,6 @@ fn hexagon_cache_engine_topk16_single_batch_and_mixed_q3_q4_stripe() {
 
     let mut engine = HexagonCacheEngine::new(28, 160, 16, n_slots, slot_stride, 2);
 
-    // 1. All-16 miss on layer 1 (Q4_G32), then verify all-16 coherent hit on repeat!
     let top16: [u32; 16] = [0, 3, 7, 12, 19, 25, 31, 44, 58, 63, 77, 89, 102, 118, 134, 159];
     let mut dec = [SlotDecision::Hit(0); 16];
     engine.plan_single_with_retry(&storage, 1, &top16, &mut dec).unwrap();
@@ -1440,7 +1371,6 @@ fn hexagon_cache_engine_topk16_single_batch_and_mixed_q3_q4_stripe() {
         }
     }
 
-    // 2. Prefetch mixed Q3/Q4 stripe layer (layer 2) and verify in-place striping on completion!
     let mut raw_q3_exp = vec![0u8; q3_tot];
     for (i, b) in raw_q3_exp.iter_mut().enumerate() {
         *b = ((i * 73 + 19) & 0xFF) as u8;
@@ -1473,13 +1403,10 @@ fn hexagon_cache_engine_topk16_single_batch_and_mixed_q3_q4_stripe() {
         },
     );
     assert_eq!(issued, 8);
-    // Allow background prefetch workers to start/complete before demand planning (LES Rule 1
-    // cancels still-queued prefetches so demand reads jump ahead).
     while engine.prefetch_pool.queued_count() > 0 {
         std::thread::yield_now();
     }
 
-    // Demand 16 experts on layer 2: 8 prefetched + 8 cold misses
     let l2_req: [u32; 16] = [5, 17, 29, 41, 53, 65, 77, 89, 1, 2, 3, 4, 6, 8, 9, 10];
     engine.plan_single_with_retry(&storage, 2, &l2_req, &mut dec).unwrap();
     for (i, &d) in dec.iter().enumerate() {
@@ -1502,7 +1429,6 @@ fn hexagon_cache_engine_topk16_single_batch_and_mixed_q3_q4_stripe() {
         }
     }
 
-    // 3. Grouped verify B=4 (4 x 16 = 64 distinct experts)
     engine.assignments_buf.clear();
     for t in 0..4u32 {
         for k in 0..16u32 {
@@ -1516,7 +1442,6 @@ fn hexagon_cache_engine_topk16_single_batch_and_mixed_q3_q4_stripe() {
     engine.plan_grouped_with_retry(&storage, 3).unwrap();
     assert_eq!(engine.grouped_plan.groups.len(), 64);
 
-    // 4. Grouped prefill B=32 (32 x 16 = 512 assignments, capped at all 160 unique experts!)
     engine.assignments_buf.clear();
     for t in 0..32u32 {
         for k in 0..16u32 {
@@ -1530,7 +1455,6 @@ fn hexagon_cache_engine_topk16_single_batch_and_mixed_q3_q4_stripe() {
     engine.plan_grouped_with_retry(&storage, 4).unwrap();
     assert!(engine.grouped_plan.groups.len() <= 160);
     assert!(engine.grouped_plan.groups.len() >= 120);
-    // FastRPC 16-buffer invariant: 2 fixed inputs + Q4_PREFILL_MISS_CHUNK + 3 outputs <= 16
     assert!(2 + Q4_PREFILL_MISS_CHUNK + 3 <= 16);
 
     engine.drain_prefetches();
@@ -1543,7 +1467,7 @@ fn hexagon_cache_engine_direct_io_and_bounce_fallback_byte_identical() {
     use std::io::Write;
 
     let payload_bytes = 6000usize;
-    let padded_len = 8192usize; // 2 * 4096
+    let padded_len = 8192usize;
     let slot_stride = HexagonExpertCache::slot_stride_for(padded_len);
     assert_eq!(slot_stride % 4096, 0);
     assert!(slot_stride >= padded_len);
@@ -1552,7 +1476,6 @@ fn hexagon_cache_engine_direct_io_and_bounce_fallback_byte_identical() {
     let n_slots = 4usize;
     let n_experts = 4usize;
 
-    // Place temp file under target/ (real fs, not tmpfs) so O_DIRECT works.
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/tmp_dio_tests");
     let _ = std::fs::create_dir_all(&dir);
@@ -1572,7 +1495,6 @@ fn hexagon_cache_engine_direct_io_and_bounce_fallback_byte_identical() {
         f.sync_all().unwrap();
     }
 
-    // Allocate 4096-aligned fake rpcmem slab
     let slab_layout = Layout::from_size_align(n_slots * slot_stride, 4096).unwrap();
     let slab_ptr = unsafe { alloc(slab_layout) };
     assert!(!slab_ptr.is_null());
@@ -1613,7 +1535,6 @@ fn hexagon_cache_engine_direct_io_and_bounce_fallback_byte_identical() {
         down_is_q4k: false,
     };
 
-    // (a) Direct-to-slot path
     let df_direct = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
     let mut eng_direct = HexagonCacheEngine::new_with_direct(
         2,
@@ -1627,7 +1548,6 @@ fn hexagon_cache_engine_direct_io_and_bounce_fallback_byte_identical() {
     assert!(eng_direct.direct_pool().unwrap().is_direct());
     assert_eq!(eng_direct.direct_pool().unwrap().num_workers(), 1);
 
-    // Prefetch expert 1 via DirectRead
     let issued = eng_direct.submit_prefetches(&storage, 0, &[1], payload_bytes, |eid| {
         Some(PrefetchSrc::DirectRead {
             file: df_direct.clone(),
@@ -1637,8 +1557,6 @@ fn hexagon_cache_engine_direct_io_and_bounce_fallback_byte_identical() {
         })
     });
     assert_eq!(issued, 1);
-    // Allow the background I/O thread to start/complete the prefetch (simulating overlap
-    // during layer L compute; LES Rule 1 cancels still-queued prefetches for demand reads).
     while eng_direct.prefetch_pool.queued_count() > 0 {
         std::thread::yield_now();
     }
@@ -1660,7 +1578,6 @@ fn hexagon_cache_engine_direct_io_and_bounce_fallback_byte_identical() {
         other => panic!("expected Miss for expert 2, got {other:?}"),
     };
 
-    // Execute demand miss for expert 2 via the single big-core direct I/O thread
     let miss_jobs = [MissJob {
         dst_addr: storage[slot2].ptr as usize,
         slot_stride,
@@ -1682,7 +1599,6 @@ fn hexagon_cache_engine_direct_io_and_bounce_fallback_byte_identical() {
     assert_eq!(df_direct.stats().direct_reads, 2);
     assert_eq!(df_direct.stats().bounce_reads, 0);
 
-    // (b) Forced bounce fallback (simulate EFAULT = 14 as if rpcmem refused get_user_pages)
     unsafe { std::ptr::write_bytes(slab_ptr, 0xBB, n_slots * slot_stride) };
     let df_bounce = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
     df_bounce.set_simulate_direct_errno(14);
@@ -1736,7 +1652,7 @@ fn hexagon_cache_engine_t2_demote_promote_and_trim_byte_identical() {
     let payload_bytes = 6000usize;
     let slot_stride = HexagonExpertCache::slot_stride_for(padded_len);
     let n_experts = 6usize;
-    let n_slots = 2usize; // tiny T1 so every miss forces an eviction into T2!
+    let n_slots = 2usize;
 
     let mut file_bytes = vec![0u8; n_experts * padded_len];
     for e in 0..n_experts {
@@ -1850,7 +1766,6 @@ fn hexagon_cache_engine_t2_demote_promote_and_trim_byte_identical() {
             assert_eq!(&got[..payload_bytes], &file_bytes[eid * padded_len..eid * padded_len + payload_bytes]);
             assert!(got[payload_bytes..payload_bytes + 128].iter().all(|&b| b == 0));
         }
-        // No duplicates between T1 and T2!
         for s in 0..n_slots {
             if let Some(k) = eng.cache.slot_key(s) {
                 assert!(!t2.contains(k), "duplicate key {k:?} in T1 and T2");
@@ -1858,18 +1773,15 @@ fn hexagon_cache_engine_t2_demote_promote_and_trim_byte_identical() {
         }
     };
 
-    // Step 1: cold load [0, 1] from flash (2 direct reads)
     load_pair(&mut eng, [0, 1]);
     assert_eq!(df.stats().direct_reads, 2);
     assert_eq!(t2.stats().demotions, 0);
 
-    // Step 2: load [2, 3] -> evicts [0, 1] into T2, reads [2, 3] from flash (total 4 direct reads)
     load_pair(&mut eng, [2, 3]);
     assert_eq!(df.stats().direct_reads, 4);
     assert!(t2.contains(ExpertKey::new(0, 0)));
     assert!(t2.contains(ExpertKey::new(0, 1)));
 
-    // Step 3: reload [0, 1] -> MUST hit T2 (0 additional direct reads!) and demote [2, 3] to T2!
     load_pair(&mut eng, [0, 1]);
     assert_eq!(df.stats().direct_reads, 4, "T2 hit must skip flash completely");
     assert_eq!(t2.stats().hits, 2);
@@ -1878,7 +1790,6 @@ fn hexagon_cache_engine_t2_demote_promote_and_trim_byte_identical() {
     assert!(!t2.contains(ExpertKey::new(0, 0)));
     assert!(!t2.contains(ExpertKey::new(0, 1)));
 
-    // Trim frees all T2 chunks
     assert!(t2.trim_all() > 0);
     assert_eq!(t2.chunks_resident(), 0);
 
@@ -1967,7 +1878,6 @@ fn hexagon_cache_engine_les_hygiene_protect_gate_and_warmup() {
     });
     eng.gate.record_window_us(5000.0);
 
-    // Seed expert (1, 5) into T2 (not T1) so we verify T2 hits are protected with 0 flash I/O.
     let base_1_5 = (n_experts + 5) * padded_len;
     assert!(t2.demote(
         ExpertKey::new(1, 5),
@@ -1975,12 +1885,6 @@ fn hexagon_cache_engine_les_hygiene_protect_gate_and_warmup() {
         4,
     ));
 
-    // Submit gated prefetches for layer 1:
-    // - eid 5 (p=0.35): in T2 -> protected in T2, 0 flash reads!
-    // - eid 1 (p=0.30): flash submitted (#1)
-    // - eid 2 (p=0.20): flash submitted (#2, hits max_per_layer=2)
-    // - eid 3 (p=0.15): gated out by max_per_layer=2
-    // - eid 4 (p=0.02): gated out by min_expected_prob=0.10
     let issued = eng.submit_prefetches_gated(
         &storage,
         1,
@@ -2004,8 +1908,6 @@ fn hexagon_cache_engine_les_hygiene_protect_gate_and_warmup() {
     assert!(t2.is_pred_protected(ExpertKey::new(1, 5)));
     assert_eq!(eng.les_stats.gated_out, 2);
 
-    // Wait for the 2 flash prefetches to finish (not drain_all, which cancels queued jobs),
-    // then reap them into Ready and verify both are resident and protected.
     let pf_slots: Vec<usize> = eng.inflight_slots.iter().map(|&(s, _, _, _, _)| s).collect();
     for s in pf_slots {
         assert_eq!(eng.prefetch_pool.wait_slot(s), PrefetchOutcome::Ready);
@@ -2014,7 +1916,6 @@ fn hexagon_cache_engine_les_hygiene_protect_gate_and_warmup() {
     assert!(eng.cache.peek(1, 1).is_some());
     assert!(eng.cache.peek(1, 2).is_some());
 
-    // Plan layer 1 picking [1, 7] -> consumes (1, 1) and retires layer 1's remaining protections!
     let mut decs = [SlotDecision::Hit(0); 2];
     eng.plan_single_with_retry(&storage, 1, &[1, 7], &mut decs)
         .unwrap();
@@ -2022,11 +1923,10 @@ fn hexagon_cache_engine_les_hygiene_protect_gate_and_warmup() {
     assert!(!t2.is_pred_protected(ExpertKey::new(1, 5)));
     assert_eq!(eng.cache.pred_protected_count(), 0);
 
-    // Run post-prefill warm-up across layers 0..3.
     let warmup_preds = vec![
-        vec![(0, 0.40), (1, 0.25), (2, 0.01)], // layer 0: 0 & 1 pass (2)
-        vec![(1, 0.50), (3, 0.30), (4, 0.20)], // layer 1: 1 already in T1 (protected), 3 & 4 pass (2 -> total 4)
-        vec![(9, 0.45)],                        // layer 2: capped by warmup_max_total=4
+        vec![(0, 0.40), (1, 0.25), (2, 0.01)],
+        vec![(1, 0.50), (3, 0.30), (4, 0.20)],
+        vec![(9, 0.45)],
     ];
     let warm_sub = eng.submit_warmup_prefetches(&storage, &warmup_preds, |l, eid| {
         Some((
@@ -2052,11 +1952,8 @@ fn hexagon_cache_engine_les_hygiene_protect_gate_and_warmup() {
 
 #[test]
 fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonspec_loss() {
-    /// Contiguous-free-list simulator of Qualcomm's 32-bit CDSP SMMU VA window.
-    /// Mirrors real `remote_mem_map` / `remote_mem_unmap`: allocations require a single
-    /// contiguous free VA range; unmapping coalesces adjacent free spans.
     struct FakeDspVaWindow {
-        free: Vec<(u64, u64)>, // sorted, non-overlapping [start, end)
+        free: Vec<(u64, u64)>,
         live_regions: usize,
     }
 
@@ -2137,9 +2034,9 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
     let cfg = sample_qwen4_35b_cfg();
     let slot_stride = align_up((ExpertDType::Q3G32.record_bytes(cfg.hidden_size, cfg.moe_intermediate_size) + 128) as u64, 4096) as usize;
     assert_eq!(slot_stride, 1_380_352);
-    let slots_per_slab = EXPERT_CACHE_SLAB_BYTES / slot_stride; // 194 slots (~255.3 MiB)
+    let slots_per_slab = EXPERT_CACHE_SLAB_BYTES / slot_stride;
     let slab_bytes = (slots_per_slab * slot_stride) as u64;
-    let target_slots = 11 * slots_per_slab; // pinned RAM budget allows ~2.8 GiB (> VA window)
+    let target_slots = 11 * slots_per_slab;
     let fallback_slots = 32usize;
 
     let spec_reserve = compute_dsp_dynamic_va_reserve_with(&cfg, true, None);
@@ -2152,22 +2049,16 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
         96 * MIB as usize
     );
 
-    // Method 10 dynamic buffers: verify_logits_batch (4 * 248320 * 4 = 3.79 MiB) + verify_mixed_b (32 KiB)
     let method10_logits_bytes = (MAX_VERIFY_BATCH * cfg.vocab_size * 4) as u64;
     let method10_mixed_bytes = (MAX_VERIFY_BATCH * cfg.hidden_size * 4) as u64;
     let step_link_bytes = align_up(size_of::<StepLinkMem>() as u64, 4096);
     let state_bytes = 100 * MIB;
     let snap_bytes = 180 * MIB;
 
-    // Realistic S24 Ultra 32-bit CDSP SMMU VA window tuned to the exact failure edge:
-    // - Baseline trunk (1286 MiB) + state + snap + step_link leaves ~2150 MiB -> fits 8 slabs (~2042 MiB), >100 MiB left.
-    // - Stage 1/3 smaller trunk (1136 MiB, 150 MiB smaller) + state + snap + step_link leaves 9*slab + 2 MiB
-    //   -> greedy (0 reserve) fits a 9th 255.3 MiB slab, leaving ONLY 2 MiB (< 3.79 MiB Method 10 logits)!
     let smaller_trunk_bytes = 1136 * MIB;
     let baseline_trunk_bytes = 1286 * MIB;
     let va_window = smaller_trunk_bytes + state_bytes + snap_bytes + step_link_bytes + 9 * slab_bytes + 2 * MIB;
 
-    // 1. Reproduce the S24 Ultra bug when va_reserve == 0 on the smaller Stage 1/3 trunk:
     {
         let mut va = FakeDspVaWindow::new(va_window);
         let _trunk = va.alloc_contiguous(smaller_trunk_bytes).unwrap();
@@ -2196,8 +2087,6 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
         );
     }
 
-    // 2. With our fix (spec_reserve = 64 MiB), the smaller Stage 1/3 trunk leaves >= 64 MiB
-    //    contiguous VA free AND reclaims partial slab VA via step-down!
     let spec_slots_smaller_trunk = {
         let mut va = FakeDspVaWindow::new(va_window);
         let _trunk = va.alloc_contiguous(smaller_trunk_bytes).unwrap();
@@ -2220,13 +2109,11 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
             spec_reserve,
             va.max_contiguous_free()
         );
-        // Step-down should reclaim most of the 9th slab (> 8.5 slabs instead of dropping to 8.0)!
         assert!(
             slots > 8 * slots_per_slab + slots_per_slab / 2,
             "step-down should reclaim > half a slab above reserve; got {slots} vs 8 slabs = {}",
             8 * slots_per_slab
         );
-        // Simulated Method 10 dynamic mapping (verify_logits_batch + verify_mixed_b) succeeds!
         let m10_logits = va.alloc_contiguous(method10_logits_bytes).unwrap();
         let m10_mixed = va.alloc_contiguous(method10_mixed_bytes).unwrap();
         va.free_region(m10_mixed);
@@ -2234,7 +2121,6 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
         slots
     };
 
-    // 3. Baseline larger trunk ALSO leaves >= 64 MiB free cleanly!
     {
         let mut va = FakeDspVaWindow::new(va_window);
         let _trunk = va.alloc_contiguous(baseline_trunk_bytes).unwrap();
@@ -2254,12 +2140,7 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
         assert!(va.max_contiguous_free() >= spec_reserve as u64);
     }
 
-    // 4. Decode WITHOUT speculation (AEGON_SPECULATIVE=0, no snap_ptr): uses only 16 MiB
-    //    non-spec reserve, losing at most ~12 slots (vs 64 MiB spec reserve) while keeping
-    //    >= 16 MiB contiguous VA free for Method 3 single-token logits + Method 16 prefill!
     {
-        // Compare with the EXACT same pre-cache remaining VA to verify non-spec loses less cache
-        // purely from the smaller reserve (16 MiB vs 64 MiB), AND also without snap_ptr.
         let mut va_same = FakeDspVaWindow::new(va_window);
         let _trunk = va_same.alloc_contiguous(smaller_trunk_bytes).unwrap();
         let _state = va_same.alloc_contiguous(state_bytes).unwrap();
@@ -2284,7 +2165,6 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
             "non-spec must still keep >= 16 MiB free, got {}",
             va_same.max_contiguous_free()
         );
-        // Total cache loss vs greedy 9-slab upper bound is bounded by reserve + MIN_STEP_SLOTS.
         let max_allowed_loss_slots = (nonspec_reserve / slot_stride) + 16;
         assert!(
             9 * slots_per_slab - nonspec_slots <= max_allowed_loss_slots,
@@ -2293,7 +2173,6 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
         );
     }
 
-    // 5. Tight VA fallback still preserves the full reserve!
     {
         let tight_window = (fallback_slots * slot_stride) as u64 + spec_reserve as u64 + 4 * MIB;
         let mut va = FakeDspVaWindow::new(tight_window);
@@ -2312,9 +2191,6 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
         assert!(va.max_contiguous_free() >= spec_reserve as u64);
     }
 
-    // 6. Two-pool VA reserve (Q2_G64 + Q3_G32): preserves >= 64 MiB spec / >= 16 MiB non-spec
-    //    contiguous VA, steps down cleanly, delivers significantly more total slots than the
-    //    single 1.32 MiB pool in the exact same VA window, and keeps both pools >= floor!
     let s_q2 = HexagonExpertCache::slot_stride_for(
         ExpertDType::Q2G64.record_bytes(cfg.hidden_size, cfg.moe_intermediate_size),
     );
@@ -2360,14 +2236,12 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
             "two-pool must leave >= 64 MiB contiguous VA free, got {}",
             va.max_contiguous_free()
         );
-        // Method 10 dynamic buffers map cleanly above two-pool slabs!
         let m10_logits = va.alloc_contiguous(method10_logits_bytes).unwrap();
         let m10_mixed = va.alloc_contiguous(method10_mixed_bytes).unwrap();
         va.free_region(m10_mixed);
         va.free_region(m10_logits);
         n0 + n1
     };
-    // Non-speculative 16 MiB reserve keeps more two-pool slots than 64 MiB spec reserve.
     {
         let mut va = FakeDspVaWindow::new(va_window);
         let _trunk = va.alloc_contiguous(smaller_trunk_bytes).unwrap();
@@ -2386,7 +2260,6 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
         assert!(tot > tp_spec_total_slots);
         assert!(va.max_contiguous_free() >= nonspec_reserve as u64);
     }
-    // Tight VA fallback keeps BOTH pools >= hard floor while preserving >= 64 MiB reserve!
     {
         let tight_tp_window =
             (tp_plan.floor_slots[0] * s_q2 + tp_plan.floor_slots[1] * s_q3) as u64
@@ -2410,46 +2283,37 @@ fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonsp
 
 #[test]
 fn qwen4_moe_config_and_layer_desc_validate_trunk_l2_scratch() {
-    // Real Qwen4-35B-A3B config must pass.
     let base = sample_qwen4_35b_cfg();
     validate_qwen4_moe_hexagon_config(&base).unwrap();
 
-    // Oversized q_dim (> 4096 overflows attn_out / conv_out).
     let mut bad_q = base.clone();
-    bad_q.num_attention_heads = 32; // 32 * 256 = 8192 > 4096
+    bad_q.num_attention_heads = 32;
     assert!(validate_qwen4_moe_hexagon_config(&bad_q).is_err());
 
-    // Oversized kv_dim (> 2048 overflows k_buf / v_buf).
     let mut bad_kv = base.clone();
-    bad_kv.num_key_value_heads = 16; // 16 * 256 = 4096 > 2048
+    bad_kv.num_key_value_heads = 16;
     assert!(validate_qwen4_moe_hexagon_config(&bad_kv).is_err());
 
-    // Oversized shared_expert_intermediate_size (> 2048 overflows shexp_gate / shexp_up).
     let mut bad_sh = base.clone();
     bad_sh.shared_expert_intermediate_size = 4096;
     assert!(validate_qwen4_moe_hexagon_config(&bad_sh).is_err());
 
-    // Oversized router num_experts (> 1024 overflows router_logits).
     let mut bad_exp = base.clone();
     bad_exp.num_experts = 2048;
     assert!(validate_qwen4_moe_hexagon_config(&bad_exp).is_err());
 
-    // Oversized DeltaNet beta_alpha (> 32 v-heads overflows beta_alpha[64]).
     let mut bad_vh = base.clone();
     bad_vh.ssm_num_v_heads = 64;
     assert!(validate_qwen4_moe_hexagon_config(&bad_vh).is_err());
 
-    // Oversized DeltaNet qkv_dim + inner (> 12288 overflows qkv_gate_buf).
     let mut bad_qkv = base.clone();
-    bad_qkv.ssm_num_k_heads = 32; // qk_dim=4096, qkv_dim=12288, +inner=16384
+    bad_qkv.ssm_num_k_heads = 32;
     assert!(validate_qwen4_moe_hexagon_config(&bad_qkv).is_err());
 
-    // C3-02: hidden_size / q_dim with % 512 == 256 must be rejected.
     let mut bad_hs_256 = base.clone();
     bad_hs_256.hidden_size = 768;
     assert!(validate_qwen4_moe_hexagon_config(&bad_hs_256).is_err());
 
-    // DSP-side qwen4_layer_desc_ok mirror matches real Qwen4-35B DeltaNet & FullAttn layers.
     let dn_desc = Qwen4LayerDesc {
         is_full_attn: 0,
         hidden_size: 2048,
@@ -2487,11 +2351,11 @@ fn qwen4_moe_config_and_layer_desc_validate_trunk_l2_scratch() {
     assert!(dsp_layer_desc_ok(&fa_desc));
 
     let mut fa_bad_q = fa_desc;
-    fa_bad_q.num_heads = 32; // q_dim = 8192 > 4096
+    fa_bad_q.num_heads = 32;
     assert!(!dsp_layer_desc_ok(&fa_bad_q));
 
     let mut fa_bad_kv = fa_desc;
-    fa_bad_kv.num_kv_heads = 16; // kv_dim = 4096 > 2048
+    fa_bad_kv.num_kv_heads = 16;
     assert!(!dsp_layer_desc_ok(&fa_bad_kv));
 }
 
@@ -2509,9 +2373,7 @@ fn dsp_step_desc_ok_enforces_exact_per_mode_limits_and_accepts_shipped_packs() {
         ..Qwen4MoeStepDesc::default()
     };
 
-    // Real shipped Qwen4-35B mixed Q2_G64/Q3_G32 (mode 5, hs=2048, inter=512).
     let mut q4_mixed = base_step(5, 2048, 512, 0);
-    // Pack alternating Q2_G64 (0) and Q3_G32 (2) across 8 items.
     let mut packed = 0u32;
     for k in 0..8u32 {
         let dt = if k % 2 == 0 { 0u32 } else { 2u32 };
@@ -2519,40 +2381,32 @@ fn dsp_step_desc_ok_enforces_exact_per_mode_limits_and_accepts_shipped_packs() {
     }
     q4_mixed.up_is_q4k = packed;
     assert!(dsp_step_desc_ok(&q4_mixed));
-    // Real homogeneous Qwen4-35B modes 0, 1, 2, 3, 4 (hs=2048, inter=512).
     for mode in 0..=4u32 {
         assert!(dsp_step_desc_ok(&base_step(mode, 2048, 512, 0)), "mode {mode} failed");
     }
-    // MiniCPM5-15B striped Q4/Q3 (hs=2048, inter=512, hc=1).
     assert!(dsp_step_desc_ok(&base_step(6, 2048, 512, 6)));
     assert!(dsp_step_desc_ok(&base_step(7, 2048, 512, 7)));
-    // LFM2.5-8B striped Q4 (inter=1792) and mixed Q3-in / Q4-down (inter=1792).
     assert!(dsp_step_desc_ok(&base_step(6, 2048, 1792, 6)));
     assert!(dsp_step_desc_ok(&base_step(7, 2048, 1792, 6)));
 
-    // Reject unknown gate_is_q4k > 7.
     assert!(!dsp_step_desc_ok(&base_step(8, 2048, 512, 0)));
     assert!(!dsp_step_desc_ok(&base_step(99, 2048, 512, 0)));
 
-    // Modes 0/1: inter_buf[512] -> reject inter > 512 or non-256 aligned.
     assert!(!dsp_step_desc_ok(&base_step(0, 2048, 768, 0)));
     assert!(!dsp_step_desc_ok(&base_step(1, 2048, 1024, 0)));
     assert!(!dsp_step_desc_ok(&base_step(0, 128, 256, 0)));
     assert!(!dsp_step_desc_ok(&base_step(1, 2048, 128, 0)));
 
-    // Modes 2/3/4/5: in_q0..3[256] holds 1024 elems, requires 512 alignment.
     for mode in 2..=5u32 {
         assert!(dsp_step_desc_ok(&base_step(mode, 2048, 1024, 0)));
         assert!(!dsp_step_desc_ok(&base_step(mode, 2048, 1536, 0)));
         assert!(!dsp_step_desc_ok(&base_step(mode, 2048, 768, 0)));
         assert!(!dsp_step_desc_ok(&base_step(mode, 768, 512, 0)));
     }
-    // Mode 5: reject packed dtype 3 (Q4_G32).
     let mut bad_mix = q4_mixed;
     bad_mix.up_is_q4k |= 3u32 << (3 * 2);
     assert!(!dsp_step_desc_ok(&bad_mix));
 
-    // Mode 6/7 striped: reject bad alignments / invalid down_is_q4k / Q3-down with inter=1792.
     assert!(!dsp_step_desc_ok(&base_step(6, 128, 512, 6)));
     assert!(!dsp_step_desc_ok(&base_step(6, 2048, 128, 6)));
     assert!(!dsp_step_desc_ok(&base_step(6, 2048, 2304, 6)));
@@ -2561,10 +2415,9 @@ fn dsp_step_desc_ok_enforces_exact_per_mode_limits_and_accepts_shipped_packs() {
     assert!(!dsp_step_desc_ok(&base_step(7, 2048, 1792, 7)));
     assert!(!dsp_step_desc_ok(&base_step(7, 2048, 1792, 0)));
 
-    // has_next_layer must validate next_layer descriptor too.
     let mut with_bad_next = q4_mixed;
     with_bad_next.has_next_layer = 1;
-    with_bad_next.next_layer = Qwen4LayerDesc::default(); // hs=0 -> invalid
+    with_bad_next.next_layer = Qwen4LayerDesc::default();
     assert!(!dsp_step_desc_ok(&with_bad_next));
 }
 
@@ -2580,7 +2433,6 @@ fn mixed_aegon_direct_and_aegon_miss_jobs_load_and_stripe_all_slots_and_warmup_s
     let _ = std::fs::create_dir_all(&dir);
     let tmp_path = dir.join(format!("hvx_mixed_dio_stripe_{}.bin", std::process::id()));
 
-    // Striped Q3-in / Q4-down expert (hs=512, inter=512) so striping visibly rearranges bytes.
     let hs = 512usize;
     let inter = 512usize;
     let gate_bytes = q3_g32_total_bytes(inter, hs);
@@ -2638,7 +2490,6 @@ fn mixed_aegon_direct_and_aegon_miss_jobs_load_and_stripe_all_slots_and_warmup_s
     let exp0 = expected_slot(0);
     let exp1 = expected_slot(1);
     let exp2 = expected_slot(2);
-    // Sanity check that striping actually transforms the payload.
     assert_ne!(&exp0[..], &file_bytes[..payload_bytes]);
 
     let slab_layout = Layout::from_size_align(n_experts * slot_stride, 4096).unwrap();
@@ -2711,13 +2562,11 @@ fn mixed_aegon_direct_and_aegon_miss_jobs_load_and_stripe_all_slots_and_warmup_s
         }
     };
 
-    // 1. run_miss_jobs_dio with mixed AegonDirect + Aegon
     unsafe { std::ptr::write_bytes(slab_ptr, 0xEE, n_experts * slot_stride) };
     let jobs = make_mixed();
     run_miss_jobs_dio(&jobs, &en, slot_stride, eng.direct_pool()).unwrap();
     verify_slots("run_miss_jobs_dio");
 
-    // 2. run_miss_jobs_in_scope_dio with mixed AegonDirect + Aegon
     unsafe { std::ptr::write_bytes(slab_ptr, 0xDD, n_experts * slot_stride) };
     let jobs = make_mixed();
     std::thread::scope(|s| {
@@ -2725,14 +2574,12 @@ fn mixed_aegon_direct_and_aegon_miss_jobs_load_and_stripe_all_slots_and_warmup_s
     });
     verify_slots("run_miss_jobs_in_scope_dio");
 
-    // 3. run_miss_jobs_opt_dio with mixed AegonDirect + Aegon + None
     unsafe { std::ptr::write_bytes(slab_ptr, 0xCC, n_experts * slot_stride) };
     let mut jobs = make_mixed();
     let opt_jobs = vec![Some(jobs.remove(0)), None, Some(jobs.remove(0)), Some(jobs.remove(0))];
     run_miss_jobs_opt_dio(&opt_jobs, &en, slot_stride, eng.direct_pool()).unwrap();
     verify_slots("run_miss_jobs_opt_dio");
 
-    // 4. run_miss_jobs_opt_in_scope_dio with mixed AegonDirect + Aegon + None
     unsafe { std::ptr::write_bytes(slab_ptr, 0xBB, n_experts * slot_stride) };
     let mut jobs = make_mixed();
     let opt_jobs = vec![Some(jobs.remove(0)), None, Some(jobs.remove(0)), Some(jobs.remove(0))];
@@ -2742,11 +2589,9 @@ fn mixed_aegon_direct_and_aegon_miss_jobs_load_and_stripe_all_slots_and_warmup_s
     });
     verify_slots("run_miss_jobs_opt_in_scope_dio");
 
-    // 5. Missing DirectIO pool with AegonDirect must error rather than silently skip.
     let jobs = make_mixed();
     assert!(run_miss_jobs_dio(&jobs, &en, slot_stride, None).is_err());
 
-    // 6. submit_warmup_prefetches must apply the per-layer ExpertStripeSpec.
     unsafe { std::ptr::write_bytes(slab_ptr, 0xAA, n_experts * slot_stride) };
     let warmup_preds = vec![vec![(0u32, 0.90f32)]];
     let warm_sub = eng.submit_warmup_prefetches(&storage, &warmup_preds, |_l, eid| {
@@ -2874,7 +2719,7 @@ fn make_tracking_step_link_session(
         lm_head_name: "output.weight".to_string(),
         lm_head_ptr: std::ptr::null_mut(),
         lm_head_size: 0,
-        lm_head_dsp_va: 0x2000_0000, // non-zero so compute_final_logits hits Method 3 path
+        lm_head_dsp_va: 0x2000_0000,
         lm_head_sc_off: 0,
         kv_format: KvFormat::F16,
         state_layout,
@@ -3041,12 +2886,10 @@ fn step_link_paused_before_method6_on_reset_export_and_import() {
     use std::sync::atomic::Ordering;
 
     let (_va, mut sess, ctr, tmp_path) = make_tracking_step_link_session("m6");
-    // Init did 1 self-check serve call and 1 pause STOP.
     assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 1);
     assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 1);
     assert!(!ctr.in_flight.load(Ordering::SeqCst));
 
-    // 1. reset() unconditionally pauses active StepLink before Method 6 and zeros state.
     arm_session_step_link(&mut sess);
     assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 2);
     assert!(ctr.in_flight.load(Ordering::SeqCst));
@@ -3059,7 +2902,6 @@ fn step_link_paused_before_method6_on_reset_export_and_import() {
     assert_eq!(sess.pos, 0);
     assert_eq!(unsafe { *sess.state_ptr }, 0);
 
-    // Populate patterned state + PLE + logits so export -> import roundtrip verifies exact preservation.
     sess.pos = 6;
     let state_slice = unsafe { std::slice::from_raw_parts_mut(sess.state_ptr, sess.state_size) };
     for (i, chunk) in state_slice.chunks_exact_mut(4).enumerate() {
@@ -3078,7 +2920,6 @@ fn step_link_paused_before_method6_on_reset_export_and_import() {
     }
     sess.logits_valid = true;
 
-    // 2. export_state() unconditionally pauses active StepLink before Method 6 (0, 1).
     arm_session_step_link(&mut sess);
     assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 3);
     assert!(ctr.in_flight.load(Ordering::SeqCst));
@@ -3088,14 +2929,12 @@ fn step_link_paused_before_method6_on_reset_export_and_import() {
     assert!(!sess.step_link.as_ref().unwrap().is_serving());
     assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 3);
 
-    // Calling export_state() again while already paused must be a no-op on StepLink (no extra STOP).
     let mut exported_again = HandoffState::default();
     sess.export_state(&mut exported_again).unwrap();
     assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 3);
     assert_eq!(exported.pos, exported_again.pos);
 
-    // 3. import_state() with pos == 0 unconditionally pauses active StepLink before Method 6 (1, 0).
-    sess.reset(); // resets state & pos to 0 (already paused -> no extra STOP)
+    sess.reset();
     assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 3);
     arm_session_step_link(&mut sess);
     assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 4);
@@ -3106,7 +2945,6 @@ fn step_link_paused_before_method6_on_reset_export_and_import() {
     assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 4);
     assert_eq!(sess.pos, exported.pos);
 
-    // 4. import_state() with pos > 0 (hits drain_dsp_state + Method 6) also pauses active StepLink once.
     arm_session_step_link(&mut sess);
     assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 5);
     assert!(ctr.in_flight.load(Ordering::SeqCst));
@@ -3115,7 +2953,6 @@ fn step_link_paused_before_method6_on_reset_export_and_import() {
     assert!(!sess.step_link.as_ref().unwrap().is_serving());
     assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 5);
 
-    // Re-exporting after import must yield bit-identical state and logits.
     let mut reexported = HandoffState::default();
     sess.export_state(&mut reexported).unwrap();
     assert_eq!(reexported.pos, exported.pos);
@@ -3147,7 +2984,6 @@ fn step_link_paused_before_method6_on_reset_export_and_import() {
         }
     }
 
-    // Verify lazy resume still works after import_state pause.
     arm_session_step_link(&mut sess);
     assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 6);
     assert!(ctr.in_flight.load(Ordering::SeqCst));
@@ -3160,15 +2996,12 @@ fn step_link_paused_before_method6_on_reset_export_and_import() {
 fn step_link_paused_before_method3_and_method8() {
     use std::sync::atomic::Ordering;
 
-    // Method 8 & Method 3 pause StepLink and
-    // subsequent post() lazily re-arms it; pausing an already-paused link is a no-op.
     {
         let (_va, mut sess, ctr, tmp_path) =
             make_tracking_step_link_session("pause");
         let model = Arc::clone(&sess.model);
         let mut route = Qwen4RouteOut::default();
 
-        // Arm StepLink (Layer 0 MoE), then Layer 1 PLE Method 8 must pause it.
         arm_session_step_link(&mut sess);
         let calls_after_l0 = ctr.serve_calls.load(Ordering::SeqCst);
         let stops_before = ctr.stop_count.load(Ordering::SeqCst);
@@ -3180,29 +3013,24 @@ fn step_link_paused_before_method3_and_method8() {
         assert!(!sess.step_link.as_ref().unwrap().is_serving());
         assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 1);
 
-        // Second Method 8 while already paused is a no-op (no extra STOP).
         sess.invoke_layer_start(&model, 0, 1, false, &mut route)
             .unwrap();
         assert!(!ctr.in_flight.load(Ordering::SeqCst));
         assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 1);
 
-        // Lazy re-arm on next MoE step starts a fresh Method 27 call.
         arm_session_step_link(&mut sess);
         assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), calls_after_l0 + 1);
         assert!(ctr.in_flight.load(Ordering::SeqCst));
 
-        // Method 3 (compute_final_logits) must pause StepLink.
         sess.compute_final_logits(&model).unwrap();
         assert!(!ctr.in_flight.load(Ordering::SeqCst));
         assert!(!sess.step_link.as_ref().unwrap().is_serving());
         assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 2);
 
-        // Next token's Layer 0 Method 8 is a no-op (already paused by Method 3).
         sess.invoke_layer_start(&model, 0, 2, false, &mut route)
             .unwrap();
         assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 2);
 
-        // Re-arming for the next token's MoE layer succeeds cleanly.
         arm_session_step_link(&mut sess);
         assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), calls_after_l0 + 2);
         assert!(ctr.in_flight.load(Ordering::SeqCst));
@@ -3231,7 +3059,6 @@ fn twopool_hexagon_expert_cache_end_to_end_shrink_regrow_and_uniform_unchanged()
     let s_q3 = HexagonExpertCache::slot_stride_for(len_q3);
     assert!(s_q2 < s_q3);
 
-    // 1. Mixed file (12 Q2_G64 + 4 Q3_G32 per layer across 4 layers => 48 Q2, 16 Q3).
     let mixed_layer: Vec<ExpertDType> = (0..16)
         .map(|e| if e < 12 { ExpertDType::Q2G64 } else { ExpertDType::Q3G32 })
         .collect();
@@ -3249,7 +3076,6 @@ fn twopool_hexagon_expert_cache_end_to_end_shrink_regrow_and_uniform_unchanged()
         .map(|l| inspect_layer_experts(&ws, &cfg, l).unwrap())
         .collect();
 
-    // Budget = 24 Q2 slots + 12 Q3 slots (~9.6 MiB total) so both pools have surplus above floor.
     let budget_bytes = 24 * s_q2 + 12 * s_q3;
     let pplan = plan_pinned_budget_with(PinnedBudgetInput {
         slot_bytes: s_q3,
@@ -3286,7 +3112,6 @@ fn twopool_hexagon_expert_cache_end_to_end_shrink_regrow_and_uniform_unchanged()
     assert_eq!(cache.total_bytes(), pbytes[0] + pbytes[1]);
     assert!(cache.total_bytes() <= pplan.slab_plan.total_planned_bytes());
 
-    // Warm experts in BOTH pools and verify class-isolated strides + byte-exact loads.
     let plan_warm = cache
         .plan_decode_layer(&ws, 0, &ens[0], &[0, 1, 12, 13], &[0.25; 4])
         .unwrap();
@@ -3303,7 +3128,6 @@ fn twopool_hexagon_expert_cache_end_to_end_shrink_regrow_and_uniform_unchanged()
         assert!(got[expected.len()..expected.len() + 128].iter().all(|&b| b == 0));
     }
 
-    // Verify hits in both pools & per-class stats.
     let plan_hit = cache
         .plan_decode_layer(&ws, 0, &ens[0], &[0, 1, 12, 13], &[0.25; 4])
         .unwrap();
@@ -3312,7 +3136,6 @@ fn twopool_hexagon_expert_cache_end_to_end_shrink_regrow_and_uniform_unchanged()
     assert_eq!((cs[0].hits, cs[0].misses), (2, 2));
     assert_eq!((cs[1].hits, cs[1].misses), (2, 2));
 
-    // Shrink VA cleanly while keeping both pools usable above floors!
     let before_bytes = cache.total_bytes();
     let release_req = 2 * s_q2 + 2 * s_q3;
     if before_bytes > 8 * s_q2 + 8 * s_q3 + release_req {
@@ -3322,27 +3145,23 @@ fn twopool_hexagon_expert_cache_end_to_end_shrink_regrow_and_uniform_unchanged()
         assert!(caps_shrunk[0] >= 4 && caps_shrunk[1] >= 4);
         assert!(cache.total_bytes() < before_bytes);
 
-        // Both pools still serve decode cleanly after shrink!
         let plan_after = cache
             .plan_decode_layer(&ws, 0, &ens[0], &[0, 2, 12, 14], &[0.25; 4])
             .unwrap();
         run_miss_jobs_dio(&plan_after.miss_jobs, &ens[0], s_q3, cache.direct_pool()).unwrap();
 
-        // Regrow VA back to full budget!
         let added = cache.restore_va(1, before_bytes, 64);
         assert!(added > 0);
         let (_, caps_regrown, _, _) = cache.two_pool_info().unwrap();
         assert!(caps_regrown[0] >= caps_shrunk[0] && caps_regrown[1] >= caps_shrunk[1]);
     }
 
-    // Refusing to breach per-class floors leaves cache untouched!
     let snap_total = cache.total_bytes();
     assert!(cache.release_va(1, snap_total, 8, 64).is_err());
     assert_eq!(cache.total_bytes(), snap_total);
     drop(cache);
     let _ = std::fs::remove_file(&mixed_path);
 
-    // 2. Uniform Q2_G64 file MUST stay on single-pool (`two_pool_info().is_none()`).
     let unif_path = std::env::temp_dir().join(format!(
         "aegon_hex_unif_e2e_{}.aegon",
         std::process::id()
@@ -3393,7 +3212,6 @@ fn twopool_hexagon_expert_cache_end_to_end_shrink_regrow_and_uniform_unchanged()
 fn twopool_oversized_load_into_small_slot_is_rejected_without_overrun() {
     let small_stride = 8192usize;
     let big_payload = vec![0x5Au8; 12288];
-    // Allocate small slot + 64-byte canary immediately after to prove zero memory corruption!
     let mut backing = vec![0xA5u8; small_stride + 64];
     let dst_addr = backing.as_mut_ptr() as usize;
     let en = ExpertNames {
@@ -3422,8 +3240,6 @@ fn twopool_oversized_load_into_small_slot_is_rejected_without_overrun() {
         slot_stride: small_stride,
         src: MissSrc::Aegon(&big_payload),
     }];
-    // In debug builds `debug_assert!` fires; in release builds the hard `Err(...)` fires.
-    // Either way, it MUST reject the write and leave the canary untouched!
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_miss_jobs_dio(&jobs, &en, small_stride, None)
     }));
@@ -3431,7 +3247,6 @@ fn twopool_oversized_load_into_small_slot_is_rejected_without_overrun() {
         Ok(Ok(())) => panic!("oversized payload into small slot must fail"),
         Ok(Err(msg)) => assert!(msg.contains("exceeds destination slot stride"), "unexpected: {msg}"),
         Err(_) => {
-            // Expected in debug builds where debug_assert! trips before returning Err.
             assert!(cfg!(debug_assertions), "release builds must return Err, not panic");
         }
     }
@@ -3445,10 +3260,6 @@ fn twopool_oversized_load_into_small_slot_is_rejected_without_overrun() {
 fn twopool_mixed_host_simulation_eviction_parity() {
     use aegon_core::moe_ram_tier::RamTierConfig;
 
-    // Mixed Q2_G64 + Q3_G32 archive: 4 layers x 16 experts (10 Q2_G64 + 6 Q3_G32 per layer).
-    // Compare a tight two-pool cache (cap0 = 8, cap1 = 6 -> forces heavy evictions in BOTH
-    // classes, plus T2 RAM tier + async prefetch) against an unlimited cache holding all 64
-    // experts: every expert's cached weight bytes & FFN output must match BIT-FOR-BIT!
     let mut cfg = sample_qwen4_35b_cfg();
     cfg.num_hidden_layers = 4;
     cfg.hidden_size = 512;
@@ -3497,7 +3308,6 @@ fn twopool_mixed_host_simulation_eviction_parity() {
     assert_eq!(dts, [ExpertDType::Q2G64, ExpertDType::Q3G32]);
     assert_eq!(info.slot_strides, [s_q2, s_q3]);
 
-    // Reference unlimited single-pool cache (holds all 64 experts -> 0 evictions).
     let ref_cap = 64usize;
     let mut ref_slab = vec![0u8; ref_cap * s_q3];
     let ref_storage: Vec<ExpertSlotStorage> = (0..ref_cap)
@@ -3511,7 +3321,6 @@ fn twopool_mixed_host_simulation_eviction_parity() {
         .collect();
     let mut ref_eng = HexagonCacheEngine::new(4, 16, 4, ref_cap, s_q3, 1);
 
-    // Tight two-pool cache: cap0 = 8 (Q2_G64 @ s_q2), cap1 = 6 (Q3_G32 @ s_q3) + T2 RAM tier!
     let cap0 = 8usize;
     let cap1 = 6usize;
     let mut slab0 = vec![0xEEu8; cap0 * s_q2];
@@ -3556,8 +3365,6 @@ fn twopool_mixed_host_simulation_eviction_parity() {
     );
     tp_eng.set_mixed_expert_payloads(hs, inter, &ens);
 
-    // Helper: deterministic weighted accumulation over expert payload bytes (mirrors DSP MoE
-    // logit contribution directly from the cached slot VA -> host ptr).
     let eval_plan_logits = |storage: &[ExpertSlotStorage],
                             plan: &LayerExpertPlan<'_>,
                             layer_idx: usize,
@@ -3573,7 +3380,6 @@ fn twopool_mixed_host_simulation_eviction_parity() {
             let plen = dt.record_bytes(hs, inter);
             assert!(plen <= st.stride);
             let bytes = unsafe { std::slice::from_raw_parts(st.ptr, st.stride) };
-            // Check 128-byte HVX zeroed tail on EVERY active expert!
             assert!(
                 bytes[plen..(plen + 128).min(st.stride)]
                     .iter()
@@ -3581,7 +3387,6 @@ fn twopool_mixed_host_simulation_eviction_parity() {
                 "HVX tail not zeroed at tok={tok_idx} layer={layer_idx} va={:#x}",
                 item.dsp_va
             );
-            // Sample deterministic strided bytes across gate, up, and down matrices.
             let mut acc = 0.0f32;
             let mut p = 0usize;
             while p < plen {
@@ -3594,7 +3399,6 @@ fn twopool_mixed_host_simulation_eviction_parity() {
         out
     };
 
-    // Replay 24 decode tokens x 4 layers with deterministic mixed Q2/Q3 routing + L+1 prefetch.
     let mut rng = 0xD00D_F00D_2026_1221u64;
     let mut next = || {
         rng ^= rng >> 12;
@@ -3625,7 +3429,6 @@ fn twopool_mixed_host_simulation_eviction_parity() {
                 .unwrap();
             run_miss_jobs(&tp_plan.miss_jobs, &ens[l], s_q3);
 
-            // Exercise L+1 prefetch into two-pool cache!
             if l + 1 < 4 {
                 let _ = tp_eng.hint_next_layer_experts(
                     &tp_storage,
@@ -3650,14 +3453,12 @@ fn twopool_mixed_host_simulation_eviction_parity() {
         }
     }
 
-    // Verify evictions genuinely occurred in BOTH size classes AND T2 hits occurred!
     let cs = tp_eng.cache.class_stats().expect("two-pool class stats");
     assert!(cs[0].evictions > 0, "expected class-0 (Q2_G64) evictions, got 0");
     assert!(cs[1].evictions > 0, "expected class-1 (Q3_G32) evictions, got 0");
     assert_eq!(ref_eng.stats().evictions, 0);
     assert!(t2.stats().demotions > 0);
 
-    // Also verify grouped prefill batch B=2 parity under evicting two-pool cache!
     let mut routes = [Qwen4RouteOut::default(); 2];
     routes[0].top_idx[..4].copy_from_slice(&[0, 1, 10, 11]);
     routes[0].top_w[..4].copy_from_slice(&[0.4, 0.3, 0.2, 0.1]);

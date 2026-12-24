@@ -1,5 +1,3 @@
-//! Barrier tracking: which buffer ranges a command buffer wrote, so only needed barriers are recorded.
-
 use super::*;
 
 #[cfg(debug_assertions)]
@@ -24,8 +22,6 @@ pub(super) struct SyncRange {
     pub(super) stage: SyncStage,
     unsynced_dst: u8,
     pub(super) op: &'static str,
-    /// Optional exclusive partition tag (e.g., MoE expert slab `(e_start, e_end)`):
-    /// two writes with disjoint non-empty `[tag_lo, tag_hi)` are guaranteed disjoint slots.
     part: Option<(u32, u32)>,
 }
 
@@ -93,9 +89,6 @@ impl SyncRangeTracker {
     }
 
     pub(super) fn on_barrier_compute(&mut self) {
-        // A COMPUTE -> COMPUTE barrier only synchronizes compute producers with compute consumers;
-        // compute ops remain unsynchronized with respect to subsequent transfer ops until a
-        // transfer barrier is recorded.
         for v in self.reads.values_mut() {
             for r in v.iter_mut() {
                 if r.stage == SyncStage::Compute {
@@ -254,7 +247,6 @@ impl SyncRangeTracker {
 }
 
 impl VkContext {
-    /// Debug-only tracker counts `(dispatches_checked, transfers_checked)`. Always `(0, 0)` in release.
     pub fn debug_sync_stats(&self) -> (u64, u64) {
         #[cfg(debug_assertions)]
         {
@@ -645,7 +637,6 @@ impl VkContext {
             } else {
                 let rec_b = (pc.hd as u64 + 4) * 4;
                 w.push(b_rec(bufs[5], 0, b * pc.n_heads as u64 * pc.scratch_s_stride as u64 * rec_b, None));
-                // Some tokens in a mixed batch may have S==1 and write out_buf directly
                 w.push(b_rec(bufs[4], pc.out_off as u64 * 4, b * q_dim * 4, None));
             }
         } else if p == self.p_attn_q8_combine.pipeline && cast_push(std::mem::size_of::<crate::ops::AttnQ8CombinePush>()) {

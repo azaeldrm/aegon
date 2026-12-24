@@ -1,5 +1,3 @@
-//! Attaching a draft model: MTP and DSpark.
-
 use super::*;
 
 pub(super) enum MtpSessionDrafter {
@@ -164,7 +162,6 @@ fn default_mtp_threads(num_threads: usize) -> usize {
         .unwrap_or(4);
     #[cfg(target_arch = "aarch64")]
     {
-        // More threads than fast cores only adds wake-ups between the DSP or GPU steps.
         avail.clamp(1, 3)
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -173,15 +170,12 @@ fn default_mtp_threads(num_threads: usize) -> usize {
     }
 }
 
-/// Runs one throwaway draft so the first real one does not pay for paging weights in.
-/// The result is discarded, and a failure here would surface again in the first real draft.
 fn warm_up_drafter(drafter: &mut impl MtpDrafter, hidden_size: usize) {
     let (mut toks, mut conf) = (Vec::new(), Vec::new());
     let _ = drafter.draft(0, &vec![0.0f32; hidden_size], 1, &mut toks, &mut conf);
     drafter.reset();
 }
 
-/// Detach any attached MTP/DSpark drafter and restore target session defaults.
 fn detach_draft_model(s: &mut AegonSession) {
     s.mtp_drafter = None;
     s.dspark_tap_layers.clear();
@@ -201,8 +195,6 @@ fn detach_draft_model(s: &mut AegonSession) {
     s.qwen_pending_hiddens.clear();
 }
 
-/// Reconfigure session state for a PerToken MTP drafter (Gemma 4 or Qwen3.5),
-/// clearing any residual DSpark taps/pause state and restoring target drafter VA.
 fn configure_per_token_mtp(s: &mut AegonSession) {
     s.dspark_tap_layers.clear();
     s.dspark_paused_for_session = false;
@@ -275,7 +267,6 @@ unsafe fn aegon_session_set_draft_model_inner(
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), (AegonStatus, String)> {
         let mtp_threads = default_mtp_threads(s.num_threads);
-        // The drafter's worker threads inherit this for their lifetime.
         let _fast = FastCoreGuard::new();
         let max_ctx = s.inner.max_ctx();
 
@@ -349,7 +340,6 @@ unsafe fn aegon_session_set_draft_model_inner(
             };
             if let Some((hex_model, kv_va)) = hex_target {
                 if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Npu) {
-                    // Free any previously attached drafter before mapping new DSP buffers.
                     detach_draft_model(s);
                     let npu_res = kv_va
                         .ok_or_else(|| {
@@ -435,7 +425,6 @@ unsafe fn aegon_session_set_draft_model_inner(
                     ));
                 }
 
-                // Allow k up to 7 (bounded by block_size and backend verify batch capacity).
                 let max_wanted = match std::env::var("AEGON_SPEC_MAX_K").ok() {
                     Some(v) => parse_spec_max_k_str(Some(&v)),
                     None => dcfg.block_size.min(MAX_DRAFT_K),
@@ -443,7 +432,6 @@ unsafe fn aegon_session_set_draft_model_inner(
                 .min(dcfg.block_size)
                 .min(MAX_DRAFT_K);
 
-                // Prefer GPU DSpark drafter on Qwen35Vulkan unless AEGON_MTP_DEVICE=cpu.
                 let dev_pref = mtp_device_pref();
                 if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Gpu) {
                     if let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner {
@@ -498,7 +486,6 @@ unsafe fn aegon_session_set_draft_model_inner(
                     }
                 }
 
-                // Prefer NPU DSpark drafter on Qwen35Hexagon / Qwen35Hybrid unless AEGON_MTP_DEVICE=cpu|gpu.
                 if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Npu) {
                     let hex_info = match &s.inner {
                         SessionInner::Qwen35Hexagon(hex_sess) => {
@@ -510,7 +497,6 @@ unsafe fn aegon_session_set_draft_model_inner(
                         _ => None,
                     };
                     if let Some((hex_model, is_pure_hexagon)) = hex_info {
-                        // Free any previously attached drafter and restore VA before reserving DSP VA.
                         detach_draft_model(s);
                         let npu_res: Result<DSparkHexagonDrafter, String> = (|| {
                             let dsp_cfg = DSparkHexagonConfig::from_env()?;
@@ -535,8 +521,6 @@ unsafe fn aegon_session_set_draft_model_inner(
                         })();
                         match npu_res {
                             Ok(mut npu_d) => {
-                                // Pure Hexagon prefill passes a DSP VA directly; Hybrid prefills on
-                                // Vulkan (a different device), so request host f32 prefill chunks there.
                                 npu_d.set_prefers_device_prefill(is_pure_hexagon);
                                 let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
                                 let _ = npu_d.draft(0, 1, &mut warm_t, &mut warm_c);
@@ -551,7 +535,6 @@ unsafe fn aegon_session_set_draft_model_inner(
                                     return Err((AegonStatus::ErrBackend, e));
                                 }
 
-                                // Re-clamp eff_max_k against the post-release expert cache batch cap.
                                 let mut npu_eff_max_k = max_wanted;
                                 while npu_eff_max_k > 1
                                     && !s.inner.can_speculative_verify(1 + npu_eff_max_k)
@@ -584,15 +567,12 @@ unsafe fn aegon_session_set_draft_model_inner(
                     }
                 }
 
-                // Load CPU DSpark drafter before mutating session state so load failures leave
-                // any still-attached drafter intact (and restore VA if switching off an NPU drafter).
                 let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
                 let target_head = DSparkTargetHead::from_weight_source(ws);
                 let fmt = DSparkQuantFormat::from_env_or(DSparkCpuDrafter::RECOMMENDED_QUANT);
                 let mut drafter = DSparkCpuDrafter::load(dir, target_head, fmt, max_ctx, mtp_threads)
                     .map_err(|e| (AegonStatus::ErrFormat, e))?;
 
-                // Warm up one throwaway pass so weight paging happens up front, then reset.
                 let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
                 let _ = drafter.draft(0, 1, &mut warm_t, &mut warm_c);
                 drafter.reset();
@@ -696,7 +676,6 @@ unsafe fn aegon_session_set_draft_model_inner(
                             MtpDevicePref::Cpu | MtpDevicePref::Gpu => false,
                         };
                         if try_npu {
-                            // Free any previously attached drafter and restore target VA before mapping new DSP buffers.
                             detach_draft_model(s);
                             match Qwen35MtpDspDrafter::load_for_target(
                                 dir,

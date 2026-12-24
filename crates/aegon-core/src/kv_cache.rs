@@ -1,12 +1,7 @@
-//! Long-context Paged `Q8_G32` KV Cache (3.8x smaller than F32, lazy 256-token page allocation)
-//! and Qwen4 Query-Sparse Attention (QSA) Indexer for 64K–128K context within mobile RAM.
-
 use crate::quant::{f16_to_f32, f32_to_f16};
 
 pub const KV_PAGE_TOKENS: usize = 256;
 
-/// One 256-token page of `Q8_G32`-quantized K & V tensors for a single layer.
-/// Storage per token: `kv_dim` i8 quants + `kv_dim / 32` f16 scales = `1.0625 * kv_dim` bytes.
 struct KvPage {
     k_q: Vec<i8>,
     k_sc: Vec<u16>,
@@ -26,8 +21,6 @@ impl KvPage {
     }
 }
 
-/// Lazily paged `Q8_G32` KV cache supporting 64K–128K tokens in ~700 MB total across 10 Full GQA layers,
-/// while allocating only ~5 MB for short conversations!
 pub struct PagedQ8KvCache {
     pub kv_dim: usize,
     pub max_ctx: usize,
@@ -45,7 +38,6 @@ impl PagedQ8KvCache {
     }
 
     pub fn reset(&mut self) {
-        // Keep allocated pages zeroed or drop excess pages above first page to reclaim RAM
         for (i, slot) in self.pages.iter_mut().enumerate() {
             if i == 0 {
                 if let Some(p) = slot.as_mut() {
@@ -86,7 +78,6 @@ impl PagedQ8KvCache {
         }
     }
 
-    /// Quantize and write K and V vectors at token position `pos`.
     pub fn write(&mut self, pos: usize, k: &[f32], v: &[f32]) {
         let p_idx = pos / KV_PAGE_TOKENS;
         let slot = pos % KV_PAGE_TOKENS;
@@ -97,7 +88,6 @@ impl PagedQ8KvCache {
         Self::quantize_vec_q8(v, &mut page.v_q[slot * d..(slot + 1) * d], &mut page.v_sc[slot * ng..(slot + 1) * ng]);
     }
 
-    /// Direct dot product of F32 query head `qh[0..hd]` against cached `Q8_G32` K head `kh` at token `pos`.
     #[inline]
     pub fn dot_k(&self, pos: usize, kh: usize, hd: usize, qh: &[f32]) -> f32 {
         let p_idx = pos / KV_PAGE_TOKENS;
@@ -125,7 +115,6 @@ impl PagedQ8KvCache {
         acc
     }
 
-    /// Accumulate `weight * V[pos, kh]` directly into `out[0..hd]` without allocating.
     #[inline]
     pub fn accum_v(&self, pos: usize, kh: usize, hd: usize, weight: f32, out: &mut [f32]) {
         let p_idx = pos / KV_PAGE_TOKENS;
@@ -150,19 +139,14 @@ impl PagedQ8KvCache {
     }
 }
 
-/// Qwen4 Query-Sparse Attention (QSA) Indexer state for one Full Attention layer.
-/// Compresses every `compress_ratio` (4) raw indexer keys into 1 normalized, RoPE'd group key;
-/// when `seq_len > budget (2048)`, selects Top-`budget / compress_ratio` (512) groups + tail!
 pub struct QsaIndexerState {
-    pub head_dim: usize,       // 128
-    pub n_heads: usize,        // 4
-    pub compress_ratio: usize, // 4
-    pub budget: usize,         // 2048
-    /// Unfinished tail buffer: holds `0..compress_ratio` raw K vectors (`[compress_ratio * head_dim]`).
+    pub head_dim: usize,
+    pub n_heads: usize,
+    pub compress_ratio: usize,
+    pub budget: usize,
     tail_k: Vec<f32>,
     tail_len: usize,
     tail_start_pos: usize,
-    /// Completed compressed group keys `[num_groups * head_dim]` (after mean -> k_norm -> RoPE at group_start_pos).
     pub compressed_k: Vec<f32>,
     pub num_groups: usize,
 }
@@ -190,8 +174,6 @@ impl QsaIndexerState {
         self.num_groups = 0;
     }
 
-    /// Push the current token's raw indexer key `k_raw[0..head_dim]` at `pos`.
-    /// When `compress_ratio` keys accumulate, compresses via `mean -> RMSNorm(k_norm) -> RoPE(start_pos)`.
     pub fn push_key(
         &mut self,
         pos: usize,
@@ -217,13 +199,11 @@ impl QsaIndexerState {
                     mean[i] += s[i] * inv_g;
                 }
             }
-            // RMSNorm
             let sq: f32 = mean.iter().map(|&x| x * x).sum();
             let inv_rms = 1.0 / (sq / (d as f32) + eps).sqrt();
             for i in 0..d {
                 mean[i] = mean[i] * inv_rms * k_norm[i];
             }
-            // Partial half-split RoPE at group_start_pos
             let half = rotary_dim / 2;
             let p_f = self.tail_start_pos as f32;
             for i in 0..half {
@@ -241,10 +221,6 @@ impl QsaIndexerState {
         }
     }
 
-    /// Select causal token positions to attend to for `seq_len = pos + 1`.
-    /// - If `seq_len <= budget`, fills `out_indices` with `0..seq_len` (100% dense exact).
-    /// - If `seq_len > budget`, scores all `num_groups` compressed keys using normalized+RoPE'd
-    ///   `q_idx[n_heads * head_dim]`, picks Top-`budget / compress_ratio` groups + incomplete tail!
     pub fn select_indices(&self, seq_len: usize, q_idx: &[f32], out_indices: &mut Vec<usize>) {
         out_indices.clear();
         if seq_len <= self.budget {
@@ -273,7 +249,6 @@ impl QsaIndexerState {
             scored.push((g, score * scale));
         }
 
-        // Partial sort for top `group_budget` highest-scoring compressed groups
         if group_budget < scored.len() {
             scored.select_nth_unstable_by(group_budget, |a, b| {
                 b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
@@ -291,7 +266,6 @@ impl QsaIndexerState {
                 }
             }
         }
-        // Always include the incomplete current tail group!
         let tail_start = self.num_groups * self.compress_ratio;
         for tok in tail_start..seq_len {
             out_indices.push(tok);
@@ -315,7 +289,7 @@ mod tests {
         let q: Vec<f32> = (0..hd).map(|i| ((i as f32) * 0.019).sin()).collect();
 
         cache.write(0, &k, &v);
-        cache.write(1024, &k, &v); // allocates only pages 0 and 4!
+        cache.write(1024, &k, &v);
         assert!(cache.allocated_bytes() < 600_000);
 
         let ref_dot: f32 = (0..hd).map(|i| q[i] * k[hd + i]).sum();
@@ -332,18 +306,17 @@ mod tests {
 
     #[test]
     fn qsa_indexer_compress_and_topk() {
-        let mut idx = QsaIndexerState::new(4, 128, 4, 8); // tiny budget=8 (2 groups) for unit test
+        let mut idx = QsaIndexerState::new(4, 128, 4, 8);
         let k_norm = vec![1.0f32; 128];
         let inv_freq: Vec<f32> = (0..32).map(|k| 1.0 / 10_000_000.0f32.powf((2 * k) as f32 / 64.0)).collect();
 
-        // Push 14 tokens -> 3 complete groups (0..4, 4..8, 8..12) + 2 tail tokens (12, 13)
         for pos in 0..14 {
             let mut k = vec![0.01f32; 128];
             if pos >= 4 && pos < 8 {
-                k[64] = 5.0; // group 1 strong signal in NoPE dim 64
+                k[64] = 5.0;
             }
             if pos >= 8 && pos < 12 {
-                k[65] = 4.0; // group 2 second strongest
+                k[65] = 4.0;
             }
             idx.push_key(pos, &k, &k_norm, 64, &inv_freq, 1e-6);
         }
@@ -355,7 +328,6 @@ mod tests {
         }
         let mut sel = Vec::new();
         idx.select_indices(14, &q, &mut sel);
-        // Should pick groups 1 (4..8) and 2 (8..12) + tail (12, 13), skipping group 0 (0..4)!
         assert_eq!(sel, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     }
 }

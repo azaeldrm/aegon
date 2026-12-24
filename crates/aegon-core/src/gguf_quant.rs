@@ -1,6 +1,3 @@
-//! Clean-room GGUF block dequantization & dot-product kernels.
-//! Supports F32, F16, BF16, Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K, Q2_K, Q3_K, IQ4_NL.
-
 use crate::gguf::GgmlType;
 use crate::quant::{bf16_to_f32, f16_to_f32};
 
@@ -50,7 +47,6 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
-/// Dequantize a single GGUF row of `cols` elements into `dst[0..cols]`.
 pub fn dequantize_gguf_row(ty: GgmlType, row_bytes: &[u8], dst: &mut [f32]) -> Result<(), String> {
     let cols = dst.len();
     match ty {
@@ -235,7 +231,6 @@ pub fn dequantize_gguf_row(ty: GgmlType, row_bytes: &[u8], dst: &mut [f32]) -> R
                 let qs = &blk[32..96];
                 let sc_raw = &blk[96..108];
                 let d_all = rd_f16(blk, 108);
-                // Unpack 16 6-bit signed scales from 12 bytes
                 let mut sc_i8 = [0i8; 16];
                 let a0 = u32::from_le_bytes(sc_raw[0..4].try_into().unwrap());
                 let a1 = u32::from_le_bytes(sc_raw[4..8].try_into().unwrap());
@@ -531,7 +526,6 @@ unsafe fn dot_q4k_4rows_aarch64(
     acc
 }
 
-/// 4-row batched Q4_K dot product (reuses xq/xsc/xsum in NEON registers across 4 rows!).
 #[inline]
 pub fn dot_gguf_q4k_4rows(
     r0: &[u8],
@@ -588,8 +582,6 @@ unsafe fn dot_bf16_aarch64_neon(row_bytes: &[u8], x_f32: &[f32]) -> f32 {
     sum
 }
 
-/// Fast direct dot product of one GGUF row against f32 activation `x` (and pre-quantized Q8_G32 `xq/xsc/xsum`).
-/// Uses integer dot products for Q4_0, Q8_0, Q4_K, Q6_K directly without allocating or materializing floats!
 #[inline]
 pub fn dot_gguf_row(
     ty: GgmlType,
@@ -777,7 +769,6 @@ pub fn dot_gguf_row(
                     let sc_c = &sc[n * 8..(n + 1) * 8];
                     let x_c = &xq[(g_base + n * 4) * 32..(g_base + (n + 1) * 4) * 32];
                     let xsc_c = &xsc[g_base + n * 4..g_base + (n + 1) * 4];
-                    // 4 groups of 32 elements, each split into two 16-element sub-scales (is=0,1)
                     let mut sums = [0i32; 8];
                     for l in 0..32 {
                         let is = l / 16;

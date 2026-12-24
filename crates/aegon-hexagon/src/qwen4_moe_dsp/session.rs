@@ -1,5 +1,3 @@
-//! The session: creation, step link, reset, speculative verify and the backend handoff.
-
 use super::*;
 
 pub struct Qwen4MoeHexagonSession {
@@ -14,17 +12,13 @@ pub struct Qwen4MoeHexagonSession {
     pub(super) snap_size: usize,
     pub(super) snap_dsp_va: u64,
     pub(super) expert_cache: HexagonExpertCache,
-    /// Runs decode steps without a FastRPC call each; `None` falls back to one call per step.
     pub(super) step_link: Option<StepLink>,
     pub(super) step_link_mem: Option<(*mut u8, u64)>,
     pub(super) lookahead_enabled: bool,
-    /// 8-bit router per layer; empty when lookahead is off.
     pub(super) lookahead_routers: Vec<RouterI8>,
-    /// How many of the predicted experts to load early while decoding (`AEGON_MOE_PREFETCH_TOP`).
     pub(super) prefetch_top: usize,
     pub(super) profile: bool,
     pub(super) prof_tokens: u64,
-    /// Running FNV-1a hash of every decoded token's logits, to compare two builds bit for bit.
     pub(super) logits_hash_enabled: bool,
     pub(super) logits_hash: u64,
     pub(super) logits_hash_steps: u64,
@@ -44,7 +38,6 @@ pub struct Qwen4MoeHexagonSession {
     pub(super) verify_logits_batch: Vec<f32>,
     pub(super) last_verify_batch: usize,
     pub(super) h_streams: Vec<f32>,
-    // Tiny Layer-1 PLE + final output_hc scratch
     pub(super) hc_norm_buf: Vec<f32>,
     pub(super) hc_down_act: Vec<f32>,
     pub(super) hc_up_buf: Vec<f32>,
@@ -62,7 +55,6 @@ pub struct Qwen4MoeHexagonSession {
 
 unsafe impl Send for Qwen4MoeHexagonSession {}
 
-/// Map a mailbox and start the step link (`AEGON_STEP_LINK=0` turns it off).
 pub(crate) fn open_step_link_raw(rpc: &Arc<FastRpc>, dsp_handle: u64) -> Result<(StepLink, (*mut u8, u64)), String> {
     if std::env::var("AEGON_STEP_LINK").is_ok_and(|v| v == "0") {
         return Err("AEGON_STEP_LINK=0".into());
@@ -150,9 +142,6 @@ impl Qwen4MoeHexagonSession {
             model_trunk_pinned,
         );
 
-        // Plan and validate the hard pinned ceiling BEFORE allocating session rpcmem.
-        // If optional speculative snapshot buffer would push past the ceiling, drop snap_ptr
-        // first before refusing the session outright.
         let (allow_snap, slot_stride, budget) = if snap_size_est > 0 {
             match HexagonExpertCache::plan_budget(
                 model.max_expert_bytes,
@@ -211,8 +200,6 @@ impl Qwen4MoeHexagonSession {
             return Err("map_static failed for Qwen4 state buffer".into());
         }
 
-        // Reserve DeltaNet speculative snapshot buffer BEFORE expert cache slabs so the expert
-        // cache cannot starve it out of the 32-bit DSP VA window when AEGON_SPECULATIVE != 0.
         let (snap_ptr, snap_size, snap_dsp_va) = if allow_snap {
             match try_alloc_snap_rpcmem(&model.rpc, model.dsp_handle, model.snap_step_stride) {
                 Ok(t) => t,
@@ -224,9 +211,6 @@ impl Qwen4MoeHexagonSession {
 
         let profile = profile_enabled();
 
-        // Map the StepLink mailbox BEFORE expert cache slabs so it is permanently placed in
-        // 32-bit DSP VA before the cache takes slabs (`open_step_link` pauses Method 27 before
-        // returning, so it does not overlap with expert cache Method 6 syncs).
         let (step_link, step_link_mem) = match open_step_link(&model) {
             Ok((link, mem)) => (Some(link), Some(mem)),
             Err(e) => {
@@ -237,10 +221,6 @@ impl Qwen4MoeHexagonSession {
             }
         };
 
-        // Reserve 32-bit CDSP VA headroom BEFORE expert cache slabs so dynamic FastRPC mappings
-        // (Method 3 single-token logits, Method 16 prefill, and Method 10 speculative verify
-        // `verify_logits_batch` + `verify_mixed_b`) cannot fail with 0x00000002 when a smaller
-        // trunk lets the cache fit an extra slab.
         let spec_va_needed = speculative_wanted
             && model.can_batch_method16
             && (model.restore_entries.is_empty() || snap_dsp_va != 0);
@@ -361,8 +341,6 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    /// Write the DSP's dirty L2 lines of `state_ptr` back to memory. Call it before the CPU overwrites the
-    /// state: otherwise a later write-back can land old recurrent state on top of the new contents.
     fn drain_dsp_state(&mut self) {
         let _ = self.pause_step_link();
         let mut args = [RemoteArg {
@@ -447,10 +425,6 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    /// Batched speculative verification for Qwen4 MoE (`1..=4` tokens) on Hexagon v75 4-HVX!
-    /// Reuses Method 16 expert-grouped Q2_G32 execution so draft tokens share one expert read,
-    /// captures per-step DeltaNet (`conv_hist` + `s_state`) and PLE/Engram snapshots (`t = 0..B-2`),
-    /// and computes all-token logits via batched Method 10 `lm_head`.
     pub fn forward_verify_batch(
         &mut self,
         tokens: &[u32],
@@ -554,12 +528,6 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    /// Commit `keep_tokens` (`1..=batch_len`) from the just-completed `forward_verify_batch`.
-    /// - Rolls back `self.pos` (which also rolls back Full-Attention KV cache).
-    /// - Restores `self.h_streams` and `self.logits` to token `keep_tokens - 1`.
-    /// - When `keep_tokens == batch_len`: 0 ms NO-OP for DeltaNet and PLE state!
-    /// - When `keep_tokens < batch_len`: restores PLE/Engram state from `verify_ple_snaps[keep_tokens - 1]`
-    ///   and restores all DeltaNet `conv_hist` + `s_state` buffers on 4 HVX threads via DSP Method 18!
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         if keep_tokens < 1 || keep_tokens > batch_len || self.pos < batch_len {
             return Err(format!(
@@ -595,12 +563,10 @@ impl Qwen4MoeHexagonSession {
             return Ok(());
         }
 
-        // 1. Roll back host-side PLE / Engram n-gram & dilated Conv1D ring state
         if let Some(ple) = &mut self.ple_state {
             self.verify_ple_snaps.restore_kept(keep_tokens, ple)?;
         }
 
-        // 2. Roll back DSP-side DeltaNet conv_hist + s_state via Method 18 (chunked <= 64 entries)
         if !self.model.restore_entries.is_empty() {
             if self.state_dsp_va == 0 || self.snap_dsp_va == 0 {
                 return Err("Qwen4MoE DeltaNet restore requires statically mapped DSP VA".into());
@@ -641,7 +607,6 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    /// Total statically-mapped `rpcmem` bytes currently held by this session + its model.
     #[inline]
     pub fn pinned_bytes(&self) -> u64 {
         let step_link_bytes = if self.step_link_mem.is_some() {
@@ -657,9 +622,6 @@ impl Qwen4MoeHexagonSession {
             .saturating_add(step_link_bytes)
     }
 
-    /// Between-turn headroom re-check (shrinks reclaimable T2 chunks under pressure; never frees
-    /// T1 slabs per token; logs a warning if live `MemAvailable` remains below
-    /// [`TURN_HEADROOM_MIN_BYTES`] or pinned exceeds cap).
     pub(super) fn recheck_turn_headroom(&self) {
         let pinned = self.pinned_bytes();
         let _ = self.expert_cache.check_t2_pressure_now(pinned);
@@ -723,10 +685,6 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
         Ok(true)
     }
 
-    /// Export Hexagon `state_ptr` + host-side PLE state into canonical [`HandoffState`]:
-    /// - Invokes FastRPC Method 6 `(n_in = 0, n_out = 1)` to flush DSP caches and invalidate CPU D-cache.
-    /// - Converts FP32 slot-major KV (`kv_is_fp16 == 0u`) -> canonical FP16 head-major and copies
-    ///   DeltaNet `conv`/`s` f32 + linearized PLE state + logits.
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
         self.pause_step_link()?;
         let mut sync_args = [RemoteArg {
@@ -754,11 +712,6 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
         )
     }
 
-    /// Import canonical [`HandoffState`] into Hexagon `state_ptr` + host-side PLE state:
-    /// - Converts canonical FP16 head-major KV -> Hexagon FP32 slot-major (`kv_is_fp16 == 0u`),
-    ///   copies DeltaNet `conv`/`s` f32, restores linearized PLE state (`ring_pos = 0`).
-    /// - Flushes CPU->DSP cache via Method 6 `(n_in = 1, n_out = 0)` (same path as `reset()`).
-    /// - Invalidates any pending speculative verify state (`last_verify_batch = 0`).
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
         self.pause_step_link()?;
         if self.pos > 0 {
@@ -807,13 +760,11 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
 
 impl Drop for Qwen4MoeHexagonSession {
     fn drop(&mut self) {
-        // The DSP must leave the mailbox before any memory it uses goes away.
         self.step_link = None;
         if let Some((ptr, dsp_va)) = self.step_link_mem.take() {
             self.model.rpc.unmap_static(dsp_va, size_of::<StepLinkMem>());
             self.model.rpc.free_rpcmem(ptr);
         }
-        // Snapshot live stats before teardown drain so Drop doesn't distort counters.
         let st = self.expert_cache.stats();
         let tp_stats = self.expert_cache.two_pool_stats();
         let (les, t1_prot, t2_prot, gate_cfg) = self.expert_cache.les_stats();
