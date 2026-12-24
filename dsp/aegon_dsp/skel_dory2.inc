@@ -101,7 +101,8 @@ _Static_assert(sizeof(dory2_step_desc_t) == 168u, "dory2_step_desc_t ABI size mi
 
 static inline void dory2_dispatch_cond(void) {
     const dory2_cond_job_t *cj = &g_ctx.dory2_cond_job;
-    if (cj->batch == 1u && (cj->op != DORY2_COND_RELU2 || cj->dim <= 4096u)) {
+    uint32_t is_wide_relu = (cj->op == DORY2_COND_RELU2 || cj->op == DORY2_COND_RELU2_QUANT_Q4ST);
+    if (cj->batch == 1u && (!is_wide_relu || cj->dim <= 4096u)) {
         run_dory2_cond_range(cj, 0u, 1u);
         return;
     }
@@ -179,6 +180,23 @@ static inline void dory2_run_cond_relu2(float *dst, uint32_t batch, uint32_t dim
     g_ctx.dory2_cond_job.vec2 = NULL;
     g_ctx.dory2_cond_job.vec3 = NULL;
     g_ctx.dory2_cond_job.batch = batch;
+    g_ctx.dory2_cond_job.dim = dim;
+    g_ctx.dory2_cond_job.k_loop = 0u;
+    g_ctx.dory2_cond_job.eps = 0.0f;
+    dory2_dispatch_cond();
+}
+
+static inline void dory2_run_cond_relu2_quant_q4st(float *dst, uint32_t dim) {
+    g_ctx.dory2_cond_job.op = DORY2_COND_RELU2_QUANT_Q4ST;
+    g_ctx.dory2_cond_job.dst = dst;
+    g_ctx.dory2_cond_job.dst1 = NULL;
+    g_ctx.dory2_cond_job.src0 = NULL;
+    g_ctx.dory2_cond_job.src1 = NULL;
+    g_ctx.dory2_cond_job.vec0 = NULL;
+    g_ctx.dory2_cond_job.vec1 = NULL;
+    g_ctx.dory2_cond_job.vec2 = NULL;
+    g_ctx.dory2_cond_job.vec3 = NULL;
+    g_ctx.dory2_cond_job.batch = 1u;
     g_ctx.dory2_cond_job.dim = dim;
     g_ctx.dory2_cond_job.k_loop = 0u;
     g_ctx.dory2_cond_job.eps = 0.0f;
@@ -650,19 +668,31 @@ static __attribute__((noinline)) void dory2_run_vlayer(
             uint64_t tf1 = read_utimer();
             st->detail_ticks[4] += tf1 - tf0;
 
-            dory2_run_cond_relu2(W->mlp_buf, batch, inter);
-            uint64_t tf2 = read_utimer();
-            st->detail_ticks[5] += tf2 - tf1;
+            if (batch == 1u && dn_dt == MAT_DTYPE_Q4_G32 && dn_st != 0u && dn_had == 0u
+                && (inter & 1023u) == 0u && g_ctx.xb_lohi_st_vtcm != NULL) {
+                dory2_run_cond_relu2_quant_q4st(W->mlp_buf, inter);
+                uint64_t tf2 = read_utimer();
+                st->detail_ticks[5] += tf2 - tf1;
+                dispatch_q4_stripe_gemm_b(
+                    slab + L->w1_qs_off, (const uint16_t *)(slab + L->w1_sc_off),
+                    hs, inter, 1u, W->y_mlp_unfused
+                );
+                st->detail_ticks[6] += read_utimer() - tf2;
+            } else {
+                dory2_run_cond_relu2(W->mlp_buf, batch, inter);
+                uint64_t tf2 = read_utimer();
+                st->detail_ticks[5] += tf2 - tf1;
 
-            if (dory2_hmx_mat_eligible(dn_dt, dn_had, hs, inter, batch)) {
-                hmx_prepare_act_f32(W->mlp_buf, batch, inter);
+                if (dory2_hmx_mat_eligible(dn_dt, dn_had, hs, inter, batch)) {
+                    hmx_prepare_act_f32(W->mlp_buf, batch, inter);
+                }
+                dory2_prefill_mat(
+                    dn_dt, dn_st, dn_had,
+                    slab + L->w1_qs_off, slab + L->w1_hi_off, (const uint16_t *)(slab + L->w1_sc_off),
+                    W->mlp_buf, hs, inter, batch, W->y_mlp_unfused, st->hmx_counts
+                );
+                st->detail_ticks[6] += read_utimer() - tf2;
             }
-            dory2_prefill_mat(
-                dn_dt, dn_st, dn_had,
-                slab + L->w1_qs_off, slab + L->w1_hi_off, (const uint16_t *)(slab + L->w1_sc_off),
-                W->mlp_buf, hs, inter, batch, W->y_mlp_unfused, st->hmx_counts
-            );
-            st->detail_ticks[6] += read_utimer() - tf2;
             layer_y = W->y_mlp_unfused;
         }
         st->sub_ticks[2] += read_utimer() - tm0;

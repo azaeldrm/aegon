@@ -6,7 +6,8 @@
 #define DORY2_COND_ADD_GATED   2u
 #define DORY2_COND_LOOP_ENTRY  3u
 #define DORY2_COND_LOOP_EXIT   4u
-#define DORY2_COND_RELU2       5u
+#define DORY2_COND_RELU2            5u
+#define DORY2_COND_RELU2_QUANT_Q4ST 6u
 
 #define DORY2_MAX_WRITES 4u
 #define DORY2_MAX_DK     128u
@@ -395,6 +396,62 @@ static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
     }
 }
 
+static __attribute__((noinline)) void dory2_relu2_quant_q4st_range(
+    const float *x, uint32_t cols, uint32_t tid, uint32_t nt
+) {
+    uint32_t n_groups = cols >> 5;
+    uint32_t n_blk32 = cols >> 10;
+    uint32_t chunk = (n_blk32 + nt - 1u) / nt;
+    uint32_t c0 = tid * chunk;
+    uint32_t c1 = c0 + chunk;
+    if (c1 > n_blk32) c1 = n_blk32;
+
+    uint32_t x_al = (((uintptr_t)x) & 127u) == 0u;
+    HVX_Vector v_zero = Q6_V_vzero();
+    HVX_Vector *vout = (HVX_Vector *)g_ctx.xb_lohi_st_vtcm;
+    HVX_Vector * __restrict tmp = (g_ctx.udma_buf_vtcm != NULL)
+        ? (HVX_Vector *)(g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES)
+        : g_q4st_scratch[tid].s_buf[0];
+
+    for (uint32_t c = c0; c < c1; c++) {
+        uint32_t g8_base = c << 2;
+        HVX_Vector * __restrict lo = tmp;
+        HVX_Vector * __restrict hi = tmp + 4u;
+        for (uint32_t w = 0u; w < 4u; w++) {
+            uint32_t g_base = (g8_base + w) << 3;
+            const float *x_base = x + (g_base << 5);
+            HVX_Vector acc_lo = v_zero, acc_hi = v_zero;
+            for (uint32_t k = 0u; k < 8u; k++) {
+                uint32_t g = g_base + k;
+                HVX_Vector xv = dory2_load_vec(x_base + (k << 5), x_al);
+                HVX_Vector r = Q6_Vsf_vmax_VsfVsf(xv, v_zero);
+                HVX_Vector y = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r, r));
+                HVX_Vector vb = hvx_quant_group32_vec(y, &g_xb_sc[0][g], NULL, &g_xb_sum[0][g]);
+                acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
+                acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
+            }
+            lo[w] = acc_lo;
+            hi[w] = acc_hi;
+        }
+        HVX_Vector tl0, tl1, tl2, tl3, th0, th1, th2, th3;
+        q4st_transpose4(lo[0], lo[1], lo[2], lo[3], &tl0, &tl1, &tl2, &tl3);
+        q4st_transpose4(hi[0], hi[1], hi[2], hi[3], &th0, &th1, &th2, &th3);
+        HVX_Vector *vo = vout + (g8_base << 1);
+        vo[0] = tl0; vo[1] = th0;
+        vo[2] = tl1; vo[3] = th1;
+        vo[4] = tl2; vo[5] = th2;
+        vo[6] = tl3; vo[7] = th3;
+    }
+
+    if (tid == 0u) {
+        uint32_t pad_g = (n_groups + 63u) & ~63u;
+        for (uint32_t g = n_groups; g < pad_g; g++) {
+            g_xb_sc[0][g] = 0u;
+            g_xb_sum[0][g] = 0;
+        }
+    }
+}
+
 static __attribute__((noinline)) void run_dory2_cond_range(
     const dory2_cond_job_t *cj, uint32_t tid, uint32_t nt
 ) {
@@ -402,6 +459,11 @@ static __attribute__((noinline)) void run_dory2_cond_range(
     uint32_t batch = cj->batch;
     uint32_t dim = cj->dim;
     uint32_t nv = dim >> 5;
+
+    if (op == DORY2_COND_RELU2_QUANT_Q4ST) {
+        dory2_relu2_quant_q4st_range(cj->dst, dim, tid, nt);
+        return;
+    }
 
     if (op == DORY2_COND_RELU2) {
         uint32_t total_v = batch * nv;

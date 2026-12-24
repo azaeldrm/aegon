@@ -1400,11 +1400,13 @@ static int test_hmx_dory2_shapes_and_relu2_mlp(void) {
         uint32_t striped;
         uint32_t expect_k_chunks;
     } dory2_cases[] = {
-        { "ad_down",   256u,  3072u, 128u, 0u, 1u },
-        { "ad_up",     512u,   256u, 128u, 0u, 1u },
-        { "proj_3072", 256u,  3072u,  65u, 0u, 1u },
-        { "ffn_dn_p",   64u, 12288u, 128u, 0u, 2u },
-        { "ffn_dn_s",   64u, 12288u, 128u, 1u, 2u },
+        { "ad_down",      256u,  3072u, 128u, 0u, 1u },
+        { "ad_up",        512u,   256u, 128u, 0u, 1u },
+        { "proj_3072",    256u,  3072u,  65u, 0u, 1u },
+        { "proj_3072_s",  256u,  3072u,  65u, 1u, 1u },
+        { "dory2_3072_s", 256u,  3072u, 128u, 1u, 1u },
+        { "ffn_dn_p",      64u, 12288u, 128u, 0u, 2u },
+        { "ffn_dn_s",      64u, 12288u, 128u, 1u, 2u },
     };
     for (uint32_t ci = 0u; ci < (uint32_t)(sizeof(dory2_cases) / sizeof(dory2_cases[0])); ci++) {
         uint32_t rows = dory2_cases[ci].rows;
@@ -1450,6 +1452,53 @@ static int test_hmx_dory2_shapes_and_relu2_mlp(void) {
             return 86;
         }
         free(mat_plain); free(mat_use); free(x); free(y_got); free(y_ref);
+    }
+
+    {
+        const uint32_t rows = 64u, cols = 3072u, batch = 128u;
+        size_t q_bytes = (size_t)rows * (cols >> 1);
+        size_t sc_bytes = (size_t)rows * (cols >> 5) * sizeof(uint16_t);
+        uint8_t *qp = (uint8_t *)xalloc_aligned(128u, q_bytes);
+        uint8_t *qs = (uint8_t *)xalloc_aligned(128u, q_bytes);
+        uint16_t *sc = (uint16_t *)xalloc_aligned(128u, sc_bytes);
+        fill_q4_matrix(qp, sc, rows, cols, &rng, 0.03f);
+        stripe_q4_rows(qp, qs, rows, cols);
+
+        size_t tile_bytes = (size_t)(cols >> 5) * HMX_TILE_BYTES;
+        uint8_t *tp = (uint8_t *)xalloc_aligned(128u, tile_bytes);
+        uint8_t *ts = (uint8_t *)xalloc_aligned(128u, tile_bytes);
+        hmx_expand_q4_32rows_kchunk(tp, qp, sc, 0u, cols, 0u, cols, 0u, &g_hmx_thr_scratch[0]);
+        hmx_expand_q4_32rows_kchunk(ts, qs, sc, 0u, cols, 0u, cols, 1u, &g_hmx_thr_scratch[0]);
+        if (memcmp(tp, ts, tile_bytes) != 0) {
+            fprintf(stderr, "FAIL: HMX expand cols=3072 full striped != plain\n");
+            return 96;
+        }
+        for (uint32_t k0 = 0u; k0 < cols; k0 += 1024u) {
+            size_t sub_bytes = (size_t)(1024u >> 5) * HMX_TILE_BYTES;
+            hmx_expand_q4_32rows_kchunk(tp, qp, sc, 32u, cols, k0, 1024u, 0u, &g_hmx_thr_scratch[0]);
+            hmx_expand_q4_32rows_kchunk(ts, qs, sc, 32u, cols, k0, 1024u, 1u, &g_hmx_thr_scratch[0]);
+            if (memcmp(tp, ts, sub_bytes) != 0) {
+                fprintf(stderr, "FAIL: HMX expand cols=3072 k0=%u k_len=1024 striped != plain\n", k0);
+                return 97;
+            }
+        }
+
+        float *x = (float *)xalloc_aligned(128u, (size_t)batch * cols * sizeof(float));
+        for (size_t i = 0u; i < (size_t)batch * cols; i++) x[i] = rng_f32(&rng, 1.3f);
+        float *yp = (float *)xalloc_aligned(128u, (size_t)batch * rows * sizeof(float));
+        float *ys = (float *)xalloc_aligned(128u, (size_t)batch * rows * sizeof(float));
+        hmx_prepare_act_f32(x, batch, cols);
+        if (!dispatch_q4_hmx_gemm_b(qp, sc, rows, cols, batch, yp, 0u)
+            || !dispatch_q4_hmx_gemm_b(qs, sc, rows, cols, batch, ys, 1u)) {
+            fprintf(stderr, "FAIL: HMX GEMM cols=3072 striped vs plain dispatch failed\n");
+            return 98;
+        }
+        if (memcmp(yp, ys, (size_t)batch * rows * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL: HMX GEMM cols=3072 striped != plain\n");
+            return 99;
+        }
+        printf("DORY2_HMX_STRIPE_3072 expand(full + 3x1024) & GEMM(64x3072 B=128): 0-bit exact (striped == plain)\n");
+        free(qp); free(qs); free(sc); free(tp); free(ts); free(x); free(yp); free(ys);
     }
 
     const uint32_t hs = 512u, inter = 1024u;

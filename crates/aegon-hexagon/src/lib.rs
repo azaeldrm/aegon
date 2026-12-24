@@ -678,7 +678,7 @@ pub(crate) fn should_stripe_mat(dtype: u32, rows: usize, cols: usize) -> bool {
     }
     match dtype {
         MAT_DTYPE_Q4_G32 => {
-            matches!(cols, 1536 | 2048 | 2560) || (cols >= 4096 && cols.is_multiple_of(1024))
+            matches!(cols, 1536 | 2048 | 2560) || (cols >= 3072 && cols.is_multiple_of(1024))
         }
         MAT_DTYPE_Q3_G32 => matches!(cols, 1536 | 2048 | 2560),
         _ => false,
@@ -1902,6 +1902,9 @@ mod tests {
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2048, 1536));
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 6144, 2048));
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 10240, 2560));
+        assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 3072, 3072));
+        assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 14720, 3072));
+        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 256, 3072));
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 1536, 6144));
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2048, 4096));
         assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2560, 9216));
@@ -1912,6 +1915,7 @@ mod tests {
         assert!(should_stripe_mat(MAT_DTYPE_Q3_G32, 2048, 1536));
         assert!(should_stripe_mat(MAT_DTYPE_Q3_G32, 6144, 2048));
         assert!(should_stripe_mat(MAT_DTYPE_Q3_G32, 10240, 2560));
+        assert!(!should_stripe_mat(MAT_DTYPE_Q3_G32, 3072, 3072));
         assert!(!should_stripe_mat(MAT_DTYPE_Q3_G32, 2560, 4096));
         assert!(!should_stripe_mat(MAT_DTYPE_Q3_G32, 2560, 10240));
         assert!(!should_stripe_mat(MAT_DTYPE_Q2_G32, 6144, 2048));

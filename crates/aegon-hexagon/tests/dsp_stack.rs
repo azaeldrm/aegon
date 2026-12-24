@@ -122,6 +122,10 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         ("dory2_gdp_head_m3_dv32_batch", 3584),
         ("run_dory2_conv_silu_slice", 512),
         ("run_dory2_cond_range", 1024),
+        ("dory2_relu2_quant_q4st_range", 2048),
+        ("q4st_3072_2x4_blk32", 2560),
+        ("q4st_3072_2x2_blk32", 2048),
+        ("q4st_3072_4x1_blk32", 2048),
     ] {
         let f = funcs
             .get(name)

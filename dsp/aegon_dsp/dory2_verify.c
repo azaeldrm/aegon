@@ -957,6 +957,167 @@ static void test_dory2_step_hmx_and_fallbacks(void) {
     free(out_b4_off); free(out_b4_on); free(out_f16_hvx); free(out_f16_hmx);
 }
 
+static void test_q4_stripe_3072_bit_exact(void) {
+    const uint32_t cols = 3072u;
+    const uint32_t q_stride = cols >> 1;
+    const uint32_t n_groups = cols >> 5;
+    const uint32_t rows_list[] = { 1u, 2u, 3u, 5u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 97u };
+    const uint32_t batches[]   = { 1u, 2u, 3u, 4u, 5u, 8u };
+    const uint32_t max_b = 8u;
+    uint64_t total_vals = 0ULL;
+
+    float *x_all = (float *)xalloc_aligned(128u, (size_t)max_b * cols * sizeof(float));
+    for (uint32_t ri = 0u; ri < (uint32_t)(sizeof(rows_list) / sizeof(rows_list[0])); ri++) {
+        uint32_t rows = rows_list[ri];
+        size_t q_bytes = (size_t)rows * q_stride;
+        size_t sc_bytes = (size_t)rows * n_groups * sizeof(uint16_t);
+        uint8_t *qs_leg = (uint8_t *)xalloc_aligned(128u, q_bytes);
+        uint8_t *qs_str = (uint8_t *)xalloc_aligned(128u, q_bytes);
+        uint16_t *sc    = (uint16_t *)xalloc_aligned(128u, sc_bytes);
+        float *y_ref    = (float *)xalloc_aligned(128u, (size_t)max_b * rows * sizeof(float));
+        float *y_got    = (float *)xalloc_aligned(128u, (size_t)max_b * rows * sizeof(float));
+
+        for (uint32_t mode = 0u; mode < 4u; mode++) {
+            rng_t st = { 0x30720000ULL + (uint64_t)ri * 131ULL + (uint64_t)mode * 17ULL };
+            if (mode == 0u) {
+                for (size_t i = 0u; i < q_bytes; i++) qs_leg[i] = (uint8_t)(rng_u32(&st) & 0xffu);
+                for (size_t i = 0u; i < (size_t)rows * n_groups; i++) sc[i] = f32_to_f16_bits(rng_f32(&st, 0.08f));
+                for (size_t i = 0u; i < (size_t)max_b * cols; i++) x_all[i] = rng_f32(&st, 1.4f);
+            } else if (mode == 1u) {
+                memset(qs_leg, 0x00, q_bytes);
+                for (size_t i = 0u; i < (size_t)rows * n_groups; i++) {
+                    float s = ((i & 3u) == 0u) ? 0.0f : (((i & 1u) ? 1.0f : -1.0f) * 0.02f * (float)((i % 7u) + 1u));
+                    sc[i] = f32_to_f16_bits(s);
+                }
+                for (uint32_t t = 0u; t < max_b; t++) {
+                    for (uint32_t c = 0u; c < cols; c++) x_all[(size_t)t * cols + c] = 127.0f * (float)(t + 1u);
+                }
+            } else if (mode == 2u) {
+                memset(qs_leg, 0xFF, q_bytes);
+                for (size_t i = 0u; i < (size_t)rows * n_groups; i++) {
+                    float s = ((i % 5u) == 0u) ? 0.0f : ((i & 1u) ? -0.25f : 0.125f);
+                    sc[i] = f32_to_f16_bits(s);
+                }
+                for (uint32_t t = 0u; t < max_b; t++) {
+                    for (uint32_t c = 0u; c < cols; c++) x_all[(size_t)t * cols + c] = -127.0f * (float)(t + 1u);
+                }
+            } else {
+                for (size_t i = 0u; i < q_bytes; i++) qs_leg[i] = (((i ^ (i >> 4)) & 1u) != 0u) ? 0x0Fu : 0xF0u;
+                for (size_t i = 0u; i < (size_t)rows * n_groups; i++) {
+                    float s = ((i % 11u) == 0u) ? 0.0f : ((i & 2u) ? 0.5f : -0.375f);
+                    sc[i] = f32_to_f16_bits(s);
+                }
+                for (uint32_t t = 0u; t < max_b; t++) {
+                    for (uint32_t c = 0u; c < cols; c++) {
+                        uint32_t g = c >> 5;
+                        x_all[(size_t)t * cols + c] = (((g + t) % 7u) == 0u) ? 0.0f : (((c + t) & 1u) ? 127.0f : -127.0f);
+                    }
+                }
+            }
+
+            q4_stripe_rearrange_weights(qs_str, qs_leg, rows, cols);
+            for (uint32_t t = 0u; t < max_b; t++) {
+                dispatch_quant_act_ex(x_all + (size_t)t * cols, cols, QMASK_Q4, 0u);
+                dory2_run_mat(MAT_DTYPE_Q4_G32, 0u, qs_leg, NULL, sc, rows, cols, 1u, y_ref + (size_t)t * rows);
+            }
+            dispatch_q4_stripe_quant_xb(x_all, max_b, cols);
+
+            for (uint32_t bi = 0u; bi < (uint32_t)(sizeof(batches) / sizeof(batches[0])); bi++) {
+                uint32_t batch = batches[bi];
+                memset(y_got, 0xA5, (size_t)batch * rows * sizeof(float));
+                run_q4_stripe_gemm_batch_range_core(
+                    qs_str, sc, (const uint8_t *)g_ctx.xb_lohi_st_vtcm, XB_LOHI_STRIDE_BYTES,
+                    g_xb_sc, g_xb_sum, y_got, rows, 0u, rows, cols, batch, &g_q4st_scratch[0]
+                );
+                if (memcmp(y_ref, y_got, (size_t)batch * rows * sizeof(float)) != 0) {
+                    fprintf(stderr, "FAIL: q4_stripe_3072 full mismatch rows=%u mode=%u B=%u\n", rows, mode, batch);
+                    exit(36);
+                }
+
+                memset(y_got, 0x5A, (size_t)batch * rows * sizeof(float));
+                uint32_t chunk = (rows + 3u) / 4u;
+                for (uint32_t tid = 0u; tid < 4u; tid++) {
+                    uint32_t r0 = tid * chunk;
+                    uint32_t r1 = r0 + chunk;
+                    if (r0 >= rows) continue;
+                    if (r1 > rows) r1 = rows;
+                    run_q4_stripe_gemm_batch_range_core(
+                        qs_str, sc, (const uint8_t *)g_ctx.xb_lohi_st_vtcm, XB_LOHI_STRIDE_BYTES,
+                        g_xb_sc, g_xb_sum, y_got, rows, r0, r1, cols, batch, &g_q4st_scratch[tid]
+                    );
+                }
+                if (memcmp(y_ref, y_got, (size_t)batch * rows * sizeof(float)) != 0) {
+                    fprintf(stderr, "FAIL: q4_stripe_3072 4thr mismatch rows=%u mode=%u B=%u\n", rows, mode, batch);
+                    exit(37);
+                }
+                total_vals += 2ULL * (uint64_t)batch * rows;
+            }
+        }
+        free(qs_leg); free(qs_str); free(sc); free(y_ref); free(y_got);
+    }
+    free(x_all);
+    printf("PASS: q4_stripe_3072 bit-exact (%llu values across 12 row counts x 4 modes x 6 batches, 0 differing bits)\n",
+           (unsigned long long)total_vals);
+}
+
+static void test_dory2_relu2_quant_q4st_exact(void) {
+    const uint32_t dims[] = { 4096u, 12288u };
+    for (uint32_t di = 0u; di < 2u; di++) {
+        uint32_t cols = dims[di];
+        uint32_t rows = 64u;
+        uint32_t n_groups = cols >> 5;
+        uint32_t pad_g = (n_groups + 63u) & ~63u;
+        size_t xb_bytes = (size_t)(cols >> 8) * 256u;
+        rng_t st = { 0x99887766ULL + di * 997ULL };
+
+        float *x_src = (float *)xalloc_aligned(128u, (size_t)cols * sizeof(float));
+        float *x_ref = (float *)xalloc_aligned(128u, (size_t)cols * sizeof(float));
+        for (uint32_t i = 0u; i < cols; i++) {
+            float v = rng_f32(&st, 3.0f);
+            if ((i % 13u) == 0u) v = 0.0f;
+            x_src[i] = v;
+            x_ref[i] = v;
+        }
+
+        uint8_t *qs = (uint8_t *)xalloc_aligned(128u, (size_t)rows * (cols >> 1));
+        uint16_t *sc = (uint16_t *)xalloc_aligned(128u, (size_t)rows * n_groups * sizeof(uint16_t));
+        for (size_t i = 0u; i < (size_t)rows * (cols >> 1); i++) qs[i] = (uint8_t)(rng_u32(&st) & 0xffu);
+        for (size_t i = 0u; i < (size_t)rows * n_groups; i++) sc[i] = f32_to_f16_bits(rng_f32(&st, 0.04f));
+
+        uint8_t *xb_ref = (uint8_t *)xalloc_aligned(128u, xb_bytes);
+        uint16_t sc_ref[512];
+        int32_t sum_ref[512];
+        float *y_ref = (float *)xalloc_aligned(128u, (size_t)rows * sizeof(float));
+        float *y_got = (float *)xalloc_aligned(128u, (size_t)rows * sizeof(float));
+
+        dory2_run_cond_relu2(x_ref, 1u, cols);
+        dispatch_q4_stripe_quant_xb(x_ref, 1u, cols);
+        memcpy(xb_ref, g_ctx.xb_lohi_st_vtcm, xb_bytes);
+        memcpy(sc_ref, g_xb_sc[0], (size_t)pad_g * sizeof(uint16_t));
+        memcpy(sum_ref, g_xb_sum[0], (size_t)pad_g * sizeof(int32_t));
+        dispatch_q4_stripe_gemm_b(qs, sc, rows, cols, 1u, y_ref);
+
+        memset(g_ctx.xb_lohi_st_vtcm, 0x5A, xb_bytes);
+        memset(g_xb_sc[0], 0x5A, (size_t)pad_g * sizeof(uint16_t));
+        memset(g_xb_sum[0], 0x5A, (size_t)pad_g * sizeof(int32_t));
+        dory2_run_cond_relu2_quant_q4st(x_src, cols);
+        if (memcmp(xb_ref, g_ctx.xb_lohi_st_vtcm, xb_bytes) != 0
+            || memcmp(sc_ref, g_xb_sc[0], (size_t)pad_g * sizeof(uint16_t)) != 0
+            || memcmp(sum_ref, g_xb_sum[0], (size_t)pad_g * sizeof(int32_t)) != 0) {
+            fprintf(stderr, "FAIL: dory2_relu2_quant_q4st buffer mismatch cols=%u\n", cols);
+            exit(38);
+        }
+        dispatch_q4_stripe_gemm_b(qs, sc, rows, cols, 1u, y_got);
+        if (memcmp(y_ref, y_got, (size_t)rows * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL: dory2_relu2_quant_q4st gemm mismatch cols=%u\n", cols);
+            exit(39);
+        }
+
+        free(x_src); free(x_ref); free(qs); free(sc); free(xb_ref); free(y_ref); free(y_got);
+    }
+    printf("PASS: dory2_relu2_quant_q4st exact match (cols=4096,12288, 0 differing bits)\n");
+}
+
 int main(void) {
     uint32_t init_in[4] = { 4u, 8u * 1024u * 1024u, 0u, 0u };
     uint64_t init_out[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
@@ -988,11 +1149,16 @@ int main(void) {
     test_q4_shape("ad_up", 3072u, 256u, 1u, 0u, 0x8003ULL);
     test_q4_shape("ad_up", 3072u, 256u, 4u, 0u, 0x8004ULL);
     test_q4_shape("gdp_in", 14720u, 3072u, 1u, 0u, 0x8005ULL);
+    test_q4_shape("gdp_in_st", 14720u, 3072u, 1u, 1u, 0x8005ULL);
     test_q4_shape("gdp_out", 3072u, 3072u, 4u, 0u, 0x8006ULL);
+    test_q4_shape("gdp_out_st", 3072u, 3072u, 4u, 1u, 0x8006ULL);
     test_q4_shape("ffn_up", 12288u, 3072u, 1u, 0u, 0x8007ULL);
+    test_q4_shape("ffn_up_st", 12288u, 3072u, 1u, 1u, 0x8007ULL);
     test_q4_shape("ffn_down", 3072u, 12288u, 1u, 1u, 0x8008ULL);
     test_q4_shape("ffn_down", 3072u, 12288u, 4u, 1u, 0x8009ULL);
 
+    test_q4_stripe_3072_bit_exact();
+    test_dory2_relu2_quant_q4st_exact();
     test_dory2_step_hmx_and_fallbacks();
 
     aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(5, 0, 0), NULL);
