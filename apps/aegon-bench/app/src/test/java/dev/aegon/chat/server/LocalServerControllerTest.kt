@@ -5,12 +5,6 @@ import dev.aegon.chat.engine.ChatEngine
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.GenerationEvent
 import dev.aegon.chat.engine.ImagePixels
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -27,6 +21,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LocalServerControllerTest {

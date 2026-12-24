@@ -65,7 +65,7 @@ CHATML_HERMES_TEMPLATE = r"""{%- if tools %}
 
 
 class GenerationExtension(Extension):
-    tags = {"generation"}
+    tags = frozenset({"generation"})
 
     def parse(self, parser):
         lineno = next(parser.stream).lineno

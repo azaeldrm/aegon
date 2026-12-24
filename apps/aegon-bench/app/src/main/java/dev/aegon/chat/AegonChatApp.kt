@@ -53,10 +53,6 @@ import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.CachedActiveModelPreference
 import dev.aegon.chat.settings.SettingsStore
 import dev.aegon.chat.settings.ThemeMode
-import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
-import java.io.InputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -76,6 +72,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
 
 data class ImportTransferProgress(
   val fileName: String,
@@ -356,7 +356,7 @@ class AegonChatApp : Application() {
   fun adbPushHintPath(): String {
     val extModels = externalDevDir?.let { File(it, "models") }
     return extModels?.absolutePath
-      ?: "/sdcard/Android/data/${packageName}/files/models"
+      ?: "/sdcard/Android/data/$packageName/files/models"
   }
 
   private suspend fun makeRoomForBench(): Boolean {

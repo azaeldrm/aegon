@@ -15,7 +15,8 @@ internal object BenchFakes {
     val steps = (0 until BenchPlan.OUTPUT_TOKENS - 1).map { i -> 1 + 0.05 * Math.sin((i + wave) / 5.0) - 0.06 * Math.cos(i / 17.0) }
     val scale = steps.size / steps.sum()
     var at = 0.0
-    val times = listOf(0L) + steps.map { s -> at += s * scale * step; at.toLong() }
+    val times = listOf(0L) + steps.map { s -> at += s * scale * step
+      at.toLong() }
     return BenchMeasurement(
       loadNs = (load * 1e9).toLong(),
       promptNs = ((firstToken - load - 0.002) * 1e9).toLong(),
@@ -46,6 +47,7 @@ internal object BenchFakes {
 
 internal class FakeProbe : DeviceProbe {
   @Volatile var temp: Double? = 30.0
+
   @Volatile var memory: ProcessMemory? = ProcessMemory(500_000_000L, 4_000_000_000L)
   override fun memory() = memory
   override fun batteryTempC() = temp

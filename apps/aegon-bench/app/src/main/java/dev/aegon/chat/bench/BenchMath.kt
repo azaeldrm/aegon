@@ -11,7 +11,13 @@ data class SpeedAxis(val low: Double, val high: Double) {
 
   fun label(value: Double): String {
     val step = (high - low) / 2
-    val decimals = if (step >= 0.999) 0 else if (step >= 0.0999) 1 else 2
+    val decimals = if (step >= 0.999) {
+      0
+    } else if (step >= 0.0999) {
+      1
+    } else {
+      2
+    }
     return "%.${decimals}f".format(java.util.Locale.US, value)
   }
 

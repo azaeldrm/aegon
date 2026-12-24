@@ -308,6 +308,7 @@ class BenchScreensTest {
   @Test
   fun processorsHaveTheColoursOfTheWebsite() {
     var seen = emptyMap<BenchProcessor, Color>()
+
     @Composable fun Look(dark: Boolean) = AegonTheme(darkTheme = dark) {
       seen = BenchProcessor.entries.associateWith { it.color }
     }

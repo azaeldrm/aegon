@@ -3,10 +3,13 @@ package dev.aegon.chat.bench
 class BenchTrace(val outputTokens: Int = BenchPlan.OUTPUT_TOKENS) {
   @Volatile var startNs: Long = 0L
     private set
+
   @Volatile var loadedNs: Long = 0L
     private set
+
   @Volatile var promptStartNs: Long = 0L
     private set
+
   @Volatile var tokenCount: Int = 0
     private set
 

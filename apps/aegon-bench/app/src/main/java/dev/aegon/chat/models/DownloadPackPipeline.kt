@@ -1,9 +1,9 @@
 package dev.aegon.chat.models
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlinx.coroutines.CancellationException
 
 fun interface ModelDownloadRunner {
   fun download(

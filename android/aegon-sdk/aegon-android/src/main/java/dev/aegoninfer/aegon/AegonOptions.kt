@@ -4,8 +4,10 @@ package dev.aegoninfer.aegon
 public enum class SpeculativeMode(public val nativeCode: Int) {
     /** Engine: fall back to read-only `AEGON_SPECULATIVE` env (else ON). Session: inherit engine setting. */
     DEFAULT(0),
+
     /** Explicitly enable speculative decoding. */
     ON(1),
+
     /** Explicitly disable speculative decoding. */
     OFF(2),
 }

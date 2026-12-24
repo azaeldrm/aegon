@@ -8,4 +8,4 @@ include = [
 
 [lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "RUF"]
-ignore = ["RUF001", "RUF005", "SIM108"]
+ignore = ["E501", "RUF001", "RUF005", "SIM108"]

@@ -8,12 +8,6 @@ import android.os.PowerManager
 import androidx.test.core.app.ApplicationProvider
 import dev.aegon.chat.AegonChatApp
 import dev.aegon.chat.service.LocalServerService
-import java.io.File
-import java.io.OutputStreamWriter
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -31,6 +25,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowPowerManager
+import java.io.File
+import java.io.OutputStreamWriter
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = AegonChatApp::class)

@@ -537,36 +537,38 @@ private fun ChatTopBar(
         active = true,
         onClick = onOpenBackends,
       )
-    } else when (engineStatus) {
-      ChatEngineStatus.Idle -> BackendPill(
-        backend = if (activeModel == null) "IDLE" else settings.backend.name,
-        onClick = onOpenBackends,
-      )
-      is ChatEngineStatus.Loading -> BackendPill(
-        backend = engineStatus.backend.name,
-        note = "loading",
-        active = true,
-        onClick = onOpenBackends,
-      )
-      is ChatEngineStatus.Ready -> BackendPill(
-        backend = engineStatus.backend.name,
-        rate = lastRate,
-        active = true,
-        onClick = onOpenBackends,
-      )
-      is ChatEngineStatus.Generating -> BackendPill(
-        backend = engineStatus.backend.name,
-        rate = engineStatus.tokensPerSec,
-        rateLive = true,
-        active = true,
-        onClick = onOpenBackends,
-      )
-      is ChatEngineStatus.Error -> BackendPill(
-        backend = settings.backend.name,
-        note = "error",
-        isError = true,
-        onClick = onOpenBackends,
-      )
+    } else {
+      when (engineStatus) {
+        ChatEngineStatus.Idle -> BackendPill(
+          backend = if (activeModel == null) "IDLE" else settings.backend.name,
+          onClick = onOpenBackends,
+        )
+        is ChatEngineStatus.Loading -> BackendPill(
+          backend = engineStatus.backend.name,
+          note = "loading",
+          active = true,
+          onClick = onOpenBackends,
+        )
+        is ChatEngineStatus.Ready -> BackendPill(
+          backend = engineStatus.backend.name,
+          rate = lastRate,
+          active = true,
+          onClick = onOpenBackends,
+        )
+        is ChatEngineStatus.Generating -> BackendPill(
+          backend = engineStatus.backend.name,
+          rate = engineStatus.tokensPerSec,
+          rateLive = true,
+          active = true,
+          onClick = onOpenBackends,
+        )
+        is ChatEngineStatus.Error -> BackendPill(
+          backend = settings.backend.name,
+          note = "error",
+          isError = true,
+          onClick = onOpenBackends,
+        )
+      }
     }
   }
 }

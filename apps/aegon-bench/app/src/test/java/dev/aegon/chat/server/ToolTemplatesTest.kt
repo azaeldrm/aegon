@@ -187,7 +187,7 @@ class ToolTemplatesTest {
       ChatTemplateFamily.GEMMA4 to ("<|tool_call>call:" to "<|tool_call>call:get_weather{"),
       ChatTemplateFamily.CHATML to (
         "<tool_call>\n{\"name\": \"" to "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": "
-      ),
+        ),
     )
 
     for ((family, pair) in expectedPrefixes) {

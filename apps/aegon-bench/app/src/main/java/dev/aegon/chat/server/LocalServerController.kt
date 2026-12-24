@@ -2,8 +2,6 @@ package dev.aegon.chat.server
 
 import dev.aegon.chat.engine.ChatEngine
 import dev.aegon.chat.settings.AppSettings
-import java.io.IOException
-import java.net.BindException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +12,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.IOException
+import java.net.BindException
 
 internal sealed interface LocalServerState {
   data object Stopped : LocalServerState

@@ -162,7 +162,13 @@ fun AegonButton(
       .then(if (border != null) Modifier.border(border, shape) else Modifier)
       .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
       .defaultMinSize(minWidth = 48.dp, minHeight = if (small) 34.dp else 42.dp)
-      .padding(horizontal = if (kind == ButtonKind.GHOST) 10.dp else if (small) 12.dp else 16.dp, vertical = 6.dp),
+      .padding(horizontal = if (kind == ButtonKind.GHOST) {
+        10.dp
+      } else if (small) {
+        12.dp
+      } else {
+        16.dp
+      }, vertical = 6.dp),
     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     verticalAlignment = Alignment.CenterVertically,
   ) {

@@ -13,7 +13,8 @@ class BenchSessionTest {
   private fun open(hasDraftModel: Boolean, attaches: Boolean = true) = openBenchSession(
     hasDraftModel = hasDraftModel,
     create = { speculative -> next++.also { calls += "create $it speculative=$speculative" } },
-    attach = { calls += "attach $it"; attaches },
+    attach = { calls += "attach $it"
+      attaches },
     destroy = { calls += "destroy $it" },
   )
 

@@ -11,10 +11,6 @@ import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.MiniJsonValue
 import dev.aegon.chat.settings.AppSettings
-import java.io.File
-import java.security.SecureRandom
-import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +25,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal data class QueueLimits(
   val maxWaiting: Int = 4,

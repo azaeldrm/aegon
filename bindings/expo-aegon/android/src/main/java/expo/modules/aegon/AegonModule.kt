@@ -423,11 +423,11 @@ class AegonModule : Module() {
     }
 
     AsyncFunction("generate") {
-      sessionId: String,
-      prompt: String,
-      maxNewTokens: Int,
-      requestId: String,
-      promise: Promise ->
+        sessionId: String,
+        prompt: String,
+        maxNewTokens: Int,
+        requestId: String,
+        promise: Promise ->
 
       val cancelFlag = AtomicBoolean(false)
       val previousFlag = activeCancellations.put(sessionId, cancelFlag)
@@ -451,12 +451,12 @@ class AegonModule : Module() {
     }
 
     AsyncFunction("generateMultimodal") {
-      sessionId: String,
-      prompt: String,
-      images: List<Map<String, Any?>>,
-      maxNewTokens: Int,
-      requestId: String,
-      promise: Promise ->
+        sessionId: String,
+        prompt: String,
+        images: List<Map<String, Any?>>,
+        maxNewTokens: Int,
+        requestId: String,
+        promise: Promise ->
 
       val context = try {
         requireContext()
@@ -528,11 +528,11 @@ class AegonModule : Module() {
     }
 
     AsyncFunction("packFile") {
-      inputPath: String,
-      outputPath: String,
-      options: Map<String, Any?>?,
-      requestId: String,
-      promise: Promise ->
+        inputPath: String,
+        outputPath: String,
+        options: Map<String, Any?>?,
+        requestId: String,
+        promise: Promise ->
 
       val cancelFlag = AtomicBoolean(false)
       activePackCancellations[requestId] = cancelFlag

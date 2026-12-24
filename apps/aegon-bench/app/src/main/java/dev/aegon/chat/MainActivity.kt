@@ -49,9 +49,9 @@ import dev.aegon.chat.ui.LocalServerSnippets
 import dev.aegon.chat.ui.ModelsActions
 import dev.aegon.chat.ui.ModelsPage
 import dev.aegon.chat.ui.ModelsScreen
-import dev.aegon.chat.ui.TransferSection
 import dev.aegon.chat.ui.SettingsActions
 import dev.aegon.chat.ui.SettingsScreen
+import dev.aegon.chat.ui.TransferSection
 import dev.aegon.chat.ui.components.AegonSheet
 import dev.aegon.chat.ui.theme.AegonTheme
 import java.io.File
@@ -160,7 +160,7 @@ class MainActivity : ComponentActivity() {
           uriForFile = { captureFile ->
             FileProvider.getUriForFile(
               this@MainActivity,
-              "${packageName}.fileprovider",
+              "$packageName.fileprovider",
               captureFile,
             )
           },
@@ -334,7 +334,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                   active.hasVision
                 }
-              )
+                )
               val waitingForLocalServer = gateOwner == EngineOwner.SERVER &&
                 messages.lastOrNull()?.let { it.role == ChatRole.ASSISTANT && it.isStreaming } == true &&
                 engineStatus !is ChatEngineStatus.Loading &&

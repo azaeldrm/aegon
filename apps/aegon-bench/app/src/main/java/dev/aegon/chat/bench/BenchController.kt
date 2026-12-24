@@ -73,6 +73,7 @@ class BenchController internal constructor(
   val state: StateFlow<BenchState> = _state.asStateFlow()
 
   @Volatile private var stop: Stop? = null
+
   @Volatile private var skipCooling = false
   private val gateWaitLock = Any()
   private var gateWaitJob: Job? = null

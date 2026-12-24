@@ -16,6 +16,7 @@ public class AegonSession internal constructor(
 ) : Closeable {
     private val stateLock = Any()
     private var nativeHandle: Long = sessionPtr
+
     @Volatile
     private var closed: Boolean = (sessionPtr == 0L)
     private var inFlight: Int = 0

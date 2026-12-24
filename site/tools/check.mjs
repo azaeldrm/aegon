@@ -226,7 +226,7 @@ cases.push(["ripple ends before the next one", async () => {
     const c = document.querySelector(".ripple"), still = [];
     const copy = new OffscreenCanvas(c.width, c.height).getContext("2d", { willReadFrequently: true });
     for (let ms = 100; ms <= 9200; ms += 100) {
-      stepTo(ms);
+      window.stepTo(ms);
       copy.clearRect(0, 0, c.width, c.height); copy.drawImage(c, 0, 0);
       if (!copy.getImageData(0, 0, c.width, c.height).data.some((v) => v)) still.push(ms);
     }

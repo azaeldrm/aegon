@@ -39,8 +39,11 @@ import kotlinx.coroutines.launch
 class ModelTransferService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var transferJob: Job? = null
+
   @Volatile private var activeControl: PipelineControl? = null
+
   @Volatile private var activeStartId: Int = 0
+
   @Volatile private var currentProgress: PipelineProgress? = null
   private var wakeLock: PowerManager.WakeLock? = null
   private var lastNotifUpdateNs: Long = 0L

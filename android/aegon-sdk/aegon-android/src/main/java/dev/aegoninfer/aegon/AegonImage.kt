@@ -36,7 +36,7 @@ public data class AegonImage @JvmOverloads constructor(
         val minRequiredBytes = effectiveStride * (height.toLong() - 1L) + rowBytes
         require(rgb.size.toLong() >= minRequiredBytes) {
             "rgb buffer length (${rgb.size}) is smaller than required $minRequiredBytes bytes " +
-                "(${width}x${height}, stride=$effectiveStride)"
+                "(${width}x$height, stride=$effectiveStride)"
         }
         require(maxTokens >= 0) { "maxTokens must be >= 0, got $maxTokens" }
     }

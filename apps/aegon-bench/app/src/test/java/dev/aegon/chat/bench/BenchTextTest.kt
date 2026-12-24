@@ -27,8 +27,11 @@ class BenchTextTest {
   @Test
   fun failuresAreSaidInPlainWords() {
     val notLoaded = BenchTrace()
-    val loaded = BenchTrace().apply { onStart(1); onLoaded(2) }
-    val writing = BenchTrace().apply { onStart(1); onLoaded(2); onToken(3) }
+    val loaded = BenchTrace().apply { onStart(1)
+      onLoaded(2) }
+    val writing = BenchTrace().apply { onStart(1)
+      onLoaded(2)
+      onToken(3) }
     fun said(e: Throwable, trace: BenchTrace) = BenchText.failure(e, trace).message
     val engine = AegonNativeException(-99, "dsp says no")
     assertEquals("Could not load this model", said(engine, notLoaded))
@@ -89,7 +92,8 @@ class BenchTextTest {
     val pieces = mutableListOf<String>()
     val prompt = BenchPrompt.tokens { text ->
       pieces.clear()
-      text.split(" ").forEachIndexed { i, word -> pieces += word; if (i % 3 == 0) pieces += "" }
+      text.split(" ").forEachIndexed { i, word -> pieces += word
+        if (i % 3 == 0) pieces += "" }
       pieces.indices.toList().toIntArray()
     }
     assertEquals(512, prompt.size)

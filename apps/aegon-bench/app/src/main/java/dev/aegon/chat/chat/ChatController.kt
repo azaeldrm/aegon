@@ -127,6 +127,7 @@ class ChatController internal constructor(
   private var lastChatGateUseCount: Long? = null
 
   private var generationJob: Job? = null
+
   @Volatile private var activeTurnCancelFlag: AtomicBoolean? = null
   private var loadedConfig: LoadedConfig? = null
   private var lastLoadMs: Long? = null

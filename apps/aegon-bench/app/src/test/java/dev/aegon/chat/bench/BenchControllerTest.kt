@@ -80,7 +80,8 @@ class BenchControllerTest {
   fun chatsModelIsFreedBeforeTheFirstTest() = runTest {
     val order = mutableListOf<String>()
     lateinit var s: Setup
-    s = Setup(this) { order += "room ${s.engine.tested.size}"; true }
+    s = Setup(this) { order += "room ${s.engine.tested.size}"
+      true }
     s.engine.onTest = { order += it.id }
     s.controller.start(model, setOf(BenchProcessor.VULKAN))
     advanceUntilIdle()

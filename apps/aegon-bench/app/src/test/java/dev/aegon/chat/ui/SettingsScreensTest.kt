@@ -16,6 +16,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
 import dev.aegon.chat.AegonChatApp
 import dev.aegon.chat.R
 import dev.aegon.chat.engine.Backend
@@ -24,7 +25,6 @@ import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.ThemeMode
 import dev.aegon.chat.ui.components.SheetShape
 import dev.aegon.chat.ui.theme.Aegon
-import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
