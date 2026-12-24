@@ -571,16 +571,35 @@ static void run_conv_silu_batch_slice(uint32_t tid) {
     float *snap_base = cj->snap_conv_base;
     uint32_t snap_stride = cj->snap_conv_stride_f32;
     uint32_t qkv_al = (((uintptr_t)qkv_b) & 127u) == 0u && (dim & 31u) == 0u;
+    uint32_t stride_b = dim * 4u;
 
     uint32_t c = c0;
+    if (c + 32u <= c1 && batch >= 4u && stride_b <= 65535u) {
+        l2fetch_2d(qkv_b + c, 128u, stride_b, batch);
+    }
     for (; c + 32u <= c1; c += 32u) {
+        if (c + 64u <= c1 && batch >= 4u && stride_b <= 65535u) {
+            l2fetch_2d(qkv_b + c + 32u, 128u, stride_b, batch);
+        }
         HVX_Vector vw0, vw1, vw2, vw3;
         hvx_load_conv4_weights(w + (c << 2), &vw0, &vw1, &vw2, &vw3);
         HVX_Vector a0 = hvx_load_unaligned(h0 + c);
         HVX_Vector a1 = hvx_load_unaligned(h1 + c);
         HVX_Vector a2 = hvx_load_unaligned(h2 + c);
-        if (qkv_al) {
-            for (uint32_t t = 0; t < batch; t++) {
+        if (qkv_al && snap_base == NULL) {
+            float *col = qkv_b + c;
+            for (uint32_t t = 0u; t < batch; t++) {
+                HVX_Vector *vp = (HVX_Vector *)(col + (size_t)t * dim);
+                HVX_Vector a3 = *vp;
+                HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw0, a0), Q6_Vqf32_vmpy_VsfVsf(vw1, a1)),
+                    Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw2, a2), Q6_Vqf32_vmpy_VsfVsf(vw3, a3))
+                );
+                *vp = hvx_silu_fast(Q6_Vsf_equals_Vqf32(s));
+                a0 = a1; a1 = a2; a2 = a3;
+            }
+        } else if (qkv_al) {
+            for (uint32_t t = 0u; t < batch; t++) {
                 HVX_Vector *vp = (HVX_Vector *)(qkv_b + (size_t)t * dim + c);
                 HVX_Vector a3 = *vp;
                 HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(
@@ -589,7 +608,7 @@ static void run_conv_silu_batch_slice(uint32_t tid) {
                 );
                 *vp = hvx_silu_fast(Q6_Vsf_equals_Vqf32(s));
                 a0 = a1; a1 = a2; a2 = a3;
-                if (__builtin_expect(snap_base != NULL && t + 1u < batch, 0)) {
+                if (t + 1u < batch) {
                     float *sh = snap_base + (size_t)t * snap_stride;
                     hvx_store_unaligned(sh + c, a0);
                     hvx_store_unaligned(sh + dim + c, a1);
@@ -597,7 +616,7 @@ static void run_conv_silu_batch_slice(uint32_t tid) {
                 }
             }
         } else {
-            for (uint32_t t = 0; t < batch; t++) {
+            for (uint32_t t = 0u; t < batch; t++) {
                 float *fp = qkv_b + (size_t)t * dim + c;
                 HVX_Vector a3 = hvx_load_unaligned(fp);
                 HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(

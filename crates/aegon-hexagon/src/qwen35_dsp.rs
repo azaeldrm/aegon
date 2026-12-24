@@ -7062,7 +7062,7 @@ impl Qwen35HexagonSession {
         let mut chunk_ropes = vec![[0u32; 3]; prefill_b];
         let mut dummy_in = 0u32;
         let mut dummy_out = 0u32;
-        let mut stats = [0u64; 13];
+        let mut stats = [0u64; 17];
         let prof_enabled = crate::dense_profile_enabled();
         let mut prof_chunks = 0usize;
         let mut prof_slabs_wall = std::time::Duration::ZERO;
@@ -7071,6 +7071,7 @@ impl Qwen35HexagonSession {
         let mut prof_hmx_ran = 0u64;
         let mut prof_hmx_fb = 0u64;
         let mut prof_attn_sub = [0u64; 4];
+        let mut prof_dn_sub = [0u64; 4];
 
         let mut offset = 0usize;
         let pinned_now = self.pinned_bytes();
@@ -7185,6 +7186,7 @@ impl Qwen35HexagonSession {
                     prof_hmx_fb += stats[8];
                     for k in 0..4 {
                         prof_attn_sub[k] += stats[9 + k];
+                        prof_dn_sub[k] += stats[13 + k];
                     }
                 }
                 h_in_b[..b * hs].copy_from_slice(&h_out_b[..b * hs]);
@@ -7307,6 +7309,12 @@ impl Qwen35HexagonSession {
         if prof_enabled {
             let dsp_ms = crate::ticks_to_ms(prof_dsp_ticks);
             let wall_ms = prof_slabs_wall.as_secs_f64() * 1e3;
+            let [d_proj, d_ab, d_conv, d_rec] = prof_dn_sub.map(crate::ticks_to_ms);
+            let dn_detail = if prof_dn_sub.iter().any(|&v| v > 0) {
+                format!(" (proj={d_proj:.1} ab={d_ab:.1} conv={d_conv:.1} rec={d_rec:.1})")
+            } else {
+                String::new()
+            };
             let [a_exp, a_hmx, a_sm, a_rest] = prof_attn_sub.map(crate::ticks_to_ms);
             let attn_detail = if prof_attn_sub.iter().any(|&v| v > 0) {
                 format!(" (exp={a_exp:.1} hmx={a_hmx:.1} sm={a_sm:.1} rest={a_rest:.1})")
@@ -7314,7 +7322,7 @@ impl Qwen35HexagonSession {
                 String::new()
             };
             eprintln!(
-                "[qwen35-prefill n={} b={prefill_b} chunks={prof_chunks}] slabs={wall_ms:.1} (dsp={dsp_ms:.1} rpc={:.1}) ms | dsp: dn_sc={:.1} attn={:.1}{attn_detail} mlp={:.1} | hmx: ran={prof_hmx_ran} fallback={prof_hmx_fb}",
+                "[qwen35-prefill n={} b={prefill_b} chunks={prof_chunks}] slabs={wall_ms:.1} (dsp={dsp_ms:.1} rpc={:.1}) ms | dsp: dn_sc={:.1}{dn_detail} attn={:.1}{attn_detail} mlp={:.1} | hmx: ran={prof_hmx_ran} fallback={prof_hmx_fb}",
                 rows.len(),
                 (wall_ms - dsp_ms).max(0.0),
                 crate::ticks_to_ms(prof_sub_ticks[0]),

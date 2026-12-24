@@ -635,8 +635,8 @@ static int test_six_model_production_shapes_and_widths(void) {
     g8_sd.rms_norm_eps = 1e-6f;
     g8_sd.flags = QWEN35_SLAB_FLAG_KV_Q8;
     g8_sd.layers[0].is_full_attn = QWEN35_LAYER_FULL_ATTN;
-    uint64_t dummy_sub[3] = {0}, dummy_hmx[2] = {0}, dummy_asub[4] = {0};
-    int rc_ovf = run_qwen35_slab_batch_hmx_body(NULL, &g8_sd, 0u, 128u, NULL, NULL, dummy_sub, dummy_hmx, dummy_asub);
+    uint64_t dummy_sub[3] = {0}, dummy_hmx[2] = {0}, dummy_asub[4] = {0}, dummy_dsub[4] = {0};
+    int rc_ovf = run_qwen35_slab_batch_hmx_body(NULL, &g8_sd, 0u, 128u, NULL, NULL, dummy_sub, dummy_hmx, dummy_asub, dummy_dsub);
     if (rc_ovf != -3) {
         fprintf(stderr, "FAIL: Granite-8B B=128 expected -3 L2 overflow guard, got %d\n", rc_ovf);
         return 210;
@@ -2028,10 +2028,239 @@ static int test_fused_swiglu_q4_q3m_and_fallbacks(void) {
     return 0;
 }
 
+static int test_dn_shortconv_conv_zero_bit_exact(void) {
+    uint64_t rng = 0xD14E7A005C012345ULL;
+    uint64_t init_out[6] = {0};
+    if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0) return 800;
+
+    {
+        const uint32_t n_kh = 2u, n_vh = 4u, d_k = 128u, d_v = 128u, batch = 32u;
+        const uint32_t qk_dim = n_kh * d_k;
+        const uint32_t inner = n_vh * d_v;
+        const uint32_t qkv_dim = 2u * qk_dim + inner;
+        const uint32_t s_f32 = n_vh * d_k * d_v;
+
+        float *qkv = (float *)xalloc_aligned(128u, (size_t)batch * qkv_dim * 4u);
+        float *z   = (float *)xalloc_aligned(128u, (size_t)batch * inner * 4u);
+        float *ab_a = (float *)xalloc_aligned(128u, (size_t)batch * 64u * 4u);
+        float *ab_b = (float *)xalloc_aligned(128u, (size_t)batch * 64u * 4u);
+        float *ssm_a = (float *)xalloc_aligned(128u, n_vh * 4u);
+        float *dt_b  = (float *)xalloc_aligned(128u, n_vh * 4u);
+        float *norm  = (float *)xalloc_aligned(128u, d_v * 4u);
+        float *s0    = (float *)xalloc_aligned(128u, (size_t)s_f32 * 4u);
+        float *s_seq = (float *)xalloc_aligned(128u, (size_t)s_f32 * 4u);
+        float *s_vtcm = (float *)xalloc_aligned(128u, (size_t)s_f32 * 4u);
+        float *s_ddr  = (float *)xalloc_aligned(128u, (size_t)s_f32 * 4u);
+        float *y_seq  = (float *)xalloc_aligned(128u, (size_t)batch * inner * 4u);
+        float *y_vtcm = (float *)xalloc_aligned(128u, (size_t)batch * inner * 4u);
+        float *y_ddr  = (float *)xalloc_aligned(128u, (size_t)batch * inner * 4u);
+        float *sn_seq = (float *)xalloc_aligned(128u, (size_t)(batch - 1u) * s_f32 * 4u);
+        float *sn_bat = (float *)xalloc_aligned(128u, (size_t)(batch - 1u) * s_f32 * 4u);
+
+        for (size_t i = 0u; i < (size_t)batch * qkv_dim; i++) qkv[i] = rng_f32(&rng, 1.5f);
+        for (size_t i = 0u; i < (size_t)batch * inner; i++) z[i] = rng_f32(&rng, 2.0f);
+        for (size_t i = 0u; i < (size_t)batch * 64u; i++) {
+            ab_a[i] = rng_f32(&rng, 1.0f);
+            ab_b[i] = rng_f32(&rng, 1.0f);
+        }
+        for (uint32_t h = 0u; h < n_vh; h++) {
+            ssm_a[h] = -0.3f - 0.1f * (float)h;
+            dt_b[h] = rng_f32(&rng, 0.5f);
+        }
+        for (uint32_t i = 0u; i < d_v; i++) norm[i] = 1.0f + rng_f32(&rng, 0.2f);
+        for (size_t i = 0u; i < s_f32; i++) s0[i] = rng_f32(&rng, 0.5f);
+
+        for (uint32_t sig = 0u; sig < 2u; sig++) {
+            memcpy(s_seq, s0, (size_t)s_f32 * 4u);
+            for (uint32_t t = 0u; t < batch; t++) {
+                const float *qt = qkv + (size_t)t * qkv_dim;
+                g_ctx.job_kind = JOB_KIND_DELTANET;
+                g_ctx.dn_job.q_all = qt;
+                g_ctx.dn_job.k_all = qt + qk_dim;
+                g_ctx.dn_job.v_all = qt + 2u * qk_dim;
+                g_ctx.dn_job.z_all = z + (size_t)t * inner;
+                g_ctx.dn_job.alpha = ab_a + (size_t)t * 64u;
+                g_ctx.dn_job.beta_raw = ab_b + (size_t)t * 64u;
+                g_ctx.dn_job.ssm_a = ssm_a;
+                g_ctx.dn_job.ssm_dt_bias = dt_b;
+                g_ctx.dn_job.ssm_norm = norm;
+                g_ctx.dn_job.s_state = s_seq;
+                g_ctx.dn_job.y_out = y_seq + (size_t)t * inner;
+                g_ctx.dn_job.n_k_heads = n_kh;
+                g_ctx.dn_job.n_v_heads = n_vh;
+                g_ctx.dn_job.d_k = d_k;
+                g_ctx.dn_job.d_v = d_v;
+                g_ctx.dn_job.eps = 1e-6f;
+                g_ctx.dn_job.use_sigmoid_gate = sig;
+                dispatch_current_job();
+                if (t + 1u < batch) {
+                    memcpy(sn_seq + (size_t)t * s_f32, s_seq, (size_t)s_f32 * 4u);
+                }
+            }
+
+            memcpy(s_vtcm, s0, (size_t)s_f32 * 4u);
+            memset(sn_bat, 0, (size_t)(batch - 1u) * s_f32 * 4u);
+            g_ctx.job_kind = JOB_KIND_DELTANET_B;
+            g_ctx.dn_job.q_all = qkv;
+            g_ctx.dn_job.z_all = z;
+            g_ctx.dn_job.alpha = ab_a;
+            g_ctx.dn_job.beta_raw = ab_b;
+            g_ctx.dn_job.ssm_a = ssm_a;
+            g_ctx.dn_job.ssm_dt_bias = dt_b;
+            g_ctx.dn_job.ssm_norm = norm;
+            g_ctx.dn_job.s_state = s_vtcm;
+            g_ctx.dn_job.y_out = y_vtcm;
+            g_ctx.dn_job.n_k_heads = n_kh;
+            g_ctx.dn_job.n_v_heads = n_vh;
+            g_ctx.dn_job.d_k = d_k;
+            g_ctx.dn_job.d_v = d_v;
+            g_ctx.dn_job.eps = 1e-6f;
+            g_ctx.dn_job.use_sigmoid_gate = sig;
+            g_ctx.dn_job.batch = batch;
+            g_ctx.dn_job.qkv_stride = qkv_dim;
+            g_ctx.dn_job.z_stride = inner;
+            g_ctx.dn_job.ab_stride = 64u;
+            g_ctx.dn_job.snap_s_base = sn_bat;
+            g_ctx.dn_job.snap_s_stride_f32 = s_f32;
+            dispatch_current_job();
+
+            if (memcmp(y_vtcm, y_seq, (size_t)batch * inner * 4u) != 0) return 801;
+            if (memcmp(s_vtcm, s_seq, (size_t)s_f32 * 4u) != 0) return 802;
+            if (memcmp(sn_bat, sn_seq, (size_t)(batch - 1u) * s_f32 * 4u) != 0) return 803;
+
+            uint8_t *saved_udma = g_ctx.udma_buf_vtcm;
+            g_ctx.udma_buf_vtcm = NULL;
+            memcpy(s_ddr, s0, (size_t)s_f32 * 4u);
+            g_ctx.dn_job.s_state = s_ddr;
+            g_ctx.dn_job.y_out = y_ddr;
+            g_ctx.dn_job.snap_s_base = NULL;
+            g_ctx.dn_job.snap_s_stride_f32 = 0u;
+            dispatch_current_job();
+            g_ctx.udma_buf_vtcm = saved_udma;
+
+            if (memcmp(y_ddr, y_seq, (size_t)batch * inner * 4u) != 0) return 804;
+            if (memcmp(s_ddr, s_seq, (size_t)s_f32 * 4u) != 0) return 805;
+        }
+        printf("DN_VTCM_FUSED_EXACT B=32 (silu & sigmoid, VTCM & DDR, snap): 0-bit identical to B=1\n");
+        free(qkv); free(z); free(ab_a); free(ab_b); free(ssm_a); free(dt_b); free(norm);
+        free(s0); free(s_seq); free(s_vtcm); free(s_ddr);
+        free(y_seq); free(y_vtcm); free(y_ddr); free(sn_seq); free(sn_bat);
+    }
+
+    {
+        const uint32_t hs = 512u, batch = 32u;
+        const uint32_t ks[4] = { 3u, 4u, 7u, 5u };
+        float *bcx = (float *)xalloc_aligned(128u, (size_t)batch * 3u * hs * 4u);
+        float *w   = (float *)xalloc_aligned(128u, 8u * hs * 4u);
+        float *h0  = (float *)xalloc_aligned(128u, 7u * hs * 4u);
+        float *h_seq = (float *)xalloc_aligned(128u, 7u * hs * 4u);
+        float *h_bat = (float *)xalloc_aligned(128u, 7u * hs * 4u);
+        float *y_seq = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+        float *y_bat = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+        float *sn_seq = (float *)xalloc_aligned(128u, (size_t)(batch - 1u) * 7u * hs * 4u);
+        float *sn_bat = (float *)xalloc_aligned(128u, (size_t)(batch - 1u) * 7u * hs * 4u);
+        for (size_t i = 0u; i < (size_t)batch * 3u * hs; i++) bcx[i] = rng_f32(&rng, 1.5f);
+        for (size_t i = 0u; i < 8u * hs; i++) w[i] = rng_f32(&rng, 0.5f);
+        for (size_t i = 0u; i < 7u * hs; i++) h0[i] = rng_f32(&rng, 0.5f);
+
+        for (uint32_t ki = 0u; ki < 4u; ki++) {
+            uint32_t k = ks[ki];
+            uint32_t hl = k - 1u;
+            memcpy(h_seq, h0, (size_t)hl * hs * 4u);
+            for (uint32_t t = 0u; t < batch; t++) {
+                g_ctx.job_kind = JOB_KIND_SHORTCONV;
+                g_ctx.shortconv_job.bcx_in = bcx + (size_t)t * 3u * hs;
+                g_ctx.shortconv_job.conv_w_t = w;
+                g_ctx.shortconv_job.conv_hist = h_seq;
+                g_ctx.shortconv_job.y_out = y_seq + (size_t)t * hs;
+                g_ctx.shortconv_job.hs = hs;
+                g_ctx.shortconv_job.kernel = k;
+                g_ctx.shortconv_job.batch = 1u;
+                g_ctx.shortconv_job.snap_conv_base = NULL;
+                g_ctx.shortconv_job.snap_stride_f32 = 0u;
+                dispatch_current_job();
+                if (t + 1u < batch) {
+                    memcpy(sn_seq + (size_t)t * hl * hs, h_seq, (size_t)hl * hs * 4u);
+                }
+            }
+
+            for (uint32_t with_snap = 0u; with_snap < 2u; with_snap++) {
+                memcpy(h_bat, h0, (size_t)hl * hs * 4u);
+                memset(sn_bat, 0, (size_t)(batch - 1u) * hl * hs * 4u);
+                g_ctx.job_kind = JOB_KIND_SHORTCONV;
+                g_ctx.shortconv_job.bcx_in = bcx;
+                g_ctx.shortconv_job.conv_w_t = w;
+                g_ctx.shortconv_job.conv_hist = h_bat;
+                g_ctx.shortconv_job.y_out = y_bat;
+                g_ctx.shortconv_job.hs = hs;
+                g_ctx.shortconv_job.kernel = k;
+                g_ctx.shortconv_job.batch = batch;
+                g_ctx.shortconv_job.snap_conv_base = with_snap ? sn_bat : NULL;
+                g_ctx.shortconv_job.snap_stride_f32 = with_snap ? (hl * hs) : 0u;
+                dispatch_current_job();
+
+                if (memcmp(y_bat, y_seq, (size_t)batch * hs * 4u) != 0) return 810;
+                if (memcmp(h_bat, h_seq, (size_t)hl * hs * 4u) != 0) return 811;
+                if (with_snap && memcmp(sn_bat, sn_seq, (size_t)(batch - 1u) * hl * hs * 4u) != 0) return 812;
+            }
+        }
+        printf("SHORTCONV_REG_EXACT k=3,4,5,7 B=32 (snap & nosnap): 0-bit identical to B=1\n");
+        free(bcx); free(w); free(h0); free(h_seq); free(h_bat);
+        free(y_seq); free(y_bat); free(sn_seq); free(sn_bat);
+    }
+
+    {
+        const uint32_t dim = 1024u, batch = 32u;
+        float *qkv0 = (float *)xalloc_aligned(128u, (size_t)batch * dim * 4u);
+        float *qkv_seq = (float *)xalloc_aligned(128u, (size_t)batch * dim * 4u);
+        float *qkv_bat = (float *)xalloc_aligned(128u, (size_t)batch * dim * 4u);
+        float *w   = (float *)xalloc_aligned(128u, (size_t)dim * 4u * 4u);
+        float *h0  = (float *)xalloc_aligned(128u, 3u * dim * 4u);
+        float *h_seq = (float *)xalloc_aligned(128u, 3u * dim * 4u);
+        float *h_bat = (float *)xalloc_aligned(128u, 3u * dim * 4u);
+        for (size_t i = 0u; i < (size_t)batch * dim; i++) qkv0[i] = rng_f32(&rng, 1.5f);
+        for (size_t i = 0u; i < (size_t)dim * 4u; i++) w[i] = rng_f32(&rng, 0.5f);
+        for (size_t i = 0u; i < 3u * dim; i++) h0[i] = rng_f32(&rng, 0.5f);
+
+        memcpy(h_seq, h0, 3u * dim * 4u);
+        for (uint32_t t = 0u; t < batch; t++) {
+            g_ctx.job_kind = JOB_KIND_CONV_SILU;
+            g_ctx.conv_job.qkv_in = qkv0 + (size_t)t * dim;
+            g_ctx.conv_job.conv_w = w;
+            g_ctx.conv_job.conv_hist = h_seq;
+            g_ctx.conv_job.conv_out = qkv_seq + (size_t)t * dim;
+            g_ctx.conv_job.qkv_dim = dim;
+            dispatch_current_job();
+        }
+        memcpy(qkv_bat, qkv0, (size_t)batch * dim * 4u);
+        memcpy(h_bat, h0, 3u * dim * 4u);
+        g_ctx.job_kind = JOB_KIND_CONV_SILU_B;
+        g_ctx.conv_job.conv_w = w;
+        g_ctx.conv_job.conv_hist = h_bat;
+        g_ctx.conv_job.conv_out = qkv_bat;
+        g_ctx.conv_job.qkv_dim = dim;
+        g_ctx.conv_job.batch = batch;
+        g_ctx.conv_job.snap_conv_base = NULL;
+        g_ctx.conv_job.snap_conv_stride_f32 = 0u;
+        dispatch_current_job();
+
+        if (memcmp(qkv_bat, qkv_seq, (size_t)batch * dim * 4u) != 0) return 820;
+        if (memcmp(h_bat, h_seq, 3u * dim * 4u) != 0) return 821;
+        printf("CONV_SILU_B_EXACT dim=1024 B=32: 0-bit identical to B=1\n");
+        free(qkv0); free(qkv_seq); free(qkv_bat); free(w); free(h0); free(h_seq); free(h_bat);
+    }
+
+    return 0;
+}
+
 int main(void) {
     int rc;
     if ((rc = test_helpers_vs_f64_ref()) != 0) {
         fprintf(stderr, "FAIL test_helpers_vs_f64_ref rc=%d\n", rc);
+        return rc;
+    }
+    if ((rc = test_dn_shortconv_conv_zero_bit_exact()) != 0) {
+        fprintf(stderr, "FAIL test_dn_shortconv_conv_zero_bit_exact rc=%d\n", rc);
         return rc;
     }
     if ((rc = test_six_model_production_shapes_and_widths()) != 0) {

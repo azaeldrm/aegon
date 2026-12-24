@@ -1,4 +1,6 @@
-static int run_qwen35_slab_batch_body(
+static uint64_t *g_qwen35_dn_sub;
+
+static __attribute__((noinline)) int run_qwen35_slab_batch_body(
     const uint8_t *slab,
     const qwen35_slab_desc_t *sd,
     uint32_t pos0,
@@ -9,6 +11,7 @@ static int run_qwen35_slab_batch_body(
     uint32_t snap_stride_f32,
     uint64_t sub_ticks[3]
 ) {
+    uint64_t *dn_sub = g_qwen35_dn_sub;
     uint32_t hs = sd->hidden_size;
     uint32_t inter = sd->intermediate_size;
     uint32_t n_heads = sd->num_heads;
@@ -102,13 +105,18 @@ static int run_qwen35_slab_batch_body(
         uint64_t ts0 = read_utimer();
 
         if (lk == QWEN35_LAYER_DELTANET) {
+            uint64_t td0 = ts0;
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off), qkv_dim, hs, batch, qkv_b);
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->gate_dn_qs_off, slab + L->gate_dn_hi_off, (const uint16_t *)(slab + L->gate_dn_sc_off), inner, hs, batch, z_b);
+            uint64_t td1 = read_utimer();
+            if (dn_sub) dn_sub[0] += td1 - td0;
             dispatch_f32_gemm_ab_b(
                 (const float *)(slab + L->ssm_alpha_f32_off),
                 (const float *)(slab + L->ssm_beta_f32_off),
                 norm_b, alpha_buf, beta_buf, n_vh, hs, batch, 64u
             );
+            uint64_t td2 = read_utimer();
+            if (dn_sub) dn_sub[1] += td2 - td1;
 
             g_ctx.job_kind = JOB_KIND_CONV_SILU_B;
             g_ctx.conv_job.conv_w = (const float *)(slab + L->ssm_conv1d_off);
@@ -119,6 +127,8 @@ static int run_qwen35_slab_batch_body(
             g_ctx.conv_job.snap_conv_base = snap_buf ? (float *)(snap_buf + L->snap_conv_off) : NULL;
             g_ctx.conv_job.snap_conv_stride_f32 = snap_stride_f32;
             dispatch_current_job();
+            uint64_t td3 = read_utimer();
+            if (dn_sub) dn_sub[2] += td3 - td2;
 
             g_ctx.job_kind = JOB_KIND_DELTANET_B;
             g_ctx.dn_job.q_all = qkv_b;
@@ -143,19 +153,26 @@ static int run_qwen35_slab_batch_body(
             g_ctx.dn_job.snap_s_base = snap_buf ? (float *)(snap_buf + L->snap_s_off) : NULL;
             g_ctx.dn_job.snap_s_stride_f32 = snap_stride_f32;
             dispatch_current_job();
+            uint64_t td4 = read_utimer();
+            if (dn_sub) dn_sub[3] += td4 - td3;
 
             {
                 uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
                 dispatch_quant_xb_ex(attn_b, batch, inner, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
                 dispatch_mat_gemm_b_ex(out_dt, out_st, slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off), hs, inner, batch, o_b);
             }
-            acc_dn += read_utimer() - ts0;
+            uint64_t td5 = read_utimer();
+            if (dn_sub) dn_sub[0] += td5 - td4;
+            acc_dn += td5 - ts0;
         } else if (lk == QWEN35_LAYER_SHORTCONV) {
+            uint64_t td0 = ts0;
             dispatch_mat_gemm_b_ex(
                 mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
                 slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off),
                 3u * hs, hs, batch, qkv_b
             );
+            uint64_t td1 = read_utimer();
+            if (dn_sub) dn_sub[0] += td1 - td0;
             g_ctx.job_kind = JOB_KIND_SHORTCONV;
             g_ctx.shortconv_job.bcx_in = qkv_b;
             g_ctx.shortconv_job.conv_w_t = (const float *)(slab + L->ssm_conv1d_off);
@@ -167,6 +184,8 @@ static int run_qwen35_slab_batch_body(
             g_ctx.shortconv_job.snap_conv_base = snap_buf ? (float *)(snap_buf + L->snap_conv_off) : NULL;
             g_ctx.shortconv_job.snap_stride_f32 = snap_stride_f32;
             dispatch_current_job();
+            uint64_t td2 = read_utimer();
+            if (dn_sub) dn_sub[2] += td2 - td1;
             {
                 uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
                 dispatch_quant_xb_ex(attn_b, batch, hs, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
@@ -176,7 +195,9 @@ static int run_qwen35_slab_batch_body(
                     hs, hs, batch, o_b
                 );
             }
-            acc_dn += read_utimer() - ts0;
+            uint64_t td3 = read_utimer();
+            if (dn_sub) dn_sub[0] += td3 - td2;
+            acc_dn += td3 - ts0;
         } else {
             uint32_t is_sliding = (lk == QWEN35_LAYER_SLIDING_ATTN) ? 1u : 0u;
             uint32_t layer_kv_cap = is_sliding ? qwen35_sw_kv_cap(sd) : sd->kv_capacity;
@@ -589,7 +610,8 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
     uint8_t *state_buf,
     uint64_t sub_ticks[3],
     uint64_t hmx_counts[2],
-    uint64_t attn_sub[4]
+    uint64_t attn_sub[4],
+    uint64_t dn_sub[4]
 ) {
     uint32_t hs = sd->hidden_size;
     uint32_t inter = sd->intermediate_size;
@@ -720,6 +742,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
         float *layer_o_b = NULL;
 
         if (lk == QWEN35_LAYER_DELTANET) {
+            uint64_t td0 = ts0;
             uint32_t qkv_dt = mat_dtype_at(md, 0u), qkv_st = mat_is_striped(md, 0u);
             uint32_t g_dt   = mat_dtype_at(md, 1u), g_st   = mat_is_striped(md, 1u);
             if (qwen35_hmx_mat_eligible(qkv_dt, in_had, qkv_dim, hs, batch)
@@ -728,11 +751,15 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             }
             qwen35_prefill_mat(qkv_dt, qkv_st, in_had, slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off), norm_b, qkv_dim, hs, batch, dn_qkv_b, hmx_counts);
             qwen35_prefill_mat(g_dt, g_st, in_had, slab + L->gate_dn_qs_off, slab + L->gate_dn_hi_off, (const uint16_t *)(slab + L->gate_dn_sc_off), norm_b, inner, hs, batch, dn_z_b, hmx_counts);
+            uint64_t td1 = read_utimer();
+            dn_sub[0] += td1 - td0;
             dispatch_f32_gemm_ab_b(
                 (const float *)(slab + L->ssm_alpha_f32_off),
                 (const float *)(slab + L->ssm_beta_f32_off),
                 norm_b, alpha_buf, beta_buf, n_vh, hs, batch, 64u
             );
+            uint64_t td2 = read_utimer();
+            dn_sub[1] += td2 - td1;
 
             g_ctx.job_kind = JOB_KIND_CONV_SILU_B;
             g_ctx.conv_job.conv_w = (const float *)(slab + L->ssm_conv1d_off);
@@ -743,6 +770,8 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             g_ctx.conv_job.snap_conv_base = NULL;
             g_ctx.conv_job.snap_conv_stride_f32 = 0u;
             dispatch_current_job();
+            uint64_t td3 = read_utimer();
+            dn_sub[2] += td3 - td2;
 
             g_ctx.job_kind = JOB_KIND_DELTANET_B;
             g_ctx.dn_job.q_all = dn_qkv_b;
@@ -767,6 +796,8 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             g_ctx.dn_job.snap_s_base = NULL;
             g_ctx.dn_job.snap_s_stride_f32 = 0u;
             dispatch_current_job();
+            uint64_t td4 = read_utimer();
+            dn_sub[3] += td4 - td3;
 
             {
                 uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
@@ -775,14 +806,19 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
                 }
                 qwen35_prefill_mat(out_dt, out_st, out_had, slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off), dn_attn_b, hs, inner, batch, dn_o_b, hmx_counts);
             }
+            uint64_t td5 = read_utimer();
+            dn_sub[0] += td5 - td4;
             layer_o_b = dn_o_b;
-            acc_dn += read_utimer() - ts0;
+            acc_dn += td5 - ts0;
         } else if (lk == QWEN35_LAYER_SHORTCONV) {
+            uint64_t td0 = ts0;
             uint32_t in_dt = mat_dtype_at(md, 0u), in_st = mat_is_striped(md, 0u);
             if (qwen35_hmx_mat_eligible(in_dt, in_had, 3u * hs, hs, batch)) {
                 hmx_prepare_act_f32(norm_b, batch, hs);
             }
             qwen35_prefill_mat(in_dt, in_st, in_had, slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off), norm_b, 3u * hs, hs, batch, sc_bcx_b, hmx_counts);
+            uint64_t td1 = read_utimer();
+            dn_sub[0] += td1 - td0;
             g_ctx.job_kind = JOB_KIND_SHORTCONV;
             g_ctx.shortconv_job.bcx_in = sc_bcx_b;
             g_ctx.shortconv_job.conv_w_t = (const float *)(slab + L->ssm_conv1d_off);
@@ -794,6 +830,8 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             g_ctx.shortconv_job.snap_conv_base = NULL;
             g_ctx.shortconv_job.snap_stride_f32 = 0u;
             dispatch_current_job();
+            uint64_t td2 = read_utimer();
+            dn_sub[2] += td2 - td1;
             {
                 uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
                 if (qwen35_hmx_mat_eligible(out_dt, out_had, hs, hs, batch)) {
@@ -801,8 +839,10 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
                 }
                 qwen35_prefill_mat(out_dt, out_st, out_had, slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off), sc_y_b, hs, hs, batch, sc_o_b, hmx_counts);
             }
+            uint64_t td3 = read_utimer();
+            dn_sub[0] += td3 - td2;
             layer_o_b = sc_o_b;
-            acc_dn += read_utimer() - ts0;
+            acc_dn += td3 - ts0;
         } else {
             uint32_t is_sliding = (lk == QWEN35_LAYER_SLIDING_ATTN) ? 1u : 0u;
             uint32_t layer_kv_cap = is_sliding ? qwen35_sw_kv_cap(sd) : sd->kv_capacity;
@@ -1019,6 +1059,7 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     uint64_t sub_ticks[3] = {0};
     uint64_t hmx_counts[2] = {0, 0};
     uint64_t attn_sub[4] = {0, 0, 0, 0};
+    uint64_t dn_sub[4] = {0, 0, 0, 0};
 
     __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
 
@@ -1029,12 +1070,14 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     int rc;
     if (batch > MAX_PREFILL_B || (batch >= HMX_PREFILL_MIN_B && hmx_is_ready())) {
         rc = run_qwen35_slab_batch_hmx_body(
-            slab, sd, sd->pos, batch, aux_all, state_buf, sub_ticks, hmx_counts, attn_sub
+            slab, sd, sd->pos, batch, aux_all, state_buf, sub_ticks, hmx_counts, attn_sub, dn_sub
         );
     } else {
+        g_qwen35_dn_sub = dn_sub;
         rc = run_qwen35_slab_batch_body(
             slab, sd, sd->pos, batch, aux_all, state_buf, snap_buf, snap_stride_f32, sub_ticks
         );
+        g_qwen35_dn_sub = NULL;
     }
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
@@ -1057,6 +1100,9 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     }
     if (pra[n_in + 2].buf.nLen >= 13u * sizeof(uint64_t)) {
         for (uint32_t k = 0u; k < 4u; k++) stats[9u + k] = attn_sub[k];
+    }
+    if (pra[n_in + 2].buf.nLen >= 17u * sizeof(uint64_t)) {
+        for (uint32_t k = 0u; k < 4u; k++) stats[13u + k] = dn_sub[k];
     }
     return 0;
 }
