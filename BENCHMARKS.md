@@ -1045,16 +1045,17 @@ Peak RSS was `1,978–2,005 MiB` on Hexagon and `2,352–2,383 MiB` on Vulkan. T
 
 Not measured: battery use, contexts above 1,024 tokens, quality scores on the phone, and the Android app. The reference used for parity was written from NVIDIA's published model code and has not been checked against a second implementation. Raw logs: `.local/missions/nemotron-dory2-4b/scratch/phone/`.
 
-### X. Open-source HMX prefill across all dense models and Nemotron-Dory2.0-4B (`feature/hmx-all-models`, `e1e06b8` & `835a4d1`, 2026-12-24, S24 Ultra)
+### X. Open-source HMX prefill across all dense models and Nemotron-Dory2.0-4B (`feature/hmx-all-models`, `e1e06b8`, `835a4d1` & `7008034`, 2026-12-24, S24 Ultra)
 
-What changed: extended the zero-SDK Hexagon v75 HMX prefill path (`B=128` chunks, upstream LLVM only) from Gemma 4 E2B (section V) to all remaining dense `qwen35`/GQA/hybrid models (`Qwen3.5-2B`, `Qwen3.5-4B`, `LFM3-1.7B`, `MiniCPM5-2B`, `Granite 4.2 3B`, `Gemma 4 E4B`) and `Nemotron-Dory2.0-4B` (`K=1..4` loops), adding fused SwiGLU / ReLU² MLP in VTCM, `Q3_G32` weight expansion, sliding-window KV ring slack for `LFM3-1.7B`, and (`835a4d1`) 0-bit-exact DeltaNet VTCM state residency + fused single-pass recurrence and register-resident ShortConv. Decode stays on HVX; `AEGON_HEXAGON_HMX=0` disables HMX.
+What changed: extended the zero-SDK Hexagon v75 HMX prefill path (`B=128` chunks, upstream LLVM only) from Gemma 4 E2B (section V) to all remaining dense `qwen35`/GQA/hybrid models (`Qwen3.5-2B`, `Qwen3.5-4B`, `LFM3-1.7B`, `MiniCPM5-2B`, `Granite 4.2 3B`, `Gemma 4 E4B`) and `Nemotron-Dory2.0-4B` (`K=1..4` loops), adding fused SwiGLU / ReLU² MLP in VTCM, `Q3_G32` weight expansion, sliding-window KV ring slack for `LFM3-1.7B`, (`835a4d1`) 0-bit-exact DeltaNet VTCM state residency + fused single-pass recurrence and register-resident ShortConv, and (`7008034`) 0-bit-exact Dory2 GDP conv/recurrence speedups. Decode stays on HVX; `AEGON_HEXAGON_HMX=0` disables HMX.
 
-**Method & conditions:** `aegon-cli <pack> <prompt> --backend hexagon --max-tokens 64 --max-ctx 2048 --temp 0 --stats` (`--loops K` for Dory2), with `AEGON_SPECULATIVE=0 AEGON_PROFILE=1` and `AEGON_HEXAGON_HMX=1` (HMX) or `0` (HVX short-prompt pair), one cool-pass run each (`Thermal Status: 0` at start).
-- Run 1 (`e1e06b8`, `results-20261224-153931`): `dory2` `K=1..4` — unplugged, `19% → 13%` battery, `32.0–34.7 °C`.
-- Run 2 (`e1e06b8`, `results-20261224-155545`): `Gemma 4 E4B`, `MiniCPM5-2B`, `Granite 4.2 3B`, plus HVX short pairs — AC power, `16% → 32%` battery, `34.6–35.9 °C`.
-- Rerun (`835a4d1`, `results-20261224-170450`): `Qwen3.5-2B`, `Qwen3.5-4B`, `LFM3-1.7B` (with DeltaNet/ShortConv speedup + `dn_sc` sub-timers) — unplugged, `51% → 48%` battery, `31.9–35.3 °C`.
+**Method & conditions:** `aegon-cli <pack> <prompt> --backend hexagon --max-tokens 64 --max-ctx 2048 --temp 0 --stats` (`--loops K` for Dory2), with `AEGON_SPECULATIVE=0 AEGON_PROFILE=1` and `AEGON_HEXAGON_HMX=1` (HMX) or `0` (HVX short-prompt pair), one run each.
+- Run 1 (`e1e06b8`, `results-20261224-153931`): initial `dory2` `K=1..4` + `K=2` HVX short pair — unplugged, `19% → 13%` battery, `32.0–34.7 °C`, `Thermal Status: 0`.
+- Run 2 (`e1e06b8`, `results-20261224-155545`): `Gemma 4 E4B`, `MiniCPM5-2B`, `Granite 4.2 3B`, plus HVX short pairs — AC power, `16% → 32%` battery, `34.6–35.9 °C`, `Thermal Status: 0`.
+- Rerun (`835a4d1`, `results-20261224-170450`): `Qwen3.5-2B`, `Qwen3.5-4B`, `LFM3-1.7B` (with DeltaNet/ShortConv speedup + `dn_sc` sub-timers) — unplugged, `51% → 48%` battery, `31.9–35.3 °C`, `Thermal Status: 0`.
+- Rerun (`7008034`, `results-20261224-180532`): final `dory2` `K=1..4` (after GDP conv/recurrence optimization, `long` then `short`) — unplugged, `29% → 27%` battery, `38.3–39.4 °C`, `Thermal Status: 1` at start.
 
-**X1. Speed on the S24 Ultra (cool pass, Q4 packs, prefill & decode tok/s)**
+**X1. Speed on the S24 Ultra (Q4 packs, prefill & decode tok/s)**
 
 | Model (pack) | Commit | Prompt tok (short / long) | HMX prefill short / long | HVX short pair | Baseline HVX / Vulkan (section) | HMX long / HVX base | HMX long / Vk base | HMX decode short / long | Peak RSS (MiB) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -1062,19 +1063,18 @@ What changed: extended the zero-SDK Hexagon v75 HMX prefill path (`B=128` chunks
 | `Qwen3.5-2B` (`Qwen3.5-2B-q4.aegon`, 1.73 GB) | `835a4d1` | `174` / `1,136` | `536.5` / **`613.5`** ¹ | `154.4` | `116.1` (M, `q3_m`) / `239.5` (B, `q4`) ³ | **5.28×** | **2.56×** | `36.0` / `34.8` | `1,079` |
 | `MiniCPM5-2B` (`MiniCPM5-2B-q4.aegon`, 1.42 GB) | `e1e06b8` | `165` / `1,101` | `443.2` / **`451.9`** | `105.9` | `85` / `249` (O, `q4`) | **5.32×** | **1.81×** | `30.3` / `25.9` | `1,263–1,269` |
 | `Gemma 4 E4B` (`gemma-4-E4B-it-q4.aegon`, 4.55 GB) | `e1e06b8` | `171` / `1,159` | `336.8` / **`419.1`** | `86.4` | `67.8` (M, `q3_m`) / `216.3` (C, `q4`) ³ | **6.18×** | **1.94×** | `14.3` / `13.5` | `1,916–2,143` |
+| `Nemotron-Dory2.0-4B` `K=1` (`2.28 GB`) ² | `7008034` | `175` / `1,159` | `270.9` / **`301.9`** | — | `42.7–43.0` / `125.6` (W1, `q4`) | **7.02×** | **2.40×** | `19.0` / `17.8` | `1,551–1,981` |
 | `Granite 4.2 3B` (`granite-4.2-3b-q4.aegon`, 2.06 GB) | `e1e06b8` | `172` / `1,158` | `282.6` / **`279.0`** | `67.1` | `51` / `146` (O, `q4`) | **5.47×** | **1.91×** | `19.6` / `17.2` | `1,850–1,866` |
 | `Qwen3.5-4B` (`Qwen3.5-4B-q4.aegon`, 3.06 GB) | `835a4d1` | `174` / `1,136` | `199.8` / **`226.6`** ¹ | `57.8` | `45.1` (M, `q3_m`) / `99.1` (D, GGUF Q4) ³ | **5.02×** | **2.29×** | `16.6` / `15.5` | `2,100–2,315` |
-| `Nemotron-Dory2.0-4B` `K=1` (`2.28 GB`) ² | `e1e06b8` | `175` / `1,159` | `195.5` / **`205.7`** | — | `42.7–43.0` / `125.6` (W1, `q4`) | **4.78×** | **1.64×** | `19.1` / `18.3` | `1,644–1,776` |
-| `Nemotron-Dory2.0-4B` `K=2` (default) ² | `e1e06b8` | `175` / `1,159` | `130.7` / **`146.5`** | `41.1` | `29.4–29.5` / `98.0` (W1, `q4`) | **4.97×** | **1.50×** | `13.4` / `12.8` | `1,881–1,967` |
-| `Nemotron-Dory2.0-4B` `K=3` ² | `e1e06b8` | `175` / `1,159` | `104.0` / **`110.6`** | — | `22.2–22.3` / `64.9` (W1, `q4`) | **4.96×** | **1.70×** | `10.4` / `9.9` | `1,985–1,993` |
-| `Nemotron-Dory2.0-4B` `K=4` ² | `e1e06b8` | `175` / `1,159` | `83.8` / **`88.9`** | — | `18.0` / `46.0` (W1, `q4`) | **4.94×** | **1.93×** | `8.3` / `7.9` | `1,967–1,981` |
-| `Nemotron-Dory2.0-4B` `K=1..4` (final GDP rerun) | *pending* | `175` / `1,159` | *pending* | `41.1` (`K=2`) | `42.7 / 29.5 / 22.3 / 18.0` (W1, `q4`) | *pending* | *pending* | *pending* | *pending* |
+| `Nemotron-Dory2.0-4B` `K=2` (default) ² | `7008034` | `175` / `1,159` | `192.1` / **`208.4`** | `41.1` | `29.4–29.5` / `98.0` (W1, `q4`) | **7.06×** | **2.13×** | `13.4` / `12.4` | `1,857–1,981` |
+| `Nemotron-Dory2.0-4B` `K=3` ² | `7008034` | `175` / `1,159` | `148.1` / **`161.5`** | — | `22.2–22.3` / `64.9` (W1, `q4`) | **7.24×** | **2.49×** | `10.1` / `9.8` | `1,891–1,995` |
+| `Nemotron-Dory2.0-4B` `K=4` ² | `7008034` | `175` / `1,159` | `116.4` / **`132.7`** | — | `18.0` / `46.0` (W1, `q4`) | **7.37×** | **2.89×** | `8.4` / `8.0` | `1,846–1,993` |
 
 ¹ Before the `835a4d1` DeltaNet/ShortConv pass (`e1e06b8`): `LFM3-1.7B` `590.4` / `700.2` (+5.9% long), `Qwen3.5-2B` `446.0` / `513.6` (+19.4% long), `Qwen3.5-4B` `172.2` / `201.3` (+12.6% long), with byte-identical output on all 6 short and long runs.
-² Run-1 `e1e06b8` figures (`Nemotron-Dory2.0-4B-q4.aegon`); Sec. W1 baselines used a 740-token prompt at `--max-ctx 1024`. The final Dory2 rerun row above is reserved for the post-GDP-fix measurement.
+² Before the `7008034` GDP pass (`e1e06b8` Run 1 on `Nemotron-Dory2.0-4B-q4.aegon`): `K=1..4` short `195.5` / `130.7` / `104.0` / `83.8` and long `205.7` / `146.5` / `110.6` / `88.9` tok/s (`7008034` is `+38.6%` to `+49.3%` faster even at `38.3–39.4 °C`, and 8/8 byte-identical to Run 1). Sec. W1 baselines used a 740-token prompt at `--max-ctx 1024`.
 ³ Section M HVX baselines (`Qwen3.5-2B`, `Gemma 4 E4B`, `Qwen3.5-4B`) used `q3_m` packs at 607 prompt tokens (earlier `q4` HVX rows in sections B/C/D predate UDMA and striped kernels), and the section D Vulkan baseline for `Qwen3.5-4B` used GGUF Q4; same-pack `q4` HVX comparisons on the same build are in the `HVX short pair` column (`3.47×`, `3.90×`, `3.46×`).
 
-Every measured model (7/7 models, all 4 Dory2 loop counts) beats both Hexagon HVX (`4.78×–6.80×` vs prior HVX baselines; `3.18×–5.15×` on same-prompt short pairs) and Adreno 750 Vulkan (`1.50×–2.56×`) on long prefill, with decode unchanged from HVX (`±0.4` tok/s on short pairs) and peak RSS unchanged from HVX.
+Every measured model (7/7 models, all 4 Dory2 loop counts) beats both Hexagon HVX (`5.02×–7.37×` vs prior HVX baselines; `3.46×–5.15×` on same-prompt short pairs) and Adreno 750 Vulkan (`1.81×–2.89×`) on long prefill, with decode unchanged from HVX (`±0.4` tok/s on short pairs) and peak RSS unchanged from HVX.
 
 **X2. Where the time goes on long prompts (`AEGON_PROFILE=1`, `B=128`, DSP ms)**
 
@@ -1086,19 +1086,20 @@ Every measured model (7/7 models, all 4 Dory2 loop counts) beats both Hexagon HV
 | `Gemma 4 E4B` (`e1e06b8`) | `1,159` (10) | `2,484.5` / `2,340.6` | `qkv=215.8`, `attn=185.4` (`sm=77.2`), `o=154.2`, `gate_up=1,118.0`, `geglu=40.3`, `down=480.6`, `ple=140.9` | `1,953 / 0` |
 | `MiniCPM5-2B` (`e1e06b8`) | `1,101` (9) | `2,229.6` / `2,025.0` | `attn=740.4` (36.6%, `sm=313.8`), `mlp=1,279.8` (63.2%) | `2,646 / 0` |
 | `Granite 4.2 3B` (`e1e06b8`) | `1,158` (10) | `3,951.6` / `3,713.1` | `attn=1,659.4` (44.7%, `sm=786.8`), `mlp=2,047.6` (55.1%) | `2,520 / 0` |
-| `Dory2` `K=1` (`e1e06b8`) | `1,159` (10) | `5,632.7` / `5,462.4` | `gdp=3,713.7` (68.0%: `mat=623.1`, `conv=887.2`, `recur=2,203.4`), `attn=288.2`, `mlp=1,079.4`, `cond=329.9` | `1,737 / 0` |
-| `Dory2` `K=2` (`e1e06b8`) | `1,159` (10) | `7,908.2` / `7,688.0` | `gdp=5,138.8` (66.8%: `mat=918.0`, `conv=1,150.5`, `recur=3,070.3`), `attn=431.2`, `mlp=1,534.5`, `cond=531.5` | `2,664 / 0` |
-| `Dory2` `K=3` (`e1e06b8`) | `1,159` (10) | `10,480.6` / `10,242.0` | `gdp=6,876.4` (67.1%: `mat=1,220.5`, `conv=1,548.0`, `recur=4,107.9`), `attn=576.6`, `mlp=2,005.4`, `cond=730.5` | `3,591 / 0` |
-| `Dory2` `K=4` (`e1e06b8`) | `1,159` (10) | `13,040.5` / `12,751.3` | `gdp=8,566.0` (67.2%: `mat=1,518.5`, `conv=1,925.4`, `recur=5,122.2`), `attn=720.7`, `mlp=2,473.2`, `cond=936.0` | `4,518 / 0` |
+| `Dory2` `K=1` (`7008034`) | `1,159` (10) | `3,831.2` / `3,600.3` | `gdp=1,828.1` (50.8%: `mat=628.8`, `conv=259.4`, `recur=939.9` [`p=270.4`, `c=588.9`, `n=77.7`]), `attn=291.3`, `mlp=1,085.0`, `cond=342.6` | `1,737 / 0` |
+| `Dory2` `K=2` (`7008034`) | `1,159` (10) | `5,561.0` / `5,268.5` | `gdp=2,693.0` (51.1%: `mat=930.9`, `conv=383.4`, `recur=1,378.8` [`p=397.2`, `c=862.1`, `n=115.0`]), `attn=431.8`, `mlp=1,540.7`, `cond=547.9` | `2,664 / 0` |
+| `Dory2` `K=3` (`7008034`) | `1,159` (10) | `7,175.5` / `6,983.8` | `gdp=3,586.3` (51.4%: `mat=1,231.7`, `conv=507.7`, `recur=1,846.9` [`p=526.2`, `c=1,163.6`, `n=151.9`]), `attn=580.2`, `mlp=2,022.0`, `cond=740.2` | `3,591 / 0` |
+| `Dory2` `K=4` (`7008034`) | `1,159` (10) | `8,730.9` / `8,656.2` | `gdp=4,442.2` (51.3%: `mat=1,531.8`, `conv=631.9`, `recur=2,278.4` [`p=654.3`, `c=1,428.5`, `n=189.1`]), `attn=721.4`, `mlp=2,483.9`, `cond=953.6` | `4,518 / 0` |
 
-`835a4d1` cut `dn_sc` by `27.4%` on `Qwen3.5-2B` (`1,180.5 → 856.7 ms`), `20.8%` on `Qwen3.5-4B` (`3,195.5 → 2,529.8 ms`), and `35.4%` on `LFM3-1.7B` (`243.7 → 157.4 ms`).
+`835a4d1` cut `dn_sc` by `27.4%` on `Qwen3.5-2B` (`1,180.5 → 856.7 ms`), `20.8%` on `Qwen3.5-4B` (`3,195.5 → 2,529.8 ms`), and `35.4%` on `LFM3-1.7B` (`243.7 → 157.4 ms`). `7008034` cut Dory2 `gdp.conv` by `3.00×–3.42×` (e.g. `K=2`: `1,150.5 → 383.4 ms`) and `gdp.recur` by `2.22×–2.34×` (`K=2`: `3,070.3 → 1,378.8 ms`) vs `e1e06b8`.
 
 **X3. Correctness & stability**
 - **Fallbacks & crashes:** `hmx fallback=0` and zero `aegon-cli` DSP crashes across all runs.
 - **Needle recall:** `10 / 10` long prompts recall `ORION-9472` (`LFM3-1.7B` recalls it inside `<think>` before the 64-token cap).
+- **Rerun parity:** all `8 / 8` `7008034` Dory2 runs and all `6 / 6` `835a4d1` Qwen3.5 / LFM3 runs are **byte-identical** to `e1e06b8`.
 - **HMX vs HVX short-prompt text parity:** `Qwen3.5-2B` (`a77e19a7`) and `Nemotron-Dory2.0-4B` `K=2` (`d549a249`) are **byte-identical** to HVX. `MiniCPM5-2B` differs by one word (`preserve` vs `maintain`). `Qwen3.5-4B`, `LFM3-1.7B`, `Gemma 4 E4B`, and `Granite 4.2 3B` show minor phrasing differences due to FP16 HMX vs INT8 HVX rounding, with coherent, factually matching answers.
 
-Not measured in this pass: `q3_m` packs on the phone, hot-phone runs, `Granite 4.2 8B`, and the final Dory2 post-GDP-fix rerun. Raw logs: `.local/missions/hmx-all-models/phone/results-20261224-153931/`, `results-20261224-155545/`, and `results-20261224-170450/`.
+Not measured in this pass: `q3_m` packs on the phone, hot-phone runs, and `Granite 4.2 8B`. Raw logs: `.local/missions/hmx-all-models/phone/results-20261224-153931/`, `results-20261224-155545/`, `results-20261224-170450/`, and `results-20261224-180532/`.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
