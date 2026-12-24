@@ -7,11 +7,13 @@ const page = new URL("../index.html", import.meta.url);
 const { models } = JSON.parse(fs.readFileSync(new URL("benchmarks.json", import.meta.url), "utf8"));
 const MODES = [["hybrid", "Hybrid", "hy"], ["vulkan", "Vulkan", "vk"], ["hexagon", "Hexagon", "hx"]];
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+const num = (v) => (Number(v) >= 1000 ? Number(v).toLocaleString("en-US") : v); // 1270 → 1,270
 
 for (const m of models) {
   if (!m.name || !MODES.some(([mode]) => m[mode])) throw new Error(`A model needs a name and at least one mode: ${JSON.stringify(m)}`);
   for (const v of [m.size, ...MODES.flatMap(([mode]) => (m[mode] ? ["reads", "writes", ...["load", "memory"].filter((k) => k in m[mode])].map((k) => m[mode][k]) : []))])
     if (!/^\d+(\.\d+)?$/.test(v ?? "")) throw new Error(`${m.name}: every value must be a number in quotes, got ${JSON.stringify(v)}`);
+  if ("note" in m && typeof m.note !== "string") throw new Error(`${m.name}: note must be text`);
 }
 
 const modesOf = (m) => MODES.filter(([mode]) => m[mode]);
@@ -23,17 +25,17 @@ const share = (v, max) => `style="--v:${(v / max).toFixed(4)}"`;
 
 const row = (m) => {
   const [mode, label, cls] = shown(m);
-  const figure = ([k]) => `<span class="v ${cls}"><b>${m[mode][k]}<small> tok/s</small></b><i ${share(m[mode][k], most[k])}></i></span>`;
+  const figure = ([k]) => `<span class="v ${cls}"><b>${num(m[mode][k])}<small> tok/s</small></b><i ${share(m[mode][k], most[k])}></i></span>`;
   const bars = ([k, title, text]) => {
     const max = top(modesOf(m).map(([o]) => m[o][k])); // inside a model the bars compare its own modes
     return `          <div><h3>${title}</h3><p>${text}</p>
-${modesOf(m).map(([o, name, c]) => `            <div class="r ${c}"><span>${name}</span><i ${share(m[o][k], max)}></i><b>${m[o][k]}<small> tok/s</small></b></div>`).join("\n")}
+${modesOf(m).map(([o, name, c]) => `            <div class="r ${c}"><span>${name}</span><i ${share(m[o][k], max)}></i><b>${num(m[o][k])}<small> tok/s</small></b></div>`).join("\n")}
           </div>`;
   };
   return `        <details name="model">
           <summary><span class="n"><strong>${esc(m.name)}</strong><small>${label}</small></span>${KINDS.map(figure).join("")}</summary>
           <div class="modes">
-${KINDS.map(bars).join("\n")}
+${KINDS.map(bars).join("\n")}${m.note ? `\n            <p class="nb">${esc(m.note)}</p>` : ""}
           </div>
         </details>`;
 };
