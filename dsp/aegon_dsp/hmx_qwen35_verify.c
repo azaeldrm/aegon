@@ -304,6 +304,36 @@ static int run_qwen35_chunk(
     return rc;
 }
 
+static int run_qwen35_b1(
+    uint8_t *slab, size_t slab_bytes,
+    qwen35_slab_desc_t *sd, uint32_t pos,
+    float rope_theta, float sw_theta,
+    const float *h_in, float *h_out,
+    uint8_t *state_buf, size_t state_bytes,
+    uint64_t stats[7]
+) {
+    uint32_t hs = sd->hidden_size;
+    uint32_t dual_rope = (sd->flags & QWEN35_SLAB_FLAG_DUAL_ROPE) != 0u;
+    size_t aux_f32 = dual_rope ? 256u : 128u;
+    float *aux = (float *)xalloc_aligned(128u, aux_f32 * sizeof(float));
+    fill_qwen35_aux(aux, pos, 1u, sd->rotary_dim, rope_theta, dual_rope, sd->head_dim, sw_theta);
+
+    sd->pos = pos;
+    memset(stats, 0, 7u * sizeof(uint64_t));
+    remote_arg pra[7];
+    pra[0].buf.pv = slab;             pra[0].buf.nLen = (uint32_t)slab_bytes;
+    pra[1].buf.pv = sd;               pra[1].buf.nLen = (uint32_t)sizeof(qwen35_slab_desc_t);
+    pra[2].buf.pv = aux;              pra[2].buf.nLen = (uint32_t)(aux_f32 * 4u);
+    pra[3].buf.pv = (void *)h_in;     pra[3].buf.nLen = hs * 4u;
+    pra[4].buf.pv = (void *)h_out;    pra[4].buf.nLen = hs * 4u;
+    pra[5].buf.pv = state_buf;        pra[5].buf.nLen = (uint32_t)state_bytes;
+    pra[6].buf.pv = stats;            pra[6].buf.nLen = 7u * sizeof(uint64_t);
+
+    int rc = dsp_invoke(MAKE_SCALAR(7u, 4u, 3u), pra);
+    free(aux);
+    return rc;
+}
+
 static int test_helpers_vs_f64_ref(void) {
     uint64_t rng = 0x1122334455667788ULL;
     const uint32_t batch = 48u;
@@ -973,6 +1003,493 @@ static int test_minicpm5_and_granite_gqa_mixed_q3_and_f16kv(void) {
     return 0;
 }
 
+static void rmsnorm_f64_ref(const float *x, const float *w, uint32_t n, float eps, float *out) {
+    double ss = 0.0;
+    for (uint32_t i = 0u; i < n; i++) ss += (double)x[i] * (double)x[i];
+    double inv = 1.0 / sqrt(ss / (double)n + (double)eps);
+    for (uint32_t i = 0u; i < n; i++) out[i] = (float)((double)x[i] * inv * (double)w[i]);
+}
+
+static void rope_head_f64_ref(float *v, uint32_t rot, uint32_t pos, float theta) {
+    uint32_t half = rot >> 1;
+    for (uint32_t k = 0u; k < half; k++) {
+        double inv_f = pow((double)theta, -2.0 * (double)k / (double)rot);
+        double ang = (double)pos * inv_f;
+        double c = cos(ang), s = sin(ang);
+        double a = (double)v[k], b = (double)v[k + half];
+        v[k]        = (float)(a * c - b * s);
+        v[k + half] = (float)(a * s + b * c);
+    }
+}
+
+static void q8_roundtrip_vec_ref(const float *src, float *dst, uint32_t hd) {
+    uint32_t n_grp = hd >> 5;
+    for (uint32_t g = 0u; g < n_grp; g++) {
+        float amax = 0.0f;
+        for (uint32_t i = 0u; i < 32u; i++) {
+            float a = fabsf(src[g * 32u + i]);
+            if (a > amax) amax = a;
+        }
+        uint16_t sc_h = f32_to_f16_bits(amax);
+        float sc_f = emu_f16_to_f32(sc_h);
+        float inv = (sc_f > 0.0f) ? (127.0f / sc_f) : 0.0f;
+        float dec = sc_f * (1.0f / 127.0f);
+        for (uint32_t i = 0u; i < 32u; i++) {
+            int32_t q = (int32_t)lrintf(src[g * 32u + i] * inv);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            dst[g * 32u + i] = (float)q * dec;
+        }
+    }
+}
+
+static void lfm3_sliding_layer_f64_step(
+    const uint8_t *slab, const qwen35_slab_desc_t *sd, const qwen35_layer_desc_t *L,
+    float sw_theta, uint32_t pos0, uint32_t batch,
+    const float *h_in, float *h_out,
+    float *k_hist, float *v_hist
+) {
+    uint32_t hs = sd->hidden_size;
+    uint32_t inter = sd->intermediate_size;
+    uint32_t n_heads = sd->num_heads;
+    uint32_t n_kv = sd->num_kv_heads;
+    uint32_t hd = sd->head_dim;
+    uint32_t G = n_heads / n_kv;
+    uint32_t q_dim = n_heads * hd;
+    uint32_t kv_dim = n_kv * hd;
+    uint32_t sw = sd->sliding_window;
+    float eps = sd->rms_norm_eps;
+    double scale = (double)sd->attention_scale;
+
+    const float *an_w   = (const float *)(slab + L->attn_norm_off);
+    const float *pan_w  = (const float *)(slab + L->post_attn_norm_off);
+    const float *pop_w  = (const float *)(slab + L->post_op_norm_off);
+    const float *pfn_w  = (const float *)(slab + L->post_ffn_norm_off);
+    const float *qn_w   = (const float *)(slab + L->q_norm_off);
+    const float *kn_w   = (const float *)(slab + L->k_norm_off);
+    const float *hg_w   = (const float *)(slab + L->head_gate_f32_off);
+
+    float *norm_b  = (float *)malloc((size_t)batch * hs * 4u);
+    float *q_b     = (float *)malloc((size_t)batch * q_dim * 4u);
+    float *k_b     = (float *)malloc((size_t)batch * kv_dim * 4u);
+    float *v_b     = (float *)malloc((size_t)batch * kv_dim * 4u);
+    float *at_b    = (float *)malloc((size_t)batch * q_dim * 4u);
+    float *o_b     = (float *)malloc((size_t)batch * hs * 4u);
+    float *h_mid   = (float *)malloc((size_t)batch * hs * 4u);
+    float *g_b     = (float *)malloc((size_t)batch * inter * 4u);
+    float *u_b     = (float *)malloc((size_t)batch * inter * 4u);
+    float *mlp_o   = (float *)malloc((size_t)batch * hs * 4u);
+    double *sc_tmp = (double *)malloc((size_t)(sw + 4u) * sizeof(double));
+
+    for (uint32_t bt = 0u; bt < batch; bt++) {
+        rmsnorm_f64_ref(h_in + (size_t)bt * hs, an_w, hs, eps, norm_b + (size_t)bt * hs);
+    }
+    q4_gemm_f64_ref(slab + L->q_qs_off, (const uint16_t *)(slab + L->q_sc_off), norm_b, q_dim, hs, batch, q_b);
+    q4_gemm_f64_ref(slab + L->k_qs_off, (const uint16_t *)(slab + L->k_sc_off), norm_b, kv_dim, hs, batch, k_b);
+    q4_gemm_f64_ref(slab + L->v_qs_off, (const uint16_t *)(slab + L->v_sc_off), norm_b, kv_dim, hs, batch, v_b);
+
+    for (uint32_t bt = 0u; bt < batch; bt++) {
+        uint32_t pq = pos0 + bt;
+        for (uint32_t h = 0u; h < n_heads; h++) {
+            float *qh = q_b + (size_t)bt * q_dim + (size_t)h * hd;
+            rmsnorm_f64_ref(qh, qn_w, hd, eps, qh);
+            rope_head_f64_ref(qh, hd, pq, sw_theta);
+        }
+        for (uint32_t kh = 0u; kh < n_kv; kh++) {
+            float *kp = k_b + (size_t)bt * kv_dim + (size_t)kh * hd;
+            float *vp = v_b + (size_t)bt * kv_dim + (size_t)kh * hd;
+            rmsnorm_f64_ref(kp, kn_w, hd, eps, kp);
+            rope_head_f64_ref(kp, hd, pq, sw_theta);
+            q8_roundtrip_vec_ref(kp, k_hist + ((size_t)pq * n_kv + kh) * hd, hd);
+            q8_roundtrip_vec_ref(vp, v_hist + ((size_t)pq * n_kv + kh) * hd, hd);
+        }
+        uint32_t st_p = (pq + 1u > sw) ? (pq + 1u - sw) : 0u;
+        uint32_t slen = (pq + 1u) - st_p;
+        const float *nb = norm_b + (size_t)bt * hs;
+        for (uint32_t h = 0u; h < n_heads; h++) {
+            uint32_t kvh = h / G;
+            const float *qh = q_b + (size_t)bt * q_dim + (size_t)h * hd;
+            double m = -1e300;
+            for (uint32_t t = 0u; t < slen; t++) {
+                const float *kh = k_hist + ((size_t)(st_p + t) * n_kv + kvh) * hd;
+                double d = 0.0;
+                for (uint32_t j = 0u; j < hd; j++) d += (double)qh[j] * (double)kh[j];
+                d *= scale;
+                sc_tmp[t] = d;
+                if (d > m) m = d;
+            }
+            double sum_w = 0.0;
+            for (uint32_t t = 0u; t < slen; t++) {
+                sc_tmp[t] = exp(sc_tmp[t] - m);
+                sum_w += sc_tmp[t];
+            }
+            double inv_w = 1.0 / sum_w;
+            double hg_dot = 0.0;
+            const float *hgr = hg_w + (size_t)h * hs;
+            for (uint32_t j = 0u; j < hs; j++) hg_dot += (double)hgr[j] * (double)nb[j];
+            double hg_sig = 1.0 / (1.0 + exp(-hg_dot));
+            float *oh = at_b + (size_t)bt * q_dim + (size_t)h * hd;
+            for (uint32_t j = 0u; j < hd; j++) {
+                double acc = 0.0;
+                for (uint32_t t = 0u; t < slen; t++) {
+                    const float *vh = v_hist + ((size_t)(st_p + t) * n_kv + kvh) * hd;
+                    acc += sc_tmp[t] * inv_w * (double)vh[j];
+                }
+                oh[j] = (float)(acc * hg_sig);
+            }
+        }
+    }
+
+    q4_gemm_f64_ref(slab + L->o_qs_off, (const uint16_t *)(slab + L->o_sc_off), at_b, hs, q_dim, batch, o_b);
+    for (uint32_t bt = 0u; bt < batch; bt++) {
+        float tmp[256];
+        rmsnorm_f64_ref(o_b + (size_t)bt * hs, pop_w, hs, eps, tmp);
+        for (uint32_t i = 0u; i < hs; i++) h_mid[(size_t)bt * hs + i] = h_in[(size_t)bt * hs + i] + tmp[i];
+        rmsnorm_f64_ref(h_mid + (size_t)bt * hs, pan_w, hs, eps, norm_b + (size_t)bt * hs);
+    }
+
+    q4_gemm_f64_ref(slab + L->ffn_gate_qs_off, (const uint16_t *)(slab + L->ffn_gate_sc_off), norm_b, inter, hs, batch, g_b);
+    q4_gemm_f64_ref(slab + L->ffn_up_qs_off, (const uint16_t *)(slab + L->ffn_up_sc_off), norm_b, inter, hs, batch, u_b);
+    for (size_t i = 0u; i < (size_t)batch * inter; i++) {
+        double gv = (double)g_b[i];
+        g_b[i] = (float)((gv / (1.0 + exp(-gv))) * (double)u_b[i]);
+    }
+    q4_gemm_f64_ref(slab + L->ffn_down_qs_off, (const uint16_t *)(slab + L->ffn_down_sc_off), g_b, hs, inter, batch, mlp_o);
+    for (uint32_t bt = 0u; bt < batch; bt++) {
+        float tmp[256];
+        rmsnorm_f64_ref(mlp_o + (size_t)bt * hs, pfn_w, hs, eps, tmp);
+        for (uint32_t i = 0u; i < hs; i++) h_out[(size_t)bt * hs + i] = h_mid[(size_t)bt * hs + i] + tmp[i];
+    }
+
+    free(norm_b); free(q_b); free(k_b); free(v_b); free(at_b); free(o_b);
+    free(h_mid); free(g_b); free(u_b); free(mlp_o); free(sc_tmp);
+}
+
+static int test_lfm3_sw_slack_cross_window_decode_and_rollback(void) {
+    uint64_t rng = 0x51A03840F00DCAFEULL;
+    const uint32_t hs = 256u, inter = 512u, n_heads = 16u, n_kv = 4u, hd = 128u;
+    const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd;
+    const uint32_t sw = 256u, sw_cap = sw + HMX_MAX_BATCH, kv_cap = 2048u;
+    const uint32_t max_pos = 1200u;
+
+    uint8_t *slab = (uint8_t *)xalloc_aligned(128u, 16u * 1024u * 1024u);
+    size_t cursor = 0u;
+
+    qwen35_slab_desc_t sd_slack;
+    memset(&sd_slack, 0, sizeof(sd_slack));
+    sd_slack.num_layers = 1u;
+    sd_slack.hidden_size = hs;
+    sd_slack.intermediate_size = inter;
+    sd_slack.num_heads = n_heads;
+    sd_slack.num_kv_heads = n_kv;
+    sd_slack.head_dim = hd;
+    sd_slack.rotary_dim = 64u;
+    sd_slack.kv_capacity = kv_cap;
+    sd_slack.rms_norm_eps = 1e-6f;
+    sd_slack.attention_scale = 1.0f / sqrtf((float)hd);
+    sd_slack.flags = QWEN35_SLAB_FLAG_QK_NORM
+                   | QWEN35_SLAB_FLAG_SANDWICH_NORM
+                   | QWEN35_SLAB_FLAG_HEAD_GATE
+                   | QWEN35_SLAB_FLAG_DUAL_ROPE
+                   | QWEN35_SLAB_FLAG_KV_Q8;
+    sd_slack.sliding_window = sw;
+    sd_slack.sw_kv_capacity = sw_cap;
+
+    qwen35_layer_desc_t *L = &sd_slack.layers[0];
+    L->layer_idx = 0u;
+    L->is_full_attn = QWEN35_LAYER_SLIDING_ATTN;
+    L->attn_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hs, &rng, 1.0f, 0.1f);
+    L->post_attn_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hs, &rng, 1.0f, 0.1f);
+    L->post_op_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hs, &rng, 1.0f, 0.1f);
+    L->post_ffn_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hs, &rng, 1.0f, 0.1f);
+    L->q_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hd, &rng, 1.0f, 0.1f);
+    L->k_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hd, &rng, 1.0f, 0.1f);
+    L->head_gate_f32_off = (uint32_t)slab_alloc_f32(slab, &cursor, n_heads * hs, &rng, 0.0f, 0.08f);
+    slab_alloc_q4(slab, &cursor, q_dim, hs, 0u, &rng, 0.025f, &L->q_qs_off, &L->q_sc_off);
+    slab_alloc_q4(slab, &cursor, kv_dim, hs, 0u, &rng, 0.025f, &L->k_qs_off, &L->k_sc_off);
+    slab_alloc_q4(slab, &cursor, kv_dim, hs, 0u, &rng, 0.025f, &L->v_qs_off, &L->v_sc_off);
+    slab_alloc_q4(slab, &cursor, hs, q_dim, 0u, &rng, 0.025f, &L->o_qs_off, &L->o_sc_off);
+    slab_alloc_q4(slab, &cursor, inter, hs, 0u, &rng, 0.025f, &L->ffn_gate_qs_off, &L->ffn_gate_sc_off);
+    slab_alloc_q4(slab, &cursor, inter, hs, 0u, &rng, 0.025f, &L->ffn_up_qs_off, &L->ffn_up_sc_off);
+    slab_alloc_q4(slab, &cursor, hs, inter, 0u, &rng, 0.025f, &L->ffn_down_qs_off, &L->ffn_down_sc_off);
+    size_t slab_bytes = align_up_sz(cursor, 128u);
+
+    size_t kv_tb_slack = align_up_sz(kv_q8_tensor_bytes(n_kv, sw_cap, hd), 128u);
+    L->kv_k_off = 0u;
+    L->kv_v_off = (uint32_t)kv_tb_slack;
+    size_t st_bytes_slack = 2u * kv_tb_slack;
+
+    qwen35_slab_desc_t sd_noslack = sd_slack;
+    sd_noslack.sw_kv_capacity = 0u;
+    size_t kv_tb_noslack = align_up_sz(kv_q8_tensor_bytes(n_kv, sw, hd), 128u);
+    sd_noslack.layers[0].kv_k_off = 0u;
+    sd_noslack.layers[0].kv_v_off = (uint32_t)kv_tb_noslack;
+    size_t st_bytes_noslack = 2u * kv_tb_noslack;
+
+    {
+        qwen35_slab_desc_t sd_bad = sd_slack;
+        sd_bad.sw_kv_capacity = 128u;
+        if (qwen35_slab_check_striped(&sd_bad) != -2) return 601;
+    }
+
+    float *hist_k_src = (float *)xalloc_aligned(128u, (size_t)max_pos * kv_dim * 4u);
+    float *hist_v_src = (float *)xalloc_aligned(128u, (size_t)max_pos * kv_dim * 4u);
+    float *hist_k_q8  = (float *)xalloc_aligned(128u, (size_t)max_pos * kv_dim * 4u);
+    float *hist_v_q8  = (float *)xalloc_aligned(128u, (size_t)max_pos * kv_dim * 4u);
+    float *h_in_all   = (float *)xalloc_aligned(128u, (size_t)max_pos * hs * 4u);
+    for (size_t i = 0u; i < (size_t)max_pos * kv_dim; i++) {
+        hist_k_src[i] = rng_f32(&rng, 1.5f);
+        hist_v_src[i] = rng_f32(&rng, 1.5f);
+    }
+    for (uint32_t p = 0u; p < max_pos; p++) {
+        for (uint32_t kh = 0u; kh < n_kv; kh++) {
+            size_t o = ((size_t)p * n_kv + kh) * hd;
+            q8_roundtrip_vec_ref(hist_k_src + o, hist_k_q8 + o, hd);
+            q8_roundtrip_vec_ref(hist_v_src + o, hist_v_q8 + o, hd);
+        }
+    }
+    for (size_t i = 0u; i < (size_t)max_pos * hs; i++) h_in_all[i] = rng_f32(&rng, 1.0f);
+
+    float *h_hmx         = (float *)xalloc_aligned(128u, (size_t)max_pos * hs * 4u);
+    float *h_hmx_noattn  = (float *)xalloc_aligned(128u, (size_t)max_pos * hs * 4u);
+    float *h_hvx_slack   = (float *)xalloc_aligned(128u, (size_t)max_pos * hs * 4u);
+    float *h_hvx_noslack = (float *)xalloc_aligned(128u, (size_t)max_pos * hs * 4u);
+    float *h_cpu_ref     = (float *)xalloc_aligned(128u, (size_t)max_pos * hs * 4u);
+    float *ref_k_work    = (float *)xalloc_aligned(128u, (size_t)max_pos * kv_dim * 4u);
+    float *ref_v_work    = (float *)xalloc_aligned(128u, (size_t)max_pos * kv_dim * 4u);
+
+    uint8_t *st_hmx         = (uint8_t *)xalloc_aligned(128u, st_bytes_slack);
+    uint8_t *st_hmx_noattn  = (uint8_t *)xalloc_aligned(128u, st_bytes_slack);
+    uint8_t *st_hvx_slack   = (uint8_t *)xalloc_aligned(128u, st_bytes_slack);
+    uint8_t *st_hvx_noslack = (uint8_t *)xalloc_aligned(128u, st_bytes_noslack);
+
+    uint64_t init_out[6] = {0};
+    uint64_t stats[13] = {0};
+    const uint32_t pos0_list[4]  = { 200u, 250u, 300u, 1000u };
+    const uint32_t batch_list[2] = { 64u, 128u };
+
+    for (uint32_t pi = 0u; pi < 4u; pi++) {
+        uint32_t pos0 = pos0_list[pi];
+        for (uint32_t bi = 0u; bi < 2u; bi++) {
+            uint32_t batch = batch_list[bi];
+
+            memset(st_hmx, 0, st_bytes_slack);
+            memset(st_hvx_noslack, 0, st_bytes_noslack);
+            uint32_t p_fill0 = (pos0 > sw_cap) ? (pos0 - sw_cap) : 0u;
+            for (uint32_t p = p_fill0; p < pos0; p++) {
+                uint32_t s_sl = p % sw_cap;
+                for (uint32_t kh = 0u; kh < n_kv; kh++) {
+                    size_t o = ((size_t)p * n_kv + kh) * hd;
+                    kv_q8_store_kv_row(
+                        st_hmx + sd_slack.layers[0].kv_k_off,
+                        st_hmx + sd_slack.layers[0].kv_v_off,
+                        hist_k_src + o, hist_v_src + o,
+                        (size_t)kh * sw_cap + s_sl, n_kv, sw_cap, hd
+                    );
+                }
+            }
+            uint32_t p_fill_ns = (pos0 > sw) ? (pos0 - sw) : 0u;
+            for (uint32_t p = p_fill_ns; p < pos0; p++) {
+                uint32_t s_ns = p % sw;
+                for (uint32_t kh = 0u; kh < n_kv; kh++) {
+                    size_t o = ((size_t)p * n_kv + kh) * hd;
+                    kv_q8_store_kv_row(
+                        st_hvx_noslack + sd_noslack.layers[0].kv_k_off,
+                        st_hvx_noslack + sd_noslack.layers[0].kv_v_off,
+                        hist_k_src + o, hist_v_src + o,
+                        (size_t)kh * sw + s_ns, n_kv, sw, hd
+                    );
+                }
+            }
+            memcpy(st_hmx_noattn, st_hmx, st_bytes_slack);
+            memcpy(st_hvx_slack, st_hmx, st_bytes_slack);
+            memcpy(ref_k_work, hist_k_q8, (size_t)pos0 * kv_dim * 4u);
+            memcpy(ref_v_work, hist_v_q8, (size_t)pos0 * kv_dim * 4u);
+
+            if (call_op_init(4u, 8u * 1024u * 1024u, 0u, init_out) != 0) return 602;
+            for (uint32_t t0 = 0u; t0 < batch; t0 += 32u) {
+                uint32_t tb = (batch - t0 > 32u) ? 32u : (batch - t0);
+                if (run_qwen35_chunk(slab, slab_bytes, &sd_slack, pos0 + t0, tb, 1000000.0f, 10000.0f, h_in_all, h_hvx_slack, st_hvx_slack, st_bytes_slack, stats) != 0) return 603;
+                if (run_qwen35_chunk(slab, slab_bytes, &sd_noslack, pos0 + t0, tb, 1000000.0f, 10000.0f, h_in_all, h_hvx_noslack, st_hvx_noslack, st_bytes_noslack, stats) != 0) return 604;
+            }
+            double hvx_max = 0.0, hvx_rel = 0.0;
+            compute_diff_stats(
+                h_hvx_slack + (size_t)pos0 * hs,
+                h_hvx_noslack + (size_t)pos0 * hs,
+                (size_t)batch * hs, &hvx_max, &hvx_rel
+            );
+            if (hvx_max != 0.0) {
+                fprintf(stderr, "FAIL: HVX slack vs noslack pos0=%u B=%u max_abs=%.7f\n", pos0, batch, hvx_max);
+                return 605;
+            }
+
+            if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) return 606;
+            g_hmx_attn_job.batch = 0u;
+            int rc = run_qwen35_chunk(slab, slab_bytes, &sd_slack, pos0, batch, 1000000.0f, 10000.0f, h_in_all, h_hmx, st_hmx, st_bytes_slack, stats);
+            if (rc != 0 || stats[7] != 7ULL || stats[8] != 0ULL) {
+                fprintf(stderr, "FAIL: HMX slack pos0=%u B=%u rc=%d ran=%llu fb=%llu\n",
+                    pos0, batch, rc, (unsigned long long)stats[7], (unsigned long long)stats[8]);
+                return 607;
+            }
+            if (g_hmx_attn_job.batch != batch) {
+                fprintf(stderr, "FAIL: HMX attention did not run directly at pos0=%u B=%u (got job.batch=%u)\n",
+                    pos0, batch, g_hmx_attn_job.batch);
+                return 608;
+            }
+
+            g_hmx.attn_enabled = 0u;
+            g_hmx_attn_job.batch = 0u;
+            if (run_qwen35_chunk(slab, slab_bytes, &sd_slack, pos0, batch, 1000000.0f, 10000.0f, h_in_all, h_hmx_noattn, st_hmx_noattn, st_bytes_slack, stats) != 0) return 609;
+            if (g_hmx_attn_job.batch != 0u) return 609;
+            g_hmx.attn_enabled = 1u;
+
+            lfm3_sliding_layer_f64_step(
+                slab, &sd_slack, &sd_slack.layers[0], 10000.0f, pos0, batch,
+                h_in_all + (size_t)pos0 * hs, h_cpu_ref + (size_t)pos0 * hs,
+                ref_k_work, ref_v_work
+            );
+
+            double cpu_max = 0.0, cpu_rel = 0.0;
+            compute_diff_stats(h_hmx + (size_t)pos0 * hs, h_cpu_ref + (size_t)pos0 * hs, (size_t)batch * hs, &cpu_max, &cpu_rel);
+            double hmx_hvx_max = 0.0, hmx_hvx_rel = 0.0;
+            compute_diff_stats(h_hmx + (size_t)pos0 * hs, h_hvx_noslack + (size_t)pos0 * hs, (size_t)batch * hs, &hmx_hvx_max, &hmx_hvx_rel);
+            double attn_max = 0.0, attn_rel = 0.0;
+            compute_diff_stats(h_hmx + (size_t)pos0 * hs, h_hmx_noattn + (size_t)pos0 * hs, (size_t)batch * hs, &attn_max, &attn_rel);
+
+            printf("LFM3_SW_SLACK pos0=%4u B=%3u: HMX_vs_CPU=%.6f HMX_vs_HVX=%.6f HMX_ATTN_vs_HVX_ATTN=%.6f HVX_slack_diff=%.1f\n",
+                pos0, batch, cpu_rel, hmx_hvx_rel, attn_rel, hvx_max);
+            if (!(cpu_rel < 5.0e-3)) return 610;
+            if (!(hmx_hvx_rel < 3.0e-2)) return 611;
+            if (!(attn_rel < 1.0e-2)) return 612;
+
+            if (batch == 128u && (pos0 == 250u || pos0 == 300u || pos0 == 1000u)) {
+                uint32_t d_start = pos0 + batch;
+                float d_hmx[4][256], d_hvx_sl[4][256], d_hvx_ns[4][256], d_cpu[4][256];
+                uint64_t d_st[7];
+                for (uint32_t dt = 0u; dt < 4u; dt++) {
+                    uint32_t dp = d_start + dt;
+                    if (run_qwen35_b1(slab, slab_bytes, &sd_slack, dp, 1000000.0f, 10000.0f, h_in_all + (size_t)dp * hs, d_hmx[dt], st_hmx, st_bytes_slack, d_st) != 0) return 613;
+                    if (run_qwen35_b1(slab, slab_bytes, &sd_slack, dp, 1000000.0f, 10000.0f, h_in_all + (size_t)dp * hs, d_hvx_sl[dt], st_hvx_slack, st_bytes_slack, d_st) != 0) return 614;
+                    if (run_qwen35_b1(slab, slab_bytes, &sd_noslack, dp, 1000000.0f, 10000.0f, h_in_all + (size_t)dp * hs, d_hvx_ns[dt], st_hvx_noslack, st_bytes_noslack, d_st) != 0) return 615;
+                    lfm3_sliding_layer_f64_step(
+                        slab, &sd_slack, &sd_slack.layers[0], 10000.0f, dp, 1u,
+                        h_in_all + (size_t)dp * hs, d_cpu[dt], ref_k_work, ref_v_work
+                    );
+                }
+                double d_exact_max = 0.0, d_exact_rel = 0.0;
+                compute_diff_stats(&d_hvx_sl[0][0], &d_hvx_ns[0][0], 4u * hs, &d_exact_max, &d_exact_rel);
+                double d_hmx_hvx_max = 0.0, d_hmx_hvx_rel = 0.0;
+                compute_diff_stats(&d_hmx[0][0], &d_hvx_ns[0][0], 4u * hs, &d_hmx_hvx_max, &d_hmx_hvx_rel);
+                double d_hmx_cpu_max = 0.0, d_hmx_cpu_rel = 0.0;
+                compute_diff_stats(&d_hmx[0][0], &d_cpu[0][0], 4u * hs, &d_hmx_cpu_max, &d_hmx_cpu_rel);
+                printf("LFM3_SW_SLACK_DECODE after pos0=%u+128 (%u..%u): HVX_sl_vs_ns=%.7f HMX_vs_HVX=%.6f HMX_vs_CPU=%.6f\n",
+                    pos0, d_start, d_start + 3u, d_exact_max, d_hmx_hvx_rel, d_hmx_cpu_rel);
+                if (d_exact_max != 0.0) return 616;
+                if (!(d_hmx_hvx_rel < 3.0e-2)) return 617;
+                if (!(d_hmx_cpu_rel < 3.0e-2)) return 618;
+            }
+        }
+    }
+
+    {
+        const uint32_t rb_pos0 = 382u;
+        const uint32_t rb_b = 4u;
+        if (call_op_init(4u, 8u * 1024u * 1024u, 0u, init_out) != 0) return 619;
+        memset(st_hmx, 0, st_bytes_slack);
+        for (uint32_t p = 0u; p < rb_pos0; p++) {
+            uint32_t s_sl = p % sw_cap;
+            for (uint32_t kh = 0u; kh < n_kv; kh++) {
+                size_t o = ((size_t)p * n_kv + kh) * hd;
+                kv_q8_store_kv_row(
+                    st_hmx + sd_slack.layers[0].kv_k_off,
+                    st_hmx + sd_slack.layers[0].kv_v_off,
+                    hist_k_src + o, hist_v_src + o,
+                    (size_t)kh * sw_cap + s_sl, n_kv, sw_cap, hd
+                );
+            }
+        }
+
+        uint8_t *st_seq[4];
+        float seq_out[4][256];
+        uint64_t b1_st[7];
+        memcpy(st_hvx_slack, st_hmx, st_bytes_slack);
+        for (uint32_t t = 0u; t < rb_b; t++) {
+            st_seq[t] = (uint8_t *)xalloc_aligned(128u, st_bytes_slack);
+            if (run_qwen35_b1(slab, slab_bytes, &sd_slack, rb_pos0 + t, 1000000.0f, 10000.0f, h_in_all + (size_t)(rb_pos0 + t) * hs, seq_out[t], st_hvx_slack, st_bytes_slack, b1_st) != 0) return 620;
+            memcpy(st_seq[t], st_hvx_slack, st_bytes_slack);
+        }
+
+        size_t slot_kv_b = align_up_sz(kv_q8_tensor_bytes(n_kv, 1u, hd), 128u);
+        size_t snap_stride_b = 2u * slot_kv_b;
+        uint8_t *snap_buf = (uint8_t *)xalloc_aligned(128u, (size_t)(rb_b - 1u) * snap_stride_b);
+        memset(snap_buf, 0, (size_t)(rb_b - 1u) * snap_stride_b);
+        qwen35_slab_desc_t sd_rb = sd_slack;
+        sd_rb.layers[0].snap_conv_off = 0u;
+        sd_rb.layers[0].snap_s_off = (uint32_t)slot_kv_b;
+
+        memcpy(st_hvx_slack, st_hmx, st_bytes_slack);
+        float *aux_rb = (float *)xalloc_aligned(128u, (size_t)rb_b * 256u * 4u);
+        fill_qwen35_aux(aux_rb, rb_pos0, rb_b, sd_rb.rotary_dim, 1000000.0f, 1u, hd, 10000.0f);
+        float *h_b = (float *)(g_prefill_l2 + 0u);
+        memcpy(h_b, h_in_all + (size_t)rb_pos0 * hs, (size_t)rb_b * hs * 4u);
+        uint64_t sub_ticks[3] = {0};
+        int locked = hvx_enter();
+        int rb_rc = run_qwen35_slab_batch_body(
+            slab, &sd_rb, rb_pos0, rb_b, aux_rb, st_hvx_slack, snap_buf, (uint32_t)(snap_stride_b >> 2), sub_ticks
+        );
+        hvx_leave(locked);
+        if (rb_rc != 0) return 621;
+
+        double rb_max = 0.0, rb_rel = 0.0;
+        compute_diff_stats(h_b, &seq_out[0][0], (size_t)rb_b * hs, &rb_max, &rb_rel);
+        if (rb_max != 0.0) return 622;
+
+        uint8_t *st_after_batch = (uint8_t *)xalloc_aligned(128u, st_bytes_slack);
+        memcpy(st_after_batch, st_hvx_slack, st_bytes_slack);
+        size_t kv_sc_off = kv_q8_scale_offset(n_kv, sw_cap, hd);
+        size_t sn_sc_off = kv_q8_scale_offset(n_kv, 1u, hd);
+        size_t sc_row_b = (size_t)(hd >> 5) * 2u;
+
+        for (uint32_t keep = 1u; keep < rb_b; keep++) {
+            memcpy(st_hvx_slack, st_after_batch, st_bytes_slack);
+            for (uint32_t t = keep; t < rb_b; t++) {
+                uint32_t abs_p = rb_pos0 + t;
+                if (abs_p < sw_cap) continue;
+                uint32_t ring_slot = abs_p % sw_cap;
+                const uint8_t *sn_step = snap_buf + (size_t)(t - 1u) * snap_stride_b;
+                for (uint32_t kh = 0u; kh < n_kv; kh++) {
+                    size_t kq = ((size_t)kh * sw_cap + ring_slot) * hd;
+                    size_t sq = (size_t)kh * hd;
+                    size_t ks = kv_sc_off + ((size_t)kh * sw_cap + ring_slot) * sc_row_b;
+                    size_t ss = sn_sc_off + (size_t)kh * sc_row_b;
+                    memcpy(st_hvx_slack + sd_rb.layers[0].kv_k_off + kq, sn_step + sd_rb.layers[0].snap_conv_off + sq, hd);
+                    memcpy(st_hvx_slack + sd_rb.layers[0].kv_k_off + ks, sn_step + sd_rb.layers[0].snap_conv_off + ss, sc_row_b);
+                    memcpy(st_hvx_slack + sd_rb.layers[0].kv_v_off + kq, sn_step + sd_rb.layers[0].snap_s_off + sq, hd);
+                    memcpy(st_hvx_slack + sd_rb.layers[0].kv_v_off + ks, sn_step + sd_rb.layers[0].snap_s_off + ss, sc_row_b);
+                }
+            }
+            float follow_rb[256], follow_seq[256];
+            if (run_qwen35_b1(slab, slab_bytes, &sd_slack, rb_pos0 + keep, 1000000.0f, 10000.0f, h_in_all + (size_t)(rb_pos0 + keep) * hs, follow_rb, st_hvx_slack, st_bytes_slack, b1_st) != 0) return 623;
+            memcpy(st_hmx_noattn, st_seq[keep - 1u], st_bytes_slack);
+            if (run_qwen35_b1(slab, slab_bytes, &sd_slack, rb_pos0 + keep, 1000000.0f, 10000.0f, h_in_all + (size_t)(rb_pos0 + keep) * hs, follow_seq, st_hmx_noattn, st_bytes_slack, b1_st) != 0) return 624;
+            double f_max = 0.0, f_rel = 0.0;
+            compute_diff_stats(follow_rb, follow_seq, hs, &f_max, &f_rel);
+            if (f_max != 0.0) return 625;
+            if (memcmp(st_hvx_slack, st_hmx_noattn, st_bytes_slack) != 0) return 626;
+        }
+        printf("LFM3_SW_SLACK_ROLLBACK pos0=%u B=%u across sw_cap=%u: 0-bit exact state & decode for keep=1,2,3\n",
+            rb_pos0, rb_b, sw_cap);
+        for (uint32_t t = 0u; t < rb_b; t++) free(st_seq[t]);
+        free(snap_buf); free(aux_rb); free(st_after_batch);
+    }
+
+    free(slab); free(hist_k_src); free(hist_v_src); free(hist_k_q8); free(hist_v_q8);
+    free(h_in_all); free(h_hmx); free(h_hmx_noattn); free(h_hvx_slack); free(h_hvx_noslack);
+    free(h_cpu_ref); free(ref_k_work); free(ref_v_work);
+    free(st_hmx); free(st_hmx_noattn); free(st_hvx_slack); free(st_hvx_noslack);
+    return 0;
+}
+
 int main(void) {
     int rc;
     if ((rc = test_helpers_vs_f64_ref()) != 0) {
@@ -993,6 +1510,10 @@ int main(void) {
     }
     if ((rc = test_minicpm5_and_granite_gqa_mixed_q3_and_f16kv()) != 0) {
         fprintf(stderr, "FAIL test_minicpm5_and_granite_gqa_mixed_q3_and_f16kv rc=%d\n", rc);
+        return rc;
+    }
+    if ((rc = test_lfm3_sw_slack_cross_window_decode_and_rollback()) != 0) {
+        fprintf(stderr, "FAIL test_lfm3_sw_slack_cross_window_decode_and_rollback rc=%d\n", rc);
         return rc;
     }
     op_shutdown();

@@ -596,9 +596,10 @@ struct Cq35SlabDesc {
     flags: u32,
     conv_kernel: u32,
     sliding_window: u32,
+    sw_kv_capacity: u32,
     layers: [Cq35LayerDesc; 16],
 }
-const _: () = assert!(std::mem::size_of::<Cq35SlabDesc>() == 88 + 16 * 216);
+const _: () = assert!(std::mem::size_of::<Cq35SlabDesc>() == 92 + 16 * 216);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -827,6 +828,7 @@ fn write_dsp_fixture(
         flags: QWEN35_SLAB_FLAG_GATED_ATTN,
         conv_kernel: 0,
         sliding_window: 0,
+        sw_kv_capacity: 0,
         layers: [Cq35LayerDesc::default(); 16],
     };
     dense_desc.layers[0] = ld0;

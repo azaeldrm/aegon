@@ -179,7 +179,8 @@ static int run_qwen35_slab_batch_body(
             acc_dn += read_utimer() - ts0;
         } else {
             uint32_t is_sliding = (lk == QWEN35_LAYER_SLIDING_ATTN) ? 1u : 0u;
-            uint32_t layer_kv_cap = is_sliding ? sd->sliding_window : sd->kv_capacity;
+            uint32_t layer_kv_cap = is_sliding ? qwen35_sw_kv_cap(sd) : sd->kv_capacity;
+            uint32_t eff_sw = is_sliding ? ((sd->sliding_window < layer_kv_cap) ? sd->sliding_window : layer_kv_cap) : 0u;
             uint32_t layer_rot = (is_sliding && dual_rope) ? hd : rotary_dim;
             const float *layer_aux = (is_sliding && dual_rope) ? (aux_all + (size_t)batch * 128u) : aux_all;
 
@@ -225,7 +226,7 @@ static int run_qwen35_slab_batch_body(
                 }
             }
 
-            uint32_t sw_wrap_hazard = (is_sliding && layer_kv_cap > 0u && (pos0 + batch) > layer_kv_cap) ? 1u : 0u;
+            uint32_t sw_wrap_hazard = (is_sliding && layer_kv_cap > 0u && (pos0 + batch) > layer_kv_cap && (eff_sw + batch - 1u) > layer_kv_cap) ? 1u : 0u;
 
             g_ctx.job_kind = JOB_KIND_QKV_NORM_ROPE_B;
             g_ctx.qkv_rope_job.mode = 1u;
@@ -274,7 +275,7 @@ static int run_qwen35_slab_batch_body(
                             hvx_store_f32_as_vhf(vt + (size_t)head * hd, kv_v_hf + ((size_t)head * layer_kv_cap + s) * hd, hd);
                         }
                     }
-                    uint32_t st_p = (p_cur + 1u > layer_kv_cap) ? (p_cur + 1u - layer_kv_cap) : 0u;
+                    uint32_t st_p = (p_cur + 1u > eff_sw) ? (p_cur + 1u - eff_sw) : 0u;
                     uint32_t slen = (p_cur + 1u) - st_p;
                     g_ctx.job_kind = JOB_KIND_ATTN;
                     g_ctx.attn_job.q_buf = q_buf_b + (size_t)t * q_dim;
@@ -317,7 +318,7 @@ static int run_qwen35_slab_batch_body(
                 g_ctx.attn_job.is_sliding = is_sliding;
                 g_ctx.attn_job.batch = batch;
                 g_ctx.attn_job.pos0 = pos0;
-                g_ctx.attn_job.sliding_window = is_sliding ? layer_kv_cap : 0u;
+                g_ctx.attn_job.sliding_window = eff_sw;
                 g_ctx.attn_job.kv_fmt = kv_fmt;
                 dispatch_current_job();
                 g_ctx.attn_job.head_gate_buf = NULL;
@@ -494,7 +495,7 @@ static __attribute__((noinline)) void run_qwen35_attn_hvx_chunked(
     float *at_out_b, float *scores,
     float *kv_k_base, float *kv_v_base,
     float attn_scale, uint32_t n_heads, uint32_t n_kv, uint32_t hd,
-    uint32_t layer_kv_cap, uint32_t is_sliding, uint32_t kv_fmt,
+    uint32_t layer_kv_cap, uint32_t is_sliding, uint32_t eff_sw, uint32_t kv_fmt,
     uint32_t batch, uint32_t pos0
 ) {
     uint32_t q_dim = n_heads * hd;
@@ -520,7 +521,7 @@ static __attribute__((noinline)) void run_qwen35_attn_hvx_chunked(
         g_ctx.attn_job.is_sliding = is_sliding;
         g_ctx.attn_job.batch = tb;
         g_ctx.attn_job.pos0 = pos0 + t0;
-        g_ctx.attn_job.sliding_window = is_sliding ? layer_kv_cap : 0u;
+        g_ctx.attn_job.sliding_window = eff_sw;
         g_ctx.attn_job.kv_fmt = kv_fmt;
         dispatch_current_job();
     }
@@ -533,7 +534,7 @@ static __attribute__((noinline)) void run_qwen35_attn_sw_wrap_loop(
     float *at_out_b, float *scores,
     float *kv_k_base, float *kv_v_base,
     float attn_scale, uint32_t n_heads, uint32_t n_kv, uint32_t hd,
-    uint32_t layer_kv_cap, uint32_t kv_fmt,
+    uint32_t layer_kv_cap, uint32_t eff_sw, uint32_t kv_fmt,
     uint32_t batch, uint32_t pos0
 ) {
     uint32_t q_dim = n_heads * hd;
@@ -556,7 +557,7 @@ static __attribute__((noinline)) void run_qwen35_attn_sw_wrap_loop(
                 hvx_store_f32_as_vhf(vt + (size_t)head * hd, kv_v_hf + ((size_t)head * layer_kv_cap + s) * hd, hd);
             }
         }
-        uint32_t st_p = (p_cur + 1u > layer_kv_cap) ? (p_cur + 1u - layer_kv_cap) : 0u;
+        uint32_t st_p = (p_cur + 1u > eff_sw) ? (p_cur + 1u - eff_sw) : 0u;
         uint32_t slen = (p_cur + 1u) - st_p;
         g_ctx.job_kind = JOB_KIND_ATTN;
         g_ctx.attn_job.q_buf = q_buf_b + (size_t)t * q_dim;
@@ -807,7 +808,8 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             acc_dn += read_utimer() - ts0;
         } else {
             uint32_t is_sliding = (lk == QWEN35_LAYER_SLIDING_ATTN) ? 1u : 0u;
-            uint32_t layer_kv_cap = is_sliding ? sd->sliding_window : sd->kv_capacity;
+            uint32_t layer_kv_cap = is_sliding ? qwen35_sw_kv_cap(sd) : sd->kv_capacity;
+            uint32_t eff_sw = is_sliding ? ((sd->sliding_window < layer_kv_cap) ? sd->sliding_window : layer_kv_cap) : 0u;
             uint32_t layer_rot = (is_sliding && dual_rope) ? hd : rotary_dim;
             const float *layer_aux = (is_sliding && dual_rope) ? (aux_all + (size_t)batch * 128u) : aux_all;
             uint32_t q_rows = gated_attn ? (q_dim * 2u) : q_dim;
@@ -833,7 +835,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             uint32_t kv_fmt = (sd->flags & QWEN35_SLAB_FLAG_KV_Q8) ? KV_FMT_Q8 : KV_FMT_F16;
             float *kv_k_base = (float *)(state_buf + L->kv_k_off);
             float *kv_v_base = (float *)(state_buf + L->kv_v_off);
-            uint32_t sw_wrap_hazard = (is_sliding && layer_kv_cap > 0u && (pos0 + batch) > layer_kv_cap) ? 1u : 0u;
+            uint32_t sw_wrap_hazard = (is_sliding && layer_kv_cap > 0u && (pos0 + batch) > layer_kv_cap && (eff_sw + batch - 1u) > layer_kv_cap) ? 1u : 0u;
 
             g_ctx.job_kind = JOB_KIND_QKV_NORM_ROPE_B;
             g_ctx.qkv_rope_job.mode = 1u;
@@ -867,14 +869,14 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
                 run_qwen35_attn_sw_wrap_loop(
                     q_buf_b, gated_attn ? at_gate_b : NULL, head_gate ? alpha_buf : NULL,
                     k_b, v_b, at_out_b, scores, kv_k_base, kv_v_base,
-                    attn_scale, n_heads, n_kv, hd, layer_kv_cap, kv_fmt, batch, pos0
+                    attn_scale, n_heads, n_kv, hd, layer_kv_cap, eff_sw, kv_fmt, batch, pos0
                 );
                 attn_sub[3] += read_utimer() - thv0;
             } else if (hmx_attn_can_handle(kv_fmt, batch, hd)) {
                 if (hmx_attn_q8_gqa(
                         q_buf_b, kv_k_base, kv_v_base, at_out_b, attn_scale,
                         n_heads, n_kv, hd, layer_kv_cap, is_sliding, batch, pos0,
-                        is_sliding ? layer_kv_cap : 0u, attn_sub)) {
+                        eff_sw, attn_sub)) {
                     uint64_t tg0 = read_utimer();
                     if (gated_attn) {
                         qwen35_apply_attn_gate_f32_b(at_out_b, at_gate_b, batch, q_dim);
@@ -894,7 +896,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
                     run_qwen35_attn_hvx_chunked(
                         q_buf_b, gated_attn ? at_gate_b : NULL, head_gate ? alpha_buf : NULL,
                         at_out_b, scores, kv_k_base, kv_v_base,
-                        attn_scale, n_heads, n_kv, hd, layer_kv_cap, is_sliding, kv_fmt, batch, pos0
+                        attn_scale, n_heads, n_kv, hd, layer_kv_cap, is_sliding, eff_sw, kv_fmt, batch, pos0
                     );
                     attn_sub[3] += read_utimer() - tfb0;
                 }
@@ -903,7 +905,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
                 run_qwen35_attn_hvx_chunked(
                     q_buf_b, gated_attn ? at_gate_b : NULL, head_gate ? alpha_buf : NULL,
                     at_out_b, scores, kv_k_base, kv_v_base,
-                    attn_scale, n_heads, n_kv, hd, layer_kv_cap, is_sliding, kv_fmt, batch, pos0
+                    attn_scale, n_heads, n_kv, hd, layer_kv_cap, is_sliding, eff_sw, kv_fmt, batch, pos0
                 );
                 attn_sub[3] += read_utimer() - thv0;
             }

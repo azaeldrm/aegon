@@ -81,12 +81,17 @@ typedef struct {
     uint32_t flags;
     uint32_t conv_kernel;
     uint32_t sliding_window;
+    uint32_t sw_kv_capacity;
     qwen35_layer_desc_t layers[MAX_SLAB_LAYERS];
 } qwen35_slab_desc_t;
-_Static_assert(sizeof(qwen35_slab_desc_t) == 88u + MAX_SLAB_LAYERS * 216u,
+_Static_assert(sizeof(qwen35_slab_desc_t) == 92u + MAX_SLAB_LAYERS * 216u,
                "qwen35_slab_desc_t ABI size mismatch with Rust Qwen35SlabDesc");
-_Static_assert(__builtin_offsetof(qwen35_slab_desc_t, layers) == 88u,
+_Static_assert(__builtin_offsetof(qwen35_slab_desc_t, layers) == 92u,
                "qwen35_slab_desc_t layers offset mismatch");
+
+static inline uint32_t qwen35_sw_kv_cap(const qwen35_slab_desc_t *sd) {
+    return sd->sw_kv_capacity ? sd->sw_kv_capacity : sd->sliding_window;
+}
 
 static inline int qwen35_slab_check_striped(const qwen35_slab_desc_t *sd) {
     if (sd->num_layers > MAX_SLAB_LAYERS) return -2;
@@ -114,8 +119,14 @@ static inline int qwen35_slab_check_striped(const qwen35_slab_desc_t *sd) {
         if (lk == QWEN35_LAYER_FULL_ATTN && (sd->kv_capacity == 0u || sd->kv_capacity > cap_lim)) {
             return -2;
         }
-        if (lk == QWEN35_LAYER_SLIDING_ATTN && (sd->sliding_window == 0u || sd->sliding_window > cap_lim)) {
-            return -2;
+        if (lk == QWEN35_LAYER_SLIDING_ATTN) {
+            uint32_t sw_cap = qwen35_sw_kv_cap(sd);
+            if (sd->sliding_window == 0u || sw_cap == 0u || sw_cap > cap_lim) {
+                return -2;
+            }
+            if (sd->kv_capacity > 0u && sw_cap < sd->sliding_window && sw_cap < sd->kv_capacity) {
+                return -2;
+            }
         }
         if (lk == QWEN35_LAYER_SHORTCONV && (sd->conv_kernel < 2u || sd->conv_kernel > 8u)) {
             return -2;
@@ -288,12 +299,13 @@ static void run_qwen35_slab_b1_body(
             acc_dn += read_utimer() - ts0;
         } else {
             uint32_t is_sliding = (lk == QWEN35_LAYER_SLIDING_ATTN) ? 1u : 0u;
-            uint32_t layer_kv_cap = is_sliding ? sd->sliding_window : sd->kv_capacity;
+            uint32_t layer_kv_cap = is_sliding ? qwen35_sw_kv_cap(sd) : sd->kv_capacity;
+            uint32_t eff_sw = is_sliding ? ((sd->sliding_window < layer_kv_cap) ? sd->sliding_window : layer_kv_cap) : 0u;
             uint32_t layer_rot = (is_sliding && dual_rope) ? hd : rotary_dim;
             const float *layer_cos = (is_sliding && dual_rope) ? cos_s : cos_t;
             const float *layer_sin = (is_sliding && dual_rope) ? sin_s : sin_t;
             uint32_t kv_slot = is_sliding ? dsp_mod_u32(pos, layer_kv_cap) : pos;
-            uint32_t start_pos = (is_sliding && (pos + 1u) > layer_kv_cap) ? (pos + 1u - layer_kv_cap) : 0u;
+            uint32_t start_pos = (is_sliding && (pos + 1u) > eff_sw) ? (pos + 1u - eff_sw) : 0u;
             uint32_t seq_len = (pos + 1u) - start_pos;
 
             float *q_gate_buf = qkv_buf;

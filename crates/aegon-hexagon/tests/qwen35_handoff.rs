@@ -831,17 +831,19 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
     export_qwen35_state_from_bytes(&q8_layout, &q8_from_fp16, pos, &logits, &mut back_fp16).unwrap();
     for (l, (sa, sb)) in st_fp16.layers.iter().zip(back_fp16.layers.iter()).enumerate() {
         if let (LayerState::Kv(src), LayerState::Kv(got)) = (sa, sb) {
-            let live = src.live_range(pos);
+            let live = got.live_range(pos);
             let mut q8_r = vec![0u32; src.cap * src.n_kv * src.head_dim / 4];
             let mut sc_r = vec![0u32; src.cap * src.n_kv * src.head_dim / 64];
             f16_head_major_to_q8g32(&src.k, src.n_kv, src.head_dim, src.cap, src.sliding, src.cap, src.sliding, live.clone(), &mut q8_r, &mut sc_r);
             let mut exp_k = vec![0u16; src.k.len()];
             q8g32_to_f16_head_major(&q8_r, &sc_r, src.n_kv, src.head_dim, src.cap, src.sliding, src.cap, src.sliding, live.clone(), &mut exp_k);
             for p in live {
-                let s = src.slot(p);
+                let ss = src.slot(p);
+                let gs = got.slot(p);
                 for h in 0..src.n_kv {
-                    let o = src.offset(h, s);
-                    assert_eq!(&got.k[o..o + src.head_dim], &exp_k[o..o + src.head_dim], "K dequant l={l} h={h} p={p}");
+                    let so = src.offset(h, ss);
+                    let go = got.offset(h, gs);
+                    assert_eq!(&got.k[go..go + src.head_dim], &exp_k[so..so + src.head_dim], "K dequant l={l} h={h} p={p}");
                 }
             }
         }
@@ -924,6 +926,209 @@ fn qwen35_q8_sliding_rollback_restore_entries_exact() {
 
     build_sliding_restore_entries(&[sl], KvFormat::F16, n_kv, hd, abs_pos, &mut entries);
     assert_eq!(entries.len(), n_kv * 2);
+}
+
+#[test]
+fn qwen35_lfm3_sliding_slack_handoff_restore_and_ram_delta() {
+    use aegon_core::config::{ConvMixConfig, DenseLayerKind};
+    use aegon_core::handoff::{KvFormat, KvLayerF16, KvLayerQ8, kv_q8_scale_offset, kv_q8_tensor_bytes};
+    use aegon_hexagon::qwen35_dsp::{
+        QWEN35_SW_SLACK, SlidingRestoreLayer, build_sliding_restore_entries,
+        export_qwen35_state_q8_from_bytes, qwen35_sliding_kv_cap,
+    };
+
+    let mut cfg = synthetic_qwen35_config(24);
+    cfg.num_hidden_layers = 24;
+    cfg.hidden_size = 2048;
+    cfg.intermediate_size = 7680;
+    cfg.num_attention_heads = 16;
+    cfg.num_key_value_heads = 4;
+    cfg.head_dim = 128;
+    cfg.rotary_dim = 64;
+    cfg.full_attention_interval = 0;
+    cfg.gated_attention = false;
+    let mut layer_kinds = vec![DenseLayerKind::ShortConv; 24];
+    for &l in &[2usize, 6, 10, 14, 18, 22] {
+        layer_kinds[l] = DenseLayerKind::FullAttn;
+    }
+    for &l in &[4usize, 8, 12, 16, 20] {
+        layer_kinds[l] = DenseLayerKind::SlidingAttn;
+    }
+    cfg.conv_mix = Some(ConvMixConfig {
+        layer_kinds,
+        conv_kernel: 7,
+        sliding_window: 256,
+        sliding_rope_theta: 10_000.0,
+        sandwich_norm: true,
+        head_gate: true,
+    });
+
+    assert_eq!(qwen35_sliding_kv_cap(256, 2048), 256 + QWEN35_SW_SLACK);
+    assert_eq!(qwen35_sliding_kv_cap(256, 320), 320);
+
+    let max_ctx = 2048usize;
+    let q8_layout = Qwen35HexStateLayout::from_config_with_format(&cfg, max_ctx, KvFormat::Q8G32);
+    let f16_layout = Qwen35HexStateLayout::from_config_with_format(&cfg, max_ctx, KvFormat::F16);
+    assert_eq!(q8_layout.sliding_window, 256);
+    assert_eq!(q8_layout.sliding_kv_capacity(), 384);
+    assert_eq!(f16_layout.sliding_kv_capacity(), 384);
+
+    let sw_old_q8 = 5 * 2 * kv_q8_tensor_bytes(4, 256, 128);
+    let sw_new_q8 = 5 * 2 * kv_q8_tensor_bytes(4, 384, 128);
+    assert_eq!(sw_new_q8 - sw_old_q8, 696_320);
+    let sw_old_f16 = 5 * 2 * (4 * 256 * 128 * 2);
+    let sw_new_f16 = 5 * 2 * (4 * 384 * 128 * 2);
+    assert_eq!(sw_new_f16 - sw_old_f16, 1_310_720);
+
+    let mut rng = Lcg(0x51A0_2560);
+    for &pos in &[200usize, 300usize, 1000usize] {
+        let mut q8_layers = Vec::with_capacity(24);
+        let mut f16_layers = Vec::with_capacity(24);
+        for off in &q8_layout.layers {
+            match *off {
+                Qwen35HexLayerOff::FullAttn { .. } => {
+                    let mut q = KvLayerQ8::new(4, 128, max_ctx, false);
+                    for b in q.k.iter_mut().chain(q.v.iter_mut()) {
+                        *b = (((rng.next_u32() % 255) as i32 - 127) as i8) as u8;
+                    }
+                    for s in q.k_sc.iter_mut().chain(q.v_sc.iter_mut()) {
+                        *s = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
+                    }
+                    q8_layers.push(LayerState::KvQ8(q));
+
+                    let mut f = KvLayerF16::new(4, 128, max_ctx, false);
+                    for x in f.k.iter_mut().chain(f.v.iter_mut()) {
+                        *x = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
+                    }
+                    f16_layers.push(LayerState::Kv(f));
+                }
+                Qwen35HexLayerOff::SlidingAttn { .. } => {
+                    let mut q = KvLayerQ8::new(4, 128, 256, true);
+                    for b in q.k.iter_mut().chain(q.v.iter_mut()) {
+                        *b = (((rng.next_u32() % 255) as i32 - 127) as i8) as u8;
+                    }
+                    for s in q.k_sc.iter_mut().chain(q.v_sc.iter_mut()) {
+                        *s = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
+                    }
+                    q8_layers.push(LayerState::KvQ8(q));
+
+                    let mut f = KvLayerF16::new(4, 128, 256, true);
+                    for x in f.k.iter_mut().chain(f.v.iter_mut()) {
+                        *x = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
+                    }
+                    f16_layers.push(LayerState::Kv(f));
+                }
+                Qwen35HexLayerOff::ShortConv { conv_len, .. } => {
+                    let conv: Vec<f32> = (0..conv_len).map(|_| rng.f32()).collect();
+                    q8_layers.push(LayerState::Recurrent(RecurrentLayerState { conv: conv.clone(), s: Vec::new() }));
+                    f16_layers.push(LayerState::Recurrent(RecurrentLayerState { conv, s: Vec::new() }));
+                }
+                Qwen35HexLayerOff::DeltaNet { .. } => unreachable!(),
+            }
+        }
+        let st_q8 = HandoffState { arch: "qwen35".into(), pos, rope_delta: 0, layers: q8_layers, logits: Vec::new() };
+        let mut q8_buf = vec![0x5Au8; q8_layout.total_bytes];
+        import_qwen35_state_into_bytes(&q8_layout, &mut q8_buf, max_ctx, &st_q8).unwrap();
+
+        let vhf = build_qwen35_hexagon_vhf_layers(&q8_layout, &q8_buf, pos).unwrap();
+        let view = VhfTransferView { arch: "qwen35", pos, rope_delta: 0, layers: &vhf, logits: &[] };
+        let mut q8_buf2 = vec![0xA5u8; q8_layout.total_bytes];
+        import_qwen35_vhf_into_bytes(&q8_layout, &mut q8_buf2, max_ctx, &view).unwrap();
+
+        let mut out_q8 = HandoffState::default();
+        export_qwen35_state_q8_from_bytes(&q8_layout, &q8_buf2, pos, &[], &mut out_q8).unwrap();
+        for (l, (sa, sb)) in st_q8.layers.iter().zip(out_q8.layers.iter()).enumerate() {
+            if let (LayerState::KvQ8(a), LayerState::KvQ8(b)) = (sa, sb) {
+                assert_eq!(a.cap, b.cap, "pos={pos} layer={l} exported sliding cap must stay canonical 256");
+                let start = if b.sliding { pos.saturating_sub(b.cap) } else { 0 };
+                let sc_per = 128 / 32;
+                for h in 0..4 {
+                    for p in start..pos {
+                        let s = if b.sliding { p % b.cap } else { p };
+                        let qo = (h * b.cap + s) * 128;
+                        let so = (h * b.cap + s) * sc_per;
+                        assert_eq!(&a.k[qo..qo + 128], &b.k[qo..qo + 128], "Q8 K pos={pos} l={l} h={h} p={p}");
+                        assert_eq!(&a.v[qo..qo + 128], &b.v[qo..qo + 128], "Q8 V pos={pos} l={l} h={h} p={p}");
+                        assert_eq!(&a.k_sc[so..so + sc_per], &b.k_sc[so..so + sc_per]);
+                        assert_eq!(&a.v_sc[so..so + sc_per], &b.v_sc[so..so + sc_per]);
+                    }
+                }
+            }
+        }
+
+        let st_f16 = HandoffState { arch: "qwen35".into(), pos, rope_delta: 0, layers: f16_layers, logits: Vec::new() };
+        let mut f16_buf = vec![0x3Cu8; f16_layout.total_bytes];
+        import_qwen35_state_into_bytes(&f16_layout, &mut f16_buf, max_ctx, &st_f16).unwrap();
+        let mut out_f16 = HandoffState::default();
+        export_qwen35_state_from_bytes(&f16_layout, &f16_buf, pos, &[], &mut out_f16).unwrap();
+        for (l, (sa, sb)) in st_f16.layers.iter().zip(out_f16.layers.iter()).enumerate() {
+            if let (LayerState::Kv(a), LayerState::Kv(b)) = (sa, sb) {
+                assert_eq!(a.cap, b.cap, "F16 pos={pos} layer={l} exported sliding cap must stay canonical 256");
+                for p in b.live_range(pos) {
+                    let s = b.slot(p);
+                    for h in 0..4 {
+                        let o = b.offset(h, s);
+                        assert_eq!(&a.k[o..o + 128], &b.k[o..o + 128], "F16 K pos={pos} l={l} h={h} p={p}");
+                        assert_eq!(&a.v[o..o + 128], &b.v[o..o + 128], "F16 V pos={pos} l={l} h={h} p={p}");
+                    }
+                }
+            }
+        }
+
+        if pos == 300 {
+            let mut bad = st_q8.clone();
+            bad.layers[4] = LayerState::KvQ8(KvLayerQ8::new(4, 128, 128, true));
+            let sentinel = vec![0x77u8; q8_layout.total_bytes];
+            let mut untouched = sentinel.clone();
+            assert!(import_qwen35_state_into_bytes(&q8_layout, &mut untouched, max_ctx, &bad).is_err());
+            assert_eq!(untouched, sentinel);
+        }
+    }
+
+    let (n_kv, hd, cap) = (4usize, 128usize, 384usize);
+    let kv_b = kv_q8_tensor_bytes(n_kv, cap, hd);
+    let sn_b = kv_q8_tensor_bytes(n_kv, 1, hd);
+    let sl = SlidingRestoreLayer {
+        kv_k_off: 0,
+        kv_v_off: kv_b.next_multiple_of(128) as u32,
+        snap_k_off: 0,
+        snap_v_off: sn_b.next_multiple_of(128) as u32,
+        cap,
+    };
+    let mut entries = Vec::new();
+    build_sliding_restore_entries(&[sl], KvFormat::Q8G32, n_kv, hd, 260, &mut entries);
+    assert!(entries.is_empty(), "pos=260 < cap=384 has no ring overwrite");
+    for &abs_pos in &[384usize, 385usize, 1000usize] {
+        let ring_slot = abs_pos % cap;
+        let mut state = vec![0u8; (sl.kv_v_off as usize) + kv_b];
+        for (i, b) in state.iter_mut().enumerate() {
+            *b = ((i * 11 + 3) & 0xFF) as u8;
+        }
+        let orig = state.clone();
+        let mut snap = vec![0u8; (sl.snap_v_off as usize) + sn_b];
+        let kv_sc = kv_q8_scale_offset(n_kv, cap, hd);
+        let sn_sc = kv_q8_scale_offset(n_kv, 1, hd);
+        let sc_row = (hd / 32) * 2;
+        for (kb, sb) in [(sl.kv_k_off as usize, sl.snap_k_off as usize), (sl.kv_v_off as usize, sl.snap_v_off as usize)] {
+            for h in 0..n_kv {
+                let kq = kb + (h * cap + ring_slot) * hd;
+                let sq = sb + h * hd;
+                snap[sq..sq + hd].copy_from_slice(&state[kq..kq + hd]);
+                let ks = kb + kv_sc + (h * cap + ring_slot) * sc_row;
+                let ss = sb + sn_sc + h * sc_row;
+                snap[ss..ss + sc_row].copy_from_slice(&state[ks..ks + sc_row]);
+                state[kq..kq + hd].fill(0xAA);
+                state[ks..ks + sc_row].fill(0x55);
+            }
+        }
+        build_sliding_restore_entries(&[sl], KvFormat::Q8G32, n_kv, hd, abs_pos, &mut entries);
+        assert_eq!(entries.len(), n_kv * 4);
+        for e in &entries {
+            state[e.dst_off as usize..e.dst_off as usize + e.n_bytes as usize]
+                .copy_from_slice(&snap[e.src_off as usize..e.src_off as usize + e.n_bytes as usize]);
+        }
+        assert_eq!(state, orig, "Q8 slack ring restore mismatch at abs_pos={abs_pos}");
+    }
 }
 
 #[test]

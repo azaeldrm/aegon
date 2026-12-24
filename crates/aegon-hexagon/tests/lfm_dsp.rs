@@ -128,9 +128,10 @@ struct TestQwen35SlabDesc {
     flags: u32,
     conv_kernel: u32,
     sliding_window: u32,
+    sw_kv_capacity: u32,
     layers: [TestQwen35LayerDesc; MAX_SLAB_LAYERS],
 }
-const _: () = assert!(std::mem::size_of::<TestQwen35SlabDesc>() == 88 + MAX_SLAB_LAYERS * 216);
+const _: () = assert!(std::mem::size_of::<TestQwen35SlabDesc>() == 92 + MAX_SLAB_LAYERS * 216);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -846,9 +847,11 @@ fn test_lfm3_and_lfm25_config_and_cache_budget() {
         let state_layout = Qwen35HexStateLayout::from_config(&cfg, max_ctx);
         if path.contains("lfm3") {
             let n_sc = state_layout.layers.iter().filter(|l| matches!(l, Qwen35HexLayerOff::ShortConv { .. })).count();
-            let n_sw = state_layout.layers.iter().filter(|l| matches!(l, Qwen35HexLayerOff::SlidingAttn { cap: 256, .. })).count();
+            let n_sw = state_layout.layers.iter().filter(|l| matches!(l, Qwen35HexLayerOff::SlidingAttn { cap: 384, .. })).count();
             let n_fl = state_layout.layers.iter().filter(|l| matches!(l, Qwen35HexLayerOff::FullAttn { .. })).count();
             assert_eq!((n_sc, n_sw, n_fl), (13, 5, 6), "{path} layer count mismatch");
+            assert_eq!(state_layout.sliding_window, 256);
+            assert_eq!(state_layout.sliding_kv_capacity(), 384);
         } else {
             let moe = cfg.moe.as_ref().unwrap();
             let n_sc = state_layout.layers.iter().filter(|l| matches!(l, Qwen35HexLayerOff::ShortConv { .. })).count();
@@ -1240,6 +1243,7 @@ fn build_lfm3_real_3layer_slab(ws: &WeightSource, max_ctx: usize) -> Lfm3RealSla
             | QWEN35_SLAB_FLAG_DUAL_ROPE,
         conv_kernel: k as u32,
         sliding_window: sw as u32,
+        sw_kv_capacity: 0,
         layers: ldescs,
     };
     Lfm3RealSlab {
@@ -1849,6 +1853,7 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         flags: QWEN35_SLAB_FLAG_QK_NORM,
         conv_kernel: k_len as u32,
         sliding_window: 0,
+        sw_kv_capacity: 0,
         layers: [TestQwen35LayerDesc::default(); MAX_SLAB_LAYERS],
     };
     dense_sd.layers[0] = l0d;
@@ -2512,6 +2517,7 @@ fn test_dsp_snapshot_batch_bounds_guards() {
         flags: 0,
         conv_kernel: 0,
         sliding_window: 0,
+        sw_kv_capacity: 0,
         layers: [TestQwen35LayerDesc::default(); MAX_SLAB_LAYERS],
     };
     sd_dn.layers[0].is_full_attn = 0;
