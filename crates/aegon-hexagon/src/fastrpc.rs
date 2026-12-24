@@ -1,8 +1,9 @@
 //! Minimal zero-SDK FastRPC client (`dlopen("libcdsprpc.so")`).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static RPCMEM_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 static FAST_RPC_DSP_DIR: OnceLock<Option<String>> = OnceLock::new();
@@ -353,6 +354,22 @@ impl FastRpc {
         req_threads: u32,
         req_vtcm: u32,
     ) -> Result<[u64; 6], String> {
+        self.dsp_init_with_udma_quiet(dsp_handle, req_threads, req_vtcm, true)
+    }
+
+    /// Same as [`Self::dsp_init_with_udma`], retrying briefly if VTCM is transiently busy
+    /// (e.g. another NPU runtime finishing an inference call) and optionally suppressing
+    /// per-turn stderr status banners on re-acquire.
+    pub fn dsp_init_with_udma_quiet(
+        &self,
+        dsp_handle: u64,
+        req_threads: u32,
+        req_vtcm: u32,
+        log_status: bool,
+    ) -> Result<[u64; 6], String> {
+        const MAX_VTCM_RETRIES: u32 = 20;
+        const VTCM_RETRY_MS: u64 = 10;
+
         let udma_flags = read_hvx_udma_env();
         let hmx_enable = read_hexagon_hmx_env();
         let hmx_attn = read_hexagon_hmx_attn_env();
@@ -365,47 +382,186 @@ impl FastRpc {
         };
         let init_params = [req_threads, req_vtcm, udma_flags, hmx_flag];
         let mut init_out = [0u64; 6];
-        let mut init_args = [
-            RemoteArg {
-                buf: RemoteBuf {
-                    pv: init_params.as_ptr() as *mut c_void,
-                    n_len: std::mem::size_of_val(&init_params),
+        for attempt in 0..=MAX_VTCM_RETRIES {
+            init_out = [0u64; 6];
+            let mut init_args = [
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: init_params.as_ptr() as *mut c_void,
+                        n_len: std::mem::size_of_val(&init_params),
+                    },
                 },
-            },
-            RemoteArg {
-                buf: RemoteBuf {
-                    pv: init_out.as_mut_ptr().cast(),
-                    n_len: std::mem::size_of_val(&init_out),
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: init_out.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&init_out),
+                    },
                 },
-            },
-        ];
-        self.invoke(dsp_handle, 2, 1, 1, &mut init_args)?;
-        if init_out[0] != 0 {
+            ];
+            self.invoke(dsp_handle, 2, 1, 1, &mut init_args)?;
+            if init_out[0] == 0 {
+                break;
+            }
+            if init_out[0] == 1 && attempt < MAX_VTCM_RETRIES {
+                std::thread::sleep(Duration::from_millis(VTCM_RETRY_MS));
+                continue;
+            }
             return Err(format!("DSP op_init failed with status {}", init_out[0]));
         }
-        if udma_flags != 0 {
-            let out4 = init_out[4];
-            let dm_status = (out4 & 0xFFFF_FFFF) as u32;
-            let hi = (out4 >> 32) as u32;
-            let enabled = (hi & (1u32 << 0)) != 0;
-            let probe_ok = (hi & (1u32 << 1)) != 0;
-            let timeout = (hi & (1u32 << 2)) != 0;
-            let dm_err = (hi & (1u32 << 3)) != 0;
-            let mismatch = (hi & (1u32 << 4)) != 0;
-            let active_mode = (hi >> 5) & 0x7u32;
-            if enabled && probe_ok {
+        if log_status {
+            if udma_flags != 0 {
+                let out4 = init_out[4];
+                let dm_status = (out4 & 0xFFFF_FFFF) as u32;
+                let hi = (out4 >> 32) as u32;
+                let enabled = (hi & (1u32 << 0)) != 0;
+                let probe_ok = (hi & (1u32 << 1)) != 0;
+                let timeout = (hi & (1u32 << 2)) != 0;
+                let dm_err = (hi & (1u32 << 3)) != 0;
+                let mismatch = (hi & (1u32 << 4)) != 0;
+                let active_mode = (hi >> 5) & 0x7u32;
+                if enabled && probe_ok {
+                    eprintln!(
+                        "aegon-hexagon: UDMA enabled (probe ok, mode {active_mode}, dm_status=0x{dm_status:08x})"
+                    );
+                } else {
+                    eprintln!(
+                        "aegon-hexagon: UDMA requested (mode {udma_flags}) but probe failed (status 0x{out4:016x}, dm=0x{dm_status:08x}, timeout={}, dm_err={}, mismatch={}), using l2fetch",
+                        timeout as u8, dm_err as u8, mismatch as u8
+                    );
+                }
+            }
+            eprintln!("aegon-hexagon: {}", format_hmx_init_status(hmx_flag, init_out[5]));
+        }
+        Ok(init_out)
+    }
+
+    /// Release VTCM, persistent HVX workers, HMX compute resource, and CDSP power votes via
+    /// Method 5 (`op_shutdown`), leaving all mapped `rpcmem` weights and KV cache intact in DDR.
+    pub fn dsp_shutdown(&self, dsp_handle: u64) {
+        let mut dummy = [0u64; 1];
+        let mut args = [RemoteArg {
+            buf: RemoteBuf {
+                pv: dummy.as_mut_ptr().cast(),
+                n_len: 8,
+            },
+        }];
+        let _ = self.invoke(dsp_handle, 5, 0, 1, &mut args);
+    }
+}
+
+/// Read `AEGON_HEXAGON_KEEP_NPU` host toggle (OFF by default):
+/// - `"1"` / `"true"` / `"yes"` => keep VTCM, HVX workers, HMX context, and power votes pinned
+///   while the model is idle between calls (legacy behavior).
+/// - unset / `"0"` / other => release NPU fast resources automatically after model load and after
+///   each `prefill()` / `generate()` call so other NPU runtimes (e.g. QNN/LiteRT) can use the NPU
+///   between turns without unloading Aegon weights or KV cache.
+pub fn read_hexagon_keep_npu_env() -> bool {
+    parse_hexagon_keep_npu_env(std::env::var("AEGON_HEXAGON_KEEP_NPU").ok().as_deref())
+}
+
+pub(crate) fn parse_hexagon_keep_npu_env(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
+}
+
+/// Tracks whether a Hexagon DSP model currently holds NPU fast resources (VTCM, persistent HVX
+/// worker locks, HMX compute resource, and CDSP turbo power votes), enabling zero-overhead
+/// automatic release between turns and lazy re-acquire on the next op.
+pub struct DspResourceLease {
+    active: AtomicBool,
+    lock: Mutex<()>,
+    req_threads: u32,
+    req_vtcm: u32,
+    require_striped_vtcm: bool,
+}
+
+impl DspResourceLease {
+    pub fn new(
+        req_threads: u32,
+        req_vtcm: u32,
+        require_striped_vtcm: bool,
+        initially_active: bool,
+    ) -> Self {
+        Self {
+            active: AtomicBool::new(initially_active),
+            lock: Mutex::new(()),
+            req_threads,
+            req_vtcm,
+            require_striped_vtcm,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Ensure NPU fast resources are acquired before invoking DSP compute ops.
+    /// Fast path is a single atomic load (~1 ns) when already active.
+    pub fn ensure_active(&self, rpc: &FastRpc, dsp_handle: u64) -> Result<(), String> {
+        if self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        const MAX_STRIPE_RETRIES: u32 = 20;
+        const RETRY_MS: u64 = 10;
+        let t0 = Instant::now();
+        for attempt in 0..=MAX_STRIPE_RETRIES {
+            let init_out = rpc.dsp_init_with_udma_quiet(
+                dsp_handle,
+                self.req_threads,
+                self.req_vtcm,
+                false,
+            )?;
+            if self.require_striped_vtcm && !crate::hvx_stripe_enabled(init_out[1]) {
+                rpc.dsp_shutdown(dsp_handle);
+                if attempt < MAX_STRIPE_RETRIES {
+                    std::thread::sleep(Duration::from_millis(RETRY_MS));
+                    continue;
+                }
+                return Err(format!(
+                    "aegon-hexagon: NPU 8 MB VTCM unavailable on re-acquire (got {} bytes; another NPU runtime may be holding VTCM)",
+                    init_out[1]
+                ));
+            }
+            if std::env::var("AEGON_PROFILE").is_ok_and(|v| v == "1") {
+                let hmx_on = ((init_out[5] >> 40) & 1) != 0;
                 eprintln!(
-                    "aegon-hexagon: UDMA enabled (probe ok, mode {active_mode}, dm_status=0x{dm_status:08x})"
-                );
-            } else {
-                eprintln!(
-                    "aegon-hexagon: UDMA requested (mode {udma_flags}) but probe failed (status 0x{out4:016x}, dm=0x{dm_status:08x}, timeout={}, dm_err={}, mismatch={}), using l2fetch",
-                    timeout as u8, dm_err as u8, mismatch as u8
+                    "[aegon-hexagon] re-acquired NPU resources in {:.2} ms (vtcm={} KiB, hmx={})",
+                    t0.elapsed().as_secs_f64() * 1e3,
+                    init_out[1] / 1024,
+                    if hmx_on { "on" } else { "off" }
                 );
             }
+            self.active.store(true, Ordering::Release);
+            return Ok(());
         }
-        eprintln!("aegon-hexagon: {}", format_hmx_init_status(hmx_flag, init_out[5]));
-        Ok(init_out)
+        unreachable!()
+    }
+
+    /// Release NPU fast resources when idle between calls unless `AEGON_HEXAGON_KEEP_NPU=1`.
+    pub fn yield_resources(&self, rpc: &FastRpc, dsp_handle: u64) {
+        if read_hexagon_keep_npu_env() || !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let t0 = Instant::now();
+        rpc.dsp_shutdown(dsp_handle);
+        self.active.store(false, Ordering::Release);
+        if std::env::var("AEGON_PROFILE").is_ok_and(|v| v == "1") {
+            eprintln!(
+                "[aegon-hexagon] yielded NPU resources in {:.2} ms",
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
     }
 }
 
@@ -817,5 +973,88 @@ mod tests {
         assert!(off_env.contains("HMX off:"), "got {off_env}");
         let off_pwr = format_hmx_init_status(1, (5u64 << 32) | 0xFFFF_FFFD);
         assert!(off_pwr.contains("power_up"), "got {off_pwr}");
+    }
+
+    #[test]
+    fn dsp_resource_lease_yields_reacquires_and_retries_busy_vtcm() {
+        assert!(!parse_hexagon_keep_npu_env(None));
+        assert!(!parse_hexagon_keep_npu_env(Some("0")));
+        assert!(parse_hexagon_keep_npu_env(Some("1")));
+        assert!(parse_hexagon_keep_npu_env(Some("true")));
+
+        static INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SHUTDOWN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static BUSY_LEFT: AtomicUsize = AtomicUsize::new(2);
+
+        unsafe extern "C" fn dummy_sc(_: u32, _: *mut c_void, _: u32) -> c_int { 0 }
+        unsafe extern "C" fn dummy_open(_: *const c_char, _: *mut u64) -> c_int { 0 }
+        unsafe extern "C" fn mock_invoke(_: u64, sc: u32, pra: *mut RemoteArg) -> c_int {
+            let method = sc >> 24;
+            match method {
+                2 => {
+                    INIT_CALLS.fetch_add(1, Ordering::SeqCst);
+                    let out = unsafe { std::slice::from_raw_parts_mut((*pra.add(1)).buf.pv as *mut u64, 6) };
+                    let rem = BUSY_LEFT.load(Ordering::SeqCst);
+                    if rem > 0 && BUSY_LEFT.compare_exchange(rem, rem - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                        out[0] = 1; // transient VTCM busy
+                    } else {
+                        out[0] = 0;
+                        out[1] = 8 * 1024 * 1024;
+                        out[2] = 4;
+                        out[5] = (1u64 << 40) | 0x1234;
+                    }
+                    0
+                }
+                5 => {
+                    SHUTDOWN_CALLS.fetch_add(1, Ordering::SeqCst);
+                    0
+                }
+                _ => -1,
+            }
+        }
+        unsafe extern "C" fn dummy_close(_: u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_alloc(_: c_int, _: u32, _: c_int) -> *mut c_void { std::ptr::null_mut() }
+        unsafe extern "C" fn dummy_free(_: *mut c_void) {}
+
+        let rpc = FastRpc {
+            remote_session_control: dummy_sc,
+            remote_handle64_open: dummy_open,
+            remote_handle64_invoke: mock_invoke,
+            remote_handle64_close: dummy_close,
+            remote_handle64_control: None,
+            rpcmem_alloc2: None,
+            rpcmem_alloc: dummy_alloc,
+            rpcmem_free: dummy_free,
+            rpcmem_to_fd: None,
+            remote_mem_map: None,
+            remote_mem_unmap: None,
+        };
+
+        INIT_CALLS.store(0, Ordering::SeqCst);
+        SHUTDOWN_CALLS.store(0, Ordering::SeqCst);
+        BUSY_LEFT.store(2, Ordering::SeqCst);
+
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        assert!(!lease.is_active());
+        // Retries through 2 transient VTCM-busy responses and succeeds on the 3rd attempt.
+        lease.ensure_active(&rpc, 1).unwrap();
+        assert!(lease.is_active());
+        assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 3);
+
+        // Fast path does not invoke op_init again.
+        lease.ensure_active(&rpc, 1).unwrap();
+        assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 3);
+
+        // Yield calls op_shutdown once and flips inactive; second yield is a no-op.
+        lease.yield_resources(&rpc, 1);
+        assert!(!lease.is_active());
+        assert_eq!(SHUTDOWN_CALLS.load(Ordering::SeqCst), 1);
+        lease.yield_resources(&rpc, 1);
+        assert_eq!(SHUTDOWN_CALLS.load(Ordering::SeqCst), 1);
+
+        // Next call lazily re-acquires cleanly.
+        lease.ensure_active(&rpc, 1).unwrap();
+        assert!(lease.is_active());
+        assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 4);
     }
 }

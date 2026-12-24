@@ -365,6 +365,7 @@ impl HybridBackendSession for Gemma4HexagonSession {
     fn max_ctx(&self) -> usize { self.max_ctx }
     fn pos(&self) -> usize { self.pos }
     fn reset(&mut self) { Gemma4HexagonSession::reset(self); }
+    fn yield_npu(&mut self) { Gemma4HexagonSession::yield_dsp(self); }
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         Gemma4HexagonSession::prefill_tokens(self, tokens)
     }
@@ -525,6 +526,7 @@ impl HybridBackendSession for Qwen35HexagonSession {
     fn max_ctx(&self) -> usize { self.max_ctx }
     fn pos(&self) -> usize { self.pos }
     fn reset(&mut self) { Qwen35HexagonSession::reset(self); }
+    fn yield_npu(&mut self) { Qwen35HexagonSession::yield_dsp(self); }
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         Qwen35HexagonSession::prefill_tokens(self, tokens)
     }
@@ -686,6 +688,7 @@ impl HybridBackendSession for Qwen4MoeHexagonSession {
     fn max_ctx(&self) -> usize { self.max_ctx }
     fn pos(&self) -> usize { self.pos }
     fn reset(&mut self) { Qwen4MoeHexagonSession::reset(self); }
+    fn yield_npu(&mut self) { Qwen4MoeHexagonSession::yield_dsp(self); }
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         Qwen4MoeHexagonSession::prefill_tokens(self, tokens)
     }
@@ -1036,6 +1039,19 @@ impl SessionInner {
             SessionInner::Qwen4MoeHexagon(s) => s.reset(),
             SessionInner::Qwen4MoeVulkan(s) => s.reset(),
             SessionInner::Qwen4MoeHybrid(s) => s.reset(),
+        }
+    }
+    fn yield_npu(&mut self) {
+        match self {
+            SessionInner::Gemma4Hexagon(s) => s.yield_dsp(),
+            SessionInner::Gemma4Hybrid(s) => s.yield_npu(),
+            SessionInner::Gemma4StagedHybrid(s) => s.yield_npu(),
+            SessionInner::Qwen35Hexagon(s) => s.yield_dsp(),
+            SessionInner::Qwen35Hybrid(s) => s.yield_npu(),
+            SessionInner::Qwen35StagedHybrid(s) => s.yield_npu(),
+            SessionInner::Qwen4MoeHexagon(s) => s.yield_dsp(),
+            SessionInner::Qwen4MoeHybrid(s) => s.yield_npu(),
+            _ => {}
         }
     }
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
@@ -3248,6 +3264,9 @@ unsafe fn aegon_session_set_draft_model_inner(
         ))
     }));
 
+    if !session.is_null() {
+        unsafe { (&mut *session).inner.yield_npu() };
+    }
     match result {
         Ok(Ok(())) => AegonStatus::Ok,
         Ok(Err((st, msg))) => {
@@ -3309,6 +3328,7 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
         if !session.is_null() {
             let s = unsafe { &mut *session };
             s.inner.reset();
+            s.inner.yield_npu();
             s.vision_totals = VisionTotals::default();
             s.prefill_tokens = 0;
             s.prefill_ms = 0.0;
@@ -4355,6 +4375,8 @@ pub unsafe extern "C" fn aegon_prefill(
             return AegonStatus::ErrInvalidArg;
         }
         let s = unsafe { &mut *session };
+        let guard = NpuYieldGuard(s);
+        let s = &mut *guard.0;
         let mut toks = Vec::new();
         if count > 0 {
             let raw = unsafe { std::slice::from_raw_parts(tokens, count) };
@@ -4408,6 +4430,122 @@ pub unsafe extern "C" fn aegon_model_has_vision(model: *const AegonModel) -> i32
     .unwrap_or(0)
 }
 
+struct NpuYieldGuard<'a>(&'a mut AegonSession);
+
+impl Drop for NpuYieldGuard<'_> {
+    fn drop(&mut self) {
+        self.0.inner.yield_npu();
+    }
+}
+
+unsafe fn prefill_multimodal_inner(
+    s: &mut AegonSession,
+    prompt: *const c_char,
+    prompt_len: usize,
+    images: *const AegonImage,
+    image_count: usize,
+) -> AegonStatus {
+    if prompt.is_null()
+        || (image_count > 0 && images.is_null())
+        || !valid_slice_len::<u8>(prompt_len)
+        || !valid_slice_len::<AegonImage>(image_count)
+    {
+        set_last_error("invalid argument to aegon_session_prefill_multimodal");
+        return AegonStatus::ErrInvalidArg;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(prompt.cast::<u8>(), prompt_len) };
+    let prompt = String::from_utf8_lossy(bytes);
+    let add_bos = s.inner.pos() == 0;
+    if image_count == 0 {
+        let ids = s.inner.tokenizer().encode(&prompt, add_bos);
+        return if ids.is_empty() {
+            AegonStatus::Ok
+        } else {
+            run_prefill(s, &[PrefillSpan::Tokens(&ids)])
+        };
+    }
+    if !s.inner.supports_prefill_spans() {
+        set_last_error("this model does not accept images");
+        return AegonStatus::ErrInvalidArg;
+    }
+    let Some(vision) = s.vision.clone() else {
+        set_last_error("this model file has no vision encoder");
+        return AegonStatus::ErrInvalidArg;
+    };
+    // Validate image markers first so `image_count` is bounded by `prompt` before allocating.
+    let text = match vision.tokenize_around_images(
+        s.inner.tokenizer(),
+        &prompt,
+        image_count,
+        add_bos,
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            set_last_error(e);
+            return AegonStatus::ErrInvalidArg;
+        }
+    };
+    let mut views = Vec::new();
+    if views.try_reserve_exact(image_count).is_err() {
+        set_last_error("out of memory in aegon_session_prefill_multimodal");
+        return AegonStatus::ErrOom;
+    }
+    for (i, img) in unsafe { std::slice::from_raw_parts(images, image_count) }
+        .iter()
+        .enumerate()
+    {
+        let Some(row) = (img.width as usize).checked_mul(3) else {
+            set_last_error(format!("image {i} width overflows row byte count"));
+            return AegonStatus::ErrInvalidArg;
+        };
+        let stride = if img.stride == 0 { row } else { img.stride as usize };
+        if stride < row {
+            set_last_error(format!("image {i} stride {stride} is smaller than row {row}"));
+            return AegonStatus::ErrInvalidArg;
+        }
+        let len = stride
+            .checked_mul(img.height as usize)
+            .filter(|&n| n <= isize::MAX as usize);
+        let (Some(len), false) = (len, img.rgb.is_null()) else {
+            set_last_error(format!("image {i} has no pixels or an invalid size"));
+            return AegonStatus::ErrInvalidArg;
+        };
+        // The last row may end before the full stride.
+        let len = len.saturating_sub(stride.saturating_sub(row));
+        let rgb = unsafe { std::slice::from_raw_parts(img.rgb, len) };
+        match RgbImage::new(rgb, img.width as usize, img.height as usize, stride) {
+            Ok(v) => {
+                views.push((v, (img.max_tokens > 0).then_some(img.max_tokens as usize)))
+            }
+            Err(e) => {
+                set_last_error(e);
+                return AegonStatus::ErrInvalidArg;
+            }
+        }
+    }
+    let mut delta = VisionTotals {
+        backend: s.vision_totals.backend,
+        ..VisionTotals::default()
+    };
+    let embeds = match vision.encode(&views, &mut delta) {
+        Ok(e) => e,
+        Err(e) => {
+            s.vision_totals.load_ms += delta.load_ms;
+            set_last_error(e);
+            return AegonStatus::ErrBackend;
+        }
+    };
+    s.vision_totals.load_ms += delta.load_ms;
+    let st = run_prefill(s, &interleave(&text, &embeds));
+    if st == AegonStatus::Ok {
+        s.vision_totals.images += delta.images;
+        s.vision_totals.image_tokens += delta.image_tokens;
+        s.vision_totals.encode_ms += delta.encode_ms;
+        s.vision_totals.backend = delta.backend;
+    }
+    st
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_session_prefill_multimodal(
     session: *mut AegonSession,
@@ -4420,107 +4558,12 @@ pub unsafe extern "C" fn aegon_session_prefill_multimodal(
         "aegon_session_prefill_multimodal",
         AegonStatus::ErrBackend,
         || {
-            if session.is_null()
-                || prompt.is_null()
-                || (image_count > 0 && images.is_null())
-                || !valid_slice_len::<u8>(prompt_len)
-                || !valid_slice_len::<AegonImage>(image_count)
-            {
+            if session.is_null() {
                 set_last_error("invalid argument to aegon_session_prefill_multimodal");
                 return AegonStatus::ErrInvalidArg;
             }
-            let s = unsafe { &mut *session };
-            let bytes = unsafe { std::slice::from_raw_parts(prompt.cast::<u8>(), prompt_len) };
-            let prompt = String::from_utf8_lossy(bytes);
-            let add_bos = s.inner.pos() == 0;
-            if image_count == 0 {
-                let ids = s.inner.tokenizer().encode(&prompt, add_bos);
-                return if ids.is_empty() {
-                    AegonStatus::Ok
-                } else {
-                    run_prefill(s, &[PrefillSpan::Tokens(&ids)])
-                };
-            }
-            if !s.inner.supports_prefill_spans() {
-                set_last_error("this model does not accept images");
-                return AegonStatus::ErrInvalidArg;
-            }
-            let Some(vision) = s.vision.clone() else {
-                set_last_error("this model file has no vision encoder");
-                return AegonStatus::ErrInvalidArg;
-            };
-            // Validate image markers first so `image_count` is bounded by `prompt` before allocating.
-            let text = match vision.tokenize_around_images(
-                s.inner.tokenizer(),
-                &prompt,
-                image_count,
-                add_bos,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    set_last_error(e);
-                    return AegonStatus::ErrInvalidArg;
-                }
-            };
-            let mut views = Vec::new();
-            if views.try_reserve_exact(image_count).is_err() {
-                set_last_error("out of memory in aegon_session_prefill_multimodal");
-                return AegonStatus::ErrOom;
-            }
-            for (i, img) in unsafe { std::slice::from_raw_parts(images, image_count) }
-                .iter()
-                .enumerate()
-            {
-                let Some(row) = (img.width as usize).checked_mul(3) else {
-                    set_last_error(format!("image {i} width overflows row byte count"));
-                    return AegonStatus::ErrInvalidArg;
-                };
-                let stride = if img.stride == 0 { row } else { img.stride as usize };
-                if stride < row {
-                    set_last_error(format!("image {i} stride {stride} is smaller than row {row}"));
-                    return AegonStatus::ErrInvalidArg;
-                }
-                let len = stride
-                    .checked_mul(img.height as usize)
-                    .filter(|&n| n <= isize::MAX as usize);
-                let (Some(len), false) = (len, img.rgb.is_null()) else {
-                    set_last_error(format!("image {i} has no pixels or an invalid size"));
-                    return AegonStatus::ErrInvalidArg;
-                };
-                // The last row may end before the full stride.
-                let len = len.saturating_sub(stride.saturating_sub(row));
-                let rgb = unsafe { std::slice::from_raw_parts(img.rgb, len) };
-                match RgbImage::new(rgb, img.width as usize, img.height as usize, stride) {
-                    Ok(v) => {
-                        views.push((v, (img.max_tokens > 0).then_some(img.max_tokens as usize)))
-                    }
-                    Err(e) => {
-                        set_last_error(format!("image {i}: {e}"));
-                        return AegonStatus::ErrInvalidArg;
-                    }
-                }
-            }
-            let mut delta = VisionTotals {
-                backend: s.vision_totals.backend,
-                ..VisionTotals::default()
-            };
-            let embeds = match vision.encode(&views, &mut delta) {
-                Ok(e) => e,
-                Err(e) => {
-                    s.vision_totals.load_ms += delta.load_ms;
-                    set_last_error(e);
-                    return AegonStatus::ErrBackend;
-                }
-            };
-            s.vision_totals.load_ms += delta.load_ms;
-            let st = run_prefill(s, &interleave(&text, &embeds));
-            if st == AegonStatus::Ok {
-                s.vision_totals.images += delta.images;
-                s.vision_totals.image_tokens += delta.image_tokens;
-                s.vision_totals.encode_ms += delta.encode_ms;
-                s.vision_totals.backend = delta.backend;
-            }
-            st
+            let guard = NpuYieldGuard(unsafe { &mut *session });
+            unsafe { prefill_multimodal_inner(guard.0, prompt, prompt_len, images, image_count) }
         },
     )
 }
@@ -4562,6 +4605,11 @@ pub unsafe extern "C" fn aegon_decode_step(
         let st = decode_step_inner(s, &mut next, usize::MAX);
         if st == AegonStatus::Ok {
             unsafe { *out_next_token = next };
+            if s.inner.eos_token_ids().contains(&(next as u32)) {
+                s.inner.yield_npu();
+            }
+        } else {
+            s.inner.yield_npu();
         }
         st
     })
@@ -4602,13 +4650,18 @@ pub unsafe extern "C" fn aegon_generate_multimodal(
     user_data: *mut c_void,
 ) -> AegonStatus {
     ffi_status_guard("aegon_generate_multimodal", AegonStatus::ErrBackend, || {
+        if session.is_null() {
+            set_last_error("invalid argument to aegon_generate_multimodal");
+            return AegonStatus::ErrInvalidArg;
+        }
+        let guard = NpuYieldGuard(unsafe { &mut *session });
+        let s = &mut *guard.0;
         let st = unsafe {
-            aegon_session_prefill_multimodal(session, prompt, prompt_len, images, image_count)
+            prefill_multimodal_inner(s, prompt, prompt_len, images, image_count)
         };
         if st != AegonStatus::Ok {
             return st;
         }
-        let s = unsafe { &mut *session };
 
         let eos_ids = s.inner.eos_token_ids().to_vec();
         let mut cur = match s.last_token {

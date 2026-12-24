@@ -27,7 +27,7 @@ use aegon_cpu::kernels::gemv_view_pool;
 use crate::{grow_zeroed, rmsnorm_exact as rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
-use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
+use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
 use crate::{
     HEXAGON_DENSE_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat,
     binary_search_max_ctx, compute_dsp_dynamic_va_reserve_generic, copy_dsp_mat_striped,
@@ -136,6 +136,7 @@ pub struct Gemma4HexagonModel {
     pub dsp_threads: u32,
     pub power_vote_mask: u32,
     pub hmx_on: bool,
+    dsp_lease: DspResourceLease,
     slabs: Vec<RpcSlab>,
     lm_head_ptr: *mut u8,
     lm_head_size: usize,
@@ -2006,6 +2007,10 @@ impl Gemma4HexagonModel {
         };
         let stripe_on = hvx_stripe_enabled(init_out[1]);
         let hmx_on = ((init_out[5] >> 40) & 1) != 0;
+        let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, true);
+        // Release VTCM, HVX workers, HMX context, and turbo power immediately after probing
+        // so other NPU runtimes (e.g. QNN) can run while slabs pack or while the model is idle.
+        dsp_lease.yield_resources(&rpc, dsp_handle);
         let mut stripe_rearrange_dur = std::time::Duration::ZERO;
         let mut stripe_mat_count = 0usize;
 
@@ -2585,6 +2590,7 @@ impl Gemma4HexagonModel {
             dsp_threads: init_out[2] as u32,
             power_vote_mask: init_out[3] as u32,
             hmx_on,
+            dsp_lease,
             slabs,
             lm_head_ptr,
             lm_head_size,
@@ -2818,6 +2824,18 @@ impl Gemma4HexagonModel {
 
     pub(crate) fn kv_layout(&self) -> &[HexagonKvLayerDesc] {
         &self.kv_layout
+    }
+
+    /// Acquire VTCM, HVX workers, HMX context, and turbo power lazily if currently yielded.
+    #[inline]
+    pub fn ensure_dsp_active(&self) -> Result<(), String> {
+        self.dsp_lease.ensure_active(&self.rpc, self.dsp_handle)
+    }
+
+    /// Release NPU fast resources while keeping all mapped `rpcmem` weights and KV cache in DDR.
+    #[inline]
+    pub fn yield_dsp(&self) {
+        self.dsp_lease.yield_resources(&self.rpc, self.dsp_handle);
     }
 }
 
@@ -3101,6 +3119,7 @@ impl Gemma4HexagonSession {
         // Fast path: DSP Method 25 copies only the requested slots directly from L2-hot
         // kv_dsp_va (both F16 Vhf and Q8_G32, avoiding a full KV cache flush every draft round).
         if self.kv_dsp_va != 0 && n_slots <= 256 {
+            self.model.ensure_dsp_active()?;
             let fmt = self.model.kv_format;
             let sw_bytes =
                 n_slots * sw_desc.n_kv * gemma4_mtp_kv_raw_row_bytes(fmt, sw_desc.head_dim);
@@ -3703,6 +3722,7 @@ impl Gemma4HexagonSession {
         tokens: &[u32],
         out_logits: &mut Vec<Vec<f32>>,
     ) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         let vp = self.forward_verify_batch_raw(tokens, true)?;
         let b = tokens.len();
         let vocab = self.model.cfg.vocab_size;
@@ -3743,6 +3763,7 @@ impl Gemma4HexagonSession {
         tokens: &[u32],
         out_tokens: &mut Vec<u32>,
     ) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         let b = tokens.len();
         if b < 1 || b > 4 {
             return Err("Gemma4 forward_verify_batch expects 1..=4 tokens".into());
@@ -3825,6 +3846,7 @@ impl Gemma4HexagonSession {
     /// Batched 4-HVX + 8 MB VTCM prefill (`B = 32` rows per slab pass via DSP Method 13)
     /// supporting mixed token and image spans.
     pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         let hs = self.model.cfg.hidden_size;
         for span in spans {
             if let PrefillSpan::Image(embeds) = *span {
@@ -4275,7 +4297,12 @@ impl Gemma4HexagonSession {
         self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
     }
 
+    pub fn yield_dsp(&mut self) {
+        self.model.yield_dsp();
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         self.forward_row(PrefillRow::Token(token_id), compute_logits)
     }
 
@@ -4283,6 +4310,7 @@ impl Gemma4HexagonSession {
     /// logits transfer and CPU softcap/scan), falling back to full scores if the Gemma softcap
     /// certificate is inconclusive or if `AEGON_HEX_ARGMAX=0`.
     pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        self.model.ensure_dsp_active()?;
         if self.can_dsp_onecall() {
             let mut out = [0u32; 1];
             self.run_onecall_step(&[token_id], &mut out)?;
@@ -5067,6 +5095,7 @@ mod tests {
             dsp_threads: 4,
             power_vote_mask: 0,
             hmx_on: false,
+            dsp_lease: DspResourceLease::new(4, 8 * 1024 * 1024, false, true),
             slabs: Vec::new(),
             lm_head_ptr: std::ptr::null_mut(),
             lm_head_size: 0,
@@ -5209,6 +5238,7 @@ mod tests {
                 dsp_threads: 4,
                 power_vote_mask: 0,
                 hmx_on: false,
+                dsp_lease: DspResourceLease::new(4, 8 * 1024 * 1024, false, true),
                 slabs: Vec::new(),
                 lm_head_ptr: std::ptr::null_mut(),
                 lm_head_size: 0,

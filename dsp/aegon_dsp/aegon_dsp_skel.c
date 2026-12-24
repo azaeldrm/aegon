@@ -13178,6 +13178,11 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!vtcm || req_vtcm < VTCM_TOTAL_USED_BYTES) {
 #ifdef __hexagon__
         if (vtcm && HAP_release_VTCM) HAP_release_VTCM(vtcm);
+        if (HAP_power_set) {
+            struct { uint32_t type; uint32_t _union_pad; uint32_t power_up; uint32_t _pad2; } req_hvx = { 2u, 0u, 0u, 0u };
+            (void)HAP_power_set((void *)&g_ctx, &req_hvx);
+        }
+        if (HAP_power_destroy) HAP_power_destroy((void *)&g_ctx);
 #else
         free(vtcm);
 #endif
@@ -20431,6 +20436,10 @@ static int op_shutdown(void) {
     if (g_ctx.vtcm_base && HAP_release_VTCM) {
         HAP_release_VTCM(g_ctx.vtcm_base);
     }
+    if (HAP_power_set) {
+        struct { uint32_t type; uint32_t _union_pad; uint32_t power_up; uint32_t _pad2; } req_hvx = { 2u, 0u, 0u, 0u };
+        (void)HAP_power_set((void *)&g_ctx, &req_hvx);
+    }
     if (HAP_power_destroy) {
         HAP_power_destroy((void *)&g_ctx);
     }
@@ -20439,6 +20448,15 @@ static int op_shutdown(void) {
     free(g_ctx.vtcm_base);
 #endif
     g_ctx.vtcm_base = NULL;
+    g_ctx.vtcm_bytes = 0u;
+    g_ctx.f16_lut = NULL;
+    g_ctx.xb_lohi_vtcm = NULL;
+    g_ctx.udma_buf_vtcm = NULL;
+    g_ctx.xb_q3_vtcm = NULL;
+    g_ctx.xb_q2g64_vtcm = NULL;
+    g_ctx.xb_lohi_st_vtcm = NULL;
+    g_ctx.xb_q3_st_vtcm = NULL;
+    g_hvx_last_op_end = 0u;
     g_ctx.initialized = 0;
     return 0;
 }

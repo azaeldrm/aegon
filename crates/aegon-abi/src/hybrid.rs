@@ -259,6 +259,10 @@ pub trait HybridBackendSession: KvStateHandoff {
         false
     }
 
+    /// Release NPU fast resources (VTCM, HVX workers, HMX context, turbo power) when idle between
+    /// turns, keeping all model weights and KV cache resident. No-op on CPU/Vulkan backends.
+    fn yield_npu(&mut self) {}
+
     /// Configure tapped target layer indices for DSpark (`&[]` disables capture with zero overhead).
     fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
         if layers.is_empty() {
@@ -426,6 +430,10 @@ where
     #[inline]
     pub fn decode(&self) -> &D {
         &self.decode
+    }
+
+    pub fn yield_npu(&mut self) {
+        self.decode.yield_npu();
     }
 
     #[inline]

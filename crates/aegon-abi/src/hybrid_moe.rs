@@ -707,6 +707,12 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         }
     }
 
+    pub fn yield_npu(&mut self) {
+        if let SessionStage::Decode(ds) = &mut self.stage {
+            ds.yield_npu();
+        }
+    }
+
     /// Reset the session:
     /// - If Hexagon is already active, resets Hexagon in place (Hexagon-only from now on; never
     ///   reloads Vulkan).

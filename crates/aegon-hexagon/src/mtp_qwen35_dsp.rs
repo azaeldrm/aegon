@@ -897,6 +897,7 @@ impl Qwen35MtpDspDrafter {
             },
         ];
 
+        self.model.ensure_dsp_active()?;
         let t0 = self.profile.then(Instant::now);
         self.model
             .rpc
@@ -1231,6 +1232,7 @@ impl MtpDrafter for Qwen35MtpDspDrafter {
             },
         ];
 
+        self.model.ensure_dsp_active()?;
         let t0 = self.profile.then(Instant::now);
         self.model
             .rpc

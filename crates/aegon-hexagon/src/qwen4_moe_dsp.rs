@@ -40,7 +40,7 @@ use aegon_core::weights::{TensorView, WeightSource};
 use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
-use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
+use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
 use crate::step_link::{METHOD_STEP_LINK_SERVE, ROUTE_BYTES, STEP_BYTES, StepLink, StepLinkMem, cache_write_back};
 use crate::{
     HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32, MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat,
@@ -6015,6 +6015,7 @@ pub struct Qwen4MoeHexagonModel {
     pub rpc: Arc<FastRpc>,
     pub dsp_handle: u64,
     pub vtcm_bytes: u64,
+    dsp_lease: DspResourceLease,
     slabs: Vec<Qwen4RpcSlab>,
     layer_descs: Vec<Qwen4LayerDesc>,
     expert_names: Vec<ExpertNames>,
@@ -6569,6 +6570,8 @@ impl Qwen4MoeHexagonModel {
                 return Err(e);
             }
         };
+        let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, false, true);
+        dsp_lease.yield_resources(&rpc, dsp_handle);
 
         let hs = cfg.hidden_size;
         let hc_hs = cfg.hc_hidden_size();
@@ -6920,6 +6923,7 @@ impl Qwen4MoeHexagonModel {
             rpc,
             dsp_handle,
             vtcm_bytes: init_out[1],
+            dsp_lease,
             slabs,
             layer_descs,
             expert_names,
@@ -6943,6 +6947,16 @@ impl Qwen4MoeHexagonModel {
             inv_freq,
             mem_at_load,
         })
+    }
+
+    #[inline]
+    pub fn ensure_dsp_active(&self) -> Result<(), String> {
+        self.dsp_lease.ensure_active(&self.rpc, self.dsp_handle)
+    }
+
+    #[inline]
+    pub fn yield_dsp(&self) {
+        self.dsp_lease.yield_resources(&self.rpc, self.dsp_handle);
     }
 
     /// Zero-copy view of layer `layer`'s RAM-resident F32 router gate matrix
@@ -8184,7 +8198,13 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
+    pub fn yield_dsp(&mut self) {
+        let _ = self.pause_step_link();
+        self.model.yield_dsp();
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         if compute_logits && moe_prof::on() && std::env::var("AEGON_MOE_REPLAY").is_ok_and(|v| v == "1") {
             return self.forward_token_twice(token_id);
         }
@@ -9413,6 +9433,7 @@ impl Qwen4MoeHexagonSession {
         tokens: &[u32],
         logits_out: &mut Vec<Vec<f32>>,
     ) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         let b = tokens.len();
         if b < 1 || b > MAX_VERIFY_BATCH {
             return Err("Qwen4MoE forward_verify_batch expects 1..=4 tokens".into());
@@ -9644,6 +9665,7 @@ impl Qwen4MoeHexagonSession {
     /// Falls back cleanly to `forward_token` (which still uses Method 14+15 async overlap)
     /// for GGUF models, short prompts (< 4 tokens), or unsupported configs.
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         if tokens.is_empty() {
             return Ok(());
         }
@@ -12903,6 +12925,7 @@ mod tests {
             rpc: Arc::clone(&va.rpc),
             dsp_handle: 1,
             vtcm_bytes: 0,
+            dsp_lease: DspResourceLease::new(4, 8 * 1024 * 1024, false, true),
             slabs: Vec::new(),
             layer_descs: vec![Qwen4LayerDesc::default(); cfg.num_hidden_layers],
             expert_names: Vec::new(),

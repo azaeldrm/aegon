@@ -28,7 +28,7 @@ use aegon_cpu::kernels::gemv_view_pool;
 use crate::{grow_zeroed, rmsnorm_exact as rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
-use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
+use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
 use crate::qwen35_moe_aegon::{
     Qwen35BudgetEnv, Qwen35HexagonBudgetReport, budget_report_from_plan,
     build_qwen35_aegon_expert_cache, build_qwen35_moe_step_desc, build_qwen35_prefill_moe_desc,
@@ -2652,6 +2652,7 @@ pub struct Qwen35HexagonModel {
     pub vtcm_bytes: u64,
     pub dsp_threads: u32,
     pub power_vote_mask: u32,
+    dsp_lease: DspResourceLease,
     slabs: Vec<Qwen35RpcSlab>,
     moe: Option<Qwen35MoeModelData>,
     lm_head_name: String,
@@ -3792,6 +3793,8 @@ impl Qwen35HexagonModel {
                     .into(),
             );
         }
+        let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, true);
+        dsp_lease.yield_resources(&rpc, dsp_handle);
         let mut stripe_rearrange_dur = std::time::Duration::ZERO;
         let mut stripe_mat_count = 0usize;
         let slab_flags = (if cfg.qk_norm { QWEN35_SLAB_FLAG_QK_NORM } else { 0 })
@@ -4278,6 +4281,7 @@ impl Qwen35HexagonModel {
             vtcm_bytes: init_out[1],
             dsp_threads: init_out[2] as u32,
             power_vote_mask: init_out[3] as u32,
+            dsp_lease,
             slabs,
             moe,
             lm_head_name,
@@ -4320,6 +4324,14 @@ impl Qwen35HexagonModel {
     #[inline]
     pub fn lm_head_striped(&self) -> bool {
         self.lm_head_striped
+    }
+
+    pub fn ensure_dsp_active(&self) -> Result<(), String> {
+        self.dsp_lease.ensure_active(&self.rpc, self.dsp_handle)
+    }
+
+    pub fn yield_dsp(&self) {
+        self.dsp_lease.yield_resources(&self.rpc, self.dsp_handle);
     }
 
     fn invoke_dsp_mat(
@@ -6719,6 +6731,7 @@ impl Qwen35HexagonSession {
         tokens: &[u32],
         out_logits: &mut Vec<Vec<f32>>,
     ) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         let vp = self.forward_verify_batch_raw(tokens, true)?;
         let b = tokens.len();
         let vocab = self.model.cfg.vocab_size;
@@ -6752,6 +6765,7 @@ impl Qwen35HexagonSession {
         tokens: &[u32],
         out_tokens: &mut Vec<u32>,
     ) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         let b = tokens.len();
         let max_b = self.model.max_verify_batch;
         if b < 1 || b > max_b {
@@ -6922,6 +6936,7 @@ impl Qwen35HexagonSession {
         spans: &[PrefillSpan<'_>],
         mut aux_sink: Option<&mut dyn AuxHiddenSink>,
     ) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         let hs = self.model.cfg.hidden_size;
         for span in spans {
             if let PrefillSpan::Image(embeds) = *span {
@@ -7238,7 +7253,15 @@ impl Qwen35HexagonSession {
         self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
     }
 
+    pub fn yield_dsp(&mut self) {
+        if let Some(ref mut moe) = self.moe {
+            let _ = moe.pause_step_link();
+        }
+        self.model.yield_dsp();
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
         let rp = self.next_rope_pos()?;
         self.forward_row(PrefillRow::Token(token_id), [rp; 3], compute_logits)
     }
@@ -7246,6 +7269,7 @@ impl Qwen35HexagonSession {
     /// Greedy plain-decode fast path: computes top-2 on the DSP for `lm_head` (skipping the 1 MB
     /// logits transfer and CPU scan) when `AEGON_HEX_ARGMAX != 0`.
     pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        self.model.ensure_dsp_active()?;
         if self.can_dsp_onecall() {
             let mut out = [0u32; 1];
             self.run_onecall_step(&[token_id], &mut out, false)?;

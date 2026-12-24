@@ -876,6 +876,7 @@ impl DSparkHexagonDrafter {
             },
         ];
 
+        self.model.ensure_dsp_active()?;
         let t0 = Instant::now();
         self.model
             .rpc
@@ -988,6 +989,7 @@ impl DSparkHexagonDrafter {
             },
         ];
 
+        self.model.ensure_dsp_active()?;
         let t0 = Instant::now();
         self.model
             .rpc
