@@ -88,7 +88,13 @@ pub(super) fn hexagon_model_limit_and_moe(weights: &WeightSource) -> Result<(usi
             Ok((qwen35_max_hexagon_ctx(weights, fmt, 0)?, is_moe))
         }
         ModelArch::Qwen4Moe => Ok((qwen4_moe_max_hexagon_ctx(weights, fmt, 0)?, true)),
-        ModelArch::Dory2 => Err("Dory2 Hexagon backend is not supported yet".into()),
+        ModelArch::Dory2 => {
+            let cfg = weights.load_dory2_config()?;
+            Ok((
+                dory2_max_hexagon_ctx(weights, cfg.default_loops, Dory2KvMode::PerLoop, fmt)?,
+                false,
+            ))
+        }
     }
 }
 

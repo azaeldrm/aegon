@@ -30,7 +30,7 @@ apps/aegon-bench    bindings/expo-aegon    android/aegon-sdk (AAR)    aegon-cli
 | `aegon-abi` | The `aegon_*` C functions, hybrid sessions, and `aegon-cli` | all of the above |
 | `aegon-probe` | Hardware probes for CPU, Vulkan, FastRPC and storage. Not part of the engine | nothing |
 
-File names say the model family: `qwen35*` also runs LFM, MiniCPM5 and Granite; `gemma4*`; `qwen4_moe*`; `dory2*` runs looped Nemotron Dory2 models (CPU and Vulkan); `mtp_*` and `dspark*` are drafters. The packer CLI is `aegon-core/src/bin/aegon_pack.rs`; benchmark tools are in each crate's `src/bin/`.
+File names say the model family: `qwen35*` also runs LFM, MiniCPM5 and Granite; `gemma4*`; `qwen4_moe*`; `dory2*` runs looped Nemotron Dory2 models (CPU, Vulkan and Hexagon); `mtp_*` and `dspark*` are drafters. The packer CLI is `aegon-core/src/bin/aegon_pack.rs`; benchmark tools are in each crate's `src/bin/`.
 
 The largest modules are folders. Their `mod.rs` holds the imports and shared helpers, and each file starts with a line saying what it covers:
 
@@ -49,7 +49,7 @@ The largest modules are folders. Their `mod.rs` holds the imports and shared hel
   - **Shared state:** `skel_layout` (VTCM map, job structs), `skel_context` (`g_ctx`), `skel_workers`, `skel_init`.
   - **Work done on each HVX thread:** `skel_quant`, `skel_norm`, `skel_attention`, `skel_recurrent`, `skel_*_jobs`, `skel_glu_batch`.
   - **Starting that work:** `skel_dispatch` for one token, `skel_dispatch_batch` for batches.
-  - **FastRPC methods:** `skel_gemma4`, `skel_qwen35` and `skel_qwen4_moe` for one token, `skel_*_batch` for prefill and verify, `skel_dense_step`, `skel_mtp`, `skel_bench_ops`.
+  - **FastRPC methods:** `skel_gemma4`, `skel_qwen35`, `skel_qwen4_moe` and `skel_dory2` for token/step execution, `skel_*_batch` for prefill and verify, `skel_dense_step`, `skel_mtp`, `skel_bench_ops`.
 - The other `*_hvx.inc` files are kernels by weight format, shared with the PC tests.
 - `hvx_*_verify.c` compile those same kernels for the PC with `hvx_host_emu.h`. The `aegon-hexagon` tests use them.
 - `hmx_f16.inc` and `hmx_attn.inc` run Gemma 4 prefill on the HMX matrix unit:

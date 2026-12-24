@@ -47,6 +47,9 @@ use aegon_cpu::pool::FastCoreGuard;
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
 use aegon_cpu::qwen4_moe::{Qwen4MoeCpuModel, Qwen4MoeCpuSession};
 use multimodal::{VisionDevice, VisionRuntime, VisionTotals, interleave};
+use aegon_hexagon::dory2_dsp::{
+    Dory2HexStateLayout, Dory2HexagonModel, Dory2HexagonSession, dory2_max_hexagon_ctx,
+};
 use aegon_hexagon::dspark_dsp::{
     DSparkHexagonConfig, DSparkHexagonDrafter, estimate_dspark_dsp_memory,
 };

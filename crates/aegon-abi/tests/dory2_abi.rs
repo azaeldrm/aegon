@@ -13,7 +13,7 @@ use aegon::{
     aegon_session_set_draft_model, aegon_session_set_loops,
 };
 use aegon_core::config::Qwen35Config;
-use aegon_core::dory2::{Dory2Config, Dory2LayerKind, Dory2Region};
+use aegon_core::dory2::{Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2Region};
 use aegon_core::format::{AegonWriter, ArchId, DType};
 use aegon_core::mem_guard::{ScopedMemAvailableOverride, ScopedVkUmaOverride};
 use aegon_core::quant::{
@@ -22,6 +22,8 @@ use aegon_core::quant::{
 };
 use aegon_core::weights::WeightSource;
 use aegon_cpu::dory2::{Dory2CpuModel, Dory2CpuSession};
+use aegon_hexagon::dory2_dsp::dory2_max_hexagon_ctx;
+use aegon_hexagon::{hex_kv_format_from_env, rpcmem_alloc_count};
 use aegon_vulkan::{planned_dory2_vulkan_bytes, vk_alloc_count};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -158,7 +160,7 @@ fn tiny_dory2_config() -> Dory2Config {
         n_input_layers: 3,
         n_recurrent_layers: 5,
         n_output_layers: 3,
-        adapter_rank: 32,
+        adapter_rank: 256,
         rms_norm_eps: 1e-5,
         max_position_embeddings: 1024,
         layer_kinds: vec![
@@ -974,13 +976,79 @@ fn dory2_vulkan_abi_contract_suite() {
 }
 
 #[test]
-fn dory2_hexagon_and_hybrid_refused_and_max_context_agrees() {
+fn dory2_hexagon_max_context_and_hybrid_refused() {
     let pack = build_tiny_dory2_pack(None);
+    let weights = WeightSource::open(&pack.0).unwrap();
+    let cfg = weights.load_dory2_config().unwrap();
+    let fmt = hex_kv_format_from_env().unwrap();
+    let expected_hex_ctx =
+        dory2_max_hexagon_ctx(&weights, cfg.default_loops, Dory2KvMode::PerLoop, fmt).unwrap();
+    assert!(expected_hex_ctx > 0);
     let c_path = CString::new(pack.0.to_str().unwrap()).unwrap();
 
-    for backend in [AegonBackend::Hexagon, AegonBackend::Hybrid] {
+    {
         let eng_opts = AegonEngineOpts {
-            backend,
+            backend: AegonBackend::Hexagon,
+            num_threads: 1,
+            dsp_lib_dir: std::ptr::null(),
+            vk_cache_path: std::ptr::null(),
+            max_context_len: 0,
+            speculative_mode: 0,
+        };
+        let mut engine = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_engine_create(&eng_opts, &mut engine) }, AegonStatus::Ok);
+
+        let mut max_ctx = 0u32;
+        assert_eq!(
+            unsafe { aegon_model_max_context(engine, c_path.as_ptr(), &mut max_ctx) },
+            AegonStatus::Ok,
+            "hexagon max_context err: {}",
+            last_err()
+        );
+        assert_eq!(max_ctx, expected_hex_ctx as u32);
+
+        let mut model = std::ptr::null_mut();
+        let st = unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) };
+        if st == AegonStatus::Ok {
+            unsafe { aegon_model_free(model) };
+        } else {
+            assert_eq!(st, AegonStatus::ErrBackend);
+            let load_err = last_err();
+            assert!(
+                !load_err.contains("not supported yet"),
+                "Hexagon load should attempt DSP backend, got: {load_err}"
+            );
+        }
+        unsafe { aegon_engine_destroy(engine) };
+    }
+
+    {
+        let over_ctx = (expected_hex_ctx + 256) as u32;
+        let eng_opts = AegonEngineOpts {
+            backend: AegonBackend::Hexagon,
+            num_threads: 1,
+            dsp_lib_dir: std::ptr::null(),
+            vk_cache_path: std::ptr::null(),
+            max_context_len: over_ctx,
+            speculative_mode: 0,
+        };
+        let mut engine = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_engine_create(&eng_opts, &mut engine) }, AegonStatus::Ok);
+        let rpc_before = rpcmem_alloc_count();
+        let mut model = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) },
+            AegonStatus::ErrBackend
+        );
+        assert!(model.is_null());
+        assert!(last_err().contains("exceeds Hexagon limit"), "{}", last_err());
+        assert_eq!(rpcmem_alloc_count(), rpc_before);
+        unsafe { aegon_engine_destroy(engine) };
+    }
+
+    {
+        let eng_opts = AegonEngineOpts {
+            backend: AegonBackend::Hybrid,
             num_threads: 1,
             dsp_lib_dir: std::ptr::null(),
             vk_cache_path: std::ptr::null(),
@@ -999,7 +1067,7 @@ fn dory2_hexagon_and_hybrid_refused_and_max_context_agrees() {
         let ctx_err = last_err();
         assert!(
             ctx_err.contains("not supported yet"),
-            "{backend:?} max_context err: {ctx_err}"
+            "Hybrid max_context err: {ctx_err}"
         );
 
         let mut model = std::ptr::null_mut();
@@ -1011,7 +1079,7 @@ fn dory2_hexagon_and_hybrid_refused_and_max_context_agrees() {
         let load_err = last_err();
         assert!(
             load_err.contains("not supported yet"),
-            "{backend:?} load err: {load_err}"
+            "Hybrid load err: {load_err}"
         );
 
         unsafe { aegon_engine_destroy(engine) };
@@ -1041,6 +1109,34 @@ fn dory2_hexagon_and_hybrid_refused_and_max_context_agrees() {
 }
 
 #[test]
+fn dory2_hexagon_mem_guard_refuses_tight_mem_without_rpcmem_allocs() {
+    let pack = build_tiny_dory2_pack(None);
+    let _mem = ScopedMemAvailableOverride::new(Some(64 * 1024));
+    let rpc_before = rpcmem_alloc_count();
+
+    let c_path = CString::new(pack.0.to_str().unwrap()).unwrap();
+    let hex_opts = AegonEngineOpts {
+        backend: AegonBackend::Hexagon,
+        num_threads: 1,
+        dsp_lib_dir: std::ptr::null(),
+        vk_cache_path: std::ptr::null(),
+        max_context_len: 256,
+        speculative_mode: 0,
+    };
+    let mut hex_eng = std::ptr::null_mut();
+    assert_eq!(unsafe { aegon_engine_create(&hex_opts, &mut hex_eng) }, AegonStatus::Ok);
+    let mut hex_model = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { aegon_model_load(hex_eng, c_path.as_ptr(), &mut hex_model) },
+        AegonStatus::ErrBackend
+    );
+    assert!(hex_model.is_null());
+    assert!(last_err().contains("pinned memory"), "{}", last_err());
+    assert_eq!(rpcmem_alloc_count(), rpc_before);
+    unsafe { aegon_engine_destroy(hex_eng) };
+}
+
+#[test]
 fn dory2_mem_guard_refuses_tight_uma_without_vk_allocs_and_auto_falls_back_to_cpu() {
     let pack = build_tiny_dory2_pack(None);
     let weights = WeightSource::open(&pack.0).unwrap();
@@ -1050,6 +1146,7 @@ fn dory2_mem_guard_refuses_tight_uma_without_vk_allocs_and_auto_falls_back_to_cp
     let _mem = ScopedMemAvailableOverride::new(Some(64 * 1024));
     let _uma = ScopedVkUmaOverride::new(true);
     let vk_before = vk_alloc_count();
+    let rpc_before = rpcmem_alloc_count();
 
     let c_path = CString::new(pack.0.to_str().unwrap()).unwrap();
     let vk_opts = AegonEngineOpts {
@@ -1087,6 +1184,7 @@ fn dory2_mem_guard_refuses_tight_uma_without_vk_allocs_and_auto_falls_back_to_cp
     );
     assert_eq!(stats.active_backend, AegonBackend::Cpu);
     assert_eq!(vk_alloc_count(), vk_before);
+    assert_eq!(rpcmem_alloc_count(), rpc_before);
 }
 
 #[test]

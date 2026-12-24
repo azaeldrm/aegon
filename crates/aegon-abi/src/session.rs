@@ -314,6 +314,15 @@ unsafe fn aegon_session_create_inner(
             SessionInner::Dory2Cpu(Dory2CpuSession::new(Arc::clone(dm), max_ctx, m.num_threads)),
             0u64,
         ),
+        ModelInner::Dory2Hexagon(dm) => {
+            match Dory2HexagonSession::new(Arc::clone(dm), max_ctx, m.num_threads) {
+                Ok(ds) => (SessionInner::Dory2Hexagon(ds), 0u64),
+                Err(e) => {
+                    set_last_error(e);
+                    return AegonStatus::ErrBackend;
+                }
+            }
+        }
         ModelInner::Dory2Vulkan(dm) => match Dory2VulkanSession::new(Arc::clone(dm), max_ctx) {
             Ok(ds) => (SessionInner::Dory2Vulkan(ds), 0u64),
             Err(e) => {

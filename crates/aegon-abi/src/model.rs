@@ -16,6 +16,7 @@ pub(super) enum ModelInner {
     Qwen4MoeVulkan(Arc<Qwen4MoeVulkanModel>),
     Qwen4MoeHybrid(Arc<Qwen4MoeHybridModel>),
     Dory2Cpu(Arc<Dory2CpuModel>),
+    Dory2Hexagon(Arc<Dory2HexagonModel>),
     Dory2Vulkan(Arc<Dory2VulkanModel>),
 }
 
@@ -51,7 +52,8 @@ impl ModelInner {
             | ModelInner::Qwen35StagedHybrid(_)
             | ModelInner::Qwen4MoeHexagon(_)
             | ModelInner::Qwen4MoeVulkan(_)
-            | ModelInner::Qwen4MoeHybrid(_) => VisionDevice::Vulkan(None),
+            | ModelInner::Qwen4MoeHybrid(_)
+            | ModelInner::Dory2Hexagon(_) => VisionDevice::Vulkan(None),
         }
     }
 
@@ -72,6 +74,7 @@ impl ModelInner {
             ModelInner::Qwen4MoeVulkan(m) => &m.tokenizer,
             ModelInner::Qwen4MoeHybrid(m) => &m.tokenizer,
             ModelInner::Dory2Cpu(m) => &m.tokenizer,
+            ModelInner::Dory2Hexagon(m) => &m.tokenizer,
             ModelInner::Dory2Vulkan(m) => &m.tokenizer,
         }
     }
@@ -460,8 +463,14 @@ unsafe fn aegon_model_load_inner(
         },
         ModelArch::Dory2 => match eng.backend {
             AegonBackend::Hexagon => {
-                set_last_error("Dory2 Hexagon backend is not supported yet");
-                return AegonStatus::ErrBackend;
+                let hex_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
+                    Ok(c) => c,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                };
+                match Dory2HexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
+                    Ok(m) => (ModelInner::Dory2Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_max_ctx)),
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                }
             }
             AegonBackend::Hybrid => {
                 set_last_error("Dory2 Hybrid backend is not supported yet");
@@ -484,24 +493,33 @@ unsafe fn aegon_model_load_inner(
                 }
             }
             AegonBackend::Auto => {
-                let vk_res = (|| -> Result<Dory2VulkanModel, String> {
-                    if aegon_vulkan::vk_device_shares_system_ram() {
-                        let planned = aegon_vulkan::planned_dory2_vulkan_bytes(&weights, vk_max_ctx)?;
-                        aegon_core::mem_guard::check_pinned_memory(planned, None)?;
-                    }
-                    with_vk_cache_path(vk_cache, || Dory2VulkanModel::load(weights.clone(), vk_max_ctx))
-                })();
-                match vk_res {
-                    Ok(m) => (ModelInner::Dory2Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
-                    Err(vk_err) => match Dory2CpuModel::load(weights) {
-                        Ok(m) => (ModelInner::Dory2Cpu(Arc::new(m)), AegonBackend::Cpu, None),
-                        Err(cpu_err) => {
-                            set_last_error(format!(
-                                "all backends failed: vulkan: {vk_err}; cpu: {cpu_err}"
-                            ));
-                            return AegonStatus::ErrFormat;
+                let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
+                    Dory2HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
+                        .map(|m| (m, hex_ctx))
+                });
+                match hex_res {
+                    Ok((m, hex_ctx)) => (ModelInner::Dory2Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_ctx)),
+                    Err(hex_err) => {
+                        let vk_res = (|| -> Result<Dory2VulkanModel, String> {
+                            if aegon_vulkan::vk_device_shares_system_ram() {
+                                let planned = aegon_vulkan::planned_dory2_vulkan_bytes(&weights, vk_max_ctx)?;
+                                aegon_core::mem_guard::check_pinned_memory(planned, None)?;
+                            }
+                            with_vk_cache_path(vk_cache, || Dory2VulkanModel::load(weights.clone(), vk_max_ctx))
+                        })();
+                        match vk_res {
+                            Ok(m) => (ModelInner::Dory2Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
+                            Err(vk_err) => match Dory2CpuModel::load(weights) {
+                                Ok(m) => (ModelInner::Dory2Cpu(Arc::new(m)), AegonBackend::Cpu, None),
+                                Err(cpu_err) => {
+                                    set_last_error(format!(
+                                        "all backends failed: hexagon: {hex_err}; vulkan: {vk_err}; cpu: {cpu_err}"
+                                    ));
+                                    return AegonStatus::ErrFormat;
+                                }
+                            },
                         }
-                    },
+                    }
                 }
             }
             AegonBackend::Cpu => match Dory2CpuModel::load(weights) {

@@ -143,7 +143,14 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
                 s.drafter.extend_tokens(tokens);
             }
         }
-        let next = s.sampler.sample(s.inner.logits());
+        let next = match s.inner.sample_after_prefill(&mut s.sampler) {
+            Ok(tok) => tok,
+            Err(e) => {
+                let status = backend_err_status(&e);
+                set_last_error(e);
+                return status;
+            }
+        };
         s.last_token = Some(next);
         s.drafter.push_token(next);
 
