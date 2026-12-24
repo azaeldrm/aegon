@@ -1,3 +1,4 @@
+pub mod dory2;
 pub mod dspark;
 pub mod gemma4;
 pub mod kernels;
