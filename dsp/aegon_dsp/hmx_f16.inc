@@ -90,6 +90,7 @@ static const union {
 } };
 _Static_assert(sizeof(g_hmx_q4_f16_lut) == 128u, "g_hmx_q4_f16_lut must be one 128B HVX vector");
 
+#ifndef AEGON_HMX_PACK_ONLY
 static const union {
     uint16_t h[64];
     HVX_Vector v;
@@ -116,6 +117,7 @@ static const union {
     0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u
 } };
 _Static_assert(sizeof(g_hmx_q3_f16_lut) == 128u, "g_hmx_q3_f16_lut must be one 128B HVX vector");
+#endif
 
 static __attribute__((noinline)) void hmx_transpose_scales_32x8(
     const uint16_t * __restrict sc_all,
@@ -483,6 +485,7 @@ static __attribute__((noinline)) void hmx_expand_q4_32rows_kchunk(
     }
 }
 
+#ifndef AEGON_HMX_PACK_ONLY
 static __attribute__((noinline)) void hmx_transpose_32x128_q3_hi1_stage12(
     const uint8_t * __restrict hi_base,
     size_t hi_stride,
@@ -853,6 +856,7 @@ static inline void hmx_expand_mat_32rows_kchunk(
         hmx_expand_q4_32rows_kchunk(dst_tiles, qs_all, sc_all, r0, cols, k0, k_len, striped, scr);
     }
 }
+#endif
 
 static inline float hmx_compute_row_pow2_scale(
     const float * __restrict row,
