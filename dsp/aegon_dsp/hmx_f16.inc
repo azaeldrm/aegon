@@ -46,9 +46,13 @@
 #define HMX_STEP_ACQUIRE        8u
 #define HMX_STEP_RUNTIME_OFF    9u
 
+#define HMX_ACT_GELU_TANH       0u
+#define HMX_ACT_SILU            1u
+
 typedef struct __attribute__((aligned(128))) {
     HVX_Vector trans_a[32];
     HVX_Vector trans_b[32];
+    HVX_Vector trans_hi[32];
     HVX_Vector sc_raw[4];
     HVX_Vector v_sc[32];
 } hmx_thr_scratch_t;
@@ -85,6 +89,33 @@ static const union {
     0x4400u, 0x4400u, 0x4500u, 0x4500u, 0x4600u, 0x4600u, 0x4700u, 0x4700u
 } };
 _Static_assert(sizeof(g_hmx_q4_f16_lut) == 128u, "g_hmx_q4_f16_lut must be one 128B HVX vector");
+
+static const union {
+    uint16_t h[64];
+    HVX_Vector v;
+} g_hmx_q3_f16_lut __attribute__((aligned(128))) = { .h = {
+    0xC300u, 0xC300u,
+    0xC100u, 0xC100u,
+    0xBE00u, 0xBE00u,
+    0xB800u, 0xB800u,
+    0x3800u, 0x3800u,
+    0x3E00u, 0x3E00u,
+    0x4100u, 0x4100u,
+    0x4300u, 0x4300u,
+    0x0000u, 0x0000u,
+    0x0000u, 0x0000u,
+    0x0000u, 0x0000u,
+    0x0000u, 0x0000u,
+    0x0000u, 0x0000u,
+    0x0000u, 0x0000u,
+    0x0000u, 0x0000u,
+    0x0000u, 0x0000u,
+    0xC300u, 0xC300u, 0xC100u, 0xC100u, 0xBE00u, 0xBE00u, 0xB800u, 0xB800u,
+    0x3800u, 0x3800u, 0x3E00u, 0x3E00u, 0x4100u, 0x4100u, 0x4300u, 0x4300u,
+    0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u,
+    0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u
+} };
+_Static_assert(sizeof(g_hmx_q3_f16_lut) == 128u, "g_hmx_q3_f16_lut must be one 128B HVX vector");
 
 static __attribute__((noinline)) void hmx_transpose_scales_32x8(
     const uint16_t * __restrict sc_all,
@@ -452,6 +483,377 @@ static __attribute__((noinline)) void hmx_expand_q4_32rows_kchunk(
     }
 }
 
+static __attribute__((noinline)) void hmx_transpose_32x128_q3_hi1_stage12(
+    const uint8_t * __restrict hi_base,
+    size_t hi_stride,
+    uint32_t hi_half,
+    uint32_t safe64,
+    HVX_Vector * __restrict trans_a,
+    HVX_Vector * __restrict trans_b
+) {
+    const HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
+    const uint32_t aligned = (!safe64) && ((((uintptr_t)hi_base) | hi_stride) & 127u) == 0u;
+    const uint8_t *p = hi_base;
+
+    if (safe64) {
+        uint8_t *tmp0 = (uint8_t *)&trans_b[0];
+        uint8_t *tmp1 = (uint8_t *)&trans_b[1];
+        __builtin_memset(tmp0 + 64u, 0, 64u);
+        __builtin_memset(tmp1 + 64u, 0, 64u);
+#ifdef __hexagon__
+        _Pragma("clang loop unroll(disable)")
+#endif
+        for (uint32_t i = 0u; i < 16u; i++) {
+            __builtin_memcpy(tmp0, p, 64u);
+            p += hi_stride;
+            __builtin_memcpy(tmp1, p, 64u);
+            p += hi_stride;
+            HVX_VectorPair hu0 = hvx_q3_unpack_hi1(trans_b[0], v_0f);
+            HVX_VectorPair hu1 = hvx_q3_unpack_hi1(trans_b[1], v_0f);
+            HVX_VectorPair pr = Q6_W_vshuff_VVR(Q6_V_lo_W(hu1), Q6_V_lo_W(hu0), -2);
+            trans_a[i]       = Q6_V_lo_W(pr);
+            trans_a[16u + i] = Q6_V_hi_W(pr);
+        }
+    } else if (aligned) {
+#ifdef __hexagon__
+        _Pragma("clang loop unroll(disable)")
+#endif
+        for (uint32_t i = 0u; i < 16u; i++) {
+            HVX_VectorPair hu0 = hvx_q3_unpack_hi1(*(const HVX_Vector *)p, v_0f);
+            p += hi_stride;
+            HVX_VectorPair hu1 = hvx_q3_unpack_hi1(*(const HVX_Vector *)p, v_0f);
+            p += hi_stride;
+            HVX_Vector v0 = hi_half ? Q6_V_hi_W(hu0) : Q6_V_lo_W(hu0);
+            HVX_Vector v1 = hi_half ? Q6_V_hi_W(hu1) : Q6_V_lo_W(hu1);
+            HVX_VectorPair pr = Q6_W_vshuff_VVR(v1, v0, -2);
+            trans_a[i]       = Q6_V_lo_W(pr);
+            trans_a[16u + i] = Q6_V_hi_W(pr);
+        }
+    } else {
+#ifdef __hexagon__
+        _Pragma("clang loop unroll(disable)")
+#endif
+        for (uint32_t i = 0u; i < 16u; i++) {
+            HVX_VectorPair hu0 = hvx_q3_unpack_hi1(hvx_load_unaligned(p), v_0f);
+            p += hi_stride;
+            HVX_VectorPair hu1 = hvx_q3_unpack_hi1(hvx_load_unaligned(p), v_0f);
+            p += hi_stride;
+            HVX_Vector v0 = hi_half ? Q6_V_hi_W(hu0) : Q6_V_lo_W(hu0);
+            HVX_Vector v1 = hi_half ? Q6_V_hi_W(hu1) : Q6_V_lo_W(hu1);
+            HVX_VectorPair pr = Q6_W_vshuff_VVR(v1, v0, -2);
+            trans_a[i]       = Q6_V_lo_W(pr);
+            trans_a[16u + i] = Q6_V_hi_W(pr);
+        }
+    }
+
+    for (uint32_t half = 0u; half < 2u; half++) {
+        const HVX_Vector *a_h = trans_a + half * 16u;
+        HVX_Vector *b_h = trans_b + half * 16u;
+#ifdef __hexagon__
+        _Pragma("clang loop unroll(disable)")
+#endif
+        for (uint32_t i = 0u; i < 8u; i++) {
+            HVX_VectorPair pr = Q6_W_vshuff_VVR(a_h[2u * i + 1u], a_h[2u * i], -4);
+            b_h[i]      = Q6_V_lo_W(pr);
+            b_h[8u + i] = Q6_V_hi_W(pr);
+        }
+    }
+}
+
+static __attribute__((noinline)) void hmx_transpose_qtr_8v(
+    const HVX_Vector * __restrict b_q,
+    HVX_Vector * __restrict out8
+) {
+    HVX_VectorPair p0 = Q6_W_vshuff_VVR(b_q[1], b_q[0], -8);
+    HVX_VectorPair p1 = Q6_W_vshuff_VVR(b_q[3], b_q[2], -8);
+    HVX_VectorPair p2 = Q6_W_vshuff_VVR(b_q[5], b_q[4], -8);
+    HVX_VectorPair p3 = Q6_W_vshuff_VVR(b_q[7], b_q[6], -8);
+
+    HVX_VectorPair e0  = Q6_W_vshuff_VVR(Q6_V_lo_W(p1), Q6_V_lo_W(p0), -16);
+    HVX_VectorPair e1  = Q6_W_vshuff_VVR(Q6_V_lo_W(p3), Q6_V_lo_W(p2), -16);
+    HVX_VectorPair t01 = Q6_W_vshuff_VVR(Q6_V_lo_W(e1), Q6_V_lo_W(e0), -32);
+    HVX_VectorPair t23 = Q6_W_vshuff_VVR(Q6_V_hi_W(e1), Q6_V_hi_W(e0), -32);
+    out8[0] = Q6_V_lo_W(t01);
+    out8[1] = Q6_V_hi_W(t01);
+    out8[2] = Q6_V_lo_W(t23);
+    out8[3] = Q6_V_hi_W(t23);
+
+    HVX_VectorPair e2  = Q6_W_vshuff_VVR(Q6_V_hi_W(p1), Q6_V_hi_W(p0), -16);
+    HVX_VectorPair e3  = Q6_W_vshuff_VVR(Q6_V_hi_W(p3), Q6_V_hi_W(p2), -16);
+    HVX_VectorPair t45 = Q6_W_vshuff_VVR(Q6_V_lo_W(e3), Q6_V_lo_W(e2), -32);
+    HVX_VectorPair t67 = Q6_W_vshuff_VVR(Q6_V_hi_W(e3), Q6_V_hi_W(e2), -32);
+    out8[4] = Q6_V_lo_W(t45);
+    out8[5] = Q6_V_hi_W(t45);
+    out8[6] = Q6_V_lo_W(t67);
+    out8[7] = Q6_V_hi_W(t67);
+}
+
+static __attribute__((always_inline)) inline void hmx_expand_q3_tvec_8out(
+    HVX_Vector t_lo,
+    HVX_Vector t_hi,
+    HVX_Vector v_03,
+    HVX_Vector v_04,
+    HVX_Vector v_zero,
+    HVX_Vector v_lut,
+    HVX_Vector v_sc,
+    HVX_Vector * __restrict dst_v,
+    uint32_t p0
+) {
+    HVX_Vector w0, w1, w2, w3;
+    hvx_q3_unpack4(t_lo, t_hi, v_03, v_04, v_zero, &w0, &w1, &w2, &w3);
+    HVX_VectorPair sh02 = Q6_W_vshuff_VVR(w2, w0, -1);
+    HVX_VectorPair sh13 = Q6_W_vshuff_VVR(w3, w1, -1);
+    HVX_VectorPair f0 = Q6_Wh_vlut16_VbVhI(Q6_V_lo_W(sh02), v_lut, 0);
+    HVX_VectorPair f1 = Q6_Wh_vlut16_VbVhI(Q6_V_hi_W(sh02), v_lut, 0);
+    HVX_VectorPair f2 = Q6_Wh_vlut16_VbVhI(Q6_V_lo_W(sh13), v_lut, 0);
+    HVX_VectorPair f3 = Q6_Wh_vlut16_VbVhI(Q6_V_hi_W(sh13), v_lut, 0);
+
+    dst_v[p0 + 0u]  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(f0), v_sc));
+    dst_v[p0 + 8u]  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(f0), v_sc));
+    dst_v[p0 + 1u]  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(f1), v_sc));
+    dst_v[p0 + 9u]  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(f1), v_sc));
+    dst_v[p0 + 4u]  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(f2), v_sc));
+    dst_v[p0 + 12u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(f2), v_sc));
+    dst_v[p0 + 5u]  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(f3), v_sc));
+    dst_v[p0 + 13u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(f3), v_sc));
+}
+
+static __attribute__((noinline)) void hmx_expand_q3_plain_16g(
+    HVX_Vector * __restrict dst_tiles_v,
+    const uint8_t * __restrict lo2_base,
+    size_t lo2_stride,
+    const uint8_t * __restrict hi1_base,
+    size_t hi1_stride,
+    uint32_t hi_half,
+    uint32_t safe64,
+    const uint16_t * __restrict sc_all,
+    uint32_t r0,
+    uint32_t n_groups,
+    uint32_t g0,
+    hmx_thr_scratch_t * __restrict scr
+) {
+    hmx_transpose_scales_32x8(sc_all, r0, n_groups, g0 + 0u, scr->sc_raw, scr->v_sc + 0u);
+    hmx_transpose_scales_32x8(sc_all, r0, n_groups, g0 + 8u, scr->sc_raw, scr->v_sc + 8u);
+    hmx_transpose_32x128_stage12(lo2_base, lo2_stride, scr->trans_a, scr->trans_b);
+    hmx_transpose_32x128_q3_hi1_stage12(hi1_base, hi1_stride, hi_half, safe64, scr->trans_a, scr->trans_hi);
+
+    const HVX_Vector v_03   = Q6_Vb_vsplat_R(0x03);
+    const HVX_Vector v_04   = Q6_Vb_vsplat_R(0x04);
+    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector v_lut  = g_hmx_q3_f16_lut.v;
+
+#ifdef __hexagon__
+    _Pragma("clang loop unroll(disable)")
+#endif
+    for (uint32_t qtr = 0u; qtr < 4u; qtr++) {
+        hmx_transpose_qtr_8v(scr->trans_b  + qtr * 8u, scr->trans_a + 0u);
+        hmx_transpose_qtr_8v(scr->trans_hi + qtr * 8u, scr->trans_a + 8u);
+#ifdef __hexagon__
+        _Pragma("clang loop unroll(disable)")
+#endif
+        for (uint32_t k = 0u; k < 8u; k++) {
+            uint32_t gg = qtr * 4u + (k >> 1);
+            uint32_t p0 = (k & 1u) * 2u;
+            hmx_expand_q3_tvec_8out(
+                scr->trans_a[k], scr->trans_a[8u + k],
+                v_03, v_04, v_zero, v_lut,
+                scr->v_sc[gg], dst_tiles_v + gg * 16u, p0
+            );
+        }
+    }
+}
+
+static __attribute__((noinline)) void hmx_expand_q3_stripe_blk32(
+    HVX_Vector * __restrict dst_tiles_v,
+    const uint8_t * __restrict lo2_base,
+    size_t lo2_stride,
+    const uint8_t * __restrict hi1_base,
+    size_t hi1_stride,
+    const uint16_t * __restrict sc_all,
+    uint32_t r0,
+    uint32_t n_groups,
+    uint32_t g0,
+    hmx_thr_scratch_t * __restrict scr
+) {
+    for (uint32_t c = 0u; c < 4u; c++) {
+        hmx_transpose_scales_32x8(sc_all, r0, n_groups, g0 + c * 8u, scr->sc_raw, scr->v_sc + c * 8u);
+    }
+
+    const HVX_Vector v_03   = Q6_Vb_vsplat_R(0x03);
+    const HVX_Vector v_04   = Q6_Vb_vsplat_R(0x04);
+    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector v_lut  = g_hmx_q3_f16_lut.v;
+
+#ifdef __hexagon__
+    _Pragma("clang loop unroll(disable)")
+#endif
+    for (uint32_t w = 0u; w < 2u; w++) {
+        uint32_t p0 = w * 2u;
+        hmx_transpose_32x128_stage12(lo2_base + (size_t)w * 128u, lo2_stride, scr->trans_a, scr->trans_b);
+        hmx_transpose_32x128_q3_hi1_stage12(hi1_base, hi1_stride, w, 0u, scr->trans_a, scr->trans_hi);
+
+#ifdef __hexagon__
+        _Pragma("clang loop unroll(disable)")
+#endif
+        for (uint32_t qtr = 0u; qtr < 4u; qtr++) {
+            hmx_transpose_qtr_8v(scr->trans_b  + qtr * 8u, scr->trans_a + 0u);
+            hmx_transpose_qtr_8v(scr->trans_hi + qtr * 8u, scr->trans_a + 8u);
+#ifdef __hexagon__
+            _Pragma("clang loop unroll(disable)")
+#endif
+            for (uint32_t k = 0u; k < 8u; k++) {
+                uint32_t gb = qtr * 8u + k;
+                hmx_expand_q3_tvec_8out(
+                    scr->trans_a[k], scr->trans_a[8u + k],
+                    v_03, v_04, v_zero, v_lut,
+                    scr->v_sc[gb], dst_tiles_v + gb * 16u, p0
+                );
+            }
+        }
+    }
+}
+
+static __attribute__((noinline)) void hmx_expand_q3_stripe_tail16(
+    HVX_Vector * __restrict dst_tiles_v,
+    const uint8_t * __restrict lo2_base,
+    size_t lo2_stride,
+    const uint8_t * __restrict hi1_base,
+    size_t hi1_stride,
+    const uint16_t * __restrict sc_all,
+    uint32_t r0,
+    uint32_t n_groups,
+    uint32_t g0,
+    hmx_thr_scratch_t * __restrict scr
+) {
+    hmx_transpose_scales_32x8(sc_all, r0, n_groups, g0 + 0u, scr->sc_raw, scr->v_sc + 0u);
+    hmx_transpose_scales_32x8(sc_all, r0, n_groups, g0 + 8u, scr->sc_raw, scr->v_sc + 8u);
+    hmx_transpose_32x128_stage12(lo2_base, lo2_stride, scr->trans_a, scr->trans_b);
+    hmx_transpose_32x128_q3_hi1_stage12(hi1_base, hi1_stride, 0u, 1u, scr->trans_a, scr->trans_hi);
+
+    const HVX_Vector v_03   = Q6_Vb_vsplat_R(0x03);
+    const HVX_Vector v_04   = Q6_Vb_vsplat_R(0x04);
+    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector v_lut  = g_hmx_q3_f16_lut.v;
+
+#ifdef __hexagon__
+    _Pragma("clang loop unroll(disable)")
+#endif
+    for (uint32_t qtr = 0u; qtr < 4u; qtr++) {
+        uint32_t p0  = (qtr >> 1) * 2u;
+        uint32_t gb0 = (qtr & 1u) * 8u;
+        hmx_transpose_qtr_8v(scr->trans_b  + qtr * 8u, scr->trans_a + 0u);
+        hmx_transpose_qtr_8v(scr->trans_hi + qtr * 8u, scr->trans_a + 8u);
+#ifdef __hexagon__
+        _Pragma("clang loop unroll(disable)")
+#endif
+        for (uint32_t k = 0u; k < 8u; k++) {
+            uint32_t gb = gb0 + k;
+            hmx_expand_q3_tvec_8out(
+                scr->trans_a[k], scr->trans_a[8u + k],
+                v_03, v_04, v_zero, v_lut,
+                scr->v_sc[gb], dst_tiles_v + gb * 16u, p0
+            );
+        }
+    }
+}
+
+static __attribute__((noinline)) void hmx_expand_q3_32rows_kchunk(
+    void * __restrict dst_tiles,
+    const uint8_t * __restrict lo2_all,
+    const uint8_t * __restrict hi1_all,
+    const uint16_t * __restrict sc_all,
+    uint32_t r0,
+    uint32_t cols,
+    uint32_t k0,
+    uint32_t k_len,
+    uint32_t striped,
+    hmx_thr_scratch_t * __restrict scr
+) {
+    const size_t lo2_stride = (size_t)(cols >> 2);
+    const size_t hi1_stride = (size_t)(cols >> 3);
+    const uint32_t n_groups = cols >> 5;
+    const uint32_t g_start = k0 >> 5;
+    const uint32_t n_g16 = k_len >> 9;
+    const uint8_t *lo2_r0 = lo2_all + (size_t)r0 * lo2_stride + (size_t)(k0 >> 2);
+    const uint8_t *hi1_r0 = hi1_all + (size_t)r0 * hi1_stride + (size_t)(k0 >> 3);
+    HVX_Vector *dst_v = (HVX_Vector *)dst_tiles;
+
+    uint32_t n_blk32 = n_g16 >> 1;
+    if (!striped) {
+        for (uint32_t b = 0u; b < n_blk32; b++) {
+            uint32_t g16_0 = b * 2u;
+            uint32_t g16_1 = g16_0 + 1u;
+            hmx_expand_q3_plain_16g(
+                dst_v + (size_t)g16_0 * (16u * 16u),
+                lo2_r0 + (size_t)g16_0 * 128u, lo2_stride,
+                hi1_r0 + (size_t)b * 128u, hi1_stride, 0u, 0u,
+                sc_all, r0, n_groups, g_start + g16_0 * 16u, scr
+            );
+            hmx_expand_q3_plain_16g(
+                dst_v + (size_t)g16_1 * (16u * 16u),
+                lo2_r0 + (size_t)g16_1 * 128u, lo2_stride,
+                hi1_r0 + (size_t)b * 128u, hi1_stride, 1u, 0u,
+                sc_all, r0, n_groups, g_start + g16_1 * 16u, scr
+            );
+        }
+        if ((n_g16 & 1u) != 0u) {
+            uint32_t g16_last = n_g16 - 1u;
+            hmx_expand_q3_plain_16g(
+                dst_v + (size_t)g16_last * (16u * 16u),
+                lo2_r0 + (size_t)g16_last * 128u, lo2_stride,
+                hi1_r0 + (size_t)n_blk32 * 128u, hi1_stride, 0u, 1u,
+                sc_all, r0, n_groups, g_start + g16_last * 16u, scr
+            );
+        }
+        return;
+    }
+
+    size_t lo_off = 0u;
+    size_t hi_off = 0u;
+    uint32_t g_cur = g_start;
+    uint32_t t_cur = 0u;
+    for (uint32_t b = 0u; b < n_blk32; b++) {
+        hmx_expand_q3_stripe_blk32(
+            dst_v + (size_t)t_cur * 16u,
+            lo2_r0 + lo_off, lo2_stride,
+            hi1_r0 + hi_off, hi1_stride,
+            sc_all, r0, n_groups, g_cur, scr
+        );
+        lo_off += 256u;
+        hi_off += 128u;
+        g_cur += 32u;
+        t_cur += 32u;
+    }
+    if ((n_g16 & 1u) != 0u) {
+        hmx_expand_q3_stripe_tail16(
+            dst_v + (size_t)t_cur * 16u,
+            lo2_r0 + lo_off, lo2_stride,
+            hi1_r0 + hi_off, hi1_stride,
+            sc_all, r0, n_groups, g_cur, scr
+        );
+    }
+}
+
+static inline void hmx_expand_mat_32rows_kchunk(
+    uint32_t dtype,
+    void * __restrict dst_tiles,
+    const uint8_t * __restrict qs_all,
+    const uint8_t * __restrict hi_all,
+    const uint16_t * __restrict sc_all,
+    uint32_t r0,
+    uint32_t cols,
+    uint32_t k0,
+    uint32_t k_len,
+    uint32_t striped,
+    hmx_thr_scratch_t * __restrict scr
+) {
+    if (dtype == MAT_DTYPE_Q3_G32) {
+        hmx_expand_q3_32rows_kchunk(dst_tiles, qs_all, hi_all, sc_all, r0, cols, k0, k_len, striped, scr);
+    } else {
+        hmx_expand_q4_32rows_kchunk(dst_tiles, qs_all, sc_all, r0, cols, k0, k_len, striped, scr);
+    }
+}
+
 static inline float hmx_compute_row_pow2_scale(
     const float * __restrict row,
     uint32_t k_len,
@@ -703,8 +1105,10 @@ static hmx_act_cache_t g_hmx_act;
 typedef struct {
     const float    *x_all;
     const uint8_t  *qs_all;
+    const uint8_t  *hi_all;
     const uint16_t *sc_all;
     float          *out;
+    uint32_t        dtype;
     uint32_t        rows;
     uint32_t        cols;
     uint32_t        batch;
@@ -1115,11 +1519,16 @@ static float  g_hmx_fused_gu_scales[HMX_MAX_BATCH] __attribute__((aligned(128)))
 
 typedef struct {
     const uint8_t  *gate_qs;
+    const uint8_t  *gate_hi;
     const uint16_t *gate_sc;
     const uint8_t  *up_qs;
+    const uint8_t  *up_hi;
     const uint16_t *up_sc;
+    uint32_t        gate_dtype;
+    uint32_t        up_dtype;
     uint32_t        gate_striped;
     uint32_t        up_striped;
+    uint32_t        act_kind;
     uint32_t        hs;
     uint32_t        inter;
     uint32_t        batch;
@@ -1232,6 +1641,62 @@ static __attribute__((noinline)) void hmx_fused_geglu_pack_32cols(
                 HVX_Vector g1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(qg)), v_s1));
                 HVX_Vector u1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(qu)), v_s1));
                 HVX_Vector a1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(g1), u1));
+                float inv1 = 1.0f;
+                blk_exp[t1] = hmx_vec32_pow2_exp(a1, &inv1);
+                qa1 = Q6_Vqf32_vmpy_VsfVsf(a1, hvx_splat_f32(inv1));
+            }
+            dst[p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(qa1, qa0));
+        }
+    }
+}
+
+static __attribute__((noinline)) void hmx_fused_swiglu_pack_32cols(
+    const void * __restrict out_gate,
+    const void * __restrict out_up,
+    const float * __restrict gu_tok_scales,
+    uint8_t * __restrict down_act_vtcm,
+    uint32_t b,
+    uint32_t batch,
+    uint32_t na,
+    uint32_t kt_dn
+) {
+    const HVX_Vector v_one_hf = Q6_Vh_vsplat_R(0x3c00);
+    const HVX_Vector vz = Q6_V_vzero();
+    const HVX_Vector *tg_all = (const HVX_Vector *)out_gate;
+    const HVX_Vector *tu_all = (const HVX_Vector *)out_up;
+    int8_t *blk_exp = g_hmx_fused_blk_exp[b];
+
+    for (uint32_t ta = 0u; ta < na; ta++) {
+        const HVX_Vector *tg = tg_all + (size_t)ta * 16u;
+        const HVX_Vector *tu = tu_all + (size_t)ta * 16u;
+        HVX_Vector *dst = (HVX_Vector *)(down_act_vtcm + ((size_t)ta * kt_dn + b) * HMX_TILE_BYTES);
+        uint32_t t_base = ta * 32u;
+
+        for (uint32_t p = 0u; p < 16u; p++) {
+            uint32_t t0 = t_base + p * 2u;
+            if (t0 >= batch) {
+                dst[p] = vz;
+                continue;
+            }
+            uint32_t t1 = t0 + 1u;
+
+            HVX_VectorPair qg = Q6_Wqf32_vmpy_VhfVhf(tg[p], v_one_hf);
+            HVX_VectorPair qu = Q6_Wqf32_vmpy_VhfVhf(tu[p], v_one_hf);
+
+            HVX_Vector v_s0 = hvx_splat_f32(gu_tok_scales[t0]);
+            HVX_Vector g0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(qg)), v_s0));
+            HVX_Vector u0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(qu)), v_s0));
+            HVX_Vector a0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(g0), u0));
+            float inv0 = 1.0f;
+            blk_exp[t0] = hmx_vec32_pow2_exp(a0, &inv0);
+            HVX_Vector qa0 = Q6_Vqf32_vmpy_VsfVsf(a0, hvx_splat_f32(inv0));
+
+            HVX_Vector qa1 = vz;
+            if (t1 < batch) {
+                HVX_Vector v_s1 = hvx_splat_f32(gu_tok_scales[t1]);
+                HVX_Vector g1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(qg)), v_s1));
+                HVX_Vector u1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(qu)), v_s1));
+                HVX_Vector a1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(g1), u1));
                 float inv1 = 1.0f;
                 blk_exp[t1] = hmx_vec32_pow2_exp(a1, &inv1);
                 qa1 = Q6_Vqf32_vmpy_VsfVsf(a1, hvx_splat_f32(inv1));
@@ -1470,15 +1935,25 @@ static inline void hmx_trip_timeout(hmx_gemm_job_t *j) {
     __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
 }
 
-static inline void hmx_l2fetch_block(
-    const uint8_t *qs_all, const uint16_t *sc_all,
+static inline void hmx_l2fetch_mat_block(
+    uint32_t dtype,
+    const uint8_t *qs_all, const uint8_t *hi_all, const uint16_t *sc_all,
     uint32_t r0, uint32_t cols, uint32_t k0, uint32_t k_len
 ) {
-    const uint32_t q_stride = cols >> 1;
-    const uint32_t q_width  = k_len >> 1;
     const uint32_t s_stride = (cols >> 5) * 2u;
     const uint32_t s_width  = (k_len >> 5) * 2u;
-    l2fetch_2d(qs_all + (size_t)r0 * q_stride + (size_t)(k0 >> 1), q_width, q_stride, 32u);
+    if (dtype == MAT_DTYPE_Q3_G32) {
+        const uint32_t lo_stride = cols >> 2;
+        const uint32_t lo_width  = k_len >> 2;
+        const uint32_t hi_stride = cols >> 3;
+        const uint32_t hi_width  = k_len >> 3;
+        l2fetch_2d(qs_all + (size_t)r0 * lo_stride + (size_t)(k0 >> 2), lo_width, lo_stride, 32u);
+        l2fetch_2d(hi_all + (size_t)r0 * hi_stride + (size_t)(k0 >> 3), hi_width, hi_stride, 32u);
+    } else {
+        const uint32_t q_stride = cols >> 1;
+        const uint32_t q_width  = k_len >> 1;
+        l2fetch_2d(qs_all + (size_t)r0 * q_stride + (size_t)(k0 >> 1), q_width, q_stride, 32u);
+    }
     l2fetch_2d((const uint8_t *)sc_all + (size_t)r0 * s_stride + (size_t)(k0 >> 5) * 2u, s_width, s_stride, 32u);
 }
 
@@ -1512,9 +1987,9 @@ static __attribute__((noinline)) int hmx_t0_try_help_one_block(
     }
 
     uint8_t *dst_slot = j->ring_vtcm + (size_t)hs * j->slot_stride_bytes;
-    hmx_l2fetch_block(j->qs_all, j->sc_all, nb * 32u, j->cols, j->k0, j->k_len);
-    hmx_expand_q4_32rows_kchunk(
-        dst_slot, j->qs_all, j->sc_all, nb * 32u,
+    hmx_l2fetch_mat_block(j->dtype, j->qs_all, j->hi_all, j->sc_all, nb * 32u, j->cols, j->k0, j->k_len);
+    hmx_expand_mat_32rows_kchunk(
+        j->dtype, dst_slot, j->qs_all, j->hi_all, j->sc_all, nb * 32u,
         j->cols, j->k0, j->k_len, j->striped, scr
     );
     thread_handoff_sync();
@@ -1544,7 +2019,7 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
         size_t act_step = (size_t)j->kt * HMX_TILE_BYTES;
 
         if (n_blocks > 0u) {
-            hmx_l2fetch_block(j->qs_all, j->sc_all, 0u, j->cols, j->k0, j->k_len);
+            hmx_l2fetch_mat_block(j->dtype, j->qs_all, j->hi_all, j->sc_all, 0u, j->cols, j->k0, j->k_len);
         }
 
         for (uint32_t b = 0u; b < n_blocks; b++) {
@@ -1557,10 +2032,10 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
             }
 #endif
             if (b + 1u < n_blocks) {
-                hmx_l2fetch_block(j->qs_all, j->sc_all, (b + 1u) * 32u, j->cols, j->k0, j->k_len);
+                hmx_l2fetch_mat_block(j->dtype, j->qs_all, j->hi_all, j->sc_all, (b + 1u) * 32u, j->cols, j->k0, j->k_len);
             }
-            hmx_expand_q4_32rows_kchunk(
-                wgt_ptr, j->qs_all, j->sc_all, b * 32u,
+            hmx_expand_mat_32rows_kchunk(
+                j->dtype, wgt_ptr, j->qs_all, j->hi_all, j->sc_all, b * 32u,
                 j->cols, j->k0, j->k_len, j->striped, scr
             );
             thread_handoff_sync();
@@ -1654,7 +2129,7 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
 
     uint32_t b_cur = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
     if (b_cur < n_blocks) {
-        hmx_l2fetch_block(j->qs_all, j->sc_all, b_cur * 32u, j->cols, j->k0, j->k_len);
+        hmx_l2fetch_mat_block(j->dtype, j->qs_all, j->hi_all, j->sc_all, b_cur * 32u, j->cols, j->k0, j->k_len);
     }
 
     while (b_cur < n_blocks) {
@@ -1663,15 +2138,15 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
 
         uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
         if (b_next < n_blocks) {
-            hmx_l2fetch_block(j->qs_all, j->sc_all, b_next * 32u, j->cols, j->k0, j->k_len);
+            hmx_l2fetch_mat_block(j->dtype, j->qs_all, j->hi_all, j->sc_all, b_next * 32u, j->cols, j->k0, j->k_len);
         }
 
         uint32_t s = b_cur % n_slots;
         if (!hmx_wait_slot_free(j, b_cur, s)) return;
 
         uint8_t *slot_ptr = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
-        hmx_expand_q4_32rows_kchunk(
-            slot_ptr, j->qs_all, j->sc_all, b_cur * 32u,
+        hmx_expand_mat_32rows_kchunk(
+            j->dtype, slot_ptr, j->qs_all, j->hi_all, j->sc_all, b_cur * 32u,
             j->cols, j->k0, j->k_len, j->striped, scr
         );
         thread_handoff_sync();
@@ -1715,16 +2190,16 @@ static __attribute__((noinline)) void run_hmx_bench_wexp_slice(uint32_t tid) {
 
     uint32_t b_cur = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
     if (b_cur < n_blocks) {
-        hmx_l2fetch_block(j->qs_all, j->sc_all, b_cur * 32u, j->cols, j->k0, j->k_len);
+        hmx_l2fetch_mat_block(j->dtype, j->qs_all, j->hi_all, j->sc_all, b_cur * 32u, j->cols, j->k0, j->k_len);
     }
 
     while (b_cur < n_blocks) {
         uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
         if (b_next < n_blocks) {
-            hmx_l2fetch_block(j->qs_all, j->sc_all, b_next * 32u, j->cols, j->k0, j->k_len);
+            hmx_l2fetch_mat_block(j->dtype, j->qs_all, j->hi_all, j->sc_all, b_next * 32u, j->cols, j->k0, j->k_len);
         }
-        hmx_expand_q4_32rows_kchunk(
-            dst, j->qs_all, j->sc_all, b_cur * 32u,
+        hmx_expand_mat_32rows_kchunk(
+            j->dtype, dst, j->qs_all, j->hi_all, j->sc_all, b_cur * 32u,
             j->cols, j->k0, j->k_len, j->striped, scr
         );
         b_cur = b_next;
@@ -1751,6 +2226,23 @@ static inline int hmx_can_handle(uint32_t rows, uint32_t cols, uint32_t batch) {
     return 1;
 }
 
+static inline int hmx_can_handle_dtype(uint32_t dtype, uint32_t rows, uint32_t cols, uint32_t batch) {
+    if (dtype == MAT_DTYPE_Q4_G32) {
+        return hmx_can_handle(rows, cols, batch);
+    }
+    if (dtype == MAT_DTYPE_Q3_G32) {
+        return ((cols & 511u) == 0u) && hmx_can_handle(rows, cols, batch);
+    }
+    return 0;
+}
+
+static inline int hmx_mat_eligible(
+    uint32_t dtype, uint32_t had_log2, uint32_t rows, uint32_t cols, uint32_t batch
+) {
+    if (had_log2 != 0u || batch < HMX_PREFILL_MIN_B) return 0;
+    return hmx_can_handle_dtype(dtype, rows, cols, batch);
+}
+
 static inline void hmx_setup_kchunk_job(
     hmx_gemm_job_t *j,
     const float *x_all, const uint8_t *qs_all, const uint16_t *sc_all,
@@ -1765,8 +2257,10 @@ static inline void hmx_setup_kchunk_job(
 
     j->x_all             = x_all;
     j->qs_all            = qs_all;
+    j->hi_all            = NULL;
     j->sc_all            = sc_all;
     j->out               = out;
+    j->dtype             = MAT_DTYPE_Q4_G32;
     j->rows              = rows;
     j->cols              = cols;
     j->batch             = batch;
@@ -1823,12 +2317,14 @@ static void hmx_prepare_act_f32(const float *x_all, uint32_t batch, uint32_t col
     g_hmx_act.packed_valid = 1u;
 }
 
-static int dispatch_q4_hmx_gemm_b(
-    const uint8_t *qs_all, const uint16_t *sc_all,
+static int dispatch_hmx_mat_gemm_b(
+    uint32_t dtype,
+    const uint8_t *qs_all, const uint8_t *hi_all, const uint16_t *sc_all,
     uint32_t rows, uint32_t cols, uint32_t batch, float *out,
     uint32_t striped
 ) {
-    if (!hmx_can_handle(rows, cols, batch)) return 0;
+    if (!hmx_can_handle_dtype(dtype, rows, cols, batch)) return 0;
+    if (dtype == MAT_DTYPE_Q3_G32 && !hi_all) return 0;
     if (!g_hmx_act.x_all || g_hmx_act.batch != batch || g_hmx_act.cols != cols) return 0;
     if (!hmx_ensure_locked()) return 0;
 
@@ -1858,6 +2354,8 @@ static int dispatch_q4_hmx_gemm_b(
             rows, cols, batch, out, striped,
             k0, k_len, n_slots, (k0 > 0u) ? 1u : 0u
         );
+        g_hmx_job.dtype  = dtype;
+        g_hmx_job.hi_all = hi_all;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
         if (fail_this_dispatch && k0 == 0u) {
             g_hmx_job.sim_fail_block = (g_hmx_job.n_blocks > 1u) ? 1u : 0u;
@@ -1880,6 +2378,22 @@ static int dispatch_q4_hmx_gemm_b(
         }
     }
     return 1;
+}
+
+static inline int dispatch_q4_hmx_gemm_b(
+    const uint8_t *qs_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out,
+    uint32_t striped
+) {
+    return dispatch_hmx_mat_gemm_b(MAT_DTYPE_Q4_G32, qs_all, NULL, sc_all, rows, cols, batch, out, striped);
+}
+
+static inline int dispatch_q3_hmx_gemm_b(
+    const uint8_t *qs_all, const uint8_t *hi_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out,
+    uint32_t striped
+) {
+    return dispatch_hmx_mat_gemm_b(MAT_DTYPE_Q3_G32, qs_all, hi_all, sc_all, rows, cols, batch, out, striped);
 }
 
 static void hmx_bench_breakdown(
@@ -1998,10 +2512,17 @@ static inline int hmx_fused_try_convert_one_slot(hmx_fused_mlp_job_t *j) {
             const uint8_t *slot_p = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
             const uint8_t *out_g  = slot_p + (size_t)2u * j->slot_wgt_half_bytes;
             const uint8_t *out_u  = out_g + j->slot_out_half_bytes;
-            hmx_fused_geglu_pack_32cols(
-                out_g, out_u, g_hmx_fused_gu_scales,
-                j->down_act_vtcm, b, j->batch, j->na, j->kt_dn
-            );
+            if (j->act_kind == HMX_ACT_SILU) {
+                hmx_fused_swiglu_pack_32cols(
+                    out_g, out_u, g_hmx_fused_gu_scales,
+                    j->down_act_vtcm, b, j->batch, j->na, j->kt_dn
+                );
+            } else {
+                hmx_fused_geglu_pack_32cols(
+                    out_g, out_u, g_hmx_fused_gu_scales,
+                    j->down_act_vtcm, b, j->batch, j->na, j->kt_dn
+                );
+            }
             thread_handoff_sync();
             __atomic_store_n(&j->slot_expected[s], b + j->n_slots, __ATOMIC_RELEASE);
             __atomic_store_n(&j->slot_state[s], HMX_SLOT_FREE, __ATOMIC_RELEASE);
@@ -2042,10 +2563,10 @@ static __attribute__((noinline)) int hmx_fused_t0_try_help_one_block(
 
     uint32_t r0 = j->k0 + nb * 32u;
     uint8_t *slot_p = j->ring_vtcm + (size_t)hs_s * j->slot_stride_bytes;
-    hmx_l2fetch_block(j->gate_qs, j->gate_sc, r0, j->hs, 0u, j->hs);
-    hmx_l2fetch_block(j->up_qs,   j->up_sc,   r0, j->hs, 0u, j->hs);
-    hmx_expand_q4_32rows_kchunk(slot_p, j->gate_qs, j->gate_sc, r0, j->hs, 0u, j->hs, j->gate_striped, scr);
-    hmx_expand_q4_32rows_kchunk(slot_p + j->slot_wgt_half_bytes, j->up_qs, j->up_sc, r0, j->hs, 0u, j->hs, j->up_striped, scr);
+    hmx_l2fetch_mat_block(j->gate_dtype, j->gate_qs, j->gate_hi, j->gate_sc, r0, j->hs, 0u, j->hs);
+    hmx_l2fetch_mat_block(j->up_dtype,   j->up_qs,   j->up_hi,   j->up_sc,   r0, j->hs, 0u, j->hs);
+    hmx_expand_mat_32rows_kchunk(j->gate_dtype, slot_p, j->gate_qs, j->gate_hi, j->gate_sc, r0, j->hs, 0u, j->hs, j->gate_striped, scr);
+    hmx_expand_mat_32rows_kchunk(j->up_dtype, slot_p + j->slot_wgt_half_bytes, j->up_qs, j->up_hi, j->up_sc, r0, j->hs, 0u, j->hs, j->up_striped, scr);
     thread_handoff_sync();
     __atomic_store_n(&j->slot_block[hs_s], nb, __ATOMIC_RELEASE);
     __atomic_store_n(&j->slot_state[hs_s], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
@@ -2073,8 +2594,8 @@ static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid)
         size_t act_step = (size_t)j->kt_gu * HMX_TILE_BYTES;
 
         if (n_blocks > 0u) {
-            hmx_l2fetch_block(j->gate_qs, j->gate_sc, j->k0, j->hs, 0u, j->hs);
-            hmx_l2fetch_block(j->up_qs,   j->up_sc,   j->k0, j->hs, 0u, j->hs);
+            hmx_l2fetch_mat_block(j->gate_dtype, j->gate_qs, j->gate_hi, j->gate_sc, j->k0, j->hs, 0u, j->hs);
+            hmx_l2fetch_mat_block(j->up_dtype,   j->up_qs,   j->up_hi,   j->up_sc,   j->k0, j->hs, 0u, j->hs);
         }
         for (uint32_t b = 0u; b < n_blocks; b++) {
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
@@ -2087,12 +2608,12 @@ static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid)
 #endif
             if (b + 1u < n_blocks) {
                 uint32_t rn = j->k0 + (b + 1u) * 32u;
-                hmx_l2fetch_block(j->gate_qs, j->gate_sc, rn, j->hs, 0u, j->hs);
-                hmx_l2fetch_block(j->up_qs,   j->up_sc,   rn, j->hs, 0u, j->hs);
+                hmx_l2fetch_mat_block(j->gate_dtype, j->gate_qs, j->gate_hi, j->gate_sc, rn, j->hs, 0u, j->hs);
+                hmx_l2fetch_mat_block(j->up_dtype,   j->up_qs,   j->up_hi,   j->up_sc,   rn, j->hs, 0u, j->hs);
             }
             uint32_t r0 = j->k0 + b * 32u;
-            hmx_expand_q4_32rows_kchunk(wgt_g, j->gate_qs, j->gate_sc, r0, j->hs, 0u, j->hs, j->gate_striped, scr);
-            hmx_expand_q4_32rows_kchunk(wgt_u, j->up_qs,   j->up_sc,   r0, j->hs, 0u, j->hs, j->up_striped,   scr);
+            hmx_expand_mat_32rows_kchunk(j->gate_dtype, wgt_g, j->gate_qs, j->gate_hi, j->gate_sc, r0, j->hs, 0u, j->hs, j->gate_striped, scr);
+            hmx_expand_mat_32rows_kchunk(j->up_dtype,   wgt_u, j->up_qs,   j->up_hi,   j->up_sc,   r0, j->hs, 0u, j->hs, j->up_striped,   scr);
             thread_handoff_sync();
             for (uint32_t ta = 0u; ta < j->na; ta++) {
                 hmx_f16_mul_tiles(act_p0 + (size_t)ta * act_step, wgt_g, j->kt_gu, bias_p, out_g + (size_t)ta * HMX_TILE_BYTES);
@@ -2102,10 +2623,17 @@ static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid)
             }
             hmx_wait_tile(out_g + (size_t)(j->na - 1u) * HMX_TILE_BYTES);
             hmx_wait_tile(out_u + (size_t)(j->na - 1u) * HMX_TILE_BYTES);
-            hmx_fused_geglu_pack_32cols(
-                out_g, out_u, g_hmx_fused_gu_scales,
-                j->down_act_vtcm, b, j->batch, j->na, j->kt_dn
-            );
+            if (j->act_kind == HMX_ACT_SILU) {
+                hmx_fused_swiglu_pack_32cols(
+                    out_g, out_u, g_hmx_fused_gu_scales,
+                    j->down_act_vtcm, b, j->batch, j->na, j->kt_dn
+                );
+            } else {
+                hmx_fused_geglu_pack_32cols(
+                    out_g, out_u, g_hmx_fused_gu_scales,
+                    j->down_act_vtcm, b, j->batch, j->na, j->kt_dn
+                );
+            }
         }
         return;
     }
@@ -2175,8 +2703,8 @@ static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid)
     uint32_t b_cur = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
     if (b_cur < n_blocks) {
         uint32_t r0 = j->k0 + b_cur * 32u;
-        hmx_l2fetch_block(j->gate_qs, j->gate_sc, r0, j->hs, 0u, j->hs);
-        hmx_l2fetch_block(j->up_qs,   j->up_sc,   r0, j->hs, 0u, j->hs);
+        hmx_l2fetch_mat_block(j->gate_dtype, j->gate_qs, j->gate_hi, j->gate_sc, r0, j->hs, 0u, j->hs);
+        hmx_l2fetch_mat_block(j->up_dtype,   j->up_qs,   j->up_hi,   j->up_sc,   r0, j->hs, 0u, j->hs);
     }
 
     while (b_cur < n_blocks) {
@@ -2186,8 +2714,8 @@ static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid)
         uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
         if (b_next < n_blocks) {
             uint32_t rn = j->k0 + b_next * 32u;
-            hmx_l2fetch_block(j->gate_qs, j->gate_sc, rn, j->hs, 0u, j->hs);
-            hmx_l2fetch_block(j->up_qs,   j->up_sc,   rn, j->hs, 0u, j->hs);
+            hmx_l2fetch_mat_block(j->gate_dtype, j->gate_qs, j->gate_hi, j->gate_sc, rn, j->hs, 0u, j->hs);
+            hmx_l2fetch_mat_block(j->up_dtype,   j->up_qs,   j->up_hi,   j->up_sc,   rn, j->hs, 0u, j->hs);
         }
 
         uint32_t s = b_cur % n_slots;
@@ -2195,8 +2723,8 @@ static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid)
 
         uint32_t r0 = j->k0 + b_cur * 32u;
         uint8_t *slot_p = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
-        hmx_expand_q4_32rows_kchunk(slot_p, j->gate_qs, j->gate_sc, r0, j->hs, 0u, j->hs, j->gate_striped, scr);
-        hmx_expand_q4_32rows_kchunk(slot_p + j->slot_wgt_half_bytes, j->up_qs, j->up_sc, r0, j->hs, 0u, j->hs, j->up_striped, scr);
+        hmx_expand_mat_32rows_kchunk(j->gate_dtype, slot_p, j->gate_qs, j->gate_hi, j->gate_sc, r0, j->hs, 0u, j->hs, j->gate_striped, scr);
+        hmx_expand_mat_32rows_kchunk(j->up_dtype, slot_p + j->slot_wgt_half_bytes, j->up_qs, j->up_hi, j->up_sc, r0, j->hs, 0u, j->hs, j->up_striped, scr);
         thread_handoff_sync();
         __atomic_store_n(&j->slot_block[s], b_cur, __ATOMIC_RELEASE);
         __atomic_store_n(&j->slot_state[s], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
@@ -2287,16 +2815,26 @@ static inline int hmx_plan_fused_mlp_vtcm(
     return 1;
 }
 
-static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
+static __attribute__((noinline)) int dispatch_hmx_fused_mlp_b(
     const float *norm_b,
-    const uint8_t *gate_qs, const uint16_t *gate_sc, uint32_t gate_striped,
-    const uint8_t *up_qs,   const uint16_t *up_sc,   uint32_t up_striped,
-    const uint8_t *down_qs, const uint16_t *down_sc, uint32_t down_striped,
+    uint32_t act_kind,
+    uint32_t gate_dtype, const uint8_t *gate_qs, const uint8_t *gate_hi, const uint16_t *gate_sc, uint32_t gate_striped,
+    uint32_t up_dtype,   const uint8_t *up_qs,   const uint8_t *up_hi,   const uint16_t *up_sc,   uint32_t up_striped,
+    uint32_t down_dtype, const uint8_t *down_qs, const uint8_t *down_hi, const uint16_t *down_sc, uint32_t down_striped,
     uint32_t hs, uint32_t inter, uint32_t batch,
     float *mlp_o_b,
-    uint64_t *acc_gu, uint64_t *acc_geglu, uint64_t *acc_down
+    uint64_t *acc_gu, uint64_t *acc_act, uint64_t *acc_down
 ) {
-    if (!hmx_can_handle(inter, hs, batch) || !hmx_can_handle(hs, inter, batch)) return 0;
+    if (!hmx_can_handle_dtype(gate_dtype, inter, hs, batch)
+        || !hmx_can_handle_dtype(up_dtype, inter, hs, batch)
+        || !hmx_can_handle_dtype(down_dtype, hs, inter, batch)) {
+        return 0;
+    }
+    if ((gate_dtype == MAT_DTYPE_Q3_G32 && !gate_hi)
+        || (up_dtype == MAT_DTYPE_Q3_G32 && !up_hi)
+        || (down_dtype == MAT_DTYPE_Q3_G32 && !down_hi)) {
+        return 0;
+    }
     if (!hmx_ensure_locked()) return 0;
 
     const uint32_t na = (batch + 31u) >> 5;
@@ -2332,7 +2870,7 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
     g_ctx.job_kind = JOB_KIND_HMX_PACK_ACT;
     dispatch_current_job();
     for (uint32_t t = 0u; t < batch; t++) g_hmx_fused_gu_scales[t] = g_hmx_act.tok_scales[t];
-    *acc_gu += read_utimer() - tp0;
+    if (acc_gu) *acc_gu += read_utimer() - tp0;
 
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
     uint32_t fail_gu_dispatch = 0u;
@@ -2363,11 +2901,16 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
         uint64_t t0 = read_utimer();
         hmx_fused_mlp_job_t *fj = &g_hmx_fused_job;
         fj->gate_qs             = gate_qs;
+        fj->gate_hi             = gate_hi;
         fj->gate_sc             = gate_sc;
         fj->up_qs               = up_qs;
+        fj->up_hi               = up_hi;
         fj->up_sc               = up_sc;
+        fj->gate_dtype          = gate_dtype;
+        fj->up_dtype            = up_dtype;
         fj->gate_striped        = gate_striped;
         fj->up_striped          = up_striped;
+        fj->act_kind            = act_kind;
         fj->hs                  = hs;
         fj->inter               = inter;
         fj->batch               = batch;
@@ -2400,7 +2943,7 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
         g_ctx.job_kind = JOB_KIND_HMX_FUSED_GU_GEGLU;
         dispatch_current_job();
         uint64_t t1 = read_utimer();
-        *acc_gu += t1 - t0;
+        if (acc_gu) *acc_gu += t1 - t0;
         if (fj->abort_flag != 0u) {
             return 0;
         }
@@ -2408,13 +2951,15 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
         g_ctx.job_kind = JOB_KIND_HMX_FUSED_RESCALE_ACT;
         dispatch_current_job();
         uint64_t t2 = read_utimer();
-        *acc_geglu += t2 - t1;
+        if (acc_act) *acc_act += t2 - t1;
 
         hmx_setup_kchunk_job(
             &g_hmx_job, NULL, down_qs, down_sc,
             hs, inter, batch, mlp_o_b, down_striped,
             k0, k_len, n_slots_dn, (k0 > 0u) ? 1u : 0u
         );
+        g_hmx_job.dtype     = down_dtype;
+        g_hmx_job.hi_all    = down_hi;
         g_hmx_job.act_vtcm  = down_act_vtcm;
         g_hmx_job.ring_vtcm = down_ring_vtcm;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
@@ -2424,7 +2969,7 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
 #endif
         g_ctx.job_kind = JOB_KIND_HMX_Q4_GEMM_B;
         dispatch_current_job();
-        *acc_down += read_utimer() - t2;
+        if (acc_down) *acc_down += read_utimer() - t2;
         if (g_hmx_job.abort_flag != 0u) {
             return 0;
         }
@@ -2432,15 +2977,58 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
     return 1;
 }
 
-static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
+static inline int dispatch_q4_hmx_fused_mlp_b(
+    const float *norm_b,
+    const uint8_t *gate_qs, const uint16_t *gate_sc, uint32_t gate_striped,
+    const uint8_t *up_qs,   const uint16_t *up_sc,   uint32_t up_striped,
+    const uint8_t *down_qs, const uint16_t *down_sc, uint32_t down_striped,
+    uint32_t hs, uint32_t inter, uint32_t batch,
+    float *mlp_o_b,
+    uint64_t *acc_gu, uint64_t *acc_geglu, uint64_t *acc_down
+) {
+    return dispatch_hmx_fused_mlp_b(
+        norm_b, HMX_ACT_GELU_TANH,
+        MAT_DTYPE_Q4_G32, gate_qs, NULL, gate_sc, gate_striped,
+        MAT_DTYPE_Q4_G32, up_qs,   NULL, up_sc,   up_striped,
+        MAT_DTYPE_Q4_G32, down_qs, NULL, down_sc, down_striped,
+        hs, inter, batch, mlp_o_b, acc_gu, acc_geglu, acc_down
+    );
+}
+
+static inline int dispatch_q4_hmx_fused_swiglu_mlp_b(
+    const float *norm_b,
+    const uint8_t *gate_qs, const uint16_t *gate_sc, uint32_t gate_striped,
+    const uint8_t *up_qs,   const uint16_t *up_sc,   uint32_t up_striped,
+    const uint8_t *down_qs, const uint16_t *down_sc, uint32_t down_striped,
+    uint32_t hs, uint32_t inter, uint32_t batch,
+    float *mlp_o_b,
+    uint64_t *acc_gu, uint64_t *acc_act, uint64_t *acc_down
+) {
+    return dispatch_hmx_fused_mlp_b(
+        norm_b, HMX_ACT_SILU,
+        MAT_DTYPE_Q4_G32, gate_qs, NULL, gate_sc, gate_striped,
+        MAT_DTYPE_Q4_G32, up_qs,   NULL, up_sc,   up_striped,
+        MAT_DTYPE_Q4_G32, down_qs, NULL, down_sc, down_striped,
+        hs, inter, batch, mlp_o_b, acc_gu, acc_act, acc_down
+    );
+}
+
+static __attribute__((noinline)) int dispatch_hmx_fused_ple_b(
     const float *h_b,
     const float *ple_l,
-    const uint8_t *pg_qs, const uint16_t *pg_sc, uint32_t pg_striped,
-    const uint8_t *pp_qs, const uint16_t *pp_sc, uint32_t pp_striped,
+    uint32_t pg_dtype, const uint8_t *pg_qs, const uint8_t *pg_hi, const uint16_t *pg_sc, uint32_t pg_striped,
+    uint32_t pp_dtype, const uint8_t *pp_qs, const uint8_t *pp_hi, const uint16_t *pp_sc, uint32_t pp_striped,
     uint32_t hs, uint32_t ple_dim, uint32_t batch,
     float *ple_proj_b
 ) {
-    if (!hmx_can_handle(ple_dim, hs, batch) || !hmx_can_handle(hs, ple_dim, batch)) return 0;
+    if (!hmx_can_handle_dtype(pg_dtype, ple_dim, hs, batch)
+        || !hmx_can_handle_dtype(pp_dtype, hs, ple_dim, batch)) {
+        return 0;
+    }
+    if ((pg_dtype == MAT_DTYPE_Q3_G32 && !pg_hi)
+        || (pp_dtype == MAT_DTYPE_Q3_G32 && !pp_hi)) {
+        return 0;
+    }
     if (!hmx_ensure_locked()) return 0;
 
     const uint32_t na = (batch + 31u) >> 5;
@@ -2489,6 +3077,8 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
         ple_dim, hs, batch, NULL, pg_striped,
         0u, hs, n_slots_pg, 0u
     );
+    g_hmx_job.dtype              = pg_dtype;
+    g_hmx_job.hi_all             = pg_hi;
     g_hmx_job.act_vtcm           = pg_act_vtcm;
     g_hmx_job.ring_vtcm          = pg_ring_vtcm;
     g_hmx_job.fused_ple_src      = ple_l;
@@ -2513,6 +3103,8 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
         hs, ple_dim, batch, ple_proj_b, pp_striped,
         0u, ple_dim, n_slots_pp, 0u
     );
+    g_hmx_job.dtype     = pp_dtype;
+    g_hmx_job.hi_all    = pp_hi;
     g_hmx_job.act_vtcm  = proj_act_vtcm;
     g_hmx_job.ring_vtcm = pg_act_vtcm;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
@@ -2521,6 +3113,22 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
     g_ctx.job_kind = JOB_KIND_HMX_Q4_GEMM_B;
     dispatch_current_job();
     return (g_hmx_job.abort_flag == 0u) ? 1 : 0;
+}
+
+static inline int dispatch_q4_hmx_fused_ple_b(
+    const float *h_b,
+    const float *ple_l,
+    const uint8_t *pg_qs, const uint16_t *pg_sc, uint32_t pg_striped,
+    const uint8_t *pp_qs, const uint16_t *pp_sc, uint32_t pp_striped,
+    uint32_t hs, uint32_t ple_dim, uint32_t batch,
+    float *ple_proj_b
+) {
+    return dispatch_hmx_fused_ple_b(
+        h_b, ple_l,
+        MAT_DTYPE_Q4_G32, pg_qs, NULL, pg_sc, pg_striped,
+        MAT_DTYPE_Q4_G32, pp_qs, NULL, pp_sc, pp_striped,
+        hs, ple_dim, batch, ple_proj_b
+    );
 }
 
 static inline int hmx_plan_fused_relu2_mlp_vtcm(

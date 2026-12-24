@@ -258,10 +258,7 @@ static int run_gemma4_slab_batch_body(
 static inline int gemma4_hmx_mat_eligible(
     uint32_t dtype, uint32_t had_log2, uint32_t rows, uint32_t cols, uint32_t batch
 ) {
-    return (dtype == MAT_DTYPE_Q4_G32)
-        && (had_log2 == 0u)
-        && (batch >= HMX_PREFILL_MIN_B)
-        && hmx_can_handle(rows, cols, batch);
+    return hmx_mat_eligible(dtype, had_log2, rows, cols, batch);
 }
 
 static __attribute__((noinline)) void gemma4_prefill_mat(
@@ -271,7 +268,7 @@ static __attribute__((noinline)) void gemma4_prefill_mat(
     uint64_t hmx_counts[2]
 ) {
     if (gemma4_hmx_mat_eligible(dtype, had_log2, rows, cols, batch)) {
-        if (dispatch_q4_hmx_gemm_b(qs, sc, rows, cols, batch, out, striped)) {
+        if (dispatch_hmx_mat_gemm_b(dtype, qs, hi, sc, rows, cols, batch, out, striped)) {
             hmx_counts[0]++;
             return;
         }
@@ -571,11 +568,11 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
         if (gemma4_hmx_mat_eligible(gate_dt, gu_had, inter, hs, batch)
             && gemma4_hmx_mat_eligible(up_dt, gu_had, inter, hs, batch)
             && gemma4_hmx_mat_eligible(down_dt, dn_had, hs, inter, batch)) {
-            if (dispatch_q4_hmx_fused_mlp_b(
-                    norm_b,
-                    slab + L->gate_qs_off, (const uint16_t *)(slab + L->gate_sc_off), gate_st,
-                    slab + L->up_qs_off,   (const uint16_t *)(slab + L->up_sc_off),   up_st,
-                    slab + L->down_qs_off, (const uint16_t *)(slab + L->down_sc_off), down_st,
+            if (dispatch_hmx_fused_mlp_b(
+                    norm_b, HMX_ACT_GELU_TANH,
+                    gate_dt, slab + L->gate_qs_off, slab + L->gate_hi_off, (const uint16_t *)(slab + L->gate_sc_off), gate_st,
+                    up_dt,   slab + L->up_qs_off,   slab + L->up_hi_off,   (const uint16_t *)(slab + L->up_sc_off),   up_st,
+                    down_dt, slab + L->down_qs_off, slab + L->down_hi_off, (const uint16_t *)(slab + L->down_sc_off), down_st,
                     hs, inter, batch, mlp_o_b,
                     &acc_gu, &acc_geglu, &acc_down)) {
                 hmx_counts[0] += 3u;
@@ -625,10 +622,10 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
             int ple_fused_ok = 0;
             if (gemma4_hmx_mat_eligible(pg_dt, pg_had, ple_dim, hs, batch)
                 && gemma4_hmx_mat_eligible(pp_dt, pp_had, hs, ple_dim, batch)) {
-                if (dispatch_q4_hmx_fused_ple_b(
+                if (dispatch_hmx_fused_ple_b(
                         h_b, ple_l,
-                        slab + L->ple_gate_qs_off, (const uint16_t *)(slab + L->ple_gate_sc_off), pg_st,
-                        slab + L->ple_proj_qs_off, (const uint16_t *)(slab + L->ple_proj_sc_off), pp_st,
+                        pg_dt, slab + L->ple_gate_qs_off, slab + L->ple_gate_hi_off, (const uint16_t *)(slab + L->ple_gate_sc_off), pg_st,
+                        pp_dt, slab + L->ple_proj_qs_off, slab + L->ple_proj_hi_off, (const uint16_t *)(slab + L->ple_proj_sc_off), pp_st,
                         hs, ple_dim, batch, ple_proj_b)) {
                     hmx_counts[0] += 2u;
                     ple_fused_ok = 1;
