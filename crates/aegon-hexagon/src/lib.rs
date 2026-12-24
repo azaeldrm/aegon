@@ -1,3 +1,4 @@
+pub mod dory2_dsp;
 pub mod dspark_dsp;
 pub mod fastrpc;
 pub mod gemma4_dsp;

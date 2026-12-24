@@ -112,6 +112,7 @@ static inline float f16_bits_to_f32(uint16_t h) {
 #include "q34_experts_hvx.inc"
 #include "skel_expert_jobs.inc"
 #include "skel_q8_jobs.inc"
+#include "dory2_hvx.inc"
 #include "skel_workers.inc"
 #include "hmx_f16.inc"
 #include "hmx_attn.inc"
@@ -128,6 +129,7 @@ static inline float f16_bits_to_f32(uint16_t h) {
 #include "skel_qwen35_batch.inc"
 #include "skel_gemma4_batch.inc"
 #include "skel_dense_step.inc"
+#include "skel_dory2.inc"
 #include "skel_mtp.inc"
 #include "dspark_hvx.inc"
 
@@ -214,7 +216,12 @@ int aegon_dsp_skel_handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
         case 28: return op_q4_short_bench(pra, n_in, n_out);
         case 29: return op_run_dense_step(pra, n_in, n_out);
         case 30: return op_q4_stripe_bench(pra, n_in, n_out);
-        case 31: return op_mtp_dispatch(pra, n_in, n_out);
+        case 31:
+            if (n_in >= 1u && pra[0].buf.nLen >= sizeof(uint32_t)
+                && *(const uint32_t *)pra[0].buf.pv == DORY2_SUBOP_STEP) {
+                return op_run_dory2_step(pra, n_in, n_out);
+            }
+            return op_mtp_dispatch(pra, n_in, n_out);
         default: return -99;
     }
 }

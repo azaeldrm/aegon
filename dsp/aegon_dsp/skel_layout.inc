@@ -164,6 +164,9 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_HMX_FUSED_GU_GEGLU      116u
 #define JOB_KIND_HMX_FUSED_RESCALE_ACT   117u
 #define JOB_KIND_HMX_ATTN_SCAN_SC        118u
+#define JOB_KIND_DORY2_GDP               119u
+#define JOB_KIND_DORY2_CONV_SILU         120u
+#define JOB_KIND_DORY2_COND              121u
 
 #define MAT_DTYPE_Q4_G32 0u
 #define MAT_DTYPE_Q3_G32 1u
@@ -432,3 +435,54 @@ typedef struct {
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } q4_gemm_batch_job_t;
+
+typedef struct {
+    const float *in_base;
+    const float *conv_w;
+    float *conv_hist;
+    float *out_base;
+    uint32_t conv_ch;
+    uint32_t in_stride;
+    uint32_t batch;
+} dory2_conv_job_t;
+
+typedef struct {
+    const float *conv_out;
+    const float *gdp_in;
+    const float *a_log;
+    const float *dt_bias;
+    const float *norm_w;
+    float *s_state;
+    float *y_out;
+    float *kn_scratch;
+    float *qn_scratch;
+    float *gram_scratch;
+    uint32_t n_v_heads;
+    uint32_t d_v;
+    uint32_t n_k_heads;
+    uint32_t d_k;
+    uint32_t writes;
+    uint32_t batch;
+    uint32_t conv_stride;
+    uint32_t in_stride;
+    uint32_t kn_thr_stride;
+    uint32_t qn_thr_stride;
+    uint32_t gram_thr_stride;
+    float eps;
+} dory2_gdp_job_t;
+
+typedef struct {
+    uint32_t op;
+    float *dst;
+    float *dst1;
+    const float *src0;
+    const float *src1;
+    const float *vec0;
+    const float *vec1;
+    const float *vec2;
+    const float *vec3;
+    uint32_t batch;
+    uint32_t dim;
+    uint32_t k_loop;
+    float eps;
+} dory2_cond_job_t;

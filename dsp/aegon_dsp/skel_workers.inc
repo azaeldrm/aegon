@@ -118,6 +118,9 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_HMX_FUSED_GU_GEGLU:     run_hmx_fused_gu_geglu_slice(tid); break;
         case JOB_KIND_HMX_FUSED_RESCALE_ACT:  run_hmx_fused_rescale_act_slice(tid); break;
         case JOB_KIND_HMX_ATTN_SCAN_SC:       run_hmx_attn_scan_sc_slice(tid); break;
+        case JOB_KIND_DORY2_GDP:              run_dory2_gdp_slice(tid); break;
+        case JOB_KIND_DORY2_CONV_SILU:        run_dory2_conv_silu_slice(tid); break;
+        case JOB_KIND_DORY2_COND:             run_dory2_cond_slice(tid); break;
         default: break;
     }
 }

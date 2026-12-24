@@ -257,6 +257,9 @@ typedef struct {
     q4_moe_reduce_batch_job_t q4_red_b_job;
     const void *step_link_mem;
     hc_norm_quant_job_t hc_nq_job;
+    dory2_conv_job_t dory2_conv_job;
+    dory2_gdp_job_t dory2_gdp_job;
+    dory2_cond_job_t dory2_cond_job;
     aegon_top2_t thr_top2[MAX_WORKERS][AEGON_TOP2_MAX_B];
     struct {
         const uint8_t  *qs_all;

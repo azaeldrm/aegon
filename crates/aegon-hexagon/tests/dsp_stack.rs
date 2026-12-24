@@ -107,6 +107,12 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         ("run_qwen4_trunk_inplace", 1100),
         ("mtp_qwen35_draft_steps", 800),
         ("mtp_qwen35_commit_pairs", 700),
+        ("op_run_dory2_step", 512),
+        ("run_dory2_step_body", 800),
+        ("dory2_run_vlayer", 1024),
+        ("run_dory2_gdp_slice", 3584),
+        ("run_dory2_conv_silu_slice", 512),
+        ("run_dory2_cond_range", 1024),
     ] {
         let f = funcs
             .get(name)
