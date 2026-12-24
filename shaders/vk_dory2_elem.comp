@@ -1,0 +1,59 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer ActBuf            { float act[]; };
+layout(std430, set = 0, binding = 1) readonly buffer ParamBuf { float params[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint count;
+    uint a_off;
+    uint b_off;
+    uint c_off;
+    uint d_off;
+    uint p0_off;
+    uint p1_off;
+    uint p2_off;
+    float scalar;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    uint tok = gl_WorkGroupID.y;
+    uint t_off = tok * pc.count;
+
+    if (pc.mode == 0u) {
+        uint ao = pc.a_off + t_off + i;
+        float r = max(act[ao], 0.0);
+        act[ao] = r * r;
+    } else if (pc.mode == 1u) {
+        uint ao = pc.a_off + t_off + i;
+        act[ao] *= params[pc.p0_off + i];
+    } else if (pc.mode == 2u) {
+        uint ao = pc.a_off + t_off + i;
+        uint bo = pc.b_off + t_off + i;
+        act[ao] += act[bo];
+    } else if (pc.mode == 3u) {
+        uint ao = pc.a_off + t_off + i;
+        uint bo = pc.b_off + t_off + i;
+        act[ao] += act[bo] * (1.0 + params[pc.p0_off + i]);
+    } else if (pc.mode == 4u) {
+        uint ao = pc.a_off + t_off + i;
+        uint bo = pc.b_off + t_off + i;
+        uint co = pc.c_off + t_off + i;
+        float st = act[ao];
+        float hv = act[bo];
+        float sp = act[co] + params[pc.p0_off + i];
+        float beta = (1.0 / (1.0 + exp(-clamp(sp, -80.0, 80.0)))) * params[pc.p1_off + i];
+        float new_val = st + beta * (hv - st);
+        act[ao] = st + (pc.scalar + params[pc.p2_off + i]) * (new_val - st);
+    } else if (pc.mode == 5u) {
+        float v = act[pc.a_off + t_off + i];
+        act[pc.b_off + t_off + i] = v;
+        if (pc.c_off != 0xFFFFFFFFu) {
+            act[pc.c_off + t_off + i] = v;
+        }
+    }
+}

@@ -622,6 +622,7 @@ impl VkContext {
             SPV_MOE_Q2G32_GLU, SPV_MOE_Q2G32_DOWN,
             SPV_Q4_VERIFY_DP4A_B8, SPV_Q4_VERIFY_DP4A_GLU_B8,
             SPV_Q4_VERIFY_DP4A_LANE, SPV_Q4_VERIFY_DP4A_GLU_LANE,
+            SPV_DORY2_GDP, SPV_DORY2_NORM_COND, SPV_DORY2_ELEM, SPV_DORY2_BF16_GEMM,
         ] {
             for &b in spv {
                 cache_sig = (cache_sig ^ b as u64).wrapping_mul(0x100000001b3);
@@ -1044,6 +1045,10 @@ impl VkContext {
         let p_moe_reduce = make_pipe(SPV_MOE_REDUCE, 2, std::mem::size_of::<crate::ops::MoeReducePush>() as u32)?;
         let p_shortconv = make_pipe(SPV_SHORTCONV, 5, std::mem::size_of::<crate::ops::ShortConvPush>() as u32)?;
         let p_head_gate = make_pipe(SPV_HEAD_GATE, 2, std::mem::size_of::<crate::ops::HeadGatePush>() as u32)?;
+        let p_dory2_gdp = make_pipe(SPV_DORY2_GDP, 5, std::mem::size_of::<crate::ops::Dory2GdpPush>() as u32)?;
+        let p_dory2_norm_cond = make_pipe(SPV_DORY2_NORM_COND, 2, std::mem::size_of::<crate::ops::Dory2NormCondPush>() as u32)?;
+        let p_dory2_elem = make_pipe(SPV_DORY2_ELEM, 2, std::mem::size_of::<crate::ops::Dory2ElemPush>() as u32)?;
+        let p_dory2_bf16_gemm = make_pipe(SPV_DORY2_BF16_GEMM, 3, std::mem::size_of::<crate::ops::Dory2Bf16GemmPush>() as u32)?;
         let moe_glu_push = std::mem::size_of::<crate::ops::MoeGluPush>() as u32;
         let moe_down_push = std::mem::size_of::<crate::ops::MoeDownPush>() as u32;
         let p_moe_q4_glu = make_pipe_spec2(SPV_MOE_Q4_GLU, 4, moe_glu_push)?;
@@ -1192,6 +1197,10 @@ impl VkContext {
             p_moe_reduce,
             p_shortconv,
             p_head_gate,
+            p_dory2_gdp,
+            p_dory2_norm_cond,
+            p_dory2_elem,
+            p_dory2_bf16_gemm,
             p_moe_q4_glu,
             p_moe_q4_down,
             p_moe_q3_glu,

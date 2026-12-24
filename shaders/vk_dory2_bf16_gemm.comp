@@ -1,0 +1,105 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uint slab[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint w_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+} pc;
+
+shared float s_red[16][64];
+
+vec4 unpack_bf16x4(uint w0, uint w1) {
+    return vec4(
+        uintBitsToFloat((w0 & 0xFFFFu) << 16u),
+        uintBitsToFloat(w0 & 0xFFFF0000u),
+        uintBitsToFloat((w1 & 0xFFFFu) << 16u),
+        uintBitsToFloat(w1 & 0xFFFF0000u)
+    );
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint t_base = gl_WorkGroupID.y * 4u;
+    if (t_base >= pc.batch) return;
+
+    uint t_cnt = min(4u, pc.batch - t_base);
+    uint cols2 = pc.cols >> 1u;
+    uint cols4 = pc.cols >> 2u;
+
+    uint xb0 = pc.x_vec4_off + (t_base + 0u) * cols4;
+    uint xb1 = pc.x_vec4_off + (t_base + min(1u, t_cnt - 1u)) * cols4;
+    uint xb2 = pc.x_vec4_off + (t_base + min(2u, t_cnt - 1u)) * cols4;
+    uint xb3 = pc.x_vec4_off + (t_base + min(3u, t_cnt - 1u)) * cols4;
+
+    for (uint r_base = gl_WorkGroupID.x * 4u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 4u) {
+        uint r0 = r_base;
+        uint r1 = min(r_base + 1u, pc.rows - 1u);
+        uint r2 = min(r_base + 2u, pc.rows - 1u);
+        uint r3 = min(r_base + 3u, pc.rows - 1u);
+
+        uint w0 = pc.w_word_off + r0 * cols2;
+        uint w1 = pc.w_word_off + r1 * cols2;
+        uint w2 = pc.w_word_off + r2 * cols2;
+        uint w3 = pc.w_word_off + r3 * cols2;
+
+        vec4 a0 = vec4(0.0);
+        vec4 a1 = vec4(0.0);
+        vec4 a2 = vec4(0.0);
+        vec4 a3 = vec4(0.0);
+
+        for (uint c4 = lid; c4 < cols4; c4 += 64u) {
+            uint c2 = c4 << 1u;
+            vec4 x0 = x_vec[xb0 + c4];
+            vec4 x1 = (t_cnt > 1u) ? x_vec[xb1 + c4] : vec4(0.0);
+            vec4 x2 = (t_cnt > 2u) ? x_vec[xb2 + c4] : vec4(0.0);
+            vec4 x3 = (t_cnt > 3u) ? x_vec[xb3 + c4] : vec4(0.0);
+
+            vec4 v0 = unpack_bf16x4(slab[w0 + c2], slab[w0 + c2 + 1u]);
+            a0 += vec4(dot(v0, x0), dot(v0, x1), dot(v0, x2), dot(v0, x3));
+
+            vec4 v1 = unpack_bf16x4(slab[w1 + c2], slab[w1 + c2 + 1u]);
+            a1 += vec4(dot(v1, x0), dot(v1, x1), dot(v1, x2), dot(v1, x3));
+
+            vec4 v2 = unpack_bf16x4(slab[w2 + c2], slab[w2 + c2 + 1u]);
+            a2 += vec4(dot(v2, x0), dot(v2, x1), dot(v2, x2), dot(v2, x3));
+
+            vec4 v3 = unpack_bf16x4(slab[w3 + c2], slab[w3 + c2 + 1u]);
+            a3 += vec4(dot(v3, x0), dot(v3, x1), dot(v3, x2), dot(v3, x3));
+        }
+
+        s_red[0][lid] = a0.x; s_red[1][lid] = a0.y; s_red[2][lid] = a0.z; s_red[3][lid] = a0.w;
+        s_red[4][lid] = a1.x; s_red[5][lid] = a1.y; s_red[6][lid] = a1.z; s_red[7][lid] = a1.w;
+        s_red[8][lid] = a2.x; s_red[9][lid] = a2.y; s_red[10][lid] = a2.z; s_red[11][lid] = a2.w;
+        s_red[12][lid] = a3.x; s_red[13][lid] = a3.y; s_red[14][lid] = a3.z; s_red[15][lid] = a3.w;
+        barrier();
+
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (lid < s) {
+                for (uint k = 0u; k < 16u; k++) {
+                    s_red[k][lid] += s_red[k][lid + s];
+                }
+            }
+            barrier();
+        }
+
+        if (lid < 16u) {
+            uint ri = lid >> 2u;
+            uint ti = lid & 3u;
+            uint row = r_base + ri;
+            if (row < pc.rows && ti < t_cnt) {
+                y_out[pc.y_f32_off + (t_base + ti) * pc.y_row_stride + row] = s_red[lid][0];
+            }
+        }
+        barrier();
+    }
+}

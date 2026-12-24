@@ -788,6 +788,83 @@ impl VkContext {
             r.push(b_rec(bufs[0], 0, gy as u64 * pc.num_blocks as u64 * 4, None));
             r.push(b_rec(bufs[1], 0, gy as u64 * pc.num_blocks as u64 * 4, None));
             w.push(b_rec(bufs[2], pc.out_u32_off as u64 * 4, gy as u64 * 4, None));
+        } else if p == self.p_qwen4_conv_silu.pipeline && cast_push(std::mem::size_of::<crate::ops::Qwen4ConvSiluPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Qwen4ConvSiluPush) };
+            op = "qwen4_conv_silu";
+            let d = pc.qkv_dim as u64;
+            let b = pc.batch as u64;
+            r.push(b_rec(bufs[0], pc.in_off as u64 * 4, b * pc.in_stride as u64 * 4, None));
+            r.push(b_rec(bufs[2], pc.hist_off as u64 * 4, 3 * d * 4, None));
+            w.push(b_rec(bufs[2], pc.hist_off as u64 * 4, 3 * d * 4, None));
+            w.push(b_rec(bufs[3], pc.out_off as u64 * 4, b * d * 4, None));
+            if pc.z_dim > 0 {
+                w.push(b_rec(bufs[3], pc.z_out_off as u64 * 4, b * pc.z_dim as u64 * 4, None));
+            }
+        } else if p == self.p_rmsnorm_batch.pipeline && cast_push(std::mem::size_of::<crate::ops::RmsNormBatchPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::RmsNormBatchPush) };
+            op = "rmsnorm_batch";
+            let b = gy as u64;
+            let span = b * pc.tok_stride as u64 * 4;
+            r.push(b_rec(bufs[0], pc.x_off as u64 * 4, span, None));
+            r.push(b_rec(bufs[1], pc.w_off as u64 * 4, gx as u64 * pc.group_size as u64 * 4, None));
+            w.push(b_rec(bufs[2], pc.y_off as u64 * 4, span, None));
+        } else if p == self.p_dory2_gdp.pipeline && cast_push(std::mem::size_of::<crate::ops::Dory2GdpPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Dory2GdpPush) };
+            op = "dory2_gdp";
+            let b = pc.batch as u64;
+            let vd = pc.n_vh as u64 * pc.d_v as u64;
+            let s_b = vd * pc.d_k as u64 * 4;
+            r.push(b_rec(bufs[0], pc.conv_off as u64 * 4, b * pc.conv_stride as u64 * 4, None));
+            r.push(b_rec(bufs[1], pc.in_off as u64 * 4, b * pc.in_stride as u64 * 4, None));
+            r.push(b_rec(bufs[3], pc.state_s_off as u64 * 4, s_b, None));
+            w.push(b_rec(bufs[3], pc.state_s_off as u64 * 4, s_b, None));
+            w.push(b_rec(bufs[4], pc.y_off as u64 * 4, b * vd * 4, None));
+        } else if p == self.p_dory2_norm_cond.pipeline && cast_push(std::mem::size_of::<crate::ops::Dory2NormCondPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Dory2NormCondPush) };
+            op = "dory2_norm_cond";
+            let n = gx as u64 * pc.hs as u64 * 4;
+            r.push(b_rec(bufs[0], pc.in0_off as u64 * 4, n, None));
+            if pc.mode == 1 || pc.mode == 2 {
+                r.push(b_rec(bufs[0], pc.in1_off as u64 * 4, n, None));
+                w.push(b_rec(bufs[0], pc.out0_off as u64 * 4, n, None));
+                w.push(b_rec(bufs[0], pc.out1_off as u64 * 4, n, None));
+            } else {
+                w.push(b_rec(bufs[0], pc.out0_off as u64 * 4, n, None));
+            }
+        } else if p == self.p_dory2_elem.pipeline && cast_push(std::mem::size_of::<crate::ops::Dory2ElemPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Dory2ElemPush) };
+            op = "dory2_elem";
+            let n = gy as u64 * pc.count as u64 * 4;
+            match pc.mode {
+                0 | 1 => {
+                    r.push(b_rec(bufs[0], pc.a_off as u64 * 4, n, None));
+                    w.push(b_rec(bufs[0], pc.a_off as u64 * 4, n, None));
+                }
+                2 | 3 => {
+                    r.push(b_rec(bufs[0], pc.a_off as u64 * 4, n, None));
+                    r.push(b_rec(bufs[0], pc.b_off as u64 * 4, n, None));
+                    w.push(b_rec(bufs[0], pc.a_off as u64 * 4, n, None));
+                }
+                4 => {
+                    r.push(b_rec(bufs[0], pc.a_off as u64 * 4, n, None));
+                    r.push(b_rec(bufs[0], pc.b_off as u64 * 4, n, None));
+                    r.push(b_rec(bufs[0], pc.c_off as u64 * 4, n, None));
+                    w.push(b_rec(bufs[0], pc.a_off as u64 * 4, n, None));
+                }
+                5 => {
+                    r.push(b_rec(bufs[0], pc.a_off as u64 * 4, n, None));
+                    w.push(b_rec(bufs[0], pc.b_off as u64 * 4, n, None));
+                    if pc.c_off != u32::MAX {
+                        w.push(b_rec(bufs[0], pc.c_off as u64 * 4, n, None));
+                    }
+                }
+                _ => {}
+            }
+        } else if p == self.p_dory2_bf16_gemm.pipeline && cast_push(std::mem::size_of::<crate::ops::Dory2Bf16GemmPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Dory2Bf16GemmPush) };
+            op = "dory2_bf16_gemm";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
+            push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
         } else {
             return;
         }

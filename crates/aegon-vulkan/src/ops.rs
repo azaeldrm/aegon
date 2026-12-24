@@ -991,6 +991,68 @@ pub struct MtpArgmaxProbPush {
     pub step: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Dory2GdpPush {
+    pub n_vh: u32,
+    pub d_v: u32,
+    pub n_kh: u32,
+    pub d_k: u32,
+    pub writes: u32,
+    pub batch: u32,
+    pub conv_off: u32,
+    pub conv_stride: u32,
+    pub in_off: u32,
+    pub in_stride: u32,
+    pub a_log_off: u32,
+    pub dt_bias_off: u32,
+    pub state_s_off: u32,
+    pub y_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Dory2NormCondPush {
+    pub mode: u32,
+    pub hs: u32,
+    pub in0_off: u32,
+    pub in1_off: u32,
+    pub out0_off: u32,
+    pub out1_off: u32,
+    pub w_off: u32,
+    pub gamma_off: u32,
+    pub beta_off: u32,
+    pub mix_off: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Dory2ElemPush {
+    pub mode: u32,
+    pub count: u32,
+    pub a_off: u32,
+    pub b_off: u32,
+    pub c_off: u32,
+    pub d_off: u32,
+    pub p0_off: u32,
+    pub p1_off: u32,
+    pub p2_off: u32,
+    pub scalar: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Dory2Bf16GemmPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub w_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+}
+
 const _: () = {
     const fn check_push<T>(expected: usize) {
         let sz = std::mem::size_of::<T>();
@@ -1066,6 +1128,10 @@ const _: () = {
     check_push::<MtpTopkPush>(16);
     check_push::<MtpCandHeadPush>(40);
     check_push::<MtpArgmaxProbPush>(28);
+    check_push::<Dory2GdpPush>(56);
+    check_push::<Dory2NormCondPush>(44);
+    check_push::<Dory2ElemPush>(40);
+    check_push::<Dory2Bf16GemmPush>(28);
 };
 
 #[derive(Clone, Copy, Default)]

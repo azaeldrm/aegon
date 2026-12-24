@@ -1,3 +1,4 @@
+pub mod dory2_vk;
 pub mod dspark_vk;
 pub mod gemma4_vk;
 pub mod mtp_gemma4_vk;
@@ -10,6 +11,10 @@ pub mod vision;
 pub mod vk;
 pub(crate) mod vk_expert_cache;
 
+pub use dory2_vk::{
+    Dory2KvMode, Dory2VulkanModel, Dory2VulkanSession, Dory2VulkanSnapshot,
+    planned_dory2_vulkan_bytes,
+};
 pub use dspark_vk::{DSparkGpuDraftDetailed, DSparkGpuQuant, DSparkGpuTiming, DSparkVulkanDrafter};
 pub use gemma4_vk::{
     Gemma4MtpKvLayerLayout, Gemma4MtpKvLayout, Gemma4VulkanModel, Gemma4VulkanSession, MtpKvSlots,

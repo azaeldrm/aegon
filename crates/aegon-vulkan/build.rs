@@ -173,6 +173,10 @@ fn main() {
         "vk_mtp_extra_head",
         "vk_mtp_shortlist_s1",
         "vk_mtp_shortlist_s2",
+        "vk_dory2_gdp",
+        "vk_dory2_norm_cond",
+        "vk_dory2_elem",
+        "vk_dory2_bf16_gemm",
     ];
 
     for name in shaders {

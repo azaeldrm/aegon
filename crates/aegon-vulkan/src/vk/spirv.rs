@@ -93,3 +93,7 @@ pub(super) const SPV_Q4_VERIFY_DP4A_B8: &[u8] = include_bytes!(concat!(env!("OUT
 pub(super) const SPV_Q4_VERIFY_DP4A_GLU_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu_b8.spv"));
 pub(super) const SPV_Q4_VERIFY_DP4A_LANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_lane.spv"));
 pub(super) const SPV_Q4_VERIFY_DP4A_GLU_LANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu_lane.spv"));
+pub(super) const SPV_DORY2_GDP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_dory2_gdp.spv"));
+pub(super) const SPV_DORY2_NORM_COND: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_dory2_norm_cond.spv"));
+pub(super) const SPV_DORY2_ELEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_dory2_elem.spv"));
+pub(super) const SPV_DORY2_BF16_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_dory2_bf16_gemm.spv"));
