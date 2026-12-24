@@ -1,10 +1,6 @@
 package dev.aegoninfer.aegon
 
-/**
- * Cumulative prefill and decode performance statistics for an [AegonSession].
- *
- * Maps 1:1 to `aegon_stats_t` in `include/aegon.h`.
- */
+/** Cumulative prefill and decode performance statistics for an [AegonSession]. */
 public data class AegonStats(
     /** Resolved hardware backend currently executing this session. */
     public val activeBackend: Backend,
@@ -28,11 +24,7 @@ public data class AegonStats(
         get() = if (decodeMs > 0.0) decodeTokens * 1000.0 / decodeMs else 0.0
 }
 
-/**
- * Cumulative speculative decoding statistics for an [AegonSession].
- *
- * Maps 1:1 to `aegon_spec_stats_t` in `include/aegon.h`.
- */
+/** Cumulative speculative decoding statistics for an [AegonSession]. */
 public data class AegonSpecStats(
     /** Number of n-gram speculative decoding rounds executed. */
     public val ngramRounds: Long,
@@ -56,11 +48,7 @@ public data class AegonSpecStats(
     public val plainMs: Double,
 )
 
-/**
- * Cumulative vision encoder statistics for an [AegonSession].
- *
- * Maps 1:1 to `aegon_vision_stats_t` in `include/aegon.h`.
- */
+/** Cumulative vision encoder statistics for an [AegonSession]. */
 public data class AegonVisionStats(
     /** Number of images encoded since the last session reset. */
     public val images: Int,

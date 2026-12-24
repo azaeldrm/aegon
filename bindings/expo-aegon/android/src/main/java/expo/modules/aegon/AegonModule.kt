@@ -14,10 +14,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Expo `CodedException` surfacing native `aegon_status_t` codes (e.g. `ERR_CONTEXT_FULL`)
- * paired with the diagnostic message from `aegon_last_error()`.
- */
 internal class AegonCodedException(
   code: String,
   message: String,
@@ -129,14 +125,12 @@ class AegonModule : Module() {
   private val activeCancellations = ConcurrentHashMap<String, AtomicBoolean>()
   private val activePackCancellations = ConcurrentHashMap<String, AtomicBoolean>()
 
-  // Dedicated single-thread background executor for inference and handle lifecycle.
   private val inferenceExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
     Thread(null, runnable, "aegon-inference", INFERENCE_STACK_SIZE_BYTES).apply {
       isDaemon = true
     }
   }
 
-  // Separate single-thread executor for packing so `.gguf` -> `.aegon` conversion never blocks inference.
   private val packExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
     Thread(null, runnable, "aegon-packer", PACKER_STACK_SIZE_BYTES).apply {
       isDaemon = true
@@ -404,7 +398,6 @@ class AegonModule : Module() {
     }
 
     AsyncFunction("destroySession") { sessionId: String, promise: Promise ->
-      // Signal cancellation immediately if a generation is currently in flight on this session.
       activeCancellations[sessionId]?.set(true)
       sessions[sessionId]?.let { AegonNative.nativeCancelGeneration(it) }
       runOnInferenceThread(promise) {
@@ -499,7 +492,6 @@ class AegonModule : Module() {
       }
     }
 
-    // Runs immediately on the caller thread so in-flight generation stops on the very next token.
     AsyncFunction("cancelGeneration") { sessionId: String ->
       val flag = activeCancellations[sessionId]
       sessions[sessionId]?.let { AegonNative.nativeCancelGeneration(it) }
@@ -609,7 +601,6 @@ class AegonModule : Module() {
     }
 
     OnDestroy {
-      // Stop any running generation or packing right away, then tear down native objects in dependency order.
       activeCancellations.values.forEach { it.set(true) }
       activeCancellations.clear()
       sessions.values.forEach { ptr ->

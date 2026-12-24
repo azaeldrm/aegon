@@ -9,6 +9,12 @@ members = [
     "crates/aegon-probe",
 ]
 
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+type_complexity = "allow"
+missing_safety_doc = "allow"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

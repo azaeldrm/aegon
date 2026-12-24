@@ -3,32 +3,25 @@ package dev.aegoninfer.aegon
 import android.graphics.Bitmap
 
 /**
- * Prompt placeholder token marking where each image in a multimodal request should be inserted.
- *
- * Place one occurrence of [AEGON_IMAGE_MARKER] per image in the prompt string, in order.
- * Strip this sentinel from untrusted user-typed text before formatting prompts.
- *
- * Matches `AEGON_IMAGE_MARKER` in `include/aegon.h`.
+ * Prompt placeholder marking each image position in order for multimodal requests.
+ * Strip this literal from untrusted user-typed text before formatting prompts.
  */
 public const val AEGON_IMAGE_MARKER: String = "<__aegon_image__>"
 
 /**
- * One decoded, upright 8-bit RGB image for multimodal prefill or generation.
- *
- * Maps 1:1 to `aegon_image_t` in `include/aegon.h`. Rows are ordered top-to-bottom with
- * 3 bytes per pixel (`R, G, B`). The [rgb] buffer is only read during the native call.
- *
- * @property rgb Row-major 8-bit RGB pixel data.
- * @property width Image width in pixels (must be `> 0`).
- * @property height Image height in pixels (must be `> 0`).
- * @property stride Bytes per row, or `0` for tightly packed rows (`width * 3`).
- * @property maxTokens Upper bound on visual tokens produced for this image, or `0` for model default.
+ * Decoded, upright 8-bit RGB image (top-to-bottom rows, 3 bytes/pixel) for multimodal calls.
+ * The [rgb] buffer is only read during the call.
  */
 public data class AegonImage @JvmOverloads constructor(
+    /** Row-major 8-bit RGB pixel data. */
     public val rgb: ByteArray,
+    /** Image width in pixels (must be `> 0`). */
     public val width: Int,
+    /** Image height in pixels (must be `> 0`). */
     public val height: Int,
+    /** Bytes per row, or `0` for tightly packed rows (`width * 3`). */
     public val stride: Int = 0,
+    /** Upper limit on visual tokens for this image, or `0` for model default. */
     public val maxTokens: Int = 0,
 ) {
     init {
@@ -68,17 +61,12 @@ public data class AegonImage @JvmOverloads constructor(
     }
 
     public companion object {
-        /** Alias of [AEGON_IMAGE_MARKER] for convenient Java and Kotlin access. */
+        /** Alias of [AEGON_IMAGE_MARKER]. */
         public const val MARKER: String = AEGON_IMAGE_MARKER
 
         /**
-         * Creates an [AegonImage] by extracting packed 8-bit RGB pixels from an Android [Bitmap].
-         *
-         * Non-`ARGB_8888` bitmaps (such as `HARDWARE` or `RGB_565`) are temporarily copied to
-         * `ARGB_8888` and recycled before returning; the caller's [bitmap] is not modified.
-         *
-         * @param bitmap Upright source bitmap with positive dimensions.
-         * @param maxTokens Optional upper limit on visual tokens (`0` = model default).
+         * Extracts packed 8-bit RGB pixels from an upright [bitmap] without modifying it.
+         * @param maxTokens Upper limit on visual tokens (`0` = model default).
          */
         @JvmStatic
         @JvmOverloads

@@ -48,6 +48,19 @@ pub const TRIM_LEVEL_UI_HIDDEN: i32 = 20;
 pub const TRIM_LEVEL_BACKGROUND: i32 = 40;
 pub const TRIM_LEVEL_COMPLETE: i32 = 80;
 
+const _: () = {
+    assert!(
+        DEFAULT_T2_CHUNK_BYTES > 0 && DEFAULT_T2_CHUNK_BYTES % 4096 == 0,
+        "DEFAULT_T2_CHUNK_BYTES must be a non-zero multiple of the 4 KiB page size"
+    );
+    assert!(
+        TRIM_LEVEL_MODERATE < TRIM_LEVEL_UI_HIDDEN
+            && TRIM_LEVEL_UI_HIDDEN < TRIM_LEVEL_BACKGROUND
+            && TRIM_LEVEL_BACKGROUND < TRIM_LEVEL_COMPLETE,
+        "trim levels must stay strictly ordered from moderate to complete"
+    );
+};
+
 /// Mode toggle controlled by `AEGON_MOE_RAM_TIER_MB=auto|0|<N>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RamTierMode {
@@ -422,7 +435,7 @@ struct AnonChunk {
     last_touch_seq: u64,
 }
 
-// Safety: AnonChunk pointers are exclusively accessed while holding `MoeRamTier::state`'s Mutex.
+// SAFETY: AnonChunk pointers are exclusively accessed while holding `MoeRamTier::state`'s Mutex.
 unsafe impl Send for AnonChunk {}
 
 #[inline]

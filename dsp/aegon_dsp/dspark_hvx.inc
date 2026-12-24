@@ -94,6 +94,7 @@ typedef struct {
 } dspark_desc_t;
 
 _Static_assert(sizeof(dspark_desc_t) == 160u + DSPARK_MAX_LAYERS * 72u, "dspark_desc_t ABI size mismatch");
+_Static_assert(__builtin_offsetof(dspark_desc_t, layers) == 160u, "dspark_desc_t layers offset mismatch");
 
 typedef struct {
     uint32_t produced;
@@ -104,6 +105,9 @@ typedef struct {
 } dspark_out_t;
 
 _Static_assert(sizeof(dspark_out_t) == 8u + DSPARK_MAX_BLOCK * 12u, "dspark_out_t ABI size mismatch");
+_Static_assert(__builtin_offsetof(dspark_out_t, tokens) == 8u, "dspark_out_t tokens offset mismatch");
+_Static_assert(__builtin_offsetof(dspark_out_t, conf_logits) == 8u + DSPARK_MAX_BLOCK * 4u, "dspark_out_t conf_logits offset mismatch");
+_Static_assert(__builtin_offsetof(dspark_out_t, conf_probs) == 8u + DSPARK_MAX_BLOCK * 8u, "dspark_out_t conf_probs offset mismatch");
 
 static inline void dspark_hvx_add_inplace(float *dst, const float *src, uint32_t n) {
     uint32_t i = 0u;
@@ -269,6 +273,7 @@ static int dspark_ingest_aux(
     float *ctx_buf = (float *)(g_l2_scratch +   0u * 1024u);
     float *k_buf   = (float *)(g_l2_scratch + 256u * 1024u);
     float *v_buf   = (float *)(g_l2_scratch + 320u * 1024u);
+    _Static_assert(320u * 1024u + (size_t)MAX_PREFILL_B * 512u * sizeof(float) <= sizeof(g_l2_scratch), "dspark ingest scratch exceeds g_l2_scratch");
 
     uint32_t off = 0u;
     while (off < n_tok) {
@@ -382,12 +387,14 @@ static int dspark_run_draft(
     float *attn_out = (float *)(g_l2_scratch + 352u * 1024u);
     float *o_buf    = (float *)(g_l2_scratch + 496u * 1024u);
     float *scores   = (float *)(g_l2_scratch + 568u * 1024u);
+    _Static_assert(568u * 1024u + (size_t)MAX_WORKERS * 2080u * sizeof(float) <= sizeof(g_l2_scratch), "dspark draft scratch exceeds g_l2_scratch");
 
     // MLP scratch inside g_prefill_l2 (4 MB, free during transformer layers):
     //   mlp_gate: g * inter <= 9*8192*4 = 288 KB @   0 KB
     //   mlp_up:   g * inter <= 9*8192*4 = 288 KB @ 320 KB
     float *mlp_gate = (float *)(g_prefill_l2 +   0u * 1024u);
     float *mlp_up   = (float *)(g_prefill_l2 + 320u * 1024u);
+    _Static_assert(320u * 1024u + 9u * 8192u * sizeof(float) <= sizeof(g_prefill_l2), "dspark MLP scratch exceeds g_prefill_l2");
 
     // 1. Embed [anchor, mask * (g - 1)]
     __builtin_memcpy(h_buf, anchor_embed, (size_t)hs * sizeof(float));

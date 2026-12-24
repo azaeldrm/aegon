@@ -1,18 +1,10 @@
 package expo.modules.aegon
 
-/**
- * Exception thrown from `aegon_jni.cpp` carrying the native `aegon_status_t` code
- * and the diagnostic message returned by `aegon_last_error()`.
- */
 internal class AegonNativeException(
   val statusCode: Int,
   message: String
 ) : RuntimeException(message)
 
-/**
- * Snapshot of `aegon_stats_t` constructed directly by `nativeGetStats` in JNI.
- * Constructor signature MUST stay `(IIDIDJ)V` to match `aegon_jni.cpp`.
- */
 internal data class NativeStats(
   val activeBackend: Int,
   val prefillTokens: Int,
@@ -22,10 +14,6 @@ internal data class NativeStats(
   val vtcmBytes: Long
 )
 
-/**
- * Snapshot of `aegon_spec_stats_t` constructed directly by `nativeGetSpecStats` in JNI.
- * Constructor signature MUST stay `(JJJJJJJDDD)V` to match `aegon_jni.cpp`.
- */
 internal data class NativeSpecStats(
   val ngramRounds: Long,
   val ngramDrafted: Long,
@@ -39,10 +27,6 @@ internal data class NativeSpecStats(
   val plainMs: Double
 )
 
-/**
- * Snapshot of `aegon_vision_stats_t` constructed directly by `nativeGetVisionStats` in JNI.
- * Constructor signature MUST stay `(IIDDI)V` to match `aegon_jni.cpp`.
- */
 internal data class NativeVisionStats(
   val images: Int,
   val imageTokens: Int,
@@ -51,22 +35,10 @@ internal data class NativeVisionStats(
   val encoderBackend: Int
 )
 
-/**
- * Streaming token callback invoked from `aegon_generate` / `aegon_generate_multimodal`
- * via `aegon_jni.cpp`.
- * Method signature MUST stay `onToken(ILjava/lang/String;)Z` to match `aegon_jni.cpp`.
- * Return `true` to stop generation early, `false` to continue.
- */
 internal fun interface TokenCallback {
   fun onToken(tokenId: Int, piece: String): Boolean
 }
 
-/**
- * Progress callback invoked from `aegon_pack_file` / `aegon_pack_file_with_vision`
- * via `aegon_jni.cpp`.
- * Method signature MUST stay `onProgress(FLjava/lang/String;)Z` to match `aegon_jni.cpp`.
- * Return `true` to cancel packing early, `false` to continue.
- */
 internal fun interface PackProgressListener {
   fun onProgress(fraction: Float, stage: String): Boolean
 }
@@ -98,8 +70,6 @@ internal object AegonNative {
   const val IMAGE_MARKER = "<__aegon_image__>"
 
   init {
-    // Load the core C ABI first so its symbols are available in the linker namespace,
-    // followed by our JNI bridge library.
     System.loadLibrary("aegon")
     System.loadLibrary("aegon_jni")
   }

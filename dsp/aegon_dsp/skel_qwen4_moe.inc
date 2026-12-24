@@ -11,6 +11,8 @@ typedef struct {
     uint32_t top_idx[16];
     float    top_w[16];
 } qwen4_route_out_t;
+_Static_assert(sizeof(qwen4_route_out_t) == 128u, "qwen4_route_out_t ABI size mismatch with Rust Qwen4RouteOut");
+_Static_assert(__builtin_offsetof(qwen4_route_out_t, top_w) == 64u, "qwen4_route_out_t top_w offset mismatch");
 
 typedef struct {
     uint32_t top_k;
@@ -32,6 +34,10 @@ typedef struct {
     qwen4_layer_desc_t next_layer;
 } qwen4_moe_step_desc_t;
 _Static_assert(sizeof(qwen4_moe_step_desc_t) == 508, "qwen4_moe_step_desc_t ABI size mismatch with Rust Qwen4MoeStepDesc");
+_Static_assert(__builtin_offsetof(qwen4_moe_step_desc_t, exp_dsp_va) == 52u, "qwen4_moe_step_desc_t exp_dsp_va offset mismatch");
+_Static_assert(__builtin_offsetof(qwen4_moe_step_desc_t, top_w) == 116u, "qwen4_moe_step_desc_t top_w offset mismatch");
+_Static_assert(__builtin_offsetof(qwen4_moe_step_desc_t, exp_slot) == 180u, "qwen4_moe_step_desc_t exp_slot offset mismatch");
+_Static_assert(__builtin_offsetof(qwen4_moe_step_desc_t, next_layer) == 196u, "qwen4_moe_step_desc_t next_layer offset mismatch");
 
 // Validate `qwen4_layer_desc_t` against the fixed `g_l2_scratch` and `g_q4_*` slices
 // used by `run_qwen4_trunk_inplace`.
@@ -417,6 +423,7 @@ static void run_qwen4_trunk_inplace(
     float *down_buf      = (float *)(vbase + 204u * 1024u); //  4 KB
     float *router_logits = (float *)(vbase + 208u * 1024u); //  4 KB
     float *scores        = (float *)(vbase + 224u * 1024u); // 256 KB
+    _Static_assert(224u * 1024u + 256u * 1024u <= sizeof(g_l2_scratch), "Qwen4 trunk scratch exceeds g_l2_scratch");
     float beta_alpha[64], attn_inj[4];
 
     g_q4_step_last = read_utimer();

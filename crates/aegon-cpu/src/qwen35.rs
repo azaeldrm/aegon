@@ -733,6 +733,11 @@ enum LayerState {
 const QWEN35_CPU_VERIFY_MAX_B: usize = 8;
 const QWEN35_AUX_PREFILL_CHUNK: usize = 64;
 
+const _: () = assert!(
+    QWEN35_CPU_VERIFY_MAX_B == aegon_core::spec_policy::MAX_DRAFT_K + 1,
+    "QWEN35_CPU_VERIFY_MAX_B must cover MAX_DRAFT_K + 1 verify rows"
+);
+
 struct ShortConvVerifySnap {
     /// History snapshot right before token 0 of the batch.
     hist_pre: Vec<f32>,

@@ -1481,6 +1481,20 @@ static void hvx_attn_gqa_q8(
     uint32_t *act_slot          = (uint32_t *)(sb + 48000u);
     uint32_t *act_tok           = (uint32_t *)(sb + 48512u);
     float *tmp_f32              = (float *)(sb + 49024u);
+    _Static_assert(5u * KV_Q8_BLK_B * sizeof(float) <= 2560u, "kv_q8 scratch overlap: blk_p -> v_sc_blk");
+    _Static_assert(2560u + KV_Q8_BLK_B * 16u * sizeof(float) <= 10752u, "kv_q8 scratch overlap: v_sc_blk -> v_sc_tok_max");
+    _Static_assert(10752u + KV_Q8_BLK_B * sizeof(float) <= 11264u, "kv_q8 scratch overlap: v_sc_tok_max -> w_i16_base");
+    _Static_assert(11264u + 5u * KV_Q8_BLK_B * 16u * sizeof(int16_t) <= 31744u, "kv_q8 scratch overlap: w_i16_base -> out_acc");
+    _Static_assert((31744u & 127u) == 0u && (41984u & 127u) == 0u && (44544u & 127u) == 0u && (45184u & 127u) == 0u && (45824u & 127u) == 0u, "kv_q8 HVX_Vector scratch offsets must be 128B aligned");
+    _Static_assert(31744u + 5u * 16u * sizeof(HVX_Vector) <= 41984u, "kv_q8 scratch overlap: out_acc -> q_i8");
+    _Static_assert(41984u + 5u * 4u * sizeof(HVX_Vector) <= 44544u, "kv_q8 scratch overlap: q_i8 -> q_sc_e");
+    _Static_assert(44544u + 5u * sizeof(HVX_Vector) <= 45184u, "kv_q8 scratch overlap: q_sc_e -> q_sc_o");
+    _Static_assert(45184u + 5u * sizeof(HVX_Vector) <= 45824u, "kv_q8 scratch overlap: q_sc_o -> k_tail_tmp");
+    _Static_assert(45824u + 16u * sizeof(HVX_Vector) <= 47872u, "kv_q8 scratch overlap: k_tail_tmp -> sc_pad");
+    _Static_assert(47872u + 64u * sizeof(uint16_t) <= 48000u, "kv_q8 scratch overlap: sc_pad -> act_slot");
+    _Static_assert(48000u + KV_Q8_BLK_B * sizeof(uint32_t) <= 48512u, "kv_q8 scratch overlap: act_slot -> act_tok");
+    _Static_assert(48512u + KV_Q8_BLK_B * sizeof(uint32_t) <= 49024u, "kv_q8 scratch overlap: act_tok -> tmp_f32");
+    _Static_assert(49024u + 32u * sizeof(float) <= 16384u * sizeof(float), "kv_q8 scratch exceeds 64 KB per-thread scores buffer");
 
     HVX_Vector v_zero   = Q6_V_vzero();
     uint32_t n_groups   = hd >> 5;           // 2, 4, 8, 16

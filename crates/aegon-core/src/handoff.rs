@@ -794,4 +794,31 @@ mod tests {
         let mut lin_small = KvLayerF16::new(n_kv, hd, 32, false);
         assert!(copy_kv_remap(&src, &mut lin_small, pos).is_err());
     }
+
+    #[test]
+    fn vhf_pack_unpack_and_slot_runs_wraparound() {
+        let src: Vec<u16> = (0..128u16).map(|i| 0x1000u16.wrapping_add(i.wrapping_mul(37))).collect();
+        let mut packed = vec![0u8; src.len() * 2];
+        pack_f16_to_vhf_bytes(&src, &mut packed);
+
+        for blk in 0..2 {
+            let s = &src[blk * 64..(blk + 1) * 64];
+            let p = &packed[blk * 128..(blk + 1) * 128];
+            for k in 0..32 {
+                let even = u16::from_le_bytes([p[k * 4], p[k * 4 + 1]]);
+                let odd = u16::from_le_bytes([p[k * 4 + 2], p[k * 4 + 3]]);
+                assert_eq!(even, s[k], "block {blk} even lane {k}");
+                assert_eq!(odd, s[32 + k], "block {blk} odd lane {k}");
+            }
+        }
+
+        let mut unpacked = vec![0u16; src.len()];
+        unpack_vhf_bytes_to_f16(&packed, &mut unpacked);
+        assert_eq!(unpacked, src);
+
+        assert_eq!(kv_slot_runs(5..5, 16, true), (0..0, None));
+        assert_eq!(kv_slot_runs(4..12, 16, false), (4..12, None));
+        assert_eq!(kv_slot_runs(18..24, 16, true), (2..8, None));
+        assert_eq!(kv_slot_runs(28..38, 16, true), (12..16, Some(0..6)));
+    }
 }

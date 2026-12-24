@@ -36,7 +36,7 @@ pub enum PreTokenizer {
 
 impl PreTokenizer {
     #[inline]
-    fn flag_bits(self) -> u8 {
+    const fn flag_bits(self) -> u8 {
         match self {
             Self::SentencePiece | Self::LegacyQwenGpt2 => 0,
             Self::ByteLevelGpt2 => 1,
@@ -47,7 +47,7 @@ impl PreTokenizer {
     }
 
     #[inline]
-    fn from_flag_bits(is_gpt2: bool, bits: u8) -> Self {
+    const fn from_flag_bits(is_gpt2: bool, bits: u8) -> Self {
         if !is_gpt2 {
             return Self::SentencePiece;
         }
@@ -60,6 +60,36 @@ impl PreTokenizer {
         }
     }
 }
+
+const _: () = {
+    assert!(
+        PreTokenizer::LegacyQwenGpt2.flag_bits() == 0,
+        "LegacyQwenGpt2 must use flag bits 0 for existing AEGTOK1 compatibility"
+    );
+    let byte_level = [
+        PreTokenizer::LegacyQwenGpt2,
+        PreTokenizer::ByteLevelGpt2,
+        PreTokenizer::ByteLevelCl100kNum3,
+        PreTokenizer::ByteLevelCl100k,
+        PreTokenizer::ByteLevelCl100kBase,
+    ];
+    let mut i = 0;
+    while i < byte_level.len() {
+        let bits = byte_level[i].flag_bits();
+        assert!(bits <= 7, "PreTokenizer flag bits must fit in bits [4:2]");
+        let rt = PreTokenizer::from_flag_bits(true, bits);
+        assert!(
+            rt as u8 == byte_level[i] as u8,
+            "PreTokenizer::from_flag_bits must round-trip every byte-level variant"
+        );
+        i += 1;
+    }
+    assert!(
+        PreTokenizer::from_flag_bits(false, PreTokenizer::SentencePiece.flag_bits()) as u8
+            == PreTokenizer::SentencePiece as u8,
+        "PreTokenizer::from_flag_bits(false, _) must decode SentencePiece"
+    );
+};
 
 pub struct AegonTokenizer {
     pub vocab: Vec<String>,
@@ -270,6 +300,44 @@ const MARK_RANGES: &[(u32, u32)] = &[
     (0x1E023, 0x1E024), (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F), (0x1E130, 0x1E136), (0x1E2AE, 0x1E2AE),
     (0x1E2EC, 0x1E2EF), (0x1E4EC, 0x1E4EF), (0x1E8D0, 0x1E8D6), (0x1E944, 0x1E94A), (0xE0100, 0xE01EF),
 ];
+
+const _: () = {
+    assert!(!NON_LETTER_ALPHABETIC.is_empty(), "NON_LETTER_ALPHABETIC must be non-empty");
+    assert!(
+        NON_LETTER_ALPHABETIC[0].0 >= 0x0345,
+        "NON_LETTER_ALPHABETIC must start at or above the 0x0345 fast-path guard"
+    );
+    let mut i = 0;
+    while i < NON_LETTER_ALPHABETIC.len() {
+        let (lo, hi) = NON_LETTER_ALPHABETIC[i];
+        assert!(lo <= hi, "NON_LETTER_ALPHABETIC range inverted");
+        if i > 0 {
+            assert!(
+                NON_LETTER_ALPHABETIC[i - 1].1 < lo,
+                "NON_LETTER_ALPHABETIC must be strictly sorted and non-overlapping for binary search"
+            );
+        }
+        i += 1;
+    }
+
+    assert!(!MARK_RANGES.is_empty(), "MARK_RANGES must be non-empty");
+    assert!(
+        MARK_RANGES[0].0 >= 0x0300,
+        "MARK_RANGES must start at or above the 0x0300 fast-path guard"
+    );
+    let mut j = 0;
+    while j < MARK_RANGES.len() {
+        let (lo, hi) = MARK_RANGES[j];
+        assert!(lo <= hi, "MARK_RANGES range inverted");
+        if j > 0 {
+            assert!(
+                MARK_RANGES[j - 1].1 < lo,
+                "MARK_RANGES must be strictly sorted and non-overlapping for binary search"
+            );
+        }
+        j += 1;
+    }
+};
 
 /// Exact regex `[\p{L}\p{M}]`, the word class of the Qwen3.5/Qwen4 pre-tokenizer.
 #[inline]

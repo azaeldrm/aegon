@@ -19,9 +19,13 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple
+
+from policy_contracts import CONTRACTS
+from source_lexer import COMMENT, DOCSTRING, STRING, Token, blank, scanner_for, tokens
 
 ROOT = Path(__file__).resolve().parent.parent
+USAGE = "Fast checks for the repository invariants written in AGENTS.md (standard library only)."
 
 HEADER = "include/aegon.h"
 # Tracked copies that must exist. Any other aegon.h found in the tree is compared as well,
@@ -97,30 +101,8 @@ class Repo:
         return None if data is None else data.decode("utf-8", errors="replace")
 
 
-# ---------------------------------------------------------------------------- comment stripping
-
-_STRINGS = r'''r(?P<h>\#+)".*?"(?P=h)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])\''''
-_C_TOKENS = re.compile(rf"(?P<s>{_STRINGS})|//[^\n]*|/\*.*?\*/", re.S)
-_JS_TOKENS = re.compile(
-    r"""(?P<s>"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*.*?\*/""", re.S
-)
-_HASH_TOKENS = re.compile(r"""(?P<s>"(?:\\.|[^"\\\n])*"|'[^'\n]*')|(?:(?<=\s)|^)#[^\n]*""", re.M)
-_XML_TOKENS = re.compile(r"(?P<s>(?!))|<!--.*?-->", re.S)
-
-_STYLES = {
-    **dict.fromkeys((".js", ".mjs", ".cjs", ".ts", ".tsx", ".gradle"), _JS_TOKENS),
-    **dict.fromkeys((".xml", ".html"), _XML_TOKENS),
-    **dict.fromkeys((".py", ".sh", ".toml", ".properties", ".txt", ".pro", ".yml", ".yaml", ".cmake"), _HASH_TOKENS),
-    ".json": None,
-}
-
-
 def strip_comments(path: str, text: str) -> str:
-    """Blank out comments, keep string literals and line numbers."""
-    pattern = _STYLES.get(Path(path).suffix, _C_TOKENS)
-    if pattern is None:
-        return text
-    return pattern.sub(lambda m: m[0] if m["s"] is not None else " " + "\n" * m[0].count("\n"), text)
+    return blank(path, text, COMMENT)
 
 
 def line_of(text: str, pos: int) -> int:
@@ -439,6 +421,229 @@ def check_gradle_no_stop(repo: Repo) -> List[str]:
     return bad
 
 
+COMMENT_EXEMPT = re.compile(r"(?:.*/)?gradlew(?:\.bat)?")
+API_DOCS = {
+    "include/aegon.h": "c",
+    "bindings/expo-aegon/android/src/main/cpp/include/aegon.h": "c",
+}
+API_DOC_ROOTS = (
+    ("android/aegon-sdk/aegon-android/src/main/", ".kt", "kotlin"),
+    ("bindings/expo-aegon/src/", ".ts", "typescript"),
+    ("bindings/expo-aegon/android/src/main/", ".kt", "kotlin"),
+)
+DOC_MAX_LINES = 5
+DOC_HEADER_MAX_LINES = 12
+SAFETY_MAX_LINES = 5
+RUST_UNSAFE = re.compile(r"\bunsafe\b")
+RUST_ATTRIBUTE = re.compile(r"\s*#!?\[")
+RUST_DOC_ATTRIBUTE = re.compile(r"#!?\s*\[\s*doc\s*=")
+STALE_DOC = (
+    (re.compile(r"\b(?:TODO|FIXME|HACK|XXX)\b"), "work marker"),
+    (re.compile(r"\blines?\s+\d+|#L\d+|\.(?:rs|kt|ts|c|h|cpp|inc|comp|py):\d+", re.I), "line number"),
+    (re.compile(r"\b(?:tok(?:ens?)?|[KMGT]i?B|[KMGT]bit)\s*/\s*s(?:ec(?:ond)?)?\b", re.I), "benchmark figure"),
+    (re.compile(r"\d\s*(?:ms|us|\u00b5s|\u03bcs|ns)\b"), "timing figure"),
+    (re.compile(r"\b20\d\d-"), "calendar date"),
+    (re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"), "commit hash"),
+)
+
+
+class Comment(NamedTuple):
+    start: int
+    end: int
+    line: int
+    last_line: int
+    text: str
+    own_line: bool
+
+
+def comment_blocks(text: str, found: Iterable[Token]) -> List[Comment]:
+    blocks: List[Comment] = []
+    for token in found:
+        if token.kind != COMMENT:
+            continue
+        before = text[text.rfind("\n", 0, token.start) + 1 : token.start]
+        body = text[token.start : token.end]
+        line, own = line_of(text, token.start), not before.strip()
+        last = blocks[-1] if blocks else None
+        if (
+            last and own and last.own_line and last.last_line == line - 1
+            and body.startswith("//") and last.text.startswith("//")
+        ):
+            joined = text[last.start : token.end]
+            blocks[-1] = Comment(last.start, token.end, last.line, line, joined, True)
+        else:
+            blocks.append(Comment(token.start, token.end, line, line + body.count("\n"), body, own))
+    return blocks
+
+
+def comment_words(comment: str) -> str:
+    lines = (re.sub(r"^\s*(?://[/!]?|/\*+|\*(?!/))\s?", "", line) for line in comment.split("\n"))
+    return "\n".join(re.sub(r"\s*\*+/\s*$", "", line) for line in lines).strip()
+
+
+def stale_content(comment: str) -> List[str]:
+    return [f"{what} {m[0]!r}" for pattern, what in STALE_DOC if (m := pattern.search(comment))]
+
+
+def following_code(code: str, pos: int) -> Tuple[int, str]:
+    end = code.find("\n", pos)
+    if end < 0:
+        return 0, ""
+    rest = code[end + 1 :].split("\n", 40)
+    for skipped, line in enumerate(rest):
+        if line.strip():
+            return skipped, line
+    return len(rest), ""
+
+
+def safety_violations(block: Comment, code: str) -> List[str]:
+    if not block.own_line:
+        return ["a SAFETY comment goes on its own line above the unsafe code"]
+    bad = [f"SAFETY comment contains a {what}" for what in stale_content(block.text)]
+    if block.last_line - block.line >= SAFETY_MAX_LINES:
+        bad.append(f"SAFETY comment is longer than {SAFETY_MAX_LINES} lines")
+    lines = code[block.end :].split("\n", 12)[1:]
+    while lines and RUST_ATTRIBUTE.match(lines[0]):
+        lines.pop(0)
+    if not lines or not RUST_UNSAFE.search(lines[0]):
+        bad.append("SAFETY comment is not directly above unsafe code")
+    return bad
+
+
+def api_language(path: str) -> Optional[str]:
+    if path in API_DOCS:
+        return API_DOCS[path]
+    return next((lang for root, suffix, lang in API_DOC_ROOTS if path.startswith(root) and path.endswith(suffix)), None)
+
+
+KOTLIN_MODIFIERS = (
+    r"(?:(?:public|protected|open|abstract|sealed|data|enum|annotation|inner|value|fun|override|suspend|operator|infix"
+    r"|inline|external|const|lateinit|final|companion|tailrec|expect|actual|vararg)\s+)*"
+)
+API_DECLARATION = {
+    "c": re.compile(
+        r"\s*(?:typedef\b|struct\b|enum\b|union\b|#\s*define\s+\w+|extern\b|AEGON_\w+\s*(?:=|,|$)"
+        r"|(?:const\s+)?\w+(?:\s+\w+)*[\s*]+\(?\*?\w+\)?\s*(?:\(|\[[^\]]*\]\s*;|;|,))"
+    ),
+    "kotlin": re.compile(
+        rf"\s*{KOTLIN_MODIFIERS}(?:(?:class|interface|object|fun|val|var|constructor|typealias)\b"
+        r"|companion\s+object\b|[A-Z][A-Z0-9_]*\s*(?:\(|,|;|$)|\w+\s*:\s*\S)"
+    ),
+    "typescript": re.compile(
+        r"\s*(?:export\b|(?:readonly\s+|static\s+|async\s+|get\s+|set\s+|public\s+)*[\w$'\"]+\??\s*[:(=,<]"
+        r"|constructor\b|\|\s*\S|[A-Z]\w*\s*,?\s*$)"
+    ),
+}
+API_HIDDEN = {
+    "c": re.compile(r"^\s*static\b"),
+    "kotlin": re.compile(r"\b(?:private|internal)\b"),
+    "typescript": re.compile(r"^\s*(?:(?:private|protected)\b|#)"),
+}
+API_CONTAINER = {
+    "c": re.compile(r"\b(?:struct|enum|union)\b|\bextern\b"),
+    "kotlin": re.compile(r"\b(?:class|interface|object)\b"),
+    "typescript": re.compile(r"^\s*export\b|^\s*(?:readonly\s+)?\w+\??\s*:\s*$"),
+}
+
+
+KOTLIN_KEYWORD = re.compile(r"\b(?:class|interface|object|fun|val|var|typealias|constructor)\b")
+
+
+def is_hidden(language: str, declaration: str) -> bool:
+    modifiers = KOTLIN_KEYWORD.split(declaration, maxsplit=1)[0] if language == "kotlin" else declaration
+    return bool(API_HIDDEN[language].search(modifiers))
+
+
+def open_containers(bare: str, pos: int) -> List[str]:
+    stack: List[str] = []
+    start = 0
+    for m in re.finditer(r"[{};]", bare[:pos]):
+        if m[0] == "{":
+            stack.append(bare[start : m.start()].strip())
+        elif m[0] == "}" and stack:
+            stack.pop()
+        start = m.end()
+    return stack
+
+
+def api_doc_violations(language: str, block: Comment, code: str, bare: str) -> List[str]:
+    if not block.text.startswith("/**"):
+        return ["use /** */ for public API docs; other comments are forbidden"]
+    if not block.own_line:
+        return ["a trailing doc comment is not attached to a declaration"]
+    bad = [f"API doc contains a {what}" for what in stale_content(block.text)]
+    if not comment_words(block.text):
+        bad.append("API doc is empty")
+    count = block.last_line - block.line + 1
+    if not code[: block.start].strip():
+        if count > DOC_HEADER_MAX_LINES:
+            bad.append(f"file header is {count} lines (max {DOC_HEADER_MAX_LINES})")
+        return bad
+    if count > DOC_MAX_LINES:
+        bad.append(f"API doc is {count} lines (max {DOC_MAX_LINES})")
+    skipped, line = following_code(bare, block.end)
+    if skipped:
+        return [*bad, "API doc is not directly above a declaration"]
+    rest = bare[bare.find("\n", block.end) + 1 :]
+    while m := re.match(r"\s*@[\w.:]+(?:\([^()]*(?:\([^()]*\)[^()]*)*\))?\s*", rest):
+        rest = rest[m.end() :]
+    line = rest.split("\n", 1)[0]
+    if is_hidden(language, line):
+        bad.append("API doc on a declaration that is not public")
+    elif not API_DECLARATION[language].match(line):
+        bad.append("API doc is not directly above a declaration")
+    for opener in open_containers(bare, block.start):
+        header = opener.split("\n\n")[-1]
+        if not API_CONTAINER[language].search(header):
+            bad.append("API doc inside a function body")
+            break
+        if is_hidden(language, header):
+            bad.append("API doc inside a type that is not public")
+            break
+    return bad
+
+
+def check_comments(repo: Repo) -> List[str]:
+    bad = []
+    for path in repo.files():
+        if scanner_for(path) is None or COMMENT_EXEMPT.fullmatch(path):
+            continue
+        text = repo.read(path) or ""
+        try:
+            found = tokens(path, text)
+        except (SyntaxError, ValueError) as e:
+            bad.append(f"{path}: cannot be read as source ({e})")
+            continue
+        for token in found:
+            if token.kind == DOCSTRING:
+                bad.append(f"{path}:{line_of(text, token.start)}: docstring in internal code")
+        blocks = comment_blocks(text, found)
+        if path.endswith(".rs") and "doc" in text:
+            hidden = blank(path, text, COMMENT, STRING)
+            bad += [
+                f"{path}:{line_of(hidden, m.start())}: doc attribute in internal code"
+                for m in RUST_DOC_ATTRIBUTE.finditer(hidden)
+            ]
+        if not blocks:
+            continue
+        language = api_language(path)
+        code = blank(path, text, COMMENT)
+        bare = blank(path, text, COMMENT, STRING)
+        provenance = False
+        for block in blocks:
+            words = comment_words(block.text)
+            where = f"{path}:{block.line}"
+            if path.endswith(".rs") and block.text.startswith("// SAFETY:"):
+                bad += [f"{where}: {what}" for what in safety_violations(block, bare)]
+            elif path.startswith(HMX_ROOT) and words.startswith("HMX provenance:") and not provenance:
+                provenance = True
+            elif language:
+                bad += [f"{where}: {what}" for what in api_doc_violations(language, block, code, bare)]
+            else:
+                bad.append(f"{where}: comment {words.split(chr(10))[0][:60]!r}")
+    return bad
+
+
 CHECKS: Dict[str, Callable[[Repo], List[str]]] = {
     "vendor-sdks": check_vendor_sdks,
     "hmx": check_hmx,
@@ -450,17 +655,36 @@ CHECKS: Dict[str, Callable[[Repo], List[str]]] = {
     "ignore-files": check_ignore_files,
     "agent-files": check_agent_files,
     "gradle-no-stop": check_gradle_no_stop,
+    "comments": check_comments,
 }
+
+DESCRIPTIONS: Dict[str, str] = {
+    "vendor-sdks": "No proprietary vendor SDK: files, prebuilt binaries, headers, coordinates or tools.",
+    "hmx": "HMX is clean-room code in dsp/ that states its sources; no unlicensed or SDK HMX code.",
+    "cargo-lock": "Cargo.lock holds the workspace crates and nothing else.",
+    "c-abi": "aegon.h copies are identical, and its functions are exactly the exports of aegon-abi.",
+    "packaging": "The ELF32 DSP library stays out of jniLibs, and the app manifest lets FastRPC load.",
+    "shaders": "Every .comp is in shaders/ and compiled by a build.rs; DP4A shaders keep the function build.rs patches.",
+    "portable-paths": "No path into somebody's home folder in a tracked file.",
+    "ignore-files": ".gitignore covers build output, matches no tracked file, and .ignore hides only noise.",
+    "agent-files": "AGENTS.md is the only agent instruction file, and the repository has no symlinks.",
+    "gradle-no-stop": "No tracked script or workflow stops the Gradle daemon (pass --no-daemon instead).",
+    "comments": "Code has no comments or docstrings; public API docs are short, attached and cannot go stale.",
+}
+
+for contract, contract_check, contract_description in CONTRACTS:
+    CHECKS[contract] = contract_check
+    DESCRIPTIONS[contract] = contract_description
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser = argparse.ArgumentParser(description=USAGE)
     parser.add_argument("--root", type=Path, default=ROOT, help="repository to check (default: this one)")
     parser.add_argument("--list", action="store_true", help="name the checks and exit")
     args = parser.parse_args(argv)
     if args.list:
-        for name, check in CHECKS.items():
-            print(f"{name:15} {check.__doc__}")
+        for name in CHECKS:
+            print(f"{name:15} {DESCRIPTIONS[name]}")
         return 0
 
     start, repo, failed = time.monotonic(), Repo(args.root), 0

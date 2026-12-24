@@ -2350,6 +2350,16 @@ struct Qwen35RestoreDesc {
     _pad: u32,
     entries: [Qwen35RestoreEntry; MAX_RESTORE_ENTRIES],
 }
+const _: () = {
+    assert!(
+        std::mem::size_of::<Qwen35RestoreEntry>() == 12,
+        "Qwen35RestoreEntry must match DSP memcpy_entry_t (12 bytes)"
+    );
+    assert!(
+        std::mem::size_of::<Qwen35RestoreDesc>() == 16 + MAX_RESTORE_ENTRIES * 12,
+        "Qwen35RestoreDesc must match DSP qwen35_restore_desc_t"
+    );
+};
 
 struct Qwen35RpcSlab {
     ptr: *mut u8,

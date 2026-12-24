@@ -1,10 +1,14 @@
 """Pack parsing in calibrate-q4.py (the GPTQ part needs torch and a GPU, so it is not covered here)."""
 
+import contextlib
 import importlib.util
+import io
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("calibrate_q4", Path(__file__).with_name("calibrate-q4.py"))
 cal = importlib.util.module_from_spec(spec)
@@ -53,6 +57,15 @@ class ReadTable(unittest.TestCase):
 
     def test_statistics_are_split_into_passes_that_fit(self) -> None:
         self.assertEqual(cal.split_passes({"a": 4, "b": 4, "c": 3, "d": 20, "e": 1}, 8), [["a", "b"], ["c"], ["d"], ["e"]])
+
+    def test_help_does_not_depend_on_module_docstring(self) -> None:
+        buf = io.StringIO()
+        with mock.patch.object(cal, "__doc__", None), mock.patch.object(sys, "argv", ["calibrate-q4.py", "--help"]):
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    cal.main()
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn(cal.DESCRIPTION.strip(), buf.getvalue())
 
 
 if __name__ == "__main__":

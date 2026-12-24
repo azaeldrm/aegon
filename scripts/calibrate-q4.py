@@ -1,8 +1,4 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.10"
-# dependencies = ["torch", "transformers>=5", "safetensors", "jinja2"]
-# ///
+#!/usr/bin/env -S uv run --no-project --python >=3.10 --with torch --with transformers>=5 --with safetensors --with jinja2
 """Re-round the Q4_G32 trunk of a dense `.aegon` pack with GPTQ, calibrated on real text.
 
 Plain rounding treats every weight as equally important. On small models that loses enough to change
@@ -40,6 +36,24 @@ DTYPE_Q4G32 = 4
 GROUP = 32
 BLOCK = 128
 MAX_DOC_TOKENS = 1500
+
+DESCRIPTION = """Re-round the Q4_G32 trunk of a dense `.aegon` pack with GPTQ, calibrated on real text.
+
+Plain rounding treats every weight as equally important. On small models that loses enough to change
+decisions (Qwen3.5-2B stopped calling tools). GPTQ measures which input directions each layer really
+uses and pushes the rounding error into the others. Same format, same size, same speed: only the 4-bit
+codes and scales of the layer matrices (and a separate output head) change; embeddings, norms, config
+and tokenizer are copied.
+
+  aegon_pack --profile q4 <hf_dir> base.aegon
+  scripts/calibrate-q4.py <hf_dir> base.aegon out.aegon --text <dir of .txt files> [--device cuda:0]
+
+Gemma 4: when Google publishes weights trained for 4 bits (`*-qat-q4_0-unquantized`), pack those instead. They
+already fit Q4_G32 exactly, so there is nothing to calibrate.
+
+`User: ... \\nAssistant: ...` text files are also used through the model's chat template. Generic tool-use
+chats are built in. Never calibrate on benchmark questions.
+"""
 
 # HF module suffix -> `.aegon` tensor suffix.
 NAMES = {
@@ -306,7 +320,7 @@ def load_model(hf_dir: Path, device: str, bf16: bool):
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("hf_dir", type=Path)
     ap.add_argument("base", type=Path, help="existing q4 pack of the same model")
     ap.add_argument("out", type=Path)

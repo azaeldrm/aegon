@@ -150,34 +150,48 @@ impl Qwen4MoeVulkanSession {
         let kv_layer_bytes = 2 * (model.max_ctx * (kv_dim / 4) + model.max_ctx * (kv_dim / 64)) * 4;
 
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
-        let mut cur = 0u32;
-        let off_h_streams = cur; cur = align16(cur + hc_hs as u32);
-        let off_hc_norm = cur; cur = align16(cur + hc_hs as u32);
-        let off_hc_down_inj = cur; cur = align16(cur + (lr + cfg.hc_count) as u32);
-        let off_hc_down_act = cur; cur = align16(cur + lr as u32);
-        let off_exp_w = cur; cur = align16(cur + 16);
-        let off_hc_inj = cur; cur = align16(cur + 16); // Guaranteed at off_exp_w + 16 for fused mode=5!
-        let off_hc_up = cur; cur = align16(cur + hc_hs as u32);
-        let off_mixed = cur; cur = align16(cur + hs as u32);
-        let off_sublayer = cur; cur = align16(cur + hs as u32);
-        let off_qkv_gate = cur; cur = align16(cur + (qkv_dim + inner).max(q_dim * 2) as u32);
-        let off_beta_alpha = cur; cur = align16(cur + (2 * cfg.ssm_num_v_heads) as u32);
-        let off_conv = cur; cur = align16(cur + qkv_dim.max(q_dim * 2) as u32);
-        let off_k = cur; cur = align16(cur + kv_dim as u32);
-        let off_v = cur; cur = align16(cur + kv_dim as u32);
-        let off_attn_out = cur; cur = align16(cur + q_dim.max(inner) as u32);
-        let off_shexp_act = cur; cur = align16(cur + sh_inter as u32);
-        let off_shexp_up = cur; cur = align16(cur + sh_inter as u32);
-        let off_moe_acc = cur; cur = align16(cur + hs as u32);
+        let SingleActOffsets {
+            off_h_streams,
+            off_hc_norm,
+            off_hc_down_inj,
+            off_hc_down_act,
+            off_exp_w,
+            off_hc_inj,
+            off_hc_up,
+            off_mixed,
+            off_sublayer,
+            off_qkv_gate,
+            off_beta_alpha,
+            off_conv,
+            off_k,
+            off_v,
+            off_attn_out,
+            off_shexp_act,
+            off_shexp_up,
+            off_moe_acc,
+            off_exp_gate,
+            off_exp_up,
+            off_exp_act,
+            off_exp_down,
+            off_rot,
+            off_shexp_in_rot,
+            off_exp_in_rot,
+            total_f32: cur,
+        } = compute_single_act_offsets(
+            hs,
+            hc_hs,
+            lr,
+            cfg.hc_count,
+            qkv_dim,
+            inner,
+            q_dim,
+            kv_dim,
+            sh_inter,
+            moe_inter,
+            cfg.ssm_num_v_heads,
+            cfg.num_experts_per_tok,
+        );
         let top_k = cfg.num_experts_per_tok;
-        let off_exp_gate = cur; cur = align16(cur + (top_k * moe_inter) as u32);
-        let off_exp_up = cur; cur = align16(cur + (top_k * moe_inter) as u32);
-        let off_exp_act = cur; cur = align16(cur + (top_k * moe_inter) as u32);
-        let off_exp_down = cur; cur = align16(cur + (top_k * hs) as u32);
-        let max_rot = hc_hs.max(q_dim).max(inner).max(sh_inter).max(16);
-        let off_rot = cur; cur = align16(cur + max_rot as u32);
-        let off_shexp_in_rot = cur; cur = align16(cur + hs as u32);
-        let off_exp_in_rot = cur; cur = align16(cur + hs as u32);
 
         let act_bytes = cur as usize * 4;
         let io_router_f32 = align16(hc_hs as u32);
@@ -839,6 +853,142 @@ impl Drop for Qwen4MoeVulkanSession {
         }
         for sb in self.verify_snap_bufs.drain(..) {
             if sb.buffer != 0 { vk.free_buffer(sb); }
+        }
+    }
+}
+
+struct SingleActOffsets {
+    off_h_streams: u32,
+    off_hc_norm: u32,
+    off_hc_down_inj: u32,
+    off_hc_down_act: u32,
+    off_exp_w: u32,
+    off_hc_inj: u32,
+    off_hc_up: u32,
+    off_mixed: u32,
+    off_sublayer: u32,
+    off_qkv_gate: u32,
+    off_beta_alpha: u32,
+    off_conv: u32,
+    off_k: u32,
+    off_v: u32,
+    off_attn_out: u32,
+    off_shexp_act: u32,
+    off_shexp_up: u32,
+    off_moe_acc: u32,
+    off_exp_gate: u32,
+    off_exp_up: u32,
+    off_exp_act: u32,
+    off_exp_down: u32,
+    off_rot: u32,
+    off_shexp_in_rot: u32,
+    off_exp_in_rot: u32,
+    total_f32: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_single_act_offsets(
+    hs: usize,
+    hc_hs: usize,
+    lr: usize,
+    hc_count: usize,
+    qkv_dim: usize,
+    inner: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    sh_inter: usize,
+    moe_inter: usize,
+    ssm_num_v_heads: usize,
+    top_k: usize,
+) -> SingleActOffsets {
+    let align16 = |x: u32| -> u32 { (x + 15) & !15 };
+    let mut cur = 0u32;
+    let off_h_streams = cur; cur = align16(cur + hc_hs as u32);
+    let off_hc_norm = cur; cur = align16(cur + hc_hs as u32);
+    let off_hc_down_inj = cur; cur = align16(cur + (lr + hc_count) as u32);
+    let off_hc_down_act = cur; cur = align16(cur + lr as u32);
+    let off_exp_w = cur; cur = align16(cur + 16);
+    let off_hc_inj = cur; cur = align16(cur + 16); // Guaranteed at off_exp_w + 16 for fused mode=5!
+    assert_eq!(
+        off_hc_inj,
+        off_exp_w + 16,
+        "off_hc_inj must sit at off_exp_w + 16 for vk_hc_ops mode 5"
+    );
+    let off_hc_up = cur; cur = align16(cur + hc_hs as u32);
+    let off_mixed = cur; cur = align16(cur + hs as u32);
+    let off_sublayer = cur; cur = align16(cur + hs as u32);
+    let off_qkv_gate = cur; cur = align16(cur + (qkv_dim + inner).max(q_dim * 2) as u32);
+    let off_beta_alpha = cur; cur = align16(cur + (2 * ssm_num_v_heads) as u32);
+    let off_conv = cur; cur = align16(cur + qkv_dim.max(q_dim * 2) as u32);
+    let off_k = cur; cur = align16(cur + kv_dim as u32);
+    let off_v = cur; cur = align16(cur + kv_dim as u32);
+    let off_attn_out = cur; cur = align16(cur + q_dim.max(inner) as u32);
+    let off_shexp_act = cur; cur = align16(cur + sh_inter as u32);
+    let off_shexp_up = cur; cur = align16(cur + sh_inter as u32);
+    let off_moe_acc = cur; cur = align16(cur + hs as u32);
+    let off_exp_gate = cur; cur = align16(cur + (top_k * moe_inter) as u32);
+    let off_exp_up = cur; cur = align16(cur + (top_k * moe_inter) as u32);
+    let off_exp_act = cur; cur = align16(cur + (top_k * moe_inter) as u32);
+    let off_exp_down = cur; cur = align16(cur + (top_k * hs) as u32);
+    let max_rot = hc_hs.max(q_dim).max(inner).max(sh_inter).max(16);
+    let off_rot = cur; cur = align16(cur + max_rot as u32);
+    let off_shexp_in_rot = cur; cur = align16(cur + hs as u32);
+    let off_exp_in_rot = cur; cur = align16(cur + hs as u32);
+    SingleActOffsets {
+        off_h_streams,
+        off_hc_norm,
+        off_hc_down_inj,
+        off_hc_down_act,
+        off_exp_w,
+        off_hc_inj,
+        off_hc_up,
+        off_mixed,
+        off_sublayer,
+        off_qkv_gate,
+        off_beta_alpha,
+        off_conv,
+        off_k,
+        off_v,
+        off_attn_out,
+        off_shexp_act,
+        off_shexp_up,
+        off_moe_acc,
+        off_exp_gate,
+        off_exp_up,
+        off_exp_act,
+        off_exp_down,
+        off_rot,
+        off_shexp_in_rot,
+        off_exp_in_rot,
+        total_f32: cur,
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn single_act_offsets_place_hc_inj_at_exp_w_plus_16_for_fused_mode5() {
+        for &(hs, hc, lr) in &[(2048usize, 4usize, 128usize), (512, 4, 64), (1024, 2, 32)] {
+            let off = compute_single_act_offsets(
+                hs,
+                hc * hs,
+                lr,
+                hc,
+                8192,
+                4096,
+                4096,
+                512,
+                512,
+                512,
+                32,
+                8,
+            );
+            assert_eq!(off.off_hc_inj, off.off_exp_w + 16);
+            assert_eq!(off.off_exp_w % 16, 0);
+            assert_eq!(off.off_hc_inj % 16, 0);
+            assert!(off.total_f32 > off.off_exp_in_rot);
         }
     }
 }

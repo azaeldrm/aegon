@@ -125,6 +125,21 @@ pub struct ElemPush {
     pub p6: u32,
 }
 
+const _: () = {
+    const fn check_push<T>(expected: usize) {
+        let sz = std::mem::size_of::<T>();
+        assert!(sz == expected, "Vision push-constant struct byte size mismatch with shader");
+        assert!(sz <= 128, "Vision push-constant struct exceeds guaranteed 128-byte Vulkan 1.1 limit");
+        assert!(sz % 4 == 0, "Vision push-constant struct size must be a multiple of 4 bytes");
+    }
+    check_push::<GemmPush>(52);
+    check_push::<AttnPush>(44);
+    check_push::<NormPush>(32);
+    check_push::<Gemma4QkvNormRopePush>(36);
+    check_push::<QwenRopePush>(20);
+    check_push::<ElemPush>(40);
+};
+
 pub struct VisionPipelines {
     pub gemm_f32: VkPipelineObj,
     pub gemm_f16: Option<VkPipelineObj>,

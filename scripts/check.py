@@ -1,70 +1,154 @@
 #!/usr/bin/env python3
-"""The one command that checks the repository. Runs every step, then lists the ones that failed.
-
-    ./scripts/check.py --policy-only   repository invariants (about a second)
-    ./scripts/check.py [--quick]       + script tests, Rust tests (test-all.py --quick), Expo typecheck
-    ./scripts/check.py --full          the same with test-all.py --full: the gate before a merge
-
---include-site adds the website's browser check. The Rust tests use both GPUs: look at nvidia-smi
-first, and give worktrees their own CARGO_TARGET_DIR. The Android build is separate
-(scripts/build-apk.sh).
-"""
 
 from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, NamedTuple, Optional
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 BINDING = "bindings/expo-aegon"
+SETUP_LINTERS = "./scripts/setup-linters.sh"
+KTLINT_BIN = ".toolchain/ktlint/ktlint"
+ESLINT_BIN = f"{BINDING}/node_modules/eslint/bin/eslint.js"
+
+HELP_TEXT = """The one command that checks the repository. Runs every step, then lists the ones that failed.
+
+    ./scripts/check.py --policy-only   repository invariants alone (about a second)
+    ./scripts/check.py [--quick]       policy, ruff, ktlint, eslint, script tests, Expo typecheck,
+                                       site benchmark rows, clippy, Rust tests (test-all.py --quick)
+    ./scripts/check.py --full          the same with test-all.py --full: the gate before a merge
+
+Run ./scripts/setup-linters.sh once to install ruff, ktlint, eslint and clippy. --include-site
+adds the website's browser check. The Rust tests use both GPUs: look at nvidia-smi first, and
+give worktrees their own CARGO_TARGET_DIR. The Android build is separate (scripts/build-apk.sh).
+"""
 
 
 class Step(NamedTuple):
     name: str
-    cmd: List[str]
-    needs: Optional[str] = None  # a path that must exist
-    hint: str = ""  # how to get it
+    cmd: list[str]
+    needs: str | None = None
+    hint: str = ""
+    probe: list[str] | None = None
 
 
-def steps(mode: str, include_site: bool) -> List[Step]:
+def build_env() -> dict[str, str]:
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    home = Path.home()
+    extra = [str(home / ".cargo" / "bin"), str(home / ".local" / "bin")]
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for entry in extra:
+        if entry not in parts:
+            parts.append(entry)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
+def resolve_cmd(cmd: list[str], env: dict[str, str]) -> list[str] | None:
+    exe = cmd[0]
+    if os.sep in exe or (os.altsep and os.altsep in exe):
+        path = Path(exe) if Path(exe).is_absolute() else ROOT / exe
+        return [str(path), *cmd[1:]] if path.exists() else None
+    found = shutil.which(exe, path=env["PATH"])
+    return [found, *cmd[1:]] if found else None
+
+
+def steps(mode: str, include_site: bool) -> list[Step]:
     policy = Step("repo policy", [sys.executable, "scripts/repo_policy.py"])
     site = Step("site browser check", ["node", "site/tools/check.mjs"])
     if mode == "policy-only":
         return [policy, site] if include_site else [policy]
     todo = [
         policy,
+        Step("ruff", ["ruff", "check"], hint=SETUP_LINTERS),
+        Step(
+            "ktlint",
+            [
+                KTLINT_BIN,
+                "--relative",
+                "android/aegon-sdk/**/*.kt",
+                "android/aegon-sdk/**/*.kts",
+                "apps/aegon-bench/**/*.kt",
+                "apps/aegon-bench/**/*.kts",
+                "bindings/expo-aegon/android/**/*.kt",
+                "bindings/expo-aegon/android/**/*.kts",
+                "!**/build/**",
+            ],
+            needs=KTLINT_BIN,
+            hint=SETUP_LINTERS,
+        ),
+        Step(
+            "eslint",
+            [
+                "node",
+                ESLINT_BIN,
+                "--config",
+                f"{BINDING}/eslint.config.mjs",
+                "--max-warnings",
+                "0",
+                BINDING,
+                "site/tools",
+            ],
+            needs=ESLINT_BIN,
+            hint=SETUP_LINTERS,
+        ),
         Step("script tests", [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]),
         Step(
             "Expo binding typecheck",
             ["npm", "--prefix", BINDING, "run", "typecheck"],
             needs=f"{BINDING}/node_modules",
-            hint=f"npm --prefix {BINDING} install --no-package-lock",
+            hint=SETUP_LINTERS,
         ),
         Step("site benchmark rows", ["node", "site/tools/benchmarks.mjs", "--check"]),
+        Step(
+            "clippy",
+            ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
+            hint=SETUP_LINTERS,
+            probe=["cargo", "clippy", "--version"],
+        ),
         Step(f"Rust tests ({mode})", [sys.executable, "scripts/test-all.py", f"--{mode}"]),
     ]
-    return todo + [site] if include_site else todo
+    return [*todo, site] if include_site else todo
 
 
 def run(step: Step) -> bool:
     if step.needs and not (ROOT / step.needs).exists():
         print(f"{step.needs} is missing. Run: {step.hint}")
         return False
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    env = build_env()
+    resolved = resolve_cmd(step.cmd, env)
+    if resolved is None:
+        suffix = f". Run: {step.hint}" if step.hint else ""
+        print(f"{step.cmd[0]} is not installed{suffix}")
+        return False
+    if step.probe is not None:
+        probe_cmd = resolve_cmd(step.probe, env)
+        if probe_cmd is None or subprocess.run(
+            probe_cmd,
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode != 0:
+            suffix = f". Run: {step.hint}" if step.hint else ""
+            print(f"{step.name} is not installed{suffix}")
+            return False
     try:
-        return subprocess.run(step.cmd, cwd=ROOT, env=env).returncode == 0
+        return subprocess.run(resolved, cwd=ROOT, env=env).returncode == 0
     except FileNotFoundError:
-        print(f"{step.cmd[0]} is not installed")
+        suffix = f". Run: {step.hint}" if step.hint else ""
+        print(f"{step.cmd[0]} is not installed{suffix}")
         return False
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=HELP_TEXT, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
     for name in ("policy-only", "quick", "full"):
         mode.add_argument(f"--{name}", dest="mode", action="store_const", const=name)

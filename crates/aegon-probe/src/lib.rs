@@ -25,6 +25,22 @@ pub struct JNINativeInterface {
     release_string_utf_chars: unsafe extern "C" fn(*mut *const JNINativeInterface, *mut c_void, *const c_char),
 }
 
+const _: () = {
+    let ptr_sz = std::mem::size_of::<*const c_void>();
+    assert!(
+        std::mem::offset_of!(JNINativeInterface, new_string_utf) == 167 * ptr_sz,
+        "JNINativeInterface.new_string_utf must sit at JNI vtable index 167"
+    );
+    assert!(
+        std::mem::offset_of!(JNINativeInterface, get_string_utf_chars) == 169 * ptr_sz,
+        "JNINativeInterface.get_string_utf_chars must sit at JNI vtable index 169"
+    );
+    assert!(
+        std::mem::offset_of!(JNINativeInterface, release_string_utf_chars) == 170 * ptr_sz,
+        "JNINativeInterface.release_string_utf_chars must sit at JNI vtable index 170"
+    );
+};
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_dev_aegon_probe_ProbeActivity_nativeRunProbe(
     env: *mut *const JNINativeInterface,

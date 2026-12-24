@@ -6,9 +6,11 @@ from __future__ import annotations
 import importlib.util
 import json
 import struct
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "publish-hf.py"
 
@@ -317,6 +319,92 @@ class PublishHfValidationTest(unittest.TestCase):
         self.assertIn("3.38×", card)
         self.assertIn("+344 MiB", card)
         self.assertIn("skipping it on Hexagon and Hybrid", card)
+
+    def test_upload_order_is_metadata_then_drafter_then_models_and_defaults_private(self) -> None:
+        entry = publish_hf.select_models(["lfm3-1.7b"], include_wave2=False)[0]
+        vfiles = [
+            publish_hf.ValidatedFile(
+                relpath="LFM3-1.7B-q4.aegon",
+                local_path=Path("/tmp/LFM3-1.7B-q4.aegon"),
+                size=100,
+                sha256="a" * 64,
+                git_blob_sha1="0" * 40,
+                kind="model",
+                profile="q4",
+            ),
+            publish_hf.ValidatedFile(
+                relpath="drafter/config.json",
+                local_path=Path("/tmp/drafter/config.json"),
+                size=10,
+                sha256="b" * 64,
+                git_blob_sha1="1" * 40,
+                kind="drafter_config",
+            ),
+            publish_hf.ValidatedFile(
+                relpath="drafter/model.safetensors",
+                local_path=Path("/tmp/drafter/model.safetensors"),
+                size=20,
+                sha256="c" * 64,
+                git_blob_sha1="2" * 40,
+                kind="drafter_weights",
+            ),
+        ]
+        prep = publish_hf.PreparedRepo(
+            entry=entry,
+            full_repo_id="AegonInfer/LFM3-1.7B-aegon",
+            artifacts_repo_dir=Path("/tmp/in"),
+            out_repo_dir=Path("/tmp/out"),
+            validated_files=vfiles,
+            upstream_revision=entry.upstream_revision,
+            license_src=None,
+            license_origin=None,
+            notice_src=None,
+            generated_files=[
+                ("LICENSE", Path("/tmp/out/LICENSE")),
+                ("README.md", Path("/tmp/out/README.md")),
+                ("manifest.json", Path("/tmp/out/manifest.json")),
+            ],
+        )
+        create_cmd, steps = publish_hf.build_repo_upload_plan(prep, "hf", private=True)
+        self.assertIn("--private", create_cmd)
+        self.assertEqual(
+            [rel for rel, _, _ in steps],
+            [
+                "LICENSE",
+                "README.md",
+                "manifest.json",
+                "drafter/config.json",
+                "drafter/model.safetensors",
+                "LFM3-1.7B-q4.aegon",
+            ],
+        )
+
+    def test_gpu_smoke_forces_vulkan_greedy_and_never_uses_cpu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "aegon-cli"
+            cli.write_text("", encoding="utf-8")
+            model = Path(tmp) / "model.aegon"
+            model.write_bytes(b"")
+            captured: dict[str, object] = {}
+
+            def fake_run(cmd, env=None, **kwargs):
+                captured["cmd"] = list(cmd)
+                captured["env"] = dict(env or {})
+                return subprocess.CompletedProcess(cmd, 0, stdout="The capital of France is Paris.\n", stderr="")
+
+            with mock.patch.object(publish_hf.subprocess, "run", side_effect=fake_run):
+                out = publish_hf.run_gpu_smoke(cli, model, vk_device=1)
+            self.assertIn("Paris", out)
+            cmd = captured["cmd"]
+            assert isinstance(cmd, list)
+            backend_idx = cmd.index("--backend")
+            self.assertEqual(cmd[backend_idx + 1], "vulkan")
+            temp_idx = cmd.index("--temp")
+            self.assertEqual(cmd[temp_idx + 1], "0")
+            self.assertNotIn("cpu", cmd)
+            env = captured["env"]
+            assert isinstance(env, dict)
+            self.assertEqual(env["AEGON_VK_DEVICE"], "1")
 
 
 if __name__ == "__main__":

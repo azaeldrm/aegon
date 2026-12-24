@@ -9,14 +9,6 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
 
-/**
- * Extracts the bundled Hexagon v75 ELF32 skeleton (`assets/dsp/libaegon_dsp_skel.so`)
- * into private app storage (`filesDir/aegon_dsp/libaegon_dsp_skel.so`) so `aegon_engine_create`
- * can pass `dsp_lib_dir` to FastRPC / `libcdsprpc.so`.
- *
- * Uses a content-addressed size + SHA-256 freshness check so dev rebuilds, APK updates
- * with unchanged versionCode, or truncated/corrupted files on disk are always refreshed.
- */
 internal object DspAssets {
   private const val TAG = "ExpoAegonDsp"
   const val ASSET_PATH = "dsp/libaegon_dsp_skel.so"
@@ -111,7 +103,6 @@ internal object DspAssets {
       throw IllegalStateException("Failed to move DSP skeleton into place: ${skelFile.absolutePath}")
     }
 
-    // Readable so FastRPC / cdsprpcd can open the skeleton from app-private filesDir.
     skelFile.setReadable(true, false)
     metaFile.writeText(expectedMeta)
 

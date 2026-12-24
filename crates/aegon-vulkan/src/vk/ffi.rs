@@ -238,6 +238,39 @@ pub(super) struct VkPhysicalDeviceProperties {
     sparse_raw: [u8; 20],
 }
 
+const _: () = {
+    assert!(
+        std::mem::offset_of!(VkPhysicalDeviceProperties, limits_raw) == 296,
+        "VkPhysicalDeviceProperties::limits_raw must sit at Vulkan C ABI offset 296"
+    );
+    assert!(
+        std::mem::offset_of!(VkPhysicalDeviceProperties, sparse_raw)
+            - std::mem::offset_of!(VkPhysicalDeviceProperties, limits_raw)
+            == 504,
+        "VkPhysicalDeviceLimits raw region must be 504 bytes"
+    );
+    assert!(
+        std::mem::align_of::<VkPhysicalDeviceProperties>() == 8,
+        "VkPhysicalDeviceProperties must be 8-byte aligned"
+    );
+    assert!(
+        std::mem::size_of::<VkPhysicalDeviceProperties>() == 824,
+        "VkPhysicalDeviceProperties must match Vulkan C ABI size (824 bytes)"
+    );
+    assert!(
+        std::mem::size_of::<VkDescriptorBufferInfo>() == 24,
+        "VkDescriptorBufferInfo must be 24 bytes"
+    );
+    assert!(
+        std::mem::size_of::<VkBufferCopy>() == 24,
+        "VkBufferCopy must be 24 bytes"
+    );
+    assert!(
+        std::mem::size_of::<VkMemoryRequirements>() == 24,
+        "VkMemoryRequirements must be 24 bytes"
+    );
+};
+
 #[repr(C)]
 pub(super) struct VkMappedMemoryRange {
     pub(super) s_type: u32,

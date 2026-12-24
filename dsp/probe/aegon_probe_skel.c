@@ -15,6 +15,9 @@ typedef union {
     uint32_t h;
     uint64_t h64;
 } remote_arg;
+_Static_assert(sizeof(remote_buf) == 8u, "Hexagon ILP32 remote_buf ABI must be 8 bytes");
+_Static_assert(__builtin_offsetof(remote_buf, nLen) == 4u, "Hexagon ILP32 remote_buf.nLen offset mismatch");
+_Static_assert(sizeof(remote_arg) == 8u, "Hexagon ILP32 remote_arg ABI must be 8 bytes");
 
 #define REMOTE_SCALARS_METHOD(sc)   (((sc) >> 24) & 0x1fu)
 #define REMOTE_SCALARS_INBUFS(sc)   (((sc) >> 16) & 0xffu)
@@ -39,6 +42,7 @@ __attribute__((weak)) extern int pthread_join(uint32_t tid, void **retval);
 typedef struct {
     uint64_t opaque[32];
 } compute_res_attr_buf_t;
+_Static_assert(sizeof(compute_res_attr_buf_t) == 256u && sizeof(compute_res_attr_buf_t) >= 160u, "compute_res_attr_buf_t must cover opaque 160B+ HAP attr struct");
 
 __attribute__((weak)) extern int HAP_compute_res_attr_init(void *attr);
 __attribute__((weak)) extern int HAP_compute_res_attr_set_serialize(void *attr, uint8_t serialize);

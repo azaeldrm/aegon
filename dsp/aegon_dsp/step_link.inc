@@ -32,9 +32,13 @@ typedef struct {
 } step_link_t;
 _Static_assert(__builtin_offsetof(step_link_t, sync_len_128) == 80u, "step_link_t sync_len_128 ABI mismatch with Rust StepLinkMem");
 _Static_assert(__builtin_offsetof(step_link_t, aux) == 128u, "step_link_t ABI mismatch with Rust StepLinkMem");
+_Static_assert(__builtin_offsetof(step_link_t, step) == 640u, "step_link_t step ABI mismatch with Rust StepLinkMem");
 _Static_assert(__builtin_offsetof(step_link_t, done_seq) == 1152u, "step_link_t ABI mismatch with Rust StepLinkMem");
+_Static_assert(__builtin_offsetof(step_link_t, done_seq) % 128u == 0u, "step_link_t host and DSP sections must not share a 128B cache line");
 _Static_assert(__builtin_offsetof(step_link_t, stats) == 1280u, "step_link_t ABI mismatch with Rust StepLinkMem");
+_Static_assert(__builtin_offsetof(step_link_t, route) == 1408u, "step_link_t route ABI mismatch with Rust StepLinkMem");
 _Static_assert(__builtin_offsetof(step_link_t, h_out) == 1536u, "step_link_t ABI mismatch with Rust StepLinkMem");
+_Static_assert(sizeof(step_link_t) == 1536u + 4u * 2048u * sizeof(float), "step_link_t ABI size mismatch with Rust StepLinkMem");
 
 // Drop stale copies of refilled expert slots from the DSP caches, split over the worker threads.
 // The DSP never writes these slots, so "clean and invalidate" only invalidates.

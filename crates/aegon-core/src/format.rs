@@ -211,6 +211,39 @@ pub const TENSOR_FLAG_EXPERT_ALIGN_4K: u32 = 1 << 4;
 /// Mask of all currently defined `TensorEntry::flags` bits.
 pub const TENSOR_FLAG_VALID_MASK: u32 = TENSOR_FLAG_HAD_MASK | TENSOR_FLAG_EXPERT_ALIGN_4K;
 
+const _: () = {
+    assert!(DATA_ALIGN.is_power_of_two(), "DATA_ALIGN must be a power of two for align_up");
+    assert!(EXPERT_ALIGN.is_power_of_two(), "EXPERT_ALIGN must be a power of two for align_up");
+    assert!(EXPERT_ALIGN % DATA_ALIGN == 0, "EXPERT_ALIGN must be a multiple of DATA_ALIGN");
+    assert!(
+        HEADER_SIZE as u64 % EXPERT_ALIGN == 0,
+        "HEADER_SIZE must be 4 KiB aligned so payload offsets start aligned"
+    );
+    assert!(
+        TENSOR_ENTRY_SIZE as u64 % DATA_ALIGN == 0,
+        "TENSOR_ENTRY_SIZE must be 128-byte aligned"
+    );
+    assert!(
+        (TENSOR_FLAG_HAD_MASK & TENSOR_FLAG_EXPERT_ALIGN_4K) == 0,
+        "TensorEntry flag bitfields must not overlap"
+    );
+    assert!(
+        ((3u16 << 14) | (EXPS_MAP_MAX_LOCAL_IDX as u16)) == u16::MAX
+            && ((3u16 << 14) & (EXPS_MAP_MAX_LOCAL_IDX as u16)) == 0,
+        "blk.L.exps_map must partition u16 into disjoint 2-bit fmt_id and 14-bit local_idx"
+    );
+    let mut i = 0;
+    while i < ExpertDType::ALL.len() {
+        let dt = ExpertDType::ALL[i];
+        assert!(dt.fmt_id() <= 3, "ExpertDType fmt_id must fit in 2 bits");
+        assert!(
+            matches!(ExpertDType::from_fmt_id(dt.fmt_id()), Some(d) if d as u8 == dt as u8),
+            "ExpertDType::from_fmt_id must invert fmt_id"
+        );
+        i += 1;
+    }
+};
+
 /// Validate `TensorEntry::flags`:
 /// - bits `[3:0]` = `had_log2` must be `0` (none), `6` (B=64), or `7` (B=128)
 /// - bit `4` = `TENSOR_FLAG_EXPERT_ALIGN_4K`
@@ -1410,5 +1443,90 @@ mod tests {
         let _ = std::fs::remove_file(&p_tsize);
         let name63 = "a".repeat(63);
         assert!(af.tensor(&name63).is_err());
+    }
+
+    #[test]
+    fn file_header_wire_layout_and_enum_roundtrips() {
+        let hdr = FileHeader {
+            version: AEGON_VERSION,
+            arch_id: ArchId::GqaDense,
+            config_offset: 0x1122_3344_5566_7788,
+            config_len: 0x0102_0304_0506_0708,
+            tokenizer_offset: 0x2233_4455_6677_8899,
+            tokenizer_len: 0x090a_0b0c_0d0e_0f10,
+            tensor_table_offset: 0x3344_5566_7788_99aa,
+            tensor_count: 0x1234_5678,
+        };
+        let buf = hdr.encode();
+        assert_eq!(buf.len(), HEADER_SIZE);
+        assert_eq!(&buf[0..8], &AEGON_MAGIC);
+        assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), AEGON_VERSION);
+        assert_eq!(u32::from_le_bytes(buf[12..16].try_into().unwrap()), ArchId::GqaDense as u32);
+        assert_eq!(u64::from_le_bytes(buf[16..24].try_into().unwrap()), hdr.config_offset);
+        assert_eq!(u64::from_le_bytes(buf[24..32].try_into().unwrap()), hdr.config_len);
+        assert_eq!(u64::from_le_bytes(buf[32..40].try_into().unwrap()), hdr.tokenizer_offset);
+        assert_eq!(u64::from_le_bytes(buf[40..48].try_into().unwrap()), hdr.tokenizer_len);
+        assert_eq!(u64::from_le_bytes(buf[48..56].try_into().unwrap()), hdr.tensor_table_offset);
+        assert_eq!(u32::from_le_bytes(buf[56..60].try_into().unwrap()), hdr.tensor_count);
+        assert!(buf[60..].iter().all(|&b| b == 0));
+
+        let dec = FileHeader::decode(&buf).unwrap();
+        assert_eq!(dec.version, hdr.version);
+        assert_eq!(dec.arch_id, hdr.arch_id);
+        assert_eq!(dec.config_offset, hdr.config_offset);
+        assert_eq!(dec.config_len, hdr.config_len);
+        assert_eq!(dec.tokenizer_offset, hdr.tokenizer_offset);
+        assert_eq!(dec.tokenizer_len, hdr.tokenizer_len);
+        assert_eq!(dec.tensor_table_offset, hdr.tensor_table_offset);
+        assert_eq!(dec.tensor_count, hdr.tensor_count);
+
+        for a in [ArchId::Gemma4Text, ArchId::QwenDense, ArchId::QwenMoE, ArchId::GqaDense] {
+            let expected = match a {
+                ArchId::Gemma4Text => 1,
+                ArchId::QwenDense => 2,
+                ArchId::QwenMoE => 3,
+                ArchId::GqaDense => 4,
+            };
+            assert_eq!(a as u32, expected);
+            assert_eq!(ArchId::from_u32(expected).unwrap(), a);
+        }
+        assert!(ArchId::from_u32(0).is_err());
+        assert!(ArchId::from_u32(5).is_err());
+
+        for d in [
+            DType::F32,
+            DType::F16,
+            DType::BF16,
+            DType::Q8G32,
+            DType::Q4G32,
+            DType::Q2G32,
+            DType::Q3G32,
+            DType::Q2G64,
+            DType::U16,
+        ] {
+            let expected = match d {
+                DType::F32 => 0,
+                DType::F16 => 1,
+                DType::BF16 => 2,
+                DType::Q8G32 => 3,
+                DType::Q4G32 => 4,
+                DType::Q2G32 => 5,
+                DType::Q3G32 => 6,
+                DType::Q2G64 => 7,
+                DType::U16 => 8,
+            };
+            assert_eq!(d as u32, expected);
+            assert_eq!(DType::from_u32(expected).unwrap(), d);
+        }
+        assert!(DType::from_u32(9).is_err());
+
+        for dt in ExpertDType::ALL {
+            for local_idx in [0usize, 1, EXPS_MAP_MAX_LOCAL_IDX] {
+                let encoded = encode_expert_map_entry(dt, local_idx).unwrap();
+                assert_eq!(encoded, ((dt.fmt_id() as u16) << 14) | (local_idx as u16));
+                assert_eq!(decode_expert_map_entry(encoded), (dt, local_idx));
+            }
+            assert!(encode_expert_map_entry(dt, EXPS_MAP_MAX_LOCAL_IDX + 1).is_err());
+        }
     }
 }

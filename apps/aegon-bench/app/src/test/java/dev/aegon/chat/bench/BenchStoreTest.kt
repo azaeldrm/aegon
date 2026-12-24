@@ -83,4 +83,26 @@ class BenchStoreTest {
     assertEquals(emptyList<BenchRun>(), store.load())
     assertTrue(File(folder.root, "bench-runs.json.damaged").exists())
   }
+
+  @Test
+  fun storedProcessorIdsAndRunOrderRemainStable() {
+    assertEquals(
+      "BenchProcessor.id values are persisted in bench-runs.json and must never change or reorder",
+      listOf("hexagon", "vulkan", "hybrid", "cpu"),
+      BenchProcessor.entries.map { it.id },
+    )
+    file.writeText(
+      """{"version":1,"runs":[{"id":7,"startedAtMs":1000,"modelId":"m","modelName":"m","profile":"q4","complete":true,"entries":[""" +
+        """{"processor":"hexagon","result":"failed","message":"skip"},""" +
+        """{"processor":"vulkan","result":"not_run"},""" +
+        """{"processor":"hybrid","result":"not_run"},""" +
+        """{"processor":"cpu","result":"not_run"}]}]}""",
+    )
+    val loaded = store.load()
+    assertEquals(1, loaded.size)
+    assertEquals(
+      listOf(BenchProcessor.HEXAGON, BenchProcessor.VULKAN, BenchProcessor.HYBRID, BenchProcessor.CPU),
+      loaded[0].entries.map { it.processor },
+    )
+  }
 }

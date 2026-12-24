@@ -5,3 +5,6 @@ edition = "2024"
 
 [dependencies]
 aegon-core = { path = "../aegon-core" }
+
+[lints]
+workspace = true

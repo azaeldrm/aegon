@@ -16,3 +16,6 @@ name = "aegon-io-probe"
 path = "src/bin/io_probe.rs"
 
 [dependencies]
+
+[lints]
+workspace = true

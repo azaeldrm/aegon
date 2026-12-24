@@ -27,10 +27,6 @@ internal data class DecodedImageRgb(
   val maxTokens: Int
 )
 
-/**
- * Decodes local image file paths, `file://` URIs, or Android `content://` URIs into
- * upright, tightly packed 8-bit RGB buffers suitable for `aegon_generate_multimodal`.
- */
 internal object ImageDecoder {
   const val MAX_LONG_SIDE = 1536
 

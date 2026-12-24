@@ -678,7 +678,7 @@ impl HexagonCacheEngine {
             dst: storage[slot].ptr,
             len: slot_stride,
         };
-        // Safety: `cache.prefetch_reserve` exclusively pins `slot` in `SlotState::Prefetching`
+        // SAFETY: `cache.prefetch_reserve` exclusively pins `slot` in `SlotState::Prefetching`
         // so no demand reader or writer aliases `storage[slot].ptr` until `wait_slot`/`cancel_and_wait`.
         match unsafe { self.prefetch_pool.submit(job) } {
             Ok(()) => {

@@ -1,7 +1,7 @@
 // Top-2 tracking and MTP drafter helpers. Host tests extract the blocks between the AEGON_*_BEGIN/END marks.
 // Part of aegon_dsp_skel.c, included there in order.
 
-/* AEGON_TOP2_BEGIN */
+#pragma region AEGON_TOP2
 #define AEGON_TOP2_MAX_B       8u
 #define AEGON_TOP2_TILE_ROWS   256u
 #define AEGON_GEMV_FLAG_TOP2      1u
@@ -18,6 +18,8 @@ typedef struct {
     uint32_t reserved;
 } aegon_top2_t;
 _Static_assert(sizeof(aegon_top2_t) == 24u, "aegon_top2_t ABI size mismatch");
+_Static_assert(__builtin_offsetof(aegon_top2_t, second_id) == 8u, "aegon_top2_t second_id offset mismatch");
+_Static_assert(__builtin_offsetof(aegon_top2_t, flags) == 16u, "aegon_top2_t flags offset mismatch");
 
 static inline int aegon_f32_bits_is_non_finite(uint32_t u) {
     return (u & 0x7f800000u) == 0x7f800000u;
@@ -187,9 +189,9 @@ static inline void aegon_top2_merge(aegon_top2_t *acc, const aegon_top2_t *rhs) 
         aegon_top2_update_second(acc, rhs->second_id, rhs->second_bits);
     }
 }
-/* AEGON_TOP2_END */
+#pragma endregion AEGON_TOP2
 
-/* AEGON_MTP_QWEN35_BEGIN */
+#pragma region AEGON_MTP_QWEN35
 #define MTP_SUBOP_QWEN35_COMMIT 1u
 #define MTP_SUBOP_QWEN35_DRAFT  2u
 #define MTP_SUBOP_Q8_BENCH      3u
@@ -251,6 +253,8 @@ typedef struct {
     uint32_t down_qs_off, down_sc_off;
 } mtp_qwen35_desc_t;
 _Static_assert(sizeof(mtp_qwen35_desc_t) == 200u, "mtp_qwen35_desc_t ABI size mismatch");
+_Static_assert(__builtin_offsetof(mtp_qwen35_desc_t, weight_slab_va) == 80u, "mtp_qwen35_desc_t weight_slab_va offset mismatch");
+_Static_assert(__builtin_offsetof(mtp_qwen35_desc_t, fc_qs_off) == 136u, "mtp_qwen35_desc_t fc_qs_off offset mismatch");
 
 typedef struct {
     uint32_t is_sliding;
@@ -333,6 +337,7 @@ typedef struct {
     mtp_gemma4_layer_desc_t layers[MTP_GEMMA4_MAX_LAYERS];
 } mtp_gemma4_desc_t;
 _Static_assert(sizeof(mtp_gemma4_desc_t) == 752u, "mtp_gemma4_desc_t ABI size mismatch");
+_Static_assert(__builtin_offsetof(mtp_gemma4_desc_t, layers) == 176u, "mtp_gemma4_desc_t layers offset mismatch");
 
 typedef struct {
     uint32_t produced;
@@ -341,6 +346,8 @@ typedef struct {
     float    probs[MTP_MAX_DRAFT_K];
 } mtp_draft_out_t;
 _Static_assert(sizeof(mtp_draft_out_t) == 136u, "mtp_draft_out_t ABI size mismatch");
+_Static_assert(__builtin_offsetof(mtp_draft_out_t, tokens) == 8u, "mtp_draft_out_t tokens offset mismatch");
+_Static_assert(__builtin_offsetof(mtp_draft_out_t, probs) == 72u, "mtp_draft_out_t probs offset mismatch");
 
 #include "mtp_target_q4.inc"
 
@@ -428,4 +435,4 @@ static inline float mtp_shortlist_sum_exp_slice(
     }
     return sum;
 }
-/* AEGON_MTP_QWEN35_END */
+#pragma endregion AEGON_MTP_QWEN35

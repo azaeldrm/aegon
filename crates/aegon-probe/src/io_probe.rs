@@ -94,7 +94,15 @@ struct Statx {
     __spare3: [u64; 8],
 }
 
-const _: () = assert!(std::mem::size_of::<Statx>() == 256);
+const _: () = {
+    assert!(std::mem::size_of::<Statx>() == 256, "Linux struct statx must be 256 bytes");
+    assert!(std::mem::offset_of!(Statx, stx_mask) == 0, "struct statx.stx_mask offset must be 0");
+    assert!(std::mem::offset_of!(Statx, stx_dev_major) == 136, "struct statx.stx_dev_major offset must be 136");
+    assert!(std::mem::offset_of!(Statx, stx_dev_minor) == 140, "struct statx.stx_dev_minor offset must be 140");
+    assert!(std::mem::offset_of!(Statx, stx_dio_mem_align) == 152, "struct statx.stx_dio_mem_align offset must be 152");
+    assert!(std::mem::offset_of!(Statx, stx_dio_offset_align) == 156, "struct statx.stx_dio_offset_align offset must be 156");
+    assert!(std::mem::offset_of!(Statx, stx_dio_read_offset_align) == 180, "struct statx.stx_dio_read_offset_align offset must be 180");
+};
 
 /// Configuration for [`run_io_probe`].
 #[derive(Debug, Clone)]

@@ -116,6 +116,45 @@ const Q4P_FLAG_IS_G64: u32 = 8;
 const Q4P_FLAG_IS_Q3G32: u32 = 1 << 9;
 const Q4P_FLAG_MIXED_DTYPE: u32 = 1 << 10;
 
+const _: () = {
+    assert!(
+        2 + Q4_PREFILL_MISS_CHUNK + 3 <= 16,
+        "Method 16 inline miss chunk must keep FastRPC n_in + n_out <= 16"
+    );
+    let layer_flags = [
+        Q4_LAYER_FLAG_STD_RESIDUAL,
+        Q4_LAYER_FLAG_KV_FP16,
+        Q4_LAYER_FLAG_NO_QK_NORM,
+        Q4_LAYER_FLAG_UNGATED_ATTN,
+        Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS,
+        Q4_LAYER_FLAG_NO_SHEXP_GATE,
+        Q4_LAYER_FLAG_SHORTCONV,
+        Q4_LAYER_FLAG_KV_Q8,
+    ];
+    let mut layer_mask = 0u32;
+    let mut i = 0;
+    while i < layer_flags.len() {
+        assert!(layer_flags[i] != 0 && (layer_mask & layer_flags[i]) == 0, "Q4_LAYER_FLAG bits must be non-zero and pairwise disjoint");
+        layer_mask |= layer_flags[i];
+        i += 1;
+    }
+    let prefill_flags = [
+        Q4P_FLAG_IS_G64,
+        Q4P_FLAG_EXP_Q4_STRIPE,
+        Q4P_FLAG_EXP_Q3_STRIPE,
+        Q4P_FLAG_EXP_DN_Q4_STRIPE,
+        Q4P_FLAG_IS_Q3G32,
+        Q4P_FLAG_MIXED_DTYPE,
+    ];
+    let mut prefill_mask = 0u32;
+    let mut j = 0;
+    while j < prefill_flags.len() {
+        assert!(prefill_flags[j] != 0 && (prefill_mask & prefill_flags[j]) == 0, "Q4P_FLAG bits must be non-zero and pairwise disjoint");
+        prefill_mask |= prefill_flags[j];
+        j += 1;
+    }
+};
+
 #[inline]
 fn debug_moe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();

@@ -50,6 +50,16 @@ struct UdmaProbeReport {
     dstate_mask: u64,
     tests: [UdmaProbeTest; 4],
 }
+const _: () = {
+    assert!(
+        std::mem::size_of::<UdmaProbeTest>() == 64,
+        "UdmaProbeTest must match DSP udma_probe_test_t (64 bytes)"
+    );
+    assert!(
+        std::mem::size_of::<UdmaProbeReport>() == 320,
+        "UdmaProbeReport must match DSP udma_probe_report_t (320 bytes)"
+    );
+};
 
 #[inline]
 fn udma_probe_pattern_byte(idx: u32) -> u8 {

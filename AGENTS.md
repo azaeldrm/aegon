@@ -4,7 +4,8 @@
 
 ## Build & Verify
 
-- **Everything: `./scripts/check.py`** (`--quick` by default) runs the repo policy, script tests, Expo typecheck, site benchmark rows and `test-all.py --quick`. `--policy-only` takes about a second: run it after any change to files, packaging, shaders or the C ABI. `--full` is the pre-merge gate. `--include-site` adds the website browser check. Check `nvidia-smi` first: the Rust tests use both GPUs.
+- **Everything: `./scripts/check.py`** (`--quick` by default) runs repo policy, ruff, ktlint, eslint, script tests, Expo typecheck, site benchmark rows, clippy (`cargo clippy --locked --workspace --all-targets -- -D warnings`) and `test-all.py --quick`. `--policy-only` runs repo policy alone (~1 s): run it after any change to files, packaging, shaders or the C ABI. `--full` runs the same checks with `test-all.py --full` (the pre-merge gate). `--include-site` adds the website browser check. Check `nvidia-smi` first: the Rust tests use both GPUs.
+- **Linters setup:** run `./scripts/setup-linters.sh` once to install pinned `ruff`, `ktlint` (`.toolchain/ktlint/ktlint`), ESLint (`bindings/expo-aegon/node_modules`) and `clippy`. Configs live in `ruff.toml`, `.editorconfig`, `bindings/expo-aegon/eslint.config.mjs` and `[workspace.lints.clippy]` in `Cargo.toml`.
 - **Host Rust tests alone (use the dual-GPU runner, not serial `cargo test`):**
   - **Routine checks (~5–7 min):** `./scripts/test-all.py --quick` — reuses stored CPU-oracle answers in `.local/test-ref-cache/` (shared across worktrees) and skips slow pure-CPU self-tests while the CPU oracle source hash matches the last full pass.
   - **Pre-commit / pre-merge gate (~29–35 min):** `./scripts/test-all.py --full` — runs all workspace tests (one Vulkan test process per RTX 3090 via `AEGON_VK_DEVICE`, plus core-budgeted CPU/Hexagon-sim pool), fails on any compiler warning, and records the CPU-oracle hash on pass.

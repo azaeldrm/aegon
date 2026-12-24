@@ -101,12 +101,15 @@ fn build_top2_host_driver() -> &'static PathBuf {
         let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
         let skel_path = dsp_dir.join("skel_top2_mtp.inc");
         let skel_src = std::fs::read_to_string(&skel_path).expect("read skel_top2_mtp.inc");
+        let begin_marker = "#pragma region AEGON_TOP2";
+        let end_marker = "#pragma endregion AEGON_TOP2";
         let begin = skel_src
-            .find("/* AEGON_TOP2_BEGIN */")
-            .expect("missing AEGON_TOP2_BEGIN");
+            .find(begin_marker)
+            .expect("missing #pragma region AEGON_TOP2")
+            + begin_marker.len();
         let end = skel_src
-            .find("/* AEGON_TOP2_END */")
-            .expect("missing AEGON_TOP2_END");
+            .find(end_marker)
+            .expect("missing #pragma endregion AEGON_TOP2");
         let top2_c = &skel_src[begin..end];
 
         let tmp_dir = std::env::temp_dir();

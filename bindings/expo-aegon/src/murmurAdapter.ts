@@ -49,7 +49,7 @@ export class EdgeLlmError extends Error {
   }
 }
 
-/** Injectable low-level driver (defaults to the native `expo-aegon` bindings; mockable in tests). */
+/** Injectable low-level driver (defaults to the native `expo-aegon` bindings). */
 export interface AegonDriver {
   createEngine(options?: { backend?: AegonBackend; numThreads?: number; dspLibDir?: string }): Promise<EngineHandle>;
   destroyEngine(engine: EngineHandle): Promise<void>;
@@ -82,24 +82,24 @@ async function resolveNativeDriver(): Promise<AegonDriver> {
 }
 
 export interface MurmurAegonAdapterOptions {
-  /** Preferred backend. Defaults to `'auto'` (Hexagon v75 NPU -> Vulkan GPU -> CPU oracle). */
+  /** Preferred backend; defaults to `'auto'`. */
   backend?: AegonBackend;
-  /** CPU worker thread count when falling back or doing scalar ops (`0` = automatic). */
+  /** CPU worker thread count (`0` = automatic). */
   numThreads?: number;
-  /** Optional explicit directory containing `libaegon_dsp_skel.so`. */
+  /** Optional directory containing the Hexagon DSP skeleton. */
   dspLibDir?: string;
-  /** Chat template override. Defaults to `'auto'` (inferred from model filename). */
+  /** Chat template override; defaults to `'auto'` (inferred from model filename). */
   template?: ChatTemplateFamily;
-  /** Enable Qwen3.5/Qwen4 `<think>` blocks. Defaults to `false` for fast Ask answers. */
+  /** Enable `<think>` reasoning blocks on supported models; defaults to `false`. */
   enableThinking?: boolean;
-  /** Idle timeout in milliseconds before auto-releasing the model. Defaults to `60_000` (Murmur spec). */
+  /** Idle timeout in milliseconds before auto-releasing the model; defaults to `60_000`. */
   idleTimeoutMs?: number;
-  /** Optional driver override for unit testing. */
+  /** Optional driver override for testing. */
   driver?: AegonDriver;
 }
 
 export interface MurmurAegonAdapter {
-  /** Loads the GGUF / `.aegon` model (Hexagon NPU -> Vulkan GPU -> CPU). Idempotent if already loaded. */
+  /** Loads the model; idempotent if the same path and context window are already loaded. */
   llmLoad(path: string, contextWindow: number, cacheDir?: string): Promise<{ ms: number }>;
   /** Generates an answer in an isolated conversation; calls run strictly one at a time in FIFO order. */
   llmGenerate(
@@ -109,9 +109,9 @@ export interface MurmurAegonAdapter {
   ): Promise<EdgeLlmAnswer>;
   /** Cancels a queued or running answer (which rejects with `ERR_CANCELLED`); finished ones are ignored. */
   llmCancel(requestId: string): void;
-  /** Cancels every queued/running answer and frees the loaded model and engine. */
+  /** Cancels every queued or running answer and frees the loaded model and engine. */
   llmRelease(): Promise<void>;
-  /** Subscribes to Murmur-compatible `{ requestId, text }` streaming token events. */
+  /** Subscribes to `{ requestId, text }` streaming token events. */
   addTokenListener(listener: (event: EdgeLlmTokenEvent) => void): EdgeLlmTokenSubscription;
   /** Returns whether a model is currently loaded in memory. */
   isLoaded(): boolean;
@@ -138,9 +138,7 @@ interface GlobalTimers {
 
 const globalTimers = globalThis as unknown as GlobalTimers;
 
-/**
- * Create a drop-in Murmur `MurmurEdgeLlm` adapter backed by zero-SDK `expo-aegon`.
- */
+/** Create a Murmur `MurmurEdgeLlm`-compatible adapter backed by `expo-aegon`. */
 export function createMurmurAegonAdapter(
   options: MurmurAegonAdapterOptions = {}
 ): MurmurAegonAdapter {
@@ -192,7 +190,6 @@ export function createMurmurAegonAdapter(
       try {
         listener({ requestId, text });
       } catch {
-        // Keep generation resilient if a UI listener throws.
       }
     }
   }
@@ -200,14 +197,12 @@ export function createMurmurAegonAdapter(
   async function releaseInternal(): Promise<void> {
     clearIdleTimer();
 
-    // Cancel every queued request
     while (queue.length > 0) {
       const req = queue.shift()!;
       req.cancelled = true;
       req.reject(new EdgeLlmError('ERR_CANCELLED', `Request ${req.requestId} cancelled by llmRelease`));
     }
 
-    // Signal active generation to stop
     if (activeRequest) {
       activeRequest.cancelled = true;
     }
@@ -215,7 +210,6 @@ export function createMurmurAegonAdapter(
       try {
         await driver.cancelGeneration(activeSession);
       } catch {
-        // Ignore if session already finished
       }
     }
 
@@ -230,14 +224,12 @@ export function createMurmurAegonAdapter(
       try {
         await driver.freeModel(oldModel);
       } catch {
-        // Best-effort cleanup
       }
     }
     if (oldEngine && driver) {
       try {
         await driver.destroyEngine(oldEngine);
       } catch {
-        // Best-effort cleanup
       }
     }
   }
@@ -326,7 +318,6 @@ export function createMurmurAegonAdapter(
             try {
               await drv.destroySession(session);
             } catch {
-              // Best-effort cleanup
             }
           }
         }

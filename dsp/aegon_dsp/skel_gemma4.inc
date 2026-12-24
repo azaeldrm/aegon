@@ -71,6 +71,8 @@ typedef struct {
 } slab_desc_t;
 _Static_assert(sizeof(slab_desc_t) == 48u + MAX_SLAB_LAYERS * 192u,
                "slab_desc_t ABI size mismatch with Rust SlabDesc");
+_Static_assert(__builtin_offsetof(slab_desc_t, layers) == 48u,
+               "slab_desc_t layers offset mismatch");
 
 // in[0]: slab_buf (or 4-byte dummy when sd->slab_dsp_va != 0 via remote_mem_map)
 // in[1]: slab_desc_t
@@ -131,6 +133,7 @@ static void run_gemma4_slab_b1_body(
     float *ple_proj = (float *)(vbase + 292u * 1024u); // 16 KB
     float *head_tmp = (float *)(vbase + 308u * 1024u); //  4 KB
     float *scores   = (float *)(vbase + 320u * 1024u); // 4 * 64 KB (256 KB per-thread scores in VTCM!)
+    _Static_assert(320u * 1024u + 256u * 1024u <= sizeof(g_l2_scratch), "Gemma 4 decode scratch exceeds g_l2_scratch");
 
     uint64_t acc_qkv = 0, acc_attn = 0, acc_o = 0, acc_gu = 0, acc_geglu = 0, acc_down = 0, acc_ple = 0;
 

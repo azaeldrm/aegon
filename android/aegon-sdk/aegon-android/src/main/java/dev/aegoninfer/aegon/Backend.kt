@@ -1,10 +1,6 @@
 package dev.aegoninfer.aegon
 
-/**
- * Execution backend for Aegon inference.
- *
- * Maps 1:1 to `aegon_backend_t` in `include/aegon.h`.
- */
+/** Execution backend for Aegon inference. */
 public enum class Backend(
     /** Underlying native `aegon_backend_t` integer value. */
     public val nativeCode: Int,
@@ -15,7 +11,7 @@ public enum class Backend(
     /** Run inference on ARM CPU threads. */
     CPU(1),
 
-    /** Run inference on the Qualcomm Hexagon v75 NPU (HVX + UDMA). */
+    /** Run inference on the Qualcomm Hexagon NPU. */
     HEXAGON(2),
 
     /** Run inference on the mobile GPU via Vulkan Compute shaders. */
@@ -26,19 +22,12 @@ public enum class Backend(
     ;
 
     public companion object {
-        /**
-         * Resolves a native `aegon_backend_t` code to its [Backend] enum entry,
-         * or returns `null` if [code] is unrecognized.
-         */
+        /** Returns the [Backend] for [code], or `null` if unrecognized. */
         @JvmStatic
         public fun fromNativeCodeOrNull(code: Int): Backend? =
             entries.firstOrNull { it.nativeCode == code }
 
-        /**
-         * Resolves a native `aegon_backend_t` code to its [Backend] enum entry.
-         *
-         * @throws IllegalArgumentException if [code] does not match a known backend.
-         */
+        /** Returns the [Backend] for [code]; throws [IllegalArgumentException] if unknown. */
         @JvmStatic
         public fun fromNativeCode(code: Int): Backend =
             fromNativeCodeOrNull(code)

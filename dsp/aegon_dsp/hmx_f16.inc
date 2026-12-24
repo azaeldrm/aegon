@@ -1,6 +1,5 @@
-// ============================================================================
 // Clean-Room Hexagon v75 FP16 HMX GEMM Kernel for Q4_G32 (Plain & Striped)
-//
+
 // HMX provenance:
 //   All declarations, constants, tile layouts, and instruction sequences in
 //   this file come exclusively from public clean-room sources (no proprietary
@@ -22,7 +21,6 @@
 //   - HMX instruction syntax (bias = mxmem2, mxclracc.hf, activation.hf =
 //     mxmem:deep, weight.hf = mxmem, mxmem:after.hf = acc): upstream LLVM
 //     a3d24e4a (Apache-2.0).
-// ============================================================================
 
 #ifndef AEGON_HMX_F16_INC
 #define AEGON_HMX_F16_INC
@@ -58,6 +56,12 @@ typedef struct __attribute__((aligned(128))) {
     HVX_Vector sc_raw[4];
     HVX_Vector v_sc[32];
 } hmx_thr_scratch_t;
+_Static_assert((HMX_MAX_BATCH & 31u) == 0u, "HMX_MAX_BATCH must be a multiple of 32");
+_Static_assert((HMX_MAX_COLS & 1023u) == 0u, "HMX_MAX_COLS must be a multiple of 1024 for striped blk32");
+_Static_assert(HMX_MIN_RING_SLOTS <= HMX_MAX_RING_SLOTS, "HMX_MIN_RING_SLOTS must not exceed HMX_MAX_RING_SLOTS");
+#ifdef VTCM_HMX_SIZE
+_Static_assert((VTCM_HMX_SIZE % HMX_TILE_BYTES) == 0u, "VTCM_HMX_SIZE must be a whole number of HMX tiles");
+#endif
 
 // 16-entry FP16 LUT for Q4 signed values q = (nibble - 8) in -8..+7.
 // Placed in both even and odd halfwords of words 0..15 (and duplicated to 16..31)
@@ -88,6 +92,7 @@ static const union {
     0x0000u, 0x0000u, 0x3C00u, 0x3C00u, 0x4000u, 0x4000u, 0x4200u, 0x4200u,
     0x4400u, 0x4400u, 0x4500u, 0x4500u, 0x4600u, 0x4600u, 0x4700u, 0x4700u
 } };
+_Static_assert(sizeof(g_hmx_q4_f16_lut) == 128u, "g_hmx_q4_f16_lut must be one 128B HVX vector");
 
 // ============================================================================
 // Step 3: Q4_G32 -> FP16 HMX Weight Tiles (HVX, Plain & Striped)

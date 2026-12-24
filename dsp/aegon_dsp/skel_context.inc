@@ -117,6 +117,9 @@ typedef struct {
     float    tok_w[Q4_PREFILL_MAX_B];
 } qwen4_exp_group_t;
 _Static_assert(sizeof(qwen4_exp_group_t) == 200u, "qwen4_exp_group_t ABI size mismatch");
+_Static_assert(__builtin_offsetof(qwen4_exp_group_t, tok_idx) == 8u, "qwen4_exp_group_t tok_idx offset mismatch");
+_Static_assert(__builtin_offsetof(qwen4_exp_group_t, tok_k) == 40u, "qwen4_exp_group_t tok_k offset mismatch");
+_Static_assert(__builtin_offsetof(qwen4_exp_group_t, tok_w) == 72u, "qwen4_exp_group_t tok_w offset mismatch");
 
 typedef struct {
     const qwen4_exp_group_t *groups;
@@ -167,6 +170,9 @@ typedef struct {
     uint32_t src_off;
     uint32_t n_bytes;
 } memcpy_entry_t;
+_Static_assert(sizeof(memcpy_entry_t) == 12u, "memcpy_entry_t ABI size mismatch with Rust Qwen35RestoreEntry/Qwen4RestoreEntry");
+_Static_assert(__builtin_offsetof(memcpy_entry_t, src_off) == 4u, "memcpy_entry_t src_off offset mismatch");
+_Static_assert(__builtin_offsetof(memcpy_entry_t, n_bytes) == 8u, "memcpy_entry_t n_bytes offset mismatch");
 
 typedef struct {
     uint32_t state_dsp_va;
@@ -175,6 +181,8 @@ typedef struct {
     uint32_t _pad;
     memcpy_entry_t entries[MAX_RESTORE_ENTRIES];
 } qwen35_restore_desc_t;
+_Static_assert(sizeof(qwen35_restore_desc_t) == 16u + MAX_RESTORE_ENTRIES * 12u, "qwen35_restore_desc_t ABI size mismatch with Rust Qwen35RestoreDesc/Qwen4RestoreDesc");
+_Static_assert(__builtin_offsetof(qwen35_restore_desc_t, entries) == 16u, "qwen35_restore_desc_t entries offset mismatch");
 
 typedef struct {
     uint8_t *dst_base;
@@ -312,6 +320,16 @@ static dsp_ctx_t g_ctx;
 #define XB_LOHI_STRIDE_BYTES  16512u
 #define XB_Q3_STRIDE_BYTES    16512u
 #define XB_Q2G64_STRIDE_BYTES 16512u
+_Static_assert(Q4_PREFILL_MAX_B == MAX_PREFILL_B, "Q4_PREFILL_MAX_B must match MAX_PREFILL_B");
+_Static_assert((size_t)MAX_PREFILL_B * XB_LOHI_STRIDE_BYTES <= VTCM_XB_LOHI_SIZE, "xb_lohi_vtcm exceeds VTCM reservation");
+_Static_assert((size_t)MAX_PREFILL_B * XB_LOHI_STRIDE_BYTES <= VTCM_XB_LOHI_ST_SIZE, "xb_lohi_st_vtcm exceeds VTCM reservation");
+_Static_assert((size_t)MAX_PREFILL_B * XB_Q3_STRIDE_BYTES <= VTCM_XB_Q3_SIZE, "xb_q3_vtcm exceeds VTCM reservation");
+_Static_assert((size_t)MAX_PREFILL_B * XB_Q3_STRIDE_BYTES <= VTCM_XB_Q3_ST_SIZE, "xb_q3_st_vtcm exceeds VTCM reservation");
+_Static_assert((size_t)MAX_PREFILL_B * XB_Q2G64_STRIDE_BYTES <= VTCM_XB_Q2G64_SIZE, "xb_q2g64_vtcm exceeds VTCM reservation");
+_Static_assert((XB_LOHI_STRIDE_BYTES & 127u) == 0u && ((XB_LOHI_STRIDE_BYTES >> 7) & 1u) == 1u, "XB_LOHI_STRIDE_BYTES must be odd multiple of 128B for VTCM bank staggering");
+_Static_assert((XB_Q3_STRIDE_BYTES & 127u) == 0u && ((XB_Q3_STRIDE_BYTES >> 7) & 1u) == 1u, "XB_Q3_STRIDE_BYTES must be odd multiple of 128B for VTCM bank staggering");
+_Static_assert((XB_Q2G64_STRIDE_BYTES & 127u) == 0u && ((XB_Q2G64_STRIDE_BYTES >> 7) & 1u) == 1u, "XB_Q2G64_STRIDE_BYTES must be odd multiple of 128B for VTCM bank staggering");
+_Static_assert(XB_LOHI_STRIDE_BYTES >= 16384u && XB_Q3_STRIDE_BYTES >= 16384u && XB_Q2G64_STRIDE_BYTES >= 16384u, "VTCM prefill activation strides must support cols up to 16384");
 static uint16_t g_xb_sc[MAX_PREFILL_B][512]              __attribute__((aligned(128)));
 static int32_t  g_xb_sum[MAX_PREFILL_B][512]             __attribute__((aligned(128)));
 static uint16_t g_xb_q3_sc[MAX_PREFILL_B][512]           __attribute__((aligned(128))); // f16(0.5 * x_scale) for batched Q3_G32/Q2_G32
@@ -343,6 +361,7 @@ static int32_t  g_x_q2g64_sum_odd_x3[2][256]  __attribute__((aligned(128)));
 static uint8_t g_l2_scratch[768u * 1024u] __attribute__((aligned(128)));
 // Dedicated 16 KB DDR buffer for op_init bounded UDMA self-probe (cleaned via dccleaninva before DMA).
 static uint8_t g_udma_init_probe_buf[16u * 1024u] __attribute__((aligned(128)));
+_Static_assert(sizeof(g_udma_init_probe_buf) >= (size_t)MAX_WORKERS * 4096u, "g_udma_init_probe_buf must cover 4T x 4KB UDMA init probe");
 // Persistent Qwen4 L2 state kept hot on Hexagon across fused Method 8 / Method 9 calls:
 static float   g_q4_h_streams[8192] __attribute__((aligned(128)));
 static float   g_q4_mixed_in[2048]  __attribute__((aligned(128)));

@@ -695,6 +695,17 @@ class LocalApiServerTest {
   }
 
   @Test
+  fun startMethodNeverExposesNonLoopbackBindParameter() {
+    val startMethods = LocalApiServer::class.java.declaredMethods.filter { it.name == "start" }
+    assertEquals("LocalApiServer must expose only start(port: Int)", 1, startMethods.size)
+    assertEquals(
+      "LocalApiServer.start must never accept a bind host or address parameter",
+      listOf(Int::class.javaPrimitiveType),
+      startMethods[0].parameterTypes.toList(),
+    )
+  }
+
+  @Test
   fun slowOrIdleClientDoesNotBlockOtherClientsAndChunkedPostWorks() {
     val port = startServer(FakeBackend(), limits = HttpLimits(readTimeoutMs = 5000))
 

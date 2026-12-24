@@ -41,6 +41,9 @@ static __attribute__((always_inline)) inline void hvx_qwen4_moe_reduce_and_injec
 #define Q4P_MOE_Q2G_TOK_STRIDE 2432u
 #define Q4P_MOE_Q3G_TOK_STRIDE 2688u
 #define Q4P_MOE_DN_SLOT_STRIDE 2048u
+_Static_assert((size_t)MAX_WORKERS * 4u * 1024u * sizeof(float) <= 64u * 1024u, "MoE thr_gate partition exceeds 64 KB");
+_Static_assert(128u * 1024u + (size_t)MAX_WORKERS * 4u * Q4P_MOE_DN_SLOT_STRIDE <= sizeof(g_l2_scratch), "MoE batched expert scratch exceeds g_l2_scratch");
+_Static_assert((Q4P_MOE_DN_SLOT_STRIDE & 127u) == 0u, "Q4P_MOE_DN_SLOT_STRIDE must be 128B aligned");
 
 __attribute__((noinline))
 static void run_q2g_experts_batch_slice(uint32_t tid) {

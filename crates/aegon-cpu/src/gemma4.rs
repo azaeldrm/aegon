@@ -313,6 +313,12 @@ impl LayerKvCache {
 
 const GEMMA4_CPU_VERIFY_MAX_B: usize = 4;
 
+const _: () = assert!(
+    GEMMA4_CPU_VERIFY_MAX_B >= 2
+        && GEMMA4_CPU_VERIFY_MAX_B <= aegon_core::spec_policy::MAX_DRAFT_K + 1,
+    "GEMMA4_CPU_VERIFY_MAX_B must lie within speculative verify range 2..=MAX_DRAFT_K+1"
+);
+
 /// Lazily allocated scratch buffers for batched speculative verification (`B = 2..=4`).
 struct Gemma4VerifyScratch {
     h: Vec<f32>,

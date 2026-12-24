@@ -8,14 +8,8 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Entry point for running on-device LLM inference with Aegon.
- *
- * Create an engine via [AegonEngine.create], load one or more models with [loadModel] (or
- * [AegonModel.load]), and call [close] when finished to release native resources.
- *
- * The Hexagon v75 DSP skeleton (`assets/dsp/libaegon_dsp_skel.so`) is extracted automatically
- * to `context.filesDir/aegon_dsp/` with size + SHA-256 freshness checking and passed explicitly
- * via `aegon_engine_opts_t.dsp_lib_dir` during [create] (no runtime environment mutation).
+ * Entry point for on-device LLM inference. Create via [AegonEngine.create], load models with
+ * [loadModel], and call [close] when finished.
  */
 public class AegonEngine internal constructor(
     enginePtr: Long,
@@ -36,25 +30,15 @@ public class AegonEngine internal constructor(
     }
 
     /**
-     * Loads a `.aegon` or `.gguf` model from [modelPath] onto this engine's configured backend.
-     *
-     * @param modelPath Filesystem path to the model file.
-     * @throws AegonException if loading fails (e.g. [AegonStatus.ERR_IO], [AegonStatus.ERR_FORMAT],
-     *   or [AegonStatus.ERR_BACKEND]).
-     * @throws IllegalStateException if this engine has been closed.
+     * Loads a `.aegon` or `.gguf` model from [modelPath].
+     * @throws AegonException on I/O, format, or backend errors, or [IllegalStateException] if closed.
      */
     public fun loadModel(modelPath: String): AegonModel = AegonModel.load(this, modelPath)
 
-    /**
-     * Loads a `.aegon` or `.gguf` model from [modelFile] onto this engine's configured backend.
-     */
+    /** Loads a `.aegon` or `.gguf` model from [modelFile]. */
     public fun loadModel(modelFile: File): AegonModel = loadModel(modelFile.absolutePath)
 
-    /**
-     * Destroys the underlying `aegon_engine_t` handle. Safe to call multiple times.
-     *
-     * Close any [AegonModel] and [AegonSession] instances created from this engine first.
-     */
+    /** Destroys the engine; idempotent. Close associated [AegonModel] and [AegonSession] instances first. */
     override fun close() {
         val ptr = handle.getAndSet(0L)
         if (ptr != 0L) {
@@ -70,18 +54,8 @@ public class AegonEngine internal constructor(
                 "'packaging { jniLibs { useLegacyPackaging = true } }' to your app build.gradle.kts."
 
         /**
-         * Creates a new [AegonEngine], automatically extracting and configuring the bundled
-         * Hexagon v75 DSP skeleton under `context.filesDir/aegon_dsp/`.
-         *
-         * **Packaging requirement:** Consumer apps should enable native library extraction by
-         * adding `packaging { jniLibs { useLegacyPackaging = true } }` in their app
-         * `build.gradle.kts` (which sets `android:extractNativeLibs="true"` in the merged
-         * manifest). If the flag is not set, [create] logs a warning and continues without
-         * throwing.
-         *
-         * @param context Any Android [Context] (the application context is retained only for path lookup).
-         * @param options Engine configuration (defaults to [Backend.AUTO], automatic thread count).
-         * @throws AegonException if `aegon_engine_create` fails.
+         * Creates an [AegonEngine], extracting bundled Hexagon DSP assets automatically if present.
+         * @throws AegonException if engine initialization fails.
          */
         @JvmStatic
         @JvmOverloads

@@ -85,6 +85,9 @@ int main(int argc, char **argv) {
 
 - `dsp/libaegon_dsp_skel.so` is a Hexagon ELF32 file. Never put it in `jniLibs/arm64-v8a/`: copy it to a readable directory and pass that directory as `dsp_lib_dir`. In an app, ship it under `assets/` and extract it at runtime.
 - Never bundle `libcdsprpc.so`, because it comes from the device. `README-native.txt` in the tarball has the full packaging rules.
+- `aegon_model_max_context(engine, path, &max_ctx)` inspects model metadata without loading weights or starting the DSP/GPU. On `HEXAGON`/`HYBRID`, it writes the DSP limit (`> 0`) or returns `AEGON_ERR_BACKEND` with `0` if the model does not fit; on `VULKAN`/`CPU`/`AUTO`, `AEGON_OK` with `0` unambiguously means no known limit (`AUTO` may run contexts above the Hexagon limit on Vulkan).
+- `aegon_trim_memory(level)` is thread-safe (callable from Android's UI thread during inference) and matches `ComponentCallbacks2.TRIM_MEMORY_*`: `MODERATE` (`10`) and `UI_HIDDEN` (`20`) shrink reclaimable RAM if below reserve, while `BACKGROUND` (`40`) and `COMPLETE` (`80`) immediately release all reclaimable chunks across active sessions.
+- `aegon_engine_set_moe_top_k(engine, top_k)` sets active experts per token for Qwen3.5-family and MiniCPM5 MoE models loaded after the call (`0` uses read-only `AEGON_MOE_TOP_K`, else the model default, e.g. 12 of 16 for MiniCPM5-15B-A2.5B; values above the trained count make `aegon_model_load()` return `AEGON_ERR_INVALID_ARG`; Qwen4 and dense models ignore it).
 
 ## Expo / React Native (`expo-aegon`)
 

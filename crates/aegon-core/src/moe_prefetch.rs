@@ -936,7 +936,15 @@ fn probe_dio_align(path: &Path) -> DioAlignInfo {
         __spare3: [u64; 8],
     }
 
-    const _: () = assert!(std::mem::size_of::<Statx>() == 256);
+    const _: () = {
+        assert!(std::mem::size_of::<Statx>() == 256, "Linux struct statx must be 256 bytes");
+        assert!(std::mem::offset_of!(Statx, stx_mask) == 0, "struct statx.stx_mask offset must be 0");
+        assert!(std::mem::offset_of!(Statx, stx_dev_major) == 136, "struct statx.stx_dev_major offset must be 136");
+        assert!(std::mem::offset_of!(Statx, stx_dev_minor) == 140, "struct statx.stx_dev_minor offset must be 140");
+        assert!(std::mem::offset_of!(Statx, stx_dio_mem_align) == 152, "struct statx.stx_dio_mem_align offset must be 152");
+        assert!(std::mem::offset_of!(Statx, stx_dio_offset_align) == 156, "struct statx.stx_dio_offset_align offset must be 156");
+        assert!(std::mem::offset_of!(Statx, stx_dio_read_offset_align) == 180, "struct statx.stx_dio_read_offset_align offset must be 180");
+    };
 
     let default = DioAlignInfo {
         mem_align: 4096,
@@ -1712,7 +1720,7 @@ pub struct DirectReadReq {
     pub dst_cap: usize,
 }
 
-// Safety: caller guarantees exclusive write access to `dst[..dst_cap]` until `read_demand*` returns.
+// SAFETY: caller guarantees exclusive write access to `dst[..dst_cap]` until `read_demand*` returns.
 unsafe impl Send for DirectReadReq {}
 
 /// Async copy job targeting one reserved cache slot.
@@ -1723,7 +1731,7 @@ pub struct PrefetchJob {
     pub len: usize,
 }
 
-// Safety: caller upholds the slot ownership protocol documented on `PrefetchPool::submit`.
+// SAFETY: caller upholds the slot ownership protocol documented on `PrefetchPool::submit`.
 unsafe impl Send for PrefetchJob {}
 
 struct QueuedJob {
@@ -2163,9 +2171,8 @@ impl PrefetchPool {
     /// Execute a synchronous demand-miss batch on the dedicated I/O thread with strict priority
     /// over any queued prefetch jobs. Blocks until all requests complete or the first error occurs.
     ///
-    /// # Safety
-    /// Every request's `dst[..dst_cap]` must be valid, writable, and exclusively owned by the
-    /// caller for the duration of this call.
+    // SAFETY: every request's `dst[..dst_cap]` must be valid, writable, and exclusively owned by
+    // the caller for the duration of this call.
     pub unsafe fn read_demand_batch(&self, reqs: Vec<DirectReadReq>) -> io::Result<()> {
         if reqs.is_empty() {
             return Ok(());
@@ -2205,22 +2212,16 @@ impl PrefetchPool {
     }
 
     /// Convenience wrapper for a single prioritized demand-miss read.
-    ///
-    /// # Safety
-    /// Same safety contract as [`Self::read_demand_batch`].
+    // SAFETY: same contract as `read_demand_batch`.
     pub unsafe fn read_demand(&self, req: DirectReadReq) -> io::Result<()> {
         unsafe { self.read_demand_batch(vec![req]) }
     }
 
     /// Submit a prefetch copy job for `job.slot`.
-    ///
-    /// # Safety
-    /// - Caller must hold exclusive write reservation for `job.slot` (e.g., via
-    ///   `ExpertCache::prefetch_reserve`) so `job.dst[..job.len]` is valid, writable, and not
-    ///   aliased by any reader or other writer until `wait_slot(job.slot)` or
-    ///   `cancel_and_wait(job.slot)` returns.
-    /// - For `PrefetchSrc::Mmap` / `MmapSegments`, the source memory must remain valid and
-    ///   unmodified until the job reaches a terminal state.
+    // SAFETY: the caller holds the exclusive write reservation of `job.slot`
+    // (`ExpertCache::prefetch_reserve`), so nothing else touches `job.dst[..job.len]` until
+    // `wait_slot` or `cancel_and_wait` returns, and a mapped source stays valid and unmodified
+    // until the job reaches a terminal state.
     pub unsafe fn submit(&self, job: PrefetchJob) -> Result<(), PrefetchSubmitError> {
         if self.shared.shutting_down.load(Ordering::Acquire) {
             return Err(PrefetchSubmitError::PoolShutdown);

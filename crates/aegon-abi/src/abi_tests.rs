@@ -69,3 +69,62 @@ fn engine_create_accepts_hybrid_backend_and_explicit_options() {
         assert!(eng.is_null());
     }
 }
+
+#[test]
+fn c_abi_enum_try_from_roundtrip_and_invalid_rejection() {
+    let backends = [
+        AegonBackend::Auto,
+        AegonBackend::Cpu,
+        AegonBackend::Hexagon,
+        AegonBackend::Vulkan,
+        AegonBackend::Hybrid,
+    ];
+    for b in backends {
+        let disc: c_int = match b {
+            AegonBackend::Auto => 0,
+            AegonBackend::Cpu => 1,
+            AegonBackend::Hexagon => 2,
+            AegonBackend::Vulkan => 3,
+            AegonBackend::Hybrid => 4,
+        };
+        assert_eq!(b as c_int, disc);
+        assert_eq!(AegonBackend::try_from(disc), Ok(b));
+    }
+    assert_eq!(AegonBackend::try_from(-1), Err(()));
+    assert_eq!(AegonBackend::try_from(5), Err(()));
+
+    let profiles = [
+        AegonPackProfile::Q4,
+        AegonPackProfile::Q3M,
+        AegonPackProfile::Q3S,
+    ];
+    for p in profiles {
+        let (disc, expected_core) = match p {
+            AegonPackProfile::Q4 => (0, PackProfile::Q4),
+            AegonPackProfile::Q3M => (1, PackProfile::Q3M),
+            AegonPackProfile::Q3S => (2, PackProfile::Q3S),
+        };
+        assert_eq!(p as c_int, disc);
+        assert_eq!(AegonPackProfile::try_from(disc), Ok(p));
+        assert_eq!(PackProfile::from(p), expected_core);
+    }
+    assert_eq!(AegonPackProfile::try_from(-1), Err(()));
+    assert_eq!(AegonPackProfile::try_from(3), Err(()));
+
+    let modes = [
+        AegonSpeculativeMode::Default,
+        AegonSpeculativeMode::On,
+        AegonSpeculativeMode::Off,
+    ];
+    for m in modes {
+        let disc: u32 = match m {
+            AegonSpeculativeMode::Default => 0,
+            AegonSpeculativeMode::On => 1,
+            AegonSpeculativeMode::Off => 2,
+        };
+        assert_eq!(m as u32, disc);
+        assert_eq!(AegonSpeculativeMode::try_from(disc), Ok(m));
+    }
+    assert_eq!(AegonSpeculativeMode::try_from(3), Err(()));
+    assert_eq!(AegonSpeculativeMode::try_from(u32::MAX), Err(()));
+}

@@ -1,10 +1,6 @@
 package dev.aegoninfer.aegon
 
-/**
- * Quantization profile used when packing a model into the `.aegon` v1 archive format.
- *
- * Maps 1:1 to `aegon_pack_profile_t` in `include/aegon.h`.
- */
+/** Quantization profile used when packing a model into an `.aegon` archive. */
 public enum class AegonPackProfile(
     /** Underlying native `aegon_pack_profile_t` integer value. */
     public val nativeCode: Int,
@@ -20,19 +16,12 @@ public enum class AegonPackProfile(
     ;
 
     public companion object {
-        /**
-         * Resolves a native `aegon_pack_profile_t` code to its [AegonPackProfile] entry,
-         * or returns `null` if [code] is unrecognized.
-         */
+        /** Returns the [AegonPackProfile] for [code], or `null` if unrecognized. */
         @JvmStatic
         public fun fromNativeCodeOrNull(code: Int): AegonPackProfile? =
             entries.firstOrNull { it.nativeCode == code }
 
-        /**
-         * Resolves a native `aegon_pack_profile_t` code to its [AegonPackProfile] entry.
-         *
-         * @throws IllegalArgumentException if [code] does not match a known pack profile.
-         */
+        /** Returns the [AegonPackProfile] for [code]; throws [IllegalArgumentException] if unknown. */
         @JvmStatic
         public fun fromNativeCode(code: Int): AegonPackProfile =
             fromNativeCodeOrNull(code)

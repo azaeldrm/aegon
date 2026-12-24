@@ -114,3 +114,19 @@ pub struct Q3g32GemmDp4aPush {
     pub batch: u32,
     pub y_row_stride: u32,
 }
+
+const _: () = {
+    const fn check_push<T>(expected: usize) {
+        let sz = std::mem::size_of::<T>();
+        assert!(sz == expected, "Vulkan push-constant struct byte size mismatch with shader");
+        assert!(sz <= 128, "Vulkan push-constant struct exceeds guaranteed 128-byte Vulkan 1.1 limit");
+        assert!(sz % 4 == 0, "Vulkan push-constant struct size must be a multiple of 4 bytes");
+    }
+    check_push::<KvExportVhfPush>(48);
+    check_push::<KvImportVhfPush>(48);
+    check_push::<KvExportQ8Push>(52);
+    check_push::<KvImportQ8Push>(52);
+    check_push::<Q3g32GemvPush>(36);
+    check_push::<Q3g32GemvGluPush>(44);
+    check_push::<Q3g32GemmDp4aPush>(40);
+};

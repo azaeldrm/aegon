@@ -2022,6 +2022,10 @@ pub fn gptq_quantize_q2(
     let quarter = group_size / 4; // 8 for Q2_G32, 16 for Q2_G64
     let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
 
+    const _: () = assert!(
+        GPTQ_BLOCK_SIZE > 0 && GPTQ_BLOCK_SIZE % 64 == 0,
+        "GPTQ_BLOCK_SIZE must be a non-zero multiple of 64 for Q2_G64 and Q2_G32 column blocks"
+    );
     let block_size = GPTQ_BLOCK_SIZE;
     debug_assert_eq!(block_size % group_size, 0);
     let mut err_buf = vec![0.0f32; rows * block_size];

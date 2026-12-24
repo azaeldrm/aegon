@@ -2,27 +2,12 @@ package dev.aegoninfer.aegon
 
 import java.io.File
 
-/**
- * Stream-packs a `.gguf` file (or HuggingFace safetensors directory) into an optimized `.aegon` v1
- * archive, optionally embedding a vision encoder GGUF (`mmproj`).
- *
- * Wraps `aegon_pack_file` and `aegon_pack_file_with_vision` in `include/aegon.h`.
- * Output is written atomically via `<outputPath>.tmp` and renamed on completion.
- */
+/** Packs a `.gguf` file or safetensors directory into an `.aegon` archive atomically. */
 public object AegonPacker {
     /**
-     * Packs [inputPath] into [outputPath] using quantization [profile].
-     *
-     * This call is synchronous and CPU/I/O intensive; run it on a background thread.
-     *
-     * @param inputPath Source `.gguf` file path or HuggingFace safetensors model directory.
-     * @param outputPath Destination `.aegon` file path.
-     * @param profile Quantization profile ([AegonPackProfile.Q4], [AegonPackProfile.Q3_M], or [AegonPackProfile.Q3_S]).
-     * @param visionGgufPath Optional path to a vision encoder `.gguf` (`mmproj`) to embed, or `null` for text-only.
-     * @param onProgress Optional progress callback; return `true` from the callback to cancel packing.
-     * @throws IllegalArgumentException if [inputPath] or [outputPath] is blank.
-     * @throws AegonCancelledException if cancelled via [onProgress] (partial output is deleted).
-     * @throws AegonException on I/O, format, or packing errors.
+     * Synchronously packs [inputPath] into [outputPath] (run off the main thread).
+     * @param visionGgufPath Optional vision encoder `.gguf` to embed, or `null` for text-only.
+     * @throws AegonCancelledException if cancelled via [onProgress], or [AegonException] on errors.
      */
     @JvmStatic
     @JvmOverloads
@@ -43,9 +28,7 @@ public object AegonPacker {
         )
     }
 
-    /**
-     * Convenience overload of [packFile] accepting [File] paths.
-     */
+    /** Convenience overload of [packFile] accepting [File] paths. */
     @JvmStatic
     @JvmOverloads
     public fun packFile(

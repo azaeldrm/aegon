@@ -2802,6 +2802,19 @@ pub const MIN_EXPERT_CACHE_SLOTS: usize = 64;
 /// Default minimum live `MemAvailable` headroom checked between generation turns (1.5 GiB).
 pub const TURN_HEADROOM_MIN_BYTES: u64 = 1536 * 1024 * 1024;
 
+const _: () = {
+    assert!(
+        DEVICE_CAP_8GB_BYTES < DEVICE_CAP_12GB_BYTES
+            && DEVICE_CAP_12GB_BYTES < DEVICE_CAP_16GB_BYTES
+            && DEVICE_CAP_16GB_BYTES <= AUTO_CACHE_MAX_BYTES as u64,
+        "device pinned-memory caps must increase strictly by RAM tier and not exceed AUTO_CACHE_MAX_BYTES"
+    );
+    assert!(
+        TURN_HEADROOM_MIN_BYTES <= PINNED_HEADROOM_RESERVE_BYTES,
+        "turn headroom floor must not exceed initial load reserve"
+    );
+};
+
 /// Slab allocation plan returned by `plan_slabs` / `plan_slabs_for_budget`.
 ///
 /// Backends loop `0..plan.max_slabs`, allocating `plan.slab_bytes` per slab (plus an optional

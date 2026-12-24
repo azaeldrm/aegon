@@ -1,15 +1,10 @@
-/**
- * Chat prompt templates for Aegon-supported GGUF models (Gemma 4, Qwen3.5, Qwen4 MoE, ChatML).
- *
- * Matches the Murmur `EdgeLlmMessage` contract: at most one leading system message,
- * alternating user/assistant turns, ending with a user message.
- */
-
+/** Chat message turn (at most one leading system message, alternating user/assistant, ending with user). */
 export type EdgeLlmMessage = {
   role: 'system' | 'user' | 'assistant';
   content: string;
 };
 
+/** Supported chat prompt template families (`'auto'` infers from model path). */
 export type ChatTemplateFamily =
   | 'auto'
   | 'gemma4'
@@ -21,20 +16,15 @@ export type ChatTemplateFamily =
   | 'chatml';
 
 export interface FormatChatOptions {
-  /** Explicit template family. Defaults to `'auto'` (inferred from `modelPath`). */
+  /** Explicit template family; defaults to `'auto'` (inferred from `modelPath`). */
   template?: ChatTemplateFamily;
-  /** Loaded model filename/path used when `template` is `'auto'`. */
+  /** Loaded model filename or path used when `template` is `'auto'`. */
   modelPath?: string;
-  /**
-   * When `false` (default), appends `<think>\n</think>\n` for Qwen3.5/Qwen4 models so
-   * on-device Q&A answers immediately without burning latency on hidden reasoning tokens.
-   */
+  /** When `false` (default), suppresses `<think>` reasoning blocks on models that support them. */
   enableThinking?: boolean;
 }
 
-/**
- * Infer the chat template family from a GGUF / `.aegon` model filename or path.
- */
+/** Infer the chat template family from a `.gguf` or `.aegon` model filename or path. */
 export function detectChatTemplate(
   modelPath?: string
 ): Exclude<ChatTemplateFamily, 'auto'> {
@@ -65,9 +55,7 @@ export function detectChatTemplate(
   return 'chatml';
 }
 
-/**
- * Format an `EdgeLlmMessage[]` conversation into the raw prompt string expected by the model's tokenizer.
- */
+/** Format an `EdgeLlmMessage[]` conversation into the raw prompt string expected by the model tokenizer. */
 export function formatChatMessages(
   messages: EdgeLlmMessage[],
   options: FormatChatOptions = {}
@@ -93,7 +81,6 @@ export function formatChatMessages(
     return out;
   }
 
-  // Qwen3.5, Qwen4 MoE, and generic ChatML
   let out = '';
   for (const msg of messages) {
     out += `<|im_start|>${msg.role}\n${msg.content}<|im_end|>\n`;

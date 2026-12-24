@@ -304,6 +304,7 @@ static int mtp_qwen35_draft_steps(
     float *scores        = (float *)(vbase + 336u * 1024u); // 256 KB
     float *mlp_gate      = (float *)(vbase + 592u * 1024u); //  64 KB
     float *mlp_up        = (float *)(vbase + 656u * 1024u); //  64 KB
+    _Static_assert(656u * 1024u + 64u * 1024u <= sizeof(g_l2_scratch), "Qwen3.5 MTP scratch exceeds g_l2_scratch");
     uint32_t is_q8       = (D->mat_dtype == MAT_DTYPE_Q8_G32) ? 1u : 0u;
 
     // Shortlist logits buffer in g_prefill_l2 (4 MB, 128B aligned)
@@ -942,6 +943,7 @@ static int mtp_gemma4_draft_steps(
     uint32_t *cluster_tmp = (uint32_t *)(vbase + 164u * 1024u); //   4 KB (top_k <= 1024)
     float    *cand_logits = (float    *)(vbase + 168u * 1024u); //  64 KB (<= 16384 candidates)
     float    *scores      = (float    *)(vbase + 256u * 1024u); // 256 KB (4 * 16384 floats)
+    _Static_assert(256u * 1024u + 256u * 1024u <= sizeof(g_l2_scratch), "Gemma 4 MTP scratch exceeds g_l2_scratch");
 
     if (!D->use_ordered_embeddings) {
         if ((size_t)vocab * sizeof(float) > sizeof(g_prefill_l2)) return -3;

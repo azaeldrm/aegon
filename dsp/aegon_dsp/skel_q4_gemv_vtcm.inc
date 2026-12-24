@@ -549,6 +549,7 @@ static void run_q4_gemv_glu_quant_udma_slice(uint32_t tid) {
         }
         sub_rows >>= 1;
     }
+    _Static_assert(48u * 1024u + 15u * 1024u + 1024u <= 64u * 1024u && 112u * 1024u + 15u * 1024u + 1024u <= UDMA_SLOT_BYTES, "Q4 GLU UDMA VTCM slot partition plus 1024B scale tails exceeds UDMA_SLOT_BYTES");
 
     if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
         || g_ctx.vtcm_bytes < UDMA_VTCM_MIN_BYTES
@@ -759,6 +760,7 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
 
     uint32_t max_q_rows = (96u * 1024u) / q_stride;
     uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
+    _Static_assert(96u * 1024u + 31u * 1024u + 1024u <= UDMA_SLOT_BYTES, "Q4 UDMA VTCM slot partition plus 1024B scale tail exceeds UDMA_SLOT_BYTES");
     uint32_t tile_rows = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
     uint32_t tile_cap = job->udma_tile_cap ? job->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
     if (tile_rows > tile_cap) tile_rows = tile_cap;

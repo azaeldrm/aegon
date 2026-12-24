@@ -85,6 +85,17 @@ pub(crate) struct MoeSlotDownPush {
     pub top_k: u32,
 }
 
+const _: () = {
+    assert!(
+        std::mem::size_of::<MoeSlotGluPush>() == 64 && std::mem::size_of::<MoeSlotGluPush>() <= 128,
+        "MoeSlotGluPush must match vk_moe_slot_*_glu.comp (64 bytes)"
+    );
+    assert!(
+        std::mem::size_of::<MoeSlotDownPush>() == 56 && std::mem::size_of::<MoeSlotDownPush>() <= 128,
+        "MoeSlotDownPush must match vk_moe_slot_*_down.comp (56 bytes)"
+    );
+};
+
 /// Lazily-created slot-table compute pipelines for all 4 `.aegon` expert formats x 4 modes:
 /// `0 = resident decode/verify`, `1 = resident prefill`, `2 = bounded decode/verify`,
 /// `3 = bounded prefill`.

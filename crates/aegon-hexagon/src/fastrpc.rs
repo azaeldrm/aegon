@@ -58,6 +58,25 @@ struct RemoteRpcControlLatency {
     latency: u32,
 }
 
+const _: () = {
+    assert!(
+        std::mem::size_of::<RemoteBuf>() == 2 * std::mem::size_of::<usize>(),
+        "RemoteBuf must match FastRPC remote_buf (void*, size_t) layout"
+    );
+    assert!(
+        std::mem::size_of::<RemoteArg>() == std::mem::size_of::<RemoteBuf>(),
+        "RemoteArg union must match FastRPC remote_arg size"
+    );
+    assert!(
+        std::mem::size_of::<RemoteRpcControlUnsignedModule>() == 8,
+        "RemoteRpcControlUnsignedModule must be 8 bytes"
+    );
+    assert!(
+        std::mem::size_of::<RemoteRpcControlLatency>() == 8,
+        "RemoteRpcControlLatency must be 8 bytes"
+    );
+};
+
 type FnRemoteSessionControl = unsafe extern "C" fn(u32, *mut c_void, u32) -> c_int;
 type FnRemoteHandle64Open = unsafe extern "C" fn(*const c_char, *mut u64) -> c_int;
 type FnRemoteHandle64Invoke = unsafe extern "C" fn(u64, u32, *mut RemoteArg) -> c_int;
@@ -1056,5 +1075,25 @@ mod tests {
         lease.ensure_active(&rpc, 1).unwrap();
         assert!(lease.is_active());
         assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn remote_scalars_make_matches_dsp_bit_layout() {
+        for &(method, n_in, n_out) in &[
+            (0u32, 0u32, 0u32),
+            (2, 1, 1),
+            (6, 1, 0),
+            (6, 0, 1),
+            (16, 13, 3),
+            (27, 1, 1),
+            (31, 5, 2),
+            (31, 255, 255),
+        ] {
+            let sc = remote_scalars_make(method, n_in, n_out);
+            assert_eq!((sc >> 24) & 0x1f, method, "method bits mismatch for {method}");
+            assert_eq!((sc >> 16) & 0xff, n_in, "inbufs bits mismatch for {n_in}");
+            assert_eq!((sc >> 8) & 0xff, n_out, "outbufs bits mismatch for {n_out}");
+            assert_eq!(sc & 0xff, 0, "handle bits must be zero");
+        }
     }
 }

@@ -993,6 +993,83 @@ pub struct MtpArgmaxProbPush {
     pub step: u32,
 }
 
+const _: () = {
+    const fn check_push<T>(expected: usize) {
+        let sz = std::mem::size_of::<T>();
+        assert!(sz == expected, "Vulkan push-constant struct byte size mismatch with shader");
+        assert!(sz <= 128, "Vulkan push-constant struct exceeds guaranteed 128-byte Vulkan 1.1 limit");
+        assert!(sz % 4 == 0, "Vulkan push-constant struct size must be a multiple of 4 bytes");
+    }
+    check_push::<Q4GemvPush>(32);
+    check_push::<Q4GemvGluPush>(36);
+    check_push::<Q4GemmPush>(32);
+    check_push::<QuantActPush>(16);
+    check_push::<FwhtPush>(16);
+    check_push::<QuantActHadPush>(20);
+    check_push::<Q2GemmDp4aPush>(36);
+    check_push::<Q4GemmDp4aPush>(36);
+    check_push::<Q2kGemvPush>(24);
+    check_push::<Q2g32GemvPush>(32);
+    check_push::<Q2g32GemvGluPush>(36);
+    check_push::<Q2g32GemmPush>(32);
+    check_push::<Q2g32GemmGluPush>(44);
+    check_push::<Q3g32GemmPush>(36);
+    check_push::<Q3g32GemmGluPush>(52);
+    check_push::<Q2g32GemmDp4aPush>(36);
+    check_push::<Q2g32GemmDp4aGluPush>(44);
+    check_push::<F32GemvPush>(20);
+    check_push::<RmsNormPush>(20);
+    check_push::<RmsNormFusePush>(36);
+    check_push::<ActMulPush>(28);
+    check_push::<AttnPush>(56);
+    check_push::<AttnQ8Push>(64);
+    check_push::<AttnQ8NewPush>(80);
+    check_push::<AttnQ8CombinePush>(44);
+    check_push::<DeltaNetPush>(84);
+    check_push::<ConvSiluPush>(24);
+    check_push::<QkNormRopePush>(84);
+    check_push::<QkNormRopeQ8Push>(92);
+    check_push::<HcOpsPush>(36);
+    check_push::<RmsNormBatchPush>(24);
+    check_push::<Qwen4ConvSiluPush>(36);
+    check_push::<HcOpsBatchPush>(48);
+    check_push::<MoeGatherQ8Push>(28);
+    check_push::<MoeTopkPush>(32);
+    check_push::<MoeGroupPush>(24);
+    check_push::<MoeGluPush>(72);
+    check_push::<MoeDownPush>(64);
+    check_push::<MoeReducePush>(24);
+    check_push::<ShortConvPush>(36);
+    check_push::<HeadGatePush>(16);
+    check_push::<AuxTapPush>(20);
+    check_push::<DSparkAttnPush>(60);
+    check_push::<DSparkMarkovS1Push>(72);
+    check_push::<DSparkMarkovS2Push>(16);
+    check_push::<VerifyGemmPush>(44);
+    check_push::<VerifyGemmGluPush>(44);
+    check_push::<Q3VerifyGemmPush>(48);
+    check_push::<Q3VerifyGemmGluPush>(52);
+    check_push::<VerifyDp4aPush>(48);
+    check_push::<VerifyDp4aGluPush>(48);
+    check_push::<Q3VerifyDp4aPush>(52);
+    check_push::<Q3VerifyDp4aGluPush>(56);
+    check_push::<ConvSiluVerifyPush>(28);
+    check_push::<DeltaNetVerifyPush>(88);
+    check_push::<SoftcapPush>(20);
+    check_push::<ArgmaxS1Push>(24);
+    check_push::<ArgmaxS2Push>(8);
+    check_push::<MtpEmbedFetchPush>(44);
+    check_push::<MtpQ8GemvPush>(24);
+    check_push::<MtpQ8GemmPush>(32);
+    check_push::<MtpExtraHeadPush>(44);
+    check_push::<MtpShortlistS1Push>(32);
+    check_push::<MtpShortlistS2Push>(32);
+    check_push::<MtpQ8GemvGluPush>(32);
+    check_push::<MtpTopkPush>(16);
+    check_push::<MtpCandHeadPush>(40);
+    check_push::<MtpArgmaxProbPush>(28);
+};
+
 #[derive(Clone, Copy, Default)]
 pub struct Q8MatLoc {
     pub qs_word_off: u32,

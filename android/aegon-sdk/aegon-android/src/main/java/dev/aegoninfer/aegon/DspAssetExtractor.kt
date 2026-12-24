@@ -9,13 +9,6 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
 
-/**
- * Extracts the bundled Hexagon v75 ELF32 skeleton (`assets/dsp/libaegon_dsp_skel.so`)
- * into `context.filesDir/aegon_dsp/` using a size + SHA-256 freshness check.
- *
- * Android PackageManager rejects ELF32 binaries inside `jniLibs/arm64-v8a/`, so the DSP
- * skeleton is packaged under `assets/dsp/` and extracted automatically by [AegonEngine.create].
- */
 internal object DspAssetExtractor {
     private const val TAG = "AegonDspExtractor"
     const val ASSET_PATH: String = "dsp/libaegon_dsp_skel.so"
@@ -71,13 +64,6 @@ internal object DspAssetExtractor {
         return result.dspDir
     }
 
-    /**
-     * Pure-JVM extraction and freshness check.
-     *
-     * Re-extracts whenever [targetDir]/[SKEL_FILENAME] is missing, empty, or differs in byte
-     * size or SHA-256 digest from the stream returned by [openAsset]. Returns `null` if
-     * [openAsset] returns `null` (asset not bundled).
-     */
     @Synchronized
     fun ensureExtracted(
         targetDir: File,
@@ -86,7 +72,6 @@ internal object DspAssetExtractor {
         val skelFile = File(targetDir, SKEL_FILENAME)
         val metaFile = File(targetDir, META_FILENAME)
 
-        // Fast freshness check when a previously extracted file exists on disk.
         if (skelFile.isFile && skelFile.length() > 0L) {
             val assetStream = openAsset() ?: return null
             val assetFp = assetStream.use { computeFingerprint(it) }
@@ -106,7 +91,6 @@ internal object DspAssetExtractor {
             }
         }
 
-        // Extract atomically via temp file + fsync + rename.
         val copyStream = openAsset() ?: return null
         if (!targetDir.exists() && !targetDir.mkdirs()) {
             copyStream.close()
@@ -151,7 +135,6 @@ internal object DspAssetExtractor {
             throw t
         }
 
-        // World-readable so cdsprpcd / FastRPC can open the skeleton from app-private filesDir.
         skelFile.setReadable(true, false)
 
         val fp = Fingerprint(

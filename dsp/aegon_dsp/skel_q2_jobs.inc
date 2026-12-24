@@ -343,6 +343,7 @@ static void run_q2_g32_gemv_udma_slice(uint32_t tid) {
 
     uint32_t max_q_rows = (96u * 1024u) / q_stride;
     uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding
+    _Static_assert(96u * 1024u + 31u * 1024u + 1024u <= UDMA_SLOT_BYTES, "Q2 UDMA VTCM slot partition plus 1024B scale tail exceeds UDMA_SLOT_BYTES");
     uint32_t tile_rows  = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
     uint32_t tile_cap   = jb->udma_tile_cap ? jb->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
     if (tile_rows > tile_cap) tile_rows = tile_cap;

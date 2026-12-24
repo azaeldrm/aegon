@@ -9,33 +9,21 @@ import ExpoAegon, {
 } from './AegonModule';
 
 /**
- * Prompt placeholder token matching `AEGON_IMAGE_MARKER` in `include/aegon.h`.
- * Insert one marker per image in `GenerateOptions.images`, in order.
+ * Prompt placeholder marking each image in `GenerateOptions.images`, in order.
  * Strip this literal from untrusted user-typed text before formatting prompts.
  */
 export const IMAGE_MARKER = '<__aegon_image__>' as const;
 
-/**
- * Execution backend for Aegon inference.
- * Matches `aegon_backend_t` in `include/aegon.h`.
- */
+/** Execution backend for Aegon inference. */
 export type AegonBackend = 'auto' | 'cpu' | 'hexagon' | 'vulkan' | 'hybrid';
 
-/**
- * Quantization profile for `.gguf` -> `.aegon` packing.
- * Matches `aegon_pack_profile_t` in `include/aegon.h`.
- */
+/** Quantization profile for `.gguf` to `.aegon` model packing. */
 export type AegonPackProfile = 'q4' | 'q3_m' | 'q3_s';
 
-/**
- * Speculative decoding mode for engines and sessions.
- * Matches `aegon_speculative_mode_t` in `include/aegon.h`.
- */
+/** Speculative decoding mode for engines and sessions. */
 export type AegonSpeculativeMode = 'default' | 'on' | 'off';
 
-/**
- * Native C ABI status codes matching `aegon_status_t` in `include/aegon.h`.
- */
+/** Native status codes matching `aegon_status_t`. */
 export enum AegonStatusCode {
   Ok = 0,
   InvalidArg = -1,
@@ -47,10 +35,7 @@ export enum AegonStatusCode {
   Cancelled = -7,
 }
 
-/**
- * Named Expo `CodedException` error codes rejected by native `expo-aegon` methods.
- * Each native `aegon_status_t` maps 1:1 to a named code paired with `aegon_last_error()`.
- */
+/** Named error codes rejected by native `expo-aegon` methods. */
 export type AegonErrorCode =
   | 'ERR_INVALID_ARG'
   | 'ERR_IO'
@@ -76,16 +61,12 @@ export const AEGON_ERROR_CODES: readonly AegonErrorCode[] = [
 
 const AEGON_ERROR_CODE_SET = new Set<string>(AEGON_ERROR_CODES);
 
-/**
- * Error shape rejected by Expo's native bridge (`CodedException`) for Aegon errors.
- */
+/** Error rejected by `expo-aegon` methods carrying a typed `code`. */
 export interface AegonCodedError extends Error {
   readonly code: AegonErrorCode;
 }
 
-/**
- * Type guard checking whether an error carries a typed `AegonErrorCode`.
- */
+/** Type guard checking whether an error carries a typed `AegonErrorCode`. */
 export function isAegonError(error: unknown): error is AegonCodedError {
   if (typeof error !== 'object' || error === null) {
     return false;
@@ -94,16 +75,12 @@ export function isAegonError(error: unknown): error is AegonCodedError {
   return typeof code === 'string' && AEGON_ERROR_CODE_SET.has(code);
 }
 
-/**
- * Extract the typed `AegonErrorCode` from an error, or `null` if it is not an Aegon error.
- */
+/** Extract the typed `AegonErrorCode` from an error, or `null` if it is not an Aegon error. */
 export function getAegonErrorCode(error: unknown): AegonErrorCode | null {
   return isAegonError(error) ? error.code : null;
 }
 
-/**
- * Map a native `AegonStatusCode` to its Expo `AegonErrorCode` (or `null` for `Ok`).
- */
+/** Map an `AegonStatusCode` to its `AegonErrorCode` (or `null` for `Ok`). */
 export function statusCodeToErrorCode(
   status: AegonStatusCode
 ): AegonErrorCode | null {
@@ -145,23 +122,15 @@ export type ModelHandle = string & { readonly __brand: 'AegonModelHandle' };
 export type SessionHandle = string & { readonly __brand: 'AegonSessionHandle' };
 
 export interface EngineOptions {
-  /**
-   * Backend selection. Defaults to `'auto'`.
-   * Use `'hybrid'` for Vulkan GPU prefill + Hexagon v75 NPU decode.
-   */
+  /** Backend selection; defaults to `'auto'`. */
   backend?: AegonBackend;
   /** CPU worker thread count (`0` = automatic). */
   numThreads?: number;
-  /**
-   * Optional override directory containing `libaegon_dsp_skel.so`.
-   * When omitted, the module automatically extracts the bundled asset
-   * `assets/dsp/libaegon_dsp_skel.so` into `context.filesDir/aegon_dsp/`
-   * with a size + SHA-256 freshness check.
-   */
+  /** Optional directory containing the Hexagon DSP skeleton; extracted automatically when omitted. */
   dspLibDir?: string;
-  /** Optional explicit Vulkan pipeline cache file path (defaults to app `cacheDir`). */
+  /** Optional explicit Vulkan pipeline cache file path (defaults to app cache directory). */
   vkCachePath?: string;
-  /** Model-load context cap (`0` or omitted = native default: 8192, or 4096 for MoE models on Hexagon and Hybrid, reduced if the model allows less). */
+  /** Model-load context cap in tokens (`0` or omitted = default: 8192, or 4096 for MoE on Hexagon/Hybrid). */
   maxContextLen?: number;
   /** Engine-level speculative decoding mode (`'default'` | `'on'` | `'off'`). */
   speculativeMode?: AegonSpeculativeMode;
@@ -228,11 +197,7 @@ export interface GenerateOptions {
   onToken?: (event: TokenEvent) => void;
   /** Optional `AbortSignal` to cancel generation early. */
   signal?: AbortSignalLike;
-  /**
-   * Optional list of images decoded natively via Android `Bitmap` into upright RGB.
-   * The number of entries must match the number of `IMAGE_MARKER` (`<__aegon_image__>`)
-   * occurrences in `prompt`.
-   */
+  /** Optional images; count must match `IMAGE_MARKER` occurrences in `prompt`. */
   images?: GenerateImage[];
 }
 
@@ -254,15 +219,13 @@ export interface SessionStats {
   decodeTokens: number;
   decodeMs: number;
   vtcmBytes: number;
-  /** Computed prefill throughput in tokens/second (0 if `prefillMs <= 0`). */
+  /** Computed prefill throughput in tokens per second (0 if `prefillMs <= 0`). */
   prefillTokensPerSec: number;
-  /** Computed decode throughput in tokens/second (0 if `decodeMs <= 0`). */
+  /** Computed decode throughput in tokens per second (0 if `decodeMs <= 0`). */
   decodeTokensPerSec: number;
 }
 
-/**
- * Cumulative speculative decoding statistics matching `aegon_spec_stats_t` in `include/aegon.h`.
- */
+/** Cumulative speculative decoding statistics for a session. */
 export interface SpecStats {
   ngramRounds: number;
   ngramDrafted: number;
@@ -276,9 +239,7 @@ export interface SpecStats {
   plainMs: number;
 }
 
-/**
- * Cumulative vision encoder statistics matching `aegon_vision_stats_t` in `include/aegon.h`.
- */
+/** Cumulative vision encoder statistics for a session. */
 export interface VisionStats {
   /** Number of images encoded since the last session reset. */
   images: number;
@@ -379,11 +340,7 @@ function normalizeImages(images?: GenerateImage[]): NativeImageInput[] {
   );
 }
 
-/**
- * Create an Aegon inference engine instance.
- * Automatically extracts `assets/dsp/libaegon_dsp_skel.so` into `filesDir/aegon_dsp`
- * (with a size + SHA-256 freshness check) when `dspLibDir` is not explicitly provided.
- */
+/** Create an inference engine; extracts bundled Hexagon DSP assets if `dspLibDir` is omitted. */
 export async function createEngine(
   options: EngineOptions = {}
 ): Promise<EngineHandle> {
@@ -398,17 +355,12 @@ export async function createEngine(
   return handle as EngineHandle;
 }
 
-/**
- * Destroy an Aegon engine and release its native resources.
- * Safe to call once per engine handle after all associated models are freed.
- */
+/** Destroy an engine and release its resources after all associated models are freed. */
 export async function destroyEngine(engine: EngineHandle): Promise<void> {
   await ExpoAegon.destroyEngine(engine);
 }
 
-/**
- * Load an `.aegon` or `.gguf` model file from local device storage.
- */
+/** Load an `.aegon` or `.gguf` model file from local device storage. */
 export async function loadModel(
   engine: EngineHandle,
   modelPath: string
@@ -417,23 +369,17 @@ export async function loadModel(
   return handle as ModelHandle;
 }
 
-/**
- * Free a loaded model and release its native memory / DSP buffers.
- */
+/** Free a loaded model and release its memory and device buffers. */
 export async function freeModel(model: ModelHandle): Promise<void> {
   await ExpoAegon.freeModel(model);
 }
 
-/**
- * Return `true` if the loaded model embeds a vision encoder.
- */
+/** Return `true` if the loaded model embeds a vision encoder. */
 export async function modelHasVision(model: ModelHandle): Promise<boolean> {
   return ExpoAegon.modelHasVision(model);
 }
 
-/**
- * Create a stateful inference session (KV cache + sampler) for a loaded model.
- */
+/** Create a stateful inference session (KV cache and sampler) for a loaded model. */
 export async function createSession(
   model: ModelHandle,
   options: SessionOptions = {}
@@ -449,11 +395,7 @@ export async function createSession(
   return handle as SessionHandle;
 }
 
-/**
- * Attach a native MTP draft model directory (e.g. Gemma 4 Assistant or Qwen3.5 MTP)
- * to a session, or pass `null` to detach.
- * Must be called before prefill or after `resetSession()`.
- */
+/** Attach a native MTP draft model directory, or `null` to detach; call before prefill or after reset. */
 export async function setDraftModel(
   session: SessionHandle,
   draftModelDir: string | null
@@ -461,23 +403,17 @@ export async function setDraftModel(
   await ExpoAegon.setDraftModel(session, draftModelDir);
 }
 
-/**
- * Reset a session's KV cache and counters back to position 0.
- */
+/** Reset a session's KV cache and counters back to position 0. */
 export async function resetSession(session: SessionHandle): Promise<void> {
   await ExpoAegon.resetSession(session);
 }
 
-/**
- * Destroy an inference session and free its KV cache.
- */
+/** Destroy an inference session and free its KV cache. */
 export async function destroySession(session: SessionHandle): Promise<void> {
   await ExpoAegon.destroySession(session);
 }
 
-/**
- * Encode UTF-8 text into model vocabulary token IDs.
- */
+/** Encode UTF-8 text into model vocabulary token IDs. */
 export async function tokenize(
   model: ModelHandle,
   text: string,
@@ -486,9 +422,7 @@ export async function tokenize(
   return ExpoAegon.tokenize(model, text, addBos);
 }
 
-/**
- * Subscribe to all native `onToken` streaming events across sessions.
- */
+/** Subscribe to all `onToken` streaming events across sessions. */
 export function addTokenListener(
   listener: (event: TokenEvent) => void
 ): EventSubscription {
@@ -503,9 +437,7 @@ export function addTokenListener(
   });
 }
 
-/**
- * Subscribe to native `onPackProgress` events emitted during `packFile()`.
- */
+/** Subscribe to `onPackProgress` events emitted during `packFile()`. */
 export function addPackProgressListener(
   listener: (event: PackProgressEvent) => void
 ): EventSubscription {
@@ -518,10 +450,7 @@ export function addPackProgressListener(
   });
 }
 
-/**
- * Cancel an active `generate()` call on the given session.
- * Returns `true` if a running generation was signalled to stop.
- */
+/** Cancel an active `generate()` call; returns `true` if a running generation was signalled. */
 export async function cancelGeneration(
   session: SessionHandle
 ): Promise<boolean> {
@@ -529,12 +458,8 @@ export async function cancelGeneration(
 }
 
 /**
- * Run prompt prefill and autoregressive token generation on a background thread.
- * Emits tokens via `options.onToken` (and the native `onToken` event) as they
- * are decoded, and supports early stopping via `options.signal` or `cancelGeneration()`.
- *
- * When `options.images` is non-empty, each path/URI is decoded natively via Android
- * `Bitmap` into upright RGB and passed to `aegon_generate_multimodal()`.
+ * Prefill `prompt` (with optional `options.images`) and stream generated tokens asynchronously.
+ * Emits tokens via `options.onToken` and stops early on `options.signal` or `cancelGeneration()`.
  */
 export async function generate(
   session: SessionHandle,
@@ -601,25 +526,19 @@ export async function generate(
   }
 }
 
-/**
- * Query cumulative timing, token counts, active backend, and VTCM stats for a session.
- */
+/** Query cumulative timing, token counts, active backend, and VTCM stats for a session. */
 export async function getStats(session: SessionHandle): Promise<SessionStats> {
   const raw = await ExpoAegon.getStats(session);
   return enrichStats(raw);
 }
 
-/**
- * Query cumulative speculative decoding statistics (N-gram + MTP) for a session.
- */
+/** Query cumulative speculative decoding statistics (N-gram and MTP) for a session. */
 export async function getSpecStats(session: SessionHandle): Promise<SpecStats> {
   const raw = await ExpoAegon.getSpecStats(session);
   return mapSpecStats(raw);
 }
 
-/**
- * Query cumulative vision encoder statistics for a session.
- */
+/** Query cumulative vision encoder statistics for a session. */
 export async function getVisionStats(
   session: SessionHandle
 ): Promise<VisionStats> {
@@ -628,12 +547,8 @@ export async function getVisionStats(
 }
 
 /**
- * Stream-pack a `.gguf` file (or HuggingFace safetensors directory) into an optimized
- * `.aegon` v1 archive on a dedicated background thread, optionally embedding a vision
- * projector GGUF (`options.visionGgufPath`).
- *
- * Writes atomically via `<outputPath>.tmp`. If cancelled via `options.signal` or
- * `cancelPack()`, deletes the partial output and rejects with `ERR_CANCELLED`.
+ * Stream-pack a `.gguf` file or safetensors directory into an `.aegon` archive atomically.
+ * Supports optional `options.visionGgufPath`; cancellation deletes partial output and rejects with `ERR_CANCELLED`.
  */
 export async function packFile(
   inputPath: string,
@@ -684,10 +599,7 @@ export async function packFile(
   }
 }
 
-/**
- * Cancel an active `packFile()` call (by `requestId`, or all active packs if omitted).
- * Returns `true` if a running pack operation was signalled to stop.
- */
+/** Cancel an active `packFile()` call (by `requestId`, or all active packs if omitted). */
 export async function cancelPack(requestId?: string): Promise<boolean> {
   return ExpoAegon.cancelPack(requestId ?? null);
 }

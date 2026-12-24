@@ -47,11 +47,46 @@ pub struct StepLinkMem {
     h_out: [f32; 4 * 2048],
 }
 const _: () = {
-    assert!(std::mem::offset_of!(StepLinkMem, sync_len_128) == 80);
-    assert!(std::mem::offset_of!(StepLinkMem, aux) == 128);
-    assert!(std::mem::offset_of!(StepLinkMem, done_seq) == 1152);
-    assert!(std::mem::offset_of!(StepLinkMem, stats) == 1280);
-    assert!(std::mem::offset_of!(StepLinkMem, h_out) == 1536);
+    assert!(
+        std::mem::align_of::<StepLinkMem>() == 128,
+        "StepLinkMem must be 128-byte aligned for DSP L2 cache maintenance"
+    );
+    assert!(
+        std::mem::offset_of!(StepLinkMem, sync_len_128) == 80,
+        "StepLinkMem::sync_len_128 must match step_link_t offset 80"
+    );
+    assert!(
+        std::mem::offset_of!(StepLinkMem, aux) == 128,
+        "StepLinkMem::aux must match step_link_t offset 128"
+    );
+    assert!(
+        std::mem::offset_of!(StepLinkMem, step) == 640,
+        "StepLinkMem::step must match step_link_t offset 640"
+    );
+    assert!(
+        std::mem::offset_of!(StepLinkMem, done_seq) == 1152,
+        "StepLinkMem::done_seq must match step_link_t offset 1152"
+    );
+    assert!(
+        std::mem::offset_of!(StepLinkMem, done_seq) % 128 == 0,
+        "StepLinkMem host-written and DSP-written sections must not share a 128-byte cache line"
+    );
+    assert!(
+        std::mem::offset_of!(StepLinkMem, stats) == 1280,
+        "StepLinkMem::stats must match step_link_t offset 1280"
+    );
+    assert!(
+        std::mem::offset_of!(StepLinkMem, route) == 1408,
+        "StepLinkMem::route must match step_link_t offset 1408"
+    );
+    assert!(
+        std::mem::offset_of!(StepLinkMem, h_out) == 1536,
+        "StepLinkMem::h_out must match step_link_t offset 1536"
+    );
+    assert!(
+        std::mem::size_of::<StepLinkMem>() == 34_304,
+        "StepLinkMem total size must match step_link_t (34304 bytes)"
+    );
 };
 
 /// Write the CPU's cached copy of `[ptr, ptr + len)` back to memory.
@@ -121,9 +156,7 @@ unsafe impl Send for StepLink {}
 impl StepLink {
     /// `mem` must be zeroed memory that outlives the link and is mapped on the DSP at `dsp_va`.
     /// Checks the link with an empty request.
-    ///
-    /// # Safety
-    /// `mem` must be valid for reads and writes, and nothing else may use it.
+    // SAFETY: `mem` must be valid for reads and writes, and nothing else may use it.
     pub unsafe fn new(mem: *mut StepLinkMem, dsp_va: u32, serve: ServeFn) -> Result<Self, String> {
         cache_write_back(mem.cast(), std::mem::size_of::<StepLinkMem>());
         let shared = Arc::new(Shared::default());

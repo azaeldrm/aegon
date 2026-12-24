@@ -5,13 +5,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Stateful inference session (`aegon_session_t`) holding a KV cache, sampling state, and
- * optional speculative decoding drafter.
- *
- * Inference methods ([prefill], [prefillMultimodal], [decodeStep], [generate], [generateWithImages],
- * [reset], [setDraftModel]) are synchronous and should be invoked from a single background worker
- * thread at a time. [cancel] is explicitly thread-safe and may be called from any thread to stop
- * an active [generate] or [generateWithImages] call on the next token boundary.
+ * Stateful inference session holding a KV cache, sampler, and optional speculative drafter.
+ * Call inference methods sequentially off the main thread; [cancel] and [close] are thread-safe.
  */
 public class AegonSession internal constructor(
     sessionPtr: Long,
@@ -64,11 +59,7 @@ public class AegonSession internal constructor(
         }
     }
 
-    /**
-     * Clears the KV cache and resets session performance, speculative, and vision counters.
-     *
-     * @throws IllegalStateException if this session has been closed.
-     */
+    /** Clears the KV cache and resets session counters; throws [IllegalStateException] if closed. */
     public fun reset() {
         withSessionHandle { ptr ->
             native.resetSession(ptr)
@@ -76,14 +67,8 @@ public class AegonSession internal constructor(
     }
 
     /**
-     * Attaches a native MTP / draft model directory (for example Gemma 4 Assistant or Qwen3.5 MTP)
-     * to accelerate decoding, or passes `null` / blank string to detach an existing draft model.
-     *
-     * Must be called before prefill or immediately after [reset].
-     *
-     * @param draftModelDir Directory containing the draft model files, or `null` to detach.
-     * @throws AegonException if `aegon_session_set_draft_model` returns an error status.
-     * @throws IllegalStateException if this session has been closed.
+     * Attaches a native MTP draft model directory, or passes `null`/blank to detach.
+     * Must be called before prefill or after [reset]. Throws [AegonException] on error.
      */
     public fun setDraftModel(draftModelDir: String?) {
         val normalized = draftModelDir?.takeIf { it.isNotEmpty() }
@@ -92,14 +77,7 @@ public class AegonSession internal constructor(
         }
     }
 
-    /**
-     * Prefills [tokens] into the session KV cache.
-     *
-     * @param tokens Token IDs obtained from [AegonModel.tokenize].
-     * @throws AegonContextFullException if the tokens exceed the session's maximum context length.
-     * @throws AegonException on any other native error.
-     * @throws IllegalStateException if this session has been closed.
-     */
+    /** Prefills [tokens] into the KV cache; throws [AegonContextFullException] or [AegonException]. */
     public fun prefill(tokens: IntArray) {
         withSessionHandle { ptr ->
             native.prefill(ptr, tokens)
@@ -107,16 +85,8 @@ public class AegonSession internal constructor(
     }
 
     /**
-     * Tokenizes and prefills a multimodal [prompt] containing [AEGON_IMAGE_MARKER] placeholders
-     * together with [images].
-     *
-     * The number of [AEGON_IMAGE_MARKER] occurrences in [prompt] must equal `images.size`.
-     *
-     * @param prompt Prompt text containing one [AEGON_IMAGE_MARKER] per image in order.
-     * @param images Decoded RGB images (may be empty for a text-only prefill).
-     * @throws AegonContextFullException if the prompt + image tokens exceed the context length.
-     * @throws AegonException if the model has no vision encoder or any native error occurs.
-     * @throws IllegalStateException if this session has been closed.
+     * Tokenizes and prefills [prompt] with [images]; [AEGON_IMAGE_MARKER] count must equal `images.size`.
+     * @throws AegonContextFullException if context is exceeded, or [AegonException] on native error.
      */
     public fun prefillMultimodal(prompt: String, images: List<AegonImage>) {
         withSessionHandle { ptr ->
@@ -132,31 +102,13 @@ public class AegonSession internal constructor(
         }
     }
 
-    /**
-     * Decodes a single next token from the current session state.
-     *
-     * @return The sampled next vocabulary token ID.
-     * @throws AegonContextFullException if the KV cache is full.
-     * @throws AegonException on any other native error.
-     * @throws IllegalStateException if this session has been closed.
-     */
+    /** Decodes and returns the next vocabulary token ID; throws [AegonContextFullException] or [AegonException]. */
     public fun decodeStep(): Int = withSessionHandle { ptr -> native.decodeStep(ptr) }
 
     /**
-     * Prefills [prompt] and streams up to [maxNewTokens] generated tokens to [callback].
-     *
-     * Multibyte UTF-8 characters split across tokens are automatically assembled before invoking
-     * [callback]. Returning `true` from [callback] or calling [cancel] from another thread stops
-     * generation cooperatively on the next token boundary.
-     *
-     * @param prompt Prompt text to prefill.
-     * @param maxNewTokens Maximum number of new tokens to decode (must be `>= 0`).
-     * @param callback Token listener receiving decoded UTF-8 pieces.
-     * @return `true` if generation stopped early via [callback] or [cancel], `false` if it
-     *   finished naturally (EOS or [maxNewTokens] reached).
-     * @throws AegonContextFullException if the context limit is reached.
-     * @throws AegonException on any other native error.
-     * @throws IllegalStateException if this session has been closed.
+     * Prefills [prompt] and streams up to [maxNewTokens] tokens to [callback].
+     * @return `true` if stopped early via [callback] or [cancel], `false` on EOS or token limit.
+     * @throws AegonContextFullException if context is exceeded, or [AegonException] on native error.
      */
     public fun generate(
         prompt: String,
@@ -177,20 +129,9 @@ public class AegonSession internal constructor(
     }
 
     /**
-     * Prefills a multimodal [prompt] with [images] and streams up to [maxNewTokens] generated
-     * tokens to [callback].
-     *
-     * Place one [AEGON_IMAGE_MARKER] in [prompt] for each entry in [images], in order.
-     * [images] may be empty for text-only generation.
-     *
-     * @param prompt Prompt text containing [AEGON_IMAGE_MARKER] placeholders matching [images].
-     * @param images Decoded RGB images (may be empty).
-     * @param maxNewTokens Maximum number of new tokens to decode (must be `>= 0`).
-     * @param callback Token listener receiving decoded UTF-8 pieces.
-     * @return `true` if generation stopped early via [callback] or [cancel], `false` otherwise.
-     * @throws AegonContextFullException if the context limit is reached.
-     * @throws AegonException if the model has no vision encoder or any native error occurs.
-     * @throws IllegalStateException if this session has been closed.
+     * Prefills multimodal [prompt] with [images] and streams up to [maxNewTokens] tokens to [callback].
+     * Marker count must equal `images.size` (`images` may be empty).
+     * @return `true` if stopped early via [callback] or [cancel], `false` otherwise.
      */
     public fun generateWithImages(
         prompt: String,
@@ -216,12 +157,7 @@ public class AegonSession internal constructor(
         }
     }
 
-    /**
-     * Thread-safe cooperative cancellation for an in-flight [generate] or [generateWithImages] call.
-     *
-     * Safe to invoke from any thread (for example the UI thread) even if no generation is active
-     * or after [close] has been called.
-     */
+    /** Thread-safe cooperative cancellation for an active generation; safe even when idle or closed. */
     public fun cancel() {
         activeCancelFlag.get()?.set(true)
         val ptr = synchronized(stateLock) {
@@ -236,36 +172,18 @@ public class AegonSession internal constructor(
         }
     }
 
-    /**
-     * Returns cumulative prefill and decode statistics for this session (`aegon_session_get_stats`).
-     *
-     * @throws AegonException if the native call fails.
-     * @throws IllegalStateException if this session has been closed.
-     */
+    /** Returns cumulative prefill and decode statistics; throws [AegonException] or [IllegalStateException]. */
     public fun getStats(): AegonStats = withSessionHandle { ptr -> native.getStats(ptr).toPublic() }
 
-    /**
-     * Returns cumulative speculative decoding statistics (`aegon_session_get_spec_stats`).
-     *
-     * @throws AegonException if the native call fails.
-     * @throws IllegalStateException if this session has been closed.
-     */
+    /** Returns cumulative speculative decoding statistics; throws [AegonException] or [IllegalStateException]. */
     public fun getSpecStats(): AegonSpecStats =
         withSessionHandle { ptr -> native.getSpecStats(ptr).toPublic() }
 
-    /**
-     * Returns cumulative vision encoder statistics (`aegon_session_get_vision_stats`).
-     *
-     * @throws AegonException if the native call fails.
-     * @throws IllegalStateException if this session has been closed.
-     */
+    /** Returns cumulative vision encoder statistics; throws [AegonException] or [IllegalStateException]. */
     public fun getVisionStats(): AegonVisionStats =
         withSessionHandle { ptr -> native.getVisionStats(ptr).toPublic() }
 
-    /**
-     * Signals cancellation and destroys the underlying `aegon_session_t` handle once no native
-     * call is in flight. Safe to call multiple times or concurrently with an active call.
-     */
+    /** Cancels active work and destroys the session once idle; idempotent and thread-safe. */
     override fun close() {
         activeCancelFlag.get()?.set(true)
         var ptrToCancel = 0L
@@ -279,8 +197,6 @@ public class AegonSession internal constructor(
                 nativeHandle = 0L
                 ptrToDestroy = ptr
             } else {
-                // Pin the handle while signaling cancelGeneration so a concurrently finishing call
-                // cannot destroy it until both the active call and cancelGeneration have returned.
                 inFlight += 1
                 ptrToCancel = ptr
             }
@@ -352,14 +268,7 @@ public class AegonSession internal constructor(
     }
 
     public companion object {
-        /**
-         * Creates a new [AegonSession] for [model].
-         *
-         * @param model Open [AegonModel] instance.
-         * @param options Session context length and sampling options.
-         * @throws AegonException if `aegon_session_create` fails.
-         * @throws IllegalStateException if [model] has been closed.
-         */
+        /** Creates an [AegonSession] for [model]; throws [AegonException] or [IllegalStateException] if closed. */
         @JvmStatic
         @JvmOverloads
         public fun create(

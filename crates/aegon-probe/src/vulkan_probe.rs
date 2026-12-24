@@ -121,7 +121,7 @@ struct VkPhysicalDeviceProperties {
     device_type: u32,
     device_name: [c_char; 256],
     pipeline_cache_uuid: [u8; 16],
-    limits_raw: [u8; 504],
+    limits_raw: [u64; 63],
     sparse_raw: [u8; 20],
 }
 
@@ -131,6 +131,30 @@ struct VkPhysicalDeviceProperties2 {
     p_next: *mut c_void,
     properties: VkPhysicalDeviceProperties,
 }
+
+const _: () = {
+    assert!(
+        std::mem::offset_of!(VkPhysicalDeviceProperties, device_name) == 20,
+        "VkPhysicalDeviceProperties.device_name must be at offset 20"
+    );
+    assert!(
+        std::mem::offset_of!(VkPhysicalDeviceProperties, pipeline_cache_uuid) == 276,
+        "VkPhysicalDeviceProperties.pipeline_cache_uuid must be at offset 276"
+    );
+    assert!(
+        std::mem::offset_of!(VkPhysicalDeviceProperties, limits_raw) == 296,
+        "VkPhysicalDeviceProperties.limits_raw must be at the C ABI offset 296"
+    );
+    assert!(
+        std::mem::size_of::<VkPhysicalDeviceProperties>() == 824,
+        "the driver writes 824 bytes into VkPhysicalDeviceProperties"
+    );
+    #[cfg(target_pointer_width = "64")]
+    assert!(
+        std::mem::offset_of!(VkPhysicalDeviceProperties2, properties) == 16,
+        "VkPhysicalDeviceProperties2.properties must be at offset 16 on LP64"
+    );
+};
 
 #[repr(C)]
 struct VkPhysicalDeviceSubgroupProperties {
@@ -916,7 +940,10 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
     );
     let read_u32 = |off: usize| -> u32 {
         // 4 bytes of alignment padding between pipeline_cache_uuid (off 292) and VkPhysicalDeviceLimits (8B aligned at 296)
-        u32::from_ne_bytes(props2.properties.limits_raw[off + 4..off + 8].try_into().unwrap())
+        (props2.properties.limits_raw[off / 8].to_ne_bytes()[off % 8..off % 8 + 4])
+            .try_into()
+            .map(u32::from_ne_bytes)
+            .unwrap()
     };
     let max_ssbo = read_u32(28);
     let max_push = read_u32(32);

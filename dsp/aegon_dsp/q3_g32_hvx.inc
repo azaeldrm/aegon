@@ -1302,6 +1302,7 @@ static void run_q3_g32_gemv_udma_slice(uint32_t tid) {
     uint32_t max_lo2_rows = (64u * 1024u) / lo2_stride;
     uint32_t max_hi1_rows = (32u * 1024u) / hi1_stride;
     uint32_t max_sc_rows  = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
+    _Static_assert(64u * 1024u + 32u * 1024u + 31u * 1024u + 1024u <= UDMA_SLOT_BYTES, "Q3 UDMA VTCM slot partition plus 1024B scale tail exceeds UDMA_SLOT_BYTES");
     uint32_t tile_rows = max_lo2_rows < max_hi1_rows ? max_lo2_rows : max_hi1_rows;
     if (max_sc_rows < tile_rows) tile_rows = max_sc_rows;
     uint32_t tile_cap = jb->udma_tile_cap ? jb->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
@@ -4190,6 +4191,7 @@ static void run_q3_gemm_batch_udma_slice(uint32_t tid) {
     uint32_t max_lo2_rows = (64u * 1024u) / lo2_stride;
     uint32_t max_hi1_rows = (32u * 1024u) / hi1_stride;
     uint32_t max_sc_rows  = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
+    _Static_assert(64u * 1024u + 32u * 1024u + 31u * 1024u + 1024u <= UDMA_SLOT_BYTES, "Q3 UDMA VTCM slot partition plus 1024B scale tail exceeds UDMA_SLOT_BYTES");
     uint32_t tile_rows = max_lo2_rows < max_hi1_rows ? max_lo2_rows : max_hi1_rows;
     if (max_sc_rows < tile_rows) tile_rows = max_sc_rows;
     uint32_t tile_cap = jb->udma_tile_cap ? jb->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;

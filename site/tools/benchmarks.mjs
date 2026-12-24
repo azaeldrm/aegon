@@ -40,16 +40,22 @@ ${KINDS.map(bars).join("\n")}${m.note ? `\n            <p class="nb">${esc(m.not
         </details>`;
 };
 
-const START = "<!-- benchmarks: written by tools/benchmarks.mjs -->", END = "<!-- /benchmarks -->";
+const OPEN = '<div class="speeds" data-benchmarks>';
 const html = fs.readFileSync(page, "utf8");
-const from = html.indexOf(START), to = html.indexOf(END);
-if (from < 0 || to < from) throw new Error("index.html has lost its benchmarks markers");
-const next = `${html.slice(0, from)}${START}
-      <div class="speeds">
+const from = html.indexOf(OPEN);
+if (from < 0) throw new Error("index.html has lost its benchmarks container");
+const divTag = /<\/?div\b[^>]*>/g;
+divTag.lastIndex = from;
+let depth = 0, to = -1;
+for (let m; (m = divTag.exec(html));) {
+  depth += m[0].startsWith("</") ? -1 : 1;
+  if (depth === 0) { to = divTag.lastIndex; break; }
+}
+if (to < 0) throw new Error("index.html has an unclosed benchmarks container");
+const next = `${html.slice(0, from)}${OPEN}
         <div class="hd" aria-hidden="true"><span></span><span>Prefill</span><span>Decode</span></div>
 ${models.map(row).join("\n")}
-      </div>
-      ${html.slice(to)}`;
+      </div>${html.slice(to)}`;
 
 if (process.argv.includes("--check")) {
   if (next !== html) { console.error("index.html is out of date: run node site/tools/benchmarks.mjs"); process.exit(1); }

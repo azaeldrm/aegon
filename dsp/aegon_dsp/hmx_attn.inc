@@ -1,6 +1,5 @@
-// ============================================================================
 // Clean-Room Hexagon v75 FP16 HMX Prefill GQA Attention for Q8_G32 KV Cache
-//
+
 // HMX provenance:
 //   All HMX tile layouts and instruction sequences come exclusively from public
 //   clean-room sources (no proprietary vendor SDK headers were read or used):
@@ -10,7 +9,7 @@
 //   - HMX execution primitives (`hmx_f16_mul_tiles`, `hmx_wait_tile`, op lock)
 //     reused from `dsp/aegon_dsp/hmx_f16.inc` (upstream LLVM a3d24e4a,
 //     Apache-2.0).
-//
+
 // Scope:
 //   Gemma 4 prefill Method 13 HMX body (`run_gemma4_slab_batch_hmx_body`) with
 //   Q8_G32 KV cache (`kv_fmt == KV_FMT_Q8`), `batch >= 16`, HMX ready, and
@@ -43,7 +42,6 @@
 //                       <= 1024 * 1.0 * 31.75 = 32512 < 65504 (FP16 max).
 //      Output accumulation multiplies O_norm by (v_chunk_scale / 127.0f) in f32
 //      and writes directly into attn_b (0 extra output accumulation RAM).
-// ============================================================================
 
 #ifndef AEGON_HMX_ATTN_INC
 #define AEGON_HMX_ATTN_INC
@@ -71,6 +69,10 @@ static int32_t  g_hmx_attn_tile_min[HMX_ATTN_MAX_CHUNK / 32u]  __attribute__((al
 static int32_t  g_hmx_attn_tile_max[HMX_ATTN_MAX_CHUNK / 32u]  __attribute__((aligned(128)));
 static uint8_t  g_hmx_attn_tile_full[HMX_ATTN_MAX_CHUNK / 32u] __attribute__((aligned(128)));
 static uint32_t g_hmx_attn_thr_max[MAX_WORKERS][16] __attribute__((aligned(128))); // [tid][0]=k_max_h, [tid][1]=v_max_h
+_Static_assert((HMX_ATTN_MAX_Q_ROWS & 31u) == 0u && (HMX_ATTN_MAX_CHUNK & 31u) == 0u, "HMX attention block/chunk limits must be multiples of 32");
+_Static_assert(HMX_ATTN_MAX_CHUNK / 32u <= sizeof(((hmx_thr_scratch_t *)0)->trans_a) / sizeof(HVX_Vector), "HMX_ATTN_MAX_CHUNK tiles exceed hmx_thr_scratch_t.trans_a");
+_Static_assert(HMX_ATTN_MAX_CHUNK / 32u <= sizeof(((hmx_thr_scratch_t *)0)->trans_b) / sizeof(HVX_Vector), "HMX_ATTN_MAX_CHUNK tiles exceed hmx_thr_scratch_t.trans_b");
+_Static_assert(sizeof(g_hmx_attn_thr_max[0]) == 64u, "g_hmx_attn_thr_max row stride must be 64B cache line to avoid false sharing");
 
 typedef struct {
     const float    *q_buf;       // [batch, n_heads, hd]

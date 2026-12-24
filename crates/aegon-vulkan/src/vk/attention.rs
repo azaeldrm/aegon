@@ -347,3 +347,40 @@ impl VkContext {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attn_q8_spec_gh_never_selects_8_and_fits_pipeline_table() {
+        for g in [0u32, 1, 2, 3, 4, 5, 6, 8, 12, 16, 32, u32::MAX] {
+            for hpw in [0u32, 1, 2, 3, 4, 8, 16, u32::MAX] {
+                let (row, spec_gh) = attn_q8_spec_gh(g, hpw);
+                assert!(row < 3, "row {row} out of bounds for p_attn_q8_new[3][4]");
+                assert!(
+                    matches!(spec_gh, 1 | 2 | 4),
+                    "spec_gh must be 1, 2, or 4 (never 8 on Adreno 750), got {spec_gh} for g={g}, hpw={hpw}"
+                );
+                assert_eq!(spec_gh, [1, 2, 4][row]);
+            }
+        }
+    }
+
+    #[test]
+    fn attn_q8_spec_hd_and_splits_respect_scratch_limits() {
+        for &(hd, expected_col) in &[(64u32, 0usize), (128, 1), (256, 2), (512, 3)] {
+            assert_eq!(attn_q8_spec_hd(hd), Some(expected_col));
+        }
+        for bad_hd in [0u32, 32, 96, 192, 1024] {
+            assert_eq!(attn_q8_spec_hd(bad_hd), None);
+        }
+        for n in [0u32, 1, 63, 64, 65, 128, 512, 2048, 65536] {
+            let s = attn_q8_splits(n, ATTN_Q8_SPLIT_MIN, ATTN_Q8_MAX_SPLIT);
+            assert!(
+                (1..=ATTN_Q8_MAX_SPLIT).contains(&s),
+                "split count {s} exceeds ATTN_Q8_MAX_SPLIT={ATTN_Q8_MAX_SPLIT} for n={n}"
+            );
+        }
+    }
+}

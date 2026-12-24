@@ -29,8 +29,13 @@ static uint32_t vote_turbo_power(void) {
         uint8_t  set_latency;          // +34
         int32_t  latency;              // +36
     } hap_req_bw_t;
+    _Static_assert(__builtin_offsetof(hap_req_bw_t, set_mips) == 8u, "HAP_power_set_mips_bw set_mips must be at offset +8");
+    _Static_assert(__builtin_offsetof(hap_req_bw_t, mipsPerThread) == 12u, "HAP_power_set_mips_bw mipsPerThread must be at offset +12");
+    _Static_assert(__builtin_offsetof(hap_req_bw_t, mipsTotal) == 16u, "HAP_power_set_mips_bw mipsTotal must be at offset +16");
+    _Static_assert(__builtin_offsetof(hap_req_bw_t, set_bus_bw) == 20u, "HAP_power_set_mips_bw set_bus_bw must be at offset +20");
     _Static_assert(__builtin_offsetof(hap_req_bw_t, bwBytePerSec) == 24, "HAP_power_set_mips_bw bwBytePerSec must be at offset +24");
     _Static_assert(__builtin_offsetof(hap_req_bw_t, busbwUsagePercentage) == 32, "HAP_power_set_mips_bw busbwUsagePercentage must be at offset +32");
+    _Static_assert(__builtin_offsetof(hap_req_bw_t, set_latency) == 34u, "HAP_power_set_mips_bw set_latency must be at offset +34");
     _Static_assert(__builtin_offsetof(hap_req_bw_t, latency) == 36, "HAP_power_set_mips_bw latency must be at offset +36");
 
     hap_req_bw_t req_bw;
@@ -65,6 +70,14 @@ static uint32_t vote_turbo_power(void) {
         uint32_t max_corner;       // +36
         uint32_t _extra[16];
     } hap_req_dcvs_v2_t;
+    _Static_assert(__builtin_offsetof(hap_req_dcvs_v2_t, dcvs_enable) == 8u, "HAP_power_set_DCVS_v2 dcvs_enable must be at offset +8");
+    _Static_assert(__builtin_offsetof(hap_req_dcvs_v2_t, dcvs_option) == 12u, "HAP_power_set_DCVS_v2 dcvs_option must be at offset +12");
+    _Static_assert(__builtin_offsetof(hap_req_dcvs_v2_t, set_latency) == 16u, "HAP_power_set_DCVS_v2 set_latency must be at offset +16");
+    _Static_assert(__builtin_offsetof(hap_req_dcvs_v2_t, latency) == 20u, "HAP_power_set_DCVS_v2 latency must be at offset +20");
+    _Static_assert(__builtin_offsetof(hap_req_dcvs_v2_t, set_dcvs_params) == 24u, "HAP_power_set_DCVS_v2 set_dcvs_params must be at offset +24");
+    _Static_assert(__builtin_offsetof(hap_req_dcvs_v2_t, target_corner) == 28u, "HAP_power_set_DCVS_v2 target_corner must be at offset +28");
+    _Static_assert(__builtin_offsetof(hap_req_dcvs_v2_t, min_corner) == 32u, "HAP_power_set_DCVS_v2 min_corner must be at offset +32");
+    _Static_assert(__builtin_offsetof(hap_req_dcvs_v2_t, max_corner) == 36u, "HAP_power_set_DCVS_v2 max_corner must be at offset +36");
     hap_req_dcvs_v2_t req_dcvs;
     __builtin_memset(&req_dcvs, 0, sizeof(req_dcvs));
     req_dcvs.type = 6u;
@@ -146,6 +159,8 @@ static uint64_t udma_apply_init_flags(uint32_t udma_flags) {
 
 // DDR-resident UDMA descriptor pool (4 threads x 16 slots x 32 B), 64B aligned so threads never share a cache line.
 static udma_desc_slot_t g_udma_desc_ddr[4u * UDMA_DESC_SLOTS_PER_THR] __attribute__((aligned(64)));
+_Static_assert((UDMA_DESC_SLOTS_PER_THR * sizeof(udma_desc_slot_t)) % 64u == 0u, "per-thread UDMA descriptor slice must be 64B cache-line aligned");
+_Static_assert(sizeof(g_udma_desc_ddr) == (size_t)MAX_WORKERS * UDMA_DESC_SLOTS_PER_THR * sizeof(udma_desc_slot_t), "g_udma_desc_ddr must cover all workers");
 
 static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 1 || n_out < 1 || pra[0].buf.nLen < 8 || pra[n_in].buf.nLen < 32) return -1;

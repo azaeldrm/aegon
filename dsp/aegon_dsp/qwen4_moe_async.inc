@@ -194,6 +194,7 @@ typedef struct {
 
 _Static_assert(sizeof(qwen4_layer_desc_t) == 312u, "qwen4_layer_desc_t ABI size mismatch");
 _Static_assert(sizeof(qwen4_prefill_desc_t) == 372u, "qwen4_prefill_desc_t ABI size mismatch");
+_Static_assert(__builtin_offsetof(qwen4_prefill_desc_t, layer) == 60u, "qwen4_prefill_desc_t layer offset mismatch");
 
 #define Q4P_FLAG_EXP_Q4_STRIPE    (1u << 6)
 #define Q4P_FLAG_EXP_Q3_STRIPE    (1u << 7)
@@ -218,6 +219,16 @@ _Static_assert(sizeof(qwen4_prefill_desc_t) == 372u, "qwen4_prefill_desc_t ABI s
 #define Q4P_OFF_SCRATCH     (1700u * 1024u)
 #define Q4P_Q2G_TOK_STRIDE  2432u // 4*512 (xq0..3) + 128 (sc) + 256 (sum or sum_e+sum_o)
 #define Q4P_Q3G_TOK_STRIDE  2688u // 4*512 (xq0..3) + 128 (sc) + 256 (sum_x3) + 256 (sum_x7)
+_Static_assert((Q4P_OFF_H_STREAMS & 127u) == 0u && (Q4P_OFF_MIXED_IN & 127u) == 0u && (Q4P_OFF_SHEXP_OUT & 127u) == 0u && (Q4P_OFF_FFN_INJ & 127u) == 0u && (Q4P_OFF_Q2G_TABLE & 127u) == 0u && (Q4P_OFF_Q3G_TABLE & 127u) == 0u && (Q4P_OFF_SCRATCH & 127u) == 0u, "Q4P L2 offsets must be 128B aligned");
+_Static_assert(Q4P_OFF_H_STREAMS + Q4_PREFILL_MAX_B * 8192u * sizeof(float) <= Q4P_OFF_MIXED_IN, "Q4P L2 overlap: h_streams -> mixed_in");
+_Static_assert(Q4P_OFF_MIXED_IN + Q4_PREFILL_MAX_B * 2048u * sizeof(float) <= Q4P_OFF_SHEXP_OUT, "Q4P L2 overlap: mixed_in -> shexp_out");
+_Static_assert(Q4P_OFF_SHEXP_OUT + Q4_PREFILL_MAX_B * 2048u * sizeof(float) <= Q4P_OFF_FFN_INJ, "Q4P L2 overlap: shexp_out -> ffn_inj");
+_Static_assert(Q4P_OFF_FFN_INJ + Q4_PREFILL_MAX_B * 4u * sizeof(float) <= Q4P_OFF_Q2G_TABLE, "Q4P L2 overlap: ffn_inj -> q2g_table");
+_Static_assert(Q4P_OFF_Q2G_TABLE + Q4_PREFILL_MAX_B * Q4P_Q2G_TOK_STRIDE <= Q4P_OFF_Q3G_TABLE, "Q4P L2 overlap: q2g_table -> q3g_table");
+_Static_assert(Q4P_OFF_Q3G_TABLE + Q4_PREFILL_MAX_B * Q4P_Q3G_TOK_STRIDE <= Q4P_OFF_SCRATCH, "Q4P L2 overlap: q3g_table -> scratch");
+_Static_assert(Q4P_OFF_SCRATCH < sizeof(g_prefill_l2), "Q4P_OFF_SCRATCH exceeds g_prefill_l2");
+_Static_assert(Q4P_Q2G_TOK_STRIDE == Q4P_MOE_Q2G_TOK_STRIDE && Q4P_Q3G_TOK_STRIDE == Q4P_MOE_Q3G_TOK_STRIDE, "Q4P activation table strides must match skel_expert_jobs.inc");
+_Static_assert((Q4P_Q2G_TOK_STRIDE & 127u) == 0u && (Q4P_Q3G_TOK_STRIDE & 127u) == 0u, "Q4P activation table strides must be 128B aligned");
 
 static inline size_t q4p_align128(size_t x) {
     return (x + 127u) & ~((size_t)127u);

@@ -16,3 +16,6 @@ aegon-core = { path = "../aegon-core" }
 aegon-cpu = { path = "../aegon-cpu" }
 aegon-hexagon = { path = "../aegon-hexagon" }
 aegon-vulkan = { path = "../aegon-vulkan" }
+
+[lints]
+workspace = true

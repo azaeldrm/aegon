@@ -1,10 +1,6 @@
 package dev.aegoninfer.aegon
 
-/**
- * Native status codes returned by the Aegon C ABI.
- *
- * Maps 1:1 to `aegon_status_t` in `include/aegon.h`.
- */
+/** Native status codes returned by the Aegon C ABI. */
 public enum class AegonStatus(
     /** Underlying native `aegon_status_t` integer value. */
     public val nativeCode: Int,
@@ -35,19 +31,12 @@ public enum class AegonStatus(
     ;
 
     public companion object {
-        /**
-         * Resolves a native `aegon_status_t` code to its [AegonStatus] entry,
-         * or returns `null` if [code] is unrecognized.
-         */
+        /** Returns the [AegonStatus] for [code], or `null` if unrecognized. */
         @JvmStatic
         public fun fromNativeCodeOrNull(code: Int): AegonStatus? =
             entries.firstOrNull { it.nativeCode == code }
 
-        /**
-         * Resolves a native `aegon_status_t` code to its [AegonStatus] entry.
-         *
-         * @throws IllegalArgumentException if [code] does not match a known status code.
-         */
+        /** Returns the [AegonStatus] for [code]; throws [IllegalArgumentException] if unknown. */
         @JvmStatic
         public fun fromNativeCode(code: Int): AegonStatus =
             fromNativeCodeOrNull(code)

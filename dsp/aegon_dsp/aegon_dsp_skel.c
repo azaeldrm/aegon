@@ -29,6 +29,11 @@ typedef union {
     uint32_t h;
     uint64_t h64;
 } remote_arg;
+#ifdef __hexagon__
+_Static_assert(sizeof(remote_buf) == 8u, "Hexagon ILP32 remote_buf ABI must be 8 bytes");
+_Static_assert(__builtin_offsetof(remote_buf, nLen) == 4u, "Hexagon ILP32 remote_buf.nLen offset mismatch");
+_Static_assert(sizeof(remote_arg) == 8u, "Hexagon ILP32 remote_arg ABI must be 8 bytes");
+#endif
 
 #define REMOTE_SCALARS_METHOD(sc)   (((sc) >> 24) & 0x1fu)
 #define REMOTE_SCALARS_INBUFS(sc)   (((sc) >> 16) & 0xffu)

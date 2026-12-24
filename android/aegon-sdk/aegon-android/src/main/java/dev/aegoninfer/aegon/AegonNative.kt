@@ -1,9 +1,5 @@
 package dev.aegoninfer.aegon
 
-/**
- * Raw `aegon_stats_t` container instantiated directly from `libaegon_jni.so`.
- * Constructor descriptor MUST remain `(IIDIDJ)V`.
- */
 internal data class NativeStats(
     val activeBackend: Int,
     val prefillTokens: Int,
@@ -22,10 +18,6 @@ internal data class NativeStats(
     )
 }
 
-/**
- * Raw `aegon_spec_stats_t` container instantiated directly from `libaegon_jni.so`.
- * Constructor descriptor MUST remain `(JJJJJJJDDD)V`.
- */
 internal data class NativeSpecStats(
     val ngramRounds: Long,
     val ngramDrafted: Long,
@@ -52,10 +44,6 @@ internal data class NativeSpecStats(
     )
 }
 
-/**
- * Raw `aegon_vision_stats_t` container instantiated directly from `libaegon_jni.so`.
- * Constructor descriptor MUST remain `(IIDDI)V`.
- */
 internal data class NativeVisionStats(
     val images: Int,
     val imageTokens: Int,
@@ -72,9 +60,6 @@ internal data class NativeVisionStats(
     )
 }
 
-/**
- * Internal abstraction over JNI methods so pure-Kotlin SDK orchestration can be unit tested on JVM.
- */
 internal interface AegonNativeBridge {
     fun getLastError(): String
     fun createEngine(
@@ -149,12 +134,8 @@ internal interface AegonNativeBridge {
     )
 }
 
-/**
- * Low-level JNI entry points bound to `libaegon_jni.so` and `libaegon.so`.
- */
 internal object AegonNative {
     init {
-        // Load libaegon.so first so its C ABI symbols resolve before libaegon_jni.so loads.
         System.loadLibrary("aegon")
         System.loadLibrary("aegon_jni")
     }

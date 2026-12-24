@@ -63,6 +63,34 @@ struct RemoteRpcControlLatency {
     latency: u32,
 }
 
+const _: () = {
+    assert!(
+        std::mem::size_of::<RemoteBuf>() == 2 * std::mem::size_of::<usize>(),
+        "FastRPC remote_buf must be two pointer-sized words"
+    );
+    assert!(
+        std::mem::offset_of!(RemoteBuf, pv) == 0
+            && std::mem::offset_of!(RemoteBuf, n_len) == std::mem::size_of::<usize>(),
+        "FastRPC remote_buf field offsets must match C ABI"
+    );
+    assert!(
+        std::mem::size_of::<RemoteArg>() == std::mem::size_of::<RemoteBuf>(),
+        "FastRPC remote_arg union size must match remote_buf"
+    );
+    assert!(
+        std::mem::size_of::<RemoteDspCapability>() == 12,
+        "FastRPC remote_dsp_capability size must be 12 bytes"
+    );
+    assert!(
+        std::mem::size_of::<RemoteRpcControlUnsignedModule>() == 8,
+        "FastRPC remote_rpc_control_unsigned_module size must be 8 bytes"
+    );
+    assert!(
+        std::mem::size_of::<RemoteRpcControlLatency>() == 8,
+        "FastRPC remote_rpc_control_latency size must be 8 bytes"
+    );
+};
+
 type FnRemoteHandleControl = unsafe extern "C" fn(u32, *mut c_void, u32) -> c_int;
 type FnRemoteSessionControl = unsafe extern "C" fn(u32, *mut c_void, u32) -> c_int;
 type FnRemoteHandle64Open = unsafe extern "C" fn(*const c_char, *mut u64) -> c_int;

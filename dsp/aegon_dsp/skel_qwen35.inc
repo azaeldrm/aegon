@@ -104,6 +104,8 @@ typedef struct {
 } qwen35_slab_desc_t;
 _Static_assert(sizeof(qwen35_slab_desc_t) == 88u + MAX_SLAB_LAYERS * 216u,
                "qwen35_slab_desc_t ABI size mismatch with Rust Qwen35SlabDesc");
+_Static_assert(__builtin_offsetof(qwen35_slab_desc_t, layers) == 88u,
+               "qwen35_slab_desc_t layers offset mismatch");
 
 static void hvx_f32_gemv_small(const float *mat, const float *x, uint32_t rows, uint32_t cols, float *out) {
     uint32_t n_vec = cols >> 5;
@@ -234,6 +236,7 @@ static void run_qwen35_slab_b1_body(
     float *mlp_down      = (float *)(vbase + 400u * 1024u); // 16 KB
     float *head_tmp      = (float *)(vbase + 416u * 1024u); //  4 KB
     float *scores        = (float *)(vbase + 420u * 1024u); // 256 KB (4 * 64 KB)
+    _Static_assert(420u * 1024u + 256u * 1024u <= sizeof(g_l2_scratch), "Qwen3.5 decode scratch exceeds g_l2_scratch");
     float alpha_buf[64], beta_buf[64];
 
     uint64_t acc_dn = 0, acc_attn = 0, acc_mlp = 0;

@@ -331,6 +331,11 @@ unsafe fn gemm_strip_avx2(
 ) {
     use std::arch::x86_64::*;
 
+    const _: () = assert!(
+        NR == 16,
+        "gemm_strip_avx2 accumulates two 8-lane AVX2 vectors so NR must equal 16"
+    );
+
     let mut r = 0usize;
     unsafe {
         if nr_valid == NR {

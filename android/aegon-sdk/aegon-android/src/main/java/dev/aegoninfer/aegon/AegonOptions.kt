@@ -1,10 +1,6 @@
 package dev.aegoninfer.aegon
 
-/**
- * Controls speculative decoding behavior for an [AegonEngine] or [AegonSession].
- *
- * Maps 1:1 to `aegon_speculative_mode_t` in `include/aegon.h`.
- */
+/** Controls speculative decoding behavior for an [AegonEngine] or [AegonSession]. */
 public enum class SpeculativeMode(public val nativeCode: Int) {
     /** Engine: fall back to read-only `AEGON_SPECULATIVE` env (else ON). Session: inherit engine setting. */
     DEFAULT(0),
@@ -14,23 +10,17 @@ public enum class SpeculativeMode(public val nativeCode: Int) {
     OFF(2),
 }
 
-/**
- * Configuration options for creating an [AegonEngine].
- *
- * The Hexagon DSP skeleton is bundled inside the SDK AAR and extracted automatically by
- * [AegonEngine.create]; callers never need to manage `dsp_lib_dir`.
- *
- * @property backend Preferred hardware execution backend (default: [Backend.AUTO]).
- * @property numThreads Number of CPU worker threads, or `0` for automatic selection.
- * @property maxContextLen Model-load context cap in tokens, or `0` for native default (8192, or 4096 for MoE models on Hexagon and Hybrid, reduced if the model allows less).
- * @property speculativeMode Engine-level speculative decoding mode (default: [SpeculativeMode.DEFAULT]).
- * @property vkCachePath Optional explicit Vulkan pipeline cache file path (`null` uses app cacheDir).
- */
+/** Configuration options for creating an [AegonEngine]. */
 public data class AegonEngineOptions @JvmOverloads constructor(
+    /** Preferred hardware execution backend. */
     public val backend: Backend = Backend.AUTO,
+    /** CPU worker thread count, or `0` for automatic selection. */
     public val numThreads: Int = 0,
+    /** Model-load context cap in tokens, or `0` for default (8192; 4096 for MoE on Hexagon/Hybrid). */
     public val maxContextLen: Int = 0,
+    /** Engine-level speculative decoding mode. */
     public val speculativeMode: SpeculativeMode = SpeculativeMode.DEFAULT,
+    /** Optional Vulkan pipeline cache file path (`null` uses app cache directory). */
     public val vkCachePath: String? = null,
 ) {
     init {
@@ -39,24 +29,19 @@ public data class AegonEngineOptions @JvmOverloads constructor(
     }
 }
 
-/**
- * Sampling and context configuration for an [AegonSession].
- *
- * Maps 1:1 to `aegon_session_opts_t` in `include/aegon.h`.
- *
- * @property maxContextLen Maximum KV-cache context length in tokens, or `0` for the native default (2048).
- * @property temperature Sampling temperature (`0.0f` selects greedy argmax decoding).
- * @property topP Nucleus sampling cumulative probability threshold in `[0.0f, 1.0f]` (e.g. `0.95f`).
- * @property topK Top-k sampling limit (`0` disables top-k filtering).
- * @property seed PRNG seed for stochastic sampling.
- * @property speculativeMode Session-level speculative mode ([SpeculativeMode.DEFAULT] inherits engine setting).
- */
+/** Sampling and context configuration for an [AegonSession]. */
 public data class AegonSessionOptions @JvmOverloads constructor(
+    /** Maximum KV-cache context length in tokens, or `0` for default (2048). */
     public val maxContextLen: Int = 0,
+    /** Sampling temperature (`0.0f` selects greedy decoding). */
     public val temperature: Float = 0.0f,
+    /** Nucleus sampling cumulative probability threshold in `[0.0f, 1.0f]`. */
     public val topP: Float = 0.95f,
+    /** Top-k sampling limit (`0` disables top-k filtering). */
     public val topK: Int = 64,
+    /** PRNG seed for stochastic sampling. */
     public val seed: Long = 0L,
+    /** Session-level speculative mode ([SpeculativeMode.DEFAULT] inherits engine setting). */
     public val speculativeMode: SpeculativeMode = SpeculativeMode.DEFAULT,
 ) {
     init {

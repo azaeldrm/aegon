@@ -2,25 +2,12 @@ package dev.aegoninfer.aegon
 
 import java.io.ByteArrayOutputStream
 
-/**
- * Stateful UTF-8 byte assembler for streaming token pieces.
- *
- * BPE tokenizers frequently split multibyte UTF-8 characters (such as CJK glyphs or 4-byte emoji)
- * across consecutive tokens. [Utf8PieceAssembler] buffers any valid-looking incomplete UTF-8
- * sequence at the tail of each piece until subsequent tokens complete it, while letting genuinely
- * invalid byte sequences advance immediately so streaming never stalls.
- */
 internal class Utf8PieceAssembler {
     private val pending = ByteArrayOutputStream()
 
-    /** Returns `true` if incomplete UTF-8 tail bytes are currently buffered. */
     val hasPendingBytes: Boolean
         get() = pending.size() > 0
 
-    /**
-     * Appends raw UTF-8 [bytes] and returns the longest complete UTF-8 prefix ready to emit.
-     * Returns an empty string if only an incomplete multibyte prefix is currently buffered.
-     */
     fun push(bytes: ByteArray): String {
         if (bytes.isEmpty() && pending.size() == 0) {
             return ""
@@ -41,10 +28,6 @@ internal class Utf8PieceAssembler {
         return emitted
     }
 
-    /**
-     * Flushes any trailing buffered bytes at end-of-stream (decoded with UTF-8 replacement
-     * characters if incomplete) and resets the internal buffer.
-     */
     fun flush(): String {
         if (pending.size() == 0) {
             return ""
@@ -54,7 +37,6 @@ internal class Utf8PieceAssembler {
         return String(remaining, Charsets.UTF_8)
     }
 
-    /** Discards any buffered bytes. */
     fun reset() {
         pending.reset()
     }
@@ -62,9 +44,6 @@ internal class Utf8PieceAssembler {
     internal companion object {
         private fun isContinuation(b: Int): Boolean = (b and 0xC0) == 0x80
 
-        /**
-         * Computes the length of the longest prefix of [data] ending on a complete UTF-8 boundary.
-         */
         fun completePrefixLength(data: ByteArray): Int {
             val len = data.size
             var i = 0
@@ -119,7 +98,6 @@ internal class Utf8PieceAssembler {
                         }
                     }
                     else -> {
-                        // Stray continuation byte or invalid lead byte: advance so decoder replaces.
                         i += 1
                     }
                 }

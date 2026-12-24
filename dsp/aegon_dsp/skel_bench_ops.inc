@@ -74,6 +74,7 @@ static int op_attn_fp16_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     float *q_buf    = (float *)(g_l2_scratch +   0u * 1024u); // 64 KB (up to 16384 f32)
     float *attn_out = (float *)(g_l2_scratch +  64u * 1024u); // 64 KB
     float *scores   = (float *)(g_l2_scratch + 128u * 1024u); // 256 KB (4 * 64 KB)
+    _Static_assert(128u * 1024u + 256u * 1024u <= sizeof(g_l2_scratch), "Method 17 attention bench scratch exceeds g_l2_scratch");
     __builtin_memcpy(q_buf, q_in, (size_t)n_heads * hd * sizeof(float));
 
     int locked = 0;

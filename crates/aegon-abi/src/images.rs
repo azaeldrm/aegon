@@ -24,6 +24,25 @@ pub struct AegonVisionStats {
     pub encoder_backend: AegonBackend,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<AegonImage>() == 24, "aegon_image_t size must be 24 on LP64");
+    assert!(std::mem::align_of::<AegonImage>() == 8, "aegon_image_t align must be 8 on LP64");
+    assert!(std::mem::offset_of!(AegonImage, rgb) == 0, "aegon_image_t.rgb offset");
+    assert!(std::mem::offset_of!(AegonImage, width) == 8, "aegon_image_t.width offset");
+    assert!(std::mem::offset_of!(AegonImage, height) == 12, "aegon_image_t.height offset");
+    assert!(std::mem::offset_of!(AegonImage, stride) == 16, "aegon_image_t.stride offset");
+    assert!(std::mem::offset_of!(AegonImage, max_tokens) == 20, "aegon_image_t.max_tokens offset");
+
+    assert!(std::mem::size_of::<AegonVisionStats>() == 32, "aegon_vision_stats_t size must be 32 on LP64");
+    assert!(std::mem::align_of::<AegonVisionStats>() == 8, "aegon_vision_stats_t align must be 8 on LP64");
+    assert!(std::mem::offset_of!(AegonVisionStats, images) == 0, "aegon_vision_stats_t.images offset");
+    assert!(std::mem::offset_of!(AegonVisionStats, image_tokens) == 4, "aegon_vision_stats_t.image_tokens offset");
+    assert!(std::mem::offset_of!(AegonVisionStats, encode_ms) == 8, "aegon_vision_stats_t.encode_ms offset");
+    assert!(std::mem::offset_of!(AegonVisionStats, load_ms) == 16, "aegon_vision_stats_t.load_ms offset");
+    assert!(std::mem::offset_of!(AegonVisionStats, encoder_backend) == 24, "aegon_vision_stats_t.encoder_backend offset");
+};
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_model_has_vision(model: *const AegonModel) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

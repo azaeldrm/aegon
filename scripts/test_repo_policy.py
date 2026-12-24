@@ -32,7 +32,7 @@ class OverlayOnly(policy.Repo):
     packaging_files = files
 
 
-PER_FILE_CHECKS = {"vendor-sdks", "hmx", "gradle-no-stop"}
+PER_FILE_CHECKS = {"vendor-sdks", "hmx", "gradle-no-stop", "comments"}
 
 
 class PolicyTest(unittest.TestCase):
@@ -344,6 +344,275 @@ class CommandLine(unittest.TestCase):
         self.assertIn("libcdsprpc.so: vendor SDK file", out)
         self.assertIn("libaegon_dsp_skel.so: Hexagon ELF32 library under jniLibs", out)
         self.assertIn("link: symlink", out)
+
+
+class Lexer(unittest.TestCase):
+    CASES = (
+        ("a.rs", 'let s = r#"// no "/* no */"#; // yes\n', ["// yes"]),
+        ("a.rs", "let c = '\"'; fn f<'a>(x: &'a str) {} /* a /* b */ c */ let e = '\\''; // y", ["/* a /* b */ c */", "// y"]),
+        ("a.rs", 'let s = br##"a"# // no"##; let b = b\'"\'; //! x\n', ["//! x"]),
+        ("a.c", 'char *s = "http://x"; char c = \'"\'; // y \\\n more\nint x;', ["// y \\\n more"]),
+        ("a.comp", "#define A 1 // y\nfloat f = 1.0 / 2.0; /* z */", ["// y", "/* z */"]),
+        ("a.cpp", 'auto s = R"x(// no )" )x"; int n = 1\'000\'000; // y', ["// y"]),
+        ("a.kt", 'val s = "a ${f("// no") /* y */} // no"; val r = """ // no "q" ${ x // z\n }"""', ["/* y */", "// z"]),
+        ("a.ts", 'const r = /[/*"]\\/\\/x/g; const q = a / b / c; // y', ["// y"]),
+        ("a.ts", "const t = `// no ${g(`/* no */`) /* y */} http://x`;", ["/* y */"]),
+        ("a.gradle", "def a = 'x//no'; def b = \"${c /* y */}//no\" // z", ["/* y */", "// z"]),
+        ("a.py", 's = "# no"\nx = f"{a!r} # no" # y\n', ["# y"]),
+        ("a.sh", "#!/bin/sh\necho ${#v} $# '# no' a#b # y\ncat <<EOF # z\n# no\nEOF\n", ["# y", "# z"]),
+        ("a.sh", 'n=$(( 1 << 2 )) # y\nx="$(echo "a" # z\n)"\ncat <<< "x" # w\n', ["# y", "# z", "# w"]),
+        ("a.yml", 'a: "x # no" # y\nurl: http://x#no\nb:\n  run: |\n    # z\n    echo "# no"\nc: |\n  # no\n', ["# y", "# z"]),
+        ("a.toml", 'a = "# no" # y\nb = """\n# no\n"""\n', ["# y"]),
+        ("CMakeLists.txt", 'set(a "# no") # y\n#[[ b\n c ]] add()', ["# y", "#[[ b\n c ]]"]),
+        ("a.css", "a { b: url(data:x/*no*/) } /* y */", ["/* y */"]),
+    )
+
+    def test_comments_are_told_from_strings(self):
+        for path, text, expected in self.CASES:
+            with self.subTest(path=path, text=text):
+                found = [text[t.start : t.end] for t in policy.tokens(path, text) if t.kind == policy.COMMENT]
+                self.assertEqual(found, expected)
+
+    def test_blanking_keeps_every_offset(self):
+        for path, text, _ in self.CASES:
+            with self.subTest(path=path, text=text):
+                code = policy.strip_comments(path, text)
+                self.assertEqual(len(code), len(text))
+                self.assertEqual(code.count("\n"), text.count("\n"))
+
+
+class Comments(PolicyTest):
+    KT = "android/aegon-sdk/aegon-android/src/main/java/dev/aegoninfer/aegon/PolicySample.kt"
+    TS = "bindings/expo-aegon/src/policySample.ts"
+    RS = "crates/aegon-core/src/policy_sample.rs"
+
+    def caught(self, path, text, expected):
+        self.assertCaught("comments", {path: text.encode()}, expected)
+
+    def clean(self, path, text):
+        self.assertClean("comments", {path: text.encode()})
+
+    def test_comments_are_rejected_in_every_language(self):
+        for path, text in (
+            (self.RS, "fn a() {} // note\n"),
+            (self.RS, "/// Docs.\nfn a() {}\n"),
+            (self.RS, "//! Docs.\nfn a() {}\n"),
+            (self.RS, "/* a /* b */ c */ fn a() {}\n"),
+            ("dsp/aegon_dsp/sample.inc", "int a; /* note */\n"),
+            ("shaders/vk_sample.comp", "void main() {} // note\n"),
+            ("apps/aegon-bench/app/src/main/java/dev/aegon/chat/S.kt", "/** Docs. */\nclass S\n"),
+            ("apps/aegon-bench/app/src/main/cpp/s.cpp", "int a; // note\n"),
+            ("apps/aegon-bench/app/build.gradle.kts", "// note\n"),
+            ("bindings/expo-aegon/android/build.gradle", "// note\n"),
+            ("bindings/expo-aegon/plugin/s.js", "/** Docs. */\nmodule.exports = 1;\n"),
+            ("site/tools/s.mjs", "const a = 1; // note\n"),
+            ("site/s.css", "/* note */\n"),
+            ("site/s.html", "<!-- note -->\n"),
+            ("scripts/s.sh", "#!/bin/sh\necho hi # note\n"),
+            ("scripts/s.py", "x = 1  # note\n"),
+            ("s.toml", "a = 1 # note\n"),
+            (".github/workflows/s.yml", "a: 1 # note\n"),
+            (".github/workflows/s.yml", "a:\n  run: |\n    # note\n    true\n"),
+            ("apps/aegon-bench/app/rules.pro", "# note\n"),
+        ):
+            with self.subTest(path=path, text=text):
+                self.caught(path, text, f"{path}:")
+
+    def test_docstrings_and_doc_attributes_are_rejected(self):
+        for text in ('"""Docs."""\n', 'def f():\n    """Docs."""\n', 'class A:\n    """Docs."""\n'):
+            with self.subTest(text):
+                self.caught("scripts/s.py", text, "docstring in internal code")
+        self.caught(self.RS, '#[doc = "Docs."]\nfn a() {}\n', "doc attribute")
+        self.clean(self.RS, '#[doc(hidden)]\nfn a() -> &str { "#[doc = 1]" }\n')
+
+    def test_shebang_and_strings_are_allowed(self):
+        self.clean("scripts/s.sh", "#!/usr/bin/env bash\necho '# text' \"${#a}\"\n")
+        self.clean("scripts/s.py", '#!/usr/bin/env python3\nx = """# text"""\n')
+        self.clean(self.RS, 'const A: &str = r#"// text "quoted" "#;\n')
+
+    def test_safety(self):
+        self.clean(self.RS, "// SAFETY: `p` is valid.\nlet a = unsafe { *p };\n")
+        self.clean(self.RS, "// SAFETY: `p` is valid\n// for reads.\nunsafe { *p };\n")
+        self.clean(self.RS, "// SAFETY: `p` is valid.\n#[inline]\npub unsafe fn a(p: *const u8) {}\n")
+        for text, expected in (
+            ("// SAFETY: fine.\nlet a = 1;\n", "not directly above unsafe"),
+            ("// SAFETY: fine.\n\nunsafe { a() };\n", "not directly above unsafe"),
+            ('// SAFETY: fine.\nlet a = "unsafe";\n', "not directly above unsafe"),
+            ("let a = unsafe { b() }; // SAFETY: fine.\n", "own line"),
+            ("// Note.\n// SAFETY: fine.\nunsafe { a() };\n", "comment"),
+            ("/// SAFETY: fine.\nunsafe fn a() {}\n", "comment"),
+            ("// SAFETY: see line 12.\nunsafe { a() };\n", "line number"),
+            ("// SAFETY: a\n" + "// b\n" * policy.SAFETY_MAX_LINES + "unsafe { a() };\n", "longer than"),
+        ):
+            with self.subTest(text):
+                self.caught(self.RS, text, expected)
+
+    def test_hmx_provenance(self):
+        note = "// HMX provenance: LLVM.\n// Public manual.\n"
+        self.clean("dsp/aegon_dsp/s.inc", note + "int a;\n")
+        self.caught("crates/aegon-cpu/src/s.rs", note, "comment 'HMX provenance")
+        self.caught("dsp/aegon_dsp/s.inc", note + "int a;\n// More.\n", "comment 'More.'")
+        self.caught("dsp/aegon_dsp/s.inc", note + "int a;\n" + note, "comment 'HMX provenance")
+
+    def test_api_docs_attached_to_public_declarations(self):
+        self.clean(self.KT, "/** File. */\npackage a\n\n/** Docs. */\n@Suppress(\"x\")\npublic class A {\n  /** Docs. */\n  fun b() {}\n}\n")
+        self.clean(self.KT, "package a\n\n/** Docs. */\nclass A private constructor(val b: Int) {\n  /** Docs. */\n  fun c() {}\n}\n")
+        self.clean(self.TS, "/** Docs. */\nexport interface A {\n  /** Docs. */\n  b?: number;\n}\n")
+        header = self.real.read(policy.HEADER)
+        for path, text, expected in (
+            (self.KT, "package a\n\n/** Docs. */\n\nclass A\n", "not directly above"),
+            (self.KT, "package a\n\n/** Docs. */\nprivate class A\n", "not public"),
+            (self.KT, "package a\n\n/** Docs. */\n@Keep\ninternal fun a() {}\n", "not public"),
+            (self.KT, "package a\n\ninternal class A {\n  /** Docs. */\n  fun b() {}\n}\n", "not public"),
+            (self.KT, "package a\n\nfun a() {\n  /** Docs. */\n  val b = 1\n}\n", "inside a function"),
+            (self.KT, "package a\n\nclass A // note\n", "use /** */"),
+            (self.KT, "package a\n\nval a = 1 /** Docs. */\n", "trailing"),
+            (self.TS, "const x = 1;\n/** Docs. */\n", "not directly above"),
+            (self.TS, "const x = 1;\n/* note */\nexport const a = 1;\n", "use /** */"),
+            (self.TS, "function a() {\n  /** Docs. */\n  const b = 1;\n}\n", "inside a function"),
+        ):
+            with self.subTest(text):
+                self.caught(path, text, expected)
+        self.assertCaught("comments", {policy.HEADER: (header + "\n/** Orphan. */\n").encode()}, "not directly above")
+
+    def test_api_docs_length(self):
+        def doc(lines):
+            return "/**\n" + " * a\n" * (lines - 2) + " */\n"
+
+        body = "export const a = 1;\n"
+        self.clean(self.TS, doc(policy.DOC_HEADER_MAX_LINES) + body + doc(policy.DOC_MAX_LINES) + body)
+        self.caught(self.TS, doc(policy.DOC_HEADER_MAX_LINES + 1) + body, "file header is")
+        self.caught(self.TS, body + doc(policy.DOC_MAX_LINES + 1) + body, "API doc is")
+
+    def test_api_docs_cannot_go_stale(self):
+        for text in (
+            "TODO: finish", "FIXME", "HACK", "XXX", "see line 123", "see lines 12-14", "Foo.kt#L45", "see gptq.rs:45",
+            "about 40 tok/s", "9 tokens/s", "2 GiB/s", "500 MB/s", "takes 12 ms", "takes 3us", "since 2025-11-02",
+            "in 2026-", "fixed in d2d168e",
+        ):
+            with self.subTest(text):
+                self.caught(self.TS, f"const x = 1;\n/** {text} */\nexport const a = 1;\n", "API doc contains a")
+        for text in ("Timeout in ms.", "Up to 4096 tokens.", "One of 0 or 1.", "The deadbeef pattern."):
+            with self.subTest(text):
+                self.clean(self.TS, f"const x = 1;\n/** {text} */\nexport const a = 1;\n")
+
+
+class Contracts(PolicyTest):
+    HEXAGON = "crates/aegon-hexagon/src/"
+    SDK = "android/aegon-sdk/aegon-android/"
+    EXPO = "bindings/expo-aegon/"
+    APP = "apps/aegon-bench/app/"
+    KOTLIN = "src/main/java/dev/aegoninfer/aegon/"
+    EXPO_NATIVE = "bindings/expo-aegon/android/src/main/java/expo/modules/aegon/AegonNative.kt"
+    APP_NATIVE = "apps/aegon-bench/app/src/main/java/dev/aegon/chat/engine/AegonNative.kt"
+
+    def tampered(self, check, cases):
+        for path, old, new, expected in cases:
+            with self.subTest(path=path, new=new):
+                self.assertCaught(check, self.edit(path, old, new), expected)
+
+    def test_c_abi_types(self):
+        self.tampered("c-abi-types", (
+            (policy.HEADER, "AEGON_ERR_CANCELLED     = -7", "AEGON_ERR_CANCELLED     = -8", "enum aegon_status_t"),
+            (policy.HEADER, "double prefill_ms;", "float prefill_ms;", "struct aegon_stats_t field prefill_ms"),
+            (policy.HEADER, "    uint64_t vtcm_bytes;\n", "", "struct aegon_stats_t"),
+            (policy.HEADER, "uint32_t *out_max_context", "uint64_t *out_max_context", "aegon_model_max_context takes"),
+            (policy.HEADER, "uint64_t aegon_trim_memory", "uint32_t aegon_trim_memory", "aegon_trim_memory returns"),
+            (policy.HEADER, "AEGON_TRIM_LEVEL_BACKGROUND  40", "AEGON_TRIM_LEVEL_BACKGROUND  50", "TRIM_LEVEL_BACKGROUND"),
+            ("crates/aegon-abi/src/types.rs", "pub prefill_ms: f64", "pub prefill_ms: f32", "struct aegon_stats_t"),
+        ))
+
+    def test_binding_mirrors(self):
+        self.tampered("binding-mirrors", (
+            (self.SDK + self.KOTLIN + "Backend.kt", "HYBRID(4)", "HYBRID(5)", "Backend is"),
+            (self.SDK + self.KOTLIN + "AegonStatus.kt", "ERR_IO(-2)", "ERR_IO(-3)", "AegonStatus is"),
+            (self.SDK + self.KOTLIN + "AegonOptions.kt", "OFF(2)", "OFF(3)", "SpeculativeMode is"),
+            (self.EXPO_NATIVE, "PACK_PROFILE_Q3_S = 2", "PACK_PROFILE_Q3_S = 3", "PACK_PROFILE_* is"),
+            (self.APP_NATIVE, "BACKEND_VULKAN = 3", "BACKEND_VULKAN = 2", "BACKEND_* is"),
+            (self.APP_NATIVE, "TRIM_LEVEL_COMPLETE = 80", "TRIM_LEVEL_COMPLETE = 60", "TRIM_LEVEL_COMPLETE must be 80"),
+            (self.EXPO + "src/index.ts", "Cancelled = -7", "Cancelled = -6", "AegonStatusCode is"),
+            (self.EXPO + "src/index.ts", "'<__aegon_image__>'", "'<image>'", "image marker differs"),
+        ))
+
+    def test_jni(self):
+        sdk, expo = self.SDK + "src/main/cpp/aegon_jni.cpp", self.EXPO + "android/src/main/cpp/aegon_jni.cpp"
+        self.tampered("jni", (
+            (expo, '"(IIDIDJ)V"', '"(IIDIJJ)V"', "NativeStats.<init> looks up"),
+            (sdk, '"onTokenBytes", "(I[B)Z"', '"onTokenBytes", "(J[B)Z"', "onTokenBytes looks up"),
+            (expo, "env->NewObject(", "env->NewStringUTF(", "breaks on 4-byte UTF-8"),
+            (self.SDK + "consumer-rules.pro", "<init>(int, int, double, double, int)", "<init>(int)", "no keep rule"),
+            (self.APP + "proguard-rules.pro", "-keep class dev.aegon.chat.engine.**", "-keep class dev.x.**", "no keep rule"),
+            (self.APP_NATIVE, 'loadLibrary("aegon")', 'loadLibrary("aegon_jni")', "must load aegon, then aegon_jni"),
+        ))
+
+    def test_dsp_abi(self):
+        moe = self.HEXAGON + "qwen4_moe_dsp/"
+        self.tampered("dsp-abi", (
+            (moe + "mod.rs", "Q4P_FLAG_IS_Q3G32: u32 = 1 << 9", "Q4P_FLAG_IS_Q3G32: u32 = 1 << 11", "Q4P_FLAG_IS_Q3G32 is 2048"),
+            (moe + "desc.rs", "size_of::<Qwen4LayerDesc>() == 312", "size_of::<Qwen4LayerDesc>() == 316", "Qwen4LayerDesc is 316"),
+            (self.HEXAGON + "lib.rs", "size_of::<DspTop2>() == 24", "size_of::<DspTop2>() == 32", "DspTop2 is 32 bytes"),
+            ("dsp/aegon_dsp/aegon_dsp_skel.c", "case 6:", "case 60:", "FastRPC method 6 is not handled"),
+            ("dsp/aegon_dsp/step_link.inc", "#endif", '#endif\nasm("dmsyncht");', "dmsyncht is privileged"),
+            ("dsp/aegon_dsp/skel_init.inc", "udma_desc_vtcm = g_udma_desc_ddr", "udma_desc_vtcm = base", "g_udma_desc_ddr"),
+            ("dsp/aegon_dsp/skel_qwen4_moe.inc", "Q4T_LAYERS, Q4T_COUNT", "Q4T_LAYERS, Q4T_NEW, Q4T_COUNT", "Q4T_* timers"),
+            ("crates/aegon-core/src/format.rs", "0 | 6 | 7 =>", "0 | 6 | 7 | 8 =>", "had_log2"),
+        ))
+
+    def test_shader_abi(self):
+        softcap, gemv = self.shader("vk_softcap"), self.shader("vk_q4_gemv")
+        push = "layout(push_constant) uniform Push {"
+        self.tampered("shader-abi", (
+            (gemv, push, push + "\n    uint extra;", "vk_q4_gemv is created with 3 bindings and 32 push bytes"),
+            (gemv, push, push + "\n    vec4 extra;", "must be uint, int or float"),
+            (gemv, push, push + "".join(f"\n    uint x{i};" for i in range(32)), "bytes of push constants"),
+            (gemv, "binding = 2", "binding = 9", "bindings [0, 1, 9]"),
+            (gemv, "local_size_x = 64", "local_size_x = 2048", "workgroup of"),
+            (softcap, "-20.0, 20.0", "-15.0, 15.0", "softcap formula"),
+            (self.shader("vk_vis_attn_f16"), push, push + "\n    uint pad;", "must equal vk_vis_attn_f32"),
+            (self.shader("vk_moe_topk"), "void main() {", "void main() {\n    subgroupAdd(1);", "subgroup operations"),
+            (self.shader("vk_kv_import_q8"), "void main() {", "void main() {\n    unpackHalf2x16(1u);", "not bit-exact"),
+        ))
+
+    def test_aegon_format(self):
+        core = "crates/aegon-core/src/format.rs"
+        reader = "apps/aegon-bench/app/src/main/java/dev/aegon/chat/models/AegonHeaderReader.kt"
+        self.tampered("aegon-format", (
+            (core, "EXPERT_ALIGN: u64 = 4096", "EXPERT_ALIGN: u64 = 8192", "EXPERT_ALIGN is 4096"),
+            (core, "GqaDense = 4", "GqaDense = 5", "ARCH_IDS differs"),
+            ("scripts/publish-hf.py", '8: "U16"', '9: "U16"', "DTYPES differs"),
+            ("scripts/calibrate-q4.py", "ENTRY_SIZE = 128", "ENTRY_SIZE = 64", "ENTRY_SIZE is 64"),
+            ("scripts/calibrate-q4.py", 'MAGIC = b"AEGON', 'MAGIC = b"AEGOM', "file magic differs"),
+            (reader, "ARCH_QWEN_MOE = 3", "ARCH_QWEN_MOE = 5", "ARCH_* differs"),
+            (reader, "HEADER_SIZE = 4096L", "HEADER_SIZE = 8192L", "HEADER_SIZE differs"),
+            (self.EXPO + "src/chatTemplate.ts", "  | 'granite4'\n", "", "template families differ"),
+        ))
+
+    def test_native_build(self):
+        cmake, android = self.SDK + "src/main/cpp/CMakeLists.txt", "scripts/build-android.sh"
+        self.tampered("native-build", (
+            (cmake, "    -Wl,--exclude-libs,ALL\n", "", "missing -Wl,--exclude-libs,ALL"),
+            (cmake, '"-l:${AEGON_PREBUILT_NAME}"', '"${AEGON_PREBUILT}"', "missing"),
+            (self.EXPO + "android/src/main/AndroidManifest.xml", 'android:required="false"', 'android:required="true"', "libcdsprpc.so"),
+            (self.EXPO + "android/build.gradle", "useLegacyPackaging = true", "useLegacyPackaging = false", "useLegacyPackaging"),
+            (self.EXPO + "plugin/withAegonAndroid.js", "'expo.useLegacyPackaging': 'true'", "'a': 'b'", "useLegacyPackaging"),
+            (android, "--remap-path-prefix=${HOME}=/home-dir", "--remap-path-prefix=${X}=/x", "remap HOME first"),
+            ("scripts/setup-toolchain.sh", 'LLVM_COMMIT="a3d', 'LLVM_COMMIT="b3d', "must name LLVM_COMMIT"),
+        ))
+
+    def test_engine_rules(self):
+        drafter = self.HEXAGON + "dspark_dsp.rs"
+        source = self.real.read(drafter)
+        field = next(line for line in source.splitlines() if line.strip().startswith("kv_map: RpcmemMapping"))
+        model = next(line for line in source.splitlines() if line.strip().startswith(("model: Arc<", "pub model: Arc<")))
+        moved = source.replace(field + "\n", "", 1).replace(model + "\n", model + "\n" + field + "\n", 1)
+        self.assertCaught("engine-rules", {drafter: moved.encode()}, "before `model`")
+        self.tampered("engine-rules", (
+            ("crates/aegon-core/src/moe_ram_tier.rs", "const MADV_DONTNEED", "const MADV_PAGEOUT", "MADV_PAGEOUT"),
+            (
+                "crates/aegon-abi/src/model.rs", "| ModelInner::Qwen35Hybrid(_)",
+                "| ModelInner::Qwen35Hybrid(_) | ModelInner::Qwen4MoeCpu(_)", "Qwen4MoeCpu",
+            ),
+        ))
 
 
 if __name__ == "__main__":

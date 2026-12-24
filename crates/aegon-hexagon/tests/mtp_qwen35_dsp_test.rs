@@ -27,7 +27,7 @@ use aegon_cpu::mtp_qwen35::{FastQwen35MtpDrafter, Qwen35HeadSource, Qwen35MtpCon
 use aegon_hexagon::qwen35_dsp::{vhf_pack_f16_row_to_le_bytes, vhf_unpack_le_bytes_to_f16_row};
 
 fn extract_block<'a>(src: &'a str, begin: &str, end: &str) -> &'a str {
-    let b = src.find(begin).unwrap_or_else(|| panic!("missing {begin}"));
+    let b = src.find(begin).unwrap_or_else(|| panic!("missing {begin}")) + begin.len();
     let e = src.find(end).unwrap_or_else(|| panic!("missing {end}"));
     &src[b..e]
 }
@@ -39,11 +39,15 @@ fn build_mtp_host_driver() -> &'static PathBuf {
         let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
         let skel_src =
             std::fs::read_to_string(dsp_dir.join("skel_top2_mtp.inc")).expect("read skel");
-        let top2_c = extract_block(&skel_src, "/* AEGON_TOP2_BEGIN */", "/* AEGON_TOP2_END */");
+        let top2_c = extract_block(
+            &skel_src,
+            "#pragma region AEGON_TOP2",
+            "#pragma endregion AEGON_TOP2",
+        );
         let mtp_c = extract_block(
             &skel_src,
-            "/* AEGON_MTP_QWEN35_BEGIN */",
-            "/* AEGON_MTP_QWEN35_END */",
+            "#pragma region AEGON_MTP_QWEN35",
+            "#pragma endregion AEGON_MTP_QWEN35",
         );
 
         let tmp = std::env::temp_dir();
