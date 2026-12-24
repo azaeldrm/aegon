@@ -1,10 +1,5 @@
 #version 450
 
-// Batched strided causal depthwise Conv1D (kernel = 4) + SiLU + Z-gate deinterleave for Qwen4 MoE!
-// Reads fused `qkv_gate` [batch, in_stride] (where in_stride = qkv_dim + z_dim):
-//   - c < qkv_dim: causal Conv1D + SiLU + state_hist update -> out_buf[out_off + t * qkv_dim + c]
-//   - c in [qkv_dim .. qkv_dim + z_dim): copy z_gate -> out_buf[z_out_off + t * z_dim + (c - qkv_dim)]
-// Allows batched `vk_deltanet.comp` to run with contiguous `qkv_stride = qkv_dim` and `z_stride = z_dim`!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf    { float qkv_in[]; };

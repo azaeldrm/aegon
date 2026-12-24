@@ -1,14 +1,5 @@
 #version 450
 
-// High-throughput Coalesced Low-LDS Register-Blocked BK=64 (32x32) Q3_G32 INT8 DP4A (OpSDotAccSat) GEMM!
-// Mirrors vk_q4_gemm_dp4a_tiled.comp for 3.500 bpw Q3_G32 planar weights:
-//   - 64 threads/WG (8x8 = 1 Adreno wavefront), 32x32 output tile (4x4 strided micro-tile: ty+0/8/16/24)
-//   - Branch-free bit-scatter unpacks each 32-element Q3_G32 group (lo2 uvec2 + hi1 uint) directly into
-//     4 slices of packed 4x8-bit unsigned levels u3 in [0..7], aligned 1-to-1 with vk_quant_act.comp Q8_G32!
-//   - Reuses existing vk_quant_act.comp meta buffer (vec2(xsc, -8.0 * xsum * xsc)) via exact binary
-//     constant 0.4375 (= 3.5 / 8.0 = 7/16) on cooperative load -> zero extra ALU in compute loop!
-//   - Slice-major uvec2 shared-memory layout (4,864 B total), 100% bank-conflict-free, <= 44 live registers
-//   - 128 back-to-back OpSDotAccSat per group into ivec4[4], single vectorized FP32 epilogue!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
@@ -19,23 +10,21 @@ layout(std430, set = 0, binding = 3) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off;   // lo2_plane byte_off / 4 (always 8B aligned -> multiple of 2)
-    uint hi1_word_off;  // hi1_plane byte_off / 4 (always 4B aligned)
-    uint sc_word_off;   // scales    byte_off / 4 (f16 pairs)
-    uint q_uvec4_off;   // Q8_G32 activation buffer offset in uvec4 (16B) units
-    uint meta_vec2_off; // Q8_G32 meta buffer offset in vec2 (8B) units
-    uint y_f32_off;     // output float offset
-    uint batch;         // number of tokens
-    uint y_row_stride;  // output stride between tokens (in floats)
+    uint qs_word_off;
+    uint hi1_word_off;
+    uint sc_word_off;
+    uint q_uvec4_off;
+    uint meta_vec2_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
 } pc;
 
-// 2 groups x (4*32*8 + 32*4 + 4*32*8 + 32*8) = 4,864 B shared memory per WG
 shared uvec2 s_w[2][4][32];
 shared float s_ws[2][32];
 shared uvec2 s_x[2][4][32];
 shared vec2  s_xm[2][32];
 
-// Patched at build time into SPIR-V `OpSDotAccSat %int %a %b %acc PackedVectorFormat4x8Bit`!
 int aegon_sdot4_acc(uint a, uint b, int acc) {
     return acc + int(a ^ b);
 }
@@ -59,8 +48,8 @@ uint scatter_hi16(uint h16) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint tx = lid & 7u;        // 0..7 -> 4 strided tokens (tx + 0, 8, 16, 24)
-    uint ty = lid >> 3u;       // 0..7 -> 4 strided rows   (ty + 0, 8, 16, 24)
+    uint tx = lid & 7u;
+    uint ty = lid >> 3u;
     uint t_base = gl_WorkGroupID.y * 32u;
     if (t_base >= pc.batch) return;
 
@@ -68,15 +57,14 @@ void main() {
     uint n_groups2 = n_groups << 1u;
     uint qs_u2_off = pc.qs_word_off >> 1u;
 
-    // Coalesced cooperative load coordinates (precomputed outside loops)
-    uint w_row = lid >> 1u;    // 0..31
-    uint w_p   = lid & 1u;     // 0..1 (2 adjacent lanes load 2 contiguous groups per row)
+    uint w_row = lid >> 1u;
+    uint w_p   = lid & 1u;
 
-    uint x_t0  = lid >> 2u;    // 0..15 (Pass 0 tokens)
-    uint x_t1  = x_t0 + 16u;   // 16..31 (Pass 1 tokens)
-    uint x_sub = lid & 3u;     // 0..3 (4 adjacent lanes load 64B full cache line per token!)
-    uint x_p   = x_sub >> 1u;  // 0..1 group
-    uint x_hi  = x_sub & 1u;   // 0..1 (lo vs hi uvec4 -> slices 0,1 vs 2,3)
+    uint x_t0  = lid >> 2u;
+    uint x_t1  = x_t0 + 16u;
+    uint x_sub = lid & 3u;
+    uint x_p   = x_sub >> 1u;
+    uint x_hi  = x_sub & 1u;
     uint x_s0  = x_hi << 1u;
 
     uint t_g0 = min(t_base + x_t0, pc.batch - 1u);
@@ -95,10 +83,8 @@ void main() {
         vec4 acc2 = vec4(0.0);
         vec4 acc3 = vec4(0.0);
 
-        // Main BK=64 loop (2 groups per barrier)
         uint g = 0u;
         for (; g + 1u < n_groups; g += 2u) {
-            // 1. Coalesced Q3_G32 planar weight load + branch-free 4x8-bit unpack (all 64 threads)
             uint w_idx = rs_g + g + w_p;
             uvec2 lo   = slab2[qs_u2_off + w_idx];
             uint  hi   = read_u32(pc.hi1_word_off + w_idx);
@@ -115,7 +101,6 @@ void main() {
                                         ((lo.y >> 6u) & 0x03030303u) | ((hy >> 1u) & 0x04040404u));
             s_ws[w_p][w_row]    = read_scale(w_idx);
 
-            // 2. Coalesced 64B cache-line Q8_G32 activation loads (all 64 threads, 2 passes)
             uint g2 = g << 1u;
             uvec4 xq0 = q_vec[qb0 + g2 + x_sub];
             s_x[x_p][x_s0 + 0u][x_t0] = xq0.xy;
@@ -126,8 +111,6 @@ void main() {
             s_x[x_p][x_s0 + 1u][x_t1] = xq1.zw;
 
             if (x_hi == 0u) {
-                // Convert vk_quant_act meta.y (-8.0 * xsum * xsc) to Q3_G32 zero-point (-3.5 * xsum * xsc)
-                // using exact IEEE-754 binary fraction 3.5 / 8.0 = 0.4375.
                 vec2 m0 = meta[mb0 + g + x_p];
                 vec2 m1 = meta[mb1 + g + x_p];
                 s_xm[x_p][x_t0] = vec2(m0.x, m0.y * 0.4375);
@@ -135,7 +118,6 @@ void main() {
             }
             barrier();
 
-            // 3. Register-blocked bank-conflict-free DP4A compute (128 OpSDotAccSat per group!)
             for (uint p = 0u; p < 2u; p++) {
                 ivec4 d0 = ivec4(0);
                 ivec4 d1 = ivec4(0);
@@ -188,7 +170,6 @@ void main() {
             barrier();
         }
 
-        // Tail group if n_groups is odd
         if (g < n_groups) {
             if (w_p == 0u) {
                 uint w_idx = rs_g + g;
@@ -268,7 +249,6 @@ void main() {
             barrier();
         }
 
-        // Coalesced global output writes (ty = 0..7 are adjacent rows!)
         uint r0 = r_base + ty;
         uint t0 = t_base + tx;
         if (t0 + 0u < pc.batch) {

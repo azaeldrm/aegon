@@ -1,12 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Multi-token FP32 Q3_G32 (3.500 bpw planar SoA) GEMM for exact batched MoE prefill & verify!
-// - 64 threads/WG = 4 row-groups x 16 lanes/row-group; each computes 4 rows x 4 tokens
-//   (16 rows x 4 tokens per WG): 100% lane utilization on cols=512 (MoE down, n_groups=16, 1 pass!)
-// - Loads each 3.5 bpw weight ONCE and scatters hi1 ONCE across 4 tokens (4x weight + unpack reuse!)
-// - Bit-exact reduction order (ascending 1,2,4,8 XOR) & dot accumulation matching vk_q3g32_gemv on cols=512!
-// - Zero barriers on Adreno/Mali/NVIDIA (gl_SubgroupSize >= 16) via width-16 subgroupShuffleXor
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
@@ -16,13 +10,13 @@ layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off;   // lo2_plane byte_off / 4 (8B aligned)
-    uint hi1_word_off;  // hi1_plane byte_off / 4 (4B aligned)
-    uint sc_word_off;   // scales    byte_off / 4 (f16 pairs)
-    uint x_vec4_off;    // float_off / 4
-    uint y_f32_off;     // output float offset
-    uint batch;         // number of tokens
-    uint y_row_stride;  // output stride between tokens (in floats)
+    uint qs_word_off;
+    uint hi1_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
 } pc;
 
 shared vec4 s_fb[4][64];

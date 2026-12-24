@@ -1,8 +1,5 @@
 #version 450
 
-// Scatter target residual hidden states h[tok, 0..hs] into aux buffer [tok, slot, 0..hs]
-// in COMPUTE stage (runs in parallel with next layer's projections, zero extra barriers).
-// Dispatch: gx = (hs/4 + 63) / 64, gy = batch, gz = 1.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer SrcBuf  { vec4 src[]; };

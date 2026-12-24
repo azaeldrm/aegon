@@ -1,20 +1,3 @@
-// Host HVX-emulated verification harness for Q8_G32 KV cache compression on Hexagon v75
-// (`dsp/aegon_dsp/kv_q8_hvx.inc` and all KV read/write paths in `aegon_dsp_skel.c` /
-// `qwen4_moe_async.inc`).
-//
-// Modes:
-//   --quant    : hvx_store_f32_as_kv_q8 exact bytes vs scalar reference (random, edges,
-//                subnormals, extreme amax, all hd, canaries, hd=64 multi-thread odd-cap race)
-//   --attn     : hvx_attn_gqa_q8 vs f64 reference from dequantized KV across hd={64,128,256,512},
-//                head ratios {8/1,8/2,16/2,16/4,32/2,32/8,40/8}, seq={1,31,32,33,255,2048,16384,32768},
-//                hd=64 ring wrap at every alignment, gate on/off, zero-skip blocks
-//   --bitexact : 0-bit identical checks for g_sz 1 vs 2/4/5, 1 vs 4 threads, batch 2..8 & 32
-//                vs sequential (linear and sliding-wrapped incl. hd=64 odd alignments)
-//   --slabs    : Full slab steps in Q8 (Gemma 4, Qwen3.5/GqaDense dense + sliding wrap-hazard
-//                + ring snapshots + Method 18 restore, Qwen4 Method 8/16, Method 25 Q8/F16,
-//                Method 31 MTP Gemma4 & Qwen3.5, and unsupported format/capacity refusal)
-//   --method17 : Method 17 (op_attn_fp16_bench) default F16 + Q8 (p[8]=2) incl. seq_len=32768
-
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,10 +65,6 @@ static inline float rng_f32(rng_t *r, float scale) {
     return u * scale;
 }
 
-// ============================================================================
-// Independent Scalar Reference Implementations (per COMMON.md)
-// ============================================================================
-
 static uint16_t ref_f32_to_f16_rne(float f) {
     union { float f; uint32_t u; } v = { f };
     uint32_t sign = (v.u >> 16) & 0x8000u;
@@ -144,7 +123,6 @@ static float ref_f16_to_f32(uint16_t h) {
     return out.f;
 }
 
-// Exact scalar Q8_G32 quantizer per COMMON.md and aegon-core::handoff::f16_head_major_to_q8g32
 static void ref_quant_row_q8(const float *src, int8_t *q_dst, uint16_t *sc_dst, uint32_t hd) {
     uint32_t ng = hd >> 5;
     for (uint32_t g = 0u; g < ng; g++) {
@@ -159,7 +137,6 @@ static void ref_quant_row_q8(const float *src, int8_t *q_dst, uint16_t *sc_dst, 
             for (uint32_t i = 0u; i < 32u; i++) q_dst[g * 32u + i] = 0;
             continue;
         }
-        // Match prescaled precision for extreme amax so 1.0f/amax never overflows/underflows
         union { float f; uint32_t u; } ua = { amax };
         float prescale = 1.0f;
         if (ua.u < 0x0d800000u) prescale = 18446744073709551616.0f;
@@ -171,7 +148,7 @@ static void ref_quant_row_q8(const float *src, int8_t *q_dst, uint16_t *sc_dst, 
             if (n > 1.0f) n = 1.0f;
             else if (n < -1.0f) n = -1.0f;
             float s = n * 127.0f;
-            float r = roundf(s); // C99 roundf is exact round-half-away-from-zero
+            float r = roundf(s);
             int32_t qi = (int32_t)r;
             if (qi > 127) qi = 127;
             else if (qi < -127) qi = -127;
@@ -180,8 +157,6 @@ static void ref_quant_row_q8(const float *src, int8_t *q_dst, uint16_t *sc_dst, 
     }
 }
 
-// Independent f64 attention reference computed directly from the DEQUANTIZED Q8_G32 KV cache:
-//   x = q * (f32(sc) / 127.0)
 static void ref_attn_gqa_q8_f64(
     const float *q_all,
     const uint8_t *kv_k_buf,
@@ -295,11 +270,6 @@ static void shutdown_dsp_runtime(void) {
     }
 }
 
-// ============================================================================
-// TEST 1: --quant (Exact quantizer bytes vs scalar ref, all hd, edge cases,
-//         canaries around every slot, and 4-thread hd=64 shared-vector race)
-// ============================================================================
-
 static int check_quant_one(
     const char *label, const float *src, uint32_t hd, uint32_t slot_off_bytes, uint32_t sc_off_elems
 ) {
@@ -335,7 +305,6 @@ static int check_quant_one(
             break;
         }
     }
-    // Verify canaries immediately before & after q_dst and sc_dst
     for (size_t i = 0u; i < q_buf_sz; i++) {
         if (i >= slot_off_bytes && i < slot_off_bytes + hd) continue;
         if (q_buf[i] != 0xA5u) {
@@ -360,7 +329,7 @@ static int check_quant_one(
 }
 
 typedef struct {
-    const float *src_all; // [n_kv][kv_cap][64]
+    const float *src_all;
     int8_t *q_base;
     uint16_t *sc_base;
     uint32_t h;
@@ -389,26 +358,22 @@ static int run_test_quant(void) {
         uint32_t hd = hds[hi];
         uint32_t n_offs = (hd == 64u) ? 2u : 1u;
         for (uint32_t oi = 0u; oi < n_offs; oi++) {
-            // Place inside a 128B-aligned region with 128B leading canary;
-            // oi==1 tests odd +64B offset for hd==64 inside the same 128B HVX vector!
             uint32_t q_off = 128u + oi * 64u;
             uint32_t sc_off = 16u + oi * (hd >> 5);
 
-            // 1) All zeros & negative zeros
             for (uint32_t i = 0u; i < hd; i++) src[i] = (i & 1u) ? -0.0f : 0.0f;
             if (!check_quant_one("zeros", src, hd, q_off, sc_off)) return 1;
             total_cases++;
 
-            // 2) Exact half-integers + 0x3effffff (0.49999997f) boundary + +/-amax
             for (uint32_t k = 0u; k < 127u; k += 17u) {
                 memset(src, 0, hd * sizeof(float));
                 for (uint32_t g = 0u; g < (hd >> 5); g++) {
                     float *xg = src + g * 32u;
-                    xg[0] = 127.0f; // amax = 127.0f so inv = 1/127, exact!
+                    xg[0] = 127.0f;
                     xg[1] = -127.0f;
                     xg[2] = 0.5f;
                     xg[3] = -0.5f;
-                    union { uint32_t u; float f; } u499 = { 0x3effffffu }; // 0.49999997f
+                    union { uint32_t u; float f; } u499 = { 0x3effffffu };
                     xg[4] = u499.f;
                     xg[5] = -u499.f;
                     xg[6] = (float)k + 0.5f;
@@ -423,29 +388,28 @@ static int run_test_quant(void) {
                 total_cases++;
             }
 
-            // 3) FP16 RNE boundaries: subnormals 2^-25..2^-14, normal ties, overflow 65519.996 vs 65520.0
             const uint32_t fp16_edges[] = {
-                0x33000000u, // 2^-25 (exact half of smallest FP16 subnormal -> tie to even = 0)
-                0x33000001u, // > 2^-25 -> 0x0001
-                0x33800000u, // 2^-24 (exact 0x0001)
-                0x33c00000u, // 1.5 * 2^-24 (tie to even -> 0x0002)
-                0x34200000u, // 2.5 * 2^-24 (tie to even -> 0x0002)
-                0x387fe000u, // largest subnormal 0x03ff
-                0x387ff000u, // midpoint between 0x03ff and 0x0400 -> rounds up to 0x0400
-                0x38800000u, // smallest normal 2^-14 (0x0400)
-                0x3f801000u, // 1.0 + 0.5 ULP -> tie to even (0x3c00)
-                0x3f801001u, // 1.0 + >0.5 ULP -> 0x3c01
-                0x3f803000u, // 1.0 + 1.5 ULP -> tie to even (0x3c02)
-                0x477fefffu, // 65519.996 -> 0x7bff
-                0x477ff000u, // 65520.0 -> 0x7c00 (+Inf)
-                0x00000001u, // smallest f32 subnormal (~1.4e-45)
-                0x007fffffu, // largest f32 subnormal (~1.175e-38)
-                0x00800000u, // smallest f32 normal (~1.175e-38)
-                0x0d7fffffu, // just below extreme low threshold 2^-100
-                0x0d800000u, // at 2^-100
-                0x737fffffu, // just below extreme high threshold 2^104
-                0x73800000u, // at 2^104
-                0x7e800000u, // ~1e38
+                0x33000000u,
+                0x33000001u,
+                0x33800000u,
+                0x33c00000u,
+                0x34200000u,
+                0x387fe000u,
+                0x387ff000u,
+                0x38800000u,
+                0x3f801000u,
+                0x3f801001u,
+                0x3f803000u,
+                0x477fefffu,
+                0x477ff000u,
+                0x00000001u,
+                0x007fffffu,
+                0x00800000u,
+                0x0d7fffffu,
+                0x0d800000u,
+                0x737fffffu,
+                0x73800000u,
+                0x7e800000u,
             };
             for (size_t ei = 0u; ei < sizeof(fp16_edges) / sizeof(fp16_edges[0]); ei++) {
                 union { uint32_t u; float f; } ue = { fp16_edges[ei] };
@@ -460,13 +424,11 @@ static int run_test_quant(void) {
                 total_cases++;
             }
 
-            // 4) Unaligned source pointer test + random dynamic range tests
             for (uint32_t t = 0u; t < 200u; t++) {
                 float mag = (t % 5u == 0u) ? 1e-4f : ((t % 5u == 1u) ? 100.0f : ((t % 5u == 2u) ? 1e-20f : 3.5f));
-                const float *sp = (t & 1u) ? (src + 7u) : src; // test both 128B aligned and unaligned src
+                const float *sp = (t & 1u) ? (src + 7u) : src;
                 float *sw = (float *)sp;
                 for (uint32_t i = 0u; i < hd; i++) sw[i] = rng_f32(&rng, mag);
-                // Randomly zero out one group
                 if ((t & 7u) == 0u) {
                     uint32_t zg = rng_u32(&rng) % (hd >> 5);
                     memset(sw + zg * 32u, 0, 32u * sizeof(float));
@@ -478,9 +440,6 @@ static int run_test_quant(void) {
     }
     free(src);
 
-    // 5) Multi-threaded concurrent write race test for hd=64 with odd kv_cap=3
-    //    Head 0 slot 2 is at byte 128 (even half); Head 1 slot 0 is at byte 192 (odd half)
-    //    of the SAME 128B HVX vector!
     {
         uint32_t n_kv = 4u, kv_cap = 3u;
         size_t q_sz = align_up_sz((size_t)n_kv * kv_cap * 64u, 128u);
@@ -521,10 +480,6 @@ static int run_test_quant(void) {
     return 0;
 }
 
-// ============================================================================
-// TEST 2: --attn (Attention vs f64 ref from dequantized KV)
-// ============================================================================
-
 typedef struct {
     double max_abs;
     double max_rel_inf;
@@ -557,7 +512,6 @@ static void update_worst(err_stats_t *w, err_stats_t c) {
     if (c.max_rel_l2 > w->max_rel_l2) w->max_rel_l2 = c.max_rel_l2;
 }
 
-// Fill KV Q8 buffers directly with realistic quantized data (or via hvx_store_f32_as_kv_q8)
 static void fill_kv_q8_bufs(
     uint8_t *kv_k, uint8_t *kv_v, uint32_t n_kv, uint32_t kv_cap, uint32_t hd, rng_t *rng,
     uint32_t active_slots_only, uint32_t is_sliding, uint32_t start_pos, uint32_t seq_len
@@ -571,7 +525,6 @@ static void fill_kv_q8_bufs(
     float tmp[512] __attribute__((aligned(128)));
 
     if (!active_slots_only) {
-        // Fast direct fill for huge caps (16384/32768)
         for (uint32_t h = 0u; h < n_kv; h++) {
             for (uint32_t s = 0u; s < kv_cap; s++) {
                 size_t idx = (size_t)h * kv_cap + s;
@@ -632,12 +585,6 @@ static void dispatch_q8_attn(
     dispatch_current_job();
 }
 
-// Tolerance justification:
-//   Each Q head is quantized per 32-element group to symmetric i8 [-127, 127], introducing
-//   uniform step error <= amax / 254 (~0.39% of group amax). Propagated through Q.K / sqrt(hd)
-//   into softmax(logits), logit delta is bounded by O(sqrt(hd)/254 * ||K||/sqrt(hd) * ||Q||)
-//   ~ 0.004-0.02, which perturbs softmax weights and output by <= 1e-2 relative L2 / <= 2.5e-2
-//   relative Linf on random/spiky inputs (plus ~1e-4 from i16 V-weight quantization and fast expf).
 static const double ATTN_TOL_REL_L2  = 8.0e-3;
 static const double ATTN_TOL_REL_INF = 1.5e-2;
 
@@ -692,12 +639,11 @@ static int run_test_attn(void) {
     };
     const uint32_t short_seqs[] = { 1u, 31u, 32u, 33u, 255u };
 
-    // 1) Full hd x ratio x short seq sweep (gate off & on)
     for (uint32_t hi = 0u; hi < 4u; hi++) {
         uint32_t hd = hds[hi];
         for (size_t ri = 0u; ri < sizeof(ratios) / sizeof(ratios[0]); ri++) {
             uint32_t nh = ratios[ri][0], nkv = ratios[ri][1];
-            if (nh * hd > 16384u) continue; // 40*512 = 20480 > 16384 scratch limit
+            if (nh * hd > 16384u) continue;
             for (size_t si = 0u; si < sizeof(short_seqs) / sizeof(short_seqs[0]); si++) {
                 uint32_t seq = short_seqs[si];
                 uint32_t use_gate = (uint32_t)((hi + ri + si) & 1u);
@@ -708,7 +654,6 @@ static int run_test_attn(void) {
         }
     }
 
-    // Explicitly verify BOTH gate=0 and gate=1 for every hd at seq=255
     for (uint32_t hi = 0u; hi < 4u; hi++) {
         uint32_t hd = hds[hi];
         for (uint32_t g = 0u; g < 2u; g++) {
@@ -718,20 +663,19 @@ static int run_test_attn(void) {
         }
     }
 
-    // 2) Long sequences: 2048, 16384, 32768 across all hd & g_sz={1,2,4,5}
     struct { uint32_t nh, nkv, hd, seq, gate; } long_cases[] = {
-        { 40u, 8u,  64u,  2048u, 0u }, // g_sz=5
-        { 16u, 4u, 128u,  2048u, 1u }, // g_sz=4
-        { 16u, 2u, 256u,  2048u, 0u }, // g_sz=4
-        {  8u, 2u, 512u,  2048u, 1u }, // g_sz=2
-        { 40u, 8u,  64u, 16384u, 0u }, // g_sz=5
-        { 16u, 4u, 128u, 16384u, 1u }, // g_sz=4
-        {  8u, 2u, 256u, 16384u, 0u }, // g_sz=2
-        {  8u, 1u, 512u, 16384u, 0u }, // g_sz=2
-        { 40u, 8u,  64u, 32768u, 0u }, // g_sz=5 (> 16384!)
-        { 16u, 4u, 128u, 32768u, 1u }, // g_sz=4 (> 16384!)
-        {  8u, 2u, 256u, 32768u, 0u }, // g_sz=2 (> 16384!)
-        {  4u, 1u, 512u, 32768u, 0u }, // g_sz=1 (> 16384!)
+        { 40u, 8u,  64u,  2048u, 0u },
+        { 16u, 4u, 128u,  2048u, 1u },
+        { 16u, 2u, 256u,  2048u, 0u },
+        {  8u, 2u, 512u,  2048u, 1u },
+        { 40u, 8u,  64u, 16384u, 0u },
+        { 16u, 4u, 128u, 16384u, 1u },
+        {  8u, 2u, 256u, 16384u, 0u },
+        {  8u, 1u, 512u, 16384u, 0u },
+        { 40u, 8u,  64u, 32768u, 0u },
+        { 16u, 4u, 128u, 32768u, 1u },
+        {  8u, 2u, 256u, 32768u, 0u },
+        {  4u, 1u, 512u, 32768u, 0u },
     };
     for (size_t i = 0u; i < sizeof(long_cases) / sizeof(long_cases[0]); i++) {
         if (run_one_attn_case("long", &rng, scores,
@@ -742,8 +686,6 @@ static int run_test_attn(void) {
         n_cases++;
     }
 
-    // 3) Ring wrap at EVERY alignment for hd=64 (even & odd kv_cap, even & odd start_pos,
-    //    wrapping mid-128B-vector, mid-chunk16=32tok, and mid-block128)
     const uint32_t wrap_caps[] = { 31u, 32u, 33u, 63u, 64u, 65u, 131u, 256u };
     for (size_t ci = 0u; ci < sizeof(wrap_caps) / sizeof(wrap_caps[0]); ci++) {
         uint32_t cap = wrap_caps[ci];
@@ -763,7 +705,6 @@ static int run_test_attn(void) {
         }
     }
 
-    // Also test ring wrap on hd=128, 256, 512 with odd start_pos wrapping mid-block128
     for (uint32_t hi = 1u; hi < 4u; hi++) {
         uint32_t hd = hds[hi];
         uint32_t cap = 197u;
@@ -773,8 +714,6 @@ static int run_test_attn(void) {
         n_cases++;
     }
 
-    // 4) Special edge test: spiky logits (triggering blk_max - new_max <= -88 zero-block skip)
-    //    AND all-zero V-scale block
     for (uint32_t hi = 0u; hi < 4u; hi++) {
         uint32_t hd = hds[hi];
         uint32_t nh = 16u, nkv = 4u, seq = 384u;
@@ -788,26 +727,20 @@ static int run_test_attn(void) {
         for (uint32_t i = 0u; i < nh * hd; i++) q[i] = 10.0f;
         fill_kv_q8_bufs(kv_k, kv_v, nkv, seq, hd, &rng, 1u, 0u, 0u, seq);
 
-        // Make block 0 (t=0..127) strongly aligned with q (+127 * sc=4 -> logit ~ +400*sqrt(hd))
-        // and block 1 (t=128..255) strongly anti-aligned (-127 -> skipped by -88 threshold!)
-        // and block 2 (t=256..383) have zero V scales!
         size_t sc_off = kv_q8_scale_offset(nkv, seq, hd);
         uint32_t ng = hd >> 5;
         int8_t *kq = (int8_t *)kv_k;
         uint16_t *ksc = (uint16_t *)(kv_k + sc_off);
         uint16_t *vsc = (uint16_t *)(kv_v + sc_off);
         for (uint32_t h = 0u; h < nkv; h++) {
-            // Spike token t=17
             size_t idx0 = (size_t)h * seq + 17u;
             memset(kq + idx0 * hd, 127, hd);
             for (uint32_t g = 0u; g < ng; g++) ksc[idx0 * ng + g] = ref_f32_to_f16_rne(4.0f);
-            // Anti-spike block 1 (t=128..255)
             for (uint32_t t = 128u; t < 256u; t++) {
                 size_t idx = (size_t)h * seq + t;
                 memset(kq + idx * hd, (uint8_t)(int8_t)-127, hd);
                 for (uint32_t g = 0u; g < ng; g++) ksc[idx * ng + g] = ref_f32_to_f16_rne(4.0f);
             }
-            // Zero V scales on block 2 (t=256..383), with one moderate K logit
             for (uint32_t t = 256u; t < 384u; t++) {
                 size_t idx = (size_t)h * seq + t;
                 for (uint32_t g = 0u; g < ng; g++) vsc[idx * ng + g] = 0u;
@@ -842,18 +775,12 @@ static int run_test_attn(void) {
     return 0;
 }
 
-// ============================================================================
-// TEST 3: --bitexact (0-bit identical across g_sz 1 vs 2/4/5, 1 vs 4 threads,
-//         batch 2..8 & 32 vs sequential, including sliding wrap & hd=64 odd)
-// ============================================================================
-
 static int run_test_bitexact(void) {
     rng_t rng = { 0xFEEDFACE01234567ULL };
     float *scores = (float *)xalloc_aligned(128u, 4u * 16384u * sizeof(float));
     const uint32_t hds[4] = { 64u, 128u, 256u, 512u };
     uint32_t checks = 0u;
 
-    // 1) Direct g_sz=1 vs g_sz=2, 4, 5 bit-exactness across all hd, linear & wrapped, gated & ungated
     for (uint32_t hi = 0u; hi < 4u; hi++) {
         uint32_t hd = hds[hi];
         const uint32_t gszs[3] = { 2u, 4u, 5u };
@@ -862,7 +789,7 @@ static int run_test_bitexact(void) {
             for (uint32_t mode = 0u; mode < 2u; mode++) {
                 uint32_t is_sw = mode;
                 uint32_t cap = is_sw ? 163u : 293u;
-                uint32_t sp  = is_sw ? 129u : 0u; // odd start_pos -> tests hd=64 off64 + mid-block wrap!
+                uint32_t sp  = is_sw ? 129u : 0u;
                 uint32_t seq = is_sw ? 163u : 293u;
                 uint32_t use_gate = (hi + gi + mode) & 1u;
 
@@ -904,7 +831,6 @@ static int run_test_bitexact(void) {
         }
     }
 
-    // 2) 1 thread vs 4 threads bit-exactness across all hd and head ratios
     struct { uint32_t nh, nkv, hd; } thr_cases[] = {
         { 40u, 8u,  64u },
         { 32u, 8u, 128u },
@@ -939,7 +865,6 @@ static int run_test_bitexact(void) {
         checks++;
     }
 
-    // 3) Batch B=2..8 and B=32 vs sequential B=1 (linear AND sliding-wrapped incl. hd=64 odd)
     init_dsp_runtime(4u);
     const uint32_t batches[] = { 2u, 3u, 4u, 5u, 6u, 7u, 8u, 32u };
     for (uint32_t hi = 0u; hi < 4u; hi++) {
@@ -949,10 +874,9 @@ static int run_test_bitexact(void) {
         for (size_t bi = 0u; bi < sizeof(batches) / sizeof(batches[0]); bi++) {
             uint32_t B = batches[bi];
             for (uint32_t is_sw = 0u; is_sw < 2u; is_sw++) {
-                // For sliding: choose odd cap & pos0 so pos0..pos0+B-1 wraps across cap boundary!
                 uint32_t sw = is_sw ? ((B == 32u) ? 67u : 37u) : 0u;
                 uint32_t cap = is_sw ? (sw + B + 3u) : (160u + B);
-                uint32_t pos0 = is_sw ? (cap - (B / 2u) - 1u) : 125u; // crosses block128 and cap wrap!
+                uint32_t pos0 = is_sw ? (cap - (B / 2u) - 1u) : 125u;
 
                 size_t t_bytes = kv_q8_tensor_bytes(nkv, cap, hd);
                 float *q_b = (float *)xalloc_aligned(128u, (size_t)B * nh * hd * sizeof(float));
@@ -966,11 +890,9 @@ static int run_test_bitexact(void) {
                     q_b[j] = rng_f32(&rng, 1.5f);
                     gate_b[j] = rng_f32(&rng, 2.0f);
                 }
-                // Populate full KV buffer (pos0 + B tokens already written, as in batch attention step)
                 fill_kv_q8_bufs(kv_k, kv_v, nkv, cap, hd, &rng, 0u, is_sw, 0u, cap);
                 float attn_scale = 1.0f / sqrtf((float)hd);
 
-                // Batch dispatch (JOB_KIND_ATTN_B)
                 g_ctx.job_kind = JOB_KIND_ATTN_B;
                 g_ctx.attn_job.q_buf = q_b;
                 g_ctx.attn_job.kv_k_base = (const float *)kv_k;
@@ -992,7 +914,6 @@ static int run_test_bitexact(void) {
                 g_ctx.attn_job.head_gate_buf = NULL;
                 dispatch_current_job();
 
-                // Sequential B=1 dispatch
                 for (uint32_t b = 0u; b < B; b++) {
                     uint32_t pos = pos0 + b;
                     uint32_t slen, sp;
@@ -1028,10 +949,6 @@ static int run_test_bitexact(void) {
            checks);
     return 0;
 }
-
-// ============================================================================
-// Quantized Q4_G32 Matrix Helpers for Full Slab Tests
-// ============================================================================
 
 static size_t q4_soa_bytes(uint32_t rows, uint32_t cols, uint32_t *sc_off_out) {
     size_t qs_bytes = (size_t)rows * (cols >> 1);
@@ -1069,13 +986,7 @@ static void fill_f32_norm(float *w, uint32_t n, rng_t *r) {
     for (uint32_t i = 0u; i < n; i++) w[i] = 0.8f + 0.4f * ((float)(rng_u32(r) & 255u) / 255.0f);
 }
 
-// ============================================================================
-// TEST 4: --slabs (Gemma 4, Qwen3.5/GqaDense + sliding wrap-hazard + snapshots,
-//         Qwen4 Method 8/16, Method 25 Q8/F16, Method 31 MTP Gemma4 & Qwen3.5)
-// ============================================================================
-
 static int test_slab_gemma4_and_mtp(rng_t *rng) {
-    // 3 layers: L0 sliding (hd=256), L1 full (hd=512), L2 shared-KV full (hd=512, kv_cache_idx=1)
     const uint32_t hs = 512u, inter = 1024u, n_heads = 4u, n_kv = 2u;
     const uint32_t hd_s = 256u, hd_f = 512u, sw = 6u, sw_cap = 10u, fl_cap = 32u;
 
@@ -1146,7 +1057,6 @@ static int test_slab_gemma4_and_mtp(rng_t *rng) {
         #undef ALLOC_Q4
     }
 
-    // Step 1: Error refusal checks on Gemma 4 slab
     {
         float aux1[768]; memset(aux1, 0, sizeof(aux1));
         float hin[512] = {0}, hout[512] = {0};
@@ -1182,8 +1092,6 @@ static int test_slab_gemma4_and_mtp(rng_t *rng) {
         }
     }
 
-    // Step 2: Run 8 tokens sequentially (crossing sliding_window=6 & sw_cap=10 wrap!)
-    //         and compare tokens 8..11 (B=4 batch Method 13) vs sequential B=1 (Method 4) 0-bit exact!
     const uint32_t pre_toks = 8u, B = 4u;
     float *h_seq_all = (float *)xalloc_aligned(128u, (pre_toks + B) * hs * sizeof(float));
     for (uint32_t i = 0u; i < (pre_toks + B) * hs; i++) h_seq_all[i] = rng_f32(rng, 0.5f);
@@ -1211,7 +1119,6 @@ static int test_slab_gemma4_and_mtp(rng_t *rng) {
     }
     memcpy(kv_bat, kv_seq, kv_total);
 
-    // Sequential B=1 for pos=8..11 (wraps sw_cap=10!)
     for (uint32_t b = 0u; b < B; b++) {
         uint32_t p = pre_toks + b;
         float aux[768];
@@ -1231,7 +1138,6 @@ static int test_slab_gemma4_and_mtp(rng_t *rng) {
         if (rc != 0) { fprintf(stderr, "GEMMA4 seq pos=%u failed rc=%d\n", p, rc); return 1; }
     }
 
-    // Batch B=4 (Method 13) for pos=8..11
     {
         float *aux_b = (float *)xalloc_aligned(128u, (size_t)B * 768u * sizeof(float));
         for (uint32_t b = 0u; b < B; b++) {
@@ -1265,7 +1171,6 @@ static int test_slab_gemma4_and_mtp(rng_t *rng) {
         return 1;
     }
 
-    // Step 3: Method 25 (op_read_gemma4_mtp_kv) in Q8 mode across sliding ring wrap (from=8, to=12)
     {
         uint32_t from = 8u, to = 12u, n_slots = to - from;
         uint32_t params[15] = {
@@ -1285,7 +1190,6 @@ static int test_slab_gemma4_and_mtp(rng_t *rng) {
         int rc = dsp_invoke(MAKE_SCALAR(25, 1, 1), args);
         if (rc != 0) { fprintf(stderr, "Method 25 Q8 failed rc=%d\n", rc); return 1; }
 
-        // Check every byte matches kv_seq head-major q and sc arrays!
         const uint8_t *p = raw;
         size_t sw_sc_off = kv_q8_scale_offset(n_kv, sw_cap, hd_s);
         size_t fl_sc_off = kv_q8_scale_offset(n_kv, fl_cap, hd_f);
@@ -1326,7 +1230,6 @@ static int test_slab_gemma4_and_mtp(rng_t *rng) {
         free(raw);
     }
 
-    // Step 4: Method 31 subop 4 (op_mtp_gemma4) reading Q8 target KV!
     {
         uint32_t mtp_h = 256u, mtp_inter = 512u, mtp_vocab = 256u, k_max = 2u;
         uint8_t *mtp_w = (uint8_t *)xalloc_low32(8u * 1024u * 1024u);
@@ -1387,7 +1290,6 @@ static int test_slab_gemma4_and_mtp(rng_t *rng) {
             #undef ML_NORM
             #undef ML_Q4
         }
-        // Head embeddings & LM head (Q4)
         uint32_t h_sc_off = 0u;
         size_t h_bytes = q4_soa_bytes(mtp_vocab, mtp_h, &h_sc_off);
         fill_q4_soa(mtp_w + mc, mtp_vocab, mtp_h, rng, 0.05f);
@@ -1420,7 +1322,6 @@ static int test_slab_gemma4_and_mtp(rng_t *rng) {
             fprintf(stderr, "MTP GEMMA4 Q8 FAIL: rc=%d produced=%u\n", rc, dout.produced);
             return 1;
         }
-        // Check capacity limit refusal for F16 vs acceptance check for Q8
         D.kv_format = KV_FMT_F16;
         D.fl_kv_cap = 16385u;
         if (dsp_invoke(MAKE_SCALAR(31, 3, 2), args) == 0) {
@@ -1436,20 +1337,13 @@ static int test_slab_gemma4_and_mtp(rng_t *rng) {
 }
 
 static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
-    // Test BOTH:
-    //  (A) Dense full-attn Q8 (hd=64 ungated & hd=128 gated + QK-norm) B=4 vs sequential 0-bit exact
-    //  (B) Sliding-window Q8 (is_full_attn == 2, sw=8, pos0=6, B=4 -> sw_wrap_hazard!) with Q8 ring
-    //      snapshots + Method 18 rollback restore parity!
-    //  (C) Method 31 op_mtp_qwen35 in Q8 (commit + draft, plus cap=20000 accepted in Q8, rejected in F16)
-
-    // (A) + (B) combined in a 2-layer slab (L0=FullAttn, L1=SlidingAttn, hd=64 then hd=128)
     const uint32_t hds[2] = { 64u, 128u };
     for (uint32_t hi = 0u; hi < 2u; hi++) {
         uint32_t hd = hds[hi];
         uint32_t hs = 512u, inter = 1024u, n_heads = 8u, n_kv = 2u;
         uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd;
         uint32_t sw = 8u, kv_cap = 32u;
-        uint32_t gated = hi; // hi=0: ungated hd=64; hi=1: gated + qk_norm hd=128
+        uint32_t gated = hi;
         uint32_t q_proj_rows = gated ? (2u * q_dim) : q_dim;
 
         uint8_t *slab = (uint8_t *)xalloc_aligned(128u, 16u * 1024u * 1024u);
@@ -1460,9 +1354,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
         uint8_t *st_seq = (uint8_t *)xalloc_low32(state_sz);
         uint8_t *st_bat = (uint8_t *)xalloc_low32(state_sz);
 
-        // Snapshot slot layout for Q8 sliding layer (per COMMON.md):
-        //   snap_conv_off: K [n_kv][hd] + align128(n_kv*hd) + u16[n_kv][hd/32]
-        //   snap_s_off   : V [n_kv][hd] + align128(n_kv*hd) + u16[n_kv][hd/32]
         size_t snap_half = align_up_sz(kv_q8_scale_offset(n_kv, 1u, hd) + (size_t)n_kv * (hd >> 5) * 2u, 128u);
         size_t snap_stride = 2u * snap_half;
         uint8_t *snap_buf = (uint8_t *)xalloc_low32(4u * snap_stride);
@@ -1507,7 +1398,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
             #undef Q35_Q4
         }
 
-        // Refusal checks (F16 > 16384 rejected, Q8 > 65536 rejected)
         {
             qwen35_slab_desc_t bad = sd;
             float aux1[128] = {0}, hin[512] = {0}, hout[512] = {0};
@@ -1533,8 +1423,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
             }
         }
 
-        // Prime 6 tokens sequentially (pos=0..5), then run B=4 at pos0=6..9!
-        // Since sw=8, pos0=6..9 wraps ring slots 6,7,0,1 -> triggers sw_wrap_hazard AND ring snapshots!
         const uint32_t pos0 = 6u, B = 4u;
         float *h_in = (float *)xalloc_aligned(128u, (pos0 + B) * hs * sizeof(float));
         for (uint32_t i = 0u; i < (pos0 + B) * hs; i++) h_in[i] = rng_f32(rng, 0.5f);
@@ -1561,7 +1449,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
         }
         memcpy(st_bat, st_seq, state_sz);
 
-        // Save copy of state after pos0+1 (pos=7) to verify rollback!
         uint8_t *st_after_2 = (uint8_t *)xalloc_aligned(128u, state_sz);
 
         for (uint32_t b = 0u; b < B; b++) {
@@ -1583,7 +1470,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
             if (b == 1u) memcpy(st_after_2, st_seq, state_sz);
         }
 
-        // Batch Method 12 with snap_dsp_va enabled!
         {
             float *aux_b = (float *)xalloc_aligned(128u, B * 128u * sizeof(float));
             for (uint32_t b = 0u; b < B; b++) ref_fill_rope_aux(aux_b + b * 128u, hd, 1000000.0f, pos0 + b, 64u);
@@ -1610,9 +1496,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
             return 1;
         }
 
-        // Verify Q8 ring snapshot rollback via Method 18:
-        // Steps b=2 (pos=8 -> slot 0) and b=3 (pos=9 -> slot 1) overwrote slots 0 and 1!
-        // Restore saved slots from snap_buf[2] and snap_buf[3] into st_bat via Method 18!
         {
             qwen35_restore_desc_t rdesc;
             memset(&rdesc, 0, sizeof(rdesc));
@@ -1628,7 +1511,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
                 rdesc.num_entries = 0u;
                 for (uint32_t h = 0u; h < n_kv; h++) {
                     size_t idx = (size_t)h * sw + slot;
-                    // K q + K sc
                     rdesc.entries[rdesc.num_entries++] = (memcpy_entry_t){
                         (uint32_t)(SL->kv_k_off + idx * hd),
                         (uint32_t)(SL->snap_conv_off + (size_t)h * hd), hd
@@ -1637,7 +1519,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
                         (uint32_t)(SL->kv_k_off + sc_off + idx * sc_row_b),
                         (uint32_t)(SL->snap_conv_off + snap_sc_off + (size_t)h * sc_row_b), sc_row_b
                     };
-                    // V q + V sc
                     rdesc.entries[rdesc.num_entries++] = (memcpy_entry_t){
                         (uint32_t)(SL->kv_v_off + idx * hd),
                         (uint32_t)(SL->snap_s_off + (size_t)h * hd), hd
@@ -1655,7 +1536,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
                 int rc = dsp_invoke(MAKE_SCALAR(18, 1, 1), rargs);
                 if (rc != 0) { fprintf(stderr, "Method 18 Q8 snapshot restore failed rc=%d\n", rc); return 1; }
             }
-            // Compare sliding layer K and V tensors in st_bat vs st_after_2 -> MUST be 0-bit identical!
             if (memcmp(st_bat + SL->kv_k_off, st_after_2 + SL->kv_k_off, 2u * sw_t_b) != 0) {
                 fprintf(stderr, "QWEN35 Q8 SNAPSHOT FAIL (hd=%u): restored sliding KV != st_after_2!\n", hd);
                 return 1;
@@ -1666,10 +1546,9 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
         xfree_low32(st_seq, state_sz); xfree_low32(st_bat, state_sz); xfree_low32(snap_buf, 4u * snap_stride);
     }
 
-    // (C) Method 31 op_mtp_qwen35 in Q8 (commit + draft + cap > 16384 accepted for Q8, rejected for F16)
     {
         uint32_t hs = 512u, inter = 1024u, n_heads = 4u, n_kv = 2u, hd = 128u, vocab = 256u;
-        uint32_t kv_cap = 20000u; // > 16384!
+        uint32_t kv_cap = 20000u;
         size_t kv_t_b = align_up_sz(kv_q8_tensor_bytes(n_kv, kv_cap, hd), 128u);
         uint8_t *mtp_w = (uint8_t *)xalloc_low32(8u * 1024u * 1024u);
         uint8_t *kv_b  = (uint8_t *)xalloc_low32(2u * kv_t_b);
@@ -1750,7 +1629,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
             fprintf(stderr, "MTP QWEN35 Q8 cap=20000 FAIL: rc=%d produced=%u\n", rc, dout.produced);
             return 1;
         }
-        // Verify F16 refuses cap=20000!
         D.kv_format = KV_FMT_F16;
         if (dsp_invoke(MAKE_SCALAR(31, 5, 2), args) == 0) {
             fprintf(stderr, "MTP QWEN35 FAIL: accepted F16 kv_cap=20000\n");
@@ -1765,9 +1643,6 @@ static int test_slab_qwen35_dense_sliding_and_mtp(rng_t *rng) {
 }
 
 static int test_slab_qwen4(rng_t *rng) {
-    // Full-attention Qwen4 layer in Q8 (Q4_LAYER_FLAG_KV_Q8, also with Q4_LAYER_FLAG_KV_FP16 set
-    // to prove Q8 wins over FP16!), comparing Method 8 (B=1 sequential) vs Method 16 (B=4 prefill)
-    // 0-bit exact!
     uint32_t hs = 512u, hc = 1u, n_heads = 4u, n_kv = 2u, hd = 128u;
     uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd;
     uint32_t num_exp = 4u, top_k = 2u, shexp_inter = 512u, kv_cap = 32u;
@@ -1797,7 +1672,6 @@ static int test_slab_qwen4(rng_t *rng) {
     L.state_dsp_va = (uint32_t)(uintptr_t)st_seq;
     L.kv_k_off = 0u;
     L.kv_v_off = (uint32_t)kv_t_b;
-    // Set BOTH Q4_LAYER_FLAG_KV_Q8 and Q4_LAYER_FLAG_KV_FP16 -> Q8 must win!
     L.layer_flags = Q4_LAYER_FLAG_STD_RESIDUAL | Q4_LAYER_FLAG_KV_Q8 | Q4_LAYER_FLAG_KV_FP16;
     L.attention_scale = 1.0f / sqrtf((float)hd);
 
@@ -1811,7 +1685,6 @@ static int test_slab_qwen4(rng_t *rng) {
     Q4_MAT(k_qs_off, k_sc_off, kv_dim, hs, 0.08f);
     Q4_MAT(v_qs_off, v_sc_off, kv_dim, hs, 0.08f);
     Q4_MAT(o_qs_off, o_sc_off, hs, q_dim, 0.08f);
-    // Router F32 [num_exp * hs] + shexp_gate_inp [hs]
     L.router_f32_off = (uint32_t)cur;
     for (uint32_t i = 0u; i < num_exp * hs; i++) ((float *)(slab + cur))[i] = rng_f32(rng, 0.2f);
     cur += align_up_sz((size_t)num_exp * hs * sizeof(float), 128u);
@@ -1824,7 +1697,6 @@ static int test_slab_qwen4(rng_t *rng) {
     #undef Q4_NORM
     #undef Q4_MAT
 
-    // Refusal checks: F16/F32 cap=16385 refused, Q8 cap=65537 refused
     {
         qwen4_layer_desc_t bad = L;
         float aux1[128] = {0}, hin[512] = {0};
@@ -1853,7 +1725,6 @@ static int test_slab_qwen4(rng_t *rng) {
         }
     }
 
-    // Run B=4 tokens sequentially via Method 8 and as one batch via Method 16 (op_code=0)
     const uint32_t B = 4u;
     float *h_in = (float *)xalloc_aligned(128u, B * hs * sizeof(float));
     for (uint32_t i = 0u; i < B * hs; i++) h_in[i] = rng_f32(rng, 0.5f);
@@ -1877,12 +1748,11 @@ static int test_slab_qwen4(rng_t *rng) {
         if (rc != 0) { fprintf(stderr, "QWEN4 Method 8 b=%u failed rc=%d\n", b, rc); return 1; }
     }
 
-    // Method 16 op_code=0 (batch trunk) with st_bat
     qwen4_prefill_desc_t PD;
     memset(&PD, 0, sizeof(PD));
     PD.op_code = 0u;
     PD.batch = B;
-    PD.flags = 1u; // bit0 = load_h_in
+    PD.flags = 1u;
     PD.hs = hs;
     PD.hc = hc;
     PD.top_k = top_k;
@@ -1902,7 +1772,6 @@ static int test_slab_qwen4(rng_t *rng) {
     int rc = dsp_invoke(MAKE_SCALAR(16, 3, 2), pargs);
     if (rc != 0) { fprintf(stderr, "QWEN4 Method 16 B=4 failed rc=%d\n", rc); return 1; }
 
-    // Compare KV buffer (head-major Q8!) and router outputs 0-bit exact!
     if (memcmp(st_seq, st_bat, 2u * kv_t_b) != 0) {
         fprintf(stderr, "QWEN4 Q8 FAIL: Method 16 B=4 KV != Method 8 sequential!\n");
         return 1;
@@ -1934,16 +1803,11 @@ static int run_test_slabs(void) {
     return 0;
 }
 
-// ============================================================================
-// TEST 5: --method17 (Method 17 bench: legacy F16 default + Q8 up to seq=32768)
-// ============================================================================
-
 static int run_test_method17(void) {
     init_dsp_runtime(4u);
     rng_t rng = { 0x3141592653589793ULL };
     err_stats_t worst = {0};
 
-    // 1) Legacy 8-u32 params -> F16 path unchanged
     {
         uint32_t nh = 16u, nkv = 4u, hd = 128u, seq = 64u;
         float *q = (float *)xalloc_aligned(128u, nh * hd * sizeof(float));
@@ -1971,7 +1835,6 @@ static int run_test_method17(void) {
                     rc, (unsigned long long)stats[2], kv_bytes);
             return 1;
         }
-        // Verify F16 refuses seq=16385
         p8[3] = 16385u; p8[7] = 16385u;
         if (dsp_invoke(MAKE_SCALAR(17, 4, 3), args) == 0) {
             fprintf(stderr, "M17 F16 FAIL: accepted seq=16385\n"); return 1;
@@ -1979,14 +1842,13 @@ static int run_test_method17(void) {
         free(q); free(k); free(v); free(out); free(kv);
     }
 
-    // 2) Q8 mode (p[8] = 2) across hd={64, 128, 256, 512} + sliding + seq_len=32768!
     struct { uint32_t nh, nkv, hd, seq, sw, sp, cap; } cases[] = {
         { 40u, 8u,  64u,   255u, 1u, 131u,   255u },
         { 16u, 4u, 128u,   512u, 0u,   0u,   512u },
         {  8u, 2u, 256u,   300u, 1u, 145u,   300u },
         {  8u, 2u, 512u,   200u, 0u,   0u,   200u },
-        { 16u, 4u, 128u, 32768u, 0u,   0u, 32768u }, // Long 32768!
-        { 40u, 8u,  64u, 32768u, 0u,   0u, 32768u }, // Long 32768 g_sz=5!
+        { 16u, 4u, 128u, 32768u, 0u,   0u, 32768u },
+        { 40u, 8u,  64u, 32768u, 0u,   0u, 32768u },
     };
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
         uint32_t nh = cases[i].nh, nkv = cases[i].nkv, hd = cases[i].hd;
@@ -2025,7 +1887,6 @@ static int run_test_method17(void) {
                     i, hd, seq, rc, (unsigned long long)stats[2], (unsigned long long)exp_bytes);
             return 1;
         }
-        // Verify attention output against f64 ref computed from the Q8 KV buffer Method 17 wrote!
         ref_attn_gqa_q8_f64(q, kv, kv + t_stride, NULL, ref, 1.0f / sqrtf((float)hd),
                             nh, nkv, hd, cap, sw, sp, seq);
         err_stats_t e = compare_vecs(out, ref, nh * hd);
@@ -2036,7 +1897,6 @@ static int run_test_method17(void) {
             return 1;
         }
 
-        // Also check non-pow2 hd=192 rejected in Q8
         if (i == 0u) {
             p9[2] = 192u;
             if (dsp_invoke(MAKE_SCALAR(17, 4, 3), args) == 0) {

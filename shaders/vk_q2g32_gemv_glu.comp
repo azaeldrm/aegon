@@ -1,11 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Ultra-fast SWAR + unpackUnorm4x8 Fused gate + up + SiLU/GeLU Q2_G32 (2.500 bpw SoA) GEMV!
-//   - 64-lane coalesced uvec2 (64-bit) weight loads (1 LDG.64 per 32-element group -> 512B/wave burst!)
-//   - Hardware unpackUnorm4x8 + single *255.0 epilogue before SiLU/GeLU
-//   - Reads activation x ONCE across 4 gate rows + 4 up rows (8x x reuse!)
-//   - Zero-barrier subgroupAdd on 64-wide Adreno wavefronts (1-barrier hybrid on Mali/NVIDIA)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
@@ -15,13 +10,13 @@ layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint g_qs_word_off; // byte_off / 4 (always 8B aligned -> multiple of 2)
-    uint g_sc_word_off; // byte_off / 4
-    uint u_qs_word_off; // byte_off / 4 (always 8B aligned -> multiple of 2)
-    uint u_sc_word_off; // byte_off / 4
-    uint x_vec4_off;    // float_off / 4
-    uint y_f32_off;     // float_off
-    uint mode;          // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+    uint g_qs_word_off;
+    uint g_sc_word_off;
+    uint u_qs_word_off;
+    uint u_sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint mode;
 } pc;
 
 shared float s_sub[8][8];

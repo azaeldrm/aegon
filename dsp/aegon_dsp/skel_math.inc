@@ -1,6 +1,3 @@
-// Scalar and HVX math helpers, RMSNorm, RoPE, clocks and prefetch.
-// Part of aegon_dsp_skel.c, included there in order.
-
 static inline float dsp_sqrtf(float x) {
 #ifdef __hexagon__
     if (sqrtf) return sqrtf(x);
@@ -133,7 +130,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_splat_f32(float f) {
     return Q6_V_vsplat_R(u.i);
 }
 
-// Pure-HVX v75 QF32 reciprocal (d > 0): 3 Newton-Raphson iterations -> < 1.5 ULP!
 static __attribute__((always_inline)) inline HVX_Vector hvx_rcpf_fast(HVX_Vector d) {
     HVX_Vector c_two = hvx_splat_f32(2.0f);
     HVX_Vector neg_d = Q6_V_vxor_VV(d, Q6_V_vsplat_R((int32_t)0x80000000u));
@@ -147,7 +143,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_rcpf_fast(HVX_Vector
     return y;
 }
 
-// Pure-HVX v75 QF32 expf: Cody-Waite range reduction + degree-6 Horner -> < 2 ULP!
 static __attribute__((always_inline)) inline HVX_Vector hvx_expf_fast_qf32(HVX_Vector x) {
     HVX_Vector xc = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(x, hvx_splat_f32(88.0f)), hvx_splat_f32(-88.0f));
     HVX_Vector k = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc, hvx_splat_f32(1.4426950408889634f)));
@@ -186,7 +181,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_silu_fast(HVX_Vector
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, hvx_sigmoid_fast(x)));
 }
 
-// Exact identity: 0.5 * x * (1 + tanh(u)) == x * sigmoid(2u)
 static __attribute__((always_inline)) inline HVX_Vector hvx_gelu_tanh(HVX_Vector x) {
     HVX_Vector xc = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(x, hvx_splat_f32(10.0f)), hvx_splat_f32(-10.0f));
     HVX_Vector x2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc, xc));
@@ -208,8 +202,6 @@ static inline float hvx_reduce_qf32_scalar(HVX_Vector acc_qf32) {
     return res.f;
 }
 
-// Loop-level aligned branching kills LLVM 23 bottom-up SimplifyCFG valign downgrade!
-// Safe when out == x (in-place RMSNorm).
 static void dsp_rmsnorm(const float *x, const float *w, uint32_t n, float eps, float *out) {
     if ((n & 31u) == 0u && (((uintptr_t)out) & 127u) == 0u) {
         uint32_t nv = n >> 5;
@@ -420,8 +412,6 @@ static inline uint16_t f32_to_f16_bits(float x) {
     return (uint16_t)(sign | ((uint16_t)e << 10) | (uint16_t)(round >> 13));
 }
 
-// Convert non-negative scaled softmax weight (in [0, 16384]) to normal FP16 bits.
-// Flushes < 2^-14 (i.e. raw probability < 2^-28 ~= 3.7e-9) to 0 for exact zero-skip in P*V!
 static __attribute__((always_inline)) inline uint16_t pv_weight_to_f16_bits(float x) {
     union { float f; uint32_t u; } v = { x };
     uint32_t bits = v.u;
@@ -437,10 +427,6 @@ static __attribute__((always_inline)) inline uint16_t pv_weight_to_f16_bits(floa
     return (uint16_t)((e << 10) | (round >> 13));
 }
 
-// Zero-shuffle FP32 -> HVX-native FP16 (Vhf) store:
-// Packs src[2i] into even halfword lanes (.lo) and src[2i+1] into odd halfword lanes (.hi).
-// Matches Q6_Wqf32_vmpy_VhfVhf (.lo = even, .hi = odd) with ZERO shuffles on write, QK^T, and P*V!
-// Requires: (n & 63u) == 0, src and dst 128B aligned.
 static __attribute__((always_inline)) inline void hvx_store_f32_as_vhf(
     const float *src, uint16_t *dst, uint32_t n
 ) {

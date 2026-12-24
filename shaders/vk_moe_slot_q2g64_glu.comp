@@ -1,12 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Slot-table GPU MoE Q2_G64 (2.250 bpw SoA) fused gate + up + SiLU expert kernel.
-// Shared identically by resident mixed `.aegon` and bounded `VkExpertCache` modes (bit-identical!):
-//   SPEC_MODE == 0u: resident decode/verify (gy = top_k, gz = batch, LUT eid -> e_base)
-//   SPEC_MODE == 1u: resident grouped prefill (gy = bucket_experts, gz = ceil(B/8), LUT -> (eid, e_base))
-//   SPEC_MODE == 2u: bounded decode/verify (gy = bucket_entries, gz = 1, route_u32 -> (slot_idx, e_base))
-//   SPEC_MODE == 3u: bounded grouped prefill (gy = bucket_groups, gz = ceil(max_m/8), route_u32 -> (cnt, sbase, e_base))
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_MODE = 0u;
 

@@ -1,12 +1,3 @@
-// Method 29: a whole dense model step in one call.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// ============================================================================
-// Method 29: Single-call whole-model dense decode/verify step (B=1..4)
-// Executes optional Gemma4 PLE projection + norm, all slabs, final RMSNorm,
-// and Q4_G32 lm_head top-2 under a single qurt_hvx_lock(1) by invoking the
-// existing slab/GEMV/GEMM op bodies directly.
-// ============================================================================
 #define DENSE_ARCH_GEMMA4 0u
 #define DENSE_ARCH_QWEN35 1u
 #define DENSE_PLE_MAX_FLOATS 65536u
@@ -15,37 +6,36 @@
 #define DENSE_STEP_FLAG_PLE_MP_STRIPED  2u
 
 typedef struct {
-    uint32_t arch;              // 0 = Gemma4, 1 = Qwen35
-    uint32_t batch;             // 1..4
-    uint32_t pos0;              // starting token position
-    uint32_t num_slabs;         // number of slabs in slab_descs_dsp_va
-    uint32_t hidden_size;       // hs
-    uint32_t vocab_size;        // lm_head rows
-    uint32_t num_layers;        // total model layers (for Gemma4 PLE)
-    uint32_t ple_dim;           // Gemma4 ple_dim (0 if none)
-    float    rms_norm_eps;      // eps
-    float    mp_scale;          // Gemma4 hs^-0.5
-    float    inv_sqrt2;         // Gemma4 1/sqrt(2)
-    uint32_t slab_descs_dsp_va; // static rpcmem VA of slab_desc_t[num_slabs] or qwen35_slab_desc_t[num_slabs]
-    uint32_t kv_state_dsp_va;   // kv_dsp_va (Gemma4) or state_dsp_va (Qwen35)
-    uint32_t snap_dsp_va;       // Qwen35 snap_dsp_va (0 for Gemma4 or B==1)
-    uint32_t snap_step_stride;  // Qwen35 snap_step_stride
-    uint32_t final_norm_dsp_va; // static rpcmem VA of float[hs]
-    uint32_t ple_norm_dsp_va;   // static rpcmem VA of float[ple_dim] (0 if none)
-    uint32_t ple_mp_dsp_va;     // static rpcmem VA of ple_model_proj weights (0 if none)
-    uint32_t ple_mp_is_q3;      // 0=Q4, 1=Q3
+    uint32_t arch;
+    uint32_t batch;
+    uint32_t pos0;
+    uint32_t num_slabs;
+    uint32_t hidden_size;
+    uint32_t vocab_size;
+    uint32_t num_layers;
+    uint32_t ple_dim;
+    float    rms_norm_eps;
+    float    mp_scale;
+    float    inv_sqrt2;
+    uint32_t slab_descs_dsp_va;
+    uint32_t kv_state_dsp_va;
+    uint32_t snap_dsp_va;
+    uint32_t snap_step_stride;
+    uint32_t final_norm_dsp_va;
+    uint32_t ple_norm_dsp_va;
+    uint32_t ple_mp_dsp_va;
+    uint32_t ple_mp_is_q3;
     uint32_t ple_mp_hi_off;
     uint32_t ple_mp_sc_off;
-    uint32_t lm_head_dsp_va;    // static rpcmem VA of lm_head weights (Q4_G32)
+    uint32_t lm_head_dsp_va;
     uint32_t lm_head_sc_off;
-    uint32_t flags;             // bit 0 = lm_head striped, bit 1 = ple_model_proj striped
+    uint32_t flags;
 } dense_step_desc_t;
 _Static_assert(sizeof(dense_step_desc_t) == 96u, "dense_step_desc_t ABI size mismatch");
 
 static float g_dense_ple_all[DENSE_PLE_MAX_FLOATS] __attribute__((aligned(128)));
 static float g_dense_norm_tmp[AEGON_TOP2_MAX_B * DENSE_NORM_MAX_HS] __attribute__((aligned(128)));
 
-// Sequential IEEE-754 f32 RMSNorm (no FMA contraction) matching host rmsnorm_exact bit-for-bit.
 static void dsp_rmsnorm_exact(const float *x, const float *w, float eps, uint32_t n, float *out) {
 #ifdef __clang__
 #pragma clang fp contract(off)
@@ -90,12 +80,6 @@ static void dsp_ple_combine_exact(
     }
 }
 
-// in[0]: dense_step_desc_t (96B)
-// in[1]: aux (Gemma4: cos/sin + ple_tok[B*num_layers*ple_dim]; Qwen3.5: cos/sin[B*128])
-// in[2]: h_in[B * hs]
-// out[0]: norm_out[B * hs] (post-final-RMSNorm hidden states for MTP & softcap fallback)
-// out[1]: top2_out[B] (aegon_top2_t[B])
-// out[2]: stats[16] { cycles, total_ticks, ple_ticks, lm_ticks, sub_ticks[7], slabs_ticks, ... }
 static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 3) return -1;
     if (pra[0].buf.nLen < sizeof(dense_step_desc_t)) return -2;
@@ -164,7 +148,6 @@ static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         const float *sin_f = cos_f + (size_t)batch * 256u;
         const float *ple_tok = sin_f + (size_t)batch * 256u;
 
-        // 1. Optional PLE model projection + norm + combine (into [layer][batch][ple_dim])
         if (ple_dim > 0u) {
             if (ple_dim > 512u || (size_t)batch * ple_total > DENSE_PLE_MAX_FLOATS
                 || D->ple_mp_dsp_va == 0u || D->ple_norm_dsp_va == 0u) {
@@ -208,7 +191,6 @@ static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             ple_ticks = read_utimer() - tp0;
         }
 
-        // 2. All slabs in place (zero inter-slab h copies!)
         uint64_t ts0 = read_utimer();
         uint32_t layer_cursor = 0u;
         if (batch == 1u) {
@@ -224,7 +206,6 @@ static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
                 layer_cursor += sd->num_layers;
             }
             slabs_ticks = read_utimer() - ts0;
-            // 3. Final RMSNorm + Q4 lm_head top-2
             uint64_t tl0 = read_utimer();
             dsp_rmsnorm_exact(h, final_norm_w, D->rms_norm_eps, hs, g_dense_norm_tmp);
             __builtin_memcpy(norm_out, g_dense_norm_tmp, (size_t)hs * sizeof(float));

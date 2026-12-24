@@ -1,6 +1,3 @@
-// Top-2 tracking and MTP drafter helpers. Host tests extract the blocks between the AEGON_*_BEGIN/END marks.
-// Part of aegon_dsp_skel.c, included there in order.
-
 #pragma region AEGON_TOP2
 #define AEGON_TOP2_MAX_B       8u
 #define AEGON_TOP2_TILE_ROWS   256u
@@ -10,11 +7,11 @@
 #define AEGON_GEMV_FLAG_HMX_BENCH 8u
 
 typedef struct {
-    uint32_t best_id;      // lowest index achieving best_bits (0 if all entries are -Inf/NaN)
-    uint32_t best_bits;    // IEEE-754 f32 bits of max value (0xff800000 = -Inf if none > -Inf)
-    uint32_t second_id;    // lowest index achieving second_bits (0xffffffff if none strictly < best)
-    uint32_t second_bits;  // IEEE-754 f32 bits of max value strictly < best (0xff800000 = -Inf if none)
-    uint32_t flags;        // bit 0: has_non_finite (any NaN or +/-Inf encountered)
+    uint32_t best_id;
+    uint32_t best_bits;
+    uint32_t second_id;
+    uint32_t second_bits;
+    uint32_t flags;
     uint32_t reserved;
 } aegon_top2_t;
 _Static_assert(sizeof(aegon_top2_t) == 24u, "aegon_top2_t ABI size mismatch");
@@ -29,8 +26,6 @@ static inline int aegon_f32_bits_is_nan(uint32_t u) {
     return (u & 0x7fffffffu) > 0x7f800000u;
 }
 
-// Total order key for non-NaN IEEE-754 binary32 values, normalizing -0.0 to +0.0.
-// Safe under -ffinite-math-only because all comparisons happen on uint32_t bits.
 static inline uint32_t aegon_f32_bits_order_key(uint32_t u) {
     if (u == 0x80000000u) u = 0u;
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
@@ -46,8 +41,8 @@ static inline void aegon_top2_init(aegon_top2_t *st) {
 }
 
 static inline int32_t aegon_top2_hvx_thresh(uint32_t sec_bits) {
-    if (sec_bits == 0xff800000u) return (int32_t)0x80000000u; // -Inf: every finite lane passes
-    if (sec_bits == 0x00000000u || sec_bits == 0x80000000u) return -2; // conservative for -0.0 / +0.0
+    if (sec_bits == 0xff800000u) return (int32_t)0x80000000u;
+    if (sec_bits == 0x00000000u || sec_bits == 0x80000000u) return -2;
     return (sec_bits & 0x80000000u) ? (int32_t)(sec_bits ^ 0x7fffffffu) : (int32_t)sec_bits;
 }
 
@@ -77,7 +72,6 @@ static inline void aegon_top2_update_slice(
                 ? *(const HVX_Vector *)(vals + i)
                 : hvx_load_unaligned(vals + i);
 
-            // Signed-ordered int32 map for all finite lanes; any NaN/Inf maps to INT32_MAX (0x7fffffff).
             HVX_Vector v_pos     = Q6_Vw_vmax_VwVw(v, v_zero);
             HVX_Vector v_neg     = Q6_Vw_vmin_VwVw(v, v_zero);
             HVX_Vector v_neg_ord = Q6_Vw_vmin_VwVw(Q6_V_vxor_VV(v_neg, v_7fffffff), v_zero);
@@ -170,7 +164,6 @@ static inline void aegon_top2_update_second(
     }
 }
 
-// Merge rhs into acc, where all row indices in rhs are strictly greater than all in acc.
 static inline void aegon_top2_merge(aegon_top2_t *acc, const aegon_top2_t *rhs) {
     acc->flags |= rhs->flags;
     uint32_t ka = aegon_f32_bits_order_key(acc->best_bits);
@@ -203,10 +196,10 @@ static inline void aegon_top2_merge(aegon_top2_t *acc, const aegon_top2_t *rhs) 
 #define MTP_GEMMA4_MAX_LAYERS   8u
 
 typedef struct {
-    uint32_t subop;              // MTP_SUBOP_QWEN35_COMMIT or MTP_SUBOP_QWEN35_DRAFT
-    uint32_t mat_dtype;          // MAT_DTYPE_Q4_G32 (0) or MAT_DTYPE_Q8_G32 (4)
-    uint32_t lm_head_dtype;      // MAT_DTYPE_Q4_G32 (0)
-    uint32_t lm_head_layout;     // 0 = legacy Q4_G32 SoA, 1 = word-striped Q4_G32 SoA
+    uint32_t subop;
+    uint32_t mat_dtype;
+    uint32_t lm_head_dtype;
+    uint32_t lm_head_layout;
 
     uint32_t hidden_size;
     uint32_t intermediate_size;
@@ -232,7 +225,7 @@ typedef struct {
     uint32_t kv_v_off;
     uint32_t lm_head_va;
     uint32_t lm_head_sc_off;
-    uint32_t kv_format;          // KV_FMT_F16 (1) or KV_FMT_Q8 (2) for MTP's own KV cache
+    uint32_t kv_format;
 
     uint32_t pre_fc_norm_e_off;
     uint32_t pre_fc_norm_h_off;
@@ -279,30 +272,30 @@ typedef struct {
 _Static_assert(sizeof(mtp_gemma4_layer_desc_t) == 72u, "mtp_gemma4_layer_desc_t ABI size mismatch");
 
 typedef struct {
-    uint32_t subop;                  // MTP_SUBOP_GEMMA4_DRAFT (4)
-    uint32_t lm_head_dtype;          // MAT_DTYPE_Q4_G32 (0)
-    uint32_t lm_head_layout;         // 0 = legacy Q4_G32 SoA, 1 = striped Q4_G32 SoA
-    uint32_t use_ordered_embeddings; // 0 = dense head, 1 = clustered top-k head
+    uint32_t subop;
+    uint32_t lm_head_dtype;
+    uint32_t lm_head_layout;
+    uint32_t use_ordered_embeddings;
 
-    uint32_t backbone_hidden_size;   // 1536 (E2B) or 2560 (E4B)
-    uint32_t hidden_size;            // 256
-    uint32_t intermediate_size;      // 2048
-    uint32_t num_layers;             // 4 (<= MTP_GEMMA4_MAX_LAYERS)
+    uint32_t backbone_hidden_size;
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint32_t num_layers;
 
-    uint32_t num_heads;              // 4
-    uint32_t num_kv_heads;           // 1 (E2B) or 2 (E4B)
-    uint32_t head_dim;               // 256
-    uint32_t global_head_dim;        // 512
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t global_head_dim;
 
-    uint32_t sliding_window;         // 512
-    uint32_t vocab_size;             // 262144
-    uint32_t num_centroids;          // 2048
-    uint32_t top_k;                  // 32
+    uint32_t sliding_window;
+    uint32_t vocab_size;
+    uint32_t num_centroids;
+    uint32_t top_k;
 
-    uint32_t per_centroid;           // 128
-    uint32_t k_max;                  // 1..=MTP_MAX_DRAFT_K
+    uint32_t per_centroid;
+    uint32_t k_max;
     uint32_t last_token;
-    uint32_t kv_len;                 // committed target session pos
+    uint32_t kv_len;
 
     uint32_t sw_kv_cap;
     uint32_t fl_kv_cap;
@@ -332,7 +325,7 @@ typedef struct {
     uint32_t final_norm_off;
     uint32_t centroids_qs_off;
     uint32_t centroids_sc_off;
-    uint32_t kv_format;              // KV_FMT_F16 (1) or KV_FMT_Q8 (2) of TARGET KV cache
+    uint32_t kv_format;
 
     mtp_gemma4_layer_desc_t layers[MTP_GEMMA4_MAX_LAYERS];
 } mtp_gemma4_desc_t;
@@ -363,9 +356,6 @@ static inline void mtp_dequant_q4_row_ex(
     mtp_dequant_q4_target_row(qs_all, sc_all, row, cols, layout, 1.0f, out);
 }
 
-// Sum exp(v - best_val) for all finite lanes with (v - best_val) > -20.0f, matching FastQwen35MtpDrafter.
-// Uses an HVX 32-lane integer prefilter (safe under -ffinite-math-only) to skip inactive vectors,
-// and vectorized 32-lane hvx_expf_fast accumulation on active finite vectors (~30x faster than scalar expf).
 static inline float mtp_shortlist_sum_exp_slice(
     const float *vals, uint32_t count, float best_val
 ) {

@@ -1,10 +1,3 @@
-// ============================================================================
-// Bit-accurate Host C Emulator for Hexagon v75 128B HVX Intrinsics
-//
-// Used ONLY by host-side unit tests (`AEGON_HVX_HOST_EMU=1`) to compile and
-// execute the ACTUAL `fwht_hvx.inc` and `q2_hvx.inc` kernels on x86_64/arm64
-// and cross-check them against `aegon-core` and `aegon-cpu` oracles.
-// ============================================================================
 #ifndef AEGON_HVX_HOST_EMU_H
 #define AEGON_HVX_HOST_EMU_H
 
@@ -801,7 +794,6 @@ static inline uint16_t f32_to_f16_bits(float x) {
     return emu_f32_to_f16_bits(x);
 }
 
-// Shared helpers matching `aegon_dsp_skel.c` & `q3_g32_hvx.inc`
 static inline HVX_Vector hvx_splat_f32(float f) {
     int32_t bits;
     memcpy(&bits, &f, 4);
@@ -947,7 +939,6 @@ static inline HVX_Vector hvx_q2_dot16(
     return d;
 }
 
-// Exact production HVX approximations from `aegon_dsp_skel.c`
 static inline HVX_Vector hvx_rcpf_fast(HVX_Vector d) {
     HVX_Vector c_two = hvx_splat_f32(2.0f);
     HVX_Vector neg_d = Q6_V_vxor_VV(d, Q6_V_vsplat_R((int32_t)0x80000000u));
@@ -999,7 +990,6 @@ static inline HVX_Vector hvx_silu_fast(HVX_Vector x) {
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, hvx_sigmoid_fast(x)));
 }
 
-// Exact identity: 0.5 * x * (1 + tanh(u)) == x * sigmoid(2u)
 static inline HVX_Vector hvx_gelu_tanh(HVX_Vector x) {
     HVX_Vector xc = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(x, hvx_splat_f32(10.0f)), hvx_splat_f32(-10.0f));
     HVX_Vector x2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc, xc));
@@ -1008,6 +998,6 @@ static inline HVX_Vector hvx_gelu_tanh(HVX_Vector x) {
     HVX_Vector two_u = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(inner, hvx_splat_f32(1.5957691216057308f)));
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, hvx_sigmoid_fast(two_u)));
 }
-#endif // AEGON_DSP_SKEL_HOST_EMU
+#endif
 
-#endif // AEGON_HVX_HOST_EMU_H
+#endif

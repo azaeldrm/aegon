@@ -1,14 +1,3 @@
-// ============================================================================
-// Qwen4-35B-A3B Async DSP+UFS Pipelined MoE (Methods 14 & 15) +
-// Batched Expert-Grouped Q2_G32 Prefill (Method 16)
-//
-// Included directly after `op_run_qwen4_moe_and_next` in `aegon_dsp_skel.c`.
-// Uses ONLY symbols already declared before `op_run_qwen4_moe_and_next`.
-// Zero large stack allocations (all scratch in g_prefill_l2 / g_l2_scratch).
-// ============================================================================
-
-// Self-contained batched dispatch helpers (safe regardless of include position
-// relative to dispatch_quant_xb / dispatch_q4_gemm_b in aegon_dsp_skel.c).
 static inline void q4p_dispatch_quant_xb(const float *x_all, uint32_t batch, uint32_t cols) {
     g_ctx.job_kind = JOB_KIND_QUANT_B;
     g_ctx.quant_job.src0 = x_all;
@@ -57,15 +46,6 @@ static inline void q4p_dispatch_q4_gemm_b(
     dispatch_current_job();
 }
 
-// ============================================================================
-// Method 14: Execute cached hit experts concurrently while ARM64 reads UFS misses.
-// Accumulates hit expert outputs directly onto `g_q4_shexp_out` (which already
-// holds the Shared Expert output from `run_qwen4_trunk_inplace`), leaving
-// `g_q4_h_streams` untouched for Method 15.
-//
-// in[0]:  qwen4_moe_step_desc_t (top_k = n_hits, exp_dsp_va[0..n_hits], top_w[0..n_hits])
-// out[0]: uint64_t[4] { cycles, total_ticks, n_hits, 0 }
-// ============================================================================
 static int op_run_qwen4_moe_hits(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 1 || n_out < 1) return -1;
     const qwen4_moe_step_desc_t *D = (const qwen4_moe_step_desc_t *)pra[0].buf.pv;
@@ -95,18 +75,6 @@ static int op_run_qwen4_moe_hits(remote_arg *pra, uint32_t n_in, uint32_t n_out)
     return 0;
 }
 
-// ============================================================================
-// Method 15: Execute missed experts (after ARM64 finishes UFS load + FastRPC
-// cache sync), combine with `g_q4_shexp_out` (Shared Expert + Method 14 Hits),
-// inject into 4 HC streams (`g_q4_h_streams`), and optionally fuse `next_layer`!
-//
-// in[0]:        qwen4_moe_step_desc_t (top_k = n_misses, ..., next_layer)
-// in[1]:        aux_buf [cos(64), sin(64)]
-// in[2..n_in]:  newly-filled LRU miss slot buffers (auto cache-synced by FastRPC!)
-// out[0]:       qwen4_route_out_t (populated when has_next_layer == 1)
-// out[1]:       h_streams_out (populated when return_h_streams == 1; 4B dummy otherwise)
-// out[2]:       uint64_t[4] { cycles, total_ticks, moe_ticks, trunk_ticks }
-// ============================================================================
 static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 2 || n_out < 3) return -1;
     const qwen4_moe_step_desc_t *D = (const qwen4_moe_step_desc_t *)pra[0].buf.pv;
@@ -131,7 +99,6 @@ static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_ou
         if (rc != 0) { hvx_leave(locked); return rc; }
     }
 
-    // Canonical rank-order reduction (k = 0..total_top_k-1) over BOTH Method 14 hits & Method 15 misses!
     hvx_qwen4_moe_reduce_and_inject(
         g_q4_shexp_out, g_q4_exp_out[0], g_q4_exp_w, total_top_k,
         g_q4_ffn_inj, g_q4_h_streams, hs, hc
@@ -162,34 +129,23 @@ static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_ou
     return 0;
 }
 
-// ============================================================================
-// Method 16: Batched Multi-Token Qwen4 Prefill & Speculative Verify (up to B=32)
-//   op_code == 0: Batched Dense Trunk (HC Attn -> DeltaNet/FullGQA -> HC FFN
-//                 -> Router -> Gated Shared Expert) keeping h_streams_b,
-//                 mixed_in_b, shexp_out_b, ffn_inj_b persistent in g_prefill_l2.
-//                 When snap_dsp_va != 0 and batch in 2..=4, also captures per-step
-//                 DeltaNet conv_hist + s_state snapshots (t = 0..batch-2) for
-//                 Method 18 rollback in speculative decoding.
-//   op_code == 1: Expert-Grouped Q2_G32 MoE (supports chunked double-buffered
-//                 Hit/Miss overlap!) + optional HC inject + optional h_streams_out.
-// ============================================================================
 typedef struct {
-    uint32_t op_code;          // 0 = trunk_b, 1 = moe_group_b, 2 = debug/state probe
-    uint32_t batch;            // 1..Q4_PREFILL_MAX_B (32)
-    uint32_t flags;            // op 0: bit0=load_h_in, bit1=return_la; op 1: bit0=prequant, bit1=do_inject, bit2=return_h_out, bit3=is_g64, bit4=has_next_layer, bit5=want_next_la, bit6=is_q3g32, bit7=mixed_dtype
+    uint32_t op_code;
+    uint32_t batch;
+    uint32_t flags;
     uint32_t hs;
     uint32_t hc;
     uint32_t inter;
     uint32_t gate_bytes;
     uint32_t up_bytes;
-    uint32_t n_groups;         // op 1: unique expert count (0..Q4_PREFILL_MAX_UNIQ)
-    uint32_t snap_dsp_va;      // op 0/1(fused): 0 during normal prefill; non-zero for speculative verify (B=2..4)
-    uint32_t snap_step_stride; // op 0/1(fused): byte stride between snapshot slots (128B aligned)
-    uint32_t snap_conv_off;    // op 0/1(fused): layer conv_hist offset inside snapshot slot (128B aligned)
-    uint32_t snap_s_off;       // op 0/1(fused): layer s_state offset inside snapshot slot (128B aligned)
-    uint32_t exps_had_log2;    // op 1: Hadamard block log2 for Q2_G32 experts (0, 6, 7)
-    uint32_t top_k;            // op 1: canonical num_experts_per_tok (1..16)
-    qwen4_layer_desc_t layer;  // op 0/1(fused): layer descriptor (layer.pos = pos0)
+    uint32_t n_groups;
+    uint32_t snap_dsp_va;
+    uint32_t snap_step_stride;
+    uint32_t snap_conv_off;
+    uint32_t snap_s_off;
+    uint32_t exps_had_log2;
+    uint32_t top_k;
+    qwen4_layer_desc_t layer;
 } qwen4_prefill_desc_t;
 
 _Static_assert(sizeof(qwen4_layer_desc_t) == 312u, "qwen4_layer_desc_t ABI size mismatch");
@@ -199,17 +155,9 @@ _Static_assert(__builtin_offsetof(qwen4_prefill_desc_t, layer) == 60u, "qwen4_pr
 #define Q4P_FLAG_EXP_Q4_STRIPE    (1u << 6)
 #define Q4P_FLAG_EXP_Q3_STRIPE    (1u << 7)
 #define Q4P_FLAG_EXP_DN_Q4_STRIPE (1u << 8)
-#define Q4P_FLAG_IS_Q3G32         (1u << 9)   // op 1 bit 9: homogeneous Q3_G32 experts
-#define Q4P_FLAG_MIXED_DTYPE      (1u << 10)  // op 1 bit 10: per-group 2-bit dtype in groups[g].n_toks[31:30]
+#define Q4P_FLAG_IS_Q3G32         (1u << 9)
+#define Q4P_FLAG_MIXED_DTYPE      (1u << 10)
 
-// Persistent L2 offsets inside g_prefill_l2 (4096 KB total, all 128B aligned):
-//   [   0 KB .. 1024 KB): h_streams_b[32][8192]
-//   [1024 KB .. 1280 KB): mixed_in_b[32][2048]
-//   [1280 KB .. 1536 KB): shexp_out_b[32][2048]
-//   [1536 KB .. 1540 KB): ffn_inj_b[32][4]
-//   [1540 KB .. 1616 KB): pre-quantized Q2_G32/Q2_G64/Q3_G32 (or mixed G64) table (32 * 2432 B = 76 KB)
-//   [1616 KB .. 1700 KB): mixed G32+Q3 pre-quantized table (32 * 2688 B = 84 KB)
-//   [1700 KB .. 4096 KB): 2396 KB phase-overlaid scratch (fits B=32 DeltaNet=2048 KB, GQA=2176 KB, MoE=2048 KB)
 #define Q4P_OFF_H_STREAMS   (   0u * 1024u)
 #define Q4P_OFF_MIXED_IN    (1024u * 1024u)
 #define Q4P_OFF_SHEXP_OUT   (1280u * 1024u)
@@ -217,8 +165,8 @@ _Static_assert(__builtin_offsetof(qwen4_prefill_desc_t, layer) == 60u, "qwen4_pr
 #define Q4P_OFF_Q2G_TABLE   (1540u * 1024u)
 #define Q4P_OFF_Q3G_TABLE   (1616u * 1024u)
 #define Q4P_OFF_SCRATCH     (1700u * 1024u)
-#define Q4P_Q2G_TOK_STRIDE  2432u // 4*512 (xq0..3) + 128 (sc) + 256 (sum or sum_e+sum_o)
-#define Q4P_Q3G_TOK_STRIDE  2688u // 4*512 (xq0..3) + 128 (sc) + 256 (sum_x3) + 256 (sum_x7)
+#define Q4P_Q2G_TOK_STRIDE  2432u
+#define Q4P_Q3G_TOK_STRIDE  2688u
 _Static_assert((Q4P_OFF_H_STREAMS & 127u) == 0u && (Q4P_OFF_MIXED_IN & 127u) == 0u && (Q4P_OFF_SHEXP_OUT & 127u) == 0u && (Q4P_OFF_FFN_INJ & 127u) == 0u && (Q4P_OFF_Q2G_TABLE & 127u) == 0u && (Q4P_OFF_Q3G_TABLE & 127u) == 0u && (Q4P_OFF_SCRATCH & 127u) == 0u, "Q4P L2 offsets must be 128B aligned");
 _Static_assert(Q4P_OFF_H_STREAMS + Q4_PREFILL_MAX_B * 8192u * sizeof(float) <= Q4P_OFF_MIXED_IN, "Q4P L2 overlap: h_streams -> mixed_in");
 _Static_assert(Q4P_OFF_MIXED_IN + Q4_PREFILL_MAX_B * 2048u * sizeof(float) <= Q4P_OFF_SHEXP_OUT, "Q4P L2 overlap: mixed_in -> shexp_out");
@@ -351,11 +299,10 @@ static int q4p_run_trunk_batch(
     float *shexp_out_b = (float *)(g_prefill_l2 + Q4P_OFF_SHEXP_OUT);
     float *ffn_inj_b   = (float *)(g_prefill_l2 + Q4P_OFF_FFN_INJ);
 
-    // Off-stack small scratch inside g_l2_scratch:
-    float *scores      = (float *)(g_l2_scratch + 164u * 1024u); // 256 KB
-    float *alpha_buf   = (float *)(g_l2_scratch + 420u * 1024u); //   8 KB
-    float *beta_buf    = (float *)(g_l2_scratch + 428u * 1024u); //   8 KB
-    float *attn_inj_b  = (float *)(g_l2_scratch + 436u * 1024u); //   1 KB
+    float *scores      = (float *)(g_l2_scratch + 164u * 1024u);
+    float *alpha_buf   = (float *)(g_l2_scratch + 420u * 1024u);
+    float *beta_buf    = (float *)(g_l2_scratch + 428u * 1024u);
+    float *attn_inj_b  = (float *)(g_l2_scratch + 436u * 1024u);
 
     if (aux_all != g_q4p_aux_b) {
         __builtin_memcpy(g_q4p_aux_b, aux_all, (size_t)batch * 128u * sizeof(float));
@@ -364,7 +311,6 @@ static int q4p_run_trunk_batch(
         __builtin_memcpy(h_streams_b, h_in, (size_t)batch * hc_hs * sizeof(float));
     }
 
-    // 1. Batched Attention Hyper-Connection mix (or standard 1-stream RMSNorm)
     if (std_res) {
         const float *nw = (const float *)(slab + L->hc_attn_norm_off);
         for (uint32_t t = 0u; t < batch; t++) {
@@ -386,7 +332,6 @@ static int q4p_run_trunk_batch(
         for (uint32_t t = 0; t < nb; t++) q4_dbg_record_f32(g_q4_dbg_layer, t, 0u, mixed_in_b + (size_t)t * hs, hs);
     }
 
-    // 2. Batched DeltaNet, ShortConv, or Full GQA (phase-overlaid inside 2480 KB scratch -> fits B=32!)
     uint32_t md = L->mat_dtypes;
     uint32_t hp = L->had_log2_pack;
     float *sublayer_b = NULL;
@@ -396,7 +341,7 @@ static int q4p_run_trunk_batch(
         if (Q4P_OFF_SCRATCH + bcx_bytes + hs_bytes > sizeof(g_prefill_l2)) return -3;
         float *bcx_b = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH);
         float *y_b   = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH + bcx_bytes);
-        sublayer_b   = bcx_b; // overlaid after JOB_KIND_SHORTCONV finishes and y_b is quantized into VTCM
+        sublayer_b   = bcx_b;
 
         uint32_t in_dt = mat_dtype_at(md, 0u), in_st = mat_is_striped(md, 0u);
         dispatch_quant_xb_ex(mixed_in_b, batch, hs, qmask_for_mat(in_dt, in_st), had_at(hp, 0u));
@@ -442,11 +387,6 @@ static int q4p_run_trunk_batch(
         size_t sub_off = (hs_bytes <= qkv_bytes) ? Q4P_OFF_SCRATCH : (Q4P_OFF_SCRATCH + qkv_bytes + inner_bytes);
         if (sub_off + hs_bytes > sizeof(g_prefill_l2)) return -3;
 
-        // Phase overlay:
-        //   - GEMM writes qkv_gate_b [SCRATCH + 0 .. +qkv_gate_bytes)
-        //   - In-place split packs qkv_b [SCRATCH + 0 .. +qkv_bytes) and z_b [z_off .. +inner_bytes)
-        //   - DELTANET_B reads qkv_b + z_b and writes attn_b [SCRATCH + qkv_bytes .. +inner_bytes)
-        //   - ssm_out reads attn_b and writes sublayer_b [sub_off .. +hs_bytes)
         float *qkv_gate_b = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH);
         float *qkv_b      = qkv_gate_b;
         float *attn_b     = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH + qkv_bytes);
@@ -461,7 +401,6 @@ static int q4p_run_trunk_batch(
             qkv_dim + inner, hs, batch, qkv_gate_b
         );
 
-        // Qwen4 beta_alpha_f32 layout: rows [0..n_vh) = beta_raw, rows [n_vh..2*n_vh) = alpha
         const float *ba_f32 = (const float *)(slab + L->beta_alpha_f32_off);
         dispatch_f32_gemm_ab_b(
             ba_f32 + (size_t)n_vh * hs,
@@ -476,8 +415,6 @@ static int q4p_run_trunk_batch(
             __builtin_memcpy(z_b + (size_t)t * inner, src + qkv_dim, (size_t)inner * sizeof(float));
             if (t > 0u) {
                 float *dst = qkv_b + (size_t)t * qkv_dim;
-                // dst < src strictly (t * qkv_dim < t * (qkv_dim + inner)), so forward copy is overlap-safe
-                // and never touches src for any subsequent token t' > t.
                 uint32_t i = 0u;
                 for (; i + 32u <= qkv_dim; i += 32u) {
                     hvx_store_unaligned(dst + i, hvx_load_unaligned(src + i));
@@ -632,7 +569,6 @@ static int q4p_run_trunk_batch(
         dispatch_mat_gemm_b_ex(out_dt, out_st, slab + L->o_qs_off, slab + L->o_hi_off, (const uint16_t *)(slab + L->o_sc_off), hs, q_dim, batch, sublayer_b);
     }
 
-    // 3. Inject attention output into Hyper-Connection / residual stream (HVX vectorized)
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         uint32_t nb = batch < Q4_DBG_MAX_TOKS ? batch : Q4_DBG_MAX_TOKS;
         for (uint32_t t = 0; t < nb; t++) q4_dbg_record_f32(g_q4_dbg_layer, t, 1u, sublayer_b + (size_t)t * hs, hs);
@@ -656,7 +592,6 @@ static int q4p_run_trunk_batch(
         for (uint32_t t = 0; t < nb; t++) q4_dbg_record_f32(g_q4_dbg_layer, t, 2u, h_streams_b + (size_t)t * hc_hs, hc_hs);
     }
 
-    // 4. Batched FFN Hyper-Connection mix (or standard 1-stream post-attn RMSNorm)
     if (std_res) {
         const float *nw = (const float *)(slab + L->hc_ffn_norm_off);
         for (uint32_t t = 0u; t < batch; t++) {
@@ -678,7 +613,6 @@ static int q4p_run_trunk_batch(
         for (uint32_t t = 0; t < nb; t++) q4_dbg_record_f32(g_q4_dbg_layer, t, 3u, mixed_in_b + (size_t)t * hs, hs);
     }
 
-    // 5. Batched Router (4-thread row-outer x4 F32 GEMM -> softmax or sigmoid+bias -> Top-K normalized)
     uint32_t n_exp = L->num_experts;
     uint32_t top_k = L->top_k;
     size_t off = Q4P_OFF_SCRATCH;
@@ -728,7 +662,6 @@ static int q4p_run_trunk_batch(
         }
     }
 
-    // 6. Optional Batched Shared Expert (gated, ungated, or absent when shexp_inter == 0)
     if (L->shexp_inter == 0u) {
         __builtin_memset(shexp_out_b, 0, (size_t)batch * hs * sizeof(float));
     } else {
@@ -1009,7 +942,6 @@ static int q4p_run_moe_group_batch(
     uint32_t is_q3    = (D->flags & Q4P_FLAG_IS_Q3G32) != 0u;
     uint32_t is_mixed = (D->flags & Q4P_FLAG_MIXED_DTYPE) != 0u;
 
-    // Pre-quantize mixed_in_b[0..batch] into persistent activation table(s) on the first chunk
     if (D->flags & 1u) {
         if (is_mixed) {
             for (uint32_t t = 0; t < batch; t++) {
@@ -1080,8 +1012,6 @@ static int q4p_run_moe_group_batch(
     }
 
     if (use_canonical && n_groups >= g_ctx.n_threads) {
-        // Fast path: ONE 4-HVX work-stealing dispatch across ALL unique experts in this chunk!
-        // Zero barriers between experts, multi-token weight sharing (m = 1..4), parallel SwiGLU+quant!
         if (is_mixed) {
             g_ctx.job_kind = JOB_KIND_MIXED_AEGON_EXPERTS_BATCH;
         } else if (is_q3) {
@@ -1107,11 +1037,10 @@ static int q4p_run_moe_group_batch(
         __atomic_store_n(&g_ctx.q2g_batch_job.next_group, 0u, __ATOMIC_RELAXED);
         dispatch_current_job();
     } else if (n_groups > 0u) {
-        // Small chunk (1..3 experts) or oversized prefill fallback: 4-HVX row-sliced multi-token GEMM!
-        float *row_gate = (float *)(g_l2_scratch +   0u * 1024u); // 4 * 1024 f32 = 16 KB
-        float *row_up   = (float *)(g_l2_scratch +  16u * 1024u); // 4 * 1024 f32 = 16 KB
-        uint8_t *row_dn = g_l2_scratch + 32u * 1024u;             // 4 * 2048 B = 8 KB
-        float *row_out  = (float *)(g_l2_scratch +  48u * 1024u); // 4 * 2048 f32 = 32 KB (only if !use_canonical)
+        float *row_gate = (float *)(g_l2_scratch +   0u * 1024u);
+        float *row_up   = (float *)(g_l2_scratch +  16u * 1024u);
+        uint8_t *row_dn = g_l2_scratch + 32u * 1024u;
+        float *row_out  = (float *)(g_l2_scratch +  48u * 1024u);
 
         for (uint32_t g = 0; g < n_groups; g++) {
             const qwen4_exp_group_t *grp = &groups[g];
@@ -1363,7 +1292,6 @@ static int q4p_run_moe_group_batch(
         }
     }
 
-    // Final chunk: canonical rank-order reduction + inject combined (Shared + Routed) FFN into 4 HC streams!
     if (D->flags & 2u) {
         if (use_canonical) {
             g_ctx.job_kind = JOB_KIND_Q4_MOE_REDUCE_B;
@@ -1403,7 +1331,6 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
     if (!g_ctx.initialized || n_in < 1 || n_out < 1) return -1;
     const qwen4_prefill_desc_t *D = (const qwen4_prefill_desc_t *)pra[0].buf.pv;
 
-    // op_code == 2: optional debug stage probe control + DSP state save/restore (zero cost when unused!)
     if (D->op_code == 2u) {
         if (D->flags == 0u) {
             g_q4_dbg_enabled = 0u;
@@ -1488,7 +1415,6 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
         rc = q4p_run_moe_group_batch(D, groups, &stat3);
         stat2 = D->n_groups;
         if (rc == 0 && (D->flags & 16u)) {
-            // Fused next-layer batched trunk! Reuses persistent g_q4p_aux_b & returns next routes in out[0].
             qwen4_route_out_t *ro_b = (qwen4_route_out_t *)pra[n_in].buf.pv;
             rc = q4p_run_trunk_batch(D, g_q4p_aux_b, NULL, ro_b);
             if (rc == 0 && (D->flags & 32u) && n_out >= 3u) {

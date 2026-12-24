@@ -1,10 +1,6 @@
-// Zero-SDK bare-metal Hexagon v75 DSP probe skeleton.
-// Compiled exclusively with upstream Apache-2.0 LLVM/Clang + ld.lld.
-
 #include <stdint.h>
 #include <stddef.h>
 
-// FastRPC 32-bit DSP-side ABI (Hexagon is 32-bit ILP32)
 typedef struct {
     void *pv;
     uint32_t nLen;
@@ -23,8 +19,6 @@ _Static_assert(sizeof(remote_arg) == 8u, "Hexagon ILP32 remote_arg ABI must be 8
 #define REMOTE_SCALARS_INBUFS(sc)   (((sc) >> 16) & 0xffu)
 #define REMOTE_SCALARS_OUTBUFS(sc)  (((sc) >> 8)  & 0xffu)
 
-// Weak runtime symbols provided by fastrpc_shell_unsigned_3 / QURT on device.
-// Weak linkage ensures dlopen never fails even if an OS version omits a symbol.
 __attribute__((weak)) extern int qurt_hvx_lock(int mode);
 __attribute__((weak)) extern int qurt_hvx_unlock(void);
 __attribute__((weak)) extern int qurt_hvx_get_mode(void);
@@ -37,8 +31,6 @@ __attribute__((weak)) extern int qurt_thread_create(void *tid, void *attr, void 
 __attribute__((weak)) extern int pthread_create(void *tid, const void *attr, void *(*entry)(void *), void *arg);
 __attribute__((weak)) extern int pthread_join(uint32_t tid, void **retval);
 
-// HAP compute resource manager (VTCM + HMX + serialization)
-// compute_res_attr_t is an opaque struct; 256 bytes is well above its actual size.
 typedef struct {
     uint64_t opaque[32];
 } compute_res_attr_buf_t;
@@ -61,7 +53,6 @@ __attribute__((weak)) extern int HAP_release_VTCM(void *pVA);
 __attribute__((weak)) extern int HAP_query_total_VTCM(unsigned int *page_size, unsigned int *page_count);
 __attribute__((weak)) extern int HAP_query_avail_VTCM(unsigned int *avail_block_size, unsigned int *max_page_size, unsigned int *num_pages);
 
-// Weak HMX runtime / QuRT symbols to probe inside fastrpc_shell_unsigned_3
 __attribute__((weak)) extern int qurt_hmx_lock(int mode);
 __attribute__((weak)) extern int qurt_hmx_unlock(void);
 __attribute__((weak)) extern int qurt_hmx_assign(unsigned int tid, unsigned int type);
@@ -88,7 +79,6 @@ static inline uint64_t read_utimer(void) {
     return val;
 }
 
-// Symbol presence bitmask returned by method 1
 enum {
     SYM_QURT_HVX_LOCK            = 1u << 0,
     SYM_QURT_HVX_UNLOCK          = 1u << 1,
@@ -115,8 +105,6 @@ enum {
 
 typedef int32_t HVX_Vector __attribute__((__vector_size__(128))) __attribute__((aligned(128)));
 
-// Method 0: Ping + cycle/timer check
-// in[0]: uint32_t magic, out[0]: uint64_t[4] { magic^0xAE601234, upcycle0, utimer0, upcycle1-upcycle0 }
 static int op_ping(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 1 || n_out < 1) return -1;
     if (pra[0].buf.nLen < 4 || pra[n_in].buf.nLen < 32) return -2;
@@ -139,8 +127,6 @@ static int op_ping(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 1: Probe available QURT/HAP symbols + query VTCM capacity
-// out[0]: uint32_t[8] { sym_mask, hvx_mode, total_page_sz, total_page_cnt, avail_blk, max_page_sz, num_pages, query_rc }
 static int op_probe_syms(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_out < 1 || pra[n_in].buf.nLen < 32) return -2;
     uint32_t *out = (uint32_t *)pra[n_in].buf.pv;
@@ -191,11 +177,6 @@ static int op_probe_syms(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 2: HVX 128-byte vector compute verification (uint8 x int8 -> int32 vrmpybusv)
-// in[0]: uint8_t[N] (N multiple of 128)
-// in[1]: int8_t[N]
-// out[0]: int32_t[N/4] (each lane = dot4 of 4 bytes)
-// out[1]: uint64_t[4] { cycles, utimer_ticks, lock_rc, hvx_mode_after }
 static int op_hvx_dot4(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 2 || n_out < 2) return -1;
     uint32_t n = pra[0].buf.nLen;
@@ -212,7 +193,6 @@ static int op_hvx_dot4(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     int lock_rc = 0;
     int locked = 0;
     if (qurt_hvx_lock) {
-        // QURT_HVX_MODE_128B = 1
         lock_rc = qurt_hvx_lock(1);
         if (lock_rc == 0) locked = 1;
     }
@@ -224,7 +204,6 @@ static int op_hvx_dot4(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     for (uint32_t i = 0; i < n_vecs; i++) {
         HVX_Vector va = *(const HVX_Vector *)(a + i * 128u);
         HVX_Vector vb = *(const HVX_Vector *)(b + i * 128u);
-        // V6_vrmpybusv_128B: unsigned byte * signed byte, 4-way dot product into 32-bit lanes
         HVX_Vector vc = __builtin_HEXAGON_V6_vrmpybusv_128B(va, vb);
         *(HVX_Vector *)(c + i * 32u) = vc;
     }
@@ -244,18 +223,6 @@ static int op_hvx_dot4(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 3: Acquire VTCM (requested bytes), verify HVX read/write/compute in VTCM, benchmark VTCM vs DDR
-// in[0]: uint32_t[2] { requested_vtcm_bytes, iters }
-// out[0]: uint64_t[8] {
-//   [0] status (0 = ok),
-//   [1] acquired_bytes,
-//   [2] vtcm_ptr,
-//   [3] checksum (verification),
-//   [4] vtcm_read_cycles,
-//   [5] vtcm_read_utimer_ticks,
-//   [6] vtcm_mac_cycles (vrmpybusv_acc throughput),
-//   [7] vtcm_mac_utimer_ticks
-// }
 static int op_vtcm_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 1 || n_out < 1) return -1;
     if (pra[0].buf.nLen < 8 || pra[n_in].buf.nLen < 64) return -2;
@@ -273,7 +240,6 @@ static int op_vtcm_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     unsigned int res_ctx = 0;
     int used_hap_res = 0;
 
-    // Prefer HAP_compute_res_acquire (works cleanly on v68/v73/v75/v79+)
     if (HAP_compute_res_attr_init && HAP_compute_res_acquire && HAP_compute_res_release &&
         (HAP_compute_res_attr_set_vtcm_param_v2 || HAP_compute_res_attr_set_vtcm_param)) {
         compute_res_attr_buf_t attr;
@@ -303,14 +269,13 @@ static int op_vtcm_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         }
     }
 
-    // Fallback: HAP_request_VTCM
     if (!vtcm && HAP_request_VTCM && HAP_release_VTCM) {
         vtcm = HAP_request_VTCM(req_bytes, 0);
         if (vtcm) got_bytes = req_bytes;
     }
 
     if (!vtcm || got_bytes < 4096) {
-        out[0] = 1; // VTCM acquisition failed
+        out[0] = 1;
         out[1] = got_bytes;
         out[2] = (uint64_t)(uintptr_t)vtcm;
         if (used_hap_res && res_ctx) HAP_compute_res_release(res_ctx);
@@ -322,7 +287,6 @@ static int op_vtcm_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         if (qurt_hvx_lock(1) == 0) locked = 1;
     }
 
-    // Initialize VTCM with known byte pattern using HVX stores
     uint32_t n_vecs = got_bytes / 128u;
     HVX_Vector *vptr = (HVX_Vector *)vtcm;
     HVX_Vector pat_a = __builtin_HEXAGON_V6_lvsplatw_128B(0x01020304);
@@ -331,7 +295,6 @@ static int op_vtcm_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         vptr[i] = (i & 1u) ? pat_b : pat_a;
     }
 
-    // 1. Streaming VTCM read bandwidth benchmark (HVX 128B loads + vaddw)
     HVX_Vector acc0 = __builtin_HEXAGON_V6_vd0_128B();
     HVX_Vector acc1 = __builtin_HEXAGON_V6_vd0_128B();
     uint64_t c0 = read_upcycle();
@@ -346,8 +309,6 @@ static int op_vtcm_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t c1 = read_upcycle();
     HVX_Vector acc = __builtin_HEXAGON_V6_vaddw_128B(acc0, acc1);
 
-    // 2. Peak HVX INT8 MAC benchmark in VTCM (vrmpybusv_acc: 128 MACs per instruction!)
-    // Use first 64 KB of VTCM to stay hot while loading weights + multiplying by activation vector
     uint32_t mac_vecs = n_vecs > 512u ? 512u : n_vecs;
     HVX_Vector m0 = __builtin_HEXAGON_V6_vd0_128B();
     HVX_Vector m1 = __builtin_HEXAGON_V6_vd0_128B();
@@ -372,7 +333,6 @@ static int op_vtcm_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         __builtin_HEXAGON_V6_vaddw_128B(m2, m3));
     HVX_Vector final_v = __builtin_HEXAGON_V6_vaddw_128B(acc, msum);
 
-    // Store checksum vector back into VTCM[0] and reduce scalar
     vptr[0] = final_v;
     const uint32_t *chk_ptr = (const uint32_t *)vtcm;
     uint64_t checksum = 0;
@@ -400,10 +360,6 @@ static int op_vtcm_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 4: DDR streaming read bandwidth benchmark from Hexagon HVX (rpcmem buffer)
-// in[0]: uint8_t[N] (rpcmem buffer, N multiple of 256)
-// in[1]: uint32_t[1] { iters }
-// out[0]: uint64_t[4] { cycles, utimer_ticks, checksum, bytes_read }
 static int op_ddr_bw(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 2 || n_out < 1) return -1;
     uint32_t n = pra[0].buf.nLen;
@@ -451,17 +407,6 @@ static int op_ddr_bw(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// ============================================================================
-// Method 5 (handle method 7): Multi-threaded 4-HVX Ceiling Benchmark
-// Spawns N (1..4) POSIX pthreads (each locking an HVX 128B context) and measures:
-//   mode 0: VTCM streaming read BW (8 MB partitioned across N threads)
-//   mode 1: VTCM INT8 vrmpybusv_acc peak GOPS (N concurrent HVX threads)
-//   mode 2: LPDDR5X streaming read BW (32 MB rpcmem partitioned across N threads, no l2fetch)
-//   mode 3: LPDDR5X streaming read BW (32 MB rpcmem partitioned across N threads, WITH l2fetch)
-// in[0]: uint8_t[N] (rpcmem DDR buffer)
-// in[1]: uint32_t[4] { mode, n_threads, iters, vtcm_bytes }
-// out[0]: uint64_t[8] { status, cycles, utimer_ticks, total_bytes_or_macs, checksum, has_pthread, lock_ok_cnt, got_vtcm }
-// ============================================================================
 typedef struct {
     uint32_t tid_idx;
     uint32_t n_threads;
@@ -478,8 +423,6 @@ typedef struct {
 
 static inline void l2fetch_linear(const void *addr, uint32_t width_bytes) {
     (void)width_bytes;
-    // Hexagon ISA l2fetch(Rs, Rt): Rt = (stride << 16) | (width << 8) | height
-    // width=128 bytes, stride=128 bytes, height=16 -> prefetches 2 KB linearly into L2
     uint32_t cfg = (128u << 16) | (128u << 8) | 16u;
     __asm__ volatile("l2fetch(%0, %1)" : : "r"(addr), "r"(cfg));
 }
@@ -495,7 +438,6 @@ static void *hvx_ceiling_worker(void *raw) {
         }
     }
 
-    // Spin barrier so all N HVX threads start simultaneously
     __atomic_fetch_add(w->barrier_start, 1u, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(w->barrier_start, __ATOMIC_ACQUIRE) < w->n_threads) {
         __asm__ volatile("pause(#16)");
@@ -509,7 +451,6 @@ static void *hvx_ceiling_worker(void *raw) {
     HVX_Vector acc3 = __builtin_HEXAGON_V6_vd0_128B();
 
     if (w->mode == 0 || w->mode == 2) {
-        // Streaming read BW (VTCM or DDR, no explicit l2fetch)
         for (uint32_t it = 0; it < w->iters; it++) {
             for (uint32_t i = 0; i + 3 < cnt; i += 4) {
                 acc0 = __builtin_HEXAGON_V6_vaddw_128B(acc0, base[i]);
@@ -519,7 +460,6 @@ static void *hvx_ceiling_worker(void *raw) {
             }
         }
     } else if (w->mode == 3) {
-        // Streaming DDR read BW WITH explicit hardware l2fetch 8 KB ahead
         for (uint32_t it = 0; it < w->iters; it++) {
             for (uint32_t i = 0; i + 15 < cnt; i += 16) {
                 if (i + 80 < cnt) {
@@ -534,7 +474,6 @@ static void *hvx_ceiling_worker(void *raw) {
             }
         }
     } else if (w->mode == 1) {
-        // Peak HVX INT8 vrmpybusv_acc in VTCM (pure register+VTCM load throughput)
         uint32_t mac_cnt = cnt > 256u ? 256u : cnt;
         HVX_Vector act0 = __builtin_HEXAGON_V6_lvsplatw_128B(0x01020304);
         HVX_Vector act1 = __builtin_HEXAGON_V6_lvsplatw_128B(0x05060708);
@@ -607,7 +546,6 @@ static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         out[7] = req_vtcm;
         target_buf = (const HVX_Vector *)vtcm;
         total_vecs = req_vtcm / 128u;
-        // Touch VTCM pages with pattern
         int locked = 0;
         if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
         HVX_Vector pat = __builtin_HEXAGON_V6_lvsplatw_128B(0x01020304);
@@ -618,7 +556,7 @@ static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     if (n_threads > 1 && (!pthread_create || !pthread_join)) {
         if (vtcm) HAP_release_VTCM(vtcm);
-        out[0] = 3; // no pthread
+        out[0] = 3;
         return 0;
     }
 
@@ -650,7 +588,6 @@ static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         }
     }
 
-    // Wait for workers to reach barrier, then time from main thread (worker 0)
     while (__atomic_load_n(&barrier_start, __ATOMIC_ACQUIRE) < n_threads - 1) {
         __asm__ volatile("pause(#16)");
     }
@@ -679,7 +616,6 @@ static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t work_amount = 0;
     if (mode == 1) {
         uint32_t mac_cnt = (chunk > 256u ? 256u : chunk) & ~3u;
-        // 2 vrmpybusv_acc per vector * 128 MACs per vrmpybusv = 256 MACs/vec
         work_amount = (uint64_t)n_threads * (uint64_t)iters * (uint64_t)mac_cnt * 256ull;
     } else {
         uint32_t vecs_done = (mode == 3) ? (chunk & ~15u) : (chunk & ~3u);
@@ -695,16 +631,6 @@ static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 6 (multi-domain 8): Probe HMX runtime symbols, HAP_power_set HMX power-on, and QuRT HMX lock
-// out[0]: uint32_t[16]
-//   [0]: hmx_sym_mask (weak linkage)
-//   [1]: dlsym_mask (RTLD_DEFAULT lookup if dlsym present)
-//   [2..10]: HAP_power_set(type=8..16, payload={1,0,...}) return codes (with power_down afterward if rc==0)
-//   [11]: qurt_hmx_lock(0) rc (0xEEEEEEEE if absent)
-//   [12]: qurt_hmx_unlock() rc (0xEEEEEEEE if absent)
-//   [13]: qurt_hmx_get_mode() rc (0xEEEEEEEE if absent)
-//   [14]: qurt_hmx_assign(0, 0) rc (0xEEEEEEEE if absent)
-//   [15]: qurt_hmx_release(0, 0) rc (0xEEEEEEEE if absent)
 static int op_probe_hmx(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     (void)n_in;
     if (n_out < 1 || pra[n_in].buf.nLen < 64) return -2;
@@ -751,21 +677,18 @@ static int op_probe_hmx(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
     out[1] = dmask;
 
-    // Test HAP_power_set with candidate HMX request types (types 8..16, payload[0] = 1 = power_up)
     if (HAP_power_set) {
         static uint32_t hmx_ctx = 0xAE604D58u;
         for (uint32_t t = 8; t <= 16; t++) {
             uint64_t req[16];
             for (int i = 0; i < 16; i++) req[i] = 0;
-            // HAP_power_request_t: uint32_t type at [0], union payload at byte offset 8 (or 4)
             uint32_t *r32 = (uint32_t *)req;
             r32[0] = t;
-            r32[1] = 1; // in case 4-byte aligned union (boolean power_up = 1)
-            r32[2] = 1; // in case 8-byte aligned union (boolean power_up = 1)
+            r32[1] = 1;
+            r32[2] = 1;
             int rc = HAP_power_set((void *)&hmx_ctx, (void *)req);
             out[2 + (t - 8)] = (uint32_t)rc;
             if (rc == 0) {
-                // Power back down cleanly after probing!
                 r32[1] = 0;
                 r32[2] = 0;
                 HAP_power_set((void *)&hmx_ctx, (void *)req);
@@ -796,7 +719,6 @@ static int op_probe_hmx(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// FastRPC skeleton entry point (single-domain / legacy)
 __attribute__((visibility("default")))
 int aegon_probe_skel_invoke(uint32_t sc, remote_arg *pra) {
     uint32_t method = REMOTE_SCALARS_METHOD(sc);
@@ -813,10 +735,6 @@ int aegon_probe_skel_invoke(uint32_t sc, remote_arg *pra) {
     }
 }
 
-// FastRPC multi-domain handle skeleton entry point (_modver=1.0)
-// Method 0: open (pra[0]=len, pra[1]=uri, pra[2].h64=out_handle)
-// Method 1: close (pra[0].h64=handle)
-// Methods 2..6: ping, probe_syms, hvx_dot4, vtcm_bench, ddr_bw
 __attribute__((visibility("default")))
 int aegon_probe_skel_handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
     uint32_t method = REMOTE_SCALARS_METHOD(sc);
@@ -824,7 +742,6 @@ int aegon_probe_skel_handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
     uint32_t n_out = REMOTE_SCALARS_OUTBUFS(sc);
 
     if (h == 0 && method == 0) {
-        // open_mod_handle_open expects out handle in pra[2].h64
         pra[2].h64 = 0xAE600001ULL;
         return 0;
     }

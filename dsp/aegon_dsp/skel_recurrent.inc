@@ -1,8 +1,3 @@
-// ShortConv and DeltaNet.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// conv_hist[j * hs + d] holds last (k-1) rows of u = B * x, oldest first, updated in place.
-// When snap_conv_base != NULL and batch >= 2, captures post-token state for t = 0..batch-2.
 __attribute__((noinline))
 static void run_shortconv_slice(uint32_t tid) {
     const shortconv_job_t *sj = &g_ctx.shortconv_job;
@@ -70,11 +65,6 @@ static void run_shortconv_slice(uint32_t tid) {
     }
 }
 
-// Shared pure-HVX Gated DeltaNet recurrent step (d_k = d_v = 128 = 4 HVX vectors):
-// - Algebraic factoring: Pass 1 is READ-ONLY (cuts 50% of 64 KB state writes!), Pass 2 fuses dec*S + k*u!
-// - l2fetch_1d ahead of Pass 1 rows
-// - HVX L2 norm of q/k + inline HVX d_v=128 RMSNorm + HVX hvx_sigmoid_fast/hvx_silu_fast gate
-// - Zero expf@plt / logf@plt / umodsi3@plt!
 static __attribute__((always_inline)) inline void hvx_deltanet_step_128(
     const float *q_src,
     const float *k_src,
@@ -95,7 +85,6 @@ static __attribute__((always_inline)) inline void hvx_deltanet_step_128(
 ) {
     HVX_Vector v_zero = Q6_V_vzero();
 
-    // 1. Vectorized HVX L2 normalization of q & k (d_k == 128 = 4 vectors)
     const HVX_Vector *qv_in = (const HVX_Vector *)q_src;
     const HVX_Vector *kv_in = (const HVX_Vector *)k_src;
     HVX_Vector q0 = qv_in[0], q1 = qv_in[1], q2 = qv_in[2], q3 = qv_in[3];
@@ -125,7 +114,6 @@ static __attribute__((always_inline)) inline void hvx_deltanet_step_128(
     HVX_Vector v_dec = hvx_splat_f32(dsp_expf_fast(g));
     HVX_Vector v_bet = hvx_splat_f32(dsp_sigmoid_fast(beta_ht));
 
-    // 2. Pass 1 (READ-ONLY!): r_raw = sum_i k[i] * S[i], with l2fetch_1d ahead!
     l2fetch_1d(s_base, 8u * 512u);
     HVX_Vector r0 = v_zero, r1 = v_zero, r2 = v_zero, r3 = v_zero;
     for (uint32_t i = 0; i < 128u; i++) {
@@ -140,7 +128,6 @@ static __attribute__((always_inline)) inline void hvx_deltanet_step_128(
         r3 = Q6_Vqf32_vadd_Vqf32Vqf32(r3, Q6_Vqf32_vmpy_VsfVsf(sr[3], v_ki));
     }
 
-    // Scale r *= v_dec ONCE after Pass 1, then u = v_bet * (v - r)
     const HVX_Vector *vv = (const HVX_Vector *)v_src;
     HVX_Vector dr0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r0), v_dec));
     HVX_Vector dr1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r1), v_dec));
@@ -151,7 +138,6 @@ static __attribute__((always_inline)) inline void hvx_deltanet_step_128(
     HVX_Vector u2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_bet, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(vv[2], dr2))));
     HVX_Vector u3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_bet, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(vv[3], dr3))));
 
-    // 3. Pass 2 (Single RMW!): s_new = v_dec * sr + v_ki * u, o += s_new * v_qi
     HVX_Vector o0 = v_zero, o1 = v_zero, o2 = v_zero, o3 = v_zero;
     for (uint32_t i = 0; i < 128u; i++) {
         HVX_Vector *sr = s_base + (i << 2);
@@ -168,7 +154,6 @@ static __attribute__((always_inline)) inline void hvx_deltanet_step_128(
         o3 = Q6_Vqf32_vadd_Vqf32Vqf32(o3, Q6_Vqf32_vmpy_VsfVsf(s3, v_qi));
     }
 
-    // 4. Inline HVX d_v == 128 RMSNorm + HVX sigmoid/SiLU gate directly into y_dst (zero stack bounce!)
     HVX_Vector os0 = Q6_Vsf_equals_Vqf32(o0);
     HVX_Vector os1 = Q6_Vsf_equals_Vqf32(o1);
     HVX_Vector os2 = Q6_Vsf_equals_Vqf32(o2);
@@ -202,7 +187,6 @@ static __attribute__((always_inline)) inline void hvx_deltanet_step_128(
     }
 }
 
-// Pure-HVX 4-thread Gated DeltaNet recurrent step (d_k = d_v = 128 = 4 HVX vectors per row!)
 __attribute__((noinline))
 static void run_deltanet_slice(uint32_t tid) {
     const deltanet_job_t *dj = &g_ctx.dn_job;
@@ -247,7 +231,6 @@ static void run_deltanet_slice(uint32_t tid) {
     }
 }
 
-// Pure-HVX 4-thread BATCHED Gated DeltaNet across B tokens!
 __attribute__((noinline))
 static void run_deltanet_batch_slice(uint32_t tid) {
     const deltanet_job_t *dj = &g_ctx.dn_job;

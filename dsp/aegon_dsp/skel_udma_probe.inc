@@ -1,6 +1,3 @@
-// DMA self-test and the memcpy job.
-// Part of aegon_dsp_skel.c, included there in order.
-
 static inline void udma_probe_record_dstate(
     udma_probe_job_t *pj, uint32_t tid, const udma_desc_1d_t *head, const udma_desc_1d_t *tail
 ) {
@@ -16,11 +13,6 @@ static inline void udma_probe_record_dstate(
     if (bits) __atomic_fetch_or(&pj->dstate_tid_bits, bits, __ATOMIC_RELAXED);
 }
 
-// 4-HVX User DMA hardware probe worker (Method 20: op_udma_probe & op_init self-probe).
-// Subtest 0: 1D small + static 2-desc chain (4T x 2 x 2 KB) + safe dmwait-after-idle check
-// Subtest 1: 1D dynamic dmlink (4T x 2 x 4 KB)
-// Subtest 2: 2D strided copy (4T x 16 rows x 128 B, src_stride=256 -> dst_stride=128)
-// Subtest 3: 1D large DDR->VTCM throughput (4T x 256 KB x bw_iters; verified by op_udma_probe after timing)
 __attribute__((noinline))
 static void run_udma_probe_slice(uint32_t tid) {
     udma_probe_job_t *pj = &g_ctx.udma_probe_job;
@@ -30,7 +22,6 @@ static void run_udma_probe_slice(uint32_t tid) {
     uint64_t timeout_ticks = pj->timeout_ticks;
 
     if (pj->subtest == 0u) {
-        // 1D small static 2-descriptor chain: 2 x 2048 B = 4096 B per thread
         uint32_t base_off = tid * 4096u;
         __builtin_memset(slot_base, 0x5A, 4096u);
         udma_desc_1d_t *d0 = &desc_base[0].d1;
@@ -44,7 +35,6 @@ static void run_udma_probe_slice(uint32_t tid) {
         uint32_t st = 0u;
         int rc = udma_wait_bounded(timeout_ticks, &st);
         if (rc == UDMA_OK) {
-            // Engine is already confirmed IDLE by dmpoll -> safe, non-hanging check of dmwait!
             uint32_t wst = udma_wait();
             st |= wst;
             if (udma_status_is_error(wst)) rc = UDMA_ERR_DM;
@@ -71,7 +61,6 @@ static void run_udma_probe_slice(uint32_t tid) {
     }
 
     if (pj->subtest == 1u) {
-        // 1D dynamic dmlink: 2 x 4096 B = 8192 B per thread
         uint32_t base_off = tid * 8192u;
         __builtin_memset(slot_base, 0xA5, 8192u);
         udma_desc_1d_t *d0 = &desc_base[0].d1;
@@ -107,7 +96,6 @@ static void run_udma_probe_slice(uint32_t tid) {
     }
 
     if (pj->subtest == 2u) {
-        // 2D strided copy: 16 rows x 128 B, src_stride=256 B -> dst_stride=128 B
         uint32_t rows_2d = 16u;
         uint32_t w_2d    = 128u;
         uint32_t s_str   = 256u;
@@ -151,7 +139,6 @@ static void run_udma_probe_slice(uint32_t tid) {
     }
 
     if (pj->subtest == 3u) {
-        // 1D large DDR->VTCM throughput: 256 KB per thread (1 MB total across 4 threads) x bw_iters
         uint32_t chunk_len = pj->src_bytes / g_ctx.n_threads;
         if (chunk_len > UDMA_THR_BUF_BYTES) chunk_len = UDMA_THR_BUF_BYTES;
         chunk_len &= ~127u;
@@ -179,7 +166,6 @@ static void run_udma_probe_slice(uint32_t tid) {
     }
 }
 
-// 4-HVX parallel 128B vector scatter-restore for Qwen3.5 DeltaNet speculative verify rollback (< 0.8 ms!)
 __attribute__((noinline))
 static void run_memcpy_list_slice(uint32_t tid) {
     const memcpy_list_job_t *mj = &g_ctx.memcpy_list_job;

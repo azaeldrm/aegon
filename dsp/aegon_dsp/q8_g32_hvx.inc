@@ -1,27 +1,3 @@
-// ============================================================================
-// Pure-HVX Q8_G32 GEMV Kernels (Hexagon v75)
-//
-// Shared verbatim between Hexagon v75 production (`aegon_dsp_skel.c`) and the
-// host HVX emulator (`hvx_host_verify.c`).
-//
-// Weight layout (standard Q8_G32 SoA, zero repacking):
-//   - qs_all: [rows, cols] signed int8_t (128B aligned, cols % 256 == 0)
-//   - sc_all: [rows, cols / 32] IEEE-754 FP16 (uint16_t)
-//
-// Activation layout:
-//   - g_ctx.x_q8:    [cols] signed int8_t (128B aligned, linear group order)
-//   - g_ctx.x_sc_hf: [cols / 32] IEEE-754 FP16 (padded to multiple of 64)
-//
-// Bit-exactness contract:
-//   - Every 32-element group computes the exact int32 dot product via signed
-//     Q6_Vw_vrmpy_VbVb + 3-stage Deal-Then-Add (no overflow even at -128*-128).
-//   - Narrow rows pack multiple rows per 128B scale fold (8 rows for cols=256,
-//     4 rows for cols=512, 2 rows for cols=1024) + 32-row transpose reduction
-//     tree, matching the single-row reference oracle bit-for-bit (0 diff bits).
-//   - Wide rows (cols >= 2048, multiples of 256) share activation loads across
-//     4 rows (cols=2048) or 2 rows (general), matching single-row oracle bit-for-bit.
-// ============================================================================
-
 #ifndef AEGON_Q8_G32_HVX_INC
 #define AEGON_Q8_G32_HVX_INC
 
@@ -31,22 +7,18 @@
 #define Q8_NO_UNROLL
 #endif
 
-// Dot 8 consecutive groups (256 int8 weights = 2 HVX vectors) against (x0, x1).
-// Returns 1 HVX vector holding 8 groups x 4 adjacent int32 partial sums.
 static __attribute__((always_inline)) inline HVX_Vector q8_dot8_raw(
     const HVX_Vector * __restrict qv, HVX_Vector x0, HVX_Vector x1
 ) {
     return hvx_deal_add_w(Q6_Vw_vrmpy_VbVb(qv[1], x1), Q6_Vw_vrmpy_VbVb(qv[0], x0));
 }
 
-// Reduce four 8-group partial-sum vectors into 32 exact int32 group dots in linear order 0..31.
 static __attribute__((always_inline)) inline HVX_Vector q8_pack32_dots(
     HVX_Vector s0, HVX_Vector s1, HVX_Vector s2, HVX_Vector s3
 ) {
     return hvx_deal_add_w(hvx_deal_add_w(s3, s2), hvx_deal_add_w(s1, s0));
 }
 
-// Load up to 64 FP16 scales safely into a 128B vector (zero-padded via sc_pad64 when near EOF).
 static __attribute__((always_inline)) inline HVX_Vector q8_load_scales_safe(
     const uint16_t * __restrict sc_ptr, uint32_t n_u16, uint64_t * __restrict sc_pad64, HVX_Vector v_zero
 ) {
@@ -55,7 +27,6 @@ static __attribute__((always_inline)) inline HVX_Vector q8_load_scales_safe(
     return *(const HVX_Vector *)sc_pad64;
 }
 
-// Accumulate one 64-group (2048-col) superblock of a single row into acc (zero HVX spills!).
 __attribute__((noinline))
 static HVX_Vector q8_sb64_row_leaf(
     const HVX_Vector * __restrict qv,
@@ -84,7 +55,6 @@ static HVX_Vector q8_sb64_row_leaf(
     return acc;
 }
 
-// Accumulate a partial tail of rem_g8 in 1..7 groups-of-8 (256..1792 cols) into acc (no HVX[8] array on stack).
 __attribute__((noinline))
 static HVX_Vector q8_tail_row_leaf(
     const HVX_Vector * __restrict qv,
@@ -122,9 +92,6 @@ static HVX_Vector q8_tail_row_leaf(
     return acc;
 }
 
-// ============================================================================
-// Reference Single-Row HVX Oracle (exact bit-identity baseline for all widths)
-// ============================================================================
 __attribute__((noinline))
 static float q8_gemv_ref_row(
     const uint8_t *qs_row,
@@ -194,7 +161,6 @@ static float q8_gemv_ref_row(
         return u.f;
     }
 
-    // cols >= 2048 (multiples of 256): n_blk64 full 64-group blocks + optional rem_g8 in 1..7
     uint32_t n_blk64 = n_groups >> 6;
     uint32_t rem_g8  = (n_groups >> 3) & 7u;
     HVX_Vector acc = v_zero;
@@ -209,9 +175,6 @@ static float q8_gemv_ref_row(
     return hvx_reduce_qf32_scalar(acc);
 }
 
-// ============================================================================
-// 1. Q8_G32 cols == 256 (8 groups, 2 vecs/row): 8-Row Packed Fold + 32-Row Tree
-// ============================================================================
 static __attribute__((always_inline)) inline HVX_Vector q8_cols256_pack8(
     const HVX_Vector * __restrict qv,
     const uint16_t * __restrict sc_ptr,
@@ -303,9 +266,6 @@ static void q8_gemv_256_vtcm(
     q8_gemv_256_impl(qs_sub, sc_sub, out_sub, 0u, n_rows, 0u, sc_pad64);
 }
 
-// ============================================================================
-// 2. Q8_G32 cols == 512 (16 groups, 4 vecs/row): 4-Row Packed Fold + 32-Row Tree
-// ============================================================================
 static __attribute__((always_inline)) inline HVX_Vector q8_cols512_pack4(
     const HVX_Vector * __restrict qv,
     const uint16_t * __restrict sc_ptr,
@@ -398,9 +358,6 @@ static void q8_gemv_512_vtcm(
     q8_gemv_512_impl(qs_sub, sc_sub, out_sub, 0u, n_rows, 0u, sc_pad64);
 }
 
-// ============================================================================
-// 3. Q8_G32 cols == 1024 (32 groups, 8 vecs/row): 2-Row Packed Fold + 32-Row Tree
-// ============================================================================
 static __attribute__((always_inline)) inline HVX_Vector q8_cols1024_pack2(
     const HVX_Vector * __restrict qv,
     const uint16_t * __restrict sc_ptr,
@@ -496,9 +453,6 @@ static void q8_gemv_1024_vtcm(
     q8_gemv_1024_impl(qs_sub, sc_sub, out_sub, 0u, n_rows, 0u, sc_pad64);
 }
 
-// ============================================================================
-// 4. Q8_G32 cols == 2048 (64 groups, 16 vecs/row): 8-Row Fold + 32-Row Tree
-// ============================================================================
 static __attribute__((always_inline)) inline void q8_gemv_2048_impl(
     const uint8_t * __restrict qs_all,
     const uint16_t * __restrict sc_all,
@@ -575,9 +529,6 @@ static void q8_gemv_2048_vtcm(
     q8_gemv_2048_impl(qs_sub, sc_sub, out_sub, 0u, n_rows, 0u);
 }
 
-// ============================================================================
-// 5. Q8_G32 General cols >= 2048 (multiples of 256: 3072, 4096, 5120, 6144, ...)
-// ============================================================================
 static __attribute__((always_inline)) inline void q8_gemv_gen_impl(
     const uint8_t * __restrict qs_all,
     const uint16_t * __restrict sc_all,
@@ -598,8 +549,6 @@ static __attribute__((always_inline)) inline void q8_gemv_gen_impl(
     uint32_t q_vecs   = cols >> 7;
     uint32_t pf_rows  = (cols <= 4096u) ? 8u : 4u;
 
-    // On DDR l2fetch with rem_g8 > 0, guard the last rows where a 128B unaligned scale read
-    // could reach past the end of sc_all (VTCM tiles always have >= 1024B tail padding).
     uint32_t r1_fast = r1;
     if (do_prefetch && rem_g8 > 0u) {
         uint32_t sc_row_bytes = n_groups << 1;
@@ -666,7 +615,6 @@ static void q8_gemv_gen_vtcm(
     q8_gemv_gen_impl(qs_sub, sc_sub, out_sub, n_rows, 0u, n_rows, cols, 0u, v_tail_mask, sc_pad64);
 }
 
-// Unified Q8_G32 range dispatcher (shared by DDR l2fetch, VTCM UDMA tiles, and host emulator).
 static inline void run_q8_gemv_range_core(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
     uint32_t rows_total, uint32_t r0, uint32_t r1, uint32_t cols,
@@ -688,4 +636,4 @@ static inline void run_q8_gemv_range_core(
     }
 }
 
-#endif // AEGON_Q8_G32_HVX_INC
+#endif

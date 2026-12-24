@@ -1,8 +1,5 @@
 #version 450
 
-// Adreno-safe Q8_G32 SoA GEMV for Gemma 4 MTP drafter (no subgroup ops, <= 64 threads, full f32).
-// IS_WIDE == 0: 8 rows/WG x 8 lanes/row (for cols <= 512, shares x in LDS across 8 rows).
-// IS_WIDE == 1: 2 rows/WG x 64 lanes (half-group = 16 elems/lane, for cols > 512).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint IS_WIDE = 0u;
 
@@ -13,15 +10,15 @@ layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off; // 16B aligned (multiple of 4)
-    uint sc_word_off; // 4B aligned
+    uint qs_word_off;
+    uint sc_word_off;
     uint x_vec4_off;
     uint y_f32_off;
 } pc;
 
 shared vec4 s_x[128];
 shared float s_red[2][64];
-shared float s_part[2][8]; // separate array: writing partial sums into s_red would race with other threads reading it
+shared float s_part[2][8];
 
 float read_scale(uint sh_idx) {
     uint widx = pc.sc_word_off + (sh_idx >> 1u);

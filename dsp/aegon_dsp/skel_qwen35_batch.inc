@@ -1,15 +1,3 @@
-// Qwen3.5 and LFM layers, batched.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// Method 12: Batched Multi-Token Qwen3.5 Slab Prefill on 4-HVX + 8 MB VTCM (up to 32 prompt tokens per pass!)
-// Streams every Q4 weight matrix from LPDDR5X ONCE per B prompt tokens via INT8 vrmpybusv!
-// in[0]: slab_buf (or 4B dummy if slab_dsp_va != 0)
-// in[1]: qwen35_slab_desc_t (sd->pos = starting position pos0)
-// in[2]: aux_batch[B * 128] ([cos(64), sin(64)] per token)
-// in[3]: h_in_batch[B * hidden_size]
-// out[0]: h_out_batch[B * hidden_size]
-// out[1]: state_buf (or 4B dummy if state_dsp_va != 0)
-// out[2]: uint64_t[8] stats
 static int run_qwen35_slab_batch_body(
     const uint8_t *slab,
     const qwen35_slab_desc_t *sd,
@@ -53,14 +41,12 @@ static int run_qwen35_slab_batch_body(
     }
     uint32_t need_norm_b = (has_dn || (has_attn && head_gate)) ? 1u : 0u;
 
-    // Phase-overlaid scratchpad in 4 MB g_prefill_l2 (supports B=32 up to hs=4096, inter=12800!).
     size_t off = 0;
     #define ALLOC_B(n_f32) ({ float *_p = (float *)(g_prefill_l2 + off); off += (((size_t)(n_f32) * 4u) + 127u) & ~127u; _p; })
     float *h_b    = ALLOC_B(batch * hs);
     float *norm_b = need_norm_b ? ALLOC_B(batch * hs) : NULL;
     size_t off_phase = off;
 
-    // Phase A: Attention / DeltaNet / ShortConv overlay (o_b is only written after attn_b is quantized into VTCM)
     uint32_t qkv_max = has_dn ? qkv_dim : 0u;
     if (has_sc && (3u * hs) > qkv_max) qkv_max = 3u * hs;
     if (has_attn && gated_attn && (q_dim * 2u) > qkv_max) qkv_max = q_dim * 2u;
@@ -81,7 +67,6 @@ static int run_qwen35_slab_batch_body(
     float *o_b = ALLOC_B(batch * hs);
     if (off > max_off) max_off = off;
 
-    // Phase B: MLP overlay (reuses off_phase; mlp_o_b is only written after mlp_gate_b/mlp_up_b are quantized)
     off = off_phase;
     float *mlp_gate_b = ALLOC_B(batch * inter);
     float *mlp_up_b   = ALLOC_B(batch * inter);
@@ -93,10 +78,10 @@ static int run_qwen35_slab_batch_body(
     #undef ALLOC_B
     if (max_off > sizeof(g_prefill_l2)) return -3;
 
-    float *head_tmp  = (float *)(g_l2_scratch + 160u * 1024u); //   4 KB
-    float *scores    = (float *)(g_l2_scratch + 164u * 1024u); // 256 KB
-    float *alpha_buf = (float *)(g_l2_scratch + 420u * 1024u); //   8 KB (32 * 64 f32, off stack!)
-    float *beta_buf  = (float *)(g_l2_scratch + 428u * 1024u); //   8 KB (32 * 64 f32, off stack!)
+    float *head_tmp  = (float *)(g_l2_scratch + 160u * 1024u);
+    float *scores    = (float *)(g_l2_scratch + 164u * 1024u);
+    float *alpha_buf = (float *)(g_l2_scratch + 420u * 1024u);
+    float *beta_buf  = (float *)(g_l2_scratch + 428u * 1024u);
 
     uint64_t acc_dn = 0, acc_attn = 0, acc_mlp = 0;
 
@@ -119,14 +104,12 @@ static int run_qwen35_slab_batch_body(
         if (lk == QWEN35_LAYER_DELTANET) {
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off), qkv_dim, hs, batch, qkv_b);
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->gate_dn_qs_off, slab + L->gate_dn_hi_off, (const uint16_t *)(slab + L->gate_dn_sc_off), inner, hs, batch, z_b);
-            // 4-thread row-outer x4 F32 GEMM for alpha + beta (32x less L2 weight traffic!)
             dispatch_f32_gemm_ab_b(
                 (const float *)(slab + L->ssm_alpha_f32_off),
                 (const float *)(slab + L->ssm_beta_f32_off),
                 norm_b, alpha_buf, beta_buf, n_vh, hs, batch, 64u
             );
 
-            // Batched Conv1D+SiLU in-place across all B tokens (32-ch HVX + hvx_silu_fast!)
             g_ctx.job_kind = JOB_KIND_CONV_SILU_B;
             g_ctx.conv_job.conv_w = (const float *)(slab + L->ssm_conv1d_off);
             g_ctx.conv_job.conv_hist = (float *)(state_buf + L->state_conv_off);
@@ -137,7 +120,6 @@ static int run_qwen35_slab_batch_body(
             g_ctx.conv_job.snap_conv_stride_f32 = snap_stride_f32;
             dispatch_current_job();
 
-            // Batched L2-resident DeltaNet recurrence across all B tokens (1 dispatch, 64 KB state hot in L2!)
             g_ctx.job_kind = JOB_KIND_DELTANET_B;
             g_ctx.dn_job.q_all = qkv_b;
             g_ctx.dn_job.z_all = z_b;
@@ -219,7 +201,6 @@ static int run_qwen35_slab_batch_body(
             float *kv_k_base = (float *)(state_buf + L->kv_k_off);
             float *kv_v_base = (float *)(state_buf + L->kv_v_off);
 
-            // Save ring slots (pos0 + 1..B-1) % sw before overwriting so verify rollback past sw is 0-bit lossless!
             if (snap_buf != NULL && is_sliding && layer_kv_cap > 0u && batch >= 2u) {
                 size_t snap_step_bytes = (size_t)snap_stride_f32 * 4u;
                 if (kv_fmt == KV_FMT_Q8) {
@@ -244,13 +225,8 @@ static int run_qwen35_slab_batch_body(
                 }
             }
 
-            // When a sliding-window batch crosses pos0 + batch > sw, writing all B tokens into
-            // the sw-slot ring before attention would overwrite slots still needed by earlier
-            // tokens in the same batch! Defer the ring write and step (write slot -> ATTN) per
-            // token in order -> 0-bit identical to sequential B=1 with exact cap=sw ring layout!
             uint32_t sw_wrap_hazard = (is_sliding && layer_kv_cap > 0u && (pos0 + batch) > layer_kv_cap) ? 1u : 0u;
 
-            // 4-thread HVX optional Q/K norm + vectorized RoPE + direct KV write!
             g_ctx.job_kind = JOB_KIND_QKV_NORM_ROPE_B;
             g_ctx.qkv_rope_job.mode = 1u;
             g_ctx.qkv_rope_job.q_src = gated_attn ? qkv_b : q_buf_b;
@@ -323,7 +299,6 @@ static int run_qwen35_slab_batch_body(
                 }
                 g_ctx.attn_job.head_gate_buf = NULL;
             } else {
-                // ONE batched 4-HVX Head-Major GQA attention dispatch across all (batch * n_heads)!
                 g_ctx.job_kind = JOB_KIND_ATTN_B;
                 g_ctx.attn_job.q_buf = q_buf_b;
                 g_ctx.attn_job.kv_k_base = kv_k_base;
@@ -356,7 +331,6 @@ static int run_qwen35_slab_batch_body(
             acc_attn += read_utimer() - ts0;
         }
 
-        // === Batched SwiGLU MLP + fused 4-thread residual/norm/FWHT/quant ===
         uint64_t ts1 = read_utimer();
         uint32_t gate_dt = mat_dtype_at(md, 4u), gate_st = mat_is_striped(md, 4u);
         uint32_t up_dt   = mat_dtype_at(md, 5u), up_st   = mat_is_striped(md, 5u);

@@ -1,22 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Fused Post-RMSNorm + Residual Add + Layer Scalar + Next Pre-RMSNorm!
-// One 64-thread workgroup per token/group (`gl_WorkGroupID.x`).
-// Collapses 2 to 4 separate dispatches & full-GPU barriers into ONE single dispatch and eliminates
-// intermediate DRAM round-trips for `o_norm` and `h`.
-//
-// Semantics per token `grp = gl_WorkGroupID.x`, `n = pc.group_size`:
-//   1. If w1_off != 0xFFFFFFFF:
-//        inv1 = inversesqrt(mean(x^2) + eps)
-//        dx[i] = x[i] * inv1 * w1[i] * x_scale
-//      Else:
-//        dx[i] = x[i] * x_scale
-//   2. h_new[i] = (h[i] + dx[i]) * h_scale
-//      Store h[i] = h_new[i]
-//   3. If w2_off != 0xFFFFFFFF:
-//        inv2 = inversesqrt(mean(h_new^2) + eps)
-//        y[i] = h_new[i] * inv2 * w2[i]
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer ActBuf { float act[]; };

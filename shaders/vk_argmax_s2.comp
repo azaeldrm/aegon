@@ -1,8 +1,5 @@
 #version 450
 
-// Stage 2 of 2-stage GPU ArgMax: reduces `num_blocks` (<= 256) partial (val, idx) pairs per token
-// into a single winning u32 token ID with exact first-index-wins tie-breaking.
-// Grid: (1, batch, 1), local_size_x = 256, 2 KB LDS.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer PartValBuf { float part_val[]; };
@@ -10,7 +7,7 @@ layout(std430, set = 0, binding = 1) readonly buffer PartIdxBuf { uint  part_idx
 layout(std430, set = 0, binding = 2) writeonly buffer OutIdsBuf { uint  out_ids[]; };
 
 layout(push_constant) uniform Push {
-    uint num_blocks; // <= 256
+    uint num_blocks;
     uint out_u32_off;
 } pc;
 

@@ -1,10 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Ultra-fast SWAR + unpackUnorm4x8 Fused gate + up + SiLU/GeLU Q3_G32 GEMV for single-token decode!
-// - 4-instruction SWAR nibble-scatter + hardware unpackUnorm4x8 (4.4x less unpack ALU!)
-// - Reads activation x ONCE across 4 gate rows + 4 up rows (8x x reuse!)
-// - Single *255.0 epilogue before SiLU/GeLU — zero extra multiplies in inner loop!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
@@ -14,15 +10,15 @@ layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint g_qs_word_off;   // gate lo2_plane byte_off / 4 (always 8B aligned -> multiple of 2)
-    uint g_hi1_word_off;  // gate hi1_plane byte_off / 4 (always 4B aligned)
-    uint g_sc_word_off;   // gate scales    byte_off / 4 (f16 pairs)
-    uint u_qs_word_off;   // up   lo2_plane byte_off / 4 (always 8B aligned -> multiple of 2)
-    uint u_hi1_word_off;  // up   hi1_plane byte_off / 4 (always 4B aligned)
-    uint u_sc_word_off;   // up   scales    byte_off / 4 (f16 pairs)
-    uint x_vec4_off;      // float_off / 4
-    uint y_f32_off;       // float_off
-    uint mode;            // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+    uint g_qs_word_off;
+    uint g_hi1_word_off;
+    uint g_sc_word_off;
+    uint u_qs_word_off;
+    uint u_hi1_word_off;
+    uint u_sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint mode;
 } pc;
 
 shared float s_sub[8][8];

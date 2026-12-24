@@ -1,31 +1,7 @@
-// ============================================================================
-// Fast Bit-Identical Pure-HVX Q2_G32 & Q2_G64 MoE Expert Kernels (Hexagon v75)
-//
-// Shared verbatim between Hexagon v75 production (`aegon_dsp_skel.c`) and the
-// host HVX emulator (`hvx_host_verify.c`).
-//
-// Design:
-//   1. Packed multi-row folds for short-row `down` projections (`cols == 512`
-//      and `cols == 1024`): 4 rows (cols=512) or 2 rows (cols=1024) share one
-//      deal-add tree, one 128B aligned scale load, and one QF32 scale fold.
-//   2. 32-row transpose reduction tree (`vdeal -64/-32/-16/-8/-4` + QF32 add)
-//      storing full 32-float vectors instead of `hvx_reduce2_qf32_store` +
-//      scalar `vextract` stalls.
-//   3. 4-row (G32) and 2-row (G64) shared-activation inner loops for `cols ==
-//      2048` (`gate`/`up`) with 128B aligned scale loads (`vshuff(-2)` shared
-//      across 2 rows in G64) inside `noinline` leaves with struct-packed args
-//      and LICM barriers to eliminate HVX and scalar register spills.
-//   4. 100% bit-for-bit identical to `run_q2g32_experts_slice` /
-//      `run_q2g64_experts_slice`: preserves exact QF32 pair order AND exact
-//      QF32 zero-adds (`vadd(v_zero, p_even)`, 64B/32B zero-folds) so even
-//      unnormalised HVX QF32 rounding matches bit-for-bit on real hardware.
-// ============================================================================
-
 #ifndef AEGON_Q2_EXPERTS_HVX_INC
 #define AEGON_Q2_EXPERTS_HVX_INC
 
 #ifndef AEGON_HVX_HOST_EMU
-// Runtime switch: 1 = fast expert kernels (default), 0 = legacy reference.
 static uint32_t g_q2_experts_fast = 1u;
 #endif
 
@@ -65,10 +41,6 @@ typedef struct {
     uint32_t sc_bytes;
 } q2e_next_pf_t;
 
-// ============================================================================
-// Common Reduction, Broadcast, and Boundary-Safe Helpers
-// ============================================================================
-
 static __attribute__((always_inline)) inline HVX_Vector q2e_make_tail_mask_q2g32(uint32_t rem) {
     HVX_Vector v_all1 = Q6_V_vsplat_R(-1);
     HVX_Vector v_zero = Q6_V_vzero();
@@ -78,7 +50,6 @@ static __attribute__((always_inline)) inline HVX_Vector q2e_make_tail_mask_q2g32
     return v_all1;
 }
 
-// Replicate bytes [0..31] across all four 32B quarters of a 128B HVX vector.
 static __attribute__((always_inline)) inline HVX_Vector q2e_rep32_x4(HVX_Vector v, HVX_Vector v_zero) {
     HVX_Vector m32 = Q6_V_valign_VVR(v_zero, Q6_V_vsplat_R(-1), 96);
     HVX_Vector a = Q6_V_vand_VV(v, m32);
@@ -86,15 +57,12 @@ static __attribute__((always_inline)) inline HVX_Vector q2e_rep32_x4(HVX_Vector 
     return Q6_V_vor_VV(a2, Q6_V_vror_VR(a2, 64));
 }
 
-// Replicate bytes [0..63] across both 64B halves of a 128B HVX vector.
 static __attribute__((always_inline)) inline HVX_Vector q2e_rep64_x2(HVX_Vector v, HVX_Vector v_zero) {
     HVX_Vector m64 = Q6_V_valign_VVR(v_zero, Q6_V_vsplat_R(-1), 64);
     HVX_Vector a = Q6_V_vand_VV(v, m64);
     return Q6_V_vor_VV(a, Q6_V_vror_VR(a, 64));
 }
 
-// Exact bit-identical QF32 transpose reduction primitives matching
-// hvx_reduce_qf32_scalar (64B -> 32B -> 16B -> 8B -> 4B fold order).
 static __attribute__((always_inline)) inline HVX_Vector q2e_fold64(HVX_Vector a0, HVX_Vector a1) {
     HVX_VectorPair p = Q6_W_vdeal_VVR(a1, a0, -64);
     return Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
@@ -168,8 +136,6 @@ static __attribute__((always_inline)) inline void q2e_reduce8_store(
     }
 }
 
-// Boundary-safe Q2_G32 single-row dot product (zero over-read past scale end,
-// unrolled 64-bit copies prevent LLVM from emitting memmove@plt).
 static __attribute__((noinline)) float q2e_q2g32_dot_row_safe_raw(
     const HVX_Vector * __restrict qv,
     const uint16_t * __restrict sc_row,
@@ -241,12 +207,6 @@ static __attribute__((noinline)) float q2e_q2g32_dot_row_safe_raw(
     return hvx_reduce_qf32_scalar(acc);
 }
 
-// ============================================================================
-// Q2_G32 Fast Expert Compute Leaves
-// ============================================================================
-
-// Pack 4 consecutive Q2_G32 rows of cols=512 (1 HVX vec/row, 32B scales/row)
-// into 1 aligned 128B scale load + 1 fold64 -> 1 vector (8 lanes/row).
 static __attribute__((always_inline)) inline HVX_Vector q2e_q2g32_cols512_pack4(
     const HVX_Vector * __restrict qv,
     HVX_Vector w_sc4,
@@ -265,7 +225,6 @@ static __attribute__((always_inline)) inline HVX_Vector q2e_q2g32_cols512_pack4(
     dots_23 = Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(dots_23, dots_23), v_xsum_rep2);
 
     HVX_Vector q = hvx_q3_fold64(v_zero, dots_01, dots_23, w_sc4, v_xsc_rep4);
-    // Preserve exact 64B and 32B QF32 zero-folds of hvx_reduce_qf32_scalar on hardware.
     q = Q6_Vqf32_vadd_Vqf32Vqf32(q, v_zero);
     q = Q6_Vqf32_vadd_Vqf32Vqf32(q, v_zero);
     return q;
@@ -323,8 +282,6 @@ static void q2e_q2g32_gemv_cols512(
     }
 }
 
-// Pack 2 consecutive Q2_G32 rows of cols=1024 (2 HVX vecs/row, 64B scales/row)
-// into 1 aligned 128B scale load + 1 fold64 -> 1 vector (16 lanes/row).
 static __attribute__((always_inline)) inline HVX_Vector q2e_q2g32_cols1024_pack2(
     const HVX_Vector * __restrict qv,
     HVX_Vector w_sc2,
@@ -348,7 +305,6 @@ static __attribute__((always_inline)) inline HVX_Vector q2e_q2g32_cols1024_pack2
         dots_1 = Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(dots_1, dots_1), x_sum0);
     }
     HVX_Vector s01 = hvx_q3_fold64(v_zero, dots_0, dots_1, w_sc2, v_xsc_rep2);
-    // Preserve exact 64B QF32 zero-fold of hvx_reduce_qf32_scalar on hardware.
     return Q6_Vqf32_vadd_Vqf32Vqf32(s01, v_zero);
 }
 
@@ -400,8 +356,6 @@ static void q2e_q2g32_gemv_cols1024(
     }
 }
 
-// Compute 4 rows of Q2_G32 cols=2048 (4 HVX vecs/row, 128B aligned scale/row)
-// sharing each activation chunk across all 4 rows, reduced to 1 vector (8 lanes/row).
 static __attribute__((always_inline)) inline HVX_Vector q2e_q2g32_cols2048_4rows(
     const HVX_Vector * __restrict qv,
     const HVX_Vector * __restrict scv,
@@ -519,7 +473,6 @@ static void q2e_q2g32_gemv_cols2048(
     }
 }
 
-// General Q2_G32 GEMV for arbitrary cols % 512 == 0 with 32-row transpose reduction.
 __attribute__((noinline))
 static void q2e_q2g32_gemv_gen(
     const uint8_t * __restrict qs,
@@ -587,12 +540,6 @@ static void q2e_q2g32_gemv_gen(
     }
 }
 
-// ============================================================================
-// Q2_G64 Fast Expert Compute Leaves
-// ============================================================================
-
-// Pack 4 consecutive Q2_G64 rows of cols=512 (1 HVX vec/row, 16B scales/row)
-// into a single 2-level deal-add tree + single fold32 -> 1 vector (8 lanes/row).
 static __attribute__((always_inline)) inline HVX_Vector q2e_q2g64_cols512_pack4(
     const HVX_Vector * __restrict qv,
     HVX_Vector w_sc_dup,
@@ -617,7 +564,6 @@ static __attribute__((always_inline)) inline HVX_Vector q2e_q2g64_cols512_pack4(
     d_odd  = Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(d_odd,  d_odd ), v_xso_rep4);
 
     HVX_Vector q = hvx_q2g64_fold32(v_zero, d_even, d_odd, w_sc_dup, v_xsc_rep4);
-    // Preserve exact 64B and 32B QF32 zero-folds of hvx_reduce_qf32_scalar on hardware.
     q = Q6_Vqf32_vadd_Vqf32Vqf32(q, v_zero);
     q = Q6_Vqf32_vadd_Vqf32Vqf32(q, v_zero);
     return q;
@@ -689,8 +635,6 @@ static void q2e_q2g64_gemv_cols512(
     }
 }
 
-// Pack 2 consecutive Q2_G64 rows of cols=1024 (2 HVX vecs/row, 32B scales/row)
-// into 1 fold32 -> 1 vector (16 lanes/row). 4 rows share 1 aligned 128B scale load + vshuff(-2).
 static __attribute__((always_inline)) inline HVX_Vector q2e_q2g64_cols1024_pack2(
     const HVX_Vector * __restrict qv,
     HVX_Vector w_sc_dup,
@@ -722,7 +666,6 @@ static __attribute__((always_inline)) inline HVX_Vector q2e_q2g64_cols1024_pack2
     d_odd = Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(d_odd, d_odd), v_xso_rep2);
 
     HVX_Vector s01 = hvx_q2g64_fold32(v_zero, d_even, d_odd, w_sc_dup, v_xsc_rep2);
-    // Preserve exact 64B QF32 zero-fold of hvx_reduce_qf32_scalar on hardware.
     return Q6_Vqf32_vadd_Vqf32Vqf32(s01, v_zero);
 }
 
@@ -784,9 +727,6 @@ static void q2e_q2g64_gemv_cols1024(
     }
 }
 
-// Compute 2 consecutive Q2_G64 rows of cols=2048 (4 HVX vecs/row, 64B scales/row):
-// 1 aligned 128B scale load + 1 vshuff(-2) serves both rows, activation loads
-// are shared across both rows, and 64B fold reduces immediately to 1 vector.
 static __attribute__((always_inline)) inline HVX_Vector q2e_q2g64_cols2048_2rows(
     const HVX_Vector * __restrict qv,
     HVX_Vector w_sc64,
@@ -895,7 +835,6 @@ static void q2e_q2g64_gemv_cols2048(
     }
 }
 
-// General Q2_G64 GEMV for arbitrary cols % 512 == 0 with 32-row transpose reduction.
 __attribute__((noinline))
 static void q2e_q2g64_gemv_gen(
     const uint8_t * __restrict qs,
@@ -960,10 +899,6 @@ static void q2e_q2g64_gemv_gen(
         );
     }
 }
-
-// ============================================================================
-// Shared Single-Expert Drivers (compiled on both Hexagon v75 & host emu)
-// ============================================================================
 
 static inline void q2e_dispatch_q2g32_gemv(
     const uint8_t *qs, const uint16_t *sc,
@@ -1030,7 +965,6 @@ static inline void q2e_run_one_q2g32_expert(
     q2e_next_pf_t pf_dn = { down_qs, down_sc, d_warm * d_q_stride, d_warm * d_sc_row_bytes };
     q2e_dispatch_q2g32_gemv(up_qs, up_sc, inter, hs, g_act, up_buf, sc_pad64, &pf_dn);
 
-    // Phase 3: Fused SwiGLU + optional FWHT + Q2_G32 quantize (exact match to old Phase 3).
     int8_t in_q0[256] __attribute__((aligned(128)));
     int8_t in_q1[256] __attribute__((aligned(128)));
     int8_t in_q2[256] __attribute__((aligned(128)));
@@ -1085,7 +1019,6 @@ static inline void q2e_run_one_q2g64_expert(
     q2e_next_pf_t pf_dn = { down_qs, down_sc, d_warm * d_q_stride, d_warm * d_sc_row_bytes };
     q2e_dispatch_q2g64_gemv(up_qs, up_sc, inter, hs, g_act, up_buf, sc_pad64, &pf_dn);
 
-    // Phase 3: Fused SwiGLU + optional FWHT + Q2_G64 quantize.
     int8_t in_q0[256] __attribute__((aligned(128)));
     int8_t in_q1[256] __attribute__((aligned(128)));
     int8_t in_q2[256] __attribute__((aligned(128)));
@@ -1109,9 +1042,6 @@ static inline void q2e_run_one_q2g64_expert(
     q2e_dispatch_q2g64_gemv(down_qs, down_sc, hs, inter, &d_act, exp_dst, sc_pad64, &pf_next);
 }
 
-// ============================================================================
-// DSP Worker Slice Entry Points
-// ============================================================================
 #ifndef AEGON_HVX_HOST_EMU
 
 __attribute__((noinline))
@@ -1208,6 +1138,6 @@ static void run_q2g64_experts_slice_fast(uint32_t tid) {
     }
 }
 
-#endif // AEGON_HVX_HOST_EMU
+#endif
 
-#endif // AEGON_Q2_EXPERTS_HVX_INC
+#endif

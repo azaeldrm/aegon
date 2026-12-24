@@ -1,6 +1,3 @@
-// Starting batched matmul, quantize and GLU jobs.
-// Part of aegon_dsp_skel.c, included there in order.
-
 static inline void dispatch_quant_xb(const float *x_all, uint32_t batch, uint32_t cols) {
     g_ctx.job_kind = JOB_KIND_QUANT_B;
     g_ctx.quant_job.src0 = x_all;

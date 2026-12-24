@@ -1,11 +1,5 @@
 #version 450
 
-// Elementwise activation + residual helper (supports 2D strided batch via gl_WorkGroupID.y!):
-// mode 0: dst[i] = silu(a[i]) * b[i]
-// mode 1: dst[i] = gelu_tanh(a[i]) * b[i]
-// mode 2: dst[i] = a[i] + alpha * b[i]
-// mode 3: dst[i] = a[i] * alpha
-// When gy > 1 (2D batched dispatch): a & d advance by `t * count`, b advances by `t * (b_stride != 0 ? b_stride : count)`.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer ABuf { float a_in[]; };

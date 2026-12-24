@@ -1,8 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Exact F32 GEMV/GEMM for small high-precision projections (MoE routers, ssm_alpha/beta, ple_proj).
-// Supports batched 2D dispatch (gx = rows, gy = batch_tokens) with zero-barrier subgroupAdd!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { vec4 w_vec[]; };
@@ -12,8 +10,8 @@ layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint w_vec4_off; // byte_off / 16
-    uint x_vec4_off; // float_off / 4
+    uint w_vec4_off;
+    uint x_vec4_off;
     uint y_f32_off;
 } pc;
 

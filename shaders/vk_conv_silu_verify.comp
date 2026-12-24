@@ -1,7 +1,5 @@
 #version 450
 
-// Batched causal depthwise Conv1D (kernel = 4) + SiLU + register-resident history shift
-// with optional zero-barrier t=0 snapshot write for speculative verification rollback!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf    { float qkv_in[]; };
@@ -17,7 +15,7 @@ layout(push_constant) uniform Push {
     uint hist_off;
     uint out_off;
     uint batch;
-    uint save_snap; // 1 = write post-(t=0) history into snap_hist[hist_off]
+    uint save_snap;
 } pc;
 
 void main() {

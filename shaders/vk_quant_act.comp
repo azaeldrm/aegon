@@ -1,12 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Zero-LDS, zero-barrier coalesced FP32 -> Q8_G32 activation quantizer for hardware DP4A GEMM.
-// Processes 8 groups of 32 elements (256 floats) per 64-thread workgroup (8 threads/group):
-//   - Uses 3-step width-8 subgroupShuffleXor butterfly (valid on Adreno 64, NVIDIA 32, Mali 16!)
-//   - lane 0..3 pack elements 0..15  -> q_out[grp*8 + 0..3] (uvec4 q_lo, aligns with Q4 low nibbles!)
-//   - lane 4..7 pack elements 16..31 -> q_out[grp*8 + 4..7] (uvec4 q_hi, aligns with Q4 high nibbles!)
-//   - meta_out[grp] = vec2(scale, -8.0 * float(sum_q8) * scale)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer XBuf  { vec4 x_in[]; };
@@ -14,7 +8,7 @@ layout(std430, set = 0, binding = 1) writeonly buffer QBuf { uint q_out[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer MBuf { vec2 meta_out[]; };
 
 layout(push_constant) uniform Push {
-    uint total_groups;  // batch * (cols / 32)
+    uint total_groups;
     uint x_vec4_off;
     uint q_word_off;
     uint meta_vec2_off;
@@ -22,8 +16,8 @@ layout(push_constant) uniform Push {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint sub_g = lid >> 3u;  // 0..7 group within workgroup
-    uint lane = lid & 7u;    // 0..7 vec4 within 32-element group
+    uint sub_g = lid >> 3u;
+    uint lane = lid & 7u;
     uint grp = gl_WorkGroupID.x * 8u + sub_g;
     bool valid = (grp < pc.total_groups);
 

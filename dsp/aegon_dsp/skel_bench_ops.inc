@@ -1,6 +1,3 @@
-// Benchmark and self-test methods, the drafter method switch, and reading or restoring session state.
-// Part of aegon_dsp_skel.c, included there in order.
-
 static int op_mtp_dispatch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 1u || pra[0].buf.nLen < sizeof(uint32_t)) return -2;
     uint32_t subop = *(const uint32_t *)pra[0].buf.pv;
@@ -20,15 +17,6 @@ static int op_mtp_dispatch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
 }
 
-// Method 17: Head-Major GQA Attention Oracle & Bandwidth Benchmark (FP16 Vhf & Q8_G32)
-// in[0]: q_f32[n_heads * hd]
-// in[1]: k_f32[n_kv * kv_cap * hd] (head-major)
-// in[2]: v_f32[n_kv * kv_cap * hd] (head-major)
-// in[3]: uint32_t[8..9] { n_heads, n_kv, hd, seq_len, iters, is_sliding, start_pos, kv_cap, [kv_fmt] }
-//        kv_fmt omitted or 0 -> KV_FMT_F16 (legacy default); 1 -> KV_FMT_F16; 2 -> KV_FMT_Q8
-// out[0]: attn_out[n_heads * hd]
-// out[1]: kv_buf scratch in rpcmem (F16: 2*n_kv*kv_cap*hd*2B; Q8: 2*align128(kv_q8_tensor_bytes))
-// out[2]: uint64_t[4..5] { cycles, utimer_ticks, unique_kv_bytes_read * iters, g_sz, [store_ticks] }
 static int op_attn_fp16_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 4 || n_out < 3) return -1;
     const float *q_in = (const float *)pra[0].buf.pv;
@@ -70,10 +58,9 @@ static int op_attn_fp16_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         kv_v_ptr = kv_buf + kv_half_bytes;
     }
 
-    // 128B-aligned scratch in g_l2_scratch (768 KB total)
-    float *q_buf    = (float *)(g_l2_scratch +   0u * 1024u); // 64 KB (up to 16384 f32)
-    float *attn_out = (float *)(g_l2_scratch +  64u * 1024u); // 64 KB
-    float *scores   = (float *)(g_l2_scratch + 128u * 1024u); // 256 KB (4 * 64 KB)
+    float *q_buf    = (float *)(g_l2_scratch +   0u * 1024u);
+    float *attn_out = (float *)(g_l2_scratch +  64u * 1024u);
+    float *scores   = (float *)(g_l2_scratch + 128u * 1024u);
     _Static_assert(128u * 1024u + 256u * 1024u <= sizeof(g_l2_scratch), "Method 17 attention bench scratch exceeds g_l2_scratch");
     __builtin_memcpy(q_buf, q_in, (size_t)n_heads * hd * sizeof(float));
 
@@ -166,9 +153,6 @@ static int op_attn_fp16_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 18: 4-HVX Parallel DeltaNet Snapshot Restore for Qwen3.5 Speculative Decoding (< 0.8 ms!)
-// in[0]: qwen35_restore_desc_t { state_dsp_va, snap_slot_dsp_va, num_entries, entries[...] }
-// out[0]: uint64_t[2] stats { cycles, utimer_ticks }
 static int op_qwen35_restore_deltanet_snap(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 1 || n_out < 1) return -1;
     if (pra[0].buf.nLen < 16u || pra[n_in].buf.nLen < 16u) return -2;
@@ -209,12 +193,6 @@ static int op_qwen35_restore_deltanet_snap(remote_arg *pra, uint32_t n_in, uint3
     return 0;
 }
 
-// Method 19: Pure-HVX Q3_G32 GEMV (batch == 1) & Batched GEMM (batch = 2..32) Oracle & Benchmark!
-// in[0]: mat_buf (or 4B dummy if dsp_va != 0)
-// in[1]: x[batch * cols] f32
-// in[2]: uint32_t[7..9] { rows, cols, hi1_off, sc_off, batch, iters, dsp_va, [udma_mode], [udma_tile_cap] }
-// out[0]: y[batch * rows] f32
-// out[1]: uint64_t[4] { cycles, utimer_ticks, total_weight_bytes * iters, (udma_mode) ? udma_packed_stats : batch }
 static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
     if (pra[2].buf.nLen < 16u || pra[n_in + 1].buf.nLen < 32u) return -2;
@@ -309,11 +287,6 @@ static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 20: Hardware User-DMA (uDMA) Self-Test & DDR->VTCM Bandwidth Probe (4-HVX, bounded polling!)
-// in[0]: src_ddr (>= 1 MB rpcmem buffer filled with udma_probe_pattern_byte(idx))
-// in[1]: uint32_t[4] { flags, timeout_ms, bw_iters, reserved }
-//        flags: bit 0 = src_bypass (default 1 when nLen < 4), bit 1 = run_2d, bit 2 = run_dmlink, bit 3 = clear g_udma_disabled
-// out[0]: udma_probe_report_t (320 bytes = 40 x uint64_t)
 static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 2 || n_out < 1) return -1;
     if (pra[0].buf.nLen < (64u * 1024u) || pra[n_in].buf.nLen < sizeof(udma_probe_report_t)) return -2;
@@ -342,17 +315,12 @@ static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         return 0;
     }
 
-    // Diagnostic staged bring-up (flags bits [7:4]), caller thread only, no worker pool:
-    //   1 = dry run (dispatch check), 2 = build descriptors, 3 = + release publish,
-    //   4 = + dmpoll (no start), 5 = + dmstart of a single 2 KB 1D descriptor + bounded wait.
-    // Result: tests[0].pass = stage reached, tests[0].dm_status = last DM0 word.
     {
         uint32_t stage = (flags >> 4) & 0xFu;
         if (stage != 0u) {
             udma_probe_test_t *tr = &rep->tests[0];
             tr->pass = 1u;
             if (stage >= 2u) {
-                // stage 6: desc DDR, dst VTCM; 7: desc DDR, dst DDR; 8: desc VTCM, dst DDR
                 static udma_desc_1d_t s_diag_desc __attribute__((aligned(64)));
                 static uint8_t s_diag_dst[2048] __attribute__((aligned(128)));
                 udma_desc_1d_t *d0 = (stage == 6u || stage == 7u) ? &s_diag_desc : &g_ctx.udma_desc_vtcm[0].d1;
@@ -395,7 +363,6 @@ static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t fatal_trip = 0u;
     uint64_t dstate_mask = 0ULL;
 
-    // Subtest 0: 1D small + static 2-desc chain + dmwait-after-idle (4T x 4 KB)
     {
         udma_probe_job_t *pj = &g_ctx.udma_probe_job;
         __builtin_memset(pj, 0, sizeof(*pj));
@@ -433,7 +400,6 @@ static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         }
     }
 
-    // Subtest 1: 1D dynamic dmlink (4T x 8 KB)
     if (!fatal_trip && run_dmlink && src_bytes >= nt * 8192u) {
         udma_probe_job_t *pj = &g_ctx.udma_probe_job;
         __builtin_memset(pj, 0, sizeof(*pj));
@@ -471,7 +437,6 @@ static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         }
     }
 
-    // Subtest 2: 2D strided copy (4T x 16 rows x 128 B, src_stride=256 -> dst_stride=128)
     if (!fatal_trip && run_2d && src_bytes >= nt * 4096u) {
         udma_probe_job_t *pj = &g_ctx.udma_probe_job;
         __builtin_memset(pj, 0, sizeof(*pj));
@@ -509,13 +474,11 @@ static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         }
     }
 
-    // Subtest 3: 1D large DDR->VTCM throughput (~1 MB across 4 threads x bw_iters) + full byte verification
     if (!fatal_trip) {
         uint32_t chunk_len = src_bytes / nt;
         if (chunk_len > UDMA_THR_BUF_BYTES) chunk_len = UDMA_THR_BUF_BYTES;
         chunk_len &= ~127u;
 
-        // Pre-poison VTCM destination outside the timed window so verification is 100% honest
         for (uint32_t t = 0u; t < nt; t++) {
             __builtin_memset(g_ctx.udma_buf_vtcm + (size_t)t * UDMA_THR_BUF_BYTES, 0x5A, chunk_len);
         }
@@ -569,7 +532,6 @@ static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     hvx_leave(locked);
 
-    // Mark DSP-side g_udma_ok if the core 1D chained + 1 MB throughput checks passed without tripping g_udma_disabled.
     uint32_t ok = (rep->tests[0].pass == 1u && rep->tests[3].pass == 1u
                    && __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
     __atomic_store_n(&g_udma_ok, ok, __ATOMIC_RELEASE);
@@ -581,13 +543,6 @@ static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 21: Fused Gate+Up+(GeGLU/SwiGLU)+Quant Benchmark & Oracle (Q4_G32 & Q3_G32, l2fetch vs UDMA!)
-// in[0]: gate_buf
-// in[1]: up_buf
-// in[2]: x[cols] f32
-// in[3]: uint32_t[9] { rows, cols, hi1_off, sc_off, is_q3, is_silu, dst_is_q3, iters, udma_mode }
-// out[0]: y_deq[rows] f32 (dequantized quantized-GLU output from active bank for exact verification!)
-// out[1]: uint64_t[4] { cycles, utimer_ticks, total_weight_bytes * iters, packed_udma_stats }
 static int op_glu_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 4 || n_out < 2) return -1;
     if (pra[3].buf.nLen < 36u || pra[n_in + 1].buf.nLen < 32u) return -2;
@@ -640,7 +595,6 @@ static int op_glu_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t c1 = read_upcycle();
     hvx_leave(locked);
 
-    // Unpack active quantized bank to f32 for exact verification outside timing window!
     uint32_t n_groups = rows >> 5;
     if (dst_is_q3) {
         for (uint32_t g = 0u; g < n_groups; g++) {
@@ -674,11 +628,6 @@ static int op_glu_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 22: Pure-HVX FWHT (B = 64 or 128) Oracle & Benchmark!
-// in[0]: x[batch * cols] f32
-// in[1]: uint32_t[4] { cols, had_log2, batch, iters }
-// out[0]: y[batch * cols] f32
-// out[1]: uint64_t[4] { cycles, utimer_ticks, total_bytes * iters, batch }
 static int op_fwht_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 2 || n_out < 2) return -1;
     if (pra[1].buf.nLen < 16u || pra[n_in + 1].buf.nLen < 32u) return -2;
@@ -713,12 +662,6 @@ static int op_fwht_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 23: Pure-HVX Q2_G32 / Q2_G64 Trunk GEMV (batch==1) & Batched GEMM (batch=2..32) + FWHT Oracle & Benchmark!
-// in[0]: mat_buf (or 4B dummy if dsp_va != 0)
-// in[1]: x[batch * cols] f32
-// in[2]: uint32_t[8] { rows, cols, sc_off, is_g64, had_log2, batch, iters, dsp_va }
-// out[0]: y[batch * rows] f32
-// out[1]: uint64_t[4] { cycles, utimer_ticks, total_weight_bytes * iters, batch }
 static int op_q2_trunk_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
     if (pra[2].buf.nLen < 20u || pra[n_in + 1].buf.nLen < 32u) return -2;
@@ -830,11 +773,6 @@ static int op_q2_trunk_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 24: Fused Q2_G32 / Q2_G64 Gate + Up + GeGLU/SwiGLU + FWHT + Quant + Down Oracle & Benchmark!
-// in[0]: gate_buf, in[1]: up_buf, in[2]: down_buf, in[3]: x[hs] f32
-// in[4]: uint32_t[10] { inter, hs, gate_sc_off, up_sc_off, down_sc_off, is_g64, is_silu, gu_had_log2, down_had_log2, iters }
-// out[0]: y[hs] f32
-// out[1]: uint64_t[4] { cycles, utimer_ticks, total_weight_bytes * iters, 0 }
 static int op_q2_glu_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 5 || n_out < 2) return -1;
     if (pra[4].buf.nLen < 36u || pra[n_in + 1].buf.nLen < 32u) return -2;
@@ -886,15 +824,6 @@ static int op_q2_glu_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 25: Fast L2-hot readback of Gemma 4 MTP KV slots (last non-shared sliding & full layers)
-// Avoids flushing the entire 100+ MB KV cache buffer on every verify/decode step.
-// in[0]: uint32_t[14..15] { kv_dsp_va, sw_k_off, sw_v_off, sw_n_kv, sw_hd, sw_cap,
-//                           fl_k_off, fl_v_off, fl_n_kv, fl_hd, fl_cap, from, to, sw_phys_start,
-//                           [kv_format (optional; omitted -> KV_FMT_F16)] }
-// out[0]:
-//   KV_FMT_F16: raw Vhf FP16 bytes [sw_k, sw_v, fl_k, fl_v], each [slot_idx][head][hd * 2B].
-//   KV_FMT_Q8 : raw Q8_G32 bytes [sw_k, sw_v, fl_k, fl_v], each [slot_idx][head] laid out as
-//               i8 q[hd] immediately followed by u16 sc[hd/32] (row_bytes = hd + hd/16).
 static int op_read_gemma4_mtp_kv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 1u || n_out < 1u) return -1;
     if (pra[0].buf.nLen < 14u * sizeof(uint32_t)) return -2;
@@ -935,7 +864,6 @@ static int op_read_gemma4_mtp_kv(remote_arg *pra, uint32_t n_in, uint32_t n_out)
         size_t fl_sc_off = kv_q8_scale_offset(fl_n_kv, fl_cap, fl_hd);
         size_t sw_sc_row_b = (size_t)(sw_hd >> 5) * 2u;
         size_t fl_sc_row_b = (size_t)(fl_hd >> 5) * 2u;
-        // 1. Sliding K and V
         for (uint32_t is_v = 0u; is_v < 2u; is_v++) {
             const uint8_t *base = kv_base + (is_v ? sw_v : sw_k);
             const uint8_t *sc_base = base + sw_sc_off;
@@ -951,7 +879,6 @@ static int op_read_gemma4_mtp_kv(remote_arg *pra, uint32_t n_in, uint32_t n_out)
                 if (++phys == sw_cap) phys = 0u;
             }
         }
-        // 2. Full K and V
         for (uint32_t is_v = 0u; is_v < 2u; is_v++) {
             const uint8_t *base = kv_base + (is_v ? fl_v : fl_k);
             const uint8_t *sc_base = base + fl_sc_off;
@@ -969,7 +896,6 @@ static int op_read_gemma4_mtp_kv(remote_arg *pra, uint32_t n_in, uint32_t n_out)
         return 0;
     }
 
-    // 1. Sliding K and V (head-major [h][phys][hd*2], ring-wrapped mod sw_cap)
     for (uint32_t is_v = 0u; is_v < 2u; is_v++) {
         const uint8_t *base = kv_base + (is_v ? sw_v : sw_k);
         size_t head_stride = (size_t)sw_cap * (size_t)sw_row_b;
@@ -984,7 +910,6 @@ static int op_read_gemma4_mtp_kv(remote_arg *pra, uint32_t n_in, uint32_t n_out)
         }
     }
 
-    // 2. Full K and V (head-major [h][p][hd*2], linear)
     for (uint32_t is_v = 0u; is_v < 2u; is_v++) {
         const uint8_t *base = kv_base + (is_v ? fl_v : fl_k);
         size_t head_stride = (size_t)fl_cap * (size_t)fl_row_b;
@@ -1001,14 +926,6 @@ static int op_read_gemma4_mtp_kv(remote_arg *pra, uint32_t n_in, uint32_t n_out)
     return 0;
 }
 
-// Method 26: Q2_G32 / Q2_G64 MoE Experts Old-vs-New Benchmark & Bit-Exact Canary Verifier.
-// in[0]: exp_pool (rpcmem, num_pool_experts * (gate_bytes + up_bytes + down_bytes))
-// in[1]: x[hs] f32
-// in[2]: uint32_t[42] { is_g64, hs, inter, top_k, exps_had_log2, gate_bytes, up_bytes, down_bytes,
-//                       num_pool_experts, iters, exp_slot[0..16], top_w_bits[0..16] }
-// out[0]: optional float[16 * hs] (new kernel verification-pass slot outputs if nLen >= 16*hs*4)
-// out[1]: uint64_t[8] { old_ticks, new_ticks, diff_words, canary_status,
-//                       total_weight_bytes, first_diff_info, old_cycles, new_cycles }
 static uint32_t s_q2e_bench_out[32u + 16u * 2048u + 32u] __attribute__((aligned(128)));
 static uint32_t s_q2e_bench_ref[16u * 2048u] __attribute__((aligned(128)));
 static uint32_t s_q2e_bench_w[32u + 16u + 32u] __attribute__((aligned(128)));
@@ -1062,7 +979,6 @@ static int op_q2_experts_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     int locked = 0;
     locked = hvx_enter();
 
-    // 1. Verification pass: run old (fast=0) then new (fast=1) with output & scratch canaries.
     for (uint32_t pass = 0u; pass < 2u; pass++) {
         for (uint32_t i = 0; i < out_total; i++) s_q2e_bench_out[i] = CANARY_OUT;
         for (uint32_t i = 0; i < w_total; i++) s_q2e_bench_w[i] = CANARY_OUT;
@@ -1169,7 +1085,6 @@ static int op_q2_experts_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         }
     }
 
-    // 2. Timed DDR benchmark passes: stream across num_pool_experts for old (fast=0) and new (fast=1).
     uint64_t old_ticks = 0ULL, new_ticks = 0ULL;
     uint64_t old_cycles = 0ULL, new_cycles = 0ULL;
     for (uint32_t pass = 0u; pass < 2u; pass++) {
@@ -1228,13 +1143,6 @@ static int op_q2_experts_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 static uint32_t s_q4s_bench_out[32u + 8192u + 32u] __attribute__((aligned(128)));
 static uint32_t s_q4s_bench_ref[8192u] __attribute__((aligned(128)));
 
-// Method 28: Q4_G32 short-row DDR benchmark & bit-exactness verification.
-// in[0]:  pool of num_pool distinct matrices (modes 0/1) or (gate, up) pairs (modes 2/3)
-// in[1]:  x[cols] f32 input activation
-// in[2]:  uint32_t[10] { mode, rows, cols, sc_off, mat_bytes, num_pool, iters, udma_mode_req, is_silu, reserved }
-//         mode 0 = plain GEMV l2fetch, 1 = plain GEMV UDMA, 2 = fused GLU l2fetch, 3 = fused GLU UDMA
-// out[0]: y[rows] f32 (new output; dequantized active bank for GLU)
-// out[1]: uint64_t[8] { old_ticks, new_ticks, diff_words, canary_status, total_weight_bytes, first_diff_info, packed_udma_flags, new_cycles }
 static int op_q4_short_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3u || n_out < 2u) return -1;
     if (pra[2].buf.nLen < 10u * sizeof(uint32_t) || pra[n_in + 1u].buf.nLen < 8u * sizeof(uint64_t)) return -2;
@@ -1282,7 +1190,6 @@ static int op_q4_short_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     int locked = 0;
     locked = hvx_enter();
 
-    // 1. Verification pass: old (fast=0) vs new (fast=1) on slot 0 with full canaries.
     uint32_t n_row_groups = rows >> 5;
     uint32_t glu_pad_end  = (n_row_groups + 63u) & ~63u;
     uint32_t glu_half     = rows >> 1;
@@ -1330,7 +1237,6 @@ static int op_q4_short_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             }
         } else {
             dispatch_quant_act(x, cols);
-            // Plant tail canaries in the destination Q4 bank that prepare_glu_dst_bank will pick.
             uint32_t nxt = g_ctx.act_bank ^ 1u;
             for (uint32_t i = 0u; i < 64u; i++) {
                 ((uint8_t *)g_x_lo_l2[nxt])[glu_half + i] = CANARY_B;
@@ -1367,9 +1273,6 @@ static int op_q4_short_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
                 }
             }
 
-            // Pack committed bank into word array for bit-exact comparison:
-            // [0 .. rows/8): x_lo words, [rows/8 .. rows/4): x_hi words,
-            // then sc_f32[n_row_groups], sum_x8[n_row_groups], sc_hf[n_row_groups/2]
             uint32_t w_half = glu_half >> 2;
             uint32_t w_off = 0u;
             if (pass == 0u) {
@@ -1433,7 +1336,6 @@ static int op_q4_short_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         }
     }
 
-    // 2. Timed DDR benchmark passes: stream across num_pool copies for old (fast=0) and new (fast=1).
     uint64_t old_ticks = 0ULL, new_ticks = 0ULL, new_cycles = 0ULL;
     for (uint32_t pass = 0u; pass < 2u; pass++) {
         g_q4_short_fast = pass;

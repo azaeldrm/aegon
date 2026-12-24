@@ -1,6 +1,3 @@
-// Zero-SDK bare-metal Hexagon v75 4-HVX + 8 MB VTCM inference engine for `aegon`.
-// Compiled exclusively with upstream Apache-2.0 LLVM/Clang + ld.lld.
-
 #include <stdint.h>
 #include <stddef.h>
 #ifdef __hexagon__
@@ -18,7 +15,6 @@
 #include "hvx_host_emu.h"
 #endif
 
-// FastRPC 32-bit DSP-side ABI
 typedef struct {
     void *pv;
     uint32_t nLen;
@@ -39,7 +35,6 @@ _Static_assert(sizeof(remote_arg) == 8u, "Hexagon ILP32 remote_arg ABI must be 8
 #define REMOTE_SCALARS_INBUFS(sc)   (((sc) >> 16) & 0xffu)
 #define REMOTE_SCALARS_OUTBUFS(sc)  (((sc) >> 8)  & 0xffu)
 
-// Weak runtime symbols from fastrpc_shell_unsigned_3 / QURT
 #ifdef __hexagon__
 __attribute__((weak)) extern int qurt_hvx_lock(int mode);
 __attribute__((weak)) extern int qurt_hvx_unlock(void);
@@ -88,11 +83,7 @@ static inline float f16_bits_to_f32(uint16_t h) {
     return out.f;
 }
 
-// ============================================================================
-// Clean-Room Hexagon V73/V75 User DMA Primitives
-// ============================================================================
 #include "hvx_udma.inc"
-// Default UDMA ping-pong tile-row cap (production default stays 64; bench ops may override via trailing param).
 #define UDMA_DEFAULT_TILE_CAP 64u
 
 #include "skel_layout.inc"
@@ -198,7 +189,7 @@ int aegon_dsp_skel_handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
         case 3: return op_q4_gemv(pra, n_in, n_out);
         case 4: return op_run_layer_slab(pra, n_in, n_out);
         case 5: return op_shutdown();
-        case 6: return 0; // one-time host->DSP cache sync no-op
+        case 6: return 0;
         case 7: return op_run_qwen35_slab(pra, n_in, n_out);
         case 8: return op_run_qwen4_layer_start(pra, n_in, n_out);
         case 9: return op_run_qwen4_moe_and_next(pra, n_in, n_out);

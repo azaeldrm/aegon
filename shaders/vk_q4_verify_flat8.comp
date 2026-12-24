@@ -1,11 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// High-bandwidth unified bit-exact zero-LDS Q4_G32 GEMV/GEMM for n_groups == 8 (cols == 256, Gemma 4 ple_proj)
-// and B = 1..4 (and arbitrary batch):
-// - 32 rows/WG (4 strips x 8 rows x 8 groups = 100% lane utilization, 0 barriers, 0 LDS!)
-// - X-chunk-outer across all 4 strips: loads each x vec4 ONCE (5x fewer L1 loads!)
-// - Hardware unpackUnorm4x8 unpacks each weight word ONCE across all B tokens!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint T_SPEC = 0u;
 
@@ -105,7 +100,7 @@ void main() {
 
     uint t_cnt = (T_SPEC != 0u) ? T_SPEC : min(4u, pc.batch - t_base);
     uint qs_u4_off = pc.qs_word_off >> 2;
-    uint x_tok_vec4 = pc.cols >> 2; // 64
+    uint x_tok_vec4 = pc.cols >> 2;
     uint sub_r = lid >> 3;
     uint g = lid & 7u;
     uint g8 = g << 3;

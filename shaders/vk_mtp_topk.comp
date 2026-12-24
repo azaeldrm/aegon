@@ -1,9 +1,5 @@
 #version 450
 
-// Deterministic top-K selection over centroid scores (e.g. top-32 of 2048, supports top_k <= 64).
-// Single 64-thread workgroup, no subgroup ops, read-only scores buffer.
-// Fast LDS path for n_items <= 2048: 1 coalesced read pass, 2 barriers total, bitmask exclusion.
-// Tie-break: higher score wins; on exact tie, smaller index wins.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer ScoresBuf { float scores[]; };
@@ -119,7 +115,6 @@ void main() {
         return;
     }
 
-    // General fallback for n_items > 2048.
     float my_max = -3.4028234e38;
     uint my_idx = 0xFFFFFFFFu;
     for (uint i = lid; i < pc.n_items; i += 64u) {

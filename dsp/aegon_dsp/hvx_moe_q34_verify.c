@@ -1,10 +1,3 @@
-// Host HVX-emulated verification harness for the production Hexagon v75 DSP skeleton
-// (`dsp/aegon_dsp/aegon_dsp_skel.c`), covering Q3_G32 + Q4_G32 striped MoE experts,
-// sigmoid+bias routing, MiniCPM5-15B-A2.5B (mixed Q4/Q3 experts, top_k=16, 160 experts),
-// LFM2.5-8B (32/4/1792, no shared expert, mixed Q3-in/Q4-down), step_link, B=2..4 verify
-// 0-bit exactness, commit/rollback, B=20 non-canonical prefill, tiled DSP top-2 argmax,
-// and independent cross-check against aegon-core/aegon-cpu on real minicpm5-15b-q3m.aegon bytes.
-
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,9 +17,9 @@ typedef struct {
     int      active;
     uint32_t n_slots;
     uintptr_t base[STEP_LINK_MAX_SYNC];
-    uint32_t limit[STEP_LINK_MAX_SYNC];   // exact expected sync bytes per slot
-    uint32_t stride[STEP_LINK_MAX_SYNC];  // allocated slot stride per slot
-    uint8_t *cov[STEP_LINK_MAX_SYNC];     // 1 byte per 32B cache line in [0, limit)
+    uint32_t limit[STEP_LINK_MAX_SYNC];
+    uint32_t stride[STEP_LINK_MAX_SYNC];
+    uint8_t *cov[STEP_LINK_MAX_SYNC];
     int      oob_error;
 } dcache_probe_t;
 
@@ -104,13 +97,10 @@ static void xfree_low32(void *p, size_t bytes) {
 }
 
 static int test_step_link_mixed_per_slot_sync(void) {
-    // Mixed sizes matching Qwen4-35B two-pool (Q2_G64 0.84 MiB + Q3_G32 1.32 MiB) plus a
-    // tiny 128B slot before a large slot so worker threads 1..3 hit `b0 >= sb` and MUST
-    // `continue` (not `return`) to still sync subsequent longer slots.
-    const uint32_t s_q2 = 888832u;   // Q2_G64 stride (0.848 MiB)
-    const uint32_t s_q3 = 1380352u;  // Q3_G32 stride (1.316 MiB)
-    const uint32_t l_q2 = 884864u;   // Q2_G64 payload (884736) + 128
-    const uint32_t l_q3 = 1376384u;  // Q3_G32 payload (1376256) + 128
+    const uint32_t s_q2 = 888832u;
+    const uint32_t s_q3 = 1380352u;
+    const uint32_t l_q2 = 884864u;
+    const uint32_t l_q3 = 1376384u;
     const uint32_t strides[4] = { s_q2, s_q3, 4096u, s_q3 };
     const uint32_t lens[4]    = { l_q2, l_q3, 128u,  l_q3 };
 
@@ -128,9 +118,8 @@ static int test_step_link_mixed_per_slot_sync(void) {
         sl->sync_len_128[i] = (uint16_t)(lens[i] >> 7);
     }
     sl->n_sync = 4u;
-    sl->sync_bytes = l_q3; // max across all 4 slots
+    sl->sync_bytes = l_q3;
 
-    // 1. Per-slot sync_len_128 mode: must cover exact [0, lens[i]) on every slot and NEVER overrun s_q2!
     __atomic_store_n(&g_dcache_probe.active, 1, __ATOMIC_RELEASE);
     g_ctx.step_link_mem = sl;
     g_ctx.job_kind = JOB_KIND_STEP_LINK_SYNC;
@@ -154,7 +143,6 @@ static int test_step_link_mixed_per_slot_sync(void) {
         }
     }
 
-    // 2. Fallback mode (sync_len_128 == 0): must fall back cleanly to sync_bytes.
     if (rc == 0) {
         memset(sl->sync_len_128, 0, sizeof(sl->sync_len_128));
         sl->n_sync = 1u;
@@ -522,9 +510,6 @@ static void dsp_shutdown_host(void) {
     (void)aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(5, 0, 1), pra);
 }
 
-// ============================================================================
-// Reference plain C f32 router oracle
-// ============================================================================
 static void ref_route_sigmoid_bias(
     const float *logits, const float *bias, uint32_t n_exp, uint32_t top_k,
     float routed_scaling, float norm_eps, qwen4_route_out_t *out
@@ -560,9 +545,6 @@ static void ref_route_sigmoid_bias(
     }
 }
 
-// ============================================================================
-// Test 1: Router exactness (sigmoid+bias, ties, scaling 3.66, Qwen4 softmax parity)
-// ============================================================================
 static int test_router(void) {
     rng_t r = { 0x1001ULL };
     {
@@ -643,14 +625,11 @@ static int test_router(void) {
     return 0;
 }
 
-// ============================================================================
-// Helper: Build a single MoE trunk layer in MAP_32BIT + pool of striped experts
-// ============================================================================
 typedef struct {
     uint8_t *slab;
     size_t slab_bytes;
     qwen4_layer_desc_t desc;
-    uint8_t *exps_pool; // MAP_32BIT: [num_experts][exp_stride]
+    uint8_t *exps_pool;
     size_t exps_pool_bytes;
     size_t exp_stride;
     uint32_t gate_bytes;
@@ -718,7 +697,6 @@ static void build_moe_layer_fixture(
     d.v_qs_off = (uint32_t)cur; cur += q4_soa_bytes(kv_dim, hs, &sc_off); d.v_sc_off = d.v_qs_off + sc_off;
     d.o_qs_off = (uint32_t)cur; cur += q4_soa_bytes(hs, q_dim, &sc_off);  d.o_sc_off = d.o_qs_off + sc_off;
 
-    // Stripe q and o when eligible (hs>=1536 and q_dim>=1536)
     uint32_t stripe_q = (hs >= 1536u && q_rows >= 1536u) ? 1u : 0u;
     uint32_t stripe_o = (q_dim >= 1536u && hs >= 1536u) ? 1u : 0u;
     d.mat_dtypes = (stripe_q << (MAT_STRIPE_BIT_BASE + 0u)) | (stripe_o << (MAT_STRIPE_BIT_BASE + 3u));
@@ -840,9 +818,6 @@ static void free_moe_layer_fixture(moe_layer_fixture_t *F) {
     if (F->exps_pool) xfree_low32(F->exps_pool, F->exps_pool_bytes);
 }
 
-// ============================================================================
-// Independent plain C f32 reference oracle for one MoE layer (B=1)
-// ============================================================================
 static void ref_run_moe_layer_b1(
     const moe_layer_fixture_t *F,
     uint32_t pos,
@@ -981,9 +956,6 @@ static void ref_run_moe_layer_b1(
     free(attn_out); free(o_out); free(ffn_acc); free(eg); free(eu); free(eo);
 }
 
-// ============================================================================
-// DSP invocation wrappers
-// ============================================================================
 static int invoke_m8(
     const qwen4_layer_desc_t *desc, const float *aux, const float *h_in, qwen4_route_out_t *ro
 ) {
@@ -1113,7 +1085,6 @@ typedef struct {
 
 static void *step_link_worker_fn(void *arg) {
     step_link_thr_arg_t *A = (step_link_thr_arg_t *)arg;
-    // Method 27 in[0]: { mailbox_dsp_va, last_seq, idle_limit_ticks } (12 bytes!)
     uint32_t params[3] = { A->dsp_va, 0u, 0x7FFFFFFFu };
     remote_arg pra[1];
     pra[0].buf.pv = params; pra[0].buf.nLen = sizeof(params);
@@ -1135,11 +1106,6 @@ static int step_link_wait_seq(step_link_t *sl, step_link_thr_arg_t *warg, uint32
     return -2;
 }
 
-// ============================================================================
-// Test 2a: MiniCPM5-15B REAL shape (hs=2048, inter=512, 160/16, 32/2, hd=128)
-//          Mixed Q4+Q3 oracle + M14/M15 split 0-bit exact + step_link n_sync=16
-//          + tiled DSP top-2 argmax
-// ============================================================================
 static int test_minicpm5_oracle_split(void) {
     const uint32_t hs = 2048u, n_heads = 32u, n_kv = 2u, hd = 128u, rot = 128u;
     const uint32_t n_exp = 160u, top_k = 16u, inter = 512u, shexp_inter = 512u;
@@ -1202,7 +1168,6 @@ static int test_minicpm5_oracle_split(void) {
         return 13;
     }
 
-    // M14 + M15 split (6 hits + 10 misses on Q4 L1, 7 hits + 9 misses on Q3 L2) == 0-BIT EXACT vs M9!
     {
         uint8_t *st_split = (uint8_t *)xalloc_low32(state_bytes);
         float *h_split = (float *)xalloc_aligned(128u, hs * 4u);
@@ -1226,14 +1191,12 @@ static int test_minicpm5_oracle_split(void) {
         free(h_split);
     }
 
-    // Method 27 step_link with n_sync = 16 VAs == 0-BIT EXACT vs M9!
     {
         uint8_t *st_sl = (uint8_t *)xalloc_low32(state_bytes);
         float *h_sl = (float *)xalloc_aligned(128u, hs * 4u);
         qwen4_layer_desc_t d1 = L1.desc; d1.pos = 0u; d1.state_dsp_va = (uint32_t)(uintptr_t)st_sl;
         qwen4_layer_desc_t d2 = L2.desc; d2.pos = 0u; d2.state_dsp_va = (uint32_t)(uintptr_t)st_sl;
         qwen4_route_out_t ro1, ro2;
-        // Run Method 8 BEFORE starting step_link worker so single-host g_ctx has no concurrent access!
         if (invoke_m8(&d1, aux, h_in, &ro1) != 0) return 21;
 
         step_link_t *sl = (step_link_t *)xalloc_low32(sizeof(step_link_t));
@@ -1278,7 +1241,6 @@ static int test_minicpm5_oracle_split(void) {
 
     if (test_step_link_mixed_per_slot_sync() != 0) return 26;
 
-    // Tiled DSP top-2 argmax (Method 3 B=1 vs Method 10 B=2, striped Q4 lm_head)
     {
         const uint32_t vocab = 2048u;
         uint32_t lm_sc_off = 0u;
@@ -1349,9 +1311,6 @@ static int test_minicpm5_oracle_split(void) {
     return 0;
 }
 
-// ============================================================================
-// Test 2b: MiniCPM5-15B REAL shape B=2, 3, 4 verify 0-bit exact + commit_verify rollback
-// ============================================================================
 static int test_minicpm5_verify_b2_b4(void) {
     const uint32_t hs = 2048u, n_heads = 32u, n_kv = 2u, hd = 128u, rot = 128u;
     const uint32_t n_exp = 160u, top_k = 16u, inter = 512u, shexp_inter = 512u;
@@ -1440,7 +1399,6 @@ static int test_minicpm5_verify_b2_b4(void) {
             if (memcmp(&ro2_b[t], &seq_ro2[t], sizeof(qwen4_route_out_t)) != 0) return 36;
         }
 
-        // Layer 2 (Q3): leave 2 groups (< 4!) in final chunk to verify row-sliced fallback is 0-bit exact!
         uint32_t ng2 = build_groups_from_routes(&L2, ro2_b, B, top_k, groups);
         uint32_t split2 = (ng2 > 2u) ? (ng2 - 2u) : 0u;
         if (split2 > 0u) {
@@ -1466,7 +1424,6 @@ static int test_minicpm5_verify_b2_b4(void) {
         if (check_bit_exact_f32(h_seq, h_bat, (size_t)B * hs, lbl) != 0) return 39;
         if (B == 4u) {
             if (check_bit_exact_bytes(st_seq, st_bat, state_bytes, "MiniCPM5 B=4 Vhf KV state") != 0) return 40;
-            // Rollback at keep=2: overwrite pos=2 with token 5, must match clean [0, 1, 5] 0-BIT EXACT!
             float *h_rb = (float *)xalloc_aligned(128u, hs * 4u);
             float *h_cl = (float *)xalloc_aligned(128u, hs * 4u);
             uint8_t *st_cl = (uint8_t *)xalloc_low32(state_bytes);
@@ -1508,13 +1465,7 @@ static int test_minicpm5_verify_b2_b4(void) {
     return 0;
 }
 
-// ============================================================================
-// Test 2c: Non-canonical prefill (B=20, top_k=16, hs=2048 -> 2560 KB > 2480 KB
-//          scratch => triggers use_canonical=0 row-sliced accumulation!)
-// ============================================================================
 static int test_minicpm5_prefill_noncanon(void) {
-    // Keep hs=2048 & top_k=16 so B=20 triggers the exact real non-canonical L2 threshold
-    // (20 * 16 * 2048 * 4 = 2560 KB > 2480 KB), using inter=512 (Q3_G32) and 1 layer (compact n_exp=32).
     const uint32_t hs = 2048u, n_heads = 16u, n_kv = 2u, hd = 128u, rot = 128u;
     const uint32_t n_exp = 32u, top_k = 16u, inter = 512u, shexp_inter = 512u;
     const uint32_t kv_cap = 32u, B = 20u;
@@ -1586,10 +1537,6 @@ static int test_minicpm5_prefill_noncanon(void) {
     return 0;
 }
 
-// ============================================================================
-// Test 3: LFM2.5-8B generic MoE shape (32 experts, top_k=4, inter=1792,
-//         shexp_inter=0, ungated attn, no qk_norm, Q4 + mixed Q3-in/Q4-down)
-// ============================================================================
 static int test_lfm25_8b(void) {
     const uint32_t hs = 2048u, n_heads = 32u, n_kv = 8u, hd = 64u, rot = 64u;
     const uint32_t n_exp = 32u, top_k = 4u, inter = 1792u, shexp_inter = 0u;
@@ -1697,16 +1644,6 @@ static int test_lfm25_8b(void) {
     return 0;
 }
 
-// ============================================================================
-// Test 4: Independent cross-check against aegon-core/aegon-cpu on REAL expert
-//         bytes from minicpm5-15b-q3m.aegon!
-//
-// File format (written by Rust test using aegon-core + aegon-cpu):
-//   Header u32[6]: { exp_fmt, hs, inter, gate_bytes, up_bytes, down_bytes }
-//   x[hs] f32
-//   y_cpu[hs] f32   (independent aegon-core dequantize + f32 SwiGLU GEMV)
-//   exp_striped[gate_bytes + up_bytes + down_bytes] u8 (striped by Rust)
-// ============================================================================
 static int test_real_archive_expert(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", path); return 70; }
@@ -1727,7 +1664,6 @@ static int test_real_archive_expert(const char *path) {
     }
     fclose(f);
 
-    // 1. Verify our C reference un-striper + Q3/Q4 dequantizer independently matches aegon-core/aegon-cpu!
     float *eg = (float *)malloc(inter * 4u);
     float *eu = (float *)malloc(inter * 4u);
     float *y_cref = (float *)malloc(hs * 4u);
@@ -1744,7 +1680,6 @@ static int test_real_archive_expert(const char *path) {
         return 73;
     }
 
-    // 2. Run production DSP kernel (Method 9 / JOB_KIND_Q34_EXPERTS) directly on the real striped bytes!
     memcpy(g_q4_mixed_in, x, hs * 4u);
     memset(g_q4_shexp_out, 0, hs * 4u);
     memset(g_q4_h_streams, 0, hs * 4u);

@@ -1,8 +1,5 @@
 #version 450
 
-// Stage 1 of 2-stage deterministic argmax + online top-1 softmax probability over
-// shortlist logits [0 .. prefix_n) union extra_ids [0 .. n_extra).
-// Grid: (num_blocks, 1, 1), local_size_x = 64, 0 subgroup ops, full f32, race-free reduction.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer LogitBuf { float logits[]; };

@@ -1,8 +1,3 @@
-// Q2_G64 MoE experts, one token.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// 4-HVX Pure-HVX `.aegon` Q2_G64 (2.25 bpw) MoE Experts (sequential gate->up->down,
-// 2-row interleaved, cross-handoff l2fetch, pure-HVX SiLU + FWHT + Q2_G64 quantize).
 __attribute__((noinline))
 static void run_q2g64_experts_slice(uint32_t tid) {
     const q2k_experts_job_t *ej = &g_ctx.q2k_job;
@@ -69,7 +64,6 @@ static void run_q2g64_experts_slice(uint32_t tid) {
         const uint8_t *down_sc_b = down_qs + d_sc_off;
         const uint16_t *down_sc = (const uint16_t *)down_sc_b;
 
-        // Phase 1: Sequential gate[0..inter]
         uint32_t g_warm = inter < 16u ? inter : 16u;
         l2fetch_1d(gate_qs, g_warm * g_q_stride);
         l2fetch_1d(gate_sc_b, g_warm * g_sc_row_bytes);
@@ -105,7 +99,6 @@ static void run_q2g64_experts_slice(uint32_t tid) {
             );
         }
 
-        // Phase 2: Sequential up[0..inter]
         uint32_t d_warm = hs < 32u ? hs : 32u;
         r = 0u;
         for (; r + 1u < g_r1_fast; r += 2u) {
@@ -139,7 +132,6 @@ static void run_q2g64_experts_slice(uint32_t tid) {
             );
         }
 
-        // Phase 3: Fused SwiGLU + optional FWHT + Q2_G64 quantize
         hvx_quantize_act_q2g64_range(
             gate_buf, up_buf, 1u, ej->exps_had_log2, 0u, d_n_hvx,
             (HVX_Vector *)in_q0, (HVX_Vector *)in_q1, (HVX_Vector *)in_q2, (HVX_Vector *)in_q3,
@@ -154,7 +146,6 @@ static void run_q2g64_experts_slice(uint32_t tid) {
         const HVX_Vector *d_xse = (const HVX_Vector *)in_sum_e;
         const HVX_Vector *d_xso = (const HVX_Vector *)in_sum_o;
 
-        // Phase 4: 2-row interleaved down[0..hs]
         r = 0u;
         for (; r + 1u < d_r1_fast; r += 2u) {
             if ((r & 31u) == 0u && r + 32u < hs) {

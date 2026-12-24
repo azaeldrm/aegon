@@ -1,7 +1,5 @@
 #version 450
 
-// In-place Qwen3.5 2D RoPE on Q and K slices inside fused QKV [n_patches, 3 * hidden_size].
-// Dispatch: (num_heads * 2, n_patches, 1), local_size_x = 32 (supports head_dim <= 64).
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer QkvBuf       { float qkv[]; };
@@ -10,9 +8,9 @@ layout(std430, set = 0, binding = 1) readonly buffer RBuf { float rope[]; };
 layout(push_constant) uniform Push {
     uint n_patches;
     uint num_heads;
-    uint head_dim; // <= 64, even
+    uint head_dim;
     uint qkv_off;
-    uint row_stride; // 3 * num_heads * head_dim
+    uint row_stride;
 } pc;
 
 void main() {
@@ -20,7 +18,7 @@ void main() {
     uint half_d = pc.head_dim >> 1u;
     if (i >= half_d) return;
 
-    uint kind = gl_WorkGroupID.x / pc.num_heads; // 0=Q, 1=K
+    uint kind = gl_WorkGroupID.x / pc.num_heads;
     uint head = gl_WorkGroupID.x % pc.num_heads;
     uint tok = gl_WorkGroupID.y;
     if (tok >= pc.n_patches) return;

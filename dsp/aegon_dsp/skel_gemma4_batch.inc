@@ -1,14 +1,3 @@
-// Gemma 4 layers, batched, on HMX or HVX.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// Method 13: Batched Multi-Token Gemma 4 Slab Prefill on 4-HVX + 8 MB VTCM (up to 32 prompt tokens per pass!)
-// in[0]: slab_buf (or 4B dummy if slab_dsp_va != 0)
-// in[1]: slab_desc_t (sd->pos = starting position pos0, sd->sliding_window = sliding window length)
-// in[2]: aux_batch [cos_s(B*128), sin_s(B*128), cos_f(B*256), sin_f(B*256), ple_slab(num_layers * B * ple_dim)]
-// in[3]: h_in_batch[B * hidden_size]
-// out[0]: h_out_batch[B * hidden_size]
-// out[1]: kv_buf (or 4B dummy if kv_dsp_va != 0)
-// out[2]: uint64_t[11] stats
 static int run_gemma4_slab_batch_body(
     const uint8_t *slab,
     const slab_desc_t *sd,
@@ -42,7 +31,6 @@ static int run_gemma4_slab_batch_body(
     float *norm_b = ALLOC_B(batch * hs);
     size_t off_phase = off;
 
-    // Phase A: Attention overlay
     float *q_b    = ALLOC_B(batch * max_q_dim);
     float *k_b    = ALLOC_B(batch * max_kv_dim);
     float *v_b    = ALLOC_B(batch * max_kv_dim);
@@ -50,14 +38,12 @@ static int run_gemma4_slab_batch_body(
     float *o_b    = ALLOC_B(batch * hs);
     size_t max_off = off;
 
-    // Phase B: MLP overlay (reuses off_phase!)
     off = off_phase;
     float *mlp_gate_b = ALLOC_B(batch * inter);
     float *mlp_up_b   = ALLOC_B(batch * inter);
     float *mlp_o_b    = ALLOC_B(batch * hs);
     if (off > max_off) max_off = off;
 
-    // Phase C: PLE overlay (reuses off_phase!)
     off = off_phase;
     float *ple_gate_b = ALLOC_B(batch * (ple_dim > 0u ? ple_dim : 1u));
     float *ple_proj_b = ALLOC_B(batch * hs);
@@ -65,8 +51,8 @@ static int run_gemma4_slab_batch_body(
     #undef ALLOC_B
     if (max_off > sizeof(g_prefill_l2)) return -3;
 
-    float *head_tmp = (float *)(g_l2_scratch + 308u * 1024u); //   4 KB
-    float *scores   = (float *)(g_l2_scratch + 320u * 1024u); // 256 KB
+    float *head_tmp = (float *)(g_l2_scratch + 308u * 1024u);
+    float *scores   = (float *)(g_l2_scratch + 320u * 1024u);
 
     uint64_t acc_qkv = 0, acc_attn = 0, acc_o = 0, acc_gu = 0, acc_geglu = 0, acc_down = 0, acc_ple = 0;
 
@@ -98,7 +84,6 @@ static int run_gemma4_slab_batch_body(
         const float *cos_base = L->is_sliding ? cos_s_b : cos_f_b;
         const float *sin_base = L->is_sliding ? sin_s_b : sin_f_b;
 
-        // 1. Batched Q/K/V projections + 4-thread HVX Q/K/V norm + vectorized RoPE + direct KV write
         dispatch_mat_gemm_b_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), q_dim, hs, batch, q_b);
 
         float *kv_k_base = (float *)(kv_buf + L->kv_k_off);
@@ -138,7 +123,6 @@ static int run_gemma4_slab_batch_body(
         dispatch_current_job();
         uint64_t ts1 = read_utimer(); acc_qkv += ts1 - ts0;
 
-        // 2. ONE batched 4-HVX Head-Major GQA Attention dispatch across all (batch * n_heads)!
         g_ctx.job_kind = JOB_KIND_ATTN_B;
         g_ctx.attn_job.q_buf = q_b;
         g_ctx.attn_job.kv_k_base = kv_k_base;
@@ -161,7 +145,6 @@ static int run_gemma4_slab_batch_body(
         dispatch_current_job();
         uint64_t ts2 = read_utimer(); acc_attn += ts2 - ts1;
 
-        // 3. O projection + FUSED 4-thread (post_attn_norm + residual + pre_ffn_norm + FWHT + direct VTCM quant)!
         {
             uint32_t o_dt = mat_dtype_at(md, 3u), o_st = mat_is_striped(md, 3u);
             dispatch_quant_xb_ex(attn_b, batch, q_dim, qmask_for_mat(o_dt, o_st), had_at(hp, 1u));
@@ -178,7 +161,6 @@ static int run_gemma4_slab_batch_body(
         );
         uint64_t ts3 = read_utimer(); acc_o += ts3 - ts2;
 
-        // 4. Batched MLP (GeGLU): fused Gate+Up+GeGLU+FWHT+quant for B=2..4 (Q3/Q4) -> down
         uint64_t ts5;
         if (batch >= 2u && batch <= 4u && gate_dt == up_dt && gate_st == up_st && (inter & 511u) == 0u
             && (down_dt == MAT_DTYPE_Q3_G32 || down_dt == MAT_DTYPE_Q4_G32)
@@ -222,7 +204,6 @@ static int run_gemma4_slab_batch_body(
         }
         dispatch_mat_gemm_b_ex(down_dt, down_st, slab + L->down_qs_off, slab + L->down_hi_off, (const uint16_t *)(slab + L->down_sc_off), hs, inter, batch, mlp_o_b);
 
-        // 5 & 6. Batched PLE + Layer Scalar + fused next-layer pre_norm + FWHT + VTCM quant!
         const float *next_in_nw = (li + 1u < sd->num_layers)
             ? (const float *)(slab + sd->layers[li + 1u].in_norm_off)
             : NULL;
@@ -283,9 +264,6 @@ static inline int gemma4_hmx_mat_eligible(
         && hmx_can_handle(rows, cols, batch);
 }
 
-// Run one Gemma 4 prefill matmul on HMX when eligible, or fall back to HVX in sub-batches of 32
-// from f32 input x_f32 (never exceeding g_xb_*[MAX_PREFILL_B]). If HMX fails mid-matmul, disables
-// HMX for the remainder of the session and redoes this matmul cleanly on HVX.
 static __attribute__((noinline)) void gemma4_prefill_mat(
     uint32_t dtype, uint32_t striped, uint32_t had_log2,
     const uint8_t *qs, const uint8_t *hi, const uint16_t *sc,
@@ -297,7 +275,6 @@ static __attribute__((noinline)) void gemma4_prefill_mat(
             hmx_counts[0]++;
             return;
         }
-        // Mid-slab HMX failure: permanently disable HMX for this session and redo on HVX.
         __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
         g_hmx.step = HMX_STEP_RUNTIME_OFF;
         hmx_release_op_lock();
@@ -387,9 +364,6 @@ static void run_gemma4_attn_hvx_chunked(
     }
 }
 
-// Method 13 HMX / large-batch (B up to 128) Gemma 4 slab prefill body.
-// Kept separate from run_gemma4_slab_batch_body so HMX-off (B <= 32) stays bit-identical and
-// both bodies keep small FastRPC stack frames (<= 1100 B).
 static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
     const uint8_t *slab,
     const slab_desc_t *sd,
@@ -426,8 +400,6 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
     float *norm_b = ALLOC_B(batch * hs);
     size_t off_phase = off;
 
-    // Phase A: Attention overlay. o_b is only written after ATTN finishes reading q_b/k_b/v_b,
-    // so o_b reuses q_b..v_b space (saves B*hs*4 B); attn_b sits after max(qkv_end, o_end).
     float *q_b = ALLOC_B(batch * max_q_dim);
     float *k_b = ALLOC_B(batch * max_kv_dim);
     float *v_b = ALLOC_B(batch * max_kv_dim);
@@ -437,8 +409,6 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
     float *attn_b = ALLOC_B(batch * max_q_dim);
     size_t max_off = off;
 
-    // Phase B: MLP overlay. GeGLU writes in-place into mlp_gate_b, making mlp_up_b dead before
-    // down runs, so mlp_o_b aliases mlp_up_b (saves B*hs*4 B: E4B B=128 = 12.5 MiB).
     off = off_phase;
     float *mlp_gate_b = ALLOC_B(batch * inter);
     float *mlp_up_b   = (float *)(g_prefill_l2 + off);
@@ -448,7 +418,6 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
     off += (up_bytes > mo_bytes) ? up_bytes : mo_bytes;
     if (off > max_off) max_off = off;
 
-    // Phase C: PLE overlay
     off = off_phase;
     float *ple_gate_b = ALLOC_B(batch * (ple_dim > 0u ? ple_dim : 1u));
     float *ple_proj_b = ALLOC_B(batch * hs);
@@ -457,7 +426,7 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
     #undef ALIGN128_F32
     if (max_off > sizeof(g_prefill_l2)) return -3;
 
-    float *scores = (float *)(g_l2_scratch + 320u * 1024u); // 256 KB
+    float *scores = (float *)(g_l2_scratch + 320u * 1024u);
     uint64_t acc_qkv = 0, acc_attn = 0, acc_o = 0, acc_gu = 0, acc_geglu = 0, acc_down = 0, acc_ple = 0;
 
     if (sd->num_layers > 0u) {
@@ -481,7 +450,6 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
         const float *sin_base = L->is_sliding ? sin_s_b : sin_f_b;
         uint32_t qkv_had = had_at(hp, 0u);
 
-        // 1. Full-batch Q/K/V matmuls sharing one packed norm_b activation in HMX VTCM
         uint32_t q_dt = mat_dtype_at(md, 0u), q_st = mat_is_striped(md, 0u);
         uint32_t k_dt = mat_dtype_at(md, 1u), k_st = mat_is_striped(md, 1u);
         uint32_t v_dt = mat_dtype_at(md, 2u), v_st = mat_is_striped(md, 2u);
@@ -499,11 +467,6 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
         uint64_t ts_qkv_mat = read_utimer();
         acc_qkv += ts_qkv_mat - ts0;
 
-        // 2. Norm + RoPE + KV write + Attention:
-        //    - Full layers (linear KV): write all `batch` K/V rows first, then attend at full `batch`
-        //      on HMX (Q8_G32, batch >= 16, HMX attn enabled) or HVX in sub-batches of 32.
-        //    - Sliding layers (ring capacity = sliding_window + 32): always keep sub-batches of at most
-        //      MAX_PREFILL_B (32) so early tokens attend before later tokens overwrite them.
         float *kv_k_base = (float *)(kv_buf + L->kv_k_off);
         float *kv_v_base = (float *)(kv_buf + L->kv_v_off);
         uint32_t kv_stride = n_kv * hd;
@@ -582,7 +545,6 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
             }
         }
 
-        // 3. O projection + fused post_attn_norm + residual + pre_ffn_norm -> f32 norm_b
         uint64_t ts2 = read_utimer();
         {
             uint32_t o_dt = mat_dtype_at(md, 3u), o_st = mat_is_striped(md, 3u), o_had = had_at(hp, 1u);
@@ -599,8 +561,6 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
         uint64_t ts3 = read_utimer();
         acc_o += ts3 - ts2;
 
-        // 4. Batched MLP: fused HMX gate/up -> f32/qf32 GeGLU -> VTCM FP16 down_act -> down
-        //    (zero DDR f32 round trip for gate, up, or GeGLU; falls back cleanly to HVX from intact norm_b).
         uint32_t gate_dt = mat_dtype_at(md, 4u), gate_st = mat_is_striped(md, 4u);
         uint32_t up_dt   = mat_dtype_at(md, 5u), up_st   = mat_is_striped(md, 5u);
         uint32_t down_dt = mat_dtype_at(md, 6u), down_st = mat_is_striped(md, 6u);
@@ -647,7 +607,6 @@ static __attribute__((noinline)) int run_gemma4_slab_batch_hmx_body(
             acc_down += read_utimer() - tf5;
         }
 
-        // 5 & 6. Batched PLE + Layer Scalar + next-layer pre_norm -> f32 norm_b
         const float *next_in_nw = (li + 1u < sd->num_layers)
             ? (const float *)(slab + sd->layers[li + 1u].in_norm_off)
             : NULL;

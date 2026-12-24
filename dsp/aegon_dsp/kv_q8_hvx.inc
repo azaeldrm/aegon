@@ -1,30 +1,3 @@
-// ============================================================================
-// Pure-HVX Q8_G32 KV Cache Store & Online-Softmax GQA Attention (Hexagon v75)
-//
-// Included directly by `aegon_dsp_skel.c` (and compiled under host HVX emu).
-// Zero proprietary SDKs, zero HMX, zero libm/division helper calls in loops.
-//
-// Format (head-major Q8_G32, matching COMMON.md and aegon_core::handoff):
-//   One K or V tensor (n_kv heads, cap slots, hd in {64, 128, 256, 512}):
-//     offset 0                                : int8_t   q[n_kv][cap][hd]
-//     offset SC = align128(n_kv * cap * hd)   : uint16_t sc[n_kv][cap][hd / 32]
-//   Quantize per 32-element group:
-//     amax = max|x| (f32)
-//     q    = round_half_away(clamp(x / amax, -1, 1) * 127) in [-127, 127]
-//     sc   = ieee_f16_rne(amax)
-//     amax == 0 => q = 0, sc = 0
-//   Dequantize:
-//     x    = q * (f32(sc) / 127.0f)
-//
-// Bit-exactness invariant:
-//   - Block size B = KV_Q8_BLK_B (128) depends ONLY on seq_len, never on g_sz,
-//     thread count, or batch size.
-//   - Every head in a lockstep GQA group (g_sz in {1, 2, 4, 5}) executes the
-//     exact same K-dot reduction tree, running-max softmax, i16 weight quant,
-//     and i32 V accumulation, guaranteeing 0-bit identical output across
-//     g_sz, thread splits, batch splits, and ring alignments.
-// ============================================================================
-
 #ifndef AEGON_KV_Q8_HVX_INC
 #define AEGON_KV_Q8_HVX_INC
 
@@ -58,8 +31,6 @@ static __attribute__((always_inline)) inline uint32_t kv_max_capacity_for_fmt(ui
     return (kv_fmt == KV_FMT_Q8) ? KV_Q8_MAX_CAP : KV_FP_MAX_CAP;
 }
 
-// Exact IEEE-754 binary16 round-to-nearest-even in pure integer ops (normals,
-// subnormals down to 2^-25, overflow -> Inf, zero, NaN). Immune to HVX FTZ.
 static __attribute__((always_inline)) inline uint16_t kv_f32_to_f16_rne(float x) {
     union { float f; uint32_t u; } v = { x };
     uint32_t bits = v.u;
@@ -74,7 +45,7 @@ static __attribute__((always_inline)) inline uint16_t kv_f32_to_f16_rne(float x)
         } else {
             uint32_t exp   = f >> 23;
             uint32_t mant  = (f & 0x7fffffu) | 0x800000u;
-            uint32_t shift = 126u - exp; // 14..24
+            uint32_t shift = 126u - exp;
             uint32_t q     = mant >> shift;
             uint32_t half  = 1u << (shift - 1u);
             uint32_t rem   = mant & ((1u << shift) - 1u);
@@ -102,8 +73,6 @@ static __attribute__((always_inline)) inline HVX_Vector kv_q8_pack32_dots(
     return kv_q8_deal_add_w(kv_q8_deal_add_w(s3, s2), kv_q8_deal_add_w(s1, s0));
 }
 
-// Cold-path exact scalar fallback for extreme amax (< 2^-100 or >= 2^104) where
-// HVX f32 arithmetic could FTZ subnormals or overflow 1/amax.
 __attribute__((noinline))
 static HVX_Vector kv_q8_quant_group32_extreme(HVX_Vector vx, uint32_t amax_bits) {
     float xf[32] __attribute__((aligned(128)));
@@ -132,8 +101,6 @@ static HVX_Vector kv_q8_quant_group32_extreme(HVX_Vector vx, uint32_t amax_bits)
     return out;
 }
 
-// Quantize one 32-element f32 vector into 32 int32 lanes in [-127, 127] using
-// exact round-half-away and returning exact f32 amax.
 static __attribute__((always_inline)) inline HVX_Vector kv_q8_quant_group32_i32(
     HVX_Vector vx, float *out_amax
 ) {
@@ -166,23 +133,11 @@ static __attribute__((always_inline)) inline HVX_Vector kv_q8_quant_group32_i32(
         v_half
     );
     HVX_Vector v_q = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_sc, v_rnd)));
-    // Exact guard for |v_sc| == 0.49999997f (0x3effffff) where +0.5f rounds up to 1.0f
     v_q = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(v_half, v_abs_sc), Q6_V_vzero(), v_q);
     v_q = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(v_q, Q6_V_vsplat_R(127)), Q6_V_vsplat_R(-127));
     return v_q;
 }
 
-// ============================================================================
-// Public KV Quantizer: hvx_store_f32_as_kv_q8(src, q_dst, sc_dst, hd)
-//
-// - hd in {64, 128, 256, 512}
-// - Exact round-half-away i8 values in [-127, 127] and exact IEEE FP16 RNE scales.
-// - For hd == 64: uses hardware byte-enabled masked store (Q6_vmaskedstoreq_QAV)
-//   so the neighboring 64B slot in the same 128B vector is never read or written
-//   (safe under concurrent multi-threaded writes to adjacent slots/heads).
-// ============================================================================
-// Must stay out of line: its ~2.4 KB HVX spill area would otherwise be part of the slab bodies'
-// frames, which stay live under the 9-10 KB GEMM leaves on the 16 KB FastRPC server thread.
 __attribute__((noinline))
 static void hvx_store_f32_as_kv_q8(
     const float *src, int8_t *q_dst, uint16_t *sc_dst, uint32_t hd
@@ -197,7 +152,6 @@ static void hvx_store_f32_as_kv_q8(
         sc_dst[0] = kv_f32_to_f16_rne(a0);
         sc_dst[1] = kv_f32_to_f16_rne(a1);
         HVX_Vector h01 = Q6_Vh_vpacke_VwVw(q1, q0);
-        // Duplicate [q0, q1] into BOTH [0..63] and [64..127] so either 64B half can store directly
         HVX_Vector b01 = Q6_Vb_vpacke_VhVh(h01, h01);
         uintptr_t addr = (uintptr_t)q_dst;
         if ((addr & 63u) == 0u) {
@@ -243,8 +197,6 @@ static void hvx_store_f32_as_kv_q8(
     }
 }
 
-// Store one head's K and V rows at `hs_idx` (= head * kv_cap + slot). Out of line so callers keep
-// no per-tensor pointers live in their own frames.
 __attribute__((noinline))
 static void kv_q8_store_kv_row(
     void *kv_k, void *kv_v, const float *k_f32, const float *v_f32,
@@ -256,7 +208,6 @@ static void kv_q8_store_kv_row(
     hvx_store_f32_as_kv_q8(v_f32, (int8_t *)kv_v + hs_idx * hd, (uint16_t *)((uint8_t *)kv_v + sc_off) + sc_idx, hd);
 }
 
-// Copy ring slot `s` (all heads) of a Q8 KV tensor into a compact [n_kv][hd] + scales snapshot.
 __attribute__((noinline))
 static void kv_q8_save_slot(
     uint8_t *dst, const void *kv, uint32_t s, uint32_t n_kv, uint32_t kv_cap, uint32_t hd
@@ -271,10 +222,6 @@ static void kv_q8_save_slot(
         __builtin_memcpy(dst_sc + (size_t)head * n_grp, sc + src_idx * n_grp, (size_t)n_grp * 2u);
     }
 }
-
-// ============================================================================
-// Attention Helpers: Safe FP16 Scale Load, K-Dot Folding, Softmax, V-Accum
-// ============================================================================
 
 static __attribute__((always_inline)) inline HVX_Vector kv_q8_load_sc64(
     const uint16_t * __restrict sc_ptr
@@ -297,9 +244,6 @@ static __attribute__((always_inline)) inline float kv_q8_expf_scalar(float x) {
     return u.f;
 }
 
-// Fold 64 group dot products (dots_lo = groups 0..31, dots_hi = groups 32..63)
-// with pre-converted even/odd K scales and pre-tiled even/odd Q float scales,
-// reducing into `n_write` token scores (up to 64 / (hd/32)) stored at `dst`.
 static __attribute__((always_inline)) inline void kv_q8_fold64_store(
     HVX_Vector dots_lo,
     HVX_Vector dots_hi,
@@ -355,7 +299,6 @@ static __attribute__((always_inline)) inline void kv_q8_fold64_store(
             kv_q8_store_tail_f32(dst, tmp_f32, n_write);
         }
     } else {
-        // hd == 512: 4 tokens x 8 group-pairs -> 3-stage binary tree
         HVX_VectorPair p0 = Q6_W_vdeal_VVR(s, s, -4);
         HVX_Vector r0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p0), Q6_V_hi_W(p0));
         HVX_VectorPair p1 = Q6_W_vdeal_VVR(r0, r0, -4);
@@ -371,12 +314,6 @@ static __attribute__((always_inline)) inline void kv_q8_fold64_store(
     }
 }
 
-// ============================================================================
-// K-Dot Inner Loops (16 consecutive 128B K vectors = 64 groups -> 2 x dots32)
-// Loads k_sc AFTER integer vrmpy passes so Q + dot accumulators stay in HVX
-// registers with ZERO vector spills!
-// ============================================================================
-
 static __attribute__((always_inline)) inline HVX_Vector kv_q8_k8_1vec_1h(
     const HVX_Vector * __restrict kv, HVX_Vector q0
 ) {
@@ -387,7 +324,6 @@ static __attribute__((always_inline)) inline HVX_Vector kv_q8_k8_1vec_1h(
     return kv_q8_pack32_dots(s0, s1, s2, s3);
 }
 
-// Aligned 16-K-vector K-dot chunk for hd == 64 or hd == 128 (g_sz in {1,2,4,5}).
 __attribute__((noinline))
 static void kv_q8_k_chunk16_1vec(
     const HVX_Vector * __restrict kv,
@@ -526,8 +462,6 @@ static void kv_q8_k_chunk16_1vec(
     }
 }
 
-// Offset-64B K-dot chunk for hd == 64 (16 pairs of tokens starting at +64B mod 128).
-// Uses carry-valign across aligned 128B loads ka[0..16] -> 1 aligned load per 128 KV bytes!
 __attribute__((noinline))
 static void kv_q8_k_chunk16_hd64_off64(
     const HVX_Vector * __restrict ka,
@@ -580,7 +514,6 @@ static void kv_q8_k_chunk16_hd64_off64(
     }
 }
 
-// 16-K-vector K-dot chunk for hd == 256 (8 tokens x 2 K vecs/tok = 64 groups).
 __attribute__((noinline))
 static void kv_q8_k_chunk16_hd256(
     const HVX_Vector * __restrict kv,
@@ -676,7 +609,6 @@ static void kv_q8_k_chunk16_hd256(
     }
 }
 
-// 16-K-vector K-dot chunk for hd == 512 (4 tokens x 4 K vecs/tok = 64 groups).
 __attribute__((noinline))
 static void kv_q8_k_chunk16_hd512(
     const HVX_Vector * __restrict kv,
@@ -722,22 +654,6 @@ static void kv_q8_k_chunk16_hd512(
     }
 }
 
-// ============================================================================
-// V-Accumulation Leaf Kernels (int16 weights x widened int16 V -> int32 pairs)
-//
-// Zero-shuffle even/odd group pairing:
-//   Input vb has 4 32-byte groups [A, B, C, D].
-//   1. vp = Q6_Wh_vunpack_Vb(vb)         -> lo=[A(32h), B(32h)], hi=[C(32h), D(32h)]
-//   2. d  = Q6_W_vdeal_VVR(hi, lo, -64)  -> lo=[A(32h), C(32h)], hi=[B(32h), D(32h)]
-//   3. ve = Q6_W_vshuff_VVR(hi, lo, -2)  -> lo=[A0,B0,A1,B1,...,A31,B31],
-//                                           hi=[C0,D0,C1,D1,...,C31,D31]
-//   Done ONCE per 128B V load and shared across all g_sz heads!
-//   Then for each head, ONE 32-bit word load `u = (wB << 16) | wA` splatted via
-//   `Q6_V_vsplat_R(u)` feeds `Q6_Ww_vmpyacc_WwVhVh(acc, ve.lo, vsplat(u))`,
-//   producing `acc.lo = linear A*wA [0..31]` and `acc.hi = linear B*wB [0..31]`
-//   directly with ZERO bitsplit, ZERO vmux, and ZERO end-of-block vshuff!
-// ============================================================================
-
 static __attribute__((always_inline)) inline HVX_VectorPair kv_q8_v_widen_pair(HVX_Vector vb) {
     HVX_VectorPair vp = Q6_Wh_vunpack_Vb(vb);
     HVX_VectorPair d  = Q6_W_vdeal_VVR(Q6_V_hi_W(vp), Q6_V_lo_W(vp), -64);
@@ -753,7 +669,6 @@ static __attribute__((always_inline)) inline void kv_q8_v_flush_pair64(
     *out_v1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(f1, v_deq), *out_v1));
 }
 
-// One 128-element V slice (for hd in {128, 256, 512}) over `n_act` active tokens.
 __attribute__((noinline))
 static void kv_q8_v_slice128(
     const int8_t * __restrict v_q_head,
@@ -933,7 +848,6 @@ static void kv_q8_v_slice128(
     }
 }
 
-// V accumulation for hd == 64 (64 bytes/token -> 2 tokens per aligned 128B V load!).
 __attribute__((noinline))
 static void kv_q8_v_hd64(
     const int8_t * __restrict v_q_head,
@@ -1039,7 +953,6 @@ static void kv_q8_v_hd64(
             }
             acc[0] = a0;
         }
-        // Optional odd trailing token
         if (n_act & 1u) {
             uint32_t k = n_act - 1u;
             uintptr_t a = (uintptr_t)(vp0 + (size_t)k * 64u);
@@ -1072,27 +985,6 @@ static void kv_q8_v_hd64(
     }
 }
 
-// ============================================================================
-// Public Lockstep GQA Attention Kernel: hvx_attn_gqa_q8(...)
-//
-// Scratch layout inside `scores` (16384 floats = 65536 bytes, 128B aligned):
-//   +0     .. +2560  (2560 B): float      blk_p[5][128]
-//   +2560  .. +10752 (8192 B): float      v_sc_blk[128 * 16]
-//   +10752 .. +11264  (512 B): float      v_sc_tok_max[128]
-//   +11264 .. +31744 (20480 B): int16_t   w_i16_blk[5][128 * 16]
-//   +31744 .. +41984 (10240 B): HVX_Vector out_acc[5][16]
-//   +41984 .. +44544 (2560 B): HVX_Vector q_i8[5][4]
-//   +44544 .. +45824 (1280 B): HVX_Vector q_sc_e[5], q_sc_o[5]
-//   +45824 .. +47872 (2048 B): HVX_Vector k_tail_tmp[16]
-//   +47872 .. +48000  (128 B): uint16_t   sc_pad[64]
-//   +48000 .. +48512  (512 B): uint32_t   act_slot[128]
-//   +48512 .. +49024  (512 B): uint32_t   act_tok[128]
-//   +49024 .. +49152  (128 B): float      tmp_f32[32]
-//   Total = 49152 bytes <= 65536 bytes (16384 floats).
-// ============================================================================
-// Attention stages. Each one stays out of line so that its HVX spill area is released before the
-// next stage (or a K/V kernel) runs: hvx_attn_gqa_q8 runs on the 16 KB FastRPC server thread, up to
-// ~7 KB below the RPC entry. crates/aegon-hexagon/tests/dsp_stack.rs guards the total.
 __attribute__((noinline))
 static void kv_q8_attn_quant_q(
     const float *q_base,
@@ -1289,7 +1181,6 @@ static uint32_t kv_q8_attn_v_weights(
             dst[1] = v_zero;
         }
     }
-    // Compute v_sc_tok_max[0..blk_len-1] = max_g v_sc_blk[t * n_groups + g] (zero udiv!)
     {
         uint32_t n_chunks = (blk_len + toks_per_64g - 1u) >> toks_shift;
         for (uint32_t c = 0u; c < n_chunks; c++) {
@@ -1321,7 +1212,6 @@ static uint32_t kv_q8_attn_v_weights(
         }
         for (uint32_t t = blk_len; t < blk_pad32; t++) v_sc_tok_max[t] = 0.0f;
     }
-    // Quantize w_i16[h][t][g] = round(p[h][t] * v_sc[t][g] * (32767 / w_max[h]))
     uint32_t any_v_active = 0u;
     HVX_Vector v_half_f = hvx_splat_f32(0.5f);
     HVX_Vector v_i32767 = Q6_V_vsplat_R(32767);
@@ -1402,7 +1292,7 @@ static uint32_t kv_q8_attn_v_weights(
         } else {
             uint32_t out_idx = 0u;
             uint32_t sc_idx = 0u;
-            float *p_tile = (float *)k_tail_tmp; // reuse 2KB k_tail_tmp (dead during V phase)
+            float *p_tile = (float *)k_tail_tmp;
             for (uint32_t t = 0u; t < blk_len; t += toks_per_64g) {
                 uint32_t nt = blk_len - t;
                 if (nt > toks_per_64g) nt = toks_per_64g;
@@ -1497,20 +1387,19 @@ static void hvx_attn_gqa_q8(
     _Static_assert(49024u + 32u * sizeof(float) <= 16384u * sizeof(float), "kv_q8 scratch exceeds 64 KB per-thread scores buffer");
 
     HVX_Vector v_zero   = Q6_V_vzero();
-    uint32_t n_groups   = hd >> 5;           // 2, 4, 8, 16
-    uint32_t n_vec_f32  = hd >> 5;           // 2, 4, 8, 16
+    uint32_t n_groups   = hd >> 5;
+    uint32_t n_vec_f32  = hd >> 5;
     uint32_t toks_shift = (hd == 64u) ? 5u : ((hd == 128u) ? 4u : ((hd == 256u) ? 3u : 2u));
-    uint32_t toks_per_64g = 1u << toks_shift; // 32, 16, 8, 4 (zero udiv!)
+    uint32_t toks_per_64g = 1u << toks_shift;
     uint32_t w_head_stride = KV_Q8_BLK_B * n_groups;
 
-    // 1. Quantize all g_sz Q heads once per call to i8 per 32-el group + tiled FP32 scales
     float run_max[5], run_sum[5];
     for (uint32_t h = 0u; h < g_sz; h++) {
         run_max[h] = -1e30f;
         run_sum[h] = 0.0f;
         for (uint32_t v = 0u; v < n_vec_f32; v++) out_acc[h][v] = v_zero;
     }
-    kv_q8_attn_quant_q(q_base, hd, g_sz, attn_scale * (1.0f / 16129.0f), q_i8, q_sc_e, q_sc_o); // 1 / (127 * 127)
+    kv_q8_attn_quant_q(q_base, hd, g_sz, attn_scale * (1.0f / 16129.0f), q_i8, q_sc_e, q_sc_o);
 
     uint32_t slot_blk = start_pos;
     if (is_sliding && kv_cap > 0u) {
@@ -1518,7 +1407,6 @@ static void hvx_attn_gqa_q8(
         else { while (slot_blk >= kv_cap) slot_blk -= kv_cap; }
     }
 
-    // Initial K + k_sc prefetch for block 0
     {
         uint32_t pf0 = (seq_len < KV_Q8_BLK_B) ? seq_len : KV_Q8_BLK_B;
         if (is_sliding && slot_blk + pf0 > kv_cap) pf0 = kv_cap - slot_blk;
@@ -1527,12 +1415,10 @@ static void hvx_attn_gqa_q8(
         l2fetch_1d(k_sc_head + (size_t)slot_blk * n_groups, pf0 * n_groups * 2u);
     }
 
-    // 2. Main block loop: B = 128 tokens per block
     for (uint32_t t_blk = 0u; t_blk < seq_len; t_blk += KV_Q8_BLK_B) {
         uint32_t blk_len = seq_len - t_blk;
         if (blk_len > KV_Q8_BLK_B) blk_len = KV_Q8_BLK_B;
 
-        // Prefetch next block's K & k_sc (respecting ring wrap)
         if (t_blk + KV_Q8_BLK_B < seq_len) {
             uint32_t nxt_len = seq_len - (t_blk + KV_Q8_BLK_B);
             if (nxt_len > KV_Q8_BLK_B) nxt_len = KV_Q8_BLK_B;
@@ -1545,7 +1431,6 @@ static void hvx_attn_gqa_q8(
             l2fetch_1d(k_sc_head + (size_t)nxt_slot * n_groups, pf_n * n_groups * 2u);
         }
 
-        // ---- Phase A: K * Q^T for this block ----
         uint32_t slot = slot_blk;
         uint32_t t_in = 0u;
         while (t_in < blk_len) {
@@ -1626,7 +1511,6 @@ static void hvx_attn_gqa_q8(
             t_in += n_step;
         }
 
-        // ---- Phase B: Online Softmax with Running Max ----
         uint32_t head_active[5] = { 0u, 0u, 0u, 0u, 0u };
         uint32_t any_active = kv_q8_attn_softmax_blk(
             blk_p, blk_len, g_sz, n_vec_f32, t_blk == 0u, run_max, run_sum, out_acc, head_active
@@ -1638,7 +1522,6 @@ static void hvx_attn_gqa_q8(
             continue;
         }
 
-        // ---- Phase C: Load/Convert V Scales & Quantize V Weights to i16 ----
         uint32_t blk_wraps = (is_sliding && (slot_blk + blk_len > kv_cap)) ? 1u : 0u;
 
         if (!blk_wraps) {
@@ -1663,7 +1546,6 @@ static void hvx_attn_gqa_q8(
             continue;
         }
 
-        // Build active token list (skipping any token whose quantized weights are 0 across all g_sz heads)
         uint32_t n_act = 0u;
         {
             uint32_t s_cur = slot_blk;
@@ -1683,7 +1565,6 @@ static void hvx_attn_gqa_q8(
             }
         }
 
-        // ---- Phase D: V Accumulation ----
         if (n_act > 0u) {
             uint32_t dense_contig = (!blk_wraps && n_act == blk_len) ? 1u : 0u;
             if (hd == 64u) {
@@ -1709,8 +1590,7 @@ static void hvx_attn_gqa_q8(
         if (is_sliding && slot_blk >= kv_cap) slot_blk -= kv_cap;
     }
 
-    // 3. Finalize: out *= (1 / run_sum) + optional sigmoid output gate
     kv_q8_attn_finalize(out_acc, run_sum, gate_base, out_base, g_sz, hd);
 }
 
-#endif // AEGON_KV_Q8_HVX_INC
+#endif

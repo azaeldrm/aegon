@@ -1,11 +1,3 @@
-// ============================================================================
-// Host-side Verification Driver for ACTUAL Hexagon HVX FWHT & Q2 Kernels
-//
-// Compiles on standard host C (`cc -O2`) using `hvx_host_emu.h`, directly
-// `#include`s the production `fwht_hvx.inc` and `q2_hvx.inc` kernels, and
-// executes them over binary requests from stdin -> stdout so Rust tests in
-// `aegon-hexagon` can verify bit-level agreement with `aegon-core` / `aegon-cpu`.
-// ============================================================================
 #define AEGON_HVX_HOST_EMU 1
 #include "hvx_host_emu.h"
 static inline void l2fetch_1d(const void *p, uint32_t bytes) {
@@ -22,7 +14,6 @@ static inline void l2fetch_1d(const void *p, uint32_t bytes) {
 #include <time.h>
 #include <unistd.h>
 
-// Minimal host-emulator context required by production `q3_g32_hvx.inc` & `q4_g32_hvx.inc`
 #define XB_Q3_STRIDE_BYTES   16512u
 #define XB_LOHI_STRIDE_BYTES 16512u
 #define HOST_MAX_PREFILL_B   32u
@@ -89,7 +80,6 @@ static inline float f16_bits_to_f32(uint16_t h) {
 #include "hmx_f16.inc"
 static hmx_thr_scratch_t g_host_hmx_scratch __attribute__((aligned(128)));
 
-// Exact production HVX single-group Q4 activation quantizer (matches `aegon_dsp_skel.c`)
 static inline HVX_Vector host_quant_group32_q4_vec(
     HVX_Vector v,
     uint16_t *out_sc_hf_half,
@@ -183,7 +173,6 @@ static void host_quantize_act_q4_batch(const float *x_all, uint32_t batch, uint3
     }
 }
 
-// Exact production HVX single-group Q3 activation quantizer (matches `aegon_dsp_skel.c`)
 static inline HVX_Vector host_quant_group32_q3_vec(
     HVX_Vector v,
     uint16_t *out_sc_hf_half,
@@ -287,9 +276,6 @@ static void host_quantize_act_q3_batch(const float *x_all, uint32_t batch, uint3
     }
 }
 
-// ============================================================================
-// Pre-change OLD Q3_G32 HVX reference (for old-vs-new bit-identity audit!)
-// ============================================================================
 static inline void old_hvx_q3_unpack4(
     HVX_Vector p, HVX_Vector hi_b, HVX_Vector v_03, HVX_Vector v_04,
     HVX_Vector *w0, HVX_Vector *w1, HVX_Vector *w2, HVX_Vector *w3
@@ -389,7 +375,6 @@ static void old_q3_gemm_batch_ref(
             for (uint32_t sb = 0; sb < n_sb; sb++) {
                 uint32_t b = sb << 2, h = sb << 1, xb = b << 2;
                 HVX_Vector w_sc = hvx_load_unaligned(sc_row + (sb << 6));
-                // Pre-change half-32-fold #1 (is_hi=0)
                 HVX_VectorPair hp0 = hvx_q3_unpack_hi1(hvx_load_unaligned(hi_row + ((size_t)(h + 0u) << 7)), v_0f);
                 HVX_Vector w0, w1, w2, w3;
                 old_hvx_q3_unpack4(qv[b + 0u], Q6_V_lo_W(hp0), v_03, v_04, &w0, &w1, &w2, &w3);
@@ -400,7 +385,6 @@ static void old_q3_gemm_batch_ref(
                 dl = Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(dl, dl), xs[h + 0u]);
                 acc = hvx_q3_fold64(acc, dl, v_zero, w_sc, xc[sb]);
 
-                // Pre-change half-32-fold #2 (is_hi=1)
                 HVX_VectorPair hp1 = hvx_q3_unpack_hi1(hvx_load_unaligned(hi_row + ((size_t)(h + 1u) << 7)), v_0f);
                 old_hvx_q3_unpack4(qv[b + 2u], Q6_V_lo_W(hp1), v_03, v_04, &w0, &w1, &w2, &w3);
                 HVX_Vector d2 = hvx_q3_dot16_unpacked(w0, w1, w2, w3, xt[xb + 8u], xt[xb + 9u], xt[xb + 10u], xt[xb + 11u]);
@@ -444,7 +428,6 @@ static void old_q3_gemm_batch_ref(
     }
 }
 
-// Exact `aegon-core` scalar Q3_G32 reference (matches `quantize_matrix_q3_g32` + `q3_g32_gemv`)
 static void cpu_q3_g32_gemv_ref(
     const uint8_t *lo2_all, const uint8_t *hi1_all, const uint16_t *sc_all,
     uint32_t rows, uint32_t cols, const float *x, float *out
@@ -608,26 +591,6 @@ static void write_exact(const void *buf, size_t n) {
     }
 }
 
-// Protocol (little-endian):
-//   op == 1 (FWHT):
-//     in:  u32 op, u32 cols, u32 had_log2, f32[cols] x
-//     out: f32[cols] y
-//   op == 2 (Q2_G32 GEMV with fused FWHT, testing aligned + mod32 + safe tail!):
-//     in:  u32 op, u32 rows, u32 cols, u32 had_log2, u32 sc_off, u32 mat_bytes,
-//          u8[mat_bytes] mat, f32[cols] x
-//     out: f32[rows] y
-//   op == 3 (Q2_G64 GEMV with fused FWHT, testing aligned + mod16 + safe tail!):
-//     in:  u32 op, u32 rows, u32 cols, u32 had_log2, u32 sc_off, u32 mat_bytes,
-//          u8[mat_bytes] mat, f32[cols] x
-//     out: f32[rows] y
-//   op == 6 (Q3_G32 GEMV / Batched GEMM via REAL `q3_g32_hvx.inc` kernels):
-//     in:  u32 op, u32 rows, u32 cols, u32 batch, u32 hi1_off, u32 sc_off, u32 mat_bytes,
-//          u8[mat_bytes] mat, f32[batch * cols] x
-//     out: f32[batch * rows] y
-//   CLI `--self-test-q3`:
-//     Exhaustively verifies REAL `q3_g32_hvx.inc` (DDR + VTCM) vs pre-change OLD Q3 reference
-//     vs `aegon-core` scalar CPU reference across cols {1536, 2560, 6144, 10240, 2048, 1024, 3072, 512, 3584},
-//     even & odd row counts, B={1, 2, 3, 4, 8, 32}, with front/back OOB canaries!
 static void host_run_q3_gemv_ddr(
     const uint8_t *lo2_all, const uint8_t *hi1_all, const uint16_t *sc_all,
     float *out, uint32_t rows, uint32_t cols, uint64_t *pad64
@@ -674,7 +637,6 @@ static int run_q3_self_test(void) {
     const uint32_t batches[] = { 1u, 2u, 3u, 4u, 5u, 8u, 32u };
     const uint32_t n_batches = (uint32_t)(sizeof(batches) / sizeof(batches[0]));
 
-    // Allocate persistent host-emu activation buffers (max cols = 10240 -> 320 groups, 20 g16)
     for (int q = 0; q < 4; q++) g_ctx.x_q3[q] = (int8_t *)xaligned_alloc(128, 32u * 128u);
     g_ctx.x_q3_sc_hf = (uint16_t *)xaligned_alloc(128, HOST_MAX_Q3_GROUPS * 2u);
     g_ctx.x_q3_sum_x7 = (int32_t *)xaligned_alloc(128, HOST_MAX_Q3_GROUPS * 4u);
@@ -696,7 +658,6 @@ static int run_q3_self_test(void) {
         const uint32_t *rows_list = (cols >= 6144u) ? rows_big : rows_full;
         uint32_t n_rows = (cols >= 6144u) ? 5u : 8u;
 
-        // Deterministic activations for up to 32 tokens
         float *x_all = (float *)xaligned_alloc(128, (size_t)HOST_MAX_PREFILL_B * cols * sizeof(float));
         for (uint32_t t = 0; t < HOST_MAX_PREFILL_B; t++) {
             for (uint32_t c = 0; c < cols; c++) {
@@ -707,7 +668,6 @@ static int run_q3_self_test(void) {
 
         for (uint32_t ri = 0; ri < n_rows; ri++) {
             uint32_t rows = rows_list[ri];
-            // Exact tight DDR plane buffers (zero trailing slack -> ASan catches ANY OOB read!)
             size_t lo2_bytes = (size_t)rows * lo2_stride;
             size_t hi1_bytes = (size_t)rows * hi1_stride;
             size_t sc_bytes  = (size_t)rows * sc_row_bytes;
@@ -716,17 +676,14 @@ static int run_q3_self_test(void) {
             uint16_t *sc_ddr  = (uint16_t *)xaligned_alloc(128, sc_bytes);
             host_fill_q3_matrix(lo2_ddr, hi1_ddr, sc_ddr, rows, cols);
 
-            // VTCM padded copies (>= 1024 B tail padding, matching UDMA VTCM slot layout)
             uint8_t  *lo2_vtcm = (uint8_t *)xaligned_alloc(128, lo2_bytes + 1024u);
             uint8_t  *hi1_vtcm = (uint8_t *)xaligned_alloc(128, hi1_bytes + 1024u);
             uint16_t *sc_vtcm  = (uint16_t *)xaligned_alloc(128, sc_bytes + 1024u);
             memcpy(lo2_vtcm, lo2_ddr, lo2_bytes);
             memcpy(hi1_vtcm, hi1_ddr, hi1_bytes);
             memcpy(sc_vtcm,  sc_ddr,  sc_bytes);
-            // Poison VTCM tail padding with non-zero bytes to prove v_mask* zeroes unused scale lanes!
             memset(sc_vtcm + (sc_bytes / 2u), 0x5A, 1024u);
 
-            // Exact single-row HVX reference for every token t=0..31 AND CPU scalar reference!
             float *y_single_all = (float *)xaligned_alloc(128, (size_t)HOST_MAX_PREFILL_B * rows * sizeof(float));
             float *y_cpu_all = (float *)xaligned_alloc(128, (size_t)HOST_MAX_PREFILL_B * rows * sizeof(float));
             for (uint32_t t = 0; t < HOST_MAX_PREFILL_B; t++) {
@@ -768,7 +725,6 @@ static int run_q3_self_test(void) {
                     return 10;
                 }
 
-                // STRICT 0-BIT IDENTITY CHECK: batched DDR & VTCM row t MUST equal single-row HVX bit-for-bit!
                 for (size_t i = 0; i < n_out; i++) {
                     uint32_t b_ref, b_ddr, b_vtcm;
                     memcpy(&b_ref,  &y_single_all[i], 4u);
@@ -809,7 +765,6 @@ static int run_q3_self_test(void) {
         free(x_all);
     }
 
-    // Verify all 4 dense models' exact full shapes (rows x cols) at B = 2, 3, 4 bit-for-bit!
     const uint32_t dense_shapes[][2] = {
         { 2560u, 10240u }, { 10240u, 2560u },
         { 6144u, 1536u },  { 1536u, 6144u },
@@ -901,7 +856,6 @@ static uint32_t host_q4_r1_fast(uint32_t rows, uint32_t cols) {
 }
 
 static int run_q4_self_test(void) {
-    // Covers ALL rem_hvx 0..7 + every dense model column width (including PLE 256!)
     const uint32_t cols_list[] = { 256u, 512u, 768u, 1024u, 1280u, 1536u, 1792u, 2048u, 2560u, 3072u, 4096u, 6144u, 9216u, 10240u };
     const uint32_t n_cols = (uint32_t)(sizeof(cols_list) / sizeof(cols_list[0]));
     const uint32_t batches[] = { 1u, 2u, 3u, 4u, 5u, 7u, 8u };
@@ -1002,7 +956,6 @@ static int run_q4_self_test(void) {
         free(x_all);
     }
 
-    // Verify ALL 4 dense models' exact full shapes (including PLE 256 shapes!) at B = 2, 3, 4 bit-for-bit!
     const uint32_t dense_shapes[][2] = {
         { 2560u, 10240u }, { 10240u, 2560u },
         { 6144u, 1536u },  { 1536u, 6144u },
@@ -1065,15 +1018,12 @@ static int run_q4_self_test(void) {
         free(y_buf); free(y_ref); free(x_all); free(qs); free(sc);
     }
 
-    // Verify fused batched GLU store packing (hvx_store_group32_q3 & hvx_store_group32_lohi per 4-group block)
-    // is 100% byte-identical to batched valign packing (run_quant_q3_batch_common & run_quant_batch_slice)!
     {
         uint32_t cols = 2048u, n_groups = cols >> 5;
         float *x_all = (float *)xaligned_alloc(128, 4u * (size_t)cols * sizeof(float));
         for (uint32_t t = 0; t < 4u; t++) {
             for (uint32_t c = 0; c < cols; c++) x_all[(size_t)t * cols + c] = cosf((float)c * 0.23f + (float)t * 0.91f) * 1.1f;
         }
-        // Q4 packing check
         host_quantize_act_q4_batch(x_all, 4u, cols);
         int8_t *q4_blk_buf = (int8_t *)xaligned_alloc(128, 4u * XB_LOHI_STRIDE_BYTES);
         for (uint32_t t = 0; t < 4u; t++) {
@@ -1105,7 +1055,6 @@ static int run_q4_self_test(void) {
             }
         }
         free(q4_blk_buf);
-        // Q3 packing check
         g_ctx.xb_q3_vtcm = (int8_t *)xaligned_alloc(128, 4u * XB_Q3_STRIDE_BYTES);
         host_quantize_act_q3_batch(x_all, 4u, cols);
         int8_t *q3_blk_buf = (int8_t *)xaligned_alloc(128, 4u * XB_Q3_STRIDE_BYTES);
@@ -1182,7 +1131,6 @@ static void host_scalar_fwht_inplace(float *x, uint32_t cols, uint32_t had_log2)
     }
 }
 
-// Independent scalar Q4_G32 reference (matches aegon-core Q8_G32 act + Q4_G32 weights)
 static void cpu_q4_g32_gemv_ref(
     const uint8_t *qs, const uint16_t *sc, uint32_t rows, uint32_t cols, const float *x, float *y
 ) {
@@ -1230,7 +1178,6 @@ static void cpu_q4_g32_gemv_ref(
     free(xq); free(xsc); free(xsum);
 }
 
-// Independent scalar reference matching Q2_G32 & Q2_G64 on-disk layout (`aegon-core/src/quant.rs`)
 static void cpu_q2_gemv_ref(
     const uint8_t *qs, const uint16_t *sc, uint32_t rows, uint32_t cols,
     uint32_t is_g64, uint32_t had_log2, const float *x_in, float *y
@@ -1285,9 +1232,6 @@ static void cpu_q2_gemv_ref(
                 acc += ((double)dot_u2 - 1.5 * (double)xsum[g]) * (double)ws * (double)xsc[g];
             }
         } else {
-            // Q2_G64 packs 64 weights into 16 bytes:
-            //   bits 0..1 -> [0..15], bits 2..3 -> [16..31] (even 32-group)
-            //   bits 4..5 -> [32..47], bits 6..7 -> [48..63] (odd 32-group)
             for (uint32_t G = 0; G < n_sc; G++) {
                 float ws = emu_f16_to_f32(sr[G]);
                 const uint8_t *qg = qr + (size_t)G * 16u;
@@ -1310,7 +1254,6 @@ static void cpu_q2_gemv_ref(
     free(x); free(xq); free(xsc); free(xsum);
 }
 
-// Canonical HVX MoE rank-order reduction + HC stream injection (exact mirror of aegon_dsp_skel.c)
 static void host_hvx_qwen4_moe_reduce_and_inject(
     const float *shexp_out,
     const float *exp_out_base,
@@ -1349,7 +1292,6 @@ static int run_moe_self_test(void) {
     float worst_q2g64_cpu = 0.0f;
     uint64_t __attribute__((aligned(128))) pad64[16];
 
-    // Part 1: Q4_G32 Qwen4-35B-A3B shapes + VTCM tail2_first (cols == 512)
     g_ctx.x_lo = (int8_t *)xaligned_alloc(128, 16384u);
     g_ctx.x_hi = (int8_t *)xaligned_alloc(128, 16384u);
     g_ctx.x_sc_hf = (uint16_t *)xaligned_alloc(128, HOST_MAX_Q3_GROUPS * 2u);
@@ -1453,7 +1395,6 @@ static int run_moe_self_test(void) {
         return 34;
     }
 
-    // Part 2: Q2_G32 & Q2_G64 Multi-Token MoE Kernels (hvx_q2g{32,64}_moe_rows_m)
     const uint32_t q2_shapes[][2] = {
         { 512u, 2048u }, { 2048u, 512u }, { 1024u, 2048u }, { 2048u, 1024u },
         { 1u, 512u }, { 3u, 512u }, { 5u, 1024u }, { 17u, 2048u }, { 33u, 512u },
@@ -1590,7 +1531,6 @@ static int run_moe_self_test(void) {
         return 37;
     }
 
-    // Part 3: Full Qwen4-35B-A3B MoE Layer Simulation (hs=2048, hc=4, inter=512, top_k=8, B=4)
     const uint32_t hs = 2048u, hc = 4u, inter = 512u, top_k = 8u, n_exp = 16u, B = 4u;
     for (uint32_t is_g64 = 0u; is_g64 <= 1u; is_g64++) {
         uint32_t g_q_stride = hs >> 2, d_q_stride = inter >> 2;
@@ -1713,7 +1653,6 @@ static int run_moe_self_test(void) {
             dxso[c] = (int32_t *)xaligned_alloc(128, 32u * 4u);
         }
 
-        // (a) Single-token Method 9 (in-order k = 0..7)
         memcpy(h_m9, h_init, (size_t)B * hc * hs * 4u);
         for (uint32_t t = 0; t < B; t++) {
             for (uint32_t k = 0; k < top_k; k++) {
@@ -1749,7 +1688,6 @@ static int run_moe_self_test(void) {
                 top_k, ffn_inj[t], h_m9 + (size_t)t * hc * hs, hs, hc);
         }
 
-        // (b) Single-token Method 14+15 split under scrambled cache-hit/miss permutation
         const uint32_t perm[8] = { 5u, 1u, 7u, 3u, 6u, 2u, 0u, 4u };
         memcpy(h_m1415, h_init, (size_t)B * hc * hs * 4u);
         memset(exp_out, 0xCC, (size_t)B * top_k * hs * 4u);
@@ -1788,7 +1726,6 @@ static int run_moe_self_test(void) {
                 top_k, ffn_inj[t], h_m1415 + (size_t)t * hc * hs, hs, hc);
         }
 
-        // (c) Batched Method 16 grouped by unique expert in REVERSED order (e = 15..0)
         memcpy(h_m16, h_init, (size_t)B * hc * hs * 4u);
         memset(exp_out, 0x33, (size_t)B * top_k * hs * 4u);
         for (int ei = (int)n_exp - 1; ei >= 0; ei--) {
@@ -1851,7 +1788,6 @@ static int run_moe_self_test(void) {
                 top_k, ffn_inj[t], h_m16 + (size_t)t * hc * hs, hs, hc);
         }
 
-        // (d) Independent scalar FP32 MoE layer reference
         memcpy(h_cpu, h_init, (size_t)B * hc * hs * 4u);
         float *cg = (float *)malloc((size_t)inter * 4u);
         float *cu = (float *)malloc((size_t)inter * 4u);
@@ -1917,9 +1853,6 @@ static int run_moe_self_test(void) {
     return 0;
 }
 
-// Allocate a 128B-aligned buffer whose padded end sits flush against a PROT_NONE guard page.
-// Any trailing bytes in [exact_bytes .. padded_bytes) are poisoned with f16 NaN (0x7E00) so
-// both vector over-reads (SIGSEGV) and sub-vector scale over-reads (NaN) are caught immediately.
 typedef struct {
     void   *map_base;
     size_t  map_len;
@@ -1943,7 +1876,6 @@ static host_guard_buf_t host_alloc_guarded_blob(size_t exact_bytes) {
         exit(2);
     }
     uint8_t *ptr = (uint8_t *)m + (rw_len - aligned_sz);
-    // Poison trailing padding bytes with f16 quiet NaN (0x7E00)
     for (size_t off = exact_bytes; off + 1u < aligned_sz; off += 2u) {
         ptr[off + 0u] = 0x00u;
         ptr[off + 1u] = 0x7Eu;
@@ -1956,7 +1888,6 @@ static void host_free_guarded_blob(host_guard_buf_t g) {
     if (g.map_base) munmap(g.map_base, g.map_len);
 }
 
-// Legacy reference Q2_G32 GEMV matching run_q2g32_experts_slice verbatim (2-row hvx_reduce2_qf32_store).
 static void host_old_q2g32_gemv_ref(
     const uint8_t *qs, const uint16_t *sc, uint32_t rows, uint32_t cols,
     const q2e_act_g32_t *act, float *dst, uint64_t *sc_pad64
@@ -2006,7 +1937,6 @@ static void host_old_q2g32_gemv_ref(
     }
 }
 
-// Legacy reference Q2_G64 GEMV matching run_q2g64_experts_slice verbatim (2-row hvx_reduce2_qf32_store).
 static void host_old_q2g64_gemv_ref(
     const uint8_t *qs, const uint16_t *sc, uint32_t rows, uint32_t cols,
     const q2e_act_g64_t *act, float *dst, uint64_t *sc_pad64
@@ -2065,7 +1995,6 @@ static void host_old_q2g32_expert_ref(
     host_old_q2g32_gemv_ref(gate_qs, gate_sc, inter, hs, g_act, gate_buf, sc_pad64);
     host_old_q2g32_gemv_ref(up_qs,   up_sc,   inter, hs, g_act, up_buf,   sc_pad64);
 
-    // Exact legacy Phase 3: separate SiLU*up pass into gate_buf then quantize_act_q2g32_had
     HVX_Vector *gv = (HVX_Vector *)gate_buf;
     const HVX_Vector *uv = (const HVX_Vector *)up_buf;
     for (uint32_t v = 0; v < (inter >> 5); v++) {
@@ -2132,23 +2061,20 @@ static void host_fill_q2_matrix_mode(
     uint32_t q_bytes = rows * (cols >> 2);
     uint32_t n_sc = rows * (is_g64 ? (cols >> 6) : (cols >> 5));
     if (mode == 0u) {
-        // Standard random normal-magnitude weights
         host_fill_q2_matrix(qs, sc, rows, cols, is_g64, seed);
     } else if (mode == 1u) {
-        // All-zero weights & scales
         memset(qs, 0, q_bytes);
         memset(sc, 0, (size_t)n_sc * 2u);
     } else if (mode == 2u) {
-        // Extreme alternating scales (large pos/neg, subnormal f16, -0.0, tiny) + 0xFF/0x00 qs
         static const uint16_t ext_sc[8] = {
-            0x4C00u, // +16.0
-            0xCC00u, // -16.0
-            0x0001u, // smallest positive subnormal
-            0x8001u, // smallest negative subnormal
-            0x8000u, // -0.0
-            0x0000u, // +0.0
-            0x3C00u, // +1.0
-            0xBC00u  // -1.0
+            0x4C00u,
+            0xCC00u,
+            0x0001u,
+            0x8001u,
+            0x8000u,
+            0x0000u,
+            0x3C00u,
+            0xBC00u
         };
         for (uint32_t i = 0; i < q_bytes; i++) {
             qs[i] = ((i + seed) & 1u) ? 0xFFu : 0x00u;
@@ -2157,7 +2083,6 @@ static void host_fill_q2_matrix_mode(
             sc[g] = ext_sc[(g + seed) & 7u];
         }
     } else {
-        // Exact-cancellation & random-bit stress
         uint32_t st = seed ^ 0xA5A55A5Au;
         for (uint32_t i = 0; i < q_bytes; i++) {
             st = st * 1664525u + 1013904223u;
@@ -2179,14 +2104,12 @@ static void host_fill_act_mode(float *x, uint32_t cols, uint32_t mode, uint32_t 
     } else if (mode == 1u) {
         memset(x, 0, (size_t)cols * sizeof(float));
     } else if (mode == 2u) {
-        // Huge outliers + tiny values + alternating signs
         for (uint32_t i = 0; i < cols; i++) {
             if ((i & 31u) == 0u) x[i] = ((i & 32u) ? -120.0f : 120.0f);
             else if ((i & 31u) == 1u) x[i] = ((i & 64u) ? -1e-4f : 1e-4f);
             else x[i] = ((i & 1u) ? -1.0f : 1.0f) * 0.5f;
         }
     } else {
-        // Single active lane per group + cancellation pairs
         for (uint32_t i = 0; i < cols; i++) {
             uint32_t lane = i & 31u;
             if (lane == 0u) x[i] = 10.0f;
@@ -2202,7 +2125,6 @@ static int run_q2_experts_self_test(void) {
     float worst_cpu_g32 = 0.0f;
     float worst_cpu_g64 = 0.0f;
 
-    // Part 1: Standalone GEMV bitwise identity + PROT_NONE end-of-mapping guards + CPU tol <= 0.0006
     const uint32_t gemv_cols[] = { 512u, 1024u, 1536u, 2048u, 2560u };
     const uint32_t gemv_rows[] = { 1u, 3u, 4u, 7u, 8u, 9u, 31u, 32u, 33u, 35u, 39u, 64u, 65u };
     for (uint32_t is_g64 = 0u; is_g64 < 2u; is_g64++) {
@@ -2229,7 +2151,6 @@ static int run_q2_experts_self_test(void) {
                 uint32_t sc_row_bytes = is_g64 ? ((cols >> 6) << 1) : ((cols >> 5) << 1);
                 size_t exact_mat_bytes = (size_t)sc_off + (size_t)rows * sc_row_bytes;
 
-                // Place matrix flush against a PROT_NONE guard page!
                 host_guard_buf_t g_mat = host_alloc_guarded_blob(exact_mat_bytes);
                 uint8_t *qs = g_mat.ptr;
                 uint16_t *sc = (uint16_t *)(g_mat.ptr + sc_off);
@@ -2288,7 +2209,6 @@ static int run_q2_experts_self_test(void) {
                         }
                     }
 
-                    // Check against independent scalar CPU reference on normal random inputs
                     if (mode == 0u) {
                         cpu_q2_gemv_ref(qs, sc, rows, cols, is_g64, 0u, x, y_cpu);
                         float max_d = 0.0f;
@@ -2315,14 +2235,11 @@ static int run_q2_experts_self_test(void) {
         }
     }
 
-    // Part 2: Full single-expert pipelines (gate -> up -> SwiGLU + FWHT + quant -> down)
-    // with full concatenated expert blobs flush against PROT_NONE, random & extreme inputs,
-    // all Hadamard modes (0, 6, 7), and scratch + output canaries.
     const struct { uint32_t hs; uint32_t inter; } exp_shapes[] = {
-        { 2048u, 512u },  // exact Qwen4-35B shape
-        { 1024u, 512u },  // cols1024 + cols512
-        { 2048u, 1024u }, // cols2048 + cols1024
-        { 1536u, 512u },  // gen + cols512
+        { 2048u, 512u },
+        { 1024u, 512u },
+        { 2048u, 1024u },
+        { 1536u, 512u },
     };
     const uint32_t had_modes[] = { 0u, 6u, 7u };
 
@@ -2362,7 +2279,6 @@ static int run_q2_experts_self_test(void) {
             int32_t *xse = (int32_t *)xaligned_alloc(128, (size_t)(g_pad_g >> 1) * 4u);
             int32_t *xso = (int32_t *)xaligned_alloc(128, (size_t)(g_pad_g >> 1) * 4u);
 
-            // Guarded 128B-aligned scratch (gate_buf, up_buf) and output (exp_dst)
             uint32_t *gbuf_c = (uint32_t *)xaligned_alloc(128, (inter + 2u * HOST_CANARY_FLOATS) * sizeof(uint32_t));
             uint32_t *ubuf_c = (uint32_t *)xaligned_alloc(128, (inter + 2u * HOST_CANARY_FLOATS) * sizeof(uint32_t));
             uint32_t *dst_c  = (uint32_t *)xaligned_alloc(128, (hs + 2u * HOST_CANARY_FLOATS) * sizeof(uint32_t));
@@ -2590,8 +2506,6 @@ static int run_q3_experts_self_test(void) {
     float worst_moe_cpu = 0.0f;
     float worst_mixed_cpu = 0.0f;
 
-    // Part 1: Standalone Q3_G32 GEMV (`q3e_dispatch_q3g32_gemv`) bitwise identity
-    // vs boundary-safe reference + PROT_NONE end-of-mapping guards + CPU tol <= 0.0006.
     const uint32_t gemv_cols[] = { 512u, 1024u, 1536u, 2048u, 2560u };
     const uint32_t gemv_rows[] = { 1u, 3u, 4u, 7u, 8u, 9u, 31u, 32u, 33u, 35u, 39u, 64u, 65u };
     for (size_t ci = 0; ci < sizeof(gemv_cols) / sizeof(gemv_cols[0]); ci++) {
@@ -2681,8 +2595,6 @@ static int run_q3_experts_self_test(void) {
         free(xsc); free(xsum);
     }
 
-    // Part 2: Full single-token Q3_G32 expert (`q3e_run_one_q3g32_expert`) across
-    // cols=512/1024/2048/1536 and Hadamard 0/6/7 with PROT_NONE guards & scalar parity.
     const struct { uint32_t hs; uint32_t inter; } exp_shapes[] = {
         { 2048u, 512u },
         { 1024u, 512u },
@@ -2808,8 +2720,6 @@ static int run_q3_experts_self_test(void) {
         host_free_guarded_blob(g_blob);
     }
 
-    // Part 3: Batched multi-token `hvx_q3g32_moe_rows_m` (m = 1..4) across shapes,
-    // row-splitting [0..mid) + [mid..rows), PROT_NONE guards, 0-bit match vs single-token.
     const uint32_t b_shapes[][2] = {
         { 512u, 2048u }, { 2048u, 512u }, { 1024u, 2048u }, { 2048u, 1024u },
         { 1u, 512u }, { 3u, 512u }, { 5u, 1024u }, { 17u, 2048u }, { 33u, 512u }, { 35u, 1536u },
@@ -2919,13 +2829,6 @@ static int run_q3_experts_self_test(void) {
         return 9;
     }
 
-    // Part 4: Full Mixed Q2_G64 + Q2_G32 + Q3_G32 MoE Layer Dispatch
-    // (hs=2048, hc=4, inter=512, top_k=8, n_exp=16, B=4, had={0, 6}).
-    // Verifies:
-    //   (a) Single-pass `hvx_quantize_act_mixed_all_had` bit-exact vs standalone quantizers.
-    //   (b) Single-token Method 9 (`up_is_q4k` 2-bit packed dtypes -> `q3e_run_one_mixed_expert`)
-    //       == Scrambled Method 14+15 == Batched Method 16 (`n_toks[31:30]` packed dtypes) 0-BIT EXACT.
-    //   (c) Independent scalar FP32 mixed-dtype MoE layer parity.
     const uint32_t hs = 2048u, hc = 4u, inter = 512u, top_k = 8u, n_exp = 16u, B = 4u;
     const uint32_t exp_dtype[16] = {
         AEGON_EXP_DTYPE_Q3_G32, AEGON_EXP_DTYPE_Q2_G64, AEGON_EXP_DTYPE_Q3_G32, AEGON_EXP_DTYPE_Q2_G32,
@@ -2971,7 +2874,7 @@ static int run_q3_experts_self_test(void) {
         { 0u, 1u, 2u, 3u, 6u, 7u, 10u, 12u },
         { 1u, 0u, 4u, 5u, 6u, 9u, 11u, 14u },
         { 0u, 2u, 3u, 6u, 8u, 9u, 13u, 15u },
-        { 0u, 1u, 2u, 3u, 5u, 7u,  2u,  2u }, // includes duplicate expert!
+        { 0u, 1u, 2u, 3u, 5u, 7u,  2u,  2u },
     };
     float top_w[4][8];
     for (uint32_t t = 0; t < B; t++) {
@@ -3026,7 +2929,6 @@ static int run_q3_experts_self_test(void) {
                 (HVX_Vector *)(s32 + 1024u), (HVX_Vector *)(s32 + 1536u),
                 (uint16_t *)(s32 + 2048u), (int32_t *)(s32 + 2176u), (int32_t *)(s32 + 2432u)
             );
-            // Verify single-pass mixed quantizer matches standalone G64/G32/Q3 quantizers bit-for-bit!
             uint8_t ref64[2432] __attribute__((aligned(128)));
             uint8_t ref32[2688] __attribute__((aligned(128)));
             hvx_quantize_act_q2g64_range(
@@ -3048,7 +2950,6 @@ static int run_q3_experts_self_test(void) {
             }
         }
 
-        // (a) Single-token Method 9 with 2-bit packed dtypes in `up_is_q4k`
         memcpy(h_m9, h_init, (size_t)B * hc * hs * 4u);
         for (uint32_t t = 0; t < B; t++) {
             const uint8_t *s64 = tbl_g64 + (size_t)t * 2432u;
@@ -3087,7 +2988,6 @@ static int run_q3_experts_self_test(void) {
             );
         }
 
-        // (b) Async Method 14+15 split in scrambled hit/miss order
         const uint32_t perm[8] = { 5u, 1u, 7u, 3u, 6u, 2u, 0u, 4u };
         memcpy(h_m1415, h_init, (size_t)B * hc * hs * 4u);
         memset(exp_out, 0xCC, (size_t)B * top_k * hs * 4u);
@@ -3109,7 +3009,6 @@ static int run_q3_experts_self_test(void) {
                 (const HVX_Vector *)(s32 + 1024u), (const HVX_Vector *)(s32 + 1536u),
                 (const HVX_Vector *)(s32 + 2048u), (const HVX_Vector *)(s32 + 2432u)
             };
-            // Hits = perm[0..3], misses = perm[4..7]
             for (uint32_t pass = 0u; pass < 2u; pass++) {
                 uint32_t packed_dt = 0u;
                 for (uint32_t i = 0; i < 4u; i++) {
@@ -3135,7 +3034,6 @@ static int run_q3_experts_self_test(void) {
             );
         }
 
-        // (c) Batched Method 16 grouped by unique expert in reversed order with `n_toks[31:30]` dtype packing
         memcpy(h_m16, h_init, (size_t)B * hc * hs * 4u);
         memset(exp_out, 0x33, (size_t)B * top_k * hs * 4u);
         for (int ei = (int)n_exp - 1; ei >= 0; ei--) {
@@ -3252,7 +3150,6 @@ static int run_q3_experts_self_test(void) {
             );
         }
 
-        // (d) Independent scalar FP32 mixed-dtype MoE layer reference
         memcpy(h_cpu, h_init, (size_t)B * hc * hs * 4u);
         float *cg = (float *)malloc((size_t)inter * 4u);
         float *cu = (float *)malloc((size_t)inter * 4u);
@@ -3321,10 +3218,9 @@ static int run_q3_experts_self_test(void) {
         return 12;
     }
 
-    // Indicative host-emulated timing per expert (Q2_G64 vs Q2_G32 vs Q3_G32 at hs=2048, inter=512).
     const uint32_t bench_iters = 4u;
     double us_per_exp[3] = { 0.0, 0.0, 0.0 };
-    const uint32_t bench_e[3] = { 1u, 3u, 0u }; // e=1: Q2_G64, e=3: Q2_G32, e=0: Q3_G32
+    const uint32_t bench_e[3] = { 1u, 3u, 0u };
     {
         const uint8_t *s64 = tbl_g64;
         const uint8_t *s32 = tbl_g32;
@@ -3382,23 +3278,21 @@ static void host_fill_q4_matrix_mode(
     uint32_t st = 0x9E3779B9u ^ (rows * 2654435761u) ^ (cols * 40503u) ^ (seed * 2246822519u);
 
     if (mode == 1u) {
-        // All-zero weights & scales
         memset(qs, 0, q_bytes);
         memset(sc, 0, n_sc * 2u);
         return;
     }
     if (mode == 2u) {
-        // Extreme nibbles (0x00, 0xFF, 0x0F, 0xF0) & extreme/subnormal/-0.0 f16 scales
         static const uint8_t qpat[4] = { 0x00u, 0xFFu, 0x0Fu, 0xF0u };
         static const uint16_t spat[8] = {
-            0x4C00u, // +16.0
-            0xCC00u, // -16.0
-            0x0001u, // min subnormal
-            0x8001u, // -min subnormal
-            0x8000u, // -0.0
-            0x0000u, // +0.0
-            0x3C00u, // +1.0
-            0xBC00u  // -1.0
+            0x4C00u,
+            0xCC00u,
+            0x0001u,
+            0x8001u,
+            0x8000u,
+            0x0000u,
+            0x3C00u,
+            0xBC00u
         };
         for (size_t i = 0; i < q_bytes; i++) {
             st = st * 1664525u + 1013904223u;
@@ -3411,7 +3305,6 @@ static void host_fill_q4_matrix_mode(
         return;
     }
     if (mode == 3u) {
-        // Exact cancellation pairs: adjacent groups mirror sign/magnitude to stress QF32 cancellation
         for (uint32_t r = 0; r < rows; r++) {
             uint8_t *qr = qs + (size_t)r * q_stride;
             uint16_t *sr = sc + (size_t)r * n_groups;
@@ -3426,7 +3319,6 @@ static void host_fill_q4_matrix_mode(
         }
         return;
     }
-    // mode == 0: normal random Q4 weights & mixed-sign finite f16 scales
     for (size_t i = 0; i < q_bytes; i++) {
         st = st * 1664525u + 1013904223u;
         qs[i] = (uint8_t)(st >> 24);
@@ -3450,9 +3342,6 @@ static int run_q4_short_self_test(void) {
     uint32_t total_cases = 0u;
     float worst_cpu_diff = 0.0f;
 
-    // Part 1: l2fetch path (`run_q4_gemv_range_core`) across all target short widths + non-target
-    // widths, odd & boundary row counts, sub-ranges [r0..r1), PROT_NONE blob guards, canaries,
-    // and 4 input modes (normal, all-zero, extreme, cancellation).
     const uint32_t cols_list[] = { 256u, 512u, 1024u, 2048u, 1536u, 2560u };
     const uint32_t rows_list[] = {
         1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 15u, 16u, 17u,
@@ -3481,12 +3370,10 @@ static int run_q4_short_self_test(void) {
             size_t sc_bytes = (size_t)rows * sc_row_bytes;
             size_t exact_mat_bytes = q_bytes + sc_bytes;
 
-            // Flush against PROT_NONE guard page with f16 NaN (0x7E00) tail poison!
             host_guard_buf_t g_mat = host_alloc_guarded_blob(exact_mat_bytes);
             uint8_t *qs = g_mat.ptr;
             uint16_t *sc = (uint16_t *)(g_mat.ptr + q_bytes);
 
-            // Also prepare VTCM-padded copy (+1024B NaN-poisoned tail) for target short widths
             uint8_t *qs_vtcm = (uint8_t *)xaligned_alloc(128, q_bytes + 1024u);
             uint16_t *sc_vtcm = (uint16_t *)xaligned_alloc(128, sc_bytes + 1024u);
 
@@ -3509,7 +3396,6 @@ static int run_q4_short_self_test(void) {
                     ((uint8_t *)sc_vtcm)[off + 1u] = 0x7Eu;
                 }
 
-                // Sub-ranges [r0..r1) including full range and unaligned/odd slices
                 uint32_t ranges[5][2];
                 uint32_t n_ranges = 0u;
                 ranges[n_ranges][0] = 0u; ranges[n_ranges][1] = rows; n_ranges++;
@@ -3523,7 +3409,6 @@ static int run_q4_short_self_test(void) {
                     uint32_t r1 = ranges[rgi][1];
                     host_fill_canary(y_old_buf, rows);
                     host_fill_canary(y_new_buf, rows);
-                    // Fill untouched slots [0..r0) and [r1..rows) with canary sentinel too
                     for (uint32_t k = 0; k < rows; k++) {
                         y_old_buf[HOST_CANARY_FLOATS + k] = HOST_CANARY_BITS;
                         y_new_buf[HOST_CANARY_FLOATS + k] = HOST_CANARY_BITS;
@@ -3541,7 +3426,6 @@ static int run_q4_short_self_test(void) {
                         g_q4_short_fast = saved_fast;
                         return 1;
                     }
-                    // Verify untouched rows outside [r0..r1) were not modified
                     for (uint32_t k = 0; k < rows; k++) {
                         if (k < r0 || k >= r1) {
                             if (y_new_buf[HOST_CANARY_FLOATS + k] != HOST_CANARY_BITS) {
@@ -3580,7 +3464,6 @@ static int run_q4_short_self_test(void) {
                     total_cases++;
                 }
 
-                // Part 2: Direct VTCM leaf verification for all 4 target short widths
                 if (cols == 256u || cols == 512u || cols == 1024u || cols == 2048u) {
                     host_fill_canary(y_old_buf, rows);
                     host_fill_canary(y_vtcm_buf, rows);
@@ -3647,12 +3530,11 @@ static int run_q4_short_self_test(void) {
         free(x);
     }
 
-    // Part 3: Exact production target shapes with 4-thread slice simulation + PROT_NONE guard page!
     const struct { uint32_t rows; uint32_t cols; } prod_shapes[] = {
-        { 2048u, 512u },  // shared-expert down
-        { 8192u, 256u },  // hc_up
-        { 512u, 2048u },  // shared-expert gate/up + attn k/v
-        { 2048u, 1024u }, // tail4 n_blk64=0
+        { 2048u, 512u },
+        { 8192u, 256u },
+        { 512u, 2048u },
+        { 2048u, 1024u },
     };
     for (size_t si = 0; si < sizeof(prod_shapes) / sizeof(prod_shapes[0]); si++) {
         uint32_t rows = prod_shapes[si].rows;
@@ -3741,7 +3623,6 @@ static int run_q4_stripe_self_test(void) {
     uint32_t total_checks = 0u;
     uint64_t total_values = 0ULL;
 
-    // 1. Unit test q4_stripe_rearrange_weights (in-place vs out-of-place & exact layout)
     {
         const uint32_t u_cols[] = { 256u, 512u, 1024u, 1536u, 2048u, 2560u, 4096u };
         for (size_t ci = 0; ci < sizeof(u_cols) / sizeof(u_cols[0]); ci++) {
@@ -3762,7 +3643,6 @@ static int run_q4_stripe_self_test(void) {
                 fprintf(stderr, "Q4_STRIPE rearrange in-place != out-of-place for cols=%u\n", cols);
                 return 1;
             }
-            // Spot-check word mapping for block 0 and tail2
             uint32_t n_hvx = cols >> 8;
             uint32_t n_blk32 = n_hvx >> 2;
             for (uint32_t r = 0u; r < rows; r++) {
@@ -3794,8 +3674,6 @@ static int run_q4_stripe_self_test(void) {
         }
     }
 
-    // 2. Bit-exact kernel checks vs legacy B=1 across target shapes, odd rows, extreme inputs,
-    //    4-thread unaligned slices, VTCM-style 64-row tiles, PROT_NONE guard pages, and canaries.
     typedef struct {
         uint32_t rows;
         uint32_t cols;
@@ -3804,10 +3682,8 @@ static int run_q4_stripe_self_test(void) {
     } stripe_case_t;
 
     const stripe_case_t cases[] = {
-        // Primary gate shapes (full sizes!)
         { 10240u, 2560u, 2u, 1u },
         {  6144u, 2048u, 2u, 1u },
-        // Odd & boundary row counts on cols=2560 and cols=2048 (all 4 extreme/random modes!)
         {     1u, 2560u, 4u, 1u },
         {     2u, 2560u, 4u, 1u },
         {     5u, 2560u, 4u, 1u },
@@ -3829,7 +3705,6 @@ static int run_q4_stripe_self_test(void) {
         {    64u, 2048u, 4u, 1u },
         {    65u, 2048u, 4u, 1u },
         {    97u, 2048u, 4u, 1u },
-        // Dedicated cols == 1536 (Gemma 4 E2B)
         {     1u, 1536u, 4u, 1u },
         {    17u, 1536u, 4u, 1u },
         {    32u, 1536u, 4u, 1u },
@@ -3837,7 +3712,6 @@ static int run_q4_stripe_self_test(void) {
         {    64u, 1536u, 4u, 1u },
         {    65u, 1536u, 4u, 1u },
         {    97u, 1536u, 4u, 1u },
-        // Dedicated wide sb64 (+ optional rem32 for 9216) down-proj & o_proj widths
         {    17u, 4096u, 2u, 1u },
         {    48u, 4096u, 2u, 1u },
         {    65u, 4096u, 2u, 1u },
@@ -3850,7 +3724,6 @@ static int run_q4_stripe_self_test(void) {
         {    33u, 10240u, 2u, 1u },
         {    16u, 12288u, 2u, 1u },
         {    33u, 12288u, 2u, 1u },
-        // Extensibility widths via generic striped fallback
         {    17u,  256u, 2u, 1u },
         {    33u,  512u, 2u, 1u },
         {    33u, 1024u, 2u, 1u },
@@ -3867,7 +3740,6 @@ static int run_q4_stripe_self_test(void) {
         size_t q_bytes = (size_t)rows * q_stride;
         size_t sc_bytes = (size_t)rows * sc_row_bytes;
 
-        // Separate PROT_NONE-guarded allocations for BOTH qs and sc (catches any 1B over-read!)
         host_guard_buf_t g_qs_leg = host_alloc_guarded_blob(q_bytes);
         host_guard_buf_t g_sc     = host_alloc_guarded_blob(sc_bytes);
         host_guard_buf_t g_qs_str = host_alloc_guarded_blob(q_bytes);
@@ -3882,13 +3754,11 @@ static int run_q4_stripe_self_test(void) {
         for (uint32_t mode = 0u; mode < n_modes; mode++) {
             uint32_t seed = 101u * (uint32_t)ci + 17u * mode + 3u;
             if (mode == 0u) {
-                // Random weights & activations
                 host_fill_q4_matrix_mode(qs_leg, sc_all, rows, cols, 0u, seed);
                 for (uint32_t t = 0u; t < max_b; t++) {
                     host_fill_act_mode(x_all + (size_t)t * cols, cols, 0u, seed + 13u * t + 1u);
                 }
             } else if (mode == 1u) {
-                // Extreme: nibbles 0, x = +127 (all positive saturation), large & small scales
                 memset(qs_leg, 0x00, q_bytes);
                 for (size_t i = 0; i < (size_t)rows * n_groups; i++) {
                     float s = ((i & 3u) == 0u) ? 0.0f : ((((i + seed) & 1u) ? 1.0f : -1.0f) * (0.01f * (float)((i % 7u) + 1u)));
@@ -3900,7 +3770,6 @@ static int run_q4_stripe_self_test(void) {
                     }
                 }
             } else if (mode == 2u) {
-                // Extreme: nibbles 15, x = -127 (all negative saturation), mixed + zero scales
                 memset(qs_leg, 0xFF, q_bytes);
                 for (size_t i = 0; i < (size_t)rows * n_groups; i++) {
                     float s = ((i % 5u) == 0u) ? 0.0f : (((i & 1u) ? -0.25f : 0.125f));
@@ -3912,7 +3781,6 @@ static int run_q4_stripe_self_test(void) {
                     }
                 }
             } else {
-                // Extreme alternating: nibbles 0/15, x = +-127 alternating, some zero activation groups & zero scales
                 for (size_t i = 0; i < q_bytes; i++) {
                     qs_leg[i] = ((i ^ (i >> 4) ^ seed) & 1u) ? 0x0Fu : 0xF0u;
                 }
@@ -3934,22 +3802,18 @@ static int run_q4_stripe_self_test(void) {
 
             q4_stripe_rearrange_weights(qs_str, qs_leg, rows, cols);
 
-            // Poison xb_lohi_vtcm with canary byte 0xA5 before filling each token
             memset(g_ctx.xb_lohi_vtcm, 0xA5, (size_t)max_b * XB_LOHI_STRIDE_BYTES);
             uint32_t pad_g = (n_groups + 63u) & ~63u;
             for (uint32_t t = 0u; t < max_b; t++) {
                 host_quantize_act_q4_single(x_all + (size_t)t * cols, cols);
-                // Legacy B=1 reference (g_q4_short_fast = 0)
                 g_q4_short_fast = 0u;
                 run_q4_gemv_range_core(qs_leg, sc_all, y_ref + (size_t)t * rows, rows, 0u, rows, cols, sc_pad64);
-                // Copy exact scales/sums & transpose activations into striped xb_lohi_vtcm
                 memcpy(g_xb_sc[t], g_ctx.x_sc_hf, (size_t)pad_g * sizeof(uint16_t));
                 memcpy(g_xb_sum[t], g_ctx.x_sum_x8, (size_t)pad_g * sizeof(int32_t));
                 HVX_Vector *vout = (HVX_Vector *)(g_ctx.xb_lohi_vtcm + (size_t)t * XB_LOHI_STRIDE_BYTES);
                 q4st_transpose_token_from_lohi(vout, (const HVX_Vector *)g_ctx.x_lo, (const HVX_Vector *)g_ctx.x_hi, cols);
             }
 
-            // Test batches B = 1, 2, 3, 4 (plus B = 5, 8 prefill loop on key widths)
             const uint32_t q4_batches[] = { 1u, 2u, 3u, 4u, 5u, 8u };
             for (size_t bi = 0; bi < sizeof(q4_batches) / sizeof(q4_batches[0]); bi++) {
                 uint32_t batch = q4_batches[bi];
@@ -3957,7 +3821,6 @@ static int run_q4_stripe_self_test(void) {
                     continue;
                 }
                 size_t n_out = (size_t)batch * rows;
-                // (a) Full-range guarded DDR call
                 host_fill_canary(y_out_buf, n_out);
                 float *y_out = (float *)(y_out_buf + HOST_CANARY_FLOATS);
                 run_q4_stripe_gemm_batch_range_core(
@@ -3986,7 +3849,6 @@ static int run_q4_stripe_self_test(void) {
                 total_checks++;
                 total_values += (uint64_t)n_out;
 
-                // (b) 4-thread slice + 64-row VTCM tile simulation (exercises unaligned r0 & UDMA tiles!)
                 if (cases[ci].test_4thr) {
                     host_fill_canary(y_out_buf, n_out);
                     uint32_t nt = 4u;
@@ -3996,7 +3858,6 @@ static int run_q4_stripe_self_test(void) {
                         uint32_t r1 = r0 + chunk;
                         if (r0 >= rows) continue;
                         if (r1 > rows) r1 = rows;
-                        // Alternate: mode even -> direct DDR unaligned slice; mode odd -> 64-row VTCM tile copy
                         if ((mode & 1u) == 0u) {
                             run_q4_stripe_gemm_batch_range_core(
                                 qs_str, sc_all,
@@ -4045,7 +3906,6 @@ static int run_q4_stripe_self_test(void) {
                 }
             }
 
-            // Verify activation VTCM padding canaries were never overwritten
             size_t used_act_bytes = (size_t)(cols >> 8) * 256u;
             for (uint32_t t = 0u; t < max_b; t++) {
                 const uint8_t *tok_buf = (const uint8_t *)(g_ctx.xb_lohi_vtcm + (size_t)t * XB_LOHI_STRIDE_BYTES);
@@ -4093,7 +3953,6 @@ static int run_q3_stripe_self_test(void) {
     uint32_t total_checks = 0u;
     uint64_t total_values = 0u;
 
-    // 1. Unit test q3_stripe_rearrange_weights (in-place vs out-of-place & exact layout)
     {
         const uint32_t test_cols[] = { 512u, 1024u, 1536u, 2048u, 2560u, 4096u, 6144u, 9216u, 10240u };
         for (size_t ci = 0; ci < sizeof(test_cols) / sizeof(test_cols[0]); ci++) {
@@ -4150,7 +4009,6 @@ static int run_q3_stripe_self_test(void) {
         }
     }
 
-    // 2. Allocate Q3 host context buffers (matching production layout)
     for (int q = 0; q < 4; q++) g_ctx.x_q3[q] = (int8_t *)xaligned_alloc(128, 32u * 128u);
     g_ctx.x_q3_sc_hf  = (uint16_t *)xaligned_alloc(128, HOST_MAX_Q3_GROUPS * sizeof(uint16_t));
     g_ctx.x_q3_sum_x7 = (int32_t *)xaligned_alloc(128, HOST_MAX_Q3_GROUPS * sizeof(int32_t));
@@ -4158,7 +4016,6 @@ static int run_q3_stripe_self_test(void) {
     uint8_t *xb_st_vtcm = (uint8_t *)xaligned_alloc(128, (size_t)HOST_MAX_PREFILL_B * XB_Q3_STRIDE_BYTES);
     uint64_t pad64[16] __attribute__((aligned(128)));
 
-    // 3. Exhaustive shape + batch + mode + PROT_NONE guard-page + canary verification
     typedef struct { uint32_t rows, cols; } q3st_shape_t;
     const q3st_shape_t shapes[] = {
         {   1u, 2560u }, {  17u, 2560u }, {  32u, 2560u }, {  33u, 2560u }, {  64u, 2560u }, {  65u, 2560u }, {  97u, 2560u }, { 128u, 2560u },
@@ -4214,7 +4071,6 @@ static int run_q3_stripe_self_test(void) {
                     x_all[i] = (((float)(q3st_rng_next(&rng) % 4001u) / 2000.0f) - 1.0f) * 3.5f;
                 }
             } else {
-                // Extreme pattern: alternating 0x00 / 0xFF weights, 0 / large scales, +/- extreme activations
                 for (size_t i = 0; i < lo_bytes; i++) lo_leg[i] = (i & 1u) ? 0xFFu : 0x00u;
                 for (size_t i = 0; i < hi_bytes; i++) hi_leg[i] = (i & 2u) ? 0xFFu : 0x00u;
                 for (size_t i = 0; i < (size_t)rows * n_g; i++) {
@@ -4227,13 +4083,11 @@ static int run_q3_stripe_self_test(void) {
 
             q3_stripe_rearrange_weights(lo_str, hi_str, lo_leg, hi_leg, rows, cols);
 
-            // Compute legacy B=1 reference for every token
             for (uint32_t t = 0u; t < max_b; t++) {
                 host_quantize_act_q3_single(x_all + (size_t)t * cols, cols);
                 host_run_q3_gemv_ddr(lo_leg, hi_leg, sc_w, y_ref + (size_t)t * rows, rows, cols, pad64);
             }
 
-            // Quantize batched Q3 activations + transpose into striped xb_st_vtcm with 0xA5 canaries
             memset(g_ctx.xb_q3_vtcm, 0xA5, (size_t)max_b * XB_Q3_STRIDE_BYTES);
             memset(xb_st_vtcm,       0xA5, (size_t)max_b * XB_Q3_STRIDE_BYTES);
             host_quantize_act_q3_batch(x_all, max_b, cols);
@@ -4244,7 +4098,6 @@ static int run_q3_stripe_self_test(void) {
                     cols
                 );
             }
-            // Also verify in-place transpose equivalence on token 0
             {
                 uint8_t *ip_chk = (uint8_t *)xaligned_alloc(128, XB_Q3_STRIDE_BYTES);
                 memcpy(ip_chk, g_ctx.xb_q3_vtcm, XB_Q3_STRIDE_BYTES);
@@ -4262,9 +4115,6 @@ static int run_q3_stripe_self_test(void) {
                 if (cols >= 4096u && batch > 4u) continue;
                 size_t n_out = (size_t)batch * rows;
 
-                // Mode 0: full range [0, rows)
-                // Mode 1: 4-thread unaligned slices (chunk = (rows+3)/4)
-                // Mode 2: 64-row VTCM tile loop
                 for (uint32_t mode = 0u; mode < 3u; mode++) {
                     for (uint32_t c = 0u; c < 32u; c++) {
                         y_out_buf[c] = 0xDEADBEEFu;
@@ -4429,7 +4279,6 @@ static int run_q8_self_test(void) {
     uint32_t total_cases = 0u;
     float worst_cpu_diff = 0.0f;
 
-    // Part 1: Exhaustive width x odd/even row count x normal/extreme (-128/127) modes + PROT_NONE guards
     for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
         uint32_t cols = widths[wi];
         uint32_t n_groups = cols >> 5;
@@ -4464,7 +4313,6 @@ static int run_q8_self_test(void) {
             float *y_cpu         = (float *)malloc((size_t)rows * sizeof(float));
             float *y_l1          = (float *)malloc((size_t)rows * sizeof(float));
 
-            // mode 0 = normal random, mode 1 = extreme -128 weights x -128/+127 acts, mode 2 = alternating -128/+127
             for (uint32_t mode = 0u; mode < 3u; mode++) {
                 uint64_t rng = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)cols << 20) ^ ((uint64_t)rows << 8) ^ mode;
                 for (size_t i = 0; i < qs_bytes; i++) {
@@ -4483,7 +4331,6 @@ static int run_q8_self_test(void) {
                         float s = (((rng & 1u) ? -1.0f : 1.0f) * (0.002f + (float)((rng >> 8) & 255u) * 0.0004f));
                         sc[i] = f32_to_f16_bits(s);
                     } else if (mode == 1u) {
-                        // Exact power-of-2 scales -> exact integer dot check (even at -128 * -128)!
                         sc[i] = f32_to_f16_bits(((i & 3u) == 0u) ? -0.0078125f : 0.0078125f);
                     } else {
                         sc[i] = f32_to_f16_bits(((i & 1u) == 0u) ? 0.015625f : -0.00390625f);
@@ -4507,7 +4354,6 @@ static int run_q8_self_test(void) {
                         xsc_f32[g] = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
                     }
                 } else {
-                    // Direct extreme int8 activations including -128 to prove zero vrmpy overflow!
                     for (uint32_t c = 0u; c < cols; c++) {
                         g_ctx.x_q8[c] = (mode == 1u) ? (int8_t)-128 : (((c & 2u) == 0u) ? (int8_t)-128 : (int8_t)127);
                     }
@@ -4520,7 +4366,6 @@ static int run_q8_self_test(void) {
                     for (uint32_t g = n_groups; g < pad_g; g++) g_ctx.x_sc_hf[g] = 0u;
                 }
 
-                // Reference single-row HVX oracle
                 host_fill_canary(y_ref_buf, rows);
                 float *y_ref = (float *)(y_ref_buf + HOST_CANARY_FLOATS);
                 for (uint32_t r = 0u; r < rows; r++) {
@@ -4531,7 +4376,6 @@ static int run_q8_self_test(void) {
                 }
                 if (host_check_canary(y_ref_buf, rows, "q8_ref") != 0) return 1;
 
-                // Test slices [0..rows) and non-zero sub-slice [r0..r1)
                 uint32_t ranges[2][2] = { { 0u, rows }, { rows / 3u, rows } };
                 uint32_t n_ranges = (rows >= 3u) ? 2u : 1u;
                 for (uint32_t rgi = 0u; rgi < n_ranges; rgi++) {
@@ -4561,7 +4405,6 @@ static int run_q8_self_test(void) {
                     total_cases++;
                 }
 
-                // VTCM path (0-bit exact vs ref)
                 host_fill_canary(y_vtcm_buf, rows);
                 float *y_vtcm = (float *)(y_vtcm_buf + HOST_CANARY_FLOATS);
                 run_q8_gemv_range_core(qs_vtcm, sc_vtcm, y_vtcm, rows, 0u, rows, cols, 0u, v_tail_mask, sc_pad64);
@@ -4576,9 +4419,6 @@ static int run_q8_self_test(void) {
                     }
                 }
 
-                // CPU scalar reference check:
-                // - mode 1/2 (power-of-2 scales + extreme -128/127): 0 differing bits vs CPU scalar!
-                // - mode 0 (random): exact f16(x_sc) within 1e-5 of L1 norm, and f32(x_sc) within 0.00055 of L1 norm
                 cpu_q8_g32_gemv_ref_from_quant((const int8_t *)qs, sc, rows, cols, g_ctx.x_q8, xsc_f32, y_cpu, y_l1);
                 for (uint32_t r = 0u; r < rows; r++) {
                     float d = fabsf(y_vtcm[r] - y_cpu[r]);
@@ -4591,7 +4431,6 @@ static int run_q8_self_test(void) {
                             return 7;
                         }
                     } else {
-                        // Power-of-2 scales and exact integer dots: must match CPU scalar bit-for-bit!
                         uint32_t b_cpu, b_hvx;
                         memcpy(&b_cpu, &y_cpu[r], 4u);
                         memcpy(&b_hvx, &y_vtcm[r], 4u);
@@ -4603,7 +4442,6 @@ static int run_q8_self_test(void) {
                     }
                 }
                 if (mode == 0u) {
-                    // Exact f16(x_sc) used by HVX Q6_Wqf32_vmpy_VhfVhf -> pure float associativity (< 1e-5 of L1 norm)
                     float xsc_hf_as_f32[256];
                     for (uint32_t g = 0u; g < n_groups; g++) xsc_hf_as_f32[g] = emu_f16_to_f32(g_ctx.x_sc_hf[g]);
                     cpu_q8_g32_gemv_ref_from_quant((const int8_t *)qs, sc, rows, cols, g_ctx.x_q8, xsc_hf_as_f32, y_cpu, NULL);
@@ -4627,7 +4465,6 @@ static int run_q8_self_test(void) {
         free(xsc_f32);
     }
 
-    // Part 2: All 14 production Gemma 4 E2B/E4B & Qwen3.5-2B drafter shapes with 4-thread slice simulation
     const struct { uint32_t rows; uint32_t cols; } prod_shapes[] = {
         {  128u,  256u }, { 1024u,  256u }, { 1536u,  256u }, { 2048u,  256u },
         { 2560u,  256u }, { 4096u,  256u }, {  256u, 1024u }, {  256u, 2048u },
@@ -4708,7 +4545,6 @@ static int run_q8_self_test(void) {
     return 0;
 }
 
-// Verbatim Stage 1C striped row rearrange (matching trees/wire/dsp/aegon_dsp/q4_stripe_hvx.inc)
 static void host_q4_stripe_rearrange_row(uint8_t *dst_row, const uint8_t *src_row, uint32_t cols) {
     uint32_t n_hvx   = cols >> 8;
     uint32_t n_blk32 = n_hvx >> 2;
@@ -4750,7 +4586,6 @@ static int run_mtp_target_q4_self_test(void) {
     uint64_t __attribute__((aligned(128))) sc_pad64[16];
     uint8_t __attribute__((aligned(128))) unstripe_buf[2048];
 
-    // All real target lm_head widths (1536=E2B, 2048=Qwen2B, 2560=E4B/Qwen4B) + 8-group tail widths
     const uint32_t widths[] = { 256u, 512u, 768u, 1536u, 2048u, 2560u, 3072u };
     const uint32_t rows = 19u;
     uint32_t checks = 0u;
@@ -4778,7 +4613,6 @@ static int run_mtp_target_q4_self_test(void) {
             host_q4_stripe_rearrange_row(qs_str + (size_t)r * q_stride, qs_leg + (size_t)r * q_stride, cols);
         }
 
-        // 1. Dequantize row (both scale_mult = 1.0 and sqrt(cols)) -> 0 differing bits
         float *e_leg = (float *)malloc((size_t)cols * sizeof(float));
         float *e_str = (float *)malloc((size_t)cols * sizeof(float));
         float scales[2] = { 1.0f, sqrtf((float)cols) };
@@ -4800,7 +4634,6 @@ static int run_mtp_target_q4_self_test(void) {
             }
         }
 
-        // 2. Shortlist / gather dot product (JOB_KIND_Q4_GATHER_ROWS path) -> 0 differing bits
         float *x = (float *)xaligned_alloc(128, (size_t)cols * sizeof(float));
         for (uint32_t c = 0u; c < cols; c++) x[c] = sinf((float)c * 0.13f + (float)wi) * 0.7f;
         host_quantize_act_q4_single(x, cols);
@@ -5051,7 +4884,6 @@ static int run_hmx_f16_self_test(void) {
     uint64_t rng = 0x9e3779b97f4a7c15ULL;
     #define HMX_NEXT_U32() (rng ^= rng >> 12, rng ^= rng << 25, rng ^= rng >> 27, (uint32_t)((rng * 2685821657736338717ULL) >> 32))
 
-    // 1. Bit-exact weight expansion test: plain & striped, full & K-chunked, all 16 nibbles + random scales
     const uint32_t test_cols[] = { 256u, 512u, 768u, 1024u, 1536u, 1792u, 2048u };
     const uint32_t rows = 64u;
     for (size_t ci = 0; ci < sizeof(test_cols) / sizeof(test_cols[0]); ci++) {
@@ -5065,7 +4897,6 @@ static int run_hmx_f16_self_test(void) {
         for (uint32_t r = 0u; r < rows; r++) {
             for (size_t i = 0; i < q_stride; i++) {
                 if (r < 32u && i < 16u) {
-                    // Exhaustively cover all 16 low and 16 high nibble values across rows & bytes
                     uint8_t lo = (uint8_t)((r + i) & 15u);
                     uint8_t hi = (uint8_t)((r * 3u + i + 7u) & 15u);
                     qs_plain[(size_t)r * q_stride + i] = (uint8_t)((hi << 4) | lo);
@@ -5076,9 +4907,8 @@ static int run_hmx_f16_self_test(void) {
             for (uint32_t g = 0u; g < n_groups; g++) {
                 uint32_t u = HMX_NEXT_U32();
                 if ((u & 31u) == 0u) {
-                    sc_all[(size_t)r * n_groups + g] = 0x0000u; // exact 0 scale
+                    sc_all[(size_t)r * n_groups + g] = 0x0000u;
                 } else {
-                    // Normal f16 scale in roughly [-16, 16] with random sign, exp in [6..18], random mantissa
                     uint16_t sign = (uint16_t)((u & 1u) << 15);
                     uint16_t exp = (uint16_t)(6u + ((u >> 1) % 13u));
                     uint16_t mant = (uint16_t)((u >> 8) & 0x3ffu);
@@ -5088,7 +4918,6 @@ static int run_hmx_f16_self_test(void) {
         }
         q4_stripe_rearrange_weights(qs_stripe, qs_plain, rows, cols);
 
-        // Test both full-K and K-chunked (when cols > 1024)
         uint32_t k_chunk = (cols > 1024u) ? 1024u : cols;
         for (uint32_t chunked = 0u; chunked < (cols > 1024u ? 2u : 1u); chunked++) {
             uint32_t step_k = chunked ? k_chunk : cols;
@@ -5101,7 +4930,6 @@ static int run_hmx_f16_self_test(void) {
                     uint16_t *got_plain = (uint16_t *)xaligned_alloc(128, tile_halfs * 2u);
                     uint16_t *got_stripe = (uint16_t *)xaligned_alloc(128, tile_halfs * 2u);
 
-                    // Scalar reference from plain Q4_G32
                     for (uint32_t g_rel = 0u; g_rel < kt; g_rel++) {
                         uint32_t g = (k0 >> 5) + g_rel;
                         for (uint32_t o = 0u; o < 32u; o++) {
@@ -5145,7 +4973,6 @@ static int run_hmx_f16_self_test(void) {
         free(sc_all);
     }
 
-    // 2. Bit-exact activation pack test (various B, extreme row magnitudes, zero-padding)
     const uint32_t test_batches[] = { 1u, 7u, 31u, 32u, 33u, 64u, 97u, 128u };
     for (size_t bi = 0; bi < sizeof(test_batches) / sizeof(test_batches[0]); bi++) {
         uint32_t batch = test_batches[bi];
@@ -5158,10 +4985,10 @@ static int run_hmx_f16_self_test(void) {
         float *x_all = (float *)xaligned_alloc(128, (size_t)batch * cols * sizeof(float));
         for (uint32_t t = 0u; t < batch; t++) {
             float mag = 1.0f;
-            if (t % 6u == 0u)      mag = 0.0f;       // all-zero row
-            else if (t % 6u == 1u) mag = 1e-6f;      // tiny values
-            else if (t % 6u == 2u) mag = 1.5e5f;     // would overflow FP16 without pow2 norm!
-            else if (t % 6u == 3u) mag = 4.0f;       // exact power of 2
+            if (t % 6u == 0u)      mag = 0.0f;
+            else if (t % 6u == 1u) mag = 1e-6f;
+            else if (t % 6u == 2u) mag = 1.5e5f;
+            else if (t % 6u == 3u) mag = 4.0f;
             else if (t % 6u == 4u) mag = 0.0137f;
             else                   mag = 123.45f;
             for (uint32_t k = 0u; k < cols; k++) {
@@ -5187,7 +5014,6 @@ static int run_hmx_f16_self_test(void) {
             }
         }
 
-        // Scalar reference for activations
         for (uint32_t ta = 0u; ta < na; ta++) {
             for (uint32_t s = 0u; s < 32u; s++) {
                 uint32_t t = ta * 32u + s;
@@ -5256,7 +5082,6 @@ static int run_hmx_f16_self_test(void) {
         free(ref_act);
     }
 
-    // 3. Bit-exact output unpack test (overwrite & accumulate, aligned & unaligned)
     for (size_t bi = 0; bi < sizeof(test_batches) / sizeof(test_batches[0]); bi++) {
         uint32_t batch = test_batches[bi];
         uint32_t na = (batch + 31u) >> 5;
@@ -5319,7 +5144,6 @@ static int run_hmx_f16_self_test(void) {
         free(ref_raw);
     }
 
-    // 4. End-to-end simulated HMX GEMM (HVX pack/expand/unpack + exact FP16 HMX tile model vs f64 ref)
     {
         const uint32_t e2e_rows = 64u, e2e_cols = 512u, e2e_batch = 37u;
         const uint32_t na = (e2e_batch + 31u) >> 5;
@@ -5531,7 +5355,6 @@ int main(int argc, char **argv) {
             } else if (r < r_fast) {
                 acc = hvx_q2g32_dot_row_mod32(qv, sc_bytes, (size_t)r * sc_row_bytes, n_g16, vx0, vx1, vx2, vx3, vxsc, vxsum, v_03, v_zero, v_tail_mask);
             } else {
-                // Safe tail row (no over-read past sc_bytes end)
                 acc = v_zero;
                 const uint16_t *sc_row = (const uint16_t *)(sc_bytes + (size_t)r * sc_row_bytes);
                 for (uint32_t sb = 0; sb < n_sb; sb++) {
@@ -5638,10 +5461,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    // op == 4 (GLU + FWHT + Quant -> Q2_G32 / Q2_G64 Down):
-    //   in: u32 op, u32 rows, u32 cols, u32 is_g64, u32 glu_mode (1=SwiGLU,2=GeGLU),
-    //       u32 had_log2, u32 sc_off, u32 mat_bytes, u8[mat_bytes] mat, f32[cols] g, f32[cols] u
-    //   out: f32[rows] y
     if (op == 4u) {
         uint32_t hdr[7];
         read_exact(hdr, sizeof(hdr));
@@ -5743,12 +5562,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    // op == 5 (Full 2-stage Fused Q2 Gate+Up+GLU+FWHT+Quant+Down, mirroring Method 24 op_q2_glu_bench):
-    //   in: u32 op, u32 inter, u32 hs, u32 is_g64, u32 is_silu, u32 gu_had, u32 dn_had,
-    //       u32 g_sc_off, u32 u_sc_off, u32 d_sc_off,
-    //       u32 mg_bytes, u32 mu_bytes, u32 md_bytes,
-    //       u8[mg_bytes] mg, u8[mu_bytes] mu, u8[md_bytes] md, f32[hs] x
-    //   out: f32[hs] y
     if (op == 5u) {
         uint32_t hdr[12];
         read_exact(hdr, sizeof(hdr));
@@ -5774,7 +5587,6 @@ int main(int argc, char **argv) {
         HVX_Vector v_zero = Q6_V_vzero();
         uint64_t __attribute__((aligned(128))) pad64[16];
 
-        // Stage 1: quantize x (with gu_had) and compute gate_buf = mg * x, up_buf = mu * x
         {
             uint32_t n_groups = hs >> 5;
             uint32_t n_hvx = hs >> 9;
@@ -5870,7 +5682,6 @@ int main(int argc, char **argv) {
             free(xq0); free(xq1); free(xq2); free(xq3); free(xsc);
         }
 
-        // Stage 2: GLU + FWHT(dn_had) + quantize -> down GEMV
         {
             uint32_t n_groups = inter >> 5;
             uint32_t n_hvx = inter >> 9;
@@ -5957,10 +5768,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    // op == 6 (REAL Q3_G32 GEMV / Batched GEMM via `q3_g32_hvx.inc`):
-    //   in:  u32 op, u32 rows, u32 cols, u32 batch, u32 hi1_off, u32 sc_off, u32 mat_bytes,
-    //        u8[mat_bytes] mat, f32[batch * cols] x
-    //   out: f32[batch * rows] y
     if (op == 6u) {
         uint32_t hdr[6];
         read_exact(hdr, sizeof(hdr));
@@ -6004,8 +5811,6 @@ int main(int argc, char **argv) {
         return ok == 0 ? 0 : 7;
     }
 
-    // op == 7: Full Gemma 4 Assistant NPU drafter round on host HVX emulator
-    // (real Q8_G32 HVX kernels + cluster-ordered head + mtp_target_q4.inc + Vhf FP16 KV)
     if (op == 7u) {
         host_g4_op7_hdr_t H;
         read_exact(&H, sizeof(H));
@@ -6156,7 +5961,6 @@ int main(int argc, char **argv) {
             if (H.use_ordered_embeddings) {
                 uint32_t k_cent = H.top_k < H.num_centroids ? H.top_k : H.num_centroids;
                 host_run_q8_gemv_hvx(slab + H.centroids_qs_off, (const uint16_t *)(slab + H.centroids_sc_off), H.num_centroids, H.h, cent_sc, sc_pad64);
-                // Top-k centroid selection
                 for (uint32_t i = 0u; i < k_cent; i++) c_ids[i] = i;
                 for (uint32_t c = k_cent; c < H.num_centroids; c++) {
                     uint32_t mp = 0u;
@@ -6214,7 +6018,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    // op == 8: Full Qwen3.5 Q8_G32 NPU commit + draft round on host HVX emulator
     if (op == 8u) {
         host_q35_op8_hdr_t H;
         read_exact(&H, sizeof(H));
@@ -6377,7 +6180,6 @@ int main(int argc, char **argv) {
                 for (uint32_t i = 0u; i < H.hs; i++) x_buf[i] += mlp_down[i];
                 host_rmsnorm_f32(x_buf, (const float *)(slab + H.final_norm_off), H.hs, H.rms_norm_eps, nxt_h);
 
-                // Target Q4_G32 shortlist [0..shortlist_n) + extra_ids (legacy or striped!)
                 host_quantize_act_q4_single(nxt_h, H.hs);
                 host_run_q4_target_rows(lm, lm_sc, H.shortlist_n, H.hs, H.lm_head_layout, NULL, 0u, pre_log, sc_pad64);
                 if (H.n_extra > 0u) {

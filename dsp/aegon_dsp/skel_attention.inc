@@ -1,15 +1,5 @@
-// GQA attention over FP16 and Q8 K/V.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// 128B-aligned per-thread scratchpad for striped Q4_G32 kernels (keeps worker stacks < 4 KB).
 static q4st_thr_scratch_t g_q4st_scratch[4] __attribute__((aligned(128)));
 
-// Pure-HVX 4-thread GQA Attention (each thread runs n_heads/4 heads using pure HVX QF32!)
-// Shared pure-HVX single-head GQA attention core:
-// - Zero umodsi3@plt (incremental slot)
-// - Hoisted q0..q7 / o0..o7 (hd=256) and q0..q15 / o0..o15 (hd=512) in HVX registers
-// - 2D l2fetch_2d ahead of K and V loops
-// - Vectorized 32-lane hvx_expf_fast softmax + hvx_sigmoid_fast output gate
 static __attribute__((always_inline)) inline void hvx_attn_single_head(
     const float *qh_f,
     const float *kv_k_base,
@@ -38,7 +28,6 @@ static __attribute__((always_inline)) inline void hvx_attn_single_head(
     const HVX_Vector *qh_v = (const HVX_Vector *)qh_f;
     HVX_Vector *oh_v = (HVX_Vector *)oh_f;
 
-    // 1. Q * K^T with hoisted Q registers + 2D l2fetch_2d
     float max_s = -1e30f;
     uint32_t slot = slot0;
     if (seq_len > 0u) {
@@ -122,7 +111,6 @@ static __attribute__((always_inline)) inline void hvx_attn_single_head(
         }
     }
 
-    // 2. Vectorized Softmax via 32-lane hvx_expf_fast
     HVX_Vector v_max = hvx_splat_f32(max_s);
     HVX_Vector v_sum = v_zero;
     uint32_t t = 0u;
@@ -148,7 +136,6 @@ static __attribute__((always_inline)) inline void hvx_attn_single_head(
     }
     for (; t < seq_len; t++) scores[t] *= inv_sum;
 
-    // 3. P * V with hoisted O accumulators + 2D l2fetch_2d + HVX sigmoid gate
     slot = slot0;
     if (seq_len > 0u) {
         uint32_t w0 = seq_len < 8u ? seq_len : 8u;
@@ -265,7 +252,6 @@ static __attribute__((always_inline)) inline void hvx_attn_single_head(
     }
 }
 
-// Helper: finalize 2 QF32 vectors (hd=64) stored as (oe0, oo0) -> * (1/16384) -> optional sigmoid gate -> oh_v[0..1]
 static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_64(
     HVX_Vector oe0, HVX_Vector oo0,
     const float *gh_f, HVX_Vector *oh_v
@@ -280,7 +266,6 @@ static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_64(
     }
 }
 
-// Helper: finalize 4 QF32 vectors (hd=128) stored as (oe0..oe1, oo0..oo1) -> * (1/16384) -> optional sigmoid gate -> oh_v[0..3]
 static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_128(
     HVX_Vector oe0, HVX_Vector oo0, HVX_Vector oe1, HVX_Vector oo1,
     const float *gh_f, HVX_Vector *oh_v
@@ -298,7 +283,6 @@ static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_128(
     }
 }
 
-// Helper: finalize 8 QF32 vectors (hd=256) stored as (oe0..oe3, oo0..oo3) -> * (1/16384) -> optional sigmoid gate -> oh_v[0..7]
 static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_256(
     HVX_Vector oe0, HVX_Vector oo0, HVX_Vector oe1, HVX_Vector oo1,
     HVX_Vector oe2, HVX_Vector oo2, HVX_Vector oe3, HVX_Vector oo3,
@@ -321,7 +305,6 @@ static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_256(
     }
 }
 
-// Helper: finalize 16 QF32 vectors (hd=512) stored in oh_v[0..15] -> * (1/16384) -> optional sigmoid gate
 static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_512(
     HVX_Vector oe0, HVX_Vector oo0, HVX_Vector oe1, HVX_Vector oo1,
     HVX_Vector oe2, HVX_Vector oo2, HVX_Vector oe3, HVX_Vector oo3,
@@ -354,14 +337,12 @@ static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_512(
     }
 }
 
-// Helper: pack 64-dim FP32 Q head -> 1 zero-shuffle Vhf HVX register
 static __attribute__((always_inline)) inline void hvx_pack_q64_hf(
     const HVX_Vector *qv, HVX_Vector v_zero, HVX_Vector *q0
 ) {
     *q0 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(qv[1], v_zero), Q6_Vqf32_vadd_VsfVsf(qv[0], v_zero)));
 }
 
-// Helper: pack 128-dim FP32 Q head -> 2 zero-shuffle Vhf HVX registers
 static __attribute__((always_inline)) inline void hvx_pack_q128_hf(
     const HVX_Vector *qv, HVX_Vector v_zero, HVX_Vector *q0, HVX_Vector *q1
 ) {
@@ -369,7 +350,6 @@ static __attribute__((always_inline)) inline void hvx_pack_q128_hf(
     *q1 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(qv[3], v_zero), Q6_Vqf32_vadd_VsfVsf(qv[2], v_zero)));
 }
 
-// Helper: pack 256-dim FP32 Q head -> 4 zero-shuffle Vhf HVX registers
 static __attribute__((always_inline)) inline void hvx_pack_q256_hf(
     const HVX_Vector *qv, HVX_Vector v_zero,
     HVX_Vector *q0, HVX_Vector *q1, HVX_Vector *q2, HVX_Vector *q3
@@ -380,7 +360,6 @@ static __attribute__((always_inline)) inline void hvx_pack_q256_hf(
     *q3 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(qv[7], v_zero), Q6_Vqf32_vadd_VsfVsf(qv[6], v_zero)));
 }
 
-// Helper: pack 512-dim FP32 Q head -> 8 zero-shuffle Vhf HVX registers
 static __attribute__((always_inline)) inline void hvx_pack_q512_hf(
     const HVX_Vector *qv, HVX_Vector v_zero,
     HVX_Vector *q0, HVX_Vector *q1, HVX_Vector *q2, HVX_Vector *q3,
@@ -396,7 +375,6 @@ static __attribute__((always_inline)) inline void hvx_pack_q512_hf(
     *q7 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(qv[15], v_zero), Q6_Vqf32_vadd_VsfVsf(qv[14], v_zero)));
 }
 
-// Helper: 2-head transposed QF32 reduction + attn_scale -> (out0, out1) (exact match to hvx_reduce_qf32_scalar!)
 static __attribute__((always_inline)) inline void hvx_reduce2_qf32_scaled(
     HVX_Vector a0, HVX_Vector a1, float attn_scale, float *o0, float *o1
 ) {
@@ -414,7 +392,6 @@ static __attribute__((always_inline)) inline void hvx_reduce2_qf32_scaled(
     *o1 = u1.f * attn_scale;
 }
 
-// Helper: 4-head transposed QF32 reduction + attn_scale -> (o0, o1, o2, o3) (exact match to hvx_reduce_qf32_scalar!)
 static __attribute__((always_inline)) inline void hvx_reduce4_qf32_scaled(
     HVX_Vector a0, HVX_Vector a1, HVX_Vector a2, HVX_Vector a3, float attn_scale,
     float *o0, float *o1, float *o2, float *o3
@@ -440,13 +417,6 @@ static __attribute__((always_inline)) inline void hvx_reduce4_qf32_scaled(
     *o3 = u3.f * attn_scale;
 }
 
-// Zero-Shuffle Native FP16 (Vhf) Head-Major GQA Multi-Head Lockstep Attention:
-// - 2x smaller FP16 head-major KV cache [n_kv][kv_cap][hd] -> 100% 128B aligned & contiguous 1D l2fetch_1d
-// - Multi-head GQA lockstep reuse (g_sz = 1, 2, or 4 Q heads sharing 1 K/V stream -> 4x-8x DRAM reduction!)
-// - Zero shuffles on Q pack, QK^T, P*V, and output store via Q6_Vhf_equals_Wqf32 / Q6_Wqf32_vmpy_VhfVhf
-// - P_SCALE = 16384.0f folded into softmax inv_sum prevents HVX FP16 subnormal FTZ down to p ~= 3.7e-9
-// - Exact zero-skip on both P*V compute AND V l2fetch_1d!
-// - Zero expf@plt, zero umodsi3@plt, zero valign(r) align-1 loads!
 __attribute__((noinline))
 static void hvx_attn_gqa_fp16(
     const float *q_base,
@@ -475,9 +445,6 @@ static void hvx_attn_gqa_fp16(
 
     float max_s[5] = { -1e30f, -1e30f, -1e30f, -1e30f, -1e30f };
 
-    // ========================================================================
-    // Phase 1: Q * K^T (Zero-Shuffle Vhf, Lockstep Multi-Head Reuse, 1D l2fetch)
-    // ========================================================================
     if (hd == 64u && g_sz == 5u) {
         HVX_Vector q0, q1, q2, q3, q4;
         hvx_pack_q64_hf((const HVX_Vector *)(q_base +   0u), v_zero, &q0);
@@ -967,7 +934,6 @@ static void hvx_attn_gqa_fp16(
         }
         max_s[0] = m0;
     } else if (hd == 512u && g_sz == 4u) {
-        // 128-token (128 KB) L2-tiled 2+2 lockstep pass -> 4x K DRAM reuse with ZERO spills!
         uint32_t slot_tile = slot0;
         for (uint32_t t0 = 0; t0 < seq_len; t0 += 128u) {
             uint32_t t_end = (t0 + 128u < seq_len) ? (t0 + 128u) : seq_len;
@@ -1062,9 +1028,6 @@ static void hvx_attn_gqa_fp16(
         }
     }
 
-    // ========================================================================
-    // Phase 2: Vectorized 32-Lane hvx_expf_fast Softmax (with P_SCALE=16384.0f)
-    // ========================================================================
     for (uint32_t h = 0; h < g_sz; h++) {
         float *sc = scores + (size_t)h * scores_stride;
         HVX_Vector v_max = hvx_splat_f32(max_s[h]);
@@ -1093,9 +1056,6 @@ static void hvx_attn_gqa_fp16(
         for (; t < seq_len; t++) sc[t] *= inv_sum;
     }
 
-    // ========================================================================
-    // Phase 3: P * V (Zero-Shuffle Vhf, Exact Zero-Skip, L2-Tiled Lockstep)
-    // ========================================================================
     if (hd == 64u && g_sz == 5u) {
         const float *sc0 = scores;
         const float *sc1 = sc0 + scores_stride;
@@ -1489,7 +1449,6 @@ static void hvx_attn_gqa_fp16(
         hvx_attn_fp16_finalize_256(o0_e0, o0_o0, o0_e1, o0_o1, o0_e2, o0_o2, o0_e3, o0_o3, gate_base ? (gate_base +   0u) : NULL, (HVX_Vector *)(out_base +   0u));
         hvx_attn_fp16_finalize_256(o1_e0, o1_o0, o1_e1, o1_o1, o1_e2, o1_o2, o1_e3, o1_o3, gate_base ? (gate_base + 256u) : NULL, (HVX_Vector *)(out_base + 256u));
     } else if (hd == 256u && g_sz == 4u) {
-        // 256-slot (128 KB) L2-tiled 2+2 lockstep P*V -> 4x V DRAM reuse, ZERO stack spills!
         uint32_t slot_tile = slot0;
         for (uint32_t s0 = 0; s0 < seq_len; s0 += 256u) {
             uint32_t s_end = (s0 + 256u < seq_len) ? (s0 + 256u) : seq_len;
@@ -1619,7 +1578,6 @@ static void hvx_attn_gqa_fp16(
             gate_base, (HVX_Vector *)out_base
         );
     } else if (hd == 512u) {
-        // 128-slot (128 KB) L2-tiled P*V across g_sz (2 or 4) heads -> 16 O regs (ZERO spills, L2-hot V!)
         uint32_t slot_tile = slot0;
         for (uint32_t s0 = 0; s0 < seq_len; s0 += 128u) {
             uint32_t s_end = (s0 + 128u < seq_len) ? (s0 + 128u) : seq_len;
@@ -1890,7 +1848,6 @@ static void run_attn_slice(uint32_t tid) {
     }
 }
 
-// Pure-HVX 4-thread BATCHED Causal GQA Attention across (batch * n_heads) in ONE thread-pool dispatch!
 __attribute__((noinline))
 static void run_attn_batch_slice(uint32_t tid) {
     const attn_job_t *aj = &g_ctx.attn_job;
@@ -1996,7 +1953,6 @@ static void run_attn_batch_slice(uint32_t tid) {
         const uint16_t *kv_k_hf = (const uint16_t *)aj->kv_k_base;
         const uint16_t *kv_v_hf = (const uint16_t *)aj->kv_v_base;
 
-        // Striped assignment across threads balances causal triangle seq_len AND maximizes L2 KV sharing!
         uint32_t bt = tid / groups_per_tok;
         uint32_t g_in_tok = tid - bt * groups_per_tok;
         for (uint32_t idx = tid; idx < total; idx += nt) {
@@ -2082,7 +2038,3 @@ static void run_attn_batch_slice(uint32_t tid) {
         if (++head == n_heads) { head = 0u; bt++; }
     }
 }
-
-// 4-HVX causal gated ShortConv (LFM3 k=7, LFM2.5 k=3; supports k in 2..=8, B in 1..=32).
-// Single codepath for B=1 decode and B>=2 verify/prefill -> 0-bit identical!
-// Input bcx_in[t] = [B[hs], C[hs], x[hs]]; conv_w_t[j * hs + d] (j=0 oldest .. j=k-1 current);

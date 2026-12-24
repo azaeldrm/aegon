@@ -1,20 +1,3 @@
-// ============================================================================
-// Pure-HVX Q3_G32 & Q4_G32 Striped MoE Expert Kernels (Hexagon v75)
-//
-// Included directly after `q2_experts_hvx.inc` in `aegon_dsp_skel.c`.
-// Reuses `run_q4_stripe_gemm_batch_range_core` (q4_stripe_hvx.inc) and
-// `run_q3_stripe_gemm_batch_range_core` (q3_stripe_hvx.inc) with:
-//   - Single-dispatch 4-HVX work-stealing over all `top_k` experts (B=1) or
-//     all `n_groups` unique experts (B=2..32 canonical grouped batch)
-//   - 4-HVX row-sliced fallback (32-row aligned splits) for 1..3 experts or
-//     non-canonical B>19 prefill — 0-bit identical to work-stealing & B=1!
-//   - Mixed Q3_G32 (exp_fmt=7) and Q4_G32 (exp_fmt=6) experts in one model
-//     (e.g. MiniCPM5-15B q3m: layers 1,2,26,27 Q4_G32, layers 3..25 Q3_G32),
-//     plus independent down_fmt (e.g. LFM2.5-8B inter=1792 with Q4 down).
-//   - Zero static BSS growth & < 4 KB worker stack: all per-thread scratch
-//     overlays `g_l2_scratch` (544 KB <= 768 KB, unused during expert phase).
-// ============================================================================
-
 #ifndef AEGON_Q34_EXPERTS_HVX_INC
 #define AEGON_Q34_EXPERTS_HVX_INC
 
@@ -23,21 +6,18 @@
 #define EXP_FMT_Q4_STRIPE 6u
 #define EXP_FMT_Q3_STRIPE 7u
 
-// Per-thread scratch layout inside `g_l2_scratch` (768 KB, completely unused
-// during Method 9/14/15 and Method 16 op_code==1 expert execution).
-// Supports hs <= 2048, inter <= 2048, 4 threads x 4 tokens = 544 KB total.
 #define Q34E_MAX_HS         2048u
 #define Q34E_MAX_INTER      2048u
 #define Q34E_ACT_TOK_BYTES  2048u
-#define Q34E_OFF_GATE       (  0u * 1024u) // [4][4][2048] f32 = 128 KB
-#define Q34E_OFF_UP         (128u * 1024u) // [4][4][2048] f32 = 128 KB
-#define Q34E_OFF_OUT        (256u * 1024u) // [4][4][2048] f32 = 128 KB
-#define Q34E_OFF_IN_ACT     (384u * 1024u) // [4][4][2048] u8  =  32 KB
-#define Q34E_OFF_IN_SC      (416u * 1024u) // [4][4][512]  u16 =  16 KB
-#define Q34E_OFF_IN_SUM     (432u * 1024u) // [4][4][512]  i32 =  32 KB
-#define Q34E_OFF_DN_ACT     (464u * 1024u) // [4][4][2048] u8  =  32 KB
-#define Q34E_OFF_DN_SC      (496u * 1024u) // [4][4][512]  u16 =  16 KB
-#define Q34E_OFF_DN_SUM     (512u * 1024u) // [4][4][512]  i32 =  32 KB
+#define Q34E_OFF_GATE       (  0u * 1024u)
+#define Q34E_OFF_UP         (128u * 1024u)
+#define Q34E_OFF_OUT        (256u * 1024u)
+#define Q34E_OFF_IN_ACT     (384u * 1024u)
+#define Q34E_OFF_IN_SC      (416u * 1024u)
+#define Q34E_OFF_IN_SUM     (432u * 1024u)
+#define Q34E_OFF_DN_ACT     (464u * 1024u)
+#define Q34E_OFF_DN_SC      (496u * 1024u)
+#define Q34E_OFF_DN_SUM     (512u * 1024u)
 #define Q34E_TOTAL_SCRATCH  (544u * 1024u)
 _Static_assert(Q34E_TOTAL_SCRATCH <= sizeof(g_l2_scratch), "Q34 expert scratch exceeds g_l2_scratch");
 
@@ -62,8 +42,6 @@ static inline uint32_t q34e_q3_sc_off(uint32_t rows, uint32_t cols) {
     return q34e_align128(hi1 + rows * (cols >> 3));
 }
 
-// Pure-HVX SwiGLU(gate, up) + direct word-striped Q4_G32 quantization for one token.
-// Matches `JOB_KIND_Q4_STRIPE_QUANT_B` bit-for-bit across all `cols % 256 == 0`.
 static void q34e_swiglu_quant_q4_stripe_tok(
     const float * __restrict gate,
     const float * __restrict up,
@@ -125,8 +103,6 @@ static void q34e_swiglu_quant_q4_stripe_tok(
     }
 }
 
-// Pure-HVX SwiGLU(gate, up) + direct word-striped Q3_G32 quantization for one token.
-// Matches `JOB_KIND_Q3_STRIPE_QUANT_B` bit-for-bit across all `cols % 512 == 0`.
 static void q34e_swiglu_quant_q3_stripe_tok(
     const float * __restrict gate,
     const float * __restrict up,
@@ -164,7 +140,6 @@ static void q34e_swiglu_quant_q3_stripe_tok(
     }
 }
 
-// Run one striped Q4/Q3 matrix multiply over row slice [r0, r1) for `batch` tokens (`1..4`).
 static inline void q34e_run_mat_range(
     uint32_t fmt,
     const uint8_t *base,
@@ -194,9 +169,6 @@ static inline void q34e_run_mat_range(
     }
 }
 
-// Single-dispatch 4-HVX work-stealing Q3/Q4 striped expert runner for B=1 decode
-// (Methods 9, 14, 15). Pre-quantized input lives in VTCM slot 0 (`xb_lohi_st_vtcm`
-// or `xb_q3_st_vtcm`).
 __attribute__((noinline))
 static void run_q34_experts_b1_slice(uint32_t tid) {
     uint32_t top_k      = g_ctx.q2k_job.top_k;
@@ -247,8 +219,6 @@ static void run_q34_experts_b1_slice(uint32_t tid) {
     }
 }
 
-// Single-dispatch 4-HVX work-stealing Q3/Q4 striped expert runner for grouped
-// multi-token batches (Method 16 op_code==1, canonical mode, n_groups >= nt).
 __attribute__((noinline))
 static void run_q34_experts_batch_slice(uint32_t tid) {
     q2g_experts_batch_job_t *jb = &g_ctx.q2g_batch_job;
@@ -260,8 +230,8 @@ static void run_q34_experts_batch_slice(uint32_t tid) {
     uint32_t inter      = jb->inter;
     uint32_t gate_bytes = jb->gate_bytes;
     uint32_t up_bytes   = jb->up_bytes;
-    uint32_t in_fmt     = jb->is_g64;         // carries exp_fmt (6=Q4_STRIPE, 7=Q3_STRIPE)
-    uint32_t dn_fmt     = jb->exps_had_log2;  // carries down_fmt (6 or 7)
+    uint32_t in_fmt     = jb->is_g64;
+    uint32_t dn_fmt     = jb->exps_had_log2;
     uint32_t in_is_q3   = q34e_is_q3_fmt(in_fmt);
     uint32_t dn_is_q3   = q34e_is_q3_fmt(dn_fmt);
 
@@ -269,7 +239,7 @@ static void run_q34_experts_batch_slice(uint32_t tid) {
     size_t src_stride     = in_is_q3 ? XB_Q3_STRIDE_BYTES : XB_LOHI_STRIDE_BYTES;
     const uint16_t (*src_sc)[512]  = in_is_q3 ? (const uint16_t (*)[512])g_xb_q3_sc     : (const uint16_t (*)[512])g_xb_sc;
     const int32_t  (*src_sum)[512] = in_is_q3 ? (const int32_t  (*)[512])g_xb_q3_sum_x7 : (const int32_t  (*)[512])g_xb_sum;
-    uint32_t in_act_vecs = hs >> 7; // hs bytes / 128B (Q4 & Q3 striped act are both 1 byte/col)
+    uint32_t in_act_vecs = hs >> 7;
     uint32_t in_meta_g   = ((hs >> 5) + 63u) & ~63u;
 
     float *thr_gate = (float *)(g_l2_scratch + Q34E_OFF_GATE) + (size_t)tid * 4u * Q34E_MAX_INTER;
@@ -297,7 +267,6 @@ static void run_q34_experts_batch_slice(uint32_t tid) {
         for (uint32_t j0 = 0u; j0 < m_tot; j0 += 4u) {
             uint32_t mc = (m_tot - j0) < 4u ? (m_tot - j0) : 4u;
 
-            // Gather mc pre-quantized token rows into contiguous 4-slot L1/L2 mini-table
             for (uint32_t c = 0u; c < mc; c++) {
                 uint32_t tok = (uint32_t)grp->tok_idx[j0 + c];
                 const HVX_Vector *sv = (const HVX_Vector *)(src_xb + (size_t)tok * src_stride);
@@ -337,8 +306,6 @@ static void run_q34_experts_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-HVX row-sliced Q3/Q4 striped expert GEMM (32-row aligned splits -> 0-bit identical
-// to work-stealing and B=1!). Used when n_groups < nt or !use_canonical (e.g. B=20..32).
 __attribute__((noinline))
 static void run_q34_moe_rows_batch_slice(uint32_t tid) {
     const q2g_moe_rows_batch_job_t *rj = &g_ctx.q2g_rows_b_job;
@@ -346,8 +313,7 @@ static void run_q34_moe_rows_batch_slice(uint32_t tid) {
     uint32_t rows = rj->rows;
     uint32_t cols = rj->cols;
     uint32_t m    = rj->m;
-    uint32_t fmt  = rj->is_g64; // carries exp_fmt (6 or 7)
-    // Round chunk to 32 rows so every slice starts on a 32-row block boundary (bit-exact!).
+    uint32_t fmt  = rj->is_g64;
     uint32_t blk32 = (rows + 31u) >> 5;
     uint32_t b_chunk = (blk32 + nt - 1u) / nt;
     uint32_t r0 = (tid * b_chunk) << 5;
@@ -364,4 +330,4 @@ static void run_q34_moe_rows_batch_slice(uint32_t tid) {
     q34e_run_mat_range(fmt, rj->qs_all, rows, cols, r0, r1, xb_base, Q34E_ACT_TOK_BYTES, xb_sc, xb_sum, out, out_stride, m, tid);
 }
 
-#endif // AEGON_Q34_EXPERTS_HVX_INC
+#endif

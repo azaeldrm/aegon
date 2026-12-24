@@ -1,9 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Batched L1/L2-resident Gated DeltaNet recurrent kernel on Vulkan GPU (64 threads per V-head, d_k=d_v=128).
-// Loops across `batch` tokens INSIDE a single dispatch (eliminating 64x inter-token GPU barriers
-// and keeping the 64 KB state matrix S hot in L1/L2 cache per V-head!).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer ActBuf   { float act[]; };
@@ -73,7 +70,6 @@ void main() {
         uint z_t = t * pc.z_stride;
         uint ab_t = t * pc.ab_stride;
 
-        // 1. L2-normalize q (scaled by 1/sqrt(d_k)) and k
         float q_sq = 0.0, k_sq = 0.0;
         for (uint i = lid; i < d_k; i += 64u) {
             float qv = act[pc.q_off + qkv_t + kh * d_k + i];
@@ -98,7 +94,6 @@ void main() {
         float decay = exp(ssm_a_h * sp);
         float beta = 1.0 / (1.0 + exp(-clamp(beta_raw, -20.0, 20.0)));
 
-        // 2. Each thread owns 2 columns j0 = lid, j1 = lid + 64 of the [d_k x d_v] state matrix S!
         float r0 = 0.0, r1 = 0.0;
         for (uint i = 0u; i < d_k; i++) {
             uint row_off = s_base + i * d_v;
@@ -129,7 +124,6 @@ void main() {
             }
         }
 
-        // 3. Per-head RMSNorm + SiLU (Qwen3.5) or Sigmoid (Qwen4) output gate
         float osq = 0.0;
         if (j0 < d_v) osq += o0 * o0;
         if (j1 < d_v) osq += o1 * o1;

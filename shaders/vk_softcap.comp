@@ -1,18 +1,14 @@
 #version 450
 
-// GPU logit softcapping (supports in-place or out-of-place across batch tokens):
-//   out[t, i] = tanh(clamp(in[t, i] * inv_cap, -20.0, 20.0)) * cap
-// Eliminates scalar CPU tanh loop (~3.5 ms plain / ~13 ms B=4 on Gemma 4)!
-// Exact same GLSL formula is used by vk_argmax_s1.comp so greedy GPU argmax is provably identical.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf  { float x_in[]; };
 layout(std430, set = 0, binding = 1) writeonly buffer OutBuf { float y_out[]; };
 
 layout(push_constant) uniform Push {
-    uint count;    // total floats (batch * vocab_size)
-    uint in_off;   // f32 offset
-    uint out_off;  // f32 offset
+    uint count;
+    uint in_off;
+    uint out_off;
     float cap;
     float inv_cap;
 } pc;

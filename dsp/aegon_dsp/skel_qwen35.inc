@@ -1,10 +1,3 @@
-// Qwen3.5 and LFM layers, one token (Method 7).
-// Part of aegon_dsp_skel.c, included there in order.
-
-// ============================================================================
-// Method 7: Run a contiguous slab of Qwen3.5 / LFM3 / LFM2.5 dense layers
-// inside ONE FastRPC call! Supports DeltaNet, Full GQA, Sliding GQA, ShortConv.
-// ============================================================================
 #define QWEN35_LAYER_DELTANET     0u
 #define QWEN35_LAYER_FULL_ATTN    1u
 #define QWEN35_LAYER_SLIDING_ATTN 2u
@@ -12,41 +5,33 @@
 
 typedef struct {
     uint32_t layer_idx;
-    uint32_t is_full_attn;       // QWEN35_LAYER_* (0=DeltaNet, 1=FullAttn, 2=SlidingAttn, 3=ShortConv)
+    uint32_t is_full_attn;
     uint32_t attn_norm_off;
     uint32_t post_attn_norm_off;
-    // DeltaNet / ShortConv offsets (when is_full_attn == 0 or 3)
-    // ShortConv reuses: qkv_* = in_proj [3*hs, hs], ssm_out_* = out_proj [hs, hs],
-    //                   ssm_conv1d_off = transposed [k, hs] F32 conv weight,
-    //                   state_conv_off = [(k-1)*hs] F32 history, snap_conv_off = snapshot.
-    // SlidingAttn also uses snap_conv_off / snap_s_off for saved overwritten K / V ring slots.
     uint32_t qkv_qs_off, qkv_sc_off;
     uint32_t gate_dn_qs_off, gate_dn_sc_off;
     uint32_t ssm_out_qs_off, ssm_out_sc_off;
-    uint32_t ssm_alpha_f32_off;  // [n_v_heads * hs] exact F32
-    uint32_t ssm_beta_f32_off;   // [n_v_heads * hs] exact F32
-    uint32_t ssm_conv1d_off;     // DeltaNet: [qkv_dim * 4] F32; ShortConv: [k * hs] transposed F32
-    uint32_t ssm_a_off;          // [n_v_heads] F32
-    uint32_t ssm_dt_bias_off;    // [n_v_heads] F32
-    uint32_t ssm_norm_off;       // [d_v] F32
-    uint32_t state_conv_off;     // in state_buf: DeltaNet [3 * qkv_dim], ShortConv [(k-1) * hs] F32
-    uint32_t state_s_off;        // in state_buf: [n_v_heads * d_k * d_v] F32 (128B aligned)
-    uint32_t snap_conv_off;      // in snap_buf slot (128B aligned)
-    uint32_t snap_s_off;         // in snap_buf slot (128B aligned)
-    // Full / Sliding Attention offsets (when is_full_attn == 1 or 2)
+    uint32_t ssm_alpha_f32_off;
+    uint32_t ssm_beta_f32_off;
+    uint32_t ssm_conv1d_off;
+    uint32_t ssm_a_off;
+    uint32_t ssm_dt_bias_off;
+    uint32_t ssm_norm_off;
+    uint32_t state_conv_off;
+    uint32_t state_s_off;
+    uint32_t snap_conv_off;
+    uint32_t snap_s_off;
     uint32_t q_qs_off, q_sc_off;
     uint32_t k_qs_off, k_sc_off;
     uint32_t v_qs_off, v_sc_off;
     uint32_t o_qs_off, o_sc_off;
     uint32_t q_norm_off;
     uint32_t k_norm_off;
-    uint32_t kv_k_off;           // in state_buf
-    uint32_t kv_v_off;           // in state_buf
-    // SwiGLU MLP offsets (every layer)
+    uint32_t kv_k_off;
+    uint32_t kv_v_off;
     uint32_t ffn_gate_qs_off, ffn_gate_sc_off;
     uint32_t ffn_up_qs_off, ffn_up_sc_off;
     uint32_t ffn_down_qs_off, ffn_down_sc_off;
-    // Q3_G32 mixed-precision descriptors (q3_mask bit 0=qkv/q, 1=gate_dn/k, 2=v, 3=ssm_out/o, 4=ffn_gate, 5=ffn_up, 6=ffn_down)
     uint32_t q3_mask;
     uint32_t qkv_hi_off;
     uint32_t gate_dn_hi_off;
@@ -58,15 +43,11 @@ typedef struct {
     uint32_t ffn_gate_hi_off;
     uint32_t ffn_up_hi_off;
     uint32_t ffn_down_hi_off;
-    // Sub-3-bit Q2 + Hadamard extensions:
-    // mat_dtypes: 2 bits/slot (0=Q4,1=Q3,2=Q2_G32,3=Q2_G64) for slots 0=qkv/q,1=gate_dn/k,2=v,3=ssm_out/o,4=ffn_gate,5=ffn_up,6=ffn_down
-    // had_log2_pack: 4 bits/group: [3:0]=in, [7:4]=out, [11:8]=gu, [15:12]=down
     uint32_t mat_dtypes;
     uint32_t had_log2_pack;
-    // LFM3 sandwich norms + per-head sigmoid attention gate (0 when unused):
-    uint32_t post_op_norm_off;   // [hs] F32 when QWEN35_SLAB_FLAG_SANDWICH_NORM
-    uint32_t post_ffn_norm_off;  // [hs] F32 when QWEN35_SLAB_FLAG_SANDWICH_NORM
-    uint32_t head_gate_f32_off;  // [n_heads * hs] F32 when QWEN35_SLAB_FLAG_HEAD_GATE
+    uint32_t post_op_norm_off;
+    uint32_t post_ffn_norm_off;
+    uint32_t head_gate_f32_off;
 } qwen35_layer_desc_t;
 _Static_assert(sizeof(qwen35_layer_desc_t) == 216, "qwen35_layer_desc_t ABI size mismatch with Rust Qwen35LayerDesc");
 
@@ -94,12 +75,12 @@ typedef struct {
     float    rms_norm_eps;
     uint32_t slab_dsp_va;
     uint32_t state_dsp_va;
-    uint32_t snap_dsp_va;        // 0 during normal prefill; non-zero for speculative verify (B=2..8)
-    uint32_t snap_step_stride;   // byte stride between snapshot slots (128B aligned)
-    float    attention_scale;    // multiplier on q.k before softmax (0 -> fallback 1/sqrt(head_dim))
-    uint32_t flags;              // QWEN35_SLAB_FLAG_*
-    uint32_t conv_kernel;        // ShortConv kernel size (0 if none, 2..=8)
-    uint32_t sliding_window;     // SlidingAttn window / ring capacity (0 if none, e.g. 256)
+    uint32_t snap_dsp_va;
+    uint32_t snap_step_stride;
+    float    attention_scale;
+    uint32_t flags;
+    uint32_t conv_kernel;
+    uint32_t sliding_window;
     qwen35_layer_desc_t layers[MAX_SLAB_LAYERS];
 } qwen35_slab_desc_t;
 _Static_assert(sizeof(qwen35_slab_desc_t) == 88u + MAX_SLAB_LAYERS * 216u,
@@ -121,13 +102,6 @@ static void hvx_f32_gemv_small(const float *mat, const float *x, uint32_t rows, 
     }
 }
 
-// in[0]: slab_buf (or 4B dummy if slab_dsp_va != 0)
-// in[1]: qwen35_slab_desc_t
-// in[2]: aux_buf [cos(64), sin(64)]
-// in[3]: h_in[hidden_size]
-// out[0]: h_out[hidden_size]
-// out[1]: state_buf (or 4B dummy if state_dsp_va != 0)
-// out[2]: uint64_t[8] { cycles, utimer_ticks, layers_run, status, t_dn, t_attn, t_mlp, t_misc }
 static inline int qwen35_slab_check_striped(const qwen35_slab_desc_t *sd) {
     if (sd->num_layers > MAX_SLAB_LAYERS) return -2;
     if (sd->hidden_size == 0u || sd->hidden_size > 4096u || (sd->hidden_size & 255u) != 0u) return -2;
@@ -220,22 +194,21 @@ static void run_qwen35_slab_b1_body(
     float eps = sd->rms_norm_eps;
     float attn_scale = (sd->attention_scale > 0.0f) ? sd->attention_scale : (1.0f / dsp_sqrtf((float)hd));
 
-    // L1D+L2-cached activation scratchpad (676 KB <= 768 KB g_l2_scratch!)
     uint8_t *vbase = g_l2_scratch;
-    float *h             = (float *)(vbase +   0u * 1024u); // 16 KB
-    float *norm_buf      = (float *)(vbase +  16u * 1024u); // 16 KB
-    float *qkv_buf       = (float *)(vbase +  32u * 1024u); // 64 KB (shared with q_gate_buf & shortconv bcx)
-    float *conv_out      = (float *)(vbase +  96u * 1024u); // 64 KB (shared with q_buf)
-    float *z_buf         = (float *)(vbase + 160u * 1024u); // 32 KB (shared with gate_attn_buf)
-    float *k_buf         = (float *)(vbase + 192u * 1024u); // 16 KB
-    float *v_buf         = (float *)(vbase + 208u * 1024u); // 16 KB
-    float *attn_out      = (float *)(vbase + 224u * 1024u); // 32 KB (shared with ssm_y & shortconv y)
-    float *o_buf         = (float *)(vbase + 256u * 1024u); // 16 KB
-    float *mlp_gate      = (float *)(vbase + 272u * 1024u); // 64 KB
-    float *mlp_up        = (float *)(vbase + 336u * 1024u); // 64 KB
-    float *mlp_down      = (float *)(vbase + 400u * 1024u); // 16 KB
-    float *head_tmp      = (float *)(vbase + 416u * 1024u); //  4 KB
-    float *scores        = (float *)(vbase + 420u * 1024u); // 256 KB (4 * 64 KB)
+    float *h             = (float *)(vbase +   0u * 1024u);
+    float *norm_buf      = (float *)(vbase +  16u * 1024u);
+    float *qkv_buf       = (float *)(vbase +  32u * 1024u);
+    float *conv_out      = (float *)(vbase +  96u * 1024u);
+    float *z_buf         = (float *)(vbase + 160u * 1024u);
+    float *k_buf         = (float *)(vbase + 192u * 1024u);
+    float *v_buf         = (float *)(vbase + 208u * 1024u);
+    float *attn_out      = (float *)(vbase + 224u * 1024u);
+    float *o_buf         = (float *)(vbase + 256u * 1024u);
+    float *mlp_gate      = (float *)(vbase + 272u * 1024u);
+    float *mlp_up        = (float *)(vbase + 336u * 1024u);
+    float *mlp_down      = (float *)(vbase + 400u * 1024u);
+    float *head_tmp      = (float *)(vbase + 416u * 1024u);
+    float *scores        = (float *)(vbase + 420u * 1024u);
     _Static_assert(420u * 1024u + 256u * 1024u <= sizeof(g_l2_scratch), "Qwen3.5 decode scratch exceeds g_l2_scratch");
     float alpha_buf[64], beta_buf[64];
 
@@ -258,7 +231,6 @@ static void run_qwen35_slab_b1_body(
         uint64_t ts0 = read_utimer();
 
         if (lk == QWEN35_LAYER_DELTANET) {
-            // === Gated DeltaNet Layer ===
             dispatch_mat_gemv_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off), qkv_dim, hs, qkv_buf);
             dispatch_mat_gemv_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->gate_dn_qs_off, slab + L->gate_dn_hi_off, (const uint16_t *)(slab + L->gate_dn_sc_off), inner, hs, z_buf);
             dispatch_f32_gemv(
@@ -267,7 +239,6 @@ static void run_qwen35_slab_b1_body(
                 norm_buf, alpha_buf, beta_buf, n_vh, hs
             );
 
-            // 4-thread Conv1D (k=4) + SiLU + history shift
             g_ctx.job_kind = JOB_KIND_CONV_SILU;
             g_ctx.conv_job.qkv_in = qkv_buf;
             g_ctx.conv_job.conv_w = (const float *)(slab + L->ssm_conv1d_off);
@@ -276,7 +247,6 @@ static void run_qwen35_slab_b1_body(
             g_ctx.conv_job.qkv_dim = qkv_dim;
             dispatch_current_job();
 
-            // 4-HVX Gated DeltaNet recurrence + Gated RMSNorm
             g_ctx.job_kind = JOB_KIND_DELTANET;
             g_ctx.dn_job.q_all = conv_out;
             g_ctx.dn_job.k_all = conv_out + qk_dim;
@@ -304,7 +274,6 @@ static void run_qwen35_slab_b1_body(
             }
             acc_dn += read_utimer() - ts0;
         } else if (lk == QWEN35_LAYER_SHORTCONV) {
-            // === Causal Gated ShortConv Layer (k=3 or k=7) ===
             dispatch_mat_gemv_ex(
                 mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
                 slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off),
@@ -332,7 +301,6 @@ static void run_qwen35_slab_b1_body(
             }
             acc_dn += read_utimer() - ts0;
         } else {
-            // === Full or Sliding GQA Attention Layer (Zero-Shuffle Native FP16 Head-Major KV) ===
             uint32_t is_sliding = (lk == QWEN35_LAYER_SLIDING_ATTN) ? 1u : 0u;
             uint32_t layer_kv_cap = is_sliding ? sd->sliding_window : sd->kv_capacity;
             uint32_t layer_rot = (is_sliding && dual_rope) ? hd : rotary_dim;
@@ -436,7 +404,6 @@ static void run_qwen35_slab_b1_body(
             acc_attn += read_utimer() - ts0;
         }
 
-        // === SwiGLU MLP + fused residual/norm/FWHT/quant (FUSED 1-dispatch gate+up+SwiGLU+FWHT+quant!) ===
         uint64_t ts1 = read_utimer();
         uint32_t gate_dt = mat_dtype_at(md, 4u), gate_st = mat_is_striped(md, 4u);
         uint32_t up_dt   = mat_dtype_at(md, 5u), up_st   = mat_is_striped(md, 5u);
@@ -558,7 +525,6 @@ static int op_run_qwen35_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// === Method 8: Qwen4-35B-A3B Hybrid MoE Layer (Dense Trunk on 4-HVX Hexagon, Top-8 Experts on ARM64) ===
 typedef struct {
     uint32_t is_full_attn;
     uint32_t pos;
@@ -580,11 +546,9 @@ typedef struct {
     float    rms_norm_eps;
     uint32_t slab_dsp_va;
     uint32_t state_dsp_va;
-    // HC Attn
     uint32_t hc_attn_norm_off;
     uint32_t hc_attn_down_qs_off, hc_attn_down_sc_off;
     uint32_t hc_attn_up_qs_off, hc_attn_up_sc_off;
-    // DeltaNet (is_full_attn == 0)
     uint32_t qkv_gate_qs_off, qkv_gate_sc_off;
     uint32_t beta_alpha_f32_off;
     uint32_t ssm_out_qs_off, ssm_out_sc_off;
@@ -594,7 +558,6 @@ typedef struct {
     uint32_t ssm_norm_off;
     uint32_t state_conv_off;
     uint32_t state_s_off;
-    // Full Attn (is_full_attn == 1)
     uint32_t q_qs_off, q_sc_off;
     uint32_t k_qs_off, k_sc_off;
     uint32_t v_qs_off, v_sc_off;
@@ -603,19 +566,14 @@ typedef struct {
     uint32_t k_norm_off;
     uint32_t kv_k_off;
     uint32_t kv_v_off;
-    // HC FFN
     uint32_t hc_ffn_norm_off;
     uint32_t hc_ffn_down_qs_off, hc_ffn_down_sc_off;
     uint32_t hc_ffn_up_qs_off, hc_ffn_up_sc_off;
-    // Router (exact F32) + Shared Expert
     uint32_t router_f32_off;
     uint32_t shexp_gate_inp_off;
     uint32_t shexp_gate_qs_off, shexp_gate_sc_off;
     uint32_t shexp_up_qs_off, shexp_up_sc_off;
     uint32_t shexp_down_qs_off, shexp_down_sc_off;
-    // Sub-3-bit Q3/Q2 + Hadamard extensions:
-    // mat_dtypes: 2 bits/slot (0=Q4,1=Q3,2=Q2_G32,3=Q2_G64) for slots 0=qkv_gate/q, 1=k, 2=v, 3=ssm_out/o, 4=shexp_gate, 5=shexp_up, 6=shexp_down
-    // had_log2_pack: 4 bits/group: [3:0]=in, [7:4]=out, [11:8]=shexp_in, [15:12]=shexp_down
     uint32_t mat_dtypes;
     uint32_t had_log2_pack;
     uint32_t qkv_gate_hi_off;
@@ -627,19 +585,12 @@ typedef struct {
     uint32_t shexp_gate_hi_off;
     uint32_t shexp_up_hi_off;
     uint32_t shexp_down_hi_off;
-    // Generic MoE extensions (0 for Qwen4-35B -> bit-identical legacy behavior):
-    //   bit 0: standard 1-stream residual (hc_count==1, skip HC down/up mix)
-    //   bit 1: Zero-Shuffle Vhf FP16 head-major KV cache
-    //   bit 2: skip Q/K RMSNorm (qk_norm == false)
-    //   bit 3: ungated attention (attn_q rows = q_dim, no sigmoid gate)
-    //   bit 4: sigmoid + bias router with normalized weights * routed_scaling
-    //   bit 5: shared expert has no scalar sigmoid gate (sh_scale = 1.0)
     uint32_t layer_flags;
-    float    attention_scale;    // 0 -> fallback 1/sqrt(head_dim)
-    uint32_t router_bias_f32_off;// offset of f32[num_experts] bias (0 if none)
-    float    routed_scaling;     // multiplier on normalized chosen weights (0 -> 1.0)
-    float    router_norm_eps;    // epsilon added to chosen weight sum before dividing
-    uint32_t layer_idx;          // global layer index (for aux-hidden tap; formerly _pad_moe)
+    float    attention_scale;
+    uint32_t router_bias_f32_off;
+    float    routed_scaling;
+    float    router_norm_eps;
+    uint32_t layer_idx;
 } qwen4_layer_desc_t;
 _Static_assert(sizeof(qwen4_layer_desc_t) == 312, "qwen4_layer_desc_t ABI size mismatch with Rust Qwen4LayerDesc");
 

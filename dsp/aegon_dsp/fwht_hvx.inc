@@ -1,27 +1,6 @@
-// ============================================================================
-// Pure-HVX Fast Walsh-Hadamard Transform (FWHT) for Hexagon v75 (128B HVX)
-//
-// Implements the canonical normalized block-diagonal Sylvester FWHT (B = 64, 128)
-// matching aegon_core::quant::fwht_inplace:
-//   for h in [1, 2, 4, ..., B/2]:
-//     for i in (0..B).step_by(2*h):
-//       for j in i..i+h:
-//         (a, b) = (x[j], x[j+h]); x[j] = a + b; x[j+h] = a - b;
-//   multiply all by 1 / sqrt(B).
-//
-// Mathematical key (zero VTCM / zero LUT / 2 HVX regs for B=64):
-//   Let (v0, v1) hold x[0..63] (index bits (reg, l4, l3, l2, l1, l0)).
-//   Each Q6_W_vdeal_VVR(v1, v0, -4) rotates the 6-bit index right by 1,
-//   splitting even/odd along bit s into (lo, hi) for stage s = 0..5.
-//   After all 6 stages, 6 right-rotations restore exact canonical order!
-//   B = 128 runs two 64-element unscaled transforms on (v0, v1) and (v2, v3),
-//   followed by the h=64 stage across (v0, v2) and (v1, v3) with 1/sqrt(128).
-// ============================================================================
-
 #ifndef AEGON_FWHT_HVX_INC
 #define AEGON_FWHT_HVX_INC
 
-// 64-element unscaled canonical Sylvester FWHT in 2 HVX registers (6 stages).
 static __attribute__((always_inline)) inline void hvx_fwht64_unscaled(
     HVX_Vector *v0_io, HVX_Vector *v1_io
 ) {
@@ -34,18 +13,17 @@ static __attribute__((always_inline)) inline void hvx_fwht64_unscaled(
         a = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(_e, _o)); \
         b = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(_e, _o)); \
     } while (0)
-    AEGON_FWHT_STAGE(); // h = 1  (bit 0)
-    AEGON_FWHT_STAGE(); // h = 2  (bit 1)
-    AEGON_FWHT_STAGE(); // h = 4  (bit 2)
-    AEGON_FWHT_STAGE(); // h = 8  (bit 3)
-    AEGON_FWHT_STAGE(); // h = 16 (bit 4)
-    AEGON_FWHT_STAGE(); // h = 32 (bit 5)
+    AEGON_FWHT_STAGE();
+    AEGON_FWHT_STAGE();
+    AEGON_FWHT_STAGE();
+    AEGON_FWHT_STAGE();
+    AEGON_FWHT_STAGE();
+    AEGON_FWHT_STAGE();
     #undef AEGON_FWHT_STAGE
     *v0_io = a;
     *v1_io = b;
 }
 
-// Normalized B = 64 FWHT (scale = 1/sqrt(64) = 0.125f, exact power of 2).
 static __attribute__((always_inline)) inline void hvx_fwht64_pair(
     HVX_Vector *v0_io, HVX_Vector *v1_io
 ) {
@@ -55,7 +33,6 @@ static __attribute__((always_inline)) inline void hvx_fwht64_pair(
     *v1_io = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(*v1_io, v_sc));
 }
 
-// Normalized B = 128 FWHT (scale = 1/sqrt(128) = 0.08838834764831845f) in 4 HVX regs.
 static __attribute__((always_inline)) inline void hvx_fwht128_quad(
     HVX_Vector *v0_io, HVX_Vector *v1_io, HVX_Vector *v2_io, HVX_Vector *v3_io
 ) {
@@ -76,7 +53,6 @@ static __attribute__((always_inline)) inline void hvx_fwht128_quad(
     *v3_io = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(d1, v_sc));
 }
 
-// Convenience: rotate 128 floats (4 HVX vectors) according to had_log2 (0, 6, or 7).
 static __attribute__((always_inline)) inline void hvx_fwht_apply4(
     HVX_Vector *v0, HVX_Vector *v1, HVX_Vector *v2, HVX_Vector *v3, uint32_t had_log2
 ) {
@@ -88,8 +64,6 @@ static __attribute__((always_inline)) inline void hvx_fwht_apply4(
     }
 }
 
-// Standalone 4-HVX FWHT worker slice (for Method 20 bench / oracle).
-// Supports src == dst (in-place) or out-of-place, cols % (1 << had_log2) == 0, batch >= 1.
 #ifndef AEGON_HVX_HOST_EMU
 __attribute__((noinline))
 static void run_fwht_slice(uint32_t tid) {
@@ -161,6 +135,6 @@ static void run_fwht_slice(uint32_t tid) {
         }
     }
 }
-#endif // AEGON_HVX_HOST_EMU
+#endif
 
-#endif // AEGON_FWHT_HVX_INC
+#endif

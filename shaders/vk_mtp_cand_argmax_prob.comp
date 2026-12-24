@@ -1,8 +1,5 @@
 #version 450
 
-// Deterministic argmax + top-1 softmax probability over candidate scores.
-// Single 64-thread workgroup, no subgroup ops, full f32.
-// Writes next token to tok_buf[step + 1], plus out_ids[step] and out_probs[step].
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer CandBuf { uint cand_buf[]; };

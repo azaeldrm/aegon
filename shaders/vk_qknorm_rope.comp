@@ -1,9 +1,5 @@
 #version 450
 
-// Per-head Q/K RMSNorm + partial half-split RoPE + optional Q-gate split + KV cache write.
-// Dispatch: workgroup.x = 0..(n_heads + n_kv - 1)
-//   - head < n_heads: processes Q (from q_gate if split_gate!=0, else contiguous Q)
-//   - head >= n_heads: processes K (and writes K + V into KV cache slot!)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf    { float in_buf[]; };
@@ -15,24 +11,24 @@ layout(push_constant) uniform Push {
     uint n_heads;
     uint n_kv;
     uint hd;
-    uint rope_angles;      // number of (x0, x1) pairs rotated (rotary_dim/2)
-    uint rope_pair_stride; // offset from x0 to x1 (rotary_dim/2 for Qwen; hd/2 for Gemma 4)
-    uint rope_denom;       // exponent denominator (rotary_dim for Qwen; hd for Gemma 4)
+    uint rope_angles;
+    uint rope_pair_stride;
+    uint rope_denom;
     uint q_in_off;
     uint k_in_off;
     uint v_in_off;
     uint q_out_off;
-    uint gate_out_off; // 0xFFFFFFFF = no gate split
+    uint gate_out_off;
     uint q_norm_off;
     uint k_norm_off;
     uint kv_k_off;
     uint kv_v_off;
     uint kv_slot;
     uint kv_stride;
-    uint pos;          // bit 31 = 0: scalar pos; bit 31 = 1: M-RoPE table float offset in in_buf
+    uint pos;
     float rope_theta;
     float eps;
-    uint norm_v;       // 1 for Gemma 4 v_norm (unit-weight RMSNorm on V), 0 otherwise
+    uint norm_v;
 } pc;
 
 shared float s_vec[512];
@@ -61,7 +57,6 @@ void main() {
     }
 
     if (wg < pc.n_heads) {
-        // Process Q head (and copy gate if split_gate)
         uint src_base = (pc.gate_out_off != 0xFFFFFFFFu)
             ? (pc.q_in_off + wg * hd * 2u)
             : (pc.q_in_off + wg * hd);
@@ -114,7 +109,6 @@ void main() {
     } else {
         uint kh = wg - pc.n_heads;
         if (kh >= pc.n_kv) return;
-        // 1. Optional K norm + RoPE -> kv_k[slot]
         uint k_src = pc.k_in_off + kh * hd;
         if (pc.k_norm_off != 0xFFFFFFFFu) {
             float ss = 0.0;
@@ -157,7 +151,6 @@ void main() {
             kv_buf[k_dst + d] = s_vec[d];
         }
 
-        // 2. V (with optional unit-weight RMSNorm for Gemma 4) -> kv_v[slot]
         uint v_src = pc.v_in_off + kh * hd;
         uint v_dst = pc.kv_v_off + pc.kv_slot * pc.kv_stride + kh * hd;
         if (pc.norm_v != 0u) {

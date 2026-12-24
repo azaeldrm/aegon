@@ -1,16 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Fused Online FWHT Rotation (B = 64 or 128) + Q8_G32 Activation Quantizer for hardware DP4A GEMM!
-// Eliminates the extra FWHT dispatch, barrier, and FP32 DRAM round-trip for rotated prefill/verify inputs.
-//   - 1 workgroup (64 threads) processes 1 Hadamard block:
-//       * had_log2 == 6 (B = 64):  1 element/thread -> 2 Q8_G32 groups
-//       * had_log2 == 7 (B = 128): 2 elements/thread -> 4 Q8_G32 groups
-//   - Zero-LDS, zero-barrier on 64-wide wavefronts (Adreno 750); 1-stage LDS on wave32 (NVIDIA);
-//     general LDS fallback for narrower subgroups (Mali 16 / Lavapipe)
-//   - Output layout matches vk_quant_act.comp bit-for-bit:
-//       * q_out[grp * 8 + 0..7] = 32 packed int8 values
-//       * meta_out[grp] = vec2(scale, -8.0 * float(sum_q8) * scale)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer XBuf  { float x_in[]; };
@@ -18,11 +8,11 @@ layout(std430, set = 0, binding = 1) writeonly buffer QBuf { uint q_out[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer MBuf { vec2 meta_out[]; };
 
 layout(push_constant) uniform Push {
-    uint total_blocks; // total_elems >> had_log2
+    uint total_blocks;
     uint x_f32_off;
     uint q_word_off;
     uint meta_vec2_off;
-    uint had_log2;     // 6 (B=64) or 7 (B=128)
+    uint had_log2;
 } pc;
 
 const float INV_SQRT_64  = 0.125;

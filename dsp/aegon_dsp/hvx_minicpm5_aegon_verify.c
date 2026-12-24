@@ -1,17 +1,3 @@
-// Host HVX-emulated end-to-end verification harness for GqaDense-MoE (MiniCPM5-15B)
-// in the new 4 KiB-aligned .aegon 2D expert layout (all Q2_G64, all Q3_G32, and mixed
-// Q2_G64/Q3_G32 with per-layer Hadamard rotation had_log2=6, layer 0 dense, top-16 of 160).
-//
-// Exercises the production Hexagon v75 DSP skeleton (`dsp/aegon_dsp/aegon_dsp_skel.c`) across:
-//   1. Single-token decode (Method 7 dense L0 + Method 8 + fused Method 9 + Method 3 lm_head)
-//   2. Split hit/miss StepLink decode (Method 27 serving Method 14 + Method 15 with per-slot
-//      sync_len_128 across small Q2_G64 and large Q3_G32 slots, verified by AEGON_TEST_DCACHE_HOOK)
-//   3. StepLink pause + speculative verify B=4 (Method 12 + Method 16 + Method 10) + rollback
-//   4. Batched prefill B=6 (Method 12 + Method 16, hit/miss chunks)
-//   5. Large-batch prefill B=20 (Method 12 + Method 16, 20 x top-16 across 160 experts)
-//
-// Outputs decode logits to a file for cross-checking against the Rust CPU oracle (aegon-cpu).
-
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,7 +56,6 @@ static void aegon_test_dcache_clean_hook(const void *addr, uint32_t len) {
         }
     }
     if (!matched) {
-        // StepLink also cleans its own mailbox (cmd/stats/done_seq); ignore mailbox addresses.
     }
     pthread_mutex_unlock(&g_dcache_probe_mu);
 }
@@ -125,7 +110,7 @@ typedef struct {
     uint32_t n_tokens;
     uint32_t n_long_tokens;
     uint32_t exps_had_log2;
-    uint32_t moe_mode; // 3=Q2_G64, 4=Q3_G32, 5=MIXED
+    uint32_t moe_mode;
     uint32_t dense_slab_bytes;
     uint32_t moe_slab_bytes;
     uint32_t state_bytes;
@@ -152,10 +137,10 @@ typedef struct {
     uint8_t               *dense_slab;
     qwen4_layer_desc_t    *moe_descs;
     uint8_t               *moe_slab;
-    exp_slot_t            *experts; // [n_moe_layers * num_experts]
+    exp_slot_t            *experts;
     float                 *final_norm;
     uint8_t               *lm_head;
-    float                 *embds;   // [n_long_tokens * hs]
+    float                 *embds;
     uint8_t               *state_buf;
     float                 *inv_freq;
 } fixture_t;
@@ -326,9 +311,6 @@ static int run_lm_head_dsp(const fixture_t *F, uint32_t batch, const float *h_b,
     return rc;
 }
 
-// ============================================================================
-// Live StepLink (Method 27) thread helper matching production StepLink
-// ============================================================================
 typedef struct {
     step_link_t *mem;
     uint32_t     dsp_va;
@@ -430,7 +412,6 @@ static int live_link_post_wait(
     return -3;
 }
 
-// Run 1 token: Method 7 (layer 0 dense) + Method 8/9 (or split StepLink Method 14/15) + Method 3 (lm_head).
 static int run_single_token(
     const fixture_t *F,
     uint32_t pos,
@@ -448,7 +429,6 @@ static int run_single_token(
     float *h_out = (float *)calloc(hs, sizeof(float));
     memcpy(h, F->embds + (size_t)tok_idx * hs, (size_t)hs * sizeof(float));
 
-    // Layer 0 dense via Method 7
     if (link) {
         int prc = live_link_pause(link);
         if (prc != 0) { free(h); free(h_out); return prc; }
@@ -470,13 +450,11 @@ static int run_single_token(
     if (rc != 0) { free(h); free(h_out); return rc; }
     memcpy(h, h_out, (size_t)hs * sizeof(float));
 
-    // MoE layers 1..n_moe_layers
     qwen4_route_out_t route, next_route;
     memset(&route, 0, sizeof(route));
     memset(&next_route, 0, sizeof(next_route));
     uint64_t stats[4] = {0};
 
-    // Method 8 for first MoE layer
     qwen4_layer_desc_t ld0 = F->moe_descs[0];
     ld0.pos = pos;
     ld0.state_dsp_va = (uint32_t)(uintptr_t)F->state_buf;
@@ -507,8 +485,6 @@ static int run_single_token(
             rc = aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(9, 2, 3), m9);
             if (rc != 0) { free(h); free(h_out); return rc; }
         } else {
-            // Split top-16 into alternating hits (even k -> Method 14) and misses (odd k -> Method 15)
-            // over StepLink with per-slot sync_len_128 + dcache bounds check!
             uint32_t hit_eids[16], miss_eids[16];
             float hit_w[16], miss_w[16];
             uint8_t hit_slots[16], miss_slots[16];
@@ -591,14 +567,13 @@ static int run_single_token(
     return rc;
 }
 
-// Run a batched chunk of `batch` tokens at `pos0` (Method 12 dense L0 + Method 16 MoE + optional Method 10 lm_head).
 static int run_batch_tokens(
     const fixture_t *F,
     uint32_t pos0,
     uint32_t tok0,
     uint32_t batch,
     int split_hit_miss_chunks,
-    float *logits_b_out // if non-NULL: [batch * vocab]
+    float *logits_b_out
 ) {
     uint32_t hs = F->hdr.hs;
     uint32_t top_k = F->hdr.top_k;
@@ -610,7 +585,6 @@ static int run_batch_tokens(
         fill_rope_aux(F, pos0 + t, aux_b + (size_t)t * 128u);
     }
 
-    // Layer 0 dense via Method 12
     qwen35_slab_desc_t sd = F->dense_desc;
     sd.pos = pos0;
     sd.state_dsp_va = (uint32_t)(uintptr_t)F->state_buf;
@@ -632,7 +606,6 @@ static int run_batch_tokens(
     memset(routes, 0, sizeof(routes));
     uint64_t stats[4] = {0};
 
-    // Method 16 op_code=0 for first MoE layer
     qwen4_prefill_desc_t tdesc;
     memset(&tdesc, 0, sizeof(tdesc));
     tdesc.op_code = 0u;
@@ -692,7 +665,6 @@ static int run_batch_tokens(
         float dummy_h = 0.0f;
 
         if (split_at < n_groups) {
-            // Chunk 1: prequant + first half of groups
             qwen4_prefill_desc_t d1 = make_prefill_moe_desc(F, rel, pos0, batch, split_at, 1u, 0);
             remote_arg a1[4];
             a1[0].buf.pv = &d1;      a1[0].buf.nLen = sizeof(d1);
@@ -702,7 +674,6 @@ static int run_batch_tokens(
             rc = aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(16, 2, 2), a1);
             if (rc != 0) break;
 
-            // Chunk 2: remaining groups + inject + optional fuse next / return h_out
             uint32_t rem = n_groups - split_at;
             uint32_t f2 = 2u | (!can_fuse_next ? 4u : 0u);
             qwen4_prefill_desc_t d2 = make_prefill_moe_desc(F, rel, pos0, batch, rem, f2, can_fuse_next);
@@ -833,7 +804,6 @@ int main(int argc, char **argv) {
         F.inv_freq[i] = 1.0f / powf(F.hdr.rope_theta, (float)(2u * i) / (float)F.hdr.rotary_dim);
     }
 
-    // Init persistent 4-HVX pool + 8 MB VTCM (Method 2)
     uint32_t init_in[3] = { 4u, 8u * 1024u * 1024u, 0u };
     uint64_t init_out[4] = {0};
     remote_arg ipra[2];
@@ -852,7 +822,6 @@ int main(int argc, char **argv) {
     float *verify_logits = (float *)calloc(4u * vocab, sizeof(float));
     float *prefill_logits = (float *)calloc((size_t)n_tok * vocab, sizeof(float));
 
-    // 1. Single-token decode (Method 7 + Method 8 + fused Method 9 + Method 3)
     memset(F.state_buf, 0, F.hdr.state_bytes);
     for (uint32_t t = 0u; t < n_tok; t++) {
         rc = run_single_token(&F, t, t, 0, NULL, decode_logits + (size_t)t * vocab);
@@ -862,7 +831,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    // 2. Split hit/miss + StepLink (Method 27 serving Method 14 + Method 15 with per-slot sync_len_128)
     live_link_t link;
     live_link_init(&link);
     memset(F.state_buf, 0, F.hdr.state_bytes);
@@ -882,7 +850,6 @@ int main(int argc, char **argv) {
         return 31;
     }
 
-    // 3. StepLink pause + Speculative Verify B=4 (Method 12 + Method 16 + Method 10) + Rollback (keep=2)
     memset(F.state_buf, 0, F.hdr.state_bytes);
     for (uint32_t t = 0u; t < 2u; t++) {
         rc = run_single_token(&F, t, t, 1, &link, NULL);
@@ -910,7 +877,6 @@ int main(int argc, char **argv) {
         live_link_destroy(&link);
         return 43;
     }
-    // Roll back pos from 6 -> 4 (keep=2 of 4), then decode tokens 4 & 5 via StepLink!
     float *rb_logits = (float *)calloc(2u * vocab, sizeof(float));
     for (uint32_t t = 4u; t < 6u; t++) {
         rc = run_single_token(&F, t, t, 1, &link, rb_logits + (size_t)(t - 4u) * vocab);
@@ -929,7 +895,6 @@ int main(int argc, char **argv) {
     }
     live_link_destroy(&link);
 
-    // 4. Batched prefill B=n_tokens (6) with hit/miss chunk split -> 0-bit exact match!
     memset(F.state_buf, 0, F.hdr.state_bytes);
     rc = run_batch_tokens(&F, 0u, 0u, n_tok, 1, prefill_logits);
     if (rc != 0) {
@@ -942,7 +907,6 @@ int main(int argc, char **argv) {
         return 51;
     }
 
-    // 5. Large-batch prefill B=n_long_tokens (20, 20 x top-16 across 160 experts)
     if (F.hdr.n_long_tokens > n_tok && F.hdr.n_long_tokens <= Q4_PREFILL_MAX_B) {
         uint32_t nl = F.hdr.n_long_tokens;
         float *long_dec_last = (float *)calloc(vocab, sizeof(float));
@@ -973,7 +937,6 @@ int main(int argc, char **argv) {
         free(long_pre_all);
     }
 
-    // Write decode logits to output file for Rust CPU-oracle comparison.
     FILE *of = fopen(out_path, "wb");
     if (!of) {
         fprintf(stderr, "failed to open output %s\n", out_path);

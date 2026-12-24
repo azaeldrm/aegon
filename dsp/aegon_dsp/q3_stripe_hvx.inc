@@ -1,39 +1,3 @@
-// ============================================================================
-// Pure-HVX 2-Way Striped Q3_G32 Matrix-Multiply Kernels (B = 1..32)
-// ============================================================================
-//
-// Weight layout (0 extra bytes vs plain Q3_G32; scales untouched):
-//   For cols >= 512, cols % 512 == 0:
-//     n_g16   = cols / 512      (number of 16-group = 512-weight blocks per row)
-//     n_blk32 = n_g16 / 2       (number of 32-group = 1024-weight blocks per row)
-//     has_t16 = n_g16 & 1       (optional trailing 16-group = 512-weight tail)
-//
-//   Each 32-group block (256 B lo2 = 64 u32, 128 B hi1 = 64 u16):
-//     Plain Q3_G32 stores 2 consecutive 16-group blocks (g = 0..31, word w in {0,1}):
-//       src_lo2_u32[g * 2 + w],  src_hi1_u16[g * 2 + w]
-//     Striped Q3_G32 transposes word-index to outer dimension:
-//       dst_lo2_u32[w * 32 + g] = src_lo2_u32[g * 2 + w]   (vec 0 = w0, vec 1 = w1)
-//       dst_hi1_u16[w * 32 + g] = src_hi1_u16[g * 2 + w]   (lo half = w0, hi half = w1)
-//     So hvx_q3_unpack_hi1(H_striped, v_0f) yields .lo = hb for lo2[0] and
-//     .hi = hb for lo2[1] with zero extra shuffles.
-//
-//   Optional 16-group tail (128 B lo2 = 32 u32, 64 B hi1 = 32 u16):
-//     dst_lo2_u32[w * 16 + g] = src_lo2_u32[g * 2 + w]     (g in 0..15, w in 0..1)
-//     dst_hi1_u16[w * 16 + g] = src_hi1_u16[g * 2 + w]     (g in 0..15, w in 0..1)
-//     Across any 2 consecutive rows (r0, r1), hi1 is an exact integer number of
-//     128B vectors (5 for cols=2560, 3 for cols=1536) and hvx_q3_unpack_hi1
-//     splits them with zero valign.
-//
-// Activation layout (in-place in xb_q3_vtcm, same byte stride XB_Q3_STRIDE_BYTES):
-//   Each 32-group block (8 vecs): 4 quarters of w0 (g=0..31), then 4 quarters of w1.
-//   Optional 16-group tail (4 vecs): 4 quarters of [w0(g=0..15) | w1(g=0..15)].
-//
-// Stack discipline:
-//   All 32-row accumulator/scale/activation buffers live in caller-provided
-//   128B-aligned static per-thread `q3st_thr_scratch_t` so the deepest worker
-//   stack stays well below 4 KB.
-// ============================================================================
-
 #ifndef AEGON_Q3_STRIPE_HVX_INC
 #define AEGON_Q3_STRIPE_HVX_INC
 
@@ -51,10 +15,6 @@
 #define Q3ST_BARRIER_PTR3(a, b, c) do { (void)(a); (void)(b); (void)(c); } while (0)
 #define Q3ST_BARRIER_PTR4(a, b, c, d) do { (void)(a); (void)(b); (void)(c); (void)(d); } while (0)
 #endif
-
-// ============================================================================
-// 1. Scalar Load-Time Weight Rearrangement (In-Place Safe, Scales Untouched)
-// ============================================================================
 
 static inline void q3_stripe_rearrange_row(
     uint8_t *dst_lo2, uint8_t *dst_hi1,
@@ -121,10 +81,6 @@ static inline void q3_stripe_rearrange_weights(
     }
 }
 
-// ============================================================================
-// 2. HVX Activation Transpose Helpers (Plain g16 -> Striped blk32 / tail16)
-// ============================================================================
-
 static __attribute__((always_inline)) inline void q3st_transpose_blk32(
     const HVX_Vector *src_g16_a, const HVX_Vector *src_g16_b, HVX_Vector *dst_8
 ) {
@@ -158,10 +114,6 @@ static inline void q3st_transpose_token_from_q3(
         q3st_transpose_tail16(sv + n_blk32 * 8u, dv + n_blk32 * 8u);
     }
 }
-
-// ============================================================================
-// 3. Shared HVX Folding & Safe Tail-Load Helpers
-// ============================================================================
 
 static __attribute__((always_inline)) inline HVX_Vector q3st_fold32(HVX_Vector s0, HVX_Vector s1) {
     HVX_VectorPair p = Q6_W_vdeal_VVR(s1, s0, -32);
@@ -227,44 +179,36 @@ static __attribute__((always_inline)) inline HVX_Vector q3st_load_partial_safe(
 
 #define Q3ST_SUB2X(d, xs) Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw((d), (d)), (xs))
 
-// ============================================================================
-// 4. Per-Thread Static Scratch Struct (128B aligned, keeps worker stack < 4 KB)
-// ============================================================================
-
 typedef struct __attribute__((aligned(128))) {
-    HVX_Vector sb_meta[16];     // [0..3]: x_sum_lo, [4..7]: x_sc_lo, [8..11]: x_sum_hi, [12..15]: x_sc_hi
-    HVX_Vector xt_tail[16];     // [0..15]: 4 quarters x 4 tokens (q0[t0..3], q1[t0..3], q2[t0..3], q3[t0..3])
-    HVX_Vector tail_meta[6];    // [0..3]: x_sum_t_dup2[0..3], [4]: x_sc_t01, [5]: x_sc_t23
-    const HVX_Vector *xt_p8[4]; // xt[t] + 8 ([-8..+7] covers j=0..3 x 4 quarters = 16 vecs)
+    HVX_Vector sb_meta[16];
+    HVX_Vector xt_tail[16];
+    HVX_Vector tail_meta[6];
+    const HVX_Vector *xt_p8[4];
 } q3st_act4_t;
 
 typedef struct __attribute__((aligned(128))) {
-    HVX_Vector sb_meta[8];      // [0..1]: x_sum_lo, [2..3]: x_sc_lo, [4..5]: x_sum_hi, [6..7]: x_sc_hi
-    HVX_Vector xt_tail[8];      // [0..7]: 4 quarters x 2 tokens (q0[t0..1], q1[t0..1], q2[t0..1], q3[t0..1])
-    HVX_Vector tail_meta[3];    // [0..1]: x_sum_t_dup2[0..1], [2]: x_sc_t01
-    const HVX_Vector *xt_p8[2]; // xt[t] + 8
+    HVX_Vector sb_meta[8];
+    HVX_Vector xt_tail[8];
+    HVX_Vector tail_meta[3];
+    const HVX_Vector *xt_p8[2];
 } q3st_act2_t;
 
 typedef struct __attribute__((aligned(128))) {
-    HVX_Vector sb_meta[4];      // [0]: x_sum_lo, [1]: x_sc_lo, [2]: x_sum_hi, [3]: x_sc_hi
-    HVX_Vector xt_tail[4];      // [0..3]: 4 quarters of tail16
-    HVX_Vector tail_meta[2];    // [0]: x_sum_t_dup2, [1]: x_sc_t_dup4
-    const HVX_Vector *xt_p8;    // xt + 8
+    HVX_Vector sb_meta[4];
+    HVX_Vector xt_tail[4];
+    HVX_Vector tail_meta[2];
+    const HVX_Vector *xt_p8;
 } q3st_act1_t;
 
 typedef struct __attribute__((aligned(128))) {
-    HVX_Vector s_buf[4][16];    // 8 KB
-    HVX_Vector wsa[48];         // 6 KB
+    HVX_Vector s_buf[4][16];
+    HVX_Vector wsa[48];
     union {
         q3st_act4_t a4;
         q3st_act2_t a2;
         q3st_act1_t a1;
-    } act;                      // ~5 KB
+    } act;
 } q3st_thr_scratch_t;
-
-// ============================================================================
-// 5. Core Q3 3-Bit Unpack + Dot Macros (2x4, 2x2, 4x1)
-// ============================================================================
 
 #define Q3ST_DOT24_Q01_FIRST(P0, HB0, P1, HB1, XOFF) do { \
     HVX_Vector _h0_1 = Q6_Vb_vadd_VbVb((HB0), (HB0)); \
@@ -448,10 +392,6 @@ typedef struct __attribute__((aligned(128))) {
     d3 = Q6_Vw_vrmpyacc_VwVubVb(d3, _w2, _x2); d3 = Q6_Vw_vrmpyacc_VwVubVb(d3, _w3, _x3); \
 } while (0)
 
-// ============================================================================
-// 6. Dedicated cols == 2560 Kernels (B=4 2x4, B=2 2x2, B=1 4x1 + Remainder)
-// ============================================================================
-
 static __attribute__((always_inline)) inline void q3st_2560_unpack_scales32(
     const HVX_Vector * __restrict scv, HVX_Vector * __restrict wsa,
     HVX_Vector v_m0, HVX_Vector v_m1, HVX_Vector v_m2, HVX_Vector v_m3
@@ -507,7 +447,6 @@ static void q3st_2560_2x4_blk32(
     for (uint32_t blk = 0u; blk < n_blocks32; blk++) {
         q3st_2560_unpack_scales32(scv, wsa, v_m0, v_m1, v_m2, v_m3);
 
-        // Phase order Half 0 -> Tail -> Half 1 keeps only 4 live QF32 regs across phases!
         Q3ST_NO_UNROLL
         for (uint32_t g2 = 0u; g2 < 16u; g2++) {
             const HVX_Vector *q0 = qv + g2 * 10u;
@@ -769,7 +708,6 @@ static void q3st_2560_4x1_blk32(
             const HVX_Vector *hp = hv + g4 * 10u;
             HVX_Vector d0, d1, d2, d3;
 
-            // Half 0 (j=0..1)
             HVX_VectorPair u0 = hvx_q3_unpack_hi1(hp[0], v_0f);
             HVX_VectorPair u2 = hvx_q3_unpack_hi1(hp[2], v_0f);
             HVX_VectorPair u3 = hvx_q3_unpack_hi1(hp[3], v_0f);
@@ -788,7 +726,6 @@ static void q3st_2560_4x1_blk32(
             HVX_Vector q1_v = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(ql), v_zero), v_zero);
             Q3ST_BARRIER_PTR4(q0, q1, q2, q3);
 
-            // Tail (j=4)
             HVX_VectorPair u4 = hvx_q3_unpack_hi1(hp[4], v_0f);
             HVX_VectorPair u9 = hvx_q3_unpack_hi1(hp[9], v_0f);
             HVX_Vector hb_r1_b1w1 = Q6_V_lo_W(u4), hb_r3_b1w1 = Q6_V_lo_W(u9);
@@ -807,7 +744,6 @@ static void q3st_2560_4x1_blk32(
             }
             Q3ST_BARRIER_PTR4(q0, q1, q2, q3);
 
-            // Half 1 (j=2..3)
             HVX_VectorPair u1 = hvx_q3_unpack_hi1(hp[1], v_0f);
             HVX_VectorPair u6 = hvx_q3_unpack_hi1(hp[6], v_0f);
             Q3ST_DOT41_STEP_FIRST(q0[2], Q6_V_lo_W(u1), q1[2], hb_r1_b1w0, q2[2], Q6_V_lo_W(u6), q3[2], hb_r3_b1w0, xt0, 0);
@@ -903,10 +839,6 @@ static void q3st_2560_rem(
     }
 }
 
-// ============================================================================
-// 7. Dedicated cols == 2048 Kernels (B=4 2x4, B=2 2x2, B=1 4x1 + Remainder)
-// ============================================================================
-
 __attribute__((noinline))
 static void q3st_2048_2x4_blk32(
     const HVX_Vector * __restrict qv,
@@ -942,7 +874,6 @@ static void q3st_2048_2x4_blk32(
             HVX_Vector ws_hi = Q6_V_hi_W(wsp);
             HVX_Vector d00, d01, d02, d03, d10, d11, d12, d13;
 
-            // Half 0 (j=0..1)
             HVX_VectorPair u0 = hvx_q3_unpack_hi1(hp[0], v_0f);
             HVX_VectorPair u2 = hvx_q3_unpack_hi1(hp[2], v_0f);
             {
@@ -965,7 +896,6 @@ static void q3st_2048_2x4_blk32(
             }
             Q3ST_BARRIER_PTR2(q0, q1);
 
-            // Half 1 (j=2..3)
             HVX_VectorPair u1 = hvx_q3_unpack_hi1(hp[1], v_0f);
             HVX_VectorPair u3 = hvx_q3_unpack_hi1(hp[3], v_0f);
             {
@@ -1175,14 +1105,6 @@ static void q3st_2048_rem(
         }
     }
 }
-
-// ============================================================================
-// 8. Dedicated cols == 1536 Kernels (B=4 2x4, B=2 2x2, B=1 4x1 + Remainder)
-// ============================================================================
-// 48 groups/row = 1 blk32 (groups 0..31) + 1 tail16 (groups 32..47).
-// Scales: 96 B/row -> 4 rows = 384 B = 3 exact aligned vectors sv[0..2] (0 over-read).
-// hi1: 192 B/row -> 2 rows = 384 B = 3 exact aligned vectors hp[0..2]:
-//   hp[0] -> (r0_b0_w0, r0_b0_w1), hp[1] -> (r0_t, r1_b0_w0), hp[2] -> (r1_b0_w1, r1_t).
 
 static __attribute__((always_inline)) inline void q3st_1536_unpack_scales32(
     const HVX_Vector * __restrict scv, HVX_Vector * __restrict wsa,
@@ -1524,7 +1446,6 @@ static void q3st_1536_rem(
             HVX_Vector dt_raw = hvx_q3_dot16(qr[2], Q6_V_lo_W(hpt), xt[8], xt[9], xt[10], xt[11], v_03, v_04, v_zero);
             HVX_VectorPair pt = Q6_W_vdeal_VVR(v_zero, dt_raw, -64);
             HVX_Vector dh = Q6_Vw_vadd_VwVw(Q6_V_lo_W(pt), Q6_V_hi_W(pt));
-            // dh[0..15] = dot(g=32..47), dh[16..31] = 0; xs_hi[16..31] == 0 (tail padded)
             dh = Q3ST_SUB2X(dh, xs_hi);
 
             HVX_Vector ws = q3st_load_partial_safe(sr, 96u);
@@ -1533,10 +1454,6 @@ static void q3st_1536_rem(
         }
     }
 }
-
-// ============================================================================
-// 9. Generic Fallback (Any cols >= 512, cols % 512 == 0, Guard-Page Safe)
-// ============================================================================
 
 __attribute__((noinline))
 static void q3st_generic_range(
@@ -1557,7 +1474,7 @@ static void q3st_generic_range(
     uint32_t n_g16      = cols >> 9;
     uint32_t n_sb64     = n_g16 >> 2;
     uint32_t rem_g16    = n_g16 & 3u;
-    uint32_t rem_sc_bytes = rem_g16 << 5; // 0, 32, 64, 96
+    uint32_t rem_sc_bytes = rem_g16 << 5;
 
     for (uint32_t t = 0u; t < batch; t++) {
         const HVX_Vector *xt = (const HVX_Vector *)(xb_base + (size_t)t * xb_stride);
@@ -1606,7 +1523,6 @@ static void q3st_generic_range(
                     dl = Q6_Vw_vadd_VwVw(dl, hvx_q3_dot16(qr[q_off + 1u], Q6_V_hi_W(hp0), xt[x_off + 4u], xt[x_off + 5u], xt[x_off + 6u], xt[x_off + 7u], v_03, v_04, v_zero));
                     dl = Q3ST_SUB2X(dl, xsum_v[n_sb64 * 2u + 0u]);
                 } else {
-                    // rem_g16 == 3
                     HVX_VectorPair hp0 = hvx_q3_unpack_hi1(hvx_load_unaligned(ht), v_0f);
                     HVX_VectorPair hpt = hvx_q3_unpack_hi1(q3st_load_partial_safe(ht + 128u, 64u), v_0f);
                     dl = hvx_q3_dot16(qr[q_off + 0u], Q6_V_lo_W(hp0), xt[x_off + 0u], xt[x_off + 1u], xt[x_off + 2u], xt[x_off + 3u], v_03, v_04, v_zero);
@@ -1623,10 +1539,6 @@ static void q3st_generic_range(
         }
     }
 }
-
-// ============================================================================
-// 10. Top-Level Striped Q3_G32 Range Core Dispatcher (B = 1..32)
-// ============================================================================
 
 static __attribute__((always_inline)) inline void q3st_pack_act4(
     q3st_act4_t * __restrict a4,
@@ -1769,7 +1681,6 @@ static void run_q3_stripe_gemm_batch_range_core(
     uint32_t hi1_stride = cols >> 3;
     uint32_t n_groups   = cols >> 5;
 
-    // Align r0 so lo2, hi1, and sc pointers are 128-byte aligned for blk32 fast paths
     uint32_t r_bulk = r0;
     while (r_bulk < r1 && (r_bulk - r0) < 4u) {
         uintptr_t p_lo = (uintptr_t)(lo2_base + (size_t)r_bulk * lo2_stride);
@@ -1801,8 +1712,6 @@ static void run_q3_stripe_gemm_batch_range_core(
         const HVX_Vector *scv = (const HVX_Vector *)(sc_base  + (size_t)r_bulk * n_groups);
         uint32_t t = 0u;
         if (cols == 2560u || cols == 1536u) {
-            // For cols=2560/1536, 2x4 (single hi1+scale unpack) beats 2x2+4x1 by ~17-23%,
-            // so route B=3 and any B%4==3 tail through 2x4 with slot 3 repeating tok2 and store_t3=0.
             while (t + 3u <= batch) {
                 uint32_t take_t = (t + 4u <= batch) ? 4u : 3u;
                 q3st_pack_act4(&scr->act.a4, xb_base, xb_stride, xb_sc, xb_sum_x7, t, take_t, cols);
@@ -1844,4 +1753,4 @@ static void run_q3_stripe_gemm_batch_range_core(
     }
 }
 
-#endif // AEGON_Q3_STRIPE_HVX_INC
+#endif

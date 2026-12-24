@@ -1,11 +1,5 @@
-// Striped Q3_G32 worker jobs.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// 128B-aligned per-thread scratchpad for striped Q3_G32 kernels (keeps worker stacks < 4 KB).
 static q3st_thr_scratch_t g_q3st_scratch[4] __attribute__((aligned(128)));
 
-// 4-thread HVX batched Q3_G32 activation quantization + 2-way word-stripe transpose
-// directly into xb_q3_vtcm (bit-identical scales & sum_x7 to run_quant_q3_batch_common).
 __attribute__((noinline))
 static void run_q3_stripe_quant_batch_slice(uint32_t tid) {
     const quant_job_t *qj = &g_ctx.quant_job;

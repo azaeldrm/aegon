@@ -1,15 +1,12 @@
 #version 450
 
-// Stage 2 of 2-stage deterministic argmax + online top-1 softmax probability.
-// Single 64-thread workgroup reducing num_blocks (<= 64) partial (max, tok, sum) triples.
-// Writes next token to tok_buf[step + 1], plus out_ids[step] and out_probs[step].
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer PartBuf { uint part[]; };
 layout(std430, set = 0, binding = 1) writeonly buffer OutBuf { uint out_buf[]; };
 
 layout(push_constant) uniform Push {
-    uint num_blocks; // <= 64
+    uint num_blocks;
     uint part_max_off;
     uint part_tok_off;
     uint part_sum_off;

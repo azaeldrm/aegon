@@ -1,6 +1,3 @@
-// Starting a matmul, quantize, norm or GLU job on all threads.
-// Part of aegon_dsp_skel.c, included there in order.
-
 static void dispatch_q4_gemv(const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols, uint32_t row_stride, float *out) {
     g_ctx.job_kind = JOB_KIND_GEMV;
     g_ctx.job.qs_all = qs_all;
@@ -78,7 +75,6 @@ static void dispatch_q4_gemv_top2_maybe_udma(
     dispatch_q4_gemv_top2_mode(qs_all, sc_all, rows, cols, out_top2, mode, UDMA_DEFAULT_TILE_CAP, NULL, NULL);
 }
 
-// Reusable Phase B entry point: automatically selects UDMA when globally enabled, probed OK, and not tripped.
 static void dispatch_q4_gemv_maybe_udma(
     const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
     uint32_t row_stride, float *out
@@ -831,8 +827,6 @@ static void dispatch_norm_fuse_b_ex(
     dispatch_current_job();
 }
 
-// Fast single-thread L1D-hot HVX pass: h = (h + [post_norm(add_src)]) * layer_scalar, returning sum(h^2).
-// Avoids intermediate norm_buf round-trips AND avoids extra worker-pool barriers when do_quant == 0!
 static float hvx_norm_res_scale_l1(
     float *h, const float *add_src, const float *post_nw,
     float eps, float layer_scalar, uint32_t cols, uint32_t need_ss
@@ -896,7 +890,6 @@ static float hvx_norm_res_scale_l1(
     return need_ss ? hvx_reduce_qf32_scalar(ss_h) : 0.0f;
 }
 
-// Fused decode [post_norm(add_src) -> h = (h + delta)*lsc] + [pre_norm(h)] + optional FWHT -> 4-thread quant (1 barrier!)
 static void dispatch_norm_res_quant_ex(
     float *h, const float *add_src, const float *post_nw,
     const float *pre_nw, float *norm_out,
@@ -905,14 +898,12 @@ static void dispatch_norm_res_quant_ex(
     float inv_post = 1.0f;
     float inv_pre = 1.0f;
     if (pre_nw) {
-        // Thread 0 fuses residual update + sum(h^2) in L1D, then 4 HVX threads run pre_norm + FWHT + quant in 1 barrier!
         float ss = hvx_norm_res_scale_l1(h, add_src, post_nw, eps, layer_scalar, cols, 1u);
         inv_pre = 1.0f / dsp_sqrtf(ss / (float)cols + eps);
         g_ctx.norm_rq_job.add_src = NULL;
         g_ctx.norm_rq_job.post_nw = NULL;
         g_ctx.norm_rq_job.layer_scalar = 1.0f;
     } else {
-        // No pre_nw: compute only inv_post (if post_nw) and let all 4 threads run post_norm+res+lsc+FWHT+quant in 1 barrier!
         if (add_src && post_nw) {
             uint32_t nv = cols >> 5;
             const HVX_Vector *av = (const HVX_Vector *)add_src;

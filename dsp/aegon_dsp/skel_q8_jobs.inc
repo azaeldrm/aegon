@@ -1,6 +1,3 @@
-// Q8_G32 worker jobs and MTP shortlist statistics.
-// Part of aegon_dsp_skel.c, included there in order.
-
 static void run_mtp_shortlist_stats_slice(uint32_t tid) {
     const float *vals = g_ctx.mtp_stats_job.vals;
     uint32_t count    = g_ctx.mtp_stats_job.count;
@@ -23,8 +20,6 @@ static void run_mtp_shortlist_stats_slice(uint32_t tid) {
     }
 }
 
-// 4-thread pure-HVX linear Q8_G32 activation quantization into g_ctx.x_q8 + g_ctx.x_sc_hf.
-// Optional fused GLU when src1 != NULL: qmask == 1 => SiLU(src0)*src1, qmask == 2 => GeLU(src0)*src1.
 __attribute__((noinline))
 static void run_quant_q8_slice(uint32_t tid) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -202,7 +197,6 @@ static void run_q8_gemv_udma_slice(uint32_t tid) {
     __atomic_fetch_or(&g_ctx.q8_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
-// Clustered 256-col Q8_G32 GEMV (Gemma 4 centroid-reordered candidate head: 32 x [128, 256]).
 __attribute__((noinline))
 static void run_q8_cluster256_slice(uint32_t tid) {
     uint32_t nt    = g_ctx.n_threads;

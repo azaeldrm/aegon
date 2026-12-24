@@ -1,9 +1,5 @@
 #version 450
 
-// Causal depthwise gated ShortConv (kernel in 2..=8: LFM2.5 k=3, LFM3 k=7) with register-resident
-// history shift, optional t=0 snapshot write, and replay-only rollback mode.
-// One thread per hidden channel (`gl_GlobalInvocationID.x`).
-// Bit-exact across decode (B=1), verify (B=2..8), and batched prefill (B=1..128).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf    { float in_buf[]; };
@@ -14,14 +10,14 @@ layout(std430, set = 0, binding = 4) buffer SnapBuf           { float snap_hist[
 
 layout(push_constant) uniform Push {
     uint hs;
-    uint kernel;     // 2..=8
-    uint in_off;     // f32 offset: BCx (stride 3*hs) in normal mode, saved u (stride hs) in replay mode
-    uint w_off;      // f32 offset: conv weights [hs, kernel]
-    uint hist_off;   // f32 offset: history [(kernel - 1), hs], oldest row first
-    uint out_off;    // f32 offset: output y (stride hs)
-    uint u_save_off; // f32 offset: optional saved u = B*x (stride hs), or 0xFFFFFFFF
+    uint kernel;
+    uint in_off;
+    uint w_off;
+    uint hist_off;
+    uint out_off;
+    uint u_save_off;
     uint batch;
-    uint flags;      // bit 0: save_snap (post t=0); bit 1: replay_only (shift saved u into hist)
+    uint flags;
 } pc;
 
 void main() {

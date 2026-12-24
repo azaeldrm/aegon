@@ -1,10 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Lossless native GGUF Q4_K GEMV (144 bytes = 36 uint32 per 256-weight superblock).
-// 4 rows per 64-thread workgroup (16 lanes/row) with zero-barrier butterfly subgroupShuffleXor:
-//   - 100% lane utilization on down (cols=512 -> 16 subs = 1 exact pass!) & gate/up (cols=2048 -> 4 passes)
-//   - 4x fewer workgroups and zero shared-memory barriers on Adreno (64), NVIDIA (32), and Mali (16)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uint slab[]; };
@@ -14,7 +10,7 @@ layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint w_word_off; // byte_off / 4
+    uint w_word_off;
     uint x_f32_off;
     uint y_f32_off;
     float alpha;
@@ -28,13 +24,13 @@ uint get_sc_byte(uint b, uint idx) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint row_local = lid >> 4u; // 0..3
-    uint lane = lid & 15u;      // 0..15
+    uint row_local = lid >> 4u;
+    uint lane = lid & 15u;
     uint r = gl_WorkGroupID.x * 4u + row_local;
 
     float acc = 0.0;
     if (r < pc.rows) {
-        uint n_sb = pc.cols >> 8; // cols / 256
+        uint n_sb = pc.cols >> 8;
         uint row_words = n_sb * 36u;
         uint base_row = pc.w_word_off + r * row_words;
         uint x_off4 = pc.x_f32_off >> 2u;
@@ -42,10 +38,10 @@ void main() {
 
         for (uint sub = lane; sub < total_subs; sub += 16u) {
             uint sb = sub >> 3;
-            uint j = sub & 7u; // 0..7 (group of 32 elements)
+            uint j = sub & 7u;
             uint b = base_row + sb * 36u;
 
-            vec2 dd = unpackHalf2x16(slab[b]); // (d, dmin)
+            vec2 dd = unpackHalf2x16(slab[b]);
             uint sc_u, mn_u;
             if (j < 4u) {
                 sc_u = get_sc_byte(b, j) & 63u;

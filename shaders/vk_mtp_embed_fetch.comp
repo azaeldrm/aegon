@@ -1,8 +1,5 @@
 #version 450
 
-// Fetch and dequantize one row `tok = tok_ids[pc.tok_idx]` from a target embedding chunk
-// (Q4_G32, Q3_G32, Q2_G32, Q2_G64, or F32), multiplied by `pc.scale`, into `out_f32`.
-// Inactive chunks (where tok is outside [row_start, row_start + rows)) exit immediately.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uint slab[]; };
@@ -18,9 +15,9 @@ layout(push_constant) uniform Push {
     uint hi1_word_off;
     uint sc_word_off;
     uint dst_off;
-    uint kind; // 0=Q4G32, 1=Q3G32, 2=Q2G32, 3=Q2G64, 4=F32
+    uint kind;
     float scale;
-    uint dst_stride; // 0 = cols, >0 = f32 stride per token when gy > 1
+    uint dst_stride;
 } pc;
 
 float read_scale(uint sh_idx) {
@@ -40,7 +37,6 @@ void main() {
 
     float val = 0.0;
     if (pc.kind == 0u) {
-        // Q4_G32: 16 bytes (4 words) per 32-elem group; low nibble = 0..15, high nibble = 16..31.
         uint n_groups = pc.cols >> 5u;
         uint g = col >> 5u;
         uint sub = col & 31u;
@@ -51,7 +47,6 @@ void main() {
         uint nib = (sub < 16u) ? (b & 0xFu) : (b >> 4u);
         val = (float(int(nib) - 8) * sc) * pc.scale;
     } else if (pc.kind == 1u) {
-        // Q3_G32: lo2 = 8 bytes (2 words) per group, hi1 = 4 bytes (1 word) per group.
         uint n_groups = pc.cols >> 5u;
         uint g = col >> 5u;
         uint sub = col & 31u;
@@ -68,7 +63,6 @@ void main() {
         uint q3 = lo2 | (hi1 << 2u);
         val = ((float(q3) - 3.5) * sc) * pc.scale;
     } else if (pc.kind == 2u) {
-        // Q2_G32: 8 bytes (2 words) per 32-elem group.
         uint n_groups = pc.cols >> 5u;
         uint g = col >> 5u;
         uint sub = col & 31u;
@@ -80,7 +74,6 @@ void main() {
         uint q2 = (b >> (quarter << 1u)) & 3u;
         val = ((float(q2) - 1.5) * sc) * pc.scale;
     } else if (pc.kind == 3u) {
-        // Q2_G64: 16 bytes (4 words) per 64-elem group.
         uint n_groups = pc.cols >> 6u;
         uint g = col >> 6u;
         uint sub = col & 63u;
@@ -92,7 +85,6 @@ void main() {
         uint q2 = (b >> (quarter << 1u)) & 3u;
         val = ((float(q2) - 1.5) * sc) * pc.scale;
     } else {
-        // F32 table (synthetic tests).
         val = uintBitsToFloat(slab[pc.qs_word_off + r * pc.cols + col]) * pc.scale;
     }
 

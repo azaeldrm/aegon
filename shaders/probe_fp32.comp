@@ -17,7 +17,6 @@ void main() {
     vec4 c2 = c1 + a;
     vec4 c3 = c2 + a;
 
-    // 4 accumulators * 4 lanes * 16 unrolled FMAs = 256 FMAs = 512 FLOPs per iter
     for (uint i = 0u; i < pc.iters; i++) {
         c0 = fma(c0, a, b); c1 = fma(c1, a, b); c2 = fma(c2, a, b); c3 = fma(c3, a, b);
         c0 = fma(c0, a, b); c1 = fma(c1, a, b); c2 = fma(c2, a, b); c3 = fma(c3, a, b);

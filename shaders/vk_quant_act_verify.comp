@@ -1,8 +1,5 @@
 #version 450
 
-// Subgroup-independent FP32 -> Q8_G32 activation quantizer for bit-exact DP4A verify (B=1..4).
-// Processes 8 groups of 32 elements per 64-thread workgroup (8 lanes/group) using 512 B LDS.
-// Every group is independent -> 100% bit-identical across B=1..4 and across all Vulkan GPUs.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer XBuf  { vec4 x_in[]; };
@@ -10,7 +7,7 @@ layout(std430, set = 0, binding = 1) writeonly buffer QBuf { uint q_out[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer MBuf { vec2 meta_out[]; };
 
 layout(push_constant) uniform Push {
-    uint total_groups;  // batch * (cols / 32)
+    uint total_groups;
     uint x_vec4_off;
     uint q_word_off;
     uint meta_vec2_off;

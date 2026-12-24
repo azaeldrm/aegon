@@ -1,12 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// High-bandwidth unified bit-exact fused gate + up + SiLU/GeLU Q4_G32 SoA GEMV/GEMM for B = 1..4:
-//   - 2 output rows per WG = 4 weight rows (g0, u0, g1, u1)
-//   - X-chunk-outer across all 4 weight rows: loads each x vec4 ONCE (9x fewer L1 loads!)
-//   - Hardware unpackUnorm4x8 unpacks each weight word ONCE across all B tokens!
-//   - Direct fma(dot, sc, a) eliminates 16 temporary d regs (~60 regs/thread -> zero spills!)
-//   - Tiny LDS: 512 bytes
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint T_SPEC = 0u;
 
@@ -25,7 +19,7 @@ layout(push_constant) uniform Push {
     uint y_f32_off;
     uint batch;
     uint y_row_stride;
-    uint mode; // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+    uint mode;
 } pc;
 
 shared float s_sub[16][8];

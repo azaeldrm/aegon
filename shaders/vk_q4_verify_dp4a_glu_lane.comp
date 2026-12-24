@@ -1,16 +1,7 @@
 #version 450
 
-// Exact Hardware INT8 DP4A (OpSDotAccSat) Q4_G32 fused GLU verify GEMM for B=5..16 (variant `lane`).
-// 64-lane coalesced register-accumulator kernel:
-//   - 64 threads/WG (1 Adreno wavefront), 2 output rows/WG (2 gate + 2 up = 4 weight rows).
-//   - Padded to TB in {8, 12, 16} via N_TB in {2, 3, 4} (avoids Adreno 750 odd T_SPEC bug).
-//   - For n_groups == 64 (cols == 2048): loads all 4 weight rows ONCE into registers, streams 4
-//     tokens at a time with 4x activation reuse, 4.25 KB write-once LDS, ~37 regs.
-//   - For n_groups != 64: processes 1 output row (gate + up) per pass in registers (zero LDS RMW),
-//     reading every weight row strictly once across all B tokens.
-//   - Bit-identical to `vk_q4_verify_dp4a_glu.comp` at B=1 via exact 64->4->1 reduction + `precise`.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-layout(constant_id = 0) const uint N_TB = 2u; // 2 => TB=8 (B=5..8), 3 => TB=12 (B=9..12), 4 => TB=16 (B=13..16)
+layout(constant_id = 0) const uint N_TB = 2u;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
 layout(std430, set = 0, binding = 1) readonly buffer QBuf  { uvec4 q_vec[]; };

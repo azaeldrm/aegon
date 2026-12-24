@@ -1,7 +1,5 @@
 #version 450
 
-// Stage-2 argmax reduction for DSpark Markov step (1 workgroup, strict lower-index tie-break).
-// Dispatch: gx = 1, gy = 1, gz = 1.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer ActBuf { uint act_u32[]; };

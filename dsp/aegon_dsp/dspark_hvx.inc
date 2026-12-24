@@ -1,11 +1,3 @@
-// Pure-HVX + UDMA DSpark parallel block speculative drafter (FastRPC Method 31, subops 5/6).
-//
-// Included by `aegon_dsp_skel.c` right before `op_mtp_dispatch`.
-// Reuses existing 4-HVX striped Q4_G32 + ping-pong UDMA GEMM (`dispatch_q4_stripe_gemm_b`),
-// Zero-Shuffle FP16 `Vhf` GQA attention (`hvx_attn_gqa_fp16`), `dsp_rmsnorm`, `hvx_rope_head`,
-// `hvx_silu_fast`, `mtp_dequant_q4_row_ex`, `aegon_f32_bits_order_key`, and existing L2 scratchpads
-// (`g_l2_scratch`, `g_prefill_l2`) with zero static BSS growth and < 4 KB stack frames.
-
 #ifndef AEGON_DSPARK_HVX_INC
 #define AEGON_DSPARK_HVX_INC
 
@@ -42,44 +34,44 @@ typedef struct {
 _Static_assert(sizeof(dspark_layer_off_t) == 72u, "dspark_layer_off_t ABI size mismatch");
 
 typedef struct {
-    uint32_t subop;              // 5 = INGEST, 6 = DRAFT
-    uint32_t lm_head_layout;     // 0 = plain Q4_G32, 1 = striped Q4_G32
-    uint32_t num_layers;         // 1..=8 (5 for all DSpark models)
-    uint32_t num_tap_layers;     // 1..=8 (5 for all DSpark models)
+    uint32_t subop;
+    uint32_t lm_head_layout;
+    uint32_t num_layers;
+    uint32_t num_tap_layers;
 
-    uint32_t hidden_size;        // 2048 (multiple of 256, <= 2048)
-    uint32_t intermediate_size;  // 6144 or 8192 (multiple of 256, <= 8192)
-    uint32_t num_heads;          // 16 or 32
-    uint32_t num_kv_heads;       // 2 or 8
-    uint32_t head_dim;           // 64 or 128
-    uint32_t vocab_size;         // 128000 or 130560
-    uint32_t markov_rank;        // 256 (multiple of 256)
-    uint32_t block_size;         // 7 or 9 (<= 16)
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t vocab_size;
+    uint32_t markov_rank;
+    uint32_t block_size;
 
-    uint32_t kv_window;          // live sliding-window size (e.g. 512, <= 2048)
-    uint32_t kv_slot_cap;        // ring capacity >= kv_window + 2 * block_size (aligned to 16, >= 16)
-    uint32_t kv_layer_stride;    // bytes per layer in kv_buf (K + V)
-    uint32_t kv_v_off;           // bytes from layer K start to layer V start
+    uint32_t kv_window;
+    uint32_t kv_slot_cap;
+    uint32_t kv_layer_stride;
+    uint32_t kv_v_off;
 
-    uint32_t ctx_len;            // INGEST: start_pos; DRAFT: total committed context positions P
-    uint32_t n_tokens;           // INGEST: count of aux rows; DRAFT: 0
-    uint32_t k_max;              // DRAFT: number of draft tokens requested (1..=block_size)
-    uint32_t anchor_token;       // DRAFT: anchor token id
+    uint32_t ctx_len;
+    uint32_t n_tokens;
+    uint32_t k_max;
+    uint32_t anchor_token;
 
     float    rms_norm_eps;
     float    conf_bias;
 
-    uint32_t weight_slab_va;     // 32-bit DSP VA of DSpark weight slab
-    uint32_t kv_buf_va;          // 32-bit DSP VA of DSpark KV + base_logits slab
-    uint32_t base_logits_off;    // byte offset inside kv_buf for fallback base_logits (when k*vocab*4 > 4MB)
-    uint32_t lm_head_va;         // 32-bit DSP VA of target's mapped Q4_G32 lm_head (zero-copy)
-    uint32_t lm_head_sc_off;     // byte offset to f16 scales inside target lm_head
-    uint32_t aux_dsp_va;         // INGEST: non-zero => read aux directly from DSP VA; 0 => read pra[1]
+    uint32_t weight_slab_va;
+    uint32_t kv_buf_va;
+    uint32_t base_logits_off;
+    uint32_t lm_head_va;
+    uint32_t lm_head_sc_off;
+    uint32_t aux_dsp_va;
 
-    uint32_t mask_embed_off;     // f32[hidden_size] inside weight_slab
-    uint32_t hidden_norm_off;    // f32[hidden_size]
-    uint32_t final_norm_off;     // f32[hidden_size]
-    uint32_t conf_w_off;         // f32[hidden_size + markov_rank]
+    uint32_t mask_embed_off;
+    uint32_t hidden_norm_off;
+    uint32_t final_norm_off;
+    uint32_t conf_w_off;
 
     uint32_t fc_qs_off;
     uint32_t fc_sc_off;
@@ -169,7 +161,7 @@ static inline float dspark_hvx_dot_f32(const float *a, const float *b, uint32_t 
 
 static inline uint32_t dspark_add_argmax_f32(const float *base, const float *delta, uint32_t n) {
     uint32_t best_id = 0u;
-    uint32_t best_bits = 0xff800000u; // -inf
+    uint32_t best_bits = 0xff800000u;
     uint32_t best_key = aegon_f32_bits_order_key(best_bits);
     int32_t  thresh = aegon_top2_hvx_thresh(best_bits);
     uint32_t i = 0u;
@@ -239,10 +231,6 @@ static inline uint32_t dspark_ring_slot(uint32_t pos, uint32_t cap) {
     return pos;
 }
 
-// Ingest n_tokens aux rows starting at D->ctx_len into all layers' FP16 Vhf context ring buffers.
-// Context is projected by `RMSNorm(fc * aux)` with `hidden_norm`, then K (with k_norm + RoPE)
-// and V are written to `slot = pos % kv_slot_cap` for each draft layer so unverified tokens
-// within the guard slack never overwrite live slots in `[ctx_len - kv_window, ctx_len)`.
 __attribute__((noinline))
 static int dspark_ingest_aux(
     const dspark_desc_t *D,
@@ -266,10 +254,6 @@ static int dspark_ingest_aux(
     const uint16_t *fc_sc  = (const uint16_t *)(slab + D->fc_sc_off);
     const float *hid_norm  = (const float *)(slab + D->hidden_norm_off);
 
-    // Scratch inside g_l2_scratch (768 KB):
-    //   ctx_buf: 32 * 2048 * 4 = 256 KB @   0 KB
-    //   k_buf:   32 *  512 * 4 =  64 KB @ 256 KB
-    //   v_buf:   32 *  512 * 4 =  64 KB @ 320 KB
     float *ctx_buf = (float *)(g_l2_scratch +   0u * 1024u);
     float *k_buf   = (float *)(g_l2_scratch + 256u * 1024u);
     float *v_buf   = (float *)(g_l2_scratch + 320u * 1024u);
@@ -282,7 +266,6 @@ static int dspark_ingest_aux(
 
         const float *aux_chunk = aux_src + (size_t)off * aux_dim;
 
-        // 1. proj = aux @ fc.T, then ctx = RMSNorm(proj, hidden_norm)
         dispatch_q4_stripe_quant_xb(aux_chunk, chunk, aux_dim);
         dispatch_q4_stripe_gemm_b(fc_qs, fc_sc, hs, aux_dim, chunk, ctx_buf);
         for (uint32_t t = 0u; t < chunk; t++) {
@@ -290,7 +273,6 @@ static int dspark_ingest_aux(
             dsp_rmsnorm(row, hid_norm, hs, eps, row);
         }
 
-        // 2. Quantize ctx once, then project K/V for each draft layer
         dispatch_q4_stripe_quant_xb(ctx_buf, chunk, hs);
 
         for (uint32_t l = 0u; l < D->num_layers; l++) {
@@ -328,10 +310,6 @@ static int dspark_ingest_aux(
     return 0;
 }
 
-// Run one complete DSpark parallel block draft pass:
-//   - 5 bidirectional Qwen3-style layers over [anchor, mask * (g - 1)]
-//   - Target lm_head GEMM for ONLY the k_max requested rows (reusing target's mapped VA)
-//   - Sequential Markov head + confidence head for s = 0..k_max
 __attribute__((noinline))
 static int dspark_run_draft(
     const dspark_desc_t *D,
@@ -370,15 +348,6 @@ static int dspark_run_draft(
     const float *fin_norm = (const float *)(slab + D->final_norm_off);
     const float *conf_w   = (const float *)(slab + D->conf_w_off);
 
-    // Scratchpad layout inside g_l2_scratch (768 KB, 128B aligned):
-    //   h_buf:    g * hs    <=  9*2048*4 =  72 KB @   0 KB
-    //   n_buf:    g * hs    <=  9*2048*4 =  72 KB @  72 KB
-    //   q_buf:    g * q_dim <=  9*4096*4 = 144 KB @ 144 KB
-    //   k_buf:    g * kvdim <=  9* 512*4 =  18 KB @ 288 KB
-    //   v_buf:    g * kvdim <=  9* 512*4 =  18 KB @ 320 KB
-    //   attn_out: g * q_dim <=  9*4096*4 = 144 KB @ 352 KB
-    //   o_buf:    g * hs    <=  9*2048*4 =  72 KB @ 496 KB
-    //   scores:   4 * stride <= 4*2080*4 =  33 KB @ 568 KB (total ~601 KB <= 768 KB)
     float *h_buf    = (float *)(g_l2_scratch +   0u * 1024u);
     float *n_buf    = (float *)(g_l2_scratch +  72u * 1024u);
     float *q_buf    = (float *)(g_l2_scratch + 144u * 1024u);
@@ -389,14 +358,10 @@ static int dspark_run_draft(
     float *scores   = (float *)(g_l2_scratch + 568u * 1024u);
     _Static_assert(568u * 1024u + (size_t)MAX_WORKERS * 2080u * sizeof(float) <= sizeof(g_l2_scratch), "dspark draft scratch exceeds g_l2_scratch");
 
-    // MLP scratch inside g_prefill_l2 (4 MB, free during transformer layers):
-    //   mlp_gate: g * inter <= 9*8192*4 = 288 KB @   0 KB
-    //   mlp_up:   g * inter <= 9*8192*4 = 288 KB @ 320 KB
     float *mlp_gate = (float *)(g_prefill_l2 +   0u * 1024u);
     float *mlp_up   = (float *)(g_prefill_l2 + 320u * 1024u);
     _Static_assert(320u * 1024u + 9u * 8192u * sizeof(float) <= sizeof(g_prefill_l2), "dspark MLP scratch exceeds g_prefill_l2");
 
-    // 1. Embed [anchor, mask * (g - 1)]
     __builtin_memcpy(h_buf, anchor_embed, (size_t)hs * sizeof(float));
     for (uint32_t t = 1u; t < g; t++) {
         __builtin_memcpy(h_buf + (size_t)t * hs, mask_emb, (size_t)hs * sizeof(float));
@@ -417,7 +382,6 @@ static int dspark_run_draft(
     uint64_t t_layers0 = read_utimer();
     uint64_t attn_ticks = 0u;
 
-    // 2. Five bidirectional Qwen3-style draft layers
     for (uint32_t l = 0u; l < D->num_layers; l++) {
         const dspark_layer_off_t *L = &D->layers[l];
         const float *in_ln   = (const float *)(slab + L->input_ln_off);
@@ -445,7 +409,6 @@ static int dspark_run_draft(
 
         uint64_t ta0 = read_utimer();
 
-        // Q/K RMSNorm + RoPE; append ephemeral block K/V in ring slots [(ctx_len + t) % kv_cap]
         uint16_t *kv_k_hf = (uint16_t *)(kv_base + (size_t)l * D->kv_layer_stride);
         uint16_t *kv_v_hf = (uint16_t *)(kv_base + (size_t)l * D->kv_layer_stride + D->kv_v_off);
         uint32_t blk_slot = blk_slot0;
@@ -468,7 +431,6 @@ static int dspark_run_draft(
             if (++blk_slot == kv_cap) blk_slot = 0u;
         }
 
-        // Bidirectional FP16 Vhf GQA attention over live window [start_pos..ctx_len) + ephemeral block [ctx_len..ctx_len+g)
         for (uint32_t t = 0u; t < g; t++) {
             for (uint32_t kvh = 0u; kvh < n_kv; kvh++) {
                 const uint16_t *k_hb = kv_k_hf + (size_t)kvh * kv_cap * hd;
@@ -497,7 +459,6 @@ static int dspark_run_draft(
         }
         attn_ticks += read_utimer() - ta0;
 
-        // O projection + residual
         dispatch_q4_stripe_quant_xb(attn_out, g, q_dim);
         dispatch_q4_stripe_gemm_b(
             slab + L->o_qs_off, (const uint16_t *)(slab + L->o_sc_off),
@@ -505,7 +466,6 @@ static int dspark_run_draft(
         );
         dspark_hvx_add_inplace(h_buf, o_buf, g * hs);
 
-        // Post-attention norm + SwiGLU MLP + residual
         for (uint32_t t = 0u; t < g; t++) {
             dsp_rmsnorm(h_buf + (size_t)t * hs, post_ln, hs, eps, n_buf + (size_t)t * hs);
         }
@@ -527,14 +487,11 @@ static int dspark_run_draft(
         dspark_hvx_add_inplace(h_buf, o_buf, g * hs);
     }
 
-    // 3. Final RMSNorm (only k_keep rows needed for lm_head + confidence head)
     for (uint32_t t = 0u; t < k_keep; t++) {
         dsp_rmsnorm(h_buf + (size_t)t * hs, fin_norm, hs, eps, n_buf + (size_t)t * hs);
     }
     uint64_t t_layers1 = read_utimer();
 
-    // 4. Target lm_head GEMM for ONLY k_keep rows (reusing target's mapped VA)
-    //    Use L2-resident g_prefill_l2 (4 MB) when k_keep * vocab * 4 fits; otherwise kv_buf fallback.
     size_t base_bytes = (size_t)k_keep * vocab * sizeof(float);
     float *base_logits = (base_bytes <= sizeof(g_prefill_l2))
         ? (float *)g_prefill_l2
@@ -551,8 +508,6 @@ static int dspark_run_draft(
     }
     uint64_t t_head1 = read_utimer();
 
-    // 5. Sequential Markov head + confidence head for s = 0..k_keep
-    //    n_buf is at g_l2_scratch + 72 KB (size <= 72 KB); place e_buf @ 144 KB, markov_out @ 160 KB (<= 524 KB).
     float *e_buf      = (float *)(g_l2_scratch + 144u * 1024u);
     float *markov_out = (float *)(g_l2_scratch + 160u * 1024u);
     if ((size_t)vocab * sizeof(float) > (768u - 160u) * 1024u) {
@@ -598,13 +553,6 @@ static int dspark_run_draft(
     return 0;
 }
 
-// FastRPC Method 31 (sub-ops 5/6): DSpark parallel block speculative drafter.
-//   in[0]: dspark_desc_t
-//   in[1]: INGEST (aux_dsp_va == 0): aux_f32[n_tokens * aux_dim], or 4 B dummy when aux_dsp_va != 0;
-//          DRAFT: anchor_embed[hidden_size] (f32)
-//   in[2]: rope_cs (INGEST: n_tokens * 128 f32; DRAFT: block_size * 128 f32)
-//   out[0]: dspark_out_t
-//   out[1]: uint64_t[8] stats { cycles, total_ticks, sub_ticks0, layers_ticks, head_ticks, markov_ticks, produced, 0 }
 __attribute__((noinline))
 static int op_dspark(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3u || n_out < 2u) return -1;
@@ -717,4 +665,4 @@ done:
     return 0;
 }
 
-#endif // AEGON_DSPARK_HVX_INC
+#endif

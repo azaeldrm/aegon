@@ -1,8 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Zero-barrier Q8_G32 (unpackSnorm4x8 + f16 amax) online FlashAttention on Vulkan GPU!
-// 3.76x less KV cache VRAM & DRAM bandwidth than FP32, unlocking 32K-64K+ context on mobile GPUs.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer QBuf    { vec4 q_in[]; };
@@ -14,18 +12,18 @@ layout(push_constant) uniform Push {
     uint n_heads;
     uint n_kv;
     uint hd;
-    uint kv_stride;    // n_kv * hd (in elements, multiple of 64)
+    uint kv_stride;
     uint kv_cap;
     uint is_sliding;
     uint start_pos;
     uint seq_len;
-    uint q_off;        // f32 offset
-    uint k_q8_off;     // uint32 word offset
-    uint k_sc_off;     // uint32 word offset
-    uint v_q8_off;     // uint32 word offset
-    uint v_sc_off;     // uint32 word offset
-    uint gate_off;     // f32 offset (0xFFFFFFFF = no gate)
-    uint out_off;      // f32 offset
+    uint q_off;
+    uint k_q8_off;
+    uint k_sc_off;
+    uint v_q8_off;
+    uint v_sc_off;
+    uint gate_off;
+    uint out_off;
     float scale;
 } pc;
 

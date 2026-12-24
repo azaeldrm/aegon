@@ -1,7 +1,5 @@
 #version 450
 
-// Split-K combine pass for Q8_G32 FlashDecoding attention (no subgroup ops).
-// Merges S > 1 chunk partials (m, l, partial_out) for one (head, tok) and applies optional gate.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer ScrBuf  { vec4 scratch_in[]; };
@@ -15,11 +13,11 @@ layout(push_constant) uniform Push {
     uint is_sliding;
     uint start_pos;
     uint seq_len;
-    uint gate_off;         // f32 offset (0xFFFFFFFF = no gate)
-    uint out_off;          // f32 offset
+    uint gate_off;
+    uint out_off;
     uint split_min;
     uint max_split;
-    uint scratch_s_stride; // split slots per (tok, head) in scratch_in
+    uint scratch_s_stride;
 } pc;
 
 shared float s_m[32];

@@ -1,8 +1,3 @@
-// Q2_G32 worker jobs.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// Pure-HVX quantizer for Q2_G32 quarter-packed format (0.5*scale f16 + 3*sum_x i32) with optional in-register FWHT.
-// Never mutates `x` (safe for async MoE hits + finish paths that both read g_q4_mixed_in!).
 static void quantize_act_q2g32_had(
     const float *x, uint32_t cols, uint32_t had_log2,
     int8_t *xq0, int8_t *xq1, int8_t *xq2, int8_t *xq3,
@@ -58,8 +53,6 @@ static inline void quantize_act_q2g32(
     quantize_act_q2g32_had(x, cols, 0u, xq0, xq1, xq2, xq3, x_sc_hf, x_sum_x3);
 }
 
-// Fast-path always_inline Q2_G32 row accumulator (returns unreduced QF32 acc for 2-row reduction!).
-// Uses Deal-Then-Add hvx_deal_add_w and masked unaligned scale tail (ZERO sc_pad64 copy, ZERO memmove@plt!).
 static __attribute__((always_inline)) inline HVX_Vector hvx_q2g32_dot_row_fast_acc(
     const HVX_Vector * __restrict qv, const uint16_t * __restrict sc_row, uint32_t n_hvx,
     const HVX_Vector * __restrict xq0, const HVX_Vector * __restrict xq1,
@@ -113,8 +106,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q2g32_dot_row_fast_a
     return acc;
 }
 
-// Boundary-safe Q2_G32 row dot product for the final 1..2 rows when rem > 0.
-// Unrolled 32B scalar copies prevent LLVM LoopIdiomRecognize from emitting memmove@plt!
 __attribute__((noinline))
 static float hvx_q2g32_dot_row_safe(
     const HVX_Vector * __restrict qv, const uint16_t * __restrict sc_row, uint32_t n_hvx,
@@ -181,8 +172,6 @@ static float hvx_q2g32_dot_row_safe(
     return hvx_reduce_qf32_scalar(acc);
 }
 
-// Helper: execute a row range [r0..r1) of Q2_G32 GEMV via l2fetch.
-// Shared by run_q2_g32_gemv_slice and the Q2_G32 UDMA fallback path.
 static void run_q2_g32_gemv_range(const q2_g32_job_t *jb, uint32_t r0, uint32_t r1, uint32_t tid) {
     if (r0 >= r1) return;
     uint32_t rows = jb->rows;
@@ -218,7 +207,6 @@ static void run_q2_g32_gemv_range(const q2_g32_job_t *jb, uint32_t r0, uint32_t 
     const HVX_Vector *x_sc_hf_v = (const HVX_Vector *)g_x_q2g_sc_hf;
     const HVX_Vector *x_sum_x3_v = (const HVX_Vector *)g_x_q2g_sum_x3;
 
-    // Warmup L2 prefetch for first 16 rows (qs + sc)
     uint32_t warm = (r1 - r0) < 16u ? (r1 - r0) : 16u;
     l2fetch_1d(jb->qs_all + (size_t)r0 * q_stride, warm * q_stride);
     l2fetch_1d(jb->sc_all + (size_t)r0 * n_groups, warm * sc_row_bytes);
@@ -260,7 +248,6 @@ static void run_q2_g32_gemv_range(const q2_g32_job_t *jb, uint32_t r0, uint32_t 
     }
 }
 
-// 4-HVX Symmetric 2.5 bpw Q2_G32 GEMV (2-row interleaved, Deal-Then-Add, scale prefetch, ZERO memmove@plt!)
 __attribute__((noinline))
 static void run_q2_g32_gemv_slice(uint32_t tid) {
     const q2_g32_job_t *jb = &g_ctx.q2g_job;
@@ -274,8 +261,6 @@ static void run_q2_g32_gemv_slice(uint32_t tid) {
     run_q2_g32_gemv_range(jb, r0, r1, tid);
 }
 
-// Dedicated VTCM no-l2fetch Q2_G32 tile compute leaf (ZERO l2fetch, ZERO HVX spills!).
-// Caller guarantees qs_sub is 128B-aligned in VTCM and sc_sub has >= 256B safe tail padding in VTCM.
 __attribute__((noinline))
 static void run_q2_g32_gemv_subblock_vtcm(
     const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub,
@@ -321,10 +306,6 @@ static void run_q2_g32_gemv_subblock_vtcm(
     }
 }
 
-// Hardware User DMA double-buffered LPDDR5X -> 8 MB VTCM Q2_G32 GEMV!
-// Per-thread 128 KB ping-pong slot layout:
-//   [0  ..  96 KB) : qs (128B aligned)
-//   [96 .. 128 KB) : sc (128B aligned, >= 1024 B safe tail padding in VTCM)
 __attribute__((noinline))
 static void run_q2_g32_gemv_udma_slice(uint32_t tid) {
     const q2_g32_job_t *jb = &g_ctx.q2g_job;
@@ -342,7 +323,7 @@ static void run_q2_g32_gemv_udma_slice(uint32_t tid) {
     uint32_t sc_row_bytes = n_groups << 1;
 
     uint32_t max_q_rows = (96u * 1024u) / q_stride;
-    uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding
+    uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes;
     _Static_assert(96u * 1024u + 31u * 1024u + 1024u <= UDMA_SLOT_BYTES, "Q2 UDMA VTCM slot partition plus 1024B scale tail exceeds UDMA_SLOT_BYTES");
     uint32_t tile_rows  = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
     uint32_t tile_cap   = jb->udma_tile_cap ? jb->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
@@ -434,8 +415,6 @@ static void run_q2_g32_gemv_udma_slice(uint32_t tid) {
     __atomic_fetch_or(&g_ctx.q2g_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
-// 4-HVX Pure-HVX `.aegon` Q2_G32 MoE Experts (sequential gate->up->down, 2-row interleaved,
-// cross-handoff l2fetch, pure-HVX SiLU + quantize, ZERO memmove@plt, ZERO stack bloat!)
 __attribute__((noinline))
 static void run_q2g32_experts_slice(uint32_t tid) {
     const q2k_experts_job_t *ej = &g_ctx.q2k_job;
@@ -513,7 +492,6 @@ static void run_q2g32_experts_slice(uint32_t tid) {
         const uint8_t *down_qs = up_qs + ej->up_bytes;
         const uint16_t *down_sc = (const uint16_t *)(down_qs + d_sc_off);
 
-        // Phase 1: Sequential gate[0..inter] (2-row interleaved + scale prefetch + handoff to up)
         uint32_t g_warm = inter < 16u ? inter : 16u;
         l2fetch_1d(gate_qs, g_warm * g_q_stride);
         l2fetch_1d(gate_sc, g_warm * g_sc_row_bytes);
@@ -549,7 +527,6 @@ static void run_q2g32_experts_slice(uint32_t tid) {
             );
         }
 
-        // Phase 2: Sequential up[0..inter] (2-row interleaved + scale prefetch + handoff to down)
         uint32_t d_warm = hs < 32u ? hs : 32u;
         r = 0u;
         for (; r + 1u < g_r1_fast; r += 2u) {
@@ -583,7 +560,6 @@ static void run_q2g32_experts_slice(uint32_t tid) {
             );
         }
 
-        // Phase 3: Pure-HVX 32-lane SwiGLU + optional FWHT + HVX Q2_G32 quantize
         HVX_Vector *gv = (HVX_Vector *)gate_buf;
         const HVX_Vector *uv = (const HVX_Vector *)up_buf;
         uint32_t inter_v = inter >> 5;
@@ -598,7 +574,6 @@ static void run_q2g32_experts_slice(uint32_t tid) {
         const HVX_Vector *d_xsc = (const HVX_Vector *)in_sc;
         const HVX_Vector *d_xsum = (const HVX_Vector *)in_sum;
 
-        // Phase 4: 2-row interleaved down[0..hs] with scale prefetch & r < d_r1_fast split
         r = 0u;
         for (; r + 1u < d_r1_fast; r += 2u) {
             if ((r & 31u) == 0u && r + 32u < hs) {

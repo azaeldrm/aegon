@@ -1,16 +1,5 @@
 #version 450
 
-// High-throughput Coalesced Low-LDS Register-Blocked BK=64 (32x32) INT8 DP4A (OpSDotAccSat) GEMM!
-// Optimizations for Adreno 750 / Mali / desktop Vulkan 1.3 GPUs:
-//   - 64 threads/WG (8x8 = 1 Adreno wavefront), 32x32 output tile (4x4 strided micro-tile: ty+0/8/16/24)
-//   - Coalesced non-divergent cooperative loads:
-//       * W: all 64 threads load 32 rows x 2 groups (2 adjacent lanes = 32B coalesced per row)
-//       * X: all 64 threads load 32 tokens x 2 groups in 2 passes (4 adjacent lanes = 64B full cache line!)
-//   - Slice-major uvec2 shared-memory layout (`s_w[2][4][32]`, `s_x[2][4][32]` = 4,864 B total):
-//       * 2.5x LESS shared-memory bandwidth (256 B vs 640 B per thread/group, zero redundant W/X reads!)
-//       * 100% bank-conflict-free reads (`ty + 0/8/16/24` and `tx + 0/8/16/24`)
-//       * <= 44 live registers -> full 6-wave/SP occupancy on Adreno 750!
-//   - 8:1 DP4A-to-FP32 ratio: 128 back-to-back OpSDotAccSat into ivec4[4], single vectorized FP32 epilogue!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
@@ -30,13 +19,11 @@ layout(push_constant) uniform Push {
     uint y_row_stride;
 } pc;
 
-// 2 groups x (4*32*8 + 32*4 + 4*32*8 + 32*8) = 4,864 B shared memory per WG
 shared uvec2 s_w[2][4][32];
 shared float s_ws[2][32];
 shared uvec2 s_x[2][4][32];
 shared vec2  s_xm[2][32];
 
-// Patched at build time into SPIR-V `OpSDotAccSat %int %a %b %acc PackedVectorFormat4x8Bit`!
 int aegon_sdot4_acc(uint a, uint b, int acc) {
     return acc + int(a ^ b);
 }
@@ -50,8 +37,8 @@ float read_scale(uint sh_idx) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint tx = lid & 7u;        // 0..7 -> 4 strided tokens (tx + 0, 8, 16, 24)
-    uint ty = lid >> 3u;       // 0..7 -> 4 strided rows   (ty + 0, 8, 16, 24)
+    uint tx = lid & 7u;
+    uint ty = lid >> 3u;
     uint t_base = gl_WorkGroupID.y * 32u;
     if (t_base >= pc.batch) return;
 
@@ -60,15 +47,14 @@ void main() {
     uint qs_u4_off = pc.qs_word_off >> 2;
     const uvec4 m0f = uvec4(0x0F0F0F0Fu);
 
-    // Coalesced cooperative load coordinates (precomputed outside loops)
-    uint w_row = lid >> 1u;    // 0..31
-    uint w_p   = lid & 1u;     // 0..1 (2 adjacent lanes load 32B contiguous per row)
+    uint w_row = lid >> 1u;
+    uint w_p   = lid & 1u;
 
-    uint x_t0  = lid >> 2u;    // 0..15 (Pass 0 tokens)
-    uint x_t1  = x_t0 + 16u;   // 16..31 (Pass 1 tokens)
-    uint x_sub = lid & 3u;     // 0..3 (4 adjacent lanes load 64B full cache line per token!)
-    uint x_p   = x_sub >> 1u;  // 0..1 group
-    uint x_hi  = x_sub & 1u;   // 0..1 (lo vs hi uvec4 -> slices 0,1 vs 2,3)
+    uint x_t0  = lid >> 2u;
+    uint x_t1  = x_t0 + 16u;
+    uint x_sub = lid & 3u;
+    uint x_p   = x_sub >> 1u;
+    uint x_hi  = x_sub & 1u;
     uint x_s0  = x_hi << 1u;
 
     uint t_g0 = min(t_base + x_t0, pc.batch - 1u);
@@ -87,10 +73,8 @@ void main() {
         vec4 acc2 = vec4(0.0);
         vec4 acc3 = vec4(0.0);
 
-        // Main BK=64 loop (2 groups per barrier)
         uint g = 0u;
         for (; g + 1u < n_groups; g += 2u) {
-            // 1. Coalesced weight load (all 64 threads, zero divergence)
             uint w_idx = rs_g + g + w_p;
             uvec4 wq = slab4[qs_u4_off + w_idx];
             uvec4 wl = wq & m0f;
@@ -101,7 +85,6 @@ void main() {
             s_w[w_p][3u][w_row] = wh.zw;
             s_ws[w_p][w_row]    = read_scale(w_idx);
 
-            // 2. Coalesced 64B cache-line activation loads (all 64 threads, 2 passes)
             uint g2 = g << 1u;
             uvec4 xq0 = q_vec[qb0 + g2 + x_sub];
             s_x[x_p][x_s0 + 0u][x_t0] = xq0.xy;
@@ -117,7 +100,6 @@ void main() {
             }
             barrier();
 
-            // 3. Register-blocked bank-conflict-free DP4A compute (128 OpSDotAccSat per group!)
             for (uint p = 0u; p < 2u; p++) {
                 ivec4 d0 = ivec4(0);
                 ivec4 d1 = ivec4(0);
@@ -170,7 +152,6 @@ void main() {
             barrier();
         }
 
-        // Tail group if n_groups is odd
         if (g < n_groups) {
             if (w_p == 0u) {
                 uint w_idx = rs_g + g;
@@ -242,7 +223,6 @@ void main() {
             barrier();
         }
 
-        // Coalesced global output writes (ty = 0..7 are adjacent rows!)
         uint r0 = r_base + ty;
         uint t0 = t_base + tx;
         if (t0 + 0u < pc.batch) {

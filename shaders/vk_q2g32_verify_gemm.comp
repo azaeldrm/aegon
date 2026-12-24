@@ -1,10 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Unified bit-exact Q2_G32 (2.500 bpw SoA) GEMV/GEMM for B = 1..4 (and arbitrary batch):
-// - 16 rows/WG (4 strips x 4 rows x 16 lanes/row), zero barriers on subgroupSize >= 16!
-// - Loads each 64-bit uvec2 weight & f16 scale ONCE across all B tokens!
-// - Identical unpackUnorm4x8 + fma + subgroupShuffleXor(8,4,2,1) + *255.0 for B=1 and B=2..4!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };

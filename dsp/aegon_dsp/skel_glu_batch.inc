@@ -1,15 +1,3 @@
-// Batched gate + up + GLU + FWHT + quantize, for Q4 and Q3, plain and striped.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// ============================================================================
-// Fused Batched Gate+Up+GeGLU/SwiGLU+FWHT+Quant (B = 2..4 SpecVerify hot path!)
-//
-// Eliminates 2 thread-pool barriers/layer AND 100% of intermediate mlp_gate_b /
-// mlp_up_b L2 write+read traffic (640 KB/layer on Gemma 4 E4B B=4!).
-// Uses disjoint VTCM staging slots [dst_t_off .. dst_t_off + batch - 1] when
-// dst_dtype shares the input activation bank, then copies in ~0.25 us after barrier.
-// Thread boundaries align to 16 groups (512 rows) for zero VTCM false sharing.
-// ============================================================================
 static float g_glu_b_tmp[MAX_WORKERS][2][4u * 128u] __attribute__((aligned(128)));
 
 __attribute__((noinline))
@@ -123,7 +111,6 @@ static void hvx_glu_commit_dst_batch(
     }
 }
 
-// Shared l2fetch batched Q4_G32 fused gate+up+GLU+FWHT+quant over row-groups [g_start..g_end).
 __attribute__((noinline))
 static void run_q4_gemm_glu_quant_b_range(
     const gemv_glu_job_t *gj, uint32_t g_start, uint32_t g_end, uint32_t unit_g, uint32_t tid
@@ -225,8 +212,6 @@ static __attribute__((always_inline)) inline void udma_kick_q4_slot(
     udma_start(dq);
 }
 
-// Hardware User DMA double-buffered batched Q4_G32 fused gate+up+GeGLU/SwiGLU+FWHT+quant (B=2..4)!
-// Alternates full 128 KB VTCM slots between gate (slot 0) and up (slot 1) with 2-desc chains in DDR!
 __attribute__((noinline))
 static void run_q4_gemm_glu_quant_b_udma_slice(uint32_t tid) {
     const gemv_glu_job_t *gj = &g_ctx.glu_job;
@@ -243,12 +228,12 @@ static void run_q4_gemm_glu_quant_b_udma_slice(uint32_t tid) {
     if (g1 > n_row_groups) g1 = n_row_groups;
 
     uint32_t unit_g = 4u;
-    uint32_t unit_rows = unit_g << 5; // 128 rows
+    uint32_t unit_rows = unit_g << 5;
     uint32_t q_stride = cols >> 1;
     uint32_t n_col_groups = cols >> 5;
     uint32_t sc_row_bytes = n_col_groups << 1;
 
-    uint32_t sub_rows = UDMA_DEFAULT_TILE_CAP; // cap at 64 rows (divides 128)
+    uint32_t sub_rows = UDMA_DEFAULT_TILE_CAP;
     if (sub_rows > unit_rows) sub_rows = unit_rows;
     while (sub_rows >= 2u) {
         if (sub_rows * q_stride <= 96u * 1024u && sub_rows * sc_row_bytes <= 31u * 1024u) {
@@ -362,7 +347,6 @@ done_pad_q4:
     if (tid == 0u) hvx_glu_pad_dst_tail_batch(n_row_groups, batch, gj->dst_dtype, gj->dst_t_off);
 }
 
-// Shared l2fetch batched Q3_G32 fused gate+up+GLU+FWHT+quant over row-groups [g_start..g_end).
 __attribute__((noinline))
 static void run_q3_gemm_glu_quant_b_range(
     const q3_gemv_glu_job_t *gj, uint32_t g_start, uint32_t g_end, uint32_t unit_g, uint32_t tid
@@ -446,8 +430,6 @@ static void run_q3_gemm_glu_quant_b_slice(uint32_t tid) {
     if (tid == 0u) hvx_glu_pad_dst_tail_batch(n_row_groups, gj->batch, gj->dst_dtype, gj->dst_t_off);
 }
 
-// Hardware User DMA double-buffered batched Q3_G32 fused gate+up+GeGLU/SwiGLU+FWHT+quant (B=2..4)!
-// Alternates full 128 KB VTCM slots between gate (slot 0) and up (slot 1) with 3-desc chains in DDR!
 __attribute__((noinline))
 static void run_q3_gemm_glu_quant_b_udma_slice(uint32_t tid) {
     const q3_gemv_glu_job_t *gj = &g_ctx.q3_glu_job;
@@ -464,13 +446,13 @@ static void run_q3_gemm_glu_quant_b_udma_slice(uint32_t tid) {
     if (g1 > n_row_groups) g1 = n_row_groups;
 
     uint32_t unit_g = 4u;
-    uint32_t unit_rows = unit_g << 5; // 128 rows
+    uint32_t unit_rows = unit_g << 5;
     uint32_t lo2_stride   = cols >> 2;
     uint32_t hi1_stride   = cols >> 3;
     uint32_t n_col_groups = cols >> 5;
     uint32_t sc_row_bytes = n_col_groups << 1;
 
-    uint32_t sub_rows = UDMA_DEFAULT_TILE_CAP; // cap at 64 rows (divides 128, even!)
+    uint32_t sub_rows = UDMA_DEFAULT_TILE_CAP;
     if (sub_rows > unit_rows) sub_rows = unit_rows;
     while (sub_rows >= 2u) {
         if (sub_rows * lo2_stride <= 64u * 1024u
@@ -576,10 +558,6 @@ done_pad_q3:
     if (tid == 0u) hvx_glu_pad_dst_tail_batch(n_row_groups, batch, gj->dst_dtype, gj->dst_t_off);
 }
 
-// Store GLU+FWHT+quant block for striped fused GLU jobs:
-// - dst_b1_plain != 0: B=1 plain down_proj (writes directly to g_ctx.x_q3 or g_ctx.x_lo/x_hi; disjoint from xb_*_st_vtcm)
-// - dst_striped != 0 && dst_dtype == Q4: writes directly to xb_lohi_st_vtcm via hvx_store_group32_lohi_striped (race-free)
-// - otherwise: delegates to hvx_glu_fwht_quant_store_block_batch (writes plain xb_lohi_vtcm / xb_q3_vtcm)
 __attribute__((noinline))
 static void hvx_glu_fwht_quant_store_block_batch_st(
     const float * __restrict g_blk,
@@ -695,7 +673,6 @@ static inline void hvx_glu_pad_dst_tail_batch_ex(
     }
 }
 
-// Post-barrier commit of fused GLU+quant output for striped GLU jobs.
 static void hvx_glu_commit_dst_batch_ex(
     uint32_t n_row_groups, uint32_t batch, uint32_t dst_dtype, uint32_t dst_t_off, uint32_t dst_striped, uint32_t dst_b1_plain
 ) {
@@ -718,7 +695,6 @@ static void hvx_glu_commit_dst_batch_ex(
             }
         }
     } else if (dst_t_off != 0u) {
-        // Already stored in word-striped Q4 layout inside xb_lohi_st_vtcm[dst_t_off..]; copy to [0..batch).
         uint32_t n_vecs = ((n_row_groups + 7u) >> 3) << 1;
         for (uint32_t t = 0u; t < batch; t++) {
             uint32_t td = dst_t_off + t;
@@ -731,7 +707,6 @@ static void hvx_glu_commit_dst_batch_ex(
     }
 }
 
-// Striped Q4_G32 fused gate+up+GLU+FWHT+quant (l2fetch fallback, B=1..4)
 __attribute__((noinline))
 static void run_q4_stripe_gemm_glu_quant_b_range(
     const gemv_glu_job_t *gj, uint32_t g_start, uint32_t g_end, uint32_t unit_g, uint32_t tid
@@ -802,7 +777,6 @@ static void run_q4_stripe_gemm_glu_quant_b_slice(uint32_t tid) {
     if (tid == 0u) hvx_glu_pad_dst_tail_batch_ex(n_row_groups, gj->batch, gj->dst_dtype, gj->dst_t_off, gj->dst_b1_plain);
 }
 
-// Striped Q4_G32 fused gate+up+GLU+FWHT+quant with double-buffered UDMA (B=1..4)
 __attribute__((noinline))
 static void run_q4_stripe_gemm_glu_quant_b_udma_slice(uint32_t tid) {
     const gemv_glu_job_t *gj = &g_ctx.glu_job;
@@ -819,7 +793,7 @@ static void run_q4_stripe_gemm_glu_quant_b_udma_slice(uint32_t tid) {
     if (g1 > n_row_groups) g1 = n_row_groups;
 
     uint32_t unit_g = 4u;
-    uint32_t unit_rows = unit_g << 5; // 128 rows
+    uint32_t unit_rows = unit_g << 5;
     uint32_t q_stride = cols >> 1;
     uint32_t n_col_groups = cols >> 5;
     uint32_t sc_row_bytes = n_col_groups << 1;
@@ -944,7 +918,6 @@ done_pad_q4st:
     if (tid == 0u) hvx_glu_pad_dst_tail_batch_ex(n_row_groups, batch, gj->dst_dtype, gj->dst_t_off, gj->dst_b1_plain);
 }
 
-// Striped Q3_G32 fused gate+up+GLU+FWHT+quant (l2fetch fallback, B=1..4)
 __attribute__((noinline))
 static void run_q3_stripe_gemm_glu_quant_b_range(
     const q3_gemv_glu_job_t *gj, uint32_t g_start, uint32_t g_end, uint32_t unit_g, uint32_t tid
@@ -1022,7 +995,6 @@ static void run_q3_stripe_gemm_glu_quant_b_slice(uint32_t tid) {
     if (tid == 0u) hvx_glu_pad_dst_tail_batch_ex(n_row_groups, gj->batch, gj->dst_dtype, gj->dst_t_off, gj->dst_b1_plain);
 }
 
-// Striped Q3_G32 fused gate+up+GLU+FWHT+quant with double-buffered UDMA (B=1..4)
 __attribute__((noinline))
 static void run_q3_stripe_gemm_glu_quant_b_udma_slice(uint32_t tid) {
     const q3_gemv_glu_job_t *gj = &g_ctx.q3_glu_job;
@@ -1039,7 +1011,7 @@ static void run_q3_stripe_gemm_glu_quant_b_udma_slice(uint32_t tid) {
     if (g1 > n_row_groups) g1 = n_row_groups;
 
     uint32_t unit_g = 4u;
-    uint32_t unit_rows = unit_g << 5; // 128 rows
+    uint32_t unit_rows = unit_g << 5;
     uint32_t lo2_stride   = cols >> 2;
     uint32_t hi1_stride   = cols >> 3;
     uint32_t n_col_groups = cols >> 5;

@@ -1,26 +1,23 @@
 #version 450
 
-// GPU KV Import: Hexagon HVX zero-shuffle Vhf FP16 head-major -> Vulkan Q8_G32 slot-major.
-// Pure Vulkan 1.1 uint32 bit manipulation: no shaderFloat16, 16-bit storage, or 8-bit storage.
-// Matches unpack_hvx_vhf_to_linear_f16 + aegon_core::handoff::f16_head_major_to_q8g32 bit-for-bit.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf  { uint in_u32[]; };
 layout(std430, set = 0, binding = 1) writeonly buffer KvBuf { uint kv_u32[]; };
 
 layout(push_constant) uniform Push {
-    uint in_off;           // u32 word offset of Vhf K (or V) source in in_u32
-    uint q8_off;           // u32 word offset of K_q8 (or V_q8) in kv_u32
-    uint sc_off;           // u32 word offset of K_sc (or V_sc) in kv_u32
-    uint n_kv;             // number of KV heads
-    uint hd;               // head_dim (positive multiple of 64)
-    uint src_cap;          // Source ring capacity (for p % src_cap when src_sliding != 0)
-    uint src_sliding;      // 1 if source is ring-buffered, else 0
-    uint src_head_stride;  // slots per head in in_u32
-    uint dst_cap;          // Destination Vulkan KV capacity
-    uint dst_sliding;      // 1 if destination is ring-buffered, else 0
-    uint pos_start;        // first absolute position p in this dispatch chunk
-    uint pos_count;        // number of absolute positions in this dispatch chunk
+    uint in_off;
+    uint q8_off;
+    uint sc_off;
+    uint n_kv;
+    uint hd;
+    uint src_cap;
+    uint src_sliding;
+    uint src_head_stride;
+    uint dst_cap;
+    uint dst_sliding;
+    uint pos_start;
+    uint pos_count;
 } pc;
 
 shared uint s_he[64];
@@ -49,20 +46,16 @@ float f16_bits_to_f32(uint h) {
     }
 }
 
-// Exact IEEE-754 binary32 RNE reciprocal of a non-negative FP16 value `amax_h` (0x0000..=0x7C00).
-// Matches Rust `if amax > 0.0 { 1.0f32 / amax } else { 0.0f32 }` bit-for-bit on every GPU
-// (avoids approximate GPU rcp instructions).
 float exact_f16_inv(uint amax_h) {
     if (amax_h == 0u || amax_h >= 0x7C00u) {
         return 0.0;
     }
     uint abits = floatBitsToUint(f16_bits_to_f32(amax_h));
     int e_a = int(abits >> 23u) - 127;
-    uint m_a = ((abits & 0x7FFFFFu) | 0x800000u) >> 13u; // 1024..=2047
+    uint m_a = ((abits & 0x7FFFFFu) | 0x800000u) >> 13u;
     if (m_a == 1024u) {
         return uintBitsToFloat(uint(127 - e_a) << 23u);
     }
-    // Exact 24-bit RNE quotient of 2^34 / m_a using two 32-bit unsigned divisions.
     uint q_hi = 0x40000000u / m_a;
     uint r_hi = 0x40000000u - q_hi * m_a;
     uint num_lo = r_hi << 4u;
@@ -81,7 +74,6 @@ float exact_f16_inv(uint amax_h) {
     return uintBitsToFloat((uint(e_r + 127) << 23u) | (q & 0x7FFFFFu));
 }
 
-// Matches Rust `(tmp * inv).clamp(-1.0, 1.0) * 127.0` -> `(v.round() as i8) as u8` bit-for-bit.
 uint quantize_f16_elem(uint h, uint amax_h, float inv) {
     if ((h & 0x7FFFu) > 0x7C00u || amax_h == 0u || amax_h >= 0x7C00u) {
         return 0u;
@@ -99,8 +91,8 @@ uint quantize_f16_elem(uint h, uint amax_h, float inv) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint sub = lid >> 5u; // 0 or 1 (two 64-element Vhf blocks per 64-thread workgroup)
-    uint k = lid & 31u;   // 0..31
+    uint sub = lid >> 5u;
+    uint k = lid & 31u;
     uint base = sub << 5u;
 
     uint h = gl_WorkGroupID.y;

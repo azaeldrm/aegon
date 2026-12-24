@@ -1,8 +1,3 @@
-// Activation quantizers: Q8 rows, GLU, Conv+SiLU and FWHT inputs, single and batched.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// Pure-HVX 32-element Q8_G32 quantizer operating in registers:
-// Returns vb where bytes [0..15] = lo (16 int8) and bytes [16..31] = hi (16 int8).
 static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_vec(
     HVX_Vector v,
     uint16_t *out_sc_hf,
@@ -56,8 +51,6 @@ static __attribute__((always_inline)) inline void hvx_store_group32_lohi(
     dst_hi32[3] = (uint32_t)Q6_R_vextract_VR(vb, 28);
 }
 
-// Store one 32-element quantized group `gk` directly into word-striped Q4 VTCM layout.
-// Disjoint 32-bit word destinations per group make this race-free across arbitrary chunk_16 thread splits.
 static __attribute__((always_inline)) inline void hvx_store_group32_lohi_striped(
     HVX_Vector vb, HVX_Vector *vout_tok, uint32_t gk, uint32_t n_groups
 ) {
@@ -94,8 +87,6 @@ static __attribute__((always_inline)) inline void hvx_store_group32_lohi_striped
     }
 }
 
-// Store one 16-group (512-col) pair (lo0,hi0,lo1,hi1) into word-striped Q4 VTCM layout.
-// Uses disjoint 64-byte predicated vector stores across half=0/1 so g16 splits never race across threads.
 __attribute__((noinline))
 static void q4st_store_g16(
     HVX_Vector *vq4_st, uint32_t g16, uint32_t n_g16,
@@ -132,7 +123,6 @@ static void q4st_store_g16(
     }
 }
 
-// Store one 16-group (512-col) quarter-packed Q3 tuple (q0..q3) into word-striped Q3 VTCM layout.
 __attribute__((noinline))
 static void q3st_store_g16(
     HVX_Vector *vq3_st, uint32_t g16, uint32_t n_g16,
@@ -165,8 +155,6 @@ static void q3st_store_g16(
     }
 }
 
-// Pure-HVX 32-element Q8_G32 quantizer for Q3_G32:
-// Writes f16(0.5 * scale) and 7 * sum(x_q); returns 32 packed int8 bytes in lanes [0..31].
 static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_q3_vec(
     HVX_Vector v,
     uint16_t *out_sc_hf_half,
@@ -206,7 +194,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_q3_vec
     return Q6_Vb_vpacke_VhVh(vh, vh);
 }
 
-// Dual Q4 + Q3 metadata quantizer (computes quantization ONCE for mixed Q3+Q4 consumers!).
 static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_dual_vec(
     HVX_Vector v,
     uint16_t *out_q4_sc_hf, float *out_q4_sc_f32, int32_t *out_q4_sum_x8,
@@ -325,7 +312,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_core(
     return Q6_Vb_vpacke_VhVh(vh, vh);
 }
 
-// Store 32 quantized int8 elements into 4 quarter-packed destination buffers (8 bytes each).
 static __attribute__((always_inline)) inline void hvx_store_group32_q3(
     HVX_Vector vb, uint32_t *q0, uint32_t *q1, uint32_t *q2, uint32_t *q3
 ) {
@@ -354,7 +340,6 @@ static inline void hvx_quant_group32_raw(
     hvx_store_group32_lohi(vb, dst_lo32, dst_hi32);
 }
 
-// Quantize one 32-element group into L2-cached x_lo/x_hi/x_sc_hf/x_sc_f32/x_sum_x8.
 static inline void quantize_group32_to_vtcm(uint32_t g, const float *blk) {
     hvx_quant_group32_raw(
         blk,
@@ -443,7 +428,6 @@ static void run_quant_slice(uint32_t tid) {
     }
 }
 
-// Fused 4-thread pure-HVX GeGLU + Q8_G32 quantization (in-register valign packing!)
 static void run_geglu_quant_slice(uint32_t tid) {
     const quant_job_t *qj = &g_ctx.quant_job;
     uint32_t n_groups = qj->cols >> 5;
@@ -473,7 +457,6 @@ static void run_geglu_quant_slice(uint32_t tid) {
     }
 }
 
-// Fused 4-thread pure-HVX SwiGLU + Q8_G32 quantization
 static void run_swiglu_quant_slice(uint32_t tid) {
     const quant_job_t *qj = &g_ctx.quant_job;
     uint32_t n_groups = qj->cols >> 5;
@@ -503,7 +486,6 @@ static void run_swiglu_quant_slice(uint32_t tid) {
     }
 }
 
-// Transpose 32 channels x 4-tap depthwise Conv1D weights AoS [c*4 + tap] -> SoA (vw0..vw3) in 4 vdeals!
 static __attribute__((always_inline)) inline void hvx_load_conv4_weights(
     const float *wc_base, HVX_Vector *vw0, HVX_Vector *vw1, HVX_Vector *vw2, HVX_Vector *vw3
 ) {
@@ -521,7 +503,6 @@ static __attribute__((always_inline)) inline void hvx_load_conv4_weights(
     *vw3 = Q6_V_hi_W(q13);
 }
 
-// 4-thread pure-HVX 32-channel causal depthwise Conv1D (kernel=4) + SiLU + history shift (single token)
 __attribute__((noinline))
 static void run_conv_silu_slice(uint32_t tid) {
     const conv_job_t *cj = &g_ctx.conv_job;
@@ -569,7 +550,6 @@ static void run_conv_silu_slice(uint32_t tid) {
     }
 }
 
-// 4-thread pure-HVX 32-channel batched in-place causal Conv1D (kernel=4) + SiLU across B tokens!
 __attribute__((noinline))
 static void run_conv_silu_batch_slice(uint32_t tid) {
     const conv_job_t *cj = &g_ctx.conv_job;
@@ -658,8 +638,6 @@ static void run_conv_silu_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-thread HVX batched Q8_G32 quantization into interleaved bank-staggered VTCM (xb_lohi_vtcm)!
-// Packs 8 groups in registers via Q6_V_valign_VVR (zero stack arrays, zero scalar vextract!).
 __attribute__((noinline))
 static void run_quant_batch_slice(uint32_t tid) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -713,7 +691,6 @@ static void run_quant_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-thread pure-HVX batched fused SwiGLU + Q8_G32 quantization into interleaved VTCM (zero stack bounce!)
 __attribute__((noinline))
 static void run_swiglu_quant_batch_slice(uint32_t tid) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -773,7 +750,6 @@ static void run_swiglu_quant_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-thread pure-HVX batched fused GeGLU + Q8_G32 quantization into interleaved VTCM (zero stack bounce!)
 __attribute__((noinline))
 static void run_geglu_quant_batch_slice(uint32_t tid) {
     const quant_job_t *qj = &g_ctx.quant_job;

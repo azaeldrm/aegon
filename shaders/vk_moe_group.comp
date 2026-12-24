@@ -1,8 +1,5 @@
 #version 450
 
-// Build per-expert token-slot lists for grouped batched MoE prefill (pure Vulkan 1.1, zero atomics).
-// One 64-thread workgroup per expert (`gl_WorkGroupID.x = expert_id`).
-// Supports `batch <= 128`, `top_k <= 64`. Each token selects each expert at most once.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer RouteBuf { uint route_ids[]; };
@@ -10,8 +7,8 @@ layout(std430, set = 0, binding = 1) writeonly buffer OutBuf  { uint out_u32[]; 
 
 layout(push_constant) uniform Push {
     uint num_experts;
-    uint batch;       // <= 128
-    uint top_k;       // <= 64
+    uint batch;
+    uint top_k;
     uint ids_off;
     uint counts_off;
     uint slots_off;

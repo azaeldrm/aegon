@@ -1,11 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// High-bandwidth unified bit-exact Q3_G32 (3.500 bpw planar SoA) GEMV/GEMM for B = 1..4:
-//   - X-chunk-outer across 4 rows: loads each x vec4 ONCE and shares across all 4 rows (5x fewer L1 loads!)
-//   - Unpacks each Q3 4-element chunk ONCE via SWAR + hardware unpackUnorm4x8 across all B tokens!
-//   - Direct fma(dot, sc, a) eliminates 16 temporary d regs (~58 regs/thread -> zero spills!)
-//   - Tiny LDS: 512 bytes
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint T_SPEC = 0u;
 

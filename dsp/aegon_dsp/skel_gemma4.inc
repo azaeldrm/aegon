@@ -1,10 +1,3 @@
-// Gemma 4 layers, one token (Method 4), and the auxiliary hidden-state tap.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// ============================================================================
-// Method 4: Run a contiguous slab of Gemma 4 layers inside ONE FastRPC call!
-// All hot activations live in 8 MB VTCM; all projections run across 4 HVX threads.
-// ============================================================================
 #define MAX_SLAB_LAYERS 16
 
 typedef struct {
@@ -35,7 +28,6 @@ typedef struct {
     uint32_t down_qs_off, down_sc_off;
     uint32_t ple_gate_qs_off, ple_gate_sc_off;
     uint32_t ple_proj_qs_off, ple_proj_sc_off;
-    // Q3_G32 mixed-precision descriptors (q3_mask bit 0=q,1=k,2=v,3=o,4=gate,5=up,6=down,7=ple_gate,8=ple_proj)
     uint32_t q3_mask;
     uint32_t q_hi_off;
     uint32_t k_hi_off;
@@ -46,9 +38,6 @@ typedef struct {
     uint32_t down_hi_off;
     uint32_t ple_gate_hi_off;
     uint32_t ple_proj_hi_off;
-    // Sub-3-bit Q2 + Hadamard extensions:
-    // mat_dtypes: 2 bits/slot (0=Q4,1=Q3,2=Q2_G32,3=Q2_G64) for slots 0=q,1=k,2=v,3=o,4=gate,5=up,6=down,7=ple_gate,8=ple_proj
-    // had_log2_pack: 4 bits/group: [3:0]=qkv, [7:4]=o, [11:8]=gu, [15:12]=down, [19:16]=ple_gate, [23:20]=ple_proj
     uint32_t mat_dtypes;
     uint32_t had_log2_pack;
 } layer_desc_t;
@@ -66,7 +55,7 @@ typedef struct {
     uint32_t slab_dsp_va;
     uint32_t kv_dsp_va;
     uint32_t sliding_window;
-    uint32_t kv_format;          // KV_FMT_F16 (1) or KV_FMT_Q8 (2)
+    uint32_t kv_format;
     layer_desc_t layers[MAX_SLAB_LAYERS];
 } slab_desc_t;
 _Static_assert(sizeof(slab_desc_t) == 48u + MAX_SLAB_LAYERS * 192u,
@@ -74,13 +63,6 @@ _Static_assert(sizeof(slab_desc_t) == 48u + MAX_SLAB_LAYERS * 192u,
 _Static_assert(__builtin_offsetof(slab_desc_t, layers) == 48u,
                "slab_desc_t layers offset mismatch");
 
-// in[0]: slab_buf (or 4-byte dummy when sd->slab_dsp_va != 0 via remote_mem_map)
-// in[1]: slab_desc_t
-// in[2]: aux_buf [cos_s(128), sin_s(128), cos_f(256), sin_f(256), ple_slab(num_layers * ple_dim)]
-// in[3]: h_in[hidden_size] (float)
-// out[0]: h_out[hidden_size] (float)
-// out[1]: kv_buf (or 4-byte dummy when sd->kv_dsp_va != 0 via remote_mem_map)
-// out[2]: uint64_t[11] { cycles, utimer_ticks, layers_run, status, sub-op ticks[7] }
 static inline int gemma4_slab_check_striped(const slab_desc_t *sd) {
     if (sd->num_layers > MAX_SLAB_LAYERS) return -2;
     if (sd->kv_format != KV_FMT_F16 && sd->kv_format != KV_FMT_Q8) return -2;
@@ -116,23 +98,21 @@ static void run_gemma4_slab_b1_body(
     uint32_t ple_dim = sd->ple_dim;
     float eps = sd->rms_norm_eps;
 
-    // L1D+L2-cached activation buffers (576 KB total, fits 100% inside Hexagon 1 MB L2 + 32 KB L1D!)
-    // Avoids scalar->VTCM uncached stalls on rmsnorm, GeGLU, RoPE, residual adds, and GEMV out[r] stores!
     uint8_t *vbase = g_l2_scratch;
-    float *h        = (float *)(vbase +   0u * 1024u); // 16 KB
-    float *norm_buf = (float *)(vbase +  16u * 1024u); // 16 KB
-    float *q_buf    = (float *)(vbase +  32u * 1024u); // 32 KB
-    float *k_buf    = (float *)(vbase +  64u * 1024u); // 16 KB
-    float *v_buf    = (float *)(vbase +  80u * 1024u); // 16 KB
-    float *attn_out = (float *)(vbase +  96u * 1024u); // 32 KB
-    float *o_buf    = (float *)(vbase + 128u * 1024u); // 16 KB
-    float *gate_buf = (float *)(vbase + 144u * 1024u); // 64 KB
-    float *up_buf   = (float *)(vbase + 208u * 1024u); // 64 KB
-    float *down_buf = (float *)(vbase + 272u * 1024u); // 16 KB
-    float *ple_gate = (float *)(vbase + 288u * 1024u); //  4 KB
-    float *ple_proj = (float *)(vbase + 292u * 1024u); // 16 KB
-    float *head_tmp = (float *)(vbase + 308u * 1024u); //  4 KB
-    float *scores   = (float *)(vbase + 320u * 1024u); // 4 * 64 KB (256 KB per-thread scores in VTCM!)
+    float *h        = (float *)(vbase +   0u * 1024u);
+    float *norm_buf = (float *)(vbase +  16u * 1024u);
+    float *q_buf    = (float *)(vbase +  32u * 1024u);
+    float *k_buf    = (float *)(vbase +  64u * 1024u);
+    float *v_buf    = (float *)(vbase +  80u * 1024u);
+    float *attn_out = (float *)(vbase +  96u * 1024u);
+    float *o_buf    = (float *)(vbase + 128u * 1024u);
+    float *gate_buf = (float *)(vbase + 144u * 1024u);
+    float *up_buf   = (float *)(vbase + 208u * 1024u);
+    float *down_buf = (float *)(vbase + 272u * 1024u);
+    float *ple_gate = (float *)(vbase + 288u * 1024u);
+    float *ple_proj = (float *)(vbase + 292u * 1024u);
+    float *head_tmp = (float *)(vbase + 308u * 1024u);
+    float *scores   = (float *)(vbase + 320u * 1024u);
     _Static_assert(320u * 1024u + 256u * 1024u <= sizeof(g_l2_scratch), "Gemma 4 decode scratch exceeds g_l2_scratch");
 
     uint64_t acc_qkv = 0, acc_attn = 0, acc_o = 0, acc_gu = 0, acc_geglu = 0, acc_down = 0, acc_ple = 0;
@@ -160,7 +140,6 @@ static void run_gemma4_slab_b1_body(
         const float *cos_t = L->is_sliding ? cos_s : cos_f;
         const float *sin_t = L->is_sliding ? sin_s : sin_f;
 
-        // 1. Q/K/V projections (pre-quantized & rotated in_norm(h) already hot in g_ctx!)
         dispatch_mat_gemv_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), q_dim, hs, q_buf);
 
         const float *q_nw = (const float *)(slab + L->q_norm_off);
@@ -210,7 +189,6 @@ static void run_gemma4_slab_b1_body(
         (void)head_tmp;
         uint64_t ts1 = read_utimer(); acc_qkv += ts1 - ts0;
 
-        // 2. 4-HVX Head-Major GQA Attention (Gemma 4 scaling = 1.0, F16 or Q8)
         uint32_t sw = sd->sliding_window ? sd->sliding_window : L->kv_capacity;
         uint32_t start_pos = (L->is_sliding && pos + 1u > sw) ? (pos + 1u - sw) : 0u;
         uint32_t seq_len = pos + 1u - start_pos;
@@ -235,7 +213,6 @@ static void run_gemma4_slab_b1_body(
         dispatch_current_job();
         uint64_t ts2 = read_utimer(); acc_attn += ts2 - ts1;
 
-        // 3. O projection + FUSED (post_attn_norm + residual + pre_ffn_norm + FWHT + 4T quant in 1 barrier!)
         {
             uint32_t o_dt = mat_dtype_at(md, 3u);
             uint32_t o_st = mat_is_striped(md, 3u);
@@ -252,7 +229,6 @@ static void run_gemma4_slab_b1_body(
         );
         uint64_t ts3 = read_utimer(); acc_o += ts3 - ts2;
 
-        // 4. MLP (GeGLU): FUSED 1-dispatch gate+up+GeGLU+FWHT+quant -> down (Q4/Q3/Q2_G32/Q2_G64!)
         uint32_t down_had = had_at(hp, 3u);
         if (gate_dt == up_dt && gate_st == up_st && gate_st != 0u
             && (inter & 511u) == 0u
@@ -301,7 +277,6 @@ static void run_gemma4_slab_b1_body(
         uint64_t ts5 = ts4;
         dispatch_mat_gemv_ex(down_dt, down_st, slab + L->down_qs_off, slab + L->down_hi_off, (const uint16_t *)(slab + L->down_sc_off), hs, inter, down_buf);
 
-        // 5 & 6. PLE Residual Injection + Layer Scalar + fused next-layer in_norm + FWHT + quant!
         const float *next_in_nw = (li + 1u < sd->num_layers)
             ? (const float *)(slab + sd->layers[li + 1u].in_norm_off)
             : NULL;
@@ -417,18 +392,13 @@ static int op_run_layer_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// ============================================================================
-// Target-side auxiliary hidden-state tap (for DSpark / EAGLE-3 speculative drafting).
-// Configured via Method 16 (op_code == 2, flags == 6). Zero overhead when num_taps == 0.
-// Layout in tap_buf: [B, num_taps, hs] row-major FP32 (row_stride_f32 == num_taps * hs).
-// ============================================================================
 #define AEGON_AUX_TAP_MAX_LAYERS 8u
 typedef struct {
-    uint32_t tap_buf_dsp_va;                       // 0 => disabled
-    uint32_t row_stride_f32;                       // num_taps * hs
-    uint32_t hs;                                   // hidden_size
-    uint32_t num_taps;                             // 0..=AEGON_AUX_TAP_MAX_LAYERS
-    uint32_t tap_layers[AEGON_AUX_TAP_MAX_LAYERS]; // ordered layer indices
+    uint32_t tap_buf_dsp_va;
+    uint32_t row_stride_f32;
+    uint32_t hs;
+    uint32_t num_taps;
+    uint32_t tap_layers[AEGON_AUX_TAP_MAX_LAYERS];
 } aegon_aux_tap_cfg_t;
 _Static_assert(sizeof(aegon_aux_tap_cfg_t) == 48u, "aegon_aux_tap_cfg_t ABI size mismatch");
 

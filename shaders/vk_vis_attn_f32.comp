@@ -1,8 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// FP32 fallback tiled bidirectional FlashAttention (Br=16, Bc=16, head_dim <= 64).
-// Uses the same push constants and bindings as vk_vis_attn_f16.comp; 8 KiB shared memory.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer QBuf { vec4 q_buf[]; };
@@ -13,7 +11,7 @@ layout(std430, set = 0, binding = 3) writeonly buffer OBuf { vec4 o_buf[]; };
 layout(push_constant) uniform Push {
     uint seq_len;
     uint num_heads;
-    uint head_dim;        // <= 64, multiple of 4
+    uint head_dim;
     uint q_v4_off;
     uint k_v4_off;
     uint v_v4_off;

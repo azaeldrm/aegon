@@ -1,5 +1,3 @@
-// Clean-Room Hexagon v75 FP16 HMX GEMM Kernel for Q4_G32 (Plain & Striped)
-
 // HMX provenance:
 //   All declarations, constants, tile layouts, and instruction sequences in
 //   this file come exclusively from public clean-room sources (no proprietary
@@ -35,9 +33,8 @@
 #define HMX_MAX_NA              (HMX_MAX_BATCH / 32u)
 #define HMX_MAX_RING_SLOTS      8u
 #define HMX_MIN_RING_SLOTS      4u
-#define HMX_WAIT_TIMEOUT_TICKS  3840000ULL // 200 ms @ 19.2 MHz utimer
+#define HMX_WAIT_TIMEOUT_TICKS  3840000ULL
 
-// Step / status codes packed into op_init out[5]
 #define HMX_STEP_OK             0u
 #define HMX_STEP_DISABLED       1u
 #define HMX_STEP_NOT_COMPILED   2u
@@ -49,7 +46,6 @@
 #define HMX_STEP_ACQUIRE        8u
 #define HMX_STEP_RUNTIME_OFF    9u
 
-// Per-thread 128B-aligned static scratch for weight expansion (keeps FastRPC stack tiny)
 typedef struct __attribute__((aligned(128))) {
     HVX_Vector trans_a[32];
     HVX_Vector trans_b[32];
@@ -63,30 +59,26 @@ _Static_assert(HMX_MIN_RING_SLOTS <= HMX_MAX_RING_SLOTS, "HMX_MIN_RING_SLOTS mus
 _Static_assert((VTCM_HMX_SIZE % HMX_TILE_BYTES) == 0u, "VTCM_HMX_SIZE must be a whole number of HMX tiles");
 #endif
 
-// 16-entry FP16 LUT for Q4 signed values q = (nibble - 8) in -8..+7.
-// Placed in both even and odd halfwords of words 0..15 (and duplicated to 16..31)
-// so Q6_Wh_vlut16_VbVhR(idx, v_lut, 0) reads Vv.w[idx].h[0] == f16(idx - 8).
 static const union {
     uint16_t h[64];
     HVX_Vector v;
 } g_hmx_q4_f16_lut __attribute__((aligned(128))) = { .h = {
-    0xC800u, 0xC800u, //  0 -> -8.0
-    0xC700u, 0xC700u, //  1 -> -7.0
-    0xC600u, 0xC600u, //  2 -> -6.0
-    0xC500u, 0xC500u, //  3 -> -5.0
-    0xC400u, 0xC400u, //  4 -> -4.0
-    0xC200u, 0xC200u, //  5 -> -3.0
-    0xC000u, 0xC000u, //  6 -> -2.0
-    0xBC00u, 0xBC00u, //  7 -> -1.0
-    0x0000u, 0x0000u, //  8 ->  0.0
-    0x3C00u, 0x3C00u, //  9 -> +1.0
-    0x4000u, 0x4000u, // 10 -> +2.0
-    0x4200u, 0x4200u, // 11 -> +3.0
-    0x4400u, 0x4400u, // 12 -> +4.0
-    0x4500u, 0x4500u, // 13 -> +5.0
-    0x4600u, 0x4600u, // 14 -> +6.0
-    0x4700u, 0x4700u, // 15 -> +7.0
-    // Duplicate in upper half (words 16..31)
+    0xC800u, 0xC800u,
+    0xC700u, 0xC700u,
+    0xC600u, 0xC600u,
+    0xC500u, 0xC500u,
+    0xC400u, 0xC400u,
+    0xC200u, 0xC200u,
+    0xC000u, 0xC000u,
+    0xBC00u, 0xBC00u,
+    0x0000u, 0x0000u,
+    0x3C00u, 0x3C00u,
+    0x4000u, 0x4000u,
+    0x4200u, 0x4200u,
+    0x4400u, 0x4400u,
+    0x4500u, 0x4500u,
+    0x4600u, 0x4600u,
+    0x4700u, 0x4700u,
     0xC800u, 0xC800u, 0xC700u, 0xC700u, 0xC600u, 0xC600u, 0xC500u, 0xC500u,
     0xC400u, 0xC400u, 0xC200u, 0xC200u, 0xC000u, 0xC000u, 0xBC00u, 0xBC00u,
     0x0000u, 0x0000u, 0x3C00u, 0x3C00u, 0x4000u, 0x4000u, 0x4200u, 0x4200u,
@@ -94,15 +86,6 @@ static const union {
 } };
 _Static_assert(sizeof(g_hmx_q4_f16_lut) == 128u, "g_hmx_q4_f16_lut must be one 128B HVX vector");
 
-// ============================================================================
-// Step 3: Q4_G32 -> FP16 HMX Weight Tiles (HVX, Plain & Striped)
-// ============================================================================
-// Output layout per 32-row block (o in 0..31) and depth tile g (k = 32*g + kk):
-//   Tile g at dst_tiles + g * 2048 B = 16 HVX vectors v_out[0..15]:
-//   halfword index (kk / 2) * 64 + 2 * o + (kk & 1) = f16(q * scale).
-//
-// Builds 8 transposed + duplicated scale vectors v_sc[0..7] for 32 rows x 8 groups:
-//   v_sc[gg].h[2*o + 0] = v_sc[gg].h[2*o + 1] = sc_all[(r0 + o) * n_groups + g0 + gg].
 static __attribute__((noinline)) void hmx_transpose_scales_32x8(
     const uint16_t * __restrict sc_all,
     uint32_t r0,
@@ -111,16 +94,11 @@ static __attribute__((noinline)) void hmx_transpose_scales_32x8(
     HVX_Vector * __restrict sc_raw,
     HVX_Vector * __restrict v_sc_out
 ) {
-    // Pack 32 rows x 16 bytes into 4 vectors with row permutation:
-    //   sc_raw[q] = rows {q+0, q+8, q+16, q+24, q+4, q+12, q+20, q+28}
-    // so 5 vshuff stages land exact row order 0..31 per group g=0..7.
-    // Note: n_groups is always a multiple of 8 (16 bytes/row), so 8B-aligned sc_all
-    // stays 8B-aligned for every row and avoids 32 memcpy@plt calls on Hexagon.
     static const uint8_t k_row_perm[8] = { 0u, 8u, 16u, 24u, 4u, 12u, 20u, 28u };
     const uint16_t *base = sc_all + (size_t)r0 * n_groups + g0;
     if ((((uintptr_t)base) & 7u) == 0u) {
         uint64_t *dst64 = (uint64_t *)sc_raw;
-        const size_t stride64 = (size_t)n_groups >> 2; // n_groups * 2 / 8
+        const size_t stride64 = (size_t)n_groups >> 2;
         const uint64_t *base64 = (const uint64_t *)base;
         for (uint32_t q = 0u; q < 4u; q++) {
             uint64_t *dq = dst64 + (size_t)q * 16u;
@@ -159,7 +137,6 @@ static __attribute__((noinline)) void hmx_transpose_scales_32x8(
     HVX_VectorPair f0 = Q6_W_vshuff_VVR(Q6_V_lo_W(e1), Q6_V_lo_W(e0), -32);
     HVX_VectorPair f1 = Q6_W_vshuff_VVR(Q6_V_hi_W(e1), Q6_V_hi_W(e0), -32);
 
-    // Duplicate each halfword into (2*o, 2*o+1) to match HMX weight tile layout
     HVX_VectorPair g01 = Q6_W_vshuff_VVR(Q6_V_lo_W(f0), Q6_V_lo_W(f0), -2);
     HVX_VectorPair g23 = Q6_W_vshuff_VVR(Q6_V_hi_W(f0), Q6_V_hi_W(f0), -2);
     HVX_VectorPair g45 = Q6_W_vshuff_VVR(Q6_V_lo_W(f1), Q6_V_lo_W(f1), -2);
@@ -175,10 +152,6 @@ static __attribute__((noinline)) void hmx_transpose_scales_32x8(
     v_sc_out[7] = Q6_V_hi_W(g67);
 }
 
-// Stage 1 + Stage 2 of 32-row x 64-halfword transpose (8192 weights = 32 x 128 B).
-// Reads 32 rows at qs_base + o * q_stride (128 B per row) into trans_b[0..31],
-// grouped into 4 independent 8-vector quarters for register-only Stages 3..5.
-// Kept noinline so striped blk32/tail16 loops do not hoist 32 stride multiplies or spill vectors.
 static __attribute__((noinline)) void hmx_transpose_32x128_stage12(
     const uint8_t * __restrict qs_base,
     size_t q_stride,
@@ -187,7 +160,6 @@ static __attribute__((noinline)) void hmx_transpose_32x128_stage12(
 ) {
     const uint32_t aligned = ((((uintptr_t)qs_base) | q_stride) & 127u) == 0u;
     const uint8_t *p = qs_base;
-    // Stage 1: interleave 2-byte halfwords across row pairs (2i, 2i+1)
     if (aligned) {
 #ifdef __hexagon__
         _Pragma("clang loop unroll(disable)")
@@ -215,7 +187,6 @@ static __attribute__((noinline)) void hmx_transpose_32x128_stage12(
             trans_a[16u + i] = Q6_V_hi_W(pr);
         }
     }
-    // Stage 2: interleave 4-byte blocks within each 16-vector half
     for (uint32_t half = 0u; half < 2u; half++) {
         const HVX_Vector *a_h = trans_a + half * 16u;
         HVX_Vector *b_h = trans_b + half * 16u;
@@ -230,11 +201,6 @@ static __attribute__((noinline)) void hmx_transpose_32x128_stage12(
     }
 }
 
-// Expand one transposed 128B nibble vector `t` (two 64B halves = 4 HMX output vectors = 256 weights):
-//   dst_v[p0]     <- low nibbles of bytes 0..63
-//   dst_v[p0 + 8] <- high nibbles of bytes 0..63
-//   dst_v[p0 + 1] <- low nibbles of bytes 64..127
-//   dst_v[p0 + 9] <- high nibbles of bytes 64..127
 static __attribute__((always_inline)) inline void hmx_expand_tvec_4out(
     HVX_Vector t,
     HVX_Vector v_0f,
@@ -255,7 +221,6 @@ static __attribute__((always_inline)) inline void hmx_expand_tvec_4out(
     dst_v[p0 + 9u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(w1), v_sc));
 }
 
-// Expand 8 groups (256 cols = 8192 weights) in plain layout into 8 contiguous HMX tiles (16 KB).
 static __attribute__((noinline)) void hmx_expand_q4_plain_8g(
     HVX_Vector * __restrict dst_tiles_v,
     const uint8_t * __restrict qs_base,
@@ -279,7 +244,6 @@ static __attribute__((noinline)) void hmx_expand_q4_plain_8g(
         HVX_VectorPair p2 = Q6_W_vshuff_VVR(b_q[5], b_q[4], -8);
         HVX_VectorPair p3 = Q6_W_vshuff_VVR(b_q[7], b_q[6], -8);
 
-        // sub = 0: group gg = 2*qtr + 0
         {
             uint32_t gg = qtr * 2u;
             HVX_Vector v_sc = scr->v_sc[gg];
@@ -293,7 +257,6 @@ static __attribute__((noinline)) void hmx_expand_q4_plain_8g(
             hmx_expand_tvec_4out(Q6_V_lo_W(t23), v_0f, v_lut, v_sc, tile_v, 4u);
             hmx_expand_tvec_4out(Q6_V_hi_W(t23), v_0f, v_lut, v_sc, tile_v, 6u);
         }
-        // sub = 1: group gg = 2*qtr + 1
         {
             uint32_t gg = qtr * 2u + 1u;
             HVX_Vector v_sc = scr->v_sc[gg];
@@ -310,7 +273,6 @@ static __attribute__((noinline)) void hmx_expand_q4_plain_8g(
     }
 }
 
-// Expand 32 groups (1024 cols = 32768 weights) in striped blk32 layout into 32 HMX tiles (64 KB).
 static __attribute__((noinline)) void hmx_expand_q4_stripe_blk32(
     HVX_Vector * __restrict dst_tiles_v,
     const uint8_t * __restrict qs_base,
@@ -321,7 +283,6 @@ static __attribute__((noinline)) void hmx_expand_q4_stripe_blk32(
     uint32_t g0,
     hmx_thr_scratch_t * __restrict scr
 ) {
-    // Transpose all 32 group scales once (shared across all 4 word stripes w=0..3)
     for (uint32_t c = 0u; c < 4u; c++) {
         hmx_transpose_scales_32x8(sc_all, r0, n_groups, g0 + c * 8u, scr->sc_raw, scr->v_sc + c * 8u);
     }
@@ -343,7 +304,6 @@ static __attribute__((noinline)) void hmx_expand_q4_stripe_blk32(
             HVX_VectorPair p_2 = Q6_W_vshuff_VVR(b_q[5], b_q[4], -8);
             HVX_VectorPair p_3 = Q6_W_vshuff_VVR(b_q[7], b_q[6], -8);
 
-            // sub = 0: groups 8*qtr + 0..3
             {
                 uint32_t gb = qtr * 8u;
                 HVX_VectorPair e0 = Q6_W_vshuff_VVR(Q6_V_lo_W(p_1), Q6_V_lo_W(p_0), -16);
@@ -355,7 +315,6 @@ static __attribute__((noinline)) void hmx_expand_q4_stripe_blk32(
                 hmx_expand_tvec_4out(Q6_V_lo_W(t23), v_0f, v_lut, scr->v_sc[gb + 2u], dst_tiles_v + (gb + 2u) * 16u, p0);
                 hmx_expand_tvec_4out(Q6_V_hi_W(t23), v_0f, v_lut, scr->v_sc[gb + 3u], dst_tiles_v + (gb + 3u) * 16u, p0);
             }
-            // sub = 1: groups 8*qtr + 4..7
             {
                 uint32_t gb = qtr * 8u + 4u;
                 HVX_VectorPair e0 = Q6_W_vshuff_VVR(Q6_V_hi_W(p_1), Q6_V_hi_W(p_0), -16);
@@ -371,7 +330,6 @@ static __attribute__((noinline)) void hmx_expand_q4_stripe_blk32(
     }
 }
 
-// Expand 16 groups (512 cols = 16384 weights) in striped tail16 layout into 16 HMX tiles (32 KB).
 static __attribute__((noinline)) void hmx_expand_q4_stripe_tail16(
     HVX_Vector * __restrict dst_tiles_v,
     const uint8_t * __restrict qs_base,
@@ -395,7 +353,6 @@ static __attribute__((noinline)) void hmx_expand_q4_stripe_tail16(
         hmx_transpose_32x128_stage12(qs_base + (size_t)v_idx * 128u, q_stride, scr->trans_a, scr->trans_b);
 
         for (uint32_t qtr = 0u; qtr < 4u; qtr++) {
-            // qtr 0..1 => word w = 2*v_idx + 0, groups 0..15; qtr 2..3 => word w = 2*v_idx + 1, groups 0..15
             uint32_t w = v_idx * 2u + (qtr >> 1);
             uint32_t p0 = w * 2u;
             uint32_t gb0 = (qtr & 1u) * 8u;
@@ -406,7 +363,6 @@ static __attribute__((noinline)) void hmx_expand_q4_stripe_tail16(
             HVX_VectorPair p_2 = Q6_W_vshuff_VVR(b_q[5], b_q[4], -8);
             HVX_VectorPair p_3 = Q6_W_vshuff_VVR(b_q[7], b_q[6], -8);
 
-            // sub = 0
             {
                 uint32_t gb = gb0;
                 HVX_VectorPair e0 = Q6_W_vshuff_VVR(Q6_V_lo_W(p_1), Q6_V_lo_W(p_0), -16);
@@ -418,7 +374,6 @@ static __attribute__((noinline)) void hmx_expand_q4_stripe_tail16(
                 hmx_expand_tvec_4out(Q6_V_lo_W(t23), v_0f, v_lut, scr->v_sc[gb + 2u], dst_tiles_v + (gb + 2u) * 16u, p0);
                 hmx_expand_tvec_4out(Q6_V_hi_W(t23), v_0f, v_lut, scr->v_sc[gb + 3u], dst_tiles_v + (gb + 3u) * 16u, p0);
             }
-            // sub = 1
             {
                 uint32_t gb = gb0 + 4u;
                 HVX_VectorPair e0 = Q6_W_vshuff_VVR(Q6_V_hi_W(p_1), Q6_V_hi_W(p_0), -16);
@@ -434,9 +389,6 @@ static __attribute__((noinline)) void hmx_expand_q4_stripe_tail16(
     }
 }
 
-// Expand 32 rows (r0..r0+31) for input column slice [k0, k0 + k_len) into k_len/32 HMX weight tiles.
-// Preconditions: (cols & 255) == 0, (k_len & 255) == 0, and if striped != 0 then (k0 & 1023) == 0
-// and either (k_len & 1023) == 0 or (k0 + k_len) == cols.
 static __attribute__((noinline)) void hmx_expand_q4_32rows_kchunk(
     void * __restrict dst_tiles,
     const uint8_t * __restrict qs_all,
@@ -466,7 +418,6 @@ static __attribute__((noinline)) void hmx_expand_q4_32rows_kchunk(
         return;
     }
 
-    // Striped layout (matches q4_stripe_hvx.inc): blk32 (4 vecs = 1024 cols), tail16 (2 vecs), tail8 (1 vec)
     uint32_t n_blk32 = n_hvx >> 2;
     size_t byte_off = 0u;
     uint32_t g_cur = g_start;
@@ -501,13 +452,6 @@ static __attribute__((noinline)) void hmx_expand_q4_32rows_kchunk(
     }
 }
 
-// ============================================================================
-// Step 4: f32 Activations -> FP16 HMX Act Tiles (with exact power-of-2 norm)
-// ============================================================================
-// Compute exact power-of-2 normalization factor for a single token slice x[0..k_len-1]:
-//   - Returns tok_scale = 2^e (exact f32 power of 2) and *out_inv_scale = 2^(-e)
-//     such that max_k |x[k] * inv_scale| <= 1.0 (cannot overflow FP16 or lose precision).
-//   - If max_abs == 0, both tok_scale and inv_scale are 1.0f.
 static inline float hmx_compute_row_pow2_scale(
     const float * __restrict row,
     uint32_t k_len,
@@ -542,14 +486,12 @@ static inline float hmx_compute_row_pow2_scale(
     }
     int32_t exp;
     if (biased_exp == 0u) {
-        // Subnormal f32: find leading 1 bit
         uint32_t m = max_u & 0x7fffffu;
         exp = -126;
         while ((m & 0x400000u) == 0u) { m <<= 1; exp--; }
     } else {
         exp = (int32_t)biased_exp - 127;
     }
-    // Scale by 2^(exp + 1) so max |x_norm| in [0.5, 1.0), clamped to normal f32 exponent range
     int32_t e_scale = exp + 1;
     if (e_scale > 126)  e_scale = 126;
     if (e_scale < -125) e_scale = -125;
@@ -561,11 +503,6 @@ static inline float hmx_compute_row_pow2_scale(
     return fwd.f;
 }
 
-// Pack token pair (t0 = 32*ta + 2*p, t1 = t0 + 1) for column slice [k0, k0 + k_len)
-// into HMX activation tiles at act_ta_base + g * 2048 B, vector slot p:
-//   halfword 2*kk + 0 = f16(x[t0, k0 + 32*g + kk] * inv_scale0)
-//   halfword 2*kk + 1 = f16(x[t1, k0 + 32*g + kk] * inv_scale1)
-// Tokens >= batch are zero-padded.
 static __attribute__((noinline)) void hmx_pack_act_pair_kchunk(
     void * __restrict act_ta_base,
     const float * __restrict x_all,
@@ -632,12 +569,6 @@ static __attribute__((noinline)) void hmx_pack_act_pair_kchunk(
     }
 }
 
-// ============================================================================
-// Step 5: FP16 HMX Output Tiles ([na x 32 x 32]) -> f32 out[B x rows]
-// ============================================================================
-// Converts `na` FP16 output tiles for output row block r0..r0+31 into f32 out[t * rows + r0..r0+31],
-// multiplying each token row back by its exact power-of-2 tok_scales[t].
-// When `accumulate != 0`, adds into existing out[t * rows + r0..r0+31] (used for K-chunking).
 static __attribute__((noinline)) void hmx_unpack_out_32rows(
     const void * __restrict out_tiles,
     float * __restrict out,
@@ -689,17 +620,12 @@ static __attribute__((noinline)) void hmx_unpack_out_32rows(
 
 #ifndef AEGON_HMX_PACK_ONLY
 
-// ============================================================================
-// Step 1: HMX Weak Symbols & Lifecycle (Hexagon v75 + Host Stub)
-// ============================================================================
 #if defined(__hexagon__) && defined(__HMX__)
 #define AEGON_HMX_COMPILED 1
 #else
 #define AEGON_HMX_COMPILED 0
 #endif
 
-// Test-only host simulator hook: enables the full HMX ring/K-chunk driver on PC using a scalar
-// C FP16 tile multiply model. Never enabled on Hexagon or production builds.
 #if AEGON_HMX_COMPILED || (defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__))
 #define AEGON_HMX_ACTIVE 1
 #else
@@ -707,8 +633,6 @@ static __attribute__((noinline)) void hmx_unpack_out_32rows(
 #endif
 
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
-// Fault-injection counter for host emulator tests:
-//   -1 = disabled; >= 0 = decrement on each HMX GEMM dispatch, abort mid-ring when reaching 0.
 static volatile int32_t g_hmx_sim_fail_after = -1;
 #endif
 
@@ -750,7 +674,7 @@ typedef struct {
     uint32_t powered;
     uint32_t pwr_used;
     uint32_t syms_resolved;
-    uint32_t op_locked; // Per-op lock state owned exclusively by thread 0 inside hvx_enter/hvx_leave
+    uint32_t op_locked;
     uint64_t pwr_ctx[2];
     uint8_t *vtcm_base;
     uint32_t vtcm_bytes;
@@ -759,7 +683,6 @@ typedef struct {
 static hmx_state_t g_hmx;
 static hmx_thr_scratch_t g_hmx_thr_scratch[MAX_WORKERS] __attribute__((aligned(128)));
 
-// Cached activation metadata from hmx_prepare_act_f32()
 typedef struct {
     const float *x_all;
     uint32_t batch;
@@ -772,14 +695,12 @@ typedef struct {
 
 static hmx_act_cache_t g_hmx_act;
 
-// Ring-buffer job descriptor (in static BSS, never on the 16 KB FastRPC stack)
 #define HMX_SLOT_FREE       0u
 #define HMX_SLOT_WGT_READY  1u
 #define HMX_SLOT_OUT_READY  2u
 #define HMX_SLOT_CONVERTING 3u
 
 typedef struct {
-    // Common inputs
     const float    *x_all;
     const uint8_t  *qs_all;
     const uint16_t *sc_all;
@@ -795,16 +716,13 @@ typedef struct {
     uint32_t        n_blocks;
     uint32_t        n_slots;
     uint32_t        accumulate;
-    // Optional fused PLE GEGLU mode (NULL for all standard GEMMs):
-    // when non-NULL, outcvt computes gelu_tanh(out) * fused_ple_src -> fused_dst_act_vtcm + blk_exp.
     const float    *fused_ple_src;
     uint8_t        *fused_dst_act_vtcm;
     uint32_t        fused_dst_kt;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
-    uint32_t        sim_fail_block; // 0xffffffffu = no injected failure; else abort on this block
+    uint32_t        sim_fail_block;
 #endif
 
-    // VTCM pointers (all 2048B aligned)
     uint8_t        *bias_vtcm;
     uint8_t        *act_vtcm;
     uint8_t        *ring_vtcm;
@@ -812,7 +730,6 @@ typedef struct {
     uint32_t        slot_out_bytes;
     uint32_t        slot_stride_bytes;
 
-    // Atomic pipeline state
     volatile uint32_t next_block __attribute__((aligned(64)));
     volatile uint32_t abort_flag __attribute__((aligned(64)));
     volatile uint32_t hmx_done   __attribute__((aligned(64)));
@@ -870,7 +787,7 @@ static uint32_t hmx_resolve_syms(void) {
 static int hmx_power_req(uint32_t up) {
     uint64_t req[32];
     for (uint32_t i = 0u; i < 32u; i++) ((volatile uint64_t *)req)[i] = 0ULL;
-    ((volatile uint32_t *)req)[0] = 13u; // HMX power type 13 (oxstack/oxe; verified on S24 Ultra)
+    ((volatile uint32_t *)req)[0] = 13u;
     ((volatile uint8_t *)req)[8]  = (uint8_t)(up ? 1u : 0u);
     g_hmx.pwr_used = 1u;
     return HAP_power_set ? HAP_power_set(g_hmx.pwr_ctx, req) : -1000;
@@ -931,7 +848,7 @@ static void hmx_open(uint32_t flags) {
         __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
         return;
     }
-    g_hmx.ctx_id = 0x53494d31u; // "SIM1"
+    g_hmx.ctx_id = 0x53494d31u;
     g_hmx.powered = 1u;
     g_hmx.vtcm_base = (uint8_t *)g_ctx.vtcm_base + VTCM_HMX_OFF;
     g_hmx.vtcm_bytes = g_ctx.vtcm_bytes - VTCM_HMX_OFF;
@@ -990,7 +907,6 @@ static void hmx_open(uint32_t flags) {
         return;
     }
 
-    // Do not request additional VTCM here: HAP_request_VTCM in op_init already owns all 8 MB.
     unsigned ctx = p_cr_acquire(attr, 100000u);
     if (ctx == 0u) {
         g_hmx.step = HMX_STEP_ACQUIRE;
@@ -1003,7 +919,6 @@ static void hmx_open(uint32_t flags) {
     g_hmx.vtcm_base = (uint8_t *)g_ctx.vtcm_base + VTCM_HMX_OFF;
     g_hmx.vtcm_bytes = g_ctx.vtcm_bytes - VTCM_HMX_OFF;
 
-    // Initialize HMX FP16 bias tile (PRM 2.3.1: scale 1.0 = 0x3c00 in first 32 words, zero bias)
     volatile uint32_t *bv = (volatile uint32_t *)g_hmx.vtcm_base;
     for (uint32_t i = 0u; i < 32u; i++)  bv[i] = 0x3c00u;
     for (uint32_t i = 32u; i < 512u; i++) bv[i] = 0u;
@@ -1015,7 +930,6 @@ static void hmx_open(uint32_t flags) {
 #endif
 }
 
-// Acquire per-op HMX lock lazily on thread 0 (released by hmx_release_op_lock in hvx_leave).
 static inline int hmx_ensure_locked(void) {
 #if AEGON_HMX_COMPILED
     if (__atomic_load_n(&g_hmx.ok, __ATOMIC_ACQUIRE) == 0u) return 0;
@@ -1045,8 +959,6 @@ static inline int hmx_ensure_locked(void) {
 }
 
 #if AEGON_HMX_COMPILED
-// Execute one [32 x 32] FP16 HMX tile multiply-accumulate across `kt` depth tiles.
-// Splits kt > 32 into <=32-crouton packets so Rt[dC] (5 bits, max 31) never overflows.
 static __attribute__((always_inline)) inline void hmx_f16_mul_tiles(
     const void *act_ptr,
     const void *wgt_ptr,
@@ -1078,9 +990,6 @@ static __attribute__((always_inline)) inline void hmx_f16_mul_tiles(
     __asm__ volatile("mxmem(%0,%1):after.hf = acc" :: "r"(out_addr), "r"(0u) : "memory");
 }
 
-// Wait until HMX has stored the tile at `out_ptr`. HMX runs behind the issuing thread and `syncht`
-// does not wait for it (S24 Ultra: a pass timed with only `syncht` reads 0.05 us). A load from the
-// stored tile does. Other threads may read HMX output only after this.
 static inline void hmx_wait_tile(const void *out_ptr) {
     (void)*(const volatile uint32_t *)((const uint8_t *)out_ptr + HMX_TILE_BYTES - 4u);
     thread_handoff_sync();
@@ -1092,9 +1001,6 @@ static inline void hmx_publish_output(hmx_gemm_job_t *j, uint32_t s) {
     __atomic_store_n(&j->slot_state[s], HMX_SLOT_OUT_READY, __ATOMIC_RELEASE);
 }
 #elif defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
-// Test-only scalar C model of FP16 HMX [32 x 32] tile multiply across `kt` depth tiles.
-// Uses the exact PRM tile layouts produced by hmx_pack_act_pair_kchunk / hmx_expand_q4_32rows_kchunk
-// and consumed by hmx_unpack_out_32rows.
 static void hmx_f16_mul_tiles(
     const void *act_ptr,
     const void *wgt_ptr,
@@ -1160,11 +1066,6 @@ static inline void hmx_publish_output(hmx_gemm_job_t *j, uint32_t s) {
 }
 #endif
 
-// ============================================================================
-// VTCM Layout Planner & Worker Slices
-// ============================================================================
-// Pick K-chunk size and ring slot count fitting strictly inside g_hmx.vtcm_bytes:
-//   bias (2 KB) + act (na * kt_chunk * 2 KB) + n_slots * (kt_chunk * 2 KB + na * 2 KB) <= avail.
 static inline void hmx_plan_vtcm(
     uint32_t cols, uint32_t na, uint32_t avail_bytes,
     uint32_t *out_k_chunk, uint32_t *out_n_slots
@@ -1172,16 +1073,14 @@ static inline void hmx_plan_vtcm(
     uint32_t usable = (avail_bytes > HMX_TILE_BYTES) ? (avail_bytes - HMX_TILE_BYTES) : 0u;
     uint32_t k_chunk = cols;
 
-    // Check if full cols fits at least HMX_MIN_RING_SLOTS slots
     uint32_t kt = k_chunk >> 5;
     uint32_t act_b = na * kt * HMX_TILE_BYTES;
     uint32_t slot_b = (kt + na) * HMX_TILE_BYTES;
     if (act_b + HMX_MIN_RING_SLOTS * slot_b > usable) {
-        // Choose largest multiple of 1024 (striped blk32 boundary) that fits >= HMX_MIN_RING_SLOTS
         uint32_t max_kt = (usable / HMX_TILE_BYTES > HMX_MIN_RING_SLOTS * na)
             ? ((usable / HMX_TILE_BYTES - HMX_MIN_RING_SLOTS * na) / (na + HMX_MIN_RING_SLOTS))
             : 0u;
-        k_chunk = (max_kt & ~31u) << 5; // multiple of 1024
+        k_chunk = (max_kt & ~31u) << 5;
         if (k_chunk < 1024u) k_chunk = 1024u;
         if (k_chunk > cols)  k_chunk = cols;
         kt = k_chunk >> 5;
@@ -1195,7 +1094,6 @@ static inline void hmx_plan_vtcm(
     *out_n_slots = n_slots;
 }
 
-// Worker slice: pack f32 activations [k0, k0 + k_len) into VTCM act tiles across all threads.
 static __attribute__((noinline)) void run_hmx_pack_act_slice(uint32_t tid) {
     const hmx_gemm_job_t *j = &g_hmx_job;
     uint32_t total_pairs = j->na * 16u;
@@ -1211,13 +1109,6 @@ static __attribute__((noinline)) void run_hmx_pack_act_slice(uint32_t tid) {
     }
 }
 
-// ============================================================================
-// Fused HMX MLP (gate/up -> f32/qf32 GeGLU -> block-norm FP16 VTCM -> rescale -> down)
-// and Fused PLE (ple_gate -> f32/qf32 GeGLU(ple_l) -> block-norm FP16 VTCM -> rescale -> ple_proj)
-// ============================================================================
-// Per-block, per-token exact power-of-2 exponent for two-stage block-exponent normalization:
-//   -128 = block is all zeros (exact 0x0000 in VTCM);
-//   [-125..+126] = block values in VTCM are scaled by 2^(-e) so max |val| in [0.5, 1.0).
 static int8_t g_hmx_fused_blk_exp[HMX_MAX_COLS / 32u][HMX_MAX_BATCH] __attribute__((aligned(128)));
 static float  g_hmx_fused_gu_scales[HMX_MAX_BATCH] __attribute__((aligned(128)));
 
@@ -1259,8 +1150,6 @@ typedef struct {
 
 static hmx_fused_mlp_job_t g_hmx_fused_job __attribute__((aligned(128)));
 
-// Compute exact power-of-2 block exponent e in [-125, +126] for one 32-element f32 HVX vector
-// such that max_i |v[i] * 2^(-e)| in [0.5, 1.0), returning -128 when all lanes are exact zero.
 static inline int8_t hmx_vec32_pow2_exp(HVX_Vector v, float * __restrict out_inv) {
     HVX_Vector vmax = Q6_V_vand_VV(v, Q6_V_vsplat_R(0x7fffffff));
     vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 64));
@@ -1295,9 +1184,6 @@ static inline int8_t hmx_vec32_pow2_exp(HVX_Vector v, float * __restrict out_inv
     return (int8_t)e_scale;
 }
 
-// Compute gelu_tanh(gate) * up in f32/qf32 directly from HMX FP16 output tiles for 32 output
-// columns (block `b`), normalize each 32-element token block to [0.5, 1.0), and store directly
-// into `down_act_vtcm` (HMX activation tile layout matches output tile layout with 0 transpose).
 static __attribute__((noinline)) void hmx_fused_geglu_pack_32cols(
     const void * __restrict out_gate,
     const void * __restrict out_up,
@@ -1354,8 +1240,6 @@ static __attribute__((noinline)) void hmx_fused_geglu_pack_32cols(
     }
 }
 
-// Compute gelu_tanh(ple_gate) * ple_l directly from ple_gate HMX FP16 tiles + f32 ple_l,
-// writing block-normalized FP16 activation tiles straight into ple_proj's VTCM activation buffer.
 static __attribute__((noinline)) void hmx_fused_ple_geglu_pack_32cols(
     const void * __restrict out_gate,
     const float * __restrict ple_l,
@@ -1414,10 +1298,6 @@ static __attribute__((noinline)) void hmx_fused_ple_geglu_pack_32cols(
     }
 }
 
-// 4-thread HVX VTCM-to-VTCM exponent-alignment pass:
-// Computes each token's exact row-max exponent E_row[t] across all kt_dn blocks, sets
-// g_hmx_act.tok_scales[t] = 2^(E_row[t]), and rescales each block g by exact power-of-2
-// 2^(-(E_row[t] - blk_exp[g][t])) in VTCM (skipping blocks already at E_row or zero).
 static __attribute__((noinline)) void run_hmx_fused_rescale_act_slice(uint32_t tid) {
     const hmx_fused_mlp_job_t *j = &g_hmx_fused_job;
     const uint32_t total_pairs = j->na * 16u;
@@ -1469,7 +1349,7 @@ static __attribute__((noinline)) void run_hmx_fused_rescale_act_slice(uint32_t t
             int32_t e0 = (int32_t)g_hmx_fused_blk_exp[g][t0];
             uint16_t h0;
             if (e0 == -128) {
-                h0 = 0x3c00u; // already 0.0 in VTCM
+                h0 = 0x3c00u;
             } else {
                 int32_t d0 = emax0 - e0;
                 h0 = (d0 <= 14) ? (uint16_t)((15 - d0) << 10) : 0x0000u;
@@ -1496,8 +1376,6 @@ static __attribute__((noinline)) void run_hmx_fused_rescale_act_slice(uint32_t t
     }
 }
 
-// Opportunistically claim and convert any slot in HMX_SLOT_OUT_READY.
-// Returns 1 if a slot was converted, 0 otherwise.
 static inline int hmx_try_convert_one_slot(hmx_gemm_job_t *j) {
     for (uint32_t s = 0u; s < j->n_slots; s++) {
         uint32_t expected = HMX_SLOT_OUT_READY;
@@ -1534,7 +1412,6 @@ static inline void hmx_trip_timeout(hmx_gemm_job_t *j) {
     __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
 }
 
-// 2D L2 prefetch of an entire 32-row block (all 32 rows of nibbles + scales for [k0, k0 + k_len)).
 static inline void hmx_l2fetch_block(
     const uint8_t *qs_all, const uint16_t *sc_all,
     uint32_t r0, uint32_t cols, uint32_t k0, uint32_t k_len
@@ -1547,8 +1424,6 @@ static inline void hmx_l2fetch_block(
     l2fetch_2d((const uint8_t *)sc_all + (size_t)r0 * s_stride + (size_t)(k0 >> 5) * 2u, s_width, s_stride, 32u);
 }
 
-// Wait until ring slot `s = b % n_slots` is FREE and expects block `b`.
-// Returns 1 when acquired, 0 on abort/timeout.
 static inline int hmx_wait_slot_free(hmx_gemm_job_t *j, uint32_t b, uint32_t s) {
     uint64_t t_start = read_utimer();
     while (__atomic_load_n(&j->slot_state[s], __ATOMIC_ACQUIRE) != HMX_SLOT_FREE
@@ -1564,9 +1439,6 @@ static inline int hmx_wait_slot_free(hmx_gemm_job_t *j, uint32_t b, uint32_t s) 
     return 1;
 }
 
-// Thread-0 opportunistic single-block helper when the next HMX block `b` is not ready yet.
-// Only claims `nb` via CAS when `nb < b + n_slots` AND `slot[nb % n_slots]` is already (FREE, nb),
-// so Thread 0 never blocks waiting for a slot and cannot deadlock or stall HMX.
 static __attribute__((noinline)) int hmx_t0_try_help_one_block(
     hmx_gemm_job_t *j, uint32_t cur_b, hmx_thr_scratch_t *scr
 ) {
@@ -1593,25 +1465,6 @@ static __attribute__((noinline)) int hmx_t0_try_help_one_block(
     return 1;
 }
 
-// Worker slice: pipelined Q4_G32 -> FP16 HMX GEMM for one K-chunk.
-// Thread 0 holds the HMX lock, consumes ready slots in order (b = 0..n_blocks-1),
-// and opportunistically expands a block when HMX would otherwise wait.
-// Threads 1..n_threads-1 prefetch the next 32-row block with l2fetch_2d one block ahead,
-// expand into ring slots, and convert finished FP16 output tiles to f32.
-//
-// Deadlock-freedom proof with two claimed blocks per worker (b_cur, b_next):
-//   1. Each worker claims b_cur before b_next via monotonic atomic next_block, so b_cur < b_next
-//      always holds. Therefore the globally smallest unexpanded block b_min is always some
-//      worker's b_cur (never anyone's b_next).
-//   2. Every block < b_min has already been expanded and published as WGT_READY, so Thread 0
-//      can consume all blocks < b_min without waiting on any worker, publishing their outputs
-//      as OUT_READY.
-//   3. Waiting workers (and Thread 0) convert any OUT_READY slot to FREE and advance
-//      slot_expected[s] to b_prev + n_slots. Thus slot[b_min % n_slots] is guaranteed to
-//      reach (FREE, b_min) in finite time.
-//   4. Thread 0 only helps on a block nb when nb < b + n_slots and slot[nb % n_slots] is
-//      already (FREE, nb), so Thread 0 never blocks on a slot.
-//   By induction on b_min = 0 .. n_blocks-1, every block completes with no cyclic waits.
 static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
     hmx_gemm_job_t *j = &g_hmx_job;
     hmx_thr_scratch_t *scr = &g_hmx_thr_scratch[tid];
@@ -1625,7 +1478,6 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
     if (tid == 0u) __atomic_store_n(&j->abort_flag, 1u, __ATOMIC_RELEASE);
     return;
 #else
-    // Single-threaded fallback (no producer/consumer waits needed)
     if (g_ctx.n_threads <= 1u) {
         uint8_t *wgt_ptr = j->ring_vtcm;
         uint8_t *out_ptr = wgt_ptr + j->slot_wgt_bytes;
@@ -1677,13 +1529,10 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
     }
 
     if (tid == 0u) {
-        // HMX owner: consume blocks strictly in order b = 0..n_blocks-1
         const uint8_t *bias_p   = j->bias_vtcm;
         const uint8_t *act_p0   = j->act_vtcm;
         const size_t   act_step = (size_t)j->kt * HMX_TILE_BYTES;
 
-        // Publish block b-1 only after block b is queued, so waiting for b-1 does not idle HMX.
-        // If block b is not ready yet, publish first, convert any finished output, or help expand one block.
         uint32_t pending = HMX_MAX_RING_SLOTS;
         for (uint32_t b = 0u; b < n_blocks; b++) {
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
@@ -1736,12 +1585,10 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
         if (pending < HMX_MAX_RING_SLOTS) hmx_publish_output(j, pending);
 
         __atomic_store_n(&j->hmx_done, 1u, __ATOMIC_RELEASE);
-        // Drain any remaining finished output slots
         while (hmx_try_convert_one_slot(j)) {}
         return;
     }
 
-    // HVX worker threads (tid >= 1): l2fetch_2d one block ahead + expand + output convert
     uint32_t b_cur = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
     if (b_cur < n_blocks) {
         hmx_l2fetch_block(j->qs_all, j->sc_all, b_cur * 32u, j->cols, j->k0, j->k_len);
@@ -1749,7 +1596,6 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
 
     while (b_cur < n_blocks) {
         if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
-        // Free finished output slots while current l2fetch is in flight
         (void)hmx_try_convert_one_slot(j);
 
         uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
@@ -1772,7 +1618,6 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
         b_cur = b_next;
     }
 
-    // Drain all remaining outputs until HMX is done and every slot is FREE
     uint64_t t_drain = read_utimer();
     for (;;) {
         if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
@@ -1799,7 +1644,6 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
 #endif
 }
 
-// Isolated benchmark worker slice: weight expansion with l2fetch_2d one block ahead.
 static __attribute__((noinline)) void run_hmx_bench_wexp_slice(uint32_t tid) {
     hmx_gemm_job_t *j = &g_hmx_job;
     hmx_thr_scratch_t *scr = &g_hmx_thr_scratch[tid];
@@ -1824,7 +1668,6 @@ static __attribute__((noinline)) void run_hmx_bench_wexp_slice(uint32_t tid) {
     }
 }
 
-// Isolated benchmark worker slice: output conversion ONLY across all threads.
 static __attribute__((noinline)) void run_hmx_bench_outcvt_slice(uint32_t tid) {
     hmx_gemm_job_t *j = &g_hmx_job;
     const uint8_t *src = j->ring_vtcm + j->slot_wgt_bytes;
@@ -1836,9 +1679,6 @@ static __attribute__((noinline)) void run_hmx_bench_outcvt_slice(uint32_t tid) {
     }
 }
 
-// ============================================================================
-// Step 6: Public Drivers (hmx_prepare_act_f32 + dispatch_q4_hmx_gemm_b)
-// ============================================================================
 static inline int hmx_can_handle(uint32_t rows, uint32_t cols, uint32_t batch) {
     if (__atomic_load_n(&g_hmx.ok, __ATOMIC_ACQUIRE) == 0u) return 0;
     if (rows == 0u || (rows & 31u) != 0u) return 0;
@@ -1897,9 +1737,6 @@ static inline void hmx_setup_kchunk_job(
     }
 }
 
-// Prepare f32 activations for one or more subsequent dispatch_q4_hmx_gemm_b calls.
-// If the entire cols fits in a single K-chunk, packs immediately across all HVX threads so
-// shared-input projections (e.g. Q/K/V or Gate/Up) reuse the packed VTCM activation tiles.
 static void hmx_prepare_act_f32(const float *x_all, uint32_t batch, uint32_t cols) {
     g_hmx_act.x_all = x_all;
     g_hmx_act.batch = batch;
@@ -1922,9 +1759,6 @@ static void hmx_prepare_act_f32(const float *x_all, uint32_t batch, uint32_t col
     g_hmx_act.packed_valid = 1u;
 }
 
-// Driver: same arguments as dispatch_q4_gemm_b plus `striped` (l2fetch_2d only).
-// Uses activations registered by hmx_prepare_act_f32().
-// Returns 1 if completed on HMX, 0 if not handled (caller falls back to HVX).
 static int dispatch_q4_hmx_gemm_b(
     const uint8_t *qs_all, const uint16_t *sc_all,
     uint32_t rows, uint32_t cols, uint32_t batch, float *out,
@@ -1984,9 +1818,6 @@ static int dispatch_q4_hmx_gemm_b(
     return 1;
 }
 
-// ============================================================================
-// Step 7: Isolated Breakdown Benchmark Helpers for op_q4_gemm_batch
-// ============================================================================
 static void hmx_bench_breakdown(
     const float *x_all, const uint8_t *qs_all, const uint16_t *sc_all,
     uint32_t rows, uint32_t cols, uint32_t batch, float *out, uint32_t striped,
@@ -2005,7 +1836,6 @@ static void hmx_bench_breakdown(
     if (n_slots == 0u) return;
     uint32_t k_chunks = (cols + k_chunk - 1u) / k_chunk;
 
-    // 1. Isolated activation pack timing (all K-chunks)
     uint64_t c0 = read_upcycle(), t0 = read_utimer();
     for (uint32_t k0 = 0u; k0 < cols; k0 += k_chunk) {
         uint32_t k_len = (cols - k0 > k_chunk) ? k_chunk : (cols - k0);
@@ -2016,7 +1846,6 @@ static void hmx_bench_breakdown(
     stats16[4] = read_utimer() - t0;
     stats16[3] = read_upcycle() - c0;
 
-    // 2. Isolated weight expansion with l2fetch_2d one block ahead
     c0 = read_upcycle(); t0 = read_utimer();
     for (uint32_t k0 = 0u; k0 < cols; k0 += k_chunk) {
         uint32_t k_len = (cols - k0 > k_chunk) ? k_chunk : (cols - k0);
@@ -2027,7 +1856,6 @@ static void hmx_bench_breakdown(
     stats16[6] = read_utimer() - t0;
     stats16[5] = read_upcycle() - c0;
 
-    // 3. Isolated HMX ONLY timing (weights already expanded in VTCM slot 0, repeated rows/32 times per K-chunk)
 #if AEGON_HMX_ACTIVE
     {
         uint32_t n_blocks = rows >> 5;
@@ -2056,7 +1884,6 @@ static void hmx_bench_breakdown(
     }
 #endif
 
-    // 4. Isolated output conversion ONLY timing (all rows/32 blocks x na tiles -> out)
     c0 = read_upcycle(); t0 = read_utimer();
     for (uint32_t k0 = 0u; k0 < cols; k0 += k_chunk) {
         uint32_t k_len = (cols - k0 > k_chunk) ? k_chunk : (cols - k0);
@@ -2067,7 +1894,6 @@ static void hmx_bench_breakdown(
     stats16[10] = read_utimer() - t0;
     stats16[9]  = read_upcycle() - c0;
 
-    // 5. Real end-to-end pipelined HMX run (writes verified output into `out`)
     g_hmx_act.packed_valid = 0u;
     c0 = read_upcycle(); t0 = read_utimer();
     hmx_prepare_act_f32(x_all, batch, cols);
@@ -2080,10 +1906,6 @@ static void hmx_bench_breakdown(
         | ((uint64_t)(k_chunks & 0xffu) << 48);
 }
 
-// ============================================================================
-// Step 8: Fused MLP Ring Pipeline (gate/up -> GEGLU -> VTCM down_act -> down)
-//         and Fused PLE Driver (ple_gate -> GEGLU(ple_l) -> ple_proj)
-// ============================================================================
 static inline void hmx_fused_trip_timeout(hmx_fused_mlp_job_t *j) {
     __atomic_store_n(&j->abort_flag, 1u, __ATOMIC_RELEASE);
     g_hmx.step = HMX_STEP_RUNTIME_OFF;
@@ -2286,7 +2108,6 @@ static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid)
         return;
     }
 
-    // HVX worker threads (tid >= 1): l2fetch_2d one paired block ahead + expand gate&up + fused GEGLU pack
     uint32_t b_cur = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
     if (b_cur < n_blocks) {
         uint32_t r0 = j->k0 + b_cur * 32u;
@@ -2345,13 +2166,6 @@ static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid)
 #endif
 }
 
-// Plan VTCM layout for fused gate/up -> GEGLU -> down inside g_hmx.vtcm_bytes (3832 KB = 1916 tiles):
-//   - Single-chunk mode (preferred, e.g. E2B hs=1536, inter=6144, B=128):
-//       gate/up: bias (1) | down_act (na*kt_inter) | gu_act (na*kt_gu) | gu_ring (n_slots_gu * 2*(kt_gu+na))
-//       down:    bias (1) | down_act (na*kt_inter) | down_ring (reclaims gu_act: n_slots_dn * (kt_inter+na))
-//   - Multi-chunk mode (e.g. E4B hs=2560, inter=10240, B=128):
-//       gu_act stays resident across K-chunks of `k_chunk` (multiple of 1024 for striped down blk32):
-//       bias (1) | gu_act (na*kt_gu) | down_act (na*kt_c) | shared ring for gate/up then down.
 static inline int hmx_plan_fused_mlp_vtcm(
     uint32_t hs, uint32_t inter, uint32_t na, uint32_t avail_bytes,
     uint32_t *out_k_chunk, uint32_t *out_n_slots_gu, uint32_t *out_n_slots_dn, uint32_t *out_single_chunk
@@ -2361,7 +2175,6 @@ static inline int hmx_plan_fused_mlp_vtcm(
     uint32_t kt_inter = inter >> 5;
     uint32_t slot_gu = 2u * (kt_gu + na);
 
-    // 1. Try single K-chunk (k_chunk == inter, gu_act reclaimed before down)
     uint32_t fixed_gu_1 = 1u + na * kt_inter + na * kt_gu;
     uint32_t fixed_dn_1 = 1u + na * kt_inter;
     uint32_t slot_dn_1  = kt_inter + na;
@@ -2378,7 +2191,6 @@ static inline int hmx_plan_fused_mlp_vtcm(
         return 1;
     }
 
-    // 2. Multi K-chunk (gu_act stays resident across chunks of `k_chunk`, multiple of 1024)
     uint32_t base_gu = 1u + na * kt_gu;
     if (base_gu + HMX_MIN_RING_SLOTS * slot_gu >= avail_tiles) return 0;
     if (base_gu + HMX_MIN_RING_SLOTS * na >= avail_tiles) return 0;
@@ -2386,7 +2198,7 @@ static inline int hmx_plan_fused_mlp_vtcm(
     uint32_t max_kt_gu = (avail_tiles - base_gu - HMX_MIN_RING_SLOTS * slot_gu) / na;
     uint32_t max_kt_dn = (avail_tiles - base_gu - HMX_MIN_RING_SLOTS * na) / (na + HMX_MIN_RING_SLOTS);
     uint32_t max_kt = (max_kt_gu < max_kt_dn) ? max_kt_gu : max_kt_dn;
-    max_kt &= ~31u; // multiple of 32 tiles = 1024 cols (striped blk32 boundary for down)
+    max_kt &= ~31u;
     if (max_kt < 32u) return 0;
 
     uint32_t k_chunk_max = max_kt << 5;
@@ -2411,9 +2223,6 @@ static inline int hmx_plan_fused_mlp_vtcm(
     return 1;
 }
 
-// Public driver: fused gate/up -> f32/qf32 GeGLU -> VTCM FP16 down_act -> down.
-// Returns 1 on success, 0 on unavailability or failure (caller redoes whole MLP on HVX from intact norm_b).
-// Timing: acc_gu = pack(norm_b) + fused gate/up/GEGLU ring; acc_geglu = VTCM rescale pass; acc_down = down ring.
 static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
     const float *norm_b,
     const uint8_t *gate_qs, const uint16_t *gate_sc, uint32_t gate_striped,
@@ -2433,7 +2242,6 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
         return 0;
     }
 
-    // Invalidate standard matmul activation cache (we own VTCM beyond bias tile).
     g_hmx_act.packed_valid = 0u;
     g_hmx_act.x_all = NULL;
 
@@ -2446,7 +2254,7 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
         down_act_vtcm  = bias_vtcm + HMX_TILE_BYTES;
         gu_act_vtcm    = down_act_vtcm + (size_t)na * (k_chunk >> 5) * HMX_TILE_BYTES;
         gu_ring_vtcm   = gu_act_vtcm + (size_t)na * kt_gu * HMX_TILE_BYTES;
-        down_ring_vtcm = gu_act_vtcm; // gu_act reclaimed before down runs
+        down_ring_vtcm = gu_act_vtcm;
     } else {
         gu_act_vtcm    = bias_vtcm + HMX_TILE_BYTES;
         down_act_vtcm  = gu_act_vtcm + (size_t)na * kt_gu * HMX_TILE_BYTES;
@@ -2454,7 +2262,6 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
         down_ring_vtcm = gu_ring_vtcm;
     }
 
-    // Pack norm_b once into gu_act_vtcm and save per-token scales in g_hmx_fused_gu_scales.
     uint64_t tp0 = read_utimer();
     hmx_setup_kchunk_job(&g_hmx_job, norm_b, NULL, NULL, 32u, hs, batch, NULL, 0u, 0u, hs, 1u, 0u);
     g_hmx_job.act_vtcm = gu_act_vtcm;
@@ -2489,7 +2296,6 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
         if (k_len > k_chunk) k_len = k_chunk;
         uint32_t kt_dn = k_len >> 5;
 
-        // 1. Fused gate/up + f32/qf32 GeGLU -> block-normalized FP16 down_act_vtcm
         uint64_t t0 = read_utimer();
         hmx_fused_mlp_job_t *fj = &g_hmx_fused_job;
         fj->gate_qs             = gate_qs;
@@ -2535,13 +2341,11 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
             return 0;
         }
 
-        // 2. 4-thread HVX VTCM-to-VTCM exponent-alignment pass -> sets g_hmx_act.tok_scales
         g_ctx.job_kind = JOB_KIND_HMX_FUSED_RESCALE_ACT;
         dispatch_current_job();
         uint64_t t2 = read_utimer();
         *acc_geglu += t2 - t1;
 
-        // 3. Down projection reading down_act_vtcm directly (0 DDR reads for activation!)
         hmx_setup_kchunk_job(
             &g_hmx_job, NULL, down_qs, down_sc,
             hs, inter, batch, mlp_o_b, down_striped,
@@ -2564,8 +2368,6 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_mlp_b(
     return 1;
 }
 
-// Public driver: fused PLE (ple_gate -> gelu_tanh(ple_gate) * ple_l -> VTCM FP16 -> ple_proj).
-// Returns 1 on success, 0 if unavailable or failed (caller falls back to HVX from intact h_b & ple_l).
 static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
     const float *h_b,
     const float *ple_l,
@@ -2601,7 +2403,6 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
     uint8_t *pg_act_vtcm   = proj_act_vtcm + (size_t)na * kt_pp * HMX_TILE_BYTES;
     uint8_t *pg_ring_vtcm  = pg_act_vtcm + (size_t)na * kt_pg * HMX_TILE_BYTES;
 
-    // 1. Pack h_b into pg_act_vtcm
     hmx_setup_kchunk_job(&g_hmx_job, h_b, NULL, NULL, 32u, hs, batch, NULL, 0u, 0u, hs, 1u, 0u);
     g_hmx_job.act_vtcm = pg_act_vtcm;
     g_ctx.job_kind = JOB_KIND_HMX_PACK_ACT;
@@ -2619,7 +2420,6 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
     }
 #endif
 
-    // 2. Run ple_gate with fused GEGLU(ple_l) -> block-normalized proj_act_vtcm
     hmx_setup_kchunk_job(
         &g_hmx_job, h_b, pg_qs, pg_sc,
         ple_dim, hs, batch, NULL, pg_striped,
@@ -2637,7 +2437,6 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
     dispatch_current_job();
     if (g_hmx_job.abort_flag != 0u) return 0;
 
-    // 3. Rescale proj_act_vtcm exponents across all 4 threads
     g_hmx_fused_job.down_act_vtcm = proj_act_vtcm;
     g_hmx_fused_job.batch         = batch;
     g_hmx_fused_job.na            = na;
@@ -2645,7 +2444,6 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
     g_ctx.job_kind = JOB_KIND_HMX_FUSED_RESCALE_ACT;
     dispatch_current_job();
 
-    // 4. Run ple_proj reading proj_act_vtcm directly (reclaiming pg_act_vtcm!)
     hmx_setup_kchunk_job(
         &g_hmx_job, NULL, pp_qs, pp_sc,
         hs, ple_dim, batch, ple_proj_b, pp_striped,
@@ -2661,5 +2459,5 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
     return (g_hmx_job.abort_flag == 0u) ? 1 : 0;
 }
 
-#endif // !AEGON_HMX_PACK_ONLY
-#endif // AEGON_HMX_F16_INC
+#endif
+#endif

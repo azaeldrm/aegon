@@ -1,7 +1,5 @@
 #version 450
 
-// Adreno-safe batched Q8_G32 SoA GEMM (2 rows/WG x up to 4 tokens/WG, 64 threads, no subgroup ops).
-// Used for batched Qwen3.5 MTP commit and prompt KV fill (fc, k_proj, v_proj).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
@@ -11,16 +9,16 @@ layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off;  // 16B aligned (multiple of 4)
-    uint sc_word_off;  // 4B aligned
-    uint x_vec4_off;   // float_off / 4
+    uint qs_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
     uint y_f32_off;
     uint batch;
     uint y_row_stride;
 } pc;
 
 shared float s_red[8][64];
-shared float s_part[8][8]; // separate array to avoid read/write race during reduction
+shared float s_part[8][8];
 
 float read_scale(uint sh_idx) {
     uint widx = pc.sc_word_off + (sh_idx >> 1u);

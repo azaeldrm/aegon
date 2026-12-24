@@ -1,9 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// 2D Batched Grouped RMSNorm for Hyper-Connection multi-stream states [batch, hc, hs].
-// Dispatch: (hc, batch, 1) — each WG normalizes stream `grp = gl_WorkGroupID.x` of token `tok = gl_WorkGroupID.y`
-// using shared per-stream weights at `w_off + grp * group_size`.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer XBuf  { float x_in[]; };

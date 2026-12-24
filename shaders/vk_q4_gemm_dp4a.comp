@@ -1,10 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Hardware INT8 DP4A (SPIR-V 1.6 OpSDotAccSat / PackedVectorFormat4x8Bit) 4x4 tiled Q4_G32 GEMM!
-// - 4 rows x 4 tokens per 64-thread workgroup (16 outputs/WG — Adreno 750 max-occupancy sweet spot!)
-// - Weight rows loaded ONCE as 128-bit uvec4; Q8_G32 activations streamed 1 token at a time (4x less BW!)
-// - Build step replaces `aegon_sdot4_acc` with hardware `OpSDotAccSat` + runs `spirv-opt -O` & `spirv-val`.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
@@ -26,7 +22,6 @@ layout(push_constant) uniform Push {
 
 shared float s_sub[16][8];
 
-// Patched at build time into SPIR-V `OpSDotAccSat %int %a %b %acc PackedVectorFormat4x8Bit`!
 int aegon_sdot4_acc(uint a, uint b, int acc) {
     return acc + int(a ^ b);
 }

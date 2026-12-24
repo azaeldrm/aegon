@@ -1,26 +1,3 @@
-// ============================================================================
-// Pure-HVX Q2_G32 (2.50 bpw) & Q2_G64 (2.25 bpw) Dense-Trunk Kernels +
-// Fused FWHT Activation Quantizers for Hexagon v75 (128B HVX)
-//
-// Formats:
-//   Q2_G32 (cols % 512 == 0):
-//     - qs:     [rows, cols/4]   (128B aligned; 8B per 32-el group)
-//     - scales: [rows, cols/32]  (128B aligned; f16 LE)
-//     - Shares quarter-packed activation buffer x_q3[0..3] & x_q3_sc_hf with Q3_G32!
-//       Uses x_q2_sum_x3 = 3 * sum(x_q) instead of x_q3_sum_x7 = 7 * sum(x_q).
-//
-//   Q2_G64 (cols % 512 == 0):
-//     - qs:     [rows, cols/4]   (128B aligned; 16B per 64-el group)
-//       b[0..16]: [1:0]=el j, [3:2]=el j+16, [5:4]=el j+32, [7:6]=el j+48
-//     - scales: [rows, cols/64]  (128B aligned; f16 LE)
-//     - Uses exact Q8_G32 activation quantization (matches CPU dot_q2_g64_row):
-//       x_q2g64[0..3] (16B per 64-el group per quarter), x_q2g64_sc_hf (f16(0.5*x_sc)),
-//       x_q2g64_sum_even_x3 (3*sum(x_q[2G])), x_q2g64_sum_odd_x3 (3*sum(x_q[2G+1])).
-//     - Weight scale duplication via single-cycle Q6_W_vshuff_VVR(w_sc, w_sc, -2)
-//       gives [w0,w0,w1,w1,...,w31,w31], aligning lo/hi of Q6_Wqf32_vmpy_VhfVhf
-//       directly with d_even / d_odd (ZERO vdeal in the fold!).
-// ============================================================================
-
 #ifndef AEGON_Q2_HVX_INC
 #define AEGON_Q2_HVX_INC
 
@@ -33,12 +10,6 @@
 #endif
 #endif
 
-// ============================================================================
-// Core HVX Primitives (compiled both on Hexagon v75 and under host HVX emu!)
-// ============================================================================
-
-// Pure-HVX 32-element Q8_G32 quantizer for Q2_G32 / Q2_G64:
-// Writes f16(0.5 * scale) and 3 * sum(x_q); returns 32 packed int8 bytes in lanes [0..31].
 #ifndef AEGON_QUANT_Q2_CORE_DEFINED
 #define AEGON_QUANT_Q2_CORE_DEFINED
 static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_q2_vec(
@@ -80,7 +51,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_q2_vec
     return Q6_Vb_vpacke_VhVh(vh, vh);
 }
 
-// Unified 32-element Q8_G32 quantizer returning (vb, scale, sum) for multi-format consumers.
 static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_core(
     HVX_Vector v, float *out_scale, int32_t *out_sum
 ) {
@@ -116,9 +86,8 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_core(
     HVX_Vector vh = Q6_Vh_vpacke_VwVw(v_q, v_q);
     return Q6_Vb_vpacke_VhVh(vh, vh);
 }
-#endif // AEGON_QUANT_Q2_CORE_DEFINED
+#endif
 
-// Unpack 128B Q2 qs into 4 unsigned 2-bit weight vectors in {0, 1, 2, 3}.
 static __attribute__((always_inline)) inline void hvx_q2_unpack4(
     HVX_Vector p, HVX_Vector v_03,
     HVX_Vector *w0, HVX_Vector *w1, HVX_Vector *w2, HVX_Vector *w3
@@ -140,9 +109,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q2_dot16_unpacked(
     return d;
 }
 
-// Pure-HVX 8-group (512-weight = 128B) Q2_G64 raw dot product:
-//   d_lo: 8 even 32-el groups (el 0..31 of each 64-el group), 4 i32 words per group
-//   d_hi: 8 odd  32-el groups (el 32..63 of each 64-el group), 4 i32 words per group
 static __attribute__((always_inline)) inline void hvx_q2g64_dot8_unpacked(
     HVX_Vector w0, HVX_Vector w1, HVX_Vector w2, HVX_Vector w3,
     HVX_Vector x0, HVX_Vector x1, HVX_Vector x2, HVX_Vector x3,
@@ -167,11 +133,6 @@ static __attribute__((always_inline)) inline void hvx_q2g64_dot8(
     hvx_q2g64_dot8_unpacked(w0, w1, w2, w3, x0, x1, x2, x3, d_lo_out, d_hi_out);
 }
 
-// Fold 32 Q2_G64 groups (= 64 Q8_G32 groups):
-//   w_sc_dup = [w[0], w[0], w[1], w[1], ..., w[31], w[31]] (64 f16 halfwords)
-//   x_sc_hf  = [x[0], x[1], x[2], x[3], ..., x[62], x[63]] (64 f16 halfwords = 0.5*x_sc)
-//   Q6_Wqf32_vmpy_VhfVhf puts even products (w[G]*x[2G]) in lo -> matches d_even!
-//                        puts odd  products (w[G]*x[2G+1]) in hi -> matches d_odd!
 static __attribute__((always_inline)) inline HVX_Vector hvx_q2g64_fold32(
     HVX_Vector acc, HVX_Vector d_even, HVX_Vector d_odd,
     HVX_Vector w_sc_dup, HVX_Vector x_sc_hf
@@ -188,10 +149,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q2g64_fold32(
     return acc;
 }
 
-// Tail mask for Q2_G64 raw scale vector BEFORE vshuff(-2) duplication:
-//   rem == 1 -> keep first 16B (8 f16 scales -> 16 duplicated f16s)
-//   rem == 2 -> keep first 32B (16 f16 scales -> 32 duplicated f16s)
-//   rem == 3 -> keep first 48B (24 f16 scales -> 48 duplicated f16s)
 static __attribute__((always_inline)) inline HVX_Vector hvx_make_tail_mask_q2g64(uint32_t rem) {
     HVX_Vector v_all1 = Q6_V_vsplat_R(-1);
     HVX_Vector v_zero = Q6_V_vzero();
@@ -201,7 +158,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_make_tail_mask_q2g64
     return v_all1;
 }
 
-// Aligned load for Q2_G64 scales at 16-byte-aligned offset from 128B-aligned sc_base.
 static __attribute__((always_inline)) inline HVX_Vector hvx_load_sc_mod16(
     const uint8_t * __restrict sc_base, size_t byte_off
 ) {
@@ -211,11 +167,10 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_load_sc_mod16(
     return Q6_V_valign_VVR(sv[1], sv[0], (int32_t)rem);
 }
 
-// Pure-HVX single-row Q2_G64 accumulator (cols % 4096 == 0, 100% aligned vmem() on qs & sc!).
 static __attribute__((always_inline)) inline HVX_Vector hvx_q2g64_dot_row_aligned_sb64(
     const HVX_Vector * __restrict qv,
     const HVX_Vector * __restrict scv,
-    uint32_t n_sb_pair, // cols / 4096
+    uint32_t n_sb_pair,
     const HVX_Vector * __restrict xq0, const HVX_Vector * __restrict xq1,
     const HVX_Vector * __restrict xq2, const HVX_Vector * __restrict xq3,
     const HVX_Vector * __restrict x_sc_hf_v,
@@ -229,7 +184,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q2g64_dot_row_aligne
         HVX_Vector w_sc64 = scv[sp];
         HVX_VectorPair wp = Q6_W_vshuff_VVR(w_sc64, w_sc64, -2);
 
-        // First 2048 weights (32 groups of 64 -> wp.lo)
         {
             HVX_Vector dl0, dh0, dl1, dh1, dl2, dh2, dl3, dh3;
             hvx_q2g64_dot8(qv[b0 + 0u], xq0[b0 + 0u], xq1[b0 + 0u], xq2[b0 + 0u], xq3[b0 + 0u], v_03, &dl0, &dh0);
@@ -246,7 +200,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q2g64_dot_row_aligne
             d_odd  = Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(d_odd,  d_odd ), x_sum_o_v[sb0]);
             acc = hvx_q2g64_fold32(acc, d_even, d_odd, Q6_V_lo_W(wp), x_sc_hf_v[sb0]);
         }
-        // Second 2048 weights (32 groups of 64 -> wp.hi)
         {
             uint32_t sb1 = sb0 + 1u;
             uint32_t b1 = b0 + 4u;
@@ -269,7 +222,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q2g64_dot_row_aligne
     return acc;
 }
 
-// Pure-HVX single-row Q2_G64 accumulator for general cols % 512 == 0 (caller ensures safe scale buffer!).
 static __attribute__((always_inline)) inline HVX_Vector hvx_q2g64_dot_row_mod16(
     const HVX_Vector * __restrict qv,
     const uint8_t * __restrict sc_bytes, size_t sc_off,
@@ -370,7 +322,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q2g64_dot_row_mod16(
     return acc;
 }
 
-// Boundary-safe Q2_G64 row dot product (ZERO over-read past row end, ZERO memmove@plt!).
 static __attribute__((noinline)) float hvx_q2g64_dot_row_safe_raw(
     const HVX_Vector * __restrict qv,
     const uint16_t * __restrict sc_row,
@@ -443,10 +394,6 @@ static __attribute__((noinline)) float hvx_q2g64_dot_row_safe_raw(
     }
     return hvx_reduce_qf32_scalar(acc);
 }
-
-// ============================================================================
-// Pure-HVX Q2_G32 Single-Row Helpers (shared with host HVX emu!)
-// ============================================================================
 
 static __attribute__((always_inline)) inline HVX_Vector hvx_q2g32_dot_row_aligned_sb64(
     const HVX_Vector * __restrict qv,
@@ -524,7 +471,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q2g32_dot_row_mod32(
     return acc;
 }
 
-// Pure-HVX single-token Q2_G64 activation quantizer (also usable in host HVX emu!).
 static inline void hvx_quantize_act_q2g64_range(
     const float *src0, const float *src1, uint32_t glu_mode, uint32_t had_log2,
     uint32_t b0, uint32_t b1,
@@ -576,7 +522,6 @@ static inline void hvx_quantize_act_q2g64_range(
     }
 }
 
-// Pure-HVX single-token Q2_G32 activation quantizer (also usable in host HVX emu!).
 static inline void hvx_quantize_act_q2g32_range(
     const float *src0, const float *src1, uint32_t glu_mode, uint32_t had_log2,
     uint32_t b0, uint32_t b1,
@@ -625,7 +570,6 @@ static inline void hvx_quantize_act_q2g32_range(
     }
 }
 
-// Zero-pad Q2_G64 scale/sum tails [n_groups..pad_end) to prevent uninitialized/stale NaN/Inf.
 static inline void hvx_quantize_act_q2g64_pad_tail(
     uint32_t cols, uint16_t *sc_dst, int32_t *sum_e_dst, int32_t *sum_o_dst
 ) {
@@ -641,13 +585,6 @@ static inline void hvx_quantize_act_q2g64_pad_tail(
         sum_o_dst[G] = 0;
     }
 }
-
-// ============================================================================
-// Exact Full-64-Fold Multi-Token MoE Q2_G32 & Q2_G64 Kernels (m = 1..4)
-// Shared verbatim between Hexagon v75 production and host HVX emulator!
-// Bit-for-bit identical to single-row hvx_q2g32_dot_row_fast_acc / _safe and
-// hvx_q2g64_dot_row_mod16 / _safe_raw across all shapes (cols % 512 == 0).
-// ============================================================================
 
 typedef struct {
     const HVX_Vector *x0;
@@ -823,8 +760,6 @@ static __attribute__((always_inline)) inline void hvx_q2g32_tail_view_1x4(
     *a3 = hvx_q3_fold64(*a3, dl_3, dh_3, w_sc, v3->xsc[n_sb]);
 }
 
-// Fast hoisted 2-row x 2-token kernel for MoE Q2_G32 down (cols == 512, n_sb == 0, rem == 1):
-// Keeps all 12 activation vectors of tok 0 & tok 1 in HVX registers across the entire 2048-row loop!
 __attribute__((noinline))
 static void hvx_q2g32_moe_512_m2_fast(
     const uint8_t * __restrict qs_all, const uint16_t * __restrict sc_all,
@@ -881,9 +816,6 @@ static void hvx_q2g32_moe_512_m2_fast(
     }
 }
 
-// Multi-token (m = 1..4) exact full-64-fold Q2_G32 row-range GEMM reading from SoA views
-// and writing directly to `out_ptrs[0..m][r0..r1)`!
-// Exact bit-for-bit match to single-row Q2_G32 for every shape (cols % 512 == 0).
 __attribute__((noinline))
 static void hvx_q2g32_moe_rows_m(
     const uint8_t * __restrict qs_all, const uint16_t * __restrict sc_all,
@@ -1063,7 +995,6 @@ static void hvx_q2g32_moe_rows_m(
         return;
     }
 
-    // m == 3 or m == 4: 1x4 full-64-fold exact kernel sharing every weight load & unpack!
     const q2g32_act_view_t *v0 = &views[0];
     const q2g32_act_view_t *v1 = &views[1];
     const q2g32_act_view_t *v2 = &views[2];
@@ -1123,7 +1054,6 @@ static void hvx_q2g32_moe_rows_m(
     }
 }
 
-// Multi-token (m = 1..4) exact Q2_G64 row-range GEMM reading from SoA views and writing to out_ptrs[0..m]!
 __attribute__((noinline))
 static void hvx_q2g64_moe_rows_m(
     const uint8_t * __restrict qs_all, const uint16_t * __restrict sc_all,
@@ -1189,7 +1119,6 @@ static void hvx_q2g64_moe_rows_m(
         return;
     }
 
-    // m = 2..4: share weight unpack + scale loads across all m tokens!
     for (uint32_t r = r0; r < r1; r++) {
         if (do_pf && (((r - r0) & (pf_rows - 1u)) == 0u) && r + pf_rows < r1) {
             uint32_t pf = (r1 - (r + pf_rows)) < pf_rows ? (r1 - (r + pf_rows)) : pf_rows;
@@ -1307,10 +1236,6 @@ static void hvx_q2g64_moe_rows_m(
 
 #ifndef AEGON_HVX_HOST_EMU
 
-// ============================================================================
-// 4-Thread Activation Quantizers (Q2_G32, Q2_G64, Multi-Format + Fused FWHT)
-// ============================================================================
-
 __attribute__((noinline))
 static void run_quant_q2g32_slice(uint32_t tid, uint32_t glu_mode) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -1372,8 +1297,6 @@ static void run_quant_q2g64_slice(uint32_t tid, uint32_t glu_mode) {
     }
 }
 
-// Unified multi-format single-token quantizer (handles ANY qmask subset of Q4|Q3|Q2G32|Q2G64 + optional GLU + FWHT!).
-// mode: 0 = plain (src0), 1 = SwiGLU, 2 = GeGLU.
 __attribute__((noinline))
 static void run_quant_multi_slice(uint32_t tid, uint32_t mode) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -1415,7 +1338,6 @@ static void run_quant_multi_slice(uint32_t tid, uint32_t mode) {
     HVX_Vector *vg64_3 = (HVX_Vector *)g_ctx.x_q2g64[3];
     HVX_Vector v_zero = Q6_V_vzero();
 
-    // Handle trailing 256-el (8-group) half-chunk for Q4-only cols % 512 == 256 (e.g. ple_proj)
     if (tid == 0 && need_q4 && !need_q4_st && !need_q3a && !need_q2g64 && (n_groups & 15u) == 8u) {
         uint32_t g_base = n_g16 << 4;
         HVX_Vector acc_lo = v_zero, acc_hi = v_zero;
@@ -1580,8 +1502,6 @@ static void run_quant_multi_slice(uint32_t tid, uint32_t mode) {
     }
 }
 
-// 4-thread batched Q2_G32 quantizer into shared VTCM xb_q3_vtcm + g_xb_q3_sc + g_xb_q2_sum_x3 (with FWHT!).
-// mode: 0 = plain, 1 = SwiGLU, 2 = GeGLU.
 __attribute__((noinline))
 static void run_quant_q2g32_batch_common(uint32_t tid, uint32_t mode) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -1651,8 +1571,6 @@ static void run_quant_q2g32_batch_common(uint32_t tid, uint32_t mode) {
     }
 }
 
-// 4-thread batched Q2_G64 quantizer into VTCM xb_q2g64_vtcm (with optional SiLU/GeLU + FWHT!).
-// mode: 0 = plain, 1 = SwiGLU, 2 = GeGLU.
 __attribute__((noinline))
 static void run_quant_q2g64_batch_common(uint32_t tid, uint32_t mode) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -1729,10 +1647,6 @@ static void run_quant_q2g64_batch_common(uint32_t tid, uint32_t mode) {
         }
     }
 }
-
-// ============================================================================
-// Pure-HVX Q2_G32 Dense-Trunk GEMV (2-row paired, shared x_q3 + x_q2_sum_x3)
-// ============================================================================
 
 __attribute__((noinline))
 static void run_q2g32_trunk_gemv_2row_aligned(
@@ -1902,10 +1816,6 @@ static void run_q2g32_trunk_gemv_slice(uint32_t tid) {
         );
     }
 }
-
-// ============================================================================
-// Pure-HVX Q2_G64 Dense-Trunk GEMV (2-row paired, 100% aligned qs, tail-safe!)
-// ============================================================================
 
 __attribute__((noinline))
 static void run_q2g64_gemv_2row_aligned(
@@ -2077,11 +1987,6 @@ static void run_q2g64_gemv_slice(uint32_t tid) {
     }
 }
 
-// ============================================================================
-// Fused 4-HVX Q2_G32 & Q2_G64 Gate + Up + GeGLU/SwiGLU + FWHT + Quant!
-// Supports ANY destination dtype (0=Q4, 1=Q3, 2=Q2_G32, 3=Q2_G64) & had_log2 (0,6,7).
-// ============================================================================
-
 __attribute__((noinline))
 static void hvx_glu_fwht_quant_store_block(
     const float * __restrict g_buf, const float * __restrict u_buf,
@@ -2089,7 +1994,6 @@ static void hvx_glu_fwht_quant_store_block(
     uint32_t is_silu, uint32_t dst_dtype, uint32_t dst_had_log2,
     const q2_glu_dst_t * __restrict dst
 ) {
-    // Process in blocks of 4 groups (128 floats) when ng == 4, or 2 groups (64 floats) when ng == 2.
     HVX_Vector v[4];
     for (uint32_t k = 0; k < ng; k++) {
         HVX_Vector vg = *(const HVX_Vector *)(g_buf + (k << 5));
@@ -2315,7 +2219,6 @@ static void run_q2_gemv_glu_quant_slice(uint32_t tid) {
     uint32_t cols = gj->cols;
     uint32_t is_g64 = gj->is_g64;
     uint32_t n_row_groups = rows >> 5;
-    // Slice in units of 4 groups (128 rows) if rows%128==0, else 2 groups (64 rows).
     uint32_t unit_g = ((n_row_groups & 3u) == 0u) ? 4u : 2u;
     uint32_t n_units = n_row_groups / unit_g;
     uint32_t chunk_u = (n_units + nt - 1u) / nt;
@@ -2343,7 +2246,6 @@ static void run_q2_gemv_glu_quant_slice(uint32_t tid) {
     float g128[128] __attribute__((aligned(128)));
     float u128[128] __attribute__((aligned(128)));
 
-    // Warmup L2 prefetch for first gate block
     {
         uint32_t first_rows = unit_g << 5;
         uint32_t r_first = g0 << 5;
@@ -2374,11 +2276,6 @@ static void run_q2_gemv_glu_quant_slice(uint32_t tid) {
         hvx_glu_pad_dst_tail(n_row_groups, gj->dst_dtype, &gj->dst);
     }
 }
-
-// ============================================================================
-// Batched Multi-Token Q2_G32 & Q2_G64 Prefill / Speculative GEMM (B = 1..32)
-// Exact full-64-fold matching single-row hvx_q2g32_dot_row_* bit-for-bit!
-// ============================================================================
 
 static __attribute__((always_inline)) inline void hvx_q2g32_sb64_interleaved_1x4(
     HVX_Vector *a0, HVX_Vector *a1, HVX_Vector *a2, HVX_Vector *a3,
@@ -2627,7 +2524,6 @@ static void run_q2g32_gemm_batch_slice(uint32_t tid) {
     }
 }
 
-// Batched Q2_G64 1x4 superblock (4 qs vectors = 32 groups of 64 = 2048 weights) across 4 tokens!
 static __attribute__((always_inline)) inline void hvx_q2g64_sb32_1x4(
     HVX_Vector *a0, HVX_Vector *a1, HVX_Vector *a2, HVX_Vector *a3,
     HVX_Vector p0, HVX_Vector p1, HVX_Vector p2, HVX_Vector p3,
@@ -2642,14 +2538,12 @@ static __attribute__((always_inline)) inline void hvx_q2g64_sb32_1x4(
     HVX_Vector dl0, dh0, dl1, dh1, dl2, dh2, dl3, dh3;
     HVX_Vector e01_0, o01_0, e01_1, o01_1, e01_2, o01_2, e01_3, o01_3;
 
-    // p0
     hvx_q2_unpack4(p0, Q6_Vb_vsplat_R(0x03), &w0, &w1, &w2, &w3);
     hvx_q2g64_dot8_unpacked(w0, w1, w2, w3, xt0[0], xt0[1], xt0[2], xt0[3], &dl0, &dh0);
     hvx_q2g64_dot8_unpacked(w0, w1, w2, w3, xt1[0], xt1[1], xt1[2], xt1[3], &dl1, &dh1);
     hvx_q2g64_dot8_unpacked(w0, w1, w2, w3, xt2[0], xt2[1], xt2[2], xt2[3], &dl2, &dh2);
     hvx_q2g64_dot8_unpacked(w0, w1, w2, w3, xt3[0], xt3[1], xt3[2], xt3[3], &dl3, &dh3);
 
-    // p1 -> combine into e01_*, o01_*
     hvx_q2_unpack4(p1, Q6_Vb_vsplat_R(0x03), &w0, &w1, &w2, &w3);
     {
         HVX_Vector tl, th;
@@ -2663,14 +2557,12 @@ static __attribute__((always_inline)) inline void hvx_q2g64_sb32_1x4(
         e01_3 = hvx_deal_add_w(tl, dl3); o01_3 = hvx_deal_add_w(th, dh3);
     }
 
-    // p2
     hvx_q2_unpack4(p2, Q6_Vb_vsplat_R(0x03), &w0, &w1, &w2, &w3);
     hvx_q2g64_dot8_unpacked(w0, w1, w2, w3, xt0[8], xt0[9], xt0[10], xt0[11], &dl0, &dh0);
     hvx_q2g64_dot8_unpacked(w0, w1, w2, w3, xt1[8], xt1[9], xt1[10], xt1[11], &dl1, &dh1);
     hvx_q2g64_dot8_unpacked(w0, w1, w2, w3, xt2[8], xt2[9], xt2[10], xt2[11], &dl2, &dh2);
     hvx_q2g64_dot8_unpacked(w0, w1, w2, w3, xt3[8], xt3[9], xt3[10], xt3[11], &dl3, &dh3);
 
-    // p3 -> combine & fold all 4 tokens!
     hvx_q2_unpack4(p3, Q6_Vb_vsplat_R(0x03), &w0, &w1, &w2, &w3);
     #define Q2G64_FOLD_TOK(XT, XE, XO, XC, DL2, DH2, E01, O01, ACC) do { \
         HVX_Vector _tl, _th; \
@@ -2691,7 +2583,6 @@ static __attribute__((always_inline)) inline void hvx_q2g64_sb32_1x4(
     #undef Q2G64_FOLD_TOK
 }
 
-// Batched Q2_G64 1x4 tail (rem = 1, 2, or 3 qs vectors) across 4 tokens!
 static __attribute__((always_inline)) inline void hvx_q2g64_tail_1x4(
     HVX_Vector *a0, HVX_Vector *a1, HVX_Vector *a2, HVX_Vector *a3,
     const HVX_Vector * __restrict qv_tail, uint32_t rem,
@@ -2983,8 +2874,6 @@ static void run_q2g64_gemm_batch_slice(uint32_t tid) {
     }
 }
 
-// Unified multi-format batched quantizer (ANY qmask subset of Q4|Q3|Q2G32|Q2G64 + optional GLU + FWHT!).
-// mode: 0 = plain (src0), 1 = SwiGLU, 2 = GeGLU.
 __attribute__((noinline))
 static void run_quant_multi_batch_slice(uint32_t tid, uint32_t mode) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -3172,6 +3061,6 @@ static void run_quant_multi_batch_slice(uint32_t tid, uint32_t mode) {
     }
 }
 
-#endif // AEGON_HVX_HOST_EMU
+#endif
 
-#endif // AEGON_Q2_HVX_INC
+#endif

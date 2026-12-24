@@ -1,11 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Ultra-fast SWAR + unpackUnorm4x8 Q3_G32 (3.500 bpw planar SoA) GEMV for Adreno 750 / Mali / desktop!
-//   - 4-instruction SWAR nibble-scatter unpacks all 16 hi1 bits into target byte lanes at once
-//   - Hardware unpackUnorm4x8 converts 4 packed u3 weights -> vec4 / 255.0 in ONE instruction
-//     (4.4x less unpack ALU than scalar bit-extraction — fewer ALU ops than Q4_G32!)
-//   - 4 rows/WG + 64-lane zero-barrier subgroupAdd + single *255.0 epilogue
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
@@ -15,13 +10,13 @@ layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off;   // lo2_plane byte_off / 4 (always 8B aligned -> multiple of 2)
-    uint hi1_word_off;  // hi1_plane byte_off / 4 (always 4B aligned)
-    uint sc_word_off;   // scales    byte_off / 4 (f16 pairs)
-    uint x_vec4_off;    // float_off / 4
-    uint y_f32_off;     // float_off
+    uint qs_word_off;
+    uint hi1_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
     float alpha;
-    uint add_to_y;      // 0 = store; >0 = fused gelu_tanh(val) * y_out[add_to_y + r]
+    uint add_to_y;
 } pc;
 
 shared float s_sub[4][8];
@@ -38,7 +33,6 @@ float read_scale(uint sh_idx) {
     return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
 }
 
-// Scatter 16-bit hi1 half (4 nibbles in bits 0..15, upper 16 bits zero) into byte lanes [0, 8, 16, 24]
 uint scatter_hi16(uint h16) {
     uint h = (h16 | (h16 << 8u)) & 0x00FF00FFu;
     return (h | (h << 4u)) & 0x0F0F0F0Fu;
@@ -75,7 +69,7 @@ float finish_val(float acc, uint r) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint n_groups = pc.cols >> 5u; // cols / 32
+    uint n_groups = pc.cols >> 5u;
     uint q_u2_off = pc.qs_word_off >> 1u;
 
     for (uint r_base = gl_WorkGroupID.x * 4u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 4u) {

@@ -1,13 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// High-throughput fused gate + up + SiLU Q2_G64 (2.250 bpw SoA) MoE GEMV/GEMM!
-// - 64 lanes/row x 4 rows/WG x 1 token per WG (gl_WorkGroupID.y = token index 0..batch-1):
-//   - Single Vulkan dispatch per expert group (zero per-token CPU dispatch overhead!)
-//   - 100% lane utilization & single-pass 512B/wave coalesced burst on cols=2048 (n_half=64)
-//   - 8x activation x reuse across 4 gate + 4 up rows, low register count -> max SM occupancy!
-//   - Zero barriers on Adreno wave64 (gl_NumSubgroups == 1), 1 barrier on NVIDIA/Mali (skip trailing barrier on last iter)
-//   - Optional indirect gather via assign_tok[idx_off + t] when idx_off != 0xFFFFFFFFu.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab  { uvec2 slab2[]; };
@@ -18,15 +11,15 @@ layout(std430, set = 0, binding = 3) readonly buffer IdxBuf { uint assign_tok[];
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint g_qs_word_off; // byte_off / 4 (8B aligned)
-    uint g_sc_word_off; // byte_off / 4 (f16 pairs)
-    uint u_qs_word_off; // byte_off / 4 (8B aligned)
-    uint u_sc_word_off; // byte_off / 4 (f16 pairs)
-    uint x_vec4_off;    // float_off / 4 (base of [B, cols] when indexed, or contiguous)
-    uint y_f32_off;     // output float offset
-    uint batch;         // number of routed tokens for this expert (>= 1)
-    uint y_row_stride;  // output stride between tokens (in floats)
-    uint idx_off;       // 0xFFFFFFFF = contiguous x_vec; else assign_tok[idx_off + t]
+    uint g_qs_word_off;
+    uint g_sc_word_off;
+    uint u_qs_word_off;
+    uint u_sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+    uint idx_off;
 } pc;
 
 shared float s_sub[8][8];

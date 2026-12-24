@@ -1,14 +1,3 @@
-// ============================================================================
-// Pure-HVX Q3_G32 (3.500 bpw 3-plane SoA) Kernels for Hexagon v75 (128B HVX)
-// - Plane 1: lo2    [rows, cols/4]  (128B aligned; 8B per 32-el group)
-// - Plane 2: hi1    [rows, cols/8]  (128B aligned; 4B per 32-el group, nibble-paired)
-// - Plane 3: scales [rows, cols/32] (128B aligned; f16 LE)
-// - Symmetric 8-level u3 in {0..7}: (u3 - 3.5) * w_sc = (2*u3 - 7) * (0.5 * w_sc)
-// - 2-row pairing guarantees 100% 128B aligned vmem() loads on lo2 & hi1 even
-//   for cols=1536 & cols=2560; unaligned scales use single-insn vmemu (zero branch).
-// - VALU hi-bit unpacking (vadd.b + vavg.ub) cuts VSHIFT pressure in half (6 -> 3).
-// ============================================================================
-
 #ifndef AEGON_Q3_G32_HVX_INC
 #define AEGON_Q3_G32_HVX_INC
 
@@ -35,10 +24,6 @@
 #endif
 #endif
 
-// Unpack one 128B nibble-paired hi1 vector into two 128B MSB vectors:
-//   lo = MSBs for lo2[0..127]  (bytes 0..63 of H interleaved: [lo_nib[0], hi_nib[0], ..., lo_nib[63], hi_nib[63]])
-//   hi = MSBs for lo2[128..255] (bytes 64..127 of H interleaved: [lo_nib[64], hi_nib[64], ..., lo_nib[127], hi_nib[127]])
-// Uses single-cycle cross-lane Q6_W_vshuff_VVR(h_odd, h_even, -1) (exact inverse of vdeal(..., -1)).
 static __attribute__((always_inline)) inline HVX_VectorPair hvx_q3_unpack_hi1(
     HVX_Vector H, HVX_Vector v_0f
 ) {
@@ -47,12 +32,6 @@ static __attribute__((always_inline)) inline HVX_VectorPair hvx_q3_unpack_hi1(
     return Q6_W_vshuff_VVR(h_odd, h_even, -1);
 }
 
-// Unpack 128B lo2 + 128B hi_b into 4 unsigned 3-bit weight vectors w0..w3 in {0..7}.
-// Each byte of hi_b has only bits [3:0] populated (upper nibble guaranteed 0):
-//   - hi1 = hi_b + hi_b (VALU, = hi_b << 1)
-//   - hi2 = hi1 + hi1   (VALU, = hi_b << 2)
-//   - hi_r1 = vavg.ub(hi_b, 0) (VALU, = hi_b >> 1)
-// Cuts Slot-2 VSHIFT instructions from 6 down to 3 per 16 groups (strictly below 4 VMPY cycles!).
 static __attribute__((always_inline)) inline void hvx_q3_unpack4(
     HVX_Vector p, HVX_Vector hi_b, HVX_Vector v_03, HVX_Vector v_04, HVX_Vector v_zero,
     HVX_Vector *w0, HVX_Vector *w1, HVX_Vector *w2, HVX_Vector *w3
@@ -66,7 +45,6 @@ static __attribute__((always_inline)) inline void hvx_q3_unpack4(
     *w3 = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(p, 6), Q6_V_vand_VV(hi_r1, v_04));
 }
 
-// Pure-HVX 16-group (512-weight = 128B lo2) Q3_G32 raw dot product (NO vror!).
 static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot16(
     HVX_Vector p, HVX_Vector hi_b,
     HVX_Vector x0, HVX_Vector x1, HVX_Vector x2, HVX_Vector x3,
@@ -93,7 +71,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot16_unpacked(
 }
 
 #ifndef AEGON_HVX_HOST_EMU
-// 4-thread pure-HVX Q3_G32 quarter-packed activation quantizer (cols % 512 == 0, with optional FWHT).
 __attribute__((noinline))
 static void run_quant_q3_slice(uint32_t tid) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -150,7 +127,6 @@ static void run_quant_q3_slice(uint32_t tid) {
     }
 }
 
-// 4-thread pure-HVX GeGLU/SwiGLU + optional FWHT + Q3_G32 quantization (fallback when gate & up have mixed precision).
 __attribute__((noinline))
 static void run_glu_quant_q3_slice(uint32_t tid, uint32_t is_silu) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -212,15 +188,10 @@ static void run_glu_quant_q3_slice(uint32_t tid, uint32_t is_silu) {
         }
     }
 }
-#endif // !AEGON_HVX_HOST_EMU
-
-// ============================================================================
-// Pure-HVX Q3_G32 Single-Token GEMV Leaf Kernels (ZERO HVX spills!)
-// ============================================================================
+#endif
 
 #ifndef AEGON_Q3_FOLD64_DEFINED
 #define AEGON_Q3_FOLD64_DEFINED
-// Helper: fold 64-group superblock (dots_lo, dots_hi) with w_sc_hf into QF32 accumulator.
 static __attribute__((always_inline)) inline HVX_Vector hvx_q3_fold64(
     HVX_Vector acc, HVX_Vector dots_lo, HVX_Vector dots_hi,
     HVX_Vector w_sc_hf, HVX_Vector x_sc_hf
@@ -233,7 +204,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q3_fold64(
 }
 #endif
 
-// Unaligned 128B scale-vector load (shared with q2_hvx.inc; single-instruction vmemu on HVX v75).
 #ifndef AEGON_HVX_LOAD_SC_MOD32_DEFINED
 #define AEGON_HVX_LOAD_SC_MOD32_DEFINED
 static __attribute__((always_inline)) inline HVX_Vector hvx_load_sc_mod32(
@@ -243,7 +213,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_load_sc_mod32(
 }
 #endif
 
-// Single-row Q3_G32 accumulator for cols % 2048 == 0 (100% 128B aligned lo2, hi1, AND scales).
 static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot_row_aligned_sb64(
     const HVX_Vector * __restrict qv,
     const HVX_Vector * __restrict hv,
@@ -276,8 +245,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot_row_aligned_s
     return acc;
 }
 
-// Leaf 1 core: cols % 2048 == 0 (2048, 4096, 6144, 8192, 10240, 12288)
-// 2-row lockstep per 64-group superblock: shares every activation load across 2 rows (ZERO spills!).
 static __attribute__((always_inline)) inline void run_q3_gemv_2row_even_aligned_impl(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
@@ -417,7 +384,6 @@ static void run_q3_gemv_2row_even_aligned(
     run_q3_gemv_2row_even_aligned_impl(lo2_all, hi1_all, sc_all, out, r0, r1, cols, do_pf);
 }
 
-// VTCM no-l2fetch variant (do_pf constant 0 -> ZERO l2fetch instructions emitted!)
 __attribute__((noinline))
 static void run_q3_gemv_vtcm_even_aligned(
     const uint8_t * __restrict lo2_all,
@@ -429,7 +395,6 @@ static void run_q3_gemv_vtcm_even_aligned(
     run_q3_gemv_2row_even_aligned_impl(lo2_all, hi1_all, sc_all, out, 0u, n_rows, cols, 0u);
 }
 
-// Single-row Q3_G32 accumulator for cols % 2048 == 1024 (rem == 2), using branchless vmemu on scales!
 static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot_row_even_rem2(
     const HVX_Vector * __restrict qv,
     const HVX_Vector * __restrict hv,
@@ -460,7 +425,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot_row_even_rem2
         HVX_Vector w_sc = hvx_load_unaligned(sc_row + (sb << 6));
         acc = hvx_q3_fold64(acc, dots_lo, dots_hi, w_sc, x_sc_hf_v[sb]);
     }
-    // Tail: 2 lo2 vecs = 1 hi1 vec = 32 groups (64B of scales)
     {
         AEGON_HVX_PTR_BARRIER6(xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x7_v);
         uint32_t b = n_sb << 2;
@@ -476,7 +440,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot_row_even_rem2
     return acc;
 }
 
-// Leaf 2 core: cols % 2048 == 1024 (1024, 3072, 5120, 9216) — ZERO HVX spills!
 static __attribute__((always_inline)) inline void run_q3_gemv_2row_even_rem2_impl(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
@@ -559,7 +522,6 @@ static void run_q3_gemv_vtcm_even_rem2(
     run_q3_gemv_2row_even_rem2_impl(lo2_all, hi1_all, sc_all, out, 0u, n_even, cols, 0u);
 }
 
-// Specialized zero-spill, single-hardware-loop 2-row Q3_G32 GEMV for cols == 2560 (Gemma 4 E4B & Qwen3.5-4B!).
 static __attribute__((always_inline)) inline void run_q3_gemv_2row_2560_impl(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
@@ -600,7 +562,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_2560_impl(
         const uint16_t *s0 = sc_all + (size_t)r * 80u;
         const uint16_t *s1 = s0 + 80u;
 
-        // ---- Row r (even) ----
         AEGON_HVX_PTR_BARRIER6(xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x7_v);
         HVX_VectorPair hp0 = hvx_q3_unpack_hi1(hv[0], v_0f);
         HVX_Vector d0 = hvx_q3_dot16(qv0[0], Q6_V_lo_W(hp0), xq0[0], xq1[0], xq2[0], xq3[0], v_03, v_04, v_zero);
@@ -623,7 +584,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_2560_impl(
         dl = Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(dl, dl), x_sum_x7_v[2]);
         a0 = hvx_q3_fold64(a0, dl, v_zero, Q6_V_vand_VV(hvx_load_unaligned(s0 + 64), v_mask32), x_sc_hf_v[1]);
 
-        // ---- Row r+1 (odd) ----
         AEGON_HVX_PTR_BARRIER6(xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x7_v);
         HVX_VectorPair hp3 = hvx_q3_unpack_hi1(hv[3], v_0f);
         d0 = hvx_q3_dot16(qv1[0], hb_carry,       xq0[0], xq1[0], xq2[0], xq3[0], v_03, v_04, v_zero);
@@ -648,7 +608,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_2560_impl(
     }
 }
 
-// Leaf 3a core: Zero-spill 2-Row-Paired Q3_G32 GEMV for rem == 1 (cols = 512, 2560, 4608, ...).
 static __attribute__((always_inline)) inline void run_q3_gemv_2row_odd_rem1_impl(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
@@ -703,7 +662,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_odd_rem1_impl
         const uint16_t *s0 = sc_all + (size_t)(r + 0u) * n_groups;
         const uint16_t *s1 = sc_all + (size_t)(r + 1u) * n_groups;
 
-        // ---- Row r (even) ----
         AEGON_HVX_PTR_BARRIER6(xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x7_v);
         HVX_Vector a0 = v_zero;
         for (uint32_t sb = 0; sb < n_sb; sb++) {
@@ -737,7 +695,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_odd_rem1_impl
             a0 = hvx_q3_fold64(a0, dots_lo, v_zero, w_sc, x_sc_hf_v[n_sb]);
         }
 
-        // ---- Row r+1 (odd) ----
         AEGON_HVX_PTR_BARRIER6(xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x7_v);
         HVX_Vector a1 = v_zero;
         uint32_t hi_idx = m + 1u;
@@ -798,7 +755,6 @@ static void run_q3_gemv_vtcm_odd_rem1(
     run_q3_gemv_2row_odd_rem1_impl(lo2_all, hi1_all, sc_all, out, 0u, n_even, cols, 0u);
 }
 
-// Specialized zero-spill, single-hardware-loop 2-row Q3_G32 GEMV for cols == 1536 (Gemma 4 E2B!).
 static __attribute__((always_inline)) inline void run_q3_gemv_2row_1536_impl(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
@@ -839,7 +795,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_1536_impl(
         const uint16_t *s0 = sc_all + (size_t)r * 48u;
         const uint16_t *s1 = s0 + 48u;
 
-        // ---- Row r (even) ----
         AEGON_HVX_PTR_BARRIER6(xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x7_v);
         HVX_VectorPair hp0 = hvx_q3_unpack_hi1(hv[0], v_0f);
         HVX_Vector d0 = hvx_q3_dot16(qv0[0], Q6_V_lo_W(hp0), xq0[0], xq1[0], xq2[0], xq3[0], v_03, v_04, v_zero);
@@ -855,7 +810,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_1536_impl(
 
         HVX_Vector a0 = hvx_q3_fold64(v_zero, dl, dh, Q6_V_vand_VV(hvx_load_unaligned(s0), v_mask96), x_sc_hf_v[0]);
 
-        // ---- Row r+1 (odd) ----
         AEGON_HVX_PTR_BARRIER6(xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x7_v);
         HVX_VectorPair hp2 = hvx_q3_unpack_hi1(hv[2], v_0f);
         d0 = hvx_q3_dot16(qv1[0], hb_carry,       xq0[0], xq1[0], xq2[0], xq3[0], v_03, v_04, v_zero);
@@ -873,7 +827,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_1536_impl(
     }
 }
 
-// Leaf 3b core: Zero-spill 2-Row-Paired Q3_G32 GEMV for rem == 3 (cols = 1536, 3584, ...).
 static __attribute__((always_inline)) inline void run_q3_gemv_2row_odd_rem3_impl(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
@@ -928,7 +881,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_odd_rem3_impl
         const uint16_t *s0 = sc_all + (size_t)(r + 0u) * n_groups;
         const uint16_t *s1 = sc_all + (size_t)(r + 1u) * n_groups;
 
-        // ---- Row r (even) ----
         AEGON_HVX_PTR_BARRIER6(xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x7_v);
         HVX_Vector a0 = v_zero;
         for (uint32_t sb = 0; sb < n_sb; sb++) {
@@ -969,7 +921,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_odd_rem3_impl
             a0 = hvx_q3_fold64(a0, dots_lo, dots_hi, w_sc, x_sc_hf_v[n_sb]);
         }
 
-        // ---- Row r+1 (odd) ----
         AEGON_HVX_PTR_BARRIER6(xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x7_v);
         HVX_Vector a1 = v_zero;
         uint32_t hi_idx = m + 1u;
@@ -1052,7 +1003,6 @@ static __attribute__((always_inline)) inline void run_q3_gemv_2row_odd_paired(
     }
 }
 
-// Helper: boundary-safe copy of `n_u64` (<= 16) uint64_t values into 128B-aligned scratch (NO memmove@plt!).
 static __attribute__((always_inline)) inline HVX_Vector hvx_load_tail_u64_safe(
     const void *src, uint32_t n_u64, uint64_t * __restrict pad64, HVX_Vector v_zero
 ) {
@@ -1076,7 +1026,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_load_tail_u64_safe(
     return out;
 }
 
-// Boundary-safe single-row Q3_G32 dot product for the final 1..2 rows of a matrix (ZERO OOB reads!).
 __attribute__((noinline))
 static float hvx_q3g32_dot_row_safe(
     const uint8_t * __restrict lo2_row,
@@ -1169,9 +1118,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_make_tail_mask_q3(
 }
 #endif
 
-// Dedicated VTCM no-l2fetch Q3_G32 tile compute dispatcher.
-// Caller guarantees lo2_tile, hi1_tile, sc_tile are 128B-aligned in VTCM and
-// sc_tile has >= 256B safe tail padding inside the thread's VTCM slot.
 static void run_q3_gemv_subblock_vtcm(
     const uint8_t * __restrict lo2_tile,
     const uint8_t * __restrict hi1_tile,
@@ -1208,8 +1154,6 @@ static void run_q3_gemv_subblock_vtcm(
 }
 
 #ifndef AEGON_HVX_HOST_EMU
-// Helper: execute a row range [r0..r1) of Q3_G32 GEMV via l2fetch (r0 must be even).
-// Shared by both run_q3_g32_gemv_slice and the UDMA fallback path.
 static void run_q3_g32_gemv_range(const q3_g32_job_t *jb, uint32_t r0, uint32_t r1, uint32_t tid) {
     if (r0 >= r1) return;
     uint32_t rows = jb->rows;
@@ -1229,7 +1173,6 @@ static void run_q3_g32_gemv_range(const q3_g32_job_t *jb, uint32_t r0, uint32_t 
 
     HVX_Vector v_tail_mask = hvx_make_tail_mask_q3_pad(rem, pad64);
 
-    // Reserve safe tail rows at the end of the matrix so 128B scale loads never cross end-of-buffer!
     uint32_t r1_fast = r1;
     {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
@@ -1256,14 +1199,12 @@ static void run_q3_g32_gemv_range(const q3_g32_job_t *jb, uint32_t r0, uint32_t 
     }
 }
 
-// 4-HVX Symmetric 3.5 bpw Q3_G32 GEMV (2-row paired, 100% aligned lo2 & hi1, ZERO HVX spills!)
 __attribute__((noinline))
 static void run_q3_g32_gemv_slice(uint32_t tid) {
     const q3_g32_job_t *jb = &g_ctx.q3g_job;
     uint32_t nt = g_ctx.n_threads;
     uint32_t rows = jb->rows;
 
-    // Pair-aligned row partitioning so every thread's r0 is EVEN!
     uint32_t pairs = rows >> 1;
     uint32_t chunk_p = (nt == 4u) ? ((pairs + 3u) >> 2) : ((pairs + nt - 1u) / nt);
     uint32_t r0 = (tid * chunk_p) << 1;
@@ -1274,11 +1215,6 @@ static void run_q3_g32_gemv_slice(uint32_t tid) {
     run_q3_g32_gemv_range(jb, r0, r1, tid);
 }
 
-// Hardware User DMA double-buffered LPDDR5X -> 8 MB VTCM Q3_G32 GEMV (3-plane chained descriptors)!
-// Per-thread 128 KB ping-pong slot layout:
-//   [0  .. 64 KB) : lo2 (128B aligned)
-//   [64 .. 96 KB) : hi1 (128B aligned)
-//   [96 ..128 KB) : sc  (128B aligned, >= 1024 B safe tail padding in VTCM)
 __attribute__((noinline))
 static void run_q3_g32_gemv_udma_slice(uint32_t tid) {
     const q3_g32_job_t *jb = &g_ctx.q3g_job;
@@ -1286,7 +1222,6 @@ static void run_q3_g32_gemv_udma_slice(uint32_t tid) {
     uint32_t rows = jb->rows;
     uint32_t cols = jb->cols;
 
-    // Pair-aligned row partitioning so every thread's r0 is EVEN (128B aligned hi1 in DDR & VTCM).
     uint32_t pairs = rows >> 1;
     uint32_t chunk_p = (nt == 4u) ? ((pairs + 3u) >> 2) : ((pairs + nt - 1u) / nt);
     uint32_t r0 = (tid * chunk_p) << 1;
@@ -1301,13 +1236,13 @@ static void run_q3_g32_gemv_udma_slice(uint32_t tid) {
 
     uint32_t max_lo2_rows = (64u * 1024u) / lo2_stride;
     uint32_t max_hi1_rows = (32u * 1024u) / hi1_stride;
-    uint32_t max_sc_rows  = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
+    uint32_t max_sc_rows  = (31u * 1024u) / sc_row_bytes;
     _Static_assert(64u * 1024u + 32u * 1024u + 31u * 1024u + 1024u <= UDMA_SLOT_BYTES, "Q3 UDMA VTCM slot partition plus 1024B scale tail exceeds UDMA_SLOT_BYTES");
     uint32_t tile_rows = max_lo2_rows < max_hi1_rows ? max_lo2_rows : max_hi1_rows;
     if (max_sc_rows < tile_rows) tile_rows = max_sc_rows;
     uint32_t tile_cap = jb->udma_tile_cap ? jb->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
     if (tile_rows > tile_cap) tile_rows = tile_cap;
-    tile_rows &= ~1u; // Keep tile_rows even so every tile's r_cur is even!
+    tile_rows &= ~1u;
 
     if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
         || g_ctx.vtcm_bytes < UDMA_VTCM_MIN_BYTES
@@ -1331,7 +1266,6 @@ static void run_q3_g32_gemv_udma_slice(uint32_t tid) {
     uint32_t dm_st = 0u;
     uint32_t sw_flags = UDMA_STAT_FLAG_USED;
 
-    // Kick off first tile into slot 0 (3 chained 1D descriptors: lo2 -> hi1 -> sc)
     uint32_t cur = 0u;
     uint32_t r_cur = r0;
     uint32_t take_cur = (r1 - r_cur) < tile_rows ? (r1 - r_cur) : tile_rows;
@@ -1376,7 +1310,6 @@ static void run_q3_g32_gemv_udma_slice(uint32_t tid) {
             udma_start(d_lo);
         }
 
-        // Compute current tile directly from VTCM (ZERO l2fetch!) while next tile streams!
         run_q3_gemv_subblock_vtcm(
             slot_buf[cur] + 0u,
             slot_buf[cur] + 64u * 1024u,
@@ -1393,10 +1326,6 @@ static void run_q3_g32_gemv_udma_slice(uint32_t tid) {
     __atomic_fetch_or(&g_ctx.q3g_job.udma_status, dm_st, __ATOMIC_RELAXED);
     __atomic_fetch_or(&g_ctx.q3g_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
-
-// ============================================================================
-// Fused 4-HVX Q3_G32 Gate+Up+GeGLU/SwiGLU+Quant (1 dispatch -> Q3 or Q4 down!)
-// ============================================================================
 
 __attribute__((noinline))
 static void run_q3_gemv_subblock(
@@ -1450,7 +1379,6 @@ static void run_q3_gemv_subblock(
     }
 }
 
-// Shared l2fetch Q3_G32 fused gate+up+GLU+FWHT+quant loop over row-groups [g_start..g_end).
 __attribute__((noinline))
 static void run_q3_gemv_glu_quant_range(
     const q3_gemv_glu_job_t *gj, uint32_t g_start, uint32_t g_end, uint32_t unit_g, uint32_t tid
@@ -1475,7 +1403,6 @@ static void run_q3_gemv_glu_quant_range(
     float g128[128] __attribute__((aligned(128)));
     float u128[128] __attribute__((aligned(128)));
 
-    // Warmup L2 prefetch for first gate block
     {
         uint32_t first_rows = unit_g << 5;
         uint32_t r_first = g_start << 5;
@@ -1489,13 +1416,11 @@ static void run_q3_gemv_glu_quant_range(
         uint32_t r_base = g << 5;
         uint32_t fast_safe = (r_base + blk_rows <= r_safe_limit) ? 1u : 0u;
 
-        // Cross-handoff prefetch: prefetch up while running gate
         l2fetch_1d(gj->up_lo2 + (size_t)r_base * lo2_stride, blk_rows * lo2_stride);
         l2fetch_1d(gj->up_hi1 + (size_t)r_base * hi1_stride, blk_rows * hi1_stride);
         l2fetch_1d(gj->up_sc  + (size_t)r_base * n_col_groups, blk_rows * sc_row_bytes);
         run_q3_gemv_subblock(gj->gate_lo2, gj->gate_hi1, gj->gate_sc, g128, r_base, blk_rows, cols, fast_safe, v_tail_mask, pad64);
 
-        // Cross-handoff prefetch: prefetch next gate block while running up
         if (g + unit_g < g_end) {
             uint32_t r_next = (g + unit_g) << 5;
             l2fetch_1d(gj->gate_lo2 + (size_t)r_next * lo2_stride, blk_rows * lo2_stride);
@@ -1526,7 +1451,6 @@ static void run_q3_gemv_glu_quant_slice(uint32_t tid) {
     if (tid == 0u) hvx_glu_pad_dst_tail(n_row_groups, gj->dst_dtype, &gj->dst);
 }
 
-// Helper: kick a 3-descriptor Q3 matrix tile (lo2 -> hi1 -> sc) into one full 128 KB VTCM slot.
 static __attribute__((always_inline)) inline void udma_kick_q3_slot(
     udma_desc_slot_t *bank, uint8_t *slot,
     const uint8_t *lo2_all, const uint8_t *hi1_all, const uint16_t *sc_all,
@@ -1546,15 +1470,6 @@ static __attribute__((always_inline)) inline void udma_kick_q3_slot(
     udma_start(d_lo);
 }
 
-// Hardware User DMA double-buffered Q3_G32 fused gate+up+GeGLU/SwiGLU+FWHT+quant!
-// Alternates full 128 KB slots between gate (slot 0) and up (slot 1) with 3-desc chains:
-//   - Doubles tile rows vs split-slot (cols=2560: 32->64 rows; cols=1536/2048: 64->128 rows!)
-//   - Halves descriptors per launch (6 -> 3) & eliminates DRAM bank thrashing within a launch
-//   - Hides hvx_glu_fwht_quant_store_block behind the next gate tile DMA!
-// Per-thread 128 KB ping-pong slot layout (identical to run_q3_g32_gemv_udma_slice):
-//   [0  ..  64 KB) : lo2 (128B aligned)
-//   [64 ..  96 KB) : hi1 (128B aligned)
-//   [96 .. 128 KB) : sc  (128B aligned, >= 1024B safe tail padding in VTCM)
 __attribute__((noinline))
 static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
     const q3_gemv_glu_job_t *gj = &g_ctx.q3_glu_job;
@@ -1576,7 +1491,6 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
     uint32_t n_col_groups = cols >> 5;
     uint32_t sc_row_bytes = n_col_groups << 1;
 
-    // Largest power-of-2 divisor of unit_rows fitting a single matrix in 128 KB (64 KB lo2 / 32 KB hi1 / 31 KB sc).
     uint32_t sub_rows = unit_rows;
     while (sub_rows >= 2u) {
         if (sub_rows * lo2_stride <= 64u * 1024u
@@ -1616,14 +1530,12 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
         uint32_t r_cur = r0;
         uint32_t take_cur = (r1 - r_cur) < sub_rows ? (r1 - r_cur) : sub_rows;
 
-        // Kick first gate tile into slot_gate
         udma_kick_q3_slot(
             bank_gate, slot_gate, gj->gate_lo2, gj->gate_hi1, gj->gate_sc,
             r_cur, take_cur, lo2_stride, hi1_stride, n_col_groups, sc_row_bytes, ctrl_flags
         );
 
         while (r_cur < r1) {
-            // 1. Wait for gate(r_cur) -> kick up(r_cur) into slot_up -> compute gate(r_cur)
             uint32_t dm_raw = 0u;
             int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
             dm_st |= dm_raw;
@@ -1643,7 +1555,6 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
                 (const uint16_t *)(slot_gate + 96u * 1024u), g128 + acc_off, take_cur, cols, pad64
             );
 
-            // 2. Wait for up(r_cur) -> kick gate(r_next) into slot_gate -> compute up(r_cur) + GLU/quant!
             dm_raw = 0u;
             rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
             dm_st |= dm_raw;
@@ -1684,22 +1595,8 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
 done_pad:
     if (tid == 0u) hvx_glu_pad_dst_tail(n_row_groups, gj->dst_dtype, &gj->dst);
 }
-#endif // !AEGON_HVX_HOST_EMU
+#endif
 
-// ============================================================================
-// Batched Multi-Token Q3_G32 Prefill & Speculative Verify GEMM (B = 1..32)
-// VTCM quarter-packed layout: xb_q3_vtcm[t * XB_Q3_STRIDE_BYTES + g16 * 512]
-//
-// Zero-spill full-64-group-fold helpers:
-//   - 1x4 (B=4, 8, 16, 32): 101 pkts/sb, 0 HVX spills (down from 121-138 pkts + 7-27 spills!)
-//   - 1x3 (B=3 exact):       88 pkts/sb, 0 HVX spills (no wasted 4th token!)
-//   - 1x2 (B=2 exact):       66 pkts/sb, 0 HVX spills (no wasted 3rd/4th tokens!)
-//   - Note on 2x4: 2-row x 4-token full-64-fold needs 24 regs for a/dl/d_even + 16 regs for
-//     w/x/p/h/consts = 40 > 32 HVX regs (spills), while 32-group half-fold needs 128 vrmpy +
-//     80 fold = 208 Slot-3 cycles > 202 pkts of 2x zero-spill 1x4.
-// ============================================================================
-
-// Full 64-group superblock x 4 tokens -> ONE hvx_q3_fold64 per token, lazy hp1 & w_sc (ZERO spills!)
 static __attribute__((always_inline)) inline void hvx_q3_sb64_1x4(
     HVX_Vector *a0, HVX_Vector *a1, HVX_Vector *a2, HVX_Vector *a3,
     const HVX_Vector * __restrict qv_sb,
@@ -1769,7 +1666,6 @@ static __attribute__((always_inline)) inline void hvx_q3_sb64_1x4(
     }
 }
 
-// Full 64-group superblock x 3 tokens (exact for B=3 SpecVerify!), lazy hp1 & w_sc, ZERO spills!
 static __attribute__((always_inline)) inline void hvx_q3_sb64_1x3(
     HVX_Vector *a0, HVX_Vector *a1, HVX_Vector *a2,
     const HVX_Vector * __restrict qv_sb,
@@ -1829,7 +1725,6 @@ static __attribute__((always_inline)) inline void hvx_q3_sb64_1x3(
     }
 }
 
-// Full 64-group superblock x 2 tokens (exact for B=2 SpecVerify!), lazy hp1 & w_sc, ZERO spills!
 static __attribute__((always_inline)) inline void hvx_q3_sb64_1x2(
     HVX_Vector *a0, HVX_Vector *a1,
     const HVX_Vector * __restrict qv_sb,
@@ -1879,7 +1774,6 @@ static __attribute__((always_inline)) inline void hvx_q3_sb64_1x2(
     }
 }
 
-// Tail helpers for rem == 1 (16 groups = 512 cols) across 2, 3, or 4 tokens.
 static __attribute__((always_inline)) inline void hvx_q3_tail1_1x4(
     HVX_Vector *a0, HVX_Vector *a1, HVX_Vector *a2, HVX_Vector *a3,
     HVX_Vector p0, HVX_Vector hb0, HVX_Vector w_sc,
@@ -1961,7 +1855,6 @@ static __attribute__((always_inline)) inline void hvx_q3_tail1_1x2(
     }
 }
 
-// Tail helpers for rem == 2 (32 groups = 1024 cols) across 2, 3, or 4 tokens.
 static __attribute__((always_inline)) inline void hvx_q3_tail2_1x4(
     HVX_Vector *a0, HVX_Vector *a1, HVX_Vector *a2, HVX_Vector *a3,
     HVX_Vector p0, HVX_Vector hb0, HVX_Vector p1, HVX_Vector hb1, HVX_Vector w_sc,
@@ -2055,7 +1948,6 @@ static __attribute__((always_inline)) inline void hvx_q3_tail2_1x2(
     }
 }
 
-// Tail helpers for rem == 3 (48 groups = 1536 cols) across 2, 3, or 4 tokens (ONE hvx_q3_fold64 per token!).
 static __attribute__((always_inline)) inline void hvx_q3_tail3_1x4(
     HVX_Vector *a0, HVX_Vector *a1, HVX_Vector *a2, HVX_Vector *a3,
     HVX_Vector p0, HVX_Vector hb0, HVX_Vector p1, HVX_Vector hb1, HVX_Vector p2, HVX_Vector hb2,
@@ -2179,7 +2071,6 @@ static __attribute__((always_inline)) inline void hvx_q3_tail3_1x2(
     }
 }
 
-// Single-token Q3_G32 row dot reading from VTCM batched buffer xb_q3_vtcm[t] (for batch % 4 == 1 tail).
 static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot16_vtcm(
     HVX_Vector p, HVX_Vector hi_b, const HVX_Vector * __restrict xb4,
     HVX_Vector v_03, HVX_Vector v_04, HVX_Vector v_zero
@@ -2187,11 +2078,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot16_vtcm(
     return hvx_q3_dot16(p, hi_b, xb4[0], xb4[1], xb4[2], xb4[3], v_03, v_04, v_zero);
 }
 
-// ============================================================================
-// 2-Row-Paired Quarter-at-a-Time Q3_G32 Batched Helpers (2x2, 2x3, 2x4)
-// Shares every VTCM activation load across BOTH rows -> 2x fewer loads + dual vrmpy/cycle!
-// Bit-for-bit identical hvx_q3_fold64 + hvx_reduce*_qf32_store to single-row GEMV.
-// ============================================================================
 static __attribute__((always_inline)) inline void hvx_q3_dot16_2x4(
     HVX_Vector p_r0, HVX_Vector hb_r0,
     HVX_Vector p_r1, HVX_Vector hb_r1,
@@ -2697,9 +2583,6 @@ static __attribute__((always_inline)) inline void hvx_q3_tail3_2x2(
       HVX_Vector dh1 = hvx_deal_add_w(v_zero, d11); dh1 = Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(dh1, dh1), s); *a11 = hvx_q3_fold64(*a11, dl11, dh1, ws1, xc); }
 }
 
-// ----------------------------------------------------------------------------
-// Zero-spill 2-row-paired Q3_G32 batched cores (2x2 / 2x3 / 2x4)
-// ----------------------------------------------------------------------------
 __attribute__((noinline))
 static void q3_2row_sb_even_2x4(
     const HVX_Vector * __restrict qv0, const HVX_Vector * __restrict qv1,
@@ -2801,7 +2684,6 @@ static void q3_2row_2560_2x4_loop(
         HVX_Vector a00 = v_zero, a01 = v_zero, a02 = v_zero, a03 = v_zero;
         HVX_Vector a10 = v_zero, a11 = v_zero, a12 = v_zero, a13 = v_zero;
         HVX_Vector dl00, dl01, dl02, dl03, dl10, dl11, dl12, dl13;
-        // Lazy hi1 unpack: keep ZERO extra HVX_VectorPairs live across half0 / half1_fold!
         { HVX_VectorPair hp0 = hvx_q3_unpack_hi1(hv[0], v_0f);
           HVX_VectorPair hp2 = hvx_q3_unpack_hi1(hv[2], v_0f);
           HVX_VectorPair hp3 = hvx_q3_unpack_hi1(hv[3], v_0f);
@@ -2840,7 +2722,6 @@ static void q3_2row_2560_2x3_loop(
         HVX_Vector a00 = v_zero, a01 = v_zero, a02 = v_zero;
         HVX_Vector a10 = v_zero, a11 = v_zero, a12 = v_zero;
         HVX_Vector dl00, dl01, dl02, dl10, dl11, dl12;
-        // Lazy hi1 unpack: keep ZERO extra HVX_VectorPairs live across half0 / half1_fold!
         { HVX_VectorPair hp0 = hvx_q3_unpack_hi1(hv[0], v_0f);
           HVX_VectorPair hp2 = hvx_q3_unpack_hi1(hv[2], v_0f);
           HVX_VectorPair hp3 = hvx_q3_unpack_hi1(hv[3], v_0f);
@@ -2879,7 +2760,6 @@ static void q3_2row_2560_2x2_loop(
         HVX_Vector a00 = v_zero, a01 = v_zero;
         HVX_Vector a10 = v_zero, a11 = v_zero;
         HVX_Vector dl00, dl01, dl10, dl11;
-        // Lazy hi1 unpack: keep ZERO extra HVX_VectorPairs live across half0 / half1_fold!
         { HVX_VectorPair hp0 = hvx_q3_unpack_hi1(hv[0], v_0f);
           HVX_VectorPair hp2 = hvx_q3_unpack_hi1(hv[2], v_0f);
           HVX_VectorPair hp3 = hvx_q3_unpack_hi1(hv[3], v_0f);
@@ -2914,7 +2794,6 @@ static void q3_2row_1536_2x4_loop(
     uint32_t r = r0;
     for (uint32_t p = 0; p < n_pairs; p++, qv += 6u, hv += 3u, sc += 96u, r += 2u) {
         HVX_Vector dl00, dl01, dl02, dl03, dl10, dl11, dl12, dl13;
-        // Lazy hi1 unpack: hp0/hp1/hp2 are NOT held live across half0!
         { HVX_VectorPair hp0 = hvx_q3_unpack_hi1(hv[0], v_0f);
           HVX_VectorPair hp1 = hvx_q3_unpack_hi1(hv[1], v_0f);
           HVX_VectorPair hp2 = hvx_q3_unpack_hi1(hv[2], v_0f);
@@ -2955,7 +2834,6 @@ static void q3_2row_1536_2x3_loop(
     uint32_t r = r0;
     for (uint32_t p = 0; p < n_pairs; p++, qv += 6u, hv += 3u, sc += 96u, r += 2u) {
         HVX_Vector dl00, dl01, dl02, dl10, dl11, dl12;
-        // Lazy hi1 unpack: hp0/hp1/hp2 are NOT held live across half0!
         { HVX_VectorPair hp0 = hvx_q3_unpack_hi1(hv[0], v_0f);
           HVX_VectorPair hp1 = hvx_q3_unpack_hi1(hv[1], v_0f);
           HVX_VectorPair hp2 = hvx_q3_unpack_hi1(hv[2], v_0f);
@@ -2993,7 +2871,6 @@ static void q3_2row_1536_2x2_loop(
     uint32_t r = r0;
     for (uint32_t p = 0; p < n_pairs; p++, qv += 6u, hv += 3u, sc += 96u, r += 2u) {
         HVX_Vector dl00, dl01, dl10, dl11;
-        // Lazy hi1 unpack: hp0/hp1/hp2 are NOT held live across half0!
         { HVX_VectorPair hp0 = hvx_q3_unpack_hi1(hv[0], v_0f);
           HVX_VectorPair hp1 = hvx_q3_unpack_hi1(hv[1], v_0f);
           HVX_VectorPair hp2 = hvx_q3_unpack_hi1(hv[2], v_0f);
@@ -3724,7 +3601,6 @@ static void run_q3_gemm_b1_odd_rem1(
         const HVX_Vector *hv_pair = (const HVX_Vector *)(hi1_all + (size_t)r * hi1_stride);
         const uint16_t *s0 = sc_all + (size_t)(r + 0u) * n_groups;
         const uint16_t *s1 = sc_all + (size_t)(r + 1u) * n_groups;
-        // ---- Row r (even) ----
         HVX_Vector a0 = v_zero;
         for (uint32_t sb = 0; sb < n_sb; sb++) {
             uint32_t b = sb << 2, h = sb << 1, xb = b << 2;
@@ -3755,7 +3631,6 @@ static void run_q3_gemm_b1_odd_rem1(
             a0 = hvx_q3_fold64(a0, dl, v_zero, w_sc, xc0[n_sb]);
         }
         out[(size_t)t0 * rows + (r + 0u)] = hvx_reduce_qf32_scalar(a0);
-        // ---- Row r+1 (odd) ----
         AEGON_HVX_PTR_BARRIER3(xt0, xs0, xc0);
         a0 = v_zero;
         uint32_t hi_idx = m + 1u;
@@ -3811,7 +3686,6 @@ static void run_q3_gemm_b1_odd_rem3(
         const HVX_Vector *hv_pair = (const HVX_Vector *)(hi1_all + (size_t)r * hi1_stride);
         const uint16_t *s0 = sc_all + (size_t)(r + 0u) * n_groups;
         const uint16_t *s1 = sc_all + (size_t)(r + 1u) * n_groups;
-        // ---- Row r (even) ----
         HVX_Vector a0 = v_zero;
         for (uint32_t sb = 0; sb < n_sb; sb++) {
             uint32_t b = sb << 2, h = sb << 1, xb = b << 2;
@@ -3847,7 +3721,6 @@ static void run_q3_gemm_b1_odd_rem3(
             a0 = hvx_q3_fold64(a0, dl, dh, w_sc, xc0[n_sb]);
         }
         out[(size_t)t0 * rows + (r + 0u)] = hvx_reduce_qf32_scalar(a0);
-        // ---- Row r+1 (odd) ----
         AEGON_HVX_PTR_BARRIER3(xt0, xs0, xc0);
         a0 = v_zero;
         uint32_t hi_idx = m + 1u;
@@ -4005,7 +3878,6 @@ static void run_q3_gemm_batch_2row_odd_paired(
     }
 }
 
-// Boundary-safe batched Q3_G32 single-row helper for the final 1..2 rows when rem > 0.
 __attribute__((noinline))
 static void run_q3_gemm_batch_row_safe(
     const uint8_t * __restrict lo2_row,
@@ -4075,8 +3947,6 @@ static void run_q3_gemm_batch_row_safe(
     }
 }
 
-// Core batched Q3_G32 GEMM range runner (shared by DDR l2fetch path and VTCM UDMA tiles).
-// Requires `r0` to be EVEN when `rem == 1 || rem == 3` so `hi1_all + r0*hi1_stride` is 128B aligned.
 __attribute__((noinline))
 static void run_q3_gemm_batch_range_core(
     const uint8_t * __restrict lo2_all,
@@ -4137,7 +4007,6 @@ static void run_q3_gemm_batch_slice(uint32_t tid) {
     uint32_t cols = jb->cols;
     uint32_t batch = jb->batch;
 
-    // Pair-aligned row partitioning so every thread's r0 is EVEN!
     uint32_t pairs = rows >> 1;
     uint32_t chunk_p = (pairs + nt - 1u) / nt;
     uint32_t r0 = (tid * chunk_p) << 1;
@@ -4162,11 +4031,6 @@ static void run_q3_gemm_batch_slice(uint32_t tid) {
     );
 }
 
-// Hardware User DMA (hvx_udma.inc) double-buffered LPDDR5X -> 8 MB VTCM Batched Q3_G32 GEMM (SpecVerify B=2..4+!).
-// Per-thread 128 KB VTCM slot layout:
-//   [0  .. 64 KB) : lo2 (128B aligned)
-//   [64 .. 96 KB) : hi1 (128B aligned, r_cur always EVEN!)
-//   [96 ..128 KB) : sc  (128B aligned, >= 1024 B safe tail padding in VTCM)
 __attribute__((noinline))
 static void run_q3_gemm_batch_udma_slice(uint32_t tid) {
     const q3_gemm_batch_job_t *jb = &g_ctx.q3_gemm_b_job;
@@ -4175,7 +4039,6 @@ static void run_q3_gemm_batch_udma_slice(uint32_t tid) {
     uint32_t cols = jb->cols;
     uint32_t batch = jb->batch;
 
-    // Pair-aligned row partitioning so every thread's r0 is EVEN!
     uint32_t pairs = rows >> 1;
     uint32_t chunk_p = (pairs + nt - 1u) / nt;
     uint32_t r0 = (tid * chunk_p) << 1;
@@ -4190,13 +4053,13 @@ static void run_q3_gemm_batch_udma_slice(uint32_t tid) {
 
     uint32_t max_lo2_rows = (64u * 1024u) / lo2_stride;
     uint32_t max_hi1_rows = (32u * 1024u) / hi1_stride;
-    uint32_t max_sc_rows  = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
+    uint32_t max_sc_rows  = (31u * 1024u) / sc_row_bytes;
     _Static_assert(64u * 1024u + 32u * 1024u + 31u * 1024u + 1024u <= UDMA_SLOT_BYTES, "Q3 UDMA VTCM slot partition plus 1024B scale tail exceeds UDMA_SLOT_BYTES");
     uint32_t tile_rows = max_lo2_rows < max_hi1_rows ? max_lo2_rows : max_hi1_rows;
     if (max_sc_rows < tile_rows) tile_rows = max_sc_rows;
     uint32_t tile_cap = jb->udma_tile_cap ? jb->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
     if (tile_rows > tile_cap) tile_rows = tile_cap;
-    tile_rows &= ~1u; // Keep tile_rows even so every tile's r_cur is even!
+    tile_rows &= ~1u;
 
     if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
         || g_ctx.vtcm_bytes < UDMA_VTCM_MIN_BYTES
@@ -4219,7 +4082,6 @@ static void run_q3_gemm_batch_udma_slice(uint32_t tid) {
     uint32_t dm_st = 0u;
     uint32_t sw_flags = UDMA_STAT_FLAG_USED;
 
-    // Kick off first tile into slot 0 (3 chained 1D descriptors: lo2 -> hi1 -> sc)
     uint32_t cur = 0u;
     uint32_t r_cur = r0;
     uint32_t take_cur = (r1 - r_cur) < tile_rows ? (r1 - r_cur) : tile_rows;
@@ -4290,8 +4152,6 @@ static void run_q3_gemm_batch_udma_slice(uint32_t tid) {
     __atomic_fetch_or(&g_ctx.q3_gemm_b_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
-// 4-thread pure-HVX batched Q3_G32 quantization (with optional SiLU/GeLU + FWHT fusion) into VTCM xb_q3_vtcm!
-// mode: 0 = plain quant (src0), 1 = SwiGLU (silu(src0)*src1), 2 = GeGLU (gelu(src0)*src1).
 __attribute__((noinline))
 static void run_quant_q3_batch_common(uint32_t tid, uint32_t mode) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -4360,6 +4220,6 @@ static void run_quant_q3_batch_common(uint32_t tid, uint32_t mode) {
         }
     }
 }
-#endif // !AEGON_HVX_HOST_EMU
+#endif
 
-#endif // AEGON_Q3_G32_HVX_INC
+#endif

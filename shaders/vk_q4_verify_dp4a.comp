@@ -1,7 +1,5 @@
 #version 450
 
-// Candidate `dp4a`: Hardware INT8 DP4A (OpSDotAccSat) Q4_G32 plain verify GEMM (B=1..4)
-// Loads 4 Q4 weight rows once, runs inner token loop into shared slots -> flat low regs for B=1..4.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint T_SPEC = 0u;
 

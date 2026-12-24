@@ -1,13 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Zero-idle coalesced fused gate + up + GeGLU/SiLU Q4_G32 SoA GEMV for non-multiple-of-64 `n_groups`!
-// 8 rows/WG (2 strips x 4 contiguous rows of gate + 2 strips x 4 contiguous rows of up = 4 weight loads
-// per x load, 100% coalesced 1024B DRAM bursts, 0% idle wavefront lanes, <= 46 live registers!).
-//
-// Preconditions (enforced by dispatcher):
-//   - gl_SubgroupSize >= 16 (Adreno 750 = 64, NVIDIA = 32, Mali-G710 = 16)
-//   - n_groups % 16 == 0 && rows % 8 == 0
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
@@ -23,10 +16,10 @@ layout(push_constant) uniform Push {
     uint u_sc_word_off;
     uint x_vec4_off;
     uint y_f32_off;
-    uint mode; // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+    uint mode;
 } pc;
 
-shared float s_acc[64]; // [0..31]: gate rows 0..7 x 4 quarters; [32..63]: up rows 0..7 x 4 quarters
+shared float s_acc[64];
 
 float read_scale(uint sc_word_off, uint sh_idx) {
     uint widx = sc_word_off + (sh_idx >> 1);

@@ -1,12 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Ultra-fast SWAR + unpackUnorm4x8 Q2_G64 (2.250 bpw SoA) GEMV for sub-3-bit dense trunks!
-//   - 16 bytes of 2-bit quants + 2 bytes (f16) scale per 64-element group
-//   - Each lane processes 1 half-group (32 elements = 8B uvec2 LDG.64 -> 512B/wave coalesced burst!)
-//     giving 100% lane utilization from cols = 2048 up to 12288!
-//   - Hardware unpackUnorm4x8 + factored -1.5 / 255.0 * sum(x) + single * 255.0 epilogue
-//   - 4 rows/WG + 64-lane zero-barrier subgroupAdd on Adreno wave64 (1-barrier hybrid on NVIDIA/Mali)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
@@ -16,12 +10,12 @@ layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off; // byte_off / 4 (always 128B aligned -> multiple of 32)
-    uint sc_word_off; // byte_off / 4 (f16 pairs)
-    uint x_vec4_off;  // float_off / 4
-    uint y_f32_off;   // float_off
+    uint qs_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
     float alpha;
-    uint add_to_y;    // 0 = store; >0 = fused gelu_tanh(val) * y_out[add_to_y + r]
+    uint add_to_y;
 } pc;
 
 shared float s_sub[4][8];
@@ -62,8 +56,8 @@ float finish_val(float acc, uint r) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint n_groups64 = pc.cols >> 6u; // cols / 64
-    uint n_half = pc.cols >> 5u;     // cols / 32 (2 half-groups per Q2_G64 group)
+    uint n_groups64 = pc.cols >> 6u;
+    uint n_half = pc.cols >> 5u;
     uint q_u2_off = pc.qs_word_off >> 1u;
 
     for (uint r_base = gl_WorkGroupID.x * 4u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 4u) {

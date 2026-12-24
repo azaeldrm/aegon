@@ -1,5 +1,3 @@
-// Clean-Room Hexagon v75 FP16 HMX Prefill GQA Attention for Q8_G32 KV Cache
-
 // HMX provenance:
 //   All HMX tile layouts and instruction sequences come exclusively from public
 //   clean-room sources (no proprietary vendor SDK headers were read or used):
@@ -10,53 +8,16 @@
 //     reused from `dsp/aegon_dsp/hmx_f16.inc` (upstream LLVM a3d24e4a,
 //     Apache-2.0).
 
-// Scope:
-//   Gemma 4 prefill Method 13 HMX body (`run_gemma4_slab_batch_hmx_body`) with
-//   Q8_G32 KV cache (`kv_fmt == KV_FMT_Q8`), `batch >= 16`, HMX ready, and
-//   `AEGON_HEXAGON_HMX_ATTN != 0`.
-//
-// Numeric bounds & FP16 precision notes:
-//   1. Q normalization (per query row r): exact power-of-2 q_scale[r] = 2^(e_q + 1)
-//      so max_d |Q_norm[r, d]| < 1.0 (in [0.5, 1.0) when non-zero).
-//   2. K normalization (per KV chunk): scan valid Q8 scales sc[s, g] = f16(amax)
-//      to find k_max_abs, pick exact power-of-2 k_chunk_scale = 2^(e_k + 2) so
-//      sc_eff = f16(sc * 2^-(e_k + 2)) <= 0.5. Since |q| <= 127, every expanded
-//      FP16 weight satisfies |K_norm[s, d]| <= 127 * 0.5 = 63.5.
-//      Keeping `/ 127.0f` folded into the f32 score multiplier (rather than
-//      multiplying sc_eff by 1/127 in FP16) avoids FP16 subnormal underflow on
-//      quiet slots while still guaranteeing:
-//        |S_norm[r, s]| = |sum_{d=0..hd-1} Q_norm[r, d] * K_norm[s, d]|
-//                       <= hd * 1.0 * 63.5 <= 512 * 63.5 = 32512 < 65504 (FP16 max).
-//      True f32 score: s = S_norm * (q_scale[r] * attn_scale * k_chunk_scale / 127.0f).
-//   3. Effect of FP16 rounding of S on P = exp(s - m):
-//      FP16 has 10 mantissa bits (eps_f16 = 2^-11 ~= 4.88e-4 relative rounding
-//      error on S_norm). Since exp(s + ds) ~= exp(s) * (1 + ds), an absolute
-//      score error |ds| <= 4.88e-4 * |s| induces a relative error of up to
-//      ~4.88e-4 * |s| in P (e.g. <= 0.5% for |s| <= 10, ~2% for |s| = 40 on
-//      sub-dominant entries; the maximum entry always has s - m = 0 -> P = 1).
-//   4. V normalization (per KV chunk): pick exact power-of-2 v_chunk_scale =
-//      2^(e_v + 3) so sc_eff = f16(sc * 2^-(e_v + 3)) <= 0.25 and
-//      |V_norm[s, d]| <= 127 * 0.25 = 31.75. Since P[r, s] in [0, 1] and
-//      chunk_len <= 1024:
-//        |O_norm[r, d]| = |sum_{s=0..chunk_len-1} P[r, s] * V_norm[s, d]|
-//                       <= 1024 * 1.0 * 31.75 = 32512 < 65504 (FP16 max).
-//      Output accumulation multiplies O_norm by (v_chunk_scale / 127.0f) in f32
-//      and writes directly into attn_b (0 extra output accumulation RAM).
-
 #ifndef AEGON_HMX_ATTN_INC
 #define AEGON_HMX_ATTN_INC
 
-#define HMX_ATTN_MAX_Q_ROWS  1024u  // max queries per block (E2B full B=128 * G=8 = 1024)
-#define HMX_ATTN_MAX_CHUNK   1024u  // max physical KV slots per chunk (32 tiles x 32 slots)
+#define HMX_ATTN_MAX_Q_ROWS  1024u
+#define HMX_ATTN_MAX_CHUNK   1024u
 
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
-// Test-only fault-injection counter for mid-attention HMX failure tests:
-//   -1 = disabled; >= 0 = decrement per HMX attention chunk, abort when reaching 0.
 static volatile int32_t g_hmx_attn_sim_fail_after = -1;
 #endif
 
-// Compact static BSS state for one query block (total ~28 KB, well under 1 MB;
-// O_acc lives directly in attn_b inside g_prefill_l2, and K/V scratch reuses g_hmx_thr_scratch).
 static float    g_hmx_attn_m[HMX_ATTN_MAX_Q_ROWS]        __attribute__((aligned(128)));
 static float    g_hmx_attn_l[HMX_ATTN_MAX_Q_ROWS]        __attribute__((aligned(128)));
 static float    g_hmx_attn_q_scale[HMX_ATTN_MAX_Q_ROWS]  __attribute__((aligned(128)));
@@ -68,55 +29,51 @@ static uint8_t  g_hmx_attn_active[HMX_ATTN_MAX_Q_ROWS]   __attribute__((aligned(
 static int32_t  g_hmx_attn_tile_min[HMX_ATTN_MAX_CHUNK / 32u]  __attribute__((aligned(128)));
 static int32_t  g_hmx_attn_tile_max[HMX_ATTN_MAX_CHUNK / 32u]  __attribute__((aligned(128)));
 static uint8_t  g_hmx_attn_tile_full[HMX_ATTN_MAX_CHUNK / 32u] __attribute__((aligned(128)));
-static uint32_t g_hmx_attn_thr_max[MAX_WORKERS][16] __attribute__((aligned(128))); // [tid][0]=k_max_h, [tid][1]=v_max_h
+static uint32_t g_hmx_attn_thr_max[MAX_WORKERS][16] __attribute__((aligned(128)));
 _Static_assert((HMX_ATTN_MAX_Q_ROWS & 31u) == 0u && (HMX_ATTN_MAX_CHUNK & 31u) == 0u, "HMX attention block/chunk limits must be multiples of 32");
 _Static_assert(HMX_ATTN_MAX_CHUNK / 32u <= sizeof(((hmx_thr_scratch_t *)0)->trans_a) / sizeof(HVX_Vector), "HMX_ATTN_MAX_CHUNK tiles exceed hmx_thr_scratch_t.trans_a");
 _Static_assert(HMX_ATTN_MAX_CHUNK / 32u <= sizeof(((hmx_thr_scratch_t *)0)->trans_b) / sizeof(HVX_Vector), "HMX_ATTN_MAX_CHUNK tiles exceed hmx_thr_scratch_t.trans_b");
 _Static_assert(sizeof(g_hmx_attn_thr_max[0]) == 64u, "g_hmx_attn_thr_max row stride must be 64B cache line to avoid false sharing");
 
 typedef struct {
-    const float    *q_buf;       // [batch, n_heads, hd]
-    float          *attn_out;    // [batch, n_heads, hd]
-    const int8_t   *kv_k_q;      // [cap, hd] for active kvh
-    const uint16_t *kv_k_sc;     // [cap, kd] for active kvh
-    const int8_t   *kv_v_q;      // [cap, hd] for active kvh
-    const uint16_t *kv_v_sc;     // [cap, kd] for active kvh
+    const float    *q_buf;
+    float          *attn_out;
+    const int8_t   *kv_k_q;
+    const uint16_t *kv_k_sc;
+    const int8_t   *kv_v_q;
+    const uint16_t *kv_v_sc;
     uint32_t        batch;
     uint32_t        n_heads;
-    uint32_t        G;           // n_heads / n_kv
+    uint32_t        G;
     uint32_t        kvh;
     uint32_t        hd;
-    uint32_t        kd;          // hd / 32
-    uint32_t        q_dim;       // n_heads * hd
-    uint32_t        m_off;       // starting query index in [0..batch*G)
-    uint32_t        m_blk;       // query rows in this block (<= HMX_ATTN_MAX_Q_ROWS)
-    uint32_t        na;          // ceil(m_blk / 32)
-    uint32_t        chunk_s0;    // starting physical slot of current chunk
-    uint32_t        chunk_len;   // valid physical slots in [chunk_s0, chunk_s0 + chunk_len)
-    uint32_t        nt;          // ceil(chunk_len / 32)
+    uint32_t        kd;
+    uint32_t        q_dim;
+    uint32_t        m_off;
+    uint32_t        m_blk;
+    uint32_t        na;
+    uint32_t        chunk_s0;
+    uint32_t        chunk_len;
+    uint32_t        nt;
     uint32_t        is_last_chunk;
     int32_t         chunk_min_pos;
     int32_t         chunk_max_pos;
-    uint32_t        chunk_all_full; // 1 iff chunk_len == nt * 32 and all slots in chunk have pos >= 0
+    uint32_t        chunk_all_full;
     float           attn_scale;
-    int32_t         k_exp_shift; // exact power-of-2 exponent shift for K scales (inv_k = 2^k_exp_shift)
-    float           k_score_mul; // k_chunk_scale / 127.0f
-    int32_t         v_exp_shift; // exact power-of-2 exponent shift for V scales (inv_v = 2^v_exp_shift)
-    float           v_out_scale; // v_chunk_scale / 127.0f
+    int32_t         k_exp_shift;
+    float           k_score_mul;
+    int32_t         v_exp_shift;
+    float           v_out_scale;
 
-    // VTCM pointers (2 KB aligned inside g_hmx.vtcm_base)
     uint8_t        *bias_vtcm;
-    uint8_t        *q_vtcm;      // [na][kd] tiles
-    uint8_t        *kv_vtcm;     // [nt][kd] K tiles, overlaid with [kd][nt] V tiles
-    uint8_t        *sp_vtcm;     // [na][nt] S tiles -> P tiles in place
-    uint8_t        *o_vtcm;      // [na][kd] O_chunk tiles
+    uint8_t        *q_vtcm;
+    uint8_t        *kv_vtcm;
+    uint8_t        *sp_vtcm;
+    uint8_t        *o_vtcm;
 } hmx_attn_job_t;
 
 static hmx_attn_job_t g_hmx_attn_job __attribute__((aligned(128)));
 
-// Exact power-of-2 scale from positive max_abs:
-//   returns fwd = 2^(exp + extra_exp), *out_exp_shift = -(exp + extra_exp)
-//   so max_abs * 2^(*out_exp_shift) in [2^(-extra_exp), 2^(1 - extra_exp)).
 static inline float hmx_attn_pow2_scale(float max_abs, int32_t extra_exp, int32_t *out_exp_shift) {
     union { float f; uint32_t u; } v = { max_abs };
     uint32_t max_u = v.u & 0x7fffffffu;
@@ -165,7 +122,6 @@ static inline uint32_t hmx_attn_reduce_or_u32(HVX_Vector v) {
 
 static inline float hmx_attn_f16_to_f32(uint16_t h) {
 #ifdef __hexagon__
-    // Exact IEEE-754 binary16 -> binary32 conversion (scalar, cold path for chunk max).
     uint32_t s = ((uint32_t)h & 0x8000u) << 16;
     uint32_t e = (h >> 10) & 0x1fu;
     uint32_t m = h & 0x3ffu;
@@ -191,9 +147,6 @@ static inline float hmx_attn_f16_to_f32(uint16_t h) {
 #endif
 }
 
-// 64-lane pure-integer HVX exact IEEE-754 binary16 power-of-2 scaling with RNE rounding:
-// Computes kv_f32_to_f16_rne(hmx_attn_f16_to_f32(raw) * 2^shift_p) bit-identically for every
-// finite FP16 input (normals, subnormals, +0/-0) and Inf/NaN, completely immune to HVX FTZ.
 static __attribute__((noinline)) HVX_Vector hmx_attn_scale_f16_pow2_v(
     HVX_Vector v_raw, int32_t shift_p
 ) {
@@ -222,8 +175,6 @@ static __attribute__((noinline)) HVX_Vector hmx_attn_scale_f16_pow2_v(
     HVX_VectorPred q_sub  = Q6_Q_vcmp_eq_VhVh(v_e, v_zero);
     HVX_VectorPred q_spec = Q6_Q_vcmp_eq_VhVh(v_e, v_31);
 
-    // Normalize subnormals (e == 0, m in 1..1023 -> clz in 6..15 -> lsh = clz - 5 in 1..10).
-    // Clamping lsh to [0, 10] keeps shift counts in [0, 15] on all lanes.
     HVX_Vector lsh_raw = Q6_Vh_vsub_VhVh(Q6_Vuh_vcl0_Vuh(v_mag), v_five);
     HVX_Vector lsh     = Q6_Vh_vmax_VhVh(v_zero, Q6_Vh_vmin_VhVh(v_ten, lsh_raw));
     HVX_Vector norm_m  = Q6_V_vmux_QVV(q_sub, Q6_Vh_vasl_VhVh(v_mag, lsh), Q6_V_vor_VV(v_m, v_imp1));
@@ -231,11 +182,8 @@ static __attribute__((noinline)) HVX_Vector hmx_attn_scale_f16_pow2_v(
 
     HVX_Vector new_e = Q6_Vh_vadd_VhVh(eff_e, v_p);
 
-    // Normal regime (1 <= new_e <= 30)
     HVX_Vector mag_norm = Q6_V_vor_VV(Q6_Vh_vasl_VhR(new_e, 10), Q6_V_vand_VV(norm_m, v_m_mask));
 
-    // Subnormal regime (-10 <= new_e <= 0 -> rsh = 1 - new_e in 1..11) with exact RNE.
-    // Rounding up from 0x03ff produces 0x0400 (exact normal 2^-14) seamlessly.
     HVX_Vector rsh_raw = Q6_Vh_vsub_VhVh(v_one, new_e);
     HVX_Vector rsh     = Q6_Vh_vmax_VhVh(v_one, Q6_Vh_vmin_VhVh(v_eleven, rsh_raw));
     HVX_Vector q       = Q6_Vh_vasr_VhVh(norm_m, rsh);
@@ -245,7 +193,7 @@ static __attribute__((noinline)) HVX_Vector hmx_attn_scale_f16_pow2_v(
 
     HVX_VectorPred q_ge1   = Q6_Q_vcmp_gt_VhVh(new_e, v_zero);
     HVX_VectorPred q_ovf   = Q6_Q_vcmp_gt_VhVh(new_e, v_30);
-    HVX_VectorPred q_under = Q6_Q_vcmp_gt_VhVh(v_neg10, new_e); // new_e <= -11
+    HVX_VectorPred q_under = Q6_Q_vcmp_gt_VhVh(v_neg10, new_e);
 
     HVX_Vector mag = Q6_V_vmux_QVV(
         q_ge1,
@@ -259,7 +207,6 @@ static __attribute__((noinline)) HVX_Vector hmx_attn_scale_f16_pow2_v(
     return Q6_V_vor_VV(v_sign, mag);
 }
 
-// Vectorized HVX max of finite FP16 magnitudes (< 0x7c00) over `count` contiguous uint16_t scales.
 static __attribute__((noinline)) uint16_t hmx_attn_max_finite_f16_slice(
     const uint16_t * __restrict p, uint32_t count
 ) {
@@ -302,7 +249,6 @@ static __attribute__((noinline)) uint16_t hmx_attn_max_finite_f16_slice(
     return max_h;
 }
 
-// 4-thread HVX scan of BOTH K and V chunk scales in a single dispatch.
 static __attribute__((noinline)) void run_hmx_attn_scan_sc_slice(uint32_t tid) {
     const hmx_attn_job_t *j = &g_hmx_attn_job;
     uint32_t total = j->chunk_len * j->kd;
@@ -323,7 +269,6 @@ static __attribute__((noinline)) void run_hmx_attn_scan_sc_slice(uint32_t tid) {
     g_hmx_attn_thr_max[tid][1] = (uint32_t)hmx_attn_max_finite_f16_slice(j->kv_v_sc + base_off, cnt);
 }
 
-// Find max finite positive FP16 scale across valid slots in [s0, s0 + chunk_len) using HVX.
 static float hmx_attn_scan_chunk_max_sc(
     const uint16_t *sc_base, uint32_t s0, uint32_t chunk_len, uint32_t kd
 ) {
@@ -331,9 +276,6 @@ static float hmx_attn_scan_chunk_max_sc(
     return hmx_attn_f16_to_f32(max_h);
 }
 
-// ============================================================================
-// Stage 0: Pack Q [m_blk, hd] f32 -> FP16 HMX Activation Tiles [na][kd]
-// ============================================================================
 static __attribute__((noinline)) void run_hmx_attn_pack_q_slice(uint32_t tid) {
     const hmx_attn_job_t *j = &g_hmx_attn_job;
     const uint32_t total_pairs = j->na * 16u;
@@ -390,11 +332,6 @@ static __attribute__((noinline)) void run_hmx_attn_pack_q_slice(uint32_t tid) {
     }
 }
 
-// ============================================================================
-// Stage 1a: Expand Q8_G32 K chunk -> FP16 HMX Weight Tiles [nt][kd]
-// ============================================================================
-// Transpose stages 1 & 2 for 32 slots x 128 bytes (4 groups of 32 i8 elements),
-// zero-padding rows >= valid_o so no OOB reads occur on partial tail tiles.
 static __attribute__((noinline)) void hmx_attn_k_stage12_128b(
     const int8_t * __restrict base,
     size_t row_stride,
@@ -434,7 +371,6 @@ static __attribute__((noinline)) void hmx_attn_k_stage12_128b(
     }
 }
 
-// Safe 64-byte-row Stage 1 & 2 transpose for hd == 64 (2 groups of 32 i8 elements -> trans_b[0..15]).
 static __attribute__((noinline)) void hmx_attn_k_stage12_64b(
     const int8_t * __restrict base,
     uint32_t valid_o,
@@ -473,7 +409,6 @@ static __attribute__((noinline)) void hmx_attn_k_stage12_64b(
     }
 }
 
-// Convert one transposed 128B int8 vector `t` (32 rows x 2 pairs of kk) into 2 FP16 HMX vectors.
 static __attribute__((always_inline)) inline void hmx_attn_expand_k_tvec2(
     HVX_Vector t,
     HVX_Vector v_sc,
@@ -485,7 +420,6 @@ static __attribute__((always_inline)) inline void hmx_attn_expand_k_tvec2(
     tile_v[v0 + 1u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(u)), v_sc));
 }
 
-// Finish Stages 3..5 of the 32x32 transpose on 8-vector quarter `b_q` and emit 16 FP16 HMX vectors.
 static __attribute__((noinline)) void hmx_attn_expand_k_qtr(
     const HVX_Vector * __restrict b_q,
     HVX_Vector v_sc,
@@ -496,7 +430,6 @@ static __attribute__((noinline)) void hmx_attn_expand_k_qtr(
     HVX_VectorPair p2 = Q6_W_vshuff_VVR(b_q[5], b_q[4], -8);
     HVX_VectorPair p3 = Q6_W_vshuff_VVR(b_q[7], b_q[6], -8);
 
-    // sub = 0: kk = 0..15 -> tile_v[0..7]
     {
         HVX_VectorPair e0  = Q6_W_vshuff_VVR(Q6_V_lo_W(p1), Q6_V_lo_W(p0), -16);
         HVX_VectorPair e1  = Q6_W_vshuff_VVR(Q6_V_lo_W(p3), Q6_V_lo_W(p2), -16);
@@ -507,7 +440,6 @@ static __attribute__((noinline)) void hmx_attn_expand_k_qtr(
         hmx_attn_expand_k_tvec2(Q6_V_lo_W(t23), v_sc, tile_v, 4u);
         hmx_attn_expand_k_tvec2(Q6_V_hi_W(t23), v_sc, tile_v, 6u);
     }
-    // sub = 1: kk = 16..31 -> tile_v[8..15]
     {
         HVX_VectorPair e0  = Q6_W_vshuff_VVR(Q6_V_hi_W(p1), Q6_V_hi_W(p0), -16);
         HVX_VectorPair e1  = Q6_W_vshuff_VVR(Q6_V_hi_W(p3), Q6_V_hi_W(p2), -16);
@@ -520,8 +452,6 @@ static __attribute__((noinline)) void hmx_attn_expand_k_qtr(
     }
 }
 
-// Build duplicated & transposed FP16 K scale vectors scr->v_sc[0..kd-1] for one 32-slot tile
-// using 64-lane vectorized HVX bit-exact power-of-2 scaling (zero scalar FP16 conversions).
 static __attribute__((noinline)) void hmx_attn_build_k_scales_tile(
     const uint16_t * __restrict sc_tile,
     uint32_t valid_o,
@@ -530,7 +460,6 @@ static __attribute__((noinline)) void hmx_attn_build_k_scales_tile(
     hmx_thr_scratch_t * __restrict scr
 ) {
     if (kd == 2u) {
-        // 32 rows x 2 halfwords = 64 halfwords = 1 HVX vector
         scr->sc_raw[0] = Q6_V_vzero();
         if (valid_o > 0u) {
             __builtin_memcpy(&scr->sc_raw[0], sc_tile, (size_t)valid_o * 4u);
@@ -542,7 +471,6 @@ static __attribute__((noinline)) void hmx_attn_build_k_scales_tile(
         return;
     }
     if (kd == 4u) {
-        // 32 rows x 4 halfwords = 128 halfwords = 2 HVX vectors
         scr->sc_raw[0] = Q6_V_vzero();
         scr->sc_raw[1] = Q6_V_vzero();
         if (valid_o > 0u) {
@@ -560,7 +488,6 @@ static __attribute__((noinline)) void hmx_attn_build_k_scales_tile(
         return;
     }
 
-    // kd == 8 (hd=256) or kd == 16 (hd=512): transpose & scale in 32x8 blocks (4 HVX vectors each).
     static const uint8_t k_row_perm[8] = { 0u, 8u, 16u, 24u, 4u, 12u, 20u, 28u };
     uint32_t n_c8 = kd >> 3;
     for (uint32_t c = 0u; c < n_c8; c++) {
@@ -695,10 +622,6 @@ static __attribute__((noinline)) void run_hmx_attn_exp_k_slice(uint32_t tid) {
     }
 }
 
-// ============================================================================
-// Stage 1b: Expand Q8_G32 V chunk -> FP16 HMX Weight Tiles [kd][nt]
-//           (overlaid on kv_vtcm after S = Q * K^T finishes!)
-// ============================================================================
 static __attribute__((noinline)) void run_hmx_attn_exp_v_slice(uint32_t tid) {
     const hmx_attn_job_t *j = &g_hmx_attn_job;
     hmx_thr_scratch_t *scr = &g_hmx_thr_scratch[tid];
@@ -707,7 +630,7 @@ static __attribute__((noinline)) void run_hmx_attn_exp_v_slice(uint32_t tid) {
     const uint32_t hd = j->hd;
     const uint32_t n_thr = g_ctx.n_threads;
     const int32_t  v_shift = j->v_exp_shift;
-    const uint32_t n_sc_vecs = kd >> 1; // 32 * kd / 64 halfwords: 1, 2, 4, or 8 HVX vectors
+    const uint32_t n_sc_vecs = kd >> 1;
     const HVX_Vector vz = Q6_V_vzero();
     HVX_Vector *v_vtcm = (HVX_Vector *)j->kv_vtcm;
 
@@ -732,7 +655,6 @@ static __attribute__((noinline)) void run_hmx_attn_exp_v_slice(uint32_t tid) {
         if (valid_o > 32u) valid_o = 32u;
         uint32_t s_base = j->chunk_s0 + j_base;
 
-        // Vectorized scale conversion for all 32 slots x kd groups in 1..8 HVX vectors.
         const uint16_t *sc_tile = j->kv_v_sc + (size_t)s_base * kd;
         if (valid_o == 32u) {
             for (uint32_t sv = 0u; sv < n_sc_vecs; sv++) {
@@ -802,19 +724,6 @@ static __attribute__((noinline)) void run_hmx_attn_exp_v_slice(uint32_t tid) {
     }
 }
 
-// ============================================================================
-// Stage 3: HVX Online Softmax S -> P In-Place in sp_vtcm (All 4 Threads)
-//
-// Avoids duplicate work across Passes 1 and 2:
-//   - Caches scaled f32 scores s0/s1 in g_hmx_thr_scratch[tid].trans_a/b[0..nt-1]
-//     so Pass 2 never reloads sp_vtcm, unpacks FP16, or multiplies by v_sc again.
-//   - Fast all-valid path (chunks fully inside [q_start, q_pos]): skips all
-//     slot_pos loads, predicate comparisons, and vmux masking in both passes.
-//   - Per-tile bounds in masked chunks: skips sp_vtcm loads and hvx_expf_fast
-//     completely on future/out-of-window tiles, and reuses ok0 when r0/r1 share
-//     the same window (always true when G is even).
-//   - Uses hvx_expf_fast_qf32 directly into v_sum and Q6_Vhf_equals_Wqf32.
-// ============================================================================
 static __attribute__((noinline)) void hmx_attn_softmax_pair_full(
     HVX_Vector * __restrict sp_ta,
     uint32_t p,
@@ -1156,9 +1065,6 @@ static __attribute__((noinline)) void run_hmx_attn_softmax_slice(uint32_t tid) {
     }
 }
 
-// ============================================================================
-// Stage 5: HVX f32 Output Accumulation into attn_b + Fused Final /sum
-// ============================================================================
 static __attribute__((noinline)) void run_hmx_attn_acc_o_slice(uint32_t tid) {
     const hmx_attn_job_t *j = &g_hmx_attn_job;
     const uint32_t total_pairs = j->na * 16u;
@@ -1245,12 +1151,6 @@ static __attribute__((noinline)) void run_hmx_attn_acc_o_slice(uint32_t tid) {
     }
 }
 
-// ============================================================================
-// Public Driver: FP16 HMX Prefill GQA Attention on Q8_G32 KV Cache
-// Returns 1 on success, 0 if unavailable or failed (caller redoes on HVX in
-// sub-batches of 32 and leaves HMX disabled for the session).
-// attn_sub[4] accumulates ticks for { expand, hmx, softmax, rest }.
-// ============================================================================
 static inline int hmx_attn_can_handle(uint32_t kv_fmt, uint32_t batch, uint32_t hd) {
     if (!hmx_is_ready() || !g_hmx.attn_enabled) return 0;
     if (kv_fmt != KV_FMT_Q8) return 0;
@@ -1286,17 +1186,14 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
     if (n_kv == 0u || (n_heads % n_kv) != 0u || kv_capacity == 0u) return 0;
     if (!hmx_ensure_locked()) return 0;
 
-    // Invalidate matmul activation cache because we reuse g_hmx.vtcm_base beyond the bias tile.
     g_hmx_act.packed_valid = 0u;
     g_hmx_act.x_all = NULL;
 
     const uint32_t G  = n_heads / n_kv;
     const uint32_t kd = hd >> 5;
     const uint32_t total_m = batch * G;
-    const uint32_t avail_tiles = g_hmx.vtcm_bytes / HMX_TILE_BYTES; // 1916 for 3832 KB
+    const uint32_t avail_tiles = g_hmx.vtcm_bytes / HMX_TILE_BYTES;
 
-    // Pick query block size na_max (<= HMX_ATTN_MAX_Q_ROWS / 32 = 32) and KV chunk tiles nt_max (<= 32)
-    // fitting: 1 (bias) + 2 * na * kd (Q + O_chunk) + nt * (kd + na) (K/V overlay + S/P) <= avail_tiles.
     uint32_t na_cap = HMX_ATTN_MAX_Q_ROWS >> 5;
     uint32_t na_need = (total_m + 31u) >> 5;
     uint32_t na_blk = (na_need < na_cap) ? na_need : na_cap;
@@ -1354,7 +1251,6 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
             j->m_blk = m_blk;
             j->na    = na;
 
-            // Initialize per-query running max/sum and position window bounds
             for (uint32_t r = 0u; r < m_blk; r++) {
                 uint32_t gr = m0 + r;
                 uint32_t bt = gr / G;
@@ -1369,11 +1265,9 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
                 g_hmx_attn_active[r]  = 0u;
             }
 
-            // VTCM layout for this query block: bias | Q[na][kd] | KV[nt][kd] | SP[na][nt] | O[na][kd]
             j->q_vtcm  = j->bias_vtcm + HMX_TILE_BYTES;
             j->kv_vtcm = j->q_vtcm + (size_t)na * kd * HMX_TILE_BYTES;
 
-            // Stage 0: Pack Q once per query block (reused across all KV chunks!)
             g_ctx.job_kind = JOB_KIND_HMX_ATTN_PACK_Q;
             dispatch_current_job();
             attn_sub[3] += read_utimer() - tr0;
@@ -1391,8 +1285,6 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
                 j->sp_vtcm       = j->kv_vtcm + (size_t)nt * kd * HMX_TILE_BYTES;
                 j->o_vtcm        = j->sp_vtcm + (size_t)na * nt * HMX_TILE_BYTES;
 
-                // Map physical slots [s0, s0 + chunk_len) -> logical sequence positions (or -1 if pad/unwritten)
-                // and compute per-tile & chunk-level min/max bounds for softmax fast paths.
                 uint64_t te0 = read_utimer();
                 int32_t c_min = 0x7fffffff, c_max = -2;
                 uint32_t c_all_full = (chunk_len == nt * 32u) ? 1u : 0u;
@@ -1434,7 +1326,6 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
                 j->chunk_max_pos  = c_max;
                 j->chunk_all_full = c_all_full;
 
-                // Stage 1a: 4-thread vectorized scan of BOTH K and V chunk scales + K expansion
                 uint16_t k_max_h = 0u, v_max_h = 0u;
                 if (chunk_len * kd >= 256u && g_ctx.n_threads > 1u) {
                     g_ctx.job_kind = JOB_KIND_HMX_ATTN_SCAN_SC;
@@ -1475,7 +1366,6 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
                 }
 #endif
 
-                // Stage 2: HMX S = Q * K^T (output tiles already have activation layout for P!)
                 const uint8_t *bias_p = j->bias_vtcm;
                 for (uint32_t ta = 0u; ta < na; ta++) {
                     const uint8_t *q_ta = j->q_vtcm + (size_t)ta * kd * HMX_TILE_BYTES;
@@ -1494,20 +1384,17 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
                 uint64_t ts0 = read_utimer();
                 attn_sub[1] += ts0 - te1;
 
-                // Stage 3: 4-thread HVX online softmax S -> P in place in sp_vtcm
                 g_ctx.job_kind = JOB_KIND_HMX_ATTN_SOFTMAX;
                 dispatch_current_job();
                 uint64_t tv0 = read_utimer();
                 attn_sub[2] += tv0 - ts0;
 
-                // Stage 1b: 4-thread HVX V expansion (overlays kv_vtcm; v_exp_shift already computed!)
                 g_ctx.job_kind = JOB_KIND_HMX_ATTN_EXP_V;
                 dispatch_current_job();
                 thread_handoff_sync();
                 uint64_t th0 = read_utimer();
                 attn_sub[0] += th0 - tv0;
 
-                // Stage 4: HMX O_chunk = P * V
                 for (uint32_t ta = 0u; ta < na; ta++) {
                     const uint8_t *p_ta = j->sp_vtcm + (size_t)ta * nt * HMX_TILE_BYTES;
                     uint8_t *o_ta       = j->o_vtcm  + (size_t)ta * kd * HMX_TILE_BYTES;
@@ -1525,7 +1412,6 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
                 uint64_t to0 = read_utimer();
                 attn_sub[1] += to0 - th0;
 
-                // Stage 5: 4-thread HVX f32 accumulate into attn_b (+ fused /sum on last chunk)
                 g_ctx.job_kind = JOB_KIND_HMX_ATTN_ACC_O;
                 dispatch_current_job();
                 attn_sub[3] += read_utimer() - to0;
@@ -1536,4 +1422,4 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
 #endif
 }
 
-#endif // AEGON_HMX_ATTN_INC
+#endif

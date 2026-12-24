@@ -1,37 +1,6 @@
-// ============================================================================
-// Clean-Room Hexagon V73/V75 User DMA (uDMA) Primitive Layer for `aegon`
-// ============================================================================
-// STRICT ZERO-SDK: Uses ONLY public Hexagon V68/V73/V75 ISA instructions via
-// upstream Apache-2.0 LLVM 23 (`hexagon_types.h`, `hexagon_protos.h`) and
-// inline assembly. No Qualcomm Hexagon SDK headers or libraries.
-//
-// Toolchain ISA Note (LLVM 23, -mcpu=hexagonv75):
-//   - ACCEPTED user-space instructions:
-//       dmstart, dmlink, dmpoll, dmwait, dmresume, dmpause
-//       (Q6_dmstart_A, Q6_dmlink_AA, Q6_R_dmpoll, Q6_R_dmwait,
-//        Q6_dmresume_A, Q6_R_dmpause)
-//   - REJECTED by llvm-mc -mcpu=hexagonv75:
-//       dmcfgrd, dmcfgwr, dmsyncht, dmtlbsynch
-//   - Decision: Do NOT implement dmcfg* / dmsyncht / dmtlbsynch wrappers and
-//     NEVER hand-encode them via `.word` (likely privileged/system-mode; a
-//     privilege trap kills the unsigned PD).
-// ============================================================================
-
 #ifndef AEGON_HVX_UDMA_INC
 #define AEGON_HVX_UDMA_INC
 
-// ----------------------------------------------------------------------------
-// Control word (offset +4) bit layout per public Hexagon V68/V73/V75 PRM
-// and upstream LLVM `hexagon_types.h`:
-//   bits [23:0]  : length (1D byte count, max 16 MB - 1; 0 for 2D Type-1)
-//   bits [25:24] : desctype (0 = Type-0 1D 16B, 1 = Type-1 2D 32B)
-//   bit  26      : dstcomp (0 = none, 1 = DLBC)
-//   bit  27      : srccomp (0 = none, 1 = DLBC)
-//   bit  28      : dstbypass (0 = cacheable/normal, 1 = bypass L2 on dst write)
-//   bit  29      : srcbypass (0 = cacheable/L2-alloc, 1 = bypass L2 on src read)
-//   bit  30      : order (0 = unordered, 1 = ordered)
-//   bit  31      : dstate (0 = incomplete, set to 1 by HW upon descriptor done)
-// ----------------------------------------------------------------------------
 #define UDMA_CTRL_LEN_MASK        0x00FFFFFFu
 #define UDMA_CTRL_DESCTYPE_SHIFT  24u
 #define UDMA_CTRL_DESCTYPE_MASK   (0x3u << 24)
@@ -44,17 +13,6 @@
 #define UDMA_CTRL_ORDER           (1u << 30)
 #define UDMA_CTRL_DSTATE_DONE     (1u << 31)
 
-// ----------------------------------------------------------------------------
-// DM0 status word (returned by dmpoll / dmwait / dmpause) per public Hexagon
-// V68/V73/V75 PRM and upstream LLVM `hexagon_types.h`:
-//   bits [1:0]  : engine status
-//                   0x0 = HEXAGON_UDMA_DM0_STATUS_IDLE
-//                   0x1 = HEXAGON_UDMA_DM0_STATUS_RUN
-//                   0x2 = HEXAGON_UDMA_DM0_STATUS_ERROR
-//                   0x3 = reserved (treated as error by software)
-//   bits [3:2]  : reserved
-//   bits [31:4] : current / faulting descriptor VA [31:4] (16B-aligned)
-// ----------------------------------------------------------------------------
 #define UDMA_DM0_STATUS_MASK      0x00000003u
 #ifdef __hexagon__
 #define UDMA_DM0_STATUS_IDLE      ((uint32_t)HEXAGON_UDMA_DM0_STATUS_IDLE)
@@ -67,26 +25,15 @@
 #endif
 #define UDMA_DM0_DESC_ADDR_MASK   0xFFFFFFF0u
 
-// Return codes for udma_wait_bounded()
 #define UDMA_OK                   0
 #define UDMA_ERR_DM              -1
 #define UDMA_ERR_TIMEOUT         -2
 
-// Software diagnostic flags packed into high 32 bits of 64-bit stats[3]
-// (low 32 bits carry the OR'd raw hardware DM0 status words).
 #define UDMA_STAT_FLAG_FALLBACK   (1u << 0)
 #define UDMA_STAT_FLAG_TIMEOUT    (1u << 1)
 #define UDMA_STAT_FLAG_DM_ERROR   (1u << 2)
 #define UDMA_STAT_FLAG_USED       (1u << 3)
 
-// op_init out[4] packed UDMA probe/enable status (when out nLen >= 40):
-//   bits [31:0]  : raw DM0 status word from init self-probe (0 when clean)
-//   bit  32      : enabled (1 if g_udma_enable && g_udma_ok && !g_udma_disabled)
-//   bit  33      : probe_ok (1 if self-probe passed)
-//   bit  34      : probe_timeout
-//   bit  35      : probe_dm_error
-//   bit  36      : probe_mismatch
-//   bits [39:37] : active UDMA mode (0=off, 1=src_bypass=1, 2=src_bypass=0)
 #define UDMA_INIT_OUT_ENABLED     (1u << 0)
 #define UDMA_INIT_OUT_PROBE_OK    (1u << 1)
 #define UDMA_INIT_OUT_TIMEOUT     (1u << 2)
@@ -94,27 +41,17 @@
 #define UDMA_INIT_OUT_MISMATCH    (1u << 4)
 #define UDMA_INIT_OUT_MODE_SHIFT  5u
 
-// Default bounded-wait timeout: 100 ms at 19.2 MHz utimer (1,920,000 ticks).
-// A 128 KB DDR->VTCM tile takes ~2-5 us, so 100 ms is >20,000x headroom while
-// still guaranteeing a stuck DMA engine never hangs the DSP.
 #define UDMA_UTIMER_TICKS_PER_MS  19200ULL
 #define UDMA_DEFAULT_TIMEOUT_MS   100u
 #define UDMA_DEFAULT_TIMEOUT_TICKS (UDMA_DEFAULT_TIMEOUT_MS * UDMA_UTIMER_TICKS_PER_MS)
 #define UDMA_MAX_POLL_ITERS       10000000u
 
-// VTCM reservation constants (see full VTCM map comment in op_init):
-//   - Descriptors: DDR g_udma_desc_ddr (4 thr * 16 slots * 32 B); dmstart on a VTCM descriptor kills the unsigned PD
-//   - Ping-pong buffers: 4 threads * 2 slots * 128 KB = 1024 KB @ +1024 KB
 #define UDMA_DESC_SLOTS_PER_THR   16u
 #define UDMA_SLOT_BYTES           (128u * 1024u)
 #define UDMA_THR_BUF_BYTES        (2u * UDMA_SLOT_BYTES)
 #define UDMA_TOTAL_BUF_BYTES      (4u * UDMA_THR_BUF_BYTES)
 #define UDMA_VTCM_MIN_BYTES       (2u * 1024u * 1024u)
 
-// ----------------------------------------------------------------------------
-// Descriptor structs (Type-0 1D = 16 B, Type-1 2D = 32 B)
-// Alignment: PRM requires 16B alignment for Type-0 and 32B alignment for Type-1.
-// ----------------------------------------------------------------------------
 typedef struct __attribute__((aligned(16))) {
     void     *next;
     uint32_t  ctrl;
@@ -127,16 +64,15 @@ typedef struct __attribute__((aligned(32))) {
     uint32_t  ctrl;
     void     *src;
     void     *dst;
-    uint32_t  alloc_pad;      // [27:0]=allocation, [31:28]=padding
-    uint16_t  roi_width;      // bytes per row
-    uint16_t  roi_height;     // number of rows
-    uint16_t  src_stride;     // source row stride (bytes)
-    uint16_t  dst_stride;     // destination row stride (bytes)
-    uint16_t  src_width_off;  // source width offset (bytes)
-    uint16_t  dst_width_off;  // destination width offset (bytes)
+    uint32_t  alloc_pad;
+    uint16_t  roi_width;
+    uint16_t  roi_height;
+    uint16_t  src_stride;
+    uint16_t  dst_stride;
+    uint16_t  src_width_off;
+    uint16_t  dst_width_off;
 } udma_desc_2d_t;
 
-// Unified 32B-aligned descriptor slot holding either a 1D or 2D descriptor.
 typedef union __attribute__((aligned(32))) {
     udma_desc_1d_t d1;
     udma_desc_2d_t d2;
@@ -172,9 +108,6 @@ _Static_assert(sizeof(udma_desc_slot_t) == 32, "udma_desc_slot_t must be 32 byte
 _Static_assert(_Alignof(udma_desc_slot_t) == 32, "udma_desc_slot_t must be 32-byte aligned");
 #endif
 
-// ----------------------------------------------------------------------------
-// Control word & DM0 status helpers
-// ----------------------------------------------------------------------------
 static __attribute__((always_inline)) inline uint32_t udma_make_ctrl(
     uint32_t len, uint32_t desctype, uint32_t src_bypass, uint32_t dst_bypass, uint32_t order
 ) {
@@ -186,7 +119,6 @@ static __attribute__((always_inline)) inline uint32_t udma_make_ctrl(
 }
 
 static __attribute__((always_inline)) inline uint32_t udma_mode_ctrl_flags(uint32_t udma_mode) {
-    // udma_mode: 1 = src_bypass=1 (non-allocating DDR stream), 2 = src_bypass=0 (L2-coherent read)
     return (udma_mode == 1u) ? UDMA_CTRL_SRC_BYPASS : 0u;
 }
 
@@ -208,7 +140,6 @@ static __attribute__((always_inline)) inline uint32_t udma_status_is_running(uin
 }
 
 static __attribute__((always_inline)) inline uint32_t udma_status_is_error(uint32_t dm0) {
-    // Treat both 0x2 (ERROR) and 0x3 (reserved) as error conditions.
     return (dm0 & UDMA_DM0_STATUS_MASK) >= UDMA_DM0_STATUS_ERROR;
 }
 
@@ -229,9 +160,6 @@ static __attribute__((always_inline)) inline uint64_t udma_pack_init_out(
     return ((uint64_t)hi << 32) | (uint64_t)raw_dm_status;
 }
 
-// Clean & invalidate data cache lines over [addr, addr + len) so a subsequent
-// src_bypass=1 DMA read observes freshly written DSP memory. Uses 32B stride
-// (safe for both 32B and 64B Hexagon cache lines) followed by syncht.
 static inline void udma_dcache_clean_range(const void *addr, uint32_t len) {
 #ifdef __hexagon__
     uintptr_t p = ((uintptr_t)addr) & ~(uintptr_t)31u;
@@ -249,14 +177,8 @@ static inline void udma_dcache_clean_range(const void *addr, uint32_t len) {
 #endif
 }
 
-// ----------------------------------------------------------------------------
-// Hardware User-DMA instruction wrappers
-// ----------------------------------------------------------------------------
 static __attribute__((always_inline)) inline void udma_desc_publish(const void *desc) {
 #ifdef __hexagon__
-    // Descriptors live in cacheable DDR (on S24 Ultra / v75 unsigned PD, dmstart on a
-    // VTCM-resident descriptor kills the PD: 0x8000040d, measured 2026-12-17). Write the
-    // descriptor line back to memory so the DMA engine reads the fresh contents.
     __asm__ volatile("dccleaninva(%0)" : : "r"(desc) : "memory");
     __asm__ volatile("syncht" ::: "memory");
 #else
@@ -291,8 +213,6 @@ static __attribute__((always_inline)) inline uint32_t udma_poll(void) {
 #endif
 }
 
-// Blocking dmwait wrapper. NEVER call on an unverified transfer where a stuck
-// engine could hang the DSP; use udma_wait_bounded() for all production paths.
 static __attribute__((always_inline)) inline uint32_t udma_wait(void) {
 #ifdef __hexagon__
     uint32_t st = (uint32_t)Q6_R_dmwait();
@@ -322,9 +242,6 @@ static __attribute__((always_inline)) inline uint32_t udma_pause(void) {
 #endif
 }
 
-// ----------------------------------------------------------------------------
-// Descriptor builders
-// ----------------------------------------------------------------------------
 static __attribute__((always_inline)) inline void udma_build_1d(
     udma_desc_1d_t *d, void *next, const void *src, void *dst,
     uint32_t len, uint32_t ctrl_flags
@@ -354,12 +271,6 @@ static __attribute__((always_inline)) inline void udma_build_2d(
     d->dst_width_off = 0u;
 }
 
-// ----------------------------------------------------------------------------
-// Bounded polling wait (dmpoll + read_utimer + iteration cap).
-// Fast-paths when DMA is already IDLE (zero utimer/pause overhead when compute
-// completely hides DMA latency). On timeout, issues dmpause() and returns
-// UDMA_ERR_TIMEOUT so callers can safely fall back to l2fetch.
-// ----------------------------------------------------------------------------
 static inline int udma_wait_bounded(uint64_t timeout_ticks, uint32_t *out_status) {
     uint32_t st = udma_poll();
     if (udma_status_is_idle(st)) {
@@ -399,15 +310,7 @@ static inline int udma_wait_bounded(uint64_t timeout_ticks, uint32_t *out_status
     return UDMA_ERR_TIMEOUT;
 }
 
-// ----------------------------------------------------------------------------
-// Probe ABI structures (Method 20: op_udma_probe)
-// ----------------------------------------------------------------------------
 #define UDMA_PROBE_NUM_TESTS 4u
-// Subtests:
-//   0: 1D small + static 2-desc chain (4T x 2 x 2 KB = 16 KB, also tests dmwait after IDLE)
-//   1: 1D dynamic dmlink (4T x 2 x 4 KB = 32 KB)
-//   2: 2D strided copy (4T x 16 rows x 128 B, src_stride=256 B -> dst_stride=128 B)
-//   3: 1D large DDR->VTCM throughput (4T x 256 KB = 1 MB x bw_iters, byte-verified)
 typedef struct {
     uint64_t pass;
     uint64_t dm_status;
@@ -427,10 +330,6 @@ typedef struct {
     uint64_t n_threads;
     uint64_t vtcm_bytes;
     uint64_t src_bypass;
-    // Diagnostic-only dstate (ctrl bit 31) completion summary across subtests 0..3:
-    //   bits [3:0]   : all_done per subtest s (1 = every completed desc on every thread had bit 31 set)
-    //   bits [7:4]   : any_done per subtest s (1 = at least one completed desc had bit 31 set)
-    //   bits [39:8]  : per-subtest 8-bit detail (lo4 = tail desc per tid, hi4 = head desc per tid)
     uint64_t dstate_mask;
     udma_probe_test_t tests[UDMA_PROBE_NUM_TESTS];
 } udma_probe_report_t;
@@ -450,22 +349,18 @@ typedef struct {
     volatile uint32_t err_acc;
     volatile uint32_t mismatch_acc;
     volatile uint32_t first_bad_off;
-    volatile uint32_t dstate_all_fail;  // set to 1 if any completed desc had dstate==0
-    volatile uint32_t dstate_any_set;   // set to 1 if any completed desc had dstate==1
-    volatile uint32_t dstate_tid_bits;  // lo4 = tail desc per tid, hi4 = head desc per tid
+    volatile uint32_t dstate_all_fail;
+    volatile uint32_t dstate_any_set;
+    volatile uint32_t dstate_tid_bits;
 } udma_probe_job_t;
 
-// Deterministic byte pattern shared between host (`hvx_gemv_bench`) and DSP probe.
 static __attribute__((always_inline)) inline uint8_t udma_probe_pattern_byte(uint32_t idx) {
     return (uint8_t)(((idx * 2654435761u) >> 24) ^ (idx & 0xFFu) ^ 0xA5u);
 }
 
-// ----------------------------------------------------------------------------
-// Global UDMA runtime safety & Phase B enable state
-// ----------------------------------------------------------------------------
-static volatile uint32_t g_udma_ok = 0u;           // Set to 1 by op_udma_probe upon passing 1D checks
-static volatile uint32_t g_udma_disabled = 0u;     // Sticky safety tripwire set on any timeout or DM error
-static volatile uint32_t g_udma_enable = 0u;       // Phase B global opt-in flag (off by default)
-static volatile uint32_t g_udma_default_mode = 1u; // Default UDMA mode (1 = src_bypass=1)
+static volatile uint32_t g_udma_ok = 0u;
+static volatile uint32_t g_udma_disabled = 0u;
+static volatile uint32_t g_udma_enable = 0u;
+static volatile uint32_t g_udma_default_mode = 1u;
 
-#endif // AEGON_HVX_UDMA_INC
+#endif

@@ -1,8 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Slot-table GPU MoE Q3_G32 weighted down-projection expert kernel.
-// Shared identically by resident mixed `.aegon` and bounded `VkExpertCache` modes (bit-identical!).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_MODE = 0u;
 

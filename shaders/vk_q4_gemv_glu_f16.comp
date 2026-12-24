@@ -2,9 +2,6 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-// Fused FP16-ALU gate + up + GeGLU/SiLU Q4_G32 SoA GEMV for single-token decode!
-// Reads activation x ONCE as f16vec4 across 4 gate rows + 4 up rows (8x reuse + 2x FP16 ALU!),
-// accumulates in FP32, applies silu(gate)*up (mode=0) or gelu_tanh(gate)*up (mode=1) in registers.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
@@ -20,7 +17,7 @@ layout(push_constant) uniform Push {
     uint u_sc_word_off;
     uint x_vec4_off;
     uint y_f32_off;
-    uint mode; // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+    uint mode;
 } pc;
 
 shared float s_sub[8][8];

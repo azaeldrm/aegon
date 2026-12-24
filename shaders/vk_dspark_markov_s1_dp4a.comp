@@ -1,11 +1,5 @@
 #version 450
 
-// Coalesced hardware INT8 DP4A (OpSDotAccSat) DSpark Markov step + confidence head + Stage-1 argmax.
-// Exact Q8_G32 integer dot product: both markov_w1 and markov_w2 are stored in symmetric Q8_G32
-// (i8 in [-127, 127], f16 scale per 32 elements), so:
-//   dot(dequant_q8(w2[v]), dequant_q8(w1[prev])) == sum_g (sc_w2[v,g] * sc_w1[prev,g]) * int_dot(w2_q, w1_q)
-// Layout: 64 threads/WG = 8 rows/WG x 8 lanes/row, 2-row MLP + ping-pong shared reduction buffer
-// (1 barrier per 16 vocab rows = 32 barriers total for vocab=130560) with 100% coalesced 128B loads.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer BaseBuf { float base_logits[]; };
@@ -17,27 +11,27 @@ layout(std430, set = 0, binding = 4) buffer IoBuf            { uint io_u32[]; };
 layout(push_constant) uniform Push {
     uint vocab;
     uint hs;
-    uint rank;            // multiple of 32, <= 512
+    uint rank;
     uint step;
     uint anchor_tok;
-    uint base_off;        // f32 offset into base_logits for this step
-    uint h_f32_off;       // f32 offset into act_u32 for h[step]
-    uint w1_qs_word_off;  // 16B aligned (multiple of 4)
-    uint w1_sc_word_off;  // 4B aligned
-    uint w2_qs_word_off;  // 16B aligned (multiple of 4)
-    uint w2_sc_word_off;  // 4B aligned
-    uint conf_w_f32_off;  // f32 offset inside W1Buf ([hs + rank])
-    uint conf_b_f32_off;  // f32 offset inside W1Buf ([1])
-    uint s1_val_off;      // u32 offset inside act_u32 (f32 bits)
-    uint s1_idx_off;      // u32 offset inside act_u32
-    uint tok_off;         // u32 offset inside io_u32
-    uint conf_logit_off;  // u32 offset inside io_u32 (f32 bits)
-    uint conf_prob_off;   // u32 offset inside io_u32 (f32 bits)
+    uint base_off;
+    uint h_f32_off;
+    uint w1_qs_word_off;
+    uint w1_sc_word_off;
+    uint w2_qs_word_off;
+    uint w2_sc_word_off;
+    uint conf_w_f32_off;
+    uint conf_b_f32_off;
+    uint s1_val_off;
+    uint s1_idx_off;
+    uint tok_off;
+    uint conf_logit_off;
+    uint conf_prob_off;
 } pc;
 
-shared uvec4 s_w1_q[32];  // up to rank = 512 (32 uvec4 = 512 i8)
-shared float s_w1_sc[16]; // up to 16 groups of 32
-shared float s_dot[2][128]; // ping-pong [0..64) for row0, [64..128) for row1
+shared uvec4 s_w1_q[32];
+shared float s_w1_sc[16];
+shared float s_dot[2][128];
 shared float s_red_v[8];
 shared uint s_red_i[8];
 
@@ -96,7 +90,6 @@ void main() {
     uint n_groups = pc.rank >> 5u;
     uint n_u4 = n_groups << 1u;
 
-    // 1. Load raw Q8_G32 markov_w1[prev] (packed i8 + f16 scales) into shared memory
     uint w1_row_u4 = (pc.w1_qs_word_off >> 2u) + prev * n_u4;
     uint w1_sc_base = prev * n_groups;
     if (lid < n_u4) {
@@ -107,7 +100,6 @@ void main() {
     }
     barrier();
 
-    // 2. WG 0 computes confidence logit and probability for this step
     if (wg == 0u) {
         float acc = 0.0;
         for (uint i = lid; i < pc.hs; i += 64u) {
@@ -145,9 +137,8 @@ void main() {
         barrier();
     }
 
-    // 3. Coalesced 8-lanes-per-row DP4A scan with 2-row MLP and ping-pong shared buffers (1 barrier / 16 rows)
-    uint row_in_wg = lid >> 3u; // 0..7
-    uint lane = lid & 7u;       // 0..7
+    uint row_in_wg = lid >> 3u;
+    uint lane = lid & 7u;
     uint stride = n_blocks * 16u;
     uint w2_qs_base = pc.w2_qs_word_off >> 2u;
 

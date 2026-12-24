@@ -1,12 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// High-bandwidth unified bit-exact Q4_G32 SoA GEMV/GEMM for B = 1..4 (and arbitrary batch):
-//   - X-chunk-outer across 4 rows: loads each x vec4 ONCE and shares across all 4 rows (5x fewer L1 loads!)
-//   - Hardware unpackUnorm4x8 unpacks each weight word ONCE and shares across all B tokens!
-//   - Direct fma(dot, sc, a) eliminates 16 temporary d regs (~60 regs/thread -> zero spills!)
-//   - Identical FMA chain & reduction for B=1 and B=2..4 -> 100% bit-identical!
-//   - Tiny LDS: 512 bytes
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint T_SPEC = 0u;
 
@@ -17,15 +11,15 @@ layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off; // byte_off / 4 (16B aligned -> multiple of 4)
-    uint sc_word_off; // byte_off / 4
-    uint x_vec4_off;  // float_off / 4
-    uint y_f32_off;   // float_off
-    uint batch;       // number of tokens (1..N)
+    uint qs_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint batch;
     uint y_row_stride;
     float alpha;
-    uint ple_off;     // 0 = store; >0 = fused gelu_tanh(v) * y_out[ple_off + t * ple_stride + r]
-    uint ple_stride;  // f32 stride per token for ple_off
+    uint ple_off;
+    uint ple_stride;
 } pc;
 
 shared float s_sub[16][8];

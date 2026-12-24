@@ -1,13 +1,5 @@
 #version 450
 
-// 2D Batched Hyper-Connection + Deterministic MoE Reduction helpers (gl_WorkGroupID.y = token):
-// mode 0: hc_down_act[t,i] = silu(down_inj[t,i] / hc) (i < lr);
-//         if aux > lr: hc_inj[t,s] = 2*sigmoid(down_inj[t,lr+s] / hc) (s < hc)
-// mode 1: mixed_in[t,d] = (1/hc) * sum_s(sigmoid(hc_up[t,s,d]) * hc_norm[t,s,d]) (d < hs)
-// mode 2: h_streams[t,s,d] += sublayer[t,d] * hc_inj[t,s] (idx < hc*hs)
-// mode 5: Deterministic MoE reduction + Shared Expert scale + 4-stream HC injection (d < hs):
-//         acc = shexp_down[t,d] * sh_scale[t] + sum_{k=0..top_k-1} w[t,k] * exp_down[idx[t,k], d]
-//         h_streams[t,s,d] += acc * hc_inj[t,s]
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer ActBuf           { float act[]; };
@@ -17,15 +9,15 @@ layout(push_constant) uniform Push {
     uint mode;
     uint hs;
     uint hc;
-    uint lr;           // lowrank (modes 0..2) or top_k (mode 5)
+    uint lr;
     uint a_off;
     uint b_off;
     uint c_off;
     uint d_off;
-    uint aux;          // in_stride for mode 0
-    uint meta_sh_off;  // uint offset of sh_scales[batch] (mode 5)
-    uint meta_idx_off; // uint offset of tok_assign_idx[batch * top_k] (mode 5)
-    uint meta_w_off;   // uint offset of tok_assign_w[batch * top_k] (mode 5)
+    uint aux;
+    uint meta_sh_off;
+    uint meta_idx_off;
+    uint meta_w_off;
 } pc;
 
 void main() {

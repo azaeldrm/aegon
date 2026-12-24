@@ -1,7 +1,6 @@
 #ifndef AEGON_Q4_G32_HVX_INC
 #define AEGON_Q4_G32_HVX_INC
 
-// Aligned-only always_inline superblock accumulator (NO aligned_q ternary -> kills LLVM 23 valign downgrade!)
 static __attribute__((always_inline)) inline HVX_Vector hvx_accum_sb64_aligned(
     HVX_Vector acc_qf32,
     const HVX_Vector * __restrict qv,
@@ -39,8 +38,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_accum_sb64_aligned(
     return acc_qf32;
 }
 
-// Aligned-only always_inline first-block kernel for cols == 512 (n_blk64 == 0, rem_hvx == 2):
-// Exact direct Q6_Vqf32_vadd_Vqf32Vqf32(pe, po) matching hvx_accum_tail_gen(..., is_first=1)!
 static __attribute__((always_inline)) inline HVX_Vector hvx_accum_tail2_first_aligned(
     const HVX_Vector * __restrict qv,
     HVX_Vector w_sc_hf,
@@ -61,7 +58,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_accum_tail2_first_al
     return Q6_Vqf32_vadd_Vqf32Vqf32(pe, po);
 }
 
-// Generic (possibly unaligned) superblock accumulator for row_stride != 0 fallback only
 static inline HVX_Vector hvx_accum_sb64_unaligned(
     HVX_Vector acc_qf32,
     const uint8_t *q_ptr,
@@ -99,7 +95,6 @@ static inline HVX_Vector hvx_accum_sb64_unaligned(
     return acc_qf32;
 }
 
-// Aligned-only always_inline tail for rem_hvx == 2 (exact Gemma 4 E4B / Qwen3.5-4B cols=2560 shape!)
 static __attribute__((always_inline)) inline HVX_Vector hvx_accum_tail2_aligned(
     HVX_Vector acc_qf32,
     const HVX_Vector * __restrict qv,
@@ -127,7 +122,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_accum_tail2_aligned(
     return acc_qf32;
 }
 
-// Aligned-only always_inline tail for rem_hvx == 4 (Qwen3.5-4B ffn_down cols=9216!)
 static __attribute__((always_inline)) inline HVX_Vector hvx_accum_tail4_aligned(
     HVX_Vector acc_qf32,
     const HVX_Vector * __restrict qv,
@@ -157,7 +151,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_accum_tail4_aligned(
     return acc_qf32;
 }
 
-// Compute 1..7 remaining vectors in pure registers (noinline keeps hot path tiny & zero-spill!)
 __attribute__((noinline))
 static HVX_Vector hvx_accum_tail_gen(
     HVX_Vector acc_qf32,
@@ -224,7 +217,6 @@ static HVX_Vector hvx_accum_tail_gen(
 
 #include "q4_short_hvx.inc"
 
-// Fast zero-spill specialized path for cols == 1536 (n_blk64 == 0, rem_hvx == 6 — Gemma 4 E2B!)
 __attribute__((noinline))
 static void run_q4_gemv_soa_1536(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
@@ -314,7 +306,6 @@ static void run_q4_gemv_soa_1536(
     }
 }
 
-// Fast zero-spill specialized path for cols == 2560 (n_blk64 == 1, rem_hvx == 2) — Gemma 4 E4B & Qwen3.5-4B!
 __attribute__((noinline))
 static void run_q4_gemv_soa_2560(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
@@ -370,7 +361,6 @@ static void run_q4_gemv_soa_2560(
     }
 }
 
-// Fast zero-spill specialized path for cols == 2048 (n_blk64 == 1, rem_hvx == 0 — Qwen3.5-2B & Gemma 4 sliding o_proj!)
 __attribute__((noinline))
 static void run_q4_gemv_soa_2048(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
@@ -420,7 +410,6 @@ static void run_q4_gemv_soa_2048(
     }
 }
 
-// Fast zero-spill 2-row specialized path for rem_hvx == 0 (cols = 4096, 6144, 8192, 10240)
 __attribute__((noinline))
 static void run_q4_gemv_soa_blk64(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
@@ -569,8 +558,6 @@ static void run_q4_gemv_soa_tail4(
     }
 }
 
-// Fast zero-spill 4-row packed path for cols == 256 (1 HVX vector = 8 groups, e.g. Gemma 4 ple_proj!)
-// Packs all 4 rows into ONE 32-lane int32/QF32 vector (~22 pkts per 4 rows vs 71 previously!).
 __attribute__((noinline))
 static void run_q4_gemv_soa_256(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
@@ -588,7 +575,6 @@ static void run_q4_gemv_soa_256(
     HVX_Vector v_zero = Q6_V_vzero();
     const HVX_Vector *qv = (const HVX_Vector *)qs_all;
 
-    // Replicate 8-element x_sum0 and x_sc0 4x across all 4 row slots before loop!
     int32_t xsum_buf[32] __attribute__((aligned(128)));
     uint16_t xsc_buf[64] __attribute__((aligned(128)));
     uint64_t m64_buf[16] __attribute__((aligned(128)));
@@ -673,9 +659,6 @@ static void run_q4_gemv_soa_256(
 }
 
 
-// ============================================================================
-// Single-row Q4_G32 GEMV range runner (used by host emulator verification)
-// ============================================================================
 #ifdef AEGON_HVX_HOST_EMU
 static void run_q4_gemv_range_core(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
@@ -770,22 +753,7 @@ static void run_q4_gemv_range_core(
         }
     }
 }
-#endif // AEGON_HVX_HOST_EMU
-
-// ============================================================================
-// Bit-Exact Zero-Spill Batched Q4_G32 GEMM Kernels (Full 64-Group Fold!)
-//
-// Key design:
-//   - Exact full-64-group fold (Q6_W_vdeal_VVR(dh, dl, -4)) matching single-row
-//     hvx_accum_sb64_aligned bit-for-bit (eliminates the old half32 split that
-//     caused both numeric drift vs B=1 AND 2x QF32 work + 18-31 stack spills!).
-//   - Zero-spill 2x2 core: 84 pkts / 2 rows = 42.0 pkts/row (0 spills!)
-//     For B=4 (or any even B), running 2x2 twice inside the row-pair loop keeps
-//     weights hot in L1D/VTCM at 84.0 pkts/row (0 spills), beating 2x4 (90p, 16 sp)
-//     and cutting baseline B=4 (121.5p, 19 sp) by -31% and B=2 (89.5p) by -53%!
-//   - Exact 2x3 core: 136 pkts / 2 rows = 68.0 pkts/row (-24% vs baseline B=3!).
-//   - Exact 4-row-packed cols==256 path matching run_q4_gemv_soa_256 bit-for-bit!
-// ============================================================================
+#endif
 
 static __attribute__((always_inline)) inline void hvx_q4_sb64_2x2(
     HVX_Vector *a00, HVX_Vector *a01,
@@ -799,7 +767,6 @@ static __attribute__((always_inline)) inline void hvx_q4_sb64_2x2(
     HVX_Vector p0, p1, lo0, hi0, lo1, hi1, xl, xh;
     HVX_Vector d00, d01, d10, d11, s00, s01, s10, s11;
 
-    // k = 0..3 -> dl00, dl01, dl10, dl11
     p0 = qv0[0]; lo0 = Q6_V_vand_VV(p0, v_0f); hi0 = Q6_Vub_vlsr_VubR(p0, 4);
     p1 = qv1[0]; lo1 = Q6_V_vand_VV(p1, v_0f); hi1 = Q6_Vub_vlsr_VubR(p1, 4);
     xl = xt0[0]; xh = xt0[1]; d00 = hvx_q4_dot8_unpacked_raw(lo0, hi0, xl, xh); d10 = hvx_q4_dot8_unpacked_raw(lo1, hi1, xl, xh);
@@ -825,7 +792,6 @@ static __attribute__((always_inline)) inline void hvx_q4_sb64_2x2(
       dl01 = Q6_Vw_vsub_VwVw(hvx_deal_add_w(hvx_deal_add_w(hvx_q4_dot8_unpacked_raw(lo0, hi0, xl, xh), d01), s01), xs);
       dl11 = Q6_Vw_vsub_VwVw(hvx_deal_add_w(hvx_deal_add_w(hvx_q4_dot8_unpacked_raw(lo1, hi1, xl, xh), d11), s11), xs); }
 
-    // k = 4..7 -> dh00, dh01, dh10, dh11 + exact full-64-group fold
     p0 = qv0[4]; lo0 = Q6_V_vand_VV(p0, v_0f); hi0 = Q6_Vub_vlsr_VubR(p0, 4);
     p1 = qv1[4]; lo1 = Q6_V_vand_VV(p1, v_0f); hi1 = Q6_Vub_vlsr_VubR(p1, 4);
     xl = xt0[8]; xh = xt0[9]; d00 = hvx_q4_dot8_unpacked_raw(lo0, hi0, xl, xh); d10 = hvx_q4_dot8_unpacked_raw(lo1, hi1, xl, xh);
@@ -1188,7 +1154,6 @@ static __attribute__((always_inline)) inline void hvx_q4_tail4_2x3(
       *a12 = Q6_Vqf32_vadd_Vqf32Vqf32(*a12, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo1)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc1)))); }
 }
 
-// Standalone zero-spill 2-row sb64 inner loop cores (2x2 = 42.0 pkts/row 0 spills, 2x3 = 68.0 pkts/row)
 __attribute__((noinline))
 static void q4_2row_sb64_2x2_core(
     const HVX_Vector * __restrict qv0, const HVX_Vector * __restrict qv1,
@@ -1229,7 +1194,6 @@ static void q4_2row_sb64_2x3_core(
     out_a[3] = a10; out_a[4] = a11; out_a[5] = a12;
 }
 
-// Specialized zero-spill 2-row loops for cols == 2560 (n_blk64 == 1, rem_hvx == 2)
 __attribute__((noinline))
 static void q4_2row_2560_2x2_loop(
     const HVX_Vector * __restrict qv, const uint16_t * __restrict sc,
@@ -1284,8 +1248,6 @@ static void q4_2row_2560_2x3_loop(
     }
 }
 
-// Specialized zero-spill 2-row loops for cols == 1536 (n_blk64 == 0, rem_hvx == 6)
-// Exact direct Q6_Vqf32_vadd_Vqf32Vqf32(pe, po) (NO v_zero!) matching run_q4_gemv_soa_1536 bit-for-bit!
 __attribute__((noinline))
 static void q4_2row_1536_2x2_loop(
     const HVX_Vector * __restrict qv, const uint16_t * __restrict sc,
@@ -1467,8 +1429,6 @@ static void q4_2row_1536_2x3_loop(
     }
 }
 
-// Fast exact 2-row batched Q4 GEMM for cols == 512 (n_blk64 == 0, rem_hvx == 2, e.g. Qwen4 shexp_down)
-// Exact direct Q6_Vqf32_vadd_Vqf32Vqf32(pe, po) matching hvx_accum_tail_gen(..., is_first=1) bit-for-bit!
 __attribute__((noinline))
 static void q4_2row_512_2x2_loop(
     const HVX_Vector * __restrict qv, const uint16_t * __restrict sc,
@@ -1581,8 +1541,6 @@ static void q4_2row_512_2x3_loop(
     }
 }
 
-// Fast exact 4-row-packed batched Q4 GEMM for cols == 256 (Gemma 4 ple_proj)
-// Exact bit-for-bit mirror of run_q4_gemv_soa_256!
 __attribute__((noinline))
 static void run_q4_gemm_batch_256(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
@@ -1673,7 +1631,6 @@ static void run_q4_gemm_batch_256(
     }
 }
 
-// Single-token interleaved-VTCM helpers for B==1, odd rows, arbitrary rem_hvx, and safe tails
 static inline HVX_Vector hvx_accum_sb64_interleaved(
     HVX_Vector acc_qf32, const HVX_Vector * __restrict qv, const uint16_t * __restrict s_ptr,
     const HVX_Vector * __restrict xt, HVX_Vector x_sum_lo, HVX_Vector x_sum_hi, HVX_Vector x_sc_hf, HVX_Vector v_0f
@@ -1732,9 +1689,6 @@ static HVX_Vector hvx_accum_tail_gen_interleaved(
     return acc_qf32;
 }
 
-// Row pairs of the 2560/1536-wide matrices. Kept apart from run_q4_gemm_batch_range_general: its
-// 3.6 KB frame on top of the 9-10 KB 2x2/2x3 leaves overflowed the 16 KB FastRPC server stack for
-// odd verify batches. Returns the first row left for the per-row path.
 __attribute__((noinline))
 static uint32_t run_q4_gemm_batch_wide_pairs(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
@@ -1788,7 +1742,6 @@ static uint32_t run_q4_gemm_batch_wide_pairs(
     return r_even_end;
 }
 
-// Core batched Q4_G32 GEMM range runner (shared by DDR l2fetch path, VTCM UDMA tiles, and host emulator).
 __attribute__((noinline))
 static void run_q4_gemm_batch_range_general(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
@@ -1963,7 +1916,6 @@ static void run_q4_gemm_batch_range_general(
         }
     }
 
-    // Exact per-row fallback for B==1, odd final row, arbitrary rem_hvx, and boundary-safe tail rows
     for (uint32_t r = r_start; r < r1; r++) {
         if (do_pf) {
             uint32_t dr = r - r_start;
@@ -2030,4 +1982,4 @@ static __attribute__((noinline)) void run_q4_gemm_batch_range_core(
     run_q4_gemm_batch_range_general(qs_all, sc_all, out, out_stride, r0, r1, r1_fast, cols, batch, v_tail_mask, sc_pad64, tid, do_pf);
 }
 
-#endif // AEGON_Q4_G32_HVX_INC
+#endif

@@ -1,6 +1,3 @@
-// Qwen4 MoE layers, one token (Methods 8 and 9).
-// Part of aegon_dsp_skel.c, included there in order.
-
 static inline uint32_t qwen4_kv_fmt_from_flags(uint32_t lflags) {
     if (lflags & Q4_LAYER_FLAG_KV_Q8) return KV_FMT_Q8;
     if (lflags & Q4_LAYER_FLAG_KV_FP16) return KV_FMT_F16;
@@ -26,11 +23,11 @@ typedef struct {
     uint32_t down_is_q4k;
     uint32_t has_next_layer;
     uint32_t return_h_streams;
-    uint32_t exps_had_log2;  // 0, 6 (B=64), or 7 (B=128) for rotated Q2_G32 MoE experts
-    uint32_t total_top_k;    // canonical top_k to reduce at finish (0 => top_k)
+    uint32_t exps_had_log2;
+    uint32_t total_top_k;
     uint32_t exp_dsp_va[16];
     float    top_w[16];
-    uint8_t  exp_slot[16];   // canonical rank k in 0..total_top_k-1 for each item
+    uint8_t  exp_slot[16];
     qwen4_layer_desc_t next_layer;
 } qwen4_moe_step_desc_t;
 _Static_assert(sizeof(qwen4_moe_step_desc_t) == 508, "qwen4_moe_step_desc_t ABI size mismatch with Rust Qwen4MoeStepDesc");
@@ -39,8 +36,6 @@ _Static_assert(__builtin_offsetof(qwen4_moe_step_desc_t, top_w) == 116u, "qwen4_
 _Static_assert(__builtin_offsetof(qwen4_moe_step_desc_t, exp_slot) == 180u, "qwen4_moe_step_desc_t exp_slot offset mismatch");
 _Static_assert(__builtin_offsetof(qwen4_moe_step_desc_t, next_layer) == 196u, "qwen4_moe_step_desc_t next_layer offset mismatch");
 
-// Validate `qwen4_layer_desc_t` against the fixed `g_l2_scratch` and `g_q4_*` slices
-// used by `run_qwen4_trunk_inplace`.
 static int qwen4_layer_desc_ok(const qwen4_layer_desc_t *L) {
     uint32_t hs = L->hidden_size;
     uint32_t hc = L->hc_count;
@@ -85,8 +80,6 @@ static int qwen4_layer_desc_ok(const qwen4_layer_desc_t *L) {
     return 1;
 }
 
-// Every expert must land inside g_q4_exp_out[16][2048], and each expert kernel's
-// fixed stack/scratch buffers and vector alignment requirements must be satisfied.
 static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
     if (D->top_k > 16u || D->total_top_k > 16u || D->hs > 2048u || D->hc > 4u || D->inter > 2048u) return 0;
     if (D->gate_is_q4k > 7u) return 0;
@@ -94,11 +87,9 @@ static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
     if (D->has_next_layer && !qwen4_layer_desc_ok(&D->next_layer)) return 0;
     if (D->top_k > 0u) {
         if (D->gate_is_q4k <= 1u) {
-            // GGUF Q2_K / Q4_K: run_q2k_experts_slice allocates float inter_buf[512]
             if (D->hs == 0u || (D->hs & 255u) != 0u) return 0;
             if (D->inter == 0u || D->inter > 512u || (D->inter & 255u) != 0u) return 0;
         } else if (D->gate_is_q4k <= 5u) {
-            // .aegon Q2_G32 (2), Q2_G64 (3), Q3_G32 (4), mixed (5): in_q0..3[256] holds 1024 elems
             if (D->hs == 0u || (D->hs & 511u) != 0u) return 0;
             if (D->inter == 0u || D->inter > 1024u || (D->inter & 511u) != 0u) return 0;
             if (D->gate_is_q4k == 5u) {
@@ -107,8 +98,6 @@ static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
                 }
             }
         } else {
-            // Striped Q4_G32 (6) / Q3_G32 (7): g_l2_scratch holds hs<=2048, inter<=2048.
-            // down_is_q4k may override the down-projection format (e.g. LFM2.5 Q3 gate/up + Q4 down with inter=1792).
             if (D->down_is_q4k > 7u) return 0;
             uint32_t in_align_mask = (D->gate_is_q4k == 7u) ? 511u : 255u;
             if (D->hs == 0u || (D->hs & in_align_mask) != 0u) return 0;
@@ -120,14 +109,6 @@ static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
     return 1;
 }
 
-// Quantize `g_q4_mixed_in` and dispatch routed MoE experts for Methods 9, 14, and 15.
-// gate_is_q4k:
-//   0/1 = GGUF Q2_K / Q4_K (legacy)
-//   2   = homogeneous .aegon Q2_G32 (legacy)
-//   3   = homogeneous .aegon Q2_G64 (legacy)
-//   4   = homogeneous .aegon Q3_G32
-//   5   = mixed .aegon (per-item 2-bit dtype packed in `up_is_q4k`: 0=Q2_G64, 1=Q2_G32, 2=Q3_G32)
-//   6/7 = EXP_FMT_Q4_STRIPE / EXP_FMT_Q3_STRIPE (MiniCPM5 / LFM2.5)
 static inline int q4_dispatch_single_token_experts(const qwen4_moe_step_desc_t *D) {
     uint32_t top_k = D->top_k;
     uint32_t hs = D->hs;
@@ -219,10 +200,6 @@ static inline int q4_dispatch_single_token_experts(const qwen4_moe_step_desc_t *
     return 0;
 }
 
-// Deterministic MoE router shared verbatim by B=1 and B=2..32 trunks:
-//   - is_sigmoid_bias == 0: Qwen4-35B softmax -> top-k -> renormalize (bit-identical legacy)
-//   - is_sigmoid_bias == 1: exact f32 sigmoid -> top-k by (s + bias) with lower-index tie-break
-//                           -> w_k = (s_{idx[k]} / (sum + norm_eps)) * routed_scaling
 static void q4_route_select(
     float *logits,
     const float *bias,
@@ -301,8 +278,6 @@ static void q4_route_select(
     }
 }
 
-// Time per step of the single-token trunk, in utimer ticks (19.2 MHz). Read and reset by the host
-// through Method 16 op_code 2, flags 5. Names are in `Q4_TRUNK_STEPS` in qwen4_moe_dsp/desc.rs.
 enum {
     Q4T_HC_NORM, Q4T_HC_DOWN, Q4T_HC_UP, Q4T_HC_MIX, Q4T_QKV, Q4T_BETA, Q4T_CONV, Q4T_DELTANET, Q4T_SSM_OUT,
     Q4T_ATTN_QKV, Q4T_ATTN, Q4T_ATTN_OUT, Q4T_INJECT, Q4T_ROUTER, Q4T_TOPK, Q4T_SHEXP, Q4T_LAYERS, Q4T_COUNT
@@ -362,13 +337,10 @@ static void dsp_hc_mix(
     dispatch_q4_gemv_maybe_udma(slab + up_qs_off, (const uint16_t *)(slab + up_sc_off), hc_hs, lr, 0, up_buf);
     q4_step_done(Q4T_HC_UP);
 
-    // 4-HVX parallel sigmoid mix (kills 655,360 scalar expf@plt/tok on Qwen4!)
     dispatch_hc_sigmoid_mix(up_buf, hc_norm_buf, mixed_out, hs, hc, inv_hc);
     q4_step_done(Q4T_HC_MIX);
 }
 
-// Run one Qwen4 dense trunk (HC Attn -> DeltaNet/FullGQA -> Attn Inject -> HC FFN -> Router -> Shared Expert)
-// directly in-place on persistent L2 buffers `g_q4_h_streams`, `g_q4_mixed_in`, `g_q4_shexp_out`, `g_q4_ffn_inj`.
 static void run_qwen4_trunk_inplace(
     const qwen4_layer_desc_t *L,
     const float *aux,
@@ -409,27 +381,26 @@ static void run_qwen4_trunk_inplace(
     const float *sin_t = aux + 64;
 
     uint8_t *vbase = g_l2_scratch;
-    float *hc_norm_buf   = (float *)(vbase +   0u * 1024u); // 32 KB
-    float *hc_up_buf     = (float *)(vbase +  32u * 1024u); // 32 KB
-    float *sublayer_out  = (float *)(vbase +  64u * 1024u); //  8 KB
-    float *qkv_gate_buf  = (float *)(vbase +  72u * 1024u); // 48 KB
-    float *conv_out      = (float *)(vbase + 120u * 1024u); // 32 KB
-    float *attn_out      = (float *)(vbase + 152u * 1024u); // 16 KB
-    float *k_buf         = (float *)(vbase + 168u * 1024u); //  8 KB
-    float *v_buf         = (float *)(vbase + 176u * 1024u); //  8 KB
-    float *shexp_gate    = (float *)(vbase + 184u * 1024u); //  8 KB
-    float *shexp_up      = (float *)(vbase + 192u * 1024u); //  8 KB
-    float *head_tmp      = (float *)(vbase + 200u * 1024u); //  4 KB
-    float *down_buf      = (float *)(vbase + 204u * 1024u); //  4 KB
-    float *router_logits = (float *)(vbase + 208u * 1024u); //  4 KB
-    float *scores        = (float *)(vbase + 224u * 1024u); // 256 KB
+    float *hc_norm_buf   = (float *)(vbase +   0u * 1024u);
+    float *hc_up_buf     = (float *)(vbase +  32u * 1024u);
+    float *sublayer_out  = (float *)(vbase +  64u * 1024u);
+    float *qkv_gate_buf  = (float *)(vbase +  72u * 1024u);
+    float *conv_out      = (float *)(vbase + 120u * 1024u);
+    float *attn_out      = (float *)(vbase + 152u * 1024u);
+    float *k_buf         = (float *)(vbase + 168u * 1024u);
+    float *v_buf         = (float *)(vbase + 176u * 1024u);
+    float *shexp_gate    = (float *)(vbase + 184u * 1024u);
+    float *shexp_up      = (float *)(vbase + 192u * 1024u);
+    float *head_tmp      = (float *)(vbase + 200u * 1024u);
+    float *down_buf      = (float *)(vbase + 204u * 1024u);
+    float *router_logits = (float *)(vbase + 208u * 1024u);
+    float *scores        = (float *)(vbase + 224u * 1024u);
     _Static_assert(224u * 1024u + 256u * 1024u <= sizeof(g_l2_scratch), "Qwen4 trunk scratch exceeds g_l2_scratch");
     float beta_alpha[64], attn_inj[4];
 
     g_q4_step_last = read_utimer();
-    g_q4_step_ticks[Q4T_LAYERS]++; // A count, not a time.
+    g_q4_step_ticks[Q4T_LAYERS]++;
 
-    // 1. Attention Hyper-Connection mix (or standard 1-stream RMSNorm)
     if (std_res) {
         dsp_rmsnorm(g_q4_h_streams, (const float *)(slab + L->hc_attn_norm_off), hs, eps, g_q4_mixed_in);
         attn_inj[0] = 1.0f;
@@ -459,7 +430,6 @@ static void run_qwen4_trunk_inplace(
         dispatch_quant_act_ex(g_q4_mixed_in, hs, in_qmask, had_at(hp, 0u));
     }
 
-    // 2. DeltaNet, ShortConv, or Full GQA
     if (is_shortconv) {
         dispatch_mat_gemv_ex(
             mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
@@ -655,7 +625,6 @@ static void run_qwen4_trunk_inplace(
         q4_step_done(Q4T_ATTN_OUT);
     }
 
-    // 3. Inject attention output into Hyper-Connection / residual stream (HVX vectorized!)
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 1u, sublayer_out, hs);
     }
@@ -676,7 +645,6 @@ static void run_qwen4_trunk_inplace(
 
     q4_step_done(Q4T_INJECT);
 
-    // 4. FFN Hyper-Connection mix (or standard 1-stream post-attn RMSNorm)
     if (std_res) {
         dsp_rmsnorm(g_q4_h_streams, (const float *)(slab + L->hc_ffn_norm_off), hs, eps, g_q4_mixed_in);
         g_q4_ffn_inj[0] = 1.0f;
@@ -695,7 +663,6 @@ static void run_qwen4_trunk_inplace(
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 3u, g_q4_mixed_in, hs);
     }
 
-    // 5. Router (4-thread HVX exact F32 GEMV -> softmax or sigmoid+bias -> Top-K normalized)
     uint32_t n_exp = L->num_experts;
     uint32_t top_k = L->top_k;
     dispatch_f32_gemv(
@@ -720,7 +687,6 @@ static void run_qwen4_trunk_inplace(
 
     q4_step_done(Q4T_TOPK);
 
-    // 6. Optional Shared Expert (gated, ungated, or absent when shexp_inter == 0)
     if (L->shexp_inter == 0u) {
         __builtin_memset(g_q4_shexp_out, 0, (size_t)hs * sizeof(float));
     } else {
@@ -792,13 +758,6 @@ static void run_qwen4_trunk_inplace(
     }
 }
 
-// Method 8: Start a Qwen4 layer from host h_streams_in (Layer 0 or Layer 1 post-PLE).
-// Keeps h_streams/mixed_in/shexp_out/ffn_inj hot in Hexagon L2; returns ONLY 128B routing!
-// in[0]: qwen4_layer_desc_t
-// in[1]: aux_buf [cos(64), sin(64)]
-// in[2]: h_streams_in[hc_count * hidden_size]
-// out[0]: qwen4_route_out_t
-// out[1]: uint64_t[4] stats
 static int op_run_qwen4_layer_start(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
     const qwen4_layer_desc_t *L = (const qwen4_layer_desc_t *)pra[0].buf.pv;
@@ -832,14 +791,6 @@ static int op_run_qwen4_layer_start(remote_arg *pra, uint32_t n_in, uint32_t n_o
     return 0;
 }
 
-// Method 9: Execute Top-8 Q2_K MoE experts on 4-HVX Hexagon, inject into g_q4_h_streams,
-// and optionally fuse the ENTIRE next layer's dense trunk + router + shared expert in the same RPC!
-// in[0]: qwen4_moe_step_desc_t
-// in[1]: aux_buf [cos(64), sin(64)]
-// in[2..n_in]: optional newly-filled LRU miss slot buffers (auto cache-synced by FastRPC!)
-// out[0]: qwen4_route_out_t (populated when has_next_layer == 1)
-// out[1]: h_streams_out (populated when return_h_streams == 1; 4B dummy otherwise)
-// out[2]: uint64_t[4] { cycles, total_ticks, moe_ticks, trunk_ticks }
 static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 2 || n_out < 3) return -1;
     const qwen4_moe_step_desc_t *D = (const qwen4_moe_step_desc_t *)pra[0].buf.pv;
@@ -857,14 +808,12 @@ static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
-    // 1. Quantize g_q4_mixed_in into expert format & run top_k experts in one 4-HVX dispatch!
     uint32_t total_top_k = D->total_top_k ? D->total_top_k : D->top_k;
     if (D->top_k > 0u) {
         int rc = q4_dispatch_single_token_experts(D);
         if (rc != 0) { hvx_leave(locked); return rc; }
     }
 
-    // 2. Canonical rank-order reduction (k = 0..total_top_k-1) + shared expert + HC inject!
     hvx_qwen4_moe_reduce_and_inject(
         g_q4_shexp_out, g_q4_exp_out[0], g_q4_exp_w, total_top_k,
         g_q4_ffn_inj, g_q4_h_streams, hs, hc
@@ -876,7 +825,6 @@ static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_
     }
     uint64_t t_moe = read_utimer();
 
-    // 3. Optionally fuse the entire next layer's dense trunk right inside the same RPC!
     if (D->has_next_layer) {
         run_qwen4_trunk_inplace(&D->next_layer, aux, ro);
     }

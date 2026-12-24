@@ -1,12 +1,8 @@
-// Power votes, start-up and Method 2 (Q4_G32 GEMV).
-// Part of aegon_dsp_skel.c, included there in order.
-
 static uint32_t vote_turbo_power(void) {
     if (!HAP_power_set) return 0;
     uint32_t ok_mask = 0;
     void *ctx = (void *)&g_ctx;
 
-    // 0. HAP_power_set_apptype (type = 3, HAP_POWER_COMPUTE_CLIENT_CLASS = 2) FIRST!
     struct {
         uint32_t type;
         uint32_t _pad;
@@ -15,19 +11,17 @@ static uint32_t vote_turbo_power(void) {
     } req_app = { 3u, 0u, 2u, 0u };
     if (HAP_power_set(ctx, &req_app) == 0) ok_mask |= 8u;
 
-    // 1. HAP_power_set_mips_bw (type = 1) — exact Hexagon ABI with uint8_t booleans!
-    // bwBytePerSec MUST land at offset +24 (NOT +32!).
     typedef struct {
-        uint32_t type;                 // +0
-        uint32_t _union_pad;           // +4
-        uint8_t  set_mips;             // +8
-        uint32_t mipsPerThread;        // +12
-        uint32_t mipsTotal;            // +16
-        uint8_t  set_bus_bw;           // +20
-        uint64_t bwBytePerSec;         // +24
-        uint16_t busbwUsagePercentage; // +32
-        uint8_t  set_latency;          // +34
-        int32_t  latency;              // +36
+        uint32_t type;
+        uint32_t _union_pad;
+        uint8_t  set_mips;
+        uint32_t mipsPerThread;
+        uint32_t mipsTotal;
+        uint8_t  set_bus_bw;
+        uint64_t bwBytePerSec;
+        uint16_t busbwUsagePercentage;
+        uint8_t  set_latency;
+        int32_t  latency;
     } hap_req_bw_t;
     _Static_assert(__builtin_offsetof(hap_req_bw_t, set_mips) == 8u, "HAP_power_set_mips_bw set_mips must be at offset +8");
     _Static_assert(__builtin_offsetof(hap_req_bw_t, mipsPerThread) == 12u, "HAP_power_set_mips_bw mipsPerThread must be at offset +12");
@@ -51,23 +45,20 @@ static uint32_t vote_turbo_power(void) {
     req_bw.latency = 100;
     if (HAP_power_set(ctx, &req_bw) == 0) ok_mask |= 1u;
 
-    // 2. HAP_power_set_HVX (type = 2)
     struct { uint32_t type; uint32_t _union_pad; uint32_t power_up; uint32_t _pad2; } req_hvx = { 2u, 0u, 1u, 0u };
     if (HAP_power_set(ctx, &req_hvx) == 0) ok_mask |= 2u;
 
-    // 3. HAP_power_set_DCVS_v2 (type = 6, optional — some v75 CDSP firmwares satisfy
-    //    Turbo clocks & 60 GB/s bus votes directly via apptype + mips_bw + HVX above).
     typedef struct {
-        uint32_t type;             // +0
-        uint32_t _union_pad;       // +4
-        uint8_t  dcvs_enable;      // +8
-        uint32_t dcvs_option;      // +12
-        uint8_t  set_latency;      // +16
-        uint32_t latency;          // +20
-        uint8_t  set_dcvs_params;  // +24
-        uint32_t target_corner;    // +28
-        uint32_t min_corner;       // +32
-        uint32_t max_corner;       // +36
+        uint32_t type;
+        uint32_t _union_pad;
+        uint8_t  dcvs_enable;
+        uint32_t dcvs_option;
+        uint8_t  set_latency;
+        uint32_t latency;
+        uint8_t  set_dcvs_params;
+        uint32_t target_corner;
+        uint32_t min_corner;
+        uint32_t max_corner;
         uint32_t _extra[16];
     } hap_req_dcvs_v2_t;
     _Static_assert(__builtin_offsetof(hap_req_dcvs_v2_t, dcvs_enable) == 8u, "HAP_power_set_DCVS_v2 dcvs_enable must be at offset +8");
@@ -82,7 +73,7 @@ static uint32_t vote_turbo_power(void) {
     __builtin_memset(&req_dcvs, 0, sizeof(req_dcvs));
     req_dcvs.type = 6u;
     req_dcvs.dcvs_enable = 1u;
-    req_dcvs.dcvs_option = 4u; // HAP_DCVS_V2_PERFORMANCE_MODE
+    req_dcvs.dcvs_option = 4u;
     req_dcvs.set_latency = 1u;
     req_dcvs.latency = 100u;
     req_dcvs.set_dcvs_params = 1u;
@@ -94,9 +85,6 @@ static uint32_t vote_turbo_power(void) {
     return ok_mask;
 }
 
-// Apply optional op_init UDMA toggle (0=off, 1=enable src_bypass=1, 2=enable src_bypass=0).
-// Runs a bounded 1D self-probe across all HVX threads (reusing JOB_KIND_UDMA_PROBE subtest 0)
-// on a DSP-side DDR buffer cleaned via dccleaninva+syncht before DMA. Never hangs; never enables on fail.
 static uint64_t udma_apply_init_flags(uint32_t udma_flags) {
     if (udma_flags != 1u && udma_flags != 2u) {
         __atomic_store_n(&g_udma_enable, 0u, __ATOMIC_RELEASE);
@@ -157,7 +145,6 @@ static uint64_t udma_apply_init_flags(uint32_t udma_flags) {
     return udma_pack_init_out(dm_st, out_flags, 0u);
 }
 
-// DDR-resident UDMA descriptor pool (4 threads x 16 slots x 32 B), 64B aligned so threads never share a cache line.
 static udma_desc_slot_t g_udma_desc_ddr[4u * UDMA_DESC_SLOTS_PER_THR] __attribute__((aligned(64)));
 _Static_assert((UDMA_DESC_SLOTS_PER_THR * sizeof(udma_desc_slot_t)) % 64u == 0u, "per-thread UDMA descriptor slice must be 64B cache-line aligned");
 _Static_assert(sizeof(g_udma_desc_ddr) == (size_t)MAX_WORKERS * UDMA_DESC_SLOTS_PER_THR * sizeof(udma_desc_slot_t), "g_udma_desc_ddr must cover all workers");
@@ -220,8 +207,6 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     uint8_t *base = (uint8_t *)vtcm;
     g_ctx.f16_lut  = (float *)(base + VTCM_F16_LUT_OFF);
-    // Keep ping-pong quantization banks in L1D/L2-cached SRAM (2 * 24 KB total, 100% L1/L2 resident)
-    // so fused GEMV+GLU+Quant writes into bank (1 - cur) with zero data races!
     g_ctx.act_bank = 0u;
     g_ctx.x_lo     = g_x_lo_l2[0];
     g_ctx.x_hi     = g_x_hi_l2[0];
@@ -242,16 +227,11 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     for (uint32_t t = 0; t < MAX_WORKERS; t++) {
         g_ctx.thr_out_v[t] = (float *)(base + VTCM_THR_OUT_OFF + t * 128u);
     }
-    // 32-token batched prefill activations in VTCM (+320 KB .. +836 KB, 516 KB)
     g_ctx.xb_lohi_vtcm = (int8_t *)(base + VTCM_XB_LOHI_OFF);
-    // UDMA descriptors MUST be in DDR: dmstart on a VTCM descriptor kills the unsigned PD (S24 Ultra, measured).
     g_ctx.udma_desc_vtcm = g_udma_desc_ddr;
     g_ctx.udma_buf_vtcm  = (uint8_t *)(base + VTCM_UDMA_BUF_OFF);
-    // 32-token batched Q3_G32 / Q2_G32 prefill activations in VTCM @ +2048 KB (516 KB)
     g_ctx.xb_q3_vtcm = (int8_t *)(base + VTCM_XB_Q3_OFF);
-    // 32-token batched Q2_G64 prefill activations in VTCM @ +2688 KB (516 KB, base VTCM used = 3204 KB <= 4 MB!)
     g_ctx.xb_q2g64_vtcm = (int8_t *)(base + VTCM_XB_Q2G64_OFF);
-    // Optional word-striped Q4/Q3 activation VTCM regions @ +3264 KB .. +4356 KB (NULL if VTCM < VTCM_STRIPE_END_BYTES)
     if (req_vtcm >= VTCM_STRIPE_END_BYTES) {
         g_ctx.xb_lohi_st_vtcm = (int8_t *)(base + VTCM_XB_LOHI_ST_OFF);
         g_ctx.xb_q3_st_vtcm   = (int8_t *)(base + VTCM_XB_Q3_ST_OFF);
@@ -372,7 +352,6 @@ static int op_q4_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
                 dispatch_q4_gemv(mat, (const uint16_t *)(mat + sc_off), rows, cols, 0, y);
             }
         } else {
-            // Driver/legacy callers (e.g. lm_head decode) automatically follow AEGON_HVX_UDMA when probed OK.
             dispatch_q4_gemv_maybe_udma(mat, (const uint16_t *)(mat + sc_off), rows, cols, 0, y);
         }
     }

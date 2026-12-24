@@ -1,31 +1,9 @@
-// ============================================================================
-// Pure-HVX Q3_G32 (3.500 bpw 3-plane SoA) MoE Expert Kernels +
-// Mixed-Dtype (.aegon Q2_G64 / Q2_G32 / Q3_G32) Dispatch Leaves (Hexagon v75)
-//
-// Shared verbatim between Hexagon v75 production (`aegon_dsp_skel.c`) and the
-// host HVX emulator (`hvx_host_verify.c`). Must be included after
-// `q2_hvx.inc`, `q2_experts_hvx.inc`, and `q3_g32_hvx.inc`.
-//
-// Leaves:
-//   1. Per-thread single-token Q3_G32 expert (`q3e_run_one_q3g32_expert`)
-//      with cols=512/1024/2048/gen specializations matching `q2_experts_hvx.inc`
-//      and sharing the exact same quarter-packed `q2e_act_g32_t` activation
-//      format (`xq0..3`, `xsc = f16(0.5*scale)`, `xsum = 7*sum(x_q)`).
-//   2. Batched multi-token Q3_G32 row-range GEMM (`hvx_q3g32_moe_rows_m`,
-//      m = 1..4) for Method 16 prefill, taking `q2g32_act_view_t[4]` and
-//      matching single-token Q3_G32 bit-for-bit across all shapes & slices.
-// ============================================================================
-
 #ifndef AEGON_Q3_EXPERTS_HVX_INC
 #define AEGON_Q3_EXPERTS_HVX_INC
 
-// 2-bit per-expert dtype encoding (shared with `blk.L.exps_map`,
-// `Qwen4MoeStepDesc::up_is_q4k` when `gate_is_q4k == 5`, and
-// `Qwen4ExpGroup::n_toks[31:30]` when `Q4P_FLAG_MIXED_DTYPE` is set).
 #define AEGON_EXP_DTYPE_Q2_G64 0u
 #define AEGON_EXP_DTYPE_Q2_G32 1u
 #define AEGON_EXP_DTYPE_Q3_G32 2u
-// 3u reserved (Q4_G32)
 
 #define AEGON_GRP_NTOKS(raw) ((uint32_t)(raw) & 0x3FFFFFFFu)
 #define AEGON_GRP_DTYPE(raw) (((uint32_t)(raw) >> 30) & 3u)
@@ -37,7 +15,6 @@ static __attribute__((always_inline)) inline uint32_t aegon_exp_dtype_at(
     return (packed >> (k << 1)) & 3u;
 }
 
-// Exact 128B-aligned matrix byte offsets matching `crates/aegon-core/src/quant.rs`.
 static __attribute__((always_inline)) inline void aegon_q2g64_mat_layout(
     uint32_t rows, uint32_t cols, uint32_t *out_sc_off, uint32_t *out_total_bytes
 ) {
@@ -77,10 +54,6 @@ typedef struct {
     uint32_t sc_bytes;
 } q3e_next_pf_t;
 
-// ============================================================================
-// Pure-HVX Q3_G32 & Shared Mixed Activation Quantizers
-// ============================================================================
-
 static inline void hvx_quantize_act_q3g32_pad_tail(
     uint32_t cols, uint16_t *sc_dst, int32_t *sum_x7_dst
 ) {
@@ -92,8 +65,6 @@ static inline void hvx_quantize_act_q3g32_pad_tail(
     }
 }
 
-// Pure-HVX single-token Q3_G32 activation quantizer (matches `hvx_quantize_act_q2g32_range`
-// bit-for-bit on `vq0..3` & `sc_dst`, writing `7 * sum(x_q)` to `sum_x7_dst`).
 static inline void hvx_quantize_act_q3g32_range(
     const float *src0, const float *src1, uint32_t glu_mode, uint32_t had_log2,
     uint32_t b0, uint32_t b1,
@@ -146,8 +117,6 @@ static inline void hvx_quantize_act_q3g32_range(
     }
 }
 
-// Single-pass shared G32 quantizer emitting `vq0..3`, `sc_dst`, and optionally
-// both `sum_x3_dst` (for Q2_G32) and `sum_x7_dst` (for Q3_G32).
 static inline void hvx_quantize_act_g32_dual_had(
     const float *x, uint32_t cols, uint32_t had_log2,
     int8_t *xq0, int8_t *xq1, int8_t *xq2, int8_t *xq3,
@@ -201,9 +170,6 @@ static inline void hvx_quantize_act_g32_dual_had(
     }
 }
 
-// Single-pass mixed quantizer for Method 16 prefill: computes FWHT + group32
-// quantization ONCE per 32-el group and emits both G64 (for Q2_G64) and
-// G32+Q3 (for Q2_G32 & Q3_G32) activation tables simultaneously!
 static inline void hvx_quantize_act_mixed_all_had(
     const float *x, uint32_t cols, uint32_t had_log2,
     HVX_Vector *g64_q0, HVX_Vector *g64_q1, HVX_Vector *g64_q2, HVX_Vector *g64_q3,
@@ -277,11 +243,6 @@ static inline void hvx_quantize_act_mixed_all_had(
     }
 }
 
-// ============================================================================
-// Leaf 1: Per-Thread Single-Token Q3_G32 Expert Compute Leaves
-// ============================================================================
-
-// Boundary-safe Q3_G32 single-row dot product (ZERO OOB reads on hi1 or sc!).
 static __attribute__((noinline)) float q3e_q3g32_dot_row_safe_raw(
     const HVX_Vector * __restrict qv,
     const uint8_t * __restrict hi1_row,
@@ -354,7 +315,6 @@ static __attribute__((noinline)) float q3e_q3g32_dot_row_safe_raw(
     return hvx_reduce_qf32_scalar(acc);
 }
 
-// Fast unreduced QF32 accumulator for general cols % 512 == 0 (safe for r < r1_fast).
 static __attribute__((always_inline)) inline HVX_Vector q3e_q3g32_dot_row_mod32(
     const HVX_Vector * __restrict qv,
     const uint8_t * __restrict hi1_row,
@@ -421,9 +381,6 @@ static __attribute__((always_inline)) inline HVX_Vector q3e_q3g32_dot_row_mod32(
     return acc;
 }
 
-// Pack 4 consecutive Q3_G32 rows of cols=512 (1 lo2 vec/row, 64B hi1/row ->
-// 2 aligned hi1 vecs per 4 rows, 32B scales/row -> 1 aligned 128B scale vec)
-// into 1 fold64 -> 1 vector (8 lanes/row).
 static __attribute__((always_inline)) inline HVX_Vector q3e_q3g32_cols512_pack4(
     const HVX_Vector * __restrict qv,
     const HVX_Vector * __restrict hv,
@@ -445,7 +402,6 @@ static __attribute__((always_inline)) inline HVX_Vector q3e_q3g32_cols512_pack4(
     dots_23 = Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(dots_23, dots_23), v_xsum_rep2);
 
     HVX_Vector q = hvx_q3_fold64(v_zero, dots_01, dots_23, w_sc4, v_xsc_rep4);
-    // Preserve exact 64B and 32B QF32 zero-folds of hvx_reduce_qf32_scalar on hardware.
     q = Q6_Vqf32_vadd_Vqf32Vqf32(q, v_zero);
     q = Q6_Vqf32_vadd_Vqf32Vqf32(q, v_zero);
     return q;
@@ -515,8 +471,6 @@ static void q3e_q3g32_gemv_cols512(
     }
 }
 
-// Pack 2 consecutive Q3_G32 rows of cols=1024 (2 lo2 vecs/row, 1 aligned hi1 vec/row,
-// 64B scales/row -> 1 aligned 128B scale vec per 2 rows) into 1 fold64 -> 1 vector (16 lanes/row).
 static __attribute__((always_inline)) inline HVX_Vector q3e_q3g32_cols1024_pack2(
     const HVX_Vector * __restrict qv,
     const HVX_Vector * __restrict hv,
@@ -543,7 +497,6 @@ static __attribute__((always_inline)) inline HVX_Vector q3e_q3g32_cols1024_pack2
         dots_1 = Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(dots_1, dots_1), x_sum0);
     }
     HVX_Vector s01 = hvx_q3_fold64(v_zero, dots_0, dots_1, w_sc2, v_xsc_rep2);
-    // Preserve exact 64B QF32 zero-fold of hvx_reduce_qf32_scalar on hardware.
     return Q6_Vqf32_vadd_Vqf32Vqf32(s01, v_zero);
 }
 
@@ -610,8 +563,6 @@ static void q3e_q3g32_gemv_cols1024(
     }
 }
 
-// Compute 2 consecutive Q3_G32 rows of cols=2048 (4 lo2 vecs/row, 2 aligned hi1 vecs/row,
-// 1 aligned 128B scale vec/row), sharing activation loads across both rows with ZERO spills.
 static __attribute__((always_inline)) inline HVX_Vector q3e_q3g32_cols2048_2rows(
     const HVX_Vector * __restrict qv,
     const HVX_Vector * __restrict hv,
@@ -727,7 +678,6 @@ static void q3e_q3g32_gemv_cols2048(
     }
 }
 
-// General Q3_G32 GEMV for arbitrary cols % 512 == 0 with 32-row transpose reduction.
 __attribute__((noinline))
 static void q3e_q3g32_gemv_gen(
     const uint8_t * __restrict lo2,
@@ -851,7 +801,6 @@ static inline void q3e_run_one_q3g32_expert(
     q3e_next_pf_t pf_dn = { down_lo2, down_hi1, down_sc, d_warm * d_q_stride, d_warm * d_h_stride, d_warm * d_sc_row_bytes };
     q3e_dispatch_q3g32_gemv(up_lo2, up_hi1, up_sc, inter, hs, g_act, up_buf, pad64, &pf_dn);
 
-    // Phase 3: Fused SwiGLU + optional FWHT + Q3_G32 quantize (7 * sum(x_q)).
     int8_t in_q0[256] __attribute__((aligned(128)));
     int8_t in_q1[256] __attribute__((aligned(128)));
     int8_t in_q2[256] __attribute__((aligned(128)));
@@ -872,11 +821,6 @@ static inline void q3e_run_one_q3g32_expert(
     };
     q3e_dispatch_q3g32_gemv(down_lo2, down_hi1, down_sc, hs, inter, &d_act, exp_dst, pad64, next_pf);
 }
-
-// ============================================================================
-// Leaf 2: Batched Multi-Token Q3_G32 MoE Kernel (m = 1..4) for Method 16
-// Exact bit-for-bit match to single-row Q3_G32 for every shape (cols % 512 == 0).
-// ============================================================================
 
 static __attribute__((always_inline)) inline void hvx_q3g32_sb64_view_1x2(
     HVX_Vector *a0, HVX_Vector *a1,
@@ -1045,8 +989,6 @@ static __attribute__((always_inline)) inline void hvx_q3g32_tail_view_1x4(
     *a3 = hvx_q3_fold64(*a3, dl_3, dh_3, w_sc, v3->xsc[n_sb]);
 }
 
-// Fast hoisted 2-row x 2-token kernel for MoE Q3_G32 down (cols == 512, n_sb == 0, rem == 1):
-// Shares one 128B hi1 unpack across 2 consecutive rows and unpacked weights across 2 tokens!
 __attribute__((noinline))
 static void hvx_q3g32_moe_512_m2_fast(
     const uint8_t * __restrict lo2_all,
@@ -1113,8 +1055,6 @@ static void hvx_q3g32_moe_512_m2_fast(
     }
 }
 
-// Multi-token (m = 1..4) exact full-64-fold Q3_G32 row-range GEMM reading from
-// `q2g32_act_view_t` (with `xsum = 7 * sum(x_q)`) and writing to `out_ptrs[0..m][r0..r1)`.
 __attribute__((noinline))
 static void hvx_q3g32_moe_rows_m(
     const uint8_t * __restrict lo2_all,
@@ -1237,7 +1177,6 @@ static void hvx_q3g32_moe_rows_m(
         return;
     }
 
-    // m == 3 or m == 4: 1x4 full-64-fold exact kernel sharing every lo2 + hi1 load & unpack!
     const q2g32_act_view_t *v0 = &views[0];
     const q2g32_act_view_t *v1 = &views[1];
     const q2g32_act_view_t *v2 = &views[2];
@@ -1301,10 +1240,6 @@ static void hvx_q3g32_moe_rows_m(
         }
     }
 }
-
-// ============================================================================
-// Shared Mixed-Dtype Single-Expert Helper (used by both DSP & host-emu test)
-// ============================================================================
 
 static inline void q3e_run_one_mixed_expert(
     const uint8_t *base,
@@ -1418,12 +1353,8 @@ static inline void q3e_run_one_mixed_expert(
     }
 }
 
-// ============================================================================
-// DSP Worker Slice Entry Points
-// ============================================================================
 #ifndef AEGON_HVX_HOST_EMU
 
-// Homogeneous Q3_G32 single-token worker (gate_is_q4k == 4).
 __attribute__((noinline))
 static void run_q3g32_experts_slice(uint32_t tid) {
     const q2k_experts_job_t *ej = &g_ctx.q2k_job;
@@ -1488,8 +1419,6 @@ static void run_q3g32_experts_slice(uint32_t tid) {
     }
 }
 
-// Per-item mixed .aegon single-token worker (gate_is_q4k == 5;
-// up_is_q4k packs 16 x 2-bit dtype: 0=Q2_G64, 1=Q2_G32, 2=Q3_G32).
 __attribute__((noinline))
 static void run_mixed_aegon_experts_slice(uint32_t tid) {
     const q2k_experts_job_t *ej = &g_ctx.q2k_job;
@@ -1543,6 +1472,6 @@ static void run_mixed_aegon_experts_slice(uint32_t tid) {
     }
 }
 
-#endif // AEGON_HVX_HOST_EMU
+#endif
 
-#endif // AEGON_Q3_EXPERTS_HVX_INC
+#endif

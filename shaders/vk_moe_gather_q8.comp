@@ -1,7 +1,5 @@
 #version 450
 
-// Gather quantized Q8_G32 activations (q_vec + meta) from [batch, cols] into expert-grouped
-// contiguous rows [n_assigns, cols] in a single coalesced dispatch (1 WG per assignment).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer SrcQ   { uvec4 src_q[]; };
@@ -13,11 +11,11 @@ layout(std430, set = 0, binding = 4) writeonly buffer DstM  { vec2 dst_m[]; };
 layout(push_constant) uniform Push {
     uint cols;
     uint n_assigns;
-    uint src_q_off; // uvec4 offset
-    uint src_m_off; // vec2 offset
-    uint idx_off;   // uint offset
-    uint dst_q_off; // uvec4 offset
-    uint dst_m_off; // vec2 offset
+    uint src_q_off;
+    uint src_m_off;
+    uint idx_off;
+    uint dst_q_off;
+    uint dst_m_off;
 } pc;
 
 void main() {

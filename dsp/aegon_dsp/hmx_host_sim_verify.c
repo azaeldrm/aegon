@@ -1,22 +1,3 @@
-// ============================================================================
-// Host-emulated Verification Driver for the FP16 HMX Ring/K-chunk Driver
-// and Gemma 4 Prefill Wiring (`run_gemma4_slab_batch_hmx_body`, Method 13).
-//
-// Compiles the production `dsp/aegon_dsp/aegon_dsp_skel.c` with
-// `-DAEGON_HMX_HOST_SIM=1 -pthread` so:
-//   1. The real 4-thread HMX ring pipeline (`run_hmx_q4_gemm_b_slice`),
-//      K-chunk split, plain & striped Q4_G32 expansion, and B=33/64/100/128
-//      run concurrently on host pthreads with a test-only scalar FP16 tile
-//      multiply model and are verified against an f64 reference.
-//   2. A synthetic 2-layer Gemma 4 slab (sliding + full, PLE enabled, plain +
-//      striped Q4_G32, sliding KV ring capacity = sw + 32 = 64 < 128!) runs at
-//      B=128 on HMX and is compared against HVX B=32 (4 chunks of 32).
-//   3. B=4 never uses HMX even when HMX is on (0-bit exact vs HMX-off).
-//   4. Forced mid-slab HMX failure disables HMX for the session, redoes the
-//      aborted matmul on HVX in sub-batches of 32 from f32, and finishes
-//      the slab cleanly.
-// ============================================================================
-
 #define _GNU_SOURCE
 #define AEGON_HMX_HOST_SIM 1
 
@@ -181,9 +162,6 @@ static int call_op_init(uint32_t n_threads, uint32_t vtcm_bytes, uint32_t enable
     return dsp_invoke(MAKE_SCALAR(2u, 1u, 1u), pra);
 }
 
-// ============================================================================
-// Test 1: HMX ring driver + K-chunk split + B={33,64,100,128} (plain & striped)
-// ============================================================================
 static int test_hmx_driver_shapes(void) {
     uint64_t init_out[6] = {0};
     int rc = call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out);
@@ -203,10 +181,8 @@ static int test_hmx_driver_shapes(void) {
         { 256u,   512u,  64u, 1u, 1u },
         { 256u,  1536u, 100u, 0u, 1u },
         { 256u,  1536u, 128u, 1u, 1u },
-        // K-chunk split: cols=10240, B=128 (na=4) exceeds 3.5 MB HMX VTCM -> must split into >= 2 K-chunks!
         { 128u, 10240u, 128u, 0u, 2u },
         { 128u, 10240u, 128u, 1u, 2u },
-        // Odd batch K-chunk split: cols=10240, B=100 (na=4)
         {  96u, 10240u, 100u, 1u, 2u },
     };
     uint32_t n_cases = (uint32_t)(sizeof(cases) / sizeof(cases[0]));
@@ -286,9 +262,6 @@ static int test_hmx_driver_shapes(void) {
     return 0;
 }
 
-// ============================================================================
-// Test 2 & 3: Synthetic Gemma 4 Slab (HMX B=128 vs HVX B=32, B=4 guard, forced mid-slab failure)
-// ============================================================================
 static size_t slab_alloc_norm_ex(uint8_t *slab, size_t *cursor, uint32_t len, uint64_t *rng, float base_val) {
     *cursor = align_up_sz(*cursor, 128u);
     size_t off = *cursor;
@@ -335,7 +308,7 @@ static int run_slab_chunk(
     slab_desc_t *sd, uint32_t pos0, uint32_t batch,
     const float *cos_s_all, const float *sin_s_all,
     const float *cos_f_all, const float *sin_f_all,
-    const float *ple_all, // [num_layers][total_b][ple_dim]
+    const float *ple_all,
     uint32_t total_b,
     const float *h_in_all, float *h_out_all,
     uint8_t *kv_buf, size_t kv_bytes,
@@ -382,12 +355,12 @@ static int test_gemma4_slab_prefill(void) {
     const uint32_t n_heads = 8u;
     const uint32_t n_kv = 2u;
     const uint32_t hd = 64u;
-    const uint32_t q_dim = n_heads * hd;   // 512
-    const uint32_t kv_dim = n_kv * hd;     // 128
+    const uint32_t q_dim = n_heads * hd;
+    const uint32_t kv_dim = n_kv * hd;
     const uint32_t ple_dim = 256u;
     const uint32_t total_b = 128u;
     const uint32_t sw = 32u;
-    const uint32_t sw_cap = sw + 32u;      // 64 (< 128: directly stresses the sliding-window KV ring!)
+    const uint32_t sw_cap = sw + 32u;
     const uint32_t fl_cap = 160u;
 
     uint64_t rng = 0x51A7BEEF99887766ULL;
@@ -412,7 +385,7 @@ static int test_gemma4_slab_prefill(void) {
         layer_desc_t *L = &sd.layers[li];
         uint32_t is_sliding = (li == 0u) ? 1u : 0u;
         uint32_t cap = is_sliding ? sw_cap : fl_cap;
-        uint32_t striped = (li == 1u) ? 1u : 0u; // Layer 0 plain Q4, Layer 1 striped Q4
+        uint32_t striped = (li == 1u) ? 1u : 0u;
         size_t sc_off = kv_q8_scale_offset(n_kv, cap, hd);
         size_t kv_tensor_bytes = align_up_sz(sc_off + (size_t)n_kv * cap * (hd >> 5) * 2u, 128u);
 
@@ -427,7 +400,6 @@ static int test_gemma4_slab_prefill(void) {
         L->kv_k_off = (uint32_t)kv_cursor; kv_cursor += kv_tensor_bytes;
         L->kv_v_off = (uint32_t)kv_cursor; kv_cursor += kv_tensor_bytes;
         L->layer_scalar = (li == 0u) ? 0.93f : 1.0f;
-        // Real Gemma 4 striping rule: matrices with cols >= 512 may be striped; ple_proj (cols=256) stays plain.
         L->mat_dtypes = striped ? (0x0ffu << MAT_STRIPE_BIT_BASE) : 0u;
         L->had_log2_pack = 0u;
 
@@ -436,7 +408,6 @@ static int test_gemma4_slab_prefill(void) {
         L->pre_ffn_norm_off   = (uint32_t)slab_alloc_norm(slab, &cursor, hs, &rng);
         L->post_ffn_norm_off  = (uint32_t)slab_alloc_norm(slab, &cursor, hs, &rng);
         L->post_ple_norm_off  = (uint32_t)slab_alloc_norm(slab, &cursor, hs, &rng);
-        // Gemma 4 uses attn_scale = 1.0 with learned q_norm/k_norm (~hd^-0.25 so q.k has O(1) variance).
         float qk_scale = (float)pow((double)hd, -0.25);
         L->q_norm_off         = (uint32_t)slab_alloc_norm_ex(slab, &cursor, hd, &rng, qk_scale);
         L->k_norm_off         = (uint32_t)slab_alloc_norm_ex(slab, &cursor, hd, &rng, qk_scale);
@@ -488,7 +459,6 @@ static int test_gemma4_slab_prefill(void) {
     float *h_hmx_noattn = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
     float *h_attn_fail  = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
 
-    // 2a. HVX baseline (HMX off): 4 chunks of B=32
     if (call_op_init(4u, 8u * 1024u * 1024u, 0u, init_out) != 0) return 10;
     if (((init_out[5] >> 40) & 1ULL) != 0ULL) {
         fprintf(stderr, "FAIL: expected HMX off\n");
@@ -503,13 +473,11 @@ static int test_gemma4_slab_prefill(void) {
             return 12;
         }
     }
-    // Also record B=4 HMX-off reference
     memset(kv_buf, 0, kv_bytes);
     if (run_slab_chunk(slab, slab_bytes, &sd, 0u, 4u, cos_s, sin_s, cos_f, sin_f, ple_all, total_b, h_in, h_b4_off, kv_buf, kv_bytes, stats) != 0) {
         return 13;
     }
 
-    // 2b. HMX on: 1 chunk of B=128 (stresses sliding KV ring cap=64 < 128!)
     if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || ((init_out[5] >> 40) & 1ULL) == 0ULL) {
         fprintf(stderr, "FAIL: could not enable HMX sim\n");
         return 14;
@@ -549,7 +517,6 @@ static int test_gemma4_slab_prefill(void) {
         }
     }
 
-    // 2c. B=4 with HMX on MUST NOT use HMX and MUST be 0-bit identical to HMX-off!
     memset(kv_buf, 0, kv_bytes);
     {
         int rc = run_slab_chunk(slab, slab_bytes, &sd, 0u, 4u, cos_s, sin_s, cos_f, sin_f, ple_all, total_b, h_in, h_b4_on, kv_buf, kv_bytes, stats);
@@ -565,7 +532,6 @@ static int test_gemma4_slab_prefill(void) {
         printf("GEMMA4_SLAB B=4 guard: 0-bit identical to HMX-off (hmx_ran=0)\n");
     }
 
-    // 2d. Forced mid-slab HMX failure RIGHT BETWEEN gate/up and down (Layer 0: Q=0,K=1,V=2,O=3,fused_gu=4,down=5!)
     memset(kv_buf, 0, kv_bytes);
     g_hmx_sim_fail_after = 5;
     {
@@ -593,7 +559,6 @@ static int test_gemma4_slab_prefill(void) {
         }
     }
 
-    // Subsequent slab call after mid-slab failure must stay on HVX (0 HMX matmuls, 0 fallbacks) and match HVX B=32 closely
     memset(kv_buf, 0, kv_bytes);
     {
         int rc = run_slab_chunk(slab, slab_bytes, &sd, 0u, 128u, cos_s, sin_s, cos_f, sin_f, ple_all, total_b, h_in, h_after_off, kv_buf, kv_bytes, stats);
@@ -611,7 +576,6 @@ static int test_gemma4_slab_prefill(void) {
         }
     }
 
-    // 2e. AEGON_HEXAGON_HMX_ATTN=0 (flags = 1 | 2): matmuls on HMX, attention on HVX
     if (call_op_init(4u, 8u * 1024u * 1024u, 1u | 2u, init_out) != 0 || ((init_out[5] >> 40) & 1ULL) == 0ULL) {
         fprintf(stderr, "FAIL: could not enable HMX with attn=0\n");
         return 27;
@@ -638,7 +602,6 @@ static int test_gemma4_slab_prefill(void) {
         }
     }
 
-    // 2f. Forced mid-attention HMX failure inside Method 13 (fails on 3rd HMX attention call -> Layer 0 sub-batch 2)
     if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready() || !g_hmx.attn_enabled) {
         fprintf(stderr, "FAIL: could not re-enable HMX+attn\n");
         return 31;
@@ -671,9 +634,6 @@ static int test_gemma4_slab_prefill(void) {
     return 0;
 }
 
-// ============================================================================
-// Test 3: Standalone HMX Attention Verification vs f64 Reference AND HVX Path
-// ============================================================================
 static void attn_q8_f64_ref(
     const float *q_buf,
     const void *kv_k_base,
@@ -808,7 +768,7 @@ static int run_one_attn_case(
     uint32_t n_heads, uint32_t n_kv, uint32_t hd,
     uint32_t kv_cap, uint32_t is_sliding, uint32_t sw,
     uint32_t pos0, uint32_t batch,
-    uint32_t pattern, // 0=random, 1=one_dominant, 2=all_equal, 3=max_in_last_chunk
+    uint32_t pattern,
     double tol_rel_rms,
     uint64_t *rng
 ) {
@@ -822,7 +782,6 @@ static int run_one_attn_case(
     float *out_hmx = (float *)xalloc_aligned(128u, (size_t)batch * q_dim * sizeof(float));
     float *tmp_row = (float *)xalloc_aligned(128u, (size_t)hd * sizeof(float));
 
-    // Poison entire KV buffer first to prove unwritten sliding slots are never read/included!
     memset(kv_k, 0x7f, kv_bytes);
     memset(kv_v, 0x7f, kv_bytes);
 
@@ -851,16 +810,13 @@ static int run_one_attn_case(
         for (uint32_t p = fill_start; p <= p_end; p++) {
             uint32_t slot = is_sliding ? (p % kv_cap) : p;
             if (pattern == 1u) {
-                // One score dominates at slot p == pos0 / 2 (dot ~= +24 vs ~0 elsewhere)
                 uint32_t dom_p = (pos0 > 4u) ? (pos0 / 2u) : 0u;
                 for (uint32_t d = 0u; d < hd; d++) {
                     tmp_row[d] = (p == dom_p && d < 8u) ? 3.0f : rng_f32(rng, 0.08f);
                 }
             } else if (pattern == 2u) {
-                // All scores equal across every slot
                 for (uint32_t d = 0u; d < hd; d++) tmp_row[d] = (d < 8u) ? 0.25f : 0.0f;
             } else if (pattern == 3u) {
-                // Maximum arrives ONLY in the last chunk (slots >= pos0): earlier chunks have -0.35, last chunk +1.5!
                 float val = (p >= pos0) ? 1.5f : -0.35f;
                 for (uint32_t d = 0u; d < hd; d++) {
                     tmp_row[d] = (d < 8u) ? val : rng_f32(rng, 0.04f);
@@ -914,12 +870,10 @@ static int test_hmx_attention_standalone(void) {
     uint64_t rng = 0xA77E117020261223ULL;
     int rc = 0;
 
-    // 1. Full layer with 40, 1000, and 5000 cached tokens at B = 16, 33, 128 (covering hd = 64, 128, 256, 512!)
     const uint32_t cached_list[3] = { 40u, 1000u, 5000u };
     const uint32_t batch_list[3]  = { 16u, 33u, 128u };
     for (uint32_t ci = 0u; ci < 3u; ci++) {
         uint32_t pos0 = cached_list[ci];
-        // Use hd=256/128/64 across cached counts so all hd paths run fast and thoroughly on host emulator
         uint32_t hd = (ci == 0u) ? 256u : ((ci == 1u) ? 128u : 64u);
         uint32_t n_heads = (ci == 2u) ? 4u : 8u;
         uint32_t n_kv = (ci == 2u) ? 1u : 2u;
@@ -932,11 +886,9 @@ static int test_hmx_attention_standalone(void) {
             if (rc != 0) return rc;
         }
     }
-    // Also explicitly verify hd=512 (Gemma 4 full-layer head_dim!) at B=33, cached=128
     rc = run_one_attn_case("full cached=128 B=33 hd=512", 8u, 2u, 512u, 256u, 0u, 0u, 128u, 33u, 0u, 1.5e-2, &rng);
     if (rc != 0) return rc;
 
-    // 2. Sliding layer: before wrap, exactly at wrap, straddling wrap, and well past wrap (sw=128, cap=160)
     rc = run_one_attn_case("sliding before-wrap pos0=32 B=32",   8u, 2u, 256u, 160u, 1u, 128u,  32u, 32u, 0u, 1.5e-2, &rng);
     if (rc != 0) return rc;
     rc = run_one_attn_case("sliding exact-wrap pos0=128 B=32",   8u, 2u, 256u, 160u, 1u, 128u, 128u, 32u, 0u, 1.5e-2, &rng);
@@ -946,7 +898,6 @@ static int test_hmx_attention_standalone(void) {
     rc = run_one_attn_case("sliding past-wrap pos0=512 B=32",    8u, 2u, 256u, 160u, 1u, 128u, 512u, 32u, 0u, 1.5e-2, &rng);
     if (rc != 0) return rc;
 
-    // 3. Special score distributions: one dominant score, all equal scores, max only in last chunk (3 chunks!)
     rc = run_one_attn_case("dist one-dominant pos0=2048 B=32",   4u, 1u, 128u, 2100u, 0u, 0u, 2048u, 32u, 1u, 1.5e-2, &rng);
     if (rc != 0) return rc;
     rc = run_one_attn_case("dist all-equal pos0=2048 B=32",      4u, 1u, 128u, 2100u, 0u, 0u, 2048u, 32u, 2u, 1.5e-2, &rng);
@@ -954,7 +905,6 @@ static int test_hmx_attention_standalone(void) {
     rc = run_one_attn_case("dist last-chunk-max pos0=2048 B=32", 4u, 1u, 128u, 2100u, 0u, 0u, 2048u, 32u, 3u, 1.5e-2, &rng);
     if (rc != 0) return rc;
 
-    // 4. Forced HMX failure mid-attention (fails on chunk 1 after chunk 0 already wrote attn_out)
     {
         uint32_t n_heads = 4u, n_kv = 1u, hd = 128u, pos0 = 2048u, batch = 64u, cap = 2120u;
         uint32_t q_dim = n_heads * hd;
@@ -975,14 +925,13 @@ static int test_hmx_attention_standalone(void) {
         run_hvx_attn_chunked_test(q_buf, kv_k, kv_v, out_hvx, 1.0f, n_heads, n_kv, hd, cap, 0u, batch, pos0, 0u);
 
         uint64_t attn_sub[4] = {0};
-        g_hmx_attn_sim_fail_after = 1; // let chunk 0 run and write out_fb, fail on chunk 1!
+        g_hmx_attn_sim_fail_after = 1;
         int ran = hmx_attn_q8_gqa(q_buf, kv_k, kv_v, out_fb, 1.0f, n_heads, n_kv, hd, cap, 0u, batch, pos0, 0u, attn_sub);
         if (ran != 0 || hmx_is_ready()) {
             fprintf(stderr, "FAIL: standalone mid-attention failure did not abort & disable HMX (ran=%d ok=%d)\n",
                 ran, hmx_is_ready());
             return 42;
         }
-        // Redo whole attention on HVX in sub-batches of 32 (overwriting partial chunk-0 HMX output)
         run_hvx_attn_chunked_test(q_buf, kv_k, kv_v, out_fb, 1.0f, n_heads, n_kv, hd, cap, 0u, batch, pos0, 0u);
         if (memcmp(out_fb, out_hvx, (size_t)batch * q_dim * sizeof(float)) != 0) {
             fprintf(stderr, "FAIL: standalone mid-attention HVX redo was not 0-bit identical to HVX\n");
@@ -994,10 +943,6 @@ static int test_hmx_attention_standalone(void) {
     return 0;
 }
 
-// ============================================================================
-// Test 4: Exhaustive 65,536-value Bit-Identity Check for Vectorized FP16 Scale
-//         Conversion & Chunk Max Scan (`hmx_attn.inc`)
-// ============================================================================
 static int test_hmx_attn_f16_scale_all65536(void) {
     const int32_t shifts[] = {
         -25, -22, -18, -15, -14, -11, -10, -5, -2, -1,
@@ -1025,7 +970,6 @@ static int test_hmx_attn_f16_scale_all65536(void) {
             uint32_t exp_bits = (raw >> 10) & 0x1fu;
             uint16_t got = out_all[i];
             if (exp_bits < 31u) {
-                // Every finite FP16 input (normals, subnormals, +0.0, -0.0): must be 100% bit-identical!
                 uint16_t ref = kv_f32_to_f16_rne(hmx_attn_f16_to_f32(raw) * mul_f);
                 if (got != ref) {
                     fprintf(stderr, "FAIL: f16_scale_pow2_v mismatch raw=0x%04x shift=%d got=0x%04x ref=0x%04x\n",
@@ -1034,7 +978,6 @@ static int test_hmx_attn_f16_scale_all65536(void) {
                     return 50;
                 }
             } else {
-                // Inf / NaN
                 uint16_t sign = raw & 0x8000u;
                 uint16_t ref = ((raw & 0x03ffu) == 0u) ? (uint16_t)(sign | 0x7c00u) : (uint16_t)(sign | 0x7e00u);
                 if (got != ref) {
@@ -1047,14 +990,13 @@ static int test_hmx_attn_f16_scale_all65536(void) {
         }
     }
 
-    // Verify vectorized max-finite-FP16 scan on all 65,536 values + unaligned + odd tail slices
     struct { uint32_t off; uint32_t len; } scan_cases[] = {
-        { 0u, 65536u },          // all 65,536 values including +/-Inf and +/-NaN -> must return 0x7bff
-        { 0u, 1024u },           // subnormals + zero only -> must return 0x03ff
-        { 32768u, 1024u },       // negative subnormals + -0.0 -> must return 0x03ff
-        { 3u, 131u },            // unaligned pointer + non-multiple-of-64 length
-        { 0x7c00u, 1024u },      // +Inf and +NaN only -> must return 0x0000
-        { 0x7bf0u, 64u },        // straddling max finite (0x7bff) and Inf/NaN
+        { 0u, 65536u },
+        { 0u, 1024u },
+        { 32768u, 1024u },
+        { 3u, 131u },
+        { 0x7c00u, 1024u },
+        { 0x7bf0u, 64u },
     };
     for (uint32_t ci = 0u; ci < (uint32_t)(sizeof(scan_cases) / sizeof(scan_cases[0])); ci++) {
         uint32_t off = scan_cases[ci].off;
@@ -1080,15 +1022,6 @@ static int test_hmx_attn_f16_scale_all65536(void) {
     return 0;
 }
 
-// ============================================================================
-// Test 5: Standalone Fused HMX MLP (gate/up -> GEGLU -> down) vs HVX & f64 Ref
-//   - Batches 16, 17, 64, 127, 128 (plain & striped)
-//   - Extreme rows: exact zero, very small (1e-5 -> geglu ~1e-10), very large
-//     (500 -> geglu ~2.5e5 > FP16 max), mixed magnitude, and normal rows
-//   - VTCM planner checks for Gemma 4 E2B (1536x6144) and E4B (2560x10240)
-//   - Multi-K-chunk execution test (2 chunks of 1024)
-//   - Forced failure between gate/up and down + inside gate/up
-// ============================================================================
 static void run_hvx_mlp_ref(
     const float *x,
     const uint8_t *g_qs, const uint16_t *g_sc, uint32_t g_st,
@@ -1152,7 +1085,6 @@ static int test_hmx_fused_mlp(void) {
         return 60;
     }
 
-    // 1. Verify VTCM layout planner on real Gemma 4 E2B & E4B dimensions
     {
         uint32_t kc = 0u, s_gu = 0u, s_dn = 0u, sc = 0u;
         if (!hmx_plan_fused_mlp_vtcm(1536u, 6144u, 4u, g_hmx.vtcm_bytes, &kc, &s_gu, &s_dn, &sc)
@@ -1170,7 +1102,6 @@ static int test_hmx_fused_mlp(void) {
         printf("FUSED_MLP_PLAN E4B (2560x10240 B=128): single_chunk=%u k_chunk=%u s_gu=%u s_dn=%u\n", sc, kc, s_gu, s_dn);
     }
 
-    // 2. Test batches {16, 17, 64, 127, 128} with extreme rows (zero, tiny, huge, mixed, normal)
     const uint32_t hs = 512u, inter = 1024u;
     uint64_t rng = 0xF05ED11099887766ULL;
     size_t gu_q_b = (size_t)inter * (hs >> 1);
@@ -1207,11 +1138,11 @@ static int test_hmx_fused_mlp(void) {
         for (uint32_t t = 0u; t < B; t++) {
             float *xr = x + (size_t)t * hs;
             if (t == 0u) {
-                for (uint32_t c = 0u; c < hs; c++) xr[c] = 0.0f;                      // exact zero row
+                for (uint32_t c = 0u; c < hs; c++) xr[c] = 0.0f;
             } else if (t == 1u) {
-                for (uint32_t c = 0u; c < hs; c++) xr[c] = rng_f32(&rng, 1e-5f);      // very small -> geglu ~1e-10
+                for (uint32_t c = 0u; c < hs; c++) xr[c] = rng_f32(&rng, 1e-5f);
             } else if (t == 2u) {
-                for (uint32_t c = 0u; c < hs; c++) xr[c] = rng_f32(&rng, 500.0f);     // very large -> geglu > 65504
+                for (uint32_t c = 0u; c < hs; c++) xr[c] = rng_f32(&rng, 500.0f);
             } else if (t == 3u) {
                 for (uint32_t c = 0u; c < hs; c++) xr[c] = (c < 256u) ? rng_f32(&rng, 1e-4f) : rng_f32(&rng, 200.0f);
             } else {
@@ -1236,7 +1167,6 @@ static int test_hmx_fused_mlp(void) {
             return 63;
         }
 
-        // Check zero row is exact 0.0f and every row is finite with tight relRMS vs f64!
         for (uint32_t c = 0u; c < hs; c++) {
             if (y_fused[c] != 0.0f) {
                 fprintf(stderr, "FAIL: fused MLP B=%u zero row c=%u got %g != 0\n", B, c, y_fused[c]);
@@ -1265,7 +1195,6 @@ static int test_hmx_fused_mlp(void) {
         free(x); free(y_fused); free(y_hvx); free(y_f64);
     }
 
-    // 3. Multi-K-chunk execution test (inter=2048, B=64, shrink vtcm_bytes to force k_chunk=1024 -> 2 chunks!)
     {
         uint32_t m_inter = 2048u, m_B = 64u;
         size_t m_gu_q = (size_t)m_inter * (hs >> 1);
@@ -1294,9 +1223,6 @@ static int test_hmx_fused_mlp(void) {
         float *my_f64   = (float *)xalloc_aligned(128u, (size_t)m_B * hs * 4u);
         run_f64_mlp_ref(mx, mg_p, mg_sc, mu_p, mu_sc, md_p, md_sc, hs, m_inter, m_B, my_f64);
 
-        // Temporarily restrict vtcm_bytes to 560 KB (280 tiles) so 2048 splits into 2 chunks of 1024:
-        //   single_chunk needs 1 + 2*64 + 2*16 + 4*36 = 305 > 280 -> multi-chunk!
-        //   multi-chunk k_chunk=1024 needs 1 + 32 + 64 + 4*36 = 241 <= 280 -> 2 chunks!
         uint32_t saved_vtcm = g_hmx.vtcm_bytes;
         g_hmx.vtcm_bytes = 280u * HMX_TILE_BYTES;
         uint32_t kc = 0u, s_gu = 0u, s_dn = 0u, sc = 0u;
@@ -1330,7 +1256,6 @@ static int test_hmx_fused_mlp(void) {
         free(mx); free(my_fused); free(my_f64);
     }
 
-    // 4. Standalone forced failure BETWEEN gate/up and down (gate/up succeeds, down aborts!)
     {
         uint32_t B = 64u;
         float *x = (float *)xalloc_aligned(128u, (size_t)B * hs * 4u);
@@ -1340,7 +1265,7 @@ static int test_hmx_fused_mlp(void) {
         run_hvx_mlp_ref(x, g_st, g_sc, 1u, u_st, u_sc, 1u, d_st, d_sc, 1u, hs, inter, B, y_hvx);
 
         uint64_t t_gu = 0, t_ge = 0, t_dn = 0;
-        g_hmx_sim_fail_after = 1; // 0=gate/up succeeds, 1=down aborts mid-ring!
+        g_hmx_sim_fail_after = 1;
         int ran = dispatch_q4_hmx_fused_mlp_b(
             x, g_st, g_sc, 1u, u_st, u_sc, 1u, d_st, d_sc, 1u,
             hs, inter, B, y_fb, &t_gu, &t_ge, &t_dn
@@ -1350,7 +1275,6 @@ static int test_hmx_fused_mlp(void) {
                 ran, hmx_is_ready());
             return 70;
         }
-        // Redo whole MLP on HVX from intact x (overwriting partial y_fb) -> must be 0-bit exact!
         run_hvx_mlp_ref(x, g_st, g_sc, 1u, u_st, u_sc, 1u, d_st, d_sc, 1u, hs, inter, B, y_fb);
         if (memcmp(y_fb, y_hvx, (size_t)B * hs * sizeof(float)) != 0) {
             fprintf(stderr, "FAIL: HVX redo after between-gate_up-and-down failure was not 0-bit exact\n");

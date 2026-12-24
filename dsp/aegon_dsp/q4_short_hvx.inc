@@ -1,34 +1,6 @@
-// ============================================================================
-// Fast Bit-Identical Pure-HVX Q4_G32 Short-Row Kernels (Hexagon v75)
-//
-// Shared verbatim between Hexagon v75 production (`aegon_dsp_skel.c` via
-// `q4_g32_hvx.inc`) and the host HVX emulator (`hvx_host_verify.c`).
-//
-// Target shapes (all 100% bit-for-bit identical to legacy Q4_G32 paths):
-//   1. cols == 256  (`[8192x256]` hc_up, l2fetch + VTCM):
-//      Packs 8 rows (8*16B = 128B scales, 64 groups) into one full fold with
-//      direct `vadd(pe, po)` (no v_zero) + 8B/4B 32-row transpose reduction
-//      tree (1 vector store per 32 rows, zero vextract, zero stack setup,
-//      zero l2fetch on VTCM).
-//   2. cols == 512  (`[2048x512]` shared-expert down, l2fetch + VTCM):
-//      Packs 4 rows (4*32B = 128B scales) into one full fold with direct
-//      `vadd(pe, po)` + explicit 64B & 32B QF32 zero-folds + 32-row transpose
-//      reduction tree (matching `hvx_accum_tail_gen(is_first=1)` &
-//      `hvx_accum_tail2_first_aligned` bit-for-bit).
-//   3. cols == 1024 (`n_blk64 == 0, rem_hvx == 4`, l2fetch + VTCM):
-//      Packs 2 rows (2*64B = 128B scales) into one full fold with
-//      `vadd(v_zero, pe)` + `vadd(acc, po)` + explicit 64B QF32 zero-fold +
-//      32-row transpose reduction tree (matching `hvx_accum_tail4_aligned`).
-//   4. cols == 2048 (`[512x2048]` shared-expert gate/up + attn k/v, l2fetch +
-//      VTCM): 4 rows share every L1 activation chunk (`x_lo[b], x_hi[b]`) with
-//      exact `vadd(v_zero, pe)` + `vadd(acc, po)` + 32-row transpose reduction
-//      tree (matching `hvx_accum_sb64_aligned`).
-// ============================================================================
-
 #ifndef AEGON_Q4_SHORT_HVX_INC
 #define AEGON_Q4_SHORT_HVX_INC
 
-// Runtime switch: 1 = fast Q4 short-row kernels (default), 0 = legacy reference.
 static uint32_t g_q4_short_fast = 1u;
 
 #ifdef __hexagon__
@@ -46,11 +18,6 @@ typedef struct {
     const HVX_Vector *x_sum;
 } q4s_act_t;
 
-// ============================================================================
-// Pure-HVX Broadcast & Bit-Identical Transpose Reduction Primitives
-// ============================================================================
-
-// Replicate bytes [0..15] 8x across 128B (zero stack / zero scalar loops).
 static __attribute__((always_inline)) inline HVX_Vector q4s_rep16_x8(HVX_Vector v, HVX_Vector v_zero) {
     HVX_Vector m16 = Q6_V_valign_VVR(v_zero, Q6_V_vsplat_R(-1), 112);
     HVX_Vector a = Q6_V_vand_VV(v, m16);
@@ -59,7 +26,6 @@ static __attribute__((always_inline)) inline HVX_Vector q4s_rep16_x8(HVX_Vector 
     return Q6_V_vor_VV(a4, Q6_V_vror_VR(a4, 64));
 }
 
-// Replicate bytes [0..31] 4x across 128B.
 static __attribute__((always_inline)) inline HVX_Vector q4s_rep32_x4(HVX_Vector v, HVX_Vector v_zero) {
     HVX_Vector m32 = Q6_V_valign_VVR(v_zero, Q6_V_vsplat_R(-1), 96);
     HVX_Vector a = Q6_V_vand_VV(v, m32);
@@ -67,7 +33,6 @@ static __attribute__((always_inline)) inline HVX_Vector q4s_rep32_x4(HVX_Vector 
     return Q6_V_vor_VV(a2, Q6_V_vror_VR(a2, 64));
 }
 
-// Replicate bytes [0..63] 2x across 128B.
 static __attribute__((always_inline)) inline HVX_Vector q4s_rep64_x2(HVX_Vector v, HVX_Vector v_zero) {
     HVX_Vector m64 = Q6_V_valign_VVR(v_zero, Q6_V_vsplat_R(-1), 64);
     HVX_Vector a = Q6_V_vand_VV(v, m64);
@@ -147,13 +112,6 @@ static __attribute__((always_inline)) inline void q4s_reduce8_store(
     }
 }
 
-// ============================================================================
-// 1. Q4_G32 cols == 256 (`[8192x256]` hc_up): 8-Row Packed Fold + 32-Row Tree
-// ============================================================================
-
-// Pack 8 consecutive rows (8 HVX vecs, 8*16B = 128B scales) into one full
-// 64-group fold -> 1 vector (4 QF32 words/row).
-// Matches `run_q4_gemv_soa_256` bit-for-bit: direct `vadd(pe, po)` (NO v_zero).
 static __attribute__((always_inline)) inline HVX_Vector q4s_cols256_pack8(
     const HVX_Vector * __restrict qv,
     const uint16_t * __restrict sc_ptr,
@@ -267,14 +225,6 @@ static void q4s_gemv_256_vtcm(
     q4s_gemv_256_impl(qs_sub, sc_sub, out_sub, 0u, n_rows, 0u, 1u, v_tail_mask);
 }
 
-// ============================================================================
-// 2. Q4_G32 cols == 512 (`[2048x512]` shared-expert down): 4-Row Packed Fold
-// ============================================================================
-
-// Pack 4 consecutive rows (2 HVX vecs/row, 4*32B = 128B scales) into one full
-// 64-group fold -> 1 vector (8 QF32 words/row).
-// Matches `hvx_accum_tail_gen(is_first=1)` & `hvx_accum_tail2_first_aligned`:
-// direct `vadd(pe, po)` + explicit 64B & 32B QF32 zero-folds.
 static __attribute__((always_inline)) inline HVX_Vector q4s_cols512_pack4(
     const HVX_Vector * __restrict qv,
     const uint16_t * __restrict sc_ptr,
@@ -298,7 +248,6 @@ static __attribute__((always_inline)) inline HVX_Vector q4s_cols512_pack4(
         Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc))),
         Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc)))
     );
-    // Preserve exact 64B and 32B QF32 zero-folds of hvx_reduce_qf32_scalar on hardware.
     q = Q6_Vqf32_vadd_Vqf32Vqf32(q, v_zero);
     q = Q6_Vqf32_vadd_Vqf32Vqf32(q, v_zero);
     return q;
@@ -386,14 +335,6 @@ static void q4s_gemv_512_vtcm(
     q4s_gemv_512_impl(qs_sub, sc_sub, out_sub, 0u, n_rows, 0u, 1u, v_tail_mask);
 }
 
-// ============================================================================
-// 3. Q4_G32 cols == 1024 (`n_blk64 == 0, rem_hvx == 4`): 2-Row Packed Fold
-// ============================================================================
-
-// Pack 2 consecutive rows (4 HVX vecs/row, 2*64B = 128B scales) into one full
-// 64-group fold -> 1 vector (16 QF32 words/row).
-// Matches `hvx_accum_tail4_aligned(v_zero, ...)` bit-for-bit:
-// `vadd(v_zero, pe)` + `vadd(acc, po)` + explicit 64B QF32 zero-fold.
 static __attribute__((always_inline)) inline HVX_Vector q4s_cols1024_pack2(
     const HVX_Vector * __restrict qv,
     const uint16_t * __restrict sc_ptr,
@@ -439,7 +380,6 @@ static __attribute__((always_inline)) inline HVX_Vector q4s_cols1024_pack2(
         s01,
         Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc)))
     );
-    // Preserve exact 64B QF32 zero-fold of hvx_reduce_qf32_scalar on hardware.
     return Q6_Vqf32_vadd_Vqf32Vqf32(s01, v_zero);
 }
 
@@ -517,13 +457,6 @@ static void q4s_gemv_1024_vtcm(
     q4s_gemv_1024_impl(qs_sub, sc_sub, out_sub, 0u, n_rows, 0u, v_tail_mask);
 }
 
-// ============================================================================
-// 4. Q4_G32 cols == 2048 (`[512x2048]` shared-expert gate/up + attn k/v)
-// ============================================================================
-
-// Compute 4 rows of Q4_G32 cols=2048 (8 HVX vecs/row, 128B scales/row) sharing
-// every activation chunk `x_lo[b], x_hi[b]` across all 4 rows, reduced to
-// 1 vector (8 QF32 lanes/row). Exact match to `hvx_accum_sb64_aligned(v_zero)`.
 static __attribute__((always_inline)) inline HVX_Vector q4s_cols2048_4rows(
     const HVX_Vector * __restrict qv,
     const HVX_Vector * __restrict scv,
@@ -697,4 +630,4 @@ static void q4s_gemv_2048_vtcm(
     q4s_gemv_2048_impl(qs_sub, sc_sub, out_sub, 0u, n_rows, 0u);
 }
 
-#endif // AEGON_Q4_SHORT_HVX_INC
+#endif

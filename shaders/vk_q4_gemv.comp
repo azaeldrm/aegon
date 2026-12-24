@@ -1,12 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// High-bandwidth Q4_G32 SoA GEMV: out[r] = dot(W_q4_g32[r, 0..cols], x[0..cols])
-// - 128-bit coalesced uvec4 weight loads (1 LDG.128 per 32-element group)
-// - Factored -8*sum(x) eliminates 128 int subtractions per group across 4 rows
-// - Zero-barrier subgroupAdd reduction on 64-wide Adreno wavefronts (1-barrier hybrid on Mali/NVIDIA)
-// - Grid-stride row looping so gx <= 65535 on all mobile Vulkan 1.1 GPUs
-// - Optional fused gelu_tanh(y) * y_out[add_to_y + r] epilogue for Gemma 4 PLE gate
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
@@ -16,12 +10,12 @@ layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off; // byte_off / 4 (always 16B aligned -> multiple of 4)
-    uint sc_word_off; // byte_off / 4
-    uint x_vec4_off;  // float_off / 4
-    uint y_f32_off;   // float_off
+    uint qs_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
     float alpha;
-    uint add_to_y;    // 0 = store; >0 = fused gelu_tanh(val) * y_out[add_to_y + r]
+    uint add_to_y;
 } pc;
 
 shared float s_sub[4][8];

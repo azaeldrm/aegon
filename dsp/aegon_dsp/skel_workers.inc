@@ -1,6 +1,3 @@
-// Worker threads: job dispatch, start, hand-off and stop.
-// Part of aegon_dsp_skel.c, included there in order.
-
 static inline void run_worker_job(uint32_t tid) {
     switch (g_ctx.job_kind) {
         case JOB_KIND_GEMV:         run_q4_gemv_slice(tid); break;
@@ -125,10 +122,6 @@ static inline void run_worker_job(uint32_t tid) {
     }
 }
 
-// Wait until this thread's earlier memory accesses are complete, so the other threads see them.
-// LLVM emits no barrier for release or seq_cst atomics on Hexagon, and HVX reads can still miss another
-// thread's recent stores. On S24 Ultra a worker read `g_q4_h_streams` before the caller's copy had
-// landed; `barrier` made it rarer, `syncht` stopped it. (For wrong first jobs after a pause see hvx_enter().)
 static inline void thread_handoff_sync(void) {
 #ifdef __hexagon__
     __asm__ volatile("syncht" ::: "memory");
@@ -209,14 +202,8 @@ static inline void dispatch_current_job(void) {
 }
 #endif
 
-// Lock HVX for an op. Returns 1 if the caller must unlock.
-//
-// The first HVX work after a pause can go wrong on S24 Ultra: one vector instruction on a worker thread
-// loses its result, so 32 floats come out as whatever the register held before. On the 35B this hit
-// up to 1 in 50 tokens and changed the text. Waiting does not help (16 of 1679 first jobs wrong after a
-// 20 us wait); doing HVX work does (0 of 1725 after this job, which takes 10 us).
-#define HVX_IDLE_TICKS 1920u // 100 us at 19.2 MHz
-static uint64_t g_hvx_last_op_end; // utimer at the end of the last op, 0 before the first one
+#define HVX_IDLE_TICKS 1920u
+static uint64_t g_hvx_last_op_end;
 __attribute__((noinline)) static int hvx_enter(void) {
 #ifdef __hexagon__
     int locked = (qurt_hvx_lock && qurt_hvx_lock(1) == 0) ? 1 : 0;
@@ -241,11 +228,7 @@ static void hvx_leave(int locked) {
 #endif
 }
 
-// S24 Ultra (2026-12-17): UDMA loses on [512x2048] (0.64-0.87x, setup latency dominates) and wins
-// from [1024x2048] fused GLU / [6144x1536] GEMV up. Plain GEMVs below 1.5 M weights stay on l2fetch.
 #define UDMA_MIN_GEMV_ELEMS (1536u * 1024u)
-// Batched GEMMs: on S24 Ultra (2026-12-18) UDMA beat l2fetch on all 7 benchmarked shapes for Q4 and
-// Q3 at B=2..32 (1.1-1.6x at B<=4, 1.02-1.2x at B=32), so the cap is the full prefill batch.
 #define UDMA_MAX_GEMM_B 32u
 static inline uint32_t udma_gemv_big_enough(uint32_t rows, uint32_t cols) {
     return (uint64_t)rows * (uint64_t)cols >= (uint64_t)UDMA_MIN_GEMV_ELEMS;

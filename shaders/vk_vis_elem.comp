@@ -1,12 +1,5 @@
 #version 450
 
-// Multi-mode vision helper kernel (2D dispatch so gx <= 32768 <= 65535):
-//   mode 0: dst[dst_off + i] = gelu_pytorch_tanh(dst[dst_off + i]) * src[src_off + i]
-//   mode 1: patch extract raster [3, H, W] -> [pw*ph, 3*p*p] (Gemma 4)
-//   mode 2: patch extract merge x merge block order [3, H, W] -> [pw*ph, 3*p*p] (Qwen3.5)
-//   mode 3: add Gemma 4 2D position embeddings src[0..pw, pw..pw+ph] into dst[pw*ph, h]
-//   mode 4: add Qwen3.5 align-corners bilinear interpolated position embeddings into dst[pw*ph, h]
-//   mode 5: Gemma 4 merge x merge 2D average pool scaled by sqrt(h), plus optional std_bias/scale
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { float src[]; };
@@ -17,13 +10,13 @@ layout(push_constant) uniform Push {
     uint mode;
     uint src_off;
     uint dst_off;
-    uint p0; // mode0: count; mode1/2: width; mode3/4/5: pw
-    uint p1; // mode1/2: height; mode3/4/5: ph
-    uint p2; // mode1/2: patch_size; mode3/4/5: hidden_size
-    uint p3; // mode2/4/5: merge
-    uint p4; // mode4: pos_side; mode5: std_bias_off
-    uint p5; // mode5: std_scale_off
-    uint p6; // mode5: has_std (0/1)
+    uint p0;
+    uint p1;
+    uint p2;
+    uint p3;
+    uint p4;
+    uint p5;
+    uint p6;
 } pc;
 
 float gelu_tanh(float x) {

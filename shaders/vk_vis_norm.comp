@@ -1,8 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Row-wise FP32 RMSNorm (modes 0, 1, 2) and two-pass LayerNorm (mode 3) for vision encoders.
-// 2D dispatch (min(n_rows, 32768), ceil(n_rows / 32768), 1) keeps workgroup counts <= 65535.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer XBuf { float x_buf[]; };
@@ -16,7 +14,7 @@ layout(push_constant) uniform Push {
     uint y_off;
     uint w_off;
     uint b_off;
-    uint mode; // 0=rmsnorm, 1=rmsnorm+add_to_y, 2=unscaled_rmsnorm, 3=layernorm
+    uint mode;
     float eps;
 } pc;
 

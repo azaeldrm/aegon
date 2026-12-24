@@ -1,12 +1,5 @@
 #version 450
 
-// Deterministic GPU MoE router top-k selection + weight normalization (pure Vulkan 1.1).
-// One 64-thread workgroup per token (`gl_WorkGroupID.x`).
-// Algorithm (matches CPU oracle bit-for-bit):
-//   s[e] = sigmoid(logits[t, e])
-//   choice[e] = s[e] + bias[e]
-//   pick top_k experts by descending choice[e] (ties strictly to lower expert index)
-//   w[k] = (s[id[k]] / (sum(s[id[0..top_k]]) + norm_eps)) * routed_scaling
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer LogitsBuf  { float logits[]; };
@@ -15,12 +8,12 @@ layout(std430, set = 0, binding = 2) writeonly buffer IdsBuf    { uint route_ids
 layout(std430, set = 0, binding = 3) writeonly buffer WeightsBuf { float route_weights[]; };
 
 layout(push_constant) uniform Push {
-    uint num_experts;    // <= 512
-    uint top_k;          // <= 64
-    uint logits_off;     // f32 offset
-    uint bias_off;       // f32 offset, or 0xFFFFFFFF = zero bias
-    uint ids_off;        // u32 offset
-    uint weights_off;    // f32 offset
+    uint num_experts;
+    uint top_k;
+    uint logits_off;
+    uint bias_off;
+    uint ids_off;
+    uint weights_off;
     float routed_scaling;
     float norm_eps;
 } pc;

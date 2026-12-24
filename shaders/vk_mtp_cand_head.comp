@@ -1,9 +1,5 @@
 #version 450
 
-// Candidate head dot products over top-K centroid clusters (e.g. 4096 rows x 256) or full vocab.
-// 8 candidates/WG x 8 lanes/candidate, tiled x in LDS, no subgroup ops, full f32.
-// IS_BF16 == 0: Q8_G32 single buffer (emb_lo).
-// IS_BF16 == 1: 2-part BF16 split at vocab_half (emb_lo = 0..vocab_half, emb_hi = vocab_half..vocab).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint IS_BF16 = 0u;
 
@@ -16,13 +12,13 @@ layout(std430, set = 0, binding = 5) writeonly buffer CandOut { uint cand_out[];
 
 layout(push_constant) uniform Push {
     uint n_cands;
-    uint per_centroid; // 0 = unmasked (tok = cand_i)
-    uint cols;         // multiple of 32
-    uint vocab_half;   // split row for IS_BF16 == 1
-    uint qs_word_off;  // word offset in emb_lo (Q8)
-    uint sc_word_off;  // word offset in emb_lo (Q8)
-    uint cent_off;     // u32 offset in top_cent
-    uint x_vec4_off;   // vec4 offset in x_vec
+    uint per_centroid;
+    uint cols;
+    uint vocab_half;
+    uint qs_word_off;
+    uint sc_word_off;
+    uint cent_off;
+    uint x_vec4_off;
     uint out_scores_off;
     uint out_ids_off;
 } pc;

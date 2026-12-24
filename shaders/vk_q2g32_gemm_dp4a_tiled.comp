@@ -1,10 +1,5 @@
 #version 450
 
-// High-throughput Coalesced Low-LDS Register-Blocked BK=64 (32x32) Q2_G32 INT8 DP4A (OpSDotAccSat) GEMM!
-//   - 64 threads/WG (8x8 = 1 Adreno wavefront), 32x32 output tile (4x4 strided micro-tile: ty+0/8/16/24)
-//   - Unpacks each 32-element Q2_G32 group (uvec2) directly into 4 slices of 4x8-bit u2 in [0..3],
-//     aligned 1-to-1 with vk_quant_act / vk_quant_act_had Q8_G32
-//   - Reuses meta buffer via exact IEEE-754 binary fraction 0.1875 (= 1.5 / 8.0 = 3/16)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
@@ -15,13 +10,13 @@ layout(std430, set = 0, binding = 3) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off;   // byte_off / 4 (always 8B aligned -> multiple of 2)
-    uint sc_word_off;   // scales byte_off / 4 (f16 pairs)
-    uint q_uvec4_off;   // Q8_G32 activation buffer offset in uvec4 (16B) units
-    uint meta_vec2_off; // Q8_G32 meta buffer offset in vec2 (8B) units
-    uint y_f32_off;     // output float offset
-    uint batch;         // number of tokens
-    uint y_row_stride;  // output stride between tokens (in floats)
+    uint qs_word_off;
+    uint sc_word_off;
+    uint q_uvec4_off;
+    uint meta_vec2_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
 } pc;
 
 shared uvec2 s_w[2][4][32];
@@ -29,7 +24,6 @@ shared float s_ws[2][32];
 shared uvec2 s_x[2][4][32];
 shared vec2  s_xm[2][32];
 
-// Patched at build time into SPIR-V `OpSDotAccSat %int %a %b %acc PackedVectorFormat4x8Bit`!
 int aegon_sdot4_acc(uint a, uint b, int acc) {
     return acc + int(a ^ b);
 }
@@ -44,8 +38,8 @@ float read_scale(uint sh_idx) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint tx = lid & 7u;        // 0..7 -> 4 strided tokens (tx + 0, 8, 16, 24)
-    uint ty = lid >> 3u;       // 0..7 -> 4 strided rows   (ty + 0, 8, 16, 24)
+    uint tx = lid & 7u;
+    uint ty = lid >> 3u;
     uint t_base = gl_WorkGroupID.y * 32u;
     if (t_base >= pc.batch) return;
 
@@ -53,14 +47,14 @@ void main() {
     uint n_groups2 = n_groups << 1u;
     uint qs_u2_off = pc.qs_word_off >> 1u;
 
-    uint w_row = lid >> 1u;    // 0..31
-    uint w_p   = lid & 1u;     // 0..1
+    uint w_row = lid >> 1u;
+    uint w_p   = lid & 1u;
 
-    uint x_t0  = lid >> 2u;    // 0..15
-    uint x_t1  = x_t0 + 16u;   // 16..31
-    uint x_sub = lid & 3u;     // 0..3
-    uint x_p   = x_sub >> 1u;  // 0..1
-    uint x_hi  = x_sub & 1u;   // 0..1
+    uint x_t0  = lid >> 2u;
+    uint x_t1  = x_t0 + 16u;
+    uint x_sub = lid & 3u;
+    uint x_p   = x_sub >> 1u;
+    uint x_hi  = x_sub & 1u;
     uint x_s0  = x_hi << 1u;
 
     uint t_g0 = min(t_base + x_t0, pc.batch - 1u);

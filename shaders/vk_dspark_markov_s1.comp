@@ -1,13 +1,5 @@
 #version 450
 
-// Fused DSpark Markov step + confidence head + Stage-1 argmax (pure Vulkan 1.1, 5 SSBOs, no subgroup ops).
-// Computes:
-//   e = dequant_q8(markov_w1[prev])  (prev = anchor_tok when step==0, else io_u32[tok_off + step - 1])
-//   WG 0: conf_logit = dot([h[step], e], conf_w) + conf_bias -> io_u32[conf_logit_off + step], sigmoid -> conf_prob
-//   All WGs: scan vocab rows v (1 thread/row, zero loop barriers, paired f16 scale loads, coalesced base_logits),
-//            score = base_logits[base_off + v] + dot(dequant_q8(markov_w2[v]), e),
-//            reduce to per-WG (max_val, min_idx) in act_u32[s1_val_off + wg], act_u32[s1_idx_off + wg].
-// Dispatch: gx = n_blocks (e.g. 256), gy = 1, gz = 1.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer BaseBuf { float base_logits[]; };
@@ -19,25 +11,25 @@ layout(std430, set = 0, binding = 4) buffer IoBuf            { uint io_u32[]; };
 layout(push_constant) uniform Push {
     uint vocab;
     uint hs;
-    uint rank;            // multiple of 32, <= 512
+    uint rank;
     uint step;
     uint anchor_tok;
-    uint base_off;        // f32 offset into base_logits for this step
-    uint h_f32_off;       // f32 offset into act_u32 for h[step]
-    uint w1_qs_word_off;  // 16B aligned (multiple of 4)
-    uint w1_sc_word_off;  // 4B aligned
-    uint w2_qs_word_off;  // 16B aligned (multiple of 4)
-    uint w2_sc_word_off;  // 4B aligned
-    uint conf_w_f32_off;  // f32 offset inside W1Buf ([hs + rank])
-    uint conf_b_f32_off;  // f32 offset inside W1Buf ([1])
-    uint s1_val_off;      // u32 offset inside act_u32 (f32 bits)
-    uint s1_idx_off;      // u32 offset inside act_u32
-    uint tok_off;         // u32 offset inside io_u32
-    uint conf_logit_off;  // u32 offset inside io_u32 (f32 bits)
-    uint conf_prob_off;   // u32 offset inside io_u32 (f32 bits)
+    uint base_off;
+    uint h_f32_off;
+    uint w1_qs_word_off;
+    uint w1_sc_word_off;
+    uint w2_qs_word_off;
+    uint w2_sc_word_off;
+    uint conf_w_f32_off;
+    uint conf_b_f32_off;
+    uint s1_val_off;
+    uint s1_idx_off;
+    uint tok_off;
+    uint conf_logit_off;
+    uint conf_prob_off;
 } pc;
 
-shared vec4 s_e[128]; // up to rank = 512
+shared vec4 s_e[128];
 shared float s_red_v[64];
 shared uint s_red_i[64];
 
@@ -71,9 +63,8 @@ void main() {
 
     uint prev = (pc.step == 0u) ? pc.anchor_tok : io_u32[pc.tok_off + pc.step - 1u];
     uint n_groups = pc.rank >> 5u;
-    uint n_u4 = n_groups << 1u; // 2 uvec4 (32 i8) per group
+    uint n_u4 = n_groups << 1u;
 
-    // 1. Dequantize e = markov_w1[prev] into shared s_e
     uint w1_row_u4 = (pc.w1_qs_word_off >> 2u) + prev * n_u4;
     uint w1_sc_base = prev * n_groups;
     for (uint i = lid; i < n_u4; i += 64u) {
@@ -87,7 +78,6 @@ void main() {
     }
     barrier();
 
-    // 2. WG 0 computes confidence logit and probability for this step
     if (wg == 0u) {
         float acc = 0.0;
         for (uint i = lid; i < pc.hs; i += 64u) {
@@ -119,7 +109,6 @@ void main() {
         barrier();
     }
 
-    // 3. Fused base_logits[v] + dot(markov_w2[v], e) + Stage-1 argmax
     float best_v = -3.402823466e38;
     uint best_i = 0xFFFFFFFFu;
     uint w2_qs_base = pc.w2_qs_word_off >> 2u;

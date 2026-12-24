@@ -1,6 +1,3 @@
-// MTP drafters for Qwen3.5 and Gemma 4.
-// Part of aegon_dsp_skel.c, included there in order.
-
 static inline void dispatch_quant_q8(const float *x, uint32_t cols) {
     g_ctx.job_kind = JOB_KIND_QUANT_Q8;
     g_ctx.quant_job.src0     = x;
@@ -12,7 +9,6 @@ static inline void dispatch_quant_q8(const float *x, uint32_t cols) {
     dispatch_current_job();
 }
 
-// Fused 4-thread GLU + linear Q8 quantization: glu_mode 1 = SiLU(gate)*up, 2 = GeLU(gate)*up.
 static inline void dispatch_glu_quant_q8(const float *gate, const float *up, uint32_t cols, uint32_t glu_mode) {
     g_ctx.job_kind = JOB_KIND_QUANT_Q8;
     g_ctx.quant_job.src0     = gate;
@@ -78,7 +74,6 @@ static inline void hvx_scale_inplace_f32(float * __restrict dst, float scalar, u
     }
 }
 
-// Unified MTP GEMV dispatcher supporting Q4_G32 and Q8_G32 drafter trunks.
 static inline void mtp_dispatch_gemv(
     uint32_t mat_dtype, const uint8_t *qs, const uint16_t *sc, uint32_t rows, uint32_t cols, float *out
 ) {
@@ -89,7 +84,6 @@ static inline void mtp_dispatch_gemv(
     }
 }
 
-// Layout-flagged prefix shortlist GEMV for target Q4_G32 lm_head.
 static inline void mtp_dispatch_target_lm_head(
     const uint8_t *qs, const uint16_t *sc, uint32_t rows, uint32_t cols, uint32_t layout, float *out
 ) {
@@ -108,8 +102,6 @@ static inline void mtp_dispatch_gemm_b(
     dispatch_q4_gemm_b(qs, sc, rows, cols, batch, out);
 }
 
-// Append n_commit (tok, hidden) pairs into MTP's own Vhf KV cache starting at *io_kv_len.
-// Q4 batches up to MAX_PREFILL_B (32) pairs via dispatch_q4_gemm_b; Q8 runs B=1 (~0.22 ms/pair).
 __attribute__((noinline))
 static int mtp_qwen35_commit_pairs(
     const mtp_qwen35_desc_t *D,
@@ -135,8 +127,8 @@ static int mtp_qwen35_commit_pairs(
     const uint16_t *lm_sc = (const uint16_t *)(lm_qs + D->lm_head_sc_off);
     uint16_t *kv_k_hf     = (uint16_t *)(uintptr_t)D->kv_buf_va;
     uint16_t *kv_v_hf     = (uint16_t *)((uint8_t *)(uintptr_t)D->kv_buf_va + D->kv_v_off);
-    float *embed_tmp      = (float *)(g_l2_scratch +  0u * 1024u); // 16 KB
-    float *norm_tmp       = (float *)(g_l2_scratch + 16u * 1024u); // 16 KB
+    float *embed_tmp      = (float *)(g_l2_scratch +  0u * 1024u);
+    float *norm_tmp       = (float *)(g_l2_scratch + 16u * 1024u);
 
     uint32_t kv_len = *io_kv_len;
     if (kv_len + n_commit > kv_cap) return -3;
@@ -148,8 +140,6 @@ static int mtp_qwen35_commit_pairs(
             chunk = 1u;
         } else {
             if (chunk > MAX_PREFILL_B) chunk = MAX_PREFILL_B;
-            // Keep batched chunks even (split odd >1 into even + 1) so commit never invokes
-            // q4_2row_2560_2x3_loop's 10 KB stack frame on the 16 KB FastRPC server thread.
             if (chunk > 1u && (chunk & 1u) != 0u) chunk -= 1u;
         }
 
@@ -225,8 +215,6 @@ static int mtp_qwen35_commit_pairs(
     return 0;
 }
 
-// Run k_max autoregressive MTP draft steps inside its own noinline frame so op_mtp_qwen35's
-// caller frame stays tiny (~128 B) when invoking mtp_qwen35_commit_pairs -> dispatch_q4_gemm_b.
 __attribute__((noinline))
 static int mtp_qwen35_draft_steps(
     const mtp_qwen35_desc_t *D,
@@ -285,29 +273,27 @@ static int mtp_qwen35_draft_steps(
     float eps = D->rms_norm_eps;
     float attn_scale = 1.0f / dsp_sqrtf((float)hd);
 
-    // Static L1D+L2-cached scratchpad layout (720 KB <= 768 KB g_l2_scratch)
     uint8_t *vbase       = g_l2_scratch;
-    float *cur_h         = (float *)(vbase +   0u * 1024u); //  16 KB
-    float *nxt_h         = (float *)(vbase +  16u * 1024u); //  16 KB
-    float *embed_buf     = (float *)(vbase +  32u * 1024u); //  16 KB
-    float *concat_buf    = (float *)(vbase +  48u * 1024u); //  32 KB
-    float *x_buf         = (float *)(vbase +  80u * 1024u); //  16 KB
-    float *norm_tmp      = (float *)(vbase +  96u * 1024u); //  16 KB
-    float *q_gate_buf    = (float *)(vbase + 112u * 1024u); //  64 KB
-    float *q_buf         = (float *)(vbase + 176u * 1024u); //  32 KB
-    float *gate_attn_buf = (float *)(vbase + 208u * 1024u); //  32 KB
-    float *k_buf         = (float *)(vbase + 240u * 1024u); //  16 KB
-    float *v_buf         = (float *)(vbase + 256u * 1024u); //  16 KB
-    float *attn_out      = (float *)(vbase + 272u * 1024u); //  32 KB
-    float *o_buf         = (float *)(vbase + 304u * 1024u); //  16 KB
-    float *mlp_down      = (float *)(vbase + 320u * 1024u); //  16 KB
-    float *scores        = (float *)(vbase + 336u * 1024u); // 256 KB
-    float *mlp_gate      = (float *)(vbase + 592u * 1024u); //  64 KB
-    float *mlp_up        = (float *)(vbase + 656u * 1024u); //  64 KB
+    float *cur_h         = (float *)(vbase +   0u * 1024u);
+    float *nxt_h         = (float *)(vbase +  16u * 1024u);
+    float *embed_buf     = (float *)(vbase +  32u * 1024u);
+    float *concat_buf    = (float *)(vbase +  48u * 1024u);
+    float *x_buf         = (float *)(vbase +  80u * 1024u);
+    float *norm_tmp      = (float *)(vbase +  96u * 1024u);
+    float *q_gate_buf    = (float *)(vbase + 112u * 1024u);
+    float *q_buf         = (float *)(vbase + 176u * 1024u);
+    float *gate_attn_buf = (float *)(vbase + 208u * 1024u);
+    float *k_buf         = (float *)(vbase + 240u * 1024u);
+    float *v_buf         = (float *)(vbase + 256u * 1024u);
+    float *attn_out      = (float *)(vbase + 272u * 1024u);
+    float *o_buf         = (float *)(vbase + 304u * 1024u);
+    float *mlp_down      = (float *)(vbase + 320u * 1024u);
+    float *scores        = (float *)(vbase + 336u * 1024u);
+    float *mlp_gate      = (float *)(vbase + 592u * 1024u);
+    float *mlp_up        = (float *)(vbase + 656u * 1024u);
     _Static_assert(656u * 1024u + 64u * 1024u <= sizeof(g_l2_scratch), "Qwen3.5 MTP scratch exceeds g_l2_scratch");
     uint32_t is_q8       = (D->mat_dtype == MAT_DTYPE_Q8_G32) ? 1u : 0u;
 
-    // Shortlist logits buffer in g_prefill_l2 (4 MB, 128B aligned)
     float *prefix_logits = (float *)(g_prefill_l2 + 0u);
     size_t extra_off     = (((size_t)sl_n * sizeof(float)) + 127u) & ~127u;
     float *extra_logits  = (float *)(g_prefill_l2 + extra_off);
@@ -326,7 +312,6 @@ static int mtp_qwen35_draft_steps(
 
         uint64_t tl0 = read_utimer();
 
-        // 1. Dequantize tied target embedding + Pre-FC RMSNorms -> FC
         mtp_dequant_q4_target_row(lm_qs, lm_sc, tok, hs, D->lm_head_layout, 1.0f, embed_buf);
         thread_handoff_sync();
         dsp_rmsnorm(embed_buf, pre_fc_e, hs, eps, concat_buf);
@@ -335,7 +320,6 @@ static int mtp_qwen35_draft_steps(
         else       dispatch_quant_act(concat_buf, 2u * hs);
         mtp_dispatch_gemv(D->mat_dtype, fc_qs, fc_sc, hs, 2u * hs, x_buf);
 
-        // 2. Input RMSNorm + Q/K/V projections
         if (is_q8) {
             dsp_rmsnorm(x_buf, input_ln, hs, eps, norm_tmp);
             dispatch_quant_q8(norm_tmp, hs);
@@ -346,7 +330,6 @@ static int mtp_qwen35_draft_steps(
         mtp_dispatch_gemv(D->mat_dtype, k_qs, k_sc, kv_dim,     hs, k_buf);
         mtp_dispatch_gemv(D->mat_dtype, v_qs, v_sc, kv_dim,     hs, v_buf);
 
-        // 3. Q/K RMSNorm + partial RoPE + Vhf KV append at slot kv_len
         const float *cos_t = rope_cs + (size_t)step * 128u;
         const float *sin_t = cos_t + 64u;
         for (uint32_t head = 0u; head < n_heads; head++) {
@@ -373,7 +356,6 @@ static int mtp_qwen35_draft_steps(
         }
         kv_len += 1u;
 
-        // 4. 4-HVX Head-Major GQA Attention (F16 or Q8) + sigmoid output gate
         g_ctx.job_kind = JOB_KIND_ATTN;
         g_ctx.attn_job.q_buf       = q_buf;
         g_ctx.attn_job.kv_k_base   = (const float *)kv_k_hf;
@@ -394,7 +376,6 @@ static int mtp_qwen35_draft_steps(
         g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
 
-        // 5. O projection + residual + post_attn_ln + quant
         if (is_q8) {
             dispatch_quant_q8(attn_out, q_dim);
             mtp_dispatch_gemv(MAT_DTYPE_Q8_G32, o_qs, o_sc, hs, q_dim, o_buf);
@@ -407,7 +388,6 @@ static int mtp_qwen35_draft_steps(
             dispatch_norm_res_quant_ex(x_buf, o_buf, NULL, post_ln, NULL, eps, 1.0f, hs, QMASK_Q4, 0u);
         }
 
-        // 6. SwiGLU MLP -> down -> final mtp.norm + Q4 quant for target lm_head
         if (is_q8) {
             mtp_dispatch_gemv(MAT_DTYPE_Q8_G32, gate_qs, gate_sc, inter, hs, mlp_gate);
             mtp_dispatch_gemv(MAT_DTYPE_Q8_G32, up_qs,   up_sc,   inter, hs, mlp_up);
@@ -427,8 +407,6 @@ static int mtp_qwen35_draft_steps(
         uint64_t th0 = read_utimer();
         layer_ticks += th0 - tl0;
 
-        // 7. Shortlist target lm_head GEMV [0..sl_n) + optional gathered extra_ids
-        //    (nxt_h is already quantized in g_ctx.x_lo/x_hi or g_ctx.xb_lohi_st_vtcm!)
         mtp_dispatch_target_lm_head(lm_qs, lm_sc, sl_n, hs, D->lm_head_layout, prefix_logits);
         if (n_extra > 0u) {
             g_ctx.job_kind                 = JOB_KIND_Q4_GATHER_ROWS;
@@ -446,7 +424,6 @@ static int mtp_qwen35_draft_steps(
         uint64_t tr0 = read_utimer();
         head_ticks += tr0 - th0;
 
-        // 8. 4-thread shortlist argmax + softmax top-1 probability (d > -20.0f)
         g_ctx.job_kind = JOB_KIND_MTP_SHORTLIST_STATS;
         g_ctx.mtp_stats_job.vals     = prefix_logits;
         g_ctx.mtp_stats_job.count    = sl_n;
@@ -521,15 +498,6 @@ static int mtp_qwen35_draft_steps(
     return 0;
 }
 
-// Method 31: Unified Hexagon NPU MTP drafter dispatcher (sub-op in first u32 of in[0]).
-// Qwen3.5 sub-ops (MTP_SUBOP_QWEN35_COMMIT = 1, MTP_SUBOP_QWEN35_DRAFT = 2):
-//   in[0]: mtp_qwen35_desc_t (200 B)
-//   in[1]: commit_tokens[n_commit] (u32, or 4 B dummy when n_commit == 0)
-//   in[2]: commit_hiddens[n_commit * H] (+ last_hidden[H] for DRAFT)
-//   in[3]: rope_cs[(n_commit + k_max) * 128] (f32: [cos[0..64], sin[0..64]] per step)
-//   in[4]: extra_ids[n_extra] (u32, or 4 B dummy when n_extra == 0)
-//   out[0]: mtp_draft_out_t (136 B)
-//   out[1]: uint64_t[8] stats { cycles, total_ticks, commit_ticks, layer_ticks, head_ticks, reduce_ticks, produced, 0 }
 __attribute__((noinline))
 static int op_mtp_qwen35(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 5u || n_out < 2u) return -1;
@@ -647,15 +615,6 @@ done:
     return 0;
 }
 
-// Method 31 sub-op 3 (MTP_SUBOP_Q8_BENCH): Q8_G32 HVX kernel gate benchmark & oracle.
-//   in[0]: uint32_t[14] { subop(3), mode(0..5), rows, cols, pool_va, sc_off, mat_stride, num_pool,
-//                         iters, udma_mode, n_clusters, total_clusters, slot0, quant_each }
-//          mode 0 = GEMV l2fetch, 1 = GEMV UDMA, 2 = GEMV single-row HVX ref oracle,
-//          mode 3 = Cluster256 l2fetch, 4 = Cluster256 UDMA, 5 = Cluster256 single-row HVX ref oracle
-//   in[1]: x[cols] (f32)
-//   in[2]: cluster_ids[n_clusters] (u32, or 4 B dummy)
-//   out[0]: y_out[out_rows] (f32)
-//   out[1]: uint64_t[8] { cycles, utimer_ticks, total_weight_bytes, udma_packed, canary_bad, 0, 0, 0 }
 __attribute__((noinline))
 static int op_mtp_q8_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3u || n_out < 2u) return -1;
@@ -706,7 +665,6 @@ static int op_mtp_q8_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     int locked = hvx_enter();
 
-    // Quantize activation once up-front (or per iteration if quant_each != 0)
     g_ctx.job_kind = JOB_KIND_QUANT_Q8;
     g_ctx.quant_job.src0 = x_in;
     g_ctx.quant_job.src1 = NULL;
@@ -820,7 +778,6 @@ static int op_mtp_q8_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Select top-K centroids from cent_scores[0..n_cent) into out_ids[0..k_cent) using L2 scratch (0 stack).
 static inline void mtp_gemma4_select_top_k(
     const float *cent_scores, uint32_t n_cent, uint32_t k_cent,
     uint32_t *out_ids, uint32_t *tmp_keys
@@ -852,7 +809,6 @@ static inline void mtp_gemma4_select_top_k(
         if (key < min_key || (key == min_key && c >= min_id)) continue;
         out_ids[min_pos]  = c;
         tmp_keys[min_pos] = key;
-        // Recompute new minimum in [0..k_cent) (k_cent == 32 => ~32 cycles)
         uint32_t nm_pos = 0u;
         uint32_t nm_key = tmp_keys[0];
         uint32_t nm_id  = out_ids[0];
@@ -871,7 +827,6 @@ static inline void mtp_gemma4_select_top_k(
     }
 }
 
-// Run k_max Gemma 4 Assistant draft steps in ONE FastRPC call using target KV & embeddings in place.
 __attribute__((noinline))
 static int mtp_gemma4_draft_steps(
     const mtp_gemma4_desc_t *D,
@@ -917,8 +872,6 @@ static int mtp_gemma4_draft_steps(
     const uint16_t *fl_k_hf = (const uint16_t *)(kv_base + D->fl_k_off);
     const uint16_t *fl_v_hf = (const uint16_t *)(kv_base + D->fl_v_off);
 
-    // Precomputed RoPE tables for constant position_id = kv_len:
-    // [cos_s(hd_s/2), sin_s(hd_s/2), cos_f(hd_f/2), sin_f(hd_f/2)]
     uint32_t half_s = hd_s >> 1;
     uint32_t half_f = hd_f >> 1;
     const float *cos_s = rope_cs;
@@ -926,23 +879,22 @@ static int mtp_gemma4_draft_steps(
     const float *cos_f = sin_s + half_s;
     const float *sin_f = cos_f + half_f;
 
-    // Static L1D+L2-cached scratchpad layout (512 KB <= 768 KB g_l2_scratch)
     uint8_t *vbase        = g_l2_scratch;
-    float    *cur_h       = (float    *)(vbase +   0u * 1024u); //  16 KB (bh <= 4096)
-    float    *concat_buf  = (float    *)(vbase +  16u * 1024u); //  32 KB (2*bh <= 8192)
-    float    *h_buf       = (float    *)(vbase +  48u * 1024u); //   4 KB (h <= 1024)
-    float    *norm_buf    = (float    *)(vbase +  52u * 1024u); //   4 KB (h <= 1024)
-    float    *q_buf       = (float    *)(vbase +  56u * 1024u); //  16 KB (q_dim <= 4096)
-    float    *attn_out    = (float    *)(vbase +  72u * 1024u); //  16 KB (q_dim <= 4096)
-    float    *o_buf       = (float    *)(vbase +  88u * 1024u); //   4 KB (h <= 1024)
-    float    *gate_buf    = (float    *)(vbase +  92u * 1024u); //  16 KB (inter <= 4096)
-    float    *up_buf      = (float    *)(vbase + 108u * 1024u); //  16 KB (inter <= 4096)
-    float    *down_buf    = (float    *)(vbase + 124u * 1024u); //   4 KB (h <= 1024)
-    float    *cent_scores = (float    *)(vbase + 128u * 1024u); //  32 KB (num_centroids <= 8192)
-    uint32_t *cluster_ids = (uint32_t *)(vbase + 160u * 1024u); //   4 KB (top_k <= 1024)
-    uint32_t *cluster_tmp = (uint32_t *)(vbase + 164u * 1024u); //   4 KB (top_k <= 1024)
-    float    *cand_logits = (float    *)(vbase + 168u * 1024u); //  64 KB (<= 16384 candidates)
-    float    *scores      = (float    *)(vbase + 256u * 1024u); // 256 KB (4 * 16384 floats)
+    float    *cur_h       = (float    *)(vbase +   0u * 1024u);
+    float    *concat_buf  = (float    *)(vbase +  16u * 1024u);
+    float    *h_buf       = (float    *)(vbase +  48u * 1024u);
+    float    *norm_buf    = (float    *)(vbase +  52u * 1024u);
+    float    *q_buf       = (float    *)(vbase +  56u * 1024u);
+    float    *attn_out    = (float    *)(vbase +  72u * 1024u);
+    float    *o_buf       = (float    *)(vbase +  88u * 1024u);
+    float    *gate_buf    = (float    *)(vbase +  92u * 1024u);
+    float    *up_buf      = (float    *)(vbase + 108u * 1024u);
+    float    *down_buf    = (float    *)(vbase + 124u * 1024u);
+    float    *cent_scores = (float    *)(vbase + 128u * 1024u);
+    uint32_t *cluster_ids = (uint32_t *)(vbase + 160u * 1024u);
+    uint32_t *cluster_tmp = (uint32_t *)(vbase + 164u * 1024u);
+    float    *cand_logits = (float    *)(vbase + 168u * 1024u);
+    float    *scores      = (float    *)(vbase + 256u * 1024u);
     _Static_assert(256u * 1024u + 256u * 1024u <= sizeof(g_l2_scratch), "Gemma 4 MTP scratch exceeds g_l2_scratch");
 
     if (!D->use_ordered_embeddings) {
@@ -965,20 +917,17 @@ static int mtp_gemma4_draft_steps(
 
         uint64_t t_step0 = read_utimer();
 
-        // 1. Target embedding row * sqrt(bh) concatenated with cur_h -> pre_projection -> h_buf[h]
         mtp_dequant_q4_target_row(lm_qs, lm_sc, tok, bh, D->lm_head_layout, D->embed_scale, concat_buf);
         __builtin_memcpy(concat_buf + bh, cur_h, (size_t)bh * sizeof(float));
         thread_handoff_sync();
         dispatch_quant_q8(concat_buf, 2u * bh);
         dispatch_q8_gemv_maybe_udma(pre_qs, pre_sc, h, 2u * bh, h_buf);
 
-        // 2. Four Q-only KV-shared cross-attention decoder layers
         for (uint32_t li = 0u; li < n_lay; li++) {
             const mtp_gemma4_layer_desc_t *L = &D->layers[li];
             uint32_t hd    = L->head_dim;
             uint32_t q_dim = n_heads * hd;
 
-            // Attention Q projection + q_norm + RoPE
             dsp_rmsnorm(h_buf, (const float *)(slab + L->in_ln_off), h, eps, norm_buf);
             dispatch_quant_q8(norm_buf, h);
             dispatch_q8_gemv_maybe_udma(slab + L->q_qs_off, (const uint16_t *)(slab + L->q_sc_off), q_dim, h, q_buf);
@@ -992,7 +941,6 @@ static int mtp_gemma4_draft_steps(
                 hvx_rope_head(qh, hd, cos_t, sin_t);
             }
 
-            // Cross-attention over target's live committed Vhf KV cache (scaling = 1.0)
             uint64_t ta0 = read_utimer();
             uint32_t seq_len   = L->is_sliding ? sw_seq   : kv_len;
             uint32_t start_pos = L->is_sliding ? sw_start : 0u;
@@ -1021,13 +969,11 @@ static int mtp_gemma4_draft_steps(
             }
             attn_ticks += read_utimer() - ta0;
 
-            // O projection + post_attn_norm + residual add
             dispatch_quant_q8(attn_out, q_dim);
             dispatch_q8_gemv_maybe_udma(slab + L->o_qs_off, (const uint16_t *)(slab + L->o_sc_off), h, q_dim, o_buf);
             dsp_rmsnorm(o_buf, (const float *)(slab + L->post_attn_ln_off), h, eps, norm_buf);
             hvx_add_inplace_f32(h_buf, norm_buf, h);
 
-            // GeGLU MLP + post_ffn_norm + residual add
             dsp_rmsnorm(h_buf, (const float *)(slab + L->pre_ffn_ln_off), h, eps, norm_buf);
             dispatch_quant_q8(norm_buf, h);
             dispatch_q8_gemv_maybe_udma(slab + L->gate_qs_off, (const uint16_t *)(slab + L->gate_sc_off), inter, h, gate_buf);
@@ -1042,14 +988,12 @@ static int mtp_gemma4_draft_steps(
             }
         }
 
-        // 3. Final RMSNorm -> quantize draft_hidden once for centroids, head, and post_projection
         dsp_rmsnorm(h_buf, final_nw, h, eps, norm_buf);
         dispatch_quant_q8(norm_buf, h);
 
         uint64_t th0 = read_utimer();
         trunk_ticks += (th0 - t_step0);
 
-        // 4. Clustered (or full) head GEMV
         uint32_t n_cand = 0u;
         uint32_t k_cent = 0u;
         if (D->use_ordered_embeddings) {
@@ -1069,7 +1013,6 @@ static int mtp_gemma4_draft_steps(
         uint64_t tr0 = read_utimer();
         head_ticks += (tr0 - th0);
 
-        // 5. Argmax (tie-break: lowest token ID) + top-1 softmax probability (d > -20.0f)
         uint32_t best_tok  = 0u;
         uint32_t best_bits = 0xff800000u;
         uint32_t best_key  = 0u;
@@ -1114,7 +1057,6 @@ static int mtp_gemma4_draft_steps(
             break;
         }
 
-        // 6. post_projection into cur_h for next autoregressive step (norm_buf is still quantized in g_ctx.x_q8!)
         uint64_t tp0 = read_utimer();
         dispatch_q8_gemv_maybe_udma(post_qs, post_sc, bh, h, cur_h);
         trunk_ticks += (read_utimer() - tp0);
@@ -1129,12 +1071,6 @@ static int mtp_gemma4_draft_steps(
     return 0;
 }
 
-// Method 31 sub-op 4 (MTP_SUBOP_GEMMA4_DRAFT): Gemma 4 Assistant K-token draft in ONE FastRPC call.
-//   in[0]: mtp_gemma4_desc_t (752 B)
-//   in[1]: last_hidden[backbone_hidden_size] (f32)
-//   in[2]: rope_cs[head_dim + global_head_dim] (f32: cos_s, sin_s, cos_f, sin_f for position_id = kv_len)
-//   out[0]: mtp_draft_out_t (136 B)
-//   out[1]: uint64_t[8] stats { cycles, total_ticks, trunk_ticks, attn_ticks, head_ticks, reduce_ticks, produced, 0 }
 __attribute__((noinline))
 static int op_mtp_gemma4(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3u || n_out < 2u) return -1;

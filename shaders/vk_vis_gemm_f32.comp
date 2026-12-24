@@ -1,8 +1,5 @@
 #version 450
 
-// Tiled 64x64x16 outer-product FP32 vision GEMM: Y[M, N] = X[M, K] * W[N, K]^T.
-// Weights stay packed F16 (uvec4 = 8 halves) in global memory; unpacked to FP32 in shared memory.
-// 128 threads (16x8), 8x4 micro-tile per thread with vec4 shared loads (3 LDS.128 -> 32 FMAs per k).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 w_slab[]; };
@@ -14,19 +11,18 @@ layout(push_constant) uniform Push {
     uint M;
     uint N;
     uint K;
-    uint w_row_u4;   // (K + 7) / 8, zero-padded per row
-    uint w_u4_off;   // offset into w_slab in uvec4 units
-    uint x_v4_off;   // offset into x_buf in vec4 units
-    uint y_f32_off;  // offset into y_buf in f32 units
-    uint b_f32_off;  // offset into param_buf in f32 units
-    uint flags;      // 1=bias, 2=clamp_in, 4=clamp_out, 8=add_to_y, 16=gelu_tanh, 32=gelu_erf
+    uint w_row_u4;
+    uint w_u4_off;
+    uint x_v4_off;
+    uint y_f32_off;
+    uint b_f32_off;
+    uint flags;
     float in_min;
     float in_max;
     float out_min;
     float out_max;
 } pc;
 
-// Padded to 17 vec4s (68 floats) per K row for bank-conflict-free 128-bit vector reads.
 shared vec4 s_w[16][17];
 shared vec4 s_x[16][17];
 
@@ -79,8 +75,8 @@ void store_row(uint row, vec4 acc, uint c0, vec4 bias, bool add_y) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint tx = lid & 15u;          // 0..15 -> 4 consecutive cols tx*4 + 0..3
-    uint ty = lid >> 4u;          // 0..7  -> 8 rows: ty*4 + 0..3 and 32 + ty*4 + 0..3
+    uint tx = lid & 15u;
+    uint ty = lid >> 4u;
     uint n_base = gl_WorkGroupID.x * 64u;
     uint m_base = gl_WorkGroupID.y * 64u;
     if (n_base >= pc.N || m_base >= pc.M) return;
@@ -88,14 +84,14 @@ void main() {
     uint x_row_v4 = pc.K >> 2u;
     bool clamp_in = (pc.flags & 2u) != 0u;
 
-    uint wn = lid >> 1u;          // 0..63
-    uint wk = lid & 1u;           // 0..1
+    uint wn = lid >> 1u;
+    uint wk = lid & 1u;
     uint wn_v4 = wn >> 2u;
     uint wn_ln = wn & 3u;
     uint g_n_load = n_base + wn;
 
-    uint xm = lid >> 2u;          // 0..31 (loaded twice: +0, +32)
-    uint xk = lid & 3u;           // 0..3
+    uint xm = lid >> 2u;
+    uint xk = lid & 3u;
     uint xm_v4 = xm >> 2u;
     uint xm_ln = xm & 3u;
 

@@ -1,18 +1,3 @@
-// Host HVX-emulated verification harness for the production Hexagon DSP skeleton
-// (`dsp/aegon_dsp/aegon_dsp_skel.c`), covering GqaDense (`ModelArch::GqaDense`) and
-// Qwen3.5 hybrid parity:
-//   - Production hvx_rope_head (rotary_dim=64, 128), hvx_store_f32_as_vhf (hd=64, 128, 256),
-//     optional sigmoid output gate
-//   - Production run_attn_slice / run_attn_batch_slice / hvx_attn_gqa_fp16 across all target
-//     head ratios (40/8 G=5, 32/8 G=4, 16/2 G=8, 32/2 G=16), uneven 4-thread head counts,
-//     custom attention_scale, g_sz=1/2/4/5 bit-exactness, and causal batch vs sequential
-//   - Production Method 7 & Method 12 full-attention slabs across all 4 (qk_norm, gated_attention)
-//     combinations x head_dim={64, 128}, ssm_* == 0, B=2..4 verify & prefill vs sequential 0-bit exact
-//   - Production target model layer shapes (MiniCPM5-2B, Granite 3B, Granite 8B incl. B=32 L2
-//     overlay fit, MiniCPM5-15B) with striped Q4 & striped Q3 weights
-//   - Production Method 18 restore no-op (ssm_* == 0) & Method 29 one-call step (B=1 & B=4, MAP_32BIT)
-//   - Production Qwen3.5 hybrid slab (DeltaNet + FullAttn, hd=256) + Method 18 snapshot restore parity
-
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,9 +168,6 @@ static void ref_attn_gqa_vhf(
     free(scores); free(k_tmp); free(v_tmp);
 }
 
-// ============================================================================
-// Quantized matrix builders (Q4_G32 & Q3_G32 SoA + exact Rust stripe layouts)
-// ============================================================================
 static size_t q4_soa_bytes(uint32_t rows, uint32_t cols, uint32_t *sc_off_out) {
     size_t qs_bytes = (size_t)rows * (cols >> 1);
     size_t sc_off = align_up_sz(qs_bytes, 128u);
@@ -233,7 +215,6 @@ static void fill_q3_soa(uint8_t *buf, uint32_t rows, uint32_t cols, rng_t *r, fl
     }
 }
 
-// Mirrors Rust `q4_stripe_rearrange_in_place` exactly.
 static void host_q4_stripe_rearrange(uint8_t *mat, uint32_t rows, uint32_t cols) {
     uint32_t q_stride = cols >> 1;
     uint32_t n_hvx = cols >> 8;
@@ -260,7 +241,6 @@ static void host_q4_stripe_rearrange(uint8_t *mat, uint32_t rows, uint32_t cols)
     }
 }
 
-// Mirrors Rust `q3_stripe_rearrange_in_place` exactly.
 static void host_q3_stripe_rearrange(uint8_t *mat, uint32_t rows, uint32_t cols) {
     uint32_t hi_off = 0u;
     q3_soa_bytes(rows, cols, &hi_off, NULL);
@@ -300,7 +280,6 @@ static void host_q3_stripe_rearrange(uint8_t *mat, uint32_t rows, uint32_t cols)
     }
 }
 
-// Plain C scalar dequantized f32 GEMV for Q4_G32 (handles both plain and striped layouts!)
 static void ref_q4_gemv(
     const uint8_t *qs, const uint16_t *sc, uint32_t rows, uint32_t cols, uint32_t striped,
     const float *x, float *y
@@ -348,7 +327,6 @@ static void ref_q4_gemv(
     free(unstriped_row);
 }
 
-// Plain C scalar dequantized f32 GEMV for Q3_G32 (handles both plain and striped layouts!)
 static void ref_q3_gemv(
     const uint8_t *lo2, const uint8_t *hi1, const uint16_t *sc,
     uint32_t rows, uint32_t cols, uint32_t striped,
@@ -494,9 +472,6 @@ static void dsp_shutdown_host(void) {
     aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(5, 0, 0), pra);
 }
 
-// ============================================================================
-// Plain C scalar reference oracle for a Qwen3.5 / GqaDense slab (1 token)
-// ============================================================================
 static void ref_run_qwen35_slab_b1(
     const uint8_t *slab,
     const qwen35_slab_desc_t *sd,
@@ -557,7 +532,6 @@ static void ref_run_qwen35_slab_b1(
                 alpha[r] = (float)sa;
                 beta_raw[r] = (float)sb;
             }
-            // Conv1D k=4 + SiLU
             float *hist = (float *)(state_buf + L->state_conv_off);
             const float *cw = (const float *)(slab + L->ssm_conv1d_off);
             for (uint32_t c = 0u; c < qkv_dim; c++) {
@@ -572,7 +546,6 @@ static void ref_run_qwen35_slab_b1(
                 hist[1u * qkv_dim + c] = h2;
                 hist[2u * qkv_dim + c] = x3;
             }
-            // DeltaNet recurrence
             const float *ssm_a = (const float *)(slab + L->ssm_a_off);
             const float *ssm_dt = (const float *)(slab + L->ssm_dt_bias_off);
             const float *ssm_nw = (const float *)(slab + L->ssm_norm_off);
@@ -661,9 +634,6 @@ static void ref_run_qwen35_slab_b1(
     free(mlp_g); free(mlp_u); free(mlp_o);
 }
 
-// ============================================================================
-// Synthetic slab builder (mirrors Rust Qwen35HexagonModel::load slab packing)
-// ============================================================================
 typedef struct {
     uint8_t *slab;
     size_t slab_bytes;
@@ -707,7 +677,6 @@ static synth_slab_t build_synth_slab(
     uint32_t qkv_dim = 2u * qk_dim + ssm_inner;
     uint32_t ssm_dv = ssm_vh ? (ssm_inner / ssm_vh) : 0u;
 
-    // Reserve offset 0..127 with NaN poison so any accidental read of offset 0 (e.g. q_norm_off when !qk_norm) blows up!
     size_t cursor = 128u;
     size_t st_cursor = 0u;
     size_t snap_cursor = 0u;
@@ -759,7 +728,6 @@ static synth_slab_t build_synth_slab(
         cursor += (size_t)(count_) * 4u; \
     } while (0)
 
-    // Pass 1: measure slab + state + snapshot layout
     for (uint32_t li = 0u; li < num_layers; li++) {
         qwen35_layer_desc_t *L = &S.desc.layers[li];
         uint32_t is_full = ((li + 1u) % full_attn_interval == 0u) ? 1u : 0u;
@@ -824,7 +792,6 @@ static synth_slab_t build_synth_slab(
     S.snap_stride = align_up_sz(snap_cursor, 128u);
     S.slab = use_low32 ? (uint8_t *)xalloc_low32(S.slab_bytes) : (uint8_t *)xalloc_aligned(4096u, S.slab_bytes);
 
-    // Poison offset 0..127 with signaling NaNs so any stray read of q_norm_off=0 fails loudly.
     uint32_t *poison = (uint32_t *)S.slab;
     for (uint32_t i = 0u; i < 32u; i++) poison[i] = 0x7fc00001u;
 
@@ -933,9 +900,6 @@ static int invoke_m12(
     return aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(12, 4, 3), pra);
 }
 
-// ============================================================================
-// Suite 1: RoPE (rot=64 & 128), Vhf KV pack (hd=64, 128, 256), Gate on/off
-// ============================================================================
 static int test_rope_gate(void) {
     rng_t r = { 0x1001ULL };
     const uint32_t rope_cases[][2] = { { 64u, 64u }, { 128u, 64u }, { 128u, 128u }, { 256u, 64u } };
@@ -956,10 +920,8 @@ static int test_rope_gate(void) {
             fprintf(stderr, "RoPE FAIL hd=%u rot=%u max_abs=%g\n", hd, rot, ma);
             return 1;
         }
-        // Verify unrotated tail is bit-exact untouched
         if (rot < hd && check_bit_exact_f32(v_ref + rot, v_dsp + rot, hd - rot, "RoPE tail") != 0) return 1;
 
-        // Verify hvx_store_f32_as_vhf lane layout for hd = 64, 128, 256
         uint16_t *vhf = (uint16_t *)xalloc_aligned(128u, hd * 2u);
         hvx_store_f32_as_vhf(v_dsp, vhf, hd);
         for (uint32_t blk = 0u; blk < (hd >> 6); blk++) {
@@ -975,7 +937,6 @@ static int test_rope_gate(void) {
         free(vhf); free(v_dsp); free(v_ref);
     }
 
-    // Verify gate on vs gate off in hvx_attn_gqa_fp16 for hd = 64 and hd = 128
     const uint32_t hds[2] = { 64u, 128u };
     for (uint32_t hi = 0u; hi < 2u; hi++) {
         uint32_t hd = hds[hi];
@@ -1014,9 +975,6 @@ static int test_rope_gate(void) {
     return 0;
 }
 
-// ============================================================================
-// Suite 2: Attention kernels (all head ratios, uneven splits, custom scale, g_sz exactness, B=4 causal)
-// ============================================================================
 static int test_attn_kernels(void) {
     rng_t r = { 0x2002ULL };
     typedef struct {
@@ -1058,7 +1016,6 @@ static int test_attn_kernels(void) {
         uint16_t *kv_v = (uint16_t *)xalloc_aligned(128u, (size_t)C->n_kv * kv_cap * C->hd * 2u);
         float *tmp = (float *)xalloc_aligned(128u, C->hd * 4u);
 
-        // Use deterministic seed for cases 0 and 1 so we can check attention_scale sensitivity
         rng_t rc = (ci == 0u || ci == 1u) ? (rng_t){ 0x55AA55AAULL } : r;
         for (uint32_t i = 0u; i < batch * q_dim; i++) q_b[i] = rng_f32(&rc, 1.5f);
         if (g_b) for (uint32_t i = 0u; i < batch * q_dim; i++) g_b[i] = rng_f32(&rc, 2.5f);
@@ -1072,7 +1029,6 @@ static int test_attn_kernels(void) {
         }
         if (ci != 0u && ci != 1u) r = rc;
 
-        // 1. Sequential B=1 run_attn_slice via 4-thread dispatch + reference oracle
         for (uint32_t t = 0u; t < batch; t++) {
             uint32_t seq_t = pos0 + t + 1u;
             g_ctx.job_kind = JOB_KIND_ATTN;
@@ -1109,7 +1065,6 @@ static int test_attn_kernels(void) {
             return 10;
         }
 
-        // 2. Batched causal run_attn_batch_slice (B=4) vs sequential B=1: 0-BIT EXACT!
         g_ctx.job_kind = JOB_KIND_ATTN_B;
         g_ctx.attn_job.q_buf = q_b;
         g_ctx.attn_job.kv_k_base = (const float *)kv_k;
@@ -1150,7 +1105,6 @@ static int test_attn_kernels(void) {
         free(kv_k); free(kv_v); free(tmp);
     }
 
-    // 3. Direct g_sz=1 vs g_sz=2 vs g_sz=4 vs g_sz=5 0-BIT EXACT check on hd=64 & hd=128
     const uint32_t gsz_hds[2] = { 64u, 128u };
     for (uint32_t hi = 0u; hi < 2u; hi++) {
         uint32_t hd = gsz_hds[hi];
@@ -1190,9 +1144,6 @@ static int test_attn_kernels(void) {
     return 0;
 }
 
-// ============================================================================
-// Suite 3: Full-attention slabs across all 4 (qk_norm, gated_attention) x hd={64,128}
-// ============================================================================
 static int test_full_slab_flags(void) {
     rng_t r = { 0x3003ULL };
     const uint32_t hds[2] = { 64u, 128u };
@@ -1201,7 +1152,7 @@ static int test_full_slab_flags(void) {
     for (uint32_t hi = 0u; hi < 2u; hi++) {
         uint32_t hd = hds[hi];
         uint32_t hs = 512u, inter = 1024u;
-        uint32_t n_heads = (hd == 64u) ? 8u : 4u; // q_dim = 512
+        uint32_t n_heads = (hd == 64u) ? 8u : 4u;
         uint32_t n_kv = 2u;
         uint32_t kv_cap = 32u;
         float scale = (hd == 64u) ? (1.0f / 64.0f) : (1.0f / 128.0f);
@@ -1220,7 +1171,6 @@ static int test_full_slab_flags(void) {
                 ref_fill_rope_aux(aux + (size_t)t * 128u, hd, 1000000.0f, t);
             }
 
-            // 1. Sequential Method 7 + Plain C scalar reference oracle
             float *h_seq = (float *)xalloc_aligned(128u, (size_t)n_toks * hs * 4u);
             float *h_ref = (float *)xalloc_aligned(128u, (size_t)n_toks * hs * 4u);
             uint8_t *st_seq = (uint8_t *)xalloc_aligned(4096u, S.state_bytes);
@@ -1243,7 +1193,6 @@ static int test_full_slab_flags(void) {
                 return 21;
             }
 
-            // 2. Full prefill Method 12 (B=6) vs sequential Method 7: 0-BIT EXACT!
             float *h_pf = (float *)xalloc_aligned(128u, (size_t)n_toks * hs * 4u);
             uint8_t *st_pf = (uint8_t *)xalloc_aligned(4096u, S.state_bytes);
             {
@@ -1257,7 +1206,6 @@ static int test_full_slab_flags(void) {
                 if (check_bit_exact_bytes(st_seq, st_pf, S.state_bytes, lbl) != 0) return 24;
             }
 
-            // 3. Verify Method 12 (B=2, B=3, B=4 after 2 sequential tokens) vs sequential Method 7: 0-BIT EXACT!
             for (uint32_t vb = 2u; vb <= 4u; vb++) {
                 float *h_ver = (float *)xalloc_aligned(128u, (size_t)vb * hs * 4u);
                 uint8_t *st_ver = (uint8_t *)xalloc_aligned(4096u, S.state_bytes);
@@ -1288,9 +1236,6 @@ static int test_full_slab_flags(void) {
     return 0;
 }
 
-// ============================================================================
-// Suite 4: All 4 real target model layer shapes (striped Q4/Q3 + Granite 8B B=32 L2 overlay fit!)
-// ============================================================================
 static int test_target_shapes_and_striped(void) {
     rng_t r = { 0x4004ULL };
     typedef struct {
@@ -1315,7 +1260,6 @@ static int test_target_shapes_and_striped(void) {
             C->use_q3, 1u, 0u, 0x4100ULL + ci
         );
 
-        // Verify striped bits were actually set for eligible matrices!
         uint32_t md = S.desc.layers[0].mat_dtypes;
         if ((md & MAT_STRIPE_MASK_ALL) == 0u) {
             fprintf(stderr, "SHAPE [%s] expected striped matrices, got mat_dtypes=0x%08x\n", C->name, md);
@@ -1331,7 +1275,6 @@ static int test_target_shapes_and_striped(void) {
             ref_fill_rope_aux(aux + (size_t)t * 128u, C->rot, 1000000.0f, t);
         }
 
-        // Sequential Method 7 for 4 tokens + plain C oracle on token 0 & token 3
         float *h_seq = (float *)xalloc_aligned(128u, (size_t)seq_n * C->hs * 4u);
         float *h_ref = (float *)xalloc_aligned(128u, (size_t)seq_n * C->hs * 4u);
         uint8_t *st_seq = (uint8_t *)xalloc_aligned(4096u, S.state_bytes);
@@ -1351,7 +1294,6 @@ static int test_target_shapes_and_striped(void) {
             return 32;
         }
 
-        // B=4 verify Method 12 vs sequential Method 7: 0-BIT EXACT!
         float *h_ver = (float *)xalloc_aligned(128u, (size_t)seq_n * C->hs * 4u);
         uint8_t *st_ver = (uint8_t *)xalloc_aligned(4096u, S.state_bytes);
         {
@@ -1362,8 +1304,6 @@ static int test_target_shapes_and_striped(void) {
             if (check_bit_exact_bytes(st_seq, st_ver, S.state_bytes, C->name) != 0) return 35;
         }
 
-        // Prefill Method 12 at prefill_b (including B=32 for Granite 8B hs=4096 inter=12800!):
-        // First 4 tokens must match sequential Method 7 0-BIT EXACT!
         float *h_pf = (float *)xalloc_aligned(128u, (size_t)C->prefill_b * C->hs * 4u);
         uint8_t *st_pf = (uint8_t *)xalloc_aligned(4096u, S.state_bytes);
         {
@@ -1381,11 +1321,7 @@ static int test_target_shapes_and_striped(void) {
     return 0;
 }
 
-// ============================================================================
-// Suite 5: Method 18 restore no-op (ssm=0) & Method 29 one-call step (B=1 & B=4, MAP_32BIT)
-// ============================================================================
 static int test_method29_and_restore(void) {
-    // 1. Method 18 restore with num_entries=0, snap_slot_dsp_va=0 must return 0 cleanly!
     {
         qwen35_restore_desc_t rdesc;
         memset(&rdesc, 0, sizeof(rdesc));
@@ -1403,16 +1339,13 @@ static int test_method29_and_restore(void) {
         }
     }
 
-    // 2. Method 29 one-call step on a 2-slab (4-layer) pure-GQA model with MAP_32BIT pointers
     rng_t r = { 0x5005ULL };
     const uint32_t hs = 2048u, inter = 2048u, n_heads = 16u, n_kv = 2u, hd = 128u, rot = 128u, vocab = 2048u, kv_cap = 32u;
     const float eps = 1e-6f, scale = 0.0883883476f;
 
-    // Two slabs of 1 layer each -> tests multi-slab in-place chaining in op_run_dense_step!
     synth_slab_t S0 = build_synth_slab(1u, 1u, hs, inter, n_heads, n_kv, hd, rot, 0u, 0u, 0u, 0u, kv_cap, eps, scale, 0u, 0u, 1u, 1u, 0x5100ULL);
     synth_slab_t S1 = build_synth_slab(1u, 1u, hs, inter, n_heads, n_kv, hd, rot, 0u, 0u, 0u, 0u, kv_cap, eps, scale, 0u, 0u, 1u, 1u, 0x5200ULL);
 
-    // Offset slab 1's KV offsets past slab 0's KV state so both slabs share one contiguous state buffer
     size_t st0_sz = S0.state_bytes;
     S1.desc.layers[0].kv_k_off += (uint32_t)st0_sz;
     S1.desc.layers[0].kv_v_off += (uint32_t)st0_sz;
@@ -1421,7 +1354,6 @@ static int test_method29_and_restore(void) {
     S0.desc.slab_dsp_va = (uint32_t)(uintptr_t)S0.slab;
     S1.desc.slab_dsp_va = (uint32_t)(uintptr_t)S1.slab;
 
-    // Metadata buffer in MAP_32BIT: [qwen35_slab_desc_t; 2] + final_norm[hs]
     size_t descs_bytes = 2u * sizeof(qwen35_slab_desc_t);
     size_t fn_off = align_up_sz(descs_bytes, 128u);
     size_t meta_bytes = align_up_sz(fn_off + hs * sizeof(float), 4096u);
@@ -1431,7 +1363,6 @@ static int test_method29_and_restore(void) {
     float *final_norm = (float *)(meta + fn_off);
     for (uint32_t i = 0u; i < hs; i++) final_norm[i] = 0.9f + 0.2f * ((float)(rng_u32(&r) & 255u) / 255.0f);
 
-    // Striped Q4_G32 lm_head in MAP_32BIT
     uint32_t lm_sc_off = 0u;
     size_t lm_bytes = q4_soa_bytes(vocab, hs, &lm_sc_off);
     uint8_t *lm_buf = (uint8_t *)xalloc_low32(lm_bytes);
@@ -1450,7 +1381,6 @@ static int test_method29_and_restore(void) {
         ref_fill_rope_aux(aux + (size_t)t * 128u, rot, 1000000.0f, t);
     }
 
-    // Reference path: sequential Method 7 across both slabs + dsp_rmsnorm_exact
     float *norm_m7 = (float *)xalloc_aligned(128u, (size_t)B * hs * 4u);
     float *tmp_h   = (float *)xalloc_aligned(128u, hs * 4u);
     float *tmp_h2  = (float *)xalloc_aligned(128u, hs * 4u);
@@ -1462,7 +1392,6 @@ static int test_method29_and_restore(void) {
         dsp_rmsnorm_exact(tmp_h2, final_norm, eps, hs, norm_m7 + (size_t)t * hs);
     }
 
-    // Method 29 sequential B=1 (4 steps)
     float *norm_m29_b1 = (float *)xalloc_aligned(128u, (size_t)B * hs * 4u);
     aegon_top2_t top2_b1[4];
     uint64_t stats29[16] = { 0 };
@@ -1496,7 +1425,6 @@ static int test_method29_and_restore(void) {
         if (rc != 0) { fprintf(stderr, "Method 29 B=1 failed: rc=%d\n", rc); return 42; }
     }
 
-    // Method 29 batched B=4 verify (1 call, snap_dsp_va=0!)
     float *norm_m29_b4 = (float *)xalloc_aligned(128u, (size_t)B * hs * 4u);
     aegon_top2_t top2_b4[4];
     {
@@ -1544,7 +1472,6 @@ static int test_method29_and_restore(void) {
                     top2_b4[t].best_id, top2_b4[t].best_bits, top2_b4[t].second_id, top2_b4[t].second_bits);
             return 47;
         }
-        // Cross-check DSP top-1 value against scalar dequantized Q4 lm_head reference
         ref_q4_gemv(lm_buf, (const uint16_t *)(lm_buf + lm_sc_off), vocab, hs, 1u, norm_m29_b1 + (size_t)t * hs, lm_logits);
         float best_val = 0.0f;
         memcpy(&best_val, &top2_b1[t].best_bits, 4u);
@@ -1567,9 +1494,6 @@ static int test_method29_and_restore(void) {
     return 0;
 }
 
-// ============================================================================
-// Suite 6: Existing Qwen3.5 hybrid parity (DeltaNet + FullAttn hd=256 + Method 18 snapshot restore)
-// ============================================================================
 static int test_qwen35_hybrid_parity(void) {
     rng_t r = { 0x6006ULL };
     const uint32_t hs = 512u, inter = 1024u, n_heads = 4u, n_kv = 2u, hd = 256u, rot = 64u, kv_cap = 32u;
@@ -1590,7 +1514,6 @@ static int test_qwen35_hybrid_parity(void) {
         ref_fill_rope_aux(aux + (size_t)t * 128u, rot, 10000000.0f, t);
     }
 
-    // Sequential Method 7 (capture state after token 1 = 2 tokens for Method 18 restore check!)
     float *h_seq = (float *)xalloc_aligned(128u, (size_t)B * hs * 4u);
     float *h_ref = (float *)xalloc_aligned(128u, (size_t)B * hs * 4u);
     uint8_t *st_seq   = (uint8_t *)xalloc_aligned(4096u, S.state_bytes);
@@ -1613,7 +1536,6 @@ static int test_qwen35_hybrid_parity(void) {
         return 51;
     }
 
-    // Method 12 B=4 with MAP_32BIT state + snap buffer -> 0-BIT EXACT vs Method 7 + Method 18 restore check!
     size_t snap_bytes = align_up_sz(3u * S.snap_stride, 4096u);
     uint8_t *st_bat = (uint8_t *)xalloc_low32(S.state_bytes);
     uint8_t *snap   = (uint8_t *)xalloc_low32(snap_bytes);
@@ -1630,7 +1552,6 @@ static int test_qwen35_hybrid_parity(void) {
         if (check_bit_exact_bytes(st_seq, st_bat, S.state_bytes, "hybrid B=4 state") != 0) return 54;
     }
 
-    // Method 18 restore snapshot slot 1 (keep_tokens = 2) -> DeltaNet state must match st_after2 byte-for-byte!
     {
         qwen35_restore_desc_t rdesc = S.restore_desc;
         rdesc.state_dsp_va = (uint32_t)(uintptr_t)st_bat;

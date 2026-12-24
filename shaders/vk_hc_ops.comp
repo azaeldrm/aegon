@@ -1,11 +1,5 @@
 #version 450
 
-// Hyper-Connection + MoE reduction helpers on Vulkan GPU:
-// mode 0: hc_down_act[i] = silu(down_inj[i] / hc) (i < lr); inj[s] = 2*sigmoid(down_inj[lr+s] / hc) (s < hc)
-// mode 1: mixed_in[d] = (1/hc) * sum_s(sigmoid(hc_up[s*hs+d]) * hc_norm[s*hs+d])  (d < hs)
-// mode 2: h_streams[s*hs+d] += sublayer_out[d] * inj[s]                           (idx < hc*hs)
-// mode 3: dst[d] = dst[d] + alpha * src[d] (in-place accumulate for MoE experts!) (d < hs)
-// mode 4: dst[d] = dst[d] * alpha + sum_{k=0}^{lr-1} w[k] * exp_down[k*hs + d] (fused MoE reduce!)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer ActBuf { float act[]; };
@@ -63,8 +57,6 @@ void main() {
         }
         act[pc.a_off + i] = acc;
     } else if (pc.mode == 5u) {
-        // Fused MoE weighted reduction + 4-stream HC injection!
-        // a_off = off_moe_acc (shexp_down), b_off = off_exp_down, c_off = off_exp_w (followed by hc_inj at c_off + 16), d_off = off_h_streams
         if (i >= pc.hs) return;
         float acc = act[pc.a_off + i] * pc.alpha;
         for (uint k = 0u; k < pc.lr; k++) {

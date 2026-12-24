@@ -1,9 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Full GQA & Sliding Window Attention on Vulkan GPU (1 workgroup per Q head, online softmax!).
-// Zero-barrier 128-bit vec4 + subgroupAdd register-only FlashAttention (supports hd <= 512,
-// e.g. Qwen3.5 hd=256 [1 vec4/thread] and Gemma 4 hd=256/512 [1-2 vec4/thread]).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer QBuf    { vec4 q_in[]; };
@@ -24,7 +21,7 @@ layout(push_constant) uniform Push {
     uint q_off;
     uint k_off;
     uint v_off;
-    uint gate_off; // 0xFFFFFFFF = no output gate
+    uint gate_off;
     uint out_off;
     float scale;
 } pc;

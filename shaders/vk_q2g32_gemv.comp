@@ -1,13 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Ultra-fast SWAR + unpackUnorm4x8 Q2_G32 (2.500 bpw SoA) GEMV for MoE experts & dense trunks!
-//   - 8 bytes (uvec2 LDG.64) of 2-bit quants + 2 bytes (f16) scale per 32-element group
-//   - Hardware unpackUnorm4x8 converts 4 packed u2 weights -> vec4 / 255.0 in ONE instruction
-//   - Factored -1.5 / 255.0 * sum(x) + single * 255.0 epilogue
-//   - 16 rows per 64-thread WG (4 strips x 4 rows x 16 lanes/row): 4x activation x reuse,
-//     100% coalesced 512B/wave bursts, zero barriers on Adreno/Mali/NVIDIA (gl_SubgroupSize >= 16),
-//     100% lane utilization on both cols=512 (MoE down, 1 pass) and cols=2048..12288!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
@@ -17,12 +10,12 @@ layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off; // byte_off / 4 (always 8B aligned -> multiple of 2)
-    uint sc_word_off; // byte_off / 4
-    uint x_vec4_off;  // float_off / 4
+    uint qs_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
     uint y_f32_off;
     float alpha;
-    uint add_to_y;    // 0 = store; >0 = fused gelu_tanh(val) * y_out[add_to_y + r]
+    uint add_to_y;
 } pc;
 
 shared float s_fb[4][64];
@@ -63,10 +56,10 @@ float finish_val(float acc, uint r) {
 
 void main() {
     uint idx = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
-    uint row_local = idx >> 4u; // 0..3
-    uint lane = idx & 15u;      // 0..15
+    uint row_local = idx >> 4u;
+    uint lane = idx & 15u;
 
-    uint n_groups = pc.cols >> 5u; // cols / 32
+    uint n_groups = pc.cols >> 5u;
     uint q_u2_off = pc.qs_word_off >> 1u;
 
     for (uint wg_r = gl_WorkGroupID.x * 16u; wg_r < pc.rows; wg_r += gl_NumWorkGroups.x * 16u) {

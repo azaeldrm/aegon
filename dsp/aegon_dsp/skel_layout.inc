@@ -1,23 +1,3 @@
-// VTCM memory map, weight layout helpers and job structs.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// ============================================================================
-// Persistent 4-HVX Thread Pool + 8 MB VTCM Layout
-// ============================================================================
-// Complete VTCM Memory Map (128B aligned regions; total 3204 KB = ~3.13 MB,
-// strictly < 7.5 MB budget and fits even in 4 MB fallback VTCM!):
-//   +0 KB    .. +256 KB   (256 KB)  : f16_lut          (65536 x f32)
-//   +304 KB  .. +304.5 KB (512 B)   : thr_out_v[0..3]  (4 x 128B reduction/tail scratch)
-//   +320 KB  .. +836 KB   (516 KB)  : xb_lohi_vtcm     (32 x 16512B batched Q4 prefill act)
-//   +896 KB  .. +898 KB   (2 KB)    : udma_desc_vtcm   (reserved; active descriptors live in DDR)
-//   +1024 KB .. +2048 KB  (1024 KB) : udma_buf_vtcm    (4 thr x 2 x 128KB ping-pong tiles;
-//                                                       also reused as 1 MB probe target)
-//   +2048 KB .. +2564 KB  (516 KB)  : xb_q3_vtcm       (32 x 16512B batched Q3/Q2_G32 prefill act)
-//   +2688 KB .. +3204 KB  (516 KB)  : xb_q2g64_vtcm    (32 x 16512B batched Q2_G64 prefill act)
-//   Optional striped activation regions (enabled iff vtcm_bytes >= VTCM_STRIPE_END_BYTES):
-//   +3264 KB .. +3780 KB  (516 KB)  : xb_lohi_st_vtcm  (32 x 16512B striped Q4 act)
-//   +3840 KB .. +4356 KB  (516 KB)  : xb_q3_st_vtcm    (32 x 16512B striped Q3 act)
-// ============================================================================
 #define VTCM_F16_LUT_OFF       (0u)
 #define VTCM_F16_LUT_SIZE      (256u * 1024u)
 #define VTCM_THR_OUT_OFF       (304u * 1024u)
@@ -38,7 +18,6 @@
 #define VTCM_XB_Q3_ST_OFF      (3840u * 1024u)
 #define VTCM_XB_Q3_ST_SIZE     (32u * 16512u)
 #define VTCM_STRIPE_END_BYTES  (VTCM_XB_Q3_ST_OFF + VTCM_XB_Q3_ST_SIZE)
-// HMX FP16 region above VTCM_STRIPE_END_BYTES (4360 KB .. 8192 KB = 3832 KB, 2 KB aligned)
 #define VTCM_HMX_OFF           (4360u * 1024u)
 #define VTCM_HMX_SIZE          (3832u * 1024u)
 #define VTCM_HMX_END_BYTES     (VTCM_HMX_OFF + VTCM_HMX_SIZE)
@@ -186,15 +165,12 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_HMX_FUSED_RESCALE_ACT   117u
 #define JOB_KIND_HMX_ATTN_SCAN_SC        118u
 
-// 2-bit per-projection weight dtype encoding (in LayerDesc::mat_dtypes)
 #define MAT_DTYPE_Q4_G32 0u
 #define MAT_DTYPE_Q3_G32 1u
 #define MAT_DTYPE_Q2_G32 2u
 #define MAT_DTYPE_Q2_G64 3u
-// Reserved for future Q8_G32 MTP drafter weights (outside 2-bit LayerDesc bitfield)
 #define MAT_DTYPE_Q8_G32 4u
 
-// 6-bit activation quantization format bitmask (bits 0..3 = plain, bits 4..5 = word-striped)
 #define QMASK_Q4        (1u << 0)
 #define QMASK_Q3        (1u << 1)
 #define QMASK_Q2_G32    (1u << 2)
@@ -202,7 +178,6 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define QMASK_Q4_STRIPE (1u << 4)
 #define QMASK_Q3_STRIPE (1u << 5)
 
-// Per-matrix word-striped bit packed in LayerDesc::mat_dtypes bits [28:20] (bit 20 + slot).
 #define MAT_STRIPE_BIT_BASE 20u
 #define MAT_STRIPE_MASK_ALL (0x1ffu << MAT_STRIPE_BIT_BASE)
 static inline uint32_t mat_is_striped(uint32_t mat_dtypes, uint32_t slot) {
@@ -233,8 +208,8 @@ typedef struct {
 } q2_glu_dst_t;
 
 typedef struct {
-    float *gate_io;          // [batch, cols] in-place GeGLU destination (128B aligned)
-    const float *up_src;     // [batch, cols] f32 up / PLE input
+    float *gate_io;
+    const float *up_src;
     uint32_t batch;
     uint32_t cols;
 } geglu_f32_job_t;
@@ -254,9 +229,9 @@ typedef struct {
     uint32_t cols;
     float *out;
     uint32_t row_stride;
-    uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
-    uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
-    uint32_t top2_mode;      // 0=write out[rows], 1=reduce top-2 into g_ctx.thr_top2[tid][0]
+    uint32_t udma_mode;
+    uint32_t udma_tile_cap;
+    uint32_t top2_mode;
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } gemv_job_t;
@@ -268,9 +243,9 @@ typedef struct {
     const uint16_t *up_sc;
     uint32_t rows;
     uint32_t cols;
-    uint32_t is_silu;        // 0=GeGLU (Gemma 4), 1=SwiGLU (Qwen3.5/Qwen4)
-    uint32_t dst_dtype;      // 0=Q4_G32, 1=Q3_G32, 2=Q2_G32, 3=Q2_G64
-    uint32_t dst_had_log2;   // 0, 6 (B=64), or 7 (B=128)
+    uint32_t is_silu;
+    uint32_t dst_dtype;
+    uint32_t dst_had_log2;
     q2_glu_dst_t dst;
     uint32_t batch;
     uint32_t dst_t_off;
@@ -288,8 +263,8 @@ typedef struct {
     uint32_t rows;
     uint32_t cols;
     float *out;
-    uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
-    uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
+    uint32_t udma_mode;
+    uint32_t udma_tile_cap;
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } q3_g32_job_t;
@@ -323,7 +298,7 @@ typedef struct {
     const uint16_t *up_sc;
     uint32_t rows;
     uint32_t cols;
-    uint32_t is_g64;         // 0=Q2_G32, 1=Q2_G64
+    uint32_t is_g64;
     uint32_t is_silu;
     uint32_t dst_dtype;
     uint32_t dst_had_log2;
@@ -338,8 +313,8 @@ typedef struct {
     uint32_t cols;
     uint32_t batch;
     float *out;
-    uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
-    uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
+    uint32_t udma_mode;
+    uint32_t udma_tile_cap;
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } q3_gemm_batch_job_t;
@@ -348,10 +323,10 @@ typedef struct {
     const float *q_buf;
     const float *kv_k_base;
     const float *kv_v_base;
-    const float *gate_buf;   // optional (NULL for Gemma 4; sigmoid output gate for Qwen3.5)
+    const float *gate_buf;
     float *attn_out;
-    float *scores_base;      // 4 * 64KB per-thread scores scratch
-    float attn_scale;        // 1.0 for Gemma 4; 1/sqrt(hd) for Qwen3.5
+    float *scores_base;
+    float attn_scale;
     uint32_t n_heads;
     uint32_t n_kv;
     uint32_t hd;
@@ -360,43 +335,43 @@ typedef struct {
     uint32_t is_sliding;
     uint32_t start_pos;
     uint32_t seq_len;
-    uint32_t batch;          // for JOB_KIND_ATTN_B (1..MAX_PREFILL_B)
-    uint32_t pos0;           // starting token position for JOB_KIND_ATTN_B
-    uint32_t sliding_window; // attention window for sliding layers (0 => full causal)
-    uint32_t kv_fmt;         // KV_FMT_F32(0) token-major, KV_FMT_F16(1) Vhf head-major, KV_FMT_Q8(2) Q8_G32 head-major
-    const float *head_gate_buf; // optional [batch, head_gate_stride] raw gate logits (per-head sigmoid)
-    uint32_t head_gate_stride;  // stride in floats between tokens (e.g. 64u)
+    uint32_t batch;
+    uint32_t pos0;
+    uint32_t sliding_window;
+    uint32_t kv_fmt;
+    const float *head_gate_buf;
+    uint32_t head_gate_stride;
 } attn_job_t;
 
 typedef struct {
-    const float *bcx_in;          // [batch, 3 * hs] (B[hs], C[hs], x[hs])
-    const float *conv_w_t;        // [kernel, hs] transposed conv weight (oldest j=0 .. current j=k-1)
-    float       *conv_hist;       // [(kernel - 1), hs] history (oldest first), updated in place
-    float       *y_out;           // [batch, hs]
-    uint32_t     hs;              // hidden_size (multiple of 32, <= 4096)
-    uint32_t     kernel;          // 2..=8 (LFM2.5 = 3, LFM3 = 7)
-    uint32_t     batch;           // 1..=32
-    float       *snap_conv_base;  // NULL or snap_buf + L->snap_conv_off
-    uint32_t     snap_stride_f32; // snap_step_stride / 4
+    const float *bcx_in;
+    const float *conv_w_t;
+    float       *conv_hist;
+    float       *y_out;
+    uint32_t     hs;
+    uint32_t     kernel;
+    uint32_t     batch;
+    float       *snap_conv_base;
+    uint32_t     snap_stride_f32;
 } shortconv_job_t;
 
 typedef struct {
-    const float *src0;       // gate_buf (or x for JOB_KIND_QUANT / QUANT_B)
-    const float *src1;       // up_buf (for JOB_KIND_GEGLU_QUANT / SWIGLU_QUANT / SWIGLU_QB)
+    const float *src0;
+    const float *src1;
     uint32_t cols;
-    uint32_t batch;          // for batched quant jobs (1..MAX_PREFILL_B)
-    uint32_t had_log2;       // 0, 6 (B=64), or 7 (B=128)
-    uint32_t qmask;          // QMASK_* bitmask for multi-format quantizers
+    uint32_t batch;
+    uint32_t had_log2;
+    uint32_t qmask;
 } quant_job_t;
 
 typedef struct {
     const float *qkv_in;
-    const float *conv_w;     // [qkv_dim * 4]
-    float *conv_hist;        // [3 * qkv_dim]
-    float *conv_out;         // [qkv_dim] (or in-place qkv_b[batch * qkv_dim] for CONV_SILU_B)
+    const float *conv_w;
+    float *conv_hist;
+    float *conv_out;
     uint32_t qkv_dim;
-    uint32_t batch;          // for batched Conv1D+SiLU
-    float *snap_conv_base;   // NULL when disabled; else slot 0 conv_hist base for speculative verify
+    uint32_t batch;
+    float *snap_conv_base;
     uint32_t snap_conv_stride_f32;
 } conv_job_t;
 
@@ -410,8 +385,8 @@ typedef struct {
     const float *ssm_a;
     const float *ssm_dt_bias;
     const float *ssm_norm;
-    float *s_state;          // [n_v_heads * d_k * d_v] (128B aligned)
-    float *y_out;            // [n_v_heads * d_v] (or [batch * z_stride] for DELTANET_B)
+    float *s_state;
+    float *y_out;
     uint32_t n_k_heads;
     uint32_t n_v_heads;
     uint32_t d_k;
@@ -422,7 +397,7 @@ typedef struct {
     uint32_t qkv_stride;
     uint32_t z_stride;
     uint32_t ab_stride;
-    float *snap_s_base;      // NULL when disabled; else slot 0 s_state base for speculative verify
+    float *snap_s_base;
     uint32_t snap_s_stride_f32;
 } deltanet_job_t;
 
@@ -435,13 +410,13 @@ typedef struct {
     uint32_t gate_is_q4k;
     uint32_t up_is_q4k;
     uint32_t down_is_q4k;
-    uint32_t exps_had_log2;  // 0, 6 (B=64), or 7 (B=128) for rotated Q2_G32 MoE experts
+    uint32_t exps_had_log2;
     uint32_t exp_dsp_va[16];
     float    top_w[16];
-    uint8_t  exp_slot[16];   // canonical rank k in 0..total_top_k-1
-    float   *exp_out_base;   // [16][hs] canonical per-slot down outputs
-    float   *exp_w_base;     // [16] canonical per-slot routing weights
-    float   *thr_out[4];     // legacy/scratch
+    uint8_t  exp_slot[16];
+    float   *exp_out_base;
+    float   *exp_w_base;
+    float   *thr_out[4];
 } q2k_experts_job_t;
 
 typedef struct {
@@ -449,11 +424,11 @@ typedef struct {
     const uint16_t *sc_all;
     uint32_t rows;
     uint32_t cols;
-    uint32_t batch;          // 1..32 tokens processed in parallel per weight-row stream!
-    float *out;              // [batch * rows]
-    uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
-    uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
-    uint32_t top2_mode;      // 0=write out[batch*rows], 1=reduce top-2 into g_ctx.thr_top2[tid][0..batch]
+    uint32_t batch;
+    float *out;
+    uint32_t udma_mode;
+    uint32_t udma_tile_cap;
+    uint32_t top2_mode;
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } q4_gemm_batch_job_t;

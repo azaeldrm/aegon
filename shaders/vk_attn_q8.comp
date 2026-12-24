@@ -1,12 +1,9 @@
 #version 450
 
-// Split-K, GQA-shared Q8_G32 FlashDecoding attention (no subgroup ops).
-// Each 64-thread workgroup handles one (tok, kvh, head-group, chunk) for SPEC_GH query heads.
-// SPEC_GH is at most 4: 8 heads per workgroup gives wrong softmax sums and is 2x slower on Adreno 750.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(constant_id = 0) const uint SPEC_GH = 4u;   // 1, 2, or 4 heads per workgroup
-layout(constant_id = 1) const uint SPEC_HD = 256u; // 64, 128, 256, or 512
+layout(constant_id = 0) const uint SPEC_GH = 4u;
+layout(constant_id = 1) const uint SPEC_HD = 256u;
 
 layout(std430, set = 0, binding = 0) readonly buffer QBuf     { vec4 q_in[]; };
 layout(std430, set = 0, binding = 1) readonly buffer KvBufU32 { uint kv_u32[]; };
@@ -19,23 +16,23 @@ layout(push_constant) uniform Push {
     uint n_heads;
     uint n_kv;
     uint hd;
-    uint kv_stride;        // n_kv * hd (in elements, multiple of 64)
+    uint kv_stride;
     uint kv_cap;
     uint is_sliding;
     uint start_pos;
     uint seq_len;
-    uint q_off;            // f32 offset
-    uint k_q8_off;         // uint32 word offset
-    uint k_sc_off;         // uint32 word offset
-    uint v_q8_off;         // uint32 word offset
-    uint v_sc_off;         // uint32 word offset
-    uint gate_off;         // f32 offset (0xFFFFFFFF = no gate)
-    uint out_off;          // f32 offset
+    uint q_off;
+    uint k_q8_off;
+    uint k_sc_off;
+    uint v_q8_off;
+    uint v_sc_off;
+    uint gate_off;
+    uint out_off;
     float scale;
     uint split_min;
     uint max_split;
-    uint scratch_s_stride; // split slots per (tok, head) in scratch_out
-    uint n_hg;             // head-groups per KV head
+    uint scratch_s_stride;
+    uint n_hg;
 } pc;
 
 shared float s_score[4][64];
@@ -45,8 +42,6 @@ shared float s_m_run[4];
 shared float s_m_next[4];
 shared float s_l_run[4];
 shared float s_alpha[4];
-// Running value totals between blocks. Kept here, not in registers: a version that carried them
-// across barriers gave wrong results on Adreno 750 (4 heads x 512), cause not proven.
 shared vec4 s_acc[SPEC_GH * (SPEC_HD / 4u)];
 
 #define DOT_K_U4(U4_IDX, SC, A0, A1, A2, A3) { \
@@ -71,7 +66,6 @@ shared vec4 s_acc[SPEC_GH * (SPEC_HD / 4u)];
                              + (dot(q_in[qb3 + qoff + 2u], k2) + dot(q_in[qb3 + qoff + 3u], k3)), (SC), A3); \
 }
 
-// Add this block's values to the running totals of one head (own columns only, so no race).
 #define FOLD_HEAD(G_IDX, O0_V, O1_V) { \
     if (SPEC_GH > (G_IDX)) { \
         uint ab = (G_IDX) * hd4 + lid; \
@@ -190,7 +184,6 @@ void main() {
         uint t_base = b << 6u;
         uint valid_cnt = min(64u, cur_seq_len - t_base);
 
-        // Phase 1: Score. For small/tail blocks (<=32 or <=16 tokens), split hd across idle threads.
         uint k_split = (valid_cnt <= 16u && hd_sc >= 4u) ? 4u : ((valid_cnt <= 32u && hd_sc >= 2u) ? 2u : 1u);
         uint t_mask = (64u / k_split) - 1u;
         uint t_mine = lid & t_mask;
@@ -248,7 +241,6 @@ void main() {
             barrier();
         }
 
-        // Phase 2: Softmax prep (no subgroup ops; 8 threads per head)
         if (rh < SPEC_GH) {
             float mx = s_score[rh][0];
             for (uint k = 0u; k < 8u; k++) {
@@ -297,7 +289,6 @@ void main() {
         vec4 o0_0 = vec4(0.0), o0_1 = vec4(0.0), o0_2 = vec4(0.0), o0_3 = vec4(0.0);
         vec4 o1_0 = vec4(0.0), o1_1 = vec4(0.0), o1_2 = vec4(0.0), o1_3 = vec4(0.0);
 
-        // Phase 3: Value accumulation (thread lid owns V vec4 column lid and lid+64)
         uint slot = (pc.is_sliding != 0u) ? ((cur_start + t_base) % pc.kv_cap) : (cur_start + t_base);
         uint q8_row = pc.v_q8_off + slot * q8_stride + kvh_q8;
         uint sc_row = pc.v_sc_off + slot * sc_stride + kvh_sc;

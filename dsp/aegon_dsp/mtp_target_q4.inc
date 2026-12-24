@@ -1,23 +1,9 @@
-// ============================================================================
-// Layout-Flagged Target Q4_G32 Row Readers for Hexagon MTP Drafters
-//
-// Shared verbatim between `aegon_dsp_skel.c` and `hvx_host_verify.c`.
-//
-// Target lm_head layout flag (`lm_head_layout`):
-//   0 = Legacy Q4_G32 SoA (`[rows, cols/2]` linear 16B groups + `[rows, cols/32]` f16 scales)
-//   1 = Striped Q4_G32 SoA (Stage 1C `q4_stripe_rearrange_row`: 32-group blocks transposed as
-//       `u32[w * 32 + g]`, optional 16-group tail as `u32[w * 16 + g]`, optional 8-group tail
-//       unchanged; scales 100% unchanged).
-// ============================================================================
-
 #ifndef AEGON_MTP_TARGET_Q4_INC
 #define AEGON_MTP_TARGET_Q4_INC
 
 #define MTP_Q4_LAYOUT_LEGACY  0u
 #define MTP_Q4_LAYOUT_STRIPED 1u
 
-// Un-stripe one Q4_G32 row (exact inverse of Stage 1C `q4_stripe_rearrange_row`).
-// `dst_row` and `src_row` may not alias. `cols` must be a multiple of 256.
 static inline void mtp_q4_unstripe_row(
     uint8_t * __restrict dst_row,
     const uint8_t * __restrict src_row,
@@ -56,7 +42,6 @@ static inline void mtp_q4_unstripe_row(
     }
 }
 
-// Helper: decode one 32-element group from 4 packed nibble words into `out[0..32]` with `scale`.
 static __attribute__((always_inline)) inline void mtp_dequant_q4_group_words(
     uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
     float scale, float scale_mult, float *out
@@ -77,8 +62,6 @@ static __attribute__((always_inline)) inline void mtp_dequant_q4_group_words(
     }
 }
 
-// Dequantize one target Q4_G32 embedding row (legacy or striped) into f32 `out[cols]`.
-// Produces bit-identical floats for `layout == 0` and `layout == 1`.
 static inline void mtp_dequant_q4_target_row(
     const uint8_t *qs_all,
     const uint16_t *sc_all,
@@ -101,7 +84,6 @@ static inline void mtp_dequant_q4_target_row(
         return;
     }
 
-    // Striped layout (MTP_Q4_LAYOUT_STRIPED): 32-group blocks, optional 16-group tail, optional 8-group tail
     uint32_t n_hvx   = cols >> 8;
     uint32_t n_blk32 = n_hvx >> 2;
     uint32_t g_base  = 0u;
@@ -145,4 +127,4 @@ static inline void mtp_dequant_q4_target_row(
     }
 }
 
-#endif // AEGON_MTP_TARGET_Q4_INC
+#endif

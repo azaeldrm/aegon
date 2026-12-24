@@ -1,9 +1,5 @@
 #version 450
 
-// Stage 1 of 2-stage GPU ArgMax with exact first-index-wins tie-breaking and optional softcapping!
-// Grid: (num_blocks, batch, 1), local_size_x = 256, 2 KB LDS.
-// Applies the EXACT same softcap formula as vk_softcap.comp before comparing so even when f32 tanh
-// saturates and creates ties at `cap`, the winning smallest index is 100% provably identical!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer LogitBuf   { float logits[]; };
@@ -12,10 +8,10 @@ layout(std430, set = 0, binding = 2) writeonly buffer PartIdxBuf { uint  part_id
 
 layout(push_constant) uniform Push {
     uint vocab_size;
-    uint in_off;     // f32 offset of token 0 in logits[]
-    uint row_stride; // f32 stride between tokens
-    uint num_blocks; // gl_NumWorkGroups.x (<= 256)
-    float cap;       // > 0.0 enables tanh softcapping
+    uint in_off;
+    uint row_stride;
+    uint num_blocks;
+    float cap;
     float inv_cap;
 } pc;
 

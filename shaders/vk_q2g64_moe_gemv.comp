@@ -1,11 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// High-occupancy Q2_G64 (2.250 bpw SoA) MoE GEMV:
-// - 16 rows per 64-thread WG (4 strips x 4 rows x 16 lanes/row):
-//   100% lane utilization on cols=512 (MoE down, n_half=16, 1 pass!) and cols=2048..12288!
-// - Zero barriers on NVIDIA/Adreno/Mali (gl_SubgroupSize >= 16) via width-16 subgroupShuffleXor
-// - 4x activation x reuse across 4 rows per strip
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
@@ -15,12 +10,12 @@ layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off; // byte_off / 4 (8B aligned)
-    uint sc_word_off; // byte_off / 4 (f16 pairs)
-    uint x_vec4_off;  // float_off / 4
-    uint y_f32_off;   // float_off
+    uint qs_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
     float alpha;
-    uint add_to_y;    // 0 = store; >0 = fused gelu_tanh(val) * y_out[add_to_y + r]
+    uint add_to_y;
 } pc;
 
 shared float s_fb[4][64];
@@ -61,11 +56,11 @@ float finish_val(float acc, uint r) {
 
 void main() {
     uint idx = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
-    uint row_local = idx >> 4u; // 0..3
-    uint lane = idx & 15u;      // 0..15
+    uint row_local = idx >> 4u;
+    uint lane = idx & 15u;
 
-    uint n_groups64 = pc.cols >> 6u; // cols / 64
-    uint n_half = pc.cols >> 5u;     // cols / 32
+    uint n_groups64 = pc.cols >> 6u;
+    uint n_half = pc.cols >> 5u;
     uint q_u2_off = pc.qs_word_off >> 1u;
 
     for (uint wg_r = gl_WorkGroupID.x * 16u; wg_r < pc.rows; wg_r += gl_NumWorkGroups.x * 16u) {

@@ -1,7 +1,3 @@
-// Norms, fused norm + quantize steps, F32 matmuls and hyper-connection mixing.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// 4-thread fused post_norm + residual + [layer_scalar] + next pre_norm + direct VTCM quant!
 __attribute__((noinline))
 static void run_norm_fuse_batch_slice(uint32_t tid) {
     const norm_fuse_job_t *nj = &g_ctx.norm_fuse_job;
@@ -27,7 +23,6 @@ static void run_norm_fuse_batch_slice(uint32_t tid) {
     for (uint32_t t = t0; t < t1; t++) {
         HVX_Vector *hv = (HVX_Vector *)(nj->h_b + (size_t)t * cols);
 
-        // Step 1: Optional post-norm + residual add into h_b
         if (nj->add_src) {
             const HVX_Vector *av = (const HVX_Vector *)(nj->add_src + (size_t)t * cols);
             if (nj->post_nw) {
@@ -59,15 +54,12 @@ static void run_norm_fuse_batch_slice(uint32_t tid) {
             }
         }
 
-        // Step 2: Optional layer_scalar
         if (do_lsc) {
             for (uint32_t i = 0; i < nv; i++) {
                 hv[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hv[i], v_lsc));
             }
         }
 
-        // Step 3: Optional next pre-norm + optional FWHT + direct VTCM quant (zero norm_b round-trip unless norm_out != NULL!)
-        // do_quant: 0=none, else QMASK_* bitmask (Q4=1, Q3=2, Q2_G32=4, Q2_G64=8)
         uint32_t qmask = nj->do_quant;
         uint32_t had_log2 = nj->had_log2;
         if (qmask == QMASK_Q4 && had_log2 == 0u) {
@@ -175,7 +167,7 @@ static void run_norm_fuse_batch_slice(uint32_t tid) {
                             HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hv[g], v_inv));
                             HVX_Vector wi = pre_al ? ((const HVX_Vector *)nj->pre_nw)[g] : hvx_load_unaligned(nj->pre_nw + (g << 5));
                             yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wi));
-                            if (nout) nout[g] = yn; // save UNROTATED for F32 alpha/beta!
+                            if (nout) nout[g] = yn;
                         } else {
                             yn = hv[g];
                         }
@@ -289,7 +281,6 @@ static void run_norm_fuse_batch_slice(uint32_t tid) {
                 }
             }
         } else if (nj->norm_out != NULL) {
-            // f32-only pre-norm output (qmask == 0, e.g. HMX Gemma 4 prefill up to B=128; never touches g_xb_*!)
             HVX_Vector *nout = (HVX_Vector *)(nj->norm_out + (size_t)t * cols);
             if (nj->pre_nw) {
                 HVX_Vector ss_v = Q6_V_vzero();
@@ -320,7 +311,6 @@ static void run_norm_fuse_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-thread HVX f32 GeGLU in-place: gate_io[i] = gelu_tanh(gate_io[i]) * up_src[i] (for HMX down / PLE proj).
 __attribute__((noinline))
 static void run_geglu_f32_batch_slice(uint32_t tid) {
     const geglu_f32_job_t *gj = &g_ctx.geglu_f32_job;
@@ -347,12 +337,11 @@ static void run_geglu_f32_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-thread row-outer x4 F32 GEMM for Qwen3.5 prefill alpha + beta (32x less L2 weight traffic!)
 __attribute__((noinline))
 static void run_f32_gemm_ab_batch_slice(uint32_t tid) {
     const f32_gemm_ab_job_t *aj = &g_ctx.f32_ab_job;
     uint32_t n_vh = aj->n_vh;
-    uint32_t total_rows = (aj->w_beta != NULL) ? (n_vh << 1) : n_vh; // [0..n_vh) = alpha, [n_vh..2*n_vh) = beta (optional)
+    uint32_t total_rows = (aj->w_beta != NULL) ? (n_vh << 1) : n_vh;
     uint32_t nt = g_ctx.n_threads;
     uint32_t chunk = (total_rows + nt - 1u) / nt;
     uint32_t r0 = tid * chunk;
@@ -423,7 +412,6 @@ static void run_f32_gemm_ab_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-thread HVX Q/K/V head RMSNorm + vectorized RoPE + direct KV write for prefill!
 __attribute__((noinline))
 static void run_qkv_norm_rope_batch_slice(uint32_t tid) {
     const qkv_norm_rope_job_t *rj = &g_ctx.qkv_rope_job;
@@ -453,7 +441,6 @@ static void run_qkv_norm_rope_batch_slice(uint32_t tid) {
     }
 
     if (rj->mode == 0u) {
-        // Gemma 4: Q in-place norm+RoPE, K norm+RoPE directly to kv_k_base, V norm directly to kv_v_base
         for (uint32_t t = t0; t < t1; t++) {
             const float *cos_t = rj->cos_base + (size_t)t * rj->rope_stride;
             const float *sin_t = rj->sin_base + (size_t)t * rj->rope_stride;
@@ -510,7 +497,6 @@ static void run_qkv_norm_rope_batch_slice(uint32_t tid) {
             if (is_sliding && slot == kv_cap) slot = 0u;
         }
     } else {
-        // Qwen3.5 / GqaDense: optional packed [Q, Gate] split, optional Q/K RMSNorm, RoPE, KV write.
         uint32_t hd_v = hd >> 5;
         uint32_t kv_v = kv_dim >> 5;
         uint32_t gated = (rj->gate_dst != NULL) ? 1u : 0u;
@@ -546,7 +532,6 @@ static void run_qkv_norm_rope_batch_slice(uint32_t tid) {
             float *kt = rj->k_src + (size_t)t * kv_dim;
             float *vt = rj->v_src + (size_t)t * kv_dim;
             if (rj->kv_k_base == NULL) {
-                // Deferred ring-buffer write (sliding window wrap hazard): norm + RoPE K in place!
                 for (uint32_t head = 0; head < n_kv; head++) {
                     float *kh = kt + (size_t)head * hd;
                     if (rj->k_nw) dsp_rmsnorm(kh, rj->k_nw, hd, eps, kh);
@@ -603,7 +588,6 @@ static void run_qkv_norm_rope_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-thread decode fused [post_norm + res + lsc] OR [pre_norm] + direct Q8_G32 quant (ZERO extra barriers!)
 __attribute__((noinline))
 static void run_norm_res_quant_slice(uint32_t tid) {
     const norm_res_quant_job_t *nj = &g_ctx.norm_rq_job;
@@ -611,7 +595,6 @@ static void run_norm_res_quant_slice(uint32_t tid) {
     uint32_t n_groups = cols >> 5;
     uint32_t nt = g_ctx.n_threads;
 
-    // Unified Q3 / Q2_G32 / Q2_G64 / multi-format / FWHT fast path (cols % 512 == 0)
     uint32_t qmask = nj->quant_mode;
     uint32_t had_log2 = nj->had_log2;
     if (qmask != QMASK_Q4 || had_log2 != 0u) {
@@ -673,7 +656,7 @@ static void run_norm_res_quant_slice(uint32_t tid) {
                         HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hv[g], v_inv));
                         HVX_Vector wi = pre_al ? ((const HVX_Vector *)nj->pre_nw)[g] : hvx_load_unaligned(nj->pre_nw + (g << 5));
                         yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wi));
-                        if (nout) nout[g] = yn; // save UNROTATED for F32 alpha/beta!
+                        if (nout) nout[g] = yn;
                     } else if (av && nj->post_nw) {
                         HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(av[g], v_inv));
                         HVX_Vector wi = post_al ? ((const HVX_Vector *)nj->post_nw)[g] : hvx_load_unaligned(nj->post_nw + (g << 5));
@@ -962,7 +945,6 @@ static void run_norm_res_quant_slice(uint32_t tid) {
     }
 }
 
-// 4-thread 2-row interleaved HVX F32 GEMV with l2fetch (Qwen4 router_f32 & beta_alpha, Qwen3.5 decode alpha/beta)
 __attribute__((noinline))
 static void run_f32_gemv_slice(uint32_t tid) {
     const f32_gemv_job_t *fj = &g_ctx.f32_gemv_job;
@@ -981,7 +963,6 @@ static void run_f32_gemv_slice(uint32_t tid) {
     const HVX_Vector *xv = (const HVX_Vector *)fj->x;
     HVX_Vector v_zero = Q6_V_vzero();
 
-    // Split into contiguous slices of mat0 (and mat1 if present) for 2-row interleaving + l2fetch
     for (uint32_t m = 0; m < 2u; m++) {
         uint32_t seg_lo = m * rows;
         uint32_t seg_hi = seg_lo + rows;
@@ -1055,7 +1036,6 @@ static void run_f32_gemv_slice(uint32_t tid) {
     }
 }
 
-// `n` F32 rows from aligned memory: same operations per row as `run_f32_gemv_slice`, so the same bits.
 static void f32_gemv_rows_aligned(const float *mat, const HVX_Vector *xv, float *out, uint32_t n, uint32_t cols) {
     uint32_t n_vec = cols >> 5;
     for (uint32_t r = 0; r < n; r += 2u) {
@@ -1072,8 +1052,6 @@ static void f32_gemv_rows_aligned(const float *mat, const HVX_Vector *xv, float 
     }
 }
 
-// F32 GEMV for large matrices (the 2 MB 35B router): rows stream to VTCM by User DMA while the
-// previous block is computed. `dispatch_f32_gemv` only selects it for one aligned matrix.
 __attribute__((noinline))
 static void run_f32_gemv_udma_slice(uint32_t tid) {
     const f32_gemv_job_t *fj = &g_ctx.f32_gemv_job;
@@ -1117,8 +1095,6 @@ static void run_f32_gemv_udma_slice(uint32_t tid) {
     }
 }
 
-// One Hyper-Connection stream per thread: RMS norm, then quantize the part of the result this thread
-// just wrote. `dsp_hc_mix` only selects it when the quantizer's split matches the streams.
 __attribute__((noinline))
 static void run_hc_norm_quant_slice(uint32_t tid) {
     const hc_norm_quant_job_t *j = &g_ctx.hc_nq_job;
@@ -1127,7 +1103,6 @@ static void run_hc_norm_quant_slice(uint32_t tid) {
     run_quant_slice(tid);
 }
 
-// Throwaway loads, multiplies and stores; the results are never used. See hvx_enter().
 static HVX_Vector g_hvx_settle_buf[MAX_WORKERS][16];
 static void run_hvx_settle_slice(uint32_t tid) {
     volatile HVX_Vector *b = g_hvx_settle_buf[tid];
@@ -1138,7 +1113,6 @@ static void run_hvx_settle_slice(uint32_t tid) {
     }
 }
 
-// 4-thread pure-HVX Hyper-Connection sigmoid mix (eliminates 655,360 scalar expf@plt/tok on Qwen4!)
 __attribute__((noinline))
 static void run_hc_sigmoid_mix_slice(uint32_t tid) {
     const hc_sigmoid_mix_job_t *hj = &g_ctx.hc_mix_job;
@@ -1168,7 +1142,6 @@ static void run_hc_sigmoid_mix_slice(uint32_t tid) {
     }
 }
 
-// 4-thread batched pure-HVX Hyper-Connection sigmoid mix across `batch` tokens in ONE dispatch!
 __attribute__((noinline))
 static void run_hc_sigmoid_mix_batch_slice(uint32_t tid) {
     const hc_sigmoid_mix_job_t *hj = &g_ctx.hc_mix_job;
@@ -1206,20 +1179,17 @@ static void run_hc_sigmoid_mix_batch_slice(uint32_t tid) {
     }
 }
 
-// Deal-Then-Add helper: pairs even/odd 32-bit words of [lo, hi] and adds them (zero vror!)
 static __attribute__((always_inline)) inline HVX_Vector hvx_deal_add_w(HVX_Vector hi, HVX_Vector lo) {
     HVX_VectorPair p = Q6_W_vdeal_VVR(hi, lo, -4);
     return Q6_Vw_vadd_VwVw(Q6_V_lo_W(p), Q6_V_hi_W(p));
 }
 
-// Raw Q4_G32 8-group dot product (NO vror!): 4 words per group summed via Deal-Then-Add in hvx_pack32_dots_raw.
 static __attribute__((always_inline)) inline HVX_Vector hvx_q4_dot8_unpacked_raw(
     HVX_Vector v_lo, HVX_Vector v_hi, HVX_Vector x_lo, HVX_Vector x_hi
 ) {
     return Q6_Vw_vrmpyacc_VwVubVb(Q6_Vw_vrmpy_VubVb(v_lo, x_lo), v_hi, x_hi);
 }
 
-// Unpack 128B Q4_G32 vector using Q6_Vub_vlsr_VubR(packed, 4) (eliminates 1 vand + v_4 register!)
 static __attribute__((always_inline)) inline HVX_Vector hvx_q4_dot8_raw(
     HVX_Vector packed, HVX_Vector x_lo, HVX_Vector x_hi, HVX_Vector v_0f
 ) {
@@ -1228,7 +1198,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q4_dot8_raw(
     return hvx_q4_dot8_unpacked_raw(v_lo, v_hi, x_lo, x_hi);
 }
 
-// Deal-Then-Add: pack & sum 4 raw dot vectors (4 words/group each) into ONE 32-lane int32 vector (ZERO vror!)
 static __attribute__((always_inline)) inline HVX_Vector hvx_pack32_dots_raw(
     HVX_Vector d0, HVX_Vector d1, HVX_Vector d2, HVX_Vector d3
 ) {
@@ -1237,8 +1206,6 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_pack32_dots_raw(
     return hvx_deal_add_w(s1, s0);
 }
 
-// Transposed 11-op 2-row QF32 horizontal reduction + store
-// Uses vdeal(-64) + vror(32,16,8,4) -> exact bit-identical reduction tree to hvx_reduce_qf32_scalar!
 static __attribute__((always_inline)) inline void hvx_reduce2_qf32_store(
     HVX_Vector a0, HVX_Vector a1, float *out0, float *out1
 ) {

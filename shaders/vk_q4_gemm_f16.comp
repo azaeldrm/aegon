@@ -1,10 +1,6 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-// Full-occupancy 32x32 FP16 (f16vec4) shared-memory tiled Q4_G32 prefill GEMM!
-//   - 64 threads/WG (8x8 = 1 Adreno wavefront), 4x4 micro-tile -> ONLY ~26 live regs (MAX occupancy!)
-//   - BK = 32 = 1 Q4_G32 group; 4,096 B shared memory total (bank-conflict-free s_w[8][32] + s_x[8][32])
-//   - Zero quantization pass, zero bit-masks/scales in inner loop, FP32 cross-tile accumulation!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
@@ -34,8 +30,8 @@ float16_t read_scale_f16(uint sh_idx) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint tx = lid & 7u;        // 0..7 -> 4 tokens
-    uint ty = lid >> 3u;       // 0..7 -> 4 rows
+    uint tx = lid & 7u;
+    uint ty = lid >> 3u;
     uint t_base = gl_WorkGroupID.y * 32u;
     if (t_base >= pc.batch) return;
 

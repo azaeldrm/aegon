@@ -1,9 +1,3 @@
-// Q4_G32 GEMV from VTCM, with DMA and fused GLU + quantize.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// Dedicated VTCM no-l2fetch Q4_G32 compute leaves for UDMA double-buffered tiles!
-// Split into noinline leaves per rem_hvx so every inner loop has ZERO HVX stack spills and ZERO l2fetch!
-// Caller guarantees qs_sub is 128B-aligned in VTCM and sc_sub has >= 256B safe tail padding in VTCM.
 __attribute__((noinline))
 static void run_q4_gemv_vtcm_rem0(
     const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
@@ -175,7 +169,6 @@ static void run_q4_gemv_vtcm_rem4(
     }
 }
 
-// Fast zero-spill 2-row VTCM leaf for cols == 1536 (Gemma 4 E2B, ZERO l2fetch!).
 __attribute__((noinline))
 static void run_q4_gemv_vtcm_1536(
     const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
@@ -190,7 +183,6 @@ static void run_q4_gemv_vtcm_1536(
 
     uint32_t r = 0u;
     for (; r + 1u < n_rows; r += 2u) {
-        // Keep row 0 and row 1 live ranges separate so peak HVX reg pressure stays < 16 (ZERO stack spills!).
 #ifdef __hexagon__
         __asm__ volatile("" : "+r"(x_lo_v), "+r"(x_hi_v), "+r"(x_sum_v), "+r"(x_sc_hf_v));
 #endif
@@ -338,8 +330,6 @@ static void run_q4_gemv_subblock_vtcm(
     }
 }
 
-// Helper: execute a contiguous slice of Q4_G32 rows [0..n_rows) from (qs_sub, sc_sub) into out_sub[0..n_rows).
-// Caller guarantees all n_rows are safe for unaligned scale tail loads when fast_safe == 1.
 static void run_q4_gemv_subblock(
     const uint8_t *qs_sub, const uint16_t *sc_sub, float *out_sub,
     uint32_t n_rows, uint32_t cols, uint32_t fast_safe,
@@ -424,7 +414,6 @@ static void run_q4_gemv_subblock(
     }
 }
 
-// Forward declarations for shared GLU+FWHT+Quant store helpers defined in q2_hvx.inc
 static void hvx_glu_fwht_quant_store_block(
     const float * __restrict g_buf, const float * __restrict u_buf,
     uint32_t g, uint32_t ng,
@@ -433,7 +422,6 @@ static void hvx_glu_fwht_quant_store_block(
 );
 static inline void hvx_glu_pad_dst_tail(uint32_t n_row_groups, uint32_t dst_dtype, const q2_glu_dst_t *dst);
 
-// Shared l2fetch Q4_G32 fused gate+up+GLU+FWHT+quant loop over row-groups [g_start..g_end).
 __attribute__((noinline))
 static void run_q4_gemv_glu_quant_range(
     const gemv_glu_job_t *gj, uint32_t g_start, uint32_t g_end, uint32_t unit_g, uint32_t tid
@@ -464,7 +452,6 @@ static void run_q4_gemv_glu_quant_range(
     float g128[128] __attribute__((aligned(128)));
     float u128[128] __attribute__((aligned(128)));
 
-    // Warmup L2 prefetch for the first gate block
     {
         uint32_t first_rows = unit_g << 5;
         uint32_t r_first = g_start << 5;
@@ -483,7 +470,6 @@ static void run_q4_gemv_glu_quant_range(
         l2fetch_1d(gj->up_sc + s_off, blk_rows * sc_row_bytes);
         run_q4_gemv_subblock(gj->gate_qs + q_off, gj->gate_sc + s_off, g128, blk_rows, cols, fast_safe, v_tail_mask, sc_pad64);
 
-        // Cross-handoff prefetch: while running up, prefetch next gate block
         if (g + unit_g < g_end) {
             uint32_t r_next = (g + unit_g) << 5;
             l2fetch_1d(gj->gate_qs + (size_t)r_next * q_stride, blk_rows * q_stride);
@@ -495,7 +481,6 @@ static void run_q4_gemv_glu_quant_range(
     }
 }
 
-// Fused 4-HVX Gate + Up + (GeGLU/SwiGLU) + optional FWHT + Q4/Q3/Q2 Quantization in ONE dispatch!
 __attribute__((noinline))
 static void run_q4_gemv_glu_quant_slice(uint32_t tid) {
     const gemv_glu_job_t *gj = &g_ctx.glu_job;
@@ -514,13 +499,6 @@ static void run_q4_gemv_glu_quant_slice(uint32_t tid) {
     if (tid == 0u) hvx_glu_pad_dst_tail(n_row_groups, gj->dst_dtype, &gj->dst);
 }
 
-// Hardware User DMA double-buffered Q4_G32 fused gate+up+GeGLU/SwiGLU+FWHT+quant!
-// Streams gate (qs+sc) + up (qs+sc) for the same row block in ONE 4-desc chained launch.
-// Per-thread 128 KB ping-pong slot layout:
-//   [0   ..  48 KB) : gate_qs  (128B aligned)
-//   [48  ..  64 KB) : gate_sc  (128B aligned, >= 1024B safe tail padding)
-//   [64  .. 112 KB) : up_qs    (128B aligned)
-//   [112 .. 128 KB) : up_sc    (128B aligned, >= 1024B safe tail padding)
 __attribute__((noinline))
 static void run_q4_gemv_glu_quant_udma_slice(uint32_t tid) {
     const gemv_glu_job_t *gj = &g_ctx.glu_job;
@@ -658,7 +636,6 @@ static void run_q4_gemv_glu_quant_udma_slice(uint32_t tid) {
     __atomic_fetch_or(&g_ctx.glu_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
-// Fallback helper: execute Q4_G32 rows [r_start..r_end) via l2fetch safely (respecting matrix end-of-buffer!).
 static void run_q4_gemv_fallback_range(
     const gemv_job_t *job, uint32_t r_start, uint32_t r_end,
     HVX_Vector v_tail_mask, uint64_t *sc_pad64
@@ -739,9 +716,6 @@ static void run_q4_gemv_fallback_top2(
     }
 }
 
-// Hardware User DMA (hvx_udma.inc) double-buffered LPDDR5X -> 8 MB VTCM Q4_G32 GEMV!
-// Each HVX thread ping-pongs 128 KB tiles (qs + sc chained in 1 DMA launch) straight into 318 GB/s VTCM!
-// Uses bounded dmpoll wait + sticky g_udma_disabled + seamless l2fetch fallback on timeout/error.
 __attribute__((noinline))
 static void run_q4_gemv_udma_slice(uint32_t tid) {
     const gemv_job_t *job = &g_ctx.job;
@@ -759,7 +733,7 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
     uint32_t sc_row_bytes = n_groups * 2u;
 
     uint32_t max_q_rows = (96u * 1024u) / q_stride;
-    uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
+    uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes;
     _Static_assert(96u * 1024u + 31u * 1024u + 1024u <= UDMA_SLOT_BYTES, "Q4 UDMA VTCM slot partition plus 1024B scale tail exceeds UDMA_SLOT_BYTES");
     uint32_t tile_rows = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
     uint32_t tile_cap = job->udma_tile_cap ? job->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
@@ -788,7 +762,6 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
         v_tail_mask = *(const HVX_Vector *)sc_pad64;
     }
 
-    // Per-thread ping-pong VTCM buffers: 2 * 128 KB (qs in [0..96KB), sc in [96KB..128KB))
     uint8_t *slot_buf[2];
     slot_buf[0] = g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
     slot_buf[1] = slot_buf[0] + UDMA_SLOT_BYTES;
@@ -800,7 +773,6 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
     uint32_t dm_st = 0u;
     uint32_t sw_flags = UDMA_STAT_FLAG_USED;
 
-    // Kick off first tile into slot 0
     uint32_t cur = 0u;
     uint32_t r_cur = r0;
     uint32_t take_cur = (r1 - r_cur) < tile_rows ? (r1 - r_cur) : tile_rows;
@@ -843,7 +815,6 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
             udma_start(dq);
         }
 
-        // Compute current tile directly from 318 GB/s VTCM (ZERO l2fetch!) while next tile streams!
         const uint8_t *qs_tile = slot_buf[cur];
         const uint16_t *sc_tile = (const uint16_t *)(slot_buf[cur] + 96u * 1024u);
         if (job->top2_mode != 0u) {

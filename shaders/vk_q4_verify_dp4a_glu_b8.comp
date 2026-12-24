@@ -1,7 +1,5 @@
 #version 450
 
-// Hardware INT8 DP4A (OpSDotAccSat) Q4_G32 fused GLU verify GEMM specialized for B=5..8.
-// Reads each gate/up Q4 weight row ONCE across all T_SPEC tokens (gy=1), bit-identical to B=1.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint T_SPEC = 8u;
 
@@ -78,8 +76,6 @@ void main() {
 
         for (uint g = lid; g < n_groups; g += 64u) {
             uint g2 = g << 1u;
-            // One running total per token loop. With two or more in the same loop the Adreno 750
-            // compiler returned wrong results for tokens 4.. when T_SPEC is 5, 6 or 7.
             for (uint k = 0u; k < 4u; k++) {
                 bool up = k >= 2u;
                 uint idx = min(r_base + (k & 1u), pc.rows - 1u) * n_groups + g;

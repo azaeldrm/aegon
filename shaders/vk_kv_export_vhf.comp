@@ -1,29 +1,25 @@
 #version 450
 
-// GPU KV Export: Vulkan Q8_G32 slot-major -> Hexagon HVX zero-shuffle Vhf FP16 head-major.
-// Pure Vulkan 1.1 uint32 bit manipulation: no shaderFloat16, 16-bit storage, or 8-bit storage.
-// Matches aegon_core::handoff::q8g32_to_f16_head_major + pack_linear_f16_to_hvx_vhf bit-for-bit.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer KvBuf   { uint kv_u32[]; };
 layout(std430, set = 0, binding = 1) writeonly buffer OutBuf { uint out_u32[]; };
 
 layout(push_constant) uniform Push {
-    uint q8_off;           // u32 word offset of K_q8 (or V_q8) in kv_u32
-    uint sc_off;           // u32 word offset of K_sc (or V_sc) in kv_u32
-    uint out_off;          // u32 word offset of destination in out_u32
-    uint n_kv;             // number of KV heads
-    uint hd;               // head_dim (positive multiple of 64)
-    uint src_cap;          // Vulkan KV capacity
-    uint src_sliding;      // 1 if Vulkan KV is ring-buffered (p % src_cap), else 0
-    uint dst_cap;          // Destination KV capacity
-    uint dst_sliding;      // 1 if destination is ring-buffered (p % dst_cap), else 0
-    uint dst_head_stride;  // slots per head in out_u32 (live_slots in packed staging, or dst_cap)
-    uint pos_start;        // first absolute position p in this dispatch chunk
-    uint pos_count;        // number of absolute positions in this dispatch chunk
+    uint q8_off;
+    uint sc_off;
+    uint out_off;
+    uint n_kv;
+    uint hd;
+    uint src_cap;
+    uint src_sliding;
+    uint dst_cap;
+    uint dst_sliding;
+    uint dst_head_stride;
+    uint pos_start;
+    uint pos_count;
 } pc;
 
-// Exact bit-for-bit port of aegon_core::quant::f16_to_f32 (avoids GPU unpackHalf2x16 FTZ variance).
 float f16_bits_to_f32(uint h) {
     uint sign = (h & 0x8000u) << 16u;
     uint exp = (h >> 10u) & 0x1Fu;
@@ -45,7 +41,6 @@ float f16_bits_to_f32(uint h) {
     }
 }
 
-// Exact bit-for-bit port of aegon_core::handoff::f32_to_f16_fast (IEEE-754 RNE in pure u32 ops).
 uint f32_to_f16_rtne(uint bits) {
     uint sign = (bits >> 16u) & 0x8000u;
     uint f = bits & 0x7FFFFFFFu;
@@ -57,7 +52,7 @@ uint f32_to_f16_rtne(uint bits) {
             o = 0u;
         } else {
             uint exp = f >> 23u;
-            uint shift = 126u - exp; // 14..=24
+            uint shift = 126u - exp;
             uint mant = (f & 0x7FFFFFu) | 0x800000u;
             uint half_bit = 1u << (shift - 1u);
             uint rem_mask = (1u << shift) - 1u;
@@ -70,7 +65,6 @@ uint f32_to_f16_rtne(uint bits) {
         }
     } else {
         uint mant_odd = (f >> 13u) & 1u;
-        // 0xC8000FFFu == (((15u - 127u) << 23u) + 0xFFFu) in wrapping u32 arithmetic.
         uint f2 = f + 0xC8000FFFu;
         o = (f2 + mant_odd) >> 13u;
     }
@@ -78,7 +72,7 @@ uint f32_to_f16_rtne(uint bits) {
 }
 
 void main() {
-    uint words_per_row = pc.hd >> 1u; // 32 * (hd / 64)
+    uint words_per_row = pc.hd >> 1u;
     uint tid = gl_GlobalInvocationID.x;
     uint total_words = pc.pos_count * words_per_row;
     if (tid >= total_words) return;
@@ -88,8 +82,8 @@ void main() {
 
     uint local_idx = tid / words_per_row;
     uint w = tid - local_idx * words_per_row;
-    uint blk = w >> 5u; // 64-element HVX Vhf block index
-    uint k = w & 31u;   // lane pair 0..31: even halfword = elem[k], odd halfword = elem[32 + k]
+    uint blk = w >> 5u;
+    uint k = w & 31u;
 
     uint p = pc.pos_start + local_idx;
     uint ss = (pc.src_sliding != 0u) ? (p % pc.src_cap) : p;
@@ -100,7 +94,7 @@ void main() {
     uint sc_row = pc.sc_off + ss * (kv_dim >> 6u) + h * (pc.hd >> 6u);
 
     uint sw = kv_u32[sc_row + blk];
-    float inv127 = uintBitsToFloat(0x3C010204u); // exact IEEE-754 (1.0f32 / 127.0f32)
+    float inv127 = uintBitsToFloat(0x3C010204u);
     float s_e = f16_bits_to_f32(sw & 0xFFFFu) * inv127;
     float s_o = f16_bits_to_f32(sw >> 16u) * inv127;
 

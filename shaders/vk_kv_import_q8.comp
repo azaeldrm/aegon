@@ -1,31 +1,28 @@
 #version 450
 
-// GPU KV Import (Q8_G32): Hexagon Q8_G32 head-major (VhfLayerRef::KvQ8) -> Vulkan Q8_G32 slot-major.
-// Pure Vulkan 1.1 uint32 word copies: no float math, no 8-bit or 16-bit storage.
-// Matches aegon_core::handoff::q8g32_head_to_slot_major bit-for-bit.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf  { uint in_u32[]; };
 layout(std430, set = 0, binding = 1) writeonly buffer KvBuf { uint kv_u32[]; };
 
 layout(push_constant) uniform Push {
-    uint in_q8_off;        // u32 word offset of head-major q8 source in in_u32
-    uint in_sc_off;        // u32 word offset of head-major sc source in in_u32
-    uint q8_off;           // u32 word offset of K_q8 (or V_q8) in kv_u32
-    uint sc_off;           // u32 word offset of K_sc (or V_sc) in kv_u32
-    uint n_kv;             // number of KV heads
-    uint hd;               // head_dim (positive multiple of 64)
-    uint src_cap;          // Source ring capacity (for p % src_cap when src_sliding != 0)
-    uint src_sliding;      // 1 if source is ring-buffered, else 0
-    uint src_head_stride;  // slots per head in in_u32
-    uint dst_cap;          // Destination Vulkan KV capacity
-    uint dst_sliding;      // 1 if destination is ring-buffered, else 0
-    uint pos_start;        // first absolute position p in this dispatch chunk
-    uint pos_count;        // number of absolute positions in this dispatch chunk
+    uint in_q8_off;
+    uint in_sc_off;
+    uint q8_off;
+    uint sc_off;
+    uint n_kv;
+    uint hd;
+    uint src_cap;
+    uint src_sliding;
+    uint src_head_stride;
+    uint dst_cap;
+    uint dst_sliding;
+    uint pos_start;
+    uint pos_count;
 } pc;
 
 void main() {
-    uint q8_wpr = pc.hd >> 2u; // hd / 4 words per row (positive multiple of 16)
+    uint q8_wpr = pc.hd >> 2u;
     uint tid = gl_GlobalInvocationID.x;
     uint total_words = pc.pos_count * q8_wpr;
     if (tid >= total_words) return;
@@ -44,7 +41,7 @@ void main() {
     uint dst_q8_row = pc.q8_off + (ds * pc.n_kv + h) * q8_wpr;
     kv_u32[dst_q8_row + w] = in_u32[src_q8_row + w];
 
-    uint sc_wpr = pc.hd >> 6u; // hd / 64 words per row (2 FP16 scales per u32)
+    uint sc_wpr = pc.hd >> 6u;
     if (w < sc_wpr) {
         uint src_sc_row = pc.in_sc_off + (h * pc.src_head_stride + ss) * sc_wpr;
         uint dst_sc_row = pc.sc_off + (ds * pc.n_kv + h) * sc_wpr;

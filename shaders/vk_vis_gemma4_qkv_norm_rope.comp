@@ -1,8 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Fused in-place per-head Q/K RMSNorm + 2D axial RoPE and unscaled V RMSNorm for Gemma 4.
-// Dispatch: (num_heads * 3, n_patches, 1), local_size_x = 64 (supports head_dim <= 64).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer QkvBuf       { float qkv[]; };
@@ -12,7 +10,7 @@ layout(std430, set = 0, binding = 2) readonly buffer RBuf { float rope[]; };
 layout(push_constant) uniform Push {
     uint n_patches;
     uint num_heads;
-    uint head_dim; // <= 64, multiple of 4
+    uint head_dim;
     uint q_off;
     uint k_off;
     uint v_off;
@@ -38,7 +36,7 @@ float wg_sum(float v) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint kind = gl_WorkGroupID.x / pc.num_heads; // 0=Q, 1=K, 2=V
+    uint kind = gl_WorkGroupID.x / pc.num_heads;
     uint head = gl_WorkGroupID.x % pc.num_heads;
     uint tok = gl_WorkGroupID.y;
     if (tok >= pc.n_patches) return;
@@ -70,7 +68,6 @@ void main() {
         uint rb = tok * pc.head_dim;
         float out_val;
         if (lid < half_d) {
-            // First half rotates by x coordinate.
             if (lid < quarter) {
                 float c = rope[rb + lid];
                 float s = rope[rb + quarter + lid];
@@ -82,7 +79,6 @@ void main() {
                 out_val = s_h[lid] * c + s_h[i] * s;
             }
         } else {
-            // Second half rotates by y coordinate.
             uint j = lid - half_d;
             if (j < quarter) {
                 float c = rope[rb + half_d + j];

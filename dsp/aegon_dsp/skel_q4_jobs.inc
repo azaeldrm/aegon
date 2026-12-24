@@ -1,13 +1,9 @@
-// Q4_G32 GEMV and GEMM worker jobs, and the GGUF Q2_K/Q4_K experts.
-// Part of aegon_dsp_skel.c, included there in order.
-
 static void run_q4_gemv_fallback_top2(
     const gemv_job_t *job, uint32_t r_start, uint32_t r_end,
     HVX_Vector v_tail_mask, uint64_t *sc_pad64,
     aegon_top2_t *st, float *tile_out
 );
 
-// Pure-HVX Q4_G32 GEMV dispatcher: ZERO stack spills, ZERO memcpy, ZERO store-load stalls!
 static void run_q4_gemv_slice(uint32_t tid) {
     const gemv_job_t *job = &g_ctx.job;
     uint32_t nt = g_ctx.n_threads;
@@ -175,7 +171,6 @@ static inline float dsp_f16_to_f32_reg(uint16_t h) {
     return v.f;
 }
 
-// Quantize float x[0..cols] (cols multiple of 512) into HVX-native Q2_K superblock-pair format.
 static void quantize_act_q2k(
     const float *x, uint32_t cols,
     HVX_Vector *x_vec_out, HVX_Vector *x_sc_out, HVX_Vector *x_msum_out
@@ -217,7 +212,7 @@ static void quantize_act_q2k(
         sum16[g * 2u + 1u] = s1;
     }
 
-    uint32_t n_pairs = cols >> 9; // cols / 512
+    uint32_t n_pairs = cols >> 9;
     for (uint32_t p = 0; p < n_pairs; p++) {
         uint32_t g_sb0 = (p * 2u) * 8u;
         uint32_t g_sb1 = (p * 2u + 1u) * 8u;
@@ -253,7 +248,6 @@ static void quantize_act_q2k(
     }
 }
 
-// Pure-HVX lossless Q2_K row dot product (Deal-Then-Add + Q6_Vub_vlsr_VubR!)
 static inline float hvx_q2k_dot_row(
     const uint8_t *row_bytes,
     uint32_t n_pairs,
@@ -315,7 +309,6 @@ static inline float hvx_q2k_dot_row(
     return hvx_reduce_qf32_scalar(acc);
 }
 
-// Quantize float x[0..cols] (cols multiple of 256) into HVX-native Q4_K superblock layout.
 static void quantize_act_q4k(
     const float *x, uint32_t cols,
     HVX_Vector *x_lo_out, HVX_Vector *x_hi_out, float *x_sc_out, float *x_msum_out
@@ -357,7 +350,6 @@ static void quantize_act_q4k(
     }
 }
 
-// Pure-HVX lossless Q4_K row dot product (144 B = 1 single 128B HVX load per 256 weights!).
 static inline float hvx_q4k_dot_row(
     const uint8_t *row_bytes,
     uint32_t n_sb,
@@ -412,7 +404,6 @@ static inline float hvx_q4k_dot_row(
     return acc;
 }
 
-// 4-HVX parallel Top-8 mixed Q2_K / Q4_K MoE experts (2 experts per HVX thread, zero barriers!).
 __attribute__((noinline))
 static void run_q2k_experts_slice(uint32_t tid) {
     const q2k_experts_job_t *ej = &g_ctx.q2k_job;
@@ -487,7 +478,6 @@ static void run_q2k_experts_slice(uint32_t tid) {
     }
 }
 
-// 4-HVX Batched Multi-Token Q4_G32 GEMM (2x4 peak-GOPS + bank-staggered VTCM + tid-staggered tiles!)
 __attribute__((noinline))
 static void run_q4_gemm_batch_fallback_top2(
     const q4_gemm_batch_job_t *jb, uint32_t r_start, uint32_t r_end,
@@ -573,9 +563,6 @@ static void run_q4_gemm_batch_slice(uint32_t tid) {
     );
 }
 
-// Hardware User DMA (hvx_udma.inc) double-buffered LPDDR5X -> 8 MB VTCM Batched Q4_G32 GEMM (SpecVerify B=2..4+!).
-// Each HVX thread ping-pongs 128 KB weight tiles (qs + sc chained in 1 DMA launch) straight into VTCM
-// while computing 2x4 HVX batched dots from VTCM with ZERO l2fetch!
 __attribute__((noinline))
 static void run_q4_gemm_batch_udma_slice(uint32_t tid) {
     const q4_gemm_batch_job_t *jb = &g_ctx.gemm_b_job;
@@ -594,7 +581,7 @@ static void run_q4_gemm_batch_udma_slice(uint32_t tid) {
     uint32_t sc_row_bytes = n_groups * 2u;
 
     uint32_t max_q_rows = (96u * 1024u) / q_stride;
-    uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
+    uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes;
     uint32_t tile_rows = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
     uint32_t tile_cap = jb->udma_tile_cap ? jb->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
     if (tile_rows > tile_cap) tile_rows = tile_cap;
@@ -710,8 +697,6 @@ static void run_q4_gemm_batch_udma_slice(uint32_t tid) {
     __atomic_fetch_or(&g_ctx.gemm_b_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
-// 4-thread HVX batched Q8_G32 quantization + word-stripe transpose into xb_lohi_vtcm
-// for striped-weight Q4_G32 kernels (bit-identical scales/sums to run_quant_batch_slice).
 __attribute__((noinline))
 static void run_q4_stripe_quant_batch_slice(uint32_t tid) {
     const quant_job_t *qj = &g_ctx.quant_job;
@@ -731,12 +716,10 @@ static void run_q4_stripe_quant_batch_slice(uint32_t tid) {
     if (idx1 > total) idx1 = total;
 
     uint32_t x_al = (((uintptr_t)qj->src0) & 127u) == 0u;
-    // Fast 4-thread split for B=1, cols=2048 (n_blk32=2 -> 4 half-blocks of 16 groups).
-    // Each thread quantizes 16 groups and writes its disjoint 64B half of each transposed vector via Q6_vmaskedstoreq_QAV.
     if (batch == 1u && cols == 2048u && nt == 4u && tid < 4u) {
         HVX_Vector *vout_tok = (HVX_Vector *)g_ctx.xb_lohi_st_vtcm;
-        uint32_t blk32 = tid >> 1;      // 0 or 1
-        uint32_t half  = tid & 1u;      // 0: groups 0..15 -> bytes 0..63; 1: groups 16..31 -> bytes 64..127
+        uint32_t blk32 = tid >> 1;
+        uint32_t half  = tid & 1u;
         uint32_t g8_base = (blk32 << 2) + (half << 1);
         HVX_Vector lo0, lo1, hi0, hi1;
         for (uint32_t w = 0u; w < 2u; w++) {
@@ -950,8 +933,6 @@ static void run_q4_stripe_gemm_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-thread double-buffered User DMA + striped Q4_G32 batched GEMM slice (supports optional top2_mode).
-// Reuses the exact ping-pong UDMA slot/descriptor machinery of run_q4_gemm_batch_udma_slice.
 __attribute__((noinline))
 static void run_q4_stripe_gemm_batch_udma_slice(uint32_t tid) {
     const q4_gemm_batch_job_t *jb = &g_ctx.gemm_b_job;
@@ -1018,7 +999,6 @@ static void run_q4_stripe_gemm_batch_udma_slice(uint32_t tid) {
         udma_desc_publish(ds);
         udma_start(dq);
     }
-    // Build B=1 act metadata while Tile 0 UDMA is in flight.
     if (fast_b1_2048) {
         q4st_build_act1(&g_q4st_scratch[tid].act.a1, (const uint8_t *)g_ctx.xb_lohi_st_vtcm, XB_LOHI_STRIDE_BYTES, g_xb_sc, g_xb_sum, 0u, 0u);
     }
@@ -1112,9 +1092,6 @@ static void run_q4_stripe_gemm_batch_udma_slice(uint32_t tid) {
     __atomic_fetch_or(&g_ctx.gemm_b_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
-// Pure-HVX 16-group (512-weight = 128B) Q2_G32 raw dot-product helper (NO vror!).
-// Uses Q6_Vub_vlsr_VubR (eliminates 1 vand for w3!) and returns raw adjacent-pair word sums
-// to be combined via Deal-Then-Add hvx_deal_add_w(d1, d0).
 static __attribute__((always_inline)) inline HVX_Vector hvx_q2_dot16(
     HVX_Vector p, HVX_Vector x0, HVX_Vector x1, HVX_Vector x2, HVX_Vector x3, HVX_Vector v_03
 ) {

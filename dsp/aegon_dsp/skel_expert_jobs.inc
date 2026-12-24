@@ -1,8 +1,3 @@
-// Batched MoE expert jobs, routing reduction and gathers.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// Canonical cache-invariant & batch-invariant MoE reduction + HC stream injection.
-// Used identically by Method 9, Method 15, and Method 16!
 static __attribute__((always_inline)) inline void hvx_qwen4_moe_reduce_and_inject(
     const float * __restrict shexp_out,
     const float * __restrict exp_out_base,
@@ -31,13 +26,6 @@ static __attribute__((always_inline)) inline void hvx_qwen4_moe_reduce_and_injec
     }
 }
 
-// 1-dispatch 4-HVX work-stealing batched MoE expert runner (Q2_G32 & Q2_G64)!
-// Shares weight loads & unpacks across up to 4 tokens per expert, runs SwiGLU+quant in parallel
-// across all 4 HVX threads, and writes directly to canonical [tok][tok_k] output slots.
-// Scratch layout inside g_l2_scratch (768 KB, unused during op_code == 1):
-//   [  0 KB ..  64 KB): thr_gate[4][4][1024] f32
-//   [ 64 KB .. 128 KB): thr_up[4][4][1024]   f32
-//   [128 KB .. 192 KB): thr_dn_q[4][4][2048] bytes (down quantized views: 4*256B q + 128B sc + 256B sum)
 #define Q4P_MOE_Q2G_TOK_STRIDE 2432u
 #define Q4P_MOE_Q3G_TOK_STRIDE 2688u
 #define Q4P_MOE_DN_SLOT_STRIDE 2048u
@@ -167,7 +155,6 @@ static void run_q2g_experts_batch_slice(uint32_t tid) {
     }
 }
 
-// 1-dispatch 4-HVX work-stealing batched MoE expert runner (homogeneous Q3_G32).
 __attribute__((noinline))
 static void run_q3g32_experts_batch_slice(uint32_t tid) {
     q2g_experts_batch_job_t *jb = &g_ctx.q2g_batch_job;
@@ -250,8 +237,6 @@ static void run_q3g32_experts_batch_slice(uint32_t tid) {
     }
 }
 
-// 1-dispatch 4-HVX work-stealing batched MoE expert runner for mixed-dtype groups
-// (each group carries 2-bit dtype in `grp->n_toks[31:30]`: 0=Q2_G64, 1=Q2_G32, 2=Q3_G32).
 __attribute__((noinline))
 static void run_mixed_aegon_experts_batch_slice(uint32_t tid) {
     q2g_experts_batch_job_t *jb = &g_ctx.q2g_batch_job;
@@ -427,8 +412,6 @@ static void run_mixed_aegon_experts_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-thread row-sliced multi-token Q2_G32/Q2_G64 GEMM for small chunks (n_groups < nt)
-// so even a 1..3 expert chunk utilizes all 4 HVX threads while sharing weights across m tokens!
 __attribute__((noinline))
 static void run_q2g_moe_rows_batch_slice(uint32_t tid) {
     const q2g_moe_rows_batch_job_t *jb = &g_ctx.q2g_rows_b_job;
@@ -459,9 +442,8 @@ static void run_q2g_moe_rows_batch_slice(uint32_t tid) {
     }
 }
 
-static void run_step_link_sync_slice(uint32_t tid); // step_link.inc
+static void run_step_link_sync_slice(uint32_t tid);
 
-// 4-thread canonical MoE reduction + HC inject across `batch` tokens in ONE dispatch!
 __attribute__((noinline))
 static void run_q4_moe_reduce_batch_slice(uint32_t tid) {
     const q4_moe_reduce_batch_job_t *rj = &g_ctx.q4_red_b_job;

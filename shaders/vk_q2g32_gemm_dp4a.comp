@@ -1,12 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Hardware INT8 DP4A (SPIR-V 1.6 OpSDotAccSat / PackedVectorFormat4x8Bit) Q2_G32 GEMM!
-// - 64 threads/WG = 4 row-groups x 16 lanes/row-group; each row-group computes 4 rows x 4 tokens
-//   (16 rows x 4 tokens per WG): 100% lane utilization on BOTH cols=512 (down, 1 pass) and cols=2048 (4 passes)!
-// - Zero barriers on Adreno/Mali/NVIDIA (gl_SubgroupSize >= 16) via 4-step width-16 subgroupShuffleXor
-// - Reuses vk_quant_act.comp Q8_G32 activations via exact IEEE-754 zero-point factor 0.1875 (= 1.5 / 8.0)
-// - Grid-stride row loop keeps dispatch grid strictly <= 65535 on mobile GPUs
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
@@ -17,18 +11,17 @@ layout(std430, set = 0, binding = 3) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off;   // byte_off / 4 (always 8B aligned -> multiple of 2)
-    uint sc_word_off;   // byte_off / 4
-    uint q_uvec4_off;   // Q8_G32 activation buffer offset in uvec4 (16B) units
-    uint meta_vec2_off; // Q8_G32 meta buffer offset in vec2 (8B) units
-    uint y_f32_off;     // output float offset
-    uint batch;         // number of tokens
-    uint y_row_stride;  // output stride between tokens (in floats)
+    uint qs_word_off;
+    uint sc_word_off;
+    uint q_uvec4_off;
+    uint meta_vec2_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
 } pc;
 
 shared vec4 s_fb[4][64];
 
-// Patched at build time into SPIR-V `OpSDotAccSat %int %a %b %acc PackedVectorFormat4x8Bit`!
 int aegon_sdot4_acc(uint a, uint b, int acc) {
     return acc + int(a ^ b);
 }
@@ -58,8 +51,8 @@ float dot_u2_q8(uvec2 w, uvec4 xl, uvec4 xh) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint rg = lid >> 4u;    // 0..3 row-group
-    uint lane = lid & 15u;  // 0..15 lane within row-group
+    uint rg = lid >> 4u;
+    uint lane = lid & 15u;
     uint t_base = gl_WorkGroupID.y * 4u;
     if (t_base >= pc.batch) return;
 

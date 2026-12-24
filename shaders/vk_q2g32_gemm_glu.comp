@@ -1,14 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Fused gate + up + SiLU multi-token FP32 Q2_G32 (2.5 bpw SoA) GEMM with built-in token gather!
-// - 64 lanes per row (identical reduction order to `vk_q2g32_gemv_glu.comp` -> bit-exact on cols=2048!):
-//   100% lane utilization on cols=2048 (n_groups=64, single coalesced 512B/wave burst),
-//   2 rows x 4 tokens per WG (4x weight reuse + 4x activation reuse)!
-// - Optional indirect gather via `idx_buf[idx_off + t]` when `idx_off != 0xFFFFFFFFu` eliminates
-//   any separate gather dispatch/buffer for expert-grouped MoE prefill & speculative verify!
-// - Zero barriers on 64-wide Adreno wavefronts (`gl_NumSubgroups == 1`), 1-barrier hybrid on Mali/NVIDIA
-// - Grid-stride row loop keeps dispatch grid strictly <= 65535 on mobile GPUs
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab  { uvec2 slab2[]; };
@@ -19,18 +11,17 @@ layout(std430, set = 0, binding = 3) readonly buffer IdxBuf { uint assign_tok[];
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint g_qs_word_off; // byte_off / 4 (always 8B aligned -> multiple of 2)
-    uint g_sc_word_off; // byte_off / 4
-    uint u_qs_word_off; // byte_off / 4
-    uint u_sc_word_off; // byte_off / 4
-    uint x_vec4_off;    // float_off / 4 (base of [B, cols] when indexed, or contiguous)
-    uint y_f32_off;     // output float offset
-    uint batch;         // number of routed tokens for this expert
-    uint y_row_stride;  // output stride between tokens (in floats)
-    uint idx_off;       // 0xFFFFFFFF = contiguous x_in; else assign_tok[idx_off + t]
+    uint g_qs_word_off;
+    uint g_sc_word_off;
+    uint u_qs_word_off;
+    uint u_sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+    uint idx_off;
 } pc;
 
-// 2 rows x 2 (gate,up) x 4 tokens = 16 floats per subgroup (max 8 subgroups)
 shared float s_sub[16][8];
 
 float read_scale(uint sc_word_off, uint sh_idx) {
@@ -95,7 +86,6 @@ void main() {
         uint s0 = r0 * n_groups;
         uint s1 = r1 * n_groups;
 
-        // (g_r0, g_r1, u_r0, u_r1) per token
         vec4 at0 = vec4(0.0);
         vec4 at1 = vec4(0.0);
         vec4 at2 = vec4(0.0);

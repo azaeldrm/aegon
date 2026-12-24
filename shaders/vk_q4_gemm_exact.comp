@@ -1,14 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Bit-exact 4x4 tiled Q4_G32 SoA GEMM for MoE prefill & speculative verification:
-// Y[t, r] = dot(W_q4_g32[r, 0..cols], X[t, 0..cols]) for t in 0..batch_tokens.
-// Matches `vk_q4_gemv.comp` FP32 accumulation order (including `x_sum8` tree reduction) so
-// 40-layer 256-expert MoE routers never flip boundary ties between batched prefill/verify
-// and single-token decode!
-// - 4 rows x 4 tokens per 64-thread WG (16 outputs/WG, 4x weight reuse + 4x activation reuse)
-// - Zero-barrier subgroupAdd on 64-wide Adreno wavefronts (1-barrier hybrid on Mali/NVIDIA)
-// - Grid-stride row looping keeps gx <= 65535 on all mobile Vulkan 1.1 GPUs
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };

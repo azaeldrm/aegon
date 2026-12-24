@@ -1,15 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Zero-idle coalesced Q4_G32 SoA GEMV for non-multiple-of-64 `n_groups`!
-// Eliminates 25%-87.5% idle wavefront lanes on cols=1536 (n_groups=48), cols=2560 (n_groups=80),
-// cols=9216 (n_groups=288), and cols=256 (n_groups=8) while preserving 100% coalesced 1024-byte
-// DRAM bursts and 4x activation reuse per weight load!
-//
-// Preconditions (enforced by dispatcher):
-//   - gl_SubgroupSize >= 16 (true on Adreno 750 = 64, NVIDIA = 32, Mali-G710 = 16)
-//   - Either (n_groups == 8 && rows % 32 == 0)  [32 rows/WG, 0 loops, 0 LDS, 0 barriers]
-//   - Or     (n_groups % 16 == 0 && rows % 16 == 0) [16 rows/WG, 4 strips x 4 contiguous rows]
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
@@ -19,15 +10,15 @@ layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint cols;
-    uint qs_word_off; // byte_off / 4 (always 16B aligned -> multiple of 4)
-    uint sc_word_off; // byte_off / 4
-    uint x_vec4_off;  // float_off / 4
-    uint y_f32_off;   // float_off
+    uint qs_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
     float alpha;
-    uint add_to_y;    // 0 = store; >0 = fused gelu_tanh(val) * y_out[add_to_y + r]
+    uint add_to_y;
 } pc;
 
-shared float s_acc[64]; // [16 rows][4 quarters]
+shared float s_acc[64];
 
 float read_scale(uint sh_idx) {
     uint widx = pc.sc_word_off + (sh_idx >> 1);
@@ -72,7 +63,6 @@ void main() {
     uint qs_u4_off = pc.qs_word_off >> 2;
 
     if (n_groups == 8u) {
-        // 32 rows/WG (4 strips x 8 contiguous rows x 8 groups = 4 exact 1024B bursts, 0 barriers!)
         uint sub_r = lid >> 3;
         uint g = lid & 7u;
         uint xb = pc.x_vec4_off + (g << 3);
@@ -115,12 +105,10 @@ void main() {
         return;
     }
 
-    // General n_groups = 16 * m (m = 3 for cols=1536, m = 5 for cols=2560, m = 18 for cols=9216)
-    // 16 rows/WG (4 strips x 4 contiguous rows x 16*m groups = 4 strips x m exact 1024B bursts)
     uint q = lid >> 4;
     uint lane16 = lid & 15u;
     uint m = n_groups >> 4;
-    uint strip_stride = n_groups << 2; // 4 * n_groups
+    uint strip_stride = n_groups << 2;
 
     for (uint r_base = gl_WorkGroupID.x * 16u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 16u) {
         if (lane16 == 0u) {

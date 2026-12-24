@@ -1,14 +1,3 @@
-// Batched GEMM methods and their benchmarks.
-// Part of aegon_dsp_skel.c, included there in order.
-
-// Method 10: Batched Multi-Token Q4_G32 Prefill/SpecVerify GEMM on 4-HVX (up to 32 tokens per call, VTCM-backed!)
-// in[0]: dummy (if dsp_va != 0) or weight_buf
-// in[1]: x_batch[batch * cols] f32
-// in[2]: uint32_t[6..7] { rows, cols, sc_off, batch, dsp_va, udma_mode, [udma_tile_cap] }
-//        udma_mode: 0=auto (follows AEGON_HVX_UDMA & B<=UDMA_MAX_GEMM_B), 1=force UDMA bypass=1,
-//                   2=force UDMA bypass=0, 3=force l2fetch
-// out[0]: y_batch[batch * rows] f32
-// out[1]: uint64_t[4] stats (stats[3] = udma_pack_stats when udma_mode==1 or 2, else 0)
 static void copy_glu_quant_out_for_bench(
     uint8_t *dst, uint32_t dst_len,
     uint32_t rows, uint32_t batch, uint32_t dst_dtype, uint32_t from_b1_bank, uint32_t dst_striped
@@ -61,13 +50,6 @@ static void copy_glu_quant_out_for_bench(
     }
 }
 
-// Method 30: Striped-weight Q4/Q3 & fused GLU+quant benchmark dispatcher (subop in params[7]).
-// subop=0 (or nLen < 32): Q4 striped plain GEMM
-// subop=1: Q3 striped plain GEMM (params[8]=hi1_off)
-// subop=2: Q3 striped fused GLU+quant (B=1..4; params[8..13]={hi1_off, up_off, is_silu, dst_dtype, dst_had_log2, dst_striped})
-// subop=3: Q4 striped fused GLU+quant (B=1..4; params[9..13]={up_off, is_silu, dst_dtype, dst_had_log2, dst_striped})
-// subop=4: Q3 legacy fused GLU+quant  (B=1..4; same params as subop=2)
-// subop=5: Q4 legacy fused GLU+quant  (B=1..4; same params as subop=3)
 static int op_q4_stripe_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3u || n_out < 2u) return -1;
     if (pra[2].buf.nLen < 20u || pra[n_in + 1u].buf.nLen < 32u) return -2;
@@ -198,7 +180,6 @@ static int op_q4_stripe_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             }
             t1 = read_utimer(); c1 = read_upcycle();
         } else {
-            // subop == 5u: legacy Q4 fused GLU+quant
             c0 = read_upcycle(); t0 = read_utimer();
             if (batch == 1u) {
                 from_b1_bank = 1u;
@@ -234,7 +215,6 @@ static int op_q4_stripe_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             }
             t1 = read_utimer(); c1 = read_upcycle();
         }
-        // Copy quantized output to out[0] AFTER timer stops for 0-bit verification
         copy_glu_quant_out_for_bench((uint8_t *)out_pv, out_len, rows, batch, dst_dtype, from_b1_bank, (subop <= 3u) ? dst_striped : 0u);
     } else {
         hvx_leave(locked);
@@ -324,7 +304,6 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t udma_flags_acc = 0u;
 
     if (hmx_bench_mode) {
-        // Measure HVX on the same matrix first, then run full HMX breakdown + verified HMX into y_all.
         uint64_t hc0 = read_upcycle();
         uint64_t ht0 = read_utimer();
         run_q4_gemm_batch_hvx_chunked(
@@ -339,7 +318,6 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         stats[11] = hc1 - hc0;
         stats[12] = ht1 - ht0;
         if ((stats[2] & 1u) == 0u) {
-            // HMX did not run (unavailable/disabled/failed): leave HVX output in y_all
             run_q4_gemm_batch_hvx_chunked(
                 w_base, sc_all, x_all, rows, cols, batch, y_all,
                 stripe_mode, udma_req, raw_tile_cap, udma_tile_cap,
@@ -420,14 +398,6 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
-// Method 11: Sub-4-bit Symmetric 2.5 bpw Q2_G32 GEMV on 4-HVX (44.4% less DRAM than Q4_G32!)
-// in[0]: dummy (if dsp_va != 0) or weight_buf
-// in[1]: x[cols] f32
-// in[2]: uint32_t[4..7] { rows, cols, sc_off, dsp_va, [iters], [udma_mode], [udma_tile_cap] }
-// out[0]: y[rows] f32
-// out[1]: uint64_t[4] stats:
-//   legacy (in[2] < 20B): { cycles, utimer_ticks, rows, cols }
-//   extended (in[2] >= 20B): { cycles, utimer_ticks, mat_bytes * iters, udma_packed_stats }
 static int op_q2_g32_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
     if (pra[2].buf.nLen < 16u || pra[n_in + 1].buf.nLen < 32u) return -2;

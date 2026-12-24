@@ -1,10 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Fully-resident GPU MoE Q2_G32 weighted down-projection expert kernel (rotated or unrotated).
-// 4 output rows/WG (16 lanes/row -> 100% lane utilization for cols=512..4096, zero barriers on sg>=16).
-// SPEC_GROUPED == 0: decode & bit-exact verify B=1..8 (gy = top_k, gz = batch).
-// SPEC_GROUPED == 1: batched prefill grouped by expert, 8 tokens/tile (gy = e_end-e_start, gz = ceil(B/8)).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_GROUPED = 0u;
 
