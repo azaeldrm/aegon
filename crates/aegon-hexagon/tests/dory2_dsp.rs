@@ -15,8 +15,9 @@ use aegon_core::weights::WeightSource;
 use aegon_cpu::dory2::{Dory2CpuModel, Dory2CpuSession};
 use aegon_hexagon::dory2_dsp::{
     DSP_METHOD_DORY2, Dory2DspBackend, Dory2HexStateLayout, Dory2HexagonModel,
-    Dory2HexagonSession, Dory2LayerDesc, dory2_max_hexagon_ctx_from_config,
-    planned_dory2_hexagon_bytes_from_config, validate_dory2_hexagon_config,
+    Dory2HexagonSession, Dory2LayerDesc, dory2_max_hexagon_ctx_from_config, dory2_max_prefill_b,
+    dory2_scratch_peak_bytes, planned_dory2_hexagon_bytes_from_config,
+    validate_dory2_hexagon_config,
 };
 use aegon_hexagon::fastrpc::{RemoteArg, RemoteBuf, remote_scalars_make};
 use aegon_hexagon::qwen35_dsp::HEXAGON_DENSE_MAPPED_RPCMEM_BYTES;
@@ -50,6 +51,7 @@ struct HostEmuLib {
     invoke: FnSkelInvoke,
     lock: Mutex<()>,
     vtcm_bytes: u64,
+    hmx_on: bool,
 }
 
 // SAFETY: Access to the global emulated DSP context is serialized by `self.lock`.
@@ -57,71 +59,85 @@ unsafe impl Send for HostEmuLib {}
 // SAFETY: Access to the global emulated DSP context is serialized by `self.lock`.
 unsafe impl Sync for HostEmuLib {}
 
+fn compile_host_emu_lib(tag: &str, enable_hmx: bool) -> Arc<HostEmuLib> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
+    let src = dsp_dir.join("aegon_dsp_skel.c");
+    let so_path = std::env::temp_dir().join(format!(
+        "libaegon_dory2_emu_{tag}_{}.so",
+        std::process::id()
+    ));
+    let mut cmd = Command::new("cc");
+    cmd.args([
+        "-O0",
+        "-shared",
+        "-fPIC",
+        "-Wno-psabi",
+        "-Wno-unused-function",
+        "-Wno-unused-parameter",
+    ]);
+    if enable_hmx {
+        cmd.args(["-DAEGON_HMX_HOST_SIM=1", "-pthread"]);
+    }
+    let status = cmd
+        .arg(format!("-I{}", dsp_dir.display()))
+        .arg(&src)
+        .arg("-o")
+        .arg(&so_path)
+        .arg("-lm")
+        .status()
+        .expect("failed to invoke cc for host emulator shared library");
+    assert!(status.success(), "compiling host emulator aegon_dsp_skel.c failed");
+
+    let c_path = CString::new(so_path.to_str().unwrap()).unwrap();
+    // SAFETY: `so_path` was just built as a valid shared object exposing `aegon_dsp_skel_handle_invoke`.
+    let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
+    assert!(!handle.is_null(), "dlopen({}) failed", so_path.display());
+    let sym_name = CString::new("aegon_dsp_skel_handle_invoke").unwrap();
+    // SAFETY: `handle` is a valid dlopen handle.
+    let sym = unsafe { dlsym(handle, sym_name.as_ptr()) };
+    assert!(!sym.is_null(), "dlsym(aegon_dsp_skel_handle_invoke) failed");
+    // SAFETY: `aegon_dsp_skel_handle_invoke` has signature `int(uint64_t, uint32_t, remote_arg*)`.
+    let invoke: FnSkelInvoke = unsafe { std::mem::transmute(sym) };
+
+    let mut init_in = [4u32, 8u32 * 1024 * 1024, 0u32, u32::from(enable_hmx)];
+    let mut init_out = [0u64; 6];
+    let mut pra = [
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: init_in.as_mut_ptr().cast(),
+                n_len: std::mem::size_of_val(&init_in),
+            },
+        },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: init_out.as_mut_ptr().cast(),
+                n_len: std::mem::size_of_val(&init_out),
+            },
+        },
+    ];
+    // SAFETY: `pra` holds valid buffers for `op_init`.
+    let rc = unsafe { invoke(1, remote_scalars_make(2, 1, 1), pra.as_mut_ptr()) };
+    assert_eq!(rc, 0, "emulated op_init failed with rc={rc}");
+    let vtcm_bytes = init_out[1];
+    let hmx_on = ((init_out[5] >> 40) & 1) != 0;
+    assert_eq!(hmx_on, enable_hmx, "unexpected HMX state in host emu {tag}");
+    Arc::new(HostEmuLib {
+        invoke,
+        lock: Mutex::new(()),
+        vtcm_bytes,
+        hmx_on,
+    })
+}
+
 fn host_emu_lib() -> &'static Arc<HostEmuLib> {
     static EMU: OnceLock<Arc<HostEmuLib>> = OnceLock::new();
-    EMU.get_or_init(|| {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
-        let src = dsp_dir.join("aegon_dsp_skel.c");
-        let so_path = std::env::temp_dir().join(format!(
-            "libaegon_dory2_emu_{}.so",
-            std::process::id()
-        ));
-        let status = Command::new("cc")
-            .args([
-                "-O0",
-                "-shared",
-                "-fPIC",
-                "-Wno-psabi",
-                "-Wno-unused-function",
-                "-Wno-unused-parameter",
-            ])
-            .arg(format!("-I{}", dsp_dir.display()))
-            .arg(&src)
-            .arg("-o")
-            .arg(&so_path)
-            .arg("-lm")
-            .status()
-            .expect("failed to invoke cc for host emulator shared library");
-        assert!(status.success(), "compiling host emulator aegon_dsp_skel.c failed");
+    EMU.get_or_init(|| compile_host_emu_lib("hvx", false))
+}
 
-        let c_path = CString::new(so_path.to_str().unwrap()).unwrap();
-        // SAFETY: `so_path` was just built as a valid shared object exposing `aegon_dsp_skel_handle_invoke`.
-        let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
-        assert!(!handle.is_null(), "dlopen({}) failed", so_path.display());
-        let sym_name = CString::new("aegon_dsp_skel_handle_invoke").unwrap();
-        // SAFETY: `handle` is a valid dlopen handle.
-        let sym = unsafe { dlsym(handle, sym_name.as_ptr()) };
-        assert!(!sym.is_null(), "dlsym(aegon_dsp_skel_handle_invoke) failed");
-        // SAFETY: `aegon_dsp_skel_handle_invoke` has signature `int(uint64_t, uint32_t, remote_arg*)`.
-        let invoke: FnSkelInvoke = unsafe { std::mem::transmute(sym) };
-
-        let mut init_in = [4u32, 8u32 * 1024 * 1024, 0u32, 0u32];
-        let mut init_out = [0u64; 6];
-        let mut pra = [
-            RemoteArg {
-                buf: RemoteBuf {
-                    pv: init_in.as_mut_ptr().cast(),
-                    n_len: std::mem::size_of_val(&init_in),
-                },
-            },
-            RemoteArg {
-                buf: RemoteBuf {
-                    pv: init_out.as_mut_ptr().cast(),
-                    n_len: std::mem::size_of_val(&init_out),
-                },
-            },
-        ];
-        // SAFETY: `pra` holds valid buffers for `op_init`.
-        let rc = unsafe { invoke(1, remote_scalars_make(2, 1, 1), pra.as_mut_ptr()) };
-        assert_eq!(rc, 0, "emulated op_init failed with rc={rc}");
-        let vtcm_bytes = init_out[1];
-        Arc::new(HostEmuLib {
-            invoke,
-            lock: Mutex::new(()),
-            vtcm_bytes,
-        })
-    })
+fn host_emu_hmx_lib() -> &'static Arc<HostEmuLib> {
+    static EMU_HMX: OnceLock<Arc<HostEmuLib>> = OnceLock::new();
+    EMU_HMX.get_or_init(|| compile_host_emu_lib("hmx", true))
 }
 
 struct HostEmuBackend {
@@ -192,6 +208,10 @@ impl Dory2DspBackend for HostEmuBackend {
 
     fn vtcm_bytes(&self) -> u64 {
         self.lib.vtcm_bytes
+    }
+
+    fn hmx_enabled(&self) -> bool {
+        self.lib.hmx_on
     }
 }
 
@@ -734,6 +754,7 @@ fn dory2_c_kernel_verifier_passes() {
     let status = Command::new("cc")
         .args([
             "-O0",
+            "-pthread",
             "-Wall",
             "-Wextra",
             "-Wno-psabi",
@@ -1033,6 +1054,18 @@ fn dory2_tiny_snapshot_restore_reset_and_error_rules() {
 fn dory2_4b_memory_budget_table_and_validation() {
     let cfg = real_4b_config();
     validate_dory2_hexagon_config(&cfg).unwrap();
+    let max_b = dory2_max_prefill_b(&cfg);
+    let peak_128 = dory2_scratch_peak_bytes(&cfg, 128);
+    let peak_32 = dory2_scratch_peak_bytes(&cfg, 32);
+    let peak_1 = dory2_scratch_peak_bytes(&cfg, 1);
+    eprintln!(
+        "DORY2-4B SCRATCH: B=1 {:.1} KiB | B=32 {:.2} MiB | B=128 {:.2} MiB (max_prefill_b={max_b})",
+        peak_1 as f64 / 1024.0,
+        peak_32 as f64 / 1_048_576.0,
+        peak_128 as f64 / 1_048_576.0,
+    );
+    assert_eq!(max_b, 128, "real 4B must fit full B=128 in g_prefill_l2");
+    assert!(peak_128 <= 13824 * 1024);
 
     for fmt in [KvFormat::Q8G32, KvFormat::F16] {
         for kv_mode in [Dory2KvMode::PerLoop, Dory2KvMode::LastLoop] {
@@ -1498,4 +1531,87 @@ fn dory2_reconfigure_vlayers_write_failure_never_mismatches() {
     assert_eq!(tracker.current_mapped(), model_mapped);
     drop(hex_model);
     assert_eq!(tracker.current_mapped(), 0);
+}
+
+#[test]
+fn dory2_tiny_hmx_b128_prefill_matches_cpu_and_hvx() {
+    let pack = build_tiny_hvx_pack();
+    let (cpu_model, hvx_model) = open_pair(&pack, 256);
+    let hmx_ws = WeightSource::open(&pack.path).unwrap();
+    let hmx_backend: Arc<dyn Dory2DspBackend> = Arc::new(HostEmuBackend {
+        lib: Arc::clone(host_emu_hmx_lib()),
+    });
+    let hmx_model = Arc::new(
+        Dory2HexagonModel::load_with_backend(hmx_ws, 256, KvFormat::Q8G32, hmx_backend).unwrap(),
+    );
+    assert!(hmx_model.hmx_on);
+
+    let prompt: Vec<u32> = (0..128u32).map(|i| (i * 13 + 7) % 319).collect();
+    let mut cpu = Dory2CpuSession::with_options(
+        Arc::clone(&cpu_model),
+        256,
+        2,
+        2,
+        Dory2KvMode::PerLoop,
+    )
+    .unwrap();
+    let mut hvx = Dory2HexagonSession::with_options(
+        Arc::clone(&hvx_model),
+        256,
+        2,
+        2,
+        Dory2KvMode::PerLoop,
+    )
+    .unwrap();
+    let mut hmx = Dory2HexagonSession::with_options(
+        Arc::clone(&hmx_model),
+        256,
+        2,
+        2,
+        Dory2KvMode::PerLoop,
+    )
+    .unwrap();
+    assert_eq!(hvx.prefill_chunk_size(), 32);
+    assert_eq!(hmx.prefill_chunk_size(), 128);
+
+    cpu.prefill_tokens(&prompt).unwrap();
+    hvx.prefill_tokens(&prompt).unwrap();
+    hmx.prefill_tokens(&prompt).unwrap();
+
+    let st = hmx.last_step_stats();
+    assert!(st[7] > 0, "expected HMX matmuls > 0, got stats={st:?}");
+    assert_eq!(st[8], 0, "unexpected HMX fallback: stats={st:?}");
+
+    let hmx_logits = hmx.read_logits().unwrap().to_vec();
+    let hvx_logits = hvx.read_logits().unwrap().to_vec();
+    let (cos_cpu, err_cpu) = cosine_and_max_err(&cpu.logits, &hmx_logits);
+    let (cos_hvx, err_hvx) = cosine_and_max_err(&hvx_logits, &hmx_logits);
+    eprintln!(
+        "DORY2 HMX B=128 K=2: vs_cpu=(cos={cos_cpu:.6}, max={err_cpu:.4e}) vs_hvx=(cos={cos_hvx:.6}, max={err_hvx:.4e}) hmx_ran={} fb={}",
+        st[7], st[8]
+    );
+    assert!(
+        cos_cpu > 0.998 && err_cpu < 0.05 && cos_hvx > 0.998 && err_hvx < 0.05,
+        "HMX B=128 prefill diverged: vs_cpu=({cos_cpu:.6},{err_cpu:.4e}) vs_hvx=({cos_hvx:.6},{err_hvx:.4e})"
+    );
+    assert_eq!(argmax_slice(&cpu.logits), argmax_slice(&hmx_logits));
+    assert_eq!(hmx.last_top2().best_id, argmax_slice(&hmx_logits));
+
+    let mut tok = argmax_slice(&cpu.logits);
+    for step in 0..3 {
+        cpu.forward_token(tok, true).unwrap();
+        let got = hmx.forward_token_argmax(tok).unwrap();
+        let dec_st = hmx.last_step_stats();
+        assert_eq!(dec_st[7], 0, "decode step {step} must not use HMX");
+        let got_logits = hmx.read_logits().unwrap().to_vec();
+        let (d_cos, d_err) = cosine_and_max_err(&cpu.logits, &got_logits);
+        assert!(
+            d_cos > 0.998 && d_err < 0.05,
+            "post-HMX decode step {step} diverged: cos={d_cos:.6} err={d_err:.4e}"
+        );
+        let exp = argmax_slice(&cpu.logits);
+        let gap = (cpu.logits[exp as usize] - cpu.logits[got as usize]).abs();
+        assert!(got == exp || gap < 2.0 * d_err);
+        tok = exp;
+    }
 }

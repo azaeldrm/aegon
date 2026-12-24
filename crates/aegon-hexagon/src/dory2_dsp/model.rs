@@ -34,6 +34,9 @@ pub trait Dory2DspBackend: Send + Sync {
     fn ensure_active(&self) -> Result<(), String>;
     fn yield_resources(&self);
     fn vtcm_bytes(&self) -> u64;
+    fn hmx_enabled(&self) -> bool {
+        false
+    }
 }
 
 struct FastRpcDory2Backend {
@@ -41,6 +44,7 @@ struct FastRpcDory2Backend {
     handle: u64,
     lease: DspResourceLease,
     vtcm_bytes: u64,
+    hmx_on: bool,
 }
 
 impl FastRpcDory2Backend {
@@ -57,6 +61,7 @@ impl FastRpcDory2Backend {
             }
         };
         let vtcm_bytes = init_out[1];
+        let hmx_on = ((init_out[5] >> 40) & 1) != 0;
         let stripe_on = hvx_stripe_enabled(vtcm_bytes);
         let lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, true);
         lease.yield_resources(&rpc, handle);
@@ -65,6 +70,7 @@ impl FastRpcDory2Backend {
             handle,
             lease,
             vtcm_bytes,
+            hmx_on,
         })
     }
 }
@@ -143,6 +149,10 @@ impl Dory2DspBackend for FastRpcDory2Backend {
     fn vtcm_bytes(&self) -> u64 {
         self.vtcm_bytes
     }
+
+    fn hmx_enabled(&self) -> bool {
+        self.hmx_on
+    }
 }
 
 impl Drop for FastRpcDory2Backend {
@@ -195,6 +205,7 @@ pub struct Dory2HexagonModel {
     pub tokenizer: AegonTokenizer,
     pub kv_format: KvFormat,
     pub max_ctx: usize,
+    pub hmx_on: bool,
     pub(crate) backend: Arc<dyn Dory2DspBackend>,
     pub(crate) slabs: Vec<MappedBuf>,
     pub(crate) seam: MappedBuf,
@@ -834,12 +845,14 @@ impl Dory2HexagonModel {
             return Err(e);
         }
 
+        let hmx_on = backend.hmx_enabled();
         Ok(Self {
             weights,
             cfg,
             tokenizer,
             kv_format,
             max_ctx,
+            hmx_on,
             backend,
             slabs,
             seam,

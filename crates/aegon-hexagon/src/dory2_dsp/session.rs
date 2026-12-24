@@ -7,9 +7,9 @@ use aegon_cpu::pool::CpuPool;
 use crate::DspTop2;
 use crate::fastrpc::{RemoteArg, RemoteBuf};
 
-use super::budget::check_dory2_hexagon_memory_fit;
+use super::budget::{check_dory2_hexagon_memory_fit, dory2_max_prefill_b};
 use super::desc::{
-    DORY2_MAX_PREFILL_B, DORY2_STEP_FLAG_ALL_NORM_OUT, DORY2_STEP_FLAG_COMPUTE_HEAD,
+    DORY2_HVX_PREFILL_B, DORY2_STEP_FLAG_ALL_NORM_OUT, DORY2_STEP_FLAG_COMPUTE_HEAD,
     DORY2_STEP_FLAG_KV_Q8, DORY2_STEP_FLAG_LM_HEAD_STRIPED, DORY2_STEP_FLAG_STATE_PROJ_STRIPED,
     DORY2_SUBOP_STEP, Dory2HexLayerSlot, Dory2HexStateLayout, Dory2LayerDesc, Dory2StepDesc,
     transpose_gdp_s_dsp_to_host, transpose_gdp_s_host_to_dsp,
@@ -68,10 +68,12 @@ pub struct Dory2HexagonSession {
     unusable_reason: Option<String>,
     vlayers_buf: MappedBuf,
     cpu_pool: CpuPool,
+    prefill_b: usize,
     h_batch: Vec<f32>,
     norm_buf: Vec<f32>,
     norm_batch: Vec<f32>,
     last_top2: DspTop2,
+    last_stats: [u64; 20],
     logits_valid: bool,
     pub logits: Vec<f32>,
 }
@@ -328,6 +330,17 @@ impl Dory2HexagonSession {
             cpu_threads
         };
         let hs = cfg.hidden_size;
+        let max_b = dory2_max_prefill_b(cfg);
+        let default_b = if model.hmx_on {
+            max_b
+        } else {
+            max_b.min(DORY2_HVX_PREFILL_B)
+        };
+        let prefill_b = std::env::var("AEGON_HEXAGON_PREFILL_B")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(default_b)
+            .clamp(1, max_b);
 
         Ok(Self {
             max_ctx: effective_ctx,
@@ -339,10 +352,12 @@ impl Dory2HexagonSession {
             unusable_reason: None,
             vlayers_buf,
             cpu_pool: CpuPool::new(n_thr),
-            h_batch: vec![0.0f32; DORY2_MAX_PREFILL_B * hs],
+            prefill_b,
+            h_batch: vec![0.0f32; prefill_b * hs],
             norm_buf: vec![0.0f32; hs],
-            norm_batch: vec![0.0f32; DORY2_MAX_PREFILL_B * hs],
+            norm_batch: Vec::new(),
             last_top2: DspTop2::default(),
+            last_stats: [0u64; 20],
             logits_valid: false,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
@@ -809,6 +824,14 @@ impl Dory2HexagonSession {
         self.last_top2
     }
 
+    pub fn prefill_chunk_size(&self) -> usize {
+        self.prefill_b
+    }
+
+    pub fn last_step_stats(&self) -> [u64; 20] {
+        self.last_stats
+    }
+
     pub fn read_logits(&mut self) -> Result<&[f32], String> {
         self.ensure_usable()?;
         if !self.logits_valid {
@@ -837,14 +860,20 @@ impl Dory2HexagonSession {
         tokens: &[u32],
         compute_head: bool,
         all_norm_out: bool,
-    ) -> Result<(), String> {
+    ) -> Result<[u64; 20], String> {
         let state_dsp_va = self.state_buf_ref()?.dsp_va as u32;
         let b = tokens.len();
-        debug_assert!((1..=DORY2_MAX_PREFILL_B).contains(&b));
+        debug_assert!((1..=self.prefill_b).contains(&b));
         self.model.ensure_dsp_active()?;
 
         let cfg = &self.model.cfg;
         let hs = cfg.hidden_size;
+        if self.h_batch.len() < b * hs {
+            self.h_batch.resize(b * hs, 0.0);
+        }
+        if all_norm_out && self.norm_batch.len() < b * hs {
+            self.norm_batch.resize(b * hs, 0.0);
+        }
         for (t, &tok) in tokens.iter().enumerate() {
             self.model
                 .embed_token(tok, &mut self.h_batch[t * hs..(t + 1) * hs])?;
@@ -920,7 +949,7 @@ impl Dory2HexagonSession {
             &mut self.norm_buf[..hs]
         };
         let mut top2 = DspTop2::default();
-        let mut stats = [0u64; 12];
+        let mut stats = [0u64; 20];
         let mut args = [
             RemoteArg {
                 buf: RemoteBuf {
@@ -960,15 +989,16 @@ impl Dory2HexagonSession {
                 .copy_from_slice(&self.norm_batch[(b - 1) * hs..b * hs]);
         }
         self.last_top2 = top2;
+        self.last_stats = stats;
         self.logits_valid = false;
         self.pos += b;
-        Ok(())
+        Ok(stats)
     }
 
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         self.ensure_usable()?;
         self.validate_tokens(&[token_id])?;
-        self.run_dsp_chunk(&[token_id], false, false)?;
+        let _ = self.run_dsp_chunk(&[token_id], false, false)?;
         if compute_logits {
             self.model
                 .lm_head_logits(&self.cpu_pool, &self.norm_buf, &mut self.logits)?;
@@ -981,12 +1011,12 @@ impl Dory2HexagonSession {
         self.ensure_usable()?;
         self.validate_tokens(&[token_id])?;
         if self.model.has_dsp_lm_head() {
-            self.run_dsp_chunk(&[token_id], true, false)?;
+            let _ = self.run_dsp_chunk(&[token_id], true, false)?;
             if (self.last_top2.flags & 1) == 0 && self.last_top2.best_bits != 0xff80_0000 {
                 return Ok(self.last_top2.best_id);
             }
         } else {
-            self.run_dsp_chunk(&[token_id], false, false)?;
+            let _ = self.run_dsp_chunk(&[token_id], false, false)?;
         }
         let logits = self.read_logits()?;
         Ok(crate::gemma4_dsp::argmax_raw(logits))
@@ -998,12 +1028,57 @@ impl Dory2HexagonSession {
             return Ok(());
         }
         self.validate_tokens(tokens)?;
+        let profile = crate::dense_profile_enabled();
+        let t_all = if profile {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let mut acc = [0u64; 20];
+        let mut chunks = 0usize;
         let mut off = 0usize;
         while off < tokens.len() {
-            let take = (tokens.len() - off).min(DORY2_MAX_PREFILL_B);
+            let take = (tokens.len() - off).min(self.prefill_b);
             let is_last = off + take == tokens.len();
-            self.run_dsp_chunk(&tokens[off..off + take], is_last && self.model.has_dsp_lm_head(), false)?;
+            let st = self.run_dsp_chunk(&tokens[off..off + take], is_last && self.model.has_dsp_lm_head(), false)?;
+            if profile {
+                for (a, &v) in acc.iter_mut().zip(st.iter()) {
+                    *a = a.saturating_add(v);
+                }
+                chunks += 1;
+            }
             off += take;
+        }
+        if let Some(t0) = t_all {
+            let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let ms = crate::ticks_to_ms;
+            eprintln!(
+                "[dory2 prefill n={} chunks={} b={} K={}] wall={:.1} dsp={:.1} ms | gdp={:.1} (mat={:.1} conv={:.1} recur={:.1}) attn={:.1} (mat={:.1} exp={:.1} hmx={:.1} sm={:.1} rest={:.1}) mlp={:.1} (up={:.1} act={:.1} dn={:.1}) cond={:.1} head={:.1} | hmx: ran={} fallback={}",
+                tokens.len(),
+                chunks,
+                self.prefill_b,
+                self.loops,
+                wall_ms,
+                ms(acc[1]),
+                ms(acc[2]),
+                ms(acc[9]),
+                ms(acc[10]),
+                ms(acc[11]),
+                ms(acc[3]),
+                ms(acc[12]),
+                ms(acc[13]),
+                ms(acc[14]),
+                ms(acc[15]),
+                ms(acc[16]),
+                ms(acc[4]),
+                ms(acc[17]),
+                ms(acc[18]),
+                ms(acc[19]),
+                ms(acc[5]),
+                ms(acc[6]),
+                acc[7],
+                acc[8],
+            );
         }
         Ok(())
     }
@@ -1019,8 +1094,8 @@ impl Dory2HexagonSession {
         let mut out = vec![0.0f32; tokens.len() * vocab];
         let mut off = 0usize;
         while off < tokens.len() {
-            let take = (tokens.len() - off).min(DORY2_MAX_PREFILL_B);
-            self.run_dsp_chunk(&tokens[off..off + take], false, true)?;
+            let take = (tokens.len() - off).min(self.prefill_b);
+            let _ = self.run_dsp_chunk(&tokens[off..off + take], false, true)?;
             for t in 0..take {
                 self.model.lm_head_logits(
                     &self.cpu_pool,

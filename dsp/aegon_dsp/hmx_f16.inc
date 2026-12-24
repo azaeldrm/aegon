@@ -719,6 +719,7 @@ typedef struct {
     const float    *fused_ple_src;
     uint8_t        *fused_dst_act_vtcm;
     uint32_t        fused_dst_kt;
+    uint32_t        fused_relu2;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
     uint32_t        sim_fail_block;
 #endif
@@ -1298,6 +1299,58 @@ static __attribute__((noinline)) void hmx_fused_ple_geglu_pack_32cols(
     }
 }
 
+static __attribute__((noinline)) void hmx_fused_relu2_pack_32cols(
+    const void * __restrict out_up,
+    const float * __restrict up_tok_scales,
+    uint8_t * __restrict down_act_vtcm,
+    uint32_t b,
+    uint32_t batch,
+    uint32_t na,
+    uint32_t kt_dn
+) {
+    const HVX_Vector v_one_hf = Q6_Vh_vsplat_R(0x3c00);
+    const HVX_Vector vz = Q6_V_vzero();
+    const HVX_Vector *tu_all = (const HVX_Vector *)out_up;
+    int8_t *blk_exp = g_hmx_fused_blk_exp[b];
+
+    for (uint32_t ta = 0u; ta < na; ta++) {
+        const HVX_Vector *tu = tu_all + (size_t)ta * 16u;
+        HVX_Vector *dst = (HVX_Vector *)(down_act_vtcm + ((size_t)ta * kt_dn + b) * HMX_TILE_BYTES);
+        uint32_t t_base = ta * 32u;
+
+        for (uint32_t p = 0u; p < 16u; p++) {
+            uint32_t t0 = t_base + p * 2u;
+            if (t0 >= batch) {
+                dst[p] = vz;
+                continue;
+            }
+            uint32_t t1 = t0 + 1u;
+
+            HVX_VectorPair qu = Q6_Wqf32_vmpy_VhfVhf(tu[p], v_one_hf);
+
+            HVX_Vector v_s0 = hvx_splat_f32(up_tok_scales[t0]);
+            HVX_Vector u0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(qu)), v_s0));
+            HVX_Vector r0 = Q6_Vsf_vmax_VsfVsf(u0, vz);
+            HVX_Vector a0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r0, r0));
+            float inv0 = 1.0f;
+            blk_exp[t0] = hmx_vec32_pow2_exp(a0, &inv0);
+            HVX_Vector qa0 = Q6_Vqf32_vmpy_VsfVsf(a0, hvx_splat_f32(inv0));
+
+            HVX_Vector qa1 = vz;
+            if (t1 < batch) {
+                HVX_Vector v_s1 = hvx_splat_f32(up_tok_scales[t1]);
+                HVX_Vector u1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(qu)), v_s1));
+                HVX_Vector r1 = Q6_Vsf_vmax_VsfVsf(u1, vz);
+                HVX_Vector a1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r1, r1));
+                float inv1 = 1.0f;
+                blk_exp[t1] = hmx_vec32_pow2_exp(a1, &inv1);
+                qa1 = Q6_Vqf32_vmpy_VsfVsf(a1, hvx_splat_f32(inv1));
+            }
+            dst[p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(qa1, qa0));
+        }
+    }
+}
+
 static __attribute__((noinline)) void run_hmx_fused_rescale_act_slice(uint32_t tid) {
     const hmx_fused_mlp_job_t *j = &g_hmx_fused_job;
     const uint32_t total_pairs = j->na * 16u;
@@ -1389,6 +1442,11 @@ static inline int hmx_try_convert_one_slot(hmx_gemm_job_t *j) {
                 hmx_fused_ple_geglu_pack_32cols(
                     out_ptr, j->fused_ple_src, g_hmx_act.tok_scales,
                     j->fused_dst_act_vtcm, b, j->rows, j->batch, j->na, j->fused_dst_kt
+                );
+            } else if (j->fused_relu2) {
+                hmx_fused_relu2_pack_32cols(
+                    out_ptr, g_hmx_fused_gu_scales,
+                    j->fused_dst_act_vtcm, b, j->batch, j->na, j->fused_dst_kt
                 );
             } else {
                 hmx_unpack_out_32rows(
@@ -1517,6 +1575,11 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
                 hmx_fused_ple_geglu_pack_32cols(
                     out_ptr, j->fused_ple_src, g_hmx_act.tok_scales,
                     j->fused_dst_act_vtcm, b, j->rows, j->batch, j->na, j->fused_dst_kt
+                );
+            } else if (j->fused_relu2) {
+                hmx_fused_relu2_pack_32cols(
+                    out_ptr, g_hmx_fused_gu_scales,
+                    j->fused_dst_act_vtcm, b, j->batch, j->na, j->fused_dst_kt
                 );
             } else {
                 hmx_unpack_out_32rows(
@@ -1718,6 +1781,7 @@ static inline void hmx_setup_kchunk_job(
     j->fused_ple_src     = NULL;
     j->fused_dst_act_vtcm = NULL;
     j->fused_dst_kt      = 0u;
+    j->fused_relu2       = 0u;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
     j->sim_fail_block    = 0xffffffffu;
 #endif
@@ -2457,6 +2521,192 @@ static __attribute__((noinline)) int dispatch_q4_hmx_fused_ple_b(
     g_ctx.job_kind = JOB_KIND_HMX_Q4_GEMM_B;
     dispatch_current_job();
     return (g_hmx_job.abort_flag == 0u) ? 1 : 0;
+}
+
+static inline int hmx_plan_fused_relu2_mlp_vtcm(
+    uint32_t hs, uint32_t inter, uint32_t na, uint32_t avail_bytes,
+    uint32_t *out_k_chunk, uint32_t *out_n_slots_up, uint32_t *out_n_slots_dn, uint32_t *out_single_chunk
+) {
+    uint32_t avail_tiles = avail_bytes / HMX_TILE_BYTES;
+    uint32_t kt_up = hs >> 5;
+    uint32_t kt_inter = inter >> 5;
+    uint32_t slot_up = kt_up + na;
+
+    uint32_t fixed_up_1 = 1u + na * kt_inter + na * kt_up;
+    uint32_t fixed_dn_1 = 1u + na * kt_inter;
+    uint32_t slot_dn_1  = kt_inter + na;
+    if (fixed_up_1 + HMX_MIN_RING_SLOTS * slot_up <= avail_tiles
+        && fixed_dn_1 + HMX_MIN_RING_SLOTS * slot_dn_1 <= avail_tiles) {
+        uint32_t s_up = (avail_tiles - fixed_up_1) / slot_up;
+        uint32_t s_dn = (avail_tiles - fixed_dn_1) / slot_dn_1;
+        if (s_up > HMX_MAX_RING_SLOTS) s_up = HMX_MAX_RING_SLOTS;
+        if (s_dn > HMX_MAX_RING_SLOTS) s_dn = HMX_MAX_RING_SLOTS;
+        *out_k_chunk      = inter;
+        *out_n_slots_up   = s_up;
+        *out_n_slots_dn   = s_dn;
+        *out_single_chunk = 1u;
+        return 1;
+    }
+
+    uint32_t base_up = 1u + na * kt_up;
+    if (base_up + HMX_MIN_RING_SLOTS * slot_up >= avail_tiles) return 0;
+    if (base_up + HMX_MIN_RING_SLOTS * na >= avail_tiles) return 0;
+
+    uint32_t max_kt_up = (avail_tiles - base_up - HMX_MIN_RING_SLOTS * slot_up) / na;
+    uint32_t max_kt_dn = (avail_tiles - base_up - HMX_MIN_RING_SLOTS * na) / (na + HMX_MIN_RING_SLOTS);
+    uint32_t max_kt = (max_kt_up < max_kt_dn) ? max_kt_up : max_kt_dn;
+    max_kt &= ~31u;
+    if (max_kt < 32u) return 0;
+
+    uint32_t k_chunk_max = max_kt << 5;
+    if (k_chunk_max > inter) k_chunk_max = inter;
+    uint32_t n_chunks = (inter + k_chunk_max - 1u) / k_chunk_max;
+    uint32_t balanced = (((inter + n_chunks - 1u) / n_chunks) + 1023u) & ~1023u;
+    uint32_t k_chunk = (balanced <= k_chunk_max) ? balanced : k_chunk_max;
+    uint32_t kt_c = k_chunk >> 5;
+    uint32_t fixed = base_up + na * kt_c;
+    if (fixed >= avail_tiles) return 0;
+
+    uint32_t rem = avail_tiles - fixed;
+    uint32_t s_up = rem / slot_up;
+    uint32_t s_dn = rem / (kt_c + na);
+    if (s_up < HMX_MIN_RING_SLOTS || s_dn < HMX_MIN_RING_SLOTS) return 0;
+    if (s_up > HMX_MAX_RING_SLOTS) s_up = HMX_MAX_RING_SLOTS;
+    if (s_dn > HMX_MAX_RING_SLOTS) s_dn = HMX_MAX_RING_SLOTS;
+    *out_k_chunk      = k_chunk;
+    *out_n_slots_up   = s_up;
+    *out_n_slots_dn   = s_dn;
+    *out_single_chunk = 0u;
+    return 1;
+}
+
+static __attribute__((noinline)) int dispatch_q4_hmx_fused_relu2_mlp_b(
+    const float *x_f32,
+    const uint8_t *up_qs, const uint16_t *up_sc, uint32_t up_striped,
+    const uint8_t *down_qs, const uint16_t *down_sc, uint32_t down_striped,
+    uint32_t hs, uint32_t inter, uint32_t batch,
+    float *out_f32,
+    uint64_t *acc_up, uint64_t *acc_act, uint64_t *acc_down
+) {
+    if (!hmx_can_handle(inter, hs, batch) || !hmx_can_handle(hs, inter, batch)) return 0;
+    if (!hmx_ensure_locked()) return 0;
+
+    const uint32_t na = (batch + 31u) >> 5;
+    const uint32_t kt_up = hs >> 5;
+    uint32_t k_chunk = 0u, n_slots_up = 0u, n_slots_dn = 0u, single_chunk = 0u;
+    if (!hmx_plan_fused_relu2_mlp_vtcm(hs, inter, na, g_hmx.vtcm_bytes, &k_chunk, &n_slots_up, &n_slots_dn, &single_chunk)) {
+        return 0;
+    }
+
+    g_hmx_act.packed_valid = 0u;
+    g_hmx_act.x_all = NULL;
+
+    uint8_t *bias_vtcm = g_hmx.vtcm_base;
+    uint8_t *down_act_vtcm;
+    uint8_t *up_act_vtcm;
+    uint8_t *up_ring_vtcm;
+    uint8_t *down_ring_vtcm;
+    if (single_chunk) {
+        down_act_vtcm  = bias_vtcm + HMX_TILE_BYTES;
+        up_act_vtcm    = down_act_vtcm + (size_t)na * (k_chunk >> 5) * HMX_TILE_BYTES;
+        up_ring_vtcm   = up_act_vtcm + (size_t)na * kt_up * HMX_TILE_BYTES;
+        down_ring_vtcm = up_act_vtcm;
+    } else {
+        up_act_vtcm    = bias_vtcm + HMX_TILE_BYTES;
+        down_act_vtcm  = up_act_vtcm + (size_t)na * kt_up * HMX_TILE_BYTES;
+        up_ring_vtcm   = down_act_vtcm + (size_t)na * (k_chunk >> 5) * HMX_TILE_BYTES;
+        down_ring_vtcm = up_ring_vtcm;
+    }
+
+    uint64_t tp0 = read_utimer();
+    hmx_setup_kchunk_job(&g_hmx_job, x_f32, NULL, NULL, 32u, hs, batch, NULL, 0u, 0u, hs, 1u, 0u);
+    g_hmx_job.act_vtcm = up_act_vtcm;
+    g_ctx.job_kind = JOB_KIND_HMX_PACK_ACT;
+    dispatch_current_job();
+    for (uint32_t t = 0u; t < batch; t++) g_hmx_fused_gu_scales[t] = g_hmx_act.tok_scales[t];
+    if (acc_up) *acc_up += read_utimer() - tp0;
+
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+    uint32_t fail_up_dispatch = 0u;
+    if (g_hmx_sim_fail_after >= 0) {
+        if (g_hmx_sim_fail_after == 0) {
+            fail_up_dispatch = 1u;
+            g_hmx_sim_fail_after = -1;
+        } else {
+            g_hmx_sim_fail_after--;
+        }
+    }
+    uint32_t fail_dn_dispatch = 0u;
+    if (!fail_up_dispatch && g_hmx_sim_fail_after >= 0) {
+        if (g_hmx_sim_fail_after == 0) {
+            fail_dn_dispatch = 1u;
+            g_hmx_sim_fail_after = -1;
+        } else {
+            g_hmx_sim_fail_after--;
+        }
+    }
+#endif
+
+    for (uint32_t k0 = 0u; k0 < inter; k0 += k_chunk) {
+        uint32_t k_len = inter - k0;
+        if (k_len > k_chunk) k_len = k_chunk;
+        uint32_t kt_dn = k_len >> 5;
+
+        uint64_t t0 = read_utimer();
+        const uint8_t *up_qs_c = up_qs + (size_t)k0 * (size_t)(hs >> 1);
+        const uint16_t *up_sc_c = up_sc + (size_t)k0 * (size_t)(hs >> 5);
+        hmx_setup_kchunk_job(
+            &g_hmx_job, NULL, up_qs_c, up_sc_c,
+            k_len, hs, batch, NULL, up_striped,
+            0u, hs, n_slots_up, 0u
+        );
+        g_hmx_job.act_vtcm           = up_act_vtcm;
+        g_hmx_job.ring_vtcm          = up_ring_vtcm;
+        g_hmx_job.fused_relu2        = 1u;
+        g_hmx_job.fused_dst_act_vtcm = down_act_vtcm;
+        g_hmx_job.fused_dst_kt       = kt_dn;
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+        if (fail_up_dispatch && k0 == 0u) {
+            g_hmx_job.sim_fail_block = (g_hmx_job.n_blocks > 1u) ? 1u : 0u;
+        }
+#endif
+        g_ctx.job_kind = JOB_KIND_HMX_Q4_GEMM_B;
+        dispatch_current_job();
+        uint64_t t1 = read_utimer();
+        if (acc_up) *acc_up += t1 - t0;
+        if (g_hmx_job.abort_flag != 0u) {
+            return 0;
+        }
+
+        g_hmx_fused_job.down_act_vtcm = down_act_vtcm;
+        g_hmx_fused_job.batch         = batch;
+        g_hmx_fused_job.na            = na;
+        g_hmx_fused_job.kt_dn         = kt_dn;
+        g_ctx.job_kind = JOB_KIND_HMX_FUSED_RESCALE_ACT;
+        dispatch_current_job();
+        uint64_t t2 = read_utimer();
+        if (acc_act) *acc_act += t2 - t1;
+
+        hmx_setup_kchunk_job(
+            &g_hmx_job, NULL, down_qs, down_sc,
+            hs, inter, batch, out_f32, down_striped,
+            k0, k_len, n_slots_dn, (k0 > 0u) ? 1u : 0u
+        );
+        g_hmx_job.act_vtcm  = down_act_vtcm;
+        g_hmx_job.ring_vtcm = down_ring_vtcm;
+#if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
+        if (fail_dn_dispatch && k0 == 0u) {
+            g_hmx_job.sim_fail_block = (g_hmx_job.n_blocks > 1u) ? 1u : 0u;
+        }
+#endif
+        g_ctx.job_kind = JOB_KIND_HMX_Q4_GEMM_B;
+        dispatch_current_job();
+        if (acc_down) *acc_down += read_utimer() - t2;
+        if (g_hmx_job.abort_flag != 0u) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 #endif

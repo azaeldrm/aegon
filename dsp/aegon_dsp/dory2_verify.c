@@ -1,9 +1,12 @@
 #define _GNU_SOURCE
+#define AEGON_HMX_HOST_SIM 1
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 
 #include "aegon_dsp_skel.c"
@@ -328,6 +331,20 @@ static void test_conv_batch(uint32_t conv_ch, uint32_t in_stride, uint32_t batch
     g_ctx.dory2_conv_job.batch = batch;
     dispatch_current_job();
 
+    float *in_inplace = (float *)xalloc_aligned(128, (size_t)batch * in_stride * sizeof(float));
+    float *h_inplace = (float *)xalloc_aligned(128, (size_t)3u * conv_ch * sizeof(float));
+    memcpy(in_inplace, in_buf, (size_t)batch * in_stride * sizeof(float));
+    memcpy(h_inplace, h_init, (size_t)3u * conv_ch * sizeof(float));
+    g_ctx.job_kind = JOB_KIND_DORY2_CONV_SILU;
+    g_ctx.dory2_conv_job.in_base = in_inplace;
+    g_ctx.dory2_conv_job.conv_w = conv_w;
+    g_ctx.dory2_conv_job.conv_hist = h_inplace;
+    g_ctx.dory2_conv_job.out_base = in_inplace;
+    g_ctx.dory2_conv_job.conv_ch = conv_ch;
+    g_ctx.dory2_conv_job.in_stride = in_stride;
+    g_ctx.dory2_conv_job.batch = batch;
+    dispatch_current_job();
+
     for (uint32_t t = 0u; t < batch; t++) {
         g_ctx.job_kind = JOB_KIND_DORY2_CONV_SILU;
         g_ctx.dory2_conv_job.in_base = in_buf + (size_t)t * in_stride;
@@ -341,14 +358,24 @@ static void test_conv_batch(uint32_t conv_ch, uint32_t in_stride, uint32_t batch
     float h_err = max_abs_diff(h_dsp, h_ref, (size_t)3u * conv_ch);
     float b1_err = max_abs_diff(out_dsp, out_b1, (size_t)batch * conv_ch);
     float b1_herr = max_abs_diff(h_dsp, h_b1, (size_t)3u * conv_ch);
-    printf("CONV ch=%u stride=%u B=%u: out_err=%.3e hist_err=%.3e b1_out=%.3e b1_hist=%.3e\n",
-           conv_ch, in_stride, batch, o_err, h_err, b1_err, b1_herr);
-    if (o_err > 1e-4f || h_err > 1e-6f || b1_err > 1e-6f || b1_herr > 0.0f) {
+    float ip_err = 0.0f;
+    float ip_tail_err = 0.0f;
+    for (uint32_t t = 0u; t < batch; t++) {
+        float d1 = max_abs_diff(in_inplace + (size_t)t * in_stride, out_dsp + (size_t)t * conv_ch, conv_ch);
+        if (d1 > ip_err) ip_err = d1;
+        float d2 = max_abs_diff(in_inplace + (size_t)t * in_stride + conv_ch, in_buf + (size_t)t * in_stride + conv_ch, in_stride - conv_ch);
+        if (d2 > ip_tail_err) ip_tail_err = d2;
+    }
+    float ip_herr = max_abs_diff(h_inplace, h_dsp, (size_t)3u * conv_ch);
+    printf("CONV ch=%u stride=%u B=%u: out_err=%.3e hist_err=%.3e b1_out=%.3e b1_hist=%.3e ip_err=%.3e ip_tail=%.3e\n",
+           conv_ch, in_stride, batch, o_err, h_err, b1_err, b1_herr, ip_err, ip_tail_err);
+    if (o_err > 1e-4f || h_err > 1e-6f || b1_err > 1e-6f || b1_herr > 0.0f || ip_err > 0.0f || ip_tail_err > 0.0f || ip_herr > 0.0f) {
         fprintf(stderr, "FAIL: conv check failed\n");
         exit(3);
     }
 
     free(in_buf); free(conv_w); free(h_init); free(h_ref); free(h_dsp); free(h_b1);
+    free(in_inplace); free(h_inplace);
     free(out_ref); free(out_dsp); free(out_b1);
 }
 
@@ -588,6 +615,348 @@ static void test_q4_shape(const char *label, uint32_t rows, uint32_t cols, uint3
     free(w); free(x); free(out_ref); free(out_dsp); free(qs); free(qs_st); free(sc);
 }
 
+static void *xalloc_low32(size_t bytes) {
+    size_t sz = (bytes + 4095u) & ~(size_t)4095u;
+    if (sz == 0u) sz = 4096u;
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (p == MAP_FAILED || !p || ((uintptr_t)p + sz) > 0xffffffffULL) {
+        fprintf(stderr, "FAIL: mmap MAP_32BIT %zu bytes failed\n", sz);
+        exit(98);
+    }
+    memset(p, 0, sz);
+    return p;
+}
+
+static size_t d2_align128(size_t v) {
+    return (v + 127u) & ~(size_t)127u;
+}
+
+static uint32_t d2_alloc_f32(uint8_t *buf, size_t *cur, uint32_t n, rng_t *rng, float scale, float bias) {
+    *cur = d2_align128(*cur);
+    uint32_t off = (uint32_t)*cur;
+    float *p = (float *)(buf + off);
+    for (uint32_t i = 0u; i < n; i++) p[i] = rng_f32(rng, scale) + bias;
+    *cur += (size_t)n * sizeof(float);
+    return off;
+}
+
+static void d2_alloc_q4(
+    uint8_t *buf, size_t *cur, uint32_t rows, uint32_t cols, uint32_t striped, rng_t *rng,
+    uint32_t *qs_off, uint32_t *sc_off
+) {
+    float *w = (float *)xalloc_aligned(128, (size_t)rows * cols * sizeof(float));
+    float sc = 0.45f / sqrtf((float)cols);
+    for (size_t i = 0u; i < (size_t)rows * cols; i++) w[i] = rng_f32(rng, sc);
+    size_t q_bytes = (size_t)rows * (cols >> 1);
+    size_t s_bytes = (size_t)rows * (cols >> 5) * sizeof(uint16_t);
+    uint8_t *qs_tmp = (uint8_t *)xalloc_aligned(128, q_bytes);
+    *cur = d2_align128(*cur);
+    *qs_off = (uint32_t)*cur;
+    *cur += q_bytes;
+    *cur = d2_align128(*cur);
+    *sc_off = (uint32_t)*cur;
+    *cur += s_bytes;
+    quant_q4_soa_ref(w, rows, cols, qs_tmp, (uint16_t *)(buf + *sc_off));
+    if (striped) {
+        q4_stripe_rearrange_weights(buf + *qs_off, qs_tmp, rows, cols);
+    } else {
+        memcpy(buf + *qs_off, qs_tmp, q_bytes);
+    }
+    free(qs_tmp);
+    free(w);
+}
+
+static double d2_rel_rms(const float *a, const float *b, size_t n) {
+    double se = 0.0, sr = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double d = (double)a[i] - (double)b[i];
+        se += d * d;
+        sr += (double)b[i] * (double)b[i];
+    }
+    return sr > 0.0 ? sqrt(se / sr) : sqrt(se);
+}
+
+static int d2_init_hmx(uint32_t hmx_flags) {
+    uint32_t init_in[4] = { 4u, 8u * 1024u * 1024u, 0u, hmx_flags };
+    uint64_t init_out[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+    remote_arg pra[2];
+    pra[0].buf.pv = init_in;
+    pra[0].buf.nLen = sizeof(init_in);
+    pra[1].buf.pv = init_out;
+    pra[1].buf.nLen = sizeof(init_out);
+    if (aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(2, 1, 1), pra) != 0) return -1;
+    return ((init_out[5] >> 40) & 1ULL) ? 1 : 0;
+}
+
+static void test_dory2_step_hmx_and_fallbacks(void) {
+    rng_t rng = { 0xD021BEEF55AA3311ULL };
+    const uint32_t hs = 256u;
+    const uint32_t inter = 512u;
+    const uint32_t vocab = 320u;
+    const uint32_t n_heads = 4u;
+    const uint32_t n_kv = 2u;
+    const uint32_t hd = 64u;
+    const uint32_t q_dim = n_heads * hd;
+    const uint32_t kv_dim = n_kv * hd;
+    const uint32_t hv = 8u;
+    const uint32_t dv = 32u;
+    const uint32_t hk = 2u;
+    const uint32_t dk = 64u;
+    const uint32_t m = 3u;
+    const uint32_t vd = hv * dv;
+    const uint32_t kd = hk * dk;
+    const uint32_t conv_ch = m * (vd + kd) + kd;
+    const uint32_t gdp_in_rows = conv_ch + vd + m * hv + hv;
+    const uint32_t rank = 256u;
+    const uint32_t loops = 2u;
+    const uint32_t max_loops = 2u;
+    const uint32_t cond_rows = 3u;
+    const uint32_t kv_cap = 160u;
+    const uint32_t total_b = 64u;
+
+    const uint32_t kinds[9] = {
+        DORY2_LAYER_GDP, DORY2_LAYER_ATTN, DORY2_LAYER_MLP,
+        DORY2_LAYER_GDP, DORY2_LAYER_ATTN, DORY2_LAYER_MLP,
+        DORY2_LAYER_GDP, DORY2_LAYER_ATTN, DORY2_LAYER_MLP
+    };
+
+    size_t slab_sz = 4u * 1024u * 1024u;
+    uint8_t *slab = (uint8_t *)xalloc_low32(slab_sz);
+    size_t seam_sz = 1024u * 1024u;
+    uint8_t *seam = (uint8_t *)xalloc_low32(seam_sz);
+    size_t vl_sz = 16384u;
+    dory2_layer_desc_t *vl_base = (dory2_layer_desc_t *)xalloc_low32(vl_sz);
+
+    size_t sc = 0u;
+    dory2_layer_desc_t phys[9];
+    memset(phys, 0, sizeof(phys));
+    for (uint32_t l = 0u; l < 9u; l++) {
+        phys[l].kind = kinds[l];
+        phys[l].slab_dsp_va = (uint32_t)(uintptr_t)slab;
+        phys[l].norm_off = d2_alloc_f32(slab, &sc, hs, &rng, 0.1f, 1.0f);
+        if (l >= 3u) {
+            phys[l].flags = DORY2_VL_FLAG_HAS_COND;
+            phys[l].cond_gamma_off = d2_alloc_f32(slab, &sc, hs, &rng, 0.08f, 0.0f);
+            phys[l].cond_beta_off  = d2_alloc_f32(slab, &sc, hs, &rng, 0.05f, 0.0f);
+            phys[l].cond_gate_off  = d2_alloc_f32(slab, &sc, hs, &rng, 0.08f, 0.0f);
+            phys[l].cond_ag_off    = d2_alloc_f32(slab, &sc, rank, &rng, 0.1f, 0.0f);
+            d2_alloc_q4(slab, &sc, rank, hs, 0u, &rng, &phys[l].down_qs_off, &phys[l].down_sc_off);
+            d2_alloc_q4(slab, &sc, hs, rank, 0u, &rng, &phys[l].up_qs_off, &phys[l].up_sc_off);
+        }
+        if (kinds[l] == DORY2_LAYER_GDP) {
+            d2_alloc_q4(slab, &sc, gdp_in_rows, hs, 0u, &rng, &phys[l].w0_qs_off, &phys[l].w0_sc_off);
+            d2_alloc_q4(slab, &sc, hs, vd, 0u, &rng, &phys[l].w1_qs_off, &phys[l].w1_sc_off);
+            phys[l].gdp_conv_off    = d2_alloc_f32(slab, &sc, conv_ch * 4u, &rng, 0.25f, 0.0f);
+            phys[l].gdp_a_log_off   = d2_alloc_f32(slab, &sc, hv, &rng, 0.4f, -1.5f);
+            phys[l].gdp_dt_bias_off = d2_alloc_f32(slab, &sc, hv, &rng, 0.4f, -0.5f);
+            phys[l].gdp_norm_off    = d2_alloc_f32(slab, &sc, vd, &rng, 0.1f, 1.0f);
+        } else if (kinds[l] == DORY2_LAYER_ATTN) {
+            d2_alloc_q4(slab, &sc, q_dim, hs, 0u, &rng, &phys[l].w0_qs_off, &phys[l].w0_sc_off);
+            d2_alloc_q4(slab, &sc, kv_dim, hs, 0u, &rng, &phys[l].w1_qs_off, &phys[l].w1_sc_off);
+            d2_alloc_q4(slab, &sc, kv_dim, hs, 0u, &rng, &phys[l].w2_qs_off, &phys[l].w2_sc_off);
+            d2_alloc_q4(slab, &sc, hs, q_dim, 0u, &rng, &phys[l].w3_qs_off, &phys[l].w3_sc_off);
+        } else {
+            uint32_t dn_st = (l == 5u) ? 1u : 0u;
+            d2_alloc_q4(slab, &sc, inter, hs, 0u, &rng, &phys[l].w0_qs_off, &phys[l].w0_sc_off);
+            d2_alloc_q4(slab, &sc, hs, inter, dn_st, &rng, &phys[l].w1_qs_off, &phys[l].w1_sc_off);
+            if (dn_st) phys[l].mat_dtypes |= (1u << (MAT_STRIPE_BIT_BASE + 1u));
+        }
+    }
+
+    size_t smc = 0u;
+    dory2_step_desc_t D;
+    memset(&D, 0, sizeof(D));
+    D.subop = DORY2_SUBOP_STEP;
+    D.loops = loops;
+    D.n_input_layers = 3u;
+    D.n_recurrent_layers = 3u;
+    D.n_output_layers = 3u;
+    D.hidden_size = hs;
+    D.intermediate_size = inter;
+    D.vocab_size = vocab;
+    D.num_heads = n_heads;
+    D.num_kv_heads = n_kv;
+    D.head_dim = hd;
+    D.kv_capacity = kv_cap;
+    D.gdp_value_heads = hv;
+    D.gdp_value_dim = dv;
+    D.gdp_key_heads = hk;
+    D.gdp_key_dim = dk;
+    D.gdp_writes = m;
+    D.conv_kernel = 4u;
+    D.adapter_rank = rank;
+    D.max_loops = max_loops;
+    D.rms_norm_eps = 1e-5f;
+    D.vlayers_dsp_va = (uint32_t)(uintptr_t)vl_base;
+    D.seam_dsp_va = (uint32_t)(uintptr_t)seam;
+    D.entry_norm_off = d2_alloc_f32(seam, &smc, hs, &rng, 0.1f, 1.0f);
+    D.base_alpha_off = d2_alloc_f32(seam, &smc, hs, &rng, 0.1f, 0.5f);
+    D.entry_gamma_off = d2_alloc_f32(seam, &smc, cond_rows * hs, &rng, 0.08f, 0.0f);
+    D.entry_beta_off = d2_alloc_f32(seam, &smc, cond_rows * hs, &rng, 0.05f, 0.0f);
+    D.input_mix_off = d2_alloc_f32(seam, &smc, cond_rows * hs, &rng, 0.08f, 0.0f);
+    D.exit_gate_off = d2_alloc_f32(seam, &smc, cond_rows * hs, &rng, 0.08f, 0.0f);
+    D.state_proj_bias_off = d2_alloc_f32(seam, &smc, hs, &rng, 0.05f, 0.0f);
+    D.output_norm_off = d2_alloc_f32(seam, &smc, hs, &rng, 0.1f, 1.0f);
+    d2_alloc_q4(seam, &smc, hs, hs, 0u, &rng, &D.state_proj_qs_off, &D.state_proj_sc_off);
+
+    uint32_t vseq[12] = { 0u, 1u, 2u, 3u, 4u, 5u, 3u, 4u, 5u, 6u, 7u, 8u };
+    size_t kv_q8_bytes = d2_align128(kv_q8_tensor_bytes(n_kv, kv_cap, hd));
+    size_t kv_f16_bytes = d2_align128((size_t)n_kv * kv_cap * hd * 2u);
+    size_t kv_slot_bytes = (kv_q8_bytes > kv_f16_bytes) ? kv_q8_bytes : kv_f16_bytes;
+    size_t st_cur = 0u;
+    for (uint32_t i = 0u; i < 12u; i++) {
+        vl_base[i] = phys[vseq[i]];
+        if (vl_base[i].kind == DORY2_LAYER_GDP) {
+            st_cur = d2_align128(st_cur);
+            vl_base[i].state0_off = (uint32_t)st_cur;
+            st_cur += (size_t)3u * conv_ch * sizeof(float);
+            st_cur = d2_align128(st_cur);
+            vl_base[i].state1_off = (uint32_t)st_cur;
+            st_cur += (size_t)hv * dk * dv * sizeof(float);
+        } else if (vl_base[i].kind == DORY2_LAYER_ATTN) {
+            st_cur = d2_align128(st_cur);
+            vl_base[i].state0_off = (uint32_t)st_cur;
+            st_cur += kv_slot_bytes;
+            st_cur = d2_align128(st_cur);
+            vl_base[i].state1_off = (uint32_t)st_cur;
+            st_cur += kv_slot_bytes;
+        }
+    }
+    size_t state_sz = (st_cur + 4095u) & ~(size_t)4095u;
+    uint8_t *state_buf = (uint8_t *)xalloc_low32(state_sz);
+    D.state_dsp_va = (uint32_t)(uintptr_t)state_buf;
+
+    float *h_in = (float *)xalloc_aligned(128, (size_t)total_b * hs * sizeof(float));
+    for (size_t i = 0u; i < (size_t)total_b * hs; i++) h_in[i] = rng_f32(&rng, 0.8f);
+    float *out_hvx = (float *)xalloc_aligned(128, (size_t)total_b * hs * sizeof(float));
+    float *out_hmx = (float *)xalloc_aligned(128, (size_t)total_b * hs * sizeof(float));
+    float *out_noattn = (float *)xalloc_aligned(128, (size_t)total_b * hs * sizeof(float));
+    float *out_fail_mat = (float *)xalloc_aligned(128, (size_t)total_b * hs * sizeof(float));
+    float *out_post_fail = (float *)xalloc_aligned(128, (size_t)total_b * hs * sizeof(float));
+    float *out_fail_attn = (float *)xalloc_aligned(128, (size_t)total_b * hs * sizeof(float));
+    float *out_b4_off = (float *)xalloc_aligned(128, 4u * hs * sizeof(float));
+    float *out_b4_on = (float *)xalloc_aligned(128, 4u * hs * sizeof(float));
+    float *out_f16_hvx = (float *)xalloc_aligned(128, (size_t)total_b * hs * sizeof(float));
+    float *out_f16_hmx = (float *)xalloc_aligned(128, (size_t)total_b * hs * sizeof(float));
+    aegon_top2_t top2;
+    uint64_t stats[20];
+
+    #define RUN_D2_CHUNK(flags_val, pos0_val, batch_val, in_ptr, out_ptr) do { \
+        D.flags = (flags_val); D.pos0 = (pos0_val); D.batch = (batch_val); \
+        memset(stats, 0, sizeof(stats)); \
+        remote_arg _p[5]; \
+        _p[0].buf.pv = &D; _p[0].buf.nLen = sizeof(D); \
+        _p[1].buf.pv = (void *)(in_ptr); _p[1].buf.nLen = (batch_val) * hs * 4u; \
+        _p[2].buf.pv = (void *)(out_ptr); _p[2].buf.nLen = (batch_val) * hs * 4u; \
+        _p[3].buf.pv = &top2; _p[3].buf.nLen = sizeof(top2); \
+        _p[4].buf.pv = stats; _p[4].buf.nLen = sizeof(stats); \
+        int _rc = aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(31, 2, 3), _p); \
+        if (_rc != 0) { fprintf(stderr, "FAIL: op_run_dory2_step rc=%d\n", _rc); exit(20); } \
+    } while (0)
+
+    uint32_t q8_all = DORY2_STEP_FLAG_KV_Q8 | DORY2_STEP_FLAG_ALL_NORM_OUT;
+    if (d2_init_hmx(0u) != 0) { fprintf(stderr, "FAIL: HMX off init\n"); exit(21); }
+    memset(state_buf, 0, state_sz);
+    RUN_D2_CHUNK(q8_all, 0u, 32u, h_in, out_hvx);
+    if (stats[7] != 0u || stats[8] != 0u) { fprintf(stderr, "FAIL: HVX-only used HMX\n"); exit(22); }
+    RUN_D2_CHUNK(q8_all, 32u, 32u, h_in + 32u * hs, out_hvx + 32u * hs);
+    memset(state_buf, 0, state_sz);
+    RUN_D2_CHUNK(q8_all, 0u, 4u, h_in, out_b4_off);
+
+    if (d2_init_hmx(1u) != 1) { fprintf(stderr, "FAIL: HMX on init\n"); exit(23); }
+    memset(state_buf, 0, state_sz);
+    RUN_D2_CHUNK(q8_all, 0u, total_b, h_in, out_hmx);
+    double rms_hmx = d2_rel_rms(out_hmx, out_hvx, (size_t)total_b * hs);
+    printf("DORY2_STEP HMX B=%u vs HVX B=32: relRMS=%.5f hmx_ran=%llu hmx_fb=%llu\n",
+           total_b, rms_hmx, (unsigned long long)stats[7], (unsigned long long)stats[8]);
+    if (stats[7] == 0u || stats[8] != 0u || !(rms_hmx < 3.0e-2)) {
+        fprintf(stderr, "FAIL: Dory2 HMX B=%u check failed\n", total_b);
+        exit(24);
+    }
+
+    memset(state_buf, 0, state_sz);
+    RUN_D2_CHUNK(q8_all, 0u, 4u, h_in, out_b4_on);
+    if (stats[7] != 0u || stats[8] != 0u || memcmp(out_b4_on, out_b4_off, 4u * hs * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL: Dory2 B=4 guard violated\n");
+        exit(25);
+    }
+    printf("DORY2_STEP B=4 guard: 0-bit identical to HMX-off (hmx_ran=0)\n");
+
+    if (d2_init_hmx(1u | 2u) != 1 || g_hmx.attn_enabled != 0u) {
+        fprintf(stderr, "FAIL: HMX attn=0 init\n");
+        exit(26);
+    }
+    memset(state_buf, 0, state_sz);
+    RUN_D2_CHUNK(q8_all, 0u, total_b, h_in, out_noattn);
+    double rms_noattn = d2_rel_rms(out_noattn, out_hvx, (size_t)total_b * hs);
+    printf("DORY2_STEP HMX (attn=off) B=%u: relRMS=%.5f hmx_ran=%llu attn_hmx=%llu\n",
+           total_b, rms_noattn, (unsigned long long)stats[7], (unsigned long long)stats[14]);
+    if (stats[7] == 0u || stats[8] != 0u || stats[14] != 0u || !(rms_noattn < 3.0e-2)) {
+        fprintf(stderr, "FAIL: Dory2 HMX attn=off check failed\n");
+        exit(27);
+    }
+
+    if (d2_init_hmx(1u) != 1) { fprintf(stderr, "FAIL: HMX re-enable init\n"); exit(28); }
+    memset(state_buf, 0, state_sz);
+    g_hmx_sim_fail_after = 6;
+    RUN_D2_CHUNK(q8_all, 0u, total_b, h_in, out_fail_mat);
+    double rms_fmat = d2_rel_rms(out_fail_mat, out_hvx, (size_t)total_b * hs);
+    printf("DORY2_STEP FORCED_MID_MAT_FAIL: relRMS=%.5f hmx_ran=%llu hmx_fb=%llu hmx_ok=%d\n",
+           rms_fmat, (unsigned long long)stats[7], (unsigned long long)stats[8], hmx_is_ready());
+    if (stats[8] != 1u || hmx_is_ready() || !(rms_fmat < 3.0e-2)) {
+        fprintf(stderr, "FAIL: Dory2 forced mid-mat fail check failed\n");
+        exit(29);
+    }
+
+    memset(state_buf, 0, state_sz);
+    RUN_D2_CHUNK(q8_all, 0u, total_b, h_in, out_post_fail);
+    double rms_post = d2_rel_rms(out_post_fail, out_hvx, (size_t)total_b * hs);
+    printf("DORY2_STEP POST_FAIL_HVX B=%u vs HVX B=32: relRMS=%.8f hmx_ran=%llu hmx_fb=%llu\n",
+           total_b, rms_post, (unsigned long long)stats[7], (unsigned long long)stats[8]);
+    if (stats[7] != 0u || stats[8] != 0u || memcmp(out_post_fail, out_hvx, (size_t)total_b * hs * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL: post-fail HVX B=%u was not 0-bit identical to HVX B=32\n", total_b);
+        exit(30);
+    }
+
+    if (d2_init_hmx(1u) != 1) { fprintf(stderr, "FAIL: HMX re-enable for attn fail\n"); exit(31); }
+    memset(state_buf, 0, state_sz);
+    g_hmx_attn_sim_fail_after = 1;
+    RUN_D2_CHUNK(q8_all, 0u, total_b, h_in, out_fail_attn);
+    double rms_fattn = d2_rel_rms(out_fail_attn, out_hvx, (size_t)total_b * hs);
+    printf("DORY2_STEP FORCED_MID_ATTN_FAIL: relRMS=%.5f hmx_ran=%llu hmx_fb=%llu hmx_ok=%d\n",
+           rms_fattn, (unsigned long long)stats[7], (unsigned long long)stats[8], hmx_is_ready());
+    if (stats[8] != 1u || hmx_is_ready() || !(rms_fattn < 3.0e-2)) {
+        fprintf(stderr, "FAIL: Dory2 forced mid-attn fail check failed\n");
+        exit(32);
+    }
+
+    uint32_t f16_all = DORY2_STEP_FLAG_ALL_NORM_OUT;
+    if (d2_init_hmx(0u) != 0) { fprintf(stderr, "FAIL: HMX off for F16 KV\n"); exit(33); }
+    memset(state_buf, 0, state_sz);
+    RUN_D2_CHUNK(f16_all, 0u, 32u, h_in, out_f16_hvx);
+    RUN_D2_CHUNK(f16_all, 32u, 32u, h_in + 32u * hs, out_f16_hvx + 32u * hs);
+
+    if (d2_init_hmx(1u) != 1) { fprintf(stderr, "FAIL: HMX on for F16 KV\n"); exit(34); }
+    memset(state_buf, 0, state_sz);
+    RUN_D2_CHUNK(f16_all, 0u, total_b, h_in, out_f16_hmx);
+    double rms_f16 = d2_rel_rms(out_f16_hmx, out_f16_hvx, (size_t)total_b * hs);
+    printf("DORY2_STEP HMX F16-KV B=%u: relRMS=%.5f hmx_ran=%llu attn_hmx=%llu\n",
+           total_b, rms_f16, (unsigned long long)stats[7], (unsigned long long)stats[14]);
+    if (stats[7] == 0u || stats[8] != 0u || stats[14] != 0u || !(rms_f16 < 3.0e-2)) {
+        fprintf(stderr, "FAIL: Dory2 F16-KV HMX check failed\n");
+        exit(35);
+    }
+    #undef RUN_D2_CHUNK
+
+    munmap(slab, slab_sz);
+    munmap(seam, seam_sz);
+    munmap(vl_base, vl_sz);
+    munmap(state_buf, state_sz);
+    free(h_in); free(out_hvx); free(out_hmx); free(out_noattn);
+    free(out_fail_mat); free(out_post_fail); free(out_fail_attn);
+    free(out_b4_off); free(out_b4_on); free(out_f16_hvx); free(out_f16_hmx);
+}
+
 int main(void) {
     uint32_t init_in[4] = { 4u, 8u * 1024u * 1024u, 0u, 0u };
     uint64_t init_out[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
@@ -604,11 +973,13 @@ int main(void) {
     test_gdp_batch(96u, 32u, 8u, 64u, 3u, 1u, 0x1111ULL);
     test_gdp_batch(96u, 32u, 8u, 64u, 3u, 4u, 0x2222ULL);
     test_gdp_batch(96u, 32u, 8u, 64u, 3u, 32u, 0x3333ULL);
+    test_gdp_batch(96u, 32u, 8u, 64u, 3u, 128u, 0x3444ULL);
     test_gdp_batch(8u, 32u, 2u, 64u, 3u, 4u, 0x4444ULL);
 
     test_conv_batch(11264u, 14720u, 1u, 0x5555ULL);
     test_conv_batch(11264u, 14720u, 4u, 0x6666ULL);
     test_conv_batch(11264u, 14720u, 32u, 0x7777ULL);
+    test_conv_batch(11264u, 14720u, 128u, 0x7888ULL);
 
     test_relu2_and_cond();
 
@@ -621,6 +992,8 @@ int main(void) {
     test_q4_shape("ffn_up", 12288u, 3072u, 1u, 0u, 0x8007ULL);
     test_q4_shape("ffn_down", 3072u, 12288u, 1u, 1u, 0x8008ULL);
     test_q4_shape("ffn_down", 3072u, 12288u, 4u, 1u, 0x8009ULL);
+
+    test_dory2_step_hmx_and_fallbacks();
 
     aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(5, 0, 0), NULL);
     printf("ALL DORY2 KERNEL VERIFIER CHECKS PASSED\n");

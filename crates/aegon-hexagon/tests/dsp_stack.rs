@@ -103,6 +103,7 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         ("hmx_attn_q8_gqa", 1024),
         ("dispatch_q4_hmx_fused_mlp_b", 1024),
         ("dispatch_q4_hmx_fused_ple_b", 1024),
+        ("dispatch_q4_hmx_fused_relu2_mlp_b", 1024),
         ("run_gemma4_slab_b1_body", 1100),
         ("run_qwen4_trunk_inplace", 1100),
         ("mtp_qwen35_draft_steps", 800),
@@ -110,7 +111,10 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         ("op_run_dory2_step", 512),
         ("run_dory2_step_body", 800),
         ("dory2_run_vlayer", 1024),
+        ("dory2_prefill_mat", 512),
+        ("dory2_run_attn_hvx_chunked", 512),
         ("run_dory2_gdp_slice", 3584),
+        ("dory2_gdp_head_m3_dv32_batch", 3584),
         ("run_dory2_conv_silu_slice", 512),
         ("run_dory2_cond_range", 1024),
     ] {
@@ -150,6 +154,7 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         ("run_hmx_fused_rescale_act_slice", 2048),
         ("hmx_fused_geglu_pack_32cols", 2048),
         ("hmx_fused_ple_geglu_pack_32cols", 2048),
+        ("hmx_fused_relu2_pack_32cols", 2048),
     ] {
         assert!(
             funcs.contains_key(name),

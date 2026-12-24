@@ -21,7 +21,8 @@ pub const DORY2_STEP_FLAG_ALL_NORM_OUT: u32 = 1 << 4;
 
 pub const DORY2_MAX_WRITES: usize = 4;
 pub const DORY2_MAX_DK: usize = 128;
-pub const DORY2_MAX_PREFILL_B: usize = 32;
+pub const DORY2_MAX_PREFILL_B: usize = 128;
+pub const DORY2_HVX_PREFILL_B: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

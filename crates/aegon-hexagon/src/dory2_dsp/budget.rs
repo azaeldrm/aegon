@@ -12,7 +12,8 @@ use crate::{
 };
 
 use super::desc::{
-    DORY2_MAX_DK, DORY2_MAX_PREFILL_B, DORY2_MAX_WRITES, Dory2HexStateLayout, Dory2LayerDesc,
+    DORY2_HVX_PREFILL_B, DORY2_MAX_DK, DORY2_MAX_PREFILL_B, DORY2_MAX_WRITES, Dory2HexStateLayout,
+    Dory2LayerDesc,
 };
 
 pub(crate) const DORY2_LAYERS_PER_SLAB: usize = 8;
@@ -20,7 +21,7 @@ pub(crate) const DORY2_L2_SCRATCH_BYTES: usize = 768 * 1024;
 pub(crate) const DORY2_PREFILL_L2_BYTES: usize = 13824 * 1024;
 const DORY2_MAX_WORKERS: usize = 4;
 
-fn dory2_scratch_peak_bytes(cfg: &Dory2Config, batch: usize) -> usize {
+pub fn dory2_scratch_peak_bytes(cfg: &Dory2Config, batch: usize) -> usize {
     let hs = cfg.hidden_size;
     let inter = cfg.intermediate_size;
     let rank = cfg.adapter_rank.max(32);
@@ -29,30 +30,41 @@ fn dory2_scratch_peak_bytes(cfg: &Dory2Config, batch: usize) -> usize {
     let vd = cfg.gdp_value_total();
     let dk = cfg.gdp_key_dim;
     let m = cfg.gdp_writes;
-    let conv_ch = cfg.conv_channels();
     let gdp_in_rows = cfg.gdp_in_rows();
 
     let alloc_b = |n_f32: usize| -> usize { align_up((n_f32 * 4) as u64, 128) as usize };
-    let perm = 6 * alloc_b(batch * hs);
-    let ad = alloc_b(batch * rank) + alloc_b(batch * hs);
-    let kn_thr = align_up((batch * m * dk) as u64, 32) as usize;
-    let qn_thr = align_up((batch * dk) as u64, 32) as usize;
-    let gr_thr = align_up((batch * 16) as u64, 32) as usize;
-    let gdp = alloc_b(batch * gdp_in_rows)
-        + alloc_b(batch * conv_ch)
-        + alloc_b(batch * vd)
-        + alloc_b(DORY2_MAX_WORKERS * kn_thr)
-        + alloc_b(DORY2_MAX_WORKERS * qn_thr)
-        + alloc_b(DORY2_MAX_WORKERS * gr_thr);
-    let mlp = alloc_b(batch * inter);
-    let mut attn = alloc_b(batch * q_dim)
-        + alloc_b(batch * kv_dim)
-        + alloc_b(batch * kv_dim)
-        + alloc_b(batch * q_dim);
+    let perm = 3 * alloc_b(batch * hs);
+    let ad = alloc_b(batch * hs) + alloc_b(batch * rank) + alloc_b(batch * hs);
+    let gdp_slot0 = alloc_b(batch * hs.max(vd));
+    let mut gdp = gdp_slot0 + alloc_b(batch * gdp_in_rows.max(hs));
+    if batch == 1 {
+        let kn_thr = align_up((batch * m * dk) as u64, 32) as usize;
+        let qn_thr = align_up((batch * dk) as u64, 32) as usize;
+        let gr_thr = align_up((batch * 16) as u64, 32) as usize;
+        gdp += alloc_b(DORY2_MAX_WORKERS * kn_thr)
+            + alloc_b(DORY2_MAX_WORKERS * qn_thr)
+            + alloc_b(DORY2_MAX_WORKERS * gr_thr);
+    }
+    let mlp = alloc_b(batch * hs) + alloc_b(batch * inter.max(hs));
+    let attn_slot0 = alloc_b(batch * hs.max(q_dim));
+    let attn_tail = (alloc_b(batch * q_dim) + 2 * alloc_b(batch * kv_dim)).max(alloc_b(batch * hs));
+    let mut attn = attn_slot0 + attn_tail;
     if batch == 1 {
         attn += alloc_b(DORY2_MAX_WORKERS * 16384);
     }
-    perm + ad.max(gdp).max(mlp).max(attn)
+    let seam = 2 * alloc_b(batch * hs);
+    perm + ad.max(gdp).max(mlp).max(attn).max(seam)
+}
+
+pub fn dory2_max_prefill_b(cfg: &Dory2Config) -> usize {
+    let mut best = 1usize;
+    for b in (1..=DORY2_MAX_PREFILL_B).rev() {
+        if dory2_scratch_peak_bytes(cfg, b) <= DORY2_PREFILL_L2_BYTES {
+            best = b;
+            break;
+        }
+    }
+    best
 }
 
 pub fn validate_dory2_hexagon_config(cfg: &Dory2Config) -> Result<(), String> {
@@ -142,10 +154,10 @@ pub fn validate_dory2_hexagon_config(cfg: &Dory2Config) -> Result<(), String> {
             "Hexagon Dory2 decode scratch {b1_peak} B exceeds g_l2_scratch limit {DORY2_L2_SCRATCH_BYTES} B"
         ));
     }
-    let bmax_peak = dory2_scratch_peak_bytes(cfg, DORY2_MAX_PREFILL_B);
-    if bmax_peak > DORY2_PREFILL_L2_BYTES {
+    let bmin_peak = dory2_scratch_peak_bytes(cfg, DORY2_HVX_PREFILL_B);
+    if bmin_peak > DORY2_PREFILL_L2_BYTES {
         return Err(format!(
-            "Hexagon Dory2 prefill B={DORY2_MAX_PREFILL_B} scratch {bmax_peak} B exceeds g_prefill_l2 limit {DORY2_PREFILL_L2_BYTES} B"
+            "Hexagon Dory2 prefill B={DORY2_HVX_PREFILL_B} scratch {bmin_peak} B exceeds g_prefill_l2 limit {DORY2_PREFILL_L2_BYTES} B"
         ));
     }
     Ok(())
@@ -390,7 +402,7 @@ pub(crate) fn dory2_va_reserve_bytes(cfg: &Dory2Config) -> u64 {
         cfg.hidden_size,
         cfg.hidden_size,
         1,
-        DORY2_MAX_PREFILL_B,
+        dory2_max_prefill_b(cfg),
         false,
         dsp_va_reserve_env_override_mb(),
     )

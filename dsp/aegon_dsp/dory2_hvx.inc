@@ -39,8 +39,9 @@ static __attribute__((noinline)) void run_dory2_conv_silu_slice(uint32_t tid) {
     float *h1 = cj->conv_hist + dim;
     float *h2 = cj->conv_hist + 2u * dim;
     float *out_base = cj->out_base;
+    uint32_t out_stride = (out_base == in_base) ? in_stride : dim;
     uint32_t in_al = ((((uintptr_t)in_base) & 127u) == 0u) && ((in_stride & 31u) == 0u);
-    uint32_t out_al = ((((uintptr_t)out_base) & 127u) == 0u) && ((dim & 31u) == 0u);
+    uint32_t out_al = ((((uintptr_t)out_base) & 127u) == 0u) && ((out_stride & 31u) == 0u);
 
     uint32_t c = c0;
     for (; c + 32u <= c1; c += 32u) {
@@ -51,7 +52,7 @@ static __attribute__((noinline)) void run_dory2_conv_silu_slice(uint32_t tid) {
         HVX_Vector a2 = hvx_load_unaligned(h2 + c);
         for (uint32_t t = 0u; t < batch; t++) {
             const float *ip = in_base + (size_t)t * in_stride + c;
-            float *op = out_base + (size_t)t * dim + c;
+            float *op = out_base + (size_t)t * out_stride + c;
             HVX_Vector a3 = dory2_load_vec(ip, in_al);
             HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(
                 Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw0, a0), Q6_Vqf32_vmpy_VsfVsf(vw1, a1)),
@@ -74,7 +75,7 @@ static __attribute__((noinline)) void run_dory2_conv_silu_slice(uint32_t tid) {
         for (uint32_t t = 0u; t < batch; t++) {
             float a3 = in_base[(size_t)t * in_stride + c];
             float s = w0 * a0 + w1 * a1 + w2 * a2 + w3 * a3;
-            out_base[(size_t)t * dim + c] = dsp_silu_fast(s);
+            out_base[(size_t)t * out_stride + c] = dsp_silu_fast(s);
             a0 = a1;
             a1 = a2;
             a2 = a3;
@@ -117,30 +118,33 @@ static __attribute__((always_inline)) inline float dory2_dot_f32_aligned(
     return hvx_reduce_qf32_scalar(acc);
 }
 
-static __attribute__((always_inline)) inline void dory2_gdp_head_m3_dv32(
+static __attribute__((noinline)) void dory2_gdp_head_m3_dv32_batch(
     HVX_Vector *s_base,
     uint32_t dk,
-    const float *k0,
-    const float *k1,
-    const float *k2,
-    const float *qt,
-    float g01,
-    float g02,
-    float g12,
-    const float *v0_ptr,
-    const float *v1_ptr,
-    const float *v2_ptr,
-    const float *z_ptr,
-    float dec,
-    float b0,
-    float b1,
-    float b2,
-    float *y_dst
+    uint32_t batch,
+    uint32_t h,
+    uint32_t hv,
+    uint32_t vd,
+    uint32_t conv_ch,
+    uint32_t conv_stride,
+    uint32_t in_stride,
+    float neg_exp_a,
+    float dt_b,
+    const float *conv_out,
+    const float *gdp_in,
+    const float *kn_thr,
+    const float *qn_thr,
+    const float *gr_thr,
+    float *y_out
 ) {
     HVX_Vector v_zero = Q6_V_vzero();
-    HVX_Vector v_dec = hvx_splat_f32(dec);
-
+    const float *k0 = kn_thr + 0u * dk;
+    const float *k1 = kn_thr + 1u * dk;
+    const float *k2 = kn_thr + 2u * dk;
     HVX_Vector r0 = v_zero, r1 = v_zero, r2 = v_zero;
+#ifdef __hexagon__
+    _Pragma("clang loop unroll(disable)")
+#endif
     for (uint32_t i = 0u; i < dk; i++) {
         HVX_Vector si = s_base[i];
         r0 = Q6_Vqf32_vadd_Vqf32Vqf32(r0, Q6_Vqf32_vmpy_VsfVsf(si, hvx_splat_f32(k0[i])));
@@ -148,51 +152,100 @@ static __attribute__((always_inline)) inline void dory2_gdp_head_m3_dv32(
         r2 = Q6_Vqf32_vadd_Vqf32Vqf32(r2, Q6_Vqf32_vmpy_VsfVsf(si, hvx_splat_f32(k2[i])));
     }
 
-    HVX_Vector v0 = hvx_load_unaligned(v0_ptr);
-    HVX_Vector v1 = hvx_load_unaligned(v1_ptr);
-    HVX_Vector v2 = hvx_load_unaligned(v2_ptr);
+    for (uint32_t t = 0u; t < batch; t++) {
+        const float *conv_t = conv_out + (size_t)t * conv_stride;
+        const float *in_t = gdp_in + (size_t)t * in_stride;
+        const float *z_t = in_t + conv_ch;
+        const float *b_t = z_t + vd;
+        const float *a_t = b_t + (size_t)3u * hv;
+        const float *kn_t = kn_thr + (size_t)t * 3u * dk;
+        const float *qt = qn_thr + (size_t)t * dk;
+        const float *gt = gr_thr + (size_t)t * 16u;
+        k0 = kn_t + 0u * dk;
+        k1 = kn_t + 1u * dk;
+        k2 = kn_t + 2u * dk;
 
-    HVX_Vector p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r0), v_dec));
-    HVX_Vector u0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
-        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v0, p0)),
-        hvx_splat_f32(b0)
-    ));
+        float dec = dsp_expf(neg_exp_a * dsp_softplus(a_t[h] + dt_b));
+        float b0 = dsp_sigmoid(b_t[0u * hv + h]);
+        float b1 = dsp_sigmoid(b_t[1u * hv + h]);
+        float b2 = dsp_sigmoid(b_t[2u * hv + h]);
+        HVX_Vector v_dec = hvx_splat_f32(dec);
 
-    HVX_Vector p1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
-        Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r1), v_dec),
-        Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(g01))
-    ));
-    HVX_Vector u1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
-        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v1, p1)),
-        hvx_splat_f32(b1)
-    ));
+        HVX_Vector v0 = hvx_load_unaligned(conv_t + (size_t)(0u * hv + h) * 32u);
+        HVX_Vector v1 = hvx_load_unaligned(conv_t + (size_t)(1u * hv + h) * 32u);
+        HVX_Vector v2 = hvx_load_unaligned(conv_t + (size_t)(2u * hv + h) * 32u);
 
-    HVX_Vector p2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
-        Q6_Vqf32_vadd_Vqf32Vqf32(
-            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r2), v_dec),
-            Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(g02))
-        ),
-        Q6_Vqf32_vmpy_VsfVsf(u1, hvx_splat_f32(g12))
-    ));
-    HVX_Vector u2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
-        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v2, p2)),
-        hvx_splat_f32(b2)
-    ));
+        HVX_Vector p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r0), v_dec));
+        HVX_Vector u0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v0, p0)),
+            hvx_splat_f32(b0)
+        ));
 
-    HVX_Vector vo = v_zero;
-    for (uint32_t i = 0u; i < dk; i++) {
-        HVX_Vector sn = Q6_Vqf32_vmpy_VsfVsf(s_base[i], v_dec);
-        sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(k0[i])));
-        sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u1, hvx_splat_f32(k1[i])));
-        sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u2, hvx_splat_f32(k2[i])));
-        HVX_Vector sf = Q6_Vsf_equals_Vqf32(sn);
-        s_base[i] = sf;
-        vo = Q6_Vqf32_vadd_Vqf32Vqf32(vo, Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(qt[i])));
+        HVX_Vector p1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r1), v_dec),
+            Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(gt[0]))
+        ));
+        HVX_Vector u1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v1, p1)),
+            hvx_splat_f32(b1)
+        ));
+
+        HVX_Vector p2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r2), v_dec),
+                Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(gt[1]))
+            ),
+            Q6_Vqf32_vmpy_VsfVsf(u1, hvx_splat_f32(gt[2]))
+        ));
+        HVX_Vector u2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v2, p2)),
+            hvx_splat_f32(b2)
+        ));
+
+        HVX_Vector vo = v_zero;
+        if (t + 1u < batch) {
+            const float *kn_n = kn_thr + (size_t)(t + 1u) * 3u * dk;
+            const float *nk0 = kn_n + 0u * dk;
+            const float *nk1 = kn_n + 1u * dk;
+            const float *nk2 = kn_n + 2u * dk;
+            HVX_Vector nr0 = v_zero, nr1 = v_zero, nr2 = v_zero;
+#ifdef __hexagon__
+            _Pragma("clang loop unroll(disable)")
+#endif
+            for (uint32_t i = 0u; i < dk; i++) {
+                HVX_Vector sn = Q6_Vqf32_vmpy_VsfVsf(s_base[i], v_dec);
+                sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(k0[i])));
+                sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u1, hvx_splat_f32(k1[i])));
+                sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u2, hvx_splat_f32(k2[i])));
+                HVX_Vector sf = Q6_Vsf_equals_Vqf32(sn);
+                s_base[i] = sf;
+                vo  = Q6_Vqf32_vadd_Vqf32Vqf32(vo,  Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(qt[i])));
+                nr0 = Q6_Vqf32_vadd_Vqf32Vqf32(nr0, Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(nk0[i])));
+                nr1 = Q6_Vqf32_vadd_Vqf32Vqf32(nr1, Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(nk1[i])));
+                nr2 = Q6_Vqf32_vadd_Vqf32Vqf32(nr2, Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(nk2[i])));
+            }
+            r0 = nr0;
+            r1 = nr1;
+            r2 = nr2;
+        } else {
+#ifdef __hexagon__
+            _Pragma("clang loop unroll(disable)")
+#endif
+            for (uint32_t i = 0u; i < dk; i++) {
+                HVX_Vector sn = Q6_Vqf32_vmpy_VsfVsf(s_base[i], v_dec);
+                sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(k0[i])));
+                sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u1, hvx_splat_f32(k1[i])));
+                sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u2, hvx_splat_f32(k2[i])));
+                HVX_Vector sf = Q6_Vsf_equals_Vqf32(sn);
+                s_base[i] = sf;
+                vo = Q6_Vqf32_vadd_Vqf32Vqf32(vo, Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(qt[i])));
+            }
+        }
+
+        HVX_Vector zv = hvx_load_unaligned(z_t + (size_t)h * 32u);
+        HVX_Vector yv = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(vo), hvx_silu_fast(zv)));
+        hvx_store_unaligned(y_out + (size_t)t * vd + (size_t)h * 32u, yv);
     }
-
-    HVX_Vector zv = hvx_load_unaligned(z_ptr);
-    HVX_Vector yv = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(vo), hvx_silu_fast(zv)));
-    hvx_store_unaligned(y_dst, yv);
 }
 
 static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
@@ -216,7 +269,8 @@ static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
     uint32_t vd = hv * dv;
     uint32_t kd = hk * dk;
     uint32_t grp_len = ratio * dv;
-    uint32_t conv_ch = dj->conv_stride;
+    uint32_t conv_ch = m * (vd + kd) + kd;
+    uint32_t conv_stride = dj->conv_stride;
     uint32_t in_stride = dj->in_stride;
     uint32_t dv_vecs = dv >> 5;
     float q_scale = 1.0f / dsp_sqrtf((float)dk);
@@ -227,8 +281,11 @@ static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
     float *gr_thr = dj->gram_scratch + (size_t)tid * dj->gram_thr_stride;
 
     for (uint32_t kh = kh0; kh < kh1; kh++) {
+        uint32_t h_start = kh * ratio;
+        uint32_t h_end = h_start + ratio;
+        l2fetch_1d(dj->s_state + (size_t)h_start * dk * dv, dk * dv * 4u);
         for (uint32_t t = 0u; t < batch; t++) {
-            const float *conv_t = dj->conv_out + (size_t)t * conv_ch;
+            const float *conv_t = dj->conv_out + (size_t)t * conv_stride;
             const float *k_base = conv_t + (size_t)m * vd;
             const float *q_base = k_base + (size_t)m * kd;
             float *kn_t = kn_thr + (size_t)t * m * dk;
@@ -245,8 +302,6 @@ static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
             }
         }
 
-        uint32_t h_start = kh * ratio;
-        uint32_t h_end = h_start + ratio;
         for (uint32_t h = h_start; h < h_end; h++) {
             HVX_Vector *s_base = (HVX_Vector *)(dj->s_state + (size_t)h * dk * dv);
             if (h + 1u < h_end) {
@@ -256,40 +311,14 @@ static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
             float dt_b = dj->dt_bias[h];
 
             if (m == 3u && dv == 32u) {
-                for (uint32_t t = 0u; t < batch; t++) {
-                    const float *conv_t = dj->conv_out + (size_t)t * conv_ch;
-                    const float *in_t = dj->gdp_in + (size_t)t * in_stride;
-                    const float *z_t = in_t + conv_ch;
-                    const float *b_t = z_t + vd;
-                    const float *a_t = b_t + (size_t)m * hv;
-                    const float *kn_t = kn_thr + (size_t)t * 3u * dk;
-                    const float *qn_t = qn_thr + (size_t)t * dk;
-                    const float *gt = gr_thr + (size_t)t * 16u;
-
-                    float dec = dsp_expf(neg_exp_a * dsp_softplus(a_t[h] + dt_b));
-                    float b0 = dsp_sigmoid(b_t[0u * hv + h]);
-                    float b1 = dsp_sigmoid(b_t[1u * hv + h]);
-                    float b2 = dsp_sigmoid(b_t[2u * hv + h]);
-                    dory2_gdp_head_m3_dv32(
-                        s_base,
-                        dk,
-                        kn_t + 0u * dk,
-                        kn_t + 1u * dk,
-                        kn_t + 2u * dk,
-                        qn_t,
-                        gt[0], gt[1], gt[2],
-                        conv_t + (size_t)(0u * hv + h) * 32u,
-                        conv_t + (size_t)(1u * hv + h) * 32u,
-                        conv_t + (size_t)(2u * hv + h) * 32u,
-                        z_t + (size_t)h * 32u,
-                        dec, b0, b1, b2,
-                        dj->y_out + (size_t)t * vd + (size_t)h * 32u
-                    );
-                }
+                dory2_gdp_head_m3_dv32_batch(
+                    s_base, dk, batch, h, hv, vd, conv_ch, conv_stride, in_stride,
+                    neg_exp_a, dt_b, dj->conv_out, dj->gdp_in, kn_thr, qn_thr, gr_thr, dj->y_out
+                );
             } else {
                 HVX_Vector v_zero = Q6_V_vzero();
                 for (uint32_t t = 0u; t < batch; t++) {
-                    const float *conv_t = dj->conv_out + (size_t)t * conv_ch;
+                    const float *conv_t = dj->conv_out + (size_t)t * conv_stride;
                     const float *in_t = dj->gdp_in + (size_t)t * in_stride;
                     const float *z_t = in_t + conv_ch;
                     const float *b_t = z_t + vd;
