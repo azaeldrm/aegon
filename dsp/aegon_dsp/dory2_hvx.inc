@@ -15,8 +15,10 @@
 #define DORY2_CONV_T_BLK         16u
 #define DORY2_HMX_BIAS_RESERVE   2048u
 #define DORY2_GDP_MAX_BATCH      128u
+#define DORY2_GDP_MAX_RATIO      16u
 
 static uint64_t g_dory2_gdp_sub_ticks[3];
+static float g_dory2_gdp_gates[MAX_WORKERS][DORY2_GDP_MAX_RATIO * DORY2_GDP_MAX_BATCH * 4u] __attribute__((aligned(128)));
 
 static inline size_t dory2_hvx_align128(size_t v) {
     return (v + 127u) & ~(size_t)127u;
@@ -274,96 +276,6 @@ static __attribute__((noinline)) void run_dory2_conv_silu_slice(uint32_t tid) {
     }
 }
 
-static __attribute__((always_inline)) inline HVX_Vector dory2_hvx_logf_pos_fast(HVX_Vector x) {
-    HVX_Vector v_exp_i = Q6_Vw_vsub_VwVw(
-        Q6_Vw_vasr_VwR(Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7f800000)), 23),
-        Q6_V_vsplat_R(127)
-    );
-    HVX_Vector v_m = Q6_V_vor_VV(
-        Q6_V_vand_VV(x, Q6_V_vsplat_R(0x007fffff)),
-        Q6_V_vsplat_R(0x3f800000)
-    );
-    HVX_VectorPred q_gt = Q6_Q_vcmp_gt_VwVw(v_m, Q6_V_vsplat_R(0x3fb504f3));
-    HVX_Vector v_m_half = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_m, hvx_splat_f32(0.5f)));
-    HVX_Vector v_e_inc = Q6_Vw_vadd_VwVw(v_exp_i, Q6_V_vsplat_R(1));
-    v_m = Q6_V_vmux_QVV(q_gt, v_m_half, v_m);
-    v_exp_i = Q6_V_vmux_QVV(q_gt, v_e_inc, v_exp_i);
-
-    HVX_Vector c_one = hvx_splat_f32(1.0f);
-    HVX_Vector num = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v_m, c_one));
-    HVX_Vector den = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_m, c_one));
-    HVX_Vector t = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(num, hvx_rcpf_fast(den)));
-    HVX_Vector t2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(t, t));
-    HVX_Vector p = hvx_splat_f32(0.14285714f);
-    p = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(p, t2), hvx_splat_f32(0.2f)));
-    p = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(p, t2), hvx_splat_f32(0.33333333f)));
-    p = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(p, t2), c_one));
-    HVX_Vector two_t = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(t, hvx_splat_f32(2.0f)));
-    HVX_Vector p_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(two_t, p));
-    HVX_Vector ef = Q6_Vsf_equals_Vw(v_exp_i);
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
-        Q6_Vqf32_vmpy_VsfVsf(ef, hvx_splat_f32(0.69314718f)), p_sf
-    ));
-}
-
-static __attribute__((always_inline)) inline HVX_Vector dory2_hvx_softplus_fast(HVX_Vector x) {
-    HVX_Vector v_20 = Q6_V_vsplat_R(0x41a00000);
-    HVX_VectorPred q_hi = Q6_Q_vcmp_gt_VwVw(x, v_20);
-    HVX_Vector neg_x = Q6_V_vxor_VV(x, Q6_V_vsplat_R((int32_t)0x80000000u));
-    HVX_VectorPred q_lo = Q6_Q_vcmp_gt_VwVw(neg_x, v_20);
-    HVX_Vector ex = hvx_expf_fast(x);
-    HVX_Vector one_p_ex = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(hvx_splat_f32(1.0f), ex));
-    HVX_Vector mid = dory2_hvx_logf_pos_fast(one_p_ex);
-    HVX_Vector r = Q6_V_vmux_QVV(q_lo, ex, mid);
-    return Q6_V_vmux_QVV(q_hi, x, r);
-}
-
-static __attribute__((noinline)) void dory2_gdp_gates_chunk32(
-    const float * __restrict a_src,
-    const float * __restrict b0_src,
-    const float * __restrict b1_src,
-    const float * __restrict b2_src,
-    const float * __restrict neg_exp_a,
-    const float * __restrict dt_b,
-    uint32_t n,
-    float * __restrict dec_out,
-    float * __restrict b0_out,
-    float * __restrict b1_out,
-    float * __restrict b2_out
-) {
-    union {
-        HVX_Vector v;
-        float f[32];
-    } tmp __attribute__((aligned(128)));
-    tmp.v = Q6_V_vzero();
-
-    for (uint32_t i = 0u; i < n; i++) tmp.f[i] = a_src[i];
-    HVX_Vector va = tmp.v;
-    for (uint32_t i = 0u; i < n; i++) tmp.f[i] = dt_b[i];
-    HVX_Vector vdt = tmp.v;
-    for (uint32_t i = 0u; i < n; i++) tmp.f[i] = neg_exp_a[i];
-    HVX_Vector vna = tmp.v;
-    HVX_Vector sp  = dory2_hvx_softplus_fast(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(va, vdt)));
-    HVX_Vector dec = hvx_expf_fast(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vna, sp)));
-    tmp.v = dec;
-    for (uint32_t i = 0u; i < n; i++) dec_out[i] = tmp.f[i];
-
-    tmp.v = Q6_V_vzero();
-    for (uint32_t i = 0u; i < n; i++) tmp.f[i] = b0_src[i];
-    tmp.v = hvx_sigmoid_fast(tmp.v);
-    for (uint32_t i = 0u; i < n; i++) b0_out[i] = tmp.f[i];
-
-    tmp.v = Q6_V_vzero();
-    for (uint32_t i = 0u; i < n; i++) tmp.f[i] = b1_src[i];
-    tmp.v = hvx_sigmoid_fast(tmp.v);
-    for (uint32_t i = 0u; i < n; i++) b1_out[i] = tmp.f[i];
-
-    tmp.v = Q6_V_vzero();
-    for (uint32_t i = 0u; i < n; i++) tmp.f[i] = b2_src[i];
-    tmp.v = hvx_sigmoid_fast(tmp.v);
-    for (uint32_t i = 0u; i < n; i++) b2_out[i] = tmp.f[i];
-}
-
 static __attribute__((always_inline)) inline void dory2_l2_norm_vec(
     const float *src, float *dst, uint32_t dk, float extra_scale
 ) {
@@ -396,6 +308,75 @@ static __attribute__((always_inline)) inline float dory2_dot_f32_aligned(
     return hvx_reduce_qf32_scalar(acc);
 }
 
+static __attribute__((noinline)) void dory2_gdp_prep_gates_kh_exact(
+    const dory2_gdp_job_t * __restrict dj,
+    uint32_t kh,
+    uint32_t ratio,
+    uint32_t vd,
+    uint32_t conv_ch,
+    float * __restrict gates_l2
+) {
+    const uint32_t hv = dj->n_v_heads;
+    const uint32_t batch = dj->batch;
+    const uint32_t in_stride = dj->in_stride;
+    const uint32_t h_start = kh * ratio;
+    const uint32_t n_pairs = ratio >> 1;
+    const uint32_t has_tail = ratio & 1u;
+    const uint32_t b_bytes = ratio << 2;
+    float neg_exp_a[DORY2_GDP_MAX_RATIO];
+    float dt_b[DORY2_GDP_MAX_RATIO];
+
+    for (uint32_t i = 0u; i < ratio; i++) {
+        uint32_t h = h_start + i;
+        neg_exp_a[i] = -dsp_expf(dj->a_log[h]);
+        dt_b[i] = dj->dt_bias[h];
+    }
+
+    for (uint32_t p = 0u; p < 2u && p < batch; p++) {
+        const float *bp = dj->gdp_in + (size_t)p * in_stride + conv_ch + vd;
+        l2fetch_1d(bp + 0u * hv + h_start, b_bytes);
+        l2fetch_1d(bp + 1u * hv + h_start, b_bytes);
+        l2fetch_1d(bp + 2u * hv + h_start, b_bytes);
+        l2fetch_1d(bp + 3u * hv + h_start, b_bytes);
+    }
+
+    for (uint32_t t = 0u; t < batch; t++) {
+        if (t + 2u < batch) {
+            const float *b_pf = dj->gdp_in + (size_t)(t + 2u) * in_stride + conv_ch + vd;
+            l2fetch_1d(b_pf + 0u * hv + h_start, b_bytes);
+            l2fetch_1d(b_pf + 1u * hv + h_start, b_bytes);
+            l2fetch_1d(b_pf + 2u * hv + h_start, b_bytes);
+            l2fetch_1d(b_pf + 3u * hv + h_start, b_bytes);
+        }
+        const float *b_t = dj->gdp_in + (size_t)t * in_stride + conv_ch + vd;
+        const float *a_t = b_t + (size_t)3u * hv;
+        for (uint32_t pair = 0u; pair < n_pairs; pair++) {
+            uint32_t la = pair << 1;
+            uint32_t lb = la + 1u;
+            uint32_t ha = h_start + la;
+            uint32_t hb = h_start + lb;
+            float *gd = gates_l2 + ((size_t)pair * batch + t) * 8u;
+            gd[0] = dsp_expf(neg_exp_a[la] * dsp_softplus(a_t[ha] + dt_b[la]));
+            gd[1] = dsp_sigmoid(b_t[0u * hv + ha]);
+            gd[2] = dsp_sigmoid(b_t[1u * hv + ha]);
+            gd[3] = dsp_sigmoid(b_t[2u * hv + ha]);
+            gd[4] = dsp_expf(neg_exp_a[lb] * dsp_softplus(a_t[hb] + dt_b[lb]));
+            gd[5] = dsp_sigmoid(b_t[0u * hv + hb]);
+            gd[6] = dsp_sigmoid(b_t[1u * hv + hb]);
+            gd[7] = dsp_sigmoid(b_t[2u * hv + hb]);
+        }
+        if (has_tail) {
+            uint32_t lt = n_pairs << 1;
+            uint32_t ht = h_start + lt;
+            float *gd = gates_l2 + (size_t)n_pairs * batch * 8u + (size_t)t * 4u;
+            gd[0] = dsp_expf(neg_exp_a[lt] * dsp_softplus(a_t[ht] + dt_b[lt]));
+            gd[1] = dsp_sigmoid(b_t[0u * hv + ht]);
+            gd[2] = dsp_sigmoid(b_t[1u * hv + ht]);
+            gd[3] = dsp_sigmoid(b_t[2u * hv + ht]);
+        }
+    }
+}
+
 static __attribute__((noinline)) void dory2_gdp_prep_kh_vtcm(
     const dory2_gdp_job_t * __restrict dj,
     uint32_t kh,
@@ -404,17 +385,16 @@ static __attribute__((noinline)) void dory2_gdp_prep_kh_vtcm(
     uint32_t kd,
     uint32_t conv_ch,
     float q_scale,
-    float * __restrict kn_vt,
-    float * __restrict qn_vt,
-    float * __restrict gr_vt,
+    float * __restrict kn_l2,
+    float * __restrict qn_l2,
+    float * __restrict gr_l2,
     HVX_Vector * __restrict v_pack,
-    float * __restrict gates_vt
+    float * __restrict gates_l2
 ) {
     const uint32_t dk = dj->d_k;
     const uint32_t hv = dj->n_v_heads;
     const uint32_t batch = dj->batch;
     const uint32_t conv_stride = dj->conv_stride;
-    const uint32_t in_stride = dj->in_stride;
     const uint32_t h_start = kh * ratio;
     const uint32_t n_pairs = ratio >> 1;
     const uint32_t has_tail = ratio & 1u;
@@ -423,61 +403,7 @@ static __attribute__((noinline)) void dory2_gdp_prep_kh_vtcm(
     const uint32_t v_al = ((((uintptr_t)dj->conv_out) & 127u) == 0u)
         && ((conv_stride & 31u) == 0u) && ((vd & 31u) == 0u);
 
-    float neg_exp_a[32];
-    float dt_b[32];
-    float dec_tmp[32];
-    float b0_tmp[32];
-    float b1_tmp[32];
-    float b2_tmp[32];
-    const uint32_t b_bytes = ratio << 2;
-
-    if (ratio <= 32u) {
-        for (uint32_t i = 0u; i < ratio; i++) {
-            uint32_t h = h_start + i;
-            neg_exp_a[i] = -dsp_expf(dj->a_log[h]);
-            dt_b[i] = dj->dt_bias[h];
-        }
-    } else {
-        for (uint32_t h_off = 0u; h_off < ratio; h_off += 32u) {
-            uint32_t n = ratio - h_off;
-            if (n > 32u) n = 32u;
-            for (uint32_t i = 0u; i < n; i++) {
-                uint32_t h = h_start + h_off + i;
-                neg_exp_a[i] = -dsp_expf(dj->a_log[h]);
-                dt_b[i] = dj->dt_bias[h];
-            }
-            for (uint32_t t = 0u; t < batch; t++) {
-                const float *in_t = dj->gdp_in + (size_t)t * in_stride;
-                const float *b_t = in_t + conv_ch + vd;
-                const float *a_t = b_t + (size_t)3u * hv;
-                dory2_gdp_gates_chunk32(
-                    a_t + h_start + h_off,
-                    b_t + 0u * hv + h_start + h_off,
-                    b_t + 1u * hv + h_start + h_off,
-                    b_t + 2u * hv + h_start + h_off,
-                    neg_exp_a, dt_b, n,
-                    dec_tmp, b0_tmp, b1_tmp, b2_tmp
-                );
-                for (uint32_t i = 0u; i < n; i++) {
-                    uint32_t lh = h_off + i;
-                    uint32_t pair = lh >> 1;
-                    if (pair < n_pairs) {
-                        float *gd = gates_vt + ((size_t)pair * batch + t) * 8u + (lh & 1u) * 4u;
-                        gd[0] = dec_tmp[i];
-                        gd[1] = b0_tmp[i];
-                        gd[2] = b1_tmp[i];
-                        gd[3] = b2_tmp[i];
-                    } else {
-                        float *gd = gates_vt + (size_t)n_pairs * batch * 8u + (size_t)t * 4u;
-                        gd[0] = dec_tmp[i];
-                        gd[1] = b0_tmp[i];
-                        gd[2] = b1_tmp[i];
-                        gd[3] = b2_tmp[i];
-                    }
-                }
-            }
-        }
-    }
+    dory2_gdp_prep_gates_kh_exact(dj, kh, ratio, vd, conv_ch, gates_l2);
 
     for (uint32_t p = 0u; p < 2u && p < batch; p++) {
         const float *ct = dj->conv_out + (size_t)p * conv_stride;
@@ -489,13 +415,6 @@ static __attribute__((noinline)) void dory2_gdp_prep_kh_vtcm(
         l2fetch_1d(kp + 1u * kd + (size_t)kh * dk, k_bytes);
         l2fetch_1d(kp + 2u * kd + (size_t)kh * dk, k_bytes);
         l2fetch_1d(kp + 3u * kd + (size_t)kh * dk, k_bytes);
-        if (ratio <= 32u) {
-            const float *bp = dj->gdp_in + (size_t)p * in_stride + conv_ch + vd;
-            l2fetch_1d(bp + 0u * hv + h_start, b_bytes);
-            l2fetch_1d(bp + 1u * hv + h_start, b_bytes);
-            l2fetch_1d(bp + 2u * hv + h_start, b_bytes);
-            l2fetch_1d(bp + 3u * hv + h_start, b_bytes);
-        }
     }
 
     for (uint32_t t = 0u; t < batch; t++) {
@@ -509,56 +428,17 @@ static __attribute__((noinline)) void dory2_gdp_prep_kh_vtcm(
             l2fetch_1d(k_pf + 1u * kd + (size_t)kh * dk, k_bytes);
             l2fetch_1d(k_pf + 2u * kd + (size_t)kh * dk, k_bytes);
             l2fetch_1d(k_pf + 3u * kd + (size_t)kh * dk, k_bytes);
-            if (ratio <= 32u) {
-                const float *b_pf = dj->gdp_in + (size_t)(t + 2u) * in_stride + conv_ch + vd;
-                l2fetch_1d(b_pf + 0u * hv + h_start, b_bytes);
-                l2fetch_1d(b_pf + 1u * hv + h_start, b_bytes);
-                l2fetch_1d(b_pf + 2u * hv + h_start, b_bytes);
-                l2fetch_1d(b_pf + 3u * hv + h_start, b_bytes);
-            }
-        }
-        if (ratio <= 32u) {
-            const float *b_t = dj->gdp_in + (size_t)t * in_stride + conv_ch + vd;
-            const float *a_t = b_t + (size_t)3u * hv;
-            dory2_gdp_gates_chunk32(
-                a_t + h_start,
-                b_t + 0u * hv + h_start,
-                b_t + 1u * hv + h_start,
-                b_t + 2u * hv + h_start,
-                neg_exp_a, dt_b, ratio,
-                dec_tmp, b0_tmp, b1_tmp, b2_tmp
-            );
-            for (uint32_t pair = 0u; pair < n_pairs; pair++) {
-                uint32_t ha = pair << 1;
-                float *gd = gates_vt + ((size_t)pair * batch + t) * 8u;
-                gd[0] = dec_tmp[ha];
-                gd[1] = b0_tmp[ha];
-                gd[2] = b1_tmp[ha];
-                gd[3] = b2_tmp[ha];
-                gd[4] = dec_tmp[ha + 1u];
-                gd[5] = b0_tmp[ha + 1u];
-                gd[6] = b1_tmp[ha + 1u];
-                gd[7] = b2_tmp[ha + 1u];
-            }
-            if (has_tail) {
-                uint32_t ht = n_pairs << 1;
-                float *gd = gates_vt + (size_t)n_pairs * batch * 8u + (size_t)t * 4u;
-                gd[0] = dec_tmp[ht];
-                gd[1] = b0_tmp[ht];
-                gd[2] = b1_tmp[ht];
-                gd[3] = b2_tmp[ht];
-            }
         }
         const float *conv_t = dj->conv_out + (size_t)t * conv_stride;
         const float *k_base = conv_t + (size_t)3u * vd;
         const float *q_base = k_base + (size_t)3u * kd;
-        float *kn_t = kn_vt + (size_t)t * 3u * dk;
-        float *qn_t = qn_vt + (size_t)t * dk;
+        float *kn_t = kn_l2 + (size_t)t * 3u * dk;
+        float *qn_t = qn_l2 + (size_t)t * dk;
         dory2_l2_norm_vec(k_base + 0u * kd + (size_t)kh * dk, kn_t + 0u * dk, dk, 1.0f);
         dory2_l2_norm_vec(k_base + 1u * kd + (size_t)kh * dk, kn_t + 1u * dk, dk, 1.0f);
         dory2_l2_norm_vec(k_base + 2u * kd + (size_t)kh * dk, kn_t + 2u * dk, dk, 1.0f);
         dory2_l2_norm_vec(q_base + (size_t)kh * dk, qn_t, dk, q_scale);
-        float *gt = gr_vt + (size_t)t * 4u;
+        float *gt = gr_l2 + (size_t)t * 16u;
         gt[0] = dory2_dot_f32_aligned(kn_t + 0u * dk, kn_t + 1u * dk, dk);
         gt[1] = dory2_dot_f32_aligned(kn_t + 0u * dk, kn_t + 2u * dk, dk);
         gt[2] = dory2_dot_f32_aligned(kn_t + 1u * dk, kn_t + 2u * dk, dk);
@@ -649,7 +529,7 @@ static __attribute__((noinline)) void dory2_gdp_pair_m3_dv32_vtcm(
     for (uint32_t t = 0u; t < batch; t++) {
         const float * __restrict kn_t = kn_vt + (size_t)t * 3u * dk;
         const float * __restrict qt = qn_vt + (size_t)t * dk;
-        const float * __restrict gt = gr_vt + (size_t)t * 4u;
+        const float * __restrict gt = gr_vt + (size_t)t * 16u;
         const float * __restrict gp = gates_pair + (size_t)t * 8u;
         const HVX_Vector * __restrict vp = v_pair + (size_t)t * 6u;
         k0 = kn_t + 0u * dk;
@@ -812,7 +692,7 @@ static __attribute__((noinline)) void dory2_gdp_single_m3_dv32_vtcm(
     for (uint32_t t = 0u; t < batch; t++) {
         const float * __restrict kn_t = kn_vt + (size_t)t * 3u * dk;
         const float * __restrict qt = qn_vt + (size_t)t * dk;
-        const float * __restrict gt = gr_vt + (size_t)t * 4u;
+        const float * __restrict gt = gr_vt + (size_t)t * 16u;
         const float * __restrict gp = gates_single + (size_t)t * 4u;
         const HVX_Vector * __restrict vp = v_single + (size_t)t * 3u;
         k0 = kn_t + 0u * dk;
@@ -1001,11 +881,10 @@ static __attribute__((noinline)) void dory2_gdp_head_m3_dv32_batch(
         k1 = kn_t + 1u * dk;
         k2 = kn_t + 2u * dk;
 
-        float dec, b0, b1, b2;
-        dory2_gdp_gates_chunk32(
-            &a_t[h], &b_t[0u * hv + h], &b_t[1u * hv + h], &b_t[2u * hv + h],
-            &neg_exp_a, &dt_b, 1u, &dec, &b0, &b1, &b2
-        );
+        float dec = dsp_expf(neg_exp_a * dsp_softplus(a_t[h] + dt_b));
+        float b0 = dsp_sigmoid(b_t[0u * hv + h]);
+        float b1 = dsp_sigmoid(b_t[1u * hv + h]);
+        float b2 = dsp_sigmoid(b_t[2u * hv + h]);
         HVX_Vector v_dec = hvx_splat_f32(dec);
 
         HVX_Vector v0 = hvx_load_unaligned(conv_t + (size_t)(0u * hv + h) * 32u);
@@ -1113,28 +992,27 @@ static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
     float q_scale = 1.0f / dsp_sqrtf((float)dk);
     float eps = dj->eps;
 
-    if (m == 3u && dv == 32u && batch <= DORY2_GDP_MAX_BATCH && g_ctx.vtcm_base != NULL && g_ctx.vtcm_bytes >= VTCM_HMX_END_BYTES) {
-        size_t s_bytes = dory2_hvx_align128((size_t)2u * dk * 128u);
-        size_t kn_bytes = dory2_hvx_align128((size_t)batch * 3u * dk * 4u);
-        size_t qn_bytes = dory2_hvx_align128((size_t)batch * dk * 4u);
-        size_t gr_bytes = dory2_hvx_align128((size_t)batch * 4u * 4u);
+    float *kn_thr = dj->kn_scratch + (size_t)tid * dj->kn_thr_stride;
+    float *qn_thr = dj->qn_scratch + (size_t)tid * dj->qn_thr_stride;
+    float *gr_thr = dj->gram_scratch + (size_t)tid * dj->gram_thr_stride;
+
+    if (m == 3u && dv == 32u && batch >= 2u && batch <= DORY2_GDP_MAX_BATCH
+        && ratio <= DORY2_GDP_MAX_RATIO && tid < MAX_WORKERS
+        && g_ctx.vtcm_base != NULL && g_ctx.vtcm_bytes >= VTCM_HMX_END_BYTES) {
+        size_t s_bytes = dory2_hvx_align128((size_t)(2u * dk + 3u) * 128u);
         size_t vp_bytes = dory2_hvx_align128((size_t)ratio * batch * 3u * 128u);
         size_t yv_bytes = dory2_hvx_align128((size_t)batch * ratio * 128u);
-        size_t gt_bytes = dory2_hvx_align128((size_t)ratio * batch * 4u * 4u);
-        size_t per_thr = s_bytes + kn_bytes + qn_bytes + gr_bytes + vp_bytes + yv_bytes + gt_bytes;
+        size_t per_thr = s_bytes + vp_bytes + yv_bytes;
         size_t avail = (size_t)(VTCM_HMX_SIZE - DORY2_HMX_BIAS_RESERVE);
         if (per_thr * (size_t)nt <= avail) {
             uint8_t *vt_base = (uint8_t *)g_ctx.vtcm_base + VTCM_HMX_OFF + DORY2_HMX_BIAS_RESERVE + (size_t)tid * per_thr;
             size_t vo = 0u;
             HVX_Vector *s_vt = (HVX_Vector *)(vt_base + vo); vo += s_bytes;
-            float *kn_vt     = (float *)(vt_base + vo);      vo += kn_bytes;
-            float *qn_vt     = (float *)(vt_base + vo);      vo += qn_bytes;
-            float *gr_vt     = (float *)(vt_base + vo);      vo += gr_bytes;
             HVX_Vector *v_pk = (HVX_Vector *)(vt_base + vo); vo += vp_bytes;
-            HVX_Vector *y_vt = (HVX_Vector *)(vt_base + vo); vo += yv_bytes;
-            float *gates_vt  = (float *)(vt_base + vo);
+            HVX_Vector *y_vt = (HVX_Vector *)(vt_base + vo);
             HVX_Vector *sa = s_vt;
-            HVX_Vector *sb = s_vt + dk;
+            HVX_Vector *sb = s_vt + dk + 1u;
+            float *gates_l2 = g_dory2_gdp_gates[tid];
             uint32_t n_pairs = ratio >> 1;
             uint32_t has_tail = ratio & 1u;
             uint32_t s_head_bytes = dk << 7;
@@ -1144,7 +1022,7 @@ static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
                 uint64_t t_p0 = (tid == 0u) ? read_utimer() : 0ULL;
                 dory2_gdp_prep_kh_vtcm(
                     dj, kh, ratio, vd, kd, conv_ch, q_scale,
-                    kn_vt, qn_vt, gr_vt, v_pk, gates_vt
+                    kn_thr, qn_thr, gr_thr, v_pk, gates_l2
                 );
                 uint64_t t_p1 = (tid == 0u) ? read_utimer() : 0ULL;
 
@@ -1172,8 +1050,8 @@ static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
                     dory2_gdp_pair_m3_dv32_vtcm(
                         sa, sb, dk, batch, ratio, h_off,
                         v_pk + (size_t)pair * batch * 6u,
-                        kn_vt, qn_vt, gr_vt,
-                        gates_vt + (size_t)pair * batch * 8u,
+                        kn_thr, qn_thr, gr_thr,
+                        gates_l2 + (size_t)pair * batch * 8u,
                         y_vt
                     );
                     for (uint32_t i = 0u; i < dk; i++) {
@@ -1189,8 +1067,8 @@ static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
                     dory2_gdp_single_m3_dv32_vtcm(
                         sa, dk, batch, ratio, h_off,
                         v_pk + (size_t)n_pairs * batch * 6u,
-                        kn_vt, qn_vt, gr_vt,
-                        gates_vt + (size_t)n_pairs * batch * 8u,
+                        kn_thr, qn_thr, gr_thr,
+                        gates_l2 + (size_t)n_pairs * batch * 8u,
                         y_vt
                     );
                     for (uint32_t i = 0u; i < dk; i++) dt[i] = sa[i];
@@ -1211,10 +1089,6 @@ static __attribute__((noinline)) void run_dory2_gdp_slice(uint32_t tid) {
             return;
         }
     }
-
-    float *kn_thr = dj->kn_scratch + (size_t)tid * dj->kn_thr_stride;
-    float *qn_thr = dj->qn_scratch + (size_t)tid * dj->qn_thr_stride;
-    float *gr_thr = dj->gram_scratch + (size_t)tid * dj->gram_thr_stride;
 
     for (uint32_t kh = kh0; kh < kh1; kh++) {
         uint32_t h_start = kh * ratio;

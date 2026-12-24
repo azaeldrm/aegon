@@ -1118,6 +1118,225 @@ static void test_dory2_relu2_quant_q4st_exact(void) {
     printf("PASS: dory2_relu2_quant_q4st exact match (cols=4096,12288, 0 differing bits)\n");
 }
 
+static void legacy_e1e06b8_conv_silu_all(
+    const float *in_base,
+    const float *w,
+    float *conv_hist,
+    float *out_base,
+    uint32_t dim,
+    uint32_t in_stride,
+    uint32_t batch
+) {
+    float *h0 = conv_hist;
+    float *h1 = conv_hist + dim;
+    float *h2 = conv_hist + 2u * dim;
+    uint32_t out_stride = (out_base == in_base) ? in_stride : dim;
+    uint32_t in_al = ((((uintptr_t)in_base) & 127u) == 0u) && ((in_stride & 31u) == 0u);
+    uint32_t out_al = ((((uintptr_t)out_base) & 127u) == 0u) && ((out_stride & 31u) == 0u);
+    uint32_t c = 0u;
+    for (; c + 32u <= dim; c += 32u) {
+        HVX_Vector vw0, vw1, vw2, vw3;
+        hvx_load_conv4_weights(w + (c << 2), &vw0, &vw1, &vw2, &vw3);
+        HVX_Vector a0 = hvx_load_unaligned(h0 + c);
+        HVX_Vector a1 = hvx_load_unaligned(h1 + c);
+        HVX_Vector a2 = hvx_load_unaligned(h2 + c);
+        for (uint32_t t = 0u; t < batch; t++) {
+            const float *ip = in_base + (size_t)t * in_stride + c;
+            float *op = out_base + (size_t)t * out_stride + c;
+            HVX_Vector a3 = dory2_load_vec(ip, in_al);
+            HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw0, a0), Q6_Vqf32_vmpy_VsfVsf(vw1, a1)),
+                Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw2, a2), Q6_Vqf32_vmpy_VsfVsf(vw3, a3))
+            );
+            HVX_Vector y = hvx_silu_fast(Q6_Vsf_equals_Vqf32(s));
+            dory2_store_vec(op, y, out_al);
+            a0 = a1;
+            a1 = a2;
+            a2 = a3;
+        }
+        hvx_store_unaligned(h0 + c, a0);
+        hvx_store_unaligned(h1 + c, a1);
+        hvx_store_unaligned(h2 + c, a2);
+    }
+    for (; c < dim; c++) {
+        const float *wc = w + (c << 2);
+        float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+        float a0 = h0[c], a1 = h1[c], a2 = h2[c];
+        for (uint32_t t = 0u; t < batch; t++) {
+            float a3 = in_base[(size_t)t * in_stride + c];
+            float s = w0 * a0 + w1 * a1 + w2 * a2 + w3 * a3;
+            out_base[(size_t)t * out_stride + c] = dsp_silu_fast(s);
+            a0 = a1;
+            a1 = a2;
+            a2 = a3;
+        }
+        h0[c] = a0;
+        h1[c] = a1;
+        h2[c] = a2;
+    }
+}
+
+static void legacy_e1e06b8_gdp_all(
+    const float *conv_out,
+    const float *gdp_in,
+    const float *a_log,
+    const float *dt_bias,
+    const float *norm_w,
+    float *s_state,
+    float *y_out,
+    uint32_t hv, uint32_t dv, uint32_t hk, uint32_t dk, uint32_t m,
+    uint32_t batch, uint32_t conv_stride, uint32_t in_stride, float eps
+) {
+    uint32_t ratio = hv / hk;
+    uint32_t vd = hv * dv;
+    uint32_t kd = hk * dk;
+    uint32_t grp_len = ratio * dv;
+    uint32_t conv_ch = m * (vd + kd) + kd;
+    float q_scale = 1.0f / dsp_sqrtf((float)dk);
+    float *kn_thr = (float *)xalloc_aligned(128, (size_t)batch * m * dk * sizeof(float));
+    float *qn_thr = (float *)xalloc_aligned(128, (size_t)batch * dk * sizeof(float));
+    float *gr_thr = (float *)xalloc_aligned(128, (size_t)batch * 16u * sizeof(float));
+    HVX_Vector v_zero = Q6_V_vzero();
+
+    for (uint32_t kh = 0u; kh < hk; kh++) {
+        uint32_t h_start = kh * ratio;
+        uint32_t h_end = h_start + ratio;
+        for (uint32_t t = 0u; t < batch; t++) {
+            const float *conv_t = conv_out + (size_t)t * conv_stride;
+            const float *k_base = conv_t + (size_t)m * vd;
+            const float *q_base = k_base + (size_t)m * kd;
+            float *kn_t = kn_thr + (size_t)t * m * dk;
+            float *qn_t = qn_thr + (size_t)t * dk;
+            for (uint32_t s = 0u; s < m; s++) {
+                dory2_l2_norm_vec(k_base + (size_t)s * kd + (size_t)kh * dk, kn_t + (size_t)s * dk, dk, 1.0f);
+            }
+            dory2_l2_norm_vec(q_base + (size_t)kh * dk, qn_t, dk, q_scale);
+            float *gt = gr_thr + (size_t)t * 16u;
+            gt[0] = dory2_dot_f32_aligned(kn_t + 0u * dk, kn_t + 1u * dk, dk);
+            gt[1] = dory2_dot_f32_aligned(kn_t + 0u * dk, kn_t + 2u * dk, dk);
+            gt[2] = dory2_dot_f32_aligned(kn_t + 1u * dk, kn_t + 2u * dk, dk);
+        }
+
+        for (uint32_t h = h_start; h < h_end; h++) {
+            HVX_Vector *s_base = (HVX_Vector *)(s_state + (size_t)h * dk * dv);
+            float neg_exp_a = -dsp_expf(a_log[h]);
+            float dt_b = dt_bias[h];
+            const float *k0 = kn_thr + 0u * dk;
+            const float *k1 = kn_thr + 1u * dk;
+            const float *k2 = kn_thr + 2u * dk;
+            HVX_Vector r0 = v_zero, r1 = v_zero, r2 = v_zero;
+            for (uint32_t i = 0u; i < dk; i++) {
+                HVX_Vector si = s_base[i];
+                r0 = Q6_Vqf32_vadd_Vqf32Vqf32(r0, Q6_Vqf32_vmpy_VsfVsf(si, hvx_splat_f32(k0[i])));
+                r1 = Q6_Vqf32_vadd_Vqf32Vqf32(r1, Q6_Vqf32_vmpy_VsfVsf(si, hvx_splat_f32(k1[i])));
+                r2 = Q6_Vqf32_vadd_Vqf32Vqf32(r2, Q6_Vqf32_vmpy_VsfVsf(si, hvx_splat_f32(k2[i])));
+            }
+            for (uint32_t t = 0u; t < batch; t++) {
+                const float *conv_t = conv_out + (size_t)t * conv_stride;
+                const float *in_t = gdp_in + (size_t)t * in_stride;
+                const float *z_t = in_t + conv_ch;
+                const float *b_t = z_t + vd;
+                const float *a_t = b_t + (size_t)3u * hv;
+                const float *kn_t = kn_thr + (size_t)t * 3u * dk;
+                const float *qt = qn_thr + (size_t)t * dk;
+                const float *gt = gr_thr + (size_t)t * 16u;
+                k0 = kn_t + 0u * dk;
+                k1 = kn_t + 1u * dk;
+                k2 = kn_t + 2u * dk;
+
+                float dec = dsp_expf(neg_exp_a * dsp_softplus(a_t[h] + dt_b));
+                float b0 = dsp_sigmoid(b_t[0u * hv + h]);
+                float b1 = dsp_sigmoid(b_t[1u * hv + h]);
+                float b2 = dsp_sigmoid(b_t[2u * hv + h]);
+                HVX_Vector v_dec = hvx_splat_f32(dec);
+
+                HVX_Vector v0 = hvx_load_unaligned(conv_t + (size_t)(0u * hv + h) * 32u);
+                HVX_Vector v1 = hvx_load_unaligned(conv_t + (size_t)(1u * hv + h) * 32u);
+                HVX_Vector v2 = hvx_load_unaligned(conv_t + (size_t)(2u * hv + h) * 32u);
+
+                HVX_Vector p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r0), v_dec));
+                HVX_Vector u0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
+                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v0, p0)), hvx_splat_f32(b0)
+                ));
+                HVX_Vector p1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r1), v_dec),
+                    Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(gt[0]))
+                ));
+                HVX_Vector u1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
+                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v1, p1)), hvx_splat_f32(b1)
+                ));
+                HVX_Vector p2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vadd_Vqf32Vqf32(
+                        Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(r2), v_dec),
+                        Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(gt[1]))
+                    ),
+                    Q6_Vqf32_vmpy_VsfVsf(u1, hvx_splat_f32(gt[2]))
+                ));
+                HVX_Vector u2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
+                    Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v2, p2)), hvx_splat_f32(b2)
+                ));
+
+                HVX_Vector vo = v_zero;
+                if (t + 1u < batch) {
+                    const float *kn_n = kn_thr + (size_t)(t + 1u) * 3u * dk;
+                    const float *nk0 = kn_n + 0u * dk;
+                    const float *nk1 = kn_n + 1u * dk;
+                    const float *nk2 = kn_n + 2u * dk;
+                    HVX_Vector nr0 = v_zero, nr1 = v_zero, nr2 = v_zero;
+                    for (uint32_t i = 0u; i < dk; i++) {
+                        HVX_Vector sn = Q6_Vqf32_vmpy_VsfVsf(s_base[i], v_dec);
+                        sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(k0[i])));
+                        sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u1, hvx_splat_f32(k1[i])));
+                        sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u2, hvx_splat_f32(k2[i])));
+                        HVX_Vector sf = Q6_Vsf_equals_Vqf32(sn);
+                        s_base[i] = sf;
+                        vo  = Q6_Vqf32_vadd_Vqf32Vqf32(vo,  Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(qt[i])));
+                        nr0 = Q6_Vqf32_vadd_Vqf32Vqf32(nr0, Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(nk0[i])));
+                        nr1 = Q6_Vqf32_vadd_Vqf32Vqf32(nr1, Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(nk1[i])));
+                        nr2 = Q6_Vqf32_vadd_Vqf32Vqf32(nr2, Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(nk2[i])));
+                    }
+                    r0 = nr0; r1 = nr1; r2 = nr2;
+                } else {
+                    for (uint32_t i = 0u; i < dk; i++) {
+                        HVX_Vector sn = Q6_Vqf32_vmpy_VsfVsf(s_base[i], v_dec);
+                        sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u0, hvx_splat_f32(k0[i])));
+                        sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u1, hvx_splat_f32(k1[i])));
+                        sn = Q6_Vqf32_vadd_Vqf32Vqf32(sn, Q6_Vqf32_vmpy_VsfVsf(u2, hvx_splat_f32(k2[i])));
+                        HVX_Vector sf = Q6_Vsf_equals_Vqf32(sn);
+                        s_base[i] = sf;
+                        vo = Q6_Vqf32_vadd_Vqf32Vqf32(vo, Q6_Vqf32_vmpy_VsfVsf(sf, hvx_splat_f32(qt[i])));
+                    }
+                }
+                HVX_Vector zv = hvx_load_unaligned(z_t + (size_t)h * 32u);
+                HVX_Vector yv = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(vo), hvx_silu_fast(zv)));
+                hvx_store_unaligned(y_out + (size_t)t * vd + (size_t)h * 32u, yv);
+            }
+        }
+
+        uint32_t grp_vecs = grp_len >> 5;
+        const float *nwg = norm_w + (size_t)kh * grp_len;
+        uint32_t nw_al = ((((uintptr_t)nwg) & 127u) == 0u);
+        for (uint32_t t = 0u; t < batch; t++) {
+            float *yg = y_out + (size_t)t * vd + (size_t)kh * grp_len;
+            uint32_t y_al = ((((uintptr_t)yg) & 127u) == 0u);
+            HVX_Vector ss_v = Q6_V_vzero();
+            for (uint32_t i = 0u; i < grp_vecs; i++) {
+                HVX_Vector vi = dory2_load_vec(yg + (i << 5), y_al);
+                ss_v = Q6_Vqf32_vadd_Vqf32Vqf32(ss_v, Q6_Vqf32_vmpy_VsfVsf(vi, vi));
+            }
+            float ss = hvx_reduce_qf32_scalar(ss_v);
+            HVX_Vector v_inv = hvx_splat_f32(1.0f / dsp_sqrtf(ss / (float)grp_len + eps));
+            for (uint32_t i = 0u; i < grp_vecs; i++) {
+                HVX_Vector vi = dory2_load_vec(yg + (i << 5), y_al);
+                HVX_Vector wi = dory2_load_vec(nwg + (i << 5), nw_al);
+                HVX_Vector xn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vi, v_inv));
+                dory2_store_vec(yg + (i << 5), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xn, wi)), y_al);
+            }
+        }
+    }
+    free(kn_thr); free(qn_thr); free(gr_thr);
+}
+
 static void test_dory2_vtcm_parity_and_bias_guard(void) {
     if (g_ctx.vtcm_base == NULL || g_ctx.vtcm_bytes < VTCM_HMX_END_BYTES) {
         fprintf(stderr, "FAIL: VTCM must be >= VTCM_HMX_END_BYTES in host sim\n");
@@ -1162,8 +1381,10 @@ static void test_dory2_vtcm_parity_and_bias_guard(void) {
         float *s_init = (float *)xalloc_aligned(128, (size_t)hv * dk * dv * sizeof(float));
         float *s_vtcm = (float *)xalloc_aligned(128, (size_t)hv * dk * dv * sizeof(float));
         float *s_fb = (float *)xalloc_aligned(128, (size_t)hv * dk * dv * sizeof(float));
+        float *s_leg = (float *)xalloc_aligned(128, (size_t)hv * dk * dv * sizeof(float));
         float *y_vtcm = (float *)xalloc_aligned(128, (size_t)batch * vd * sizeof(float));
         float *y_fb = (float *)xalloc_aligned(128, (size_t)batch * vd * sizeof(float));
+        float *y_leg = (float *)xalloc_aligned(128, (size_t)batch * vd * sizeof(float));
 
         for (size_t i = 0u; i < (size_t)batch * conv_ch; i++) conv_out[i] = rng_f32(&rng, 1.2f);
         for (size_t i = 0u; i < (size_t)batch * in_stride; i++) gdp_in[i] = rng_f32(&rng, 1.5f);
@@ -1175,6 +1396,7 @@ static void test_dory2_vtcm_parity_and_bias_guard(void) {
         for (size_t i = 0u; i < (size_t)hv * dk * dv; i++) s_init[i] = rng_f32(&rng, 0.3f);
         memcpy(s_vtcm, s_init, (size_t)hv * dk * dv * sizeof(float));
         memcpy(s_fb, s_init, (size_t)hv * dk * dv * sizeof(float));
+        memcpy(s_leg, s_init, (size_t)hv * dk * dv * sizeof(float));
 
         uint32_t kn_stride = (uint32_t)((((size_t)batch * m * dk) + 31u) & ~(size_t)31u);
         uint32_t qn_stride = (uint32_t)((((size_t)batch * dk) + 31u) & ~(size_t)31u);
@@ -1227,6 +1449,19 @@ static void test_dory2_vtcm_parity_and_bias_guard(void) {
         dispatch_current_job();
         g_ctx.vtcm_bytes = saved_vtcm_bytes;
 
+        legacy_e1e06b8_gdp_all(
+            conv_out, gdp_in, a_log, dt_bias, norm_w, s_leg, y_leg,
+            hv, dv, hk, dk, m, batch, conv_ch, in_stride, eps
+        );
+
+        if (memcmp(y_vtcm, y_leg, (size_t)batch * vd * sizeof(float)) != 0
+            || memcmp(s_vtcm, s_leg, (size_t)hv * dk * dv * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL: GDP VTCM vs e1e06b8 not 0-bit exact (case %u: y=%.3e s=%.3e)\n",
+                    ci,
+                    max_abs_diff(y_vtcm, y_leg, (size_t)batch * vd),
+                    max_abs_diff(s_vtcm, s_leg, (size_t)hv * dk * dv));
+            exit(42);
+        }
         if (memcmp(y_vtcm, y_fb, (size_t)batch * vd * sizeof(float)) != 0
             || memcmp(s_vtcm, s_fb, (size_t)hv * dk * dv * sizeof(float)) != 0) {
             fprintf(stderr, "FAIL: GDP VTCM vs fallback not bit-exact (case %u: y=%.3e s=%.3e)\n",
@@ -1237,7 +1472,7 @@ static void test_dory2_vtcm_parity_and_bias_guard(void) {
         }
 
         free(conv_out); free(gdp_in); free(a_log); free(dt_bias); free(norm_w);
-        free(s_init); free(s_vtcm); free(s_fb); free(y_vtcm); free(y_fb);
+        free(s_init); free(s_vtcm); free(s_fb); free(s_leg); free(y_vtcm); free(y_fb); free(y_leg);
         free(kn_scr); free(qn_scr); free(gr_scr);
     }
 
@@ -1262,16 +1497,20 @@ static void test_dory2_vtcm_parity_and_bias_guard(void) {
         float *h_init = (float *)xalloc_aligned(128, (size_t)3u * ch * sizeof(float));
         float *h_vtcm = (float *)xalloc_aligned(128, (size_t)3u * ch * sizeof(float));
         float *h_fb = (float *)xalloc_aligned(128, (size_t)3u * ch * sizeof(float));
+        float *h_leg = (float *)xalloc_aligned(128, (size_t)3u * ch * sizeof(float));
         float *o_vtcm_raw = (float *)xalloc_aligned(128, ((size_t)batch * ch + 32u) * sizeof(float));
         float *o_fb_raw = (float *)xalloc_aligned(128, ((size_t)batch * ch + 32u) * sizeof(float));
+        float *o_leg_raw = (float *)xalloc_aligned(128, ((size_t)batch * ch + 32u) * sizeof(float));
         float *o_vtcm = o_vtcm_raw + pad;
         float *o_fb = o_fb_raw + pad;
+        float *o_leg = o_leg_raw + pad;
 
         for (size_t i = 0u; i < (size_t)batch * st; i++) in_buf[i] = rng_f32(&rng, 2.0f);
         for (size_t i = 0u; i < (size_t)ch * 4u; i++) conv_w[i] = rng_f32(&rng, 0.8f);
         for (size_t i = 0u; i < (size_t)3u * ch; i++) h_init[i] = rng_f32(&rng, 1.5f);
         memcpy(h_vtcm, h_init, (size_t)3u * ch * sizeof(float));
         memcpy(h_fb, h_init, (size_t)3u * ch * sizeof(float));
+        memcpy(h_leg, h_init, (size_t)3u * ch * sizeof(float));
 
         g_ctx.job_kind = JOB_KIND_DORY2_CONV_SILU;
         g_ctx.dory2_conv_job.in_base = in_buf;
@@ -1290,6 +1529,16 @@ static void test_dory2_vtcm_parity_and_bias_guard(void) {
         dispatch_current_job();
         g_ctx.udma_buf_vtcm = saved_udma;
 
+        legacy_e1e06b8_conv_silu_all(in_buf, conv_w, h_leg, o_leg, ch, st, batch);
+
+        if (memcmp(o_vtcm, o_leg, (size_t)batch * ch * sizeof(float)) != 0
+            || memcmp(h_vtcm, h_leg, (size_t)3u * ch * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL: CONV VTCM vs e1e06b8 not 0-bit exact (case %u: o=%.3e h=%.3e)\n",
+                    ci,
+                    max_abs_diff(o_vtcm, o_leg, (size_t)batch * ch),
+                    max_abs_diff(h_vtcm, h_leg, (size_t)3u * ch));
+            exit(43);
+        }
         if (memcmp(o_vtcm, o_fb, (size_t)batch * ch * sizeof(float)) != 0
             || memcmp(h_vtcm, h_fb, (size_t)3u * ch * sizeof(float)) != 0) {
             fprintf(stderr, "FAIL: CONV VTCM vs fallback not bit-exact (case %u: o=%.3e h=%.3e)\n",
@@ -1299,11 +1548,11 @@ static void test_dory2_vtcm_parity_and_bias_guard(void) {
             exit(43);
         }
 
-        free(in_raw); free(conv_w); free(h_init); free(h_vtcm); free(h_fb);
-        free(o_vtcm_raw); free(o_fb_raw);
+        free(in_raw); free(conv_w); free(h_init); free(h_vtcm); free(h_fb); free(h_leg);
+        free(o_vtcm_raw); free(o_fb_raw); free(o_leg_raw);
     }
 
-    printf("PASS: Dory2 GDP & CONV VTCM vs fallback bit-exact (4B + odd-ratio + unaligned) + HMX bias tile intact\n");
+    printf("PASS: Dory2 GDP & CONV VTCM vs e1e06b8 & fallback 0-bit exact (4B + odd-ratio + unaligned) + HMX bias tile intact\n");
 }
 
 int main(void) {
