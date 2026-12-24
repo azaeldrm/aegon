@@ -316,7 +316,7 @@ unsafe fn aegon_session_create_inner(
         ),
         ModelInner::Dory2Hexagon(dm) => {
             match Dory2HexagonSession::new(Arc::clone(dm), max_ctx, m.num_threads) {
-                Ok(ds) => (SessionInner::Dory2Hexagon(ds), 0u64),
+                Ok(ds) => (SessionInner::Dory2Hexagon(ds), dm.vtcm_bytes()),
                 Err(e) => {
                     set_last_error(e);
                     return AegonStatus::ErrBackend;

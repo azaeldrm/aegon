@@ -68,6 +68,9 @@ Hardware quirks, ordering rules, and non-obvious invariants that are not enforce
 - `dsp/aegon_dsp/skel_qwen35_batch.inc` (`run_qwen35_slab_batch_body`, `sw_wrap_hazard`): When a sliding-window batch crosses `pos0 + batch > layer_kv_cap`, defer bulk ring-buffer writes and step write-then-attention per token so later tokens do not overwrite slots still needed by earlier tokens in the same batch.
 - `dsp/aegon_dsp/step_link.inc` (`run_step_link_sync_slice`): When `b0 >= sb` on a short slot, `continue` instead of `return` so worker threads still cache-invalidate subsequent longer slots in `sync_va`.
 
+- `dsp/aegon_dsp/dory2_hvx.inc` (`run_dory2_gdp_slice`) and `crates/aegon-cpu/src/dory2/`: Dory2 maps value head `h` to key head `h / 12` (consecutive blocks), unlike the Qwen3.5 DeltaNet kernels, which use `h % n_kh`; the `silu(z)` gate is applied before the 384-wide grouped RMSNorm, not after it.
+- `crates/aegon-hexagon/src/dory2_dsp/session.rs` (`reconfigure_state`): Unmap the old state buffer before mapping the new one, because both together can exceed the DSP address window at long contexts.
+
 ## Vulkan and shaders
 
 - `crates/aegon-vulkan/src/vk/init.rs` (`keep_vk_driver_loaded`): On non-Android builds, keep one idle `VkInstance` open for the process lifetime because desktop NVIDIA drivers disappear from `vkEnumeratePhysicalDevices` after roughly 10 instance create/destroy cycles in one process.
@@ -87,6 +90,8 @@ Hardware quirks, ordering rules, and non-obvious invariants that are not enforce
 - `shaders/vk_q4_gemv_flat.comp` and `shaders/vk_q4_gemv_glu_flat.comp`: Assume unchecked dispatcher preconditions (`gl_SubgroupSize >= 16`; for `vk_q4_gemv_flat.comp` either `n_groups == 8 && rows % 32 == 0` or `n_groups % 16 == 0 && rows % 16 == 0`; for `vk_q4_gemv_glu_flat.comp` `n_groups % 16 == 0 && rows % 8 == 0`).
 - `shaders/vk_vis_gemm_f16.comp` and `shaders/vk_vis_gemm_f32.comp` (`s_w`, `s_x`): Pad shared tiles to 17 `f16vec4` or `vec4` elements per K row to avoid shared-memory bank conflicts on 64-bit and 128-bit vector reads.
 
+- `shaders/vk_dory2_gdp.comp`: The three delta-rule writes are solved together from one read of the state using the dot products between the keys; this equals the sequential writes only because each prediction includes the corrections of the earlier writes.
+
 ## C ABI and sessions
 
 - `crates/aegon-abi/src/drafter.rs` (`aegon_session_set_draft_model_inner`, `detach_draft_model`): Always call `detach_draft_model` to free any previously attached drafter and restore target DSP VA before reserving or mapping new DSP buffers.
@@ -95,6 +100,9 @@ Hardware quirks, ordering rules, and non-obvious invariants that are not enforce
 - `crates/aegon-abi/src/decode.rs` (`run_prefill`): After an image in a multimodal prompt, anchor the Qwen3.5 MTP drafter on the text span after the last image because the drafter accepts only token IDs and attends by relative position.
 - `crates/aegon-abi/src/decode.rs` (`decode_step_inner`, `dspark_paused_for_session`): When speculative policy pauses on Hexagon NPU DSpark (which lacks a DSP-side aux gather buffer), tear down aux taps to avoid per-step DSP ingest; Vulkan GPU and CPU DSpark keep gathering aux rows so they can recover mid-turn and on follow-up turns.
 - `crates/aegon-abi/src/decode.rs` (`decode_step_inner`, `flush_qwen_pending`, `qwen_pending_tokens`): Defer Qwen3.5 MTP commits lazily until the next MTP draft or follow-up turn prefill so plain, N-gram, and end-of-turn steps pay no MTP layer cost.
+
+- `crates/aegon-abi/src/session.rs` (`aegon_session_set_loops`): The loop count is fixed for a cached history because every loop has its own recurrent state and its conditioning depends on the total count, so changing it requires a reset.
+- `crates/aegon-core/src/dory2.rs` (`Dory2KvMode::LastLoop`): With a shared attention cache, results depend on how the prompt is split into batches, as in the original model; `PerLoop` does not have this dependence and is the default.
 
 ## Android app and SDK
 

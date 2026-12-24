@@ -859,6 +859,10 @@ impl Dory2HexagonModel {
         self.static_model_bytes
     }
 
+    pub fn vtcm_bytes(&self) -> u64 {
+        self.backend.vtcm_bytes()
+    }
+
     pub fn has_dsp_lm_head(&self) -> bool {
         self.lm_head.is_some()
     }

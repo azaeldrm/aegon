@@ -75,6 +75,13 @@ Speed depends on free RAM: experts that don't fit are read from flash. With 3.7�
 | Hexagon v75 | `45.1` | `16.5` | `23.5` | `28.0` | — | **`2105 MiB`** |
 | Hybrid | `89.5` | `16.2` | `23.8` | `30.2` | `26.0 ms` | `4344 MiB` |
 
+**Nemotron-Dory2.0-4B** (calibrated `q4`, 2 loops (default), section W; background apps closed, 1,024-token context)
+
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`98.0`** | **`16.6`** | — | — | — | `2353 MiB` |
+| Hexagon v75 (HVX only) | `29.5` | `14.0` | — | — | — | **`2002 MiB`** |
+
 **Granite 4.2 8B** (`q4`, Vulkan-only on 12 GB phone, section O)
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
@@ -1012,6 +1019,31 @@ The matmul kernel alone (B=128) is 7.2–10.5× faster than the best HVX kernel 
 **V6. Newer compiler:** HMX needs an LLVM newer than release 23.1.8. The new one makes HVX-only prefill about 2% slower on the DSP (1,861 tokens, two runs each), with identical text.
 
 Power was not measured. Raw logs: `.local/missions/hexagon-hmx/phone/`.
+
+### W. Nemotron-Dory2.0-4B, a model that loops over its middle layers (`feature/nemotron-dory2-4b`, `e020dd2`, 2026-12-24, S24 Ultra)
+
+The model has 52 layers: 14 input, 24 that run 1 to 4 times per token (2 by default) and 14 output. More loops cost speed and state memory; the weights stay the same size.
+
+**W1. Speed on the phone** (calibrated Q4 pack `956dd20a`, 2.28 GB, `--temp 0`, context 1,024, 740-token prompt, up to 128 new tokens, a separate attention cache per loop, `am kill-all` before every run, unplugged, 67% to 59% battery). Two runs each: first at 30.9–34.4 °C, second at 34.9–37.7 °C.
+
+| Loops | Vulkan prefill (tok/s) | Vulkan decode (tok/s) | Hexagon prefill (tok/s) | Hexagon decode (tok/s) |
+| :---: | :---: | :---: | :---: | :---: |
+| 1 | `125.6` / `103.5` | `23.0` / `21.4` | `42.7` / `43.0` | `18.6` / `19.8` |
+| 2 (default) | `98.0` / `73.2` | `16.6` / `15.5` | `29.4` / `29.5` | `13.1` / `14.0` |
+| 3 | `64.9` / `53.0` | `12.8` / `11.1` | `22.2` / `22.3` | `10.2` / `10.7` |
+| 4 | `46.0` / `42.3` | `9.6` / `8.9` | `18.0` / `18.0` | `8.3` / `8.7` |
+
+Peak RSS was `1,978–2,005 MiB` on Hexagon and `2,352–2,383 MiB` on Vulkan. The GPU was faster at both jobs but lost speed as the phone warmed up; the NPU did not. Dory2 does not use HMX.
+
+**W2. Same answers.** A two-turn chat gave the same text as Vulkan on a PC in all 8 cases (both backends, 1 to 4 loops). The 128-token summaries matched the PC in 3 of 8 cases; the others diverge in wording and read normally. Repeated runs gave identical text on both backends.
+
+**W3. Memory.** Hexagon pins 2.0 GB at 2 loops and the memory guard keeps 1.5 GB free, so loading needs about 3.5 GB available. With ordinary apps open the phone had 3.1 GB and the model was refused cleanly. `am kill-all` raised that to 4.0 GB and more.
+
+**W4. RTX 3090** (Vulkan, uncalibrated Q4 pack, medians of 3): decode `204` / `145` / `109` / `90` tok/s at 1 / 2 / 3 / 4 loops; 512-token prefill `1,678` / `1,157` / `872` / `702` tok/s.
+
+**W5. Calibration** (`scripts/calibrate-q4.py --damp 0.05`, 40 documents not used for calibration, 15,297 predictions, 2 loops, packed weights run in PyTorch): KL to the original weights `0.171` → `0.060`, same top token `84.5%` → `90.4%`. All 40 documents improved at every loop count.
+
+Not measured: battery use, contexts above 1,024 tokens, quality scores on the phone, and the Android app. The reference used for parity was written from NVIDIA's published model code and has not been checked against a second implementation. Raw logs: `.local/missions/nemotron-dory2-4b/scratch/phone/`.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
