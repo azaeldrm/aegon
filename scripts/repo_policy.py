@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import os
 import re
 import subprocess
@@ -10,8 +11,10 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple
+from typing import NamedTuple
 
 from policy_contracts import CONTRACTS
 from source_lexer import COMMENT, DOCSTRING, STRING, Token, blank, scanner_for, tokens
@@ -34,18 +37,18 @@ SKIP_DIRS = {"build", "node_modules", ".gradle", ".kotlin", ".cxx", ".git"}
 
 
 class Repo:
-    def __init__(self, root: Path = ROOT, overlay: Optional[Mapping[str, Optional[bytes]]] = None):
+    def __init__(self, root: Path = ROOT, overlay: Mapping[str, bytes | None] | None = None):
         self.root = Path(root)
         self.overlay = dict(overlay or {})
-        self._files: Optional[List[str]] = None
-        self._packaging: Optional[List[str]] = None
+        self._files: list[str] | None = None
+        self._packaging: list[str] | None = None
 
     def git(self, *args: str) -> str:
         return subprocess.run(
             ["git", *args], cwd=self.root, check=True, capture_output=True, text=True
         ).stdout
 
-    def _apply_overlay(self, found: Iterable[str], keep: Callable[[str], bool]) -> List[str]:
+    def _apply_overlay(self, found: Iterable[str], keep: Callable[[str], bool]) -> list[str]:
         names = set(found)
         for path, data in self.overlay.items():
             if data is None:
@@ -54,14 +57,14 @@ class Repo:
                 names.add(path)
         return sorted(names)
 
-    def files(self) -> List[str]:
+    def files(self) -> list[str]:
         if self._files is None:
             out = self.git("ls-files", "--cached", "--others", "--exclude-standard", "-z")
             found = (f for f in out.split("\0") if f and os.path.lexists(self.root / f))
             self._files = self._apply_overlay(found, lambda _: True)
         return self._files
 
-    def packaging_files(self) -> List[str]:
+    def packaging_files(self) -> list[str]:
         if self._packaging is None:
             found = []
             for top in PACKAGING_ROOTS:
@@ -73,7 +76,7 @@ class Repo:
             self._packaging = self._apply_overlay(found, lambda p: p.startswith(tops))
         return self._packaging
 
-    def read_bytes(self, path: str) -> Optional[bytes]:
+    def read_bytes(self, path: str) -> bytes | None:
         if path in self.overlay:
             return self.overlay[path]
         try:
@@ -81,7 +84,7 @@ class Repo:
         except OSError:
             return None
 
-    def read(self, path: str) -> Optional[str]:
+    def read(self, path: str) -> str | None:
         data = self.read_bytes(path)
         return None if data is None else data.decode("utf-8", errors="replace")
 
@@ -95,8 +98,8 @@ def line_of(text: str, pos: int) -> int:
 
 
 def scan_code(
-    repo: Repo, path: str, pattern: "re.Pattern[str]", hints: Tuple[bytes, ...]
-) -> Iterable[Tuple[int, "re.Match[str]"]]:
+    repo: Repo, path: str, pattern: re.Pattern[str], hints: tuple[bytes, ...]
+) -> Iterable[tuple[int, re.Match[str]]]:
     data = repo.read_bytes(path)
     if data is None or b"\0" in data:
         return
@@ -126,7 +129,7 @@ VENDOR_HINTS = (
 PREBUILT = re.compile(r"\.(?:so(?:\.\d+)*|a|o|dll|dylib|aar|apk|dex)$", re.I)
 
 
-def check_vendor_sdks(repo: Repo) -> List[str]:
+def check_vendor_sdks(repo: Repo) -> list[str]:
     bad = []
     tracked = [f for f in repo.files() if f.startswith(VENDOR_ROOTS)]
     for path in sorted({*tracked, *repo.packaging_files()}):
@@ -148,7 +151,7 @@ HMX_INCLUDE = re.compile(r"#\s*include\s*([<\"][^>\"\n]*hmx[^>\"\n]*[>\"])", re.
 HMX_LLVM_HEADER = "<hmx_hexagon_protos.h>"
 
 
-def check_hmx(repo: Repo) -> List[str]:
+def check_hmx(repo: Repo) -> list[str]:
     bad = []
     names = {f.rsplit("/", 1)[-1] for f in repo.files() if f.startswith("dsp/")}
     for path in repo.files():
@@ -175,7 +178,7 @@ def check_hmx(repo: Repo) -> List[str]:
     return bad
 
 
-def check_cargo_lock(repo: Repo) -> List[str]:
+def check_cargo_lock(repo: Repo) -> list[str]:
     lock, manifest = repo.read("Cargo.lock"), repo.read("Cargo.toml")
     if lock is None or manifest is None:
         return ["Cargo.lock or Cargo.toml is missing"]
@@ -210,7 +213,7 @@ RUST_FUNCTION = re.compile(
 )
 
 
-def check_c_abi(repo: Repo) -> List[str]:
+def check_c_abi(repo: Repo) -> list[str]:
     header = repo.read_bytes(HEADER)
     if header is None:
         return [f"{HEADER}: missing"]
@@ -224,7 +227,7 @@ def check_c_abi(repo: Repo) -> List[str]:
             bad.append(f"{path}: differs from {HEADER}")
 
     declared = set(C_FUNCTION.findall(strip_comments(HEADER, header.decode("utf-8", "replace"))))
-    exported: Dict[str, str] = {}
+    exported: dict[str, str] = {}
     for path in repo.files():
         if not (path.startswith(ABI_SRC) and path.endswith(".rs")) or path.startswith(f"{ABI_SRC}bin/"):
             continue
@@ -243,7 +246,7 @@ def check_c_abi(repo: Repo) -> List[str]:
     return bad
 
 
-def check_packaging(repo: Repo) -> List[str]:
+def check_packaging(repo: Repo) -> list[str]:
     bad = [
         f"{path}: Hexagon ELF32 library under jniLibs (it belongs in assets/dsp/)"
         for path in sorted({*repo.files(), *repo.packaging_files()})
@@ -269,10 +272,10 @@ DP4A_LOOP = re.compile(r"\[([^\[\]]*)\]\s*\{\s*let dp4a_src\b")
 DP4A_FUNCTION = re.compile(r"\bint\s+aegon_sdot4_acc\s*\(\s*uint\s+\w+\s*,\s*uint\s+\w+\s*,\s*int\s+\w+\s*\)\s*\{")
 
 
-def check_shaders(repo: Repo) -> List[str]:
-    bad: List[str] = []
-    registered: Set[str] = set()
-    patched: Set[str] = set()
+def check_shaders(repo: Repo) -> list[str]:
+    bad: list[str] = []
+    registered: set[str] = set()
+    patched: set[str] = set()
     for path in SHADER_BUILDS:
         text = repo.read(path)
         if text is None:
@@ -285,7 +288,7 @@ def check_shaders(repo: Repo) -> List[str]:
     if not patched:
         bad.append(f"{SHADER_BUILDS[0]}: found no DP4A shader list (did its layout change?)")
 
-    seen: Dict[str, str] = {}
+    seen: dict[str, str] = {}
     for path in repo.files():
         if not path.endswith(".comp"):
             continue
@@ -309,7 +312,7 @@ def check_shaders(repo: Repo) -> List[str]:
 HOME_PATH = re.compile(rb"/(?:home|Users)/[A-Za-z_][\w.-]*")
 
 
-def check_portable_paths(repo: Repo) -> List[str]:
+def check_portable_paths(repo: Repo) -> list[str]:
     bad = []
     for path in repo.files():
         if path == "BENCHMARKS.md":
@@ -332,12 +335,12 @@ SEARCH_NOISE = re.compile(
 )
 
 
-def check_ignore_files(repo: Repo) -> List[str]:
+def check_ignore_files(repo: Repo) -> list[str]:
     gitignore, ignore = repo.read_bytes(".gitignore"), repo.read_bytes(".ignore")
     bad = [f"{n}: missing" for n, d in ((".gitignore", gitignore), (".ignore", ignore)) if d is None]
     names = "\0".join(repo.files()).encode()
 
-    def matched(patterns: bytes, paths: bytes) -> List[str]:
+    def matched(patterns: bytes, paths: bytes) -> list[str]:
         with tempfile.TemporaryDirectory(prefix="aegon-policy-") as tmp:
             subprocess.run(["git", "init", "-q", tmp], check=True, capture_output=True)
             Path(tmp, ".gitignore").write_bytes(patterns)
@@ -358,7 +361,7 @@ def check_ignore_files(repo: Repo) -> List[str]:
     return bad
 
 
-def check_agent_files(repo: Repo) -> List[str]:
+def check_agent_files(repo: Repo) -> list[str]:
     bad = [
         f"{p}: use AGENTS.md instead"
         for p in repo.files()
@@ -373,7 +376,7 @@ def check_agent_files(repo: Repo) -> List[str]:
 GRADLEW_STOP = re.compile(r"\bgradlew\b[^\n;|&]*--" + r"stop\b")
 
 
-def check_gradle_no_stop(repo: Repo) -> List[str]:
+def check_gradle_no_stop(repo: Repo) -> list[str]:
     bad = []
     for path in repo.files():
         if path.endswith(".md"):
@@ -420,8 +423,8 @@ class Comment(NamedTuple):
     own_line: bool
 
 
-def comment_blocks(text: str, found: Iterable[Token]) -> List[Comment]:
-    blocks: List[Comment] = []
+def comment_blocks(text: str, found: Iterable[Token]) -> list[Comment]:
+    blocks: list[Comment] = []
     for token in found:
         if token.kind != COMMENT:
             continue
@@ -445,11 +448,11 @@ def comment_words(comment: str) -> str:
     return "\n".join(re.sub(r"\s*\*+/\s*$", "", line) for line in lines).strip()
 
 
-def stale_content(comment: str) -> List[str]:
+def stale_content(comment: str) -> list[str]:
     return [f"{what} {m[0]!r}" for pattern, what in STALE_DOC if (m := pattern.search(comment))]
 
 
-def following_code(code: str, pos: int) -> Tuple[int, str]:
+def following_code(code: str, pos: int) -> tuple[int, str]:
     end = code.find("\n", pos)
     if end < 0:
         return 0, ""
@@ -460,7 +463,7 @@ def following_code(code: str, pos: int) -> Tuple[int, str]:
     return len(rest), ""
 
 
-def safety_violations(block: Comment, code: str) -> List[str]:
+def safety_violations(block: Comment, code: str) -> list[str]:
     if not block.own_line:
         return ["a SAFETY comment goes on its own line above the unsafe code"]
     bad = [f"SAFETY comment contains a {what}" for what in stale_content(block.text)]
@@ -474,7 +477,7 @@ def safety_violations(block: Comment, code: str) -> List[str]:
     return bad
 
 
-def api_language(path: str) -> Optional[str]:
+def api_language(path: str) -> str | None:
     if path in API_DOCS:
         return API_DOCS[path]
     return next((lang for root, suffix, lang in API_DOC_ROOTS if path.startswith(root) and path.endswith(suffix)), None)
@@ -518,8 +521,8 @@ def is_hidden(language: str, declaration: str) -> bool:
     return bool(API_HIDDEN[language].search(modifiers))
 
 
-def open_containers(bare: str, pos: int) -> List[str]:
-    stack: List[str] = []
+def open_containers(bare: str, pos: int) -> list[str]:
+    stack: list[str] = []
     start = 0
     for m in re.finditer(r"[{};]", bare[:pos]):
         if m[0] == "{":
@@ -530,7 +533,7 @@ def open_containers(bare: str, pos: int) -> List[str]:
     return stack
 
 
-def api_doc_violations(language: str, block: Comment, code: str, bare: str) -> List[str]:
+def api_doc_violations(language: str, block: Comment, code: str, bare: str) -> list[str]:
     if not block.text.startswith("/**"):
         return ["use /** */ for public API docs; other comments are forbidden"]
     if not block.own_line:
@@ -567,7 +570,7 @@ def api_doc_violations(language: str, block: Comment, code: str, bare: str) -> L
     return bad
 
 
-def check_comments(repo: Repo) -> List[str]:
+def check_comments(repo: Repo) -> list[str]:
     bad = []
     for path in repo.files():
         if scanner_for(path) is None or COMMENT_EXEMPT.fullmatch(path):
@@ -608,7 +611,7 @@ def check_comments(repo: Repo) -> List[str]:
     return bad
 
 
-CHECKS: Dict[str, Callable[[Repo], List[str]]] = {
+CHECKS: dict[str, Callable[[Repo], list[str]]] = {
     "vendor-sdks": check_vendor_sdks,
     "hmx": check_hmx,
     "cargo-lock": check_cargo_lock,
@@ -622,7 +625,7 @@ CHECKS: Dict[str, Callable[[Repo], List[str]]] = {
     "comments": check_comments,
 }
 
-DESCRIPTIONS: Dict[str, str] = {
+DESCRIPTIONS: dict[str, str] = {
     "vendor-sdks": "No proprietary vendor SDK: files, prebuilt binaries, headers, coordinates or tools.",
     "hmx": "HMX is clean-room code in dsp/ that states its sources; no unlicensed or SDK HMX code.",
     "cargo-lock": "Cargo.lock holds the workspace crates and nothing else.",
@@ -641,7 +644,11 @@ for contract, contract_check, contract_description in CONTRACTS:
     DESCRIPTIONS[contract] = contract_description
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def run_check(name: str, repo: Repo) -> list[str]:
+    return CHECKS[name](repo)
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=USAGE)
     parser.add_argument("--root", type=Path, default=ROOT, help="repository to check (default: this one)")
     parser.add_argument("--list", action="store_true", help="name the checks and exit")
@@ -652,8 +659,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     start, repo, failed = time.monotonic(), Repo(args.root), 0
-    for name, check in CHECKS.items():
-        violations = check(repo)
+    with ProcessPoolExecutor(max_workers=6, mp_context=multiprocessing.get_context("fork")) as pool:
+        results = list(pool.map(run_check, CHECKS, [repo] * len(CHECKS)))
+    for name, violations in zip(CHECKS, results, strict=True):
         print(f"{'FAIL' if violations else 'ok':4} {name}")
         for v in violations:
             print(f"       {v}")

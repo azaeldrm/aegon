@@ -13,26 +13,25 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
-
 
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 
-PURE_CPU_SELF_TEST_RULES: Dict[Tuple[str, str], str] = {
+PURE_CPU_SELF_TEST_RULES: dict[tuple[str, str], str] = {
     ("aegon-abi", "spec_mtp_wiring"): "prefix:cpu_",
     ("aegon-abi", "spec_vision_wiring"): "suffix:_on_cpu",
     ("aegon-cpu", "mtp_accept"): "all",
 }
 
-MIXED_ALWAYS_CPU_TESTS: Dict[Tuple[str, str], Tuple[str, ...]] = {
+MIXED_ALWAYS_CPU_TESTS: dict[tuple[str, str], tuple[str, ...]] = {
     ("aegon-abi", "spec_mtp_wiring"): (
         "draft_model_validation_errors_are_clear_and_never_crash",
     ),
 }
 
-ESTIMATED_SECS: Dict[str, float] = {
+ESTIMATED_SECS: dict[str, float] = {
     "aegon-vulkan/spec_verify_lossless": 85.0,
     "aegon-vulkan/gqa_dense": 60.0,
     "aegon-vulkan/mtp_qwen35_gpu": 50.0,
@@ -61,7 +60,7 @@ ESTIMATED_SECS: Dict[str, float] = {
     "aegon-hexagon/qwen35_handoff": 7.0,
 }
 
-CPU_JOB_TUNING: Dict[Tuple[str, str], Tuple[int, int]] = {
+CPU_JOB_TUNING: dict[tuple[str, str], tuple[int, int]] = {
     ("aegon-hexagon", "lfm_dsp"): (2, 4),
     ("aegon-hexagon", "dspark_dsp"): (2, 4),
     ("aegon-hexagon", "gqa_dense_dsp"): (3, 3),
@@ -77,7 +76,7 @@ class TestBinary:
     target_name: str
     target_kind: str
     executable: Path
-    tests: List[str] = field(default_factory=list)
+    tests: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -87,7 +86,7 @@ class TestJob:
     executable: Path
     is_gpu: bool
     is_pure_cpu_self_test: bool
-    filter_args: List[str]
+    filter_args: list[str]
     test_threads: int
     core_weight: int
     est_secs: float
@@ -117,8 +116,8 @@ def resolve_cache_dir() -> Path:
     return WORKSPACE_ROOT / ".local" / "test-ref-cache"
 
 
-def compute_cpu_oracle_source_hash() -> Tuple[str, int]:
-    files: List[Tuple[str, Path]] = []
+def compute_cpu_oracle_source_hash() -> tuple[str, int]:
+    files: list[tuple[str, Path]] = []
 
     def walk(base_dir: Path, skip_bin_dir: bool, skip_rels: Sequence[str]) -> None:
         for entry in sorted(base_dir.iterdir()):
@@ -172,7 +171,7 @@ def verify_oracle_hash_matches_build(py_hash: str, target_dir: Path) -> None:
         )
 
 
-def detect_vulkan_discrete_gpus() -> List[Tuple[int, str]]:
+def detect_vulkan_discrete_gpus() -> list[tuple[int, str]]:
     try:
         vk = ctypes.CDLL("libvulkan.so.1")
     except OSError:
@@ -213,8 +212,8 @@ def detect_vulkan_discrete_gpus() -> List[Tuple[int, str]]:
             return []
         devs = (ctypes.c_void_p * cnt.value)()
         vk.vkEnumeratePhysicalDevices(inst, ctypes.byref(cnt), devs)
-        discrete: List[Tuple[int, str]] = []
-        fallback: List[Tuple[int, str]] = []
+        discrete: list[tuple[int, str]] = []
+        fallback: list[tuple[int, str]] = []
         for i in range(cnt.value):
             props = VkPhysProps()
             vk.vkGetPhysicalDeviceProperties(devs[i], ctypes.byref(props))
@@ -229,8 +228,8 @@ def detect_vulkan_discrete_gpus() -> List[Tuple[int, str]]:
 
 
 def build_workspace_tests(
-    env: Dict[str, str], allow_warnings: bool
-) -> Tuple[List[TestBinary], List[str], float]:
+    env: dict[str, str], allow_warnings: bool
+) -> tuple[list[TestBinary], list[str], float]:
     cmd = [
         "cargo",
         "test",
@@ -244,8 +243,7 @@ def build_workspace_tests(
         cmd,
         cwd=str(WORKSPACE_ROOT),
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
     )
     elapsed = time.monotonic() - t0
@@ -262,8 +260,8 @@ def build_workspace_tests(
                     sys.stderr.write(rendered)
         raise SystemExit(proc.returncode)
 
-    warnings: List[str] = []
-    seen_exes: Dict[Path, TestBinary] = {}
+    warnings: list[str] = []
+    seen_exes: dict[Path, TestBinary] = {}
 
     for line in proc.stdout.splitlines():
         try:
@@ -322,20 +320,19 @@ def build_workspace_tests(
     return binaries, warnings, elapsed
 
 
-def list_tests_in_binary(exe: Path, env: Dict[str, str]) -> List[str]:
+def list_tests_in_binary(exe: Path, env: dict[str, str]) -> list[str]:
     proc = subprocess.run(
         [str(exe), "--list", "--format", "terse"],
         cwd=str(WORKSPACE_ROOT),
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
         raise RuntimeError(
             f"failed to list tests in {exe}: {proc.stderr.strip()}"
         )
-    tests: List[str] = []
+    tests: list[str] = []
     for line in proc.stdout.splitlines():
         if line.endswith(": test"):
             tests.append(line[: -len(": test")])
@@ -355,16 +352,14 @@ def matches_rule(test_name: str, rule: str) -> bool:
 def is_binary_gpu(binary: TestBinary) -> bool:
     if binary.package == "aegon-vulkan":
         return True
-    if binary.package == "aegon-abi" and binary.target_kind == "test":
-        return True
-    return False
+    return binary.package == "aegon-abi" and binary.target_kind == "test"
 
 
 def sanitize_id(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
 
 
-def load_last_full_pass(cache_dir: Path) -> Optional[dict]:
+def load_last_full_pass(cache_dir: Path) -> dict | None:
     p = cache_dir / "last_full_cpu_pass.json"
     if not p.is_file():
         return None
@@ -377,7 +372,7 @@ def load_last_full_pass(cache_dir: Path) -> Optional[dict]:
     return None
 
 
-def save_last_full_pass(cache_dir: Path, oracle_hash: str, pure_cpu_tests: List[str]) -> None:
+def save_last_full_pass(cache_dir: Path, oracle_hash: str, pure_cpu_tests: list[str]) -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / "last_full_cpu_pass.json"
     tmp = cache_dir / f"last_full_cpu_pass.json.tmp.{os.getpid()}"
@@ -390,7 +385,7 @@ def save_last_full_pass(cache_dir: Path, oracle_hash: str, pure_cpu_tests: List[
     os.replace(tmp, target)
 
 
-def parse_libtest_counts(output: str) -> Tuple[int, int, int, bool]:
+def parse_libtest_counts(output: str) -> tuple[int, int, int, bool]:
     passed = failed = ignored = 0
     found = False
     for m in re.finditer(
@@ -407,8 +402,8 @@ def parse_libtest_counts(output: str) -> Tuple[int, int, int, bool]:
 def run_one_job(
     job: TestJob,
     lane: str,
-    base_env: Dict[str, str],
-    vk_device: Optional[int],
+    base_env: dict[str, str],
+    vk_device: int | None,
     log_dir: Path,
 ) -> JobResult:
     env = dict(base_env)
@@ -449,13 +444,13 @@ def run_one_job(
 
 
 def plan_jobs(
-    binaries: List[TestBinary],
+    binaries: list[TestBinary],
     skip_pure_cpu: bool,
-) -> Tuple[List[TestJob], List[TestJob], List[Tuple[str, str]], List[str]]:
-    gpu_jobs: List[TestJob] = []
-    cpu_jobs: List[TestJob] = []
-    skipped_pure_cpu: List[Tuple[str, str]] = []
-    ran_pure_cpu: List[str] = []
+) -> tuple[list[TestJob], list[TestJob], list[tuple[str, str]], list[str]]:
+    gpu_jobs: list[TestJob] = []
+    cpu_jobs: list[TestJob] = []
+    skipped_pure_cpu: list[tuple[str, str]] = []
+    ran_pure_cpu: list[str] = []
 
     for b in binaries:
         if not b.tests:
@@ -467,9 +462,9 @@ def plan_jobs(
         gpu_bin = is_binary_gpu(b)
 
         if gpu_bin and (rule is not None or always_cpu):
-            pure_cpu_tests: List[str] = []
-            normal_cpu_tests: List[str] = []
-            gpu_tests: List[str] = []
+            pure_cpu_tests: list[str] = []
+            normal_cpu_tests: list[str] = []
+            gpu_tests: list[str] = []
             for t in b.tests:
                 if rule is not None and matches_rule(t, rule):
                     pure_cpu_tests.append(t)
@@ -731,7 +726,7 @@ def main() -> int:
         flush=True,
     )
 
-    zero_test_bins: List[str] = []
+    zero_test_bins: list[str] = []
     total_discovered = 0
     for b in binaries:
         b.tests = list_tests_in_binary(b.executable, env)
@@ -784,7 +779,7 @@ def main() -> int:
         flush=True,
     )
 
-    results: List[JobResult] = []
+    results: list[JobResult] = []
     results_lock = threading.Lock()
     print_lock = threading.Lock()
 
@@ -815,7 +810,7 @@ def main() -> int:
     cpu_pending = list(cpu_jobs)
     cpu_cond = threading.Condition()
     cpu_used_weight = 0
-    cpu_active_threads: List[threading.Thread] = []
+    cpu_active_threads: list[threading.Thread] = []
 
     def cpu_job_runner(job: TestJob) -> None:
         nonlocal cpu_used_weight
@@ -833,7 +828,7 @@ def main() -> int:
             with cpu_cond:
                 if not cpu_pending:
                     return
-                picked_idx: Optional[int] = None
+                picked_idx: int | None = None
                 for idx, job in enumerate(cpu_pending):
                     if cpu_used_weight + job.core_weight <= cpu_budget or cpu_used_weight == 0:
                         picked_idx = idx
@@ -848,7 +843,7 @@ def main() -> int:
             t.start()
 
     t_run_start = time.monotonic()
-    threads: List[threading.Thread] = []
+    threads: list[threading.Thread] = []
     for lane_idx, (gid, _gname) in enumerate(gpu_lanes):
         t = threading.Thread(target=gpu_worker, args=(lane_idx, gid), daemon=False)
         threads.append(t)
@@ -898,7 +893,7 @@ def main() -> int:
     tot_ign = sum(r.ignored for r in results) + doc_ignored
     bad_jobs = [r for r in results if r.returncode != 0 or r.failed > 0 or not r.summary_found]
 
-    lane_totals: Dict[str, Tuple[int, float]] = {}
+    lane_totals: dict[str, tuple[int, float]] = {}
     for r in results:
         cnt, sec = lane_totals.get(r.lane, (0, 0.0))
         lane_totals[r.lane] = (cnt + 1, sec + r.elapsed_s)

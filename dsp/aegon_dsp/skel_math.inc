@@ -343,10 +343,6 @@ static inline void hvx_rope_head(float *vec, uint32_t hd, const float *cos_t, co
     }
 }
 
-static void dsp_rope_head(float *vec, uint32_t hd, const float *cos_t, const float *sin_t) {
-    hvx_rope_head(vec, hd, cos_t, sin_t);
-}
-
 static inline uint64_t read_upcycle(void) {
 #ifdef __hexagon__
     uint64_t val;

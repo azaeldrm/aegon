@@ -269,13 +269,6 @@ static __attribute__((noinline)) void run_hmx_attn_scan_sc_slice(uint32_t tid) {
     g_hmx_attn_thr_max[tid][1] = (uint32_t)hmx_attn_max_finite_f16_slice(j->kv_v_sc + base_off, cnt);
 }
 
-static float hmx_attn_scan_chunk_max_sc(
-    const uint16_t *sc_base, uint32_t s0, uint32_t chunk_len, uint32_t kd
-) {
-    uint16_t max_h = hmx_attn_max_finite_f16_slice(sc_base + (size_t)s0 * kd, chunk_len * kd);
-    return hmx_attn_f16_to_f32(max_h);
-}
-
 static __attribute__((noinline)) void run_hmx_attn_pack_q_slice(uint32_t tid) {
     const hmx_attn_job_t *j = &g_hmx_attn_job;
     const uint32_t total_pairs = j->na * 16u;

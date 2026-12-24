@@ -88,20 +88,6 @@ _Static_assert(sizeof(qwen35_slab_desc_t) == 88u + MAX_SLAB_LAYERS * 216u,
 _Static_assert(__builtin_offsetof(qwen35_slab_desc_t, layers) == 88u,
                "qwen35_slab_desc_t layers offset mismatch");
 
-static void hvx_f32_gemv_small(const float *mat, const float *x, uint32_t rows, uint32_t cols, float *out) {
-    uint32_t n_vec = cols >> 5;
-    const HVX_Vector *xv = (const HVX_Vector *)x;
-    HVX_Vector v_zero = Q6_V_vzero();
-    for (uint32_t r = 0; r < rows; r++) {
-        const HVX_Vector *mv = (const HVX_Vector *)(mat + (size_t)r * cols);
-        HVX_Vector acc = v_zero;
-        for (uint32_t v = 0; v < n_vec; v++) {
-            acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(mv[v], xv[v]));
-        }
-        out[r] = hvx_reduce_qf32_scalar(acc);
-    }
-}
-
 static inline int qwen35_slab_check_striped(const qwen35_slab_desc_t *sd) {
     if (sd->num_layers > MAX_SLAB_LAYERS) return -2;
     if (sd->hidden_size == 0u || sd->hidden_size > 4096u || (sd->hidden_size & 255u) != 0u) return -2;

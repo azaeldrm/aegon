@@ -4,8 +4,9 @@ import ast
 import io
 import re
 import tokenize
+from collections.abc import Callable
 from pathlib import PurePosixPath
-from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import NamedTuple
 
 
 class Token(NamedTuple):
@@ -18,7 +19,7 @@ COMMENT = "comment"
 DOCSTRING = "docstring"
 STRING = "string"
 
-Tokens = List[Token]
+Tokens = list[Token]
 
 NOT_NEWLINE = re.compile(r"[^\n]")
 
@@ -105,7 +106,7 @@ def _starts_regex(text: str, pos: int) -> bool:
     return True
 
 
-def _braced(text: str, pos: int, rules: "re.Pattern[str]", out: Tokens, nested: bool) -> int:
+def _braced(text: str, pos: int, rules: re.Pattern[str], out: Tokens, nested: bool) -> int:
     depth = 0
     while m := rules.search(text, pos):
         kind, pos = m.lastgroup, m.end()
@@ -132,7 +133,7 @@ def _braced(text: str, pos: int, rules: "re.Pattern[str]", out: Tokens, nested: 
     return len(text)
 
 
-def _interpolated(text: str, start: int, quote: str, rules: "re.Pattern[str]", out: Tokens) -> int:
+def _interpolated(text: str, start: int, quote: str, rules: re.Pattern[str], out: Tokens) -> int:
     edges = KOTLIN_RAW if rules is KOTLIN and quote == '"""' else INTERPOLATED[quote]
     pos = start + len(quote)
     while m := edges.search(text, pos):
@@ -148,7 +149,7 @@ def _interpolated(text: str, start: int, quote: str, rules: "re.Pattern[str]", o
     return len(text)
 
 
-def _braced_language(rules: "re.Pattern[str]") -> Callable[[str], Tokens]:
+def _braced_language(rules: re.Pattern[str]) -> Callable[[str], Tokens]:
     def scan(text: str) -> Tokens:
         out: Tokens = []
         _braced(text, 0, rules, out, nested=False)
@@ -157,7 +158,7 @@ def _braced_language(rules: "re.Pattern[str]") -> Callable[[str], Tokens]:
     return scan
 
 
-def _flat_language(rules: "re.Pattern[str]") -> Callable[[str], Tokens]:
+def _flat_language(rules: re.Pattern[str]) -> Callable[[str], Tokens]:
     def scan(text: str) -> Tokens:
         out: Tokens = []
         pos = 0
@@ -179,16 +180,16 @@ def _python(text: str) -> Tokens:
     for line in text.splitlines(keepends=True):
         offsets.append(offsets[-1] + len(line))
 
-    def at(position: Tuple[int, int]) -> int:
+    def at(position: tuple[int, int]) -> int:
         return offsets[position[0] - 1] + position[1]
 
     docs = set()
     for node in ast.walk(ast.parse(text)):
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
             first = node.body[0]
-            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
-                if isinstance(first.value.value, str):
-                    docs.add((first.lineno, first.end_lineno))
+            value = first.value if isinstance(first, ast.Expr) else None
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                docs.add((first.lineno, first.end_lineno))
 
     out: Tokens = []
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -214,7 +215,7 @@ class _Shell:
     def __init__(self, text: str):
         self.text = text
         self.out: Tokens = []
-        self.pending: List[Tuple[str, bool]] = []
+        self.pending: list[tuple[str, bool]] = []
 
     def scan(self, pos: int, until: str) -> int:
         text, depth = self.text, 0
@@ -361,7 +362,7 @@ def _yaml(text: str) -> Tokens:
 
 _c, _script, _hash = _flat_language(C_FAMILY), _braced_language(SCRIPT), _flat_language(PROGUARD)
 
-SCANNERS: Dict[str, Callable[[str], Tokens]] = {
+SCANNERS: dict[str, Callable[[str], Tokens]] = {
     ".rs": _flat_language(RUST),
     **dict.fromkeys((".c", ".h", ".cc", ".cpp", ".hpp", ".inc", ".comp", ".glsl", ".s", ".S"), _c),
     ".java": _flat_language(JAVA),
@@ -380,7 +381,7 @@ SCANNERS: Dict[str, Callable[[str], Tokens]] = {
 }
 
 
-def scanner_for(path: str) -> Optional[Callable[[str], Tokens]]:
+def scanner_for(path: str) -> Callable[[str], Tokens] | None:
     name = PurePosixPath(path)
     return SCANNERS[".cmake"] if name.name == "CMakeLists.txt" else SCANNERS.get(name.suffix)
 

@@ -625,7 +625,7 @@ JNI_BUILDS = (
     f"{APP_JNI}CMakeLists.txt",
     "bindings/expo-aegon/android/src/main/CMakeLists.txt",
 )
-JNI_FLAGS = ("-Wl,-z,max-page-size=16384", "-Wl,--exclude-libs,ALL", '"-l:${AEGON_PREBUILT_NAME}"')
+JNI_FLAGS = ("-Wall", "-Werror", "-Wl,-z,max-page-size=16384", "-Wl,--exclude-libs,ALL", '"-l:${AEGON_PREBUILT_NAME}"')
 FASTRPC_MANIFESTS = (
     "android/aegon-sdk/aegon-android/src/main/AndroidManifest.xml",
     "bindings/expo-aegon/android/src/main/AndroidManifest.xml",
@@ -651,7 +651,7 @@ def check_native_build(repo: Source) -> list[str]:
     code = code_of(repo, script)
     bad += [
         f"{script}: missing {flag}"
-        for flag in ("-Wl,-z,max-page-size=16384", "-Wl,-soname,libaegon.so")
+        for flag in ("-Wall -Werror", "-Wl,-z,max-page-size=16384", "-Wl,-soname,libaegon.so")
         if flag not in code
     ]
     remaps = re.findall(r"--remap-path-prefix=\$\{(\w+)", code)
@@ -672,6 +672,6 @@ CONTRACTS: tuple[tuple[str, Callable[[Source], list[str]], str], ...] = (
     ("dsp-abi", check_dsp_abi, "Constants, struct sizes and method numbers shared by Rust and dsp/ are equal."),
     ("shader-abi", check_shader_abi, "Shader bindings and push constants match their pipelines and Vulkan 1.1 limits."),
     ("aegon-format", check_format, "The .aegon constants and chat template names agree in Rust, Kotlin, TypeScript and Python."),
-    ("native-build", check_native_build, "16 KB pages, private STL, bare sonames, path remapping, FastRPC manifests, LLVM cache key."),
+    ("native-build", check_native_build, "Zero warnings, 16 KB pages, private STL, bare sonames, path remapping, FastRPC manifests, LLVM cache key."),
     ("engine-rules", check_engine_rules, "No MADV_PAGEOUT, DSP mappings drop before the model, vision support agrees."),
 )

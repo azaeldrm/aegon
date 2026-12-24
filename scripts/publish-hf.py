@@ -1008,7 +1008,7 @@ def parse_benchmarks_for_model(bench_md_path: Path, spec: BenchmarkQuoteSpec) ->
     lines = bench_md_path.read_text(encoding="utf-8").splitlines()
 
     if spec.section_kind == "scoreboard":
-        sec_idx = next((i for i, l in enumerate(lines) if l.startswith("## 0. ")), None)
+        sec_idx = next((i for i, line in enumerate(lines) if line.startswith("## 0. ")), None)
         if sec_idx is None:
             raise ValueError(f"Could not find '## 0.' scoreboard in {bench_md_path}")
         end_idx = next(
@@ -1024,7 +1024,7 @@ def parse_benchmarks_for_model(bench_md_path: Path, spec: BenchmarkQuoteSpec) ->
         raise ValueError(f"Could not find scoreboard table for {spec.lookup_key!r} in {bench_md_path}")
 
     if spec.section_kind == "o1":
-        sec_idx = next((i for i, l in enumerate(lines) if l.startswith("**O1.")), None)
+        sec_idx = next((i for i, line in enumerate(lines) if line.startswith("**O1.")), None)
         if sec_idx is None:
             raise ValueError(f"Could not find '**O1.' table in {bench_md_path}")
         header, rows = _extract_markdown_table(lines, sec_idx + 1)
@@ -1034,7 +1034,7 @@ def parse_benchmarks_for_model(bench_md_path: Path, spec: BenchmarkQuoteSpec) ->
         return header[1:], [r[1:] for r in matched]
 
     if spec.section_kind == "o2":
-        sec_idx = next((i for i, l in enumerate(lines) if l.startswith("**O2.")), None)
+        sec_idx = next((i for i, line in enumerate(lines) if line.startswith("**O2.")), None)
         if sec_idx is None:
             raise ValueError(f"Could not find '**O2.' table in {bench_md_path}")
         header, rows = _extract_markdown_table(lines, sec_idx + 1)
@@ -1043,7 +1043,7 @@ def parse_benchmarks_for_model(bench_md_path: Path, spec: BenchmarkQuoteSpec) ->
         return header, rows
 
     if spec.section_kind == "r2":
-        sec_idx = next((i for i, l in enumerate(lines) if l.startswith("**R2.")), None)
+        sec_idx = next((i for i, line in enumerate(lines) if line.startswith("**R2.")), None)
         if sec_idx is None:
             raise ValueError(f"Could not find '**R2.' table in {bench_md_path}")
         header, rows = _extract_markdown_table(lines, sec_idx + 1)
@@ -1052,7 +1052,7 @@ def parse_benchmarks_for_model(bench_md_path: Path, spec: BenchmarkQuoteSpec) ->
         return header, rows
 
     if spec.section_kind == "t1":
-        sec_idx = next((i for i, l in enumerate(lines) if l.startswith("**T1.")), None)
+        sec_idx = next((i for i, line in enumerate(lines) if line.startswith("**T1.")), None)
         if sec_idx is None:
             raise ValueError(f"Could not find '**T1.' table in {bench_md_path}")
         header, rows = _extract_markdown_table(lines, sec_idx + 1)

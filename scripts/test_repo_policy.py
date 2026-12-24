@@ -578,6 +578,8 @@ class Contracts(PolicyTest):
     def test_native_build(self):
         cmake, android = self.SDK + "src/main/cpp/CMakeLists.txt", "scripts/build-android.sh"
         self.tampered("native-build", (
+            (cmake, "    -Werror\n", "", "missing -Werror"),
+            (android, "-Wall -Werror ", "", "missing -Wall -Werror"),
             (cmake, "    -Wl,--exclude-libs,ALL\n", "", "missing -Wl,--exclude-libs,ALL"),
             (cmake, '"-l:${AEGON_PREBUILT_NAME}"', '"${AEGON_PREBUILT}"', "missing"),
             (self.EXPO + "android/src/main/AndroidManifest.xml", 'android:required="false"', 'android:required="true"', "libcdsprpc.so"),

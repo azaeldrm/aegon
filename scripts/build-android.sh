@@ -12,7 +12,7 @@ echo "=== Building Hexagon v75 DSP skeleton (upstream LLVM) ==="
 "${LLVM_BIN}/clang" \
   --target=hexagon-unknown-unknown-elf \
   -mcpu=hexagonv75 -mhvx=v75 -mhvx-length=128b -mhmx \
-  -O3 -fno-math-errno -fno-trapping-math -ffinite-math-only -fPIC -shared -nostdlib \
+  -Wall -Werror -O3 -fno-math-errno -fno-trapping-math -ffinite-math-only -fPIC -shared -nostdlib \
   -fuse-ld=lld \
   -Wl,-soname,libaegon_dsp_skel.so \
   -Wl,--allow-shlib-undefined \

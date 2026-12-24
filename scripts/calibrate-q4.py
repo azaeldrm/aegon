@@ -147,8 +147,13 @@ TOOL_RESULTS = ["12 degrees, light rain", "3 results found", "port = 8080", "don
 
 def calibration_docs(tok, text_dir: Path) -> list[list[int]]:
     rng = random.Random(7)
-    encode = lambda s: tok(s, add_special_tokens=False).input_ids[:MAX_DOC_TOKENS]
-    chat = lambda m, **k: encode(tok.apply_chat_template(m, tokenize=False, **k))
+
+    def encode(text):
+        return tok(text, add_special_tokens=False).input_ids[:MAX_DOC_TOKENS]
+
+    def chat(messages, **options):
+        return encode(tok.apply_chat_template(messages, tokenize=False, **options))
+
     docs = []
     files = sorted(text_dir.glob("*.txt"))
     if not files:
@@ -366,7 +371,7 @@ def main() -> int:
                 weights = [layers[t].weight.data.float() for t in targets]
                 codes, scales = gptq(torch.cat(weights), h, a.damp)
                 row = 0
-                for t, w in zip(targets, weights):
+                for t, w in zip(targets, weights, strict=True):
                     rows, cols, offset, size = table[t]
                     if (rows, cols) != tuple(w.shape):
                         raise SystemExit(f"{t}: pack has {rows}x{cols}, model has {tuple(w.shape)}")

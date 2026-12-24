@@ -58,6 +58,7 @@ endif()
 target_compile_options(aegon_jni PRIVATE
     -Wall
     -Wextra
+    -Werror
     -Wno-unused-parameter
     -fvisibility=hidden
     ${AEGON_PREFIX_MAP_FLAGS}

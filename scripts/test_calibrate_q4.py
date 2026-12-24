@@ -58,10 +58,13 @@ class ReadTable(unittest.TestCase):
 
     def test_help_does_not_depend_on_module_docstring(self) -> None:
         buf = io.StringIO()
-        with mock.patch.object(cal, "__doc__", None), mock.patch.object(sys, "argv", ["calibrate-q4.py", "--help"]):
-            with contextlib.redirect_stdout(buf):
-                with self.assertRaises(SystemExit) as ctx:
-                    cal.main()
+        with (
+            mock.patch.object(cal, "__doc__", None),
+            mock.patch.object(sys, "argv", ["calibrate-q4.py", "--help"]),
+            contextlib.redirect_stdout(buf),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            cal.main()
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn(cal.DESCRIPTION.strip(), buf.getvalue())
 
