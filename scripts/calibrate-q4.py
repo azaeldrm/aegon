@@ -11,6 +11,7 @@ import struct
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 HEADER_SIZE = 4096
 ENTRY_SIZE = 128
@@ -296,6 +297,74 @@ def load_model(hf_dir: Path, device: str, bf16: bool):
     return model, True
 
 
+def apply_gptq(
+    base: Path,
+    out: Path,
+    hf_dir: Path,
+    table: dict[str, tuple[int, int, int, int]],
+    groups: dict[str, list[str]],
+    weight_of,
+    hessians: dict,
+    device: str,
+    damp: float,
+    started: float,
+) -> int:
+    import torch
+
+    tmp = out.with_name(out.name + ".tmp")
+    shutil.copyfile(base, tmp)
+    before = after = 0.0
+    total = sum(len(targets) for targets in groups.values())
+    try:
+        with tmp.open("r+b") as f:
+            for key, targets in groups.items():
+                h = hessians.pop(key).to(device)
+                weights = [weight_of(t) for t in targets]
+                codes, scales = gptq(torch.cat(weights), h, damp)
+                row = 0
+                for t, w in zip(targets, weights, strict=True):
+                    rows, cols, offset, size = table[t]
+                    if (rows, cols) != tuple(w.shape):
+                        raise SystemExit(f"{t}: pack has {rows}x{cols}, model has {tuple(w.shape)}")
+                    f.seek(offset)
+                    old = decode_q4(f.read(size), rows, cols, device)
+                    if (old - w).square().sum() > 0.05 * w.square().sum():
+                        raise SystemExit(f"{t}: the pack's weights do not match {hf_dir}")
+                    c, s = codes[row : row + rows], scales[row : row + rows]
+                    row += rows
+                    data = encode_q4(c, s)
+                    if len(data) > size:
+                        raise SystemExit(f"{t}: {len(data)} bytes do not fit in {size}")
+                    f.seek(offset)
+                    f.write(data)
+                    new = decode_q4(data, rows, cols, device)
+                    before += output_error(old - w, w, h)
+                    after += output_error(new - w, w, h)
+                del h, weights, codes, scales
+                print(f"{key.removesuffix('.weight')}: done ({time.time() - started:.0f} s)", flush=True)
+        tmp.rename(out)
+    finally:
+        tmp.unlink(missing_ok=True)
+    print(f"mean relative output error: {before / total:.5f} -> {after / total:.5f}\nwrote {out}")
+    return 0
+
+
+def read_model_type(hf_dir: Path) -> str | None:
+    cfg = hf_dir / "config.json"
+    if not cfg.exists():
+        return None
+    return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
+
+
+def load_dory2_module():
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import calibrate_dory2
+
+    return calibrate_dory2
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("hf_dir", type=Path)
@@ -309,6 +378,13 @@ def main() -> int:
     a = ap.parse_args()
     if a.out.exists():
         raise SystemExit(f"{a.out} exists; refusing to overwrite it")
+    if read_model_type(a.hf_dir) == "dory2":
+        helpers = SimpleNamespace(
+            read_q4_table=read_q4_table,
+            calibration_docs=calibration_docs,
+            apply_gptq=apply_gptq,
+        )
+        return load_dory2_module().calibrate(a, helpers)
 
     import torch
     from transformers import AutoTokenizer
@@ -361,41 +437,18 @@ def main() -> int:
     hessians = done
     print(f"{len(docs)} documents, {sum(map(len, docs))} tokens, {len(layers)} matrices ({time.time() - started:.0f} s)", flush=True)
 
-    tmp = a.out.with_name(a.out.name + ".tmp")
-    shutil.copyfile(a.base, tmp)
-    before = after = 0.0
-    try:
-        with tmp.open("r+b") as f:
-            for key, targets in groups.items():
-                h = hessians.pop(key).to(a.device)
-                weights = [layers[t].weight.data.float() for t in targets]
-                codes, scales = gptq(torch.cat(weights), h, a.damp)
-                row = 0
-                for t, w in zip(targets, weights, strict=True):
-                    rows, cols, offset, size = table[t]
-                    if (rows, cols) != tuple(w.shape):
-                        raise SystemExit(f"{t}: pack has {rows}x{cols}, model has {tuple(w.shape)}")
-                    f.seek(offset)
-                    old = decode_q4(f.read(size), rows, cols, a.device)
-                    if (old - w).square().sum() > 0.05 * w.square().sum():
-                        raise SystemExit(f"{t}: the pack's weights do not match {a.hf_dir}")
-                    c, s = codes[row : row + rows], scales[row : row + rows]
-                    row += rows
-                    data = encode_q4(c, s)
-                    if len(data) > size:
-                        raise SystemExit(f"{t}: {len(data)} bytes do not fit in {size}")
-                    f.seek(offset)
-                    f.write(data)
-                    new = decode_q4(data, rows, cols, a.device)
-                    before += output_error(old - w, w, h)
-                    after += output_error(new - w, w, h)
-                print(f"{key.removesuffix('.weight')}: done ({time.time() - started:.0f} s)", flush=True)
-        tmp.rename(a.out)
-    finally:
-        tmp.unlink(missing_ok=True)
-    n = len(layers)
-    print(f"mean relative output error: {before / n:.5f} -> {after / n:.5f}\nwrote {a.out}")
-    return 0
+    return apply_gptq(
+        a.base,
+        a.out,
+        a.hf_dir,
+        table,
+        groups,
+        lambda t: layers[t].weight.data.float(),
+        hessians,
+        a.device,
+        a.damp,
+        started,
+    )
 
 
 if __name__ == "__main__":
