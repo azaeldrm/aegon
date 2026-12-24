@@ -1838,7 +1838,7 @@ mod tests {
                 .collect();
 
             let dsp_gelu_approx = |x: f32| -> f32 {
-                // Exact scalar mirror of aegon_dsp_skel.c hvx_gelu_tanh -> hvx_sigmoid_fast -> hvx_expf_fast + hvx_rcpf_fast
+                // Exact scalar mirror of skel_math.inc hvx_gelu_tanh -> hvx_sigmoid_fast -> hvx_expf_fast + hvx_rcpf_fast
                 let rcpf = |d: f32| -> f32 {
                     let mut y = f32::from_bits(0x7EF311C3u32.wrapping_sub(d.to_bits()));
                     for _ in 0..3 {

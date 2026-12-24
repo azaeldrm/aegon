@@ -458,7 +458,7 @@ pub enum Qwen35HexLayerOff {
     /// Zero-shuffle HVX `Vhf` FP16 head-major `[n_kv][kv_capacity][head_dim]` K and V caches.
     /// Within each 64-element (128B) HVX vector, linear elements `0..32` occupy even halfword lanes
     /// (`2*j`) and elements `32..64` occupy odd halfword lanes (`2*j + 1`), matching
-    /// `hvx_store_f32_as_vhf` and `Q6_Wqf32_vmpy_VhfVhf` in `dsp/aegon_dsp/aegon_dsp_skel.c`.
+    /// `hvx_store_f32_as_vhf` and `Q6_Wqf32_vmpy_VhfVhf` in `dsp/aegon_dsp/skel_*.inc`.
     FullAttn { k_off: usize, v_off: usize },
     /// Sliding-window zero-shuffle HVX `Vhf` FP16 head-major ring `[n_kv][cap][head_dim]`
     /// (`cap == sliding_window`, token `p` stored at ring slot `p % cap`).

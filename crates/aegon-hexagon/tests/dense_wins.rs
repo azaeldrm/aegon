@@ -91,7 +91,7 @@ fn scalar_top2_ref(bits_slice: &[u32]) -> DspTop2 {
     }
 }
 
-/// Extract the exact `AEGON_TOP2_BEGIN .. AEGON_TOP2_END` C implementation from `aegon_dsp_skel.c`
+/// Extract the exact `AEGON_TOP2_BEGIN .. AEGON_TOP2_END` C implementation from `skel_top2_mtp.inc`
 /// and compile it through the host HVX emulator (`dsp/aegon_dsp/hvx_host_emu.h`) with the exact
 /// `-O3 -fno-math-errno -fno-trapping-math -ffinite-math-only` flags used for `libaegon_dsp_skel.so`.
 fn build_top2_host_driver() -> &'static PathBuf {
@@ -99,8 +99,8 @@ fn build_top2_host_driver() -> &'static PathBuf {
     BIN.get_or_init(|| {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
-        let skel_path = dsp_dir.join("aegon_dsp_skel.c");
-        let skel_src = std::fs::read_to_string(&skel_path).expect("read aegon_dsp_skel.c");
+        let skel_path = dsp_dir.join("skel_top2_mtp.inc");
+        let skel_src = std::fs::read_to_string(&skel_path).expect("read skel_top2_mtp.inc");
         let begin = skel_src
             .find("/* AEGON_TOP2_BEGIN */")
             .expect("missing AEGON_TOP2_BEGIN");

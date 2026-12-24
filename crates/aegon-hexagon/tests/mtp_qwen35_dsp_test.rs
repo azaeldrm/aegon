@@ -38,7 +38,7 @@ fn build_mtp_host_driver() -> &'static PathBuf {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
         let skel_src =
-            std::fs::read_to_string(dsp_dir.join("aegon_dsp_skel.c")).expect("read skel");
+            std::fs::read_to_string(dsp_dir.join("skel_top2_mtp.inc")).expect("read skel");
         let top2_c = extract_block(&skel_src, "/* AEGON_TOP2_BEGIN */", "/* AEGON_TOP2_END */");
         let mtp_c = extract_block(
             &skel_src,

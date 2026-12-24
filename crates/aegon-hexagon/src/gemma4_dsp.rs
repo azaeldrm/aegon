@@ -244,7 +244,7 @@ pub fn compute_gemma4_hexagon_kv_layout(
 }
 
 /// Pack linear IEEE-754 FP16 elements (`src.len() % 64 == 0`) into Hexagon HVX zero-shuffle
-/// `Vhf` bytes (`hvx_store_f32_as_vhf` in `dsp/aegon_dsp/aegon_dsp_skel.c`).
+/// `Vhf` bytes (`hvx_store_f32_as_vhf` in `dsp/aegon_dsp/skel_math.inc`).
 ///
 /// Within each 64-element (128-byte) HVX vector:
 /// - `src[k]` (`0..32`) -> even halfword `2*k` (`.lo` of `Q6_Wqf32_vmpy_VhfVhf`)
