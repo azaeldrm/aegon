@@ -36,6 +36,7 @@ data class AppSettings(
   val profile: PackProfile = PackProfile.DEFAULT,
   val activeModelId: String? = null,
   val localServerPort: Int = DEFAULT_LOCAL_SERVER_PORT,
+  val loops: Int = DEFAULT_LOOPS,
 ) {
   companion object {
     const val DEFAULT_TEMPERATURE = 0.7
@@ -57,6 +58,11 @@ data class AppSettings(
     const val DEFAULT_LOCAL_SERVER_PORT = 8080
     const val MIN_LOCAL_SERVER_PORT = 1024
     const val MAX_LOCAL_SERVER_PORT = 65535
+
+    const val DEFAULT_LOOPS = 2
+    const val MIN_LOOPS = 1
+    const val MAX_LOOPS = 4
+    val PRESET_LOOPS = listOf(1, 2, 3, 4)
   }
 }
 
@@ -72,6 +78,7 @@ object SettingsKeys {
   val DOWNLOAD_PACK_CHOICE = stringPreferencesKey("download_pack_choice")
   val ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
   val LOCAL_SERVER_PORT = intPreferencesKey("local_server_port")
+  val LOOPS = intPreferencesKey("loops")
 }
 
 object SettingsMapper {
@@ -107,6 +114,8 @@ object SettingsMapper {
     val localServerPort = prefs[SettingsKeys.LOCAL_SERVER_PORT]
       ?.takeIf { it in AppSettings.MIN_LOCAL_SERVER_PORT..AppSettings.MAX_LOCAL_SERVER_PORT }
       ?: AppSettings.DEFAULT_LOCAL_SERVER_PORT
+    val loops = (prefs[SettingsKeys.LOOPS] ?: AppSettings.DEFAULT_LOOPS)
+      .coerceIn(AppSettings.MIN_LOOPS, AppSettings.MAX_LOOPS)
 
     return AppSettings(
       theme = theme,
@@ -120,6 +129,7 @@ object SettingsMapper {
       profile = profile,
       activeModelId = activeModelId,
       localServerPort = localServerPort,
+      loops = loops,
     )
   }
 
@@ -132,7 +142,8 @@ object SettingsMapper {
     requiresEngineReload(previous, updated) ||
       previous.temperature != updated.temperature ||
       previous.chatTemplate != updated.chatTemplate ||
-      previous.systemPrompt.trim() != updated.systemPrompt.trim()
+      previous.systemPrompt.trim() != updated.systemPrompt.trim() ||
+      previous.loops != updated.loops
 }
 
 class SettingsStore(
@@ -201,6 +212,11 @@ class SettingsStore(
     dataStore.edit { it[SettingsKeys.LOCAL_SERVER_PORT] = valid }
   }
 
+  suspend fun setLoops(value: Int) {
+    val clamped = value.coerceIn(AppSettings.MIN_LOOPS, AppSettings.MAX_LOOPS)
+    dataStore.edit { it[SettingsKeys.LOOPS] = clamped }
+  }
+
   suspend fun updateAll(settings: AppSettings) {
     dataStore.edit { prefs ->
       prefs[SettingsKeys.THEME] = settings.theme.name
@@ -229,6 +245,10 @@ class SettingsStore(
       prefs[SettingsKeys.LOCAL_SERVER_PORT] = settings.localServerPort
         .takeIf { it in AppSettings.MIN_LOCAL_SERVER_PORT..AppSettings.MAX_LOCAL_SERVER_PORT }
         ?: AppSettings.DEFAULT_LOCAL_SERVER_PORT
+      prefs[SettingsKeys.LOOPS] = settings.loops.coerceIn(
+        AppSettings.MIN_LOOPS,
+        AppSettings.MAX_LOOPS,
+      )
     }
   }
 }

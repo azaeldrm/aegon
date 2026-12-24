@@ -11,8 +11,8 @@ use aegon::{
     aegon_engine_destroy, aegon_generate, aegon_generate_multimodal, aegon_last_error,
     aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
     aegon_session_get_spec_stats, aegon_session_get_stats, aegon_session_get_vision_stats,
-    aegon_session_max_context, aegon_session_set_draft_model, parse_ppm, read_proc_self_memory_kib, session_hybrid_stats,
-    session_staged_hybrid_stats,
+    aegon_session_max_context, aegon_session_set_draft_model, aegon_session_set_loops, parse_ppm,
+    read_proc_self_memory_kib, session_hybrid_stats, session_staged_hybrid_stats,
 };
 
 unsafe extern "C" fn print_cb(
@@ -54,6 +54,8 @@ struct CliArgs {
     extended_stats: bool,
     image_paths: Vec<String>,
     image_tokens: u32,
+    loops: Option<u32>,
+    share_attn_cache: bool,
 }
 
 fn next_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -83,6 +85,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
     let mut extended_stats = false;
     let mut image_paths: Vec<String> = Vec::new();
     let mut image_tokens = 0u32;
+    let mut loops: Option<u32> = None;
+    let mut share_attn_cache = false;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -129,6 +133,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
             "--followup" => {
                 followups.push(next_flag_value(args, &mut i, flag)?.to_string());
             }
+            "--loops" => {
+                loops = Some(next_flag_value(args, &mut i, flag)?.parse()?);
+            }
+            "--share-attn-cache" => share_attn_cache = true,
             "--stats" => extended_stats = true,
             other => prompt = other.to_string(),
         }
@@ -152,13 +160,15 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
         extended_stats,
         image_paths,
         image_tokens,
+        loops,
+        share_attn_cache,
     })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
+        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--loops N] [--share-attn-cache] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
         std::process::exit(1);
     }
     let CliArgs {
@@ -178,6 +188,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         extended_stats,
         image_paths,
         image_tokens,
+        loops,
+        share_attn_cache,
     } = parse_cli_args(&args)?;
 
     let image_files = image_paths
@@ -243,6 +255,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Session context: {} tokens",
         unsafe { aegon_session_max_context(session) }
     );
+
+    if let Some(k) = loops {
+        let st = unsafe { aegon_session_set_loops(session, k, i32::from(share_attn_cache)) };
+        if st != AegonStatus::Ok {
+            let err = last_err();
+            unsafe {
+                aegon_session_destroy(session);
+                aegon_model_free(model);
+                aegon_engine_destroy(engine);
+            }
+            return Err(format!("aegon_session_set_loops failed: {err}").into());
+        }
+    }
 
     if let Some(ref ddir) = draft_model_dir {
         let t_draft_load = Instant::now();
@@ -456,6 +481,7 @@ mod tests {
             "--image",
             "--image-tokens",
             "--followup",
+            "--loops",
         ];
         for flag in value_flags {
             let args = vec![

@@ -126,6 +126,16 @@ internal object AegonNative {
   )
 
   @JvmStatic
+  external fun nativeSetLoops(
+    sessionPtr: Long,
+    loops: Int,
+    shareAttentionCache: Boolean
+  )
+
+  @JvmStatic
+  external fun nativeGetLoops(sessionPtr: Long): IntArray
+
+  @JvmStatic
   external fun nativeTokenize(
     modelPtr: Long,
     textUtf8: ByteArray,

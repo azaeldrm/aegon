@@ -15,16 +15,22 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import dev.aegon.chat.AegonChatApp
+import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.R
+import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.ThemeMode
 import dev.aegon.chat.ui.components.SheetShape
 import dev.aegon.chat.ui.theme.Aegon
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -32,6 +38,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -74,6 +81,56 @@ class SettingsScreensTest {
       val nodes = rule.onAllNodesWithText("Hugging Face", substring = true, ignoreCase = true)
         .fetchSemanticsNodes()
       assertTrue("Expected no Hugging Face token UI in Settings", nodes.isEmpty())
+    }
+  }
+
+  @Test
+  fun loopsSettingShownOnlyForDory2Model() {
+    harness.interact({ Settings() }) {
+      val hidden = rule.onAllNodesWithText("More loops think harder but run slower").fetchSemanticsNodes()
+      assertTrue("Loops control must be hidden for non-Dory2 models", hidden.isEmpty())
+    }
+
+    val dory2File = File("/models/nemotron-dory2-4b-q4.aegon")
+    val dory2 = InstalledModel(
+      id = dory2File.name,
+      file = dory2File,
+      allFiles = listOf(dory2File),
+      sizeBytes = 2_400_000_000L,
+      familyLabel = "Nemotron Dory2 4B",
+      quantTag = "q4",
+      templateFamily = ChatTemplateFamily.DORY2,
+    )
+    val dory2Models = ModelManagerUiState(
+      installed = listOf(dory2),
+      activeModel = dory2,
+      availableFreeBytes = 10_000_000_000L,
+      hasScanned = true,
+    )
+    var chosenLoops = -1
+    val dory2Actions = SettingsActions(
+      onThemeChange = {},
+      onProfileChange = {},
+      onImportFile = {},
+      onOpenBackends = {},
+      onOpenModels = {},
+      onSpeculativeChange = {},
+      onContextSizeChange = {},
+      onMaxOutputTokensChange = {},
+      onTemperatureChange = {},
+      onChatTemplateChange = {},
+      onSystemPromptChange = {},
+      onLoopsChange = { chosenLoops = it },
+    )
+    harness.interact({
+      AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
+        SettingsScreen(AppSettings(loops = 2), dory2Models, SampleData.device.name, dory2Actions)
+      }
+    }) {
+      val help = rule.onAllNodesWithText("More loops think harder but run slower").fetchSemanticsNodes()
+      assertEquals(1, help.size)
+      rule.onNodeWithText("4").performClick()
+      assertEquals(4, chosenLoops)
     }
   }
 

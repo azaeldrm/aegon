@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config, with_moe_top_k};
+use aegon_core::dory2::Dory2KvMode;
 use aegon_core::dspark::{AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink, DSparkConfig};
 use aegon_core::mem_guard::{HybridMode, choose_hybrid_mode_live};
 use aegon_core::mtp::{
@@ -37,6 +38,7 @@ use aegon_core::vision::{PrefillSpan, spans_len};
 use aegon_core::vision_image::RgbImage;
 use aegon_core::vision_model::VisionWeights;
 use aegon_core::weights::WeightSource;
+use aegon_cpu::dory2::{Dory2CpuModel, Dory2CpuSession};
 use aegon_cpu::dspark::{DSparkCpuDrafter, DSparkQuantFormat, DSparkTargetHead};
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
 use aegon_cpu::mtp_gemma4::{FastGemma4MtpDrafter, Gemma4EmbedSource, Gemma4MtpConfig};
@@ -64,9 +66,10 @@ use aegon_hexagon::qwen4_moe_dsp::{
     planned_qwen4_moe_hexagon_bytes,
 };
 use aegon_vulkan::{
-    DSparkGpuQuant, DSparkVulkanDrafter, Gemma4MtpVulkanDrafter, Gemma4VulkanModel,
-    Gemma4VulkanSession, MtpHeadFormat, Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter,
-    Qwen35VulkanModel, Qwen35VulkanSession, Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
+    DSparkGpuQuant, DSparkVulkanDrafter, Dory2VulkanModel, Dory2VulkanSession,
+    Gemma4MtpVulkanDrafter, Gemma4VulkanModel, Gemma4VulkanSession, MtpHeadFormat,
+    Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter, Qwen35VulkanModel, Qwen35VulkanSession,
+    Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
 };
 use aegon_vulkan::vk::with_vk_cache_path;
 

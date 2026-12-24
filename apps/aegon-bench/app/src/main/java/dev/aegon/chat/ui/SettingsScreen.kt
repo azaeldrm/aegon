@@ -71,6 +71,7 @@ class SettingsActions(
   val onChatTemplateChange: (ChatTemplateFamily) -> Unit,
   val onSystemPromptChange: (String) -> Unit,
   val onOpenLocalServer: () -> Unit = {},
+  val onLoopsChange: (Int) -> Unit = {},
 )
 
 @Composable
@@ -150,6 +151,17 @@ fun SettingsScreen(
           label = { it.toString() },
           mono = true,
         )
+      }
+      if (models.activeModel?.templateFamily == ChatTemplateFamily.DORY2) {
+        ChoiceRow("Loops", "More loops think harder but run slower") {
+          SegmentedChoice(
+            options = AppSettings.PRESET_LOOPS,
+            selected = settings.loops,
+            onSelect = actions.onLoopsChange,
+            label = { it.toString() },
+            mono = true,
+          )
+        }
       }
       TemperatureRow(settings.temperature, actions.onTemperatureChange)
       Text(

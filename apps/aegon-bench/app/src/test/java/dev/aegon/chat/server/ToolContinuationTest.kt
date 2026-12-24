@@ -12,6 +12,7 @@ class ToolContinuationTest {
     ChatTemplateFamily.LFM3,
     ChatTemplateFamily.MINICPM5,
     ChatTemplateFamily.GRANITE4,
+    ChatTemplateFamily.DORY2,
     ChatTemplateFamily.GEMMA4,
     ChatTemplateFamily.QWEN35,
     ChatTemplateFamily.QWEN4,
@@ -275,7 +276,7 @@ class ToolContinuationTest {
         val prefix = tpl.assistantPrefix(tools, choice)
         val rawFull = rawModelOutputFor(family, answer)
 
-        val rawWithoutGraniteLeadNewline = if (family == ChatTemplateFamily.GRANITE4) {
+        val rawWithoutGraniteLeadNewline = if (family == ChatTemplateFamily.GRANITE4 || family == ChatTemplateFamily.DORY2) {
           rawFull.removePrefix("\n")
         } else {
           rawFull
@@ -292,12 +293,12 @@ class ToolContinuationTest {
           tpl.continuation(answer, added, tools, ApiToolChoice.Auto)
         val full = tpl.prompt(before + answer + added, tools, ApiToolChoice.Auto)
 
-        if (family == ChatTemplateFamily.GRANITE4) {
+        if (family == ChatTemplateFamily.GRANITE4 || family == ChatTemplateFamily.DORY2) {
           val normalized = incremental.replaceFirst(
             "<|im_start|>assistant\n<think></think><tool_call>",
             "<|im_start|>assistant\n<think></think>\n<tool_call>",
           )
-          assertEquals("Granite forced-call continuation mismatch ($choice)", full, normalized)
+          assertEquals("Granite/Dory2 forced-call continuation mismatch ($choice)", full, normalized)
         } else {
           assertEquals("Forced-call continuation mismatch for $family/$choice", full, incremental)
         }

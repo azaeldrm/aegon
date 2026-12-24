@@ -1040,6 +1040,67 @@ JNIEXPORT void JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeSetDraftModel
     }
 }
 
+JNIEXPORT void JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeSetLoops(
+    JNIEnv* env,
+    jclass,
+    jlong session_ptr,
+    jint loops,
+    jboolean share_attention_cache
+) {
+    if (session_ptr == 0) {
+        throw_invalid_arg(env, "session_ptr must be non-null");
+        return;
+    }
+    if (loops < 0) {
+        throw_invalid_arg(env, "loops must be >= 1");
+        return;
+    }
+
+    const aegon_status_t status = aegon_session_set_loops(
+        from_handle<aegon_session_t>(session_ptr),
+        static_cast<uint32_t>(loops),
+        share_attention_cache ? 1 : 0
+    );
+    if (status != AEGON_OK) {
+        throw_aegon_exception(env, status, "aegon_session_set_loops failed");
+    }
+}
+
+JNIEXPORT jintArray JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeGetLoops(
+    JNIEnv* env,
+    jclass,
+    jlong session_ptr
+) {
+    if (session_ptr == 0) {
+        throw_invalid_arg(env, "session_ptr must be non-null");
+        return nullptr;
+    }
+
+    uint32_t loops = 1;
+    uint32_t max_loops = 1;
+    const aegon_status_t status = aegon_session_get_loops(
+        from_handle<const aegon_session_t>(session_ptr),
+        &loops,
+        &max_loops
+    );
+    if (status != AEGON_OK) {
+        throw_aegon_exception(env, status, "aegon_session_get_loops failed");
+        return nullptr;
+    }
+
+    const uint32_t max_jint = static_cast<uint32_t>(std::numeric_limits<jint>::max());
+    const jint pair[2] = {
+        static_cast<jint>(std::min(loops, max_jint)),
+        static_cast<jint>(std::min(max_loops, max_jint)),
+    };
+    jintArray result = env->NewIntArray(2);
+    if (result == nullptr) {
+        return nullptr;
+    }
+    env->SetIntArrayRegion(result, 0, 2, pair);
+    return result;
+}
+
 JNIEXPORT jintArray JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeTokenize(
     JNIEnv* env,
     jclass,

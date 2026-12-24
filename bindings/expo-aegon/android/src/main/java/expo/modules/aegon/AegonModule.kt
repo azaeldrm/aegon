@@ -388,6 +388,27 @@ class AegonModule : Module() {
       }
     }
 
+    AsyncFunction("setLoops") { sessionId: String, loops: Int, shareAttentionCache: Boolean, promise: Promise ->
+      runOnInferenceThread(promise) {
+        val sessionPtr = sessions[sessionId]
+          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
+        AegonNative.nativeSetLoops(sessionPtr, loops, shareAttentionCache)
+        null
+      }
+    }
+
+    AsyncFunction("getLoops") { sessionId: String, promise: Promise ->
+      runOnInferenceThread(promise) {
+        val sessionPtr = sessions[sessionId]
+          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
+        val pair = AegonNative.nativeGetLoops(sessionPtr)
+        mapOf(
+          "loops" to pair[0],
+          "maxLoops" to pair[1]
+        )
+      }
+    }
+
     AsyncFunction("resetSession") { sessionId: String, promise: Promise ->
       runOnInferenceThread(promise) {
         val sessionPtr = sessions[sessionId]

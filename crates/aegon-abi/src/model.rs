@@ -15,6 +15,8 @@ pub(super) enum ModelInner {
     Qwen4MoeHexagon(Arc<Qwen4MoeHexagonModel>),
     Qwen4MoeVulkan(Arc<Qwen4MoeVulkanModel>),
     Qwen4MoeHybrid(Arc<Qwen4MoeHybridModel>),
+    Dory2Cpu(Arc<Dory2CpuModel>),
+    Dory2Vulkan(Arc<Dory2VulkanModel>),
 }
 
 impl ModelInner {
@@ -34,9 +36,13 @@ impl ModelInner {
 
     pub(super) fn vision_device(&self) -> VisionDevice {
         match self {
-            ModelInner::Gemma4Cpu(_) | ModelInner::Qwen35Cpu(_) | ModelInner::Qwen4MoeCpu(_) => VisionDevice::Cpu,
+            ModelInner::Gemma4Cpu(_)
+            | ModelInner::Qwen35Cpu(_)
+            | ModelInner::Qwen4MoeCpu(_)
+            | ModelInner::Dory2Cpu(_) => VisionDevice::Cpu,
             ModelInner::Gemma4Vulkan(m) => VisionDevice::Vulkan(Some(Arc::clone(&m.vk))),
             ModelInner::Qwen35Vulkan(m) => VisionDevice::Vulkan(Some(Arc::clone(&m.vk))),
+            ModelInner::Dory2Vulkan(m) => VisionDevice::Vulkan(Some(Arc::clone(&m.vk))),
             ModelInner::Gemma4Hybrid(p) => VisionDevice::Vulkan(p.acquire_prefill().map(|m| Arc::clone(&m.vk))),
             ModelInner::Qwen35Hybrid(p) => VisionDevice::Vulkan(p.acquire_prefill().map(|m| Arc::clone(&m.vk))),
             ModelInner::Gemma4Hexagon(_)
@@ -65,6 +71,8 @@ impl ModelInner {
             ModelInner::Qwen4MoeHexagon(m) => &m.tokenizer,
             ModelInner::Qwen4MoeVulkan(m) => &m.tokenizer,
             ModelInner::Qwen4MoeHybrid(m) => &m.tokenizer,
+            ModelInner::Dory2Cpu(m) => &m.tokenizer,
+            ModelInner::Dory2Vulkan(m) => &m.tokenizer,
         }
     }
 }
@@ -450,10 +458,57 @@ unsafe fn aegon_model_load_inner(
                 Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
             },
         },
-        ModelArch::Dory2 => {
-            set_last_error("Dory2 backend is not supported yet");
-            return AegonStatus::ErrBackend;
-        }
+        ModelArch::Dory2 => match eng.backend {
+            AegonBackend::Hexagon => {
+                set_last_error("Dory2 Hexagon backend is not supported yet");
+                return AegonStatus::ErrBackend;
+            }
+            AegonBackend::Hybrid => {
+                set_last_error("Dory2 Hybrid backend is not supported yet");
+                return AegonStatus::ErrBackend;
+            }
+            AegonBackend::Vulkan => {
+                if aegon_vulkan::vk_device_shares_system_ram() {
+                    let planned = match aegon_vulkan::planned_dory2_vulkan_bytes(&weights, vk_max_ctx) {
+                        Ok(b) => b,
+                        Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                    };
+                    if let Err(e) = aegon_core::mem_guard::check_pinned_memory(planned, None) {
+                        set_last_error(e);
+                        return AegonStatus::ErrBackend;
+                    }
+                }
+                match with_vk_cache_path(vk_cache, || Dory2VulkanModel::load(weights, vk_max_ctx)) {
+                    Ok(m) => (ModelInner::Dory2Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                }
+            }
+            AegonBackend::Auto => {
+                let vk_res = (|| -> Result<Dory2VulkanModel, String> {
+                    if aegon_vulkan::vk_device_shares_system_ram() {
+                        let planned = aegon_vulkan::planned_dory2_vulkan_bytes(&weights, vk_max_ctx)?;
+                        aegon_core::mem_guard::check_pinned_memory(planned, None)?;
+                    }
+                    with_vk_cache_path(vk_cache, || Dory2VulkanModel::load(weights.clone(), vk_max_ctx))
+                })();
+                match vk_res {
+                    Ok(m) => (ModelInner::Dory2Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
+                    Err(vk_err) => match Dory2CpuModel::load(weights) {
+                        Ok(m) => (ModelInner::Dory2Cpu(Arc::new(m)), AegonBackend::Cpu, None),
+                        Err(cpu_err) => {
+                            set_last_error(format!(
+                                "all backends failed: vulkan: {vk_err}; cpu: {cpu_err}"
+                            ));
+                            return AegonStatus::ErrFormat;
+                        }
+                    },
+                }
+            }
+            AegonBackend::Cpu => match Dory2CpuModel::load(weights) {
+                Ok(m) => (ModelInner::Dory2Cpu(Arc::new(m)), AegonBackend::Cpu, None),
+                Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
+            },
+        },
     };
 
     let vision = if inner.supports_vision() {
@@ -525,23 +580,30 @@ unsafe fn aegon_model_max_context_inner(
     };
 
     match eng.backend {
-        AegonBackend::Hexagon | AegonBackend::Hybrid => match hexagon_model_limit_and_moe(&weights) {
-            Ok((limit, _)) if limit > 0 => {
-                unsafe { *out_max_context = limit.min(u32::MAX as usize) as u32 };
-                AegonStatus::Ok
-            }
-            Ok((0, _)) => {
-                set_last_error("model does not fit on Hexagon (largest usable context: 0)");
+        AegonBackend::Hexagon | AegonBackend::Hybrid => {
+            if eng.backend == AegonBackend::Hybrid && weights.arch() == ModelArch::Dory2 {
+                set_last_error("Dory2 Hybrid backend is not supported yet");
                 unsafe { *out_max_context = 0 };
-                AegonStatus::ErrBackend
+                return AegonStatus::ErrBackend;
             }
-            Ok(_) => unreachable!(),
-            Err(e) => {
-                set_last_error(e);
-                unsafe { *out_max_context = 0 };
-                AegonStatus::ErrBackend
+            match hexagon_model_limit_and_moe(&weights) {
+                Ok((limit, _)) if limit > 0 => {
+                    unsafe { *out_max_context = limit.min(u32::MAX as usize) as u32 };
+                    AegonStatus::Ok
+                }
+                Ok((0, _)) => {
+                    set_last_error("model does not fit on Hexagon (largest usable context: 0)");
+                    unsafe { *out_max_context = 0 };
+                    AegonStatus::ErrBackend
+                }
+                Ok(_) => unreachable!(),
+                Err(e) => {
+                    set_last_error(e);
+                    unsafe { *out_max_context = 0 };
+                    AegonStatus::ErrBackend
+                }
             }
-        },
+        }
         AegonBackend::Vulkan | AegonBackend::Cpu | AegonBackend::Auto => {
             let declared = declared_model_max_context(&weights, path).unwrap_or(0);
             unsafe { *out_max_context = declared.min(u32::MAX as usize) as u32 };

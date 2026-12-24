@@ -37,6 +37,9 @@ class SettingsStoreTest {
     assertEquals(PackProfile.Q4, settings.profile)
     assertNull(settings.activeModelId)
     assertEquals(AppSettings.DEFAULT_LOCAL_SERVER_PORT, settings.localServerPort)
+    assertEquals(AppSettings.DEFAULT_LOOPS, settings.loops)
+    assertEquals(2, AppSettings.DEFAULT_LOOPS)
+    assertEquals(listOf(1, 2, 3, 4), AppSettings.PRESET_LOOPS)
   }
 
   @Test
@@ -76,10 +79,12 @@ class SettingsStoreTest {
     assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(maxOutputTokens = 1024)))
     assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(systemPrompt = "Be brief.")))
     assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(chatTemplate = ChatTemplateFamily.GEMMA4)))
+    assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(loops = 4)))
 
     assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(temperature = 0.2)))
     assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(systemPrompt = "Be brief.")))
     assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(chatTemplate = ChatTemplateFamily.QWEN35)))
+    assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(loops = 3)))
     assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(maxOutputTokens = 1024)))
     assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(profile = PackProfile.Q4)))
   }
@@ -187,5 +192,28 @@ class SettingsStoreTest {
     assertEquals(9090, store.settings.first().localServerPort)
     store.setLocalServerPort(22)
     assertEquals(AppSettings.DEFAULT_LOCAL_SERVER_PORT, store.settings.first().localServerPort)
+  }
+
+  @Test
+  fun loopsSettingClampsAndRoundTrips() = runTest {
+    assertEquals(
+      AppSettings.MIN_LOOPS,
+      SettingsMapper.fromPreferences(mutablePreferencesOf(SettingsKeys.LOOPS to 0)).loops,
+    )
+    assertEquals(
+      AppSettings.MAX_LOOPS,
+      SettingsMapper.fromPreferences(mutablePreferencesOf(SettingsKeys.LOOPS to 9)).loops,
+    )
+
+    val storeFile = tempFolder.newFile("aegon_settings_loops_test.preferences_pb")
+    val store = SettingsStore(
+      PreferenceDataStoreFactory.create(scope = backgroundScope, produceFile = { storeFile }),
+    )
+    store.setLoops(4)
+    assertEquals(4, store.settings.first().loops)
+    store.setLoops(0)
+    assertEquals(1, store.settings.first().loops)
+    store.setLoops(99)
+    assertEquals(4, store.settings.first().loops)
   }
 }

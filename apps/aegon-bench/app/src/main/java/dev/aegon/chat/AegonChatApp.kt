@@ -818,6 +818,10 @@ class AegonChatApp : Application() {
     appScope.launch { settingsStore.setLocalServerPort(port) }
   }
 
+  fun updateLoops(loops: Int) {
+    appScope.launch { settingsStore.setLoops(loops) }
+  }
+
   fun startLocalServer(port: Int = settings.value.localServerPort) {
     if (_modelManagerState.value.installed.isEmpty()) return
     idleReleaseJob?.cancel()

@@ -3,6 +3,7 @@ package dev.aegon.chat.server
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.models.MiniJsonValue
+import dev.aegon.chat.settings.AppSettings
 import java.math.BigDecimal
 
 internal data class KvLoadConfig(
@@ -10,6 +11,7 @@ internal data class KvLoadConfig(
   val requestedBackend: Backend,
   val contextLen: Int,
   val speculative: Boolean,
+  val loops: Int = AppSettings.DEFAULT_LOOPS,
 )
 
 internal enum class KvMissReason {

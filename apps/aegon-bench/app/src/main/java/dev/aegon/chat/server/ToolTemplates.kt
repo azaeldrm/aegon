@@ -8,7 +8,8 @@ internal object ToolTemplates {
   fun of(family: ChatTemplateFamily): ToolTemplate = when (family) {
     ChatTemplateFamily.LFM3 -> Lfm3ToolTemplate
     ChatTemplateFamily.MINICPM5 -> MiniCpm5ToolTemplate
-    ChatTemplateFamily.GRANITE4, ChatTemplateFamily.DORY2 -> Granite4ToolTemplate
+    ChatTemplateFamily.GRANITE4 -> Granite4ToolTemplate
+    ChatTemplateFamily.DORY2 -> Dory2ToolTemplate
     ChatTemplateFamily.GEMMA4 -> Gemma4ToolTemplate
     ChatTemplateFamily.QWEN35 -> Qwen35ToolTemplate
     ChatTemplateFamily.QWEN4 -> Qwen4ToolTemplate

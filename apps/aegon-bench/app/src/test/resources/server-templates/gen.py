@@ -533,6 +533,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lfm3", help="LFM3-1.7B dir or chat_template.jinja (env: AEGON_TPL_LFM3).")
     parser.add_argument("--minicpm5", help="MiniCPM5-2B dir or chat_template.jinja (env: AEGON_TPL_MINICPM5).")
     parser.add_argument("--granite4", help="granite-4.2-3b dir or chat_template.jinja (env: AEGON_TPL_GRANITE4).")
+    parser.add_argument("--dory2", help="nemotron-dory2-4b-bf16 dir or chat_template.jinja (env: AEGON_TPL_DORY2).")
     parser.add_argument("--gemma4", help="gemma-4-E2B-it dir or chat_template.jinja (env: AEGON_TPL_GEMMA4).")
     parser.add_argument(
         "--qwen35-gguf",
@@ -556,6 +557,9 @@ def main() -> None:
         ),
         "granite4": resolve_source(
             args.granite4, "AEGON_TPL_GRANITE4", models_dir, "granite-4.2-3b", "chat_template.jinja", "granite4"
+        ),
+        "dory2": resolve_source(
+            args.dory2, "AEGON_TPL_DORY2", models_dir, "nemotron-dory2-4b-bf16", "chat_template.jinja", "dory2"
         ),
         "gemma4": resolve_source(
             args.gemma4, "AEGON_TPL_GEMMA4", models_dir, "gemma-4-E2B-it", "chat_template.jinja", "gemma4"
@@ -589,7 +593,7 @@ def main() -> None:
         encoding="utf-8",
     )
 
-    families = ["lfm3", "minicpm5", "granite4", "gemma4", "qwen35", "qwen4", "chatml"]
+    families = ["lfm3", "minicpm5", "granite4", "dory2", "gemma4", "qwen35", "qwen4", "chatml"]
     for fam in families:
         out_dir = HERE / fam
         out_dir.mkdir(parents=True, exist_ok=True)

@@ -86,6 +86,8 @@ internal interface AegonNativeBridge {
     fun resetSession(sessionPtr: Long)
     fun destroySession(sessionPtr: Long)
     fun setDraftModel(sessionPtr: Long, draftDir: String?)
+    fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean)
+    fun getLoops(sessionPtr: Long): IntArray
     fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray
     fun prefill(sessionPtr: Long, tokens: IntArray)
     fun prefillMultimodal(
@@ -184,6 +186,12 @@ internal object AegonNative {
 
     @JvmStatic
     external fun nativeSetDraftModel(sessionPtr: Long, draftDir: String?)
+
+    @JvmStatic
+    external fun nativeSetLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean)
+
+    @JvmStatic
+    external fun nativeGetLoops(sessionPtr: Long): IntArray
 
     @JvmStatic
     external fun nativeTokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray
@@ -308,6 +316,12 @@ internal object JniAegonNativeBridge : AegonNativeBridge {
 
     override fun setDraftModel(sessionPtr: Long, draftDir: String?) =
         AegonNative.nativeSetDraftModel(sessionPtr, draftDir)
+
+    override fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean) =
+        AegonNative.nativeSetLoops(sessionPtr, loops, shareAttentionCache)
+
+    override fun getLoops(sessionPtr: Long): IntArray =
+        AegonNative.nativeGetLoops(sessionPtr)
 
     override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
         AegonNative.nativeTokenize(modelPtr, textUtf8, addBos)

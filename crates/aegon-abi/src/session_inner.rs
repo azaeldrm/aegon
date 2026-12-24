@@ -18,6 +18,8 @@ pub(super) enum SessionInner {
     Qwen4MoeHexagon(Qwen4MoeHexagonSession),
     Qwen4MoeVulkan(Qwen4MoeVulkanSession),
     Qwen4MoeHybrid(Qwen4MoeHybridSession),
+    Dory2Cpu(Dory2CpuSession),
+    Dory2Vulkan(Dory2VulkanSession),
 }
 
 impl SessionInner {
@@ -39,6 +41,8 @@ impl SessionInner {
             SessionInner::Qwen4MoeHexagon(s) => s.max_ctx,
             SessionInner::Qwen4MoeVulkan(s) => s.max_ctx,
             SessionInner::Qwen4MoeHybrid(s) => s.max_ctx(),
+            SessionInner::Dory2Cpu(s) => s.max_ctx,
+            SessionInner::Dory2Vulkan(s) => s.max_ctx,
         }
     }
     pub(super) fn pos(&self) -> usize {
@@ -59,6 +63,8 @@ impl SessionInner {
             SessionInner::Qwen4MoeHexagon(s) => s.pos,
             SessionInner::Qwen4MoeVulkan(s) => s.pos,
             SessionInner::Qwen4MoeHybrid(s) => s.pos(),
+            SessionInner::Dory2Cpu(s) => s.pos,
+            SessionInner::Dory2Vulkan(s) => s.pos,
         }
     }
     pub(super) fn reset(&mut self) {
@@ -79,6 +85,8 @@ impl SessionInner {
             SessionInner::Qwen4MoeHexagon(s) => s.reset(),
             SessionInner::Qwen4MoeVulkan(s) => s.reset(),
             SessionInner::Qwen4MoeHybrid(s) => s.reset(),
+            SessionInner::Dory2Cpu(s) => s.reset(),
+            SessionInner::Dory2Vulkan(s) => s.reset(),
         }
     }
     pub(super) fn yield_npu(&mut self) {
@@ -112,6 +120,8 @@ impl SessionInner {
             SessionInner::Qwen4MoeHexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeVulkan(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeHybrid(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Dory2Cpu(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Dory2Vulkan(s) => s.forward_token(token_id, compute_logits),
         }
     }
     pub(super) fn supports_greedy_token_fast_path(&self) -> bool {
@@ -119,6 +129,7 @@ impl SessionInner {
             self,
             SessionInner::Gemma4Vulkan(_)
                 | SessionInner::Qwen35Vulkan(_)
+                | SessionInner::Dory2Vulkan(_)
                 | SessionInner::Gemma4Hexagon(_)
                 | SessionInner::Qwen35Hexagon(_)
                 | SessionInner::Gemma4Hybrid(_)
@@ -133,6 +144,7 @@ impl SessionInner {
         match self {
             SessionInner::Gemma4Vulkan(s) => s.forward_token_argmax(token_id),
             SessionInner::Qwen35Vulkan(s) => s.forward_token_argmax(token_id),
+            SessionInner::Dory2Vulkan(s) => s.forward_token_argmax(token_id),
             SessionInner::Gemma4Hexagon(s) => s.forward_token_argmax(token_id),
             SessionInner::Qwen35Hexagon(s) => s.forward_token_argmax(token_id),
             SessionInner::Gemma4Hybrid(s) => s.forward_token_argmax(token_id),
@@ -236,7 +248,9 @@ impl SessionInner {
             SessionInner::Qwen35HybridVk(hs) => hs.speculative_room_up_to(max_k),
             SessionInner::Qwen35StagedHybrid(hs) => hs.speculative_room_up_to(max_k),
             SessionInner::Qwen4MoeHybrid(hs) => hs.speculative_room_up_to(max_k),
-            SessionInner::Qwen4MoeCpu(_) => 0,
+            SessionInner::Qwen4MoeCpu(_)
+            | SessionInner::Dory2Cpu(_)
+            | SessionInner::Dory2Vulkan(_) => 0,
         }
     }
     pub(super) fn forward_verify_batch(
@@ -261,6 +275,9 @@ impl SessionInner {
             SessionInner::Qwen35StagedHybrid(hs) => hs.forward_verify_batch(tokens, out_logits),
             SessionInner::Qwen4MoeHybrid(hs) => hs.forward_verify_batch(tokens, out_logits),
             SessionInner::Qwen4MoeCpu(_) => Err("speculative verify unsupported on Qwen4Moe CPU".into()),
+            SessionInner::Dory2Cpu(_) | SessionInner::Dory2Vulkan(_) => {
+                Err("speculative verify unsupported on Dory2".into())
+            }
         }
     }
     pub(super) fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
@@ -281,6 +298,9 @@ impl SessionInner {
             SessionInner::Qwen35StagedHybrid(hs) => hs.commit_verify(batch_len, keep_tokens),
             SessionInner::Qwen4MoeHybrid(hs) => hs.commit_verify(batch_len, keep_tokens),
             SessionInner::Qwen4MoeCpu(_) => Err("speculative verify unsupported on Qwen4Moe CPU".into()),
+            SessionInner::Dory2Cpu(_) | SessionInner::Dory2Vulkan(_) => {
+                Err("speculative verify unsupported on Dory2".into())
+            }
         }
     }
     pub(super) fn verify_hidden(&self, row: usize) -> &[f32] {
@@ -334,7 +354,10 @@ impl SessionInner {
             SessionInner::Qwen35Hybrid(hs) => hs.decode().can_speculative_verify(batch_len),
             SessionInner::Qwen35HybridVk(hs) => hs.decode().can_speculative_verify(batch_len),
             SessionInner::Qwen35StagedHybrid(hs) => hs.decode().is_some_and(|d| d.can_speculative_verify(batch_len)),
-            SessionInner::Qwen4MoeHybrid(_) | SessionInner::Qwen4MoeCpu(_) => false,
+            SessionInner::Qwen4MoeHybrid(_)
+            | SessionInner::Qwen4MoeCpu(_)
+            | SessionInner::Dory2Cpu(_)
+            | SessionInner::Dory2Vulkan(_) => false,
         }
     }
     pub(super) fn supports_aux_hidden(&self) -> bool {
@@ -499,6 +522,8 @@ impl SessionInner {
             SessionInner::Qwen4MoeHexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeVulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeHybrid(s) => return s.prefill_tokens(tokens),
+            SessionInner::Dory2Cpu(s) => return s.prefill_tokens(tokens),
+            SessionInner::Dory2Vulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeCpu(_) => {}
         }
         for (i, &tok) in tokens.iter().enumerate() {
@@ -538,7 +563,9 @@ impl SessionInner {
             | SessionInner::Qwen4MoeCpu(_)
             | SessionInner::Qwen4MoeHexagon(_)
             | SessionInner::Qwen4MoeVulkan(_)
-            | SessionInner::Qwen4MoeHybrid(_) => Err("this model does not accept images".into()),
+            | SessionInner::Qwen4MoeHybrid(_)
+            | SessionInner::Dory2Cpu(_)
+            | SessionInner::Dory2Vulkan(_) => Err("this model does not accept images".into()),
         }
     }
     pub(super) fn logits(&self) -> &[f32] {
@@ -559,6 +586,8 @@ impl SessionInner {
             SessionInner::Qwen4MoeHexagon(s) => &s.logits,
             SessionInner::Qwen4MoeVulkan(s) => &s.logits,
             SessionInner::Qwen4MoeHybrid(s) => s.logits(),
+            SessionInner::Dory2Cpu(s) => &s.logits,
+            SessionInner::Dory2Vulkan(s) => &s.logits,
         }
     }
     pub(super) fn eos_token_ids(&self) -> &[u32] {
@@ -579,6 +608,8 @@ impl SessionInner {
             SessionInner::Qwen4MoeHexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeVulkan(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeHybrid(s) => s.eos_token_ids(),
+            SessionInner::Dory2Cpu(s) => &s.model.cfg.eos_token_ids,
+            SessionInner::Dory2Vulkan(s) => &s.model.cfg.eos_token_ids,
         }
     }
     pub(super) fn tokenizer(&self) -> &AegonTokenizer {
@@ -599,6 +630,137 @@ impl SessionInner {
             SessionInner::Qwen4MoeHexagon(s) => &s.model.tokenizer,
             SessionInner::Qwen4MoeVulkan(s) => &s.model.tokenizer,
             SessionInner::Qwen4MoeHybrid(s) => s.tokenizer(),
+            SessionInner::Dory2Cpu(s) => &s.model.tokenizer,
+            SessionInner::Dory2Vulkan(s) => &s.model.tokenizer,
+        }
+    }
+    pub(super) fn loops_info(&self) -> (u32, u32) {
+        match self {
+            SessionInner::Dory2Cpu(s) => (s.loops() as u32, s.model.cfg.max_loops as u32),
+            SessionInner::Dory2Vulkan(s) => (s.loops() as u32, s.model.cfg.max_loops as u32),
+            _ => (1, 1),
+        }
+    }
+    pub(super) fn set_loops(
+        &mut self,
+        loops: usize,
+        kv_mode: Dory2KvMode,
+    ) -> Result<(), (AegonStatus, String)> {
+        match self {
+            SessionInner::Dory2Cpu(s) => {
+                let max_loops = s.model.cfg.max_loops;
+                if loops < 1 || loops > max_loops {
+                    return Err((
+                        AegonStatus::ErrInvalidArg,
+                        format!("loops {loops} out of range 1..={max_loops}"),
+                    ));
+                }
+                if s.pos > 0 {
+                    return Err((
+                        AegonStatus::ErrInvalidArg,
+                        "cannot change loops with non-empty history; call aegon_session_reset first"
+                            .into(),
+                    ));
+                }
+                let prev_loops = s.loops();
+                s.set_loops(loops)
+                    .map_err(|e| (AegonStatus::ErrBackend, e))?;
+                if let Err(e) = s.set_kv_mode(kv_mode) {
+                    let _ = s.set_loops(prev_loops);
+                    return Err((AegonStatus::ErrBackend, e));
+                }
+                Ok(())
+            }
+            SessionInner::Dory2Vulkan(s) => {
+                let max_loops = s.model.cfg.max_loops;
+                if loops < 1 || loops > max_loops {
+                    return Err((
+                        AegonStatus::ErrInvalidArg,
+                        format!("loops {loops} out of range 1..={max_loops}"),
+                    ));
+                }
+                if s.pos > 0 {
+                    return Err((
+                        AegonStatus::ErrInvalidArg,
+                        "cannot change loops with non-empty history; call aegon_session_reset first"
+                            .into(),
+                    ));
+                }
+                let prev_loops = s.loops();
+                let prev_kv = s.kv_mode();
+                if loops == prev_loops && kv_mode == prev_kv {
+                    return Ok(());
+                }
+                let shrink_kv_first =
+                    kv_mode == Dory2KvMode::LastLoop && prev_kv == Dory2KvMode::PerLoop;
+                if aegon_vulkan::vk_device_shares_system_ram() {
+                    let cfg = &s.model.cfg;
+                    let max_ctx = s.max_ctx;
+                    let step_bytes = |k: usize, mode: Dory2KvMode| -> u64 {
+                        let mut n_kv = 0u64;
+                        let mut n_gdp = 0u64;
+                        for l in 0..cfg.num_layers() {
+                            let is_rec =
+                                cfg.region(l) == aegon_core::dory2::Dory2Region::Recurrent;
+                            match cfg.layer_kinds[l] {
+                                aegon_core::dory2::Dory2LayerKind::Attention => {
+                                    n_kv += if is_rec && mode == Dory2KvMode::PerLoop {
+                                        k as u64
+                                    } else {
+                                        1
+                                    };
+                                }
+                                aegon_core::dory2::Dory2LayerKind::Gdp => {
+                                    n_gdp += if is_rec { k as u64 } else { 1 };
+                                }
+                                aegon_core::dory2::Dory2LayerKind::Mlp => {}
+                            }
+                        }
+                        let kv_b = Dory2VulkanModel::kv_bytes_per_layer(cfg, max_ctx) as u64;
+                        let gdp_b =
+                            ((cfg.conv_state_len() + cfg.gdp_state_len()) as u64) * 4;
+                        n_kv.saturating_mul(kv_b)
+                            .saturating_add(n_gdp.saturating_mul(gdp_b))
+                    };
+                    let peak_bytes = if loops != prev_loops && kv_mode != prev_kv {
+                        let mid_bytes = if shrink_kv_first {
+                            step_bytes(prev_loops, kv_mode)
+                        } else {
+                            step_bytes(loops, prev_kv)
+                        };
+                        mid_bytes.max(step_bytes(loops, kv_mode))
+                    } else {
+                        step_bytes(loops, kv_mode)
+                    };
+                    let hint = if kv_mode == Dory2KvMode::PerLoop {
+                        Some("try fewer loops or share_attention_cache=1")
+                    } else {
+                        Some("try fewer loops")
+                    };
+                    aegon_core::mem_guard::check_pinned_memory(peak_bytes, hint)
+                        .map_err(|e| (AegonStatus::ErrOom, e))?;
+                }
+                if shrink_kv_first {
+                    s.set_kv_mode(kv_mode)
+                        .map_err(|e| (AegonStatus::ErrBackend, e))?;
+                    if let Err(e) = s.set_loops(loops) {
+                        let _ = s.set_kv_mode(prev_kv);
+                        return Err((AegonStatus::ErrBackend, e));
+                    }
+                } else {
+                    s.set_loops(loops)
+                        .map_err(|e| (AegonStatus::ErrBackend, e))?;
+                    if let Err(e) = s.set_kv_mode(kv_mode) {
+                        let _ = s.set_loops(prev_loops);
+                        return Err((AegonStatus::ErrBackend, e));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err((
+                AegonStatus::ErrInvalidArg,
+                "this model does not support loops".into(),
+            )),
         }
     }
     pub(super) fn hybrid_stats(&self) -> Option<HybridHandoffStats> {

@@ -20,6 +20,7 @@ class ToolTemplatesTest {
     ChatTemplateFamily.LFM3 to "lfm3",
     ChatTemplateFamily.MINICPM5 to "minicpm5",
     ChatTemplateFamily.GRANITE4 to "granite4",
+    ChatTemplateFamily.DORY2 to "dory2",
     ChatTemplateFamily.GEMMA4 to "gemma4",
     ChatTemplateFamily.QWEN35 to "qwen35",
     ChatTemplateFamily.QWEN4 to "qwen4",
@@ -183,6 +184,7 @@ class ToolTemplatesTest {
       ChatTemplateFamily.QWEN35 to ("<tool_call>\n<function=" to "<tool_call>\n<function=get_weather>\n"),
       ChatTemplateFamily.QWEN4 to ("<tool_call>\n<function=" to "<tool_call>\n<function=get_weather>\n"),
       ChatTemplateFamily.GRANITE4 to ("<tool_call>\n<function=" to "<tool_call>\n<function=get_weather>\n"),
+      ChatTemplateFamily.DORY2 to ("<tool_call>\n<function=" to "<tool_call>\n<function=get_weather>\n"),
       ChatTemplateFamily.MINICPM5 to ("<function name=\"" to "<function name=\"get_weather\">"),
       ChatTemplateFamily.GEMMA4 to ("<|tool_call>call:" to "<|tool_call>call:get_weather{"),
       ChatTemplateFamily.CHATML to (
@@ -302,6 +304,90 @@ class ToolTemplatesTest {
     assertEquals(
       tpl.prompt(inOrder, tools, ApiToolChoice.Auto),
       tpl.prompt(reversed, tools, ApiToolChoice.Auto),
+    )
+  }
+
+  @Test
+  fun dory2MatchesOfficialJinjaForThinkingHistoryAndExtraSchemaKeys() {
+    val rawTool = MiniJson.parse(
+      """
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get weather.",
+          "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+          }
+        }
+      }
+      """.trimIndent(),
+    ) as MiniJsonValue.Obj
+    val fn = rawTool.entries["function"] as MiniJsonValue.Obj
+    val tool = ApiTool(
+      name = "get_weather",
+      description = "Get weather.",
+      parameters = fn.entries["parameters"] as MiniJsonValue.Obj,
+      raw = rawTool,
+    )
+    val messages = listOf(
+      ApiMessage(ApiRole.SYSTEM, "Be brief."),
+      ApiMessage(ApiRole.USER, "First Q"),
+      ApiMessage(ApiRole.ASSISTANT, "<think>\nsecret thought 1\n</think>Answer 1"),
+      ApiMessage(ApiRole.USER, "Weather in Paris?"),
+      ApiMessage(
+        role = ApiRole.ASSISTANT,
+        content = "<think>\ncheck paris\n</think>Checking.",
+        toolCalls = listOf(
+          ApiToolCall("c1", "get_weather", MiniJsonValue.Obj(mapOf("city" to MiniJsonValue.Str("Paris")))),
+        ),
+      ),
+      ApiMessage(ApiRole.TOOL, "Sunny 22C", toolCallId = "c1", name = "get_weather"),
+      ApiMessage(ApiRole.ASSISTANT, "<think>\nfinalizing\n</think>It is sunny."),
+      ApiMessage(ApiRole.USER, "Now Tokyo?"),
+      ApiMessage(
+        role = ApiRole.ASSISTANT,
+        content = "<think>\ncheck tokyo\n</think>Checking Tokyo.",
+        toolCalls = listOf(
+          ApiToolCall("c2", "get_weather", MiniJsonValue.Obj(mapOf("city" to MiniJsonValue.Str("Tokyo")))),
+        ),
+      ),
+      ApiMessage(ApiRole.TOOL, "Rainy 18C", toolCallId = "c2", name = "get_weather"),
+    )
+
+    val expectedPrefix = "<|im_start|>system\nBe brief.\n\n# Tools\n\nYou have access to the following functions:\n\n" +
+      "<tools>\n<function>\n<name>get_weather</name>\n<description>Get weather.</description>\n<parameters>\n" +
+      "<parameter>\n<name>city</name>\n<type>string</type>\n</parameter>\n" +
+      "<additionalProperties>False</additionalProperties>\n<required>[\"city\"]</required>\n</parameters>\n" +
+      "</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n" +
+      "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n" +
+      "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n" +
+      "</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n" +
+      "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n" +
+      "- Required parameters MUST be specified\n" +
+      "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n" +
+      "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n" +
+      "</IMPORTANT><|im_end|>\n" +
+      "<|im_start|>user\nFirst Q<|im_end|>\n" +
+      "<|im_start|>assistant\n<think></think>Answer 1<|im_end|>\n" +
+      "<|im_start|>user\nWeather in Paris?<|im_end|>\n" +
+      "<|im_start|>assistant\n<think></think>Checking.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<|im_end|>\n" +
+      "<|im_start|>user\n<tool_response>\nSunny 22C\n</tool_response>\n<|im_end|>\n" +
+      "<|im_start|>assistant\n<think></think>It is sunny.<|im_end|>\n" +
+      "<|im_start|>user\nNow Tokyo?<|im_end|>\n" +
+      "<|im_start|>assistant\n<think>\ncheck tokyo\n</think>Checking Tokyo.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>\n<|im_end|>\n" +
+      "<|im_start|>user\n<tool_response>\nRainy 18C\n</tool_response>\n<|im_end|>\n"
+
+    assertEquals(
+      expectedPrefix + "<|im_start|>assistant\n<think></think>",
+      Dory2ToolTemplate.prompt(messages, listOf(tool), ApiToolChoice.Auto, enableThinking = false),
+    )
+    assertEquals(
+      expectedPrefix + "<|im_start|>assistant\n<think>\n",
+      Dory2ToolTemplate.prompt(messages, listOf(tool), ApiToolChoice.Auto, enableThinking = true),
     )
   }
 }

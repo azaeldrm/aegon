@@ -322,6 +322,7 @@ class MainActivity : ComponentActivity() {
                   onChatTemplateChange = { chatApp.updateChatTemplate(it) },
                   onSystemPromptChange = { chatApp.updateSystemPrompt(it) },
                   onOpenLocalServer = { showLocalServer = true },
+                  onLoopsChange = { chatApp.updateLoops(it) },
                 ),
               )
             }

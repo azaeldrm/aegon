@@ -29,6 +29,7 @@ interface ChatEngine : Closeable {
     topK: Int = AegonEngine.DEFAULT_TOP_K,
     seed: Long = 0L,
     images: List<ImagePixels> = emptyList(),
+    loops: Int? = null,
   ): Flow<GenerationEvent>
 
   fun cancel()

@@ -78,6 +78,23 @@ public class AegonSession internal constructor(
         }
     }
 
+    /**
+     * Sets the active loop count (`1..max`) and attention cache sharing (`false` = per-loop, `true` = shared).
+     * Must be called before prefill or after [reset]; survives [reset]. Throws [AegonException] on error.
+     */
+    @JvmOverloads
+    public fun setLoops(loops: Int, shareAttentionCache: Boolean = false) {
+        withSessionHandle { ptr ->
+            native.setLoops(ptr, loops, shareAttentionCache)
+        }
+    }
+
+    /** Returns the active and maximum loop counts (`1` and `1` for models without loops). */
+    public fun getLoops(): AegonLoops = withSessionHandle { ptr ->
+        val pair = native.getLoops(ptr)
+        AegonLoops(loops = pair[0], maxLoops = pair[1])
+    }
+
     /** Prefills [tokens] into the KV cache; throws [AegonContextFullException] or [AegonException]. */
     public fun prefill(tokens: IntArray) {
         withSessionHandle { ptr ->

@@ -46,14 +46,18 @@ private class FakeNativeBridge(
   var modelMaxContextThrow: Throwable? = null,
   var sessionMaxContextOverride: Int? = null,
   var resolvedBackendCode: Int = AegonNative.BACKEND_CPU,
+  var defaultLoops: Int = 1,
+  var maxLoops: Int = 1,
 ) : AegonNativeBridge {
   private val nextSessionId = AtomicLong(100L)
   private val sessionContexts = java.util.concurrent.ConcurrentHashMap<Long, Int>()
+  private val sessionLoops = java.util.concurrent.ConcurrentHashMap<Long, Int>()
   val engineCreates = CopyOnWriteArrayList<RecordedEngineCreate>()
   val sessionCreates = CopyOnWriteArrayList<RecordedSessionCreate>()
   val createdSessions = CopyOnWriteArrayList<Long>()
   val destroyedSessions = CopyOnWriteArrayList<Long>()
   val setSamplingCalls = CopyOnWriteArrayList<RecordedSetSampling>()
+  val setLoopsCalls = CopyOnWriteArrayList<Triple<Long, Int, Boolean>>()
   val attachCalls = CopyOnWriteArrayList<Pair<Long, String>>()
   val generateCalls = CopyOnWriteArrayList<Long>()
   val modelMaxContextCalls = CopyOnWriteArrayList<String>()
@@ -100,6 +104,7 @@ private class FakeNativeBridge(
   ): Long {
     val id = nextSessionId.incrementAndGet()
     sessionContexts[id] = sessionMaxContextOverride ?: maxContextLen
+    sessionLoops[id] = defaultLoops
     createdSessions.add(id)
     sessionCreates.add(
       RecordedSessionCreate(
@@ -135,6 +140,14 @@ private class FakeNativeBridge(
     draftThrow?.let { throw it }
     return draftStatus
   }
+
+  override fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean) {
+    sessionLoops[sessionPtr] = loops
+    setLoopsCalls.add(Triple(sessionPtr, loops, shareAttentionCache))
+  }
+
+  override fun getLoops(sessionPtr: Long): IntArray =
+    intArrayOf(sessionLoops[sessionPtr] ?: defaultLoops, maxLoops)
 
   override fun resetSession(sessionPtr: Long) {}
 
@@ -557,6 +570,49 @@ class AegonEngineDrafterTest {
       assertTrue(hybWarnings.isEmpty())
     } finally {
       hybEngine.close()
+    }
+  }
+
+  @Test
+  fun changingLoopsRebuildsSessionWithoutReloadingModelAndIgnoresNonLoopedModels() = runTest {
+    val modelFile = tempFolder.newFile("nemotron-dory2-4b-q4.aegon")
+    modelFile.writeBytes(ByteArray(32))
+
+    val loopedBridge = FakeNativeBridge(defaultLoops = 2, maxLoops = 4)
+    val loopedEngine = newEngine(loopedBridge)
+    try {
+      loopedEngine.load(modelFile.absolutePath, Backend.VULKAN, speculative = false)
+      assertEquals(2, loopedEngine.state.value.loops)
+      assertEquals(4, loopedEngine.state.value.maxLoops)
+      assertEquals(1, loopedBridge.createdSessions.size)
+      assertTrue(loopedBridge.setLoopsCalls.isEmpty())
+
+      loopedEngine.generate("turn 1", loops = 2).toList()
+      assertEquals(1, loopedBridge.createdSessions.size)
+      assertTrue(loopedBridge.setLoopsCalls.isEmpty())
+
+      loopedEngine.generate("turn 2", loops = 4).toList()
+      assertEquals(1, loopedBridge.engineCreates.size)
+      assertEquals(2, loopedBridge.createdSessions.size)
+      assertEquals(listOf(101L), loopedBridge.destroyedSessions)
+      assertEquals(listOf(Triple(102L, 4, false)), loopedBridge.setLoopsCalls)
+      assertEquals(4, loopedEngine.state.value.loops)
+      assertEquals(listOf(101L, 102L), loopedBridge.generateCalls)
+    } finally {
+      loopedEngine.close()
+    }
+
+    val plainBridge = FakeNativeBridge(defaultLoops = 1, maxLoops = 1)
+    val plainEngine = newEngine(plainBridge)
+    try {
+      plainEngine.load(modelFile.absolutePath, Backend.CPU, speculative = false)
+      plainEngine.generate("turn 1", loops = 3).toList()
+      assertEquals(1, plainBridge.createdSessions.size)
+      assertTrue(plainBridge.setLoopsCalls.isEmpty())
+      assertEquals(1, plainEngine.state.value.loops)
+      assertEquals(1, plainEngine.state.value.maxLoops)
+    } finally {
+      plainEngine.close()
     }
   }
 }

@@ -193,6 +193,12 @@ class OptionsAndApiOrchestrationTest {
         session.setDraftModel("")
         assertNull(fake.lastDraftDir)
 
+        assertEquals(AegonLoops(loops = 2, maxLoops = 4), session.getLoops())
+        session.setLoops(3, shareAttentionCache = true)
+        assertEquals(3, fake.lastLoops)
+        assertEquals(true, fake.lastShareAttentionCache)
+        assertEquals(AegonLoops(loops = 3, maxLoops = 4), session.getLoops())
+
         session.prefill(intArrayOf(1, 2))
         assertEquals(42, session.decodeStep())
 
@@ -377,6 +383,9 @@ class OptionsAndApiOrchestrationTest {
         var lastEngineSpeculativeMode: Int = -1
         var lastSessionSpeculativeMode: Int = -1
         var lastDraftDir: String? = "unset"
+        var lastLoops: Int = 2
+        var lastMaxLoops: Int = 4
+        var lastShareAttentionCache: Boolean = false
         var lastMultimodalImageCount: Int = -1
         var lastPackKind: String = ""
         var resetCount: Int = 0
@@ -449,6 +458,13 @@ class OptionsAndApiOrchestrationTest {
         override fun setDraftModel(sessionPtr: Long, draftDir: String?) {
             lastDraftDir = draftDir
         }
+
+        override fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean) {
+            lastLoops = loops
+            lastShareAttentionCache = shareAttentionCache
+        }
+
+        override fun getLoops(sessionPtr: Long): IntArray = intArrayOf(lastLoops, lastMaxLoops)
 
         override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
             intArrayOf(1, 2, 3)

@@ -53,6 +53,7 @@ AegonEngine.create(context, AegonEngineOptions(backend = Backend.AUTO)).use { en
 - Call `session.cancel()` from any thread to stop generating. Errors are thrown as `AegonException`; its `status` holds the engine's status code and its message the engine's own error text.
 - For images, write `AEGON_IMAGE_MARKER` in the prompt where each image goes, then call `session.generateWithImages(prompt, listOf(AegonImage.fromBitmap(bitmap)), 256) { _, p -> ... }`. Check `model.hasVision` first.
 - For speculative decoding, call `session.setDraftModel(dir)` and read the results with `session.getSpecStats()`. `AegonPacker.packFile(input, output, AegonPackProfile.Q3_M)` packs a model on the device.
+- For looped models (Dory2), call `session.getLoops()` (returns `1` and `1` for non-looped models) and `session.setLoops(loops, shareAttentionCache = false)` before prefill or after `session.reset()`.
 - The library already declares `<uses-native-library android:name="libcdsprpc.so" android:required="false"/>` and ships its R8/ProGuard keep rules, so apps without a Qualcomm NPU still install.
 
 ## C / C++ (native tarball)
@@ -88,6 +89,7 @@ int main(int argc, char **argv) {
 - `aegon_model_max_context(engine, path, &max_ctx)` inspects model metadata without loading weights or starting the DSP/GPU. On `HEXAGON`/`HYBRID`, it writes the DSP limit (`> 0`) or returns `AEGON_ERR_BACKEND` with `0` if the model does not fit; on `VULKAN`/`CPU`/`AUTO`, `AEGON_OK` with `0` unambiguously means no known limit (`AUTO` may run contexts above the Hexagon limit on Vulkan).
 - `aegon_trim_memory(level)` is thread-safe (callable from Android's UI thread during inference) and matches `ComponentCallbacks2.TRIM_MEMORY_*`: `MODERATE` (`10`) and `UI_HIDDEN` (`20`) shrink reclaimable RAM if below reserve, while `BACKGROUND` (`40`) and `COMPLETE` (`80`) immediately release all reclaimable chunks across active sessions.
 - `aegon_engine_set_moe_top_k(engine, top_k)` sets active experts per token for Qwen3.5-family and MiniCPM5 MoE models loaded after the call (`0` uses read-only `AEGON_MOE_TOP_K`, else the model default, e.g. 12 of 16 for MiniCPM5-15B-A2.5B; values above the trained count make `aegon_model_load()` return `AEGON_ERR_INVALID_ARG`; Qwen4 and dense models ignore it).
+- `aegon_session_set_loops(session, loops, share_attention_cache)` and `aegon_session_get_loops(session, &loops, &max_loops)` configure loop depth (`1..max`, default `2` on Dory2) and per-loop (`0`) vs shared (`1`) attention caches on looped models. Call before prefill or after `aegon_session_reset()` (the setting survives reset); non-looped models report `1` and `1` and reject `set_loops` with `AEGON_ERR_INVALID_ARG`.
 
 ## Expo / React Native (`expo-aegon`)
 
@@ -123,7 +125,7 @@ try {
 await Aegon.destroySession(session); await Aegon.freeModel(model); await Aegon.destroyEngine(engine);
 ```
 
-`setDraftModel`, `getSpecStats`, `getVisionStats`, `packFile` and `cancelGeneration` are also available. See [`bindings/expo-aegon/README.md`](../bindings/expo-aegon/README.md).
+`setDraftModel`, `setLoops`, `getLoops`, `getSpecStats`, `getVisionStats`, `packFile` and `cancelGeneration` are also available. See [`bindings/expo-aegon/README.md`](../bindings/expo-aegon/README.md).
 
 ## CLI: `aegon-cli` and `aegon-pack`
 
@@ -144,7 +146,7 @@ cargo build --release --locked -p aegon-abi --bin aegon-cli -p aegon-core --bin 
 ./target/release/aegon-cli model.aegon "Hello" --backend vulkan --max-tokens 128   # or --backend cpu
 ```
 
-Useful flags: `--backend auto|cpu|hexagon|vulkan|hybrid`, `--dsp-dir DIR` (default `/data/local/tmp/aegon`), `--draft-model DIR`, `--max-tokens N`, `--max-ctx N`, `--temp F`, `--image photo.ppm`, `--stats`.
+Useful flags: `--backend auto|cpu|hexagon|vulkan|hybrid`, `--dsp-dir DIR` (default `/data/local/tmp/aegon`), `--draft-model DIR`, `--max-tokens N`, `--max-ctx N`, `--temp F`, `--loops N`, `--share-attn-cache`, `--image photo.ppm`, `--stats`.
 
 ## Packing models
 
@@ -158,7 +160,7 @@ aegon-pack --profile q4|q3_m|q3_s [--mmproj vision.gguf] <hf_model_dir | model.g
 
 ### Calibrated Q4 for small models
 
-Rounding to 4 bits can change what a small model decides. Qwen3.5-2B and MiniCPM5-2B stopped calling tools with plain rounding. `--profile q4` now picks the clipping that loses least, and `scripts/calibrate-q4.py` goes further: it runs the official weights on sample text and re-rounds the layer matrices (and a separate output head) of an existing pack to keep the outputs closest. Size, format and speed stay the same. It needs a CUDA GPU with room for the model in 32-bit floats plus 8 GB, and takes 2-10 minutes for a 2B model. `--bf16` halves the model's share and `--hessian-gb` lowers the rest.
+Rounding to 4 bits can change what a small model decides. Qwen3.5-2B and MiniCPM5-2B stopped calling tools with plain rounding. `--profile q4` now picks the clipping that loses least, and `scripts/calibrate-q4.py` goes further: it runs the official weights on sample text and re-rounds the layer matrices (and a separate output head) of an existing pack to keep the outputs closest. Size, format and speed stay the same. It needs a CUDA GPU with room for the model in 32-bit floats plus 8 GB, and takes 2-10 minutes for a 2B model (about 13 minutes on a 24 GB GPU for Nemotron-Dory2-4B, which automatically uses a batched PyTorch path across loop counts `K = 1..4` and works best with `--damp 0.05`). `--bf16` halves the model's share and `--hessian-gb` lowers the rest.
 
 ```bash
 ./target/release/aegon_pack --profile q4 Qwen3.5-2B/ base.aegon

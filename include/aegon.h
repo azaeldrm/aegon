@@ -245,6 +245,21 @@ uint64_t aegon_trim_memory(int32_t level);
  */
 aegon_status_t aegon_engine_set_moe_top_k(aegon_engine_t *engine, uint32_t top_k);
 
+/**
+ * Set loop count (1..max) and attention cache sharing (0 = per-loop, 1 = shared) for looped models.
+ * Returns AEGON_ERR_INVALID_ARG if out of range, unsupported, or session has history (reset first).
+ * The setting survives aegon_session_reset().
+ */
+aegon_status_t aegon_session_set_loops(aegon_session_t *session, uint32_t loops,
+                                       int32_t share_attention_cache);
+
+/**
+ * Query active and maximum loop counts for a session (models without loops report 1 and 1).
+ * Either out pointer may be NULL.
+ */
+aegon_status_t aegon_session_get_loops(const aegon_session_t *session, uint32_t *out_loops,
+                                       uint32_t *out_max_loops);
+
 #ifdef __cplusplus
 }
 #endif

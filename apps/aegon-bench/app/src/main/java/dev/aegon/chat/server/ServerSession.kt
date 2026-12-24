@@ -155,6 +155,7 @@ internal class ServerSession(
       requestedBackend = requestedBackend,
       contextLen = currentSettings.contextSize,
       speculative = currentSettings.speculativeDecoding,
+      loops = currentSettings.loops,
     )
     val templateFamily = if (currentSettings.chatTemplate == ChatTemplateFamily.AUTO) {
       ChatTemplate.detect(model.file)
@@ -348,6 +349,7 @@ internal class ServerSession(
             topP = topP,
             topK = topK,
             seed = seed,
+            loops = currentSettings.loops,
           ).collect { event ->
             when (event) {
               is GenerationEvent.Token -> {

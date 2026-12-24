@@ -44,6 +44,11 @@ export interface NativeVisionStats {
   encoderBackend: string;
 }
 
+export interface NativeSessionLoops {
+  loops: number;
+  maxLoops: number;
+}
+
 export interface NativeImageInput {
   uri: string;
   maxTokens?: number;
@@ -89,6 +94,12 @@ export interface ExpoAegonNativeModule {
     }
   ): Promise<string>;
   setDraftModel(sessionId: string, draftModelDir: string | null): Promise<void>;
+  setLoops(
+    sessionId: string,
+    loops: number,
+    shareAttentionCache: boolean
+  ): Promise<void>;
+  getLoops(sessionId: string): Promise<NativeSessionLoops>;
   resetSession(sessionId: string): Promise<void>;
   destroySession(sessionId: string): Promise<void>;
 

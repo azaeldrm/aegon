@@ -61,3 +61,11 @@ public data class AegonVisionStats(
     /** Backend that executed the vision encoder (typically [Backend.VULKAN] or [Backend.CPU]). */
     public val encoderBackend: Backend,
 )
+
+/** Active and maximum loop counts for an [AegonSession]. */
+public data class AegonLoops(
+    /** Active loop count for this session (`1` for models without loops). */
+    public val loops: Int,
+    /** Maximum supported loop count for this model (`1` for models without loops). */
+    public val maxLoops: Int,
+)

@@ -135,6 +135,16 @@ object AegonNative {
   )
 
   @JvmStatic
+  external fun nativeSetLoops(
+    sessionPtr: Long,
+    loops: Int,
+    shareAttentionCache: Boolean,
+  )
+
+  @JvmStatic
+  external fun nativeGetLoops(sessionPtr: Long): IntArray
+
+  @JvmStatic
   external fun nativeResetSession(sessionPtr: Long)
 
   @JvmStatic

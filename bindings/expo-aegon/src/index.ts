@@ -2,6 +2,7 @@ import ExpoAegon, {
   type NativeEventSubscription,
   type NativeImageInput,
   type NativePackProgressEvent,
+  type NativeSessionLoops,
   type NativeSessionStats,
   type NativeSpecStats,
   type NativeTokenEvent,
@@ -253,6 +254,14 @@ export interface VisionStats {
   encoderBackend: AegonBackend;
 }
 
+/** Active and maximum loop counts reported by a session. */
+export interface SessionLoops {
+  /** Active loop count (`1` for models without loops). */
+  loops: number;
+  /** Maximum supported loop count (`1` for models without loops). */
+  maxLoops: number;
+}
+
 export interface GenerateResult {
   /** Full concatenated UTF-8 text produced by this generation call. */
   text: string;
@@ -401,6 +410,27 @@ export async function setDraftModel(
   draftModelDir: string | null
 ): Promise<void> {
   await ExpoAegon.setDraftModel(session, draftModelDir);
+}
+
+/**
+ * Set loop count (`1..max`) and attention cache sharing (`false` = per-loop, `true` = shared).
+ * Call before prefill or after `resetSession()`; the setting survives reset.
+ */
+export async function setLoops(
+  session: SessionHandle,
+  loops: number,
+  shareAttentionCache = false
+): Promise<void> {
+  await ExpoAegon.setLoops(session, loops, shareAttentionCache);
+}
+
+/** Query active and maximum loop counts (`1` and `1` for models without loops). */
+export async function getLoops(session: SessionHandle): Promise<SessionLoops> {
+  const raw: NativeSessionLoops = await ExpoAegon.getLoops(session);
+  return {
+    loops: raw.loops,
+    maxLoops: raw.maxLoops,
+  };
 }
 
 /** Reset a session's KV cache and counters back to position 0. */
@@ -638,6 +668,8 @@ export default {
   modelHasVision,
   createSession,
   setDraftModel,
+  setLoops,
+  getLoops,
   resetSession,
   destroySession,
   tokenize,

@@ -310,6 +310,17 @@ unsafe fn aegon_session_create_inner(
                 }
             }
         }
+        ModelInner::Dory2Cpu(dm) => (
+            SessionInner::Dory2Cpu(Dory2CpuSession::new(Arc::clone(dm), max_ctx, m.num_threads)),
+            0u64,
+        ),
+        ModelInner::Dory2Vulkan(dm) => match Dory2VulkanSession::new(Arc::clone(dm), max_ctx) {
+            Ok(ds) => (SessionInner::Dory2Vulkan(ds), 0u64),
+            Err(e) => {
+                set_last_error(e);
+                return AegonStatus::ErrBackend;
+            }
+        },
     };
 
     let spec_max_k = session_spec_max_k(&inner);
@@ -454,6 +465,61 @@ pub unsafe extern "C" fn aegon_session_max_context(session: *const AegonSession)
         s.inner.max_ctx().min(u32::MAX as usize) as u32
     }))
     .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_set_loops(
+    session: *mut AegonSession,
+    loops: u32,
+    share_attention_cache: i32,
+) -> AegonStatus {
+    ffi_status_guard("aegon_session_set_loops", AegonStatus::ErrBackend, || {
+        if session.is_null() {
+            set_last_error("null session argument to aegon_session_set_loops");
+            return AegonStatus::ErrInvalidArg;
+        }
+        let kv_mode = match share_attention_cache {
+            0 => Dory2KvMode::PerLoop,
+            1 => Dory2KvMode::LastLoop,
+            other => {
+                set_last_error(format!(
+                    "invalid share_attention_cache value {other} (expected 0 or 1)"
+                ));
+                return AegonStatus::ErrInvalidArg;
+            }
+        };
+        let s = unsafe { &mut *session };
+        match s.inner.set_loops(loops as usize, kv_mode) {
+            Ok(()) => AegonStatus::Ok,
+            Err((status, msg)) => {
+                set_last_error(msg);
+                status
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_get_loops(
+    session: *const AegonSession,
+    out_loops: *mut u32,
+    out_max_loops: *mut u32,
+) -> AegonStatus {
+    ffi_status_guard("aegon_session_get_loops", AegonStatus::ErrBackend, || {
+        if session.is_null() {
+            set_last_error("null session argument to aegon_session_get_loops");
+            return AegonStatus::ErrInvalidArg;
+        }
+        let s = unsafe { &*session };
+        let (loops, max_loops) = s.inner.loops_info();
+        if !out_loops.is_null() {
+            unsafe { *out_loops = loops };
+        }
+        if !out_max_loops.is_null() {
+            unsafe { *out_max_loops = max_loops };
+        }
+        AegonStatus::Ok
+    })
 }
 
 #[unsafe(no_mangle)]

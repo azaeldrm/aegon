@@ -75,6 +75,7 @@ class LocalServerControllerTest {
       topK: Int,
       seed: Long,
       images: List<ImagePixels>,
+      loops: Int?,
     ): Flow<GenerationEvent> = emptyFlow()
 
     override fun cancel() = Unit

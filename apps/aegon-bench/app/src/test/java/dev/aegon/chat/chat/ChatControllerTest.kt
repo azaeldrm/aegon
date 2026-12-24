@@ -56,6 +56,7 @@ class ChatControllerTest {
     val loadCalls = mutableListOf<LoadCall>()
     val generatedPrompts = mutableListOf<String>()
     val generatedImages = mutableListOf<List<ImagePixels>>()
+    val generatedLoops = mutableListOf<Int?>()
     var resetCount = 0
     var releaseCount = 0
     var cancelCount = 0
@@ -114,9 +115,11 @@ class ChatControllerTest {
       topK: Int,
       seed: Long,
       images: List<ImagePixels>,
+      loops: Int?,
     ): Flow<GenerationEvent> = flow {
       generatedPrompts += prompt
       generatedImages += images
+      generatedLoops += loops
       _state.value = _state.value.copy(isGenerating = true)
       try {
         generator(prompt) { event -> emit(event) }
@@ -828,5 +831,30 @@ class ChatControllerTest {
       engine.generatedPrompts.last().contains("alpha alpha"),
     )
     assertTrue(engine.generatedPrompts.last().contains("beta beta"))
+  }
+
+  @Test
+  fun changingLoopsDuringChatResetsAndRereadsHistoryWithoutReloadingModel() = runTest {
+    val engine = FakeChatEngine(resolvedBackend = Backend.VULKAN)
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel("nemotron-dory2-4b-q4.aegon", ChatTemplateFamily.DORY2)
+    val initialSettings = AppSettings(backend = Backend.VULKAN, loops = 2)
+
+    controller.sendMessage("Remember the word mango.", model, initialSettings)!!.join()
+    assertEquals(1, engine.loadCalls.size)
+    assertEquals(0, engine.resetCount)
+    assertEquals(listOf(2), engine.generatedLoops)
+
+    val updatedSettings = initialSettings.copy(loops = 4)
+    controller.onSettingsChanged(initialSettings, updatedSettings)
+
+    controller.sendMessage("What word did I say?", model, updatedSettings)!!.join()
+    assertEquals("Changing loops must not reload the model", 1, engine.loadCalls.size)
+    assertEquals("Changing loops must reset the session before re-reading history", 1, engine.resetCount)
+    assertEquals(listOf(2, 4), engine.generatedLoops)
+    val secondPrompt = engine.generatedPrompts.last()
+    assertTrue("Expected history to be re-read: $secondPrompt", secondPrompt.contains("Remember the word mango."))
+    assertTrue("Expected prior answer in re-read history: $secondPrompt", secondPrompt.contains("Hello world"))
+    assertTrue("Expected new user turn in prompt: $secondPrompt", secondPrompt.contains("What word did I say?"))
   }
 }

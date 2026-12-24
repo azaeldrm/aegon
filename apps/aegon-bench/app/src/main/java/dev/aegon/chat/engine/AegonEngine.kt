@@ -32,6 +32,8 @@ data class EngineState(
   val speculative: Boolean = true,
   val isGenerating: Boolean = false,
   val hasVision: Boolean = false,
+  val loops: Int = 1,
+  val maxLoops: Int = 1,
 ) {
   val isLoaded: Boolean
     get() = loadedModelPath != null
@@ -83,6 +85,8 @@ internal interface AegonNativeBridge {
     topK: Int,
     seed: Long,
   )
+  fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean)
+  fun getLoops(sessionPtr: Long): IntArray
   fun setDraftModel(sessionPtr: Long, draftDir: String): Int
   fun resetSession(sessionPtr: Long)
   fun destroySession(sessionPtr: Long)
@@ -163,6 +167,9 @@ private object DefaultAegonNativeBridge : AegonNativeBridge {
     topK,
     seed,
   )
+  override fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean) =
+    AegonNative.nativeSetLoops(sessionPtr, loops, shareAttentionCache)
+  override fun getLoops(sessionPtr: Long): IntArray = AegonNative.nativeGetLoops(sessionPtr)
   override fun setDraftModel(sessionPtr: Long, draftDir: String): Int =
     AegonNative.nativeSetDraftModel(sessionPtr, draftDir)
   override fun resetSession(sessionPtr: Long) = AegonNative.nativeResetSession(sessionPtr)
@@ -252,6 +259,8 @@ class AegonEngine internal constructor(
   private var modelPtr: Long = 0L
   private val sessionPtr = AtomicLong(0L)
   private var currentSampling: SamplingConfig? = null
+  private var currentLoops: Int = 1
+  private var maxLoops: Int = 1
   private var draftAttemptedForSession: Boolean = false
 
   private val currentCancelFlag = AtomicReference<AtomicBoolean?>(null)
@@ -356,11 +365,16 @@ class AegonEngine internal constructor(
         val actualContextLen = native.sessionMaxContext(newSession)
           .takeIf { it > 0 }
           ?: effectiveCtx
+        val loopInfo = native.getLoops(newSession)
+        val activeLoops = loopInfo.getOrElse(0) { 1 }.coerceAtLeast(1)
+        val detectedMaxLoops = loopInfo.getOrElse(1) { 1 }.coerceAtLeast(1)
 
         enginePtr = newEngine
         modelPtr = newModel
         sessionPtr.set(newSession)
         currentSampling = initialSampling
+        currentLoops = activeLoops
+        maxLoops = detectedMaxLoops
         draftAttemptedForSession = false
 
         _state.value = EngineState(
@@ -372,6 +386,8 @@ class AegonEngine internal constructor(
           speculative = speculative,
           isGenerating = false,
           hasVision = modelHasVision,
+          loops = activeLoops,
+          maxLoops = detectedMaxLoops,
         )
         resolvedBackend
       } catch (t: Throwable) {
@@ -392,6 +408,7 @@ class AegonEngine internal constructor(
     topK: Int,
     seed: Long,
     images: List<ImagePixels>,
+    loops: Int?,
   ): Flow<GenerationEvent> = channelFlow {
     if (closed.get()) {
       trySend(GenerationEvent.Error("Engine has been closed"))
@@ -436,7 +453,8 @@ class AegonEngine internal constructor(
             topP = topP,
             topK = topK,
             seed = seed,
-          )
+          ),
+          desiredLoops = loops,
         )
         if (sess == 0L) {
           trySend(GenerationEvent.Error("No model loaded"))
@@ -607,12 +625,21 @@ class AegonEngine internal constructor(
     executor.shutdown()
   }
 
-  private fun ensureSessionForSamplingLocked(desired: SamplingConfig): Long {
+  private fun ensureSessionForSamplingLocked(
+    desired: SamplingConfig,
+    desiredLoops: Int? = null,
+  ): Long {
     val m = modelPtr
     if (m == 0L) return 0L
 
+    val targetLoops = if (maxLoops > 1 && desiredLoops != null) {
+      desiredLoops.coerceIn(1, maxLoops)
+    } else {
+      currentLoops
+    }
+
     val existing = sessionPtr.get()
-    if (existing != 0L) {
+    if (existing != 0L && targetLoops == currentLoops) {
       if (currentSampling != desired) {
         native.setSampling(
           sessionPtr = existing,
@@ -630,6 +657,12 @@ class AegonEngine internal constructor(
       return existing
     }
 
+    if (existing != 0L) {
+      sessionPtr.set(0L)
+      draftAttemptedForSession = false
+      runCatching { native.destroySession(existing) }
+    }
+
     val currentState = _state.value
     val created = native.createSession(
       modelPtr = m,
@@ -640,12 +673,39 @@ class AegonEngine internal constructor(
       seed = desired.seed,
       speculativeMode = speculativeMode(currentState.speculative),
     )
+    var activeLoops: Int
+    var detectedMaxLoops: Int
+    try {
+      val loopInfo = native.getLoops(created)
+      activeLoops = loopInfo.getOrElse(0) { 1 }.coerceAtLeast(1)
+      detectedMaxLoops = loopInfo.getOrElse(1) { 1 }.coerceAtLeast(1)
+      if (detectedMaxLoops > 1 && desiredLoops != null) {
+        val clamped = desiredLoops.coerceIn(1, detectedMaxLoops)
+        if (clamped != activeLoops) {
+          native.setLoops(created, clamped, false)
+          activeLoops = clamped
+        }
+      }
+    } catch (t: Throwable) {
+      runCatching { native.destroySession(created) }
+      throw t
+    }
     val actualContextLen = native.sessionMaxContext(created)
-    if (actualContextLen > 0 && actualContextLen != currentState.contextLen) {
-      _state.value = currentState.copy(contextLen = actualContextLen)
+    val nextContextLen = if (actualContextLen > 0) actualContextLen else currentState.contextLen
+    if (nextContextLen != currentState.contextLen ||
+      activeLoops != currentState.loops ||
+      detectedMaxLoops != currentState.maxLoops
+    ) {
+      _state.value = currentState.copy(
+        contextLen = nextContextLen,
+        loops = activeLoops,
+        maxLoops = detectedMaxLoops,
+      )
     }
     sessionPtr.set(created)
     currentSampling = desired
+    currentLoops = activeLoops
+    maxLoops = detectedMaxLoops
     draftAttemptedForSession = false
     attachDraftModelForSessionLocked(created)
     draftAttemptedForSession = true
@@ -683,6 +743,8 @@ class AegonEngine internal constructor(
       runCatching { native.destroyEngine(e) }
     }
     currentSampling = null
+    currentLoops = 1
+    maxLoops = 1
     _state.value = EngineState()
   }
 

@@ -171,6 +171,7 @@ class ServerSessionTest {
       topK: Int,
       seed: Long,
       images: List<ImagePixels>,
+      loops: Int?,
     ): Flow<GenerationEvent> = flow {
       enterExclusive("generate")
       currentRunCancelled = false
@@ -1132,6 +1133,8 @@ class ServerSessionTest {
         topK: Int,
         seed: Long,
       ) {}
+      override fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean) {}
+      override fun getLoops(sessionPtr: Long): IntArray = intArrayOf(1, 1)
       override fun setDraftModel(sessionPtr: Long, draftDir: String): Int = AegonNative.STATUS_OK
       override fun resetSession(sessionPtr: Long) {}
       override fun destroySession(sessionPtr: Long) {}
@@ -1308,6 +1311,8 @@ class ServerSessionTest {
       ) {
         setSamplingCalls.add(SetSamplingRecord(sessionPtr, temperature, topP, topK, seed))
       }
+      override fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean) {}
+      override fun getLoops(sessionPtr: Long): IntArray = intArrayOf(1, 1)
       override fun setDraftModel(sessionPtr: Long, draftDir: String): Int = AegonNative.STATUS_OK
       override fun resetSession(sessionPtr: Long) {
         resetSessions.add(sessionPtr)

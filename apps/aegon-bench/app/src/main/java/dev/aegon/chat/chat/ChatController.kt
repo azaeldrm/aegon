@@ -69,6 +69,7 @@ class ChatController internal constructor(
     val templateFamily: ChatTemplateFamily,
     val systemPrompt: String,
     val temperature: Double,
+    val loops: Int,
   )
 
   private val messageIdGen = AtomicLong(1L)
@@ -284,6 +285,7 @@ class ChatController internal constructor(
               templateFamily = effectiveFamily,
               systemPrompt = settings.systemPrompt.trim(),
               temperature = settings.temperature,
+              loops = settings.loops,
             )
 
             val canAppendIncrementally = kvSynced &&
@@ -349,6 +351,7 @@ class ChatController internal constructor(
               maxTokens = settings.maxOutputTokens,
               temperature = settings.temperature.toFloat(),
               images = imagePixels,
+              loops = settings.loops,
             ).collect { event ->
               when (event) {
                 is GenerationEvent.Token -> {
