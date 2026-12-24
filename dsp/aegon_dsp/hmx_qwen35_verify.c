@@ -111,18 +111,72 @@ static void fill_q3_matrix(uint8_t *lo2, uint8_t *hi1, uint16_t *sc, uint32_t ro
         for (uint32_t g = 0u; g < n_groups; g++) {
             float s = (0.25f + 0.75f * (float)((rng_next(rng) & 255u) / 255.0f)) * sc_amp;
             sr[g] = f32_to_f16_bits(s);
-            for (uint32_t b = 0u; b < 8u; b++) {
-                uint8_t lo_byte = 0u;
-                for (uint32_t sub = 0u; sub < 4u; sub++) {
-                    uint32_t q = 1u + (uint32_t)(rng_next(rng) % 7u);
-                    lo_byte |= (uint8_t)((q & 3u) << (sub * 2u));
-                    uint32_t idx = b * 4u + sub;
-                    if (q & 4u) hr[g * 4u + (idx >> 3)] |= (uint8_t)(1u << (idx & 7u));
-                }
-                lr[g * 8u + b] = lo_byte;
+            uint32_t u[32];
+            for (uint32_t m = 0u; m < 32u; m++) u[m] = (uint32_t)(rng_next(rng) & 7u);
+            for (uint32_t j = 0u; j < 8u; j++) {
+                lr[g * 8u + j] = (uint8_t)(
+                    (u[j] & 3u)
+                    | ((u[j + 8u] & 3u) << 2)
+                    | ((u[j + 16u] & 3u) << 4)
+                    | ((u[j + 24u] & 3u) << 6)
+                );
+            }
+            for (uint32_t k = 0u; k < 4u; k++) {
+                uint32_t j0 = k * 2u;
+                uint32_t j1 = j0 + 1u;
+                uint32_t lo_n = ((u[j0] >> 2) & 1u)
+                    | (((u[j0 + 8u] >> 2) & 1u) << 1)
+                    | (((u[j0 + 16u] >> 2) & 1u) << 2)
+                    | (((u[j0 + 24u] >> 2) & 1u) << 3);
+                uint32_t hi_n = ((u[j1] >> 2) & 1u)
+                    | (((u[j1 + 8u] >> 2) & 1u) << 1)
+                    | (((u[j1 + 16u] >> 2) & 1u) << 2)
+                    | (((u[j1 + 24u] >> 2) & 1u) << 3);
+                hr[g * 4u + k] = (uint8_t)(lo_n | (hi_n << 4));
             }
         }
     }
+}
+
+static void q3_gemm_f64_ref(
+    const uint8_t *lo2_plain, const uint8_t *hi1_plain, const uint16_t *sc,
+    const float *x, uint32_t rows, uint32_t cols, uint32_t batch,
+    float *y_ref
+) {
+    uint32_t lo_stride = cols >> 2;
+    uint32_t hi_stride = cols >> 3;
+    uint32_t n_groups = cols >> 5;
+    double *w_row = (double *)malloc((size_t)cols * sizeof(double));
+    for (uint32_t r = 0u; r < rows; r++) {
+        const uint8_t *lr = lo2_plain + (size_t)r * lo_stride;
+        const uint8_t *hr = hi1_plain + (size_t)r * hi_stride;
+        const uint16_t *sr = sc + (size_t)r * n_groups;
+        for (uint32_t g = 0u; g < n_groups; g++) {
+            double s = (double)emu_f16_to_f32(sr[g]);
+            for (uint32_t j = 0u; j < 8u; j++) {
+                uint8_t lb = lr[g * 8u + j];
+                uint8_t hb = hr[g * 4u + (j >> 1)];
+                uint32_t nib = (j & 1u) ? (uint32_t)(hb >> 4) : (uint32_t)(hb & 0x0fu);
+                uint32_t u0 = (uint32_t)(lb & 3u) | ((nib & 1u) << 2);
+                uint32_t u1 = (uint32_t)((lb >> 2) & 3u) | (((nib >> 1) & 1u) << 2);
+                uint32_t u2 = (uint32_t)((lb >> 4) & 3u) | (((nib >> 2) & 1u) << 2);
+                uint32_t u3 = (uint32_t)((lb >> 6) & 3u) | (((nib >> 3) & 1u) << 2);
+                w_row[g * 32u + j + 0u]  = ((double)u0 - 3.5) * s;
+                w_row[g * 32u + j + 8u]  = ((double)u1 - 3.5) * s;
+                w_row[g * 32u + j + 16u] = ((double)u2 - 3.5) * s;
+                w_row[g * 32u + j + 24u] = ((double)u3 - 3.5) * s;
+            }
+        }
+        for (uint32_t t = 0u; t < batch; t++) {
+            const float *xt = x + (size_t)t * cols;
+            double acc = 0.0;
+            for (uint32_t c = 0u; c < cols; c++) {
+                acc += (double)xt[c] * w_row[c];
+            }
+            y_ref[(size_t)t * rows + r] = (float)acc;
+        }
+    }
+    free(w_row);
 }
 
 static void q4_gemm_f64_ref(
@@ -222,7 +276,7 @@ static void slab_alloc_q4(
 
 static void slab_alloc_q3(
     uint8_t *slab, size_t *cursor,
-    uint32_t rows, uint32_t cols, uint64_t *rng, float sc_amp,
+    uint32_t rows, uint32_t cols, uint32_t striped, uint64_t *rng, float sc_amp,
     uint32_t *out_lo2_off, uint32_t *out_hi1_off, uint32_t *out_sc_off
 ) {
     uint32_t lo2_stride = cols >> 2;
@@ -238,7 +292,17 @@ static void slab_alloc_q3(
     size_t sc_off = *cursor;
     *cursor += (size_t)rows * n_groups * 2u;
 
-    fill_q3_matrix(slab + lo2_off, slab + hi1_off, (uint16_t *)(slab + sc_off), rows, cols, rng, sc_amp);
+    uint8_t *tmp_lo = (uint8_t *)xalloc_aligned(128u, (size_t)rows * lo2_stride);
+    uint8_t *tmp_hi = (uint8_t *)xalloc_aligned(128u, (size_t)rows * hi1_stride);
+    fill_q3_matrix(tmp_lo, tmp_hi, (uint16_t *)(slab + sc_off), rows, cols, rng, sc_amp);
+    if (striped) {
+        q3_stripe_rearrange_weights(slab + lo2_off, slab + hi1_off, tmp_lo, tmp_hi, rows, cols);
+    } else {
+        memcpy(slab + lo2_off, tmp_lo, (size_t)rows * lo2_stride);
+        memcpy(slab + hi1_off, tmp_hi, (size_t)rows * hi1_stride);
+    }
+    free(tmp_lo);
+    free(tmp_hi);
     *out_lo2_off = (uint32_t)lo2_off;
     *out_hi1_off = (uint32_t)hi1_off;
     *out_sc_off = (uint32_t)sc_off;
@@ -433,9 +497,62 @@ static int test_six_model_production_shapes_and_widths(void) {
         }
     }
 
-    if (qwen35_hmx_mat_eligible(MAT_DTYPE_Q3_G32, 0u, 2048u, 2048u, 64u) != 0) return 203;
+    if (qwen35_hmx_mat_eligible(MAT_DTYPE_Q3_G32, 0u, 2048u, 2048u, 64u) != 1) return 203;
+    if (qwen35_hmx_mat_eligible(MAT_DTYPE_Q3_G32, 0u, 2048u, 256u, 64u) != 0) return 203;
+    if (qwen35_hmx_mat_eligible(MAT_DTYPE_Q3_G32, 7u, 2048u, 2048u, 64u) != 0) return 203;
+    if (qwen35_hmx_mat_eligible(MAT_DTYPE_Q2_G32, 0u, 2048u, 2048u, 64u) != 0) return 203;
     if (qwen35_hmx_mat_eligible(MAT_DTYPE_Q4_G32, 7u, 2048u, 2048u, 64u) != 0) return 204;
     if (qwen35_hmx_mat_eligible(MAT_DTYPE_Q4_G32, 0u, 2048u, 2048u, 15u) != 0) return 205;
+
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(mat_checks) / sizeof(mat_checks[0])); i++) {
+        int ok3 = qwen35_hmx_mat_eligible(MAT_DTYPE_Q3_G32, 0u, mat_checks[i].rows, mat_checks[i].cols, mat_checks[i].batch);
+        if (ok3 != mat_checks[i].expect_ok) {
+            fprintf(stderr, "FAIL: %s Q3 eligibility got %d expected %d\n", mat_checks[i].name, ok3, mat_checks[i].expect_ok);
+            return 201;
+        }
+    }
+
+    struct {
+        const char *name;
+        uint32_t hs;
+        uint32_t inter;
+        uint32_t batch;
+        int expect_fused;
+    } fused_plans[] = {
+        { "Qwen3.5-2B",   2048u,  6144u, 128u, 1 },
+        { "Qwen3.5-4B",   2560u,  9216u, 128u, 1 },
+        { "LFM3-1.7B",    2048u,  7680u, 128u, 1 },
+        { "MiniCPM5-2B",  2048u,  6144u, 128u, 1 },
+        { "Granite-3B",   2560u,  8192u, 128u, 1 },
+        { "Granite-8B",   4096u, 12800u,  96u, 0 },
+    };
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(fused_plans) / sizeof(fused_plans[0])); i++) {
+        int elig_q4 = qwen35_hmx_mat_eligible(MAT_DTYPE_Q4_G32, 0u, fused_plans[i].inter, fused_plans[i].hs, fused_plans[i].batch)
+                   && qwen35_hmx_mat_eligible(MAT_DTYPE_Q4_G32, 0u, fused_plans[i].hs, fused_plans[i].inter, fused_plans[i].batch);
+        int elig_q3 = qwen35_hmx_mat_eligible(MAT_DTYPE_Q3_G32, 0u, fused_plans[i].inter, fused_plans[i].hs, fused_plans[i].batch)
+                   && qwen35_hmx_mat_eligible(MAT_DTYPE_Q3_G32, 0u, fused_plans[i].hs, fused_plans[i].inter, fused_plans[i].batch);
+        if (elig_q4 != fused_plans[i].expect_fused || elig_q3 != fused_plans[i].expect_fused) {
+            fprintf(stderr, "FAIL: %s fused eligibility q4=%d q3=%d expected=%d\n",
+                fused_plans[i].name, elig_q4, elig_q3, fused_plans[i].expect_fused);
+            return 202;
+        }
+        if (fused_plans[i].expect_fused) {
+            uint32_t na = (fused_plans[i].batch + 31u) >> 5;
+            uint32_t k_chunk = 0u, s_gu = 0u, s_dn = 0u, sc = 0u;
+            int planned = hmx_plan_fused_mlp_vtcm(
+                fused_plans[i].hs, fused_plans[i].inter, na, g_hmx.vtcm_bytes,
+                &k_chunk, &s_gu, &s_dn, &sc
+            );
+            if (!planned || s_gu < HMX_MIN_RING_SLOTS || s_dn < HMX_MIN_RING_SLOTS) {
+                fprintf(stderr, "FAIL: %s fused VTCM plan failed planned=%d s_gu=%u s_dn=%u\n",
+                    fused_plans[i].name, planned, s_gu, s_dn);
+                return 202;
+            }
+            printf("FUSED_PLAN %s (%ux%u B=%u): single=%u k_chunk=%u s_gu=%u s_dn=%u\n",
+                fused_plans[i].name, fused_plans[i].hs, fused_plans[i].inter, fused_plans[i].batch,
+                sc, k_chunk, s_gu, s_dn);
+        }
+    }
 
     uint32_t attn_hds[3] = { 64u, 128u, 256u };
     for (uint32_t i = 0u; i < 3u; i++) {
@@ -474,9 +591,35 @@ static int test_six_model_production_shapes_and_widths(void) {
         if (hmx_cnt[0] != 1ULL || hmx_cnt[1] != 0ULL) return 208;
         double max_abs = 0.0, rel_rms = 0.0;
         compute_diff_stats(y_hmx, y_ref, (size_t)batch * rows, &max_abs, &rel_rms);
-        printf("PROD_WIDTH [64x%u B=32 %s]: max_abs=%.5f rel_rms=%.6f\n", cols, striped ? "stripe" : "plain", max_abs, rel_rms);
+        printf("PROD_WIDTH_Q4 [64x%u B=32 %s]: max_abs=%.5f rel_rms=%.6f\n", cols, striped ? "stripe" : "plain", max_abs, rel_rms);
         if (!(rel_rms < 2.0e-3)) return 209;
-        free(mp); free(mu); free(x); free(y_hmx); free(y_ref);
+        free(mp); free(mu);
+
+        size_t lo_bytes = align_up_sz((size_t)rows * (cols >> 2), 128u);
+        size_t hi_bytes = align_up_sz((size_t)rows * (cols >> 3), 128u);
+        uint8_t *q3_lo_p = (uint8_t *)xalloc_aligned(128u, lo_bytes);
+        uint8_t *q3_hi_p = (uint8_t *)xalloc_aligned(128u, hi_bytes);
+        uint8_t *q3_lo_u = (uint8_t *)xalloc_aligned(128u, lo_bytes);
+        uint8_t *q3_hi_u = (uint8_t *)xalloc_aligned(128u, hi_bytes);
+        uint16_t *q3_sc = (uint16_t *)xalloc_aligned(128u, sc_bytes);
+        fill_q3_matrix(q3_lo_p, q3_hi_p, q3_sc, rows, cols, &rng, 0.03f);
+        if (striped) {
+            q3_stripe_rearrange_weights(q3_lo_u, q3_hi_u, q3_lo_p, q3_hi_p, rows, cols);
+        } else {
+            memcpy(q3_lo_u, q3_lo_p, lo_bytes);
+            memcpy(q3_hi_u, q3_hi_p, hi_bytes);
+        }
+        q3_gemm_f64_ref(q3_lo_p, q3_hi_p, q3_sc, x, rows, cols, batch, y_ref);
+        hmx_cnt[0] = 0ULL;
+        hmx_cnt[1] = 0ULL;
+        hmx_prepare_act_f32(x, batch, cols);
+        qwen35_prefill_mat(MAT_DTYPE_Q3_G32, striped, 0u, q3_lo_u, q3_hi_u, q3_sc, x, rows, cols, batch, y_hmx, hmx_cnt);
+        if (hmx_cnt[0] != 1ULL || hmx_cnt[1] != 0ULL) return 211;
+        compute_diff_stats(y_hmx, y_ref, (size_t)batch * rows, &max_abs, &rel_rms);
+        printf("PROD_WIDTH_Q3 [64x%u B=32 %s]: max_abs=%.5f rel_rms=%.6f\n", cols, striped ? "stripe" : "plain", max_abs, rel_rms);
+        if (!(rel_rms < 2.0e-3)) return 212;
+        free(q3_lo_p); free(q3_hi_p); free(q3_lo_u); free(q3_hi_u); free(q3_sc);
+        free(x); free(y_hmx); free(y_ref);
     }
 
     qwen35_slab_desc_t g8_sd;
@@ -620,10 +763,17 @@ static int test_qwen35_deltanet_and_gated_attn_slab(void) {
     if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) return 304;
     memset(st_hmx, 0, state_bytes);
     {
+        g_hmx_fused_job.act_kind = 99u;
+        g_hmx_fused_job.batch = 0u;
         int rc = run_qwen35_chunk(slab, slab_bytes, &sd, 0u, total_b, 10000000.0f, 10000.0f, h_in, h_hmx, st_hmx, state_bytes, stats);
         if (rc != 0 || stats[7] != 13ULL || stats[8] != 0ULL) {
             fprintf(stderr, "FAIL: Qwen3.5 HMX B=64 rc=%d ran=%llu fb=%llu (expected 13, 0)\n",
                 rc, (unsigned long long)stats[7], (unsigned long long)stats[8]);
+            return 305;
+        }
+        if (g_hmx_fused_job.act_kind != HMX_ACT_SILU || g_hmx_fused_job.batch != total_b) {
+            fprintf(stderr, "FAIL: Qwen3.5 fused SwiGLU did not run (act=%u batch=%u)\n",
+                g_hmx_fused_job.act_kind, g_hmx_fused_job.batch);
             return 305;
         }
         double max_abs = 0.0, rel_rms = 0.0;
@@ -664,13 +814,39 @@ static int test_qwen35_deltanet_and_gated_attn_slab(void) {
 
     if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) return 312;
     memset(st_tmp, 0, state_bytes);
+    g_hmx_sim_fail_after = 1;
+    {
+        int rc = run_qwen35_chunk(slab, slab_bytes, &sd, 0u, total_b, 10000000.0f, 10000.0f, h_in, h_fail_m, st_tmp, state_bytes, stats);
+        if (rc != 0 || stats[7] != 1ULL || stats[8] != 1ULL || hmx_is_ready()) return 313;
+        double max_abs = 0.0, rel_rms = 0.0;
+        compute_diff_stats(h_fail_m, h_hvx, (size_t)total_b * hs, &max_abs, &rel_rms);
+        printf("QWEN35 FORCED_STANDALONE_MAT_FAIL: rel_rms=%.6f ran=%llu fb=%llu\n",
+            rel_rms, (unsigned long long)stats[7], (unsigned long long)stats[8]);
+        if (!(rel_rms < 3.5e-2)) return 314;
+    }
+
+    if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) return 312;
+    memset(st_tmp, 0, state_bytes);
+    g_hmx_sim_fail_after = 3;
+    {
+        int rc = run_qwen35_chunk(slab, slab_bytes, &sd, 0u, total_b, 10000000.0f, 10000.0f, h_in, h_fail_m, st_tmp, state_bytes, stats);
+        if (rc != 0 || stats[7] != 3ULL || stats[8] != 1ULL || hmx_is_ready()) return 313;
+        double max_abs = 0.0, rel_rms = 0.0;
+        compute_diff_stats(h_fail_m, h_hvx, (size_t)total_b * hs, &max_abs, &rel_rms);
+        printf("QWEN35 FORCED_FUSED_GU_FAIL: rel_rms=%.6f ran=%llu fb=%llu\n",
+            rel_rms, (unsigned long long)stats[7], (unsigned long long)stats[8]);
+        if (!(rel_rms < 3.5e-2)) return 314;
+    }
+
+    if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) return 312;
+    memset(st_tmp, 0, state_bytes);
     g_hmx_sim_fail_after = 4;
     {
         int rc = run_qwen35_chunk(slab, slab_bytes, &sd, 0u, total_b, 10000000.0f, 10000.0f, h_in, h_fail_m, st_tmp, state_bytes, stats);
-        if (rc != 0 || stats[7] != 4ULL || stats[8] != 1ULL || hmx_is_ready()) return 313;
+        if (rc != 0 || stats[7] != 3ULL || stats[8] != 1ULL || hmx_is_ready()) return 313;
         double max_abs = 0.0, rel_rms = 0.0;
         compute_diff_stats(h_fail_m, h_hvx, (size_t)total_b * hs, &max_abs, &rel_rms);
-        printf("QWEN35 FORCED_MAT_FAIL: rel_rms=%.6f ran=%llu fb=%llu\n",
+        printf("QWEN35 FORCED_FUSED_DN_FAIL: rel_rms=%.6f ran=%llu fb=%llu\n",
             rel_rms, (unsigned long long)stats[7], (unsigned long long)stats[8]);
         if (!(rel_rms < 3.5e-2)) return 314;
     }
@@ -873,12 +1049,14 @@ static int test_minicpm5_and_granite_gqa_mixed_q3_and_f16kv(void) {
                 slab_alloc_q4(slab, &cursor, hs, inter, 0u, &rng, 0.025f, &L->ffn_down_qs_off, &L->ffn_down_sc_off);
             } else {
                 L->mat_dtypes = (1u << (MAT_STRIPE_BIT_BASE + 0u))
+                              | (1u << (MAT_STRIPE_BIT_BASE + 4u))
+                              | (1u << (MAT_STRIPE_BIT_BASE + 5u))
                               | (MAT_DTYPE_Q3_G32 << (4u * 2u))
                               | (MAT_DTYPE_Q3_G32 << (5u * 2u))
                               | (MAT_DTYPE_Q3_G32 << (6u * 2u));
-                slab_alloc_q3(slab, &cursor, inter, hs, &rng, 0.025f, &L->ffn_gate_qs_off, &L->ffn_gate_hi_off, &L->ffn_gate_sc_off);
-                slab_alloc_q3(slab, &cursor, inter, hs, &rng, 0.025f, &L->ffn_up_qs_off, &L->ffn_up_hi_off, &L->ffn_up_sc_off);
-                slab_alloc_q3(slab, &cursor, hs, inter, &rng, 0.025f, &L->ffn_down_qs_off, &L->ffn_down_hi_off, &L->ffn_down_sc_off);
+                slab_alloc_q3(slab, &cursor, inter, hs, 1u, &rng, 0.025f, &L->ffn_gate_qs_off, &L->ffn_gate_hi_off, &L->ffn_gate_sc_off);
+                slab_alloc_q3(slab, &cursor, inter, hs, 1u, &rng, 0.025f, &L->ffn_up_qs_off, &L->ffn_up_hi_off, &L->ffn_up_sc_off);
+                slab_alloc_q3(slab, &cursor, hs, inter, 0u, &rng, 0.025f, &L->ffn_down_qs_off, &L->ffn_down_hi_off, &L->ffn_down_sc_off);
             }
             size_t kv_tb = align_up_sz(kv_q8_tensor_bytes(n_kv, kv_cap, hd), 128u);
             st_cursor = align_up_sz(st_cursor, 128u);
@@ -900,10 +1078,18 @@ static int test_minicpm5_and_granite_gqa_mixed_q3_and_f16kv(void) {
 
         if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) return 504;
         memset(st, 0, state_bytes);
+        g_hmx_fused_job.act_kind = 99u;
+        g_hmx_fused_job.gate_dtype = 99u;
+        g_hmx_fused_job.batch = 0u;
         int rc = run_qwen35_chunk(slab, slab_bytes, &sd, 0u, total_b, 10000.0f, 10000.0f, h_in, h_hmx, st, state_bytes, stats);
-        if (rc != 0 || stats[7] != 11ULL || stats[8] != 0ULL) {
-            fprintf(stderr, "FAIL: MiniCPM5 G=8 mixed-Q3 expected ran=11 fb=0, got rc=%d ran=%llu fb=%llu\n",
+        if (rc != 0 || stats[7] != 14ULL || stats[8] != 0ULL) {
+            fprintf(stderr, "FAIL: MiniCPM5 G=8 mixed-Q3 expected ran=14 fb=0, got rc=%d ran=%llu fb=%llu\n",
                 rc, (unsigned long long)stats[7], (unsigned long long)stats[8]);
+            return 505;
+        }
+        if (g_hmx_fused_job.act_kind != HMX_ACT_SILU || g_hmx_fused_job.gate_dtype != MAT_DTYPE_Q3_G32 || g_hmx_fused_job.batch != total_b) {
+            fprintf(stderr, "FAIL: MiniCPM5 L1 Q3 fused SwiGLU did not run (act=%u dt=%u b=%u)\n",
+                g_hmx_fused_job.act_kind, g_hmx_fused_job.gate_dtype, g_hmx_fused_job.batch);
             return 505;
         }
         double max_abs = 0.0, rel_rms = 0.0;
@@ -1490,6 +1676,358 @@ static int test_lfm3_sw_slack_cross_window_decode_and_rollback(void) {
     return 0;
 }
 
+static void mat_gemm_f64_ref_any(
+    uint32_t dtype,
+    const uint8_t *qs_plain, const uint8_t *hi_plain, const uint16_t *sc,
+    const float *x, uint32_t rows, uint32_t cols, uint32_t batch,
+    float *y_ref
+) {
+    if (dtype == MAT_DTYPE_Q3_G32) {
+        q3_gemm_f64_ref(qs_plain, hi_plain, sc, x, rows, cols, batch, y_ref);
+    } else {
+        q4_gemm_f64_ref(qs_plain, sc, x, rows, cols, batch, y_ref);
+    }
+}
+
+static int test_fused_swiglu_q4_q3m_and_fallbacks(void) {
+    uint64_t rng = 0x51C10F05ED031234ULL;
+    uint64_t init_out[6] = {0};
+    uint64_t stats[13] = {0};
+
+    if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) return 700;
+
+    {
+        struct {
+            const char *name;
+            uint32_t g_dt, u_dt, d_dt;
+            uint32_t g_st, u_st, d_st;
+            uint32_t vtcm_override;
+        } cases[] = {
+            { "Q4_stripe_single",      MAT_DTYPE_Q4_G32, MAT_DTYPE_Q4_G32, MAT_DTYPE_Q4_G32, 1u, 1u, 1u, 0u },
+            { "Q4_LFM3_down_plain",    MAT_DTYPE_Q4_G32, MAT_DTYPE_Q4_G32, MAT_DTYPE_Q4_G32, 1u, 1u, 0u, 0u },
+            { "Q3_stripe_single",      MAT_DTYPE_Q3_G32, MAT_DTYPE_Q3_G32, MAT_DTYPE_Q3_G32, 1u, 1u, 1u, 0u },
+            { "Q3_LFM3_down_plain",    MAT_DTYPE_Q3_G32, MAT_DTYPE_Q3_G32, MAT_DTYPE_Q3_G32, 1u, 1u, 0u, 0u },
+            { "Q3_stripe_multichunk",  MAT_DTYPE_Q3_G32, MAT_DTYPE_Q3_G32, MAT_DTYPE_Q3_G32, 1u, 1u, 1u, 192u * HMX_TILE_BYTES },
+            { "Mixed_Q3Q4Q3",          MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, MAT_DTYPE_Q3_G32, 1u, 1u, 0u, 0u },
+        };
+        const uint32_t hs = 512u, inter = 1536u, batch = 32u;
+        float *x = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+        float *g_ref = (float *)xalloc_aligned(128u, (size_t)batch * inter * 4u);
+        float *u_ref = (float *)xalloc_aligned(128u, (size_t)batch * inter * 4u);
+        float *y_ref = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+        float *y_hmx = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+        for (size_t i = 0u; i < (size_t)batch * hs; i++) x[i] = rng_f32(&rng, 1.0f);
+
+        for (uint32_t ci = 0u; ci < (uint32_t)(sizeof(cases) / sizeof(cases[0])); ci++) {
+            uint32_t dts[3] = { cases[ci].g_dt, cases[ci].u_dt, cases[ci].d_dt };
+            uint32_t sts[3] = { cases[ci].g_st, cases[ci].u_st, cases[ci].d_st };
+            uint32_t rs[3]  = { inter, inter, hs };
+            uint32_t cs[3]  = { hs, hs, inter };
+            uint8_t *qp[3] = {0}, *hp[3] = {0}, *qu[3] = {0}, *hu[3] = {0};
+            uint16_t *sc[3] = {0};
+            for (uint32_t m = 0u; m < 3u; m++) {
+                size_t sc_b = align_up_sz((size_t)rs[m] * (cs[m] >> 5) * 2u, 128u);
+                sc[m] = (uint16_t *)xalloc_aligned(128u, sc_b);
+                if (dts[m] == MAT_DTYPE_Q3_G32) {
+                    size_t lo_b = align_up_sz((size_t)rs[m] * (cs[m] >> 2), 128u);
+                    size_t hi_b = align_up_sz((size_t)rs[m] * (cs[m] >> 3), 128u);
+                    qp[m] = (uint8_t *)xalloc_aligned(128u, lo_b);
+                    hp[m] = (uint8_t *)xalloc_aligned(128u, hi_b);
+                    qu[m] = (uint8_t *)xalloc_aligned(128u, lo_b);
+                    hu[m] = (uint8_t *)xalloc_aligned(128u, hi_b);
+                    fill_q3_matrix(qp[m], hp[m], sc[m], rs[m], cs[m], &rng, 0.03f);
+                    if (sts[m]) {
+                        q3_stripe_rearrange_weights(qu[m], hu[m], qp[m], hp[m], rs[m], cs[m]);
+                    } else {
+                        memcpy(qu[m], qp[m], lo_b);
+                        memcpy(hu[m], hp[m], hi_b);
+                    }
+                } else {
+                    size_t q_b = align_up_sz((size_t)rs[m] * (cs[m] >> 1), 128u);
+                    qp[m] = (uint8_t *)xalloc_aligned(128u, q_b);
+                    qu[m] = (uint8_t *)xalloc_aligned(128u, q_b);
+                    fill_q4_matrix(qp[m], sc[m], rs[m], cs[m], &rng, 0.03f);
+                    if (sts[m]) {
+                        stripe_q4_rows(qp[m], qu[m], rs[m], cs[m]);
+                    } else {
+                        memcpy(qu[m], qp[m], q_b);
+                    }
+                }
+            }
+
+            mat_gemm_f64_ref_any(dts[0], qp[0], hp[0], sc[0], x, inter, hs, batch, g_ref);
+            mat_gemm_f64_ref_any(dts[1], qp[1], hp[1], sc[1], x, inter, hs, batch, u_ref);
+            for (size_t i = 0u; i < (size_t)batch * inter; i++) {
+                double gv = (double)g_ref[i];
+                g_ref[i] = (float)((gv / (1.0 + exp(-gv))) * (double)u_ref[i]);
+            }
+            mat_gemm_f64_ref_any(dts[2], qp[2], hp[2], sc[2], g_ref, hs, inter, batch, y_ref);
+
+            uint32_t saved_vtcm = g_hmx.vtcm_bytes;
+            if (cases[ci].vtcm_override) g_hmx.vtcm_bytes = cases[ci].vtcm_override;
+            int ok = dispatch_hmx_fused_mlp_b(
+                x, HMX_ACT_SILU,
+                dts[0], qu[0], hu[0], sc[0], sts[0],
+                dts[1], qu[1], hu[1], sc[1], sts[1],
+                dts[2], qu[2], hu[2], sc[2], sts[2],
+                hs, inter, batch, y_hmx, NULL, NULL, NULL
+            );
+            g_hmx.vtcm_bytes = saved_vtcm;
+            if (!ok) {
+                fprintf(stderr, "FAIL: fused SwiGLU case %s returned 0\n", cases[ci].name);
+                return 701;
+            }
+            double max_abs = 0.0, rel_rms = 0.0;
+            compute_diff_stats(y_hmx, y_ref, (size_t)batch * hs, &max_abs, &rel_rms);
+            printf("FUSED_SWIGLU_DIRECT [%s 512x1536 B=32]: max_abs=%.5f rel_rms=%.6f\n",
+                cases[ci].name, max_abs, rel_rms);
+            if (!(rel_rms < 5.0e-3)) return 702;
+
+            for (uint32_t m = 0u; m < 3u; m++) {
+                free(qp[m]); free(hp[m]); free(qu[m]); free(hu[m]); free(sc[m]);
+            }
+        }
+        free(x); free(g_ref); free(u_ref); free(y_ref); free(y_hmx);
+    }
+
+    {
+        const uint32_t hs = 512u, inter = 1536u, n_heads = 4u, n_kv = 2u, hd = 128u;
+        const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd, sw = 16u, sw_cap = sw + HMX_MAX_BATCH, kv_cap = 256u;
+        const uint32_t total_b = 32u, conv_k = 7u;
+        uint8_t *slab = (uint8_t *)xalloc_aligned(128u, 16u * 1024u * 1024u);
+        size_t cursor = 0u, st_cursor = 0u;
+
+        qwen35_slab_desc_t sd;
+        memset(&sd, 0, sizeof(sd));
+        sd.num_layers = 3u;
+        sd.hidden_size = hs;
+        sd.intermediate_size = inter;
+        sd.num_heads = n_heads;
+        sd.num_kv_heads = n_kv;
+        sd.head_dim = hd;
+        sd.rotary_dim = 64u;
+        sd.kv_capacity = kv_cap;
+        sd.rms_norm_eps = 1e-6f;
+        sd.attention_scale = 1.0f / sqrtf((float)hd);
+        sd.flags = QWEN35_SLAB_FLAG_QK_NORM | QWEN35_SLAB_FLAG_SANDWICH_NORM
+                 | QWEN35_SLAB_FLAG_HEAD_GATE | QWEN35_SLAB_FLAG_DUAL_ROPE | QWEN35_SLAB_FLAG_KV_Q8;
+        sd.conv_kernel = conv_k;
+        sd.sliding_window = sw;
+        sd.sw_kv_capacity = sw_cap;
+
+        uint32_t q3_all_ffn = (MAT_DTYPE_Q3_G32 << (4u * 2u))
+                            | (MAT_DTYPE_Q3_G32 << (5u * 2u))
+                            | (MAT_DTYPE_Q3_G32 << (6u * 2u))
+                            | (1u << (MAT_STRIPE_BIT_BASE + 4u))
+                            | (1u << (MAT_STRIPE_BIT_BASE + 5u));
+
+        for (uint32_t li = 0u; li < 3u; li++) {
+            qwen35_layer_desc_t *L = &sd.layers[li];
+            L->layer_idx = li;
+            L->attn_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hs, &rng, 1.0f, 0.1f);
+            L->post_attn_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hs, &rng, 1.0f, 0.1f);
+            L->post_op_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hs, &rng, 1.0f, 0.1f);
+            L->post_ffn_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hs, &rng, 1.0f, 0.1f);
+            if (li == 0u) {
+                L->is_full_attn = QWEN35_LAYER_SHORTCONV;
+                L->mat_dtypes = q3_all_ffn
+                              | (MAT_DTYPE_Q3_G32 << (0u * 2u))
+                              | (MAT_DTYPE_Q3_G32 << (3u * 2u))
+                              | (1u << (MAT_STRIPE_BIT_BASE + 0u));
+                slab_alloc_q3(slab, &cursor, 3u * hs, hs, 1u, &rng, 0.025f, &L->qkv_qs_off, &L->qkv_hi_off, &L->qkv_sc_off);
+                slab_alloc_q3(slab, &cursor, hs, hs, 0u, &rng, 0.025f, &L->ssm_out_qs_off, &L->ssm_out_hi_off, &L->ssm_out_sc_off);
+                L->ssm_conv1d_off = (uint32_t)slab_alloc_f32(slab, &cursor, conv_k * hs, &rng, 0.0f, 0.2f);
+                st_cursor = align_up_sz(st_cursor, 128u);
+                L->state_conv_off = (uint32_t)st_cursor;
+                st_cursor += (size_t)(conv_k - 1u) * hs * 4u;
+            } else {
+                uint32_t is_sw = (li == 2u) ? 1u : 0u;
+                L->is_full_attn = is_sw ? QWEN35_LAYER_SLIDING_ATTN : QWEN35_LAYER_FULL_ATTN;
+                L->mat_dtypes = q3_all_ffn
+                              | (MAT_DTYPE_Q3_G32 << (0u * 2u))
+                              | (MAT_DTYPE_Q3_G32 << (1u * 2u))
+                              | (MAT_DTYPE_Q3_G32 << (2u * 2u))
+                              | (MAT_DTYPE_Q3_G32 << (3u * 2u))
+                              | (1u << (MAT_STRIPE_BIT_BASE + 0u))
+                              | (1u << (MAT_STRIPE_BIT_BASE + 3u));
+                L->q_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hd, &rng, 1.0f, 0.1f);
+                L->k_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hd, &rng, 1.0f, 0.1f);
+                L->head_gate_f32_off = (uint32_t)slab_alloc_f32(slab, &cursor, n_heads * hs, &rng, 0.0f, 0.08f);
+                slab_alloc_q3(slab, &cursor, q_dim, hs, 1u, &rng, 0.025f, &L->q_qs_off, &L->q_hi_off, &L->q_sc_off);
+                slab_alloc_q3(slab, &cursor, kv_dim, hs, 0u, &rng, 0.025f, &L->k_qs_off, &L->k_hi_off, &L->k_sc_off);
+                slab_alloc_q3(slab, &cursor, kv_dim, hs, 0u, &rng, 0.025f, &L->v_qs_off, &L->v_hi_off, &L->v_sc_off);
+                slab_alloc_q3(slab, &cursor, hs, q_dim, 1u, &rng, 0.025f, &L->o_qs_off, &L->o_hi_off, &L->o_sc_off);
+                uint32_t cap = is_sw ? sw_cap : kv_cap;
+                size_t kv_tb = align_up_sz(kv_q8_tensor_bytes(n_kv, cap, hd), 128u);
+                st_cursor = align_up_sz(st_cursor, 128u);
+                L->kv_k_off = (uint32_t)st_cursor; st_cursor += kv_tb;
+                L->kv_v_off = (uint32_t)st_cursor; st_cursor += kv_tb;
+            }
+            slab_alloc_q3(slab, &cursor, inter, hs, 1u, &rng, 0.025f, &L->ffn_gate_qs_off, &L->ffn_gate_hi_off, &L->ffn_gate_sc_off);
+            slab_alloc_q3(slab, &cursor, inter, hs, 1u, &rng, 0.025f, &L->ffn_up_qs_off, &L->ffn_up_hi_off, &L->ffn_up_sc_off);
+            slab_alloc_q3(slab, &cursor, hs, inter, 0u, &rng, 0.025f, &L->ffn_down_qs_off, &L->ffn_down_hi_off, &L->ffn_down_sc_off);
+        }
+        size_t slab_bytes = align_up_sz(cursor, 128u);
+        size_t state_bytes = align_up_sz(st_cursor, 128u);
+        float *h_in  = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
+        float *h_hvx = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
+        float *h_hmx = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
+        float *h_alt = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
+        uint8_t *st  = (uint8_t *)xalloc_aligned(128u, state_bytes);
+        for (size_t i = 0u; i < (size_t)total_b * hs; i++) h_in[i] = rng_f32(&rng, 1.0f);
+
+        if (call_op_init(4u, 8u * 1024u * 1024u, 0u, init_out) != 0) return 710;
+        memset(st, 0, state_bytes);
+        for (uint32_t p = 0u; p < total_b; p += 32u) {
+            if (run_qwen35_chunk(slab, slab_bytes, &sd, p, 32u, 1000000.0f, 10000.0f, h_in, h_hvx, st, state_bytes, stats) != 0) return 711;
+            if (stats[7] != 0ULL || stats[8] != 0ULL) return 711;
+        }
+
+        if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) return 712;
+        memset(st, 0, state_bytes);
+        g_hmx_fused_job.act_kind = 99u;
+        g_hmx_fused_job.gate_dtype = 99u;
+        g_hmx_fused_job.batch = 0u;
+        g_hmx_attn_job.batch = 0u;
+        int rc = run_qwen35_chunk(slab, slab_bytes, &sd, 0u, total_b, 1000000.0f, 10000.0f, h_in, h_hmx, st, state_bytes, stats);
+        if (rc != 0 || stats[7] != 19ULL || stats[8] != 0ULL) {
+            fprintf(stderr, "FAIL: LFM3 q3m expected ran=19 fb=0 got rc=%d ran=%llu fb=%llu\n",
+                rc, (unsigned long long)stats[7], (unsigned long long)stats[8]);
+            return 713;
+        }
+        if (g_hmx_fused_job.act_kind != HMX_ACT_SILU || g_hmx_fused_job.gate_dtype != MAT_DTYPE_Q3_G32 || g_hmx_fused_job.batch != total_b) return 714;
+        if (g_hmx_attn_job.batch != total_b) return 714;
+        double max_abs = 0.0, rel_rms = 0.0;
+        compute_diff_stats(h_hmx, h_hvx, (size_t)total_b * hs, &max_abs, &rel_rms);
+        printf("LFM3_Q3M_FULL HMX_B32 vs HVX_B32: rel_rms=%.6f ran=%llu fb=%llu\n",
+            rel_rms, (unsigned long long)stats[7], (unsigned long long)stats[8]);
+        if (!(rel_rms < 3.5e-2)) return 715;
+
+        uint32_t saved_vtcm = g_hmx.vtcm_bytes;
+        g_hmx.vtcm_bytes = 180u * HMX_TILE_BYTES;
+        g_hmx.attn_enabled = 0u;
+        g_hmx_fused_job.batch = 0u;
+        memset(st, 0, state_bytes);
+        rc = run_qwen35_chunk(slab, slab_bytes, &sd, 0u, total_b, 1000000.0f, 10000.0f, h_in, h_alt, st, state_bytes, stats);
+        g_hmx.vtcm_bytes = saved_vtcm;
+        g_hmx.attn_enabled = 1u;
+        if (rc != 0 || stats[7] != 19ULL || stats[8] != 0ULL || !hmx_is_ready() || g_hmx_fused_job.batch != 0u) {
+            fprintf(stderr, "FAIL: non-fatal fused VTCM decline rc=%d ran=%llu fb=%llu ready=%d fused_b=%u\n",
+                rc, (unsigned long long)stats[7], (unsigned long long)stats[8], hmx_is_ready(), g_hmx_fused_job.batch);
+            return 716;
+        }
+        compute_diff_stats(h_alt, h_hvx, (size_t)total_b * hs, &max_abs, &rel_rms);
+        printf("LFM3_Q3M NONFATAL_FUSED_DECLINE -> UNFUSED_HMX: rel_rms=%.6f ran=%llu fb=%llu ready=%d\n",
+            rel_rms, (unsigned long long)stats[7], (unsigned long long)stats[8], hmx_is_ready());
+        if (!(rel_rms < 3.5e-2)) return 717;
+
+        for (int fail_stage = 0; fail_stage < 2; fail_stage++) {
+            if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) return 718;
+            memset(st, 0, state_bytes);
+            g_hmx_sim_fail_after = 2 + fail_stage;
+            rc = run_qwen35_chunk(slab, slab_bytes, &sd, 0u, total_b, 1000000.0f, 10000.0f, h_in, h_alt, st, state_bytes, stats);
+            if (rc != 0 || stats[7] != 2ULL || stats[8] != 1ULL || hmx_is_ready()) {
+                fprintf(stderr, "FAIL: LFM3 Q3 fused fail stage=%d rc=%d ran=%llu fb=%llu ready=%d\n",
+                    fail_stage, rc, (unsigned long long)stats[7], (unsigned long long)stats[8], hmx_is_ready());
+                return 719;
+            }
+            compute_diff_stats(h_alt, h_hvx, (size_t)total_b * hs, &max_abs, &rel_rms);
+            printf("LFM3_Q3M FORCED_FUSED_%s_FAIL: rel_rms=%.6f ran=%llu fb=%llu\n",
+                fail_stage == 0 ? "GU" : "DN", rel_rms, (unsigned long long)stats[7], (unsigned long long)stats[8]);
+            if (!(rel_rms < 4.0e-2)) return 720;
+        }
+
+        memset(st, 0, state_bytes);
+        rc = run_qwen35_chunk(slab, slab_bytes, &sd, 0u, total_b, 1000000.0f, 10000.0f, h_in, h_alt, st, state_bytes, stats);
+        if (rc != 0 || stats[7] != 0ULL || stats[8] != 0ULL || hmx_is_ready()) return 721;
+        compute_diff_stats(h_alt, h_hvx, (size_t)total_b * hs, &max_abs, &rel_rms);
+        printf("LFM3_Q3M POST_FAIL_HVX vs HVX_B32: max_abs=%.7f rel_rms=%.7f\n", max_abs, rel_rms);
+        if (max_abs != 0.0) return 722;
+
+        free(slab); free(h_in); free(h_hvx); free(h_hmx); free(h_alt); free(st);
+    }
+
+    {
+        const uint32_t hs = 512u, inter = 768u, n_heads = 16u, n_kv = 4u, hd = 128u;
+        const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd, kv_cap = 128u, total_b = 48u;
+        uint8_t *slab = (uint8_t *)xalloc_aligned(128u, 16u * 1024u * 1024u);
+        size_t cursor = 0u;
+
+        qwen35_slab_desc_t sd;
+        memset(&sd, 0, sizeof(sd));
+        sd.num_layers = 1u;
+        sd.hidden_size = hs;
+        sd.intermediate_size = inter;
+        sd.num_heads = n_heads;
+        sd.num_kv_heads = n_kv;
+        sd.head_dim = hd;
+        sd.rotary_dim = 128u;
+        sd.kv_capacity = kv_cap;
+        sd.rms_norm_eps = 1e-6f;
+        sd.attention_scale = 1.0f / 128.0f;
+        sd.flags = QWEN35_SLAB_FLAG_KV_Q8;
+
+        qwen35_layer_desc_t *L = &sd.layers[0];
+        L->layer_idx = 0u;
+        L->is_full_attn = QWEN35_LAYER_FULL_ATTN;
+        L->mat_dtypes = (MAT_DTYPE_Q3_G32 << (0u * 2u))
+                      | (MAT_DTYPE_Q3_G32 << (1u * 2u))
+                      | (MAT_DTYPE_Q3_G32 << (2u * 2u))
+                      | (MAT_DTYPE_Q3_G32 << (3u * 2u))
+                      | (MAT_DTYPE_Q3_G32 << (4u * 2u))
+                      | (MAT_DTYPE_Q3_G32 << (5u * 2u))
+                      | (MAT_DTYPE_Q3_G32 << (6u * 2u))
+                      | (1u << (MAT_STRIPE_BIT_BASE + 0u))
+                      | (1u << (MAT_STRIPE_BIT_BASE + 3u))
+                      | (1u << (MAT_STRIPE_BIT_BASE + 4u))
+                      | (1u << (MAT_STRIPE_BIT_BASE + 5u));
+        L->attn_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hs, &rng, 1.0f, 0.1f);
+        L->post_attn_norm_off = (uint32_t)slab_alloc_f32(slab, &cursor, hs, &rng, 1.0f, 0.1f);
+        slab_alloc_q3(slab, &cursor, q_dim, hs, 1u, &rng, 0.025f, &L->q_qs_off, &L->q_hi_off, &L->q_sc_off);
+        slab_alloc_q3(slab, &cursor, kv_dim, hs, 0u, &rng, 0.025f, &L->k_qs_off, &L->k_hi_off, &L->k_sc_off);
+        slab_alloc_q3(slab, &cursor, kv_dim, hs, 0u, &rng, 0.025f, &L->v_qs_off, &L->v_hi_off, &L->v_sc_off);
+        slab_alloc_q3(slab, &cursor, hs, q_dim, 1u, &rng, 0.025f, &L->o_qs_off, &L->o_hi_off, &L->o_sc_off);
+        slab_alloc_q3(slab, &cursor, inter, hs, 1u, &rng, 0.025f, &L->ffn_gate_qs_off, &L->ffn_gate_hi_off, &L->ffn_gate_sc_off);
+        slab_alloc_q3(slab, &cursor, inter, hs, 1u, &rng, 0.025f, &L->ffn_up_qs_off, &L->ffn_up_hi_off, &L->ffn_up_sc_off);
+        slab_alloc_q3(slab, &cursor, hs, inter, 0u, &rng, 0.025f, &L->ffn_down_qs_off, &L->ffn_down_hi_off, &L->ffn_down_sc_off);
+        size_t slab_bytes = align_up_sz(cursor, 128u);
+        size_t kv_tb = align_up_sz(kv_q8_tensor_bytes(n_kv, kv_cap, hd), 128u);
+        L->kv_k_off = 0u;
+        L->kv_v_off = (uint32_t)kv_tb;
+        size_t state_bytes = 2u * kv_tb;
+
+        float *h_in  = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
+        float *h_hvx = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
+        float *h_hmx = (float *)xalloc_aligned(128u, (size_t)total_b * hs * 4u);
+        uint8_t *st  = (uint8_t *)xalloc_aligned(128u, state_bytes);
+        for (size_t i = 0u; i < (size_t)total_b * hs; i++) h_in[i] = rng_f32(&rng, 1.0f);
+
+        if (call_op_init(4u, 8u * 1024u * 1024u, 0u, init_out) != 0) return 730;
+        memset(st, 0, state_bytes);
+        if (run_qwen35_chunk(slab, slab_bytes, &sd, 0u, 32u, 10000.0f, 10000.0f, h_in, h_hvx, st, state_bytes, stats) != 0) return 731;
+        if (run_qwen35_chunk(slab, slab_bytes, &sd, 32u, 16u, 10000.0f, 10000.0f, h_in, h_hvx, st, state_bytes, stats) != 0) return 731;
+
+        if (call_op_init(4u, 8u * 1024u * 1024u, 1u, init_out) != 0 || !hmx_is_ready()) return 732;
+        memset(st, 0, state_bytes);
+        g_hmx_fused_job.batch = 0u;
+        int rc = run_qwen35_chunk(slab, slab_bytes, &sd, 0u, total_b, 10000.0f, 10000.0f, h_in, h_hmx, st, state_bytes, stats);
+        if (rc != 0 || stats[7] != 6ULL || stats[8] != 0ULL || !hmx_is_ready() || g_hmx_fused_job.batch != 0u) {
+            fprintf(stderr, "FAIL: Granite-8B-style down-ineligible fallback rc=%d ran=%llu fb=%llu ready=%d fused_b=%u\n",
+                rc, (unsigned long long)stats[7], (unsigned long long)stats[8], hmx_is_ready(), g_hmx_fused_job.batch);
+            return 733;
+        }
+        double max_abs = 0.0, rel_rms = 0.0;
+        compute_diff_stats(h_hmx, h_hvx, (size_t)total_b * hs, &max_abs, &rel_rms);
+        printf("GRANITE8B_STYLE_DOWN_DECLINE Q3M B=48: rel_rms=%.6f ran=%llu fb=%llu ready=%d\n",
+            rel_rms, (unsigned long long)stats[7], (unsigned long long)stats[8], hmx_is_ready());
+        if (!(rel_rms < 3.5e-2)) return 734;
+
+        free(slab); free(h_in); free(h_hvx); free(h_hmx); free(st);
+    }
+
+    return 0;
+}
+
 int main(void) {
     int rc;
     if ((rc = test_helpers_vs_f64_ref()) != 0) {
@@ -1514,6 +2052,10 @@ int main(void) {
     }
     if ((rc = test_lfm3_sw_slack_cross_window_decode_and_rollback()) != 0) {
         fprintf(stderr, "FAIL test_lfm3_sw_slack_cross_window_decode_and_rollback rc=%d\n", rc);
+        return rc;
+    }
+    if ((rc = test_fused_swiglu_q4_q3m_and_fallbacks()) != 0) {
+        fprintf(stderr, "FAIL test_fused_swiglu_q4_q3m_and_fallbacks rc=%d\n", rc);
         return rc;
     }
     op_shutdown();

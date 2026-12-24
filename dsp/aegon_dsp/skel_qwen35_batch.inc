@@ -406,10 +406,7 @@ static int run_qwen35_slab_batch_body(
 static inline int qwen35_hmx_mat_eligible(
     uint32_t dtype, uint32_t had_log2, uint32_t rows, uint32_t cols, uint32_t batch
 ) {
-    return (dtype == MAT_DTYPE_Q4_G32)
-        && (had_log2 == 0u)
-        && (batch >= HMX_PREFILL_MIN_B)
-        && hmx_can_handle(rows, cols, batch);
+    return hmx_mat_eligible(dtype, had_log2, rows, cols, batch);
 }
 
 static __attribute__((noinline)) void qwen35_prefill_mat(
@@ -419,7 +416,7 @@ static __attribute__((noinline)) void qwen35_prefill_mat(
     uint64_t hmx_counts[2]
 ) {
     if (qwen35_hmx_mat_eligible(dtype, had_log2, rows, cols, batch)) {
-        if (dispatch_q4_hmx_gemm_b(qs, sc, rows, cols, batch, out, striped)) {
+        if (dispatch_hmx_mat_gemm_b(dtype, qs, hi, sc, rows, cols, batch, out, striped)) {
             hmx_counts[0]++;
             return;
         }
@@ -933,19 +930,39 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             eps, 1.0f, batch, hs, 0u, 0u
         );
 
+        int mlp_fused_ok = 0;
         if (qwen35_hmx_mat_eligible(gate_dt, gu_had, inter, hs, batch)
-            || qwen35_hmx_mat_eligible(up_dt, gu_had, inter, hs, batch)) {
-            hmx_prepare_act_f32(norm_b, batch, hs);
+            && qwen35_hmx_mat_eligible(up_dt, gu_had, inter, hs, batch)
+            && qwen35_hmx_mat_eligible(down_dt, dn_had, hs, inter, batch)) {
+            if (dispatch_hmx_fused_mlp_b(
+                    norm_b, HMX_ACT_SILU,
+                    gate_dt, slab + L->ffn_gate_qs_off, slab + L->ffn_gate_hi_off, (const uint16_t *)(slab + L->ffn_gate_sc_off), gate_st,
+                    up_dt,   slab + L->ffn_up_qs_off,   slab + L->ffn_up_hi_off,   (const uint16_t *)(slab + L->ffn_up_sc_off),   up_st,
+                    down_dt, slab + L->ffn_down_qs_off, slab + L->ffn_down_hi_off, (const uint16_t *)(slab + L->ffn_down_sc_off), down_st,
+                    hs, inter, batch, mlp_o_b,
+                    NULL, NULL, NULL)) {
+                hmx_counts[0] += 3u;
+                mlp_fused_ok = 1;
+            } else if (!hmx_is_ready()) {
+                hmx_release_op_lock();
+                hmx_counts[1]++;
+            }
         }
-        qwen35_prefill_mat(gate_dt, gate_st, gu_had, slab + L->ffn_gate_qs_off, slab + L->ffn_gate_hi_off, (const uint16_t *)(slab + L->ffn_gate_sc_off), norm_b, inter, hs, batch, mlp_gate_b, hmx_counts);
-        qwen35_prefill_mat(up_dt,   up_st,   gu_had, slab + L->ffn_up_qs_off,   slab + L->ffn_up_hi_off,   (const uint16_t *)(slab + L->ffn_up_sc_off),   norm_b, inter, hs, batch, mlp_up_b,   hmx_counts);
+        if (!mlp_fused_ok) {
+            if (qwen35_hmx_mat_eligible(gate_dt, gu_had, inter, hs, batch)
+                || qwen35_hmx_mat_eligible(up_dt, gu_had, inter, hs, batch)) {
+                hmx_prepare_act_f32(norm_b, batch, hs);
+            }
+            qwen35_prefill_mat(gate_dt, gate_st, gu_had, slab + L->ffn_gate_qs_off, slab + L->ffn_gate_hi_off, (const uint16_t *)(slab + L->ffn_gate_sc_off), norm_b, inter, hs, batch, mlp_gate_b, hmx_counts);
+            qwen35_prefill_mat(up_dt,   up_st,   gu_had, slab + L->ffn_up_qs_off,   slab + L->ffn_up_hi_off,   (const uint16_t *)(slab + L->ffn_up_sc_off),   norm_b, inter, hs, batch, mlp_up_b,   hmx_counts);
 
-        qwen35_swiglu_f32_b_inplace(mlp_gate_b, mlp_up_b, batch, inter);
+            qwen35_swiglu_f32_b_inplace(mlp_gate_b, mlp_up_b, batch, inter);
 
-        if (qwen35_hmx_mat_eligible(down_dt, dn_had, hs, inter, batch)) {
-            hmx_prepare_act_f32(mlp_gate_b, batch, inter);
+            if (qwen35_hmx_mat_eligible(down_dt, dn_had, hs, inter, batch)) {
+                hmx_prepare_act_f32(mlp_gate_b, batch, inter);
+            }
+            qwen35_prefill_mat(down_dt, down_st, dn_had, slab + L->ffn_down_qs_off, slab + L->ffn_down_hi_off, (const uint16_t *)(slab + L->ffn_down_sc_off), mlp_gate_b, hs, inter, batch, mlp_o_b, hmx_counts);
         }
-        qwen35_prefill_mat(down_dt, down_st, dn_had, slab + L->ffn_down_qs_off, slab + L->ffn_down_hi_off, (const uint16_t *)(slab + L->ffn_down_sc_off), mlp_gate_b, hs, inter, batch, mlp_o_b, hmx_counts);
 
         {
             const float *post_ffn_nw = sandwich ? (const float *)(slab + L->post_ffn_norm_off) : NULL;

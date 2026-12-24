@@ -8289,6 +8289,13 @@ mod tests {
             ..minicpm5_2b.clone()
         };
 
+        assert_eq!(qwen35_hmx_prefill_l2_bytes(&qwen35_2b, 128), 8192 * 1024);
+        assert_eq!(qwen35_hmx_prefill_l2_bytes(&qwen35_4b, 128), 11776 * 1024);
+        assert_eq!(qwen35_hmx_prefill_l2_bytes(&lfm3_1_7b, 128), 9728 * 1024);
+        assert_eq!(qwen35_hmx_prefill_l2_bytes(&minicpm5_2b, 128), 8192 * 1024);
+        assert_eq!(qwen35_hmx_prefill_l2_bytes(&granite_3b, 128), 10752 * 1024);
+        assert_eq!(qwen35_hmx_prefill_l2_bytes(&granite_8b, 128), 16896 * 1024);
+        assert_eq!(qwen35_hmx_prefill_l2_bytes(&granite_8b, 96), 12672 * 1024);
         assert_eq!(qwen35_hmx_max_prefill_batch(&qwen35_2b), 128);
         assert_eq!(qwen35_hmx_max_prefill_batch(&qwen35_4b), 128);
         assert_eq!(qwen35_hmx_max_prefill_batch(&lfm3_1_7b), 128);
