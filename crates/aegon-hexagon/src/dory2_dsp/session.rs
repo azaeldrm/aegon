@@ -73,7 +73,7 @@ pub struct Dory2HexagonSession {
     norm_buf: Vec<f32>,
     norm_batch: Vec<f32>,
     last_top2: DspTop2,
-    last_stats: [u64; 20],
+    last_stats: [u64; 23],
     logits_valid: bool,
     pub logits: Vec<f32>,
 }
@@ -357,7 +357,7 @@ impl Dory2HexagonSession {
             norm_buf: vec![0.0f32; hs],
             norm_batch: Vec::new(),
             last_top2: DspTop2::default(),
-            last_stats: [0u64; 20],
+            last_stats: [0u64; 23],
             logits_valid: false,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
@@ -828,7 +828,7 @@ impl Dory2HexagonSession {
         self.prefill_b
     }
 
-    pub fn last_step_stats(&self) -> [u64; 20] {
+    pub fn last_step_stats(&self) -> [u64; 23] {
         self.last_stats
     }
 
@@ -860,7 +860,7 @@ impl Dory2HexagonSession {
         tokens: &[u32],
         compute_head: bool,
         all_norm_out: bool,
-    ) -> Result<[u64; 20], String> {
+    ) -> Result<[u64; 23], String> {
         let state_dsp_va = self.state_buf_ref()?.dsp_va as u32;
         let b = tokens.len();
         debug_assert!((1..=self.prefill_b).contains(&b));
@@ -949,7 +949,7 @@ impl Dory2HexagonSession {
             &mut self.norm_buf[..hs]
         };
         let mut top2 = DspTop2::default();
-        let mut stats = [0u64; 20];
+        let mut stats = [0u64; 23];
         let mut args = [
             RemoteArg {
                 buf: RemoteBuf {
@@ -1034,7 +1034,7 @@ impl Dory2HexagonSession {
         } else {
             None
         };
-        let mut acc = [0u64; 20];
+        let mut acc = [0u64; 23];
         let mut chunks = 0usize;
         let mut off = 0usize;
         while off < tokens.len() {
@@ -1053,7 +1053,7 @@ impl Dory2HexagonSession {
             let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
             let ms = crate::ticks_to_ms;
             eprintln!(
-                "[dory2 prefill n={} chunks={} b={} K={}] wall={:.1} dsp={:.1} ms | gdp={:.1} (mat={:.1} conv={:.1} recur={:.1}) attn={:.1} (mat={:.1} exp={:.1} hmx={:.1} sm={:.1} rest={:.1}) mlp={:.1} (up={:.1} act={:.1} dn={:.1}) cond={:.1} head={:.1} | hmx: ran={} fallback={}",
+                "[dory2 prefill n={} chunks={} b={} K={}] wall={:.1} dsp={:.1} ms | gdp={:.1} (mat={:.1} conv={:.1} recur={:.1} [p={:.1} c={:.1} n={:.1}]) attn={:.1} (mat={:.1} exp={:.1} hmx={:.1} sm={:.1} rest={:.1}) mlp={:.1} (up={:.1} act={:.1} dn={:.1}) cond={:.1} head={:.1} | hmx: ran={} fallback={}",
                 tokens.len(),
                 chunks,
                 self.prefill_b,
@@ -1064,6 +1064,9 @@ impl Dory2HexagonSession {
                 ms(acc[9]),
                 ms(acc[10]),
                 ms(acc[11]),
+                ms(acc[20]),
+                ms(acc[21]),
+                ms(acc[22]),
                 ms(acc[3]),
                 ms(acc[12]),
                 ms(acc[13]),

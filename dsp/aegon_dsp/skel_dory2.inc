@@ -349,11 +349,15 @@ static __attribute__((noinline)) void dory2_run_attn_hvx_chunked(
     }
 }
 
+_Static_assert(DORY2_HMX_BIAS_RESERVE == HMX_TILE_BYTES, "Dory2 GDP VTCM must preserve HMX bias tile");
+_Static_assert(DORY2_GDP_MAX_BATCH == HMX_MAX_BATCH, "Dory2 GDP max batch must match HMX_MAX_BATCH");
+
 typedef struct {
     uint64_t sub_ticks[5];
     uint64_t hmx_counts[2];
     uint64_t detail_ticks[7];
     uint64_t attn_sub[4];
+    uint64_t gdp_sub[3];
 } dory2_stats_t;
 
 typedef struct {
@@ -498,6 +502,9 @@ static __attribute__((noinline)) void dory2_run_vlayer(
         g_ctx.dory2_gdp_job.qn_thr_stride = W->qn_thr_stride;
         g_ctx.dory2_gdp_job.gram_thr_stride = W->gr_thr_stride;
         g_ctx.dory2_gdp_job.eps = D->rms_norm_eps;
+        g_dory2_gdp_sub_ticks[0] = 0ULL;
+        g_dory2_gdp_sub_ticks[1] = 0ULL;
+        g_dory2_gdp_sub_ticks[2] = 0ULL;
         for (uint32_t t0 = 0u; t0 < batch; t0 += W->gdp_t_chunk) {
             uint32_t tb = batch - t0;
             if (tb > W->gdp_t_chunk) tb = W->gdp_t_chunk;
@@ -508,6 +515,10 @@ static __attribute__((noinline)) void dory2_run_vlayer(
             g_ctx.dory2_gdp_job.batch = tb;
             dispatch_current_job();
         }
+        g_hmx_act.packed_valid = 0u;
+        st->gdp_sub[0] += g_dory2_gdp_sub_ticks[0];
+        st->gdp_sub[1] += g_dory2_gdp_sub_ticks[1];
+        st->gdp_sub[2] += g_dory2_gdp_sub_ticks[2];
         uint64_t tg3 = read_utimer();
         st->detail_ticks[2] += tg3 - tg2;
 
@@ -1028,6 +1039,11 @@ static int op_run_dory2_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         stats[17] = st.detail_ticks[4];
         stats[18] = st.detail_ticks[5];
         stats[19] = st.detail_ticks[6];
+    }
+    if (pra[n_in + 2u].buf.nLen >= 23u * sizeof(uint64_t)) {
+        stats[20] = st.gdp_sub[0];
+        stats[21] = st.gdp_sub[1];
+        stats[22] = st.gdp_sub[2];
     }
     return 0;
 }

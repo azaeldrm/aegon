@@ -1118,6 +1118,194 @@ static void test_dory2_relu2_quant_q4st_exact(void) {
     printf("PASS: dory2_relu2_quant_q4st exact match (cols=4096,12288, 0 differing bits)\n");
 }
 
+static void test_dory2_vtcm_parity_and_bias_guard(void) {
+    if (g_ctx.vtcm_base == NULL || g_ctx.vtcm_bytes < VTCM_HMX_END_BYTES) {
+        fprintf(stderr, "FAIL: VTCM must be >= VTCM_HMX_END_BYTES in host sim\n");
+        exit(40);
+    }
+
+    const struct {
+        uint32_t hv, dv, hk, dk, m, batch;
+        uint64_t seed;
+    } gdp_cases[] = {
+        { 96u, 32u, 8u, 64u, 3u, 128u, 0xCAFE0001ULL },
+        {  6u, 32u, 2u, 64u, 3u,  32u, 0xCAFE0002ULL },
+        {  4u, 32u, 4u, 64u, 3u,  17u, 0xCAFE0003ULL },
+    };
+
+    uint8_t bias_saved[DORY2_HMX_BIAS_RESERVE];
+    uint8_t bias_sentinel[DORY2_HMX_BIAS_RESERVE];
+    uint8_t *bias_ptr = (uint8_t *)g_ctx.vtcm_base + VTCM_HMX_OFF;
+    for (uint32_t i = 0u; i < DORY2_HMX_BIAS_RESERVE; i++) {
+        bias_sentinel[i] = (uint8_t)((i * 73u + 0xA5u) & 0xffu);
+    }
+
+    for (uint32_t ci = 0u; ci < 3u; ci++) {
+        uint32_t hv = gdp_cases[ci].hv;
+        uint32_t dv = gdp_cases[ci].dv;
+        uint32_t hk = gdp_cases[ci].hk;
+        uint32_t dk = gdp_cases[ci].dk;
+        uint32_t m = gdp_cases[ci].m;
+        uint32_t batch = gdp_cases[ci].batch;
+        uint32_t vd = hv * dv;
+        uint32_t kd = hk * dk;
+        uint32_t conv_ch = m * (vd + kd) + kd;
+        uint32_t in_stride = conv_ch + vd + m * hv + hv;
+        float eps = 1e-5f;
+        rng_t rng = { gdp_cases[ci].seed };
+
+        float *conv_out = (float *)xalloc_aligned(128, (size_t)batch * conv_ch * sizeof(float));
+        float *gdp_in = (float *)xalloc_aligned(128, (size_t)batch * in_stride * sizeof(float));
+        float *a_log = (float *)xalloc_aligned(128, (size_t)hv * sizeof(float));
+        float *dt_bias = (float *)xalloc_aligned(128, (size_t)hv * sizeof(float));
+        float *norm_w = (float *)xalloc_aligned(128, (size_t)vd * sizeof(float));
+        float *s_init = (float *)xalloc_aligned(128, (size_t)hv * dk * dv * sizeof(float));
+        float *s_vtcm = (float *)xalloc_aligned(128, (size_t)hv * dk * dv * sizeof(float));
+        float *s_fb = (float *)xalloc_aligned(128, (size_t)hv * dk * dv * sizeof(float));
+        float *y_vtcm = (float *)xalloc_aligned(128, (size_t)batch * vd * sizeof(float));
+        float *y_fb = (float *)xalloc_aligned(128, (size_t)batch * vd * sizeof(float));
+
+        for (size_t i = 0u; i < (size_t)batch * conv_ch; i++) conv_out[i] = rng_f32(&rng, 1.2f);
+        for (size_t i = 0u; i < (size_t)batch * in_stride; i++) gdp_in[i] = rng_f32(&rng, 1.5f);
+        for (uint32_t i = 0u; i < hv; i++) {
+            a_log[i] = rng_f32(&rng, 0.8f) - 1.2f;
+            dt_bias[i] = rng_f32(&rng, 0.5f) - 0.5f;
+        }
+        for (uint32_t i = 0u; i < vd; i++) norm_w[i] = 1.0f + rng_f32(&rng, 0.25f);
+        for (size_t i = 0u; i < (size_t)hv * dk * dv; i++) s_init[i] = rng_f32(&rng, 0.3f);
+        memcpy(s_vtcm, s_init, (size_t)hv * dk * dv * sizeof(float));
+        memcpy(s_fb, s_init, (size_t)hv * dk * dv * sizeof(float));
+
+        uint32_t kn_stride = (uint32_t)((((size_t)batch * m * dk) + 31u) & ~(size_t)31u);
+        uint32_t qn_stride = (uint32_t)((((size_t)batch * dk) + 31u) & ~(size_t)31u);
+        uint32_t gr_stride = (uint32_t)((((size_t)batch * 16u) + 31u) & ~(size_t)31u);
+        float *kn_scr = (float *)xalloc_aligned(128, (size_t)MAX_WORKERS * kn_stride * sizeof(float));
+        float *qn_scr = (float *)xalloc_aligned(128, (size_t)MAX_WORKERS * qn_stride * sizeof(float));
+        float *gr_scr = (float *)xalloc_aligned(128, (size_t)MAX_WORKERS * gr_stride * sizeof(float));
+
+        memcpy(bias_saved, bias_ptr, DORY2_HMX_BIAS_RESERVE);
+        memcpy(bias_ptr, bias_sentinel, DORY2_HMX_BIAS_RESERVE);
+        g_dory2_gdp_sub_ticks[0] = 0ULL;
+        g_dory2_gdp_sub_ticks[1] = 0ULL;
+        g_dory2_gdp_sub_ticks[2] = 0ULL;
+
+        g_ctx.job_kind = JOB_KIND_DORY2_GDP;
+        g_ctx.dory2_gdp_job.conv_out = conv_out;
+        g_ctx.dory2_gdp_job.gdp_in = gdp_in;
+        g_ctx.dory2_gdp_job.a_log = a_log;
+        g_ctx.dory2_gdp_job.dt_bias = dt_bias;
+        g_ctx.dory2_gdp_job.norm_w = norm_w;
+        g_ctx.dory2_gdp_job.s_state = s_vtcm;
+        g_ctx.dory2_gdp_job.y_out = y_vtcm;
+        g_ctx.dory2_gdp_job.kn_scratch = kn_scr;
+        g_ctx.dory2_gdp_job.qn_scratch = qn_scr;
+        g_ctx.dory2_gdp_job.gram_scratch = gr_scr;
+        g_ctx.dory2_gdp_job.n_v_heads = hv;
+        g_ctx.dory2_gdp_job.d_v = dv;
+        g_ctx.dory2_gdp_job.n_k_heads = hk;
+        g_ctx.dory2_gdp_job.d_k = dk;
+        g_ctx.dory2_gdp_job.writes = m;
+        g_ctx.dory2_gdp_job.batch = batch;
+        g_ctx.dory2_gdp_job.conv_stride = conv_ch;
+        g_ctx.dory2_gdp_job.in_stride = in_stride;
+        g_ctx.dory2_gdp_job.kn_thr_stride = kn_stride;
+        g_ctx.dory2_gdp_job.qn_thr_stride = qn_stride;
+        g_ctx.dory2_gdp_job.gram_thr_stride = gr_stride;
+        g_ctx.dory2_gdp_job.eps = eps;
+        dispatch_current_job();
+
+        if (memcmp(bias_ptr, bias_sentinel, DORY2_HMX_BIAS_RESERVE) != 0) {
+            fprintf(stderr, "FAIL: Dory2 GDP VTCM clobbered HMX bias tile (case %u)\n", ci);
+            exit(41);
+        }
+        memcpy(bias_ptr, bias_saved, DORY2_HMX_BIAS_RESERVE);
+
+        uint32_t saved_vtcm_bytes = g_ctx.vtcm_bytes;
+        g_ctx.vtcm_bytes = VTCM_TOTAL_USED_BYTES;
+        g_ctx.dory2_gdp_job.s_state = s_fb;
+        g_ctx.dory2_gdp_job.y_out = y_fb;
+        dispatch_current_job();
+        g_ctx.vtcm_bytes = saved_vtcm_bytes;
+
+        if (memcmp(y_vtcm, y_fb, (size_t)batch * vd * sizeof(float)) != 0
+            || memcmp(s_vtcm, s_fb, (size_t)hv * dk * dv * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL: GDP VTCM vs fallback not bit-exact (case %u: y=%.3e s=%.3e)\n",
+                    ci,
+                    max_abs_diff(y_vtcm, y_fb, (size_t)batch * vd),
+                    max_abs_diff(s_vtcm, s_fb, (size_t)hv * dk * dv));
+            exit(42);
+        }
+
+        free(conv_out); free(gdp_in); free(a_log); free(dt_bias); free(norm_w);
+        free(s_init); free(s_vtcm); free(s_fb); free(y_vtcm); free(y_fb);
+        free(kn_scr); free(qn_scr); free(gr_scr);
+    }
+
+    const struct {
+        uint32_t conv_ch, in_stride, batch, unaligned;
+        uint64_t seed;
+    } conv_cases[] = {
+        { 11264u, 14720u, 128u, 0u, 0xBEEF0001ULL },
+        {  1088u,  1472u,  19u, 0u, 0xBEEF0002ULL },
+        {  1088u,  1477u,  19u, 1u, 0xBEEF0003ULL },
+    };
+    for (uint32_t ci = 0u; ci < 3u; ci++) {
+        uint32_t ch = conv_cases[ci].conv_ch;
+        uint32_t st = conv_cases[ci].in_stride;
+        uint32_t batch = conv_cases[ci].batch;
+        uint32_t pad = conv_cases[ci].unaligned ? 3u : 0u;
+        rng_t rng = { conv_cases[ci].seed };
+
+        float *in_raw = (float *)xalloc_aligned(128, ((size_t)batch * st + 32u) * sizeof(float));
+        float *in_buf = in_raw + pad;
+        float *conv_w = (float *)xalloc_aligned(128, (size_t)ch * 4u * sizeof(float));
+        float *h_init = (float *)xalloc_aligned(128, (size_t)3u * ch * sizeof(float));
+        float *h_vtcm = (float *)xalloc_aligned(128, (size_t)3u * ch * sizeof(float));
+        float *h_fb = (float *)xalloc_aligned(128, (size_t)3u * ch * sizeof(float));
+        float *o_vtcm_raw = (float *)xalloc_aligned(128, ((size_t)batch * ch + 32u) * sizeof(float));
+        float *o_fb_raw = (float *)xalloc_aligned(128, ((size_t)batch * ch + 32u) * sizeof(float));
+        float *o_vtcm = o_vtcm_raw + pad;
+        float *o_fb = o_fb_raw + pad;
+
+        for (size_t i = 0u; i < (size_t)batch * st; i++) in_buf[i] = rng_f32(&rng, 2.0f);
+        for (size_t i = 0u; i < (size_t)ch * 4u; i++) conv_w[i] = rng_f32(&rng, 0.8f);
+        for (size_t i = 0u; i < (size_t)3u * ch; i++) h_init[i] = rng_f32(&rng, 1.5f);
+        memcpy(h_vtcm, h_init, (size_t)3u * ch * sizeof(float));
+        memcpy(h_fb, h_init, (size_t)3u * ch * sizeof(float));
+
+        g_ctx.job_kind = JOB_KIND_DORY2_CONV_SILU;
+        g_ctx.dory2_conv_job.in_base = in_buf;
+        g_ctx.dory2_conv_job.conv_w = conv_w;
+        g_ctx.dory2_conv_job.conv_hist = h_vtcm;
+        g_ctx.dory2_conv_job.out_base = o_vtcm;
+        g_ctx.dory2_conv_job.conv_ch = ch;
+        g_ctx.dory2_conv_job.in_stride = st;
+        g_ctx.dory2_conv_job.batch = batch;
+        dispatch_current_job();
+
+        uint8_t *saved_udma = g_ctx.udma_buf_vtcm;
+        g_ctx.udma_buf_vtcm = NULL;
+        g_ctx.dory2_conv_job.conv_hist = h_fb;
+        g_ctx.dory2_conv_job.out_base = o_fb;
+        dispatch_current_job();
+        g_ctx.udma_buf_vtcm = saved_udma;
+
+        if (memcmp(o_vtcm, o_fb, (size_t)batch * ch * sizeof(float)) != 0
+            || memcmp(h_vtcm, h_fb, (size_t)3u * ch * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL: CONV VTCM vs fallback not bit-exact (case %u: o=%.3e h=%.3e)\n",
+                    ci,
+                    max_abs_diff(o_vtcm, o_fb, (size_t)batch * ch),
+                    max_abs_diff(h_vtcm, h_fb, (size_t)3u * ch));
+            exit(43);
+        }
+
+        free(in_raw); free(conv_w); free(h_init); free(h_vtcm); free(h_fb);
+        free(o_vtcm_raw); free(o_fb_raw);
+    }
+
+    printf("PASS: Dory2 GDP & CONV VTCM vs fallback bit-exact (4B + odd-ratio + unaligned) + HMX bias tile intact\n");
+}
+
 int main(void) {
     uint32_t init_in[4] = { 4u, 8u * 1024u * 1024u, 0u, 0u };
     uint64_t init_out[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
@@ -1159,6 +1347,7 @@ int main(void) {
 
     test_q4_stripe_3072_bit_exact();
     test_dory2_relu2_quant_q4st_exact();
+    test_dory2_vtcm_parity_and_bias_guard();
     test_dory2_step_hmx_and_fallbacks();
 
     aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(5, 0, 0), NULL);
