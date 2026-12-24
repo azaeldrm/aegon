@@ -107,8 +107,8 @@ fn build_gpt2_byte_vocab_entries() -> Vec<(String, u32)> {
     let mut extra = 0u32;
     for b in 0..256usize {
         let printable = (b >= b'!' as usize && b <= b'~' as usize)
-            || (b >= 0xA1 && b <= 0xAC)
-            || (b >= 0xAE && b <= 0xFF);
+            || (0xA1..=0xAC).contains(&b)
+            || (0xAE..=0xFF).contains(&b);
         let ch = if printable {
             b as u8 as char
         } else {
@@ -1125,8 +1125,7 @@ fn hf_qwen_rejects_unconsumed_tensor_and_unsupported_configs() {
     }"#;
     let root = aegon_core::json::parse_json(q4_bad.as_bytes()).unwrap();
     let e = Qwen4MoeConfig::from_hf_config(&root, None, None, &|_| None, vec![], vec![], vec![])
-        .err()
-        .expect("must reject 0 in 1-based ple_layer_ids");
+        .expect_err("must reject 0 in 1-based ple_layer_ids");
     assert!(e.contains("ple_layer_ids"), "unexpected error: {e}");
 
     let q35_bad = good_cfg.replace(
@@ -1135,8 +1134,7 @@ fn hf_qwen_rejects_unconsumed_tensor_and_unsupported_configs() {
     );
     let root = aegon_core::json::parse_json(q35_bad.as_bytes()).unwrap();
     let e = Qwen35Config::from_hf_config(&root, None, None, &|_| None)
-        .err()
-        .expect("must reject mismatched layer_types");
+        .expect_err("must reject mismatched layer_types");
     assert!(e.contains("layer_types"), "unexpected error: {e}");
 
     let _ = fs::remove_dir_all(&dir);

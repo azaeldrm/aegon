@@ -67,7 +67,7 @@ fn parse_spec_batches() -> Result<(Vec<usize>, Vec<usize>, bool), String> {
             }
         } else {
             let b: usize = p.parse().map_err(|_| format!("invalid SPEC_BATCHES entry '{p}'"))?;
-            if b < 1 || b > MAX_B {
+            if !(1..=MAX_B).contains(&b) {
                 return Err(format!("SPEC_BATCHES entry '{p}' out of bounds (1..={MAX_B})"));
             }
             seen[b] = true;

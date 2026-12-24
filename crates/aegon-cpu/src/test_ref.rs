@@ -193,14 +193,12 @@ pub fn cache_dir() -> PathBuf {
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(ws_root) = manifest.parent().and_then(|p| p.parent()) {
-        if let Some(wt_parent) = ws_root.parent() {
-            if wt_parent.file_name().and_then(|n| n.to_str()) == Some("worktrees") {
-                if let Some(dot_local) = wt_parent.parent() {
-                    if dot_local.file_name().and_then(|n| n.to_str()) == Some(".local") {
-                        return dot_local.join("test-ref-cache");
-                    }
-                }
-            }
+        if let Some(wt_parent) = ws_root.parent()
+            && wt_parent.file_name().and_then(|n| n.to_str()) == Some("worktrees")
+            && let Some(dot_local) = wt_parent.parent()
+            && dot_local.file_name().and_then(|n| n.to_str()) == Some(".local")
+        {
+            return dot_local.join("test-ref-cache");
         }
         return ws_root.join(".local").join("test-ref-cache");
     }
@@ -374,20 +372,20 @@ fn file_identity(path: &Path) -> Result<String, String> {
         .join("_file_ids")
         .join(format!("{}.txt", hex_encode(&sha256_bytes(canonical.as_bytes()))));
 
-    if mode != CacheMode::Off {
-        if let Ok(text) = fs::read_to_string(&id_cache_path) {
-            let parts: Vec<&str> = text.split_whitespace().collect();
-            if parts.len() == 4
-                && parts[0].parse::<u64>().ok() == Some(size)
-                && parts[1].parse::<u64>().ok() == Some(key.mtime_secs)
-                && parts[2].parse::<u32>().ok() == Some(key.mtime_nanos)
-                && parts[3].len() == 64
-                && parts[3].bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                let id = format!("{size}:{}", parts[3]);
-                file_id_mem_cache().lock().unwrap().insert(key, id.clone());
-                return Ok(id);
-            }
+    if mode != CacheMode::Off
+        && let Ok(text) = fs::read_to_string(&id_cache_path)
+    {
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        if parts.len() == 4
+            && parts[0].parse::<u64>().ok() == Some(size)
+            && parts[1].parse::<u64>().ok() == Some(key.mtime_secs)
+            && parts[2].parse::<u32>().ok() == Some(key.mtime_nanos)
+            && parts[3].len() == 64
+            && parts[3].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let id = format!("{size}:{}", parts[3]);
+            file_id_mem_cache().lock().unwrap().insert(key, id.clone());
+            return Ok(id);
         }
     }
 
@@ -860,7 +858,7 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(CPU_ORACLE_SOURCE_HASH.len(), 64);
-        assert!(CPU_ORACLE_FILE_COUNT >= 20);
+        const { assert!(CPU_ORACLE_FILE_COUNT >= 20) };
     }
 
     #[test]

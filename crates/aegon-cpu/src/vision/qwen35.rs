@@ -261,7 +261,7 @@ impl Qwen35Vision {
 
         let mut out = vec![0.0f32; n_out * self.cfg.out_dim];
         linear_nt(pool, &m0, n_out, &self.mm2_w, Some(&self.mm2_b), None, &mut out);
-        if let Some(cb) = tap.as_deref_mut() {
+        if let Some(cb) = tap {
             cb("out", &out);
         }
 

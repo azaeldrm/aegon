@@ -482,10 +482,10 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
             let k = k_pat[step % k_pat.len()].min(rem);
             let pos_before = s.pos;
             d.draft(t, k, &mut dtoks, &mut dconf).unwrap();
-            if let Some(cp) = corrupt_pat[step % corrupt_pat.len()] {
-                if cp < dtoks.len() {
-                    dtoks[cp] = (dtoks[cp] + 1) % (vocab as u32);
-                }
+            if let Some(cp) = corrupt_pat[step % corrupt_pat.len()]
+                && cp < dtoks.len()
+            {
+                dtoks[cp] = (dtoks[cp] + 1) % (vocab as u32);
             }
             vbatch.clear();
             vbatch.push(t);

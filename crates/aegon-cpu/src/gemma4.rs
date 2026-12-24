@@ -141,15 +141,15 @@ impl Gemma4CpuModel {
             let ple_proj_name = format!("{p}.ple_proj");
 
             let qkv_had = weights.hadamard_log2(&q_name);
-            if let Some(ref kn) = k_name {
-                if weights.hadamard_log2(kn) != qkv_had {
-                    return Err(format!("mismatched had_log2 between {q_name} and {kn}"));
-                }
+            if let Some(ref kn) = k_name
+                && weights.hadamard_log2(kn) != qkv_had
+            {
+                return Err(format!("mismatched had_log2 between {q_name} and {kn}"));
             }
-            if let Some(ref vn) = v_name {
-                if weights.has_tensor(vn) && weights.hadamard_log2(vn) != qkv_had {
-                    return Err(format!("mismatched had_log2 between {q_name} and {vn}"));
-                }
+            if let Some(ref vn) = v_name
+                && weights.has_tensor(vn) && weights.hadamard_log2(vn) != qkv_had
+            {
+                return Err(format!("mismatched had_log2 between {q_name} and {vn}"));
             }
             let o_had = weights.hadamard_log2(&o_name);
             let gate_up_had = weights.hadamard_log2(&gate_name);
@@ -565,8 +565,7 @@ impl Gemma4CpuSession {
     }
 
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
-        batch_len >= 1
-            && batch_len <= GEMMA4_CPU_VERIFY_MAX_B
+        (1..=GEMMA4_CPU_VERIFY_MAX_B).contains(&batch_len)
             && self.pos + batch_len <= self.max_ctx
     }
 
@@ -1653,26 +1652,26 @@ impl Gemma4CpuSession {
             ));
         }
         let start_pos = self.verify_start_pos;
-        if keep_tokens < batch_len {
-            if let Some(scratch) = &self.verify_scratch {
-                for (kv_idx, kv_cache) in self.kv_caches.iter_mut().enumerate() {
-                    if !kv_cache.is_sliding {
-                        continue;
-                    }
-                    let kv_stride = kv_cache.n_kv_heads * kv_cache.head_dim;
-                    for t_ov in (keep_tokens..batch_len).rev() {
-                        let pos = start_pos + t_ov;
-                        if pos >= kv_cache.capacity {
-                            let slot = pos % kv_cache.capacity;
-                            let off = slot * kv_stride;
-                            let b_off = (t_ov - 1) * kv_stride;
-                            kv_cache.k[off..off + kv_stride].copy_from_slice(
-                                &scratch.kv_backup_k[kv_idx][b_off..b_off + kv_stride],
-                            );
-                            kv_cache.v[off..off + kv_stride].copy_from_slice(
-                                &scratch.kv_backup_v[kv_idx][b_off..b_off + kv_stride],
-                            );
-                        }
+        if keep_tokens < batch_len
+            && let Some(scratch) = &self.verify_scratch
+        {
+            for (kv_idx, kv_cache) in self.kv_caches.iter_mut().enumerate() {
+                if !kv_cache.is_sliding {
+                    continue;
+                }
+                let kv_stride = kv_cache.n_kv_heads * kv_cache.head_dim;
+                for t_ov in (keep_tokens..batch_len).rev() {
+                    let pos = start_pos + t_ov;
+                    if pos >= kv_cache.capacity {
+                        let slot = pos % kv_cache.capacity;
+                        let off = slot * kv_stride;
+                        let b_off = (t_ov - 1) * kv_stride;
+                        kv_cache.k[off..off + kv_stride].copy_from_slice(
+                            &scratch.kv_backup_k[kv_idx][b_off..b_off + kv_stride],
+                        );
+                        kv_cache.v[off..off + kv_stride].copy_from_slice(
+                            &scratch.kv_backup_v[kv_idx][b_off..b_off + kv_stride],
+                        );
                     }
                 }
             }

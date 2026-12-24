@@ -29,7 +29,7 @@ pub struct PagedQ8KvCache {
 
 impl PagedQ8KvCache {
     pub fn new(kv_dim: usize, max_ctx: usize) -> Self {
-        let num_pages = (max_ctx + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+        let num_pages = max_ctx.div_ceil(KV_PAGE_TOKENS);
         Self {
             kv_dim,
             max_ctx,
@@ -312,10 +312,10 @@ mod tests {
 
         for pos in 0..14 {
             let mut k = vec![0.01f32; 128];
-            if pos >= 4 && pos < 8 {
+            if (4..8).contains(&pos) {
                 k[64] = 5.0;
             }
-            if pos >= 8 && pos < 12 {
+            if (8..12).contains(&pos) {
                 k[65] = 4.0;
             }
             idx.push_key(pos, &k, &k_norm, 64, &inv_freq, 1e-6);

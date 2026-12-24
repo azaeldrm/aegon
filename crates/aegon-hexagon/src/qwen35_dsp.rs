@@ -214,7 +214,7 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     if cfg.full_attention_interval == 0 && cfg.conv_mix.is_none() {
         return Err("Hexagon Qwen3.5/GqaDense requires full_attention_interval > 0".into());
     }
-    if cfg.hidden_size == 0 || cfg.hidden_size > 4096 || cfg.hidden_size % 256 != 0 {
+    if cfg.hidden_size == 0 || cfg.hidden_size > 4096 || !cfg.hidden_size.is_multiple_of(256) {
         return Err(format!(
             "Hexagon Qwen3.5/GqaDense requires hidden_size in 256..=4096 (multiple of 256), got {}",
             cfg.hidden_size
@@ -228,20 +228,20 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     if dense_layers > 0
         && (cfg.intermediate_size == 0
             || cfg.intermediate_size > 16384
-            || cfg.intermediate_size % 256 != 0)
+            || !cfg.intermediate_size.is_multiple_of(256))
     {
         return Err(format!(
             "Hexagon Qwen3.5/GqaDense requires intermediate_size in 256..=16384 (multiple of 256), got {}",
             cfg.intermediate_size
         ));
     }
-    if cfg.head_dim == 0 || cfg.head_dim > 512 || cfg.head_dim % 64 != 0 {
+    if cfg.head_dim == 0 || cfg.head_dim > 512 || !cfg.head_dim.is_multiple_of(64) {
         return Err(format!(
             "Hexagon Vhf KV requires head_dim in 64..=512 (multiple of 64), got {}",
             cfg.head_dim
         ));
     }
-    if cfg.rotary_dim > cfg.head_dim || cfg.rotary_dim > 128 || cfg.rotary_dim % 2 != 0 {
+    if cfg.rotary_dim > cfg.head_dim || cfg.rotary_dim > 128 || !cfg.rotary_dim.is_multiple_of(2) {
         return Err(format!(
             "Hexagon Qwen3.5/GqaDense requires even rotary_dim <= min(head_dim, 128), got rotary_dim={} head_dim={}",
             cfg.rotary_dim, cfg.head_dim
@@ -249,7 +249,7 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     }
     if cfg.num_key_value_heads == 0
         || cfg.num_attention_heads < cfg.num_key_value_heads
-        || cfg.num_attention_heads % cfg.num_key_value_heads != 0
+        || !cfg.num_attention_heads.is_multiple_of(cfg.num_key_value_heads)
     {
         return Err(format!(
             "Hexagon GQA requires num_attention_heads ({}) divisible by num_key_value_heads ({}) > 0",
@@ -258,7 +258,7 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     }
     let q_dim = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
     let kv_dim = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
-    if q_dim == 0 || q_dim > 8192 || q_dim % 256 != 0 {
+    if q_dim == 0 || q_dim > 8192 || !q_dim.is_multiple_of(256) {
         return Err(format!(
             "Hexagon Qwen3.5/GqaDense requires q_dim=n_heads*head_dim in 256..=8192 (multiple of 256), got {q_dim}"
         ));
@@ -537,7 +537,7 @@ impl Qwen35HexStateLayout {
 
 #[inline]
 pub fn vhf_pack_f16_row_to_le_bytes(src_linear: &[u16], dst_vhf_bytes: &mut [u8]) {
-    debug_assert!(src_linear.len() % 64 == 0);
+    debug_assert!(src_linear.len().is_multiple_of(64));
     debug_assert_eq!(dst_vhf_bytes.len(), src_linear.len() * 2);
     for (lin64, dst128) in src_linear.chunks_exact(64).zip(dst_vhf_bytes.chunks_exact_mut(128)) {
         for j in 0..32 {
@@ -553,7 +553,7 @@ pub fn vhf_pack_f16_row_to_le_bytes(src_linear: &[u16], dst_vhf_bytes: &mut [u8]
 
 #[inline]
 pub fn vhf_unpack_le_bytes_to_f16_row(src_vhf_bytes: &[u8], dst_linear: &mut [u16]) {
-    debug_assert!(dst_linear.len() % 64 == 0);
+    debug_assert!(dst_linear.len().is_multiple_of(64));
     debug_assert_eq!(src_vhf_bytes.len(), dst_linear.len() * 2);
     for (src128, lin64) in src_vhf_bytes.chunks_exact(128).zip(dst_linear.chunks_exact_mut(64)) {
         for j in 0..32 {
@@ -604,7 +604,7 @@ pub fn import_qwen35_state_into_bytes(
     if st.arch != "qwen35" {
         return Err(format!("handoff arch mismatch: expected \"qwen35\", got {:?}", st.arch));
     }
-    if layout.head_dim % 64 != 0 {
+    if !layout.head_dim.is_multiple_of(64) {
         return Err(format!("Hexagon Vhf KV requires head_dim % 64 == 0, got {}", layout.head_dim));
     }
     if state_bytes.len() < layout.total_bytes {
@@ -1032,7 +1032,7 @@ pub fn export_qwen35_state_from_bytes(
     logits: &[f32],
     out: &mut HandoffState,
 ) -> Result<(), String> {
-    if layout.head_dim % 64 != 0 {
+    if !layout.head_dim.is_multiple_of(64) {
         return Err(format!("Hexagon Vhf KV requires head_dim % 64 == 0, got {}", layout.head_dim));
     }
     if state_bytes.len() < layout.total_bytes {
@@ -1264,7 +1264,7 @@ pub fn export_qwen35_state_q8_from_bytes(
             layout.format
         ));
     }
-    if layout.head_dim % 64 != 0 {
+    if !layout.head_dim.is_multiple_of(64) {
         return Err(format!("Hexagon Q8 KV requires head_dim % 64 == 0, got {}", layout.head_dim));
     }
     if state_bytes.len() < layout.total_bytes {
@@ -1484,7 +1484,7 @@ pub fn import_qwen35_vhf_into_bytes(
     if view.arch != "qwen35" {
         return Err(format!("qwen35 hexagon vhf import: arch mismatch {:?} != \"qwen35\"", view.arch));
     }
-    if layout.head_dim % 64 != 0 {
+    if !layout.head_dim.is_multiple_of(64) {
         return Err(format!("Hexagon Vhf KV requires head_dim % 64 == 0, got {}", layout.head_dim));
     }
     if state_bytes.len() < layout.total_bytes {
@@ -1970,7 +1970,7 @@ pub fn build_qwen35_hexagon_vhf_layers<'a>(
     state_bytes: &'a [u8],
     pos: usize,
 ) -> Result<Vec<VhfLayerRef<'a>>, String> {
-    if layout.head_dim % 64 != 0 {
+    if !layout.head_dim.is_multiple_of(64) {
         return Err(format!("Hexagon Vhf KV requires head_dim % 64 == 0, got {}", layout.head_dim));
     }
     if state_bytes.len() < layout.total_bytes {
@@ -2160,6 +2160,12 @@ impl AuxTapOwnerTracker {
         send(cfg)?;
         self.owner.store(session_id, Ordering::Release);
         Ok(())
+    }
+}
+
+impl Default for AuxTapOwnerTracker {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -2750,7 +2756,7 @@ fn qwen35_static_weight_breakdown(
                     alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_up_shexp.weight"), sh_inter, hs)?;
                     alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_down_shexp.weight"), hs, sh_inter)?;
                 }
-                let en = inspect_qwen35_moe_layer_experts(weights, &cfg, moe, l)?;
+                let en = inspect_qwen35_moe_layer_experts(weights, cfg, moe, l)?;
                 moe_max_expert_bytes = moe_max_expert_bytes.max(en.max_payload_bytes());
                 moe_expert_names.push(en);
             }
@@ -2769,7 +2775,7 @@ fn qwen35_static_weight_breakdown(
         && !weights.is_q2_g32(lm_head_name)
         && !weights.is_q2_g64(lm_head_name)
     {
-        let lm_is_q3 = hs >= 512 && hs % 512 == 0 && weights.is_q3_g32(lm_head_name);
+        let lm_is_q3 = hs >= 512 && hs.is_multiple_of(512) && weights.is_q3_g32(lm_head_name);
         let sz_res = if lm_is_q3 {
             weights.q3_soa_size_bytes(lm_head_name)
         } else {
@@ -4035,41 +4041,39 @@ impl Qwen35HexagonModel {
                         legacy_state_kv,
                     )
                 };
-                if try_dsp_lm {
-                if let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz) {
-                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, sz) };
-                    let ok = if lm_head_is_q3 {
-                        weights.write_matrix_as_q3_soa(&lm_head_name, slice).is_ok()
-                    } else {
-                        weights.write_matrix_as_q4_soa(&lm_head_name, slice).is_ok()
-                    };
-                    if ok {
-                        if want_lm_head_stripe {
-                            let t0 = std::time::Instant::now();
-                            if lm_head_is_q3 {
-                                crate::q3_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
-                            } else {
-                                crate::q4_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
-                            }
-                            stripe_rearrange_dur += t0.elapsed();
-                            stripe_mat_count += 1;
+                if try_dsp_lm
+                && let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz)
+            {
+                let slice = unsafe { std::slice::from_raw_parts_mut(ptr, sz) };
+                let ok = if lm_head_is_q3 {
+                    weights.write_matrix_as_q3_soa(&lm_head_name, slice).is_ok()
+                } else {
+                    weights.write_matrix_as_q4_soa(&lm_head_name, slice).is_ok()
+                };
+                if ok {
+                    if want_lm_head_stripe {
+                        let t0 = std::time::Instant::now();
+                        if lm_head_is_q3 {
+                            crate::q3_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
+                        } else {
+                            crate::q4_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
                         }
-                        if let Ok(fd) = rpc.to_fd(ptr) {
-                            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
-                            let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-                            if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
-                                if rva != 0 && rva <= u32::MAX as u64 {
-                                    lm_head_ptr = ptr;
-                                    lm_head_size = alloc_sz;
-                                    lm_head_dsp_va = rva;
-                                    lm_head_striped = want_lm_head_stripe;
-                                } else {
-                                    if rva != 0 {
-                                        rpc.unmap_static(rva, alloc_sz);
-                                    }
-                                    rpc.free_rpcmem(ptr);
-                                }
+                        stripe_rearrange_dur += t0.elapsed();
+                        stripe_mat_count += 1;
+                    }
+                    if let Ok(fd) = rpc.to_fd(ptr) {
+                        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
+                        let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                        if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
+                            if rva != 0 && rva <= u32::MAX as u64 {
+                                lm_head_ptr = ptr;
+                                lm_head_size = alloc_sz;
+                                lm_head_dsp_va = rva;
+                                lm_head_striped = want_lm_head_stripe;
                             } else {
+                                if rva != 0 {
+                                    rpc.unmap_static(rva, alloc_sz);
+                                }
                                 rpc.free_rpcmem(ptr);
                             }
                         } else {
@@ -4078,8 +4082,10 @@ impl Qwen35HexagonModel {
                     } else {
                         rpc.free_rpcmem(ptr);
                     }
+                } else {
+                    rpc.free_rpcmem(ptr);
                 }
-                }
+            }
             }
         }
         if crate::dense_profile_enabled() {
@@ -4122,13 +4128,13 @@ impl Qwen35HexagonModel {
                     let mut sync_args = [RemoteArg {
                         buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz },
                     }];
-                    if rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args).is_ok() {
-                        if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
-                            if rva != 0 && rva.saturating_add(alloc_sz as u64) <= u32::MAX as u64 {
-                                mapped_va = rva;
-                            } else if rva != 0 {
-                                rpc.unmap_static(rva, alloc_sz);
-                            }
+                    if rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args).is_ok()
+                        && let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz)
+                    {
+                        if rva != 0 && rva.saturating_add(alloc_sz as u64) <= u32::MAX as u64 {
+                            mapped_va = rva;
+                        } else if rva != 0 {
+                            rpc.unmap_static(rva, alloc_sz);
                         }
                     }
                 }
@@ -4307,7 +4313,7 @@ impl Qwen35HexagonModel {
         x: &[f32],
         out_top2: &mut [crate::DspTop2],
     ) -> Result<u64, String> {
-        debug_assert!(batch >= 1 && batch <= MAX_VERIFY_BATCH && out_top2.len() >= batch);
+        debug_assert!((1..=MAX_VERIFY_BATCH).contains(&batch) && out_top2.len() >= batch);
         let mut dummy_mat = 0u32;
         let mut stats = [0u64; 4];
         let flags = crate::AEGON_GEMV_FLAG_TOP2
@@ -4618,7 +4624,7 @@ impl Qwen35MoeSessionState {
         };
         if dsp_va == 0
             || dsp_va > u32::MAX as u64
-            || (ptr as usize) % std::mem::align_of::<StepLinkMem>() != 0
+            || !(ptr as usize).is_multiple_of(std::mem::align_of::<StepLinkMem>())
         {
             return;
         }
@@ -4868,7 +4874,6 @@ impl Qwen35MoeSessionState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn invoke_moe_step(
         &mut self,
         model: &Qwen35HexagonModel,
@@ -5897,9 +5902,7 @@ impl Qwen35HexagonSession {
     }
 
     fn send_aux_tap_cfg(&self, cfg: &AegonAuxTapCfg) -> Result<(), String> {
-        let mut pdesc = Qwen4PrefillDesc::default();
-        pdesc.op_code = 2;
-        pdesc.flags = 6;
+        let pdesc = Qwen4PrefillDesc { op_code: 2, flags: 6, ..Default::default() };
         let mut dummy_out = 0u32;
         let mut args = [
             RemoteArg {
@@ -6059,10 +6062,10 @@ impl Qwen35HexagonSession {
         {
             return &[];
         }
-        if !self.aux_tap_host_synced.get() {
-            if self.sync_aux_tap_to_host(self.aux_tap_rows).is_ok() {
-                self.aux_tap_host_synced.set(true);
-            }
+        if !self.aux_tap_host_synced.get()
+            && self.sync_aux_tap_to_host(self.aux_tap_rows).is_ok()
+        {
+            self.aux_tap_host_synced.set(true);
         }
         let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
         let all = unsafe {
@@ -6788,31 +6791,31 @@ impl Qwen35HexagonSession {
                 }
                 return Err(e);
             }
-            if stream_aux {
-                if let Some(sink) = aux_sink.as_mut() {
-                    let res = if sink.prefers_device_buffer() {
-                        sink.on_aux_chunk(
-                            initial_pos,
-                            1,
-                            AuxHiddenChunk::DeviceBuffer {
-                                handle: self.aux_tap_dsp_va,
-                                byte_offset: 0,
-                                dtype: AuxHiddenDtype::F32,
-                            },
-                        )
-                    } else {
-                        self.sync_aux_tap_to_host(1).and_then(|()| {
-                            self.aux_tap_host_synced.set(true);
-                            let sl = unsafe {
-                                std::slice::from_raw_parts(self.aux_tap_ptr as *const f32, aux_dim)
-                            };
-                            sink.on_aux_chunk(initial_pos, 1, AuxHiddenChunk::HostF32(sl))
-                        })
-                    };
-                    if let Err(e) = res {
-                        sink.rollback(initial_pos);
-                        return Err(e);
-                    }
+            if stream_aux
+                && let Some(sink) = aux_sink.as_mut()
+            {
+                let res = if sink.prefers_device_buffer() {
+                    sink.on_aux_chunk(
+                        initial_pos,
+                        1,
+                        AuxHiddenChunk::DeviceBuffer {
+                            handle: self.aux_tap_dsp_va,
+                            byte_offset: 0,
+                            dtype: AuxHiddenDtype::F32,
+                        },
+                    )
+                } else {
+                    self.sync_aux_tap_to_host(1).and_then(|()| {
+                        self.aux_tap_host_synced.set(true);
+                        let sl = unsafe {
+                            std::slice::from_raw_parts(self.aux_tap_ptr as *const f32, aux_dim)
+                        };
+                        sink.on_aux_chunk(initial_pos, 1, AuxHiddenChunk::HostF32(sl))
+                    })
+                };
+                if let Err(e) = res {
+                    sink.rollback(initial_pos);
+                    return Err(e);
                 }
             }
             if keep_count > 0 {

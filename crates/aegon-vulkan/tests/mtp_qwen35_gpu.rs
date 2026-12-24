@@ -74,7 +74,7 @@ fn push_f32_tensor(
 ) {
     let n: usize = shape.iter().product();
     let mut vals: Vec<f32> = (0..n).map(|_| rng.f32(scale) + bias).collect();
-    if q8_exact && shape.len() == 2 && shape[1] % 32 == 0 {
+    if q8_exact && shape.len() == 2 && shape[1].is_multiple_of(32) {
         q8_roundtrip_matrix(&mut vals, shape[0], shape[1]);
     }
     out.push((name, SafetensorDtype::F32, shape, f32_to_le_bytes(&vals)));

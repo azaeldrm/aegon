@@ -118,7 +118,7 @@ const _: () = {
         let sz = std::mem::size_of::<T>();
         assert!(sz == expected, "Vulkan push-constant struct byte size mismatch with shader");
         assert!(sz <= 128, "Vulkan push-constant struct exceeds guaranteed 128-byte Vulkan 1.1 limit");
-        assert!(sz % 4 == 0, "Vulkan push-constant struct size must be a multiple of 4 bytes");
+        assert!(sz.is_multiple_of(4), "Vulkan push-constant struct size must be a multiple of 4 bytes");
     }
     check_push::<KvExportVhfPush>(48);
     check_push::<KvImportVhfPush>(48);

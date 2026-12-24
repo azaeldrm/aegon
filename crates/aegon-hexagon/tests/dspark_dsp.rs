@@ -1094,7 +1094,7 @@ fn dspark_dsp_memory_budget_and_15b_expert_slot_accounting() {
             );
         }
         if name == "MiniCPM5-15B" {
-            let slots_lost = (s512.total_dsp_va_bytes + slot_stride_15b - 1) / slot_stride_15b;
+            let slots_lost = s512.total_dsp_va_bytes.div_ceil(slot_stride_15b);
             eprintln!(
                 "[MiniCPM5-15B] DSpark total={:.2} MiB, slot_stride={slot_stride_15b} B -> {} expert cache slots lost",
                 s512.total_dsp_va_bytes as f64 / 1048576.0,
@@ -1616,7 +1616,7 @@ fn hvx_host_dspark_moe_va_limit_and_mid_session_release_decode_identical() {
     };
 
     let (slot0_probe, gate_bytes, up_bytes) = get_q4_exp(0);
-    let slot_stride = ((slot0_probe.len() + 4095) / 4096) * 4096;
+    let slot_stride = slot0_probe.len().div_ceil(4096) * 4096;
     assert_eq!(slot_stride, 1_773_568);
 
     let d_hs = 256usize;

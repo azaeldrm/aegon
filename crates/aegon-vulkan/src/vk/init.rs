@@ -91,27 +91,27 @@ impl VkContext {
         let mut best_api_ver = 0u32;
         let mut best_name = String::new();
         let mut best_props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
-        if let Ok(dev_str) = std::env::var("AEGON_VK_DEVICE") {
-            if let Ok(idx) = dev_str.trim().parse::<usize>() {
-                if idx >= phys_devs.len() {
-                    unsafe { destroy_instance(instance, ptr::null()) };
-                    return Err(format!(
-                        "AEGON_VK_DEVICE={idx} out of range (found {} Vulkan physical devices)",
-                        phys_devs.len()
-                    ));
-                }
-                let pd = phys_devs[idx];
-                let mut props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
-                unsafe { get_phys_props(pd, &mut props) };
-                best_phys = pd;
-                best_type = props.device_type;
-                best_api_ver = props.api_version;
-                best_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
-                    .to_string_lossy()
-                    .into_owned();
-                best_props = props;
-                best_rank = 1;
+        if let Ok(dev_str) = std::env::var("AEGON_VK_DEVICE")
+            && let Ok(idx) = dev_str.trim().parse::<usize>()
+        {
+            if idx >= phys_devs.len() {
+                unsafe { destroy_instance(instance, ptr::null()) };
+                return Err(format!(
+                    "AEGON_VK_DEVICE={idx} out of range (found {} Vulkan physical devices)",
+                    phys_devs.len()
+                ));
             }
+            let pd = phys_devs[idx];
+            let mut props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+            unsafe { get_phys_props(pd, &mut props) };
+            best_phys = pd;
+            best_type = props.device_type;
+            best_api_ver = props.api_version;
+            best_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            best_props = props;
+            best_rank = 1;
         }
         if best_rank == 0 {
             for &pd in &phys_devs {
@@ -762,7 +762,7 @@ impl VkContext {
             let spec_info = VkSpecializationInfo {
                 map_entry_count: map_entries.len() as u32,
                 p_map_entries: map_entries.as_ptr(),
-                data_size: spec_u32s.len() * std::mem::size_of::<u32>(),
+                data_size: std::mem::size_of_val(spec_u32s),
                 p_data: spec_u32s.as_ptr() as *const c_void,
             };
             let p_spec = if spec_u32s.is_empty() {

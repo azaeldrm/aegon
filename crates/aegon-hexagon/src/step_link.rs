@@ -343,7 +343,7 @@ impl StepLink {
         while !self.finished() {
             spins = spins.wrapping_add(1);
             std::hint::spin_loop();
-            if spins % 256 != 0 {
+            if !spins.is_multiple_of(256) {
                 continue;
             }
             if !self.shared.serving.load(Ordering::Acquire) && !self.finished() {

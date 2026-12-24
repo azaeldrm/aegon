@@ -191,7 +191,6 @@ pub(crate) fn copy_le_bytes_to_u16(src: &[u8], dst: &mut [u16]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_q8g32_planes_to_hex_buf(
     src_q: &[u8],
     src_sc_le: &[u8],
@@ -263,7 +262,6 @@ pub(crate) fn copy_q8g32_planes_to_hex_buf(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_q8g32_u16sc_to_hex_buf(
     src_q: &[u8],
     src_sc: &[u16],
@@ -318,7 +316,6 @@ pub(crate) fn copy_q8g32_u16sc_to_hex_buf(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_f16_to_hex_q8_buf(
     src_f16: &[u16],
     n_kv: usize,
@@ -513,22 +510,21 @@ pub(crate) fn model_max_position(weights: &WeightSource) -> Option<usize> {
             let root = aegon_core::json::parse_json(f.config_bytes()).ok()?;
             let tc = root.get("text_config").unwrap_or(&root);
             for k in ["max_position_embeddings", "max_seq_len", "context_length"] {
-                if let Some(n) = tc.get(k).and_then(|v| v.as_usize()) {
-                    if n > 0 {
-                        return Some(n);
-                    }
+                if let Some(n) = tc.get(k).and_then(|v| v.as_usize())
+                    && n > 0
+                {
+                    return Some(n);
                 }
             }
             None
         }
         WeightSource::Gguf(g) => {
             for (k, v) in &g.metadata {
-                if k.ends_with(".context_length") {
-                    if let Some(n) = v.as_usize() {
-                        if n > 0 {
-                            return Some(n);
-                        }
-                    }
+                if k.ends_with(".context_length")
+                    && let Some(n) = v.as_usize()
+                    && n > 0
+                {
+                    return Some(n);
                 }
             }
             None
@@ -575,7 +571,7 @@ pub(crate) fn binary_search_max_ctx(ceiling: usize, mut fits: impl FnMut(usize) 
     let mut lo = 1usize;
     let mut hi = hi_units;
     while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
+        let mid = lo + (hi - lo).div_ceil(2);
         if fits(mid * HEXAGON_CTX_GRANULARITY) {
             lo = mid;
         } else {
@@ -676,12 +672,12 @@ pub(crate) fn hvx_stripe_enabled(vtcm_bytes: u64) -> bool {
 
 #[inline]
 pub(crate) fn should_stripe_mat(dtype: u32, rows: usize, cols: usize) -> bool {
-    if rows < 1536 || cols % 512 != 0 {
+    if rows < 1536 || !cols.is_multiple_of(512) {
         return false;
     }
     match dtype {
         MAT_DTYPE_Q4_G32 => {
-            matches!(cols, 1536 | 2048 | 2560) || (cols >= 4096 && cols % 1024 == 0)
+            matches!(cols, 1536 | 2048 | 2560) || (cols >= 4096 && cols.is_multiple_of(1024))
         }
         MAT_DTYPE_Q3_G32 => matches!(cols, 1536 | 2048 | 2560),
         _ => false,
@@ -838,7 +834,7 @@ pub(crate) fn validate_had_log2(name: &str, had_log2: u32, cols: usize) -> Resul
     match had_log2 {
         0 => Ok(0),
         6 | 7 => {
-            if cols < 512 || cols % 512 != 0 {
+            if cols < 512 || !cols.is_multiple_of(512) {
                 return Err(format!(
                     "Hexagon FWHT requires cols >= 512 and cols % 512 == 0 for tensor '{name}' (got cols={cols}, hadamard_log2={had_log2})"
                 ));
@@ -869,7 +865,7 @@ pub(crate) fn merge_group_had(
 
 #[inline]
 pub(crate) fn select_dsp_mat_dtype(weights: &WeightSource, name: &str, cols: usize) -> u32 {
-    if cols >= 512 && cols % 512 == 0 {
+    if cols >= 512 && cols.is_multiple_of(512) {
         if weights.is_q2_g64(name) {
             return MAT_DTYPE_Q2_G64;
         }
@@ -914,7 +910,7 @@ pub(crate) fn alloc_dsp_mat(
 }
 
 pub fn q4_stripe_rearrange_in_place(mat: &mut [u8], rows: usize, cols: usize) {
-    debug_assert!(cols >= 256 && cols % 256 == 0);
+    debug_assert!(cols >= 256 && cols.is_multiple_of(256));
     let q_stride = cols / 2;
     let n_hvx = cols / 256;
     let n_blk32 = n_hvx / 4;
@@ -954,7 +950,7 @@ pub fn q4_stripe_rearrange_in_place(mat: &mut [u8], rows: usize, cols: usize) {
 }
 
 pub fn q3_stripe_rearrange_in_place(mat: &mut [u8], rows: usize, cols: usize) {
-    debug_assert!(cols >= 512 && cols % 512 == 0);
+    debug_assert!(cols >= 512 && cols.is_multiple_of(512));
     let lo_stride = cols / 4;
     let hi_stride = cols / 8;
     let hi1_off = q3_g32_hi1_offset(rows, cols);
@@ -1603,7 +1599,7 @@ mod tests {
                     let a = if glu_mode == 1 {
                         gv / (1.0 + (-gv).exp())
                     } else {
-                        0.5 * gv * (1.0 + (0.7978845608 * (gv + 0.044715 * gv * gv * gv)).tanh())
+                        0.5 * gv * (1.0 + (0.797_884_6 * (gv + 0.044715 * gv * gv * gv)).tanh())
                     };
                     a * uv
                 })
@@ -1736,14 +1732,14 @@ mod tests {
                 };
                 let expf_fast = |v: f32| -> f32 {
                     let xc = v.clamp(-88.0f32, 88.0f32);
-                    let k = xc * 1.4426950408889634f32;
+                    let k = xc * std::f32::consts::LOG2_E;
                     let rnd = if k.is_sign_negative() { -0.5f32 } else { 0.5f32 };
                     let ki = (k + rnd) as i32;
                     let kf = ki as f32;
-                    let mut r = kf * -0.693145751953125f32 + xc;
-                    r = kf * -1.428606765330187e-6f32 + r;
+                    let mut r = kf * -0.693_145_75_f32 + xc;
+                    r += kf * -1.428_606_8e-6_f32;
                     let mut p = 0.0013888889f32;
-                    p = p * r + 0.0083333338f32;
+                    p = p * r + 0.008_333_334_f32;
                     p = p * r + 0.041666668f32;
                     p = p * r + 0.16666667f32;
                     p = p * r + 0.5f32;
@@ -1758,7 +1754,7 @@ mod tests {
                 };
                 let xc = x.clamp(-10.0f32, 10.0f32);
                 let inner = xc * xc * xc * 0.044715f32 + xc;
-                let two_u = inner * 1.5957691216057308f32;
+                let two_u = inner * 1.595_769_2_f32;
                 x * sigmoid(two_u)
             };
             let dsp_silu_approx = |x: f32| -> f32 {
@@ -1771,14 +1767,14 @@ mod tests {
                 };
                 let expf_fast = |v: f32| -> f32 {
                     let xc = v.clamp(-88.0f32, 88.0f32);
-                    let k = xc * 1.4426950408889634f32;
+                    let k = xc * std::f32::consts::LOG2_E;
                     let rnd = if k.is_sign_negative() { -0.5f32 } else { 0.5f32 };
                     let ki = (k + rnd) as i32;
                     let kf = ki as f32;
-                    let mut r = kf * -0.693145751953125f32 + xc;
-                    r = kf * -1.428606765330187e-6f32 + r;
+                    let mut r = kf * -0.693_145_75_f32 + xc;
+                    r += kf * -1.428_606_8e-6_f32;
                     let mut p = 0.0013888889f32;
-                    p = p * r + 0.0083333338f32;
+                    p = p * r + 0.008_333_334_f32;
                     p = p * r + 0.041666668f32;
                     p = p * r + 0.16666667f32;
                     p = p * r + 0.5f32;
@@ -1826,7 +1822,7 @@ mod tests {
                     } else if use_dsp_act {
                         dsp_gelu_approx(g)
                     } else {
-                        0.5 * g * (1.0 + (0.7978845608 * (g + 0.044715 * g * g * g)).tanh())
+                        0.5 * g * (1.0 + (0.797_884_6 * (g + 0.044715 * g * g * g)).tanh())
                     };
                     act[i] = a * u_ref[i];
                 }
@@ -2190,12 +2186,13 @@ mod tests {
             out
         };
 
-        let mut owned_tensors: Vec<(String, SafetensorDtype, Vec<usize>, Vec<u8>)> = Vec::new();
-        owned_tensors.push(("pre_projection.weight".into(), SafetensorDtype::F32, vec![h, 2 * bh], gen_f32_bytes(h * 2 * bh, 0.08, 0.0)));
-        owned_tensors.push(("post_projection.weight".into(), SafetensorDtype::F32, vec![bh, h], gen_f32_bytes(bh * h, 0.08, 0.0)));
-        owned_tensors.push(("model.norm.weight".into(), SafetensorDtype::F32, vec![h], gen_f32_bytes(h, 0.1, 1.0)));
-        owned_tensors.push(("model.embed_tokens.weight".into(), SafetensorDtype::F32, vec![vocab, h], gen_f32_bytes(vocab * h, 0.22, 0.0)));
-        owned_tensors.push(("masked_embedding.centroids.weight".into(), SafetensorDtype::F32, vec![num_centroids, h], gen_f32_bytes(num_centroids * h, 0.18, 0.0)));
+        let mut owned_tensors: Vec<(String, SafetensorDtype, Vec<usize>, Vec<u8>)> = vec![
+            ("pre_projection.weight".into(), SafetensorDtype::F32, vec![h, 2 * bh], gen_f32_bytes(h * 2 * bh, 0.08, 0.0)),
+            ("post_projection.weight".into(), SafetensorDtype::F32, vec![bh, h], gen_f32_bytes(bh * h, 0.08, 0.0)),
+            ("model.norm.weight".into(), SafetensorDtype::F32, vec![h], gen_f32_bytes(h, 0.1, 1.0)),
+            ("model.embed_tokens.weight".into(), SafetensorDtype::F32, vec![vocab, h], gen_f32_bytes(vocab * h, 0.22, 0.0)),
+            ("masked_embedding.centroids.weight".into(), SafetensorDtype::F32, vec![num_centroids, h], gen_f32_bytes(num_centroids * h, 0.18, 0.0)),
+        ];
         let ord: Vec<u32> = (0..vocab as u32).map(|i| (i * 37 + 11) % vocab as u32).collect();
         let ord_bytes: Vec<u8> = ord.iter().flat_map(|v| (*v as i64).to_le_bytes()).collect();
         owned_tensors.push(("masked_embedding.token_ordering".into(), SafetensorDtype::I64, vec![vocab], ord_bytes));

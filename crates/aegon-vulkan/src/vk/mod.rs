@@ -167,17 +167,16 @@ fn probe_vk_device_shares_system_ram_desktop() -> Result<bool, String> {
     let mut best_phys = phys_devs[0];
     let mut best_rank = 0u32;
     let mut best_type = 0u32;
-    if let Ok(dev_str) = std::env::var("AEGON_VK_DEVICE") {
-        if let Ok(idx) = dev_str.trim().parse::<usize>() {
-            if idx < phys_devs.len() {
-                let pd = phys_devs[idx];
-                let mut props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
-                unsafe { get_phys_props(pd, &mut props) };
-                best_phys = pd;
-                best_type = props.device_type;
-                best_rank = 1;
-            }
-        }
+    if let Ok(dev_str) = std::env::var("AEGON_VK_DEVICE")
+        && let Ok(idx) = dev_str.trim().parse::<usize>()
+        && idx < phys_devs.len()
+    {
+        let pd = phys_devs[idx];
+        let mut props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+        unsafe { get_phys_props(pd, &mut props) };
+        best_phys = pd;
+        best_type = props.device_type;
+        best_rank = 1;
     }
     if best_rank == 0 {
         for &pd in &phys_devs {

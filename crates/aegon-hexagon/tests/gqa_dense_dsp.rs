@@ -363,7 +363,7 @@ fn gqa_dense_config_validation_and_memory_budget() {
 
     let g8b_q3_slabs = 3_600_000_000u64;
     assert!(check_qwen35_hexagon_memory_budget(g8b_q3_slabs, g8b_state, 0).is_err());
-    assert!(HEXAGON_MAX_MAPPED_RPCMEM_BYTES < 2_500_000_000);
+    const { assert!(HEXAGON_MAX_MAPPED_RPCMEM_BYTES < 2_500_000_000) };
 }
 
 #[test]

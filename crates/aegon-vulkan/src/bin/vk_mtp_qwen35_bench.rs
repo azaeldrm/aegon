@@ -120,22 +120,23 @@ fn build_synth_safetensors(cfg: &Qwen35MtpConfig) -> SafetensorsFile {
     let q_dim = cfg.num_attention_heads * hd;
     let kv_dim = cfg.num_key_value_heads * hd;
 
-    let mut owned: Vec<(String, SafetensorDtype, Vec<usize>, Vec<u8>)> = Vec::new();
-    owned.push(("mtp.pre_fc_norm_embedding.weight".into(), SafetensorDtype::F32, vec![h], fill_f32_bytes(h, &mut rng, 0.05)));
-    owned.push(("mtp.pre_fc_norm_hidden.weight".into(), SafetensorDtype::F32, vec![h], fill_f32_bytes(h, &mut rng, 0.05)));
-    owned.push(("mtp.fc.weight".into(), SafetensorDtype::BF16, vec![h, 2 * h], fill_bf16_pattern(h * 2 * h, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.input_layernorm.weight".into(), SafetensorDtype::F32, vec![h], fill_f32_bytes(h, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.self_attn.q_proj.weight".into(), SafetensorDtype::BF16, vec![q_dim * 2, h], fill_bf16_pattern(q_dim * 2 * h, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.self_attn.k_proj.weight".into(), SafetensorDtype::BF16, vec![kv_dim, h], fill_bf16_pattern(kv_dim * h, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.self_attn.v_proj.weight".into(), SafetensorDtype::BF16, vec![kv_dim, h], fill_bf16_pattern(kv_dim * h, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.self_attn.o_proj.weight".into(), SafetensorDtype::BF16, vec![h, q_dim], fill_bf16_pattern(h * q_dim, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.self_attn.q_norm.weight".into(), SafetensorDtype::F32, vec![hd], fill_f32_bytes(hd, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.self_attn.k_norm.weight".into(), SafetensorDtype::F32, vec![hd], fill_f32_bytes(hd, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.post_attention_layernorm.weight".into(), SafetensorDtype::F32, vec![h], fill_f32_bytes(h, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.mlp.gate_proj.weight".into(), SafetensorDtype::BF16, vec![inter, h], fill_bf16_pattern(inter * h, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.mlp.up_proj.weight".into(), SafetensorDtype::BF16, vec![inter, h], fill_bf16_pattern(inter * h, &mut rng, 0.05)));
-    owned.push(("mtp.layers.0.mlp.down_proj.weight".into(), SafetensorDtype::BF16, vec![h, inter], fill_bf16_pattern(h * inter, &mut rng, 0.05)));
-    owned.push(("mtp.norm.weight".into(), SafetensorDtype::F32, vec![h], fill_f32_bytes(h, &mut rng, 0.05)));
+    let owned: Vec<(String, SafetensorDtype, Vec<usize>, Vec<u8>)> = vec![
+        ("mtp.pre_fc_norm_embedding.weight".into(), SafetensorDtype::F32, vec![h], fill_f32_bytes(h, &mut rng, 0.05)),
+        ("mtp.pre_fc_norm_hidden.weight".into(), SafetensorDtype::F32, vec![h], fill_f32_bytes(h, &mut rng, 0.05)),
+        ("mtp.fc.weight".into(), SafetensorDtype::BF16, vec![h, 2 * h], fill_bf16_pattern(h * 2 * h, &mut rng, 0.05)),
+        ("mtp.layers.0.input_layernorm.weight".into(), SafetensorDtype::F32, vec![h], fill_f32_bytes(h, &mut rng, 0.05)),
+        ("mtp.layers.0.self_attn.q_proj.weight".into(), SafetensorDtype::BF16, vec![q_dim * 2, h], fill_bf16_pattern(q_dim * 2 * h, &mut rng, 0.05)),
+        ("mtp.layers.0.self_attn.k_proj.weight".into(), SafetensorDtype::BF16, vec![kv_dim, h], fill_bf16_pattern(kv_dim * h, &mut rng, 0.05)),
+        ("mtp.layers.0.self_attn.v_proj.weight".into(), SafetensorDtype::BF16, vec![kv_dim, h], fill_bf16_pattern(kv_dim * h, &mut rng, 0.05)),
+        ("mtp.layers.0.self_attn.o_proj.weight".into(), SafetensorDtype::BF16, vec![h, q_dim], fill_bf16_pattern(h * q_dim, &mut rng, 0.05)),
+        ("mtp.layers.0.self_attn.q_norm.weight".into(), SafetensorDtype::F32, vec![hd], fill_f32_bytes(hd, &mut rng, 0.05)),
+        ("mtp.layers.0.self_attn.k_norm.weight".into(), SafetensorDtype::F32, vec![hd], fill_f32_bytes(hd, &mut rng, 0.05)),
+        ("mtp.layers.0.post_attention_layernorm.weight".into(), SafetensorDtype::F32, vec![h], fill_f32_bytes(h, &mut rng, 0.05)),
+        ("mtp.layers.0.mlp.gate_proj.weight".into(), SafetensorDtype::BF16, vec![inter, h], fill_bf16_pattern(inter * h, &mut rng, 0.05)),
+        ("mtp.layers.0.mlp.up_proj.weight".into(), SafetensorDtype::BF16, vec![inter, h], fill_bf16_pattern(inter * h, &mut rng, 0.05)),
+        ("mtp.layers.0.mlp.down_proj.weight".into(), SafetensorDtype::BF16, vec![h, inter], fill_bf16_pattern(h * inter, &mut rng, 0.05)),
+        ("mtp.norm.weight".into(), SafetensorDtype::F32, vec![h], fill_f32_bytes(h, &mut rng, 0.05)),
+    ];
 
     let refs: Vec<(&str, SafetensorDtype, &[usize], &[u8])> = owned
         .iter()
@@ -278,12 +279,12 @@ fn bench_variant(
                 let t0 = Instant::now();
                 drafter.draft(42, &hidden, k, &mut ids, &mut probs).unwrap();
                 wall_samples.push(t0.elapsed().as_secs_f64() * 1e3);
-                if prof {
-                    if let Some((tot_ms, stages)) = drafter.last_profile() {
-                        gpu_samples.push(*tot_ms);
-                        for &(name, ms) in stages {
-                            *stage_sums.entry(name).or_insert(0.0) += ms;
-                        }
+                if prof
+                    && let Some((tot_ms, stages)) = drafter.last_profile()
+                {
+                    gpu_samples.push(*tot_ms);
+                    for &(name, ms) in stages {
+                        *stage_sums.entry(name).or_insert(0.0) += ms;
                     }
                 }
             }
@@ -321,10 +322,10 @@ fn bench_variant(
                 drafter.commit(&commit3_toks, &commit3_hids).unwrap();
                 drafter.draft(42, &hidden, 3, &mut ids, &mut probs).unwrap();
                 wall_c.push(t0.elapsed().as_secs_f64() * 1e3);
-                if prof {
-                    if let Some((tot_ms, _)) = drafter.last_profile() {
-                        gpu_c.push(*tot_ms);
-                    }
+                if prof
+                    && let Some((tot_ms, _)) = drafter.last_profile()
+                {
+                    gpu_c.push(*tot_ms);
                 }
             }
             if prof && !gpu_c.is_empty() {

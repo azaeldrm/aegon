@@ -251,7 +251,7 @@ impl Gemma4MtpDrafter {
         }
 
         let masked_embedder = if cfg.use_ordered_embeddings {
-            if vocab % cfg.num_centroids != 0 {
+            if !vocab.is_multiple_of(cfg.num_centroids) {
                 return Err(format!(
                     "vocab_size ({vocab}) not divisible by num_centroids ({})",
                     cfg.num_centroids
@@ -673,7 +673,7 @@ impl Gemma4MtpDrafter {
             let vocab = self.cfg.vocab_size;
             let mut best_id = 0u32;
             let mut best_val = f32::NEG_INFINITY;
-            if let Some(logits_buf) = out_logits.as_deref_mut() {
+            if let Some(logits_buf) = out_logits {
                 if logits_buf.len() != vocab {
                     return Err(format!(
                         "out_logits len {} != vocab_size {vocab}",
@@ -1172,7 +1172,7 @@ struct Q8GemvCtx {
 
 fn q8_gemv_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const Q8GemvCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -1229,7 +1229,7 @@ struct Q4Avx2GemvCtx {
 #[cfg(target_arch = "x86_64")]
 fn q4_avx2_gemv_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const Q4Avx2GemvCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -1817,7 +1817,7 @@ unsafe fn sparse_head_bf16_chunk_neon(c: &SparseHeadCtx, i0: usize, i1: usize) {
 
 fn sparse_head_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const SparseHeadCtx) };
-    let chunk = (c.n_cands + n_thr - 1) / n_thr;
+    let chunk = c.n_cands.div_ceil(n_thr);
     let i0 = tid * chunk;
     let i1 = (i0 + chunk).min(c.n_cands);
     if i0 >= i1 {
@@ -2079,7 +2079,7 @@ impl FastGemma4MtpDrafter {
         }
 
         let masked_embedder = if cfg.use_ordered_embeddings {
-            if vocab % cfg.num_centroids != 0 {
+            if !vocab.is_multiple_of(cfg.num_centroids) {
                 return Err(format!(
                     "vocab_size ({vocab}) not divisible by num_centroids ({})",
                     cfg.num_centroids

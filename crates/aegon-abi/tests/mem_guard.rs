@@ -1,5 +1,5 @@
 use std::ffi::{CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -292,7 +292,7 @@ fn last_err_str() -> String {
     }
 }
 
-fn try_abi_load(path: &PathBuf, backend: AegonBackend) -> (AegonStatus, *mut aegon::AegonModel, *mut aegon::AegonEngine, String) {
+fn try_abi_load(path: &Path, backend: AegonBackend) -> (AegonStatus, *mut aegon::AegonModel, *mut aegon::AegonEngine, String) {
     let c_dsp = CString::new("/nonexistent/dsp").unwrap();
     let c_path = CString::new(path.to_str().unwrap()).unwrap();
     let opts = AegonEngineOpts {
@@ -607,8 +607,7 @@ fn tiny_gqa_dense_moe_staged_lifecycle_drops_prefill_before_decode_and_matches_v
         decode_saw_prefill_alive: Arc::clone(&overlap_count),
     };
     let staged_model = Arc::new(StagedHybridModel::new(factory, tok, cfg.eos_token_ids, 256));
-    let mut staged_cfg = StagedHybridConfig::default();
-    staged_cfg.prefill_min_tokens = 16;
+    let staged_cfg = StagedHybridConfig { prefill_min_tokens: 16, ..Default::default() };
     let mut staged_sess = StagedHybridSession::new(staged_model, 256, 1, staged_cfg).unwrap();
 
     staged_sess.prefill_tokens(&prompt).unwrap();

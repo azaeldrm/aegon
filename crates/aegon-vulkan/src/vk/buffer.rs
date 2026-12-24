@@ -115,23 +115,22 @@ impl VkContext {
         };
         let mut memory: VkDeviceMemory = 0;
         let mut rc = unsafe { (self.alloc_memory)(self.device, &mai, ptr::null(), &mut memory) };
-        if rc != VK_SUCCESS && !host_visible {
-            if let Some(sys_idx) = self.find_mem_type(
+        if rc != VK_SUCCESS && !host_visible
+            && let Some(sys_idx) = self.find_mem_type(
                 reqs.memory_type_bits,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 reqs.size,
-            ) {
-                if sys_idx != mem_idx {
-                    let mai_sys = VkMemoryAllocateInfo {
-                        s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                        p_next: ptr::null(),
-                        allocation_size: reqs.size,
-                        memory_type_index: sys_idx,
-                    };
-                    rc = unsafe { (self.alloc_memory)(self.device, &mai_sys, ptr::null(), &mut memory) };
-                }
+            )
+                && sys_idx != mem_idx
+            {
+                let mai_sys = VkMemoryAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    p_next: ptr::null(),
+                    allocation_size: reqs.size,
+                    memory_type_index: sys_idx,
+                };
+                rc = unsafe { (self.alloc_memory)(self.device, &mai_sys, ptr::null(), &mut memory) };
             }
-        }
         if rc != VK_SUCCESS {
             unsafe { (self.destroy_buffer)(self.device, buffer, ptr::null()) };
             self.check_vk(rc, &format!("vkAllocateMemory({})", reqs.size))?;

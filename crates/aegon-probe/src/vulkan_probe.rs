@@ -1096,12 +1096,9 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
     let mut mprops: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
     unsafe { get_mprops(phys, &mut mprops) };
     let find_mem = |bits: u32, flags: VkFlags| -> Option<u32> {
-        for i in 0..mprops.memory_type_count {
-            if (bits & (1 << i)) != 0 && (mprops.memory_types[i as usize].property_flags & flags) == flags {
-                return Some(i);
-            }
-        }
-        None
+        (0..mprops.memory_type_count).find(|&i| {
+            (bits & (1 << i)) != 0 && (mprops.memory_types[i as usize].property_flags & flags) == flags
+        })
     };
 
     let bw_bytes: u64 = 64 * 1024 * 1024;

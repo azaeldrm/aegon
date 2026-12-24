@@ -373,7 +373,7 @@ fn build_synthetic_mixed_pack(
         &minimal_tokenizer_bytes(vocab_size),
     )
     .unwrap();
-    let mut rng = Rng(0xDEADBEEF_1337_55AA);
+    let mut rng = Rng(0xDEAD_BEEF_1337_55AA);
 
     add_q4_matrix(&mut wr, "token_embd.weight", vocab_size, hs, &mut rng);
     add_f32_vec(&mut wr, "output_norm.weight", &vec![1.0f32; hs]);
@@ -679,7 +679,7 @@ fn two_pool_ram_tier_prefetch_shadow_coherence_stress() {
         .map(|st| vec![0xA5u8; st.stride])
         .collect();
 
-    let mut rng = Rng(0xC0FFEE_1234_9876);
+    let mut rng = Rng(0xC0_FFEE_1234_9876);
     let max_slot_stride = h.storage.iter().map(|s| s.stride).max().unwrap();
 
     for step in 0..18usize {
@@ -1118,7 +1118,6 @@ fn invoke_m16_moe_emu(
     emu.invoke(16, 2, 2, &mut args)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_prefill_emu_pass(
     emu: &HostDspEmu,
     weights: &WeightSource,

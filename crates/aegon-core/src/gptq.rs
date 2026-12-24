@@ -151,7 +151,7 @@ impl CalibMeta {
                 ));
             }
         }
-        let docs = docs.unwrap_or_else(|| if doc_lens.is_empty() { 1 } else { doc_lens.len() });
+        let docs = docs.unwrap_or(if doc_lens.is_empty() { 1 } else { doc_lens.len() });
         if doc_lens.is_empty() {
             doc_lens.push(tokens);
         } else if docs != doc_lens.len() {
@@ -407,7 +407,7 @@ unsafe fn sgemm_sub_kernel_avx2(
             let mut j = j0;
             while j < j_vec_end {
                 unsafe {
-                    let c0_ptr = c.as_mut_ptr().add((i + 0) * ldc + j);
+                    let c0_ptr = c.as_mut_ptr().add(i * ldc + j);
                     let c1_ptr = c.as_mut_ptr().add((i + 1) * ldc + j);
                     let c2_ptr = c.as_mut_ptr().add((i + 2) * ldc + j);
                     let c3_ptr = c.as_mut_ptr().add((i + 3) * ldc + j);
@@ -427,7 +427,7 @@ unsafe fn sgemm_sub_kernel_avx2(
                     let mut c50 = _mm256_loadu_ps(c5_ptr);
                     let mut c51 = _mm256_loadu_ps(c5_ptr.add(8));
 
-                    let a0_ptr = a.as_ptr().add((i + 0) * lda);
+                    let a0_ptr = a.as_ptr().add(i * lda);
                     let a1_ptr = a.as_ptr().add((i + 1) * lda);
                     let a2_ptr = a.as_ptr().add((i + 2) * lda);
                     let a3_ptr = a.as_ptr().add((i + 3) * lda);
@@ -579,13 +579,13 @@ unsafe fn sgemm_nt_kernel_avx2(c: &mut [f32], a: &[f32], b: &[f32], m: usize, n:
     let k_vec = k & !7;
     let mut i = 0usize;
     while i + 3 <= m {
-        let a0 = unsafe { a.as_ptr().add((i + 0) * k) };
+        let a0 = unsafe { a.as_ptr().add(i * k) };
         let a1 = unsafe { a.as_ptr().add((i + 1) * k) };
         let a2 = unsafe { a.as_ptr().add((i + 2) * k) };
         let mut j = 0usize;
         while j + 4 <= n {
             unsafe {
-                let b0 = b.as_ptr().add((j + 0) * k);
+                let b0 = b.as_ptr().add(j * k);
                 let b1 = b.as_ptr().add((j + 1) * k);
                 let b2 = b.as_ptr().add((j + 2) * k);
                 let b3 = b.as_ptr().add((j + 3) * k);
@@ -762,7 +762,7 @@ unsafe fn syrk_strip_chunk_avx2(
                 for _t in 0..tb {
                     let b0 = _mm256_loadu_ps(y_row.add(j));
                     let b1 = _mm256_loadu_ps(y_row.add(j + 8));
-                    let a0 = _mm256_set1_ps(*y_row.add(i + 0));
+                    let a0 = _mm256_set1_ps(*y_row.add(i));
                     c00 = _mm256_fmadd_ps(a0, b0, c00);
                     c01 = _mm256_fmadd_ps(a0, b1, c01);
                     let a1 = _mm256_set1_ps(*y_row.add(i + 1));
@@ -1250,7 +1250,7 @@ fn reverse_cholesky_upper_inplace_parallel(r: &mut [f64], n: usize, num_threads:
                 }
             }
         } else {
-            let rows_per = (k0 + thr_solve - 1) / thr_solve;
+            let rows_per = k0.div_ceil(thr_solve);
             std::thread::scope(|s| {
                 let mut tr_rem = &mut *top_rows;
                 let mut r12_rem = r12.as_mut_slice();
@@ -1357,7 +1357,7 @@ fn invert_upper_triangular_to_f32_parallel(r: &[f64], n: usize, num_threads: usi
     }
 
     const COL_BLK: usize = 64;
-    let n_blks = (n + COL_BLK - 1) / COL_BLK;
+    let n_blks = n.div_ceil(COL_BLK);
     let next_blk = AtomicUsize::new(0);
     let results: Mutex<Vec<(usize, usize, Vec<f32>)>> = Mutex::new(Vec::with_capacity(n_blks));
     let n_thr = num_threads.min(n_blks.max(1));
@@ -1827,7 +1827,7 @@ pub fn rotate_hessian_fwht_f64(h: &mut [f64], cols: usize, had_log2: u32) -> Res
         return Ok(());
     }
     let blk = 1usize << had_log2;
-    if cols % blk != 0 {
+    if !cols.is_multiple_of(blk) {
         return Err(format!(
             "rotate_hessian_fwht_f64: cols={cols} not divisible by block size {blk} (had_log2={had_log2})"
         ));
@@ -1886,7 +1886,7 @@ pub fn gptq_quantize_q2(
     let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
 
     const _: () = assert!(
-        GPTQ_BLOCK_SIZE > 0 && GPTQ_BLOCK_SIZE % 64 == 0,
+        GPTQ_BLOCK_SIZE > 0 && GPTQ_BLOCK_SIZE.is_multiple_of(64),
         "GPTQ_BLOCK_SIZE must be a non-zero multiple of 64 for Q2_G64 and Q2_G32 column blocks"
     );
     let block_size = GPTQ_BLOCK_SIZE;
@@ -2271,7 +2271,7 @@ pub fn gptq_quantize_q4_g32_mse_parallel(
         gptq_quantize_q4_g32_mse_slice(w, rows, cols, hinv_u, qs_all, sc_all, None);
         return;
     }
-    let rows_per = (rows + n_thr - 1) / n_thr;
+    let rows_per = rows.div_ceil(n_thr);
     std::thread::scope(|s| {
         let mut w_rem = w;
         let mut q_rem = qs_all;
@@ -2526,7 +2526,6 @@ fn accum_weighted_output_error(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn pack_expert_gptq_fmt(
     eid: usize,
     hs: usize,
@@ -2773,7 +2772,6 @@ pub fn pack_expert_gptq_fmt(
     metrics
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn pack_expert_gptq(
     eid: usize,
     hs: usize,
@@ -2961,7 +2959,7 @@ unsafe fn sgemm_nn_avx2(c: &mut [f32], a: &[f32], bt: &[f32], m: usize, n: usize
                 let mut j = j0;
                 while j < j_vec_end {
                     unsafe {
-                        let c0p = c.as_mut_ptr().add((i + 0) * n + j);
+                        let c0p = c.as_mut_ptr().add(i * n + j);
                         let c1p = c.as_mut_ptr().add((i + 1) * n + j);
                         let c2p = c.as_mut_ptr().add((i + 2) * n + j);
                         let c3p = c.as_mut_ptr().add((i + 3) * n + j);
@@ -2981,7 +2979,7 @@ unsafe fn sgemm_nn_avx2(c: &mut [f32], a: &[f32], bt: &[f32], m: usize, n: usize
                         let mut c50 = _mm256_loadu_ps(c5p);
                         let mut c51 = _mm256_loadu_ps(c5p.add(8));
 
-                        let a0p = a.as_ptr().add((i + 0) * k);
+                        let a0p = a.as_ptr().add(i * k);
                         let a1p = a.as_ptr().add((i + 1) * k);
                         let a2p = a.as_ptr().add((i + 2) * k);
                         let a3p = a.as_ptr().add((i + 3) * k);
@@ -3127,7 +3125,6 @@ fn load_gguf_expert_rotated(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn compute_layer_expert_sensitivities_with<F>(
     calib: &CalibLayer,
     layer: usize,
@@ -3306,7 +3303,6 @@ where
     Ok(recs)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn compute_layer_expert_sensitivities(
     weights: &WeightSource,
     calib: &CalibLayer,
@@ -4767,8 +4763,8 @@ mod tests {
         for i in 0..cols {
             h_fail[i * cols + i] = 1.0;
         }
-        h_fail[0 * cols + 1] = 1000.0;
-        h_fail[1 * cols + 0] = 1000.0;
+        h_fail[1] = 1000.0;
+        h_fail[cols] = 1000.0;
         write_triu_f64_hessian(&p_fail, &h_fail, cols).unwrap();
         let err_fail = th
             .load_hinv_chol(&p_fail, cols, 0, GPTQ_DAMP_Q4_TRUNK, 2)
@@ -4783,8 +4779,8 @@ mod tests {
         for i in 0..cols {
             h_esc[i * cols + i] = 1.0;
         }
-        h_esc[0 * cols + 1] = 1.02;
-        h_esc[1 * cols + 0] = 1.02;
+        h_esc[1] = 1.02;
+        h_esc[cols] = 1.02;
         write_triu_f64_hessian(&p_esc, &h_esc, cols).unwrap();
         let (u_esc, mult) = th
             .load_hinv_chol_with_mult(&p_esc, cols, 0, GPTQ_DAMP_Q4_TRUNK, 2)

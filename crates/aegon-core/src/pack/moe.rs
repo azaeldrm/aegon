@@ -91,7 +91,7 @@ pub(super) fn validate_copy_experts_source(
         }
         if had > 0 {
             let blk = 1usize << had;
-            if cfg.hidden_size % blk != 0 || moe.expert_intermediate % blk != 0 {
+            if !cfg.hidden_size.is_multiple_of(blk) || moe.expert_intermediate % blk != 0 {
                 return Err(PackError::Format(format!(
                     "--copy-experts-from '{}' layer {l} expert had_log2={had} incompatible with hidden={} exp_inter={}",
                     src_path.display(),
@@ -369,7 +369,6 @@ pub(super) fn make_data_free_mixed_layer_dtypes(num_experts: usize, q3_frac: f64
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_moe_mixed_alloc<FL, FR>(
     first_moe_layer: usize,
     num_layers: usize,
@@ -391,7 +390,7 @@ where
     let Some(budget) = opts.moe_mixed_budget else {
         return Ok(None);
     };
-    if (hs % 64 != 0) || (moe_inter % 64 != 0) {
+    if !hs.is_multiple_of(64) || !moe_inter.is_multiple_of(64) {
         return Err(PackError::Format(format!(
             "--moe-mixed requires hidden_size ({hs}) and moe_intermediate_size ({moe_inter}) divisible by 64"
         )));
@@ -510,7 +509,6 @@ fn rtn_quantize_matrix_with_mse(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_moe_layer_aegon_records<FL>(
     layer: usize,
     num_layers: usize,

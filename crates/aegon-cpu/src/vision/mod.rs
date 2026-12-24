@@ -58,7 +58,7 @@ impl VisionEncoder {
         tap: Option<&mut dyn FnMut(&str, &[f32])>,
     ) -> Result<ImageEmbeds, String> {
         let side_mult = self.cfg.patch_size * self.cfg.merge;
-        if width == 0 || height == 0 || width % side_mult != 0 || height % side_mult != 0 {
+        if width == 0 || height == 0 || !width.is_multiple_of(side_mult) || !height.is_multiple_of(side_mult) {
             return Err(format!(
                 "image size {width}x{height} must be positive multiples of {side_mult}"
             ));

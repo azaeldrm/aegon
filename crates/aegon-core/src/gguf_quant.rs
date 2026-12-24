@@ -181,7 +181,7 @@ pub fn dequantize_gguf_row(ty: GgmlType, row_bytes: &[u8], dst: &mut [f32]) -> R
                     let out_c = &mut dst[base + n * 128..base + (n + 1) * 128];
                     for l in 0..32 {
                         let is = l / 16;
-                        let q1 = ((ql_c[l] & 0x0f) | (((qh_c[l] >> 0) & 3) << 4)) as i32 - 32;
+                        let q1 = ((ql_c[l] & 0x0f) | ((qh_c[l] & 3) << 4)) as i32 - 32;
                         let q2 = ((ql_c[l + 32] & 0x0f) | (((qh_c[l] >> 2) & 3) << 4)) as i32 - 32;
                         let q3 = ((ql_c[l] >> 4) | (((qh_c[l] >> 4) & 3) << 4)) as i32 - 32;
                         let q4 = ((ql_c[l + 32] >> 4) | (((qh_c[l] >> 6) & 3) << 4)) as i32 - 32;
@@ -772,7 +772,7 @@ pub fn dot_gguf_row(
                     let mut sums = [0i32; 8];
                     for l in 0..32 {
                         let is = l / 16;
-                        let q1 = ((ql_c[l] & 0x0f) | (((qh_c[l] >> 0) & 3) << 4)) as i32 - 32;
+                        let q1 = ((ql_c[l] & 0x0f) | ((qh_c[l] & 3) << 4)) as i32 - 32;
                         let q2 = ((ql_c[l + 32] & 0x0f) | (((qh_c[l] >> 2) & 3) << 4)) as i32 - 32;
                         let q3 = ((ql_c[l] >> 4) | (((qh_c[l] >> 4) & 3) << 4)) as i32 - 32;
                         let q4 = ((ql_c[l + 32] >> 4) | (((qh_c[l] >> 6) & 3) << 4)) as i32 - 32;

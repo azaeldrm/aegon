@@ -326,7 +326,7 @@ impl DSparkVulkanDrafter {
         let flush_if_needed = |slabs: &mut Vec<VkBuf>, sb: &mut SlabBuilder, needed: usize| -> Result<usize, String> {
             let projected = align_up((sb.data.len() + needed + align_slack) as u64, 256) as usize;
             if !sb.data.is_empty() && projected > max_slab_bytes {
-                let finished = std::mem::replace(sb, SlabBuilder::new());
+                let finished = std::mem::take(sb);
                 slabs.push(finished.upload(vk)?);
             }
             Ok(slabs.len())
@@ -636,14 +636,14 @@ impl DSparkVulkanDrafter {
     }
 
     pub fn rollback(&mut self, pos: usize) {
-        if let Some(mut p) = self.pending_dev_aux.take() {
-            if pos > p.start_pos {
-                if pos < p.start_pos + p.count {
-                    p.count = pos - p.start_pos;
-                }
-                self.pending_dev_aux = Some(p);
-                return;
+        if let Some(mut p) = self.pending_dev_aux.take()
+            && pos > p.start_pos
+        {
+            if pos < p.start_pos + p.count {
+                p.count = pos - p.start_pos;
             }
+            self.pending_dev_aux = Some(p);
+            return;
         }
         if self.aux_gather_count > 0 {
             if pos <= self.aux_gather_start_pos {
@@ -965,8 +965,8 @@ impl DSparkVulkanDrafter {
                     batch,
                     y_row_stride,
                 },
-                (loc.rows + 1) / 2,
-                (batch + 3) / 4,
+                loc.rows.div_ceil(2),
+                batch.div_ceil(4),
                 1,
             ),
         }
@@ -1004,21 +1004,21 @@ impl DSparkVulkanDrafter {
 
         let fc_slab = &self.slabs[self.fc_slab_idx];
         let mut pre_q = false;
-        if matches!(self.fc_mat, DMat::Q4(_)) && b_u > 8 {
-            if let DMat::Q4(ms) = self.fc_mat {
-                vk.prepare_batch_input(
-                    &aux_ref,
-                    &self.batch_q,
-                    &self.batch_m,
-                    src_x_f32_off,
-                    self.off_rot,
-                    aux_u,
-                    b_u,
-                    0,
-                    &[&ms],
-                )?;
-                pre_q = true;
-            }
+        if matches!(self.fc_mat, DMat::Q4(_)) && b_u > 8
+            && let DMat::Q4(ms) = self.fc_mat
+        {
+            vk.prepare_batch_input(
+                &aux_ref,
+                &self.batch_q,
+                &self.batch_m,
+                src_x_f32_off,
+                self.off_rot,
+                aux_u,
+                b_u,
+                0,
+                &[&ms],
+            )?;
+            pre_q = true;
         }
         Self::dispatch_mat(
             vk,
@@ -1054,21 +1054,21 @@ impl DSparkVulkanDrafter {
         vk.barrier();
 
         let mut kv_pre_q = false;
-        if b_u > 8 {
-            if let Some(DMat::Q4(ms)) = self.layers.first().map(|l| l.k_proj) {
-                vk.prepare_batch_input(
-                    &self.act_buf,
-                    &self.batch_q,
-                    &self.batch_m,
-                    self.off_ctx,
-                    self.off_rot,
-                    hs_u,
-                    b_u,
-                    0,
-                    &[&ms],
-                )?;
-                kv_pre_q = true;
-            }
+        if b_u > 8
+            && let Some(DMat::Q4(ms)) = self.layers.first().map(|l| l.k_proj)
+        {
+            vk.prepare_batch_input(
+                &self.act_buf,
+                &self.batch_q,
+                &self.batch_m,
+                self.off_ctx,
+                self.off_rot,
+                hs_u,
+                b_u,
+                0,
+                &[&ms],
+            )?;
+            kv_pre_q = true;
         }
         for (l, layer) in self.layers.iter().enumerate() {
             let attn_slab = &self.slabs[layer.attn_slab_idx];
@@ -1334,21 +1334,21 @@ impl DSparkVulkanDrafter {
                 }
             } else {
                 let mut qkv_pre_q = false;
-                if g_u > 8 {
-                    if let DMat::Q4(ms) = layer.q_proj {
-                        vk.prepare_batch_input(
-                            &self.act_buf,
-                            &self.batch_q,
-                            &self.batch_m,
-                            self.off_norm,
-                            self.off_rot,
-                            hs_u,
-                            g_u,
-                            0,
-                            &[&ms],
-                        )?;
-                        qkv_pre_q = true;
-                    }
+                if g_u > 8
+                    && let DMat::Q4(ms) = layer.q_proj
+                {
+                    vk.prepare_batch_input(
+                        &self.act_buf,
+                        &self.batch_q,
+                        &self.batch_m,
+                        self.off_norm,
+                        self.off_rot,
+                        hs_u,
+                        g_u,
+                        0,
+                        &[&ms],
+                    )?;
+                    qkv_pre_q = true;
                 }
                 Self::dispatch_mat(
                     vk, pipes, attn_slab, layer.q_proj, &self.act_buf, &self.batch_q, &self.batch_m,
@@ -1401,8 +1401,8 @@ impl DSparkVulkanDrafter {
 
             let g_ratio = c.num_attention_heads / c.num_key_value_heads;
             let gh = (g_ratio as u32).min(4);
-            let n_hg = ((g_ratio as u32) + gh - 1) / gh;
-            let n_blocks = (total_kv + 63) / 64;
+            let n_hg = (g_ratio as u32).div_ceil(gh);
+            let n_blocks = total_kv.div_ceil(64);
             let attn_scratch = vk.attn_scratch_buf();
             let per_split_floats = g * c.num_attention_heads * (c.head_dim + 4);
             let max_s_scratch = ((attn_scratch.size / 4) / per_split_floats).min(32) as u32;
@@ -1536,21 +1536,21 @@ impl DSparkVulkanDrafter {
                 }
                 _ => {
                     let mut gu_pre_q = false;
-                    if g_u > 8 {
-                        if let DMat::Q4(ms) = layer.gate_proj {
-                            vk.prepare_batch_input(
-                                &self.act_buf,
-                                &self.batch_q,
-                                &self.batch_m,
-                                self.off_norm,
-                                self.off_rot,
-                                hs_u,
-                                g_u,
-                                0,
-                                &[&ms],
-                            )?;
-                            gu_pre_q = true;
-                        }
+                    if g_u > 8
+                        && let DMat::Q4(ms) = layer.gate_proj
+                    {
+                        vk.prepare_batch_input(
+                            &self.act_buf,
+                            &self.batch_q,
+                            &self.batch_m,
+                            self.off_norm,
+                            self.off_rot,
+                            hs_u,
+                            g_u,
+                            0,
+                            &[&ms],
+                        )?;
+                        gu_pre_q = true;
                     }
                     Self::dispatch_mat(
                         vk, pipes, mlp_gu_slab, layer.gate_proj, &self.act_buf, &self.batch_q,
@@ -1576,7 +1576,7 @@ impl DSparkVulkanDrafter {
                             alpha: 1.0,
                             b_stride: 0,
                         },
-                        (act_cnt + 63) / 64,
+                        act_cnt.div_ceil(64),
                         1,
                         1,
                     )?;
@@ -1753,7 +1753,7 @@ impl DSparkVulkanDrafter {
         k_keep: usize,
         out_tokens: &mut Vec<u32>,
         out_confidence: &mut Vec<f32>,
-        mut out_conf_logits: Option<&mut Vec<f32>>,
+        out_conf_logits: Option<&mut Vec<f32>>,
     ) {
         out_tokens.resize(k_keep, 0);
         out_confidence.resize(k_keep, 0.0);
@@ -1762,7 +1762,7 @@ impl DSparkVulkanDrafter {
             ptr::copy_nonoverlapping(tok_src, out_tokens.as_mut_ptr(), k_keep);
             let prob_src = (self.io_buf.mapped as *const f32).add(self.io_conf_prob_f32 as usize);
             ptr::copy_nonoverlapping(prob_src, out_confidence.as_mut_ptr(), k_keep);
-            if let Some(cl) = out_conf_logits.as_deref_mut() {
+            if let Some(cl) = out_conf_logits {
                 cl.resize(k_keep, 0.0);
                 let l_src = (self.io_buf.mapped as *const f32).add(self.io_conf_logit_f32 as usize);
                 ptr::copy_nonoverlapping(l_src, cl.as_mut_ptr(), k_keep);
@@ -1777,7 +1777,7 @@ impl DSparkVulkanDrafter {
         out_tokens: &mut Vec<u32>,
         out_confidence: &mut Vec<f32>,
         out_conf_logits: Option<&mut Vec<f32>>,
-        mut out_base_logits: Option<&mut Vec<f32>>,
+        out_base_logits: Option<&mut Vec<f32>>,
     ) -> Result<(), String> {
         let g = self.cfg.block_size;
         let k_keep = k_max.min(g);
@@ -1866,7 +1866,7 @@ impl DSparkVulkanDrafter {
         }
 
         self.read_io_results(k_keep, out_tokens, out_confidence, out_conf_logits);
-        if let (Some(bl), Some(bs)) = (out_base_logits.as_deref_mut(), base_stage) {
+        if let (Some(bl), Some(bs)) = (out_base_logits, base_stage) {
             let n = k_keep * self.cfg.vocab_size;
             bl.resize(n, 0.0);
             unsafe {

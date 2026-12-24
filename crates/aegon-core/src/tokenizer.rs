@@ -824,7 +824,7 @@ impl AegonTokenizer {
                 }
             }
         }
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        special_tokens.sort_by_key(|t| std::cmp::Reverse(t.0.len()));
 
         let mut max_vocab_id = vocab_obj.len();
         for id_val in vocab_obj.values() {
@@ -997,10 +997,10 @@ impl AegonTokenizer {
                 if let (Some(content), Some(id)) = (
                     item.get("content").and_then(JsonValue::as_str),
                     item.get("id").and_then(JsonValue::as_u64),
-                ) {
-                    if !content.is_empty() {
-                        added_by_id.insert(id as u32, content.to_string());
-                    }
+                )
+                    && !content.is_empty()
+                {
+                    added_by_id.insert(id as u32, content.to_string());
                 }
             }
         }
@@ -1013,10 +1013,10 @@ impl AegonTokenizer {
                 if let (Ok(id), Some(content)) = (
                     id_str.parse::<u32>(),
                     item.get("content").and_then(JsonValue::as_str),
-                ) {
-                    if !content.is_empty() {
-                        added_by_id.entry(id).or_insert_with(|| content.to_string());
-                    }
+                )
+                    && !content.is_empty()
+                {
+                    added_by_id.entry(id).or_insert_with(|| content.to_string());
                 }
             }
         }
@@ -1248,7 +1248,7 @@ impl AegonTokenizer {
 
         if merges_len
             .checked_mul(12)
-            .map_or(true, |need| need > buf.len().saturating_sub(p))
+            .is_none_or(|need| need > buf.len().saturating_sub(p))
         {
             return Err("truncated AEGTOK1 merges section".into());
         }
@@ -1262,7 +1262,7 @@ impl AegonTokenizer {
 
         if special_len
             .checked_mul(6)
-            .map_or(true, |need| need > buf.len().saturating_sub(p))
+            .is_none_or(|need| need > buf.len().saturating_sub(p))
         {
             return Err("truncated AEGTOK1 special_tokens section".into());
         }
@@ -1390,10 +1390,10 @@ impl AegonTokenizer {
             } else {
                 for (sp, id) in &self.special_tokens {
                     let sb = sp.as_bytes();
-                    if !sb.is_empty() && sb[0] == b0 && sb.len() <= rem.len() && rem.starts_with(sb) {
-                        if matched.map_or(true, |(mlen, _)| sb.len() > mlen) {
-                            matched = Some((sb.len(), *id));
-                        }
+                    if !sb.is_empty() && sb[0] == b0 && sb.len() <= rem.len() && rem.starts_with(sb)
+                        && matched.is_none_or(|(mlen, _)| sb.len() > mlen)
+                    {
+                        matched = Some((sb.len(), *id));
                     }
                 }
             }
@@ -1425,12 +1425,12 @@ impl AegonTokenizer {
                 let mut best_idx = usize::MAX;
                 let mut best_merged = 0u32;
                 for i in 0..ids.len() - 1 {
-                    if let Some(&(rank, merged)) = self.merges.get(&(ids[i], ids[i + 1])) {
-                        if rank < best_rank {
-                            best_rank = rank;
-                            best_idx = i;
-                            best_merged = merged;
-                        }
+                    if let Some(&(rank, merged)) = self.merges.get(&(ids[i], ids[i + 1]))
+                        && rank < best_rank
+                    {
+                        best_rank = rank;
+                        best_idx = i;
+                        best_merged = merged;
                     }
                 }
                 if best_idx == usize::MAX {
@@ -1481,15 +1481,15 @@ impl AegonTokenizer {
                 prev[nj] = i;
             }
             let pi = prev[i];
-            if pi != usize::MAX {
-                if let Some(&(pr, _)) = self.merges.get(&(tok[pi], tok[i])) {
-                    heap.push(Reverse((pr, pi)));
-                }
+            if pi != usize::MAX
+                && let Some(&(pr, _)) = self.merges.get(&(tok[pi], tok[i]))
+            {
+                heap.push(Reverse((pr, pi)));
             }
-            if nj != usize::MAX {
-                if let Some(&(nr, _)) = self.merges.get(&(tok[i], tok[nj])) {
-                    heap.push(Reverse((nr, i)));
-                }
+            if nj != usize::MAX
+                && let Some(&(nr, _)) = self.merges.get(&(tok[i], tok[nj]))
+            {
+                heap.push(Reverse((nr, i)));
             }
         }
 
@@ -1582,10 +1582,10 @@ impl AegonTokenizer {
             }
             return String::from_utf8_lossy(&raw).into_owned();
         }
-        if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
-            if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
-                return String::from_utf8_lossy(&[b]).into_owned();
-            }
+        if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>')
+            && let Ok(b) = u8::from_str_radix(&piece[3..5], 16)
+        {
+            return String::from_utf8_lossy(&[b]).into_owned();
         }
         piece.replace('▁', " ")
     }
@@ -1621,11 +1621,11 @@ impl AegonTokenizer {
                 }
                 continue;
             }
-            if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
-                if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
-                    raw_bytes.push(b);
-                    continue;
-                }
+            if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>')
+                && let Ok(b) = u8::from_str_radix(&piece[3..5], 16)
+            {
+                raw_bytes.push(b);
+                continue;
             }
             let replaced = piece.replace('▁', " ");
             raw_bytes.extend_from_slice(replaced.as_bytes());

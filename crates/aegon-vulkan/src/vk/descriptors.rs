@@ -99,12 +99,12 @@ impl VkContext {
                         }
                     }
                     for &other_b in &k.bufs[..k.n_bufs as usize] {
-                        if other_b != buffer {
-                            if let Some(v) = st.buf_refs.get_mut(&other_b) {
-                                v.retain(|x| x != &k);
-                                if v.is_empty() {
-                                    st.buf_refs.remove(&other_b);
-                                }
+                        if other_b != buffer
+                            && let Some(v) = st.buf_refs.get_mut(&other_b)
+                        {
+                            v.retain(|x| x != &k);
+                            if v.is_empty() {
+                                st.buf_refs.remove(&other_b);
                             }
                         }
                     }

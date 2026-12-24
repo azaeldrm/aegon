@@ -183,7 +183,6 @@ pub fn route_moe_sigmoid_topk(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_moe_experts_view_parallel(
     pool: &CpuPool,
     weights: &WeightSource,
@@ -902,7 +901,6 @@ fn shortconv_step_cpu(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn deltanet_step_cpu(
     cfg: &Qwen35Config,
     dn: &mut DeltaNetState,
@@ -1294,8 +1292,7 @@ impl Qwen35CpuSession {
     }
 
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
-        batch_len >= 1
-            && batch_len <= QWEN35_CPU_VERIFY_MAX_B
+        (1..=QWEN35_CPU_VERIFY_MAX_B).contains(&batch_len)
             && self.pos + batch_len <= self.max_ctx
     }
 

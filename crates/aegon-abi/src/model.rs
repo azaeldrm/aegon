@@ -84,18 +84,18 @@ fn declared_model_max_context(weights: &WeightSource, path: &Path) -> Option<usi
         let root = aegon_core::json::parse_json(bytes).ok()?;
         let tc = root.get("text_config").unwrap_or(&root);
         for key in ["max_position_embeddings", "max_seq_len", "context_length"] {
-            if let Some(n) = tc.get(key).and_then(|v| v.as_usize()) {
-                if n > 0 {
-                    return Some(n);
-                }
+            if let Some(n) = tc.get(key).and_then(|v| v.as_usize())
+                && n > 0
+            {
+                return Some(n);
             }
         }
         if root.get("text_config").is_some() {
             for key in ["max_position_embeddings", "max_seq_len", "context_length"] {
-                if let Some(n) = root.get(key).and_then(|v| v.as_usize()) {
-                    if n > 0 {
-                        return Some(n);
-                    }
+                if let Some(n) = root.get(key).and_then(|v| v.as_usize())
+                    && n > 0
+                {
+                    return Some(n);
                 }
             }
         }
@@ -106,12 +106,11 @@ fn declared_model_max_context(weights: &WeightSource, path: &Path) -> Option<usi
         WeightSource::Aegon(f) => from_config_bytes(f.config_bytes()),
         WeightSource::Gguf(g) => {
             for (k, v) in &g.metadata {
-                if k.ends_with(".context_length") {
-                    if let Some(n) = v.as_usize() {
-                        if n > 0 {
-                            return Some(n);
-                        }
-                    }
+                if k.ends_with(".context_length")
+                    && let Some(n) = v.as_usize()
+                    && n > 0
+                {
+                    return Some(n);
                 }
             }
             None

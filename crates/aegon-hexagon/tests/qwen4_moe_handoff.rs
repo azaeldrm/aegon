@@ -696,12 +696,11 @@ fn qwen4_moe_max_hexagon_ctx_and_all_models_table() {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.is_file() {
-                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                        if ext == "aegon" || ext == "gguf" {
-                            out.push(p);
-                        }
-                    }
+                if p.is_file()
+                    && let Some(ext) = p.extension().and_then(|e| e.to_str())
+                    && (ext == "aegon" || ext == "gguf")
+                {
+                    out.push(p);
                 }
             }
         }

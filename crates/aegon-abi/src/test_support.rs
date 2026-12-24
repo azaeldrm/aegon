@@ -312,7 +312,7 @@ pub fn qwen35_compare_kv_per_position(
         || k_a.len() != k_b.len()
         || v_a.len() != v_b.len()
         || k_a.len() != v_a.len()
-        || k_a.len() % kv_dim != 0
+        || !k_a.len().is_multiple_of(kv_dim)
     {
         return Qwen35KvDiffStats {
             positions: 0,

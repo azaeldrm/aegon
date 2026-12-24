@@ -229,7 +229,7 @@ fn validate_moe_had(name: &str, had_log2: u32, cols: usize) -> Result<(), String
         return Err(format!("unsupported had_log2={had_log2} on {name} (expected 0, 6, or 7)"));
     }
     let blk = 1usize << had_log2;
-    if cols % blk != 0 {
+    if !cols.is_multiple_of(blk) {
         return Err(format!("had_log2={had_log2} on {name} requires cols ({cols}) % {blk} == 0"));
     }
     Ok(())
@@ -738,7 +738,7 @@ impl Qwen35VulkanModel {
          -> Result<usize, String> {
             let projected = align_up((sb.data.len() + needed + align_slack) as u64, 256) as usize;
             if !sb.data.is_empty() && projected > max_slab_bytes {
-                let finished = std::mem::replace(sb, SlabBuilder::new());
+                let finished = std::mem::take(sb);
                 slabs.push(finished.upload(&vk)?);
                 for name in pending_release.drain(..) {
                     release_matrix_pages(&weights, &name);
@@ -1143,8 +1143,8 @@ impl Qwen35VulkanModel {
                                 "{p} single expert size {expert_stride_bytes}B exceeds max slab {max_slab_bytes}B"
                             ));
                         }
-                        let n_slabs = (moe.num_experts + max_per_slab - 1) / max_per_slab;
-                        let per_slab = (moe.num_experts + n_slabs - 1) / n_slabs;
+                        let n_slabs = moe.num_experts.div_ceil(max_per_slab);
+                        let per_slab = moe.num_experts.div_ceil(n_slabs);
 
                         let mut expert_slabs = Vec::with_capacity(n_slabs);
                         let mut e_start = 0usize;
@@ -2026,7 +2026,7 @@ impl Qwen35VulkanSession {
                             batch: b_u,
                             save_snap: save_snap_flag,
                         },
-                        (qkv_u + 63) / 64, 1, 1,
+                        qkv_u.div_ceil(64), 1, 1,
                     )?;
                     vk.barrier();
                     if prof { vk.prof_mark("conv"); }
@@ -2236,7 +2236,7 @@ impl Qwen35VulkanSession {
                             batch: b_u,
                             flags: save_snap_flag,
                         },
-                        (hs_u + 63) / 64, 1, 1,
+                        hs_u.div_ceil(64), 1, 1,
                     )?;
                     vk.barrier();
                     if prof { vk.prof_mark("sc_conv"); }
@@ -2429,7 +2429,7 @@ impl Qwen35VulkanSession {
                         MatKind::Q2G32 => &vk.p_moe_q2g32_glu[0],
                         other => return Err(format!("unsupported MoE gate/up expert kind {other:?}")),
                     };
-                    let glu_gx = (exp_inter_u + 3) / 4;
+                    let glu_gx = exp_inter_u.div_ceil(4);
                     for es in expert_slabs {
                         vk.dispatch(
                             glu_pipe,
@@ -2473,7 +2473,7 @@ impl Qwen35VulkanSession {
                         MatKind::Q2G32 => &vk.p_moe_q2g32_down[0],
                         other => return Err(format!("unsupported MoE down expert kind {other:?}")),
                     };
-                    let down_gx = (hs_u + 3) / 4;
+                    let down_gx = hs_u.div_ceil(4);
                     for es in expert_slabs {
                         vk.dispatch(
                             down_pipe,
@@ -2513,7 +2513,7 @@ impl Qwen35VulkanSession {
                             dst_off: self.off_o,
                             batch: b_u,
                         },
-                        (hs_u + 63) / 64, b_u, 1,
+                        hs_u.div_ceil(64), b_u, 1,
                     )?;
                     vk.barrier();
                     if prof { vk.prof_mark("moe_red"); }
@@ -3207,7 +3207,7 @@ impl Qwen35VulkanSession {
                             dst_off: self.off_o,
                             batch: b_u,
                         },
-                        (hs_u + 63) / 64, b_u, 1,
+                        hs_u.div_ceil(64), b_u, 1,
                     )?;
                     vk.barrier();
                     accum_macs = 0;
@@ -3256,7 +3256,7 @@ impl Qwen35VulkanSession {
                         src_vec4_off: self.off_h / 4,
                         dst_vec4_off: 0,
                     },
-                    (hs_v4 + 63) / 64,
+                    hs_v4.div_ceil(64),
                     b_u,
                     1,
                 )?;
@@ -3564,7 +3564,7 @@ impl Qwen35VulkanSession {
                                     batch: replay_n,
                                     save_snap: 0,
                                 },
-                                (qkv_u + 63) / 64, 1, 1,
+                                qkv_u.div_ceil(64), 1, 1,
                             )?;
                             vk.barrier();
                             let mut t_off = 0u32;
@@ -3621,7 +3621,7 @@ impl Qwen35VulkanSession {
                                     batch: replay_n,
                                     flags: 2,
                                 },
-                                (hs_u + 63) / 64, 1, 1,
+                                hs_u.div_ceil(64), 1, 1,
                             )?;
                         }
                         VkLayerSpec::FullAttn { .. } => {}
@@ -3973,7 +3973,7 @@ impl Qwen35VulkanSession {
                                     out_off: b_conv,
                                     batch: b_u,
                                 },
-                                (qkv_u + 63) / 64, 1, 1,
+                                qkv_u.div_ceil(64), 1, 1,
                             )?;
                             vk.barrier();
                             vk.dispatch(
@@ -4135,7 +4135,7 @@ impl Qwen35VulkanSession {
                                     batch: b_u,
                                     flags: 0,
                                 },
-                                (hs_u + 63) / 64, 1, 1,
+                                hs_u.div_ceil(64), 1, 1,
                             )?;
                             vk.barrier();
 
@@ -4177,7 +4177,7 @@ impl Qwen35VulkanSession {
                                 &vk.p_act_mul,
                                 &[&batch_act, &batch_act, &batch_act],
                                 &ActMulPush { count: b_u * inter_u, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 },
-                                (b_u * inter_u + 63) / 64, 1, 1,
+                                (b_u * inter_u).div_ceil(64), 1, 1,
                             )?;
                             vk.barrier();
                             let down_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_act, b_rot, inter_u, b_u, down.had_log2, &[down])?;
@@ -4255,7 +4255,7 @@ impl Qwen35VulkanSession {
                                     &vk.p_act_mul,
                                     &[&batch_act, &batch_act, &batch_act],
                                     &ActMulPush { count: sh_cnt, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 },
-                                    (sh_cnt + 63) / 64, 1, 1,
+                                    sh_cnt.div_ceil(64), 1, 1,
                                 )?;
                             }
                             vk.barrier();
@@ -4294,8 +4294,8 @@ impl Qwen35VulkanSession {
                                 MatKind::Q2G32 => &vk.p_moe_q2g32_glu[1],
                                 other => return Err(format!("unsupported MoE gate/up expert kind {other:?}")),
                             };
-                            let glu_gx = (exp_inter_u + 3) / 4;
-                            let gz = (b_u + 7) / 8;
+                            let glu_gx = exp_inter_u.div_ceil(4);
+                            let gz = b_u.div_ceil(8);
                             for es in expert_slabs {
                                 vk.dispatch(
                                     glu_pipe,
@@ -4338,7 +4338,7 @@ impl Qwen35VulkanSession {
                                 MatKind::Q2G32 => &vk.p_moe_q2g32_down[1],
                                 other => return Err(format!("unsupported MoE down expert kind {other:?}")),
                             };
-                            let down_gx = (hs_u + 3) / 4;
+                            let down_gx = hs_u.div_ceil(4);
                             for es in expert_slabs {
                                 vk.dispatch(
                                     down_pipe,
@@ -4377,7 +4377,7 @@ impl Qwen35VulkanSession {
                                     dst_off: b_o,
                                     batch: b_u,
                                 },
-                                (hs_u + 63) / 64, b_u, 1,
+                                hs_u.div_ceil(64), b_u, 1,
                             )?;
                             vk.barrier();
                         }
@@ -4439,7 +4439,7 @@ impl Qwen35VulkanSession {
                                     &vk.p_act_mul,
                                     &[&batch_act, &batch_act, &batch_act],
                                     &ActMulPush { count: sh_cnt, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 },
-                                    (sh_cnt + 63) / 64, 1, 1,
+                                    sh_cnt.div_ceil(64), 1, 1,
                                 )?;
                             }
                             vk.barrier();
@@ -4553,7 +4553,7 @@ impl Qwen35VulkanSession {
                                     &vk.p_act_mul,
                                     &[&batch_act, &batch_act, &batch_act],
                                     &ActMulPush { count: sh_cnt, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 },
-                                    (sh_cnt + 63) / 64, 1, 1,
+                                    sh_cnt.div_ceil(64), 1, 1,
                                 )?;
                             }
                             vk.barrier();
@@ -4701,7 +4701,7 @@ impl Qwen35VulkanSession {
                                     dst_off: b_o,
                                     batch: b_u,
                                 },
-                                (hs_u + 63) / 64, b_u, 1,
+                                hs_u.div_ceil(64), b_u, 1,
                             )?;
                             vk.barrier();
                             accum_macs = 0;
@@ -4748,7 +4748,7 @@ impl Qwen35VulkanSession {
                                 src_vec4_off: b_h / 4,
                                 dst_vec4_off: 0,
                             },
-                            (hs_v4 + 63) / 64,
+                            hs_v4.div_ceil(64),
                             b_u,
                             1,
                         )?;
@@ -5010,16 +5010,16 @@ impl Qwen35VulkanSession {
                 std::mem::size_of::<AuxTapPush>() as u32,
             )?);
         }
-        if self.aux_verify_dev.as_ref().map_or(true, |b| b.size < need_bytes) {
+        if self.aux_verify_dev.as_ref().is_none_or(|b| b.size < need_bytes) {
             if let Some(old) = self.aux_verify_dev.take() {
                 vk.free_buffer(old);
             }
             self.aux_verify_dev = Some(vk.alloc_buffer(need_bytes, false)?);
         }
-        if self.aux_verify_host_buf.as_ref().is_some_and(|b| b.size < need_bytes) {
-            if let Some(old) = self.aux_verify_host_buf.take() {
-                vk.free_buffer(old);
-            }
+        if self.aux_verify_host_buf.as_ref().is_some_and(|b| b.size < need_bytes)
+            && let Some(old) = self.aux_verify_host_buf.take()
+        {
+            vk.free_buffer(old);
         }
         self.aux_layers = layers.to_vec();
         self.aux_layer_slot = slots;
@@ -5185,10 +5185,10 @@ impl Qwen35VulkanSession {
         let staging = self.handoff_staging.as_ref().unwrap();
         let vk = &self.model.vk;
         vk.begin_batch()?;
-        if state_bytes > 0 {
-            if let Some(sb) = &self.state_buf {
-                vk.cmd_copy(sb, 0, &staging.buf, state_dst_base, state_bytes);
-            }
+        if state_bytes > 0
+            && let Some(sb) = &self.state_buf
+        {
+            vk.cmd_copy(sb, 0, &staging.buf, state_dst_base, state_bytes);
         }
         for &(kv_buf_idx, src_off, dst_off, len) in &kv_copies {
             vk.cmd_copy(&self.kv_bufs[kv_buf_idx], src_off, &staging.buf, dst_off, len);
@@ -5202,10 +5202,10 @@ impl Qwen35VulkanSession {
     }
 
     fn ensure_handoff_staging(&mut self, bytes: usize) -> Result<(), String> {
-        if let Some(b) = join_host_staging(&mut self.pending_staging) {
-            if let Some(old) = self.handoff_staging.replace(b) {
-                self.model.vk.free_host_buffer(old);
-            }
+        if let Some(b) = join_host_staging(&mut self.pending_staging)
+            && let Some(old) = self.handoff_staging.replace(b)
+        {
+            self.model.vk.free_host_buffer(old);
         }
         if self.handoff_staging.as_ref().is_some_and(|b| b.buf.size >= bytes) {
             return Ok(());
@@ -5263,7 +5263,7 @@ fn validate_qwen35_handoff(
     if (st.pos as i64) + st.rope_delta < 0 {
         return Err(format!("handoff pos {} + rope_delta {} is negative", st.pos, st.rope_delta));
     }
-    if cfg.head_dim % 64 != 0 {
+    if !cfg.head_dim.is_multiple_of(64) {
         return Err(format!("Qwen3.5 KV handoff requires head_dim % 64 == 0, got {}", cfg.head_dim));
     }
     if st.layers.len() != cfg.num_hidden_layers {
@@ -5436,7 +5436,7 @@ impl Qwen35VulkanSession {
         let cfg = &self.model.cfg;
         let n_kv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
-        if hd % 64 != 0 {
+        if !hd.is_multiple_of(64) {
             return Err(format!("Qwen3.5 KV handoff requires head_dim % 64 == 0, got {hd}"));
         }
         let conv_len = cfg.ssm_conv_kernel.saturating_sub(1) * cfg.ssm_qkv_dim();
@@ -6143,7 +6143,7 @@ impl KvStateHandoff for Qwen35VulkanSession {
         let num_hidden_layers = cfg.num_hidden_layers;
         let n_kv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
-        if hd == 0 || hd % 64 != 0 {
+        if hd == 0 || !hd.is_multiple_of(64) {
             return Ok(None);
         }
         let kv_fmt = if let Some(specs) = dst_specs {
@@ -6547,7 +6547,7 @@ impl KvStateHandoff for Qwen35VulkanSession {
         let cfg = &self.model.cfg;
         let n_kv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
-        if hd == 0 || hd % 64 != 0 {
+        if hd == 0 || !hd.is_multiple_of(64) {
             return Ok(None);
         }
 
@@ -7233,9 +7233,8 @@ impl Drop for Qwen35VulkanSession {
             bs.destroy_buffers(vk);
         }
         let z = || VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() };
-        if let Some(b1) = self.state_buf.take() {
-            if b1.buffer != 0 { vk.free_buffer(b1); }
-        }
+        if let Some(b1) = self.state_buf.take()
+            && b1.buffer != 0 { vk.free_buffer(b1); }
         let b2 = std::mem::replace(&mut self.act_buf, z());
         let b3 = std::mem::replace(&mut self.io_buf, z());
         let b4 = std::mem::replace(&mut self.logits_dev_buf, z());

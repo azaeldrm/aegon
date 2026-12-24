@@ -282,7 +282,7 @@ impl Gemma4MtpVulkanDrafter {
         let vocab = cfg.vocab_size;
         let n_thr = num_threads.max(1);
 
-        if h % 32 != 0 || bh % 32 != 0 || inter % 32 != 0 {
+        if !h.is_multiple_of(32) || !bh.is_multiple_of(32) || !inter.is_multiple_of(32) {
             return Err(format!(
                 "Gemma4MtpVulkanDrafter requires hidden({h}), backbone({bh}), inter({inter}) multiples of 32"
             ));
@@ -374,7 +374,7 @@ impl Gemma4MtpVulkanDrafter {
         }
 
         let (masked, order_buf) = if cfg.use_ordered_embeddings {
-            if vocab % cfg.num_centroids != 0 {
+            if !vocab.is_multiple_of(cfg.num_centroids) {
                 pipes.destroy(&vk);
                 return Err(format!(
                     "vocab_size ({vocab}) not divisible by num_centroids ({})",
@@ -430,7 +430,7 @@ impl Gemma4MtpVulkanDrafter {
             }
             MtpHeadFormat::Bf16Split => {
                 let (info, raw) = st.tensor_bytes_checked("model.embed_tokens.weight", &[vocab, h])?;
-                let vocab_half = (vocab + 1) / 2;
+                let vocab_half = vocab.div_ceil(2);
                 let row_bf16_bytes = h * 2;
                 let upload_bf16_range = |r0: usize, r1: usize| -> Result<VkBuf, String> {
                     let count = r1.saturating_sub(r0);
@@ -626,7 +626,7 @@ impl Gemma4MtpVulkanDrafter {
                 &pipes.q8_gemv_narrow,
                 &[&self.weight_slab, &self.act_buf, &self.act_buf],
                 &push,
-                (mat.rows + 7) / 8,
+                mat.rows.div_ceil(8),
                 1,
                 1,
             )
@@ -635,7 +635,7 @@ impl Gemma4MtpVulkanDrafter {
                 &pipes.q8_gemv_wide,
                 &[&self.weight_slab, &self.act_buf, &self.act_buf],
                 &push,
-                (mat.rows + 1) / 2,
+                mat.rows.div_ceil(2),
                 1,
                 1,
             )
@@ -646,16 +646,16 @@ impl Gemma4MtpVulkanDrafter {
         let pipes = self.pipes.as_ref().unwrap();
         let bh = self.cfg.backbone_hidden_size as u32;
         let scale = (bh as f32).sqrt();
-        let gx = (bh + 63) / 64;
+        let gx = bh.div_ceil(64);
         let tok_idx = self.off_tok_buf + step;
 
         let dispatch_chunks = |chunks: &[MixedLmHeadChunk]| -> Result<(), String> {
             let had_log2 = chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
             for c in chunks {
-                if let Some(tok) = known_tok {
-                    if tok < c.row_start || tok >= c.row_start + c.mat.rows {
-                        continue;
-                    }
+                if let Some(tok) = known_tok
+                    && (tok < c.row_start || tok >= c.row_start + c.mat.rows)
+                {
+                    continue;
                 }
                 let push = MtpEmbedFetchPush {
                     tok_idx,
@@ -719,7 +719,7 @@ impl Gemma4MtpVulkanDrafter {
                     &pipes.embed_fetch,
                     &[buf, &self.act_buf, &self.act_buf],
                     &push,
-                    (*cols + 63) / 64,
+                    (*cols).div_ceil(64),
                     1,
                     1,
                 )
@@ -758,7 +758,7 @@ impl Gemma4MtpVulkanDrafter {
         kv_len: usize,
         out_tokens: &mut Vec<u32>,
         out_confidence: &mut Vec<f32>,
-        mut out_last_next_hidden: Option<&mut [f32]>,
+        out_last_next_hidden: Option<&mut [f32]>,
     ) -> Result<(), String> {
         out_tokens.clear();
         out_confidence.clear();
@@ -781,13 +781,13 @@ impl Gemma4MtpVulkanDrafter {
                 last_hidden.len()
             ));
         }
-        if let Some(ref nh) = out_last_next_hidden {
-            if nh.len() != bh {
-                return Err(format!(
-                    "Gemma4MtpVulkanDrafter::draft: out_last_next_hidden len {} != {bh}",
-                    nh.len()
-                ));
-            }
+        if let Some(ref nh) = out_last_next_hidden
+            && nh.len() != bh
+        {
+            return Err(format!(
+                "Gemma4MtpVulkanDrafter::draft: out_last_next_hidden len {} != {bh}",
+                nh.len()
+            ));
         }
 
         unsafe {
@@ -925,11 +925,7 @@ impl Gemma4MtpVulkanDrafter {
                     };
                     let (start_pos, seq_len, is_sliding_arg) = if layer.is_sliding {
                         let eff_win = self.kv_layout.sliding_window.min(kv_l.kv_cap);
-                        let sp = if (kv_len as u32) > eff_win {
-                            (kv_len as u32) - eff_win
-                        } else {
-                            0
-                        };
+                        let sp = (kv_len as u32).saturating_sub(eff_win);
                         (sp, (kv_len as u32) - sp, eff_win)
                     } else {
                         (0u32, kv_len as u32, 0u32)
@@ -1004,7 +1000,7 @@ impl Gemma4MtpVulkanDrafter {
                         x_vec4_off: self.off_norm >> 2,
                         y_f32_off: self.off_mlp,
                     },
-                    (layer.gate_proj.rows + 7) / 8,
+                    layer.gate_proj.rows.div_ceil(8),
                     1,
                     1,
                 )?;
@@ -1123,7 +1119,7 @@ impl Gemma4MtpVulkanDrafter {
                     out_scores_off: self.off_cand_scores,
                     out_ids_off: self.off_cand_ids,
                 },
-                (n_cands + 7) / 8,
+                n_cands.div_ceil(8),
                 1,
                 1,
             )?;
@@ -1199,7 +1195,7 @@ impl Gemma4MtpVulkanDrafter {
                     break;
                 }
             }
-            if let Some(nh) = out_last_next_hidden.as_deref_mut() {
+            if let Some(nh) = out_last_next_hidden {
                 let h_ptr = (self.io_buf.mapped as *const f32).add(self.io_hidden_out as usize);
                 ptr::copy_nonoverlapping(h_ptr, nh.as_mut_ptr(), bh);
             }
@@ -1288,10 +1284,10 @@ impl Drop for Gemma4MtpVulkanDrafter {
                 self.vk.free_buffer(b);
             }
         }
-        if let Some(b) = self.head_hi.take() {
-            if b.buffer != 0 {
-                self.vk.free_buffer(b);
-            }
+        if let Some(b) = self.head_hi.take()
+            && b.buffer != 0
+        {
+            self.vk.free_buffer(b);
         }
         match &mut self.target_embed {
             TargetEmbedGpu::TargetModel(_) => {}

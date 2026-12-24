@@ -4,7 +4,7 @@ pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), Str
     if cfg.num_hidden_layers == 0 {
         return Err("Hexagon Qwen4 MoE requires num_hidden_layers > 0".into());
     }
-    if cfg.hidden_size == 0 || cfg.hidden_size > 2048 || cfg.hidden_size % 512 != 0 {
+    if cfg.hidden_size == 0 || cfg.hidden_size > 2048 || !cfg.hidden_size.is_multiple_of(512) {
         return Err(format!(
             "Hexagon Qwen4 MoE requires hidden_size in 512..=2048 (multiple of 512), got {}",
             cfg.hidden_size
@@ -24,7 +24,7 @@ pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), Str
     }
     if cfg.hc_lowrank == 0
         || cfg.hc_lowrank.saturating_add(cfg.hc_count) > 1024
-        || cfg.hc_lowrank % 256 != 0
+        || !cfg.hc_lowrank.is_multiple_of(256)
     {
         return Err(format!(
             "Hexagon Qwen4 MoE requires hc_lowrank > 0 (multiple of 256) with hc_lowrank+hc_count <= 1024, got hc_lowrank={} hc_count={}",
@@ -48,7 +48,7 @@ pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), Str
     }
     if cfg.moe_intermediate_size == 0
         || cfg.moe_intermediate_size > 2048
-        || cfg.moe_intermediate_size % 256 != 0
+        || !cfg.moe_intermediate_size.is_multiple_of(256)
     {
         return Err(format!(
             "Hexagon Qwen4 MoE requires moe_intermediate_size in 256..=2048 (multiple of 256), got {}",
@@ -56,7 +56,7 @@ pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), Str
         ));
     }
     if cfg.shared_expert_intermediate_size > 2048
-        || cfg.shared_expert_intermediate_size % 256 != 0
+        || !cfg.shared_expert_intermediate_size.is_multiple_of(256)
     {
         return Err(format!(
             "Hexagon Qwen4 MoE trunk scratch requires shared_expert_intermediate_size <= 2048 (multiple of 256), got {}",
@@ -68,20 +68,20 @@ pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), Str
     if has_full {
         if cfg.num_key_value_heads == 0
             || cfg.num_attention_heads < cfg.num_key_value_heads
-            || cfg.num_attention_heads % cfg.num_key_value_heads != 0
+            || !cfg.num_attention_heads.is_multiple_of(cfg.num_key_value_heads)
         {
             return Err(format!(
                 "Hexagon Qwen4 MoE requires num_attention_heads ({}) divisible by num_key_value_heads ({}) > 0",
                 cfg.num_attention_heads, cfg.num_key_value_heads
             ));
         }
-        if cfg.head_dim == 0 || cfg.head_dim > 512 || cfg.head_dim % 64 != 0 {
+        if cfg.head_dim == 0 || cfg.head_dim > 512 || !cfg.head_dim.is_multiple_of(64) {
             return Err(format!(
                 "Hexagon Qwen4 MoE requires head_dim in 64..=512 (multiple of 64), got {}",
                 cfg.head_dim
             ));
         }
-        if cfg.rotary_dim > cfg.head_dim || cfg.rotary_dim > 128 || cfg.rotary_dim % 2 != 0 {
+        if cfg.rotary_dim > cfg.head_dim || cfg.rotary_dim > 128 || !cfg.rotary_dim.is_multiple_of(2) {
             return Err(format!(
                 "Hexagon Qwen4 MoE requires even rotary_dim <= min(head_dim, 128), got rotary_dim={} head_dim={}",
                 cfg.rotary_dim, cfg.head_dim
@@ -89,7 +89,7 @@ pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), Str
         }
         let q_dim = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
         let kv_dim = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
-        if q_dim == 0 || q_dim > 4096 || q_dim % 512 != 0 {
+        if q_dim == 0 || q_dim > 4096 || !q_dim.is_multiple_of(512) {
             return Err(format!(
                 "Hexagon Qwen4 MoE trunk scratch requires q_dim=n_heads*head_dim in 512..=4096 (multiple of 512), got {q_dim}"
             ));
@@ -122,8 +122,8 @@ pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), Str
         let inner = cfg.ssm_inner_size;
         if inner == 0
             || inner > 4096
-            || inner % 256 != 0
-            || inner % cfg.ssm_num_v_heads != 0
+            || !inner.is_multiple_of(256)
+            || !inner.is_multiple_of(cfg.ssm_num_v_heads)
         {
             return Err(format!(
                 "Hexagon Qwen4 MoE DeltaNet trunk scratch requires ssm_inner_size in 256..=4096 (multiple of 256 and ssm_num_v_heads={}), got {inner}",

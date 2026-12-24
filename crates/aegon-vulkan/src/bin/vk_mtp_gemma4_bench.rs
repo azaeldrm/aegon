@@ -118,31 +118,32 @@ fn build_synth_safetensors(cfg: &Gemma4MtpConfig) -> SafetensorsFile {
     let inter = cfg.intermediate_size;
     let vocab = cfg.vocab_size;
 
-    let mut owned: Vec<(String, SafetensorDtype, Vec<usize>, Vec<u8>)> = Vec::new();
-    owned.push((
-        "pre_projection.weight".into(),
-        SafetensorDtype::BF16,
-        vec![h, 2 * bh],
-        fill_bf16_pattern(h * 2 * bh, &mut rng, 0.08),
-    ));
-    owned.push((
-        "post_projection.weight".into(),
-        SafetensorDtype::BF16,
-        vec![bh, h],
-        fill_bf16_pattern(bh * h, &mut rng, 0.08),
-    ));
-    owned.push((
-        "model.norm.weight".into(),
-        SafetensorDtype::F32,
-        vec![h],
-        fill_f32_bytes(h, &mut rng, 0.05, 1.0),
-    ));
-    owned.push((
-        "model.embed_tokens.weight".into(),
-        SafetensorDtype::BF16,
-        vec![vocab, h],
-        fill_bf16_pattern(vocab * h, &mut rng, 0.2),
-    ));
+    let mut owned: Vec<(String, SafetensorDtype, Vec<usize>, Vec<u8>)> = vec![
+        (
+            "pre_projection.weight".into(),
+            SafetensorDtype::BF16,
+            vec![h, 2 * bh],
+            fill_bf16_pattern(h * 2 * bh, &mut rng, 0.08),
+        ),
+        (
+            "post_projection.weight".into(),
+            SafetensorDtype::BF16,
+            vec![bh, h],
+            fill_bf16_pattern(bh * h, &mut rng, 0.08),
+        ),
+        (
+            "model.norm.weight".into(),
+            SafetensorDtype::F32,
+            vec![h],
+            fill_f32_bytes(h, &mut rng, 0.05, 1.0),
+        ),
+        (
+            "model.embed_tokens.weight".into(),
+            SafetensorDtype::BF16,
+            vec![vocab, h],
+            fill_bf16_pattern(vocab * h, &mut rng, 0.2),
+        ),
+    ];
 
     for l in 0..cfg.num_hidden_layers {
         let p = format!("model.layers.{l}");
@@ -401,12 +402,12 @@ fn bench_variant(
                     .draft_with_kv(42, &hidden, k, &kv_buf, kv_len, &mut ids, &mut probs)
                     .unwrap();
                 wall_samples.push(t0.elapsed().as_secs_f64() * 1e3);
-                if prof {
-                    if let Some((tot_ms, stages)) = drafter.last_profile() {
-                        gpu_samples.push(*tot_ms);
-                        for &(name, ms) in stages {
-                            *stage_sums.entry(name).or_insert(0.0) += ms;
-                        }
+                if prof
+                    && let Some((tot_ms, stages)) = drafter.last_profile()
+                {
+                    gpu_samples.push(*tot_ms);
+                    for &(name, ms) in stages {
+                        *stage_sums.entry(name).or_insert(0.0) += ms;
                     }
                 }
             }

@@ -450,10 +450,10 @@ impl AdaptiveSpecPolicy {
         if let Some(prev) = (0..k).rev().find(|&j| self.t_count[j] > 0) {
             bound = self.t_ms[prev];
         }
-        if let Some(next) = ((k + 1)..=self.max_k).find(|&j| self.t_count[j] > 0) {
-            if bound <= 0.0 || self.t_ms[next] < bound {
-                bound = self.t_ms[next];
-            }
+        if let Some(next) = ((k + 1)..=self.max_k).find(|&j| self.t_count[j] > 0)
+            && (bound <= 0.0 || self.t_ms[next] < bound)
+        {
+            bound = self.t_ms[next];
         }
         bound
     }
@@ -521,7 +521,7 @@ impl AdaptiveSpecPolicy {
                 continue;
             }
             let opt_r = self.expected_tokens(kc) / (t_opt + self.draft_cost_ms(kc)).max(1e-4);
-            if opt_r > threshold && best_cand.map_or(true, |(_, r)| opt_r > r) {
+            if opt_r > threshold && best_cand.is_none_or(|(_, r)| opt_r > r) {
                 best_cand = Some((kc, opt_r));
             }
         }
@@ -1295,7 +1295,7 @@ mod tests {
         );
         let probes = counts[1] + counts[2] + counts[3];
         assert!(
-            probes >= 1 && probes <= 12,
+            (1..=12).contains(&probes),
             "expected rare probes, got {probes} ({counts:?})"
         );
     }
@@ -1802,11 +1802,10 @@ mod tests {
                 continue;
             }
             let mut acc = 0usize;
-            let mut confs = Vec::with_capacity(plan.k);
+            let confs = vec![0.25; plan.k];
             let mut ok = true;
             for _ in 0..plan.k {
                 let pass = rng_b.next_f64() < 0.25;
-                confs.push(0.25);
                 if ok && pass {
                     acc += 1;
                 } else {
@@ -1901,7 +1900,7 @@ mod tests {
             let heat = 1.0 + (heat_end_mult - 1.0) * prog;
             let jitter_t = 0.95 + 0.10 * rng.next_f64();
             let jitter_d = 0.95 + 0.10 * rng.next_f64();
-            let spike = if spike_every > 0 && round > 0 && round % spike_every == 0 {
+            let spike = if spike_every > 0 && round > 0 && round.is_multiple_of(spike_every) {
                 spike_mult
             } else {
                 1.0

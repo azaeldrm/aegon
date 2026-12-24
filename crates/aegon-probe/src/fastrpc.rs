@@ -269,14 +269,14 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         if let Some(ref dir) = requested {
             let _ = writeln!(out, "ADSP_LIBRARY_PATH={dir}{DSP_SEARCH_SUFFIX}");
         }
-    } else if let Some(ref req) = requested {
-        if stored.as_deref() != Some(req.as_str()) {
-            let _ = writeln!(
-                out,
-                "WARN: ignoring dsp_dir '{req}'; ADSP_LIBRARY_PATH was already initialized once as {:?}",
-                stored.as_deref().unwrap_or("<unset>")
-            );
-        }
+    } else if let Some(ref req) = requested
+        && stored.as_deref() != Some(req.as_str())
+    {
+        let _ = writeln!(
+            out,
+            "WARN: ignoring dsp_dir '{req}'; ADSP_LIBRARY_PATH was already initialized once as {:?}",
+            stored.as_deref().unwrap_or("<unset>")
+        );
     }
 
     let (rpc, lib_path) = match Cdsprpc::load() {

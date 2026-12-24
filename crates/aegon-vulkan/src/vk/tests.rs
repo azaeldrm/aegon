@@ -103,7 +103,7 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
             alpha: 1.0,
             add_to_y: 0,
         },
-        ((rows + 3) / 4) as u32,
+        rows.div_ceil(4) as u32,
         1,
         1,
     )
@@ -135,8 +135,8 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
             batch: batch as u32,
             y_row_stride: rows as u32,
         },
-        ((rows + 3) / 4) as u32,
-        ((batch + 3) / 4) as u32,
+        rows.div_ceil(4) as u32,
+        batch.div_ceil(4) as u32,
         1,
     )
     .unwrap();
@@ -183,7 +183,7 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
             y_f32_off: 0,
             alpha: 1.0,
         },
-        ((q2_rows + 3) / 4) as u32,
+        q2_rows.div_ceil(4) as u32,
         1,
         1,
     )
@@ -247,7 +247,7 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
             alpha: 1.0,
             add_to_y: 0,
         },
-        ((q2g_rows + 15) / 16) as u32,
+        q2g_rows.div_ceil(16) as u32,
         1,
         1,
     )
@@ -277,7 +277,7 @@ fn vulkan_q4_gemv_gemm_and_q2k_accuracy() {
             y_f32_off: 0,
             mode: 0,
         },
-        ((q2g_rows + 3) / 4) as u32,
+        q2g_rows.div_ceil(4) as u32,
         1,
         1,
     )
@@ -373,7 +373,7 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
                 q_word_off: 0,
                 meta_vec2_off: 0,
             },
-            (tot_grp + 7) / 8,
+            tot_grp.div_ceil(8),
             1,
             1,
         )
@@ -393,8 +393,8 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
                 batch: batch as u32,
                 y_row_stride: rows as u32,
             },
-            ((rows + 3) / 4) as u32,
-            ((batch + 3) / 4) as u32,
+            rows.div_ceil(4) as u32,
+            batch.div_ceil(4) as u32,
             1,
         )
         .unwrap();
@@ -456,8 +456,8 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
                     batch: batch as u32,
                     y_row_stride: rows as u32,
                 },
-                ((rows + 31) / 32) as u32,
-                ((batch + 31) / 32) as u32,
+                rows.div_ceil(32) as u32,
+                batch.div_ceil(32) as u32,
                 1,
             )
             .unwrap();
@@ -489,8 +489,8 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
                     batch: batch as u32,
                     y_row_stride: rows as u32,
                 },
-                ((rows + 31) / 32) as u32,
-                ((batch + 31) / 32) as u32,
+                rows.div_ceil(32) as u32,
+                batch.div_ceil(32) as u32,
                 1,
             )
             .unwrap();
@@ -538,7 +538,7 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
                     let expected = if mode == 0 {
                         (g / (1.0 + (-g).exp())) * g
                     } else {
-                        let c = 0.7978845608f32 * (g + 0.044715f32 * g * g * g);
+                        let c = 0.797_884_6_f32 * (g + 0.044715f32 * g * g * g);
                         (0.5f32 * g * (1.0 + c.tanh())) * g
                     };
                     let e = (y_glu[r] - expected).abs();
@@ -703,7 +703,7 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
             mode: 4, hs: hs as u32, hc: 4, lr: top_k as u32,
             a_off, b_off, c_off, d_off: 0, alpha: sh_scale,
         },
-        (hs as u32 + 63) / 64, 1, 1,
+        (hs as u32).div_ceil(64), 1, 1,
     ).unwrap();
     vk.submit_and_wait().unwrap();
     let got = unsafe { std::slice::from_raw_parts(hc_buf.mapped as *const f32, hs) };
@@ -891,7 +891,7 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
         let mut max_ple_err = 0.0f32;
         for r in 0..rows {
             let v: f32 = (0..cols).map(|c| w_deq[r * cols + c] * x_host[c]).sum();
-            let inner = (0.79788456f32 * (v + 0.044715f32 * v * v * v)).clamp(-10.0, 10.0);
+            let inner = (0.797_884_6_f32 * (v + 0.044715f32 * v * v * v)).clamp(-10.0, 10.0);
             let ref_v = (0.5f32 * v * (1.0 + inner.tanh())) * ple_host[r];
             max_ple_err = max_ple_err.max((y_got2[r] - ref_v).abs());
         }
@@ -917,7 +917,7 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
                     let ref_v = if mode == 0 {
                         (g / (1.0 + (-g).exp())) * g
                     } else {
-                        let c = 0.7978845608f32 * (g + 0.044715f32 * g * g * g);
+                        let c = 0.797_884_6_f32 * (g + 0.044715f32 * g * g * g);
                         (0.5f32 * g * (1.0 + c.tanh())) * g
                     };
                     max_glu_err = max_glu_err.max((y_glu[r] - ref_v).abs());
@@ -1168,7 +1168,7 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
         let mut shape_ple_err = 0.0f32;
         for r in 0..rows {
             let v: f32 = (0..cols).map(|c| wg_deq[r * cols + c] * x_host[c]).sum();
-            let inner = (0.79788456f32 * (v + 0.044715f32 * v * v * v)).clamp(-10.0, 10.0);
+            let inner = (0.797_884_6_f32 * (v + 0.044715f32 * v * v * v)).clamp(-10.0, 10.0);
             let ref_v = (0.5f32 * v * (1.0 + inner.tanh())) * ple_host[r];
             shape_ple_err = shape_ple_err.max((y_ple[r] - ref_v).abs());
         }
@@ -1208,7 +1208,7 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
                 let ref_v = if mode == 0 {
                     (g / (1.0 + (-g.clamp(-20.0, 20.0)).exp())) * u
                 } else {
-                    let c = (0.7978845608f32 * (g + 0.044715f32 * g * g * g)).clamp(-10.0, 10.0);
+                    let c = (0.797_884_6_f32 * (g + 0.044715f32 * g * g * g)).clamp(-10.0, 10.0);
                     (0.5f32 * g * (1.0 + c.tanh())) * u
                 };
                 shape_glu_err = shape_glu_err.max((y_glu[r] - ref_v).abs());
@@ -1241,7 +1241,7 @@ fn vulkan_q3g32_gemv_glu_and_dp4a_gemm_accuracy() {
                     q_word_off: 0,
                     meta_vec2_off: 0,
                 },
-                (tot_grp + 7) / 8,
+                tot_grp.div_ceil(8),
                 1,
                 1,
             )
@@ -1491,7 +1491,7 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                     q_word_off: 0,
                     meta_vec2_off: 0,
                 },
-                (tot_grp + 7) / 8,
+                tot_grp.div_ceil(8),
                 1,
                 1,
             )
@@ -1531,7 +1531,7 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                         alpha: 1.0,
                         add_to_y: 0,
                     },
-                    ((rows + 15) / 16) as u32,
+                    rows.div_ceil(16) as u32,
                     1,
                     1,
                 )
@@ -1549,7 +1549,7 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                         alpha: 1.0,
                         add_to_y: 0,
                     },
-                    ((rows + 15) / 16) as u32,
+                    rows.div_ceil(16) as u32,
                     1,
                     1,
                 )
@@ -1622,7 +1622,7 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                         y_f32_off: (t * rows) as u32,
                         mode: 0,
                     },
-                    ((rows + 3) / 4) as u32,
+                    rows.div_ceil(4) as u32,
                     1,
                     1,
                 )
@@ -1662,8 +1662,8 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                     batch: batch as u32,
                     y_row_stride: stride as u32,
                 },
-                ((rows + 15) / 16) as u32,
-                ((batch + 3) / 4) as u32,
+                rows.div_ceil(16) as u32,
+                batch.div_ceil(4) as u32,
                 1,
             )
             .unwrap();
@@ -1686,7 +1686,7 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                         alpha: 1.0,
                         add_to_y: 0,
                     },
-                    ((rows + 15) / 16) as u32,
+                    rows.div_ceil(16) as u32,
                     1,
                     1,
                 )
@@ -1730,8 +1730,8 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                     y_row_stride: stride as u32,
                     idx_off: 0,
                 },
-                ((rows + 1) / 2) as u32,
-                ((batch + 3) / 4) as u32,
+                rows.div_ceil(2) as u32,
+                batch.div_ceil(4) as u32,
                 1,
             )
             .unwrap();
@@ -1750,7 +1750,7 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                         y_f32_off: (t * rows) as u32,
                         mode: 0,
                     },
-                    ((rows + 3) / 4) as u32,
+                    rows.div_ceil(4) as u32,
                     1,
                     1,
                 )
@@ -2177,7 +2177,7 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                 let mut shape_ple_err = 0.0f32;
                 for r in 0..rows {
                     let v: f32 = (0..cols).map(|c| wg_deq[r * cols + c] * x_rot_host[c]).sum();
-                    let inner = (0.79788456f32 * (v + 0.044715f32 * v * v * v)).clamp(-10.0, 10.0);
+                    let inner = (0.797_884_6_f32 * (v + 0.044715f32 * v * v * v)).clamp(-10.0, 10.0);
                     let ref_v = (0.5f32 * v * (1.0 + inner.tanh())) * ple_host[r];
                     shape_ple_err = shape_ple_err.max((y_ple[r] - ref_v).abs());
                 }
@@ -2210,7 +2210,7 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                         let ref_v = if mode == 0 {
                             (g / (1.0 + (-g.clamp(-20.0, 20.0)).exp())) * u
                         } else {
-                            let c = (0.7978845608f32 * (g + 0.044715f32 * g * g * g)).clamp(-10.0, 10.0);
+                            let c = (0.797_884_6_f32 * (g + 0.044715f32 * g * g * g)).clamp(-10.0, 10.0);
                             (0.5f32 * g * (1.0 + c.tanh())) * u
                         };
                         shape_glu_err = shape_glu_err.max((y_glu[r] - ref_v).abs());
@@ -3279,7 +3279,7 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
                 qs_word_off: g_qs_w, sc_word_off: g_sc_w,
                 x_vec4_off: 0, y_f32_off: 0, alpha: 1.0, add_to_y: 0,
             },
-            ((rows + 15) / 16) as u32, 1, 1,
+            rows.div_ceil(16) as u32, 1, 1,
         ).unwrap();
         vk.cmd_q2g64_gemv(
             &w_q2, &x_buf, &y_ref_buf,
@@ -3305,7 +3305,7 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
                     qs_word_off: g_qs_w, sc_word_off: g_sc_w,
                     x_vec4_off: 0, y_f32_off: 0, batch: b as u32, y_row_stride: rows as u32,
                 },
-                ((rows + 15) / 16) as u32, ((b + 3) / 4) as u32, 1,
+                rows.div_ceil(16) as u32, b.div_ceil(4) as u32, 1,
             ).unwrap();
             for t in 0..b {
                 vk.cmd_q2g64_gemv(
@@ -3336,7 +3336,7 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
                     x_vec4_off: 0, y_f32_off: 0, batch: b as u32, y_row_stride: rows as u32,
                     idx_off: idx_off as u32,
                 },
-                ((rows + 3) / 4) as u32, b as u32, 1,
+                rows.div_ceil(4) as u32, b as u32, 1,
             ).unwrap();
             for t in 0..b {
                 let src_t = perm[idx_off + t] as usize;
@@ -3386,7 +3386,7 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
                 qs_word_off: g_qs_w, hi1_word_off: g_hi_w, sc_word_off: g_sc_w,
                 x_vec4_off: 0, y_f32_off: 0, alpha: 1.0, add_to_y: 0,
             },
-            ((rows + 15) / 16) as u32, 1, 1,
+            rows.div_ceil(16) as u32, 1, 1,
         ).unwrap();
         vk.cmd_q3g32_gemv(
             &w_q3, &x_buf, &y_ref_buf,
@@ -3412,7 +3412,7 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
                     qs_word_off: g_qs_w, hi1_word_off: g_hi_w, sc_word_off: g_sc_w,
                     x_vec4_off: 0, y_f32_off: 0, batch: b as u32, y_row_stride: rows as u32,
                 },
-                ((rows + 15) / 16) as u32, ((b + 3) / 4) as u32, 1,
+                rows.div_ceil(16) as u32, b.div_ceil(4) as u32, 1,
             ).unwrap();
             for t in 0..b {
                 vk.cmd_q3g32_gemv(
@@ -3443,7 +3443,7 @@ fn q2g64_and_q3g32_moe_shaders_match_reference() {
                     x_vec4_off: 0, y_f32_off: 0, batch: b as u32, y_row_stride: rows as u32,
                     idx_off: idx_off as u32,
                 },
-                ((rows + 3) / 4) as u32, b as u32, 1,
+                rows.div_ceil(4) as u32, b as u32, 1,
             ).unwrap();
             for t in 0..b {
                 let src_t = perm[idx_off + t] as usize;

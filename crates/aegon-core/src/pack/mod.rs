@@ -88,10 +88,10 @@ pub fn pack_file_with_vision(
     if input.as_os_str().is_empty() || output.as_os_str().is_empty() {
         return Err(PackError::InvalidArg("input and output paths must not be empty".into()));
     }
-    if let Some(vp) = vision {
-        if vp.as_os_str().is_empty() {
-            return Err(PackError::InvalidArg("vision path must not be empty".into()));
-        }
+    if let Some(vp) = vision
+        && vp.as_os_str().is_empty()
+    {
+        return Err(PackError::InvalidArg("vision path must not be empty".into()));
     }
     let eff_had = opts.effective_had_log2();
     if !matches!(eff_had, 0 | 6 | 7) {

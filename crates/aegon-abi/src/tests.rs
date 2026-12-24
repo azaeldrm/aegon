@@ -148,10 +148,10 @@ unsafe extern "C" fn test_progress_cb(
         let s = unsafe { CStr::from_ptr(stage) }.to_string_lossy().into_owned();
         state.stages.push(s);
     }
-    if let Some(thresh) = state.cancel_after {
-        if fraction > thresh {
-            return 1;
-        }
+    if let Some(thresh) = state.cancel_after
+        && fraction > thresh
+    {
+        return 1;
     }
     0
 }
@@ -795,7 +795,7 @@ fn staged_hybrid_reports_no_vision_and_rejects_multimodal_before_encoding() {
     unsafe { (*s_ptr).vision = Some(Arc::clone(&rt)) };
 
     let prompt = format!("t4{}t5", aegon_core::vision::IMAGE_MARKER);
-    let rgb = vec![100u8; 8 * 8 * 3];
+    let rgb = [100u8; 8 * 8 * 3];
     let img = AegonImage { rgb: rgb.as_ptr(), width: 8, height: 8, stride: 0, max_tokens: 8 };
     let st = unsafe {
         aegon_session_prefill_multimodal(
@@ -843,7 +843,7 @@ fn multimodal_prefill_error_does_not_count_vision_encode_stats_but_keeps_load_ms
     assert_eq!(unsafe { aegon_session_create(model, &small_opts, &mut small_sess) }, AegonStatus::Ok);
 
     let prompt = format!("t4{}t5", aegon_core::vision::IMAGE_MARKER);
-    let rgb = vec![128u8; 8 * 8 * 3];
+    let rgb = [128u8; 8 * 8 * 3];
     let img = AegonImage { rgb: rgb.as_ptr(), width: 8, height: 8, stride: 0, max_tokens: 8 };
     let st = unsafe {
         aegon_session_prefill_multimodal(

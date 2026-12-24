@@ -331,10 +331,10 @@ fn dump_gemma4_trace(
         }
 
         for &tok in prompt_ids.iter().chain(gen_ids.iter()) {
-            if !embeds.contains_key(&tok) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = embeds.entry(tok) {
                 let mut e = vec![0.0f32; hs];
                 model.embed_token_scaled(tok, &mut e)?;
-                embeds.insert(tok, e);
+                slot.insert(e);
             }
         }
         println!(
@@ -426,10 +426,10 @@ fn dump_qwen35_trace(
         }
 
         for &tok in prompt_ids.iter().chain(gen_ids.iter()) {
-            if !embeds.contains_key(&tok) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = embeds.entry(tok) {
                 let mut e = vec![0.0f32; hs];
                 model.embed_token(tok, &mut e)?;
-                embeds.insert(tok, e);
+                slot.insert(e);
             }
         }
         println!(

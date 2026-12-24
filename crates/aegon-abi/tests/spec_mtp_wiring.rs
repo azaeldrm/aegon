@@ -438,9 +438,7 @@ fn check_vk_vs_cpu_reference<FNew>(
             }
         },
         || {
-            let Some(cpu_guard) = CpuModelGuard::open(model_path, 12) else {
-                return None;
-            };
+            let cpu_guard = CpuModelGuard::open(model_path, 12)?;
             let s_cpu = cpu_guard.create_session(1024, 0.0, 42, false, None);
             let out = run_generate(s_cpu, &prompt, 24);
             unsafe { aegon_session_destroy(s_cpu) };

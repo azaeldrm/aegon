@@ -73,10 +73,10 @@ impl VisionConfig {
                 .and_then(|v| v.as_usize())
                 .ok_or_else(|| format!("vision file is missing clip.vision.{k}"))
         };
-        if let Some(layers) = g.meta_bool_array("clip.vision.is_deepstack_layers") {
-            if layers.contains(&true) {
-                return Err("vision encoders with deepstack layers are not supported".into());
-            }
+        if let Some(layers) = g.meta_bool_array("clip.vision.is_deepstack_layers")
+            && layers.contains(&true)
+        {
+            return Err("vision encoders with deepstack layers are not supported".into());
         }
         let (merge, min_tokens, max_tokens) = match arch {
             VisionArch::Gemma4 => (3, 70, 280),
@@ -109,7 +109,7 @@ impl VisionConfig {
             self.hidden_size, self.intermediate_size, self.num_layers, self.num_heads,
             self.patch_size, self.merge, self.out_dim, self.min_tokens,
         ];
-        if sizes.contains(&0) || self.hidden_size % self.num_heads != 0 || self.max_tokens < self.min_tokens {
+        if sizes.contains(&0) || !self.hidden_size.is_multiple_of(self.num_heads) || self.max_tokens < self.min_tokens {
             return Err(format!("invalid vision config: {self:?}"));
         }
         Ok(())

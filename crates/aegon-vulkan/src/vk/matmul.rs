@@ -33,7 +33,7 @@ impl VkContext {
             &self.p_q4_gemv,
             &[slab, x_buf, y_buf],
             push,
-            ((push.rows + 3) / 4).min(65535),
+            push.rows.div_ceil(4).min(65535),
             1,
             1,
         )
@@ -61,7 +61,7 @@ impl VkContext {
             &self.p_q4_gemv_glu,
             &[slab, x_buf, y_buf],
             push,
-            ((push.rows + 3) / 4).min(65535),
+            push.rows.div_ceil(4).min(65535),
             1,
             1,
         )
@@ -81,7 +81,7 @@ impl VkContext {
             &self.p_q3g32_gemv,
             &[slab, x_buf, y_buf],
             push,
-            ((push.rows + 3) / 4).min(65535),
+            push.rows.div_ceil(4).min(65535),
             1,
             1,
         )
@@ -101,7 +101,7 @@ impl VkContext {
             &self.p_q3g32_gemv_glu,
             &[slab, x_buf, y_buf],
             push,
-            ((push.rows + 3) / 4).min(65535),
+            push.rows.div_ceil(4).min(65535),
             1,
             1,
         )
@@ -120,25 +120,25 @@ impl VkContext {
         if push.rows == 0 || push.batch == 0 {
             return Ok(());
         }
-        if push.batch >= 8 {
-            if let Some(p_tiled) = &self.p_q3g32_gemm_dp4a_tiled {
-                return self.dispatch(
-                    p_tiled,
-                    &[slab, q_buf, m_buf, y_buf],
-                    push,
-                    ((push.rows + 31) / 32).min(65535),
-                    (push.batch + 31) / 32,
-                    1,
-                );
-            }
+        if push.batch >= 8
+            && let Some(p_tiled) = &self.p_q3g32_gemm_dp4a_tiled
+        {
+            return self.dispatch(
+                p_tiled,
+                &[slab, q_buf, m_buf, y_buf],
+                push,
+                push.rows.div_ceil(32).min(65535),
+                push.batch.div_ceil(32),
+                1,
+            );
         }
         if let Some(p_dp4a) = &self.p_q3g32_gemm_dp4a {
             self.dispatch(
                 p_dp4a,
                 &[slab, q_buf, m_buf, y_buf],
                 push,
-                ((push.rows + 3) / 4).min(65535),
-                (push.batch + 3) / 4,
+                push.rows.div_ceil(4).min(65535),
+                push.batch.div_ceil(4),
                 1,
             )
         } else if let Some(p_tiled) = &self.p_q3g32_gemm_dp4a_tiled {
@@ -146,8 +146,8 @@ impl VkContext {
                 p_tiled,
                 &[slab, q_buf, m_buf, y_buf],
                 push,
-                ((push.rows + 31) / 32).min(65535),
-                (push.batch + 31) / 32,
+                push.rows.div_ceil(32).min(65535),
+                push.batch.div_ceil(32),
                 1,
             )
         } else {
@@ -192,8 +192,8 @@ impl VkContext {
                 p_dp4a,
                 &[slab, q_buf, m_buf, y_buf],
                 push,
-                ((push.rows + 15) / 16).min(65535),
-                (push.batch + 3) / 4,
+                push.rows.div_ceil(16).min(65535),
+                push.batch.div_ceil(4),
                 1,
             )
         } else {
@@ -237,8 +237,8 @@ impl VkContext {
                 p_dp4a,
                 &[slab, q_buf, m_buf, y_buf],
                 push,
-                ((push.rows + 7) / 8).min(65535),
-                (push.batch + 3) / 4,
+                push.rows.div_ceil(8).min(65535),
+                push.batch.div_ceil(4),
                 1,
             )
         } else {
@@ -319,7 +319,7 @@ impl VkContext {
                     q_word_off,
                     meta_vec2_off,
                 },
-                (total_groups + 7) / 8,
+                total_groups.div_ceil(8),
                 1,
                 1,
             )
@@ -357,7 +357,7 @@ impl VkContext {
             &self.p_q2g32_gemv,
             &[slab, x_buf, y_buf],
             push,
-            ((push.rows + 15) / 16).min(65535),
+            push.rows.div_ceil(16).min(65535),
             1,
             1,
         )
@@ -377,7 +377,7 @@ impl VkContext {
             &self.p_q2g32_gemv_glu,
             &[slab, x_buf, y_buf],
             push,
-            ((push.rows + 3) / 4).min(65535),
+            push.rows.div_ceil(4).min(65535),
             1,
             1,
         )
@@ -396,25 +396,25 @@ impl VkContext {
         if push.rows == 0 || push.batch == 0 {
             return Ok(());
         }
-        if push.batch >= 8 {
-            if let Some(p_tiled) = &self.p_q2g32_gemm_dp4a_tiled {
-                return self.dispatch(
-                    p_tiled,
-                    &[slab, q_buf, m_buf, y_buf],
-                    push,
-                    ((push.rows + 31) / 32).min(65535),
-                    (push.batch + 31) / 32,
-                    1,
-                );
-            }
+        if push.batch >= 8
+            && let Some(p_tiled) = &self.p_q2g32_gemm_dp4a_tiled
+        {
+            return self.dispatch(
+                p_tiled,
+                &[slab, q_buf, m_buf, y_buf],
+                push,
+                push.rows.div_ceil(32).min(65535),
+                push.batch.div_ceil(32),
+                1,
+            );
         }
         if let Some(p_dp4a) = &self.p_q2g32_trunk_gemm_dp4a {
             self.dispatch(
                 p_dp4a,
                 &[slab, q_buf, m_buf, y_buf],
                 push,
-                ((push.rows + 3) / 4).min(65535),
-                (push.batch + 3) / 4,
+                push.rows.div_ceil(4).min(65535),
+                push.batch.div_ceil(4),
                 1,
             )
         } else if let Some(p_tiled) = &self.p_q2g32_gemm_dp4a_tiled {
@@ -422,8 +422,8 @@ impl VkContext {
                 p_tiled,
                 &[slab, q_buf, m_buf, y_buf],
                 push,
-                ((push.rows + 31) / 32).min(65535),
-                (push.batch + 31) / 32,
+                push.rows.div_ceil(32).min(65535),
+                push.batch.div_ceil(32),
                 1,
             )
         } else {
@@ -463,7 +463,7 @@ impl VkContext {
             &self.p_q2g64_gemv,
             &[slab, x_buf, y_buf],
             push,
-            ((push.rows + 3) / 4).min(65535),
+            push.rows.div_ceil(4).min(65535),
             1,
             1,
         )
@@ -483,7 +483,7 @@ impl VkContext {
             &self.p_q2g64_gemv_glu,
             &[slab, x_buf, y_buf],
             push,
-            ((push.rows + 3) / 4).min(65535),
+            push.rows.div_ceil(4).min(65535),
             1,
             1,
         )
@@ -502,25 +502,25 @@ impl VkContext {
         if push.rows == 0 || push.batch == 0 {
             return Ok(());
         }
-        if push.batch >= 8 {
-            if let Some(p_tiled) = &self.p_q2g64_gemm_dp4a_tiled {
-                return self.dispatch(
-                    p_tiled,
-                    &[slab, q_buf, m_buf, y_buf],
-                    push,
-                    ((push.rows + 31) / 32).min(65535),
-                    (push.batch + 31) / 32,
-                    1,
-                );
-            }
+        if push.batch >= 8
+            && let Some(p_tiled) = &self.p_q2g64_gemm_dp4a_tiled
+        {
+            return self.dispatch(
+                p_tiled,
+                &[slab, q_buf, m_buf, y_buf],
+                push,
+                push.rows.div_ceil(32).min(65535),
+                push.batch.div_ceil(32),
+                1,
+            );
         }
         if let Some(p_dp4a) = &self.p_q2g64_gemm_dp4a {
             self.dispatch(
                 p_dp4a,
                 &[slab, q_buf, m_buf, y_buf],
                 push,
-                ((push.rows + 3) / 4).min(65535),
-                (push.batch + 3) / 4,
+                push.rows.div_ceil(4).min(65535),
+                push.batch.div_ceil(4),
                 1,
             )
         } else if let Some(p_tiled) = &self.p_q2g64_gemm_dp4a_tiled {
@@ -528,8 +528,8 @@ impl VkContext {
                 p_tiled,
                 &[slab, q_buf, m_buf, y_buf],
                 push,
-                ((push.rows + 31) / 32).min(65535),
-                (push.batch + 31) / 32,
+                push.rows.div_ceil(32).min(65535),
+                push.batch.div_ceil(32),
                 1,
             )
         } else {
@@ -684,8 +684,8 @@ impl VkContext {
                                 batch,
                                 y_row_stride,
                             },
-                            ((rows + 31) / 32).min(65535),
-                            (batch + 31) / 32,
+                            rows.div_ceil(32).min(65535),
+                            batch.div_ceil(32),
                             1,
                         );
                     }
@@ -704,13 +704,13 @@ impl VkContext {
                                 batch,
                                 y_row_stride,
                             },
-                            ((rows + 31) / 32).min(65535),
-                            (batch + 31) / 32,
+                            rows.div_ceil(32).min(65535),
+                            batch.div_ceil(32),
                             1,
                         );
                     }
                 }
-                let gy = (batch + 3) / 4;
+                let gy = batch.div_ceil(4);
                 if let Some(p_dp4a) = &self.p_q4_gemm_dp4a {
                     self.dispatch(
                         p_dp4a,
@@ -726,7 +726,7 @@ impl VkContext {
                             batch,
                             y_row_stride,
                         },
-                        ((rows + 3) / 4).min(65535),
+                        rows.div_ceil(4).min(65535),
                         gy,
                         1,
                     )
@@ -744,7 +744,7 @@ impl VkContext {
                             batch,
                             y_row_stride,
                         },
-                        ((rows + 3) / 4).min(65535),
+                        rows.div_ceil(4).min(65535),
                         gy,
                         1,
                     )
@@ -928,7 +928,7 @@ impl VkContext {
                     alpha: 1.0,
                     b_stride: 0,
                 },
-                (gate.rows + 63) / 64,
+                gate.rows.div_ceil(64),
                 1,
                 1,
             )

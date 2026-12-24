@@ -172,10 +172,10 @@ impl AuxHiddenSink for VecAuxSink {
 
 fn parse_threads(args: &[String]) -> usize {
     for i in 0..args.len() {
-        if args[i] == "--threads" && i + 1 < args.len() {
-            if let Ok(n) = args[i + 1].parse::<usize>() {
-                return n.max(1);
-            }
+        if args[i] == "--threads" && i + 1 < args.len()
+            && let Ok(n) = args[i + 1].parse::<usize>()
+        {
+            return n.max(1);
         }
     }
     8

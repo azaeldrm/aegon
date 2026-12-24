@@ -996,7 +996,7 @@ const _: () = {
         let sz = std::mem::size_of::<T>();
         assert!(sz == expected, "Vulkan push-constant struct byte size mismatch with shader");
         assert!(sz <= 128, "Vulkan push-constant struct exceeds guaranteed 128-byte Vulkan 1.1 limit");
-        assert!(sz % 4 == 0, "Vulkan push-constant struct size must be a multiple of 4 bytes");
+        assert!(sz.is_multiple_of(4), "Vulkan push-constant struct size must be a multiple of 4 bytes");
     }
     check_push::<Q4GemvPush>(32);
     check_push::<Q4GemvGluPush>(36);
@@ -1207,6 +1207,12 @@ impl SlabBuilder {
         let aligned = align_up(self.data.len() as u64, 256) as usize;
         self.data.resize(aligned.max(256), 0);
         vk.upload_device_buffer(&self.data)
+    }
+}
+
+impl Default for SlabBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

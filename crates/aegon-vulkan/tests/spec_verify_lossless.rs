@@ -174,8 +174,8 @@ fn test_verify_kernels_and_argmax_ties_bit_exact() {
         for base in [b0, b1] {
             let m = make_mat(kind, rows, cols, base);
             let n_sc_words = match kind {
-                MatKind::Q4G32 | MatKind::Q3G32 | MatKind::Q2G32 => (rows * (cols / 32) + 1) / 2,
-                MatKind::Q2G64 => (rows * (cols / 64) + 1) / 2,
+                MatKind::Q4G32 | MatKind::Q3G32 | MatKind::Q2G32 => (rows * (cols / 32)).div_ceil(2),
+                MatKind::Q2G64 => (rows * (cols / 64)).div_ceil(2),
             } as usize;
             let sc_start = m.sc_word_off as usize;
             for w in &mut slab_u32[sc_start..sc_start + n_sc_words] {
@@ -280,10 +280,10 @@ fn test_verify_kernels_and_argmax_ties_bit_exact() {
     for v in raw_slice.iter_mut() {
         *v = rng.next_f32() * 5.0 - 10.0;
     }
-    raw_slice[0 * vocab + 17] = 1200.0;
-    raw_slice[0 * vocab + 99999] = 5000.0;
-    raw_slice[1 * vocab + 500] = 12.5;
-    raw_slice[1 * vocab + 70000] = 12.5;
+    raw_slice[17] = 1200.0;
+    raw_slice[99999] = 5000.0;
+    raw_slice[vocab + 500] = 12.5;
+    raw_slice[vocab + 70000] = 12.5;
     for v in &mut raw_slice[2 * vocab..3 * vocab] {
         *v = -100.0;
     }

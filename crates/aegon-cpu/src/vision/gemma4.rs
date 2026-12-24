@@ -243,7 +243,7 @@ impl Gemma4Vision {
         let mut out = vec![0.0f32; n_out * self.cfg.out_dim];
         self.mm_input_proj
             .apply(pool, &pooled_normed, n_out, &mut clamp_scratch, &mut out);
-        if let Some(cb) = tap.as_deref_mut() {
+        if let Some(cb) = tap {
             cb("out", &out);
         }
 

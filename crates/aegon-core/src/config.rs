@@ -190,7 +190,6 @@ impl Qwen4MoeConfig {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn from_hf_config(
         root: &JsonValue,
         gen_cfg: Option<&JsonValue>,
@@ -205,26 +204,26 @@ impl Qwen4MoeConfig {
         if tc.get("attention_bias").and_then(JsonValue::as_bool) == Some(true) {
             return Err("unsupported qwen4_moe setting: attention_bias=true".into());
         }
-        if let Some(act) = tc.get("hidden_act").and_then(JsonValue::as_str) {
-            if act != "silu" {
-                return Err(format!(
-                    "unsupported qwen4_moe hidden_act='{act}' (only 'silu' is supported)"
-                ));
-            }
+        if let Some(act) = tc.get("hidden_act").and_then(JsonValue::as_str)
+            && act != "silu"
+        {
+            return Err(format!(
+                "unsupported qwen4_moe hidden_act='{act}' (only 'silu' is supported)"
+            ));
         }
-        if let Some(gt) = tc.get("output_gate_type").and_then(JsonValue::as_str) {
-            if gt != "sigmoid" {
-                return Err(format!(
-                    "unsupported qwen4_moe output_gate_type='{gt}' (only 'sigmoid' is supported)"
-                ));
-            }
+        if let Some(gt) = tc.get("output_gate_type").and_then(JsonValue::as_str)
+            && gt != "sigmoid"
+        {
+            return Err(format!(
+                "unsupported qwen4_moe output_gate_type='{gt}' (only 'sigmoid' is supported)"
+            ));
         }
-        if let Some(ikh) = tc.get("indexer_kv_heads").and_then(JsonValue::as_usize) {
-            if ikh != 1 {
-                return Err(format!(
-                    "unsupported qwen4_moe indexer_kv_heads={ikh} (only 1 is supported)"
-                ));
-            }
+        if let Some(ikh) = tc.get("indexer_kv_heads").and_then(JsonValue::as_usize)
+            && ikh != 1
+        {
+            return Err(format!(
+                "unsupported qwen4_moe indexer_kv_heads={ikh} (only 1 is supported)"
+            ));
         }
 
         let req_u = |k: &str| -> Result<usize, String> {
@@ -258,12 +257,11 @@ impl Qwen4MoeConfig {
                 .get("rope_type")
                 .or_else(|| rp.get("type"))
                 .and_then(JsonValue::as_str)
+                && rt != "default"
             {
-                if rt != "default" {
-                    return Err(format!(
-                        "unsupported qwen4_moe rope_type='{rt}' (only 'default' is supported)"
-                    ));
-                }
+                return Err(format!(
+                    "unsupported qwen4_moe rope_type='{rt}' (only 'default' is supported)"
+                ));
             }
             if rp.get("mrope_interleaved").and_then(JsonValue::as_bool) == Some(false) {
                 return Err("unsupported qwen4_moe mrope_interleaved=false".into());
@@ -277,7 +275,7 @@ impl Qwen4MoeConfig {
         let rotary_dim = (head_dim as f64 * prf).round() as usize;
         if rotary_dim == 0
             || rotary_dim > head_dim
-            || rotary_dim % 2 != 0
+            || !rotary_dim.is_multiple_of(2)
             || ((rotary_dim as f64 / head_dim as f64) - prf).abs() > 1e-6
         {
             return Err(format!(
@@ -397,16 +395,12 @@ impl Qwen4MoeConfig {
             .get("ple_embed_dim")
             .and_then(JsonValue::as_usize)
             .unwrap_or(ple_total_heads * 128);
-        if !ple_layers.is_empty() && (ple_total_heads == 0 || ple_embed_dim % ple_total_heads != 0) {
+        if !ple_layers.is_empty() && (ple_total_heads == 0 || !ple_embed_dim.is_multiple_of(ple_total_heads)) {
             return Err(format!(
                 "invalid qwen4_moe PLE dims: ple_embed_dim={ple_embed_dim}, ngram_size={ple_ngram_size}, heads_per_ngram={ple_heads_per_ngram}"
             ));
         }
-        let ple_head_dim = if ple_total_heads > 0 {
-            ple_embed_dim / ple_total_heads
-        } else {
-            128
-        };
+        let ple_head_dim = ple_embed_dim.checked_div(ple_total_heads).unwrap_or(128);
         let ple_eos_token_id = tc
             .get("eos_token_id")
             .and_then(JsonValue::as_u64)
@@ -477,15 +471,15 @@ fn collect_qwen_eos_ids(
     if let Some(id) = tok_eos_id {
         push(id);
     }
-    if let Some(g) = gen_cfg {
-        if let Some(v) = g.get("eos_token_id") {
-            if let Some(u) = v.as_u64() {
-                push(u as u32);
-            } else if let Some(arr) = v.as_arr() {
-                for item in arr {
-                    if let Some(u) = item.as_u64() {
-                        push(u as u32);
-                    }
+    if let Some(g) = gen_cfg
+        && let Some(v) = g.get("eos_token_id")
+    {
+        if let Some(u) = v.as_u64() {
+            push(u as u32);
+        } else if let Some(arr) = v.as_arr() {
+            for item in arr {
+                if let Some(u) = item.as_u64() {
+                    push(u as u32);
                 }
             }
         }
@@ -662,7 +656,7 @@ impl Qwen35Config {
     pub fn layer_kind(&self, layer: usize) -> DenseLayerKind {
         match &self.conv_mix {
             Some(m) => m.layer_kinds[layer],
-            None if (layer + 1) % self.full_attention_interval == 0 => DenseLayerKind::FullAttn,
+            None if (layer + 1).is_multiple_of(self.full_attention_interval) => DenseLayerKind::FullAttn,
             None => DenseLayerKind::DeltaNet,
         }
     }
@@ -901,20 +895,20 @@ impl Qwen35Config {
         if tc.get("attn_output_gate").and_then(JsonValue::as_bool) == Some(false) {
             return Err("unsupported qwen3_5 setting: attn_output_gate=false".into());
         }
-        if let Some(act) = tc.get("hidden_act").and_then(JsonValue::as_str) {
-            if act != "silu" {
-                return Err(format!(
-                    "unsupported qwen3_5 hidden_act='{act}' (only 'silu' is supported)"
-                ));
-            }
+        if let Some(act) = tc.get("hidden_act").and_then(JsonValue::as_str)
+            && act != "silu"
+        {
+            return Err(format!(
+                "unsupported qwen3_5 hidden_act='{act}' (only 'silu' is supported)"
+            ));
         }
-        if let Some(arr) = tc.get("mlp_only_layers").and_then(JsonValue::as_arr) {
-            if !arr.is_empty() {
-                return Err(format!(
-                    "unsupported qwen3_5 non-empty mlp_only_layers ({} entries)",
-                    arr.len()
-                ));
-            }
+        if let Some(arr) = tc.get("mlp_only_layers").and_then(JsonValue::as_arr)
+            && !arr.is_empty()
+        {
+            return Err(format!(
+                "unsupported qwen3_5 non-empty mlp_only_layers ({} entries)",
+                arr.len()
+            ));
         }
 
         let req_u = |k: &str| -> Result<usize, String> {
@@ -975,12 +969,11 @@ impl Qwen35Config {
                 .get("rope_type")
                 .or_else(|| rp.get("type"))
                 .and_then(JsonValue::as_str)
+                && rt != "default"
             {
-                if rt != "default" {
-                    return Err(format!(
-                        "unsupported qwen3_5 rope_type='{rt}' (only 'default' is supported)"
-                    ));
-                }
+                return Err(format!(
+                    "unsupported qwen3_5 rope_type='{rt}' (only 'default' is supported)"
+                ));
             }
             if rp.get("mrope_interleaved").and_then(JsonValue::as_bool) == Some(false) {
                 return Err("unsupported qwen3_5 mrope_interleaved=false".into());
@@ -994,7 +987,7 @@ impl Qwen35Config {
         let rotary_dim = (head_dim as f64 * prf).round() as usize;
         if rotary_dim == 0
             || rotary_dim > head_dim
-            || rotary_dim % 2 != 0
+            || !rotary_dim.is_multiple_of(2)
             || ((rotary_dim as f64 / head_dim as f64) - prf).abs() > 1e-6
         {
             return Err(format!(

@@ -12,10 +12,10 @@ pub struct AegonEngine {
 }
 
 fn resolve_engine_vk_cache_path(opt_path: Option<String>) -> Option<PathBuf> {
-    if let Some(p) = opt_path {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
+    if let Some(p) = opt_path
+        && !p.is_empty()
+    {
+        return Some(PathBuf::from(p));
     }
     std::env::var("AEGON_VK_CACHE_PATH")
         .ok()

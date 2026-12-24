@@ -192,12 +192,12 @@ impl SafetensorsFile {
                 &bytes[8..data_offset as usize],
                 file_size - data_offset,
             )?;
-            return Ok(Self {
+            Ok(Self {
                 backing: Backing::Mmap(mmap),
                 file_size,
                 data_offset,
                 tensors,
-            });
+            })
         }
 
         #[cfg(not(unix))]
@@ -398,7 +398,7 @@ impl SafetensorsFile {
         mse: bool,
         num_threads: usize,
     ) -> Result<Vec<u8>, String> {
-        if cols % 32 != 0 {
+        if !cols.is_multiple_of(32) {
             return Err(format!("Q4_G32 tensor '{name}' cols ({cols}) not multiple of 32"));
         }
         let (info, raw) = self.tensor_bytes_checked(name, &[rows, cols])?;
@@ -445,16 +445,16 @@ impl SafetensorsFile {
                     sc_dst[g * 2] = b[0];
                     sc_dst[g * 2 + 1] = b[1];
                 }
-                if let Some(base) = mmap_base {
-                    if (r + 1) % slab_rows == 0 {
-                        let s0 = (r + 1 - slab_rows) * raw_row_bytes;
-                        let s1 = (r + 1) * raw_row_bytes;
-                        advise_dontneed_slice(base, &raw[s0..s1]);
-                    }
+                if let Some(base) = mmap_base
+                    && (r + 1) % slab_rows == 0
+                {
+                    let s0 = (r + 1 - slab_rows) * raw_row_bytes;
+                    let s1 = (r + 1) * raw_row_bytes;
+                    advise_dontneed_slice(base, &raw[s0..s1]);
                 }
             }
         } else {
-            let chunk_rows = (rows + n_thr - 1) / n_thr;
+            let chunk_rows = rows.div_ceil(n_thr);
             let qs_chunks = qs_all[..rows * q_stride].chunks_mut(chunk_rows * q_stride);
             let sc_chunks = sc_all.chunks_mut(chunk_rows * s_stride);
             let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -491,12 +491,12 @@ impl SafetensorsFile {
                                 sc_dst[g * 2] = b[0];
                                 sc_dst[g * 2 + 1] = b[1];
                             }
-                            if let Some(base) = mmap_base {
-                                if (lr + 1) % slab_rows == 0 {
-                                    let s0 = (r + 1 - slab_rows) * raw_row_bytes;
-                                    let s1 = (r + 1) * raw_row_bytes;
-                                    advise_dontneed_slice(base, &raw[s0..s1]);
-                                }
+                            if let Some(base) = mmap_base
+                                && (lr + 1) % slab_rows == 0
+                            {
+                                let s0 = (r + 1 - slab_rows) * raw_row_bytes;
+                                let s1 = (r + 1) * raw_row_bytes;
+                                advise_dontneed_slice(base, &raw[s0..s1]);
                             }
                         }
                     });
@@ -519,7 +519,7 @@ impl SafetensorsFile {
         cols: usize,
         num_threads: usize,
     ) -> Result<Vec<u8>, String> {
-        if cols % 32 != 0 {
+        if !cols.is_multiple_of(32) {
             return Err(format!("Q8_G32 tensor '{name}' cols ({cols}) not multiple of 32"));
         }
         let (info, raw) = self.tensor_bytes_checked(name, &[rows, cols])?;
@@ -557,16 +557,16 @@ impl SafetensorsFile {
                     &mut qs_all[r * q_stride..(r + 1) * q_stride],
                     &mut sc_all[r * s_stride..(r + 1) * s_stride],
                 );
-                if let Some(base) = mmap_base {
-                    if (r + 1) % slab_rows == 0 {
-                        let s0 = (r + 1 - slab_rows) * raw_row_bytes;
-                        let s1 = (r + 1) * raw_row_bytes;
-                        advise_dontneed_slice(base, &raw[s0..s1]);
-                    }
+                if let Some(base) = mmap_base
+                    && (r + 1) % slab_rows == 0
+                {
+                    let s0 = (r + 1 - slab_rows) * raw_row_bytes;
+                    let s1 = (r + 1) * raw_row_bytes;
+                    advise_dontneed_slice(base, &raw[s0..s1]);
                 }
             }
         } else {
-            let chunk_rows = (rows + n_thr - 1) / n_thr;
+            let chunk_rows = rows.div_ceil(n_thr);
             let qs_chunks = qs_all[..rows * q_stride].chunks_mut(chunk_rows * q_stride);
             let sc_chunks = sc_all.chunks_mut(chunk_rows * s_stride);
             let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -595,12 +595,12 @@ impl SafetensorsFile {
                                 &mut qs_c[lr * q_stride..(lr + 1) * q_stride],
                                 &mut sc_c[lr * s_stride..(lr + 1) * s_stride],
                             );
-                            if let Some(base) = mmap_base {
-                                if (lr + 1) % slab_rows == 0 {
-                                    let s0 = (r + 1 - slab_rows) * raw_row_bytes;
-                                    let s1 = (r + 1) * raw_row_bytes;
-                                    advise_dontneed_slice(base, &raw[s0..s1]);
-                                }
+                            if let Some(base) = mmap_base
+                                && (lr + 1) % slab_rows == 0
+                            {
+                                let s0 = (r + 1 - slab_rows) * raw_row_bytes;
+                                let s1 = (r + 1) * raw_row_bytes;
+                                advise_dontneed_slice(base, &raw[s0..s1]);
                             }
                         }
                     });

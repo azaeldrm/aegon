@@ -351,11 +351,11 @@ fn predict_batch_lookahead_prioritizes_shared_experts() {
     let hs = 4usize;
     let num_experts = 8usize;
     let mut router = vec![0.0f32; num_experts * hs];
-    router[0 * hs + 0] = 2.0;
-    router[1 * hs + 1] = 2.0;
+    router[0] = 2.0;
+    router[hs + 1] = 2.0;
     router[2 * hs + 2] = 2.0;
     router[3 * hs + 3] = 2.0;
-    router[4 * hs + 0] = 0.2;
+    router[4 * hs] = 0.2;
     router[4 * hs + 1] = 0.2;
 
     let h1 = [0.5f32, 0.0, 1.0, 0.0];
@@ -497,7 +497,7 @@ fn dsp_layer_desc_ok(l: &Qwen4LayerDesc) -> bool {
         if n_kh == 0 || n_vh == 0 || n_vh > 32 || d_k == 0 {
             return false;
         }
-        if inner == 0 || inner > 4096 || (inner & 255) != 0 || (inner % n_vh) != 0 {
+        if inner == 0 || inner > 4096 || (inner & 255) != 0 || !inner.is_multiple_of(n_vh) {
             return false;
         }
         let qk_dim = (n_kh as u64) * (d_k as u64);
@@ -510,7 +510,7 @@ fn dsp_layer_desc_ok(l: &Qwen4LayerDesc) -> bool {
         let n_kv = l.num_kv_heads;
         let hd = l.head_dim;
         let rot = l.rotary_dim;
-        if n_kv == 0 || n_heads < n_kv || (n_heads % n_kv) != 0 {
+        if n_kv == 0 || n_heads < n_kv || !n_heads.is_multiple_of(n_kv) {
             return false;
         }
         if hd == 0 || hd > 512 || (hd & 63) != 0 {
@@ -1455,7 +1455,7 @@ fn hexagon_cache_engine_topk16_single_batch_and_mixed_q3_q4_stripe() {
     engine.plan_grouped_with_retry(&storage, 4).unwrap();
     assert!(engine.grouped_plan.groups.len() <= 160);
     assert!(engine.grouped_plan.groups.len() >= 120);
-    assert!(2 + Q4_PREFILL_MISS_CHUNK + 3 <= 16);
+    const { assert!(2 + Q4_PREFILL_MISS_CHUNK + 3 <= 16) };
 
     engine.drain_prefetches();
 }
@@ -3084,7 +3084,7 @@ fn twopool_hexagon_expert_cache_end_to_end_shrink_regrow_and_uniform_unchanged()
         kv_pinned_bytes: 0,
         t2_min_bytes: 0,
         min_slots: 8,
-        pinned_ceiling_env_mb: Some(((budget_bytes + 1024 * 1024 - 1) / (1024 * 1024)) as u64),
+        pinned_ceiling_env_mb: Some(budget_bytes.div_ceil(1024 * 1024) as u64),
         moe_cache_env_mb: None,
         legacy_cache_env_mb: None,
         sys_mem: None,
@@ -3246,9 +3246,8 @@ fn twopool_oversized_load_into_small_slot_is_rejected_without_overrun() {
     match res {
         Ok(Ok(())) => panic!("oversized payload into small slot must fail"),
         Ok(Err(msg)) => assert!(msg.contains("exceeds destination slot stride"), "unexpected: {msg}"),
-        Err(_) => {
-            assert!(cfg!(debug_assertions), "release builds must return Err, not panic");
-        }
+        Err(_) if cfg!(debug_assertions) => {}
+        Err(_) => panic!("release builds must return Err, not panic"),
     }
     assert!(
         backing[small_stride..].iter().all(|&b| b == 0xA5),

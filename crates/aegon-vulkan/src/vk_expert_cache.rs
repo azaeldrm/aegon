@@ -418,7 +418,6 @@ impl VkExpertCache {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_layout_and_plan_custom(
         hw_is_uma: bool,
         enforce_uma_ceiling: bool,
@@ -493,7 +492,6 @@ impl VkExpertCache {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_plan(
         vk: Arc<VkContext>,
         weights: &WeightSource,
@@ -578,10 +576,10 @@ impl VkExpertCache {
             while (rem[0] > 0 && !failed[0]) || (rem[1] > 0 && !failed[1]) {
                 let c = if rem[0] == 0 || failed[0] {
                     1
-                } else if rem[1] == 0 || failed[1] {
-                    0
-                } else if (alloc_bytes[0] as u128) * (target_b[1] as u128)
-                    <= (alloc_bytes[1] as u128) * (target_b[0] as u128)
+                } else if rem[1] == 0
+                    || failed[1]
+                    || (alloc_bytes[0] as u128) * (target_b[1] as u128)
+                        <= (alloc_bytes[1] as u128) * (target_b[0] as u128)
                 {
                     0
                 } else {
@@ -1216,7 +1214,7 @@ impl VkExpertCache {
 
     pub(crate) fn cancel_all_prefetches(&mut self) {
         if self.prefetch_pool.is_some() {
-            let drained: Vec<(usize, usize, u32)> = self.active_pf_slots.drain(..).collect();
+            let drained: Vec<(usize, usize, u32)> = std::mem::take(&mut self.active_pf_slots);
             for (slot, _, _) in drained {
                 let from_t2 = self.slot_pf_from_t2[slot];
                 self.slot_pf_from_t2[slot] = false;
@@ -1872,7 +1870,6 @@ impl VkExpertCache {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_resolve(
         &mut self,
         weights: &WeightSource,
@@ -2084,7 +2081,6 @@ impl VkExpertCache {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_grouped_miss_chunk(
         &mut self,
         weights: &WeightSource,

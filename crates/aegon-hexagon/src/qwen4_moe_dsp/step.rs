@@ -194,7 +194,6 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn invoke_moe_step(
         &mut self,
         model: &Qwen4MoeHexagonModel,

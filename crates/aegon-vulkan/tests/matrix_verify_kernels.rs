@@ -155,7 +155,7 @@ fn dequant_row(slab: &[u8], mat: &MatSlice, r: usize, dst: &mut [f32]) {
 }
 
 fn gelu_tanh(v: f32) -> f32 {
-    let inner = 0.79788456f32 * (v + 0.044715f32 * v * v * v);
+    let inner = 0.797_884_6_f32 * (v + 0.044715f32 * v * v * v);
     0.5 * v * (1.0 + inner.clamp(-10.0, 10.0).tanh())
 }
 
@@ -313,7 +313,7 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                 b1_ref[t * rows..(t + 1) * rows].copy_from_slice(&read_f32(&y_buf, 0, rows));
             }
             let err = rel_err(&cpu, &b1_ref);
-            if !(err < 1e-4) {
+            if err.is_nan() || err >= 1e-4 {
                 failures.push(format!("{kind:?} {tag} {rows}x{cols}: cpu rel_err={err:.3e}"));
             }
             for b in 2..=max_b {
@@ -366,7 +366,7 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                     b1_ref[t * rows..(t + 1) * rows].copy_from_slice(&read_f32(&y_buf, 0, rows));
                 }
                 let err = rel_err(&cpu, &b1_ref);
-                if !(err < 1e-4) {
+                if err.is_nan() || err >= 1e-4 {
                     failures.push(format!("{kind:?} glu(m={mode}) {rows}x{cols}: cpu rel_err={err:.3e}"));
                 }
                 for b in 2..=max_b {
@@ -499,7 +499,7 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                     b1_ref[t * rows..(t + 1) * rows].copy_from_slice(&read_f32(&y_buf, 0, rows));
                 }
                 let err = rel_err(cpu_ref, &b1_ref);
-                if !(err < tol) {
+                if err.is_nan() || err >= tol {
                     failures.push(format!(
                         "{} {kind:?} {tag} {rows}x{cols}: cpu rel_err={err:.3e} >= {tol:.1e}",
                         cand.kind.name()
@@ -566,7 +566,7 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                     b1_ref[t * rows..(t + 1) * rows].copy_from_slice(&read_f32(&y_buf, 0, rows));
                 }
                 let err = rel_err(cpu_ref, &b1_ref);
-                if !(err < tol) {
+                if err.is_nan() || err >= tol {
                     failures.push(format!(
                         "{} {kind:?} glu(m={mode}) {rows}x{cols}: cpu rel_err={err:.3e} >= {tol:.1e}",
                         cand.kind.name()

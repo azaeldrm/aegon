@@ -28,12 +28,11 @@ pub(super) fn pack_thread_count() -> usize {
         .map(|n| n.get())
         .unwrap_or(8)
         .max(1);
-    if let Ok(raw) = std::env::var("AEGON_PACK_THREADS") {
-        if let Ok(v) = raw.trim().parse::<usize>() {
-            if v >= 1 {
-                return v.min(hw);
-            }
-        }
+    if let Ok(raw) = std::env::var("AEGON_PACK_THREADS")
+        && let Ok(v) = raw.trim().parse::<usize>()
+        && v >= 1
+    {
+        return v.min(hw);
     }
     hw
 }
@@ -66,7 +65,7 @@ pub enum MatrixQuant {
 }
 
 impl PackProfile {
-    pub fn from_str(s: &str) -> Result<Self, String> {
+    pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "q4" => Ok(Self::Q4),
             "q3_m" => Ok(Self::Q3M),
@@ -111,7 +110,7 @@ impl PackProfile {
 
     #[inline]
     pub fn eligible_q3_cols(cols: usize) -> bool {
-        cols >= 512 && cols % 512 == 0
+        cols >= 512 && cols.is_multiple_of(512)
     }
 
     #[inline]
@@ -158,9 +157,9 @@ impl PackProfile {
                         }
                     }
                     TrunkKind::Mlp => {
-                        if cols >= 64 && cols % 64 == 0 {
+                        if cols >= 64 && cols.is_multiple_of(64) {
                             MatrixQuant::Q2G64
-                        } else if cols >= 32 && cols % 32 == 0 {
+                        } else if cols >= 32 && cols.is_multiple_of(32) {
                             MatrixQuant::Q2G32
                         } else {
                             MatrixQuant::Q4G32

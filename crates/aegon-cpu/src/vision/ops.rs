@@ -520,8 +520,8 @@ fn gemm_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let ctx = unsafe { &*(ctx_ptr as *const GemmCtx<'_>) };
     let n = ctx.b.rows;
     let k_total = ctx.b.cols;
-    let n_strips = (n + NR - 1) / NR;
-    let strips_per_thr = (n_strips + n_thr - 1) / n_thr;
+    let n_strips = n.div_ceil(NR);
+    let strips_per_thr = n_strips.div_ceil(n_thr);
     let s0 = tid * strips_per_thr;
     let s1 = (s0 + strips_per_thr).min(n_strips);
     if s0 >= s1 {
@@ -740,7 +740,7 @@ struct AttnCtx<'a> {
 fn attn_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let ctx = unsafe { &*(ctx_ptr as *const AttnCtx<'_>) };
     let seq_len = ctx.seq_len;
-    let chunk = (seq_len + n_thr - 1) / n_thr;
+    let chunk = seq_len.div_ceil(n_thr);
     let q0 = tid * chunk;
     let q1 = (q0 + chunk).min(seq_len);
     if q0 >= q1 {
@@ -868,7 +868,7 @@ mod tests {
             assert!((got - expected).abs() < 2e-7, "erf({x}): got {got} expected {expected}");
         }
         assert!((gelu_erf(0.0)).abs() < 1e-7);
-        assert!((gelu_erf(1.0) - 0.84134475).abs() < 1e-6);
+        assert!((gelu_erf(1.0) - 0.841_344_8).abs() < 1e-6);
         assert!((gelu_erf(-1.0) - (-0.15865525)).abs() < 1e-6);
     }
 

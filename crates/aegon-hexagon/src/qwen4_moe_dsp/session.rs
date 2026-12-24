@@ -78,7 +78,7 @@ pub(crate) fn open_step_link_raw(rpc: &Arc<FastRpc>, dsp_handle: u64) -> Result<
         }];
         rpc_c.invoke_untimed(handle, METHOD_STEP_LINK_SERVE, 1, 0, &mut args)
     });
-    let link = if dsp_va == 0 || dsp_va > u32::MAX as u64 || ptr as usize % align_of::<StepLinkMem>() != 0 {
+    let link = if dsp_va == 0 || dsp_va > u32::MAX as u64 || !(ptr as usize).is_multiple_of(align_of::<StepLinkMem>()) {
         Err("mailbox address unusable".to_string())
     } else {
         // SAFETY: zeroed, aligned, mapped, and freed only after the link is dropped.
@@ -375,7 +375,7 @@ impl Qwen4MoeHexagonSession {
 
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
-        if batch_len < 1 || batch_len > MAX_VERIFY_BATCH || self.pos + batch_len > self.max_ctx {
+        if !(1..=MAX_VERIFY_BATCH).contains(&batch_len) || self.pos + batch_len > self.max_ctx {
             return false;
         }
         if batch_len == 1 {
@@ -432,7 +432,7 @@ impl Qwen4MoeHexagonSession {
     ) -> Result<(), String> {
         self.model.ensure_dsp_active()?;
         let b = tokens.len();
-        if b < 1 || b > MAX_VERIFY_BATCH {
+        if !(1..=MAX_VERIFY_BATCH).contains(&b) {
             return Err("Qwen4MoE forward_verify_batch expects 1..=4 tokens".into());
         }
         let pos0 = self.pos;

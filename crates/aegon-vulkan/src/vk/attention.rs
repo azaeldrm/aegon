@@ -101,7 +101,7 @@ impl VkContext {
             return Ok(());
         }
         let hd_idx = attn_q8_spec_hd(pc.hd);
-        if cfg.use_old || hd_idx.is_none() || pc.n_kv == 0 || (pc.n_heads % pc.n_kv) != 0 {
+        if cfg.use_old || hd_idx.is_none() || pc.n_kv == 0 || !pc.n_heads.is_multiple_of(pc.n_kv) {
             return self.dispatch(
                 &self.p_attn_q8_old,
                 &[q_buf, kv_buf, gate_buf, out_buf],
@@ -115,7 +115,7 @@ impl VkContext {
         let max_split = cfg.max_split.clamp(1, 32);
         let g = pc.n_heads / pc.n_kv;
         let (gh_idx, spec_gh) = attn_q8_spec_gh(g, cfg.heads_per_wg);
-        let n_hg = (g + spec_gh - 1) / spec_gh;
+        let n_hg = g.div_ceil(spec_gh);
         let pipe = &self.p_attn_q8_new[gh_idx][hd_idx];
 
         let mut dispatch_s = 1u32;
@@ -289,7 +289,7 @@ impl VkContext {
             &self.p_softcap,
             &[in_buf, out_buf],
             &crate::ops::SoftcapPush { count, in_off, out_off, cap, inv_cap },
-            (count + 255) / 256,
+            count.div_ceil(256),
             1,
             1,
         )
@@ -308,7 +308,7 @@ impl VkContext {
         out_u32_off: u32,
         cap: f32,
     ) -> Result<(), String> {
-        let num_blocks = ((vocab_size + 255) / 256).clamp(1, 256);
+        let num_blocks = vocab_size.div_ceil(256).clamp(1, 256);
         let inv_cap = if cap > 0.0 { 1.0 / cap } else { 0.0 };
         self.dispatch(
             &self.p_argmax_s1,

@@ -77,7 +77,6 @@ impl HexagonCacheEngine {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_tiers(
         num_layers: usize,
         num_experts: usize,
@@ -114,7 +113,6 @@ impl HexagonCacheEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_two_pool(
         num_layers: usize,
         num_experts: usize,

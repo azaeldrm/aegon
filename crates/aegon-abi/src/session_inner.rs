@@ -1,5 +1,6 @@
 use super::*;
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum SessionInner {
     Gemma4Cpu(Gemma4CpuSession),
     Gemma4Hexagon(Gemma4HexagonSession),

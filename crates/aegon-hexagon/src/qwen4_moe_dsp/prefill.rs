@@ -145,10 +145,10 @@ impl Qwen4MoeHexagonSession {
                             .copy_from_slice(&h_streams_b[base..base + hc_hs]);
                         self.run_ple_layer(tok, ple_w, &prep[t])?;
                         h_streams_b[base..base + hc_hs].copy_from_slice(&self.h_streams);
-                        if capture_snaps && t + 1 < batch {
-                            if let Some(ple) = &self.ple_state {
-                                self.verify_ple_snaps.capture_step(t, ple);
-                            }
+                        if capture_snaps && t + 1 < batch
+                            && let Some(ple) = &self.ple_state
+                        {
+                            self.verify_ple_snaps.capture_step(t, ple);
                         }
                     }
                 }

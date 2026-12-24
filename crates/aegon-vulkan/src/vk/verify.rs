@@ -138,7 +138,7 @@ impl VkContext {
                 q_word_off: 0,
                 meta_vec2_off: 0,
             },
-            (total_groups + 7) / 8,
+            total_groups.div_ceil(8),
             1,
             1,
         )?;
@@ -257,14 +257,13 @@ impl VkContext {
         let pipe = match variant {
             Q4VerifyB16Variant::B8 => self.get_or_create_dp4a_b8(MatKind::Q4G32, glu, batch.clamp(5, 8))?,
             Q4VerifyB16Variant::Lane => {
-                let n_tb = ((batch + 3) / 4).clamp(2, 4);
+                let n_tb = batch.div_ceil(4).clamp(2, 4);
                 self.get_or_create_q4_dp4a_b16(variant, glu, n_tb)?
             }
         };
         self.pipeline_stats(&pipe)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_verify_mat_with(
         &self,
         kind: VerifyKernel,
@@ -303,7 +302,6 @@ impl VkContext {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_verify_mat_with_b16(
         &self,
         kind: VerifyKernel,
@@ -327,9 +325,9 @@ impl VkContext {
         if rows == 0 || batch == 0 {
             return Ok(());
         }
-        let gy = (batch + 3) / 4;
+        let gy = batch.div_ceil(4);
         let spec_idx = if batch <= 4 { batch as usize } else { 0 };
-        let gx = ((rows + 3) / 4).min(65535);
+        let gx = rows.div_ceil(4).min(65535);
         if kind == VerifyKernel::Dp4a {
             self.ensure_verify_quant(x_buf, x_vec4_off, mat.cols, batch)?;
             return match mat.kind {
@@ -337,7 +335,7 @@ impl VkContext {
                     let (pipe, eff_gx, eff_gy) = if (5..=16).contains(&batch) {
                         match q4_b16 {
                             Q4VerifyB16Variant::Lane => {
-                                let n_tb = (batch + 3) / 4;
+                                let n_tb = batch.div_ceil(4);
                                 let p = self.get_or_create_q4_dp4a_b16(Q4VerifyB16Variant::Lane, false, n_tb)?;
                                 (p, gx, 1)
                             }
@@ -454,7 +452,6 @@ impl VkContext {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_verify_glu_with(
         &self,
         kind: VerifyKernel,
@@ -489,7 +486,6 @@ impl VkContext {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_verify_glu_with_b16(
         &self,
         kind: VerifyKernel,
@@ -510,9 +506,9 @@ impl VkContext {
         if gate.rows == 0 || batch == 0 {
             return Ok(());
         }
-        let gy = (batch + 3) / 4;
+        let gy = batch.div_ceil(4);
         let spec_idx = if batch <= 4 { batch as usize } else { 0 };
-        let gx = ((gate.rows + 1) / 2).min(65535);
+        let gx = gate.rows.div_ceil(2).min(65535);
         if kind == VerifyKernel::Dp4a {
             self.ensure_verify_quant(x_buf, x_vec4_off, gate.cols, batch)?;
             return match gate.kind {
@@ -520,7 +516,7 @@ impl VkContext {
                     let (pipe, eff_gx, eff_gy) = if (5..=16).contains(&batch) {
                         match q4_b16 {
                             Q4VerifyB16Variant::Lane => {
-                                let n_tb = (batch + 3) / 4;
+                                let n_tb = batch.div_ceil(4);
                                 let p = self.get_or_create_q4_dp4a_b16(Q4VerifyB16Variant::Lane, true, n_tb)?;
                                 (p, gx, 1)
                             }
@@ -676,7 +672,7 @@ impl VkContext {
             }
             return Ok(());
         }
-        let gy = (batch + 3) / 4;
+        let gy = batch.div_ceil(4);
         let spec_idx = if batch <= 4 { batch as usize } else { 0 };
         match mat.kind {
             MatKind::Q4G32 => {
@@ -756,7 +752,7 @@ impl VkContext {
                     ple_off,
                     ple_stride,
                 },
-                ((rows + 15) / 16).min(65535),
+                rows.div_ceil(16).min(65535),
                 gy,
                 1,
             ),
@@ -776,7 +772,7 @@ impl VkContext {
                     ple_off,
                     ple_stride,
                 },
-                ((rows + 3) / 4).min(65535),
+                rows.div_ceil(4).min(65535),
                 gy,
                 1,
             ),
@@ -817,7 +813,7 @@ impl VkContext {
             }
             return Ok(());
         }
-        let gy = (batch + 3) / 4;
+        let gy = batch.div_ceil(4);
         if gate.kind == up.kind {
             match gate.kind {
                 MatKind::Q4G32 | MatKind::Q3G32 => self.dispatch_verify_glu_with(
@@ -851,7 +847,7 @@ impl VkContext {
                         y_row_stride,
                         mode,
                     },
-                    ((gate.rows + 3) / 4).min(65535),
+                    gate.rows.div_ceil(4).min(65535),
                     gy,
                     1,
                 ),
@@ -871,7 +867,7 @@ impl VkContext {
                         y_row_stride,
                         mode,
                     },
-                    ((gate.rows + 3) / 4).min(65535),
+                    gate.rows.div_ceil(4).min(65535),
                     gy,
                     1,
                 ),
@@ -892,7 +888,7 @@ impl VkContext {
                     alpha: 1.0,
                     b_stride: y_row_stride,
                 },
-                (gate.rows + 63) / 64,
+                gate.rows.div_ceil(64),
                 batch,
                 1,
             )

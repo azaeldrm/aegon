@@ -357,7 +357,6 @@ pub(crate) fn predict_batch_lookahead_experts(
     out_candidates.extend_from_slice(&seen[..take]);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn predict_batch_lookahead_with_probs(
     mixed_in_b: &[f32],
     batch: usize,

@@ -398,7 +398,7 @@ pub fn pack_gemma4_mtp_head_q8_into(
     num_threads: usize,
     dst: &mut [u8],
 ) -> Result<usize, String> {
-    if h == 0 || h % 32 != 0 {
+    if h == 0 || !h.is_multiple_of(32) {
         return Err(format!("Gemma 4 MTP head hidden_size {h} must be multiple of 32"));
     }
     let sc_off = q8_g32_scales_offset(vocab, h);
@@ -423,7 +423,7 @@ pub fn pack_gemma4_mtp_head_q8_into(
     let qs_valid = &mut qs_part[..vocab * h];
     let sc_valid = &mut sc_part[..vocab * sc_row_bytes];
 
-    let rows_per_thr = (vocab + n_thr - 1) / n_thr;
+    let rows_per_thr = vocab.div_ceil(n_thr);
     let ordered = !token_ordering.is_empty();
 
     let err_res: Result<(), String> = std::thread::scope(|scope| {

@@ -28,25 +28,25 @@ impl Qwen4MoeVulkanSession {
         ws: &BatchWorkspace,
         push: &Q4GemmDp4aPush,
     ) -> Result<(), String> {
-        if push.batch >= 8 {
-            if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
-                return vk.dispatch(
-                    p_tiled,
-                    &[eslab, &ws.q_buf, &ws.m_buf, &ws.act_buf],
-                    push,
-                    ((push.rows + 31) / 32).min(65535),
-                    (push.batch + 31) / 32,
-                    1,
-                );
-            }
+        if push.batch >= 8
+            && let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled
+        {
+            return vk.dispatch(
+                p_tiled,
+                &[eslab, &ws.q_buf, &ws.m_buf, &ws.act_buf],
+                push,
+                push.rows.div_ceil(32).min(65535),
+                push.batch.div_ceil(32),
+                1,
+            );
         }
         if let Some(p_dp4a) = &vk.p_q4_gemm_dp4a {
             vk.dispatch(
                 p_dp4a,
                 &[eslab, &ws.q_buf, &ws.m_buf, &ws.act_buf],
                 push,
-                ((push.rows + 3) / 4).min(65535),
-                (push.batch + 3) / 4,
+                push.rows.div_ceil(4).min(65535),
+                push.batch.div_ceil(4),
                 1,
             )
         } else if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
@@ -54,8 +54,8 @@ impl Qwen4MoeVulkanSession {
                 p_tiled,
                 &[eslab, &ws.q_buf, &ws.m_buf, &ws.act_buf],
                 push,
-                ((push.rows + 31) / 32).min(65535),
-                (push.batch + 31) / 32,
+                push.rows.div_ceil(32).min(65535),
+                push.batch.div_ceil(32),
                 1,
             )
         } else {
@@ -126,7 +126,7 @@ impl Qwen4MoeVulkanSession {
                         q_word_off: ws.q_trunk_u4 * 4,
                         meta_vec2_off: ws.m_trunk_v2,
                     },
-                    (tot_grp + 7) / 8,
+                    tot_grp.div_ceil(8),
                     1,
                     1,
                 )?;
@@ -222,7 +222,7 @@ impl Qwen4MoeVulkanSession {
                     alpha: 1.0,
                     b_stride: 0,
                 },
-                (b_u * sh_inter + 63) / 64,
+                (b_u * sh_inter).div_ceil(64),
                 1,
                 1,
             )?;
@@ -299,7 +299,7 @@ impl Qwen4MoeVulkanSession {
                                         y_row_stride: moe_inter,
                                         idx_off: ws.meta_assign_tok_u32 + g.a_start,
                                     },
-                                    ((moe_inter + 3) / 4).min(65535),
+                                    moe_inter.div_ceil(4).min(65535),
                                     g.m,
                                     1,
                                 )?;
@@ -345,8 +345,8 @@ impl Qwen4MoeVulkanSession {
                                         y_row_stride: moe_inter,
                                         idx_off: ws.meta_assign_tok_u32 + g.a_start,
                                     },
-                                    ((moe_inter + 1) / 2).min(65535),
-                                    (g.m + 3) / 4,
+                                    moe_inter.div_ceil(2).min(65535),
+                                    g.m.div_ceil(4),
                                     1,
                                 )?;
                             } else {
@@ -432,7 +432,7 @@ impl Qwen4MoeVulkanSession {
                                         y_row_stride: moe_inter,
                                         idx_off: ws.meta_assign_tok_u32 + g.a_start,
                                     },
-                                    ((moe_inter + 3) / 4).min(65535),
+                                    moe_inter.div_ceil(4).min(65535),
                                     g.m,
                                     1,
                                 )?;
@@ -514,7 +514,7 @@ impl Qwen4MoeVulkanSession {
                             y_f32_off: ws.off_exp_gate + a * moe_inter,
                             alpha: 1.0,
                         },
-                        (moe_inter + 3) / 4,
+                        moe_inter.div_ceil(4),
                         1,
                         1,
                     )?;
@@ -529,7 +529,7 @@ impl Qwen4MoeVulkanSession {
                             y_f32_off: ws.off_exp_up + a * moe_inter,
                             alpha: 1.0,
                         },
-                        (moe_inter + 3) / 4,
+                        moe_inter.div_ceil(4),
                         1,
                         1,
                     )?;
@@ -582,7 +582,7 @@ impl Qwen4MoeVulkanSession {
                                         alpha: 1.0,
                                         b_stride: 0,
                                     },
-                                    (cnt + 63) / 64,
+                                    cnt.div_ceil(64),
                                     1,
                                     1,
                                 )?;
@@ -606,7 +606,7 @@ impl Qwen4MoeVulkanSession {
                             alpha: 1.0,
                             b_stride: 0,
                         },
-                        (cnt + 63) / 64,
+                        cnt.div_ceil(64),
                         1,
                         1,
                     )?;
@@ -631,7 +631,7 @@ impl Qwen4MoeVulkanSession {
                         q_word_off: ws.q_exp_act_u4 * 4,
                         meta_vec2_off: ws.m_exp_act_v2,
                     },
-                    (tot_grp + 7) / 8,
+                    tot_grp.div_ceil(8),
                     1,
                     1,
                 )?;
@@ -651,7 +651,7 @@ impl Qwen4MoeVulkanSession {
                     alpha: 1.0,
                     b_stride: 0,
                 },
-                (cnt + 63) / 64,
+                cnt.div_ceil(64),
                 1,
                 1,
             )?;
@@ -728,8 +728,8 @@ impl Qwen4MoeVulkanSession {
                                         batch: g.m,
                                         y_row_stride: hs,
                                     },
-                                    ((hs + 15) / 16).min(65535),
-                                    (g.m + 3) / 4,
+                                    hs.div_ceil(16).min(65535),
+                                    g.m.div_ceil(4),
                                     1,
                                 )?;
                             } else {
@@ -747,7 +747,7 @@ impl Qwen4MoeVulkanSession {
                                         alpha: 1.0,
                                         add_to_y: 0,
                                     },
-                                    ((hs + 15) / 16).min(65535),
+                                    hs.div_ceil(16).min(65535),
                                     1,
                                     1,
                                 )?;
@@ -789,8 +789,8 @@ impl Qwen4MoeVulkanSession {
                                         batch: g.m,
                                         y_row_stride: hs,
                                     },
-                                    ((hs + 15) / 16).min(65535),
-                                    (g.m + 3) / 4,
+                                    hs.div_ceil(16).min(65535),
+                                    g.m.div_ceil(4),
                                     1,
                                 )?;
                             } else {
@@ -851,8 +851,8 @@ impl Qwen4MoeVulkanSession {
                                         batch: g.m,
                                         y_row_stride: hs,
                                     },
-                                    ((hs + 15) / 16).min(65535),
-                                    (g.m + 3) / 4,
+                                    hs.div_ceil(16).min(65535),
+                                    g.m.div_ceil(4),
                                     1,
                                 )?;
                             } else {
@@ -871,7 +871,7 @@ impl Qwen4MoeVulkanSession {
                                         alpha: 1.0,
                                         add_to_y: 0,
                                     },
-                                    ((hs + 15) / 16).min(65535),
+                                    hs.div_ceil(16).min(65535),
                                     1,
                                     1,
                                 )?;
@@ -936,7 +936,7 @@ impl Qwen4MoeVulkanSession {
                             y_f32_off: ws.off_exp_down + a * hs,
                             alpha: 1.0,
                         },
-                        (hs + 3) / 4,
+                        hs.div_ceil(4),
                         1,
                         1,
                     )?;
@@ -980,7 +980,7 @@ impl Qwen4MoeVulkanSession {
                 meta_idx_off: ws.meta_tok_idx_u32,
                 meta_w_off: ws.meta_tok_w_u32,
             },
-            (hs + 63) / 64,
+            hs.div_ceil(64),
             b_u,
             1,
         )?;

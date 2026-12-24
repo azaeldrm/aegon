@@ -133,15 +133,14 @@ fn init_dsp_library_path_once_with(
         }
         requested.clone()
     });
-    if !initialized_now {
-        if let Some(ref req) = requested {
-            if stored.as_deref() != Some(req.as_str()) {
-                return Some(format!(
-                    "[aegon] FastRpc: ignoring dsp_lib_dir '{req}'; ADSP_LIBRARY_PATH was already initialized once as {:?}",
-                    stored.as_deref().unwrap_or("<unset>")
-                ));
-            }
-        }
+    if !initialized_now
+        && let Some(ref req) = requested
+        && stored.as_deref() != Some(req.as_str())
+    {
+        return Some(format!(
+            "[aegon] FastRpc: ignoring dsp_lib_dir '{req}'; ADSP_LIBRARY_PATH was already initialized once as {:?}",
+            stored.as_deref().unwrap_or("<unset>")
+        ));
     }
     None
 }

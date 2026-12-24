@@ -485,8 +485,7 @@ impl Qwen4MoeVulkanSession {
 
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
-        batch_len >= 1
-            && batch_len <= 4
+        (1..=4).contains(&batch_len)
             && self.pos + batch_len <= self.max_ctx
             && self.model.cfg.ple_layers.len() <= 1
     }
@@ -854,7 +853,6 @@ struct SingleActOffsets {
     total_f32: u32,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_single_act_offsets(
     hs: usize,
     hc_hs: usize,

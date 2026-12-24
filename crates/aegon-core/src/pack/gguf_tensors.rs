@@ -97,7 +97,7 @@ pub(super) fn pack_gguf_matrix_general(
         .map(|n| n.get())
         .unwrap_or(4)
         .min(rows.max(1));
-    let rows_per_thr = (rows + n_threads - 1) / n_threads;
+    let rows_per_thr = rows.div_ceil(n_threads);
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
     let (out_dtype, out) = match quant {
@@ -409,7 +409,7 @@ pub(super) fn pack_gguf_q4_rowpacked_streaming(
     while done < rows {
         let take = alloc_rows.min(rows - done);
         let out_slice = &mut out_buf[..take * row_out_bytes];
-        let per_thr = (take + n_threads - 1) / n_threads;
+        let per_thr = take.div_ceil(n_threads);
         let first_err: Mutex<Option<String>> = Mutex::new(None);
         std::thread::scope(|s| {
             let mut out_rem = out_slice;

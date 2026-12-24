@@ -390,12 +390,12 @@ impl Qwen35MtpVulkanDrafter {
         let n_thr = num_threads.max(1);
         let eff_shortlist = gpu_cfg.shortlist_n.min(cfg.vocab_size).max(1);
 
-        if h % 32 != 0 || inter % 32 != 0 {
+        if !h.is_multiple_of(32) || !inter.is_multiple_of(32) {
             return Err(format!(
                 "Qwen35MtpVulkanDrafter requires hidden({h}) and inter({inter}) multiples of 32"
             ));
         }
-        if hd < 64 || hd % 64 != 0 || kv_dim % 64 != 0 {
+        if hd < 64 || !hd.is_multiple_of(64) || !kv_dim.is_multiple_of(64) {
             return Err(format!(
                 "Qwen35MtpVulkanDrafter requires head_dim({hd}) and kv_dim({kv_dim}) multiples of 64"
             ));
@@ -1011,7 +1011,7 @@ impl Qwen35MtpVulkanDrafter {
                             &pipes.q8_gemv_narrow,
                             &[slab, &self.act_buf, &self.act_buf],
                             &push,
-                            (m.rows + 7) / 8,
+                            m.rows.div_ceil(8),
                             1,
                             1,
                         )
@@ -1020,7 +1020,7 @@ impl Qwen35MtpVulkanDrafter {
                             &pipes.q8_gemv_wide,
                             &[slab, &self.act_buf, &self.act_buf],
                             &push,
-                            (m.rows + 1) / 2,
+                            m.rows.div_ceil(2),
                             1,
                             1,
                         )
@@ -1040,8 +1040,8 @@ impl Qwen35MtpVulkanDrafter {
                         &pipes.q8_gemm,
                         &[slab, &self.act_buf, &self.act_buf],
                         &push,
-                        (m.rows + 1) / 2,
-                        (batch + 3) / 4,
+                        m.rows.div_ceil(2),
+                        batch.div_ceil(4),
                         1,
                     )
                 }
@@ -1073,15 +1073,15 @@ impl Qwen35MtpVulkanDrafter {
     ) -> Result<(), String> {
         let pipes = self.pipes.as_ref().unwrap();
         let h = self.cfg.hidden_size as u32;
-        let gx = (h + 63) / 64;
+        let gx = h.div_ceil(64);
 
         let dispatch_chunks = |chunks: &[MixedLmHeadChunk]| -> Result<(), String> {
             let had_log2 = chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
             for c in chunks {
-                if let Some(tok) = known_tok {
-                    if tok < c.row_start || tok >= c.row_start + c.mat.rows {
-                        continue;
-                    }
+                if let Some(tok) = known_tok
+                    && (tok < c.row_start || tok >= c.row_start + c.mat.rows)
+                {
+                    continue;
                 }
                 let push = MtpEmbedFetchPush {
                     tok_idx,
@@ -1149,7 +1149,7 @@ impl Qwen35MtpVulkanDrafter {
                     &pipes.embed_fetch,
                     &[buf, &self.act_buf, &self.act_buf],
                     &push,
-                    (*cols + 63) / 64,
+                    (*cols).div_ceil(64),
                     batch,
                     1,
                 )
@@ -1288,7 +1288,7 @@ impl Qwen35MtpVulkanDrafter {
         start_slot: usize,
         start_rope_pos: usize,
     ) -> Result<(), String> {
-        debug_assert!(batch >= 1 && batch <= BATCH_CHUNK_CAP);
+        debug_assert!((1..=BATCH_CHUNK_CAP).contains(&batch));
         let vk = &self.vk;
         let h = self.cfg.hidden_size;
         let h_u = h as u32;
@@ -1506,7 +1506,7 @@ impl Qwen35MtpVulkanDrafter {
         k_max: usize,
         out_tokens: &mut Vec<u32>,
         out_confidence: &mut Vec<f32>,
-        mut out_last_next_hidden: Option<&mut [f32]>,
+        out_last_next_hidden: Option<&mut [f32]>,
     ) -> Result<(), String> {
         out_tokens.clear();
         out_confidence.clear();
@@ -1525,13 +1525,13 @@ impl Qwen35MtpVulkanDrafter {
                 last_hidden.len()
             ));
         }
-        if let Some(ref nh) = out_last_next_hidden {
-            if nh.len() != h {
-                return Err(format!(
-                    "Qwen35MtpVulkanDrafter::draft: out_last_next_hidden len {} != {h}",
-                    nh.len()
-                ));
-            }
+        if let Some(ref nh) = out_last_next_hidden
+            && nh.len() != h
+        {
+            return Err(format!(
+                "Qwen35MtpVulkanDrafter::draft: out_last_next_hidden len {} != {h}",
+                nh.len()
+            ));
         }
 
         self.record_history_token(last_token);
@@ -1600,7 +1600,7 @@ impl Qwen35MtpVulkanDrafter {
         let attn_scale = 1.0 / (hd as f32).sqrt();
         let prefix_n = self.shortlist_n as u32;
         let total_head_rows = prefix_n + n_extra;
-        let red_blocks = ((total_head_rows + 63) / 64).min(SHORTLIST_REDUCE_BLOCKS).max(1);
+        let red_blocks = total_head_rows.div_ceil(64).clamp(1, SHORTLIST_REDUCE_BLOCKS);
 
         vk.begin_batch()?;
         if prof {
@@ -1842,7 +1842,7 @@ impl Qwen35MtpVulkanDrafter {
                             x_vec4_off: self.off_norm >> 2,
                             y_f32_off: self.off_mlp,
                         },
-                        (g.rows + 7) / 8,
+                        g.rows.div_ceil(8),
                         1,
                         1,
                     )?;
@@ -1996,7 +1996,7 @@ impl Qwen35MtpVulkanDrafter {
                     break;
                 }
             }
-            if let Some(nh) = out_last_next_hidden.as_deref_mut() {
+            if let Some(nh) = out_last_next_hidden {
                 let h_ptr = (self.io_buf.mapped as *const f32).add(self.io_hidden_out as usize);
                 ptr::copy_nonoverlapping(h_ptr, nh.as_mut_ptr(), h);
             }

@@ -93,7 +93,7 @@ fn deltanet_decode_kernel_matches_prefill_kernel() {
         vk.submit_and_wait().unwrap();
         for (what, a, g, n) in [("output", &y_ref, &y_new, v * b), ("state", &s_ref, &s_new, N_VH * D * D)] {
             let name = format!("deltanet B={b} {what}");
-            if !(rel_err(&name, &read(a, n), &read(g, n)) < 1e-4) {
+            if rel_err(&name, &read(a, n), &read(g, n)).partial_cmp(&1e-4) != Some(std::cmp::Ordering::Less) {
                 bad.push(name);
             }
         }
@@ -139,7 +139,7 @@ fn conv_silu_decode_kernel_matches_prefill_kernel() {
         vk.submit_and_wait().unwrap();
         for (what, a, g, n) in [("output", &y_ref, &y_new, dim * b), ("history", &h_ref, &h_new, dim * 3)] {
             let name = format!("conv B={b} {what}");
-            if !(rel_err(&name, &read(a, n), &read(g, n)) < 1e-4) {
+            if rel_err(&name, &read(a, n), &read(g, n)).partial_cmp(&1e-4) != Some(std::cmp::Ordering::Less) {
                 bad.push(name);
             }
         }

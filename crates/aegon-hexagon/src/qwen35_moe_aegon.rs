@@ -106,12 +106,12 @@ pub(crate) fn inspect_qwen35_moe_layer_experts(
                 moe.num_experts
             ));
         }
-        if hs % 512 != 0 {
+        if !hs.is_multiple_of(512) {
             return Err(format!(
                 "Hexagon .aegon MoE experts require hidden_size % 512 == 0, got {hs}"
             ));
         }
-        if exp_inter == 0 || exp_inter > 1024 || exp_inter % 512 != 0 {
+        if exp_inter == 0 || exp_inter > 1024 || !exp_inter.is_multiple_of(512) {
             return Err(format!(
                 "Hexagon .aegon MoE experts require expert_intermediate in 512..=1024 (multiple of 512), got {exp_inter}"
             ));
@@ -212,7 +212,7 @@ pub(crate) fn inspect_qwen35_moe_layer_experts(
             match t.dtype {
                 DType::Q4G32 => Ok((EXP_FMT_Q4_STRIPE, q4_g32_total_bytes(rows, cols))),
                 DType::Q3G32 => {
-                    if cols % 512 != 0 {
+                    if !cols.is_multiple_of(512) {
                         return Err(format!(
                             "Hexagon Q3_G32 MoE expert '{name}' requires cols % 512 == 0, got {cols}"
                         ));
@@ -635,11 +635,11 @@ pub(crate) fn plan_qwen35_moe_cache_with(
         );
         let explicit_clamped = clamped.explicit_clamped.or_else(|| {
             env.explicit_cache_bytes
-                .filter(|&req| req > clamped.budget_bytes && clamped.budget_bytes < req)
+                .filter(|&req| req > clamped.budget_bytes)
                 .map(|req| (req, clamped.budget_bytes))
         });
 
-        let budget_usize = (clamped.budget_bytes as usize).min(usize::MAX);
+        let budget_usize = clamped.budget_bytes as usize;
         let tp_plan = plan_two_pool_budget(
             info,
             budget_usize,
@@ -750,7 +750,6 @@ pub(crate) fn plan_qwen35_moe_cache_with(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_qwen35_aegon_expert_cache(
     rpc: Arc<FastRpc>,
     dsp_handle: u64,

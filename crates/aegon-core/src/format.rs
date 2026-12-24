@@ -177,13 +177,13 @@ pub const TENSOR_FLAG_VALID_MASK: u32 = TENSOR_FLAG_HAD_MASK | TENSOR_FLAG_EXPER
 const _: () = {
     assert!(DATA_ALIGN.is_power_of_two(), "DATA_ALIGN must be a power of two for align_up");
     assert!(EXPERT_ALIGN.is_power_of_two(), "EXPERT_ALIGN must be a power of two for align_up");
-    assert!(EXPERT_ALIGN % DATA_ALIGN == 0, "EXPERT_ALIGN must be a multiple of DATA_ALIGN");
+    assert!(EXPERT_ALIGN.is_multiple_of(DATA_ALIGN), "EXPERT_ALIGN must be a multiple of DATA_ALIGN");
     assert!(
-        HEADER_SIZE as u64 % EXPERT_ALIGN == 0,
+        (HEADER_SIZE as u64).is_multiple_of(EXPERT_ALIGN),
         "HEADER_SIZE must be 4 KiB aligned so payload offsets start aligned"
     );
     assert!(
-        TENSOR_ENTRY_SIZE as u64 % DATA_ALIGN == 0,
+        (TENSOR_ENTRY_SIZE as u64).is_multiple_of(DATA_ALIGN),
         "TENSOR_ENTRY_SIZE must be 128-byte aligned"
     );
     assert!(
@@ -627,13 +627,13 @@ fn build_moe_expert_index(
     let mut max_expert_padded_bytes = 0usize;
 
     for (layer, rl) in raw_layers {
-        if let Some(ref cc) = cfg_check {
-            if layer < cc.first_moe_layer || layer >= cc.num_hidden_layers {
-                return Err(format!(
-                    "layer {layer} has blk.{layer}.exps_* tensors outside MoE layer range {}..{}",
-                    cc.first_moe_layer, cc.num_hidden_layers
-                ));
-            }
+        if let Some(ref cc) = cfg_check
+            && (layer < cc.first_moe_layer || layer >= cc.num_hidden_layers)
+        {
+            return Err(format!(
+                "layer {layer} has blk.{layer}.exps_* tensors outside MoE layer range {}..{}",
+                cc.first_moe_layer, cc.num_hidden_layers
+            ));
         }
         let mut present: [Option<(usize, usize, usize, u64)>; 4] = [None; 4];
         let mut present_count = 0usize;
@@ -770,13 +770,13 @@ fn build_moe_expert_index(
             if map_end > file_len {
                 return Err(format!("tensor '{}' out of bounds", map_entry.name));
             }
-            if let Some(ref cc) = cfg_check {
-                if map_len != cc.num_experts {
-                    return Err(format!(
-                        "tensor '{}' length {map_len} != config num_experts {}",
-                        map_entry.name, cc.num_experts
-                    ));
-                }
+            if let Some(ref cc) = cfg_check
+                && map_len != cc.num_experts
+            {
+                return Err(format!(
+                    "tensor '{}' length {map_len} != config num_experts {}",
+                    map_entry.name, cc.num_experts
+                ));
             }
             if total_rows != map_len {
                 return Err(format!(
@@ -813,7 +813,7 @@ fn build_moe_expert_index(
                 seen[fmt as usize][local_idx] = true;
                 let file_offset = base_off + (local_idx as u64) * (stride as u64);
                 let aligned_4k =
-                    (file_offset % EXPERT_ALIGN == 0) && ((stride as u64) % EXPERT_ALIGN == 0);
+                    file_offset.is_multiple_of(EXPERT_ALIGN) && (stride as u64).is_multiple_of(EXPERT_ALIGN);
                 slots.push(ExpertSlot {
                     dtype: fmt,
                     file_offset,
@@ -833,19 +833,19 @@ fn build_moe_expert_index(
                 .into_iter()
                 .find_map(|f| present[f as usize].map(|info| (f, info)))
                 .unwrap();
-            if let Some(ref cc) = cfg_check {
-                if n_rows != cc.num_experts {
-                    return Err(format!(
-                        "layer {layer} homogeneous expert tensor '{}' has {n_rows} rows != config num_experts {}",
-                        fmt.tensor_name(layer), cc.num_experts
-                    ));
-                }
+            if let Some(ref cc) = cfg_check
+                && n_rows != cc.num_experts
+            {
+                return Err(format!(
+                    "layer {layer} homogeneous expert tensor '{}' has {n_rows} rows != config num_experts {}",
+                    fmt.tensor_name(layer), cc.num_experts
+                ));
             }
             (0..n_rows)
                 .map(|eid| {
                     let file_offset = base_off + (eid as u64) * (stride as u64);
                     let aligned_4k =
-                        (file_offset % EXPERT_ALIGN == 0) && ((stride as u64) % EXPERT_ALIGN == 0);
+                        file_offset.is_multiple_of(EXPERT_ALIGN) && (stride as u64).is_multiple_of(EXPERT_ALIGN);
                     ExpertSlot {
                         dtype: fmt,
                         file_offset,

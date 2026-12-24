@@ -58,10 +58,10 @@ impl Qwen35VulkanVision {
         let p = cfg.patch_size;
         let merge_dim = h * cfg.merge * cfg.merge;
 
-        if hd > 64 || hd % 4 != 0 {
+        if hd > 64 || !hd.is_multiple_of(4) {
             return Err(format!("Qwen3.5 Vulkan vision requires head_dim <= 64 multiple of 4, got {hd}"));
         }
-        if h % 4 != 0 || ff % 4 != 0 || (3 * p * p) % 4 != 0 {
+        if !h.is_multiple_of(4) || !ff.is_multiple_of(4) || !(3 * p * p).is_multiple_of(4) {
             return Err("Qwen3.5 Vulkan vision requires h/ff/patch_dim divisible by 4".into());
         }
 
@@ -161,7 +161,6 @@ impl Qwen35VulkanVision {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_with_taps(
         &self,
         vk: &VkContext,
@@ -272,9 +271,9 @@ impl Qwen35VulkanVision {
         dispatch_elem(
             vk,
             pipes,
-            &buf_aux2,
+            buf_aux2,
             &self.param_buf,
-            &buf_aux1,
+            buf_aux1,
             ElemPush {
                 mode: ELEM_PATCH_BLOCK,
                 src_off: 0,
@@ -297,11 +296,11 @@ impl Qwen35VulkanVision {
             false,
             &self.w_slabs,
             self.patch_w0,
-            &buf_aux1,
+            buf_aux1,
             0,
             &self.param_buf,
             0,
-            &buf_hidden,
+            buf_hidden,
             0,
             n_patches as u32,
             0,
@@ -315,11 +314,11 @@ impl Qwen35VulkanVision {
             false,
             &self.w_slabs,
             self.patch_w1,
-            &buf_aux1,
+            buf_aux1,
             0,
             &self.param_buf,
             self.patch_b,
-            &buf_hidden,
+            buf_hidden,
             0,
             n_patches as u32,
             GEMM_BIAS | GEMM_ADD_TO_Y,
@@ -332,7 +331,7 @@ impl Qwen35VulkanVision {
             pipes,
             &self.param_buf,
             &self.param_buf,
-            &buf_hidden,
+            buf_hidden,
             ElemPush {
                 mode: ELEM_QWEN_POS,
                 src_off: self.pos_embd_off,
@@ -365,9 +364,9 @@ impl Qwen35VulkanVision {
             dispatch_norm(
                 vk,
                 pipes,
-                &buf_hidden,
+                buf_hidden,
                 &self.param_buf,
-                &buf_norm,
+                buf_norm,
                 NormPush {
                     n_rows: n_patches as u32,
                     dim: h as u32,
@@ -387,11 +386,11 @@ impl Qwen35VulkanVision {
                 false,
                 &self.w_slabs,
                 layer.qkv_w,
-                &buf_norm,
+                buf_norm,
                 0,
                 &self.param_buf,
                 layer.qkv_b,
-                &buf_aux1,
+                buf_aux1,
                 0,
                 n_patches as u32,
                 GEMM_BIAS,
@@ -402,8 +401,8 @@ impl Qwen35VulkanVision {
             vk.dispatch_ranges(
                 &pipes.qwen_rope,
                 &[
-                    (&buf_aux1, 0, VK_WHOLE_SIZE),
-                    (&buf_meta, 0, VK_WHOLE_SIZE),
+                    (buf_aux1, 0, VK_WHOLE_SIZE),
+                    (buf_meta, 0, VK_WHOLE_SIZE),
                 ],
                 &QwenRopePush {
                     n_patches: n_patches as u32,
@@ -422,10 +421,10 @@ impl Qwen35VulkanVision {
                 vk,
                 pipes,
                 false,
-                &buf_aux1,
-                &buf_aux1,
-                &buf_aux1,
-                &buf_aux2,
+                buf_aux1,
+                buf_aux1,
+                buf_aux1,
+                buf_aux2,
                 AttnPush {
                     seq_len: n_patches as u32,
                     num_heads: nh as u32,
@@ -448,11 +447,11 @@ impl Qwen35VulkanVision {
                 false,
                 &self.w_slabs,
                 layer.attn_out_w,
-                &buf_aux2,
+                buf_aux2,
                 0,
                 &self.param_buf,
                 layer.attn_out_b,
-                &buf_hidden,
+                buf_hidden,
                 0,
                 n_patches as u32,
                 GEMM_BIAS | GEMM_ADD_TO_Y,
@@ -463,9 +462,9 @@ impl Qwen35VulkanVision {
             dispatch_norm(
                 vk,
                 pipes,
-                &buf_hidden,
+                buf_hidden,
                 &self.param_buf,
-                &buf_norm,
+                buf_norm,
                 NormPush {
                     n_rows: n_patches as u32,
                     dim: h as u32,
@@ -485,11 +484,11 @@ impl Qwen35VulkanVision {
                 false,
                 &self.w_slabs,
                 layer.ffn_up_w,
-                &buf_norm,
+                buf_norm,
                 0,
                 &self.param_buf,
                 layer.ffn_up_b,
-                &buf_aux1,
+                buf_aux1,
                 0,
                 n_patches as u32,
                 GEMM_BIAS | GEMM_GELU_TANH,
@@ -503,11 +502,11 @@ impl Qwen35VulkanVision {
                 false,
                 &self.w_slabs,
                 layer.ffn_down_w,
-                &buf_aux1,
+                buf_aux1,
                 0,
                 &self.param_buf,
                 layer.ffn_down_b,
-                &buf_hidden,
+                buf_hidden,
                 0,
                 n_patches as u32,
                 GEMM_BIAS | GEMM_ADD_TO_Y,
@@ -531,9 +530,9 @@ impl Qwen35VulkanVision {
         dispatch_norm(
             vk,
             pipes,
-            &buf_hidden,
+            buf_hidden,
             &self.param_buf,
-            &buf_norm,
+            buf_norm,
             NormPush {
                 n_rows: n_patches as u32,
                 dim: h as u32,
@@ -560,11 +559,11 @@ impl Qwen35VulkanVision {
             true,
             &self.w_slabs,
             self.mm0_w,
-            &buf_norm,
+            buf_norm,
             0,
             &self.param_buf,
             self.mm0_b,
-            &buf_aux1,
+            buf_aux1,
             0,
             n_out as u32,
             GEMM_BIAS | GEMM_GELU_ERF,
@@ -578,11 +577,11 @@ impl Qwen35VulkanVision {
             true,
             &self.w_slabs,
             self.mm2_w,
-            &buf_aux1,
+            buf_aux1,
             0,
             &self.param_buf,
             self.mm2_b,
-            &buf_aux2,
+            buf_aux2,
             0,
             n_out as u32,
             GEMM_BIAS,
@@ -601,7 +600,7 @@ impl Qwen35VulkanVision {
             read_f32_from_host(buf_aux2, 0, out_elems)
         };
 
-        if let Some(cb) = tap.as_deref_mut() {
+        if let Some(cb) = tap {
             cb("out", &out);
         }
 

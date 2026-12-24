@@ -216,7 +216,7 @@ impl DSparkSlabLayout {
             Ok(off)
         };
         let alloc_q4 = |cur: &mut u64, rows: usize, cols: usize| -> Result<(u32, u32), String> {
-            if cols % 256 != 0 {
+            if !cols.is_multiple_of(256) {
                 return Err(format!(
                     "DSpark Q4 striped matrix cols ({cols}) must be a multiple of 256"
                 ));
@@ -772,13 +772,13 @@ impl DSparkHexagonDrafter {
             ));
         }
         let aux_dim = self.cfg.aux_dim();
-        if let Some(sl) = host_aux {
-            if sl.len() != count * aux_dim {
-                return Err(format!(
-                    "DSparkHexagonDrafter ingest: aux len {} != count({count}) * aux_dim({aux_dim})",
-                    sl.len()
-                ));
-            }
+        if let Some(sl) = host_aux
+            && sl.len() != count * aux_dim
+        {
+            return Err(format!(
+                "DSparkHexagonDrafter ingest: aux len {} != count({count}) * aux_dim({aux_dim})",
+                sl.len()
+            ));
         }
 
         self.call_rope_cs.resize(count * 128, 0.0);
@@ -793,7 +793,7 @@ impl DSparkHexagonDrafter {
         let desc = self.build_desc(DSPARK_SUBOP_INGEST, count, 0, 0, aux_dsp_va);
         let mut dummy_aux = 0.0f32;
         let (aux_ptr, aux_len) = match host_aux {
-            Some(sl) => (sl.as_ptr() as *mut c_void, sl.len() * std::mem::size_of::<f32>()),
+            Some(sl) => (sl.as_ptr() as *mut c_void, std::mem::size_of_val(sl)),
             None => ((&mut dummy_aux as *mut f32).cast(), std::mem::size_of::<f32>()),
         };
         let mut out = DSparkOut::default();
@@ -1274,7 +1274,7 @@ mod tests {
     fn dense_and_moe_full_va_budget_accounting_with_16mib_headroom() {
         const HEADROOM: u64 = 16 * 1024 * 1024;
         const AUX_TAP: u64 = 32 * 5 * 2048 * 4;
-        assert!(AUX_TAP < HEADROOM);
+        const { assert!(AUX_TAP < HEADROOM) };
 
         let pairs = [
             ("MiniCPM5-2B-q4", "minicpm5-2b-q4.aegon", "MiniCPM5-2B-DSpark"),

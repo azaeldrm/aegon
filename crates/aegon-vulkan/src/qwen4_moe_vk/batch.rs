@@ -7,7 +7,7 @@ impl Qwen4MoeVulkanSession {
         tokens: &[u32],
         logits_mode: LogitsMode,
         snapshot_deltanet: bool,
-        mut logits_out: Option<&mut Vec<Vec<f32>>>,
+        logits_out: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), String> {
         let b = tokens.len();
         debug_assert!(b >= 2 && b <= ws.bmax);
@@ -75,10 +75,10 @@ impl Qwen4MoeVulkanSession {
                             ptr::copy_nonoverlapping(src, self.h_streams_host.as_mut_ptr(), hc_hs);
                         }
                         self.run_ple_layer(tok, ple_w)?;
-                        if snapshot_deltanet && t + 1 < b {
-                            if let Some(st) = &self.ple_state {
-                                self.verify_ple_snaps.push(st.clone());
-                            }
+                        if snapshot_deltanet && t + 1 < b
+                            && let Some(st) = &self.ple_state
+                        {
+                            self.verify_ple_snaps.push(st.clone());
                         }
                         unsafe {
                             let dst = (ws.io_buf.mapped as *mut f32)
@@ -113,10 +113,10 @@ impl Qwen4MoeVulkanSession {
                 self.record_layer_trunk_batch(ws, l, pos0, b_u, snap_slice)?;
                 if do_vk_prof { vk.prof_mark("pre_trunk_solo"); }
                 vk.submit_and_wait()?;
-                if do_vk_prof {
-                    if let Some((_, phases)) = vk.prof_collect_ms() {
-                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
-                    }
+                if do_vk_prof
+                    && let Some((_, phases)) = vk.prof_collect_ms()
+                {
+                    for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
                 }
                 if self.profile {
                     self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64;
@@ -480,10 +480,10 @@ impl Qwen4MoeVulkanSession {
                             self.submit_next_layer_lookahead(&model, l);
                         }
                         vk.wait_fence()?;
-                        if do_vk_prof {
-                            if let Some((_, phases)) = vk.prof_collect_ms() {
-                                for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
-                            }
+                        if do_vk_prof
+                            && let Some((_, phases)) = vk.prof_collect_ms()
+                        {
+                            for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
                         }
                         self.expert_cache.release_pf_staging();
                         if self.profile {
@@ -551,10 +551,10 @@ impl Qwen4MoeVulkanSession {
                             self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
                         }
                         vk.wait_fence()?;
-                        if do_vk_prof {
-                            if let Some((_, phases)) = vk.prof_collect_ms() {
-                                for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
-                            }
+                        if do_vk_prof
+                            && let Some((_, phases)) = vk.prof_collect_ms()
+                        {
+                            for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
                         }
 
                         let n_post_chunks = miss_ranges.len().max(1);
@@ -654,10 +654,10 @@ impl Qwen4MoeVulkanSession {
                                     self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
                                 }
                                 vk.wait_fence()?;
-                                if do_vk_prof {
-                                    if let Some((_, phases)) = vk.prof_collect_ms() {
-                                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
-                                    }
+                                if do_vk_prof
+                                    && let Some((_, phases)) = vk.prof_collect_ms()
+                                {
+                                    for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
                                 }
                                 self.expert_cache.finish_dgpu_demotes();
                                 if ci == 0 {
@@ -672,10 +672,10 @@ impl Qwen4MoeVulkanSession {
                                     self.submit_next_layer_lookahead(&model, l);
                                 }
                                 vk.wait_fence()?;
-                                if do_vk_prof {
-                                    if let Some((_, phases)) = vk.prof_collect_ms() {
-                                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
-                                    }
+                                if do_vk_prof
+                                    && let Some((_, phases)) = vk.prof_collect_ms()
+                                {
+                                    for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
                                 }
                                 self.expert_cache.finish_dgpu_demotes();
                                 self.expert_cache.release_pf_staging();
@@ -848,7 +848,7 @@ impl Qwen4MoeVulkanSession {
             }
             LogitsMode::All => {
                 self.logits_valid = false;
-                if let Some(out) = logits_out.as_deref_mut() {
+                if let Some(out) = logits_out {
                     out.resize_with(b, || vec![0.0f32; cfg.vocab_size]);
                     let mut running = self.logits_hash;
                     for t in 0..b {

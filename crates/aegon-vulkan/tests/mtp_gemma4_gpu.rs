@@ -124,7 +124,7 @@ fn push_f32_tensor(
 ) {
     let n: usize = shape.iter().product();
     let mut vals: Vec<f32> = (0..n).map(|_| rng.f32(scale) + bias).collect();
-    if q8_exact && shape.len() == 2 && shape[1] % 32 == 0 {
+    if q8_exact && shape.len() == 2 && shape[1].is_multiple_of(32) {
         q8_roundtrip_matrix(&mut vals, shape[0], shape[1]);
     }
     out.push((name, SafetensorDtype::F32, shape, f32_to_le_bytes(&vals)));
@@ -394,7 +394,7 @@ fn synthetic_gpu_matches_cpu_wrapped_sliding_and_k1_to_8() {
         centroid_intermediate_top_k: 8,
     };
 
-    let st_bytes = build_synthetic_drafter_safetensors(&cfg, 0xC0FFEE_1234, true);
+    let st_bytes = build_synthetic_drafter_safetensors(&cfg, 0xC0_FFEE_1234, true);
     let mut st_ref = SafetensorsFile::from_bytes(st_bytes.clone()).unwrap();
     let mut f32_ref = Gemma4MtpDrafter::from_parts(cfg.clone(), &mut st_ref).unwrap();
     let st = Arc::new(SafetensorsFile::from_bytes(st_bytes).unwrap());

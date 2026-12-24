@@ -77,15 +77,14 @@ impl DSparkConfig {
         let Ok(root) = parse_json(bytes) else {
             return false;
         };
-        if let Some(archs) = root.get("architectures").and_then(|v| v.as_arr()) {
-            if archs
+        if let Some(archs) = root.get("architectures").and_then(|v| v.as_arr())
+            && archs
                 .iter()
                 .filter_map(|v| v.as_str())
                 .any(|a| a.contains("DSpark"))
             {
                 return true;
             }
-        }
         if root.get("projector_type").and_then(|v| v.as_str()) == Some("dspark") {
             return true;
         }
@@ -126,10 +125,10 @@ impl DSparkConfig {
             .unwrap_or("")
             .to_string();
 
-        if let Some(act) = root.get("hidden_act").and_then(|v| v.as_str()) {
-            if act != "silu" {
-                return Err(format!("DSpark unsupported hidden_act '{act}' (expected 'silu')"));
-            }
+        if let Some(act) = root.get("hidden_act").and_then(|v| v.as_str())
+            && act != "silu"
+        {
+            return Err(format!("DSpark unsupported hidden_act '{act}' (expected 'silu')"));
         }
         if root.get("attention_bias").and_then(|v| v.as_bool()) == Some(true) {
             return Err("DSpark unsupported attention_bias=true".into());
@@ -140,12 +139,12 @@ impl DSparkConfig {
         if root.get("use_sliding_window").and_then(|v| v.as_bool()) == Some(true) {
             return Err("DSpark unsupported use_sliding_window=true".into());
         }
-        if let Some(mt) = root.get("markov_head_type").and_then(|v| v.as_str()) {
-            if mt != "vanilla" {
-                return Err(format!(
-                    "DSpark unsupported markov_head_type '{mt}' (expected 'vanilla')"
-                ));
-            }
+        if let Some(mt) = root.get("markov_head_type").and_then(|v| v.as_str())
+            && mt != "vanilla"
+        {
+            return Err(format!(
+                "DSpark unsupported markov_head_type '{mt}' (expected 'vanilla')"
+            ));
         }
         if root.get("enable_confidence_head").and_then(|v| v.as_bool()) == Some(false) {
             return Err("DSpark enable_confidence_head=false is not supported".into());
@@ -157,21 +156,21 @@ impl DSparkConfig {
         {
             return Err("DSpark confidence_head_with_markov=false is not supported".into());
         }
-        if let Some(alpha) = root.get("confidence_head_alpha").and_then(|v| v.as_f64()) {
-            if (alpha - 1.0).abs() > 1e-6 {
-                return Err(format!(
-                    "DSpark unsupported confidence_head_alpha={alpha} (expected 1.0)"
-                ));
-            }
+        if let Some(alpha) = root.get("confidence_head_alpha").and_then(|v| v.as_f64())
+            && (alpha - 1.0).abs() > 1e-6
+        {
+            return Err(format!(
+                "DSpark unsupported confidence_head_alpha={alpha} (expected 1.0)"
+            ));
         }
 
         let vocab_size = req_u("vocab_size")?;
-        if let Some(dv) = root.get("draft_vocab_size").and_then(|v| v.as_usize()) {
-            if dv != vocab_size {
-                return Err(format!(
-                    "DSpark draft_vocab_size ({dv}) != vocab_size ({vocab_size})"
-                ));
-            }
+        if let Some(dv) = root.get("draft_vocab_size").and_then(|v| v.as_usize())
+            && dv != vocab_size
+        {
+            return Err(format!(
+                "DSpark draft_vocab_size ({dv}) != vocab_size ({vocab_size})"
+            ));
         }
         let hidden_size = req_u("hidden_size")?;
         let intermediate_size = req_u("intermediate_size")?;
@@ -204,10 +203,9 @@ impl DSparkConfig {
         if let Some(rt) = rope_params
             .and_then(|r| r.get("rope_type"))
             .and_then(|v| v.as_str())
+            && rt != "default"
         {
-            if rt != "default" {
-                return Err(format!("DSpark unsupported rope_type '{rt}'"));
-            }
+            return Err(format!("DSpark unsupported rope_type '{rt}'"));
         }
         let rope_theta = root
             .get("rope_theta")
@@ -316,14 +314,13 @@ impl DSparkConfig {
                 ));
             }
         }
-        if let Some(nt) = num_target_layers {
-            if let Some(&max_id) = target_layer_ids.last() {
-                if max_id >= nt {
-                    return Err(format!(
-                        "DSpark target_layer_ids max ({max_id}) >= num_target_layers ({nt})"
-                    ));
-                }
-            }
+        if let Some(nt) = num_target_layers
+            && let Some(&max_id) = target_layer_ids.last()
+            && max_id >= nt
+        {
+            return Err(format!(
+                "DSpark target_layer_ids max ({max_id}) >= num_target_layers ({nt})"
+            ));
         }
 
         Ok(Self {
@@ -371,21 +368,21 @@ impl DSparkConfig {
                 self.hidden_size, target.hidden_size
             ));
         }
-        if let Some(nt) = self.num_target_layers {
-            if nt != target.num_hidden_layers {
-                return Err(format!(
-                    "DSpark draft model mismatch: num_target_layers {} != target num_hidden_layers {}",
-                    nt, target.num_hidden_layers
-                ));
-            }
+        if let Some(nt) = self.num_target_layers
+            && nt != target.num_hidden_layers
+        {
+            return Err(format!(
+                "DSpark draft model mismatch: num_target_layers {} != target num_hidden_layers {}",
+                nt, target.num_hidden_layers
+            ));
         }
-        if let Some(&max_id) = self.target_layer_ids.last() {
-            if max_id >= target.num_hidden_layers {
-                return Err(format!(
-                    "DSpark draft model mismatch: target_layer_ids max {max_id} >= target num_hidden_layers {}",
-                    target.num_hidden_layers
-                ));
-            }
+        if let Some(&max_id) = self.target_layer_ids.last()
+            && max_id >= target.num_hidden_layers
+        {
+            return Err(format!(
+                "DSpark draft model mismatch: target_layer_ids max {max_id} >= target num_hidden_layers {}",
+                target.num_hidden_layers
+            ));
         }
         if self.head_dim != target.head_dim {
             return Err(format!(

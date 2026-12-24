@@ -533,12 +533,13 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
                 .map_err(|e| format!("hybrid moe {} session failed: {e}", config.decode_label))?;
             let init_ms = t_init.elapsed().as_secs_f64() * 1e3;
             let vtcm = F::decode_vtcm_bytes(&dm);
-            let mut stats = StagedHybridStats::default();
-            stats.decode_init_ms = init_ms;
-            stats.prefill_released = true;
-            stats.skipped_prefill_backend = true;
-            stats.rss_after_decode_init_kib =
-                read_proc_self_memory_kib().and_then(|m| m.vm_rss_kib);
+            let stats = StagedHybridStats {
+                decode_init_ms: init_ms,
+                prefill_released: true,
+                skipped_prefill_backend: true,
+                rss_after_decode_init_kib: read_proc_self_memory_kib().and_then(|m| m.vm_rss_kib),
+                ..Default::default()
+            };
             if config.verbose {
                 eprintln!(
                     "[aegon:hybrid-moe] attached new session directly to resident {} (session_init={:.1} ms, rss={})",

@@ -1861,8 +1861,8 @@ mod tests {
             wr.add_tensor("blk.0.attn_k.weight", DType::Q4G32, &[32, hs as u64], &q4_mat(32, hs, 8)).unwrap();
             wr.add_tensor("blk.0.attn_v.weight", DType::Q4G32, &[32, hs as u64], &q4_mat(32, hs, 9)).unwrap();
             wr.add_tensor("blk.0.attn_output.weight", DType::Q4G32, &[hs as u64, 64], &q4_mat(hs, 64, 10)).unwrap();
-            wr.add_tensor("blk.0.attn_q_norm.weight", DType::F32, &[32], &f32_bytes(&vec![1.0; 32])).unwrap();
-            wr.add_tensor("blk.0.attn_k_norm.weight", DType::F32, &[32], &f32_bytes(&vec![1.0; 32])).unwrap();
+            wr.add_tensor("blk.0.attn_q_norm.weight", DType::F32, &[32], &f32_bytes(&[1.0; 32])).unwrap();
+            wr.add_tensor("blk.0.attn_k_norm.weight", DType::F32, &[32], &f32_bytes(&[1.0; 32])).unwrap();
 
             wr.add_tensor("blk.0.hc_ffn_norm.weight", DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
             wr.add_tensor("blk.0.hc_ffn_down_inject.weight", DType::Q4G32, &[(hc_lr + hc) as u64, hc_hs as u64], &q4_mat(hc_lr + hc, hc_hs, 11)).unwrap();

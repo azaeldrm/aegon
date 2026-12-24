@@ -81,11 +81,11 @@ impl Gemma4VulkanVision {
         let ff = cfg.intermediate_size;
         let hd = cfg.head_dim();
         let p = cfg.patch_size;
-        if hd > 64 || hd % 4 != 0 {
+        if hd > 64 || !hd.is_multiple_of(4) {
             return Err(format!("Gemma 4 Vulkan vision requires head_dim <= 64 multiple of 4, got {hd}"));
         }
-        if h % 4 != 0 || ff % 4 != 0 || (3 * p * p) % 4 != 0 {
-            return Err(format!("Gemma 4 Vulkan vision requires h/ff/patch_dim divisible by 4"));
+        if !h.is_multiple_of(4) || !ff.is_multiple_of(4) || !(3 * p * p).is_multiple_of(4) {
+            return Err("Gemma 4 Vulkan vision requires h/ff/patch_dim divisible by 4".to_string());
         }
 
         let pos_dims = weights.dims("v.position_embd.weight")?;
@@ -227,7 +227,6 @@ impl Gemma4VulkanVision {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_with_taps(
         &self,
         vk: &VkContext,
@@ -347,9 +346,9 @@ impl Gemma4VulkanVision {
         dispatch_elem(
             vk,
             pipes,
-            &buf_aux2,
+            buf_aux2,
             &self.param_buf,
-            &buf_aux1,
+            buf_aux1,
             ElemPush {
                 mode: ELEM_PATCH_RASTER,
                 src_off: 0,
@@ -372,11 +371,11 @@ impl Gemma4VulkanVision {
             true,
             &self.w_slabs,
             self.patch_mat,
-            &buf_aux1,
+            buf_aux1,
             0,
             &self.param_buf,
             0,
-            &buf_hidden,
+            buf_hidden,
             0,
             n_patches as u32,
             0,
@@ -387,9 +386,9 @@ impl Gemma4VulkanVision {
         dispatch_elem(
             vk,
             pipes,
-            &buf_meta,
+            buf_meta,
             &self.param_buf,
-            &buf_hidden,
+            buf_hidden,
             ElemPush {
                 mode: ELEM_GEMMA4_POS,
                 src_off: pos_xy_off_f32 as u32,
@@ -423,9 +422,9 @@ impl Gemma4VulkanVision {
             dispatch_norm(
                 vk,
                 pipes,
-                &buf_hidden,
+                buf_hidden,
                 &self.param_buf,
-                &buf_norm,
+                buf_norm,
                 NormPush {
                     n_rows: n_patches as u32,
                     dim: h as u32,
@@ -450,11 +449,11 @@ impl Gemma4VulkanVision {
                     true,
                     &self.w_slabs,
                     proj.mat,
-                    &buf_norm,
+                    buf_norm,
                     0,
                     &self.param_buf,
                     0,
-                    &buf_aux1,
+                    buf_aux1,
                     y_off,
                     n_patches as u32,
                     proj.flags,
@@ -466,9 +465,9 @@ impl Gemma4VulkanVision {
             vk.dispatch_ranges(
                 &pipes.gemma4_qkv_norm_rope,
                 &[
-                    (&buf_aux1, 0, VK_WHOLE_SIZE),
+                    (buf_aux1, 0, VK_WHOLE_SIZE),
                     (&self.param_buf, 0, VK_WHOLE_SIZE),
-                    (&buf_meta, 0, VK_WHOLE_SIZE),
+                    (buf_meta, 0, VK_WHOLE_SIZE),
                 ],
                 &Gemma4QkvNormRopePush {
                     n_patches: n_patches as u32,
@@ -491,10 +490,10 @@ impl Gemma4VulkanVision {
                 vk,
                 pipes,
                 false,
-                &buf_aux1,
-                &buf_aux1,
-                &buf_aux1,
-                &buf_aux2,
+                buf_aux1,
+                buf_aux1,
+                buf_aux1,
+                buf_aux2,
                 AttnPush {
                     seq_len: n_patches as u32,
                     num_heads: nh as u32,
@@ -517,11 +516,11 @@ impl Gemma4VulkanVision {
                 true,
                 &self.w_slabs,
                 layer.attn_out.mat,
-                &buf_aux2,
+                buf_aux2,
                 0,
                 &self.param_buf,
                 0,
-                &buf_norm,
+                buf_norm,
                 0,
                 n_patches as u32,
                 layer.attn_out.flags,
@@ -532,9 +531,9 @@ impl Gemma4VulkanVision {
             dispatch_norm(
                 vk,
                 pipes,
-                &buf_norm,
+                buf_norm,
                 &self.param_buf,
-                &buf_hidden,
+                buf_hidden,
                 NormPush {
                     n_rows: n_patches as u32,
                     dim: h as u32,
@@ -551,9 +550,9 @@ impl Gemma4VulkanVision {
             dispatch_norm(
                 vk,
                 pipes,
-                &buf_hidden,
+                buf_hidden,
                 &self.param_buf,
-                &buf_norm,
+                buf_norm,
                 NormPush {
                     n_rows: n_patches as u32,
                     dim: h as u32,
@@ -573,11 +572,11 @@ impl Gemma4VulkanVision {
                 true,
                 &self.w_slabs,
                 layer.ffn_gate.mat,
-                &buf_norm,
+                buf_norm,
                 0,
                 &self.param_buf,
                 0,
-                &buf_aux1,
+                buf_aux1,
                 0,
                 n_patches as u32,
                 layer.ffn_gate.flags,
@@ -589,11 +588,11 @@ impl Gemma4VulkanVision {
                 true,
                 &self.w_slabs,
                 layer.ffn_up.mat,
-                &buf_norm,
+                buf_norm,
                 0,
                 &self.param_buf,
                 0,
-                &buf_aux2,
+                buf_aux2,
                 0,
                 n_patches as u32,
                 layer.ffn_up.flags,
@@ -604,9 +603,9 @@ impl Gemma4VulkanVision {
             dispatch_elem(
                 vk,
                 pipes,
-                &buf_aux2,
+                buf_aux2,
                 &self.param_buf,
-                &buf_aux1,
+                buf_aux1,
                 ElemPush {
                     mode: ELEM_GELU_TANH_MUL,
                     src_off: 0,
@@ -629,11 +628,11 @@ impl Gemma4VulkanVision {
                 true,
                 &self.w_slabs,
                 layer.ffn_down.mat,
-                &buf_aux1,
+                buf_aux1,
                 0,
                 &self.param_buf,
                 0,
-                &buf_norm,
+                buf_norm,
                 0,
                 n_patches as u32,
                 layer.ffn_down.flags,
@@ -644,9 +643,9 @@ impl Gemma4VulkanVision {
             dispatch_norm(
                 vk,
                 pipes,
-                &buf_norm,
+                buf_norm,
                 &self.param_buf,
-                &buf_hidden,
+                buf_hidden,
                 NormPush {
                     n_rows: n_patches as u32,
                     dim: h as u32,
@@ -680,9 +679,9 @@ impl Gemma4VulkanVision {
         dispatch_elem(
             vk,
             pipes,
-            &buf_hidden,
+            buf_hidden,
             &self.param_buf,
-            &buf_aux1,
+            buf_aux1,
             ElemPush {
                 mode: ELEM_GEMMA4_POOL,
                 src_off: 0,
@@ -709,9 +708,9 @@ impl Gemma4VulkanVision {
         dispatch_norm(
             vk,
             pipes,
-            &buf_aux1,
+            buf_aux1,
             &self.param_buf,
-            &buf_norm,
+            buf_norm,
             NormPush {
                 n_rows: n_out as u32,
                 dim: h as u32,
@@ -731,11 +730,11 @@ impl Gemma4VulkanVision {
             true,
             &self.w_slabs,
             self.mm_input_proj.mat,
-            &buf_norm,
+            buf_norm,
             0,
             &self.param_buf,
             0,
-            &buf_aux2,
+            buf_aux2,
             0,
             n_out as u32,
             self.mm_input_proj.flags,
@@ -754,7 +753,7 @@ impl Gemma4VulkanVision {
             read_f32_from_host(buf_aux2, 0, out_elems)
         };
 
-        if let Some(cb) = tap.as_deref_mut() {
+        if let Some(cb) = tap {
             cb("out", &out);
         }
 

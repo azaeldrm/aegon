@@ -128,13 +128,12 @@ impl<V: Send + Sync + 'static, H> HybridModelSlot<V, H> {
     pub fn make_release_hook(&self) -> Box<dyn FnMut() -> bool + Send> {
         let slot = Arc::clone(&self.prefill);
         Box::new(move || {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(ref vm) = *guard {
-                    if Arc::strong_count(vm) == 1 {
-                        *guard = None;
-                        return true;
-                    }
-                }
+            if let Ok(mut guard) = slot.lock()
+                && let Some(ref vm) = *guard
+                && Arc::strong_count(vm) == 1
+            {
+                *guard = None;
+                return true;
             }
             false
         })
@@ -304,8 +303,7 @@ where
             Some(p) => p.pos() == decode.pos(),
             None => false,
         };
-        let mut stats = HybridHandoffStats::default();
-        stats.prefill_released = prefill_released;
+        let stats = HybridHandoffStats { prefill_released, ..Default::default() };
         if config.verbose && prefill_released {
             eprintln!(
                 "[aegon:hybrid] created session with {} already released; prefills will run on {} (max_ctx={})",
@@ -815,16 +813,16 @@ where
 
     pub fn supports_aux_hidden(&self) -> bool {
         self.decode.supports_aux_hidden()
-            && self.prefill.as_ref().map_or(true, |p| p.supports_aux_hidden())
+            && self.prefill.as_ref().is_none_or(|p| p.supports_aux_hidden())
     }
 
     pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
         self.decode.set_aux_hidden_layers(layers)?;
-        if let Some(p) = &mut self.prefill {
-            if let Err(e) = p.set_aux_hidden_layers(layers) {
-                let _ = self.decode.set_aux_hidden_layers(&[]);
-                return Err(e);
-            }
+        if let Some(p) = &mut self.prefill
+            && let Err(e) = p.set_aux_hidden_layers(layers)
+        {
+            let _ = self.decode.set_aux_hidden_layers(&[]);
+            return Err(e);
         }
         Ok(())
     }
@@ -843,10 +841,10 @@ where
         to: usize,
         out: &mut MtpKvSlots,
     ) -> Result<(), String> {
-        if self.last_prefill_on_prefill && self.prefill_in_sync {
-            if let Some(p) = &mut self.prefill {
-                return p.read_mtp_kv(from, to, out);
-            }
+        if self.last_prefill_on_prefill && self.prefill_in_sync
+            && let Some(p) = &mut self.prefill
+        {
+            return p.read_mtp_kv(from, to, out);
         }
         self.decode.read_mtp_kv(from, to, out)
     }
@@ -1082,7 +1080,7 @@ mod tests {
             &self.logits
         }
         fn can_speculative_verify(&self, batch_len: usize) -> bool {
-            batch_len >= 1 && batch_len <= 4 && self.pos + batch_len <= self.max_ctx
+            (1..=4).contains(&batch_len) && self.pos + batch_len <= self.max_ctx
         }
         fn forward_verify_batch(
             &mut self,

@@ -297,34 +297,34 @@ unsafe fn aegon_session_set_draft_model_inner(
                 return Ok(());
             }
             let dev_pref = mtp_device_pref();
-            if let SessionInner::Gemma4Vulkan(vk_sess) = &s.inner {
-                if mtp_prefer_gpu() {
-                    let vk_model = Arc::clone(&vk_sess.model);
-                    detach_draft_model(s);
-                    let gpu_res = MtpHeadFormat::from_env().and_then(|head_fmt| {
-                        Gemma4MtpVulkanDrafter::load_for_target(
-                            dir,
-                            vk_model,
-                            head_fmt,
-                            mtp_threads,
-                        )
-                    });
-                    match gpu_res {
-                        Ok(mut drafter) => {
-                            if let SessionInner::Gemma4Vulkan(vk_sess) = &s.inner {
-                                drafter.bind_target_kv(vk_sess.kv_buf());
-                            }
-                            let h = drafter.cfg.backbone_hidden_size;
-                            warm_up_drafter(&mut drafter, h);
-                            configure_per_token_mtp(s);
-                            s.mtp_drafter = Some(MtpSessionDrafter::Gemma4Gpu(Box::new(drafter)));
-                            return Ok(());
+            if let SessionInner::Gemma4Vulkan(vk_sess) = &s.inner
+                && mtp_prefer_gpu()
+            {
+                let vk_model = Arc::clone(&vk_sess.model);
+                detach_draft_model(s);
+                let gpu_res = MtpHeadFormat::from_env().and_then(|head_fmt| {
+                    Gemma4MtpVulkanDrafter::load_for_target(
+                        dir,
+                        vk_model,
+                        head_fmt,
+                        mtp_threads,
+                    )
+                });
+                match gpu_res {
+                    Ok(mut drafter) => {
+                        if let SessionInner::Gemma4Vulkan(vk_sess) = &s.inner {
+                            drafter.bind_target_kv(vk_sess.kv_buf());
                         }
-                        Err(e) => {
-                            eprintln!(
-                                "aegon: GPU Gemma 4 MTP drafter setup failed ({e}); falling back to CPU drafter"
-                            );
-                        }
+                        let h = drafter.cfg.backbone_hidden_size;
+                        warm_up_drafter(&mut drafter, h);
+                        configure_per_token_mtp(s);
+                        s.mtp_drafter = Some(MtpSessionDrafter::Gemma4Gpu(Box::new(drafter)));
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "aegon: GPU Gemma 4 MTP drafter setup failed ({e}); falling back to CPU drafter"
+                        );
                     }
                 }
             }
@@ -433,55 +433,55 @@ unsafe fn aegon_session_set_draft_model_inner(
                 .min(MAX_DRAFT_K);
 
                 let dev_pref = mtp_device_pref();
-                if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Gpu) {
-                    if let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner {
-                        let vk_model = Arc::clone(&vk_sess.model);
-                        detach_draft_model(s);
-                        let mut eff_max_k = max_wanted;
-                        while eff_max_k > 1 && !s.inner.can_speculative_verify(1 + eff_max_k) {
-                            eff_max_k -= 1;
+                if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Gpu)
+                    && let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner
+                {
+                    let vk_model = Arc::clone(&vk_sess.model);
+                    detach_draft_model(s);
+                    let mut eff_max_k = max_wanted;
+                    while eff_max_k > 1 && !s.inner.can_speculative_verify(1 + eff_max_k) {
+                        eff_max_k -= 1;
+                    }
+                    let gpu_fmt =
+                        DSparkGpuQuant::from_env_or(DSparkVulkanDrafter::RECOMMENDED_QUANT);
+                    match DSparkVulkanDrafter::load_for_target(
+                        dir,
+                        vk_model,
+                        gpu_fmt,
+                        max_ctx,
+                        mtp_threads,
+                    ) {
+                        Ok(mut gpu_d) => {
+                            let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
+                            let _ = gpu_d.draft(0, 1, &mut warm_t, &mut warm_c);
+                            gpu_d.reset();
+
+                            s.inner.set_prefill_hidden_window(0);
+                            s.inner.set_aux_host_readback(false);
+                            s.inner
+                                .set_aux_hidden_layers(&dcfg.target_layer_ids)
+                                .map_err(|e| (AegonStatus::ErrBackend, e))?;
+
+                            s.spec_max_k = eff_max_k;
+                            s.drafter = NgramDrafter::new(eff_max_k);
+                            s.spec_policy
+                                .reconfigure(eff_max_k, DraftCostModel::FixedPass);
+                            s.dspark_tap_layers = dcfg.target_layer_ids.clone();
+                            s.dspark_paused_for_session = false;
+                            s.mtp_drafter =
+                                Some(MtpSessionDrafter::DSparkGpu(Box::new(gpu_d)));
+                            return Ok(());
                         }
-                        let gpu_fmt =
-                            DSparkGpuQuant::from_env_or(DSparkVulkanDrafter::RECOMMENDED_QUANT);
-                        match DSparkVulkanDrafter::load_for_target(
-                            dir,
-                            vk_model,
-                            gpu_fmt,
-                            max_ctx,
-                            mtp_threads,
-                        ) {
-                            Ok(mut gpu_d) => {
-                                let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
-                                let _ = gpu_d.draft(0, 1, &mut warm_t, &mut warm_c);
-                                gpu_d.reset();
-
-                                s.inner.set_prefill_hidden_window(0);
-                                s.inner.set_aux_host_readback(false);
-                                s.inner
-                                    .set_aux_hidden_layers(&dcfg.target_layer_ids)
-                                    .map_err(|e| (AegonStatus::ErrBackend, e))?;
-
-                                s.spec_max_k = eff_max_k;
-                                s.drafter = NgramDrafter::new(eff_max_k);
-                                s.spec_policy
-                                    .reconfigure(eff_max_k, DraftCostModel::FixedPass);
-                                s.dspark_tap_layers = dcfg.target_layer_ids.clone();
-                                s.dspark_paused_for_session = false;
-                                s.mtp_drafter =
-                                    Some(MtpSessionDrafter::DSparkGpu(Box::new(gpu_d)));
-                                return Ok(());
+                        Err(e) => {
+                            if dev_pref == MtpDevicePref::Gpu {
+                                return Err((
+                                    AegonStatus::ErrBackend,
+                                    format!("GPU DSpark draft load failed: {e}"),
+                                ));
                             }
-                            Err(e) => {
-                                if dev_pref == MtpDevicePref::Gpu {
-                                    return Err((
-                                        AegonStatus::ErrBackend,
-                                        format!("GPU DSpark draft load failed: {e}"),
-                                    ));
-                                }
-                                eprintln!(
-                                    "aegon: GPU DSpark draft load failed ({e}), falling back to CPU"
-                                );
-                            }
+                            eprintln!(
+                                "aegon: GPU DSpark draft load failed ({e}), falling back to CPU"
+                            );
                         }
                     }
                 }
@@ -625,38 +625,38 @@ unsafe fn aegon_session_set_draft_model_inner(
                 return Ok(());
             }
             let dev_pref = mtp_device_pref();
-            if let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner {
-                if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Gpu) {
-                    let vk_model = Arc::clone(&vk_sess.model);
-                    let hidden_size = vk_model.cfg.hidden_size;
-                    detach_draft_model(s);
-                    let gpu_res = Qwen35MtpGpuConfig::from_env_for_hidden(hidden_size).and_then(
-                        |gpu_cfg| {
-                            Qwen35MtpVulkanDrafter::load_for_target(
-                                dir,
-                                vk_model,
-                                gpu_cfg,
-                                max_ctx,
-                                mtp_threads,
-                            )
-                        },
-                    );
-                    match gpu_res {
-                        Ok(mut drafter) => {
-                            let h = drafter.cfg.hidden_size;
-                            warm_up_drafter(&mut drafter, h);
-                            configure_per_token_mtp(s);
-                            s.mtp_drafter = Some(MtpSessionDrafter::Qwen35Gpu(Box::new(drafter)));
-                            s.inner.set_prefill_hidden_window(
-                                FastQwen35MtpDrafter::RECOMMENDED_PROMPT_WINDOW + 1,
-                            );
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "aegon: GPU Qwen3.5 MTP drafter setup failed ({e}); falling back to CPU drafter"
-                            );
-                        }
+            if let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner
+                && matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Gpu)
+            {
+                let vk_model = Arc::clone(&vk_sess.model);
+                let hidden_size = vk_model.cfg.hidden_size;
+                detach_draft_model(s);
+                let gpu_res = Qwen35MtpGpuConfig::from_env_for_hidden(hidden_size).and_then(
+                    |gpu_cfg| {
+                        Qwen35MtpVulkanDrafter::load_for_target(
+                            dir,
+                            vk_model,
+                            gpu_cfg,
+                            max_ctx,
+                            mtp_threads,
+                        )
+                    },
+                );
+                match gpu_res {
+                    Ok(mut drafter) => {
+                        let h = drafter.cfg.hidden_size;
+                        warm_up_drafter(&mut drafter, h);
+                        configure_per_token_mtp(s);
+                        s.mtp_drafter = Some(MtpSessionDrafter::Qwen35Gpu(Box::new(drafter)));
+                        s.inner.set_prefill_hidden_window(
+                            FastQwen35MtpDrafter::RECOMMENDED_PROMPT_WINDOW + 1,
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "aegon: GPU Qwen3.5 MTP drafter setup failed ({e}); falling back to CPU drafter"
+                        );
                     }
                 }
             }

@@ -290,7 +290,7 @@ struct F32GemmCtx {
 
 fn f32_gemm_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const F32GemmCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -321,7 +321,7 @@ struct Q8GemmCtx {
 
 fn q8_gemm_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const Q8GemmCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -430,7 +430,7 @@ fn unpack_best(bits: u64) -> (f32, u32) {
 
 fn markov_argmax_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const MarkovArgmaxCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     let mut best_v = f32::NEG_INFINITY;
@@ -798,7 +798,7 @@ impl DSparkTargetHead {
                         }
                         fn worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
                             let c = unsafe { &*(ctx_ptr as *const Bf16HeadCtx) };
-                            let chunk = (c.rows + n_thr - 1) / n_thr;
+                            let chunk = c.rows.div_ceil(n_thr);
                             let r0 = tid * chunk;
                             let r1 = (r0 + chunk).min(c.rows);
                             let stride = c.cols * 2;
@@ -858,7 +858,7 @@ impl DSparkTargetHead {
                             }
                             fn worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
                                 let c = unsafe { &*(ctx_ptr as *const F32BytesHeadCtx) };
-                                let chunk = (c.rows + n_thr - 1) / n_thr;
+                                let chunk = c.rows.div_ceil(n_thr);
                                 let r0 = tid * chunk;
                                 let r1 = (r0 + chunk).min(c.rows);
                                 let stride = c.cols * 4;
@@ -1692,7 +1692,7 @@ impl DSparkCpuDrafter {
         if self.base_logits.len() < k_keep * vocab {
             self.base_logits.resize(k_keep * vocab, 0.0);
         }
-        if matches!(self.target_head, DSparkTargetHead::WeightSource { .. }) && hs % 32 == 0 {
+        if matches!(self.target_head, DSparkTargetHead::WeightSource { .. }) && hs.is_multiple_of(32) {
             for t in 0..k_keep {
                 quantize_act_q8_g32(
                     &self.n_buf[t * hs..(t + 1) * hs],

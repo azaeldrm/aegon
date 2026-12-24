@@ -23,7 +23,7 @@ pub const TRIM_LEVEL_COMPLETE: i32 = 80;
 
 const _: () = {
     assert!(
-        DEFAULT_T2_CHUNK_BYTES > 0 && DEFAULT_T2_CHUNK_BYTES % 4096 == 0,
+        DEFAULT_T2_CHUNK_BYTES > 0 && DEFAULT_T2_CHUNK_BYTES.is_multiple_of(4096),
         "DEFAULT_T2_CHUNK_BYTES must be a non-zero multiple of the 4 KiB page size"
     );
     assert!(
@@ -733,7 +733,6 @@ impl RamTierState {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_grow_chunk(
         &mut self,
         cfg: &RamTierConfig,
@@ -892,7 +891,6 @@ impl RamTierState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn demote_locked(
         &mut self,
         cfg: &RamTierConfig,
@@ -1388,7 +1386,7 @@ impl MoeRamTier {
     pub fn retire_all_predicted(&self) -> usize {
         let mut st = self.state.lock().unwrap();
         let retired = st.pred_protected_slots.len();
-        let slots: Vec<usize> = st.pred_protected_slots.drain(..).collect();
+        let slots: Vec<usize> = std::mem::take(&mut st.pred_protected_slots);
         for slot in slots {
             st.slots[slot].protected_for_layer = NONE_IDX;
             if let Some(c) = st.chunks[slot / self.max_slots_per_chunk].as_mut() {

@@ -69,7 +69,7 @@ fn aegon_expert_slice_and_loc<'a>(
         stride
     };
     let file_offset = e.data_offset + (rel_start as u64);
-    let aligned_4k = (file_offset % EXPERT_ALIGN == 0) && ((stride as u64) % EXPERT_ALIGN == 0);
+    let aligned_4k = file_offset.is_multiple_of(EXPERT_ALIGN) && (stride as u64).is_multiple_of(EXPERT_ALIGN);
     let loc = AegonExpertLocation {
         file_offset,
         payload_len,
@@ -519,30 +519,30 @@ impl WeightSource {
             "ple_proj_norm" => "per_layer_proj_norm.weight".to_string(),
             "final_norm" => "output_norm.weight".to_string(),
             other => {
-                if let Some(rest) = other.strip_prefix('l') {
-                    if let Some((idx, field)) = rest.split_once('.') {
-                        let mapped = match field {
-                            "in_norm" => "attn_norm.weight",
-                            "post_attn_norm" => "post_attention_norm.weight",
-                            "pre_ffn_norm" => "ffn_norm.weight",
-                            "post_ffn_norm" => "post_ffw_norm.weight",
-                            "post_ple_norm" => "post_norm.weight",
-                            "q_norm" => "attn_q_norm.weight",
-                            "k_norm" => "attn_k_norm.weight",
-                            "scalar" => "layer_output_scale.weight",
-                            "q" => "attn_q.weight",
-                            "k" => "attn_k.weight",
-                            "v" => "attn_v.weight",
-                            "o" => "attn_output.weight",
-                            "gate" => "ffn_gate.weight",
-                            "up" => "ffn_up.weight",
-                            "down" => "ffn_down.weight",
-                            "ple_gate" => "inp_gate.weight",
-                            "ple_proj" => "proj.weight",
-                            _ => field,
-                        };
-                        return format!("blk.{idx}.{mapped}");
-                    }
+                if let Some(rest) = other.strip_prefix('l')
+                    && let Some((idx, field)) = rest.split_once('.')
+                {
+                    let mapped = match field {
+                        "in_norm" => "attn_norm.weight",
+                        "post_attn_norm" => "post_attention_norm.weight",
+                        "pre_ffn_norm" => "ffn_norm.weight",
+                        "post_ffn_norm" => "post_ffw_norm.weight",
+                        "post_ple_norm" => "post_norm.weight",
+                        "q_norm" => "attn_q_norm.weight",
+                        "k_norm" => "attn_k_norm.weight",
+                        "scalar" => "layer_output_scale.weight",
+                        "q" => "attn_q.weight",
+                        "k" => "attn_k.weight",
+                        "v" => "attn_v.weight",
+                        "o" => "attn_output.weight",
+                        "gate" => "ffn_gate.weight",
+                        "up" => "ffn_up.weight",
+                        "down" => "ffn_down.weight",
+                        "ple_gate" => "inp_gate.weight",
+                        "ple_proj" => "proj.weight",
+                        _ => field,
+                    };
+                    return format!("blk.{idx}.{mapped}");
                 }
                 other.to_string()
             }
@@ -924,7 +924,7 @@ impl WeightSource {
                 .map(|n| n.get())
                 .unwrap_or(4)
                 .min(rows.max(1));
-            let per_thr = (rows + n_thr - 1) / n_thr;
+            let per_thr = rows.div_ceil(n_thr);
             let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             std::thread::scope(|s| {
                 let mut q_rem = &mut qs_all[..rows * q_stride];
@@ -1004,7 +1004,7 @@ impl WeightSource {
                     .map(|n| n.get())
                     .unwrap_or(4)
                     .min(rows.max(1));
-                let per_thr = (rows + n_thr - 1) / n_thr;
+                let per_thr = rows.div_ceil(n_thr);
                 std::thread::scope(|s| {
                     let mut q_rem = &mut qs_all[..rows * q_stride];
                     let mut s_rem = sc_all;
@@ -1078,7 +1078,7 @@ impl WeightSource {
                         .map(|n| n.get())
                         .unwrap_or(4)
                         .min(rows.max(1));
-                    let per_thr = (rows + n_thr - 1) / n_thr;
+                    let per_thr = rows.div_ceil(n_thr);
                     std::thread::scope(|s| {
                         let mut q_rem = &mut qs_all[..rows * q_stride];
                         let mut s_rem = sc_all;
@@ -1242,7 +1242,7 @@ impl WeightSource {
             .map(|n| n.get())
             .unwrap_or(4)
             .min(rows.max(1));
-        let per_thr = (rows + n_thr - 1) / n_thr;
+        let per_thr = rows.div_ceil(n_thr);
         std::thread::scope(|s| {
             let mut q_rem = qs_all;
             let mut s_rem = sc_all;
@@ -1309,7 +1309,7 @@ impl WeightSource {
             .map(|n| n.get())
             .unwrap_or(4)
             .min(rows.max(1));
-        let per_thr = (rows + n_thr - 1) / n_thr;
+        let per_thr = rows.div_ceil(n_thr);
         std::thread::scope(|s| {
             let mut q_rem = qs_all;
             let mut s_rem = sc_all;
@@ -1370,7 +1370,7 @@ impl WeightSource {
                 .map(|n| n.get())
                 .unwrap_or(4)
                 .min(rows.max(1));
-            let per_thr = (rows + n_thr - 1) / n_thr;
+            let per_thr = rows.div_ceil(n_thr);
             let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             std::thread::scope(|s| {
                 let mut lo2_rem = lo2_all;
@@ -1455,7 +1455,7 @@ impl WeightSource {
                     .map(|n| n.get())
                     .unwrap_or(4)
                     .min(rows.max(1));
-                let per_thr = (rows + n_thr - 1) / n_thr;
+                let per_thr = rows.div_ceil(n_thr);
                 std::thread::scope(|s| {
                     let mut lo2_rem = lo2_all;
                     let mut hi1_rem = hi1_all;
@@ -1526,7 +1526,7 @@ impl WeightSource {
                     .map(|n| n.get())
                     .unwrap_or(4)
                     .min(rows.max(1));
-                let per_thr = (rows + n_thr - 1) / n_thr;
+                let per_thr = rows.div_ceil(n_thr);
                 std::thread::scope(|s| {
                     let mut lo2_rem = lo2_all;
                     let mut hi1_rem = hi1_all;
@@ -1597,7 +1597,7 @@ impl WeightSource {
                     .map(|n| n.get())
                     .unwrap_or(4)
                     .min(rows.max(1));
-                let per_thr = (rows + n_thr - 1) / n_thr;
+                let per_thr = rows.div_ceil(n_thr);
                 std::thread::scope(|s| {
                     let mut lo2_rem = lo2_all;
                     let mut hi1_rem = hi1_all;
@@ -1749,7 +1749,7 @@ impl WeightSource {
                         .map(|n| n.get())
                         .unwrap_or(4)
                         .min(row_count.max(1));
-                    let per_thr = (row_count + n_thr - 1) / n_thr;
+                    let per_thr = row_count.div_ceil(n_thr);
                     std::thread::scope(|s| {
                         let mut q_rem = &mut qs_all[..row_count * q_stride];
                         let mut s_rem = sc_all;
@@ -2301,7 +2301,7 @@ pub struct HfSafetensorsSource {
 }
 
 fn ssm_v_head_perm(n_k: usize, n_v: usize) -> Result<Option<Vec<usize>>, String> {
-    if n_k == 0 || n_v == 0 || n_v % n_k != 0 {
+    if n_k == 0 || n_v == 0 || !n_v.is_multiple_of(n_k) {
         return Err(format!("invalid SSM head counts n_k={n_k}, n_v={n_v}"));
     }
     if n_v == n_k {

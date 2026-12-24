@@ -47,7 +47,7 @@ struct F32GemvCtx {
 
 fn f32_gemv_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const F32GemvCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {

@@ -128,8 +128,8 @@ impl Qwen4MoeVulkanSession {
                         batch: b_u,
                         y_row_stride,
                     },
-                    ((mat.rows + 15) / 16).min(65535),
-                    (b_u + 3) / 4,
+                    mat.rows.div_ceil(16).min(65535),
+                    b_u.div_ceil(4),
                     1,
                 ),
                 MatKind::Q2G32 => vk.dispatch(
@@ -145,8 +145,8 @@ impl Qwen4MoeVulkanSession {
                         batch: b_u,
                         y_row_stride,
                     },
-                    ((mat.rows + 15) / 16).min(65535),
-                    (b_u + 3) / 4,
+                    mat.rows.div_ceil(16).min(65535),
+                    b_u.div_ceil(4),
                     1,
                 ),
                 MatKind::Q2G64 => vk.dispatch(
@@ -162,35 +162,35 @@ impl Qwen4MoeVulkanSession {
                         batch: b_u,
                         y_row_stride,
                     },
-                    ((mat.rows + 15) / 16).min(65535),
-                    (b_u + 3) / 4,
+                    mat.rows.div_ceil(16).min(65535),
+                    b_u.div_ceil(4),
                     1,
                 ),
                 MatKind::Q4G32 => unreachable!(),
             };
         }
         if Self::use_q4_dp4a(vk, b_u) {
-            if b_u >= 8 {
-                if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
-                    return vk.dispatch(
-                        p_tiled,
-                        &[slab, &ws.q_buf, &ws.m_buf, out_buf],
-                        &Q4GemmDp4aPush {
-                            rows: mat.rows,
-                            cols: mat.cols,
-                            qs_word_off: mat.qs_word_off,
-                            sc_word_off: mat.sc_word_off,
-                            q_uvec4_off: ws.q_trunk_u4,
-                            meta_vec2_off: ws.m_trunk_v2,
-                            y_f32_off,
-                            batch: b_u,
-                            y_row_stride,
-                        },
-                        ((mat.rows + 31) / 32).min(65535),
-                        (b_u + 31) / 32,
-                        1,
-                    );
-                }
+            if b_u >= 8
+                && let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled
+            {
+                return vk.dispatch(
+                    p_tiled,
+                    &[slab, &ws.q_buf, &ws.m_buf, out_buf],
+                    &Q4GemmDp4aPush {
+                        rows: mat.rows,
+                        cols: mat.cols,
+                        qs_word_off: mat.qs_word_off,
+                        sc_word_off: mat.sc_word_off,
+                        q_uvec4_off: ws.q_trunk_u4,
+                        meta_vec2_off: ws.m_trunk_v2,
+                        y_f32_off,
+                        batch: b_u,
+                        y_row_stride,
+                    },
+                    mat.rows.div_ceil(32).min(65535),
+                    b_u.div_ceil(32),
+                    1,
+                );
             }
             if let Some(p_dp4a) = &vk.p_q4_gemm_dp4a {
                 return vk.dispatch(
@@ -207,8 +207,8 @@ impl Qwen4MoeVulkanSession {
                         batch: b_u,
                         y_row_stride,
                     },
-                    ((mat.rows + 3) / 4).min(65535),
-                    (b_u + 3) / 4,
+                    mat.rows.div_ceil(4).min(65535),
+                    b_u.div_ceil(4),
                     1,
                 );
             }
@@ -247,8 +247,8 @@ impl Qwen4MoeVulkanSession {
                 batch: b_u,
                 y_row_stride,
             },
-            ((mat.rows + 3) / 4).min(65535),
-            (b_u + 3) / 4,
+            mat.rows.div_ceil(4).min(65535),
+            b_u.div_ceil(4),
             1,
         )
     }
@@ -320,7 +320,7 @@ impl Qwen4MoeVulkanSession {
                 meta_idx_off: 0,
                 meta_w_off: 0,
             },
-            (in_stride + 63) / 64,
+            in_stride.div_ceil(64),
             b_u,
             1,
         )?;
@@ -357,7 +357,7 @@ impl Qwen4MoeVulkanSession {
                 meta_idx_off: 0,
                 meta_w_off: 0,
             },
-            (hs + 63) / 64,
+            hs.div_ceil(64),
             b_u,
             1,
         )?;
@@ -429,7 +429,7 @@ impl Qwen4MoeVulkanSession {
                 d_off: 0,
                 alpha: 1.0,
             },
-            (lr + 63) / 64,
+            lr.div_ceil(64),
             1,
             1,
         )?;
@@ -467,7 +467,7 @@ impl Qwen4MoeVulkanSession {
                 d_off: 0,
                 alpha: 1.0,
             },
-            (hs + 63) / 64,
+            hs.div_ceil(64),
             1,
             1,
         )?;
@@ -565,7 +565,7 @@ impl Qwen4MoeVulkanSession {
                                 out_off: ws.off_conv + t * qkv_dim,
                                 batch: 1,
                             },
-                            (qkv_dim + 63) / 64,
+                            qkv_dim.div_ceil(64),
                             1,
                             1,
                         )?;
@@ -637,7 +637,7 @@ impl Qwen4MoeVulkanSession {
                             z_out_off: ws.off_z,
                             batch: b_u,
                         },
-                        (qkv_dim + inner + 63) / 64,
+                        (qkv_dim + inner).div_ceil(64),
                         1,
                         1,
                     )?;
@@ -835,7 +835,7 @@ impl Qwen4MoeVulkanSession {
                 meta_idx_off: 0,
                 meta_w_off: 0,
             },
-            (hc_hs + 63) / 64,
+            hc_hs.div_ceil(64),
             b_u,
             1,
         )?;

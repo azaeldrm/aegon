@@ -48,7 +48,6 @@ pub(super) fn pack_f32_permuted_info(
     Ok(len)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_st_matrix_reordered_heads_info(
     st: &mut File,
     src_name: &str,
@@ -67,7 +66,7 @@ pub(super) fn pack_st_matrix_reordered_heads_info(
     }
     let rows = info.shape[0] as usize;
     let cols = info.shape[1] as usize;
-    if rows % head_dim != 0 || perm.len() != head_dim {
+    if !rows.is_multiple_of(head_dim) || perm.len() != head_dim {
         return Err(PackError::Format(format!(
             "cannot reorder heads for '{src_name}': rows={rows} head_dim={head_dim}"
         )));
@@ -162,7 +161,7 @@ pub(super) fn moe_expert_quant_and_had(
         PackProfile::Q2M => {
             let had = if eff_had > 0 {
                 let blk = 1usize << eff_had;
-                if hidden_size % blk == 0 && moe.expert_intermediate % blk == 0 {
+                if hidden_size.is_multiple_of(blk) && moe.expert_intermediate.is_multiple_of(blk) {
                     eff_had
                 } else {
                     0
@@ -197,7 +196,7 @@ fn encode_st_matrix_into(
 ) -> Result<(), String> {
     if had_log2 > 0 {
         let blk = 1usize << had_log2;
-        if cols % blk != 0 {
+        if !cols.is_multiple_of(blk) {
             return Err(format!("had_log2={had_log2} requires cols % {blk} == 0 (got {cols})"));
         }
     }
@@ -225,7 +224,7 @@ fn encode_st_matrix_into(
             }
         }
         MatrixQuant::Q4G32 => {
-            if cols % 32 != 0 {
+            if !cols.is_multiple_of(32) {
                 return Err(format!("Q4_G32 requires cols % 32 == 0 (got {cols})"));
             }
             let sc_off = q4_g32_scales_offset(rows, cols);
@@ -264,7 +263,7 @@ fn encode_st_matrix_into(
             }
         }
         MatrixQuant::Q3G32 => {
-            if cols % 32 != 0 {
+            if !cols.is_multiple_of(32) {
                 return Err(format!("Q3_G32 requires cols % 32 == 0 (got {cols})"));
             }
             let hi1_off = q3_g32_hi1_offset(rows, cols);
@@ -299,7 +298,7 @@ fn encode_st_matrix_into(
             }
         }
         MatrixQuant::Q2G32 => {
-            if cols % 32 != 0 {
+            if !cols.is_multiple_of(32) {
                 return Err(format!("Q2_G32 requires cols % 32 == 0 (got {cols})"));
             }
             let sc_off = q2_g32_scales_offset(rows, cols);
@@ -330,7 +329,7 @@ fn encode_st_matrix_into(
             }
         }
         MatrixQuant::Q2G64 => {
-            if cols % 64 != 0 {
+            if !cols.is_multiple_of(64) {
                 return Err(format!("Q2_G64 requires cols % 64 == 0 (got {cols})"));
             }
             let sc_off = q2_g64_scales_offset(rows, cols);
@@ -364,7 +363,6 @@ fn encode_st_matrix_into(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_st_experts_3d(
     shards: &mut StShardSet,
     layer: usize,

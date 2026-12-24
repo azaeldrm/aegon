@@ -73,7 +73,7 @@ impl GgmlType {
         let (be, bb) = self
             .block_layout()
             .ok_or_else(|| format!("unsupported GgmlType {self:?}"))?;
-        if cols % be != 0 {
+        if !cols.is_multiple_of(be) {
             return Err(format!("cols={cols} not divisible by block size {be} for {self:?}"));
         }
         Ok((cols / be) * bb)
@@ -209,11 +209,11 @@ impl<'a> Cursor<'a> {
         let n = match ty {
             0 | 1 | 7 => 1,
             2 | 3 => 2,
-            4 | 5 | 6 => 4,
-            10 | 11 | 12 => 8,
+            4..=6 => 4,
+            10..=12 => 8,
             8 => {
-                let len = self.u64()? as usize;
-                len
+                
+                self.u64()? as usize
             }
             _ => return Err(format!("unsupported gguf array elem type {ty}")),
         };
@@ -245,11 +245,11 @@ impl<'a> Cursor<'a> {
                         self.ensure(count * 2)?;
                         self.pos += count * 2;
                     }
-                    4 | 5 | 6 => {
+                    4..=6 => {
                         self.ensure(count * 4)?;
                         self.pos += count * 4;
                     }
-                    10 | 11 | 12 => {
+                    10..=12 => {
                         self.ensure(count * 8)?;
                         self.pos += count * 8;
                     }
@@ -376,10 +376,10 @@ impl GgufFile {
                         let sk = scur.str_slice()?;
                         let sty = scur.u32()?;
                         let sv = scur.read_value(sty)?;
-                        if sk == "general.alignment" {
-                            if let Some(a) = sv.as_u64() {
-                                salign = a.max(1);
-                            }
+                        if sk == "general.alignment"
+                            && let Some(a) = sv.as_u64()
+                        {
+                            salign = a.max(1);
                         }
                     }
                     let mut srt_list = Vec::with_capacity(stc);
@@ -548,32 +548,32 @@ impl GgufFile {
 
         for (id, tok) in vocab.iter().enumerate() {
             token_to_id.insert(tok.clone(), id as u32);
-            if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
-                if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
-                    byte_tokens[b as usize] = id as u32;
-                }
+            if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>')
+                && let Ok(b) = u8::from_str_radix(&tok[3..5], 16)
+            {
+                byte_tokens[b as usize] = id as u32;
             }
-            if let Some(ref tt) = token_types {
-                if id < tt.len() && (tt[id] == 3 || tt[id] == 4) && !tok.is_empty() {
-                    special_tokens.push((tok.clone(), id as u32));
-                }
+            if let Some(ref tt) = token_types
+                && id < tt.len() && (tt[id] == 3 || tt[id] == 4) && !tok.is_empty()
+            {
+                special_tokens.push((tok.clone(), id as u32));
             }
         }
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        special_tokens.sort_by_key(|t| std::cmp::Reverse(t.0.len()));
 
         let mut merges = HashMap::new();
         if let Some(merge_strs) = self.meta_string_array("tokenizer.ggml.merges") {
             merges.reserve(merge_strs.len());
             let mut concat = String::new();
             for (rank, m) in merge_strs.iter().enumerate() {
-                if let Some((a, b)) = m.split_once(' ') {
-                    if let (Some(&la), Some(&rb)) = (token_to_id.get(a), token_to_id.get(b)) {
-                        concat.clear();
-                        concat.push_str(a);
-                        concat.push_str(b);
-                        if let Some(&mid) = token_to_id.get(&concat) {
-                            merges.entry((la, rb)).or_insert((rank as u32, mid));
-                        }
+                if let Some((a, b)) = m.split_once(' ')
+                    && let (Some(&la), Some(&rb)) = (token_to_id.get(a), token_to_id.get(b))
+                {
+                    concat.clear();
+                    concat.push_str(a);
+                    concat.push_str(b);
+                    if let Some(&mid) = token_to_id.get(&concat) {
+                        merges.entry((la, rb)).or_insert((rank as u32, mid));
                     }
                 }
             }

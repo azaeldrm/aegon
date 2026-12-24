@@ -60,7 +60,7 @@ fn validate_had_log2(name: &str, had_log2: u32, cols: usize) -> Result<(), Strin
         0 => Ok(()),
         6 | 7 => {
             let block = 1usize << had_log2;
-            if cols % block != 0 {
+            if !cols.is_multiple_of(block) {
                 return Err(format!(
                     "tensor '{name}' has had_log2={had_log2} (B={block}) but cols={cols} is not divisible by {block}"
                 ));

@@ -35,7 +35,7 @@ pub fn rmsnorm_noscale(x: &[f32], eps: f32, out: &mut [f32]) {
 
 #[inline]
 pub fn gelu_pytorch_tanh(x: f32) -> f32 {
-    const K: f32 = 0.797_884_56;
+    const K: f32 = 0.797_884_6;
     let inner = K * (x + 0.044715 * x * x * x);
     0.5 * x * (1.0 + inner.tanh())
 }
@@ -187,7 +187,7 @@ struct GemvSoaCtx {
 
 fn gemv_soa_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const GemvSoaCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -250,7 +250,7 @@ struct GemvRowPackedCtx {
 
 fn gemv_rowpacked_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const GemvRowPackedCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -313,7 +313,7 @@ struct GemvGgufCtx {
 
 fn gemv_gguf_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const GemvGgufCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -400,7 +400,7 @@ struct GemvQ3SoaCtx {
 
 fn gemv_q3_soa_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const GemvQ3SoaCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -534,7 +534,7 @@ pub fn dot_q2_g64_row(
 
 fn gemv_q2_g32_soa_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const GemvSoaCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -584,7 +584,7 @@ pub fn q2_g32_gemv_pool(
 
 fn gemv_q2_g64_soa_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const GemvSoaCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -804,7 +804,7 @@ struct GemmBatchCtx {
 
 fn gemm_batch_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     let c = unsafe { &*(ctx_ptr as *const GemmBatchCtx) };
-    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let chunk = c.rows.div_ceil(n_thr);
     let r0 = tid * chunk;
     let r1 = (r0 + chunk).min(c.rows);
     if r0 >= r1 {
@@ -1064,7 +1064,7 @@ pub fn q4_g32_gemv_mt(
     }
 
     let n_thr = num_threads.min(rows);
-    let chunk = (rows + n_thr - 1) / n_thr;
+    let chunk = rows.div_ceil(n_thr);
     std::thread::scope(|s| {
         for (t, out_chunk) in out.chunks_mut(chunk).enumerate() {
             let r0 = t * chunk;
@@ -1107,7 +1107,7 @@ pub fn q4_rowpacked_gemv_mt(
     }
 
     let n_thr = num_threads.min(rows);
-    let chunk = (rows + n_thr - 1) / n_thr;
+    let chunk = rows.div_ceil(n_thr);
     std::thread::scope(|s| {
         for (t, out_chunk) in out.chunks_mut(chunk).enumerate() {
             let r0 = t * chunk;

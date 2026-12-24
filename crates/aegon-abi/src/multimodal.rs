@@ -17,6 +17,7 @@ pub(crate) enum VisionDevice {
     Vulkan(Option<Arc<VkContext>>),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Encoder {
     Cpu(VisionEncoder),
     Vulkan(VulkanVisionEncoder),

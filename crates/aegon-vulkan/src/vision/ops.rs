@@ -128,7 +128,7 @@ const _: () = {
         let sz = std::mem::size_of::<T>();
         assert!(sz == expected, "Vision push-constant struct byte size mismatch with shader");
         assert!(sz <= 128, "Vision push-constant struct exceeds guaranteed 128-byte Vulkan 1.1 limit");
-        assert!(sz % 4 == 0, "Vision push-constant struct size must be a multiple of 4 bytes");
+        assert!(sz.is_multiple_of(4), "Vision push-constant struct size must be a multiple of 4 bytes");
     }
     check_push::<GemmPush>(52);
     check_push::<AttnPush>(44);
@@ -548,7 +548,7 @@ impl<'a> F16SlabBuilder<'a> {
 
         let slab_idx = self.slabs.len();
         let w_u4_off = (self.cur.len() / 16) as u32;
-        if cols % 8 == 0 {
+        if cols.is_multiple_of(8) {
             self.cur.extend_from_slice(raw);
         } else {
             let src_row_bytes = cols * 2;
@@ -631,7 +631,6 @@ impl F32ParamBuilder {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn dispatch_gemm(
     vk: &VkContext,
     pipes: &VisionPipelines,

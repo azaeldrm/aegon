@@ -512,7 +512,7 @@ fn run_suite(
     let mut out = Vec::with_capacity(traces.len());
     for (ti, tr) in traces.iter().enumerate() {
         let oracle_tps = sim_oracle_tok_s(tr, slope, noise.thermal_end_mult);
-        let chunk = (num_seeds + n_threads - 1) / n_threads;
+        let chunk = num_seeds.div_ceil(n_threads);
 
         let partials: Vec<(f64, f64, [f64; 8], f64, f64, f64, f64, f64, [f64; 8])> =
             std::thread::scope(|s| {

@@ -252,15 +252,15 @@ impl Gemma4VulkanModel {
                 let q = push_matrix_auto(&mut sb, &weights, &format!("{p}.q"))?;
                 let k = if !shared { Some(push_matrix_auto(&mut sb, &weights, &format!("{p}.k"))?) } else { None };
                 let v = if !shared { Some(push_matrix_auto(&mut sb, &weights, &format!("{p}.v"))?) } else { None };
-                if let Some(km) = &k {
-                    if km.had_log2 != q.had_log2 {
-                        return Err(format!("mismatched had_log2 between {p}.q and {p}.k"));
-                    }
+                if let Some(km) = &k
+                    && km.had_log2 != q.had_log2
+                {
+                    return Err(format!("mismatched had_log2 between {p}.q and {p}.k"));
                 }
-                if let Some(vm) = &v {
-                    if vm.had_log2 != q.had_log2 {
-                        return Err(format!("mismatched had_log2 between {p}.q and {p}.v"));
-                    }
+                if let Some(vm) = &v
+                    && vm.had_log2 != q.had_log2
+                {
+                    return Err(format!("mismatched had_log2 between {p}.q and {p}.v"));
                 }
                 let o = push_matrix_auto(&mut sb, &weights, &format!("{p}.o"))?;
                 let gate = push_matrix_auto(&mut sb, &weights, &format!("{p}.gate"))?;
@@ -1580,7 +1580,7 @@ impl Gemma4VulkanSession {
                         &vk.p_act_mul,
                         &[&batch_act, &batch_act, &batch_act],
                         &ActMulPush { count: tot_ple, a_off: b_ple_tmp, b_off: b_ple_tmp, d_off: b_ple_tmp, mode: 3, alpha: mp_scale, b_stride: 0 },
-                        (tot_ple + 63) / 64, 1, 1,
+                        tot_ple.div_ceil(64), 1, 1,
                     )?;
                     vk.barrier();
                     vk.dispatch(
@@ -1727,7 +1727,7 @@ impl Gemma4VulkanSession {
                         &vk.p_act_mul,
                         &[&batch_act, &batch_act, &batch_act],
                         &ActMulPush { count: tot_inter, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 1, alpha: 1.0, b_stride: 0 },
-                        (tot_inter + 63) / 64, 1, 1,
+                        tot_inter.div_ceil(64), 1, 1,
                     )?;
                     vk.barrier();
                     let down_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_act, b_rot, inter_u, b_u, layer.down.had_log2, &[&layer.down])?;
@@ -1776,7 +1776,7 @@ impl Gemma4VulkanSession {
                                 alpha: 1.0,
                                 b_stride: prod_ple_u,
                             },
-                            (ple_u + 63) / 64, b_u, 1,
+                            ple_u.div_ceil(64), b_u, 1,
                         )?;
                         vk.barrier();
                         let pp_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_ple_gate, b_rot, pp.cols, b_u, pp.had_log2, &[pp])?;
@@ -1844,7 +1844,7 @@ impl Gemma4VulkanSession {
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
         let sw = self.model.cfg.sliding_window;
-        if batch_len < 1 || batch_len > VMAX || self.pos + batch_len > self.max_ctx {
+        if !(1..=VMAX).contains(&batch_len) || self.pos + batch_len > self.max_ctx {
             return false;
         }
         let cap = (sw + PREFILL_BATCH).min(self.model.max_ctx);
@@ -1875,10 +1875,10 @@ impl Gemma4VulkanSession {
     }
 
     fn ensure_handoff_staging(&mut self, bytes: usize) -> Result<(), String> {
-        if let Some(b) = join_host_staging(&mut self.pending_staging) {
-            if let Some(old) = self.handoff_staging.replace(b) {
-                self.model.vk.free_host_buffer(old);
-            }
+        if let Some(b) = join_host_staging(&mut self.pending_staging)
+            && let Some(old) = self.handoff_staging.replace(b)
+        {
+            self.model.vk.free_host_buffer(old);
         }
         if self.handoff_staging.as_ref().is_some_and(|b| b.buf.size >= bytes) {
             return Ok(());
@@ -2814,7 +2814,7 @@ impl KvStateHandoff for Gemma4VulkanSession {
         for l in 0..first_shared {
             let layer = &self.model.layers[l];
             let hd = cfg.layer_head_dim(l);
-            if hd == 0 || hd % 64 != 0 {
+            if hd == 0 || !hd.is_multiple_of(64) {
                 return Ok(None);
             }
             let src_cap = layer.kv_cap as usize;
@@ -3191,7 +3191,7 @@ impl KvStateHandoff for Gemma4VulkanSession {
             let layer = &self.model.layers[l];
             let hd = cfg.layer_head_dim(l);
             let dst_cap = layer.kv_cap as usize;
-            if hd == 0 || hd % 64 != 0 {
+            if hd == 0 || !hd.is_multiple_of(64) {
                 return Ok(None);
             }
             if sn != n_kv || shd != hd {

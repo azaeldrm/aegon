@@ -33,7 +33,7 @@ fn pack_profile_layer_and_col_policy() {
 
 #[test]
 fn q2_m_policy_and_trunk_bpw_targets() {
-    assert_eq!(PackProfile::from_str("q2_m").unwrap(), PackProfile::Q2M);
+    assert_eq!(PackProfile::parse("q2_m").unwrap(), PackProfile::Q2M);
     assert_eq!(parse_hadamard_block("64").unwrap(), 6);
     assert_eq!(parse_hadamard_block("128").unwrap(), 7);
     assert!(parse_hadamard_block("32").is_err());

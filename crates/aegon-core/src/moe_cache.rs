@@ -359,13 +359,13 @@ enum KeyIndex {
 
 impl KeyIndex {
     fn new(num_layers: usize, num_experts: usize, capacity: usize) -> Self {
-        if let Some(total) = num_layers.checked_mul(num_experts) {
-            if total > 0 && total <= DIRECT_KEY_LIMIT {
-                return Self::Direct {
-                    table: vec![NONE_IDX; total],
-                    num_experts,
-                };
-            }
+        if let Some(total) = num_layers.checked_mul(num_experts)
+            && total > 0 && total <= DIRECT_KEY_LIMIT
+        {
+            return Self::Direct {
+                table: vec![NONE_IDX; total],
+                num_experts,
+            };
         }
         let size = capacity.saturating_mul(4).next_power_of_two().max(16);
         Self::Hashed {
@@ -491,15 +491,15 @@ enum FreqTable {
 impl FreqTable {
     fn new(num_layers: usize, num_experts: usize, capacity: usize) -> Self {
         let decay_period = capacity.saturating_mul(16).max(1024);
-        if let Some(total) = num_layers.checked_mul(num_experts) {
-            if total > 0 && total <= DIRECT_KEY_LIMIT {
-                return Self::Exact {
-                    counts: vec![0u8; total],
-                    num_experts,
-                    ops: 0,
-                    decay_period,
-                };
-            }
+        if let Some(total) = num_layers.checked_mul(num_experts)
+            && total > 0 && total <= DIRECT_KEY_LIMIT
+        {
+            return Self::Exact {
+                counts: vec![0u8; total],
+                num_experts,
+                ops: 0,
+                decay_period,
+            };
         }
         let width = capacity.saturating_mul(4).next_power_of_two().clamp(256, 65536);
         Self::Sketch {
@@ -2298,6 +2298,7 @@ impl TwoPoolExpertCache {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum ExpertCachePolicy {
     Single(ExpertCache),
     TwoPool(TwoPoolExpertCache),
@@ -4209,7 +4210,7 @@ Cached:          2000000 kB
         let pf0 = tp.prefetch_reserve(1, 0).expect("prefetch class 0");
         assert!(pf0 < 16);
         let pf1 = tp.prefetch_reserve(1, 1).expect("prefetch class 1");
-        assert!(pf1 >= 16 && pf1 < 28);
+        assert!((16..28).contains(&pf1));
         tp.prefetch_complete(pf0);
         tp.prefetch_complete(pf1);
 

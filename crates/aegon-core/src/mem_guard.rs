@@ -231,11 +231,11 @@ pub fn check_pinned_memory_decision(
         fmt_gb(avail),
         fmt_gb(margin_bytes),
     );
-    if let Some(h) = hint {
-        if !h.is_empty() {
-            msg.push_str("; ");
-            msg.push_str(h);
-        }
+    if let Some(h) = hint
+        && !h.is_empty()
+    {
+        msg.push_str("; ");
+        msg.push_str(h);
     }
     Err(msg)
 }

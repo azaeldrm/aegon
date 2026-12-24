@@ -121,7 +121,7 @@ pub(super) fn pack_q4_soa_tensor_info(
     }
     let rows = info.shape[0] as usize;
     let cols = info.shape[1] as usize;
-    if cols % 32 != 0 {
+    if !cols.is_multiple_of(32) {
         return Err(PackError::Format(format!(
             "cols={cols} not multiple of 32 for {src_name}"
         )));
@@ -144,7 +144,7 @@ pub(super) fn pack_q4_soa_tensor_info(
     let (qs_all, sc_all_padded) = out.split_at_mut(scales_off);
     let sc_all = &mut sc_all_padded[..rows * n_groups * 2];
 
-    let rows_per_thr = (rows + n_threads - 1) / n_threads;
+    let rows_per_thr = rows.div_ceil(n_threads);
     let dtype = info.dtype.as_str();
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
@@ -232,7 +232,7 @@ fn pack_q3_soa_tensor_info(
     }
     let rows = info.shape[0] as usize;
     let cols = info.shape[1] as usize;
-    if cols % 32 != 0 {
+    if !cols.is_multiple_of(32) {
         return Err(PackError::Format(format!(
             "cols={cols} not multiple of 32 for {src_name}"
         )));
@@ -262,7 +262,7 @@ fn pack_q3_soa_tensor_info(
     let hi1_all = &mut hi1_part[..rows * hi1_stride];
     let sc_all = &mut rest2[..rows * sc_stride];
 
-    let rows_per_thr = (rows + n_threads - 1) / n_threads;
+    let rows_per_thr = rows.div_ceil(n_threads);
     let dtype = info.dtype.as_str();
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
@@ -325,7 +325,6 @@ fn pack_q3_soa_tensor_info(
     Ok(len)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_q4_gptq_tensor_info(
     st: &mut File,
     src_name: &str,
@@ -342,7 +341,7 @@ pub(super) fn pack_q4_gptq_tensor_info(
     }
     let rows = info.shape[0] as usize;
     let cols = info.shape[1] as usize;
-    if cols % 32 != 0 {
+    if !cols.is_multiple_of(32) {
         return Err(PackError::Format(format!(
             "cols={cols} not multiple of 32 for {src_name}"
         )));
@@ -354,7 +353,7 @@ pub(super) fn pack_q4_gptq_tensor_info(
             )));
         }
         let blk = 1usize << had_log2;
-        if cols % blk != 0 {
+        if !cols.is_multiple_of(blk) {
             return Err(PackError::Format(format!(
                 "had_log2={had_log2} requires cols % {blk} == 0 for {src_name} (got {cols})"
             )));
@@ -385,7 +384,7 @@ pub(super) fn pack_q4_gptq_tensor_info(
     let dtype_str = info.dtype.as_str();
 
     let n_threads = num_threads.clamp(1, rows.max(1));
-    let rows_per_thr = (rows + n_threads - 1) / n_threads;
+    let rows_per_thr = rows.div_ceil(n_threads);
     let (qs_all, sc_all_padded) = out.split_at_mut(scales_off);
     let sc_all = &mut sc_all_padded[..rows * s_stride];
     let first_err: Mutex<Option<String>> = Mutex::new(None);
@@ -497,12 +496,12 @@ pub(super) fn pack_st_matrix_general_info(
     let row_raw_bytes = cols * elem_size(&info.dtype);
     let dtype_str = info.dtype.as_str();
     let n_threads = pack_thread_count().min(rows.max(1));
-    let rows_per_thr = (rows + n_threads - 1) / n_threads;
+    let rows_per_thr = rows.div_ceil(n_threads);
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
     let (out_dtype, out) = match quant {
         MatrixQuant::Q2G64 => {
-            if cols % 64 != 0 {
+            if !cols.is_multiple_of(64) {
                 return Err(PackError::Format(format!(
                     "Q2_G64 requires cols % 64 == 0 for {src_name} (got {cols})"
                 )));
@@ -568,7 +567,7 @@ pub(super) fn pack_st_matrix_general_info(
             (DType::Q2G64, out)
         }
         MatrixQuant::Q2G32 => {
-            if cols % 32 != 0 {
+            if !cols.is_multiple_of(32) {
                 return Err(PackError::Format(format!(
                     "Q2_G32 requires cols % 32 == 0 for {src_name} (got {cols})"
                 )));
@@ -634,7 +633,7 @@ pub(super) fn pack_st_matrix_general_info(
             (DType::Q2G32, out)
         }
         MatrixQuant::Q3G32 => {
-            if cols % 32 != 0 {
+            if !cols.is_multiple_of(32) {
                 return Err(PackError::Format(format!(
                     "Q3_G32 requires cols % 32 == 0 for {src_name} (got {cols})"
                 )));
@@ -708,7 +707,7 @@ pub(super) fn pack_st_matrix_general_info(
             (DType::Q3G32, out)
         }
         MatrixQuant::Q4G32 => {
-            if cols % 32 != 0 {
+            if !cols.is_multiple_of(32) {
                 return Err(PackError::Format(format!(
                     "Q4_G32 requires cols % 32 == 0 for {src_name} (got {cols})"
                 )));
@@ -861,7 +860,7 @@ pub(super) fn pack_q4_rowpacked_streaming_info(
             .map_err(|e| PackError::Io(e.to_string()))?;
         let out_slice = &mut out_buf[..take * row_out_bytes];
 
-        let per_thr = (take + n_threads - 1) / n_threads;
+        let per_thr = take.div_ceil(n_threads);
         let first_err: Mutex<Option<String>> = Mutex::new(None);
         std::thread::scope(|s| {
             let mut out_rem = out_slice;
@@ -906,7 +905,7 @@ pub(super) fn pack_q4_rowpacked_streaming_info(
             .write_tensor_chunk(tidx, &out_buf[..chunk_out_bytes])
             .map_err(PackError::Io)?;
         done += take;
-        if verbose && (done % (chunk_rows * 16) == 0 || done == rows) {
+        if verbose && (done.is_multiple_of(chunk_rows * 16) || done == rows) {
             eprintln!("  [{dst_name}] {done}/{rows} rows quantized");
         }
         tracker.advance(chunk_out_bytes as u64, format!("Packing {dst_name}"))?;

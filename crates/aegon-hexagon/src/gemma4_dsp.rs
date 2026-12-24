@@ -399,8 +399,8 @@ pub fn import_gemma4_kv_to_hexagon_buf(
             ));
         }
         let layer_bytes = desc.tensor_bytes();
-        if desc.k_off.checked_add(layer_bytes).map_or(true, |end| end > kv_buf.len())
-            || desc.v_off.checked_add(layer_bytes).map_or(true, |end| end > kv_buf.len())
+        if desc.k_off.checked_add(layer_bytes).is_none_or(|end| end > kv_buf.len())
+            || desc.v_off.checked_add(layer_bytes).is_none_or(|end| end > kv_buf.len())
         {
             return Err(format!(
                 "gemma4 hexagon import: layer {l} offsets ({}, {}) + {} exceed kv_buf len {}",
@@ -805,8 +805,8 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
             ));
         }
         let layer_bytes = desc.tensor_bytes();
-        if desc.k_off.checked_add(layer_bytes).map_or(true, |end| end > kv_buf.len())
-            || desc.v_off.checked_add(layer_bytes).map_or(true, |end| end > kv_buf.len())
+        if desc.k_off.checked_add(layer_bytes).is_none_or(|end| end > kv_buf.len())
+            || desc.v_off.checked_add(layer_bytes).is_none_or(|end| end > kv_buf.len())
         {
             return Err(format!(
                 "gemma4 hexagon vhf import: layer {l} offsets ({}, {}) + {} exceed kv_buf len {}",
@@ -924,12 +924,12 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
             let (v_dst, r3) = r2.split_at_mut(b);
             rem = r3;
             cur = desc.v_off + b;
-            match ls {
-                &VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } => {
+            match *ls {
+                VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } => {
                     jobs.push(CopyJob::F16 { src: k, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: k_dst });
                     jobs.push(CopyJob::F16 { src: v, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: v_dst });
                 }
-                &VhfLayerRef::KvQ8 { cap, head_stride_slots, sliding, k, v, k_sc, v_sc, .. } => {
+                VhfLayerRef::KvQ8 { cap, head_stride_slots, sliding, k, v, k_sc, v_sc, .. } => {
                     jobs.push(CopyJob::Q8 { src_q: k, src_sc: k_sc, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: k_dst });
                     jobs.push(CopyJob::Q8 { src_q: v, src_sc: v_sc, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: v_dst });
                 }
@@ -1004,12 +1004,12 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
     } else {
         for (ls, desc) in view.layers.iter().zip(layout.iter()) {
             let b = desc.tensor_bytes();
-            match ls {
-                &VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } => {
+            match *ls {
+                VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } => {
                     copy_one_tensor_f16(k, cap, head_stride_slots, sliding, desc, &mut kv_buf[desc.k_off..desc.k_off + b]);
                     copy_one_tensor_f16(v, cap, head_stride_slots, sliding, desc, &mut kv_buf[desc.v_off..desc.v_off + b]);
                 }
-                &VhfLayerRef::KvQ8 { cap, head_stride_slots, sliding, k, v, k_sc, v_sc, .. } => {
+                VhfLayerRef::KvQ8 { cap, head_stride_slots, sliding, k, v, k_sc, v_sc, .. } => {
                     copy_q8g32_planes_to_hex_buf(
                         k, k_sc, desc.n_kv, desc.head_dim, cap, head_stride_slots, sliding, desc.cap, desc.sliding, pos, &mut kv_buf[desc.k_off..desc.k_off + b],
                     );
@@ -1042,8 +1042,8 @@ pub fn build_gemma4_hexagon_vhf_layers<'a>(
             return Err(format!("gemma4 hexagon vhf export: full layer {l} pos {pos} > cap {}", d.cap));
         }
         let b = d.tensor_bytes();
-        if d.k_off.checked_add(b).map_or(true, |e| e > kv_buf.len())
-            || d.v_off.checked_add(b).map_or(true, |e| e > kv_buf.len())
+        if d.k_off.checked_add(b).is_none_or(|e| e > kv_buf.len())
+            || d.v_off.checked_add(b).is_none_or(|e| e > kv_buf.len())
         {
             return Err(format!(
                 "gemma4 hexagon vhf export: layer {l} offsets ({},{}) + {b} exceed kv_buf len {}",
@@ -1109,8 +1109,8 @@ pub fn export_gemma4_kv_from_hexagon_buf(
             ));
         }
         let b = desc.tensor_bytes();
-        if desc.k_off.checked_add(b).map_or(true, |end| end > kv_buf.len())
-            || desc.v_off.checked_add(b).map_or(true, |end| end > kv_buf.len())
+        if desc.k_off.checked_add(b).is_none_or(|end| end > kv_buf.len())
+            || desc.v_off.checked_add(b).is_none_or(|end| end > kv_buf.len())
         {
             return Err(format!(
                 "gemma4 hexagon export: layer {l} offsets ({}, {}) + {} exceed kv_buf len {}",
@@ -1271,8 +1271,8 @@ pub fn export_gemma4_kv_q8_from_hexagon_buf(
             ));
         }
         let b = desc.tensor_bytes();
-        if desc.k_off.checked_add(b).map_or(true, |end| end > kv_buf.len())
-            || desc.v_off.checked_add(b).map_or(true, |end| end > kv_buf.len())
+        if desc.k_off.checked_add(b).is_none_or(|end| end > kv_buf.len())
+            || desc.v_off.checked_add(b).is_none_or(|end| end > kv_buf.len())
         {
             return Err(format!(
                 "gemma4 hexagon q8 export: layer {l} offsets ({}, {}) + {b} exceed kv_buf len {}",
@@ -1560,8 +1560,8 @@ pub fn read_gemma4_mtp_kv_from_buf(
     }
     for desc in [sw_desc, fl_desc] {
         let b = desc.tensor_bytes();
-        if desc.k_off.checked_add(b).map_or(true, |e| e > kv_buf.len())
-            || desc.v_off.checked_add(b).map_or(true, |e| e > kv_buf.len())
+        if desc.k_off.checked_add(b).is_none_or(|e| e > kv_buf.len())
+            || desc.v_off.checked_add(b).is_none_or(|e| e > kv_buf.len())
         {
             return Err("gemma4 read_mtp_kv: kv_buf smaller than layer layout".into());
         }
@@ -1704,7 +1704,7 @@ fn gemma4_static_weight_breakdown(
         && !weights.is_q2_g64("embed")
     {
         let lm_is_q3 =
-            cfg.hidden_size >= 512 && cfg.hidden_size % 512 == 0 && weights.is_q3_g32("embed");
+            cfg.hidden_size >= 512 && cfg.hidden_size.is_multiple_of(512) && weights.is_q3_g32("embed");
         let sz_res = if lm_is_q3 {
             weights.q3_soa_size_bytes("embed")
         } else {
@@ -1723,7 +1723,7 @@ fn gemma4_static_weight_breakdown(
         && !weights.is_q2_g64("ple_model_proj")
     {
         let ple_is_q3 = cfg.hidden_size >= 512
-            && cfg.hidden_size % 512 == 0
+            && cfg.hidden_size.is_multiple_of(512)
             && weights.is_q3_g32("ple_model_proj");
         let sz_res = if ple_is_q3 {
             weights.q3_soa_size_bytes("ple_model_proj")
@@ -2274,40 +2274,38 @@ impl Gemma4HexagonModel {
                     kv_total_bytes as u64,
                     legacy_2k_fp_kv as u64,
                 );
-                if try_dsp_lm {
-                if let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz) {
-                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, sz) };
-                    let ok = if lm_head_is_q3 {
-                        weights.write_matrix_as_q3_soa("embed", slice).is_ok()
-                    } else {
-                        weights.write_matrix_as_q4_soa("embed", slice).is_ok()
-                    };
-                    if ok {
-                        if want_lm_head_stripe {
-                            let t0 = std::time::Instant::now();
-                            if lm_head_is_q3 {
-                                crate::q3_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
-                            } else {
-                                crate::q4_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
-                            }
-                            stripe_rearrange_dur += t0.elapsed();
-                            stripe_mat_count += 1;
+                if try_dsp_lm
+                && let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz)
+            {
+                let slice = unsafe { std::slice::from_raw_parts_mut(ptr, sz) };
+                let ok = if lm_head_is_q3 {
+                    weights.write_matrix_as_q3_soa("embed", slice).is_ok()
+                } else {
+                    weights.write_matrix_as_q4_soa("embed", slice).is_ok()
+                };
+                if ok {
+                    if want_lm_head_stripe {
+                        let t0 = std::time::Instant::now();
+                        if lm_head_is_q3 {
+                            crate::q3_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
+                        } else {
+                            crate::q4_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
                         }
-                        if let Ok(fd) = rpc.to_fd(ptr) {
-                            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
-                            let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-                            if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
-                                if rva != 0 && rva <= u32::MAX as u64 {
-                                    lm_head_ptr = ptr;
-                                    lm_head_size = alloc_sz;
-                                    lm_head_dsp_va = rva;
-                                    lm_head_striped = want_lm_head_stripe;
-                                } else if rva != 0 {
-                                    rpc.unmap_static(rva, alloc_sz);
-                                    rpc.free_rpcmem(ptr);
-                                } else {
-                                    rpc.free_rpcmem(ptr);
-                                }
+                        stripe_rearrange_dur += t0.elapsed();
+                        stripe_mat_count += 1;
+                    }
+                    if let Ok(fd) = rpc.to_fd(ptr) {
+                        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
+                        let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                        if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
+                            if rva != 0 && rva <= u32::MAX as u64 {
+                                lm_head_ptr = ptr;
+                                lm_head_size = alloc_sz;
+                                lm_head_dsp_va = rva;
+                                lm_head_striped = want_lm_head_stripe;
+                            } else if rva != 0 {
+                                rpc.unmap_static(rva, alloc_sz);
+                                rpc.free_rpcmem(ptr);
                             } else {
                                 rpc.free_rpcmem(ptr);
                             }
@@ -2317,8 +2315,10 @@ impl Gemma4HexagonModel {
                     } else {
                         rpc.free_rpcmem(ptr);
                     }
+                } else {
+                    rpc.free_rpcmem(ptr);
                 }
-                }
+            }
             }
         }
 
@@ -2475,13 +2475,13 @@ impl Gemma4HexagonModel {
                     let mut sync_args = [RemoteArg {
                         buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz },
                     }];
-                    if rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args).is_ok() {
-                        if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
-                            if rva != 0 && rva.saturating_add(alloc_sz as u64) <= u32::MAX as u64 {
-                                mapped_va = rva;
-                            } else if rva != 0 {
-                                rpc.unmap_static(rva, alloc_sz);
-                            }
+                    if rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args).is_ok()
+                        && let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz)
+                    {
+                        if rva != 0 && rva.saturating_add(alloc_sz as u64) <= u32::MAX as u64 {
+                            mapped_va = rva;
+                        } else if rva != 0 {
+                            rpc.unmap_static(rva, alloc_sz);
                         }
                     }
                 }
@@ -2678,7 +2678,7 @@ impl Gemma4HexagonModel {
         x: &[f32],
         out_top2: &mut [crate::DspTop2],
     ) -> Result<u64, String> {
-        debug_assert!(batch >= 1 && batch <= 4 && out_top2.len() >= batch);
+        debug_assert!((1..=4).contains(&batch) && out_top2.len() >= batch);
         let mut dummy_mat = 0u32;
         let mut stats = [0u64; 4];
         let flags = crate::AEGON_GEMV_FLAG_TOP2
@@ -3093,7 +3093,7 @@ impl Gemma4HexagonSession {
 
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
-        if batch_len < 1 || batch_len > 4 || self.pos + batch_len > self.max_ctx {
+        if !(1..=4).contains(&batch_len) || self.pos + batch_len > self.max_ctx {
             return false;
         }
         let sw = self.model.cfg.sliding_window;
@@ -3133,7 +3133,7 @@ impl Gemma4HexagonSession {
 
     fn run_onecall_step(&mut self, tokens: &[u32], out_tokens: &mut [u32]) -> Result<(), String> {
         let b = tokens.len();
-        debug_assert!(b >= 1 && b <= 4 && out_tokens.len() >= b);
+        debug_assert!((1..=4).contains(&b) && out_tokens.len() >= b);
         let pos0 = self.pos;
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
@@ -3339,7 +3339,7 @@ impl Gemma4HexagonSession {
 
     fn forward_verify_batch_raw(&mut self, tokens: &[u32], want_full_logits: bool) -> Result<Option<Gemma4VerifyProf>, String> {
         let b = tokens.len();
-        if b < 1 || b > 4 {
+        if !(1..=4).contains(&b) {
             return Err("Gemma4 forward_verify_batch expects 1..=4 tokens".into());
         }
         let pos0 = self.pos;
@@ -3645,7 +3645,7 @@ impl Gemma4HexagonSession {
     ) -> Result<(), String> {
         self.model.ensure_dsp_active()?;
         let b = tokens.len();
-        if b < 1 || b > 4 {
+        if !(1..=4).contains(&b) {
             return Err("Gemma4 forward_verify_batch expects 1..=4 tokens".into());
         }
         if self.can_dsp_onecall() {
@@ -4849,8 +4849,8 @@ mod tests {
         assert_eq!(argmax_softcap_exact(&all_eq, cap), 0);
         assert_eq!(argmax_softcap_exact(&all_eq, cap), naive_argmax_softcap(&all_eq, cap));
 
-        let v1 = -4.48534966f32 * cap;
-        let v2 = -4.48533583f32 * cap;
+        let v1 = -4.485_349_7_f32 * cap;
+        let v2 = -4.485_336_f32 * cap;
         assert!(v1 < v2);
         assert!(softcap_logit(v1, cap, inv_cap) > softcap_logit(v2, cap, inv_cap));
         let pade_inv = vec![-200.0, v2, v1];

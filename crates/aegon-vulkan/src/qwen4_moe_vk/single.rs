@@ -51,7 +51,7 @@ impl Qwen4MoeVulkanSession {
                 a_off: self.off_hc_down_inj, b_off: self.off_hc_down_act,
                 c_off: self.off_hc_inj, d_off: 0, alpha: 1.0,
             },
-            (cnt0 + 63) / 64, 1, 1,
+            cnt0.div_ceil(64), 1, 1,
         )?;
         vk.barrier();
         let up_x = if up.had_log2 > 0 {
@@ -81,7 +81,7 @@ impl Qwen4MoeVulkanSession {
                 a_off: self.off_hc_up, b_off: self.off_hc_norm,
                 c_off: self.off_mixed, d_off: 0, alpha: 1.0,
             },
-            (hs + 63) / 64, 1, 1,
+            hs.div_ceil(64), 1, 1,
         )?;
         vk.barrier();
         Ok(())
@@ -152,7 +152,7 @@ impl Qwen4MoeVulkanSession {
                         out_off: self.off_conv,
                         batch: 1,
                     },
-                    (qkv_dim + 63) / 64, 1, 1,
+                    qkv_dim.div_ceil(64), 1, 1,
                 )?;
                 vk.barrier();
 
@@ -340,7 +340,7 @@ impl Qwen4MoeVulkanSession {
                 a_off: self.off_h_streams, b_off: self.off_sublayer,
                 c_off: self.off_hc_inj, d_off: 0, alpha: 1.0,
             },
-            (hc_hs + 63) / 64, 1, 1,
+            hc_hs.div_ceil(64), 1, 1,
         )?;
         vk.barrier();
 
@@ -490,7 +490,7 @@ impl Qwen4MoeVulkanSession {
                                     y_row_stride: moe_inter,
                                     idx_off: 0xFFFF_FFFF,
                                 },
-                                ((moe_inter + 3) / 4).min(65535),
+                                moe_inter.div_ceil(4).min(65535),
                                 1,
                                 1,
                             )?;
@@ -528,7 +528,7 @@ impl Qwen4MoeVulkanSession {
                                     y_row_stride: moe_inter,
                                     idx_off: 0xFFFF_FFFF,
                                 },
-                                ((moe_inter + 3) / 4).min(65535),
+                                moe_inter.div_ceil(4).min(65535),
                                 1,
                                 1,
                             )?;
@@ -566,7 +566,7 @@ impl Qwen4MoeVulkanSession {
                         rows: moe_inter, cols: hs,
                         w_word_off: base_w, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_gate + k_off, alpha: 1.0,
                     },
-                    (moe_inter + 3) / 4, 1, 1,
+                    moe_inter.div_ceil(4), 1, 1,
                 )?;
                 vk.dispatch(
                     p_up,
@@ -575,7 +575,7 @@ impl Qwen4MoeVulkanSession {
                         rows: moe_inter, cols: hs,
                         w_word_off: base_w + gguf_gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
                     },
-                    (moe_inter + 3) / 4, 1, 1,
+                    moe_inter.div_ceil(4), 1, 1,
                 )?;
             }
         }
@@ -594,7 +594,7 @@ impl Qwen4MoeVulkanSession {
                     &vk.p_act_mul,
                     &[&self.act_buf, &self.act_buf, &self.act_buf],
                     &ActMulPush { count: moe_inter, a_off: self.off_exp_gate + k_off, b_off: self.off_exp_up + k_off, d_off: self.off_exp_act + k_off, mode: 0, alpha: 1.0, b_stride: 0 },
-                    (moe_inter + 63) / 64, 1, 1,
+                    moe_inter.div_ceil(64), 1, 1,
                 )?;
             }
             vk.barrier();
@@ -672,7 +672,7 @@ impl Qwen4MoeVulkanSession {
                                     alpha: 1.0,
                                     add_to_y: 0,
                                 },
-                                ((hs + 15) / 16).min(65535),
+                                hs.div_ceil(16).min(65535),
                                 1,
                                 1,
                             )?;
@@ -705,7 +705,7 @@ impl Qwen4MoeVulkanSession {
                                     alpha: 1.0,
                                     add_to_y: 0,
                                 },
-                                ((hs + 15) / 16).min(65535),
+                                hs.div_ceil(16).min(65535),
                                 1,
                                 1,
                             )?;
@@ -744,7 +744,7 @@ impl Qwen4MoeVulkanSession {
                         y_f32_off: self.off_exp_down + (k as u32) * hs,
                         alpha: 1.0,
                     },
-                    (hs + 3) / 4, 1, 1,
+                    hs.div_ceil(4), 1, 1,
                 )?;
             }
         }
@@ -908,10 +908,10 @@ impl Qwen4MoeVulkanSession {
                 self.record_layer_trunk(l, pos)?;
                 if do_vk_prof { vk.prof_mark("dec_trunk_solo"); }
                 vk.submit_and_wait()?;
-                if do_vk_prof {
-                    if let Some((_, phases)) = vk.prof_collect_ms() {
-                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
-                    }
+                if do_vk_prof
+                    && let Some((_, phases)) = vk.prof_collect_ms()
+                {
+                    for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
                 }
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
             }
@@ -1041,10 +1041,10 @@ impl Qwen4MoeVulkanSession {
                 if self.profile { self.prof_miss_us += t_miss.elapsed().as_micros() as u64; }
 
                 vk.wait_fence()?;
-                if do_vk_prof {
-                    if let Some((_, phases)) = vk.prof_collect_ms() {
-                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
-                    }
+                if do_vk_prof
+                    && let Some((_, phases)) = vk.prof_collect_ms()
+                {
+                    for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
                 }
 
                 vk.begin_batch()?;
@@ -1072,7 +1072,7 @@ impl Qwen4MoeVulkanSession {
                         mode: 5, hs: hs as u32, hc: hc as u32, lr: top_k as u32,
                         a_off: self.off_moe_acc, b_off: self.off_exp_down, c_off: self.off_exp_w, d_off: self.off_h_streams, alpha: sh_scale,
                     },
-                    (hs as u32 + 63) / 64, 1, 1,
+                    (hs as u32).div_ceil(64), 1, 1,
                 )?;
                 vk.barrier();
                 if do_vk_prof { vk.prof_mark("dec_reduce"); }
@@ -1115,10 +1115,10 @@ impl Qwen4MoeVulkanSession {
                 self.expert_cache.retire_stale_prefetches(l);
                 self.submit_next_layer_lookahead(&model, l);
                 vk.wait_fence()?;
-                if do_vk_prof {
-                    if let Some((_, phases)) = vk.prof_collect_ms() {
-                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
-                    }
+                if do_vk_prof
+                    && let Some((_, phases)) = vk.prof_collect_ms()
+                {
+                    for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
                 }
                 self.expert_cache.finish_dgpu_demotes();
                 self.expert_cache.release_pf_staging();
@@ -1171,7 +1171,7 @@ impl Qwen4MoeVulkanSession {
                         mode: 5, hs: hs as u32, hc: hc as u32, lr: top_k as u32,
                         a_off: self.off_moe_acc, b_off: self.off_exp_down, c_off: self.off_exp_w, d_off: self.off_h_streams, alpha: sh_scale,
                     },
-                    (hs as u32 + 63) / 64, 1, 1,
+                    (hs as u32).div_ceil(64), 1, 1,
                 )?;
                 vk.barrier();
                 if do_vk_prof { vk.prof_mark("dec_reduce"); }
@@ -1214,10 +1214,10 @@ impl Qwen4MoeVulkanSession {
                 self.expert_cache.retire_stale_prefetches(l);
                 self.submit_next_layer_lookahead(&model, l);
                 vk.wait_fence()?;
-                if do_vk_prof {
-                    if let Some((_, phases)) = vk.prof_collect_ms() {
-                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
-                    }
+                if do_vk_prof
+                    && let Some((_, phases)) = vk.prof_collect_ms()
+                {
+                    for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
                 }
                 self.expert_cache.finish_dgpu_demotes();
                 self.expert_cache.release_pf_staging();

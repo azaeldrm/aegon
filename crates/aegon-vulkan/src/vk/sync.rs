@@ -133,10 +133,10 @@ impl SyncRangeTracker {
         if a.start >= b.end || b.start >= a.end {
             return false;
         }
-        if let (Some((a0, a1)), Some((b0, b1))) = (a.part, b.part) {
-            if a1 <= b0 || b1 <= a0 {
-                return false;
-            }
+        if let (Some((a0, a1)), Some((b0, b1))) = (a.part, b.part)
+            && (a1 <= b0 || b1 <= a0)
+        {
+            return false;
         }
         true
     }

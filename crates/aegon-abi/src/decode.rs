@@ -47,11 +47,7 @@ fn flush_dspark_cpu_aux(s: &mut AegonSession) -> Result<(usize, f64), String> {
         return Ok((0, 0.0));
     };
     let aux_dim = d.cfg.aux_dim();
-    let count = if aux_dim > 0 {
-        s.dspark_cpu_aux_buf.len() / aux_dim
-    } else {
-        0
-    };
+    let count = s.dspark_cpu_aux_buf.len().checked_div(aux_dim).unwrap_or(0);
     let start_pos = s.dspark_cpu_aux_start;
     let t0 = Instant::now();
     let res = if count > 0 {
@@ -79,11 +75,11 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
 
     let t0 = Instant::now();
     let dspark_active = !s.dspark_paused_for_session;
-    if dspark_active && !s.dspark_cpu_aux_buf.is_empty() {
-        if let Err(e) = flush_dspark_cpu_aux(s) {
-            set_last_error(format!("DSpark CPU prefill pending flush failed: {e}"));
-            return AegonStatus::ErrBackend;
-        }
+    if dspark_active && !s.dspark_cpu_aux_buf.is_empty()
+        && let Err(e) = flush_dspark_cpu_aux(s)
+    {
+        set_last_error(format!("DSpark CPU prefill pending flush failed: {e}"));
+        return AegonStatus::ErrBackend;
     }
     let result = match s.mtp_drafter.as_mut() {
         Some(MtpSessionDrafter::DSpark(d)) if dspark_active => {
@@ -244,7 +240,7 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
                         _ => unreachable!(),
                     };
                     let (first_pos, prefill_h) = s.inner.prefill_hidden();
-                    let captured = if hs > 0 { prefill_h.len() / hs } else { 0 };
+                    let captured = prefill_h.len().checked_div(hs).unwrap_or(0);
                     let has_image = spans.iter().any(|sp| matches!(sp, PrefillSpan::Image(_)));
                     let toks_u32: Vec<u32> = spans
                         .iter()
@@ -306,7 +302,7 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
                         }
                     } else if captured == count
                         && first_pos == prev_pos
-                        && prev_last_hidden.as_ref().map_or(false, |h| h.len() == hs)
+                        && prev_last_hidden.as_ref().is_some_and(|h| h.len() == hs)
                     {
                         let prev_h = prev_last_hidden.as_deref().unwrap();
                         s.mtp_commit_tokens.clear();
@@ -478,17 +474,17 @@ pub(super) fn decode_step_inner(
                         }
                     }
                 }
-                if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
-                    if d.gathered_aux_rows() > 8 {
-                        let t_fl = Instant::now();
-                        if let Err(e) = d.flush_gathered_aux() {
-                            set_last_error(format!("DSpark GPU gathered aux flush failed: {e}"));
-                            return AegonStatus::ErrBackend;
-                        }
-                        let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
-                        s.spec_stats.draft_ms += fl_ms;
-                        s.decode_ms += fl_ms;
+                if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut()
+                    && d.gathered_aux_rows() > 8
+                {
+                    let t_fl = Instant::now();
+                    if let Err(e) = d.flush_gathered_aux() {
+                        set_last_error(format!("DSpark GPU gathered aux flush failed: {e}"));
+                        return AegonStatus::ErrBackend;
                     }
+                    let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+                    s.spec_stats.draft_ms += fl_ms;
+                    s.decode_ms += fl_ms;
                 }
                 let t_draft = Instant::now();
                 let draft_res = s.mtp_drafter.as_mut().unwrap().draft_with_session(
@@ -543,37 +539,33 @@ pub(super) fn decode_step_inner(
             }
         }
 
-        if !s.draft_buf.is_empty() {
-            if let Some(ref hooks) = s.test_hooks {
-                if !hooks.corrupt_pos_pattern.is_empty() {
-                    if let Some(pos_c) =
-                        hooks.corrupt_pos_pattern[s.test_step_idx % hooks.corrupt_pos_pattern.len()]
-                    {
-                        if pos_c < s.draft_buf.len() {
-                            let vocab = s.inner.vocab_size() as u32;
-                            s.draft_buf[pos_c] = (s.draft_buf[pos_c].wrapping_add(1)) % vocab;
-                        }
-                    }
-                }
-            }
+        if !s.draft_buf.is_empty()
+            && let Some(ref hooks) = s.test_hooks
+            && !hooks.corrupt_pos_pattern.is_empty()
+            && let Some(pos_c) =
+                hooks.corrupt_pos_pattern[s.test_step_idx % hooks.corrupt_pos_pattern.len()]
+            && pos_c < s.draft_buf.len()
+        {
+            let vocab = s.inner.vocab_size() as u32;
+            s.draft_buf[pos_c] = (s.draft_buf[pos_c].wrapping_add(1)) % vocab;
         }
     }
     s.test_step_idx = s.test_step_idx.wrapping_add(1);
 
     if !s.draft_buf.is_empty() {
         let mut pre_verify_flush_ms = 0.0;
-        if !s.dspark_paused_for_session {
-            if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
-                let t_fl = Instant::now();
-                if let Err(e) = d.stash_pending_aux() {
-                    set_last_error(format!("DSpark GPU pending stash failed: {e}"));
-                    return AegonStatus::ErrBackend;
-                }
-                let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
-                pre_verify_flush_ms = fl_ms;
-                s.spec_stats.draft_ms += fl_ms;
-                s.decode_ms += fl_ms;
+        if !s.dspark_paused_for_session
+            && let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut()
+        {
+            let t_fl = Instant::now();
+            if let Err(e) = d.stash_pending_aux() {
+                set_last_error(format!("DSpark GPU pending stash failed: {e}"));
+                return AegonStatus::ErrBackend;
             }
+            let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+            pre_verify_flush_ms = fl_ms;
+            s.spec_stats.draft_ms += fl_ms;
+            s.decode_ms += fl_ms;
         }
         s.inner.hint_draft_tokens(&s.draft_buf);
         let pos_before = s.inner.pos();
@@ -630,13 +622,14 @@ pub(super) fn decode_step_inner(
             .contains(outcome.emitted.last().unwrap());
 
         let mut verify_sync_ms = 0.0;
-        if s.mtp_drafter.is_some()
-            && !(s.dspark_paused_for_session
-                && s.mtp_drafter.as_ref().is_some_and(|d| d.is_dspark()))
+        if let Some(active) = s
+            .mtp_drafter
+            .as_mut()
+            .filter(|d| !(s.dspark_paused_for_session && d.is_dspark()))
         {
             let t_sync = Instant::now();
             let acc = outcome.accepted_drafts;
-            let sync_res: Result<(), String> = match s.mtp_drafter.as_mut().unwrap() {
+            let sync_res: Result<(), String> = match &mut *active {
                 MtpSessionDrafter::Gemma4(drafter) => {
                     let pos_after = pos_before + 1 + acc;
                     s.inner
@@ -730,7 +723,7 @@ pub(super) fn decode_step_inner(
                 set_last_error(format!("MTP verify sync failed: {e}"));
                 return AegonStatus::ErrBackend;
             }
-            if !s.mtp_drafter.as_ref().unwrap().is_dspark() {
+            if !active.is_dspark() {
                 let vh_last = s.inner.verify_hidden(acc);
                 s.last_hidden.clear();
                 s.last_hidden.extend_from_slice(vh_last);
@@ -792,18 +785,18 @@ pub(super) fn decode_step_inner(
     }
 
     let mut plain_flush_ms = 0.0;
-    if !s.dspark_paused_for_session {
-        if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
-            let t_fl = Instant::now();
-            if let Err(e) = d.stash_pending_aux() {
-                set_last_error(format!("DSpark GPU pending stash failed: {e}"));
-                return AegonStatus::ErrBackend;
-            }
-            let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
-            plain_flush_ms = fl_ms;
-            s.spec_stats.draft_ms += fl_ms;
-            s.decode_ms += fl_ms;
+    if !s.dspark_paused_for_session
+        && let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut()
+    {
+        let t_fl = Instant::now();
+        if let Err(e) = d.stash_pending_aux() {
+            set_last_error(format!("DSpark GPU pending stash failed: {e}"));
+            return AegonStatus::ErrBackend;
         }
+        let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+        plain_flush_ms = fl_ms;
+        s.spec_stats.draft_ms += fl_ms;
+        s.decode_ms += fl_ms;
     }
     let pos_before = s.inner.pos();
     let t_plain = Instant::now();
@@ -829,13 +822,12 @@ pub(super) fn decode_step_inner(
     s.spec_stats.plain_ms += plain_ms;
     s.decode_ms += plain_ms;
 
-    if s.mtp_drafter.is_some() {
+    if let Some(active) = s.mtp_drafter.as_mut() {
         let mut sync_ms = 0.0;
-        let skip_dspark_sync = s.dspark_paused_for_session
-            && s.mtp_drafter.as_ref().is_some_and(|d| d.is_dspark());
+        let skip_dspark_sync = s.dspark_paused_for_session && active.is_dspark();
         if !skip_dspark_sync {
             let t_sync = Instant::now();
-            let sync_res: Result<(), String> = match s.mtp_drafter.as_mut().unwrap() {
+            let sync_res: Result<(), String> = match &mut *active {
                 MtpSessionDrafter::Gemma4(drafter) => s
                     .inner
                     .read_mtp_kv(pos_before, pos_before + 1, &mut s.mtp_kv_slots)
@@ -899,7 +891,7 @@ pub(super) fn decode_step_inner(
                 set_last_error(format!("MTP plain sync failed: {e}"));
                 return AegonStatus::ErrBackend;
             }
-            if !s.mtp_drafter.as_ref().unwrap().is_dspark() {
+            if !active.is_dspark() {
                 let vh0 = s.inner.verify_hidden(0);
                 s.last_hidden.clear();
                 s.last_hidden.extend_from_slice(vh0);

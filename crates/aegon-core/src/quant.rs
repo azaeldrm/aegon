@@ -939,11 +939,11 @@ mod tests {
         }
         for k in 0..4 {
             let msb = |idx: usize| (expected_u3[idx] >> 2) & 1;
-            let lo_nib = (msb(2 * k) << 0)
+            let lo_nib = msb(2 * k)
                 | (msb(2 * k + 8) << 1)
                 | (msb(2 * k + 16) << 2)
                 | (msb(2 * k + 24) << 3);
-            let hi_nib = (msb(2 * k + 1) << 0)
+            let hi_nib = msb(2 * k + 1)
                 | (msb(2 * k + 9) << 1)
                 | (msb(2 * k + 17) << 2)
                 | (msb(2 * k + 25) << 3);
@@ -1316,7 +1316,7 @@ mod tests {
             let mut x = gen_gaussian(cols, 0xdead_beef_0000_0000 ^ (a as u64 * 0x9e37));
             for c in 0..cols {
                 if c % 64 == 7 {
-                    x[c] = (if (c + a) % 2 == 0 { 1.0 } else { -1.0 }) * 20.0 + x[c];
+                    x[c] += (if (c + a) % 2 == 0 { 1.0 } else { -1.0 }) * 20.0;
                 } else if c % 50 == 3 {
                     x[c] *= 10.0;
                 }

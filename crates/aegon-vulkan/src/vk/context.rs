@@ -371,7 +371,7 @@ impl Drop for VkContext {
                     }
                 }
             }
-            for opt_p in [
+            for p in [
                 &self.p_q4_gemm_f16,
                 &self.p_q4_gemm_dp4a,
                 &self.p_q4_gemm_dp4a_tiled,
@@ -387,13 +387,11 @@ impl Drop for VkContext {
                 &self.p_kv_import_vhf,
                 &self.p_kv_export_q8,
                 &self.p_kv_import_q8,
-            ] {
-                if let Some(p) = opt_p {
-                    (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
-                    if p.owns_layout {
-                        (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
-                        (self.destroy_dsl)(self.device, p.dsl, ptr::null());
-                    }
+            ].into_iter().flatten() {
+                (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                if p.owns_layout {
+                    (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                    (self.destroy_dsl)(self.device, p.dsl, ptr::null());
                 }
             }
             if let Ok(b8) = self.dp4a_b8_pipes.get_mut() {
@@ -405,13 +403,11 @@ impl Drop for VkContext {
                     &b8.q4_lane_gemm[..],
                     &b8.q4_lane_glu[..],
                 ] {
-                    for opt_p in slice {
-                        if let Some(p) = opt_p {
-                            (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
-                            if p.owns_layout {
-                                (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
-                                (self.destroy_dsl)(self.device, p.dsl, ptr::null());
-                            }
+                    for p in slice.iter().flatten() {
+                        (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                        if p.owns_layout {
+                            (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                            (self.destroy_dsl)(self.device, p.dsl, ptr::null());
                         }
                     }
                 }

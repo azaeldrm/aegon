@@ -198,7 +198,6 @@ pub(crate) fn weights_has_aegon_moe(weights: &WeightSource, cfg: &Qwen35Config) 
         .is_some_and(|l| weights.has_aegon_experts(l))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_qwen35_vk_moe_budget_with(
     is_aegon_moe: bool,
     is_uma: bool,
@@ -250,10 +249,9 @@ pub fn plan_qwen35_vk_moe_budget_with(
 
     let mode = if explicit_cache_mb.is_some() {
         Qwen35MoeMode::AegonBounded
-    } else if !is_uma {
-        Qwen35MoeMode::AegonResident
-    } else if effective_uma_limit
-        .is_none_or(|lim| static_bytes.saturating_add(all_resident_expert_bytes) <= lim)
+    } else if !is_uma
+        || effective_uma_limit
+            .is_none_or(|lim| static_bytes.saturating_add(all_resident_expert_bytes) <= lim)
     {
         Qwen35MoeMode::AegonResident
     } else {
@@ -322,8 +320,8 @@ pub fn plan_qwen35_vk_moe_budget_with(
                     mem_margin_bytes,
                 );
                 cache_bytes = clamped.budget_bytes;
-                if let Some(mg_lim) = mem_guard_budget {
-                    if static_bytes
+                if let Some(mg_lim) = mem_guard_budget
+                    && static_bytes
                         .saturating_add(stg_overhead)
                         .saturating_add(cache_bytes)
                         > mg_lim
@@ -334,7 +332,6 @@ pub fn plan_qwen35_vk_moe_budget_with(
                             min_slab_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                         ));
                     }
-                }
             }
             let planned_expert_bytes = cache_bytes.saturating_add(stg_overhead);
             Qwen35VkMoeBudgetPlan {
@@ -412,7 +409,7 @@ pub(crate) fn estimate_aegon_moe_resident_bytes(
             max_exp = max_exp.max(rec);
             let stride = align_up(rec as u64, DATA_ALIGN) as usize;
             total = total.saturating_add((cnt as u64).saturating_mul(stride as u64));
-            let n_slabs = ((cnt * stride) + VK_EXPERT_SLAB_BYTES - 1) / VK_EXPERT_SLAB_BYTES;
+            let n_slabs = (cnt * stride).div_ceil(VK_EXPERT_SLAB_BYTES);
             lut_words += n_slabs * moe.num_experts + cnt * 2;
         }
     }
@@ -501,7 +498,6 @@ pub(crate) struct VkAegonResidentLayer {
     pub buckets: Vec<VkAegonResidentBucket>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn upload_aegon_resident_layer(
     vk: &VkContext,
     weights: &WeightSource,
@@ -544,8 +540,8 @@ pub(crate) fn upload_aegon_resident_layer(
                 dt.name()
             ));
         }
-        let n_slabs = (eids.len() + max_per_slab - 1) / max_per_slab;
-        let per_slab = (eids.len() + n_slabs - 1) / n_slabs;
+        let n_slabs = eids.len().div_ceil(max_per_slab);
+        let per_slab = eids.len().div_ceil(n_slabs);
 
         let mut start = 0usize;
         while start < eids.len() {
@@ -612,7 +608,7 @@ pub(crate) fn validate_aegon_layer_had(
         ));
     }
     let blk = 1usize << had_log2;
-    if hs % blk != 0 || exp_inter % blk != 0 {
+    if !hs.is_multiple_of(blk) || !exp_inter.is_multiple_of(blk) {
         return Err(format!(
             "blk.{l} .aegon expert had_log2={had_log2} incompatible with hs={hs} exp_inter={exp_inter}"
         ));
@@ -626,12 +622,12 @@ pub(crate) fn validate_aegon_dtype_dims(
     hs: usize,
     exp_inter: usize,
 ) -> Result<(), String> {
-    if dt == ExpertDType::Q2G64 && (hs % 64 != 0 || exp_inter % 64 != 0) {
+    if dt == ExpertDType::Q2G64 && (!hs.is_multiple_of(64) || !exp_inter.is_multiple_of(64)) {
         return Err(format!(
             "blk.{l} Q2_G64 experts require hs/exp_inter multiples of 64 (got hs={hs} exp_inter={exp_inter})"
         ));
     }
-    if dt == ExpertDType::Q4G32 && dt.gate_bytes(hs, exp_inter) % 16 != 0 {
+    if dt == ExpertDType::Q4G32 && !dt.gate_bytes(hs, exp_inter).is_multiple_of(16) {
         return Err(format!(
             "blk.{l} Q4_G32 expert gate_bytes ({}) must be 16-byte aligned",
             dt.gate_bytes(hs, exp_inter)
@@ -640,7 +636,6 @@ pub(crate) fn validate_aegon_dtype_dims(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_aegon_resident_decode(
     vk: &VkContext,
     pipes: &MoeSlotPipelines,
@@ -672,7 +667,7 @@ pub(crate) fn dispatch_aegon_resident_decode(
     } else {
         off_norm
     };
-    let glu_gx = (exp_inter_u + 3) / 4;
+    let glu_gx = exp_inter_u.div_ceil(4);
     for bkt in &res_layer.buckets {
         let fi = bkt.dtype.fmt_id() as usize;
         let lay = &layouts[fi];
@@ -721,7 +716,7 @@ pub(crate) fn dispatch_aegon_resident_decode(
     } else {
         off_moe_mid
     };
-    let down_gx = (hs_u + 3) / 4;
+    let down_gx = hs_u.div_ceil(4);
     for bkt in &res_layer.buckets {
         let fi = bkt.dtype.fmt_id() as usize;
         let lay = &layouts[fi];
@@ -773,7 +768,7 @@ pub(crate) fn dispatch_aegon_resident_decode(
             dst_off: off_o,
             batch: b_u,
         },
-        (hs_u + 63) / 64,
+        hs_u.div_ceil(64),
         b_u,
         1,
     )?;
@@ -784,7 +779,6 @@ pub(crate) fn dispatch_aegon_resident_decode(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_aegon_resident_prefill(
     vk: &VkContext,
     pipes: &MoeSlotPipelines,
@@ -817,8 +811,8 @@ pub(crate) fn dispatch_aegon_resident_prefill(
     } else {
         b_norm
     };
-    let glu_gx = (exp_inter_u + 3) / 4;
-    let gz = (b_u + 7) / 8;
+    let glu_gx = exp_inter_u.div_ceil(4);
+    let gz = b_u.div_ceil(8);
     for bkt in &res_layer.buckets {
         let fi = bkt.dtype.fmt_id() as usize;
         let lay = &layouts[fi];
@@ -864,7 +858,7 @@ pub(crate) fn dispatch_aegon_resident_prefill(
     } else {
         b_moe_mid
     };
-    let down_gx = (hs_u + 3) / 4;
+    let down_gx = hs_u.div_ceil(4);
     for bkt in &res_layer.buckets {
         let fi = bkt.dtype.fmt_id() as usize;
         let lay = &layouts[fi];
@@ -913,7 +907,7 @@ pub(crate) fn dispatch_aegon_resident_prefill(
             dst_off: b_o,
             batch: b_u,
         },
-        (hs_u + 63) / 64,
+        hs_u.div_ceil(64),
         b_u,
         1,
     )?;
@@ -965,7 +959,6 @@ pub(crate) struct Qwen35BoundedSessionState {
 }
 
 impl Qwen35BoundedSessionState {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         vk: Arc<VkContext>,
         weights: &WeightSource,
@@ -1235,7 +1228,6 @@ fn dot_f32_8(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-#[allow(clippy::too_many_arguments)]
 fn predict_sigmoid_bias_topk(
     hidden: &[f32],
     norm_weight: Option<&[f32]>,
@@ -1327,7 +1319,6 @@ pub(crate) fn pack_decode_buckets(
     buckets
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_bounded_decode_buckets(
     vk: &VkContext,
     pipes: &MoeSlotPipelines,
@@ -1352,7 +1343,7 @@ pub(crate) fn record_bounded_decode_buckets(
     if buckets.is_empty() {
         return Ok(());
     }
-    let glu_gx = (exp_inter_u + 3) / 4;
+    let glu_gx = exp_inter_u.div_ceil(4);
     for &(slab_idx, dt, rel_off, cnt) in buckets {
         let fi = dt.fmt_id() as usize;
         let lay = &layouts[fi];
@@ -1399,7 +1390,7 @@ pub(crate) fn record_bounded_decode_buckets(
         off_moe_mid
     };
 
-    let down_gx = (hs_u + 3) / 4;
+    let down_gx = hs_u.div_ceil(4);
     for &(slab_idx, dt, rel_off, cnt) in buckets {
         let fi = dt.fmt_id() as usize;
         let lay = &layouts[fi];
@@ -1446,7 +1437,6 @@ pub(crate) struct BoundedPrefillGroup {
     pub cnt: u32,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_bounded_prefill_groups(
     vk: &VkContext,
     pipes: &MoeSlotPipelines,
@@ -1522,11 +1512,11 @@ pub(crate) fn record_bounded_prefill_groups(
         }
     }
 
-    let glu_gx = (exp_inter_u + 3) / 4;
+    let glu_gx = exp_inter_u.div_ceil(4);
     for &(slab_idx, dt, rel_off, n_grps, max_m) in &buckets {
         let fi = dt.fmt_id() as usize;
         let lay = &layouts[fi];
-        let gz = (max_m + 7) / 8;
+        let gz = max_m.div_ceil(8);
         vk.dispatch(
             &pipes.glu[fi][3],
             &[
@@ -1576,12 +1566,12 @@ pub(crate) fn record_bounded_prefill_groups(
         b_moe_mid
     };
 
-    let down_gx = (hs_u + 3) / 4;
+    let down_gx = hs_u.div_ceil(4);
     for &(slab_idx, dt, rel_off, n_grps, max_m) in &buckets {
         let fi = dt.fmt_id() as usize;
         let lay = &layouts[fi];
         let d_base = lay.gate_words + lay.up_words;
-        let gz = (max_m + 7) / 8;
+        let gz = max_m.div_ceil(8);
         vk.dispatch(
             &pipes.down[fi][3],
             &[
@@ -1616,7 +1606,6 @@ pub(crate) fn record_bounded_prefill_groups(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_bounded_wave_and_run<F>(
     vk: &VkContext,
     weights: &WeightSource,
@@ -1842,8 +1831,8 @@ where
             let mut chunk_ready: Vec<(usize, usize, usize, ExpertDType)> =
                 Vec::with_capacity(chunk_gis.len() + if first_chunk { hit_ready.len() + pending_ready.len() } else { 0 });
             if first_chunk {
-                chunk_ready.extend(hit_ready.drain(..));
-                chunk_ready.extend(pending_ready.drain(..));
+                chunk_ready.append(&mut hit_ready);
+                chunk_ready.append(&mut pending_ready);
                 first_chunk = false;
             }
             for &gi in chunk_gis {

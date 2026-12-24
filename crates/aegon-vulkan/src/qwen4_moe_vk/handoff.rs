@@ -51,10 +51,10 @@ impl<'a> VkBufGuard<'a> {
 
 impl Drop for VkBufGuard<'_> {
     fn drop(&mut self) {
-        if let Some(b) = self.buf.take() {
-            if b.buffer != 0 {
-                self.vk.free_buffer(b);
-            }
+        if let Some(b) = self.buf.take()
+            && b.buffer != 0
+        {
+            self.vk.free_buffer(b);
         }
     }
 }
@@ -65,7 +65,7 @@ impl Qwen4MoeVulkanSession {
         let vk = &self.model.vk;
         let n_kv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
-        if hd % 64 != 0 {
+        if !hd.is_multiple_of(64) {
             return Err(format!(
                 "Qwen4 MoE Vulkan KV handoff requires head_dim % 64 == 0, got {hd}"
             ));
@@ -428,7 +428,7 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
         }
         let n_kv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
-        if hd % 64 != 0 {
+        if !hd.is_multiple_of(64) {
             return Err(format!(
                 "Qwen4 MoE Vulkan KV handoff requires head_dim % 64 == 0, got {hd}"
             ));

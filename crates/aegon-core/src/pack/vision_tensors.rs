@@ -48,7 +48,7 @@ pub(super) fn validate_vision_compat(
 }
 
 fn can_downcast_f32_to_f16(raw_f32: &[u8]) -> bool {
-    if raw_f32.is_empty() || raw_f32.len() % 4 != 0 {
+    if raw_f32.is_empty() || !raw_f32.len().is_multiple_of(4) {
         return false;
     }
     let mut max_abs = 0.0f32;

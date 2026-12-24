@@ -19,16 +19,16 @@ fn push_u32_or_list(v: &JsonValue, out: &mut Vec<u32>) {
 }
 
 fn check_unit_multiplier(root: &JsonValue, key: &str) -> Result<(), PackError> {
-    if let Some(v) = root.get(key) {
-        if !matches!(v, JsonValue::Null) {
-            let f = v.as_f64().ok_or_else(|| {
-                PackError::Format(format!("config.json '{key}' must be a number"))
-            })?;
-            if (f - 1.0).abs() > 1e-6 {
-                return Err(PackError::Format(format!(
-                    "unsupported {key}={f} (only 1.0 is supported)"
-                )));
-            }
+    if let Some(v) = root.get(key)
+        && !matches!(v, JsonValue::Null)
+    {
+        let f = v.as_f64().ok_or_else(|| {
+            PackError::Format(format!("config.json '{key}' must be a number"))
+        })?;
+        if (f - 1.0).abs() > 1e-6 {
+            return Err(PackError::Format(format!(
+                "unsupported {key}={f} (only 1.0 is supported)"
+            )));
         }
     }
     Ok(())
@@ -65,59 +65,58 @@ pub(super) fn parse_hf_gqa_dense_config(
         }
     }
 
-    if let Some(act) = root.get("hidden_act").and_then(JsonValue::as_str) {
-        if act != "silu" {
-            return Err(PackError::Format(format!(
-                "unsupported hidden_act='{act}' (only 'silu' is supported)"
-            )));
-        }
+    if let Some(act) = root.get("hidden_act").and_then(JsonValue::as_str)
+        && act != "silu"
+    {
+        return Err(PackError::Format(format!(
+            "unsupported hidden_act='{act}' (only 'silu' is supported)"
+        )));
     }
 
-    if !is_lfm3 {
-        if let Some(rp) = root.get("rope_parameters") {
-            if !matches!(rp, JsonValue::Null) {
-                let rt = rp
-                    .get("rope_type")
-                    .or_else(|| rp.get("type"))
-                    .and_then(JsonValue::as_str);
-                if let Some(rt) = rt {
-                    if rt != "default" {
-                        return Err(PackError::Format(format!(
-                            "unsupported rope_parameters.rope_type='{rt}' (only 'default' is supported)"
-                        )));
-                    }
-                }
-                if let Some(prf) = rp.get("partial_rotary_factor").and_then(JsonValue::as_f64) {
-                    if (prf - 1.0).abs() > 1e-6 {
-                        return Err(PackError::Format(format!(
-                            "unsupported rope_parameters.partial_rotary_factor={prf}"
-                        )));
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(rs) = root.get("rope_scaling") {
-        if !matches!(rs, JsonValue::Null) {
-            let rt = rs
+    if !is_lfm3
+        && let Some(rp) = root.get("rope_parameters")
+            && !matches!(rp, JsonValue::Null)
+        {
+            let rt = rp
                 .get("rope_type")
-                .or_else(|| rs.get("type"))
+                .or_else(|| rp.get("type"))
                 .and_then(JsonValue::as_str);
-            if rt != Some("default") {
+            if let Some(rt) = rt
+                && rt != "default"
+            {
                 return Err(PackError::Format(format!(
-                    "unsupported rope_scaling (rope_type={rt:?}, only null or 'default' is supported)"
+                    "unsupported rope_parameters.rope_type='{rt}' (only 'default' is supported)"
+                )));
+            }
+            if let Some(prf) = rp.get("partial_rotary_factor").and_then(JsonValue::as_f64)
+                && (prf - 1.0).abs() > 1e-6
+            {
+                return Err(PackError::Format(format!(
+                    "unsupported rope_parameters.partial_rotary_factor={prf}"
                 )));
             }
         }
-    }
 
-    if let Some(prf) = root.get("partial_rotary_factor").and_then(JsonValue::as_f64) {
-        if (prf - 1.0).abs() > 1e-6 {
+    if let Some(rs) = root.get("rope_scaling")
+        && !matches!(rs, JsonValue::Null)
+    {
+        let rt = rs
+            .get("rope_type")
+            .or_else(|| rs.get("type"))
+            .and_then(JsonValue::as_str);
+        if rt != Some("default") {
             return Err(PackError::Format(format!(
-                "unsupported partial_rotary_factor={prf} (only 1.0 is supported)"
+                "unsupported rope_scaling (rope_type={rt:?}, only null or 'default' is supported)"
             )));
         }
+    }
+
+    if let Some(prf) = root.get("partial_rotary_factor").and_then(JsonValue::as_f64)
+        && (prf - 1.0).abs() > 1e-6
+    {
+        return Err(PackError::Format(format!(
+            "unsupported partial_rotary_factor={prf} (only 1.0 is supported)"
+        )));
     }
 
     let req_usize = |k: &str| -> Result<usize, PackError> {
@@ -143,7 +142,7 @@ pub(super) fn parse_hf_gqa_dense_config(
         .get("head_dim")
         .and_then(JsonValue::as_usize)
         .unwrap_or(hidden_size / num_attention_heads);
-    if head_dim == 0 || head_dim % 2 != 0 {
+    if head_dim == 0 || !head_dim.is_multiple_of(2) {
         return Err(PackError::Format(format!("invalid head_dim={head_dim}")));
     }
 
@@ -163,12 +162,11 @@ pub(super) fn parse_hf_gqa_dense_config(
                 .get("rope_type")
                 .or_else(|| sub.get("type"))
                 .and_then(JsonValue::as_str)
+                && rt != "default"
             {
-                if rt != "default" {
-                    return Err(PackError::Format(format!(
-                        "unsupported lfm3 rope_parameters.{label}.rope_type='{rt}'"
-                    )));
-                }
+                return Err(PackError::Format(format!(
+                    "unsupported lfm3 rope_parameters.{label}.rope_type='{rt}'"
+                )));
             }
             let theta = sub
                 .get("rope_theta")
@@ -193,7 +191,7 @@ pub(super) fn parse_hf_gqa_dense_config(
             let rdim = (full_prf * head_dim as f64).round() as usize;
             if rdim == 0
                 || rdim > head_dim
-                || rdim % 2 != 0
+                || !rdim.is_multiple_of(2)
                 || ((rdim as f64 / head_dim as f64) - full_prf).abs() > 1e-6
             {
                 return Err(PackError::Format(format!(
@@ -336,12 +334,11 @@ pub(super) fn parse_hf_gqa_dense_config(
         if let Some(v) = root
             .get("norm_topk_prob")
             .filter(|v| !matches!(v, JsonValue::Null))
+            && v.as_bool() != Some(true)
         {
-            if v.as_bool() != Some(true) {
-                return Err(PackError::Format(
-                    "unsupported norm_topk_prob=false for minicpm5_moe (must be true)".into(),
-                ));
-            }
+            return Err(PackError::Format(
+                "unsupported norm_topk_prob=false for minicpm5_moe (must be true)".into(),
+            ));
         }
 
         let num_experts = root
@@ -409,12 +406,11 @@ pub(super) fn parse_hf_gqa_dense_config(
             if let Some(fk) = root
                 .get("first_k_dense_replace")
                 .and_then(JsonValue::as_usize)
+                && fk != first
             {
-                if fk != first {
-                    return Err(PackError::Format(format!(
-                        "first_k_dense_replace={fk} disagrees with mlp_layer_types (first sparse={first})"
-                    )));
-                }
+                return Err(PackError::Format(format!(
+                    "first_k_dense_replace={fk} disagrees with mlp_layer_types (first sparse={first})"
+                )));
             }
             first
         } else {
@@ -495,12 +491,11 @@ pub(super) fn parse_hf_gqa_dense_config(
         if let Some(v) = root
             .get("norm_topk_prob")
             .filter(|v| !matches!(v, JsonValue::Null))
+            && v.as_bool() != Some(true)
         {
-            if v.as_bool() != Some(true) {
-                return Err(PackError::Format(
-                    "unsupported norm_topk_prob=false for lfm2_moe (must be true)".into(),
-                ));
-            }
+            return Err(PackError::Format(
+                "unsupported norm_topk_prob=false for lfm2_moe (must be true)".into(),
+            ));
         }
         let num_experts = req_usize("num_experts")?;
         let top_k = req_usize("num_experts_per_tok")?;

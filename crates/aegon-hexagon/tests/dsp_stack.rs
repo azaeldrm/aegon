@@ -34,12 +34,11 @@ fn parse(dis: &str) -> HashMap<String, Func> {
             };
             f.frame = f.frame.max(bytes + 8);
         }
-        if line.contains("call") || line.contains("jump") {
-            if let Some((target, _)) = line.rsplit_once('<').and_then(|(_, t)| t.split_once('>')) {
-                if !target.contains('+') && target != cur {
-                    f.calls.insert(target.to_string());
-                }
-            }
+        if (line.contains("call") || line.contains("jump"))
+            && let Some((target, _)) = line.rsplit_once('<').and_then(|(_, t)| t.split_once('>'))
+            && !target.contains('+') && target != cur
+        {
+            f.calls.insert(target.to_string());
         }
     }
     funcs

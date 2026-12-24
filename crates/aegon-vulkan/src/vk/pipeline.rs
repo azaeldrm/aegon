@@ -189,7 +189,7 @@ impl VkContext {
         spec_u32: &[u32],
         pipe_flags: VkFlags,
     ) -> Result<VkPipelineObj, String> {
-        if spv.len() % 4 != 0 {
+        if !spv.len().is_multiple_of(4) {
             return Err(format!("SPIR-V byte length {} is not a multiple of 4", spv.len()));
         }
         let words: Vec<u32> = spv

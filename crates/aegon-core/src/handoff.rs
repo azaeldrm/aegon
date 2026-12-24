@@ -382,7 +382,7 @@ pub fn q8g32_to_f16_head_major(
     positions: std::ops::Range<usize>,
     out: &mut [u16],
 ) {
-    debug_assert!(hd % 64 == 0, "Q8_G32 KV needs head_dim % 64 == 0");
+    debug_assert!(hd.is_multiple_of(64), "Q8_G32 KV needs head_dim % 64 == 0");
     let kv_dim = n_kv * hd;
     let q8_stride = kv_dim / 4;
     let sc_stride = kv_dim / 64;
@@ -425,7 +425,7 @@ pub fn f16_head_major_to_q8g32(
     q8: &mut [u32],
     sc: &mut [u32],
 ) {
-    debug_assert!(hd % 64 == 0, "Q8_G32 KV needs head_dim % 64 == 0");
+    debug_assert!(hd.is_multiple_of(64), "Q8_G32 KV needs head_dim % 64 == 0");
     let kv_dim = n_kv * hd;
     let q8_stride = kv_dim / 4;
     let sc_stride = kv_dim / 64;
@@ -463,7 +463,6 @@ pub fn f16_head_major_to_q8g32(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn q8g32_slot_to_head_major(
     q8: &[u32],
     sc: &[u32],
@@ -498,7 +497,6 @@ pub fn q8g32_slot_to_head_major(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn q8g32_head_to_slot_major(
     q8_in: &[u8],
     sc_in: &[u16],

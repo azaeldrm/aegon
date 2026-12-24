@@ -104,7 +104,6 @@ pub fn predict_router_topk_with_scores(
     k
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn predict_router_topk_with_probs(
     hidden: &[f32],
     norm_weight: Option<&[f32]>,
@@ -1441,7 +1440,6 @@ pub fn try_promote_from_ram_tier(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub fn swap_or_demote_ram_tier(
     ram_tier: Option<&MoeRamTier>,
     old_key: ExpertKey,
@@ -1731,7 +1729,7 @@ fn execute_copy(job: &PrefetchJob, bounce: &mut AlignedBounceBuf) -> io::Result<
             if let Some(ref df) = file.direct {
                 let aligned = (*offset % 4096 == 0)
                     && (*len % 4096 == 0)
-                    && ((job.dst as usize) % 4096 == 0);
+                    && (job.dst as usize).is_multiple_of(4096);
                 if aligned && pread_exact(df, *offset, dst_slice).is_ok() {
                     return Ok(());
                 }
@@ -2320,7 +2318,7 @@ mod tests {
         expected_seg.extend_from_slice(s_a);
         expected_seg.extend_from_slice(s_b);
         expected_seg.extend_from_slice(s_c);
-        let dst1 = unsafe { slabs.as_mut_ptr().add(1 * slot_len) };
+        let dst1 = unsafe { slabs.as_mut_ptr().add(slot_len) };
         unsafe {
             pool.submit(PrefetchJob {
                 slot: 1,
@@ -3197,7 +3195,7 @@ mod tests {
         let num_slots = 4usize;
         let max_queued = num_slots + 1;
         let pool = Arc::new(PrefetchPool::new(num_slots, 1));
-        let src = vec![0x5Au8; 64];
+        let src = [0x5Au8; 64];
         let mut dsts = vec![vec![0u8; 64]; num_slots];
         let dst_ptrs: Vec<usize> = dsts.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
         let src_ptr = src.as_ptr() as usize;

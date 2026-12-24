@@ -326,7 +326,7 @@ pub(crate) fn run_miss_jobs_dio(
     }
     if non_direct_cnt >= 2 {
         let n_thr = non_direct_cnt.min(4);
-        let chunk = (n_misses + n_thr - 1) / n_thr;
+        let chunk = n_misses.div_ceil(n_thr);
         std::thread::scope(|s| -> Result<(), String> {
             let mut chunks = jobs.chunks(chunk);
             let first = chunks.next().unwrap();
@@ -388,7 +388,7 @@ pub(crate) fn run_miss_jobs_in_scope_dio<'scope, 'a>(
     }
     if non_direct_cnt >= 2 {
         let n_thr = non_direct_cnt.min(4);
-        let chunk = (n_misses + n_thr - 1) / n_thr;
+        let chunk = n_misses.div_ceil(n_thr);
         let mut chunks = jobs.chunks(chunk);
         let first = chunks.next().unwrap();
         let handles: Vec<_> = chunks
@@ -512,7 +512,7 @@ pub(crate) fn run_miss_jobs_opt_dio(
     }
     if non_direct_cnt >= 2 {
         let n_thr = non_direct_cnt.min(4);
-        let chunk = (jobs.len() + n_thr - 1) / n_thr;
+        let chunk = jobs.len().div_ceil(n_thr);
         std::thread::scope(|s| -> Result<(), String> {
             let mut chunks = jobs.chunks(chunk);
             let first = chunks.next().unwrap();
@@ -575,7 +575,7 @@ pub(crate) fn run_miss_jobs_opt_in_scope_dio<'scope, 'a>(
     }
     if non_direct_cnt >= 2 {
         let n_thr = non_direct_cnt.min(4);
-        let chunk = (jobs.len() + n_thr - 1) / n_thr;
+        let chunk = jobs.len().div_ceil(n_thr);
         let mut chunks = jobs.chunks(chunk);
         let first = chunks.next().unwrap();
         let handles: Vec<_> = chunks

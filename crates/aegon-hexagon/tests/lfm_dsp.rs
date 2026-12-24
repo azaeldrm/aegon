@@ -664,9 +664,7 @@ impl HvxEmuClient {
     }
 
     fn set_aux_tap(&mut self, cfg: &TestAuxTapCfg) {
-        let mut pdesc = TestQwen4PrefillDesc::default();
-        pdesc.op_code = 2;
-        pdesc.flags = 6;
+        let pdesc = TestQwen4PrefillDesc { op_code: 2, flags: 6, ..Default::default() };
         let (rc, _) = self.invoke(16, &[as_bytes(&pdesc), as_bytes(cfg)], &[4]);
         assert_eq!(rc, 0, "set_aux_tap failed rc={rc}");
     }
@@ -1152,7 +1150,7 @@ fn build_lfm3_real_3layer_slab(ws: &WeightSource, max_ctx: usize) -> Lfm3RealSla
             let (o, s) = pack_q4_striped_into(ws, &mut slab_bytes, &format!("{p}.shortconv.in_proj.weight"), 3 * hs, hs);
             d.qkv_qs_off = o;
             d.qkv_sc_off = s;
-            d.mat_dtypes |= 1u32 << (MAT_STRIPE_BIT_BASE + 0);
+            d.mat_dtypes |= 1u32 << MAT_STRIPE_BIT_BASE;
 
             let (o, s) = pack_q4_striped_into(ws, &mut slab_bytes, &format!("{p}.shortconv.out_proj.weight"), hs, hs);
             d.ssm_out_qs_off = o;
@@ -1191,7 +1189,7 @@ fn build_lfm3_real_3layer_slab(ws: &WeightSource, max_ctx: usize) -> Lfm3RealSla
 
             let (o, s) = pack_q4_striped_into(ws, &mut slab_bytes, &format!("{p}.attn_q.weight"), q_dim, hs);
             d.q_qs_off = o; d.q_sc_off = s;
-            d.mat_dtypes |= 1u32 << (MAT_STRIPE_BIT_BASE + 0);
+            d.mat_dtypes |= 1u32 << MAT_STRIPE_BIT_BASE;
             let (o, s) = pack_q4_striped_into(ws, &mut slab_bytes, &format!("{p}.attn_k.weight"), kv_dim, hs);
             d.k_qs_off = o; d.k_sc_off = s;
             d.mat_dtypes |= 1u32 << (MAT_STRIPE_BIT_BASE + 1);
@@ -1814,7 +1812,7 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         ..Default::default()
     };
     let (o, s) = pack_q4_striped_into(&ws, &mut dense_slab, "blk.0.shortconv.in_proj.weight", 3 * hs, hs);
-    l0d.qkv_qs_off = o; l0d.qkv_sc_off = s; l0d.mat_dtypes |= 1u32 << (MAT_STRIPE_BIT_BASE + 0);
+    l0d.qkv_qs_off = o; l0d.qkv_sc_off = s; l0d.mat_dtypes |= 1u32 << MAT_STRIPE_BIT_BASE;
     let (o, s) = pack_q4_striped_into(&ws, &mut dense_slab, "blk.0.shortconv.out_proj.weight", hs, hs);
     l0d.ssm_out_qs_off = o; l0d.ssm_out_sc_off = s; l0d.mat_dtypes |= 1u32 << (MAT_STRIPE_BIT_BASE + 3);
     l0d.ssm_conv1d_off = pack_f32_into(
@@ -1892,7 +1890,7 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
         d.hc_ffn_norm_off = pack_f32_into(slab, &ws.read_f32_vec(&format!("{p}.post_attention_norm.weight")).unwrap());
         if is_sc {
             let (o, s) = pack_q4_striped_into(&ws, slab, &format!("{p}.shortconv.in_proj.weight"), 3 * hs, hs);
-            d.qkv_gate_qs_off = o; d.qkv_gate_sc_off = s; d.mat_dtypes |= 1u32 << (MAT_STRIPE_BIT_BASE + 0);
+            d.qkv_gate_qs_off = o; d.qkv_gate_sc_off = s; d.mat_dtypes |= 1u32 << MAT_STRIPE_BIT_BASE;
             let (o, s) = pack_q4_striped_into(&ws, slab, &format!("{p}.shortconv.out_proj.weight"), hs, hs);
             d.ssm_out_qs_off = o; d.ssm_out_sc_off = s; d.mat_dtypes |= 1u32 << (MAT_STRIPE_BIT_BASE + 3);
             d.ssm_conv1d_off = pack_f32_into(
@@ -1903,7 +1901,7 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
             d.q_norm_off = pack_f32_into(slab, &ws.read_f32_vec(&format!("{p}.attn_q_norm.weight")).unwrap());
             d.k_norm_off = pack_f32_into(slab, &ws.read_f32_vec(&format!("{p}.attn_k_norm.weight")).unwrap());
             let (o, s) = pack_q4_striped_into(&ws, slab, &format!("{p}.attn_q.weight"), q_dim, hs);
-            d.q_qs_off = o; d.q_sc_off = s; d.mat_dtypes |= 1u32 << (MAT_STRIPE_BIT_BASE + 0);
+            d.q_qs_off = o; d.q_sc_off = s; d.mat_dtypes |= 1u32 << MAT_STRIPE_BIT_BASE;
             let (o, s) = pack_q4_striped_into(&ws, slab, &format!("{p}.attn_k.weight"), kv_dim, hs);
             d.k_qs_off = o; d.k_sc_off = s; d.mat_dtypes |= 1u32 << (MAT_STRIPE_BIT_BASE + 1);
             let (o, s) = pack_q4_striped_into(&ws, slab, &format!("{p}.attn_v.weight"), kv_dim, hs);
@@ -2647,9 +2645,7 @@ fn test_aux_tap_multi_session_isolation_dsp() {
 
     let send_cfg = |emu: &mut HvxEmuClient, count: &mut usize, cfg: &AegonAuxTapCfg| -> Result<(), String> {
         *count += 1;
-        let mut pdesc = TestQwen4PrefillDesc::default();
-        pdesc.op_code = 2;
-        pdesc.flags = 6;
+        let pdesc = TestQwen4PrefillDesc { op_code: 2, flags: 6, ..Default::default() };
         let (rc, _) = emu.invoke(16, &[as_bytes(&pdesc), as_bytes(cfg)], &[4]);
         if rc != 0 {
             Err(format!("set_aux_tap failed rc={rc}"))

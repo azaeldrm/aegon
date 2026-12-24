@@ -387,7 +387,7 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
     assert_eq!(pf_slice.len(), win * spec.hidden_size);
 
     let cos_pf = cosine_sim(&vk_pf.logits, &prompt_logits_seq);
-    if !(cos_pf > 0.995) {
+    if cos_pf.is_nan() || cos_pf <= 0.995 {
         eprintln!(
             "[DIAG {}] pf_logits[..8]={:?}\n  seq_logits[..8]={:?}\n  pf_hidden[..8]={:?}",
             spec.name,
@@ -739,8 +739,8 @@ fn run_real_model_oracle(model_path: &str, ref_prefix: &str, label: &str) {
         let cpu_len_cap = if vk_model.cfg.hidden_size >= 4096 { 16 } else { 64 };
         let mut cos_cpu_str = String::from("n/a");
         let mut cos_cpu_bf16_str = String::from("n/a");
-        if ids.len() <= cpu_len_cap {
-            if let Some(cpu_logits) = get_or_compute_qwen35_cpu_logits(
+        if ids.len() <= cpu_len_cap
+            && let Some(cpu_logits) = get_or_compute_qwen35_cpu_logits(
                 mp,
                 label,
                 case,
@@ -776,7 +776,6 @@ fn run_real_model_oracle(model_path: &str, ref_prefix: &str, label: &str) {
                     "[{label} {case}] batched GPU vs CPU cosine too low: {cos_cpu:.6}"
                 );
             }
-        }
 
         let match_prefix = vk_gen.iter().zip(ref_greedy.iter()).take_while(|(a, b)| a == b).count();
         eprintln!(

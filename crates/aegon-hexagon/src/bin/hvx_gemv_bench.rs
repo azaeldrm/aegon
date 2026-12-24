@@ -448,7 +448,7 @@ fn cpu_glu_act(g: f32, u: f32, is_silu: bool) -> f32 {
     if is_silu {
         (g / (1.0f32 + (-g).exp())) * u
     } else {
-        let inner = 0.7978845608f32 * (g + 0.044715f32 * g * g * g);
+        let inner = 0.797_884_6_f32 * (g + 0.044715f32 * g * g * g);
         0.5f32 * g * (1.0f32 + inner.tanh()) * u
     }
 }
@@ -2289,10 +2289,10 @@ fn run_q4_stripe_bench_suite(
     println!("  (interleaved old vs new {mode_tag}, median of {repeats} repeats, bit-exact vs old B=1)");
 
     for &(label, rows, cols) in shapes {
-        if let Some(flt) = shape_filter {
-            if !label.contains(flt) {
-                continue;
-            }
+        if let Some(flt) = shape_filter
+            && !label.contains(flt)
+        {
+            continue;
         }
         let sc_off = q4_g32_scales_offset(rows, cols);
         let total = q4_g32_total_bytes(rows, cols);
@@ -2529,10 +2529,10 @@ fn run_q3_stripe_bench_suite(
     println!("  (interleaved old Method 19 vs new Method 30 subop=1, median of {repeats} repeats, bit-exact vs old B=1)");
 
     for &(label, rows, cols) in shapes {
-        if let Some(flt) = shape_filter {
-            if !label.contains(flt) {
-                continue;
-            }
+        if let Some(flt) = shape_filter
+            && !label.contains(flt)
+        {
+            continue;
         }
         let hi1_off = q3_g32_hi1_offset(rows, cols);
         let sc_off = q3_g32_scales_offset(rows, cols);
@@ -2752,10 +2752,10 @@ fn run_glu_stripe_bench_suite(
     println!("  (interleaved legacy vs striped fused gate+up+GLU+quant, median of {repeats} repeats, 0-bit exact on quantized dst)");
 
     for &(label, rows, cols, is_silu, dst_dtype, dst_had) in shapes {
-        if let Some(flt) = shape_filter {
-            if !label.contains(flt) {
-                continue;
-            }
+        if let Some(flt) = shape_filter
+            && !label.contains(flt)
+        {
+            continue;
         }
         let hi1_off = if is_q3 { q3_g32_hi1_offset(rows, cols) } else { 0 };
         let sc_off = if is_q3 { q3_g32_scales_offset(rows, cols) } else { q4_g32_scales_offset(rows, cols) };
@@ -2957,10 +2957,10 @@ fn run_prefill_stripe_bench_suite(
     println!("  (interleaved legacy vs striped, median of {repeats} repeats, 0-bit exact vs old B=1)");
 
     for &(label, rows, cols) in shapes {
-        if let Some(flt) = shape_filter {
-            if !label.contains(flt) {
-                continue;
-            }
+        if let Some(flt) = shape_filter
+            && !label.contains(flt)
+        {
+            continue;
         }
         let hi1_off = if is_q3 { q3_g32_hi1_offset(rows, cols) } else { 0 };
         let sc_off = if is_q3 { q3_g32_scales_offset(rows, cols) } else { q4_g32_scales_offset(rows, cols) };
@@ -3610,7 +3610,7 @@ fn run_q8_gate_bench_suite(
 
     for (si, sh) in shapes.iter().enumerate() {
         let (sc_off, _total, stride, wbytes) = q8_g32_layout(sh.rows, sh.cols);
-        let mut num_pool = (MIN_POOL_BYTES + stride - 1) / stride;
+        let mut num_pool = MIN_POOL_BYTES.div_ceil(stride);
         if num_pool < 4 {
             num_pool = 4;
         }
@@ -3826,7 +3826,7 @@ fn run_q8_gate_bench_suite(
     println!("\n--- Part 2c: Activation Q8 Quantization Overhead Probe (quant_each=1 - quant_each=0) ---");
     for &(label, rows, cols) in &[("quant_256", 2048usize, 256usize), ("quant_2048", 2048usize, 2048usize)] {
         let (sc_off, _t, stride, _) = q8_g32_layout(rows, cols);
-        let num_pool = ((MIN_POOL_BYTES + stride - 1) / stride).max(4);
+        let num_pool = MIN_POOL_BYTES.div_ceil(stride).max(4);
         let mut pool = MappedRpcBuf::alloc(rpc, handle, num_pool * stride)?;
         fill_q8_matrix_blob(&mut pool.as_mut_slice()[0..stride], rows, cols, 0xD400, &scale_lut, false);
         pool.sync_to_dsp(handle)?;
@@ -3941,7 +3941,7 @@ fn cpu_q4_g32_gemm_f64_ref(
         .unwrap_or(4);
     let mut out = vec![0.0f64; batch * rows];
 
-    let chunk_rows = (rows + n_threads - 1) / n_threads;
+    let chunk_rows = rows.div_ceil(n_threads);
     let partials: Vec<(usize, Vec<f64>)> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for tid in 0..n_threads {
@@ -4052,10 +4052,10 @@ fn run_hmx_bench_suite(
     );
 
     for &(label, rows, cols) in SHAPES {
-        if let Some(flt) = shape_filter {
-            if !label.contains(flt) {
-                continue;
-            }
+        if let Some(flt) = shape_filter
+            && !label.contains(flt)
+        {
+            continue;
         }
         let sc_off = q4_g32_scales_offset(rows, cols);
         let total = q4_g32_total_bytes(rows, cols);
@@ -5397,7 +5397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let a = if is_silu {
                 g / (1.0 + (-g).exp())
             } else {
-                const SQRT_2_OVER_PI: f32 = 0.7978845608;
+                const SQRT_2_OVER_PI: f32 = 0.797_884_6;
                 0.5 * g * (1.0 + (SQRT_2_OVER_PI * (g + 0.044715 * g * g * g)).tanh())
             };
             act_ref[i] = a * up_ref[i];

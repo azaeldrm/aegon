@@ -824,13 +824,13 @@ impl Qwen35MtpDspDrafter {
             RemoteArg {
                 buf: RemoteBuf {
                     pv: tokens.as_ptr() as *mut c_void,
-                    n_len: n * std::mem::size_of::<u32>(),
+                    n_len: std::mem::size_of_val(tokens),
                 },
             },
             RemoteArg {
                 buf: RemoteBuf {
                     pv: hiddens.as_ptr() as *mut c_void,
-                    n_len: hiddens.len() * std::mem::size_of::<f32>(),
+                    n_len: std::mem::size_of_val(hiddens),
                 },
             },
             RemoteArg {
