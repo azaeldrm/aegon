@@ -135,6 +135,9 @@ pub fn estimate_pack_plan(input: &Path, opts: &PackOptions) -> Result<PackPlanEs
         let cfg_root = parse_json(&raw_cfg_bytes).map_err(PackError::Format)?;
         if HfSafetensorsSource::detect_qwen_hf_arch(&cfg_root).is_none() {
             let model_type = cfg_root.get("model_type").and_then(JsonValue::as_str);
+            if model_type == Some("dory2") {
+                return estimate_hf_dory2_plan(input, &cfg_root, opts);
+            }
             if matches!(
                 model_type,
                 Some(

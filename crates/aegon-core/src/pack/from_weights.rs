@@ -99,6 +99,11 @@ pub(super) fn pack_from_weight_source(
                 "GQA dense models are packed from their Hugging Face safetensors folder".into(),
             ));
         }
+        ModelArch::Dory2 => {
+            return Err(PackError::Format(
+                "Dory2 models are packed from their Hugging Face safetensors folder".into(),
+            ));
+        }
         ModelArch::Gemma4 => {
             let cfg = w.load_gemma4_config().map_err(PackError::Format)?;
             let vision_plan = match vision {

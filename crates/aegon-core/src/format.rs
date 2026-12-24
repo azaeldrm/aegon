@@ -16,6 +16,7 @@ pub enum ArchId {
     QwenDense = 2,
     QwenMoE = 3,
     GqaDense = 4,
+    Dory2 = 5,
 }
 
 impl ArchId {
@@ -25,6 +26,7 @@ impl ArchId {
             2 => Ok(Self::QwenDense),
             3 => Ok(Self::QwenMoE),
             4 => Ok(Self::GqaDense),
+            5 => Ok(Self::Dory2),
             _ => Err(format!("unknown ArchId {v}")),
         }
     }
@@ -1408,18 +1410,25 @@ mod tests {
         assert_eq!(dec.tensor_table_offset, hdr.tensor_table_offset);
         assert_eq!(dec.tensor_count, hdr.tensor_count);
 
-        for a in [ArchId::Gemma4Text, ArchId::QwenDense, ArchId::QwenMoE, ArchId::GqaDense] {
+        for a in [
+            ArchId::Gemma4Text,
+            ArchId::QwenDense,
+            ArchId::QwenMoE,
+            ArchId::GqaDense,
+            ArchId::Dory2,
+        ] {
             let expected = match a {
                 ArchId::Gemma4Text => 1,
                 ArchId::QwenDense => 2,
                 ArchId::QwenMoE => 3,
                 ArchId::GqaDense => 4,
+                ArchId::Dory2 => 5,
             };
             assert_eq!(a as u32, expected);
             assert_eq!(ArchId::from_u32(expected).unwrap(), a);
         }
         assert!(ArchId::from_u32(0).is_err());
-        assert!(ArchId::from_u32(5).is_err());
+        assert!(ArchId::from_u32(6).is_err());
 
         for d in [
             DType::F32,

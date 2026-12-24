@@ -39,6 +39,7 @@ object HistoryTrimmer {
     ChatTemplateFamily.LFM3,
     ChatTemplateFamily.MINICPM5,
     ChatTemplateFamily.GRANITE4,
+    ChatTemplateFamily.DORY2,
     ChatTemplateFamily.CHATML,
     -> DEFAULT_IMAGE_TOKENS
   }
@@ -50,6 +51,7 @@ object HistoryTrimmer {
     ChatTemplateFamily.LFM3,
     ChatTemplateFamily.MINICPM5,
     ChatTemplateFamily.GRANITE4,
+    ChatTemplateFamily.DORY2,
     ChatTemplateFamily.CHATML,
     -> QWEN_IMAGE_TOKENS
   }

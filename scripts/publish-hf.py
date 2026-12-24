@@ -36,6 +36,7 @@ ARCH_IDS = {
     2: "QwenDense",
     3: "QwenMoE",
     4: "GqaDense",
+    5: "Dory2",
 }
 
 DTYPES = {

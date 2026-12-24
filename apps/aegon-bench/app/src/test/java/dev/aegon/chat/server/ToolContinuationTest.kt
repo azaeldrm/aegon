@@ -85,7 +85,7 @@ class ToolContinuationTest {
           append("</function>\n</tool_call>")
         }
       }
-      ChatTemplateFamily.GRANITE4 -> buildString {
+      ChatTemplateFamily.GRANITE4, ChatTemplateFamily.DORY2 -> buildString {
         append(answer.content)
         append('\n')
         for (tc in answer.toolCalls) {

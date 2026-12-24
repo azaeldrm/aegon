@@ -26,7 +26,7 @@ pub(super) fn validate_vision_compat(
     let expected = match text_arch {
         ModelArch::Gemma4 => VisionArch::Gemma4,
         ModelArch::Qwen35 => VisionArch::Qwen35,
-        ModelArch::Qwen4Moe | ModelArch::GqaDense => {
+        ModelArch::Qwen4Moe | ModelArch::GqaDense | ModelArch::Dory2 => {
             return Err(PackError::Format(
                 "vision encoder packing is only supported for Gemma 4 and Qwen3.5 text models".into(),
             ));

@@ -19,6 +19,8 @@ class ChatTemplateTest {
     assertEquals(ChatTemplateFamily.MINICPM5, ChatTemplate.detect("MiniCPM5-2B-q4.aegon"))
     assertEquals(ChatTemplateFamily.GRANITE4, ChatTemplate.detect("granite-4.2-3b-q4.aegon"))
     assertEquals(ChatTemplateFamily.GRANITE4, ChatTemplate.detect("granite-4.2-8b-q4.aegon"))
+    assertEquals(ChatTemplateFamily.DORY2, ChatTemplate.detect("nemotron-dory2-4b-q4.aegon"))
+    assertEquals(ChatTemplateFamily.DORY2, ChatTemplate.detect("dory-2-4b.aegon"))
     assertEquals(ChatTemplateFamily.CHATML, ChatTemplate.detect("Llama-3.2-3B-Instruct-Q4_K_M.gguf"))
     assertEquals(ChatTemplateFamily.CHATML, ChatTemplate.detect(null))
     assertEquals(ChatTemplateFamily.CHATML, ChatTemplate.detect(""))
@@ -206,6 +208,62 @@ class ChatTemplateTest {
     assertEquals(
       "<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think></think>",
       ChatTemplate.formatIncrementalTurn("Next", FormatChatOptions(modelPath = "granite-4.2-3b-q4.aegon")),
+    )
+  }
+
+  @Test
+  fun formatsDory2SingleAndMultiTurnMatchingJinja() {
+    val single = listOf(ChatMessage(ChatRole.USER, "Hello"))
+    assertEquals(
+      "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      ChatTemplate.format(single, template = ChatTemplateFamily.DORY2, enableThinking = false),
+    )
+    assertEquals(
+      "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
+      ChatTemplate.format(single, template = ChatTemplateFamily.DORY2, enableThinking = true),
+    )
+
+    val withSys = listOf(
+      ChatMessage(ChatRole.SYSTEM, "Be brief."),
+      ChatMessage(ChatRole.USER, "Hello"),
+    )
+    assertEquals(
+      "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      ChatTemplate.format(withSys, template = ChatTemplateFamily.DORY2, enableThinking = false),
+    )
+
+    val multi = listOf(
+      ChatMessage(ChatRole.SYSTEM, "Math."),
+      ChatMessage(ChatRole.USER, "2+2?"),
+      ChatMessage(ChatRole.ASSISTANT, "<think>\n2 plus 2 is 4.\n</think>\n4"),
+      ChatMessage(ChatRole.USER, "And +1?"),
+    )
+    assertEquals(
+      "<|im_start|>system\nMath.<|im_end|>\n" +
+        "<|im_start|>user\n2+2?<|im_end|>\n" +
+        "<|im_start|>assistant\n<think></think>\n4<|im_end|>\n" +
+        "<|im_start|>user\nAnd +1?<|im_end|>\n" +
+        "<|im_start|>assistant\n<think>\n",
+      ChatTemplate.format(multi, template = ChatTemplateFamily.DORY2, enableThinking = true),
+    )
+
+    val multiPlain = listOf(
+      ChatMessage(ChatRole.USER, "Hi"),
+      ChatMessage(ChatRole.ASSISTANT, "Hello!"),
+      ChatMessage(ChatRole.USER, "How are you?"),
+    )
+    assertEquals(
+      "<|im_start|>system\n<|im_end|>\n" +
+        "<|im_start|>user\nHi<|im_end|>\n" +
+        "<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n" +
+        "<|im_start|>user\nHow are you?<|im_end|>\n" +
+        "<|im_start|>assistant\n<think></think>",
+      ChatTemplate.format(multiPlain, template = ChatTemplateFamily.DORY2, enableThinking = false),
+    )
+
+    assertEquals(
+      "<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      ChatTemplate.formatIncrementalTurn("Next", FormatChatOptions(template = ChatTemplateFamily.DORY2)),
     )
   }
 }

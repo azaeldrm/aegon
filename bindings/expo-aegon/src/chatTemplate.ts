@@ -13,6 +13,7 @@ export type ChatTemplateFamily =
   | 'lfm3'
   | 'minicpm5'
   | 'granite4'
+  | 'dory2'
   | 'chatml';
 
 export interface FormatChatOptions {
@@ -52,6 +53,9 @@ export function detectChatTemplate(
   if (lower.includes('granite')) {
     return 'granite4';
   }
+  if (lower.includes('dory2') || lower.includes('dory-2') || lower.includes('dory_2')) {
+    return 'dory2';
+  }
   return 'chatml';
 }
 
@@ -78,6 +82,45 @@ export function formatChatMessages(
       }
     }
     out += '<|turn>model\n';
+    return out;
+  }
+
+  if (family === 'dory2') {
+    const hasLeadingSystem = messages.length > 0 && messages[0].role === 'system';
+    const systemMessage = hasLeadingSystem ? messages[0].content : '';
+    const loopMessages = hasLeadingSystem ? messages.slice(1) : messages;
+    let lastUserIdx = -1;
+    for (let i = 0; i < loopMessages.length; i++) {
+      if (loopMessages[i].role === 'user') {
+        lastUserIdx = i;
+      }
+    }
+    let out = `<|im_start|>system\n${systemMessage}<|im_end|>\n`;
+    for (let i = 0; i < loopMessages.length; i++) {
+      const msg = loopMessages[i];
+      if (msg.role === 'assistant') {
+        const raw = msg.content;
+        const content =
+          !raw.includes('<think>') && !raw.includes('</think>')
+            ? `<think></think>${raw}`
+            : raw;
+        let rendered: string;
+        if (i < lastUserIdx) {
+          const stripped =
+            content.includes('<think>') && content.includes('</think>')
+              ? `<think></think>${content.slice(content.lastIndexOf('</think>') + '</think>'.length)}`
+              : content;
+          rendered = stripped.trim();
+        } else {
+          rendered = content.trim();
+        }
+        out += `<|im_start|>assistant\n${rendered}<|im_end|>\n`;
+      } else {
+        out += `<|im_start|>${msg.role}\n${msg.content}<|im_end|>\n`;
+      }
+    }
+    out += '<|im_start|>assistant\n';
+    out += enableThinking ? '<think>\n' : '<think></think>';
     return out;
   }
 

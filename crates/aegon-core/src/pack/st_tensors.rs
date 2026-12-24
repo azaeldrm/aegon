@@ -838,9 +838,7 @@ pub(super) fn pack_q4_rowpacked_streaming_info(
     let row_out_bytes = q4_row_stride_bytes(cols);
     let chunk_rows = (64 * 1024 * 1024 / row_in_bytes.max(1)).clamp(64, 4096);
     let alloc_rows = chunk_rows.min(rows.max(1));
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let n_threads = pack_thread_count().min(alloc_rows.max(1));
 
     let tidx = writer
         .begin_streaming_tensor(dst_name, DType::Q4G32, &info.shape)

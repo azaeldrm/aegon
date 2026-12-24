@@ -20,6 +20,9 @@ pub(super) fn pack_from_safetensors_dir(
         })?;
         return pack_from_weight_source(w, model_dir, vision, out_path, opts, tracker);
     }
+    if cfg_root.get("model_type").and_then(JsonValue::as_str) == Some("dory2") {
+        return pack_from_hf_dory2(model_dir, &cfg_root, vision, out_path, opts, tracker);
+    }
     if matches!(
         cfg_root.get("model_type").and_then(JsonValue::as_str),
         Some("llama" | "granite" | "minicpm5_moe" | "lfm3" | "lfm2_moe")

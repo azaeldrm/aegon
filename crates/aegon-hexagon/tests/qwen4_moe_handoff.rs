@@ -786,6 +786,9 @@ fn qwen4_moe_max_hexagon_ctx_and_all_models_table() {
                 }
                 eprintln!("| {name} | Qwen4Moe | {bpt_fp} B/tok (F32) | {bpt_q8} B/tok (Q8) | fp={c_fp:?} | q8={c_q8:?} | lm_fp={lm_fp:?}, lm_q8={lm_q8:?} | {} |", parts.join(", "));
             }
+            ModelArch::Dory2 => {
+                eprintln!("| {name} | Dory2 | not supported yet |");
+            }
         }
     }
 }

@@ -304,5 +304,6 @@ private fun templateLabel(family: ChatTemplateFamily): String = when (family) {
   ChatTemplateFamily.LFM3 -> "LFM3"
   ChatTemplateFamily.MINICPM5 -> "MiniCPM5"
   ChatTemplateFamily.GRANITE4 -> "Granite 4.2"
+  ChatTemplateFamily.DORY2 -> "Dory2"
   ChatTemplateFamily.CHATML -> "ChatML"
 }

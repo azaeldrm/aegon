@@ -163,6 +163,11 @@ class AegonHeaderReaderTest {
       """{"vocab_size":100352}""",
       archId = AegonHeaderReader.ARCH_GQA_DENSE,
     )
+    val renamedDory2 = writeAegonFile(
+      File(tempFolder.root, "model-g.aegon"),
+      """{"vocab_size":131072}""",
+      archId = AegonHeaderReader.ARCH_DORY2,
+    )
     val genericGqa = writeAegonFile(
       File(tempFolder.root, "custom-llama.aegon"),
       """{"vocab_size":32000}""",
@@ -178,6 +183,7 @@ class AegonHeaderReaderTest {
     assertEquals(ChatTemplateFamily.LFM3, ChatTemplate.detect(renamedLfm3))
     assertEquals(ChatTemplateFamily.MINICPM5, ChatTemplate.detect(renamedMiniCpm2B))
     assertEquals(ChatTemplateFamily.GRANITE4, ChatTemplate.detect(renamedGranite))
+    assertEquals(ChatTemplateFamily.DORY2, ChatTemplate.detect(renamedDory2))
     assertNull(AegonHeaderReader.detectTemplateFamily(genericGqa))
     assertEquals(ChatTemplateFamily.CHATML, ChatTemplate.detect(genericGqa))
     assertEquals(ChatTemplateFamily.GEMMA4, ChatTemplate.detect(nonAegonGemma))

@@ -27,6 +27,7 @@ object AegonHeaderReader {
   const val ARCH_QWEN_DENSE = 2
   const val ARCH_QWEN_MOE = 3
   const val ARCH_GQA_DENSE = 4
+  const val ARCH_DORY2 = 5
 
   private const val MINICPM5_VOCAB_SIZE = 130_560
   private const val GRANITE4_VOCAB_SIZE = 100_352
@@ -61,6 +62,7 @@ object AegonHeaderReader {
           else -> null
         }
       }
+      ARCH_DORY2 -> ChatTemplateFamily.DORY2
       else -> null
     }
   }

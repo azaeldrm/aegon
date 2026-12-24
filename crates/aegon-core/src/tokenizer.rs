@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use crate::dory2_unicode::{Dory2CharCat, dory2_char_cat};
 use crate::json::{JsonValue, parse_json};
 
 const TOK_MAGIC: [u8; 8] = *b"AEGTOK1\0";
@@ -12,6 +13,8 @@ const REGEX_CL100K_BASE: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const REGEX_QWEN35_4: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const REGEX_DORY2: &str =
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreTokenizer {
@@ -21,6 +24,7 @@ pub enum PreTokenizer {
     ByteLevelCl100kNum3 = 2,
     ByteLevelCl100k = 3,
     ByteLevelCl100kBase = 4,
+    ByteLevelDory2 = 5,
 }
 
 impl PreTokenizer {
@@ -32,6 +36,7 @@ impl PreTokenizer {
             Self::ByteLevelCl100kNum3 => 2,
             Self::ByteLevelCl100k => 3,
             Self::ByteLevelCl100kBase => 4,
+            Self::ByteLevelDory2 => 5,
         }
     }
 
@@ -45,6 +50,7 @@ impl PreTokenizer {
             2 => Self::ByteLevelCl100kNum3,
             3 => Self::ByteLevelCl100k,
             4 => Self::ByteLevelCl100kBase,
+            5 => Self::ByteLevelDory2,
             _ => Self::LegacyQwenGpt2,
         }
     }
@@ -61,6 +67,7 @@ const _: () = {
         PreTokenizer::ByteLevelCl100kNum3,
         PreTokenizer::ByteLevelCl100k,
         PreTokenizer::ByteLevelCl100kBase,
+        PreTokenizer::ByteLevelDory2,
     ];
     let mut i = 0;
     while i < byte_level.len() {
@@ -445,6 +452,15 @@ fn detect_hf_pre_tokenizer(root: &JsonValue) -> Result<PreTokenizer, String> {
                         PreTokenizer::ByteLevelCl100k
                     });
                 }
+                if r0 == REGEX_DORY2 {
+                    if !matches!(root.get("normalizer"), None | Some(JsonValue::Null)) {
+                        return Err(
+                            "unsupported non-null normalizer with Dory2 ByteLevel pre_tokenizer"
+                                .into(),
+                        );
+                    }
+                    return Ok(PreTokenizer::ByteLevelDory2);
+                }
                 return Err(format!("unsupported Sequence Split regex: {r0:?}"));
             }
             Err(format!(
@@ -620,6 +636,199 @@ fn split_cl100k_regex<'a>(seg: &'a str, max_digits: usize, emit: impl FnMut(&'a 
 
 fn split_qwen35_regex<'a>(seg: &'a str, emit: impl FnMut(&'a str)) {
     split_cl100k_with(seg, 1, is_unicode_letter_or_mark, emit);
+}
+
+#[inline]
+fn is_dory2_l(cat: Dory2CharCat) -> bool {
+    matches!(cat, Dory2CharCat::LuLt | Dory2CharCat::Ll | Dory2CharCat::LmLo)
+}
+
+#[inline]
+fn is_dory2_u(cat: Dory2CharCat) -> bool {
+    matches!(cat, Dory2CharCat::LuLt | Dory2CharCat::LmLo | Dory2CharCat::Mark)
+}
+
+#[inline]
+fn is_dory2_w(cat: Dory2CharCat) -> bool {
+    matches!(cat, Dory2CharCat::Ll | Dory2CharCat::LmLo | Dory2CharCat::Mark)
+}
+
+#[inline]
+fn is_dory2_prefix(c: char, cat: Dory2CharCat) -> bool {
+    c != '\r' && c != '\n' && !is_dory2_l(cat) && cat != Dory2CharCat::Number
+}
+
+#[inline]
+fn is_dory2_punct(c: char, cat: Dory2CharCat) -> bool {
+    !is_unicode_ws(c) && !is_dory2_l(cat) && cat != Dory2CharCat::Number
+}
+
+fn dory2_match_u_star_w_plus(seg: &str, start: usize) -> Option<usize> {
+    let len = seg.len();
+    let mut j = start;
+    let mut last_w_end: Option<usize> = None;
+    while j < len {
+        let c = seg[j..].chars().next().unwrap();
+        let cat = dory2_char_cat(c);
+        if is_dory2_u(cat) {
+            j += c.len_utf8();
+            if is_dory2_w(cat) {
+                last_w_end = Some(j);
+            }
+        } else {
+            break;
+        }
+    }
+    if j < len {
+        let c = seg[j..].chars().next().unwrap();
+        let cat = dory2_char_cat(c);
+        if is_dory2_w(cat) {
+            j += c.len_utf8();
+            while j < len {
+                let c2 = seg[j..].chars().next().unwrap();
+                if is_dory2_w(dory2_char_cat(c2)) {
+                    j += c2.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            return Some(j);
+        }
+    }
+    last_w_end
+}
+
+fn dory2_match_u_plus_w_star(seg: &str, start: usize) -> Option<usize> {
+    let len = seg.len();
+    if start >= len {
+        return None;
+    }
+    let c0 = seg[start..].chars().next().unwrap();
+    if !is_dory2_u(dory2_char_cat(c0)) {
+        return None;
+    }
+    let mut j = start + c0.len_utf8();
+    while j < len {
+        let c = seg[j..].chars().next().unwrap();
+        if is_dory2_u(dory2_char_cat(c)) {
+            j += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    while j < len {
+        let c = seg[j..].chars().next().unwrap();
+        if is_dory2_w(dory2_char_cat(c)) {
+            j += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(j)
+}
+
+fn split_dory2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let start = i;
+        let ch = seg[i..].chars().next().unwrap();
+        let cat = dory2_char_cat(ch);
+        let after_first = i + ch.len_utf8();
+        let pref = is_dory2_prefix(ch, cat);
+
+        let b1 = if pref {
+            dory2_match_u_star_w_plus(seg, after_first)
+                .or_else(|| dory2_match_u_star_w_plus(seg, start))
+        } else {
+            dory2_match_u_star_w_plus(seg, start)
+        };
+        if let Some(end) = b1 {
+            emit(&seg[start..end]);
+            i = end;
+            continue;
+        }
+
+        let b2 = if pref {
+            dory2_match_u_plus_w_star(seg, after_first)
+                .or_else(|| dory2_match_u_plus_w_star(seg, start))
+        } else {
+            dory2_match_u_plus_w_star(seg, start)
+        };
+        if let Some(end) = b2 {
+            emit(&seg[start..end]);
+            i = end;
+            continue;
+        }
+
+        if cat == Dory2CharCat::Number {
+            emit(&seg[start..after_first]);
+            i = after_first;
+            continue;
+        }
+
+        let match_punct = if is_dory2_punct(ch, cat) {
+            Some(after_first)
+        } else if ch == ' ' && after_first < len {
+            let nc = seg[after_first..].chars().next().unwrap();
+            if is_dory2_punct(nc, dory2_char_cat(nc)) {
+                Some(after_first + nc.len_utf8())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(mut j) = match_punct {
+            while j < len {
+                let c = seg[j..].chars().next().unwrap();
+                if is_dory2_punct(c, dory2_char_cat(c)) {
+                    j += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            while j < len && matches!(bytes[j], b'\r' | b'\n' | b'/') {
+                j += 1;
+            }
+            emit(&seg[start..j]);
+            i = j;
+            continue;
+        }
+
+        let mut j = after_first;
+        let mut prev_j = start;
+        let mut last_nl_end = if ch == '\r' || ch == '\n' {
+            Some(after_first)
+        } else {
+            None
+        };
+        while j < len {
+            let c = seg[j..].chars().next().unwrap();
+            if is_unicode_ws(c) {
+                prev_j = j;
+                let nj = j + c.len_utf8();
+                if c == '\r' || c == '\n' {
+                    last_nl_end = Some(nj);
+                }
+                j = nj;
+            } else {
+                break;
+            }
+        }
+        let end = if let Some(nl_end) = last_nl_end {
+            nl_end
+        } else if j == len {
+            j
+        } else if prev_j > start {
+            prev_j
+        } else {
+            j
+        };
+        emit(&seg[start..end]);
+        i = end;
+    }
 }
 
 fn split_cl100k_with<'a>(
@@ -1505,6 +1714,16 @@ impl AegonTokenizer {
         if chunk.is_empty() {
             return;
         }
+        if self.pre_tokenizer == PreTokenizer::ByteLevelDory2 {
+            let mut mapped = String::with_capacity(chunk.len() * 2);
+            for &b in chunk.as_bytes() {
+                mapped.push(gpt2_byte_to_char(b));
+            }
+            if let Some(&id) = self.token_to_id.get(&mapped) {
+                out.push(id);
+                return;
+            }
+        }
         let mut ids: Vec<u32> = Vec::with_capacity(chunk.len());
         let mut char_buf = [0u8; 4];
         for &b in chunk.as_bytes() {
@@ -1538,6 +1757,10 @@ impl AegonTokenizer {
             }
             PreTokenizer::LegacyQwenGpt2 => {
                 split_qwen35_regex(seg, |chunk| self.encode_gpt2_chunk(chunk, out));
+                return;
+            }
+            PreTokenizer::ByteLevelDory2 => {
+                split_dory2_regex(seg, |chunk| self.encode_gpt2_chunk(chunk, out));
                 return;
             }
             PreTokenizer::SentencePiece => {}
@@ -2033,5 +2256,251 @@ mod tests {
         let vocab_start = 28 + 256 * 4;
         bad_str[vocab_start..vocab_start + 2].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(AegonTokenizer::from_bytes(&bad_str).is_err());
+    }
+
+    #[test]
+    fn dory2_split_hard_cases_match_tokenizers() {
+        fn split(s: &str) -> Vec<&str> {
+            let mut v = Vec::new();
+            split_dory2_regex(s, |c| v.push(c));
+            v
+        }
+        let cases: &[(&str, &[&str])] = &[
+            ("", &[]),
+            (" ", &[" "]),
+            ("   ", &["   "]),
+            ("\n", &["\n"]),
+            ("\r\n\r\n", &["\r\n\r\n"]),
+            ("   \n   ", &["   \n", "   "]),
+            ("a  b\t\tc   ", &["a", " ", " b", "\t", "\tc", "   "]),
+            ("hello world", &["hello", " world"]),
+            ("Hello World", &["Hello", " World"]),
+            ("HELLO WORLD", &["HELLO", " WORLD"]),
+            ("camelCaseIdentifier", &["camel", "Case", "Identifier"]),
+            ("PascalCaseWord", &["Pascal", "Case", "Word"]),
+            ("HTMLParser2026", &["HTMLParser", "2", "0", "2", "6"]),
+            (
+                "I'm you'RE they'll don't",
+                &["I", "'m", " you", "'RE", " they", "'ll", " don", "'t"],
+            ),
+            ("1234567890", &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]),
+            (
+                "x² + ½ = Ⅷ + ٠١٢٣ + ०१२३",
+                &[
+                    "x", "²", " +", " ", "½", " =", " ", "Ⅷ", " +", " ", "٠", "١", "٢", "٣",
+                    " +", " ", "०", "१", "२", "३",
+                ],
+            ),
+            (
+                "foo_bar(x, y) -> Result<Vec<u32>, String>",
+                &[
+                    "foo", "_bar", "(x", ",", " y", ")", " ->", " Result", "<Vec", "<u", "3",
+                    "2", ">,", " String", ">",
+                ],
+            ),
+            (":\n///\r\n//a", &[":\n///\r\n//", "a"]),
+            (" /path/to/file\n/next", &[" /", "path", "/to", "/file", "\n", "/next"]),
+            (
+                "http://example.com/a/b\n/",
+                &["http", "://", "example", ".com", "/a", "/b", "\n", "/"],
+            ),
+            ("\u{0301}A", &["\u{0301}", "A"]),
+            ("\u{0301}a", &["\u{0301}a"]),
+            ("\u{0301}", &["\u{0301}"]),
+            (" \u{0301}A", &[" \u{0301}", "A"]),
+            (" \u{0301}a", &[" \u{0301}a"]),
+            ("!\u{0301}!", &["!\u{0301}", "!"]),
+            ("!!\u{0301}!", &["!!\u{0301}!"]),
+            ("一A", &["一", "A"]),
+            ("一Ab", &["一Ab"]),
+            ("A一B", &["A一", "B"]),
+            ("A一b", &["A一b"]),
+            ("一\u{0301}A", &["一\u{0301}", "A"]),
+            ("ǅa", &["ǅa"]),
+            ("ǅA", &["ǅA"]),
+            ("ǅǅa", &["ǅǅa"]),
+            ("AǅB", &["AǅB"]),
+            ("ʰA", &["ʰ", "A"]),
+            ("ʰa", &["ʰa"]),
+            ("AʰB", &["Aʰ", "B"]),
+            (
+                "हिन्दी में पाठ 2026",
+                &["हिन्दी", " में", " पाठ", " ", "2", "0", "2", "6"],
+            ),
+            ("e\u{0301} e\u{20dd}x _\u{0301}a", &["e\u{0301}", " e\u{20dd}x", " _\u{0301}", "a"]),
+            (
+                "日本語とEnglishと한국어とالعربيةとΕλληνικάとКириллица",
+                &[
+                    "日本語とEnglishと한국어とالعربيةと",
+                    "Ελληνικάと",
+                    "Кириллица",
+                ],
+            ),
+            ("😀👍🏽👨‍👩‍👧‍👦🇺🇸❤️\u{fe0f}", &["😀👍🏽👨‍👩‍👧‍👦🇺🇸❤️\u{fe0f}"]),
+            ("garay \u{10D50}\u{10D70} cyr \u{1C89}\u{1C8A}", &["garay", " \u{10D50}\u{10D70}", " cyr", " \u{1C89}\u{1C8A}"]),
+        ];
+        for &(text, expected) in cases {
+            assert_eq!(split(text), expected, "dory2 split mismatch for {text:?}");
+        }
+    }
+
+    #[test]
+    fn dory2_compile_roundtrip_and_no_auto_bos() {
+        let vocab_json = build_byte_vocab_json(&[
+            ("hello", 256),
+            ("Ġworld", 257),
+            ("Ġdirectvocab", 258),
+        ]);
+        let pat_escaped = REGEX_DORY2.replace('\\', "\\\\").replace('"', "\\\"");
+        let tok_json = format!(
+            r#"{{
+                "normalizer": null,
+                "pre_tokenizer": {{
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {{"type": "Split", "pattern": {{"Regex": "{pat_escaped}"}}, "behavior": "Isolated", "invert": false}},
+                        {{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}}
+                    ]
+                }},
+                "added_tokens": [
+                    {{"id": 300, "content": "<s>", "special": true}},
+                    {{"id": 301, "content": "</s>", "special": true}},
+                    {{"id": 302, "content": "<|im_start|>", "special": true}},
+                    {{"id": 303, "content": "<|im_end|>", "special": true}},
+                    {{"id": 304, "content": "<think>", "special": false}},
+                    {{"id": 305, "content": "</think>", "special": false}}
+                ],
+                "model": {{
+                    "type": "BPE",
+                    "ignore_merges": true,
+                    "vocab": {vocab_json},
+                    "merges": ["h e", "he l", "hel l", "hell o", "Ġ w", "Ġw o", "Ġwo r", "Ġwor l", "Ġworl d"]
+                }}
+            }}"#
+        );
+        let bin = AegonTokenizer::compile_hf_json_with_config(
+            tok_json.as_bytes(),
+            Some(300),
+            Some(303),
+            Some(false),
+        )
+        .unwrap();
+        let tok = AegonTokenizer::from_bytes(&bin).unwrap();
+        assert_eq!(tok.pre_tokenizer, PreTokenizer::ByteLevelDory2);
+        assert!(!tok.add_bos_default);
+
+        let prompt = "<|im_start|>hello world directvocab<think></think><|im_end|>";
+        let ids_no_bos = tok.encode(prompt, false);
+        let ids_add_bos = tok.encode(prompt, true);
+        assert_eq!(ids_no_bos, ids_add_bos);
+        assert_eq!(ids_no_bos, vec![302, 256, 257, 258, 304, 305, 303]);
+        assert_eq!(tok.decode(&ids_no_bos), prompt);
+
+        let rt = AegonTokenizer::from_bytes(&tok.to_bytes()).unwrap();
+        assert_eq!(rt.pre_tokenizer, PreTokenizer::ByteLevelDory2);
+        assert_eq!(rt.encode(prompt, true), ids_no_bos);
+    }
+
+    #[test]
+    fn dory2_hard_cases_expected_ids_if_configured() {
+        let Ok(tok_path) = std::env::var("AEGON_TEST_HF_TOKENIZER") else {
+            return;
+        };
+        let raw = std::fs::read(&tok_path).expect("read tokenizer.json");
+        let bin = AegonTokenizer::compile_hf_json(&raw).expect("compile_hf_json");
+        let tok = AegonTokenizer::from_bytes(&bin).expect("from_bytes");
+        if tok.pre_tokenizer != PreTokenizer::ByteLevelDory2 {
+            return;
+        }
+        let cases: &[(&str, &[u32])] = &[
+            ("", &[]),
+            (" ", &[1032]),
+            ("   ", &[1293]),
+            ("\n", &[1010]),
+            ("\r\n\r\n", &[1013, 1010, 1013, 1010]),
+            ("   \n   ", &[1293, 1010, 1293]),
+            ("a  b\t\tc   ", &[1097, 1032, 1289, 1009, 6622, 1293]),
+            ("hello world", &[29706, 4304]),
+            ("Hello World", &[22177, 5325]),
+            ("HELLO WORLD", &[7626, 1076, 7618, 88164]),
+            ("camelCaseIdentifier", &[32587, 1299, 11139, 27162]),
+            ("PascalCaseWord", &[52775, 4526, 11139, 24469]),
+            ("HTMLParser2026", &[14546, 18067, 1050, 1048, 1050, 1054]),
+            ("I'm you'RE they'll don't", &[1073, 4525, 1636, 1039, 3609, 2127, 7534, 2607, 2405]),
+            ("1234567890", &[1049, 1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1048]),
+            (
+                "x² + ½ = Ⅷ + ٠١٢٣ + ०१२३",
+                &[
+                    1120, 16077, 1867, 1032, 28504, 1376, 1032, 23056, 1167, 1867, 1032, 60940,
+                    39812, 60407, 77729, 1867, 1032, 21383, 18118, 22734, 35462,
+                ],
+            ),
+            (
+                "foo_bar(x, y) -> Result<Vec<u32>, String>",
+                &[
+                    20182, 50442, 4790, 1044, 1404, 1041, 4906, 7908, 1060, 29899, 115633, 1051,
+                    1050, 24482, 3000, 1062,
+                ],
+            ),
+            (":\n///\r\n//a", &[1877, 13833, 1013, 1010, 1555, 1097]),
+            (" /path/to/file\n/next", &[1987, 7368, 35466, 55998, 1010, 1047, 6651]),
+            ("http://example.com/a/b\n/", &[3809, 2345, 16609, 2354, 22139, 15836, 1010, 1047]),
+            ("\u{0301}A", &[1204, 1129, 1065]),
+            ("\u{0301}a", &[1204, 1129, 1097]),
+            ("\u{0301}", &[1204, 1129]),
+            (" \u{0301}A", &[1032, 1204, 1129, 1065]),
+            (" \u{0301}a", &[1032, 1204, 1129, 1097]),
+            ("!\u{0301}!", &[1033, 1204, 1129, 1033]),
+            ("!!\u{0301}!", &[7290, 1204, 1129, 1033]),
+            ("一A", &[3087, 1065]),
+            ("一Ab", &[3087, 10746]),
+            ("A一B", &[1065, 3087, 1066]),
+            ("A一b", &[1065, 3087, 1098]),
+            ("一\u{0301}A", &[3087, 1204, 1129, 1065]),
+            ("ǅa", &[1199, 1133, 1097]),
+            ("ǅA", &[1199, 1133, 1065]),
+            ("ǅǅa", &[1199, 1133, 1199, 1133, 1097]),
+            ("AǅB", &[1065, 1199, 1133, 1066]),
+            ("ʰA", &[1202, 1176, 1065]),
+            ("ʰa", &[1202, 1176, 1097]),
+            ("AʰB", &[1065, 1202, 1176, 1066]),
+            ("हिन्दी में पाठ 2026", &[3086, 75790, 2063, 5210, 3211, 54078, 1032, 1050, 1048, 1050, 1054]),
+            ("e\u{0301} e\u{20dd}x _\u{0301}a", &[1101, 1204, 1129, 1324, 1226, 1131, 1157, 1120, 1957, 1204, 1129, 1097]),
+            (
+                "日本語とEnglishと한국어とالعربيةとΕλληνικάとКириллица",
+                &[
+                    10008, 15199, 2407, 32376, 2407, 2316, 6430, 2897, 2407, 50553, 46797, 2407,
+                    36742, 53660, 13865, 2407, 108548, 1964, 45515, 6205,
+                ],
+            ),
+            (
+                "garay \u{10D50}\u{10D70} cyr \u{1C89}\u{1C8A}",
+                &[
+                    8374, 1417, 95750, 1144, 1181, 1144, 1240, 1144, 1181, 1176, 5112, 1114,
+                    71881, 1178, 1137, 1225, 1178, 1138,
+                ],
+            ),
+            (
+                "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi!<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                &[10, 25708, 1010, 4568, 1584, 20351, 1046, 11, 1010, 10, 3263, 1010, 37133, 1033, 11, 1010, 10, 1503, 19464, 1010, 12, 1010],
+            ),
+            (
+                "<|im_start|>assistant\n<think></think>Answer<|im_end|>\n",
+                &[10, 1503, 19464, 1010, 12, 13, 31106, 11, 1010],
+            ),
+            (
+                "<s></s><unk>[INST][/INST]<tool_call></tool_call><tool_response></tool_response><SPECIAL_18>",
+                &[1, 2, 0, 3, 4, 14, 15, 16, 17, 18],
+            ),
+            (
+                "<|im_start <think><|im_end|> </think",
+                &[1060, 1124, 1329, 18993, 1032, 12, 11, 2259, 74045],
+            ),
+        ];
+        for &(text, want) in cases {
+            assert_eq!(tok.encode(text, false), want, "id mismatch for {text:?}");
+            assert_eq!(tok.encode(text, true), want, "add_bos mismatch for {text:?}");
+            assert_eq!(tok.decode(want), text, "decode mismatch for {text:?}");
+        }
     }
 }

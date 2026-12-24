@@ -1,5 +1,7 @@
 pub mod chat;
 pub mod config;
+pub mod dory2;
+mod dory2_unicode;
 pub mod dspark;
 pub mod format;
 pub mod gguf;

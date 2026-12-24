@@ -450,6 +450,10 @@ unsafe fn aegon_model_load_inner(
                 Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
             },
         },
+        ModelArch::Dory2 => {
+            set_last_error("Dory2 backend is not supported yet");
+            return AegonStatus::ErrBackend;
+        }
     };
 
     let vision = if inner.supports_vision() {

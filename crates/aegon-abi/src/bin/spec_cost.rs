@@ -441,6 +441,9 @@ fn run() -> Result<(), String> {
             let mut s = Qwen4MoeVulkanSession::new(m, MAX_CTX, 4)?;
             measure!(s, ids, n, batches, order, explicit_batches, min_rounds);
         }
+        (ModelArch::Dory2, _) => {
+            return Err("Dory2 backend is not supported yet".into());
+        }
     }
     Ok(())
 }

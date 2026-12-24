@@ -51,6 +51,7 @@ mod repack;
 mod hf_config;
 mod hf_tensors;
 mod hf_dense;
+mod dory2;
 mod from_safetensors;
 
 pub use options::*;
@@ -67,6 +68,7 @@ pub use repack::*;
 use hf_config::*;
 use hf_tensors::*;
 use hf_dense::*;
+use dory2::*;
 use from_safetensors::*;
 
 pub fn pack_file(
@@ -145,3 +147,5 @@ pub fn pack_file_with_vision(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod dory2_tests;

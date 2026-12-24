@@ -802,6 +802,7 @@ class ToolOutputParsersTest {
       FamilyMarkers(ChatTemplateFamily.QWEN4, "<think>", "</think>", "</thin", xmlCall),
       FamilyMarkers(ChatTemplateFamily.LFM3, "<think>", "</think>", "</thin", xmlCall),
       FamilyMarkers(ChatTemplateFamily.GRANITE4, "<think>", "</think>", "</thin", xmlCall),
+      FamilyMarkers(ChatTemplateFamily.DORY2, "<think>", "</think>", "</thin", xmlCall),
       FamilyMarkers(ChatTemplateFamily.MINICPM5, "<think>", "</think>", "</thin", miniCpmCall),
       FamilyMarkers(ChatTemplateFamily.CHATML, "<think>", "</think>", "</thin", hermesCall),
       FamilyMarkers(ChatTemplateFamily.AUTO, "<think>", "</think>", "</thin", hermesCall),

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::{Gemma4Config, LayerType, ModelArch, Qwen35Config, Qwen4MoeConfig};
+use crate::dory2::Dory2Config;
 pub use crate::format::{ExpertDType, decode_expert_map_entry, encode_expert_map_entry};
 use crate::format::{
     AEGON_MAGIC, AegonFile, ArchId, DATA_ALIGN, DType, EXPERT_ALIGN, MmapFile, align_up,
@@ -266,6 +267,7 @@ impl WeightSource {
                 ArchId::QwenMoE => ModelArch::Qwen4Moe,
                 ArchId::Gemma4Text => ModelArch::Gemma4,
                 ArchId::GqaDense => ModelArch::GqaDense,
+                ArchId::Dory2 => ModelArch::Dory2,
             },
             Self::Gguf(g) => match g.arch() {
                 Some("qwen35") => ModelArch::Qwen35,
@@ -313,6 +315,16 @@ impl WeightSource {
             Self::Gguf(g) => qwen4_moe_config_from_gguf(g),
             Self::Aegon(f) => Qwen4MoeConfig::from_json_bytes(f.config_bytes()),
             Self::HfSafetensors(h) => h.load_qwen4_moe_config(),
+        }
+    }
+
+    pub fn load_dory2_config(&self) -> Result<Dory2Config, String> {
+        match self {
+            Self::Aegon(f) => Dory2Config::from_json_bytes(f.config_bytes()),
+            Self::Gguf(_) => Err("Dory2 is not supported from GGUF".into()),
+            Self::HfSafetensors(_) => {
+                Err("Dory2 config is not loaded via WeightSource::HfSafetensors".into())
+            }
         }
     }
 

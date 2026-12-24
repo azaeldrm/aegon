@@ -9,6 +9,7 @@ pub enum ModelArch {
     Qwen35,
     Qwen4Moe,
     GqaDense,
+    Dory2,
 }
 
 #[derive(Debug, Clone)]

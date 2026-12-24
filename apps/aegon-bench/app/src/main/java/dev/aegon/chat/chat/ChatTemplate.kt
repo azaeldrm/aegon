@@ -12,6 +12,7 @@ enum class ChatTemplateFamily {
   LFM3,
   MINICPM5,
   GRANITE4,
+  DORY2,
   CHATML,
 }
 
@@ -65,6 +66,9 @@ object ChatTemplate {
     if (lower.contains("granite")) {
       return ChatTemplateFamily.GRANITE4
     }
+    if (lower.contains("dory2") || lower.contains("dory-2") || lower.contains("dory_2")) {
+      return ChatTemplateFamily.DORY2
+    }
     return ChatTemplateFamily.CHATML
   }
 
@@ -76,7 +80,7 @@ object ChatTemplate {
         if (enableThinking) "<think>" else "<think></think>"
       ChatTemplateFamily.MINICPM5 ->
         if (enableThinking) "<think>\n" else "<think>\n\n</think>\n\n"
-      ChatTemplateFamily.GRANITE4 ->
+      ChatTemplateFamily.GRANITE4, ChatTemplateFamily.DORY2 ->
         if (enableThinking) "<think>\n" else "<think></think>"
       ChatTemplateFamily.GEMMA4, ChatTemplateFamily.CHATML, ChatTemplateFamily.AUTO -> ""
     }
@@ -106,6 +110,65 @@ object ChatTemplate {
           append("<turn|>\n")
         }
         append("<|turn>model\n")
+      }
+    }
+
+    if (family == ChatTemplateFamily.DORY2) {
+      val systemMessage: String
+      val loopMessages: List<ChatMessage>
+      if (messages.isNotEmpty() && messages[0].role == ChatRole.SYSTEM) {
+        systemMessage = formatMessageContent(messages[0])
+        loopMessages = messages.subList(1, messages.size)
+      } else {
+        systemMessage = ""
+        loopMessages = messages
+      }
+      var lastUserIdx = -1
+      for (i in loopMessages.indices) {
+        if (loopMessages[i].role == ChatRole.USER) lastUserIdx = i
+      }
+      return buildString {
+        append("<|im_start|>system\n")
+        append(systemMessage)
+        append("<|im_end|>\n")
+        for (i in loopMessages.indices) {
+          val msg = loopMessages[i]
+          when (msg.role) {
+            ChatRole.SYSTEM -> {
+              append("<|im_start|>system\n")
+              append(formatMessageContent(msg))
+              append("<|im_end|>\n")
+            }
+            ChatRole.USER -> {
+              append("<|im_start|>user\n")
+              append(formatMessageContent(msg))
+              append("<|im_end|>\n")
+            }
+            ChatRole.ASSISTANT -> {
+              val raw = formatMessageContent(msg)
+              val content = if ("<think>" !in raw && "</think>" !in raw) {
+                "<think></think>$raw"
+              } else {
+                raw
+              }
+              val rendered = if (i < lastUserIdx) {
+                val stripped = if ("<think>" in content && "</think>" in content) {
+                  "<think></think>${content.substringAfterLast("</think>")}"
+                } else {
+                  content
+                }
+                stripped.trim()
+              } else {
+                content.trim()
+              }
+              append("<|im_start|>assistant\n")
+              append(rendered)
+              append("<|im_end|>\n")
+            }
+          }
+        }
+        append("<|im_start|>assistant\n")
+        append(assistantThinkingSuffix(family, options.enableThinking))
       }
     }
 
