@@ -60,9 +60,6 @@ target_compile_options(aegon_jni PRIVATE
     ${AEGON_PREFIX_MAP_FLAGS}
 )
 
-# Android 15+ 16KB page-size alignment compatibility.
-# Link libaegon.so via -L/-l:libaegon.so so DT_NEEDED records the bare soname "libaegon.so"
-# rather than the build host's absolute path (Rust cdylibs omit DT_SONAME by default).
 target_link_directories(aegon_jni PRIVATE
     "${AEGON_PREBUILT_DIR}"
 )

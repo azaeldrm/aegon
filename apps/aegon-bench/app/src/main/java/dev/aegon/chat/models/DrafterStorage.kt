@@ -5,10 +5,6 @@ import java.io.IOException
 import java.net.URI
 import java.util.Locale
 
-/**
- * Validates drafter download URLs using the shared [DownloadSource] policy
- * (`https://huggingface.co/AegonInfer/<repo>/resolve/...`).
- */
 object DrafterUrlValidator {
   fun validate(rawUrl: String): String? = DownloadSource.validateRequestUrl(rawUrl)
 
@@ -40,9 +36,6 @@ object DrafterUrlValidator {
     return null
   }
 
-  /**
-   * Validates a relative safetensors shard filename parsed from `model.safetensors.index.json`.
-   */
   fun isSafeShardFileName(name: String): Boolean {
     if (name.isEmpty() || name == "." || name == "..") return false
     if (name.contains('/') || name.contains('\\') || name.contains('?') || name.contains('#')) {
@@ -53,15 +46,6 @@ object DrafterUrlValidator {
   }
 }
 
-/**
- * On-disk layout and lifecycle helpers for `<modelsDir>/.drafters/`.
- *
- * - Installed drafter for `<modelsDir>/<stem>.aegon`: `<modelsDir>/.drafters/<stem>/`
- * - Staging directory while downloading: `<modelsDir>/.drafters/.staging-<drafterId>/`
- * - A directory is only considered complete when [COMPLETE_MARKER] exists alongside non-empty
- *   `config.json` and weights (`model.safetensors` or `mtp.safetensors`) with no leftover `.part`,
- *   `.tmp`, or `.meta` files.
- */
 object DrafterStorage {
   const val DRAFTERS_DIR_NAME = ".drafters"
   const val STAGING_PREFIX = ".staging-"
@@ -90,11 +74,6 @@ object DrafterStorage {
   fun stagingDir(modelsDir: File, drafterId: String): File =
     File(draftersRoot(modelsDir), "$STAGING_PREFIX$drafterId")
 
-  /**
-   * Returns `true` iff [dir] is a complete drafter directory ready for the engine.
-   * Half-written directories (missing marker, missing config/weights, zero-byte files, or
-   * leftover `.part`/`.tmp`/`.meta` files) always return `false`.
-   */
   fun isCompleteDir(dir: File): Boolean {
     if (!dir.isDirectory) return false
     if (!File(dir, COMPLETE_MARKER).isFile) return false
@@ -112,9 +91,6 @@ object DrafterStorage {
     return true
   }
 
-  /**
-   * Returns `true` iff [stageDir] is a finished staging directory matching [spec]'s exact sizes.
-   */
   fun isCompleteStagingDir(stageDir: File, spec: DrafterSpec): Boolean {
     if (!isCompleteDir(stageDir)) return false
     val config = File(stageDir, CONFIG_FILE_NAME)
@@ -124,10 +100,6 @@ object DrafterStorage {
     return true
   }
 
-  /**
-   * Returns `true` if [dir]/config.json describes a DSpark speculative draft model (matching
-   * `DSparkConfig::is_dspark_json` in `crates/aegon-core/src/dspark.rs`).
-   */
   fun isDsparkDir(dir: File): Boolean {
     val configFile = File(dir, CONFIG_FILE_NAME)
     if (!configFile.isFile || configFile.length() <= 0L || configFile.length() > MAX_CONFIG_JSON_BYTES) {
@@ -147,18 +119,11 @@ object DrafterStorage {
 
   private const val MAX_CONFIG_JSON_BYTES = 1024L * 1024L
 
-  /**
-   * Resolves the complete drafter directory for [modelFile] (only for `.aegon` models), or `null`
-   * if absent or incomplete.
-   */
   fun resolveCompleteDrafterDir(modelFile: File): File? {
     val dir = drafterDirForModel(modelFile) ?: return null
     return dir.takeIf { isCompleteDir(it) }
   }
 
-  /**
-   * Atomically writes [COMPLETE_MARKER] into [dir] once all drafter files are verified in place.
-   */
   @Throws(IOException::class)
   fun writeCompleteMarker(dir: File) {
     val tmp = File(dir, "$COMPLETE_MARKER.tmp")
@@ -170,10 +135,6 @@ object DrafterStorage {
     }
   }
 
-  /**
-   * Counts already-downloaded bytes in staging for [spec] (finished files + `.part` files),
-   * capped at [DrafterSpec.expectedBytes].
-   */
   fun stagedBytes(modelsDir: File, spec: DrafterSpec): Long {
     val dir = stagingDir(modelsDir, spec.id)
     if (!dir.isDirectory) return 0L
@@ -197,10 +158,6 @@ object DrafterStorage {
     return (configDone + weightsDone).coerceAtMost(spec.expectedBytes)
   }
 
-  /**
-   * Returns `true` if any preset in [catalog] sharing [drafterId] (other than [excludingFileName])
-   * still has files or active/pending artifacts in [modelsDir] that need this staging directory.
-   */
   fun isStagingNeededByOtherModel(
     modelsDir: File,
     drafterId: String,
@@ -226,9 +183,6 @@ object DrafterStorage {
     return false
   }
 
-  /**
-   * Deletes staging for [drafterId] if no other model (other than [excludingFileName]) still needs it.
-   */
   fun deleteStagingIfUnshared(
     modelsDir: File,
     drafterId: String,
@@ -242,11 +196,6 @@ object DrafterStorage {
     return if (dir.exists()) deleteRecursively(dir) else true
   }
 
-  /**
-   * Promotes a completed staging directory for [spec] into `<modelsDir>/.drafters/<stem>/` for
-   * [targetAegonFile]. Uses an atomic rename when unshared, or copies into a hidden temp directory
-   * before atomic rename when another model still needs the staging directory (or if rename fails).
-   */
   fun promoteStagingToModel(
     modelsDir: File,
     spec: DrafterSpec,
@@ -299,10 +248,6 @@ object DrafterStorage {
     return if (dir.exists()) deleteRecursively(dir) else true
   }
 
-  /**
-   * Moves an installed model's drafter directory when an `.aegon` file is renamed in place
-   * (for example, replacing an older `.aegon` after re-downloading with image support).
-   */
   fun moveDrafterForRenamedModel(fromModelFile: File, toModelFile: File) {
     val fromDir = drafterDirForModel(fromModelFile) ?: return
     val toDir = drafterDirForModel(toModelFile) ?: return
@@ -314,7 +259,6 @@ object DrafterStorage {
     if (!fromDir.exists()) return
     if (fromDir.renameTo(toDir)) return
 
-    // Fallback copy if directory rename fails.
     val parent = toDir.parentFile ?: return
     val tmpDir = File(parent, "$PROMOTING_PREFIX${toDir.name}-${System.nanoTime()}")
     try {
@@ -348,7 +292,6 @@ object DrafterStorage {
   private fun copyDirectory(srcDir: File, dstDir: File) {
     if (!dstDir.mkdirs()) throw IOException("Could not create ${dstDir.absolutePath}")
     val files = srcDir.listFiles().orEmpty()
-    // Write files first and COMPLETE_MARKER last so dstDir is never half-written with a marker.
     for (f in files) {
       if (f.isFile && f.name != COMPLETE_MARKER) {
         copyFile(f, File(dstDir, f.name))

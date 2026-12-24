@@ -8,14 +8,6 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 
-/**
- * Extracts the bundled Hexagon v75 ELF32 skeleton (`assets/dsp/libaegon_dsp_skel.so`)
- * into app-private storage (`filesDir/dsp/libaegon_dsp_skel.so`) so `aegon_engine_create`
- * can pass `dsp_lib_dir` to FastRPC / `libcdsprpc.so`.
- *
- * Android PackageManager rejects ELF32 binaries inside `jniLibs/arm64-v8a/`, so the DSP
- * skeleton must be packaged under `assets/dsp/` and extracted on demand.
- */
 object DspAssets {
     private const val TAG = "AegonDspAssets"
     const val ASSET_PATH = "dsp/libaegon_dsp_skel.so"
@@ -23,13 +15,6 @@ object DspAssets {
     const val SKEL_FILENAME = "libaegon_dsp_skel.so"
     private const val META_FILENAME = ".dsp_skel.meta"
 
-    /**
-     * Ensures `assets/dsp/libaegon_dsp_skel.so` is extracted to `context.filesDir/dsp/`.
-     * Re-extracts only when the target file is missing or the app version / install timestamp /
-     * file size changed.
-     *
-     * @return The `filesDir/dsp` directory containing `libaegon_dsp_skel.so`.
-     */
     @Synchronized
     fun extract(context: Context): File {
         val dspDir = File(context.filesDir, DSP_DIR_NAME)
@@ -98,7 +83,6 @@ object DspAssets {
             throw IllegalStateException("Failed to move DSP skeleton into place: ${skelFile.absolutePath}")
         }
 
-        // Readable so FastRPC / cdsprpcd can open the skeleton from app-private filesDir.
         skelFile.setReadable(true, false)
         metaFile.writeText("$appVersionStamp:$bytesWritten")
 
@@ -114,7 +98,6 @@ object DspAssets {
         return try {
             context.assets.openFd(assetPath).use { afd -> afd.length }
         } catch (_: Throwable) {
-            // Compressed APK assets do not support openFd(); rely on version+timestamp+size metadata.
             -1L
         }
     }

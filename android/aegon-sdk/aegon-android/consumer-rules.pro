@@ -1,4 +1,3 @@
-# Keep Aegon JNI bridge, native methods, and native-constructed models/exceptions
 -keep class dev.aegoninfer.aegon.AegonNative {
   *;
 }
@@ -31,7 +30,6 @@
   *;
 }
 
-# Keep callback interfaces and their SAM/lambda implementations invoked from JNI via GetMethodID
 -keep interface dev.aegoninfer.aegon.RawTokenCallback {
   public boolean onTokenBytes(int, byte[]);
 }

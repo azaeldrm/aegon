@@ -83,7 +83,6 @@ import java.util.Locale
 
 private val GrowEase = CubicBezierEasing(0.2f, 0.7f, 0.2f, 1f)
 
-/** Chart colour of a processor, the same as on the website: hybrid yellow, Vulkan in the text colour, Hexagon grey. */
 val BenchProcessor.color: Color
   @Composable get() = when (this) {
     BenchProcessor.HYBRID -> Aegon.colors.signalText
@@ -107,7 +106,6 @@ internal object BenchType {
   )
 }
 
-/** Small hexagon and a spaced label above a group. */
 @Composable
 internal fun BenchLabel(text: String, modifier: Modifier = Modifier) {
   Row(
@@ -125,7 +123,6 @@ internal fun BenchLabel(text: String, modifier: Modifier = Modifier) {
   }
 }
 
-/** A title on the left and what the numbers mean on the right, below it when there is no room. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ChartTitle(title: String, note: String, modifier: Modifier = Modifier, style: TextStyle = AegonType.sheetTitle) {
@@ -140,7 +137,6 @@ internal fun ChartTitle(title: String, note: String, modifier: Modifier = Modifi
   }
 }
 
-/** Widest of [texts] in [style]. Measured, because Android does not enlarge every text size equally. */
 @Composable
 private fun widestOf(texts: List<String>, style: TextStyle): Dp {
   val measurer = rememberTextMeasurer()
@@ -152,7 +148,6 @@ private fun widestOf(texts: List<String>, style: TextStyle): Dp {
   }
 }
 
-/** A number that shrinks a little rather than running past its box, with its unit. */
 @Composable
 internal fun NumberWithUnit(
   value: String,
@@ -184,7 +179,6 @@ internal fun NumberWithUnit(
   }
 }
 
-/** Two cells side by side, or one below the other when the text is too large for that. */
 @Composable
 internal fun TwoColumns(
   count: Int,
@@ -217,7 +211,6 @@ internal fun MetricCard(
   note: String,
   active: Boolean,
   modifier: Modifier = Modifier,
-  /** False while the number changes all the time, so a screen reader is not flooded. */
   readValue: Boolean = true,
 ) {
   val c = Aegon.colors
@@ -250,19 +243,16 @@ internal fun MetricCard(
 
 internal const val NO_VALUE = "—"
 
-/** One line of the speed chart. The one being measured is thicker and ends in a dot. */
 internal class SpeedLine(val processor: BenchProcessor, val points: List<SpeedPoint>, val live: Boolean = false)
 
 internal fun speedLines(entries: List<BenchEntry>): List<SpeedLine> =
   entries.mapNotNull { e -> e.measurement?.let { SpeedLine(e.processor, it.speedLine) } }
 
-/** Speed by tokens written. Every line starts at its own first token, so lines can be compared directly. */
 @Composable
 internal fun SpeedChart(lines: List<SpeedLine>, height: Dp, modifier: Modifier = Modifier) {
   val c = Aegon.colors
   val axis = remember(lines) { BenchMath.speedAxis(lines.map { it.points }) }
   val colors = lines.map { it.processor.color }
-  // Three labels have to fit above each other, whatever the text size.
   val labels = with(LocalDensity.current) { AegonType.monoTag.lineHeight.toDp() } * 3.2f
   val chartHeight = maxOf(height, labels)
   Row(modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = describe(lines) }) {
@@ -310,7 +300,6 @@ internal fun SpeedChart(lines: List<SpeedLine>, height: Dp, modifier: Modifier =
 }
 
 private fun describe(lines: List<SpeedLine>): String {
-  // The line being drawn is left out, so the description does not change with every token.
   val done = lines.filter { !it.live && it.points.isNotEmpty() }
   if (done.isEmpty()) return "Chart of decode speed by tokens written. No finished processor yet."
   return "Chart of decode speed by tokens written. " + done.joinToString(" ") { line ->
@@ -329,7 +318,6 @@ private fun DrawScope.polyline(points: List<Offset>, color: Color, width: Dp) {
   drawPath(path, color, style = Stroke(width.toPx(), join = StrokeJoin.Round))
 }
 
-/** One processor's line on its own scale. The dashed line is its average. */
 @Composable
 internal fun SparkLine(
   points: List<SpeedPoint>,
@@ -351,10 +339,8 @@ internal fun SparkLine(
   }
 }
 
-/** A row of the "Time to first token" chart. */
 internal class WaitRow(
   val processor: BenchProcessor,
-  /** Null when there is nothing to draw: [note] then says why. */
   val loadSeconds: Double?,
   val totalSeconds: Double? = null,
   val note: String? = null,
@@ -369,7 +355,6 @@ internal fun waitRow(entry: BenchEntry, notRun: String): WaitRow = when (val res
   BenchResult.NotRun -> WaitRow(entry.processor, null, note = notRun)
 }
 
-/** Load (pale), then prefill (solid), for every processor on one scale that ends at [scaleSeconds]. */
 @Composable
 internal fun WaitBars(
   rows: List<WaitRow>,
@@ -379,7 +364,6 @@ internal fun WaitBars(
 ) {
   val c = Aegon.colors
   val values = rows.map { it.totalSeconds?.let(BenchText::shortSeconds) }
-  // All bars need the same room, or the same time would not have the same length.
   val digits = maxOf(5, values.maxOf { it?.length ?: 0 })
   val valueWidth = widestOf(listOf("0".repeat(digits)), BenchType.value)
   val nameWidth = 18.dp + widestOf(rows.map { it.processor.label }, AegonType.monoMeta)
@@ -449,7 +433,6 @@ internal fun WaitBars(
 private fun describe(row: WaitRow): String {
   val name = row.processor.spoken
   return when {
-    // Read once, not with every tick of the clock.
     row.live -> "$name: being tested"
     row.loadSeconds != null && row.totalSeconds != null ->
       "$name: first token after ${BenchText.shortSeconds(row.totalSeconds)}, " +
@@ -466,7 +449,6 @@ private fun DrawScope.drawEndRounded(color: Color, from: Float, to: Float) {
   drawPath(path, color)
 }
 
-/** What the four small bar charts of the results show. */
 internal enum class BenchMetric(
   val title: String,
   val unit: String,
@@ -512,7 +494,6 @@ internal fun MetricBars(metric: BenchMetric, done: List<BenchEntry>, onOpen: (Be
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           Canvas(Modifier.width(room * share).height(14.dp)) { drawEndRounded(color, 0f, size.width * grow.value) }
           Text(texts[i], style = BenchType.value, color = c.text, maxLines = 1, softWrap = false)
-          // Not part of the usual three, so its colour alone would not say enough.
           if (processor == BenchProcessor.CPU) {
             Text("CPU", style = AegonType.monoTag, color = c.textMuted, maxLines = 1, softWrap = false)
           }
@@ -522,7 +503,6 @@ internal fun MetricBars(metric: BenchMetric, done: List<BenchEntry>, onOpen: (Be
   }
 }
 
-/** A group of the bench page with its usual spacing. */
 @Composable
 internal fun BenchSection(content: @Composable ColumnScope.() -> Unit) =
   Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)

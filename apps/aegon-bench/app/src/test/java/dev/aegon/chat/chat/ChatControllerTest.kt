@@ -207,9 +207,7 @@ class ChatControllerTest {
     assertEquals(0, engine.resetCount)
     assertEquals(2, engine.generatedPrompts.size)
 
-    // Turn 1: full Gemma 4 prompt
     assertEquals("<|turn>user\nFirst question<turn|>\n<|turn>model\n", engine.generatedPrompts[0])
-    // Turn 2: closes previous model turn with <turn|>\n, appends new user turn, opens model turn
     assertEquals("<turn|>\n<|turn>user\nSecond question<turn|>\n<|turn>model\n", engine.generatedPrompts[1])
   }
 
@@ -235,7 +233,6 @@ class ChatControllerTest {
     val engine = FakeChatEngine()
     val controller = ChatController(engine = engine, scope = this)
     val model = sampleModel()
-    // Tight context window forces HistoryTrimmer to drop earlier turn on turn 2.
     val settings = AppSettings(contextSize = 512, maxOutputTokens = 256)
 
     val longFirstMsg = "word ".repeat(180).trim()
@@ -305,7 +302,6 @@ class ChatControllerTest {
     assertFalse(assistantMsg.isStreaming)
     assertTrue(assistantMsg.stats?.stopped == true)
 
-    // Because turn 1 was cancelled, turn 2 must reset KV and send full formatted prompt.
     controller.sendMessage("Next", model, settings)!!.join()
     assertEquals(1, engine.resetCount)
     assertTrue(engine.generatedPrompts[1].startsWith("<|turn>user\nStart"))
@@ -397,7 +393,6 @@ class ChatControllerTest {
     assertFalse(engine.isLoaded)
     assertEquals(ChatEngineStatus.Idle, controller.engineStatus.value)
 
-    // After returning from background, next turn reloads and sends full history.
     controller.sendMessage("After resume", model, AppSettings())!!.join()
     assertEquals(2, engine.loadCalls.size)
     assertTrue(engine.generatedPrompts[1].contains("Before background"))
@@ -482,14 +477,12 @@ class ChatControllerTest {
     val img2 = ChatImageAttachment("2", "/cache/2.jpg", 1, 1)
     val img3 = ChatImageAttachment("3", "/cache/3.jpg", 1, 1)
 
-    // Turn 1: image 1 with empty text -> asks "Describe this image."
     controller.sendMessage("", gemma, settings, images = listOf(img1))!!.join()
     assertEquals(ChatController.DEFAULT_IMAGE_PROMPT, controller.messages.value.first().content)
     assertEquals("<|turn>user\n<__aegon_image__>Describe this image.<turn|>\n<|turn>model\n", engine.generatedPrompts[0])
     assertEquals(listOf<Byte>(1), engine.generatedImages[0].map { it.rgb[0] })
     assertEquals(0, engine.generatedImages[0].single().maxTokens)
 
-    // Turn 2 (incremental): sends ONLY image 2
     controller.sendMessage("Now check this", gemma, settings, images = listOf(img2))!!.join()
     assertEquals(0, engine.resetCount)
     assertEquals(
@@ -498,7 +491,6 @@ class ChatControllerTest {
     )
     assertEquals(listOf<Byte>(2), engine.generatedImages[1].map { it.rgb[0] })
 
-    // Force rebuild (settings change invalidates KV): turn 3 with image 3 must send [1, 2, 3] in order!
     val updatedSettings = settings.copy(temperature = 0.2)
     controller.onSettingsChanged(settings, updatedSettings)
     controller.sendMessage("Compare all", gemma, updatedSettings, images = listOf(img3))!!.join()
@@ -523,8 +515,6 @@ class ChatControllerTest {
     }
     val controller = ChatController(engine = engine, scope = this, imagePixelLoader = loader)
     val qwen = sampleModel("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35, hasVision = true)
-    // Context 1200, maxOutput 256, safety 64 => promptBudget = 880.
-    // One Qwen image = 512 tokens, so two turns with images exceed 880 -> turn 1 must be trimmed out!
     val settings = AppSettings(contextSize = 1200, maxOutputTokens = 256)
 
     val img1 = ChatImageAttachment("1", "/cache/1.jpg", 1, 1)
@@ -549,7 +539,6 @@ class ChatControllerTest {
       onClearImages = { list -> deleted += list.map { it.id } },
     )
 
-    // Attach up to 4 images; 5th is rejected and cleaned up.
     for (i in 1..4) {
       assertTrue(controller.addAttachment(ChatImageAttachment("$i", "/cache/$i.jpg", 10, 10)))
     }
@@ -559,19 +548,16 @@ class ChatControllerTest {
     assertNotNull(controller.attachmentError.value)
     assertEquals(listOf("5"), deleted)
 
-    // Removing one deletes its cached file and frees a slot.
     controller.removeAttachment("2")
     assertEquals(listOf("1", "3", "4"), controller.pendingAttachments.value.map { it.id })
     assertEquals(listOf("5", "2"), deleted)
 
-    // Sending an image to a text-only model surfaces a plain error and never calls generate.
     val textOnly = sampleModel(hasVision = false)
     val img = controller.pendingAttachments.value.first()
     controller.sendMessage("Look", textOnly, AppSettings(), images = listOf(img))!!.join()
     assertTrue(engine.generatedPrompts.isEmpty())
     assertTrue(controller.engineStatus.value is ChatEngineStatus.Error)
 
-    // New chat clears all remaining pending and message attachments.
     controller.newChat().join()
     assertTrue(controller.pendingAttachments.value.isEmpty())
     assertTrue(controller.messages.value.isEmpty())
@@ -598,11 +584,9 @@ class ChatControllerTest {
     val model = sampleModel(hasVision = true)
     val settings = AppSettings(systemPrompt = "v1")
 
-    // First turn loads model and populates session content.
     controller.sendMessage("Turn 1", model, settings)!!.join()
     assertFalse(controller.isBusy)
 
-    // Turn 2 changes system prompt -> triggers engine.reset() and imagePixelLoader.load().
     engine.onReset = {
       resetEntered.complete(Unit)
       resetRelease.await()
@@ -615,7 +599,6 @@ class ChatControllerTest {
       images = listOf(img),
     )
     assertNotNull(job2)
-    // Immediately after sendMessage returns, isBusy must already be true.
     assertTrue(controller.isBusy)
     assertNull(controller.sendMessage("Concurrent before start", model, settings))
 
@@ -763,18 +746,14 @@ class ChatControllerTest {
     val modelB = sampleModel("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35)
     val settings = AppSettings(backend = Backend.VULKAN)
 
-    // Turn 1: Chat loads modelA and warms KV
     controller.sendMessage("Chat 1", modelA, settings)!!.join()
     assertEquals(1, engine.loadCalls.size)
     assertEquals(0, engine.resetCount)
 
-    // Server uses the engine on the same modelA in between
     gate.withEngine(EngineOwner.SERVER) {
       engine.generate("server prompt").collect {}
     }
 
-    // Turn 2: Chat sees modelA is still loaded with matching config (no reload),
-    // but another owner used the gate -> must reset KV and send full history!
     controller.sendMessage("Chat 2", modelA, settings)!!.join()
     assertEquals(1, engine.loadCalls.size)
     assertEquals(1, engine.resetCount)
@@ -783,13 +762,11 @@ class ChatControllerTest {
       engine.generatedPrompts.last(),
     )
 
-    // Server swaps to modelB in between
     gate.withEngine(EngineOwner.SERVER) {
       engine.load(modelB.file.absolutePath, Backend.VULKAN, settings.contextSize, settings.speculativeDecoding)
       engine.generate("server prompt B").collect {}
     }
 
-    // Turn 3: Chat inspects engine.state, sees modelB != modelA -> reloads modelA and sends full history!
     controller.sendMessage("Chat 3", modelA, settings)!!.join()
     assertEquals(3, engine.loadCalls.size)
     assertEquals(modelA.file.absolutePath, engine.loadCalls.last().path)
@@ -837,15 +814,12 @@ class ChatControllerTest {
       maxOutputTokens = 256,
     )
 
-    // Turn 1 loads once (setting 16384 -> really loaded 700).
     val longTurn1 = "alpha ".repeat(140)
     controller.sendMessage(longTurn1, model, settings)!!.join()
     assertEquals(1, engine.loadCalls.size)
     assertEquals(700, engine.state.value.contextLen)
     assertEquals(16384, engine.state.value.requestedContextLen)
 
-    // Turn 2 with the same setting (16384) must NOT reload, and HistoryTrimmer must trim against
-    // the really loaded 700-token budget (dropping longTurn1 instead of keeping it under 16384).
     val longTurn2 = "beta ".repeat(140)
     controller.sendMessage(longTurn2, model, settings)!!.join()
     assertEquals("Reduced context must not trigger reload loop", 1, engine.loadCalls.size)

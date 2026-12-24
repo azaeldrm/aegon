@@ -1,22 +1,4 @@
 #!/usr/bin/env python3
-"""Generate golden chat-template fixtures from the official model templates.
-
-Pass a single base directory containing all model folders (via --models-dir or
-AEGON_MODELS_DIR), or pass individual model folders/files via flags or
-environment variables:
-
-    uv run --no-project --with jinja2 python gen.py --models-dir /path/to/models/hf
-
-    AEGON_MODELS_DIR=/path/to/models/hf uv run --no-project --with jinja2 python gen.py
-
-Individual overrides (flag / env var):
-    --lfm3        / AEGON_TPL_LFM3         LFM3-1.7B dir or chat_template.jinja
-    --minicpm5    / AEGON_TPL_MINICPM5     MiniCPM5-2B dir or chat_template.jinja
-    --granite4    / AEGON_TPL_GRANITE4     granite-4.2-3b dir or chat_template.jinja
-    --gemma4      / AEGON_TPL_GEMMA4       gemma-4-E2B-it dir or chat_template.jinja
-    --qwen35-gguf / AEGON_TPL_QWEN35_GGUF  Qwen3.5-4B-BF16-gguf dir or .gguf file
-    --qwen4       / AEGON_TPL_QWEN4        Qwen4-35B-A3B dir or encoding_qwen4.py
-"""
 
 from __future__ import annotations
 
@@ -83,8 +65,6 @@ CHATML_HERMES_TEMPLATE = r"""{%- if tools %}
 
 
 class GenerationExtension(Extension):
-    """Transformers-compatible {% generation %}...{% endgeneration %} passthrough tag."""
-
     tags = {"generation"}
 
     def parse(self, parser):
@@ -125,7 +105,6 @@ def make_jinja_env() -> Environment:
 
 
 def read_gguf_chat_template(path: Path) -> str:
-    """Read tokenizer.chat_template from a GGUF file header."""
     scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
     def read_str(f) -> str:

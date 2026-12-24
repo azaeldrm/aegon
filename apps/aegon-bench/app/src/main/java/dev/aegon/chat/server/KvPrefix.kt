@@ -36,10 +36,6 @@ internal sealed interface KvDecision {
   data class Reset(val reason: KvMissReason) : KvDecision
 }
 
-/**
- * Tracks what sits in the engine's KV cache after a naturally finished server turn and decides
- * whether the next request can continue incrementally or must reset and re-prefill.
- */
 internal class KvPrefix {
   private data class Snapshot(
     val loadConfig: KvLoadConfig,
@@ -58,7 +54,6 @@ internal class KvPrefix {
     saved = null
   }
 
-  /** Keeps [saved] valid when a server request acquired the gate but failed before touching the engine. */
   fun advanceGateUseCount(currentUseCount: Long) {
     val snap = saved ?: return
     if (currentUseCount == snap.gateUseCount + 1L) {
@@ -125,7 +120,6 @@ internal class KvPrefix {
     }
 
     val added = messages.subList(priorCount + 1, messages.size)
-    // A full prompt moves every system message to the start, which a warm cache cannot do any more.
     if (added.any { it.role == ApiRole.SYSTEM }) return KvDecision.Reset(KvMissReason.NEW_SYSTEM_MESSAGE)
 
     return KvDecision.Reuse(

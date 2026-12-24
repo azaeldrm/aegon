@@ -408,7 +408,6 @@ class ModelDownloaderTest {
     assertEquals(1, requestCount.get())
     assertArrayEquals(payload, File(modelsDir, testFileName).readBytes())
 
-    // Now test 416 with oversized stale part -> restarts from byte 0.
     server?.close()
     val receivedRanges = CopyOnWriteArrayList<String?>()
     val smaller = payload.copyOfRange(0, 200_000)
@@ -626,7 +625,7 @@ class ModelDownloaderTest {
             val n = minOf(len, 256 * 1024, payload.size - pos)
             System.arraycopy(payload, pos, b, off, n)
             pos += n
-            nowNs.addAndGet(500_000_000L) // 0.5s per 256 KiB chunk -> ~524 KB/s
+            nowNs.addAndGet(500_000_000L)
             return n
           }
         }
@@ -685,18 +684,14 @@ class ModelDownloaderTest {
     File(stage, "${drafter.weightsFileName}${ModelDownloader.PART_SUFFIX}").writeBytes(ByteArray(50_000))
     File(stage, "${drafter.weightsFileName}${ModelDownloader.META_SUFFIX}").writeText("url=${drafter.weightsUrl}\n")
 
-    // Raw listPendingDownloads must NEVER expose anything inside .drafters.
     assertTrue(downloader.listPendingDownloads().isEmpty())
 
-    // Combined pending list surfaces the preset with staged drafter bytes included.
     val combined = downloader.listCombinedPendingDownloads()
     assertEquals(1, combined.size)
     assertEquals(preset.fileName, combined.single().fileName)
     assertEquals(drafter.configExpectedBytes + 50_000L, combined.single().partBytes)
     assertEquals(preset.totalDownloadBytes, combined.single().expectedBytes)
 
-    // If a sibling profile artifact (q3_m.aegon) has a .part file in progress sharing the same
-    // drafterId, clearCompanionDownload for q4.aegon must keep staging.
     val siblingArtifact = PrebuiltArtifact(
       profile = dev.aegon.chat.engine.PackProfile.Q3_M,
       fileName = "Qwen3.5-2B-q3_m.aegon",
@@ -713,7 +708,6 @@ class ModelDownloaderTest {
     downloader.clearCompanionDownload(preset.fileName, catalog = twoProfileCatalog)
     assertTrue("Shared staging must not be deleted while sibling profile download needs it", stage.exists())
 
-    // Once sibling download is gone, clearCompanionDownload cleans up staging completely.
     assertTrue(siblingPart.delete())
     downloader.clearCompanionDownload(preset.fileName, catalog = twoProfileCatalog)
     assertFalse("Unshared staging must be deleted on discard", stage.exists())

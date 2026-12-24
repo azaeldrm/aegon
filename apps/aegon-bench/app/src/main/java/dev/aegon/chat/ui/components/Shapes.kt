@@ -12,7 +12,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
-/** Pointy-top hexagon: the one shape that marks active, primary and brand elements. */
 val HexShape: Shape = GenericShape { size, _ ->
   moveTo(size.width * 0.5f, 0f)
   lineTo(size.width, size.height * 0.25f)
@@ -23,7 +22,6 @@ val HexShape: Shape = GenericShape { size, _ ->
   close()
 }
 
-/** Rounded rectangle whose top end corner is cut at 45 degrees (the user's message bubble). */
 class ChamferShape(
   private val radius: Dp = 10.dp,
   private val cut: Dp = 9.dp,

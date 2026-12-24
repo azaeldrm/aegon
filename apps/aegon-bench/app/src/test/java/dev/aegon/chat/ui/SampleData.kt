@@ -17,7 +17,6 @@ import dev.aegon.chat.models.PipelineProgress
 import dev.aegon.chat.models.PipelineStage
 import java.io.File
 
-/** State for the screen renders. The numbers match the design deck so both can be compared side by side. */
 internal object SampleData {
   val device = DeviceProfile(
     name = "Galaxy S24 Ultra",

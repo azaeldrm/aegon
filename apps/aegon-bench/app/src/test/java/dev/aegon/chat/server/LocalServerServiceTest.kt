@@ -77,7 +77,6 @@ class LocalServerServiceTest {
       fgNotification.actions.orEmpty().any { it.title?.toString() == "Stop" },
     )
 
-    // Wait briefly for server socket bind on IO dispatcher and drain main looper.
     runBlocking {
       val deadline = System.currentTimeMillis() + 3_000L
       while (!app.localServerController.isRunning && System.currentTimeMillis() < deadline) {
@@ -88,17 +87,14 @@ class LocalServerServiceTest {
     shadowOf(android.os.Looper.getMainLooper()).idle()
     assertTrue("Server should reach Running state", app.localServerController.isRunning)
 
-    // Wake lock must NOT be held while Idle.
     val latestWakeLock = ShadowPowerManager.getLatestWakeLock()
     assertTrue("Wake lock must not be held while idle", latestWakeLock == null || !latestWakeLock.isHeld)
 
-    // Channel exists with low importance.
     val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     val channel = nm.getNotificationChannel(LocalServerService.CHANNEL_ID)
     assertNotNull(channel)
     assertEquals(NotificationManager.IMPORTANCE_LOW, channel.importance)
 
-    // Stop action stops server, clears foreground notification, and stops service.
     val stopIntent = Intent(app, LocalServerService::class.java).setAction(LocalServerService.ACTION_STOP)
     service.onStartCommand(stopIntent, 0, 2)
     shadowOf(android.os.Looper.getMainLooper()).idle()
@@ -151,12 +147,10 @@ class LocalServerServiceTest {
     }
     shadowOf(android.os.Looper.getMainLooper()).idle()
 
-    // Verify no wake lock while idle.
     val pm = app.getSystemService(Context.POWER_SERVICE) as PowerManager
     assertNotNull(pm)
     assertTrue(ShadowPowerManager.getLatestWakeLock()?.isHeld != true)
 
-    // Create a dummy model file so ServerSession queues an incoming request behind CHAT holding the gate.
     val dummyModel = File(app.modelsDir, "dummy-q4.aegon").apply { writeBytes(ByteArray(16)) }
     try {
       app.refreshModels(adoptExternal = false)
@@ -188,7 +182,6 @@ class LocalServerServiceTest {
           writer.write(req)
           writer.flush()
 
-          // Wait for server activity to report 1 waiting request and service to acquire wake lock.
           val deadline = System.currentTimeMillis() + 3_000L
           while (
             ((app.localServerController.state.value as? LocalServerState.Running)?.activity?.waiting ?: 0) == 0 &&
@@ -207,7 +200,6 @@ class LocalServerServiceTest {
             ShadowPowerManager.getLatestWakeLock()?.isHeld == true,
           )
         } finally {
-          // Disconnecting client cancels the waiting server request and returns server to Idle.
           runCatching { clientSocket.close() }
         }
 
@@ -232,7 +224,6 @@ class LocalServerServiceTest {
       dummyModel.delete()
     }
 
-    // Destroy tears down cleanly and keeps wake lock released.
     controller.destroy()
     assertEquals(LocalServerState.Stopped, app.localServerController.state.value)
     assertFalse(ShadowPowerManager.getLatestWakeLock()?.isHeld == true)

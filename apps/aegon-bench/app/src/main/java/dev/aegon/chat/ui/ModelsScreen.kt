@@ -89,7 +89,6 @@ import kotlinx.coroutines.launch
 
 enum class ModelsPage { INSTALLED, BROWSE }
 
-/** Everything the Models tab can ask the app to do. */
 class ModelsActions(
   val onStartChat: () -> Unit,
   val onSelectModel: (String) -> Unit,
@@ -215,7 +214,6 @@ fun ModelsScreen(
   }
 }
 
-/** What is happening right now: transfers, the model that just got ready, messages. */
 private fun LazyListScope.activity(
   state: ModelManagerUiState,
   actions: ModelsActions,
@@ -243,7 +241,6 @@ private fun LazyListScope.activity(
   }
 }
 
-/** The model being downloaded and any paused downloads. Stopping one asks first, wherever this is shown. */
 @Composable
 internal fun TransferSection(
   state: ModelManagerUiState,
@@ -454,7 +451,6 @@ private fun LazyListScope.browse(
 ) {
   item(key = "device") { DeviceStrip(device) }
   item(key = "search") {
-    // Side by side as designed; stacked when the screen is narrow or the text is large.
     BoxWithConstraints {
       val sideBySide = maxWidth / LocalDensity.current.fontScale >= 340.dp
       if (sideBySide) {

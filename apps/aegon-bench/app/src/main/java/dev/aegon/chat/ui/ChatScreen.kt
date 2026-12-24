@@ -128,16 +128,11 @@ private val SAMPLE_PROMPTS = listOf(
 private const val CHAT_BOTTOM_ANCHOR_KEY = "chat_bottom_anchor"
 private val BOTTOM_FOLLOW_THRESHOLD_DP = 48.dp
 
-/** Kept with the list position, so coming back to the chat does not jump to the newest message. */
 private val FollowStateSaver = listSaver<ScrollFollowState, Boolean>(
   save = { listOf(it.isFollowing, it.isAtBottom, it.hasUnreadBelow) },
   restore = { ScrollFollowState(it[0], it[1], it[2]) },
 )
 
-/**
- * The chat tab. [noModelContent] replaces the conversation while nothing is installed; it is null
- * when a model is ready or the first scan of the device has not finished yet.
- */
 @Composable
 fun ChatScreen(
   messages: List<ChatUiMessage>,
@@ -160,11 +155,8 @@ fun ChatScreen(
   onRemoveImage: (String) -> Unit = {},
   onClearImages: () -> Unit = {},
   onDismissAttachmentError: () -> Unit = {},
-  /** Asked before a message leaves the input, so it is not lost while something else uses the model. */
   canSendNow: () -> Boolean = { true },
-  /** True while this chat turn is queued behind an active local API server request. */
   waitingForLocalServer: Boolean = false,
-  /** Live native engine state, used to show the really loaded context size and any model limit note. */
   engineState: EngineState = EngineState(),
 ) {
   var draft by rememberSaveable { mutableStateOf("") }
@@ -579,7 +571,6 @@ private fun ChatTopBar(
   }
 }
 
-/** What the engine just did, and how full the context window is. Only measured numbers. */
 @Composable
 private fun TelemetryLine(
   messages: List<ChatUiMessage>,
@@ -859,7 +850,6 @@ private fun AssistantMessageRow(
     modifier = Modifier.fillMaxWidth(),
     horizontalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    // The eye stays signal yellow in both themes: it sits inside the dark head, not on the page.
     HexBadge { AegonMark(24.dp, eye = colors.signal) }
     Column(
       modifier = Modifier
@@ -906,7 +896,6 @@ private fun AssistantMessageRow(
   }
 }
 
-/** Numbers of the finished turn (tap for all of them), copy and regenerate. */
 @Composable
 private fun AnswerFooter(
   message: ChatUiMessage,
@@ -1114,7 +1103,6 @@ private fun ComposerThumbnailTile(
       contentDescription = "Attached image ${index + 1}",
       modifier = Modifier.fillMaxSize(),
     )
-    // 48 dp touch target aligned to the top-end corner; the drawn badge stays compact.
     Box(
       modifier = Modifier
         .align(Alignment.TopEnd)
@@ -1142,7 +1130,6 @@ private fun ComposerThumbnailTile(
   }
 }
 
-/** Centres [content] and lets it scroll when the screen is short or the text is large. */
 @Composable
 internal fun CenteredPane(
   modifier: Modifier = Modifier,

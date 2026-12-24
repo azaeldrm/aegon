@@ -4,8 +4,6 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
 
-// Expo Android native staging, 4-tier prebuilt/source resolution, and CMake wiring for expo-aegon.
-// Resolve every path from this script's own location, never the consumer's rootProject.
 def aegonAndroidDir = buildscript.sourceFile.parentFile.parentFile
 def aegonPkgDir = aegonAndroidDir.parentFile
 def aegonRepoRoot = aegonPkgDir.parentFile?.parentFile
@@ -24,8 +22,6 @@ if (aegonPkgJson.isFile()) {
 }
 version = aegonVersion
 
-// Runs scripts/build-android.sh from a full Aegon checkout into the module's build directory.
-// Outside a full checkout, stops with an actionable message naming the three ways forward.
 abstract class BuildAegonNativeFromSourceTask extends DefaultTask {
   @Input abstract Property<String> getRepoRootPath()
   @OutputDirectory abstract DirectoryProperty getDistDir()
@@ -76,8 +72,6 @@ abstract class BuildAegonNativeFromSourceTask extends DefaultTask {
   }
 }
 
-// Stages lib/<abi>/libaegon.so and include/aegon.h for CMake so configureCMake* always consumes
-// validated, staged artifacts from the selected tier.
 abstract class StageAegonCmakeInputsTask extends DefaultTask {
   @Input abstract Property<String> getSourceRoot()
   @Input abstract ListProperty<String> getActiveAbis()
@@ -136,7 +130,6 @@ abstract class StageAegonCmakeInputsTask extends DefaultTask {
   }
 }
 
-// Stages lib/<abi>/libaegon.so into Android variant jniLibs/<abi>/libaegon.so.
 abstract class StageAegonJniLibsTask extends DefaultTask {
   @Input abstract Property<String> getSourceRoot()
   @Input abstract ListProperty<String> getActiveAbis()
@@ -180,8 +173,6 @@ abstract class StageAegonJniLibsTask extends DefaultTask {
   }
 }
 
-// Verifies dsp/libaegon_dsp_skel.so against dsp/libaegon_dsp_skel.so.sha256 and stages both
-// into assets/dsp/ (never jniLibs/). Fails fast on missing file, malformed hash, or mismatch.
 abstract class StageAegonDspAssetTask extends DefaultTask {
   @Input abstract Property<String> getSourceRoot()
   @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSourceFiles()
@@ -244,7 +235,6 @@ abstract class StageAegonDspAssetTask extends DefaultTask {
   }
 }
 
-// Supported Android ABIs (x86_64 is CPU-only for emulators), filtered by reactNativeArchitectures.
 def supportedAbis = ["arm64-v8a", "x86_64"]
 def rawAbis = (providers.gradleProperty("reactNativeArchitectures").orNull ?: "arm64-v8a,x86_64")
 def requestedAbis = rawAbis.split(",").collect { it.trim() }.findAll { it }
@@ -257,11 +247,6 @@ if (activeAbis.isEmpty()) {
 }
 def aegonIncludeDsp = ("arm64-v8a" in activeAbis)
 
-// Strict 4-tier resolution order:
-//   1. -PaegonBuildFromSource=true or AEGON_BUILD_FROM_SOURCE=1  -> source build
-//   2. -PaegonPrebuiltDir=<dir> or AEGON_PREBUILT_DIR            -> prebuilt (never falls back)
-//   3. bundled android/prebuilt/ folder                          -> prebuilt
-//   4. otherwise                                                 -> source build
 def buildFromSourceProp = (providers.gradleProperty("aegonBuildFromSource").orNull ?: "").trim()
 def buildFromSourceEnv = (providers.environmentVariable("AEGON_BUILD_FROM_SOURCE").orNull ?: "").trim()
 boolean aegonForceSource = buildFromSourceProp.equalsIgnoreCase("true") ||

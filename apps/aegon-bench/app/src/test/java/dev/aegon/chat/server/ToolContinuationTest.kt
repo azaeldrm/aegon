@@ -46,10 +46,6 @@ class ToolContinuationTest {
     )
   }
 
-  /**
-   * Raw text that a model of [family] outputs for [answer] after the template's generation prompt
-   * (excluding the final end-of-turn token, which is sampled but not fed into the KV cache).
-   */
   private fun rawModelOutputFor(family: ChatTemplateFamily, answer: ApiMessage): String {
     if (answer.toolCalls.isEmpty()) return answer.content
     return when (family) {
@@ -154,8 +150,6 @@ class ToolContinuationTest {
       val full = tpl.prompt(before + answer + added, emptyList(), ApiToolChoice.Auto)
 
       if (family == ChatTemplateFamily.QWEN35) {
-        // Known accepted difference: Qwen3.5 drops `<think>\n\n</think>\n\n` on older assistant turns
-        // once a newer user turn exists, while the KV cache already holds that prefilled think block.
         val normalized = incremental.replaceFirst(
           "<|im_start|>assistant\n<think>\n\n</think>\n\n${answer.content}<|im_end|>\n",
           "<|im_start|>assistant\n${answer.content}<|im_end|>\n",
@@ -281,8 +275,6 @@ class ToolContinuationTest {
         val prefix = tpl.assistantPrefix(tools, choice)
         val rawFull = rawModelOutputFor(family, answer)
 
-        // Granite's history puts a newline between `<think></think>` and `<tool_call>`, while forced
-        // prefix starts directly at `<tool_call>`.
         val rawWithoutGraniteLeadNewline = if (family == ChatTemplateFamily.GRANITE4) {
           rawFull.removePrefix("\n")
         } else {
@@ -360,7 +352,6 @@ class ToolContinuationTest {
     val tools = listOf(weatherTool)
     val tpl = ToolTemplates.of(ChatTemplateFamily.GEMMA4)
 
-    // Case A: after plain text answer, `added` ends with text + tool call + tool result (closed turn).
     val beforeA = listOf(ApiMessage(ApiRole.USER, "Hi"))
     val answerA = ApiMessage(ApiRole.ASSISTANT, "Hello!")
     val addedA = listOf(
@@ -384,7 +375,6 @@ class ToolContinuationTest {
       tpl.prompt(beforeA, tools, ApiToolChoice.Auto) + rawModelOutputFor(ChatTemplateFamily.GEMMA4, answerA) + contA,
     )
 
-    // Case B: after a tool call answer, `added` has its tool result + a second assistant call with text + tool result.
     val beforeB = listOf(ApiMessage(ApiRole.USER, "Check Paris then Tokyo."))
     val answerB = ApiMessage(
       role = ApiRole.ASSISTANT,

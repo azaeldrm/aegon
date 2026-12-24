@@ -1,7 +1,6 @@
 package dev.aegon.chat.markdown
 
 object MarkdownParser {
-  /** Models often emit HTML line breaks inside GFM table cells; render them as real line breaks. */
   internal val BR_TAG_REGEX = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
 
   private const val MAX_QUOTE_DEPTH = 4
@@ -295,7 +294,6 @@ object MarkdownParser {
         }
 
         is OpenState.Heading -> {
-          // A heading only stays open when it was the last line (!hasNewline), so we never reach here.
           idx++
         }
 
@@ -690,7 +688,6 @@ object MarkdownParser {
     }
     if (line[i] != ' ' && line[i] != '\t') return null
     var text = line.substring(i).trim()
-    // Strip optional closing ATX hashes preceded by space/tab.
     var end = text.length
     while (end > 0 && text[end - 1] == '#') end--
     if (end < text.length && (end == 0 || text[end - 1] == ' ' || text[end - 1] == '\t')) {
@@ -1234,7 +1231,6 @@ object MarkdownParser {
   ): Pair<MarkdownInline, Int>? {
     if (runLen != 3) return null
     val contentStart = start + 3
-    // 1) Direct closing ***
     val directClose = findClosingRunExactOrMore(text, contentStart, ch, target = 3)
     if (directClose != -1 && directClose > contentStart) {
       val inner = text.substring(contentStart, directClose)
@@ -1242,7 +1238,6 @@ object MarkdownParser {
       return MarkdownInline.Bold(listOf(MarkdownInline.Italic(parsed))) to (directClose + 3)
     }
 
-    // 2) Nested ***a* b** (inner italic closes first, outer bold closes later)
     val firstSingle = findClosingSingleRun(text, contentStart, ch)
     if (firstSingle != -1 && firstSingle > contentStart) {
       val outerDouble = findClosingDoubleRun(text, firstSingle + 1, ch)
@@ -1256,7 +1251,6 @@ object MarkdownParser {
       }
     }
 
-    // 3) Nested ***a** b* (inner bold closes first, outer italic closes later)
     val firstDouble = findClosingDoubleRun(text, contentStart, ch)
     if (firstDouble != -1 && firstDouble > contentStart) {
       val outerSingle = findClosingSingleRun(text, firstDouble + 2, ch)
@@ -1447,10 +1441,6 @@ class IncrementalMarkdownParser {
     openBlocksCached = emptyList()
   }
 
-  /**
-   * Advances the parser with the latest streamed [text].
-   * Returns `true` if one or more new closed blocks were committed in this step.
-   */
   fun advance(text: String): Boolean {
     if (text == lastText) return false
 
@@ -1478,10 +1468,6 @@ class IncrementalMarkdownParser {
     return addedClosed
   }
 
-  /**
-   * Finalizes the stream: promotes any remaining open blocks into [closedBlocks]
-   * without touching already-closed block IDs or instances.
-   */
   fun finalize(text: String): Boolean {
     val addedFromAdvance = advance(text)
     if (openBlocksCached.isEmpty()) return addedFromAdvance

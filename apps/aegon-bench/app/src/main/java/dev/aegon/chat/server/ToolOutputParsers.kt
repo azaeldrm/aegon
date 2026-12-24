@@ -16,11 +16,6 @@ internal enum class ReasoningStyle {
   GEMMA_CHANNEL,
 }
 
-/**
- * Streaming parser for model output across all supported tool-call and reasoning formats.
- * Holds back only bytes that can still complete a marker (or trailing whitespace before a possible
- * call when tools are enabled), never loses text on malformed/truncated calls, and never throws.
- */
 internal class StreamingToolOutputParser(
   private val format: CallFormat,
   private val reasoningStyle: ReasoningStyle,
@@ -73,11 +68,9 @@ internal class StreamingToolOutputParser(
   private val pendingWs = StringBuilder()
   private var afterCall = false
 
-  // Reasoning buffering: holds leading whitespace until non-whitespace arrives so empty blocks emit nothing.
   private val reasoningLeadWs = StringBuilder()
   private var reasoningEmitted = false
 
-  // Call buffering: stores the opening whitespace (to restore on fallback) and raw call bytes.
   private val callLeadingWs = StringBuilder()
   private val callBuf = StringBuilder()
   private var callOpenerLen = 0
@@ -141,10 +134,8 @@ internal class StreamingToolOutputParser(
       return true
     }
 
-    // buf starts with '<'
     val cur = buf.toString()
 
-    // 1. Check exact end tokens
     for (endTok in endTokens) {
       if (cur.startsWith(endTok)) {
         buf.delete(0, endTok.length)
@@ -158,13 +149,11 @@ internal class StreamingToolOutputParser(
       }
     }
 
-    // A stray closer (the model reasoned without opening a block) is never content.
     if (cur.startsWith(reasoningClose)) {
       buf.delete(0, reasoningClose.length)
       return true
     }
 
-    // 2. Check reasoning opener
     if (cur.startsWith(reasoningOpen)) {
       buf.delete(0, reasoningOpen.length)
       if (!afterCall && pendingWs.isNotEmpty()) {
@@ -182,7 +171,6 @@ internal class StreamingToolOutputParser(
       return true
     }
 
-    // 3. Check call openers (longest match doesn't matter since they don't prefix each other)
     for (opener in callOpeners) {
       if (cur.startsWith(opener)) {
         buf.delete(0, opener.length)
@@ -197,12 +185,10 @@ internal class StreamingToolOutputParser(
       }
     }
 
-    // 4. If not EOF and cur could still be a prefix of any active marker, wait for more input.
     if (!eof && normalMarkers.any { it.startsWith(cur) }) {
       return false
     }
 
-    // 5. Not a marker: emit '<' as ordinary content.
     buf.deleteCharAt(0)
     handleNormalPlainText(out, "<", eof = false)
     return true
@@ -219,7 +205,6 @@ internal class StreamingToolOutputParser(
       lastNonWs--
     }
     if (lastNonWs < 0) {
-      // Pure whitespace chunk.
       pendingWs.append(text)
       if (eof && pendingWs.isNotEmpty()) {
         if (!afterCall) {
@@ -275,7 +260,6 @@ internal class StreamingToolOutputParser(
   private fun processReasoning(out: MutableList<ParsedPart>, eof: Boolean): Boolean {
     if (buf.isEmpty()) {
       if (eof) {
-        // Unclosed reasoning block at EOF stays reasoning (empty blocks produce nothing).
         reasoningLeadWs.setLength(0)
         reasoningEmitted = false
         state = State.NORMAL
@@ -350,7 +334,6 @@ internal class StreamingToolOutputParser(
   }
 
   private fun processAfterOptionalClose(out: MutableList<ParsedPart>, eof: Boolean): Boolean {
-    // Consume optional whitespace + `</tool_call>` right after a completed XML/Hermes call.
     var wsEnd = 0
     while (wsEnd < buf.length && buf[wsEnd].isWhitespace()) wsEnd++
     if (wsEnd > 0) {
@@ -376,7 +359,6 @@ internal class StreamingToolOutputParser(
     if (!eof && closeTag.startsWith(cur)) {
       return false
     }
-    // Missing `</tool_call>`: return to NORMAL (preserving pendingWs for next token).
     state = State.NORMAL
     return true
   }
@@ -413,7 +395,6 @@ internal class StreamingToolOutputParser(
         true
       }
       CallParseResult.Invalid -> {
-        // Degrade opener to content and re-scan the rest in NORMAL so later valid calls still parse.
         val raw = callBuf.toString()
         val opener = raw.substring(0, callOpenerLen.coerceAtMost(raw.length))
         val rest = raw.substring(opener.length)
@@ -455,10 +436,6 @@ internal class StreamingToolOutputParser(
     data object Incomplete : CallParseResult
     data object Invalid : CallParseResult
   }
-
-  // -------------------------------------------------------------------------
-  // Format 1: XML_TOOL_CALL (<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>)
-  // -------------------------------------------------------------------------
 
   private fun parseXmlToolCall(s: String): CallParseResult {
     var pos = 0
@@ -541,10 +518,6 @@ internal class StreamingToolOutputParser(
       return CallParseResult.Invalid
     }
   }
-
-  // -------------------------------------------------------------------------
-  // Format 2: MINICPM_XML (<function name="..."><param name="...">...</param></function>)
-  // -------------------------------------------------------------------------
 
   private fun parseMiniCpmCall(s: String): CallParseResult {
     if (!s.startsWith("<function")) return CallParseResult.Invalid
@@ -677,10 +650,6 @@ internal class StreamingToolOutputParser(
     }
     return AttrResult.Parsed(value, endQuote + 1)
   }
-
-  // -------------------------------------------------------------------------
-  // Format 3: GEMMA (<|tool_call>call:NAME{k:v}<tool_call|>)
-  // -------------------------------------------------------------------------
 
   private fun parseGemmaCall(s: String): CallParseResult {
     val open = "<|tool_call>"
@@ -824,7 +793,7 @@ internal class StreamingToolOutputParser(
 
     private fun parseArray(depth: Int): GemmaValResult {
       if (depth > maxDepth) return GemmaValResult.Invalid
-      pos++ // '['
+      pos++
       skipWs()
       if (pos >= s.length) return GemmaValResult.Incomplete
       val items = ArrayList<MiniJsonValue>()
@@ -918,10 +887,6 @@ internal class StreamingToolOutputParser(
     }
   }
 
-  // -------------------------------------------------------------------------
-  // Format 4: HERMES_JSON (<tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>)
-  // -------------------------------------------------------------------------
-
   private fun parseHermesCall(s: String): CallParseResult {
     val open = "<tool_call>"
     if (!s.startsWith(open)) return CallParseResult.Invalid
@@ -998,10 +963,6 @@ internal class StreamingToolOutputParser(
     )
   }
 
-  // -------------------------------------------------------------------------
-  // Schema-guided XML value conversion and helpers
-  // -------------------------------------------------------------------------
-
   private fun convertXmlValue(tool: ApiTool?, paramName: String, rawText: String): MiniJsonValue {
     val props = tool?.parameters?.entries?.get("properties") as? MiniJsonValue.Obj
     val propSchema = props?.entries?.get(paramName) as? MiniJsonValue.Obj
@@ -1028,8 +989,6 @@ internal class StreamingToolOutputParser(
       }
     }
 
-    // Union type (`type: [...]`) or missing type: parse as JSON (plus exact Python True/False/None)
-    // if non-string, else keep as text.
     return parseNonStringJsonOrText(rawText)
   }
 

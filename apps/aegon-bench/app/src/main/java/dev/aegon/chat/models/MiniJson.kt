@@ -1,9 +1,5 @@
 package dev.aegon.chat.models
 
-/**
- * Minimal pure-Kotlin RFC 8259 JSON parser and string escaper (zero dependencies, works identically
- * on JVM unit tests and Android without `org.json` stubs).
- */
 internal sealed interface MiniJsonValue {
   data class Obj(val entries: Map<String, MiniJsonValue>) : MiniJsonValue
   data class Arr(val items: List<MiniJsonValue>) : MiniJsonValue
@@ -98,7 +94,7 @@ internal object MiniJson {
     }
 
     private fun parseObject(depth: Int): MiniJsonValue.Obj {
-      pos++ // '{'
+      pos++
       skipWs()
       val map = LinkedHashMap<String, MiniJsonValue>()
       if (!isEof() && s[pos] == '}') {
@@ -132,7 +128,7 @@ internal object MiniJson {
     }
 
     private fun parseArray(depth: Int): MiniJsonValue.Arr {
-      pos++ // '['
+      pos++
       skipWs()
       val list = ArrayList<MiniJsonValue>()
       if (!isEof() && s[pos] == ']') {
@@ -155,7 +151,7 @@ internal object MiniJson {
     }
 
     private fun parseString(): String {
-      pos++ // '"'
+      pos++
       val sb = StringBuilder()
       while (pos < s.length) {
         val ch = s[pos++]

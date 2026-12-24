@@ -34,7 +34,6 @@ class DspAssetExtractorTest {
         assertTrue(metaFile.isFile)
         assertEquals(first.fingerprint.toMetaLine(), metaFile.readText().trim())
 
-        // Pin mtime to verify the second call performs no disk write.
         val pinnedTime = 1_700_000_000_000L
         assertTrue(first.skeletonFile.setLastModified(pinnedTime))
 
@@ -86,7 +85,6 @@ class DspAssetExtractorTest {
         val first = DspAssetExtractor.ensureExtracted(targetDir) { ByteArrayInputStream(payload) }
         assertTrue(requireNotNull(first).extracted)
 
-        // Corrupt a single byte in place without changing file size.
         val corrupted = payload.copyOf().apply { this[100] = (this[100].toInt() xor 0xFF).toByte() }
         first.skeletonFile.writeBytes(corrupted)
 

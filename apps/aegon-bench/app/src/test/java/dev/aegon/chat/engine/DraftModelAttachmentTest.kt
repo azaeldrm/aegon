@@ -30,7 +30,6 @@ class DraftModelAttachmentTest {
     val attached = mutableListOf<Pair<Long, String>>()
     val warnings = mutableListOf<String>()
 
-    // 1) Absent drafter dir -> skips without calling native attacher.
     assertFalse(
       DraftModelAttachment.attachIfAvailable(
         sessionPtr = 101L,
@@ -46,7 +45,6 @@ class DraftModelAttachmentTest {
     assertTrue(attached.isEmpty())
     assertTrue(warnings.isEmpty())
 
-    // 2) Partial drafter dir (missing .complete marker) -> skips.
     val dir = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m").apply { mkdirs() }
     File(dir, DrafterStorage.CONFIG_FILE_NAME).writeText("{}")
     File(dir, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(32) { 1 })
@@ -65,13 +63,11 @@ class DraftModelAttachmentTest {
     )
     assertTrue(attached.isEmpty())
 
-    // 3) Partial drafter dir (has .complete but leftover .part file) -> skips.
     DrafterStorage.writeCompleteMarker(dir)
     val leftoverPart = File(dir, "mtp.safetensors.part").apply { writeBytes(ByteArray(8)) }
     assertNull(DraftModelAttachment.resolveCompleteDir(aegonFile))
     assertTrue(leftoverPart.delete())
 
-    // 4) Complete drafter dir + speculative=false -> skips.
     assertFalse(
       DraftModelAttachment.attachIfAvailable(
         sessionPtr = 101L,
@@ -86,10 +82,8 @@ class DraftModelAttachmentTest {
     )
     assertTrue(attached.isEmpty())
 
-    // 5) Raw .gguf model -> skips.
     assertNull(DraftModelAttachment.resolveCompleteDir(ggufFile))
 
-    // 6) Complete drafter dir + speculative=true -> attaches!
     assertTrue(
       DraftModelAttachment.attachIfAvailable(
         sessionPtr = 101L,
@@ -114,7 +108,6 @@ class DraftModelAttachmentTest {
 
     val warnings = mutableListOf<String>()
 
-    // Non-OK status code
     val statusOk = DraftModelAttachment.attachIfAvailable(
       sessionPtr = 202L,
       modelFile = aegonFile,
@@ -127,7 +120,6 @@ class DraftModelAttachmentTest {
     assertEquals(1, warnings.size)
     assertTrue(warnings[0].contains("dimension mismatch"))
 
-    // Throwable from native layer
     val throwOk = DraftModelAttachment.attachIfAvailable(
       sessionPtr = 203L,
       modelFile = aegonFile,
@@ -157,7 +149,6 @@ class DraftModelAttachmentTest {
     val attached = mutableListOf<Pair<Long, String>>()
     val warnings = mutableListOf<String>()
 
-    // Non-Vulkan backends must skip DSpark cleanly without calling native attacher or logging warnings.
     for (backend in listOf(Backend.HEXAGON, Backend.HYBRID, Backend.CPU, Backend.AUTO)) {
       assertNull(
         "resolveCompleteDir must skip DSpark on $backend",
@@ -178,7 +169,6 @@ class DraftModelAttachmentTest {
         ),
       )
     }
-    // Unknown backend (null) also refuses to attach a Vulkan-only DSpark drafter.
     assertFalse(
       DraftModelAttachment.attachIfAvailable(
         sessionPtr = 301L,
@@ -195,7 +185,6 @@ class DraftModelAttachmentTest {
     assertTrue(attached.isEmpty())
     assertTrue(warnings.isEmpty())
 
-    // Vulkan attaches cleanly!
     assertEquals(lfm3Dir, DraftModelAttachment.resolveCompleteDir(lfm3File, Backend.VULKAN))
     assertTrue(
       DraftModelAttachment.attachIfAvailable(
@@ -213,7 +202,6 @@ class DraftModelAttachmentTest {
     assertEquals(listOf(302L to lfm3Dir.absolutePath), attached)
     assertTrue(warnings.isEmpty())
 
-    // Side-loaded/renamed .aegon with a DSpark config.json is also guarded on Hexagon/Hybrid.
     val renamedFile = File(modelsDir, "my-custom-lfm3.aegon").apply { writeBytes(ByteArray(16)) }
     val renamedDir = File(DrafterStorage.draftersRoot(modelsDir), "my-custom-lfm3").apply { mkdirs() }
     File(renamedDir, DrafterStorage.CONFIG_FILE_NAME).writeText(
@@ -226,7 +214,6 @@ class DraftModelAttachmentTest {
     assertNull(DraftModelAttachment.resolveCompleteDir(renamedFile, Backend.HYBRID))
     assertEquals(renamedDir, DraftModelAttachment.resolveCompleteDir(renamedFile, Backend.VULKAN))
 
-    // Non-DSpark drafters (e.g. Qwen3.5 MTP) continue to attach on Hexagon and Hybrid.
     val qwenFile = File(modelsDir, "Qwen3.5-2B-q3_m.aegon").apply { writeBytes(ByteArray(16)) }
     val qwenDir = createCompleteDrafterDir(modelsDir, "Qwen3.5-2B-q3_m", DrafterStorage.QWEN_WEIGHTS_FILE_NAME)
     assertFalse(DrafterStorage.isDsparkDir(qwenDir))

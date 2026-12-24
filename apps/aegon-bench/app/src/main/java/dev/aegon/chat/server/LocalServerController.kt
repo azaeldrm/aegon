@@ -22,7 +22,6 @@ internal sealed interface LocalServerState {
   data class Failed(val message: String) : LocalServerState
 }
 
-/** Minimal lifecycle seam over [LocalApiServer] so [LocalServerController] stays pure-JVM testable. */
 internal interface ManagedHttpServer {
   fun start(port: Int): Int
   fun stop()
@@ -33,10 +32,6 @@ private class RealManagedHttpServer(private val server: LocalApiServer) : Manage
   override fun stop() = server.stop()
 }
 
-/**
- * Pure-JVM controller owning the local HTTP server lifecycle and mirroring [ServerSession.activity]
- * into [state]. Contains no Android classes.
- */
 internal class LocalServerController(
   private val activity: StateFlow<ServerActivity>,
   private val scope: CoroutineScope,
@@ -73,10 +68,6 @@ internal class LocalServerController(
   val isRunning: Boolean
     get() = _state.value is LocalServerState.Running
 
-  /**
-   * Starts listening on loopback [port]. If already running on the same port, this is a no-op.
-   * Calling while running on another port restarts cleanly on [port].
-   */
   fun start(port: Int): Job {
     val valid = (allowEphemeralPort && port == 0) ||
       port in AppSettings.MIN_LOCAL_SERVER_PORT..AppSettings.MAX_LOCAL_SERVER_PORT
@@ -171,7 +162,6 @@ internal class LocalServerController(
     return job
   }
 
-  /** Stops the server and closes active sockets. Idempotent. */
   fun stop() {
     val serverToStop: ManagedHttpServer?
     val startToCancel: Job?
@@ -195,10 +185,6 @@ internal class LocalServerController(
     runCatching { serverToStop?.stop() }
   }
 
-  /**
-   * Transitions to [LocalServerState.Failed] after an external start failure such as Android
-   * refusing foreground service launch.
-   */
   fun markFailed(message: String) {
     val serverToStop: ManagedHttpServer?
     val startToCancel: Job?
@@ -246,14 +232,9 @@ internal class LocalServerController(
   }
 }
 
-/**
- * Pure-JVM lifecycle policies shared by [dev.aegon.chat.AegonChatApp] and tested without Android.
- */
 internal object LocalServerLifecyclePolicy {
   enum class OnStopAction {
-    /** Server is off: stop benchmark and free the model as before. */
     RELEASE_ENGINE,
-    /** Server is on: stop benchmark and any Chat turn, but keep the loaded model for API requests. */
     KEEP_ENGINE_STOP_CHAT,
   }
 
@@ -266,10 +247,6 @@ internal object LocalServerLifecyclePolicy {
   fun shouldReleaseOnServerStop(appInForeground: Boolean, chatBusy: Boolean, benchRunning: Boolean): Boolean =
     !appInForeground && !chatBusy && !benchRunning
 
-  /**
-   * Under severe memory pressure while the server is running and idle, frees the model through
-   * [gate] without waiting or interrupting an active turn. Returns true if the model was freed.
-   */
   suspend fun releaseIdleServerModelIfFree(
     serverActive: Boolean,
     gate: EngineGate,
@@ -292,7 +269,6 @@ internal object LocalServerLifecyclePolicy {
   }
 }
 
-/** Formats the Local server foreground notification text and decides wake-lock demand. */
 internal object LocalServerNotificationPolicy {
   const val TITLE = "Local server"
   const val UPDATE_MIN_INTERVAL_MS = 500L

@@ -24,11 +24,6 @@ fun interface ImagePixelLoader {
   suspend fun load(attachment: ChatImageAttachment, maxTokens: Int): ImagePixels
 }
 
-/**
- * Decodes user-selected or camera-captured photos off the main thread:
- * bounds-first subsampling, EXIF uprighting, scaling to at most [MAX_LONG_SIDE] px,
- * alpha compositing over white, RGB extraction, and cached JPEG storage.
- */
 object ImageDecoder {
   const val MAX_LONG_SIDE = 1536
   const val JPEG_QUALITY = 92
@@ -45,7 +40,6 @@ object ImageDecoder {
   fun createCameraCaptureFile(context: Context): File =
     File(cameraCapturesDir(context), "capture_${UUID.randomUUID()}.jpg")
 
-  /** Largest power-of-two sample size that keeps the long side at or above [maxLongSide]. */
   fun calculateInSampleSize(width: Int, height: Int, maxLongSide: Int = MAX_LONG_SIDE): Int {
     if (width <= 0 || height <= 0 || maxLongSide <= 0) return 1
     var sample = 1
@@ -56,7 +50,6 @@ object ImageDecoder {
     return sample
   }
 
-  /** Proportions scaled so the longer side is at most [maxLongSide]. */
   fun scaledDimensions(width: Int, height: Int, maxLongSide: Int = MAX_LONG_SIDE): Pair<Int, Int> {
     if (width <= 0 || height <= 0) return 1 to 1
     val longSide = max(width, height)
@@ -67,7 +60,6 @@ object ImageDecoder {
     return w to h
   }
 
-  /** Converts packed ARGB_8888 pixels to tightly packed RGB bytes, blending transparency over white. */
   fun argbPixelsToRgb(pixels: IntArray): ByteArray {
     val rgb = ByteArray(pixels.size * 3)
     var out = 0
@@ -99,10 +91,6 @@ object ImageDecoder {
     return argbPixelsToRgb(pixels)
   }
 
-  /**
-   * Decodes [uri], fixes EXIF orientation, scales to at most [MAX_LONG_SIDE], composites
-   * transparent pixels over white, and saves a JPEG copy in [cacheDir].
-   */
   suspend fun importFromUri(
     contentResolver: ContentResolver,
     uri: Uri,
@@ -158,7 +146,6 @@ object ImageDecoder {
     }
   }
 
-  /** Decodes a cached image file into tightly packed RGB bytes for multimodal inference. */
   suspend fun decodeFileToRgb(
     file: File,
     maxTokens: Int = 0,
@@ -201,7 +188,6 @@ object ImageDecoder {
     }
   }
 
-  /** Decodes a downsampled bitmap for composer or bubble thumbnails. */
   fun decodeThumbnail(file: File, maxSidePx: Int = 384): Bitmap? {
     if (!file.isFile) return null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -229,10 +215,6 @@ object ImageDecoder {
     }
   }
 
-  /**
-   * Removes leftover cached photos from earlier app runs without touching attachments created in
-   * the current process or recent camera captures that may still be awaiting their activity result.
-   */
   fun cleanupStaleCaches(
     chatImagesDir: File,
     cameraCapturesDir: File,

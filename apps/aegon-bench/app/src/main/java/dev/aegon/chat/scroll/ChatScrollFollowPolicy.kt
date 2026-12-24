@@ -21,29 +21,22 @@ data class ScrollFollowDecision(
 )
 
 sealed interface ScrollFollowEvent {
-  /** User dragged or flung upward (toward earlier messages). */
   data class UserScrolledUp(val atBottom: Boolean) : ScrollFollowEvent
 
-  /** User dragged or flung downward (toward the newest message). */
   data class UserScrolledDown(val atBottom: Boolean) : ScrollFollowEvent
 
-  /** Layout or scroll position changed while user is scrolling (e.g. momentum fling settled). */
   data class UserScrollPositionChanged(val atBottom: Boolean) : ScrollFollowEvent
 
-  /** New message appended or active streaming message grew in content/height. */
   data class ContentGrew(
     val isStreaming: Boolean,
     val isNewMessage: Boolean,
     val atBottom: Boolean,
   ) : ScrollFollowEvent
 
-  /** Viewport height changed (for example IME keyboard opened or closed). */
   data class ViewportResized(val atBottom: Boolean) : ScrollFollowEvent
 
-  /** User tapped the floating jump-to-latest button. */
   data class JumpToBottomClicked(val isStreaming: Boolean) : ScrollFollowEvent
 
-  /** Conversation was cleared ("New chat"). */
   data object ConversationCleared : ScrollFollowEvent
 }
 
@@ -179,11 +172,6 @@ object ChatScrollFollowPolicy {
     }
   }
 
-  /**
-   * Computes how many pixels remain below the visible content viewport end.
-   * Returns `0` when the last item's bottom is at or above the viewport end,
-   * or `Int.MAX_VALUE` when the last item is not currently visible at all.
-   */
   fun distanceToBottomPx(
     totalItemsCount: Int,
     lastVisibleItemIndex: Int?,

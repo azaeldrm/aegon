@@ -80,7 +80,6 @@ class BenchScreensTest {
     Look("dark-360", widthDp = 360, heightDp = 800),
     Look("light-360", dark = false, widthDp = 360, heightDp = 800),
     Look("dark-360-font200", widthDp = 360, heightDp = 800, fontScale = 2f),
-    // Tall, so a picture also shows what is reached by scrolling.
     Look("light-360-font200-tall", dark = false, widthDp = 360, heightDp = 2400, fontScale = 2f),
   )
 
@@ -315,7 +314,6 @@ class BenchScreensTest {
     var dark by mutableStateOf(true)
     harness.interact({ Look(dark) }) {
       rule.runOnIdle {
-        // site.css: --signal-text, --bar-2, --bar-3
         assertEquals(Color(0xFFF4D438), seen[BenchProcessor.HYBRID])
         assertEquals(Color(0xFFF2F1EB), seen[BenchProcessor.VULKAN])
         assertEquals(Color(0xFF85888B), seen[BenchProcessor.HEXAGON])

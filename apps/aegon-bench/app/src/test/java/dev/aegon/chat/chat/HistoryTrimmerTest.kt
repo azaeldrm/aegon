@@ -171,9 +171,6 @@ class HistoryTrimmerTest {
       ChatMessage(ChatRole.ASSISTANT, "reply2"),
     )
 
-    // Budget = 1200 - 200 - 64 = 936 tokens.
-    // Gemma (280/img): fixed = 4 + (8 + 4 + 280) = 296; turn2 = (8+6+280)+(8+6) = 308 (total 604);
-    // turn1 = (8+5+280)+(8+6) = 307 (total 911 <= 936) => keeps ALL 4 messages!
     val gemmaTrimmed = HistoryTrimmer.trimToBudget(
       systemPrompt = "",
       priorHistory = history,
@@ -188,7 +185,6 @@ class HistoryTrimmerTest {
     assertEquals(4, gemmaTrimmed.keptMessages.size)
     assertEquals(0, gemmaTrimmed.droppedMessages)
 
-    // Qwen (512/img): fixed = 4 + (8 + 4 + 512) = 528; turn2 = (8+6+512)+(8+6) = 540 => 1068 > 936 => drops all!
     val qwenTrimmed = HistoryTrimmer.trimToBudget(
       systemPrompt = "",
       priorHistory = history,

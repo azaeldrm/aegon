@@ -92,7 +92,6 @@ fun AegonIcon(
   )
 }
 
-/** The Hex Coil mark. Up to 32 dp it uses the simplified drawing, above that the full one. */
 @Composable
 fun AegonMark(
   size: Dp,
@@ -116,7 +115,6 @@ fun AegonMark(
   }
 }
 
-/** Small solid hexagon used as a status marker. */
 @Composable
 fun HexDot(
   color: Color,
@@ -173,7 +171,6 @@ fun AegonButton(
   }
 }
 
-/** 48 dp icon button. */
 @Composable
 fun AegonIconButton(
   @DrawableRes icon: Int,
@@ -195,7 +192,6 @@ fun AegonIconButton(
   }
 }
 
-/** The hexagonal Send button; while the model works it becomes Stop. */
 @Composable
 fun HexSendButton(
   isBusy: Boolean,
@@ -240,7 +236,6 @@ fun HexSendButton(
   }
 }
 
-/** Where the model runs, and how fast. The rate is yellow only while it is changing. */
 @Composable
 fun BackendPill(
   backend: String,
@@ -253,11 +248,9 @@ fun BackendPill(
   isError: Boolean = false,
 ) {
   val c = Aegon.colors
-  // On a narrow screen or with large text the unit goes, so the title keeps its room.
   val density = LocalDensity.current
   val widthDp = with(density) { LocalWindowInfo.current.containerSize.width.toDp() }
   val showUnit = widthDp / density.fontScale >= 380.dp
-  // The border flashes yellow once when the model moves to another backend.
   val flash = remember { Animatable(0f) }
   var shownBackend by remember { mutableStateOf(backend) }
   val reduced = LocalReducedMotion.current
@@ -321,7 +314,6 @@ fun BackendPill(
   }
 }
 
-/** Hexagonal badge: a size tag ("2B") or an icon. */
 @Composable
 fun HexBadge(
   modifier: Modifier = Modifier,
@@ -339,7 +331,6 @@ fun HexBadge(
   }
 }
 
-/** Model badge text. Its size ignores the font scale so it always stays inside the hexagon. */
 @Composable
 fun HexBadgeText(text: String, ink: Color) {
   val density = LocalDensity.current
@@ -393,7 +384,6 @@ fun AegonCard(
   )
 }
 
-/** Visual part of the switch; the row around it is what the user toggles. */
 @Composable
 private fun SwitchTrack(checked: Boolean) {
   val c = Aegon.colors
@@ -442,7 +432,6 @@ fun AegonSwitchRow(
   }
 }
 
-/** Switch with its label after it, for tight places such as the browse bar. */
 @Composable
 fun AegonInlineSwitch(
   label: String,
@@ -474,7 +463,6 @@ fun <T> SegmentedChoice(
   enabled: Boolean = true,
 ) {
   val c = Aegon.colors
-  // The 48 dp tall box is the touch target; the drawn control keeps the design's height.
   Row(
     modifier = modifier
       .drawBehind {
@@ -520,7 +508,6 @@ fun <T> SegmentedChoice(
   }
 }
 
-/** 4 dp progress bar. A null [fraction] means the total is unknown. */
 @Composable
 fun AegonProgressBar(
   fraction: Float?,
@@ -561,7 +548,6 @@ fun AegonProgressBar(
   }
 }
 
-/** Three hexagon cells that pulse in turn until the first token; still at 1 / .6 / .35 with reduced motion. */
 @Composable
 fun ThinkingCells(modifier: Modifier = Modifier) {
   val color = Aegon.colors.signalText
@@ -597,14 +583,12 @@ private const val THINK_MS = 1200
 private val STILL_ALPHA = floatArrayOf(1f, 0.6f, 0.35f)
 private val PulseEase = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
 
-/** Opacity of [cell] at [phase] (0..1): .25 to 1 at 40 % and back, each cell 0.2 s after the one before. */
 internal fun thinkingAlpha(phase: Float, cell: Int): Float {
   val t = (phase - cell * 200f / THINK_MS + 1f) % 1f
   val k = if (t < 0.4f) PulseEase.transform(t / 0.4f) else 1f - PulseEase.transform((t - 0.4f) / 0.6f)
   return 0.25f + 0.75f * k
 }
 
-/** Mark (or custom [leading]), title and a mono subtitle, with an optional trailing slot. */
 @Composable
 fun AegonTopBar(
   title: String,
@@ -731,7 +715,6 @@ fun RowLabel(
   }
 }
 
-/** List row that opens something: a label, an optional mono value and a chevron. */
 @Composable
 fun AegonNavRow(
   title: String,
@@ -758,7 +741,6 @@ fun AegonNavRow(
   }
 }
 
-/** A state is a tiny hexagon and a word, never a coloured banner. */
 @Composable
 fun StateText(
   text: String,
@@ -770,7 +752,6 @@ fun StateText(
     modifier = modifier,
     horizontalArrangement = Arrangement.spacedBy(7.dp),
   ) {
-    // Centred on the first line, whatever the font scale.
     val firstLine = with(LocalDensity.current) { style.lineHeight.toDp() }
     Box(Modifier.height(firstLine), contentAlignment = Alignment.Center) {
       HexDot(color, width = 7.dp, height = 8.dp)

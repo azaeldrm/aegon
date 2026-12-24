@@ -18,10 +18,6 @@ import dev.aegoninfer.aegon.AegonSession
 import dev.aegoninfer.aegon.AegonSessionOptions
 import dev.aegoninfer.aegon.Backend
 
-/**
- * Minimal consumer activity verifying that an app with zero NDK/CMake/DSP config can compile
- * against and invoke the published `dev.aegoninfer:aegon-android` AAR artifact.
- */
 class SmokeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

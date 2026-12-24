@@ -72,7 +72,6 @@ import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 import java.time.ZoneId
 
-/** Everything the Bench tab can ask the app to do. */
 class BenchActions(
   val onRun: (BenchModel, Set<BenchProcessor>) -> Unit,
   val onStop: () -> Unit,
@@ -84,7 +83,6 @@ class BenchActions(
 
 private enum class BenchPage(val label: String) { NEW("New test"), RESULTS("Results") }
 
-/** Work that has to end before a benchmark can start, because it would share the processors. */
 internal enum class BenchBlocker { CHAT, TRANSFER, IMPORT }
 
 internal fun benchBlocker(chat: ChatEngineStatus, models: ModelManagerUiState): BenchBlocker? = when {
@@ -109,7 +107,6 @@ fun BenchScreen(
   device: DeviceProfile,
   actions: BenchActions,
   modifier: Modifier = Modifier,
-  /** The engine's clock and the time of day. Only tests pass their own. */
   clockNs: () -> Long = System::nanoTime,
   wallMs: () -> Long = System::currentTimeMillis,
   zone: ZoneId = ZoneId.systemDefault(),
@@ -237,7 +234,6 @@ fun BenchScreen(
 
 private fun deviceLine(device: DeviceProfile) = "${device.name} · ${device.ramLabel.removeSuffix(" RAM")}"
 
-/** Scrolls when the content is taller than the screen; [footer] stays in reach at the bottom. */
 @Composable
 internal fun ColumnScope.BenchPane(
   footer: (@Composable ColumnScope.() -> Unit)? = null,
@@ -491,7 +487,6 @@ internal fun BlockerDialog(
   }
 }
 
-/** Shown in Chat when a message has to wait for the benchmark. The message stays in the input. */
 @Composable
 fun BenchRunningDialog(live: LiveBench?, onStop: () -> Unit, onDismiss: () -> Unit) {
   LaunchedEffect(live == null) { if (live == null) onDismiss() }
@@ -516,7 +511,6 @@ fun BenchRunningDialog(live: LiveBench?, onStop: () -> Unit, onDismiss: () -> Un
   }
 }
 
-/** The screen going dark would end the benchmark. */
 @Composable
 fun KeepScreenOn() {
   val view = LocalView.current
@@ -526,7 +520,6 @@ fun KeepScreenOn() {
   }
 }
 
-/** A quiet button made of words and a chevron. */
 @Composable
 internal fun LinkButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
   val c = Aegon.colors

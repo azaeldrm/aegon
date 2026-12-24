@@ -1,9 +1,0 @@
-# Android cross-compilation linker configuration.
-# scripts/build-android.sh auto-detects ANDROID_NDK_ROOT / ANDROID_HOME and exports
-# CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER and CARGO_TARGET_AARCH64_LINUX_ANDROID_AR.
-# If invoking `cargo build --target aarch64-linux-android` directly, either export those
-# environment variables or uncomment and point to your local Android NDK 27+ installation:
-#
-# [target.aarch64-linux-android]
-# linker = "/path/to/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang"
-# ar = "/path/to/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"

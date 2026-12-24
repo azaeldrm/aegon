@@ -67,8 +67,6 @@ inline void clear_pending_exception(JNIEnv* env) {
     }
 }
 
-// Build a Java String from arbitrary UTF-8 bytes via `new String(byte[], StandardCharsets.UTF_8)`.
-// Avoids JNI `NewStringUTF`, which rejects standard 4-byte UTF-8 (emoji, etc.) and malformed bytes.
 jstring new_jstring_from_utf8(JNIEnv* env, const char* data, size_t len) {
     if (env == nullptr) {
         return nullptr;
@@ -166,7 +164,6 @@ void append_utf8_codepoint(std::string& out, uint32_t cp) {
     }
 }
 
-// Copies a Java String (UTF-16) into standard UTF-8 (not Modified UTF-8) without pinning across native calls.
 bool copy_jstring_utf8(JNIEnv* env, jstring jstr, std::string& out) {
     out.clear();
     if (env == nullptr || jstr == nullptr) {
@@ -517,7 +514,7 @@ static int aegon_token_trampoline(
     return 0;
 }
 
-}  // extern "C"
+}
 
 struct PackCallbackContext {
     JavaVM* jvm = nullptr;
@@ -614,7 +611,7 @@ static int aegon_pack_trampoline(
     return 0;
 }
 
-}  // extern "C"
+}
 
 bool extract_c_images(
     JNIEnv* env,
@@ -710,7 +707,6 @@ bool extract_c_images(
             return false;
         }
 
-        // Copy pixel data into native memory so GC arrays are never pinned across inference.
         out_buffers[idx].resize(static_cast<size_t>(byte_len));
         env->GetByteArrayRegion(
             elem,
@@ -733,7 +729,7 @@ bool extract_c_images(
     return true;
 }
 
-}  // namespace
+}
 
 extern "C" {
 
@@ -1732,4 +1728,4 @@ JNIEXPORT void JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativePackFileWithV
     }
 }
 
-}  // extern "C"
+}

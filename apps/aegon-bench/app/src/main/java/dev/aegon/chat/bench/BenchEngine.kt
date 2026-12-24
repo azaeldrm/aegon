@@ -14,10 +14,6 @@ import java.io.FileNotFoundException
 import java.util.concurrent.Executors
 
 interface BenchEngine {
-  /**
-   * Loads the model fresh, reads the prompt, writes the answer and frees everything again, noting the
-   * times in [trace]. Returns false when [isStopped] ended it early. Throws when the processor cannot do it.
-   */
   suspend fun test(
     modelPath: String,
     processor: BenchProcessor,
@@ -26,12 +22,6 @@ interface BenchEngine {
   ): Boolean
 }
 
-/**
- * Runs tests on the real engine, on a thread of its own. It takes the steps `aegon_generate` takes (prompt,
- * then one token at a time) but never ends early, so every processor writes the same number of tokens.
- * Loading and reading are single native calls; a stop takes effect when the current one returns.
- * A model with a downloaded draft model is tested with it, as Chat runs it.
- */
 class NativeBenchEngine(context: Context) : BenchEngine {
   private val appContext = context.applicationContext ?: context
 
@@ -81,7 +71,7 @@ class NativeBenchEngine(context: Context) : BenchEngine {
           AegonNative.nativeCreateSession(
             modelPtr = model,
             maxContextLen = BenchPlan.CONTEXT_TOKENS,
-            temperature = 0f, // Always the most likely token.
+            temperature = 0f,
             topP = 1f,
             topK = 0,
             seed = BenchPlan.SEED,
@@ -98,7 +88,6 @@ class NativeBenchEngine(context: Context) : BenchEngine {
       val prompt = BenchPrompt.tokens { AegonNative.nativeTokenize(model, it.toByteArray(), true) }
       trace.onPromptStart(System.nanoTime())
       AegonNative.nativePrefill(session, prompt)
-      // Reading the prompt also picks the first token of the answer.
       trace.onToken(System.nanoTime())
       for (i in 1 until trace.outputTokens) {
         if (isStopped()) return false
@@ -133,11 +122,6 @@ class NativeBenchEngine(context: Context) : BenchEngine {
 
 internal class BenchSession(val handle: Long, val drafted: Boolean)
 
-/**
- * Opens a session with the model's draft model, or a plain one when there is none or it cannot be used.
- * A draft model that fails gives way to a new session, because the first one would still guess ahead
- * from the text alone, and then one processor would be tested differently from the others.
- */
 internal fun openBenchSession(
   hasDraftModel: Boolean,
   create: (speculative: Boolean) -> Long,

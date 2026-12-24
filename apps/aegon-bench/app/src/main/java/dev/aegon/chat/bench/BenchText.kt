@@ -9,7 +9,6 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-/** Numbers and sentences of Bench, in one place so every screen says them the same way. */
 object BenchText {
   const val BACKGROUND_STOP =
     "The benchmark stopped because Aegon left the screen. Numbers from the background could not be compared."
@@ -29,7 +28,6 @@ object BenchText {
   fun shortSeconds(seconds: Double): String = number(seconds, 1) + " s"
   fun clock(ns: Long): String = number(ns / 1e9, 3)
 
-  /** GB as in the rest of the app: a billion bytes. */
   fun gigabytes(bytes: Long): String = number(bytes / 1e9, 2)
   fun temperature(celsius: Double): String = number(celsius, 1)
 
@@ -52,7 +50,6 @@ object BenchText {
     return "$day ${then.format(DateTimeFormatter.ofPattern(if (use24Hours) "HH:mm" else "h:mm a", Locale.US))}"
   }
 
-  /** A failed test in plain words. [trace] tells how far it came. */
   fun failure(error: Throwable, trace: BenchTrace): BenchResult.Failed {
     val said = error.message.orEmpty()
     val status = (error as? AegonNativeException)?.statusCode
@@ -69,7 +66,6 @@ object BenchText {
     return BenchResult.Failed(message, UserText.plain(said).trim().takeIf { it.isNotEmpty() })
   }
 
-  /** The text behind "Copy numbers". */
   fun copy(run: BenchRun, processor: BenchProcessor, m: BenchMeasurement, device: String, date: String): String =
     buildString {
       appendLine("${run.modelName} · ${run.profile} on ${processor.label}")

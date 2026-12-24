@@ -32,10 +32,6 @@ private val TABS = listOf(
   TabItem(AppTab.SETTINGS, "Settings", R.drawable.ic_settings),
 )
 
-/**
- * Edge-to-edge frame with the bottom tabs. The keyboard slides over the tabs and the content then
- * ends at its top edge, so the message bar follows the keyboard without a jump.
- */
 @Composable
 fun AppShell(
   tab: AppTab,
@@ -45,7 +41,6 @@ fun AppShell(
 ) {
   val bg = Aegon.colors.bg
   val ime = WindowInsets.ime
-  // Only one tab is composed at a time; this keeps the typed message and scroll position of the others.
   val tabStates = rememberSaveableStateHolder()
   Layout(
     contents = listOf(

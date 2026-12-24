@@ -144,7 +144,7 @@ class InteractionTest {
 
   @Test
   fun attachButtonFollowsModelVisionAndSwitchingModelKeepsDraftAndExplains() {
-    var activeModel by mutableStateOf<InstalledModel>(SampleData.gemma) // hasVision = true
+    var activeModel by mutableStateOf<InstalledModel>(SampleData.gemma)
     var attached by mutableStateOf(listOf(ChatImageAttachment("1", "/tmp/missing.jpg", 100, 100)))
     var sentText: String? = null
 
@@ -165,25 +165,21 @@ class InteractionTest {
         onClearImages = { attached = emptyList() },
       )
     }) {
-      // Vision model shows attach button and allows sending image with no text -> "Describe this image."
       rule.onNodeWithContentDescription("Attach image").assertIsDisplayed()
       rule.onNodeWithContentDescription("Attached image 1").assertIsDisplayed()
       rule.onNodeWithTag("chat_input").performTextInput("keep this draft")
 
-      // Switch to text-only model: attach button hides, draft and image are preserved, explanation appears, Send is disabled.
-      activeModel = SampleData.qwen // hasVision = false
+      activeModel = SampleData.qwen
       assertEquals(0, rule.onAllNodesWithContentDescription("Attach image").fetchSemanticsNodes().size)
       rule.onNodeWithText("keep this draft").assertIsDisplayed()
       rule.onNodeWithContentDescription("Attached image 1").assertIsDisplayed()
       rule.onNodeWithText("can't read images", substring = true).assertIsDisplayed()
       rule.onNodeWithContentDescription("Send").assertIsNotEnabled()
 
-      // Switch back to vision model and clear draft -> Send with image only asks "Describe this image."
       activeModel = SampleData.gemma
       rule.onNodeWithContentDescription("Send").assertIsEnabled()
     }
 
-    // Also test sending with empty text + attached image directly.
     attached = listOf(ChatImageAttachment("2", "/tmp/missing2.jpg", 100, 100))
     harness.interact({
       ChatScreen(

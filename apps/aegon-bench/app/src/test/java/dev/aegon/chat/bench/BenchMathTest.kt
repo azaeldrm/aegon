@@ -24,7 +24,6 @@ class BenchMathTest {
       startTempC = null,
     )
     assertEquals(512.0, m.readingRate, 1e-9)
-    // 127 tokens after the first one, 50 ms each. Counting 128 would claim 20.16.
     assertEquals(20.0, m.writingRate, 1e-9)
     assertEquals(0.9, m.loadSeconds, 1e-9)
     assertEquals(1.905, m.firstTokenSeconds, 1e-9)
@@ -34,12 +33,10 @@ class BenchMathTest {
 
   @Test
   fun theLineAveragesTheLastEightTokens() {
-    // Ten tokens at 10 ms, then 20 ms each.
     val times = (0..9).map { it * 10 * ms } + (1..20).map { 90 * ms + it * 20 * ms }
     val line = BenchMath.speedLine(times)
     assertEquals(SpeedPoint(2, 100.0), line.first())
     assertEquals(100.0, line.first { it.token == 10 }.rate, 1e-9)
-    // One slow step among eight: 8 / (7 * 10 + 20) ms.
     assertEquals(8_000.0 / 90, line.first { it.token == 11 }.rate, 1e-9)
     assertEquals(50.0, line.first { it.token == 18 }.rate, 1e-9)
     assertEquals(30, line.last().token)
@@ -47,7 +44,6 @@ class BenchMathTest {
 
   @Test
   fun tokensThatArriveTogetherShareTheirTime() {
-    // A draft model: groups of 4, 1, 3, 2 tokens, 20 ms per token, microseconds apart within a group.
     val times = mutableListOf(0L)
     var ready = 0L
     repeat(8) {
@@ -60,7 +56,6 @@ class BenchMathTest {
     assertEquals(times.size - 1, line.size)
     assertTrue("$line", line.all { it.rate in 49.9..50.1 })
     assertEquals(50.0, BenchMath.trailingRate(times.size) { times[it] }!!, 0.1)
-    // Live, a group can be seen before all of it is there. It must not look endlessly fast.
     for (n in 2..times.size) assertTrue(BenchMath.trailingRate(n) { times[it] }!! <= 50.1)
   }
 

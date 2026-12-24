@@ -11,7 +11,6 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class HttpProtocolTest {
-  /** Delivers one byte per read() call to exercise incremental parsing across TCP splits. */
   private class OneByteInputStream(private val data: ByteArray) : InputStream() {
     private var pos = 0
 
@@ -255,7 +254,6 @@ class HttpProtocolTest {
       HttpProtocol.validateHostAndOrigin(head)
     }
 
-    // Valid Hosts and Origins
     check("Host: 127.0.0.1\r\n")
     check("Host: 127.0.0.1:8080\r\n")
     check("Host: localhost\r\n")
@@ -266,7 +264,6 @@ class HttpProtocolTest {
     check("Host: localhost\r\nOrigin: https://LOCALHOST\r\n")
     check("Host: [::1]\r\nOrigin: http://[::1]:8080\r\n")
 
-    // Invalid Hosts -> 403
     val badHosts = listOf(
       "",
       "Host: evil.com\r\n",
@@ -283,10 +280,8 @@ class HttpProtocolTest {
       expectStatus(403) { check(h) }
     }
 
-    // Duplicate valid Host -> 400
     expectStatus(400) { check("Host: localhost\r\nHost: 127.0.0.1\r\n") }
 
-    // Invalid Origins -> 403
     val badOrigins = listOf(
       "Origin: null\r\n",
       "Origin: https://evil.com\r\n",

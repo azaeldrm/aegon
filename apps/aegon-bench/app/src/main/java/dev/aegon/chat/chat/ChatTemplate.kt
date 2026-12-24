@@ -21,12 +21,6 @@ data class FormatChatOptions(
   val enableThinking: Boolean = false,
 )
 
-/**
- * Chat prompt templates for Aegon-supported `.aegon` models
- * (Gemma 4, Qwen3.5, Qwen4 MoE, LFM3, MiniCPM5, Granite 4.2, ChatML).
- *
- * Ports `bindings/expo-aegon/src/chatTemplate.ts` exactly.
- */
 object ChatTemplate {
   const val IMAGE_MARKER = "<__aegon_image__>"
 
@@ -48,18 +42,9 @@ object ChatTemplate {
     }
   }
 
-  /**
-   * Infer the chat template family from a model [file]: reads the `.aegon` v1 binary header
-   * (`arch_id` and config JSON) first so renamed packs still get the right template, falling
-   * back to [detect] on [File.getName] for non-`.aegon` files or unrecognized generic headers.
-   */
   fun detect(file: File): ChatTemplateFamily =
     AegonHeaderReader.detectTemplateFamily(file) ?: detect(file.name)
 
-  /**
-   * Infer the chat template family from an `.aegon` model filename or path.
-   * Always returns a concrete family (never [ChatTemplateFamily.AUTO]).
-   */
   fun detect(modelPath: String?): ChatTemplateFamily {
     val lower = modelPath.orEmpty().lowercase(Locale.US)
     if (lower.contains("gemma")) {
@@ -96,9 +81,6 @@ object ChatTemplate {
       ChatTemplateFamily.GEMMA4, ChatTemplateFamily.CHATML, ChatTemplateFamily.AUTO -> ""
     }
 
-  /**
-   * Format a conversation into the raw prompt string expected by the model's tokenizer.
-   */
   fun format(
     messages: List<ChatMessage>,
     options: FormatChatOptions = FormatChatOptions(),
@@ -127,7 +109,6 @@ object ChatTemplate {
       }
     }
 
-    // Qwen3.5, Qwen4 MoE, LFM3, MiniCPM5, Granite 4.2, and generic ChatML
     return buildString {
       for (msg in messages) {
         val roleTag = when (msg.role) {
@@ -160,11 +141,6 @@ object ChatTemplate {
     ),
   )
 
-  /**
-   * Formats an incremental follow-up user turn to append directly onto an existing KV cache
-   * whose previous assistant answer stopped at EOS (before the end-of-turn marker was fed).
-   * Closes the previous assistant turn, appends the new user turn, and opens the next assistant turn.
-   */
   fun formatIncrementalTurn(
     userMessage: String,
     options: FormatChatOptions = FormatChatOptions(),

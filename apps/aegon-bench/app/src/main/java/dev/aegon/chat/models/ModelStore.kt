@@ -78,10 +78,6 @@ sealed interface ModelManagerState {
   ) : ModelManagerState
 }
 
-/**
- * Pure file-system model manager for pre-packed `.aegon` models in [modelsDir], plus developer
- * adoption from [externalDevDir]. Any legacy non-`.aegon` files in [modelsDir] are ignored safely.
- */
 class ModelStore(
   val modelsDir: File,
   val externalDevDir: File? = null,
@@ -116,11 +112,6 @@ class ModelStore(
     }
   }
 
-  /**
-   * Scans [externalDevDir] (and `<externalDevDir>/models`) for any `.aegon` files
-   * (ignoring `.part`, `.tmp`, `.meta`, and unsupported formats), moving them into [modelsDir]
-   * so `adb push`ed models appear immediately.
-   */
   fun adoptExternalModels(): ExternalAdoptionResult {
     val ext = externalDevDir ?: return ExternalAdoptionResult(emptyList(), emptyList())
     if (!ext.exists() || !ext.isDirectory) {
@@ -149,7 +140,6 @@ class ModelStore(
     for (file in externalFiles) {
       val target = uniqueTargetFile(file.name)
       if (moveFile(file, target)) {
-        // Never leave an orphaned drafter attached to a freshly adopted model of the same name.
         DrafterStorage.deleteDrafterForModel(target)
         adopted += target
       } else {
@@ -160,9 +150,6 @@ class ModelStore(
     return ExternalAdoptionResult(adoptedFiles = adopted, skippedFiles = skipped)
   }
 
-  /**
-   * Convenience: adopts any externally pushed models, then returns the updated installed list.
-   */
   fun scanAndList(): List<InstalledModel> {
     adoptExternalModels()
     return listInstalled()
@@ -204,10 +191,6 @@ class ModelStore(
     return allDeleted
   }
 
-  /**
-   * Computes a collision-free target file inside [modelsDir] for importing a model with [desiredFileName].
-   * Inserts `-2`, `-3`, ... before the extension if a file with the same name already exists.
-   */
   fun uniqueTargetFile(desiredFileName: String): File {
     modelsDir.mkdirs()
     val sanitized = sanitizeFileName(desiredFileName)
@@ -241,7 +224,6 @@ class ModelStore(
   private fun moveFile(source: File, target: File): Boolean {
     if (source.canonicalPath == target.canonicalPath) return true
     if (source.renameTo(target)) return true
-    // Cross-filesystem fallback: copy to .tmp then atomic rename and delete source.
     val tmp = File(target.parentFile, "${target.name}.importing.tmp")
     return try {
       source.inputStream().use { input ->

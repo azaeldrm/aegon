@@ -1,9 +1,5 @@
 package dev.aegon.chat.engine
 
-/**
- * Prebuilt `.aegon` quantization profile used to select which catalog artifact to download.
- * `nativeCode` matches `aegon_pack_profile_t` in `include/aegon.h`.
- */
 enum class PackProfile(
     val nativeCode: Int,
     val tag: String,
@@ -32,7 +28,6 @@ enum class PackProfile(
         fun fromTag(tag: String?): PackProfile? =
             entries.firstOrNull { it.tag.equals(tag?.trim(), ignoreCase = true) }
 
-        /** Maps stored preference values (including legacy values like `Q3_S` or `KEEP_RAW`) cleanly. */
         fun fromStored(value: String?): PackProfile {
             val trimmed = value?.trim() ?: return DEFAULT
             return entries.firstOrNull {

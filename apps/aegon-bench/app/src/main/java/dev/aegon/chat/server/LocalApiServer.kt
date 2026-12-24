@@ -22,10 +22,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-/**
- * Pure-Kotlin HTTP/1.1 + SSE server bound strictly to IPv4 loopback (`127.0.0.1`).
- * Never exposes a parameter or overload to bind to any other address.
- */
 internal class LocalApiServer(
   private val backend: ApiBackend,
   private val limits: HttpLimits = HttpLimits(),
@@ -49,13 +45,11 @@ internal class LocalApiServer(
   internal val boundAddress: InetAddress?
     get() = synchronized(lock) { runState?.serverSocket?.inetAddress }
 
-  /** Binds to `127.0.0.1:<port>` (0 for ephemeral) and starts accepting connections. */
   fun start(port: Int): Int {
     synchronized(lock) {
       if (runState != null) {
         throw IllegalStateException("LocalApiServer is already running.")
       }
-      // Explicitly IPv4 127.0.0.1; InetAddress.getLoopbackAddress() can resolve to ::1 on Android.
       val loopback = InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1))
       val ss = ServerSocket()
       try {
@@ -78,7 +72,6 @@ internal class LocalApiServer(
     }
   }
 
-  /** Closes the listener and all active connections, cancelling in-flight requests. Idempotent. */
   fun stop() {
     val state = synchronized(lock) {
       val current = runState
@@ -156,7 +149,6 @@ internal class LocalApiServer(
       HttpProtocol.writeJsonResponse(socket.getOutputStream(), status = 503, jsonBody = body)
       drainAndCloseWrite(socket, socket.getInputStream())
     } catch (_: IOException) {
-      // Peer already closed.
     } finally {
       runCatching { socket.close() }
     }
@@ -311,7 +303,6 @@ internal class LocalApiServer(
         drainAndCloseWrite(socket, input)
       }
     } catch (_: IOException) {
-      // Client disconnected or socket closed during shutdown.
     } catch (_: Throwable) {
       runCatching {
         writeInternalError(socket.getOutputStream(), headOnly = false)
@@ -335,7 +326,6 @@ internal class LocalApiServer(
       val watcher = launch(Dispatchers.IO) {
         watchForDisconnectOrStall(socket, input, writeStartNanos, isActive = { isActive }) { reason ->
           chatJob.cancel(CancellationException(reason))
-          // Close immediately so any blocked socket.write unblocks right away.
           runCatching { socket.close() }
         }
       }
@@ -343,7 +333,6 @@ internal class LocalApiServer(
         chatJob.join()
       } finally {
         watcher.cancel()
-        // Close socket immediately after the response is flushed so the watcher unblocks right away.
         runCatching { socket.close() }
       }
     }
@@ -373,9 +362,7 @@ internal class LocalApiServer(
             onAbort("Client disconnected")
             return
           }
-          // Ignore stray extra bytes sent by the client.
         } catch (_: SocketTimeoutException) {
-          // Periodic wakeup to check for write stalls or normal chat completion.
         }
       }
     } catch (_: IOException) {
@@ -423,7 +410,6 @@ internal class LocalApiServer(
       try {
         block()
       } catch (e: IOException) {
-        // Convert broken/stalled socket writes into CancellationException so upstream flows cancel cleanly.
         throw CancellationException("Client write failed", e)
       }
     }
@@ -541,7 +527,6 @@ internal class LocalApiServer(
     } catch (e: CancellationException) {
       throw e
     } catch (_: IOException) {
-      // Peer closed connection while writing.
       return
     } catch (e: ApiException) {
       if (headersSent) {
@@ -648,10 +633,6 @@ internal class LocalApiServer(
     HttpProtocol.writeJsonResponse(output, status = 500, jsonBody = body, headOnly = headOnly)
   }
 
-  /**
-   * Half-closes the write side and drains unread request bytes (bounded in both bytes and wall time)
-   * so closing the socket after an early error response does not trigger a TCP RST that discards it.
-   */
   private fun drainAndCloseWrite(socket: Socket, input: InputStream) {
     runCatching { socket.shutdownOutput() }
     val deadlineNanos = System.nanoTime() + DRAIN_MAX_MS * 1_000_000L

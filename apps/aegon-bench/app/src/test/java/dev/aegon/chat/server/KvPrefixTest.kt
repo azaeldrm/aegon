@@ -154,16 +154,12 @@ class KvPrefixTest {
       messages = messages,
     )
 
-    // Empty cache
     assertEquals(KvDecision.Reset(KvMissReason.EMPTY), decide())
 
     recordTurn1(prefix)
 
-    // Engine unloaded
     assertEquals(KvDecision.Reset(KvMissReason.ENGINE_NOT_LOADED), decide(engineLoaded = false))
-    // Another owner used gate in between
     assertEquals(KvDecision.Reset(KvMissReason.GATE_USED_BY_OTHER), decide(gateUseCount = 3L))
-    // Load config changes (each field)
     assertEquals(
       KvDecision.Reset(KvMissReason.LOAD_CONFIG_CHANGED),
       decide(loadConfig = baseLoad.copy(modelPath = "/models/other.aegon")),
@@ -180,22 +176,18 @@ class KvPrefixTest {
       KvDecision.Reset(KvMissReason.LOAD_CONFIG_CHANGED),
       decide(loadConfig = baseLoad.copy(speculative = false)),
     )
-    // Template changed
     assertEquals(
       KvDecision.Reset(KvMissReason.TEMPLATE_CHANGED),
       decide(templateFamily = ChatTemplateFamily.GEMMA4),
     )
-    // tool_choice toggled to None
     assertEquals(
       KvDecision.Reset(KvMissReason.TOOL_CHOICE_NONE_CHANGED),
       decide(toolChoice = ApiToolChoice.None),
     )
-    // Tools changed
     assertEquals(
       KvDecision.Reset(KvMissReason.TOOLS_CHANGED),
       decide(tools = emptyList()),
     )
-    // Prior message modified
     assertEquals(
       KvDecision.Reset(KvMissReason.PREFIX_MISMATCH),
       decide(
@@ -206,7 +198,6 @@ class KvPrefixTest {
         ),
       ),
     )
-    // Answer modified
     assertEquals(
       KvDecision.Reset(KvMissReason.ANSWER_MISMATCH),
       decide(
@@ -217,12 +208,10 @@ class KvPrefixTest {
         ),
       ),
     )
-    // Retried without answer
     assertEquals(
       KvDecision.Reset(KvMissReason.ANSWER_MISMATCH),
       decide(messages = listOf(ApiMessage(ApiRole.USER, "Hello"))),
     )
-    // A later system message belongs at the start of the prompt
     assertEquals(
       KvDecision.Reset(KvMissReason.NEW_SYSTEM_MESSAGE),
       decide(
@@ -234,7 +223,6 @@ class KvPrefixTest {
         ),
       ),
     )
-    // No new message after answer
     assertEquals(
       KvDecision.Reset(KvMissReason.NO_NEW_MESSAGES),
       decide(
@@ -245,7 +233,6 @@ class KvPrefixTest {
       ),
     )
 
-    // Tool choice toggling from None -> Auto also misses
     recordTurn1(prefix, toolChoiceNone = true)
     assertEquals(
       KvDecision.Reset(KvMissReason.TOOL_CHOICE_NONE_CHANGED),
@@ -277,7 +264,6 @@ class KvPrefixTest {
 
   @Test
   fun missReasonsDoNotInvalidateCacheOnSamplingChanges() {
-    // Sampling only affects token selection from logits, never the KV cache prefix.
     assertTrue(KvMissReason.entries.none { it.name.contains("SAMPLING") })
   }
 }

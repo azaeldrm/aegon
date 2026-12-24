@@ -45,7 +45,6 @@ import dev.aegon.chat.R
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 
-/** Bottom sheet in the app's style. [content] is laid out by [SheetBody]. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AegonSheet(
@@ -107,7 +106,6 @@ private fun FlowRowHeader(title: String, subtitle: String?) {
   }
 }
 
-/** One option of a sheet: hexagon radio, a mono name with a small tag, a description and an icon. */
 @Composable
 fun OptionRow(
   name: String,
@@ -225,7 +223,6 @@ internal fun AegonDialogCard(
   }
 }
 
-/** Single- or multi-line text field. */
 @Composable
 fun AegonTextField(
   value: String,
@@ -293,7 +290,6 @@ fun AegonTextField(
   )
 }
 
-/** A quiet message with an optional action and a close button. */
 @Composable
 fun NoticeRow(
   text: String,
@@ -312,7 +308,6 @@ fun NoticeRow(
   }
 }
 
-/** Wraps the [OptionRow]s of one choice. */
 @Composable
 fun OptionGroup(content: @Composable ColumnScope.() -> Unit) {
   Column(Modifier.selectableGroup(), content = content)

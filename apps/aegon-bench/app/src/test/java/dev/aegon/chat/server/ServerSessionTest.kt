@@ -74,10 +74,6 @@ class ServerSessionTest {
     val speculative: Boolean,
   )
 
-  /**
-   * Fake [ChatEngine] that fails the test immediately if two exclusive operations
-   * (`load`, `reset`, `tokenize`, `generate`) overlap.
-   */
   private class StrictFakeChatEngine(
     var resolvedBackend: Backend = Backend.VULKAN,
     var maxContextLimit: Int? = null,
@@ -225,12 +221,6 @@ class ServerSessionTest {
     }
   }
 
-  /**
-   * Minimal deterministic [ToolTemplate] for tests.
-   *
-   * Parser syntax: `<think>...</think>` emits [ParsedPart.Reasoning],
-   * `[CALL:name:{json}]` emits [ParsedPart.Call], everything else emits [ParsedPart.Content].
-   */
   private class FakeToolTemplate(private val family: ChatTemplateFamily) : ToolTemplate {
     override fun prompt(
       messages: List<ApiMessage>,
@@ -324,7 +314,6 @@ class ServerSessionTest {
               }
             }
 
-            // Hold back a potential partial `<think>` or `[CALL:` prefix until finish().
             val hold = if (final) 0 else partialTagSuffix(buf)
             val safe = buf.length - hold
             if (safe > 0) {
@@ -509,7 +498,6 @@ class ServerSessionTest {
     runCurrent()
     assertEquals(1, session.activity.value.waiting)
 
-    // Third request exceeds maxWaiting = 1 -> immediate 429 server_busy
     val (ev3, err3) = collectApiError(session.chat(req("R3")))
     assertTrue(ev3.isEmpty())
     assertEquals(429, err3.status)
@@ -517,7 +505,6 @@ class ServerSessionTest {
     assertEquals("server_busy", err3.code)
     assertTrue((err3.retryAfterSec ?: 0) >= 1)
 
-    // Second request times out after 1_000ms -> 429 server_busy
     advanceTimeBy(1_000L)
     runCurrent()
     val (ev2, err2) = j2.await()
@@ -556,13 +543,11 @@ class ServerSessionTest {
     runCurrent()
     assertEquals(1, session.activity.value.waiting)
 
-    // Cancel R2 while queued: leaves queue at once and must NOT cancel R1.
     j2.cancel()
     runCurrent()
     assertEquals(0, session.activity.value.waiting)
     assertEquals(0, engine.cancelCount.get())
 
-    // Because R2 left the queue, R3 can now take the slot and succeed.
     val j3 = async { session.chat(req("R3")).toList() }
     runCurrent()
     assertEquals(1, session.activity.value.waiting)
@@ -590,7 +575,6 @@ class ServerSessionTest {
       if (turn == 1) {
         emit(GenerationEvent.Token("partial"))
         tokEmitted.complete(Unit)
-        // Simulate native generate() that only returns after cancel() is signalled.
         withContext(NonCancellable) {
           cancelObserved.await()
           engineStopped.await()
@@ -611,11 +595,9 @@ class ServerSessionTest {
     cancelObserved.await()
     assertEquals(1, engine.cancelCount.get())
 
-    // While the engine is still finishing up, the gate must remain held!
     runCurrent()
     assertEquals(EngineOwner.SERVER, gate.owner.value)
 
-    // Once the engine actually stops, the gate releases and the next request runs cleanly with reset KV.
     engineStopped.complete(Unit)
     j1.join()
     assertNull(gate.owner.value)
@@ -652,7 +634,6 @@ class ServerSessionTest {
       }
     }
 
-    // Turn 1: fresh text prompt (with reasoning emitted, which must not affect KV matching)
     val t1 = session.chat(req("Hello", tools = listOf(sampleTool))).toList()
     assertEquals(KvDecision.Reset(KvMissReason.EMPTY), session.lastKvDecision)
     assertEquals(
@@ -665,7 +646,6 @@ class ServerSessionTest {
     assertEquals(ApiFinishReason.STOP, f1.reason)
     assertEquals(ApiUsage(promptTokens = 30, completionTokens = 5, cachedTokens = 0), f1.usage)
 
-    // Turn 2: KV reuse (client trimmed/padded content and changed toolChoice Auto -> Required)
     val t2Req = ApiChatRequest(
       model = null,
       messages = listOf(
@@ -689,10 +669,8 @@ class ServerSessionTest {
     assertEquals("get_weather", tc.call.name)
     val f2 = t2.filterIsInstance<ApiChatEvent.Finished>().single()
     assertEquals(ApiFinishReason.TOOL_CALLS, f2.reason)
-    // cached = 30 + 5 = 35; promptTokens = 35 + 12 = 47
     assertEquals(ApiUsage(promptTokens = 47, completionTokens = 8, cachedTokens = 35), f2.usage)
 
-    // Turn 3: tool result with rewritten call ID and reordered JSON argument keys -> still reuses KV!
     val t3Req = ApiChatRequest(
       model = null,
       messages = listOf(
@@ -724,7 +702,6 @@ class ServerSessionTest {
     )
     val f3 = t3.filterIsInstance<ApiChatEvent.Finished>().single()
     assertEquals(ApiFinishReason.STOP, f3.reason)
-    // cached = 35 + 12 + 8 = 55; promptTokens = 55 + 15 = 70
     assertEquals(ApiUsage(promptTokens = 70, completionTokens = 6, cachedTokens = 55), f3.usage)
   }
 
@@ -744,11 +721,9 @@ class ServerSessionTest {
       ApiMessage(ApiRole.USER, "Next"),
     )
 
-    // Turn 1 warms KV
     session.chat(ApiChatRequest(null, turn1Msgs, tools = listOf(sampleTool))).toList()
     assertEquals(0, engine.resetCount.get())
 
-    // Sampling change -> REUSE (no reset, sends continuation)
     session.chat(
       ApiChatRequest(null, turn2Msgs, tools = listOf(sampleTool), temperature = 0.2f, topP = 0.8f, seed = 42L),
     ).toList()
@@ -759,7 +734,6 @@ class ServerSessionTest {
     assertEquals(0.8f, engine.generateCalls.last().topP, 1e-6f)
     assertEquals(42L, engine.generateCalls.last().seed)
 
-    // Tools change -> reset
     val turn3Msgs = turn2Msgs + listOf(
       ApiMessage(ApiRole.ASSISTANT, "Hello world"),
       ApiMessage(ApiRole.USER, "Again"),
@@ -768,7 +742,6 @@ class ServerSessionTest {
     assertEquals(KvDecision.Reset(KvMissReason.TOOLS_CHANGED), session.lastKvDecision)
     assertEquals(1, engine.resetCount.get())
 
-    // tool_choice Auto -> None -> reset
     val turn4Msgs = turn3Msgs + listOf(
       ApiMessage(ApiRole.ASSISTANT, "Hello world"),
       ApiMessage(ApiRole.USER, "No tools"),
@@ -779,7 +752,6 @@ class ServerSessionTest {
     assertEquals(KvDecision.Reset(KvMissReason.TOOL_CHOICE_NONE_CHANGED), session.lastKvDecision)
     assertEquals(2, engine.resetCount.get())
 
-    // Hit maxTokens -> finishes with LENGTH, KV is cleared for next turn
     val turn5Msgs = turn4Msgs + listOf(
       ApiMessage(ApiRole.ASSISTANT, "Hello world"),
       ApiMessage(ApiRole.USER, "Short limit"),
@@ -807,7 +779,6 @@ class ServerSessionTest {
     assertEquals(KvDecision.Reset(KvMissReason.EMPTY), session.lastKvDecision)
     assertEquals(3, engine.resetCount.get())
 
-    // Chat runs in between on the same gate -> Server must detect GATE_USED_BY_OTHER and reset
     chat.sendMessage("Chat turn", m, settings)!!.join()
     val turn7Msgs = turn6Msgs + listOf(
       ApiMessage(ApiRole.ASSISTANT, "Hello world"),
@@ -837,7 +808,6 @@ class ServerSessionTest {
       settings = { AppSettings(backend = Backend.HEXAGON, systemPrompt = "DO NOT INCLUDE THIS") },
     )
 
-    // Missing / default -> active model A; system prompt not added; IMAGE_MARKER stripped
     val events1 = session.chat(req("Hi ${ChatTemplate.IMAGE_MARKER}there", model = "default")).toList()
     assertEquals(modelA.id, events1.filterIsInstance<ApiChatEvent.Started>().single().modelId)
     assertEquals(modelA.file.absolutePath, engine.loadCalls[0].path)
@@ -846,7 +816,6 @@ class ServerSessionTest {
     assertFalse(engine.generateCalls[0].prompt.contains(ChatTemplate.IMAGE_MARKER))
     assertTrue(engine.generateCalls[0].prompt.contains("Hi there"))
 
-    // Swap to model B by stem ignoring case -> loads model B on VULKAN (vulkanOnly), activeModel stays A!
     val events2 = session.chat(req("Swap", model = "GRANITE-4.2-8B-Q4")).toList()
     assertEquals(modelB.id, events2.filterIsInstance<ApiChatEvent.Started>().single().modelId)
     assertEquals(modelB.file.absolutePath, engine.loadCalls[1].path)
@@ -854,7 +823,6 @@ class ServerSessionTest {
     assertEquals(modelA, activeModelRef)
     assertEquals(KvDecision.Reset(KvMissReason.LOAD_CONFIG_CHANGED), session.lastKvDecision)
 
-    // Unknown model -> 404 model_not_found listing installed ids
     val (unknownEvents, unknownErr) = collectApiError(session.chat(req("Hi", model = "nonexistent")))
     assertTrue(unknownEvents.isEmpty())
     assertEquals(404, unknownErr.status)
@@ -863,7 +831,6 @@ class ServerSessionTest {
     assertTrue(unknownErr.message!!.contains(modelA.id))
     assertTrue(unknownErr.message!!.contains(modelB.id))
 
-    // Load failure -> 503 model_load_failed
     engine.loadError = RuntimeException("OOM")
     val (loadFailEvents, loadFailErr) = collectApiError(session.chat(req("Hi", model = modelA.id)))
     assertTrue(loadFailEvents.isEmpty())
@@ -872,7 +839,6 @@ class ServerSessionTest {
     assertEquals("model_load_failed", loadFailErr.code)
     engine.loadError = null
 
-    // No models installed -> 503 no_model
     installedList = emptyList()
     activeModelRef = null
     val (noModelEvents, noModelErr) = collectApiError(session.chat(req("Hi")))
@@ -899,7 +865,6 @@ class ServerSessionTest {
     }
     benchEntered.await()
 
-    // health() and models() must return immediately without waiting for the gate
     val health = session.health()
     assertNull(health.model)
     assertFalse(health.generating)
@@ -939,7 +904,6 @@ class ServerSessionTest {
     val serverResult = async { collectApiError(session.chat(req("Answer me"))) }
     tokenEmitted.await()
 
-    // ChatController.releaseEngine() frees the model immediately without deadlocking on the gate.
     chat.releaseEngine().join()
 
     val (events, err) = serverResult.await()
@@ -959,7 +923,6 @@ class ServerSessionTest {
 
     var sawCancelAfterStop = false
     engine.generator = { _, isCancelled, emit ->
-      // Reasoning contains the stop string "END!" — must NOT trigger stop!
       emit(GenerationEvent.Token("<think>do not END! here</think>"))
       emit(GenerationEvent.Token("Hello "))
       emit(GenerationEvent.Token("EN"))
@@ -976,7 +939,6 @@ class ServerSessionTest {
     val finished = events.filterIsInstance<ApiChatEvent.Finished>().single()
     assertEquals(ApiFinishReason.STOP, finished.reason)
 
-    // Stopped by stop string -> KV cache is unusable on next turn
     session.chat(
       ApiChatRequest(
         model = null,
@@ -992,7 +954,6 @@ class ServerSessionTest {
 
   @Test
   fun serverAcceptsPromptsOver2048TokensOnHexagonAndHybridAndEnforcesRealLoadedLimit() = runTest {
-    // Case 1: Prompt > 2048 tokens (4000 tokens) is ACCEPTED on Hexagon and Hybrid when loaded at 8192.
     for (backend in listOf(Backend.HEXAGON, Backend.HYBRID)) {
       val engine = StrictFakeChatEngine(resolvedBackend = backend)
       engine.tokenizer = { _, _ -> IntArray(4000) }
@@ -1007,8 +968,6 @@ class ServerSessionTest {
       assertEquals("$backend should run generate()", 1, engine.generateCalls.size)
     }
 
-    // Case 2: Request above the REAL loaded limit (setting 16384 reduced to model limit 9472)
-    // is rejected with 400 context_length_exceeded naming 9472, not 2048 or 16384.
     val engineLimited = StrictFakeChatEngine(
       resolvedBackend = Backend.HYBRID,
       maxContextLimit = 9472,
@@ -1028,7 +987,6 @@ class ServerSessionTest {
     assertFalse("Error must not repeat stale 2048 cap: ${err1.message}", err1.message!!.contains("2048"))
     assertTrue("generate() must not run when tokenize already exceeds limit", engineLimited.generateCalls.isEmpty())
 
-    // Case 3: Native status -6 before first token also names the real loaded limit (9472).
     val engineNative = StrictFakeChatEngine(
       resolvedBackend = Backend.HEXAGON,
       maxContextLimit = 9472,
@@ -1066,7 +1024,6 @@ class ServerSessionTest {
     assertEquals(9472, engine.state.value.contextLen)
     assertEquals(16384, engine.state.value.requestedContextLen)
 
-    // Follow-up request with the same setting (16384) must NOT reload even though loaded context is 9472.
     session.chat(
       ApiChatRequest(
         model = null,
@@ -1106,7 +1063,6 @@ class ServerSessionTest {
     val engine = StrictFakeChatEngine()
     val session = newSession(engine)
 
-    // 1) Complete tool call within maxTokens -> TOOL_CALLS + `call_` + 24 chars
     engine.generator = { _, _, emit ->
       emit(GenerationEvent.Token("[CALL:get_weather:{\"city\":\"LA\"}]"))
       emit(GenerationEvent.Done(EngineStats(Backend.VULKAN, 10, 1.0, 3, 1.0, outputTokens = 3)))
@@ -1116,12 +1072,10 @@ class ServerSessionTest {
     assertTrue("Expected call_ + 24 chars, got ${tc.call.id}", tc.call.id.matches(Regex("^call_[A-Za-z0-9]{24}$")))
     assertEquals(ApiFinishReason.TOOL_CALLS, evTools.filterIsInstance<ApiChatEvent.Finished>().single().reason)
 
-    // Two tool calls get distinct random IDs
     val evTools2 = session.chat(req("Weather again?", maxTokens = 50)).toList()
     val tc2 = evTools2.filterIsInstance<ApiChatEvent.ToolCall>().single()
     assertNotEquals(tc.call.id, tc2.call.id)
 
-    // 2) Complete tool call that also hit maxTokens -> keep LENGTH
     engine.generator = { _, _, emit ->
       emit(GenerationEvent.Token("[CALL:get_weather:{\"city\":\"LA\"}]"))
       emit(GenerationEvent.Done(EngineStats(Backend.VULKAN, 10, 1.0, 10, 1.0, outputTokens = 10)))
@@ -1130,7 +1084,6 @@ class ServerSessionTest {
     assertEquals(1, evToolLength.filterIsInstance<ApiChatEvent.ToolCall>().size)
     assertEquals(ApiFinishReason.LENGTH, evToolLength.filterIsInstance<ApiChatEvent.Finished>().single().reason)
 
-    // 3) Immediate EOS (0 tokens) -> Started then Finished(STOP)
     engine.generator = { _, _, emit ->
       emit(GenerationEvent.Done(EngineStats(Backend.VULKAN, 8, 1.0, 0, 0.0, outputTokens = 0)))
     }
@@ -1417,7 +1370,6 @@ class ServerSessionTest {
         settings = { AppSettings(backend = Backend.CPU, contextSize = 4096) },
       )
 
-      // Turn 1: temperature = 0.7 (default)
       val t1 = session.chat(
         ApiChatRequest(
           model = null,
@@ -1430,7 +1382,6 @@ class ServerSessionTest {
       assertEquals(listOf(201L), createdSessions)
       assertTrue(generatedPrompts[0].second.startsWith("PROMPT["))
 
-      // Turn 2: different temperature (0.0) -> MUST Reuse, send ONLY continuation, update sampling in place!
       val t2 = session.chat(
         ApiChatRequest(
           model = null,
@@ -1454,7 +1405,6 @@ class ServerSessionTest {
         setSamplingCalls,
       )
 
-      // Turn 3: different topP only -> still Reuse on same session 201!
       val t3Msgs = listOf(
         ApiMessage(ApiRole.USER, "Hello"),
         ApiMessage(ApiRole.ASSISTANT, "Reply #1"),
@@ -1482,7 +1432,6 @@ class ServerSessionTest {
         setSamplingCalls.last(),
       )
 
-      // Turn 4: different seed only -> still Reuse on same session 201!
       val t4 = session.chat(
         ApiChatRequest(
           model = null,

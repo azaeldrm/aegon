@@ -167,7 +167,6 @@ class LocalApiServerTest {
   fun routesHealthModelsHeadOptions404And405() {
     val port = startServer(FakeBackend())
 
-    // GET / and GET /health/ with query string
     val rootRes = sendRaw(port, "GET /?x=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
     assertEquals(200, rootRes.statusCode)
     assertEquals("close", rootRes.header("connection"))
@@ -185,7 +184,6 @@ class LocalApiServerTest {
     assertTrue((headHealth.header("content-length")?.toInt() ?: 0) > 0)
     assertEquals("", headHealth.body)
 
-    // GET /v1/models and HEAD /v1/models
     val modelsRes = sendRaw(port, "GET /v1/models/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
     assertEquals(200, modelsRes.statusCode)
     val data = (modelsRes.json().entries["data"] as MiniJsonValue.Arr).items
@@ -195,25 +193,21 @@ class LocalApiServerTest {
     assertEquals(200, headModels.statusCode)
     assertEquals("", headModels.body)
 
-    // GET /v1/models/{id} URL-decoded (+ preserved, %2F and %20 decoded)
     val modelRes = sendRaw(port, "GET /v1/models/org%2Fmodel+v1%202 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
     assertEquals(200, modelRes.statusCode)
     assertEquals("org/model+v1 2", (modelRes.json().entries["id"] as MiniJsonValue.Str).value)
     assertEquals("aegon", (modelRes.json().entries["owned_by"] as MiniJsonValue.Str).value)
     assertEquals(false, (modelRes.json().entries["loaded"] as MiniJsonValue.Bool).value)
 
-    // Unknown model -> 404 model_not_found
     val missingModel = sendRaw(port, "GET /v1/models/nope HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
     assertEquals(404, missingModel.statusCode)
     val missingErr = missingModel.json().entries["error"] as MiniJsonValue.Obj
     assertEquals("model_not_found", (missingErr.entries["code"] as MiniJsonValue.Str).value)
 
-    // Unknown path -> 404
     val unknownPath = sendRaw(port, "GET /v1/does-not-exist HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
     assertEquals(404, unknownPath.statusCode)
     assertNotNull(unknownPath.json().entries["error"])
 
-    // OPTIONS & wrong method -> 405 + Allow, never CORS headers
     val optionsChat = sendRaw(port, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
     assertEquals(405, optionsChat.statusCode)
     assertEquals("POST", optionsChat.header("allow"))
@@ -257,7 +251,6 @@ class LocalApiServerTest {
       val out = socket.getOutputStream()
       val input = BufferedInputStream(socket.getInputStream())
 
-      // Send headers with Expect: 100-continue first, wait for 100 Continue, then send body + stray bytes.
       val headers =
         "POST /v1/chat/completions HTTP/1.1\r\n" +
           "Host: 127.0.0.1:$port\r\n" +
@@ -298,7 +291,6 @@ class LocalApiServerTest {
           emit(ApiChatEvent.Started("qwen3-4b"))
           emit(ApiChatEvent.Reasoning("plan"))
           emit(ApiChatEvent.Content("Hi \uD83D"))
-          // Pause here until the client proves it already received the earlier SSE chunks.
           releaseSecondHalf.await()
           emit(ApiChatEvent.Content("\uDE00"))
           emit(
@@ -340,7 +332,6 @@ class LocalApiServerTest {
       assertNull(headers["content-length"])
       assertNull(headers["transfer-encoding"])
 
-      // Read first 3 events while backend is still blocked on releaseSecondHalf.
       val e1 = readNextSseEvent(input)!!
       val e2 = readNextSseEvent(input)!!
       val e3 = readNextSseEvent(input)!!
@@ -357,11 +348,9 @@ class LocalApiServerTest {
       val d2 = (((c2.entries["choices"] as MiniJsonValue.Arr).items[0] as MiniJsonValue.Obj).entries["delta"] as MiniJsonValue.Obj)
       assertEquals("plan", (d2.entries["reasoning_content"] as MiniJsonValue.Str).value)
 
-      // Trailing high surrogate was held back, so e3 contains only "Hi ".
       val d3 = (((c3.entries["choices"] as MiniJsonValue.Arr).items[0] as MiniJsonValue.Obj).entries["delta"] as MiniJsonValue.Obj)
       assertEquals("Hi ", (d3.entries["content"] as MiniJsonValue.Str).value)
 
-      // Now unblock backend and read remaining events.
       releaseSecondHalf.complete(Unit)
 
       val remaining = ArrayList<String>()
@@ -370,7 +359,6 @@ class LocalApiServerTest {
         remaining.add(ev)
       }
 
-      // Expected: emoji content, tool_call, finish, usage, [DONE]
       assertEquals(5, remaining.size)
       val cEmoji = MiniJson.parse(remaining[0].removePrefix("data: ")) as MiniJsonValue.Obj
       val dEmoji = (((cEmoji.entries["choices"] as MiniJsonValue.Arr).items[0] as MiniJsonValue.Obj).entries["delta"] as MiniJsonValue.Obj)
@@ -393,7 +381,6 @@ class LocalApiServerTest {
 
       assertEquals("data: [DONE]", remaining[4])
 
-      // Same id, created, model across all chunks.
       for (chunk in listOf(c1, c2, c3, cEmoji, cTool, cFinish, cUsage)) {
         assertEquals("chatcmpl-test-1", (chunk.entries["id"] as MiniJsonValue.Str).value)
         assertEquals("1700000500", (chunk.entries["created"] as MiniJsonValue.Num).raw)
@@ -532,7 +519,6 @@ class LocalApiServerTest {
 
         assertTrue("${c.name}: backend never entered", entered.await(2, TimeUnit.SECONDS))
         if (c.stream && c.emitStarted) {
-          // Consume initial SSE headers + role chunk so the stream is actively open before closing.
           val input = BufferedInputStream(socket.getInputStream())
           readResponseHead(input)
           assertNotNull(readNextSseEvent(input))
@@ -624,7 +610,6 @@ class LocalApiServerTest {
     )
     val port = startServer(backend)
 
-    // Starting another server on the same port fails with IOException.
     val conflicting = LocalApiServer(FakeBackend())
     try {
       conflicting.start(port)
@@ -645,12 +630,11 @@ class LocalApiServerTest {
 
     val srv = server!!
     srv.stop()
-    srv.stop() // idempotent
+    srv.stop()
     assertNull(srv.port)
     assertTrue("Stream was not cancelled on stop()", cancelled.await(2, TimeUnit.SECONDS))
     runCatching { clientSocket.close() }
 
-    // Same port can be bound again right away.
     val rebound = LocalApiServer(FakeBackend())
     server = rebound
     assertEquals(port, rebound.start(port))
@@ -709,17 +693,14 @@ class LocalApiServerTest {
   fun slowOrIdleClientDoesNotBlockOtherClientsAndChunkedPostWorks() {
     val port = startServer(FakeBackend(), limits = HttpLimits(readTimeoutMs = 5000))
 
-    // Open an idle client that sends only a partial request line and holds the socket open.
     Socket().use { idle ->
       idle.connect(InetSocketAddress("127.0.0.1", port), 2000)
       idle.getOutputStream().write("GET /he".toByteArray(Charsets.US_ASCII))
       idle.getOutputStream().flush()
 
-      // Another client must still be served immediately.
       val health = sendRaw(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n", timeoutMs = 1500)
       assertEquals(200, health.statusCode)
 
-      // Chunked POST with stream: true and include_usage omitted must not emit usage chunks.
       val body = """{"messages":[{"role":"user","content":"hi"}],"stream":true}"""
       val chunked =
         "POST /v1/chat/completions HTTP/1.1\r\n" +
@@ -729,7 +710,7 @@ class LocalApiServerTest {
       val streamRes = sendRaw(port, chunked, timeoutMs = 2000)
       assertEquals(200, streamRes.statusCode)
       val events = streamRes.body.trim().split("\n\n")
-      assertEquals(4, events.size) // role, content, finish, [DONE]
+      assertEquals(4, events.size)
       assertEquals("data: [DONE]", events.last())
       for (i in 0 until 3) {
         val obj = MiniJson.parse(events[i].removePrefix("data: ")) as MiniJsonValue.Obj
@@ -771,7 +752,6 @@ class LocalApiServerTest {
     )
     val port = startServer(backend, limits = HttpLimits(writeStallMs = 200))
 
-    // Frozen client: small receive buffer, never reads, never closes until after assertions.
     val stalled = Socket()
     try {
       stalled.receiveBufferSize = 4096
@@ -787,7 +767,6 @@ class LocalApiServerTest {
 
       assertTrue("Stalled stream was not cancelled within timeout", cancelled.await(4, TimeUnit.SECONDS))
 
-      // Model lock is released even while the stalled peer still hasn't closed its socket.
       val next = postChat(port, """{"model":"ok","messages":[{"role":"user","content":"ping"}]}""")
       assertEquals(200, next.statusCode)
       val choice = (next.json().entries["choices"] as MiniJsonValue.Arr).items[0] as MiniJsonValue.Obj

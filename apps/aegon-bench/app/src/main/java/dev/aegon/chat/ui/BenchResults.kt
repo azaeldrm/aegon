@@ -111,7 +111,6 @@ internal fun ColumnScope.BenchResults(
   }
 }
 
-/** Sheet with a handle and a title row; its parts run from edge to edge. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BenchSheet(title: String, note: String, content: @Composable ColumnScope.() -> Unit) {
@@ -171,7 +170,6 @@ internal fun PastRunsSheet(
   }
 }
 
-/** One processor of one run. [onRunAgain] is null when the model is no longer on the phone. */
 @Composable
 internal fun BenchDetailSheet(
   run: BenchRun,
@@ -254,7 +252,6 @@ private fun DetailNumbers(m: BenchMeasurement) {
     Triple("Load", BenchText.seconds(m.loadSeconds), "s"),
     Triple("Peak memory", m.peakMemoryBytes?.let(BenchText::gigabytes) ?: NO_VALUE, "GB"),
   )
-  // The gaps between the cells are the lines of the table.
   Box(Modifier.fillMaxWidth().background(c.line).padding(top = 1.dp)) {
     TwoColumns(cells.size, gap = 1.dp) { i ->
       val (label, value, unit) = cells[i]

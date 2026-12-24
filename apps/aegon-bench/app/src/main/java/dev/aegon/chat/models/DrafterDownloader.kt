@@ -43,18 +43,6 @@ fun interface DrafterDownloadRunner {
   ): DrafterDownloadResult
 }
 
-/**
- * Downloads a companion draft model into `<modelsDir>/.drafters/.staging-<id>/`.
- *
- * - For direct-file drafters — Gemma Assistant (`config.json` + `model.safetensors`), LFM3 DSpark
- *   (`config.json` + `model.safetensors`), and pre-extracted Qwen MTP (`config.json` +
- *   `mtp.safetensors`) — delegates directly to [ModelDownloader] mechanics (`.part` + atomic
- *   rename, resume, pause, cancel, SHA-256).
- * - For sharded Qwen MTP (`model.safetensors.index.json`), Range-reads only the shard headers for
- *   shards holding `mtp.*` tensors, validates header bounds and tensor lengths, streams only the
- *   `mtp.*` byte ranges directly to disk with exact byte-level resume, verifies SHA-256, and
- *   atomically finalizes `mtp.safetensors`.
- */
 class DrafterDownloader(
   private val modelsDir: File,
   private val httpClient: HttpFetchClient = HttpUrlConnectionFetchClient(),
@@ -120,7 +108,6 @@ class DrafterDownloader(
       urlValidator = urlValidator,
     )
 
-    // 1) Fetch and verify config.json
     val configResult = ensureFileWithModelDownloader(
       innerDownloader = innerDownloader,
       stageDir = stageDir,
@@ -135,7 +122,6 @@ class DrafterDownloader(
     )
     if (configResult != null) return configResult
 
-    // 2) Fetch and verify weights file
     val weightsResult = if (spec.isDirectWeightsFile) {
       ensureFileWithModelDownloader(
         innerDownloader = innerDownloader,
@@ -185,9 +171,6 @@ class DrafterDownloader(
     }
   }
 
-  /**
-   * Returns `null` on success, or a terminal [DrafterDownloadResult] on pause/cancel/failure.
-   */
   private fun ensureFileWithModelDownloader(
     innerDownloader: ModelDownloader,
     stageDir: File,
@@ -307,7 +290,6 @@ class DrafterDownloader(
       targetFile.delete()
     }
 
-    // Step A: Fetch and parse model.safetensors.index.json
     val indexBytes = when (val r = fetchSmallFile(spec.weightsUrl, MAX_INDEX_BYTES, control)) {
       is SmallFetchResult.Ok -> r.bytes
       SmallFetchResult.Paused -> return DrafterDownloadResult.Paused(
@@ -343,7 +325,6 @@ class DrafterDownloader(
         "Malformed safetensors index JSON or no mtp.* tensors found.",
       )
 
-    // Step B: Range-read each shard's 8-byte header length and JSON header
     val rawPlans = mutableListOf<MtpTensorPlan>()
     var runningDstOffset = 0L
     val baseTrimmed = spec.repoBaseUrl.trimEnd('/')
@@ -434,7 +415,6 @@ class DrafterDownloader(
       )
     }
 
-    // Step C: Build deterministic output header matching Python json.dumps(", ", ": ") + 8-byte space padding
     val headerJsonBytes = buildOutputSafetensorsHeader(rawPlans)
     val headerPrefix = ByteArray(8 + headerJsonBytes.size)
     ByteBuffer.wrap(headerPrefix, 0, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(headerJsonBytes.size.toLong())
@@ -454,7 +434,6 @@ class DrafterDownloader(
       )
     }
 
-    // Step D: Prepare or resume mtp.safetensors.part
     val partFile = File(stageDir, "${DrafterStorage.QWEN_WEIGHTS_FILE_NAME}${ModelDownloader.PART_SUFFIX}")
     val metaFile = File(stageDir, "${DrafterStorage.QWEN_WEIGHTS_FILE_NAME}${ModelDownloader.META_SUFFIX}")
     val headerSha = sha256Hex(headerPrefix)
@@ -488,7 +467,6 @@ class DrafterDownloader(
       }
     }
 
-    // Step E: Stream each unfinished mtp.* tensor range sequentially to partFile
     val buf = ByteArray(STREAM_BUFFER_BYTES)
     var smoothedBytesPerSec = 0.0
     var lastEmitNs = clockNanos()
@@ -645,7 +623,6 @@ class DrafterDownloader(
       }
     }
 
-    // Step F: Final size + SHA-256 verification and atomic rename
     if (!partFile.isFile || partFile.length() != totalOutputBytes) {
       deletePartAndMeta(partFile, metaFile)
       return DrafterDownloadResult.Failed(
@@ -790,7 +767,6 @@ class DrafterDownloader(
     }
     control.attach(response)
     try {
-      // Never read a 200 response for a Range request: it would download a multi-GB shard.
       if (response.statusCode != HttpURLConnection.HTTP_PARTIAL) {
         return RangeBytesResult.Failed(
           DownloadFailureKind.HTTP_ERROR,
@@ -817,7 +793,6 @@ class DrafterDownloader(
           if (n < 0) break
           if (n > 0) offset += n
         } else {
-          // Ensure server did not send extra bytes past the requested range.
           val extra = response.body.read(scratch, 0, 1)
           if (extra < 0) break
           if (extra > 0) {
@@ -845,9 +820,6 @@ class DrafterDownloader(
     }
   }
 
-  /**
-   * Parses `model.safetensors.index.json` and returns a sorted map of `shardFileName -> sortedSetOf(mtpKeys)`.
-   */
   private fun parseIndexMtpShards(indexBytes: ByteArray): Map<String, Set<String>>? {
     val root = runCatching {
       MiniJson.parse(String(indexBytes, StandardCharsets.UTF_8))
@@ -958,11 +930,6 @@ class DrafterDownloader(
     return ParsedShardResult(plans, dstOffset)
   }
 
-  /**
-   * Serializes the assembled safetensors JSON header using deterministic `, ` and `: ` separators
-   * and trailing ASCII space padding to an 8-byte boundary (matching Python's `json.dumps` in the
-   * reference fetcher so outputs are byte-for-byte identical).
-   */
   private fun buildOutputSafetensorsHeader(plans: List<MtpTensorPlan>): ByteArray {
     val sb = StringBuilder()
     sb.append('{')

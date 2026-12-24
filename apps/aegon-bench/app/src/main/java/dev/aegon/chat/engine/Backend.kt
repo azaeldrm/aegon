@@ -1,8 +1,5 @@
 package dev.aegon.chat.engine
 
-/**
- * Execution backend supported by `libaegon.so` (maps 1:1 to `aegon_backend_t` in `include/aegon.h`).
- */
 enum class Backend(
     val nativeCode: Int,
     val displayLabel: String,

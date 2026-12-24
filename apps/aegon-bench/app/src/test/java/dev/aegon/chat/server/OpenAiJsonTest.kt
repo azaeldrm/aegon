@@ -210,7 +210,6 @@ class OpenAiJsonTest {
     assertTrue(req.stream)
     assertTrue(req.includeUsage)
 
-    // max_completion_tokens: null falls back to max_tokens
     val fallback = OpenAiJson.decodeChatRequest(
       """{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":null,"max_tokens":55,"stop":"HALT"}""",
     )
@@ -267,22 +266,19 @@ class OpenAiJsonTest {
   @Test
   fun surrogateBufferJoinsSplitPairsAndReplacesUnpairedSurrogates() {
     val buf = SurrogateBuffer()
-    val emoji = "\uD83D\uDE00" // U+1F600 grinning face
+    val emoji = "\uD83D\uDE00"
     assertEquals("Hi ", buf.push("Hi \uD83D"))
     assertEquals("", buf.push(""))
     assertEquals("$emoji!", buf.push("\uDE00!"))
     assertEquals("", buf.flush())
 
-    // Lone high followed by non-low
     assertEquals("", buf.push("\uD83D"))
     assertEquals("\uFFFDx", buf.push("x"))
 
-    // Trailing lone high flushed at end
     assertEquals("a", buf.push("a\uD83D"))
     assertEquals("\uFFFD", buf.flush())
     assertEquals("", buf.flush())
 
-    // Lone low surrogate
     assertEquals("\uFFFDb", buf.push("\uDE00b"))
   }
 }

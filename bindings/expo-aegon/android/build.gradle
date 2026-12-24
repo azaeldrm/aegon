@@ -25,7 +25,6 @@ android {
 
   packaging {
     jniLibs {
-      // Keep native .so files extracted so dlopen/FastRPC discovery behaves predictably.
       useLegacyPackaging = true
     }
   }

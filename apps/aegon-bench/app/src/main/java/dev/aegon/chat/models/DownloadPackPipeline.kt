@@ -76,10 +76,6 @@ sealed interface PipelineResult {
   ) : PipelineResult
 }
 
-/**
- * Coordinates direct prebuilt `.aegon` model acquisition:
- * Download (optional companion drafter + `.aegon`, resumable HTTP Range) -> Verify SHA-256 -> Installed.
- */
 class DownloadPackPipeline(
   private val modelsDir: File,
   private val downloadRunner: ModelDownloadRunner,
@@ -108,7 +104,6 @@ class DownloadPackPipeline(
       httpClient = downloader.fetchClient,
       freeSpaceProvider = freeSpaceProvider,
       headroomBytes = headroomBytes,
-      // Pipeline handles shared-staging-aware cleanup on cancel/failure.
       cleanupStaging = {},
     ),
     warnLog: (String) -> Unit = { msg -> runCatching { Log.w(TAG, msg) } },
@@ -125,9 +120,6 @@ class DownloadPackPipeline(
     warnLog = warnLog,
   )
 
-  /**
-   * Downloads a prebuilt `.aegon` model (plus optional companion drafter) and installs it atomically.
-   */
   suspend fun runDownload(
     spec: DownloadSpec,
     control: PipelineControl = PipelineControl(),
@@ -164,7 +156,6 @@ class DownloadPackPipeline(
     val drafterExpectedBytes = drafterSpec?.expectedBytes ?: 0L
     val combinedTotalBytes = expectedBytes?.let { it + drafterExpectedBytes }
 
-    // Pre-flight free-space check: remaining bytes of `.aegon` (+ companion drafter) + headroom.
     if (expectedBytes != null && expectedBytes > 0L) {
       val mainPending = pendingBytesProvider(spec.fileName).coerceAtLeast(0L)
       val drafterAlready = if (drafterSpec != null) {
@@ -275,7 +266,6 @@ class DownloadPackPipeline(
             return PipelineResult.Cancelled
           }
           is DrafterDownloadResult.Failed -> {
-            // Drafter failures are non-fatal: log a warning, clean up staging, and continue.
             warnLog("Drafter download failed for ${spec.fileName} (${drafterResult.kind}): ${drafterResult.message}")
             DrafterStorage.deleteStagingIfUnshared(
               modelsDir = modelsDir,

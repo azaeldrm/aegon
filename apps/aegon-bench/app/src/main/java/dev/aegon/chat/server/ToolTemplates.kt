@@ -4,7 +4,6 @@ import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.models.MiniJson
 import dev.aegon.chat.models.MiniJsonValue
 
-/** Factory for per-family chat + tool prompt templates (thinking always off, no BOS). */
 internal object ToolTemplates {
   fun of(family: ChatTemplateFamily): ToolTemplate = when (family) {
     ChatTemplateFamily.LFM3 -> Lfm3ToolTemplate
@@ -17,10 +16,6 @@ internal object ToolTemplates {
   }
 }
 
-/**
- * Merges all system messages in order into one leading system message joined by a blank line.
- * Several official templates reject non-leading system messages.
- */
 internal fun mergeSystemMessages(messages: List<ApiMessage>): List<ApiMessage> {
   val systems = ArrayList<String>()
   val others = ArrayList<ApiMessage>(messages.size)
@@ -43,7 +38,6 @@ internal fun mergeSystemMessages(messages: List<ApiMessage>): List<ApiMessage> {
 internal fun effectiveTools(tools: List<ApiTool>, choice: ApiToolChoice): List<ApiTool> =
   if (choice is ApiToolChoice.None) emptyList() else tools
 
-/** Serializes [MiniJsonValue] matching Python `json.dumps(v, ensure_ascii=False)` default formatting. */
 internal fun toJson(value: MiniJsonValue): String = buildString {
   appendJson(value)
 }
@@ -77,7 +71,6 @@ internal fun StringBuilder.appendJson(value: MiniJsonValue) {
   }
 }
 
-/** Matches Jinja2 `value | string` on Python scalars (used by Qwen3.5 and Granite 4.2). */
 internal fun pythonScalarStr(value: MiniJsonValue): String = when (value) {
   is MiniJsonValue.Str -> value.value
   is MiniJsonValue.Num -> value.raw
@@ -86,7 +79,6 @@ internal fun pythonScalarStr(value: MiniJsonValue): String = when (value) {
   is MiniJsonValue.Obj, is MiniJsonValue.Arr -> toJson(value)
 }
 
-/** Matches Python `str(value)` / `repr()` for nested containers (used by MiniCPM5-2B). */
 internal fun pythonStr(value: MiniJsonValue): String = when (value) {
   is MiniJsonValue.Str -> value.value
   else -> buildString { appendPythonRepr(value) }
@@ -178,10 +170,6 @@ private fun xmlForcedPrefix(tools: List<ApiTool>, choice: ApiToolChoice): String
     is ApiToolChoice.Named -> "<tool_call>\n<function=${choice.name}>\n"
   }
 }
-
-// ---------------------------------------------------------------------------
-// LFM3
-// ---------------------------------------------------------------------------
 
 private object Lfm3ToolTemplate : ToolTemplate {
   private val EXCLUDE_TOOL_KEYS = setOf("defer_loading")
@@ -348,10 +336,6 @@ private object Lfm3ToolTemplate : ToolTemplate {
   }
 }
 
-// ---------------------------------------------------------------------------
-// MiniCPM5 (matches MiniCPM5-2B/chat_template.jinja)
-// ---------------------------------------------------------------------------
-
 private object MiniCpm5ToolTemplate : ToolTemplate {
   private const val TOOL_GUIDELINES =
     "\n</tools>\n\nTool usage guidelines:\n" +
@@ -511,10 +495,6 @@ private object MiniCpm5ToolTemplate : ToolTemplate {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Granite 4.2
-// ---------------------------------------------------------------------------
-
 private object Granite4ToolTemplate : ToolTemplate {
   private val EXCLUDE_TOOL_KEYS = setOf("defer_loading", "strict")
   private const val TOOL_INSTRUCTIONS =
@@ -546,7 +526,6 @@ private object Granite4ToolTemplate : ToolTemplate {
     }
 
     return buildString {
-      // Granite 4.2 always emits the leading system block (even when empty).
       append("<|im_start|>system\n")
       append(systemMessage)
       if (effTools.isNotEmpty()) {
@@ -686,10 +665,6 @@ private object Granite4ToolTemplate : ToolTemplate {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Qwen3.5
-// ---------------------------------------------------------------------------
-
 private object Qwen35ToolTemplate : ToolTemplate {
   private const val TOOL_INSTRUCTIONS =
     "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n" +
@@ -747,8 +722,6 @@ private object Qwen35ToolTemplate : ToolTemplate {
     tools: List<ApiTool>,
     choice: ApiToolChoice,
   ): String {
-    // When `added` has no user query (e.g. only tool results), any assistant in `added` is after the
-    // last query in the conversation (`lastQueryIndex = -1`).
     val lastQueryIndex = findLastQueryIndex(added, defaultIfNone = -1)
     return buildString {
       append("<|im_end|>\n")
@@ -859,10 +832,6 @@ private object Qwen35ToolTemplate : ToolTemplate {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Qwen4 (matches Qwen4-35B-A3B/encoding_qwen4.py with enable_thinking=False)
-// ---------------------------------------------------------------------------
-
 private object Qwen4ToolTemplate : ToolTemplate {
   private const val EFFORT_OFF_INSTRUCTION = "Reasoning effort is set to off."
 
@@ -875,7 +844,6 @@ private object Qwen4ToolTemplate : ToolTemplate {
     val effTools = effectiveTools(tools, choice)
 
     return buildString {
-      // Qwen4 prepends its reasoning-effort system turn and attaches tools to that first system turn.
       append("<|im_start|>system\n")
       append(EFFORT_OFF_INSTRUCTION)
       if (effTools.isNotEmpty()) {
@@ -1038,10 +1006,6 @@ private object Qwen4ToolTemplate : ToolTemplate {
     return map
   }
 }
-
-// ---------------------------------------------------------------------------
-// Generic ChatML (Hermes JSON style, also used for AUTO)
-// ---------------------------------------------------------------------------
 
 private object ChatMlToolTemplate : ToolTemplate {
   private const val TOOL_HEADER =

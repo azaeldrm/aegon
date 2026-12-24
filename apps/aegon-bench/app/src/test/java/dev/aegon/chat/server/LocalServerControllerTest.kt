@@ -133,7 +133,6 @@ class LocalServerControllerTest {
       controller.stop()
       assertEquals(LocalServerState.Stopped, controller.state.value)
 
-      // Restart cleanly on a different port.
       controller.start(portB).join()
       val runningB = controller.state.value as LocalServerState.Running
       assertEquals(portB, runningB.port)
@@ -204,13 +203,11 @@ class LocalServerControllerTest {
     assertFalse(LocalServerLifecyclePolicy.shouldReleaseOnServerStop(appInForeground = false, chatBusy = true, benchRunning = false))
     assertFalse(LocalServerLifecyclePolicy.shouldReleaseOnServerStop(appInForeground = false, chatBusy = false, benchRunning = true))
 
-    // Low-memory idle release: releases when server is active and gate is free.
     val gate = EngineGate()
     val engine = StubChatEngine(initiallyLoaded = true)
     assertFalse(LocalServerLifecyclePolicy.releaseIdleServerModelIfFree(serverActive = false, gate = gate, engine = engine))
     assertEquals(0, engine.releaseCount)
 
-    // Never releases while an answer holds the gate.
     val entered = CompletableDeferred<Unit>()
     val done = CompletableDeferred<Unit>()
     val busyJob = launch {
@@ -225,7 +222,6 @@ class LocalServerControllerTest {
     done.complete(Unit)
     busyJob.join()
 
-    // Now gate is free and server is active -> releases cleanly.
     assertTrue(LocalServerLifecyclePolicy.releaseIdleServerModelIfFree(serverActive = true, gate = gate, engine = engine))
     assertEquals(1, engine.releaseCount)
     assertFalse(engine.isLoaded)

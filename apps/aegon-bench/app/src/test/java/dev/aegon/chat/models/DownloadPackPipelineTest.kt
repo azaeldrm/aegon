@@ -142,7 +142,6 @@ class DownloadPackPipelineTest {
       expectedSha256 = null,
     )
 
-    // Pre-existing orphaned drafter matching stem must be cleaned up when no drafter is installed.
     val orphan = File(DrafterStorage.draftersRoot(modelsDir), "custom-q4").apply { mkdirs() }
     File(orphan, DrafterStorage.CONFIG_FILE_NAME).writeText("{}")
     File(orphan, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(16))
@@ -205,7 +204,6 @@ class DownloadPackPipelineTest {
     assertEquals(ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE, failed.message)
     assertFalse(failed.canResumeDownload)
 
-    // Non-AegonInfer source is also rejected before drafter or model download runs.
     val thirdPartySpec = DownloadSpec(
       url = "https://example.org/models/custom-q4.aegon",
       fileName = "custom-q4.aegon",
@@ -299,7 +297,6 @@ class DownloadPackPipelineTest {
     val q4Spec = preset.toDownloadSpec(dev.aegon.chat.engine.PackProfile.Q4)
 
     val stage = populateCompleteStaging(modelsDir, drafter)
-    // Sibling profile (q4) has an active/paused .part download sharing the same drafter.
     File(modelsDir, "${q4Spec.fileName}${ModelDownloader.PART_SUFFIX}").writeBytes(ByteArray(32))
 
     val control = PipelineControl()
@@ -444,8 +441,6 @@ class DownloadPackPipelineTest {
       drafter = drafter,
     )
 
-    // Needs 100k + 20k + 1k = 121k (NOT 2x pack overhead).
-    // 110k should fail before HTTP; 130k should succeed!
     var httpCalled = false
     val tooTight = DownloadPackPipeline(
       modelsDir = modelsDir,

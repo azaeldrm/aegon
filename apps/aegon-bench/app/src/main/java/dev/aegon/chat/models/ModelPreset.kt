@@ -45,10 +45,6 @@ data class DrafterSpec(
     else -> 0L
   }
 
-  /**
-   * True when [weightsUrl] points directly to the assembled weights file (`model.safetensors` or
-   * `mtp.safetensors`) rather than a multi-shard `model.safetensors.index.json`.
-   */
   val isDirectWeightsFile: Boolean
     get() = indexExpectedBytes == null &&
       indexExpectedSha256 == null &&
@@ -89,11 +85,6 @@ data class ModelPreset(
   val artifacts: Map<PackProfile, PrebuiltArtifact> = emptyMap(),
   val vulkanOnly: Boolean = false,
   val minFreeRamBytes: Long? = null,
-  /**
-   * FP16 KV-cache growth per context token (`full_attn_layers * 2 * n_kv * head_dim * 2`).
-   * Fixed-window sliding layers are excluded; defaults to the largest dense preset (163,840 B/tok)
-   * for unknown or imported models.
-   */
   val kvBytesPerToken: Long = DeviceFit.DEFAULT_KV_BYTES_PER_TOKEN,
 ) {
   val supportsVision: Boolean
@@ -102,10 +93,6 @@ data class ModelPreset(
   val availableProfiles: List<PackProfile>
     get() = artifacts.keys.toList()
 
-  /**
-   * Picks the best available prebuilt profile for [requested]:
-   * exact match if present, else [PackProfile.DEFAULT] if present, else the first available profile.
-   */
   fun resolveProfile(requested: PackProfile): PackProfile = when {
     requested in artifacts -> requested
     PackProfile.DEFAULT in artifacts -> PackProfile.DEFAULT
@@ -146,19 +133,11 @@ data class ModelPreset(
   }
 }
 
-/**
- * Single table of Wave 1 prebuilt `.aegon` artifact sizes and SHA-256 digests published under
- * `https://huggingface.co/AegonInfer/<repo>/resolve/main/<file>`.
- *
- * All 8 `.aegon` archives and 10 companion drafter files hold verified exact byte counts and
- * SHA-256 digests from `/srv/data/models/aegon/packs/hf-wave1/`.
- */
 object Wave1Artifacts {
   const val ORG_BASE_URL = "https://huggingface.co/AegonInfer"
 
   data class FileDigest(val bytes: Long, val sha256: String)
 
-  // --- 2026 Q4-only dense models (exact bytes & SHA-256 from BF16 packs) ---
   val LFM3_1_7B_Q4 = FileDigest(
     bytes = 979_953_792L,
     sha256 = "494325178fe38bf4fd8cca35749993b7624d3439a85f84d31f69b0051f8c731a",
@@ -176,7 +155,6 @@ object Wave1Artifacts {
     sha256 = "fb5409602a4e8d2906842f448a4682003b24f8d419e641d1b75902338179a2a8",
   )
 
-  // --- Qwen3.5 & Gemma 4 Q4 `.aegon` packs (embedded vision, verified exact digests) ---
   val QWEN_35_2B_Q4 = FileDigest(
     bytes = 1_734_380_800L,
     sha256 = "1a9d491c99370848901b728df9f2d71c00ffec6a4cb3ffa90cd20a05bd35791d",
@@ -194,7 +172,6 @@ object Wave1Artifacts {
     sha256 = "a6cec0c4d144ee0f3e5986dbec13d314eb88e8b2de5043343a9cddc5b4241fea",
   )
 
-  // --- Direct-file companion drafters (exact bytes & SHA-256 verified via sha256sum) ---
   val LFM3_1_7B_DRAFTER_CONFIG = FileDigest(
     bytes = 830L,
     sha256 = "b269559309577e43e5ee58ea03f7e53429cf56774615453a258b9331afc29320",
@@ -203,7 +180,6 @@ object Wave1Artifacts {
     bytes = 655_422_810L,
     sha256 = "151e206e98a02544d33aa26771c7819042bb0800e18d97943de9fabcdf170f39",
   )
-  /** Measured S24 Ultra Vulkan peak RSS delta for LFM3-1.7B-DSpark (1,187 -> 1,531 MiB; BENCHMARKS.md §T3). */
   const val LFM3_1_7B_DRAFTER_RUNTIME_BYTES = 344L * 1024L * 1024L
 
   val QWEN_35_2B_DRAFTER_CONFIG = FileDigest(
@@ -271,13 +247,6 @@ object Wave1Artifacts {
   )
 }
 
-/**
- * Curated Wave 1 dense models published as prebuilt `.aegon` archives under `AegonInfer` on
- * Hugging Face. Qwen3.5 and Gemma 4 archives embed vision and ship direct-file speculative
- * drafters (`drafter/config.json` + `drafter/mtp.safetensors` or `model.safetensors`);
- * LFM3-1.7B ships its Vulkan-only DSpark companion drafter (`drafter/config.json` +
- * `drafter/model.safetensors`).
- */
 object ModelCatalog {
   private fun presetOf(
     id: String,
@@ -318,7 +287,7 @@ object ModelCatalog {
     id = "lfm3-1.7b",
     displayName = "LFM3-1.7B",
     family = ChatTemplateFamily.LFM3,
-    kvBytesPerToken = 12_288L, // 6 full_attention layers * 2 * 4 kv * 128 hd * 2 B
+    kvBytesPerToken = 12_288L,
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "LFM3-1.7B-aegon",
@@ -341,7 +310,7 @@ object ModelCatalog {
     id = "minicpm5-2b",
     displayName = "MiniCPM5-2B",
     family = ChatTemplateFamily.MINICPM5,
-    kvBytesPerToken = 43_008L, // 42 full layers * 2 * 2 kv * 128 hd * 2 B
+    kvBytesPerToken = 43_008L,
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "MiniCPM5-2B-aegon",
@@ -357,7 +326,7 @@ object ModelCatalog {
     displayName = "Qwen3.5-2B",
     family = ChatTemplateFamily.QWEN35,
     hasEmbeddedVision = true,
-    kvBytesPerToken = 12_288L, // 6 full layers (24L 3:1) * 2 * 2 kv * 256 hd * 2 B
+    kvBytesPerToken = 12_288L,
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "Qwen3.5-2B-aegon",
@@ -379,7 +348,7 @@ object ModelCatalog {
     id = "granite-4.2-3b",
     displayName = "Granite 4.2 3B",
     family = ChatTemplateFamily.GRANITE4,
-    kvBytesPerToken = 81_920L, // 40 full layers * 2 * 8 kv * 64 hd * 2 B
+    kvBytesPerToken = 81_920L,
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "granite-4.2-3b-aegon",
@@ -395,7 +364,7 @@ object ModelCatalog {
     displayName = "Gemma 4 E2B",
     family = ChatTemplateFamily.GEMMA4,
     hasEmbeddedVision = true,
-    kvBytesPerToken = 6_144L, // 3 non-shared full layers * 2 * 1 kv * 512 global_hd * 2 B
+    kvBytesPerToken = 6_144L,
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "gemma-4-E2B-it-aegon",
@@ -418,7 +387,7 @@ object ModelCatalog {
     displayName = "Qwen3.5-4B",
     family = ChatTemplateFamily.QWEN35,
     hasEmbeddedVision = true,
-    kvBytesPerToken = 32_768L, // 8 full layers (32L 3:1) * 2 * 4 kv * 256 hd * 2 B
+    kvBytesPerToken = 32_768L,
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "Qwen3.5-4B-aegon",
@@ -441,7 +410,7 @@ object ModelCatalog {
     displayName = "Gemma 4 E4B",
     family = ChatTemplateFamily.GEMMA4,
     hasEmbeddedVision = true,
-    kvBytesPerToken = 16_384L, // 4 non-shared full layers * 2 * 2 kv * 512 global_hd * 2 B
+    kvBytesPerToken = 16_384L,
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "gemma-4-E4B-it-aegon",
@@ -459,17 +428,13 @@ object ModelCatalog {
     ),
   )
 
-  /**
-   * Granite 4.2 8B Q4: Vulkan GPU only (weights exceed the Hexagon 32-bit address window;
-   * BENCHMARKS.md §O1) and needs at least 6.1 GB free RAM to load (§O4).
-   */
   val GRANITE_42_8B = presetOf(
     id = "granite-4.2-8b",
     displayName = "Granite 4.2 8B",
     family = ChatTemplateFamily.GRANITE4,
     vulkanOnly = true,
     minFreeRamBytes = 6_100_000_000L,
-    kvBytesPerToken = 163_840L, // 40 full layers * 2 * 8 kv * 128 hd * 2 B
+    kvBytesPerToken = 163_840L,
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "granite-4.2-8b-aegon",
@@ -538,10 +503,6 @@ object ModelCatalog {
     return byFileName(fileName, catalog)?.toDownloadSpec()
   }
 
-  /**
-   * Returns `true` if [fileNameOrShortName] refers to a Vulkan-only model (e.g. Granite 4.2 8B,
-   * whose weights do not fit the Hexagon 32-bit address window).
-   */
   fun isVulkanOnly(fileNameOrShortName: String, catalog: List<ModelPreset> = presets): Boolean {
     val trimmed = fileNameOrShortName.trim()
     if (trimmed.isEmpty()) return false
@@ -554,7 +515,6 @@ object ModelCatalog {
     return catalog.any { it.vulkanOnly && it.shortName == normalizedShort }
   }
 
-  /** Returns the drafter spec associated with [fileName] in [catalog], if any. */
   fun drafterSpecForFileName(
     fileName: String,
     catalog: List<ModelPreset> = presets,
@@ -573,13 +533,6 @@ sealed interface UrlValidationResult {
   ) : UrlValidationResult
 }
 
-/**
- * Validates custom model download URLs and local filenames:
- * - Remote downloads are strictly restricted by [DownloadSource.validateRequestUrl] to
- *   `https://huggingface.co/AegonInfer/<repo>/resolve/<rev>/<file.aegon>`
- * - Path filename (ignoring query string and fragment) must end in `.aegon`
- * - Rejects `.gguf` links/files with a clear message pointing users to `aegon-pack`
- */
 object ModelUrlValidator {
   const val GGUF_EXTENSION = ".gguf"
   const val GGUF_NOT_SUPPORTED_MESSAGE =
@@ -636,10 +589,6 @@ object ModelUrlValidator {
     )
   }
 
-  /**
-   * Validates a local file selected for import. Returns `null` if the file is a supported
-   * `.aegon` model, or an error message if it is a `.gguf` file or unsupported format.
-   */
   fun validateLocalFileName(fileName: String): String? = when {
     isGgufFileName(fileName) -> GGUF_NOT_SUPPORTED_MESSAGE
     formatForFileName(fileName) == ModelFormat.AEGON -> null
@@ -649,10 +598,6 @@ object ModelUrlValidator {
   fun isGgufFileName(fileName: String): Boolean =
     fileName.trim().lowercase(Locale.US).endsWith(GGUF_EXTENSION)
 
-  /**
-   * Derives the decoded filename from the URL path, ignoring query strings (`?`) and fragments (`#`).
-   * Returns `null` if no safe filename segment exists.
-   */
   fun deriveFileName(rawUrl: String): String? {
     val trimmed = rawUrl.trim()
     if (trimmed.isEmpty()) return null
@@ -680,11 +625,6 @@ object ModelUrlValidator {
     return if (lower.endsWith(ModelFormat.AEGON.extension)) ModelFormat.AEGON else null
   }
 
-  /**
-   * Resolves a validated custom or preset URL into a [DownloadSpec].
-   * Matches [ModelCatalog] preset artifacts to attach verified expected size, SHA-256, and
-   * companion drafter when available.
-   */
   fun resolveDownloadSpec(rawUrl: String): DownloadSpec? {
     val valid = validate(rawUrl) as? UrlValidationResult.Valid ?: return null
     ModelCatalog.downloadSpecByUrl(valid.normalizedUrl)?.let { return it }
@@ -713,7 +653,6 @@ object ByteFormat {
     }
   }
 
-  /** Model sizes always read in GB ("0.91 GB"), so they can be compared at a glance. */
   fun formatModelSize(bytes: Long): String =
     if (bytes >= 50_000_000L) String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0) else formatBytes(bytes)
 

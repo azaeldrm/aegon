@@ -12,7 +12,6 @@ data class TurnStats(
   val outputTokens: Int? = null,
   val promptTokensEstimated: Boolean = false,
   val stopped: Boolean = false,
-  /** Tokens held in the context window after this turn. */
   val contextTokens: Int? = null,
   val contextTokensEstimated: Boolean = false,
 )
@@ -24,10 +23,6 @@ object TurnStatsFormatter {
     return if (rate.isFinite() && rate > 0.0) rate else null
   }
 
-  /**
-   * The one line kept under an answer: length, decode speed and backend. Hybrid names both phases,
-   * because they ran in different places. [format] holds every number.
-   */
   fun formatCompact(stats: TurnStats): String {
     val parts = ArrayList<String>(4)
     if (stats.stopped) parts += "stopped"

@@ -19,13 +19,6 @@ internal sealed interface EngineAcquireResult<out T> {
   data class BlockedBy(val owner: EngineOwner) : EngineAcquireResult<Nothing>
 }
 
-/**
- * Fair, cancellable mutual-exclusion gate around the app's single [dev.aegon.chat.engine.ChatEngine].
- *
- * Waiters are served FIFO. Cancelling a waiter (directly or by timeout) removes it immediately
- * without leaking ownership. [useCount] increments on every granted turn so callers can detect
- * when another owner touched the engine in between.
- */
 internal class EngineGate {
   private enum class WaiterState { WAITING, GRANTED, REJECTED, CANCELLED }
 
@@ -71,7 +64,6 @@ internal class EngineGate {
     return runHeld(block)
   }
 
-  /** Acquires the engine within [timeoutMs] or returns null if the wait expires. */
   suspend fun <T> withEngineOrNull(
     owner: EngineOwner,
     timeoutMs: Long,
@@ -92,10 +84,6 @@ internal class EngineGate {
     -> null
   }
 
-  /**
-   * Acquires the engine respecting a bounded FIFO queue and optional immediate rejection when
-   * [rejectIfOwner] holds (or takes) the gate.
-   */
   suspend fun <T> tryWithEngine(
     owner: EngineOwner,
     maxWaiting: Int,
@@ -288,7 +276,6 @@ internal class EngineGate {
     if (next == null) return
 
     next.onWaitEnd()
-    // If the granted waiter was cancelled before running, onCancellation passes ownership onward.
     next.cont.resume(WaitResult.ACQUIRED) { _, _, _ -> release() }
   }
 }

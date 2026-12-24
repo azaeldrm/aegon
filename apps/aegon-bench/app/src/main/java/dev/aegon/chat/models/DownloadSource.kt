@@ -6,21 +6,8 @@ import java.net.URI
 import java.net.URL
 import java.util.Locale
 
-/** Thrown by HTTP fetch clients when a request or redirect violates [DownloadSource] policy. */
 class DisallowedDownloadSourceException(message: String) : IOException(message)
 
-/**
- * Single source-of-truth policy for remote model and drafter downloads.
- *
- * - Requested URLs (user input, catalog presets, drafter specs) MUST be:
- *   `https://huggingface.co/AegonInfer/<repo>/resolve/<rev>/...`
- *   (scheme `https`, exact host `huggingface.co`, no userinfo, no port, first path segment
- *   exactly `AegonInfer` (case-sensitive), third path segment `resolve`, no `.` or `..` or
- *   encoded path-traversal tricks).
- * - Redirect targets followed from an allowed request URL MUST stay on `https://`, with no
- *   userinfo and no explicit port, on a Hugging Face-owned host (`huggingface.co`,
- *   `*.huggingface.co`, or `*.hf.co`).
- */
 object DownloadSource {
   const val ALLOWED_HOST = "huggingface.co"
   const val ALLOWED_ORG = "AegonInfer"
@@ -30,10 +17,6 @@ object DownloadSource {
   const val DISALLOWED_REDIRECT_MESSAGE =
     "Download redirect blocked: only Hugging Face hosts over HTTPS are allowed."
 
-  /**
-   * Validates a requested remote download URL before any network I/O.
-   * Returns `null` if allowed, or a user-visible error message if rejected.
-   */
   fun validateRequestUrl(rawUrl: String): String? {
     val trimmed = rawUrl.trim()
     if (trimmed.isEmpty()) return DISALLOWED_SOURCE_MESSAGE
@@ -71,7 +54,6 @@ object DownloadSource {
     if (uri.normalize().rawPath != rawPath) return DISALLOWED_SOURCE_MESSAGE
 
     val segments = rawPath.removePrefix("/").split('/')
-    // Minimum: /AegonInfer/<repo>/resolve/<rev> (repoBaseUrl or file under /resolve/<rev>/<file>)
     if (segments.size < 4) return DISALLOWED_SOURCE_MESSAGE
     if (segments[0] != ALLOWED_ORG) return DISALLOWED_SOURCE_MESSAGE
     if (segments[2] != RESOLVE_SEGMENT) return DISALLOWED_SOURCE_MESSAGE
@@ -82,10 +64,6 @@ object DownloadSource {
     return null
   }
 
-  /**
-   * Validates an HTTP redirect target URL before following it.
-   * Returns `null` if allowed, or a user-visible error message if rejected.
-   */
   fun validateRedirectUrl(targetUrl: URL): String? {
     val raw = targetUrl.toString()
     if (raw.isEmpty() || raw.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) {
@@ -94,8 +72,6 @@ object DownloadSource {
     val beforeQuery = raw.substringBefore('#').substringBefore('?')
     if (beforeQuery.contains('\\')) return DISALLOWED_REDIRECT_MESSAGE
 
-    // Parse scheme + authority + path with URI as well so URI and URL parsers cannot disagree
-    // on host/userinfo/port, while remaining resilient to signed CDN query strings.
     val baseUri = runCatching { URI(beforeQuery) }.getOrNull() ?: return DISALLOWED_REDIRECT_MESSAGE
 
     val uriScheme = baseUri.scheme?.lowercase(Locale.US)
@@ -119,10 +95,6 @@ object DownloadSource {
     return null
   }
 
-  /**
-   * Returns `true` iff [host] (case-insensitive) is a Hugging Face-owned host allowed as a
-   * download redirect target: `huggingface.co`, `*.huggingface.co`, or `*.hf.co`.
-   */
   fun isAllowedRedirectHost(host: String): Boolean {
     val lower = host.trim().lowercase(Locale.US)
     if (lower.isEmpty() || lower.startsWith('.') || lower.endsWith('.') || lower.contains("..")) {

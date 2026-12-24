@@ -6,10 +6,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 
-/**
- * Keeps the newest runs in one small file. A run that cannot be read is skipped; a file that cannot be read
- * at all is set aside, so a damaged file never stops Bench and is never silently overwritten.
- */
 class BenchStore(private val file: File) {
   @Synchronized
   fun load(): List<BenchRun> {

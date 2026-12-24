@@ -1,4 +1,3 @@
-# Keep JNI entrypoints, callback interfaces, and JNI-constructed classes from R8/ProGuard.
 -keep class expo.modules.aegon.AegonNative {
     native <methods>;
 }

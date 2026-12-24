@@ -36,10 +36,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
-/**
- * Data-sync foreground service running prebuilt `.aegon` model downloads (and optional companion
- * drafter downloads) with live progress notifications.
- */
 class ModelTransferService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var transferJob: Job? = null

@@ -35,10 +35,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
-/**
- * User-initiated foreground service keeping the loopback-only local HTTP API server alive when
- * the user switches to another app or swipes Aegon Bench away from recents.
- */
 class LocalServerService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private var observerJob: Job? = null
@@ -88,7 +84,6 @@ class LocalServerService : Service() {
         lastNotifText = initialText
         lastNotifAtMs = SystemClock.elapsedRealtime()
 
-        // Transitions state to Starting synchronously before we start observing it.
         chatApp.localServerController.start(port)
         startObservingState()
         return START_NOT_STICKY
@@ -102,7 +97,6 @@ class LocalServerService : Service() {
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
-    // Keep the server running when the user swipes the app away from recents.
   }
 
   override fun onDestroy() {
@@ -315,10 +309,6 @@ class LocalServerService : Service() {
     private const val WAKE_LOCK_TAG = "AegonChat:LocalServer"
     private const val WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1000L
 
-    /**
-     * Starts the foreground service on [port]. Returns an error message if Android refuses the
-     * foreground start, or null on success.
-     */
     fun start(context: Context, port: Int): String? {
       val intent = Intent(context, LocalServerService::class.java).apply {
         action = ACTION_START

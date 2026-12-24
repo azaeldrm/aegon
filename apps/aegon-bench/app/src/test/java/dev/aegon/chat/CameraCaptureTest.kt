@@ -94,17 +94,14 @@ class CameraCaptureTest {
       }
     }
 
-    // Launch camera; external camera has not returned yet.
     composeRule.onNodeWithText("Take photo").performClick()
     val requestCode = registry.lastRequestCode
     assertNotNull("Expected TakePicture launch", requestCode)
     assertEquals(1, createdFiles.size)
     val expectedFile = createdFiles.single()
 
-    // Simulate Android destroying and recreating the activity / process while the camera is open.
     restorationTester.emulateSavedInstanceStateRestore()
 
-    // External camera finishes writing the photo and returns success = true.
     expectedFile.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()))
     composeRule.runOnUiThread {
       registry.dispatchResult(requestCode!!, true)

@@ -7,7 +7,6 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 
-/** Resource limits enforced on each HTTP connection and request. */
 internal data class HttpLimits(
   val maxConnections: Int = 8,
   val maxHeaderBytes: Int = 16 * 1024,
@@ -40,14 +39,9 @@ internal data class HttpRequest(
   val body: ByteArray,
 )
 
-/** Pure-Kotlin HTTP/1.1 parser and response writer for single-request-per-connection traffic. */
 internal object HttpProtocol {
   private const val MAX_CHUNK_LINE_BYTES = 4096
 
-  /**
-   * Reads the request line and headers from [input]. Returns `null` on a clean EOF before any
-   * byte of a request arrives. Throws [ApiException] on malformed input or exceeded limits.
-   */
   fun readRequestHead(input: InputStream, limits: HttpLimits = HttpLimits()): HttpRequestHead? {
     val counter = ByteCounter(limits.maxHeaderBytes)
     val requestLine = readCrlfLine(
@@ -127,10 +121,6 @@ internal object HttpProtocol {
     )
   }
 
-  /**
-   * Reads the request body according to [head.framing]. If [head.expectContinue] is true and
-   * [output] is provided, sends `100 Continue` before reading.
-   */
   fun readRequestBody(
     head: HttpRequestHead,
     input: InputStream,
@@ -148,7 +138,6 @@ internal object HttpProtocol {
     }
   }
 
-  /** Convenience helper that parses both head and body in one call. */
   fun readRequest(
     input: InputStream,
     output: OutputStream? = null,
@@ -159,10 +148,6 @@ internal object HttpProtocol {
     return HttpRequest(head, body)
   }
 
-  /**
-   * Blocks DNS rebinding and cross-origin browser requests to localhost.
-   * Rejects missing/non-loopback `Host` and non-loopback `Origin` with 403.
-   */
   fun validateHostAndOrigin(head: HttpRequestHead) {
     val hosts = head.headerValues("host")
     if (hosts.isEmpty()) {
@@ -185,7 +170,6 @@ internal object HttpProtocol {
     }
   }
 
-  /** Decodes RFC 3986 percent-encoding in a path segment without converting `+` to space. */
   fun percentDecode(encoded: String): String? {
     val out = ByteArrayOutputStream(encoded.length)
     var i = 0

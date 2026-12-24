@@ -45,7 +45,6 @@ class ImportCancellationTest {
           firstChunkCopied.complete(Unit)
           return 4096.coerceAtMost(len)
         }
-        // Block on chunk 2 until cancelled (close() unblocks this latch).
         unblockRead.await(5, TimeUnit.SECONDS)
         if (closed.get()) throw IOException("Stream closed")
         return -1
@@ -97,7 +96,6 @@ class ImportCancellationTest {
           b.fill(0x42, off, off + 16.coerceAtMost(len))
           return 16.coerceAtMost(len)
         }
-        // Cancel the job right before EOF returns so ensureActive() before renameTo catches it.
         runBlocking { jobRef.await().cancel() }
         return -1
       }

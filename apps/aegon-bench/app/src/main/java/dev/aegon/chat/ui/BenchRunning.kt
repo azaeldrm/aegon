@@ -54,7 +54,6 @@ import kotlinx.coroutines.delay
 
 private const val CLOCK_TICK_MS = 33L
 
-/** While tokens are written the screen is redrawn less often, to leave the processors to the test. */
 private const val WRITING_TICK_MS = 100L
 private const val CALM_TICK_MS = 500L
 
@@ -68,7 +67,6 @@ internal fun BenchRunning(
   val cooling = live.step as? BenchStep.CoolingDown
   val trace = (live.step as? BenchStep.Testing)?.trace
   val reduced = LocalReducedMotion.current
-  // The screen looks at the engine's notes at its own pace; the engine never waits for it.
   val moment = produceState(BenchMoment.of(trace, clockNs(), holdNs(reduced)), trace, reduced) {
     while (true) {
       value = BenchMoment.of(trace, clockNs(), holdNs(reduced))
@@ -82,7 +80,6 @@ internal fun BenchRunning(
     }
   }
 
-  // On a short screen the two lines give way, so the bars of all processors stay in view.
   val short = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } < 850.dp
 
   Column(modifier.fillMaxSize()) {
@@ -206,7 +203,6 @@ private fun Clock(live: LiveBench, moment: State<BenchMoment>) {
     unit = "s",
     label = label,
     active = stage != BenchStage.WRITING,
-    // Says the step when it changes, and the measured time once. Never the running clock.
     spoken = live.processor.spoken + ", " +
       if (now.tokens > 0) "first token after ${BenchText.clock(now.clockNs)} seconds" else label,
   )
@@ -245,7 +241,6 @@ private fun BigNumber(value: String, unit: String, label: String, active: Boolea
   }
 }
 
-/** Points of the line being written, recomputed only when there are new tokens to show. */
 @Composable
 private fun rememberLivePoints(trace: BenchTrace?, moment: State<BenchMoment>) = remember(trace) {
   derivedStateOf {
@@ -271,7 +266,6 @@ private fun LiveMetrics(live: LiveBench, trace: BenchTrace?, moment: State<Bench
   val stage by remember { derivedStateOf { moment.value.stage } }
   TwoColumns(4, minWidth = 230.dp) { i ->
     when (i) {
-      // Left, because decode runs on the right.
       0 -> MetricCard(
         icon = R.drawable.ic_speed,
         label = "Prefill",
@@ -293,7 +287,6 @@ private fun LiveMetrics(live: LiveBench, trace: BenchTrace?, moment: State<Bench
         )
       }
       2 -> {
-        // Looked up whenever the moment changes, which it does while a test runs.
         moment.value
         MetricCard(
           icon = R.drawable.ic_memory,

@@ -41,7 +41,6 @@ class BenchTextTest {
       "This model has no room for the 640 tokens of the test",
       said(AegonNativeException(-6, "prefill failed: context length exceeded"), loaded),
     )
-    // The same status code is also used for other trouble, which must not be blamed on the context.
     assertEquals("Failed during prefill", said(AegonNativeException(-6, "device lost"), loaded))
   }
 
@@ -81,14 +80,12 @@ class BenchTextTest {
     val prompt = BenchPrompt.tokens(words)
     assertEquals(512, prompt.size)
     assertEquals("the start marker stays", 0, prompt.first())
-    // A tokenizer with very long tokens gets more text.
     assertEquals(512, BenchPrompt.tokens { IntArray(it.length / 60) }.size)
     assertThrows(IllegalStateException::class.java) { BenchPrompt.tokens { IntArray(1) } }
   }
 
   @Test
   fun thePromptKeepsItsQuestionAndDoesNotRepeatItself() {
-    // About four tokens for three words, like the supported models.
     val pieces = mutableListOf<String>()
     val prompt = BenchPrompt.tokens { text ->
       pieces.clear()
@@ -98,7 +95,6 @@ class BenchTextTest {
     assertEquals(512, prompt.size)
     val read = prompt.map { pieces[it] }.filter { it.isNotEmpty() }
     assertEquals("Answer:", read.last().substringAfterLast('\n'))
-    // Text that comes back word for word could be copied instead of written.
     val runs = read.windowed(6)
     assertEquals(runs.size, runs.toSet().size)
   }

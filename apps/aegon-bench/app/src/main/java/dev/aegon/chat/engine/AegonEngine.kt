@@ -23,9 +23,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-/**
- * Snapshot of [AegonEngine]'s current lifecycle state.
- */
 data class EngineState(
     val loadedModelPath: String? = null,
     val requestedBackend: Backend? = null,
@@ -204,13 +201,6 @@ private object DefaultAegonNativeBridge : AegonNativeBridge {
         AegonNative.nativeGetVisionStats(sessionPtr)
 }
 
-/**
- * Thread-safe Kotlin wrapper around `libaegon.so` + `libaegon_jni.so`.
- *
- * All native handle lifecycle and inference calls are serialized onto one dedicated single-thread
- * dispatcher with an 8 MiB stack. Cooperative cancellation (`cancel()`) is non-blocking and signals
- * both a Kotlin [AtomicBoolean] and the native `std::atomic<bool>` checked inside the token callback.
- */
 class AegonEngine internal constructor(
     private val cacheDirProvider: () -> File,
     private val dspExtractor: (Backend) -> File?,
@@ -258,14 +248,10 @@ class AegonEngine internal constructor(
     }
     private val dispatcher = executor.asCoroutineDispatcher()
 
-    // Native handles — mutated exclusively on `dispatcher`; `sessionPtr` is AtomicLong so
-    // `cancel()` can safely signal native cancellation from any thread.
     private var enginePtr: Long = 0L
     private var modelPtr: Long = 0L
     private val sessionPtr = AtomicLong(0L)
     private var currentSampling: SamplingConfig? = null
-    // Tracks whether draft attachment has already been attempted for the current session so the
-    // ~150 MB drafter is attached once before first prefill and stays attached across sampling updates.
     private var draftAttemptedForSession: Boolean = false
 
     private val currentCancelFlag = AtomicReference<AtomicBoolean?>(null)
@@ -292,12 +278,6 @@ class AegonEngine internal constructor(
     override val hasVision: Boolean
         get() = _state.value.hasVision
 
-    /**
-     * Loads an `.aegon` model onto the requested backend, replacing any previously loaded
-     * model cleanly. Returns the resolved active [Backend] (for example, `AUTO` resolves to
-     * `HEXAGON`, `VULKAN`, or `CPU`; `HYBRID` runs Vulkan GPU prefill + Hexagon NPU decode and
-     * requires the extracted DSP skeleton).
-     */
     override suspend fun load(
         path: String,
         backend: Backend,
@@ -404,12 +384,6 @@ class AegonEngine internal constructor(
         }
     }
 
-    /**
-     * Streams generated tokens for [prompt] as a cold [Flow] of [GenerationEvent].
-     *
-     * Calling [cancel] or cancelling the collecting coroutine cooperatively stops native decoding
-     * on the next token boundary.
-     */
     override fun generate(
         prompt: String,
         maxTokens: Int,
@@ -425,7 +399,6 @@ class AegonEngine internal constructor(
         }
 
         val runCancel = AtomicBoolean(false)
-        // Stop any in-flight generation before queueing this turn on the inference thread.
         currentCancelFlag.getAndSet(runCancel)?.set(true)
         val existingSession = sessionPtr.get()
         if (existingSession != 0L) {
@@ -587,9 +560,6 @@ class AegonEngine internal constructor(
         }
     }.buffer(Channel.UNLIMITED)
 
-    /**
-     * Requests cooperative cancellation of any active generation immediately from any thread.
-     */
     override fun cancel() {
         currentCancelFlag.get()?.set(true)
         val s = sessionPtr.get()
@@ -598,9 +568,6 @@ class AegonEngine internal constructor(
         }
     }
 
-    /**
-     * Resets the active KV cache and session state (e.g., when starting a new chat).
-     */
     override suspend fun reset() {
         if (closed.get()) return
         cancel()
@@ -612,9 +579,6 @@ class AegonEngine internal constructor(
         }
     }
 
-    /**
-     * Tokenizes [text] using the currently loaded model's tokenizer.
-     */
     override suspend fun tokenize(text: String, addBos: Boolean): IntArray {
         check(!closed.get()) { "AegonEngine has been closed" }
         return withContext(dispatcher) {
@@ -624,10 +588,6 @@ class AegonEngine internal constructor(
         }
     }
 
-    /**
-     * Frees the active session, model, and engine native handles while keeping this [AegonEngine]
-     * instance usable for subsequent [load] calls (e.g., on model switch or backgrounding).
-     */
     override suspend fun release() {
         if (closed.get()) return
         cancel()
@@ -636,9 +596,6 @@ class AegonEngine internal constructor(
         }
     }
 
-    /**
-     * Permanently releases all native resources and shuts down the dedicated inference thread.
-     */
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         cancel()

@@ -97,9 +97,6 @@ class ToolTemplatesTest {
         val official = readResource("server-templates/$dir/${c.id}.txt")
         val actual = template.prompt(c.messages, c.tools, ApiToolChoice.Auto)
         if (family == ChatTemplateFamily.GEMMA4 && c.id == "07_call_with_text_tool_result") {
-          // Official Gemma 4 template closes `<turn|>\n` when an assistant message has both text
-          // and tool calls followed by a trailing tool result, omitting `<|turn>model\n`. We open
-          // the model turn so the model does not emit `<|turn>model` as answer text.
           assertTrue(official.endsWith("<turn|>\n"))
           assertEquals("Gemma closed-turn generation prompt deviation", "$official<|turn>model\n", actual)
         } else {
@@ -258,11 +255,9 @@ class ToolTemplatesTest {
   fun edgeCaseConversationsDoNotCrashInAnyFamily() {
     for ((family, _) in goldenFamilies) {
       val tpl = ToolTemplates.of(family)
-      // Empty conversation
       val emptyOut = tpl.prompt(emptyList(), emptyList(), ApiToolChoice.Auto)
       assertTrue("Empty conversation should open assistant turn for $family", emptyOut.isNotEmpty())
 
-      // System-only conversation (Qwen3.5 Jinja would raise 'No user query found')
       val sysOnly = tpl.prompt(
         listOf(ApiMessage(ApiRole.SYSTEM, "Hello system.")),
         emptyList(),
@@ -270,7 +265,6 @@ class ToolTemplatesTest {
       )
       assertTrue(sysOnly.contains("Hello system."))
 
-      // Leading tool message (Granite/Qwen3.5 Jinja would omit <|im_start|>user)
       val leadTool = tpl.prompt(
         listOf(ApiMessage(ApiRole.TOOL, "raw result", toolCallId = "c1")),
         emptyList(),

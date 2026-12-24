@@ -3,7 +3,6 @@ package dev.aegon.chat.server
 import dev.aegon.chat.models.MiniJsonValue
 import java.util.Locale
 
-/** Gemma 4 tool template matching `gemma-4-E2B-it/chat_template.jinja` (thinking off, no BOS). */
 internal object Gemma4ToolTemplate : ToolTemplate {
   private val STANDARD_PARAM_KEYS = setOf("description", "type", "properties", "required", "nullable")
 
@@ -38,9 +37,6 @@ internal object Gemma4ToolTemplate : ToolTemplate {
         initialPrevNonToolRole = null,
       )
 
-      // Open a model turn whenever the prompt ends on a closed turn (including assistant
-      // text + tool_call + tool_response, where the official template closes with `<turn|>`
-      // without opening the next model turn).
       if (!turnOpen) {
         append("<|turn>model\n")
       }
@@ -55,7 +51,6 @@ internal object Gemma4ToolTemplate : ToolTemplate {
     choice: ApiToolChoice,
   ): String = buildString {
     if (answer.toolCalls.isNotEmpty()) {
-      // After tool calls, Gemma stops at `<|tool_response>` leaving the model turn open.
       var idx = 0
       var emittedToolResponse = false
       while (idx < added.size && added[idx].role == ApiRole.TOOL) {
@@ -84,7 +79,6 @@ internal object Gemma4ToolTemplate : ToolTemplate {
       }
 
       if (rest.isEmpty()) {
-        // Model turn stays open directly after `<tool_response|>`.
         append(assistantPrefix(tools, choice))
         return@buildString
       }
@@ -135,7 +129,6 @@ internal object Gemma4ToolTemplate : ToolTemplate {
       initialPrefix = assistantPrefix(tools, choice),
     )
 
-  /** Returns true when the last rendered turn was left open (no trailing `<turn|>\n`). */
   private fun StringBuilder.appendLoopMessages(
     loopMessages: List<ApiMessage>,
     initialPrevNonToolRole: ApiRole?,
@@ -212,7 +205,6 @@ internal object Gemma4ToolTemplate : ToolTemplate {
         append("<|tool_response>")
         turnOpen = true
       } else if (continuesIntoNext) {
-        // Stay inside the open model turn.
         turnOpen = true
       } else if (!(emittedToolResponse && !hasContent && nextNonToolRole == null)) {
         append("<turn|>\n")
@@ -506,7 +498,6 @@ internal object Gemma4ToolTemplate : ToolTemplate {
     }
   }
 
-  /** Matches Jinja2 `dictsort` default (`case_sensitive=False`, stable sort by lowercased key). */
   private fun dictSort(obj: MiniJsonValue.Obj): List<Map.Entry<String, MiniJsonValue>> =
     obj.entries.entries.sortedBy { it.key.lowercase(Locale.ROOT) }
 }

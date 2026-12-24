@@ -1,9 +1,5 @@
 package dev.aegon.chat.bench
 
-/**
- * What the engine thread notes down during one test: timestamps, nothing else. The screen reads it at its
- * own pace, so drawing never makes the engine wait. One thread writes; any thread may read.
- */
 class BenchTrace(val outputTokens: Int = BenchPlan.OUTPUT_TOKENS) {
   @Volatile var startNs: Long = 0L
     private set
@@ -14,7 +10,6 @@ class BenchTrace(val outputTokens: Int = BenchPlan.OUTPUT_TOKENS) {
   @Volatile var tokenCount: Int = 0
     private set
 
-  /** Highest memory use seen so far, written by the sampler and not by the engine. */
   @Volatile var peakMemoryBytes: Long? = null
 
   private val times = LongArray(outputTokens)
@@ -26,11 +21,9 @@ class BenchTrace(val outputTokens: Int = BenchPlan.OUTPUT_TOKENS) {
   fun onToken(ns: Long) {
     val index = tokenCount
     times[index] = ns
-    // Published after the timestamp, so a reader that sees the count also sees the time.
     tokenCount = index + 1
   }
 
-  /** Only for an index below a [tokenCount] that was read before. */
   fun tokenNs(index: Int): Long = times[index]
 
   fun measurement(peakMemoryBytes: Long?, startTempC: Double?): BenchMeasurement {
@@ -52,15 +45,12 @@ enum class BenchStage {
   LOADING,
   READING,
 
-  /** The stopped clock stays in view for a moment. Only the screen pauses; the engine is already writing. */
   HOLDING,
   WRITING,
 }
 
-/** What the running screen shows at one instant. */
 data class BenchMoment(
   val stage: BenchStage,
-  /** From the start of loading; stops at the first token and is then the measured time. */
   val clockNs: Long = 0L,
   val loadNs: Long = 0L,
   val readingRate: Double? = null,

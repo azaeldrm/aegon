@@ -7,17 +7,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 
-/**
- * Inspects a `.aegon` v1 archive header (layout in `crates/aegon-core/src/format.rs`)
- * without loading the model weights.
- *
- * Header layout (little-endian, 4096 bytes):
- * - [0..8)   magic: "AEGON\0\x01\0"
- * - [8..12)  version: u32 (1)
- * - [12..16) arch_id: u32
- * - [16..24) config_offset: u64
- * - [24..32) config_len: u64
- */
 object AegonHeaderReader {
   private val AEGON_MAGIC = byteArrayOf(
     'A'.code.toByte(),
@@ -34,7 +23,6 @@ object AegonHeaderReader {
   private const val SUPPORTED_VERSION = 1
   private const val MAX_CONFIG_JSON_BYTES = 4L * 1024L * 1024L
 
-  /** Matches `crates/aegon-core/src/format.rs` (`ArchId`). */
   const val ARCH_GEMMA4_TEXT = 1
   const val ARCH_QWEN_DENSE = 2
   const val ARCH_QWEN_MOE = 3
@@ -48,20 +36,11 @@ object AegonHeaderReader {
     val configJson: String,
   )
 
-  /**
-   * Returns `true` if [file] is a valid `.aegon` v1 archive whose config JSON contains a
-   * top-level `"vision"` key with a non-null value. Returns `false` for all other files.
-   */
   fun hasVision(file: File): Boolean {
     val configJson = readConfigJson(file) ?: return false
     return hasTopLevelNonNullKey(configJson, "vision")
   }
 
-  /**
-   * Detects the chat template family from a `.aegon` v1 archive's binary header (`arch_id`) and
-   * config JSON, regardless of the filename. Returns `null` if [file] is not a valid `.aegon` v1
-   * file or if a generic `GqaDense` model cannot be identified from its config alone.
-   */
   fun detectTemplateFamily(file: File): ChatTemplateFamily? {
     val info = readHeader(file) ?: return null
     return when (info.archId) {
@@ -86,10 +65,8 @@ object AegonHeaderReader {
     }
   }
 
-  /** Reads the UTF-8 config JSON blob from a `.aegon` v1 file, or returns `null` if invalid. */
   fun readConfigJson(file: File): String? = readHeader(file)?.configJson
 
-  /** Reads `arch_id` and the UTF-8 config JSON blob from a `.aegon` v1 file, or `null` if invalid. */
   fun readHeader(file: File): HeaderInfo? {
     if (!file.isFile) return null
     val fileLen = file.length()
@@ -128,16 +105,11 @@ object AegonHeaderReader {
     }
   }
 
-  /**
-   * Pure-Kotlin JSON scanner checking whether the top-level JSON object contains [targetKey]
-   * mapped to a non-null value. Ignores occurrences inside string literals or nested objects.
-   */
   internal fun hasTopLevelNonNullKey(json: String, targetKey: String): Boolean {
     val raw = readTopLevelRawValue(json, targetKey) ?: return false
     return raw != "null"
   }
 
-  /** Reads a top-level integer value for [targetKey] from a JSON object, or returns `null`. */
   internal fun readTopLevelInt(json: String, targetKey: String): Int? =
     readTopLevelRawValue(json, targetKey)?.toIntOrNull()
 

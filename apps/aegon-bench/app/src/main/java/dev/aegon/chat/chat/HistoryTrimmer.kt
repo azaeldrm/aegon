@@ -7,10 +7,6 @@ data class TrimmedHistory(
   val droppedMessages: Int,
   val estimatedPromptTokens: Int,
 ) {
-  /**
-   * Builds the full message list ready for [ChatTemplate.format]:
-   * optional leading system message, kept prior turns, and the next user message.
-   */
   fun toPromptMessages(
     systemPrompt: String,
     nextUserMessage: String,
@@ -47,7 +43,6 @@ object HistoryTrimmer {
     -> DEFAULT_IMAGE_TOKENS
   }
 
-  /** Value passed as `aegon_image_t.max_tokens`: 0 uses Gemma's built-in 280 default; Qwen caps at 512. */
   fun maxImageTokensRequest(family: ChatTemplateFamily): Int = when (family) {
     ChatTemplateFamily.GEMMA4 -> 0
     ChatTemplateFamily.QWEN35, ChatTemplateFamily.QWEN4 -> QWEN_IMAGE_TOKENS

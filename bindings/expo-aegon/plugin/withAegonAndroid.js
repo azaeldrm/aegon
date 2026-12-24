@@ -1,13 +1,3 @@
-/**
- * Expo Config Plugin for Aegon Android packaging.
- *
- * Replaces vendor-SDK packaging workarounds (such as QNN / LiteRT .so exclude lists and
- * Java bytecode rewrites) with a clean zero-SDK setup:
- * 1. Sets `expo.useLegacyPackaging=true` so `libaegon.so` / `libaegon_jni.so` are extracted.
- * 2. Ensures `<uses-native-library android:name="libcdsprpc.so" android:required="false" />`
- *    is declared under `<application>` so Snapdragon devices can open FastRPC unsigned PDs
- *    while MediaTek / Exynos / Tensor devices install cleanly and route to Vulkan Compute.
- */
 const { withAndroidManifest, withGradleProperties } = require('expo/config-plugins');
 
 const AEGON_GRADLE_PROPERTIES = {

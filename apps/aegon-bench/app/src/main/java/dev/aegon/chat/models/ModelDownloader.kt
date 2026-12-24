@@ -64,9 +64,6 @@ fun interface HttpFetchClient {
   @Throws(IOException::class)
   fun open(url: String, rangeStart: Long?, ifRange: String?): HttpResponse
 
-  /**
-   * Opens a bounded inclusive HTTP Range request (`Range: bytes=[rangeStart]-[rangeEndInclusive]`).
-   */
   @Throws(IOException::class)
   fun openRange(url: String, rangeStart: Long, rangeEndInclusive: Long): HttpResponse {
     throw UnsupportedOperationException("Bounded byte-range requests are not supported by this HttpFetchClient.")
@@ -315,13 +312,6 @@ class DownloadControl {
   }
 }
 
-/**
- * Resumable HTTP Range downloader for `.aegon` model files.
- *
- * Uses per-file `<fileName>.part` and `<fileName>.part.meta` sidecars inside [modelsDir],
- * never deletes sibling installed models, preserves Range across redirects, validates ETag/size,
- * verifies optional SHA-256, and atomically renames into place.
- */
 class ModelDownloader(
   private val modelsDir: File,
   private val httpClient: HttpFetchClient = HttpUrlConnectionFetchClient(),
@@ -380,13 +370,6 @@ class ModelDownloader(
     deletePartAndMeta(partFileFor(fileName), metaFileFor(fileName))
   }
 
-  /**
-   * Combines partial downloads and staged companion drafters belonging to the same preset into a
-   * single [PendingDownload] entry with the model's name and combined byte progress.
-   *
-   * Also surfaces a preset whose drafter staging has bytes while the main `.aegon` file has no
-   * bytes yet (e.g. after a pause or network drop during drafter download).
-   */
   fun listCombinedPendingDownloads(
     catalog: List<ModelPreset> = ModelCatalog.presets,
   ): List<PendingDownload> {
@@ -454,10 +437,6 @@ class ModelDownloader(
     return byKey.values.toList()
   }
 
-  /**
-   * Deletes partial files and any unshared staged drafter associated with [fileName].
-   * Never deletes a completed model file.
-   */
   fun clearCompanionDownload(
     fileName: String,
     catalog: List<ModelPreset> = ModelCatalog.presets,

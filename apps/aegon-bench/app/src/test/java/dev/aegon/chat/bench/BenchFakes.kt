@@ -2,7 +2,6 @@ package dev.aegon.chat.bench
 
 import kotlinx.coroutines.delay
 
-/** Finished tests with steady but not perfectly even token times. */
 internal object BenchFakes {
   fun measurement(
     load: Double,
@@ -13,7 +12,6 @@ internal object BenchFakes {
     wave: Int = 0,
   ): BenchMeasurement {
     val step = 1e9 / writing
-    // Waves cancel out over the whole answer, so the average stays [writing].
     val steps = (0 until BenchPlan.OUTPUT_TOKENS - 1).map { i -> 1 + 0.05 * Math.sin((i + wave) / 5.0) - 0.06 * Math.cos(i / 17.0) }
     val scale = steps.size / steps.sum()
     var at = 0.0
@@ -53,7 +51,6 @@ internal class FakeProbe : DeviceProbe {
   override fun batteryTempC() = temp
 }
 
-/** Plays a test on the given clock: 100 ms load, 200 ms reading, 10 ms per token. */
 internal class FakeBenchEngine(private val clockNs: () -> Long) : BenchEngine {
   val tested = mutableListOf<BenchProcessor>()
   var failing = emptyMap<BenchProcessor, Throwable>()

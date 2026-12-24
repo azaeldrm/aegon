@@ -63,9 +63,6 @@ target_compile_options(aegon_jni PRIVATE
     ${AEGON_PREFIX_MAP_FLAGS}
 )
 
-# Android 15+ 16 KB LOAD alignment and zero host-path / STL leakage.
-# Link libaegon.so via -L/-l:libaegon.so so DT_NEEDED records the bare soname "libaegon.so".
-# -Wl,--exclude-libs,ALL keeps statically linked libc++_static symbols private to libaegon_jni.so.
 target_link_directories(aegon_jni PRIVATE
     "${AEGON_PREBUILT_DIR}"
 )

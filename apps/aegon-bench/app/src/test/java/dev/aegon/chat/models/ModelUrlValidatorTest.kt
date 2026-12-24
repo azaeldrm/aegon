@@ -186,7 +186,6 @@ class ModelUrlValidatorTest {
       }
     }
 
-    // Qwen & Gemma: Q4-only, embedded vision, direct drafter
     for (preset in listOf(
       ModelCatalog.QWEN_35_2B,
       ModelCatalog.QWEN_35_4B,
@@ -200,7 +199,6 @@ class ModelUrlValidatorTest {
       assertNotNull("${preset.id} must have drafter", preset.drafter)
     }
 
-    // 2026 Q4-only dense models: Q4 only, exact known sizes & real SHAs
     for (preset in listOf(
       ModelCatalog.LFM3_1_7B,
       ModelCatalog.MINICPM5_2B,
@@ -234,18 +232,15 @@ class ModelUrlValidatorTest {
       assertTrue("${preset.id} must have verified SHA-256", hexSha256Regex.matches(q4.sha256))
     }
 
-    // Exact byte sizes for the 4 already-packed models
     assertEquals(979_953_792L, ModelCatalog.LFM3_1_7B.sizeBytes)
     assertEquals(1_419_352_320L, ModelCatalog.MINICPM5_2B.sizeBytes)
     assertEquals(2_061_488_128L, ModelCatalog.GRANITE_42_3B.sizeBytes)
     assertEquals(4_948_584_448L, ModelCatalog.GRANITE_42_8B.sizeBytes)
 
-    // Granite 4.2 8B is Vulkan-only and high-RAM
     assertTrue(ModelCatalog.GRANITE_42_8B.vulkanOnly)
     assertEquals(6_100_000_000L, ModelCatalog.GRANITE_42_8B.minFreeRamBytes)
     assertEquals(1, ModelCatalog.presets.count { it.vulkanOnly })
 
-    // Custom AegonInfer .aegon URL fallback resolves with null expectedBytes/sha256
     val custom = ModelUrlValidator.resolveDownloadSpec(
       "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q3_m.aegon?sig=1",
     )

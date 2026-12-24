@@ -158,7 +158,6 @@ class BenchControllerTest {
     assertEquals(BenchText.BACKGROUND_STOP, s.state.notice)
     s.controller.dismissNotice()
     assertNull(s.state.notice)
-    // Without a run there is nothing to say.
     s.controller.onBackground()
     assertNull(s.state.notice)
   }
@@ -189,7 +188,6 @@ class BenchControllerTest {
     advanceTimeBy(500)
     assertEquals(2, s.engine.tested.size)
     advanceUntilIdle()
-    // The first test started at 30 °C, the second at 31 °C.
     assertEquals(listOf(30.0, 31.0), s.state.runs.single().entries.map { it.measurement!!.startTempC })
   }
 
@@ -228,7 +226,6 @@ class BenchControllerTest {
     }
     s.controller.start(model, setOf(BenchProcessor.HEXAGON, BenchProcessor.VULKAN))
     advanceTimeBy(2_000)
-    // Given back after the first test.
     s.probe.memory = ProcessMemory(400_000_000L, 4_000_000_000L)
     advanceUntilIdle()
     assertEquals(
@@ -263,13 +260,11 @@ class BenchControllerTest {
     assertEquals(listOf<EngineOwner?>(EngineOwner.BENCH, EngineOwner.BENCH), ownersDuringRun)
     assertNull("Gate must be released after normal completion", gate.owner.value)
 
-    // Stop mid-run releases the gate.
     s.engine.onTest = { s.controller.stop() }
     s.controller.start(model, three)
     advanceUntilIdle()
     assertNull("Gate must be released after user stop", gate.owner.value)
 
-    // makeRoom failure releases the gate.
     val noRoom = Setup(this, gate = gate) {
       assertEquals(EngineOwner.BENCH, gate.owner.value)
       false
@@ -285,7 +280,6 @@ class BenchControllerTest {
     val gate = EngineGate()
     val s = Setup(this, gate = gate, serverWaitTimeoutMs = 5_000L)
 
-    // Server holds the gate longer than the wait timeout -> Bench fails with plain notice.
     val entered = CompletableDeferred<Unit>()
     val release = CompletableDeferred<Unit>()
     val serverJob = launch {

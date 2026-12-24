@@ -6,19 +6,16 @@ import android.os.Build
 import android.provider.Settings
 import java.util.Locale
 
-/** What the UI says about this phone. Read once; none of it leaves the device. */
 data class DeviceProfile(
   val name: String,
   val totalRamBytes: Long,
   val ramLabel: String,
-  /** "Hexagon NPU" when the bundled NPU kernels support this chip, otherwise the chip's name if known. */
   val chipLabel: String?,
 ) {
   val shortName: String
     get() = name.removePrefix("Galaxy ")
 
   companion object {
-    /** The bundled DSP library targets Hexagon v75, which is the NPU of these chips. */
     private val HEXAGON_V75_SOCS = setOf("SM8650")
     private val RAM_SIZES_GIB = listOf(2, 3, 4, 6, 8, 12, 16, 18, 24, 32)
     private const val GIB = 1024.0 * 1024.0 * 1024.0
@@ -30,13 +27,11 @@ data class DeviceProfile(
       return DeviceProfile(
         name = deviceName?.trim()?.takeIf { it.isNotEmpty() } ?: Build.MODEL,
         totalRamBytes = memory.totalMem,
-        // Not advertisedMem: it makes a 12 GB Galaxy S24 Ultra read as 16 GB.
         ramLabel = ramLabel(memory.totalMem),
         chipLabel = chipLabel(Build.SOC_MODEL),
       )
     }
 
-    /** The kernel reserves part of the RAM, so round up to the size the phone was sold with. */
     fun ramLabel(bytes: Long): String {
       val gib = bytes / GIB
       val size = RAM_SIZES_GIB.firstOrNull { gib <= it + 0.05 } ?: Math.round(gib).toInt()

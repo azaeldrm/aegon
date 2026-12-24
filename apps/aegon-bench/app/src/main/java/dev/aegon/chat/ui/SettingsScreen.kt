@@ -220,7 +220,6 @@ fun SettingsScreen(
   }
 }
 
-/** A label with a choice beside it, or below it when both do not fit. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChoiceRow(title: String, subtitle: String, divider: Boolean = true, control: @Composable () -> Unit) {
@@ -274,7 +273,6 @@ private fun TemperatureRow(temperature: Double, onChange: (Double) -> Unit) {
 private fun SystemPromptField(saved: String, onChange: (String) -> Unit) {
   var draft by rememberSaveable { mutableStateOf(saved) }
   var edited by rememberSaveable { mutableStateOf(false) }
-  // Follow the stored value until the user types: a late write must not replace newer text.
   LaunchedEffect(saved) { if (!edited) draft = saved }
   Column(Modifier.topHairline(Aegon.colors.line).padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
     RowLabel("System prompt", "Added to the start of every chat")

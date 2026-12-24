@@ -34,7 +34,6 @@ class DownloadSourceTest {
       assertNull("Expected allowed: $url", DownloadSource.validateRequestUrl(url))
     }
 
-    // Every catalog preset artifact and drafter URL must pass.
     for (preset in ModelCatalog.presets) {
       for (art in preset.artifacts.values) {
         assertNull("Catalog artifact rejected: ${art.url}", DownloadSource.validateRequestUrl(art.url))
@@ -50,30 +49,24 @@ class DownloadSourceTest {
   @Test
   fun rejectsDisallowedHostsSchemesOrgsPortsUserinfoAndTraversalTricks() {
     val rejected = listOf(
-      // Non-HTTPS schemes
       "http://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "ftp://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "file:///AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
-      // Other orgs and wrong case for AegonInfer
       "https://huggingface.co/other-org/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/model.aegon",
       "https://huggingface.co/aegoninfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://huggingface.co/AEGONINFER/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
-      // Lookalike, spoofed, and subdomain hosts
       "https://huggingface.co.evil.com/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://evil-huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://evil.com/huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://cdn-lfs.huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://us.aws.cdn.hf.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://huggingface.co./AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
-      // Userinfo
       "https://x@huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://user:pass@huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://huggingface.co@evil.com/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
-      // Explicit ports
       "https://huggingface.co:443/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://huggingface.co:8443/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
-      // Path traversal and malformed paths
       "https://huggingface.co/AegonInfer/../other/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
       "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/../../other/model.aegon",
       "https://huggingface.co/AegonInfer/%2e%2e/other/repo/resolve/main/model.aegon",
@@ -85,7 +78,6 @@ class DownloadSourceTest {
       "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/raw/main/LFM3-1.7B-q4.aegon",
       "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/",
       "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve",
-      // Empty / whitespace / malformed
       "",
       "   ",
       "not a url",
@@ -258,7 +250,6 @@ class DownloadSourceTest {
       freeSpaceProvider = { 10_000_000_000L },
     )
 
-    // 1) Disallowed initial URL -> 0 network connections opened.
     val badInitial = downloader.download(
       DownloadSpec(
         url = "https://huggingface.co/other-org/repo/resolve/main/model.aegon",
@@ -270,7 +261,6 @@ class DownloadSourceTest {
     assertEquals(DownloadSource.DISALLOWED_SOURCE_MESSAGE, badInitial.message)
     assertEquals(0, connectionsOpened.get())
 
-    // 2) Redirect from huggingface.co/AegonInfer to non-HF host -> only hop 1 opened, evil host never contacted.
     val badRedirect = downloader.download(
       DownloadSpec(
         url = "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",

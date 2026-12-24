@@ -60,7 +60,6 @@ class MainActivity : ComponentActivity() {
   private val chatApp: AegonChatApp
     get() = application as AegonChatApp
 
-  /** The tab a notification or another intent asked for, until it has been opened. */
   private var requestedTab by mutableStateOf<AppTab?>(null)
   private var requestedLocalServer by mutableStateOf(false)
 
@@ -428,18 +427,11 @@ class MainActivity : ComponentActivity() {
     intent?.getStringExtra(EXTRA_TAB)?.let { name -> AppTab.entries.firstOrNull { it.name == name } }
 
   companion object {
-    /** Name of the [AppTab] to open. */
     const val EXTRA_TAB = "${BuildConfig.APPLICATION_ID}.extra.TAB"
-    /** Opens the Local server screen inside the Settings tab. */
     const val EXTRA_OPEN_LOCAL_SERVER = "${BuildConfig.APPLICATION_ID}.extra.OPEN_LOCAL_SERVER"
   }
 }
 
-/**
- * Launches [ActivityResultContracts.TakePicture] while storing the pending capture file path
- * in [rememberSaveable] so the captured photo still attaches if Android recreates the activity
- * or restarts the process while the camera app is open.
- */
 @Composable
 internal fun rememberCameraPhotoLauncher(
   createCaptureFile: () -> File,

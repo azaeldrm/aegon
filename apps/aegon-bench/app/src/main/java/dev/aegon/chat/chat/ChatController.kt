@@ -40,7 +40,6 @@ sealed interface ChatEngineStatus {
   data class Generating(
     val modelName: String,
     val backend: Backend,
-    /** Tokens streamed so far this turn, and their live decode rate (null until it can be measured). */
     val outputTokens: Int = 0,
     val tokensPerSec: Double? = null,
   ) : ChatEngineStatus
@@ -50,20 +49,6 @@ sealed interface ChatEngineStatus {
   ) : ChatEngineStatus
 }
 
-/**
- * Owns chat conversation state, engine lifecycle (load on demand, release on switch / settings
- * reload / background), and KV cache consistency.
- *
- * KV cache strategy:
- * - Prefers incremental KV appending on follow-up turns (`ChatTemplate.formatIncrementalTurn`),
- *   which feeds the previous turn's end-of-turn marker (`<turn|>\n` or `<|im_end|>\n`) plus the
- *   new user turn directly onto the existing KV cache for minimal TTFT.
- * - Falls back cleanly to `engine.reset()` + full trimmed history (`ChatTemplate.format`) whenever:
- *   - it is the first turn or engine was just loaded/reloaded,
- *   - `HistoryTrimmer` dropped any older turns,
- *   - the previous turn was stopped, hit `maxOutputTokens`, or errored, or
- *   - settings affecting prompt/sampling changed (system prompt, chat template, temperature).
- */
 class ChatController internal constructor(
   private val engine: ChatEngine,
   private val scope: CoroutineScope,
@@ -271,7 +256,6 @@ class ChatController internal constructor(
             }
             val tokensPerImage = HistoryTrimmer.tokensPerImage(effectiveFamily)
             val maxImageTokens = HistoryTrimmer.maxImageTokensRequest(effectiveFamily)
-            // If the user switched to a text-only model mid-chat, omit older images when rebuilding history.
             val historyForTrim = if (modelCanSeeImages) {
               priorHistory
             } else {
@@ -490,10 +474,6 @@ class ChatController internal constructor(
     return job
   }
 
-  /**
-   * Drops the last answer and asks the same question again. The conversation before it is kept;
-   * the next prompt is rebuilt from the full history because the KV cache still holds the old answer.
-   */
   fun regenerateLast(model: InstalledModel?, settings: AppSettings): Job? {
     if (isBusy || model == null) return null
     val current = _messages.value
@@ -567,9 +547,6 @@ class ChatController internal constructor(
     }
   }
 
-  /**
-   * Releases the currently loaded native model when switching active models.
-   */
   fun onModelSwitched(newModel: InstalledModel?): Job = scope.launch {
     val newPath = newModel?.file?.absolutePath
     if (engine.state.value.loadedModelPath == newPath && newPath != null) {
@@ -578,10 +555,6 @@ class ChatController internal constructor(
     releaseInternal()
   }
 
-  /**
-   * Reacts to settings updates: releases the engine if backend/context/speculative changed,
-   * or invalidates the incremental KV cache if sampling/prompt/template changed.
-   */
   fun onSettingsChanged(previous: AppSettings, updated: AppSettings): Job? {
     if (SettingsMapper.requiresEngineReload(previous, updated)) {
       if (loadedConfig != null || engine.isLoaded) {
@@ -598,9 +571,6 @@ class ChatController internal constructor(
     return null
   }
 
-  /**
-   * Releases native model & session memory (e.g., when app goes to background or active model is deleted).
-   */
   fun releaseEngine(): Job = scope.launch {
     releaseInternal()
   }
@@ -723,7 +693,6 @@ class ChatController internal constructor(
     const val DEFAULT_IMAGE_PROMPT = "Describe this image."
     const val MAX_ATTACHED_IMAGES = 4
 
-    /** Below this the rate jumps around too much to show. */
     private const val MIN_RATE_WINDOW_MS = 250L
   }
 }

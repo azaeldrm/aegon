@@ -1,11 +1,5 @@
 package dev.aegon.chat.bench
 
-/**
- * The one prompt every test reads, cut to exactly [BenchPlan.PROMPT_TOKENS] tokens.
- *
- * It never repeats itself and ends with a question. Repeated text would make the model repeat it too, and
- * the engine can copy that from the prompt several words at a time: far faster than any real answer.
- */
 object BenchPrompt {
   private const val PASSAGE =
     "A phone has several processors, and each is good at something different. The main processor runs the " +
@@ -41,10 +35,8 @@ object BenchPrompt {
       "prepare before they leave, and why?\n\n" +
       "Answer:"
 
-  /** [tokenize] turns text into tokens, start marker included. The start is cut, so the question stays whole. */
   fun tokens(tokenize: (String) -> IntArray): IntArray {
     val size = BenchPlan.PROMPT_TOKENS
-    // Once is enough for the supported models. More copies are only for one with very long tokens.
     var copies = 1
     while (copies <= 40) {
       val tokens = tokenize(PASSAGE.repeat(copies) + QUESTION)

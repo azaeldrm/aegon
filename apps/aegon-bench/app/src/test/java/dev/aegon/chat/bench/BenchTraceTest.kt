@@ -46,7 +46,6 @@ class BenchTraceTest {
     trace.onLoaded(origin + 10 * ms)
     trace.onPromptStart(origin + 10 * ms)
     for (i in 0..2) trace.onToken(origin + (20 + 50 * i) * ms)
-    // Tokens keep arriving while the clock is held.
     assertEquals(BenchStage.HOLDING, at(trace, 130).stage)
     assertEquals(3, at(trace, 130).tokens)
     val writing = at(trace, 20 + BenchMoment.HOLD_NS / ms)

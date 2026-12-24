@@ -38,7 +38,6 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import dev.aegon.chat.R
 
-/** "Signal / Hex" colour tokens. Two themes only: dark (default) and paper. No dynamic colour. */
 @Immutable
 data class AegonColors(
   val isDark: Boolean,
@@ -48,9 +47,7 @@ data class AegonColors(
   val line: Color,
   val text: Color,
   val textMuted: Color,
-  /** Yellow as a fill. Anything drawn on it uses [onSignal], never white. */
   val signal: Color,
-  /** Yellow as text, small markers or thin lines: darker on paper so it stays readable. */
   val signalText: Color,
   val onSignal: Color,
   val ok: Color,
@@ -100,7 +97,6 @@ val AegonLightColors = AegonColors(
   warn = SignalOnPaper,
   err = Color(0xFFB3382C),
   shade = Color(0x47101113),
-  // A solid ink hexagon is too heavy on paper, so Stop is a quiet surface with an ink square.
   stopFill = Color(0xFFDEDDD5),
   stopInk = Ink,
 )
@@ -112,7 +108,6 @@ private fun inter(weight: FontWeight) = Font(
   variationSettings = FontVariation.Settings(FontVariation.weight(weight.weight)),
 )
 
-/** Prose and interface text. */
 val InterFamily = FontFamily(
   inter(FontWeight.Normal),
   inter(FontWeight.Medium),
@@ -120,13 +115,11 @@ val InterFamily = FontFamily(
   inter(FontWeight.Bold),
 )
 
-/** Everything technical: model names, sizes, tok/s, versions, backends, code. */
 val MonoFamily = FontFamily(
   Font(R.font.jetbrains_mono_regular, FontWeight.Normal),
   Font(R.font.jetbrains_mono_medium, FontWeight.Medium),
 )
 
-// cv11 (single-storey a) and ss01 (open digits) are part of the identity.
 private const val INTER_FEATURES = "cv11, ss01"
 
 private fun ui(
@@ -156,7 +149,6 @@ private fun mono(
   letterSpacing = tracking,
 )
 
-/** Type scale from the design system. Names say the role; mono styles are for technical text only. */
 object AegonType {
   val heading = ui(20, 26, FontWeight.SemiBold, (-0.01).em)
   val title = ui(17, 21, FontWeight.SemiBold)
@@ -205,7 +197,6 @@ private val MaterialShapes = Shapes(
   extraLarge = RoundedCornerShape(12.dp),
 )
 
-// The few Material components still used (dialogs, sheet, slider) take their colours from here.
 private fun materialColors(c: AegonColors) = (if (c.isDark) darkColorScheme() else lightColorScheme()).copy(
   primary = c.signalText,
   onPrimary = if (c.isDark) c.onSignal else c.bg,
@@ -240,7 +231,6 @@ private fun materialColors(c: AegonColors) = (if (c.isDark) darkColorScheme() el
 
 val LocalAegonColors = staticCompositionLocalOf { AegonDarkColors }
 
-/** True when the user turned animations off: looping motion then holds still. */
 val LocalReducedMotion = staticCompositionLocalOf { false }
 
 object Aegon {

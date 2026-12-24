@@ -192,7 +192,6 @@ class ToolOutputParsersTest {
     for (family in xmlFamilies) {
       assertParsesIdenticallyAcrossSplits(family, standard, expected)
 
-      // Missing closing </tool_call>
       val missingClose = "<tool_call><function=get_weather><parameter=city>Paris</parameter></function>"
       assertParsesIdenticallyAcrossSplits(
         family,
@@ -200,7 +199,6 @@ class ToolOutputParsersTest {
         listOf(ParsedPart.Call("get_weather", MiniJsonValue.Obj(mapOf("city" to MiniJsonValue.Str("Paris"))))),
       )
 
-      // Missing opening <tool_call>
       val missingOpen = "<function=get_weather>\n<parameter=city>\nLondon\n</parameter>\n</function>\n</tool_call>"
       assertParsesIdenticallyAcrossSplits(
         family,
@@ -281,7 +279,6 @@ class ToolOutputParsersTest {
         "arr_param" to MiniJsonValue.Arr(listOf(MiniJsonValue.Num("10"), MiniJsonValue.Num("20"))),
         "null_param" to MiniJsonValue.Null,
         "union_param" to MiniJsonValue.Null,
-        // Missing type: JSON string stays raw text (only non-string JSON is parsed).
         "any_param" to MiniJsonValue.Str("\"quoted\""),
       ),
     )
@@ -291,7 +288,6 @@ class ToolOutputParsersTest {
       listOf(ParsedPart.Call("typed_op", expectedArgs)),
     )
 
-    // Conversion failure falls back to text (float for integer, bad JSON for object, text for boolean).
     val fallbackText = """
       <tool_call>
       <function=typed_op>
@@ -327,8 +323,6 @@ class ToolOutputParsersTest {
 
   @Test
   fun xmlSchemaAcceptsPythonTrueFalseNoneAccordingToSchemaRules() {
-    // Boolean and null accept True/False/None case-insensitively; string stays text;
-    // union and missing types accept exact True/False/None only.
     val xmlExact = """
       <tool_call>
       <function=typed_op>
@@ -369,7 +363,6 @@ class ToolOutputParsersTest {
       ),
     )
 
-    // Case-insensitive False/none on boolean/null, while non-exact TRUE/none stay text on union/missing.
     val xmlMixedCase = """
       <tool_call>
       <function=typed_op>
@@ -410,7 +403,6 @@ class ToolOutputParsersTest {
       ),
     )
 
-    // MiniCPM5 <param> uses the same conversion rules (including exact True on missing type).
     val miniCpm =
       "<function name=\"typed_op\">" +
         "<param name=\"str_param\">False</param>" +
@@ -538,25 +530,21 @@ class ToolOutputParsersTest {
 
   @Test
   fun reasoningBlocksEmptyAndUnclosed() {
-    // Empty <think> blocks produce nothing
     assertParsesIdenticallyAcrossSplits(
       ChatTemplateFamily.QWEN35,
       "<think></think><think>\n\n</think>Answer<|im_end|>",
       listOf(ParsedPart.Content("Answer")),
     )
-    // Non-empty <think> block
     assertParsesIdenticallyAcrossSplits(
       ChatTemplateFamily.LFM3,
       "<think>step 1</think>Final<|im_end|>",
       listOf(ParsedPart.Reasoning("step 1"), ParsedPart.Content("Final")),
     )
-    // Unclosed <think> at EOF stays reasoning (and strips leftover end token)
     assertParsesIdenticallyAcrossSplits(
       ChatTemplateFamily.MINICPM5,
       "<think>still thinking<|im_end|>",
       listOf(ParsedPart.Reasoning("still thinking")),
     )
-    // Gemma empty and unclosed thought channels
     assertParsesIdenticallyAcrossSplits(
       ChatTemplateFamily.GEMMA4,
       "<|channel>thought\n<channel|>Hello<turn|>",
@@ -607,7 +595,6 @@ class ToolOutputParsersTest {
       ),
     )
 
-    // XML_TOOL_CALL families
     for (family in listOf(
       ChatTemplateFamily.LFM3,
       ChatTemplateFamily.QWEN35,
@@ -630,7 +617,6 @@ class ToolOutputParsersTest {
       )
     }
 
-    // MiniCPM5
     assertParsesIdenticallyAcrossSplits(
       ChatTemplateFamily.MINICPM5,
       "get_weather\"><param name=\"city\">Paris</param></function>",
@@ -646,7 +632,6 @@ class ToolOutputParsersTest {
       choice = ApiToolChoice.Named("get_weather"),
     )
 
-    // Gemma 4
     assertParsesIdenticallyAcrossSplits(
       ChatTemplateFamily.GEMMA4,
       "get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
@@ -662,7 +647,6 @@ class ToolOutputParsersTest {
       choice = ApiToolChoice.Named("get_weather"),
     )
 
-    // ChatML Hermes JSON
     assertParsesIdenticallyAcrossSplits(
       ChatTemplateFamily.CHATML,
       "get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
@@ -688,7 +672,6 @@ class ToolOutputParsersTest {
       listOf(ParsedPart.Call("mystery_fn", MiniJsonValue.Obj(mapOf("n" to MiniJsonValue.Num("5"))))),
     )
 
-    // Broken call followed by valid call: broken opener becomes content, valid call still parses.
     val brokenThenValid =
       "Intro <tool_call>oops\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"
     assertParsesIdenticallyAcrossSplits(
@@ -700,8 +683,6 @@ class ToolOutputParsersTest {
       ),
     )
 
-    // Truncated/unfinished calls across all 4 formats become content with nothing lost,
-    // while leftover end tokens are still stripped.
     val truncatedCases = listOf(
       ChatTemplateFamily.QWEN35 to "Hi <tool_call>\n<function=get_weather>\n<parameter=city>\nPar",
       ChatTemplateFamily.MINICPM5 to "Hi <function name=\"get_weather\"><param name=\"city\">Par",
@@ -782,7 +763,6 @@ class ToolOutputParsersTest {
         assertEquals("Fuzz char-by-char mismatch ($family iter=$iter) on: $input", whole, byChar)
         assertEquals("Fuzz random-split mismatch ($family iter=$iter) on: $input", whole, randomSplit)
 
-        // Verify no leftover end tokens leak into emitted content or reasoning.
         for (part in whole) {
           val text = when (part) {
             is ParsedPart.Content -> part.text
@@ -850,7 +830,6 @@ class ToolOutputParsersTest {
       val close = spec.close
       val partial = spec.partial
 
-      // 1. Orphan closer at start, middle, end, and alone (both with and without tools).
       for (tools in listOf(listOf(weatherTool), emptyList())) {
         assertParsesIdenticallyAcrossSplits(f, "${close}Answer", listOf(ParsedPart.Content("Answer")), tools = tools)
         assertParsesIdenticallyAcrossSplits(f, "Before ${close}after", listOf(ParsedPart.Content("Before after")), tools = tools)
@@ -859,7 +838,6 @@ class ToolOutputParsersTest {
         assertParsesIdenticallyAcrossSplits(f, "${close}${close}Clean", listOf(ParsedPart.Content("Clean")), tools = tools)
       }
 
-      // 2. Orphan closer split across 2 chunks at EVERY single character boundary inside `close`.
       for (split in 1 until close.length) {
         val left = close.substring(0, split)
         val right = close.substring(split)
@@ -880,7 +858,6 @@ class ToolOutputParsersTest {
         )
       }
 
-      // 3. Orphan closer right before a tool call (with and without surrounding text/whitespace).
       assertParsesIdenticallyAcrossSplits(
         f,
         "${close}${spec.toolCall}",
@@ -894,7 +871,6 @@ class ToolOutputParsersTest {
         tools = listOf(weatherTool),
       )
 
-      // 4. Normal reasoning block remains completely unchanged (and trailing duplicate closer is dropped).
       assertParsesIdenticallyAcrossSplits(
         f,
         "${open}step 1${close}Final",
@@ -906,7 +882,6 @@ class ToolOutputParsersTest {
         listOf(ParsedPart.Reasoning("step 1"), ParsedPart.Content("Final")),
       )
 
-      // 5. Lone '<' or partial closer at EOF still comes out as plain text content.
       assertParsesIdenticallyAcrossSplits(f, "<", listOf(ParsedPart.Content("<")))
       assertParsesIdenticallyAcrossSplits(f, "hello<", listOf(ParsedPart.Content("hello<")))
       assertParsesIdenticallyAcrossSplits(f, partial, listOf(ParsedPart.Content(partial)))

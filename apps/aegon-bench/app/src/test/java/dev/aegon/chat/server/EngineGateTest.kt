@@ -143,7 +143,6 @@ class EngineGateTest {
     }
     runCurrent()
 
-    // Release 1 (which grants to j2 and schedules j2), then cancel j2 before j2 runs.
     release1.complete(Unit)
     j2.cancel()
     j1.join()

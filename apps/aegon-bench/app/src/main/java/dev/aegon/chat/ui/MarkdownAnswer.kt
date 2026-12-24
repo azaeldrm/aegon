@@ -184,10 +184,6 @@ private fun OpenBlocksLeaf(controller: MarkdownStreamController) {
   }
 }
 
-/**
- * The yellow block that marks where the next token lands. It is drawn over the text instead of being
- * part of it, so it never changes line breaks or heights. It blinks, or holds still with reduced motion.
- */
 @Stable
 private class Caret(val color: Color) {
   var visible by mutableStateOf(true)
@@ -208,7 +204,6 @@ private fun rememberCaret(): Caret {
   return caret
 }
 
-/** Layout of the block the caret is on. */
 @Stable
 private class CaretAnchor {
   var layout: TextLayoutResult? by mutableStateOf(null)
@@ -358,7 +353,6 @@ private fun ListItemBlockView(
       .padding(start = indentDp),
   ) {
     when (marker) {
-      // Small hexagon bullet, centred on the first line at any font scale; nested levels are quieter.
       ListMarker.Bullet -> Box(
         modifier = Modifier
           .width(markerMinWidth)
@@ -474,7 +468,6 @@ private fun TableBlockView(block: MarkdownBlock.Table) {
   val colCount = block.headers.size
   if (colCount == 0) return
 
-  // Widths are estimated from the text length, so they have to grow with the font scale too.
   val fontScale = LocalDensity.current.fontScale
   val columnWidths = remember(block, fontScale) {
     List(colCount) { col ->

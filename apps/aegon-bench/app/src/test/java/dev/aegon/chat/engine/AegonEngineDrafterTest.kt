@@ -223,11 +223,9 @@ class AegonEngineDrafterTest {
     val engine = newEngine(bridge)
     try {
       engine.load(modelFile.absolutePath, Backend.CPU, speculative = true)
-      // Lazy attach: load() creates session 101 without attaching yet.
       assertEquals(listOf(101L), bridge.createdSessions)
       assertTrue(bridge.attachCalls.isEmpty())
 
-      // First generate uses non-default temperature -> updates session 101 in place and attaches ONCE.
       val events1 = engine.generate("hi", temperature = 0.2f).toList()
       assertTrue(events1.any { it is GenerationEvent.Token && it.text == "hello" })
       assertTrue(events1.any { it is GenerationEvent.Done })
@@ -239,13 +237,11 @@ class AegonEngineDrafterTest {
         bridge.setSamplingCalls,
       )
 
-      // Second turn + reset with same sampling keeps session 101, skips setSampling, and does NOT re-attach.
       engine.reset()
       engine.generate("again", temperature = 0.2f).toList()
       assertEquals(1, bridge.attachCalls.size)
       assertEquals(1, bridge.setSamplingCalls.size)
 
-      // Sampling changes across each field individually keep session 101 alive and drafter attached.
       engine.generate("t3", temperature = 0.9f, topP = AegonEngine.DEFAULT_TOP_P, topK = AegonEngine.DEFAULT_TOP_K, seed = 0L).toList()
       engine.generate("t4", temperature = 0.9f, topP = 0.8f, topK = AegonEngine.DEFAULT_TOP_K, seed = 0L).toList()
       engine.generate("t5", temperature = 0.9f, topP = 0.8f, topK = 40, seed = 0L).toList()
@@ -283,7 +279,6 @@ class AegonEngineDrafterTest {
         topK = AegonEngine.DEFAULT_TOP_K,
         seed = 0L,
       ).toList()
-      // Reused session 101 from load() and attached once before prefill.
       assertEquals(listOf(101L), bridge.createdSessions)
       assertEquals(listOf(101L to drafterDir.absolutePath), bridge.attachCalls)
     } finally {
@@ -293,7 +288,6 @@ class AegonEngineDrafterTest {
 
   @Test
   fun skipsAttachWhenAbsentPartialOrSpeculativeDisabled() = runTest {
-    // 1) Absent drafter directory
     val modelsAbsent = tempFolder.newFolder("models_absent")
     val modelAbsent = File(modelsAbsent, "Qwen3.5-2B-q3_m.aegon").apply { writeBytes(ByteArray(16)) }
     val bridgeAbsent = FakeNativeBridge()
@@ -306,7 +300,6 @@ class AegonEngineDrafterTest {
       engineAbsent.close()
     }
 
-    // 2) Partial drafter directory (no .complete marker)
     val (modelPartial, _) = createModelWithDrafter(complete = false)
     val bridgePartial = FakeNativeBridge()
     val enginePartial = newEngine(bridgePartial)
@@ -318,7 +311,6 @@ class AegonEngineDrafterTest {
       enginePartial.close()
     }
 
-    // 3) Complete drafter directory, but speculative = false
     val (modelSpecOff, _) = createModelWithDrafter(complete = true)
     val bridgeSpecOff = FakeNativeBridge()
     val engineSpecOff = newEngine(bridgeSpecOff)
@@ -349,16 +341,13 @@ class AegonEngineDrafterTest {
       assertEquals(1, warnings.size)
       assertTrue(warnings[0].contains("incompatible drafter"))
 
-      // Turn 2 on same session must NOT retry attach after prefill already ran.
       engine.generate("turn 2").toList()
       assertEquals(1, bridge.attachCalls.size)
 
-      // Sampling change on turn 3 keeps same session and does NOT retry attach.
       engine.generate("turn 3", temperature = 0.1f).toList()
       assertEquals(1, bridge.attachCalls.size)
       assertEquals(1, bridge.setSamplingCalls.size)
 
-      // Reloaded session with throwing attacher also logs warning and still generates.
       bridge.draftThrow = RuntimeException("native crash")
       engine.load(modelFile.absolutePath, Backend.CPU, speculative = true)
       val events4 = engine.generate("turn 4", temperature = 0.1f).toList()
@@ -401,12 +390,10 @@ class AegonEngineDrafterTest {
       assertEquals(2048, eng.maxContextLen)
       assertEquals(AegonNative.SPECULATIVE_OFF, eng.speculativeMode)
 
-      // Initial session inherits speculative = OFF explicitly.
       assertEquals(1, bridge.sessionCreates.size)
       assertEquals(AegonNative.SPECULATIVE_OFF, bridge.sessionCreates[0].speculativeMode)
       assertEquals(2048, bridge.sessionCreates[0].maxContextLen)
 
-      // Custom sampling updates existing session in place without recreating it.
       engine.generate("hello", temperature = 0.1f).toList()
       assertEquals(1, bridge.sessionCreates.size)
       assertTrue(bridge.destroyedSessions.isEmpty())
@@ -415,7 +402,6 @@ class AegonEngineDrafterTest {
         bridge.setSamplingCalls,
       )
 
-      // Verify neither AegonNative nor AegonNativeBridge exposes any env-mutating method.
       val nativeMethodNames = AegonNative::class.java.declaredMethods.map { it.name }
       assertTrue(nativeMethodNames.none { it.contains("SetEnv", ignoreCase = true) })
       val bridgeMethodNames = AegonNativeBridge::class.java.declaredMethods.map { it.name }
@@ -430,7 +416,6 @@ class AegonEngineDrafterTest {
     val modelsDir = tempFolder.newFolder("models_ctx_limit")
     val modelFile = File(modelsDir, "Qwen3.5-4B-q3_m.aegon").apply { writeBytes(ByteArray(32) { 3 }) }
 
-    // 1) Setting 16384 exceeds model limit 9472 on Hexagon -> loads with 9472 and exposes reduction.
     val hexBridge = FakeNativeBridge(
       modelMaxContextLimit = 9472,
       resolvedBackendCode = AegonNative.BACKEND_HEXAGON,
@@ -453,7 +438,6 @@ class AegonEngineDrafterTest {
       hexEngine.close()
     }
 
-    // 2) Setting 16384 exceeds model limit 9472 on Hybrid -> loads with 9472 and notes Hybrid.
     val hybBridge = FakeNativeBridge(
       modelMaxContextLimit = 9472,
       resolvedBackendCode = AegonNative.BACKEND_HYBRID,
@@ -470,7 +454,6 @@ class AegonEngineDrafterTest {
       hybEngine.close()
     }
 
-    // 3) Setting 8192 fits inside limit 65536 -> loads with 8192 without recreating engine.
     val fitBridge = FakeNativeBridge(
       modelMaxContextLimit = 65536,
       resolvedBackendCode = AegonNative.BACKEND_HEXAGON,
@@ -489,7 +472,6 @@ class AegonEngineDrafterTest {
       fitEngine.close()
     }
 
-    // 4) Vulkan does not query Hexagon limit or reduce context.
     val vkBridge = FakeNativeBridge(
       modelMaxContextLimit = 9472,
       resolvedBackendCode = AegonNative.BACKEND_VULKAN,
@@ -505,7 +487,6 @@ class AegonEngineDrafterTest {
       vkEngine.close()
     }
 
-    // 5) AUTO reads back the real session context via sessionMaxContext so reduced contexts are visible.
     val autoBridge = FakeNativeBridge(
       sessionMaxContextOverride = 4096,
       resolvedBackendCode = AegonNative.BACKEND_HEXAGON,
@@ -536,7 +517,6 @@ class AegonEngineDrafterTest {
     File(drafterDir, DrafterStorage.DSPARK_WEIGHTS_FILE_NAME).writeBytes(ByteArray(64) { 2 })
     DrafterStorage.writeCompleteMarker(drafterDir)
 
-    // 1) Vulkan: attaches DSpark drafter and generates cleanly.
     val vkWarnings = mutableListOf<String>()
     val vkBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.BACKEND_VULKAN)
     val vkEngine = newEngine(vkBridge, vkWarnings)
@@ -551,7 +531,6 @@ class AegonEngineDrafterTest {
       vkEngine.close()
     }
 
-    // 2) Hexagon: skips DSpark drafter (no nativeSetDraftModel call, no warning) and generates cleanly.
     val hexWarnings = mutableListOf<String>()
     val hexBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.BACKEND_HEXAGON)
     val hexEngine = newEngine(hexBridge, hexWarnings)
@@ -566,7 +545,6 @@ class AegonEngineDrafterTest {
       hexEngine.close()
     }
 
-    // 3) Hybrid: skips DSpark drafter (no nativeSetDraftModel call, no warning) and generates cleanly.
     val hybWarnings = mutableListOf<String>()
     val hybBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.BACKEND_HYBRID)
     val hybEngine = newEngine(hybBridge, hybWarnings)

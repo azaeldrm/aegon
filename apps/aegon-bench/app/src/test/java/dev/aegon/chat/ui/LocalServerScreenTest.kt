@@ -145,25 +145,21 @@ class LocalServerScreenTest {
         ),
       )
     }) {
-      // Invalid port shows validation error and disables the switch.
       val portField = rule.onNodeWithContentDescription("Port")
       portField.performScrollTo().performTextClearance()
       portField.performTextInput("80")
       rule.onNodeWithText("Port must be between 1024 and 65535.").performScrollTo().assertIsDisplayed()
       rule.onNodeWithText("Run local server").performScrollTo().assertIsOff().assertIsNotEnabled()
 
-      // Valid port clears error, saves port, and allows starting.
       portField.performScrollTo().performTextClearance()
       portField.performTextInput("9090")
       rule.runOnIdle { assertEquals(9090, savedPort) }
       rule.onNodeWithText("Run local server").performScrollTo().assertIsEnabled().performClick()
       rule.runOnIdle { assertEquals(9090, startedPort) }
 
-      // While running, switch is on and port field is disabled.
       rule.onNodeWithText("Run local server").performScrollTo().assertIsOn()
       rule.onNodeWithContentDescription("Port").performScrollTo().assertIsNotEnabled()
 
-      // Tapping switch stops server; tapping back returns to Settings.
       rule.onNodeWithText("Run local server").performScrollTo().performClick()
       rule.runOnIdle { assertEquals(1, stopped) }
 
@@ -171,7 +167,6 @@ class LocalServerScreenTest {
       rule.runOnIdle { assertEquals(1, wentBack) }
     }
 
-    // No model disables the switch and points to Models.
     harness.interact({
       ServerScreen(
         serverState = LocalServerState.Stopped,
@@ -184,7 +179,6 @@ class LocalServerScreenTest {
       rule.runOnIdle { assertEquals(1, openedModels) }
     }
 
-    // Copy buttons provide confirmation feedback.
     harness.interact({
       ServerScreen(
         serverState = LocalServerState.Running(8080, ServerActivity.Idle()),
@@ -221,11 +215,9 @@ class LocalServerScreenTest {
     assertEquals("gemma-4-E2B-it-q3_m", (modelObj.entries["id"] as MiniJsonValue.Str).value)
     assertNotNull(modelObj.entries["contextWindow"])
 
-    // Unloaded engine uses configured context without any hardcoded 2048 cap.
     assertEquals(8192, LocalServerSnippets.effectiveContextTokens(8192, EngineState()))
     assertNull(LocalServerSnippets.contextLimitNote(EngineState()))
 
-    // Loaded Hexagon at full requested context: no reduction note.
     val fullHexagon = EngineState(
       loadedModelPath = SampleData.gemma.file.absolutePath,
       requestedBackend = Backend.HEXAGON,
@@ -236,7 +228,6 @@ class LocalServerScreenTest {
     assertEquals(8192, LocalServerSnippets.effectiveContextTokens(8192, fullHexagon))
     assertNull(LocalServerSnippets.contextLimitNote(fullHexagon))
 
-    // Loaded Hexagon reduced from 16384 to 9472: shows really loaded context and plain-words note.
     val reducedHexagon = EngineState(
       loadedModelPath = SampleData.gemma.file.absolutePath,
       requestedBackend = Backend.HEXAGON,
@@ -250,7 +241,6 @@ class LocalServerScreenTest {
       LocalServerSnippets.contextLimitNote(reducedHexagon),
     )
 
-    // Rendered LocalServerScreen shows the reduced context and plain-words note.
     harness.interact({
       ServerScreen(
         serverState = LocalServerState.Running(8080, ServerActivity.Idle()),

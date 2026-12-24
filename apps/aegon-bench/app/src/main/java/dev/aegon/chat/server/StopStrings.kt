@@ -1,11 +1,5 @@
 package dev.aegon.chat.server
 
-/**
- * Streaming stop-string detector for assistant content.
- *
- * Holds back only the longest trailing suffix that could still complete a stop string across
- * future token boundaries, and cuts strictly before the earliest match.
- */
 internal class StopStrings(stops: List<String>) {
   data class FeedResult(val emit: String, val matched: Boolean)
 
@@ -47,7 +41,6 @@ internal class StopStrings(stops: List<String>) {
     return FeedResult(emit = emit, matched = false)
   }
 
-  /** Emits any buffered non-matching tail when the stream ends or a non-content part begins. */
   fun flush(): String {
     if (matched || pending.isEmpty()) return ""
     val tail = pending.toString()

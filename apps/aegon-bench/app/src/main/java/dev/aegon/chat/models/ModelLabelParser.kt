@@ -14,18 +14,12 @@ data class ParsedModelLabel(
     get() = if (!quantTag.isNullOrBlank()) "$familyLabel · $quantTag" else familyLabel
 }
 
-/**
- * Parses human-readable family, quant/profile tag, format, and chat template metadata
- * from any `.aegon` filename (never assumes a fixed model list).
- */
 object ModelLabelParser {
-  // Standard group quant tags (normalized to uppercase).
   private val STANDARD_QUANT_REGEX = Regex(
     pattern = """(?<![A-Za-z0-9])((?:UD-)?(?:IQ[1-4]_(?:XXS|XS|S|M|NL)|Q[2-8]_K(?:_(?:XXS|XS|S|M|L|XL))?|Q[2-8]_G\d+|Q[2-8]_[01]|MXFP4|BF16|F16|F32|FP16|FP32))(?![A-Za-z0-9])""",
     option = RegexOption.IGNORE_CASE,
   )
 
-  // Aegon profile tags: q4, q3_m, q3_s, q2_m, q2_s, q3, q2, etc. (normalized to lowercase).
   private val AEGON_PROFILE_REGEX = Regex(
     pattern = """(?<![A-Za-z0-9])(q[2-8](?:_?[a-z])?)(?![A-Za-z0-9])""",
     option = RegexOption.IGNORE_CASE,
@@ -84,7 +78,6 @@ object ModelLabelParser {
     )
   }
 
-  /** Returns `(normalizedQuantTag, matchRange)` or `null`. */
   private fun extractQuant(stem: String): Pair<String, IntRange>? {
     val standardMatches = STANDARD_QUANT_REGEX.findAll(stem).toList()
     if (standardMatches.isNotEmpty()) {
@@ -96,7 +89,6 @@ object ModelLabelParser {
     if (profileMatches.isNotEmpty()) {
       val m = profileMatches.last()
       val group = m.groups[1]!!
-      // Normalize "q3m" / "q3s" / "q2m" to the packer's "q3_m" / "q3_s" / "q2_m" spelling.
       val tag = group.value.lowercase(Locale.US).replace(Regex("^(q[2-8])([a-z])$"), "$1_$2")
       return tag to group.range
     }
@@ -179,7 +171,6 @@ object ModelLabelParser {
       }
     }
 
-    // Generic fallback for any custom `.aegon` model: strip matched quant token & tidy separators.
     val withoutQuant = if (quantRange != null) {
       val before = stem.substring(0, quantRange.first)
       val after = stem.substring(quantRange.last + 1)

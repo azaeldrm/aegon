@@ -4,10 +4,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.Closeable
 
-/**
- * Abstraction over [AegonEngine] so chat lifecycle and state machine tests can run
- * on the JVM with a fake engine without loading native libraries.
- */
 interface ChatEngine : Closeable {
     val state: StateFlow<EngineState>
     val loadedModelPath: String?

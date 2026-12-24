@@ -21,7 +21,6 @@ import dev.aegon.chat.ui.components.StateText
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 
-/** First launch: nothing on the phone yet, one clear way forward. [progress] replaces the buttons while one is coming. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FirstRunPane(

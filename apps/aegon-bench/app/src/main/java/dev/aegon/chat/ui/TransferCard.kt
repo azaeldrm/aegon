@@ -26,7 +26,6 @@ import dev.aegon.chat.ui.components.StateText
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 
-/** A model on its way to being ready: progress bar, status, and what can be done about it. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TransferCard(

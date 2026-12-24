@@ -74,9 +74,6 @@ object SettingsKeys {
   val LOCAL_SERVER_PORT = intPreferencesKey("local_server_port")
 }
 
-/**
- * Pure DataStore preferences <-> [AppSettings] mapper and reload/reset predicates.
- */
 object SettingsMapper {
   fun fromPreferences(prefs: Preferences): AppSettings {
     val theme = ThemeMode.entries
@@ -126,19 +123,11 @@ object SettingsMapper {
     )
   }
 
-  /**
-   * Returns true if switching from [previous] to [updated] requires tearing down and reloading
-   * the native engine/model handles.
-   */
   fun requiresEngineReload(previous: AppSettings, updated: AppSettings): Boolean =
     previous.backend != updated.backend ||
       previous.contextSize != updated.contextSize ||
       previous.speculativeDecoding != updated.speculativeDecoding
 
-  /**
-   * Returns true if switching from [previous] to [updated] invalidates the incremental KV cache
-   * and requires resetting the session before the next turn.
-   */
   fun requiresSessionReset(previous: AppSettings, updated: AppSettings): Boolean =
     requiresEngineReload(previous, updated) ||
       previous.temperature != updated.temperature ||
@@ -244,10 +233,6 @@ class SettingsStore(
   }
 }
 
-/**
- * Synchronous [ActiveModelPreference] adapter backed by an in-memory mirror plus async persistence
- * callback so [dev.aegon.chat.models.ModelStore] stays synchronous while persisting to DataStore.
- */
 class CachedActiveModelPreference(
   initialId: String? = null,
   private val onPersist: (String?) -> Unit = {},

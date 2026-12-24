@@ -59,8 +59,6 @@ inline void clear_pending_exception(JNIEnv* env) {
     }
 }
 
-// Build a Java String from arbitrary UTF-8 bytes via `new String(byte[], StandardCharsets.UTF_8)`.
-// Never uses JNI `NewStringUTF`, which rejects standard 4-byte UTF-8 (emoji, etc.) and malformed bytes.
 jstring new_jstring_from_utf8(JNIEnv* env, const char* data, size_t len) {
     if (env == nullptr) {
         return nullptr;
@@ -140,7 +138,6 @@ jstring new_jstring_from_utf8(JNIEnv* env, const std::string& str) {
     return new_jstring_from_utf8(env, str.data(), str.size());
 }
 
-// Append a Unicode scalar value to a standard UTF-8 std::string.
 void append_utf8_codepoint(std::string& out, uint32_t cp) {
     if (cp <= 0x7Fu) {
         out.push_back(static_cast<char>(cp));
@@ -159,7 +156,6 @@ void append_utf8_codepoint(std::string& out, uint32_t cp) {
     }
 }
 
-// Copies a Java String (UTF-16) into standard UTF-8 (not Modified UTF-8) without pinning across native calls.
 bool copy_jstring_utf8(JNIEnv* env, jstring jstr, std::string& out) {
     out.clear();
     if (env == nullptr || jstr == nullptr) {
@@ -199,7 +195,6 @@ bool copy_jstring_utf8(JNIEnv* env, jstring jstr, std::string& out) {
     return true;
 }
 
-// Copies a Java byte[] into a std::vector<char> without pinning GC arrays during inference.
 bool copy_jbytearray(JNIEnv* env, jbyteArray arr, std::vector<char>& out) {
     out.clear();
     if (env == nullptr || arr == nullptr) {
@@ -224,9 +219,6 @@ inline bool is_utf8_cont(uint8_t b) {
     return (b & 0xC0u) == 0x80u;
 }
 
-// Returns the length of the longest prefix of `data[0..len)` that ends on a complete UTF-8 boundary.
-// Any valid-looking incomplete multibyte sequence at the tail is held back for the next token piece,
-// while genuinely invalid byte sequences advance immediately so streaming never stalls.
 size_t utf8_complete_prefix_len(const char* data, size_t len) {
     const auto* bytes = reinterpret_cast<const uint8_t*>(data);
     size_t i = 0;
@@ -236,12 +228,12 @@ size_t utf8_complete_prefix_len(const char* data, size_t len) {
             i += 1;
         } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
             if (i + 2 > len) {
-                return i;  // Incomplete 2-byte sequence at tail.
+                return i;
             }
             if (is_utf8_cont(bytes[i + 1])) {
                 i += 2;
             } else {
-                i += 1;  // Invalid; let decoder replace.
+                i += 1;
             }
         } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
             auto valid_b1 = [&](uint8_t b1) -> bool {
@@ -251,7 +243,7 @@ size_t utf8_complete_prefix_len(const char* data, size_t len) {
             };
             if (i + 3 > len) {
                 if (i + 1 == len || valid_b1(bytes[i + 1])) {
-                    return i;  // Incomplete 3-byte sequence at tail.
+                    return i;
                 }
                 i += 1;
             } else if (valid_b1(bytes[i + 1]) && is_utf8_cont(bytes[i + 2])) {
@@ -269,7 +261,7 @@ size_t utf8_complete_prefix_len(const char* data, size_t len) {
                 const bool ok1 = (i + 1 == len) || valid_b1(bytes[i + 1]);
                 const bool ok2 = (i + 2 >= len) || is_utf8_cont(bytes[i + 2]);
                 if (ok1 && ok2) {
-                    return i;  // Incomplete 4-byte sequence at tail.
+                    return i;
                 }
                 i += 1;
             } else if (valid_b1(bytes[i + 1]) && is_utf8_cont(bytes[i + 2]) && is_utf8_cont(bytes[i + 3])) {
@@ -278,7 +270,6 @@ size_t utf8_complete_prefix_len(const char* data, size_t len) {
                 i += 1;
             }
         } else {
-            // Stray continuation byte or invalid lead byte.
             i += 1;
         }
     }
@@ -346,7 +337,6 @@ void throw_aegon_exception(JNIEnv* env, aegon_status_t status, const char* fallb
         env->DeleteLocalRef(local_cls);
     }
 
-    // Fallback to java.lang.RuntimeException constructed from UTF-8 bytes.
     clear_pending_exception(env);
     jclass runtime_cls = env->FindClass("java/lang/RuntimeException");
     if (runtime_cls != nullptr) {
@@ -389,7 +379,6 @@ jlong to_handle(T* ptr) {
     return static_cast<jlong>(reinterpret_cast<uintptr_t>(ptr));
 }
 
-// RAII guard for attaching an arbitrary native thread to the JVM and detaching on scope exit.
 class ScopedJniAttach {
 public:
     explicit ScopedJniAttach(JavaVM* jvm) : jvm_(jvm) {
@@ -425,7 +414,6 @@ private:
     bool attached_ = false;
 };
 
-// Registers a session's active cancellation flag for the duration of `nativeGenerate`.
 class ActiveCancelRegistration {
 public:
     ActiveCancelRegistration(jlong session_ptr, std::shared_ptr<std::atomic<bool>> flag)
@@ -516,7 +504,6 @@ bool emit_utf8_chunk(TokenCallbackContext* ctx, int32_t token_id, const char* da
         piece_str
     );
 
-    // Always delete local refs immediately so multi-thousand-token streams never overflow the local ref table.
     env->DeleteLocalRef(piece_str);
 
     if (env->ExceptionCheck()) {
@@ -553,7 +540,6 @@ static int aegon_token_trampoline(
         return 0;
     }
 
-    // Lock-free cooperative cancellation check before any JNI work.
     if (ctx->cancel_flag && ctx->cancel_flag->load(std::memory_order_acquire)) {
         ctx->cancelled = true;
         return 1;
@@ -572,7 +558,6 @@ static int aegon_token_trampoline(
         ctx->utf8_pending.size()
     );
     if (complete_len == 0) {
-        // Only an incomplete multibyte UTF-8 prefix is buffered; wait for the next piece.
         return (ctx->cancel_flag && ctx->cancel_flag->load(std::memory_order_acquire)) ? 1 : 0;
     }
 
@@ -581,7 +566,7 @@ static int aegon_token_trampoline(
     return stop ? 1 : 0;
 }
 
-}  // extern "C"
+}
 
 struct PackCallbackContext {
     JavaVM* jvm = nullptr;
@@ -678,13 +663,13 @@ static int aegon_pack_trampoline(
     return 0;
 }
 
-}  // extern "C"
+}
 
-}  // namespace
+}
 
 extern "C" {
 
-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     g_jvm = vm;
 
     JNIEnv* env = nullptr;
@@ -735,7 +720,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
     return JNI_VERSION_1_6;
 }
 
-JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void* /*reserved*/) {
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void*) {
     JNIEnv* env = nullptr;
     if (vm != nullptr && vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK && env != nullptr) {
         if (g_string_class != nullptr) {
@@ -768,7 +753,7 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void* /*reserved*/) {
 
 JNIEXPORT jstring JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGetLastError(
     JNIEnv* env,
-    jclass /*clazz*/
+    jclass
 ) {
     const char* err = aegon_last_error();
     if (err == nullptr) {
@@ -779,7 +764,7 @@ JNIEXPORT jstring JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGetLastEr
 
 JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCreateEngine(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jint backend,
     jint num_threads,
     jstring dsp_lib_dir,
@@ -820,8 +805,8 @@ JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCreateEngin
 }
 
 JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeDestroyEngine(
-    JNIEnv* /*env*/,
-    jclass /*clazz*/,
+    JNIEnv*,
+    jclass,
     jlong engine_ptr
 ) {
     if (engine_ptr != 0) {
@@ -831,7 +816,7 @@ JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeDestroyEngin
 
 JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeLoadModel(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong engine_ptr,
     jstring model_path
 ) {
@@ -861,8 +846,8 @@ JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeLoadModel(
 }
 
 JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeFreeModel(
-    JNIEnv* /*env*/,
-    jclass /*clazz*/,
+    JNIEnv*,
+    jclass,
     jlong model_ptr
 ) {
     if (model_ptr != 0) {
@@ -871,8 +856,8 @@ JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeFreeModel(
 }
 
 JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeModelHasVision(
-    JNIEnv* /*env*/,
-    jclass /*clazz*/,
+    JNIEnv*,
+    jclass,
     jlong model_ptr
 ) {
     if (model_ptr == 0) {
@@ -885,7 +870,7 @@ JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeModelHas
 
 JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeModelMaxContext(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong engine_ptr,
     jstring model_path
 ) {
@@ -917,7 +902,7 @@ JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeModelMaxCont
 
 JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCreateSession(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong model_ptr,
     jint max_context_len,
     jfloat temperature,
@@ -959,7 +944,7 @@ JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCreateSessi
 
 JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeSetSampling(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong session_ptr,
     jfloat temperature,
     jfloat top_p,
@@ -984,8 +969,8 @@ JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeSetSampling(
 }
 
 JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeResetSession(
-    JNIEnv* /*env*/,
-    jclass /*clazz*/,
+    JNIEnv*,
+    jclass,
     jlong session_ptr
 ) {
     if (session_ptr != 0) {
@@ -994,8 +979,8 @@ JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeResetSession
 }
 
 JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeDestroySession(
-    JNIEnv* /*env*/,
-    jclass /*clazz*/,
+    JNIEnv*,
+    jclass,
     jlong session_ptr
 ) {
     if (session_ptr != 0) {
@@ -1004,8 +989,8 @@ JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeDestroySessi
 }
 
 JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeSessionMaxContext(
-    JNIEnv* /*env*/,
-    jclass /*clazz*/,
+    JNIEnv*,
+    jclass,
     jlong session_ptr
 ) {
     if (session_ptr == 0) {
@@ -1018,7 +1003,7 @@ JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeSessionMaxCo
 
 JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeSetDraftModel(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong session_ptr,
     jstring draft_dir
 ) {
@@ -1050,7 +1035,7 @@ JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeSetDraftMode
 
 JNIEXPORT jintArray JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeTokenize(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong model_ptr,
     jbyteArray text_utf8,
     jboolean add_bos
@@ -1127,7 +1112,7 @@ JNIEXPORT jintArray JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeTokeniz
 
 JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativePrefill(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong session_ptr,
     jintArray tokens_arr
 ) {
@@ -1159,7 +1144,7 @@ JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativePrefill(
 
 JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeDecodeStep(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong session_ptr
 ) {
     if (session_ptr == 0) {
@@ -1180,7 +1165,7 @@ JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeDecodeStep(
 
 JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGenerate(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong session_ptr,
     jbyteArray prompt_utf8,
     jint max_new_tokens,
@@ -1218,7 +1203,7 @@ JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGenerate
         jmethodID method_id = env->GetMethodID(cb_cls, "onToken", "(ILjava/lang/String;)Z");
         env->DeleteLocalRef(cb_cls);
         if (method_id == nullptr) {
-            return JNI_FALSE;  // NoSuchMethodError is already pending in env.
+            return JNI_FALSE;
         }
 
         cb_ctx.callback_global_ref = env->NewGlobalRef(callback);
@@ -1241,7 +1226,6 @@ JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGenerate
         &cb_ctx
     );
 
-    // Flush any remaining trailing incomplete UTF-8 bytes at end of normal generation.
     if (!cb_ctx.callback_threw &&
         !cb_ctx.cancelled &&
         !(cb_ctx.cancel_flag && cb_ctx.cancel_flag->load(std::memory_order_acquire)) &&
@@ -1268,7 +1252,7 @@ JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGenerate
 
 JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGenerateMultimodal(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong session_ptr,
     jbyteArray prompt_utf8,
     jobjectArray images_rgb,
@@ -1358,7 +1342,6 @@ JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGenerate
                 return JNI_FALSE;
             }
 
-            // Copy pixel data into native memory so GC arrays are never pinned across inference.
             image_buffers[idx].resize(static_cast<size_t>(expected_bytes));
             env->GetByteArrayRegion(
                 elem,
@@ -1448,8 +1431,8 @@ JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGenerate
 }
 
 JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCancelGeneration(
-    JNIEnv* /*env*/,
-    jclass /*clazz*/,
+    JNIEnv*,
+    jclass,
     jlong session_ptr
 ) {
     if (session_ptr == 0) {
@@ -1464,7 +1447,7 @@ JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCancelGenera
 
 JNIEXPORT jobject JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGetStats(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong session_ptr
 ) {
     if (session_ptr == 0) {
@@ -1519,7 +1502,7 @@ JNIEXPORT jobject JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGetStats(
 
 JNIEXPORT jobject JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGetVisionStats(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jlong session_ptr
 ) {
     if (session_ptr == 0) {
@@ -1572,7 +1555,7 @@ JNIEXPORT jobject JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGetVision
 
 JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativePackFile(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jstring input_path,
     jstring output_path,
     jint profile,
@@ -1653,7 +1636,7 @@ JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativePackFile(
 
 JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativePackFileWithVision(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass,
     jstring input_path,
     jstring vision_path,
     jstring output_path,
@@ -1740,11 +1723,11 @@ JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativePackFileWith
 }
 
 JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeTrimMemory(
-    JNIEnv* /*env*/,
-    jclass /*clazz*/,
+    JNIEnv*,
+    jclass,
     jint level
 ) {
     return static_cast<jlong>(aegon_trim_memory(static_cast<int32_t>(level)));
 }
 
-}  // extern "C"
+}

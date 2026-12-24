@@ -52,7 +52,6 @@ class SettingsScreensTest {
   @Test
   fun settings() {
     harness.each("settings", Look.ALL) { Settings() }
-    // A tall window shows the part below the fold.
     harness.each("settings-full", listOf(Look.DARK.copy(tag = "dark", heightDp = 1600))) { Settings() }
     harness.assertClean()
   }

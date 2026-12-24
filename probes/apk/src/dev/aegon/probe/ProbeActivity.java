@@ -54,7 +54,6 @@ public class ProbeActivity extends Activity {
                 report = "JAVA EXCEPTION: " + Log.getStackTraceString(t);
             }
 
-            // Write full report to app external files dir (readable via adb shell)
             try {
                 File extDir = getExternalFilesDir(null);
                 if (extDir != null) {

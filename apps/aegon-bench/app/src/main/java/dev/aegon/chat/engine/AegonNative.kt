@@ -1,18 +1,10 @@
 package dev.aegon.chat.engine
 
-/**
- * Exception thrown from `aegon_jni.cpp` carrying the native `aegon_status_t` code
- * and the diagnostic message returned by `aegon_last_error()`.
- */
 class AegonNativeException(
     val statusCode: Int,
     message: String,
 ) : RuntimeException(message)
 
-/**
- * Snapshot of `aegon_stats_t` constructed directly by `nativeGetStats` in JNI.
- * Constructor signature MUST stay `(IIDIDJ)V` to match `aegon_jni.cpp`.
- */
 data class NativeStats(
     val activeBackend: Int,
     val prefillTokens: Int,
@@ -22,10 +14,6 @@ data class NativeStats(
     val vtcmBytes: Long,
 )
 
-/**
- * Snapshot of `aegon_vision_stats_t` constructed directly by `nativeGetVisionStats` in JNI.
- * Constructor signature MUST stay `(IIDI)V` to match `aegon_jni.cpp`.
- */
 data class NativeVisionStats(
     val images: Int,
     val imageTokens: Int,
@@ -33,28 +21,14 @@ data class NativeVisionStats(
     val encoderBackend: Int,
 )
 
-/**
- * Streaming token callback invoked from `aegon_generate` via `aegon_jni.cpp`.
- * Method signature MUST stay `onToken(ILjava/lang/String;)Z` to match `aegon_jni.cpp`.
- * Return `true` to stop generation early, `false` to continue.
- */
 fun interface TokenCallback {
     fun onToken(tokenId: Int, piece: String): Boolean
 }
 
-/**
- * Progress callback invoked from `aegon_pack_file` via `aegon_jni.cpp`.
- * Method signature MUST stay `onProgress(FLjava/lang/String;)Z` to match `aegon_jni.cpp`.
- * Return `true` to cancel packing early, `false` to continue.
- */
 fun interface PackProgressListener {
     fun onProgress(fraction: Float, stage: String): Boolean
 }
 
-/**
- * Tracks whether [AegonNative] has loaded `libaegon.so` so lifecycle callbacks like
- * `Application.onTrimMemory` can skip triggering `dlopen` when no model has been loaded yet.
- */
 object AegonNativeLoadState {
     @Volatile
     var isLoaded: Boolean = false
@@ -98,17 +72,11 @@ object AegonNative {
     const val TRIM_LEVEL_COMPLETE = 80
 
     init {
-        // Load libaegon.so first so its C ABI symbols are resolved before libaegon_jni.so loads.
         System.loadLibrary("aegon")
         System.loadLibrary("aegon_jni")
         AegonNativeLoadState.isLoaded = true
     }
 
-    /**
-     * Releases reclaimable T2 MoE expert RAM chunks across active native sessions.
-     * Levels >= [TRIM_LEVEL_BACKGROUND] (40) drop all T2 chunks immediately.
-     * Returns total bytes freed.
-     */
     @JvmStatic
     external fun nativeTrimMemory(level: Int): Long
 
@@ -175,11 +143,6 @@ object AegonNative {
     @JvmStatic
     external fun nativeSessionMaxContext(sessionPtr: Long): Int
 
-    /**
-     * Attaches a draft model directory to [sessionPtr] via `aegon_session_set_draft_model`.
-     * Must be called before prefill or after [nativeResetSession].
-     * Returns the native `aegon_status_t` code (e.g. [STATUS_OK]) without throwing.
-     */
     @JvmStatic
     external fun nativeSetDraftModel(
         sessionPtr: Long,
@@ -202,10 +165,6 @@ object AegonNative {
     @JvmStatic
     external fun nativeDecodeStep(sessionPtr: Long): Int
 
-    /**
-     * Runs `aegon_generate` synchronously on the calling thread.
-     * Returns `true` if generation stopped early due to cancellation, `false` otherwise.
-     */
     @JvmStatic
     external fun nativeGenerate(
         sessionPtr: Long,
@@ -214,11 +173,6 @@ object AegonNative {
         callback: TokenCallback?,
     ): Boolean
 
-    /**
-     * Runs `aegon_generate_multimodal` synchronously on the calling thread.
-     * Each entry in [imagesRgb] must be `widths[i] * heights[i] * 3` RGB bytes.
-     * Returns `true` if generation stopped early due to cancellation, `false` otherwise.
-     */
     @JvmStatic
     external fun nativeGenerateMultimodal(
         sessionPtr: Long,
@@ -231,9 +185,6 @@ object AegonNative {
         callback: TokenCallback?,
     ): Boolean
 
-    /**
-     * Thread-safe cooperative cancellation signal checked atomically inside the native token callback.
-     */
     @JvmStatic
     external fun nativeCancelGeneration(sessionPtr: Long)
 
@@ -243,11 +194,6 @@ object AegonNative {
     @JvmStatic
     external fun nativeGetVisionStats(sessionPtr: Long): NativeVisionStats
 
-    /**
-     * Runs `aegon_pack_file` synchronously on the calling thread.
-     * Returns [STATUS_OK] on completion or [STATUS_ERR_CANCELLED] if cancelled by [listener].
-     * Throws [AegonNativeException] on any other error.
-     */
     @JvmStatic
     external fun nativePackFile(
         inputPath: String,
@@ -256,12 +202,6 @@ object AegonNative {
         listener: PackProgressListener?,
     ): Int
 
-    /**
-     * Runs `aegon_pack_file_with_vision` synchronously on the calling thread.
-     * [visionPath] may be null for a text-only archive.
-     * Returns [STATUS_OK] on completion or [STATUS_ERR_CANCELLED] if cancelled by [listener].
-     * Throws [AegonNativeException] on any other error.
-     */
     @JvmStatic
     external fun nativePackFileWithVision(
         inputPath: String,
@@ -271,10 +211,6 @@ object AegonNative {
         listener: PackProgressListener?,
     ): Int
 
-    /**
-     * Convenience Kotlin wrapper around [nativePackFile] and [nativePackFileWithVision].
-     * Returns `true` if packing completed, `false` if cancelled via [listener].
-     */
     fun packFile(
         input: String,
         output: String,

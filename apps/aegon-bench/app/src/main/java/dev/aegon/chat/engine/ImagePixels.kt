@@ -1,9 +1,5 @@
 package dev.aegon.chat.engine
 
-/**
- * Decoded upright RGB image ready for `aegon_generate_multimodal`.
- * [rgb] holds `width * height * 3` bytes in row-major top-to-bottom RGB order.
- */
 data class ImagePixels(
     val rgb: ByteArray,
     val width: Int,

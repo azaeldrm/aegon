@@ -1,16 +1,13 @@
 package dev.aegon.chat.models
 
-/** Where the model being transferred came from. */
 enum class TransferOrigin {
   DOWNLOAD,
   IMPORT,
 }
 
-/** What asking for a download should do when a file with its name may already be on the device. */
 enum class DownloadStart {
   DOWNLOAD,
 
-  /** Some other model has this file name. Downloading would replace it. */
   NAME_TAKEN,
   ;
 
@@ -24,9 +21,6 @@ enum class DownloadStart {
 
 enum class TransferStatus { RUNNING, PAUSED, FAILED }
 
-/**
- * One model on its way to being ready, as a single-stage progress view (download or copy).
- */
 data class TransferView(
   val name: String,
   val status: TransferStatus,
@@ -40,7 +34,6 @@ data class TransferView(
   val percent: Int?
     get() = fraction?.let { (it * 100f).toInt().coerceIn(0, 100) }
 
-  /** One progress in the notification too: the same percentage as in the app. */
   val notificationTitle: String
     get() = listOfNotNull(name, percent?.let { "$it %" }).joinToString(" · ")
 
@@ -114,7 +107,6 @@ data class TransferView(
       TransferOrigin.IMPORT -> "Copying"
     }
 
-    /** "AegonInfer" for a Hugging Face link, otherwise the host name. */
     fun sourceOf(url: String): String? {
       val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return null
       val host = uri.host?.removePrefix("www.") ?: return null

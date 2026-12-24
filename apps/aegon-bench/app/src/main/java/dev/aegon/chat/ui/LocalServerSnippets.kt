@@ -12,7 +12,6 @@ internal data class ServerStatusDisplay(
   val tone: ServerStatusTone,
 )
 
-/** Pure formatting and validation helpers for the Local server UI. */
 internal object LocalServerSnippets {
   const val LOOPBACK_NOTE =
     "Only apps on this phone can connect. Nothing else on your network can reach this server."
@@ -66,17 +65,11 @@ internal object LocalServerSnippets {
 
   fun baseUrl(port: Int): String = "http://127.0.0.1:$port/v1"
 
-  /** Single-line streaming curl command quoted for direct paste into Termux. */
   fun curlCommand(port: Int): String =
     "curl -N http://127.0.0.1:$port/v1/chat/completions " +
       "-H 'Content-Type: application/json' " +
       "-d '{\"model\":\"default\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
 
-  /**
-   * Provider entry for the pi coding agent (`~/.pi/agent/models.json`, OpenAI-compatible
-   * `openai-completions` provider). Strips the internal file extension so the model id matches
-   * [ServerSession] lookup while keeping UI text clean.
-   */
   fun piConfig(
     port: Int,
     modelId: String?,

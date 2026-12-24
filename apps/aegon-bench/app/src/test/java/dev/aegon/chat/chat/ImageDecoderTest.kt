@@ -41,9 +41,9 @@ class ImageDecoderTest {
   @Test
   fun compositesTransparentPixelsOverWhiteWhenConvertingToRgb() {
     val pixels = intArrayOf(
-      Color.argb(0, 10, 20, 30),      // fully transparent -> white (255, 255, 255)
-      Color.argb(255, 10, 20, 30),    // opaque -> (10, 20, 30)
-      Color.argb(128, 0, 0, 0),       // ~50% black over white -> ~127
+      Color.argb(0, 10, 20, 30),
+      Color.argb(255, 10, 20, 30),
+      Color.argb(128, 0, 0, 0),
     )
     val rgb = ImageDecoder.argbPixelsToRgb(pixels)
     assertEquals(9, rgb.size)
@@ -76,7 +76,6 @@ class ImageDecoderTest {
     assertEquals(1536, attachment.width)
     assertEquals(768, attachment.height)
 
-    // Delete original source to verify cached JPEG survives independently.
     assertTrue(srcPng.delete())
 
     val pixels = ImageDecoder.decodeFileToRgb(cachedFile, maxTokens = 512)
@@ -85,7 +84,6 @@ class ImageDecoderTest {
     assertEquals(1536 * 768 * 3, pixels.rgb.size)
     assertEquals(512, pixels.maxTokens)
 
-    // Center pixel was transparent and must be white after compositing over white.
     val centerIdx = ((768 / 2) * 1536 + (1536 / 2)) * 3
     assertTrue((pixels.rgb[centerIdx].toInt() and 0xFF) >= 245)
     assertTrue((pixels.rgb[centerIdx + 1].toInt() and 0xFF) >= 245)

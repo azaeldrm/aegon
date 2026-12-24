@@ -56,10 +56,6 @@ internal sealed interface ServerActivity {
   ) : ServerActivity
 }
 
-/**
- * [ApiBackend] running OpenAI-compatible chat requests on the app's single [ChatEngine],
- * serialized through [EngineGate] with a bounded FIFO queue and incremental KV cache reuse.
- */
 internal class ServerSession(
   private val engine: ChatEngine,
   private val gate: EngineGate,
@@ -334,7 +330,6 @@ internal class ServerSession(
     val generationActive = AtomicBoolean(true)
     try {
       coroutineScope {
-        // Signals native cancel immediately on the cancelling thread so blocking generate() unwinds.
         val cancelWatcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
           try {
             awaitCancellation()
@@ -491,7 +486,6 @@ internal class ServerSession(
       if (!completed) {
         kvPrefix.clear()
       }
-      // Wait for the engine to truly stop before releasing the gate so the next turn never overlaps.
       withContext(NonCancellable) {
         if (engine.isGenerating) {
           if (generationActive.compareAndSet(true, false)) {

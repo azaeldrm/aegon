@@ -6,13 +6,11 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import java.io.File
 
-/** Readings about the phone and this app's process. Null when the phone does not say. */
 interface DeviceProbe {
   fun memory(): ProcessMemory?
   fun batteryTempC(): Double?
 }
 
-/** [residentBytes] now, and [highestBytes] since the app started (the system never lowers it). */
 data class ProcessMemory(val residentBytes: Long, val highestBytes: Long) {
   companion object {
     fun parse(status: String): ProcessMemory? {
@@ -26,10 +24,6 @@ data class ProcessMemory(val residentBytes: Long, val highestBytes: Long) {
   }
 }
 
-/**
- * Highest memory use during one test. Samples find it to within a tenth of a second; when the test set a new
- * record for the whole process, the system's own record is exact and replaces them.
- */
 class PeakMemory(before: ProcessMemory?) {
   private val recordBefore = before?.highestBytes
   var bytes: Long? = before?.residentBytes

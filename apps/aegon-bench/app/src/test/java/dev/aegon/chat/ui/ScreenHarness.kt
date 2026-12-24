@@ -31,7 +31,6 @@ import org.robolectric.shadows.ShadowDialog
 import java.io.File
 import java.io.FileOutputStream
 
-/** One way of looking at a screen: size, theme, text size and whether the keyboard is open. */
 internal data class Look(
   val tag: String,
   val dark: Boolean = true,
@@ -50,10 +49,6 @@ internal data class Look(
   }
 }
 
-/**
- * Renders real screens on the JVM with Robolectric's native graphics, checks that nothing runs past the
- * edge or is too small to tap, and writes PNGs when AEGON_SHOTS_DIR is set.
- */
 internal class ScreenHarness(private val rule: ComposeTestRule) {
   private val problems = mutableListOf<String>()
 
@@ -87,7 +82,6 @@ internal class ScreenHarness(private val rule: ComposeTestRule) {
     }
   }
 
-  /** Runs [actions] on live [content], for tests that tap and type. */
   fun interact(content: @Composable () -> Unit, actions: () -> Unit) {
     shadowOf(ApplicationProvider.getApplicationContext<Application>().packageManager)
       .addActivityIfNotPresent(ComponentName(ApplicationProvider.getApplicationContext(), ComponentActivity::class.java))
@@ -126,7 +120,6 @@ internal class ScreenHarness(private val rule: ComposeTestRule) {
         if (b.right > look.widthDp * density + 1f || b.left < -1f) problems += "$shot: past the edge: $label $b"
         if (SemanticsActions.OnClick in node.config) {
           val t = node.touchBoundsInRoot
-          // An item cut by its scrolling parent reports a smaller box; only full ones are judged.
           val whole = b.height >= node.size.height - 1f
           if (whole && (t.width < MIN_TOUCH_DP * density - 1f || t.height < MIN_TOUCH_DP * density - 1f)) {
             problems += "$shot: touch target ${t.width / density} x ${t.height / density} dp: $label"
@@ -178,7 +171,6 @@ internal class ScreenHarness(private val rule: ComposeTestRule) {
   }
 
   private companion object {
-    /** File formats and packing are internals; the app only talks about models and optimizing. */
     val BANNED = Regex("""gguf|\.aegon\b|\bpack(ing|ed|er|s)?\b|keep raw|huggingface""", RegexOption.IGNORE_CASE)
     const val MIN_TOUCH_DP = 48
     const val SLACK_PX = 2f

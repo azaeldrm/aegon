@@ -20,7 +20,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** The rule between two tests: long enough to settle, cool enough to compare, never endless. */
 object Cooling {
   const val MIN_NS = 10_000_000_000L
   const val MAX_NS = 60_000_000_000L
@@ -29,14 +28,12 @@ object Cooling {
   fun isDone(waitedNs: Long, firstStartC: Double?, nowC: Double?): Boolean = when {
     waitedNs < MIN_NS -> false
     waitedNs >= MAX_NS -> true
-    // Without a sensor nothing shows that the phone cooled down, so it gets the full time.
     firstStartC == null || nowC == null -> false
     else -> nowC <= firstStartC + TOLERANCE_C + 1e-6
   }
 }
 
 sealed interface BenchStep {
-  /** Making room: Chat's model is freed first. */
   data object Preparing : BenchStep
   data class Testing(val trace: BenchTrace) : BenchStep
   data class CoolingDown(val sinceNs: Long) : BenchStep
@@ -47,34 +44,26 @@ data class LiveBench(
   val processor: BenchProcessor,
   val step: BenchStep = BenchStep.Preparing,
   val batteryTempC: Double? = null,
-  /** Stop was asked for; the engine finishes the call it is in. */
   val stopping: Boolean = false,
 )
 
 data class BenchState(
   val live: LiveBench? = null,
   val runs: List<BenchRun> = emptyList(),
-  /** A run that just ended and has not been shown yet. */
   val freshRunId: Long? = null,
   val notice: String? = null,
 )
 
-/**
- * Runs one benchmark at a time, one processor after another. It lives as long as the app, so a run goes on
- * while the user looks at another tab or turns the phone. Call it from the main thread.
- */
 class BenchController internal constructor(
   private val engine: BenchEngine,
   private val probe: DeviceProbe,
   private val store: BenchStore,
   private val scope: CoroutineScope,
-  /** Frees Chat's model and pauses other heavy work. False when that did not work out. */
   private val makeRoom: suspend () -> Boolean,
   private val io: CoroutineDispatcher = Dispatchers.IO,
   private val clockNs: () -> Long = System::nanoTime,
   private val wallMs: () -> Long = System::currentTimeMillis,
   private val gate: EngineGate = EngineGate(),
-  /** Stops Chat's own turn before waiting for [gate] so Bench never waits on Chat after user confirmation. */
   private val stopChatBeforeBench: () -> Unit = {},
   private val serverWaitTimeoutMs: Long = SERVER_WAIT_TIMEOUT_MS,
 ) {
@@ -96,7 +85,6 @@ class BenchController internal constructor(
   val isRunning: Boolean
     get() = _state.value.live != null
 
-  /** The model being tested right now; it must not be deleted. */
   val modelInUse: String?
     get() = _state.value.live?.run?.modelId
 
@@ -118,7 +106,6 @@ class BenchController internal constructor(
     _state.update { it.copy(live = LiveBench(run, order.first()), notice = null, freshRunId = null) }
     return scope.launch {
       loading.join()
-      // Ids order the list, so they only ever grow, even if the phone's clock was set back.
       val newest = _state.value.runs.maxOfOrNull { it.id } ?: 0L
       var current = if (run.id > newest) run else run.copy(id = newest + 1)
       var problem: String? = null
@@ -154,7 +141,6 @@ class BenchController internal constructor(
 
   fun stop() = requestStop(Stop.USER)
 
-  /** The app left the screen: the system slows it down there, so the numbers would not be comparable. */
   fun onBackground() = requestStop(Stop.BACKGROUND)
 
   fun skipCooling() {
@@ -230,13 +216,11 @@ class BenchController internal constructor(
       val result = test(run, model, processor, startC) ?: return run
       run = run.with(processor, result).copy(complete = processor == order.last())
       updateLive { it.copy(run = run) }
-      // Kept right away: a phone that runs out of memory on the next test must not lose this one.
       keep(run)
     }
     return run
   }
 
-  /** Null when the test was stopped: half a test is not a result. */
   private suspend fun test(
     run: BenchRun,
     model: BenchModel,
@@ -266,7 +250,6 @@ class BenchController internal constructor(
     )
   }
 
-  /** Runs beside the engine on another thread; the engine never waits for it. */
   private suspend fun sample(trace: BenchTrace, peak: PeakMemory) = coroutineScope {
     var tick = 0
     while (isActive) {

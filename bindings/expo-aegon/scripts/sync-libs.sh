@@ -97,15 +97,10 @@ if [[ -n "${FROM_TARBALL}" ]]; then
   fi
 fi
 
-# Verify ELF header using raw ELF identification bytes (portable across Linux/macOS):
-#   bytes 0..3: 7f 45 4c 46 (\x7fELF)
-#   byte 4:     EI_CLASS  (01 = ELF32, 02 = ELF64)
-#   byte 5:     EI_DATA   (01 = little-endian)
-#   bytes 18..19: e_machine LE (b7 00 = 183 EM_AARCH64, 3e 00 = 62 EM_X86_64, a4 00 = 164 EM_QDSP6)
 verify_elf() {
   local filepath="$1"
-  local expected_class="$2"    # "02" (ELF64) or "01" (ELF32)
-  local expected_machine="$3"  # "b7 00" (AArch64), "3e 00" (x86_64), or "a4 00" (Hexagon)
+  local expected_class="$2"
+  local expected_machine="$3"
   local label="$4"
 
   if [[ ! -f "${filepath}" ]]; then
@@ -115,7 +110,6 @@ verify_elf() {
 
   local hdr_bytes
   hdr_bytes="$(od -An -tx1 -N 20 "${filepath}" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
-  # shellcheck disable=SC2206
   local b=(${hdr_bytes})
   if [[ ${#b[@]} -lt 20 ]]; then
     echo "ERROR: ${filepath} is too small to be a valid ELF binary (${#b[@]} bytes)." >&2
@@ -251,7 +245,6 @@ chmod 0644 \
   "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so.sha256" \
   "${PREBUILT_DIR}/include/aegon.h"
 
-# Guardrail: never allow the Hexagon ELF32 skeleton under lib/.
 if find "${PREBUILT_DIR}/lib" -type f -name '*dsp_skel*' | grep -q .; then
   echo "ERROR: Guardrail violated — DSP skeleton found under ${PREBUILT_DIR}/lib" >&2
   exit 1

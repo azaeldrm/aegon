@@ -37,7 +37,6 @@ class ModelStoreTest {
   fun listsAegonFilesOnlyAndSafelyIgnoresLegacyGgufPartAndSidecars() {
     File(modelsDir, "gemma-4-E2B-it-q4.aegon").writeBytes(ByteArray(512))
     File(modelsDir, "Qwen4-35B-A3B-Q2_G32.aegon").writeBytes(ByteArray(2048))
-    // Legacy GGUF files and sidecars on disk must be silently ignored without crashing:
     File(modelsDir, "gemma-4-E2B-it-Q4_K_M.gguf").writeBytes(ByteArray(1024))
     File(modelsDir, "Qwen3.5-2B-mmproj-F16.gguf").writeBytes(ByteArray(512))
     File(modelsDir, "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf").writeBytes(ByteArray(1000))
@@ -104,7 +103,6 @@ class ModelStoreTest {
     File(modelsDir, "a-model.aegon").writeBytes(ByteArray(100))
     File(modelsDir, "b-model.aegon").writeBytes(ByteArray(200))
 
-    // Stored preference pointing to an old ignored .gguf falls back cleanly to first .aegon.
     activePref.setActiveModelId("legacy-old.gguf")
     assertEquals("a-model.aegon", store.activeModel()?.id)
 
@@ -115,7 +113,6 @@ class ModelStoreTest {
     assertFalse(store.setActiveModel("nonexistent.aegon"))
     assertFalse(store.setActiveModel("legacy-old.gguf"))
 
-    // Deleting active model falls back cleanly to remaining model.
     assertTrue(store.deleteModel("b-model.aegon"))
     assertEquals("a-model.aegon", activePref.getActiveModelId())
     assertEquals("a-model.aegon", store.activeModel()?.id)
@@ -125,7 +122,6 @@ class ModelStoreTest {
     assertNotNull(idle.activeModel)
     assertEquals("a-model.aegon", idle.activeModel!!.id)
 
-    // Deleting last model clears active selection.
     assertTrue(store.deleteModel("a-model.aegon"))
     assertNull(activePref.getActiveModelId())
     assertNull(store.activeModel())
@@ -160,7 +156,6 @@ class ModelStoreTest {
     File(drafterB, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(128))
     DrafterStorage.writeCompleteMarker(drafterB)
 
-    // Also place a stray .aegon inside .drafters and inside externalDir/.drafters to ensure neither is listed/adopted.
     File(DrafterStorage.draftersRoot(modelsDir), "sneaky.aegon").writeBytes(ByteArray(64))
     val extDrafters = File(externalDir, DrafterStorage.DRAFTERS_DIR_NAME).apply { mkdirs() }
     File(extDrafters, "external.aegon").writeBytes(ByteArray(64))
@@ -169,7 +164,6 @@ class ModelStoreTest {
     assertTrue("Nothing in .drafters may be adopted", adoption.adoptedFiles.isEmpty())
     assertEquals(listOf(modelA.name, modelB.name).sorted(), store.listInstalled().map { it.fileName }.sorted())
 
-    // Deleting modelA deletes ONLY drafterA, leaving modelB and drafterB untouched.
     assertTrue(store.deleteModel(modelA.name))
     assertFalse(modelA.exists())
     assertFalse("Deleted model's drafter dir must be removed", drafterA.exists())

@@ -8,7 +8,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DeviceFitTest {
-  // What the kernel reports on phones sold with 12, 8 and 6 GB.
   private val ram12 = 11_700_000_000L
   private val ram8 = 7_600_000_000L
   private val ram6 = 5_700_000_000L
@@ -44,7 +43,6 @@ class DeviceFitTest {
       }
     }
 
-    // Explicit math check for Granite 4.2 8B Q4: 4.95 GB + 2.0 GB = 6.95 GB <= 7.02 GB (60% of 11.7 GB).
     val granite8bRuntime = DeviceFit.estimatedRuntimeBytes(ModelCatalog.GRANITE_42_8B.sizeBytes)
     assertEquals(6_948_584_448L, granite8bRuntime)
     assertTrue(granite8bRuntime >= requireNotNull(ModelCatalog.GRANITE_42_8B.minFreeRamBytes))
@@ -53,15 +51,12 @@ class DeviceFitTest {
 
   @Test
   fun largeModelsDoNotFitSmallerPhonesWhileSmall2026ModelsDo() {
-    // Granite 4.2 8B requires 12 GB phone (does not fit 8 GB or 6 GB).
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram8))
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram6))
 
-    // Granite 4.2 3B fits 8 GB, not 6 GB.
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_3B, PackProfile.Q4, ram8))
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_3B, PackProfile.Q4, ram6))
 
-    // LFM3-1.7B (with 344 MiB runtime DSpark delta on Vulkan, 0 on Hexagon/Hybrid) and MiniCPM5-2B fit 6 GB phones.
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.VULKAN))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.HEXAGON))
@@ -74,7 +69,6 @@ class DeviceFitTest {
     assertEquals(0L, lfm3Drafter.runtimeBytesForBackend(Backend.HEXAGON))
     assertEquals(0L, lfm3Drafter.runtimeBytesForBackend(Backend.HYBRID))
 
-    // Gemma 4 E4B does not fit 8 GB.
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GEMMA_4_E4B, PackProfile.Q3_M, ram8))
   }
 
@@ -92,7 +86,6 @@ class DeviceFitTest {
     assertEquals("2.06 GB", OptimizedSizes.of(ModelCatalog.GRANITE_42_3B, PackProfile.Q4).label)
     assertEquals("4.95 GB", OptimizedSizes.of(ModelCatalog.GRANITE_42_8B, PackProfile.Q4).label)
 
-    // Custom unverified `.aegon` preset without sha256 shows ~ estimate.
     val customAegon = ModelPreset(
       id = "custom-aegon",
       displayName = "Custom",
@@ -142,7 +135,6 @@ class DeviceFitTest {
     assertEquals(Backend.VULKAN, DeviceFit.resolveChatBackend(vulkanOnly = true, Backend.VULKAN))
     assertEquals(Backend.CPU, DeviceFit.resolveChatBackend(vulkanOnly = true, Backend.CPU))
 
-    // Normal models keep all requested backends unchanged.
     for (backend in Backend.entries) {
       assertTrue(DeviceFit.supportsBackend(vulkanOnly = false, backend))
       assertEquals(backend, DeviceFit.resolveChatBackend(vulkanOnly = false, backend))
@@ -194,7 +186,6 @@ class DeviceFitTest {
 
   @Test
   fun longContextEstimateUsesPerPresetKvBytesAndHybridMultiplier() {
-    // Verified catalog FP16 KV bytes/token values.
     assertEquals(163_840L, ModelCatalog.GRANITE_42_8B.kvBytesPerToken)
     assertEquals(81_920L, ModelCatalog.GRANITE_42_3B.kvBytesPerToken)
     assertEquals(43_008L, ModelCatalog.MINICPM5_2B.kvBytesPerToken)
@@ -204,7 +195,6 @@ class DeviceFitTest {
     assertEquals(12_288L, ModelCatalog.LFM3_1_7B.kvBytesPerToken)
     assertEquals(6_144L, ModelCatalog.GEMMA_4_E2B.kvBytesPerToken)
 
-    // Granite 4.2 8B (vulkanOnly -> 1.0x) at 32768 adds >= 4.6 GB over 4096 baseline (~4.70 GB).
     val g8bBase = DeviceFit.estimatedRuntimeBytes(
       modelBytes = size(ModelCatalog.GRANITE_42_8B, PackProfile.Q4),
       contextSize = 4096,
@@ -225,7 +215,6 @@ class DeviceFitTest {
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram12, contextSize = 4096))
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram12, contextSize = 32768))
 
-    // Hybrid (and unknown backend for non-vulkanOnly) counts 1.53x vs 1.0x on Vulkan and 0.53x on Hexagon.
     val q4bUnknown = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = null, vulkanOnly = false)
     val q4bHybrid = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = Backend.HYBRID, vulkanOnly = false)
     val q4bVulkan = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = Backend.VULKAN, vulkanOnly = false)
@@ -234,13 +223,11 @@ class DeviceFitTest {
     assertTrue("Hybrid must exceed Vulkan", q4bHybrid > q4bVulkan)
     assertTrue("Vulkan must exceed Hexagon Q8", q4bVulkan > q4bHexagon)
 
-    // Unknown/imported models default to 163,840 B/tok.
     assertEquals(
       DeviceFit.extraContextBytes(32768, 163_840L, backend = Backend.VULKAN, vulkanOnly = false),
       DeviceFit.extraContextBytes(32768, backend = Backend.VULKAN),
     )
 
-    // Smaller Qwen3.5-2B still fits 12 GB even at 32K context on Hybrid.
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.QWEN_35_2B, PackProfile.Q3_M, ram12, contextSize = 32768, backend = Backend.HYBRID))
   }
 }

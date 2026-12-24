@@ -104,23 +104,18 @@ data class ModelManagerUiState(
   val importProgress: ImportTransferProgress? = null,
   val statusBanner: String? = null,
   val recentlyInstalledModelId: String? = null,
-  /** A problem that is not about the model being downloaded, such as a file that cannot be imported. */
   val errorMessage: String? = null,
-  /** Why the model described by [failedSpec] could not be downloaded. */
   val transferError: String? = null,
   val failedSpec: DownloadSpec? = null,
   val failedCanResume: Boolean = false,
   val transferOrigin: TransferOrigin = TransferOrigin.DOWNLOAD,
   val isScanning: Boolean = false,
-  /** False until the first scan of the device has finished, so the UI can tell "none" from "not known yet". */
   val hasScanned: Boolean = false,
-  /** The model a benchmark is running on. */
   val benchModelId: String? = null,
 ) {
   val isTransferActive: Boolean
     get() = activeTransfer != null || importProgress != null
 
-  /** The one model being transferred right now or failed. */
   val transfer: TransferView?
     get() {
       importProgress?.let {
@@ -135,17 +130,14 @@ data class ModelManagerUiState(
       )
     }
 
-  /** Paused downloads other than the one already shown by [transfer]. */
   val pausedDownloads: List<PendingDownload>
     get() {
       val shown = activeTransfer?.sourceFileName ?: failedSpec?.fileName
       return pendingDownloads.filterNot { it.fileName == shown }
     }
 
-  /** True while [modelId] is being transferred, so it must not be deleted. */
   fun isBeingPrepared(modelId: String): Boolean = activeTransfer?.sourceFileName == modelId
 
-  /** True while something uses the files of [modelId]: a transfer or a benchmark. */
   fun isInUse(modelId: String): Boolean = isBeingPrepared(modelId) || benchModelId == modelId
 }
 
@@ -192,7 +184,6 @@ class AegonChatApp : Application() {
   private var importJob: Job? = null
   private var idleReleaseJob: Job? = null
   private var lastObservedSettings: AppSettings = AppSettings()
-  // Whole-second floor matches filesystem mtime granularity so files created right at startup are kept.
   private val processStartMs: Long = (System.currentTimeMillis() / 1000L) * 1000L
 
   override fun onCreate() {
@@ -203,11 +194,9 @@ class AegonChatApp : Application() {
       File(ext, "models").mkdirs()
     }
 
-    // Extract bundled Hexagon v75 DSP skeleton in background at startup.
     appScope.launch(Dispatchers.IO) {
       runCatching { DspAssets.extract(this@AegonChatApp) }
         .onFailure { Log.w(TAG, "DSP asset extraction failed: ${it.message}") }
-      // One-time cleanup of legacy plaintext auth prefs from earlier app versions.
       deleteLegacyAuthPrefs(this@AegonChatApp)
     }
 
@@ -267,8 +256,6 @@ class AegonChatApp : Application() {
       }
     }
 
-    // Remove leftover cached photos from previous runs without touching in-flight camera captures
-    // or anything attached in this process.
     appScope.launch(Dispatchers.IO) {
       val keepPaths = buildSet {
         chatController.pendingAttachments.value.forEach { add(it.filePath) }
@@ -372,7 +359,6 @@ class AegonChatApp : Application() {
       ?: "/sdcard/Android/data/${packageName}/files/models"
   }
 
-  /** Frees Chat's model (it loads again with the next message) and pauses a model being prepared. */
   private suspend fun makeRoomForBench(): Boolean {
     idleReleaseJob?.cancel()
     chatController.releaseEngine().join()
@@ -381,7 +367,6 @@ class AegonChatApp : Application() {
     return withTimeoutOrNull(PAUSE_TIMEOUT_MS) { _modelManagerState.first { !it.isTransferActive } } != null
   }
 
-  /** Heavy work would slow a running benchmark down, so it has to wait. Says so and returns true. */
   private fun waitsForBench(): Boolean {
     if (!bench.isRunning) return false
     _modelManagerState.update {
@@ -394,7 +379,6 @@ class AegonChatApp : Application() {
     appScope.launch {
       _modelManagerState.update { it.copy(isScanning = true) }
       val result = withContext(Dispatchers.IO) {
-        // Taking over a model can copy gigabytes, which would slow a benchmark down.
         val adoptedCount = if (adoptExternal && !bench.isRunning) {
           modelStore.adoptExternalModels().adoptedFiles.size
         } else {
@@ -523,7 +507,6 @@ class AegonChatApp : Application() {
     ModelTransferService.startDownload(this, spec)
   }
 
-  /** Retry after a failed download (continues from partial bytes when possible). */
   fun retryFailedTransfer() {
     val state = _modelManagerState.value
     if (state.isTransferActive || waitsForBench()) return
@@ -531,7 +514,6 @@ class AegonChatApp : Application() {
     startDownload(spec)
   }
 
-  /** Gives up on the failed download and removes what was fetched for it. Installed models are kept. */
   fun discardTransfer() {
     val state = _modelManagerState.value
     if (state.isTransferActive) return
@@ -557,7 +539,6 @@ class AegonChatApp : Application() {
     ModelTransferService.pauseTransfer(this)
   }
 
-  /** Stops the active download or import and removes what was fetched. Installed models are kept. */
   fun cancelActiveTransfer() {
     if (_modelManagerState.value.importProgress != null) {
       importJob?.cancel()
@@ -660,7 +641,6 @@ class AegonChatApp : Application() {
               }
             },
           )
-          // Never leave an old drafter attached to a freshly imported model of the same name.
           DrafterStorage.deleteDrafterForModel(target)
           tempFile = null
           target

@@ -96,7 +96,6 @@ class OptionsAndApiOrchestrationTest {
         assertEquals("<__aegon_image__>", AEGON_IMAGE_MARKER)
         assertEquals(AEGON_IMAGE_MARKER, AegonImage.MARKER)
 
-        // 2x1 ARGB pixels: pure red (0xFFFF0000), pure green (0xFF00FF00)
         val img = AegonImage.fromArgbPixels(
             argb = intArrayOf(0xFFFF0000.toInt(), 0xFF00FF00.toInt()),
             width = 2,
@@ -112,7 +111,6 @@ class OptionsAndApiOrchestrationTest {
             img.rgb,
         )
 
-        // Custom padded stride (width=2 -> 6 row bytes, stride=8, height=2 -> min required = 8 + 6 = 14)
         val strided = AegonImage(rgb = ByteArray(14), width = 2, height = 2, stride = 8)
         assertEquals(8, strided.stride)
         assertEquals(strided, AegonImage(rgb = ByteArray(14), width = 2, height = 2, stride = 8))
@@ -198,7 +196,6 @@ class OptionsAndApiOrchestrationTest {
         session.prefill(intArrayOf(1, 2))
         assertEquals(42, session.decodeStep())
 
-        // Verify split 4-byte emoji is assembled cleanly across two raw token callbacks.
         val emojiBytes = "🔥".toByteArray(Charsets.UTF_8)
         fake.scriptedTokens = listOf(
             10 to emojiBytes.copyOfRange(0, 2),
@@ -213,7 +210,6 @@ class OptionsAndApiOrchestrationTest {
         assertFalse(stopped)
         assertEquals(listOf("🔥", "!"), pieces)
 
-        // Verify callback-initiated early stop.
         val earlyPieces = mutableListOf<String>()
         val earlyStopped = session.generate("prompt", maxNewTokens = 16) { _, piece ->
             earlyPieces += piece
@@ -222,7 +218,6 @@ class OptionsAndApiOrchestrationTest {
         assertTrue(earlyStopped)
         assertEquals(listOf("🔥"), earlyPieces)
 
-        // Verify multimodal prefill + generate.
         val image = AegonImage(rgb = ByteArray(12), width = 2, height = 2)
         session.prefillMultimodal("Describe $AEGON_IMAGE_MARKER", listOf(image))
         assertEquals(1, fake.lastMultimodalImageCount)
@@ -241,7 +236,6 @@ class OptionsAndApiOrchestrationTest {
         session.reset()
         assertEquals(1, fake.resetCount)
 
-        // Idempotent close checks.
         session.close()
         session.close()
         assertTrue(session.isClosed)
@@ -257,7 +251,6 @@ class OptionsAndApiOrchestrationTest {
         assertTrue(engine.isClosed)
         assertEquals(1, fake.destroyedEngines)
 
-        // Packer routing.
         AegonPacker.packFileInternal(fake, "/in.gguf", "/out.aegon", AegonPackProfile.Q3_M, null, null)
         assertEquals("pack", fake.lastPackKind)
         AegonPacker.packFileInternal(fake, "/in.gguf", "/out.aegon", AegonPackProfile.Q4, "/mmproj.gguf", null)
@@ -294,19 +287,16 @@ class OptionsAndApiOrchestrationTest {
         worker.start()
         assertTrue(enteredGenerate.await(5, TimeUnit.SECONDS))
 
-        // Calling close() while generate() is active must cancel, mark closed, and NOT destroy yet.
         session.close()
         session.close()
         assertTrue(session.isClosed)
         assertEquals(1, fake.cancelledSessionCount.get())
         assertEquals(0, fake.destroyedSessionCount.get())
 
-        // Any new native call must be rejected once closed.
         try {
             session.decodeStep()
             fail("Expected IllegalStateException after close()")
         } catch (_: IllegalStateException) {
-            // expected
         }
 
         releaseGenerate.countDown()

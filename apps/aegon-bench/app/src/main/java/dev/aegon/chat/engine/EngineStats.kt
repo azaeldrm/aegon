@@ -1,8 +1,5 @@
 package dev.aegon.chat.engine
 
-/**
- * Telemetry snapshot for a generation turn (or cumulative session stats).
- */
 data class EngineStats(
     val activeBackend: Backend,
     val prefillTokens: Int,

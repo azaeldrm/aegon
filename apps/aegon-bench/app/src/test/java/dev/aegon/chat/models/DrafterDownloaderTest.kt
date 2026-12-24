@@ -263,7 +263,6 @@ class DrafterDownloaderTest {
   private fun buildQwenFixture(): QwenFixture {
     val configBytes = """{"model_type":"qwen3_5","hidden_size":16}""".toByteArray(StandardCharsets.UTF_8)
 
-    // Shard 1 has: mtp.a -> NON-MTP tensor in between -> mtp.z
     val mtpA = SyntheticTensor("mtp.a.weight", "BF16", listOf(16, 16), ByteArray(512) { (it * 3 + 1).toByte() })
     val nonMtpBetween = SyntheticTensor("model.layers.0.weight", "BF16", listOf(64, 64), ByteArray(8192) { 0x7A })
     val mtpZ = SyntheticTensor("mtp.z.weight", "BF16", listOf(8, 16), ByteArray(256) { (it * 7 + 5).toByte() })
@@ -272,13 +271,11 @@ class DrafterDownloaderTest {
     val nonMtp1Start = 8L + shard1HeaderLen + mtpA.bytes.size
     val nonMtp1Range = nonMtp1Start until (nonMtp1Start + nonMtpBetween.bytes.size)
 
-    // Shard 2 has: non-mtp before, then mtp.mid (large enough for mid-tensor resume testing)
     val nonMtp2 = SyntheticTensor("model.layers.1.weight", "BF16", listOf(32, 32), ByteArray(2048) { 0x3C })
     val mtpMid = SyntheticTensor("mtp.mid.weight", "BF16", listOf(256, 256), ByteArray(131_072) { ((it * 13 + 9) and 0xFF).toByte() })
     val shard2Bytes = buildSafetensorsFile(listOf(nonMtp2, mtpMid))
     val shard2HeaderLen = ByteBuffer.wrap(shard2Bytes, 0, 8).order(ByteOrder.LITTLE_ENDIAN).long
 
-    // Shard 3 has ONLY non-mtp tensors -> must NEVER be requested.
     val nonMtp3 = SyntheticTensor("model.lm_head.weight", "BF16", listOf(32, 32), ByteArray(2048) { 0x55 })
     val shard3Bytes = buildSafetensorsFile(listOf(nonMtp3))
 
@@ -357,16 +354,13 @@ class DrafterDownloaderTest {
     val stageDir = (result as DrafterDownloadResult.Success).stageDir
     assertTrue(DrafterStorage.isCompleteStagingDir(stageDir, spec))
 
-    // Shard 3 (no mtp.* tensors) must never be requested.
     assertTrue(
       "Non-mtp shard 3 should never be requested, got $requests",
       requests.none { it.first.endsWith(fx.shard3Name) },
     )
 
-    // Every request to shard 1 and shard 2 must be a bounded Range request, and shard 1 requests
-    // must NEVER overlap the non-mtp tensor sandwiched between mtp.a and mtp.z.
     val shard1Ranges = requests.filter { it.first.endsWith(fx.shard1Name) }.map { it.second }
-    assertEquals(4, shard1Ranges.size) // 8-byte len, header, mtp.a, mtp.z
+    assertEquals(4, shard1Ranges.size)
     assertEquals("bytes=0-7", shard1Ranges[0])
     assertEquals("bytes=8-${7L + fx.shard1HeaderLen}", shard1Ranges[1])
     for (rangeHeader in shard1Ranges.drop(2)) {
@@ -378,11 +372,10 @@ class DrafterDownloaderTest {
     }
 
     val shard2Ranges = requests.filter { it.first.endsWith(fx.shard2Name) }.map { it.second }
-    assertEquals(3, shard2Ranges.size) // 8-byte len, header, mtp.mid
+    assertEquals(3, shard2Ranges.size)
     assertEquals("bytes=0-7", shard2Ranges[0])
     assertEquals("bytes=8-${7L + fx.shard2HeaderLen}", shard2Ranges[1])
 
-    // Verify exact output bytes and parsed safetensors contents.
     val assembled = File(stageDir, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).readBytes()
     assertArrayEquals(fx.expectedMtpSafetensors, assembled)
     val parsed = parseSafetensorsFile(assembled)
@@ -413,7 +406,6 @@ class DrafterDownloaderTest {
       }
       val data = files[req.path]!!
       val range = req.header("Range")
-      // Truncate the large mtp.mid tensor in shard 2 on the first download attempt.
       val isShard2Tensor = req.path.endsWith(fx.shard2Name) &&
         range != null &&
         !range.startsWith("bytes=0-7") &&
@@ -440,10 +432,8 @@ class DrafterDownloaderTest {
     assertTrue(DrafterStorage.isCompleteStagingDir(stageDir, spec))
     assertArrayEquals(fx.expectedMtpSafetensors, File(stageDir, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).readBytes())
 
-    // Shard 1 tensors were already finished, so resume must NOT re-request shard 1's mtp tensor ranges.
     val shard1After = requestsAfterInterrupt.filter { it.first.endsWith(fx.shard1Name) }.map { it.second }
     assertEquals(listOf("bytes=0-7", "bytes=8-${7L + fx.shard1HeaderLen}"), shard1After)
-    // Shard 2's tensor request must start 40_000 bytes into mtp.mid (not from the beginning of mtp.mid).
     val shard2TensorRange = requestsAfterInterrupt
       .filter { it.first.endsWith(fx.shard2Name) }
       .last()
@@ -466,7 +456,6 @@ class DrafterDownloaderTest {
     val baseUrl = startServer { req, out ->
       val data = files[req.path]!!
       if (req.path.endsWith(fx.shard1Name)) {
-        // Answer 200 OK instead of 206 Partial Content!
         val bigShard = ByteArray(4 * 1024 * 1024) { 0x11 }
         val headers = "HTTP/1.0 200 OK\r\nContent-Length: ${bigShard.size}\r\n\r\n"
         out.write(headers.toByteArray(StandardCharsets.US_ASCII))
@@ -512,28 +501,24 @@ class DrafterDownloaderTest {
       return newDownloader().download(qwenSpec(baseUrl, fx, id = id), DownloadControl()) {}
     }
 
-    // 1) Absurd header length (100 MiB)
     val hugeLen = ByteArray(64).apply {
       ByteBuffer.wrap(this, 0, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(100L * 1024L * 1024L)
     }
     assertTrue(runWithBrokenShard1(hugeLen, "bad-huge-len") is DrafterDownloadResult.Failed)
 
-    // 2) Header length exceeding shard file size
     val overShardLen = ByteArray(32).apply {
       ByteBuffer.wrap(this, 0, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(1000L)
     }
     assertTrue(runWithBrokenShard1(overShardLen, "bad-over-shard") is DrafterDownloadResult.Failed)
 
-    // 3) Out-of-bounds data_offsets (end > shard length)
     val oobJson = """{"mtp.a.weight":{"dtype":"BF16","shape":[16,16],"data_offsets":[0,512]},"mtp.z.weight":{"dtype":"BF16","shape":[8,16],"data_offsets":[512,768]}}"""
       .toByteArray(StandardCharsets.UTF_8)
-    val oobShard = ByteArray(8 + oobJson.size + 100).apply { // data section only 100 bytes, not 768
+    val oobShard = ByteArray(8 + oobJson.size + 100).apply {
       ByteBuffer.wrap(this, 0, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(oobJson.size.toLong())
       System.arraycopy(oobJson, 0, this, 8, oobJson.size)
     }
     assertTrue(runWithBrokenShard1(oobShard, "bad-oob") is DrafterDownloadResult.Failed)
 
-    // 4) Length mismatch between data_offsets and shape * dtype
     val mismatchJson = """{"mtp.a.weight":{"dtype":"BF16","shape":[16,16],"data_offsets":[0,510]},"mtp.z.weight":{"dtype":"BF16","shape":[8,16],"data_offsets":[510,766]}}"""
       .toByteArray(StandardCharsets.UTF_8)
     val mismatchShard = ByteArray(8 + mismatchJson.size + 2048).apply {
@@ -542,7 +527,6 @@ class DrafterDownloaderTest {
     }
     assertTrue(runWithBrokenShard1(mismatchShard, "bad-len-mismatch") is DrafterDownloadResult.Failed)
 
-    // 5) Malformed JSON in header
     val badJson = "{not valid json!!!".toByteArray(StandardCharsets.UTF_8)
     val badJsonShard = ByteArray(8 + badJson.size + 100).apply {
       ByteBuffer.wrap(this, 0, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(badJson.size.toLong())
@@ -581,7 +565,6 @@ class DrafterDownloaderTest {
 
     val downloader = newDownloader()
 
-    // 1) Success
     val okSpec = gemmaSpec("gemma-ok")
     val okRes = downloader.download(okSpec, DownloadControl()) {}
     assertTrue("Expected Success, got $okRes", okRes is DrafterDownloadResult.Success)
@@ -590,7 +573,6 @@ class DrafterDownloaderTest {
     assertArrayEquals(configBytes, File(okDir, DrafterStorage.CONFIG_FILE_NAME).readBytes())
     assertArrayEquals(weightsBytes, File(okDir, DrafterStorage.GEMMA_WEIGHTS_FILE_NAME).readBytes())
 
-    // 2) Cancel mid-download cleans up staging completely
     val cancelSpec = gemmaSpec("gemma-cancel")
     val cancelControl = DownloadControl()
     val cancelRes = downloader.download(cancelSpec, cancelControl) { p ->
@@ -602,7 +584,6 @@ class DrafterDownloaderTest {
       DrafterStorage.stagingDir(modelsDir, cancelSpec.id).exists(),
     )
 
-    // 3) Pause then resume uses HTTP Range and completes with exact bytes
     ranges.clear()
     val pauseSpec = gemmaSpec("gemma-pause")
     val pauseControl = DownloadControl()
@@ -620,7 +601,6 @@ class DrafterDownloaderTest {
     assertTrue(DrafterStorage.isCompleteStagingDir(pauseStage, pauseSpec))
     assertArrayEquals(weightsBytes, File(pauseStage, DrafterStorage.GEMMA_WEIGHTS_FILE_NAME).readBytes())
     val resumeRequests = ranges.drop(beforeResumeCount)
-    // config.json was already verified, so only model.safetensors should be resumed with a Range header.
     assertEquals(1, resumeRequests.size)
     assertEquals("/gemma/model.safetensors", resumeRequests.single().first)
     assertTrue(resumeRequests.single().second?.startsWith("bytes=") == true)
@@ -638,7 +618,6 @@ class DrafterDownloaderTest {
     assertNotNull(DrafterUrlValidator.validate("https://evilhuggingface.co/AegonInfer/repo/resolve/main/config.json"))
     assertNotNull(DrafterUrlValidator.validate("https://huggingface.co/AegonInfer/../etc/passwd"))
 
-    // ModelUrlValidator stays restricted to .aegon for user-typed links.
     assertTrue(
       ModelUrlValidator.validate("https://huggingface.co/AegonInfer/gemma-4-E2B-it-aegon/resolve/main/drafter/model.safetensors")
         is UrlValidationResult.Invalid,
@@ -740,7 +719,6 @@ class DrafterDownloaderTest {
       requestedPaths,
     )
 
-    // Catalog LFM3-1.7B DSpark URLs pass AegonInfer-only DrafterUrlValidator.
     val catalogDrafter = requireNotNull(ModelCatalog.LFM3_1_7B.drafter)
     assertNull(DrafterUrlValidator.validate(catalogDrafter.repoBaseUrl))
     assertNull(DrafterUrlValidator.validate(catalogDrafter.configUrl))

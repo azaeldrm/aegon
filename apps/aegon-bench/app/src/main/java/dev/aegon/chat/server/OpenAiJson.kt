@@ -4,10 +4,6 @@ import dev.aegon.chat.models.MiniJson
 import dev.aegon.chat.models.MiniJsonException
 import dev.aegon.chat.models.MiniJsonValue
 
-/**
- * Buffers a trailing UTF-16 high surrogate across streamed text chunks so every emitted JSON
- * string encodes to valid UTF-8. Unpaired surrogates are replaced with U+FFFD.
- */
 internal class SurrogateBuffer {
   private var pendingHigh: Char? = null
 
@@ -60,7 +56,6 @@ internal class SurrogateBuffer {
   }
 }
 
-/** OpenAI wire-format decoder and encoder backed by [MiniJson]. */
 internal object OpenAiJson {
   fun decodeChatRequest(json: String): ApiChatRequest {
     val parsed = try {
@@ -287,7 +282,6 @@ internal object OpenAiJson {
     return stringify(MiniJsonValue.Obj(root))
   }
 
-  /** Serializes [value] preserving [MiniJsonValue.Obj] key order. */
   fun stringify(value: MiniJsonValue): String {
     val sb = StringBuilder(128)
     writeValue(value, sb)
