@@ -5,9 +5,9 @@ use aegon_core::dory2::{Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2Region};
 
 use crate::ops::{
     AttnQ8Push, Dory2Bf16GemmPush, Dory2ElemPush, Dory2GdpPush, Dory2NormCondPush,
-    QkNormRopeQ8Push, Qwen4ConvSiluPush, RmsNormBatchPush,
+    Dory2Q4AdapterUpPush, Q4GemmDp4aPush, QkNormRopeQ8Push, Qwen4ConvSiluPush, RmsNormBatchPush,
 };
-use crate::vk::{VkBuf, VkContext};
+use crate::vk::{MatKind, VkBuf, VkContext};
 
 use super::model::{
     DORY2_PREFILL_BATCH, Dory2Mat, Dory2VulkanModel, SlabMat, VkDory2Layer, VkLayerMixer,
@@ -1010,7 +1010,7 @@ impl Dory2VulkanSession {
                 vk.begin_batch()?;
                 vk.dispatch(
                     &vk.p_dory2_norm_cond,
-                    &[&self.act_buf, &m.final_norm_slab],
+                    &[&self.act_buf, &m.final_norm_slab, &m.final_norm_slab],
                     &Dory2NormCondPush {
                         mode: 0,
                         hs: hs_u,
@@ -1022,6 +1022,9 @@ impl Dory2VulkanSession {
                         gamma_off: u32::MAX,
                         beta_off: 0,
                         mix_off: 0,
+                        prev_y_off: u32::MAX,
+                        prev_gate_off: u32::MAX,
+                        extra: 0,
                         eps: m.cfg.rms_norm_eps,
                     },
                     take_u,
@@ -1140,6 +1143,31 @@ impl Dory2VulkanSession {
                         ms.had_log2,
                         &[&ms],
                     )?;
+                    if ms.kind == MatKind::Q4G32
+                        && ms.rows <= 512
+                        && batch >= 8
+                        && vk.p_q4_gemm_f16.is_none()
+                        && let Some(p_dp4a) = &vk.p_q4_gemm_dp4a
+                    {
+                        return vk.dispatch(
+                            p_dp4a,
+                            &[slab, &self.q_buf, &self.m_buf, &self.act_buf],
+                            &Q4GemmDp4aPush {
+                                rows: ms.rows,
+                                cols: ms.cols,
+                                qs_word_off: ms.qs_word_off,
+                                sc_word_off: ms.sc_word_off,
+                                q_uvec4_off: 0,
+                                meta_vec2_off: 0,
+                                y_f32_off: y_off,
+                                batch,
+                                y_row_stride,
+                            },
+                            ms.rows.div_ceil(4).min(65535),
+                            batch.div_ceil(4),
+                            1,
+                        );
+                    }
                     vk.dispatch_mat_gemm(
                         slab,
                         &ms,
@@ -1424,23 +1452,29 @@ impl Dory2VulkanSession {
         cond_row: Option<usize>,
         batch: u32,
         pos0: usize,
-    ) -> Result<(), String> {
+        pending_res: Option<(usize, u32)>,
+    ) -> Result<(usize, u32), String> {
         let m = &self.model;
         let cfg = &m.cfg;
         let vk = &m.vk;
+        let prof = vk.is_profiling();
         let lw = &m.layers[layer_idx];
         let param_slab = &m.slabs[lw.param_slab_idx];
         let hs = cfg.hidden_size;
         let hs_u = hs as u32;
         let rank_u = cfg.adapter_rank as u32;
 
+        let (prev_slab, prev_y_off, prev_gate_off) = match pending_res {
+            Some((ps_idx, pg_off)) => (&m.slabs[ps_idx], self.off_y, pg_off),
+            None => (param_slab, u32::MAX, u32::MAX),
+        };
         let (gamma_off, beta_off) = match (&lw.cond, cond_row) {
             (Some(c), Some(row)) => (c.gamma_f32 + (row * hs) as u32, c.beta_f32 + (row * hs) as u32),
             _ => (u32::MAX, 0),
         };
         vk.dispatch(
             &vk.p_dory2_norm_cond,
-            &[&self.act_buf, param_slab],
+            &[&self.act_buf, param_slab, prev_slab],
             &Dory2NormCondPush {
                 mode: 0,
                 hs: hs_u,
@@ -1452,6 +1486,9 @@ impl Dory2VulkanSession {
                 gamma_off,
                 beta_off,
                 mix_off: 0,
+                prev_y_off,
+                prev_gate_off,
+                extra: 0,
                 eps: cfg.rms_norm_eps,
             },
             batch,
@@ -1459,52 +1496,134 @@ impl Dory2VulkanSession {
             1,
         )?;
         vk.barrier();
+        if prof {
+            vk.prof_mark("norm_cond");
+        }
 
         if let (Some(cond), Some(row)) = (&lw.cond, cond_row) {
-            self.record_linear(cond.down, self.off_x, self.off_ad_down, batch, rank_u)?;
+            if batch == 1
+                && let Dory2Mat::Quant(dn_ms) = cond.down.mat
+                && dn_ms.kind == MatKind::Q4G32
+                && dn_ms.had_log2 == 0
+            {
+                vk.dispatch(
+                    &vk.p_dory2_q4_adapter_up,
+                    &[
+                        &m.slabs[cond.down.slab_idx],
+                        param_slab,
+                        &self.act_buf,
+                        &self.act_buf,
+                    ],
+                    &Dory2Q4AdapterUpPush {
+                        rows: dn_ms.rows,
+                        cols: dn_ms.cols,
+                        qs_word_off: dn_ms.qs_word_off,
+                        sc_word_off: dn_ms.sc_word_off,
+                        gate_off: 0,
+                        ad_off: self.off_x,
+                        x_off: self.off_ad_down,
+                        batch,
+                        x_row_stride: rank_u,
+                        mode: 1,
+                    },
+                    dn_ms.rows,
+                    batch,
+                    1,
+                )?;
+            } else {
+                self.record_linear(cond.down, self.off_x, self.off_ad_down, batch, rank_u)?;
+            }
             vk.barrier();
-            vk.dispatch(
-                &vk.p_dory2_elem,
-                &[&self.act_buf, param_slab],
-                &Dory2ElemPush {
-                    mode: 1,
-                    count: rank_u,
-                    a_off: self.off_ad_down,
-                    b_off: 0,
-                    c_off: 0,
-                    d_off: 0,
-                    p0_off: cond.adapter_gate_f32 + (row * cfg.adapter_rank) as u32,
-                    p1_off: 0,
-                    p2_off: 0,
-                    scalar: 0.0,
-                },
-                rank_u.div_ceil(256),
-                batch,
-                1,
-            )?;
-            vk.barrier();
-            self.record_linear(cond.up, self.off_ad_down, self.off_y, batch, hs_u)?;
-            vk.barrier();
-            vk.dispatch(
-                &vk.p_dory2_elem,
-                &[&self.act_buf, param_slab],
-                &Dory2ElemPush {
-                    mode: 2,
-                    count: hs_u,
-                    a_off: self.off_x,
-                    b_off: self.off_y,
-                    c_off: 0,
-                    d_off: 0,
-                    p0_off: 0,
-                    p1_off: 0,
-                    p2_off: 0,
-                    scalar: 0.0,
-                },
-                hs_u.div_ceil(256),
-                batch,
-                1,
-            )?;
-            vk.barrier();
+            if prof {
+                vk.prof_mark("adapter_down");
+            }
+            let ag_off = cond.adapter_gate_f32 + (row * cfg.adapter_rank) as u32;
+            if batch == 1
+                && let Dory2Mat::Quant(up_ms) = cond.up.mat
+                && up_ms.kind == MatKind::Q4G32
+                && up_ms.had_log2 == 0
+            {
+                vk.dispatch(
+                    &vk.p_dory2_q4_adapter_up,
+                    &[
+                        &m.slabs[cond.up.slab_idx],
+                        param_slab,
+                        &self.act_buf,
+                        &self.act_buf,
+                    ],
+                    &Dory2Q4AdapterUpPush {
+                        rows: up_ms.rows,
+                        cols: up_ms.cols,
+                        qs_word_off: up_ms.qs_word_off,
+                        sc_word_off: up_ms.sc_word_off,
+                        gate_off: ag_off,
+                        ad_off: self.off_ad_down,
+                        x_off: self.off_x,
+                        batch,
+                        x_row_stride: hs_u,
+                        mode: 0,
+                    },
+                    up_ms.rows.div_ceil(8),
+                    batch,
+                    1,
+                )?;
+                vk.barrier();
+                if prof {
+                    vk.prof_mark("adapter_up");
+                }
+            } else {
+                vk.dispatch(
+                    &vk.p_dory2_elem,
+                    &[&self.act_buf, param_slab],
+                    &Dory2ElemPush {
+                        mode: 1,
+                        count: rank_u,
+                        a_off: self.off_ad_down,
+                        b_off: 0,
+                        c_off: 0,
+                        d_off: 0,
+                        p0_off: ag_off,
+                        p1_off: 0,
+                        p2_off: 0,
+                        scalar: 0.0,
+                    },
+                    rank_u.div_ceil(256),
+                    batch,
+                    1,
+                )?;
+                vk.barrier();
+                if prof {
+                    vk.prof_mark("adapter_gate");
+                }
+                self.record_linear(cond.up, self.off_ad_down, self.off_y, batch, hs_u)?;
+                vk.barrier();
+                if prof {
+                    vk.prof_mark("adapter_up");
+                }
+                vk.dispatch(
+                    &vk.p_dory2_elem,
+                    &[&self.act_buf, param_slab],
+                    &Dory2ElemPush {
+                        mode: 2,
+                        count: hs_u,
+                        a_off: self.off_x,
+                        b_off: self.off_y,
+                        c_off: 0,
+                        d_off: 0,
+                        p0_off: 0,
+                        p1_off: 0,
+                        p2_off: 0,
+                        scalar: 0.0,
+                    },
+                    hs_u.div_ceil(256),
+                    batch,
+                    1,
+                )?;
+                vk.barrier();
+                if prof {
+                    vk.prof_mark("adapter_add");
+                }
+            }
         }
 
         let v_idx = cfg.virtual_index(layer_idx, k_loop, self.loops);
@@ -1513,6 +1632,9 @@ impl Dory2VulkanSession {
                 let inter_u = cfg.intermediate_size as u32;
                 self.record_linear(*up, self.off_x, self.off_mlp, batch, inter_u)?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("mlp_up");
+                }
                 vk.dispatch(
                     &vk.p_dory2_elem,
                     &[&self.act_buf, param_slab],
@@ -1533,8 +1655,14 @@ impl Dory2VulkanSession {
                     1,
                 )?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("mlp_relu2");
+                }
                 self.record_linear(*down, self.off_mlp, self.off_y, batch, hs_u)?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("mlp_down");
+                }
             }
             VkLayerMixer::Attention { q, k, v, o } => {
                 let nh = cfg.num_attention_heads as u32;
@@ -1549,6 +1677,9 @@ impl Dory2VulkanSession {
 
                 self.record_qkv(*q, *k, *v, self.off_x, batch)?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("attn_qkv");
+                }
 
                 vk.dispatch(
                     &vk.p_qknorm_rope_q8,
@@ -1583,6 +1714,9 @@ impl Dory2VulkanSession {
                     1,
                 )?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("kv_write");
+                }
 
                 vk.dispatch_attn_q8(
                     &self.act_buf,
@@ -1611,9 +1745,15 @@ impl Dory2VulkanSession {
                     None,
                 )?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("attn");
+                }
 
                 self.record_linear(*o, self.off_attn_out, self.off_y, batch, hs_u)?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("attn_o");
+                }
             }
             VkLayerMixer::Gdp {
                 in_mat,
@@ -1641,6 +1781,9 @@ impl Dory2VulkanSession {
 
                 self.record_linear(*in_mat, self.off_x, self.off_gdp_in, batch, gdp_in_rows)?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("gdp_in");
+                }
 
                 vk.dispatch(
                     &vk.p_qwen4_conv_silu,
@@ -1661,7 +1804,46 @@ impl Dory2VulkanSession {
                     1,
                 )?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("gdp_conv");
+                }
 
+                let kq_prenormed = if batch > 1 {
+                    let writes_u = cfg.gdp_writes as u32;
+                    let v_len = writes_u * vd;
+                    vk.dispatch(
+                        &vk.p_dory2_norm_cond,
+                        &[&self.act_buf, param_slab, param_slab],
+                        &Dory2NormCondPush {
+                            mode: 3,
+                            hs: cfg.gdp_key_dim as u32,
+                            in0_off: self.off_conv,
+                            in1_off: conv_ch,
+                            out0_off: v_len,
+                            out1_off: hk,
+                            w_off: 0,
+                            gamma_off: 0,
+                            beta_off: 0,
+                            mix_off: 0,
+                            prev_y_off: u32::MAX,
+                            prev_gate_off: u32::MAX,
+                            extra: writes_u,
+                            eps: 1e-6,
+                        },
+                        hk,
+                        batch,
+                        1,
+                    )?;
+                    vk.barrier();
+                    if prof {
+                        vk.prof_mark("gdp_kq_norm");
+                    }
+                    1u32
+                } else {
+                    0u32
+                };
+
+                let gdp_tiles = (cfg.gdp_value_dim as u32).div_ceil(8);
                 vk.dispatch(
                     &vk.p_dory2_gdp,
                     &[&self.act_buf, &self.act_buf, param_slab, state_buf, &self.act_buf],
@@ -1680,12 +1862,16 @@ impl Dory2VulkanSession {
                         dt_bias_off: *dt_bias_f32,
                         state_s_off: s_off,
                         y_off: self.off_gdp_out,
+                        kq_prenormed,
                     },
-                    hv,
+                    hv * gdp_tiles,
                     1,
                     1,
                 )?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("gdp_rec");
+                }
 
                 vk.dispatch(
                     &vk.p_rmsnorm_batch,
@@ -1703,13 +1889,32 @@ impl Dory2VulkanSession {
                     1,
                 )?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("gdp_norm");
+                }
 
                 self.record_linear(*out_mat, self.off_gdp_norm, self.off_y, batch, hs_u)?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("gdp_out");
+                }
             }
         }
 
-        if let (Some(cond), Some(row)) = (&lw.cond, cond_row) {
+        let gate_off = match (&lw.cond, cond_row) {
+            (Some(cond), Some(row)) => cond.gate_f32 + (row * hs) as u32,
+            _ => u32::MAX,
+        };
+        Ok((lw.param_slab_idx, gate_off))
+    }
+
+    fn flush_residual(&self, pending: (usize, u32), batch: u32) -> Result<(), String> {
+        let m = &self.model;
+        let vk = &m.vk;
+        let hs_u = m.cfg.hidden_size as u32;
+        let (ps_idx, gate_off) = pending;
+        let param_slab = &m.slabs[ps_idx];
+        if gate_off != u32::MAX {
             vk.dispatch(
                 &vk.p_dory2_elem,
                 &[&self.act_buf, param_slab],
@@ -1720,7 +1925,7 @@ impl Dory2VulkanSession {
                     b_off: self.off_y,
                     c_off: 0,
                     d_off: 0,
-                    p0_off: cond.gate_f32 + (row * hs) as u32,
+                    p0_off: gate_off,
                     p1_off: 0,
                     p2_off: 0,
                     scalar: 0.0,
@@ -1750,7 +1955,6 @@ impl Dory2VulkanSession {
                 1,
             )?;
         }
-        vk.barrier();
         Ok(())
     }
 
@@ -1785,10 +1989,14 @@ impl Dory2VulkanSession {
         let m = &self.model;
         let cfg = &m.cfg;
         let vk = &m.vk;
+        let prof = vk.is_profiling();
         let max_submit_macs = vk.max_submit_macs();
         let mut accum_macs = 0u64;
 
         vk.begin_batch()?;
+        if prof {
+            vk.prof_begin();
+        }
         vk.cmd_copy(
             &self.io_buf,
             self.io_embed_f32 as usize * 4,
@@ -1797,7 +2005,11 @@ impl Dory2VulkanSession {
             b * hs * 4,
         );
         vk.barrier_transfer();
+        if prof {
+            vk.prof_mark("upload");
+        }
 
+        let mut pending_res: Option<(usize, u32)> = None;
         for l in 0..ni {
             let l_macs = dory2_layer_macs(cfg, &m.layers[l], b, pos0);
             if accum_macs > 0 && accum_macs.saturating_add(l_macs) > max_submit_macs {
@@ -1805,58 +2017,87 @@ impl Dory2VulkanSession {
                 accum_macs = 0;
             }
             accum_macs = accum_macs.saturating_add(l_macs);
-            self.record_layer(l, 0, None, b_u, pos0)?;
+            pending_res = Some(self.record_layer(l, 0, None, b_u, pos0, pending_res)?);
         }
-
-        vk.dispatch(
-            &vk.p_dory2_elem,
-            &[&self.act_buf, &m.loop_param_slab],
-            &Dory2ElemPush {
-                mode: 5,
-                count: hs_u,
-                a_off: self.off_h,
-                b_off: self.off_h_in,
-                c_off: self.off_state,
-                d_off: 0,
-                p0_off: 0,
-                p1_off: 0,
-                p2_off: 0,
-                scalar: 0.0,
-            },
-            hs_u.div_ceil(256),
-            b_u,
-            1,
-        )?;
-        vk.barrier();
 
         for k in 0..loops {
             let cond_row = cfg.cond_index(loops, k);
             if k == 0 {
-                vk.dispatch(
-                    &vk.p_dory2_norm_cond,
-                    &[&self.act_buf, &m.loop_param_slab],
-                    &Dory2NormCondPush {
-                        mode: 1,
-                        hs: hs_u,
-                        in0_off: self.off_state,
-                        in1_off: self.off_h_in,
-                        out0_off: self.off_li,
-                        out1_off: self.off_h,
-                        w_off: 0,
-                        gamma_off: 0,
-                        beta_off: 0,
-                        mix_off: 0,
-                        eps: cfg.rms_norm_eps,
-                    },
-                    b_u,
-                    1,
-                    1,
-                )?;
+                if pending_res.is_some() {
+                    vk.dispatch(
+                        &vk.p_dory2_norm_cond,
+                        &[&self.act_buf, &m.loop_param_slab, &m.loop_param_slab],
+                        &Dory2NormCondPush {
+                            mode: 1,
+                            hs: hs_u,
+                            in0_off: self.off_state,
+                            in1_off: self.off_h_in,
+                            out0_off: self.off_li,
+                            out1_off: self.off_h,
+                            w_off: 0,
+                            gamma_off: 0,
+                            beta_off: 0,
+                            mix_off: 0,
+                            prev_y_off: self.off_y,
+                            prev_gate_off: u32::MAX,
+                            extra: 0,
+                            eps: cfg.rms_norm_eps,
+                        },
+                        b_u,
+                        1,
+                        1,
+                    )?;
+                    pending_res = None;
+                } else {
+                    vk.dispatch(
+                        &vk.p_dory2_elem,
+                        &[&self.act_buf, &m.loop_param_slab],
+                        &Dory2ElemPush {
+                            mode: 5,
+                            count: hs_u,
+                            a_off: self.off_h,
+                            b_off: self.off_h_in,
+                            c_off: self.off_state,
+                            d_off: 0,
+                            p0_off: 0,
+                            p1_off: 0,
+                            p2_off: 0,
+                            scalar: 0.0,
+                        },
+                        hs_u.div_ceil(256),
+                        b_u,
+                        1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_dory2_norm_cond,
+                        &[&self.act_buf, &m.loop_param_slab, &m.loop_param_slab],
+                        &Dory2NormCondPush {
+                            mode: 1,
+                            hs: hs_u,
+                            in0_off: self.off_state,
+                            in1_off: self.off_h_in,
+                            out0_off: self.off_li,
+                            out1_off: self.off_h,
+                            w_off: 0,
+                            gamma_off: 0,
+                            beta_off: 0,
+                            mix_off: 0,
+                            prev_y_off: u32::MAX,
+                            prev_gate_off: u32::MAX,
+                            extra: 0,
+                            eps: cfg.rms_norm_eps,
+                        },
+                        b_u,
+                        1,
+                        1,
+                    )?;
+                }
             } else {
                 let row_off = (cond_row * hs) as u32;
                 vk.dispatch(
                     &vk.p_dory2_norm_cond,
-                    &[&self.act_buf, &m.loop_param_slab],
+                    &[&self.act_buf, &m.loop_param_slab, &m.loop_param_slab],
                     &Dory2NormCondPush {
                         mode: 2,
                         hs: hs_u,
@@ -1868,6 +2109,9 @@ impl Dory2VulkanSession {
                         gamma_off: m.entry_gamma_f32 + row_off,
                         beta_off: m.entry_beta_f32 + row_off,
                         mix_off: m.input_mix_f32 + row_off,
+                        prev_y_off: u32::MAX,
+                        prev_gate_off: u32::MAX,
+                        extra: 0,
                         eps: cfg.rms_norm_eps,
                     },
                     b_u,
@@ -1876,6 +2120,9 @@ impl Dory2VulkanSession {
                 )?;
             }
             vk.barrier();
+            if prof {
+                vk.prof_mark("loop_entry");
+            }
 
             for l in ni..ni + nr {
                 let l_macs = dory2_layer_macs(cfg, &m.layers[l], b, pos0);
@@ -1884,7 +2131,7 @@ impl Dory2VulkanSession {
                     accum_macs = 0;
                 }
                 accum_macs = accum_macs.saturating_add(l_macs);
-                self.record_layer(l, k, Some(cond_row), b_u, pos0)?;
+                pending_res = Some(self.record_layer(l, k, Some(cond_row), b_u, pos0, pending_res)?);
             }
 
             let sp_macs = (hs as u64).saturating_mul(hs as u64).saturating_mul(b as u64);
@@ -1893,8 +2140,14 @@ impl Dory2VulkanSession {
                 accum_macs = 0;
             }
             accum_macs = accum_macs.saturating_add(sp_macs);
-            self.record_linear(m.state_proj, self.off_li, self.off_y, b_u, hs_u)?;
+            if let Some(pr) = pending_res.take() {
+                self.flush_residual(pr, b_u)?;
+            }
+            self.record_linear(m.state_proj, self.off_li, self.off_x, b_u, hs_u)?;
             vk.barrier();
+            if prof {
+                vk.prof_mark("state_proj");
+            }
 
             let row_off = (cond_row * hs) as u32;
             vk.dispatch(
@@ -1905,7 +2158,7 @@ impl Dory2VulkanSession {
                     count: hs_u,
                     a_off: self.off_state,
                     b_off: self.off_h,
-                    c_off: self.off_y,
+                    c_off: self.off_x,
                     d_off: 0,
                     p0_off: m.state_proj_bias_f32,
                     p1_off: m.base_alpha_f32,
@@ -1917,6 +2170,9 @@ impl Dory2VulkanSession {
                 1,
             )?;
             vk.barrier();
+            if prof {
+                vk.prof_mark("loop_exit");
+            }
         }
 
         vk.dispatch(
@@ -1939,6 +2195,9 @@ impl Dory2VulkanSession {
             1,
         )?;
         vk.barrier();
+        if prof {
+            vk.prof_mark("loop_exit");
+        }
 
         let out_row = loops - 1;
         for l in ni + nr..cfg.num_layers() {
@@ -1948,11 +2207,18 @@ impl Dory2VulkanSession {
                 accum_macs = 0;
             }
             accum_macs = accum_macs.saturating_add(l_macs);
-            self.record_layer(l, 0, Some(out_row), b_u, pos0)?;
+            pending_res = Some(self.record_layer(l, 0, Some(out_row), b_u, pos0, pending_res)?);
         }
 
         match out_mode {
             HeadOutMode::None => {
+                if let Some(pr) = pending_res.take() {
+                    self.flush_residual(pr, b_u)?;
+                    vk.barrier();
+                    if prof {
+                        vk.prof_mark("residual");
+                    }
+                }
                 vk.submit_and_wait()?;
                 self.pos += b;
                 self.logits_valid = false;
@@ -1964,9 +2230,17 @@ impl Dory2VulkanSession {
                     vk.split_submit()?;
                 }
                 let last_h_off = self.off_h + ((b - 1) * hs) as u32;
+                let (prev_slab, prev_y_off, prev_gate_off) = match pending_res.take() {
+                    Some((ps_idx, pg_off)) => (
+                        &m.slabs[ps_idx],
+                        self.off_y + ((b - 1) * hs) as u32,
+                        pg_off,
+                    ),
+                    None => (&m.final_norm_slab, u32::MAX, u32::MAX),
+                };
                 vk.dispatch(
                     &vk.p_dory2_norm_cond,
-                    &[&self.act_buf, &m.final_norm_slab],
+                    &[&self.act_buf, &m.final_norm_slab, prev_slab],
                     &Dory2NormCondPush {
                         mode: 0,
                         hs: hs_u,
@@ -1978,6 +2252,9 @@ impl Dory2VulkanSession {
                         gamma_off: u32::MAX,
                         beta_off: 0,
                         mix_off: 0,
+                        prev_y_off,
+                        prev_gate_off,
+                        extra: 0,
                         eps: cfg.rms_norm_eps,
                     },
                     1,
@@ -1985,9 +2262,15 @@ impl Dory2VulkanSession {
                     1,
                 )?;
                 vk.barrier();
+                if prof {
+                    vk.prof_mark("lm_norm");
+                }
                 self.record_lm_head_into(self.off_x, &self.logits_dev_buf, 1)?;
                 if matches!(out_mode, HeadOutMode::Argmax) {
                     vk.barrier();
+                    if prof {
+                        vk.prof_mark("lm_head");
+                    }
                     vk.cmd_argmax(
                         &self.logits_dev_buf,
                         &self.argmax_val_buf,
@@ -2000,6 +2283,9 @@ impl Dory2VulkanSession {
                         self.io_id_u32,
                         0.0,
                     )?;
+                    if prof {
+                        vk.prof_mark("argmax");
+                    }
                     vk.submit_and_wait()?;
                     // SAFETY: io_buf is coherent host-visible memory with argmax u32 at io_id_u32.
                     let tok = unsafe { *(self.io_buf.mapped as *const u32).add(self.io_id_u32 as usize) };
@@ -2008,6 +2294,9 @@ impl Dory2VulkanSession {
                     Ok(tok)
                 } else {
                     vk.barrier_transfer();
+                    if prof {
+                        vk.prof_mark("lm_head");
+                    }
                     vk.cmd_copy(
                         &self.logits_dev_buf,
                         0,
@@ -2015,6 +2304,9 @@ impl Dory2VulkanSession {
                         self.io_logits_f32 as usize * 4,
                         vocab * 4,
                     );
+                    if prof {
+                        vk.prof_mark("readback");
+                    }
                     vk.submit_and_wait()?;
                     // SAFETY: io_buf is coherent host-visible memory with vocab f32s at io_logits_f32.
                     unsafe {

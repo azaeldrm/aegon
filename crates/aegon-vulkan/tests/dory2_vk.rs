@@ -938,3 +938,85 @@ fn real_pack_q4_speed_bench() {
         }
     }
 }
+
+#[test]
+#[ignore]
+fn real_pack_q4_profile_k2() {
+    let Some(q4_path) = resolve_file("AEGON_DORY2_Q4_PACK", "scratch/dory2-q4.aegon") else {
+        println!("skipping real_pack_q4_profile_k2: dory2-q4.aegon absent");
+        return;
+    };
+    let vk = Arc::new(VkContext::new_for_bench().expect("VkContext::new_for_bench"));
+    let model = Arc::new(
+        Dory2VulkanModel::load_with_vk(WeightSource::open(&q4_path).unwrap(), 1024, Arc::clone(&vk))
+            .unwrap(),
+    );
+    let mut session =
+        Dory2VulkanSession::with_options(Arc::clone(&model), 1024, 2, Dory2KvMode::PerLoop).unwrap();
+
+    let print_profile = |title: &str, total_ms: f64, mut rows: Vec<(&'static str, f64)>| {
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+        println!("=== PROFILE {title} (total={total_ms:.3} ms) ===");
+        let mut gdp_rec_ms = 0.0f64;
+        let mut gdp_all_ms = 0.0f64;
+        for (name, ms) in &rows {
+            let pct = 100.0 * ms / total_ms.max(1e-9);
+            println!("  {name:<16} {ms:8.3} ms ({pct:5.1}%)");
+            if *name == "gdp_rec" {
+                gdp_rec_ms += *ms;
+            }
+            if matches!(
+                *name,
+                "gdp_in" | "gdp_conv" | "gdp_kq_norm" | "gdp_rec" | "gdp_norm" | "gdp_out"
+            ) {
+                gdp_all_ms += *ms;
+            }
+        }
+        println!(
+            "  [GDP summary] gdp_rec={gdp_rec_ms:.3} ms ({:.1}%), all_gdp={gdp_all_ms:.3} ms ({:.1}%)",
+            100.0 * gdp_rec_ms / total_ms.max(1e-9),
+            100.0 * gdp_all_ms / total_ms.max(1e-9)
+        );
+    };
+
+    let prompt: Vec<u32> = (0..128).map(|i| 100 + ((i * 37) % 10000) as u32).collect();
+    session.prefill_tokens(&prompt).unwrap();
+    let _ = session.forward_token_argmax(100).unwrap();
+
+    let mut dec_totals: Vec<(&'static str, f64)> = Vec::new();
+    let mut dec_total_ms = 0.0f64;
+    let dec_iters = 8usize;
+    let mut tok = 123u32;
+    for _ in 0..dec_iters {
+        tok = session.forward_token_argmax(tok).unwrap();
+        if let Some((tot, rows)) = vk.prof_collect_ms() {
+            dec_total_ms += tot;
+            for (k, v) in rows {
+                if let Some(e) = dec_totals.iter_mut().find(|(n, _)| *n == k) {
+                    e.1 += v;
+                } else {
+                    dec_totals.push((k, v));
+                }
+            }
+        }
+    }
+    dec_total_ms /= dec_iters as f64;
+    for (_, v) in &mut dec_totals {
+        *v /= dec_iters as f64;
+    }
+    print_profile("DECODE K=2 (avg 8 tok)", dec_total_ms, dec_totals);
+
+    session.reset();
+    let split_before = vk.split_submit_count();
+    session.prefill_tokens(&prompt).unwrap();
+    let split_after = vk.split_submit_count();
+    if let Some((tot, rows)) = vk.prof_collect_ms() {
+        println!(
+            "prefill 128 splits={} has_f16={} has_dp4a={}",
+            split_after - split_before,
+            vk.has_f16,
+            vk.has_dp4a
+        );
+        print_profile("PREFILL 128 K=2", tot, rows);
+    }
+}

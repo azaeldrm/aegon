@@ -127,6 +127,7 @@ pub struct VkContext {
     pub p_dory2_norm_cond: VkPipelineObj,
     pub p_dory2_elem: VkPipelineObj,
     pub p_dory2_bf16_gemm: VkPipelineObj,
+    pub p_dory2_q4_adapter_up: VkPipelineObj,
     pub p_moe_q4_glu: [VkPipelineObj; 2],
     pub p_moe_q4_down: [VkPipelineObj; 2],
     pub p_moe_q3_glu: [VkPipelineObj; 2],
@@ -332,6 +333,7 @@ impl Drop for VkContext {
                 &self.p_dory2_norm_cond,
                 &self.p_dory2_elem,
                 &self.p_dory2_bf16_gemm,
+                &self.p_dory2_q4_adapter_up,
             ] {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 if p.owns_layout {

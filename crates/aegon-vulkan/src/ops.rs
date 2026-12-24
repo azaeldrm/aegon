@@ -1008,6 +1008,7 @@ pub struct Dory2GdpPush {
     pub dt_bias_off: u32,
     pub state_s_off: u32,
     pub y_off: u32,
+    pub kq_prenormed: u32,
 }
 
 #[repr(C)]
@@ -1023,6 +1024,9 @@ pub struct Dory2NormCondPush {
     pub gamma_off: u32,
     pub beta_off: u32,
     pub mix_off: u32,
+    pub prev_y_off: u32,
+    pub prev_gate_off: u32,
+    pub extra: u32,
     pub eps: f32,
 }
 
@@ -1051,6 +1055,21 @@ pub struct Dory2Bf16GemmPush {
     pub y_f32_off: u32,
     pub batch: u32,
     pub y_row_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Dory2Q4AdapterUpPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub gate_off: u32,
+    pub ad_off: u32,
+    pub x_off: u32,
+    pub batch: u32,
+    pub x_row_stride: u32,
+    pub mode: u32,
 }
 
 const _: () = {
@@ -1128,10 +1147,11 @@ const _: () = {
     check_push::<MtpTopkPush>(16);
     check_push::<MtpCandHeadPush>(40);
     check_push::<MtpArgmaxProbPush>(28);
-    check_push::<Dory2GdpPush>(56);
-    check_push::<Dory2NormCondPush>(44);
+    check_push::<Dory2GdpPush>(60);
+    check_push::<Dory2NormCondPush>(56);
     check_push::<Dory2ElemPush>(40);
     check_push::<Dory2Bf16GemmPush>(28);
+    check_push::<Dory2Q4AdapterUpPush>(40);
 };
 
 #[derive(Clone, Copy, Default)]

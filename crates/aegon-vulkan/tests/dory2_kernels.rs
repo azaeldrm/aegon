@@ -294,6 +294,37 @@ fn run_gpu_gdp_chunks(
         )
         .unwrap();
         vk.barrier();
+        let kq_prenormed = if b > 1 {
+            let v_len = (writes * vd) as u32;
+            vk.dispatch(
+                &vk.p_dory2_norm_cond,
+                &[&act_buf, &param_buf, &param_buf],
+                &Dory2NormCondPush {
+                    mode: 3,
+                    hs: dk as u32,
+                    in0_off: conv_off,
+                    in1_off: conv_ch as u32,
+                    out0_off: v_len,
+                    out1_off: hk as u32,
+                    w_off: 0,
+                    gamma_off: 0,
+                    beta_off: 0,
+                    mix_off: 0,
+                    prev_y_off: u32::MAX,
+                    prev_gate_off: u32::MAX,
+                    extra: writes as u32,
+                    eps: 1e-6,
+                },
+                hk as u32,
+                b as u32,
+                1,
+            )
+            .unwrap();
+            vk.barrier();
+            1u32
+        } else {
+            0u32
+        };
         vk.dispatch(
             &vk.p_dory2_gdp,
             &[&act_buf, &act_buf, &param_buf, &state_buf, &act_buf],
@@ -312,8 +343,9 @@ fn run_gpu_gdp_chunks(
                 dt_bias_off,
                 state_s_off: s_off,
                 y_off: gdp_out_off,
+                kq_prenormed,
             },
-            hv as u32,
+            (hv * dv.div_ceil(8)) as u32,
             1,
             1,
         )
@@ -632,7 +664,7 @@ fn dory2_norm_cond_elem_and_bf16_gemm_match_cpu() {
     vk.begin_batch().unwrap();
     vk.dispatch(
         &vk.p_dory2_norm_cond,
-        &[&act_buf, &param_buf],
+        &[&act_buf, &param_buf, &param_buf],
         &Dory2NormCondPush {
             mode: 2,
             hs: hs as u32,
@@ -644,6 +676,9 @@ fn dory2_norm_cond_elem_and_bf16_gemm_match_cpu() {
             gamma_off: g_off,
             beta_off: b_off,
             mix_off: m_off,
+            prev_y_off: u32::MAX,
+            prev_gate_off: u32::MAX,
+            extra: 0,
             eps,
         },
         batch as u32,

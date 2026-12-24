@@ -97,3 +97,4 @@ pub(super) const SPV_DORY2_GDP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), 
 pub(super) const SPV_DORY2_NORM_COND: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_dory2_norm_cond.spv"));
 pub(super) const SPV_DORY2_ELEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_dory2_elem.spv"));
 pub(super) const SPV_DORY2_BF16_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_dory2_bf16_gemm.spv"));
+pub(super) const SPV_DORY2_Q4_ADAPTER_UP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_dory2_q4_adapter_up.spv"));

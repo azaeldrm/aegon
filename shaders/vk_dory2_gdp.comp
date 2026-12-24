@@ -1,11 +1,11 @@
 #version 450
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer ConvBuf  { float conv_out[]; };
+layout(std430, set = 0, binding = 0) readonly buffer ConvBuf  { vec4 conv4[]; };
 layout(std430, set = 0, binding = 1) readonly buffer InBuf    { float gdp_in[]; };
 layout(std430, set = 0, binding = 2) readonly buffer ParamBuf { float params[]; };
-layout(std430, set = 0, binding = 3) buffer StateBuf          { float state[]; };
+layout(std430, set = 0, binding = 3) buffer StateBuf          { vec4 state4[]; };
 layout(std430, set = 0, binding = 4) writeonly buffer OutBuf  { float y_out[]; };
 
 layout(push_constant) uniform Push {
@@ -23,181 +23,321 @@ layout(push_constant) uniform Push {
     uint dt_bias_off;
     uint state_s_off;
     uint y_off;
+    uint kq_prenormed;
 } pc;
 
-shared float s_k[4][64];
-shared float s_q[64];
-shared float s_red[256];
+shared vec4 s_kq[5][16];
+shared vec4 s_p[2][64];
+shared vec4 s_g0[2][8];
+shared vec2 s_g1[2][8];
+shared vec4 s_ab[2];
+shared float s_red[2][64];
+
+float sum8_f(uint b, uint base) {
+    return ((s_red[b][base + 0u] + s_red[b][base + 1u])
+          + (s_red[b][base + 2u] + s_red[b][base + 3u]))
+         + ((s_red[b][base + 4u] + s_red[b][base + 5u])
+          + (s_red[b][base + 6u] + s_red[b][base + 7u]));
+}
+
+vec4 sum8_v4(uint b, uint base) {
+    return ((s_p[b][base + 0u] + s_p[b][base + 1u])
+          + (s_p[b][base + 2u] + s_p[b][base + 3u]))
+         + ((s_p[b][base + 4u] + s_p[b][base + 5u])
+          + (s_p[b][base + 6u] + s_p[b][base + 7u]));
+}
+
+vec4 sum8_g0(uint b) {
+    return ((s_g0[b][0u] + s_g0[b][1u]) + (s_g0[b][2u] + s_g0[b][3u]))
+         + ((s_g0[b][4u] + s_g0[b][5u]) + (s_g0[b][6u] + s_g0[b][7u]));
+}
+
+vec2 sum8_g1(uint b) {
+    return ((s_g1[b][0u] + s_g1[b][1u]) + (s_g1[b][2u] + s_g1[b][3u]))
+         + ((s_g1[b][4u] + s_g1[b][5u]) + (s_g1[b][6u] + s_g1[b][7u]));
+}
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint h = gl_WorkGroupID.x;
+    uint tiles_per_head = (pc.d_v + 7u) >> 3u;
+    uint h = gl_WorkGroupID.x / tiles_per_head;
     if (h >= pc.n_vh) return;
+    uint tile = gl_WorkGroupID.x % tiles_per_head;
 
     uint d_v = pc.d_v;
     uint d_k = pc.d_k;
+    uint dk4 = d_k >> 2u;
     uint writes = pc.writes;
     uint ratio = pc.n_vh / pc.n_kh;
     uint kh = h / ratio;
     uint vd = pc.n_vh * d_v;
     uint kd = pc.n_kh * d_k;
+    uint kd4 = kd >> 2u;
     uint v_len = writes * vd;
-    uint k_len = writes * kd;
-    uint conv_ch = v_len + k_len + kd;
-    uint s_head = pc.state_s_off + h * d_v * d_k;
+    uint v_len4 = v_len >> 2u;
+    uint k_len4 = writes * kd4;
+    uint conv_ch = v_len + writes * kd + kd;
+    uint conv_stride4 = pc.conv_stride >> 2u;
+    uint conv_off4 = pc.conv_off >> 2u;
+
+    uint r_loc = lid >> 3u;
+    uint lane = lid & 7u;
+    uint r = tile * 8u + r_loc;
+    uint row_base = r_loc << 3u;
+
+    uint s_head4 = (pc.state_s_off + h * d_v * d_k) >> 2u;
+    uint s_row4 = s_head4 + r * dk4;
+    vec4 sr0 = (r < d_v && lane < dk4) ? state4[s_row4 + lane] : vec4(0.0);
+    vec4 sr1 = (r < d_v && (lane + 8u) < dk4) ? state4[s_row4 + lane + 8u] : vec4(0.0);
 
     float neg_exp_a_log = -exp(params[pc.a_log_off + h]);
     float dt_bias_h = params[pc.dt_bias_off + h];
     float inv_sqrt_dk = 1.0 / sqrt(float(d_k));
 
-    uint r = lid >> 3u;
-    uint lane = lid & 7u;
-    float sr[8];
-    for (uint i = 0u; i < 8u; i++) {
-        uint c = lane + (i << 3u);
-        sr[i] = (r < d_v && c < d_k) ? state[s_head + r * d_k + c] : 0.0;
-    }
+    uint vec_id = lid >> 4u;
+    uint c4 = lid & 15u;
+    uint v_slice = vec_id << 4u;
+    bool pre = (pc.kq_prenormed != 0u);
+    uint buf_id = 0u;
 
-    uint vec_id = lid >> 6u;
-    uint kc = lid & 63u;
-    uint slice_base = vec_id << 6u;
+    if (writes == 3u) {
+        bool l0 = (lane < dk4);
+        bool l1 = ((lane + 8u) < dk4);
+        for (uint t = 0u; t < pc.batch; t++) {
+            uint cbase4 = conv_off4 + t * conv_stride4;
+            uint ibase = pc.in_off + t * pc.in_stride;
+            uint kq_base4 = cbase4 + v_len4 + kh * dk4;
 
-    for (uint t = 0u; t < pc.batch; t++) {
-        uint cbase = pc.conv_off + t * pc.conv_stride;
-        uint ibase = pc.in_off + t * pc.in_stride;
+            vec4 k0_0, k0_1, k1_0, k1_1, k2_0, k2_1, q_0, q_1;
+            if (pre) {
+                k0_0 = l0 ? conv4[kq_base4 + lane] : vec4(0.0);
+                k0_1 = l1 ? conv4[kq_base4 + lane + 8u] : vec4(0.0);
+                k1_0 = l0 ? conv4[kq_base4 + kd4 + lane] : vec4(0.0);
+                k1_1 = l1 ? conv4[kq_base4 + kd4 + lane + 8u] : vec4(0.0);
+                k2_0 = l0 ? conv4[kq_base4 + 2u * kd4 + lane] : vec4(0.0);
+                k2_1 = l1 ? conv4[kq_base4 + 2u * kd4 + lane + 8u] : vec4(0.0);
+                q_0  = l0 ? conv4[kq_base4 + 3u * kd4 + lane] : vec4(0.0);
+                q_1  = l1 ? conv4[kq_base4 + 3u * kd4 + lane + 8u] : vec4(0.0);
+            } else {
+                if (t > 0u) barrier();
+                vec4 kv = (c4 < dk4) ? conv4[kq_base4 + vec_id * kd4 + c4] : vec4(0.0);
+                s_red[0][lid] = dot(kv, kv);
+                barrier();
+                float ss = ((s_red[0][v_slice + 0u] + s_red[0][v_slice + 1u])
+                          + (s_red[0][v_slice + 2u] + s_red[0][v_slice + 3u]))
+                         + ((s_red[0][v_slice + 4u] + s_red[0][v_slice + 5u])
+                          + (s_red[0][v_slice + 6u] + s_red[0][v_slice + 7u]))
+                         + ((s_red[0][v_slice + 8u] + s_red[0][v_slice + 9u])
+                          + (s_red[0][v_slice + 10u] + s_red[0][v_slice + 11u]))
+                         + ((s_red[0][v_slice + 12u] + s_red[0][v_slice + 13u])
+                          + (s_red[0][v_slice + 14u] + s_red[0][v_slice + 15u]));
+                float inv = 1.0 / sqrt(ss + 1e-6);
+                if (vec_id == 3u) inv *= inv_sqrt_dk;
+                s_kq[vec_id][c4] = kv * inv;
+                barrier();
+                buf_id = 0u;
+                k0_0 = s_kq[0][lane]; k0_1 = s_kq[0][lane + 8u];
+                k1_0 = s_kq[1][lane]; k1_1 = s_kq[1][lane + 8u];
+                k2_0 = s_kq[2][lane]; k2_1 = s_kq[2][lane + 8u];
+                q_0  = s_kq[3][lane]; q_1  = s_kq[3][lane + 8u];
+            }
 
-        if (writes <= 3u) {
-            float val = 0.0;
-            if (kc < d_k) {
-                if (vec_id < writes) {
-                    val = conv_out[cbase + v_len + vec_id * kd + kh * d_k + kc];
-                } else if (vec_id == 3u) {
-                    val = conv_out[cbase + v_len + k_len + kh * d_k + kc];
+            uint cbase = cbase4 << 2u;
+            uint v0_idx = cbase + h * d_v + r;
+            uint v1_idx = v0_idx + vd;
+            uint v2_idx = v1_idx + vd;
+            float v0 = (r < d_v) ? conv4[v0_idx >> 2u][v0_idx & 3u] : 0.0;
+            float v1 = (r < d_v) ? conv4[v1_idx >> 2u][v1_idx & 3u] : 0.0;
+            float v2 = (r < d_v) ? conv4[v2_idx >> 2u][v2_idx & 3u] : 0.0;
+            float z_val = (lane == 0u && r < d_v) ? gdp_in[ibase + conv_ch + h * d_v + r] : 0.0;
+
+            s_p[buf_id][lid] = vec4(
+                dot(sr0, k0_0) + dot(sr1, k0_1),
+                dot(sr0, k1_0) + dot(sr1, k1_1),
+                dot(sr0, k2_0) + dot(sr1, k2_1),
+                dot(sr0, q_0)  + dot(sr1, q_1)
+            );
+            if (r_loc == 0u) {
+                s_g0[buf_id][lane] = vec4(
+                    dot(k0_0, k1_0) + dot(k0_1, k1_1),
+                    dot(k0_0, k2_0) + dot(k0_1, k2_1),
+                    dot(k1_0, k2_0) + dot(k1_1, k2_1),
+                    dot(k0_0, q_0)  + dot(k0_1, q_1)
+                );
+            } else if (r_loc == 1u) {
+                s_g1[buf_id][lane] = vec2(
+                    dot(k1_0, q_0) + dot(k1_1, q_1),
+                    dot(k2_0, q_0) + dot(k2_1, q_1)
+                );
+            } else if (lid == 16u) {
+                float a_val = gdp_in[ibase + conv_ch + vd + 3u * pc.n_vh + h];
+                float dt = a_val + dt_bias_h;
+                float sp = (dt > 20.0) ? dt : ((dt < -20.0) ? exp(dt) : log(1.0 + exp(dt)));
+                float dec = exp(neg_exp_a_log * sp);
+                float b0 = gdp_in[ibase + conv_ch + vd + h];
+                float b1 = gdp_in[ibase + conv_ch + vd + pc.n_vh + h];
+                float b2 = gdp_in[ibase + conv_ch + vd + 2u * pc.n_vh + h];
+                s_ab[buf_id] = vec4(
+                    dec,
+                    1.0 / (1.0 + exp(-clamp(b0, -80.0, 80.0))),
+                    1.0 / (1.0 + exp(-clamp(b1, -80.0, 80.0))),
+                    1.0 / (1.0 + exp(-clamp(b2, -80.0, 80.0)))
+                );
+            }
+            barrier();
+
+            vec4 p = sum8_v4(buf_id, row_base);
+            vec4 g0 = sum8_g0(buf_id);
+            vec2 g1 = sum8_g1(buf_id);
+            vec4 ab = s_ab[buf_id];
+            buf_id ^= 1u;
+
+            float decay = ab.x;
+            float d0 = (v0 - decay * p.x) * ab.y;
+            float d1 = (v1 - (decay * p.y + d0 * g0.x)) * ab.z;
+            float d2 = (v2 - (decay * p.z + d0 * g0.y + d1 * g0.z)) * ab.w;
+
+            sr0 = sr0 * decay + d0 * k0_0 + d1 * k1_0 + d2 * k2_0;
+            sr1 = sr1 * decay + d0 * k0_1 + d1 * k1_1 + d2 * k2_1;
+
+            if (lane == 0u && r < d_v) {
+                float tot = decay * p.w + d0 * g0.w + d1 * g1.x + d2 * g1.y;
+                float sig = 1.0 / (1.0 + exp(-clamp(z_val, -80.0, 80.0)));
+                y_out[pc.y_off + t * vd + h * d_v + r] = tot * (z_val * sig);
+            }
+        }
+    } else {
+        for (uint t = 0u; t < pc.batch; t++) {
+            uint cbase4 = conv_off4 + t * conv_stride4;
+            uint ibase = pc.in_off + t * pc.in_stride;
+            uint kq_base4 = cbase4 + v_len4 + kh * dk4;
+
+            vec4 k0;
+            vec4 k1;
+            if (pre) {
+                k0 = (lane < dk4) ? conv4[kq_base4 + lane] : vec4(0.0);
+                k1 = ((lane + 8u) < dk4) ? conv4[kq_base4 + lane + 8u] : vec4(0.0);
+            } else {
+                if (t > 0u) barrier();
+                if (writes <= 3u) {
+                    vec4 kv = vec4(0.0);
+                    if (c4 < dk4) {
+                        if (vec_id < writes) {
+                            kv = conv4[kq_base4 + vec_id * kd4 + c4];
+                        } else if (vec_id == 3u) {
+                            kv = conv4[kq_base4 + k_len4 + c4];
+                        }
+                    }
+                    s_red[0][lid] = dot(kv, kv);
+                    barrier();
+                    float ss = ((s_red[0][v_slice + 0u] + s_red[0][v_slice + 1u])
+                              + (s_red[0][v_slice + 2u] + s_red[0][v_slice + 3u]))
+                             + ((s_red[0][v_slice + 4u] + s_red[0][v_slice + 5u])
+                              + (s_red[0][v_slice + 6u] + s_red[0][v_slice + 7u]))
+                             + ((s_red[0][v_slice + 8u] + s_red[0][v_slice + 9u])
+                              + (s_red[0][v_slice + 10u] + s_red[0][v_slice + 11u]))
+                             + ((s_red[0][v_slice + 12u] + s_red[0][v_slice + 13u])
+                              + (s_red[0][v_slice + 14u] + s_red[0][v_slice + 15u]));
+                    float inv = 1.0 / sqrt(ss + 1e-6);
+                    if (vec_id < writes) {
+                        s_kq[vec_id][c4] = kv * inv;
+                    } else if (vec_id == 3u) {
+                        s_kq[writes][c4] = kv * (inv * inv_sqrt_dk);
+                    }
+                    barrier();
+                } else {
+                    vec4 kv = (c4 < dk4) ? conv4[kq_base4 + vec_id * kd4 + c4] : vec4(0.0);
+                    s_red[0][lid] = dot(kv, kv);
+                    barrier();
+                    float ss = ((s_red[0][v_slice + 0u] + s_red[0][v_slice + 1u])
+                              + (s_red[0][v_slice + 2u] + s_red[0][v_slice + 3u]))
+                             + ((s_red[0][v_slice + 4u] + s_red[0][v_slice + 5u])
+                              + (s_red[0][v_slice + 6u] + s_red[0][v_slice + 7u]))
+                             + ((s_red[0][v_slice + 8u] + s_red[0][v_slice + 9u])
+                              + (s_red[0][v_slice + 10u] + s_red[0][v_slice + 11u]))
+                             + ((s_red[0][v_slice + 12u] + s_red[0][v_slice + 13u])
+                              + (s_red[0][v_slice + 14u] + s_red[0][v_slice + 15u]));
+                    s_kq[vec_id][c4] = kv * (1.0 / sqrt(ss + 1e-6));
+                    barrier();
+
+                    vec4 qv = (lid < dk4) ? conv4[kq_base4 + k_len4 + lid] : vec4(0.0);
+                    if (lid < 16u) s_red[0][lid] = dot(qv, qv);
+                    barrier();
+                    if (lid < 16u) {
+                        float qss = ((s_red[0][0] + s_red[0][1]) + (s_red[0][2] + s_red[0][3]))
+                                  + ((s_red[0][4] + s_red[0][5]) + (s_red[0][6] + s_red[0][7]))
+                                  + ((s_red[0][8] + s_red[0][9]) + (s_red[0][10] + s_red[0][11]))
+                                  + ((s_red[0][12] + s_red[0][13]) + (s_red[0][14] + s_red[0][15]));
+                        s_kq[writes][lid] = qv * ((1.0 / sqrt(qss + 1e-6)) * inv_sqrt_dk);
+                    }
+                    barrier();
+                }
+                buf_id = 0u;
+                k0 = s_kq[0][lane];
+                k1 = s_kq[0][lane + 8u];
+            }
+
+            float a_val = gdp_in[ibase + conv_ch + vd + writes * pc.n_vh + h];
+            float dt = a_val + dt_bias_h;
+            float sp = (dt > 20.0) ? dt : ((dt < -20.0) ? exp(dt) : log(1.0 + exp(dt)));
+            float decay = exp(neg_exp_a_log * sp);
+
+            s_red[buf_id][lid] = dot(sr0, k0) + dot(sr1, k1);
+            barrier();
+            float pred = sum8_f(buf_id, row_base) * decay;
+            buf_id ^= 1u;
+
+            float b0 = gdp_in[ibase + conv_ch + vd + h];
+            float beta = 1.0 / (1.0 + exp(-clamp(b0, -80.0, 80.0)));
+            uint v_idx0 = (cbase4 << 2u) + h * d_v + r;
+            float v_val = (r < d_v) ? conv4[v_idx0 >> 2u][v_idx0 & 3u] : 0.0;
+            float d = (v_val - pred) * beta;
+
+            for (uint s = 0u; s < writes; s++) {
+                uint nxt = s + 1u;
+                vec4 n0;
+                vec4 n1;
+                if (pre) {
+                    uint nbase4 = kq_base4 + nxt * kd4;
+                    n0 = (lane < dk4) ? conv4[nbase4 + lane] : vec4(0.0);
+                    n1 = ((lane + 8u) < dk4) ? conv4[nbase4 + lane + 8u] : vec4(0.0);
+                } else {
+                    n0 = s_kq[nxt][lane];
+                    n1 = s_kq[nxt][lane + 8u];
+                }
+
+                if (s == 0u) {
+                    sr0 = sr0 * decay + d * k0;
+                    sr1 = sr1 * decay + d * k1;
+                } else {
+                    sr0 += d * k0;
+                    sr1 += d * k1;
+                }
+
+                s_red[buf_id][lid] = dot(sr0, n0) + dot(sr1, n1);
+                barrier();
+                float tot = sum8_f(buf_id, row_base);
+                buf_id ^= 1u;
+
+                if (nxt < writes) {
+                    float bs = gdp_in[ibase + conv_ch + vd + nxt * pc.n_vh + h];
+                    float betas = 1.0 / (1.0 + exp(-clamp(bs, -80.0, 80.0)));
+                    uint vs_idx = (cbase4 << 2u) + nxt * vd + h * d_v + r;
+                    float vs = (r < d_v) ? conv4[vs_idx >> 2u][vs_idx & 3u] : 0.0;
+                    d = (vs - tot) * betas;
+                    k0 = n0;
+                    k1 = n1;
+                } else if (lane == 0u && r < d_v) {
+                    float z_val = gdp_in[ibase + conv_ch + h * d_v + r];
+                    float sig = 1.0 / (1.0 + exp(-clamp(z_val, -80.0, 80.0)));
+                    y_out[pc.y_off + t * vd + h * d_v + r] = tot * (z_val * sig);
                 }
             }
-            s_red[lid] = val * val;
-            barrier();
-            if (kc < 32u) s_red[lid] += s_red[lid + 32u];
-            barrier();
-            if (kc < 16u) s_red[lid] += s_red[lid + 16u];
-            barrier();
-            if (kc < 8u) s_red[lid] += s_red[lid + 8u];
-            barrier();
-            if (kc < 4u) s_red[lid] += s_red[lid + 4u];
-            barrier();
-            if (kc < 2u) s_red[lid] += s_red[lid + 2u];
-            barrier();
-            if (kc < 1u) s_red[lid] += s_red[lid + 1u];
-            barrier();
-            float inv = 1.0 / sqrt(s_red[slice_base] + 1e-6);
-            if (vec_id < writes) {
-                s_k[vec_id][kc] = val * inv;
-            } else if (vec_id == 3u) {
-                s_q[kc] = val * inv * inv_sqrt_dk;
-            }
-            barrier();
-        } else {
-            float val = (kc < d_k) ? conv_out[cbase + v_len + vec_id * kd + kh * d_k + kc] : 0.0;
-            s_red[lid] = val * val;
-            barrier();
-            if (kc < 32u) s_red[lid] += s_red[lid + 32u];
-            barrier();
-            if (kc < 16u) s_red[lid] += s_red[lid + 16u];
-            barrier();
-            if (kc < 8u) s_red[lid] += s_red[lid + 8u];
-            barrier();
-            if (kc < 4u) s_red[lid] += s_red[lid + 4u];
-            barrier();
-            if (kc < 2u) s_red[lid] += s_red[lid + 2u];
-            barrier();
-            if (kc < 1u) s_red[lid] += s_red[lid + 1u];
-            barrier();
-            float inv = 1.0 / sqrt(s_red[slice_base] + 1e-6);
-            s_k[vec_id][kc] = val * inv;
-            barrier();
-
-            float qval = (lid < d_k) ? conv_out[cbase + v_len + k_len + kh * d_k + lid] : 0.0;
-            s_red[lid] = qval * qval;
-            barrier();
-            if (lid < 32u) s_red[lid] += s_red[lid + 32u];
-            barrier();
-            if (lid < 16u) s_red[lid] += s_red[lid + 16u];
-            barrier();
-            if (lid < 8u) s_red[lid] += s_red[lid + 8u];
-            barrier();
-            if (lid < 4u) s_red[lid] += s_red[lid + 4u];
-            barrier();
-            if (lid < 2u) s_red[lid] += s_red[lid + 2u];
-            barrier();
-            if (lid < 1u) s_red[lid] += s_red[lid + 1u];
-            barrier();
-            if (lid < 64u) {
-                float qinv = (1.0 / sqrt(s_red[0] + 1e-6)) * inv_sqrt_dk;
-                s_q[lid] = qval * qinv;
-            }
-            barrier();
         }
-
-        float a_val = gdp_in[ibase + conv_ch + vd + writes * pc.n_vh + h];
-        float dt = a_val + dt_bias_h;
-        float sp = (dt > 20.0) ? dt : ((dt < -20.0) ? exp(dt) : log(1.0 + exp(dt)));
-        float decay = exp(neg_exp_a_log * sp);
-        for (uint i = 0u; i < 8u; i++) {
-            sr[i] *= decay;
-        }
-
-        for (uint s = 0u; s < writes; s++) {
-            float part = 0.0;
-            for (uint i = 0u; i < 8u; i++) {
-                uint c = lane + (i << 3u);
-                part += sr[i] * s_k[s][c];
-            }
-            s_red[lid] = part;
-            barrier();
-            if (lane < 4u) s_red[lid] += s_red[lid + 4u];
-            barrier();
-            if (lane < 2u) s_red[lid] += s_red[lid + 2u];
-            barrier();
-            if (lane == 0u) s_red[lid] += s_red[lid + 1u];
-            barrier();
-            if (r < d_v) {
-                float pred = s_red[r << 3u];
-                float b_val = gdp_in[ibase + conv_ch + vd + s * pc.n_vh + h];
-                float beta = 1.0 / (1.0 + exp(-clamp(b_val, -80.0, 80.0)));
-                float v_val = conv_out[cbase + s * vd + h * d_v + r];
-                float d = (v_val - pred) * beta;
-                for (uint i = 0u; i < 8u; i++) {
-                    uint c = lane + (i << 3u);
-                    sr[i] += d * s_k[s][c];
-                }
-            }
-            barrier();
-        }
-
-        float opart = 0.0;
-        for (uint i = 0u; i < 8u; i++) {
-            uint c = lane + (i << 3u);
-            opart += sr[i] * s_q[c];
-        }
-        s_red[lid] = opart;
-        barrier();
-        if (lane < 4u) s_red[lid] += s_red[lid + 4u];
-        barrier();
-        if (lane < 2u) s_red[lid] += s_red[lid + 2u];
-        barrier();
-        if (lane == 0u && r < d_v) {
-            float o_val = s_red[lid] + s_red[lid + 1u];
-            float z_val = gdp_in[ibase + conv_ch + h * d_v + r];
-            float sig = 1.0 / (1.0 + exp(-clamp(z_val, -80.0, 80.0)));
-            y_out[pc.y_off + t * vd + h * d_v + r] = o_val * (z_val * sig);
-        }
-        barrier();
     }
 
-    for (uint i = 0u; i < 8u; i++) {
-        uint c = lane + (i << 3u);
-        if (r < d_v && c < d_k) {
-            state[s_head + r * d_k + c] = sr[i];
-        }
+    if (r < d_v) {
+        if (lane < dk4) state4[s_row4 + lane] = sr0;
+        if ((lane + 8u) < dk4) state4[s_row4 + lane + 8u] = sr1;
     }
 }

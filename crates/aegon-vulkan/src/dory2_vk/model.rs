@@ -12,7 +12,7 @@ use crate::vk::{
     push_matrix_auto, vk_device_shares_system_ram,
 };
 
-pub(crate) const DORY2_PREFILL_BATCH: usize = 128;
+pub(crate) const DORY2_PREFILL_BATCH: usize = 256;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Dory2Mat {
@@ -406,9 +406,14 @@ fn validate_dory2_vk_config(cfg: &Dory2Config) -> Result<(), String> {
             cfg.conv_kernel
         ));
     }
-    if cfg.gdp_value_dim > 32 || cfg.gdp_key_dim > 64 || cfg.gdp_writes > 4 {
+    if cfg.gdp_value_dim > 32
+        || cfg.gdp_key_dim > 64
+        || cfg.gdp_writes > 4
+        || !cfg.gdp_value_dim.is_multiple_of(4)
+        || !cfg.gdp_key_dim.is_multiple_of(4)
+    {
         return Err(format!(
-            "dory2 Vulkan GDP limits exceeded: dv={} (<=32), dk={} (<=64), writes={} (<=4)",
+            "dory2 Vulkan GDP limits exceeded: dv={} (<=32, %4==0), dk={} (<=64, %4==0), writes={} (<=4)",
             cfg.gdp_value_dim, cfg.gdp_key_dim, cfg.gdp_writes
         ));
     }

@@ -2,8 +2,9 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) buffer ActBuf            { float act[]; };
-layout(std430, set = 0, binding = 1) readonly buffer ParamBuf { float params[]; };
+layout(std430, set = 0, binding = 0) buffer ActBuf                { vec4 act4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer ParamBuf     { vec4 params4[]; };
+layout(std430, set = 0, binding = 2) readonly buffer PrevParamBuf { vec4 prev_params4[]; };
 
 layout(push_constant) uniform Push {
     uint mode;
@@ -16,75 +17,193 @@ layout(push_constant) uniform Push {
     uint gamma_off;
     uint beta_off;
     uint mix_off;
+    uint prev_y_off;
+    uint prev_gate_off;
+    uint extra;
     float eps;
 } pc;
 
 shared float s_sq[256];
+shared float s_grp[16];
+
+float sum16_sq(uint base) {
+    return (((s_sq[base + 0u] + s_sq[base + 1u]) + (s_sq[base + 2u] + s_sq[base + 3u]))
+          + ((s_sq[base + 4u] + s_sq[base + 5u]) + (s_sq[base + 6u] + s_sq[base + 7u])))
+         + (((s_sq[base + 8u] + s_sq[base + 9u]) + (s_sq[base + 10u] + s_sq[base + 11u]))
+          + ((s_sq[base + 12u] + s_sq[base + 13u]) + (s_sq[base + 14u] + s_sq[base + 15u])));
+}
+
+float reduce256(uint lid, float ss) {
+    s_sq[lid] = ss;
+    barrier();
+    if (lid < 16u) {
+        s_grp[lid] = sum16_sq(lid << 4u);
+    }
+    barrier();
+    return (((s_grp[0u] + s_grp[1u]) + (s_grp[2u] + s_grp[3u]))
+          + ((s_grp[4u] + s_grp[5u]) + (s_grp[6u] + s_grp[7u])))
+         + (((s_grp[8u] + s_grp[9u]) + (s_grp[10u] + s_grp[11u]))
+          + ((s_grp[12u] + s_grp[13u]) + (s_grp[14u] + s_grp[15u])));
+}
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
     uint tok = gl_WorkGroupID.x;
     uint hs = pc.hs;
-    uint t_off = tok * hs;
+    uint hs4 = hs >> 2u;
+    uint t4 = tok * hs4;
 
     if (pc.mode == 0u) {
-        uint ib = pc.in0_off + t_off;
-        uint ob = pc.out0_off + t_off;
+        uint ib = (pc.in0_off >> 2u) + t4;
+        uint ob = (pc.out0_off >> 2u) + t4;
+        uint wb = pc.w_off >> 2u;
+        vec4 r0 = vec4(0.0);
+        vec4 r1 = vec4(0.0);
+        vec4 r2 = vec4(0.0);
+        vec4 r3 = vec4(0.0);
         float ss = 0.0;
-        for (uint j = lid; j < hs; j += 256u) {
-            float v = act[ib + j];
-            ss += v * v;
-        }
-        s_sq[lid] = ss;
-        barrier();
-        for (uint s = 128u; s > 0u; s >>= 1u) {
-            if (lid < s) s_sq[lid] += s_sq[lid + s];
-            barrier();
-        }
-        float inv = 1.0 / sqrt(s_sq[0] / float(hs) + pc.eps);
-        if (pc.gamma_off == 0xFFFFFFFFu) {
-            for (uint j = lid; j < hs; j += 256u) {
-                act[ob + j] = act[ib + j] * inv * params[pc.w_off + j];
+
+        if (pc.prev_y_off != 0xFFFFFFFFu) {
+            uint yb = (pc.prev_y_off >> 2u) + t4;
+            if (pc.prev_gate_off == 0xFFFFFFFFu) {
+                for (uint k = 0u; ; k++) {
+                    uint j = lid + (k << 8u);
+                    if (j >= hs4) break;
+                    vec4 v = act4[ib + j] + act4[yb + j];
+                    act4[ib + j] = v;
+                    ss += dot(v, v);
+                    if (k == 0u) r0 = v;
+                    else if (k == 1u) r1 = v;
+                    else if (k == 2u) r2 = v;
+                    else if (k == 3u) r3 = v;
+                }
+            } else {
+                uint pgb = pc.prev_gate_off >> 2u;
+                for (uint k = 0u; ; k++) {
+                    uint j = lid + (k << 8u);
+                    if (j >= hs4) break;
+                    vec4 v = act4[ib + j] + act4[yb + j] * (vec4(1.0) + prev_params4[pgb + j]);
+                    act4[ib + j] = v;
+                    ss += dot(v, v);
+                    if (k == 0u) r0 = v;
+                    else if (k == 1u) r1 = v;
+                    else if (k == 2u) r2 = v;
+                    else if (k == 3u) r3 = v;
+                }
             }
         } else {
-            for (uint j = lid; j < hs; j += 256u) {
-                float x = act[ib + j] * inv * params[pc.w_off + j];
-                act[ob + j] = x * (1.0 + params[pc.gamma_off + j]) + params[pc.beta_off + j];
+            for (uint k = 0u; ; k++) {
+                uint j = lid + (k << 8u);
+                if (j >= hs4) break;
+                vec4 v = act4[ib + j];
+                ss += dot(v, v);
+                if (k == 0u) r0 = v;
+                else if (k == 1u) r1 = v;
+                else if (k == 2u) r2 = v;
+                else if (k == 3u) r3 = v;
+            }
+        }
+
+        float inv = 1.0 / sqrt(reduce256(lid, ss) / float(hs) + pc.eps);
+
+        if (pc.gamma_off == 0xFFFFFFFFu) {
+            for (uint k = 0u; ; k++) {
+                uint j = lid + (k << 8u);
+                if (j >= hs4) break;
+                vec4 v = (k == 0u) ? r0 : ((k == 1u) ? r1 : ((k == 2u) ? r2 : ((k == 3u) ? r3 : act4[ib + j])));
+                act4[ob + j] = v * inv * params4[wb + j];
+            }
+        } else {
+            uint gb = pc.gamma_off >> 2u;
+            uint bb = pc.beta_off >> 2u;
+            for (uint k = 0u; ; k++) {
+                uint j = lid + (k << 8u);
+                if (j >= hs4) break;
+                vec4 v = (k == 0u) ? r0 : ((k == 1u) ? r1 : ((k == 2u) ? r2 : ((k == 3u) ? r3 : act4[ib + j])));
+                vec4 x = v * inv * params4[wb + j];
+                act4[ob + j] = x * (vec4(1.0) + params4[gb + j]) + params4[bb + j];
             }
         }
     } else if (pc.mode == 1u) {
-        uint st_b = pc.in0_off + t_off;
-        uint hi_b = pc.in1_off + t_off;
-        uint li_b = pc.out0_off + t_off;
-        uint h_b = pc.out1_off + t_off;
-        for (uint j = lid; j < hs; j += 256u) {
-            float v = act[st_b + j] + act[hi_b + j];
-            act[li_b + j] = v;
-            act[h_b + j] = v;
+        uint st_b = (pc.in0_off >> 2u) + t4;
+        uint hi_b = (pc.in1_off >> 2u) + t4;
+        uint li_b = (pc.out0_off >> 2u) + t4;
+        uint h_b = (pc.out1_off >> 2u) + t4;
+        if (pc.prev_y_off != 0xFFFFFFFFu) {
+            uint yb = (pc.prev_y_off >> 2u) + t4;
+            for (uint j = lid; j < hs4; j += 256u) {
+                vec4 base_v = act4[h_b + j] + act4[yb + j];
+                act4[hi_b + j] = base_v;
+                act4[st_b + j] = base_v;
+                vec4 dbl = base_v + base_v;
+                act4[li_b + j] = dbl;
+                act4[h_b + j] = dbl;
+            }
+        } else {
+            for (uint j = lid; j < hs4; j += 256u) {
+                vec4 v = act4[st_b + j] + act4[hi_b + j];
+                act4[li_b + j] = v;
+                act4[h_b + j] = v;
+            }
         }
     } else if (pc.mode == 2u) {
-        uint st_b = pc.in0_off + t_off;
-        uint hi_b = pc.in1_off + t_off;
-        uint li_b = pc.out0_off + t_off;
-        uint h_b = pc.out1_off + t_off;
+        uint st_b = (pc.in0_off >> 2u) + t4;
+        uint hi_b = (pc.in1_off >> 2u) + t4;
+        uint li_b = (pc.out0_off >> 2u) + t4;
+        uint h_b = (pc.out1_off >> 2u) + t4;
+        uint wb = pc.w_off >> 2u;
+        uint gb = pc.gamma_off >> 2u;
+        uint bb = pc.beta_off >> 2u;
+        uint mb = pc.mix_off >> 2u;
+        vec4 r0 = vec4(0.0);
+        vec4 r1 = vec4(0.0);
+        vec4 r2 = vec4(0.0);
+        vec4 r3 = vec4(0.0);
         float ss = 0.0;
-        for (uint j = lid; j < hs; j += 256u) {
-            float v = act[st_b + j] + act[hi_b + j];
-            act[li_b + j] = v;
-            ss += v * v;
+        for (uint k = 0u; ; k++) {
+            uint j = lid + (k << 8u);
+            if (j >= hs4) break;
+            vec4 v = act4[st_b + j] + act4[hi_b + j];
+            act4[li_b + j] = v;
+            ss += dot(v, v);
+            if (k == 0u) r0 = v;
+            else if (k == 1u) r1 = v;
+            else if (k == 2u) r2 = v;
+            else if (k == 3u) r3 = v;
         }
-        s_sq[lid] = ss;
+        float inv = 1.0 / sqrt(reduce256(lid, ss) / float(hs) + pc.eps);
+        for (uint k = 0u; ; k++) {
+            uint j = lid + (k << 8u);
+            if (j >= hs4) break;
+            vec4 v = (k == 0u) ? r0 : ((k == 1u) ? r1 : ((k == 2u) ? r2 : ((k == 3u) ? r3 : act4[li_b + j])));
+            vec4 x = v * inv * params4[wb + j];
+            act4[h_b + j] = x * (vec4(1.0) + params4[gb + j])
+                + params4[bb + j]
+                + params4[mb + j] * act4[hi_b + j];
+        }
+    } else if (pc.mode == 3u) {
+        uint hk = pc.out1_off;
+        uint dk = pc.hs;
+        uint dk4 = dk >> 2u;
+        uint writes = pc.extra;
+        uint vec_id = lid >> 4u;
+        uint c4 = lid & 15u;
+        uint kh = gl_WorkGroupID.x;
+        uint t_idx = gl_WorkGroupID.y;
+        uint base4 = (pc.in0_off + t_idx * pc.in1_off + pc.out0_off) >> 2u;
+        uint kd4 = hk * dk4;
+
+        bool active_v = (vec_id <= writes && c4 < dk4);
+        uint addr = base4 + vec_id * kd4 + kh * dk4 + c4;
+        vec4 v = active_v ? act4[addr] : vec4(0.0);
+        s_sq[lid] = dot(v, v);
         barrier();
-        for (uint s = 128u; s > 0u; s >>= 1u) {
-            if (lid < s) s_sq[lid] += s_sq[lid + s];
-            barrier();
-        }
-        float inv = 1.0 / sqrt(s_sq[0] / float(hs) + pc.eps);
-        for (uint j = lid; j < hs; j += 256u) {
-            float x = act[li_b + j] * inv * params[pc.w_off + j];
-            act[h_b + j] = x * (1.0 + params[pc.gamma_off + j])
-                + params[pc.beta_off + j]
-                + params[pc.mix_off + j] * act[hi_b + j];
+        if (active_v) {
+            float inv = 1.0 / sqrt(sum16_sq(vec_id << 4u) + 1e-6);
+            if (vec_id == writes) {
+                inv /= sqrt(float(dk));
+            }
+            act4[addr] = v * inv;
         }
     }
 }

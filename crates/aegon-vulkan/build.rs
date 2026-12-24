@@ -177,6 +177,7 @@ fn main() {
         "vk_dory2_norm_cond",
         "vk_dory2_elem",
         "vk_dory2_bf16_gemm",
+        "vk_dory2_q4_adapter_up",
     ];
 
     for name in shaders {
