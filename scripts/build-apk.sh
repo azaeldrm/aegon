@@ -75,7 +75,6 @@ fi
 if [[ -z "${VERSION}" ]]; then
   VERSION="$(git -C "${ROOT_DIR}" describe --tags --exact-match 2>/dev/null || echo "0.1.0")"
 fi
-# Android versionName uses version without leading 'v' when tagged like v0.2.0.
 ANDROID_VERSION_NAME="${VERSION#v}"
 
 if [[ "${SKIP_NATIVE}" -eq 0 ]]; then
@@ -119,7 +118,6 @@ JNILIBS_ROOT="${APP_DIR}/app/src/main/jniLibs"
 JNILIBS_DIR="${JNILIBS_ROOT}/arm64-v8a"
 ASSETS_DSP_DIR="${APP_DIR}/app/src/main/assets/dsp"
 
-# Clear stale synced native inputs before copying so only arm64-v8a is packaged.
 rm -rf "${JNILIBS_ROOT}" "${ASSETS_DSP_DIR}"
 mkdir -p "${JNILIBS_DIR}" "${ASSETS_DSP_DIR}"
 cp -f "${LIB_ARM64_SRC}" "${JNILIBS_DIR}/libaegon.so"

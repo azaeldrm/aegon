@@ -1,6 +1,3 @@
-// Browser checks for the site. Serves it on 127.0.0.1:8798 (PORT) at / and /aegon/, then stops.
-//   node tools/check.mjs [--shots <dir>]
-// PLAYWRIGHT = path to a playwright package, CHROME = path to a Chrome binary.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -31,7 +28,6 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(file).pipe(res);
 });
 
-// Runs in the page: layout, colour and wording problems as a list of strings.
 function audit({ banned, phone }) {
   const bad = [];
   const root = document.documentElement;
@@ -81,7 +77,7 @@ function audit({ banned, phone }) {
   if (yellowInk < 4) bad.push(`only ${yellowInk} inks found on yellow, expected the two yellow buttons`);
 
   if (phone) for (const e of document.querySelectorAll("a, button")) {
-    if (!shown(e) || (e.tagName === "A" && e.closest("p, caption"))) continue; // links inside sentences are exempt
+    if (!shown(e) || (e.tagName === "A" && e.closest("p, caption"))) continue;
     const r = e.getBoundingClientRect();
     if (r.width < 43.5 || r.height < 43.5) bad.push(`touch target ${r.width.toFixed(0)}x${r.height.toFixed(0)}: ${name(e)}`);
   }
@@ -113,7 +109,6 @@ async function open({ theme, url = "/", ...options }) {
 const bg = (page) => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
 const DARK = "rgb(16, 17, 19)", LIGHT = "rgb(242, 241, 235)";
 const settle = async (page) => {
-  // scroll through so the lazy images load the way they do for a reader
   const height = await page.evaluate(() => document.documentElement.scrollHeight);
   for (let y = 0; y < height; y += 600) { await page.evaluate((y) => scrollTo({ top: y, behavior: "instant" }), y); await page.waitForTimeout(30); }
   await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
@@ -141,7 +136,7 @@ for (const [width, height] of [[390, 844], [1280, 800]]) cases.push([`no JavaScr
   if (await page.locator(".toggle").isVisible()) bad.push("theme toggle shows but cannot work");
   if (await page.locator(".copy").first().isVisible()) bad.push("copy button shows but cannot work");
   for (const s of await page.locator("section, h1, h2, h3:not(details *), .tbl, pre, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
-  for (const d of await page.locator("details").all()) { // these must open without JavaScript
+  for (const d of await page.locator("details").all()) {
     await d.locator("summary").click();
     if (!await d.locator(".modes").isVisible()) bad.push("a model does not open");
   }
@@ -154,7 +149,6 @@ for (const base of ["/", "/aegon/"]) cases.push([`links and download under ${bas
   const { context, page, bad } = await open({ url: base });
   await settle(page);
   const links = await page.evaluate(() => [...document.querySelectorAll("a[href]")].map((a) => ({ raw: a.getAttribute("href"), full: a.href })));
-  // The source link is the only one allowed to leave the site. It is not fetched: the repository may still be private.
   const source = "https://github.com/azaeldrm/aegon";
   const own = links.filter((l) => l.raw !== source);
   for (const { raw, full } of own) {
@@ -218,7 +212,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reducedMotio
 cases.push(["ripple ends before the next one", async () => {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
-  await page.addInitScript(() => { // step the clock by hand
+  await page.addInitScript(() => {
     let t = 0, queue = [];
     performance.now = () => t;
     window.requestAnimationFrame = (f) => queue.push(f);
@@ -249,7 +243,7 @@ cases.push(["theme toggle", async () => {
   if (await bg(page) !== DARK) bad.push("does not start dark when the system is light");
   await page.locator(".toggle").click();
   if (await bg(page) !== LIGHT) bad.push("toggle does not switch to light");
-  await page.waitForLoadState("networkidle"); // a reload would cancel the light backdrops mid-request
+  await page.waitForLoadState("networkidle");
   await page.reload();
   if (await bg(page) !== LIGHT) bad.push("light is not remembered");
   await page.keyboard.press("Tab");
@@ -261,7 +255,6 @@ cases.push(["theme toggle", async () => {
   return bad;
 }]);
 
-// Slow the CSS and JS down, reload, and look at every frame Chrome paints.
 for (const theme of ["dark", "light"]) cases.push([`first frames ${theme}`, async () => {
   const { context, page, bad } = await open({ theme, colorScheme: theme === "dark" ? "light" : "dark" });
   await page.route(/\.(css|js)$/, async (r) => { await new Promise((ok) => setTimeout(ok, 500)); await r.continue(); });

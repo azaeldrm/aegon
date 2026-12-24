@@ -1,4 +1,3 @@
-// Theme toggle and copy buttons. The page works without this file; the saved theme is applied in <head>.
 (() => {
   const root = document.documentElement;
   const button = document.querySelector(".toggle");
@@ -12,7 +11,7 @@
   };
   button.addEventListener("click", () => {
     root.dataset.theme = root.dataset.theme === "light" ? "dark" : "light";
-    try { localStorage.setItem("aegon-theme", root.dataset.theme); } catch { /* private mode: lasts for this visit */ }
+    try { localStorage.setItem("aegon-theme", root.dataset.theme); } catch { }
     sync();
   });
   sync();

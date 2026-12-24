@@ -70,7 +70,6 @@ if [[ -z "${VERSION}" ]]; then
   echo "ERROR: Could not determine SDK version from --version or gradle.properties" >&2
   exit 1
 fi
-# Strip leading 'v' when given a git tag like v0.2.0.
 if [[ "${VERSION}" =~ ^v[0-9] ]]; then
   VERSION="${VERSION#v}"
 fi
@@ -121,7 +120,6 @@ ASSETS_DSP_DIR="${MODULE_DIR}/src/main/assets/dsp"
 PREBUILT_ROOT="${MODULE_DIR}/src/main/cpp/prebuilt"
 PREBUILT_INC_DIR="${PREBUILT_ROOT}/include"
 
-# Clear stale synced files first so removed ABIs or old headers never leak into the AAR.
 rm -rf "${JNILIBS_ROOT}" "${ASSETS_DSP_DIR}" "${PREBUILT_ROOT}"
 
 mkdir -p \

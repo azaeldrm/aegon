@@ -3,7 +3,6 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- The site has its own dark and light themes: stop Dark Reader and forced dark modes from recolouring it. -->
 <meta name="color-scheme" content="dark light">
 <meta name="darkreader-lock">
 <meta name="theme-color" content="#101113">
@@ -18,7 +17,6 @@
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Aegon: LLM inference on your phone">
 <meta name="twitter:card" content="summary_large_image">
-<!-- Before first paint: dark unless the reader chose light here earlier. -->
 <style>html{background:#101113}html[data-theme="light"]{background:#F2F1EB}</style>
 <script>
 (function (r) { r.classList.add("js"); try { if (localStorage.getItem("aegon-theme") === "light") r.dataset.theme = "light"; } catch (e) {} })(document.documentElement);
@@ -33,7 +31,6 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 
-<!-- Marks and icons, inlined unchanged from assets/mark and assets/icons so they take the theme's text colour. -->
 <svg class="sprite" aria-hidden="true">
   <symbol id="mark-s" viewBox="0 0 100 100" fill="currentColor"><g><polygon points="46.66,38.62 23.66,31.26 6.66,60.71 23.67,90.15 57.66,90.15 74.66,60.71 57.66,31.26 49.16,45.99 57.66,60.71 49.16,75.43 32.17,75.43 23.66,60.71 32.16,45.99"/><polygon points="33.94,9.85 64.29,25.69 69.57,25.69 72.22,29.32 88.06,29.32 93.34,32.95 92.02,36.25 70.9,36.25 85.41,42.85 84.09,46.81 70.24,47.47 65.62,50.77 69.57,56.71 51.76,56.71 51.76,56.71 46.48,56.38 51.76,53.41 51.76,44.83 46.48,41.86 51.76,38.89 51.76,37.57 33.94,22.39 58.35,29.98"/></g><polygon points="60.99,27.67 69.57,27.67 66.94,31.63" class="sig" fill="#F4D438"/></symbol>
   <symbol id="lockup" viewBox="0 0 208.2 64" fill="currentColor"><svg x="0" y="0" width="64" height="64" viewBox="0 0 100 100"><g><polygon points="47.97,36.03 24.96,29.53 7.97,58.98 24.97,88.42 58.97,88.42 75.97,58.98 58.97,29.53 51.47,42.52 60.97,58.98 51.47,75.43 32.47,75.43 22.97,58.98 32.46,42.52"/><polygon points="38.1,11.58 65.38,26.46 70.34,26.46 72.2,28.94 84.59,28.94 85.84,30.8 87.08,28.94 88.94,28.94 92.03,32.04 90.8,35.14 87.08,35.14 86.15,38.24 85.22,35.14 79.64,35.14 78.7,37.93 77.78,35.14 70.95,36.07 83.98,42.58 83.36,45.06 70.95,46.3 66.62,49.4 70.34,54.98 53.59,54.98 53.59,54.98 49.26,54.98 53.59,53.74 53.59,50.02 49.26,47.54 53.59,45.06 53.59,41.34 49.26,38.86 53.59,36.38 38.1,22.74 59.8,29.56"/></g><polygon points="63.52,28.07 70.03,28.07 68.17,30.55" class="sig" fill="#F4D438"/></svg>
@@ -89,7 +86,6 @@
           <p class="muted">Measured on a Samsung S24 Ultra, with a draft model where there is one. Hybrid reads on the GPU and writes on the NPU. Open a model to compare modes.</p>
         </div>
       </div>
-      <!-- benchmarks: written by tools/benchmarks.mjs -->
       <div class="speeds" data-benchmarks>
         <div class="hd" aria-hidden="true"><span></span><span>Prefill</span><span>Decode</span></div>
         <details name="model">
@@ -240,7 +236,6 @@
           </div>
         </details>
       </div>
-      <!-- /benchmarks -->
     </div>
   </section>
 
@@ -316,30 +311,6 @@
       </div>
     </div>
   </section>
-
-  <!-- Model sizes: hidden until the size names are decided.
-  <section id="profiles">
-    <div class="col">
-      <div class="intro">
-        <h2>Three sizes for each model</h2>
-        <div>
-          <p class="lede">Optimizing rewrites a model with fewer bits per weight, so it takes less space and memory. A profile sets how far that goes.</p>
-          <p class="muted">q4 is the most accurate: it stores the main weights in 4 bits. q3_m, the app’s default, stores the feed-forward weights of the middle layers in 3 bits. q3_s does the same for the attention weights of those layers too.</p>
-        </div>
-      </div>
-      <table class="tbl prof">
-        <caption><strong>Size on the phone, in GB</strong>A dash means we have no measured size yet.</caption>
-        <thead><tr><th scope="col">Model</th><th scope="col">Download</th><th scope="col">q4</th><th scope="col">q3_m</th><th scope="col">q3_s</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">Gemma 4 E2B</th><td>3.11</td><td>2.43</td><td class="w">2.27</td><td class="none">–</td></tr>
-          <tr><th scope="row">Gemma 4 E4B</th><td>4.98</td><td>3.92</td><td class="w">3.56</td><td>3.50</td></tr>
-          <tr><th scope="row">Qwen3.5-2B</th><td>1.28</td><td>1.00</td><td class="w">0.91</td><td class="none">–</td></tr>
-          <tr><th scope="row">Qwen3.5-4B</th><td>2.74</td><td class="none">–</td><td class="w">1.99</td><td class="none">–</td></tr>
-        </tbody>
-      </table>
-    </div>
-  </section>
-  -->
 
   <section id="developers">
     <div class="col">

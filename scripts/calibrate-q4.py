@@ -1,21 +1,4 @@
 #!/usr/bin/env -S uv run --no-project --python >=3.10 --with torch --with transformers>=5 --with safetensors --with jinja2
-"""Re-round the Q4_G32 trunk of a dense `.aegon` pack with GPTQ, calibrated on real text.
-
-Plain rounding treats every weight as equally important. On small models that loses enough to change
-decisions (Qwen3.5-2B stopped calling tools). GPTQ measures which input directions each layer really
-uses and pushes the rounding error into the others. Same format, same size, same speed: only the 4-bit
-codes and scales of the layer matrices (and a separate output head) change; embeddings, norms, config
-and tokenizer are copied.
-
-  aegon_pack --profile q4 <hf_dir> base.aegon
-  scripts/calibrate-q4.py <hf_dir> base.aegon out.aegon --text <dir of .txt files> [--device cuda:0]
-
-Gemma 4: when Google publishes weights trained for 4 bits (`*-qat-q4_0-unquantized`), pack those instead. They
-already fit Q4_G32 exactly, so there is nothing to calibrate.
-
-`User: ... \\nAssistant: ...` text files are also used through the model's chat template. Generic tool-use
-chats are built in. Never calibrate on benchmark questions.
-"""
 
 from __future__ import annotations
 
@@ -55,7 +38,6 @@ already fit Q4_G32 exactly, so there is nothing to calibrate.
 chats are built in. Never calibrate on benchmark questions.
 """
 
-# HF module suffix -> `.aegon` tensor suffix.
 NAMES = {
     "self_attn.q_proj": "attn_q",
     "self_attn.k_proj": "attn_k",
@@ -79,7 +61,6 @@ GEMMA4_NAMES = {
     "per_layer_input_gate": "ple_gate",
     "per_layer_projection": "ple_proj",
 }
-# Matrices that read the same input share one Hessian, collected at the first of them.
 SAME_INPUT = {
     "attn_k": "attn_q",
     "attn_v": "attn_q",
@@ -92,7 +73,6 @@ SAME_INPUT = {
 
 
 def pack_name(module: str, gemma4: bool = False) -> str | None:
-    """`.aegon` tensor name of an HF language-model matrix, or None. The pack may still lack it."""
     if gemma4 and module.endswith("per_layer_model_projection"):
         return "ple_model_proj"
     parts = module.split(".")
@@ -106,7 +86,6 @@ def pack_name(module: str, gemma4: bool = False) -> str | None:
 
 
 def hessian_key(target: str) -> str:
-    """The matrix whose inputs `target` shares (often itself)."""
     head, _, kind = target.removesuffix(".weight").rpartition(".")
     if not head or kind not in SAME_INPUT:
         return target
@@ -114,7 +93,6 @@ def hessian_key(target: str) -> str:
 
 
 def split_passes(sizes: dict[str, int], limit: int) -> list[list[str]]:
-    """Group Hessians into forward passes that each hold at most `limit` bytes (or one Hessian)."""
     passes: list[list[str]] = []
     used = limit + 1
     for key, size in sizes.items():
@@ -197,7 +175,6 @@ def calibration_docs(tok, text_dir: Path) -> list[list[int]]:
 
 
 def read_q4_table(path: Path) -> dict[str, tuple[int, int, int, int]]:
-    """`{tensor name: (rows, cols, data offset, data size)}` of the unrotated 2D Q4_G32 tensors."""
     out = {}
     with path.open("rb") as f:
         header = f.read(HEADER_SIZE)
@@ -220,7 +197,6 @@ def scales_offset(rows: int, cols: int) -> int:
 
 
 def encode_q4(codes, scales) -> bytes:
-    """`codes` int [rows, cols] in -8..7 and `scales` [rows, cols/32] to the Q4_G32 SoA layout."""
     import torch
 
     rows, cols = codes.shape
@@ -242,13 +218,12 @@ def decode_q4(raw: bytes, rows: int, cols: int, device):
 
 
 def best_scales(w, weight):
-    """Per-group f16 scale with the lowest `weight`ed squared error, by grid search below the max-abs scale."""
     import torch
 
     groups = w.unflatten(-1, (-1, GROUP))
     top = groups.abs().amax(-1, keepdim=True) / 7
     best = best_err = None
-    for k in (*range(50, 106, 5), 87.5):  # 87.5: the largest weight is code -8, as in weights trained for 4 bits
+    for k in (*range(50, 106, 5), 87.5):
         s = (top * k / 100).half().float()
         r = torch.where(s > 0, (groups / s).round().clamp(-8, 7), 0) * s
         err = ((r - groups).square() * weight.view(1, -1, GROUP)).sum(-1, keepdim=True)
@@ -261,7 +236,6 @@ def best_scales(w, weight):
 
 
 def gptq(w, hessian, damp: float):
-    """GPTQ with fixed groups. Returns (codes, scales)."""
     import torch
 
     n = w.shape[1]
@@ -287,12 +261,10 @@ def gptq(w, hessian, damp: float):
 
 
 def output_error(delta, w, hessian) -> float:
-    """Expected squared output error over the calibration inputs, relative to the output itself."""
     return (((delta @ hessian) * delta).sum() / ((w @ hessian) * w).sum()).item()
 
 
 def load_model(hf_dir: Path, device: str, bf16: bool):
-    """The official weights in f32 (or bf16). Gemma 4's huge per-layer embedding table stays in bf16 on the CPU."""
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -375,7 +347,7 @@ def main() -> int:
     for keys in split_passes({k: 4 * layers[k].in_features ** 2 for k in groups}, int(a.hessian_gb * 1e9)):
         hooks = [layers[k].register_forward_pre_hook(collect(k)) for k in keys]
         for ids in docs:
-            model(torch.tensor([ids], device=a.device), use_cache=False)  # full logits: the head needs every position
+            model(torch.tensor([ids], device=a.device), use_cache=False)
         for h in hooks:
             h.remove()
         done.update({k: (h / counts[k]).cpu() for k, h in hessians.items()})
@@ -400,7 +372,6 @@ def main() -> int:
                         raise SystemExit(f"{t}: pack has {rows}x{cols}, model has {tuple(w.shape)}")
                     f.seek(offset)
                     old = decode_q4(f.read(size), rows, cols, a.device)
-                    # Guards against a pack of another model, or one whose rows were reordered on packing.
                     if (old - w).square().sum() > 0.05 * w.square().sum():
                         raise SystemExit(f"{t}: the pack's weights do not match {a.hf_dir}")
                     c, s = codes[row : row + rows], scales[row : row + rows]

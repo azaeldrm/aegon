@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Two-GPU + multi-core parallel test runner for the Aegon workspace.
-
-Builds all workspace test binaries once (enforcing 0 compiler warnings), splits
-them into GPU lanes (at most ONE Vulkan test process per GPU at a time via
-AEGON_VK_DEVICE) and a core-budgeted CPU pool, and supports --full (default)
-and --quick lanes.
-"""
 
 from __future__ import annotations
 
@@ -27,23 +20,18 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 
-# Explicit registry of slow pure-CPU-backend self-tests that --quick may skip
-# ONLY when CPU_ORACLE_SOURCE_HASH matches the last full pass recorded in the cache dir.
 PURE_CPU_SELF_TEST_RULES: Dict[Tuple[str, str], str] = {
-    # (package, target_name) -> matcher mode
     ("aegon-abi", "spec_mtp_wiring"): "prefix:cpu_",
     ("aegon-abi", "spec_vision_wiring"): "suffix:_on_cpu",
     ("aegon-cpu", "mtp_accept"): "all",
 }
 
-# Known non-GPU tests inside mixed GPU+CPU binaries that always run (never skipped in --quick).
 MIXED_ALWAYS_CPU_TESTS: Dict[Tuple[str, str], Tuple[str, ...]] = {
     ("aegon-abi", "spec_mtp_wiring"): (
         "draft_model_validation_errors_are_clear_and_never_crash",
     ),
 }
 
-# Estimated warm durations (seconds) for LPT scheduling (longest jobs start first).
 ESTIMATED_SECS: Dict[str, float] = {
     "aegon-vulkan/spec_verify_lossless": 85.0,
     "aegon-vulkan/gqa_dense": 60.0,
@@ -58,7 +46,6 @@ ESTIMATED_SECS: Dict[str, float] = {
     "aegon-vulkan/gemma4_handoff": 15.0,
     "aegon-abi/hybrid_vulkan_parity": 12.0,
     "aegon-vulkan/attn_kernels": 9.0,
-    # CPU / Hexagon-sim jobs
     "aegon-abi/spec_mtp_wiring[cpu_gemma4_e4b_spec_mtp_parity]": 300.0,
     "aegon-abi/spec_mtp_wiring[cpu_qwen35_4b_spec_mtp_parity]": 280.0,
     "aegon-cpu/mtp_accept": 230.0,
@@ -74,9 +61,7 @@ ESTIMATED_SECS: Dict[str, float] = {
     "aegon-hexagon/qwen35_handoff": 7.0,
 }
 
-# Per-binary concurrency and core-weight budget (calibrated to physical cores).
 CPU_JOB_TUNING: Dict[Tuple[str, str], Tuple[int, int]] = {
-    # (pkg, target) -> (test_threads, core_weight)
     ("aegon-hexagon", "lfm_dsp"): (2, 4),
     ("aegon-hexagon", "dspark_dsp"): (2, 4),
     ("aegon-hexagon", "gqa_dense_dsp"): (3, 3),
@@ -126,7 +111,6 @@ def resolve_cache_dir() -> Path:
     env_dir = os.environ.get("AEGON_TEST_REF_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
-    # Match crates/aegon-cpu/src/test_ref.rs: share main repo .local across worktrees.
     wt_parent = WORKSPACE_ROOT.parent
     if wt_parent.name == "worktrees" and wt_parent.parent.name == ".local":
         return wt_parent.parent / "test-ref-cache"
@@ -134,7 +118,6 @@ def resolve_cache_dir() -> Path:
 
 
 def compute_cpu_oracle_source_hash() -> Tuple[str, int]:
-    """Computes the exact same SHA-256 as crates/aegon-cpu/build.rs."""
     files: List[Tuple[str, Path]] = []
 
     def walk(base_dir: Path, skip_bin_dir: bool, skip_rels: Sequence[str]) -> None:
@@ -190,7 +173,6 @@ def verify_oracle_hash_matches_build(py_hash: str, target_dir: Path) -> None:
 
 
 def detect_vulkan_discrete_gpus() -> List[Tuple[int, str]]:
-    """Enumerates Vulkan physical devices via libvulkan.so.1 and returns discrete GPUs."""
     try:
         vk = ctypes.CDLL("libvulkan.so.1")
     except OSError:
@@ -293,7 +275,6 @@ def build_workspace_tests(
             msg = obj.get("message", {})
             if msg.get("level") == "warning":
                 text = msg.get("message", "")
-                # Skip Cargo's aggregate "N warnings emitted" summary line.
                 if re.match(r"^\d+ warnings? emitted$", text):
                     continue
                 if re.match(r"^.*generated \d+ warnings?$", text):
@@ -310,10 +291,6 @@ def build_workspace_tests(
                 continue
             target = obj.get("target", {})
             pkg_id = obj.get("package_id", "")
-            # Cargo package_id formats:
-            # - "path+file:///.../crates/aegon-abi#0.1.0"
-            # - "path+file:///.../crates/aegon-abi#aegon-abi@0.1.0"
-            # - "aegon-abi 0.1.0 (path+file://...)"
             pkg_name = target.get("name", "unknown")
             if "#" in pkg_id:
                 left, right = pkg_id.rsplit("#", 1)
@@ -490,7 +467,6 @@ def plan_jobs(
         gpu_bin = is_binary_gpu(b)
 
         if gpu_bin and (rule is not None or always_cpu):
-            # Mixed binary: split cleanly into GPU tests, always-on CPU tests, and pure-CPU self-tests.
             pure_cpu_tests: List[str] = []
             normal_cpu_tests: List[str] = []
             gpu_tests: List[str] = []
@@ -610,7 +586,6 @@ def plan_jobs(
                 )
             )
 
-    # Longest Processing Time first so heavy jobs start immediately.
     gpu_jobs.sort(key=lambda j: (-j.est_secs, j.display_name))
     cpu_jobs.sort(key=lambda j: (-j.est_secs, j.display_name))
     return gpu_jobs, cpu_jobs, skipped_pure_cpu, ran_pure_cpu
@@ -705,7 +680,6 @@ def main() -> int:
     )
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # Detect Vulkan GPUs
     detected = detect_vulkan_discrete_gpus()
     if args.gpus is not None:
         gpu_ids = [int(x.strip()) for x in args.gpus.split(",") if x.strip()]
@@ -749,7 +723,6 @@ def main() -> int:
     )
     print(f"CPU pool    : weight budget {cpu_budget} (host has {phys_cores} physical / {ncpu} logical cores)", flush=True)
 
-    # 1. Build all workspace test binaries once and check 0 warnings
     print("\n[1/3] Building workspace test binaries (--release --workspace --no-run)...", flush=True)
     binaries, warnings, build_s = build_workspace_tests(env, args.allow_warnings)
     verify_oracle_hash_matches_build(oracle_hash, target_dir)
@@ -758,7 +731,6 @@ def main() -> int:
         flush=True,
     )
 
-    # 2. Discover exact test lists
     zero_test_bins: List[str] = []
     total_discovered = 0
     for b in binaries:
@@ -827,7 +799,6 @@ def main() -> int:
                 flush=True,
             )
 
-    # GPU lane workers: each worker owns ONE GPU exclusively (1 process at a time).
     gpu_queue = list(gpu_jobs)
     gpu_q_lock = threading.Lock()
 
@@ -841,7 +812,6 @@ def main() -> int:
             res = run_one_job(job, lane_name, env, vk_dev_id, log_dir)
             record_result(res)
 
-    # CPU pool scheduler with core-weight budget.
     cpu_pending = list(cpu_jobs)
     cpu_cond = threading.Condition()
     cpu_used_weight = 0
@@ -892,7 +862,6 @@ def main() -> int:
     for t in cpu_active_threads:
         t.join()
 
-    # Check doc-tests too (fast, ensures 100% parity with `cargo test --release --workspace`).
     t_doc = time.monotonic()
     doc_proc = subprocess.run(
         ["cargo", "test", "--release", "--workspace", "--doc"],
@@ -909,7 +878,6 @@ def main() -> int:
     run_s = time.monotonic() - t_run_start
     wall_s = time.monotonic() - t_wall_start
 
-    # 3. Summary table
     print("\n[3/3] Summary (sorted by wall time):", flush=True)
     print(
         f"{'Lane':<6s} {'Binary / Slice':<58s} {'St':<4s} {'Pass':>5s} {'Fail':>5s} {'Ign':>4s} {'Time':>8s}",
@@ -969,7 +937,6 @@ def main() -> int:
             print(doc_proc.stdout[-2000:], flush=True)
         return 1
 
-    # Sanity check: executed + ignored == planned
     if tot_pass + tot_ign != planned_tests + doc_passed + doc_ignored:
         print(
             f"ERROR: count mismatch: pass({tot_pass}) + ign({tot_ign}) != planned({planned_tests}) + doc({doc_passed + doc_ignored})",
@@ -977,7 +944,6 @@ def main() -> int:
         )
         return 1
 
-    # Record clean full CPU pass when pure-CPU self-tests actually ran and cache is enabled.
     if not skip_pure_cpu and ref_mode.lower() not in ("off", "0", "false", "disable", "disabled"):
         save_last_full_pass(cache_dir, oracle_hash, ran_pure_cpu)
         print(

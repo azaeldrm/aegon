@@ -1,5 +1,3 @@
-// A ripple that passes through the hexagons behind the opening section. It is drawn on the same grid as
-// assets/backdrop/plate-web-*.svg, which stays underneath and is all you see without this file.
 (() => {
   const top = document.querySelector(".top");
   const still = matchMedia("(prefers-reduced-motion: reduce)");
@@ -9,10 +7,8 @@
   canvas.className = "ripple";
   canvas.setAttribute("aria-hidden", "true");
 
-  // The backdrop's own numbers: a 1600 x 1050 picture, tiles 107.387 apart, rows 93 apart, odd rows shifted by half.
   const W = 1600, H = 1050, STEP = 107.387, ROW = 93;
   const SHAPE = [[0, -62], [53.69, -31], [53.69, 31], [0, 62], [-53.69, 31], [-53.69, -31]];
-  // Same direction as the backdrop's fade, but never below a quarter, so the wave can be followed across the page.
   const fade = (x, y) => {
     const t = (x * 1600 + (y - 651) * -252) / (1600 * 1600 + 252 * 252);
     return .25 + .75 * Math.min(1, Math.max(0, (t - .2) / .6));
@@ -23,10 +19,9 @@
     tiles.push({ x, y, k: fade(x, y) });
   }
 
-  const STARTS = [[.77, .35], [.97, .88], [.64, .09], [.9, .55]]; // where each wave begins, in turn, as a share of what is visible
+  const STARTS = [[.77, .35], [.97, .88], [.64, .09], [.9, .55]];
   const EVERY = 4600, WIDTH = 150;
-  const CALM = 1, END = 2.2; // seconds: a ripple starts to die down, then is completely still until the next drop
-  // Like a drop landing in water: the ring bursts outwards, then settles to a steady pace.
+  const CALM = 1, END = 2.2;
   const spread = (s) => 380 * s + 190 * (1 - Math.exp(-s / .45));
   const LOOK = {
     dark: { up: "255,255,255", down: "0,0,0", rim: "244,212,56", fill: .075, dip: .3, edge: .3, line: .42 },
@@ -40,7 +35,7 @@
     ratio = Math.min(devicePixelRatio || 1, 2);
     canvas.width = Math.round(w * ratio);
     canvas.height = Math.round(h * ratio);
-    scale = Math.max(w / W, h / H); // background-size: cover, centred
+    scale = Math.max(w / W, h / H);
     dx = (w - W * scale) / 2;
     dy = (h - H * scale) / 2;
   };
@@ -51,7 +46,6 @@
       ctx[i === from ? "moveTo" : "lineTo"](t.x + x * inset, t.y + y * inset);
     }
   };
-  // A crest with a weaker ring following it, fading with distance from where the drop landed.
   const height = (t, drop) => {
     const off = (Math.hypot(t.x - drop.x, t.y - drop.y) - drop.front) / WIDTH;
     if (off > 1.5 || off < -4) return 0;
@@ -78,7 +72,7 @@
       ctx.fillStyle = a > 0 ? `rgba(${look.up},${a * look.fill})` : `rgba(${look.down},${-a * look.dip})`;
       ctx.fill();
       if (a < .05) continue;
-      path(t, 4, 7, .95); // the raised tile catches light on its upper edges
+      path(t, 4, 7, .95);
       ctx.lineWidth = 2;
       ctx.strokeStyle = `rgba(${look.up},${a * a * look.edge})`;
       ctx.stroke();
@@ -90,7 +84,6 @@
     }
   };
   const tick = (now) => {
-    // After a pause, carry on from where it stopped. The first frame can be stamped slightly before `last`.
     clock += Math.max(0, Math.min(50, now - last));
     last = now;
     draw();

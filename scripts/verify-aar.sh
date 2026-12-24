@@ -748,7 +748,6 @@ print(f"=== AAR verification PASSED: {aar_path} ===")
 PY
 }
 
-# Always verify the input AAR first.
 run_verify "${AAR_PATH}"
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then

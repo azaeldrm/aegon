@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""Hugging Face publishing pipeline for AegonInfer pre-packed `.aegon` models.
-
-Stdlib-only Python 3 script that:
-1. Validates local `.aegon` v1 archives (magic, header bounds, tensor table,
-   quantization profile dtypes, embedded vision config, exact size, cached
-   streamed SHA-256, and optional greedy Vulkan GPU smoke test via `aegon-cli`).
-2. Validates companion drafter files (size, SHA-256, JSON config, safetensors header).
-3. Generates per-repo `README.md` model cards (with verified S24 Ultra numbers
-   parsed directly from `BENCHMARKS.md`) and `manifest.json` files, copying
-   upstream `LICENSE` / `NOTICE` files when present.
-4. In `--dry-run` mode, writes cards/manifests, prints the exact `hf` CLI
-   commands it would run, and prints a summary table without touching the Hub.
-5. In live mode, creates repos (private by default) and uploads files in order
-   (metadata + drafter, then `.aegon` archives), skipping files whose remote
-   LFS SHA-256 / git blob SHA-1 already matches, and verifies remote file sizes
-   and hashes afterward via the Hugging Face API.
-"""
 
 from __future__ import annotations
 
@@ -35,10 +18,6 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
-
-# ---------------------------------------------------------------------------
-# Constants matching crates/aegon-core/src/format.rs
-# ---------------------------------------------------------------------------
 
 AEGON_MAGIC = b"AEGON\x00\x01\x00"
 AEGON_VERSION = 1
@@ -81,16 +60,11 @@ AEGON_WEBSITE = "https://aegoninfer.dev"
 HF_API_HOST = "huggingface.co"
 
 
-# ---------------------------------------------------------------------------
-# Model Registry
-# ---------------------------------------------------------------------------
-
-
 @dataclasses.dataclass(frozen=True)
 class DrafterSpec:
-    kind: str  # "qwen_mtp" | "gemma_assistant" | "lfm3_dspark"
-    config_relpath: str  # e.g. "drafter/config.json"
-    weights_relpath: str  # e.g. "drafter/mtp.safetensors" or "drafter/model.safetensors"
+    kind: str
+    config_relpath: str
+    weights_relpath: str
     upstream_repo: str
     description: str
 
@@ -105,29 +79,29 @@ class VisionSpec:
 @dataclasses.dataclass(frozen=True)
 class LicenseSpec:
     name: str
-    hf_id: str  # HF YAML `license:` tag (e.g. "apache-2.0" or "other")
+    hf_id: str
     url: str
-    hf_license_name: str | None = None  # HF YAML `license_name:` when hf_id == "other"
-    hf_license_link: str | None = None  # HF YAML `license_link:` when hf_id == "other"
+    hf_license_name: str | None = None
+    hf_license_link: str | None = None
     notes: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
 class BenchmarkQuoteSpec:
-    section_kind: str  # "scoreboard" (§0) | "o1" (§O1) | "o2" (§O2) | "r2" (§R2) | "t1" (§T1)
-    section_ref: str  # e.g. "§0 (combining §§2, H3, I, L, M)" or "§O1"
-    lookup_key: str  # heading or model prefix in BENCHMARKS.md
-    gguf_origin_note: bool = False  # True for Qwen3.5/Gemma 4 phone numbers
+    section_kind: str
+    section_ref: str
+    lookup_key: str
+    gguf_origin_note: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
 class WeightsSource:
-    kind: str  # "bf16_safetensors" | "bf16_gguf"
-    repo: str  # HF repo whose weights were fed to aegon-pack
-    description: str  # Human-readable phrase for README cards
-    file: str | None = None  # Specific file name when single-file GGUF
-    revision: str | None = None  # Pinned commit SHA of the weights source repo
-    sha256: str | None = None  # SHA-256 of single-file weights source when applicable
+    kind: str
+    repo: str
+    description: str
+    file: str | None = None
+    revision: str | None = None
+    sha256: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -144,7 +118,7 @@ class ModelEntry:
     has_upstream_license_file: bool
     arch_blurb: str
     expected_arch_id: int
-    files: dict[str, str]  # profile -> filename inside repo
+    files: dict[str, str]
     drafter: DrafterSpec | None
     vision: VisionSpec | None
     backends: tuple[str, ...]
@@ -152,7 +126,7 @@ class ModelEntry:
     benchmark: BenchmarkQuoteSpec
     extra_tags: tuple[str, ...] = ()
     drafter_omission_note: str | None = None
-    in_app_catalog: bool = True  # listed in Aegon Bench's built-in download catalog
+    in_app_catalog: bool = True
     drafter_benchmark: BenchmarkQuoteSpec | None = None
 
 
@@ -177,7 +151,6 @@ LFM_1_0 = LicenseSpec(
 )
 
 MODEL_REGISTRY: tuple[ModelEntry, ...] = (
-    # ---------------- Wave 1: 8 Stable Dense Models (>= 5 tok/s on S24 Ultra) ----------------
     ModelEntry(
         id="lfm3-1.7b",
         wave=1,
@@ -558,7 +531,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         extra_tags=("gemma4", "vision", "speculative"),
     ),
-    # ---------------- Wave 2: MoE Models (excluded by default until MoE container finalizes) ----------------
     ModelEntry(
         id="qwen4-35b-a3b",
         wave=2,
@@ -669,11 +641,6 @@ PROFILE_EXPLANATIONS: dict[str, str] = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Helpers: Formatting, Git/Worktree Root Discovery, Caching
-# ---------------------------------------------------------------------------
-
-
 def human_bytes(n: int) -> str:
     if n < 1024:
         return f"{n} B"
@@ -689,7 +656,6 @@ def human_bytes(n: int) -> str:
 
 
 def detect_repo_roots() -> list[Path]:
-    """Return [this_worktree_root, main_repo_root_if_worktree]."""
     here = Path(__file__).resolve().parent.parent
     roots = [here]
     dot_git = here / ".git"
@@ -700,7 +666,6 @@ def detect_repo_roots() -> list[Path]:
                 gitdir = Path(text.split(":", 1)[1].strip())
                 if not gitdir.is_absolute():
                     gitdir = (here / gitdir).resolve()
-                # <main>/.git/worktrees/<name> -> <main>
                 if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
                     main_root = gitdir.parent.parent.parent.resolve()
                     if main_root not in roots:
@@ -711,8 +676,6 @@ def detect_repo_roots() -> list[Path]:
 
 
 class HashCache:
-    """JSON cache keyed by resolved path -> (size, mtime_ns, sha256, git_blob_sha1)."""
-
     def __init__(self, cache_path: Path | None) -> None:
         self.cache_path = cache_path
         self._data: dict[str, dict[str, Any]] = {}
@@ -726,7 +689,6 @@ class HashCache:
                 self._data = {}
 
     def hashes(self, path: Path) -> tuple[int, str, str]:
-        """Return (size_bytes, sha256_hex, git_blob_sha1_hex) using cache when valid."""
         resolved = str(path.resolve())
         st = path.stat()
         size = st.st_size
@@ -776,11 +738,6 @@ class HashCache:
             print(f"[warn] could not write SHA-256 cache {self.cache_path}: {exc}", file=sys.stderr)
 
 
-# ---------------------------------------------------------------------------
-# Validation: .aegon Header, Drafter Files, and Vulkan Smoke Test
-# ---------------------------------------------------------------------------
-
-
 @dataclasses.dataclass
 class AegonHeaderInfo:
     version: int
@@ -797,7 +754,6 @@ def validate_aegon_file(
     profile: str,
     expect_vision: bool,
 ) -> AegonHeaderInfo:
-    """Validate `.aegon` v1 binary header, embedded config JSON, and tensor table."""
     if not path.is_file():
         raise ValueError(f"missing .aegon file: {path}")
     file_size = path.stat().st_size
@@ -847,7 +803,6 @@ def validate_aegon_file(
                 f"count={tensor_count} size={file_size}"
             )
 
-        # Parse embedded config JSON
         f.seek(config_offset)
         cfg_raw = f.read(config_len)
         try:
@@ -864,7 +819,6 @@ def validate_aegon_file(
                 "but none was found (was it packed with --mmproj?)"
             )
 
-        # Validate every TensorEntry
         f.seek(tensor_table_offset)
         tbl_raw = f.read(tbl_bytes)
         dtype_counts: dict[str, int] = {}
@@ -927,7 +881,6 @@ def validate_aegon_file(
             dname = DTYPES[dtype_id]
             dtype_counts[dname] = dtype_counts.get(dname, 0) + 1
 
-    # Sanity-check profile dtype expectations
     if profile == "q4":
         if dtype_counts.get("Q4G32", 0) == 0:
             raise ValueError(f"{path}: profile 'q4' has zero Q4G32 tensors ({dtype_counts})")
@@ -956,7 +909,6 @@ def validate_aegon_file(
 
 
 def validate_drafter_files(config_path: Path, weights_path: Path) -> None:
-    """Validate drafter config.json and safetensors header."""
     if not config_path.is_file():
         raise ValueError(f"missing drafter config: {config_path}")
     try:
@@ -987,7 +939,6 @@ def validate_drafter_files(config_path: Path, weights_path: Path) -> None:
 
 
 def run_gpu_smoke(aegon_cli: Path, model_file: Path, vk_device: int) -> str:
-    """Run greedy Vulkan smoke test; NEVER runs CPU backend."""
     if not aegon_cli.is_file():
         raise RuntimeError(
             f"aegon-cli not found at {aegon_cli} (pass --aegon-cli or build with "
@@ -1033,13 +984,7 @@ def run_gpu_smoke(aegon_cli: Path, model_file: Path, vk_device: int) -> str:
     return first_line[:120]
 
 
-# ---------------------------------------------------------------------------
-# BENCHMARKS.md Parser (single source of truth; zero invented figures)
-# ---------------------------------------------------------------------------
-
-
 def _extract_markdown_table(lines: list[str], start_idx: int) -> tuple[list[str], list[list[str]]]:
-    """Read the first pipe-delimited Markdown table starting at or after start_idx."""
     i = start_idx
     n = len(lines)
     while i < n and not lines[i].lstrip().startswith("|"):
@@ -1047,7 +992,6 @@ def _extract_markdown_table(lines: list[str], start_idx: int) -> tuple[list[str]
     if i + 2 >= n:
         return [], []
     header = [c.strip() for c in lines[i].strip().strip("|").split("|")]
-    # Skip separator row (| :--- | ...)
     i += 2
     rows: list[list[str]] = []
     while i < n and lines[i].lstrip().startswith("|"):
@@ -1059,7 +1003,6 @@ def _extract_markdown_table(lines: list[str], start_idx: int) -> tuple[list[str]
 
 
 def parse_benchmarks_for_model(bench_md_path: Path, spec: BenchmarkQuoteSpec) -> tuple[list[str], list[list[str]]]:
-    """Extract verified S24 Ultra benchmark rows for a model from BENCHMARKS.md."""
     if not bench_md_path.is_file():
         raise FileNotFoundError(f"BENCHMARKS.md not found at {bench_md_path}")
     lines = bench_md_path.read_text(encoding="utf-8").splitlines()
@@ -1088,7 +1031,6 @@ def parse_benchmarks_for_model(bench_md_path: Path, spec: BenchmarkQuoteSpec) ->
         matched = [r for r in rows if r and r[0].startswith(spec.lookup_key)]
         if not header or not matched:
             raise ValueError(f"Could not find §O1 rows for {spec.lookup_key!r} in {bench_md_path}")
-        # Drop the redundant Model column since the card is already for one model
         return header[1:], [r[1:] for r in matched]
 
     if spec.section_kind == "o2":
@@ -1132,11 +1074,6 @@ def format_markdown_table(header: list[str], rows: list[list[str]]) -> str:
     return "\n".join(out)
 
 
-# ---------------------------------------------------------------------------
-# Upstream License / Revision Discovery
-# ---------------------------------------------------------------------------
-
-
 def resolve_legal_files(
     entry: ModelEntry,
     hf_models_dirs: list[Path],
@@ -1144,14 +1081,6 @@ def resolve_legal_files(
     license_cache_dir: Path,
     apache_template_path: Path,
 ) -> tuple[Path | None, str | None, Path | None]:
-    """Locate or fetch LICENSE and NOTICE files.
-
-    Returns (license_path, license_origin, notice_path), where license_origin is
-    "upstream" or "standard_apache_2_0" (or None).
-    Every Apache-2.0 repo is guaranteed to ship a LICENSE file: upstream's own
-    LICENSE when present (checked locally or fetched read-only via `hf download`),
-    otherwise the canonical Apache-2.0 text from `scripts/hf_cards/LICENSE-APACHE-2.0`.
-    """
     lic_path: Path | None = None
     lic_origin: str | None = None
     notice_path: Path | None = None
@@ -1175,8 +1104,6 @@ def resolve_legal_files(
                         notice_path = p
                         break
 
-    # Fetch upstream LICENSE via read-only `hf download` when upstream ships one
-    # but it is not present in local HF dirs (e.g. Qwen3.5 packed from unsloth BF16 GGUF).
     if lic_path is None and entry.has_upstream_license_file:
         cached_dir = license_cache_dir / entry.repo_name
         cached_lic = cached_dir / "LICENSE"
@@ -1210,7 +1137,6 @@ def resolve_legal_files(
                     file=sys.stderr,
                 )
 
-    # Guarantee a LICENSE file for every Apache-2.0 repo
     if lic_path is None and entry.license.hf_id == "apache-2.0":
         if not apache_template_path.is_file():
             raise FileNotFoundError(
@@ -1229,11 +1155,6 @@ def resolve_legal_files(
 
 
 def load_upstream_revisions(artifacts_dir: Path, revisions_json: Path | None) -> dict[str, str]:
-    """Load optional upstream commit revisions from JSON if available.
-
-    Supports either `{repo_or_upstream: "<sha>"}` or `{"models": ...}` or a
-    `files.json`-style list with `upstream_revision` fields.
-    """
     candidates: list[Path] = []
     if revisions_json is not None:
         candidates.append(revisions_json)
@@ -1266,11 +1187,6 @@ def load_upstream_revisions(artifacts_dir: Path, revisions_json: Path | None) ->
     return revs
 
 
-# ---------------------------------------------------------------------------
-# Artifact Validation & Card / Manifest Generation
-# ---------------------------------------------------------------------------
-
-
 @dataclasses.dataclass
 class ValidatedFile:
     relpath: str
@@ -1278,7 +1194,7 @@ class ValidatedFile:
     size: int
     sha256: str
     git_blob_sha1: str
-    kind: str  # "model" | "drafter_config" | "drafter_weights"
+    kind: str
     profile: str | None = None
     header_info: AegonHeaderInfo | None = None
     smoke_snippet: str | None = None
@@ -1295,7 +1211,7 @@ class PreparedRepo:
     license_src: Path | None
     license_origin: str | None
     notice_src: Path | None
-    generated_files: list[tuple[str, Path]]  # (repo_relpath, local_path)
+    generated_files: list[tuple[str, Path]]
 
 
 def render_model_card(
@@ -1311,7 +1227,6 @@ def render_model_card(
     drafter_bench_header: list[str] | None = None,
     drafter_bench_rows: list[list[str]] | None = None,
 ) -> str:
-    """Render Hugging Face model card README.md for one repo."""
     pipeline_tag = "image-text-to-text" if entry.vision else "text-generation"
     tags = [
         "aegon",
@@ -1321,11 +1236,9 @@ def render_model_card(
         *entry.backends,
         *entry.extra_tags,
     ]
-    # Deduplicate tags preserving order
     seen: set[str] = set()
     uniq_tags = [t for t in tags if not (t in seen or seen.add(t))]
 
-    # YAML front matter
     yaml_lines = [
         "---",
         f"license: {entry.license.hf_id}",
@@ -1375,7 +1288,6 @@ def render_model_card(
         lines.append("")
         lines.append(f"> {entry.backend_notes}")
 
-    # Upstream Attribution & License
     lines.append("")
     lines.append("## Upstream Attribution & License")
     lines.append("")
@@ -1429,7 +1341,6 @@ def render_model_card(
             "archive via `aegon-pack --mmproj`."
         )
 
-    # Files Table
     lines.append("")
     lines.append("## Files")
     lines.append("")
@@ -1454,7 +1365,6 @@ def render_model_card(
     lines.append("")
     lines.append("Machine-readable checksums and metadata are also published in [`manifest.json`](./manifest.json).")
 
-    # Quantization Profiles
     lines.append("")
     lines.append("## Quantization Profiles")
     lines.append("")
@@ -1467,7 +1377,6 @@ def render_model_card(
         "config and tokenizer embedded for zero-copy `mmap` startup."
     )
 
-    # Verified S24 Ultra Benchmarks
     lines.append("")
     lines.append("## Verified S24 Ultra Benchmarks")
     lines.append("")
@@ -1513,7 +1422,6 @@ def render_model_card(
             "for its plain partner; kept in the medians (see `BENCHMARKS.md` §T1)."
         )
 
-    # Vision & Drafter Notes
     lines.append("")
     lines.append("## Vision & Speculative Decoding")
     lines.append("")
@@ -1545,7 +1453,6 @@ def render_model_card(
             "decoding (`AEGON_SPECULATIVE=1`) is supported automatically."
         )
 
-    # Usage
     lines.append("")
     lines.append("## Usage")
     lines.append("")
@@ -1590,7 +1497,6 @@ def build_manifest(
     validated_files: list[ValidatedFile],
     upstream_revision: str | None,
 ) -> dict[str, Any]:
-    """Build manifest.json payload per schema v1."""
     ws = entry.weights_source
     weights_source_obj: dict[str, Any] = {
         "kind": ws.kind,
@@ -1645,13 +1551,7 @@ def build_manifest(
     }
 
 
-# ---------------------------------------------------------------------------
-# Hugging Face Hub CLI + API Integration (never prints token)
-# ---------------------------------------------------------------------------
-
-
 def resolve_hf_token(hf_bin: str) -> str | None:
-    """Read HF token from env, `hf auth token`, or local cache. NEVER print it."""
     env_tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if env_tok and env_tok.strip():
         return env_tok.strip()
@@ -1684,10 +1584,6 @@ def resolve_hf_token(hf_bin: str) -> str | None:
 
 
 def verify_hf_auth(token: str, org: str) -> tuple[str, str]:
-    """Verify HF token via /api/whoami-v2 and check membership/write access in `org`.
-
-    Returns (username, role_in_org). Never prints the token.
-    """
     url = f"https://{HF_API_HOST}/api/whoami-v2"
     req = urllib.request.Request(
         url,
@@ -1749,7 +1645,6 @@ class RemoteRepoState:
 
 
 def fetch_remote_repo_state(repo_id: str, token: str | None) -> RemoteRepoState | None:
-    """Query HF API for repo visibility + siblings + LFS metadata. Returns None on 404."""
     url = f"https://{HF_API_HOST}/api/models/{urllib.parse.quote(repo_id, safe='/')}?blobs=true"
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.hostname != HF_API_HOST:
@@ -1793,7 +1688,6 @@ def fetch_remote_repo_state(repo_id: str, token: str | None) -> RemoteRepoState 
 
 
 def fetch_remote_repo_files(repo_id: str, token: str | None) -> dict[str, RemoteFileInfo] | None:
-    """Convenience wrapper returning just the sibling map (or None on 404)."""
     state = fetch_remote_repo_state(repo_id, token)
     return state.files if state is not None else None
 
@@ -1804,7 +1698,6 @@ def remote_matches_local(
     sha256: str,
     git_blob_sha1: str,
 ) -> bool:
-    """Return True if remote file already matches local file byte-for-byte."""
     if remote is None:
         return False
     if remote.size is not None and remote.size != size:
@@ -1821,12 +1714,6 @@ def build_repo_upload_plan(
     hf_bin: str,
     private: bool,
 ) -> tuple[list[str], list[tuple[str, Path, list[str]]]]:
-    """Return (create_cmd, [(repo_relpath, local_path, upload_cmd), ...]) in upload order:
-    1. create repo
-    2. LICENSE, NOTICE, README.md, manifest.json
-    3. drafter files
-    4. large `.aegon` model files
-    """
     vis_flag = "--private" if private else "--public"
     create_cmd = [
         hf_bin,
@@ -1840,14 +1727,11 @@ def build_repo_upload_plan(
     ]
 
     ordered_uploads: list[tuple[str, Path, str]] = []
-    # Metadata first (LICENSE, NOTICE, README.md, manifest.json)
     for relpath, local_path in prep.generated_files:
         ordered_uploads.append((relpath, local_path, f"Update {relpath}"))
-    # Drafter files next
     for vf in prep.validated_files:
         if vf.kind in ("drafter_config", "drafter_weights"):
             ordered_uploads.append((vf.relpath, vf.local_path, f"Upload {vf.relpath}"))
-    # Large `.aegon` model archives last
     for vf in prep.validated_files:
         if vf.kind == "model":
             ordered_uploads.append((vf.relpath, vf.local_path, f"Upload {vf.relpath}"))
@@ -1875,11 +1759,6 @@ def run_hf_cmd(cmd: list[str]) -> None:
     proc = subprocess.run(cmd, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed (exit {proc.returncode}): {shlex.join(cmd)}")
-
-
-# ---------------------------------------------------------------------------
-# Model Selection & CLI
-# ---------------------------------------------------------------------------
 
 
 def select_models(requested: list[str] | None, include_wave2: bool) -> list[ModelEntry]:
@@ -2018,11 +1897,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
-# ---------------------------------------------------------------------------
-# Main Pipeline
-# ---------------------------------------------------------------------------
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -2038,7 +1912,6 @@ def main(argv: list[str] | None = None) -> int:
     artifacts_dir: Path = args.artifacts_dir
     out_root: Path = args.out_dir if args.out_dir is not None else artifacts_dir
 
-    # Discover candidate local upstream HF model directories for LICENSE/NOTICE files
     hf_models_dirs: list[Path] = []
     if args.hf_models_dir is not None:
         hf_models_dirs.append(args.hf_models_dir)
@@ -2048,7 +1921,6 @@ def main(argv: list[str] | None = None) -> int:
     if env_hf_models := os.environ.get("AEGON_HF_MODELS_DIR"):
         hf_models_dirs.append(Path(env_hf_models))
 
-    # Phase 0: Pre-check that artifacts dir and every expected input file exist
     missing: list[str] = []
     if not artifacts_dir.is_dir():
         missing.append(f"artifacts directory does not exist: {artifacts_dir}")
@@ -2070,7 +1942,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {mpath}", file=sys.stderr)
         return 1
 
-    # Phase 1: Parse BENCHMARKS.md up front (fail loudly if any benchmark lookup fails)
     bench_tables: dict[str, tuple[list[str], list[list[str]]]] = {}
     drafter_bench_tables: dict[str, tuple[list[str], list[list[str]]]] = {}
     for entry in selected:
@@ -2080,7 +1951,6 @@ def main(argv: list[str] | None = None) -> int:
                 args.bench_md, entry.drafter_benchmark
             )
 
-    # Phase 2: Full validation (headers, drafters, SHA-256, GPU smoke) before uploading anything
     cache_path = args.sha_cache if args.sha_cache is not None else (out_root / ".sha256-cache.json")
     hash_cache = HashCache(cache_path)
     revisions = load_upstream_revisions(artifacts_dir, args.revisions_json)
@@ -2103,7 +1973,6 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"\n[{entry.id}] -> {full_repo_id}")
 
-        # Validate `.aegon` model files
         for profile, fname in entry.files.items():
             fpath = repo_dir / fname
             try:
@@ -2142,7 +2011,6 @@ def main(argv: list[str] | None = None) -> int:
                 validation_errors.append(f"{entry.id}/{fname}: {exc}")
                 repo_failed = True
 
-        # Validate drafter files
         if entry.drafter is not None:
             cfg_path = repo_dir / entry.drafter.config_relpath
             wt_path = repo_dir / entry.drafter.weights_relpath
@@ -2224,7 +2092,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    # Phase 3: Write LICENSE / NOTICE (if upstream has them), README.md, and manifest.json
     for prep in prepared:
         prep.out_repo_dir.mkdir(parents=True, exist_ok=True)
         generated: list[tuple[str, Path]] = []
@@ -2276,7 +2143,6 @@ def main(argv: list[str] | None = None) -> int:
 
         prep.generated_files = generated
 
-    # Phase 4: Dry-run output OR live upload + remote verification
     if args.dry_run:
         print("\n=== DRY RUN: planned `hf` commands ===")
         for prep in prepared:
@@ -2317,7 +2183,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\nTotal artifact payload across {len(prepared)} repo(s): {human_bytes(grand_total)} ({grand_total:,} bytes)")
         return 0
 
-    # Live upload mode
     if not shutil.which(args.hf_bin) and not Path(args.hf_bin).is_file():
         print(f"ERROR: hf CLI not found at {args.hf_bin}", file=sys.stderr)
         return 1
@@ -2343,7 +2208,6 @@ def main(argv: list[str] | None = None) -> int:
         create_cmd, upload_steps = build_repo_upload_plan(prep, args.hf_bin, args.private)
         run_hf_cmd(create_cmd)
 
-        # Inspect existing remote state for idempotent re-runs
         remote_state = fetch_remote_repo_state(prep.full_repo_id, token)
         remote_files = remote_state.files if remote_state is not None else {}
         if remote_state is not None and remote_state.private is not None and remote_state.private != args.private:
@@ -2355,7 +2219,6 @@ def main(argv: list[str] | None = None) -> int:
                 f"         {shlex.join([args.hf_bin, 'repos', 'settings', prep.full_repo_id, '--type', 'model', want_flag])}"
             )
 
-        # Compute local hashes for generated metadata files too so skipping is exact
         local_meta: dict[str, tuple[int, str, str]] = {}
         for vf in prep.validated_files:
             local_meta[vf.relpath] = (vf.size, vf.sha256, vf.git_blob_sha1)
@@ -2369,7 +2232,6 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             run_hf_cmd(cmd)
 
-        # Post-upload verification via HF API
         print(f"  Verifying remote files on {prep.full_repo_id}...")
         verified = fetch_remote_repo_files(prep.full_repo_id, token)
         if verified is None:

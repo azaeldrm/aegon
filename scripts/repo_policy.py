@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Fast checks for the repository invariants written in AGENTS.md (standard library only).
-
-    ./scripts/repo_policy.py            run every check; exit 1 and list the violations if any fail
-    ./scripts/repo_policy.py --list     name the checks
-
-Reads the files git tracks or would add, plus the packaging folders on disk, because `*.so` and
-`*.aar` are gitignored. scripts/test_repo_policy.py proves each check catches a real violation.
-"""
 
 from __future__ import annotations
 
@@ -28,12 +20,9 @@ ROOT = Path(__file__).resolve().parent.parent
 USAGE = "Fast checks for the repository invariants written in AGENTS.md (standard library only)."
 
 HEADER = "include/aegon.h"
-# Tracked copies that must exist. Any other aegon.h found in the tree is compared as well,
-# including the ones scripts/build-aar.sh syncs into android/aegon-sdk (gitignored).
 HEADER_COPIES = ("bindings/expo-aegon/android/src/main/cpp/include/aegon.h",)
 ABI_SRC = "crates/aegon-abi/src/"
 BENCH_MANIFEST = "apps/aegon-bench/app/src/main/AndroidManifest.xml"
-# The one folder for shaders, and each build.rs that compiles from it.
 SHADER_DIR = "shaders/"
 SHADER_BUILDS = ("crates/aegon-vulkan/build.rs", "crates/aegon-probe/build.rs")
 VENDOR_ROOTS = ("apps/", "android/", "bindings/", "crates/", "dsp/")
@@ -45,8 +34,6 @@ SKIP_DIRS = {"build", "node_modules", ".gradle", ".kotlin", ".cxx", ".git"}
 
 
 class Repo:
-    """The working tree. `overlay` maps a path to new bytes, or to None for a deleted file."""
-
     def __init__(self, root: Path = ROOT, overlay: Optional[Mapping[str, Optional[bytes]]] = None):
         self.root = Path(root)
         self.overlay = dict(overlay or {})
@@ -68,7 +55,6 @@ class Repo:
         return sorted(names)
 
     def files(self) -> List[str]:
-        """Tracked files and new files that are not ignored."""
         if self._files is None:
             out = self.git("ls-files", "--cached", "--others", "--exclude-standard", "-z")
             found = (f for f in out.split("\0") if f and os.path.lexists(self.root / f))
@@ -76,7 +62,6 @@ class Repo:
         return self._files
 
     def packaging_files(self) -> List[str]:
-        """Everything on disk in the Android trees except build output, gitignored or not."""
         if self._packaging is None:
             found = []
             for top in PACKAGING_ROOTS:
@@ -112,10 +97,6 @@ def line_of(text: str, pos: int) -> int:
 def scan_code(
     repo: Repo, path: str, pattern: "re.Pattern[str]", hints: Tuple[bytes, ...]
 ) -> Iterable[Tuple[int, "re.Match[str]"]]:
-    """Matches of `pattern` in the code of a text file, comments left out.
-
-    Every match must contain one of the lowercase `hints`: a file with none is skipped quickly.
-    """
     data = repo.read_bytes(path)
     if data is None or b"\0" in data:
         return
@@ -127,8 +108,6 @@ def scan_code(
     for m in pattern.finditer(code):
         yield line_of(code, m.start()), m
 
-
-# ------------------------------------------------------------------------------------- checks
 
 VENDOR_NAME = re.compile(
     r"\.aar$|qnn|snpe|litert|tflite|qaic|hexagon[-_ ]?sdk|lib(?:cdsp|adsp|mdsp|sdsp)rpc[^/]*\.so|libhtp[^/]*\.so",
@@ -148,17 +127,15 @@ PREBUILT = re.compile(r"\.(?:so(?:\.\d+)*|a|o|dll|dylib|aar|apk|dex)$", re.I)
 
 
 def check_vendor_sdks(repo: Repo) -> List[str]:
-    """No proprietary vendor SDK: files, prebuilt binaries, headers, coordinates or tools."""
     bad = []
     tracked = [f for f in repo.files() if f.startswith(VENDOR_ROOTS)]
     for path in sorted({*tracked, *repo.packaging_files()}):
-        # Match the name inside the repo's own folders, so a vendor folder is caught too.
         if m := VENDOR_NAME.search(path):
             bad.append(f"{path}: vendor SDK file ({m[0]!r})")
     for path in tracked:
         if PREBUILT.search(path):
             bad.append(f"{path}: prebuilt binary in the source tree")
-        if path.endswith(".md"):  # prose may name the SDKs we avoid
+        if path.endswith(".md"):
             continue
         for line, m in scan_code(repo, path, VENDOR_CODE, VENDOR_HINTS):
             bad.append(f"{path}:{line}: vendor SDK reference {m[0].strip()!r}")
@@ -166,15 +143,12 @@ def check_vendor_sdks(repo: Repo) -> List[str]:
 
 
 HMX_CODE = re.compile(r"\bmx(?:mem|clr|cvt|shl|swap|mac)\w*|\bcvt\.(?:hf|uh|ub|h|b)\s*=\s*acc\b|\bQ6_\w*mx\w*|hmx_hexagon_protos", re.I)
-# ggml's hmx-utils.h was ported from haozixu/htp-ops-lib, which has no licence.
 HMX_UNLICENSED = re.compile(r"hmx[-_]utils\w*|htp[-_]ops[-_]lib|haozixu", re.I)
-# The only HMX header allowed is the one upstream LLVM installs next to clang.
 HMX_INCLUDE = re.compile(r"#\s*include\s*([<\"][^>\"\n]*hmx[^>\"\n]*[>\"])", re.I)
 HMX_LLVM_HEADER = "<hmx_hexagon_protos.h>"
 
 
 def check_hmx(repo: Repo) -> List[str]:
-    """HMX is clean-room code in dsp/ that states its sources; no unlicensed or SDK HMX code."""
     bad = []
     names = {f.rsplit("/", 1)[-1] for f in repo.files() if f.startswith("dsp/")}
     for path in repo.files():
@@ -202,7 +176,6 @@ def check_hmx(repo: Repo) -> List[str]:
 
 
 def check_cargo_lock(repo: Repo) -> List[str]:
-    """Cargo.lock holds the workspace crates and nothing else."""
     lock, manifest = repo.read("Cargo.lock"), repo.read("Cargo.toml")
     if lock is None or manifest is None:
         return ["Cargo.lock or Cargo.toml is missing"]
@@ -238,7 +211,6 @@ RUST_FUNCTION = re.compile(
 
 
 def check_c_abi(repo: Repo) -> List[str]:
-    """aegon.h copies are identical, and its functions are exactly the exports of aegon-abi."""
     header = repo.read_bytes(HEADER)
     if header is None:
         return [f"{HEADER}: missing"]
@@ -272,7 +244,6 @@ def check_c_abi(repo: Repo) -> List[str]:
 
 
 def check_packaging(repo: Repo) -> List[str]:
-    """The ELF32 DSP library stays out of jniLibs, and the app manifest lets FastRPC load."""
     bad = [
         f"{path}: Hexagon ELF32 library under jniLibs (it belongs in assets/dsp/)"
         for path in sorted({*repo.files(), *repo.packaging_files()})
@@ -299,7 +270,6 @@ DP4A_FUNCTION = re.compile(r"\bint\s+aegon_sdot4_acc\s*\(\s*uint\s+\w+\s*,\s*uin
 
 
 def check_shaders(repo: Repo) -> List[str]:
-    """Every .comp is in shaders/ and compiled by a build.rs; DP4A shaders keep the function build.rs patches."""
     bad: List[str] = []
     registered: Set[str] = set()
     patched: Set[str] = set()
@@ -340,7 +310,6 @@ HOME_PATH = re.compile(rb"/(?:home|Users)/[A-Za-z_][\w.-]*")
 
 
 def check_portable_paths(repo: Repo) -> List[str]:
-    """No path into somebody's home folder in a tracked file."""
     bad = []
     for path in repo.files():
         if path == "BENCHMARKS.md":
@@ -357,7 +326,6 @@ IGNORED_SAMPLES = (
     ".gradle/x", "apps/aegon-bench/.gradle/x", ".kotlin/x", "apps/aegon-bench/.kotlin/x",
     "apps/aegon-bench/app/.cxx/x", ".local/x",
 )
-# What .ignore may hide from code search. Anything else it matches is a mistake.
 SEARCH_NOISE = re.compile(
     r"BENCHMARKS\.md|.*\.(?:ttf|woff2)|site/index\.html"
     r"|apps/aegon-bench/app/src/test/resources/server-templates/.*(?<!\.py)"
@@ -365,13 +333,11 @@ SEARCH_NOISE = re.compile(
 
 
 def check_ignore_files(repo: Repo) -> List[str]:
-    """.gitignore covers build output, matches no tracked file, and .ignore hides only noise."""
     gitignore, ignore = repo.read_bytes(".gitignore"), repo.read_bytes(".ignore")
     bad = [f"{n}: missing" for n, d in ((".gitignore", gitignore), (".ignore", ignore)) if d is None]
     names = "\0".join(repo.files()).encode()
 
     def matched(patterns: bytes, paths: bytes) -> List[str]:
-        # An empty repository: only these patterns count, not nested or personal ignore files.
         with tempfile.TemporaryDirectory(prefix="aegon-policy-") as tmp:
             subprocess.run(["git", "init", "-q", tmp], check=True, capture_output=True)
             Path(tmp, ".gitignore").write_bytes(patterns)
@@ -379,7 +345,7 @@ def check_ignore_files(repo: Repo) -> List[str]:
                 ["git", "-c", f"core.excludesFile={os.devnull}", "check-ignore", "--no-index", "-z", "--stdin"],
                 cwd=tmp, input=paths, capture_output=True,
             )
-            if out.returncode not in (0, 1):  # 1: nothing matched
+            if out.returncode not in (0, 1):
                 raise RuntimeError(out.stderr.decode(errors="replace"))
         return [p for p in out.stdout.decode().split("\0") if p]
 
@@ -393,7 +359,6 @@ def check_ignore_files(repo: Repo) -> List[str]:
 
 
 def check_agent_files(repo: Repo) -> List[str]:
-    """AGENTS.md is the only agent instruction file, and the repository has no symlinks."""
     bad = [
         f"{p}: use AGENTS.md instead"
         for p in repo.files()
@@ -409,7 +374,6 @@ GRADLEW_STOP = re.compile(r"\bgradlew\b[^\n;|&]*--" + r"stop\b")
 
 
 def check_gradle_no_stop(repo: Repo) -> List[str]:
-    """No tracked script or workflow stops the Gradle daemon (pass --no-daemon instead)."""
     bad = []
     for path in repo.files():
         if path.endswith(".md"):

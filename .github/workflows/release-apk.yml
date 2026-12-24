@@ -20,7 +20,7 @@ env:
   ANDROID_BUILD_TOOLS: "36.0.0"
   ANDROID_NDK_VERSION: "27.1.12297006"
   ANDROID_CMAKE_VERSION: "3.22.1"
-  LLVM_HEXAGON_DIR: "llvm-hexagon-a3d24e4a4eb6" # named by scripts/setup-toolchain.sh
+  LLVM_HEXAGON_DIR: "llvm-hexagon-a3d24e4a4eb6"
 
 jobs:
   build-apk:

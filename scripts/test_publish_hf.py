@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/publish-hf.py `.aegon` header/tensor validation."""
 
 from __future__ import annotations
 
@@ -36,7 +35,6 @@ def build_synthetic_aegon(
     tensors: list[tuple[str, int, int, tuple[int, int, int, int], int, int, int]],
     total_size: int | None = None,
 ) -> Path:
-    """Write a minimal valid `.aegon` v1 file with custom TensorEntry records."""
     cfg_bytes = json.dumps({"arch": "qwen_moe"}).encode("utf-8")
     tok_bytes = b"{}"
 
@@ -86,9 +84,7 @@ class PublishHfValidationTest(unittest.TestCase):
                 Path(tmp) / "qwen4-moe.aegon",
                 arch_id=3,
                 tensors=[
-                    # Mixed expert routing map stored as DType::U16 (8)
                     ("blk.0.exps_map", 8, 1, (4, 0, 0, 0), 8192, 128, 0),
-                    # 4 KiB-aligned Q2G64 experts with Hadamard B=64 (log2=6) + EXPERT_ALIGN_4K (0x10)
                     (
                         "blk.0.exps_q2g64",
                         7,
@@ -98,7 +94,6 @@ class PublishHfValidationTest(unittest.TestCase):
                         8192,
                         publish_hf.TENSOR_FLAG_EXPERT_ALIGN_4K | 6,
                     ),
-                    # 4 KiB-aligned Q3G32 experts with EXPERT_ALIGN_4K only
                     (
                         "blk.0.exps_q3g32",
                         6,
@@ -108,7 +103,6 @@ class PublishHfValidationTest(unittest.TestCase):
                         16384,
                         publish_hf.TENSOR_FLAG_EXPERT_ALIGN_4K,
                     ),
-                    # Regular Q4G32 trunk weight
                     ("blk.0.attn_q.weight", 4, 2, (128, 128, 0, 0), 36864, 8192, 0),
                 ],
             )

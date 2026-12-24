@@ -1,12 +1,4 @@
 #!/usr/bin/env bash
-# Builds the Android native artifacts:
-#   lib/arm64-v8a/libaegon.so            Vulkan + Hexagon + CPU
-#   lib/x86_64/libaegon.so               CPU only (Android emulators)
-#   dsp/libaegon_dsp_skel.so{,.sha256}   Hexagon v75 DSP skeleton
-#   include/aegon.h
-# plus the arm64 CLI tools and arm64/DSP/header copies at the top level of the output folder.
-#
-# Usage: scripts/build-android.sh [out-dir]
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,8 +43,6 @@ if [[ -z "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-}" || -z "${CARGO_TARGET_
   fi
 fi
 
-# Flags for every Android binary: 16 KB LOAD segments (Android 15+), and no build-machine paths.
-# rustc uses the last matching remap, so the most specific prefix comes last.
 SEP=$'\x1f'
 ANDROID_RUSTFLAGS="-Clink-arg=-Wl,-z,max-page-size=16384"
 ANDROID_RUSTFLAGS+="${SEP}--remap-path-prefix=${HOME}=/home-dir"
@@ -95,7 +85,6 @@ cp "${ARM64_OUT}/libaegon.so" "${OUT_DIR}/lib/arm64-v8a/"
 cp "${TARGET_DIR}/x86_64-linux-android/release/libaegon.so" "${OUT_DIR}/lib/x86_64/"
 cp "${ROOT_DIR}/include/aegon.h" "${OUT_DIR}/include/"
 
-# Top-level arm64 copies, for adb pushes and the phone app.
 cp "${ARM64_OUT}/libaegon.so" "${OUT_DIR}/"
 cp "${OUT_DIR}/dsp/libaegon_dsp_skel.so" "${OUT_DIR}/"
 cp "${ARM64_OUT}/aegon-cli" "${OUT_DIR}/"

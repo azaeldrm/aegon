@@ -137,8 +137,6 @@ if [[ "${VERSION}" == *"/"* ]] || [[ "${VERSION}" == *".."* ]] || [[ "${VERSION}
   exit 1
 fi
 
-# npm requires strict semver in package.json; non-semver release labels (e.g. dev-abc1234)
-# keep their original filename label while setting package.json version to 0.0.0-<label>.
 STRIPPED_VER="${VERSION}"
 if [[ "${STRIPPED_VER}" =~ ^v[0-9] ]]; then
   STRIPPED_VER="${STRIPPED_VER#v}"
@@ -154,7 +152,6 @@ else
   NPM_VERSION="0.0.0-${SANITIZED_LABEL}"
 fi
 
-# Verify required inputs exist.
 for required_file in \
   "${DIST_DIR}/lib/arm64-v8a/libaegon.so" \
   "${DIST_DIR}/lib/x86_64/libaegon.so" \
@@ -354,7 +351,6 @@ tar --sort=name \
     -cf - -C "${STAGE_DIR}" "${TAR_TOP}" \
   | gzip -n -9 > "${OUT_DIR_ABS}/${TARBALL_NAME}"
 
-# Stage clean Expo package copy in temp dir without mutating bindings/expo-aegon/.
 NPM_STAGE="${STAGE_DIR}/expo-stage"
 NPM_CACHE="${STAGE_DIR}/npm-cache"
 PACK_OUT="${STAGE_DIR}/pack-out"
@@ -438,13 +434,11 @@ else
   rm -f "${NPM_STAGE}/node_modules"
 fi
 
-# Bake prebuilt native libraries, Hexagon DSP skeleton + SHA-256, and header into android/prebuilt/.
 mkdir -p "${NPM_STAGE}/android/prebuilt"
 cp -a "${TAR_ROOT}/lib" "${NPM_STAGE}/android/prebuilt/lib"
 cp -a "${TAR_ROOT}/dsp" "${NPM_STAGE}/android/prebuilt/dsp"
 cp -a "${TAR_ROOT}/include" "${NPM_STAGE}/android/prebuilt/include"
 
-# Record the exact expected file set inside the packed npm tarball based on package.json "files".
 python3 - "${NPM_STAGE}" "${EXPECTED_EXPO_MANIFEST}" <<'PY'
 import json
 import os

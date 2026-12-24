@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/verify-aar.sh using synthetic AAR archives (no Gradle/NDK required)."""
 
 from __future__ import annotations
 
@@ -16,7 +15,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 VERIFY_AAR = ROOT / "scripts" / "verify-aar.sh"
 
-# Built from parts so repo_policy.py portable-paths never flags this test file.
 HOME_PREFIX = b"/" + b"home/"
 USERS_PREFIX = b"/" + b"Users/"
 
@@ -66,10 +64,10 @@ GOOD_PROGUARD = """\
 def make_elf32(e_machine: int = 164, extra_bytes: bytes = b"") -> bytes:
     hdr = bytearray(52)
     hdr[0:4] = b"\x7fELF"
-    hdr[4] = 1  # ELFCLASS32
-    hdr[5] = 1  # ELFDATA2LSB
-    hdr[6] = 1  # EV_CURRENT
-    struct.pack_into("<HH", hdr, 16, 3, e_machine)  # ET_DYN
+    hdr[4] = 1
+    hdr[5] = 1
+    hdr[6] = 1
+    struct.pack_into("<HH", hdr, 16, 3, e_machine)
     return bytes(hdr) + extra_bytes
 
 
@@ -82,8 +80,6 @@ def make_elf64(
     pt_load_aligns: tuple[int, ...] = (16384, 16384),
     extra_bytes: bytes = b"",
 ) -> bytes:
-    """Build a minimal valid ELF64 shared object with PT_LOAD, .dynstr, .dynamic, and .dynsym."""
-    # Build .dynstr table.
     dynstr = bytearray(b"\x00")
     str_offsets: dict[str, int] = {}
 
@@ -95,28 +91,19 @@ def make_elf64(
 
     dyn_entries: list[tuple[int, int]] = []
     if soname is not None:
-        dyn_entries.append((14, add_str(soname)))  # DT_SONAME
+        dyn_entries.append((14, add_str(soname)))
     for dep in needed:
-        dyn_entries.append((1, add_str(dep)))  # DT_NEEDED
-    dyn_entries.append((0, 0))  # DT_NULL
+        dyn_entries.append((1, add_str(dep)))
+    dyn_entries.append((0, 0))
     dynamic_bytes = b"".join(struct.pack("<qQ", tag, val) for tag, val in dyn_entries)
 
-    # .dynsym: symbol 0 is STN_UNDEF, followed by defined global default-visibility exports.
     dynsym_parts = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]
     for sym in exports:
         st_name = add_str(sym)
-        st_info = (1 << 4) | 2  # STB_GLOBAL | STT_FUNC
+        st_info = (1 << 4) | 2
         dynsym_parts.append(struct.pack("<IBBHQQ", st_name, st_info, 0, 1, 0x1000, 16))
     dynsym_bytes = b"".join(dynsym_parts)
 
-    # Layout:
-    #   [0..64)             ELF64 header
-    #   [64..ph_end)        Program headers (PT_LOAD entries)
-    #   dynstr_off          .dynstr
-    #   dynamic_off         .dynamic
-    #   dynsym_off          .dynsym
-    #   extra_off           extra_bytes (rodata simulation)
-    #   sh_off              Section headers (4 sections: NULL, .dynstr, .dynamic, .dynsym)
     e_ehsize = 64
     e_phentsize = 56
     e_phnum = len(pt_load_aligns)
@@ -146,36 +133,33 @@ def make_elf64(
     e_shoff = len(buf)
     buf.extend(b"\x00" * (e_shnum * e_shentsize))
 
-    # Write ELF64 header.
     buf[0:4] = b"\x7fELF"
-    buf[4] = 2  # ELFCLASS64
-    buf[5] = 1  # ELFDATA2LSB
-    buf[6] = 1  # EV_CURRENT
-    struct.pack_into("<HHI", buf, 16, 3, e_machine, 1)  # ET_DYN, e_machine, EV_CURRENT
+    buf[4] = 2
+    buf[5] = 1
+    buf[6] = 1
+    struct.pack_into("<HHI", buf, 16, 3, e_machine, 1)
     struct.pack_into("<QQQ", buf, 24, 0, e_phoff, e_shoff)
     struct.pack_into("<IHHHHHH", buf, 48, 0, e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, 0)
 
-    # Write PT_LOAD program headers.
     for idx, align in enumerate(pt_load_aligns):
         off = e_phoff + idx * e_phentsize
         struct.pack_into("<IIQQQQQQ", buf, off, 1, 5, 0, 0x10000 * (idx + 1), 0, len(buf), len(buf), align)
 
-    # Write section headers: [0] NULL, [1] .dynstr (SHT_STRTAB=3), [2] .dynamic (SHT_DYNAMIC=6), [3] .dynsym (SHT_DYNSYM=11).
     def write_shdr(index: int, sh_type: int, sh_offset: int, sh_size: int, sh_link: int, sh_entsize: int) -> None:
         off = e_shoff + index * e_shentsize
         struct.pack_into(
             "<IIQQQQIIQQ",
             buf,
             off,
-            0,          # sh_name
+            0,
             sh_type,
-            0,          # sh_flags
-            0,          # sh_addr
+            0,
+            0,
             sh_offset,
             sh_size,
             sh_link,
-            0,          # sh_info
-            8,          # sh_addralign
+            0,
+            8,
             sh_entsize,
         )
 
@@ -200,7 +184,6 @@ class VerifyAarTests(unittest.TestCase):
         self.header = self.tmp / "aegon.h"
         self.header.write_text(SYNTH_HEADER, encoding="utf-8")
 
-        # Include legitimate run-together Rust strings to ensure zero false positives.
         legit_rust_strings = b"/proc mounted?/data/local/tmp/dev/random/proc/self/exe/home-dir/src/lib.rs"
         self.base_dsp = make_elf32(164, extra_bytes=b"hvx_skel_ok\x00")
         self.base_entries: dict[str, bytes] = {

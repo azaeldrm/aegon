@@ -1,8 +1,4 @@
 #!/usr/bin/env python3
-"""Tests for scripts/repo_policy.py: the repository passes, and each check catches a violation.
-
-Violations are laid over the real tree in memory, so nothing on disk changes.
-"""
 
 from __future__ import annotations
 
@@ -17,15 +13,11 @@ import repo_policy as policy
 
 VK_BUILD, PROBE_BUILD = policy.SHADER_BUILDS
 BINDING_HEADER = policy.HEADER_COPIES[0]
-# Built from parts, so this file does not trip the checks it tests.
 HOME = "/" + "home/"
 GRADLEW_STOP_CMD = "./gradlew --st" + "op"
 
 
 class OverlayOnly(policy.Repo):
-    """Just the overlay. For the checks that read each file on its own: rescanning the whole tree
-    in every test is slow, and RealRepository already shows the rest is clean."""
-
     def files(self):
         return sorted(p for p, data in self.overlay.items() if data is not None)
 
@@ -40,7 +32,6 @@ class PolicyTest(unittest.TestCase):
         self.real = policy.Repo()
 
     def edit(self, path, old, new):
-        """An overlay entry: `path` with the first `old` replaced. Fails if `old` is gone."""
         text = self.real.read(path)
         self.assertIsNotNone(text, path)
         self.assertIn(old, text, f"{path} changed: update this test")
@@ -182,7 +173,6 @@ class CAbi(PolicyTest):
     def test_exported_but_not_declared(self):
         fn = '\n#[unsafe(no_mangle)]\npub extern "C" fn aegon_ghost() {}\n'
         self.assertCaught("c-abi", self.append(self.LIB, fn), "aegon_ghost is not declared")
-        # The same in another module: exports may move out of lib.rs.
         self.assertCaught("c-abi", {"crates/aegon-abi/src/extra/x.rs": fn.encode()}, "aegon_ghost is not declared")
 
     def test_export_loses_no_mangle(self):
@@ -273,7 +263,6 @@ class PortablePaths(PolicyTest):
 
 class IgnoreFiles(PolicyTest):
     def test_uncovered_output(self):
-        # With the rule gone, the message names a sample path that ends in the same folder.
         for rule in ("build/", ".gradle/", ".kotlin/", ".cxx/", "/.local/"):
             with self.subTest(rule):
                 overlay = self.edit(".gitignore", f"\n{rule}\n", "\n")
@@ -329,7 +318,6 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
     def test_fails_on_a_bad_tree_on_disk(self):
-        """A repository with nothing in it but gitignored vendor files and a symlink."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             subprocess.run(["git", "init", "-q", tmp], check=True)

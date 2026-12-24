@@ -1,5 +1,3 @@
-// Put an APK into the site and write its version, size and SHA-256 into index.html.
-//   node tools/release.mjs <apk> <version>
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";

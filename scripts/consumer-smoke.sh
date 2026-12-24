@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# End-to-end consumer smoke tests for Aegon Android release artifacts:
-#   maven - builds android/aegon-sdk/consumer-smoke against the packaged Maven zip
-#   expo  - installs expo-aegon-<ver>.tgz into a fresh temp Expo app outside the repo,
-#           runs expo prebuild + release Gradle build with Rust and LLVM unreachable
-#   tiers - proves all 4 Gradle priority tiers, x86_64-only build, and fail-fast on
-#           tampered DSP hash, missing ABI, missing file, and missing explicit prebuilt dir
-#
-# Usage:
-#   scripts/consumer-smoke.sh --version V --release-dir DIR [--only CASE]... [--work DIR] [--keep]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -229,7 +220,6 @@ LOGS_DIR="${WORK_DIR}/logs"
 NO_RUST_BIN="${WORK_DIR}/no-rust-bin"
 mkdir -p "${LOGS_DIR}" "${NO_RUST_BIN}"
 
-# Make Rust and upstream LLVM unreachable during prebuilt Gradle builds.
 for tool in cargo rustc rustup; do
   cat > "${NO_RUST_BIN}/${tool}" <<EOF
 #!/usr/bin/env bash
@@ -258,8 +248,6 @@ apk_size_mb() {
   awk -v b="${bytes}" 'BEGIN { printf "%.1f MB", b / 1048576.0 }'
 }
 
-# Runs ./gradlew --no-daemon with Rust & LLVM unreachable.
-# Caller may pass extra env overrides via EXTRA_ENV=(KEY=VAL ...).
 run_gradle_raw() {
   local project_dir="$1"
   local log_file="$2"
@@ -314,7 +302,7 @@ run_gradle_expect_fail() {
 verify_apk_contents() {
   local case_name="$1"
   local apk_path="$2"
-  local require_dsp_sha="$3" # "1" or "0"
+  local require_dsp_sha="$3"
 
   python3 - "${case_name}" "${apk_path}" "${require_dsp_sha}" <<'PY'
 import hashlib
@@ -457,7 +445,6 @@ print(f"  OK [{case_name}]: APK verified (arm64-v8a + x86_64, 16 KB aligned, DSP
 PY
 }
 
-# --- Case 1: Maven consumer (android/aegon-sdk/consumer-smoke) ---
 run_case_maven() {
   local repo_dir="${WORK_DIR}/maven-repo"
   local smoke_dir="${WORK_DIR}/maven-smoke"
@@ -468,7 +455,6 @@ run_case_maven() {
 
   unzip -q "${MAVEN_ZIP}" -d "${repo_dir}" || return 1
 
-  # Discover the published Maven version inside the zip.
   local aar_ver
   aar_ver="$(find "${repo_dir}/dev/aegoninfer/aegon-android" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | head -n 1 || true)"
   if [[ -z "${aar_ver}" ]]; then
@@ -476,7 +462,6 @@ run_case_maven() {
     return 1
   fi
 
-  # Copy consumer-smoke into temp workdir without build outputs so the git checkout stays clean.
   python3 - "${REPO_ROOT}/android/aegon-sdk/consumer-smoke" "${smoke_dir}" <<'PY' || return 1
 import os, shutil, sys
 src_root, dst_root = sys.argv[1], sys.argv[2]
@@ -519,7 +504,6 @@ PY
   fi
 }
 
-# --- Shared Expo consumer app setup ---
 EXPO_APP_DIR="${WORK_DIR}/expo-app"
 EXPO_APP_READY=0
 
@@ -591,7 +575,6 @@ EOF
   EXPO_APP_READY=1
 }
 
-# --- Case 2: Expo prebuilt consumer (.tgz -> expo prebuild -> Gradle release APK) ---
 run_case_expo() {
   local log_file="${LOGS_DIR}/expo.log"
   local apk="${EXPO_APP_DIR}/android/app/build/outputs/apk/release/app-release.apk"
@@ -620,7 +603,6 @@ run_case_expo() {
   fi
 }
 
-# --- Case 3: 4 priority tiers + x86_64-only + tampered hash / missing ABI / missing file ---
 run_case_tiers() {
   ensure_expo_app || return 1
 
@@ -638,7 +620,6 @@ run_case_tiers() {
     return 1
   fi
 
-  # Helper to always restore bundled_dir if a sub-check fails partway through.
   restore_bundled() {
     if [[ -d "${bundled_backup}" ]]; then
       rm -rf "${bundled_dir}"
@@ -647,7 +628,6 @@ run_case_tiers() {
   }
   trap 'restore_bundled; cleanup' EXIT
 
-  # 1. Tier 3: bundled android/prebuilt/
   EXTRA_ENV=()
   run_gradle_expect_pass "${android_dir}" "${LOGS_DIR}/tier3-bundled.log" :expo-aegon:assembleRelease || return 1
   grep -Eq 'expo-aegon: native mode = prebuilt \(bundled' "${LOGS_DIR}/tier3-bundled.log" || {
@@ -656,8 +636,6 @@ run_case_tiers() {
   }
   echo "  OK [tiers]: Tier 3 (bundled android/prebuilt/) passed"
 
-  # 2. Tier 2: explicit -PaegonPrebuiltDir and AEGON_PREBUILT_DIR override Tier 3
-  # Poison Tier 3's DSP hash so only Tier 2 can succeed.
   cp -a "${bundled_dir}" "${bundled_backup}" || return 1
   printf '%064d  libaegon_dsp_skel.so\n' 0 > "${bundled_dir}/dsp/libaegon_dsp_skel.so.sha256" || return 1
 
@@ -677,7 +655,6 @@ run_case_tiers() {
     return 1
   }
 
-  # Restore valid Tier 3, then prove a nonexistent explicit Tier 2 fails (no fallback to Tier 3).
   restore_bundled
   EXTRA_ENV=()
   run_gradle_expect_fail "tiers/tier2-nonexistent" "does not exist" \
@@ -685,7 +662,6 @@ run_case_tiers() {
     :expo-aegon:assembleRelease "-PaegonPrebuiltDir=${WORK_DIR}/does-not-exist" || return 1
   echo "  OK [tiers]: Tier 2 (-PaegonPrebuiltDir / AEGON_PREBUILT_DIR & no fallback) passed"
 
-  # 3. Tier 1: -PaegonBuildFromSource=true and AEGON_BUILD_FROM_SOURCE=1 override Tier 2 & Tier 3
   EXTRA_ENV=()
   run_gradle_expect_fail "tiers/tier1-prop" "outside a full Aegon repository checkout" \
     "${android_dir}" "${LOGS_DIR}/tier1-prop.log" \
@@ -697,7 +673,6 @@ run_case_tiers() {
     :expo-aegon:assembleRelease || return 1
   echo "  OK [tiers]: Tier 1 (-PaegonBuildFromSource / AEGON_BUILD_FROM_SOURCE) passed"
 
-  # 4. Tier 4: no override and no bundled android/prebuilt/ -> source build (stops with 3 ways forward)
   mv "${bundled_dir}" "${bundled_backup}" || return 1
   EXTRA_ENV=()
   run_gradle_expect_fail "tiers/tier4-default" "outside a full Aegon repository checkout" \
@@ -710,7 +685,6 @@ run_case_tiers() {
   restore_bundled
   echo "  OK [tiers]: Tier 4 (default source build outside checkout) passed"
 
-  # 5. Tampered & malformed DSP SHA-256 fail fast
   local bad_hash_dir="${WORK_DIR}/tier-bad-hash"
   rm -rf "${bad_hash_dir}" || return 1
   cp -a "${prebuilt_extract}" "${bad_hash_dir}" || return 1
@@ -725,7 +699,6 @@ run_case_tiers() {
     "${android_dir}" "${LOGS_DIR}/tier-malformed-hash.log" \
     :expo-aegon:assembleRelease "-PaegonPrebuiltDir=${bad_hash_dir}" || return 1
 
-  # 6. Missing ABI fails fast; x86_64-only build succeeds
   local missing_abi_dir="${WORK_DIR}/tier-missing-abi"
   rm -rf "${missing_abi_dir}" || return 1
   cp -a "${prebuilt_extract}" "${missing_abi_dir}" || return 1
@@ -743,7 +716,6 @@ run_case_tiers() {
     :expo-aegon:assembleRelease "-PaegonPrebuiltDir=${x86_only_dir}" -PreactNativeArchitectures=x86_64 || return 1
   echo "  OK [tiers]: x86_64-only build passed"
 
-  # 7. Missing DSP file & missing header fail fast
   local missing_file_dir="${WORK_DIR}/tier-missing-file"
   rm -rf "${missing_file_dir}" || return 1
   cp -a "${prebuilt_extract}" "${missing_file_dir}" || return 1

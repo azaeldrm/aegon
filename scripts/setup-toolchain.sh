@@ -1,16 +1,9 @@
 #!/usr/bin/env bash
-# Builds the upstream LLVM that compiles the Hexagon DSP code into .toolchain/llvm.
-#
-# The pinned commit is on LLVM main because the newest release (23.1.8) rejects -mhmx and every HMX
-# instruction. Only clang, lld and the binutils for the Hexagon target are built: about 10 minutes on
-# 24 cores. Needs git, a C++17 compiler and python3; cmake and ninja come from PyPI if missing.
-#
-#   LLVM_JOBS=8 ./scripts/setup-toolchain.sh
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLCHAIN_DIR="${ROOT_DIR}/.toolchain"
-LLVM_COMMIT="a3d24e4a4eb6066c4f3cb0cab31c452994c1c635" # clang 24.0.0git
+LLVM_COMMIT="a3d24e4a4eb6066c4f3cb0cab31c452994c1c635"
 LLVM_NAME="llvm-hexagon-${LLVM_COMMIT:0:12}"
 LLVM_DIR="${TOOLCHAIN_DIR}/${LLVM_NAME}"
 WORK_DIR="${TOOLCHAIN_DIR}/build-${LLVM_NAME}"
@@ -31,8 +24,6 @@ if [ ! -x "${LLVM_DIR}/bin/clang" ]; then
   git -C "${WORK_DIR}/src" fetch -q --depth 1 https://github.com/llvm/llvm-project.git "${LLVM_COMMIT}"
   git -C "${WORK_DIR}/src" checkout -q --detach FETCH_HEAD
 
-  # clang and lld write their source location into every library they produce. Name the public
-  # repository, so that no build-machine path ends up in the DSP library (verify-aar.sh rejects those).
   echo "Building LLVM for Hexagon with ${JOBS} jobs..."
   cmake -G Ninja -S "${WORK_DIR}/src/llvm" -B "${WORK_DIR}/build" \
     -DCMAKE_BUILD_TYPE=Release \

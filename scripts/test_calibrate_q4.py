@@ -1,5 +1,3 @@
-"""Pack parsing in calibrate-q4.py (the GPTQ part needs torch and a GPU, so it is not covered here)."""
-
 import contextlib
 import importlib.util
 import io
@@ -25,8 +23,8 @@ class ReadTable(unittest.TestCase):
     def test_only_plain_2d_q4_matrices_are_listed(self) -> None:
         rows = [
             entry("blk.0.attn_q.weight", 4, (4, 64), 8192, 160),
-            entry("blk.0.ffn_up.weight", 4, (4, 64), 8448, 160, flags=6),  # Hadamard-rotated
-            entry("blk.0.ffn_gate.weight", 6, (4, 64), 8704, 160),  # Q3_G32
+            entry("blk.0.ffn_up.weight", 4, (4, 64), 8448, 160, flags=6),
+            entry("blk.0.ffn_gate.weight", 6, (4, 64), 8704, 160),
             entry("output_norm.weight", 0, (64,), 8960, 256),
         ]
         header = cal.MAGIC.ljust(48, b"\0") + struct.pack("<QI", cal.HEADER_SIZE, len(rows))

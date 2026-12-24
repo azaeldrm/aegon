@@ -1,8 +1,4 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/package-release.sh using small synthetic ELF inputs.
-
-No network, Gradle, Rust, or LLVM needed; runs in a few seconds.
-"""
 
 from __future__ import annotations
 
@@ -29,7 +25,6 @@ def make_elf64(
     p_align: int = 16384,
     payload: bytes = b"",
 ) -> bytes:
-    """Minimal valid ELF64 little-endian binary with one PT_LOAD segment and optional payload."""
     phoff = 64
     phentsize = 56
     phnum = 1
@@ -38,14 +33,13 @@ def make_elf64(
 
     buf = bytearray(total_size)
     buf[0:4] = b"\x7fELF"
-    buf[4] = 2  # ELFCLASS64
-    buf[5] = 1  # ELFDATA2LSB
-    buf[6] = 1  # EV_CURRENT
+    buf[4] = 2
+    buf[5] = 1
+    buf[6] = 1
     struct.pack_into("<HHI", buf, 16, e_type, e_machine, 1)
     struct.pack_into("<Q", buf, 32, phoff)
     struct.pack_into("<HHH", buf, 52, 64, phentsize, phnum)
 
-    # PT_LOAD (p_type=1, p_flags=PF_R|PF_X=5)
     struct.pack_into("<IIQQQQQQ", buf, phoff, 1, 5, 0, 0, 0, total_size, total_size, p_align)
     if payload:
         buf[header_end:] = payload
@@ -53,12 +47,11 @@ def make_elf64(
 
 
 def make_elf32_hexagon(*, e_machine: int = 164, e_type: int = 3, payload: bytes = b"") -> bytes:
-    """Minimal valid ELF32 little-endian Hexagon shared object."""
     buf = bytearray(64 + len(payload))
     buf[0:4] = b"\x7fELF"
-    buf[4] = 1  # ELFCLASS32
-    buf[5] = 1  # ELFDATA2LSB
-    buf[6] = 1  # EV_CURRENT
+    buf[4] = 1
+    buf[5] = 1
+    buf[6] = 1
     struct.pack_into("<HHI", buf, 16, e_type, e_machine, 1)
     if payload:
         buf[64:] = payload
@@ -75,7 +68,6 @@ class PackageReleaseTest(unittest.TestCase):
         self.aar = self.tmp / "stub.aar"
         self.maven_zip = self.tmp / "stub-maven.zip"
 
-        # Legitimate Android paths run together in Rust .rodata must never trigger false positives.
         legit_rodata = b"mounted?/data/local/tmp/dev/random/proc/self/exe/var/tmp/cache"
         arm64_so = make_elf64(e_machine=183, payload=legit_rodata)
         x86_64_so = make_elf64(e_machine=62, payload=legit_rodata)
@@ -152,7 +144,6 @@ class PackageReleaseTest(unittest.TestCase):
         res = self.run_package(version="v0.2.0")
         self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
 
-        # Source tree untouched.
         self.assertEqual((EXPO_DIR / "android" / "prebuilt").exists(), prebuilt_before)
         self.assertEqual((EXPO_DIR / "build").exists(), build_before)
 
@@ -167,13 +158,11 @@ class PackageReleaseTest(unittest.TestCase):
         for fname in expected_artifacts + ["SHA256SUMS.txt"]:
             self.assertTrue((self.out / fname).is_file(), f"missing {fname}")
 
-        # SHA256SUMS.txt covers all 6 artifacts including expo-aegon-v0.2.0.tgz.
         sums_lines = (self.out / "SHA256SUMS.txt").read_text(encoding="utf-8").strip().splitlines()
         self.assertEqual(len(sums_lines), len(expected_artifacts))
         listed = [line.split()[1] for line in sums_lines]
         self.assertEqual(listed, expected_artifacts)
 
-        # Native tarball has renamed top folder, both ABIs, and DSP .sha256.
         with tarfile.open(self.out / "aegon-native-android-v0.2.0.tar.gz", "r:gz") as tf:
             names = {m.name for m in tf.getmembers() if m.isfile()}
         self.assertEqual(
@@ -191,7 +180,6 @@ class PackageReleaseTest(unittest.TestCase):
             },
         )
 
-        # Expo tarball has version 0.2.0, LICENSE, built JS, prebuilt binaries, and no stray files.
         with tarfile.open(self.out / "expo-aegon-v0.2.0.tgz", "r:gz") as tf:
             expo_names = {m.name for m in tf.getmembers() if m.isfile()}
             pkg = json.loads(tf.extractfile("package/package.json").read().decode("utf-8"))
@@ -302,7 +290,6 @@ class PackageReleaseTest(unittest.TestCase):
                     target.write_bytes(saved)
 
     def test_path_leak_fails(self):
-        # Built from fragments so this test file does not trip repo_policy portable-paths.
         leaks = [
             b"panic:/" + b"home/alice/aegon/src/lib.rs",
             b"err/" + b"srv/code/aegon/crates/aegon-abi",
