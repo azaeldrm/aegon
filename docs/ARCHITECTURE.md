@@ -1,6 +1,7 @@
 # Architecture map
 
 Where things live and how they fit together. Rules and commands are in [`AGENTS.md`](../AGENTS.md); using the engine is in [`quickstart.md`](quickstart.md); measurements are in `BENCHMARKS.md`.
+Hardware quirks, ordering rules and other non-obvious invariants are in [`ENGINE_NOTES.md`](ENGINE_NOTES.md).
 
 ## How the parts connect
 
