@@ -12,6 +12,12 @@
 <meta property="og:title" content="Aegon: LLM inference on your phone">
 <meta property="og:description" content="Aegon runs open language models directly on an Android phone, on its NPU and GPU.">
 <meta property="og:type" content="website">
+<meta property="og:url" content="https://aegoninfer.dev/">
+<meta property="og:image" content="https://aegoninfer.dev/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Aegon: LLM inference on your phone">
+<meta name="twitter:card" content="summary_large_image">
 <!-- Before first paint: dark unless the reader chose light here earlier. -->
 <style>html{background:#101113}html[data-theme="light"]{background:#F2F1EB}</style>
 <script>
@@ -64,7 +70,7 @@
         <a class="btn" href="#app">Try it on Android</a>
       </div>
       <dl class="stats">
-        <div><dt>tok/s prefill<br>Gemma 4 E2B</dt><dd class="on">601.6</dd></div>
+        <div><dt>tok/s prefill<br>Gemma 4 E2B</dt><dd class="on">1,270</dd></div>
         <div><dt>tok/s decode<br>Qwen3.5-2B</dt><dd>42.8</dd></div>
         <div><dt>GPU → NPU handoff<br>Gemma 4 E2B</dt><dd>6.5 ms</dd></div>
       </dl>
@@ -87,12 +93,12 @@
       <div class="speeds">
         <div class="hd" aria-hidden="true"><span></span><span>Prefill</span><span>Decode</span></div>
         <details name="model">
-          <summary><span class="n"><strong>Gemma 4 E2B</strong><small>Hybrid</small></span><span class="v hy"><b>601.6<small> tok/s</small></b><i style="--v:1.0000"></i></span><span class="v hy"><b>34.2<small> tok/s</small></b><i style="--v:0.7991"></i></span></summary>
+          <summary><span class="n"><strong>Gemma 4 E2B</strong><small>Hexagon</small></span><span class="v hx"><b>1,270<small> tok/s</small></b><i style="--v:1.0000"></i></span><span class="v hx"><b>36.6<small> tok/s</small></b><i style="--v:0.8551"></i></span></summary>
           <div class="modes">
           <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
-            <div class="r hy"><span>Hybrid</span><i style="--v:0.9139"></i><b>601.6<small> tok/s</small></b></div>
-            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>658.3<small> tok/s</small></b></div>
-            <div class="r hx"><span>Hexagon</span><i style="--v:0.2955"></i><b>194.5<small> tok/s</small></b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.4737"></i><b>601.6<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:0.5183"></i><b>658.3<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>1,270<small> tok/s</small></b></div>
           </div>
           <div><h3>Decode</h3><p>How fast it writes the answer</p>
             <div class="r hy"><span>Hybrid</span><i style="--v:0.9048"></i><b>34.2<small> tok/s</small></b></div>
@@ -102,7 +108,7 @@
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>LFM3-1.7B</strong><small>Hybrid</small></span><span class="v hy"><b>372<small> tok/s</small></b><i style="--v:0.6184"></i></span><span class="v hy"><b>41.1<small> tok/s</small></b><i style="--v:0.9603"></i></span></summary>
+          <summary><span class="n"><strong>LFM3-1.7B</strong><small>Hybrid</small></span><span class="v hy"><b>372<small> tok/s</small></b><i style="--v:0.2929"></i></span><span class="v hy"><b>41.1<small> tok/s</small></b><i style="--v:0.9603"></i></span></summary>
           <div class="modes">
           <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
             <div class="r hy"><span>Hybrid</span><i style="--v:0.9973"></i><b>372<small> tok/s</small></b></div>
@@ -114,10 +120,11 @@
             <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>42.2<small> tok/s</small></b></div>
             <div class="r hx"><span>Hexagon</span><i style="--v:0.9716"></i><b>41.0<small> tok/s</small></b></div>
           </div>
+            <p class="nb">With its DSpark draft model on the GPU, decode reached 37.3–50.5 tok/s on code, 56.5–65.6 on maths and up to 100.6 when quoting from the prompt.</p>
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>MiniCPM5-2B</strong><small>Hybrid</small></span><span class="v hy"><b>239<small> tok/s</small></b><i style="--v:0.3973"></i></span><span class="v hy"><b>29.9<small> tok/s</small></b><i style="--v:0.6986"></i></span></summary>
+          <summary><span class="n"><strong>MiniCPM5-2B</strong><small>Hybrid</small></span><span class="v hy"><b>239<small> tok/s</small></b><i style="--v:0.1882"></i></span><span class="v hy"><b>29.9<small> tok/s</small></b><i style="--v:0.6986"></i></span></summary>
           <div class="modes">
           <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
             <div class="r hy"><span>Hybrid</span><i style="--v:0.9598"></i><b>239<small> tok/s</small></b></div>
@@ -132,7 +139,7 @@
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>Qwen3.5-2B</strong><small>Hybrid</small></span><span class="v hy"><b>215.5<small> tok/s</small></b><i style="--v:0.3582"></i></span><span class="v hy"><b>42.8<small> tok/s</small></b><i style="--v:1.0000"></i></span></summary>
+          <summary><span class="n"><strong>Qwen3.5-2B</strong><small>Hybrid</small></span><span class="v hy"><b>215.5<small> tok/s</small></b><i style="--v:0.1697"></i></span><span class="v hy"><b>42.8<small> tok/s</small></b><i style="--v:1.0000"></i></span></summary>
           <div class="modes">
           <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
             <div class="r hy"><span>Hybrid</span><i style="--v:0.8998"></i><b>215.5<small> tok/s</small></b></div>
@@ -147,7 +154,7 @@
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>Gemma 4 E4B</strong><small>Hybrid</small></span><span class="v hy"><b>205.9<small> tok/s</small></b><i style="--v:0.3423"></i></span><span class="v hy"><b>23.0<small> tok/s</small></b><i style="--v:0.5374"></i></span></summary>
+          <summary><span class="n"><strong>Gemma 4 E4B</strong><small>Hybrid</small></span><span class="v hy"><b>205.9<small> tok/s</small></b><i style="--v:0.1621"></i></span><span class="v hy"><b>23.0<small> tok/s</small></b><i style="--v:0.5374"></i></span></summary>
           <div class="modes">
           <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
             <div class="r hy"><span>Hybrid</span><i style="--v:0.9519"></i><b>205.9<small> tok/s</small></b></div>
@@ -162,7 +169,7 @@
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>Granite 4.2 3B</strong><small>Hybrid</small></span><span class="v hy"><b>144<small> tok/s</small></b><i style="--v:0.2394"></i></span><span class="v hy"><b>19.2<small> tok/s</small></b><i style="--v:0.4486"></i></span></summary>
+          <summary><span class="n"><strong>Granite 4.2 3B</strong><small>Hybrid</small></span><span class="v hy"><b>144<small> tok/s</small></b><i style="--v:0.1134"></i></span><span class="v hy"><b>19.2<small> tok/s</small></b><i style="--v:0.4486"></i></span></summary>
           <div class="modes">
           <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
             <div class="r hy"><span>Hybrid</span><i style="--v:0.9863"></i><b>144<small> tok/s</small></b></div>
@@ -177,7 +184,7 @@
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>Qwen3.5-4B</strong><small>Hybrid</small></span><span class="v hy"><b>89.5<small> tok/s</small></b><i style="--v:0.1488"></i></span><span class="v hy"><b>23.8<small> tok/s</small></b><i style="--v:0.5561"></i></span></summary>
+          <summary><span class="n"><strong>Qwen3.5-4B</strong><small>Hybrid</small></span><span class="v hy"><b>89.5<small> tok/s</small></b><i style="--v:0.0705"></i></span><span class="v hy"><b>23.8<small> tok/s</small></b><i style="--v:0.5561"></i></span></summary>
           <div class="modes">
           <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
             <div class="r hy"><span>Hybrid</span><i style="--v:0.9031"></i><b>89.5<small> tok/s</small></b></div>
@@ -192,7 +199,7 @@
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>Granite 4.2 8B</strong><small>Vulkan</small></span><span class="v vk"><b>69<small> tok/s</small></b><i style="--v:0.1147"></i></span><span class="v vk"><b>8.2<small> tok/s</small></b><i style="--v:0.1916"></i></span></summary>
+          <summary><span class="n"><strong>Granite 4.2 8B</strong><small>Vulkan</small></span><span class="v vk"><b>69<small> tok/s</small></b><i style="--v:0.0543"></i></span><span class="v vk"><b>8.2<small> tok/s</small></b><i style="--v:0.1916"></i></span></summary>
           <div class="modes">
           <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
             <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>69<small> tok/s</small></b></div>
@@ -203,16 +210,33 @@
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>Qwen4-35B-A3B</strong><small>Hexagon</small></span><span class="v hx"><b>11.1<small> tok/s</small></b><i style="--v:0.0185"></i></span><span class="v hx"><b>10.18<small> tok/s</small></b><i style="--v:0.2379"></i></span></summary>
+          <summary><span class="n"><strong>MiniCPM5-15B-A2.5B</strong><small>Hybrid</small></span><span class="v hy"><b>19.2<small> tok/s</small></b><i style="--v:0.0151"></i></span><span class="v hy"><b>17.1<small> tok/s</small></b><i style="--v:0.3995"></i></span></summary>
           <div class="modes">
           <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
-            <div class="r vk"><span>Vulkan</span><i style="--v:0.9550"></i><b>10.6<small> tok/s</small></b></div>
-            <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>11.1<small> tok/s</small></b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8067"></i><b>19.2<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>23.8<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.6639"></i><b>15.8<small> tok/s</small></b></div>
           </div>
           <div><h3>Decode</h3><p>How fast it writes the answer</p>
-            <div class="r vk"><span>Vulkan</span><i style="--v:0.5255"></i><b>5.35<small> tok/s</small></b></div>
-            <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>10.18<small> tok/s</small></b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:1.0000"></i><b>17.1<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:0.9123"></i><b>15.6<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.9942"></i><b>17.0<small> tok/s</small></b></div>
           </div>
+            <p class="nb">Speed depends on free memory: these runs had 5.8–6.6 GiB free. With about 5 GiB free, Hexagon and Hybrid decode at 12.7 tok/s.</p>
+          </div>
+        </details>
+        <details name="model">
+          <summary><span class="n"><strong>Qwen4-35B-A3B</strong><small>Hexagon</small></span><span class="v hx"><b>10.01<small> tok/s</small></b><i style="--v:0.0079"></i></span><span class="v hx"><b>6.51<small> tok/s</small></b><i style="--v:0.1521"></i></span></summary>
+          <div class="modes">
+          <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>10.6<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.9443"></i><b>10.01<small> tok/s</small></b></div>
+          </div>
+          <div><h3>Decode</h3><p>How fast it writes the answer</p>
+            <div class="r vk"><span>Vulkan</span><i style="--v:0.8218"></i><b>5.35<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>6.51<small> tok/s</small></b></div>
+          </div>
+            <p class="nb">Hexagon decodes at 9.45 tok/s after a short prompt and 6.2–6.7 tok/s on everyday answers.</p>
           </div>
         </details>
       </div>

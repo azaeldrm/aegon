@@ -2,14 +2,16 @@
   "models": [
     {
       "name": "Gemma 4 E2B",
+      "row": "hexagon",
       "size": "2.27",
-      "hexagon": { "load": "0.42", "memory": "1.13", "reads": "194.5", "writes": "36.6" },
+      "hexagon": { "load": "0.42", "memory": "1.29", "reads": "1270", "writes": "36.6" },
       "vulkan": { "load": "1.42", "memory": "2.30", "reads": "658.3", "writes": "37.8" },
       "hybrid": { "load": "2.55", "memory": "2.36", "reads": "601.6", "writes": "34.2" }
     },
     {
       "name": "LFM3-1.7B",
       "size": "0.91",
+      "note": "With its DSpark draft model on the GPU, decode reached 37.3–50.5 tok/s on code, 56.5–65.6 on maths and up to 100.6 when quoting from the prompt.",
       "hexagon": { "memory": "1.00", "reads": "109", "writes": "41.0" },
       "vulkan": { "memory": "1.19", "reads": "373", "writes": "42.2" },
       "hybrid": { "memory": "1.24", "reads": "372", "writes": "41.1" }
@@ -56,10 +58,19 @@
       "vulkan": { "memory": "4.86", "reads": "69", "writes": "8.2" }
     },
     {
+      "name": "MiniCPM5-15B-A2.5B",
+      "size": "5.58",
+      "note": "Speed depends on free memory: these runs had 5.8–6.6 GiB free. With about 5 GiB free, Hexagon and Hybrid decode at 12.7 tok/s.",
+      "hexagon": { "memory": "2.5", "reads": "15.8", "writes": "17.0" },
+      "vulkan": { "memory": "4.1", "reads": "23.8", "writes": "15.6" },
+      "hybrid": { "memory": "4.2", "reads": "19.2", "writes": "17.1" }
+    },
+    {
       "name": "Qwen4-35B-A3B",
       "row": "hexagon",
-      "size": "20.73",
-      "hexagon": { "load": "1.55", "memory": "1.88", "reads": "11.1", "writes": "10.18" },
+      "size": "21.54",
+      "note": "Hexagon decodes at 9.45 tok/s after a short prompt and 6.2–6.7 tok/s on everyday answers.",
+      "hexagon": { "load": "1.55", "memory": "1.54", "reads": "10.01", "writes": "6.51" },
       "vulkan": { "load": "4.85", "memory": "6.66", "reads": "10.6", "writes": "5.35" }
     }
   ]
