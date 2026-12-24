@@ -54,6 +54,86 @@ pub const MAX_VERIFY_BATCH_DELTANET: usize = 4;
 pub const MAX_VERIFY_BATCH_NO_DELTANET: usize = 8;
 const MAX_VERIFY_BATCH: usize = MAX_VERIFY_BATCH_NO_DELTANET;
 const AEGON_AUX_TAP_MAX_LAYERS: usize = 8;
+pub const QWEN35_HMX_MAX_BATCH: usize = 128;
+pub const QWEN35_PREFILL_L2_BYTES: usize = 13824 * 1024;
+
+#[inline]
+fn align128_f32(n_f32: usize) -> usize {
+    (n_f32.saturating_mul(4).saturating_add(127)) & !127
+}
+
+pub fn qwen35_hmx_prefill_l2_bytes(cfg: &Qwen35Config, batch: usize) -> usize {
+    let hs = cfg.hidden_size;
+    let inter = cfg.intermediate_size;
+    let q_dim = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
+    let kv_dim = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
+    let inner = cfg.ssm_inner_size;
+    let qkv_dim = cfg.ssm_qkv_dim();
+
+    let mut has_dn = false;
+    let mut has_sc = false;
+    let mut has_attn = false;
+    for l in 0..cfg.num_hidden_layers {
+        match cfg.layer_kind(l) {
+            DenseLayerKind::DeltaNet => has_dn = true,
+            DenseLayerKind::ShortConv => has_sc = true,
+            DenseLayerKind::FullAttn | DenseLayerKind::SlidingAttn => has_attn = true,
+        }
+    }
+
+    let off_phase = align128_f32(batch * hs).saturating_mul(2);
+    let mut max_off = off_phase;
+
+    if has_dn {
+        let mut off = off_phase + align128_f32(batch * qkv_dim) + align128_f32(batch * inner);
+        off = off.max(off_phase + align128_f32(batch * hs));
+        off += align128_f32(batch * inner);
+        max_off = max_off.max(off);
+    }
+    if has_sc {
+        let off = off_phase + align128_f32(batch * 3 * hs) + align128_f32(batch * hs);
+        max_off = max_off.max(off);
+    }
+    if has_attn {
+        let off = if cfg.gated_attention {
+            off_phase
+                + align128_f32(batch * q_dim * 2)
+                + align128_f32(batch * q_dim).max(align128_f32(batch * hs))
+                + align128_f32(batch * q_dim)
+                + align128_f32(batch * kv_dim)
+                + align128_f32(batch * kv_dim)
+        } else {
+            let pre = (off_phase
+                + align128_f32(batch * q_dim)
+                + align128_f32(batch * kv_dim)
+                + align128_f32(batch * kv_dim))
+                .max(off_phase + align128_f32(batch * hs));
+            pre + align128_f32(batch * q_dim)
+        };
+        max_off = max_off.max(off);
+    }
+    {
+        let off = off_phase
+            + align128_f32(batch * inter)
+            + align128_f32(batch * inter).max(align128_f32(batch * hs));
+        max_off = max_off.max(off);
+    }
+    max_off
+}
+
+pub fn qwen35_hmx_max_prefill_batch(cfg: &Qwen35Config) -> usize {
+    for b in [128usize, 96, 64, 32] {
+        if qwen35_hmx_prefill_l2_bytes(cfg, b) <= QWEN35_PREFILL_L2_BYTES {
+            return b;
+        }
+    }
+    for b in (1..32).rev() {
+        if qwen35_hmx_prefill_l2_bytes(cfg, b) <= QWEN35_PREFILL_L2_BYTES {
+            return b;
+        }
+    }
+    1
+}
 
 #[inline]
 pub fn max_verify_batch_for_config(cfg: &Qwen35Config) -> usize {
@@ -2576,6 +2656,7 @@ pub struct Qwen35HexagonModel {
     pub vtcm_bytes: u64,
     pub dsp_threads: u32,
     pub power_vote_mask: u32,
+    pub hmx_on: bool,
     dsp_lease: DspResourceLease,
     slabs: Vec<Qwen35RpcSlab>,
     moe: Option<Qwen35MoeModelData>,
@@ -3679,6 +3760,7 @@ impl Qwen35HexagonModel {
             }
         };
         let stripe_on = hvx_stripe_enabled(init_out[1]);
+        let hmx_on = ((init_out[5] >> 40) & 1) != 0;
         let has_3d_moe = moe_expert_names.iter().any(|en| en.is_aegon_3d);
         if has_3d_moe && !stripe_on {
             rpc.close(dsp_handle);
@@ -4090,7 +4172,7 @@ impl Qwen35HexagonModel {
         }
         if crate::dense_profile_enabled() {
             eprintln!(
-                "[qwen35-hex] stripe_on={stripe_on} striped_mats={stripe_mat_count} lm_head_striped={lm_head_striped} rearrange_ms={:.2}",
+                "[qwen35-hex] stripe_on={stripe_on} hmx_on={hmx_on} striped_mats={stripe_mat_count} lm_head_striped={lm_head_striped} rearrange_ms={:.2}",
                 stripe_rearrange_dur.as_secs_f64() * 1e3
             );
         }
@@ -4170,6 +4252,7 @@ impl Qwen35HexagonModel {
             vtcm_bytes: init_out[1],
             dsp_threads: init_out[2] as u32,
             power_vote_mask: init_out[3] as u32,
+            hmx_on,
             dsp_lease,
             slabs,
             moe,
@@ -6826,14 +6909,24 @@ impl Qwen35HexagonSession {
         }
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
-        let mut prefill_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
+        let has_aux_tap = !self.aux_hidden_layers.is_empty();
+        let max_prefill_b = if let Some(ref moe_sess) = self.moe {
+            moe_sess.max_prefill_batch.max(1)
+        } else if has_aux_tap {
+            Q4_PREFILL_MAX_B
+        } else {
+            qwen35_hmx_max_prefill_batch(cfg)
+        };
+        let default_prefill_b = if model.hmx_on && self.moe.is_none() {
+            max_prefill_b
+        } else {
+            Q4_PREFILL_MAX_B.min(max_prefill_b)
+        };
+        let prefill_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(32usize)
-            .clamp(1, 32);
-        if let Some(ref moe_sess) = self.moe {
-            prefill_b = prefill_b.min(moe_sess.max_prefill_batch).max(1);
-        }
+            .unwrap_or(default_prefill_b)
+            .clamp(1, max_prefill_b);
 
         let aux_per_tok = if model.sliding_inv_freq.is_some() { 256 } else { 128 };
         let mut h_in_b = vec![0.0f32; prefill_b * hs];
@@ -6842,7 +6935,15 @@ impl Qwen35HexagonSession {
         let mut chunk_ropes = vec![[0u32; 3]; prefill_b];
         let mut dummy_in = 0u32;
         let mut dummy_out = 0u32;
-        let mut stats = [0u64; 8];
+        let mut stats = [0u64; 13];
+        let prof_enabled = crate::dense_profile_enabled();
+        let mut prof_chunks = 0usize;
+        let mut prof_slabs_wall = std::time::Duration::ZERO;
+        let mut prof_dsp_ticks = 0u64;
+        let mut prof_sub_ticks = [0u64; 3];
+        let mut prof_hmx_ran = 0u64;
+        let mut prof_hmx_fb = 0u64;
+        let mut prof_attn_sub = [0u64; 4];
 
         let mut offset = 0usize;
         let pinned_now = self.pinned_bytes();
@@ -6890,6 +6991,7 @@ impl Qwen35HexagonSession {
                 chunk_ropes[t] = rows[offset + t].rope;
             }
             let aux_len = fill_qwen35_aux_batch(&model, &chunk_ropes[..b], &mut aux_b);
+            let t_slabs = std::time::Instant::now();
 
             for slab in &model.slabs {
                 let mut sd = slab.desc_template;
@@ -6947,7 +7049,22 @@ impl Qwen35HexagonSession {
                     }
                     return Err(e);
                 }
+                if prof_enabled {
+                    prof_dsp_ticks += stats[1];
+                    prof_sub_ticks[0] += stats[4];
+                    prof_sub_ticks[1] += stats[5];
+                    prof_sub_ticks[2] += stats[6];
+                    prof_hmx_ran += stats[7];
+                    prof_hmx_fb += stats[8];
+                    for k in 0..4 {
+                        prof_attn_sub[k] += stats[9 + k];
+                    }
+                }
                 h_in_b[..b * hs].copy_from_slice(&h_out_b[..b * hs]);
+            }
+            if prof_enabled {
+                prof_chunks += 1;
+                prof_slabs_wall += t_slabs.elapsed();
             }
             if let (Some(moe_data), Some(moe_sess)) = (model.moe.as_ref(), self.moe.as_mut()) {
                 let need_h_out = is_final || (keep_count > 0 && offset + b > keep_start);
@@ -7059,6 +7176,24 @@ impl Qwen35HexagonSession {
             } else {
                 self.logits_valid = false;
             }
+        }
+        if prof_enabled {
+            let dsp_ms = crate::ticks_to_ms(prof_dsp_ticks);
+            let wall_ms = prof_slabs_wall.as_secs_f64() * 1e3;
+            let [a_exp, a_hmx, a_sm, a_rest] = prof_attn_sub.map(crate::ticks_to_ms);
+            let attn_detail = if prof_attn_sub.iter().any(|&v| v > 0) {
+                format!(" (exp={a_exp:.1} hmx={a_hmx:.1} sm={a_sm:.1} rest={a_rest:.1})")
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "[qwen35-prefill n={} b={prefill_b} chunks={prof_chunks}] slabs={wall_ms:.1} (dsp={dsp_ms:.1} rpc={:.1}) ms | dsp: dn_sc={:.1} attn={:.1}{attn_detail} mlp={:.1} | hmx: ran={prof_hmx_ran} fallback={prof_hmx_fb}",
+                rows.len(),
+                (wall_ms - dsp_ms).max(0.0),
+                crate::ticks_to_ms(prof_sub_ticks[0]),
+                crate::ticks_to_ms(prof_sub_ticks[1]),
+                crate::ticks_to_ms(prof_sub_ticks[2]),
+            );
         }
         self.rope_delta = next_rope as i64 - self.pos as i64;
         Ok(())
@@ -7913,5 +8048,169 @@ mod tests {
         assert_eq!(tracker.current_owner(), s_b);
         assert_eq!(dsp_cfg.tap_buf_dsp_va, 0x2000_0000);
         assert_eq!(dsp_cfg.tap_layers[..3], [1, 3, 5]);
+    }
+
+    #[test]
+    fn qwen35_hmx_prefill_l2_budget_all_six_dense_models() {
+        use aegon_core::config::ConvMixConfig;
+        let qwen35_2b = Qwen35Config {
+            vocab_size: 248320,
+            hidden_size: 2048,
+            intermediate_size: 6144,
+            num_hidden_layers: 24,
+            full_attention_interval: 4,
+            num_attention_heads: 8,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            rotary_dim: 64,
+            mrope_sections: [11, 11, 10],
+            rope_theta: 10_000_000.0,
+            rms_norm_eps: 1e-6,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 128,
+            ssm_num_k_heads: 16,
+            ssm_num_v_heads: 16,
+            ssm_inner_size: 2048,
+            tie_word_embeddings: true,
+            eos_token_ids: vec![248044],
+            qk_norm: true,
+            gated_attention: true,
+            attention_scale: Qwen35Config::default_attention_scale(256),
+            moe: None,
+            conv_mix: None,
+        };
+        let qwen35_4b = Qwen35Config {
+            hidden_size: 2560,
+            intermediate_size: 9216,
+            num_hidden_layers: 32,
+            num_attention_heads: 16,
+            num_key_value_heads: 4,
+            ssm_num_v_heads: 32,
+            ssm_inner_size: 4096,
+            ..qwen35_2b.clone()
+        };
+        let mut lfm_kinds = vec![DenseLayerKind::ShortConv; 13];
+        lfm_kinds.extend(std::iter::repeat_n(DenseLayerKind::FullAttn, 6));
+        lfm_kinds.extend(std::iter::repeat_n(DenseLayerKind::SlidingAttn, 5));
+        let lfm3_1_7b = Qwen35Config {
+            hidden_size: 2048,
+            intermediate_size: 7680,
+            num_hidden_layers: 24,
+            full_attention_interval: 1,
+            num_attention_heads: 16,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            rotary_dim: 64,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            qk_norm: true,
+            gated_attention: false,
+            attention_scale: Qwen35Config::default_attention_scale(128),
+            conv_mix: Some(ConvMixConfig {
+                layer_kinds: lfm_kinds,
+                conv_kernel: 7,
+                sandwich_norm: true,
+                head_gate: true,
+                sliding_window: 256,
+                sliding_rope_theta: 10_000.0,
+            }),
+            ..qwen35_2b.clone()
+        };
+        let minicpm5_2b = Qwen35Config {
+            hidden_size: 2048,
+            intermediate_size: 6144,
+            num_hidden_layers: 42,
+            full_attention_interval: 1,
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            head_dim: 128,
+            rotary_dim: 128,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            qk_norm: false,
+            gated_attention: false,
+            attention_scale: Qwen35Config::default_attention_scale(128),
+            conv_mix: None,
+            ..qwen35_2b.clone()
+        };
+        let granite_3b = Qwen35Config {
+            hidden_size: 2560,
+            intermediate_size: 8192,
+            num_hidden_layers: 40,
+            num_attention_heads: 40,
+            num_key_value_heads: 8,
+            head_dim: 64,
+            rotary_dim: 64,
+            attention_scale: 1.0 / 64.0,
+            ..minicpm5_2b.clone()
+        };
+        let granite_8b = Qwen35Config {
+            hidden_size: 4096,
+            intermediate_size: 12800,
+            num_hidden_layers: 40,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            rotary_dim: 128,
+            attention_scale: 1.0 / 128.0,
+            ..minicpm5_2b.clone()
+        };
+
+        assert_eq!(qwen35_hmx_max_prefill_batch(&qwen35_2b), 128);
+        assert_eq!(qwen35_hmx_max_prefill_batch(&qwen35_4b), 128);
+        assert_eq!(qwen35_hmx_max_prefill_batch(&lfm3_1_7b), 128);
+        assert_eq!(qwen35_hmx_max_prefill_batch(&minicpm5_2b), 128);
+        assert_eq!(qwen35_hmx_max_prefill_batch(&granite_3b), 128);
+        assert_eq!(qwen35_hmx_max_prefill_batch(&granite_8b), 96);
+        assert!(qwen35_hmx_prefill_l2_bytes(&granite_8b, 128) > QWEN35_PREFILL_L2_BYTES);
+        assert!(qwen35_hmx_prefill_l2_bytes(&granite_8b, 96) <= QWEN35_PREFILL_L2_BYTES);
+    }
+
+    #[test]
+    fn hvx_host_hmx_sim_qwen35_prefill() {
+        let dsp_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dsp/aegon_dsp");
+        let src = dsp_dir.join("hmx_qwen35_verify.c");
+        let bin = std::env::temp_dir().join(format!(
+            "aegon_hmx_qwen35_verify_{}",
+            std::process::id()
+        ));
+        let status = std::process::Command::new("cc")
+            .args([
+                "-O0",
+                "-pthread",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unused-function",
+                "-Wno-psabi",
+                "-Werror",
+                "-I",
+            ])
+            .arg(&dsp_dir)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .arg("-lm")
+            .status()
+            .expect("compile hmx_qwen35_verify.c");
+        assert!(status.success(), "compiling hmx_qwen35_verify.c failed");
+
+        let out = std::process::Command::new(&bin)
+            .output()
+            .expect("run hmx_qwen35_verify");
+        let _ = std::fs::remove_file(&bin);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{stdout}");
+        assert!(
+            out.status.success(),
+            "hmx_qwen35_verify failed:\n{stdout}\n{stderr}"
+        );
+        assert!(stdout.contains("PASS: hmx_qwen35_verify"));
     }
 }

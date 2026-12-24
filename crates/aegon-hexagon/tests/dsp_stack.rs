@@ -97,6 +97,11 @@ fn dsp_frames_fit_the_fastrpc_stack() {
 
     for (name, max) in [
         ("run_qwen35_slab_batch_body", 1100),
+        ("run_qwen35_slab_batch_hmx_body", 1100),
+        ("qwen35_prefill_mat", 512),
+        ("run_qwen35_attn_hvx_chunked", 512),
+        ("run_qwen35_attn_sw_wrap_loop", 768),
+        ("qwen35_apply_head_gate_f32_b", 256),
         ("run_qwen35_slab_b1_body", 1700),
         ("run_gemma4_slab_batch_body", 1100),
         ("run_gemma4_slab_batch_hmx_body", 1100),
