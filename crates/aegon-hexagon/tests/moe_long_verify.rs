@@ -80,7 +80,7 @@ fn tracking_fake_dsp(
 }
 
 /// Regression check: `Qwen35MoeSessionState::invoke_moe_step` must flush CPU caches for
-/// `miss_ptrs` (`cache_write_back`) before `link.post(...)`, matching `qwen4_moe_dsp.rs`,
+/// `miss_ptrs` (`cache_write_back`) before `link.post(...)`, matching `qwen4_moe_dsp/step.rs`,
 /// and both MoE sessions must pause `step_link` before entering batched Method 12/16 paths.
 #[test]
 fn qwen35_moe_step_link_flushes_miss_ptrs_and_quiesces_before_batch() {
@@ -124,8 +124,12 @@ fn qwen35_moe_step_link_flushes_miss_ptrs_and_quiesces_before_batch() {
         "Qwen35MoeSessionState::run_batch must pause step_link before invoking Method 16"
     );
 
-    let q4_src = std::fs::read_to_string(manifest_dir.join("src/qwen4_moe_dsp.rs"))
-        .expect("read src/qwen4_moe_dsp.rs");
+    let q4_src = ["session", "step", "prefill"]
+        .map(|m| {
+            let path = manifest_dir.join(format!("src/qwen4_moe_dsp/{m}.rs"));
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        })
+        .concat();
     let open_start = q4_src
         .find("pub(crate) fn open_step_link_raw(")
         .expect("find open_step_link_raw");

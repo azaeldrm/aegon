@@ -15,8 +15,12 @@ use std::sync::OnceLock;
 #[test]
 fn qwen4_moe_session_pauses_step_link_before_method6_and_method3_8() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let src = std::fs::read_to_string(manifest_dir.join("src/qwen4_moe_dsp.rs"))
-        .expect("read src/qwen4_moe_dsp.rs");
+    let src = ["session", "step", "prefill"]
+        .map(|m| {
+            let path = manifest_dir.join(format!("src/qwen4_moe_dsp/{m}.rs"));
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        })
+        .concat();
 
     // 1. reset() must call pause_step_link() before drain_dsp_state() / Method 6.
     let reset_start = src

@@ -1,0 +1,933 @@
+//! One token at a time: layer start, MoE step and logits.
+
+use super::*;
+
+impl Qwen4MoeHexagonSession {
+    pub(super) fn run_ple_layer(&mut self, token_id: u32, ple_w: &PleLayerWeights, prep: &NgramPrep) -> Result<(), String> {
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let hc = cfg.hc_count;
+        let hc_hs = cfg.hc_hidden_size();
+        let eps = cfg.rms_norm_eps;
+
+        let t_prof = moe_prof::start();
+        let ple_st = self.ple_state.as_mut().ok_or("missing PLE state")?;
+        ple_st.prev_tokens = next_prev_tokens(cfg, token_id, ple_st.prev_tokens);
+        group_rmsnorm(&self.h_streams, &ple_w.norm_query, hs, eps, &mut self.ple_query_n);
+
+        let inv_sqrt_hs = 1.0 / (hs as f32).sqrt();
+        for s in 0..hc {
+            let off = s * hs;
+            let mut dot = 0.0f32;
+            for d in 0..hs {
+                dot += prep.key_n[off + d] * self.ple_query_n[off + d];
+            }
+            let g_raw = dot * inv_sqrt_hs;
+            let g_sign = if g_raw > 0.0 { 1.0 } else if g_raw < 0.0 { -1.0 } else { 0.0 };
+            let g = g_raw.abs().max(1e-6).sqrt() * g_sign;
+            let sig = sigmoid(g);
+            for d in 0..hs {
+                self.ple_gv[off + d] = sig * prep.val[d];
+            }
+        }
+
+        group_rmsnorm(&self.ple_gv, &ple_w.norm_conv, hs, eps, &mut self.ple_gv_n);
+
+        let ple_st = self.ple_state.as_mut().unwrap();
+        let k_sz = cfg.ple_conv_kernel;
+        let dil = ple_st.dilation;
+        let st_len = ple_st.state_len;
+        let r0 = ple_st.ring_pos;
+        let r1 = (r0 + dil) % st_len;
+        let r2 = (r0 + 2 * dil) % st_len;
+        let h0 = &ple_st.conv_hist[r0 * hc_hs..(r0 + 1) * hc_hs];
+        let h1 = &ple_st.conv_hist[r1 * hc_hs..(r1 + 1) * hc_hs];
+        let h2 = &ple_st.conv_hist[r2 * hc_hs..(r2 + 1) * hc_hs];
+
+        for c in 0..hc_hs {
+            let w = &ple_w.conv1d[c * k_sz..(c + 1) * k_sz];
+            let conv = w[0] * h0[c] + w[1] * h1[c] + w[2] * h2[c] + w[3] * self.ple_gv_n[c];
+            self.h_streams[c] += self.ple_gv[c] + silu(conv);
+        }
+
+        ple_st.conv_hist[r0 * hc_hs..(r0 + 1) * hc_hs].copy_from_slice(&self.ple_gv_n);
+        ple_st.ring_pos = (r0 + 1) % st_len;
+        if let Some(t) = t_prof {
+            moe_prof::NGRAM_ROWS.add(t);
+        }
+        Ok(())
+    }
+
+    /// Compute the token-only part of the n-gram step for `tokens` on another thread while layer 0 runs.
+    /// Until the result is taken or dropped, nothing else may use `self.pool`.
+    pub(super) fn start_ngram_prep(&self, tokens: &[u32]) -> NgramAhead {
+        let first = self.model.ple_weights.iter().position(|w| w.is_some());
+        let (Some(layer), Some(st)) = (first, &self.ple_state) else { return NgramAhead(None) };
+        let (model, pool, tokens, mut prev) = (self.model.clone(), self.pool.clone(), tokens.to_vec(), st.prev_tokens);
+        NgramAhead(Some(std::thread::spawn(move || {
+            let cfg = &model.cfg;
+            let ple_w = model.ple_weights[layer].as_ref().ok_or("missing PLE weights")?;
+            // The rows are scattered over gigabytes. Ask for all of them before waiting for the first.
+            let mut p = prev;
+            for &tok in &tokens {
+                for row in ngram_rows(cfg, tok, p) {
+                    model.weights.hint_row("per_layer_token_embd.weight", row);
+                }
+                p = next_prev_tokens(cfg, tok, p);
+            }
+            let mut out = Vec::with_capacity(tokens.len());
+            for &tok in &tokens {
+                out.push(NgramPrep::new(&model, &pool, ple_w, tok, prev)?);
+                prev = next_prev_tokens(cfg, tok, prev);
+            }
+            Ok(out)
+        })))
+    }
+
+    /// The results of `start_ngram_prep`, or the same work done now for any further n-gram layer.
+    pub(super) fn ngram_prep(&self, ahead: &mut NgramAhead, tokens: &[u32], ple_w: &PleLayerWeights) -> Result<Vec<NgramPrep>, String> {
+        let t = moe_prof::start();
+        let res = ahead.take().unwrap_or_else(|| {
+            let mut prev = self.ple_state.as_ref().ok_or("missing PLE state")?.prev_tokens;
+            tokens
+                .iter()
+                .map(|&tok| {
+                    let prep = NgramPrep::new(&self.model, &self.pool, ple_w, tok, prev);
+                    prev = next_prev_tokens(&self.model.cfg, tok, prev);
+                    prep
+                })
+                .collect()
+        });
+        if let Some(t) = t {
+            moe_prof::NGRAM_ROWS.add(t);
+        }
+        res
+    }
+
+    pub(super) fn invoke_layer_start(
+        &mut self,
+        model: &Qwen4MoeHexagonModel,
+        layer: usize,
+        pos: usize,
+        want_lookahead_hidden: bool,
+        route_out: &mut Qwen4RouteOut,
+    ) -> Result<(), String> {
+        // C3-07a: never overlap Method 8 with a serving Method 27 on the same handle. A no-op when
+        // already paused (e.g. by the previous token's Method 3); Method 27 re-arms lazily on the
+        // next MoE step. S24 Ultra A/B: decode change within run-to-run noise (-2%, n=4/arm).
+        self.pause_step_link()?;
+        let mut desc = model.layer_descs[layer];
+        desc.pos = pos as u32;
+        desc.state_dsp_va = self.state_dsp_va as u32;
+        let mut stats = [0u64; 4];
+        if want_lookahead_hidden {
+            let hs = model.cfg.hidden_size;
+            let mut args = [
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (&desc as *const Qwen4LayerDesc) as *mut c_void,
+                        n_len: std::mem::size_of::<Qwen4LayerDesc>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.aux_buf.as_ptr() as *mut c_void,
+                        n_len: std::mem::size_of_val(&self.aux_buf),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.h_streams.as_ptr() as *mut c_void,
+                        n_len: self.h_streams.len() * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (route_out as *mut Qwen4RouteOut).cast(),
+                        n_len: std::mem::size_of::<Qwen4RouteOut>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&stats),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.lookahead_hidden.as_mut_ptr().cast(),
+                        n_len: hs * 4,
+                    },
+                },
+            ];
+            model.rpc.invoke(model.dsp_handle, 8, 3, 3, &mut args)?;
+        } else {
+            let mut args = [
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (&desc as *const Qwen4LayerDesc) as *mut c_void,
+                        n_len: std::mem::size_of::<Qwen4LayerDesc>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.aux_buf.as_ptr() as *mut c_void,
+                        n_len: std::mem::size_of_val(&self.aux_buf),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.h_streams.as_ptr() as *mut c_void,
+                        n_len: self.h_streams.len() * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (route_out as *mut Qwen4RouteOut).cast(),
+                        n_len: std::mem::size_of::<Qwen4RouteOut>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&stats),
+                    },
+                },
+            ];
+            model.rpc.invoke(model.dsp_handle, 8, 3, 2, &mut args)?;
+        }
+        if moe_prof::on() {
+            moe_prof::DSP_TRUNK.add_ns(utimer_ns(stats[1]));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_moe_step(
+        &mut self,
+        model: &Qwen4MoeHexagonModel,
+        method: u32,
+        step: &Qwen4MoeStepDesc,
+        miss_ptrs: &[usize],
+        miss_vas: &[u32],
+        miss_sync_lens: &[usize],
+        miss_slot_strides: &[usize],
+        next_route: &mut Qwen4RouteOut,
+        stats: &mut [u64; 4],
+    ) -> Result<(), String> {
+        debug_assert_eq!(miss_ptrs.len(), miss_sync_lens.len());
+        debug_assert_eq!(miss_vas.len(), miss_sync_lens.len());
+        debug_assert_eq!(miss_slot_strides.len(), miss_sync_lens.len());
+        let hs = model.cfg.hidden_size;
+        let hc_hs = model.cfg.hc_hidden_size();
+        if let Some(link) = self.step_link.as_mut() {
+            let t = moe_prof::start();
+            for (&p, &sync_len) in miss_ptrs.iter().zip(miss_sync_lens) {
+                cache_write_back(p as *const u8, sync_len);
+            }
+            link.post_with_sync_lens(
+                method,
+                step.as_bytes(),
+                &self.aux_buf,
+                miss_vas,
+                miss_sync_lens,
+                miss_slot_strides,
+            )?;
+            let h_out: &mut [f32] = match step.return_h_streams {
+                1 => &mut self.h_streams[..hc_hs],
+                2 => &mut self.lookahead_hidden[..hs],
+                _ => &mut [],
+            };
+            link.wait(stats, Some(next_route.as_bytes_mut()), h_out)?;
+            if let Some(t) = t {
+                moe_prof::RPC.add(t);
+                moe_prof::DSP_EXPERTS.add_ns(utimer_ns(stats[2]));
+                moe_prof::DSP_TRUNK.add_ns(utimer_ns(stats[3]));
+            }
+            return Ok(());
+        }
+        // Respect FastRPC n_in + n_out <= 16 limit (2 fixed in + 3 fixed out = 5 -> max 11 inline misses).
+        let (inline_miss_ptrs, inline_miss_lens): (&[usize], &[usize]) = if miss_ptrs.len() > 11 {
+            sync_miss_ptrs_fastrpc_per_slot(
+                &model.rpc,
+                model.dsp_handle,
+                miss_ptrs,
+                miss_sync_lens,
+            )?;
+            (&[], &[])
+        } else {
+            (miss_ptrs, miss_sync_lens)
+        };
+        let mut dummy_h = [0.0f32; 1];
+        let mut args: Vec<RemoteArg> = Vec::with_capacity(5 + inline_miss_ptrs.len());
+        args.push(RemoteArg {
+            buf: RemoteBuf {
+                pv: (step as *const Qwen4MoeStepDesc) as *mut c_void,
+                n_len: std::mem::size_of::<Qwen4MoeStepDesc>(),
+            },
+        });
+        args.push(RemoteArg {
+            buf: RemoteBuf {
+                pv: self.aux_buf.as_ptr() as *mut c_void,
+                n_len: std::mem::size_of_val(&self.aux_buf),
+            },
+        });
+        for (&mp, &sync_len) in inline_miss_ptrs.iter().zip(inline_miss_lens) {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: mp as *mut c_void,
+                    n_len: sync_len,
+                },
+            });
+        }
+        let n_in = args.len() as u32;
+
+        args.push(RemoteArg {
+            buf: RemoteBuf {
+                pv: (next_route as *mut Qwen4RouteOut).cast(),
+                n_len: std::mem::size_of::<Qwen4RouteOut>(),
+            },
+        });
+        if step.return_h_streams == 1 {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.h_streams.as_mut_ptr().cast(),
+                    n_len: hc_hs * 4,
+                },
+            });
+        } else if step.return_h_streams == 2 {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.lookahead_hidden.as_mut_ptr().cast(),
+                    n_len: hs * 4,
+                },
+            });
+        } else {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: dummy_h.as_mut_ptr().cast(),
+                    n_len: 4,
+                },
+            });
+        }
+        args.push(RemoteArg {
+            buf: RemoteBuf {
+                pv: stats.as_mut_ptr().cast(),
+                n_len: std::mem::size_of_val(stats),
+            },
+        });
+
+        model.rpc.invoke(model.dsp_handle, method, n_in, 3, &mut args)?;
+        if moe_prof::on() {
+            moe_prof::DSP_EXPERTS.add_ns(utimer_ns(stats[2]));
+            moe_prof::DSP_TRUNK.add_ns(utimer_ns(stats[3]));
+        }
+        Ok(())
+    }
+
+    fn collapse_output_hc_single(
+        &mut self,
+        model: &Qwen4MoeHexagonModel,
+        h_streams: &[f32],
+        out_mixed: &mut [f32],
+    ) -> Result<(), String> {
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let hc = cfg.hc_count;
+        let hc_hs = cfg.hc_hidden_size();
+        let lr = cfg.hc_lowrank;
+
+        let inv_hc = 1.0 / (hc as f32);
+        group_rmsnorm(
+            h_streams,
+            &model.output_hc_norm,
+            hs,
+            cfg.rms_norm_eps,
+            &mut self.hc_norm_buf,
+        );
+        quantize_act_q8_g32(
+            &self.hc_norm_buf,
+            &mut self.act_q[..hc_hs],
+            &mut self.act_sc[..hc_hs / 32],
+            &mut self.act_sum[..hc_hs / 32],
+        );
+        let down_v = model.weights.matrix(&model.output_hc_down)?;
+        gemv_view_pool(
+            &self.pool,
+            down_v,
+            &self.hc_norm_buf,
+            &self.act_q[..hc_hs],
+            &self.act_sc[..hc_hs / 32],
+            &self.act_sum[..hc_hs / 32],
+            &mut self.hc_down_act,
+        );
+        for v in &mut self.hc_down_act {
+            *v = silu(*v * inv_hc);
+        }
+        quantize_act_q8_g32(
+            &self.hc_down_act,
+            &mut self.act_q[..lr],
+            &mut self.act_sc[..lr / 32],
+            &mut self.act_sum[..lr / 32],
+        );
+        let up_v = model.weights.matrix(&model.output_hc_up)?;
+        gemv_view_pool(
+            &self.pool,
+            up_v,
+            &self.hc_down_act,
+            &self.act_q[..lr],
+            &self.act_sc[..lr / 32],
+            &self.act_sum[..lr / 32],
+            &mut self.hc_up_buf,
+        );
+        out_mixed.fill(0.0);
+        for s in 0..hc {
+            let off = s * hs;
+            for d in 0..hs {
+                out_mixed[d] += sigmoid(self.hc_up_buf[off + d]) * self.hc_norm_buf[off + d];
+            }
+        }
+        for d in 0..hs {
+            out_mixed[d] *= inv_hc;
+        }
+        Ok(())
+    }
+
+    pub(super) fn compute_final_logits(&mut self, model: &Qwen4MoeHexagonModel) -> Result<(), String> {
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+
+        // 3. Final output_hc collapse (~0.1 ms)
+        let h_tmp = std::mem::take(&mut self.h_streams);
+        let mut m_tmp = std::mem::take(&mut self.mixed_in);
+        let collapse_res = self.collapse_output_hc_single(model, &h_tmp, &mut m_tmp);
+        self.h_streams = h_tmp;
+        self.mixed_in = m_tmp;
+        collapse_res?;
+
+        // 4. Static lm_head on Hexagon v75 (~11 ms at 25 GB/s!)
+        if model.lm_head_dsp_va != 0 {
+            // C3-07a: pause Method 27 before Method 3 (see invoke_layer_start).
+            self.pause_step_link()?;
+            let gemv_params = [
+                cfg.vocab_size as u32,
+                hs as u32,
+                model.lm_head_sc_off,
+                0u32,
+                model.lm_head_dsp_va as u32,
+            ];
+            let mut dummy = [0u32; 1];
+            let mut lm_stats = [0u64; 4];
+            let mut lm_args = [
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: dummy.as_mut_ptr().cast(),
+                        n_len: 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.mixed_in.as_ptr() as *mut c_void,
+                        n_len: hs * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: gemv_params.as_ptr() as *mut c_void,
+                        n_len: std::mem::size_of_val(&gemv_params),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.logits.as_mut_ptr().cast(),
+                        n_len: cfg.vocab_size * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: lm_stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&lm_stats),
+                    },
+                },
+            ];
+            model.rpc.invoke(model.dsp_handle, 3, 3, 2, &mut lm_args)?;
+            if moe_prof::on() {
+                moe_prof::DSP_HEAD.add_ns(utimer_ns(lm_stats[1]));
+            }
+        } else {
+            quantize_act_q8_g32(
+                &self.mixed_in,
+                &mut self.act_q[..hs],
+                &mut self.act_sc[..hs / 32],
+                &mut self.act_sum[..hs / 32],
+            );
+            let lm_v = model.weights.matrix(&model.lm_head_name)?;
+            gemv_view_pool(
+                &self.pool,
+                lm_v,
+                &self.mixed_in,
+                &self.act_q[..hs],
+                &self.act_sc[..hs / 32],
+                &self.act_sum[..hs / 32],
+                &mut self.logits,
+            );
+        }
+        self.logits_valid = true;
+        Ok(())
+    }
+
+    /// Batched `output_hc` collapse + Method 10 4-HVX `lm_head` GEMM for `batch` (`2..=4`) tokens:
+    /// streams the 286 MB `lm_head` ONCE from LPDDR5X for all draft tokens!
+    pub(super) fn compute_final_logits_batch(
+        &mut self,
+        model: &Qwen4MoeHexagonModel,
+        batch: usize,
+    ) -> Result<(), String> {
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let hc_hs = cfg.hc_hidden_size();
+        let vocab = cfg.vocab_size;
+
+        let h_b = std::mem::take(&mut self.verify_h_streams_b);
+        let mut m_b = std::mem::take(&mut self.verify_mixed_b);
+        let mut collapse_res = Ok(());
+        for t in 0..batch {
+            let res = self.collapse_output_hc_single(
+                model,
+                &h_b[t * hc_hs..(t + 1) * hc_hs],
+                &mut m_b[t * hs..(t + 1) * hs],
+            );
+            if res.is_err() {
+                collapse_res = res;
+                break;
+            }
+        }
+        self.verify_h_streams_b = h_b;
+        self.verify_mixed_b = m_b;
+        collapse_res?;
+
+        if model.lm_head_dsp_va != 0 && (hs & 255) == 0 {
+            let params = [
+                vocab as u32,
+                hs as u32,
+                model.lm_head_sc_off,
+                batch as u32,
+                model.lm_head_dsp_va as u32,
+                0u32,
+            ];
+            let mut dummy = [0u32; 1];
+            let mut lm_stats = [0u64; 4];
+            let mut lm_args = [
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: dummy.as_mut_ptr().cast(),
+                        n_len: 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.verify_mixed_b.as_ptr() as *mut c_void,
+                        n_len: batch * hs * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: params.as_ptr() as *mut c_void,
+                        n_len: std::mem::size_of_val(&params),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.verify_logits_batch.as_mut_ptr().cast(),
+                        n_len: batch * vocab * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: lm_stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&lm_stats),
+                    },
+                },
+            ];
+            model.rpc.invoke(model.dsp_handle, 10, 3, 2, &mut lm_args)?;
+        } else {
+            let lm_v = model.weights.matrix(&model.lm_head_name)?;
+            for t in 0..batch {
+                let mt = &self.verify_mixed_b[t * hs..(t + 1) * hs];
+                quantize_act_q8_g32(
+                    mt,
+                    &mut self.act_q[..hs],
+                    &mut self.act_sc[..hs / 32],
+                    &mut self.act_sum[..hs / 32],
+                );
+                gemv_view_pool(
+                    &self.pool,
+                    lm_v,
+                    mt,
+                    &self.act_q[..hs],
+                    &self.act_sc[..hs / 32],
+                    &self.act_sum[..hs / 32],
+                    &mut self.verify_logits_batch[t * vocab..(t + 1) * vocab],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn yield_dsp(&mut self) {
+        let _ = self.pause_step_link();
+        self.model.yield_dsp();
+    }
+
+    pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
+        if compute_logits && moe_prof::on() && std::env::var("AEGON_MOE_REPLAY").is_ok_and(|v| v == "1") {
+            return self.forward_token_twice(token_id);
+        }
+        self.forward_token_once(token_id, compute_logits)
+    }
+
+    /// Measurement only (`AEGON_MOE_REPLAY=1`): run the token, rewind, and run it again with every
+    /// expert it needs already in memory. The second run's time is what a token costs without loads.
+    fn forward_token_twice(&mut self, token_id: u32) -> Result<(), String> {
+        let model = Arc::clone(&self.model);
+        moe_prof::set_phase(moe_prof::UNTIMED);
+        let (pos, h, ple) = (self.pos, self.h_streams.clone(), self.ple_state.clone());
+        let state = self.save_deltanet_state_for_debug(&model)?;
+        moe_prof::set_phase(moe_prof::NORMAL);
+        self.forward_token_once(token_id, true)?;
+        moe_prof::set_phase(moe_prof::UNTIMED);
+        let logits = self.logits.clone();
+        self.expert_cache.drain_prefetches();
+        self.pos = pos;
+        self.h_streams.copy_from_slice(&h);
+        self.ple_state = ple;
+        self.restore_deltanet_state_for_debug(&model, &state)?;
+        let lookahead = std::mem::replace(&mut self.lookahead_enabled, false);
+        moe_prof::set_phase(moe_prof::WARM);
+        let res = self.forward_token_once(token_id, true);
+        moe_prof::set_phase(moe_prof::NORMAL);
+        self.lookahead_enabled = lookahead;
+        res?;
+        let diff = logits.iter().zip(&self.logits).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        if diff != 0 {
+            eprintln!("[moe-prof] replay at {pos} changed {diff} logits");
+        }
+        Ok(())
+    }
+
+    fn forward_token_once(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        let pos = self.pos;
+        if pos >= self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let _ = self.expert_cache.maybe_check_t2_pressure(self.pinned_bytes());
+        let t_step = moe_prof::start();
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let hc = cfg.hc_count;
+        let top_k = cfg.num_experts_per_tok;
+        let stats_before = self.expert_cache.stats();
+
+        let mut ngram = self.start_ngram_prep(&[token_id]);
+
+        // 1. Token embedding -> repeat across 4 HC streams
+        model
+            .weights
+            .lookup_row_f32("token_embd.weight", token_id as usize, &mut self.mixed_in)?;
+        for s in 0..hc {
+            self.h_streams[s * hs..(s + 1) * hs].copy_from_slice(&self.mixed_in);
+        }
+
+        // Precompute RoPE cos/sin
+        let pos_f = pos as f32;
+        for (i, &inv_f) in model.inv_freq.iter().enumerate() {
+            let ang = pos_f * inv_f;
+            self.aux_buf[i] = ang.cos();
+            self.aux_buf[64 + i] = ang.sin();
+        }
+
+        // 2. 40 Layers — 100% Hexagon v75 4-HVX with Async DSP + UFS Miss Pipelining + L+1 Lookahead!
+        let mut route = Qwen4RouteOut::default();
+        let mut next_route = Qwen4RouteOut::default();
+        let mut stats = [0u64; 4];
+
+        let mut trunk_already_run = false;
+        let mut have_lookahead_hidden = false;
+        for l in 0..cfg.num_hidden_layers {
+            if !trunk_already_run {
+                if let Some(ple_w) = &model.ple_weights[l] {
+                    let prep = self.ngram_prep(&mut ngram, &[token_id], ple_w)?;
+                    self.run_ple_layer(token_id, ple_w, &prep[0])?;
+                }
+                let want_la = self.lookahead_enabled && (l + 1 < cfg.num_hidden_layers);
+                self.invoke_layer_start(&model, l, pos, want_la, &mut route)?;
+                have_lookahead_hidden = want_la;
+            }
+
+            let en = &model.expert_names[l];
+            let slot_stride = self.expert_cache.slot_stride();
+
+            // Partition Layer l's experts into cached hits vs PrefetchPending vs demand misses
+            // (pins Layer l's slots to current_epoch so L+1 prefetch below never clobbers them!)
+            let plan = self.expert_cache.plan_decode_layer(
+                &model.weights,
+                l,
+                en,
+                &route.top_idx[..top_k],
+                &route.top_w[..top_k],
+            )?;
+
+            // Capture last prefill token's layer-0 router choices for post-prefill decode warm-up.
+            if self.recording_prefill_preds && l == 0 {
+                let slot_vec = &mut self.prefill_last_preds[0];
+                slot_vec.clear();
+                for k in 0..top_k {
+                    // top_w is normalized over top-k (~0.6 of full softmax mass on Qwen4-35B).
+                    slot_vec.push((route.top_idx[k], route.top_w[k] * 0.6));
+                }
+            }
+
+            // L+1 Lookahead: predict Layer l+1's top-K + softmax probabilities from Layer l's
+            // residual hidden state (`g_q4_mixed_in`) using Layer l+1's RAM-resident 8-bit router,
+            // and submit confidence-gated PrefetchPool jobs to overlap with Layer l's MoE + Layer l+1's trunk!
+            if self.lookahead_enabled && have_lookahead_hidden && l + 1 < cfg.num_hidden_layers {
+                let t = moe_prof::start();
+                predict_batch_lookahead_with_probs(
+                    &self.lookahead_hidden,
+                    1,
+                    hs,
+                    &self.lookahead_routers[l + 1],
+                    cfg.num_experts,
+                    top_k,
+                    top_k.min(self.prefetch_top),
+                    &mut self.lookahead_eids,
+                    &mut self.lookahead_scratch,
+                );
+                if self.recording_prefill_preds {
+                    self.prefill_last_preds[l + 1].clear();
+                    self.prefill_last_preds[l + 1].extend_from_slice(&self.lookahead_eids);
+                }
+                let _ = self.expert_cache.hint_next_layer_experts_gated(
+                    &model.weights,
+                    l + 1,
+                    &model.expert_names[l + 1],
+                    &self.lookahead_eids,
+                );
+                if let Some(t) = t {
+                    moe_prof::PREDICT.add(t);
+                }
+            }
+
+            let can_fuse_next =
+                (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
+            let want_next_lookahead =
+                can_fuse_next && self.lookahead_enabled && (l + 2 < cfg.num_hidden_layers);
+            let make_base_step = |items: &[StepExpertItem], with_next: bool| {
+                let mut s = build_moe_step_desc(
+                    en,
+                    hs,
+                    hc,
+                    cfg.moe_intermediate_size,
+                    top_k,
+                    items,
+                );
+                if with_next {
+                    if can_fuse_next {
+                        s.has_next_layer = 1;
+                        s.next_layer = model.layer_descs[l + 1];
+                        s.next_layer.pos = pos as u32;
+                        s.next_layer.state_dsp_va = self.state_dsp_va as u32;
+                        if want_next_lookahead {
+                            s.return_h_streams = 2;
+                        }
+                    } else {
+                        s.return_h_streams = 1;
+                    }
+                }
+                s
+            };
+
+            if plan.miss_exec.is_empty() {
+                // Fast path (100% DSP-coherent cache hit): 1-RPC Method 9!
+                let hit_items = plan.hit_items();
+                let step = make_base_step(&hit_items, true);
+                self.invoke_moe_step(
+                    &model,
+                    9,
+                    &step,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &mut next_route,
+                    &mut stats,
+                )?;
+            } else if plan.miss_jobs.is_empty() {
+                // All non-hit experts were already prefetched into RAM: zero UFS copy, 1-RPC Method 9
+                // with FastRPC cache coherence sync via `plan.miss_ptrs`!
+                let all_exec = plan.all_items();
+                let step = make_base_step(&all_exec, true);
+                self.invoke_moe_step(
+                    &model,
+                    9,
+                    &step,
+                    &plan.miss_ptrs,
+                    &plan.miss_vas,
+                    &plan.miss_sync_lens,
+                    &plan.miss_slot_strides,
+                    &mut next_route,
+                    &mut stats,
+                )?;
+            } else if plan.hits.len() < 4 || plan.miss_jobs.len() < 2 {
+                // Balanced 1-RPC Method 9: avoids second RPC + 4-HVX imbalance on 1-miss or cold layers!
+                let t = moe_prof::start();
+                run_miss_jobs_dio(
+                    &plan.miss_jobs,
+                    en,
+                    slot_stride,
+                    self.expert_cache.direct_pool(),
+                )?;
+                if let Some(t) = t {
+                    moe_prof::DEMAND_SYNC.add(t);
+                }
+                let all_exec = plan.all_items();
+                let step = make_base_step(&all_exec, true);
+                self.invoke_moe_step(
+                    &model,
+                    9,
+                    &step,
+                    &plan.miss_ptrs,
+                    &plan.miss_vas,
+                    &plan.miss_sync_lens,
+                    &plan.miss_slot_strides,
+                    &mut next_route,
+                    &mut stats,
+                )?;
+            } else {
+                // Partial hit: TRUE concurrent Hexagon v75 (Method 14 hits) + ARM64 UFS (misses)!
+                let hit_items = plan.hit_items();
+                let hit_step = make_base_step(&hit_items, false);
+                let t = moe_prof::start();
+                let dio_pool = self.expert_cache.direct_pool();
+                if let Some(link) = self.step_link.as_mut() {
+                    link.post(14, hit_step.as_bytes(), &self.aux_buf, &[], 0)?;
+                    std::thread::scope(|s| {
+                        run_miss_jobs_in_scope_dio(s, &plan.miss_jobs, en, slot_stride, dio_pool)
+                    })?;
+                    let mut hit_stats = [0u64; 4];
+                    link.wait(&mut hit_stats, None, &mut [])?;
+                    if moe_prof::on() {
+                        moe_prof::DSP_EXPERTS.add_ns(utimer_ns(hit_stats[1]));
+                    }
+                } else {
+                    let rpc_res: Result<(), String> = std::thread::scope(|s| {
+                        let rpc_handle = s.spawn(|| {
+                            let mut hit_stats = [0u64; 4];
+                            let mut hit_args = [
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: (&hit_step as *const Qwen4MoeStepDesc) as *mut c_void,
+                                        n_len: std::mem::size_of::<Qwen4MoeStepDesc>(),
+                                    },
+                                },
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: hit_stats.as_mut_ptr().cast(),
+                                        n_len: std::mem::size_of_val(&hit_stats),
+                                    },
+                                },
+                            ];
+                            let t = moe_prof::start();
+                            let res = model.rpc.invoke(model.dsp_handle, 14, 1, 1, &mut hit_args);
+                            if let Some(t) = t {
+                                moe_prof::RPC_OVERLAP.add(t);
+                                moe_prof::DSP_EXPERTS.add_ns(utimer_ns(hit_stats[1]));
+                            }
+                            res
+                        });
+                        let miss_res = run_miss_jobs_in_scope_dio(
+                            s,
+                            &plan.miss_jobs,
+                            en,
+                            slot_stride,
+                            dio_pool,
+                        );
+                        let rpc_join = rpc_handle
+                            .join()
+                            .map_err(|_| "Method 14 worker thread panicked".to_string())?;
+                        rpc_join?;
+                        miss_res
+                    });
+                    rpc_res?;
+                }
+                if let Some(t) = t {
+                    moe_prof::DEMAND_OVERLAP.add(t);
+                }
+
+                // Complete ONLY missed/prefetched-sync experts + HC inject + fused next_layer via Method 15!
+                let miss_items = plan.miss_items();
+                let miss_step = make_base_step(&miss_items, true);
+                self.invoke_moe_step(
+                    &model,
+                    15,
+                    &miss_step,
+                    &plan.miss_ptrs,
+                    &plan.miss_vas,
+                    &plan.miss_sync_lens,
+                    &plan.miss_slot_strides,
+                    &mut next_route,
+                    &mut stats,
+                )?;
+            }
+
+            if can_fuse_next {
+                route = next_route;
+                trunk_already_run = true;
+                have_lookahead_hidden = want_next_lookahead;
+            } else {
+                trunk_already_run = false;
+                have_lookahead_hidden = false;
+            }
+        }
+
+        self.pos += 1;
+        if self.profile {
+            self.prof_tokens += 1;
+        }
+        if debug_moe_enabled() && compute_logits {
+            let sa = self.expert_cache.stats();
+            let dh = sa.hits - stats_before.hits;
+            let dm = sa.misses - stats_before.misses;
+            let tot = (dh + dm).max(1);
+            eprintln!(
+                "[aegon-qwen4-moe] decode pos={} hits={} misses={} hit_rate={:.1}% pf_hit={} pf_waste={} slots={}",
+                pos,
+                dh,
+                dm,
+                100.0 * (dh as f64) / (tot as f64),
+                sa.prefetch_hits - stats_before.prefetch_hits,
+                sa.prefetch_wasted - stats_before.prefetch_wasted,
+                self.expert_cache.slot_count()
+            );
+        }
+        if !compute_logits {
+            self.logits_valid = false;
+            return Ok(());
+        }
+
+        let t = moe_prof::start();
+        let res = self.compute_final_logits(&model);
+        if res.is_ok() && (self.profile || self.logits_hash_enabled) {
+            self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
+            self.logits_hash_steps += 1;
+        }
+        if let (Some(t), Some(t_step)) = (t, t_step) {
+            moe_prof::LOGITS.add(t);
+            moe_prof::STEP.add(t_step);
+        }
+        res
+    }
+}

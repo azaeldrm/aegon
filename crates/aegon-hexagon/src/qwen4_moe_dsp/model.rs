@@ -1,0 +1,774 @@
+//! The loaded model: weights in rpcmem and expert names.
+
+use super::*;
+
+pub(super) struct PleLayerWeights {
+    pub(super) key_proj: String,
+    pub(super) value_proj: String,
+    pub(super) norm_key: Vec<f32>,
+    pub(super) norm_query: Vec<f32>,
+    pub(super) norm_conv: Vec<f32>,
+    pub(super) conv1d: Vec<f32>,
+}
+
+pub(crate) struct ExpertNames {
+    pub(crate) is_aegon_q2g32: bool,
+    pub(crate) is_aegon_q2g64: bool,
+    pub(crate) is_aegon_3d: bool,
+    pub(crate) aegon_homo_dtype: Option<ExpertDType>,
+    pub(crate) aegon_mixed_dtypes: Option<Vec<ExpertDType>>,
+    pub(crate) exp_fmt: u32,
+    pub(crate) down_fmt: u32,
+    pub(crate) hs: usize,
+    pub(crate) inter: usize,
+    pub(crate) exps_had_log2: u32,
+    pub(crate) gate: String,
+    pub(crate) up: String,
+    pub(crate) down: String,
+    pub(crate) gate_is_q4k: bool,
+    pub(crate) up_is_q4k: bool,
+    pub(crate) down_is_q4k: bool,
+    pub(crate) gate_bytes: usize,
+    pub(crate) up_bytes: usize,
+    pub(crate) down_bytes: usize,
+}
+
+impl ExpertNames {
+    #[inline]
+    pub(crate) fn is_aegon(&self) -> bool {
+        self.aegon_homo_dtype.is_some()
+            || self.aegon_mixed_dtypes.is_some()
+            || self.is_aegon_q2g32
+            || self.is_aegon_q2g64
+    }
+
+    #[inline]
+    pub(crate) fn is_aegon_mixed(&self) -> bool {
+        self.aegon_mixed_dtypes.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn aegon_homogeneous_dtype(&self) -> Option<ExpertDType> {
+        if let Some(dt) = self.aegon_homo_dtype {
+            Some(dt)
+        } else if self.aegon_mixed_dtypes.is_some() {
+            None
+        } else if self.is_aegon_q2g64 {
+            Some(ExpertDType::Q2G64)
+        } else if self.is_aegon_q2g32 {
+            Some(ExpertDType::Q2G32)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn expert_dtype(&self, eid: u32) -> Option<ExpertDType> {
+        if let Some(dt) = self.aegon_homo_dtype {
+            Some(dt)
+        } else if let Some(ref dts) = self.aegon_mixed_dtypes {
+            dts.get(eid as usize).copied()
+        } else if self.is_aegon_q2g64 {
+            Some(ExpertDType::Q2G64)
+        } else if self.is_aegon_q2g32 {
+            Some(ExpertDType::Q2G32)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_payload_bytes(&self) -> usize {
+        if let Some(ref dts) = self.aegon_mixed_dtypes {
+            dts.iter()
+                .map(|dt| dt.record_bytes(self.hs, self.inter))
+                .max()
+                .unwrap_or(0)
+        } else {
+            self.gate_bytes + self.up_bytes + self.down_bytes
+        }
+    }
+
+    #[inline]
+    pub(crate) fn stripe_spec(&self) -> ExpertStripeSpec {
+        ExpertStripeSpec {
+            exp_fmt: self.exp_fmt,
+            down_fmt: self.down_fmt,
+            hs: self.hs,
+            inter: self.inter,
+            gate_bytes: self.gate_bytes,
+            up_bytes: self.up_bytes,
+            down_bytes: self.down_bytes,
+        }
+    }
+}
+
+pub(super) fn inspect_layer_experts(
+    weights: &WeightSource,
+    cfg: &Qwen4MoeConfig,
+    layer: usize,
+) -> Result<ExpertNames, String> {
+    let p = format!("blk.{layer}");
+    let g_name = format!("{p}.ffn_gate_exps.weight");
+    let u_name = format!("{p}.ffn_up_exps.weight");
+    let d_name = format!("{p}.ffn_down_exps.weight");
+    if weights.has_aegon_experts(layer) {
+        let dtypes = weights.layer_expert_dtypes(layer)?;
+        if dtypes.is_empty() {
+            return Err(format!("layer {layer} has empty .aegon expert table"));
+        }
+        if dtypes.len() != cfg.num_experts {
+            return Err(format!(
+                "layer {layer} expert count {} != config num_experts {}",
+                dtypes.len(),
+                cfg.num_experts
+            ));
+        }
+        for (eid, &dt) in dtypes.iter().enumerate() {
+            if dt == ExpertDType::Q4G32 {
+                return Err(format!(
+                    "Hexagon Qwen4 MoE does not support Q4_G32 routed expert ({layer}, {eid})"
+                ));
+            }
+        }
+        let raw_had = weights.layer_expert_had_log2(layer);
+        let first_dt = dtypes[0];
+        let homogeneous = dtypes.iter().all(|&dt| dt == first_dt);
+        let exp_key = if homogeneous {
+            first_dt.tensor_name(layer)
+        } else {
+            format!("{p}.exps_map")
+        };
+        let exps_had_log2 = validate_had_log2(&exp_key, raw_had, cfg.hidden_size)?;
+        validate_had_log2(&exp_key, exps_had_log2, cfg.moe_intermediate_size)?;
+
+        if homogeneous {
+            let g_bytes = first_dt.gate_bytes(cfg.hidden_size, cfg.moe_intermediate_size);
+            let d_bytes = first_dt.down_bytes(cfg.hidden_size, cfg.moe_intermediate_size);
+            let fmt = match first_dt {
+                ExpertDType::Q2G32 => 2,
+                ExpertDType::Q2G64 => 3,
+                ExpertDType::Q3G32 => 4,
+                ExpertDType::Q4G32 => unreachable!(),
+            };
+            Ok(ExpertNames {
+                is_aegon_q2g32: first_dt == ExpertDType::Q2G32,
+                is_aegon_q2g64: first_dt == ExpertDType::Q2G64,
+                is_aegon_3d: false,
+                aegon_homo_dtype: Some(first_dt),
+                aegon_mixed_dtypes: None,
+                exp_fmt: fmt,
+                down_fmt: fmt,
+                hs: cfg.hidden_size,
+                inter: cfg.moe_intermediate_size,
+                exps_had_log2,
+                gate: g_name,
+                up: u_name,
+                down: d_name,
+                gate_is_q4k: false,
+                up_is_q4k: false,
+                down_is_q4k: false,
+                gate_bytes: g_bytes,
+                up_bytes: g_bytes,
+                down_bytes: d_bytes,
+            })
+        } else {
+            Ok(ExpertNames {
+                is_aegon_q2g32: false,
+                is_aegon_q2g64: false,
+                is_aegon_3d: false,
+                aegon_homo_dtype: None,
+                aegon_mixed_dtypes: Some(dtypes),
+                exp_fmt: 5,
+                down_fmt: 5,
+                hs: cfg.hidden_size,
+                inter: cfg.moe_intermediate_size,
+                exps_had_log2,
+                gate: g_name,
+                up: u_name,
+                down: d_name,
+                gate_is_q4k: false,
+                up_is_q4k: false,
+                down_is_q4k: false,
+                gate_bytes: 0,
+                up_bytes: 0,
+                down_bytes: 0,
+            })
+        }
+    } else {
+        let inspect_exp = |name: &str| -> Result<(bool, usize), String> {
+            match weights.expert_matrix(name, 0)? {
+                TensorView::Gguf {
+                    ggml_type: aegon_core::gguf::GgmlType::Q2K,
+                    bytes,
+                    ..
+                } => Ok((false, bytes.len())),
+                TensorView::Gguf {
+                    ggml_type: aegon_core::gguf::GgmlType::Q4K,
+                    bytes,
+                    ..
+                } => Ok((true, bytes.len())),
+                TensorView::Gguf { ggml_type, .. } => Err(format!(
+                    "Hexagon Qwen4 MoE unsupported expert quant {ggml_type:?} in {name}"
+                )),
+                _ => Err(format!("expected GGUF tensor for {name}")),
+            }
+        };
+        let (gate_is_q4k, gate_bytes) = inspect_exp(&g_name)?;
+        let (up_is_q4k, up_bytes) = inspect_exp(&u_name)?;
+        let (down_is_q4k, down_bytes) = inspect_exp(&d_name)?;
+        Ok(ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: false,
+            is_aegon_3d: false,
+            aegon_homo_dtype: None,
+            aegon_mixed_dtypes: None,
+            exp_fmt: 0,
+            down_fmt: 0,
+            hs: cfg.hidden_size,
+            inter: cfg.moe_intermediate_size,
+            exps_had_log2: 0,
+            gate: g_name,
+            up: u_name,
+            down: d_name,
+            gate_is_q4k,
+            up_is_q4k,
+            down_is_q4k,
+            gate_bytes,
+            up_bytes,
+            down_bytes,
+        })
+    }
+}
+
+pub struct Qwen4MoeHexagonModel {
+    pub weights: WeightSource,
+    pub cfg: Qwen4MoeConfig,
+    pub tokenizer: AegonTokenizer,
+    pub rpc: Arc<FastRpc>,
+    pub dsp_handle: u64,
+    pub vtcm_bytes: u64,
+    pub(super) dsp_lease: DspResourceLease,
+    pub(super) slabs: Vec<Qwen4RpcSlab>,
+    pub(super) layer_descs: Vec<Qwen4LayerDesc>,
+    pub(super) expert_names: Vec<ExpertNames>,
+    pub(super) max_expert_bytes: usize,
+    pub(super) ple_weights: Vec<Option<PleLayerWeights>>,
+    pub(super) output_hc_norm: Vec<f32>,
+    pub(super) output_hc_down: String,
+    pub(super) output_hc_up: String,
+    pub(super) lm_head_name: String,
+    pub(super) lm_head_ptr: *mut u8,
+    pub(super) lm_head_size: usize,
+    pub(super) lm_head_dsp_va: u64,
+    pub(super) lm_head_sc_off: u32,
+    pub(super) kv_format: KvFormat,
+    pub state_layout: Qwen4MoeHexStateLayout,
+    pub(super) state_total_bytes: usize,
+    pub(super) layer_snap_offs: Vec<(u32, u32)>,
+    pub(super) snap_step_stride: usize,
+    pub(super) restore_entries: Vec<Qwen4RestoreEntry>,
+    pub(super) can_batch_method16: bool,
+    pub(super) inv_freq: Vec<f32>,
+    pub(super) mem_at_load: Option<(u64, u64)>,
+}
+
+unsafe impl Send for Qwen4MoeHexagonModel {}
+unsafe impl Sync for Qwen4MoeHexagonModel {}
+
+impl Qwen4MoeHexagonModel {
+    /// Total statically-mapped `rpcmem` bytes owned by the model (dense trunk slabs + `lm_head`).
+    #[inline]
+    pub fn pinned_trunk_bytes(&self) -> u64 {
+        let slabs: u64 = self.slabs.iter().map(|s| s.size as u64).sum();
+        slabs.saturating_add(self.lm_head_size as u64)
+    }
+
+    /// KV cache format selected at model load (`AEGON_HEX_KV`).
+    #[inline]
+    pub fn kv_format(&self) -> KvFormat {
+        self.kv_format
+    }
+
+    pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let kv_format = hex_kv_format_from_env()?;
+        let mem_at_load = read_system_memory();
+        let cfg = weights.load_qwen4_moe_config()?;
+        validate_qwen4_moe_hexagon_config(&cfg)?;
+        if max_ctx == 0 {
+            return Err("qwen4 moe hexagon: max_ctx must be > 0".into());
+        }
+        let max_fit = max_hexagon_ctx(&weights, kv_format, 0)?;
+        if max_ctx > max_fit {
+            let mode = match kv_format {
+                KvFormat::Q8G32 => "q8",
+                KvFormat::F16 => "fp",
+            };
+            return Err(format!(
+                "qwen4 moe hexagon: requested max_ctx {max_ctx} exceeds 32-bit DSP VA / {mode} kernel limit (largest that fits: {max_fit})"
+            ));
+        }
+        let planned = planned_qwen4_moe_hexagon_bytes_with_format(&weights, max_ctx, kv_format)?;
+        aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
+        let tokenizer = weights.load_tokenizer()?;
+        let output_hc_norm = weights.read_f32_vec("output_hc_norm.weight")?;
+        let lm_head_name = if cfg.tie_word_embeddings {
+            "token_embd.weight".to_string()
+        } else {
+            "output.weight".to_string()
+        };
+        let mut max_expert_bytes = weights.max_expert_bytes();
+
+        // 1. Persistent state buffer layout (DeltaNet conv_hist + s_mat, Full Attn KV)
+        //    + per-step DeltaNet snapshot layout for Method 18 rollback in speculative verify
+        let state_snap_layout = build_state_and_snap_layout(&cfg, max_ctx, kv_format);
+        let state_layout = Qwen4MoeHexStateLayout::from_config_with_format(&cfg, max_ctx, kv_format);
+        debug_assert_eq!(state_layout.total_bytes, state_snap_layout.state_total_bytes);
+        let layer_state_offs = state_snap_layout.layer_state_offs;
+        let layer_snap_offs = state_snap_layout.layer_snap_offs;
+        let restore_entries = state_snap_layout.restore_entries;
+        let state_total_bytes = state_snap_layout.state_total_bytes;
+        let snap_step_stride = state_snap_layout.snap_step_stride;
+
+        // Fail cleanly BEFORE opening FastRPC or allocating rpcmem if state/KV alone exceeds ceiling.
+        check_mandatory_pinned_for_mem(0, state_total_bytes as u64, 0, mem_at_load)
+            .map_err(|e| e.to_string())?;
+
+        let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
+        rpc.enable_unsigned_pd()?;
+        let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+        let dsp_handle = rpc.open(uri)?;
+
+        // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote (+ UDMA self-probe, ON by default; AEGON_HVX_UDMA=0 opts out)
+        let init_out = match rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024) {
+            Ok(out) => out,
+            Err(e) => {
+                rpc.close(dsp_handle);
+                return Err(e);
+            }
+        };
+        let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, false, true);
+        dsp_lease.yield_resources(&rpc, dsp_handle);
+
+        let hs = cfg.hidden_size;
+        let hc_hs = cfg.hc_hidden_size();
+        let lr = cfg.hc_lowrank;
+        let qkv_dim = cfg.ssm_qkv_dim();
+        let inner = cfg.ssm_inner_size;
+        let d_k = cfg.ssm_state_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let sh_inter = cfg.shared_expert_intermediate_size;
+
+        // 2. Pack 40-layer dense trunk into 5 statically-mapped rpcmem slabs (~216 MB each)
+        let mut slabs: Vec<Qwen4RpcSlab> = Vec::new();
+        let mut trunk_pinned_so_far = 0u64;
+        let mut layer_descs = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut expert_names = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut ple_weights = Vec::with_capacity(cfg.num_hidden_layers);
+
+        let mut start = 0usize;
+        while start < cfg.num_hidden_layers {
+            let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+            let mut cursor = 0u64;
+            let mut slab_descs = Vec::with_capacity(end - start);
+
+            let alloc_f32 = |cur: &mut u64, name: &str| -> Result<u32, String> {
+                let v = weights.read_f32_vec(name)?;
+                let len = (v.len() * 4) as u64;
+                *cur = align_up(*cur, DATA_ALIGN);
+                let off = *cur as u32;
+                *cur += len;
+                Ok(off)
+            };
+            let alloc_q4_hc = |cur: &mut u64, name: &str| -> Result<u32, String> {
+                if weights.hadamard_log2(name) != 0 {
+                    return Err(format!("HC adapter tensor '{name}' must not be Hadamard-rotated on Hexagon"));
+                }
+                let len = weights.q4_soa_size_bytes(name)? as u64;
+                *cur = align_up(*cur, DATA_ALIGN);
+                let off = *cur as u32;
+                *cur += len;
+                Ok(off)
+            };
+
+            for l in start..end {
+                let p = format!("blk.{l}");
+                let is_full = !cfg.is_recurrent(l);
+                let mut d = Qwen4LayerDesc {
+                    is_full_attn: is_full as u32,
+                    pos: 0,
+                    hidden_size: hs as u32,
+                    hc_count: cfg.hc_count as u32,
+                    hc_lowrank: lr as u32,
+                    num_heads: cfg.num_attention_heads as u32,
+                    num_kv_heads: cfg.num_key_value_heads as u32,
+                    head_dim: cfg.head_dim as u32,
+                    rotary_dim: cfg.rotary_dim as u32,
+                    ssm_num_k_heads: cfg.ssm_num_k_heads as u32,
+                    ssm_num_v_heads: cfg.ssm_num_v_heads as u32,
+                    ssm_state_size: d_k as u32,
+                    ssm_inner_size: inner as u32,
+                    num_experts: cfg.num_experts as u32,
+                    top_k: cfg.num_experts_per_tok as u32,
+                    shexp_inter: sh_inter as u32,
+                    kv_capacity: max_ctx as u32,
+                    rms_norm_eps: cfg.rms_norm_eps,
+                    ..Default::default()
+                };
+
+                d.hc_attn_norm_off = alloc_f32(&mut cursor, &format!("{p}.hc_attn_norm.weight"))?;
+                d.hc_attn_down_qs_off = alloc_q4_hc(&mut cursor, &format!("{p}.hc_attn_down_inject.weight"))?;
+                d.hc_attn_down_sc_off = d.hc_attn_down_qs_off + q4_g32_scales_offset(lr + cfg.hc_count, hc_hs) as u32;
+                d.hc_attn_up_qs_off = alloc_q4_hc(&mut cursor, &format!("{p}.hc_attn_up.weight"))?;
+                d.hc_attn_up_sc_off = d.hc_attn_up_qs_off + q4_g32_scales_offset(hc_hs, lr) as u32;
+
+                if !is_full {
+                    let (conv_off, s_off) = layer_state_offs[l];
+                    d.state_conv_off = conv_off;
+                    d.state_s_off = s_off;
+                    let (o, h, s, dt, in_had) = alloc_dsp_mat(
+                        &weights,
+                        &mut cursor,
+                        &format!("{p}.attn_qkv_gate.weight"),
+                        qkv_dim + inner,
+                        hs,
+                    )?;
+                    d.qkv_gate_qs_off = o; d.qkv_gate_hi_off = h; d.qkv_gate_sc_off = s;
+                    pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
+                    pack_had_log2(&mut d.had_log2_pack, 0, in_had);
+
+                    d.beta_alpha_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_beta_alpha.weight"))?;
+
+                    let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                        &weights,
+                        &mut cursor,
+                        &format!("{p}.ssm_out.weight"),
+                        hs,
+                        inner,
+                    )?;
+                    d.ssm_out_qs_off = o; d.ssm_out_hi_off = h; d.ssm_out_sc_off = s;
+                    pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
+                    pack_had_log2(&mut d.had_log2_pack, 1, out_had);
+
+                    d.ssm_conv1d_off = alloc_f32(&mut cursor, &format!("{p}.ssm_conv1d.weight"))?;
+                    d.ssm_a_off = alloc_f32(&mut cursor, &format!("{p}.ssm_a"))?;
+                    d.ssm_dt_bias_off = alloc_f32(&mut cursor, &format!("{p}.ssm_dt.bias"))?;
+                    d.ssm_norm_off = alloc_f32(&mut cursor, &format!("{p}.ssm_norm.weight"))?;
+                } else {
+                    let (k_off, v_off) = layer_state_offs[l];
+                    d.kv_k_off = k_off;
+                    d.kv_v_off = v_off;
+                    if kv_format == KvFormat::Q8G32 {
+                        d.layer_flags |= Q4_LAYER_FLAG_KV_Q8;
+                    }
+                    d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
+                    d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+
+                    let q_name = format!("{p}.attn_q.weight");
+                    let (o, h, s, dt, q_had) =
+                        alloc_dsp_mat(&weights, &mut cursor, &q_name, q_dim * 2, hs)?;
+                    d.q_qs_off = o; d.q_hi_off = h; d.q_sc_off = s;
+                    pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
+
+                    let k_name = format!("{p}.attn_k.weight");
+                    let (o, h, s, dt, k_had) =
+                        alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, hs)?;
+                    d.k_qs_off = o; d.k_hi_off = h; d.k_sc_off = s;
+                    pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
+                    let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, q_had, &k_name, k_had)?;
+
+                    let v_name = format!("{p}.attn_v.weight");
+                    let (o, h, s, dt, v_had) =
+                        alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, hs)?;
+                    d.v_qs_off = o; d.v_hi_off = h; d.v_sc_off = s;
+                    pack_mat_dtype(&mut d.mat_dtypes, 2, dt);
+                    let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, in_had, &v_name, v_had)?;
+                    pack_had_log2(&mut d.had_log2_pack, 0, in_had);
+
+                    let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                        &weights,
+                        &mut cursor,
+                        &format!("{p}.attn_output.weight"),
+                        hs,
+                        q_dim,
+                    )?;
+                    d.o_qs_off = o; d.o_hi_off = h; d.o_sc_off = s;
+                    pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
+                    pack_had_log2(&mut d.had_log2_pack, 1, out_had);
+                }
+
+                d.hc_ffn_norm_off = alloc_f32(&mut cursor, &format!("{p}.hc_ffn_norm.weight"))?;
+                d.hc_ffn_down_qs_off = alloc_q4_hc(&mut cursor, &format!("{p}.hc_ffn_down_inject.weight"))?;
+                d.hc_ffn_down_sc_off = d.hc_ffn_down_qs_off + q4_g32_scales_offset(lr + cfg.hc_count, hc_hs) as u32;
+                d.hc_ffn_up_qs_off = alloc_q4_hc(&mut cursor, &format!("{p}.hc_ffn_up.weight"))?;
+                d.hc_ffn_up_sc_off = d.hc_ffn_up_qs_off + q4_g32_scales_offset(hc_hs, lr) as u32;
+
+                d.router_f32_off = alloc_f32(&mut cursor, &format!("{p}.ffn_gate_inp.weight"))?;
+                d.shexp_gate_inp_off = alloc_f32(&mut cursor, &format!("{p}.ffn_gate_inp_shexp.weight"))?;
+
+                let sg_name = format!("{p}.ffn_gate_shexp.weight");
+                let (o, h, s, dt, sg_had) =
+                    alloc_dsp_mat(&weights, &mut cursor, &sg_name, sh_inter, hs)?;
+                d.shexp_gate_qs_off = o; d.shexp_gate_hi_off = h; d.shexp_gate_sc_off = s;
+                pack_mat_dtype(&mut d.mat_dtypes, 4, dt);
+
+                let su_name = format!("{p}.ffn_up_shexp.weight");
+                let (o, h, s, dt, su_had) =
+                    alloc_dsp_mat(&weights, &mut cursor, &su_name, sh_inter, hs)?;
+                d.shexp_up_qs_off = o; d.shexp_up_hi_off = h; d.shexp_up_sc_off = s;
+                pack_mat_dtype(&mut d.mat_dtypes, 5, dt);
+                let sh_in_had = merge_group_had(&format!("{p}.shexp_gu"), &sg_name, sg_had, &su_name, su_had)?;
+                pack_had_log2(&mut d.had_log2_pack, 2, sh_in_had);
+
+                let (o, h, s, dt, sd_had) = alloc_dsp_mat(
+                    &weights,
+                    &mut cursor,
+                    &format!("{p}.ffn_down_shexp.weight"),
+                    hs,
+                    sh_inter,
+                )?;
+                d.shexp_down_qs_off = o; d.shexp_down_hi_off = h; d.shexp_down_sc_off = s;
+                pack_mat_dtype(&mut d.mat_dtypes, 6, dt);
+                pack_had_log2(&mut d.had_log2_pack, 3, sd_had);
+
+                slab_descs.push(d);
+                let en = inspect_layer_experts(&weights, &cfg, l)?;
+                max_expert_bytes = max_expert_bytes
+                    .max(en.max_payload_bytes())
+                    .max(weights.max_expert_padded_bytes());
+                expert_names.push(en);
+                if cfg.has_ple(l) {
+                    ple_weights.push(Some(PleLayerWeights {
+                        key_proj: format!("{p}.ple_key.weight"),
+                        value_proj: format!("{p}.ple_value.weight"),
+                        norm_key: weights.read_f32_vec(&format!("{p}.ple_norm_key.weight"))?,
+                        norm_query: weights.read_f32_vec(&format!("{p}.ple_norm_query.weight"))?,
+                        norm_conv: weights.read_f32_vec(&format!("{p}.ple_norm_conv.weight"))?,
+                        conv1d: weights.read_f32_vec(&format!("{p}.ple_conv1d.weight"))?,
+                    }));
+                } else {
+                    ple_weights.push(None);
+                }
+            }
+
+            let slab_size = align_up(cursor, 4096) as usize;
+            let next_trunk = trunk_pinned_so_far.saturating_add(slab_size as u64);
+            if let Err(e) = check_mandatory_pinned_for_mem(
+                next_trunk,
+                state_total_bytes as u64,
+                0,
+                mem_at_load,
+            ) {
+                for s in slabs.drain(..) {
+                    if s.dsp_va != 0 {
+                        rpc.unmap_static(s.dsp_va, s.size);
+                    }
+                    rpc.free_rpcmem(s.ptr);
+                }
+                let mut dummy = [0u64; 1];
+                let mut args = [RemoteArg {
+                    buf: RemoteBuf { pv: dummy.as_mut_ptr().cast(), n_len: 8 },
+                }];
+                let _ = rpc.invoke(dsp_handle, 5, 0, 1, &mut args);
+                rpc.close(dsp_handle);
+                return Err(e.to_string());
+            }
+            let ptr = rpc.alloc_rpcmem(slab_size)?;
+            let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, slab_size) };
+
+            let copy_f32 = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
+                let v = weights.read_f32_vec(name)?;
+                let dst = &mut buf[off as usize..off as usize + v.len() * 4];
+                for (i, &val) in v.iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+                }
+                Ok(())
+            };
+            for (li, l) in (start..end).enumerate() {
+                let p = format!("blk.{l}");
+                let d = &slab_descs[li];
+                let md = d.mat_dtypes;
+                copy_f32(slab_slice, &format!("{p}.hc_attn_norm.weight"), d.hc_attn_norm_off)?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.hc_attn_down_inject.weight"), d.hc_attn_down_qs_off, MAT_DTYPE_Q4_G32)?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.hc_attn_up.weight"), d.hc_attn_up_qs_off, MAT_DTYPE_Q4_G32)?;
+                if d.is_full_attn == 0 {
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_qkv_gate.weight"), d.qkv_gate_qs_off, mat_dtype_at(md, 0))?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_beta_alpha.weight"), d.beta_alpha_f32_off)?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.ssm_out.weight"), d.ssm_out_qs_off, mat_dtype_at(md, 3))?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_conv1d.weight"), d.ssm_conv1d_off)?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_a"), d.ssm_a_off)?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_dt.bias"), d.ssm_dt_bias_off)?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_norm.weight"), d.ssm_norm_off)?;
+                } else {
+                    copy_f32(slab_slice, &format!("{p}.attn_q_norm.weight"), d.q_norm_off)?;
+                    copy_f32(slab_slice, &format!("{p}.attn_k_norm.weight"), d.k_norm_off)?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off, mat_dtype_at(md, 0))?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off, mat_dtype_at(md, 1))?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_v.weight"), d.v_qs_off, mat_dtype_at(md, 2))?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off, mat_dtype_at(md, 3))?;
+                }
+                copy_f32(slab_slice, &format!("{p}.hc_ffn_norm.weight"), d.hc_ffn_norm_off)?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.hc_ffn_down_inject.weight"), d.hc_ffn_down_qs_off, MAT_DTYPE_Q4_G32)?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.hc_ffn_up.weight"), d.hc_ffn_up_qs_off, MAT_DTYPE_Q4_G32)?;
+                copy_f32(slab_slice, &format!("{p}.ffn_gate_inp.weight"), d.router_f32_off)?;
+                copy_f32(slab_slice, &format!("{p}.ffn_gate_inp_shexp.weight"), d.shexp_gate_inp_off)?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.ffn_gate_shexp.weight"), d.shexp_gate_qs_off, mat_dtype_at(md, 4))?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.ffn_up_shexp.weight"), d.shexp_up_qs_off, mat_dtype_at(md, 5))?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.ffn_down_shexp.weight"), d.shexp_down_qs_off, mat_dtype_at(md, 6))?;
+            }
+
+            let fd = rpc.to_fd(ptr)?;
+            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: slab_size } }];
+            let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+            let dsp_va = rpc.map_static(fd, ptr as u64, slab_size)?;
+            if dsp_va == 0 || dsp_va > u32::MAX as u64 {
+                if dsp_va != 0 {
+                    rpc.unmap_static(dsp_va, slab_size);
+                }
+                rpc.free_rpcmem(ptr);
+                return Err(format!("map_static failed for Qwen4 slab {start}..{end}"));
+            }
+
+            for d in &mut slab_descs {
+                d.slab_dsp_va = dsp_va as u32;
+                layer_descs.push(*d);
+            }
+            trunk_pinned_so_far = trunk_pinned_so_far.saturating_add(slab_size as u64);
+            slabs.push(Qwen4RpcSlab { ptr, size: slab_size, dsp_va });
+            start = end;
+        }
+
+        // 3. Statically map lm_head (~286 MB Q4_G32) on Hexagon for ~11 ms logit projection
+        let mut lm_head_ptr = std::ptr::null_mut();
+        let mut lm_head_size = 0usize;
+        let mut lm_head_dsp_va = 0u64;
+        let mut lm_head_sc_off = 0u32;
+        let lm_head_dsp_ok = weights.hadamard_log2(&lm_head_name) == 0
+            && !weights.is_q2_g32(&lm_head_name)
+            && !weights.is_q2_g64(&lm_head_name);
+        if lm_head_dsp_ok && let Ok(sz) = weights.q4_soa_size_bytes(&lm_head_name) {
+            let alloc_sz = align_up(sz as u64, 4096) as usize;
+            let lm_fits_ceiling = check_mandatory_pinned_for_mem(
+                trunk_pinned_so_far.saturating_add(alloc_sz as u64),
+                state_total_bytes as u64,
+                0,
+                mem_at_load,
+            )
+            .is_ok();
+            if lm_fits_ceiling && let Ok(p) = rpc.alloc_rpcmem(alloc_sz) {
+                let dst = unsafe { std::slice::from_raw_parts_mut(p, alloc_sz) };
+                if weights.write_matrix_as_q4_soa(&lm_head_name, dst).is_ok() {
+                    if let Ok(fd) = rpc.to_fd(p) {
+                        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: p.cast(), n_len: alloc_sz } }];
+                        let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                        if let Ok(rva) = rpc.map_static(fd, p as u64, alloc_sz) {
+                            if rva != 0 && rva <= u32::MAX as u64 {
+                                lm_head_ptr = p;
+                                lm_head_size = alloc_sz;
+                                lm_head_dsp_va = rva;
+                                lm_head_sc_off = q4_g32_scales_offset(cfg.vocab_size, hs) as u32;
+                            } else if rva != 0 {
+                                rpc.unmap_static(rva, alloc_sz);
+                                rpc.free_rpcmem(p);
+                            } else {
+                                rpc.free_rpcmem(p);
+                            }
+                        } else {
+                            rpc.free_rpcmem(p);
+                        }
+                    } else {
+                        rpc.free_rpcmem(p);
+                    }
+                } else {
+                    rpc.free_rpcmem(p);
+                }
+            }
+        }
+
+        let half_r = cfg.rotary_dim / 2;
+        let inv_freq: Vec<f32> = (0..half_r)
+            .map(|k| 1.0 / cfg.rope_theta.powf((2 * k) as f32 / cfg.rotary_dim as f32))
+            .collect();
+        let all_aegon_experts = expert_names.iter().all(|e| e.is_aegon());
+        let can_batch_method16 = supports_method16_batch(&cfg, all_aegon_experts);
+
+        Ok(Self {
+            weights,
+            cfg,
+            tokenizer,
+            rpc,
+            dsp_handle,
+            vtcm_bytes: init_out[1],
+            dsp_lease,
+            slabs,
+            layer_descs,
+            expert_names,
+            max_expert_bytes,
+            ple_weights,
+            output_hc_norm,
+            output_hc_down: "output_hc_down.weight".to_string(),
+            output_hc_up: "output_hc_up.weight".to_string(),
+            lm_head_name,
+            lm_head_ptr,
+            lm_head_size,
+            lm_head_dsp_va,
+            lm_head_sc_off,
+            kv_format,
+            state_layout,
+            state_total_bytes,
+            layer_snap_offs,
+            snap_step_stride,
+            restore_entries,
+            can_batch_method16,
+            inv_freq,
+            mem_at_load,
+        })
+    }
+
+    #[inline]
+    pub fn ensure_dsp_active(&self) -> Result<(), String> {
+        self.dsp_lease.ensure_active(&self.rpc, self.dsp_handle)
+    }
+
+    #[inline]
+    pub fn yield_dsp(&self) {
+        self.dsp_lease.yield_resources(&self.rpc, self.dsp_handle);
+    }
+
+    /// Zero-copy view of layer `layer`'s RAM-resident F32 router gate matrix
+    /// (`[num_experts, hidden_size]`), already stored 128B-aligned in `self.slabs`.
+    #[inline]
+    pub(super) fn layer_router_f32(&self, layer: usize) -> &[f32] {
+        let slab_idx = layer / LAYERS_PER_SLAB;
+        let off = self.layer_descs[layer].router_f32_off as usize;
+        let len = self.cfg.num_experts * self.cfg.hidden_size;
+        unsafe {
+            let ptr = self.slabs[slab_idx].ptr.add(off) as *const f32;
+            std::slice::from_raw_parts(ptr, len)
+        }
+    }
+}
+
+impl Drop for Qwen4MoeHexagonModel {
+    fn drop(&mut self) {
+        for s in &self.slabs {
+            if s.dsp_va != 0 {
+                self.rpc.unmap_static(s.dsp_va, s.size);
+            }
+            self.rpc.free_rpcmem(s.ptr);
+        }
+        if !self.lm_head_ptr.is_null() {
+            if self.lm_head_dsp_va != 0 {
+                self.rpc.unmap_static(self.lm_head_dsp_va, self.lm_head_size);
+            }
+            self.rpc.free_rpcmem(self.lm_head_ptr);
+        }
+        let mut dummy = [0u64; 1];
+        let mut args = [RemoteArg {
+            buf: RemoteBuf { pv: dummy.as_mut_ptr().cast(), n_len: 8 },
+        }];
+        let _ = self.rpc.invoke(self.dsp_handle, 5, 0, 1, &mut args);
+        self.rpc.close(self.dsp_handle);
+    }
+}
