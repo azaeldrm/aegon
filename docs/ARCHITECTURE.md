@@ -45,11 +45,12 @@ File names say the model family: `qwen35*` also runs LFM, MiniCPM5 and Granite; 
 
 ## Shaders
 
-| Folder | Holds | Compiled by |
+All in `shaders/`, one flat folder.
+
+| Files | Hold | Compiled by |
 |---|---|---|
-| `shaders/vk_*.comp` | Main inference kernels | `crates/aegon-vulkan/build.rs` |
-| `shaders/probe_*.comp` | Hardware probes | `crates/aegon-probe/build.rs` |
-| `crates/aegon-vulkan/shaders/` | KV handoff, verify, MoE and DSpark kernels | `crates/aegon-vulkan/build.rs` |
+| `vk_*.comp` | Inference kernels: matmuls, attention, KV handoff, verify, MoE and drafters | `crates/aegon-vulkan/build.rs` |
+| `probe_*.comp` | Hardware probes | `crates/aegon-probe/build.rs` |
 
 A new shader needs an entry in the matching list in `build.rs`. DP4A shaders have their own lists, because `build.rs` replaces the body of `aegon_sdot4_acc` with `OpSDotAccSat`.
 

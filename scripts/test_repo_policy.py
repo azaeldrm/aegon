@@ -226,9 +226,13 @@ class Shaders(PolicyTest):
     DP4A = "vk_q4_gemm_dp4a"
 
     def test_unregistered(self):
-        for path in ("shaders/vk_new.comp", "crates/aegon-vulkan/shaders/vk_new.comp"):
+        path = "shaders/vk_new.comp"
+        self.assertCaught("shaders", {path: b"void main() {}"}, f"{path}: not registered")
+
+    def test_outside_the_shader_folder(self):
+        for path in ("crates/aegon-vulkan/shaders/vk_new.comp", "shaders/sub/vk_new.comp"):
             with self.subTest(path):
-                self.assertCaught("shaders", {path: b"void main() {}"}, f"{path}: not registered")
+                self.assertCaught("shaders", {path: b"void main() {}"}, f"{path}: shaders belong in shaders/")
 
     def test_registration_commented_out(self):
         self.assertCaught("shaders", self.edit(VK_BUILD, '"vk_rmsnorm",', '// "vk_rmsnorm",'), "vk_rmsnorm.comp: not reg")

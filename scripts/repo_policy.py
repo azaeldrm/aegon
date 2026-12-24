@@ -29,7 +29,8 @@ HEADER = "include/aegon.h"
 HEADER_COPIES = ("bindings/expo-aegon/android/src/main/cpp/include/aegon.h",)
 ABI_SRC = "crates/aegon-abi/src/"
 BENCH_MANIFEST = "apps/aegon-bench/app/src/main/AndroidManifest.xml"
-# Each build.rs and the folders whose shaders it may compile.
+# The one folder for shaders, and each build.rs that compiles from it.
+SHADER_DIR = "shaders/"
 SHADER_BUILDS = ("crates/aegon-vulkan/build.rs", "crates/aegon-probe/build.rs")
 VENDOR_ROOTS = ("apps/", "android/", "bindings/", "crates/", "dsp/")
 PACKAGING_ROOTS = ("apps", "android", "bindings")
@@ -316,7 +317,7 @@ DP4A_FUNCTION = re.compile(r"\bint\s+aegon_sdot4_acc\s*\(\s*uint\s+\w+\s*,\s*uin
 
 
 def check_shaders(repo: Repo) -> List[str]:
-    """Every .comp is compiled by a build.rs; DP4A shaders keep the function build.rs patches."""
+    """Every .comp is in shaders/ and compiled by a build.rs; DP4A shaders keep the function build.rs patches."""
     bad: List[str] = []
     registered: Set[str] = set()
     patched: Set[str] = set()
@@ -337,6 +338,8 @@ def check_shaders(repo: Repo) -> List[str]:
         if not path.endswith(".comp"):
             continue
         name = Path(path).stem
+        if Path(path).parent != Path(SHADER_DIR):
+            bad.append(f"{path}: shaders belong in {SHADER_DIR}")
         if name in seen:
             bad.append(f"{path}: same shader name as {seen[name]} (both compile to {name}.spv)")
         seen[name] = path

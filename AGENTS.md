@@ -25,7 +25,7 @@
 - ✓ **Zero external Rust dependencies:** keep `Cargo.lock` limited to workspace crates only (`--locked`).
 - ✓ **Hexagon ELF32 packaging:** `libaegon_dsp_skel.so` belongs only in `apps/aegon-bench/app/src/main/assets/dsp/`, **never** in `jniLibs/arm64-v8a/`. Keep `android:extractNativeLibs="true"` and `<uses-native-library android:name="libcdsprpc.so" ... />` in `AndroidManifest.xml`.
 - ✓ **C ABI (`include/aegon.h`):** keep header signatures, enums, and structs in sync with `crates/aegon-abi`. The check compares function names and header copies; argument types, enums and structs are yours to compare.
-- ✓ **Vulkan shaders:** register every new `.comp` shader in `crates/aegon-vulkan/build.rs`. DP4A shaders must keep `aegon_sdot4_acc(uint, uint, int)` so `build.rs` can patch it to `OpSDotAccSat`.
+- ✓ **Vulkan shaders:** put every `.comp` shader in `shaders/` and register it in `crates/aegon-vulkan/build.rs`. DP4A shaders must keep `aegon_sdot4_acc(uint, uint, int)` so `build.rs` can patch it to `OpSDotAccSat`.
 - **Model packing & disk hygiene:** pack from official first-party BF16 safetensors whenever available (avoid double-quantizing from GGUF); store large multi-GB raw weights under `/srv/data/models/aegon` and symlink into `.local/models/`; keep at most 1–2 scratch packs per mission and remove intermediate packs when done.
 - **Phone benchmarks (S24 Ultra):** single owner at a time; for multi-GB transfers over Tailscale/remote links, pull via resumable rate-limited HTTP (`curl -C - --limit-rate 6M`) rather than unthrottled `adb push`.
 - **Site numbers:** every benchmark figure on `site/` must come from `BENCHMARKS.md` (see `site/README.md`).
