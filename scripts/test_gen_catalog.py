@@ -50,7 +50,6 @@ class RealCatalog(CatalogTest):
             self.assertNotIn(model["fileName"], REAL(gen.BENCH_KOTLIN))
             self.assertIn(model["fileName"], REAL(gen.SDK_KOTLIN))
             self.assertIn(model["fileName"], REAL(gen.EXPO_TS))
-            self.assertIn(model["fileName"], REAL(gen.FLUTTER_DART))
 
     def test_no_output_mentions_the_retired_hybrid_backend(self):
         for path in (gen.CATALOG, *OUTPUTS):
@@ -205,6 +204,15 @@ class GeneratedFiles(CatalogTest):
         self.assertEqual(gen.kotlin_literal('a$b"c'), '"a\\$b\\"c"')
         self.assertEqual(gen.typescript_literal("it's \"x\""), "'it\\'s \"x\"'")
         self.assertEqual(gen.dart_literal('a$b\'c\\d"e'), "'a\\$b\\'c\\\\d\"e'")
+
+    def test_dart_catalog_keeps_unpublished_models(self):
+        model = self.data["models"][0]
+        for published, literal in ((True, "true"), (False, "false")):
+            model["published"] = published
+            rendered = gen.render_all(gen.parse_catalog(json.dumps(self.data)))[gen.FLUTTER_DART]
+            entry = rendered.split(f"id: '{model['id']}'", 1)[1].split("AegonModelSpec(", 1)[0]
+            self.assertIn(model["fileName"], entry)
+            self.assertIn(f"published: {literal},", entry)
 
     def test_long_dart_values_wrap_like_dart_format(self):
         fits, wraps = "a" * 70, "a" * 71
