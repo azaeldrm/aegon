@@ -3616,3 +3616,227 @@ fn qwen4_moe_hexagon_aux_tap_validation_lifecycle_and_zero_cost() {
     assert_eq!(sess.model.aux_tap_tracker.current_owner(), 0);
     let _ = std::fs::remove_file(&_path);
 }
+
+#[test]
+fn qwen4_moe_hexagon_pause_step_link_keeps_dsp_lease_active() {
+    let (_va, mut sess, _counters, path) = make_tracking_step_link_session("pause_keeps_lease");
+    assert!(sess.model.dsp_lease.is_active());
+    sess.pause_step_link().unwrap();
+    assert!(
+        sess.model.dsp_lease.is_active(),
+        "pause_step_link must keep the DSP lease active within a turn"
+    );
+    sess.yield_dsp();
+    assert!(
+        !sess.model.dsp_lease.is_active(),
+        "yield_dsp must release the DSP lease between turns"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn qwen4_moe_hexagon_lm_head_dsp_info_any_accepts_q4_and_rejects_invalid() {
+    use crate::fastrpc::test_va_rpc::TestVaGuard;
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    use aegon_core::mtp_weights::q8_g32_total_bytes;
+    use aegon_core::quant::{q2_g32_total_bytes, q2_g64_total_bytes, q3_g32_total_bytes, q4_g32_total_bytes};
+
+    let mut cfg = sample_qwen4_35b_cfg();
+    cfg.num_hidden_layers = 1;
+    cfg.recurrent_layers = vec![false];
+    cfg.vocab_size = 16;
+    cfg.hidden_size = 64;
+    cfg.hc_count = 2;
+    cfg.hc_lowrank = 16;
+    cfg.num_attention_heads = 2;
+    cfg.num_key_value_heads = 1;
+    cfg.head_dim = 32;
+    cfg.rotary_dim = 32;
+    cfg.num_experts = 2;
+    cfg.num_experts_per_tok = 1;
+    cfg.moe_intermediate_size = 32;
+    cfg.shared_expert_intermediate_size = 32;
+    cfg.ple_layers = vec![];
+    cfg.tie_word_embeddings = false;
+    let expected_sc_off = q4_g32_scales_offset(cfg.vocab_size, cfg.hidden_size) as u32;
+    let cfg_json = cfg.to_json_bytes();
+    let tok_json = r#"{"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+    let tok_bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
+    let state_layout = Qwen4MoeHexStateLayout::from_config(&cfg, 8);
+    let state_total_bytes = state_layout.total_bytes;
+
+    let va = TestVaGuard::new(4 * 1024 * 1024);
+    let build_model = |tag: &str,
+                       head: Option<(DType, u32, Vec<u8>)>,
+                       lm_head_dsp_va: u64,
+                       lm_head_sc_off: u32| {
+        let path = std::env::temp_dir().join(format!(
+            "aegon_q4_lm_head_info_{}_{}_{}.aegon",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, &cfg_json, &tok_bin).unwrap();
+            if let Some((dt, flags, data)) = head {
+                wr.add_tensor_with_flags(
+                    "output.weight",
+                    dt,
+                    &[cfg.vocab_size as u64, cfg.hidden_size as u64],
+                    flags,
+                    &data,
+                )
+                .unwrap();
+            }
+            wr.finish().unwrap();
+        }
+        let weights = WeightSource::open(&path).unwrap();
+        let tokenizer = AegonTokenizer::from_bytes(&tok_bin).unwrap();
+        let model = Qwen4MoeHexagonModel {
+            weights,
+            cfg: cfg.clone(),
+            tokenizer,
+            rpc: Arc::clone(&va.rpc),
+            dsp_handle: 1,
+            vtcm_bytes: 0,
+            dsp_lease: DspResourceLease::new(4, 8 * 1024 * 1024, false, true),
+            slabs: Vec::new(),
+            layer_descs: vec![Qwen4LayerDesc::default(); cfg.num_hidden_layers],
+            expert_names: Vec::new(),
+            max_expert_bytes: 0,
+            ple_weights: (0..cfg.num_hidden_layers).map(|_| None).collect(),
+            output_hc_norm: vec![1.0f32; cfg.hc_hidden_size()],
+            output_hc_down: "output_hc_down.weight".to_string(),
+            output_hc_up: "output_hc_up.weight".to_string(),
+            lm_head_name: "output.weight".to_string(),
+            lm_head_ptr: std::ptr::null_mut(),
+            lm_head_size: 0,
+            lm_head_dsp_va,
+            lm_head_sc_off,
+            kv_format: KvFormat::F16,
+            state_layout: state_layout.clone(),
+            state_total_bytes,
+            layer_snap_offs: Vec::new(),
+            layer_dn_idx: vec![None; cfg.num_hidden_layers],
+            snap_step_stride: 0,
+            n_recurrent: 0,
+            snap_input_row_bytes: 0,
+            restore_entries: Vec::new(),
+            can_batch_method16: false,
+            inv_freq: vec![1.0f32; cfg.rotary_dim / 2],
+            mem_at_load: None,
+            aux_tap_tracker: AuxTapOwnerTracker::new(),
+        };
+        (model, path)
+    };
+
+    let q4_bytes = vec![0u8; q4_g32_total_bytes(cfg.vocab_size, cfg.hidden_size)];
+    let (m_ok, p_ok) = build_model(
+        "ok_q4",
+        Some((DType::Q4G32, 0, q4_bytes.clone())),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_ok.lm_head_dsp_info_any(), Some((0x2000_0000, expected_sc_off, false)));
+    drop(m_ok);
+    let _ = std::fs::remove_file(&p_ok);
+
+    let (m_unm, p_unm) = build_model(
+        "unmapped",
+        Some((DType::Q4G32, 0, q4_bytes.clone())),
+        0,
+        expected_sc_off,
+    );
+    assert_eq!(m_unm.lm_head_dsp_info_any(), None);
+    drop(m_unm);
+    let _ = std::fs::remove_file(&p_unm);
+
+    let (m_hi, p_hi) = build_model(
+        "va_u64",
+        Some((DType::Q4G32, 0, q4_bytes.clone())),
+        0x1_0000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_hi.lm_head_dsp_info_any(), None);
+    drop(m_hi);
+    let _ = std::fs::remove_file(&p_hi);
+
+    let (m_al, p_al) = build_model(
+        "misaligned",
+        Some((DType::Q4G32, 0, q4_bytes.clone())),
+        0x2000_0040,
+        expected_sc_off,
+    );
+    assert_eq!(m_al.lm_head_dsp_info_any(), None);
+    drop(m_al);
+    let _ = std::fs::remove_file(&p_al);
+
+    let (m_sc, p_sc) = build_model(
+        "bad_sc_off",
+        Some((DType::Q4G32, 0, q4_bytes.clone())),
+        0x2000_0000,
+        expected_sc_off + 4,
+    );
+    assert_eq!(m_sc.lm_head_dsp_info_any(), None);
+    drop(m_sc);
+    let _ = std::fs::remove_file(&p_sc);
+
+    let (m_rot, p_rot) = build_model(
+        "rotated",
+        Some((DType::Q4G32, 6, q4_bytes)),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_rot.lm_head_dsp_info_any(), None);
+    drop(m_rot);
+    let _ = std::fs::remove_file(&p_rot);
+
+    let (m_q3, p_q3) = build_model(
+        "q3",
+        Some((DType::Q3G32, 0, vec![0u8; q3_g32_total_bytes(cfg.vocab_size, cfg.hidden_size)])),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_q3.lm_head_dsp_info_any(), None);
+    drop(m_q3);
+    let _ = std::fs::remove_file(&p_q3);
+
+    let (m_q2_32, p_q2_32) = build_model(
+        "q2_32",
+        Some((DType::Q2G32, 0, vec![0u8; q2_g32_total_bytes(cfg.vocab_size, cfg.hidden_size)])),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_q2_32.lm_head_dsp_info_any(), None);
+    drop(m_q2_32);
+    let _ = std::fs::remove_file(&p_q2_32);
+
+    let (m_q2_64, p_q2_64) = build_model(
+        "q2_64",
+        Some((DType::Q2G64, 0, vec![0u8; q2_g64_total_bytes(cfg.vocab_size, cfg.hidden_size)])),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_q2_64.lm_head_dsp_info_any(), None);
+    drop(m_q2_64);
+    let _ = std::fs::remove_file(&p_q2_64);
+
+    let (m_q8, p_q8) = build_model(
+        "q8",
+        Some((DType::Q8G32, 0, vec![0u8; q8_g32_total_bytes(cfg.vocab_size, cfg.hidden_size)])),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_q8.lm_head_dsp_info_any(), None);
+    drop(m_q8);
+    let _ = std::fs::remove_file(&p_q8);
+
+    let (m_miss, p_miss) = build_model("missing", None, 0x2000_0000, expected_sc_off);
+    assert_eq!(m_miss.lm_head_dsp_info_any(), None);
+    drop(m_miss);
+    let _ = std::fs::remove_file(&p_miss);
+    drop(va);
+}

@@ -401,7 +401,7 @@ impl Qwen4MoeHexagonSession {
         })
     }
 
-    pub(super) fn pause_step_link(&mut self) -> Result<(), String> {
+    pub fn pause_step_link(&mut self) -> Result<(), String> {
         if let Some(link) = self.step_link.as_mut() {
             link.pause()?;
         }

@@ -167,6 +167,7 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_DORY2_GDP               119u
 #define JOB_KIND_DORY2_CONV_SILU         120u
 #define JOB_KIND_DORY2_COND              121u
+#define JOB_KIND_DFLASH_TOPK             122u
 
 #define MAT_DTYPE_Q4_G32 0u
 #define MAT_DTYPE_Q3_G32 1u

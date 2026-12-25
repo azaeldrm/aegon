@@ -360,6 +360,9 @@ STRUCT_ALIASES = {
     "DSparkLayerOff": "dspark_layer_off_t",
     "DSparkDesc": "dspark_desc_t",
     "DSparkOut": "dspark_out_t",
+    "DFlashLayerOff": "dflash_layer_off_t",
+    "DFlashDesc": "dflash_desc_t",
+    "DFlashOut": "dflash_out_t",
 }
 RUST_CONST = re.compile(r"\bconst\s+([A-Z][A-Z0-9_]+)\s*:\s*(?:u8|u16|u32|u64|usize|i32|i64)\s*=\s*([^;]+);")
 C_DEFINE = re.compile(r"^#\s*define\s+([A-Z][A-Z0-9_]+)[ \t]+(\S.*?)\s*$", re.M)
@@ -541,7 +544,7 @@ def check_engine_rules(repo: Source) -> list[str]:
         text = repo.read(path) or ""
         if "MADV_PAGEOUT" in text and "MADV_PAGEOUT" in code_of(repo, path):
             bad.append(f"{path}: MADV_PAGEOUT thrashes zRAM (quantized weights do not compress); use MADV_DONTNEED")
-    for path in (f"{HEXAGON_SRC}{n}.rs" for n in ("dspark_dsp", "mtp_gemma4_dsp", "mtp_qwen35_dsp")):
+    for path in (f"{HEXAGON_SRC}{n}.rs" for n in ("dspark_dsp", "dflash_dsp", "mtp_gemma4_dsp", "mtp_qwen35_dsp")):
         code = code_of(repo, path)
         owners = 0
         for m in RUST_STRUCT.finditer(code):

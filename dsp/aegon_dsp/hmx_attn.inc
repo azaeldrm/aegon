@@ -1144,13 +1144,27 @@ static __attribute__((noinline)) void run_hmx_attn_acc_o_slice(uint32_t tid) {
     }
 }
 
-static inline int hmx_attn_can_handle(uint32_t kv_fmt, uint32_t batch, uint32_t hd) {
+#define HMX_ATTN_FLAG_SLIDING (1u << 0)
+#define HMX_ATTN_FLAG_BIDIR   (1u << 1)
+#define HMX_ATTN_FLAG_SMALL_B (1u << 2)
+
+static inline int hmx_attn_can_handle_ex(
+    uint32_t kv_fmt, uint32_t batch, uint32_t hd, uint32_t n_heads, uint32_t n_kv, uint32_t allow_small_b
+) {
     if (!hmx_is_ready() || !g_hmx.attn_enabled) return 0;
     if (kv_fmt != KV_FMT_Q8) return 0;
-    if (batch < HMX_PREFILL_MIN_B || batch > HMX_MAX_BATCH) return 0;
+    if (batch == 0u || batch > HMX_MAX_BATCH) return 0;
+    if (batch < HMX_PREFILL_MIN_B) {
+        if (!allow_small_b || n_kv == 0u || (n_heads % n_kv) != 0u) return 0;
+        if (batch * (n_heads / n_kv) < 32u) return 0;
+    }
     if (!kv_q8_valid_hd(hd)) return 0;
     if (!g_hmx.vtcm_base || g_hmx.vtcm_bytes < HMX_TILE_BYTES * 64u) return 0;
     return 1;
+}
+
+static inline int hmx_attn_can_handle(uint32_t kv_fmt, uint32_t batch, uint32_t hd) {
+    return hmx_attn_can_handle_ex(kv_fmt, batch, hd, 0u, 0u, 0u);
 }
 
 static __attribute__((noinline)) int hmx_attn_q8_gqa(
@@ -1175,7 +1189,10 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
     (void)batch; (void)pos0; (void)sliding_window; (void)attn_sub;
     return 0;
 #else
-    if (!hmx_attn_can_handle(KV_FMT_Q8, batch, hd)) return 0;
+    const uint32_t ring = is_sliding & HMX_ATTN_FLAG_SLIDING;
+    const uint32_t block_bidir = (is_sliding & HMX_ATTN_FLAG_BIDIR) ? 1u : 0u;
+    const uint32_t allow_small_b = (is_sliding & HMX_ATTN_FLAG_SMALL_B) ? 1u : 0u;
+    if (!hmx_attn_can_handle_ex(KV_FMT_Q8, batch, hd, n_heads, n_kv, allow_small_b)) return 0;
     if (n_kv == 0u || (n_heads % n_kv) != 0u || kv_capacity == 0u) return 0;
     if (!hmx_ensure_locked()) return 0;
 
@@ -1202,11 +1219,10 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
     const uint32_t m_blk_max   = na_blk * 32u;
 
     const uint32_t p_end = pos0 + batch - 1u;
-    const uint32_t sw = (is_sliding && sliding_window > 0u) ? sliding_window : 0u;
+    const uint32_t sw = (ring && sliding_window > 0u) ? sliding_window : 0u;
     uint32_t n_phys = p_end + 1u;
-    if (is_sliding && n_phys > kv_capacity) n_phys = kv_capacity;
-    if (!is_sliding && n_phys > kv_capacity) n_phys = kv_capacity;
-    const uint32_t last_ring_slot = (is_sliding && kv_capacity > 0u) ? (p_end % kv_capacity) : 0u;
+    if (n_phys > kv_capacity) n_phys = kv_capacity;
+    const uint32_t last_ring_slot = (ring && kv_capacity > 0u) ? (p_end % kv_capacity) : 0u;
 
     const size_t sc_off = kv_q8_scale_offset(n_kv, kv_capacity, hd);
     const int8_t   *all_k_q  = (const int8_t *)kv_k_base;
@@ -1250,7 +1266,9 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
                 uint32_t pq = pos0 + bt;
                 uint32_t win = (sw > 0u) ? sw : (pq + 1u);
                 uint32_t st  = (pq + 1u > win) ? (pq + 1u - win) : 0u;
-                g_hmx_attn_q_pos[r]   = (int32_t)pq;
+                if (block_bidir && st > pos0) st = pos0;
+                uint32_t pq_end = block_bidir ? p_end : pq;
+                g_hmx_attn_q_pos[r]   = (int32_t)pq_end;
                 g_hmx_attn_q_start[r] = (int32_t)st;
                 g_hmx_attn_m[r]       = -1e30f;
                 g_hmx_attn_l[r]       = 0.0f;
@@ -1289,7 +1307,7 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
                         int32_t lp = -1;
                         if (jj < chunk_len) {
                             uint32_t phys = s0 + jj;
-                            if (!is_sliding) {
+                            if (!ring) {
                                 lp = (int32_t)phys;
                             } else if (p_end < kv_capacity) {
                                 lp = (phys <= p_end) ? (int32_t)phys : -1;

@@ -132,6 +132,7 @@ static inline float f16_bits_to_f32(uint16_t h) {
 #include "skel_dory2.inc"
 #include "skel_mtp.inc"
 #include "dspark_hvx.inc"
+#include "dflash_hvx.inc"
 
 #include "skel_bench_ops.inc"
 static int op_shutdown(void) {

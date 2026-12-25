@@ -739,6 +739,27 @@ impl Qwen4MoeHexagonModel {
     }
 
     #[inline]
+    pub fn lm_head_dsp_info_any(&self) -> Option<(u32, u32, bool)> {
+        if self.lm_head_dsp_va == 0
+            || self.lm_head_dsp_va > u32::MAX as u64
+            || (self.lm_head_dsp_va & 127) != 0
+            || self.weights.hadamard_log2(&self.lm_head_name) != 0
+            || self.weights.is_q2_g32(&self.lm_head_name)
+            || self.weights.is_q2_g64(&self.lm_head_name)
+            || self.weights.is_q3_g32(&self.lm_head_name)
+        {
+            return None;
+        }
+        let expected_sc_off = q4_g32_scales_offset(self.cfg.vocab_size, self.cfg.hidden_size) as u32;
+        if self.lm_head_sc_off != expected_sc_off
+            || self.weights.q4_soa_size_bytes(&self.lm_head_name).is_err()
+        {
+            return None;
+        }
+        Some((self.lm_head_dsp_va as u32, self.lm_head_sc_off, false))
+    }
+
+    #[inline]
     pub(super) fn layer_router_f32(&self, layer: usize) -> &[f32] {
         let slab_idx = layer / LAYERS_PER_SLAB;
         let off = self.layer_descs[layer].router_f32_off as usize;
