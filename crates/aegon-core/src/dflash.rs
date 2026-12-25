@@ -608,6 +608,32 @@ impl DFlashConfig {
             .map_or(0, |c| 2 * c.kernel_size * (self.hidden_size / c.group_size))
     }
 
+    pub fn tap_input_layers(&self) -> Vec<usize> {
+        match self.variant {
+            DFlashVariant::Lfm3DFlash2 | DFlashVariant::RadixArkDFlash2 => {
+                self.target_layer_ids.iter().map(|&i| i + 1).collect()
+            }
+            DFlashVariant::SpeculatorsDFlash2 | DFlashVariant::SpeculatorsDFlashV1 => {
+                self.target_layer_ids.clone()
+            }
+        }
+    }
+
+    pub fn tap_after_layers(&self) -> Result<Vec<usize>, String> {
+        let inputs = self.tap_input_layers();
+        let mut out = Vec::with_capacity(inputs.len());
+        for layer in inputs {
+            let after = layer.checked_sub(1).ok_or_else(|| {
+                format!(
+                    "DFlash ({}) taps input of layer 0, which has no preceding after-layer index",
+                    self.variant.as_str()
+                )
+            })?;
+            out.push(after);
+        }
+        Ok(out)
+    }
+
     pub fn validate_against_target(&self, target: &Qwen35Config) -> Result<(), String> {
         if let Some(va) = self.verifier_architecture.as_deref()
             && va.contains("Qwen4Moe")
@@ -1039,7 +1065,7 @@ fn decode_d2t_map(
                 ));
             }
             let (_, raw) = st.tensor_bytes(name)?;
-            if info.dtype != SafetensorDtype::U8 {
+            if !matches!(info.dtype, SafetensorDtype::U8 | SafetensorDtype::Bool) {
                 return Err(format!(
                     "DFlash tensor '{name}' has unsupported dtype {:?}",
                     info.dtype
@@ -2085,5 +2111,64 @@ mod tests {
             v1_loader.draft_to_target(),
             Some([0u32, 2, 4, 5, 7, 9, 10, 12].as_slice())
         );
+    }
+
+    #[test]
+    fn tap_input_and_after_layers_all_variants() {
+        let mk = |variant: DFlashVariant, ids: Vec<usize>| DFlashConfig {
+            variant,
+            architecture: "DFlash2DraftModel".into(),
+            verifier_architecture: None,
+            vocab_size: 32,
+            draft_vocab_size: 32,
+            hidden_size: 32,
+            intermediate_size: 64,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 16,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            rope_is_neox_style: true,
+            sliding_window: None,
+            block_causal: false,
+            block_size: 4,
+            mask_token_id: 31,
+            target_layer_ids: ids,
+            num_target_layers: Some(40),
+            conv: None,
+            selector: None,
+            eos_token_ids: vec![],
+        };
+
+        let lfm3 = mk(DFlashVariant::Lfm3DFlash2, vec![2, 6, 10, 18, 22]);
+        assert_eq!(lfm3.target_layer_ids, vec![2, 6, 10, 18, 22]);
+        assert_eq!(lfm3.tap_input_layers(), vec![3, 7, 11, 19, 23]);
+        assert_eq!(lfm3.tap_after_layers().unwrap(), vec![2, 6, 10, 18, 22]);
+
+        let radix = mk(DFlashVariant::RadixArkDFlash2, vec![19, 23, 27, 31, 35]);
+        assert_eq!(radix.target_layer_ids, vec![19, 23, 27, 31, 35]);
+        assert_eq!(radix.tap_input_layers(), vec![20, 24, 28, 32, 36]);
+        assert_eq!(radix.tap_after_layers().unwrap(), vec![19, 23, 27, 31, 35]);
+
+        let redhat = mk(DFlashVariant::SpeculatorsDFlash2, vec![0, 3, 28, 35, 39]);
+        assert_eq!(redhat.target_layer_ids, vec![0, 3, 28, 35, 39]);
+        assert_eq!(redhat.tap_input_layers(), vec![0, 3, 28, 35, 39]);
+        assert!(redhat.tap_after_layers().is_err());
+
+        let redhat_nonzero = mk(DFlashVariant::SpeculatorsDFlash2, vec![1, 4, 28, 35, 39]);
+        assert_eq!(redhat_nonzero.tap_input_layers(), vec![1, 4, 28, 35, 39]);
+        assert_eq!(
+            redhat_nonzero.tap_after_layers().unwrap(),
+            vec![0, 3, 27, 34, 38]
+        );
+
+        let granite_zero = mk(DFlashVariant::SpeculatorsDFlashV1, vec![0, 5, 10]);
+        assert_eq!(granite_zero.tap_input_layers(), vec![0, 5, 10]);
+        assert!(granite_zero.tap_after_layers().is_err());
+
+        let granite_nz = mk(DFlashVariant::SpeculatorsDFlashV1, vec![2, 7, 12]);
+        assert_eq!(granite_nz.tap_input_layers(), vec![2, 7, 12]);
+        assert_eq!(granite_nz.tap_after_layers().unwrap(), vec![1, 6, 11]);
     }
 }
