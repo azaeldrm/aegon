@@ -657,6 +657,66 @@ pub struct DSparkMarkovS2Push {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct DFlashConvPush {
+    pub hs: u32,
+    pub group_size: u32,
+    pub block_rows: u32,
+    pub mode: u32,
+    pub in_off: u32,
+    pub d_off: u32,
+    pub out_off: u32,
+    pub base_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DFlashAttnPush {
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub kv_stride: u32,
+    pub p_ctx: u32,
+    pub run_b: u32,
+    pub window: u32,
+    pub block_causal: u32,
+    pub ctx_ring_cap: u32,
+    pub q_off: u32,
+    pub k_q8_off: u32,
+    pub k_sc_off: u32,
+    pub v_q8_off: u32,
+    pub v_sc_off: u32,
+    pub out_off: u32,
+    pub scale: f32,
+    pub n_hg: u32,
+    pub n_splits: u32,
+    pub gh: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DFlashTopkS1Push {
+    pub n_vocab: u32,
+    pub row_stride: u32,
+    pub top_k: u32,
+    pub n_blocks: u32,
+    pub logits_off: u32,
+    pub s1_off: u32,
+    pub use_d2t: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DFlashTopkS2Push {
+    pub n_blocks: u32,
+    pub top_k: u32,
+    pub s1_off: u32,
+    pub out_ids_off: u32,
+    pub out_vals_off: u32,
+    pub out_mass_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VerifyGemmPush {
     pub rows: u32,
     pub cols: u32,

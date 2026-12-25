@@ -1,0 +1,142 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Stage1Buf { uint s1_u32[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer OutBuf   { uint out_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint n_blocks;
+    uint top_k;
+    uint s1_off;
+    uint out_ids_off;
+    uint out_vals_off;
+    uint out_mass_off;
+} pc;
+
+shared float s_val[64][16];
+shared uint s_idx[64][16];
+shared float s_lse_max[64];
+shared float s_lse_sum[64];
+shared float s_top_v[64];
+shared uint s_top_i[64];
+shared float s_g_v[8];
+shared uint s_g_i[8];
+shared uint s_g_l[8];
+shared uint s_win_lane;
+
+bool is_better(float va, uint ia, float vb, uint ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint k_lim = min(pc.top_k, 16u);
+    uint blk_stride = 2u + 2u * k_lim;
+
+    if (lid < pc.n_blocks) {
+        uint in_base = pc.s1_off + (row * pc.n_blocks + lid) * blk_stride;
+        s_lse_max[lid] = uintBitsToFloat(s1_u32[in_base + 0u]);
+        s_lse_sum[lid] = uintBitsToFloat(s1_u32[in_base + 1u]);
+        for (uint j = 0u; j < k_lim; j++) {
+            s_val[lid][j] = uintBitsToFloat(s1_u32[in_base + 2u + j]);
+            s_idx[lid][j] = s1_u32[in_base + 2u + k_lim + j];
+        }
+    } else {
+        s_lse_max[lid] = -3.402823466e38;
+        s_lse_sum[lid] = 0.0;
+        for (uint j = 0u; j < k_lim; j++) {
+            s_val[lid][j] = -3.402823466e38;
+            s_idx[lid][j] = 0xFFFFFFFFu;
+        }
+    }
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            float ma = s_lse_max[lid];
+            float sa = s_lse_sum[lid];
+            float mb = s_lse_max[lid + stride];
+            float sb = s_lse_sum[lid + stride];
+            if (sa == 0.0) {
+                s_lse_max[lid] = mb;
+                s_lse_sum[lid] = sb;
+            } else if (sb > 0.0) {
+                float m = max(ma, mb);
+                s_lse_max[lid] = m;
+                s_lse_sum[lid] = sa * exp(ma - m) + sb * exp(mb - m);
+            }
+        }
+        barrier();
+    }
+
+    float row_max = s_lse_max[0];
+    float row_sum_all = s_lse_sum[0];
+    float top_sum = 0.0;
+
+    uint my_ptr = 0u;
+    for (uint k = 0u; k < k_lim; k++) {
+        if (my_ptr < k_lim) {
+            s_top_v[lid] = s_val[lid][my_ptr];
+            s_top_i[lid] = s_idx[lid][my_ptr];
+        } else {
+            s_top_v[lid] = -3.402823466e38;
+            s_top_i[lid] = 0xFFFFFFFFu;
+        }
+        barrier();
+
+        if (lid < 8u) {
+            uint base = lid << 3u;
+            float gm = s_top_v[base];
+            uint gi = s_top_i[base];
+            uint gl = base;
+            for (uint j = 1u; j < 8u; j++) {
+                float v = s_top_v[base + j];
+                uint idx = s_top_i[base + j];
+                if (idx != 0xFFFFFFFFu && (gi == 0xFFFFFFFFu || is_better(v, idx, gm, gi))) {
+                    gm = v;
+                    gi = idx;
+                    gl = base + j;
+                }
+            }
+            s_g_v[lid] = gm;
+            s_g_i[lid] = gi;
+            s_g_l[lid] = gl;
+        }
+        barrier();
+
+        if (lid == 0u) {
+            float bm = s_g_v[0];
+            uint bi = s_g_i[0];
+            uint bl = s_g_l[0];
+            for (uint j = 1u; j < 8u; j++) {
+                float v = s_g_v[j];
+                uint idx = s_g_i[j];
+                if (idx != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || is_better(v, idx, bm, bi))) {
+                    bm = v;
+                    bi = idx;
+                    bl = s_g_l[j];
+                }
+            }
+            out_u32[pc.out_ids_off + row * k_lim + k] = bi;
+            out_u32[pc.out_vals_off + row * k_lim + k] = floatBitsToUint(bm);
+            if (bi != 0xFFFFFFFFu) {
+                top_sum += exp(bm - row_max);
+            }
+            s_win_lane = (bi != 0xFFFFFFFFu) ? bl : 0xFFFFFFFFu;
+        }
+        barrier();
+
+        if (lid == s_win_lane) {
+            my_ptr++;
+        }
+    }
+
+    if (lid == 0u) {
+        float mass = (row_sum_all > 0.0 && top_sum > 0.0)
+            ? min(0.0, log(top_sum) - log(row_sum_all))
+            : 0.0;
+        out_u32[pc.out_mass_off + row] = floatBitsToUint(mass);
+    }
+}

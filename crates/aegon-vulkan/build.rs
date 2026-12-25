@@ -250,6 +250,10 @@ fn main() {
         "vk_dspark_attn",
         "vk_dspark_markov_s1",
         "vk_dspark_markov_s2",
+        "vk_dflash_conv",
+        "vk_dflash_attn",
+        "vk_dflash_topk_s1",
+        "vk_dflash_topk_s2",
     ] {
         let src = shader_dir.join(format!("{name}.comp"));
         let dst = out_dir.join(format!("{name}.spv"));

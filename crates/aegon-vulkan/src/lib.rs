@@ -1,3 +1,4 @@
+pub mod dflash_vk;
 pub mod dory2_vk;
 pub mod dspark_vk;
 pub mod gemma4_vk;
@@ -11,6 +12,9 @@ pub mod vision;
 pub mod vk;
 pub(crate) mod vk_expert_cache;
 
+pub use dflash_vk::{
+    DFlashGpuDraftDetailed, DFlashGpuQuant, DFlashGpuTiming, DFlashTargetGpu, DFlashVulkanDrafter,
+};
 pub use dory2_vk::{
     Dory2KvMode, Dory2VulkanModel, Dory2VulkanSession, Dory2VulkanSnapshot,
     planned_dory2_vulkan_bytes,
