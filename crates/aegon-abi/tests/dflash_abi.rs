@@ -20,21 +20,26 @@ use aegon_core::chat::ChatTemplate;
 use aegon_core::config::{ConvMixConfig, DenseLayerKind, Qwen4MoeConfig, Qwen35Config};
 use aegon_core::dflash::DFlashLoader;
 use aegon_core::format::{AegonWriter, ArchId, DType, ExpertDType, encode_expert_map_entry};
+use aegon_core::mtp_weights::q8_g32_total_bytes;
 use aegon_core::quant::{
-    q4_row_stride_bytes, quantize_matrix_q2_g64, quantize_matrix_q3_g32, quantize_matrix_q4_g32,
-    quantize_row_packed_q4_g32,
+    q4_g32_total_bytes, q4_row_stride_bytes, quantize_matrix_q2_g64, quantize_matrix_q3_g32,
+    quantize_matrix_q4_g32, quantize_row_packed_q4_g32,
 };
 use aegon_core::spec_policy::{AdaptiveSpecPolicy, DraftCostModel, MAX_DRAFT_K};
 use aegon_core::tokenizer::{AegonTokenizer, PreTokenizer};
 use aegon_core::weights::WeightSource;
 use aegon_hexagon::dflash_dsp::{DFlashHexagonConfig, estimate_dflash_dsp_memory};
 use aegon_hexagon::qwen35_dsp::planned_qwen35_hexagon_budget_report;
+use aegon_vulkan::dflash_vk::{DFlashGpuQuant, DFlashVulkanDrafter};
+use aegon_vulkan::qwen35_vk::planned_qwen35_vulkan_bytes;
 
 const LFM3_MODEL: &str = "/srv/code/aegon/.local/models/lfm3-1.7b-q4.aegon";
 const LFM3_DFLASH2: &str = "/srv/code/aegon/.local/models/hf/LFM3-1.7B-DFlash2";
 const QWEN4_MODEL: &str =
     "/srv/data/models/aegon/packs/hf-wave2/Qwen4-35B-A3B-aegon/Qwen4-35B-A3B-q2_m.aegon";
 const QWEN4_RADIXARK: &str = "/srv/code/aegon/.local/models/hf/Qwen4-35B-A3B-Dflash2";
+const GRANITE_MODEL: &str = "/srv/code/aegon/.local/models/granite-4.2-3b-q4.aegon";
+const GRANITE_DFLASH: &str = "/srv/code/aegon/.local/models/hf/granite-4.2-3b-speculator.dflash";
 
 const PROMPT_PROSE_1: &str = "Explain clearly how a sailing boat can travel upwind using tacking, \
 covering the role of the keel, apparent wind, sail trim, and why a boat \
@@ -1448,11 +1453,15 @@ struct ThermalSnap {
 
 #[derive(Clone, Copy, Default)]
 struct DspMemEstimate {
+    drafter_file_mib: Option<f64>,
     target_planned_mib: Option<f64>,
     drafter_dsp_va_mib: Option<f64>,
     drafter_weight_mib: Option<f64>,
     drafter_kv_mib: Option<f64>,
     drafter_host_sel_mib: Option<f64>,
+    target_gpu_planned_mib: Option<f64>,
+    drafter_gpu_weight_mib: Option<f64>,
+    drafter_gpu_kv_mib: Option<f64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1754,30 +1763,91 @@ fn compute_dsp_mem_estimate(
     draft_dir: &str,
     max_ctx: u32,
 ) -> DspMemEstimate {
-    if backend != AegonBackend::Hexagon {
-        return DspMemEstimate::default();
-    }
     let mut est = DspMemEstimate::default();
-    if let Ok(ws) = WeightSource::open(Path::new(model_path))
-        && let Ok(rep) = planned_qwen35_hexagon_budget_report(&ws, max_ctx as usize)
-    {
-        est.target_planned_mib = Some((rep.total_planned_bytes as f64) / (1024.0 * 1024.0));
+    let loader_opt = DFlashLoader::open(draft_dir).ok();
+    if let Some(ref loader) = loader_opt {
+        est.drafter_file_mib = Some((loader.disk_bytes() as f64) / (1024.0 * 1024.0));
     }
-    if let Ok(loader) = DFlashLoader::open(draft_dir) {
-        let dsp_cfg = DFlashHexagonConfig::default();
-        let has_own = loader.has_draft_lm_head();
-        let has_d2t = loader.draft_to_target().is_some() && !has_own;
-        if let Ok(mem) = estimate_dflash_dsp_memory(
-            loader.cfg(),
-            has_own,
-            has_d2t,
-            dsp_cfg.kv_window_override,
-            dsp_cfg.kv_q8,
-        ) {
-            est.drafter_dsp_va_mib = Some((mem.total_dsp_va_bytes as f64) / (1024.0 * 1024.0));
-            est.drafter_weight_mib = Some((mem.weight_slab_bytes as f64) / (1024.0 * 1024.0));
-            est.drafter_kv_mib = Some((mem.kv_buf_bytes as f64) / (1024.0 * 1024.0));
-            est.drafter_host_sel_mib = Some((mem.host_selector_bytes as f64) / (1024.0 * 1024.0));
+    if backend == AegonBackend::Hexagon {
+        if let Ok(ws) = WeightSource::open(Path::new(model_path))
+            && let Ok(rep) = planned_qwen35_hexagon_budget_report(&ws, max_ctx as usize)
+        {
+            est.target_planned_mib = Some((rep.total_planned_bytes as f64) / (1024.0 * 1024.0));
+        }
+        if let Some(ref loader) = loader_opt {
+            let dsp_cfg = DFlashHexagonConfig::default();
+            let has_own = loader.has_draft_lm_head();
+            let has_d2t = loader.draft_to_target().is_some() && !has_own;
+            if let Ok(mem) = estimate_dflash_dsp_memory(
+                loader.cfg(),
+                has_own,
+                has_d2t,
+                dsp_cfg.kv_window_override,
+                dsp_cfg.kv_q8,
+            ) {
+                est.drafter_dsp_va_mib = Some((mem.total_dsp_va_bytes as f64) / (1024.0 * 1024.0));
+                est.drafter_weight_mib = Some((mem.weight_slab_bytes as f64) / (1024.0 * 1024.0));
+                est.drafter_kv_mib = Some((mem.kv_buf_bytes as f64) / (1024.0 * 1024.0));
+                est.drafter_host_sel_mib = Some((mem.host_selector_bytes as f64) / (1024.0 * 1024.0));
+            }
+        }
+    } else if backend == AegonBackend::Vulkan {
+        if let Ok(ws) = WeightSource::open(Path::new(model_path))
+            && let Ok(bytes) = planned_qwen35_vulkan_bytes(&ws, max_ctx as usize)
+        {
+            est.target_gpu_planned_mib = Some((bytes as f64) / (1024.0 * 1024.0));
+        }
+        if let Some(ref loader) = loader_opt {
+            let cfg = loader.cfg();
+            let gpu_fmt = DFlashGpuQuant::from_env_or(DFlashVulkanDrafter::RECOMMENDED_QUANT);
+            let mat_b = |r: usize, c: usize| -> usize {
+                match gpu_fmt {
+                    DFlashGpuQuant::Q4G32 | DFlashGpuQuant::Q4G32Mse => q4_g32_total_bytes(r, c),
+                    DFlashGpuQuant::Q8G32 => q8_g32_total_bytes(r, c),
+                }
+            };
+            let hs = cfg.hidden_size;
+            let q_dim = cfg.num_attention_heads * cfg.head_dim;
+            let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+            let inter = cfg.intermediate_size;
+            let mut w_bytes = mat_b(hs, cfg.aux_dim()) + 3 * hs * 4;
+            if let Some(sel) = cfg.selector {
+                w_bytes += mat_b(sel.rank, hs);
+                est.drafter_host_sel_mib = Some(
+                    ((q8_g32_total_bytes(cfg.vocab_size, sel.rank)
+                        + q8_g32_total_bytes(cfg.draft_vocab_size, sel.rank)) as f64)
+                        / (1024.0 * 1024.0),
+                );
+            }
+            if loader.has_draft_lm_head() {
+                w_bytes += mat_b(cfg.draft_vocab_size, hs);
+            }
+            if loader.draft_to_target().is_some() {
+                w_bytes += cfg.draft_vocab_size * 4;
+            }
+            for _ in 0..cfg.num_hidden_layers {
+                w_bytes += mat_b(q_dim, hs)
+                    + mat_b(kv_dim, hs)
+                    + mat_b(kv_dim, hs)
+                    + mat_b(hs, q_dim)
+                    + mat_b(inter, hs)
+                    + mat_b(inter, hs)
+                    + mat_b(hs, inter)
+                    + (2 * hs + 2 * cfg.head_dim) * 4;
+                if cfg.conv.is_some() {
+                    let cr = cfg.conv_proj_rows();
+                    w_bytes += 2 * mat_b(cr, hs) + 2 * 4 * hs * 4;
+                }
+            }
+            let ctx = max_ctx as usize;
+            let cap = match cfg.sliding_window {
+                Some(w) if ctx > w + 256 && ctx > 2048 => w + 256 + cfg.block_size,
+                _ => ctx + cfg.block_size,
+            };
+            let kv_bytes =
+                cfg.num_hidden_layers * 2 * (cap * (kv_dim / 4) + cap * (kv_dim / 64)) * 4;
+            est.drafter_gpu_weight_mib = Some((w_bytes as f64) / (1024.0 * 1024.0));
+            est.drafter_gpu_kv_mib = Some((kv_bytes as f64) / (1024.0 * 1024.0));
         }
     }
     est
@@ -2144,7 +2214,7 @@ fn format_pair_jsonl(
     let first_diff_s = first_diff.map_or_else(|| "null".to_string(), |i| i.to_string());
 
     format!(
-        "{{\"epoch\":{epoch},\"tag\":{},\"kind\":{},\"backend\":{},\"category\":{},\"repeat\":{repeat},\"order\":{},\"tokens\":{max_new},\"first_diff\":{first_diff_s},\"exact_ids\":{},\"plain_tok_s\":{},\"plain_decode_ms\":{},\"plain_wall_ms\":{},\"plain_prefill_ms\":{},\"plain_prefill_tok\":{},\"spec_tok_s\":{},\"spec_decode_ms\":{},\"spec_wall_ms\":{},\"spec_prefill_ms\":{},\"spec_prefill_tok\":{},\"speedup\":{},\"tok_per_step\":{},\"mtp_tok_per_round\":{},{sp_fields},\"k_hist\":{k_hist_s},\"ng_hist\":{ng_hist_s},{prof_fields},\"vm_hwm_mib\":{hwm_mib:.2},\"vm_rss_mib\":{rss_mib:.2},\"vtcm_mb\":{vtcm_mb:.2},\"target_dsp_planned_mib\":{},\"drafter_dsp_va_mib\":{},\"drafter_weight_mib\":{},\"drafter_kv_mib\":{},\"drafter_host_sel_mib\":{},\"batt_pre_c\":{},\"batt_post_c\":{},\"skin_pre_c\":{},\"skin_post_c\":{},\"max_pre_c\":{},\"max_post_c\":{}}}",
+        "{{\"epoch\":{epoch},\"tag\":{},\"kind\":{},\"backend\":{},\"category\":{},\"repeat\":{repeat},\"order\":{},\"tokens\":{max_new},\"first_diff\":{first_diff_s},\"exact_ids\":{},\"plain_tok_s\":{},\"plain_decode_ms\":{},\"plain_wall_ms\":{},\"plain_prefill_ms\":{},\"plain_prefill_tok\":{},\"spec_tok_s\":{},\"spec_decode_ms\":{},\"spec_wall_ms\":{},\"spec_prefill_ms\":{},\"spec_prefill_tok\":{},\"speedup\":{},\"tok_per_step\":{},\"mtp_tok_per_round\":{},{sp_fields},\"k_hist\":{k_hist_s},\"ng_hist\":{ng_hist_s},{prof_fields},\"vm_hwm_mib\":{hwm_mib:.2},\"vm_rss_mib\":{rss_mib:.2},\"vtcm_mb\":{vtcm_mb:.2},\"drafter_file_mib\":{},\"target_dsp_planned_mib\":{},\"drafter_dsp_va_mib\":{},\"drafter_weight_mib\":{},\"drafter_kv_mib\":{},\"drafter_host_sel_mib\":{},\"target_gpu_planned_mib\":{},\"drafter_gpu_weight_mib\":{},\"drafter_gpu_kv_mib\":{},\"batt_pre_c\":{},\"batt_post_c\":{},\"skin_pre_c\":{},\"skin_post_c\":{},\"max_pre_c\":{},\"max_post_c\":{}}}",
         json_escape(tag),
         json_escape(kind),
         json_escape(backend_name(backend)),
@@ -2164,11 +2234,15 @@ fn format_pair_jsonl(
         fmt_opt_f64(speedup),
         fmt_opt_f64(tok_per_step),
         fmt_opt_f64(mtp_tok_r),
+        fmt_opt_f64(if draft.is_some() { dsp_mem.drafter_file_mib } else { None }),
         fmt_opt_f64(dsp_mem.target_planned_mib),
         fmt_opt_f64(if draft.is_some() { dsp_mem.drafter_dsp_va_mib } else { None }),
         fmt_opt_f64(if draft.is_some() { dsp_mem.drafter_weight_mib } else { None }),
         fmt_opt_f64(if draft.is_some() { dsp_mem.drafter_kv_mib } else { None }),
         fmt_opt_f64(if draft.is_some() { dsp_mem.drafter_host_sel_mib } else { None }),
+        fmt_opt_f64(dsp_mem.target_gpu_planned_mib),
+        fmt_opt_f64(if draft.is_some() { dsp_mem.drafter_gpu_weight_mib } else { None }),
+        fmt_opt_f64(if draft.is_some() { dsp_mem.drafter_gpu_kv_mib } else { None }),
         fmt_opt_f64(th_pre.batt_c),
         fmt_opt_f64(th_post.batt_c),
         fmt_opt_f64(th_pre.skin_c),
@@ -2737,6 +2811,19 @@ fn real_qwen4_radixark_abi_4cat_256() {
         QWEN4_MODEL,
         QWEN4_RADIXARK,
         ChatTemplate::Qwen,
+        2048,
+        256,
+    );
+}
+
+#[test]
+#[ignore]
+fn real_granite_dflash_abi_4cat_256() {
+    run_real_4cat_abi_bench(
+        "Granite-4.2-3B+DFlash",
+        GRANITE_MODEL,
+        GRANITE_DFLASH,
+        ChatTemplate::Granite,
         2048,
         256,
     );
