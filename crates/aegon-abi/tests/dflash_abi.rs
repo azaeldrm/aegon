@@ -2447,10 +2447,10 @@ fn format_pair_jsonl(
     let ng_only_fields = match ngram {
         Some(n) => {
             let ng_diff_s = ngram_first_diff.map_or_else(|| "null".to_string(), |i| i.to_string());
-            let ng_exact = if plain.is_some() {
-                if ngram_first_diff.is_none() { "true" } else { "false" }
-            } else {
-                "true"
+            let ng_exact = match plain {
+                Some(_) if ngram_first_diff.is_none() => "true",
+                Some(_) => "false",
+                None => "null",
             };
             let ng_steps = n.spec.ngram_rounds + n.spec.plain_steps;
             let ng_tps = (max_new as f64) / (ng_steps.max(1) as f64);
@@ -2495,7 +2495,11 @@ fn format_pair_jsonl(
         json_escape(backend_name(backend)),
         json_escape(cat),
         json_escape(order),
-        if first_diff.is_none() { "true" } else { "false" },
+        match (plain, draft) {
+            (Some(_), Some(_)) if first_diff.is_none() => "true",
+            (Some(_), Some(_)) => "false",
+            _ => "null",
+        },
         fmt_opt_f64(plain_tok_s),
         fmt_opt_f64(plain.map(|p| p.decode_ms)),
         fmt_opt_f64(plain.map(|p| p.wall_ms)),
