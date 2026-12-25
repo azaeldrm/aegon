@@ -29,7 +29,7 @@ class SettingsStoreTest {
     assertEquals(AppSettings.DEFAULT_TEMPERATURE, settings.temperature, 1e-6)
     assertEquals(AppSettings.DEFAULT_MAX_OUTPUT_TOKENS, settings.maxOutputTokens)
     assertEquals(AppSettings.DEFAULT_CONTEXT_SIZE, settings.contextSize)
-    assertEquals(4096, AppSettings.DEFAULT_CONTEXT_SIZE)
+    assertEquals(16384, AppSettings.DEFAULT_CONTEXT_SIZE)
     assertEquals(32768, AppSettings.MAX_CONTEXT_SIZE)
     assertEquals(listOf(2048, 4096, 8192, 16384, 32768), AppSettings.PRESET_CONTEXT_SIZES)
     assertTrue(settings.speculativeDecoding)

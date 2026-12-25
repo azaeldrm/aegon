@@ -225,7 +225,7 @@ class AegonEngine internal constructor(
 
   companion object {
     private const val TAG = "AegonEngine"
-    const val DEFAULT_CONTEXT_LEN = 4096
+    const val DEFAULT_CONTEXT_LEN = 16384
     const val DEFAULT_MAX_TOKENS = 512
     const val DEFAULT_TEMPERATURE = 0.7f
     const val DEFAULT_TOP_P = 0.95f
