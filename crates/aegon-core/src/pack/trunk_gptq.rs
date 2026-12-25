@@ -139,6 +139,100 @@ pub(super) fn gptq_quantize_trunk_f32(
     Ok(out)
 }
 
+pub(super) fn record_quant_stats(stats: &mut PackStats, quant: MatrixQuant, bytes: u64, had_log2: u32) {
+    match quant {
+        MatrixQuant::Q4G32 => {
+            stats.q4_soa_tensors += 1;
+            stats.q4_soa_bytes += bytes;
+        }
+        MatrixQuant::Q3G32 => {
+            stats.q3_tensors += 1;
+            stats.q3_bytes += bytes;
+        }
+        MatrixQuant::Q2G32 => {
+            stats.q2_g32_tensors += 1;
+            stats.q2_g32_bytes += bytes;
+        }
+        MatrixQuant::Q2G64 => {
+            stats.q2_g64_tensors += 1;
+            stats.q2_g64_bytes += bytes;
+        }
+        MatrixQuant::Bf16 => {
+            stats.bf16_tensors += 1;
+            stats.bf16_bytes += bytes;
+        }
+    }
+    if had_log2 > 0 {
+        stats.rotated_tensors += 1;
+    }
+}
+
+pub(super) fn write_trunk_gptq_f32(
+    quant: MatrixQuant,
+    w: &mut [f32],
+    shape: &[u64],
+    dst_name: &str,
+    had_log2: u32,
+    hinv_u: &[f32],
+    num_threads: usize,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+) -> Result<u64, PackError> {
+    if shape.len() != 2 {
+        return Err(PackError::Format(format!("expected 2D matrix for {dst_name}")));
+    }
+    let rows = shape[0] as usize;
+    let cols = shape[1] as usize;
+    let out = gptq_quantize_trunk_f32(quant, w, rows, cols, had_log2, hinv_u, num_threads)
+        .map_err(|e| match e {
+            PackError::Format(m) => PackError::Format(format!("{dst_name}: {m}")),
+            PackError::InvalidArg(m) => PackError::InvalidArg(format!("{dst_name}: {m}")),
+            other => other,
+        })?;
+    let len = out.len() as u64;
+    record_quant_stats(stats, quant, len, had_log2);
+    writer
+        .add_tensor_with_flags(dst_name, matrix_quant_to_dtype(quant), shape, had_log2, &out)
+        .map_err(PackError::Io)?;
+    Ok(len)
+}
+
+pub(super) fn pack_gptq_tensor_info(
+    quant: MatrixQuant,
+    st: &mut File,
+    src_name: &str,
+    info: &StTensorInfo,
+    dst_name: &str,
+    had_log2: u32,
+    hinv_u: &[f32],
+    num_threads: usize,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+) -> Result<u64, PackError> {
+    if quant == MatrixQuant::Q4G32 {
+        return pack_q4_gptq_tensor_info(
+            st, src_name, info, dst_name, had_log2, hinv_u, num_threads, writer, stats,
+        );
+    }
+    if info.shape.len() != 2 {
+        return Err(PackError::Format(format!("expected 2D matrix for {src_name}")));
+    }
+    let rows = info.shape[0] as usize;
+    let cols = info.shape[1] as usize;
+    let n_bytes = (info.data_end - info.data_start) as usize;
+    let mut raw = vec![0u8; n_bytes];
+    st.seek(SeekFrom::Start(info.data_start))
+        .map_err(|e| PackError::Io(e.to_string()))?;
+    st.read_exact(&mut raw).map_err(|e| PackError::Io(e.to_string()))?;
+    let mut w = vec![0.0f32; rows * cols];
+    decode_raw_to_f32(&raw, info.dtype.as_str(), &mut w)
+        .map_err(|e| PackError::Format(format!("{src_name}: {e}")))?;
+    drop(raw);
+    write_trunk_gptq_f32(
+        quant, &mut w, &info.shape, dst_name, had_log2, hinv_u, num_threads, writer, stats,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
