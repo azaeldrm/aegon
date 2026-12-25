@@ -18,8 +18,28 @@
 #define DFLASH_FLAG_RETURN_HIDDEN    (1u << 4)
 #define DFLASH_FLAG_KV_Q8            (1u << 5)
 #define DFLASH_FLAG_ALLOW_HMX        (1u << 6)
+#define DFLASH_FLAG_PROFILE          (1u << 7)
+#define DFLASH_FLAG_OPT1             (1u << 8)
+#define DFLASH_FLAG_OPT2             (1u << 9)
+#define DFLASH_FLAG_OPT3             (1u << 10)
+#define DFLASH_PATH_PROJ_HMX         (1u << 0)
+#define DFLASH_PATH_PROJ_HVX         (1u << 1)
+#define DFLASH_PATH_ATTN_HMX         (1u << 2)
+#define DFLASH_PATH_ATTN_HVX         (1u << 3)
+#define DFLASH_PATH_MLP_HMX          (1u << 4)
+#define DFLASH_PATH_MLP_HVX          (1u << 5)
+#define DFLASH_PATH_HEAD_HMX         (1u << 6)
+#define DFLASH_PATH_HEAD_HVX         (1u << 7)
+#define DFLASH_PATH_UDMA             (1u << 8)
+#define DFLASH_STATS_LEN             16u
 #define DFLASH_HMX_MIN_B             5u
 #define DFLASH_HEAD_V_CHUNK          8192u
+#define DFLASH_HEAD_V_CHUNK_OPT1     16384u
+#define DFLASH_WORK_TOPK             0u
+#define DFLASH_WORK_CONV_S0          1u
+#define DFLASH_WORK_CONV_S1          2u
+#define DFLASH_WORK_RMSNORM          3u
+#define DFLASH_WORK_QKV_POST         4u
 
 typedef struct {
     uint32_t in_ln_off;
@@ -142,6 +162,67 @@ typedef struct {
 
 static dflash_topk_job_t g_dflash_topk_job __attribute__((aligned(128)));
 
+typedef struct {
+    const float *x;
+    const float *base;
+    const float *d;
+    float       *out;
+    uint32_t     block;
+    uint32_t     hs;
+    uint32_t     group_size;
+} dflash_conv_job_t;
+
+typedef struct {
+    const float *src;
+    const float *w;
+    float       *dst;
+    uint32_t     rows;
+    uint32_t     dim;
+    float        eps;
+} dflash_norm_job_t;
+
+typedef struct {
+    const float *q_src;
+    float       *q_dst;
+    float       *k_buf;
+    const float *v_buf;
+    const float *q_nw;
+    const float *k_nw;
+    const float *rope_cs;
+    uint8_t     *kv_k;
+    uint8_t     *kv_v;
+    uint32_t     run_b;
+    uint32_t     q_dim;
+    uint32_t     q_src_stride;
+    uint32_t     kv_stride;
+    uint32_t     n_heads;
+    uint32_t     n_kv;
+    uint32_t     hd;
+    uint32_t     kv_cap;
+    uint32_t     kv_fmt;
+    uint32_t     ctx_len;
+    float        eps;
+} dflash_qkv_post_job_t;
+
+static dflash_conv_job_t     g_dflash_conv_job     __attribute__((aligned(128)));
+static dflash_norm_job_t     g_dflash_norm_job     __attribute__((aligned(128)));
+static dflash_qkv_post_job_t g_dflash_qkv_post_job __attribute__((aligned(128)));
+static uint32_t              g_dflash_work_mode;
+
+typedef struct {
+    uint64_t conv_ticks;
+    uint64_t conv_kp_ticks;
+    uint64_t norm_rope_ticks;
+    uint64_t act_pack_ticks;
+    uint64_t mlp_gu_ticks;
+    uint64_t mlp_down_ticks;
+    uint64_t head_topk_ticks;
+    uint32_t path_mask;
+    uint32_t enabled;
+} dflash_prof_t;
+
+static dflash_prof_t g_dflash_prof;
+
 static inline uint32_t dflash_ring_slot(uint32_t pos, uint32_t cap) {
     if ((cap & (cap - 1u)) == 0u) return pos & (cap - 1u);
     return pos % cap;
@@ -173,14 +254,19 @@ static void dflash_mat_q4(
     const uint8_t *qs, const uint16_t *sc, uint32_t striped,
     const float *x_f32, uint32_t rows, uint32_t cols, uint32_t batch, float *out,
     uint32_t allow_hmx, uint32_t hmx_min_b, uint32_t act_prepared,
+    uint32_t path_hmx_bit, uint32_t path_hvx_bit,
     uint32_t *hmx_ran, uint32_t *hmx_fb
 ) {
+    uint32_t prof = g_dflash_prof.enabled;
     if (allow_hmx && batch >= hmx_min_b && hmx_can_handle(rows, cols, batch)) {
         if (!act_prepared) {
+            uint64_t t0 = prof ? read_utimer() : 0u;
             hmx_prepare_act_f32(x_f32, batch, cols);
+            if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - t0;
         }
         if (dispatch_q4_hmx_gemm_b(qs, sc, rows, cols, batch, out, striped)) {
             (*hmx_ran)++;
+            g_dflash_prof.path_mask |= path_hmx_bit;
             return;
         }
         if (!hmx_is_ready()) {
@@ -188,11 +274,15 @@ static void dflash_mat_q4(
             (*hmx_fb)++;
         }
     }
+    g_dflash_prof.path_mask |= path_hvx_bit;
+    uint64_t tq = prof ? read_utimer() : 0u;
     if (striped) {
         dispatch_q4_stripe_quant_xb(x_f32, batch, cols);
+        if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - tq;
         dispatch_q4_stripe_gemm_b(qs, sc, rows, cols, batch, out);
     } else {
         dispatch_quant_xb(x_f32, batch, cols);
+        if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - tq;
         dispatch_q4_gemm_b(qs, sc, rows, cols, batch, out);
     }
 }
@@ -207,12 +297,16 @@ static void dflash_qkv_q4(
     uint32_t allow_hmx, uint32_t hmx_min_b,
     uint32_t *hmx_ran, uint32_t *hmx_fb
 ) {
+    uint32_t prof = g_dflash_prof.enabled;
     uint32_t try_hmx = (allow_hmx && batch >= hmx_min_b && hmx_can_handle(kv_dim, hs, batch)
         && hmx_can_handle(q_dim, hs, batch)) ? 1u : 0u;
     if (try_hmx) {
+        uint64_t t0 = prof ? read_utimer() : 0u;
         hmx_prepare_act_f32(x_f32, batch, hs);
+        if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - t0;
         if (dispatch_q4_hmx_gemm_b(q_qs, q_sc, q_dim, hs, batch, q_out, 1u)) {
             (*hmx_ran)++;
+            g_dflash_prof.path_mask |= DFLASH_PATH_PROJ_HMX;
             if (dispatch_q4_hmx_gemm_b(k_qs, k_sc, kv_dim, hs, batch, k_out, 1u)) {
                 (*hmx_ran)++;
                 if (dispatch_q4_hmx_gemm_b(v_qs, v_sc, kv_dim, hs, batch, v_out, 1u)) {
@@ -220,29 +314,259 @@ static void dflash_qkv_q4(
                     return;
                 }
                 if (!hmx_is_ready()) { hmx_release_op_lock(); (*hmx_fb)++; }
+                g_dflash_prof.path_mask |= DFLASH_PATH_PROJ_HVX;
+                uint64_t tq = prof ? read_utimer() : 0u;
                 dispatch_q4_stripe_quant_xb(x_f32, batch, hs);
+                if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - tq;
                 dispatch_q4_stripe_gemm_b(v_qs, v_sc, kv_dim, hs, batch, v_out);
                 return;
             }
             if (!hmx_is_ready()) { hmx_release_op_lock(); (*hmx_fb)++; }
+            g_dflash_prof.path_mask |= DFLASH_PATH_PROJ_HVX;
+            uint64_t tq = prof ? read_utimer() : 0u;
             dispatch_q4_stripe_quant_xb(x_f32, batch, hs);
+            if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - tq;
             dispatch_q4_stripe_gemm_b(k_qs, k_sc, kv_dim, hs, batch, k_out);
             dispatch_q4_stripe_gemm_b(v_qs, v_sc, kv_dim, hs, batch, v_out);
             return;
         }
         if (!hmx_is_ready()) { hmx_release_op_lock(); (*hmx_fb)++; }
     }
+    g_dflash_prof.path_mask |= DFLASH_PATH_PROJ_HVX;
+    uint64_t tq = prof ? read_utimer() : 0u;
     dispatch_q4_stripe_quant_xb(x_f32, batch, hs);
+    if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - tq;
     dispatch_q4_stripe_gemm_b(q_qs, q_sc, q_dim, hs, batch, q_out);
     dispatch_q4_stripe_gemm_b(k_qs, k_sc, kv_dim, hs, batch, k_out);
     dispatch_q4_stripe_gemm_b(v_qs, v_sc, kv_dim, hs, batch, v_out);
 }
 
 __attribute__((noinline))
+static void dflash_conv_side0_slice(uint32_t tid) {
+    const dflash_conv_job_t *j = &g_dflash_conv_job;
+    uint32_t nt = g_ctx.n_threads;
+    if (nt == 0u) nt = 1u;
+    uint32_t block = j->block;
+    uint32_t hs = j->hs;
+    uint32_t gs = j->group_size;
+    uint32_t ng = hs / gs;
+    uint32_t d_stride = 4u * ng;
+    const HVX_Vector *b0v = (const HVX_Vector *)j->base;
+    const HVX_Vector *b1v = (const HVX_Vector *)(j->base + hs);
+
+    if (gs == 32u) {
+        for (uint32_t m = tid; m < block; m += nt) {
+            const float *d0 = j->d + (size_t)m * d_stride;
+            const float *d1 = d0 + ng;
+            const HVX_Vector *xmv = (const HVX_Vector *)(j->x + (size_t)m * hs);
+            HVX_Vector *omv = (HVX_Vector *)(j->out + (size_t)m * hs);
+            if (m == 0u) {
+                for (uint32_t g = 0u; g < ng; g++) {
+                    HVX_Vector w0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b0v[g], hvx_splat_f32(d0[g])));
+                    omv[g] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(w0, xmv[g]));
+                }
+            } else {
+                const HVX_Vector *xpv = (const HVX_Vector *)(j->x + (size_t)(m - 1u) * hs);
+                for (uint32_t g = 0u; g < ng; g++) {
+                    HVX_Vector w0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b0v[g], hvx_splat_f32(d0[g])));
+                    HVX_Vector w1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b1v[g], hvx_splat_f32(d1[g])));
+                    HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(w0, xmv[g]);
+                    HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(w1, xpv[g]);
+                    omv[g] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(p0, p1));
+                }
+            }
+        }
+        return;
+    }
+
+    uint32_t nv = hs >> 5;
+    HVX_VectorPred q_lo = Q6_Q_vsetq_R(64);
+    for (uint32_t m = tid; m < block; m += nt) {
+        const float *d0 = j->d + (size_t)m * d_stride;
+        const float *d1 = d0 + ng;
+        const HVX_Vector *xmv = (const HVX_Vector *)(j->x + (size_t)m * hs);
+        HVX_Vector *omv = (HVX_Vector *)(j->out + (size_t)m * hs);
+        if (m == 0u) {
+            for (uint32_t v = 0u; v < nv; v++) {
+                uint32_t g = v << 1;
+                HVX_Vector vd0 = Q6_V_vmux_QVV(q_lo, hvx_splat_f32(d0[g]), hvx_splat_f32(d0[g + 1u]));
+                HVX_Vector w0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b0v[v], vd0));
+                omv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(w0, xmv[v]));
+            }
+        } else {
+            const HVX_Vector *xpv = (const HVX_Vector *)(j->x + (size_t)(m - 1u) * hs);
+            for (uint32_t v = 0u; v < nv; v++) {
+                uint32_t g = v << 1;
+                HVX_Vector vd0 = Q6_V_vmux_QVV(q_lo, hvx_splat_f32(d0[g]), hvx_splat_f32(d0[g + 1u]));
+                HVX_Vector vd1 = Q6_V_vmux_QVV(q_lo, hvx_splat_f32(d1[g]), hvx_splat_f32(d1[g + 1u]));
+                HVX_Vector w0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b0v[v], vd0));
+                HVX_Vector w1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b1v[v], vd1));
+                HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(w0, xmv[v]);
+                HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(w1, xpv[v]);
+                omv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(p0, p1));
+            }
+        }
+    }
+}
+
+__attribute__((noinline))
+static void dflash_conv_side1_slice(uint32_t tid) {
+    const dflash_conv_job_t *j = &g_dflash_conv_job;
+    uint32_t nt = g_ctx.n_threads;
+    if (nt == 0u) nt = 1u;
+    uint32_t block = j->block;
+    uint32_t hs = j->hs;
+    uint32_t gs = j->group_size;
+    uint32_t ng = hs / gs;
+    uint32_t d_stride = 4u * ng;
+    const HVX_Vector *b0v = (const HVX_Vector *)(j->base + 2u * hs);
+    const HVX_Vector *b1v = (const HVX_Vector *)(j->base + 3u * hs);
+
+    if (gs == 32u) {
+        for (uint32_t m = tid; m < block; m += nt) {
+            const float *d0 = j->d + (size_t)m * d_stride + 2u * ng;
+            const float *d1 = d0 + ng;
+            const HVX_Vector *omv = (const HVX_Vector *)(j->x + (size_t)m * hs);
+            HVX_Vector *hmv = (HVX_Vector *)(j->out + (size_t)m * hs);
+            if (m == 0u) {
+                for (uint32_t g = 0u; g < ng; g++) {
+                    HVX_Vector w0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b0v[g], hvx_splat_f32(d0[g])));
+                    HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(w0, omv[g]);
+                    hmv[g] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(p0, hmv[g]));
+                }
+            } else {
+                const HVX_Vector *opv = (const HVX_Vector *)(j->x + (size_t)(m - 1u) * hs);
+                for (uint32_t g = 0u; g < ng; g++) {
+                    HVX_Vector w0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b0v[g], hvx_splat_f32(d0[g])));
+                    HVX_Vector w1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b1v[g], hvx_splat_f32(d1[g])));
+                    HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(w0, omv[g]);
+                    HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(w1, opv[g]);
+                    HVX_Vector s  = Q6_Vqf32_vadd_Vqf32Vqf32(p0, p1);
+                    hmv[g] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s, hmv[g]));
+                }
+            }
+        }
+        return;
+    }
+
+    uint32_t nv = hs >> 5;
+    HVX_VectorPred q_lo = Q6_Q_vsetq_R(64);
+    for (uint32_t m = tid; m < block; m += nt) {
+        const float *d0 = j->d + (size_t)m * d_stride + 2u * ng;
+        const float *d1 = d0 + ng;
+        const HVX_Vector *omv = (const HVX_Vector *)(j->x + (size_t)m * hs);
+        HVX_Vector *hmv = (HVX_Vector *)(j->out + (size_t)m * hs);
+        if (m == 0u) {
+            for (uint32_t v = 0u; v < nv; v++) {
+                uint32_t g = v << 1;
+                HVX_Vector vd0 = Q6_V_vmux_QVV(q_lo, hvx_splat_f32(d0[g]), hvx_splat_f32(d0[g + 1u]));
+                HVX_Vector w0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b0v[v], vd0));
+                HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(w0, omv[v]);
+                hmv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(p0, hmv[v]));
+            }
+        } else {
+            const HVX_Vector *opv = (const HVX_Vector *)(j->x + (size_t)(m - 1u) * hs);
+            for (uint32_t v = 0u; v < nv; v++) {
+                uint32_t g = v << 1;
+                HVX_Vector vd0 = Q6_V_vmux_QVV(q_lo, hvx_splat_f32(d0[g]), hvx_splat_f32(d0[g + 1u]));
+                HVX_Vector vd1 = Q6_V_vmux_QVV(q_lo, hvx_splat_f32(d1[g]), hvx_splat_f32(d1[g + 1u]));
+                HVX_Vector w0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b0v[v], vd0));
+                HVX_Vector w1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(b1v[v], vd1));
+                HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(w0, omv[v]);
+                HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(w1, opv[v]);
+                HVX_Vector s  = Q6_Vqf32_vadd_Vqf32Vqf32(p0, p1);
+                hmv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s, hmv[v]));
+            }
+        }
+    }
+}
+
+__attribute__((noinline))
+static void dflash_rmsnorm_slice(uint32_t tid) {
+    const dflash_norm_job_t *j = &g_dflash_norm_job;
+    uint32_t nt = g_ctx.n_threads;
+    if (nt == 0u) nt = 1u;
+    for (uint32_t t = tid; t < j->rows; t += nt) {
+        dsp_rmsnorm(j->src + (size_t)t * j->dim, j->w, j->dim, j->eps, j->dst + (size_t)t * j->dim);
+    }
+}
+
+__attribute__((noinline))
+static void dflash_qkv_post_slice(uint32_t tid) {
+    const dflash_qkv_post_job_t *j = &g_dflash_qkv_post_job;
+    uint32_t nt = g_ctx.n_threads;
+    if (nt == 0u) nt = 1u;
+    uint32_t hd = j->hd;
+    uint32_t half = hd >> 1;
+    uint32_t run_b = j->run_b;
+    if (j->q_dst != NULL) {
+        for (uint32_t t = tid; t < run_b; t += nt) {
+            const float *cos_t = j->rope_cs + (size_t)t * hd;
+            const float *sin_t = cos_t + half;
+            const float *q_src_t = j->q_src + (size_t)t * j->q_src_stride;
+            float *q_dst_t = j->q_dst + (size_t)t * j->q_dim;
+            for (uint32_t qh = 0u; qh < j->n_heads; qh++) {
+                float *qd = q_dst_t + (size_t)qh * hd;
+                dsp_rmsnorm(q_src_t + (size_t)qh * hd, j->q_nw, hd, j->eps, qd);
+                hvx_rope_head(qd, hd, cos_t, sin_t);
+            }
+        }
+    }
+    for (uint32_t kh_i = tid; kh_i < j->n_kv; kh_i += nt) {
+        for (uint32_t t = 0u; t < run_b; t++) {
+            const float *cos_t = j->rope_cs + (size_t)t * hd;
+            const float *sin_t = cos_t + half;
+            uint32_t slot = dflash_ring_slot(j->ctx_len + t, j->kv_cap);
+            float *kp = j->k_buf + (size_t)t * j->kv_stride + (size_t)kh_i * hd;
+            const float *vp = j->v_buf + (size_t)t * j->kv_stride + (size_t)kh_i * hd;
+            dsp_rmsnorm(kp, j->k_nw, hd, j->eps, kp);
+            hvx_rope_head(kp, hd, cos_t, sin_t);
+            dflash_store_kv_row(j->kv_k, j->kv_v, kp, vp, j->kv_fmt, kh_i, slot, j->n_kv, j->kv_cap, hd);
+        }
+    }
+}
+
+static inline void dflash_rmsnorm_batch(
+    const float *src, const float *w, float *dst,
+    uint32_t rows, uint32_t dim, float eps, uint32_t parallel
+) {
+    if (parallel && g_ctx.n_threads > 1u && rows > 1u) {
+        g_dflash_norm_job.src  = src;
+        g_dflash_norm_job.w    = w;
+        g_dflash_norm_job.dst  = dst;
+        g_dflash_norm_job.rows = rows;
+        g_dflash_norm_job.dim  = dim;
+        g_dflash_norm_job.eps  = eps;
+        g_dflash_work_mode = DFLASH_WORK_RMSNORM;
+        g_ctx.job_kind = JOB_KIND_DFLASH_TOPK;
+        dispatch_current_job();
+        return;
+    }
+    for (uint32_t t = 0u; t < rows; t++) {
+        dsp_rmsnorm(src + (size_t)t * dim, w, dim, eps, dst + (size_t)t * dim);
+    }
+}
+
+__attribute__((noinline))
 static void dflash_dynamic_conv_side0(
     const float *x, const float *base, const float *d,
-    uint32_t block, uint32_t hs, uint32_t group_size, float *out
+    uint32_t block, uint32_t hs, uint32_t group_size, uint32_t opt1, float *out
 ) {
+    if (opt1 && (group_size == 16u || group_size == 32u)
+        && ((((uintptr_t)x | (uintptr_t)base | (uintptr_t)out) & 127u) == 0u)) {
+        g_dflash_conv_job.x          = x;
+        g_dflash_conv_job.base       = base;
+        g_dflash_conv_job.d          = d;
+        g_dflash_conv_job.out        = out;
+        g_dflash_conv_job.block      = block;
+        g_dflash_conv_job.hs         = hs;
+        g_dflash_conv_job.group_size = group_size;
+        g_dflash_work_mode = DFLASH_WORK_CONV_S0;
+        g_ctx.job_kind = JOB_KIND_DFLASH_TOPK;
+        dispatch_current_job();
+        return;
+    }
+
     uint32_t ng = hs / group_size;
     uint32_t d_stride = 4u * ng;
     const float *b0 = base;
@@ -306,8 +630,23 @@ static void dflash_dynamic_conv_side0(
 __attribute__((noinline))
 static void dflash_dynamic_conv_side1_res(
     const float *o, const float *base, const float *d,
-    uint32_t block, uint32_t hs, uint32_t group_size, float *h
+    uint32_t block, uint32_t hs, uint32_t group_size, uint32_t opt1, float *h
 ) {
+    if (opt1 && (group_size == 16u || group_size == 32u)
+        && ((((uintptr_t)o | (uintptr_t)base | (uintptr_t)h) & 127u) == 0u)) {
+        g_dflash_conv_job.x          = o;
+        g_dflash_conv_job.base       = base;
+        g_dflash_conv_job.d          = d;
+        g_dflash_conv_job.out        = h;
+        g_dflash_conv_job.block      = block;
+        g_dflash_conv_job.hs         = hs;
+        g_dflash_conv_job.group_size = group_size;
+        g_dflash_work_mode = DFLASH_WORK_CONV_S1;
+        g_ctx.job_kind = JOB_KIND_DFLASH_TOPK;
+        dispatch_current_job();
+        return;
+    }
+
     uint32_t ng = hs / group_size;
     uint32_t d_stride = 4u * ng;
     const float *b0 = base + 2u * hs;
@@ -391,6 +730,7 @@ static void dflash_run_attn(
                 q_buf, kv_k, kv_v, attn_out, attn_scale,
                 n_heads, n_kv, hd, kv_cap, mode, run_b, ctx_len, kv_window, attn_sub)) {
             (*hmx_ran)++;
+            g_dflash_prof.path_mask |= DFLASH_PATH_ATTN_HMX;
             return;
         }
         if (!hmx_is_ready()) {
@@ -398,6 +738,7 @@ static void dflash_run_attn(
             (*hmx_fb)++;
         }
     }
+    g_dflash_prof.path_mask |= DFLASH_PATH_ATTN_HVX;
 
     if (block_causal) {
         g_ctx.job_kind = JOB_KIND_ATTN_B;
@@ -465,12 +806,17 @@ static void dflash_run_mlp(
     uint32_t allow_hmx, uint32_t hmx_min_b,
     uint32_t *hmx_ran, uint32_t *hmx_fb
 ) {
+    uint32_t prof = g_dflash_prof.enabled;
     if (allow_hmx && run_b >= hmx_min_b
         && hmx_can_handle(inter, hs, run_b) && hmx_can_handle(hs, inter, run_b)) {
+        uint64_t *p_gu  = prof ? &g_dflash_prof.mlp_gu_ticks : NULL;
+        uint64_t *p_act = prof ? &g_dflash_prof.act_pack_ticks : NULL;
+        uint64_t *p_dn  = prof ? &g_dflash_prof.mlp_down_ticks : NULL;
         if (dispatch_q4_hmx_fused_swiglu_mlp_b(
                 mlp_in, gate_qs, gate_sc, 1u, up_qs, up_sc, 1u, down_qs, down_sc, 1u,
-                hs, inter, run_b, mlp_down, NULL, NULL, NULL)) {
+                hs, inter, run_b, mlp_down, p_gu, p_act, p_dn)) {
             (*hmx_ran)++;
+            g_dflash_prof.path_mask |= DFLASH_PATH_MLP_HMX;
             return;
         }
         if (!hmx_is_ready()) {
@@ -479,21 +825,39 @@ static void dflash_run_mlp(
         }
     }
 
+    g_dflash_prof.path_mask |= DFLASH_PATH_MLP_HVX;
+    uint64_t t0 = prof ? read_utimer() : 0u;
     dispatch_q4_stripe_quant_xb(mlp_in, run_b, hs);
+    uint64_t t1 = prof ? read_utimer() : 0u;
+    if (prof) g_dflash_prof.act_pack_ticks += t1 - t0;
     if (run_b >= 2u && run_b <= 4u && (inter & 511u) == 0u) {
         dispatch_q4_stripe_glu_b(
             gate_qs, gate_sc, up_qs, up_sc,
             inter, hs, run_b, 1u, MAT_DTYPE_Q4_G32, 0u, 1u, 0u
         );
+        uint64_t t2 = prof ? read_utimer() : 0u;
         dispatch_q4_stripe_gemm_b(down_qs, down_sc, hs, inter, run_b, mlp_down);
+        if (prof) {
+            uint64_t t3 = read_utimer();
+            g_dflash_prof.mlp_gu_ticks += t2 - t1;
+            g_dflash_prof.mlp_down_ticks += t3 - t2;
+        }
         return;
     }
 
     dispatch_q4_stripe_gemm_b(gate_qs, gate_sc, inter, hs, run_b, mlp_gate);
     dispatch_q4_stripe_gemm_b(up_qs,   up_sc,   inter, hs, run_b, mlp_up);
+    uint64_t t2 = prof ? read_utimer() : 0u;
     qwen35_swiglu_f32_b_inplace(mlp_gate, mlp_up, run_b, inter);
     dispatch_q4_stripe_quant_xb(mlp_gate, run_b, inter);
+    uint64_t t3 = prof ? read_utimer() : 0u;
     dispatch_q4_stripe_gemm_b(down_qs, down_sc, hs, inter, run_b, mlp_down);
+    if (prof) {
+        uint64_t t4 = read_utimer();
+        g_dflash_prof.mlp_gu_ticks += t2 - t1;
+        g_dflash_prof.act_pack_ticks += t3 - t2;
+        g_dflash_prof.mlp_down_ticks += t4 - t3;
+    }
 }
 
 static inline void dflash_topk_insert_one(
@@ -667,6 +1031,23 @@ static void dflash_scan_row_range(
 
 __attribute__((noinline))
 static void run_dflash_topk_slice(uint32_t tid) {
+    uint32_t mode = g_dflash_work_mode;
+    if (mode == DFLASH_WORK_CONV_S0) {
+        dflash_conv_side0_slice(tid);
+        return;
+    }
+    if (mode == DFLASH_WORK_CONV_S1) {
+        dflash_conv_side1_slice(tid);
+        return;
+    }
+    if (mode == DFLASH_WORK_RMSNORM) {
+        dflash_rmsnorm_slice(tid);
+        return;
+    }
+    if (mode == DFLASH_WORK_QKV_POST) {
+        dflash_qkv_post_slice(tid);
+        return;
+    }
     const dflash_topk_job_t *j = &g_dflash_topk_job;
     uint32_t nt = g_ctx.n_threads;
     if (nt == 0u) nt = 1u;
@@ -716,6 +1097,7 @@ static void dflash_head_topk_fold(
     g_dflash_topk_job.vn          = vn;
     g_dflash_topk_job.top_k       = top_k;
     g_dflash_topk_job.shard_vocab = shard_vocab;
+    g_dflash_work_mode = DFLASH_WORK_TOPK;
     g_ctx.job_kind = JOB_KIND_DFLASH_TOPK;
     dispatch_current_job();
 
@@ -788,8 +1170,13 @@ static void dflash_head_and_proj(
     size_t q_row_stride = (size_t)(hs >> 1);
     size_t sc_row_stride = (size_t)(hs >> 5);
 
-    uint32_t use_hmx = (allow_hmx && k_keep >= hmx_min_b && hmx_can_handle(32u, hs, k_keep)) ? 1u : 0u;
+    uint32_t prof = g_dflash_prof.enabled;
+    uint32_t opt1 = (D->flags & DFLASH_FLAG_OPT1) ? 1u : 0u;
+    uint32_t head_hmx_min_b = (opt1 && hmx_min_b < 9u) ? 9u : hmx_min_b;
+    uint32_t v_chunk = (opt1 && k_keep <= 8u) ? DFLASH_HEAD_V_CHUNK_OPT1 : DFLASH_HEAD_V_CHUNK;
+    uint32_t use_hmx = (allow_hmx && k_keep >= head_hmx_min_b && hmx_can_handle(32u, hs, k_keep)) ? 1u : 0u;
     uint32_t hvx_quantized = 0u;
+    uint64_t tq0 = prof ? read_utimer() : 0u;
     if (use_hmx) {
         hmx_prepare_act_f32(draft_h, k_keep, hs);
     } else {
@@ -797,10 +1184,11 @@ static void dflash_head_and_proj(
         else dispatch_quant_xb(draft_h, k_keep, hs);
         hvx_quantized = 1u;
     }
+    if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - tq0;
 
-    for (uint32_t v0 = 0u; v0 < vocab; v0 += DFLASH_HEAD_V_CHUNK) {
+    for (uint32_t v0 = 0u; v0 < vocab; v0 += v_chunk) {
         uint32_t vn = vocab - v0;
-        if (vn > DFLASH_HEAD_V_CHUNK) vn = DFLASH_HEAD_V_CHUNK;
+        if (vn > v_chunk) vn = v_chunk;
 
         uint32_t v_hmx = use_hmx ? (vn & ~31u) : 0u;
         if (v_hmx > 0u) {
@@ -808,19 +1196,27 @@ static void dflash_head_and_proj(
             const uint16_t *sc_c = head_sc + (size_t)v0 * sc_row_stride;
             if (dispatch_q4_hmx_gemm_b(qs_c, sc_c, v_hmx, hs, k_keep, logits_tile, head_striped)) {
                 (*hmx_ran)++;
+                g_dflash_prof.path_mask |= DFLASH_PATH_HEAD_HMX;
+                uint64_t tf0 = prof ? read_utimer() : 0u;
                 dflash_head_topk_fold(st, logits_tile, k_keep, v0, v_hmx, top_k, d2t_mask);
+                if (prof) g_dflash_prof.head_topk_ticks += read_utimer() - tf0;
                 if (v_hmx < vn) {
                     uint32_t v_rem = vn - v_hmx;
                     if (!hvx_quantized) {
+                        uint64_t tqr = prof ? read_utimer() : 0u;
                         if (head_striped) dispatch_q4_stripe_quant_xb(draft_h, k_keep, hs);
                         else dispatch_quant_xb(draft_h, k_keep, hs);
+                        if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - tqr;
                         hvx_quantized = 1u;
                     }
+                    g_dflash_prof.path_mask |= DFLASH_PATH_HEAD_HVX;
                     const uint8_t  *qs_r = head_qs + (size_t)(v0 + v_hmx) * q_row_stride;
                     const uint16_t *sc_r = head_sc + (size_t)(v0 + v_hmx) * sc_row_stride;
                     if (head_striped) dispatch_q4_stripe_gemm_b(qs_r, sc_r, v_rem, hs, k_keep, logits_tile);
                     else dispatch_q4_gemm_b(qs_r, sc_r, v_rem, hs, k_keep, logits_tile);
+                    uint64_t tf1 = prof ? read_utimer() : 0u;
                     dflash_head_topk_fold(st, logits_tile, k_keep, v0 + v_hmx, v_rem, top_k, d2t_mask);
+                    if (prof) g_dflash_prof.head_topk_ticks += read_utimer() - tf1;
                 }
                 continue;
             }
@@ -830,8 +1226,10 @@ static void dflash_head_and_proj(
             }
             use_hmx = 0u;
             if (!hvx_quantized) {
+                uint64_t tqf = prof ? read_utimer() : 0u;
                 if (head_striped) dispatch_q4_stripe_quant_xb(draft_h, k_keep, hs);
                 else dispatch_quant_xb(draft_h, k_keep, hs);
+                if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - tqf;
                 hvx_quantized = 1u;
             }
         }
@@ -839,15 +1237,21 @@ static void dflash_head_and_proj(
         const uint8_t  *qs_c = head_qs + (size_t)v0 * q_row_stride;
         const uint16_t *sc_c = head_sc + (size_t)v0 * sc_row_stride;
         if (!hvx_quantized) {
+            uint64_t tqh = prof ? read_utimer() : 0u;
             if (head_striped) dispatch_q4_stripe_quant_xb(draft_h, k_keep, hs);
             else dispatch_quant_xb(draft_h, k_keep, hs);
+            if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - tqh;
             hvx_quantized = 1u;
         }
+        g_dflash_prof.path_mask |= DFLASH_PATH_HEAD_HVX;
         if (head_striped) dispatch_q4_stripe_gemm_b(qs_c, sc_c, vn, hs, k_keep, logits_tile);
         else dispatch_q4_gemm_b(qs_c, sc_c, vn, hs, k_keep, logits_tile);
+        uint64_t tf2 = prof ? read_utimer() : 0u;
         dflash_head_topk_fold(st, logits_tile, k_keep, v0, vn, top_k, d2t_mask);
+        if (prof) g_dflash_prof.head_topk_ticks += read_utimer() - tf2;
     }
 
+    uint64_t tfin0 = prof ? read_utimer() : 0u;
     for (uint32_t d = 0u; d < k_keep; d++) {
         const dflash_topk_row_t *r = &st->rows[d];
         uint32_t tlen = r->top_len;
@@ -884,9 +1288,12 @@ static void dflash_head_and_proj(
             && g_hmx_act.batch == k_keep && g_hmx_act.cols == hs) ? 1u : 0u;
         dflash_mat_q4(
             hp_qs, hp_sc, 1u, draft_h, rank, hs, k_keep, out->hp,
-            allow_hmx, hmx_min_b, hmx_act_ready, hmx_ran, hmx_fb
+            allow_hmx, head_hmx_min_b, hmx_act_ready,
+            DFLASH_PATH_HEAD_HMX, DFLASH_PATH_HEAD_HVX,
+            hmx_ran, hmx_fb
         );
     }
+    if (prof) g_dflash_prof.head_topk_ticks += read_utimer() - tfin0;
 }
 
 __attribute__((noinline))
@@ -910,6 +1317,7 @@ static int dflash_ingest_body(
     uint32_t kv_fmt  = (D->flags & DFLASH_FLAG_KV_Q8) ? KV_FMT_Q8 : KV_FMT_F16;
     uint32_t allow_hmx = (D->flags & DFLASH_FLAG_ALLOW_HMX) ? 1u : 0u;
     uint32_t hmx_min_b = D->hmx_min_b ? D->hmx_min_b : DFLASH_HMX_MIN_B;
+    uint32_t opt2      = (D->flags & DFLASH_FLAG_OPT2) ? 1u : 0u;
     float    eps     = D->rms_norm_eps;
 
     const uint8_t  *slab    = (const uint8_t *)(uintptr_t)D->weight_slab_va;
@@ -920,8 +1328,12 @@ static int dflash_ingest_body(
 
     size_t off = 0u;
     float *ctx_buf = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)n_tok * hs * 4u);
+    size_t kv_off  = off;
     float *k_buf   = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)n_tok * kv_dim * 4u);
     float *v_buf   = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)n_tok * kv_dim * 4u);
+    float *kv2_buf = (float *)(g_prefill_l2 + kv_off);
+    size_t kv2_end = kv_off + dflash_align128((size_t)n_tok * (2u * kv_dim) * 4u);
+    if (kv2_end > off) off = kv2_end;
     if (off > sizeof(g_prefill_l2)) return -3;
 
     uint32_t hmx_ran = 0u, hmx_fb = 0u;
@@ -929,16 +1341,17 @@ static int dflash_ingest_body(
 
     dflash_mat_q4(
         fc_qs, fc_sc, 1u, aux_f32, hs, aux_dim, n_tok, ctx_buf,
-        allow_hmx, hmx_min_b, 0u, &hmx_ran, &hmx_fb
+        allow_hmx, hmx_min_b, 0u,
+        DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX,
+        &hmx_ran, &hmx_fb
     );
-    for (uint32_t t = 0u; t < n_tok; t++) {
-        float *row = ctx_buf + (size_t)t * hs;
-        dsp_rmsnorm(row, h_norm, hs, eps, row);
-    }
+    dflash_rmsnorm_batch(ctx_buf, h_norm, ctx_buf, n_tok, hs, eps, opt2);
 
     uint64_t t_kv0 = read_utimer();
     *out_fc_ticks = t_kv0 - t_fc0;
 
+    size_t q_row_stride  = (size_t)(hs >> 1);
+    size_t sc_row_stride = (size_t)(hs >> 4);
     uint32_t use_hmx_kv = (allow_hmx && n_tok >= hmx_min_b && hmx_can_handle(kv_dim, hs, n_tok)) ? 1u : 0u;
     uint32_t hvx_quantized = 0u;
     if (use_hmx_kv) {
@@ -955,44 +1368,96 @@ static int dflash_ingest_body(
         const uint8_t  *v_qs = slab + L->v_qs_off;
         const uint16_t *v_sc = (const uint16_t *)(slab + L->v_sc_off);
 
-        uint32_t got_k = 0u, got_v = 0u;
-        if (use_hmx_kv) {
-            if (dispatch_q4_hmx_gemm_b(k_qs, k_sc, kv_dim, hs, n_tok, k_buf, 1u)) {
-                hmx_ran++;
-                got_k = 1u;
-                if (dispatch_q4_hmx_gemm_b(v_qs, v_sc, kv_dim, hs, n_tok, v_buf, 1u)) {
+        uint32_t kv_contig = (opt2
+            && L->v_qs_off == L->k_qs_off + (uint32_t)((size_t)kv_dim * q_row_stride)
+            && L->v_sc_off == L->k_sc_off + (uint32_t)((size_t)kv_dim * sc_row_stride)) ? 1u : 0u;
+        if (kv_contig) {
+            uint32_t got_kv = 0u;
+            if (use_hmx_kv) {
+                if (dispatch_q4_hmx_gemm_b(k_qs, k_sc, 2u * kv_dim, hs, n_tok, kv2_buf, 1u)) {
                     hmx_ran++;
-                    got_v = 1u;
+                    got_kv = 1u;
+                } else {
+                    if (!hmx_is_ready()) { hmx_release_op_lock(); hmx_fb++; }
+                    use_hmx_kv = 0u;
                 }
             }
-            if (!got_v) {
-                if (!hmx_is_ready()) { hmx_release_op_lock(); hmx_fb++; }
-                use_hmx_kv = 0u;
+            if (!got_kv) {
+                if (!hvx_quantized) {
+                    dispatch_q4_stripe_quant_xb(ctx_buf, n_tok, hs);
+                    hvx_quantized = 1u;
+                }
+                dispatch_q4_stripe_gemm_b(k_qs, k_sc, 2u * kv_dim, hs, n_tok, kv2_buf);
             }
-        }
-        if (!got_k || !got_v) {
-            if (!hvx_quantized) {
-                dispatch_q4_stripe_quant_xb(ctx_buf, n_tok, hs);
-                hvx_quantized = 1u;
+        } else {
+            uint32_t got_k = 0u, got_v = 0u;
+            if (use_hmx_kv) {
+                if (dispatch_q4_hmx_gemm_b(k_qs, k_sc, kv_dim, hs, n_tok, k_buf, 1u)) {
+                    hmx_ran++;
+                    got_k = 1u;
+                    if (dispatch_q4_hmx_gemm_b(v_qs, v_sc, kv_dim, hs, n_tok, v_buf, 1u)) {
+                        hmx_ran++;
+                        got_v = 1u;
+                    }
+                }
+                if (!got_v) {
+                    if (!hmx_is_ready()) { hmx_release_op_lock(); hmx_fb++; }
+                    use_hmx_kv = 0u;
+                }
             }
-            if (!got_k) dispatch_q4_stripe_gemm_b(k_qs, k_sc, kv_dim, hs, n_tok, k_buf);
-            if (!got_v) dispatch_q4_stripe_gemm_b(v_qs, v_sc, kv_dim, hs, n_tok, v_buf);
+            if (!got_k || !got_v) {
+                if (!hvx_quantized) {
+                    dispatch_q4_stripe_quant_xb(ctx_buf, n_tok, hs);
+                    hvx_quantized = 1u;
+                }
+                if (!got_k) dispatch_q4_stripe_gemm_b(k_qs, k_sc, kv_dim, hs, n_tok, k_buf);
+                if (!got_v) dispatch_q4_stripe_gemm_b(v_qs, v_sc, kv_dim, hs, n_tok, v_buf);
+            }
         }
 
         const float *k_nw = (const float *)(slab + L->k_norm_off);
         uint8_t *kv_k = kv_base + (size_t)l * D->kv_layer_stride;
         uint8_t *kv_v = kv_k + D->kv_v_off;
 
-        for (uint32_t t = 0u; t < n_tok; t++) {
-            const float *cos_t = rope_cs + (size_t)t * hd;
-            const float *sin_t = cos_t + half;
-            uint32_t slot = dflash_ring_slot(D->ctx_len + t, kv_cap);
-            for (uint32_t head = 0u; head < n_kv; head++) {
-                float *kh = k_buf + (size_t)t * kv_dim + (size_t)head * hd;
-                const float *vh = v_buf + (size_t)t * kv_dim + (size_t)head * hd;
-                dsp_rmsnorm(kh, k_nw, hd, eps, kh);
-                hvx_rope_head(kh, hd, cos_t, sin_t);
-                dflash_store_kv_row(kv_k, kv_v, kh, vh, kv_fmt, head, slot, n_kv, kv_cap, hd);
+        if (opt2 && g_ctx.n_threads > 1u && n_kv > 1u) {
+            g_dflash_qkv_post_job.q_src        = NULL;
+            g_dflash_qkv_post_job.q_dst        = NULL;
+            g_dflash_qkv_post_job.k_buf        = kv_contig ? kv2_buf : k_buf;
+            g_dflash_qkv_post_job.v_buf        = kv_contig ? (kv2_buf + kv_dim) : v_buf;
+            g_dflash_qkv_post_job.q_nw         = NULL;
+            g_dflash_qkv_post_job.k_nw         = k_nw;
+            g_dflash_qkv_post_job.rope_cs      = rope_cs;
+            g_dflash_qkv_post_job.kv_k         = kv_k;
+            g_dflash_qkv_post_job.kv_v         = kv_v;
+            g_dflash_qkv_post_job.run_b        = n_tok;
+            g_dflash_qkv_post_job.q_dim        = 0u;
+            g_dflash_qkv_post_job.q_src_stride = 0u;
+            g_dflash_qkv_post_job.kv_stride    = kv_contig ? (2u * kv_dim) : kv_dim;
+            g_dflash_qkv_post_job.n_heads      = 0u;
+            g_dflash_qkv_post_job.n_kv         = n_kv;
+            g_dflash_qkv_post_job.hd           = hd;
+            g_dflash_qkv_post_job.kv_cap       = kv_cap;
+            g_dflash_qkv_post_job.kv_fmt       = kv_fmt;
+            g_dflash_qkv_post_job.ctx_len      = D->ctx_len;
+            g_dflash_qkv_post_job.eps          = eps;
+            g_dflash_work_mode = DFLASH_WORK_QKV_POST;
+            g_ctx.job_kind = JOB_KIND_DFLASH_TOPK;
+            dispatch_current_job();
+        } else {
+            uint32_t kv_st = kv_contig ? (2u * kv_dim) : kv_dim;
+            float *kb = kv_contig ? kv2_buf : k_buf;
+            const float *vb = kv_contig ? (kv2_buf + kv_dim) : v_buf;
+            for (uint32_t t = 0u; t < n_tok; t++) {
+                const float *cos_t = rope_cs + (size_t)t * hd;
+                const float *sin_t = cos_t + half;
+                uint32_t slot = dflash_ring_slot(D->ctx_len + t, kv_cap);
+                for (uint32_t head = 0u; head < n_kv; head++) {
+                    float *kh = kb + (size_t)t * kv_st + (size_t)head * hd;
+                    const float *vh = vb + (size_t)t * kv_st + (size_t)head * hd;
+                    dsp_rmsnorm(kh, k_nw, hd, eps, kh);
+                    hvx_rope_head(kh, hd, cos_t, sin_t);
+                    dflash_store_kv_row(kv_k, kv_v, kh, vh, kv_fmt, head, slot, n_kv, kv_cap, hd);
+                }
             }
         }
     }
@@ -1033,6 +1498,10 @@ static int dflash_draft_body(
     uint32_t kv_fmt       = (D->flags & DFLASH_FLAG_KV_Q8) ? KV_FMT_Q8 : KV_FMT_F16;
     uint32_t allow_hmx    = (D->flags & DFLASH_FLAG_ALLOW_HMX) ? 1u : 0u;
     uint32_t hmx_min_b    = D->hmx_min_b ? D->hmx_min_b : DFLASH_HMX_MIN_B;
+    uint32_t allow_hmx_attn = (allow_hmx && hmx_min_b <= DFLASH_MAX_BLOCK) ? 1u : 0u;
+    uint32_t opt1         = (D->flags & DFLASH_FLAG_OPT1) ? 1u : 0u;
+    uint32_t opt2         = (D->flags & DFLASH_FLAG_OPT2) ? 1u : 0u;
+    uint32_t prof         = g_dflash_prof.enabled;
     uint32_t kv_cap       = D->kv_slot_cap;
     uint32_t kv_window    = D->kv_window;
     uint32_t k_keep       = D->k_max;
@@ -1041,6 +1510,8 @@ static int dflash_draft_body(
     uint32_t run_b        = block_causal ? (1u + k_keep) : block;
     uint32_t conv_group   = D->conv_group_size;
     uint32_t conv_rows    = has_conv ? (4u * (hs / conv_group)) : 0u;
+    uint32_t qkv_dim      = q_dim + 2u * kv_dim;
+    uint32_t head_v_chunk = (opt1 && k_keep <= 8u) ? DFLASH_HEAD_V_CHUNK_OPT1 : DFLASH_HEAD_V_CHUNK;
     float    eps          = D->rms_norm_eps;
     float    attn_scale   = 1.0f / dsp_sqrtf((float)hd);
 
@@ -1058,11 +1529,21 @@ static int dflash_draft_body(
     size_t phase_off   = off;
 
     float *q_buf       = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)run_b * q_dim * 4u);
+    size_t post_q_off  = off;
     float *k_buf       = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)run_b * kv_dim * 4u);
     float *v_buf       = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)run_b * kv_dim * 4u);
+    size_t qkv_sep_end = off;
+
+    off = post_q_off;
+    float *qkv_buf     = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)run_b * qkv_dim * 4u);
+    size_t qkv_fus_end = off;
+
+    off = post_q_off;
     float *attn_out    = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)run_b * q_dim * 4u);
     float *scores      = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)MAX_WORKERS * 16384u * 4u);
     size_t attn_end    = off;
+    if (qkv_sep_end > attn_end) attn_end = qkv_sep_end;
+    if (qkv_fus_end > attn_end) attn_end = qkv_fus_end;
 
     off = phase_off;
     float *mlp_gate    = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)run_b * inter * 4u);
@@ -1070,7 +1551,7 @@ static int dflash_draft_body(
     size_t mlp_end     = off;
 
     off = phase_off;
-    float *logits_tile = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)k_keep * DFLASH_HEAD_V_CHUNK * 4u);
+    float *logits_tile = (float *)(g_prefill_l2 + off); off += dflash_align128((size_t)k_keep * head_v_chunk * 4u);
     dflash_topk_state_t *tk_st = (dflash_topk_state_t *)(g_prefill_l2 + off); off += dflash_align128(sizeof(dflash_topk_state_t));
     size_t head_end    = off;
 
@@ -1084,6 +1565,8 @@ static int dflash_draft_body(
         __builtin_memcpy(h_buf + (size_t)t * hs, mask_e, (size_t)hs * sizeof(float));
     }
 
+    size_t q_row_stride  = (size_t)(hs >> 1);
+    size_t sc_row_stride = (size_t)(hs >> 4);
     uint32_t hmx_ran = 0u, hmx_fb = 0u;
     uint64_t proj_ticks = 0u, attn_ticks = 0u, mlp_ticks = 0u, head_ticks = 0u;
 
@@ -1092,61 +1575,117 @@ static int dflash_draft_body(
         uint64_t tp0 = read_utimer();
 
         const float *in_ln = (const float *)(slab + L->in_ln_off);
-        for (uint32_t t = 0u; t < run_b; t++) {
-            dsp_rmsnorm(h_buf + (size_t)t * hs, in_ln, hs, eps, n_buf + (size_t)t * hs);
-        }
+        dflash_rmsnorm_batch(h_buf, in_ln, n_buf, run_b, hs, eps, opt2);
+        if (prof) g_dflash_prof.norm_rope_ticks += read_utimer() - tp0;
 
         const float *attn_in = n_buf;
         if (has_conv) {
+            uint64_t tk0 = prof ? read_utimer() : 0u;
             dflash_mat_q4(
                 slab + L->attn_conv_kp_qs_off, (const uint16_t *)(slab + L->attn_conv_kp_sc_off), 1u,
                 n_buf, conv_rows, hs, run_b, conv_d,
-                allow_hmx, hmx_min_b, 0u, &hmx_ran, &hmx_fb
+                allow_hmx, hmx_min_b, 0u,
+                DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX,
+                &hmx_ran, &hmx_fb
             );
+            uint64_t tc0 = prof ? read_utimer() : 0u;
             dflash_dynamic_conv_side0(
                 n_buf, (const float *)(slab + L->attn_conv_base_off), conv_d,
-                run_b, hs, conv_group, conv_x
+                run_b, hs, conv_group, opt1, conv_x
             );
+            if (prof) {
+                uint64_t tc1 = read_utimer();
+                g_dflash_prof.conv_kp_ticks += tc0 - tk0;
+                g_dflash_prof.conv_ticks += tc1 - tc0;
+            }
             attn_in = conv_x;
         }
 
-        dflash_qkv_q4(
-            slab + L->q_qs_off, (const uint16_t *)(slab + L->q_sc_off),
-            slab + L->k_qs_off, (const uint16_t *)(slab + L->k_sc_off),
-            slab + L->v_qs_off, (const uint16_t *)(slab + L->v_sc_off),
-            attn_in, q_dim, kv_dim, hs, run_b, q_buf, k_buf, v_buf,
-            allow_hmx, hmx_min_b, &hmx_ran, &hmx_fb
-        );
+        uint32_t qkv_fused = (opt2
+            && L->k_qs_off == L->q_qs_off + (uint32_t)((size_t)q_dim * q_row_stride)
+            && L->v_qs_off == L->k_qs_off + (uint32_t)((size_t)kv_dim * q_row_stride)
+            && L->k_sc_off == L->q_sc_off + (uint32_t)((size_t)q_dim * sc_row_stride)
+            && L->v_sc_off == L->k_sc_off + (uint32_t)((size_t)kv_dim * sc_row_stride)) ? 1u : 0u;
+        if (qkv_fused) {
+            dflash_mat_q4(
+                slab + L->q_qs_off, (const uint16_t *)(slab + L->q_sc_off), 1u,
+                attn_in, qkv_dim, hs, run_b, qkv_buf,
+                allow_hmx, hmx_min_b, 0u,
+                DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX,
+                &hmx_ran, &hmx_fb
+            );
+        } else {
+            dflash_qkv_q4(
+                slab + L->q_qs_off, (const uint16_t *)(slab + L->q_sc_off),
+                slab + L->k_qs_off, (const uint16_t *)(slab + L->k_sc_off),
+                slab + L->v_qs_off, (const uint16_t *)(slab + L->v_sc_off),
+                attn_in, q_dim, kv_dim, hs, run_b, q_buf, k_buf, v_buf,
+                allow_hmx, hmx_min_b, &hmx_ran, &hmx_fb
+            );
+        }
 
         const float *q_nw = (const float *)(slab + L->q_norm_off);
         const float *k_nw = (const float *)(slab + L->k_norm_off);
         uint8_t *kv_k = kv_base + (size_t)l * D->kv_layer_stride;
         uint8_t *kv_v = kv_k + D->kv_v_off;
 
-        for (uint32_t t = 0u; t < run_b; t++) {
-            const float *cos_t = rope_cs + (size_t)t * hd;
-            const float *sin_t = cos_t + half;
-            for (uint32_t qh = 0u; qh < n_heads; qh++) {
-                float *qp = q_buf + (size_t)t * q_dim + (size_t)qh * hd;
-                dsp_rmsnorm(qp, q_nw, hd, eps, qp);
-                hvx_rope_head(qp, hd, cos_t, sin_t);
-            }
-            uint32_t slot = dflash_ring_slot(D->ctx_len + t, kv_cap);
-            for (uint32_t kh_i = 0u; kh_i < n_kv; kh_i++) {
-                float *kp = k_buf + (size_t)t * kv_dim + (size_t)kh_i * hd;
-                const float *vp = v_buf + (size_t)t * kv_dim + (size_t)kh_i * hd;
-                dsp_rmsnorm(kp, k_nw, hd, eps, kp);
-                hvx_rope_head(kp, hd, cos_t, sin_t);
-                dflash_store_kv_row(kv_k, kv_v, kp, vp, kv_fmt, kh_i, slot, n_kv, kv_cap, hd);
+        uint64_t tnr0 = prof ? read_utimer() : 0u;
+        if (opt2 && g_ctx.n_threads > 1u) {
+            g_dflash_qkv_post_job.q_src        = qkv_fused ? qkv_buf : q_buf;
+            g_dflash_qkv_post_job.q_dst        = q_buf;
+            g_dflash_qkv_post_job.k_buf        = qkv_fused ? (qkv_buf + q_dim) : k_buf;
+            g_dflash_qkv_post_job.v_buf        = qkv_fused ? (qkv_buf + q_dim + kv_dim) : v_buf;
+            g_dflash_qkv_post_job.q_nw         = q_nw;
+            g_dflash_qkv_post_job.k_nw         = k_nw;
+            g_dflash_qkv_post_job.rope_cs      = rope_cs;
+            g_dflash_qkv_post_job.kv_k         = kv_k;
+            g_dflash_qkv_post_job.kv_v         = kv_v;
+            g_dflash_qkv_post_job.run_b        = run_b;
+            g_dflash_qkv_post_job.q_dim        = q_dim;
+            g_dflash_qkv_post_job.q_src_stride = qkv_fused ? qkv_dim : q_dim;
+            g_dflash_qkv_post_job.kv_stride    = qkv_fused ? qkv_dim : kv_dim;
+            g_dflash_qkv_post_job.n_heads      = n_heads;
+            g_dflash_qkv_post_job.n_kv         = n_kv;
+            g_dflash_qkv_post_job.hd           = hd;
+            g_dflash_qkv_post_job.kv_cap       = kv_cap;
+            g_dflash_qkv_post_job.kv_fmt       = kv_fmt;
+            g_dflash_qkv_post_job.ctx_len      = D->ctx_len;
+            g_dflash_qkv_post_job.eps          = eps;
+            g_dflash_work_mode = DFLASH_WORK_QKV_POST;
+            g_ctx.job_kind = JOB_KIND_DFLASH_TOPK;
+            dispatch_current_job();
+        } else {
+            const float *qs_b = qkv_fused ? qkv_buf : q_buf;
+            uint32_t qs_st = qkv_fused ? qkv_dim : q_dim;
+            float *kb = qkv_fused ? (qkv_buf + q_dim) : k_buf;
+            const float *vb = qkv_fused ? (qkv_buf + q_dim + kv_dim) : v_buf;
+            uint32_t kv_st = qkv_fused ? qkv_dim : kv_dim;
+            for (uint32_t t = 0u; t < run_b; t++) {
+                const float *cos_t = rope_cs + (size_t)t * hd;
+                const float *sin_t = cos_t + half;
+                for (uint32_t qh = 0u; qh < n_heads; qh++) {
+                    float *qp = q_buf + (size_t)t * q_dim + (size_t)qh * hd;
+                    dsp_rmsnorm(qs_b + (size_t)t * qs_st + (size_t)qh * hd, q_nw, hd, eps, qp);
+                    hvx_rope_head(qp, hd, cos_t, sin_t);
+                }
+                uint32_t slot = dflash_ring_slot(D->ctx_len + t, kv_cap);
+                for (uint32_t kh_i = 0u; kh_i < n_kv; kh_i++) {
+                    float *kp = kb + (size_t)t * kv_st + (size_t)kh_i * hd;
+                    const float *vp = vb + (size_t)t * kv_st + (size_t)kh_i * hd;
+                    dsp_rmsnorm(kp, k_nw, hd, eps, kp);
+                    hvx_rope_head(kp, hd, cos_t, sin_t);
+                    dflash_store_kv_row(kv_k, kv_v, kp, vp, kv_fmt, kh_i, slot, n_kv, kv_cap, hd);
+                }
             }
         }
         uint64_t ta0 = read_utimer();
+        if (prof) g_dflash_prof.norm_rope_ticks += ta0 - tnr0;
         proj_ticks += ta0 - tp0;
 
         dflash_run_attn(
             q_buf, kv_k, kv_v, attn_out, scores, attn_scale,
             n_heads, n_kv, hd, kv_cap, kv_window, kv_fmt,
-            D->ctx_len, run_b, block_causal, allow_hmx, &hmx_ran, &hmx_fb
+            D->ctx_len, run_b, block_causal, allow_hmx_attn, &hmx_ran, &hmx_fb
         );
         uint64_t ta1 = read_utimer();
         attn_ticks += ta1 - ta0;
@@ -1154,33 +1693,46 @@ static int dflash_draft_body(
         dflash_mat_q4(
             slab + L->o_qs_off, (const uint16_t *)(slab + L->o_sc_off), 1u,
             attn_out, hs, q_dim, run_b, o_buf,
-            allow_hmx, hmx_min_b, 0u, &hmx_ran, &hmx_fb
+            allow_hmx, hmx_min_b, 0u,
+            DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX,
+            &hmx_ran, &hmx_fb
         );
         if (has_conv) {
+            uint64_t tc0 = prof ? read_utimer() : 0u;
             dflash_dynamic_conv_side1_res(
                 o_buf, (const float *)(slab + L->attn_conv_base_off), conv_d,
-                run_b, hs, conv_group, h_buf
+                run_b, hs, conv_group, opt1, h_buf
             );
+            if (prof) g_dflash_prof.conv_ticks += read_utimer() - tc0;
         } else {
             hvx_add_inplace_f32(h_buf, o_buf, run_b * hs);
         }
 
+        uint64_t tpn0 = prof ? read_utimer() : 0u;
         const float *post_ln = (const float *)(slab + L->post_ln_off);
-        for (uint32_t t = 0u; t < run_b; t++) {
-            dsp_rmsnorm(h_buf + (size_t)t * hs, post_ln, hs, eps, n_buf + (size_t)t * hs);
-        }
+        dflash_rmsnorm_batch(h_buf, post_ln, n_buf, run_b, hs, eps, opt2);
+        if (prof) g_dflash_prof.norm_rope_ticks += read_utimer() - tpn0;
 
         const float *mlp_in = n_buf;
         if (has_conv) {
+            uint64_t tk0 = prof ? read_utimer() : 0u;
             dflash_mat_q4(
                 slab + L->mlp_conv_kp_qs_off, (const uint16_t *)(slab + L->mlp_conv_kp_sc_off), 1u,
                 n_buf, conv_rows, hs, run_b, conv_d,
-                allow_hmx, hmx_min_b, 0u, &hmx_ran, &hmx_fb
+                allow_hmx, hmx_min_b, 0u,
+                DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX,
+                &hmx_ran, &hmx_fb
             );
+            uint64_t tc0 = prof ? read_utimer() : 0u;
             dflash_dynamic_conv_side0(
                 n_buf, (const float *)(slab + L->mlp_conv_base_off), conv_d,
-                run_b, hs, conv_group, conv_x
+                run_b, hs, conv_group, opt1, conv_x
             );
+            if (prof) {
+                uint64_t tc1 = read_utimer();
+                g_dflash_prof.conv_kp_ticks += tc0 - tk0;
+                g_dflash_prof.conv_ticks += tc1 - tc0;
+            }
             mlp_in = conv_x;
         }
         uint64_t tm0 = read_utimer();
@@ -1195,10 +1747,12 @@ static int dflash_draft_body(
             allow_hmx, hmx_min_b, &hmx_ran, &hmx_fb
         );
         if (has_conv) {
+            uint64_t tc0 = prof ? read_utimer() : 0u;
             dflash_dynamic_conv_side1_res(
                 o_buf, (const float *)(slab + L->mlp_conv_base_off), conv_d,
-                run_b, hs, conv_group, h_buf
+                run_b, hs, conv_group, opt1, h_buf
             );
+            if (prof) g_dflash_prof.conv_ticks += read_utimer() - tc0;
         } else {
             hvx_add_inplace_f32(h_buf, o_buf, run_b * hs);
         }
@@ -1207,9 +1761,8 @@ static int dflash_draft_body(
 
     uint64_t th0 = read_utimer();
     uint32_t norm_end = ret_hidden ? run_b : (1u + k_keep);
-    for (uint32_t t = 0u; t < norm_end; t++) {
-        dsp_rmsnorm(h_buf + (size_t)t * hs, fin_nw, hs, eps, n_buf + (size_t)t * hs);
-    }
+    dflash_rmsnorm_batch(h_buf, fin_nw, n_buf, norm_end, hs, eps, opt2);
+    if (prof) g_dflash_prof.norm_rope_ticks += read_utimer() - th0;
     if (ret_hidden) {
         __builtin_memcpy(hidden_out, n_buf, (size_t)run_b * hs * sizeof(float));
     }
@@ -1288,8 +1841,12 @@ static int op_dflash(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     dflash_out_t *out = (dflash_out_t *)pra[n_in].buf.pv;
     uint64_t *stats   = (uint64_t *)pra[n_in + 1u].buf.pv;
+    uint32_t stats_n  = (pra[n_in + 1u].buf.nLen >= DFLASH_STATS_LEN * sizeof(uint64_t)) ? DFLASH_STATS_LEN : 8u;
     __builtin_memset(out, 0, sizeof(*out));
-    __builtin_memset(stats, 0, 8u * sizeof(uint64_t));
+    __builtin_memset(stats, 0, (size_t)stats_n * sizeof(uint64_t));
+    __builtin_memset(&g_dflash_prof, 0, sizeof(g_dflash_prof));
+    g_dflash_prof.enabled = (D->flags & DFLASH_FLAG_PROFILE) ? 1u : 0u;
+    if (udma_runtime_ready()) g_dflash_prof.path_mask |= DFLASH_PATH_UDMA;
 
     if (D->subop == DFLASH_SUBOP_INGEST) {
         uint32_t n_tok = D->n_tokens;
@@ -1365,6 +1922,16 @@ static int op_dflash(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     stats[5] = head_ticks;
     stats[6] = ((uint64_t)out->hmx_fallback << 32) | (uint64_t)out->hmx_ran;
     stats[7] = out->produced;
+    if (stats_n >= DFLASH_STATS_LEN) {
+        stats[8]  = g_dflash_prof.conv_ticks;
+        stats[9]  = g_dflash_prof.conv_kp_ticks;
+        stats[10] = g_dflash_prof.norm_rope_ticks;
+        stats[11] = g_dflash_prof.act_pack_ticks;
+        stats[12] = g_dflash_prof.mlp_gu_ticks;
+        stats[13] = g_dflash_prof.mlp_down_ticks;
+        stats[14] = g_dflash_prof.head_topk_ticks;
+        stats[15] = (uint64_t)g_dflash_prof.path_mask;
+    }
     return 0;
 }
 

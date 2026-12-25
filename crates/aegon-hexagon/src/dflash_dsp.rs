@@ -39,9 +39,25 @@ pub const DFLASH_FLAG_USE_DRAFT_HEAD: u32 = 1 << 3;
 pub const DFLASH_FLAG_RETURN_HIDDEN: u32 = 1 << 4;
 pub const DFLASH_FLAG_KV_Q8: u32 = 1 << 5;
 pub const DFLASH_FLAG_ALLOW_HMX: u32 = 1 << 6;
+pub const DFLASH_FLAG_PROFILE: u32 = 1 << 7;
+pub const DFLASH_FLAG_OPT1: u32 = 1 << 8;
+pub const DFLASH_FLAG_OPT2: u32 = 1 << 9;
+pub const DFLASH_FLAG_OPT3: u32 = 1 << 10;
+
+pub const DFLASH_PATH_PROJ_HMX: u32 = 1 << 0;
+pub const DFLASH_PATH_PROJ_HVX: u32 = 1 << 1;
+pub const DFLASH_PATH_ATTN_HMX: u32 = 1 << 2;
+pub const DFLASH_PATH_ATTN_HVX: u32 = 1 << 3;
+pub const DFLASH_PATH_MLP_HMX: u32 = 1 << 4;
+pub const DFLASH_PATH_MLP_HVX: u32 = 1 << 5;
+pub const DFLASH_PATH_HEAD_HMX: u32 = 1 << 6;
+pub const DFLASH_PATH_HEAD_HVX: u32 = 1 << 7;
+pub const DFLASH_PATH_UDMA: u32 = 1 << 8;
+pub const DFLASH_STATS_LEN: usize = 16;
 
 pub const DFLASH_HMX_MIN_B: u32 = 5;
 pub const DFLASH_HEAD_V_CHUNK: usize = 8192;
+pub const DFLASH_HEAD_V_CHUNK_OPT1: usize = 16384;
 pub const DFLASH_DEFAULT_KV_WINDOW: usize = 512;
 
 const DSP_TIMER_HZ: f64 = 19_200_000.0;
@@ -176,19 +192,56 @@ pub struct DFlashHexagonConfig {
     pub kv_q8: bool,
     pub allow_hmx: bool,
     pub hmx_min_b: u32,
+    pub opt1: bool,
+    pub opt2: bool,
+    pub opt3: bool,
+}
+
+pub fn parse_dflash_opt_env(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim) {
+        Some("1" | "true" | "TRUE" | "on" | "ON") => true,
+        Some("0" | "false" | "FALSE" | "off" | "OFF") => false,
+        _ => default,
+    }
+}
+
+pub fn parse_dflash_hmx_env(
+    hex_hmx: Option<&str>,
+    dflash_hmx: Option<&str>,
+    min_b_raw: Option<&str>,
+) -> (bool, u32) {
+    let is_off = |v: Option<&str>| {
+        matches!(
+            v.map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "OFF" | "none" | "NONE")
+        )
+    };
+    let allow_hmx = !is_off(hex_hmx) && !is_off(dflash_hmx);
+    let hmx_min_b = match min_b_raw.map(str::trim) {
+        Some("0" | "off" | "OFF" | "none" | "NONE" | "false" | "FALSE") => u32::MAX,
+        Some(s) => s
+            .parse::<u32>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .unwrap_or(DFLASH_HMX_MIN_B),
+        None => DFLASH_HMX_MIN_B,
+    };
+    (allow_hmx, hmx_min_b)
 }
 
 impl Default for DFlashHexagonConfig {
     fn default() -> Self {
-        let allow_hmx = !matches!(
-            std::env::var("AEGON_HEXAGON_HMX").ok().as_deref(),
-            Some("0") | Some("false") | Some("FALSE")
+        let hex_hmx = std::env::var("AEGON_HEXAGON_HMX").ok();
+        let dflash_hmx = std::env::var("AEGON_DFLASH_HMX").ok();
+        let min_b_raw = std::env::var("AEGON_DFLASH_HMX_MIN_B").ok();
+        let (allow_hmx, hmx_min_b) = parse_dflash_hmx_env(
+            hex_hmx.as_deref(),
+            dflash_hmx.as_deref(),
+            min_b_raw.as_deref(),
         );
-        let hmx_min_b = std::env::var("AEGON_DFLASH_HMX_MIN_B")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&v| v >= 1 && v <= DFLASH_MAX_BLOCK as u32)
-            .unwrap_or(DFLASH_HMX_MIN_B);
+        let opt1 = parse_dflash_opt_env(std::env::var("AEGON_DFLASH_OPT1").ok().as_deref(), true);
+        let opt2 = parse_dflash_opt_env(std::env::var("AEGON_DFLASH_OPT2").ok().as_deref(), true);
+        let opt3 = parse_dflash_opt_env(std::env::var("AEGON_DFLASH_OPT3").ok().as_deref(), false);
         let kv_q8 = !matches!(
             std::env::var("AEGON_HEX_KV").ok().as_deref(),
             Some("fp") | Some("FP")
@@ -203,6 +256,9 @@ impl Default for DFlashHexagonConfig {
             kv_q8,
             allow_hmx,
             hmx_min_b,
+            opt1,
+            opt2,
+            opt3,
         }
     }
 }
@@ -289,15 +345,25 @@ impl DFlashSlabLayout {
             .map(|c| 4 * (hs / c.group_size))
             .unwrap_or(0);
 
+        let q_stride = hs / 2;
+        let sc_stride = (hs / 32) * 2;
+        let qkv_rows = q_dim + 2 * kv_dim;
         let mut layers = [DFlashLayerOff::default(); DFLASH_MAX_LAYERS];
         for l in layers.iter_mut().take(cfg.num_hidden_layers) {
             let in_ln_off = alloc_f32(&mut off, hs);
             let post_ln_off = alloc_f32(&mut off, hs);
             let q_norm_off = alloc_f32(&mut off, cfg.head_dim);
             let k_norm_off = alloc_f32(&mut off, cfg.head_dim);
-            let (q_qs_off, q_sc_off) = alloc_q4(&mut off, q_dim, hs);
-            let (k_qs_off, k_sc_off) = alloc_q4(&mut off, kv_dim, hs);
-            let (v_qs_off, v_sc_off) = alloc_q4(&mut off, kv_dim, hs);
+            off = align_up(off, 128);
+            let q_qs_off = off as u32;
+            let k_qs_off = q_qs_off + (q_dim * q_stride) as u32;
+            let v_qs_off = k_qs_off + (kv_dim * q_stride) as u32;
+            off += (qkv_rows * q_stride) as u64;
+            off = align_up(off, 128);
+            let q_sc_off = off as u32;
+            let k_sc_off = q_sc_off + (q_dim * sc_stride) as u32;
+            let v_sc_off = k_sc_off + (kv_dim * sc_stride) as u32;
+            off += (qkv_rows * sc_stride) as u64;
             let (o_qs_off, o_sc_off) = alloc_q4(&mut off, hs, q_dim);
             let (gate_qs_off, gate_sc_off) = alloc_q4(&mut off, inter, hs);
             let (up_qs_off, up_sc_off) = alloc_q4(&mut off, inter, hs);
@@ -659,21 +725,37 @@ pub fn pack_dflash_weight_slab_into(
     write_f32_slice(dst, layout.hidden_norm_off, &hidden_norm);
     write_f32_slice(dst, layout.final_norm_off, &final_norm);
 
-    let write_q4_striped = |dst: &mut [u8], qs_off: u32, tensor: DFlashTensor| -> Result<(), String> {
-        let (mut bytes, rows, cols) = loader.quantize_matrix_q4_g32(tensor, mse_q4, num_threads)?;
-        let q_stride = cols / 2;
-        stripe_q4_g32_in_place(&mut bytes[..rows * q_stride], rows, cols);
-        let start = qs_off as usize;
-        dst[start..start + bytes.len()].copy_from_slice(&bytes);
-        Ok(())
-    };
+    let write_q4_striped =
+        |dst: &mut [u8], qs_off: u32, sc_off: u32, tensor: DFlashTensor| -> Result<(), String> {
+            let (mut bytes, rows, cols) = loader.quantize_matrix_q4_g32(tensor, mse_q4, num_threads)?;
+            let q_stride = cols / 2;
+            let q_bytes = rows * q_stride;
+            let sc_rel = q4_g32_scales_offset(rows, cols);
+            let sc_bytes = rows * (cols / 32) * 2;
+            stripe_q4_g32_in_place(&mut bytes[..q_bytes], rows, cols);
+            let qs_start = qs_off as usize;
+            dst[qs_start..qs_start + q_bytes].copy_from_slice(&bytes[..q_bytes]);
+            let sc_start = sc_off as usize;
+            dst[sc_start..sc_start + sc_bytes].copy_from_slice(&bytes[sc_rel..sc_rel + sc_bytes]);
+            Ok(())
+        };
 
-    write_q4_striped(dst, layout.fc_qs_off, DFlashTensor::Fc)?;
+    write_q4_striped(dst, layout.fc_qs_off, layout.fc_sc_off, DFlashTensor::Fc)?;
     if cfg.selector.is_some() {
-        write_q4_striped(dst, layout.sel_hp_qs_off, DFlashTensor::SelectorHiddenProj)?;
+        write_q4_striped(
+            dst,
+            layout.sel_hp_qs_off,
+            layout.sel_hp_sc_off,
+            DFlashTensor::SelectorHiddenProj,
+        )?;
     }
     if layout.draft_head_qs_off != 0 {
-        write_q4_striped(dst, layout.draft_head_qs_off, DFlashTensor::DraftLmHead)?;
+        write_q4_striped(
+            dst,
+            layout.draft_head_qs_off,
+            layout.draft_head_sc_off,
+            DFlashTensor::DraftLmHead,
+        )?;
     }
     if layout.d2t_mask_off != 0
         && let Some(d2t) = loader.draft_to_target()
@@ -693,26 +775,36 @@ pub fn pack_dflash_weight_slab_into(
         write_f32_slice(dst, lo.post_ln_off, &loader.read_vector_f32(DFlashTensor::LayerPostAttnNorm(l))?);
         write_f32_slice(dst, lo.q_norm_off, &loader.read_vector_f32(DFlashTensor::LayerQNorm(l))?);
         write_f32_slice(dst, lo.k_norm_off, &loader.read_vector_f32(DFlashTensor::LayerKNorm(l))?);
-        write_q4_striped(dst, lo.q_qs_off, DFlashTensor::LayerQProj(l))?;
-        write_q4_striped(dst, lo.k_qs_off, DFlashTensor::LayerKProj(l))?;
-        write_q4_striped(dst, lo.v_qs_off, DFlashTensor::LayerVProj(l))?;
-        write_q4_striped(dst, lo.o_qs_off, DFlashTensor::LayerOProj(l))?;
-        write_q4_striped(dst, lo.gate_qs_off, DFlashTensor::LayerGateProj(l))?;
-        write_q4_striped(dst, lo.up_qs_off, DFlashTensor::LayerUpProj(l))?;
-        write_q4_striped(dst, lo.down_qs_off, DFlashTensor::LayerDownProj(l))?;
+        write_q4_striped(dst, lo.q_qs_off, lo.q_sc_off, DFlashTensor::LayerQProj(l))?;
+        write_q4_striped(dst, lo.k_qs_off, lo.k_sc_off, DFlashTensor::LayerKProj(l))?;
+        write_q4_striped(dst, lo.v_qs_off, lo.v_sc_off, DFlashTensor::LayerVProj(l))?;
+        write_q4_striped(dst, lo.o_qs_off, lo.o_sc_off, DFlashTensor::LayerOProj(l))?;
+        write_q4_striped(dst, lo.gate_qs_off, lo.gate_sc_off, DFlashTensor::LayerGateProj(l))?;
+        write_q4_striped(dst, lo.up_qs_off, lo.up_sc_off, DFlashTensor::LayerUpProj(l))?;
+        write_q4_striped(dst, lo.down_qs_off, lo.down_sc_off, DFlashTensor::LayerDownProj(l))?;
         if cfg.conv.is_some() {
             write_f32_slice(
                 dst,
                 lo.attn_conv_base_off,
                 &loader.read_vector_f32(DFlashTensor::LayerAttnConvBase(l))?,
             );
-            write_q4_striped(dst, lo.attn_conv_kp_qs_off, DFlashTensor::LayerAttnConvProj(l))?;
+            write_q4_striped(
+                dst,
+                lo.attn_conv_kp_qs_off,
+                lo.attn_conv_kp_sc_off,
+                DFlashTensor::LayerAttnConvProj(l),
+            )?;
             write_f32_slice(
                 dst,
                 lo.mlp_conv_base_off,
                 &loader.read_vector_f32(DFlashTensor::LayerMlpConvBase(l))?,
             );
-            write_q4_striped(dst, lo.mlp_conv_kp_qs_off, DFlashTensor::LayerMlpConvProj(l))?;
+            write_q4_striped(
+                dst,
+                lo.mlp_conv_kp_qs_off,
+                lo.mlp_conv_kp_sc_off,
+                DFlashTensor::LayerMlpConvProj(l),
+            )?;
         }
     }
 
@@ -911,6 +1003,23 @@ pub fn decode_v1_chain(
     }
 }
 
+pub fn format_dflash_path_mask(mask: u32) -> String {
+    let stage = |hmx_bit: u32, hvx_bit: u32| -> &'static str {
+        match ((mask & hmx_bit) != 0, (mask & hvx_bit) != 0) {
+            (true, false) => "hmx",
+            (false, true) => "hvx",
+            (true, true) => "mix",
+            (false, false) => "-",
+        }
+    };
+    let p = stage(DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX);
+    let a = stage(DFLASH_PATH_ATTN_HMX, DFLASH_PATH_ATTN_HVX);
+    let m = stage(DFLASH_PATH_MLP_HMX, DFLASH_PATH_MLP_HVX);
+    let h = stage(DFLASH_PATH_HEAD_HMX, DFLASH_PATH_HEAD_HVX);
+    let udma = if (mask & DFLASH_PATH_UDMA) != 0 { 1 } else { 0 };
+    format!("p={p},a={a},m={m},h={h},udma={udma}")
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DFlashProfileCounters {
     pub ingest_calls: u64,
@@ -928,6 +1037,14 @@ pub struct DFlashProfileCounters {
     pub draft_mlp_ms: f64,
     pub draft_head_ms: f64,
     pub draft_selector_ms: f64,
+    pub draft_conv_ms: f64,
+    pub draft_conv_kp_ms: f64,
+    pub draft_norm_rope_ms: f64,
+    pub draft_act_pack_ms: f64,
+    pub draft_mlp_gu_ms: f64,
+    pub draft_mlp_down_ms: f64,
+    pub draft_head_topk_ms: f64,
+    pub path_mask: u32,
     pub hmx_ran: u64,
     pub hmx_fallback: u64,
 }
@@ -936,9 +1053,10 @@ impl DFlashProfileCounters {
     pub fn format_summary(&self) -> String {
         let r = self.draft_rounds.max(1) as f64;
         format!(
-            "[dflash-hex] rounds={} toks={} avg_round={:.2}ms (dsp={:.2}ms: proj={:.2}ms attn={:.2}ms mlp={:.2}ms head={:.2}ms sel={:.2}ms) ingest={}tok/{}calls wall={:.2}ms (dsp={:.2}ms: fc={:.2}ms kv={:.2}ms) hmx={}/fb={}",
+            "[dflash-hex] rounds={} toks={} path=[{}] avg_round={:.2}ms (dsp={:.2}ms: proj={:.2}ms attn={:.2}ms mlp={:.2}ms head={:.2}ms sel={:.2}ms | sub: conv={:.2}ms kp={:.2}ms nr={:.2}ms act={:.2}ms gu={:.2}ms dn={:.2}ms topk={:.2}ms) ingest={}tok/{}calls wall={:.2}ms (dsp={:.2}ms: fc={:.2}ms kv={:.2}ms) hmx={}/fb={}",
             self.draft_rounds,
             self.draft_tokens,
+            format_dflash_path_mask(self.path_mask),
             self.draft_wall_ms / r,
             self.draft_dsp_ms / r,
             self.draft_proj_ms / r,
@@ -946,6 +1064,13 @@ impl DFlashProfileCounters {
             self.draft_mlp_ms / r,
             self.draft_head_ms / r,
             self.draft_selector_ms / r,
+            self.draft_conv_ms / r,
+            self.draft_conv_kp_ms / r,
+            self.draft_norm_rope_ms / r,
+            self.draft_act_pack_ms / r,
+            self.draft_mlp_gu_ms / r,
+            self.draft_mlp_down_ms / r,
+            self.draft_head_topk_ms / r,
             self.ingest_tokens,
             self.ingest_calls,
             self.ingest_wall_ms,
@@ -1332,6 +1457,18 @@ impl DFlashHexagonDrafter {
         if self.dsp_cfg.allow_hmx {
             flags |= DFLASH_FLAG_ALLOW_HMX;
         }
+        if self.profile {
+            flags |= DFLASH_FLAG_PROFILE;
+        }
+        if self.dsp_cfg.opt1 {
+            flags |= DFLASH_FLAG_OPT1;
+        }
+        if self.dsp_cfg.opt2 {
+            flags |= DFLASH_FLAG_OPT2;
+        }
+        if self.dsp_cfg.opt3 {
+            flags |= DFLASH_FLAG_OPT3;
+        }
         flags
     }
 
@@ -1607,7 +1744,7 @@ impl DFlashHexagonDrafter {
 
         let desc = self.build_desc(DFLASH_SUBOP_DRAFT, 0, k_keep, 0, false);
         let mut out = DFlashOut::default();
-        let mut stats = [0u64; 8];
+        let mut stats = [0u64; DFLASH_STATS_LEN];
         let mut args = [
             RemoteArg {
                 buf: RemoteBuf {
@@ -1669,6 +1806,14 @@ impl DFlashHexagonDrafter {
         let attn_ms = ticks_to_ms(stats[3]);
         let mlp_ms = ticks_to_ms(stats[4]);
         let head_ms = ticks_to_ms(stats[5]);
+        let conv_ms = ticks_to_ms(stats[8]);
+        let conv_kp_ms = ticks_to_ms(stats[9]);
+        let norm_rope_ms = ticks_to_ms(stats[10]);
+        let act_pack_ms = ticks_to_ms(stats[11]);
+        let mlp_gu_ms = ticks_to_ms(stats[12]);
+        let mlp_down_ms = ticks_to_ms(stats[13]);
+        let head_topk_ms = ticks_to_ms(stats[14]);
+        let path_mask = stats[15] as u32;
 
         self.counters.draft_rounds += 1;
         self.counters.draft_tokens += out_tokens.len() as u64;
@@ -1679,14 +1824,27 @@ impl DFlashHexagonDrafter {
         self.counters.draft_mlp_ms += mlp_ms;
         self.counters.draft_head_ms += head_ms;
         self.counters.draft_selector_ms += sel_ms;
+        self.counters.draft_conv_ms += conv_ms;
+        self.counters.draft_conv_kp_ms += conv_kp_ms;
+        self.counters.draft_norm_rope_ms += norm_rope_ms;
+        self.counters.draft_act_pack_ms += act_pack_ms;
+        self.counters.draft_mlp_gu_ms += mlp_gu_ms;
+        self.counters.draft_mlp_down_ms += mlp_down_ms;
+        self.counters.draft_head_topk_ms += head_topk_ms;
+        self.counters.path_mask |= path_mask;
         self.counters.hmx_ran += out.hmx_ran as u64;
         self.counters.hmx_fallback += out.hmx_fallback as u64;
 
         if self.profile {
             eprintln!(
-                "[dflash-hex] draft k={}/{run_b} ctx={} wall={wall_ms:.2}ms dsp={dsp_ms:.2}ms (proj={proj_ms:.2}ms attn={attn_ms:.2}ms mlp={mlp_ms:.2}ms head={head_ms:.2}ms sel={sel_ms:.2}ms) hmx={}/fb={}",
+                "[dflash-hex] draft k={}/{run_b} ctx={} path=[{}] min_b={} opt={}{}{} wall={wall_ms:.2}ms dsp={dsp_ms:.2}ms (proj={proj_ms:.2}ms attn={attn_ms:.2}ms mlp={mlp_ms:.2}ms head={head_ms:.2}ms sel={sel_ms:.2}ms | sub: conv={conv_ms:.2}ms kp={conv_kp_ms:.2}ms nr={norm_rope_ms:.2}ms act={act_pack_ms:.2}ms gu={mlp_gu_ms:.2}ms dn={mlp_down_ms:.2}ms topk={head_topk_ms:.2}ms) hmx={}/fb={}",
                 out_tokens.len(),
                 self.ring.ctx_len(),
+                format_dflash_path_mask(path_mask),
+                self.dsp_cfg.hmx_min_b,
+                u8::from(self.dsp_cfg.opt1),
+                u8::from(self.dsp_cfg.opt2),
+                u8::from(self.dsp_cfg.opt3),
                 out.hmx_ran,
                 out.hmx_fallback,
             );

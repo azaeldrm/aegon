@@ -17,11 +17,13 @@ use aegon_cpu::dflash::{DFlashCpuDrafter, DFlashQuantFormat};
 use aegon_cpu::dspark::DSparkTargetHead;
 use aegon_hexagon::dflash_dsp::{
     DFLASH_FLAG_ALLOW_HMX, DFLASH_FLAG_BLOCK_CAUSAL, DFLASH_FLAG_HAS_CONV,
-    DFLASH_FLAG_HAS_SELECTOR, DFLASH_FLAG_KV_Q8, DFLASH_FLAG_RETURN_HIDDEN,
-    DFLASH_FLAG_USE_DRAFT_HEAD, DFLASH_HMX_MIN_B, DFLASH_LM_HEAD_PLAIN, DFLASH_LM_HEAD_STRIPED,
-    DFLASH_MAX_INGEST, DFLASH_SUBOP_DRAFT, DFLASH_SUBOP_INGEST, DFlashDesc, DFlashHostSelector,
+    DFLASH_FLAG_HAS_SELECTOR, DFLASH_FLAG_KV_Q8, DFLASH_FLAG_OPT1, DFLASH_FLAG_OPT2,
+    DFLASH_FLAG_OPT3, DFLASH_FLAG_PROFILE, DFLASH_FLAG_RETURN_HIDDEN, DFLASH_FLAG_USE_DRAFT_HEAD,
+    DFLASH_HMX_MIN_B, DFLASH_LM_HEAD_PLAIN, DFLASH_LM_HEAD_STRIPED, DFLASH_MAX_INGEST,
+    DFLASH_STATS_LEN, DFLASH_SUBOP_DRAFT, DFLASH_SUBOP_INGEST, DFlashDesc, DFlashHostSelector,
     DFlashKvLayout, DFlashOut, DFlashRingGuard, DFlashSlabLayout, decode_v1_chain,
-    estimate_dflash_dsp_memory, fill_dflash_rope_cs, pack_dflash_weight_slab_into,
+    estimate_dflash_dsp_memory, fill_dflash_rope_cs, format_dflash_path_mask,
+    pack_dflash_weight_slab_into, parse_dflash_hmx_env, parse_dflash_opt_env,
     validate_qwen4_lm_head,
 };
 use aegon_hexagon::dspark_dsp::stripe_q4_g32_in_place;
@@ -233,7 +235,7 @@ int main(int argc, char **argv) {
         pra[2].buf.nLen = n2 ? n2 : sizeof(dummy);
 
         dflash_out_t out;
-        uint64_t stats[8];
+        uint64_t stats[DFLASH_STATS_LEN];
         memset(&out, 0, sizeof(out));
         memset(stats, 0, sizeof(stats));
         pra[3].buf.pv = &out;
@@ -313,6 +315,11 @@ struct EmuDFlash {
     lm_head_layout: u32,
     allow_hmx: bool,
     hmx_min_b: u32,
+    opt1: bool,
+    opt2: bool,
+    opt3: bool,
+    profile: bool,
+    last_stats: [u64; DFLASH_STATS_LEN],
     selector: Option<DFlashHostSelector>,
     draft_to_target: Option<Vec<u32>>,
     inv_freq: Vec<f32>,
@@ -375,6 +382,11 @@ impl EmuDFlash {
             lm_head_layout,
             allow_hmx: hmx_sim,
             hmx_min_b,
+            opt1: true,
+            opt2: true,
+            opt3: false,
+            profile: false,
+            last_stats: [0u64; DFLASH_STATS_LEN],
             selector,
             draft_to_target,
             inv_freq,
@@ -417,6 +429,18 @@ impl EmuDFlash {
         }
         if self.allow_hmx {
             flags |= DFLASH_FLAG_ALLOW_HMX;
+        }
+        if self.profile {
+            flags |= DFLASH_FLAG_PROFILE;
+        }
+        if self.opt1 {
+            flags |= DFLASH_FLAG_OPT1;
+        }
+        if self.opt2 {
+            flags |= DFLASH_FLAG_OPT2;
+        }
+        if self.opt3 {
+            flags |= DFLASH_FLAG_OPT3;
         }
         let (cg, ck) = self
             .cfg
@@ -519,8 +543,16 @@ impl EmuDFlash {
             )
         };
         self.stdout.read_exact(out_bytes).unwrap();
-        let mut stats_b = [0u8; 64];
-        self.stdout.read_exact(&mut stats_b).unwrap();
+        let mut stats = [0u64; DFLASH_STATS_LEN];
+        // SAFETY: stats is contiguous [u64; DFLASH_STATS_LEN].
+        let stats_b = unsafe {
+            std::slice::from_raw_parts_mut(
+                stats.as_mut_ptr() as *mut u8,
+                DFLASH_STATS_LEN * std::mem::size_of::<u64>(),
+            )
+        };
+        self.stdout.read_exact(stats_b).unwrap();
+        self.last_stats = stats;
         let mut hid = vec![0.0f32; hid_floats];
         if hid_floats > 0 {
             // SAFETY: hid is contiguous Vec<f32> of hid_floats elements.
@@ -766,6 +798,49 @@ fn build_synthetic_dflash(
     lm_head_striped: bool,
     seed: u64,
 ) -> SyntheticFixture {
+    build_synthetic_dflash_conv_g(
+        tag,
+        variant,
+        n_layers,
+        hs,
+        inter,
+        nh,
+        nkv,
+        hd,
+        block_size,
+        sliding_window,
+        block_causal,
+        rope_is_neox_style,
+        vocab,
+        draft_vocab,
+        has_own_lm_head,
+        lm_head_striped,
+        32,
+        seed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_dflash_conv_g(
+    tag: &str,
+    variant: DFlashVariant,
+    n_layers: usize,
+    hs: usize,
+    inter: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    block_size: usize,
+    sliding_window: Option<usize>,
+    block_causal: bool,
+    rope_is_neox_style: bool,
+    vocab: usize,
+    draft_vocab: usize,
+    has_own_lm_head: bool,
+    lm_head_striped: bool,
+    conv_g: usize,
+    seed: u64,
+) -> SyntheticFixture {
     let dir = std::env::temp_dir().join(format!("aegon_dflash_synth_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -775,7 +850,6 @@ fn build_synthetic_dflash(
     let q_dim = nh * hd;
     let kv_dim = nkv * hd;
     let mask_id = vocab - 1;
-    let conv_g = 32usize;
     let conv_rows = 4 * (hs / conv_g);
     let sel_rank = 64usize;
     let sel_top_k = 16usize;
@@ -1909,6 +1983,297 @@ int main(void) {
     );
 }
 
+#[test]
+fn dflash_hmx_min_b_env_and_profile_counters() {
+    assert_eq!(parse_dflash_hmx_env(None, None, None), (true, DFLASH_HMX_MIN_B));
+    assert_eq!(parse_dflash_hmx_env(None, None, Some("17")), (true, 17));
+    assert_eq!(parse_dflash_hmx_env(None, None, Some("32")), (true, 32));
+    assert_eq!(parse_dflash_hmx_env(None, None, Some("off")), (true, u32::MAX));
+    assert_eq!(parse_dflash_hmx_env(None, None, Some("0")), (true, u32::MAX));
+    assert_eq!(parse_dflash_hmx_env(None, Some("0"), None), (false, DFLASH_HMX_MIN_B));
+    assert_eq!(parse_dflash_hmx_env(Some("0"), None, Some("8")), (false, 8));
+
+    let fx = build_synthetic_dflash(
+        "prof_minb",
+        DFlashVariant::Lfm3DFlash2,
+        2,
+        256,
+        512,
+        4,
+        2,
+        128,
+        16,
+        None,
+        false,
+        false,
+        320,
+        320,
+        false,
+        true,
+        0x1122_3344_5566_7788,
+    );
+    let loader = DFlashLoader::open(&fx.dir).unwrap();
+    let cfg = loader.cfg().clone();
+    let hs = cfg.hidden_size;
+    let aux_dim = cfg.aux_dim();
+    let mask_e = &fx.embed_f32[cfg.mask_token_id as usize * hs..(cfg.mask_token_id as usize + 1) * hs];
+
+    let slab_layout = DFlashSlabLayout::compute(&cfg, false, false).unwrap();
+    let mut weight_slab = vec![0u8; slab_layout.total_bytes];
+    pack_dflash_weight_slab_into(&loader, mask_e, &slab_layout, false, 2, &mut weight_slab).unwrap();
+    let kv_layout = DFlashKvLayout::compute(&cfg, 64, true).unwrap();
+
+    let mut rng = Rng(0x5566_7788);
+    let aux_all: Vec<f32> = (0..16 * aux_dim).map(|_| rng.f32(1.0)).collect();
+    let anchor = 5u32;
+    let anchor_e = &fx.embed_f32[anchor as usize * hs..(anchor as usize + 1) * hs];
+
+    let mut emu = EmuDFlash::spawn(
+        true,
+        cfg.clone(),
+        false,
+        slab_layout,
+        kv_layout,
+        &weight_slab,
+        &fx.lm_head_q4_bytes,
+        fx.lm_head_sc_off,
+        fx.lm_head_layout,
+        32 * aux_dim * 4,
+        DFLASH_HMX_MIN_B,
+        DFlashHostSelector::from_loader(&loader, 2).unwrap(),
+        None,
+    );
+    emu.ingest(0, 16, &aux_all, false);
+
+    emu.profile = false;
+    emu.opt1 = false;
+    emu.opt2 = false;
+    let (toks_hmx, _, _, out_hmx) = emu.draft(anchor, anchor_e, 7, false);
+    assert!(out_hmx.hmx_ran > 0);
+    assert_eq!(format_dflash_path_mask(emu.last_stats[15] as u32), "p=hmx,a=hmx,m=hmx,h=hmx,udma=0");
+    assert_eq!(&emu.last_stats[8..15], &[0u64; 7]);
+
+    emu.profile = true;
+    let (toks_hmx_p, _, _, _) = emu.draft(anchor, anchor_e, 7, false);
+    assert_eq!(toks_hmx_p, toks_hmx);
+    assert_eq!(format_dflash_path_mask(emu.last_stats[15] as u32), "p=hmx,a=hmx,m=hmx,h=hmx,udma=0");
+
+    emu.opt1 = true;
+    emu.opt2 = true;
+    let (toks_opt, _, _, _) = emu.draft(anchor, anchor_e, 7, false);
+    assert_eq!(toks_opt, toks_hmx);
+    assert_eq!(format_dflash_path_mask(emu.last_stats[15] as u32), "p=hmx,a=hmx,m=hmx,h=hvx,udma=0");
+
+    let (_, _, _, out_k15) = emu.draft(anchor, anchor_e, 15, false);
+    assert!(out_k15.hmx_ran > 0);
+    assert_eq!(format_dflash_path_mask(emu.last_stats[15] as u32), "p=hmx,a=hmx,m=hmx,h=hmx,udma=0");
+
+    emu.hmx_min_b = 17;
+    let (toks_hvx, _, _, out_hvx) = emu.draft(anchor, anchor_e, 7, false);
+    assert_eq!(out_hvx.hmx_ran, 0, "hmx_min_b=17 must disable HMX for 16-row draft blocks");
+    assert_eq!(format_dflash_path_mask(emu.last_stats[15] as u32), "p=hvx,a=hvx,m=hvx,h=hvx,udma=0");
+    assert_eq!(toks_hvx, toks_hmx);
+
+    emu.hmx_min_b = 5;
+    let (_, _, _, out_mix) = emu.draft(anchor, anchor_e, 3, false);
+    assert!(out_mix.hmx_ran > 0);
+    assert_eq!(format_dflash_path_mask(emu.last_stats[15] as u32), "p=hmx,a=hmx,m=hmx,h=hvx,udma=0");
+}
+
+#[test]
+fn dflash_opt1_opt2_env_bit_identity_and_group16_conv() {
+    assert!(parse_dflash_opt_env(None, true));
+    assert!(!parse_dflash_opt_env(None, false));
+    assert!(parse_dflash_opt_env(Some("1"), false));
+    assert!(parse_dflash_opt_env(Some("true"), false));
+    assert!(parse_dflash_opt_env(Some("ON"), false));
+    assert!(!parse_dflash_opt_env(Some("0"), true));
+    assert!(!parse_dflash_opt_env(Some("false"), true));
+    assert!(!parse_dflash_opt_env(Some("off"), true));
+    assert!(parse_dflash_opt_env(Some("invalid"), true));
+
+    let assert_f32_bits_eq = |label: &str, a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{label}: bit diff at [{i}]: {x} ({:#010x}) vs {y} ({:#010x})",
+                x.to_bits(),
+                y.to_bits()
+            );
+        }
+    };
+
+    let cases: &[(&str, DFlashVariant, usize, usize, usize, usize, bool, bool, usize)] = &[
+        ("opt_lfm3_g16", DFlashVariant::Lfm3DFlash2, 16, 4, 4, 128, false, false, 16),
+        ("opt_radix_g32", DFlashVariant::RadixArkDFlash2, 8, 4, 2, 128, true, false, 32),
+        ("opt_redhat_g32", DFlashVariant::SpeculatorsDFlash2, 8, 4, 2, 256, false, false, 32),
+        ("opt_granite_v1", DFlashVariant::SpeculatorsDFlashV1, 8, 4, 4, 128, true, true, 32),
+    ];
+
+    for &(tag, variant, block, nh, nkv, hd, causal, own_head, conv_g) in cases {
+        let fx = build_synthetic_dflash_conv_g(
+            tag,
+            variant,
+            2,
+            256,
+            512,
+            nh,
+            nkv,
+            hd,
+            block,
+            Some(64),
+            causal,
+            variant != DFlashVariant::Lfm3DFlash2,
+            320,
+            if own_head { 192 } else { 320 },
+            own_head,
+            true,
+            conv_g,
+            0xA5A5_1234_5678_0000 ^ (conv_g as u64),
+        );
+        let loader = DFlashLoader::open(&fx.dir).unwrap();
+        let cfg = loader.cfg().clone();
+        let hs = cfg.hidden_size;
+        let aux_dim = cfg.aux_dim();
+        let mask_e =
+            &fx.embed_f32[cfg.mask_token_id as usize * hs..(cfg.mask_token_id as usize + 1) * hs];
+
+        let slab_layout = DFlashSlabLayout::compute(&cfg, own_head, false).unwrap();
+        let mut weight_slab = vec![0u8; slab_layout.total_bytes];
+        pack_dflash_weight_slab_into(&loader, mask_e, &slab_layout, false, 2, &mut weight_slab)
+            .unwrap();
+        let kv_layout = DFlashKvLayout::compute(&cfg, 64, true).unwrap();
+
+        let mut rng = Rng(0x7777_8888);
+        let aux_all: Vec<f32> = (0..18 * aux_dim).map(|_| rng.f32(1.0)).collect();
+        let anchor = 7u32;
+        let anchor_e = &fx.embed_f32[anchor as usize * hs..(anchor as usize + 1) * hs];
+        let k_test = (block - 1).min(7);
+
+        for hmx_sim in [false, true] {
+            let mut base = EmuDFlash::spawn(
+                hmx_sim,
+                cfg.clone(),
+                own_head,
+                slab_layout.clone(),
+                kv_layout,
+                &weight_slab,
+                &fx.lm_head_q4_bytes,
+                fx.lm_head_sc_off,
+                fx.lm_head_layout,
+                32 * aux_dim * 4,
+                DFLASH_HMX_MIN_B,
+                DFlashHostSelector::from_loader(&loader, 2).unwrap(),
+                loader.draft_to_target().map(|s| s.to_vec()),
+            );
+            base.opt1 = false;
+            base.opt2 = false;
+            base.ingest(0, 18, &aux_all, false);
+            let (b_toks, _, b_hid, b_out) = base.draft(anchor, anchor_e, k_test, true);
+            let (b_toks3, _, b_hid3, b_out3) = base.draft(anchor, anchor_e, 3, true);
+
+            let mut opt2 = EmuDFlash::spawn(
+                hmx_sim,
+                cfg.clone(),
+                own_head,
+                slab_layout.clone(),
+                kv_layout,
+                &weight_slab,
+                &fx.lm_head_q4_bytes,
+                fx.lm_head_sc_off,
+                fx.lm_head_layout,
+                32 * aux_dim * 4,
+                DFLASH_HMX_MIN_B,
+                DFlashHostSelector::from_loader(&loader, 2).unwrap(),
+                loader.draft_to_target().map(|s| s.to_vec()),
+            );
+            opt2.opt1 = false;
+            opt2.opt2 = true;
+            opt2.ingest(0, 18, &aux_all, false);
+            let (o2_toks, _, o2_hid, o2_out) = opt2.draft(anchor, anchor_e, k_test, true);
+            let (o2_toks3, _, o2_hid3, o2_out3) = opt2.draft(anchor, anchor_e, 3, true);
+
+            assert_eq!(o2_toks, b_toks, "{tag} hmx={hmx_sim} opt2 tokens");
+            assert_eq!(o2_toks3, b_toks3, "{tag} hmx={hmx_sim} opt2 k=3 tokens");
+            assert_f32_bits_eq(&format!("{tag} hmx={hmx_sim} opt2 hid"), &o2_hid, &b_hid);
+            assert_f32_bits_eq(&format!("{tag} hmx={hmx_sim} opt2 hid3"), &o2_hid3, &b_hid3);
+            assert_eq!(o2_out.top_ids, b_out.top_ids, "{tag} hmx={hmx_sim} opt2 top_ids");
+            assert_f32_bits_eq(
+                &format!("{tag} hmx={hmx_sim} opt2 top_logits"),
+                &o2_out.top_logits,
+                &b_out.top_logits,
+            );
+            assert_f32_bits_eq(
+                &format!("{tag} hmx={hmx_sim} opt2 top_mass"),
+                &o2_out.top_mass,
+                &b_out.top_mass,
+            );
+            assert_f32_bits_eq(&format!("{tag} hmx={hmx_sim} opt2 hp"), &o2_out.hp, &b_out.hp);
+            assert_eq!(o2_out3.top_ids, b_out3.top_ids);
+
+            let mut opt12 = EmuDFlash::spawn(
+                hmx_sim,
+                cfg.clone(),
+                own_head,
+                slab_layout.clone(),
+                kv_layout,
+                &weight_slab,
+                &fx.lm_head_q4_bytes,
+                fx.lm_head_sc_off,
+                fx.lm_head_layout,
+                32 * aux_dim * 4,
+                DFLASH_HMX_MIN_B,
+                DFlashHostSelector::from_loader(&loader, 2).unwrap(),
+                loader.draft_to_target().map(|s| s.to_vec()),
+            );
+            opt12.opt1 = true;
+            opt12.opt2 = true;
+            opt12.ingest(0, 18, &aux_all, false);
+            let (o12_toks, _, o12_hid, o12_out) = opt12.draft(anchor, anchor_e, k_test, true);
+            let (o12_toks3, _, o12_hid3, o12_out3) = opt12.draft(anchor, anchor_e, 3, true);
+
+            let (_, _, max_abs) = cosine_and_rel_rms(&o12_hid, &b_hid);
+            let (_, _, max_abs3) = cosine_and_rel_rms(&o12_hid3, &b_hid3);
+            assert!(
+                max_abs < 1e-5 && max_abs3 < 1e-5,
+                "{tag} hmx={hmx_sim} opt1+2 hidden drift: k={k_test} max_abs={max_abs} k=3 max_abs={max_abs3}"
+            );
+            if conv_g == 32 || !variant.is_v2() {
+                assert_f32_bits_eq(&format!("{tag} hmx={hmx_sim} opt1+2 hid"), &o12_hid, &b_hid);
+                assert_f32_bits_eq(&format!("{tag} hmx={hmx_sim} opt1+2 hid3"), &o12_hid3, &b_hid3);
+                assert_eq!(o12_toks3, b_toks3, "{tag} hmx={hmx_sim} opt1+2 k=3 tokens");
+                assert_eq!(o12_out3.top_ids, b_out3.top_ids);
+                assert_f32_bits_eq(
+                    &format!("{tag} hmx={hmx_sim} opt1+2 k=3 top_logits"),
+                    &o12_out3.top_logits,
+                    &b_out3.top_logits,
+                );
+            } else {
+                println!(
+                    "{tag} hmx={hmx_sim} group16 HVX conv vs scalar: hid max_abs={max_abs:.3e} k3_max_abs={max_abs3:.3e} toks_eq={} toks3_eq={}",
+                    o12_toks == b_toks,
+                    o12_toks3 == b_toks3
+                );
+                assert_eq!(o12_toks3, b_toks3, "{tag} hmx={hmx_sim} g16 k=3 tokens");
+            }
+            if !hmx_sim {
+                assert_eq!(o12_toks, b_toks, "{tag} HVX opt1+2 tokens");
+                assert_eq!(o12_out.top_ids, b_out.top_ids, "{tag} HVX opt1+2 top_ids");
+            } else {
+                assert_eq!(
+                    format_dflash_path_mask(opt12.last_stats[15] as u32)
+                        .split(',')
+                        .find(|s| s.starts_with("h=")),
+                    Some("h=hvx"),
+                    "{tag} opt1 must keep k<=8 lm_head on HVX"
+                );
+            }
+        }
+    }
+}
+
 fn read_st_i32(st: &SafetensorsFile, name: &str) -> Vec<u32> {
     let (info, raw) = st.tensor_bytes(name).unwrap();
     match info.dtype {
@@ -2622,5 +2987,101 @@ fn real_qwen4_radixark_and_granite_emulator() {
                 assert!(hmx_ran > 0 && hmx_fb == 0);
             }
         }
+    }
+}
+
+#[test]
+#[ignore]
+fn real_lfm3_option4_block_truncation_cpu() {
+    let lfm3_draft = Path::new("/srv/code/aegon/.local/models/hf/LFM3-1.7B-DFlash2");
+    let lfm3_pack = Path::new("/srv/code/aegon/.local/models/lfm3-1.7b-q4.aegon");
+    let ref_dir = Path::new("/srv/code/aegon/.local/missions/dflash2/ref");
+    let orig_cfg_txt = std::fs::read_to_string(lfm3_draft.join("config.json")).unwrap();
+    let fixtures = [
+        ("prose", ref_dir.join("lfm3_prose.safetensors")),
+        ("code", ref_dir.join("lfm3_code.safetensors")),
+        ("maths", ref_dir.join("lfm3_maths.safetensors")),
+        ("quote", ref_dir.join("lfm3_quote.safetensors")),
+    ];
+    let loaded_fix: Vec<(&str, usize, Vec<u32>, Vec<f32>)> = fixtures
+        .iter()
+        .map(|(lbl, p)| {
+            let st = SafetensorsFile::open(p).unwrap();
+            let prompt_ids = read_st_i32(&st, "prompt_ids");
+            let seq_ids = read_st_i32(&st, "seq_ids");
+            let taps = read_st_f32(&st, "taps");
+            (*lbl, prompt_ids.len(), seq_ids, taps)
+        })
+        .collect();
+
+    let run_rollout_for = |draft_dir: &Path, horizons: &[usize]| -> Vec<(usize, usize)> {
+        let loader = DFlashLoader::open(draft_dir).unwrap();
+        let aux_dim = loader.cfg().aux_dim();
+        let max_k = *horizons.iter().max().unwrap();
+        let head = DSparkTargetHead::from_weight_source(WeightSource::open(lfm3_pack).unwrap());
+        let mut cpu =
+            DFlashCpuDrafter::from_loader(&loader, head, DFlashQuantFormat::Q4G32, 4096, 16)
+                .unwrap();
+        let mut agg = vec![(0usize, 0usize); horizons.len()];
+        for (_lbl, p_len, seq, taps) in &loaded_fix {
+            cpu.reset();
+            let res = eval_rollout_horizons(*p_len, seq, horizons, |pos, anchor| {
+                if cpu.ctx_len() > pos {
+                    cpu.rollback(pos);
+                }
+                while cpu.ctx_len() < pos {
+                    let cur = cpu.ctx_len();
+                    let chunk = (pos - cur).min(64);
+                    cpu.on_aux_chunk(
+                        cur,
+                        chunk,
+                        AuxHiddenChunk::HostF32(&taps[cur * aux_dim..(cur + chunk) * aux_dim]),
+                    )
+                    .unwrap();
+                }
+                let mut toks = Vec::new();
+                let mut conf = Vec::new();
+                cpu.draft(anchor, max_k, &mut toks, &mut conf).unwrap();
+                toks
+            });
+            for (i, &(t, r, _)) in res.iter().enumerate() {
+                agg[i].0 += t;
+                agg[i].1 += r;
+            }
+        }
+        agg
+    };
+
+    let ks = [3usize, 5, 7];
+    let base_res = run_rollout_for(lfm3_draft, &ks);
+    for (idx, &k) in ks.iter().enumerate() {
+        let (base_t, base_r) = base_res[idx];
+        let base_tpr = base_t as f64 / base_r as f64;
+        let trunc_b = 1 + k;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aegon_lfm3_opt4_b{trunc_b}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let patched = orig_cfg_txt
+            .replace("\"block_size\": 16", &format!("\"block_size\": {trunc_b}"))
+            .replace("\"prediction_tokens\": 15", &format!("\"prediction_tokens\": {k}"));
+        assert_ne!(patched, orig_cfg_txt, "failed to patch block_size in LFM3 config.json");
+        std::fs::write(tmp_dir.join("config.json"), patched).unwrap();
+        for entry in std::fs::read_dir(lfm3_draft).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name != "config.json" {
+                std::os::unix::fs::symlink(entry.path(), tmp_dir.join(&name)).unwrap();
+            }
+        }
+        let (tr_t, tr_r) = run_rollout_for(&tmp_dir, &[k])[0];
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let tr_tpr = tr_t as f64 / tr_r as f64;
+        let rel_pct = ((tr_tpr - base_tpr) / base_tpr) * 100.0;
+        println!(
+            "OPT4 LFM3 CPU Q4 k={k}: full(B=16)={base_tpr:.3} ({base_t}/{base_r}) vs trunc(B={trunc_b})={tr_tpr:.3} ({tr_t}/{tr_r})  delta={rel_pct:+.2}%"
+        );
     }
 }
