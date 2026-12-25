@@ -1101,6 +1101,16 @@ Every measured model (7/7 models, all 4 Dory2 loop counts) beats both Hexagon HV
 
 Not measured in this pass: `q3_m` packs on the phone, hot-phone runs, and `Granite 4.2 8B`. Raw logs: `.local/missions/hmx-all-models/phone/results-20261224-153931/`, `results-20261224-155545/`, `results-20261224-170450/`, and `results-20261224-180532/`.
 
+**X4. Q4 + MTP drafter on Hexagon HMX** (`7008034`, 2026-12-24, S24 Ultra, `--backend hexagon --temp 0 --max-ctx 2048 --draft-model`, unplugged `25% → 23%` battery, `36.6–37.9 °C`). Prose: 95 decoded tokens, 1 plain (`AEGON_SPECULATIVE=0`) + 3 drafted runs (median, min–max); all 9/9 drafted outputs **byte-identical** to plain. Long HMX prompt: ~1.1K tokens (`ORION-9472` needle recalled 3/3, `hmx fallback=0`), 63 decoded tokens.
+
+| Model (Q4 pack + published HF drafter) | Prose plain → drafted (tok/s) | Speedup | Long HMX prefill (tok/s) | Long drafted decode (tok/s) | Mean tok/step (prose / long) | Peak RSS plain → drafted (MiB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Qwen3.5-2B` (`Qwen3.5-2B-q4.aegon`, `116M` MTP) | `37.6` → **`42.4`** (`42.4–42.9`) | **1.13×** | `548.0` (`1,350/0`) | **`48.5`** | `1.73` / `2.17` | `1,078` → `1,092` |
+| `Qwen3.5-4B` (`Qwen3.5-4B-q4.aegon`, `230M` MTP) | `16.6` → **`22.7`** (`22.6–22.9`) | **1.37×** | `222.8` (`1,800/0`) | **`22.0`** | `2.02` / `1.91` | `1,991` → `2,350` |
+| `Gemma 4 E4B` (`gemma-4-E4B-it-q4.aegon`, `152M` asst.) | `14.8` → **`19.7`** (`19.4–20.3`) | **1.33×** | `408.2` (`1,953/0`) | **`23.4`** | `1.44–1.53` / `2.52` | `2,569` → `2,697` |
+
+*(Gemma 4 E2B QAT Q4 + drafter on Hexagon HMX is in section V: `34.2` / `32.4` / `19.8` tok/s at `727` / `1,861` / `7,637` prompt tokens, Peak RSS `1,427 MiB`.)* Raw logs: `.local/missions/q4-drafters/`.
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).
