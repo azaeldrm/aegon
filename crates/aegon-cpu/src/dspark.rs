@@ -48,7 +48,7 @@ impl DSparkQuantFormat {
 }
 
 #[inline]
-fn silu(x: f32) -> f32 {
+pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
@@ -58,7 +58,7 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 #[inline]
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len();
     let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
@@ -142,7 +142,7 @@ fn dot_f32_bytes_f32(f32_raw: &[u8], x: &[f32]) -> f32 {
 }
 
 #[inline]
-fn apply_half_split_rope(vec: &mut [f32], cos: &[f32], sin: &[f32]) {
+pub(crate) fn apply_half_split_rope(vec: &mut [f32], cos: &[f32], sin: &[f32]) {
     let half = vec.len() / 2;
     for i in 0..half {
         let x0 = vec[i];
@@ -154,7 +154,7 @@ fn apply_half_split_rope(vec: &mut [f32], cos: &[f32], sin: &[f32]) {
     }
 }
 
-enum DSparkMatrix {
+pub(crate) enum DSparkMatrix {
     F32 { rows: usize, cols: usize, data: Vec<f32> },
     Q8G32 { rows: usize, cols: usize, bytes: Vec<u8> },
     Q4G32 { rows: usize, cols: usize, bytes: Vec<u8> },
@@ -210,14 +210,14 @@ impl DSparkMatrix {
     }
 
     #[inline]
-    fn byte_len(&self) -> usize {
+    pub(crate) fn byte_len(&self) -> usize {
         match self {
             Self::F32 { data, .. } => data.len() * 4,
             Self::Q8G32 { bytes, .. } | Self::Q4G32 { bytes, .. } => bytes.len(),
         }
     }
 
-    fn decode_row_f32(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
+    pub(crate) fn decode_row_f32(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
         match self {
             Self::F32 { rows, cols, data } => {
                 if row >= *rows || dst.len() != *cols {
@@ -340,7 +340,7 @@ fn q8_gemm_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-fn mat_gemm_pool(
+pub(crate) fn mat_gemm_pool(
     pool: &CpuPool,
     mat: &DSparkMatrix,
     batch: usize,
@@ -590,11 +590,12 @@ impl DSparkTargetHead {
         let cfg_bytes = std::fs::read(dir.join("config.json"))
             .map_err(|e| format!("read target config.json: {e}"))?;
         let root = parse_json(&cfg_bytes)?;
-        let vocab_size = root
+        let tc = root.get("text_config").unwrap_or(&root);
+        let vocab_size = tc
             .get("vocab_size")
             .and_then(|v| v.as_usize())
             .ok_or("target config.json missing vocab_size")?;
-        let hidden_size = root
+        let hidden_size = tc
             .get("hidden_size")
             .and_then(|v| v.as_usize())
             .ok_or("target config.json missing hidden_size")?;
@@ -614,7 +615,11 @@ impl DSparkTargetHead {
             }
         };
 
-        let embed_candidates = ["model.embed_tokens.weight", "model.embed_tokens"];
+        let embed_candidates = [
+            "model.embed_tokens.weight",
+            "model.embed_tokens",
+            "model.language_model.embed_tokens.weight",
+        ];
         let mut embed_pick = None;
         for cand in embed_candidates {
             if let Some(shard) = resolve_shard(cand)? {
@@ -657,7 +662,7 @@ impl DSparkTargetHead {
         })
     }
 
-    fn validate_dims(&self, vocab_size: usize, hidden_size: usize) -> Result<(), String> {
+    pub(crate) fn validate_dims(&self, vocab_size: usize, hidden_size: usize) -> Result<(), String> {
         match self {
             Self::WeightSource { ws, lm_head_name } => {
                 let view = ws.matrix(lm_head_name)?;
@@ -719,7 +724,7 @@ impl DSparkTargetHead {
         }
     }
 
-    fn lookup_embed(&self, token_id: u32, dst: &mut [f32]) -> Result<(), String> {
+    pub(crate) fn lookup_embed(&self, token_id: u32, dst: &mut [f32]) -> Result<(), String> {
         match self {
             Self::WeightSource { ws, .. } => {
                 ws.lookup_row_f32("token_embd.weight", token_id as usize, dst)
@@ -760,7 +765,7 @@ impl DSparkTargetHead {
         }
     }
 
-    fn lm_head_gemm(
+    pub(crate) fn lm_head_gemm(
         &self,
         pool: &CpuPool,
         batch: usize,
