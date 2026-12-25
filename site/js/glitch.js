@@ -47,6 +47,100 @@
   };
   readColors();
 
+  const decoder = () => {
+    if (!root.classList.contains("decode")) return;
+    if (!on() || document.hidden) { root.classList.remove("decode"); return; }
+    const canvas = document.createElement("canvas");
+    canvas.className = "decoder";
+    canvas.setAttribute("aria-hidden", "true");
+    document.body.append(canvas);
+    const ctx = canvas.getContext("2d");
+    const GLYPHS = "▓▒░█#%/<>=+:01";
+    const TOTAL = 1150;
+    let W = 0, H = 0, cell = 14, cols = 0, rows = 0, x0 = 0, y0 = 0, cells = [];
+    const layout = () => {
+      const dpr = Math.min(devicePixelRatio || 1, 2);
+      W = canvas.clientWidth; H = canvas.clientHeight;
+      canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      cell = clamp(Math.round(Math.min(W, H) / 38), 11, 18);
+      cols = Math.floor((W - 12) / cell); rows = Math.ceil(H / cell);
+      x0 = (W - cols * cell) / 2; y0 = 0;
+      cells = Array.from({ length: cols * rows }, (_, i) => {
+        const r = Math.floor(i / cols), c = i % cols;
+        const sweep = r / rows * 0.7 + Math.abs(c / cols - 0.5) * 0.18;
+        return { at: 220 + sweep * 640 + rand() * 230, g: Math.floor(rand() * GLYPHS.length), lit: rand() < 0.05 };
+      });
+      ctx.font = `500 ${Math.round(cell * 0.82)}px ${getComputedStyle(root).getPropertyValue("--font-mono") || "monospace"}`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    };
+    layout();
+    let t = 0, acc = FRAME, shift = new Float32Array(0);
+    const draw = () => {
+      if (shift.length !== rows) shift = new Float32Array(rows);
+      shift.fill(0);
+      if (t > 260 && t < 900 && rand() < 0.45) {
+        const band = Math.floor(rand() * rows), len = 1 + Math.floor(rand() * 4), dx = (rand() < 0.5 ? -1 : 1) * cell * (1 + Math.floor(rand() * 3));
+        for (let r = band; r < Math.min(rows, band + len); r++) shift[r] = dx;
+      }
+      ctx.clearRect(0, 0, W, H);
+      for (let r = 0; r < rows; r++) {
+        const y = y0 + r * cell, dx = shift[r];
+        let runStart = -1;
+        for (let c = 0; c <= cols; c++) {
+          const k = c < cols ? cells[r * cols + c] : null;
+          const covered = k && t < k.at;
+          if (covered && runStart < 0) runStart = c;
+          if (!covered && runStart >= 0) {
+            const left = runStart === 0 ? 0 : x0 + runStart * cell + dx, right = c === cols ? W : x0 + c * cell + dx;
+            ctx.fillStyle = colors.bg; ctx.fillRect(left, y, right - left, cell);
+            runStart = -1;
+          }
+        }
+        for (let c = 0; c < cols; c++) {
+          const k = cells[r * cols + c], left = t - k.at;
+          if (left >= 0 && left > 70) continue;
+          const x = x0 + c * cell + cell / 2 + dx, cy = y + cell / 2;
+          if (rand() < 0.3) k.g = Math.floor(rand() * GLYPHS.length);
+          const ch = GLYPHS[k.g];
+          if (left >= 0) {
+            ctx.fillStyle = colors["ch-a"]; ctx.fillText(ch, x - 1.5, cy);
+            ctx.fillStyle = colors["ch-b"]; ctx.fillText(ch, x + 1.5, cy);
+            ctx.fillStyle = colors["signal-text"]; ctx.fillText(ch, x, cy);
+          } else if (k.at - t < 110) {
+            ctx.fillStyle = colors["signal-text"]; ctx.fillText(ch, x, cy);
+          } else {
+            ctx.fillStyle = k.lit ? colors["text-muted"] : colors.line;
+            ctx.fillText(ch, x, cy);
+          }
+        }
+      }
+    };
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      r.set(false);
+      canvas.remove();
+      root.classList.remove("decode");
+      removeEventListener("resize", layout);
+    };
+    const r = runner((dt) => {
+      t += dt; acc += dt;
+      if (t >= TOTAL) { finish(); return; }
+      if (acc < FRAME) return;
+      acc = 0;
+      draw();
+    });
+    draw();
+    root.classList.remove("decode");
+    addEventListener("resize", layout);
+    r.set(true);
+    setTimeout(finish, TOTAL + 1500);
+    listeners.push(() => { if (!on()) finish(); });
+    document.addEventListener("visibilitychange", () => { if (document.hidden) finish(); });
+  };
+
   const button = document.querySelector(".motion");
   const syncButton = () => {
     const m = on();
@@ -842,4 +936,5 @@
     listeners.push(() => { layout(); bp.set(benchVisible); });
     layout();
   }
+  decoder();
 })();
