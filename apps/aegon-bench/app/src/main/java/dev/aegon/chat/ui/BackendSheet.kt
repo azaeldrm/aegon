@@ -27,12 +27,6 @@ private val BACKENDS = listOf(
     R.drawable.ic_backend_auto,
   ),
   BackendOption(
-    Backend.HYBRID,
-    "prefill ▸ decode",
-    "Vulkan prefills the prompt, then hands the KV cache to Hexagon to decode.",
-    R.drawable.ic_backend_hybrid,
-  ),
-  BackendOption(
     Backend.HEXAGON,
     "NPU",
     "Bare-metal HVX kernels on the NPU. Fastest load, least memory.",

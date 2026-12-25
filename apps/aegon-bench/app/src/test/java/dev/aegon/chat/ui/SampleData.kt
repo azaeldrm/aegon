@@ -102,7 +102,7 @@ internal object SampleData {
       | copy | O(n) | 1 |
       """.trimIndent(),
       stats = stats.copy(
-        backendLabel = Backend.HYBRID.badgeLabel,
+        backendLabel = Backend.VULKAN.badgeLabel,
         prefillTokensPerSec = 536.2,
         decodeTokensPerSec = 22.28,
         outputTokens = 140,

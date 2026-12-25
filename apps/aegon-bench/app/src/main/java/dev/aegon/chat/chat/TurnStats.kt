@@ -28,15 +28,9 @@ object TurnStatsFormatter {
     if (stats.stopped) parts += "stopped"
     stats.outputTokens?.takeIf { it > 0 }?.let { parts += "$it tok" }
     val decode = stats.decodeTokensPerSec?.takeIf { it.isFinite() && it > 0.0 }
-    val prefill = stats.prefillTokensPerSec?.takeIf { it.isFinite() && it > 0.0 }
     val backend = shortBackend(stats.backendLabel)
-    if (backend == Backend.HYBRID.name && prefill != null && decode != null) {
-      parts += String.format(Locale.US, "prefill VULKAN %.1f tok/s", prefill)
-      parts += String.format(Locale.US, "decode HEXAGON %.2f tok/s", decode)
-    } else {
-      if (decode != null) parts += String.format(Locale.US, "%.2f tok/s", decode)
-      if (backend != null) parts += backend
-    }
+    if (decode != null) parts += String.format(Locale.US, "%.2f tok/s", decode)
+    if (backend != null) parts += backend
     return parts.joinToString(" · ")
   }
 

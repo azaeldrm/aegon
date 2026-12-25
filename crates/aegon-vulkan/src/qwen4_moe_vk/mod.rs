@@ -9,9 +9,8 @@ use aegon_core::config::Qwen4MoeConfig;
 use aegon_core::format::{ExpertDType, align_up};
 use aegon_core::gguf::GgmlType;
 use aegon_core::handoff::{
-    HandoffState, KvFormat, KvLayerF16, KvLayerQ8, KvStateHandoff, LayerState,
-    RecurrentLayerState, f16_head_major_to_q8g32, q8g32_head_to_slot_major,
-    q8g32_slot_to_head_major, q8g32_to_f16_head_major,
+    HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
+    f16_head_major_to_q8g32, q8g32_to_f16_head_major,
 };
 use aegon_core::moe_cache::{
     CacheStats, ExpertAssignment, GroupStatus, GroupedPlan, HeadroomStatus,

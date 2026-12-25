@@ -184,12 +184,12 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
                 "Official Liquid AI DSpark speculative drafter from "
                 "`LiquidAI/LFM3-1.7B-DSpark` (`drafter/config.json` + "
                 "`drafter/model.safetensors`). Used on Vulkan GPU (+344 MiB peak RSS on "
-                "S24 Ultra, drafting up to 7 tokens per round); skipped on Hexagon and "
-                "Hybrid where built-in n-gram drafting runs instead."
+                "S24 Ultra, drafting up to 7 tokens per round); skipped on Hexagon, "
+                "where built-in n-gram drafting runs instead."
             ),
         ),
         vision=None,
-        backends=("vulkan", "hexagon", "hybrid"),
+        backends=("vulkan", "hexagon"),
         backend_notes=None,
         benchmark=BenchmarkQuoteSpec(
             section_kind="o1",
@@ -229,7 +229,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         files={"q4": "MiniCPM5-2B-q4.aegon"},
         drafter=None,
         vision=None,
-        backends=("vulkan", "hexagon", "hybrid"),
+        backends=("vulkan", "hexagon"),
         backend_notes=None,
         benchmark=BenchmarkQuoteSpec(
             section_kind="o1",
@@ -268,7 +268,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         files={"q4": "granite-4.2-3b-q4.aegon"},
         drafter=None,
         vision=None,
-        backends=("vulkan", "hexagon", "hybrid"),
+        backends=("vulkan", "hexagon"),
         backend_notes=None,
         benchmark=BenchmarkQuoteSpec(
             section_kind="o1",
@@ -362,7 +362,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             mmproj_file="mmproj-F16.gguf",
             mmproj_sha256="7035e9cb8d7c6a9681d07eef9a364783e86ea4cd73faab2eabb4f43a101830c7",
         ),
-        backends=("vulkan", "hexagon", "hybrid"),
+        backends=("vulkan", "hexagon"),
         backend_notes=None,
         benchmark=BenchmarkQuoteSpec(
             section_kind="scoreboard",
@@ -416,7 +416,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             mmproj_file="mmproj-F16.gguf",
             mmproj_sha256="cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
         ),
-        backends=("vulkan", "hexagon", "hybrid"),
+        backends=("vulkan", "hexagon"),
         backend_notes=None,
         benchmark=BenchmarkQuoteSpec(
             section_kind="scoreboard",
@@ -469,7 +469,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             mmproj_file="gemma-4-E2B-it-mmproj.gguf",
             mmproj_sha256="021059cce659fe7f9170d5599761d7bbaf644b798dab9503aca30dc43e6beb14",
         ),
-        backends=("vulkan", "hexagon", "hybrid"),
+        backends=("vulkan", "hexagon"),
         backend_notes=None,
         benchmark=BenchmarkQuoteSpec(
             section_kind="scoreboard",
@@ -522,7 +522,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             mmproj_file="gemma-4-E4B-it-mmproj.gguf",
             mmproj_sha256="7498a37cb619e55f2fcf87eb931f56e99389ed6d432e4c5c66110694c0d65578",
         ),
-        backends=("vulkan", "hexagon", "hybrid"),
+        backends=("vulkan", "hexagon"),
         backend_notes=None,
         benchmark=BenchmarkQuoteSpec(
             section_kind="scoreboard",
@@ -555,7 +555,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         files={"q2_m": "Qwen4-35B-A3B-q2_m.aegon"},
         drafter=None,
         vision=None,
-        backends=("hexagon", "vulkan", "hybrid"),
+        backends=("hexagon", "vulkan"),
         backend_notes=(
             "**Hexagon v75 recommended on 12 GB phones (`BENCHMARKS.md §R2, §R3`):** with about "
             "6 GiB of RAM available, this file used `1.3–1.9 GiB` peak RSS plus a `2.2 GiB` pinned "
@@ -595,13 +595,13 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         files={"q2_m": "MiniCPM5-15B-A2.5B-q2_m.aegon"},
         drafter=None,
         vision=None,
-        backends=("hybrid", "hexagon", "vulkan"),
+        backends=("hexagon", "vulkan"),
         backend_notes=(
-            "**All three backends run on 12 GB phones (`BENCHMARKS.md §U`).** Routed experts are "
+            "**Hexagon and Vulkan both run on 12 GB phones (`BENCHMARKS.md §U`).** Routed experts are "
             "streamed from flash through a bounded cache, so speed depends on free RAM: the main "
             "figures below come from a freshly restarted phone with background apps closed. "
-            "`AEGON_MOE_TOP_K=16` uses all trained experts (closer to the original, slower). Vulkan and "
-            "Hybrid refuse to load below about 3.3 GiB of free memory; Hexagon needs the least."
+            "`AEGON_MOE_TOP_K=16` uses all trained experts (closer to the original, slower). Vulkan "
+            "refuses to load below about 3.3 GiB of free memory; Hexagon needs the least."
         ),
         benchmark=BenchmarkQuoteSpec(
             section_kind="scoreboard",
@@ -1003,7 +1003,20 @@ def _extract_markdown_table(lines: list[str], start_idx: int) -> tuple[list[str]
     return header, rows
 
 
+def drop_retired_hybrid(header: list[str], rows: list[list[str]]) -> tuple[list[str], list[list[str]]]:
+    keep = [i for i, name in enumerate(header) if name.strip().lower() != "handoff"]
+    live = [r for r in rows if not any(c.strip(" *`").startswith("Hybrid") for c in r[:2])]
+    return [header[i] for i in keep], [[r[i] for i in keep] for r in live]
+
+
 def parse_benchmarks_for_model(bench_md_path: Path, spec: BenchmarkQuoteSpec) -> tuple[list[str], list[list[str]]]:
+    header, rows = drop_retired_hybrid(*read_benchmark_table(bench_md_path, spec))
+    if not rows:
+        raise ValueError(f"No rows left for {spec.lookup_key!r} in {bench_md_path}")
+    return header, rows
+
+
+def read_benchmark_table(bench_md_path: Path, spec: BenchmarkQuoteSpec) -> tuple[list[str], list[list[str]]]:
     if not bench_md_path.is_file():
         raise FileNotFoundError(f"BENCHMARKS.md not found at {bench_md_path}")
     lines = bench_md_path.read_text(encoding="utf-8").splitlines()
@@ -1264,7 +1277,6 @@ def render_model_card(
     backend_labels = {
         "vulkan": "Vulkan (Adreno GPU)",
         "hexagon": "Hexagon v75 NPU",
-        "hybrid": "Hybrid (Vulkan prefill + Hexagon decode)",
     }
     supported_backends_str = ", ".join(backend_labels.get(b, b) for b in entry.backends)
     primary_file = validated_files[0].relpath
@@ -1438,7 +1450,7 @@ def render_model_card(
         if entry.drafter.kind == "lfm3_dspark":
             lines.append(
                 "  Aegon Bench downloads the `drafter/` files automatically alongside the model "
-                "and attaches DSpark on Vulkan GPU (skipping it on Hexagon and Hybrid to save "
+                "and attaches DSpark on Vulkan GPU (skipping it on Hexagon to save "
                 "344 MiB RAM); with `aegon-cli`, pass `--backend vulkan --draft-model ./drafter`."
             )
         else:

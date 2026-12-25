@@ -85,7 +85,6 @@ private val GrowEase = CubicBezierEasing(0.2f, 0.7f, 0.2f, 1f)
 
 val BenchProcessor.color: Color
   @Composable get() = when (this) {
-    BenchProcessor.HYBRID -> Aegon.colors.signalText
     BenchProcessor.VULKAN -> Aegon.colors.text
     BenchProcessor.HEXAGON -> if (Aegon.colors.isDark) Color(0xFF85888B) else Color(0xFF85867F)
     BenchProcessor.CPU -> if (Aegon.colors.isDark) Color(0xFF5FA8E0) else Color(0xFF2468A0)

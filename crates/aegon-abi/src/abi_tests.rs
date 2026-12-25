@@ -28,10 +28,10 @@ fn opts_struct_c_abi_layout_64bit() {
 }
 
 #[test]
-fn engine_create_accepts_hybrid_backend_and_explicit_options() {
+fn engine_create_accepts_explicit_options_and_rejects_retired_hybrid() {
     let c_cache = CString::new("/tmp/aegon_explicit_vk_cache.bin").unwrap();
     let opts = AegonEngineOpts {
-        backend: AegonBackend::Hybrid,
+        backend: AegonBackend::Vulkan,
         num_threads: 4,
         dsp_lib_dir: std::ptr::null(),
         vk_cache_path: c_cache.as_ptr(),
@@ -42,7 +42,6 @@ fn engine_create_accepts_hybrid_backend_and_explicit_options() {
     let st = unsafe { aegon_engine_create(&opts, &mut engine) };
     assert_eq!(st, AegonStatus::Ok);
     assert!(!engine.is_null());
-    assert_eq!(AegonBackend::Hybrid as i32, 4);
     unsafe {
         assert_eq!(
             (*engine).vk_cache_path.as_deref(),
@@ -52,6 +51,24 @@ fn engine_create_accepts_hybrid_backend_and_explicit_options() {
         assert!(!(*engine).speculative_enabled);
         aegon_engine_destroy(engine);
     }
+
+    let retired_hybrid_raw = RawAegonEngineOpts {
+        backend: 4,
+        num_threads: 1,
+        dsp_lib_dir: std::ptr::null(),
+        vk_cache_path: std::ptr::null(),
+        max_context_len: 0,
+        speculative_mode: AegonSpeculativeMode::Default as u32,
+    };
+    let mut eng: *mut AegonEngine = std::ptr::null_mut();
+    let st = unsafe {
+        aegon_engine_create(
+            (&retired_hybrid_raw as *const RawAegonEngineOpts).cast::<AegonEngineOpts>(),
+            &mut eng,
+        )
+    };
+    assert_eq!(st, AegonStatus::ErrInvalidArg);
+    assert!(eng.is_null());
 
     for bad_spec in [3u32, 99, u32::MAX] {
         let bad_opts = AegonEngineOpts {
@@ -76,7 +93,6 @@ fn c_abi_enum_try_from_roundtrip_and_invalid_rejection() {
         AegonBackend::Cpu,
         AegonBackend::Hexagon,
         AegonBackend::Vulkan,
-        AegonBackend::Hybrid,
     ];
     for b in backends {
         let disc: c_int = match b {
@@ -84,12 +100,12 @@ fn c_abi_enum_try_from_roundtrip_and_invalid_rejection() {
             AegonBackend::Cpu => 1,
             AegonBackend::Hexagon => 2,
             AegonBackend::Vulkan => 3,
-            AegonBackend::Hybrid => 4,
         };
         assert_eq!(b as c_int, disc);
         assert_eq!(AegonBackend::try_from(disc), Ok(b));
     }
     assert_eq!(AegonBackend::try_from(-1), Err(()));
+    assert_eq!(AegonBackend::try_from(4), Err(()));
     assert_eq!(AegonBackend::try_from(5), Err(()));
 
     let profiles = [
@@ -235,7 +251,7 @@ impl aegon_hexagon::dory2_dsp::Dory2DspBackend for MockDory2DspBackend {
     }
 }
 
-fn build_mock_hexagon_dory2_pack(path: &Path, hot_token: usize) {
+pub(super) fn build_mock_hexagon_dory2_pack(path: &Path, hot_token: usize) {
     use aegon_core::dory2::{Dory2Config, Dory2LayerKind, Dory2Region};
     use aegon_core::format::{AegonWriter, ArchId, DType};
     use aegon_core::quant::{
@@ -685,4 +701,26 @@ fn dory2_hexagon_abi_greedy_top2_sampling_and_set_loops_oom_rollback() {
         aegon_model_free(model);
     }
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn parse_proc_status_vmhwm_and_vmrss() {
+    let sample = "\
+Name:\taegon-cli
+VmPeak:\t 5120000 kB
+VmSize:\t 4096000 kB
+VmHWM:\t 3456789 kB
+VmRSS:\t 2345678 kB
+Threads:\t8
+";
+    let mem = parse_proc_status_memory_kib(sample);
+    assert_eq!(mem.vm_hwm_kib, Some(3456789));
+    assert_eq!(mem.vm_rss_kib, Some(2345678));
+
+    #[cfg(target_os = "linux")]
+    {
+        let live = read_proc_self_memory_kib().expect("/proc/self/status readable on linux");
+        assert!(live.vm_hwm_kib.unwrap_or(0) > 0);
+        assert!(live.vm_rss_kib.unwrap_or(0) > 0);
+    }
 }

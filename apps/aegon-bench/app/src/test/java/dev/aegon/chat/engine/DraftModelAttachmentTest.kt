@@ -133,7 +133,7 @@ class DraftModelAttachmentTest {
   }
 
   @Test
-  fun lfm3DsparkAttachesOnlyOnVulkanAndSkipsHexagonHybridCpuCleanly() {
+  fun lfm3DsparkAttachesOnlyOnVulkanAndSkipsHexagonAndCpuCleanly() {
     val modelsDir = tempFolder.newFolder("models_lfm3")
     val lfm3File = File(modelsDir, "LFM3-1.7B-q4.aegon").apply { writeBytes(ByteArray(16)) }
     val lfm3Dir = File(DrafterStorage.draftersRoot(modelsDir), "LFM3-1.7B-q4").apply { mkdirs() }
@@ -149,7 +149,7 @@ class DraftModelAttachmentTest {
     val attached = mutableListOf<Pair<Long, String>>()
     val warnings = mutableListOf<String>()
 
-    for (backend in listOf(Backend.HEXAGON, Backend.HYBRID, Backend.CPU, Backend.AUTO)) {
+    for (backend in listOf(Backend.HEXAGON, Backend.CPU, Backend.AUTO)) {
       assertNull(
         "resolveCompleteDir must skip DSpark on $backend",
         DraftModelAttachment.resolveCompleteDir(lfm3File, backend),
@@ -211,7 +211,6 @@ class DraftModelAttachmentTest {
     DrafterStorage.writeCompleteMarker(renamedDir)
     assertTrue(DraftModelAttachment.isVulkanOnlyDrafter(renamedFile, renamedDir))
     assertNull(DraftModelAttachment.resolveCompleteDir(renamedFile, Backend.HEXAGON))
-    assertNull(DraftModelAttachment.resolveCompleteDir(renamedFile, Backend.HYBRID))
     assertEquals(renamedDir, DraftModelAttachment.resolveCompleteDir(renamedFile, Backend.VULKAN))
 
     val qwenFile = File(modelsDir, "Qwen3.5-2B-q3_m.aegon").apply { writeBytes(ByteArray(16)) }
@@ -219,6 +218,6 @@ class DraftModelAttachmentTest {
     assertFalse(DrafterStorage.isDsparkDir(qwenDir))
     assertFalse(DraftModelAttachment.isVulkanOnlyDrafter(qwenFile, qwenDir))
     assertEquals(qwenDir, DraftModelAttachment.resolveCompleteDir(qwenFile, Backend.HEXAGON))
-    assertEquals(qwenDir, DraftModelAttachment.resolveCompleteDir(qwenFile, Backend.HYBRID))
+    assertEquals(qwenDir, DraftModelAttachment.resolveCompleteDir(qwenFile, Backend.VULKAN))
   }
 }

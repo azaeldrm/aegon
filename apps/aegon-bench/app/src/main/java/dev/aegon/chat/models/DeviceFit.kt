@@ -9,15 +9,13 @@ object DeviceFit {
   const val BASE_CONTEXT_TOKENS = 4096
   const val DEFAULT_KV_BYTES_PER_TOKEN = 163_840L
   const val HEXAGON_Q8_KV_MULTIPLIER = 0.53
-  const val HYBRID_KV_MULTIPLIER = 1.53
   const val USABLE_RAM_FRACTION = 0.60
 
   fun kvMultiplier(backend: Backend?, vulkanOnly: Boolean): Double {
     if (backend == null) {
-      return if (vulkanOnly) 1.0 else HYBRID_KV_MULTIPLIER
+      return 1.0
     }
     return when (resolveChatBackend(vulkanOnly, backend)) {
-      Backend.HYBRID -> HYBRID_KV_MULTIPLIER
       Backend.HEXAGON -> HEXAGON_Q8_KV_MULTIPLIER
       Backend.VULKAN, Backend.CPU, Backend.AUTO -> 1.0
     }
@@ -91,7 +89,7 @@ object DeviceFit {
   }
 
   fun supportsBackend(vulkanOnly: Boolean, backend: Backend): Boolean =
-    if (!vulkanOnly) true else backend != Backend.HEXAGON && backend != Backend.HYBRID
+    if (!vulkanOnly) true else backend != Backend.HEXAGON
 
   fun resolveChatBackend(vulkanOnly: Boolean, requested: Backend): Backend = when {
     !vulkanOnly -> requested

@@ -105,9 +105,6 @@ internal fun ColumnScope.BenchResults(
       }
     }
     Text(BenchText.MEMORY_NOTE, style = AegonType.caption, color = c.textMuted)
-    if (run.hybridLoadsWhileReading) {
-      Text(BenchText.HYBRID_LOAD_NOTE, style = AegonType.caption, color = c.textMuted)
-    }
   }
 }
 
@@ -205,9 +202,6 @@ internal fun BenchDetailSheet(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     if (measured != null) Text(BenchText.MEMORY_NOTE, style = AegonType.caption, color = c.textMuted)
-    if (run.hybridLoadsWhileReading && entry.processor == BenchProcessor.HYBRID) {
-      Text(BenchText.HYBRID_LOAD_NOTE, style = AegonType.caption, color = c.textMuted)
-    }
     if (onRunAgain == null) {
       Text(
         "This model is no longer on this phone, so it cannot run again.",

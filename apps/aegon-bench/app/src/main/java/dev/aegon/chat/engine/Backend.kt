@@ -6,24 +6,18 @@ enum class Backend(
   val badgeLabel: String = displayLabel,
 ) {
   AUTO(AegonNative.BACKEND_AUTO, "Auto"),
-  HYBRID(
-    nativeCode = AegonNative.BACKEND_HYBRID,
-    displayLabel = "Hybrid (GPU Prefill + NPU Decode)",
-    badgeLabel = "Hybrid (GPU+NPU)",
-  ),
   HEXAGON(AegonNative.BACKEND_HEXAGON, "Hexagon NPU"),
   VULKAN(AegonNative.BACKEND_VULKAN, "Vulkan GPU"),
   CPU(AegonNative.BACKEND_CPU, "CPU");
 
   val requiresDspSkeleton: Boolean
-    get() = this == AUTO || this == HEXAGON || this == HYBRID
+    get() = this == AUTO || this == HEXAGON
 
   companion object {
     fun fromNativeCode(code: Int): Backend = when (code) {
       AegonNative.BACKEND_CPU -> CPU
       AegonNative.BACKEND_HEXAGON -> HEXAGON
       AegonNative.BACKEND_VULKAN -> VULKAN
-      AegonNative.BACKEND_HYBRID -> HYBRID
       else -> AUTO
     }
   }

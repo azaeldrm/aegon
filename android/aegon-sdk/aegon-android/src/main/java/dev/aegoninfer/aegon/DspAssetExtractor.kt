@@ -47,7 +47,7 @@ internal object DspAssetExtractor {
                 Log.w(
                     TAG,
                     "Bundled Hexagon DSP skeleton '$ASSET_PATH' not found in assets; " +
-                        "Hexagon NPU and Hybrid backends will be unavailable.",
+                        "Hexagon NPU backend will be unavailable.",
                 )
             }
             return null

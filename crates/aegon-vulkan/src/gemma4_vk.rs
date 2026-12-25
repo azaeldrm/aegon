@@ -3,10 +3,8 @@ use std::sync::Arc;
 
 use aegon_core::config::{Gemma4Config, LayerType};
 use aegon_core::handoff::{
-    HandoffPhaseTimings, HandoffState, KvFormat, KvLayerF16, KvLayerQ8, KvStateHandoff,
-    LayerState, VhfLayerRef, VhfLayerSpec, VhfTransferView, f16_head_major_to_q8g32,
-    kv_q8_scale_offset, kv_q8_tensor_bytes, kv_slot_runs, q8g32_head_to_slot_major,
-    q8g32_slot_to_head_major, q8g32_to_f16_head_major,
+    HandoffState, KvLayerF16, KvStateHandoff, LayerState, f16_head_major_to_q8g32, kv_slot_runs,
+    q8g32_to_f16_head_major,
 };
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{PrefillRow, PrefillSpan, flatten_spans, spans_len};
@@ -16,10 +14,9 @@ use crate::ops::{
     ActMulPush, AttnQ8Push, QkNormRopeQ8Push, RmsNormFusePush, RmsNormPush, SlabBuilder,
 };
 use crate::vk::{
-    KvExportQ8Push, KvExportVhfPush, KvImportQ8Push, KvImportVhfPush, MatSlice, MixedLmHeadChunk,
-    PendingHostBuf, VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkHostBuf,
-    build_lm_head_chunks_auto, join_host_staging, packed_f32_bytes_u64, packed_matrix_bytes_u64,
-    push_matrix_auto, spawn_host_staging, vk_device_shares_system_ram,
+    MatSlice, MixedLmHeadChunk, VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkHostBuf,
+    build_lm_head_chunks_auto, packed_f32_bytes_u64, packed_matrix_bytes_u64, push_matrix_auto,
+    vk_device_shares_system_ram,
 };
 
 const LAYERS_PER_SLAB: usize = 2;
@@ -463,8 +460,6 @@ pub struct Gemma4VulkanSession {
     verify_hidden_rows: usize,
     mtp_kv_staging: Option<VkHostBuf>,
     handoff_staging: Option<VkHostBuf>,
-    pending_staging: Option<PendingHostBuf>,
-    last_handoff_phases: HandoffPhaseTimings,
     pub logits: Vec<f32>,
 }
 
@@ -548,8 +543,6 @@ impl Gemma4VulkanSession {
             verify_hidden_rows: 0,
             mtp_kv_staging: None,
             handoff_staging: None,
-            pending_staging: None,
-            last_handoff_phases: HandoffPhaseTimings::default(),
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
@@ -1875,11 +1868,6 @@ impl Gemma4VulkanSession {
     }
 
     fn ensure_handoff_staging(&mut self, bytes: usize) -> Result<(), String> {
-        if let Some(b) = join_host_staging(&mut self.pending_staging)
-            && let Some(old) = self.handoff_staging.replace(b)
-        {
-            self.model.vk.free_host_buffer(old);
-        }
         if self.handoff_staging.as_ref().is_some_and(|b| b.buf.size >= bytes) {
             return Ok(());
         }
@@ -1896,38 +1884,16 @@ impl Gemma4VulkanSession {
     }
 }
 
-const MAX_HANDOFF_BATCH_VHF_BYTES: usize = 16 * 1024 * 1024;
-const STAGING_ALIGN_SLACK: usize = 256;
-
-#[inline]
-fn align_up_usize(v: usize, align: usize) -> usize {
-    let a = align.max(1);
-    (v + a - 1) & !(a - 1)
-}
-
-#[inline]
-fn aligned_kv_subrange(
-    q8_word_off: u32,
-    sc_word_off: u32,
-    sc_words: usize,
-    align: u64,
-    buf_bytes: usize,
-) -> (u64, u64, u32, u32) {
-    let byte_start = (q8_word_off as u64) * 4;
-    let byte_end = ((sc_word_off as u64) + (sc_words as u64)) * 4;
-    let base = byte_start & !(align - 1);
-    let range = byte_end.min(buf_bytes as u64).saturating_sub(base).max(4);
-    let q8_rel = ((byte_start - base) / 4) as u32;
-    let sc_rel = (((sc_word_off as u64) * 4 - base) / 4) as u32;
-    (base, range, q8_rel, sc_rel)
-}
-
 fn slot_runs(positions: std::ops::Range<usize>, cap: usize, sliding: bool) -> (std::ops::Range<usize>, Option<std::ops::Range<usize>>) {
     kv_slot_runs(positions, cap, sliding)
 }
 
-impl Gemma4VulkanSession {
-    fn export_state_inner(&mut self, out: &mut HandoffState, as_q8: bool) -> Result<(), String> {
+impl KvStateHandoff for Gemma4VulkanSession {
+    fn handoff_arch(&self) -> &'static str {
+        "gemma4"
+    }
+
+    fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let first_shared = cfg.first_kv_shared_layer();
         let n_kv = cfg.num_key_value_heads;
@@ -1945,17 +1911,8 @@ impl Gemma4VulkanSession {
             let layer = &self.model.layers[l];
             let hd = cfg.layer_head_dim(l);
             let sliding = layer.is_sliding;
-            let cap = if as_q8 && !sliding { pos } else { layer.kv_cap as usize };
-            if as_q8 {
-                if l < out.layers.len() {
-                    match &mut out.layers[l] {
-                        LayerState::KvQ8(kv) => kv.reshape(n_kv, hd, cap, sliding),
-                        slot => *slot = LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, cap, sliding)),
-                    }
-                } else {
-                    out.layers.push(LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, cap, sliding)));
-                }
-            } else if l < out.layers.len() {
+            let cap = layer.kv_cap as usize;
+            if l < out.layers.len() {
                 match &mut out.layers[l] {
                     LayerState::Kv(kv) => kv.reshape(n_kv, hd, cap, sliding),
                     slot => *slot = LayerState::Kv(KvLayerF16::new(n_kv, hd, cap, sliding)),
@@ -1965,9 +1922,7 @@ impl Gemma4VulkanSession {
             }
         }
 
-        let mut phases = HandoffPhaseTimings::default();
         if pos == 0 || first_shared == 0 {
-            self.last_handoff_phases = phases;
             return Ok(());
         }
 
@@ -2038,7 +1993,6 @@ impl Gemma4VulkanSession {
             self.ensure_handoff_staging(total_words * 4)?;
             let staging = self.handoff_staging.as_ref().unwrap();
             let vk = &self.model.vk;
-            let t_gpu = std::time::Instant::now();
             vk.begin_batch()?;
             for (l, o) in offs.iter().enumerate() {
                 let layer = &self.model.layers[l];
@@ -2050,23 +2004,14 @@ impl Gemma4VulkanSession {
                 }
             }
             vk.submit_and_wait()?;
-            phases.gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
-            let t_sync = std::time::Instant::now();
             vk.invalidate_host_buf(staging, 0, total_words * 4)?;
-            phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
             unsafe { std::slice::from_raw_parts(staging.buf.mapped as *const u32, total_words) }
         };
 
-        let t_conv = std::time::Instant::now();
-
-        enum ExportDst<'a> {
-            F16(&'a mut [u16]),
-            Q8(&'a mut [u8], &'a mut [u16]),
-        }
         struct ExportTask<'a> {
             q8: &'a [u32],
             sc: &'a [u32],
-            out: ExportDst<'a>,
+            out: &'a mut [u16],
             hd: usize,
             src_cap: usize,
             dst_cap: usize,
@@ -2099,7 +2044,7 @@ impl Gemma4VulkanSession {
                                 big_tasks.push(ExportTask {
                                     q8: &q8_all[p0 * q8_stride..(p0 + chunk) * q8_stride],
                                     sc: &sc_all[p0 * sc_stride..(p0 + chunk) * sc_stride],
-                                    out: ExportDst::F16(out_c),
+                                    out: out_c,
                                     hd: o.hd,
                                     src_cap: chunk,
                                     dst_cap: chunk,
@@ -2114,7 +2059,7 @@ impl Gemma4VulkanSession {
                         target.push(ExportTask {
                             q8: k_q8,
                             sc: k_sc,
-                            out: ExportDst::F16(&mut kv.k),
+                            out: &mut kv.k,
                             hd: o.hd,
                             src_cap: o.cap,
                             dst_cap: o.cap,
@@ -2124,67 +2069,10 @@ impl Gemma4VulkanSession {
                         target.push(ExportTask {
                             q8: v_q8,
                             sc: v_sc,
-                            out: ExportDst::F16(&mut kv.v),
+                            out: &mut kv.v,
                             hd: o.hd,
                             src_cap: o.cap,
                             dst_cap: o.cap,
-                            sliding: o.sliding,
-                            positions: live,
-                        });
-                    }
-                }
-                LayerState::KvQ8(kv) => {
-                    let live = if o.sliding { pos.saturating_sub(o.cap)..pos } else { 0..pos };
-                    if !o.sliding && n_kv == 1 && live.len() > POS_CHUNK {
-                        let q8_stride = o.hd / 4;
-                        let sc_stride = o.hd / 64;
-                        let sc_elem_stride = o.hd / 32;
-                        for (q8_all, sc_all, out_q_all, out_sc_all) in [
-                            (k_q8, k_sc, kv.k.as_mut_slice(), kv.k_sc.as_mut_slice()),
-                            (v_q8, v_sc, kv.v.as_mut_slice(), kv.v_sc.as_mut_slice()),
-                        ] {
-                            let mut rem_q = &mut out_q_all[..pos * o.hd];
-                            let mut rem_sc = &mut out_sc_all[..pos * sc_elem_stride];
-                            let mut p0 = 0usize;
-                            while p0 < pos {
-                                let chunk = (pos - p0).min(POS_CHUNK);
-                                let (out_qc, rest_q) = rem_q.split_at_mut(chunk * o.hd);
-                                let (out_sc, rest_sc) = rem_sc.split_at_mut(chunk * sc_elem_stride);
-                                rem_q = rest_q;
-                                rem_sc = rest_sc;
-                                big_tasks.push(ExportTask {
-                                    q8: &q8_all[p0 * q8_stride..(p0 + chunk) * q8_stride],
-                                    sc: &sc_all[p0 * sc_stride..(p0 + chunk) * sc_stride],
-                                    out: ExportDst::Q8(out_qc, out_sc),
-                                    hd: o.hd,
-                                    src_cap: chunk,
-                                    dst_cap: chunk,
-                                    sliding: false,
-                                    positions: 0..chunk,
-                                });
-                                p0 += chunk;
-                            }
-                        }
-                    } else {
-                        let dst_cap = kv.cap;
-                        let target = if o.sliding { &mut small_tasks } else { &mut big_tasks };
-                        target.push(ExportTask {
-                            q8: k_q8,
-                            sc: k_sc,
-                            out: ExportDst::Q8(&mut kv.k, &mut kv.k_sc),
-                            hd: o.hd,
-                            src_cap: o.cap,
-                            dst_cap,
-                            sliding: o.sliding,
-                            positions: live.clone(),
-                        });
-                        target.push(ExportTask {
-                            q8: v_q8,
-                            sc: v_sc,
-                            out: ExportDst::Q8(&mut kv.v, &mut kv.v_sc),
-                            hd: o.hd,
-                            src_cap: o.cap,
-                            dst_cap,
                             sliding: o.sliding,
                             positions: live,
                         });
@@ -2195,15 +2083,11 @@ impl Gemma4VulkanSession {
         }
         small_tasks.append(&mut big_tasks);
 
-        let run_task = |t: ExportTask<'_>| match t.out {
-            ExportDst::F16(out_f16) => q8g32_to_f16_head_major(
+        let run_task = |t: ExportTask<'_>| {
+            q8g32_to_f16_head_major(
                 t.q8, t.sc, n_kv, t.hd, t.src_cap, t.sliding, t.dst_cap, t.sliding, t.positions,
-                out_f16,
-            ),
-            ExportDst::Q8(out_q, out_sc) => q8g32_slot_to_head_major(
-                t.q8, t.sc, n_kv, t.hd, t.src_cap, t.sliding, t.dst_cap, t.sliding, t.positions,
-                out_q, out_sc,
-            ),
+                t.out,
+            );
         };
 
         let n_threads = std::thread::available_parallelism()
@@ -2235,28 +2119,7 @@ impl Gemma4VulkanSession {
             });
         }
 
-        phases.memcpy_ms = t_conv.elapsed().as_secs_f64() * 1e3;
-        self.last_handoff_phases = phases;
         Ok(())
-    }
-}
-
-impl KvStateHandoff for Gemma4VulkanSession {
-    fn handoff_arch(&self) -> &'static str {
-        "gemma4"
-    }
-
-    fn accepts_q8_state(&self) -> bool {
-        true
-    }
-
-    fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
-        self.export_state_inner(out, false)
-    }
-
-    fn export_state_q8(&mut self, out: &mut HandoffState) -> Result<bool, String> {
-        self.export_state_inner(out, true)?;
-        Ok(true)
     }
 
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
@@ -2287,54 +2150,21 @@ impl KvStateHandoff for Gemma4VulkanSession {
         }
 
         let mut layer_ranges = Vec::with_capacity(first_shared);
-        let mut seen_fmt: Option<KvFormat> = None;
         for (l, ls) in st.layers.iter().enumerate() {
-            let (src_fmt, src_n_kv, src_hd, src_cap, src_sliding) = match ls {
-                LayerState::Kv(src) => {
-                    let expected = n_kv * src.cap * cfg.layer_head_dim(l);
-                    if src.k.len() != expected || src.v.len() != expected {
-                        return Err(format!(
-                            "gemma4 vulkan import: layer {l} k/v len ({},{}) != expected {}",
-                            src.k.len(),
-                            src.v.len(),
-                            expected
-                        ));
-                    }
-                    (KvFormat::F16, src.n_kv, src.head_dim, src.cap, src.sliding)
-                }
-                LayerState::KvQ8(src) => {
-                    let expected = n_kv * src.cap * cfg.layer_head_dim(l);
-                    let expected_sc = expected / 32;
-                    if src.k.len() != expected
-                        || src.v.len() != expected
-                        || src.k_sc.len() != expected_sc
-                        || src.v_sc.len() != expected_sc
-                    {
-                        return Err(format!(
-                            "gemma4 vulkan import: layer {l} q8 k/v/sc len ({},{},{},{}) != expected ({expected},{expected_sc})",
-                            src.k.len(),
-                            src.v.len(),
-                            src.k_sc.len(),
-                            src.v_sc.len(),
-                        ));
-                    }
-                    (KvFormat::Q8G32, src.n_kv, src.head_dim, src.cap, src.sliding)
-                }
-                _ => {
-                    return Err(format!(
-                        "gemma4 vulkan import: layer {l} is not LayerState::Kv or LayerState::KvQ8"
-                    ));
-                }
+            let LayerState::Kv(src) = ls else {
+                return Err(format!("gemma4 vulkan import: layer {l} is not LayerState::Kv"));
             };
-            if let Some(prev) = seen_fmt {
-                if prev != src_fmt {
-                    return Err(format!(
-                        "gemma4 vulkan import: mixed KV formats at layer {l} ({prev:?} vs {src_fmt:?})"
-                    ));
-                }
-            } else {
-                seen_fmt = Some(src_fmt);
+            let expected = n_kv * src.cap * cfg.layer_head_dim(l);
+            if src.k.len() != expected || src.v.len() != expected {
+                return Err(format!(
+                    "gemma4 vulkan import: layer {l} k/v len ({},{}) != expected {}",
+                    src.k.len(),
+                    src.v.len(),
+                    expected
+                ));
             }
+            let (src_n_kv, src_hd, src_cap, src_sliding) =
+                (src.n_kv, src.head_dim, src.cap, src.sliding);
             let layer = &self.model.layers[l];
             let hd = cfg.layer_head_dim(l);
             let dst_cap = layer.kv_cap as usize;
@@ -2378,7 +2208,6 @@ impl KvStateHandoff for Gemma4VulkanSession {
             layer_ranges.push(start..st.pos);
         }
 
-        let mut phases = HandoffPhaseTimings::default();
         let pos = st.pos;
         if pos > 0 && first_shared > 0 {
             struct ImportLayerOffs {
@@ -2450,14 +2279,9 @@ impl KvStateHandoff for Gemma4VulkanSession {
                 let staging = self.handoff_staging.as_ref().unwrap();
                 unsafe { std::slice::from_raw_parts_mut(staging.buf.mapped as *mut u32, total_words) }
             };
-            let t_conv = std::time::Instant::now();
 
-            enum ImportSrc<'a> {
-                F16(&'a [u16]),
-                Q8(&'a [u8], &'a [u16]),
-            }
             struct ImportTask<'a> {
-                src: ImportSrc<'a>,
+                src: &'a [u16],
                 q8: &'a mut [u32],
                 sc: &'a mut [u32],
                 hd: usize,
@@ -2505,7 +2329,7 @@ impl KvStateHandoff for Gemma4VulkanSession {
                                     q8_rem = q8_rest;
                                     sc_rem = sc_rest;
                                     big_tasks.push(ImportTask {
-                                        src: ImportSrc::F16(&src_all[p0 * o.hd..(p0 + chunk) * o.hd]),
+                                        src: &src_all[p0 * o.hd..(p0 + chunk) * o.hd],
                                         q8: q8_c,
                                         sc: sc_c,
                                         hd: o.hd,
@@ -2521,7 +2345,7 @@ impl KvStateHandoff for Gemma4VulkanSession {
                         } else {
                             let target = if o.dst_sliding { &mut small_tasks } else { &mut big_tasks };
                             target.push(ImportTask {
-                                src: ImportSrc::F16(&src.k),
+                                src: &src.k,
                                 q8: k_q8,
                                 sc: k_sc,
                                 hd: o.hd,
@@ -2532,68 +2356,7 @@ impl KvStateHandoff for Gemma4VulkanSession {
                                 positions: positions.clone(),
                             });
                             target.push(ImportTask {
-                                src: ImportSrc::F16(&src.v),
-                                q8: v_q8,
-                                sc: v_sc,
-                                hd: o.hd,
-                                src_cap: src.cap,
-                                src_sliding: src.sliding,
-                                dst_cap: o.dst_cap,
-                                dst_sliding: o.dst_sliding,
-                                positions: positions.clone(),
-                            });
-                        }
-                    }
-                    LayerState::KvQ8(src) => {
-                        if !o.dst_sliding && !src.sliding && n_kv == 1 && positions.len() > POS_CHUNK {
-                            let q8_stride = o.hd / 4;
-                            let sc_stride = o.hd / 64;
-                            let sc_elem_stride = o.hd / 32;
-                            for (src_q_all, src_sc_all, q8_all, sc_all) in [
-                                (src.k.as_slice(), src.k_sc.as_slice(), k_q8, k_sc),
-                                (src.v.as_slice(), src.v_sc.as_slice(), v_q8, v_sc),
-                            ] {
-                                let mut q8_rem = q8_all;
-                                let mut sc_rem = sc_all;
-                                let mut p0 = 0usize;
-                                while p0 < pos {
-                                    let chunk = (pos - p0).min(POS_CHUNK);
-                                    let (q8_c, q8_rest) = q8_rem.split_at_mut(chunk * q8_stride);
-                                    let (sc_c, sc_rest) = sc_rem.split_at_mut(chunk * sc_stride);
-                                    q8_rem = q8_rest;
-                                    sc_rem = sc_rest;
-                                    big_tasks.push(ImportTask {
-                                        src: ImportSrc::Q8(
-                                            &src_q_all[p0 * o.hd..(p0 + chunk) * o.hd],
-                                            &src_sc_all[p0 * sc_elem_stride..(p0 + chunk) * sc_elem_stride],
-                                        ),
-                                        q8: q8_c,
-                                        sc: sc_c,
-                                        hd: o.hd,
-                                        src_cap: chunk,
-                                        src_sliding: false,
-                                        dst_cap: chunk,
-                                        dst_sliding: false,
-                                        positions: 0..chunk,
-                                    });
-                                    p0 += chunk;
-                                }
-                            }
-                        } else {
-                            let target = if o.dst_sliding { &mut small_tasks } else { &mut big_tasks };
-                            target.push(ImportTask {
-                                src: ImportSrc::Q8(&src.k, &src.k_sc),
-                                q8: k_q8,
-                                sc: k_sc,
-                                hd: o.hd,
-                                src_cap: src.cap,
-                                src_sliding: src.sliding,
-                                dst_cap: o.dst_cap,
-                                dst_sliding: o.dst_sliding,
-                                positions: positions.clone(),
-                            });
-                            target.push(ImportTask {
-                                src: ImportSrc::Q8(&src.v, &src.v_sc),
+                                src: &src.v,
                                 q8: v_q8,
                                 sc: v_sc,
                                 hd: o.hd,
@@ -2610,15 +2373,11 @@ impl KvStateHandoff for Gemma4VulkanSession {
             }
             small_tasks.append(&mut big_tasks);
 
-            let run_task = |t: ImportTask<'_>| match t.src {
-                ImportSrc::F16(src) => f16_head_major_to_q8g32(
-                    src, n_kv, t.hd, t.src_cap, t.src_sliding, t.dst_cap, t.dst_sliding,
+            let run_task = |t: ImportTask<'_>| {
+                f16_head_major_to_q8g32(
+                    t.src, n_kv, t.hd, t.src_cap, t.src_sliding, t.dst_cap, t.dst_sliding,
                     t.positions, t.q8, t.sc,
-                ),
-                ImportSrc::Q8(q, sc) => q8g32_head_to_slot_major(
-                    q, sc, n_kv, t.hd, t.src_cap, t.src_sliding, t.dst_cap, t.dst_sliding,
-                    t.positions, t.q8, t.sc,
-                ),
+                );
             };
 
             let n_threads = std::thread::available_parallelism()
@@ -2650,15 +2409,10 @@ impl KvStateHandoff for Gemma4VulkanSession {
                 });
             }
 
-            phases.memcpy_ms = t_conv.elapsed().as_secs_f64() * 1e3;
-
             if !mapped_direct {
                 let staging = self.handoff_staging.as_ref().unwrap();
                 let vk = &self.model.vk;
-                let t_sync = std::time::Instant::now();
                 vk.flush_host_buf(staging, 0, total_words * 4)?;
-                phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
-                let t_gpu = std::time::Instant::now();
                 vk.begin_batch()?;
                 for (l, (o, positions)) in offs.iter().zip(layer_ranges.iter()).enumerate() {
                     let layer = &self.model.layers[l];
@@ -2681,7 +2435,6 @@ impl KvStateHandoff for Gemma4VulkanSession {
                     }
                 }
                 vk.submit_and_wait()?;
-                phases.gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
             }
         }
 
@@ -2691,959 +2444,9 @@ impl KvStateHandoff for Gemma4VulkanSession {
         } else {
             self.logits.fill(0.0);
         }
-        self.last_handoff_phases = phases;
         Ok(())
     }
 
-    fn supports_vhf_handoff(&self) -> bool {
-        self.model.vk.has_kv_vhf_pipelines() || self.model.vk.has_kv_q8_pipelines()
-    }
-
-    fn vhf_layer_specs(&self) -> Option<Vec<Option<VhfLayerSpec>>> {
-        let cfg = &self.model.cfg;
-        let first_shared = cfg.first_kv_shared_layer();
-        let n_kv = cfg.num_key_value_heads;
-        Some(
-            (0..first_shared)
-                .map(|l| {
-                    let layer = &self.model.layers[l];
-                    Some(VhfLayerSpec {
-                        n_kv,
-                        head_dim: cfg.layer_head_dim(l),
-                        cap: layer.kv_cap as usize,
-                        sliding: layer.is_sliding,
-                        format: KvFormat::Q8G32,
-                    })
-                })
-                .collect(),
-        )
-    }
-
-    fn prepare_vhf_export(&mut self, end_pos: usize, dst_specs: Option<&[Option<VhfLayerSpec>]>) {
-        if self.handoff_staging.is_some()
-            || self.pending_staging.is_some()
-            || !(self.model.vk.has_kv_vhf_pipelines() || self.model.vk.has_kv_q8_pipelines())
-        {
-            return;
-        }
-        let n_kv = self.model.cfg.num_key_value_heads;
-        let first_shared = self.model.cfg.first_kv_shared_layer();
-        let mut bytes = 0usize;
-        for l in 0..first_shared {
-            let layer = &self.model.layers[l];
-            let (cap, sliding, fmt) = match dst_specs.and_then(|s| s.get(l).copied().flatten()) {
-                Some(spec) => (spec.cap, spec.sliding, spec.format),
-                None => (layer.kv_cap as usize, layer.is_sliding, KvFormat::F16),
-            };
-            let slots = if sliding { end_pos.min(cap) } else { end_pos };
-            let hd = self.model.cfg.layer_head_dim(l);
-            let tensor = match fmt {
-                KvFormat::F16 => n_kv * slots * hd * 2,
-                KvFormat::Q8G32 => kv_q8_tensor_bytes(n_kv, slots, hd),
-            };
-            bytes += 2 * (tensor + STAGING_ALIGN_SLACK);
-        }
-        self.pending_staging = spawn_host_staging(&self.model.vk, bytes);
-    }
-
-    fn export_vhf_with(
-        &mut self,
-        dst_specs: Option<&[Option<VhfLayerSpec>]>,
-        consumer: &mut dyn FnMut(&VhfTransferView<'_>) -> Result<Option<HandoffPhaseTimings>, String>,
-    ) -> Result<Option<(HandoffPhaseTimings, u64)>, String> {
-        let vk = &self.model.vk;
-        let cfg = &self.model.cfg;
-        let first_shared = cfg.first_kv_shared_layer();
-        let n_kv = cfg.num_key_value_heads;
-        let pos = self.pos;
-
-        let kv_fmt = if let Some(specs) = dst_specs {
-            if specs.len() != first_shared {
-                return Ok(None);
-            }
-            let mut fmt: Option<KvFormat> = None;
-            for (l, sp) in specs.iter().enumerate() {
-                let f = sp.map_or(KvFormat::F16, |s| s.format);
-                if let Some(prev) = fmt {
-                    if prev != f {
-                        return Err(format!(
-                            "gemma4 vulkan vhf export: mixed KV formats in dst_specs at layer {l} ({prev:?} vs {f:?})"
-                        ));
-                    }
-                } else {
-                    fmt = Some(f);
-                }
-            }
-            fmt.unwrap_or(KvFormat::F16)
-        } else {
-            KvFormat::F16
-        };
-        let has_pipes = match kv_fmt {
-            KvFormat::F16 => vk.has_kv_vhf_pipelines(),
-            KvFormat::Q8G32 => vk.has_kv_q8_pipelines(),
-        };
-        if !has_pipes {
-            return Ok(None);
-        }
-
-        struct ExportLayerPlan {
-            hd: usize,
-            src_cap: usize,
-            src_sliding: bool,
-            dst_cap: usize,
-            dst_sliding: bool,
-            live_start: usize,
-            live_count: usize,
-            dst_stride: usize,
-            k_byte_off: usize,
-            v_byte_off: usize,
-            q8_bytes: usize,
-            sc_off_bytes: usize,
-            sc_bytes: usize,
-            tensor_bytes: usize,
-            kv_k_sub: (u64, u64, u32, u32),
-            kv_v_sub: (u64, u64, u32, u32),
-        }
-
-        let align_u64 = vk.min_storage_buffer_offset_alignment.max(4);
-        let stage_align = (align_u64 as usize).max(128);
-        let max_range = vk.max_storage_buffer_range as u64;
-
-        let mut plans = Vec::with_capacity(first_shared);
-        let mut cursor = 0usize;
-        for l in 0..first_shared {
-            let layer = &self.model.layers[l];
-            let hd = cfg.layer_head_dim(l);
-            if hd == 0 || !hd.is_multiple_of(64) {
-                return Ok(None);
-            }
-            let src_cap = layer.kv_cap as usize;
-            let src_sliding = layer.is_sliding;
-            let (dst_cap, dst_sliding) = match dst_specs.and_then(|s| s[l]) {
-                Some(spec) => {
-                    if spec.n_kv != n_kv || spec.head_dim != hd {
-                        return Ok(None);
-                    }
-                    (spec.cap, spec.sliding)
-                }
-                None => (src_cap, src_sliding),
-            };
-            if !dst_sliding && pos > dst_cap {
-                return Ok(None);
-            }
-            let src_start = if src_sliding { pos.saturating_sub(src_cap) } else { 0 };
-            let dst_start = if dst_sliding { pos.saturating_sub(dst_cap) } else { 0 };
-            let live_start = src_start.max(dst_start);
-            let live_count = pos.saturating_sub(live_start);
-            let dst_stride = if dst_sliding { pos.min(dst_cap) } else { pos };
-            let (q8_bytes, sc_off_bytes, sc_bytes, tensor_bytes) = match kv_fmt {
-                KvFormat::F16 => (0, 0, 0, n_kv * dst_stride * hd * 2),
-                KvFormat::Q8G32 => (
-                    n_kv * dst_stride * hd,
-                    kv_q8_scale_offset(n_kv, dst_stride, hd),
-                    n_kv * dst_stride * (hd / 16),
-                    kv_q8_tensor_bytes(n_kv, dst_stride, hd),
-                ),
-            };
-            if (tensor_bytes as u64) > max_range {
-                return Ok(None);
-            }
-            let sc_words = src_cap * (n_kv * hd / 64);
-            let kv_k_sub = aligned_kv_subrange(layer.kv_k_q8, layer.kv_k_sc, sc_words, align_u64, self.kv_buf.size);
-            let kv_v_sub = aligned_kv_subrange(layer.kv_v_q8, layer.kv_v_sc, sc_words, align_u64, self.kv_buf.size);
-            if kv_k_sub.1 > max_range || kv_v_sub.1 > max_range {
-                return Ok(None);
-            }
-
-            cursor = align_up_usize(cursor, stage_align);
-            let k_byte_off = cursor;
-            cursor += tensor_bytes;
-            cursor = align_up_usize(cursor, stage_align);
-            let v_byte_off = cursor;
-            cursor += tensor_bytes;
-
-            plans.push(ExportLayerPlan {
-                hd,
-                src_cap,
-                src_sliding,
-                dst_cap,
-                dst_sliding,
-                live_start,
-                live_count,
-                dst_stride,
-                k_byte_off,
-                v_byte_off,
-                q8_bytes,
-                sc_off_bytes,
-                sc_bytes,
-                tensor_bytes,
-                kv_k_sub,
-                kv_v_sub,
-            });
-        }
-
-        let total_staging_bytes = cursor;
-        let mut gpu_ms = 0.0;
-        let mut sync_ms = 0.0;
-
-        if pos > 0 && total_staging_bytes > 0 {
-            self.ensure_handoff_staging(total_staging_bytes)?;
-            let staging = self.handoff_staging.as_ref().unwrap();
-            let vk = &self.model.vk;
-            let t_gpu = std::time::Instant::now();
-            let mut batch_open = false;
-            let mut batch_bytes = 0usize;
-
-            for pl in &plans {
-                if pl.live_count == 0 {
-                    continue;
-                }
-                let bytes_per_pos = match kv_fmt {
-                    KvFormat::F16 => 2 * n_kv * pl.hd * 2,
-                    KvFormat::Q8G32 => 2 * n_kv * (pl.hd + pl.hd / 16),
-                };
-                let max_pos_per_batch = (MAX_HANDOFF_BATCH_VHF_BYTES / bytes_per_pos.max(1)).max(1);
-                let mut done = 0usize;
-                while done < pl.live_count {
-                    let rem_pos = pl.live_count - done;
-                    if batch_open && batch_bytes >= MAX_HANDOFF_BATCH_VHF_BYTES {
-                        vk.submit_and_wait()?;
-                        batch_open = false;
-                        batch_bytes = 0;
-                    }
-                    let chunk = rem_pos.min(max_pos_per_batch).min(
-                        ((MAX_HANDOFF_BATCH_VHF_BYTES.saturating_sub(batch_bytes)) / bytes_per_pos.max(1)).max(1),
-                    );
-                    if !batch_open {
-                        vk.begin_batch()?;
-                        batch_open = true;
-                    }
-                    let (k_base, k_rng, k_q8_rel, k_sc_rel) = pl.kv_k_sub;
-                    let (v_base, v_rng, v_q8_rel, v_sc_rel) = pl.kv_v_sub;
-                    match kv_fmt {
-                        KvFormat::F16 => {
-                            vk.cmd_kv_export_vhf(
-                                &self.kv_buf,
-                                k_base,
-                                k_rng,
-                                &staging.buf,
-                                pl.k_byte_off as u64,
-                                pl.tensor_bytes as u64,
-                                &KvExportVhfPush {
-                                    q8_off: k_q8_rel,
-                                    sc_off: k_sc_rel,
-                                    out_off: 0,
-                                    n_kv: n_kv as u32,
-                                    hd: pl.hd as u32,
-                                    src_cap: pl.src_cap as u32,
-                                    src_sliding: u32::from(pl.src_sliding),
-                                    dst_cap: pl.dst_cap as u32,
-                                    dst_sliding: u32::from(pl.dst_sliding),
-                                    dst_head_stride: pl.dst_stride as u32,
-                                    pos_start: (pl.live_start + done) as u32,
-                                    pos_count: chunk as u32,
-                                },
-                            )?;
-                            vk.cmd_kv_export_vhf(
-                                &self.kv_buf,
-                                v_base,
-                                v_rng,
-                                &staging.buf,
-                                pl.v_byte_off as u64,
-                                pl.tensor_bytes as u64,
-                                &KvExportVhfPush {
-                                    q8_off: v_q8_rel,
-                                    sc_off: v_sc_rel,
-                                    out_off: 0,
-                                    n_kv: n_kv as u32,
-                                    hd: pl.hd as u32,
-                                    src_cap: pl.src_cap as u32,
-                                    src_sliding: u32::from(pl.src_sliding),
-                                    dst_cap: pl.dst_cap as u32,
-                                    dst_sliding: u32::from(pl.dst_sliding),
-                                    dst_head_stride: pl.dst_stride as u32,
-                                    pos_start: (pl.live_start + done) as u32,
-                                    pos_count: chunk as u32,
-                                },
-                            )?;
-                        }
-                        KvFormat::Q8G32 => {
-                            let sc_off_w = (pl.sc_off_bytes / 4) as u32;
-                            vk.cmd_kv_export_q8(
-                                &self.kv_buf,
-                                k_base,
-                                k_rng,
-                                &staging.buf,
-                                pl.k_byte_off as u64,
-                                pl.tensor_bytes as u64,
-                                &KvExportQ8Push {
-                                    q8_off: k_q8_rel,
-                                    sc_off: k_sc_rel,
-                                    out_q8_off: 0,
-                                    out_sc_off: sc_off_w,
-                                    n_kv: n_kv as u32,
-                                    hd: pl.hd as u32,
-                                    src_cap: pl.src_cap as u32,
-                                    src_sliding: u32::from(pl.src_sliding),
-                                    dst_cap: pl.dst_cap as u32,
-                                    dst_sliding: u32::from(pl.dst_sliding),
-                                    dst_head_stride: pl.dst_stride as u32,
-                                    pos_start: (pl.live_start + done) as u32,
-                                    pos_count: chunk as u32,
-                                },
-                            )?;
-                            vk.cmd_kv_export_q8(
-                                &self.kv_buf,
-                                v_base,
-                                v_rng,
-                                &staging.buf,
-                                pl.v_byte_off as u64,
-                                pl.tensor_bytes as u64,
-                                &KvExportQ8Push {
-                                    q8_off: v_q8_rel,
-                                    sc_off: v_sc_rel,
-                                    out_q8_off: 0,
-                                    out_sc_off: sc_off_w,
-                                    n_kv: n_kv as u32,
-                                    hd: pl.hd as u32,
-                                    src_cap: pl.src_cap as u32,
-                                    src_sliding: u32::from(pl.src_sliding),
-                                    dst_cap: pl.dst_cap as u32,
-                                    dst_sliding: u32::from(pl.dst_sliding),
-                                    dst_head_stride: pl.dst_stride as u32,
-                                    pos_start: (pl.live_start + done) as u32,
-                                    pos_count: chunk as u32,
-                                },
-                            )?;
-                        }
-                    }
-                    batch_bytes += chunk * bytes_per_pos;
-                    done += chunk;
-                }
-            }
-            if batch_open {
-                vk.submit_and_wait()?;
-            }
-            gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
-
-            let t_sync = std::time::Instant::now();
-            vk.invalidate_host_buf(staging, 0, total_staging_bytes)?;
-            sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
-        }
-
-        let staging_bytes: &[u8] = if total_staging_bytes > 0 {
-            let staging = self.handoff_staging.as_ref().unwrap();
-            unsafe { std::slice::from_raw_parts(staging.buf.mapped, total_staging_bytes) }
-        } else {
-            &[]
-        };
-
-        let mut layers = Vec::with_capacity(first_shared);
-        for pl in &plans {
-            match kv_fmt {
-                KvFormat::F16 => layers.push(VhfLayerRef::Kv {
-                    n_kv,
-                    head_dim: pl.hd,
-                    cap: pl.dst_cap,
-                    head_stride_slots: pl.dst_stride,
-                    live_slots: pl.dst_stride,
-                    sliding: pl.dst_sliding,
-                    k: &staging_bytes[pl.k_byte_off..pl.k_byte_off + pl.tensor_bytes],
-                    v: &staging_bytes[pl.v_byte_off..pl.v_byte_off + pl.tensor_bytes],
-                }),
-                KvFormat::Q8G32 => layers.push(VhfLayerRef::KvQ8 {
-                    n_kv,
-                    head_dim: pl.hd,
-                    cap: pl.dst_cap,
-                    head_stride_slots: pl.dst_stride,
-                    live_slots: pl.dst_stride,
-                    sliding: pl.dst_sliding,
-                    k: &staging_bytes[pl.k_byte_off..pl.k_byte_off + pl.q8_bytes],
-                    v: &staging_bytes[pl.v_byte_off..pl.v_byte_off + pl.q8_bytes],
-                    k_sc: &staging_bytes[pl.k_byte_off + pl.sc_off_bytes..pl.k_byte_off + pl.sc_off_bytes + pl.sc_bytes],
-                    v_sc: &staging_bytes[pl.v_byte_off + pl.sc_off_bytes..pl.v_byte_off + pl.sc_off_bytes + pl.sc_bytes],
-                }),
-            }
-        }
-        let view = VhfTransferView {
-            arch: "gemma4",
-            pos,
-            rope_delta: 0,
-            layers: &layers,
-            logits: &self.logits,
-        };
-        let payload_bytes = view.live_payload_bytes();
-        let Some(mut imp_phases) = consumer(&view)? else {
-            return Ok(None);
-        };
-        imp_phases.gpu_ms += gpu_ms;
-        imp_phases.sync_ms += sync_ms;
-        imp_phases.used_gpu = true;
-        self.last_handoff_phases = imp_phases;
-        Ok(Some((imp_phases, payload_bytes)))
-    }
-
-    fn import_vhf(
-        &mut self,
-        view: &VhfTransferView<'_>,
-    ) -> Result<Option<HandoffPhaseTimings>, String> {
-        let vk = &self.model.vk;
-        if !(vk.has_kv_vhf_pipelines() || vk.has_kv_q8_pipelines()) {
-            return Ok(None);
-        }
-        let cfg = &self.model.cfg;
-        let first_shared = cfg.first_kv_shared_layer();
-        let n_kv = cfg.num_key_value_heads;
-        let sw = cfg.sliding_window;
-
-        if view.arch != "gemma4" {
-            return Err(format!("gemma4 vulkan vhf import: arch mismatch {:?} != \"gemma4\"", view.arch));
-        }
-        if view.pos > self.max_ctx {
-            return Err(format!("gemma4 vulkan vhf import: pos {} exceeds max_ctx {}", view.pos, self.max_ctx));
-        }
-        if !view.logits.is_empty() && view.logits.len() != cfg.vocab_size {
-            return Err(format!(
-                "gemma4 vulkan vhf import: logits len {} != vocab_size {}",
-                view.logits.len(),
-                cfg.vocab_size
-            ));
-        }
-        if view.layers.len() != first_shared {
-            return Err(format!(
-                "gemma4 vulkan vhf import: layers len {} != first_kv_shared_layer {}",
-                view.layers.len(),
-                first_shared
-            ));
-        }
-
-        let pos = view.pos;
-        let align_u64 = vk.min_storage_buffer_offset_alignment.max(4);
-        let stage_align = (align_u64 as usize).max(128);
-        let max_range = vk.max_storage_buffer_range as u64;
-
-        struct ImportLayerPlan<'a> {
-            hd: usize,
-            src_cap: usize,
-            src_stride: usize,
-            src_sliding: bool,
-            dst_cap: usize,
-            dst_sliding: bool,
-            live_start: usize,
-            live_count: usize,
-            staged_stride: usize,
-            k_src: &'a [u8],
-            v_src: &'a [u8],
-            k_sc_src: &'a [u8],
-            v_sc_src: &'a [u8],
-            k_byte_off: usize,
-            v_byte_off: usize,
-            q8_bytes: usize,
-            sc_off_bytes: usize,
-            sc_bytes: usize,
-            tensor_bytes: usize,
-            kv_k_sub: (u64, u64, u32, u32),
-            kv_v_sub: (u64, u64, u32, u32),
-        }
-
-        let mut seen_fmt: Option<KvFormat> = None;
-        let mut plans = Vec::with_capacity(first_shared);
-        let mut cursor = 0usize;
-        for (l, ls) in view.layers.iter().enumerate() {
-            let (layer_fmt, sn, shd, src_cap, head_stride_slots, live_slots, src_sliding, k, v, k_sc, v_sc) = match *ls {
-                VhfLayerRef::Kv {
-                    n_kv: sn,
-                    head_dim: shd,
-                    cap,
-                    head_stride_slots,
-                    live_slots,
-                    sliding,
-                    k,
-                    v,
-                } => (KvFormat::F16, sn, shd, cap, head_stride_slots, live_slots, sliding, k, v, &[][..], &[][..]),
-                VhfLayerRef::KvQ8 {
-                    n_kv: sn,
-                    head_dim: shd,
-                    cap,
-                    head_stride_slots,
-                    live_slots,
-                    sliding,
-                    k,
-                    v,
-                    k_sc,
-                    v_sc,
-                } => (KvFormat::Q8G32, sn, shd, cap, head_stride_slots, live_slots, sliding, k, v, k_sc, v_sc),
-                _ => {
-                    return Err(format!(
-                        "gemma4 vulkan vhf import: layer {l} is not VhfLayerRef::Kv or VhfLayerRef::KvQ8"
-                    ));
-                }
-            };
-            if let Some(prev) = seen_fmt {
-                if prev != layer_fmt {
-                    return Err(format!(
-                        "gemma4 vulkan vhf import: mixed KV formats at layer {l} ({prev:?} vs {layer_fmt:?})"
-                    ));
-                }
-            } else {
-                seen_fmt = Some(layer_fmt);
-            }
-            let layer = &self.model.layers[l];
-            let hd = cfg.layer_head_dim(l);
-            let dst_cap = layer.kv_cap as usize;
-            if hd == 0 || !hd.is_multiple_of(64) {
-                return Ok(None);
-            }
-            if sn != n_kv || shd != hd {
-                return Err(format!(
-                    "gemma4 vulkan vhf import: layer {l} shape mismatch src=({sn},{shd}) dst=({n_kv},{hd})"
-                ));
-            }
-            let need_src_slots = if src_sliding { pos.min(src_cap) } else { pos };
-            if live_slots < need_src_slots || head_stride_slots < live_slots {
-                return Err(format!(
-                    "gemma4 vulkan vhf import: layer {l} live_slots={live_slots} stride={head_stride_slots} < need={need_src_slots}"
-                ));
-            }
-            match layer_fmt {
-                KvFormat::F16 => {
-                    let min_bytes = n_kv * head_stride_slots * hd * 2;
-                    if k.len() < min_bytes || v.len() < min_bytes {
-                        return Err(format!(
-                            "gemma4 vulkan vhf import: layer {l} k/v len ({},{}) < expected {min_bytes}",
-                            k.len(),
-                            v.len()
-                        ));
-                    }
-                }
-                KvFormat::Q8G32 => {
-                    let min_q = n_kv * head_stride_slots * hd;
-                    let min_sc = n_kv * head_stride_slots * (hd / 16);
-                    if k.len() < min_q || v.len() < min_q || k_sc.len() < min_sc || v_sc.len() < min_sc {
-                        return Err(format!(
-                            "gemma4 vulkan vhf import: layer {l} q8 k/v/sc len ({},{},{},{}) < expected ({min_q},{min_sc})",
-                            k.len(),
-                            v.len(),
-                            k_sc.len(),
-                            v_sc.len()
-                        ));
-                    }
-                }
-            }
-            if !layer.is_sliding {
-                if pos > dst_cap {
-                    return Err(format!("gemma4 vulkan vhf import: full layer {l} pos {pos} > dst_cap {dst_cap}"));
-                }
-                if pos > src_cap {
-                    return Err(format!("gemma4 vulkan vhf import: full layer {l} pos {pos} > src_cap {src_cap}"));
-                }
-            } else if src_sliding {
-                if pos > src_cap && src_cap < sw {
-                    return Err(format!(
-                        "gemma4 vulkan vhf import: sliding layer {l} src_cap {src_cap} < sliding_window {sw} at pos {pos}"
-                    ));
-                }
-            } else if pos > src_cap {
-                return Err(format!(
-                    "gemma4 vulkan vhf import: sliding layer {l} linear src_cap {src_cap} < pos {pos}"
-                ));
-            }
-
-            let src_start = if src_sliding { pos.saturating_sub(src_cap) } else { 0 };
-            let live_start = if layer.is_sliding {
-                src_start.max(pos.saturating_sub(dst_cap))
-            } else {
-                src_start
-            };
-            let live_count = pos.saturating_sub(live_start);
-            let staged_stride = if src_sliding { pos.min(src_cap) } else { pos };
-            let (q8_bytes, sc_off_bytes, sc_bytes, tensor_bytes) = match layer_fmt {
-                KvFormat::F16 => (0, 0, 0, n_kv * staged_stride * hd * 2),
-                KvFormat::Q8G32 => (
-                    n_kv * staged_stride * hd,
-                    kv_q8_scale_offset(n_kv, staged_stride, hd),
-                    n_kv * staged_stride * (hd / 16),
-                    kv_q8_tensor_bytes(n_kv, staged_stride, hd),
-                ),
-            };
-            if (tensor_bytes as u64) > max_range {
-                return Ok(None);
-            }
-            let sc_words = dst_cap * (n_kv * hd / 64);
-            let kv_k_sub = aligned_kv_subrange(layer.kv_k_q8, layer.kv_k_sc, sc_words, align_u64, self.kv_buf.size);
-            let kv_v_sub = aligned_kv_subrange(layer.kv_v_q8, layer.kv_v_sc, sc_words, align_u64, self.kv_buf.size);
-            if kv_k_sub.1 > max_range || kv_v_sub.1 > max_range {
-                return Ok(None);
-            }
-
-            cursor = align_up_usize(cursor, stage_align);
-            let k_byte_off = cursor;
-            cursor += tensor_bytes;
-            cursor = align_up_usize(cursor, stage_align);
-            let v_byte_off = cursor;
-            cursor += tensor_bytes;
-
-            plans.push(ImportLayerPlan {
-                hd,
-                src_cap,
-                src_stride: head_stride_slots,
-                src_sliding,
-                dst_cap,
-                dst_sliding: layer.is_sliding,
-                live_start,
-                live_count,
-                staged_stride,
-                k_src: k,
-                v_src: v,
-                k_sc_src: k_sc,
-                v_sc_src: v_sc,
-                k_byte_off,
-                v_byte_off,
-                q8_bytes,
-                sc_off_bytes,
-                sc_bytes,
-                tensor_bytes,
-                kv_k_sub,
-                kv_v_sub,
-            });
-        }
-
-        let kv_fmt = seen_fmt.unwrap_or(KvFormat::F16);
-        let has_pipes = match kv_fmt {
-            KvFormat::F16 => vk.has_kv_vhf_pipelines(),
-            KvFormat::Q8G32 => vk.has_kv_q8_pipelines(),
-        };
-        if !has_pipes {
-            return Ok(None);
-        }
-
-        let total_staging_bytes = cursor;
-        let mut phases = HandoffPhaseTimings { used_gpu: true, ..Default::default() };
-
-        if pos > 0 && total_staging_bytes > 0 {
-            self.ensure_handoff_staging(total_staging_bytes)?;
-            let staging = self.handoff_staging.as_ref().unwrap();
-            let dst_all = unsafe { std::slice::from_raw_parts_mut(staging.buf.mapped, total_staging_bytes) };
-
-            let t_cp = std::time::Instant::now();
-            struct StageCopy<'a> {
-                src: &'a [u8],
-                dst: &'a mut [u8],
-                row_b: usize,
-                src_cap: usize,
-                src_stride: usize,
-                src_sliding: bool,
-                staged_stride: usize,
-                live_start: usize,
-                live_end: usize,
-            }
-            let mut copies = Vec::with_capacity(first_shared * if kv_fmt == KvFormat::Q8G32 { 4 } else { 2 });
-            let mut rem = dst_all;
-            let mut cur = 0usize;
-            for pl in &plans {
-                let (_, r0) = rem.split_at_mut(pl.k_byte_off - cur);
-                let (k_dst, r1) = r0.split_at_mut(pl.tensor_bytes);
-                let (_, r2) = r1.split_at_mut(pl.v_byte_off - (pl.k_byte_off + pl.tensor_bytes));
-                let (v_dst, r3) = r2.split_at_mut(pl.tensor_bytes);
-                rem = r3;
-                cur = pl.v_byte_off + pl.tensor_bytes;
-                if pl.live_count > 0 {
-                    match kv_fmt {
-                        KvFormat::F16 => {
-                            copies.push(StageCopy {
-                                src: pl.k_src,
-                                dst: k_dst,
-                                row_b: pl.hd * 2,
-                                src_cap: pl.src_cap,
-                                src_stride: pl.src_stride,
-                                src_sliding: pl.src_sliding,
-                                staged_stride: pl.staged_stride,
-                                live_start: pl.live_start,
-                                live_end: pl.live_start + pl.live_count,
-                            });
-                            copies.push(StageCopy {
-                                src: pl.v_src,
-                                dst: v_dst,
-                                row_b: pl.hd * 2,
-                                src_cap: pl.src_cap,
-                                src_stride: pl.src_stride,
-                                src_sliding: pl.src_sliding,
-                                staged_stride: pl.staged_stride,
-                                live_start: pl.live_start,
-                                live_end: pl.live_start + pl.live_count,
-                            });
-                        }
-                        KvFormat::Q8G32 => {
-                            let (kq_dst, k_tail) = k_dst.split_at_mut(pl.sc_off_bytes);
-                            let (vq_dst, v_tail) = v_dst.split_at_mut(pl.sc_off_bytes);
-                            copies.push(StageCopy {
-                                src: pl.k_src,
-                                dst: &mut kq_dst[..pl.q8_bytes],
-                                row_b: pl.hd,
-                                src_cap: pl.src_cap,
-                                src_stride: pl.src_stride,
-                                src_sliding: pl.src_sliding,
-                                staged_stride: pl.staged_stride,
-                                live_start: pl.live_start,
-                                live_end: pl.live_start + pl.live_count,
-                            });
-                            copies.push(StageCopy {
-                                src: pl.k_sc_src,
-                                dst: &mut k_tail[..pl.sc_bytes],
-                                row_b: pl.hd / 16,
-                                src_cap: pl.src_cap,
-                                src_stride: pl.src_stride,
-                                src_sliding: pl.src_sliding,
-                                staged_stride: pl.staged_stride,
-                                live_start: pl.live_start,
-                                live_end: pl.live_start + pl.live_count,
-                            });
-                            copies.push(StageCopy {
-                                src: pl.v_src,
-                                dst: &mut vq_dst[..pl.q8_bytes],
-                                row_b: pl.hd,
-                                src_cap: pl.src_cap,
-                                src_stride: pl.src_stride,
-                                src_sliding: pl.src_sliding,
-                                staged_stride: pl.staged_stride,
-                                live_start: pl.live_start,
-                                live_end: pl.live_start + pl.live_count,
-                            });
-                            copies.push(StageCopy {
-                                src: pl.v_sc_src,
-                                dst: &mut v_tail[..pl.sc_bytes],
-                                row_b: pl.hd / 16,
-                                src_cap: pl.src_cap,
-                                src_stride: pl.src_stride,
-                                src_sliding: pl.src_sliding,
-                                staged_stride: pl.staged_stride,
-                                live_start: pl.live_start,
-                                live_end: pl.live_start + pl.live_count,
-                            });
-                        }
-                    }
-                }
-            }
-
-            let run_copy = |c: StageCopy<'_>| {
-                let row_b = c.row_b;
-                let (r1, r2) = kv_slot_runs(c.live_start..c.live_end, c.src_cap, c.src_sliding);
-                let full_contiguous = r1.len() + r2.as_ref().map_or(0, |r| r.len()) == c.staged_stride;
-                if full_contiguous && (n_kv == 1 || c.src_stride == c.staged_stride) {
-                    let bytes = n_kv * c.staged_stride * row_b;
-                    c.dst[..bytes].copy_from_slice(&c.src[..bytes]);
-                } else if full_contiguous {
-                    let copy_bytes = c.staged_stride * row_b;
-                    for h in 0..n_kv {
-                        let so = h * c.src_stride * row_b;
-                        let d_o = h * c.staged_stride * row_b;
-                        c.dst[d_o..d_o + copy_bytes].copy_from_slice(&c.src[so..so + copy_bytes]);
-                    }
-                } else {
-                    for h in 0..n_kv {
-                        let s_head = h * c.src_stride * row_b;
-                        let d_head = h * c.staged_stride * row_b;
-                        for run in [Some(r1.clone()), r2.clone()].into_iter().flatten() {
-                            if run.is_empty() {
-                                continue;
-                            }
-                            let so = s_head + run.start * row_b;
-                            let d_o = d_head + run.start * row_b;
-                            let len = run.len() * row_b;
-                            c.dst[d_o..d_o + len].copy_from_slice(&c.src[so..so + len]);
-                        }
-                    }
-                }
-            };
-
-            let n_threads = if total_staging_bytes >= 2 * 1024 * 1024 {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(4)
-                    .min(copies.len().max(1))
-            } else {
-                1
-            };
-            if n_threads <= 1 {
-                for c in copies {
-                    run_copy(c);
-                }
-            } else {
-                let mut buckets: Vec<Vec<StageCopy<'_>>> = (0..n_threads).map(|_| Vec::new()).collect();
-                let mut loads = vec![0usize; n_threads];
-                for c in copies {
-                    let w = c.dst.len();
-                    let bi = loads.iter().enumerate().min_by_key(|&(_, &l)| l).unwrap().0;
-                    loads[bi] += w;
-                    buckets[bi].push(c);
-                }
-                std::thread::scope(|s| {
-                    for bucket in buckets {
-                        s.spawn(move || {
-                            for c in bucket {
-                                run_copy(c);
-                            }
-                        });
-                    }
-                });
-            }
-            phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
-
-            let vk = &self.model.vk;
-            let t_sync = std::time::Instant::now();
-            vk.flush_host_buf(staging, 0, total_staging_bytes)?;
-            phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
-
-            let t_gpu = std::time::Instant::now();
-            let mut batch_open = false;
-            let mut batch_bytes = 0usize;
-            for pl in &plans {
-                if pl.live_count == 0 {
-                    continue;
-                }
-                let bytes_per_pos = match kv_fmt {
-                    KvFormat::F16 => 2 * n_kv * pl.hd * 2,
-                    KvFormat::Q8G32 => 2 * n_kv * (pl.hd + pl.hd / 16),
-                };
-                let max_pos_per_batch = (MAX_HANDOFF_BATCH_VHF_BYTES / bytes_per_pos.max(1)).max(1);
-                let mut done = 0usize;
-                while done < pl.live_count {
-                    let rem_pos = pl.live_count - done;
-                    if batch_open && batch_bytes >= MAX_HANDOFF_BATCH_VHF_BYTES {
-                        vk.submit_and_wait()?;
-                        batch_open = false;
-                        batch_bytes = 0;
-                    }
-                    let chunk = rem_pos.min(max_pos_per_batch).min(
-                        ((MAX_HANDOFF_BATCH_VHF_BYTES.saturating_sub(batch_bytes)) / bytes_per_pos.max(1)).max(1),
-                    );
-                    if !batch_open {
-                        vk.begin_batch()?;
-                        batch_open = true;
-                    }
-                    let (k_base, k_rng, k_q8_rel, k_sc_rel) = pl.kv_k_sub;
-                    let (v_base, v_rng, v_q8_rel, v_sc_rel) = pl.kv_v_sub;
-                    match kv_fmt {
-                        KvFormat::F16 => {
-                            vk.cmd_kv_import_vhf(
-                                &staging.buf,
-                                pl.k_byte_off as u64,
-                                pl.tensor_bytes as u64,
-                                &self.kv_buf,
-                                k_base,
-                                k_rng,
-                                &KvImportVhfPush {
-                                    in_off: 0,
-                                    q8_off: k_q8_rel,
-                                    sc_off: k_sc_rel,
-                                    n_kv: n_kv as u32,
-                                    hd: pl.hd as u32,
-                                    src_cap: pl.src_cap as u32,
-                                    src_sliding: u32::from(pl.src_sliding),
-                                    src_head_stride: pl.staged_stride as u32,
-                                    dst_cap: pl.dst_cap as u32,
-                                    dst_sliding: u32::from(pl.dst_sliding),
-                                    pos_start: (pl.live_start + done) as u32,
-                                    pos_count: chunk as u32,
-                                },
-                            )?;
-                            vk.cmd_kv_import_vhf(
-                                &staging.buf,
-                                pl.v_byte_off as u64,
-                                pl.tensor_bytes as u64,
-                                &self.kv_buf,
-                                v_base,
-                                v_rng,
-                                &KvImportVhfPush {
-                                    in_off: 0,
-                                    q8_off: v_q8_rel,
-                                    sc_off: v_sc_rel,
-                                    n_kv: n_kv as u32,
-                                    hd: pl.hd as u32,
-                                    src_cap: pl.src_cap as u32,
-                                    src_sliding: u32::from(pl.src_sliding),
-                                    src_head_stride: pl.staged_stride as u32,
-                                    dst_cap: pl.dst_cap as u32,
-                                    dst_sliding: u32::from(pl.dst_sliding),
-                                    pos_start: (pl.live_start + done) as u32,
-                                    pos_count: chunk as u32,
-                                },
-                            )?;
-                        }
-                        KvFormat::Q8G32 => {
-                            let sc_off_w = (pl.sc_off_bytes / 4) as u32;
-                            vk.cmd_kv_import_q8(
-                                &staging.buf,
-                                pl.k_byte_off as u64,
-                                pl.tensor_bytes as u64,
-                                &self.kv_buf,
-                                k_base,
-                                k_rng,
-                                &KvImportQ8Push {
-                                    in_q8_off: 0,
-                                    in_sc_off: sc_off_w,
-                                    q8_off: k_q8_rel,
-                                    sc_off: k_sc_rel,
-                                    n_kv: n_kv as u32,
-                                    hd: pl.hd as u32,
-                                    src_cap: pl.src_cap as u32,
-                                    src_sliding: u32::from(pl.src_sliding),
-                                    src_head_stride: pl.staged_stride as u32,
-                                    dst_cap: pl.dst_cap as u32,
-                                    dst_sliding: u32::from(pl.dst_sliding),
-                                    pos_start: (pl.live_start + done) as u32,
-                                    pos_count: chunk as u32,
-                                },
-                            )?;
-                            vk.cmd_kv_import_q8(
-                                &staging.buf,
-                                pl.v_byte_off as u64,
-                                pl.tensor_bytes as u64,
-                                &self.kv_buf,
-                                v_base,
-                                v_rng,
-                                &KvImportQ8Push {
-                                    in_q8_off: 0,
-                                    in_sc_off: sc_off_w,
-                                    q8_off: v_q8_rel,
-                                    sc_off: v_sc_rel,
-                                    n_kv: n_kv as u32,
-                                    hd: pl.hd as u32,
-                                    src_cap: pl.src_cap as u32,
-                                    src_sliding: u32::from(pl.src_sliding),
-                                    src_head_stride: pl.staged_stride as u32,
-                                    dst_cap: pl.dst_cap as u32,
-                                    dst_sliding: u32::from(pl.dst_sliding),
-                                    pos_start: (pl.live_start + done) as u32,
-                                    pos_count: chunk as u32,
-                                },
-                            )?;
-                        }
-                    }
-                    batch_bytes += chunk * bytes_per_pos;
-                    done += chunk;
-                }
-            }
-            if batch_open {
-                vk.submit_and_wait()?;
-            }
-            phases.gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
-        }
-
-        self.pos = pos;
-        if !view.logits.is_empty() {
-            self.logits.copy_from_slice(view.logits);
-        } else {
-            self.logits.fill(0.0);
-        }
-        self.last_handoff_phases = phases;
-        Ok(Some(phases))
-    }
-
-    fn last_handoff_phases(&self) -> HandoffPhaseTimings {
-        self.last_handoff_phases
-    }
 }
 
 impl Drop for Gemma4VulkanSession {
@@ -3664,7 +2467,6 @@ impl Drop for Gemma4VulkanSession {
         if b6.buffer != 0 { vk.free_buffer(b6); }
         if let Some(b) = self.verify_io_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.mtp_kv_staging.take() { vk.free_host_buffer(b); }
-        if let Some(b) = join_host_staging(&mut self.pending_staging) { vk.free_host_buffer(b); }
         if let Some(b) = self.handoff_staging.take() { vk.free_host_buffer(b); }
     }
 }

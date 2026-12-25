@@ -17,7 +17,6 @@ mod sync;
 mod context;
 mod init;
 mod dispatch;
-mod kv;
 mod matmul;
 
 pub use ffi::*;

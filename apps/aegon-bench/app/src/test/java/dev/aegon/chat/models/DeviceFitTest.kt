@@ -60,14 +60,12 @@ class DeviceFitTest {
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.VULKAN))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.HEXAGON))
-    assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.HYBRID))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.MINICPM5_2B, PackProfile.Q4, ram6))
 
     val lfm3Drafter = requireNotNull(ModelCatalog.LFM3_1_7B.drafter)
     assertEquals(Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES, lfm3Drafter.runtimeBytesForBackend(Backend.VULKAN))
     assertEquals(Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES, lfm3Drafter.runtimeBytesForBackend(null))
     assertEquals(0L, lfm3Drafter.runtimeBytesForBackend(Backend.HEXAGON))
-    assertEquals(0L, lfm3Drafter.runtimeBytesForBackend(Backend.HYBRID))
 
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GEMMA_4_E4B, PackProfile.Q3_M, ram8))
   }
@@ -116,7 +114,7 @@ class DeviceFitTest {
   }
 
   @Test
-  fun granite8BIsVulkanOnlyAndDisallowsHexagonAndHybrid() {
+  fun granite8BIsVulkanOnlyAndDisallowsHexagon() {
     assertTrue(ModelCatalog.GRANITE_42_8B.vulkanOnly)
     assertTrue(ModelCatalog.isVulkanOnly("granite-4.2-8b-q4.aegon"))
     assertTrue(ModelCatalog.isVulkanOnly("granite-4.2-8b"))
@@ -124,13 +122,11 @@ class DeviceFitTest {
     assertFalse(ModelCatalog.isVulkanOnly("LFM3-1.7B-q4.aegon"))
 
     assertFalse(DeviceFit.supportsBackend(vulkanOnly = true, Backend.HEXAGON))
-    assertFalse(DeviceFit.supportsBackend(vulkanOnly = true, Backend.HYBRID))
     assertTrue(DeviceFit.supportsBackend(vulkanOnly = true, Backend.VULKAN))
     assertTrue(DeviceFit.supportsBackend(vulkanOnly = true, Backend.CPU))
     assertTrue(DeviceFit.supportsBackend(vulkanOnly = true, Backend.AUTO))
 
     assertEquals(Backend.VULKAN, DeviceFit.resolveChatBackend(vulkanOnly = true, Backend.HEXAGON))
-    assertEquals(Backend.VULKAN, DeviceFit.resolveChatBackend(vulkanOnly = true, Backend.HYBRID))
     assertEquals(Backend.VULKAN, DeviceFit.resolveChatBackend(vulkanOnly = true, Backend.AUTO))
     assertEquals(Backend.VULKAN, DeviceFit.resolveChatBackend(vulkanOnly = true, Backend.VULKAN))
     assertEquals(Backend.CPU, DeviceFit.resolveChatBackend(vulkanOnly = true, Backend.CPU))
@@ -185,7 +181,7 @@ class DeviceFitTest {
   }
 
   @Test
-  fun longContextEstimateUsesPerPresetKvBytesAndHybridMultiplier() {
+  fun longContextEstimateUsesPerPresetKvBytesAndBackendMultiplier() {
     assertEquals(163_840L, ModelCatalog.GRANITE_42_8B.kvBytesPerToken)
     assertEquals(81_920L, ModelCatalog.GRANITE_42_3B.kvBytesPerToken)
     assertEquals(43_008L, ModelCatalog.MINICPM5_2B.kvBytesPerToken)
@@ -216,11 +212,11 @@ class DeviceFitTest {
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram12, contextSize = 32768))
 
     val q4bUnknown = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = null, vulkanOnly = false)
-    val q4bHybrid = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = Backend.HYBRID, vulkanOnly = false)
+    val q4bAuto = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = Backend.AUTO, vulkanOnly = false)
     val q4bVulkan = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = Backend.VULKAN, vulkanOnly = false)
     val q4bHexagon = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = Backend.HEXAGON, vulkanOnly = false)
-    assertEquals(q4bHybrid, q4bUnknown)
-    assertTrue("Hybrid must exceed Vulkan", q4bHybrid > q4bVulkan)
+    assertEquals(q4bVulkan, q4bUnknown)
+    assertEquals(q4bVulkan, q4bAuto)
     assertTrue("Vulkan must exceed Hexagon Q8", q4bVulkan > q4bHexagon)
 
     assertEquals(
@@ -228,6 +224,6 @@ class DeviceFitTest {
       DeviceFit.extraContextBytes(32768, backend = Backend.VULKAN),
     )
 
-    assertTrue(DeviceFit.fitsInRam(ModelCatalog.QWEN_35_2B, PackProfile.Q3_M, ram12, contextSize = 32768, backend = Backend.HYBRID))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.QWEN_35_2B, PackProfile.Q3_M, ram12, contextSize = 32768, backend = Backend.AUTO))
   }
 }

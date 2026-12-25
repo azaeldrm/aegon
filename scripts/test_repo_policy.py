@@ -512,7 +512,7 @@ class Contracts(PolicyTest):
 
     def test_binding_mirrors(self):
         self.tampered("binding-mirrors", (
-            (self.SDK + self.KOTLIN + "Backend.kt", "HYBRID(4)", "HYBRID(5)", "Backend is"),
+            (self.SDK + self.KOTLIN + "Backend.kt", "VULKAN(3)", "VULKAN(4)", "Backend is"),
             (self.SDK + self.KOTLIN + "AegonStatus.kt", "ERR_IO(-2)", "ERR_IO(-3)", "AegonStatus is"),
             (self.SDK + self.KOTLIN + "AegonOptions.kt", "OFF(2)", "OFF(3)", "SpeculativeMode is"),
             (self.EXPO_NATIVE, "PACK_PROFILE_Q3_S = 2", "PACK_PROFILE_Q3_S = 3", "PACK_PROFILE_* is"),
@@ -558,7 +558,6 @@ class Contracts(PolicyTest):
             (softcap, "-20.0, 20.0", "-15.0, 15.0", "softcap formula"),
             (self.shader("vk_vis_attn_f16"), push, push + "\n    uint pad;", "must equal vk_vis_attn_f32"),
             (self.shader("vk_moe_topk"), "void main() {", "void main() {\n    subgroupAdd(1);", "subgroup operations"),
-            (self.shader("vk_kv_import_q8"), "void main() {", "void main() {\n    unpackHalf2x16(1u);", "not bit-exact"),
         ))
 
     def test_aegon_format(self):
@@ -599,8 +598,8 @@ class Contracts(PolicyTest):
         self.tampered("engine-rules", (
             ("crates/aegon-core/src/moe_ram_tier.rs", "const MADV_DONTNEED", "const MADV_PAGEOUT", "MADV_PAGEOUT"),
             (
-                "crates/aegon-abi/src/model.rs", "| ModelInner::Qwen35Hybrid(_)",
-                "| ModelInner::Qwen35Hybrid(_) | ModelInner::Qwen4MoeCpu(_)", "Qwen4MoeCpu",
+                "crates/aegon-abi/src/model.rs", "| ModelInner::Qwen35Vulkan(_)",
+                "| ModelInner::Qwen35Vulkan(_) | ModelInner::Qwen4MoeCpu(_)", "Qwen4MoeCpu",
             ),
         ))
 

@@ -566,7 +566,6 @@ impl RefWriter {
         for layer in &st.layers {
             match layer {
                 LayerState::None => self.write_u8(0),
-                LayerState::KvQ8(_) => panic!("stored CPU references use FP16 KV"),
                 LayerState::Kv(kv) => {
                     self.write_u8(1);
                     self.write_usize(kv.n_kv);

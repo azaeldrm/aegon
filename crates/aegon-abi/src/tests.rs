@@ -759,14 +759,17 @@ fn build_tiny_qwen35_vision_aegon(path: &Path) {
 }
 
 #[test]
-fn staged_hybrid_reports_no_vision_and_rejects_multimodal_before_encoding() {
-    let path = tmp_file("staged_vision_gate.aegon");
-    build_tiny_qwen35_vision_aegon(&path);
+fn non_vision_model_reports_no_vision_and_rejects_multimodal_before_encoding() {
+    let vision_path = tmp_file("non_vision_gate_vw.aegon");
+    let dory_path = tmp_file("non_vision_gate_dory2.aegon");
+    build_tiny_qwen35_vision_aegon(&vision_path);
+    abi_tests::build_mock_hexagon_dory2_pack(&dory_path, 5);
 
-    let ws = WeightSource::open(&path).unwrap();
-    let vw = VisionWeights::from_model(&ws).unwrap().expect("embedded vision weights");
-    let staged_model = Qwen35StagedHybridModel::load_qwen35(ws, String::new(), 64).unwrap();
-    let model_inner = ModelInner::Qwen35StagedHybrid(Arc::new(staged_model));
+    let vw_ws = WeightSource::open(&vision_path).unwrap();
+    let vw = VisionWeights::from_model(&vw_ws).unwrap().expect("embedded vision weights");
+    let dory_ws = WeightSource::open(&dory_path).unwrap();
+    let dory_model = Dory2CpuModel::load(dory_ws).unwrap();
+    let model_inner = ModelInner::Dory2Cpu(Arc::new(dory_model));
     assert!(!model_inner.supports_vision());
 
     let vision_for_model = if model_inner.supports_vision() {
@@ -776,10 +779,10 @@ fn staged_hybrid_reports_no_vision_and_rejects_multimodal_before_encoding() {
     };
     let aegon_model = AegonModel {
         inner: model_inner,
-        model_path: path.clone(),
+        model_path: dory_path.clone(),
         vision: vision_for_model,
         num_threads: 1,
-        active_backend: AegonBackend::Hybrid,
+        active_backend: AegonBackend::Cpu,
         loaded_max_ctx: Some(64),
         speculative_enabled: true,
     };
@@ -822,7 +825,8 @@ fn staged_hybrid_reports_no_vision_and_rejects_multimodal_before_encoding() {
     assert_eq!(vs.load_ms, 0.0);
 
     unsafe { aegon_session_destroy(s_ptr) };
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&vision_path);
+    let _ = std::fs::remove_file(&dory_path);
 }
 
 #[test]
@@ -1332,7 +1336,7 @@ fn draft_model_detach_error_isolation_and_dspark_to_qwen35_switch() {
 
 #[test]
 fn ffi_rejects_invalid_enum_values_negative_tokens_and_oversized_slices() {
-    for bad_backend in [-1 as c_int, 5, 999, c_int::MIN, c_int::MAX] {
+    for bad_backend in [-1 as c_int, 4, 5, 999, c_int::MIN, c_int::MAX] {
         let raw = RawAegonEngineOpts {
             backend: bad_backend,
             num_threads: 1,
@@ -1660,10 +1664,10 @@ fn cpu_only_build_resolves_auto_to_cpu_and_rejects_accelerators() {
     use AegonBackend::*;
     assert_eq!(resolve_build_backend(Auto, true), Ok(Cpu));
     assert_eq!(resolve_build_backend(Cpu, true), Ok(Cpu));
-    for b in [Hexagon, Vulkan, Hybrid] {
+    for b in [Hexagon, Vulkan] {
         assert!(resolve_build_backend(b, true).unwrap_err().contains("CPU only"));
     }
-    for b in [Auto, Cpu, Hexagon, Vulkan, Hybrid] {
+    for b in [Auto, Cpu, Hexagon, Vulkan] {
         assert_eq!(resolve_build_backend(b, false), Ok(b));
     }
 }
@@ -1697,7 +1701,6 @@ fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
     };
 
     let eng_hex = make_eng(AegonBackend::Hexagon, 0);
-    let eng_hyb = make_eng(AegonBackend::Hybrid, 0);
     let eng_vk = make_eng(AegonBackend::Vulkan, 0);
     let eng_cpu = make_eng(AegonBackend::Cpu, 0);
     let eng_auto = make_eng(AegonBackend::Auto, 0);
@@ -1731,13 +1734,6 @@ fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
     );
     assert_eq!(hex_max, 32768);
 
-    let mut hyb_max: u32 = 0;
-    assert_eq!(
-        unsafe { aegon_model_max_context(eng_hyb, c_with.as_ptr(), &mut hyb_max) },
-        AegonStatus::Ok
-    );
-    assert_eq!(hyb_max, hex_max);
-
     for eng in [eng_vk, eng_cpu, eng_auto] {
         let mut declared: u32 = 0;
         assert_eq!(
@@ -1756,16 +1752,14 @@ fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
         assert_eq!(declared, 0);
     }
 
-    for eng in [eng_hex, eng_hyb] {
-        let mut lim: u32 = 123;
-        assert_eq!(
-            unsafe { aegon_model_max_context(eng, c_unsup.as_ptr(), &mut lim) },
-            AegonStatus::ErrBackend
-        );
-        assert_eq!(lim, 0);
-        let err = unsafe { CStr::from_ptr(aegon_last_error()) }.to_string_lossy();
-        assert!(!err.is_empty());
-    }
+    let mut lim: u32 = 123;
+    assert_eq!(
+        unsafe { aegon_model_max_context(eng_hex, c_unsup.as_ptr(), &mut lim) },
+        AegonStatus::ErrBackend
+    );
+    assert_eq!(lim, 0);
+    let err = unsafe { CStr::from_ptr(aegon_last_error()) }.to_string_lossy();
+    assert!(!err.is_empty());
 
     let eng_hex_over = make_eng(AegonBackend::Hexagon, 65536);
     let mut model = std::ptr::null_mut();
@@ -1778,22 +1772,12 @@ fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
     assert!(err.contains("65536"), "error should name requested ctx: {err}");
     assert!(err.contains("32768"), "error should name model limit: {err}");
 
-    let eng_hyb_over = make_eng(AegonBackend::Hybrid, 65536);
-    assert_eq!(
-        unsafe { aegon_model_load(eng_hyb_over, c_with.as_ptr(), &mut model) },
-        AegonStatus::ErrBackend
-    );
-    let err_hyb = unsafe { CStr::from_ptr(aegon_last_error()) }.to_string_lossy().into_owned();
-    assert!(err_hyb.contains("65536") && err_hyb.contains("32768"), "err={err_hyb}");
-
     unsafe {
         aegon_engine_destroy(eng_hex);
-        aegon_engine_destroy(eng_hyb);
         aegon_engine_destroy(eng_vk);
         aegon_engine_destroy(eng_cpu);
         aegon_engine_destroy(eng_auto);
         aegon_engine_destroy(eng_hex_over);
-        aegon_engine_destroy(eng_hyb_over);
     }
     let _ = std::fs::remove_file(&with_max);
     let _ = std::fs::remove_file(&without_max);
@@ -1845,13 +1829,13 @@ fn session_max_ctx_clamps_to_loaded_model_and_reports_via_aegon_session_max_cont
     }
 
     let ws = WeightSource::open(&path).unwrap();
-    let staged = Qwen35StagedHybridModel::load_qwen35(ws, String::new(), 64).unwrap();
+    let cpu_loaded = Qwen35CpuModel::load(ws).unwrap();
     let fixed_model = AegonModel {
-        inner: ModelInner::Qwen35StagedHybrid(Arc::new(staged)),
+        inner: ModelInner::Qwen35Cpu(Arc::new(cpu_loaded)),
         model_path: path.clone(),
         vision: None,
         num_threads: 1,
-        active_backend: AegonBackend::Hybrid,
+        active_backend: AegonBackend::Cpu,
         loaded_max_ctx: Some(64),
         speculative_enabled: true,
     };

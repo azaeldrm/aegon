@@ -772,7 +772,7 @@ JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCreateEngin
     jint max_context_len,
     jint speculative_mode
 ) {
-    if (backend < AEGON_BACKEND_AUTO || backend > AEGON_BACKEND_HYBRID) {
+    if (backend < AEGON_BACKEND_AUTO || backend > AEGON_BACKEND_VULKAN) {
         throw_invalid_arg(env, "Invalid aegon_backend_t value");
         return 0;
     }

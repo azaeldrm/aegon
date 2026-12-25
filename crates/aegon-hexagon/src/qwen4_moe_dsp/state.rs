@@ -240,46 +240,6 @@ pub fn import_qwen4_moe_state_into_bytes(
                     ));
                 }
             }
-            (Qwen4MoeHexLayerOff::FullAttn { .. }, LayerState::KvQ8(kv)) => {
-                if layout.format != KvFormat::Q8G32 {
-                    return Err(format!(
-                        "handoff layer {l}: LayerState::KvQ8 rejected because target KV format is {:?}",
-                        layout.format
-                    ));
-                }
-                if kv.n_kv != layout.n_kv || kv.head_dim != layout.head_dim {
-                    return Err(format!(
-                        "handoff layer {l}: q8 kv shape mismatch (got n_kv={} hd={}, expected n_kv={} hd={})",
-                        kv.n_kv, kv.head_dim, layout.n_kv, layout.head_dim
-                    ));
-                }
-                if kv.sliding {
-                    return Err(format!(
-                        "handoff layer {l}: Qwen4 MoE full-attention layer must be linear (sliding == false)"
-                    ));
-                }
-                if st.pos > kv.cap {
-                    return Err(format!(
-                        "handoff layer {l}: pos {} exceeds kv.cap {}",
-                        st.pos, kv.cap
-                    ));
-                }
-                let expected = kv.n_kv * kv.cap * kv.head_dim;
-                let sc_expected = expected / 32;
-                if kv.k.len() != expected
-                    || kv.v.len() != expected
-                    || kv.k_sc.len() != sc_expected
-                    || kv.v_sc.len() != sc_expected
-                {
-                    return Err(format!(
-                        "handoff layer {l}: q8 kv buffer len mismatch (k={}, v={}, k_sc={}, v_sc={}, expected=({expected},{sc_expected}))",
-                        kv.k.len(),
-                        kv.v.len(),
-                        kv.k_sc.len(),
-                        kv.v_sc.len()
-                    ));
-                }
-            }
             (Qwen4MoeHexLayerOff::DeltaNet { .. }, LayerState::Recurrent(r)) => {
                 if r.conv.len() != layout.conv_len || r.s.len() != layout.s_len {
                     return Err(format!(
@@ -342,12 +302,6 @@ pub fn import_qwen4_moe_state_into_bytes(
             src_cap: usize,
             dst_bytes: &'a mut [u8],
         },
-        KvQ8FromQ8 {
-            src_q: &'a [u8],
-            src_sc: &'a [u16],
-            src_cap: usize,
-            dst_bytes: &'a mut [u8],
-        },
         DeltaNet {
             conv_src: &'a [f32],
             s_src: &'a [f32],
@@ -398,28 +352,6 @@ pub fn import_qwen4_moe_state_into_bytes(
                     }
                 }
             }
-            (Qwen4MoeHexLayerOff::FullAttn { k_off, v_off }, LayerState::KvQ8(kv)) => {
-                let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
-                let (k_dst, after_k) = after_pad1.split_at_mut(kv_bytes);
-                let (_, after_pad2) = after_k.split_at_mut(*v_off - (*k_off + kv_bytes));
-                let (v_dst, tail) = after_pad2.split_at_mut(kv_bytes);
-                rest = tail;
-                cursor = *v_off + kv_bytes;
-                if pos > 0 {
-                    jobs.push(Job::KvQ8FromQ8 {
-                        src_q: &kv.k,
-                        src_sc: &kv.k_sc,
-                        src_cap: kv.cap,
-                        dst_bytes: k_dst,
-                    });
-                    jobs.push(Job::KvQ8FromQ8 {
-                        src_q: &kv.v,
-                        src_sc: &kv.v_sc,
-                        src_cap: kv.cap,
-                        dst_bytes: v_dst,
-                    });
-                }
-            }
             (Qwen4MoeHexLayerOff::DeltaNet { conv_off, s_off }, LayerState::Recurrent(r)) => {
                 let (_, after_pad1) = rest.split_at_mut(*conv_off - cursor);
                 let (conv_dst, after_conv) = after_pad1.split_at_mut(conv_bytes);
@@ -463,16 +395,6 @@ pub fn import_qwen4_moe_state_into_bytes(
             dst_bytes,
         } => {
             quantize_f16_to_hex_q8_buf(src, n_kv, hd, src_cap, false, dst_cap, false, pos, dst_bytes);
-        }
-        Job::KvQ8FromQ8 {
-            src_q,
-            src_sc,
-            src_cap,
-            dst_bytes,
-        } => {
-            copy_q8g32_u16sc_to_hex_buf(
-                src_q, src_sc, n_kv, hd, src_cap, false, dst_cap, false, pos, dst_bytes,
-            );
         }
         Job::DeltaNet {
             conv_src,
@@ -723,228 +645,6 @@ pub fn export_qwen4_moe_state_from_bytes(
             conv_dst,
             s_dst,
         } => {
-            copy_le_bytes_to_f32(conv_src, conv_dst);
-            copy_le_bytes_to_f32(s_src, s_dst);
-        }
-    };
-
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(jobs.len().max(1));
-    if n_threads <= 1 {
-        for job in jobs {
-            run_job(job);
-        }
-    } else {
-        let queue = Mutex::new(jobs);
-        std::thread::scope(|s| {
-            for _ in 0..n_threads {
-                s.spawn(|| {
-                    while let Some(job) = queue.lock().unwrap().pop() {
-                        run_job(job);
-                    }
-                });
-            }
-        });
-    }
-
-    if layout.has_ple {
-        let ple = ple_state.unwrap();
-        let LayerState::Recurrent(r) = &mut out.layers[layout.layers.len()] else {
-            unreachable!();
-        };
-        let hc_hs = layout.ple_hc_hs;
-        let st_len = ple.state_len;
-        for i in 0..st_len {
-            let src_row = (ple.ring_pos + i) % st_len;
-            r.conv[i * hc_hs..(i + 1) * hc_hs]
-                .copy_from_slice(&ple.conv_hist[src_row * hc_hs..(src_row + 1) * hc_hs]);
-        }
-        r.s.copy_from_slice(&encode_u32_pair_as_f32s(ple.prev_tokens));
-    }
-
-    out.logits.clear();
-    out.logits.extend_from_slice(logits);
-    Ok(())
-}
-
-pub fn export_qwen4_moe_state_q8_from_bytes(
-    layout: &Qwen4MoeHexStateLayout,
-    state_bytes: &[u8],
-    ple_state: Option<&Qwen4MoePleState>,
-    pos: usize,
-    logits: &[f32],
-    out: &mut HandoffState,
-) -> Result<(), String> {
-    if layout.format != KvFormat::Q8G32 {
-        return Err(format!(
-            "qwen4 moe hexagon q8 export: layout format is {:?}, expected Q8G32",
-            layout.format
-        ));
-    }
-    if state_bytes.len() < layout.total_bytes {
-        return Err(format!(
-            "Hexagon Qwen4 MoE state buffer too small: {} < {}",
-            state_bytes.len(),
-            layout.total_bytes
-        ));
-    }
-    if pos > layout.kv_capacity {
-        return Err(format!(
-            "pos {} exceeds Hexagon kv_capacity {}",
-            pos, layout.kv_capacity
-        ));
-    }
-    if !logits.is_empty() && logits.len() != layout.vocab_size {
-        return Err(format!(
-            "logits len mismatch: expected 0 or {}, got {}",
-            layout.vocab_size,
-            logits.len()
-        ));
-    }
-    let expected_ple_conv = layout.ple_state_len * layout.ple_hc_hs;
-    if layout.has_ple {
-        let Some(ple) = ple_state else {
-            return Err("missing PLE state for Qwen4 MoE config with ple_layers".into());
-        };
-        if ple.state_len != layout.ple_state_len || ple.conv_hist.len() != expected_ple_conv {
-            return Err(format!(
-                "PLE state shape mismatch: got state_len={} conv_len={}, expected state_len={} conv_len={}",
-                ple.state_len,
-                ple.conv_hist.len(),
-                layout.ple_state_len,
-                expected_ple_conv
-            ));
-        }
-        if ple.state_len > 0 && ple.ring_pos >= ple.state_len {
-            return Err(format!(
-                "PLE ring_pos {} out of bounds for state_len {}",
-                ple.ring_pos, ple.state_len
-            ));
-        }
-    }
-
-    let n_kv = layout.n_kv;
-    let hd = layout.head_dim;
-    let cap = layout.kv_capacity;
-    let kv_bytes = layout.kv_tensor_bytes();
-    let conv_bytes = layout.conv_len * 4;
-    let s_bytes = layout.s_len * 4;
-    let total_slots = layout.expected_handoff_slots();
-
-    out.arch.clear();
-    out.arch.push_str(QWEN4_MOE_HANDOFF_ARCH);
-    out.pos = pos;
-
-    if out.layers.len() != total_slots {
-        out.layers.clear();
-        out.layers.reserve(total_slots);
-        for off in &layout.layers {
-            match off {
-                Qwen4MoeHexLayerOff::FullAttn { .. } => {
-                    out.layers.push(LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, cap, false)));
-                }
-                Qwen4MoeHexLayerOff::DeltaNet { .. } => {
-                    out.layers.push(LayerState::Recurrent(RecurrentLayerState {
-                        conv: vec![0.0; layout.conv_len],
-                        s: vec![0.0; layout.s_len],
-                    }));
-                }
-            }
-        }
-        if layout.has_ple {
-            out.layers.push(LayerState::Recurrent(RecurrentLayerState {
-                conv: vec![0.0; expected_ple_conv],
-                s: vec![0.0; 4],
-            }));
-        }
-    } else {
-        for (off, slot) in layout.layers.iter().zip(out.layers.iter_mut()) {
-            match off {
-                Qwen4MoeHexLayerOff::FullAttn { .. } => match slot {
-                    LayerState::KvQ8(kv) => kv.reshape(n_kv, hd, cap, false),
-                    _ => *slot = LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, cap, false)),
-                },
-                Qwen4MoeHexLayerOff::DeltaNet { .. } => match slot {
-                    LayerState::Recurrent(r) => {
-                        r.conv.resize(layout.conv_len, 0.0);
-                        r.s.resize(layout.s_len, 0.0);
-                    }
-                    _ => {
-                        *slot = LayerState::Recurrent(RecurrentLayerState {
-                            conv: vec![0.0; layout.conv_len],
-                            s: vec![0.0; layout.s_len],
-                        });
-                    }
-                },
-            }
-        }
-        if layout.has_ple {
-            let slot = &mut out.layers[layout.layers.len()];
-            match slot {
-                LayerState::Recurrent(r) => {
-                    r.conv.resize(expected_ple_conv, 0.0);
-                    r.s.resize(4, 0.0);
-                }
-                _ => {
-                    *slot = LayerState::Recurrent(RecurrentLayerState {
-                        conv: vec![0.0; expected_ple_conv],
-                        s: vec![0.0; 4],
-                    });
-                }
-            }
-        }
-    }
-
-    enum Job<'a> {
-        KvQ8 {
-            src_bytes: &'a [u8],
-            dst_q: &'a mut [u8],
-            dst_sc: &'a mut [u16],
-        },
-        DeltaNet {
-            conv_src: &'a [u8],
-            s_src: &'a [u8],
-            conv_dst: &'a mut [f32],
-            s_dst: &'a mut [f32],
-        },
-    }
-
-    let mut jobs: Vec<Job<'_>> = Vec::with_capacity(layout.layers.len() * 2);
-    for (off, slot) in layout.layers.iter().zip(out.layers.iter_mut()) {
-        match (off, slot) {
-            (Qwen4MoeHexLayerOff::FullAttn { k_off, v_off }, LayerState::KvQ8(kv)) => {
-                if pos > 0 {
-                    jobs.push(Job::KvQ8 {
-                        src_bytes: &state_bytes[*k_off..*k_off + kv_bytes],
-                        dst_q: &mut kv.k,
-                        dst_sc: &mut kv.k_sc,
-                    });
-                    jobs.push(Job::KvQ8 {
-                        src_bytes: &state_bytes[*v_off..*v_off + kv_bytes],
-                        dst_q: &mut kv.v,
-                        dst_sc: &mut kv.v_sc,
-                    });
-                }
-            }
-            (Qwen4MoeHexLayerOff::DeltaNet { conv_off, s_off }, LayerState::Recurrent(r)) => {
-                jobs.push(Job::DeltaNet {
-                    conv_src: &state_bytes[*conv_off..*conv_off + conv_bytes],
-                    s_src: &state_bytes[*s_off..*s_off + s_bytes],
-                    conv_dst: &mut r.conv,
-                    s_dst: &mut r.s,
-                });
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    let run_job = |job: Job<'_>| match job {
-        Job::KvQ8 { src_bytes, dst_q, dst_sc } => {
-            export_hex_q8_buf_to_planes(src_bytes, n_kv, hd, cap, false, pos, dst_q, dst_sc);
-        }
-        Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
             copy_le_bytes_to_f32(conv_src, conv_dst);
             copy_le_bytes_to_f32(s_src, s_dst);
         }

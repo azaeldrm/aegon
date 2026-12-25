@@ -4,17 +4,12 @@ pub(super) enum ModelInner {
     Gemma4Cpu(Arc<Gemma4CpuModel>),
     Gemma4Hexagon(Arc<Gemma4HexagonModel>),
     Gemma4Vulkan(Arc<Gemma4VulkanModel>),
-    Gemma4Hybrid(HybridModelSlot<Gemma4VulkanModel, Gemma4HexagonModel>),
-    Gemma4StagedHybrid(Arc<Gemma4StagedHybridModel>),
     Qwen35Cpu(Arc<Qwen35CpuModel>),
     Qwen35Hexagon(Arc<Qwen35HexagonModel>),
     Qwen35Vulkan(Arc<Qwen35VulkanModel>),
-    Qwen35Hybrid(HybridModelSlot<Qwen35VulkanModel, Qwen35HexagonModel>),
-    Qwen35StagedHybrid(Arc<Qwen35StagedHybridModel>),
     Qwen4MoeCpu(Arc<Qwen4MoeCpuModel>),
     Qwen4MoeHexagon(Arc<Qwen4MoeHexagonModel>),
     Qwen4MoeVulkan(Arc<Qwen4MoeVulkanModel>),
-    Qwen4MoeHybrid(Arc<Qwen4MoeHybridModel>),
     Dory2Cpu(Arc<Dory2CpuModel>),
     Dory2Hexagon(Arc<Dory2HexagonModel>),
     Dory2Vulkan(Arc<Dory2VulkanModel>),
@@ -27,11 +22,9 @@ impl ModelInner {
             ModelInner::Gemma4Cpu(_)
                 | ModelInner::Gemma4Hexagon(_)
                 | ModelInner::Gemma4Vulkan(_)
-                | ModelInner::Gemma4Hybrid(_)
                 | ModelInner::Qwen35Cpu(_)
                 | ModelInner::Qwen35Hexagon(_)
                 | ModelInner::Qwen35Vulkan(_)
-                | ModelInner::Qwen35Hybrid(_)
         )
     }
 
@@ -44,15 +37,10 @@ impl ModelInner {
             ModelInner::Gemma4Vulkan(m) => VisionDevice::Vulkan(Some(Arc::clone(&m.vk))),
             ModelInner::Qwen35Vulkan(m) => VisionDevice::Vulkan(Some(Arc::clone(&m.vk))),
             ModelInner::Dory2Vulkan(m) => VisionDevice::Vulkan(Some(Arc::clone(&m.vk))),
-            ModelInner::Gemma4Hybrid(p) => VisionDevice::Vulkan(p.acquire_prefill().map(|m| Arc::clone(&m.vk))),
-            ModelInner::Qwen35Hybrid(p) => VisionDevice::Vulkan(p.acquire_prefill().map(|m| Arc::clone(&m.vk))),
             ModelInner::Gemma4Hexagon(_)
-            | ModelInner::Gemma4StagedHybrid(_)
             | ModelInner::Qwen35Hexagon(_)
-            | ModelInner::Qwen35StagedHybrid(_)
             | ModelInner::Qwen4MoeHexagon(_)
             | ModelInner::Qwen4MoeVulkan(_)
-            | ModelInner::Qwen4MoeHybrid(_)
             | ModelInner::Dory2Hexagon(_) => VisionDevice::Vulkan(None),
         }
     }
@@ -62,17 +50,12 @@ impl ModelInner {
             ModelInner::Gemma4Cpu(m) => &m.tokenizer,
             ModelInner::Gemma4Hexagon(m) => &m.tokenizer,
             ModelInner::Gemma4Vulkan(m) => &m.tokenizer,
-            ModelInner::Gemma4Hybrid(p) => &p.decode.tokenizer,
-            ModelInner::Gemma4StagedHybrid(m) => &m.tokenizer,
             ModelInner::Qwen35Cpu(m) => &m.tokenizer,
             ModelInner::Qwen35Hexagon(m) => &m.tokenizer,
             ModelInner::Qwen35Vulkan(m) => &m.tokenizer,
-            ModelInner::Qwen35Hybrid(p) => &p.decode.tokenizer,
-            ModelInner::Qwen35StagedHybrid(m) => &m.tokenizer,
             ModelInner::Qwen4MoeCpu(m) => &m.tokenizer,
             ModelInner::Qwen4MoeHexagon(m) => &m.tokenizer,
             ModelInner::Qwen4MoeVulkan(m) => &m.tokenizer,
-            ModelInner::Qwen4MoeHybrid(m) => &m.tokenizer,
             ModelInner::Dory2Cpu(m) => &m.tokenizer,
             ModelInner::Dory2Hexagon(m) => &m.tokenizer,
             ModelInner::Dory2Vulkan(m) => &m.tokenizer,
@@ -202,57 +185,6 @@ unsafe fn aegon_model_load_inner(
                 Ok(m) => (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
-            AegonBackend::Hybrid => {
-                let hybrid_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
-                    Ok(c) => c,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                let hex_pinned = match planned_gemma4_hexagon_bytes(&weights, hybrid_max_ctx) {
-                    Ok(b) => b,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                let vk_pinned = if aegon_vulkan::vk_device_shares_system_ram() {
-                    match aegon_vulkan::planned_gemma4_vulkan_bytes(&weights, hybrid_max_ctx) {
-                        Ok(b) => b,
-                        Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                    }
-                } else {
-                    0
-                };
-                let mode = match choose_hybrid_mode_live(
-                    false,
-                    vk_pinned,
-                    hex_pinned,
-                    Some("try --backend hexagon"),
-                ) {
-                    Ok(m) => m,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                match mode {
-                    HybridMode::Simultaneous => {
-                        let hm = match Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hybrid_max_ctx) {
-                            Ok(m) => Arc::new(m),
-                            Err(e) => { set_last_error(format!("hybrid hexagon load failed: {e}")); return AegonStatus::ErrBackend; }
-                        };
-                        let vm = match with_vk_cache_path(vk_cache, || Gemma4VulkanModel::load(weights, hybrid_max_ctx)) {
-                            Ok(m) => Arc::new(m),
-                            Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
-                        };
-                        (ModelInner::Gemma4Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid, Some(hybrid_max_ctx))
-                    }
-                    HybridMode::Staged => {
-                        match Gemma4StagedHybridModel::load_gemma4_with_vk_cache(
-                            weights,
-                            eng.dsp_lib_dir.clone(),
-                            hybrid_max_ctx,
-                            eng.vk_cache_path.clone(),
-                        ) {
-                            Ok(m) => (ModelInner::Gemma4StagedHybrid(Arc::new(m)), AegonBackend::Hybrid, Some(hybrid_max_ctx)),
-                            Err(e) => { set_last_error(format!("hybrid staged load failed: {e}")); return AegonStatus::ErrBackend; }
-                        }
-                    }
-                }
-            }
             AegonBackend::Auto => {
                 let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
                     Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
@@ -294,70 +226,6 @@ unsafe fn aegon_model_load_inner(
                 Ok(m) => (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
-            AegonBackend::Hybrid => {
-                let cfg = match weights.load_qwen35_runtime_config() {
-                    Ok(c) => c,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
-                };
-                let is_moe = cfg
-                    .moe
-                    .as_ref()
-                    .is_some_and(|m| m.first_moe_layer < cfg.num_hidden_layers);
-                let hybrid_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
-                    Ok(c) => c,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                let hex_pinned = match planned_qwen35_hexagon_bytes(&weights, hybrid_max_ctx) {
-                    Ok(b) => b,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                let vk_pinned = if aegon_vulkan::vk_device_shares_system_ram() {
-                    let plan = match aegon_vulkan::plan_qwen35_vulkan_budget(&weights, hybrid_max_ctx) {
-                        Ok(p) => p,
-                        Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                    };
-                    if let Some(refusal) = plan.refusal {
-                        set_last_error(refusal);
-                        return AegonStatus::ErrBackend;
-                    }
-                    plan.total_planned_bytes
-                } else {
-                    0
-                };
-                let mode = match choose_hybrid_mode_live(
-                    is_moe,
-                    vk_pinned,
-                    hex_pinned,
-                    Some("try --backend hexagon"),
-                ) {
-                    Ok(m) => m,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                match mode {
-                    HybridMode::Simultaneous => {
-                        let hm = match Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hybrid_max_ctx) {
-                            Ok(m) => Arc::new(m),
-                            Err(e) => { set_last_error(format!("hybrid hexagon load failed: {e}")); return AegonStatus::ErrBackend; }
-                        };
-                        let vm = match with_vk_cache_path(vk_cache, || Qwen35VulkanModel::load(weights, hybrid_max_ctx)) {
-                            Ok(m) => Arc::new(m),
-                            Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
-                        };
-                        (ModelInner::Qwen35Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid, Some(hybrid_max_ctx))
-                    }
-                    HybridMode::Staged => {
-                        match Qwen35StagedHybridModel::load_qwen35_with_vk_cache(
-                            weights,
-                            eng.dsp_lib_dir.clone(),
-                            hybrid_max_ctx,
-                            eng.vk_cache_path.clone(),
-                        ) {
-                            Ok(m) => (ModelInner::Qwen35StagedHybrid(Arc::new(m)), AegonBackend::Hybrid, Some(hybrid_max_ctx)),
-                            Err(e) => { set_last_error(format!("hybrid staged load failed: {e}")); return AegonStatus::ErrBackend; }
-                        }
-                    }
-                }
-            }
             AegonBackend::Auto => {
                 let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
                     Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
@@ -399,42 +267,6 @@ unsafe fn aegon_model_load_inner(
                 Ok(m) => (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
-            AegonBackend::Hybrid => {
-                let hybrid_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
-                    Ok(c) => c,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                let hex_pinned = match planned_qwen4_moe_hexagon_bytes(&weights, hybrid_max_ctx) {
-                    Ok(b) => b,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                let vk_pinned = if aegon_vulkan::vk_device_shares_system_ram() {
-                    match aegon_vulkan::planned_qwen4_moe_vulkan_bytes(&weights, hybrid_max_ctx) {
-                        Ok(b) => b,
-                        Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                    }
-                } else {
-                    0
-                };
-                if let Err(e) = choose_hybrid_mode_live(
-                    true,
-                    vk_pinned,
-                    hex_pinned,
-                    Some("try --backend hexagon"),
-                ) {
-                    set_last_error(e);
-                    return AegonStatus::ErrBackend;
-                }
-                match Qwen4MoeHybridModel::load_qwen4_moe_with_vk_cache(
-                    weights,
-                    eng.dsp_lib_dir.clone(),
-                    hybrid_max_ctx,
-                    eng.vk_cache_path.clone(),
-                ) {
-                    Ok(m) => (ModelInner::Qwen4MoeHybrid(Arc::new(m)), AegonBackend::Hybrid, Some(hybrid_max_ctx)),
-                    Err(e) => { set_last_error(format!("hybrid moe model load failed: {e}")); return AegonStatus::ErrBackend; }
-                }
-            }
             AegonBackend::Auto => {
                 let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
                     Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
@@ -471,10 +303,6 @@ unsafe fn aegon_model_load_inner(
                     Ok(m) => (ModelInner::Dory2Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_max_ctx)),
                     Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
                 }
-            }
-            AegonBackend::Hybrid => {
-                set_last_error("Dory2 Hybrid backend is not supported yet");
-                return AegonStatus::ErrBackend;
             }
             AegonBackend::Vulkan => {
                 if aegon_vulkan::vk_device_shares_system_ram() {
@@ -598,12 +426,7 @@ unsafe fn aegon_model_max_context_inner(
     };
 
     match eng.backend {
-        AegonBackend::Hexagon | AegonBackend::Hybrid => {
-            if eng.backend == AegonBackend::Hybrid && weights.arch() == ModelArch::Dory2 {
-                set_last_error("Dory2 Hybrid backend is not supported yet");
-                unsafe { *out_max_context = 0 };
-                return AegonStatus::ErrBackend;
-            }
+        AegonBackend::Hexagon => {
             match hexagon_model_limit_and_moe(&weights) {
                 Ok((limit, _)) if limit > 0 => {
                     unsafe { *out_max_context = limit.min(u32::MAX as usize) as u32 };

@@ -325,7 +325,7 @@ private fun ColumnScope.NewTest(
       if (processors.isEmpty()) {
         "Choose at least one processor."
       } else if (selected?.vulkanOnly == true) {
-        "This model runs on Vulkan GPU only — Hexagon and Hybrid are disabled because its weights do not fit the NPU."
+        "This model runs on Vulkan GPU only — Hexagon is disabled because its weights do not fit the NPU."
       } else {
         "Same prompt on each processor. Aegon lets the phone cool in between, so the numbers can be compared."
       },
@@ -388,7 +388,6 @@ internal val BenchProcessor.icon: Int
   get() = when (this) {
     BenchProcessor.HEXAGON -> R.drawable.ic_backend_hexagon
     BenchProcessor.VULKAN -> R.drawable.ic_backend_vulkan
-    BenchProcessor.HYBRID -> R.drawable.ic_backend_hybrid
     BenchProcessor.CPU -> R.drawable.ic_backend_cpu
   }
 

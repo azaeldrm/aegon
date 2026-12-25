@@ -19,7 +19,6 @@ object BenchPlan {
 enum class BenchProcessor(val id: String, val backend: Backend, val label: String, val hint: String) {
   HEXAGON("hexagon", Backend.HEXAGON, "HEXAGON", "NPU"),
   VULKAN("vulkan", Backend.VULKAN, "VULKAN", "GPU"),
-  HYBRID("hybrid", Backend.HYBRID, "HYBRID", "GPU + NPU"),
   CPU("cpu", Backend.CPU, "CPU", "slowest"),
   ;
 
@@ -27,7 +26,7 @@ enum class BenchProcessor(val id: String, val backend: Backend, val label: Strin
     get() = if (this == CPU) "CPU" else label.lowercase().replaceFirstChar { it.uppercase() }
 
   companion object {
-    val DEFAULT = setOf(HEXAGON, VULKAN, HYBRID)
+    val DEFAULT = setOf(HEXAGON, VULKAN)
     fun byId(id: String): BenchProcessor? = entries.firstOrNull { it.id == id }
   }
 }
@@ -101,8 +100,4 @@ data class BenchRun(
 
   fun with(processor: BenchProcessor, result: BenchResult) =
     copy(entries = entries.map { if (it.processor == processor) it.copy(result = result) else it })
-
-  val hybridLoadsWhileReading: Boolean
-    get() = modelName.startsWith("qwen4", ignoreCase = true) && ModelNaming.badge(modelName) == "MoE" &&
-      entries.any { it.processor == BenchProcessor.HYBRID && it.result is BenchResult.Done }
 }

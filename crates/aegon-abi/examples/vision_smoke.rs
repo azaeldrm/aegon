@@ -3,7 +3,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use aegon::hybrid::{HybridBackendSession, HybridConfig, HybridSession};
 use aegon_core::config::ModelArch;
 use aegon_core::quant::f32_to_f16;
 use aegon_core::tokenizer::AegonTokenizer;
@@ -69,31 +68,29 @@ trait Chat {
     fn step(&mut self, token: u32) -> Result<u32, String>;
 }
 
-struct Single<S>(S);
-
-impl<S: HybridBackendSession> Chat for Single<S> {
-    fn prefill(&mut self, spans: &[PrefillSpan<'_>]) -> Result<u32, String> {
-        self.0.prefill_spans(spans)?;
-        Ok(argmax(self.0.logits()))
-    }
-    fn step(&mut self, token: u32) -> Result<u32, String> {
-        self.0.forward_token(token, true)?;
-        Ok(argmax(self.0.logits()))
-    }
+macro_rules! impl_chat {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl Chat for $t {
+                fn prefill(&mut self, spans: &[PrefillSpan<'_>]) -> Result<u32, String> {
+                    self.prefill_spans(spans)?;
+                    Ok(argmax(&self.logits))
+                }
+                fn step(&mut self, token: u32) -> Result<u32, String> {
+                    self.forward_token(token, true)?;
+                    Ok(argmax(&self.logits))
+                }
+            }
+        )+
+    };
 }
 
-struct Pair<P: HybridBackendSession, D: HybridBackendSession>(HybridSession<P, D>);
-
-impl<P: HybridBackendSession, D: HybridBackendSession> Chat for Pair<P, D> {
-    fn prefill(&mut self, spans: &[PrefillSpan<'_>]) -> Result<u32, String> {
-        self.0.prefill_spans(spans)?;
-        Ok(argmax(self.0.logits()))
-    }
-    fn step(&mut self, token: u32) -> Result<u32, String> {
-        self.0.forward_token(token, true)?;
-        Ok(argmax(self.0.logits()))
-    }
-}
+impl_chat!(
+    Gemma4VulkanSession,
+    Gemma4HexagonSession,
+    Qwen35VulkanSession,
+    Qwen35HexagonSession,
+);
 
 fn splice(model: &str, emb: &str, backend: &str, dsp: &str, question: &str) -> Res<()> {
     let image = read_embeds(emb)?;
@@ -109,12 +106,8 @@ fn splice(model: &str, emb: &str, backend: &str, dsp: &str, question: &str) -> R
             let vulkan = || -> Res<_> { Ok($vs::new(Arc::new($vm::load(w.clone(), MAX_CTX)?), MAX_CTX $(, $extra)?)?) };
             let hexagon = || -> Res<_> { Ok($hs::new(Arc::new($hm::load(w.clone(), dsp, MAX_CTX)?), MAX_CTX, 4)?) };
             let chat: Box<dyn Chat> = match backend {
-                "vulkan" => Box::new(Single(vulkan()?)),
-                "hexagon" => Box::new(Single(hexagon()?)),
-                "hybrid" => {
-                    let decode = hexagon()?;
-                    Box::new(Pair(HybridSession::new(Some(vulkan()?), decode, HybridConfig::default(), None)))
-                }
+                "vulkan" => Box::new(vulkan()?),
+                "hexagon" => Box::new(hexagon()?),
                 other => return Err(format!("unknown backend {other}").into()),
             };
             chat

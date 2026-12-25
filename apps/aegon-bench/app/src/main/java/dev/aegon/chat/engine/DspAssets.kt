@@ -41,7 +41,7 @@ object DspAssets {
       Log.w(
         TAG,
         "Bundled Hexagon DSP skeleton '$ASSET_PATH' not found in assets; " +
-          "Hexagon NPU and Hybrid backends will be unavailable (Vulkan/CPU fallback remains available).",
+          "Hexagon NPU backend will be unavailable (Vulkan/CPU fallback remains available).",
       )
       if (!dspDir.exists()) {
         dspDir.mkdirs()

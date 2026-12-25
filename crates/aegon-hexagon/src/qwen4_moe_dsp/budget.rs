@@ -427,11 +427,3 @@ pub fn planned_qwen4_moe_hexagon_bytes_with_format(
 
     Ok(static_total.saturating_add(cache_bytes))
 }
-
-pub fn planned_qwen4_moe_hexagon_bytes(
-    weights: &WeightSource,
-    max_ctx: usize,
-) -> Result<u64, String> {
-    let fmt = hex_kv_format_from_env()?;
-    planned_qwen4_moe_hexagon_bytes_with_format(weights, max_ctx, fmt)
-}
