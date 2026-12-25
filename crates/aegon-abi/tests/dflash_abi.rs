@@ -2265,6 +2265,7 @@ fn run_multiturn_check(
     jsonl_path: Option<&Path>,
     tag: &str,
     label: &str,
+    mismatches: &mut Vec<String>,
 ) {
     unsafe extern "C" fn capture_tok_cb(
         tok: i32,
@@ -2368,17 +2369,18 @@ fn run_multiturn_check(
     }
     let d1 = base_t1.iter().zip(&spec_t1).position(|(a, b)| a != b);
     let d2 = base_t2.iter().zip(&spec_t2).position(|(a, b)| a != b);
-    assert_eq!(d1, None, "[{label}/multiturn] Turn 1 token mismatch at {d1:?}");
-    assert_eq!(base_t1.len(), spec_t1.len(), "[{label}/multiturn] Turn 1 len mismatch");
-    assert_eq!(d2, None, "[{label}/multiturn] Turn 2 token mismatch at {d2:?}");
-    assert_eq!(base_t2.len(), spec_t2.len(), "[{label}/multiturn] Turn 2 len mismatch");
+    let len1_ok = base_t1.len() == spec_t1.len();
+    let len2_ok = base_t2.len() == spec_t2.len();
+    let exact_ids = d1.is_none() && d2.is_none() && len1_ok && len2_ok;
+    let d1_json = d1.map_or_else(|| "null".to_string(), |i| i.to_string());
+    let d2_json = d2.map_or_else(|| "null".to_string(), |i| i.to_string());
 
     let (hwm_mib, rss_mib) = current_rss_hwm_mib();
     let total_tok = (base_t1.len() + base_t2.len()) as f64;
     let p_tps = total_tok / (b_stats.decode_ms / 1e3).max(1e-6);
     let s_tps = total_tok / (s_stats.decode_ms / 1e3).max(1e-6);
     let line = format!(
-        "{{\"tag\":{},\"kind\":\"multiturn\",\"backend\":{},\"tokens_per_turn\":{max_new},\"exact_ids\":true,\"turn1_diff\":null,\"turn2_diff\":null,\"plain_tok_s\":{p_tps:.3},\"spec_tok_s\":{s_tps:.3},\"speedup\":{:.3},\"mtp_rounds\":{},\"mtp_accepted\":{},\"mtp_drafted\":{},\"hmx_ran\":{},\"hmx_fb\":{},\"vm_hwm_mib\":{hwm_mib:.2},\"vm_rss_mib\":{rss_mib:.2},\"drafter_dsp_va_mib\":{},\"batt_pre_c\":{},\"batt_post_c\":{}}}",
+        "{{\"tag\":{},\"kind\":\"multiturn\",\"backend\":{},\"tokens_per_turn\":{max_new},\"exact_ids\":{exact_ids},\"turn1_diff\":{d1_json},\"turn2_diff\":{d2_json},\"plain_tok_s\":{p_tps:.3},\"spec_tok_s\":{s_tps:.3},\"speedup\":{:.3},\"mtp_rounds\":{},\"mtp_accepted\":{},\"mtp_drafted\":{},\"hmx_ran\":{},\"hmx_fb\":{},\"vm_hwm_mib\":{hwm_mib:.2},\"vm_rss_mib\":{rss_mib:.2},\"drafter_dsp_va_mib\":{},\"batt_pre_c\":{},\"batt_post_c\":{}}}",
         json_escape(tag),
         json_escape(backend_name(backend)),
         s_tps / p_tps.max(1e-6),
@@ -2392,6 +2394,15 @@ fn run_multiturn_check(
         fmt_opt_f64(th_post.batt_c),
     );
     emit_jsonl(jsonl_path, &line);
+    if !exact_ids {
+        mismatches.push(format!(
+            "[{label}/multiturn] mismatch: turn1_diff={d1:?} (lens {}/{}) turn2_diff={d2:?} (lens {}/{})",
+            base_t1.len(),
+            spec_t1.len(),
+            base_t2.len(),
+            spec_t2.len()
+        ));
+    }
 }
 
 fn run_reset_repeated_prompt_check(
@@ -2407,6 +2418,7 @@ fn run_reset_repeated_prompt_check(
     jsonl_path: Option<&Path>,
     tag: &str,
     label: &str,
+    mismatches: &mut Vec<String>,
 ) {
     let p1 = tokenize_prompt(model, &chat.format_user_turn(PROMPT_PROSE_1, false));
 
@@ -2424,14 +2436,15 @@ fn run_reset_repeated_prompt_check(
 
     let d1 = b1.toks.iter().zip(&s1.toks).position(|(a, b)| a != b);
     let d2 = b1.toks.iter().zip(&s2.toks).position(|(a, b)| a != b);
-    assert_eq!(d1, None, "[{label}/reset] pre-reset token mismatch at {d1:?}");
-    assert_eq!(d2, None, "[{label}/reset] post-reset token mismatch at {d2:?}");
+    let exact_ids = d1.is_none() && d2.is_none();
+    let d1_json = d1.map_or_else(|| "null".to_string(), |i| i.to_string());
+    let d2_json = d2.map_or_else(|| "null".to_string(), |i| i.to_string());
 
     let (hwm_mib, rss_mib) = current_rss_hwm_mib();
     let p_tps = (max_new as f64) / (b2.decode_ms / 1e3).max(1e-6);
     let s_tps = (max_new as f64) / (s2.decode_ms / 1e3).max(1e-6);
     let line = format!(
-        "{{\"tag\":{},\"kind\":\"reset\",\"backend\":{},\"tokens\":{max_new},\"exact_ids\":true,\"pre_reset_diff\":null,\"post_reset_diff\":null,\"plain_tok_s\":{p_tps:.3},\"spec_tok_s\":{s_tps:.3},\"speedup\":{:.3},\"post_reset_mtp_rounds\":{},\"post_reset_mtp_accepted\":{},\"post_reset_mtp_drafted\":{},\"k_hist\":{},\"hmx_ran\":{},\"hmx_fb\":{},\"vm_hwm_mib\":{hwm_mib:.2},\"vm_rss_mib\":{rss_mib:.2},\"drafter_dsp_va_mib\":{}}}",
+        "{{\"tag\":{},\"kind\":\"reset\",\"backend\":{},\"tokens\":{max_new},\"exact_ids\":{exact_ids},\"pre_reset_diff\":{d1_json},\"post_reset_diff\":{d2_json},\"plain_tok_s\":{p_tps:.3},\"spec_tok_s\":{s_tps:.3},\"speedup\":{:.3},\"post_reset_mtp_rounds\":{},\"post_reset_mtp_accepted\":{},\"post_reset_mtp_drafted\":{},\"k_hist\":{},\"hmx_ran\":{},\"hmx_fb\":{},\"vm_hwm_mib\":{hwm_mib:.2},\"vm_rss_mib\":{rss_mib:.2},\"drafter_dsp_va_mib\":{}}}",
         json_escape(tag),
         json_escape(backend_name(backend)),
         s_tps / p_tps.max(1e-6),
@@ -2444,6 +2457,11 @@ fn run_reset_repeated_prompt_check(
         fmt_opt_f64(dsp_mem.drafter_dsp_va_mib),
     );
     emit_jsonl(jsonl_path, &line);
+    if !exact_ids {
+        mismatches.push(format!(
+            "[{label}/reset] mismatch: pre_reset_diff={d1:?} post_reset_diff={d2:?}"
+        ));
+    }
 }
 
 fn run_real_4cat_abi_bench(
@@ -2601,6 +2619,7 @@ fn run_real_4cat_abi_bench(
         ..base_opts
     };
 
+    let mut mismatches: Vec<String> = Vec::new();
     if !skip_main {
         match arm_mode {
             BenchArmMode::PlainOnly => {
@@ -2653,13 +2672,16 @@ fn run_real_4cat_abi_bench(
                         &tag, "pair", backend, cat, 1, "plain_first", max_new, Some(p), Some(&d), first_diff, &dsp_mem,
                     );
                     emit_jsonl(jsonl_path.as_deref(), &line);
-                    assert_eq!(
-                        first_diff, None,
-                        "[{label}/{cat}] token mismatch at pos {:?}: base={:?} spec={:?}",
-                        first_diff,
-                        first_diff.map(|i| p.toks[i]),
-                        first_diff.map(|i| d.toks[i]),
-                    );
+                    let status_tag = if let Some(pos) = first_diff {
+                        let msg = format!(
+                            "[{label}/{cat}] token mismatch at pos {pos}: base={} spec={}",
+                            p.toks[pos], d.toks[pos]
+                        );
+                        mismatches.push(msg);
+                        format!("MISMATCH@{pos}")
+                    } else {
+                        format!("EXACT {max_new}/{max_new}")
+                    };
                     let base_tok_s = (max_new as f64) / (p.decode_ms / 1e3).max(1e-6);
                     let spec_tok_s = (max_new as f64) / (d.decode_ms / 1e3).max(1e-6);
                     let sp = d.spec;
@@ -2671,7 +2693,7 @@ fn run_real_4cat_abi_bench(
                         0.0
                     };
                     eprintln!(
-                        "[{label}/{cat}] EXACT {max_new}/{max_new} | plain={base_tok_s:.2} tok/s ({:.1}ms wall={:.1}ms) | spec={spec_tok_s:.2} tok/s ({:.1}ms wall={:.1}ms) | speedup={:.2}x | tok/step={tok_per_round:.2} (mtp_tok/r={mtp_tok_per_round:.2}, mtp={}r {}/{} acc, ng={}r {}/{} acc, plain={}s) | draft={:.1}ms ver={:.1}ms pln={:.1}ms | k_hist={:?} ng_hist={:?} | VmHWM={:.1} MiB",
+                        "[{label}/{cat}] {status_tag} | plain={base_tok_s:.2} tok/s ({:.1}ms wall={:.1}ms) | spec={spec_tok_s:.2} tok/s ({:.1}ms wall={:.1}ms) | speedup={:.2}x | tok/step={tok_per_round:.2} (mtp_tok/r={mtp_tok_per_round:.2}, mtp={}r {}/{} acc, ng={}r {}/{} acc, plain={}s) | draft={:.1}ms ver={:.1}ms pln={:.1}ms | k_hist={:?} ng_hist={:?} | VmHWM={:.1} MiB",
                         p.decode_ms,
                         p.wall_ms,
                         d.decode_ms,
@@ -2729,13 +2751,14 @@ fn run_real_4cat_abi_bench(
                             &tag, "pair", backend, cat, rep, order, max_new, Some(&p), Some(&d), first_diff, &dsp_mem,
                         );
                         emit_jsonl(jsonl_path.as_deref(), &line);
-                        assert_eq!(
-                            first_diff, None,
-                            "[{label}/{cat}/r{rep}] token mismatch at pos {:?}: base={:?} spec={:?}",
-                            first_diff,
-                            first_diff.map(|i| p.toks[i]),
-                            first_diff.map(|i| d.toks[i]),
-                        );
+                        if let Some(pos) = first_diff {
+                            let msg = format!(
+                                "[{label}/{cat}/r{rep}] token mismatch at pos {pos}: base={} spec={}",
+                                p.toks[pos], d.toks[pos]
+                            );
+                            eprintln!("{msg}");
+                            mismatches.push(msg);
+                        }
                     }
                 }
             }
@@ -2760,6 +2783,7 @@ fn run_real_4cat_abi_bench(
             jsonl_path.as_deref(),
             &tag,
             label,
+            &mut mismatches,
         );
     }
 
@@ -2781,6 +2805,7 @@ fn run_real_4cat_abi_bench(
             jsonl_path.as_deref(),
             &tag,
             label,
+            &mut mismatches,
         );
     }
 
@@ -2788,6 +2813,12 @@ fn run_real_4cat_abi_bench(
         aegon_model_free(model);
         aegon_engine_destroy(engine);
     }
+    assert!(
+        mismatches.is_empty(),
+        "[{label}] {} text mismatch(es):\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
 }
 
 #[test]
