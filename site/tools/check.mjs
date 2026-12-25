@@ -204,6 +204,19 @@ for (const [width, height] of [[360, 780], [768, 1024], [1280, 800]]) for (const
   return bad;
 }]);
 
+for (const [reducedMotion, [width, height]] of [["no-preference", [1280, 800]], ["no-preference", [390, 844]], ["reduce", [390, 844]]]) cases.push([`page decodes on landing, ${reducedMotion} ${width}x${height}`, async () => {
+  const { context, page, bad } = await open({ theme: "dark", viewport: { width, height }, reducedMotion });
+  const early = await page.evaluate(() => { const c = document.querySelector("canvas.decoder"); if (!c) return null; const r = c.getBoundingClientRect(); return { w: r.width, h: r.height, vw: innerWidth, vh: innerHeight }; });
+  if (reducedMotion === "reduce") { if (early) bad.push("the page decodes with reduced motion"); }
+  else if (!early) bad.push("no decode on landing");
+  else if (early.w !== early.vw || early.h !== early.vh) bad.push(`decode does not fill the screen: ${early.w}x${early.h} on ${early.vw}x${early.vh}`);
+  await page.waitForTimeout(1800);
+  if (await page.locator("canvas.decoder").count()) bad.push("decode still on screen after 1.8 s");
+  if (await page.evaluate(() => document.documentElement.classList.contains("decode"))) bad.push("the cover is still up");
+  await context.close();
+  return bad;
+}]);
+
 cases.push(["toggle replays the glitch", async () => {
   const { context, page, bad } = await open({ theme: "dark", viewport: { width: 1280, height: 800 }, reducedMotion: "no-preference" });
   await settle(page);

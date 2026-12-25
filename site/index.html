@@ -19,7 +19,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <style>html{background:#101113}html[data-theme="light"]{background:#F2F1EB}</style>
 <script>
-(function (r) { r.classList.add("js"); var m = "on"; try { if (localStorage.getItem("aegon-theme") === "light") r.dataset.theme = "light"; if (localStorage.getItem("aegon-motion") === "off") m = "off"; } catch (e) {} if (matchMedia("(prefers-reduced-motion: reduce)").matches) m = "off"; r.dataset.motion = m; })(document.documentElement);
+(function (r) { r.classList.add("js"); var m = "on"; try { if (localStorage.getItem("aegon-theme") === "light") r.dataset.theme = "light"; if (localStorage.getItem("aegon-motion") === "off") m = "off"; } catch (e) {} if (matchMedia("(prefers-reduced-motion: reduce)").matches) m = "off"; r.dataset.motion = m; if (m === "on" && !document.hidden) r.classList.add("decode"); })(document.documentElement);
 </script>
 <link rel="icon" type="image/svg+xml" href="assets/mark/favicon-b.svg">
 <link rel="preload" href="assets/fonts/Inter-var.woff2" as="font" type="font/woff2" crossorigin>
