@@ -496,11 +496,3 @@ pub fn planned_qwen4_moe_hexagon_bytes_with_format(
     };
     planned_qwen4_moe_hexagon_bytes_for_verify(weights, max_ctx, fmt, verify_batch)
 }
-
-pub fn planned_qwen4_moe_hexagon_bytes(
-    weights: &WeightSource,
-    max_ctx: usize,
-) -> Result<u64, String> {
-    let fmt = hex_kv_format_from_env()?;
-    planned_qwen4_moe_hexagon_bytes_with_format(weights, max_ctx, fmt)
-}

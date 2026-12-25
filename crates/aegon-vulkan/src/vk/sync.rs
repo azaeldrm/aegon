@@ -260,54 +260,6 @@ impl VkContext {
     }
 
     #[cfg(debug_assertions)]
-    pub(super) fn debug_track_dispatch_ranges(&self, pipe: &VkPipelineObj, bufs: &[(&VkBuf, u64, u64)]) {
-        let eff_len = |b: &VkBuf, off: u64, rng: u64| -> u64 {
-            if rng == VK_WHOLE_SIZE {
-                (b.size as u64).saturating_sub(off)
-            } else {
-                rng
-            }
-        };
-        if self.p_kv_export_vhf.is_some_and(|p| p.pipeline == pipe.pipeline) && bufs.len() >= 2 {
-            let (kv, ko, kr) = bufs[0];
-            let (out, oo, or_) = bufs[1];
-            self.sync_tracker.lock().unwrap().record_op(
-                "kv_export_vhf",
-                SyncStage::Compute,
-                &[(kv.buffer, kv.size as u64, ko, eff_len(kv, ko, kr), None)],
-                &[(out.buffer, out.size as u64, oo, eff_len(out, oo, or_), None)],
-            );
-        } else if self.p_kv_import_vhf.is_some_and(|p| p.pipeline == pipe.pipeline) && bufs.len() >= 2 {
-            let (inp, io, ir) = bufs[0];
-            let (kv, ko, kr) = bufs[1];
-            self.sync_tracker.lock().unwrap().record_op(
-                "kv_import_vhf",
-                SyncStage::Compute,
-                &[(inp.buffer, inp.size as u64, io, eff_len(inp, io, ir), None)],
-                &[(kv.buffer, kv.size as u64, ko, eff_len(kv, ko, kr), None)],
-            );
-        } else if self.p_kv_export_q8.is_some_and(|p| p.pipeline == pipe.pipeline) && bufs.len() >= 2 {
-            let (kv, ko, kr) = bufs[0];
-            let (out, oo, or_) = bufs[1];
-            self.sync_tracker.lock().unwrap().record_op(
-                "kv_export_q8",
-                SyncStage::Compute,
-                &[(kv.buffer, kv.size as u64, ko, eff_len(kv, ko, kr), None)],
-                &[(out.buffer, out.size as u64, oo, eff_len(out, oo, or_), None)],
-            );
-        } else if self.p_kv_import_q8.is_some_and(|p| p.pipeline == pipe.pipeline) && bufs.len() >= 2 {
-            let (inp, io, ir) = bufs[0];
-            let (kv, ko, kr) = bufs[1];
-            self.sync_tracker.lock().unwrap().record_op(
-                "kv_import_q8",
-                SyncStage::Compute,
-                &[(inp.buffer, inp.size as u64, io, eff_len(inp, io, ir), None)],
-                &[(kv.buffer, kv.size as u64, ko, eff_len(kv, ko, kr), None)],
-            );
-        }
-    }
-
-    #[cfg(debug_assertions)]
     pub(super) fn debug_track_dispatch<T>(
         &self,
         pipe: &VkPipelineObj,

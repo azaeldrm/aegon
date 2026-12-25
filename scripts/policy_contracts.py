@@ -450,8 +450,6 @@ MAX_WORKGROUP = 1024
 NO_SUBGROUPS = re.compile(
     r"vk_(?:attn_q8|attn_q8_combine|deltanet_verify|dspark_\w+|moe_group|moe_topk|mtp_\w+|quant_act_verify)"
 )
-BIT_EXACT = re.compile(r"vk_kv_(?:export|import)_(?:q8|vhf)")
-SMALL_TYPES = re.compile(r"\bunpackHalf2x16\b|\bGL_EXT_shader_(?:16bit_storage|8bit_storage|explicit_arithmetic_types_float16)\b")
 SAME_INTERFACE = (("vk_vis_attn_f16", "vk_vis_attn_f32"), ("vk_vis_gemm_f16", "vk_vis_gemm_f32"))
 SAME_SOFTCAP = ("vk_softcap", "vk_argmax_s1")
 PUSH_BLOCK = re.compile(r"layout\s*\(\s*push_constant\s*\)\s*uniform\s+\w+\s*\{([^}]*)\}")
@@ -491,8 +489,6 @@ def check_shader_abi(repo: Source) -> list[str]:
         sources[name] = " ".join(code.split())
         if NO_SUBGROUPS.fullmatch(name) and re.search(r"subgroup", code):
             bad.append(f"{path}: subgroup operations give wrong results here on Adreno; use shared memory")
-        if BIT_EXACT.fullmatch(name) and (m := SMALL_TYPES.search(code)):
-            bad.append(f"{path}: {m[0]} is not bit-exact on every GPU; use uint arithmetic")
 
     for a, b in SAME_INTERFACE:
         pushes = [m[1] if (m := PUSH_BLOCK.search(sources.get(n, ""))) else None for n in (a, b)]

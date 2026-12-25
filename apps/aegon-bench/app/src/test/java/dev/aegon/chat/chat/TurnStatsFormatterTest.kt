@@ -91,18 +91,4 @@ class TurnStatsFormatterTest {
     )
     assertEquals("", TurnStatsFormatter.formatCompact(TurnStats(decodeTokensPerSec = Double.NaN)))
   }
-
-  @Test
-  fun compactLineNamesBothPhasesOnHybrid() {
-    val stats = TurnStats(
-      backendLabel = "Hybrid (GPU+NPU)",
-      prefillTokensPerSec = 536.2,
-      decodeTokensPerSec = 22.28,
-      outputTokens = 14,
-    )
-    assertEquals(
-      "14 tok · prefill VULKAN 536.2 tok/s · decode HEXAGON 22.28 tok/s",
-      TurnStatsFormatter.formatCompact(stats),
-    )
-  }
 }

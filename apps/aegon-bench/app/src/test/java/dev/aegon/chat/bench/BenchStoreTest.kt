@@ -29,11 +29,14 @@ class BenchStoreTest {
   fun everyKindOfResultComesBackUnchanged() {
     val runs = listOf(
       BenchFakes.run(
-        2, false,
+        3, false,
         BenchProcessor.HEXAGON to done,
         BenchProcessor.VULKAN to BenchResult.Failed("Could not load this model", "no device"),
-        BenchProcessor.HYBRID to BenchResult.Failed("Failed while writing"),
         BenchProcessor.CPU to BenchResult.NotRun,
+      ),
+      BenchFakes.run(
+        2, true,
+        BenchProcessor.HEXAGON to BenchResult.Failed("Failed during decode"),
       ),
       BenchFakes.run(1, true, BenchProcessor.CPU to BenchResult.Done(BenchFakes.measurement(1.0, 9.0, 3.0, null, null))),
     )
@@ -88,21 +91,43 @@ class BenchStoreTest {
   fun storedProcessorIdsAndRunOrderRemainStable() {
     assertEquals(
       "BenchProcessor.id values are persisted in bench-runs.json and must never change or reorder",
-      listOf("hexagon", "vulkan", "hybrid", "cpu"),
+      listOf("hexagon", "vulkan", "cpu"),
       BenchProcessor.entries.map { it.id },
     )
     file.writeText(
       """{"version":1,"runs":[{"id":7,"startedAtMs":1000,"modelId":"m","modelName":"m","profile":"q4","complete":true,"entries":[""" +
         """{"processor":"hexagon","result":"failed","message":"skip"},""" +
         """{"processor":"vulkan","result":"not_run"},""" +
-        """{"processor":"hybrid","result":"not_run"},""" +
         """{"processor":"cpu","result":"not_run"}]}]}""",
     )
     val loaded = store.load()
     assertEquals(1, loaded.size)
     assertEquals(
-      listOf(BenchProcessor.HEXAGON, BenchProcessor.VULKAN, BenchProcessor.HYBRID, BenchProcessor.CPU),
+      listOf(BenchProcessor.HEXAGON, BenchProcessor.VULKAN, BenchProcessor.CPU),
       loaded[0].entries.map { it.processor },
     )
+  }
+
+  @Test
+  fun retiredHybridEntriesAreSkippedWithoutLosingOtherResults() {
+    store.save(
+      listOf(
+        BenchFakes.run(10, true, BenchProcessor.HEXAGON to done, BenchProcessor.VULKAN to done),
+        BenchFakes.run(9, true, BenchProcessor.HEXAGON to done),
+      ),
+    )
+    val json = JSONObject(file.readText())
+    val runs = json.getJSONArray("runs")
+    val firstEntries = runs.getJSONObject(0).getJSONArray("entries")
+    val hybridDone = JSONObject(firstEntries.getJSONObject(0).toString()).put("processor", "hybrid")
+    firstEntries.put(hybridDone)
+    runs.getJSONObject(1).getJSONArray("entries").getJSONObject(0).put("processor", "hybrid")
+    file.writeText(json.toString())
+
+    val loaded = store.load()
+    assertEquals(1, loaded.size)
+    assertEquals(10L, loaded[0].id)
+    assertEquals(listOf(BenchProcessor.HEXAGON, BenchProcessor.VULKAN), loaded[0].entries.map { it.processor })
+    assertFalse(File(folder.root, "bench-runs.json.damaged").exists())
   }
 }

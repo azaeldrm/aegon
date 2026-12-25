@@ -417,5 +417,3 @@ impl VkContext {
         }
     }
 }
-
-pub type PendingHostBuf = std::thread::JoinHandle<Result<VkHostBuf, String>>;

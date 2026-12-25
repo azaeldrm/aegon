@@ -252,7 +252,7 @@ publishing {
       pom {
         name.set("Aegon Android SDK")
         description.set(
-          "Zero-SDK on-device LLM inference engine for Android (Vulkan GPU, Hexagon v75 NPU, Hybrid, and CPU).",
+          "Zero-SDK on-device LLM inference engine for Android (Vulkan GPU, Hexagon v75 NPU, and CPU).",
         )
         url.set("https://aegoninfer.dev")
         licenses {

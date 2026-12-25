@@ -116,7 +116,7 @@ const CPU_ONLY_BUILD: bool = cfg!(all(target_os = "android", target_arch = "x86_
 pub(super) fn resolve_build_backend(backend: AegonBackend, cpu_only: bool) -> Result<AegonBackend, String> {
     match backend {
         AegonBackend::Auto if cpu_only => Ok(AegonBackend::Cpu),
-        AegonBackend::Hexagon | AegonBackend::Vulkan | AegonBackend::Hybrid if cpu_only => Err(format!(
+        AegonBackend::Hexagon | AegonBackend::Vulkan if cpu_only => Err(format!(
             "backend {backend:?} is not supported in the Android x86_64 build (CPU only); use AUTO or CPU"
         )),
         other => Ok(other),

@@ -66,19 +66,7 @@ impl MtpSessionDrafter {
                         out_confidence,
                     )
                 }
-                SessionInner::Gemma4Hybrid(hyb_sess) => {
-                    let hex_sess = hyb_sess.decode_session();
-                    debug_assert_eq!(d.kv_len(), hex_sess.pos);
-                    d.draft_with_session(
-                        hex_sess,
-                        last_token,
-                        last_hidden,
-                        k_max,
-                        out_tokens,
-                        out_confidence,
-                    )
-                }
-                _ => Err("Gemma4MtpDspDrafter requires Gemma4Hexagon or Gemma4Hybrid session".into()),
+                _ => Err("Gemma4MtpDspDrafter requires Gemma4Hexagon session".into()),
             },
             MtpSessionDrafter::Qwen35(d) => {
                 d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
@@ -332,10 +320,6 @@ unsafe fn aegon_session_set_draft_model_inner(
                 SessionInner::Gemma4Hexagon(hex_sess) => {
                     Some((Arc::clone(&hex_sess.model), hex_sess.kv_dsp_va()))
                 }
-                SessionInner::Gemma4Hybrid(hyb_sess) => {
-                    let dec = hyb_sess.decode_session();
-                    Some((Arc::clone(&dec.model), dec.kv_dsp_va()))
-                }
                 _ => None,
             };
             if let Some((hex_model, kv_va)) = hex_target {
@@ -487,16 +471,13 @@ unsafe fn aegon_session_set_draft_model_inner(
                 }
 
                 if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Npu) {
-                    let hex_info = match &s.inner {
+                    let hex_model = match &s.inner {
                         SessionInner::Qwen35Hexagon(hex_sess) => {
-                            Some((Arc::clone(&hex_sess.model), true))
-                        }
-                        SessionInner::Qwen35Hybrid(hyb_sess) => {
-                            Some((Arc::clone(&hyb_sess.decode_session().model), false))
+                            Some(Arc::clone(&hex_sess.model))
                         }
                         _ => None,
                     };
-                    if let Some((hex_model, is_pure_hexagon)) = hex_info {
+                    if let Some(hex_model) = hex_model {
                         detach_draft_model(s);
                         let npu_res: Result<DSparkHexagonDrafter, String> = (|| {
                             let dsp_cfg = DSparkHexagonConfig::from_env()?;
@@ -521,13 +502,12 @@ unsafe fn aegon_session_set_draft_model_inner(
                         })();
                         match npu_res {
                             Ok(mut npu_d) => {
-                                npu_d.set_prefers_device_prefill(is_pure_hexagon);
                                 let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
                                 let _ = npu_d.draft(0, 1, &mut warm_t, &mut warm_c);
                                 npu_d.reset();
 
                                 s.inner.set_prefill_hidden_window(0);
-                                s.inner.set_aux_host_readback(!is_pure_hexagon);
+                                s.inner.set_aux_host_readback(false);
                                 if let Err(e) = s.inner.set_aux_hidden_layers(&dcfg.target_layer_ids)
                                 {
                                     drop(npu_d);
@@ -662,9 +642,6 @@ unsafe fn aegon_session_set_draft_model_inner(
             }
             let hex_model = match &s.inner {
                 SessionInner::Qwen35Hexagon(hex_sess) => Some(Arc::clone(&hex_sess.model)),
-                SessionInner::Qwen35Hybrid(hyb_sess) => {
-                    Some(Arc::clone(&hyb_sess.decode_session().model))
-                }
                 _ => None,
             };
             if let Some(hex_model) = hex_model {

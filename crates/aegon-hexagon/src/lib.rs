@@ -16,11 +16,10 @@ pub use dspark_dsp::{DSparkHexagonConfig, DSparkHexagonDrafter};
 pub use fastrpc::rpcmem_alloc_count;
 pub use gemma4_dsp::MtpKvSlots;
 
-pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession, planned_gemma4_hexagon_bytes};
+pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
 pub use mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 pub use mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
 pub use qwen35_dsp::{HEXAGON_DENSE_MAPPED_RPCMEM_BYTES, HEXAGON_MAX_MAPPED_RPCMEM_BYTES, planned_qwen35_hexagon_bytes};
-pub use qwen4_moe_dsp::planned_qwen4_moe_hexagon_bytes;
 
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::handoff::{
@@ -166,157 +165,6 @@ pub fn dequantize_q8g32_row_to_f16(src_q: &[u8], src_sc_le: &[u8], dst: &mut [u1
     }
 }
 
-#[cfg(not(target_endian = "little"))]
-#[inline]
-pub(crate) fn copy_u16_to_le_bytes(src: &[u16], dst: &mut [u8]) {
-    debug_assert_eq!(dst.len(), src.len() * 2);
-    for (x, d2) in src.iter().zip(dst.chunks_exact_mut(2)) {
-        d2.copy_from_slice(&x.to_le_bytes());
-    }
-}
-
-#[inline]
-pub(crate) fn copy_le_bytes_to_u16(src: &[u8], dst: &mut [u16]) {
-    debug_assert_eq!(src.len(), dst.len() * 2);
-    #[cfg(target_endian = "little")]
-    {
-        let dst_bytes =
-            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, src.len()) };
-        dst_bytes.copy_from_slice(src);
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        for (s2, x) in src.chunks_exact(2).zip(dst.iter_mut()) {
-            *x = u16::from_le_bytes([s2[0], s2[1]]);
-        }
-    }
-}
-
-pub(crate) fn copy_q8g32_planes_to_hex_buf(
-    src_q: &[u8],
-    src_sc_le: &[u8],
-    n_kv: usize,
-    hd: usize,
-    src_cap: usize,
-    src_stride: usize,
-    src_sliding: bool,
-    dst_cap: usize,
-    dst_sliding: bool,
-    pos: usize,
-    dst_tensor: &mut [u8],
-) {
-    if pos == 0 {
-        return;
-    }
-    let sc_off = kv_q8_scale_offset(n_kv, dst_cap, hd);
-    let sc_row_bytes = (hd / 32) * 2;
-    let (dst_q, dst_sc) = dst_tensor.split_at_mut(sc_off);
-
-    let same_slot_order =
-        (src_cap == dst_cap && src_sliding == dst_sliding) || (!dst_sliding && !src_sliding);
-    if same_slot_order {
-        let live_slots = if dst_sliding { pos.min(dst_cap) } else { pos };
-        if n_kv == 1 || (live_slots == dst_cap && src_stride == dst_cap) {
-            let qb = n_kv * live_slots * hd;
-            let sb = n_kv * live_slots * sc_row_bytes;
-            dst_q[..qb].copy_from_slice(&src_q[..qb]);
-            dst_sc[..sb].copy_from_slice(&src_sc_le[..sb]);
-        } else {
-            let qb = live_slots * hd;
-            let sb = live_slots * sc_row_bytes;
-            for h in 0..n_kv {
-                let sq = h * src_stride * hd;
-                let dq = h * dst_cap * hd;
-                dst_q[dq..dq + qb].copy_from_slice(&src_q[sq..sq + qb]);
-                let ss = h * src_stride * sc_row_bytes;
-                let ds = h * dst_cap * sc_row_bytes;
-                dst_sc[ds..ds + sb].copy_from_slice(&src_sc_le[ss..ss + sb]);
-            }
-        }
-        return;
-    }
-
-    let src_start = if src_sliding { pos.saturating_sub(src_cap) } else { 0 };
-    let start = if dst_sliding {
-        src_start.max(pos.saturating_sub(dst_cap))
-    } else {
-        src_start
-    };
-    let mut p = start;
-    while p < pos {
-        let ss = if src_sliding { p % src_cap } else { p };
-        let ds = if dst_sliding { p % dst_cap } else { p };
-        let max_s = if src_sliding { src_cap - ss } else { pos - p };
-        let max_d = if dst_sliding { dst_cap - ds } else { pos - p };
-        let run = (pos - p).min(max_s).min(max_d);
-        let qb = run * hd;
-        let sb = run * sc_row_bytes;
-        for h in 0..n_kv {
-            let sq = (h * src_stride + ss) * hd;
-            let dq = (h * dst_cap + ds) * hd;
-            dst_q[dq..dq + qb].copy_from_slice(&src_q[sq..sq + qb]);
-            let s_sc = (h * src_stride + ss) * sc_row_bytes;
-            let d_sc = (h * dst_cap + ds) * sc_row_bytes;
-            dst_sc[d_sc..d_sc + sb].copy_from_slice(&src_sc_le[s_sc..s_sc + sb]);
-        }
-        p += run;
-    }
-}
-
-pub(crate) fn copy_q8g32_u16sc_to_hex_buf(
-    src_q: &[u8],
-    src_sc: &[u16],
-    n_kv: usize,
-    hd: usize,
-    src_cap: usize,
-    src_sliding: bool,
-    dst_cap: usize,
-    dst_sliding: bool,
-    pos: usize,
-    dst_tensor: &mut [u8],
-) {
-    if pos == 0 {
-        return;
-    }
-    #[cfg(target_endian = "little")]
-    {
-        let sc_le = unsafe {
-            std::slice::from_raw_parts(src_sc.as_ptr() as *const u8, src_sc.len() * 2)
-        };
-        copy_q8g32_planes_to_hex_buf(
-            src_q,
-            sc_le,
-            n_kv,
-            hd,
-            src_cap,
-            src_cap,
-            src_sliding,
-            dst_cap,
-            dst_sliding,
-            pos,
-            dst_tensor,
-        );
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        let mut sc_le = vec![0u8; src_sc.len() * 2];
-        copy_u16_to_le_bytes(src_sc, &mut sc_le);
-        copy_q8g32_planes_to_hex_buf(
-            src_q,
-            &sc_le,
-            n_kv,
-            hd,
-            src_cap,
-            src_cap,
-            src_sliding,
-            dst_cap,
-            dst_sliding,
-            pos,
-            dst_tensor,
-        );
-    }
-}
-
 pub(crate) fn quantize_f16_to_hex_q8_buf(
     src_f16: &[u16],
     n_kv: usize,
@@ -402,43 +250,6 @@ pub(crate) fn dequantize_hex_q8_buf_to_f16(
                 &src_sc[so..so + sc_row_bytes],
                 &mut dst_f16[qo..qo + hd],
             );
-        }
-    }
-}
-
-pub(crate) fn export_hex_q8_buf_to_planes(
-    src_tensor: &[u8],
-    n_kv: usize,
-    hd: usize,
-    cap: usize,
-    sliding: bool,
-    pos: usize,
-    dst_q: &mut [u8],
-    dst_sc: &mut [u16],
-) {
-    let live_slots = if sliding { pos.min(cap) } else { pos };
-    if live_slots == 0 {
-        return;
-    }
-    let sc_off = kv_q8_scale_offset(n_kv, cap, hd);
-    let sc_elems = hd / 32;
-    let sc_row_bytes = sc_elems * 2;
-    let src_q = &src_tensor[..sc_off];
-    let src_sc = &src_tensor[sc_off..];
-    if n_kv == 1 || live_slots == cap {
-        let qb = n_kv * live_slots * hd;
-        let se = n_kv * live_slots * sc_elems;
-        dst_q[..qb].copy_from_slice(&src_q[..qb]);
-        copy_le_bytes_to_u16(&src_sc[..se * 2], &mut dst_sc[..se]);
-    } else {
-        let qb = live_slots * hd;
-        let se = live_slots * sc_elems;
-        for h in 0..n_kv {
-            let qo = h * cap * hd;
-            dst_q[qo..qo + qb].copy_from_slice(&src_q[qo..qo + qb]);
-            let so_e = h * cap * sc_elems;
-            let so_b = h * cap * sc_row_bytes;
-            copy_le_bytes_to_u16(&src_sc[so_b..so_b + se * 2], &mut dst_sc[so_e..so_e + se]);
         }
     }
 }

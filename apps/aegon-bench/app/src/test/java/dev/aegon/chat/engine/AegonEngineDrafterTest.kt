@@ -389,14 +389,14 @@ class AegonEngineDrafterTest {
     try {
       engine.load(
         path = modelFile.absolutePath,
-        backend = Backend.HYBRID,
+        backend = Backend.HEXAGON,
         contextLen = 2048,
         speculative = false,
         numThreads = 4,
       )
       assertEquals(1, bridge.engineCreates.size)
       val eng = bridge.engineCreates.single()
-      assertEquals(Backend.HYBRID.nativeCode, eng.backend)
+      assertEquals(Backend.HEXAGON.nativeCode, eng.backend)
       assertEquals(4, eng.numThreads)
       assertEquals(dspDir.absolutePath, eng.dspLibDir)
       assertEquals(File(cacheDir, AegonEngine.VK_CACHE_FILENAME).absolutePath, eng.vkCachePath)
@@ -425,7 +425,7 @@ class AegonEngineDrafterTest {
   }
 
   @Test
-  fun hexagonAndHybridQueryModelMaxContextAndLoadWithMinOfSettingAndLimit() = runTest {
+  fun hexagonQueriesModelMaxContextAndLoadsWithMinOfSettingAndLimit() = runTest {
     val modelsDir = tempFolder.newFolder("models_ctx_limit")
     val modelFile = File(modelsDir, "Qwen3.5-4B-q3_m.aegon").apply { writeBytes(ByteArray(32) { 3 }) }
 
@@ -449,22 +449,6 @@ class AegonEngineDrafterTest {
       assertEquals("This model reads at most 9472 tokens on Hexagon.", st.contextLimitNote())
     } finally {
       hexEngine.close()
-    }
-
-    val hybBridge = FakeNativeBridge(
-      modelMaxContextLimit = 9472,
-      resolvedBackendCode = AegonNative.BACKEND_HYBRID,
-    )
-    val hybEngine = newEngine(hybBridge)
-    try {
-      hybEngine.load(modelFile.absolutePath, Backend.HYBRID, contextLen = 16384)
-      val st = hybEngine.state.value
-      assertEquals(9472, st.contextLen)
-      assertEquals(16384, st.requestedContextLen)
-      assertTrue(st.isContextReduced)
-      assertEquals("This model reads at most 9472 tokens on Hybrid.", st.contextLimitNote())
-    } finally {
-      hybEngine.close()
     }
 
     val fitBridge = FakeNativeBridge(
@@ -520,7 +504,7 @@ class AegonEngineDrafterTest {
   }
 
   @Test
-  fun lfm3DsparkAttachesOnVulkanAndSkipsCleanlyOnHexagonAndHybridWithoutBreakingInference() = runTest {
+  fun lfm3DsparkAttachesOnVulkanAndSkipsCleanlyOnHexagonWithoutBreakingInference() = runTest {
     val modelsDir = tempFolder.newFolder("models_lfm3_engine")
     val modelFile = File(modelsDir, "LFM3-1.7B-q4.aegon").apply { writeBytes(ByteArray(32) { 1 }) }
     val drafterDir = File(DrafterStorage.draftersRoot(modelsDir), "LFM3-1.7B-q4").apply { mkdirs() }
@@ -556,20 +540,6 @@ class AegonEngineDrafterTest {
       assertTrue(hexWarnings.isEmpty())
     } finally {
       hexEngine.close()
-    }
-
-    val hybWarnings = mutableListOf<String>()
-    val hybBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.BACKEND_HYBRID)
-    val hybEngine = newEngine(hybBridge, hybWarnings)
-    try {
-      hybEngine.load(modelFile.absolutePath, Backend.HYBRID, speculative = true)
-      val events = hybEngine.generate("hello").toList()
-      assertTrue(events.any { it is GenerationEvent.Token && it.text == "hello" })
-      assertTrue(events.any { it is GenerationEvent.Done })
-      assertTrue("DSpark must not attach on Hybrid", hybBridge.attachCalls.isEmpty())
-      assertTrue(hybWarnings.isEmpty())
-    } finally {
-      hybEngine.close()
     }
   }
 

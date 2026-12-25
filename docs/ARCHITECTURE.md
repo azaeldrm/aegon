@@ -10,9 +10,9 @@ apps/aegon-bench    bindings/expo-aegon    android/aegon-sdk (AAR)    aegon-cli
         └── aegon_jni.cpp ──┴───────────────────┘                        │
                     include/aegon.h  (C ABI)                             │
                               └──────────── crates/aegon-abi ────────────┘
-                    ┌──────────────┬────────────────┼─────────────────┐
-              aegon-cpu      aegon-vulkan     aegon-hexagon      hybrid sessions
-          (reference/oracle)      │                │         (Vulkan prefill, Hexagon decode)
+                    ┌──────────────┬────────────────┤
+              aegon-cpu      aegon-vulkan     aegon-hexagon
+          (reference/oracle)      │                │
                               shaders/        dsp/aegon_dsp/
                     └──────────────┴── aegon-core ──┘
 ```
@@ -23,11 +23,11 @@ apps/aegon-bench    bindings/expo-aegon    android/aegon-sdk (AAR)    aegon-cli
 
 | Crate | Holds | Depends on |
 |---|---|---|
-| `aegon-core` | Backend-neutral parts: `.aegon` format and GGUF readers, packer (`pack`, `gptq`, `quant`), configs, tokenizer, chat templates, sampler, KV cache, backend handoff, MoE expert cache and prefetch, drafter policy | nothing |
+| `aegon-core` | Backend-neutral parts: `.aegon` format and GGUF readers, packer (`pack`, `gptq`, `quant`), configs, tokenizer, chat templates, sampler, KV cache, session state export and import, MoE expert cache and prefetch, drafter policy | nothing |
 | `aegon-cpu` | CPU engines and kernels. The source of truth that other backends are tested against (`test_ref`) | core |
 | `aegon-vulkan` | Vulkan runtime (`vk`), shared push constants (`ops`), one `*_vk` engine per model family | core, cpu |
 | `aegon-hexagon` | FastRPC client (`fastrpc`), one `*_dsp` engine per model family | core, cpu |
-| `aegon-abi` | The `aegon_*` C functions, hybrid sessions, and `aegon-cli` | all of the above |
+| `aegon-abi` | The `aegon_*` C functions, backend selection, and `aegon-cli` | all of the above |
 | `aegon-probe` | Hardware probes for CPU, Vulkan, FastRPC and storage. Not part of the engine | nothing |
 
 File names say the model family: `qwen35*` also runs LFM, MiniCPM5 and Granite; `gemma4*`; `qwen4_moe*`; `dory2*` runs looped Nemotron Dory2 models (CPU, Vulkan and Hexagon); `mtp_*` and `dspark*` are drafters. The packer CLI is `aegon-core/src/bin/aegon_pack.rs`; benchmark tools are in each crate's `src/bin/`.
@@ -66,7 +66,7 @@ All in `shaders/`, one flat folder.
 
 | Files | Hold | Compiled by |
 |---|---|---|
-| `vk_*.comp` | Inference kernels: matmuls, attention, KV handoff, verify, MoE and drafters | `crates/aegon-vulkan/build.rs` |
+| `vk_*.comp` | Inference kernels: matmuls, attention, verify, MoE and drafters | `crates/aegon-vulkan/build.rs` |
 | `probe_*.comp` | Hardware probes | `crates/aegon-probe/build.rs` |
 
 A new shader needs an entry in the matching list in `build.rs`. DP4A shaders have their own lists, because `build.rs` replaces the body of `aegon_sdot4_acc` with `OpSDotAccSat`.

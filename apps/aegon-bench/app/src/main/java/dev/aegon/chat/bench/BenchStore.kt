@@ -83,12 +83,14 @@ class BenchStore(private val file: File) {
       modelName = json.getString("modelName"),
       profile = json.getString("profile"),
       complete = json.getBoolean("complete"),
-      entries = (0 until entries.length()).map { readEntry(entries.getJSONObject(it)) },
+      entries = (0 until entries.length()).mapNotNull { readEntry(entries.getJSONObject(it)) },
     ).also { require(!it.isEmpty) }
   }
 
-  private fun readEntry(json: JSONObject): BenchEntry {
-    val processor = requireNotNull(BenchProcessor.byId(json.getString("processor")))
+  private fun readEntry(json: JSONObject): BenchEntry? {
+    val id = json.getString("processor")
+    if (id == RETIRED_HYBRID_ID) return null
+    val processor = requireNotNull(BenchProcessor.byId(id))
     val result = when (val kind = json.getString("result")) {
       "not_run" -> BenchResult.NotRun
       "failed" -> BenchResult.Failed(json.getString("message"), json.optString("detail").takeIf { it.isNotEmpty() })
@@ -115,6 +117,7 @@ class BenchStore(private val file: File) {
   companion object {
     const val VERSION = 1
     const val MAX_RUNS = 50
+    private const val RETIRED_HYBRID_ID = "hybrid"
     private const val TAG = "AegonBench"
   }
 }

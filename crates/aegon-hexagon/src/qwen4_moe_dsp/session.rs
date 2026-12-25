@@ -1304,41 +1304,6 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
         QWEN4_MOE_HANDOFF_ARCH
     }
 
-    fn accepts_q8_state(&self) -> bool {
-        self.model.kv_format == KvFormat::Q8G32
-    }
-
-    fn export_state_q8(&mut self, out: &mut HandoffState) -> Result<bool, String> {
-        if self.model.kv_format != KvFormat::Q8G32 {
-            return Ok(false);
-        }
-        self.pause_step_link()?;
-        let mut sync_args = [RemoteArg {
-            buf: RemoteBuf {
-                pv: self.state_ptr.cast(),
-                n_len: self.state_size,
-            },
-        }];
-        self.model
-            .rpc
-            .invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
-        let state_slice = unsafe { std::slice::from_raw_parts(self.state_ptr, self.state_size) };
-        let logits = if self.logits_valid {
-            &self.logits[..]
-        } else {
-            &[]
-        };
-        export_qwen4_moe_state_q8_from_bytes(
-            &self.model.state_layout,
-            state_slice,
-            self.ple_state.as_ref(),
-            self.pos,
-            logits,
-            out,
-        )?;
-        Ok(true)
-    }
-
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
         self.pause_step_link()?;
         let mut sync_args = [RemoteArg {

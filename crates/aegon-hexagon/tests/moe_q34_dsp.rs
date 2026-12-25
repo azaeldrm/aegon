@@ -3,11 +3,10 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use aegon_core::config::{MoeFfnConfig, Qwen35Config};
-use aegon_core::handoff::{HandoffState, KvLayerF16, LayerState, VhfTransferView, f32_to_f16_fast};
+use aegon_core::handoff::{HandoffState, KvLayerF16, LayerState, f32_to_f16_fast};
 use aegon_hexagon::qwen35_dsp::{
-    Qwen35HexLayerOff, Qwen35HexStateLayout, build_qwen35_hexagon_vhf_layers,
-    export_qwen35_state_from_bytes, import_qwen35_state_into_bytes, import_qwen35_vhf_into_bytes,
-    validate_qwen35_hexagon_config,
+    Qwen35HexLayerOff, Qwen35HexStateLayout, export_qwen35_state_from_bytes,
+    import_qwen35_state_into_bytes, validate_qwen35_hexagon_config,
 };
 
 fn minicpm5_15b_moe_config() -> Qwen35Config {
@@ -220,18 +219,6 @@ fn minicpm5_15b_vhf_kv_handoff_roundtrip_28_layers() {
             _ => panic!("expected Kv layer"),
         }
     }
-
-    let vhf_layers = build_qwen35_hexagon_vhf_layers(&layout, &hex_buf, pos).unwrap();
-    let view = VhfTransferView {
-        arch: "qwen35",
-        pos,
-        rope_delta: 0,
-        layers: &vhf_layers,
-        logits: &[],
-    };
-    let mut dst_hex_buf = vec![0u8; layout.total_bytes];
-    import_qwen35_vhf_into_bytes(&layout, &mut dst_hex_buf, cap, &view).unwrap();
-    assert_eq!(hex_buf, dst_hex_buf, "Zero-Shuffle Vhf transfer must be byte-exact");
 }
 
 #[test]

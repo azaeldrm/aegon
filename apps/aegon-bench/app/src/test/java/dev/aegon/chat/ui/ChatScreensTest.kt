@@ -109,7 +109,7 @@ class ChatScreensTest {
     }
     harness.each("chat-done", Look.ALL) { Chat(SampleData.done, ready) }
     harness.each("chat-error") { Chat(SampleData.failed, ChatEngineStatus.Error("x")) }
-    harness.each("chat-markdown", Look.ALL) { Chat(SampleData.markdown, ready.copy(backend = Backend.HYBRID)) }
+    harness.each("chat-markdown", Look.ALL) { Chat(SampleData.markdown, ready.copy(backend = Backend.VULKAN)) }
     harness.each("chat-keyboard", listOf(Look.DARK.copy(tag = "dark", keyboard = true))) { Chat(SampleData.done, ready) }
     harness.assertClean()
   }

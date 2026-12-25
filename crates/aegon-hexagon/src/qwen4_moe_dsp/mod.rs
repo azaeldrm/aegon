@@ -6,8 +6,8 @@ use aegon_core::config::Qwen4MoeConfig;
 use aegon_core::dspark::{AuxHiddenChunk, AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink};
 use aegon_core::format::{DATA_ALIGN, ExpertDType, align_up};
 use aegon_core::handoff::{
-    HandoffState, KvFormat, KvLayerF16, KvLayerQ8, KvStateHandoff, LayerState,
-    RecurrentLayerState, f32_to_f16_fast,
+    HandoffState, KvFormat, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
+    f32_to_f16_fast,
 };
 use aegon_core::moe_cache::{
     CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
@@ -36,8 +36,7 @@ use crate::qwen35_dsp::{AegonAuxTapCfg, AuxTapOwnerTracker};
 use crate::step_link::{METHOD_STEP_LINK_SERVE, ROUTE_BYTES, STEP_BYTES, StepLink, StepLinkMem, cache_write_back};
 use crate::{
     HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32, MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat,
-    binary_search_max_ctx, copy_dsp_mat, copy_q8g32_u16sc_to_hex_buf,
-    dequantize_hex_q8_buf_to_f16, export_hex_q8_buf_to_planes, hex_kv_format_from_env,
+    binary_search_max_ctx, copy_dsp_mat, dequantize_hex_q8_buf_to_f16, hex_kv_format_from_env,
     hex_kv_tensor_bytes, hex_speculative_enabled, mat_dtype_at, max_ctx_ceiling, merge_group_had,
     pack_had_log2, pack_mat_dtype, quantize_f16_to_hex_q8_buf, validate_had_log2,
 };

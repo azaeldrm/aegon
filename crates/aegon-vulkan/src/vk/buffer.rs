@@ -412,21 +412,3 @@ impl VkContext {
         }
     }
 }
-
-pub fn spawn_host_staging(vk: &std::sync::Arc<VkContext>, bytes: usize) -> Option<PendingHostBuf> {
-    let vk = std::sync::Arc::clone(vk);
-    std::thread::Builder::new()
-        .name("aegon-vk-staging".into())
-        .spawn(move || {
-            let b = vk.alloc_host_cached_buffer(bytes.saturating_add(bytes / 2))?;
-            for off in (0..bytes.min(b.buf.size)).step_by(4096) {
-                unsafe { std::ptr::read_volatile(b.buf.mapped.add(off)) };
-            }
-            Ok(b)
-        })
-        .ok()
-}
-
-pub fn join_host_staging(pending: &mut Option<PendingHostBuf>) -> Option<VkHostBuf> {
-    pending.take()?.join().ok()?.ok()
-}

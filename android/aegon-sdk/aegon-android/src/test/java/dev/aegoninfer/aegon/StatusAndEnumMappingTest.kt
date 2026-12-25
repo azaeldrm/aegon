@@ -12,19 +12,24 @@ class StatusAndEnumMappingTest {
         assertEquals(1, Backend.CPU.nativeCode)
         assertEquals(2, Backend.HEXAGON.nativeCode)
         assertEquals(3, Backend.VULKAN.nativeCode)
-        assertEquals(4, Backend.HYBRID.nativeCode)
 
         for (backend in Backend.entries) {
             assertEquals(backend, Backend.fromNativeCode(backend.nativeCode))
             assertEquals(backend, Backend.fromNativeCodeOrNull(backend.nativeCode))
         }
         assertNull(Backend.fromNativeCodeOrNull(-1))
+        assertNull(Backend.fromNativeCodeOrNull(4))
         assertNull(Backend.fromNativeCodeOrNull(99))
     }
 
     @Test(expected = IllegalArgumentException::class)
     fun backendFromNativeCodeThrowsOnUnknown() {
         Backend.fromNativeCode(42)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun backendFromNativeCodeThrowsOnUnknownCode4() {
+        Backend.fromNativeCode(4)
     }
 
     @Test
@@ -93,7 +98,7 @@ class StatusAndEnumMappingTest {
     @Test
     fun nativeStatsConversionsAndThroughputCalculations() {
         val stats = NativeStats(
-            activeBackend = Backend.HYBRID.nativeCode,
+            activeBackend = Backend.HEXAGON.nativeCode,
             prefillTokens = 512,
             prefillMs = 250.0,
             decodeTokens = 100,
@@ -101,7 +106,7 @@ class StatusAndEnumMappingTest {
             vtcmBytes = 8_388_608L,
         ).toPublic()
 
-        assertEquals(Backend.HYBRID, stats.activeBackend)
+        assertEquals(Backend.HEXAGON, stats.activeBackend)
         assertEquals(2048.0, stats.prefillTokensPerSec, 1e-6)
         assertEquals(50.0, stats.decodeTokensPerSec, 1e-6)
         assertEquals(8_388_608L, stats.vtcmBytes)

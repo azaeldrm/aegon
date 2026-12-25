@@ -135,7 +135,7 @@ class SettingsScreensTest {
   }
 
   @Test
-  fun backendSheetVulkanOnlyDisablesHexagonAndHybrid() {
+  fun backendSheetVulkanOnlyDisablesHexagon() {
     harness.each("backend-sheet-gpu-only", listOf(Look.DARK)) {
       Box(Modifier.fillMaxSize().background(Aegon.colors.bg), contentAlignment = Alignment.BottomCenter) {
         Box(Modifier.background(Aegon.colors.surface, SheetShape)) {

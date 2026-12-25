@@ -7,7 +7,6 @@ pub enum AegonBackend {
     Cpu = 1,
     Hexagon = 2,
     Vulkan = 3,
-    Hybrid = 4,
 }
 
 impl TryFrom<c_int> for AegonBackend {
@@ -18,7 +17,6 @@ impl TryFrom<c_int> for AegonBackend {
             1 => Ok(AegonBackend::Cpu),
             2 => Ok(AegonBackend::Hexagon),
             3 => Ok(AegonBackend::Vulkan),
-            4 => Ok(AegonBackend::Hybrid),
             _ => Err(()),
         }
     }
@@ -279,3 +277,31 @@ pub struct AegonSpecStats {
 
 pub type AegonTokenCb =
     Option<unsafe extern "C" fn(i32, *const c_char, usize, *mut c_void) -> c_int>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcMemoryKiB {
+    pub vm_hwm_kib: Option<u64>,
+    pub vm_rss_kib: Option<u64>,
+}
+
+pub fn parse_proc_status_memory_kib(status_text: &str) -> ProcMemoryKiB {
+    let mut mem = ProcMemoryKiB::default();
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            mem.vm_hwm_kib = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            mem.vm_rss_kib = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        }
+    }
+    mem
+}
+
+pub fn read_proc_self_memory_kib() -> Option<ProcMemoryKiB> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mem = parse_proc_status_memory_kib(&text);
+    if mem.vm_hwm_kib.is_some() || mem.vm_rss_kib.is_some() {
+        Some(mem)
+    } else {
+        None
+    }
+}

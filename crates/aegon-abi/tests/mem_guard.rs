@@ -1,14 +1,11 @@
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use aegon::{
-    AegonBackend, AegonEngineOpts, AegonSessionOpts, AegonStatus, HybridBackendSession,
-    StagedHybridConfig, StagedHybridFactory, StagedHybridModel, StagedHybridSession,
-    aegon_engine_create, aegon_engine_destroy, aegon_engine_set_moe_top_k, aegon_last_error, aegon_model_free,
-    aegon_model_load, aegon_session_create, aegon_session_destroy, aegon_trim_memory,
-    session_staged_hybrid_stats,
+    AegonBackend, AegonEngineOpts, AegonStatus, aegon_engine_create, aegon_engine_destroy,
+    aegon_engine_set_moe_top_k, aegon_last_error, aegon_model_free, aegon_model_load,
+    aegon_trim_memory,
 };
 use aegon_core::config::{MoeFfnConfig, Qwen35Config};
 use aegon_core::format::{
@@ -16,8 +13,7 @@ use aegon_core::format::{
     encode_expert_map_entry,
 };
 use aegon_core::mem_guard::{
-    DEFAULT_MEM_MARGIN_BYTES, HybridMode, ScopedMemAvailableOverride, ScopedVkUmaOverride,
-    choose_hybrid_mode,
+    DEFAULT_MEM_MARGIN_BYTES, ScopedMemAvailableOverride, ScopedVkUmaOverride,
 };
 use aegon_core::quant::{
     q4_row_stride_bytes, quantize_matrix_q2_g64, quantize_matrix_q3_g32, quantize_matrix_q4_g32,
@@ -373,17 +369,6 @@ fn mem_guard_refuses_tiny_fake_mem_available_and_allocates_nothing() {
         assert!(err.contains("try --backend hexagon"), "unexpected err: {err}");
         assert_eq!(vk_alloc_count(), vk_before, "Vulkan allocated buffers despite guard refusal");
         unsafe { aegon_engine_destroy(engine) };
-
-        let vk_before = vk_alloc_count();
-        let rpc_before = rpcmem_alloc_count();
-        let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Hybrid);
-        assert_eq!(st, AegonStatus::ErrBackend, "expected ErrBackend, err={err}");
-        assert!(model.is_null());
-        assert!(err.contains("pinned memory"), "unexpected err: {err}");
-        assert!(err.contains("try --backend hexagon"), "unexpected err: {err}");
-        assert_eq!(vk_alloc_count(), vk_before, "Hybrid allocated Vulkan buffers despite guard refusal");
-        assert_eq!(rpcmem_alloc_count(), rpc_before, "Hybrid allocated rpcmem despite guard refusal");
-        unsafe { aegon_engine_destroy(engine) };
     }
 
     {
@@ -406,178 +391,14 @@ fn mem_guard_refuses_tiny_fake_mem_available_and_allocates_nothing() {
 }
 
 #[test]
-fn gqa_dense_moe_hybrid_selects_staged_and_never_double_pins() {
-    let tmp = build_tiny_gqa_dense_moe_file("staged_choice");
+fn tiny_gqa_dense_moe_planned_vulkan_bytes_covers_device_bytes() {
+    let tmp = build_tiny_gqa_dense_moe_file("planned_vk");
     let weights = WeightSource::open(&tmp.0).unwrap();
-    let planned_vk = planned_qwen35_vulkan_bytes(&weights, 2048).unwrap();
-    let planned_hex = planned_qwen35_hexagon_bytes(&weights, 2048).unwrap();
-
-    let mode = choose_hybrid_mode(
-        true,
-        planned_vk,
-        planned_hex,
-        Some(16 * 1024 * 1024 * 1024),
-        DEFAULT_MEM_MARGIN_BYTES,
-        Some("try --backend hexagon"),
-    )
-    .unwrap();
-    assert_eq!(mode, HybridMode::Staged);
-
-    let _mem = ScopedMemAvailableOverride::new(Some(16 * 1024 * 1024 * 1024));
-    let _uma = ScopedVkUmaOverride::new(true);
-    let vk_before = vk_alloc_count();
-    let rpc_before = rpcmem_alloc_count();
-
-    let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Hybrid);
-    assert_eq!(st, AegonStatus::Ok, "staged hybrid load failed: {err}");
-    assert_eq!(vk_alloc_count(), vk_before, "staged model load must not eagerly allocate Vulkan");
-    assert_eq!(rpcmem_alloc_count(), rpc_before, "staged model load must not eagerly allocate rpcmem");
-
-    let sess_opts = AegonSessionOpts {
-        max_context_len: 256,
-        temperature: 0.0,
-        top_p: 0.95,
-        top_k: 64,
-        seed: 42,
-        speculative_mode: 0,
-    };
-    let mut sess = std::ptr::null_mut();
-    let st = unsafe { aegon_session_create(model, &sess_opts, &mut sess) };
-    assert_eq!(st, AegonStatus::Ok);
-    let staged_stats = unsafe { session_staged_hybrid_stats(sess) };
-    assert!(
-        staged_stats.is_some(),
-        "tiny GqaDense-MoE hybrid must produce a staged hybrid session"
-    );
-
-    unsafe {
-        aegon_session_destroy(sess);
-        aegon_model_free(model);
-        aegon_engine_destroy(engine);
-    }
-}
-
-struct TrackingVkModel {
-    model: Arc<Qwen35VulkanModel>,
-    alive: Arc<AtomicBool>,
-}
-
-impl Drop for TrackingVkModel {
-    fn drop(&mut self) {
-        self.alive.store(false, Ordering::SeqCst);
-    }
-}
-
-struct TrackingVkSession {
-    inner: Qwen35VulkanSession,
-    _owner: Arc<TrackingVkModel>,
-}
-
-impl aegon_core::handoff::KvStateHandoff for TrackingVkSession {
-    fn handoff_arch(&self) -> &'static str {
-        self.inner.handoff_arch()
-    }
-    fn export_state(&mut self, out: &mut aegon_core::handoff::HandoffState) -> Result<(), String> {
-        self.inner.export_state(out)
-    }
-    fn import_state(&mut self, st: &aegon_core::handoff::HandoffState) -> Result<(), String> {
-        self.inner.import_state(st)
-    }
-}
-
-impl HybridBackendSession for TrackingVkSession {
-    fn max_ctx(&self) -> usize {
-        self.inner.max_ctx
-    }
-    fn pos(&self) -> usize {
-        self.inner.pos
-    }
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-    fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
-        self.inner.prefill_tokens(tokens)
-    }
-    fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
-        self.inner.forward_token(token_id, compute_logits)
-    }
-    fn logits(&self) -> &[f32] {
-        &self.inner.logits
-    }
-}
-
-struct TinyGqaMoeVkStandinFactory {
-    weights: WeightSource,
-    prefill_alive: Arc<AtomicBool>,
-    decode_saw_prefill_alive: Arc<AtomicUsize>,
-}
-
-impl StagedHybridFactory for TinyGqaMoeVkStandinFactory {
-    type PrefillModel = TrackingVkModel;
-    type PrefillSession = TrackingVkSession;
-    type DecodeModel = Qwen35VulkanModel;
-    type DecodeSession = Qwen35VulkanSession;
-
-    fn load_prefill_model(&self, max_ctx: usize) -> Result<Arc<Self::PrefillModel>, String> {
-        let m = Arc::new(Qwen35VulkanModel::load(self.weights.clone(), max_ctx)?);
-        self.prefill_alive.store(true, Ordering::SeqCst);
-        Ok(Arc::new(TrackingVkModel {
-            model: m,
-            alive: Arc::clone(&self.prefill_alive),
-        }))
-    }
-
-    fn create_prefill_session(
-        &self,
-        model: Arc<Self::PrefillModel>,
-        max_ctx: usize,
-        _num_threads: usize,
-    ) -> Result<Self::PrefillSession, String> {
-        let sess = Qwen35VulkanSession::new(Arc::clone(&model.model), max_ctx)?;
-        Ok(TrackingVkSession {
-            inner: sess,
-            _owner: model,
-        })
-    }
-
-    fn load_decode_model(&self, max_ctx: usize) -> Result<Arc<Self::DecodeModel>, String> {
-        if self.prefill_alive.load(Ordering::SeqCst) {
-            self.decode_saw_prefill_alive.fetch_add(1, Ordering::SeqCst);
-        }
-        Qwen35VulkanModel::load(self.weights.clone(), max_ctx).map(Arc::new)
-    }
-
-    fn create_decode_session(
-        &self,
-        model: Arc<Self::DecodeModel>,
-        max_ctx: usize,
-        _num_threads: usize,
-    ) -> Result<Self::DecodeSession, String> {
-        Qwen35VulkanSession::new(model, max_ctx)
-    }
-}
-
-fn argmax(logits: &[f32]) -> u32 {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i as u32)
-        .unwrap_or(0)
-}
-
-#[test]
-fn tiny_gqa_dense_moe_staged_lifecycle_drops_prefill_before_decode_and_matches_vulkan() {
-    let tmp = build_tiny_gqa_dense_moe_file("staged_parity");
-    let weights = WeightSource::open(&tmp.0).unwrap();
-    let cfg = weights.load_qwen35_config().unwrap();
-    let tok = weights.load_tokenizer().unwrap();
-
     let planned_vk = planned_qwen35_vulkan_bytes(&weights, 256).unwrap();
-    let ref_model = match Qwen35VulkanModel::load(weights.clone(), 256) {
-        Ok(m) => Arc::new(m),
+    let ref_model = match Qwen35VulkanModel::load(weights, 256) {
+        Ok(m) => m,
         Err(e) => {
-            eprintln!("skipping GPU staged parity test (no Vulkan device): {e}");
+            eprintln!("skipping GPU planned-bytes check (no Vulkan device): {e}");
             return;
         }
     };
@@ -586,50 +407,6 @@ fn tiny_gqa_dense_moe_staged_lifecycle_drops_prefill_before_decode_and_matches_v
         "planned_vk ({planned_vk}) < actual device_bytes ({})",
         ref_model.device_bytes()
     );
-
-    let prompt: Vec<u32> = (1..=36).collect();
-    let mut ref_sess = Qwen35VulkanSession::new(Arc::clone(&ref_model), 256).unwrap();
-    ref_sess.prefill_tokens(&prompt).unwrap();
-    let mut ref_tokens = vec![argmax(&ref_sess.logits)];
-    for _ in 0..4 {
-        let next = *ref_tokens.last().unwrap();
-        ref_sess.forward_token(next, true).unwrap();
-        ref_tokens.push(argmax(&ref_sess.logits));
-    }
-    drop(ref_sess);
-    drop(ref_model);
-
-    let prefill_alive = Arc::new(AtomicBool::new(false));
-    let overlap_count = Arc::new(AtomicUsize::new(0));
-    let factory = TinyGqaMoeVkStandinFactory {
-        weights,
-        prefill_alive: Arc::clone(&prefill_alive),
-        decode_saw_prefill_alive: Arc::clone(&overlap_count),
-    };
-    let staged_model = Arc::new(StagedHybridModel::new(factory, tok, cfg.eos_token_ids, 256));
-    let staged_cfg = StagedHybridConfig { prefill_min_tokens: 16, ..Default::default() };
-    let mut staged_sess = StagedHybridSession::new(staged_model, 256, 1, staged_cfg).unwrap();
-
-    staged_sess.prefill_tokens(&prompt).unwrap();
-    assert!(
-        !prefill_alive.load(Ordering::SeqCst),
-        "prefill model must be dropped before decode"
-    );
-    assert_eq!(
-        overlap_count.load(Ordering::SeqCst),
-        0,
-        "prefill and decode models must never be co-resident"
-    );
-    assert!(staged_sess.staged_stats().prefill_released);
-    assert_eq!(staged_sess.staged_stats().handoff_count, 1);
-
-    let mut staged_tokens = vec![argmax(staged_sess.logits())];
-    for _ in 0..4 {
-        let next = *staged_tokens.last().unwrap();
-        staged_sess.forward_token(next, true).unwrap();
-        staged_tokens.push(argmax(staged_sess.logits()));
-    }
-    assert_eq!(staged_tokens, ref_tokens, "staged GqaDense-MoE token mismatch vs Vulkan");
 }
 
 #[test]
@@ -776,7 +553,7 @@ fn qwen35_moe_hexagon_clamps_cache_to_budget_and_refuses_below_floor() {
 }
 
 #[test]
-fn qwen35_aegon_moe_bounded_trim_memory_and_hybrid_refusal() {
+fn qwen35_aegon_moe_bounded_trim_memory_and_uma_refusal() {
     let hs = 512usize;
     let exp_inter = 512usize;
     let num_experts = 24usize;
@@ -954,18 +731,10 @@ fn qwen35_aegon_moe_bounded_trim_memory_and_hybrid_refusal() {
         let _uma = ScopedVkUmaOverride::new(true);
         let _mem = ScopedMemAvailableOverride::new(Some(64 * 1024));
         let vk_before = vk_alloc_count();
-        let rpc_before = rpcmem_alloc_count();
         let (st, m_ptr, eng, err) = try_abi_load(&tmp.0, AegonBackend::Vulkan);
         assert_eq!(st, AegonStatus::ErrBackend, "expected Vulkan ErrBackend, err={err}");
         assert!(m_ptr.is_null());
         assert_eq!(vk_alloc_count(), vk_before);
-        unsafe { aegon_engine_destroy(eng) };
-
-        let (st, m_ptr, eng, err) = try_abi_load(&tmp.0, AegonBackend::Hybrid);
-        assert_eq!(st, AegonStatus::ErrBackend, "expected Hybrid ErrBackend, err={err}");
-        assert!(m_ptr.is_null());
-        assert_eq!(vk_alloc_count(), vk_before);
-        assert_eq!(rpcmem_alloc_count(), rpc_before);
         unsafe { aegon_engine_destroy(eng) };
     }
 }

@@ -954,29 +954,27 @@ class ServerSessionTest {
   }
 
   @Test
-  fun serverAcceptsPromptsOver2048TokensOnHexagonAndHybridAndEnforcesRealLoadedLimit() = runTest {
-    for (backend in listOf(Backend.HEXAGON, Backend.HYBRID)) {
-      val engine = StrictFakeChatEngine(resolvedBackend = backend)
-      engine.tokenizer = { _, _ -> IntArray(4000) }
-      val session = newSession(
-        engine = engine,
-        settings = { AppSettings(backend = backend, contextSize = 8192) },
-      )
+  fun serverAcceptsPromptsOver2048TokensOnHexagonAndEnforcesRealLoadedLimit() = runTest {
+    val engine = StrictFakeChatEngine(resolvedBackend = Backend.HEXAGON)
+    engine.tokenizer = { _, _ -> IntArray(4000) }
+    val session = newSession(
+      engine = engine,
+      settings = { AppSettings(backend = Backend.HEXAGON, contextSize = 8192) },
+    )
 
-      val events = session.chat(req("Long prompt accepted on $backend")).toList()
-      assertTrue("$backend should emit Started for 4000-token prompt", events.first() is ApiChatEvent.Started)
-      assertTrue("$backend should finish cleanly", events.last() is ApiChatEvent.Finished)
-      assertEquals("$backend should run generate()", 1, engine.generateCalls.size)
-    }
+    val events = session.chat(req("Long prompt accepted on HEXAGON")).toList()
+    assertTrue("HEXAGON should emit Started for 4000-token prompt", events.first() is ApiChatEvent.Started)
+    assertTrue("HEXAGON should finish cleanly", events.last() is ApiChatEvent.Finished)
+    assertEquals("HEXAGON should run generate()", 1, engine.generateCalls.size)
 
     val engineLimited = StrictFakeChatEngine(
-      resolvedBackend = Backend.HYBRID,
+      resolvedBackend = Backend.HEXAGON,
       maxContextLimit = 9472,
     )
     engineLimited.tokenizer = { _, _ -> IntArray(9473) }
     val sessionLimited = newSession(
       engine = engineLimited,
-      settings = { AppSettings(backend = Backend.HYBRID, contextSize = 16384) },
+      settings = { AppSettings(backend = Backend.HEXAGON, contextSize = 16384) },
     )
 
     val (ev1, err1) = collectApiError(sessionLimited.chat(req("Prompt exceeding real limit")))

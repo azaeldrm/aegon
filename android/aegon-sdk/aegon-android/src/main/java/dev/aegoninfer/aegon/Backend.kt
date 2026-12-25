@@ -16,9 +16,6 @@ public enum class Backend(
 
     /** Run inference on the mobile GPU via Vulkan Compute shaders. */
     VULKAN(3),
-
-    /** Run Vulkan GPU prefill paired with Hexagon v75 NPU decode. */
-    HYBRID(4),
     ;
 
     public companion object {

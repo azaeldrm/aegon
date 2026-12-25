@@ -50,39 +50,6 @@ pub enum KvFormat {
     Q8G32,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct KvLayerQ8 {
-    pub n_kv: usize,
-    pub head_dim: usize,
-    pub cap: usize,
-    pub sliding: bool,
-    pub k: Vec<u8>,
-    pub v: Vec<u8>,
-    pub k_sc: Vec<u16>,
-    pub v_sc: Vec<u16>,
-}
-
-impl KvLayerQ8 {
-    pub fn new(n_kv: usize, head_dim: usize, cap: usize, sliding: bool) -> Self {
-        let mut kv = Self::default();
-        kv.reshape(n_kv, head_dim, cap, sliding);
-        kv
-    }
-
-    pub fn reshape(&mut self, n_kv: usize, head_dim: usize, cap: usize, sliding: bool) {
-        debug_assert_eq!(head_dim % 64, 0, "Q8_G32 KV needs head_dim % 64 == 0");
-        self.n_kv = n_kv;
-        self.head_dim = head_dim;
-        self.cap = cap;
-        self.sliding = sliding;
-        let n = n_kv * cap * head_dim;
-        self.k.resize(n, 0);
-        self.v.resize(n, 0);
-        self.k_sc.resize(n / 32, 0);
-        self.v_sc.resize(n / 32, 0);
-    }
-}
-
 #[inline]
 pub fn kv_q8_scale_offset(n_kv: usize, cap: usize, head_dim: usize) -> usize {
     (n_kv * cap * head_dim).next_multiple_of(128)
@@ -102,7 +69,6 @@ pub struct RecurrentLayerState {
 #[derive(Clone, Debug)]
 pub enum LayerState {
     Kv(KvLayerF16),
-    KvQ8(KvLayerQ8),
     Recurrent(RecurrentLayerState),
     None,
 }
@@ -122,102 +88,8 @@ impl HandoffState {
         for l in &self.layers {
             match l {
                 LayerState::Kv(kv) => b += (kv.k.len() + kv.v.len()) * 2,
-                LayerState::KvQ8(kv) => {
-                    b += kv.k.len() + kv.v.len() + (kv.k_sc.len() + kv.v_sc.len()) * 2
-                }
                 LayerState::Recurrent(r) => b += (r.conv.len() + r.s.len()) * 4,
                 LayerState::None => {}
-            }
-        }
-        b
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HandoffPhaseTimings {
-    pub gpu_ms: f64,
-    pub memcpy_ms: f64,
-    pub sync_ms: f64,
-    pub used_gpu: bool,
-}
-
-impl HandoffPhaseTimings {
-    #[inline]
-    pub fn total_ms(&self) -> f64 {
-        self.gpu_ms + self.memcpy_ms + self.sync_ms
-    }
-
-    #[inline]
-    pub fn add_assign(&mut self, other: Self) {
-        self.gpu_ms += other.gpu_ms;
-        self.memcpy_ms += other.memcpy_ms;
-        self.sync_ms += other.sync_ms;
-        self.used_gpu = self.used_gpu || other.used_gpu;
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VhfLayerSpec {
-    pub n_kv: usize,
-    pub head_dim: usize,
-    pub cap: usize,
-    pub sliding: bool,
-    pub format: KvFormat,
-}
-
-pub enum VhfLayerRef<'a> {
-    Kv {
-        n_kv: usize,
-        head_dim: usize,
-        cap: usize,
-        head_stride_slots: usize,
-        live_slots: usize,
-        sliding: bool,
-        k: &'a [u8],
-        v: &'a [u8],
-    },
-    KvQ8 {
-        n_kv: usize,
-        head_dim: usize,
-        cap: usize,
-        head_stride_slots: usize,
-        live_slots: usize,
-        sliding: bool,
-        k: &'a [u8],
-        v: &'a [u8],
-        k_sc: &'a [u8],
-        v_sc: &'a [u8],
-    },
-    Recurrent {
-        conv_bytes: &'a [u8],
-        s_bytes: &'a [u8],
-    },
-    None,
-}
-
-pub struct VhfTransferView<'a> {
-    pub arch: &'a str,
-    pub pos: usize,
-    pub rope_delta: i64,
-    pub layers: &'a [VhfLayerRef<'a>],
-    pub logits: &'a [f32],
-}
-
-impl VhfTransferView<'_> {
-    pub fn live_payload_bytes(&self) -> u64 {
-        let mut b = (self.logits.len() * 4) as u64;
-        for l in self.layers {
-            match l {
-                VhfLayerRef::Kv { n_kv, head_dim, live_slots, .. } => {
-                    b += (2 * (*n_kv) * (*live_slots) * (*head_dim) * 2) as u64;
-                }
-                VhfLayerRef::KvQ8 { n_kv, head_dim, live_slots, .. } => {
-                    b += (2 * (*n_kv) * (*live_slots) * (*head_dim + *head_dim / 16)) as u64;
-                }
-                VhfLayerRef::Recurrent { conv_bytes, s_bytes } => {
-                    b += (conv_bytes.len() + s_bytes.len()) as u64;
-                }
-                VhfLayerRef::None => {}
             }
         }
         b
@@ -245,75 +117,10 @@ pub fn kv_slot_runs(
     }
 }
 
-#[inline]
-pub fn pack_f16_to_vhf_bytes(src: &[u16], dst: &mut [u8]) {
-    debug_assert_eq!(src.len() % 64, 0);
-    debug_assert_eq!(dst.len(), src.len() * 2);
-    for (s64, d128) in src.chunks_exact(64).zip(dst.chunks_exact_mut(128)) {
-        let lo = &s64[..32];
-        let hi = &s64[32..64];
-        for (k, out4) in d128.chunks_exact_mut(4).enumerate() {
-            let w = (lo[k] as u32) | ((hi[k] as u32) << 16);
-            out4.copy_from_slice(&w.to_le_bytes());
-        }
-    }
-}
-
-#[inline]
-pub fn unpack_vhf_bytes_to_f16(src: &[u8], dst: &mut [u16]) {
-    debug_assert_eq!(dst.len() % 64, 0);
-    debug_assert_eq!(src.len(), dst.len() * 2);
-    for (s128, d64) in src.chunks_exact(128).zip(dst.chunks_exact_mut(64)) {
-        let (lo, hi) = d64.split_at_mut(32);
-        for (k, in4) in s128.chunks_exact(4).enumerate() {
-            let w = u32::from_le_bytes([in4[0], in4[1], in4[2], in4[3]]);
-            lo[k] = w as u16;
-            hi[k] = (w >> 16) as u16;
-        }
-    }
-}
-
 pub trait KvStateHandoff {
     fn handoff_arch(&self) -> &'static str;
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String>;
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String>;
-
-    fn accepts_q8_state(&self) -> bool {
-        false
-    }
-
-    fn export_state_q8(&mut self, _out: &mut HandoffState) -> Result<bool, String> {
-        Ok(false)
-    }
-
-    fn supports_vhf_handoff(&self) -> bool {
-        false
-    }
-
-    fn vhf_layer_specs(&self) -> Option<Vec<Option<VhfLayerSpec>>> {
-        None
-    }
-
-    fn export_vhf_with(
-        &mut self,
-        _dst_specs: Option<&[Option<VhfLayerSpec>]>,
-        _consumer: &mut dyn FnMut(&VhfTransferView<'_>) -> Result<Option<HandoffPhaseTimings>, String>,
-    ) -> Result<Option<(HandoffPhaseTimings, u64)>, String> {
-        Ok(None)
-    }
-
-    fn prepare_vhf_export(&mut self, _end_pos: usize, _dst_specs: Option<&[Option<VhfLayerSpec>]>) {}
-
-    fn import_vhf(
-        &mut self,
-        _view: &VhfTransferView<'_>,
-    ) -> Result<Option<HandoffPhaseTimings>, String> {
-        Ok(None)
-    }
-
-    fn last_handoff_phases(&self) -> HandoffPhaseTimings {
-        HandoffPhaseTimings::default()
-    }
 }
 
 pub fn copy_kv_remap(src: &KvLayerF16, dst: &mut KvLayerF16, pos: usize) -> Result<(), String> {
@@ -463,73 +270,6 @@ pub fn f16_head_major_to_q8g32(
     }
 }
 
-pub fn q8g32_slot_to_head_major(
-    q8: &[u32],
-    sc: &[u32],
-    n_kv: usize,
-    hd: usize,
-    src_cap: usize,
-    src_sliding: bool,
-    dst_cap: usize,
-    dst_sliding: bool,
-    positions: std::ops::Range<usize>,
-    q8_out: &mut [u8],
-    sc_out: &mut [u16],
-) {
-    debug_assert_eq!(hd % 64, 0);
-    let (hw, sw) = (hd / 4, hd / 64);
-    for p in positions {
-        let ss = if src_sliding { p % src_cap } else { p };
-        let ds = if dst_sliding { p % dst_cap } else { p };
-        for h in 0..n_kv {
-            let s = (ss * n_kv + h) * hw;
-            let d = (h * dst_cap + ds) * hd;
-            for (w, o) in q8[s..s + hw].iter().zip(q8_out[d..d + hd].chunks_exact_mut(4)) {
-                o.copy_from_slice(&w.to_le_bytes());
-            }
-            let s = (ss * n_kv + h) * sw;
-            let d = (h * dst_cap + ds) * (hd / 32);
-            for (w, o) in sc[s..s + sw].iter().zip(sc_out[d..d + hd / 32].chunks_exact_mut(2)) {
-                o[0] = *w as u16;
-                o[1] = (*w >> 16) as u16;
-            }
-        }
-    }
-}
-
-pub fn q8g32_head_to_slot_major(
-    q8_in: &[u8],
-    sc_in: &[u16],
-    n_kv: usize,
-    hd: usize,
-    src_cap: usize,
-    src_sliding: bool,
-    dst_cap: usize,
-    dst_sliding: bool,
-    positions: std::ops::Range<usize>,
-    q8: &mut [u32],
-    sc: &mut [u32],
-) {
-    debug_assert_eq!(hd % 64, 0);
-    let (hw, sw) = (hd / 4, hd / 64);
-    for p in positions {
-        let ss = if src_sliding { p % src_cap } else { p };
-        let ds = if dst_sliding { p % dst_cap } else { p };
-        for h in 0..n_kv {
-            let s = (h * src_cap + ss) * hd;
-            let d = (ds * n_kv + h) * hw;
-            for (w, i) in q8[d..d + hw].iter_mut().zip(q8_in[s..s + hd].chunks_exact(4)) {
-                *w = u32::from_le_bytes([i[0], i[1], i[2], i[3]]);
-            }
-            let s = (h * src_cap + ss) * (hd / 32);
-            let d = (ds * n_kv + h) * sw;
-            for (w, i) in sc[d..d + sw].iter_mut().zip(sc_in[s..s + hd / 32].chunks_exact(2)) {
-                *w = i[0] as u32 | ((i[1] as u32) << 16);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,33 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn q8_head_major_reorder_is_lossless() {
-        let (n_kv, hd, vk_cap, hex_cap, pos) = (2usize, 128usize, 40usize, 16usize, 53usize);
-        let mut r = Lcg(3);
-        let mut q8: Vec<u32> = (0..vk_cap * n_kv * hd / 4).map(|_| (r.f() * 2e9) as i32 as u32).collect();
-        let mut sc: Vec<u32> = (0..vk_cap * n_kv * hd / 64).map(|_| (r.f() * 2e9) as i32 as u32).collect();
-        let live = pos - hex_cap..pos;
-        let mut kv = KvLayerQ8::new(n_kv, hd, hex_cap, true);
-        q8g32_slot_to_head_major(
-            &q8, &sc, n_kv, hd, vk_cap, true, hex_cap, true, live.clone(), &mut kv.k, &mut kv.k_sc,
-        );
-        let mut f16s = vec![0u16; n_kv * hex_cap * hd];
-        q8g32_to_f16_head_major(&q8, &sc, n_kv, hd, vk_cap, true, hex_cap, true, live.clone(), &mut f16s);
-        for (i, &h) in f16s.iter().enumerate() {
-            let amax = f16_to_f32(kv.k_sc[i / 32]);
-            let x = (kv.k[i] as i8).max(-127) as f32 * (amax * (1.0 / 127.0));
-            assert_eq!(f32_to_f16_fast(x), h, "elem {i}");
-        }
-        let (q8_ref, sc_ref) = (q8.clone(), sc.clone());
-        for p in live.clone() {
-            let s = p % vk_cap;
-            q8[s * n_kv * hd / 4..(s + 1) * n_kv * hd / 4].fill(0);
-            sc[s * n_kv * hd / 64..(s + 1) * n_kv * hd / 64].fill(0);
-        }
-        q8g32_head_to_slot_major(
-            &kv.k, &kv.k_sc, n_kv, hd, hex_cap, true, vk_cap, true, live, &mut q8, &mut sc,
-        );
-        assert_eq!((q8, sc), (q8_ref, sc_ref));
+    fn kv_q8_layout_offsets() {
         assert_eq!(kv_q8_tensor_bytes(2, 16, 128), 4096 + 256);
         assert_eq!(kv_q8_scale_offset(1, 1, 64), 128);
     }
@@ -650,26 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn vhf_pack_unpack_and_slot_runs_wraparound() {
-        let src: Vec<u16> = (0..128u16).map(|i| 0x1000u16.wrapping_add(i.wrapping_mul(37))).collect();
-        let mut packed = vec![0u8; src.len() * 2];
-        pack_f16_to_vhf_bytes(&src, &mut packed);
-
-        for blk in 0..2 {
-            let s = &src[blk * 64..(blk + 1) * 64];
-            let p = &packed[blk * 128..(blk + 1) * 128];
-            for k in 0..32 {
-                let even = u16::from_le_bytes([p[k * 4], p[k * 4 + 1]]);
-                let odd = u16::from_le_bytes([p[k * 4 + 2], p[k * 4 + 3]]);
-                assert_eq!(even, s[k], "block {blk} even lane {k}");
-                assert_eq!(odd, s[32 + k], "block {blk} odd lane {k}");
-            }
-        }
-
-        let mut unpacked = vec![0u16; src.len()];
-        unpack_vhf_bytes_to_f16(&packed, &mut unpacked);
-        assert_eq!(unpacked, src);
-
+    fn kv_slot_runs_wraparound() {
         assert_eq!(kv_slot_runs(5..5, 16, true), (0..0, None));
         assert_eq!(kv_slot_runs(4..12, 16, false), (4..12, None));
         assert_eq!(kv_slot_runs(18..24, 16, true), (2..8, None));

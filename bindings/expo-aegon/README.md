@@ -1,6 +1,6 @@
 # expo-aegon
 
-Standalone Android / Expo native module bridge for the **Aegon** on-device LLM inference engine (Qualcomm Hexagon v75 NPU + Adreno/Mali Vulkan Compute + Hybrid Vulkan/Hexagon + CPU — zero proprietary vendor SDKs).
+Standalone Android / Expo native module bridge for the **Aegon** on-device LLM inference engine (Qualcomm Hexagon v75 NPU + Adreno/Mali Vulkan Compute + CPU — zero proprietary vendor SDKs).
 
 ## Quick Install (Prebuilt Release Tarball)
 
@@ -77,7 +77,7 @@ npm --prefix bindings/expo-aegon run build
 
 ## TypeScript API Usage
 
-### Text Generation, Hybrid Backend & Speculative Decoding
+### Text Generation & Speculative Decoding
 
 ```ts
 import {
@@ -99,8 +99,8 @@ export async function runChatTurn(
   prompt: string,
   draftModelDir?: string
 ) {
-  // 'auto' | 'cpu' | 'hexagon' | 'vulkan' | 'hybrid' (Vulkan prefill + Hexagon decode)
-  const engine = await createEngine({ backend: 'hybrid', numThreads: 4 });
+  // 'auto' | 'cpu' | 'hexagon' | 'vulkan'
+  const engine = await createEngine({ backend: 'auto', numThreads: 4 });
   const model = await loadModel(engine, modelPath);
   const session = await createSession(model, {
     maxContextLen: 4096,

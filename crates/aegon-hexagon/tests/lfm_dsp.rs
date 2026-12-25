@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use aegon_core::config::{DenseLayerKind, Qwen35Config};
 use aegon_core::format::{DATA_ALIGN, DType, align_up};
-use aegon_core::handoff::{HandoffState, KvLayerF16, KvStateHandoff, LayerState, VhfTransferView};
+use aegon_core::handoff::{HandoffState, KvLayerF16, KvStateHandoff, LayerState};
 use aegon_core::quant::{
     f32_to_f16, q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes,
     quantize_act_q8_g32,
@@ -19,9 +19,8 @@ use aegon_hexagon::qwen35_dsp::{
     HEXAGON_MAX_MAPPED_RPCMEM_BYTES, QWEN35_LAYER_FULL_ATTN, QWEN35_LAYER_SHORTCONV,
     QWEN35_LAYER_SLIDING_ATTN, QWEN35_SLAB_FLAG_DUAL_ROPE, QWEN35_SLAB_FLAG_HEAD_GATE,
     QWEN35_SLAB_FLAG_QK_NORM, QWEN35_SLAB_FLAG_SANDWICH_NORM, Qwen35HexLayerOff,
-    Qwen35HexStateLayout, build_qwen35_hexagon_vhf_layers, check_qwen35_hexagon_memory_budget,
-    export_qwen35_state_from_bytes, fill_qwen35_mrope_aux, import_qwen35_state_into_bytes,
-    import_qwen35_vhf_into_bytes, validate_qwen35_hexagon_config,
+    Qwen35HexStateLayout, check_qwen35_hexagon_memory_budget, export_qwen35_state_from_bytes,
+    fill_qwen35_mrope_aux, import_qwen35_state_into_bytes, validate_qwen35_hexagon_config,
 };
 use aegon_hexagon::qwen4_moe_dsp::plan_expert_cache_slabs_for_va;
 use aegon_hexagon::{DspTop2, q4_stripe_rearrange_in_place};
@@ -968,19 +967,8 @@ fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
     let mut hex_bytes_1 = vec![0xA5u8; layout.total_bytes];
     import_qwen35_state_into_bytes(&layout, &mut hex_bytes_1, 320, &exported).unwrap();
 
-    let vhf_layers = build_qwen35_hexagon_vhf_layers(&layout, &hex_bytes_1, exported.pos).unwrap();
-    let view = VhfTransferView {
-        arch: "qwen35",
-        pos: exported.pos,
-        rope_delta: exported.rope_delta,
-        layers: &vhf_layers,
-        logits: &exported.logits,
-    };
-    let mut hex_bytes_2 = vec![0x5Au8; layout.total_bytes];
-    import_qwen35_vhf_into_bytes(&layout, &mut hex_bytes_2, 320, &view).unwrap();
-
     let mut re_exported = HandoffState::default();
-    export_qwen35_state_from_bytes(&layout, &hex_bytes_2, exported.pos, &exported.logits, &mut re_exported).unwrap();
+    export_qwen35_state_from_bytes(&layout, &hex_bytes_1, exported.pos, &exported.logits, &mut re_exported).unwrap();
 
     assert_eq!(re_exported.pos, exported.pos);
     for (l, (a, b)) in exported.layers.iter().zip(re_exported.layers.iter()).enumerate() {
@@ -1056,18 +1044,8 @@ fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
     }
     let mut b25_1 = vec![0u8; layout25.total_bytes];
     import_qwen35_state_into_bytes(&layout25, &mut b25_1, 128, &st25).unwrap();
-    let vhf25 = build_qwen35_hexagon_vhf_layers(&layout25, &b25_1, st25.pos).unwrap();
-    let view25 = VhfTransferView {
-        arch: "qwen35",
-        pos: st25.pos,
-        rope_delta: 0,
-        layers: &vhf25,
-        logits: &[],
-    };
-    let mut b25_2 = vec![0u8; layout25.total_bytes];
-    import_qwen35_vhf_into_bytes(&layout25, &mut b25_2, 128, &view25).unwrap();
     let mut out25 = HandoffState::default();
-    export_qwen35_state_from_bytes(&layout25, &b25_2, st25.pos, &[], &mut out25).unwrap();
+    export_qwen35_state_from_bytes(&layout25, &b25_1, st25.pos, &[], &mut out25).unwrap();
     for (l, (a, b)) in st25.layers.iter().zip(out25.layers.iter()).enumerate() {
         match (a, b) {
             (LayerState::Recurrent(ra), LayerState::Recurrent(rb)) => {

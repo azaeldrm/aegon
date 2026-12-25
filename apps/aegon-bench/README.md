@@ -49,5 +49,5 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 - **Limits:**
   - **Loopback only:** binds strictly to `127.0.0.1`; nothing on Wi-Fi or LAN can connect.
   - **One model at a time:** requests are serialized through a short FIFO queue (and return `503` while a benchmark is running).
-  - **Context window on Hexagon / Hybrid:** at most `2048` tokens; switch to **Vulkan** in Settings for longer prompts.
+  - **Context window on Hexagon:** at most `2048` tokens; switch to **Vulkan** in Settings for longer prompts.
   - **Text only:** image inputs are not supported over the local HTTP API.

@@ -245,7 +245,7 @@ class PublishHfValidationTest(unittest.TestCase):
         bench_md = SCRIPT_PATH.parent.parent / "BENCHMARKS.md"
         o1_hdr, o1_rows = publish_hf.parse_benchmarks_for_model(bench_md, entry.benchmark)
         t1_hdr, t1_rows = publish_hf.parse_benchmarks_for_model(bench_md, entry.drafter_benchmark)
-        self.assertGreaterEqual(len(o1_rows), 3)
+        self.assertEqual([r[0] for r in o1_rows], ["Vulkan", "Hexagon"])
         self.assertGreaterEqual(len(t1_rows), 10)
         self.assertIn("DSpark", t1_hdr)
 
@@ -312,7 +312,16 @@ class PublishHfValidationTest(unittest.TestCase):
         self.assertIn("BENCHMARKS.md` §T1", card)
         self.assertIn("3.38×", card)
         self.assertIn("+344 MiB", card)
-        self.assertIn("skipping it on Hexagon and Hybrid", card)
+        self.assertIn("skipping it on Hexagon to save", card)
+
+    def test_cards_never_quote_the_retired_hybrid_backend(self) -> None:
+        bench_md = SCRIPT_PATH.parent.parent / "BENCHMARKS.md"
+        for entry in publish_hf.MODEL_REGISTRY:
+            header, rows = publish_hf.parse_benchmarks_for_model(bench_md, entry.benchmark)
+            self.assertTrue(rows, entry.id)
+            self.assertNotIn("Handoff", header)
+            self.assertNotIn("Hybrid", str(rows), entry.id)
+            self.assertNotIn("hybrid", entry.backends)
 
     def test_upload_order_is_metadata_then_drafter_then_models_and_defaults_private(self) -> None:
         entry = publish_hf.select_models(["lfm3-1.7b"], include_wave2=False)[0]

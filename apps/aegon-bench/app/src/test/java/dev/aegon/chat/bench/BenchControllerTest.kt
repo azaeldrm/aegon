@@ -35,7 +35,7 @@ class BenchControllerTest {
   val folder = TemporaryFolder()
 
   private val model = BenchModel("m.aegon", "/models/m.aegon", "Gemma 4 E2B", "q3_m", 1L)
-  private val three = BenchProcessor.DEFAULT
+  private val three = BenchProcessor.entries.toSet()
 
   private inner class Setup(
     scope: TestScope,
@@ -61,9 +61,9 @@ class BenchControllerTest {
   @Test
   fun processorsRunOneAfterAnotherInAFixedOrder() = runTest {
     val s = Setup(this)
-    s.controller.start(model, setOf(BenchProcessor.CPU, BenchProcessor.HYBRID, BenchProcessor.HEXAGON))
+    s.controller.start(model, setOf(BenchProcessor.CPU, BenchProcessor.VULKAN, BenchProcessor.HEXAGON))
     advanceUntilIdle()
-    assertEquals(listOf(BenchProcessor.HEXAGON, BenchProcessor.HYBRID, BenchProcessor.CPU), s.engine.tested)
+    assertEquals(listOf(BenchProcessor.HEXAGON, BenchProcessor.VULKAN, BenchProcessor.CPU), s.engine.tested)
     val run = s.state.runs.single()
     assertTrue(run.complete)
     assertEquals(run.id, s.state.freshRunId)
@@ -152,7 +152,7 @@ class BenchControllerTest {
   @Test
   fun leavingTheAppEndsTheRunAndSaysWhy() = runTest {
     val s = Setup(this)
-    s.engine.onTest = { if (it == BenchProcessor.HYBRID) s.controller.onBackground() }
+    s.engine.onTest = { if (it == BenchProcessor.CPU) s.controller.onBackground() }
     s.controller.start(model, three)
     advanceUntilIdle()
     assertEquals(2, s.state.runs.single().done.size)

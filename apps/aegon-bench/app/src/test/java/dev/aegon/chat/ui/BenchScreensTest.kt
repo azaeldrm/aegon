@@ -89,7 +89,6 @@ class BenchScreensTest {
 
   private val hexagon = BenchFakes.measurement(0.91, 2.31, 19.07, 2.31)
   private val vulkan = BenchFakes.measurement(1.36, 2.18, 15.42, 2.64, wave = 9)
-  private val hybrid = BenchFakes.measurement(1.92, 2.74, 18.86, 3.05, wave = 20)
   private val cpu = BenchFakes.measurement(0.62, 9.84, 6.31, 2.12, wave = 4)
 
   private fun ms(text: String) = LocalDateTime.parse(text).toInstant(ZoneOffset.UTC).toEpochMilli()
@@ -99,7 +98,6 @@ class BenchScreensTest {
     today, true,
     BenchProcessor.HEXAGON to done(hexagon),
     BenchProcessor.VULKAN to done(vulkan),
-    BenchProcessor.HYBRID to done(hybrid),
   )
   private val withCpu = full.copy(id = today - 1, entries = full.entries + BenchEntry(BenchProcessor.CPU, done(cpu)))
   private val older = full.copy(id = 5, startedAtMs = ms("2026-03-01T18:30:00"), modelName = "qwen3.5-2b")
@@ -107,7 +105,7 @@ class BenchScreensTest {
     today - 2, false,
     BenchProcessor.HEXAGON to done(hexagon),
     BenchProcessor.VULKAN to BenchResult.Failed("Not enough memory for this model", "Vulkan allocation failed"),
-    BenchProcessor.HYBRID to BenchResult.NotRun,
+    BenchProcessor.CPU to BenchResult.NotRun,
   )
 
   private fun waiting(vararg finished: Pair<BenchProcessor, BenchResult>) = finished.fold(
@@ -183,8 +181,8 @@ class BenchScreensTest {
   }
 
   @Test fun lastProcessor() = shoot("bench-race") {
-    val run = waiting(BenchProcessor.HEXAGON to done(hexagon), BenchProcessor.VULKAN to done(vulkan))
-    Bench(running(live(run, BenchProcessor.HYBRID, hybrid, 90)), now = start + 9 * second)
+    val run = waiting(BenchProcessor.HEXAGON to done(hexagon))
+    Bench(running(live(run, BenchProcessor.VULKAN, vulkan, 90)), now = start + 9 * second)
   }
 
   @Test fun stopping() = shoot("bench-stopping") {
@@ -232,7 +230,7 @@ class BenchScreensTest {
     harness.interact({ Bench(BenchState(), actions = actions(onRun = { m, p -> ran = m.id to p })) }) {
       rule.onNodeWithText("CPU").assertIsOff()
       rule.onNodeWithText("qwen3.5-2b").performClick()
-      listOf("HEXAGON", "VULKAN", "HYBRID").forEach { rule.onNodeWithText(it).assertIsOn().performClick() }
+      listOf("HEXAGON", "VULKAN").forEach { rule.onNodeWithText(it).assertIsOn().performClick() }
       rule.onNodeWithText("Run benchmark").assertIsNotEnabled()
       rule.onNodeWithText("Choose at least one processor.").assertIsDisplayed()
       rule.onNodeWithText("CPU").performClick()
@@ -288,7 +286,7 @@ class BenchScreensTest {
     harness.interact({ Bench(BenchState(runs = listOf(full, older))) }) {
       rule.onNodeWithText("Results").performClick()
       rule.onNodeWithText("Past runs").performClick()
-      rule.onNodeWithText("Yesterday 18:30 · 3 processors").performClick()
+      rule.onNodeWithText("Yesterday 18:30 · 2 processors").performClick()
       rule.onNodeWithText("Yesterday 18:30 · q3_m").assertIsDisplayed()
     }
   }
@@ -315,15 +313,15 @@ class BenchScreensTest {
     var dark by mutableStateOf(true)
     harness.interact({ Look(dark) }) {
       rule.runOnIdle {
-        assertEquals(Color(0xFFF4D438), seen[BenchProcessor.HYBRID])
         assertEquals(Color(0xFFF2F1EB), seen[BenchProcessor.VULKAN])
         assertEquals(Color(0xFF85888B), seen[BenchProcessor.HEXAGON])
+        assertEquals(Color(0xFF5FA8E0), seen[BenchProcessor.CPU])
         dark = false
       }
       rule.runOnIdle {
-        assertEquals(Color(0xFF8A7200), seen[BenchProcessor.HYBRID])
         assertEquals(Color(0xFF101113), seen[BenchProcessor.VULKAN])
         assertEquals(Color(0xFF85867F), seen[BenchProcessor.HEXAGON])
+        assertEquals(Color(0xFF2468A0), seen[BenchProcessor.CPU])
       }
     }
   }
@@ -337,18 +335,18 @@ class BenchScreensTest {
     }
     harness.interact({ Bench(BenchState(runs = listOf(full), freshRunId = full.id)) }) {
       inOrder(
-        hasContentDescription("Hybrid, prefill:", substring = true),
-        hasContentDescription("Hybrid, decode:", substring = true),
+        hasContentDescription("Vulkan, prefill:", substring = true),
+        hasContentDescription("Vulkan, decode:", substring = true),
       )
     }
-    harness.interact({ Bench(running(live(waiting(), BenchProcessor.HYBRID, hybrid, 74)), now = start + 7 * second) }) {
+    harness.interact({ Bench(running(live(waiting(), BenchProcessor.VULKAN, vulkan, 74)), now = start + 7 * second) }) {
       inOrder(
         hasContentDescription("Prefill ", substring = true),
-        hasContentDescription("Hybrid, decode"),
+        hasContentDescription("Vulkan, decode"),
         sameRow = false,
       )
     }
-    harness.interact({ Sheet { BenchDetailSheet(full, full.entries[2], "", "") {} } }) {
+    harness.interact({ Sheet { BenchDetailSheet(full, full.entries[1], "", "") {} } }) {
       inOrder(hasText("Prefill"), hasText("Decode"))
     }
   }
@@ -401,7 +399,7 @@ class BenchScreensTest {
   }
 
   @Test
-  fun vulkanOnlyModelDisablesHexagonAndHybridInBench() {
+  fun vulkanOnlyModelDisablesHexagonInBench() {
     val granite8b = SampleData.model(
       family = "Granite 4.2 8B",
       fileName = "granite-4.2-8b-q4.aegon",
@@ -412,7 +410,6 @@ class BenchScreensTest {
     var ran: Set<BenchProcessor>? = null
     harness.interact({ Bench(BenchState(), models = state, actions = actions(onRun = { _, p -> ran = p })) }) {
       rule.onNodeWithText("HEXAGON").assertIsNotEnabled()
-      rule.onNodeWithText("HYBRID").assertIsNotEnabled()
       rule.onNodeWithText("VULKAN").assertIsEnabled().assertIsOn()
       rule.onNodeWithText("Run benchmark").assertIsEnabled().performClick()
       rule.runOnIdle { assertEquals(setOf(BenchProcessor.VULKAN), ran) }

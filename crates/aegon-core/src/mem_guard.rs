@@ -254,53 +254,6 @@ pub fn check_pinned_memory(planned_bytes: u64, hint: Option<&str>) -> Result<(),
     check_pinned_memory_decision(planned_bytes, avail, mem_margin_bytes(), hint)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HybridMode {
-    Simultaneous,
-    Staged,
-}
-
-pub fn choose_hybrid_mode(
-    force_staged: bool,
-    vk_pinned: u64,
-    hex_pinned: u64,
-    mem_available_bytes: Option<u64>,
-    margin_bytes: u64,
-    hint: Option<&str>,
-) -> Result<HybridMode, String> {
-    if !force_staged {
-        let sum = vk_pinned.saturating_add(hex_pinned);
-        if check_pinned_memory_decision(sum, mem_available_bytes, margin_bytes, hint).is_ok() {
-            return Ok(HybridMode::Simultaneous);
-        }
-    }
-    let peak = vk_pinned.max(hex_pinned);
-    check_pinned_memory_decision(peak, mem_available_bytes, margin_bytes, hint)?;
-    Ok(HybridMode::Staged)
-}
-
-pub fn choose_hybrid_mode_live(
-    force_staged: bool,
-    vk_pinned: u64,
-    hex_pinned: u64,
-    hint: Option<&str>,
-) -> Result<HybridMode, String> {
-    let avail = read_mem_available_bytes();
-    if avail.is_none() && (vk_pinned > 0 || hex_pinned > 0) {
-        eprintln!(
-            "aegon: warning: could not read MemAvailable from /proc/meminfo; skipping pinned-memory guard"
-        );
-    }
-    choose_hybrid_mode(
-        force_staged,
-        vk_pinned,
-        hex_pinned,
-        avail,
-        mem_margin_bytes(),
-        hint,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,42 +344,6 @@ Cached:         1800000 kB
         assert!(check_pinned_memory_decision(100 * GIB, None, DEFAULT_MEM_MARGIN_BYTES, None).is_ok());
         let _g = ScopedMemAvailableOverride::new(None);
         assert!(check_pinned_memory(100 * GIB, Some("try --backend cpu")).is_ok());
-    }
-
-    #[test]
-    fn hybrid_mode_choice_dense_and_moe() {
-        let avail = Some(5 * GIB);
-        let margin = DEFAULT_MEM_MARGIN_BYTES;
-
-        assert_eq!(
-            choose_hybrid_mode(false, 1200 * MIB, 1200 * MIB, avail, margin, None).unwrap(),
-            HybridMode::Simultaneous
-        );
-
-        assert_eq!(
-            choose_hybrid_mode(false, 2200 * MIB, 2200 * MIB, avail, margin, None).unwrap(),
-            HybridMode::Staged
-        );
-
-        assert!(choose_hybrid_mode(false, 4096 * MIB, 2000 * MIB, avail, margin, None).is_err());
-
-        assert_eq!(
-            choose_hybrid_mode(true, 100 * MIB, 100 * MIB, avail, margin, None).unwrap(),
-            HybridMode::Staged
-        );
-
-        let s24_avail = Some(3899 * MIB);
-        let err = choose_hybrid_mode(
-            true,
-            7168 * MIB,
-            2339 * MIB,
-            s24_avail,
-            margin,
-            Some("try --backend hexagon"),
-        )
-        .unwrap_err();
-        assert!(err.contains("try --backend hexagon"), "got: {err}");
-        assert!(err.contains("7.0 GB of pinned memory"), "got: {err}");
     }
 
     #[test]

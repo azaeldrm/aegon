@@ -164,46 +164,6 @@ unsafe fn aegon_session_create_inner(
             Ok(vs) => (SessionInner::Gemma4Vulkan(vs), 0u64),
             Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
         },
-        ModelInner::Gemma4Hybrid(slot) => {
-            let effective_ctx = max_ctx;
-            let vtcm = slot.decode.vtcm_bytes;
-            let hex_sess = match Gemma4HexagonSession::new(Arc::clone(&slot.decode), effective_ctx, m.num_threads) {
-                Ok(hs) => hs,
-                Err(e) => { set_last_error(format!("hybrid hexagon session failed: {e}")); return AegonStatus::ErrBackend; }
-            };
-            let vk_sess = match slot.acquire_prefill() {
-                Some(vm) => match Gemma4VulkanSession::new(vm, effective_ctx, m.num_threads) {
-                    Ok(vs) => Some(vs),
-                    Err(e) => { set_last_error(format!("hybrid vulkan session failed: {e}")); return AegonStatus::ErrBackend; }
-                },
-                None => None,
-            };
-            let hybrid = HybridSession::new(
-                vk_sess,
-                hex_sess,
-                HybridConfig::from_env(),
-                Some(slot.make_release_hook()),
-            );
-            (SessionInner::Gemma4Hybrid(hybrid), vtcm)
-        }
-        ModelInner::Gemma4StagedHybrid(hm) => {
-            let effective_ctx = max_ctx;
-            match Gemma4StagedHybridSession::new(
-                Arc::clone(hm),
-                effective_ctx,
-                m.num_threads,
-                StagedHybridConfig::from_env(),
-            ) {
-                Ok(hs) => {
-                    let vtcm = hs.vtcm_bytes();
-                    (SessionInner::Gemma4StagedHybrid(hs), vtcm)
-                }
-                Err(e) => {
-                    set_last_error(format!("hybrid staged session failed: {e}"));
-                    return AegonStatus::ErrBackend;
-                }
-            }
-        }
         ModelInner::Qwen35Cpu(qm) => (
             SessionInner::Qwen35Cpu(Qwen35CpuSession::new(Arc::clone(qm), max_ctx, m.num_threads)),
             0u64,
@@ -222,46 +182,6 @@ unsafe fn aegon_session_create_inner(
             Ok(qs) => (SessionInner::Qwen35Vulkan(qs), 0u64),
             Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
         },
-        ModelInner::Qwen35Hybrid(slot) => {
-            let effective_ctx = max_ctx;
-            let vtcm = slot.decode.vtcm_bytes;
-            let hex_sess = match Qwen35HexagonSession::new(Arc::clone(&slot.decode), effective_ctx, m.num_threads) {
-                Ok(hs) => hs,
-                Err(e) => { set_last_error(format!("hybrid hexagon session failed: {e}")); return AegonStatus::ErrBackend; }
-            };
-            let vk_sess = match slot.acquire_prefill() {
-                Some(vm) => match Qwen35VulkanSession::new(vm, effective_ctx) {
-                    Ok(vs) => Some(vs),
-                    Err(e) => { set_last_error(format!("hybrid vulkan session failed: {e}")); return AegonStatus::ErrBackend; }
-                },
-                None => None,
-            };
-            let hybrid = HybridSession::new(
-                vk_sess,
-                hex_sess,
-                HybridConfig::from_env(),
-                Some(slot.make_release_hook()),
-            );
-            (SessionInner::Qwen35Hybrid(hybrid), vtcm)
-        }
-        ModelInner::Qwen35StagedHybrid(hm) => {
-            let effective_ctx = max_ctx;
-            match Qwen35StagedHybridSession::new(
-                Arc::clone(hm),
-                effective_ctx,
-                m.num_threads,
-                StagedHybridConfig::from_env(),
-            ) {
-                Ok(hs) => {
-                    let vtcm = hs.vtcm_bytes();
-                    (SessionInner::Qwen35StagedHybrid(hs), vtcm)
-                }
-                Err(e) => {
-                    set_last_error(format!("hybrid staged session failed: {e}"));
-                    return AegonStatus::ErrBackend;
-                }
-            }
-        }
         ModelInner::Qwen4MoeCpu(qm) => (
             SessionInner::Qwen4MoeCpu(Qwen4MoeCpuSession::new(Arc::clone(qm), max_ctx, m.num_threads)),
             0u64,
@@ -290,26 +210,6 @@ unsafe fn aegon_session_create_inner(
             Ok(qs) => (SessionInner::Qwen4MoeVulkan(qs), 0u64),
             Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
         },
-        ModelInner::Qwen4MoeHybrid(hm) => {
-            let effective_ctx = max_ctx;
-            let mut staged_cfg = StagedHybridConfig::from_env();
-            staged_cfg.speculative = speculative_enabled;
-            match Qwen4MoeHybridSession::new(
-                Arc::clone(hm),
-                effective_ctx,
-                m.num_threads,
-                staged_cfg,
-            ) {
-                Ok(hs) => {
-                    let vtcm = hs.vtcm_bytes();
-                    (SessionInner::Qwen4MoeHybrid(hs), vtcm)
-                }
-                Err(e) => {
-                    set_last_error(format!("hybrid moe session failed: {e}"));
-                    return AegonStatus::ErrBackend;
-                }
-            }
-        }
         ModelInner::Dory2Cpu(dm) => (
             SessionInner::Dory2Cpu(Dory2CpuSession::new(Arc::clone(dm), max_ctx, m.num_threads)),
             0u64,
@@ -548,7 +448,7 @@ pub unsafe extern "C" fn aegon_session_get_stats(
                 prefill_ms: s.prefill_ms,
                 decode_tokens: s.decode_tokens,
                 decode_ms: s.decode_ms,
-                vtcm_bytes: s.inner.vtcm_bytes().unwrap_or(s.vtcm_bytes),
+                vtcm_bytes: s.vtcm_bytes,
             };
         }
         AegonStatus::Ok

@@ -16,7 +16,7 @@ import ExpoAegon, {
 export const IMAGE_MARKER = '<__aegon_image__>' as const;
 
 /** Execution backend for Aegon inference. */
-export type AegonBackend = 'auto' | 'cpu' | 'hexagon' | 'vulkan' | 'hybrid';
+export type AegonBackend = 'auto' | 'cpu' | 'hexagon' | 'vulkan';
 
 /** Quantization profile for `.gguf` to `.aegon` model packing. */
 export type AegonPackProfile = 'q4' | 'q3_m' | 'q3_s';
@@ -131,7 +131,7 @@ export interface EngineOptions {
   dspLibDir?: string;
   /** Optional explicit Vulkan pipeline cache file path (defaults to app cache directory). */
   vkCachePath?: string;
-  /** Model-load context cap in tokens (`0` or omitted = default: 8192, or 4096 for MoE on Hexagon/Hybrid). */
+  /** Model-load context cap in tokens (`0` or omitted = default: 8192, or 4096 for MoE on Hexagon). */
   maxContextLen?: number;
   /** Engine-level speculative decoding mode (`'default'` | `'on'` | `'off'`). */
   speculativeMode?: AegonSpeculativeMode;
@@ -287,7 +287,6 @@ function normalizeBackend(value: string): AegonBackend {
     case 'cpu':
     case 'hexagon':
     case 'vulkan':
-    case 'hybrid':
     case 'auto':
       return value;
     default:

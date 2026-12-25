@@ -976,7 +976,7 @@ fn dory2_vulkan_abi_contract_suite() {
 }
 
 #[test]
-fn dory2_hexagon_max_context_and_hybrid_refused() {
+fn dory2_hexagon_max_context() {
     let pack = build_tiny_dory2_pack(None);
     let weights = WeightSource::open(&pack.0).unwrap();
     let cfg = weights.load_dory2_config().unwrap();
@@ -1043,45 +1043,6 @@ fn dory2_hexagon_max_context_and_hybrid_refused() {
         assert!(model.is_null());
         assert!(last_err().contains("exceeds Hexagon limit"), "{}", last_err());
         assert_eq!(rpcmem_alloc_count(), rpc_before);
-        unsafe { aegon_engine_destroy(engine) };
-    }
-
-    {
-        let eng_opts = AegonEngineOpts {
-            backend: AegonBackend::Hybrid,
-            num_threads: 1,
-            dsp_lib_dir: std::ptr::null(),
-            vk_cache_path: std::ptr::null(),
-            max_context_len: 0,
-            speculative_mode: 0,
-        };
-        let mut engine = std::ptr::null_mut();
-        assert_eq!(unsafe { aegon_engine_create(&eng_opts, &mut engine) }, AegonStatus::Ok);
-
-        let mut max_ctx = 999u32;
-        assert_eq!(
-            unsafe { aegon_model_max_context(engine, c_path.as_ptr(), &mut max_ctx) },
-            AegonStatus::ErrBackend
-        );
-        assert_eq!(max_ctx, 0);
-        let ctx_err = last_err();
-        assert!(
-            ctx_err.contains("not supported yet"),
-            "Hybrid max_context err: {ctx_err}"
-        );
-
-        let mut model = std::ptr::null_mut();
-        assert_eq!(
-            unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) },
-            AegonStatus::ErrBackend
-        );
-        assert!(model.is_null());
-        let load_err = last_err();
-        assert!(
-            load_err.contains("not supported yet"),
-            "Hybrid load err: {load_err}"
-        );
-
         unsafe { aegon_engine_destroy(engine) };
     }
 
