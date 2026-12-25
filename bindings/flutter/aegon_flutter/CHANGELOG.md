@@ -1,3 +1,7 @@
+## 0.1.1
+
+* Sync `AegonCatalog` with Granite 4.2 3B DFlash drafter and published MiniCPM5-15B-A2.5B, aligned to `dev.aegoninfer:aegon-android:0.1.1`.
+
 ## 0.1.0
 
 * Initial Android Flutter plugin wrapping `dev.aegoninfer:aegon-android:0.1.0` over a single `MethodChannel`.

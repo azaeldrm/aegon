@@ -16,7 +16,7 @@ android {
     minSdk = 31
     targetSdk = 36
     versionCode = (project.findProperty("aegonVersionCode") as? String)?.toIntOrNull() ?: 1
-    versionName = (project.findProperty("aegonVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.1.0"
+    versionName = (project.findProperty("aegonVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.1.1"
     ndk { abiFilters += "arm64-v8a" }
 
     externalNativeBuild {

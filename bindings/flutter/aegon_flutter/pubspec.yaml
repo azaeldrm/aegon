@@ -1,6 +1,6 @@
 name: aegon_flutter
 description: Android Flutter plugin for the Aegon on-device LLM inference engine.
-version: 0.1.0
+version: 0.1.1
 publish_to: none
 repository: https://github.com/azaeldrm/aegon
 

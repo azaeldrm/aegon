@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aegon-abi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aegon-core",
  "aegon-cpu",
@@ -14,18 +14,18 @@ dependencies = [
 
 [[package]]
 name = "aegon-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "aegon-cpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aegon-core",
 ]
 
 [[package]]
 name = "aegon-hexagon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aegon-core",
  "aegon-cpu",
@@ -33,11 +33,11 @@ dependencies = [
 
 [[package]]
 name = "aegon-probe"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "aegon-vulkan"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aegon-core",
  "aegon-cpu",
