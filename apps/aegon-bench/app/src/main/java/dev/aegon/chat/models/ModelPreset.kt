@@ -135,149 +135,63 @@ data class ModelPreset(
 
 object Wave1Artifacts {
   const val ORG_BASE_URL = "https://huggingface.co/AegonInfer"
-
-  data class FileDigest(val bytes: Long, val sha256: String)
-
-  val LFM3_1_7B_Q4 = FileDigest(
-    bytes = 979_953_792L,
-    sha256 = "494325178fe38bf4fd8cca35749993b7624d3439a85f84d31f69b0051f8c731a",
-  )
-  val MINICPM5_2B_Q4 = FileDigest(
-    bytes = 1_419_352_320L,
-    sha256 = "36fb101bea9e1f23b745bad35e9bb765928d84f6a0bd3a8acb0634eb7aa1cd1c",
-  )
-  val GRANITE_42_3B_Q4 = FileDigest(
-    bytes = 2_061_488_128L,
-    sha256 = "05a55c130ce3abb01f176d330aa4423ca94a3aed683db0b6611ee267657d11b7",
-  )
-  val GRANITE_42_8B_Q4 = FileDigest(
-    bytes = 4_948_584_448L,
-    sha256 = "fb5409602a4e8d2906842f448a4682003b24f8d419e641d1b75902338179a2a8",
-  )
-
-  val QWEN_35_2B_Q4 = FileDigest(
-    bytes = 1_734_380_800L,
-    sha256 = "1a9d491c99370848901b728df9f2d71c00ffec6a4cb3ffa90cd20a05bd35791d",
-  )
-  val QWEN_35_4B_Q4 = FileDigest(
-    bytes = 3_056_677_888L,
-    sha256 = "16fe96c39b6869fe50547e9a3f61ea86dfa22dc7dde703a632128ab94c6432a9",
-  )
-  val GEMMA_4_E2B_Q4 = FileDigest(
-    bytes = 2_952_169_344L,
-    sha256 = "ec927488dc9b6107f8c76b445edcbe60cec218f45a0bda723aefc0254b18d299",
-  )
-  val GEMMA_4_E4B_Q4 = FileDigest(
-    bytes = 4_549_076_608L,
-    sha256 = "a6cec0c4d144ee0f3e5986dbec13d314eb88e8b2de5043343a9cddc5b4241fea",
-  )
-
-  val LFM3_1_7B_DRAFTER_CONFIG = FileDigest(
-    bytes = 830L,
-    sha256 = "b269559309577e43e5ee58ea03f7e53429cf56774615453a258b9331afc29320",
-  )
-  val LFM3_1_7B_DRAFTER_WEIGHTS = FileDigest(
-    bytes = 655_422_810L,
-    sha256 = "151e206e98a02544d33aa26771c7819042bb0800e18d97943de9fabcdf170f39",
-  )
   const val LFM3_1_7B_DRAFTER_RUNTIME_BYTES = 344L * 1024L * 1024L
 
-  val QWEN_35_2B_DRAFTER_CONFIG = FileDigest(
-    bytes = 2_908L,
-    sha256 = "ed1c1723241f23f7f4e23430759cbd7dcfb4103cbdfe052bfe7626b57c2615b4",
+  fun artifact(model: CatalogModel): PrebuiltArtifact = PrebuiltArtifact(
+    profile = PackProfile.entries.first { it.tag == model.quant },
+    fileName = model.file.name,
+    url = model.file.url,
+    sizeBytes = model.file.sizeBytes,
+    sha256 = model.file.sha256,
   )
-  val QWEN_35_2B_DRAFTER_WEIGHTS = FileDigest(
-    bytes = 121_658_032L,
-    sha256 = "06feba6e547a72b1c40798be0c57e6156e89a860c3e2bb62ce2d54f104b8d017",
-  )
-  val QWEN_35_4B_DRAFTER_CONFIG = FileDigest(
-    bytes = 3_161L,
-    sha256 = "ddc63e1c717afa86c865bb5e01313d89d72bb53b97ad4a8a03ba8510c0621670",
-  )
-  val QWEN_35_4B_DRAFTER_WEIGHTS = FileDigest(
-    bytes = 241_200_832L,
-    sha256 = "7e42172e7451bc3a522d986eb15fac88780dc7f7c4c8832dd5844603b590ee35",
-  )
-  val GEMMA_4_E2B_DRAFTER_CONFIG = FileDigest(
-    bytes = 2_356L,
-    sha256 = "5d01e9f3f8e969aa8147201a26e849c05446c7c746fa918101ed0622b201db15",
-  )
-  val GEMMA_4_E2B_DRAFTER_WEIGHTS = FileDigest(
-    bytes = 157_565_344L,
-    sha256 = "28b11aa1fef73e655107984e0024ed1b149df4b8b36dcb95f27cca603eabc960",
-  )
-  val GEMMA_4_E4B_DRAFTER_CONFIG = FileDigest(
-    bytes = 2_356L,
-    sha256 = "190a55c13f78f2634134a2a9dfc75a58489bc14513d767a16a20272d7fadbbae",
-  )
-  val GEMMA_4_E4B_DRAFTER_WEIGHTS = FileDigest(
-    bytes = 159_138_208L,
-    sha256 = "9d0e2053067590cae9a8f4fcc57eefbe20dff90599360458ebd451e5cb5c947d",
-  )
-
-  fun fileUrl(repo: String, path: String): String = "$ORG_BASE_URL/$repo/resolve/main/$path"
-
-  fun artifact(repo: String, profile: PackProfile, fileName: String, digest: FileDigest): PrebuiltArtifact =
-    PrebuiltArtifact(
-      profile = profile,
-      fileName = fileName,
-      url = fileUrl(repo, fileName),
-      sizeBytes = digest.bytes,
-      sha256 = digest.sha256,
-    )
 
   fun directDrafter(
     id: String,
-    repo: String,
     format: DrafterFormat,
-    config: FileDigest,
-    weights: FileDigest,
+    model: CatalogModel,
     runtimeBytes: Long? = null,
-  ): DrafterSpec = DrafterSpec(
-    id = id,
-    format = format,
-    repoBaseUrl = "$ORG_BASE_URL/$repo/resolve/main/drafter",
-    configUrl = fileUrl(repo, "drafter/${DrafterStorage.CONFIG_FILE_NAME}"),
-    configExpectedBytes = config.bytes,
-    configExpectedSha256 = config.sha256,
-    weightsUrl = fileUrl(repo, "drafter/${format.weightsFileName}"),
-    weightsExpectedBytes = weights.bytes,
-    weightsExpectedSha256 = weights.sha256,
-    runtimeBytes = runtimeBytes,
-  )
+  ): DrafterSpec {
+    val drafter = requireNotNull(model.drafter) { "${model.name} has no drafter in the catalog" }
+    require(drafter.weights.name == format.weightsFileName) { "${model.name} drafter is not $format" }
+    return DrafterSpec(
+      id = id,
+      format = format,
+      repoBaseUrl = drafter.config.url.removeSuffix("/${drafter.config.name}"),
+      configUrl = drafter.config.url,
+      configExpectedBytes = drafter.config.sizeBytes,
+      configExpectedSha256 = drafter.config.sha256,
+      weightsUrl = drafter.weights.url,
+      weightsExpectedBytes = drafter.weights.sizeBytes,
+      weightsExpectedSha256 = drafter.weights.sha256,
+      runtimeBytes = runtimeBytes,
+    )
+  }
 }
 
 object ModelCatalog {
   private fun presetOf(
     id: String,
-    displayName: String,
+    model: CatalogModel,
     family: ChatTemplateFamily,
-    artifacts: List<PrebuiltArtifact>,
-    hasEmbeddedVision: Boolean = false,
     drafter: DrafterSpec? = null,
-    vulkanOnly: Boolean = false,
     minFreeRamBytes: Long? = null,
     kvBytesPerToken: Long = DeviceFit.DEFAULT_KV_BYTES_PER_TOKEN,
   ): ModelPreset {
-    val byProfile = linkedMapOf<PackProfile, PrebuiltArtifact>()
-    for (art in artifacts) {
-      byProfile[art.profile] = art
-    }
-    val defaultArt = byProfile[PackProfile.DEFAULT] ?: artifacts.first()
+    val artifact = Wave1Artifacts.artifact(model)
     return ModelPreset(
       id = id,
-      displayName = displayName,
+      displayName = model.name,
       family = family,
-      quant = defaultArt.profile.tag,
-      fileName = defaultArt.fileName,
-      url = defaultArt.url,
-      sizeBytes = defaultArt.sizeBytes,
-      sha256 = defaultArt.sha256,
+      quant = artifact.profile.tag,
+      fileName = artifact.fileName,
+      url = artifact.url,
+      sizeBytes = artifact.sizeBytes,
+      sha256 = artifact.sha256,
       format = ModelFormat.AEGON,
-      hasEmbeddedVision = hasEmbeddedVision,
+      hasEmbeddedVision = model.hasVision,
       drafter = drafter,
-      artifacts = byProfile,
-      vulkanOnly = vulkanOnly,
+      artifacts = mapOf(artifact.profile to artifact),
+      vulkanOnly = model.vulkanOnly,
       minFreeRamBytes = minFreeRamBytes,
       kvBytesPerToken = kvBytesPerToken,
     )
@@ -285,164 +199,85 @@ object ModelCatalog {
 
   val LFM3_1_7B = presetOf(
     id = "lfm3-1.7b",
-    displayName = "LFM3-1.7B",
+    model = CatalogData.LFM3_1_7B,
     family = ChatTemplateFamily.LFM3,
     kvBytesPerToken = 12_288L,
-    artifacts = listOf(
-      Wave1Artifacts.artifact(
-        repo = "LFM3-1.7B-aegon",
-        profile = PackProfile.Q4,
-        fileName = "LFM3-1.7B-q4.aegon",
-        digest = Wave1Artifacts.LFM3_1_7B_Q4,
-      ),
-    ),
     drafter = Wave1Artifacts.directDrafter(
       id = "lfm3-1.7b-dspark",
-      repo = "LFM3-1.7B-aegon",
       format = DrafterFormat.LFM3_DSPARK,
-      config = Wave1Artifacts.LFM3_1_7B_DRAFTER_CONFIG,
-      weights = Wave1Artifacts.LFM3_1_7B_DRAFTER_WEIGHTS,
+      model = CatalogData.LFM3_1_7B,
       runtimeBytes = Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES,
     ),
   )
 
   val MINICPM5_2B = presetOf(
     id = "minicpm5-2b",
-    displayName = "MiniCPM5-2B",
+    model = CatalogData.MINICPM5_2B,
     family = ChatTemplateFamily.MINICPM5,
     kvBytesPerToken = 43_008L,
-    artifacts = listOf(
-      Wave1Artifacts.artifact(
-        repo = "MiniCPM5-2B-aegon",
-        profile = PackProfile.Q4,
-        fileName = "MiniCPM5-2B-q4.aegon",
-        digest = Wave1Artifacts.MINICPM5_2B_Q4,
-      ),
-    ),
   )
 
   val QWEN_35_2B = presetOf(
     id = "qwen35-2b",
-    displayName = "Qwen3.5-2B",
+    model = CatalogData.QWEN3_5_2B,
     family = ChatTemplateFamily.QWEN35,
-    hasEmbeddedVision = true,
     kvBytesPerToken = 12_288L,
-    artifacts = listOf(
-      Wave1Artifacts.artifact(
-        repo = "Qwen3.5-2B-aegon",
-        profile = PackProfile.Q4,
-        fileName = "Qwen3.5-2B-q4.aegon",
-        digest = Wave1Artifacts.QWEN_35_2B_Q4,
-      ),
-    ),
     drafter = Wave1Artifacts.directDrafter(
       id = "qwen35-2b-mtp",
-      repo = "Qwen3.5-2B-aegon",
       format = DrafterFormat.QWEN_MTP,
-      config = Wave1Artifacts.QWEN_35_2B_DRAFTER_CONFIG,
-      weights = Wave1Artifacts.QWEN_35_2B_DRAFTER_WEIGHTS,
+      model = CatalogData.QWEN3_5_2B,
     ),
   )
 
   val GRANITE_42_3B = presetOf(
     id = "granite-4.2-3b",
-    displayName = "Granite 4.2 3B",
+    model = CatalogData.GRANITE_4_2_3B,
     family = ChatTemplateFamily.GRANITE4,
     kvBytesPerToken = 81_920L,
-    artifacts = listOf(
-      Wave1Artifacts.artifact(
-        repo = "granite-4.2-3b-aegon",
-        profile = PackProfile.Q4,
-        fileName = "granite-4.2-3b-q4.aegon",
-        digest = Wave1Artifacts.GRANITE_42_3B_Q4,
-      ),
-    ),
   )
 
   val GEMMA_4_E2B = presetOf(
     id = "gemma-4-e2b",
-    displayName = "Gemma 4 E2B",
+    model = CatalogData.GEMMA_4_E2B,
     family = ChatTemplateFamily.GEMMA4,
-    hasEmbeddedVision = true,
     kvBytesPerToken = 6_144L,
-    artifacts = listOf(
-      Wave1Artifacts.artifact(
-        repo = "gemma-4-E2B-it-aegon",
-        profile = PackProfile.Q4,
-        fileName = "gemma-4-E2B-it-q4.aegon",
-        digest = Wave1Artifacts.GEMMA_4_E2B_Q4,
-      ),
-    ),
     drafter = Wave1Artifacts.directDrafter(
       id = "gemma-4-e2b-it-assistant",
-      repo = "gemma-4-E2B-it-aegon",
       format = DrafterFormat.GEMMA_ASSISTANT,
-      config = Wave1Artifacts.GEMMA_4_E2B_DRAFTER_CONFIG,
-      weights = Wave1Artifacts.GEMMA_4_E2B_DRAFTER_WEIGHTS,
+      model = CatalogData.GEMMA_4_E2B,
     ),
   )
 
   val QWEN_35_4B = presetOf(
     id = "qwen35-4b",
-    displayName = "Qwen3.5-4B",
+    model = CatalogData.QWEN3_5_4B,
     family = ChatTemplateFamily.QWEN35,
-    hasEmbeddedVision = true,
     kvBytesPerToken = 32_768L,
-    artifacts = listOf(
-      Wave1Artifacts.artifact(
-        repo = "Qwen3.5-4B-aegon",
-        profile = PackProfile.Q4,
-        fileName = "Qwen3.5-4B-q4.aegon",
-        digest = Wave1Artifacts.QWEN_35_4B_Q4,
-      ),
-    ),
     drafter = Wave1Artifacts.directDrafter(
       id = "qwen35-4b-mtp",
-      repo = "Qwen3.5-4B-aegon",
       format = DrafterFormat.QWEN_MTP,
-      config = Wave1Artifacts.QWEN_35_4B_DRAFTER_CONFIG,
-      weights = Wave1Artifacts.QWEN_35_4B_DRAFTER_WEIGHTS,
+      model = CatalogData.QWEN3_5_4B,
     ),
   )
 
   val GEMMA_4_E4B = presetOf(
     id = "gemma-4-e4b",
-    displayName = "Gemma 4 E4B",
+    model = CatalogData.GEMMA_4_E4B,
     family = ChatTemplateFamily.GEMMA4,
-    hasEmbeddedVision = true,
     kvBytesPerToken = 16_384L,
-    artifacts = listOf(
-      Wave1Artifacts.artifact(
-        repo = "gemma-4-E4B-it-aegon",
-        profile = PackProfile.Q4,
-        fileName = "gemma-4-E4B-it-q4.aegon",
-        digest = Wave1Artifacts.GEMMA_4_E4B_Q4,
-      ),
-    ),
     drafter = Wave1Artifacts.directDrafter(
       id = "gemma-4-e4b-it-assistant",
-      repo = "gemma-4-E4B-it-aegon",
       format = DrafterFormat.GEMMA_ASSISTANT,
-      config = Wave1Artifacts.GEMMA_4_E4B_DRAFTER_CONFIG,
-      weights = Wave1Artifacts.GEMMA_4_E4B_DRAFTER_WEIGHTS,
+      model = CatalogData.GEMMA_4_E4B,
     ),
   )
 
   val GRANITE_42_8B = presetOf(
     id = "granite-4.2-8b",
-    displayName = "Granite 4.2 8B",
+    model = CatalogData.GRANITE_4_2_8B,
     family = ChatTemplateFamily.GRANITE4,
-    vulkanOnly = true,
     minFreeRamBytes = 6_100_000_000L,
     kvBytesPerToken = 163_840L,
-    artifacts = listOf(
-      Wave1Artifacts.artifact(
-        repo = "granite-4.2-8b-aegon",
-        profile = PackProfile.Q4,
-        fileName = "granite-4.2-8b-q4.aegon",
-        digest = Wave1Artifacts.GRANITE_42_8B_Q4,
-      ),
-    ),
   )
 
   val presets: List<ModelPreset> = listOf(

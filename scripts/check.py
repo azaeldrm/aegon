@@ -20,7 +20,7 @@ ESLINT_BIN = f"{BINDING}/node_modules/eslint/bin/eslint.js"
 HELP_TEXT = """The one command that checks the repository. Runs every step, then lists the ones that failed.
 
     ./scripts/check.py --policy-only   repository invariants alone (about a second)
-    ./scripts/check.py [--quick]       policy, ruff, ktlint, eslint, script tests, Expo typecheck,
+    ./scripts/check.py [--quick]       policy, model catalog, ruff, ktlint, eslint, script tests, Expo typecheck,
                                        site benchmark rows, clippy, Rust tests (test-all.py --quick)
     ./scripts/check.py --full          the same with test-all.py --full: the gate before a merge
 
@@ -66,6 +66,7 @@ def steps(mode: str, include_site: bool) -> list[Step]:
         return [policy, site] if include_site else [policy]
     todo = [
         policy,
+        Step("model catalog", [sys.executable, "scripts/gen_catalog.py", "--check"]),
         Step("ruff", ["ruff", "check"], hint=SETUP_LINTERS),
         Step(
             "ktlint",

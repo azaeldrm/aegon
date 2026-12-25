@@ -88,6 +88,7 @@ The SDK and bench scripts copy native libraries into `src/main/jniLibs/` and `sr
 
 - `include/aegon.h`: the public C header. `bindings/expo-aegon` keeps an identical tracked copy.
 - `scripts/`: checks (`check.py`, `repo_policy.py`, `test-all.py`), builds, package verification, Q4 calibration (`calibrate-q4.py`) and Hugging Face publishing.
+- `models.json`: the one place for model download links, sizes, SHA-256s and capabilities. `scripts/gen_catalog.py` writes `AegonCatalog.kt` (SDK), `catalog.ts` (Expo) and `CatalogData.kt` (bench app) from it, and checks it against `scripts/publish-hf.py`.
 - `site/`: static website; see `site/README.md`.
 - `.local/` (gitignored): worktrees, models, caches and mission notes.
 

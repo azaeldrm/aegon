@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import gen_catalog as gen
+import repo_policy as policy
+
+REAL = gen.reader_for(gen.ROOT)
+CATALOG = json.loads(REAL(gen.CATALOG) or "")
+OUTPUTS = (gen.SDK_KOTLIN, gen.EXPO_TS, gen.BENCH_KOTLIN)
+
+
+def find(data, model_id):
+    return next(m for m in data["models"] if m["id"] == model_id)
+
+
+class CatalogTest(unittest.TestCase):
+    def setUp(self):
+        self.data = copy.deepcopy(CATALOG)
+
+    def problems(self, overlay=None):
+        files = {gen.CATALOG: json.dumps(self.data), **(overlay or {})}
+        return gen.catalog_problems(lambda path: files[path] if path in files else REAL(path))
+
+    def assertProblem(self, expected, overlay=None):
+        found = self.problems(overlay)
+        self.assertTrue(any(expected in p for p in found), f"no {expected!r} in {found}")
+
+
+class RealCatalog(CatalogTest):
+    def test_repository_is_current(self):
+        self.assertEqual(gen.catalog_problems(REAL), [])
+
+    def test_output_is_deterministic(self):
+        models = gen.parse_catalog(json.dumps(self.data))
+        self.assertEqual(gen.render_all(models), gen.render_all(copy.deepcopy(models)))
+
+    def test_unpublished_models_stay_out_of_the_bench_app(self):
+        held = [m for m in self.data["models"] if not m["published"]]
+        self.assertTrue(held)
+        for model in held:
+            self.assertNotIn(model["fileName"], REAL(gen.BENCH_KOTLIN))
+            self.assertIn(model["fileName"], REAL(gen.SDK_KOTLIN))
+            self.assertIn(model["fileName"], REAL(gen.EXPO_TS))
+
+    def test_no_output_mentions_the_retired_hybrid_backend(self):
+        for path in (gen.CATALOG, *OUTPUTS):
+            self.assertNotIn("hybrid", (REAL(path) or "").lower())
+
+
+class Schema(CatalogTest):
+    def test_bad_values(self):
+        cases = (
+            ("sha256", "A" * 64, "64 lowercase hex"),
+            ("sha256", "a" * 63, "64 lowercase hex"),
+            ("sha256", "a" * 64 + "\n", "sha256: must be a non-empty string"),
+            ("sizeBytes", 0, "positive integer"),
+            ("sizeBytes", -1, "positive integer"),
+            ("sizeBytes", 1.5, "positive integer"),
+            ("sizeBytes", True, "positive integer"),
+            ("sizeBytes", "1", "positive integer"),
+            ("sizeBytes", 2**53, "positive integer"),
+            ("minRamGb", 2**31, "positive integer"),
+            ("defaultMaxCtx", 0, "positive integer"),
+            ("archId", 6, "archId: must be one of"),
+            ("archId", 5, "supportsLoops: must be true exactly"),
+            ("supportsLoops", True, "supportsLoops: must be true exactly"),
+            ("tier", "XL", "tier: must be one of"),
+            ("quant", "q3_m", "-<quant>.aegon"),
+            ("family", "llama", "family: must be one of"),
+            ("published", 1, "must be true or false"),
+            ("hasVision", "yes", "must be true or false"),
+            ("id", "LFM3 1.7B", "lowercase words"),
+            ("name", "", "non-empty string"),
+            ("name", " LFM3", "start or end with a space"),
+            ("repo", "LFM3-1.7B-aegon", "<org>/<name>"),
+            ("fileName", "../x-q4.aegon", "plain name"),
+            ("drafter", None, "must be an object"),
+        )
+        for field, value, expected in cases:
+            with self.subTest(field=field, value=value):
+                self.data = copy.deepcopy(CATALOG)
+                find(self.data, "lfm3-1.7b")[field] = value
+                self.assertProblem(expected)
+
+    def test_bad_urls(self):
+        good = find(self.data, "lfm3-1.7b")["url"]
+        cases = (
+            (good.replace("https:", "http:"), "must use https"),
+            (good.replace("https://", "https://user:secret@"), "credentials"),
+            (good.replace("huggingface.co", "huggingface.co:443"), "must not name a port"),
+            (good.replace("huggingface.co", "huggingface.co:"), "must not name a port"),
+            (good.replace("huggingface.co", "huggingface.co:x"), "not a valid URL"),
+            (good.replace("huggingface.co", "example.com"), "must be https://huggingface.co/"),
+            (good.replace("LFM3-1.7B-aegon", "MiniCPM5-2B-aegon"), "must be https://huggingface.co/"),
+            (good + "?download=1", "must be https://huggingface.co/"),
+        )
+        for url, expected in cases:
+            with self.subTest(url):
+                find(self.data, "lfm3-1.7b")["url"] = url
+                self.assertProblem(expected)
+
+    def test_missing_and_unknown_fields(self):
+        find(self.data, "lfm3-1.7b").pop("sha256")
+        self.assertProblem("missing sha256")
+        self.data = copy.deepcopy(CATALOG)
+        find(self.data, "lfm3-1.7b")["sha"] = "x"
+        self.assertProblem("unknown sha")
+
+    def test_drafter_files(self):
+        cases = (
+            (lambda d: d.update(kind="eagle"), "kind: must be one of"),
+            (lambda d: d.update(dirName="../drafter"), "plain folder name"),
+            (lambda d: d["files"].pop(), "config and the weights"),
+            (lambda d: d["files"].reverse(), "must be config.json"),
+            (lambda d: d["files"][1].update(sha256="0"), "64 lowercase hex"),
+            (lambda d: d["files"][1].update(url=d["files"][0]["url"]), "must be https://huggingface.co/"),
+        )
+        for change, expected in cases:
+            with self.subTest(expected):
+                self.data = copy.deepcopy(CATALOG)
+                change(find(self.data, "qwen3.5-2b")["drafter"])
+                self.assertProblem(expected)
+
+    def test_repeats(self):
+        self.data["models"].append(copy.deepcopy(self.data["models"][0]))
+        self.assertProblem("repeated id lfm3-1.7b")
+        self.data = copy.deepcopy(CATALOG)
+        find(self.data, "minicpm5-2b")["sha256"] = find(self.data, "lfm3-1.7b")["sha256"]
+        self.assertProblem("repeated sha256")
+        text = json.dumps(CATALOG).replace('"id": "lfm3-1.7b"', '"id": "x", "id": "lfm3-1.7b"')
+        self.assertProblem("repeated key id", {gen.CATALOG: text})
+
+    def test_broken_files(self):
+        self.assertProblem("not valid JSON", {gen.CATALOG: "{"})
+        self.assertProblem("models.json: missing", {gen.CATALOG: None})
+        self.assertProblem("non-empty list", {gen.CATALOG: '{"models": []}'})
+
+    def test_something_must_be_recommendable(self):
+        for model in self.data["models"]:
+            model["published"] = False
+        self.assertProblem("nothing to recommend")
+
+
+class PublishScript(CatalogTest):
+    def test_catalog_must_match_the_publish_registry(self):
+        cases = (
+            ("lfm3-1.7b", "name", "LFM3"),
+            ("lfm3-1.7b", "archId", 2),
+            ("lfm3-1.7b", "hasVision", True),
+            ("lfm3-1.7b", "vulkanOnly", True),
+            ("lfm3-1.7b", "isMoE", True),
+            ("granite-4.2-8b", "vulkanOnly", False),
+            ("qwen4-35b-a3b", "isMoE", False),
+        )
+        for model_id, field, value in cases:
+            with self.subTest(model=model_id, field=field):
+                self.data = copy.deepcopy(CATALOG)
+                find(self.data, model_id)[field] = value
+                self.assertProblem(f"{model_id} {field} is")
+
+    def test_drafter_must_match(self):
+        find(self.data, "gemma-4-e2b").pop("drafter")
+        self.assertProblem("gemma-4-e2b drafter is None")
+
+    def test_model_sets_must_match(self):
+        self.data["models"].pop()
+        self.assertProblem("missing minicpm5-15b-a2.5b")
+        self.data = copy.deepcopy(CATALOG)
+        find(self.data, "lfm3-1.7b")["id"] = "lfm3-2b"
+        self.assertProblem("lfm3-2b is not in scripts/publish-hf.py")
+
+    def test_renamed_published_file(self):
+        script = REAL(gen.PUBLISH_SCRIPT)
+        old = 'files={"q4": "LFM3-1.7B-q4.aegon"}'
+        self.assertIn(old, script)
+        self.assertProblem(
+            "lfm3-1.7b files is", {gen.PUBLISH_SCRIPT: script.replace(old, 'files={"q4": "LFM3-q4.aegon"}')}
+        )
+
+
+class GeneratedFiles(CatalogTest):
+    def test_tampered_output(self):
+        for path in OUTPUTS:
+            with self.subTest(path):
+                text = REAL(path)
+                self.assertProblem(f"{path}: out of date", {path: text + "\n"})
+                self.assertProblem(f"{path}: out of date", {path: text.replace("979953792", "979953793", 1)})
+                self.assertProblem(f"{path}: missing", {path: None})
+
+    def test_changed_source(self):
+        find(self.data, "lfm3-1.7b")["sizeBytes"] += 1
+        self.assertEqual(len(self.problems()), len(OUTPUTS))
+
+    def test_strings_are_escaped(self):
+        self.assertEqual(gen.kotlin_literal('a$b"c'), '"a\\$b\\"c"')
+        self.assertEqual(gen.typescript_literal("it's \"x\""), "'it\\'s \"x\"'")
+
+    def test_repo_policy_catches_a_hand_edit(self):
+        text = REAL(gen.EXPO_TS).replace("tier: 'S'", "tier: 'M'", 1)
+        found = policy.CHECKS["catalog"](policy.Repo(policy.ROOT, {gen.EXPO_TS: text.encode()}))
+        self.assertEqual(found, [f"{gen.EXPO_TS}: out of date. Run ./scripts/gen_catalog.py"])
+
+
+class CommandLine(CatalogTest):
+    def run_main(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return gen.main(list(args))
+
+    def test_check_reports_and_generate_repairs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in (gen.CATALOG, gen.PUBLISH_SCRIPT, *OUTPUTS):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(REAL(path), encoding="utf-8")
+            self.assertEqual(self.run_main("--check", "--root", tmp), 0)
+            target = root / gen.BENCH_KOTLIN
+            target.write_text("stale", encoding="utf-8")
+            self.assertEqual(self.run_main("--check", "--root", tmp), 1)
+            self.assertEqual(target.read_text(encoding="utf-8"), "stale")
+            self.assertEqual(self.run_main("--root", tmp), 0)
+            self.assertEqual(target.read_text(encoding="utf-8"), REAL(gen.BENCH_KOTLIN))
+            target.write_bytes(target.read_bytes().replace(b"\n", b"\r\n"))
+            self.assertEqual(self.run_main("--check", "--root", tmp), 1)
+
+    def test_invalid_catalog_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / gen.PUBLISH_SCRIPT).write_text(REAL(gen.PUBLISH_SCRIPT), encoding="utf-8")
+            (root / gen.CATALOG).write_text("{}", encoding="utf-8")
+            self.assertEqual(self.run_main("--root", tmp), 1)
+            self.assertEqual({p.name for p in root.iterdir()}, {"scripts", gen.CATALOG})
+
+
+if __name__ == "__main__":
+    unittest.main()

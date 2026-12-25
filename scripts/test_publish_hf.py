@@ -249,12 +249,15 @@ class PublishHfValidationTest(unittest.TestCase):
         self.assertGreaterEqual(len(t1_rows), 10)
         self.assertIn("DSpark", t1_hdr)
 
+        catalog = json.loads((SCRIPT_PATH.parent.parent / "models.json").read_text(encoding="utf-8"))
+        model = next(m for m in catalog["models"] if m["id"] == "lfm3-1.7b")
+        config, weights = model["drafter"]["files"]
         vfiles = [
             publish_hf.ValidatedFile(
                 relpath="LFM3-1.7B-q4.aegon",
                 local_path=Path("LFM3-1.7B-q4.aegon"),
-                size=979_953_792,
-                sha256="494325178fe38bf4fd8cca35749993b7624d3439a85f84d31f69b0051f8c731a",
+                size=model["sizeBytes"],
+                sha256=model["sha256"],
                 git_blob_sha1="0" * 40,
                 kind="model",
                 profile="q4",
@@ -262,16 +265,16 @@ class PublishHfValidationTest(unittest.TestCase):
             publish_hf.ValidatedFile(
                 relpath="drafter/config.json",
                 local_path=Path("drafter/config.json"),
-                size=830,
-                sha256="b269559309577e43e5ee58ea03f7e53429cf56774615453a258b9331afc29320",
+                size=config["sizeBytes"],
+                sha256=config["sha256"],
                 git_blob_sha1="1" * 40,
                 kind="drafter_config",
             ),
             publish_hf.ValidatedFile(
                 relpath="drafter/model.safetensors",
                 local_path=Path("drafter/model.safetensors"),
-                size=655_422_810,
-                sha256="151e206e98a02544d33aa26771c7819042bb0800e18d97943de9fabcdf170f39",
+                size=weights["sizeBytes"],
+                sha256=weights["sha256"],
                 git_blob_sha1="2" * 40,
                 kind="drafter_weights",
             ),
