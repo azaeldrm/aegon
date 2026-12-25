@@ -77,7 +77,6 @@ Full commit-by-commit benchmark evolution is tracked in [BENCHMARKS.md](BENCHMAR
 | **`aegon` — `Qwen4-35B-A3B`** (+20B Engram, Vulkan / HVX) | 26.10 → **21.67 GB** | 7.0–7.7 s → **1.70–3.43 s** | 40L DeltaNet+GQA + 4-HC + 20B Engram + 256×Top-8 MoE (`Q2_G32` + async UFS + `B=16` grouped) | **`4.86`** / **`5.19–5.35 tok/s`** | **`5.09–5.23`** / **`4.04 tok/s`** | **`2,048–32,768`** | HVX prefill **5.10×** (**beats Vulkan `4.86`!**), decode **2.93×**; 2,168-slot LRU; exact `ORION-9472` |
 | *Ref: Murmur Chat — `Gemma 4 E2B` (QNN 2.52 NPU)* | *2.30 GB (`.litertlm`)* | *`0.98 s`* | *LiteRT-LM 0.20.1 + Qualcomm QNN 2.52 HTP (closed HMX)* | ***`1,118–6,176 tok/s`*** | ***`42–51 tok/s`*** | *`4,096` (`int8`)* | *Same S24 Ultra; SM8650-only AOT binary; `0.5–1.1 GB` PSS* |
 | *Ref: Murmur Chat — `Gemma 4 E2B` (LiteRT-LM OpenCL GPU)* | *2.30 GB (`.litertlm`)* | *—* | *LiteRT-LM 0.20.1 OpenCL FP16 GPU* | ***`617–715 tok/s`*** | ***`22–33 tok/s`*** | *`4,096–24,576`* | *Same S24 Ultra; FP16 GPU (2/12 number-copying misses)* |
-| *Ref: North Star — `Qwen4-35B-A3B` (@redp314)* | *~2.39 bpw trunk* | *—* | *Bare-metal C on Galaxy Z Fold 8 Hexagon v81 NPU (8 MB VTCM)* | ***`up to 675 tok/s`*** | ***`29–35` (`38.5–51.7` MTP)*** | *`64K–128K`* | *Hexagon v81 reference ceiling* |
 
 ### Bare-Metal Kernel Optimizations Verified Live
 - **Adreno 750 Vulkan 1.3 Compute (26 `spirv-val`-verified shaders, persistent `VkPipelineCache`, `53.2 GB/s` DRAM)**:

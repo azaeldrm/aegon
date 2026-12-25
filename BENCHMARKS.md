@@ -5,7 +5,7 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 
 ---
 
-## 0. Current Best Verified Runs & North Star Scoreboard
+## 0. Current Best Verified Runs
 
 Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-23). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "prose + drafter" = ordinary text with the model's MTP drafter attached (`--draft-model`, a separate 117–231 MB file; sections I, L and M); "grounded" = speculative decode while copying from the prompt, with or without the drafter, whichever was faster. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
 
@@ -102,7 +102,6 @@ Speed depends on free RAM: experts that don't fit are read from flash. With 3.7�
 | :--- | :--- | :---: | :---: |
 | Gemma 4 E2B | Murmur, QNN 2.52 NPU (closed HMX), same phone | `1,143–1,270` (HMX, section V) / `1,118–6,176` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `42–51` |
 | Gemma 4 E2B | Murmur, LiteRT-LM OpenCL GPU, same phone | `658` / `617–715` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `22–33` |
-| Qwen4-35B-A3B | North Star (@redp314), Z Fold 8 Hexagon v81 | `12.4` / up to `675` | `8.00` (`G32`), **`10.18`** (`G64`) / `29–35` (`38.5–51.7` MTP) |
 
 ---
 
@@ -1218,4 +1217,3 @@ All North Star features running together (`AEGON_HVX_UDMA=1` default + `--backen
 | :--- | :--- | :---: | :---: | :--- |
 | Murmur Chat — `Gemma 4 E2B` (QNN 2.52 NPU) | S24 Ultra, LiteRT-LM 0.20.1 + closed QNN HMX | `1,118–6,176` | `42–51` | SM8650-only AOT `.litertlm` (`2.30 GB`) |
 | Murmur Chat — `Gemma 4 E2B` (OpenCL GPU) | S24 Ultra, LiteRT-LM 0.20.1 OpenCL FP16 | `617–715` | `22–33` | 2/12 number-copying misses |
-| North Star — `Qwen4-35B-A3B` (`@redp314`) | Z Fold 8 Hexagon v81 NPU (`2.39 bpw` trunk) | `up to 675` | `29–35` (`38.5–51.7` MTP) | 8 MB VTCM, 64K–128K ctx |
