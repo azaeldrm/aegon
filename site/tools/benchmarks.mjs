@@ -29,7 +29,7 @@ const rank = Object.fromEntries(MODES.map(([mode]) => {
 const row = (m) => {
   const order = MODES.map(([mode, , cls]) => `--o-${cls}:${rank[mode](m)}`).join(";");
   const notes = MODES.filter(([mode]) => m[mode]?.note).map(([mode, , cls]) => `<small class="nt" data-m="${cls}">${esc(m[mode].note)}</small>`).join("");
-  const cells = MODES.map(([mode, , cls, only]) => {
+  const cells = MODES.map(([mode, , cls]) => {
     const d = m[mode];
     if (!d) return `<span class="none" data-m="${cls}">${MODES.find(([o]) => m[o])[3]}</span>`;
     const fig = ([k]) => `<span class="v ${cls}" data-m="${cls}"><b>${num(d[k])}<small> tok/s</small></b><i style="--v:${(d[k] / most[mode][k]).toFixed(4)}"></i></span>`;
