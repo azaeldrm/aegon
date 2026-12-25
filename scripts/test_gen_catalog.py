@@ -44,12 +44,18 @@ class RealCatalog(CatalogTest):
         self.assertEqual(gen.render_all(models), gen.render_all(copy.deepcopy(models)))
 
     def test_unpublished_models_stay_out_of_the_bench_app(self):
-        held = [m for m in self.data["models"] if not m["published"]]
-        self.assertTrue(held)
-        for model in held:
-            self.assertNotIn(model["fileName"], REAL(gen.BENCH_KOTLIN))
-            self.assertIn(model["fileName"], REAL(gen.SDK_KOTLIN))
-            self.assertIn(model["fileName"], REAL(gen.EXPO_TS))
+        sample = copy.deepcopy(self.data)
+        sample["models"][0]["published"] = False
+        rendered = gen.render_all(gen.parse_catalog(json.dumps(sample)))
+        held_file = sample["models"][0]["fileName"]
+        self.assertNotIn(held_file, rendered[gen.BENCH_KOTLIN])
+        self.assertIn(held_file, rendered[gen.SDK_KOTLIN])
+        self.assertIn(held_file, rendered[gen.EXPO_TS])
+        for model in self.data["models"]:
+            if not model["published"]:
+                self.assertNotIn(model["fileName"], REAL(gen.BENCH_KOTLIN))
+                self.assertIn(model["fileName"], REAL(gen.SDK_KOTLIN))
+                self.assertIn(model["fileName"], REAL(gen.EXPO_TS))
 
     def test_no_output_mentions_the_retired_hybrid_backend(self):
         for path in (gen.CATALOG, *OUTPUTS):

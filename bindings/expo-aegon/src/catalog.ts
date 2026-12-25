@@ -361,7 +361,7 @@ export const AEGON_MODELS: readonly AegonModelSpec[] = [
     vulkanOnly: false,
     supportsLoops: false,
     tier: 'M',
-    published: false,
+    published: true,
     drafter: null,
   },
 ];

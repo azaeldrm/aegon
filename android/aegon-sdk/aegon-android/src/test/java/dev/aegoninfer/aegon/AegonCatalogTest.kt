@@ -39,9 +39,9 @@ class AegonCatalogTest {
     }
 
     @Test
-    fun publishedModelsLeaveOutHeldOnes() {
+    fun publishedModelsMatchPublishedFlag() {
         assertEquals(AegonCatalog.models.filter { it.published }, AegonCatalog.publishedModels)
-        assertTrue(AegonCatalog.publishedModels.size < AegonCatalog.models.size)
+        assertTrue(AegonCatalog.publishedModels.isNotEmpty())
     }
 
     @Test

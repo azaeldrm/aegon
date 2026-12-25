@@ -359,7 +359,7 @@ public object AegonCatalog {
             vulkanOnly = false,
             supportsLoops = false,
             tier = "M",
-            published = false,
+            published = true,
         ),
     )
 
