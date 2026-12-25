@@ -339,6 +339,7 @@ fn attach_dflash_draft_model(
                     s.drafter = NgramDrafter::new(eff_max_k);
                     s.spec_policy
                         .reconfigure(eff_max_k, DraftCostModel::FixedPass);
+                    s.spec_policy.set_cold_start_guard(true);
                     s.dspark_tap_layers = tap_layers;
                     s.dspark_paused_for_session = false;
                     s.mtp_drafter = Some(MtpSessionDrafter::DFlashGpu(Box::new(gpu_d)));
@@ -451,6 +452,7 @@ fn attach_dflash_draft_model(
                     s.drafter = NgramDrafter::new(npu_eff_max_k);
                     s.spec_policy
                         .reconfigure(npu_eff_max_k, DraftCostModel::FixedPass);
+                    s.spec_policy.set_cold_start_guard(true);
                     s.dspark_tap_layers = tap_layers;
                     s.dspark_paused_for_session = false;
                     s.mtp_drafter = Some(MtpSessionDrafter::DFlashNpu(Box::new(npu_d)));
@@ -519,6 +521,7 @@ fn attach_dflash_draft_model(
     s.drafter = NgramDrafter::new(eff_max_k);
     s.spec_policy
         .reconfigure(eff_max_k, DraftCostModel::FixedPass);
+    s.spec_policy.set_cold_start_guard(true);
     s.dspark_tap_layers = tap_layers;
     s.dspark_paused_for_session = false;
     s.mtp_drafter = Some(MtpSessionDrafter::DFlash(Box::new(drafter)));

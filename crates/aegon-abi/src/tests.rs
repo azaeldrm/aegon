@@ -1274,6 +1274,7 @@ fn draft_model_detach_error_isolation_and_dspark_to_qwen35_switch() {
         assert!((*spec_s).mtp_drafter.as_ref().is_some_and(|d| d.is_dspark()));
         assert_eq!((*spec_s).spec_max_k, 7);
         assert_eq!((*spec_s).spec_policy.cost_model(), DraftCostModel::FixedPass);
+        assert!(!(*spec_s).spec_policy.cold_start_guard());
         (*spec_s).test_hooks = Some(SpecTestHooks {
             forced_k_pattern: vec![3],
             disable_ngram: true,
@@ -2277,6 +2278,7 @@ fn dflash_abi_errors_pause_switch_and_handoff_state_roundtrip() {
         assert_eq!((*spec_s).dspark_tap_layers, vec![0, 2, 3]);
         assert_eq!((*spec_s).spec_max_k, 7);
         assert_eq!((*spec_s).spec_policy.cost_model(), DraftCostModel::FixedPass);
+        assert!((*spec_s).spec_policy.cold_start_guard());
     }
 
     assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_bad_hs.as_ptr()) }, AegonStatus::ErrFormat);
@@ -3102,14 +3104,17 @@ fn run_dflash_npu_emu_child(dsp_dir: &Path, model_path: &Path, dflash_a: &Path, 
         assert_eq!(ts, tb, "post-reset decode mismatch");
     }
     assert!(npu_state(spec_s).1 > 0);
+    assert!(unsafe { (*spec_s).spec_policy.cold_start_guard() });
     assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, std::ptr::null()) }, AegonStatus::Ok);
     assert!(unsafe { (*spec_s).dflash_npu_aux_buf.is_empty() });
+    assert!(!unsafe { (*spec_s).spec_policy.cold_start_guard() });
 
     unsafe {
         aegon_session_reset(base_s);
         aegon_session_reset(spec_s);
     }
     assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_db.as_ptr()) }, AegonStatus::Ok);
+    assert!(unsafe { (*spec_s).spec_policy.cold_start_guard() });
     unsafe {
         (*spec_s).test_hooks = Some(SpecTestHooks {
             forced_k_pattern: vec![2],

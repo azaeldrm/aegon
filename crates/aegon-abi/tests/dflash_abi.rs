@@ -2828,3 +2828,132 @@ fn real_granite_dflash_abi_4cat_256() {
         256,
     );
 }
+
+#[test]
+#[ignore]
+fn record_granite_policy_traces() {
+    use aegon_vulkan::dflash_vk::DFlashTargetGpu;
+    use aegon_vulkan::qwen35_vk::{Qwen35VulkanModel, Qwen35VulkanSession};
+    use std::sync::Arc;
+
+    let out_dir = PathBuf::from(
+        std::env::var("AEGON_GRANITE_TRACE_OUT_DIR")
+            .expect("set AEGON_GRANITE_TRACE_OUT_DIR"),
+    );
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let ws = WeightSource::open(Path::new(GRANITE_MODEL)).unwrap();
+    let model = Arc::new(Qwen35VulkanModel::load(ws, 2048).unwrap());
+    let loader = DFlashLoader::open(GRANITE_DFLASH).unwrap();
+    let dcfg = loader.cfg().clone();
+    let tap_layers = dcfg.tap_after_layers().unwrap();
+    let mut drafter = DFlashVulkanDrafter::from_loader(
+        &loader,
+        DFlashTargetGpu::from_qwen35(Arc::clone(&model)),
+        DFlashGpuQuant::Q4G32,
+        2048,
+        4,
+    )
+    .unwrap();
+    let mut sess = Qwen35VulkanSession::new(Arc::clone(&model), 2048).unwrap();
+    sess.set_aux_host_readback(false);
+    sess.set_aux_hidden_layers(&tap_layers).unwrap();
+
+    let cats = [
+        ("granite_prose_1", "prose", PROMPT_PROSE_1),
+        ("granite_code_1", "code", PROMPT_CODE_1),
+        ("granite_math_1", "math", PROMPT_MATHS_1),
+        ("granite_grounded_1", "grounded", PROMPT_GROUNDED_1),
+    ];
+    let max_new = 256usize;
+    let eos_ids: Vec<u32> = model.cfg.eos_token_ids.clone();
+
+    for (name, cat, prompt) in cats {
+        sess.reset();
+        drafter.reset();
+        let formatted = ChatTemplate::Granite.format_user_turn(prompt, false);
+        let prompt_tokens = model
+            .tokenizer
+            .encode(&formatted, model.tokenizer.add_bos_default);
+        sess.prefill_tokens_with_aux(&prompt_tokens, Some(&mut drafter)).unwrap();
+        let first_tok = argmax_f32(&sess.logits);
+
+        let mut target_nexts = Vec::with_capacity(max_new);
+        let mut drafts: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(max_new);
+        let mut cur_tok = first_tok;
+        for step in 0..max_new {
+            let mut dt = Vec::new();
+            let mut dc = Vec::new();
+            drafter.draft(cur_tok, 7, &mut dt, &mut dc).unwrap();
+            drafts.push((dt, dc));
+
+            let pos_before = sess.pos;
+            let next = sess.forward_token_argmax(cur_tok).unwrap();
+            let view = sess.verify_aux_hidden_device().unwrap();
+            drafter.defer_device_aux(pos_before, 1, view).unwrap();
+            target_nexts.push(next);
+            cur_tok = next;
+            if eos_ids.contains(&next) && step + 1 >= max_new {
+                break;
+            }
+        }
+
+        let mut steps_json = Vec::with_capacity(target_nexts.len());
+        for i in 0..target_nexts.len() {
+            let (ref dt, ref dc) = drafts[i];
+            let mut m = 0usize;
+            for j in 0..dt.len().min(7) {
+                if i + j < target_nexts.len() && dt[j] == target_nexts[i + j] {
+                    m += 1;
+                } else {
+                    break;
+                }
+            }
+            let c_str: Vec<String> = (0..7)
+                .map(|j| format!("{:.4}", dc.get(j).copied().unwrap_or(0.0)))
+                .collect();
+            steps_json.push(format!(
+                "{{\"t\":{},\"m\":{m},\"c\":[{}]}}",
+                target_nexts[i],
+                c_str.join(",")
+            ));
+        }
+        let p_str: Vec<String> = prompt_tokens.iter().map(|t| t.to_string()).collect();
+        let e_str: Vec<String> = eos_ids.iter().map(|t| t.to_string()).collect();
+        let json = format!(
+            "{{\"name\":\"{name}\",\"category\":\"{cat}\",\"eos_ids\":[{}],\"turns\":[{{\"prompt_tokens\":[{}],\"first_token\":{first_tok},\"steps\":[{}]}}]}}",
+            e_str.join(","),
+            p_str.join(","),
+            steps_json.join(","),
+        );
+        std::fs::write(out_dir.join(format!("{name}.json")), json).unwrap();
+        let mean_m: f64 = (0..target_nexts.len())
+            .map(|i| {
+                let (ref dt, _) = drafts[i];
+                let mut m = 0usize;
+                for j in 0..dt.len().min(7) {
+                    if i + j < target_nexts.len() && dt[j] == target_nexts[i + j] {
+                        m += 1;
+                    } else {
+                        break;
+                    }
+                }
+                m as f64
+            })
+            .sum::<f64>()
+            / target_nexts.len() as f64;
+        eprintln!("[granite-trace] wrote {name}.json (steps={}, mean_match={mean_m:.2})", target_nexts.len());
+    }
+}
+
+fn argmax_f32(xs: &[f32]) -> u32 {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in xs.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i as u32
+}

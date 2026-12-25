@@ -18,6 +18,7 @@ pub enum DraftCostModel {
 pub struct AdaptiveSpecPolicy {
     max_k: usize,
     cost_model: DraftCostModel,
+    cold_start_guard: bool,
     t_ms: [f64; MAX_DRAFT_K + 1],
     t_count: [u32; MAX_DRAFT_K + 1],
     t_draft_ms: f64,
@@ -95,6 +96,7 @@ impl AdaptiveSpecPolicy {
         Self {
             max_k: max_k.min(MAX_DRAFT_K),
             cost_model,
+            cold_start_guard: false,
             t_ms: [0.0; MAX_DRAFT_K + 1],
             t_count: [0; MAX_DRAFT_K + 1],
             t_draft_ms: 0.0,
@@ -137,12 +139,23 @@ impl AdaptiveSpecPolicy {
         self.cost_model
     }
 
+    #[inline]
+    pub fn cold_start_guard(&self) -> bool {
+        self.cold_start_guard
+    }
+
+    pub fn set_cold_start_guard(&mut self, enable: bool) {
+        self.cold_start_guard = enable && self.cost_model == DraftCostModel::FixedPass;
+    }
+
     pub fn reconfigure(&mut self, max_k: usize, cost_model: DraftCostModel) {
         *self = Self::with_max_k_and_cost_model(max_k, cost_model);
     }
 
     pub fn reset(&mut self) {
+        let cold_start_guard = self.cold_start_guard;
         *self = Self::with_max_k_and_cost_model(self.max_k, self.cost_model);
+        self.cold_start_guard = cold_start_guard;
     }
 
     #[inline]
@@ -597,7 +610,20 @@ impl AdaptiveSpecPolicy {
             }
         }
 
-        let cost_impossible = best_max_possible > 0.0 && best_max_possible < r0 * Self::GAIN_MARGIN;
+        let enough_cost_samples =
+            !(self.cost_model == DraftCostModel::FixedPass && self.cold_start_guard)
+                || (1..=cap).filter(|&k| self.t_count[k] > 0).all(|k| {
+                    let d_cnt = if self.t_draft_k_count[k] > 0 {
+                        self.t_draft_k_count[k]
+                    } else {
+                        self.t_draft_count
+                    };
+                    self.t_count[k] >= Self::TARGET_WARM_SAMPLES
+                        && d_cnt >= Self::TARGET_WARM_SAMPLES
+                });
+        let cost_impossible = enough_cost_samples
+            && best_max_possible > 0.0
+            && best_max_possible < r0 * Self::GAIN_MARGIN;
 
         let mut guard_wants_pause = false;
         if self.t_count[0] > 0
@@ -2197,5 +2223,138 @@ mod tests {
             }
         }
         assert!(rounds <= 30, "{rounds} losing N-gram rounds in 500 steps");
+    }
+
+    #[test]
+    fn dflash_cold_start_guard_recovers_from_slow_first_round() {
+        let table = [24.1, 27.2, 32.5, 33.7, 47.4, 45.4, 46.2, 45.3];
+        let draft = |k: usize| if k <= 3 { 16.5 + 0.25 * (k - 1) as f64 } else { 17.0 + (k - 3) as f64 };
+
+        let run = |guard: bool, pre_ngram: bool| -> (usize, usize, f64, f64) {
+            let mut pol = AdaptiveSpecPolicy::with_max_k_and_cost_model(7, DraftCostModel::FixedPass);
+            pol.set_cold_start_guard(guard);
+            let mut mtp_rounds = 0usize;
+            let mut plain_steps = 0usize;
+            let mut first_mtp = true;
+            if pre_ngram {
+                pol.record_plain(table[0]);
+                pol.record_ngram_verify(3, table[3], 2, false);
+            }
+            for _ in 0..120 {
+                let plan = pol.choose_draft_k(7);
+                if plan.k == 0 {
+                    pol.record_plain(table[0]);
+                    plain_steps += 1;
+                } else {
+                    let mult = if first_mtp { 2.5 } else { 1.0 };
+                    first_mtp = false;
+                    let d_ms = draft(plan.k) * mult;
+                    let v_ms = table[plan.k] * mult;
+                    let acc = plan.k.min(2);
+                    let confs = vec![0.8f32; plan.k];
+                    pol.record_mtp_verify(plan.k, d_ms, plan.k, v_ms, acc, &confs, false);
+                    mtp_rounds += 1;
+                }
+            }
+            (mtp_rounds, plain_steps, pol.target_ms(3), pol.draft_ms_per_tok())
+        };
+
+        let (base_mtp, base_pln, _, _) = run(false, false);
+        assert!(base_mtp <= 1 && base_pln >= 118, "baseline should lock out after 2.5x round-1 spike: mtp={base_mtp} pln={base_pln}");
+
+        let (guard_mtp, guard_pln, t3, d_est) = run(true, false);
+        assert!(guard_mtp >= 100 && guard_pln <= 10, "cold_start_guard should recover after slow round 1: mtp={guard_mtp} pln={guard_pln}");
+        assert!((t3 - table[3]).abs() < 1e-6, "min(s1,s2) should drop spiked verify time: got {t3}");
+        assert!((d_est - draft(3)).abs() < 1.5, "min(s1,s2) should drop spiked draft time: got {d_est}");
+
+        let (ng_guard_mtp, ng_guard_pln, _, _) = run(true, true);
+        assert!(ng_guard_mtp >= 100 && ng_guard_pln <= 10, "cold_start_guard must also recover when n-gram preceded slow DFlash round 1: mtp={ng_guard_mtp} pln={ng_guard_pln}");
+    }
+
+    #[test]
+    fn dflash_cold_start_guard_truly_unprofitable_still_settles_to_plain() {
+        let mut pol_cost = AdaptiveSpecPolicy::with_max_k_and_cost_model(7, DraftCostModel::FixedPass);
+        pol_cost.set_cold_start_guard(true);
+        let mut mtp_cost = 0usize;
+        let mut plain_cost = 0usize;
+        for _ in 0..256 {
+            let plan = pol_cost.choose_draft_k(7);
+            if plan.k == 0 {
+                pol_cost.record_plain(24.1);
+                plain_cost += 1;
+            } else {
+                let confs = vec![0.9f32; plan.k];
+                pol_cost.record_mtp_verify(plan.k, 50.0, plan.k, 80.0, plan.k, &confs, false);
+                mtp_cost += 1;
+            }
+        }
+        assert!(pol_cost.is_paused(), "truly cost-impossible DFlash must pause");
+        assert!(mtp_cost <= 3 && plain_cost >= 250, "expected <=3 rounds before settling to plain, got mtp={mtp_cost} plain={plain_cost}");
+
+        let mut pol_zero = AdaptiveSpecPolicy::with_max_k_and_cost_model(7, DraftCostModel::FixedPass);
+        pol_zero.set_cold_start_guard(true);
+        let mut mtp_zero = 0usize;
+        let mut plain_zero = 0usize;
+        for _ in 0..256 {
+            let plan = pol_zero.choose_draft_k(7);
+            if plan.k == 0 {
+                pol_zero.record_plain(24.1);
+                plain_zero += 1;
+            } else {
+                let confs = vec![0.1f32; plan.k];
+                pol_zero.record_mtp_verify(plan.k, 17.0, plan.k, 33.7, 0, &confs, false);
+                mtp_zero += 1;
+            }
+        }
+        assert!(pol_zero.is_paused(), "zero-acceptance DFlash must pause");
+        assert!(mtp_zero <= 6 && plain_zero >= 245, "zero-acceptance should settle quickly: mtp={mtp_zero} plain={plain_zero}");
+    }
+
+    #[test]
+    fn dflash_cold_start_guard_normal_start_unchanged_and_flag_lifecycle() {
+        let table = [24.1, 27.2, 32.5, 33.7, 47.4, 45.4, 46.2, 45.3];
+        let draft = |k: usize| if k <= 3 { 16.5 + 0.25 * (k - 1) as f64 } else { 17.0 + (k - 3) as f64 };
+        for acc_per_round in [1usize, 2, 3, 5] {
+            let run = |guard: bool| -> Vec<DraftPlan> {
+                let mut pol = AdaptiveSpecPolicy::with_max_k_and_cost_model(7, DraftCostModel::FixedPass);
+                pol.set_cold_start_guard(guard);
+                let mut plans = Vec::with_capacity(120);
+                for _ in 0..120 {
+                    let plan = pol.choose_draft_k(7);
+                    plans.push(plan);
+                    if plan.k == 0 {
+                        pol.record_plain(table[0]);
+                    } else {
+                        let confs = vec![0.8f32; plan.k];
+                        let acc = acc_per_round.min(plan.k);
+                        pol.record_mtp_verify(plan.k, draft(plan.k), plan.k, table[plan.k], acc, &confs, false);
+                    }
+                }
+                plans
+            };
+            assert_eq!(
+                run(false),
+                run(true),
+                "normal unspiked start should be identical for acc={acc_per_round}"
+            );
+        }
+
+        let mut pt = AdaptiveSpecPolicy::with_max_k_and_cost_model(3, DraftCostModel::PerToken);
+        assert!(!pt.cold_start_guard());
+        pt.set_cold_start_guard(true);
+        assert!(!pt.cold_start_guard(), "PerToken must ignore set_cold_start_guard(true)");
+
+        let mut fp = AdaptiveSpecPolicy::with_max_k_and_cost_model(7, DraftCostModel::FixedPass);
+        assert!(!fp.cold_start_guard());
+        fp.set_cold_start_guard(true);
+        assert!(fp.cold_start_guard());
+        fp.start_conversation();
+        assert!(fp.cold_start_guard());
+        fp.on_new_turn();
+        assert!(fp.cold_start_guard());
+        fp.reset();
+        assert!(fp.cold_start_guard());
+        fp.reconfigure(7, DraftCostModel::FixedPass);
+        assert!(!fp.cold_start_guard(), "reconfigure must clear cold_start_guard");
     }
 }
