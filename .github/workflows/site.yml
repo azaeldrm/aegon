@@ -1,4 +1,5 @@
 name: Publish website
+run-name: Publish website (${{ inputs.tag }})
 
 on:
   workflow_dispatch:
