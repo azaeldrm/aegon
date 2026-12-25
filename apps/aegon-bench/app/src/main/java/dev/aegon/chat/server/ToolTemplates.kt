@@ -15,6 +15,29 @@ internal object ToolTemplates {
     ChatTemplateFamily.QWEN4 -> Qwen4ToolTemplate
     ChatTemplateFamily.CHATML, ChatTemplateFamily.AUTO -> ChatMlToolTemplate
   }
+
+  fun chatTemplateDescriptor(
+    family: ChatTemplateFamily,
+    supportsThinking: Boolean = of(family).supportsThinking,
+  ): String {
+    if (!supportsThinking) {
+      return when (family) {
+        ChatTemplateFamily.GEMMA4 ->
+          "{%- for m in messages -%}<|turn>{{ m.role }}\n{{ m.content }}<turn|>\n{%- endfor -%}<|turn>model\n"
+        else ->
+          "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}<|im_start|>assistant\n"
+      }
+    }
+    val suffix = when (family) {
+      ChatTemplateFamily.LFM3 ->
+        "{%- if enable_thinking %}<think>{%- else %}<think></think>{%- endif %}"
+      ChatTemplateFamily.MINICPM5, ChatTemplateFamily.QWEN35 ->
+        "{%- if enable_thinking %}<think>\n{%- else %}<think>\n\n</think>\n\n{%- endif %}"
+      else ->
+        "{%- if enable_thinking %}<think>\n{%- else %}<think></think>{%- endif %}"
+    }
+    return "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}<|im_start|>assistant\n$suffix"
+  }
 }
 
 internal fun mergeSystemMessages(messages: List<ApiMessage>): List<ApiMessage> {
@@ -175,10 +198,19 @@ private fun xmlForcedPrefix(tools: List<ApiTool>, choice: ApiToolChoice): String
 private object Lfm3ToolTemplate : ToolTemplate {
   private val EXCLUDE_TOOL_KEYS = setOf("defer_loading")
 
+  override val supportsThinking: Boolean = true
+
   override fun prompt(
     messages: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
+  ): String = prompt(messages, tools, choice, enableThinking = false)
+
+  override fun prompt(
+    messages: List<ApiMessage>,
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
   ): String {
     val norm = mergeSystemMessages(messages)
     val effTools = effectiveTools(tools, choice)
@@ -205,6 +237,9 @@ private object Lfm3ToolTemplate : ToolTemplate {
       }
     }
 
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val effectiveThinking = enableThinking && forcedPrefix.isEmpty()
+
     return buildString {
       if (systemPrompt.isNotEmpty()) {
         append("<|im_start|>system\n")
@@ -212,8 +247,12 @@ private object Lfm3ToolTemplate : ToolTemplate {
         append("<|im_end|>\n")
       }
       appendMessages(body)
-      append("<|im_start|>assistant\n<think></think>")
-      append(assistantPrefix(tools, choice))
+      if (effectiveThinking) {
+        append("<|im_start|>assistant\n<think>")
+      } else {
+        append("<|im_start|>assistant\n<think></think>")
+      }
+      append(forcedPrefix)
     }
   }
 
@@ -222,24 +261,50 @@ private object Lfm3ToolTemplate : ToolTemplate {
     added: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
-  ): String = buildString {
-    append("<|im_end|>\n")
-    appendMessages(added)
-    append("<|im_start|>assistant\n<think></think>")
-    append(assistantPrefix(tools, choice))
+  ): String = continuation(answer, added, tools, choice, enableThinking = false)
+
+  override fun continuation(
+    answer: ApiMessage,
+    added: List<ApiMessage>,
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
+  ): String {
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val effectiveThinking = enableThinking && forcedPrefix.isEmpty()
+    return buildString {
+      append("<|im_end|>\n")
+      appendMessages(added)
+      if (effectiveThinking) {
+        append("<|im_start|>assistant\n<think>")
+      } else {
+        append("<|im_start|>assistant\n<think></think>")
+      }
+      append(forcedPrefix)
+    }
   }
 
   override fun assistantPrefix(tools: List<ApiTool>, choice: ApiToolChoice): String =
     xmlForcedPrefix(tools, choice)
 
   override fun parser(tools: List<ApiTool>, choice: ApiToolChoice): ToolOutputParser =
-    StreamingToolOutputParser(
+    parser(tools, choice, enableThinking = false)
+
+  override fun parser(
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
+  ): ToolOutputParser {
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val initialPrefix = if (enableThinking && forcedPrefix.isEmpty()) "<think>" else forcedPrefix
+    return StreamingToolOutputParser(
       format = CallFormat.XML_TOOL_CALL,
       reasoningStyle = ReasoningStyle.THINK_TAG,
       tools = tools,
       choice = choice,
-      initialPrefix = assistantPrefix(tools, choice),
+      initialPrefix = initialPrefix,
     )
+  }
 
   private fun StringBuilder.appendMessages(messages: List<ApiMessage>) {
     var lastUserIndex = -1
@@ -345,14 +410,25 @@ private object MiniCpm5ToolTemplate : ToolTemplate {
       "<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n" +
       "- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>"
 
+  override val supportsThinking: Boolean = true
+
   override fun prompt(
     messages: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
+  ): String = prompt(messages, tools, choice, enableThinking = false)
+
+  override fun prompt(
+    messages: List<ApiMessage>,
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
   ): String {
     val norm = mergeSystemMessages(messages)
     val effTools = effectiveTools(tools, choice)
     val hasLeadingSystem = norm.isNotEmpty() && norm[0].role == ApiRole.SYSTEM
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val effectiveThinking = enableThinking && forcedPrefix.isEmpty()
 
     return buildString {
       if (effTools.isNotEmpty()) {
@@ -386,8 +462,12 @@ private object MiniCpm5ToolTemplate : ToolTemplate {
 
       val body = if (hasLeadingSystem) norm.subList(1, norm.size) else norm
       appendMessages(body)
-      append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-      append(assistantPrefix(tools, choice))
+      if (effectiveThinking) {
+        append("<|im_start|>assistant\n<think>\n")
+      } else {
+        append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+      }
+      append(forcedPrefix)
     }
   }
 
@@ -396,11 +476,27 @@ private object MiniCpm5ToolTemplate : ToolTemplate {
     added: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
-  ): String = buildString {
-    append("<|im_end|>\n")
-    appendMessages(added)
-    append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-    append(assistantPrefix(tools, choice))
+  ): String = continuation(answer, added, tools, choice, enableThinking = false)
+
+  override fun continuation(
+    answer: ApiMessage,
+    added: List<ApiMessage>,
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
+  ): String {
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val effectiveThinking = enableThinking && forcedPrefix.isEmpty()
+    return buildString {
+      append("<|im_end|>\n")
+      appendMessages(added)
+      if (effectiveThinking) {
+        append("<|im_start|>assistant\n<think>\n")
+      } else {
+        append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+      }
+      append(forcedPrefix)
+    }
   }
 
   override fun assistantPrefix(tools: List<ApiTool>, choice: ApiToolChoice): String {
@@ -413,13 +509,23 @@ private object MiniCpm5ToolTemplate : ToolTemplate {
   }
 
   override fun parser(tools: List<ApiTool>, choice: ApiToolChoice): ToolOutputParser =
-    StreamingToolOutputParser(
+    parser(tools, choice, enableThinking = false)
+
+  override fun parser(
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
+  ): ToolOutputParser {
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val initialPrefix = if (enableThinking && forcedPrefix.isEmpty()) "<think>\n" else forcedPrefix
+    return StreamingToolOutputParser(
       format = CallFormat.MINICPM_XML,
       reasoningStyle = ReasoningStyle.THINK_TAG,
       tools = tools,
       choice = choice,
-      initialPrefix = assistantPrefix(tools, choice),
+      initialPrefix = initialPrefix,
     )
+  }
 
   private fun StringBuilder.appendMessages(messages: List<ApiMessage>) {
     for (i in messages.indices) {
@@ -509,10 +615,19 @@ private object Granite4ToolTemplate : ToolTemplate {
       "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n" +
       "</IMPORTANT>"
 
+  override val supportsThinking: Boolean = true
+
   override fun prompt(
     messages: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
+  ): String = prompt(messages, tools, choice, enableThinking = false)
+
+  override fun prompt(
+    messages: List<ApiMessage>,
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
   ): String {
     val norm = mergeSystemMessages(messages)
     val effTools = effectiveTools(tools, choice)
@@ -525,6 +640,8 @@ private object Granite4ToolTemplate : ToolTemplate {
       systemMessage = ""
       loopMessages = norm
     }
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val effectiveThinking = enableThinking && forcedPrefix.isEmpty()
 
     return buildString {
       append("<|im_start|>system\n")
@@ -545,8 +662,12 @@ private object Granite4ToolTemplate : ToolTemplate {
       append("<|im_end|>\n")
 
       appendMessages(loopMessages)
-      append("<|im_start|>assistant\n<think></think>")
-      append(assistantPrefix(tools, choice))
+      if (effectiveThinking) {
+        append("<|im_start|>assistant\n<think>\n")
+      } else {
+        append("<|im_start|>assistant\n<think></think>")
+      }
+      append(forcedPrefix)
     }
   }
 
@@ -555,24 +676,50 @@ private object Granite4ToolTemplate : ToolTemplate {
     added: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
-  ): String = buildString {
-    append("<|im_end|>\n")
-    appendMessages(added)
-    append("<|im_start|>assistant\n<think></think>")
-    append(assistantPrefix(tools, choice))
+  ): String = continuation(answer, added, tools, choice, enableThinking = false)
+
+  override fun continuation(
+    answer: ApiMessage,
+    added: List<ApiMessage>,
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
+  ): String {
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val effectiveThinking = enableThinking && forcedPrefix.isEmpty()
+    return buildString {
+      append("<|im_end|>\n")
+      appendMessages(added)
+      if (effectiveThinking) {
+        append("<|im_start|>assistant\n<think>\n")
+      } else {
+        append("<|im_start|>assistant\n<think></think>")
+      }
+      append(forcedPrefix)
+    }
   }
 
   override fun assistantPrefix(tools: List<ApiTool>, choice: ApiToolChoice): String =
     xmlForcedPrefix(tools, choice)
 
   override fun parser(tools: List<ApiTool>, choice: ApiToolChoice): ToolOutputParser =
-    StreamingToolOutputParser(
+    parser(tools, choice, enableThinking = false)
+
+  override fun parser(
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
+  ): ToolOutputParser {
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val initialPrefix = if (enableThinking && forcedPrefix.isEmpty()) "<think>\n" else forcedPrefix
+    return StreamingToolOutputParser(
       format = CallFormat.XML_TOOL_CALL,
       reasoningStyle = ReasoningStyle.THINK_TAG,
       tools = tools,
       choice = choice,
-      initialPrefix = assistantPrefix(tools, choice),
+      initialPrefix = initialPrefix,
     )
+  }
 
   private fun StringBuilder.appendMessages(messages: List<ApiMessage>) {
     var lastUserIdx = -1
@@ -678,14 +825,25 @@ private object Qwen35ToolTemplate : ToolTemplate {
       "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n" +
       "</IMPORTANT>"
 
+  override val supportsThinking: Boolean = true
+
   override fun prompt(
     messages: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
+  ): String = prompt(messages, tools, choice, enableThinking = false)
+
+  override fun prompt(
+    messages: List<ApiMessage>,
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
   ): String {
     val norm = mergeSystemMessages(messages)
     val effTools = effectiveTools(tools, choice)
     val hasLeadingSystem = norm.isNotEmpty() && norm[0].role == ApiRole.SYSTEM
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val effectiveThinking = enableThinking && forcedPrefix.isEmpty()
 
     return buildString {
       if (effTools.isNotEmpty()) {
@@ -712,8 +870,12 @@ private object Qwen35ToolTemplate : ToolTemplate {
 
       val lastQueryIndex = findLastQueryIndex(norm, defaultIfNone = norm.size - 1)
       appendMessages(norm, skipLeadingSystem = hasLeadingSystem, lastQueryIndex = lastQueryIndex)
-      append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-      append(assistantPrefix(tools, choice))
+      if (effectiveThinking) {
+        append("<|im_start|>assistant\n<think>\n")
+      } else {
+        append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+      }
+      append(forcedPrefix)
     }
   }
 
@@ -722,13 +884,27 @@ private object Qwen35ToolTemplate : ToolTemplate {
     added: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
+  ): String = continuation(answer, added, tools, choice, enableThinking = false)
+
+  override fun continuation(
+    answer: ApiMessage,
+    added: List<ApiMessage>,
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
   ): String {
     val lastQueryIndex = findLastQueryIndex(added, defaultIfNone = -1)
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val effectiveThinking = enableThinking && forcedPrefix.isEmpty()
     return buildString {
       append("<|im_end|>\n")
       appendMessages(added, skipLeadingSystem = false, lastQueryIndex = lastQueryIndex)
-      append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-      append(assistantPrefix(tools, choice))
+      if (effectiveThinking) {
+        append("<|im_start|>assistant\n<think>\n")
+      } else {
+        append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+      }
+      append(forcedPrefix)
     }
   }
 
@@ -736,13 +912,23 @@ private object Qwen35ToolTemplate : ToolTemplate {
     xmlForcedPrefix(tools, choice)
 
   override fun parser(tools: List<ApiTool>, choice: ApiToolChoice): ToolOutputParser =
-    StreamingToolOutputParser(
+    parser(tools, choice, enableThinking = false)
+
+  override fun parser(
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
+  ): ToolOutputParser {
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val initialPrefix = if (enableThinking && forcedPrefix.isEmpty()) "<think>\n" else forcedPrefix
+    return StreamingToolOutputParser(
       format = CallFormat.XML_TOOL_CALL,
       reasoningStyle = ReasoningStyle.THINK_TAG,
       tools = tools,
       choice = choice,
-      initialPrefix = assistantPrefix(tools, choice),
+      initialPrefix = initialPrefix,
     )
+  }
 
   private fun findLastQueryIndex(messages: List<ApiMessage>, defaultIfNone: Int): Int {
     for (i in messages.indices.reversed()) {

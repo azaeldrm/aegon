@@ -13,6 +13,8 @@ internal data class HttpLimits(
   val maxBodyBytes: Int = 8 * 1024 * 1024,
   val readTimeoutMs: Int = 30_000,
   val writeStallMs: Int = 30_000,
+  val maxSseConnections: Int = 4,
+  val sseKeepAliveMs: Long = 15_000L,
 )
 
 internal sealed interface BodyFraming {
@@ -196,6 +198,27 @@ internal object HttpProtocol {
     }
   }
 
+  fun parseQueryParams(rawTarget: String): Map<String, String> {
+    val qIdx = rawTarget.indexOf('?')
+    if (qIdx < 0 || qIdx == rawTarget.lastIndex) return emptyMap()
+    val query = rawTarget.substring(qIdx + 1)
+    val result = LinkedHashMap<String, String>()
+    for (pair in query.split('&')) {
+      if (pair.isEmpty()) continue
+      val eq = pair.indexOf('=')
+      val rawKey = if (eq >= 0) pair.substring(0, eq) else pair
+      val rawVal = if (eq >= 0) pair.substring(eq + 1) else ""
+      val key = percentDecode(rawKey.replace('+', ' '))
+        ?: throw badRequest("Invalid percent-encoding in query string.")
+      val value = percentDecode(rawVal.replace('+', ' '))
+        ?: throw badRequest("Invalid percent-encoding in query string.")
+      if (key !in result) {
+        result[key] = value
+      }
+    }
+    return result
+  }
+
   fun decodeUtf8Strict(bytes: ByteArray): String {
     return try {
       decodeUtf8StrictBytes(bytes)
@@ -245,6 +268,12 @@ internal object HttpProtocol {
     output.flush()
   }
 
+  fun writeSseComment(output: OutputStream, comment: String) {
+    val payload = ": $comment\n\n".toByteArray(Charsets.UTF_8)
+    output.write(payload)
+    output.flush()
+  }
+
   fun statusReason(status: Int): String = when (status) {
     200 -> "OK"
     400 -> "Bad Request"
@@ -256,6 +285,7 @@ internal object HttpProtocol {
     429 -> "Too Many Requests"
     431 -> "Request Header Fields Too Large"
     500 -> "Internal Server Error"
+    501 -> "Not Implemented"
     503 -> "Service Unavailable"
     else -> "Error"
   }

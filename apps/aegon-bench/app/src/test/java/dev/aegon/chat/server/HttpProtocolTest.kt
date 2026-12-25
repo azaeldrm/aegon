@@ -325,11 +325,27 @@ class HttpProtocolTest {
     val sseOut = ByteArrayOutputStream()
     HttpProtocol.writeSseHeaders(sseOut)
     HttpProtocol.writeSseEvent(sseOut, "{\"a\":1}")
+    HttpProtocol.writeSseComment(sseOut, "ping")
     val sseText = sseOut.toString(Charsets.UTF_8.name())
     assertTrue(sseText.contains("Content-Type: text/event-stream\r\n"))
     assertTrue(sseText.contains("Cache-Control: no-cache\r\n"))
     assertFalse(sseText.contains("Content-Length", ignoreCase = true))
     assertFalse(sseText.contains("Transfer-Encoding", ignoreCase = true))
-    assertTrue(sseText.endsWith("data: {\"a\":1}\n\n"))
+    assertTrue(sseText.contains("data: {\"a\":1}\n\n"))
+    assertTrue(sseText.endsWith(": ping\n\n"))
+    assertEquals("Not Implemented", HttpProtocol.statusReason(501))
+  }
+
+  @Test
+  fun parsesQueryParamsWithFormDecodingAndRejectsBadPercentEncoding() {
+    assertEquals(emptyMap<String, String>(), HttpProtocol.parseQueryParams("/props"))
+    assertEquals(emptyMap<String, String>(), HttpProtocol.parseQueryParams("/props?"))
+    assertEquals(
+      mapOf("model" to "org/model v1+2", "autoload" to "false", "flag" to ""),
+      HttpProtocol.parseQueryParams("/props?model=org%2Fmodel+v1%2B2&autoload=false&flag"),
+    )
+    expectStatus(400) {
+      HttpProtocol.parseQueryParams("/props?model=bad%ZZ")
+    }
   }
 }

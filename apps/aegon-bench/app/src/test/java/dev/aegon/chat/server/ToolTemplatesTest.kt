@@ -390,4 +390,72 @@ class ToolTemplatesTest {
       Dory2ToolTemplate.prompt(messages, listOf(tool), ApiToolChoice.Auto, enableThinking = true),
     )
   }
+
+  @Test
+  fun thinkingToggleMatchesHonestTemplateCapabilitiesAndParsesReasoning() {
+    val thinkingFamilies = listOf(
+      ChatTemplateFamily.QWEN35 to "<|im_start|>assistant\n<think>\n",
+      ChatTemplateFamily.MINICPM5 to "<|im_start|>assistant\n<think>\n",
+      ChatTemplateFamily.GRANITE4 to "<|im_start|>assistant\n<think>\n",
+      ChatTemplateFamily.DORY2 to "<|im_start|>assistant\n<think>\n",
+      ChatTemplateFamily.LFM3 to "<|im_start|>assistant\n<think>",
+    )
+    val nonThinkingFamilies = listOf(
+      ChatTemplateFamily.GEMMA4,
+      ChatTemplateFamily.QWEN4,
+      ChatTemplateFamily.CHATML,
+      ChatTemplateFamily.AUTO,
+    )
+    val messages = listOf(ApiMessage(ApiRole.USER, "2 + 2?"))
+    val tool = loadCases().first { it.id == "04_one_tool_no_system" }.tools
+
+    for ((family, expectedSuffix) in thinkingFamilies) {
+      val tpl = ToolTemplates.of(family)
+      assertTrue("$family should support thinking", tpl.supportsThinking)
+      assertTrue(
+        "$family chat_template descriptor must contain enable_thinking",
+        ToolTemplates.chatTemplateDescriptor(family).contains("enable_thinking"),
+      )
+
+      val promptOn = tpl.prompt(messages, emptyList(), ApiToolChoice.Auto, enableThinking = true)
+      assertTrue("$family prompt with thinking should end with $expectedSuffix", promptOn.endsWith(expectedSuffix))
+
+      val contOn = tpl.continuation(
+        answer = ApiMessage(ApiRole.ASSISTANT, "4"),
+        added = listOf(ApiMessage(ApiRole.USER, "And 3 + 3?")),
+        tools = emptyList(),
+        choice = ApiToolChoice.Auto,
+        enableThinking = true,
+      )
+      assertTrue("$family continuation with thinking should end with $expectedSuffix", contOn.endsWith(expectedSuffix))
+
+      val forced = tpl.prompt(messages, tool, ApiToolChoice.Required, enableThinking = true)
+      assertEquals(
+        "$family forced tool choice must not emit open <think> before tool prefix",
+        tpl.prompt(messages, tool, ApiToolChoice.Required, enableThinking = false),
+        forced,
+      )
+
+      val parser = tpl.parser(emptyList(), ApiToolChoice.Auto, enableThinking = true)
+      val parts = parser.feed("let me think</think>The answer is 4.") + parser.finish()
+      val reasoning = parts.filterIsInstance<ParsedPart.Reasoning>().joinToString("") { it.text }.trim()
+      val content = parts.filterIsInstance<ParsedPart.Content>().joinToString("") { it.text }.trim()
+      assertEquals("let me think", reasoning)
+      assertEquals("The answer is 4.", content)
+    }
+
+    for (family in nonThinkingFamilies) {
+      val tpl = ToolTemplates.of(family)
+      assertFalse("$family must not advertise thinking toggle", tpl.supportsThinking)
+      assertFalse(
+        "$family chat_template descriptor must not contain enable_thinking",
+        ToolTemplates.chatTemplateDescriptor(family).contains("enable_thinking"),
+      )
+      assertEquals(
+        "$family must ignore enableThinking gracefully",
+        tpl.prompt(messages, emptyList(), ApiToolChoice.Auto, enableThinking = false),
+        tpl.prompt(messages, emptyList(), ApiToolChoice.Auto, enableThinking = true),
+      )
+    }
+  }
 }

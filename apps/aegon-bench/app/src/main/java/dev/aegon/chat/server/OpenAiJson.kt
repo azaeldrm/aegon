@@ -82,6 +82,7 @@ internal object OpenAiJson {
     val stop = parseStop(entries["stop"])
     val stream = optBoolean(entries, "stream") ?: false
     val includeUsage = parseIncludeUsage(entries["stream_options"])
+    val enableThinking = parseEnableThinking(entries["chat_template_kwargs"])
 
     val n = entries["n"]
     if (n != null && n !is MiniJsonValue.Null) {
@@ -104,7 +105,23 @@ internal object OpenAiJson {
       stop = stop,
       stream = stream,
       includeUsage = includeUsage,
+      enableThinking = enableThinking,
     )
+  }
+
+  fun decodeModelActionRequest(json: String): String {
+    val parsed = try {
+      MiniJson.parse(json)
+    } catch (e: MiniJsonException) {
+      throw invalidRequest("Invalid JSON body: ${e.message}")
+    }
+    val root = parsed as? MiniJsonValue.Obj
+      ?: throw invalidRequest("Request body must be a JSON object.")
+    val model = optString(root.entries, "model")?.trim()
+    if (model.isNullOrEmpty()) {
+      throw invalidRequest("'model' must be a non-empty string.", param = "model")
+    }
+    return model
   }
 
   fun encodeError(
@@ -147,6 +164,55 @@ internal object OpenAiJson {
       "data" to MiniJsonValue.Arr(models.map { modelToJson(it) }),
     )
     return stringify(MiniJsonValue.Obj(obj))
+  }
+
+  fun encodeProps(props: ApiModelProps): String {
+    val obj = linkedMapOf<String, MiniJsonValue>(
+      "models_autoload" to MiniJsonValue.Bool(props.modelsAutoload),
+      "total_slots" to num(props.totalSlots),
+      "model_alias" to strOrNull(props.modelAlias),
+      "chat_template" to MiniJsonValue.Str(props.chatTemplate),
+      "modalities" to MiniJsonValue.Obj(
+        linkedMapOf(
+          "vision" to MiniJsonValue.Bool(props.hasVision),
+          "audio" to MiniJsonValue.Bool(false),
+        ),
+      ),
+      "default_generation_settings" to MiniJsonValue.Obj(
+        linkedMapOf(
+          "n_ctx" to num(props.contextLen),
+        ),
+      ),
+    )
+    return stringify(MiniJsonValue.Obj(obj))
+  }
+
+  fun encodeModelActionSuccess(): String =
+    stringify(MiniJsonValue.Obj(linkedMapOf("success" to MiniJsonValue.Bool(true))))
+
+  fun encodeModelStatusEvent(event: ApiModelStatusEvent): String {
+    val dataObj = linkedMapOf<String, MiniJsonValue>(
+      "status" to MiniJsonValue.Str(event.status.wire),
+    )
+    if (event.progress != null) {
+      val clamped = if (event.progress.value.isFinite()) {
+        event.progress.value.coerceIn(0.0, 1.0)
+      } else {
+        0.0
+      }
+      dataObj["progress"] = MiniJsonValue.Obj(
+        linkedMapOf(
+          "stage" to MiniJsonValue.Str(event.progress.stage),
+          "value" to MiniJsonValue.Num(clamped.toString()),
+        ),
+      )
+    }
+    val root = linkedMapOf<String, MiniJsonValue>(
+      "model" to MiniJsonValue.Str(event.model),
+      "event" to MiniJsonValue.Str("model_status"),
+      "data" to MiniJsonValue.Obj(dataObj),
+    )
+    return stringify(MiniJsonValue.Obj(root))
   }
 
   fun encodeChatCompletion(
@@ -343,15 +409,49 @@ internal object OpenAiJson {
     return stringify(MiniJsonValue.Obj(root))
   }
 
-  private fun modelToJson(model: ApiModel): MiniJsonValue.Obj = MiniJsonValue.Obj(
-    linkedMapOf(
-      "id" to MiniJsonValue.Str(model.id),
-      "object" to MiniJsonValue.Str("model"),
-      "created" to num(model.createdSec),
-      "owned_by" to MiniJsonValue.Str("aegon"),
-      "loaded" to MiniJsonValue.Bool(model.loaded),
-    ),
-  )
+  private fun modelToJson(model: ApiModel): MiniJsonValue.Obj {
+    val statusObj = linkedMapOf<String, MiniJsonValue>(
+      "value" to MiniJsonValue.Str(model.status.wire),
+      "failed" to MiniJsonValue.Bool(model.failed),
+      "args" to MiniJsonValue.Arr(
+        listOf(
+          MiniJsonValue.Str("--ctx-size"),
+          MiniJsonValue.Str(model.contextLen.toString()),
+        ),
+      ),
+    )
+    if (!model.error.isNullOrBlank()) {
+      statusObj["error"] = MiniJsonValue.Str(model.error)
+    }
+    val metaObj = linkedMapOf<String, MiniJsonValue>(
+      "n_ctx" to num(model.contextLen),
+    )
+    if (!model.backend.isNullOrBlank()) {
+      metaObj["backend"] = MiniJsonValue.Str(model.backend)
+    }
+    val inputModalities = if (model.hasVision) {
+      listOf(MiniJsonValue.Str("text"), MiniJsonValue.Str("image"))
+    } else {
+      listOf(MiniJsonValue.Str("text"))
+    }
+    val archObj = linkedMapOf<String, MiniJsonValue>(
+      "input_modalities" to MiniJsonValue.Arr(inputModalities),
+      "output_modalities" to MiniJsonValue.Arr(listOf(MiniJsonValue.Str("text"))),
+    )
+    return MiniJsonValue.Obj(
+      linkedMapOf(
+        "id" to MiniJsonValue.Str(model.id),
+        "object" to MiniJsonValue.Str("model"),
+        "created" to num(model.createdSec),
+        "owned_by" to MiniJsonValue.Str("aegon"),
+        "loaded" to MiniJsonValue.Bool(model.loaded),
+        "source" to MiniJsonValue.Str("preset"),
+        "status" to MiniJsonValue.Obj(statusObj),
+        "meta" to MiniJsonValue.Obj(metaObj),
+        "architecture" to MiniJsonValue.Obj(archObj),
+      ),
+    )
+  }
 
   private fun encodeToolCallObj(call: ApiToolCall): MiniJsonValue.Obj = MiniJsonValue.Obj(
     linkedMapOf(
@@ -621,6 +721,17 @@ internal object OpenAiJson {
     if (inc is MiniJsonValue.Null) return false
     val bool = inc as? MiniJsonValue.Bool
       ?: throw invalidRequest("'stream_options.include_usage' must be a boolean.", param = "stream_options")
+    return bool.value
+  }
+
+  private fun parseEnableThinking(raw: MiniJsonValue?): Boolean {
+    if (raw == null || raw is MiniJsonValue.Null) return false
+    val obj = raw as? MiniJsonValue.Obj
+      ?: throw invalidRequest("'chat_template_kwargs' must be an object.", param = "chat_template_kwargs")
+    val flag = obj.entries["enable_thinking"] ?: return false
+    if (flag is MiniJsonValue.Null) return false
+    val bool = flag as? MiniJsonValue.Bool
+      ?: throw invalidRequest("'chat_template_kwargs.enable_thinking' must be a boolean.", param = "chat_template_kwargs")
     return bool.value
   }
 

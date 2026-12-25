@@ -18,13 +18,15 @@ internal object Dory2ToolTemplate : ToolTemplate {
       "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n" +
       "</IMPORTANT>"
 
+  override val supportsThinking: Boolean = true
+
   override fun prompt(
     messages: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
   ): String = prompt(messages, tools, choice, enableThinking = false)
 
-  fun prompt(
+  override fun prompt(
     messages: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
@@ -41,6 +43,8 @@ internal object Dory2ToolTemplate : ToolTemplate {
       systemMessage = ""
       loopMessages = norm
     }
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val effectiveThinking = enableThinking && forcedPrefix.isEmpty()
 
     return buildString {
       append("<|im_start|>system\n")
@@ -57,12 +61,12 @@ internal object Dory2ToolTemplate : ToolTemplate {
       append("<|im_end|>\n")
 
       appendMessages(loopMessages)
-      if (enableThinking) {
+      if (effectiveThinking) {
         append("<|im_start|>assistant\n<think>\n")
       } else {
         append("<|im_start|>assistant\n<think></think>")
       }
-      append(assistantPrefix(tools, choice))
+      append(forcedPrefix)
     }
   }
 
@@ -71,11 +75,27 @@ internal object Dory2ToolTemplate : ToolTemplate {
     added: List<ApiMessage>,
     tools: List<ApiTool>,
     choice: ApiToolChoice,
-  ): String = buildString {
-    append("<|im_end|>\n")
-    appendMessages(added)
-    append("<|im_start|>assistant\n<think></think>")
-    append(assistantPrefix(tools, choice))
+  ): String = continuation(answer, added, tools, choice, enableThinking = false)
+
+  override fun continuation(
+    answer: ApiMessage,
+    added: List<ApiMessage>,
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
+  ): String {
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val effectiveThinking = enableThinking && forcedPrefix.isEmpty()
+    return buildString {
+      append("<|im_end|>\n")
+      appendMessages(added)
+      if (effectiveThinking) {
+        append("<|im_start|>assistant\n<think>\n")
+      } else {
+        append("<|im_start|>assistant\n<think></think>")
+      }
+      append(forcedPrefix)
+    }
   }
 
   override fun assistantPrefix(tools: List<ApiTool>, choice: ApiToolChoice): String {
@@ -88,13 +108,23 @@ internal object Dory2ToolTemplate : ToolTemplate {
   }
 
   override fun parser(tools: List<ApiTool>, choice: ApiToolChoice): ToolOutputParser =
-    StreamingToolOutputParser(
+    parser(tools, choice, enableThinking = false)
+
+  override fun parser(
+    tools: List<ApiTool>,
+    choice: ApiToolChoice,
+    enableThinking: Boolean,
+  ): ToolOutputParser {
+    val forcedPrefix = assistantPrefix(tools, choice)
+    val initialPrefix = if (enableThinking && forcedPrefix.isEmpty()) "<think>\n" else forcedPrefix
+    return StreamingToolOutputParser(
       format = CallFormat.XML_TOOL_CALL,
       reasoningStyle = ReasoningStyle.THINK_TAG,
       tools = tools,
       choice = choice,
-      initialPrefix = assistantPrefix(tools, choice),
+      initialPrefix = initialPrefix,
     )
+  }
 
   private fun StringBuilder.appendFunctionSchema(tool: ApiTool) {
     val fn = (tool.raw.entries["function"] as? MiniJsonValue.Obj) ?: tool.raw

@@ -4,22 +4,32 @@ import dev.aegon.chat.chat.ChatTemplate
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.AegonNative
+import dev.aegon.chat.engine.AegonNativeException
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.ChatEngine
+import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.GenerationEvent
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.MiniJsonValue
 import dev.aegon.chat.settings.AppSettings
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -65,6 +75,8 @@ internal class ServerSession(
   private val settings: () -> AppSettings,
   private val limits: QueueLimits = QueueLimits(maxWaiting = 4, waitMs = 60_000L),
   private val callIdGenerator: () -> String = ::randomCallId,
+  loadDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  private val reloadInstalledModels: (suspend () -> List<InstalledModel>)? = null,
 ) : ApiBackend {
 
   private sealed interface Phase {
@@ -81,6 +93,20 @@ internal class ServerSession(
   private val activityLock = Any()
   private var phase: Phase = Phase.Idle
   private var serverWaiting: Int = 0
+
+  private val modelStateLock = Any()
+  private var loadingModelId: String? = null
+  private var activeLoadJob: Job? = null
+  private var cancelledLoadModelId: String? = null
+  private var cpuFallbackFor: KvLoadConfig? = null
+  private val failedLoads = LinkedHashMap<String, String>()
+
+  private val loadScope = CoroutineScope(SupervisorJob() + loadDispatcher)
+
+  private val modelStatusFlow = MutableSharedFlow<ApiModelStatusEvent>(
+    extraBufferCapacity = 64,
+    onBufferOverflow = BufferOverflow.DROP_OLDEST,
+  )
 
   private val _activity = MutableStateFlow<ServerActivity>(ServerActivity.Idle())
   val activity: StateFlow<ServerActivity> = _activity.asStateFlow()
@@ -100,16 +126,276 @@ internal class ServerSession(
     )
   }
 
-  override suspend fun models(): List<ApiModel> {
-    val loadedPath = engine.state.value.loadedModelPath
-    return installedModels().map { model ->
+  override suspend fun models(): List<ApiModel> = models(reload = false)
+
+  override suspend fun models(reload: Boolean): List<ApiModel> {
+    val list = if (reload && reloadInstalledModels != null) {
+      reloadInstalledModels.invoke()
+    } else {
+      installedModels()
+    }
+    val engineState = engine.state.value
+    val currentSettings = settings()
+    val (curLoadingId, failedSnapshot) = synchronized(modelStateLock) {
+      loadingModelId to HashMap(failedLoads)
+    }
+    return list.map { model ->
+      val isLoaded = engineState.isLoaded && engineState.loadedModelPath == model.file.absolutePath
+      val isLoading = curLoadingId == model.id
+      val status = when {
+        isLoading -> ApiModelLoadState.LOADING
+        isLoaded -> ApiModelLoadState.LOADED
+        else -> ApiModelLoadState.UNLOADED
+      }
+      val errorMsg = if (status == ApiModelLoadState.UNLOADED) failedSnapshot[model.id] else null
       ApiModel(
         id = model.id,
         createdSec = (model.file.lastModified() / 1000L).coerceAtLeast(0L),
-        loaded = loadedPath != null && loadedPath == model.file.absolutePath,
+        loaded = isLoaded && !isLoading,
+        status = status,
+        failed = errorMsg != null,
+        error = errorMsg,
+        contextLen = if (isLoaded) engineState.contextLen else currentSettings.contextSize,
+        hasVision = if (isLoaded) (engineState.hasVision || model.hasVision) else model.hasVision,
+        backend = if (isLoaded) engineState.activeBackend?.name?.lowercase(Locale.US) else null,
       )
     }
   }
+
+  override suspend fun props(modelId: String?): ApiModelProps {
+    val engineState = engine.state.value
+    val currentSettings = settings()
+    val installed = installedModels()
+
+    if (modelId.isNullOrBlank()) {
+      val loadedModel = engineState.loadedModelPath?.let { path ->
+        installed.firstOrNull { it.file.absolutePath == path }
+      }
+      if (loadedModel != null) {
+        val family = resolveTemplateFamily(loadedModel, currentSettings)
+        val template = templateFor(family)
+        return ApiModelProps(
+          modelsAutoload = true,
+          totalSlots = 1,
+          modelAlias = loadedModel.id,
+          chatTemplate = ToolTemplates.chatTemplateDescriptor(family, template.supportsThinking),
+          hasVision = engineState.hasVision || loadedModel.hasVision,
+          contextLen = engineState.contextLen,
+        )
+      }
+      return ApiModelProps(
+        modelsAutoload = true,
+        totalSlots = 1,
+        modelAlias = engineState.loadedModelPath?.let { File(it).name },
+        chatTemplate = "",
+        hasVision = engineState.hasVision,
+        contextLen = if (engineState.isLoaded) engineState.contextLen else currentSettings.contextSize,
+      )
+    }
+
+    val model = findInstalledModel(installed, modelId)
+      ?: throw ApiException(
+        status = 404,
+        type = "invalid_request_error",
+        message = "Model '$modelId' not found.",
+        code = "model_not_found",
+        param = "model",
+      )
+    val isLoaded = engineState.isLoaded && engineState.loadedModelPath == model.file.absolutePath
+    val family = resolveTemplateFamily(model, currentSettings)
+    val template = templateFor(family)
+    return ApiModelProps(
+      modelsAutoload = true,
+      totalSlots = 1,
+      modelAlias = model.id,
+      chatTemplate = ToolTemplates.chatTemplateDescriptor(family, template.supportsThinking),
+      hasVision = if (isLoaded) (engineState.hasVision || model.hasVision) else model.hasVision,
+      contextLen = if (isLoaded) engineState.contextLen else currentSettings.contextSize,
+    )
+  }
+
+  override suspend fun loadModel(modelId: String) {
+    if (gate.owner.value == EngineOwner.BENCH) {
+      throw benchmarkRunningException()
+    }
+
+    val installed = installedModels()
+    val model = findInstalledModel(installed, modelId)
+      ?: throw ApiException(
+        status = 404,
+        type = "invalid_request_error",
+        message = "Model '$modelId' not found.",
+        code = "model_not_found",
+        param = "model",
+      )
+
+    val currentSettings = settings()
+    val desiredLoad = buildLoadConfig(model, currentSettings)
+
+    val alreadyLoadingSame = synchronized(modelStateLock) {
+      loadingModelId == model.id && activeLoadJob?.isActive == true
+    }
+    if (alreadyLoadingSame) return
+
+    if (gate.owner.value == null && isAlreadyLoaded(engine.state.value, currentSettings, desiredLoad)) {
+      synchronized(modelStateLock) {
+        failedLoads.remove(model.id)
+      }
+      emitModelStatus(model.id, ApiModelLoadState.LOADED, ApiModelLoadProgress("model", 1.0))
+      return
+    }
+
+    val started = CompletableDeferred<ApiException?>()
+    loadScope.launch {
+      val acquireResult = gate.tryWithEngine(
+        owner = EngineOwner.SERVER,
+        maxWaiting = 0,
+        timeoutMs = 0L,
+        rejectIfOwner = EngineOwner.BENCH,
+      ) {
+        val currentJob = coroutineContext[Job]
+        if (isAlreadyLoaded(engine.state.value, currentSettings, desiredLoad)) {
+          synchronized(modelStateLock) {
+            failedLoads.remove(model.id)
+          }
+          emitModelStatus(model.id, ApiModelLoadState.LOADED, ApiModelLoadProgress("model", 1.0))
+          started.complete(null)
+          return@tryWithEngine
+        }
+
+        val prevLoadedId = findLoadedModelId(installed)
+        synchronized(modelStateLock) {
+          loadingModelId = model.id
+          activeLoadJob = currentJob
+          cancelledLoadModelId = null
+          failedLoads.remove(model.id)
+        }
+        emitModelStatus(model.id, ApiModelLoadState.LOADING, ApiModelLoadProgress("model", 0.0))
+        started.complete(null)
+
+        try {
+          if (prevLoadedId != null && prevLoadedId != model.id) {
+            kvPrefix.clear()
+            synchronized(modelStateLock) { cpuFallbackFor = null }
+            engine.release()
+            emitModelStatus(prevLoadedId, ApiModelLoadState.UNLOADED)
+          }
+          loadModelIntoEngine(model, currentSettings, desiredLoad)
+          val wasCancelled = synchronized(modelStateLock) { cancelledLoadModelId == model.id }
+          if (wasCancelled) {
+            withContext(NonCancellable) {
+              kvPrefix.clear()
+              synchronized(modelStateLock) { cpuFallbackFor = null }
+              engine.release()
+            }
+            emitModelStatus(model.id, ApiModelLoadState.UNLOADED)
+          } else {
+            emitModelStatus(model.id, ApiModelLoadState.LOADED, ApiModelLoadProgress("model", 1.0))
+          }
+        } catch (ce: CancellationException) {
+          withContext(NonCancellable) {
+            if (engine.state.value.loadedModelPath == model.file.absolutePath) {
+              kvPrefix.clear()
+              synchronized(modelStateLock) { cpuFallbackFor = null }
+              engine.release()
+            }
+          }
+          emitModelStatus(model.id, ApiModelLoadState.UNLOADED)
+          throw ce
+        } catch (e: ApiException) {
+          val wasCancelled = synchronized(modelStateLock) { cancelledLoadModelId == model.id }
+          if (!wasCancelled) {
+            synchronized(modelStateLock) {
+              failedLoads[model.id] = e.message ?: "Failed to load model '${model.id}'."
+            }
+          }
+          emitModelStatus(model.id, ApiModelLoadState.UNLOADED)
+        } catch (t: Throwable) {
+          val wasCancelled = synchronized(modelStateLock) { cancelledLoadModelId == model.id }
+          if (!wasCancelled) {
+            synchronized(modelStateLock) {
+              failedLoads[model.id] = "Failed to load model '${model.id}': ${formatLoadErrorReason(t)}"
+            }
+          }
+          emitModelStatus(model.id, ApiModelLoadState.UNLOADED)
+        } finally {
+          synchronized(modelStateLock) {
+            if (loadingModelId == model.id) loadingModelId = null
+            if (activeLoadJob === currentJob) activeLoadJob = null
+            if (cancelledLoadModelId == model.id) cancelledLoadModelId = null
+          }
+          setPhase(Phase.Idle)
+        }
+      }
+
+      when (acquireResult) {
+        is EngineAcquireResult.Acquired -> Unit
+        is EngineAcquireResult.BlockedBy -> started.complete(benchmarkRunningException())
+        EngineAcquireResult.QueueFull, EngineAcquireResult.TimedOut -> started.complete(
+          engineBusyException("Engine is currently busy. Try again when the active request finishes."),
+        )
+      }
+    }
+
+    val err = started.await()
+    if (err != null) throw err
+  }
+
+  override suspend fun unloadModel(modelId: String) {
+    val installed = installedModels()
+    val matched = findInstalledModel(installed, modelId)
+    val targetId = matched?.id ?: modelId.trim()
+
+    val jobToCancel = synchronized(modelStateLock) {
+      failedLoads.remove(targetId)
+      if (loadingModelId != null && idsMatch(loadingModelId!!, targetId)) {
+        cancelledLoadModelId = loadingModelId
+        activeLoadJob
+      } else {
+        null
+      }
+    }
+    if (jobToCancel != null) {
+      jobToCancel.cancel(CancellationException("Model unload requested"))
+      return
+    }
+
+    val loadedPath = engine.state.value.loadedModelPath ?: return
+    val isLoadedTarget = (matched != null && matched.file.absolutePath == loadedPath) ||
+      idsMatch(File(loadedPath).name, targetId)
+    if (!isLoadedTarget) return
+
+    val result = gate.tryWithEngine(
+      owner = EngineOwner.SERVER,
+      maxWaiting = 0,
+      timeoutMs = 0L,
+      rejectIfOwner = EngineOwner.BENCH,
+    ) {
+      val currentLoadedPath = engine.state.value.loadedModelPath
+      val stillTarget = currentLoadedPath != null &&
+        ((matched != null && matched.file.absolutePath == currentLoadedPath) ||
+          idsMatch(File(currentLoadedPath).name, targetId))
+      if (stillTarget) {
+        kvPrefix.clear()
+        synchronized(modelStateLock) {
+          cpuFallbackFor = null
+          failedLoads.remove(targetId)
+        }
+        engine.release()
+        emitModelStatus(targetId, ApiModelLoadState.UNLOADED)
+      }
+    }
+
+    when (result) {
+      is EngineAcquireResult.Acquired -> Unit
+      is EngineAcquireResult.BlockedBy -> throw benchmarkRunningException()
+      EngineAcquireResult.QueueFull, EngineAcquireResult.TimedOut -> throw engineBusyException(
+        "Engine is currently busy. Try again when the active request finishes.",
+      )
+    }
+  }
+
+  override fun modelEvents(): Flow<ApiModelStatusEvent> = modelStatusFlow.asSharedFlow()
 
   override fun chat(request: ApiChatRequest): Flow<ApiChatEvent> = flow {
     if (gate.owner.value == EngineOwner.BENCH) {
@@ -148,20 +434,8 @@ internal class ServerSession(
   ) {
     val currentGateUseCount = gate.useCount
     val currentSettings = settings()
-
-    val requestedBackend = DeviceFit.resolveChatBackend(model.vulkanOnly, currentSettings.backend)
-    val desiredLoad = KvLoadConfig(
-      modelPath = model.file.absolutePath,
-      requestedBackend = requestedBackend,
-      contextLen = currentSettings.contextSize,
-      speculative = currentSettings.speculativeDecoding,
-      loops = currentSettings.loops,
-    )
-    val templateFamily = if (currentSettings.chatTemplate == ChatTemplateFamily.AUTO) {
-      ChatTemplate.detect(model.file)
-    } else {
-      currentSettings.chatTemplate
-    }
+    val desiredLoad = buildLoadConfig(model, currentSettings)
+    val templateFamily = resolveTemplateFamily(model, currentSettings)
     val sanitizedMessages = request.messages.map(::sanitizeMessage)
     val sanitizedTools = request.tools.map(::sanitizeTool)
     val sanitizedChoice = sanitizeChoice(request.toolChoice)
@@ -172,12 +446,7 @@ internal class ServerSession(
     val maxTokens = (request.maxTokens ?: currentSettings.maxOutputTokens).coerceAtLeast(1)
 
     val engineState = engine.state.value
-    val alreadyLoaded = engineState.isLoaded &&
-      engineState.loadedModelPath == desiredLoad.modelPath &&
-      engineState.requestedBackend == desiredLoad.requestedBackend &&
-      engineState.requestedContextLen == desiredLoad.contextLen &&
-      engineState.speculative == desiredLoad.speculative &&
-      engineState.activeBackend != null
+    val alreadyLoaded = isAlreadyLoaded(engineState, currentSettings, desiredLoad)
 
     val decision = kvPrefix.decide(
       engineLoaded = engineState.isLoaded,
@@ -193,25 +462,32 @@ internal class ServerSession(
     val resolvedBackend = if (alreadyLoaded) {
       engineState.activeBackend!!
     } else {
-      kvPrefix.clear()
-      setPhase(Phase.Loading(model.id, model.displayName, requestedBackend.badgeLabel))
+      val prevLoadedId = findLoadedModelId(installedModels())
+      synchronized(modelStateLock) {
+        loadingModelId = model.id
+        failedLoads.remove(model.id)
+      }
+      emitModelStatus(model.id, ApiModelLoadState.LOADING, ApiModelLoadProgress("model", 0.0))
       try {
-        engine.load(
-          path = desiredLoad.modelPath,
-          backend = desiredLoad.requestedBackend,
-          contextLen = desiredLoad.contextLen,
-          speculative = desiredLoad.speculative,
-        )
+        if (prevLoadedId != null && prevLoadedId != model.id) {
+          emitModelStatus(prevLoadedId, ApiModelLoadState.UNLOADED)
+        }
+        val backend = loadModelIntoEngine(model, currentSettings, desiredLoad)
+        emitModelStatus(model.id, ApiModelLoadState.LOADED, ApiModelLoadProgress("model", 1.0))
+        backend
       } catch (ce: CancellationException) {
+        emitModelStatus(model.id, ApiModelLoadState.UNLOADED)
         throw ce
-      } catch (t: Throwable) {
-        val reason = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
-        throw ApiException(
-          status = 503,
-          type = "server_error",
-          message = "Failed to load model '${model.id}': $reason",
-          code = "model_load_failed",
-        )
+      } catch (e: ApiException) {
+        synchronized(modelStateLock) {
+          failedLoads[model.id] = e.message ?: "Failed to load model '${model.id}'."
+        }
+        emitModelStatus(model.id, ApiModelLoadState.UNLOADED)
+        throw e
+      } finally {
+        synchronized(modelStateLock) {
+          if (loadingModelId == model.id) loadingModelId = null
+        }
       }
     }
 
@@ -226,6 +502,7 @@ internal class ServerSession(
           added = decision.added,
           tools = sanitizedTools,
           choice = sanitizedChoice,
+          enableThinking = request.enableThinking,
         )
       }
       is KvDecision.Reset -> {
@@ -234,6 +511,7 @@ internal class ServerSession(
           messages = sanitizedMessages,
           tools = sanitizedTools,
           choice = sanitizedChoice,
+          enableThinking = request.enableThinking,
         )
       }
     }
@@ -270,7 +548,7 @@ internal class ServerSession(
       }
     }
 
-    val parser = template.parser(sanitizedTools, sanitizedChoice)
+    val parser = template.parser(sanitizedTools, sanitizedChoice, enableThinking = request.enableThinking)
     val stopMatcher = StopStrings(request.stop)
     var startedEmitted = false
     var engineTokens = 0
@@ -499,6 +777,105 @@ internal class ServerSession(
     }
   }
 
+  private suspend fun loadModelIntoEngine(
+    model: InstalledModel,
+    currentSettings: AppSettings,
+    desiredLoad: KvLoadConfig,
+  ): Backend {
+    kvPrefix.clear()
+    synchronized(modelStateLock) { cpuFallbackFor = null }
+    setPhase(Phase.Loading(model.id, model.displayName, desiredLoad.requestedBackend.badgeLabel))
+    return try {
+      engine.load(
+        path = desiredLoad.modelPath,
+        backend = desiredLoad.requestedBackend,
+        contextLen = desiredLoad.contextLen,
+        speculative = desiredLoad.speculative,
+      )
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (t: Throwable) {
+      val allowCpuFallback = currentSettings.backend == Backend.AUTO &&
+        desiredLoad.requestedBackend != Backend.CPU &&
+        isPinnedMemoryGuardError(t)
+      if (allowCpuFallback) {
+        setPhase(Phase.Loading(model.id, model.displayName, Backend.CPU.badgeLabel))
+        try {
+          val cpuBackend = engine.load(
+            path = desiredLoad.modelPath,
+            backend = Backend.CPU,
+            contextLen = desiredLoad.contextLen,
+            speculative = desiredLoad.speculative,
+          )
+          synchronized(modelStateLock) { cpuFallbackFor = desiredLoad }
+          cpuBackend
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (cpuErr: Throwable) {
+          throw ApiException(
+            status = 503,
+            type = "server_error",
+            message = "Failed to load model '${model.id}': ${formatLoadErrorReason(cpuErr)}",
+            code = "model_load_failed",
+          )
+        }
+      } else {
+        throw ApiException(
+          status = 503,
+          type = "server_error",
+          message = "Failed to load model '${model.id}': ${formatLoadErrorReason(t)}",
+          code = "model_load_failed",
+        )
+      }
+    }
+  }
+
+  private fun buildLoadConfig(model: InstalledModel, currentSettings: AppSettings): KvLoadConfig =
+    KvLoadConfig(
+      modelPath = model.file.absolutePath,
+      requestedBackend = DeviceFit.resolveChatBackend(model.vulkanOnly, currentSettings.backend),
+      contextLen = currentSettings.contextSize,
+      speculative = currentSettings.speculativeDecoding,
+      loops = currentSettings.loops,
+    )
+
+  private fun isAlreadyLoaded(
+    engineState: EngineState,
+    currentSettings: AppSettings,
+    desiredLoad: KvLoadConfig,
+  ): Boolean {
+    if (!engineState.isLoaded || engineState.activeBackend == null) return false
+    if (engineState.loadedModelPath != desiredLoad.modelPath) return false
+    if (engineState.requestedContextLen != desiredLoad.contextLen) return false
+    if (engineState.speculative != desiredLoad.speculative) return false
+    if (engineState.requestedBackend == desiredLoad.requestedBackend) return true
+    val fallback = synchronized(modelStateLock) { cpuFallbackFor }
+    return currentSettings.backend == Backend.AUTO &&
+      fallback == desiredLoad &&
+      engineState.requestedBackend == Backend.CPU &&
+      engineState.activeBackend == Backend.CPU
+  }
+
+  private fun resolveTemplateFamily(model: InstalledModel, currentSettings: AppSettings): ChatTemplateFamily =
+    if (currentSettings.chatTemplate == ChatTemplateFamily.AUTO) {
+      ChatTemplate.detect(model.file)
+    } else {
+      currentSettings.chatTemplate
+    }
+
+  private fun findLoadedModelId(installed: List<InstalledModel>): String? {
+    val loadedPath = engine.state.value.loadedModelPath ?: return null
+    return installed.firstOrNull { it.file.absolutePath == loadedPath }?.id ?: File(loadedPath).name
+  }
+
+  private fun emitModelStatus(
+    modelId: String,
+    status: ApiModelLoadState,
+    progress: ApiModelLoadProgress? = null,
+  ) {
+    modelStatusFlow.tryEmit(ApiModelStatusEvent(model = modelId, status = status, progress = progress))
+  }
+
   private suspend fun resolveModel(requestedRaw: String?): InstalledModel {
     val installed = installedModels()
     if (installed.isEmpty()) {
@@ -519,8 +896,7 @@ internal class ServerSession(
       return installed.first()
     }
 
-    val match = installed.firstOrNull { it.id.equals(requested, ignoreCase = true) }
-      ?: installed.firstOrNull { stripAegonExt(it.id).equals(requested, ignoreCase = true) }
+    val match = findInstalledModel(installed, requested)
     if (match != null) return match
 
     val available = installed.joinToString(", ") { it.id }
@@ -531,6 +907,13 @@ internal class ServerSession(
       code = "model_not_found",
       param = "model",
     )
+  }
+
+  private fun findInstalledModel(installed: List<InstalledModel>, requestedRaw: String): InstalledModel? {
+    val requested = requestedRaw.trim()
+    if (requested.isEmpty()) return null
+    return installed.firstOrNull { it.id.equals(requested, ignoreCase = true) }
+      ?: installed.firstOrNull { stripAegonExt(it.id).equals(requested, ignoreCase = true) }
   }
 
   private fun onWaiterAdded() {
@@ -584,6 +967,13 @@ internal class ServerSession(
     )
   }
 
+  private fun engineBusyException(message: String): ApiException = ApiException(
+    status = 503,
+    type = "server_error",
+    message = message,
+    code = "server_busy",
+  )
+
   private fun benchmarkRunningException(): ApiException = ApiException(
     status = 503,
     type = "server_error",
@@ -620,6 +1010,21 @@ internal class ServerSession(
     private const val CALL_ID_LENGTH = 24
     private const val CALL_ID_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
     private val secureRandom = SecureRandom()
+    private val CLI_BACKEND_HINT_REGEX = Regex(""";\s*try --backend\s+\S+.*$""", RegexOption.IGNORE_CASE)
+    private const val APP_PINNED_MEM_HINT = "switch the backend to CPU or Auto in Aegon settings, or close other apps"
+
+    internal fun isPinnedMemoryGuardError(t: Throwable): Boolean =
+      generateSequence(t) { it.cause }.any { cur ->
+        cur.message.orEmpty().contains("pinned memory", ignoreCase = true) ||
+          (cur is AegonNativeException && cur.statusCode == AegonNative.STATUS_ERR_OOM)
+      }
+
+    internal fun formatLoadErrorReason(t: Throwable): String {
+      val raw = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+      if (!isPinnedMemoryGuardError(t)) return raw
+      val stripped = CLI_BACKEND_HINT_REGEX.replace(raw, "").trimEnd(';', ' ')
+      return "$stripped; $APP_PINNED_MEM_HINT"
+    }
 
     internal fun randomCallId(): String = buildString(5 + CALL_ID_LENGTH) {
       append("call_")
@@ -630,6 +1035,9 @@ internal class ServerSession(
 
     private fun stripAegonExt(id: String): String =
       if (id.endsWith(".aegon", ignoreCase = true)) id.dropLast(6) else id
+
+    private fun idsMatch(a: String, b: String): Boolean =
+      a.equals(b, ignoreCase = true) || stripAegonExt(a).equals(stripAegonExt(b), ignoreCase = true)
 
     private fun sanitizeMessage(msg: ApiMessage): ApiMessage = ApiMessage(
       role = msg.role,

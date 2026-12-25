@@ -281,4 +281,128 @@ class OpenAiJsonTest {
 
     assertEquals("\uFFFDb", buf.push("\uDE00b"))
   }
+
+  @Test
+  fun decodesChatTemplateKwargsAndModelActionRequests() {
+    val thinkingOn = OpenAiJson.decodeChatRequest(
+      """{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true,"ignored_key":123}}""",
+    )
+    assertTrue(thinkingOn.enableThinking)
+
+    val thinkingOff = OpenAiJson.decodeChatRequest(
+      """{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}}""",
+    )
+    assertFalse(thinkingOff.enableThinking)
+
+    val thinkingNull = OpenAiJson.decodeChatRequest(
+      """{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":null}""",
+    )
+    assertFalse(thinkingNull.enableThinking)
+
+    expectBadRequest("chat_template_kwargs", """{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":"bad"}""")
+    expectBadRequest(
+      "chat_template_kwargs",
+      """{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":"yes"}}""",
+    )
+
+    assertEquals("qwen3.5-4b.aegon", OpenAiJson.decodeModelActionRequest("""{"model":"  qwen3.5-4b.aegon  "}"""))
+    for (bad in listOf("{}", """{"model":""}""", """{"model":"   "}""", """{"model":42}""", "[]", "{bad")) {
+      try {
+        OpenAiJson.decodeModelActionRequest(bad)
+        fail("Expected 400 for: $bad")
+      } catch (e: ApiException) {
+        assertEquals(400, e.status)
+      }
+    }
+  }
+
+  @Test
+  fun encodesRouterModelCatalogPropsAndSseStatusEvents() {
+    val modelsJson = OpenAiJson.encodeModelList(
+      listOf(
+        ApiModel(
+          id = "qwen3.5-4b.aegon",
+          createdSec = 1700000000L,
+          loaded = true,
+          status = ApiModelLoadState.LOADED,
+          failed = false,
+          contextLen = 8192,
+          hasVision = true,
+          backend = "cpu",
+        ),
+        ApiModel(
+          id = "gemma-4-e2b.aegon",
+          createdSec = 1700000100L,
+          loaded = false,
+          status = ApiModelLoadState.UNLOADED,
+          failed = true,
+          error = "not enough pinned memory",
+          contextLen = 4096,
+          hasVision = false,
+        ),
+      ),
+    )
+    val parsed = MiniJson.parse(modelsJson) as MiniJsonValue.Obj
+    assertEquals("list", (parsed.entries["object"] as MiniJsonValue.Str).value)
+    val items = (parsed.entries["data"] as MiniJsonValue.Arr).items
+    assertEquals(2, items.size)
+
+    val first = items[0] as MiniJsonValue.Obj
+    assertEquals("preset", (first.entries["source"] as MiniJsonValue.Str).value)
+    val st0 = first.entries["status"] as MiniJsonValue.Obj
+    assertEquals("loaded", (st0.entries["value"] as MiniJsonValue.Str).value)
+    assertEquals(false, (st0.entries["failed"] as MiniJsonValue.Bool).value)
+    assertEquals(listOf("--ctx-size", "8192"), (st0.entries["args"] as MiniJsonValue.Arr).items.map { (it as MiniJsonValue.Str).value })
+    val meta0 = first.entries["meta"] as MiniJsonValue.Obj
+    assertEquals("8192", (meta0.entries["n_ctx"] as MiniJsonValue.Num).raw)
+    assertEquals("cpu", (meta0.entries["backend"] as MiniJsonValue.Str).value)
+    val arch0 = first.entries["architecture"] as MiniJsonValue.Obj
+    assertEquals(listOf("text", "image"), (arch0.entries["input_modalities"] as MiniJsonValue.Arr).items.map { (it as MiniJsonValue.Str).value })
+    assertEquals(listOf("text"), (arch0.entries["output_modalities"] as MiniJsonValue.Arr).items.map { (it as MiniJsonValue.Str).value })
+
+    val second = items[1] as MiniJsonValue.Obj
+    val st1 = second.entries["status"] as MiniJsonValue.Obj
+    assertEquals("unloaded", (st1.entries["value"] as MiniJsonValue.Str).value)
+    assertEquals(true, (st1.entries["failed"] as MiniJsonValue.Bool).value)
+    assertEquals("not enough pinned memory", (st1.entries["error"] as MiniJsonValue.Str).value)
+    val arch1 = second.entries["architecture"] as MiniJsonValue.Obj
+    assertEquals(listOf("text"), (arch1.entries["input_modalities"] as MiniJsonValue.Arr).items.map { (it as MiniJsonValue.Str).value })
+
+    val propsJson = OpenAiJson.encodeProps(
+      ApiModelProps(
+        modelsAutoload = true,
+        totalSlots = 1,
+        modelAlias = "qwen3.5-4b.aegon",
+        chatTemplate = "{% if enable_thinking %}<think>{% endif %}",
+        hasVision = true,
+        contextLen = 8192,
+      ),
+    )
+    val props = MiniJson.parse(propsJson) as MiniJsonValue.Obj
+    assertEquals(true, (props.entries["models_autoload"] as MiniJsonValue.Bool).value)
+    assertEquals("1", (props.entries["total_slots"] as MiniJsonValue.Num).raw)
+    assertEquals("qwen3.5-4b.aegon", (props.entries["model_alias"] as MiniJsonValue.Str).value)
+    assertTrue((props.entries["chat_template"] as MiniJsonValue.Str).value.contains("enable_thinking"))
+    val modalities = props.entries["modalities"] as MiniJsonValue.Obj
+    assertEquals(true, (modalities.entries["vision"] as MiniJsonValue.Bool).value)
+    assertEquals(false, (modalities.entries["audio"] as MiniJsonValue.Bool).value)
+    val genSettings = props.entries["default_generation_settings"] as MiniJsonValue.Obj
+    assertEquals("8192", (genSettings.entries["n_ctx"] as MiniJsonValue.Num).raw)
+
+    val sseJson = OpenAiJson.encodeModelStatusEvent(
+      ApiModelStatusEvent(
+        model = "qwen3.5-4b.aegon",
+        status = ApiModelLoadState.LOADING,
+        progress = ApiModelLoadProgress("model", 0.5),
+      ),
+    )
+    val sseObj = MiniJson.parse(sseJson) as MiniJsonValue.Obj
+    assertEquals("qwen3.5-4b.aegon", (sseObj.entries["model"] as MiniJsonValue.Str).value)
+    assertEquals("model_status", (sseObj.entries["event"] as MiniJsonValue.Str).value)
+    val sseData = sseObj.entries["data"] as MiniJsonValue.Obj
+    assertEquals("loading", (sseData.entries["status"] as MiniJsonValue.Str).value)
+    val progress = sseData.entries["progress"] as MiniJsonValue.Obj
+    assertEquals("model", (progress.entries["stage"] as MiniJsonValue.Str).value)
+    assertEquals("0.5", (progress.entries["value"] as MiniJsonValue.Num).raw)
+  }
 }

@@ -4,8 +4,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedInputStream
@@ -19,6 +21,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -30,10 +33,13 @@ internal class LocalApiServer(
 ) {
   private class RunState(
     val serverSocket: ServerSocket,
+    val serverSocketV6: ServerSocket?,
     val scope: CoroutineScope,
     val acceptThread: Thread,
+    val acceptThreadV6: Thread?,
     val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet(),
     val activeConnections: AtomicInteger = AtomicInteger(0),
+    val activeSseConnections: AtomicInteger = AtomicInteger(0),
   )
 
   private val lock = Any()
@@ -44,6 +50,9 @@ internal class LocalApiServer(
 
   internal val boundAddress: InetAddress?
     get() = synchronized(lock) { runState?.serverSocket?.inetAddress }
+
+  internal val boundIpv6Address: InetAddress?
+    get() = synchronized(lock) { runState?.serverSocketV6?.inetAddress }
 
   fun start(port: Int): Int {
     synchronized(lock) {
@@ -60,15 +69,32 @@ internal class LocalApiServer(
         throw e
       }
 
+      val actualPort = ss.localPort
+      val ssV6 = bindIpv6LoopbackBestEffort(actualPort)
+
       val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
       lateinit var state: RunState
-      val thread = Thread({ acceptLoop(state) }, "aegon-local-api-accept").apply {
+      val thread = Thread({ acceptLoop(state, ss) }, "aegon-local-api-accept").apply {
         isDaemon = true
       }
-      state = RunState(serverSocket = ss, scope = serverScope, acceptThread = thread)
+      val threadV6 = if (ssV6 != null) {
+        Thread({ acceptLoop(state, ssV6) }, "aegon-local-api-accept-v6").apply {
+          isDaemon = true
+        }
+      } else {
+        null
+      }
+      state = RunState(
+        serverSocket = ss,
+        serverSocketV6 = ssV6,
+        scope = serverScope,
+        acceptThread = thread,
+        acceptThreadV6 = threadV6,
+      )
       runState = state
       thread.start()
-      return ss.localPort
+      threadV6?.start()
+      return actualPort
     }
   }
 
@@ -80,6 +106,7 @@ internal class LocalApiServer(
     } ?: return
 
     runCatching { state.serverSocket.close() }
+    runCatching { state.serverSocketV6?.close() }
     state.scope.cancel(CancellationException("Server stopped"))
     for (socket in state.activeSockets) {
       runCatching { socket.close() }
@@ -88,10 +115,33 @@ internal class LocalApiServer(
     if (state.acceptThread !== Thread.currentThread()) {
       runCatching { state.acceptThread.join(1000L) }
     }
+    val v6Thread = state.acceptThreadV6
+    if (v6Thread != null && v6Thread !== Thread.currentThread()) {
+      runCatching { v6Thread.join(1000L) }
+    }
   }
 
-  private fun acceptLoop(state: RunState) {
-    val ss = state.serverSocket
+  private fun bindIpv6LoopbackBestEffort(port: Int): ServerSocket? {
+    val loopbackV6 = try {
+      InetAddress.getByAddress(
+        "localhost",
+        byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+      )
+    } catch (_: Throwable) {
+      return null
+    }
+    val ss = ServerSocket()
+    return try {
+      ss.reuseAddress = true
+      ss.bind(InetSocketAddress(loopbackV6, port), 50)
+      ss
+    } catch (_: Throwable) {
+      runCatching { ss.close() }
+      null
+    }
+  }
+
+  private fun acceptLoop(state: RunState, ss: ServerSocket) {
     val serverScope = state.scope
     while (!ss.isClosed && serverScope.isActive) {
       val socket = try {
@@ -106,19 +156,24 @@ internal class LocalApiServer(
         continue
       }
 
-      if (!tryAcquireConnectionSlot(state.activeConnections)) {
-        serverScope.launch { rejectOverloaded(socket) }
+      if (!tryAcquireSlot(state.activeConnections, limits.maxConnections)) {
+        serverScope.launch { rejectOverloaded(socket, "Too many concurrent connections.") }
         continue
       }
 
       state.activeSockets.add(socket)
       try {
         serverScope.launch {
+          val transferredToSse = AtomicBoolean(false)
           try {
-            handleConnection(socket)
+            handleConnection(state, socket, transferredToSse)
           } finally {
             state.activeSockets.remove(socket)
-            state.activeConnections.decrementAndGet()
+            if (transferredToSse.get()) {
+              state.activeSseConnections.decrementAndGet()
+            } else {
+              state.activeConnections.decrementAndGet()
+            }
             runCatching { socket.close() }
           }
         }
@@ -130,19 +185,19 @@ internal class LocalApiServer(
     }
   }
 
-  private fun tryAcquireConnectionSlot(counter: AtomicInteger): Boolean {
+  private fun tryAcquireSlot(counter: AtomicInteger, limit: Int): Boolean {
     while (true) {
       val current = counter.get()
-      if (current >= limits.maxConnections) return false
+      if (current >= limit) return false
       if (counter.compareAndSet(current, current + 1)) return true
     }
   }
 
-  private fun rejectOverloaded(socket: Socket) {
+  private fun rejectOverloaded(socket: Socket, message: String) {
     try {
       socket.tcpNoDelay = true
       val body = OpenAiJson.encodeError(
-        message = "Too many concurrent connections.",
+        message = message,
         type = "server_error",
         code = "server_overloaded",
       )
@@ -154,7 +209,11 @@ internal class LocalApiServer(
     }
   }
 
-  private suspend fun handleConnection(socket: Socket) {
+  private suspend fun handleConnection(
+    state: RunState,
+    socket: Socket,
+    transferredToSse: AtomicBoolean,
+  ) {
     val input = try {
       socket.soTimeout = limits.readTimeoutMs
       socket.tcpNoDelay = true
@@ -203,6 +262,139 @@ internal class LocalApiServer(
             output = output,
             status = 200,
             jsonBody = OpenAiJson.encodeHealth(health),
+            headOnly = headOnly,
+          )
+          if (head.framing != BodyFraming.None) drainAndCloseWrite(socket, input)
+        }
+
+        normalizedPath == "/models" -> {
+          if (head.method == "POST") {
+            val err = ApiException(
+              status = 501,
+              type = "invalid_request_error",
+              message = "Model downloads are not supported via this endpoint. Download models in Aegon Bench.",
+              code = "not_implemented",
+            )
+            writeApiError(output, err, headOnly = false)
+            drainAndCloseWrite(socket, input)
+            return
+          }
+          if (!requireMethods(head, output, headOnly, "GET", "HEAD")) {
+            drainAndCloseWrite(socket, input)
+            return
+          }
+          val query = HttpProtocol.parseQueryParams(head.rawTarget)
+          val reload = query["reload"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+          val models = backend.models(reload)
+          HttpProtocol.writeJsonResponse(
+            output = output,
+            status = 200,
+            jsonBody = OpenAiJson.encodeModelList(models),
+            headOnly = headOnly,
+          )
+          if (head.framing != BodyFraming.None) drainAndCloseWrite(socket, input)
+        }
+
+        normalizedPath == "/models/load" -> {
+          if (!requireMethods(head, output, headOnly, "POST")) {
+            drainAndCloseWrite(socket, input)
+            return
+          }
+          val bodyBytes = try {
+            HttpProtocol.readRequestBody(head, input, output, limits)
+          } catch (e: ApiException) {
+            writeApiError(output, e, headOnly = false)
+            drainAndCloseWrite(socket, input)
+            return
+          } catch (_: SocketTimeoutException) {
+            return
+          }
+
+          val modelId = try {
+            val bodyText = HttpProtocol.decodeUtf8Strict(bodyBytes)
+            OpenAiJson.decodeModelActionRequest(bodyText)
+          } catch (e: ApiException) {
+            writeApiError(output, e, headOnly = false)
+            drainAndCloseWrite(socket, input)
+            return
+          }
+
+          backend.loadModel(modelId)
+          HttpProtocol.writeJsonResponse(
+            output = output,
+            status = 200,
+            jsonBody = OpenAiJson.encodeModelActionSuccess(),
+          )
+        }
+
+        normalizedPath == "/models/unload" -> {
+          if (!requireMethods(head, output, headOnly, "POST")) {
+            drainAndCloseWrite(socket, input)
+            return
+          }
+          val bodyBytes = try {
+            HttpProtocol.readRequestBody(head, input, output, limits)
+          } catch (e: ApiException) {
+            writeApiError(output, e, headOnly = false)
+            drainAndCloseWrite(socket, input)
+            return
+          } catch (_: SocketTimeoutException) {
+            return
+          }
+
+          val modelId = try {
+            val bodyText = HttpProtocol.decodeUtf8Strict(bodyBytes)
+            OpenAiJson.decodeModelActionRequest(bodyText)
+          } catch (e: ApiException) {
+            writeApiError(output, e, headOnly = false)
+            drainAndCloseWrite(socket, input)
+            return
+          }
+
+          backend.unloadModel(modelId)
+          HttpProtocol.writeJsonResponse(
+            output = output,
+            status = 200,
+            jsonBody = OpenAiJson.encodeModelActionSuccess(),
+          )
+        }
+
+        normalizedPath == "/models/sse" -> {
+          if (!requireMethods(head, output, headOnly, "GET")) {
+            drainAndCloseWrite(socket, input)
+            return
+          }
+          if (!tryAcquireSlot(state.activeSseConnections, limits.maxSseConnections)) {
+            writeApiError(
+              output,
+              ApiException(
+                status = 503,
+                type = "server_error",
+                message = "Too many concurrent SSE connections.",
+                code = "server_overloaded",
+              ),
+              headOnly = false,
+            )
+            drainAndCloseWrite(socket, input)
+            return
+          }
+          transferredToSse.set(true)
+          state.activeConnections.decrementAndGet()
+          handleModelSse(socket, input, output)
+        }
+
+        normalizedPath == "/props" -> {
+          if (!requireMethods(head, output, headOnly, "GET", "HEAD")) {
+            drainAndCloseWrite(socket, input)
+            return
+          }
+          val query = HttpProtocol.parseQueryParams(head.rawTarget)
+          val modelId = query["model"]?.takeIf { it.isNotEmpty() }
+          val props = backend.props(modelId)
+          HttpProtocol.writeJsonResponse(
+            output = output,
+            status = 200,
+            jsonBody = OpenAiJson.encodeProps(props),
             headOnly = headOnly,
           )
           if (head.framing != BodyFraming.None) drainAndCloseWrite(socket, input)
@@ -263,7 +455,7 @@ internal class LocalApiServer(
           if (head.framing != BodyFraming.None) drainAndCloseWrite(socket, input)
         }
 
-        normalizedPath == "/v1/chat/completions" -> {
+        normalizedPath == "/v1/chat/completions" || normalizedPath == "/chat/completions" -> {
           if (!requireMethods(head, output, headOnly, "POST")) {
             drainAndCloseWrite(socket, input)
             return
@@ -307,6 +499,66 @@ internal class LocalApiServer(
       runCatching {
         writeInternalError(socket.getOutputStream(), headOnly = false)
         drainAndCloseWrite(socket, input)
+      }
+    }
+  }
+
+  private suspend fun handleModelSse(
+    socket: Socket,
+    input: BufferedInputStream,
+    output: OutputStream,
+  ) {
+    try {
+      HttpProtocol.writeSseHeaders(output)
+    } catch (_: IOException) {
+      return
+    }
+    val writeLock = Any()
+    val writeStartNanos = AtomicLong(0L)
+    val trackedOutput = StallTrackingOutputStream(output, writeStartNanos)
+
+    coroutineScope {
+      val sseJob = launch {
+        try {
+          backend.modelEvents().collect { event ->
+            val payload = OpenAiJson.encodeModelStatusEvent(event)
+            synchronized(writeLock) {
+              HttpProtocol.writeSseEvent(trackedOutput, payload)
+            }
+          }
+          awaitCancellation()
+        } catch (_: IOException) {
+        }
+      }
+      val keepAliveJob = if (limits.sseKeepAliveMs > 0L) {
+        launch(Dispatchers.IO) {
+          try {
+            while (isActive) {
+              delay(limits.sseKeepAliveMs)
+              synchronized(writeLock) {
+                HttpProtocol.writeSseComment(trackedOutput, "ping")
+              }
+            }
+          } catch (_: IOException) {
+            sseJob.cancel(CancellationException("SSE write failed"))
+          }
+        }
+      } else {
+        null
+      }
+      val watcher = launch(Dispatchers.IO) {
+        watchForDisconnectOrStall(socket, input, writeStartNanos, isActive = { isActive }) { reason ->
+          sseJob.cancel(CancellationException(reason))
+          keepAliveJob?.cancel(CancellationException(reason))
+          runCatching { socket.close() }
+        }
+      }
+      try {
+        sseJob.join()
+      } finally {
+        keepAliveJob?.cancel()
+        watcher.cancel()
+        runCatching { socket.close() }
       }
     }
   }
