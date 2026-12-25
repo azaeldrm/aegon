@@ -266,7 +266,18 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         expected_arch_id=4,
         files={"q4": "granite-4.2-3b-q4.aegon"},
-        drafter=None,
+        drafter=DrafterSpec(
+            kind="dflash",
+            config_relpath="drafter/config.json",
+            weights_relpath="drafter/model.safetensors",
+            upstream_repo="intel-ai/granite-4.2-3b-speculator.dflash",
+            description=(
+                "Apache-2.0 DFlash v1 speculative drafter from "
+                "`intel-ai/granite-4.2-3b-speculator.dflash` (`drafter/config.json` + "
+                "`drafter/model.safetensors`). Runs on Hexagon NPU and Vulkan GPU "
+                "(+50 MiB NPU RSS on S24 Ultra, 1.24x-2.14x decode speedup, lossless)."
+            ),
+        ),
         vision=None,
         backends=("vulkan", "hexagon"),
         backend_notes=None,

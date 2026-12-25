@@ -35,7 +35,7 @@ MAX_INT32 = 2**31 - 1
 FAMILIES = ("gemma4", "qwen35", "qwen4", "lfm3", "minicpm5", "granite4", "dory2")
 QUANTS = ("q4", "q2_m")
 TIERS = ("S", "M", "L")
-DRAFTER_KINDS = ("gemma_assistant", "qwen_mtp", "lfm3_dspark")
+DRAFTER_KINDS = ("gemma_assistant", "qwen_mtp", "lfm3_dspark", "dflash")
 DORY2_ARCH_ID = 5
 ARCH_IDS = (1, 2, 3, 4, DORY2_ARCH_ID)
 
@@ -271,7 +271,7 @@ public data class AegonDrafterFile(
 
 /** Companion drafter that speeds up decoding of one model. */
 public data class AegonDrafterSpec(
-    /** Drafter type: `gemma_assistant`, `qwen_mtp` or `lfm3_dspark` (Vulkan only). */
+    /** Drafter type: `gemma_assistant`, `qwen_mtp`, `dflash`, or `lfm3_dspark` (Vulkan only). */
     public val kind: String,
     /** Folder holding [files] in the model repository. On the device, use one folder per model. */
     public val dirName: String,
@@ -379,7 +379,7 @@ export interface AegonDrafterFile {
 /** Companion drafter that speeds up decoding of one model. */
 export interface AegonDrafterSpec {
   /** Drafter type; `lfm3_dspark` runs on Vulkan only. */
-  readonly kind: 'gemma_assistant' | 'qwen_mtp' | 'lfm3_dspark';
+  readonly kind: 'gemma_assistant' | 'qwen_mtp' | 'lfm3_dspark' | 'dflash';
   /** Folder holding `files` in the model repository. On the device, use one folder per model. */
   readonly dirName: string;
   /** Files that must sit together in the folder passed to `setDraftModel`. */
@@ -623,7 +623,7 @@ final class AegonDrafterSpec {
     required this.files,
   });
 
-  /// Drafter type: `gemma_assistant`, `qwen_mtp` or `lfm3_dspark` (Vulkan only).
+  /// Drafter type: `gemma_assistant`, `qwen_mtp`, `dflash`, or `lfm3_dspark` (Vulkan only).
   final String kind;
 
   /// Folder holding [files] in the model repository. On the device, use one folder per model.

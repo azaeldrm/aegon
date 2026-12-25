@@ -15,7 +15,7 @@ export interface AegonDrafterFile {
 /** Companion drafter that speeds up decoding of one model. */
 export interface AegonDrafterSpec {
   /** Drafter type; `lfm3_dspark` runs on Vulkan only. */
-  readonly kind: 'gemma_assistant' | 'qwen_mtp' | 'lfm3_dspark';
+  readonly kind: 'gemma_assistant' | 'qwen_mtp' | 'lfm3_dspark' | 'dflash';
   /** Folder holding `files` in the model repository. On the device, use one folder per model. */
   readonly dirName: string;
   /** Files that must sit together in the folder passed to `setDraftModel`. */
@@ -185,7 +185,24 @@ export const AEGON_MODELS: readonly AegonModelSpec[] = [
     supportsLoops: false,
     tier: 'S',
     published: true,
-    drafter: null,
+    drafter: {
+      kind: 'dflash',
+      dirName: 'drafter',
+      files: [
+        {
+          name: 'config.json',
+          url: 'https://huggingface.co/AegonInfer/granite-4.2-3b-aegon/resolve/main/drafter/config.json',
+          sizeBytes: 1789,
+          sha256: '9a4ef5e059bf9abbc91961118228ab8e0fbe951567b0096eb9ad0b996aaf281a',
+        },
+        {
+          name: 'model.safetensors',
+          url: 'https://huggingface.co/AegonInfer/granite-4.2-3b-aegon/resolve/main/drafter/model.safetensors',
+          sizeBytes: 1503821448,
+          sha256: 'c351be4ef2ceccf210960d211aec3787073f36f71dce7d8d67e67b8d2daddc33',
+        },
+      ],
+    },
   },
   {
     id: 'gemma-4-e2b',

@@ -108,6 +108,21 @@ object CatalogData {
     ),
     hasVision = false,
     vulkanOnly = false,
+    drafter = CatalogDrafter(
+      dirName = "drafter",
+      config = CatalogFile(
+        name = "config.json",
+        url = "https://huggingface.co/AegonInfer/granite-4.2-3b-aegon/resolve/main/drafter/config.json",
+        sizeBytes = 1789L,
+        sha256 = "9a4ef5e059bf9abbc91961118228ab8e0fbe951567b0096eb9ad0b996aaf281a",
+      ),
+      weights = CatalogFile(
+        name = "model.safetensors",
+        url = "https://huggingface.co/AegonInfer/granite-4.2-3b-aegon/resolve/main/drafter/model.safetensors",
+        sizeBytes = 1503821448L,
+        sha256 = "c351be4ef2ceccf210960d211aec3787073f36f71dce7d8d67e67b8d2daddc33",
+      ),
+    ),
   )
 
   val GEMMA_4_E2B = CatalogModel(

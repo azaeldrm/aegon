@@ -18,6 +18,7 @@ enum class DrafterFormat(
   GEMMA_ASSISTANT(DrafterStorage.GEMMA_WEIGHTS_FILE_NAME),
   QWEN_MTP(DrafterStorage.QWEN_WEIGHTS_FILE_NAME),
   LFM3_DSPARK(DrafterStorage.DSPARK_WEIGHTS_FILE_NAME, vulkanOnly = true),
+  DFLASH(DrafterStorage.DSPARK_WEIGHTS_FILE_NAME),
 }
 
 data class DrafterSpec(
@@ -136,6 +137,7 @@ data class ModelPreset(
 object Wave1Artifacts {
   const val ORG_BASE_URL = "https://huggingface.co/AegonInfer"
   const val LFM3_1_7B_DRAFTER_RUNTIME_BYTES = 344L * 1024L * 1024L
+  const val GRANITE_42_3B_DRAFTER_RUNTIME_BYTES = 276L * 1024L * 1024L
 
   fun artifact(model: CatalogModel): PrebuiltArtifact = PrebuiltArtifact(
     profile = PackProfile.entries.first { it.tag == model.quant },
@@ -234,6 +236,12 @@ object ModelCatalog {
     model = CatalogData.GRANITE_4_2_3B,
     family = ChatTemplateFamily.GRANITE4,
     kvBytesPerToken = 81_920L,
+    drafter = Wave1Artifacts.directDrafter(
+      id = "granite-4.2-3b-dflash",
+      format = DrafterFormat.DFLASH,
+      model = CatalogData.GRANITE_4_2_3B,
+      runtimeBytes = Wave1Artifacts.GRANITE_42_3B_DRAFTER_RUNTIME_BYTES,
+    ),
   )
 
   val GEMMA_4_E2B = presetOf(

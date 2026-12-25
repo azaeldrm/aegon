@@ -225,6 +225,23 @@ class ModelUrlValidatorTest {
           "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/model.safetensors",
           drafter.weightsUrl,
         )
+      } else if (preset.id == ModelCatalog.GRANITE_42_3B.id) {
+        val drafter = requireNotNull(preset.drafter)
+        assertEquals("granite-4.2-3b-dflash", drafter.id)
+        assertEquals(DrafterFormat.DFLASH, drafter.format)
+        assertFalse(drafter.vulkanOnly)
+        assertEquals(DrafterStorage.DSPARK_WEIGHTS_FILE_NAME, drafter.weightsFileName)
+        assertEquals(1_789L, drafter.configExpectedBytes)
+        assertEquals(1_503_821_448L, drafter.weightsExpectedBytes)
+        assertEquals(Wave1Artifacts.GRANITE_42_3B_DRAFTER_RUNTIME_BYTES, drafter.estimatedRuntimeBytes)
+        assertEquals(
+          "https://huggingface.co/AegonInfer/granite-4.2-3b-aegon/resolve/main/drafter/config.json",
+          drafter.configUrl,
+        )
+        assertEquals(
+          "https://huggingface.co/AegonInfer/granite-4.2-3b-aegon/resolve/main/drafter/model.safetensors",
+          drafter.weightsUrl,
+        )
       } else {
         assertNull(preset.drafter)
       }

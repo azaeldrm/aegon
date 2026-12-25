@@ -30,7 +30,7 @@ final class AegonDrafterSpec {
     required this.files,
   });
 
-  /// Drafter type: `gemma_assistant`, `qwen_mtp` or `lfm3_dspark` (Vulkan only).
+  /// Drafter type: `gemma_assistant`, `qwen_mtp`, `dflash`, or `lfm3_dspark` (Vulkan only).
   final String kind;
 
   /// Folder holding [files] in the model repository. On the device, use one folder per model.
@@ -254,6 +254,28 @@ const List<AegonModelSpec> aegonModels = <AegonModelSpec>[
     supportsLoops: false,
     tier: 'S',
     published: true,
+    drafter: AegonDrafterSpec(
+      kind: 'dflash',
+      dirName: 'drafter',
+      files: <AegonDrafterFile>[
+        AegonDrafterFile(
+          name: 'config.json',
+          url:
+              'https://huggingface.co/AegonInfer/granite-4.2-3b-aegon/resolve/main/drafter/config.json',
+          sizeBytes: 1789,
+          sha256:
+              '9a4ef5e059bf9abbc91961118228ab8e0fbe951567b0096eb9ad0b996aaf281a',
+        ),
+        AegonDrafterFile(
+          name: 'model.safetensors',
+          url:
+              'https://huggingface.co/AegonInfer/granite-4.2-3b-aegon/resolve/main/drafter/model.safetensors',
+          sizeBytes: 1503821448,
+          sha256:
+              'c351be4ef2ceccf210960d211aec3787073f36f71dce7d8d67e67b8d2daddc33',
+        ),
+      ],
+    ),
   ),
   AegonModelSpec(
     id: 'gemma-4-e2b',
