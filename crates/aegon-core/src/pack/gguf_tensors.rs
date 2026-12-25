@@ -460,3 +460,82 @@ pub(super) fn pack_gguf_q4_rowpacked_streaming(
     }
     Ok(())
 }
+
+pub(super) fn read_weight_source_matrix_f32(
+    w: &WeightSource,
+    name: &str,
+) -> Result<(Vec<f32>, usize, usize), PackError> {
+    let (src, rows, cols) = PackMatSrc::open(w, name)?;
+    let total = rows
+        .checked_mul(cols)
+        .ok_or_else(|| PackError::Format(format!("{name}: shape {rows}x{cols} overflow")))?;
+    let mut buf = vec![0.0f32; total];
+    let n_threads = pack_thread_count().min(rows.max(1));
+    if n_threads <= 1 || rows < 64 {
+        for r in 0..rows {
+            src.read_row(r, &mut buf[r * cols..(r + 1) * cols])
+                .map_err(PackError::Format)?;
+        }
+    } else {
+        let rows_per_thr = rows.div_ceil(n_threads);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            let mut rem = buf.as_mut_slice();
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let take = rows_per_thr.min(rows - r0);
+                let (chunk, next) = rem.split_at_mut(take * cols);
+                let start_r = r0;
+                rem = next;
+                r0 += take;
+                let err_ref = &first_err;
+                s.spawn(move || {
+                    for r in 0..take {
+                        if let Err(e) =
+                            src.read_row(start_r + r, &mut chunk[r * cols..(r + 1) * cols])
+                        {
+                            let mut guard = err_ref.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(PackError::Format(e));
+        }
+    }
+    w.release_tensor_pages(name);
+    Ok((buf, rows, cols))
+}
+
+pub(super) fn pack_ws_matrix_gptq(
+    w: &WeightSource,
+    name: &str,
+    had_log2: u32,
+    hinv_u: &[f32],
+    num_threads: usize,
+    record_trunk: bool,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+) -> Result<u64, PackError> {
+    let (mut mat, rows, cols) = read_weight_source_matrix_f32(w, name)?;
+    let len = write_trunk_gptq_f32(
+        MatrixQuant::Q4G32,
+        &mut mat,
+        &[rows as u64, cols as u64],
+        name,
+        had_log2,
+        hinv_u,
+        num_threads,
+        writer,
+        stats,
+    )?;
+    if record_trunk {
+        stats.record_trunk(rows, cols, len);
+    }
+    Ok(len)
+}
