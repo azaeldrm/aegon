@@ -1,3 +1,4 @@
+pub mod dflash;
 pub mod dory2;
 pub mod dspark;
 pub mod gemma4;

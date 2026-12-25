@@ -2,8 +2,9 @@ use super::*;
 
 impl Qwen4MoeVulkanSession {
     #[inline]
-    pub(super) fn use_moe_dp4a(vk: &VkContext, b_u: u32) -> bool {
-        b_u >= 8
+    pub(super) fn use_moe_dp4a(vk: &VkContext, b_u: u32, exact_fp32: bool) -> bool {
+        !exact_fp32
+            && b_u >= 8
             && vk.p_q4_gemm_dp4a.is_some()
             && std::env::var("AEGON_VK_MOE_DP4A")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -11,14 +12,17 @@ impl Qwen4MoeVulkanSession {
     }
 
     #[inline]
-    fn use_q4_dp4a(vk: &VkContext, b_u: u32) -> bool {
-        Self::use_moe_dp4a(vk, b_u) && !(b_u >= 8 && vk.p_q4_gemm_f16.is_some())
+    fn use_q4_dp4a(vk: &VkContext, b_u: u32, exact_fp32: bool) -> bool {
+        Self::use_moe_dp4a(vk, b_u, exact_fp32) && !(b_u >= 8 && vk.p_q4_gemm_f16.is_some())
     }
 
     #[inline]
-    fn mat_uses_dp4a(vk: &VkContext, m: &MatSlice, b_u: u32) -> bool {
+    fn mat_uses_dp4a(vk: &VkContext, m: &MatSlice, b_u: u32, exact_fp32: bool) -> bool {
+        if exact_fp32 {
+            return false;
+        }
         match m.kind {
-            MatKind::Q4G32 => Self::use_q4_dp4a(vk, b_u),
+            MatKind::Q4G32 => Self::use_q4_dp4a(vk, b_u, false),
             _ => b_u >= 8 && m.needs_dp4a_quant(vk, b_u),
         }
     }
@@ -30,10 +34,11 @@ impl Qwen4MoeVulkanSession {
         cols: u32,
         b_u: u32,
         mats: &[&MatSlice],
+        exact_fp32: bool,
     ) -> Result<u32, String> {
         let had_log2 = mats.first().map(|m| m.had_log2).unwrap_or(0);
-        let any_dp4a = mats.iter().any(|m| Self::mat_uses_dp4a(vk, m, b_u));
-        let any_f32 = mats.iter().any(|m| !Self::mat_uses_dp4a(vk, m, b_u));
+        let any_dp4a = mats.iter().any(|m| Self::mat_uses_dp4a(vk, m, b_u, exact_fp32));
+        let any_f32 = mats.iter().any(|m| !Self::mat_uses_dp4a(vk, m, b_u, exact_fp32));
         let total_elems = b_u * cols;
         if had_log2 == 0 {
             if any_dp4a {
@@ -93,12 +98,13 @@ impl Qwen4MoeVulkanSession {
         y_f32_off: u32,
         b_u: u32,
         y_row_stride: u32,
+        exact_fp32: bool,
     ) -> Result<(), String> {
         if mat.rows == 0 || b_u == 0 {
             return Ok(());
         }
         if mat.kind != MatKind::Q4G32 {
-            if b_u >= 8 {
+            if !exact_fp32 && b_u >= 8 {
                 return vk.dispatch_mat_gemm(
                     slab,
                     &mat,
@@ -114,24 +120,47 @@ impl Qwen4MoeVulkanSession {
                 );
             }
             return match mat.kind {
-                MatKind::Q3G32 => vk.dispatch(
-                    &vk.p_q3g32_moe_gemm,
-                    &[slab, &ws.act_buf, out_buf],
-                    &Q3g32GemmPush {
-                        rows: mat.rows,
-                        cols: mat.cols,
-                        qs_word_off: mat.qs_word_off,
-                        hi1_word_off: mat.hi1_word_off,
-                        sc_word_off: mat.sc_word_off,
-                        x_vec4_off: x_f32_off / 4,
-                        y_f32_off,
-                        batch: b_u,
-                        y_row_stride,
-                    },
-                    mat.rows.div_ceil(16).min(65535),
-                    b_u.div_ceil(4),
-                    1,
-                ),
+                MatKind::Q3G32 => {
+                    if exact_fp32 {
+                        vk.dispatch(
+                            &vk.p_q3g32_gemm_exact,
+                            &[slab, &ws.act_buf, out_buf],
+                            &Q3g32GemmPush {
+                                rows: mat.rows,
+                                cols: mat.cols,
+                                qs_word_off: mat.qs_word_off,
+                                hi1_word_off: mat.hi1_word_off,
+                                sc_word_off: mat.sc_word_off,
+                                x_vec4_off: x_f32_off / 4,
+                                y_f32_off,
+                                batch: b_u,
+                                y_row_stride,
+                            },
+                            mat.rows.div_ceil(4).min(65535),
+                            b_u.div_ceil(4),
+                            1,
+                        )
+                    } else {
+                        vk.dispatch(
+                            &vk.p_q3g32_moe_gemm,
+                            &[slab, &ws.act_buf, out_buf],
+                            &Q3g32GemmPush {
+                                rows: mat.rows,
+                                cols: mat.cols,
+                                qs_word_off: mat.qs_word_off,
+                                hi1_word_off: mat.hi1_word_off,
+                                sc_word_off: mat.sc_word_off,
+                                x_vec4_off: x_f32_off / 4,
+                                y_f32_off,
+                                batch: b_u,
+                                y_row_stride,
+                            },
+                            mat.rows.div_ceil(16).min(65535),
+                            b_u.div_ceil(4),
+                            1,
+                        )
+                    }
+                }
                 MatKind::Q2G32 => vk.dispatch(
                     &vk.p_q2g32_gemm,
                     &[slab, &ws.act_buf, out_buf],
@@ -149,27 +178,52 @@ impl Qwen4MoeVulkanSession {
                     b_u.div_ceil(4),
                     1,
                 ),
-                MatKind::Q2G64 => vk.dispatch(
-                    &vk.p_q2g64_moe_gemm,
-                    &[slab, &ws.act_buf, out_buf],
-                    &Q2g32GemmPush {
-                        rows: mat.rows,
-                        cols: mat.cols,
-                        qs_word_off: mat.qs_word_off,
-                        sc_word_off: mat.sc_word_off,
-                        x_vec4_off: x_f32_off / 4,
-                        y_f32_off,
-                        batch: b_u,
-                        y_row_stride,
-                    },
-                    mat.rows.div_ceil(16).min(65535),
-                    b_u.div_ceil(4),
-                    1,
-                ),
+                MatKind::Q2G64 => {
+                    if exact_fp32 {
+                        vk.dispatch(
+                            &vk.p_q2g64_verify_gemm,
+                            &[slab, &ws.act_buf, out_buf],
+                            &VerifyGemmPush {
+                                rows: mat.rows,
+                                cols: mat.cols,
+                                qs_word_off: mat.qs_word_off,
+                                sc_word_off: mat.sc_word_off,
+                                x_vec4_off: x_f32_off / 4,
+                                y_f32_off,
+                                batch: b_u,
+                                y_row_stride,
+                                alpha: 1.0,
+                                ple_off: 0,
+                                ple_stride: 0,
+                            },
+                            mat.rows.div_ceil(4).min(65535),
+                            b_u.div_ceil(4),
+                            1,
+                        )
+                    } else {
+                        vk.dispatch(
+                            &vk.p_q2g64_moe_gemm,
+                            &[slab, &ws.act_buf, out_buf],
+                            &Q2g32GemmPush {
+                                rows: mat.rows,
+                                cols: mat.cols,
+                                qs_word_off: mat.qs_word_off,
+                                sc_word_off: mat.sc_word_off,
+                                x_vec4_off: x_f32_off / 4,
+                                y_f32_off,
+                                batch: b_u,
+                                y_row_stride,
+                            },
+                            mat.rows.div_ceil(16).min(65535),
+                            b_u.div_ceil(4),
+                            1,
+                        )
+                    }
+                }
                 MatKind::Q4G32 => unreachable!(),
             };
         }
-        if Self::use_q4_dp4a(vk, b_u) {
+        if Self::use_q4_dp4a(vk, b_u, exact_fp32) {
             if b_u >= 8
                 && let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled
             {
@@ -213,7 +267,15 @@ impl Qwen4MoeVulkanSession {
                 );
             }
         }
-        if mat.cols == 256 {
+        let n_groups = mat.cols >> 5;
+        let q4_needs_gemv_fallback = (n_groups == 8 && (mat.rows & 31) == 0)
+            || (exact_fp32
+                && (vk.f16_decode
+                    || (vk.use_flat_gemv
+                        && (n_groups & 63) != 0
+                        && (n_groups & 15) == 0
+                        && (mat.rows & 15) == 0)));
+        if q4_needs_gemv_fallback {
             let x_stride_v4 = mat.cols / 4;
             for t in 0..b_u {
                 vk.dispatch_q4_gemv(
@@ -262,6 +324,7 @@ impl Qwen4MoeVulkanSession {
         down: MatSlice,
         up: MatSlice,
         has_inject: bool,
+        exact_fp32: bool,
     ) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let vk = &self.model.vk;
@@ -288,7 +351,7 @@ impl Qwen4MoeVulkanSession {
         )?;
         vk.barrier();
 
-        let down_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_hc_norm, down.cols, b_u, &[&down])?;
+        let down_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_hc_norm, down.cols, b_u, &[&down], exact_fp32)?;
         Self::dispatch_mat_gemm_batch(
             vk,
             ws,
@@ -299,6 +362,7 @@ impl Qwen4MoeVulkanSession {
             ws.off_hc_down_inj,
             b_u,
             down.rows,
+            exact_fp32,
         )?;
         vk.barrier();
 
@@ -326,7 +390,7 @@ impl Qwen4MoeVulkanSession {
         )?;
         vk.barrier();
 
-        let up_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_hc_down_act, up.cols, b_u, &[&up])?;
+        let up_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_hc_down_act, up.cols, b_u, &[&up], exact_fp32)?;
         Self::dispatch_mat_gemm_batch(
             vk,
             ws,
@@ -337,6 +401,7 @@ impl Qwen4MoeVulkanSession {
             ws.off_hc_up,
             b_u,
             up.rows,
+            exact_fp32,
         )?;
         vk.barrier();
 
@@ -482,6 +547,8 @@ impl Qwen4MoeVulkanSession {
         pos0: usize,
         b_u: u32,
         snap_bufs: Option<&[VkBuf]>,
+        exact_fp32: bool,
+        aux_dst: Option<&VkBuf>,
     ) -> Result<(), String> {
         let m = &self.model;
         let cfg = &m.cfg;
@@ -506,7 +573,26 @@ impl Qwen4MoeVulkanSession {
             layer.hc_attn_down,
             layer.hc_attn_up,
             true,
+            exact_fp32,
         )?;
+        if let (Some(dst), Some(slot)) = (aux_dst, self.aux_layer_slot.get(l).copied().flatten()) {
+            let p_tap = self.p_aux_tap.as_ref().expect("aux tap pipeline");
+            let hs_v4 = hs / 4;
+            vk.dispatch(
+                p_tap,
+                &[&ws.act_buf, dst],
+                &AuxTapPush {
+                    hs_vec4: hs_v4,
+                    n_aux: self.aux_layers.len() as u32,
+                    slot,
+                    src_vec4_off: ws.off_mixed / 4,
+                    dst_vec4_off: 0,
+                },
+                hs_v4.div_ceil(64),
+                b_u,
+                1,
+            )?;
+        }
 
         match &layer.spec {
             VkQwen4Spec::DeltaNet {
@@ -520,7 +606,7 @@ impl Qwen4MoeVulkanSession {
                 state_conv_f32,
                 state_s_f32,
             } => {
-                let in_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_mixed, hs, b_u, &[qkv_gate])?;
+                let in_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_mixed, hs, b_u, &[qkv_gate], exact_fp32)?;
                 Self::dispatch_mat_gemm_batch(
                     vk,
                     ws,
@@ -531,6 +617,7 @@ impl Qwen4MoeVulkanSession {
                     ws.off_qkv_gate,
                     b_u,
                     qkv_gate.rows,
+                    exact_fp32,
                 )?;
                 vk.dispatch(
                     &vk.p_f32_gemv,
@@ -676,7 +763,7 @@ impl Qwen4MoeVulkanSession {
                     vk.barrier();
                 }
 
-                let out_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_attn_out, ssm_out.cols, b_u, &[ssm_out])?;
+                let out_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_attn_out, ssm_out.cols, b_u, &[ssm_out], exact_fp32)?;
                 Self::dispatch_mat_gemm_batch(
                     vk,
                     ws,
@@ -687,6 +774,7 @@ impl Qwen4MoeVulkanSession {
                     ws.off_sublayer,
                     b_u,
                     ssm_out.rows,
+                    exact_fp32,
                 )?;
                 vk.barrier();
             }
@@ -704,7 +792,7 @@ impl Qwen4MoeVulkanSession {
                 kv_v_sc,
             } => {
                 let kvb = &self.kv_bufs[*kv_buf_idx];
-                let qkv_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_mixed, hs, b_u, &[q, k, v])?;
+                let qkv_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_mixed, hs, b_u, &[q, k, v], exact_fp32)?;
                 Self::dispatch_mat_gemm_batch(
                     vk,
                     ws,
@@ -715,6 +803,7 @@ impl Qwen4MoeVulkanSession {
                     ws.off_qkv_gate,
                     b_u,
                     q.rows,
+                    exact_fp32,
                 )?;
                 Self::dispatch_mat_gemm_batch(
                     vk,
@@ -726,6 +815,7 @@ impl Qwen4MoeVulkanSession {
                     ws.off_k,
                     b_u,
                     k.rows,
+                    exact_fp32,
                 )?;
                 Self::dispatch_mat_gemm_batch(
                     vk,
@@ -737,6 +827,7 @@ impl Qwen4MoeVulkanSession {
                     ws.off_v,
                     b_u,
                     v.rows,
+                    exact_fp32,
                 )?;
                 vk.barrier();
 
@@ -802,7 +893,7 @@ impl Qwen4MoeVulkanSession {
                 )?;
                 vk.barrier();
 
-                let o_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_attn_out, o.cols, b_u, &[o])?;
+                let o_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_attn_out, o.cols, b_u, &[o], exact_fp32)?;
                 Self::dispatch_mat_gemm_batch(
                     vk,
                     ws,
@@ -813,6 +904,7 @@ impl Qwen4MoeVulkanSession {
                     ws.off_sublayer,
                     b_u,
                     o.rows,
+                    exact_fp32,
                 )?;
                 vk.barrier();
             }
@@ -849,6 +941,7 @@ impl Qwen4MoeVulkanSession {
             layer.hc_ffn_down,
             layer.hc_ffn_up,
             true,
+            exact_fp32,
         )?;
 
         vk.dispatch(
@@ -890,7 +983,7 @@ impl Qwen4MoeVulkanSession {
             );
         } else if self.lookahead && l + 1 < cfg.num_hidden_layers {
             vk.barrier_transfer();
-            let rep_tok = if b_u <= 4 { 0 } else { b_u - 1 };
+            let rep_tok = if exact_fp32 { 0 } else { b_u - 1 };
             vk.cmd_copy(
                 &ws.act_buf,
                 (ws.off_mixed + rep_tok * hs) as usize * 4,

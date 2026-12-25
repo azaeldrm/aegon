@@ -1,5 +1,15 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Qwen4VerifyStats {
+    pub batch: usize,
+    pub unique_experts: u64,
+    pub routed_assignments: u64,
+    pub demand_misses: u64,
+    pub demand_miss_bytes: u64,
+    pub dio_bytes: u64,
+}
+
 impl Qwen4MoeHexagonSession {
     fn invoke_prefill_moe_chunk(
         model: &Qwen4MoeHexagonModel,
@@ -100,7 +110,7 @@ impl Qwen4MoeHexagonSession {
         h_streams_b: &mut [f32],
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
-    ) -> Result<(), String> {
+    ) -> Result<Qwen4VerifyStats, String> {
         if let Some(link) = self.step_link.as_mut() {
             link.pause()?;
         }
@@ -112,6 +122,10 @@ impl Qwen4MoeHexagonSession {
         let top_k = cfg.num_experts_per_tok;
         let mut dummy_in = [0.0f32; 1];
         let mut trunk_stats = [0u64; 4];
+        let mut pass_stats = Qwen4VerifyStats {
+            batch,
+            ..Default::default()
+        };
 
         let mut ngram = self.start_ngram_prep(chunk_toks);
 
@@ -160,18 +174,27 @@ impl Qwen4MoeHexagonSession {
 
                 let use_dn_snap =
                     capture_snaps && batch >= 2 && cfg.is_recurrent(l) && self.snap_dsp_va != 0;
-                let (snap_conv_off, snap_s_off) = if use_dn_snap {
-                    model.layer_snap_offs[l]
+                let (snap_conv_off, snap_s_off, snap_inputs_off) = if use_dn_snap {
+                    let (sc, ss) = model.layer_snap_offs[l];
+                    let dn_i = model.layer_dn_idx[l].expect("recurrent layer must have dn_idx");
+                    let inp_off = layer_snap_inputs_off(
+                        model.snap_step_stride,
+                        dn_i,
+                        self.snap_max_batch,
+                        model.snap_input_row_bytes,
+                    );
+                    (sc, ss, inp_off)
                 } else {
-                    (0u32, 0u32)
+                    (0u32, 0u32, 0u32)
                 };
 
                 let want_la = self.lookahead_enabled && (l + 1 < cfg.num_hidden_layers);
                 if want_la && self.lookahead_mixed_b.len() < batch * hs {
                     self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
                 }
-                let trunk_flags =
-                    (if load_h_in { 1u32 } else { 0u32 }) | if want_la { 2u32 } else { 0u32 };
+                let trunk_flags = (if load_h_in { 1u32 } else { 0u32 })
+                    | (if want_la { 2u32 } else { 0u32 })
+                    | (if use_dn_snap { Q4P_FLAG_SNAP_REPLAY } else { 0u32 });
 
                 let trunk_desc = Qwen4PrefillDesc {
                     op_code: 0,
@@ -188,11 +211,7 @@ impl Qwen4MoeHexagonSession {
                     } else {
                         0
                     },
-                    snap_step_stride: if use_dn_snap {
-                        model.snap_step_stride as u32
-                    } else {
-                        0
-                    },
+                    snap_step_stride: snap_inputs_off,
                     snap_conv_off,
                     snap_s_off,
                     exps_had_log2: 0,
@@ -305,6 +324,19 @@ impl Qwen4MoeHexagonSession {
                 top_k,
             )?;
 
+            pass_stats.unique_experts += (plan.hit_groups.len() + plan.miss_groups.len()) as u64;
+            pass_stats.routed_assignments += (batch * top_k) as u64;
+            for j in plan.miss_jobs.iter().flatten() {
+                pass_stats.demand_misses += 1;
+                pass_stats.demand_miss_bytes += match &j.src {
+                    MissSrc::Aegon(b) => b.len() as u64,
+                    MissSrc::AegonDirect { payload_len, .. } => *payload_len as u64,
+                    MissSrc::Gguf { gate, up, down } => {
+                        (gate.len() + up.len() + down.len()) as u64
+                    }
+                };
+            }
+
             if need_final_h && !capture_snaps && l == 0 && batch > 0 {
                 let r_last = &routes[batch - 1];
                 let slot_vec = &mut self.prefill_last_preds[0];
@@ -384,8 +416,15 @@ impl Qwen4MoeHexagonSession {
                         && self.snap_dsp_va != 0;
                     if use_dn_snap {
                         let (sc, ss) = model.layer_snap_offs[nl];
+                        let dn_i = model.layer_dn_idx[nl].expect("recurrent layer must have dn_idx");
+                        desc.flags |= Q4P_FLAG_SNAP_REPLAY;
                         desc.snap_dsp_va = self.snap_dsp_va as u32;
-                        desc.snap_step_stride = model.snap_step_stride as u32;
+                        desc.snap_step_stride = layer_snap_inputs_off(
+                            model.snap_step_stride,
+                            dn_i,
+                            self.snap_max_batch,
+                            model.snap_input_row_bytes,
+                        );
                         desc.snap_conv_off = sc;
                         desc.snap_s_off = ss;
                     }
@@ -547,10 +586,48 @@ impl Qwen4MoeHexagonSession {
                 have_la_mixed = false;
             }
         }
-        Ok(())
+        Ok(pass_stats)
+    }
+
+    fn emit_aux_sink_rows(
+        &mut self,
+        sink: &mut dyn AuxHiddenSink,
+        start_pos: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        if sink.prefers_device_buffer() {
+            sink.on_aux_chunk(
+                start_pos,
+                rows,
+                AuxHiddenChunk::DeviceBuffer {
+                    handle: self.aux_tap_dsp_va,
+                    byte_offset: 0,
+                    dtype: AuxHiddenDtype::F32,
+                },
+            )
+        } else {
+            if !self.aux_tap_host_synced.get() {
+                self.sync_aux_tap_to_host(rows)?;
+                self.aux_tap_host_synced.set(true);
+            }
+            // SAFETY: `aux_tap_ptr` holds `rows * aux_dim` f32s synced from DSP.
+            let sl = unsafe {
+                std::slice::from_raw_parts(self.aux_tap_ptr as *const f32, rows * aux_dim)
+            };
+            sink.on_aux_chunk(start_pos, rows, AuxHiddenChunk::HostF32(sl))
+        }
     }
 
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.prefill_tokens_with_aux(tokens, None)
+    }
+
+    pub fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        mut aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
         self.model.ensure_dsp_active()?;
         if tokens.is_empty() {
             return Ok(());
@@ -558,10 +635,19 @@ impl Qwen4MoeHexagonSession {
         if self.pos + tokens.len() > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        if aux_sink.is_some() && self.aux_hidden_layers.is_empty() {
+            return Err("prefill_tokens_with_aux called without set_aux_hidden_layers".into());
+        }
         self.recheck_turn_headroom();
+        self.ensure_aux_tap_active()?;
 
+        let initial_pos = self.pos;
+        let stream_aux = aux_sink.is_some()
+            && !self.aux_hidden_layers.is_empty()
+            && self.aux_tap_dsp_va != 0;
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
         let hc_hs = cfg.hc_hidden_size();
 
         for v in &mut self.prefill_last_preds {
@@ -582,10 +668,23 @@ impl Qwen4MoeHexagonSession {
         if !can_batch {
             for (i, &tok) in tokens.iter().enumerate() {
                 let is_last = i + 1 == tokens.len();
+                let tok_pos = self.pos;
                 self.recording_prefill_preds = is_last;
                 let r = self.forward_token(tok, is_last);
                 self.recording_prefill_preds = false;
-                r?;
+                if let Err(e) = r {
+                    if let Some(sink) = aux_sink.as_deref_mut() {
+                        sink.rollback(initial_pos);
+                    }
+                    return Err(e);
+                }
+                if stream_aux
+                    && let Some(sink) = aux_sink.as_deref_mut()
+                    && let Err(e) = self.emit_aux_sink_rows(sink, tok_pos, 1)
+                {
+                    sink.rollback(initial_pos);
+                    return Err(e);
+                }
             }
             if self.lookahead_enabled {
                 let _ = self.expert_cache.submit_warmup_prefetches(
@@ -601,6 +700,11 @@ impl Qwen4MoeHexagonSession {
         let mut h_streams_b = vec![0.0f32; prefill_b * hc_hs];
         let mut aux_batch = vec![0.0f32; prefill_b * 128];
         let mut routes = vec![Qwen4RouteOut::default(); prefill_b];
+        let mut final_mixed_b = if self.aux_final_slot.is_some() {
+            vec![0.0f32; prefill_b * hs]
+        } else {
+            Vec::new()
+        };
 
         let mut offset = 0usize;
         while offset < tokens.len() {
@@ -608,10 +712,23 @@ impl Qwen4MoeHexagonSession {
             if rem < 4 {
                 for i in offset..tokens.len() {
                     let is_last = i + 1 == tokens.len();
+                    let tok_pos = self.pos;
                     self.recording_prefill_preds = is_last;
                     let r = self.forward_token(tokens[i], is_last);
                     self.recording_prefill_preds = false;
-                    r?;
+                    if let Err(e) = r {
+                        if let Some(sink) = aux_sink.as_deref_mut() {
+                            sink.rollback(initial_pos);
+                        }
+                        return Err(e);
+                    }
+                    if stream_aux
+                        && let Some(sink) = aux_sink.as_deref_mut()
+                        && let Err(e) = self.emit_aux_sink_rows(sink, tok_pos, 1)
+                    {
+                        sink.rollback(initial_pos);
+                        return Err(e);
+                    }
                 }
                 break;
             }
@@ -620,17 +737,55 @@ impl Qwen4MoeHexagonSession {
             let chunk_toks = &tokens[offset..offset + batch];
             let is_last_chunk = offset + batch == tokens.len();
             let pos0 = self.pos;
+            let need_h = is_last_chunk || self.aux_final_slot.is_some();
 
-            self.run_method16_chunk(
+            if let Err(e) = self.run_method16_chunk(
                 &model,
                 chunk_toks,
                 pos0,
                 false,
-                is_last_chunk,
+                need_h,
                 &mut h_streams_b,
                 &mut aux_batch,
                 &mut routes,
-            )?;
+            ) {
+                if let Some(sink) = aux_sink.as_deref_mut() {
+                    sink.rollback(initial_pos);
+                }
+                return Err(e);
+            }
+
+            if !self.aux_hidden_layers.is_empty() {
+                self.aux_tap_rows = batch;
+                self.aux_tap_host_synced.set(false);
+                if self.aux_final_slot.is_some() {
+                    for t in 0..batch {
+                        if let Err(e) = self.collapse_output_hc_single(
+                            &model,
+                            &h_streams_b[t * hc_hs..(t + 1) * hc_hs],
+                            &mut final_mixed_b[t * hs..(t + 1) * hs],
+                        ) {
+                            if let Some(sink) = aux_sink.as_deref_mut() {
+                                sink.rollback(initial_pos);
+                            }
+                            return Err(e);
+                        }
+                    }
+                    if let Err(e) = self.write_final_aux_tap_rows(&final_mixed_b, batch) {
+                        if let Some(sink) = aux_sink.as_deref_mut() {
+                            sink.rollback(initial_pos);
+                        }
+                        return Err(e);
+                    }
+                }
+                if stream_aux
+                    && let Some(sink) = aux_sink.as_deref_mut()
+                    && let Err(e) = self.emit_aux_sink_rows(sink, pos0, batch)
+                {
+                    sink.rollback(initial_pos);
+                    return Err(e);
+                }
+            }
 
             self.pos += batch;
             offset += batch;
@@ -642,7 +797,12 @@ impl Qwen4MoeHexagonSession {
                 let last_base = (batch - 1) * hc_hs;
                 self.h_streams
                     .copy_from_slice(&h_streams_b[last_base..last_base + hc_hs]);
-                self.compute_final_logits(&model)?;
+                if let Err(e) = self.compute_final_logits(&model) {
+                    if let Some(sink) = aux_sink.as_deref_mut() {
+                        sink.rollback(initial_pos);
+                    }
+                    return Err(e);
+                }
                 if self.logits_hash_enabled {
                     self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
                     self.logits_hash_steps += 1;

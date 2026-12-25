@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use aegon_core::config::Qwen4MoeConfig;
+use aegon_core::dspark::{AuxHiddenChunk, AuxHiddenDeviceView, AuxHiddenSink};
 use aegon_core::gguf_quant::dot_gguf_row;
 use aegon_core::kv_cache::{PagedQ8KvCache, QsaIndexerState};
 use aegon_core::quant::{
@@ -637,6 +638,12 @@ pub struct Qwen4MoeCpuSession {
     act_sum: Vec<i32>,
     cos_buf: Vec<f32>,
     sin_buf: Vec<f32>,
+    last_routed_experts: Vec<[u16; 16]>,
+    aux_hidden_layers: Vec<usize>,
+    aux_layer_slot: Vec<Option<usize>>,
+    verify_aux_hidden_buf: Vec<f32>,
+    verify_aux_hidden_rows: usize,
+    prefill_aux_buf: Vec<f32>,
     pub logits: Vec<f32>,
 }
 
@@ -737,13 +744,131 @@ impl Qwen4MoeCpuSession {
             act_sum: vec![0i32; max_act / 32],
             cos_buf: vec![0.0f32; cfg.rotary_dim / 2],
             sin_buf: vec![0.0f32; cfg.rotary_dim / 2],
+            last_routed_experts: vec![[0u16; 16]; cfg.num_hidden_layers],
+            aux_hidden_layers: Vec::new(),
+            aux_layer_slot: vec![None; cfg.num_hidden_layers + 1],
+            verify_aux_hidden_buf: Vec::new(),
+            verify_aux_hidden_rows: 0,
+            prefill_aux_buf: Vec::new(),
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         }
     }
 
+    pub fn supports_aux_hidden(&self) -> bool {
+        true
+    }
+
+    pub fn aux_hidden_layers(&self) -> &[usize] {
+        &self.aux_hidden_layers
+    }
+
+    pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        let n_layers = self.model.cfg.num_hidden_layers;
+        let hs = self.model.cfg.hidden_size;
+        let mut slots = vec![None; n_layers + 1];
+        for (slot, &l) in layers.iter().enumerate() {
+            if l > n_layers {
+                return Err(format!(
+                    "set_aux_hidden_layers: layer {l} > num_hidden_layers {n_layers}"
+                ));
+            }
+            if slots[l].is_some() {
+                return Err(format!("set_aux_hidden_layers: duplicate layer {l}"));
+            }
+            slots[l] = Some(slot);
+        }
+        self.aux_hidden_layers = layers.to_vec();
+        self.aux_layer_slot = slots;
+        self.verify_aux_hidden_rows = 0;
+        if layers.is_empty() {
+            self.verify_aux_hidden_buf.clear();
+            self.verify_aux_hidden_buf.shrink_to_fit();
+            self.prefill_aux_buf.clear();
+            self.prefill_aux_buf.shrink_to_fit();
+        } else {
+            self.verify_aux_hidden_buf.resize(layers.len() * hs, 0.0);
+        }
+        Ok(())
+    }
+
+    pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        if self.aux_hidden_layers.is_empty() || row >= self.verify_aux_hidden_rows {
+            return &[];
+        }
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        &self.verify_aux_hidden_buf[row * aux_dim..(row + 1) * aux_dim]
+    }
+
+    pub fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
+        None
+    }
+
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.prefill_tokens_with_aux(tokens, None)
+    }
+
+    pub fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        mut aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if self.pos + tokens.len() > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        if aux_sink.is_some() && self.aux_hidden_layers.is_empty() {
+            return Err("prefill_tokens_with_aux called without set_aux_hidden_layers".into());
+        }
+        let initial_pos = self.pos;
+        let stream_aux = aux_sink.is_some() && !self.aux_hidden_layers.is_empty();
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        let chunk_cap = 32usize;
+        if stream_aux {
+            self.prefill_aux_buf
+                .resize(tokens.len().min(chunk_cap) * aux_dim, 0.0);
+        }
+        let mut chunk_start = initial_pos;
+        let mut chunk_len = 0usize;
+        for (i, &tok) in tokens.iter().enumerate() {
+            let is_last = i + 1 == tokens.len();
+            if let Err(e) = self.forward_token(tok, is_last) {
+                if let Some(sink) = aux_sink.as_deref_mut() {
+                    sink.rollback(initial_pos);
+                }
+                return Err(e);
+            }
+            if stream_aux {
+                let dst = &mut self.prefill_aux_buf[chunk_len * aux_dim..(chunk_len + 1) * aux_dim];
+                dst.copy_from_slice(&self.verify_aux_hidden_buf[..aux_dim]);
+                chunk_len += 1;
+                if chunk_len == chunk_cap || is_last {
+                    let res = aux_sink.as_deref_mut().unwrap().on_aux_chunk(
+                        chunk_start,
+                        chunk_len,
+                        AuxHiddenChunk::HostF32(&self.prefill_aux_buf[..chunk_len * aux_dim]),
+                    );
+                    if let Err(e) = res {
+                        aux_sink.as_deref_mut().unwrap().rollback(initial_pos);
+                        return Err(e);
+                    }
+                    chunk_start += chunk_len;
+                    chunk_len = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn last_routed_experts(&self) -> &[[u16; 16]] {
+        &self.last_routed_experts
+    }
+
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.verify_aux_hidden_rows = 0;
         for st in &mut self.states {
             match st {
                 LayerState::DeltaNet(dn) => {
@@ -1004,6 +1129,11 @@ impl Qwen4MoeCpuSession {
                 &layer.hc_attn_up,
                 true,
             )?;
+
+            if let Some(slot) = self.aux_layer_slot[l] {
+                self.verify_aux_hidden_buf[slot * hs..(slot + 1) * hs]
+                    .copy_from_slice(&self.mixed_in);
+            }
 
             match (&layer.spec, &mut self.states[l]) {
                 (
@@ -1366,8 +1496,9 @@ impl Qwen4MoeCpuSession {
             }
             let top_sum: f32 = top[..top_k].iter().map(|&(_, w)| w).sum();
             let inv_top = if top_sum > 0.0 { 1.0 / top_sum } else { 1.0 };
-            for pair in &mut top[..top_k] {
+            for (k, pair) in top[..top_k].iter_mut().enumerate() {
                 pair.1 *= inv_top;
+                self.last_routed_experts[l][k] = pair.0 as u16;
             }
 
             let sh_inter = cfg.shared_expert_intermediate_size;
@@ -1483,17 +1614,25 @@ impl Qwen4MoeCpuSession {
         }
 
         self.pos += 1;
+        let final_slot = self.aux_layer_slot[cfg.num_hidden_layers];
+        if compute_logits || final_slot.is_some() {
+            self.run_hc_mix(
+                &model.weights,
+                &model.output_hc_norm,
+                &model.output_hc_down,
+                &model.output_hc_up,
+                false,
+            )?;
+            if let Some(slot) = final_slot {
+                self.verify_aux_hidden_buf[slot * hs..(slot + 1) * hs]
+                    .copy_from_slice(&self.mixed_in);
+            }
+        }
+        self.verify_aux_hidden_rows = if self.aux_hidden_layers.is_empty() { 0 } else { 1 };
         if !compute_logits {
             return Ok(());
         }
 
-        self.run_hc_mix(
-            &model.weights,
-            &model.output_hc_norm,
-            &model.output_hc_down,
-            &model.output_hc_up,
-            false,
-        )?;
         self.quantize_act(&self.mixed_in.clone());
         let lm_v = model.weights.matrix(&model.lm_head_name)?;
         gemv_view_pool(
@@ -2029,5 +2168,220 @@ mod tests {
             .err()
             .expect("multi-PLE config must be rejected");
         assert!(err.contains("at most 1 PLE layer"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn qwen4_moe_cpu_aux_hidden_taps_all_ids_ple_and_prefill_sink() {
+        use aegon_core::quant::{q4_row_stride_bytes, quantize_row_packed_q4_g32};
+
+        struct RecordingSink {
+            chunks: Vec<(usize, usize, Vec<f32>)>,
+        }
+        impl AuxHiddenSink for RecordingSink {
+            fn on_aux_chunk(
+                &mut self,
+                start_pos: usize,
+                count: usize,
+                chunk: AuxHiddenChunk<'_>,
+            ) -> Result<(), String> {
+                match chunk {
+                    AuxHiddenChunk::HostF32(s) => {
+                        self.chunks.push((start_pos, count, s.to_vec()));
+                        Ok(())
+                    }
+                    AuxHiddenChunk::DeviceBuffer { .. } => Err("unexpected device buffer".into()),
+                }
+            }
+        }
+
+        let hs = 64usize;
+        let hc = 2usize;
+        let hc_hs = hs * hc;
+        let hc_lr = 32usize;
+        let inter = 64usize;
+        let n_experts = 4usize;
+        let topk = 2usize;
+        let vocab = 12usize;
+        let ple_h = 2usize;
+        let ple_hd = 32usize;
+        let ple_emb_dim = 2 * ple_h * ple_hd;
+
+        let cfg = Qwen4MoeConfig {
+            vocab_size: vocab,
+            hidden_size: hs,
+            num_hidden_layers: 2,
+            hc_count: hc,
+            hc_lowrank: hc_lr,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 32,
+            rotary_dim: 32,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            recurrent_layers: vec![true, false],
+            indexer_n_heads: 1,
+            indexer_head_dim: 32,
+            indexer_budget: 64,
+            indexer_compress_ratio: 4,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 32,
+            ssm_num_k_heads: 2,
+            ssm_num_v_heads: 2,
+            ssm_inner_size: 64,
+            num_experts: n_experts,
+            num_experts_per_tok: topk,
+            moe_intermediate_size: inter,
+            shared_expert_intermediate_size: inter,
+            ple_layers: vec![1],
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: ple_h,
+            ple_head_dim: ple_hd,
+            ple_conv_kernel: 4,
+            ple_eos_token_id: 1,
+            ple_layer_multipliers: vec![131, 257, 521],
+            ple_head_offsets: vec![0, 4, 8, 12],
+            ple_head_vocab_sizes: vec![4, 4, 4, 4],
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+        };
+        let tok = AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: vec![],
+            byte_tokens: [0u32; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::LegacyQwenGpt2,
+        };
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let q4_mat = |r: usize, c: usize, seed: u64| -> Vec<u8> {
+            quantize_matrix_q4_g32(&gen_vec(r * c, seed, 0.15), r, c)
+        };
+        let rowpacked = |r: usize, c: usize, seed: u64| -> Vec<u8> {
+            let vals = gen_vec(r * c, seed, 0.25);
+            let rs = q4_row_stride_bytes(c);
+            let mut out = vec![0u8; r * rs];
+            for row in 0..r {
+                quantize_row_packed_q4_g32(
+                    &vals[row * c..(row + 1) * c],
+                    &mut out[row * rs..(row + 1) * rs],
+                );
+            }
+            out
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "aegon_cpu_q4m_aux_taps_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, &cfg.to_json_bytes(), &tok.to_bytes()).unwrap();
+            wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, hs as u64], &rowpacked(vocab, hs, 1)).unwrap();
+            wr.add_tensor("per_layer_token_embd.weight", DType::Q4G32, &[16, ple_hd as u64], &rowpacked(16, ple_hd, 101)).unwrap();
+            wr.add_tensor("output.weight", DType::Q4G32, &[vocab as u64, hs as u64], &q4_mat(vocab, hs, 2)).unwrap();
+            wr.add_tensor("output_hc_norm.weight", DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+            wr.add_tensor("output_hc_down.weight", DType::Q4G32, &[hc_lr as u64, hc_hs as u64], &q4_mat(hc_lr, hc_hs, 3)).unwrap();
+            wr.add_tensor("output_hc_up.weight", DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &q4_mat(hc_hs, hc_lr, 4)).unwrap();
+
+            for l in 0..2usize {
+                let p = format!("blk.{l}");
+                let s = (l as u64 + 1) * 100;
+                if l == 1 {
+                    wr.add_tensor(&format!("{p}.ple_key.weight"), DType::Q4G32, &[hc_hs as u64, ple_emb_dim as u64], &q4_mat(hc_hs, ple_emb_dim, s + 1)).unwrap();
+                    wr.add_tensor(&format!("{p}.ple_value.weight"), DType::Q4G32, &[hs as u64, ple_emb_dim as u64], &q4_mat(hs, ple_emb_dim, s + 2)).unwrap();
+                    wr.add_tensor(&format!("{p}.ple_norm_key.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+                    wr.add_tensor(&format!("{p}.ple_norm_query.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+                    wr.add_tensor(&format!("{p}.ple_norm_conv.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+                    wr.add_tensor(&format!("{p}.ple_conv1d.weight"), DType::F32, &[hc_hs as u64, 4], &f32_bytes(&gen_vec(hc_hs * 4, s + 3, 0.2))).unwrap();
+                }
+                wr.add_tensor(&format!("{p}.hc_attn_norm.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+                wr.add_tensor(&format!("{p}.hc_attn_down_inject.weight"), DType::Q4G32, &[(hc_lr + hc) as u64, hc_hs as u64], &q4_mat(hc_lr + hc, hc_hs, s + 5)).unwrap();
+                wr.add_tensor(&format!("{p}.hc_attn_up.weight"), DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &q4_mat(hc_hs, hc_lr, s + 6)).unwrap();
+                if l == 0 {
+                    let qkv_dim = cfg.ssm_qkv_dim();
+                    let inner = cfg.ssm_inner_size;
+                    wr.add_tensor(&format!("{p}.attn_qkv_gate.weight"), DType::Q4G32, &[(qkv_dim + inner) as u64, hs as u64], &q4_mat(qkv_dim + inner, hs, s + 7)).unwrap();
+                    wr.add_tensor(&format!("{p}.ssm_beta_alpha.weight"), DType::F32, &[(2 * cfg.ssm_num_v_heads) as u64, hs as u64], &f32_bytes(&gen_vec(2 * cfg.ssm_num_v_heads * hs, s + 8, 0.1))).unwrap();
+                    wr.add_tensor(&format!("{p}.ssm_out.weight"), DType::Q4G32, &[hs as u64, inner as u64], &q4_mat(hs, inner, s + 9)).unwrap();
+                    wr.add_tensor(&format!("{p}.ssm_conv1d.weight"), DType::F32, &[qkv_dim as u64, 4], &f32_bytes(&gen_vec(qkv_dim * 4, s + 10, 0.2))).unwrap();
+                    wr.add_tensor(&format!("{p}.ssm_a"), DType::F32, &[cfg.ssm_num_v_heads as u64], &f32_bytes(&[-0.5; 2])).unwrap();
+                    wr.add_tensor(&format!("{p}.ssm_dt.bias"), DType::F32, &[cfg.ssm_num_v_heads as u64], &f32_bytes(&[0.1; 2])).unwrap();
+                    wr.add_tensor(&format!("{p}.ssm_norm.weight"), DType::F32, &[cfg.ssm_v_head_dim() as u64], &f32_bytes(&[1.0; 32])).unwrap();
+                } else {
+                    wr.add_tensor(&format!("{p}.attn_q.weight"), DType::Q4G32, &[128, hs as u64], &q4_mat(128, hs, s + 7)).unwrap();
+                    wr.add_tensor(&format!("{p}.attn_k.weight"), DType::Q4G32, &[32, hs as u64], &q4_mat(32, hs, s + 8)).unwrap();
+                    wr.add_tensor(&format!("{p}.attn_v.weight"), DType::Q4G32, &[32, hs as u64], &q4_mat(32, hs, s + 9)).unwrap();
+                    wr.add_tensor(&format!("{p}.attn_output.weight"), DType::Q4G32, &[hs as u64, 64], &q4_mat(hs, 64, s + 10)).unwrap();
+                    wr.add_tensor(&format!("{p}.attn_q_norm.weight"), DType::F32, &[32], &f32_bytes(&[1.0; 32])).unwrap();
+                    wr.add_tensor(&format!("{p}.attn_k_norm.weight"), DType::F32, &[32], &f32_bytes(&[1.0; 32])).unwrap();
+                }
+                wr.add_tensor(&format!("{p}.hc_ffn_norm.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+                wr.add_tensor(&format!("{p}.hc_ffn_down_inject.weight"), DType::Q4G32, &[(hc_lr + hc) as u64, hc_hs as u64], &q4_mat(hc_lr + hc, hc_hs, s + 11)).unwrap();
+                wr.add_tensor(&format!("{p}.hc_ffn_up.weight"), DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &q4_mat(hc_hs, hc_lr, s + 12)).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[n_experts as u64, hs as u64], &f32_bytes(&gen_vec(n_experts * hs, s + 13, 0.3))).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_gate_inp_shexp.weight"), DType::F32, &[hs as u64], &f32_bytes(&gen_vec(hs, s + 14, 0.2))).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_gate_shexp.weight"), DType::Q4G32, &[inter as u64, hs as u64], &q4_mat(inter, hs, s + 15)).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_up_shexp.weight"), DType::Q4G32, &[inter as u64, hs as u64], &q4_mat(inter, hs, s + 16)).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_down_shexp.weight"), DType::Q4G32, &[hs as u64, inter as u64], &q4_mat(hs, inter, s + 17)).unwrap();
+                let stride = ExpertDType::Q3G32.record_bytes(hs, inter);
+                let mut blob = Vec::new();
+                for e in 0..n_experts {
+                    let wg = gen_vec(inter * hs, s + 20 + e as u64 * 3, 0.2);
+                    let wu = gen_vec(inter * hs, s + 21 + e as u64 * 3, 0.2);
+                    let wd = gen_vec(hs * inter, s + 22 + e as u64 * 3, 0.2);
+                    blob.extend_from_slice(&pack_expert_record(ExpertDType::Q3G32, &wg, &wu, &wd, hs, inter));
+                }
+                wr.add_tensor_with_flags(&format!("{p}.exps_q3g32"), DType::Q3G32, &[n_experts as u64, stride as u64], 0, &blob).unwrap();
+            }
+            wr.finish().unwrap();
+        }
+
+        let ws = WeightSource::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let model = Arc::new(Qwen4MoeCpuModel::load(ws).unwrap());
+
+        let toks = [2u32, 5, 7, 3, 9];
+        let mut s_plain = Qwen4MoeCpuSession::new(Arc::clone(&model), 16, 2);
+        assert!(s_plain.supports_aux_hidden());
+        assert!(s_plain.verify_aux_hidden_device().is_none());
+        assert!(s_plain.verify_aux_hidden(0).is_empty());
+        assert!(s_plain.set_aux_hidden_layers(&[3]).is_err());
+        assert!(s_plain.set_aux_hidden_layers(&[1, 1]).is_err());
+        for (i, &t) in toks.iter().enumerate() {
+            s_plain.forward_token(t, i + 1 == toks.len()).unwrap();
+        }
+
+        let mut s_seq = Qwen4MoeCpuSession::new(Arc::clone(&model), 16, 2);
+        s_seq.set_aux_hidden_layers(&[0, 1, 2]).unwrap();
+        assert_eq!(s_seq.aux_hidden_layers(), &[0, 1, 2]);
+        let mut seq_taps = Vec::new();
+        for &t in &toks {
+            s_seq.forward_token(t, true).unwrap();
+            let row = s_seq.verify_aux_hidden(0);
+            assert_eq!(row.len(), 3 * hs);
+            assert!(row.iter().any(|&v| v != 0.0));
+            seq_taps.extend_from_slice(row);
+        }
+        assert_eq!(s_seq.logits, s_plain.logits);
+
+        let mut s_pre = Qwen4MoeCpuSession::new(Arc::clone(&model), 16, 2);
+        let mut sink = RecordingSink { chunks: Vec::new() };
+        assert!(s_pre.prefill_tokens_with_aux(&toks, Some(&mut sink)).is_err());
+        s_pre.set_aux_hidden_layers(&[0, 1, 2]).unwrap();
+        s_pre.prefill_tokens_with_aux(&toks, Some(&mut sink)).unwrap();
+        assert_eq!(s_pre.logits, s_plain.logits);
+        let pre_taps: Vec<f32> = sink.chunks.iter().flat_map(|(_, _, v)| v.iter().copied()).collect();
+        assert_eq!(pre_taps.len(), seq_taps.len());
+        assert_eq!(
+            pre_taps.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            seq_taps.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        s_pre.set_aux_hidden_layers(&[]).unwrap();
+        assert!(s_pre.aux_hidden_layers().is_empty());
+        assert!(s_pre.verify_aux_hidden(0).is_empty());
     }
 }

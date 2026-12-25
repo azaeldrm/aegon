@@ -328,9 +328,9 @@ pub fn plan_expert_cache_slabs_for_va(
     (full_slabs, slots_per_slab, rem_slots)
 }
 
-pub(super) fn compute_dsp_dynamic_va_reserve_with(
+pub(super) fn compute_dsp_dynamic_va_reserve_for_verify(
     cfg: &Qwen4MoeConfig,
-    speculative_enabled: bool,
+    verify_batch: usize,
     env_override_mb: Option<usize>,
 ) -> usize {
     if let Some(mb) = env_override_mb {
@@ -348,18 +348,16 @@ pub(super) fn compute_dsp_dynamic_va_reserve_with(
         4 * 1024 * 1024,
     )
     .max(16 * 1024 * 1024);
-    if !speculative_enabled {
+    if verify_batch <= 1 {
         return non_spec as usize;
     }
+    let b = verify_batch.min(MAX_VERIFY_BATCH);
     let verify_logits = align_up(
-        (MAX_VERIFY_BATCH
-            .saturating_mul(cfg.vocab_size)
-            .saturating_mul(4)) as u64,
+        (b.saturating_mul(cfg.vocab_size).saturating_mul(4)) as u64,
         4096,
     );
     let verify_args = align_up(
-        (MAX_VERIFY_BATCH
-            .saturating_mul(cfg.hc_hidden_size() + cfg.hidden_size + 128)
+        (b.saturating_mul(cfg.hc_hidden_size() + cfg.hidden_size + 128)
             .saturating_mul(4)) as u64,
         4096,
     );
@@ -371,11 +369,27 @@ pub(super) fn compute_dsp_dynamic_va_reserve_with(
     non_spec.saturating_add(spec_extra) as usize
 }
 
-pub(super) fn compute_dsp_dynamic_va_reserve(cfg: &Qwen4MoeConfig, speculative_enabled: bool) -> usize {
+#[cfg(test)]
+pub(super) fn compute_dsp_dynamic_va_reserve_with(
+    cfg: &Qwen4MoeConfig,
+    speculative_enabled: bool,
+    env_override_mb: Option<usize>,
+) -> usize {
+    compute_dsp_dynamic_va_reserve_for_verify(
+        cfg,
+        if speculative_enabled { MAX_VERIFY_BATCH } else { 1 },
+        env_override_mb,
+    )
+}
+
+pub(super) fn compute_dsp_dynamic_va_reserve_batch(
+    cfg: &Qwen4MoeConfig,
+    verify_batch: usize,
+) -> usize {
     let env_override_mb = std::env::var("AEGON_DSP_VA_RESERVE_MB")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok());
-    compute_dsp_dynamic_va_reserve_with(cfg, speculative_enabled, env_override_mb)
+    compute_dsp_dynamic_va_reserve_for_verify(cfg, verify_batch, env_override_mb)
 }
 
 pub(crate) trait DspSlabMapper {
@@ -800,6 +814,7 @@ impl HexagonExpertCache {
         Ok((slot_stride, budget))
     }
 
+    #[cfg(test)]
     pub(super) fn new_with_plan(
         rpc: Arc<FastRpc>,
         dsp_handle: u64,
@@ -809,6 +824,30 @@ impl HexagonExpertCache {
         slot_stride: usize,
         budget: PinnedBudgetPlan,
         va_reserve_bytes: usize,
+    ) -> Result<Self, String> {
+        Self::new_with_plan_for_verify(
+            rpc,
+            dsp_handle,
+            weights,
+            cfg,
+            expert_names,
+            slot_stride,
+            budget,
+            va_reserve_bytes,
+            DEFAULT_VERIFY_BATCH,
+        )
+    }
+
+    pub(super) fn new_with_plan_for_verify(
+        rpc: Arc<FastRpc>,
+        dsp_handle: u64,
+        weights: &WeightSource,
+        cfg: &Qwen4MoeConfig,
+        expert_names: &[ExpertNames],
+        slot_stride: usize,
+        budget: PinnedBudgetPlan,
+        va_reserve_bytes: usize,
+        initial_verify_batch: usize,
     ) -> Result<Self, String> {
         let direct_file = open_direct_expert_file_for_weights(weights)?;
         let slab_plan = budget.slab_plan;
@@ -841,7 +880,7 @@ impl HexagonExpertCache {
                 effective_budget_bytes,
                 EXPERT_CACHE_SLAB_BYTES,
                 cfg.num_experts_per_tok,
-                MAX_VERIFY_BATCH,
+                initial_verify_batch.clamp(1, MAX_VERIFY_BATCH),
                 large_pct_override,
             )?;
             let hard_floor = [
@@ -1134,6 +1173,63 @@ impl HexagonExpertCache {
         ))
     }
 
+    pub(crate) fn set_verify_batch_floor(&mut self, verify_batch: usize) {
+        let Some(meta) = self.two_pool.as_mut() else {
+            return;
+        };
+        let b = verify_batch.clamp(1, MAX_VERIFY_BATCH);
+        let need = b.saturating_mul(meta.top_k.max(1));
+        for c in 0..2 {
+            let hard = meta
+                .top_k
+                .max(1)
+                .min(meta.info.max_layer_experts[c].max(1))
+                .min(meta.info.total_experts[c]);
+            let pref = need
+                .min(meta.info.max_layer_experts[c].max(1))
+                .saturating_add(16)
+                .min(meta.info.total_experts[c])
+                .max(hard);
+            meta.floor_slots[c] = pref.min(meta.pool_storage[c].len());
+        }
+    }
+
+    pub(crate) fn can_release_va_for(
+        &self,
+        release_bytes: usize,
+        verify_batch: usize,
+        cfg: &Qwen4MoeConfig,
+    ) -> bool {
+        let b = verify_batch.clamp(1, MAX_VERIFY_BATCH);
+        if let Some(meta) = self.two_pool.as_ref() {
+            let need0 = (b * cfg.num_experts_per_tok)
+                .min(meta.info.max_layer_experts[0])
+                .saturating_add(16);
+            let need1 = (b * cfg.num_experts_per_tok)
+                .min(meta.info.max_layer_experts[1])
+                .saturating_add(16);
+            let cap0 = meta.pool_storage[0].len();
+            let cap1 = meta.pool_storage[1].len();
+            if cap0 < need0 || cap1 < need1 {
+                return false;
+            }
+            let surplus = (cap0 - need0)
+                .saturating_mul(meta.info.slot_strides[0])
+                .saturating_add((cap1 - need1).saturating_mul(meta.info.slot_strides[1]));
+            surplus >= release_bytes
+        } else {
+            let min_slots = (b * cfg.num_experts_per_tok)
+                .min(cfg.num_experts)
+                .saturating_add(16);
+            let stride = self.engine.slot_stride;
+            if stride == 0 {
+                return false;
+            }
+            let release_slots = release_bytes.div_ceil(stride);
+            self.storage.len().saturating_sub(release_slots) >= min_slots
+        }
+    }
+
     pub(crate) fn two_pool_stats(&self) -> Option<([ExpertDType; 2], [usize; 2], [usize; 2], [CacheStats; 2])> {
         let meta = self.two_pool.as_ref()?;
         let cs = self.engine.cache.class_stats()?;
@@ -1357,8 +1453,23 @@ impl HexagonExpertCache {
         target_max_va_bytes: usize,
         total_model_experts: usize,
     ) -> usize {
+        self.restore_va_for_verify(
+            dsp_handle,
+            target_max_va_bytes,
+            total_model_experts,
+            DEFAULT_VERIFY_BATCH,
+        )
+    }
+
+    pub(crate) fn restore_va_for_verify(
+        &mut self,
+        dsp_handle: u64,
+        target_max_va_bytes: usize,
+        total_model_experts: usize,
+        verify_batch: usize,
+    ) -> usize {
         if self.two_pool.is_some() {
-            return self.restore_va_two_pool(dsp_handle, target_max_va_bytes);
+            return self.restore_va_two_pool(dsp_handle, target_max_va_bytes, verify_batch);
         }
         let slot_stride = self.engine.slot_stride;
         if slot_stride == 0 {
@@ -1405,7 +1516,12 @@ impl HexagonExpertCache {
         added_bytes
     }
 
-    fn restore_va_two_pool(&mut self, dsp_handle: u64, target_max_va_bytes: usize) -> usize {
+    fn restore_va_two_pool(
+        &mut self,
+        dsp_handle: u64,
+        target_max_va_bytes: usize,
+        verify_batch: usize,
+    ) -> usize {
         let (info, top_k, pct_override, old_caps) = {
             let meta = self.two_pool.as_ref().unwrap();
             (
@@ -1420,7 +1536,7 @@ impl HexagonExpertCache {
             target_max_va_bytes,
             EXPERT_CACHE_SLAB_BYTES,
             top_k,
-            MAX_VERIFY_BATCH,
+            verify_batch.clamp(1, MAX_VERIFY_BATCH),
             pct_override,
         ) else {
             return 0;

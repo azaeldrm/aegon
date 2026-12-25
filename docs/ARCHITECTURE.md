@@ -30,7 +30,7 @@ apps/aegon-bench    bindings/expo-aegon    android/aegon-sdk (AAR)    aegon-cli
 | `aegon-abi` | The `aegon_*` C functions, backend selection, and `aegon-cli` | all of the above |
 | `aegon-probe` | Hardware probes for CPU, Vulkan, FastRPC and storage. Not part of the engine | nothing |
 
-File names say the model family: `qwen35*` also runs LFM, MiniCPM5 and Granite; `gemma4*`; `qwen4_moe*`; `dory2*` runs looped Nemotron Dory2 models (CPU, Vulkan and Hexagon); `mtp_*` and `dspark*` are drafters. The packer CLI is `aegon-core/src/bin/aegon_pack.rs`; benchmark tools are in each crate's `src/bin/`.
+File names say the model family: `qwen35*` also runs LFM, MiniCPM5 and Granite; `gemma4*`; `qwen4_moe*`; `dory2*` runs looped Nemotron Dory2 models (CPU, Vulkan and Hexagon); `mtp_*`, `dspark*`, and `dflash*` (`aegon-core/src/dflash.rs`, `aegon-cpu/src/dflash.rs`, `aegon-vulkan/src/dflash_vk.rs`, `aegon-hexagon/src/dflash_dsp.rs`) are drafters. On the S24 Ultra, the DFlash drafter is recommended for Granite 4.2 3B on Hexagon; it is not recommended for Qwen4-35B-A3B on phones or for LFM3-1.7B on Hexagon (`BENCHMARKS.md`, section Y). The packer CLI is `aegon-core/src/bin/aegon_pack.rs`; benchmark tools are in each crate's `src/bin/`.
 
 The largest modules are folders. Their `mod.rs` holds the imports and shared helpers, and each file starts with a line saying what it covers:
 
@@ -49,11 +49,11 @@ The largest modules are folders. Their `mod.rs` holds the imports and shared hel
   - **Shared state:** `skel_layout` (VTCM map, job structs), `skel_context` (`g_ctx`), `skel_workers`, `skel_init`.
   - **Work done on each HVX thread:** `skel_quant`, `skel_norm`, `skel_attention`, `skel_recurrent`, `skel_*_jobs`, `skel_glu_batch`.
   - **Starting that work:** `skel_dispatch` for one token, `skel_dispatch_batch` for batches.
-  - **FastRPC methods:** `skel_gemma4`, `skel_qwen35`, `skel_qwen4_moe` and `skel_dory2` for token/step execution, `skel_*_batch` for prefill and verify, `skel_dense_step`, `skel_mtp`, `skel_bench_ops`.
+  - **FastRPC methods:** `skel_gemma4`, `skel_qwen35`, `skel_qwen4_moe` and `skel_dory2` for token/step execution, `skel_*_batch` for prefill and verify, `skel_dense_step`, `skel_mtp`, `dflash_hvx` (Method 31 DFlash/DFlash2 ingest and draft), `skel_bench_ops`.
 - The other `*_hvx.inc` files are kernels by weight format, shared with the PC tests.
 - `hvx_*_verify.c` compile those same kernels for the PC with `hvx_host_emu.h`. The `aegon-hexagon` tests use them.
-- `hmx_f16.inc` and `hmx_attn.inc` run Gemma 4 prefill on the HMX matrix unit:
-  - **When:** batches of 16 or more tokens (prefill uses chunks of 128). Decode and speculative verify always use HVX.
+- `hmx_f16.inc` and `hmx_attn.inc` run prefill (Gemma 4, Qwen3.5/LFM/Granite, Dory2) and DFlash draft rounds on the HMX matrix unit:
+  - **When:** target prefill batches of 16 or more tokens (prefill uses chunks of 128), plus DFlash draft blocks (`B >= 5`, and `B * G >= 32` for attention via `dflash_hvx.inc`). Target decode and target speculative verify always use HVX.
   - **Matmuls:** HVX threads expand Q4 weights to FP16 tiles in VTCM while thread 0 drives HMX. GEGLU runs on those tiles, so the MLP does not pass through main memory.
   - **Attention:** Q8 K/V rows are expanded in chunks with a running softmax maximum. No full score table is stored.
   - **Fallback:** if HMX is missing or fails, the step is redone on HVX and HMX stays off for the session. `AEGON_HEXAGON_HMX=0` turns HMX off; `AEGON_HEXAGON_HMX_ATTN=0` turns off only the attention part.
@@ -66,7 +66,7 @@ All in `shaders/`, one flat folder.
 
 | Files | Hold | Compiled by |
 |---|---|---|
-| `vk_*.comp` | Inference kernels: matmuls, attention, verify, MoE and drafters | `crates/aegon-vulkan/build.rs` |
+| `vk_*.comp` | Inference kernels: matmuls, attention, verify (including bit-exact `vk_*_gemm*_exact.comp`), MoE and drafters (including `vk_dflash_*.comp`) | `crates/aegon-vulkan/build.rs` |
 | `probe_*.comp` | Hardware probes | `crates/aegon-probe/build.rs` |
 
 A new shader needs an entry in the matching list in `build.rs`. DP4A shaders have their own lists, because `build.rs` replaces the body of `aegon_sdot4_acc` with `OpSDotAccSat`.

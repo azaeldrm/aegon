@@ -11,6 +11,10 @@ pub struct Qwen4MoeHexagonSession {
     pub(super) snap_ptr: *mut u8,
     pub(super) snap_size: usize,
     pub(super) snap_dsp_va: u64,
+    pub(super) snap_max_batch: usize,
+    pub(super) speculative_wanted: bool,
+    pub(super) verify_buf_cap: usize,
+    pub(super) drafter_reserved_va: usize,
     pub(super) expert_cache: HexagonExpertCache,
     pub(super) step_link: Option<StepLink>,
     pub(super) step_link_mem: Option<(*mut u8, u64)>,
@@ -19,10 +23,19 @@ pub struct Qwen4MoeHexagonSession {
     pub(super) prefetch_top: usize,
     pub(super) profile: bool,
     pub(super) prof_tokens: u64,
+    pub(super) verify_passes: u64,
+    pub(super) verify_tokens_total: u64,
+    pub(super) verify_unique_experts_total: u64,
+    pub(super) verify_routed_assignments_total: u64,
+    pub(super) verify_demand_misses_total: u64,
+    pub(super) verify_demand_miss_bytes_total: u64,
+    pub(super) verify_dio_bytes_total: u64,
+    pub(super) last_verify_stats: Qwen4VerifyStats,
+    pub(super) last_replay_us: u64,
     pub(super) logits_hash_enabled: bool,
     pub(super) logits_hash: u64,
     pub(super) logits_hash_steps: u64,
-    pub(super) verify_hashes_after: [u64; 4],
+    pub(super) verify_hashes_after: [u64; MAX_VERIFY_BATCH],
     pub(super) verify_hashes_len: usize,
     pub(super) lookahead_hidden: Vec<f32>,
     pub(super) lookahead_mixed_b: Vec<f32>,
@@ -49,6 +62,15 @@ pub struct Qwen4MoeHexagonSession {
     pub(super) act_sc: Vec<f32>,
     pub(super) act_sum: Vec<i32>,
     pub(super) aux_buf: [f32; 128],
+    pub(super) session_id: u64,
+    pub(super) aux_hidden_layers: Vec<usize>,
+    pub(super) aux_final_slot: Option<usize>,
+    pub(super) aux_tap_cfg: AegonAuxTapCfg,
+    pub(super) aux_tap_ptr: *mut u8,
+    pub(super) aux_tap_size: usize,
+    pub(super) aux_tap_dsp_va: u64,
+    pub(super) aux_tap_rows: usize,
+    pub(super) aux_tap_host_synced: Cell<bool>,
     pub logits: Vec<f32>,
     pub(super) logits_valid: bool,
 }
@@ -126,11 +148,21 @@ impl Qwen4MoeHexagonSession {
         let hc_hs = cfg.hc_hidden_size();
         let state_size = model.state_total_bytes;
 
+        let initial_verify_batch = if speculative_wanted {
+            DEFAULT_VERIFY_BATCH
+        } else {
+            1
+        };
         let snap_size_est = if speculative_wanted
             && model.can_batch_method16
             && model.snap_step_stride > 0
         {
-            align_up(((MAX_VERIFY_BATCH - 1) * model.snap_step_stride) as u64, 4096)
+            snap_bytes_for_batch(
+                model.snap_step_stride,
+                model.n_recurrent,
+                model.snap_input_row_bytes,
+                initial_verify_batch,
+            )
         } else {
             0
         };
@@ -200,13 +232,20 @@ impl Qwen4MoeHexagonSession {
             return Err("map_static failed for Qwen4 state buffer".into());
         }
 
-        let (snap_ptr, snap_size, snap_dsp_va) = if allow_snap {
-            match try_alloc_snap_rpcmem(&model.rpc, model.dsp_handle, model.snap_step_stride) {
-                Ok(t) => t,
-                Err(_) => (std::ptr::null_mut(), 0, 0),
+        let (snap_ptr, snap_size, snap_dsp_va, snap_max_batch) = if allow_snap {
+            match try_alloc_snap_rpcmem_for_batch(
+                &model.rpc,
+                model.dsp_handle,
+                model.snap_step_stride,
+                model.n_recurrent,
+                model.snap_input_row_bytes,
+                initial_verify_batch,
+            ) {
+                Ok((p, s, rva)) => (p, s, rva, initial_verify_batch),
+                Err(_) => (std::ptr::null_mut(), 0, 0, 0),
             }
         } else {
-            (std::ptr::null_mut(), 0, 0)
+            (std::ptr::null_mut(), 0, 0, 0)
         };
 
         let profile = profile_enabled();
@@ -224,9 +263,14 @@ impl Qwen4MoeHexagonSession {
         let spec_va_needed = speculative_wanted
             && model.can_batch_method16
             && (model.restore_entries.is_empty() || snap_dsp_va != 0);
-        let va_reserve_bytes = compute_dsp_dynamic_va_reserve(cfg, spec_va_needed);
+        let cache_verify_batch = if spec_va_needed {
+            initial_verify_batch
+        } else {
+            1
+        };
+        let va_reserve_bytes = compute_dsp_dynamic_va_reserve_batch(cfg, cache_verify_batch);
 
-        let expert_cache = match HexagonExpertCache::new_with_plan(
+        let expert_cache = match HexagonExpertCache::new_with_plan_for_verify(
             Arc::clone(&model.rpc),
             model.dsp_handle,
             &model.weights,
@@ -235,6 +279,7 @@ impl Qwen4MoeHexagonSession {
             slot_stride,
             budget,
             va_reserve_bytes,
+            cache_verify_batch,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -290,6 +335,10 @@ impl Qwen4MoeHexagonSession {
             snap_ptr,
             snap_size,
             snap_dsp_va,
+            snap_max_batch,
+            speculative_wanted,
+            verify_buf_cap: 0,
+            drafter_reserved_va: 0,
             expert_cache,
             step_link,
             step_link_mem,
@@ -298,10 +347,19 @@ impl Qwen4MoeHexagonSession {
             prefetch_top: std::env::var("AEGON_MOE_PREFETCH_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
             profile,
             prof_tokens: 0,
+            verify_passes: 0,
+            verify_tokens_total: 0,
+            verify_unique_experts_total: 0,
+            verify_routed_assignments_total: 0,
+            verify_demand_misses_total: 0,
+            verify_demand_miss_bytes_total: 0,
+            verify_dio_bytes_total: 0,
+            last_verify_stats: Qwen4VerifyStats::default(),
+            last_replay_us: 0,
             logits_hash_enabled,
             logits_hash: LOGITS_HASH_INIT,
             logits_hash_steps: 0,
-            verify_hashes_after: [0u64; 4],
+            verify_hashes_after: [0u64; MAX_VERIFY_BATCH],
             verify_hashes_len: 0,
             lookahead_hidden: vec![0.0f32; hs],
             lookahead_mixed_b: Vec::new(),
@@ -328,13 +386,22 @@ impl Qwen4MoeHexagonSession {
             act_sc: vec![0.0f32; hc_hs / 32],
             act_sum: vec![0i32; hc_hs / 32],
             aux_buf: [0.0f32; 128],
+            session_id: model.aux_tap_tracker.alloc_session_id(),
+            aux_hidden_layers: Vec::new(),
+            aux_final_slot: None,
+            aux_tap_cfg: AegonAuxTapCfg::default(),
+            aux_tap_ptr: std::ptr::null_mut(),
+            aux_tap_size: 0,
+            aux_tap_dsp_va: 0,
+            aux_tap_rows: 0,
+            aux_tap_host_synced: Cell::new(false),
             logits: vec![0.0f32; cfg.vocab_size],
             logits_valid: false,
             model,
         })
     }
 
-    pub(super) fn pause_step_link(&mut self) -> Result<(), String> {
+    pub fn pause_step_link(&mut self) -> Result<(), String> {
         if let Some(link) = self.step_link.as_mut() {
             link.pause()?;
         }
@@ -358,6 +425,8 @@ impl Qwen4MoeHexagonSession {
         self.recording_prefill_preds = false;
         self.pos = 0;
         self.last_verify_batch = 0;
+        self.aux_tap_rows = 0;
+        self.aux_tap_host_synced.set(false);
         self.logits_hash = LOGITS_HASH_INIT;
         self.logits_hash_steps = 0;
         self.verify_hashes_len = 0;
@@ -371,6 +440,323 @@ impl Qwen4MoeHexagonSession {
         if let Some(ple) = &mut self.ple_state {
             ple.reset(self.model.cfg.ple_eos_token_id);
         }
+    }
+
+    #[inline]
+    pub fn last_verify_stats(&self) -> Qwen4VerifyStats {
+        self.last_verify_stats
+    }
+
+    #[inline]
+    pub fn last_replay_us(&self) -> u64 {
+        self.last_replay_us
+    }
+
+    #[inline]
+    pub fn cache_io_counters(&self) -> (u64, u64, u64, u64) {
+        let st = self.expert_cache.stats();
+        let dio = self
+            .expert_cache
+            .direct_io_stats()
+            .map(|(_, s)| s.bytes_read)
+            .unwrap_or(0);
+        let t2_hits = self
+            .expert_cache
+            .ram_tier_stats()
+            .map(|s| s.hits)
+            .unwrap_or(0);
+        (st.hits, st.misses, dio, t2_hits)
+    }
+
+    #[inline]
+    pub fn ram_tier_bytes_resident(&self) -> u64 {
+        self.expert_cache
+            .ram_tier_stats()
+            .map(|s| s.bytes_resident)
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn supports_aux_hidden(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    pub fn aux_hidden_layers(&self) -> &[usize] {
+        &self.aux_hidden_layers
+    }
+
+    fn send_aux_tap_cfg(&self, cfg: &AegonAuxTapCfg) -> Result<(), String> {
+        let pdesc = Qwen4PrefillDesc { op_code: 2, flags: 6, ..Default::default() };
+        let mut dummy_out = 0u32;
+        let mut args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&pdesc as *const Qwen4PrefillDesc) as *mut c_void,
+                    n_len: size_of::<Qwen4PrefillDesc>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (cfg as *const AegonAuxTapCfg) as *mut c_void,
+                    n_len: size_of::<AegonAuxTapCfg>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&mut dummy_out as *mut u32).cast(),
+                    n_len: 4,
+                },
+            },
+        ];
+        self.model.rpc.invoke(self.model.dsp_handle, 16, 2, 1, &mut args)
+    }
+
+    fn free_aux_tap_buf(&mut self) {
+        if self.aux_tap_dsp_va != 0 {
+            self.model.rpc.unmap_static(self.aux_tap_dsp_va, self.aux_tap_size);
+            self.aux_tap_dsp_va = 0;
+        }
+        if !self.aux_tap_ptr.is_null() {
+            self.model.rpc.free_rpcmem(self.aux_tap_ptr);
+            self.aux_tap_ptr = std::ptr::null_mut();
+        }
+        self.aux_tap_size = 0;
+    }
+
+    pub(super) fn ensure_aux_tap_active(&mut self) -> Result<(), String> {
+        let want_owner = if self.aux_hidden_layers.is_empty() {
+            0
+        } else {
+            self.session_id
+        };
+        if self.model.aux_tap_tracker.current_owner() == want_owner {
+            return Ok(());
+        }
+        self.pause_step_link()?;
+        let desired = if self.aux_hidden_layers.is_empty() {
+            None
+        } else {
+            Some(&self.aux_tap_cfg)
+        };
+        let model = Arc::clone(&self.model);
+        let sid = self.session_id;
+        model
+            .aux_tap_tracker
+            .ensure_active(sid, desired, |cfg| self.send_aux_tap_cfg(cfg))
+    }
+
+    pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        let n_layers = self.model.cfg.num_hidden_layers;
+        if layers.len() > AEGON_AUX_TAP_MAX_LAYERS {
+            return Err(format!(
+                "set_aux_hidden_layers: {} layers exceeds Hexagon max {AEGON_AUX_TAP_MAX_LAYERS}",
+                layers.len()
+            ));
+        }
+        let mut seen = Vec::with_capacity(layers.len());
+        for &l in layers {
+            if l > n_layers {
+                return Err(format!(
+                    "set_aux_hidden_layers: layer {l} > num_hidden_layers {n_layers}"
+                ));
+            }
+            if seen.contains(&l) {
+                return Err(format!("set_aux_hidden_layers: duplicate layer {l}"));
+            }
+            seen.push(l);
+        }
+
+        self.pause_step_link()?;
+        let model = Arc::clone(&self.model);
+        let sid = self.session_id;
+        model
+            .aux_tap_tracker
+            .release_if_owner(sid, |cfg| self.send_aux_tap_cfg(cfg))?;
+        self.free_aux_tap_buf();
+        self.aux_hidden_layers.clear();
+        self.aux_final_slot = None;
+        self.aux_tap_cfg = AegonAuxTapCfg::default();
+        self.aux_tap_rows = 0;
+        self.aux_tap_host_synced.set(false);
+
+        if seen.is_empty() {
+            return Ok(());
+        }
+
+        let hs = self.model.cfg.hidden_size;
+        let aux_dim = seen.len() * hs;
+        let max_b = Q4_PREFILL_MAX_B.max(MAX_VERIFY_BATCH);
+        let tap_bytes = align_up((max_b * aux_dim * 4) as u64, 4096) as usize;
+        let ptr = self.model.rpc.alloc_rpcmem(tap_bytes)?;
+        // SAFETY: freshly allocated RPCMEM buffer of `tap_bytes` bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0, tap_bytes) };
+        let fd = match self.model.rpc.to_fd(ptr) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.model.rpc.free_rpcmem(ptr);
+                return Err(e);
+            }
+        };
+        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: tap_bytes } }];
+        let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args);
+        let mut map_res = self.model.rpc.map_static(fd, ptr as u64, tap_bytes);
+        if map_res.is_err() {
+            let cfg = &self.model.cfg;
+            let min_slots = (self.snap_max_batch.max(1) * cfg.num_experts_per_tok)
+                .min(cfg.num_experts)
+                .saturating_add(16);
+            let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+            let _ = self.expert_cache.release_va(
+                self.model.dsp_handle,
+                tap_bytes,
+                min_slots,
+                total_model_experts,
+            );
+            map_res = self.model.rpc.map_static(fd, ptr as u64, tap_bytes);
+        }
+        let rva = match map_res {
+            Ok(rva) if rva != 0 && rva.saturating_add(tap_bytes as u64) <= u32::MAX as u64 => rva,
+            Ok(rva) => {
+                if rva != 0 {
+                    self.model.rpc.unmap_static(rva, tap_bytes);
+                }
+                self.model.rpc.free_rpcmem(ptr);
+                return Err("failed to map Hexagon aux-hidden tap buffer into 32-bit DSP VA".into());
+            }
+            Err(e) => {
+                self.model.rpc.free_rpcmem(ptr);
+                return Err(e);
+            }
+        };
+
+        let mut dsp_cfg = AegonAuxTapCfg {
+            tap_buf_dsp_va: rva as u32,
+            row_stride_f32: aux_dim as u32,
+            hs: hs as u32,
+            num_taps: seen.len() as u32,
+            tap_layers: [0u32; AEGON_AUX_TAP_MAX_LAYERS],
+        };
+        for (i, &l) in seen.iter().enumerate() {
+            dsp_cfg.tap_layers[i] = l as u32;
+        }
+        if let Err(e) = model
+            .aux_tap_tracker
+            .install(sid, &dsp_cfg, |cfg| self.send_aux_tap_cfg(cfg))
+        {
+            self.model.rpc.unmap_static(rva, tap_bytes);
+            self.model.rpc.free_rpcmem(ptr);
+            return Err(e);
+        }
+
+        self.aux_final_slot = seen.iter().position(|&l| l == n_layers);
+        self.aux_hidden_layers = seen;
+        self.aux_tap_cfg = dsp_cfg;
+        self.aux_tap_ptr = ptr;
+        self.aux_tap_size = tap_bytes;
+        self.aux_tap_dsp_va = rva;
+        Ok(())
+    }
+
+    pub(super) fn sync_aux_tap_to_host(&self, rows: usize) -> Result<(), String> {
+        if rows == 0 || self.aux_tap_ptr.is_null() || self.aux_hidden_layers.is_empty() {
+            return Ok(());
+        }
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        let bytes = (rows * aux_dim * 4).min(self.aux_tap_size);
+        let mut sync_args = [RemoteArg {
+            buf: RemoteBuf { pv: self.aux_tap_ptr.cast(), n_len: bytes },
+        }];
+        self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)
+    }
+
+    fn sync_aux_tap_to_dsp(&self, rows: usize) -> Result<(), String> {
+        if rows == 0 || self.aux_tap_ptr.is_null() || self.aux_hidden_layers.is_empty() {
+            return Ok(());
+        }
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        let bytes = (rows * aux_dim * 4).min(self.aux_tap_size);
+        let mut sync_args = [RemoteArg {
+            buf: RemoteBuf { pv: self.aux_tap_ptr.cast(), n_len: bytes },
+        }];
+        self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args)
+    }
+
+    pub(super) fn write_final_aux_tap_rows(&mut self, mixed_rows: &[f32], rows: usize) -> Result<(), String> {
+        let Some(slot) = self.aux_final_slot else {
+            return Ok(());
+        };
+        if rows == 0 || self.aux_tap_ptr.is_null() {
+            return Ok(());
+        }
+        let hs = self.model.cfg.hidden_size;
+        let aux_dim = self.aux_hidden_layers.len() * hs;
+        self.pause_step_link()?;
+        self.sync_aux_tap_to_host(rows)?;
+        // SAFETY: `aux_tap_ptr` is allocated for at least `rows * aux_dim` f32s and synced to host.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.aux_tap_ptr as *mut f32, rows * aux_dim)
+        };
+        for t in 0..rows {
+            let src_row = &mixed_rows[t * hs..(t + 1) * hs];
+            let dst_off = t * aux_dim + slot * hs;
+            dst[dst_off..dst_off + hs].copy_from_slice(src_row);
+        }
+        self.sync_aux_tap_to_dsp(rows)?;
+        self.aux_tap_host_synced.set(true);
+        Ok(())
+    }
+
+    pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        if self.aux_hidden_layers.is_empty()
+            || self.aux_tap_ptr.is_null()
+            || row >= self.aux_tap_rows
+        {
+            return &[];
+        }
+        if !self.aux_tap_host_synced.get()
+            && self.sync_aux_tap_to_host(self.aux_tap_rows).is_ok()
+        {
+            self.aux_tap_host_synced.set(true);
+        }
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        // SAFETY: `aux_tap_ptr` holds `aux_tap_rows * aux_dim` f32s synced from DSP.
+        let all = unsafe {
+            std::slice::from_raw_parts(self.aux_tap_ptr as *const f32, self.aux_tap_rows * aux_dim)
+        };
+        &all[row * aux_dim..(row + 1) * aux_dim]
+    }
+
+    pub fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
+        if self.aux_hidden_layers.is_empty()
+            || self.aux_tap_dsp_va == 0
+            || self.aux_tap_rows == 0
+        {
+            return None;
+        }
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        Some(AuxHiddenDeviceView {
+            handle: self.aux_tap_dsp_va,
+            byte_offset: 0,
+            row_stride_bytes: aux_dim * 4,
+            rows: self.aux_tap_rows,
+            dtype: AuxHiddenDtype::F32,
+        })
+    }
+
+    #[inline]
+    pub fn snap_bytes(&self) -> usize {
+        self.snap_size
+    }
+
+    #[inline]
+    pub fn snap_max_batch(&self) -> usize {
+        self.snap_max_batch
+    }
+
+    #[inline]
+    pub fn expert_cache_slot_count(&self) -> usize {
+        self.expert_cache.slot_count()
     }
 
     #[inline]
@@ -390,39 +776,227 @@ impl Qwen4MoeHexagonSession {
             let max_uniq = (batch_len * cfg.num_experts_per_tok).min(cfg.num_experts);
             self.expert_cache.slot_count() >= max_uniq + 16
         };
+        let snap_ok = if self.model.restore_entries.is_empty() {
+            true
+        } else if self.snap_dsp_va == 0 {
+            false
+        } else if self.snap_max_batch >= batch_len {
+            true
+        } else {
+            let target_bytes = snap_bytes_for_batch(
+                self.model.snap_step_stride,
+                self.model.n_recurrent,
+                self.model.snap_input_row_bytes,
+                batch_len,
+            ) as usize;
+            let delta = target_bytes.saturating_sub(self.snap_size);
+            self.expert_cache.can_release_va_for(delta, batch_len, cfg)
+        };
         self.state_dsp_va != 0
             && self.model.can_batch_method16
             && cache_ok
             && q4p_batch_fits_l2(cfg, batch_len)
-            && (self.model.restore_entries.is_empty() || self.snap_dsp_va != 0)
+            && snap_ok
     }
 
-    fn ensure_verify_bufs(&mut self) -> Result<(), String> {
+    fn realloc_snap_for_batch(&mut self, target_batch: usize) -> Result<(), String> {
+        let target_batch = target_batch.clamp(1, MAX_VERIFY_BATCH);
+        if self.model.snap_step_stride == 0 {
+            return Ok(());
+        }
+        if target_batch <= 1 {
+            self.pause_step_link()?;
+            if !self.snap_ptr.is_null() {
+                if self.snap_dsp_va != 0 {
+                    self.model.rpc.unmap_static(self.snap_dsp_va, self.snap_size);
+                }
+                self.model.rpc.free_rpcmem(self.snap_ptr);
+                self.snap_ptr = std::ptr::null_mut();
+                self.snap_size = 0;
+                self.snap_dsp_va = 0;
+                self.snap_max_batch = 0;
+            }
+            self.expert_cache.set_verify_batch_floor(1);
+            return Ok(());
+        }
+        if self.snap_max_batch == target_batch && self.snap_dsp_va != 0 {
+            return Ok(());
+        }
+
+        let cfg = &self.model.cfg;
+        let target_size = snap_bytes_for_batch(
+            self.model.snap_step_stride,
+            self.model.n_recurrent,
+            self.model.snap_input_row_bytes,
+            target_batch,
+        ) as usize;
+        let old_size = self.snap_size;
+        let old_max_batch = self.snap_max_batch;
+        let delta = target_size.saturating_sub(old_size);
+        let min_slots = (target_batch * cfg.num_experts_per_tok)
+            .min(cfg.num_experts)
+            .saturating_add(16);
+        let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+
+        self.pause_step_link()?;
+        self.expert_cache.set_verify_batch_floor(target_batch);
+
+        if !self.snap_ptr.is_null() {
+            if self.snap_dsp_va != 0 {
+                self.model.rpc.unmap_static(self.snap_dsp_va, self.snap_size);
+            }
+            self.model.rpc.free_rpcmem(self.snap_ptr);
+            self.snap_ptr = std::ptr::null_mut();
+            self.snap_size = 0;
+            self.snap_dsp_va = 0;
+            self.snap_max_batch = 0;
+        }
+
+        let alloc_res = match try_alloc_snap_rpcmem_for_batch(
+            &self.model.rpc,
+            self.model.dsp_handle,
+            self.model.snap_step_stride,
+            self.model.n_recurrent,
+            self.model.snap_input_row_bytes,
+            target_batch,
+        ) {
+            Ok(t) => Ok(t),
+            Err(first_err) => {
+                if delta > 0
+                    && self
+                        .expert_cache
+                        .release_va(self.model.dsp_handle, delta, min_slots, total_model_experts)
+                        .is_ok()
+                {
+                    try_alloc_snap_rpcmem_for_batch(
+                        &self.model.rpc,
+                        self.model.dsp_handle,
+                        self.model.snap_step_stride,
+                        self.model.n_recurrent,
+                        self.model.snap_input_row_bytes,
+                        target_batch,
+                    )
+                } else {
+                    Err(first_err)
+                }
+            }
+        };
+
+        match alloc_res {
+            Ok((ptr, size, rva)) => {
+                self.snap_ptr = ptr;
+                self.snap_size = size;
+                self.snap_dsp_va = rva;
+                self.snap_max_batch = target_batch;
+                Ok(())
+            }
+            Err(e) => {
+                if old_max_batch >= 2
+                    && let Ok((ptr, size, rva)) = try_alloc_snap_rpcmem_for_batch(
+                        &self.model.rpc,
+                        self.model.dsp_handle,
+                        self.model.snap_step_stride,
+                        self.model.n_recurrent,
+                        self.model.snap_input_row_bytes,
+                        old_max_batch,
+                    )
+                {
+                    self.snap_ptr = ptr;
+                    self.snap_size = size;
+                    self.snap_dsp_va = rva;
+                    self.snap_max_batch = old_max_batch;
+                }
+                self.expert_cache
+                    .set_verify_batch_floor(self.snap_max_batch.max(1));
+                Err(e)
+            }
+        }
+    }
+
+    pub fn ensure_verify_batch_cap(&mut self, batch_len: usize) -> Result<(), String> {
+        if batch_len <= 1 {
+            return Ok(());
+        }
+        if batch_len > MAX_VERIFY_BATCH {
+            return Err(format!(
+                "Qwen4MoE verify batch {batch_len} exceeds MAX_VERIFY_BATCH={MAX_VERIFY_BATCH}"
+            ));
+        }
         let cfg = &self.model.cfg;
         let hs = cfg.hidden_size;
         let hc_hs = cfg.hc_hidden_size();
         let vocab = cfg.vocab_size;
-        if self.verify_h_streams_b.len() < MAX_VERIFY_BATCH * hc_hs {
-            self.verify_h_streams_b.resize(MAX_VERIFY_BATCH * hc_hs, 0.0f32);
-            self.verify_aux_b.resize(MAX_VERIFY_BATCH * 128, 0.0f32);
-            self.verify_mixed_b.resize(MAX_VERIFY_BATCH * hs, 0.0f32);
-            self.verify_logits_batch.resize(MAX_VERIFY_BATCH * vocab, 0.0f32);
+        let target_cap = self.verify_buf_cap.max(batch_len);
+        if target_cap > self.verify_buf_cap {
+            self.verify_h_streams_b.resize(target_cap * hc_hs, 0.0f32);
+            self.verify_aux_b.resize(target_cap * 128, 0.0f32);
+            self.verify_mixed_b.resize(target_cap * hs, 0.0f32);
+            self.verify_logits_batch.resize(target_cap * vocab, 0.0f32);
+            self.verify_buf_cap = target_cap;
         }
         if let Some(ple) = &self.ple_state {
-            self.verify_ple_snaps.ensure_for(ple);
+            self.verify_ple_snaps.ensure_for(ple, target_cap);
         }
-        if self.snap_ptr.is_null() && self.model.snap_step_stride > 0 {
-            self.pause_step_link()?;
-            let (ptr, size, rva) = try_alloc_snap_rpcmem(
-                &self.model.rpc,
-                self.model.dsp_handle,
-                self.model.snap_step_stride,
-            )?;
-            self.snap_ptr = ptr;
-            self.snap_size = size;
-            self.snap_dsp_va = rva;
+        if self.model.snap_step_stride > 0 && self.snap_max_batch < batch_len {
+            self.realloc_snap_for_batch(batch_len)?;
         }
         Ok(())
+    }
+
+    pub fn reserve_va_for_drafter(&mut self, drafter_va_bytes: usize) -> Result<(), String> {
+        self.ensure_verify_batch_cap(MAX_VERIFY_BATCH)?;
+        if drafter_va_bytes == 0 {
+            return Ok(());
+        }
+        let cfg = &self.model.cfg;
+        let min_slots = (MAX_VERIFY_BATCH * cfg.num_experts_per_tok)
+            .min(cfg.num_experts)
+            .saturating_add(16);
+        let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+        let freed = self.expert_cache.release_va(
+            self.model.dsp_handle,
+            drafter_va_bytes,
+            min_slots,
+            total_model_experts,
+        )?;
+        self.drafter_reserved_va = self.drafter_reserved_va.saturating_add(freed);
+        Ok(())
+    }
+
+    pub fn restore_drafter_va(&mut self) {
+        let base_batch = if self.speculative_wanted {
+            DEFAULT_VERIFY_BATCH
+        } else {
+            1
+        };
+        if self.snap_max_batch > base_batch {
+            let _ = self.realloc_snap_for_batch(base_batch);
+        } else {
+            self.expert_cache.set_verify_batch_floor(base_batch);
+        }
+        let cfg = &self.model.cfg;
+        let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+        let step_link_bytes = if self.step_link_mem.is_some() {
+            align_up(size_of::<StepLinkMem>() as u64, 4096)
+        } else {
+            0
+        };
+        let va_reserve = compute_dsp_dynamic_va_reserve_batch(cfg, base_batch) as u64;
+        let used = self
+            .model
+            .pinned_trunk_bytes()
+            .saturating_add(self.state_size as u64)
+            .saturating_add(self.snap_size as u64)
+            .saturating_add(step_link_bytes)
+            .saturating_add(va_reserve);
+        let target_cache_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES.saturating_sub(used) as usize;
+        let _ = self.expert_cache.restore_va_for_verify(
+            self.model.dsp_handle,
+            target_cache_va,
+            total_model_experts,
+            base_batch,
+        );
+        self.drafter_reserved_va = 0;
     }
 
     pub fn forward_verify_batch(
@@ -433,7 +1007,9 @@ impl Qwen4MoeHexagonSession {
         self.model.ensure_dsp_active()?;
         let b = tokens.len();
         if !(1..=MAX_VERIFY_BATCH).contains(&b) {
-            return Err("Qwen4MoE forward_verify_batch expects 1..=4 tokens".into());
+            return Err(format!(
+                "Qwen4MoE forward_verify_batch expects 1..={MAX_VERIFY_BATCH} tokens"
+            ));
         }
         let pos0 = self.pos;
         if pos0 + b > self.max_ctx {
@@ -442,6 +1018,12 @@ impl Qwen4MoeHexagonSession {
         let vocab = self.model.cfg.vocab_size;
 
         if b == 1 {
+            let stats_before = self.expert_cache.stats();
+            let dio_before = self
+                .expert_cache
+                .direct_io_stats()
+                .map(|(_, s)| s.bytes_read)
+                .unwrap_or(0);
             self.forward_token(tokens[0], true)?;
             if logits_out.is_empty() {
                 logits_out.push(vec![0.0f32; vocab]);
@@ -451,19 +1033,43 @@ impl Qwen4MoeHexagonSession {
             }
             logits_out[0].copy_from_slice(&self.logits);
             self.last_verify_batch = 1;
+            let stats_after = self.expert_cache.stats();
+            let dio_after = self
+                .expert_cache
+                .direct_io_stats()
+                .map(|(_, s)| s.bytes_read)
+                .unwrap_or(0);
+            let n_layers = self.model.cfg.num_hidden_layers as u64;
+            let top_k = self.model.cfg.num_experts_per_tok as u64;
+            let misses = stats_after.misses.saturating_sub(stats_before.misses);
+            let dio_delta = dio_after.saturating_sub(dio_before);
+            self.last_verify_stats = Qwen4VerifyStats {
+                batch: 1,
+                unique_experts: n_layers * top_k,
+                routed_assignments: n_layers * top_k,
+                demand_misses: misses,
+                demand_miss_bytes: dio_delta,
+                dio_bytes: dio_delta,
+            };
             return Ok(());
         }
 
-        self.ensure_verify_bufs()?;
+        self.ensure_verify_batch_cap(b)?;
         if !self.can_speculative_verify(b) {
             return Err("Qwen4MoE speculative verify unsupported for current model/cache config".into());
         }
+        self.ensure_aux_tap_active()?;
 
         let model = Arc::clone(&self.model);
         if verify_debug_enabled() {
             return self.forward_verify_batch_debug(&model, tokens, logits_out);
         }
         let stats_before = self.expert_cache.stats();
+        let dio_before = self
+            .expert_cache
+            .direct_io_stats()
+            .map(|(_, s)| s.bytes_read)
+            .unwrap_or(0);
         let mut h_streams_b = std::mem::take(&mut self.verify_h_streams_b);
         let mut aux_b = std::mem::take(&mut self.verify_aux_b);
         let mut routes = [Qwen4RouteOut::default(); MAX_VERIFY_BATCH];
@@ -476,13 +1082,23 @@ impl Qwen4MoeHexagonSession {
             true,
             &mut h_streams_b,
             &mut aux_b,
-            &mut routes,
+            &mut routes[..b],
         );
         self.verify_h_streams_b = h_streams_b;
         self.verify_aux_b = aux_b;
-        run_res?;
+        let mut pass_stats = run_res?;
 
         self.compute_final_logits_batch(&model, b)?;
+        if !self.aux_hidden_layers.is_empty() {
+            self.aux_tap_rows = b;
+            self.aux_tap_host_synced.set(false);
+            if self.aux_final_slot.is_some() {
+                let m_b = std::mem::take(&mut self.verify_mixed_b);
+                let wres = self.write_final_aux_tap_rows(&m_b, b);
+                self.verify_mixed_b = m_b;
+                wres?;
+            }
+        }
 
         if logits_out.len() < b {
             logits_out.resize_with(b, || vec![0.0f32; vocab]);
@@ -493,14 +1109,29 @@ impl Qwen4MoeHexagonSession {
                 logits_out[t].resize(vocab, 0.0f32);
             }
             logits_out[t].copy_from_slice(&self.verify_logits_batch[t * vocab..(t + 1) * vocab]);
-            if self.logits_hash_enabled && t < 4 {
+            if self.logits_hash_enabled && t < MAX_VERIFY_BATCH {
                 running_h = logits_hash_fold(running_h, &logits_out[t]);
                 self.verify_hashes_after[t] = running_h;
             }
         }
         if self.logits_hash_enabled {
-            self.verify_hashes_len = b.min(4);
+            self.verify_hashes_len = b.min(MAX_VERIFY_BATCH);
         }
+
+        let dio_after = self
+            .expert_cache
+            .direct_io_stats()
+            .map(|(_, s)| s.bytes_read)
+            .unwrap_or(0);
+        pass_stats.dio_bytes = dio_after.saturating_sub(dio_before);
+        self.last_verify_stats = pass_stats;
+        self.verify_passes += 1;
+        self.verify_tokens_total += b as u64;
+        self.verify_unique_experts_total += pass_stats.unique_experts;
+        self.verify_routed_assignments_total += pass_stats.routed_assignments;
+        self.verify_demand_misses_total += pass_stats.demand_misses;
+        self.verify_demand_miss_bytes_total += pass_stats.demand_miss_bytes;
+        self.verify_dio_bytes_total += pass_stats.dio_bytes;
 
         self.pos += b;
         self.last_verify_batch = b;
@@ -513,10 +1144,27 @@ impl Qwen4MoeHexagonSession {
             let dh = sa.hits - stats_before.hits;
             let dm = sa.misses - stats_before.misses;
             let tot = (dh + dm).max(1);
+            let n_layers = self.model.cfg.num_hidden_layers.max(1) as f64;
+            let shared_pct = if pass_stats.routed_assignments > 0 {
+                100.0
+                    * (1.0 - (pass_stats.unique_experts as f64)
+                        / (pass_stats.routed_assignments as f64))
+            } else {
+                0.0
+            };
             eprintln!(
-                "[aegon-qwen4-moe] verify B={} pos={} uniq_hits={} uniq_misses={} hit_rate={:.1}% pf_hit={} pf_waste={} slots={}",
+                "[aegon-qwen4-moe] verify B={} pos={} uniq_exps={} ({:.2}/layer, routed={}, shared={:.1}%) miss_reads={} miss_bytes={} ({:.2} MiB) dio_bytes={} ({:.2} MiB) uniq_hits={} uniq_misses={} hit_rate={:.1}% pf_hit={} pf_waste={} slots={}",
                 b,
                 pos0,
+                pass_stats.unique_experts,
+                pass_stats.unique_experts as f64 / n_layers,
+                pass_stats.routed_assignments,
+                shared_pct,
+                pass_stats.demand_misses,
+                pass_stats.demand_miss_bytes,
+                pass_stats.demand_miss_bytes as f64 / (1024.0 * 1024.0),
+                pass_stats.dio_bytes,
+                pass_stats.dio_bytes as f64 / (1024.0 * 1024.0),
                 dh,
                 dm,
                 100.0 * (dh as f64) / (tot as f64),
@@ -552,12 +1200,16 @@ impl Qwen4MoeHexagonSession {
                 self.logits_valid = true;
             }
         }
-        if self.logits_hash_enabled && self.verify_hashes_len == batch_len && keep_tokens <= 4 {
+        if self.logits_hash_enabled
+            && self.verify_hashes_len == batch_len
+            && keep_tokens <= MAX_VERIFY_BATCH
+        {
             self.logits_hash = self.verify_hashes_after[keep_tokens - 1];
             self.logits_hash_steps += keep_tokens as u64;
             self.verify_hashes_len = 0;
         }
         self.last_verify_batch = 0;
+        self.last_replay_us = 0;
 
         if keep_tokens == batch_len {
             return Ok(());
@@ -567,42 +1219,80 @@ impl Qwen4MoeHexagonSession {
             self.verify_ple_snaps.restore_kept(keep_tokens, ple)?;
         }
 
-        if !self.model.restore_entries.is_empty() {
+        if self.model.n_recurrent > 0 {
             if self.state_dsp_va == 0 || self.snap_dsp_va == 0 {
-                return Err("Qwen4MoE DeltaNet restore requires statically mapped DSP VA".into());
+                return Err("Qwen4MoE DeltaNet replay requires statically mapped DSP VA".into());
             }
-            let slot_off = (keep_tokens - 1) * self.model.snap_step_stride;
-            let snap_slot_va = (self.snap_dsp_va as u32) + slot_off as u32;
-            let mut stats = [0u64; 2];
-            for chunk in self.model.restore_entries.chunks(MAX_RESTORE_ENTRIES) {
-                let mut desc = Qwen4RestoreDesc {
-                    state_dsp_va: self.state_dsp_va as u32,
-                    snap_slot_dsp_va: snap_slot_va,
-                    num_entries: chunk.len() as u32,
-                    _pad: 0,
-                    entries: [Qwen4RestoreEntry::default(); MAX_RESTORE_ENTRIES],
-                };
-                for (i, &e) in chunk.iter().enumerate() {
-                    desc.entries[i] = e;
+            let cfg = &self.model.cfg;
+            let mut entries = Vec::with_capacity(self.model.n_recurrent);
+            for l in 0..cfg.num_hidden_layers {
+                if let Some(dn_i) = self.model.layer_dn_idx[l] {
+                    let ld = &self.model.layer_descs[l];
+                    let (snap_conv_off, snap_s_off) = self.model.layer_snap_offs[l];
+                    let snap_inputs_off = layer_snap_inputs_off(
+                        self.model.snap_step_stride,
+                        dn_i,
+                        self.snap_max_batch,
+                        self.model.snap_input_row_bytes,
+                    );
+                    entries.push(Qwen4DnReplayEntry {
+                        slab_dsp_va: ld.slab_dsp_va,
+                        ssm_conv1d_off: ld.ssm_conv1d_off,
+                        ssm_a_off: ld.ssm_a_off,
+                        ssm_dt_bias_off: ld.ssm_dt_bias_off,
+                        ssm_norm_off: ld.ssm_norm_off,
+                        state_conv_off: ld.state_conv_off,
+                        state_s_off: ld.state_s_off,
+                        snap_conv_off,
+                        snap_s_off,
+                        snap_inputs_off,
+                    });
                 }
-                let mut args = [
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: (&desc as *const Qwen4RestoreDesc as *mut Qwen4RestoreDesc).cast(),
-                            n_len: std::mem::size_of::<Qwen4RestoreDesc>(),
-                        },
-                    },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: stats.as_mut_ptr().cast(),
-                            n_len: std::mem::size_of_val(&stats),
-                        },
-                    },
-                ];
-                self.model
-                    .rpc
-                    .invoke(self.model.dsp_handle, 18, 1, 1, &mut args)?;
             }
+            let pdesc = Qwen4PrefillDesc { op_code: 2, flags: 7, ..Default::default() };
+            let hdr = Qwen4DnReplayHdr {
+                state_dsp_va: self.state_dsp_va as u32,
+                snap_dsp_va: self.snap_dsp_va as u32,
+                keep_tokens: keep_tokens as u32,
+                num_layers: entries.len() as u32,
+                n_kh: cfg.ssm_num_k_heads as u32,
+                n_vh: cfg.ssm_num_v_heads as u32,
+                d_k: cfg.ssm_state_size as u32,
+                inner: cfg.ssm_inner_size as u32,
+                eps: cfg.rms_norm_eps,
+                _pad: 0,
+            };
+            let mut stats = [0u64; 2];
+            let mut args = [
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (&pdesc as *const Qwen4PrefillDesc) as *mut c_void,
+                        n_len: size_of::<Qwen4PrefillDesc>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (&hdr as *const Qwen4DnReplayHdr) as *mut c_void,
+                        n_len: size_of::<Qwen4DnReplayHdr>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: entries.as_ptr() as *mut c_void,
+                        n_len: entries.len() * size_of::<Qwen4DnReplayEntry>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: stats.as_mut_ptr().cast(),
+                        n_len: size_of_val(&stats),
+                    },
+                },
+            ];
+            self.model
+                .rpc
+                .invoke(self.model.dsp_handle, 16, 3, 1, &mut args)?;
+            self.last_replay_us = utimer_ns(stats[1]) / 1000;
         }
         Ok(())
     }
@@ -618,6 +1308,7 @@ impl Qwen4MoeHexagonSession {
             .pinned_trunk_bytes()
             .saturating_add(self.state_size as u64)
             .saturating_add(self.snap_size as u64)
+            .saturating_add(self.aux_tap_size as u64)
             .saturating_add(self.expert_cache.total_bytes() as u64)
             .saturating_add(step_link_bytes)
     }
@@ -756,6 +1447,32 @@ impl Drop for Qwen4MoeHexagonSession {
                 st.prefetch_hit_rate() * 100.0,
                 st.prefetch_wasted,
             );
+            if self.verify_passes > 0 {
+                let p = self.verify_passes as f64;
+                let n_layers = self.model.cfg.num_hidden_layers.max(1) as f64;
+                let shared_pct = if self.verify_routed_assignments_total > 0 {
+                    100.0
+                        * (1.0 - (self.verify_unique_experts_total as f64)
+                            / (self.verify_routed_assignments_total as f64))
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[Qwen4-HVX Verify] passes={} tokens={} avg_B={:.2} | uniq_exps/pass={:.1} ({:.2}/layer, routed={}, shared={:.1}%) | miss_reads/pass={:.1} miss_bytes/pass={:.2} MiB (tot={:.1} MiB) dio_bytes/pass={:.2} MiB (tot={:.1} MiB)",
+                    self.verify_passes,
+                    self.verify_tokens_total,
+                    self.verify_tokens_total as f64 / p,
+                    self.verify_unique_experts_total as f64 / p,
+                    (self.verify_unique_experts_total as f64 / p) / n_layers,
+                    self.verify_routed_assignments_total,
+                    shared_pct,
+                    self.verify_demand_misses_total as f64 / p,
+                    (self.verify_demand_miss_bytes_total as f64 / p) / (1024.0 * 1024.0),
+                    self.verify_demand_miss_bytes_total as f64 / (1024.0 * 1024.0),
+                    (self.verify_dio_bytes_total as f64 / p) / (1024.0 * 1024.0),
+                    self.verify_dio_bytes_total as f64 / (1024.0 * 1024.0),
+                );
+            }
             if let Some((dts, caps, pbytes, cs)) = tp_stats {
                 eprintln!(
                     "[Qwen4-HVX Profile] two-pool: {}={:.1}% ({}/{}, {} slots / {:.1} MiB, evict={}) | {}={:.1}% ({}/{}, {} slots / {:.1} MiB, evict={})",
@@ -846,6 +1563,15 @@ impl Drop for Qwen4MoeHexagonSession {
                 self.logits_hash_steps, self.logits_hash
             );
         }
+        if !self.aux_hidden_layers.is_empty() {
+            let _ = self.pause_step_link();
+            let model = Arc::clone(&self.model);
+            let sid = self.session_id;
+            let _ = model
+                .aux_tap_tracker
+                .release_if_owner(sid, |cfg| self.send_aux_tap_cfg(cfg));
+        }
+        self.free_aux_tap_buf();
         if !self.snap_ptr.is_null() {
             if self.snap_dsp_va != 0 {
                 self.model.rpc.unmap_static(self.snap_dsp_va, self.snap_size);

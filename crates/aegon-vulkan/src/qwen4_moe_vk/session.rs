@@ -86,8 +86,16 @@ pub struct Qwen4MoeVulkanSession {
     pub(super) logits_hash_enabled: bool,
     pub(super) logits_hash: u64,
     pub(super) logits_hash_steps: u64,
-    pub(super) verify_hashes_after: [u64; 4],
+    pub(super) verify_hashes_after: [u64; MAX_VERIFY_BATCH],
     pub(super) verify_hashes_len: usize,
+    pub(super) aux_layers: Vec<usize>,
+    pub(super) aux_layer_slot: Vec<Option<u32>>,
+    pub(super) p_aux_tap: Option<VkPipelineObj>,
+    pub(super) aux_verify_dev: Option<VkBuf>,
+    pub(super) aux_verify_host_buf: Option<VkBuf>,
+    pub(super) aux_verify_host: Vec<f32>,
+    pub(super) aux_host_readback: bool,
+    pub(super) aux_verify_rows: usize,
 }
 
 unsafe impl Send for Qwen4MoeVulkanSession {}
@@ -201,7 +209,7 @@ impl Qwen4MoeVulkanSession {
             .saturating_add(act_bytes as u64)
             .saturating_add(io_bytes as u64);
         let verify_snap_reserve = if speculative_wanted && model.state_total_f32 > 0 {
-            3u64.saturating_mul(state_bytes.max(256) as u64)
+            ((DEFAULT_VERIFY_BATCH - 1) as u64).saturating_mul(state_bytes.max(256) as u64)
         } else {
             0
         };
@@ -407,8 +415,16 @@ impl Qwen4MoeVulkanSession {
             logits_hash_enabled,
             logits_hash: LOGITS_HASH_INIT,
             logits_hash_steps: 0,
-            verify_hashes_after: [0u64; 4],
+            verify_hashes_after: [0u64; MAX_VERIFY_BATCH],
             verify_hashes_len: 0,
+            aux_layers: Vec::new(),
+            aux_layer_slot: Vec::new(),
+            p_aux_tap: None,
+            aux_verify_dev: None,
+            aux_verify_host_buf: None,
+            aux_verify_host: Vec::new(),
+            aux_host_readback: true,
+            aux_verify_rows: 0,
             model,
         })
     }
@@ -425,6 +441,7 @@ impl Qwen4MoeVulkanSession {
         self.logits_hash = LOGITS_HASH_INIT;
         self.logits_hash_steps = 0;
         self.verify_hashes_len = 0;
+        self.aux_verify_rows = 0;
         unsafe { ptr::write_bytes(self.state_buf.mapped, 0, self.model.state_total_f32 * 4) };
         if let Some(ple) = &mut self.ple_state {
             ple.prev_tokens = [self.model.cfg.ple_eos_token_id; 2];
@@ -485,7 +502,7 @@ impl Qwen4MoeVulkanSession {
 
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
-        (1..=4).contains(&batch_len)
+        (1..=MAX_VERIFY_BATCH).contains(&batch_len)
             && self.pos + batch_len <= self.max_ctx
             && self.model.cfg.ple_layers.len() <= 1
     }
@@ -534,17 +551,161 @@ impl Qwen4MoeVulkanSession {
         }
     }
 
+    #[inline]
+    pub fn supports_aux_hidden(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    pub fn aux_hidden_layers(&self) -> &[usize] {
+        &self.aux_layers
+    }
+
+    pub fn set_aux_host_readback(&mut self, enable: bool) {
+        self.aux_host_readback = enable;
+        if !enable {
+            if let Some(b) = self.aux_verify_host_buf.take() {
+                self.model.vk.free_buffer(b);
+            }
+            self.aux_verify_host.clear();
+        }
+    }
+
+    pub(super) fn ensure_aux_verify_host_buf(&mut self) -> Result<(), String> {
+        if self.aux_layers.is_empty() || !self.aux_host_readback {
+            return Ok(());
+        }
+        let need_bytes = MAX_VERIFY_BATCH * self.aux_layers.len() * self.model.cfg.hidden_size * 4;
+        if self
+            .aux_verify_host_buf
+            .as_ref()
+            .is_none_or(|b| b.size < need_bytes)
+        {
+            if let Some(old) = self.aux_verify_host_buf.take() {
+                self.model.vk.free_buffer(old);
+            }
+            self.aux_verify_host_buf = Some(self.model.vk.alloc_buffer(need_bytes, true)?);
+        }
+        Ok(())
+    }
+
+    pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        let vk = &self.model.vk;
+        let cfg = &self.model.cfg;
+        if layers.is_empty() {
+            self.aux_layers.clear();
+            self.aux_layer_slot.clear();
+            self.aux_verify_rows = 0;
+            self.aux_verify_host.clear();
+            if let Some(b) = self.aux_verify_dev.take() {
+                vk.free_buffer(b);
+            }
+            if let Some(b) = self.aux_verify_host_buf.take() {
+                vk.free_buffer(b);
+            }
+            if let Some(p) = self.p_aux_tap.take() {
+                vk.destroy_compute_pipeline(p);
+            }
+            return Ok(());
+        }
+        let mut slots = vec![None; cfg.num_hidden_layers + 1];
+        for (slot, &l) in layers.iter().enumerate() {
+            if l > cfg.num_hidden_layers {
+                return Err(format!(
+                    "aux hidden layer {l} out of range (num_hidden_layers={})",
+                    cfg.num_hidden_layers
+                ));
+            }
+            if slots[l].is_some() {
+                return Err(format!("duplicate aux hidden layer index {l}"));
+            }
+            slots[l] = Some(slot as u32);
+        }
+        let need_bytes = MAX_VERIFY_BATCH * layers.len() * cfg.hidden_size * 4;
+        if self.p_aux_tap.is_none() {
+            self.p_aux_tap = Some(vk.create_compute_pipeline(
+                SPV_AUX_TAP,
+                2,
+                std::mem::size_of::<AuxTapPush>() as u32,
+            )?);
+        }
+        if self
+            .aux_verify_dev
+            .as_ref()
+            .is_none_or(|b| b.size < need_bytes)
+        {
+            if let Some(old) = self.aux_verify_dev.take() {
+                vk.free_buffer(old);
+            }
+            self.aux_verify_dev = Some(vk.alloc_buffer(need_bytes, false)?);
+        }
+        if self
+            .aux_verify_host_buf
+            .as_ref()
+            .is_some_and(|b| b.size < need_bytes)
+            && let Some(old) = self.aux_verify_host_buf.take()
+        {
+            vk.free_buffer(old);
+        }
+        self.aux_layers = layers.to_vec();
+        self.aux_layer_slot = slots;
+        self.aux_verify_rows = 0;
+        Ok(())
+    }
+
+    pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        let stride = self.aux_layers.len() * self.model.cfg.hidden_size;
+        if self.aux_layers.is_empty()
+            || row >= self.aux_verify_rows
+            || self.aux_verify_host.len() < (row + 1) * stride
+        {
+            return &[];
+        }
+        &self.aux_verify_host[row * stride..(row + 1) * stride]
+    }
+
+    pub fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
+        if self.aux_layers.is_empty() || self.aux_verify_rows == 0 {
+            return None;
+        }
+        let dev = self.aux_verify_dev.as_ref()?;
+        Some(AuxHiddenDeviceView {
+            handle: dev.buffer,
+            byte_offset: 0,
+            row_stride_bytes: self.aux_layers.len() * self.model.cfg.hidden_size * 4,
+            rows: self.aux_verify_rows,
+            dtype: AuxHiddenDtype::F32,
+        })
+    }
+
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.prefill_tokens_with_aux(tokens, None)
+    }
+
+    pub fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        mut aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
         if tokens.is_empty() {
             return Ok(());
         }
         if self.pos + tokens.len() > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        if aux_sink.is_some() && self.aux_layers.is_empty() {
+            return Err("prefill_tokens_with_aux called without set_aux_hidden_layers".into());
+        }
         self.recheck_turn_headroom();
         for v in &mut self.prefill_last_preds {
             v.clear();
         }
+        let initial_pos = self.pos;
+        let n_aux = self.aux_layers.len();
+        let hs = self.model.cfg.hidden_size;
+        let sink_prefers_dev = aux_sink
+            .as_ref()
+            .is_some_and(|s| s.prefers_device_buffer());
         let batch_cap = std::env::var("AEGON_VK_MOE_PREFILL_B")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -554,10 +715,37 @@ impl Qwen4MoeVulkanSession {
         if batch_cap == 1 || tokens.len() == 1 {
             for (i, &tok) in tokens.iter().enumerate() {
                 let is_last = i + 1 == tokens.len();
+                let tok_pos = self.pos;
                 self.recording_prefill_preds = is_last;
                 let r = self.forward_token(tok, is_last);
                 self.recording_prefill_preds = false;
-                r?;
+                if let Err(e) = r {
+                    if let Some(sink) = aux_sink.as_deref_mut() {
+                        sink.rollback(initial_pos);
+                    }
+                    return Err(e);
+                }
+                if let Some(sink) = aux_sink.as_deref_mut() {
+                    let emit_res = if sink_prefers_dev {
+                        let dev = self.aux_verify_dev.as_ref().unwrap();
+                        sink.on_aux_chunk(
+                            tok_pos,
+                            1,
+                            AuxHiddenChunk::DeviceBuffer {
+                                handle: dev.buffer,
+                                byte_offset: 0,
+                                dtype: AuxHiddenDtype::F32,
+                            },
+                        )
+                    } else {
+                        let aux_slice = self.verify_aux_hidden(0);
+                        sink.on_aux_chunk(tok_pos, 1, AuxHiddenChunk::HostF32(aux_slice))
+                    };
+                    if let Err(e) = emit_res {
+                        sink.rollback(initial_pos);
+                        return Err(e);
+                    }
+                }
             }
             let model = Arc::clone(&self.model);
             self.expert_cache.submit_warmup_prefetches(
@@ -571,16 +759,44 @@ impl Qwen4MoeVulkanSession {
         let model = Arc::clone(&self.model);
         let bmax = tokens.len().min(batch_cap);
         let ws = BatchWorkspace::new(&model, bmax, false, self.cal_dump.is_some())?;
+        let batch_aux_dev = if aux_sink.is_some() {
+            Some(model.vk.alloc_buffer(bmax * n_aux * hs * 4, false)?)
+        } else {
+            None
+        };
+        let batch_aux_host = if aux_sink.is_some() && !sink_prefers_dev {
+            Some(model.vk.alloc_buffer(bmax * n_aux * hs * 4, true)?)
+        } else {
+            None
+        };
         let res = (|| -> Result<(), String> {
             let mut offset = 0usize;
             while offset < tokens.len() {
                 let b = (tokens.len() - offset).min(bmax);
                 let is_final = offset + b == tokens.len();
+                let pos0 = self.pos;
                 if b == 1 {
                     self.recording_prefill_preds = is_final;
                     let r = self.forward_token(tokens[offset], is_final);
                     self.recording_prefill_preds = false;
                     r?;
+                    if let Some(sink) = aux_sink.as_deref_mut() {
+                        if sink_prefers_dev {
+                            let dev = self.aux_verify_dev.as_ref().unwrap();
+                            sink.on_aux_chunk(
+                                pos0,
+                                1,
+                                AuxHiddenChunk::DeviceBuffer {
+                                    handle: dev.buffer,
+                                    byte_offset: 0,
+                                    dtype: AuxHiddenDtype::F32,
+                                },
+                            )?;
+                        } else {
+                            let aux_slice = self.verify_aux_hidden(0);
+                            sink.on_aux_chunk(pos0, 1, AuxHiddenChunk::HostF32(aux_slice))?;
+                        }
+                    }
                 } else {
                     self.run_batch_chunk(
                         &ws,
@@ -592,13 +808,48 @@ impl Qwen4MoeVulkanSession {
                         },
                         false,
                         None,
+                        batch_aux_dev.as_ref(),
+                        batch_aux_host.as_ref(),
                     )?;
+                    self.aux_verify_rows = 0;
+                    if let Some(sink) = aux_sink.as_deref_mut() {
+                        if sink_prefers_dev {
+                            let dev = batch_aux_dev.as_ref().unwrap();
+                            sink.on_aux_chunk(
+                                pos0,
+                                b,
+                                AuxHiddenChunk::DeviceBuffer {
+                                    handle: dev.buffer,
+                                    byte_offset: 0,
+                                    dtype: AuxHiddenDtype::F32,
+                                },
+                            )?;
+                        } else {
+                            let host = batch_aux_host.as_ref().unwrap();
+                            // SAFETY: `host` is host-visible and holds `b * n_aux * hs` f32s copied by GPU.
+                            let slice = unsafe {
+                                std::slice::from_raw_parts(host.mapped as *const f32, b * n_aux * hs)
+                            };
+                            sink.on_aux_chunk(pos0, b, AuxHiddenChunk::HostF32(slice))?;
+                        }
+                    }
                 }
                 offset += b;
             }
             Ok(())
         })();
+        if let Some(b) = batch_aux_host {
+            model.vk.free_buffer(b);
+        }
+        if let Some(b) = batch_aux_dev {
+            model.vk.free_buffer(b);
+        }
         ws.free(&model.vk);
+        if res.is_err()
+            && let Some(sink) = aux_sink
+        {
+            sink.rollback(initial_pos);
+        }
         if res.is_ok() {
             self.expert_cache.submit_warmup_prefetches(
                 &model.weights,
@@ -615,8 +866,10 @@ impl Qwen4MoeVulkanSession {
         logits_out: &mut Vec<Vec<f32>>,
     ) -> Result<(), String> {
         let b = tokens.len();
-        if b == 0 || b > 4 {
-            return Err("forward_verify_batch expects 1..=4 tokens".into());
+        if b == 0 || b > MAX_VERIFY_BATCH {
+            return Err(format!(
+                "forward_verify_batch expects 1..={MAX_VERIFY_BATCH} tokens"
+            ));
         }
         if self.pos + b > self.max_ctx {
             return Err("context length exceeded".into());
@@ -630,22 +883,70 @@ impl Qwen4MoeVulkanSession {
             return Ok(());
         }
 
-        const VMAX: usize = 4;
+        let target_bmax = if b <= DEFAULT_VERIFY_BATCH {
+            DEFAULT_VERIFY_BATCH
+        } else {
+            MAX_VERIFY_BATCH
+        };
         let model = Arc::clone(&self.model);
-        if self.verify_ws.is_none() {
-            self.verify_ws = Some(BatchWorkspace::new(&model, VMAX, true, self.cal_dump.is_some())?);
+        let need_new_ws = self.verify_ws.as_ref().is_none_or(|w| w.bmax < b);
+        if need_new_ws {
+            if let Some(old_ws) = self.verify_ws.take() {
+                old_ws.free(&model.vk);
+            }
+            self.verify_ws = Some(BatchWorkspace::new(
+                &model,
+                target_bmax,
+                true,
+                self.cal_dump.is_some(),
+            )?);
         }
-        if self.verify_snap_bufs.is_empty() && model.state_total_f32 > 0 {
+        let need_snaps = target_bmax - 1;
+        if self.verify_snap_bufs.len() < need_snaps && model.state_total_f32 > 0 {
             let state_bytes = (model.state_total_f32 * 4).max(256);
-            for _ in 0..(VMAX - 1) {
+            while self.verify_snap_bufs.len() < need_snaps {
                 self.verify_snap_bufs
                     .push(model.vk.alloc_buffer(state_bytes, true)?);
             }
         }
 
+        self.ensure_aux_verify_host_buf()?;
         let ws = self.verify_ws.take().unwrap();
-        let res = self.run_batch_chunk(&ws, tokens, LogitsMode::All, true, Some(logits_out));
+        let aux_dev = self.aux_verify_dev.take();
+        let aux_host = if self.aux_host_readback {
+            self.aux_verify_host_buf.take()
+        } else {
+            None
+        };
+        let res = self.run_batch_chunk(
+            &ws,
+            tokens,
+            LogitsMode::All,
+            true,
+            Some(logits_out),
+            aux_dev.as_ref(),
+            aux_host.as_ref(),
+        );
         self.verify_ws = Some(ws);
+        self.aux_verify_dev = aux_dev;
+        if let Some(hbuf) = aux_host {
+            if res.is_ok() && !self.aux_layers.is_empty() {
+                let total = b * self.aux_layers.len() * self.model.cfg.hidden_size;
+                self.aux_verify_host.resize(total, 0.0);
+                // SAFETY: `hbuf` is host-visible and holds `total` f32s copied by GPU.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        hbuf.mapped as *const f32,
+                        self.aux_verify_host.as_mut_ptr(),
+                        total,
+                    );
+                }
+            }
+            self.aux_verify_host_buf = Some(hbuf);
+        }
+        if res.is_ok() {
+            self.aux_verify_rows = if self.aux_layers.is_empty() { 0 } else { b };
+        }
         res
     }
 
@@ -655,7 +956,10 @@ impl Qwen4MoeVulkanSession {
                 "commit_verify invalid keep_tokens={keep_tokens} for batch_len={batch_len}"
             ));
         }
-        if self.logits_hash_enabled && self.verify_hashes_len == batch_len && keep_tokens <= 4 {
+        if self.logits_hash_enabled
+            && self.verify_hashes_len == batch_len
+            && keep_tokens <= MAX_VERIFY_BATCH
+        {
             self.logits_hash = self.verify_hashes_after[keep_tokens - 1];
             self.logits_hash_steps += keep_tokens as u64;
             self.verify_hashes_len = 0;
@@ -820,6 +1124,15 @@ impl Drop for Qwen4MoeVulkanSession {
         }
         for sb in self.verify_snap_bufs.drain(..) {
             if sb.buffer != 0 { vk.free_buffer(sb); }
+        }
+        if let Some(b) = self.aux_verify_dev.take() {
+            vk.free_buffer(b);
+        }
+        if let Some(b) = self.aux_verify_host_buf.take() {
+            vk.free_buffer(b);
+        }
+        if let Some(p) = self.p_aux_tap.take() {
+            vk.destroy_compute_pipeline(p);
         }
     }
 }

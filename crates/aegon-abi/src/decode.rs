@@ -1,4 +1,5 @@
 use super::*;
+use aegon_hexagon::dflash_dsp::{DFLASH_MAX_INGEST, DFlashHexagonDrafter};
 
 #[inline]
 fn backend_err_status(e: &str) -> AegonStatus {
@@ -41,24 +42,168 @@ fn flush_dspark_cpu_aux(s: &mut AegonSession) -> Result<(usize, f64), String> {
     if s.dspark_cpu_aux_buf.is_empty() {
         return Ok((0, 0.0));
     }
-    let Some(MtpSessionDrafter::DSpark(d)) = s.mtp_drafter.as_mut() else {
-        s.dspark_cpu_aux_buf.clear();
-        s.dspark_cpu_aux_start = 0;
-        return Ok((0, 0.0));
-    };
-    let aux_dim = d.cfg.aux_dim();
-    let count = s.dspark_cpu_aux_buf.len().checked_div(aux_dim).unwrap_or(0);
     let start_pos = s.dspark_cpu_aux_start;
     let t0 = Instant::now();
-    let res = if count > 0 {
-        d.ingest_aux_context(start_pos, count, &s.dspark_cpu_aux_buf)
-    } else {
-        Ok(())
+    let (count, res) = match s.mtp_drafter.as_mut() {
+        Some(MtpSessionDrafter::DSpark(d)) => {
+            let aux_dim = d.cfg.aux_dim();
+            let count = s.dspark_cpu_aux_buf.len().checked_div(aux_dim).unwrap_or(0);
+            let res = if count > 0 {
+                d.ingest_aux_context(start_pos, count, &s.dspark_cpu_aux_buf)
+            } else {
+                Ok(())
+            };
+            (count, res)
+        }
+        Some(MtpSessionDrafter::DFlash(d)) => {
+            let aux_dim = d.cfg.aux_dim();
+            let count = s.dspark_cpu_aux_buf.len().checked_div(aux_dim).unwrap_or(0);
+            let res = if count > 0 {
+                d.ingest_aux_context(start_pos, count, &s.dspark_cpu_aux_buf)
+            } else {
+                Ok(())
+            };
+            (count, res)
+        }
+        _ => {
+            s.dspark_cpu_aux_buf.clear();
+            s.dspark_cpu_aux_start = 0;
+            return Ok((0, 0.0));
+        }
     };
     s.dspark_cpu_aux_buf.clear();
     s.dspark_cpu_aux_start = 0;
     res?;
     Ok((count, t0.elapsed().as_secs_f64() * 1e3))
+}
+
+fn flush_dflash_npu_aux_parts(
+    inner: &mut SessionInner,
+    drafter: &mut DFlashHexagonDrafter,
+    aux_start: &mut usize,
+    aux_buf: &mut Vec<f32>,
+) -> Result<(usize, f64), String> {
+    if aux_buf.is_empty() {
+        return Ok((0, 0.0));
+    }
+    let aux_dim = drafter.cfg.aux_dim();
+    if aux_dim == 0 || !aux_buf.len().is_multiple_of(aux_dim) {
+        aux_buf.clear();
+        *aux_start = 0;
+        return Err(format!(
+            "DFlash NPU gathered aux buffer len {} is not a multiple of aux_dim {aux_dim}",
+            aux_buf.len()
+        ));
+    }
+    let total_rows = aux_buf.len() / aux_dim;
+    inner.pause_dsp_step_link()?;
+    let t0 = Instant::now();
+    let mut flushed = 0usize;
+    while flushed < total_rows {
+        let rem_rows = total_rows - flushed;
+        let chunk = rem_rows.min(DFLASH_MAX_INGEST);
+        let chunk_elems = chunk * aux_dim;
+        drafter.ingest_aux_context(*aux_start, chunk, &aux_buf[..chunk_elems])?;
+        *aux_start += chunk;
+        flushed += chunk;
+        if chunk_elems == aux_buf.len() {
+            aux_buf.clear();
+            *aux_start = 0;
+        } else {
+            let tail = aux_buf.len() - chunk_elems;
+            aux_buf.copy_within(chunk_elems.., 0);
+            aux_buf.truncate(tail);
+        }
+    }
+    Ok((flushed, t0.elapsed().as_secs_f64() * 1e3))
+}
+
+fn flush_dflash_npu_aux(s: &mut AegonSession) -> Result<(usize, f64), String> {
+    if s.dflash_npu_aux_buf.is_empty() {
+        return Ok((0, 0.0));
+    }
+    match s.mtp_drafter.as_mut() {
+        Some(MtpSessionDrafter::DFlashNpu(d)) => flush_dflash_npu_aux_parts(
+            &mut s.inner,
+            d.as_mut(),
+            &mut s.dflash_npu_aux_start,
+            &mut s.dflash_npu_aux_buf,
+        ),
+        _ => {
+            s.dflash_npu_aux_buf.clear();
+            s.dflash_npu_aux_start = 0;
+            Ok((0, 0.0))
+        }
+    }
+}
+
+fn gather_dflash_npu_aux_parts(
+    inner: &mut SessionInner,
+    drafter: &mut DFlashHexagonDrafter,
+    aux_start: &mut usize,
+    aux_buf: &mut Vec<f32>,
+    start_pos: usize,
+    keep: usize,
+) -> Result<(), String> {
+    if keep == 0 {
+        return Ok(());
+    }
+    let aux_dim = drafter.cfg.aux_dim();
+    if aux_dim == 0 || !aux_buf.len().is_multiple_of(aux_dim) {
+        return Err(format!(
+            "DFlash NPU gathered aux buffer len {} is invalid for aux_dim {aux_dim}",
+            aux_buf.len()
+        ));
+    }
+    let buffered_rows = aux_buf.len() / aux_dim;
+    let expected_pos = if buffered_rows == 0 {
+        drafter.ctx_len()
+    } else {
+        *aux_start + buffered_rows
+    };
+    if start_pos != expected_pos {
+        return Err(format!(
+            "DFlash NPU gathered aux pos mismatch: start_pos={start_pos} != expected={expected_pos} (ctx_len={}, buffered={buffered_rows})",
+            drafter.ctx_len()
+        ));
+    }
+    inner.pause_dsp_step_link()?;
+    for j in 0..keep {
+        let row = inner.verify_aux_hidden(j);
+        if row.len() != aux_dim {
+            return Err(format!(
+                "DFlash NPU aux tap row {j} len {} != aux_dim {aux_dim}",
+                row.len()
+            ));
+        }
+    }
+    if buffered_rows > 0 && buffered_rows + keep > DFLASH_MAX_INGEST {
+        flush_dflash_npu_aux_parts(inner, drafter, aux_start, aux_buf)?;
+    }
+    if aux_buf.is_empty() {
+        *aux_start = start_pos;
+    }
+    for j in 0..keep {
+        aux_buf.extend_from_slice(inner.verify_aux_hidden(j));
+    }
+    if aux_buf.len() >= DFLASH_MAX_INGEST * aux_dim {
+        flush_dflash_npu_aux_parts(inner, drafter, aux_start, aux_buf)?;
+    }
+    Ok(())
+}
+
+pub(super) fn pause_aux_drafter_for_session(s: &mut AegonSession) -> Result<(), String> {
+    s.dspark_paused_for_session = true;
+    s.dspark_cpu_aux_start = 0;
+    s.dspark_cpu_aux_buf.clear();
+    s.dflash_npu_aux_start = 0;
+    s.dflash_npu_aux_buf.clear();
+    s.inner.pause_dsp_step_link()?;
+    let _ = s.inner.set_aux_hidden_layers(&[]);
+    if let Some(d) = s.mtp_drafter.as_mut() {
+        d.reset();
+    }
+    Ok(())
 }
 
 pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
@@ -73,12 +218,26 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
         None
     };
 
+    if matches!(
+        s.mtp_drafter.as_ref(),
+        Some(MtpSessionDrafter::DFlashNpu(d)) if d.needs_reingest()
+    ) && let Err(e) = pause_aux_drafter_for_session(s)
+    {
+        set_last_error(format!("DFlash NPU prefill step-link pause failed: {e}"));
+        return AegonStatus::ErrBackend;
+    }
     let t0 = Instant::now();
     let dspark_active = !s.dspark_paused_for_session;
     if dspark_active && !s.dspark_cpu_aux_buf.is_empty()
         && let Err(e) = flush_dspark_cpu_aux(s)
     {
         set_last_error(format!("DSpark CPU prefill pending flush failed: {e}"));
+        return AegonStatus::ErrBackend;
+    }
+    if dspark_active && count > 0 && !s.dflash_npu_aux_buf.is_empty()
+        && let Err(e) = flush_dflash_npu_aux(s)
+    {
+        set_last_error(format!("DFlash NPU prefill pending flush failed: {e}"));
         return AegonStatus::ErrBackend;
     }
     let result = match s.mtp_drafter.as_mut() {
@@ -125,6 +284,65 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
             }
             r
         }
+        Some(MtpSessionDrafter::DFlash(d)) if dspark_active => {
+            let r = match spans {
+                [] => Ok(()),
+                [PrefillSpan::Tokens(tokens)] => {
+                    s.inner.prefill_tokens_with_aux(tokens, Some(d.as_mut()))
+                }
+                _ => s.inner.prefill_spans_with_aux(spans, Some(d.as_mut())),
+            };
+            if r.is_err() {
+                d.rollback(prev_pos);
+            }
+            r
+        }
+        Some(MtpSessionDrafter::DFlashGpu(d)) if dspark_active => {
+            if let Err(e) = d.flush_pending_aux() {
+                set_last_error(format!("DFlash GPU prefill pending flush failed: {e}"));
+                return AegonStatus::ErrBackend;
+            }
+            let r = match spans {
+                [] => Ok(()),
+                [PrefillSpan::Tokens(tokens)] => {
+                    s.inner.prefill_tokens_with_aux(tokens, Some(d.as_mut()))
+                }
+                _ => s.inner.prefill_spans_with_aux(spans, Some(d.as_mut())),
+            };
+            if r.is_err() {
+                d.rollback(prev_pos);
+            }
+            r
+        }
+        Some(MtpSessionDrafter::DFlashNpu(d)) if dspark_active => {
+            if let Err(e) = s.inner.pause_dsp_step_link() {
+                Err(format!("DFlash NPU prefill step-link pause failed: {e}"))
+            } else {
+                let r = match spans {
+                    [] => Ok(()),
+                    [PrefillSpan::Tokens(tokens)] => {
+                        s.inner.prefill_tokens_with_aux(tokens, Some(d.as_mut()))
+                    }
+                    _ => s.inner.prefill_spans_with_aux(spans, Some(d.as_mut())),
+                };
+                match r {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        d.rollback(prev_pos);
+                        if d.needs_reingest()
+                            && let Err(pe) = pause_aux_drafter_for_session(s)
+                        {
+                            return {
+                                let status = backend_err_status(&e);
+                                set_last_error(format!("{e}; DFlash NPU step-link pause failed: {pe}"));
+                                status
+                            };
+                        }
+                        Err(e)
+                    }
+                }
+            }
+        }
         _ => match spans {
             [] => Ok(()),
             [PrefillSpan::Tokens(tokens)] => s.inner.prefill_tokens(tokens),
@@ -155,10 +373,10 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
         s.drafter.push_token(next);
 
         let skip_dspark_sync = s.dspark_paused_for_session
-            && s.mtp_drafter.as_ref().is_some_and(|d| d.is_dspark());
+            && s.mtp_drafter.as_ref().is_some_and(|d| d.uses_aux_taps());
         if s.mtp_drafter.is_some() && !skip_dspark_sync {
             let new_pos = s.inner.pos();
-            if !s.mtp_drafter.as_ref().unwrap().is_dspark() {
+            if !s.mtp_drafter.as_ref().unwrap().uses_aux_taps() {
                 let vh0 = s.inner.verify_hidden(0);
                 s.last_hidden.clear();
                 s.last_hidden.extend_from_slice(vh0);
@@ -231,6 +449,36 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
                     if drafter.ctx_len() != new_pos {
                         Err(format!(
                             "DSpark NPU prefill aux sync mismatch: drafter ctx_len={} != target pos={new_pos}",
+                            drafter.ctx_len()
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                MtpSessionDrafter::DFlash(drafter) => {
+                    if drafter.ctx_len() != new_pos {
+                        Err(format!(
+                            "DFlash prefill aux sync mismatch: drafter ctx_len={} != target pos={new_pos}",
+                            drafter.ctx_len()
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                MtpSessionDrafter::DFlashGpu(drafter) => {
+                    if drafter.ctx_len() != new_pos {
+                        Err(format!(
+                            "DFlash GPU prefill aux sync mismatch: drafter ctx_len={} != target pos={new_pos}",
+                            drafter.ctx_len()
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                MtpSessionDrafter::DFlashNpu(drafter) => {
+                    if drafter.ctx_len() != new_pos {
+                        Err(format!(
+                            "DFlash NPU prefill aux sync mismatch: drafter ctx_len={} != target pos={new_pos}",
                             drafter.ctx_len()
                         ))
                     } else {
@@ -423,6 +671,14 @@ pub(super) fn decode_step_inner(
             }
         }
 
+        if matches!(
+            s.mtp_drafter.as_ref(),
+            Some(MtpSessionDrafter::DFlashNpu(d)) if d.needs_reingest()
+        ) && let Err(e) = pause_aux_drafter_for_session(s)
+        {
+            set_last_error(format!("DFlash NPU step-link pause failed: {e}"));
+            return AegonStatus::ErrBackend;
+        }
         let mtp_active = s.mtp_drafter.is_some()
             && (!s.dspark_paused_for_session
                 || s.test_hooks
@@ -444,12 +700,10 @@ pub(super) fn decode_step_inner(
                 && s.spec_policy.is_paused()
                 && !s.dspark_paused_for_session
                 && matches!(s.mtp_drafter.as_ref(), Some(MtpSessionDrafter::DSparkNpu(_)))
+                && let Err(e) = pause_aux_drafter_for_session(s)
             {
-                s.dspark_paused_for_session = true;
-                let _ = s.inner.set_aux_hidden_layers(&[]);
-                if let Some(d) = s.mtp_drafter.as_mut() {
-                    d.reset();
-                }
+                set_last_error(format!("NPU drafter pause step-link failed: {e}"));
+                return AegonStatus::ErrBackend;
             }
             if plan.k > 0 {
                 let mut flush_ms = 0.0;
@@ -481,17 +735,49 @@ pub(super) fn decode_step_inner(
                         }
                     }
                 }
-                if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut()
-                    && d.gathered_aux_rows() > 8
-                {
-                    let t_fl = Instant::now();
-                    if let Err(e) = d.flush_gathered_aux() {
-                        set_last_error(format!("DSpark GPU gathered aux flush failed: {e}"));
-                        return AegonStatus::ErrBackend;
+                if !s.dflash_npu_aux_buf.is_empty() {
+                    match flush_dflash_npu_aux(s) {
+                        Ok((rows, ms)) => {
+                            s.spec_stats.draft_ms += ms;
+                            s.decode_ms += ms;
+                            if rows <= 8 {
+                                flush_ms += ms;
+                            }
+                        }
+                        Err(e) => {
+                            set_last_error(format!("DFlash NPU gathered aux flush failed: {e}"));
+                            return AegonStatus::ErrBackend;
+                        }
                     }
-                    let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
-                    s.spec_stats.draft_ms += fl_ms;
-                    s.decode_ms += fl_ms;
+                }
+                match s.mtp_drafter.as_mut() {
+                    Some(MtpSessionDrafter::DSparkGpu(d)) if d.gathered_aux_rows() > 8 => {
+                        let t_fl = Instant::now();
+                        if let Err(e) = d.flush_gathered_aux() {
+                            set_last_error(format!("DSpark GPU gathered aux flush failed: {e}"));
+                            return AegonStatus::ErrBackend;
+                        }
+                        let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+                        s.spec_stats.draft_ms += fl_ms;
+                        s.decode_ms += fl_ms;
+                    }
+                    Some(MtpSessionDrafter::DFlashGpu(d)) if d.gathered_aux_rows() > 8 => {
+                        let t_fl = Instant::now();
+                        if let Err(e) = d.flush_gathered_aux() {
+                            set_last_error(format!("DFlash GPU gathered aux flush failed: {e}"));
+                            return AegonStatus::ErrBackend;
+                        }
+                        let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+                        s.spec_stats.draft_ms += fl_ms;
+                        s.decode_ms += fl_ms;
+                    }
+                    _ => {}
+                }
+                if matches!(s.mtp_drafter.as_ref(), Some(MtpSessionDrafter::DFlashNpu(_)))
+                    && let Err(e) = s.inner.pause_dsp_step_link()
+                {
+                    set_last_error(format!("DFlash NPU draft step-link pause failed: {e}"));
+                    return AegonStatus::ErrBackend;
                 }
                 let t_draft = Instant::now();
                 let draft_res = s.mtp_drafter.as_mut().unwrap().draft_with_session(
@@ -561,18 +847,32 @@ pub(super) fn decode_step_inner(
 
     if !s.draft_buf.is_empty() {
         let mut pre_verify_flush_ms = 0.0;
-        if !s.dspark_paused_for_session
-            && let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut()
-        {
-            let t_fl = Instant::now();
-            if let Err(e) = d.stash_pending_aux() {
-                set_last_error(format!("DSpark GPU pending stash failed: {e}"));
-                return AegonStatus::ErrBackend;
+        if !s.dspark_paused_for_session {
+            match s.mtp_drafter.as_mut() {
+                Some(MtpSessionDrafter::DSparkGpu(d)) => {
+                    let t_fl = Instant::now();
+                    if let Err(e) = d.stash_pending_aux() {
+                        set_last_error(format!("DSpark GPU pending stash failed: {e}"));
+                        return AegonStatus::ErrBackend;
+                    }
+                    let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+                    pre_verify_flush_ms = fl_ms;
+                    s.spec_stats.draft_ms += fl_ms;
+                    s.decode_ms += fl_ms;
+                }
+                Some(MtpSessionDrafter::DFlashGpu(d)) => {
+                    let t_fl = Instant::now();
+                    if let Err(e) = d.stash_pending_aux() {
+                        set_last_error(format!("DFlash GPU pending stash failed: {e}"));
+                        return AegonStatus::ErrBackend;
+                    }
+                    let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+                    pre_verify_flush_ms = fl_ms;
+                    s.spec_stats.draft_ms += fl_ms;
+                    s.decode_ms += fl_ms;
+                }
+                _ => {}
             }
-            let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
-            pre_verify_flush_ms = fl_ms;
-            s.spec_stats.draft_ms += fl_ms;
-            s.decode_ms += fl_ms;
         }
         s.inner.hint_draft_tokens(&s.draft_buf);
         let pos_before = s.inner.pos();
@@ -632,7 +932,7 @@ pub(super) fn decode_step_inner(
         if let Some(active) = s
             .mtp_drafter
             .as_mut()
-            .filter(|d| !(s.dspark_paused_for_session && d.is_dspark()))
+            .filter(|d| !(s.dspark_paused_for_session && d.uses_aux_taps()))
         {
             let t_sync = Instant::now();
             let acc = outcome.accepted_drafts;
@@ -711,6 +1011,73 @@ pub(super) fn decode_step_inner(
                         drafter.ingest_aux_context(pos_before, keep, &s.mtp_commit_hiddens)
                     }
                 }
+                MtpSessionDrafter::DFlash(drafter) => {
+                    let keep = outcome.keep_tokens;
+                    if s.spec_policy.is_paused() || matches!(source, DraftSource::Ngram) {
+                        if s.dspark_cpu_aux_buf.is_empty() {
+                            s.dspark_cpu_aux_start = pos_before;
+                        }
+                        for j in 0..keep {
+                            s.dspark_cpu_aux_buf
+                                .extend_from_slice(s.inner.verify_aux_hidden(j));
+                        }
+                        Ok(())
+                    } else {
+                        s.mtp_commit_hiddens.clear();
+                        for j in 0..keep {
+                            s.mtp_commit_hiddens
+                                .extend_from_slice(s.inner.verify_aux_hidden(j));
+                        }
+                        drafter.ingest_aux_context(pos_before, keep, &s.mtp_commit_hiddens)
+                    }
+                }
+                MtpSessionDrafter::DFlashGpu(drafter) => s
+                    .inner
+                    .verify_aux_hidden_device()
+                    .ok_or_else(|| {
+                        "DFlash GPU drafter requires verify_aux_hidden_device()".to_string()
+                    })
+                    .and_then(|view| {
+                        drafter.defer_device_aux(pos_before, outcome.keep_tokens, view)
+                    }),
+                MtpSessionDrafter::DFlashNpu(drafter) => {
+                    let keep = outcome.keep_tokens;
+                    if matches!(source, DraftSource::Ngram)
+                        || s.spec_policy.is_paused()
+                        || !s.dflash_npu_aux_buf.is_empty()
+                    {
+                        gather_dflash_npu_aux_parts(
+                            &mut s.inner,
+                            drafter.as_mut(),
+                            &mut s.dflash_npu_aux_start,
+                            &mut s.dflash_npu_aux_buf,
+                            pos_before,
+                            keep,
+                        )
+                    } else {
+                        s.inner.pause_dsp_step_link().and_then(|()| {
+                            if let Some(view) = s.inner.verify_aux_hidden_device()
+                                && view.dtype == AuxHiddenDtype::F32
+                                && view.rows >= keep
+                                && view.handle != 0
+                                && view.handle.saturating_add(view.byte_offset) <= u32::MAX as u64
+                            {
+                                drafter.ingest_aux_device(
+                                    pos_before,
+                                    keep,
+                                    view.handle + view.byte_offset,
+                                )
+                            } else {
+                                s.mtp_commit_hiddens.clear();
+                                for j in 0..keep {
+                                    s.mtp_commit_hiddens
+                                        .extend_from_slice(s.inner.verify_aux_hidden(j));
+                                }
+                                drafter.ingest_aux_context(pos_before, keep, &s.mtp_commit_hiddens)
+                            }
+                        })
+                    }
+                }
                 MtpSessionDrafter::Qwen35(_)
                 | MtpSessionDrafter::Qwen35Gpu(_)
                 | MtpSessionDrafter::Qwen35Npu(_) => {
@@ -730,7 +1097,7 @@ pub(super) fn decode_step_inner(
                 set_last_error(format!("MTP verify sync failed: {e}"));
                 return AegonStatus::ErrBackend;
             }
-            if !active.is_dspark() {
+            if !active.uses_aux_taps() {
                 let vh_last = s.inner.verify_hidden(acc);
                 s.last_hidden.clear();
                 s.last_hidden.extend_from_slice(vh_last);
@@ -792,18 +1159,32 @@ pub(super) fn decode_step_inner(
     }
 
     let mut plain_flush_ms = 0.0;
-    if !s.dspark_paused_for_session
-        && let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut()
-    {
-        let t_fl = Instant::now();
-        if let Err(e) = d.stash_pending_aux() {
-            set_last_error(format!("DSpark GPU pending stash failed: {e}"));
-            return AegonStatus::ErrBackend;
+    if !s.dspark_paused_for_session {
+        match s.mtp_drafter.as_mut() {
+            Some(MtpSessionDrafter::DSparkGpu(d)) => {
+                let t_fl = Instant::now();
+                if let Err(e) = d.stash_pending_aux() {
+                    set_last_error(format!("DSpark GPU pending stash failed: {e}"));
+                    return AegonStatus::ErrBackend;
+                }
+                let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+                plain_flush_ms = fl_ms;
+                s.spec_stats.draft_ms += fl_ms;
+                s.decode_ms += fl_ms;
+            }
+            Some(MtpSessionDrafter::DFlashGpu(d)) => {
+                let t_fl = Instant::now();
+                if let Err(e) = d.stash_pending_aux() {
+                    set_last_error(format!("DFlash GPU pending stash failed: {e}"));
+                    return AegonStatus::ErrBackend;
+                }
+                let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+                plain_flush_ms = fl_ms;
+                s.spec_stats.draft_ms += fl_ms;
+                s.decode_ms += fl_ms;
+            }
+            _ => {}
         }
-        let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
-        plain_flush_ms = fl_ms;
-        s.spec_stats.draft_ms += fl_ms;
-        s.decode_ms += fl_ms;
     }
     let pos_before = s.inner.pos();
     let t_plain = Instant::now();
@@ -831,7 +1212,7 @@ pub(super) fn decode_step_inner(
 
     if let Some(active) = s.mtp_drafter.as_mut() {
         let mut sync_ms = 0.0;
-        let skip_dspark_sync = s.dspark_paused_for_session && active.is_dspark();
+        let skip_dspark_sync = s.dspark_paused_for_session && active.uses_aux_taps();
         if !skip_dspark_sync {
             let t_sync = Instant::now();
             let sync_res: Result<(), String> = match &mut *active {
@@ -856,7 +1237,7 @@ pub(super) fn decode_step_inner(
                     drafter.set_kv_len(pos_before + 1);
                     Ok(())
                 }
-                MtpSessionDrafter::DSpark(_drafter) => {
+                MtpSessionDrafter::DSpark(_) | MtpSessionDrafter::DFlash(_) => {
                     if s.dspark_cpu_aux_buf.is_empty() {
                         s.dspark_cpu_aux_start = pos_before;
                     }
@@ -871,6 +1252,21 @@ pub(super) fn decode_step_inner(
                         "DSpark GPU drafter requires verify_aux_hidden_device()".to_string()
                     })
                     .and_then(|view| drafter.defer_device_aux(pos_before, 1, view)),
+                MtpSessionDrafter::DFlashGpu(drafter) => s
+                    .inner
+                    .verify_aux_hidden_device()
+                    .ok_or_else(|| {
+                        "DFlash GPU drafter requires verify_aux_hidden_device()".to_string()
+                    })
+                    .and_then(|view| drafter.defer_device_aux(pos_before, 1, view)),
+                MtpSessionDrafter::DFlashNpu(drafter) => gather_dflash_npu_aux_parts(
+                    &mut s.inner,
+                    drafter.as_mut(),
+                    &mut s.dflash_npu_aux_start,
+                    &mut s.dflash_npu_aux_buf,
+                    pos_before,
+                    1,
+                ),
                 MtpSessionDrafter::DSparkNpu(drafter) => {
                     if let Some(view) = s.inner.verify_aux_hidden_device()
                         && view.dtype == AuxHiddenDtype::F32
@@ -898,7 +1294,7 @@ pub(super) fn decode_step_inner(
                 set_last_error(format!("MTP plain sync failed: {e}"));
                 return AegonStatus::ErrBackend;
             }
-            if !active.is_dspark() {
+            if !active.uses_aux_taps() {
                 let vh0 = s.inner.verify_hidden(0);
                 s.last_hidden.clear();
                 s.last_hidden.extend_from_slice(vh0);

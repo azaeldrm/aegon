@@ -22,7 +22,9 @@ pub(super) fn parse_spec_max_k_str(val: Option<&str>) -> usize {
 
 pub(super) fn session_spec_max_k(inner: &SessionInner) -> usize {
     match inner {
-        SessionInner::Gemma4Vulkan(_) | SessionInner::Qwen35Vulkan(_) => {
+        SessionInner::Gemma4Vulkan(_)
+        | SessionInner::Qwen35Vulkan(_)
+        | SessionInner::Qwen4MoeVulkan(_) => {
             let env_v = std::env::var("AEGON_SPEC_MAX_K").ok();
             parse_spec_max_k_str(env_v.as_deref())
         }
@@ -53,6 +55,8 @@ pub struct AegonSession {
     pub(super) dspark_paused_for_session: bool,
     pub(super) dspark_cpu_aux_start: usize,
     pub(super) dspark_cpu_aux_buf: Vec<f32>,
+    pub(super) dflash_npu_aux_start: usize,
+    pub(super) dflash_npu_aux_buf: Vec<f32>,
     pub(super) mtp_kv_slots: MtpKvSlots,
     pub(super) mtp_commit_tokens: Vec<u32>,
     pub(super) mtp_commit_hiddens: Vec<f32>,
@@ -257,6 +261,8 @@ unsafe fn aegon_session_create_inner(
         dspark_paused_for_session: false,
         dspark_cpu_aux_start: 0,
         dspark_cpu_aux_buf: Vec::new(),
+        dflash_npu_aux_start: 0,
+        dflash_npu_aux_buf: Vec::new(),
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
@@ -347,6 +353,8 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
             }
             s.dspark_cpu_aux_start = 0;
             s.dspark_cpu_aux_buf.clear();
+            s.dflash_npu_aux_start = 0;
+            s.dflash_npu_aux_buf.clear();
             s.spec_policy.start_conversation();
             s.spec_stats = AegonSpecStats::default();
             s.pending_tokens.clear();
@@ -359,7 +367,9 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
 pub unsafe extern "C" fn aegon_session_destroy(session: *mut AegonSession) {
     ffi_void_guard("aegon_session_destroy", || {
         if !session.is_null() {
-            unsafe { drop(Box::from_raw(session)) };
+            let mut boxed = unsafe { Box::from_raw(session) };
+            let _ = boxed.inner.pause_dsp_step_link();
+            drop(boxed);
         }
     });
 }

@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod config;
+pub mod dflash;
 pub mod dory2;
 mod dory2_unicode;
 pub mod dspark;

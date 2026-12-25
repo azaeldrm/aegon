@@ -18,6 +18,7 @@ pub enum SafetensorDtype {
     I64,
     I32,
     U8,
+    Bool,
 }
 
 impl SafetensorDtype {
@@ -29,6 +30,7 @@ impl SafetensorDtype {
             "I64" => Ok(Self::I64),
             "I32" => Ok(Self::I32),
             "U8" => Ok(Self::U8),
+            "BOOL" => Ok(Self::Bool),
             other => Err(format!("unsupported safetensors dtype: {other}")),
         }
     }
@@ -41,6 +43,7 @@ impl SafetensorDtype {
             Self::I64 => "I64",
             Self::I32 => "I32",
             Self::U8 => "U8",
+            Self::Bool => "BOOL",
         }
     }
 
@@ -49,7 +52,7 @@ impl SafetensorDtype {
             Self::F32 | Self::I32 => 4,
             Self::BF16 | Self::F16 => 2,
             Self::I64 => 8,
-            Self::U8 => 1,
+            Self::U8 | Self::Bool => 1,
         }
     }
 }

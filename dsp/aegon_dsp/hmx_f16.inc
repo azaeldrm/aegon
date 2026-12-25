@@ -1040,6 +1040,46 @@ static __attribute__((noinline)) void hmx_unpack_out_32rows(
 
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
 static volatile int32_t g_hmx_sim_fail_after = -1;
+static volatile int32_t g_hmx_udma_sim_fail_after = -1;
+static volatile int32_t g_hmx_udma_sim_fail_block = -1;
+static volatile uint32_t g_hmx_udma_sim_used = 0u;
+static uint8_t g_hmx_udma_sim_buf[MAX_WORKERS][UDMA_THR_BUF_BYTES] __attribute__((aligned(128)));
+#endif
+
+static uint32_t g_hmx_next_use_udma = 0u;
+static volatile uint32_t g_hmx_udma_tripped = 0u;
+
+#define HMX_UDMA_GEMM_MAX_COLS     6144u
+#define HMX_UDMA_GEMM_QS_BYTES     (32u * (HMX_UDMA_GEMM_MAX_COLS / 2u))
+#define HMX_UDMA_GEMM_SC_BYTES     (32u * (HMX_UDMA_GEMM_MAX_COLS / 32u) * 2u)
+#define HMX_UDMA_GEMM_SC_OFF       (96u * 1024u)
+#define HMX_UDMA_GEMM_SLOT_END     (HMX_UDMA_GEMM_SC_OFF + HMX_UDMA_GEMM_SC_BYTES)
+
+#define HMX_UDMA_FUSED_MAX_HS      3072u
+#define HMX_UDMA_FUSED_QS_BYTES    (32u * (HMX_UDMA_FUSED_MAX_HS / 2u))
+#define HMX_UDMA_FUSED_SC_BYTES    (32u * (HMX_UDMA_FUSED_MAX_HS / 32u) * 2u)
+#define HMX_UDMA_FUSED_G_QS_OFF    0u
+#define HMX_UDMA_FUSED_G_SC_OFF    (48u * 1024u)
+#define HMX_UDMA_FUSED_U_QS_OFF    (56u * 1024u)
+#define HMX_UDMA_FUSED_U_SC_OFF    (104u * 1024u)
+#define HMX_UDMA_FUSED_SLOT_END    (HMX_UDMA_FUSED_U_SC_OFF + HMX_UDMA_FUSED_SC_BYTES)
+
+_Static_assert((HMX_UDMA_GEMM_SC_OFF & 127u) == 0u, "HMX UDMA GEMM sc offset 128B aligned");
+_Static_assert(HMX_UDMA_GEMM_QS_BYTES <= HMX_UDMA_GEMM_SC_OFF, "HMX UDMA GEMM qs fits before sc");
+_Static_assert(HMX_UDMA_GEMM_SLOT_END <= UDMA_SLOT_BYTES, "HMX UDMA GEMM slot fits UDMA_SLOT_BYTES");
+_Static_assert(2u * HMX_UDMA_GEMM_SLOT_END <= UDMA_THR_BUF_BYTES, "HMX UDMA GEMM ping-pong fits UDMA_THR_BUF_BYTES");
+
+_Static_assert((HMX_UDMA_FUSED_G_SC_OFF & 127u) == 0u, "HMX UDMA fused gate sc 128B aligned");
+_Static_assert((HMX_UDMA_FUSED_U_QS_OFF & 127u) == 0u, "HMX UDMA fused up qs 128B aligned");
+_Static_assert((HMX_UDMA_FUSED_U_SC_OFF & 127u) == 0u, "HMX UDMA fused up sc 128B aligned");
+_Static_assert(HMX_UDMA_FUSED_QS_BYTES <= HMX_UDMA_FUSED_G_SC_OFF, "HMX UDMA fused gate qs fits");
+_Static_assert(HMX_UDMA_FUSED_G_SC_OFF + HMX_UDMA_FUSED_SC_BYTES <= HMX_UDMA_FUSED_U_QS_OFF, "HMX UDMA fused gate sc fits");
+_Static_assert(HMX_UDMA_FUSED_U_QS_OFF + HMX_UDMA_FUSED_QS_BYTES <= HMX_UDMA_FUSED_U_SC_OFF, "HMX UDMA fused up qs fits");
+_Static_assert(HMX_UDMA_FUSED_SLOT_END <= UDMA_SLOT_BYTES, "HMX UDMA fused slot fits UDMA_SLOT_BYTES");
+_Static_assert(2u * HMX_UDMA_FUSED_SLOT_END <= UDMA_THR_BUF_BYTES, "HMX UDMA fused ping-pong fits UDMA_THR_BUF_BYTES");
+_Static_assert(2u * 4u <= UDMA_DESC_SLOTS_PER_THR, "HMX UDMA ping-pong descriptors fit UDMA_DESC_SLOTS_PER_THR");
+#ifdef VTCM_HMX_OFF
+_Static_assert(VTCM_UDMA_BUF_OFF + VTCM_UDMA_BUF_SIZE <= VTCM_HMX_OFF, "VTCM overlap: udma_buf -> hmx");
 #endif
 
 static inline void hmx_spin_pause(void) {
@@ -1128,6 +1168,7 @@ typedef struct {
     uint8_t        *fused_dst_act_vtcm;
     uint32_t        fused_dst_kt;
     uint32_t        fused_relu2;
+    uint32_t        use_udma;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
     uint32_t        sim_fail_block;
 #endif
@@ -1543,6 +1584,7 @@ typedef struct {
     uint32_t        kt_dn;
     uint32_t        n_blocks;
     uint32_t        n_slots;
+    uint32_t        use_udma;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
     uint32_t        sim_fail_block;
 #endif
@@ -2002,6 +2044,294 @@ static __attribute__((noinline)) int hmx_t0_try_help_one_block(
     return 1;
 }
 
+static inline uint32_t hmx_udma_was_tripped(void) {
+    return __atomic_load_n(&g_hmx_udma_tripped, __ATOMIC_ACQUIRE);
+}
+
+static inline uint32_t hmx_udma_hw_ready(void) {
+#ifdef __hexagon__
+    return (__atomic_load_n(&g_udma_ok, __ATOMIC_ACQUIRE) != 0u
+        && __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) == 0u
+        && g_ctx.udma_buf_vtcm != NULL
+        && g_ctx.udma_desc_vtcm != NULL
+        && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) ? 1u : 0u;
+#elif defined(AEGON_HMX_HOST_SIM)
+    return (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
+#else
+    return 0u;
+#endif
+}
+
+static inline uint32_t hmx_udma_can_stage_gemm(const hmx_gemm_job_t *j) {
+    return (j->use_udma != 0u
+        && j->dtype == MAT_DTYPE_Q4_G32
+        && j->k0 == 0u
+        && j->k_len == j->cols
+        && j->cols <= HMX_UDMA_GEMM_MAX_COLS
+        && hmx_udma_hw_ready()) ? 1u : 0u;
+}
+
+static inline uint32_t hmx_udma_can_stage_fused(const hmx_fused_mlp_job_t *j) {
+    return (j->use_udma != 0u
+        && j->gate_dtype == MAT_DTYPE_Q4_G32
+        && j->up_dtype == MAT_DTYPE_Q4_G32
+        && j->hs <= HMX_UDMA_FUSED_MAX_HS
+        && hmx_udma_hw_ready()) ? 1u : 0u;
+}
+
+static inline uint8_t *hmx_udma_thr_buf(uint32_t tid) {
+#ifdef __hexagon__
+    return g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
+#elif defined(AEGON_HMX_HOST_SIM)
+    return g_hmx_udma_sim_buf[tid];
+#else
+    (void)tid;
+    return NULL;
+#endif
+}
+
+static inline void hmx_udma_start_gemm_block(
+    const hmx_gemm_job_t *j,
+    uint32_t b,
+    uint8_t *slot_buf,
+    udma_desc_slot_t *desc_bank,
+    uint32_t ctrl_flags
+) {
+    size_t q_stride = (size_t)(j->cols >> 1);
+    size_t sc_groups = (size_t)(j->cols >> 5);
+    uint32_t q_bytes = (uint32_t)(32u * q_stride);
+    uint32_t s_bytes = (uint32_t)(32u * sc_groups * 2u);
+    uint32_t r0 = b * 32u;
+    const uint8_t *qs_src = j->qs_all + (size_t)r0 * q_stride;
+    const uint16_t *sc_src = j->sc_all + (size_t)r0 * sc_groups;
+#ifdef __hexagon__
+    udma_desc_1d_t *dq = &desc_bank[0].d1;
+    udma_desc_1d_t *ds = &desc_bank[1].d1;
+    udma_build_1d(dq, ds,   qs_src, slot_buf + 0u,                   q_bytes, ctrl_flags);
+    udma_build_1d(ds, NULL, sc_src, slot_buf + HMX_UDMA_GEMM_SC_OFF, s_bytes, ctrl_flags);
+    udma_desc_publish(dq);
+    udma_desc_publish(ds);
+    udma_start(dq);
+#elif defined(AEGON_HMX_HOST_SIM)
+    (void)desc_bank;
+    (void)ctrl_flags;
+    __builtin_memcpy(slot_buf + 0u, qs_src, q_bytes);
+    __builtin_memcpy(slot_buf + HMX_UDMA_GEMM_SC_OFF, sc_src, s_bytes);
+    __atomic_fetch_add(&g_hmx_udma_sim_used, 1u, __ATOMIC_RELAXED);
+#else
+    (void)desc_bank; (void)ctrl_flags; (void)qs_src; (void)sc_src; (void)q_bytes; (void)s_bytes; (void)slot_buf;
+#endif
+}
+
+static inline void hmx_udma_start_fused_block(
+    const hmx_fused_mlp_job_t *j,
+    uint32_t b,
+    uint8_t *slot_buf,
+    udma_desc_slot_t *desc_bank,
+    uint32_t ctrl_flags
+) {
+    size_t q_stride = (size_t)(j->hs >> 1);
+    size_t sc_groups = (size_t)(j->hs >> 5);
+    uint32_t q_bytes = (uint32_t)(32u * q_stride);
+    uint32_t s_bytes = (uint32_t)(32u * sc_groups * 2u);
+    uint32_t r0 = j->k0 + b * 32u;
+    const uint8_t  *g_qs = j->gate_qs + (size_t)r0 * q_stride;
+    const uint16_t *g_sc = j->gate_sc + (size_t)r0 * sc_groups;
+    const uint8_t  *u_qs = j->up_qs   + (size_t)r0 * q_stride;
+    const uint16_t *u_sc = j->up_sc   + (size_t)r0 * sc_groups;
+#ifdef __hexagon__
+    udma_desc_1d_t *d0 = &desc_bank[0].d1;
+    udma_desc_1d_t *d1 = &desc_bank[1].d1;
+    udma_desc_1d_t *d2 = &desc_bank[2].d1;
+    udma_desc_1d_t *d3 = &desc_bank[3].d1;
+    udma_build_1d(d0, d1,   g_qs, slot_buf + HMX_UDMA_FUSED_G_QS_OFF, q_bytes, ctrl_flags);
+    udma_build_1d(d1, d2,   g_sc, slot_buf + HMX_UDMA_FUSED_G_SC_OFF, s_bytes, ctrl_flags);
+    udma_build_1d(d2, d3,   u_qs, slot_buf + HMX_UDMA_FUSED_U_QS_OFF, q_bytes, ctrl_flags);
+    udma_build_1d(d3, NULL, u_sc, slot_buf + HMX_UDMA_FUSED_U_SC_OFF, s_bytes, ctrl_flags);
+    udma_desc_publish(d0);
+    udma_desc_publish(d1);
+    udma_desc_publish(d2);
+    udma_desc_publish(d3);
+    udma_start(d0);
+#elif defined(AEGON_HMX_HOST_SIM)
+    (void)desc_bank;
+    (void)ctrl_flags;
+    __builtin_memcpy(slot_buf + HMX_UDMA_FUSED_G_QS_OFF, g_qs, q_bytes);
+    __builtin_memcpy(slot_buf + HMX_UDMA_FUSED_G_SC_OFF, g_sc, s_bytes);
+    __builtin_memcpy(slot_buf + HMX_UDMA_FUSED_U_QS_OFF, u_qs, q_bytes);
+    __builtin_memcpy(slot_buf + HMX_UDMA_FUSED_U_SC_OFF, u_sc, s_bytes);
+    __atomic_fetch_add(&g_hmx_udma_sim_used, 1u, __ATOMIC_RELAXED);
+#else
+    (void)desc_bank; (void)ctrl_flags; (void)g_qs; (void)g_sc; (void)u_qs; (void)u_sc; (void)q_bytes; (void)s_bytes; (void)slot_buf;
+#endif
+}
+
+static inline int hmx_udma_wait_or_halt(uint32_t *inflight, uint32_t b_cur) {
+    if (!*inflight) return UDMA_OK;
+    *inflight = 0u;
+#ifdef __hexagon__
+    (void)b_cur;
+    uint32_t st = 0u;
+    int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &st);
+    if (rc != UDMA_OK) {
+        if (rc == UDMA_ERR_DM) {
+            (void)udma_pause();
+        }
+        __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_hmx_udma_tripped, 1u, __ATOMIC_RELEASE);
+    }
+    return rc;
+#elif defined(AEGON_HMX_HOST_SIM)
+    int32_t fb = __atomic_load_n(&g_hmx_udma_sim_fail_block, __ATOMIC_ACQUIRE);
+    if (fb >= 0 && b_cur == (uint32_t)fb) {
+        if (__atomic_compare_exchange_n(
+                &g_hmx_udma_sim_fail_block, &fb, -1,
+                0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_hmx_udma_tripped, 1u, __ATOMIC_RELEASE);
+            return UDMA_ERR_TIMEOUT;
+        }
+    }
+    int32_t cur = __atomic_load_n(&g_hmx_udma_sim_fail_after, __ATOMIC_ACQUIRE);
+    while (cur >= 0) {
+        int32_t nxt = (cur == 0) ? -1 : (cur - 1);
+        if (__atomic_compare_exchange_n(
+                &g_hmx_udma_sim_fail_after, &cur, nxt,
+                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (cur == 0) {
+                __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_hmx_udma_tripped, 1u, __ATOMIC_RELEASE);
+                return UDMA_ERR_TIMEOUT;
+            }
+            break;
+        }
+    }
+    return UDMA_OK;
+#else
+    (void)b_cur;
+    return UDMA_OK;
+#endif
+}
+
+#if AEGON_HMX_ACTIVE
+static __attribute__((noinline)) void run_hmx_q4_gemm_b_udma_worker(
+    hmx_gemm_job_t *j, hmx_thr_scratch_t *scr, uint32_t tid
+) {
+    const uint32_t n_blocks = j->n_blocks;
+    const uint32_t n_slots  = j->n_slots;
+    uint8_t *slot_buf[2];
+    slot_buf[0] = hmx_udma_thr_buf(tid);
+    slot_buf[1] = slot_buf[0] + UDMA_SLOT_BYTES;
+    udma_desc_slot_t *desc_bank[2] = { NULL, NULL };
+#ifdef __hexagon__
+    desc_bank[0] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 0u;
+    desc_bank[1] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 4u;
+#endif
+    uint32_t ctrl_flags = udma_mode_ctrl_flags(g_udma_default_mode);
+    uint32_t inflight = 0u;
+    uint32_t p = 0u;
+
+    uint32_t b_cur = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+    if (b_cur < n_blocks) {
+        hmx_udma_start_gemm_block(j, b_cur, slot_buf[0], desc_bank[0], ctrl_flags);
+        inflight = 1u;
+    }
+
+    while (b_cur < n_blocks) {
+        if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) {
+            (void)hmx_udma_wait_or_halt(&inflight, b_cur);
+            return;
+        }
+        (void)hmx_try_convert_one_slot(j);
+
+        if (hmx_udma_wait_or_halt(&inflight, b_cur) != UDMA_OK) {
+            hmx_l2fetch_mat_block(j->dtype, j->qs_all, j->hi_all, j->sc_all, b_cur * 32u, j->cols, j->k0, j->k_len);
+            break;
+        }
+
+        uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+        uint32_t next_p = p ^ 1u;
+        uint32_t use_next = (b_next < n_blocks
+            && __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
+        if (use_next) {
+            hmx_udma_start_gemm_block(j, b_next, slot_buf[next_p], desc_bank[next_p], ctrl_flags);
+            inflight = 1u;
+        } else if (b_next < n_blocks) {
+            hmx_l2fetch_mat_block(j->dtype, j->qs_all, j->hi_all, j->sc_all, b_next * 32u, j->cols, j->k0, j->k_len);
+        }
+
+        uint32_t s = b_cur % n_slots;
+        if (!hmx_wait_slot_free(j, b_cur, s)) {
+            (void)hmx_udma_wait_or_halt(&inflight, b_next);
+            return;
+        }
+
+        uint8_t *slot_ptr = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
+        hmx_expand_q4_32rows_kchunk(
+            slot_ptr,
+            slot_buf[p],
+            (const uint16_t *)(slot_buf[p] + HMX_UDMA_GEMM_SC_OFF),
+            0u, j->cols, 0u, j->cols, j->striped, scr
+        );
+        thread_handoff_sync();
+        __atomic_store_n(&j->slot_block[s], b_cur, __ATOMIC_RELEASE);
+        __atomic_store_n(&j->slot_state[s], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
+
+        b_cur = b_next;
+        p = next_p;
+        if (!use_next) break;
+    }
+
+    while (b_cur < n_blocks) {
+        if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
+        (void)hmx_try_convert_one_slot(j);
+
+        uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+        if (b_next < n_blocks) {
+            hmx_l2fetch_mat_block(j->dtype, j->qs_all, j->hi_all, j->sc_all, b_next * 32u, j->cols, j->k0, j->k_len);
+        }
+
+        uint32_t s = b_cur % n_slots;
+        if (!hmx_wait_slot_free(j, b_cur, s)) return;
+
+        uint8_t *slot_ptr = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
+        hmx_expand_mat_32rows_kchunk(
+            j->dtype, slot_ptr, j->qs_all, j->hi_all, j->sc_all, b_cur * 32u,
+            j->cols, j->k0, j->k_len, j->striped, scr
+        );
+        thread_handoff_sync();
+        __atomic_store_n(&j->slot_block[s], b_cur, __ATOMIC_RELEASE);
+        __atomic_store_n(&j->slot_state[s], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
+
+        b_cur = b_next;
+    }
+
+    uint64_t t_drain = read_utimer();
+    for (;;) {
+        if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
+        if (hmx_try_convert_one_slot(j)) {
+            t_drain = read_utimer();
+            continue;
+        }
+        if (__atomic_load_n(&j->hmx_done, __ATOMIC_ACQUIRE) != 0u) {
+            uint32_t any_pending = 0u;
+            for (uint32_t s = 0u; s < n_slots; s++) {
+                if (__atomic_load_n(&j->slot_state[s], __ATOMIC_ACQUIRE) == HMX_SLOT_OUT_READY) {
+                    any_pending = 1u;
+                    break;
+                }
+            }
+            if (!any_pending) break;
+        }
+        if (read_utimer() - t_drain > HMX_WAIT_TIMEOUT_TICKS) {
+            hmx_trip_timeout(j);
+            return;
+        }
+        hmx_spin_pause();
+    }
+}
+#endif
+
 static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
     hmx_gemm_job_t *j = &g_hmx_job;
     hmx_thr_scratch_t *scr = &g_hmx_thr_scratch[tid];
@@ -2128,6 +2458,11 @@ static __attribute__((noinline)) void run_hmx_q4_gemm_b_slice(uint32_t tid) {
 
         __atomic_store_n(&j->hmx_done, 1u, __ATOMIC_RELEASE);
         while (hmx_try_convert_one_slot(j)) {}
+        return;
+    }
+
+    if (j->use_udma && hmx_udma_can_stage_gemm(j)) {
+        run_hmx_q4_gemm_b_udma_worker(j, scr, tid);
         return;
     }
 
@@ -2280,6 +2615,7 @@ static inline void hmx_setup_kchunk_job(
     j->fused_dst_act_vtcm = NULL;
     j->fused_dst_kt      = 0u;
     j->fused_relu2       = 0u;
+    j->use_udma          = 0u;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
     j->sim_fail_block    = 0xffffffffu;
 #endif
@@ -2327,6 +2663,8 @@ static int dispatch_hmx_mat_gemm_b(
     uint32_t rows, uint32_t cols, uint32_t batch, float *out,
     uint32_t striped
 ) {
+    uint32_t use_udma = g_hmx_next_use_udma;
+    g_hmx_next_use_udma = 0u;
     if (!hmx_can_handle_dtype(dtype, rows, cols, batch)) return 0;
     if (dtype == MAT_DTYPE_Q3_G32 && !hi_all) return 0;
     if (!g_hmx_act.x_all || g_hmx_act.batch != batch || g_hmx_act.cols != cols) return 0;
@@ -2358,8 +2696,9 @@ static int dispatch_hmx_mat_gemm_b(
             rows, cols, batch, out, striped,
             k0, k_len, n_slots, (k0 > 0u) ? 1u : 0u
         );
-        g_hmx_job.dtype  = dtype;
-        g_hmx_job.hi_all = hi_all;
+        g_hmx_job.dtype    = dtype;
+        g_hmx_job.hi_all   = hi_all;
+        g_hmx_job.use_udma = use_udma;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
         if (fail_this_dispatch && k0 == 0u) {
             g_hmx_job.sim_fail_block = (g_hmx_job.n_blocks > 1u) ? 1u : 0u;
@@ -2389,6 +2728,15 @@ static inline int dispatch_q4_hmx_gemm_b(
     uint32_t rows, uint32_t cols, uint32_t batch, float *out,
     uint32_t striped
 ) {
+    return dispatch_hmx_mat_gemm_b(MAT_DTYPE_Q4_G32, qs_all, NULL, sc_all, rows, cols, batch, out, striped);
+}
+
+static inline int dispatch_q4_hmx_gemm_b_udma(
+    const uint8_t *qs_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out,
+    uint32_t striped
+) {
+    g_hmx_next_use_udma = 1u;
     return dispatch_hmx_mat_gemm_b(MAT_DTYPE_Q4_G32, qs_all, NULL, sc_all, rows, cols, batch, out, striped);
 }
 
@@ -2577,6 +2925,136 @@ static __attribute__((noinline)) int hmx_fused_t0_try_help_one_block(
     return 1;
 }
 
+#if AEGON_HMX_ACTIVE
+static __attribute__((noinline)) void run_hmx_fused_gu_udma_worker(
+    hmx_fused_mlp_job_t *j, hmx_thr_scratch_t *scr, uint32_t tid
+) {
+    const uint32_t n_blocks = j->n_blocks;
+    const uint32_t n_slots  = j->n_slots;
+    uint8_t *slot_buf[2];
+    slot_buf[0] = hmx_udma_thr_buf(tid);
+    slot_buf[1] = slot_buf[0] + UDMA_SLOT_BYTES;
+    udma_desc_slot_t *desc_bank[2] = { NULL, NULL };
+#ifdef __hexagon__
+    desc_bank[0] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 0u;
+    desc_bank[1] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 4u;
+#endif
+    uint32_t ctrl_flags = udma_mode_ctrl_flags(g_udma_default_mode);
+    uint32_t inflight = 0u;
+    uint32_t p = 0u;
+
+    uint32_t b_cur = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+    if (b_cur < n_blocks) {
+        hmx_udma_start_fused_block(j, b_cur, slot_buf[0], desc_bank[0], ctrl_flags);
+        inflight = 1u;
+    }
+
+    while (b_cur < n_blocks) {
+        if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) {
+            (void)hmx_udma_wait_or_halt(&inflight, b_cur);
+            return;
+        }
+        (void)hmx_fused_try_convert_one_slot(j);
+
+        if (hmx_udma_wait_or_halt(&inflight, b_cur) != UDMA_OK) {
+            uint32_t r0 = j->k0 + b_cur * 32u;
+            hmx_l2fetch_mat_block(j->gate_dtype, j->gate_qs, j->gate_hi, j->gate_sc, r0, j->hs, 0u, j->hs);
+            hmx_l2fetch_mat_block(j->up_dtype,   j->up_qs,   j->up_hi,   j->up_sc,   r0, j->hs, 0u, j->hs);
+            break;
+        }
+
+        uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+        uint32_t next_p = p ^ 1u;
+        uint32_t use_next = (b_next < n_blocks
+            && __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
+        if (use_next) {
+            hmx_udma_start_fused_block(j, b_next, slot_buf[next_p], desc_bank[next_p], ctrl_flags);
+            inflight = 1u;
+        } else if (b_next < n_blocks) {
+            uint32_t rn = j->k0 + b_next * 32u;
+            hmx_l2fetch_mat_block(j->gate_dtype, j->gate_qs, j->gate_hi, j->gate_sc, rn, j->hs, 0u, j->hs);
+            hmx_l2fetch_mat_block(j->up_dtype,   j->up_qs,   j->up_hi,   j->up_sc,   rn, j->hs, 0u, j->hs);
+        }
+
+        uint32_t s = b_cur % n_slots;
+        if (!hmx_fused_wait_slot_free(j, b_cur, s)) {
+            (void)hmx_udma_wait_or_halt(&inflight, b_next);
+            return;
+        }
+
+        uint8_t *slot_p = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
+        hmx_expand_q4_32rows_kchunk(
+            slot_p,
+            slot_buf[p] + HMX_UDMA_FUSED_G_QS_OFF,
+            (const uint16_t *)(slot_buf[p] + HMX_UDMA_FUSED_G_SC_OFF),
+            0u, j->hs, 0u, j->hs, j->gate_striped, scr
+        );
+        hmx_expand_q4_32rows_kchunk(
+            slot_p + j->slot_wgt_half_bytes,
+            slot_buf[p] + HMX_UDMA_FUSED_U_QS_OFF,
+            (const uint16_t *)(slot_buf[p] + HMX_UDMA_FUSED_U_SC_OFF),
+            0u, j->hs, 0u, j->hs, j->up_striped, scr
+        );
+        thread_handoff_sync();
+        __atomic_store_n(&j->slot_block[s], b_cur, __ATOMIC_RELEASE);
+        __atomic_store_n(&j->slot_state[s], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
+
+        b_cur = b_next;
+        p = next_p;
+        if (!use_next) break;
+    }
+
+    while (b_cur < n_blocks) {
+        if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
+        (void)hmx_fused_try_convert_one_slot(j);
+
+        uint32_t b_next = __atomic_fetch_add(&j->next_block, 1u, __ATOMIC_ACQ_REL);
+        if (b_next < n_blocks) {
+            uint32_t rn = j->k0 + b_next * 32u;
+            hmx_l2fetch_mat_block(j->gate_dtype, j->gate_qs, j->gate_hi, j->gate_sc, rn, j->hs, 0u, j->hs);
+            hmx_l2fetch_mat_block(j->up_dtype,   j->up_qs,   j->up_hi,   j->up_sc,   rn, j->hs, 0u, j->hs);
+        }
+
+        uint32_t s = b_cur % n_slots;
+        if (!hmx_fused_wait_slot_free(j, b_cur, s)) return;
+
+        uint32_t r0 = j->k0 + b_cur * 32u;
+        uint8_t *slot_p = j->ring_vtcm + (size_t)s * j->slot_stride_bytes;
+        hmx_expand_mat_32rows_kchunk(j->gate_dtype, slot_p, j->gate_qs, j->gate_hi, j->gate_sc, r0, j->hs, 0u, j->hs, j->gate_striped, scr);
+        hmx_expand_mat_32rows_kchunk(j->up_dtype, slot_p + j->slot_wgt_half_bytes, j->up_qs, j->up_hi, j->up_sc, r0, j->hs, 0u, j->hs, j->up_striped, scr);
+        thread_handoff_sync();
+        __atomic_store_n(&j->slot_block[s], b_cur, __ATOMIC_RELEASE);
+        __atomic_store_n(&j->slot_state[s], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
+
+        b_cur = b_next;
+    }
+
+    uint64_t t_drain = read_utimer();
+    for (;;) {
+        if (__atomic_load_n(&j->abort_flag, __ATOMIC_ACQUIRE) != 0u) return;
+        if (hmx_fused_try_convert_one_slot(j)) {
+            t_drain = read_utimer();
+            continue;
+        }
+        if (__atomic_load_n(&j->hmx_done, __ATOMIC_ACQUIRE) != 0u) {
+            uint32_t any_pending = 0u;
+            for (uint32_t s = 0u; s < n_slots; s++) {
+                if (__atomic_load_n(&j->slot_state[s], __ATOMIC_ACQUIRE) == HMX_SLOT_OUT_READY) {
+                    any_pending = 1u;
+                    break;
+                }
+            }
+            if (!any_pending) break;
+        }
+        if (read_utimer() - t_drain > HMX_WAIT_TIMEOUT_TICKS) {
+            hmx_fused_trip_timeout(j);
+            return;
+        }
+        hmx_spin_pause();
+    }
+}
+#endif
+
 static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid) {
     hmx_fused_mlp_job_t *j = &g_hmx_fused_job;
     hmx_thr_scratch_t *scr = &g_hmx_thr_scratch[tid];
@@ -2701,6 +3179,11 @@ static __attribute__((noinline)) void run_hmx_fused_gu_geglu_slice(uint32_t tid)
 
         __atomic_store_n(&j->hmx_done, 1u, __ATOMIC_RELEASE);
         while (hmx_fused_try_convert_one_slot(j)) {}
+        return;
+    }
+
+    if (j->use_udma && hmx_udma_can_stage_fused(j)) {
+        run_hmx_fused_gu_udma_worker(j, scr, tid);
         return;
     }
 
@@ -2829,6 +3312,8 @@ static __attribute__((noinline)) int dispatch_hmx_fused_mlp_b(
     float *mlp_o_b,
     uint64_t *acc_gu, uint64_t *acc_act, uint64_t *acc_down
 ) {
+    uint32_t use_udma = g_hmx_next_use_udma;
+    g_hmx_next_use_udma = 0u;
     if (!hmx_can_handle_dtype(gate_dtype, inter, hs, batch)
         || !hmx_can_handle_dtype(up_dtype, inter, hs, batch)
         || !hmx_can_handle_dtype(down_dtype, hs, inter, batch)) {
@@ -2925,6 +3410,7 @@ static __attribute__((noinline)) int dispatch_hmx_fused_mlp_b(
         fj->kt_dn               = kt_dn;
         fj->n_blocks            = kt_dn;
         fj->n_slots             = n_slots_gu;
+        fj->use_udma            = use_udma;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
         fj->sim_fail_block      = (fail_gu_dispatch && k0 == 0u) ? ((kt_dn > 1u) ? 1u : 0u) : 0xffffffffu;
 #endif
@@ -2966,6 +3452,7 @@ static __attribute__((noinline)) int dispatch_hmx_fused_mlp_b(
         g_hmx_job.hi_all    = down_hi;
         g_hmx_job.act_vtcm  = down_act_vtcm;
         g_hmx_job.ring_vtcm = down_ring_vtcm;
+        g_hmx_job.use_udma  = use_udma;
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
         if (fail_dn_dispatch && k0 == 0u) {
             g_hmx_job.sim_fail_block = (g_hmx_job.n_blocks > 1u) ? 1u : 0u;
@@ -3008,6 +3495,25 @@ static inline int dispatch_q4_hmx_fused_swiglu_mlp_b(
     float *mlp_o_b,
     uint64_t *acc_gu, uint64_t *acc_act, uint64_t *acc_down
 ) {
+    return dispatch_hmx_fused_mlp_b(
+        norm_b, HMX_ACT_SILU,
+        MAT_DTYPE_Q4_G32, gate_qs, NULL, gate_sc, gate_striped,
+        MAT_DTYPE_Q4_G32, up_qs,   NULL, up_sc,   up_striped,
+        MAT_DTYPE_Q4_G32, down_qs, NULL, down_sc, down_striped,
+        hs, inter, batch, mlp_o_b, acc_gu, acc_act, acc_down
+    );
+}
+
+static inline int dispatch_q4_hmx_fused_swiglu_mlp_b_udma(
+    const float *norm_b,
+    const uint8_t *gate_qs, const uint16_t *gate_sc, uint32_t gate_striped,
+    const uint8_t *up_qs,   const uint16_t *up_sc,   uint32_t up_striped,
+    const uint8_t *down_qs, const uint16_t *down_sc, uint32_t down_striped,
+    uint32_t hs, uint32_t inter, uint32_t batch,
+    float *mlp_o_b,
+    uint64_t *acc_gu, uint64_t *acc_act, uint64_t *acc_down
+) {
+    g_hmx_next_use_udma = 1u;
     return dispatch_hmx_fused_mlp_b(
         norm_b, HMX_ACT_SILU,
         MAT_DTYPE_Q4_G32, gate_qs, NULL, gate_sc, gate_striped,

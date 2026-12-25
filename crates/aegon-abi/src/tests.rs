@@ -1274,6 +1274,7 @@ fn draft_model_detach_error_isolation_and_dspark_to_qwen35_switch() {
         assert!((*spec_s).mtp_drafter.as_ref().is_some_and(|d| d.is_dspark()));
         assert_eq!((*spec_s).spec_max_k, 7);
         assert_eq!((*spec_s).spec_policy.cost_model(), DraftCostModel::FixedPass);
+        assert!(!(*spec_s).spec_policy.cold_start_guard());
         (*spec_s).test_hooks = Some(SpecTestHooks {
             forced_k_pattern: vec![3],
             disable_ngram: true,
@@ -2111,4 +2112,1107 @@ fn session_set_sampling_preserves_kv_repro_and_validates_args() {
         aegon_engine_destroy(engine);
     }
     let _ = std::fs::remove_file(&path);
+}
+
+fn write_synthetic_dflash2_lfm3_dir(
+    dir: &Path,
+    hs: usize,
+    inter: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    vocab: usize,
+    target_layer_ids: &[usize],
+    num_target_layers: usize,
+    seed_base: u64,
+) {
+    std::fs::create_dir_all(dir).unwrap();
+    let q_dim = nh * hd;
+    let kv_dim = nkv * hd;
+    let aux_dim = target_layer_ids.len() * hs;
+    let conv_g = 32usize;
+    let conv_rows = 4 * (hs / conv_g);
+    let rank = 32usize;
+    let top_k = 4usize;
+    let ids_str = target_layer_ids
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let cfg_json = format!(
+        "{{\"architectures\":[\"DFlash2DraftLfm3\"],\"model_type\":\"lfm3_dflash2_draft\",\"hidden_size\":{hs},\"num_hidden_layers\":2,\"num_attention_heads\":{nh},\"num_key_value_heads\":{nkv},\"head_dim\":{hd},\"intermediate_size\":{inter},\"rms_norm_eps\":1e-5,\"vocab_size\":{vocab},\"rope_theta\":10000.0,\"block_size\":8,\"mask_token_id\":{},\"target_layer_ids\":[{ids_str}],\"num_target_layers\":{num_target_layers},\"conv_kernel_size\":2,\"conv_group_size\":{conv_g},\"selector_rank\":{rank},\"selector_top_k\":{top_k},\"rope_is_neox_style\":false,\"sliding_window\":64,\"use_sliding_window\":true,\"sliding_window_non_causal\":true}}",
+        vocab - 1
+    );
+    std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+    let mut seed = seed_base;
+    let mut mk_f32 = |n: usize| -> Vec<u8> {
+        (0..n)
+            .flat_map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let v = ((seed >> 40) as f32 / ((1u32 << 24) as f32) - 0.5) * 0.25;
+                v.to_le_bytes()
+            })
+            .collect()
+    };
+    let ones = |n: usize| -> Vec<u8> { (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect() };
+
+    let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = vec![
+        ("fc.weight".into(), vec![hs, aux_dim], mk_f32(hs * aux_dim)),
+        ("hidden_norm.weight".into(), vec![hs], ones(hs)),
+        ("norm.weight".into(), vec![hs], ones(hs)),
+        ("candidate_selector.hidden_projection.weight".into(), vec![rank, hs], mk_f32(rank * hs)),
+        ("candidate_selector.predecessor_codebook".into(), vec![vocab, rank], mk_f32(vocab * rank)),
+        ("candidate_selector.successor_codebook".into(), vec![vocab, rank], mk_f32(vocab * rank)),
+    ];
+    for l in 0..2 {
+        tensors.push((format!("layers.{l}.input_layernorm.weight"), vec![hs], ones(hs)));
+        tensors.push((format!("layers.{l}.post_attention_layernorm.weight"), vec![hs], ones(hs)));
+        tensors.push((format!("layers.{l}.self_attn.q_proj.weight"), vec![q_dim, hs], mk_f32(q_dim * hs)));
+        tensors.push((format!("layers.{l}.self_attn.k_proj.weight"), vec![kv_dim, hs], mk_f32(kv_dim * hs)));
+        tensors.push((format!("layers.{l}.self_attn.v_proj.weight"), vec![kv_dim, hs], mk_f32(kv_dim * hs)));
+        tensors.push((format!("layers.{l}.self_attn.out_proj.weight"), vec![hs, q_dim], mk_f32(hs * q_dim)));
+        tensors.push((format!("layers.{l}.self_attn.q_layernorm.weight"), vec![hd], ones(hd)));
+        tensors.push((format!("layers.{l}.self_attn.k_layernorm.weight"), vec![hd], ones(hd)));
+        tensors.push((format!("layers.{l}.mlp.w1.weight"), vec![inter, hs], mk_f32(inter * hs)));
+        tensors.push((format!("layers.{l}.mlp.w3.weight"), vec![inter, hs], mk_f32(inter * hs)));
+        tensors.push((format!("layers.{l}.mlp.w2.weight"), vec![hs, inter], mk_f32(hs * inter)));
+        tensors.push((format!("layers.{l}.attention_conv.base_kernel"), vec![2, 2, hs], mk_f32(4 * hs)));
+        tensors.push((format!("layers.{l}.attention_conv.kernel_projection.weight"), vec![conv_rows, hs], mk_f32(conv_rows * hs)));
+        tensors.push((format!("layers.{l}.mlp_conv.base_kernel"), vec![2, 2, hs], mk_f32(4 * hs)));
+        tensors.push((format!("layers.{l}.mlp_conv.kernel_projection.weight"), vec![conv_rows, hs], mk_f32(conv_rows * hs)));
+    }
+    let mut hdr_entries = Vec::new();
+    let mut payload = Vec::new();
+    for (name, shape, data) in &tensors {
+        let s = payload.len();
+        payload.extend_from_slice(data);
+        let e = payload.len();
+        let ss = shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+        hdr_entries.push(format!("\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{ss}],\"data_offsets\":[{s},{e}]}}"));
+    }
+    let hdr = format!("{{{}}}", hdr_entries.join(","));
+    let mut bytes = Vec::with_capacity(8 + hdr.len() + payload.len());
+    bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(hdr.as_bytes());
+    bytes.extend_from_slice(&payload);
+    std::fs::write(dir.join("model.safetensors"), &bytes).unwrap();
+}
+
+#[test]
+fn dflash_abi_errors_pause_switch_and_handoff_state_roundtrip() {
+    use aegon_core::handoff::{HandoffState, KvStateHandoff};
+
+    let fx = SyntheticQwen35DraftFixture::build("dflash_unit");
+    let dflash_dir = tmp_file("dflash_unit_dflash2");
+    write_synthetic_dflash2_lfm3_dir(&dflash_dir, 32, 64, 2, 1, 16, 32, &[0, 2, 3], 4, 0xDF20_1111);
+
+    let dflash_missing_st = tmp_file("dflash_unit_missing_st");
+    std::fs::create_dir_all(&dflash_missing_st).unwrap();
+    std::fs::copy(dflash_dir.join("config.json"), dflash_missing_st.join("config.json")).unwrap();
+
+    let dflash_bad_hs = tmp_file("dflash_unit_bad_hs");
+    write_synthetic_dflash2_lfm3_dir(&dflash_bad_hs, 128, 128, 2, 1, 64, 32, &[0, 2, 3], 4, 0xDF20_2222);
+
+    let mut engine: *mut AegonEngine = std::ptr::null_mut();
+    let e_opts = AegonEngineOpts {
+        backend: AegonBackend::Cpu,
+        num_threads: 2,
+        dsp_lib_dir: std::ptr::null(),
+        vk_cache_path: std::ptr::null(),
+        max_context_len: 0,
+        speculative_mode: 0,
+    };
+    assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
+    let c_target = CString::new(fx.target_path.to_string_lossy().as_ref()).unwrap();
+    let mut model: *mut AegonModel = std::ptr::null_mut();
+    assert_eq!(unsafe { aegon_model_load(engine, c_target.as_ptr(), &mut model) }, AegonStatus::Ok);
+
+    let s_opts = AegonSessionOpts {
+        max_context_len: 128,
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        seed: 42,
+        speculative_mode: 0,
+    };
+    let mut base_s: *mut AegonSession = std::ptr::null_mut();
+    let mut spec_s: *mut AegonSession = std::ptr::null_mut();
+    let mut restore_s: *mut AegonSession = std::ptr::null_mut();
+    assert_eq!(unsafe { aegon_session_create(model, &s_opts, &mut base_s) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_session_create(model, &s_opts, &mut spec_s) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_session_create(model, &s_opts, &mut restore_s) }, AegonStatus::Ok);
+    unsafe {
+        (*base_s).speculative_enabled = false;
+        (*spec_s).speculative_enabled = true;
+        (*restore_s).speculative_enabled = false;
+    }
+
+    let c_dflash = CString::new(dflash_dir.to_string_lossy().as_ref()).unwrap();
+    let c_dspark = CString::new(fx.dspark_dir.to_string_lossy().as_ref()).unwrap();
+    let c_qwen = CString::new(fx.qwen_mtp_dir.to_string_lossy().as_ref()).unwrap();
+    let c_miss_st = CString::new(dflash_missing_st.to_string_lossy().as_ref()).unwrap();
+    let c_bad_hs = CString::new(dflash_bad_hs.to_string_lossy().as_ref()).unwrap();
+
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_miss_st.as_ptr()) }, AegonStatus::ErrIo);
+    let err_miss = unsafe { CStr::from_ptr(aegon_last_error()) }.to_string_lossy().into_owned();
+    assert!(
+        err_miss.contains(&dflash_missing_st.to_string_lossy().into_owned())
+            && err_miss.contains("model.safetensors"),
+        "expected dir + reason in error: {err_miss}"
+    );
+
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_bad_hs.as_ptr()) }, AegonStatus::ErrFormat);
+    let err_hs = unsafe { CStr::from_ptr(aegon_last_error()) }.to_string_lossy().into_owned();
+    assert!(
+        err_hs.contains(&dflash_bad_hs.to_string_lossy().into_owned())
+            && err_hs.contains("hidden_size"),
+        "expected dir + reason in error: {err_hs}"
+    );
+
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_dflash.as_ptr()) }, AegonStatus::Ok);
+    unsafe {
+        assert!((*spec_s).mtp_drafter.as_ref().is_some_and(|d| d.is_dflash()));
+        assert_eq!((*spec_s).dspark_tap_layers, vec![0, 2, 3]);
+        assert_eq!((*spec_s).spec_max_k, 7);
+        assert_eq!((*spec_s).spec_policy.cost_model(), DraftCostModel::FixedPass);
+        assert!((*spec_s).spec_policy.cold_start_guard());
+    }
+
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_bad_hs.as_ptr()) }, AegonStatus::ErrFormat);
+    unsafe {
+        assert!((*spec_s).mtp_drafter.as_ref().is_some_and(|d| d.is_dflash()));
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: vec![3, 2, 1, 0, 3],
+            disable_ngram: true,
+            corrupt_pos_pattern: vec![None, Some(0), Some(1), None, Some(2)],
+        });
+    }
+
+    let run_turn = |s: *mut AegonSession, prompt: &[i32], steps: usize| -> Vec<i32> {
+        assert_eq!(
+            unsafe { aegon_prefill(s, prompt.as_ptr(), prompt.len()) },
+            AegonStatus::Ok,
+            "prefill failed: {}",
+            unsafe { CStr::from_ptr(aegon_last_error()) }.to_string_lossy()
+        );
+        let mut out = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            let mut tok = -1i32;
+            assert_eq!(unsafe { aegon_decode_step(s, &mut tok) }, AegonStatus::Ok);
+            out.push(tok);
+        }
+        out
+    };
+
+    let p1 = [1i32, 2, 3, 4, 5, 6];
+    let p2 = [7i32, 8, 9, 10];
+    let b1 = run_turn(base_s, &p1, 10);
+    let s1 = run_turn(spec_s, &p1, 10);
+    assert_eq!(s1, b1, "DFlash Turn 1 mismatch");
+
+    let mut st_plain = HandoffState::default();
+    let mut st_spec = HandoffState::default();
+    unsafe {
+        if let SessionInner::Qwen35Cpu(ref mut inner) = (*base_s).inner {
+            inner.export_state(&mut st_plain).unwrap();
+        } else {
+            panic!("expected Qwen35Cpu");
+        }
+        if let SessionInner::Qwen35Cpu(ref mut inner) = (*spec_s).inner {
+            inner.export_state(&mut st_spec).unwrap();
+        } else {
+            panic!("expected Qwen35Cpu");
+        }
+    }
+    assert_eq!(st_spec.pos, st_plain.pos);
+    assert_eq!(st_spec.layers.len(), st_plain.layers.len());
+    unsafe {
+        if let SessionInner::Qwen35Cpu(ref mut inner) = (*restore_s).inner {
+            inner.import_state(&st_spec).unwrap();
+        }
+        (*restore_s).last_token = (*spec_s).last_token;
+    }
+
+    let mut cont_spec = Vec::new();
+    let mut cont_restore = Vec::new();
+    for _ in 0..6 {
+        let mut ts = -1i32;
+        let mut tr = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(restore_s, &mut tr) }, AegonStatus::Ok);
+        cont_spec.push(ts);
+        cont_restore.push(tr);
+    }
+    assert_eq!(cont_restore, cont_spec, "restored session state diverged from DFlash session");
+    for _ in 0..6 {
+        let mut tb = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+    }
+
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_dspark.as_ptr()) }, AegonStatus::ErrInvalidArg);
+    let b2 = run_turn(base_s, &p2, 8);
+    let s2 = run_turn(spec_s, &p2, 8);
+    assert_eq!(s2, b2, "DFlash Turn 2 mismatch");
+
+    unsafe {
+        aegon_session_reset(base_s);
+        aegon_session_reset(spec_s);
+    }
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_dspark.as_ptr()) }, AegonStatus::Ok);
+    unsafe { assert!((*spec_s).mtp_drafter.as_ref().is_some_and(|d| d.is_dspark())) };
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_qwen.as_ptr()) }, AegonStatus::Ok);
+    unsafe { assert!((*spec_s).mtp_drafter.as_ref().is_some_and(|d| d.is_qwen35())) };
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_dflash.as_ptr()) }, AegonStatus::Ok);
+    unsafe {
+        assert!((*spec_s).mtp_drafter.as_ref().is_some_and(|d| d.is_dflash()));
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: Vec::new(),
+            disable_ngram: true,
+            corrupt_pos_pattern: Vec::new(),
+        });
+        (*spec_s).spec_policy.record_plain(1.0);
+        for _ in 0..6 {
+            (*spec_s).spec_policy.record_mtp_verify(3, 10.0, 3, 10.0, 0, &[0.1, 0.1, 0.1], false);
+        }
+    }
+    let bp1 = run_turn(base_s, &p1, 8);
+    let sp1 = run_turn(spec_s, &p1, 8);
+    assert_eq!(sp1, bp1, "DFlash paused Turn 1 mismatch");
+    unsafe {
+        assert!((*spec_s).spec_policy.is_paused());
+        assert!(!(*spec_s).dspark_cpu_aux_buf.is_empty());
+    }
+    let bp2 = run_turn(base_s, &p2, 8);
+    let sp2 = run_turn(spec_s, &p2, 8);
+    assert_eq!(sp2, bp2, "DFlash paused Turn 2 mismatch");
+
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, std::ptr::null()) }, AegonStatus::Ok);
+    let mut b_tail = Vec::new();
+    let mut s_tail = Vec::new();
+    for _ in 0..4 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        b_tail.push(tb);
+        s_tail.push(ts);
+    }
+    assert_eq!(s_tail, b_tail, "mid-session detach continuation mismatch");
+
+    unsafe {
+        aegon_session_destroy(restore_s);
+        aegon_session_destroy(base_s);
+        aegon_session_destroy(spec_s);
+        aegon_model_free(model);
+        aegon_engine_destroy(engine);
+    }
+    let _ = std::fs::remove_dir_all(&dflash_dir);
+    let _ = std::fs::remove_dir_all(&dflash_missing_st);
+    let _ = std::fs::remove_dir_all(&dflash_bad_hs);
+}
+
+#[test]
+fn dflash_npu_deep_rollback_guard_and_turn_detach_recovery() {
+    use aegon_hexagon::dflash_dsp::DFlashRingGuard;
+
+    let mut ring = DFlashRingGuard::new(512, 544);
+    ring.record_ingest(600);
+    ring.record_draft(8);
+    assert!(ring.rollback(590));
+    assert!(!ring.needs_reingest());
+    assert!(ring.check_ready().is_ok());
+
+    ring.record_ingest(633);
+    assert!(!ring.rollback(600));
+    assert!(ring.needs_reingest());
+    assert!(ring.check_ready().is_err());
+
+    ring.reset();
+    assert!(!ring.needs_reingest());
+    assert!(ring.check_ready().is_ok());
+
+    let fx = SyntheticQwen35DraftFixture::build("dflash_deep_rb");
+    let dflash_dir = tmp_file("dflash_deep_rb_dir");
+    write_synthetic_dflash2_lfm3_dir(&dflash_dir, 32, 64, 2, 1, 16, 32, &[0, 2, 3], 4, 0xDF30_1111);
+
+    let mut engine: *mut AegonEngine = std::ptr::null_mut();
+    let e_opts = AegonEngineOpts {
+        backend: AegonBackend::Cpu,
+        num_threads: 2,
+        dsp_lib_dir: std::ptr::null(),
+        vk_cache_path: std::ptr::null(),
+        max_context_len: 128,
+        speculative_mode: AegonSpeculativeMode::Default as u32,
+    };
+    assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
+    let c_target = CString::new(fx.target_path.to_string_lossy().as_ref()).unwrap();
+    let mut model: *mut AegonModel = std::ptr::null_mut();
+    assert_eq!(unsafe { aegon_model_load(engine, c_target.as_ptr(), &mut model) }, AegonStatus::Ok);
+
+    let base_opts = AegonSessionOpts {
+        max_context_len: 128,
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        seed: 7,
+        speculative_mode: AegonSpeculativeMode::Off as u32,
+    };
+    let spec_opts = AegonSessionOpts {
+        speculative_mode: AegonSpeculativeMode::On as u32,
+        ..base_opts
+    };
+    let mut base_s: *mut AegonSession = std::ptr::null_mut();
+    let mut spec_s: *mut AegonSession = std::ptr::null_mut();
+    assert_eq!(unsafe { aegon_session_create(model, &base_opts, &mut base_s) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_session_create(model, &spec_opts, &mut spec_s) }, AegonStatus::Ok);
+    let c_dflash = CString::new(dflash_dir.to_string_lossy().as_ref()).unwrap();
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_dflash.as_ptr()) }, AegonStatus::Ok);
+
+    let p1 = [1i32, 2, 3, 4, 5, 6];
+    let p2 = [7i32, 8, 9, 10];
+    assert_eq!(unsafe { aegon_prefill(base_s, p1.as_ptr(), p1.len()) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_prefill(spec_s, p1.as_ptr(), p1.len()) }, AegonStatus::Ok);
+
+    unsafe {
+        pause_aux_drafter_for_session(&mut *spec_s).unwrap();
+        assert!((*spec_s).dspark_paused_for_session);
+        assert!((*spec_s).inner.verify_aux_hidden(0).is_empty());
+        assert!((*spec_s).dspark_cpu_aux_buf.is_empty());
+        assert!((*spec_s).mtp_drafter.as_ref().is_some_and(|d| d.is_dflash()));
+    }
+
+    let mut b1 = Vec::new();
+    let mut s1 = Vec::new();
+    for _ in 0..8 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        b1.push(tb);
+        s1.push(ts);
+    }
+    assert_eq!(s1, b1, "Turn 1 continuation after deep-rollback detach mismatch");
+
+    assert_eq!(unsafe { aegon_prefill(base_s, p2.as_ptr(), p2.len()) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_prefill(spec_s, p2.as_ptr(), p2.len()) }, AegonStatus::Ok);
+    let mut b2 = Vec::new();
+    let mut s2 = Vec::new();
+    for _ in 0..6 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        b2.push(tb);
+        s2.push(ts);
+    }
+    assert_eq!(s2, b2, "Turn 2 continuation while detached mismatch");
+
+    unsafe {
+        aegon_session_reset(base_s);
+        aegon_session_reset(spec_s);
+        assert!(!(*spec_s).dspark_paused_for_session);
+        assert_eq!((*spec_s).dspark_tap_layers, vec![0, 2, 3]);
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: vec![3],
+            disable_ngram: true,
+            corrupt_pos_pattern: Vec::new(),
+        });
+    }
+    assert_eq!(unsafe { aegon_prefill(base_s, p1.as_ptr(), p1.len()) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_prefill(spec_s, p1.as_ptr(), p1.len()) }, AegonStatus::Ok);
+    let mut br = Vec::new();
+    let mut sr = Vec::new();
+    for _ in 0..8 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        br.push(tb);
+        sr.push(ts);
+    }
+    assert_eq!(sr, br, "Post-reset drafting re-enable mismatch");
+    let mut st = AegonSpecStats::default();
+    assert_eq!(unsafe { aegon_session_get_spec_stats(spec_s, &mut st) }, AegonStatus::Ok);
+    assert!(st.mtp_rounds > 0, "expected DFlash drafting to resume after reset");
+
+    unsafe {
+        aegon_session_destroy(base_s);
+        aegon_session_destroy(spec_s);
+        aegon_model_free(model);
+        aegon_engine_destroy(engine);
+    }
+    let _ = std::fs::remove_dir_all(&dflash_dir);
+}
+
+#[cfg(target_os = "linux")]
+const HEX_HOST_FASTRPC_SHIM_C: &str = r#"
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <sys/mman.h>
+
+#include "aegon_dsp_skel.c"
+
+static void *xalloc_low32(size_t bytes) {
+    size_t sz = (bytes + 4095u) & ~(size_t)4095u;
+    if (sz == 0u) sz = 4096u;
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    uintptr_t u = (uintptr_t)p;
+    if (u == 0u || u + sz > (uintptr_t)0xFFFFFFFFu) {
+        munmap(p, sz);
+        return NULL;
+    }
+    memset(p, 0, sz);
+    return p;
+}
+
+static void xfree_low32(void *p, size_t bytes) {
+    size_t sz = (bytes + 4095u) & ~(size_t)4095u;
+    if (sz == 0u) sz = 4096u;
+    munmap(p, sz);
+}
+
+typedef struct {
+    void *ptr;
+    size_t size;
+} host_alloc_t;
+
+static pthread_mutex_t g_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
+static host_alloc_t g_allocs[2048];
+static size_t g_alloc_n = 0;
+
+void rpcmem_init(void) {}
+
+void *rpcmem_alloc2(int heapid, uint32_t flags, size_t size) {
+    (void)heapid; (void)flags;
+    size_t sz = (size + 4095u) & ~(size_t)4095u;
+    if (sz == 0) sz = 4096u;
+    void *p = xalloc_low32(sz);
+    pthread_mutex_lock(&g_alloc_mu);
+    if (g_alloc_n < 2048) {
+        g_allocs[g_alloc_n].ptr = p;
+        g_allocs[g_alloc_n].size = sz;
+        g_alloc_n++;
+    }
+    pthread_mutex_unlock(&g_alloc_mu);
+    return p;
+}
+
+void *rpcmem_alloc(int heapid, uint32_t flags, int size) {
+    return rpcmem_alloc2(heapid, flags, (size > 0) ? (size_t)size : 4096u);
+}
+
+void rpcmem_free(void *po) {
+    if (!po) return;
+    size_t sz = 0;
+    pthread_mutex_lock(&g_alloc_mu);
+    for (size_t i = 0; i < g_alloc_n; i++) {
+        if (g_allocs[i].ptr == po) {
+            sz = g_allocs[i].size;
+            g_allocs[i] = g_allocs[--g_alloc_n];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_alloc_mu);
+    if (sz > 0) xfree_low32(po, sz);
+}
+
+int rpcmem_to_fd(void *po) { return po ? 100 : -1; }
+
+int remote_mem_map(int domain, int fd, int flags, uint64_t vaddrin, size_t size, uint64_t *vaddrout) {
+    (void)domain; (void)flags; (void)size;
+    if (fd < 0 || !vaddrout || vaddrin == 0 || vaddrin > 0xFFFFFFFFULL) return -1;
+    *vaddrout = vaddrin;
+    return 0;
+}
+
+int remote_mem_unmap(int domain, uint64_t vaddr, size_t size) {
+    (void)domain; (void)vaddr; (void)size;
+    return 0;
+}
+
+int remote_session_control(uint32_t req, void *data, uint32_t datalen) {
+    (void)req; (void)data; (void)datalen;
+    return 0;
+}
+
+int remote_handle64_open(const char *uri, uint64_t *h) {
+    (void)uri;
+    if (!h) return -1;
+    *h = 1ULL;
+    return 0;
+}
+
+int remote_handle64_control(uint64_t h, uint32_t req, void *data, uint32_t datalen) {
+    (void)h; (void)req; (void)data; (void)datalen;
+    return 0;
+}
+
+int remote_handle64_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
+    return aegon_dsp_skel_handle_invoke(h, sc, pra);
+}
+
+int remote_handle64_close(uint64_t h) {
+    (void)h;
+    return 0;
+}
+"#;
+
+#[cfg(target_os = "linux")]
+fn write_synthetic_qwen35_hexagon_pack(path: &Path) {
+    use aegon_core::config::{ConvMixConfig, DenseLayerKind, Qwen35Config};
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    use aegon_core::quant::{
+        q4_row_stride_bytes, quantize_matrix_q4_g32, quantize_row_packed_q4_g32,
+    };
+
+    let (hs, inter, nh, nkv, hd, vocab, conv_k) = (256usize, 256usize, 4usize, 2usize, 64usize, 64usize, 3usize);
+    let layer_kinds = vec![
+        DenseLayerKind::ShortConv,
+        DenseLayerKind::FullAttn,
+        DenseLayerKind::ShortConv,
+        DenseLayerKind::FullAttn,
+    ];
+    let target_cfg = Qwen35Config {
+        vocab_size: vocab,
+        hidden_size: hs,
+        intermediate_size: inter,
+        num_hidden_layers: layer_kinds.len(),
+        num_attention_heads: nh,
+        num_key_value_heads: nkv,
+        head_dim: hd,
+        rotary_dim: hd,
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-5,
+        full_attention_interval: 1,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_v_heads: 0,
+        ssm_num_k_heads: 0,
+        ssm_inner_size: 0,
+        eos_token_ids: vec![0],
+        mrope_sections: [0, 0, 0],
+        tie_word_embeddings: false,
+        gated_attention: false,
+        qk_norm: true,
+        attention_scale: 1.0 / (hd as f32).sqrt(),
+        moe: None,
+        conv_mix: Some(ConvMixConfig {
+            layer_kinds: layer_kinds.clone(),
+            conv_kernel: conv_k,
+            sandwich_norm: false,
+            head_gate: false,
+            sliding_window: 0,
+            sliding_rope_theta: 0.0,
+        }),
+    };
+
+    let gen_f32 = |seed: &mut u64, n: usize, scale: f32| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                *seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((*seed >> 40) as f32 / ((1u32 << 24) as f32) - 0.5) * 2.0 * scale
+            })
+            .collect()
+    };
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let ones_bytes = |n: usize| -> Vec<u8> { (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect() };
+    let q4_mat = |seed: &mut u64, r: usize, c: usize| -> Vec<u8> {
+        let vals = gen_f32(seed, r * c, 0.12);
+        quantize_matrix_q4_g32(&vals, r, c)
+    };
+    let rowpacked = |seed: &mut u64, r: usize, c: usize| -> Vec<u8> {
+        let vals = gen_f32(seed, r * c, 0.25);
+        let rs = q4_row_stride_bytes(c);
+        let mut out = vec![0u8; r * rs];
+        for row in 0..r {
+            quantize_row_packed_q4_g32(
+                &vals[row * c..(row + 1) * c],
+                &mut out[row * rs..(row + 1) * rs],
+            );
+        }
+        out
+    };
+
+    let mut seed = 0xD4F0_9911u64;
+
+    let dummy_tok = AegonTokenizer {
+        vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+        token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+        merges: std::collections::HashMap::new(),
+        special_tokens: Vec::new(),
+        byte_tokens: [0; 256],
+        bos_id: 1,
+        eos_id: 0,
+        is_gpt2_byte_bpe: false,
+        add_bos_default: false,
+        pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelCl100kBase,
+    };
+
+    let q_dim = nh * hd;
+    let kv_dim = nkv * hd;
+    let mut wr = AegonWriter::create(
+        path,
+        ArchId::GqaDense,
+        &target_cfg.to_json_bytes(),
+        &dummy_tok.to_bytes(),
+    )
+    .unwrap();
+    wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, hs as u64], &rowpacked(&mut seed, vocab, hs)).unwrap();
+    wr.add_tensor("output.weight", DType::Q4G32, &[vocab as u64, hs as u64], &q4_mat(&mut seed, vocab, hs)).unwrap();
+    wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &ones_bytes(hs)).unwrap();
+    for (l, &k) in layer_kinds.iter().enumerate() {
+        wr.add_tensor(&format!("blk.{l}.attn_norm.weight"), DType::F32, &[hs as u64], &ones_bytes(hs)).unwrap();
+        wr.add_tensor(&format!("blk.{l}.post_attention_norm.weight"), DType::F32, &[hs as u64], &ones_bytes(hs)).unwrap();
+        if k == DenseLayerKind::ShortConv {
+            wr.add_tensor(&format!("blk.{l}.shortconv.in_proj.weight"), DType::Q4G32, &[(3 * hs) as u64, hs as u64], &q4_mat(&mut seed, 3 * hs, hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.shortconv.out_proj.weight"), DType::Q4G32, &[hs as u64, hs as u64], &q4_mat(&mut seed, hs, hs)).unwrap();
+            let conv_w = gen_f32(&mut seed, hs * conv_k, 0.15);
+            wr.add_tensor(&format!("blk.{l}.shortconv.conv.weight"), DType::F32, &[hs as u64, conv_k as u64], &f32_bytes(&conv_w)).unwrap();
+        } else {
+            wr.add_tensor(&format!("blk.{l}.attn_q.weight"), DType::Q4G32, &[q_dim as u64, hs as u64], &q4_mat(&mut seed, q_dim, hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_k.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], &q4_mat(&mut seed, kv_dim, hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_v.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], &q4_mat(&mut seed, kv_dim, hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_output.weight"), DType::Q4G32, &[hs as u64, q_dim as u64], &q4_mat(&mut seed, hs, q_dim)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_q_norm.weight"), DType::F32, &[hd as u64], &ones_bytes(hd)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.attn_k_norm.weight"), DType::F32, &[hd as u64], &ones_bytes(hd)).unwrap();
+        }
+        wr.add_tensor(&format!("blk.{l}.ffn_gate.weight"), DType::Q4G32, &[inter as u64, hs as u64], &q4_mat(&mut seed, inter, hs)).unwrap();
+        wr.add_tensor(&format!("blk.{l}.ffn_up.weight"), DType::Q4G32, &[inter as u64, hs as u64], &q4_mat(&mut seed, inter, hs)).unwrap();
+        wr.add_tensor(&format!("blk.{l}.ffn_down.weight"), DType::Q4G32, &[hs as u64, inter as u64], &q4_mat(&mut seed, hs, inter)).unwrap();
+    }
+    wr.finish().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn run_dflash_npu_emu_child(dsp_dir: &Path, model_path: &Path, dflash_a: &Path, dflash_b: &Path) {
+    use aegon_hexagon::dflash_dsp::DFLASH_MAX_INGEST;
+
+    let c_dsp = CString::new(dsp_dir.to_string_lossy().as_ref()).unwrap();
+    let mut engine: *mut AegonEngine = std::ptr::null_mut();
+    let max_ctx = 256u32;
+    let e_opts = AegonEngineOpts {
+        backend: AegonBackend::Hexagon,
+        num_threads: 2,
+        dsp_lib_dir: c_dsp.as_ptr(),
+        vk_cache_path: std::ptr::null(),
+        max_context_len: max_ctx,
+        speculative_mode: AegonSpeculativeMode::Default as u32,
+    };
+    assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
+    let c_target = CString::new(model_path.to_string_lossy().as_ref()).unwrap();
+    let mut model: *mut AegonModel = std::ptr::null_mut();
+    assert_eq!(unsafe { aegon_model_load(engine, c_target.as_ptr(), &mut model) }, AegonStatus::Ok);
+
+    let base_opts = AegonSessionOpts {
+        max_context_len: max_ctx,
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        seed: 7,
+        speculative_mode: AegonSpeculativeMode::Off as u32,
+    };
+    let spec_opts = AegonSessionOpts {
+        speculative_mode: AegonSpeculativeMode::On as u32,
+        ..base_opts
+    };
+    let mut base_s: *mut AegonSession = std::ptr::null_mut();
+    let mut spec_s: *mut AegonSession = std::ptr::null_mut();
+    assert_eq!(unsafe { aegon_session_create(model, &base_opts, &mut base_s) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_session_create(model, &spec_opts, &mut spec_s) }, AegonStatus::Ok);
+
+    let c_da = CString::new(dflash_a.to_string_lossy().as_ref()).unwrap();
+    let c_db = CString::new(dflash_b.to_string_lossy().as_ref()).unwrap();
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_da.as_ptr()) }, AegonStatus::Ok);
+
+    let npu_state = |s: *const AegonSession| -> (usize, usize, u64, u64, u64, usize) {
+        let sr = unsafe { &*s };
+        let Some(MtpSessionDrafter::DFlashNpu(d)) = sr.mtp_drafter.as_ref() else {
+            panic!("expected MtpSessionDrafter::DFlashNpu");
+        };
+        let c = d.counters();
+        let aux_dim = d.cfg.aux_dim();
+        let buf_rows = sr.dflash_npu_aux_buf.len() / aux_dim;
+        assert_eq!(sr.dflash_npu_aux_buf.len() % aux_dim, 0);
+        assert!(buf_rows <= DFLASH_MAX_INGEST, "buffer exceeded DFLASH_MAX_INGEST: {buf_rows}");
+        (d.ctx_len(), buf_rows, c.ingest_calls, c.ingest_tokens, c.draft_rounds, sr.inner.pos())
+    };
+
+    let p1 = [2i32, 3, 4, 5, 6, 7, 8, 9];
+    assert_eq!(unsafe { aegon_prefill(base_s, p1.as_ptr(), p1.len()) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_prefill(spec_s, p1.as_ptr(), p1.len()) }, AegonStatus::Ok);
+    let (ctx0, buf0, ing0, ing_toks0, dr0, pos0) = npu_state(spec_s);
+    assert_eq!(ctx0, p1.len());
+    assert_eq!(buf0, 0);
+    assert_eq!(pos0, p1.len());
+    assert_eq!(ing_toks0, p1.len() as u64);
+
+    unsafe {
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: Vec::new(),
+            disable_ngram: true,
+            corrupt_pos_pattern: Vec::new(),
+        });
+        (*spec_s).spec_policy.record_plain(4.0);
+        (*spec_s).spec_policy.record_plain(4.0);
+        for _ in 0..4 {
+            (*spec_s)
+                .spec_policy
+                .record_mtp_verify(3, 4.0, 3, 8.0, 0, &[0.1, 0.1, 0.1], false);
+        }
+    }
+    let mut b_toks = Vec::new();
+    let mut s_toks = Vec::new();
+    for step in 0..31 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        b_toks.push(tb);
+        s_toks.push(ts);
+        let (ctx, buf, ing, _, dr, pos) = npu_state(spec_s);
+        assert!(unsafe { (*spec_s).spec_policy.is_paused() }, "expected paused at step {step}");
+        assert!(
+            !unsafe { (*spec_s).dspark_paused_for_session },
+            "DFlashNpu must not set dspark_paused_for_session on policy pause"
+        );
+        assert_eq!(ing, ing0, "paused step {step} must not call drafter ingest");
+        assert_eq!(dr, dr0, "paused step {step} must not call drafter draft");
+        assert_eq!(buf, step + 1);
+        assert_eq!(ctx + buf, pos);
+    }
+    assert_eq!(s_toks, b_toks, "31 paused steps token mismatch");
+
+    let mut tb32 = -1i32;
+    let mut ts32 = -1i32;
+    assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb32) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts32) }, AegonStatus::Ok);
+    b_toks.push(tb32);
+    s_toks.push(ts32);
+    assert_eq!(s_toks, b_toks, "32-row block flush token mismatch");
+    let (ctx_32, buf_32, ing_32, ing_toks_32, dr_32, pos_32) = npu_state(spec_s);
+    assert_eq!(ing_32, ing0 + 1, "reaching 32 buffered rows must trigger exactly 1 batched ingest");
+    assert_eq!(ing_toks_32, (p1.len() + DFLASH_MAX_INGEST) as u64);
+    assert_eq!(buf_32, 0);
+    assert_eq!(ctx_32, pos_32);
+    assert_eq!(dr_32, dr0);
+
+    let mut woke = false;
+    for step in 0..40 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        b_toks.push(tb);
+        s_toks.push(ts);
+        let (ctx, buf, ing, _, dr, pos) = npu_state(spec_s);
+        assert_eq!(ctx + buf, pos);
+        if dr > dr_32 {
+            woke = true;
+            break;
+        }
+        if step < 31 {
+            assert_eq!(ing, ing_32, "paused step after 32-row flush must not call ingest");
+        }
+    }
+    assert!(woke, "expected organic mid-turn wakeup probe after policy pause on DFlashNpu");
+    assert_eq!(s_toks, b_toks, "mid-turn wakeup recovery token mismatch");
+
+    unsafe {
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: vec![3, 2],
+            disable_ngram: true,
+            corrupt_pos_pattern: vec![Some(1), Some(0)],
+        });
+    }
+    for _ in 0..10 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        b_toks.push(tb);
+        s_toks.push(ts);
+    }
+    assert_eq!(s_toks, b_toks, "partial acceptance MTP mismatch");
+    let (ctx_pa, buf_pa, _, _, _, pos_pa) = npu_state(spec_s);
+    assert_eq!(ctx_pa + buf_pa, pos_pa);
+
+    unsafe {
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: vec![0],
+            disable_ngram: true,
+            corrupt_pos_pattern: Vec::new(),
+        });
+    }
+    while npu_state(spec_s).1 < DFLASH_MAX_INGEST - 1 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        assert_eq!(ts, tb, "pre-ngram paused fill mismatch");
+        b_toks.push(tb);
+        s_toks.push(ts);
+    }
+    let mut b_ng = Vec::new();
+    for _ in 0..3 {
+        let mut tb = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        b_ng.push(tb);
+        b_toks.push(tb);
+    }
+    let bad_tok = ((b_ng[2] as u32) + 1) % 64;
+    let last_tok_now = unsafe { (*spec_s).last_token.unwrap() };
+    unsafe {
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: vec![0],
+            disable_ngram: false,
+            corrupt_pos_pattern: Vec::new(),
+        });
+        let seed_ng = [
+            last_tok_now,
+            b_ng[0] as u32,
+            b_ng[1] as u32,
+            bad_tok,
+            last_tok_now,
+            b_ng[0] as u32,
+            b_ng[1] as u32,
+            bad_tok,
+        ];
+        (*spec_s).drafter.extend_tokens(&seed_ng);
+        (*spec_s).drafter.push_token(last_tok_now);
+    }
+    let ng_before = unsafe { (*spec_s).spec_stats.ngram_rounds };
+    let ing_before_ng = npu_state(spec_s).2;
+    let mut s_ng = Vec::new();
+    for _ in 0..3 {
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        s_ng.push(ts);
+        s_toks.push(ts);
+    }
+    assert_eq!(s_ng, b_ng, "n-gram partial-acceptance buffered overflow mismatch");
+    let ng_after = unsafe { (*spec_s).spec_stats.ngram_rounds };
+    let (ctx_ng, buf_ng, ing_ng, _, _, pos_ng) = npu_state(spec_s);
+    assert!(ng_after > ng_before, "expected n-gram round to fire while paused/buffered");
+    assert_eq!(ing_ng, ing_before_ng + 1, "31 buffered + 3 kept must pre-flush 31 rows once");
+    assert_eq!(buf_ng, 3, "only the 3 kept n-gram rows must remain buffered");
+    assert_eq!(ctx_ng + buf_ng, pos_ng);
+
+    unsafe {
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: vec![0],
+            disable_ngram: true,
+            corrupt_pos_pattern: Vec::new(),
+        });
+    }
+    let repeat_p = [2i32, 3, 4, 5, 6];
+    assert_eq!(unsafe { aegon_prefill(base_s, repeat_p.as_ptr(), repeat_p.len()) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_prefill(spec_s, repeat_p.as_ptr(), repeat_p.len()) }, AegonStatus::Ok);
+    let (ctx_t2, buf_t2, _, _, _, pos_t2) = npu_state(spec_s);
+    assert_eq!(buf_t2, 0, "new turn prefill must flush buffered rows");
+    assert_eq!(ctx_t2, pos_t2);
+
+    for _ in 0..6 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        b_toks.push(tb);
+        s_toks.push(ts);
+    }
+    assert_eq!(s_toks, b_toks, "turn 2 decode after paused turn 1 mismatch");
+    let (ctx_pre_fail, buf_pre_fail, _, _, _, pos_pre_fail) = npu_state(spec_s);
+    assert!(buf_pre_fail > 0);
+    assert_eq!(ctx_pre_fail + buf_pre_fail, pos_pre_fail);
+
+    let huge_prompt = vec![3i32; max_ctx as usize];
+    assert_eq!(
+        unsafe { aegon_prefill(spec_s, huge_prompt.as_ptr(), huge_prompt.len()) },
+        AegonStatus::ErrContextFull
+    );
+    let (ctx_after_fail, buf_after_fail, _, _, _, pos_after_fail) = npu_state(spec_s);
+    assert_eq!(pos_after_fail, pos_pre_fail);
+    assert_eq!(buf_after_fail, 0);
+    assert_eq!(ctx_after_fail, pos_pre_fail);
+
+    unsafe {
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: vec![3],
+            disable_ngram: true,
+            corrupt_pos_pattern: Vec::new(),
+        });
+    }
+    let dr_before_t2_rec = npu_state(spec_s).4;
+    let mut tb = -1i32;
+    let mut ts = -1i32;
+    assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+    assert_eq!(ts, tb, "post-failed-prefill recovery token mismatch");
+    assert!(npu_state(spec_s).4 > dr_before_t2_rec);
+
+    unsafe {
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: vec![0],
+            disable_ngram: true,
+            corrupt_pos_pattern: Vec::new(),
+        });
+    }
+    while unsafe { (*base_s).inner.pos() } < max_ctx as usize {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        assert_eq!(ts, tb, "decode-to-context-full mismatch");
+    }
+    let (ctx_full, buf_full, _, _, _, pos_full) = npu_state(spec_s);
+    assert_eq!(pos_full, max_ctx as usize);
+    assert_eq!(ctx_full + buf_full, max_ctx as usize);
+    let mut ts_over = -1i32;
+    assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts_over) }, AegonStatus::ErrContextFull);
+    let (ctx_over, buf_over, _, _, _, pos_over) = npu_state(spec_s);
+    assert_eq!(pos_over, max_ctx as usize);
+    assert_eq!(ctx_over + buf_over, max_ctx as usize);
+
+    unsafe {
+        aegon_session_reset(base_s);
+        aegon_session_reset(spec_s);
+    }
+    let (ctx_rst, buf_rst, _, _, _, pos_rst) = npu_state(spec_s);
+    assert_eq!(ctx_rst, 0);
+    assert_eq!(buf_rst, 0);
+    assert_eq!(pos_rst, 0);
+    assert!(!unsafe { (*spec_s).dspark_paused_for_session });
+
+    assert_eq!(unsafe { aegon_prefill(base_s, p1.as_ptr(), p1.len()) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_prefill(spec_s, p1.as_ptr(), p1.len()) }, AegonStatus::Ok);
+    for _ in 0..4 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        assert_eq!(ts, tb, "post-reset decode mismatch");
+    }
+    assert!(npu_state(spec_s).1 > 0);
+    assert!(unsafe { (*spec_s).spec_policy.cold_start_guard() });
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, std::ptr::null()) }, AegonStatus::Ok);
+    assert!(unsafe { (*spec_s).dflash_npu_aux_buf.is_empty() });
+    assert!(!unsafe { (*spec_s).spec_policy.cold_start_guard() });
+
+    unsafe {
+        aegon_session_reset(base_s);
+        aegon_session_reset(spec_s);
+    }
+    assert_eq!(unsafe { aegon_session_set_draft_model(spec_s, c_db.as_ptr()) }, AegonStatus::Ok);
+    assert!(unsafe { (*spec_s).spec_policy.cold_start_guard() });
+    unsafe {
+        (*spec_s).test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: vec![2],
+            disable_ngram: true,
+            corrupt_pos_pattern: Vec::new(),
+        });
+    }
+    assert_eq!(unsafe { aegon_prefill(base_s, p1.as_ptr(), p1.len()) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_prefill(spec_s, p1.as_ptr(), p1.len()) }, AegonStatus::Ok);
+    for _ in 0..8 {
+        let mut tb = -1i32;
+        let mut ts = -1i32;
+        assert_eq!(unsafe { aegon_decode_step(base_s, &mut tb) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_decode_step(spec_s, &mut ts) }, AegonStatus::Ok);
+        assert_eq!(ts, tb, "post-drafter-swap decode mismatch");
+    }
+    assert!(npu_state(spec_s).4 > 0);
+
+    unsafe {
+        aegon_session_destroy(base_s);
+        aegon_session_destroy(spec_s);
+        aegon_model_free(model);
+        aegon_engine_destroy(engine);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dflash_npu_recoverable_pause_and_edge_cases_on_host_emulator() {
+    if let Ok(dsp_dir) = std::env::var("AEGON_DFLASH_NPU_EMU_DSP_DIR") {
+        let model_path = PathBuf::from(std::env::var("AEGON_DFLASH_NPU_EMU_MODEL").unwrap());
+        let dflash_a = PathBuf::from(std::env::var("AEGON_DFLASH_NPU_EMU_DA").unwrap());
+        let dflash_b = PathBuf::from(std::env::var("AEGON_DFLASH_NPU_EMU_DB").unwrap());
+        run_dflash_npu_emu_child(Path::new(&dsp_dir), &model_path, &dflash_a, &dflash_b);
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dsp_dir = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("dsp/aegon_dsp");
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir().join(format!("aegon_dflash_npu_emu_{pid}"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let shim_c = tmp_dir.join("host_fastrpc_shim.c");
+    let shim_so = tmp_dir.join("libcdsprpc.so");
+    std::fs::write(&shim_c, HEX_HOST_FASTRPC_SHIM_C).unwrap();
+    let status = std::process::Command::new("cc")
+        .args([
+            "-O0",
+            "-fPIC",
+            "-shared",
+            "-Wno-unused-function",
+            "-Wno-psabi",
+            "-I",
+        ])
+        .arg(&dsp_dir)
+        .arg(&shim_c)
+        .arg("-o")
+        .arg(&shim_so)
+        .args(["-lpthread", "-lm"])
+        .status()
+        .expect("compile host FastRPC emulator shim");
+    assert!(status.success(), "compiling host FastRPC emulator shim failed");
+
+    let model_path = tmp_dir.join("synth_qwen35_hex.aegon");
+    write_synthetic_qwen35_hexagon_pack(&model_path);
+    let dflash_a = tmp_dir.join("dflash_a");
+    let dflash_b = tmp_dir.join("dflash_b");
+    write_synthetic_dflash2_lfm3_dir(&dflash_a, 256, 256, 4, 2, 64, 64, &[0, 2, 3], 4, 0xDF40_1111);
+    write_synthetic_dflash2_lfm3_dir(&dflash_b, 256, 256, 4, 2, 64, 64, &[0, 2, 3], 4, 0xDF40_2222);
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let out = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "tests::dflash_npu_recoverable_pause_and_edge_cases_on_host_emulator",
+            "--nocapture",
+        ])
+        .env("LD_LIBRARY_PATH", &tmp_dir)
+        .env("AEGON_MTP_DEVICE", "npu")
+        .env("AEGON_DFLASH_NPU_EMU_DSP_DIR", &tmp_dir)
+        .env("AEGON_DFLASH_NPU_EMU_MODEL", &model_path)
+        .env("AEGON_DFLASH_NPU_EMU_DA", &dflash_a)
+        .env("AEGON_DFLASH_NPU_EMU_DB", &dflash_b)
+        .output()
+        .expect("run host HVX emulator child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        out.status.success(),
+        "DFlash NPU host emulator child failed (rc={:?}):\nstderr:\n{stderr}\nstdout:\n{stdout}",
+        out.status.code()
+    );
 }

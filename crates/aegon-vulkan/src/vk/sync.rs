@@ -443,7 +443,7 @@ impl VkContext {
             op = "gemm_f32";
             r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
             push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
-        } else if p == self.p_q3g32_moe_gemm.pipeline
+        } else if (p == self.p_q3g32_moe_gemm.pipeline || p == self.p_q3g32_gemm_exact.pipeline)
             && cast_push(std::mem::size_of::<crate::ops::Q3g32GemmPush>())
         {
             let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q3g32GemmPush) };
@@ -538,12 +538,20 @@ impl VkContext {
             }
             push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
         } else if ((in_arr5(&self.p_q4_verify_gemm_glu) && self.verify_kernel == VerifyKernel::Cur)
+            || p == self.p_q4_gemm_glu_exact.pipeline
             || p == self.p_q2g32_verify_gemm_glu.pipeline
             || p == self.p_q2g64_verify_gemm_glu.pipeline)
             && cast_push(std::mem::size_of::<crate::ops::VerifyGemmGluPush>())
         {
             let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::VerifyGemmGluPush) };
             op = "verify_gemm_glu";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
+            push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if p == self.p_q3g32_gemm_glu_exact.pipeline
+            && cast_push(std::mem::size_of::<crate::ops::Q3VerifyGemmGluPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q3VerifyGemmGluPush) };
+            op = "q3_gemm_glu_exact";
             r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
             push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
         } else if p == self.p_qknorm_rope_q8.pipeline && cast_push(std::mem::size_of::<crate::ops::QkNormRopeQ8Push>()) {

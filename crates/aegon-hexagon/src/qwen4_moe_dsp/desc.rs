@@ -182,6 +182,41 @@ pub(super) const Q4_DBG_STAGE_NAMES: [&str; 7] = [
     "post_moe_h",
 ];
 
+pub(super) const Q4P_FLAG_SNAP_REPLAY: u32 = 1 << 11;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(super) struct Qwen4DnReplayHdr {
+    pub(super) state_dsp_va: u32,
+    pub(super) snap_dsp_va: u32,
+    pub(super) keep_tokens: u32,
+    pub(super) num_layers: u32,
+    pub(super) n_kh: u32,
+    pub(super) n_vh: u32,
+    pub(super) d_k: u32,
+    pub(super) inner: u32,
+    pub(super) eps: f32,
+    pub(super) _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct Qwen4DnReplayEntry {
+    pub(super) slab_dsp_va: u32,
+    pub(super) ssm_conv1d_off: u32,
+    pub(super) ssm_a_off: u32,
+    pub(super) ssm_dt_bias_off: u32,
+    pub(super) ssm_norm_off: u32,
+    pub(super) state_conv_off: u32,
+    pub(super) state_s_off: u32,
+    pub(super) snap_conv_off: u32,
+    pub(super) snap_s_off: u32,
+    pub(super) snap_inputs_off: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Qwen4DnReplayHdr>() == 40);
+const _: () = assert!(std::mem::size_of::<Qwen4DnReplayEntry>() == 40);
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Qwen4RestoreEntry {

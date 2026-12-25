@@ -12,6 +12,9 @@ static int op_mtp_dispatch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         case DSPARK_SUBOP_INGEST:
         case DSPARK_SUBOP_DRAFT:
             return op_dspark(pra, n_in, n_out);
+        case DFLASH_SUBOP_INGEST:
+        case DFLASH_SUBOP_DRAFT:
+            return op_dflash(pra, n_in, n_out);
         default:
             return -2;
     }

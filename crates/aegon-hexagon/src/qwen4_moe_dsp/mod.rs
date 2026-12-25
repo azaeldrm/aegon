@@ -1,7 +1,9 @@
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aegon_core::config::Qwen4MoeConfig;
+use aegon_core::dspark::{AuxHiddenChunk, AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink};
 use aegon_core::format::{DATA_ALIGN, ExpertDType, align_up};
 use aegon_core::handoff::{
     HandoffState, KvFormat, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
@@ -30,6 +32,7 @@ use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
+use crate::qwen35_dsp::{AegonAuxTapCfg, AuxTapOwnerTracker};
 use crate::step_link::{METHOD_STEP_LINK_SERVE, ROUTE_BYTES, STEP_BYTES, StepLink, StepLinkMem, cache_write_back};
 use crate::{
     HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32, MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat,
@@ -61,6 +64,7 @@ pub use expert_cache::*;
 pub use model::*;
 pub use budget::*;
 pub use ple::*;
+pub use prefill::Qwen4VerifyStats;
 pub use session::*;
 
 const LAYERS_PER_SLAB: usize = 8;
@@ -71,7 +75,9 @@ const Q4_PREFILL_L2_BYTES: usize = 4096 * 1024;
 const Q4_PREFILL_CANONICAL_L2_BYTES: usize = 5888 * 1024;
 const Q4P_OFF_SCRATCH: usize = 1700 * 1024;
 pub(crate) const Q4_PREFILL_MISS_CHUNK: usize = 11;
-pub(crate) const MAX_VERIFY_BATCH: usize = 4;
+pub(crate) const DEFAULT_VERIFY_BATCH: usize = 4;
+pub(crate) const MAX_VERIFY_BATCH: usize = 8;
+pub(crate) const AEGON_AUX_TAP_MAX_LAYERS: usize = 8;
 const MAX_RESTORE_ENTRIES: usize = 64;
 pub(crate) const MAX_BATCH_LOOKAHEAD_EXPERTS: usize = 24;
 

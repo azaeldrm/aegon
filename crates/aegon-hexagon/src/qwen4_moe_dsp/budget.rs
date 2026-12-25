@@ -286,16 +286,37 @@ fn qwen4_moe_static_weight_breakdown(
     })
 }
 
-pub fn max_hexagon_ctx(
+#[inline]
+pub(crate) fn snap_bytes_for_batch(
+    snap_base_bytes: usize,
+    n_recurrent: usize,
+    snap_input_row_bytes: usize,
+    verify_batch: usize,
+) -> u64 {
+    let rows = verify_batch.saturating_sub(1).min(MAX_VERIFY_BATCH - 1);
+    if rows == 0 || snap_base_bytes == 0 || n_recurrent == 0 {
+        0
+    } else {
+        let total = (snap_base_bytes as u64).saturating_add(
+            (n_recurrent as u64)
+                .saturating_mul(rows as u64)
+                .saturating_mul(snap_input_row_bytes as u64),
+        );
+        align_up(total, 4096)
+    }
+}
+
+pub fn max_hexagon_ctx_for_verify(
     weights: &WeightSource,
     fmt: KvFormat,
     drafter_reserve_bytes: u64,
+    verify_batch: usize,
 ) -> Result<usize, String> {
     let cfg = weights.load_qwen4_moe_config()?;
     validate_qwen4_moe_hexagon_config(&cfg)?;
     let wb = qwen4_moe_static_weight_breakdown(weights, &cfg)?;
-    let spec_on = hex_speculative_enabled();
-    let va_reserve = compute_dsp_dynamic_va_reserve(&cfg, spec_on) as u64;
+    let eff_batch = verify_batch.clamp(1, MAX_VERIFY_BATCH);
+    let va_reserve = compute_dsp_dynamic_va_reserve_batch(&cfg, eff_batch) as u64;
     let step_link_bytes = align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096);
     let fixed_bytes = wb
         .trunk_plus_lm_bytes
@@ -306,16 +327,33 @@ pub fn max_hexagon_ctx(
     let ceiling = max_ctx_ceiling(weights, fmt);
     Ok(binary_search_max_ctx(ceiling, |ctx| {
         let state_snap = build_state_and_snap_layout(&cfg, ctx, fmt);
-        let snap_bytes = if spec_on && state_snap.snap_step_stride > 0 {
-            align_up((3 * state_snap.snap_step_stride) as u64, 4096)
-        } else {
-            0
-        };
+        let snap_bytes = snap_bytes_for_batch(
+            state_snap.snap_step_stride,
+            state_snap.n_recurrent,
+            state_snap.snap_input_row_bytes,
+            eff_batch,
+        );
         fixed_bytes
             .saturating_add(state_snap.state_total_bytes as u64)
             .saturating_add(snap_bytes)
             <= HEXAGON_MAX_MAPPED_RPCMEM_BYTES
     }))
+}
+
+pub fn max_hexagon_ctx(
+    weights: &WeightSource,
+    fmt: KvFormat,
+    drafter_reserve_bytes: u64,
+) -> Result<usize, String> {
+    let spec_on = hex_speculative_enabled();
+    let verify_batch = if !spec_on {
+        1
+    } else if drafter_reserve_bytes > 0 {
+        MAX_VERIFY_BATCH
+    } else {
+        DEFAULT_VERIFY_BATCH
+    };
+    max_hexagon_ctx_for_verify(weights, fmt, drafter_reserve_bytes, verify_batch)
 }
 
 pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usize, String> {
@@ -328,10 +366,11 @@ pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usiz
     max_hexagon_ctx(weights, fmt, 0)
 }
 
-pub fn estimate_qwen4_moe_expert_slots(
+pub fn estimate_qwen4_moe_expert_slots_for_verify(
     weights: &WeightSource,
     max_ctx: usize,
     fmt: KvFormat,
+    verify_batch: usize,
 ) -> Result<(usize, usize, usize), String> {
     let cfg = weights.load_qwen4_moe_config()?;
     validate_qwen4_moe_hexagon_config(&cfg)?;
@@ -339,15 +378,16 @@ pub fn estimate_qwen4_moe_expert_slots(
     if wb.slot_stride == 0 {
         return Ok((0, wb.total_model_experts, 0));
     }
-    let spec_on = hex_speculative_enabled();
+    let eff_batch = verify_batch.clamp(1, MAX_VERIFY_BATCH);
     let state_snap = build_state_and_snap_layout(&cfg, max_ctx, fmt);
-    let snap_bytes = if spec_on && state_snap.snap_step_stride > 0 {
-        align_up((3 * state_snap.snap_step_stride) as u64, 4096)
-    } else {
-        0
-    };
+    let snap_bytes = snap_bytes_for_batch(
+        state_snap.snap_step_stride,
+        state_snap.n_recurrent,
+        state_snap.snap_input_row_bytes,
+        eff_batch,
+    );
     let step_link_bytes = align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096);
-    let va_reserve = compute_dsp_dynamic_va_reserve(&cfg, spec_on) as u64;
+    let va_reserve = compute_dsp_dynamic_va_reserve_batch(&cfg, eff_batch) as u64;
     let used = wb
         .trunk_plus_lm_bytes
         .saturating_add(state_snap.state_total_bytes as u64)
@@ -366,24 +406,40 @@ pub fn estimate_qwen4_moe_expert_slots(
     Ok((slots, wb.total_model_experts, wb.slot_stride as usize))
 }
 
-pub fn planned_qwen4_moe_hexagon_bytes_with_format(
+pub fn estimate_qwen4_moe_expert_slots(
     weights: &WeightSource,
     max_ctx: usize,
     fmt: KvFormat,
+) -> Result<(usize, usize, usize), String> {
+    let verify_batch = if hex_speculative_enabled() {
+        DEFAULT_VERIFY_BATCH
+    } else {
+        1
+    };
+    estimate_qwen4_moe_expert_slots_for_verify(weights, max_ctx, fmt, verify_batch)
+}
+
+pub fn planned_qwen4_moe_hexagon_bytes_for_verify(
+    weights: &WeightSource,
+    max_ctx: usize,
+    fmt: KvFormat,
+    verify_batch: usize,
 ) -> Result<u64, String> {
     let cfg = weights.load_qwen4_moe_config()?;
     let wb = qwen4_moe_static_weight_breakdown(weights, &cfg)?;
-    let spec_on = hex_speculative_enabled();
+    let eff_batch = verify_batch.clamp(1, MAX_VERIFY_BATCH);
     let state_snap = build_state_and_snap_layout(&cfg, max_ctx, fmt);
     let mut static_total = wb
         .trunk_plus_lm_bytes
-        .saturating_add(state_snap.state_total_bytes as u64);
-    if spec_on && state_snap.snap_step_stride > 0 {
-        static_total = static_total
-            .saturating_add(align_up((3 * state_snap.snap_step_stride) as u64, 4096));
-    }
+        .saturating_add(state_snap.state_total_bytes as u64)
+        .saturating_add(snap_bytes_for_batch(
+            state_snap.snap_step_stride,
+            state_snap.n_recurrent,
+            state_snap.snap_input_row_bytes,
+            eff_batch,
+        ));
     static_total = static_total.saturating_add(align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096));
-    let va_reserve = compute_dsp_dynamic_va_reserve(&cfg, spec_on) as u64;
+    let va_reserve = compute_dsp_dynamic_va_reserve_batch(&cfg, eff_batch) as u64;
 
     let cache_bytes = if wb.max_expert_bytes > 0 {
         let va_rem = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
@@ -426,4 +482,17 @@ pub fn planned_qwen4_moe_hexagon_bytes_with_format(
     };
 
     Ok(static_total.saturating_add(cache_bytes))
+}
+
+pub fn planned_qwen4_moe_hexagon_bytes_with_format(
+    weights: &WeightSource,
+    max_ctx: usize,
+    fmt: KvFormat,
+) -> Result<u64, String> {
+    let verify_batch = if hex_speculative_enabled() {
+        DEFAULT_VERIFY_BATCH
+    } else {
+        1
+    };
+    planned_qwen4_moe_hexagon_bytes_for_verify(weights, max_ctx, fmt, verify_batch)
 }

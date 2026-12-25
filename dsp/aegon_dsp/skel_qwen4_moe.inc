@@ -1,3 +1,5 @@
+static uint32_t g_q4_cur_std_res = 0u;
+
 static inline uint32_t qwen4_kv_fmt_from_flags(uint32_t lflags) {
     if (lflags & Q4_LAYER_FLAG_KV_Q8) return KV_FMT_Q8;
     if (lflags & Q4_LAYER_FLAG_KV_FP16) return KV_FMT_F16;
@@ -375,6 +377,7 @@ static void run_qwen4_trunk_inplace(
     uint32_t no_shexp_gate = (lflags & Q4_LAYER_FLAG_NO_SHEXP_GATE) != 0u;
     uint32_t is_shortconv = (lflags & Q4_LAYER_FLAG_SHORTCONV) != 0u;
     g_q4_cur_layer_idx = L->layer_idx;
+    g_q4_cur_std_res = std_res;
     float eps = L->rms_norm_eps;
     float attn_scale = (L->attention_scale > 0.0f) ? L->attention_scale : (1.0f / dsp_sqrtf((float)hd));
     const float *cos_t = aux + 0;
@@ -415,6 +418,7 @@ static void run_qwen4_trunk_inplace(
             hc_norm_buf, down_buf, hc_up_buf,
             g_q4_mixed_in, attn_inj
         );
+        aegon_aux_tap_record_b1(g_q4_cur_layer_idx, g_q4_mixed_in, hs);
     }
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 0u, g_q4_mixed_in, hs);
@@ -818,7 +822,9 @@ static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_
         g_q4_shexp_out, g_q4_exp_out[0], g_q4_exp_w, total_top_k,
         g_q4_ffn_inj, g_q4_h_streams, hs, hc
     );
-    aegon_aux_tap_record_b1(g_q4_cur_layer_idx, g_q4_h_streams, hs);
+    if (g_q4_cur_std_res) {
+        aegon_aux_tap_record_b1(g_q4_cur_layer_idx, g_q4_h_streams, hs);
+    }
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 6u, g_q4_h_streams, hc * hs);
         g_q4_dbg_layer++;

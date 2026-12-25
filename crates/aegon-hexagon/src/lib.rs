@@ -1,3 +1,4 @@
+pub mod dflash_dsp;
 pub mod dory2_dsp;
 pub mod dspark_dsp;
 pub mod fastrpc;
@@ -12,6 +13,7 @@ pub mod step_link;
 #[cfg(test)]
 mod qwen35_moe_det_tests;
 
+pub use dflash_dsp::{DFlashHexagonConfig, DFlashHexagonDrafter};
 pub use dspark_dsp::{DSparkHexagonConfig, DSparkHexagonDrafter};
 pub use fastrpc::rpcmem_alloc_count;
 pub use gemma4_dsp::MtpKvSlots;

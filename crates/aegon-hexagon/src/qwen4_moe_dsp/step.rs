@@ -315,7 +315,7 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    fn collapse_output_hc_single(
+    pub(super) fn collapse_output_hc_single(
         &mut self,
         model: &Qwen4MoeHexagonModel,
         h_streams: &[f32],
@@ -604,6 +604,7 @@ impl Qwen4MoeHexagonSession {
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.ensure_aux_tap_active()?;
         let _ = self.expert_cache.maybe_check_t2_pressure(self.pinned_bytes());
         let t_step = moe_prof::start();
         let model = Arc::clone(&self.model);
@@ -879,13 +880,38 @@ impl Qwen4MoeHexagonSession {
                 self.expert_cache.slot_count()
             );
         }
+        if !self.aux_hidden_layers.is_empty() {
+            self.pause_step_link()?;
+            self.aux_tap_rows = 1;
+            self.aux_tap_host_synced.set(false);
+        }
         if !compute_logits {
+            if self.aux_final_slot.is_some() {
+                let h_tmp = std::mem::take(&mut self.h_streams);
+                let mut m_tmp = std::mem::take(&mut self.mixed_in);
+                let collapse_res = self.collapse_output_hc_single(&model, &h_tmp, &mut m_tmp);
+                let write_res = if collapse_res.is_ok() {
+                    self.write_final_aux_tap_rows(&m_tmp, 1)
+                } else {
+                    Ok(())
+                };
+                self.h_streams = h_tmp;
+                self.mixed_in = m_tmp;
+                collapse_res?;
+                write_res?;
+            }
             self.logits_valid = false;
             return Ok(());
         }
 
         let t = moe_prof::start();
         let res = self.compute_final_logits(&model);
+        if res.is_ok() && self.aux_final_slot.is_some() {
+            let m_tmp = std::mem::take(&mut self.mixed_in);
+            let wres = self.write_final_aux_tap_rows(&m_tmp, 1);
+            self.mixed_in = m_tmp;
+            wres?;
+        }
         if res.is_ok() && (self.profile || self.logits_hash_enabled) {
             self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
             self.logits_hash_steps += 1;

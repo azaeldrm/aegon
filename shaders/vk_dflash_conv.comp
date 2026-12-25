@@ -1,0 +1,43 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { float slab[]; };
+layout(std430, set = 0, binding = 1) buffer ActBuf         { float act[]; };
+
+layout(push_constant) uniform Push {
+    uint hs;
+    uint group_size;
+    uint block_rows;
+    uint mode;
+    uint in_off;
+    uint d_off;
+    uint out_off;
+    uint base_off;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (i >= pc.hs || m >= pc.block_rows) return;
+
+    uint ng = pc.hs / pc.group_size;
+    uint g = i / pc.group_size;
+    uint side_base = (pc.mode == 0u) ? 0u : (2u * pc.hs);
+    uint d_side = (pc.mode == 0u) ? 0u : (2u * ng);
+    uint d_row = pc.d_off + m * (4u * ng) + d_side;
+
+    float w0 = slab[pc.base_off + side_base + i] + act[d_row + g];
+    float v = w0 * act[pc.in_off + m * pc.hs + i];
+    if (m > 0u) {
+        float w1 = slab[pc.base_off + side_base + pc.hs + i] + act[d_row + ng + g];
+        v = fma(w1, act[pc.in_off + (m - 1u) * pc.hs + i], v);
+    }
+
+    uint dst = pc.out_off + m * pc.hs + i;
+    if (pc.mode == 0u) {
+        act[dst] = v;
+    } else {
+        act[dst] += v;
+    }
+}

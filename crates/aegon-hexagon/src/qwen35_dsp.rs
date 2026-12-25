@@ -144,6 +144,46 @@ pub fn qwen35_hmx_max_prefill_batch(cfg: &Qwen35Config) -> usize {
     1
 }
 
+pub fn qwen35_prefill_max_batch(cfg: &Qwen35Config, moe_max_prefill_batch: Option<usize>) -> usize {
+    match moe_max_prefill_batch {
+        Some(moe_b) => moe_b.max(1),
+        None => qwen35_hmx_max_prefill_batch(cfg),
+    }
+}
+
+pub fn qwen35_prefill_batch_size(
+    cfg: &Qwen35Config,
+    hmx_on: bool,
+    moe_max_prefill_batch: Option<usize>,
+    env_override: Option<usize>,
+) -> usize {
+    let max_b = qwen35_prefill_max_batch(cfg, moe_max_prefill_batch);
+    let default_b = if hmx_on && moe_max_prefill_batch.is_none() {
+        max_b
+    } else {
+        Q4_PREFILL_MAX_B.min(max_b)
+    };
+    env_override.unwrap_or(default_b).clamp(1, max_b)
+}
+
+pub fn qwen35_prefill_block_plan(total_rows: usize, prefill_b: usize) -> Vec<usize> {
+    if total_rows == 0 {
+        return Vec::new();
+    }
+    if total_rows == 1 {
+        return vec![1];
+    }
+    let step = prefill_b.max(1);
+    let mut plan = Vec::with_capacity(total_rows.div_ceil(step));
+    let mut rem = total_rows;
+    while rem > 0 {
+        let b = rem.min(step);
+        plan.push(b);
+        rem -= b;
+    }
+    plan
+}
+
 #[inline]
 pub fn max_verify_batch_for_config(cfg: &Qwen35Config) -> usize {
     let has_deltanet = (0..cfg.num_hidden_layers)
@@ -4920,6 +4960,7 @@ pub struct Qwen35HexagonSession {
     aux_tap_ptr: *mut u8,
     aux_tap_size: usize,
     aux_tap_dsp_va: u64,
+    aux_tap_max_rows: usize,
     aux_tap_rows: usize,
     aux_tap_host_synced: Cell<bool>,
     profile: bool,
@@ -5050,6 +5091,7 @@ impl Qwen35HexagonSession {
             aux_tap_ptr: std::ptr::null_mut(),
             aux_tap_size: 0,
             aux_tap_dsp_va: 0,
+            aux_tap_max_rows: 0,
             aux_tap_rows: 0,
             aux_tap_host_synced: Cell::new(false),
             profile: crate::dense_profile_enabled(),
@@ -5170,6 +5212,7 @@ impl Qwen35HexagonSession {
             self.aux_tap_ptr = std::ptr::null_mut();
         }
         self.aux_tap_size = 0;
+        self.aux_tap_max_rows = 0;
     }
 
     #[inline]
@@ -5205,6 +5248,7 @@ impl Qwen35HexagonSession {
             seen.push(l);
         }
 
+        self.model.ensure_dsp_active()?;
         self.model
             .aux_tap_tracker
             .release_if_owner(self.session_id, |cfg| self.send_aux_tap_cfg(cfg))?;
@@ -5220,32 +5264,76 @@ impl Qwen35HexagonSession {
 
         let hs = self.model.cfg.hidden_size;
         let aux_dim = seen.len() * hs;
-        let max_b = Q4_PREFILL_MAX_B.max(self.model.max_verify_batch);
-        let tap_bytes = align_up((max_b * aux_dim * 4) as u64, 4096) as usize;
-        let ptr = self.model.rpc.alloc_rpcmem(tap_bytes)?;
-        unsafe { std::ptr::write_bytes(ptr, 0, tap_bytes) };
-        let fd = match self.model.rpc.to_fd(ptr) {
-            Ok(fd) => fd,
-            Err(e) => {
-                self.model.rpc.free_rpcmem(ptr);
-                return Err(e);
+        let moe_max_b = self.moe.as_ref().map(|m| m.max_prefill_batch);
+        let max_prefill_b = qwen35_prefill_max_batch(&self.model.cfg, moe_max_b);
+        let env_override = std::env::var("AEGON_HEXAGON_PREFILL_B")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok());
+        let required_b = qwen35_prefill_batch_size(
+            &self.model.cfg,
+            self.model.hmx_on,
+            moe_max_b,
+            env_override,
+        )
+        .max(self.model.max_verify_batch);
+        let desired_b = max_prefill_b
+            .max(Q4_PREFILL_MAX_B)
+            .max(self.model.max_verify_batch);
+
+        let try_alloc_map = |rows: usize| -> Result<(*mut u8, usize, u64), String> {
+            let tap_bytes = align_up((rows * aux_dim * 4) as u64, 4096) as usize;
+            let ptr = self.model.rpc.alloc_rpcmem(tap_bytes)?;
+            // SAFETY: freshly allocated RPCMEM buffer of `tap_bytes` bytes.
+            unsafe { std::ptr::write_bytes(ptr, 0, tap_bytes) };
+            let fd = match self.model.rpc.to_fd(ptr) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    self.model.rpc.free_rpcmem(ptr);
+                    return Err(e);
+                }
+            };
+            let mut sync_args = [RemoteArg {
+                buf: RemoteBuf {
+                    pv: ptr.cast(),
+                    n_len: tap_bytes,
+                },
+            }];
+            let _ = self
+                .model
+                .rpc
+                .invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args);
+            match self.model.rpc.map_static(fd, ptr as u64, tap_bytes) {
+                Ok(rva) if rva != 0 && rva.saturating_add(tap_bytes as u64) <= u32::MAX as u64 => {
+                    Ok((ptr, tap_bytes, rva))
+                }
+                Ok(rva) => {
+                    if rva != 0 {
+                        self.model.rpc.unmap_static(rva, tap_bytes);
+                    }
+                    self.model.rpc.free_rpcmem(ptr);
+                    Err(format!(
+                        "failed to map {rows}-row ({:.2} MiB) Hexagon aux-hidden tap buffer into 32-bit DSP VA",
+                        tap_bytes as f64 / 1048576.0
+                    ))
+                }
+                Err(e) => {
+                    self.model.rpc.free_rpcmem(ptr);
+                    Err(e)
+                }
             }
         };
-        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: tap_bytes } }];
-        let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args);
-        let rva = match self.model.rpc.map_static(fd, ptr as u64, tap_bytes) {
-            Ok(rva) if rva != 0 && rva.saturating_add(tap_bytes as u64) <= u32::MAX as u64 => rva,
-            Ok(rva) => {
-                if rva != 0 {
-                    self.model.rpc.unmap_static(rva, tap_bytes);
+
+        let (allocated_rows, ptr, tap_bytes, rva) = match try_alloc_map(desired_b) {
+            Ok((p, sz, va)) => (desired_b, p, sz, va),
+            Err(first_err) if required_b < desired_b => match try_alloc_map(required_b) {
+                Ok((p, sz, va)) => (required_b, p, sz, va),
+                Err(second_err) => {
+                    return Err(format!(
+                        "failed to map Hexagon aux-hidden tap buffer ({desired_b} rows: {first_err}; fallback {required_b} rows: {second_err})"
+                    ));
                 }
-                self.model.rpc.free_rpcmem(ptr);
-                return Err("failed to map Hexagon aux-hidden tap buffer into 32-bit DSP VA".into());
-            }
-            Err(e) => {
-                self.model.rpc.free_rpcmem(ptr);
-                return Err(e);
-            }
+            },
+            Err(first_err) => return Err(first_err),
         };
 
         let mut dsp_cfg = AegonAuxTapCfg {
@@ -5273,6 +5361,7 @@ impl Qwen35HexagonSession {
         self.aux_tap_ptr = ptr;
         self.aux_tap_size = tap_bytes;
         self.aux_tap_dsp_va = rva;
+        self.aux_tap_max_rows = allocated_rows;
         Ok(())
     }
 
@@ -6060,23 +6149,20 @@ impl Qwen35HexagonSession {
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
         let has_aux_tap = !self.aux_hidden_layers.is_empty();
-        let max_prefill_b = if let Some(ref moe_sess) = self.moe {
-            moe_sess.max_prefill_batch.max(1)
-        } else if has_aux_tap {
-            Q4_PREFILL_MAX_B
-        } else {
-            qwen35_hmx_max_prefill_batch(cfg)
-        };
-        let default_prefill_b = if model.hmx_on && self.moe.is_none() {
-            max_prefill_b
-        } else {
-            Q4_PREFILL_MAX_B.min(max_prefill_b)
-        };
-        let prefill_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
+        let moe_max_b = self.moe.as_ref().map(|m| m.max_prefill_batch);
+        let env_override = std::env::var("AEGON_HEXAGON_PREFILL_B")
             .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(default_prefill_b)
-            .clamp(1, max_prefill_b);
+            .and_then(|s| s.parse::<usize>().ok());
+        let prefill_b = qwen35_prefill_batch_size(cfg, model.hmx_on, moe_max_b, env_override);
+        if has_aux_tap && prefill_b > self.aux_tap_max_rows {
+            if let Some(sink) = aux_sink.as_mut() {
+                sink.rollback(initial_pos);
+            }
+            return Err(format!(
+                "prefill batch {prefill_b} exceeds mapped Hexagon aux tap capacity {}",
+                self.aux_tap_max_rows
+            ));
+        }
 
         let aux_per_tok = if model.sliding_inv_freq.is_some() { 256 } else { 128 };
         let mut h_in_b = vec![0.0f32; prefill_b * hs];
@@ -6243,26 +6329,57 @@ impl Qwen35HexagonSession {
                 self.aux_tap_rows = b;
                 self.aux_tap_host_synced.set(false);
                 if let Some(sink) = aux_sink.as_mut() {
-                    let res = if sink.prefers_device_buffer() {
-                        sink.on_aux_chunk(
-                            pos0,
-                            b,
-                            AuxHiddenChunk::DeviceBuffer {
-                                handle: self.aux_tap_dsp_va,
-                                byte_offset: 0,
-                                dtype: AuxHiddenDtype::F32,
-                            },
-                        )
+                    let row_bytes = (aux_dim * std::mem::size_of::<f32>()) as u64;
+                    let res: Result<(), String> = if sink.prefers_device_buffer() {
+                        let mut delivered = 0usize;
+                        let mut piece_res = Ok(());
+                        while delivered < b {
+                            let piece = (b - delivered).min(Q4_PREFILL_MAX_B);
+                            let byte_offset = match (delivered as u64).checked_mul(row_bytes) {
+                                Some(off) => off,
+                                None => {
+                                    piece_res = Err("Hexagon aux tap byte_offset overflow".into());
+                                    break;
+                                }
+                            };
+                            piece_res = sink.on_aux_chunk(
+                                pos0 + delivered,
+                                piece,
+                                AuxHiddenChunk::DeviceBuffer {
+                                    handle: self.aux_tap_dsp_va,
+                                    byte_offset,
+                                    dtype: AuxHiddenDtype::F32,
+                                },
+                            );
+                            if piece_res.is_err() {
+                                break;
+                            }
+                            delivered += piece;
+                        }
+                        piece_res
                     } else {
                         self.sync_aux_tap_to_host(b).and_then(|()| {
                             self.aux_tap_host_synced.set(true);
-                            let sl = unsafe {
+                            // SAFETY: `aux_tap_ptr` holds at least `b * aux_dim` f32s synced from DSP.
+                            let all = unsafe {
                                 std::slice::from_raw_parts(
                                     self.aux_tap_ptr as *const f32,
                                     b * aux_dim,
                                 )
                             };
-                            sink.on_aux_chunk(pos0, b, AuxHiddenChunk::HostF32(sl))
+                            let mut delivered = 0usize;
+                            while delivered < b {
+                                let piece = (b - delivered).min(Q4_PREFILL_MAX_B);
+                                let lo = delivered * aux_dim;
+                                let hi = (delivered + piece) * aux_dim;
+                                sink.on_aux_chunk(
+                                    pos0 + delivered,
+                                    piece,
+                                    AuxHiddenChunk::HostF32(&all[lo..hi]),
+                                )?;
+                                delivered += piece;
+                            }
+                            Ok(())
                         })
                     };
                     if let Err(e) = res {
@@ -7220,5 +7337,831 @@ mod tests {
             "hmx_qwen35_verify failed:\n{stdout}\n{stderr}"
         );
         assert!(stdout.contains("PASS: hmx_qwen35_verify"));
+    }
+
+    #[test]
+    fn qwen35_prefill_block_plan_identical_with_and_without_aux_taps() {
+        let lfm3_1_7b = Qwen35Config {
+            vocab_size: 65536,
+            hidden_size: 2048,
+            intermediate_size: 8192,
+            num_hidden_layers: 24,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 64,
+            rotary_dim: 64,
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-5,
+            full_attention_interval: 1,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_v_heads: 0,
+            ssm_num_k_heads: 0,
+            ssm_inner_size: 0,
+            eos_token_ids: vec![7],
+            mrope_sections: [0, 0, 0],
+            tie_word_embeddings: true,
+            gated_attention: false,
+            qk_norm: true,
+            attention_scale: 1.0 / 8.0,
+            moe: None,
+            conv_mix: Some(aegon_core::config::ConvMixConfig {
+                layer_kinds: vec![DenseLayerKind::ShortConv; 24],
+                conv_kernel: 3,
+                sandwich_norm: false,
+                head_gate: false,
+                sliding_window: 0,
+                sliding_rope_theta: 0.0,
+            }),
+        };
+        let granite_3b = Qwen35Config {
+            hidden_size: 2560,
+            intermediate_size: 8192,
+            num_hidden_layers: 40,
+            num_attention_heads: 40,
+            num_key_value_heads: 8,
+            head_dim: 64,
+            rotary_dim: 64,
+            conv_mix: None,
+            ..lfm3_1_7b.clone()
+        };
+        let granite_8b = Qwen35Config {
+            hidden_size: 4096,
+            intermediate_size: 12800,
+            num_hidden_layers: 40,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            rotary_dim: 128,
+            conv_mix: None,
+            ..lfm3_1_7b.clone()
+        };
+
+        let lengths = [1usize, 31, 32, 33, 64, 95, 96, 97, 127, 128, 129, 200, 300];
+        for (cfg, exp_hmx_b) in [(&lfm3_1_7b, 128usize), (&granite_3b, 128), (&granite_8b, 96)] {
+            let b_hmx = qwen35_prefill_batch_size(cfg, true, None, None);
+            assert_eq!(b_hmx, exp_hmx_b);
+            let b_hvx = qwen35_prefill_batch_size(cfg, false, None, None);
+            assert_eq!(b_hvx, Q4_PREFILL_MAX_B);
+            let b_moe = qwen35_prefill_batch_size(cfg, true, Some(Q4_PREFILL_MAX_B), None);
+            assert_eq!(b_moe, Q4_PREFILL_MAX_B);
+            let b_moe16 = qwen35_prefill_batch_size(cfg, true, Some(16), None);
+            assert_eq!(b_moe16, 16);
+
+            for &len in &lengths {
+                let plan_plain = qwen35_prefill_block_plan(len, b_hmx);
+                let plan_tapped = qwen35_prefill_block_plan(len, b_hmx);
+                assert_eq!(plan_plain, plan_tapped);
+                assert_eq!(plan_plain.iter().sum::<usize>(), len);
+                assert!(plan_plain.iter().all(|&b| b >= 1 && b <= b_hmx));
+                let mut total_pieces_rows = 0usize;
+                for &blk in &plan_tapped {
+                    let mut done = 0usize;
+                    while done < blk {
+                        let piece = (blk - done).min(Q4_PREFILL_MAX_B);
+                        assert!((1..=Q4_PREFILL_MAX_B).contains(&piece));
+                        done += piece;
+                        total_pieces_rows += piece;
+                    }
+                }
+                assert_eq!(total_pieces_rows, len);
+            }
+        }
+        assert_eq!(align_up((128 * 5 * 2048 * 4) as u64, 4096), 5 * 1024 * 1024);
+        assert_eq!(align_up((128 * 5 * 2560 * 4) as u64, 4096), 6553600);
+    }
+
+    #[cfg(target_os = "linux")]
+    const QWEN35_HMX_EMU_SHIM_C: &str = r#"
+#define _GNU_SOURCE
+#define AEGON_HMX_HOST_SIM 1
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <sys/mman.h>
+
+#include "aegon_dsp_skel.c"
+
+static void *xalloc_low32(size_t bytes) {
+    size_t sz = (bytes + 4095u) & ~(size_t)4095u;
+    if (sz == 0u) sz = 4096u;
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    uintptr_t u = (uintptr_t)p;
+    if (u == 0u || u + sz > (uintptr_t)0xFFFFFFFFu) {
+        munmap(p, sz);
+        return NULL;
+    }
+    memset(p, 0, sz);
+    return p;
+}
+
+static void xfree_low32(void *p, size_t bytes) {
+    size_t sz = (bytes + 4095u) & ~(size_t)4095u;
+    if (sz == 0u) sz = 4096u;
+    munmap(p, sz);
+}
+
+typedef struct {
+    void *ptr;
+    size_t size;
+} host_alloc_t;
+
+static pthread_mutex_t g_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
+static host_alloc_t g_allocs[2048];
+static size_t g_alloc_n = 0;
+
+void rpcmem_init(void) {}
+
+void *rpcmem_alloc2(int heapid, uint32_t flags, size_t size) {
+    (void)heapid; (void)flags;
+    size_t sz = (size + 4095u) & ~(size_t)4095u;
+    if (sz == 0) sz = 4096u;
+    void *p = xalloc_low32(sz);
+    pthread_mutex_lock(&g_alloc_mu);
+    if (g_alloc_n < 2048) {
+        g_allocs[g_alloc_n].ptr = p;
+        g_allocs[g_alloc_n].size = sz;
+        g_alloc_n++;
+    }
+    pthread_mutex_unlock(&g_alloc_mu);
+    return p;
+}
+
+void *rpcmem_alloc(int heapid, uint32_t flags, int size) {
+    return rpcmem_alloc2(heapid, flags, (size > 0) ? (size_t)size : 4096u);
+}
+
+void rpcmem_free(void *po) {
+    if (!po) return;
+    size_t sz = 0;
+    pthread_mutex_lock(&g_alloc_mu);
+    for (size_t i = 0; i < g_alloc_n; i++) {
+        if (g_allocs[i].ptr == po) {
+            sz = g_allocs[i].size;
+            g_allocs[i] = g_allocs[--g_alloc_n];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_alloc_mu);
+    if (sz > 0) xfree_low32(po, sz);
+}
+
+int rpcmem_to_fd(void *po) { return po ? 100 : -1; }
+
+int remote_mem_map(int domain, int fd, int flags, uint64_t vaddrin, size_t size, uint64_t *vaddrout) {
+    (void)domain; (void)flags; (void)size;
+    if (fd < 0 || !vaddrout || vaddrin == 0 || vaddrin > 0xFFFFFFFFULL) return -1;
+    *vaddrout = vaddrin;
+    return 0;
+}
+
+int remote_mem_unmap(int domain, uint64_t vaddr, size_t size) {
+    (void)domain; (void)vaddr; (void)size;
+    return 0;
+}
+
+int remote_session_control(uint32_t req, void *data, uint32_t datalen) {
+    (void)req; (void)data; (void)datalen;
+    return 0;
+}
+
+int remote_handle64_open(const char *uri, uint64_t *h) {
+    (void)uri;
+    if (!h) return -1;
+    *h = 1ULL;
+    return 0;
+}
+
+int remote_handle64_control(uint64_t h, uint32_t req, void *data, uint32_t datalen) {
+    (void)h; (void)req; (void)data; (void)datalen;
+    return 0;
+}
+
+int remote_handle64_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
+    return aegon_dsp_skel_handle_invoke(h, sc, pra);
+}
+
+int remote_handle64_close(uint64_t h) {
+    (void)h;
+    return 0;
+}
+"#;
+
+    #[cfg(target_os = "linux")]
+    fn write_synth_dense_qwen35_pack(path: &std::path::Path) {
+        use aegon_core::config::ConvMixConfig;
+        use aegon_core::format::{AegonWriter, ArchId, DType};
+        use aegon_core::quant::{
+            q4_row_stride_bytes, quantize_matrix_q4_g32, quantize_row_packed_q4_g32,
+        };
+        use aegon_core::tokenizer::{AegonTokenizer, PreTokenizer};
+
+        let (hs, inter, nh, nkv, hd, vocab, conv_k) =
+            (256usize, 256usize, 4usize, 2usize, 64usize, 64usize, 3usize);
+        let layer_kinds = vec![
+            DenseLayerKind::ShortConv,
+            DenseLayerKind::FullAttn,
+            DenseLayerKind::ShortConv,
+            DenseLayerKind::FullAttn,
+        ];
+        let target_cfg = Qwen35Config {
+            vocab_size: vocab,
+            hidden_size: hs,
+            intermediate_size: inter,
+            num_hidden_layers: layer_kinds.len(),
+            num_attention_heads: nh,
+            num_key_value_heads: nkv,
+            head_dim: hd,
+            rotary_dim: hd,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            full_attention_interval: 1,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_v_heads: 0,
+            ssm_num_k_heads: 0,
+            ssm_inner_size: 0,
+            eos_token_ids: vec![0],
+            mrope_sections: [0, 0, 0],
+            tie_word_embeddings: false,
+            gated_attention: false,
+            qk_norm: true,
+            attention_scale: 1.0 / (hd as f32).sqrt(),
+            moe: None,
+            conv_mix: Some(ConvMixConfig {
+                layer_kinds: layer_kinds.clone(),
+                conv_kernel: conv_k,
+                sandwich_norm: false,
+                head_gate: false,
+                sliding_window: 0,
+                sliding_rope_theta: 0.0,
+            }),
+        };
+
+        let mut seed = 0xA1E0_7733u64;
+        let gen_f32 = |seed: &mut u64, n: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    *seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((*seed >> 40) as f32 / ((1u32 << 24) as f32) - 0.5) * 2.0 * scale
+                })
+                .collect()
+        };
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let ones_bytes =
+            |n: usize| -> Vec<u8> { (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect() };
+        let q4_mat = |seed: &mut u64, r: usize, c: usize| -> Vec<u8> {
+            let vals = gen_f32(seed, r * c, 0.12);
+            quantize_matrix_q4_g32(&vals, r, c)
+        };
+        let rowpacked = |seed: &mut u64, r: usize, c: usize| -> Vec<u8> {
+            let vals = gen_f32(seed, r * c, 0.25);
+            let rs = q4_row_stride_bytes(c);
+            let mut out = vec![0u8; r * rs];
+            for row in 0..r {
+                quantize_row_packed_q4_g32(
+                    &vals[row * c..(row + 1) * c],
+                    &mut out[row * rs..(row + 1) * rs],
+                );
+            }
+            out
+        };
+
+        let tok = AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_tokens: [0; 256],
+            bos_id: 1,
+            eos_id: 0,
+            is_gpt2_byte_bpe: false,
+            add_bos_default: false,
+            pre_tokenizer: PreTokenizer::ByteLevelCl100kBase,
+        };
+
+        let q_dim = nh * hd;
+        let kv_dim = nkv * hd;
+        let mut wr = AegonWriter::create(
+            path,
+            ArchId::GqaDense,
+            &target_cfg.to_json_bytes(),
+            &tok.to_bytes(),
+        )
+        .unwrap();
+        wr.add_tensor(
+            "token_embd.weight",
+            DType::Q4G32,
+            &[vocab as u64, hs as u64],
+            &rowpacked(&mut seed, vocab, hs),
+        )
+        .unwrap();
+        wr.add_tensor(
+            "output.weight",
+            DType::Q4G32,
+            &[vocab as u64, hs as u64],
+            &q4_mat(&mut seed, vocab, hs),
+        )
+        .unwrap();
+        wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &ones_bytes(hs))
+            .unwrap();
+        for (l, &k) in layer_kinds.iter().enumerate() {
+            wr.add_tensor(
+                &format!("blk.{l}.attn_norm.weight"),
+                DType::F32,
+                &[hs as u64],
+                &ones_bytes(hs),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("blk.{l}.post_attention_norm.weight"),
+                DType::F32,
+                &[hs as u64],
+                &ones_bytes(hs),
+            )
+            .unwrap();
+            if k == DenseLayerKind::ShortConv {
+                wr.add_tensor(
+                    &format!("blk.{l}.shortconv.in_proj.weight"),
+                    DType::Q4G32,
+                    &[(3 * hs) as u64, hs as u64],
+                    &q4_mat(&mut seed, 3 * hs, hs),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("blk.{l}.shortconv.out_proj.weight"),
+                    DType::Q4G32,
+                    &[hs as u64, hs as u64],
+                    &q4_mat(&mut seed, hs, hs),
+                )
+                .unwrap();
+                let conv_w = gen_f32(&mut seed, hs * conv_k, 0.15);
+                wr.add_tensor(
+                    &format!("blk.{l}.shortconv.conv.weight"),
+                    DType::F32,
+                    &[hs as u64, conv_k as u64],
+                    &f32_bytes(&conv_w),
+                )
+                .unwrap();
+            } else {
+                wr.add_tensor(
+                    &format!("blk.{l}.attn_q.weight"),
+                    DType::Q4G32,
+                    &[q_dim as u64, hs as u64],
+                    &q4_mat(&mut seed, q_dim, hs),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("blk.{l}.attn_k.weight"),
+                    DType::Q4G32,
+                    &[kv_dim as u64, hs as u64],
+                    &q4_mat(&mut seed, kv_dim, hs),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("blk.{l}.attn_v.weight"),
+                    DType::Q4G32,
+                    &[kv_dim as u64, hs as u64],
+                    &q4_mat(&mut seed, kv_dim, hs),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("blk.{l}.attn_output.weight"),
+                    DType::Q4G32,
+                    &[hs as u64, q_dim as u64],
+                    &q4_mat(&mut seed, hs, q_dim),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("blk.{l}.attn_q_norm.weight"),
+                    DType::F32,
+                    &[hd as u64],
+                    &ones_bytes(hd),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("blk.{l}.attn_k_norm.weight"),
+                    DType::F32,
+                    &[hd as u64],
+                    &ones_bytes(hd),
+                )
+                .unwrap();
+            }
+            wr.add_tensor(
+                &format!("blk.{l}.ffn_gate.weight"),
+                DType::Q4G32,
+                &[inter as u64, hs as u64],
+                &q4_mat(&mut seed, inter, hs),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("blk.{l}.ffn_up.weight"),
+                DType::Q4G32,
+                &[inter as u64, hs as u64],
+                &q4_mat(&mut seed, inter, hs),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("blk.{l}.ffn_down.weight"),
+                DType::Q4G32,
+                &[hs as u64, inter as u64],
+                &q4_mat(&mut seed, hs, inter),
+            )
+            .unwrap();
+        }
+        wr.finish().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_handoff_bits_equal(a: &HandoffState, b: &HandoffState, label: &str) {
+        use aegon_core::handoff::LayerState;
+        assert_eq!(a.arch, b.arch, "{label}: arch");
+        assert_eq!(a.pos, b.pos, "{label}: pos");
+        assert_eq!(a.rope_delta, b.rope_delta, "{label}: rope_delta");
+        assert_eq!(a.layers.len(), b.layers.len(), "{label}: layers.len");
+        for (i, (la, lb)) in a.layers.iter().zip(&b.layers).enumerate() {
+            match (la, lb) {
+                (LayerState::Kv(ka), LayerState::Kv(kb)) => {
+                    assert_eq!(ka.n_kv, kb.n_kv, "{label}: kv[{i}] n_kv");
+                    assert_eq!(ka.head_dim, kb.head_dim, "{label}: kv[{i}] head_dim");
+                    assert_eq!(ka.cap, kb.cap, "{label}: kv[{i}] cap");
+                    assert_eq!(ka.sliding, kb.sliding, "{label}: kv[{i}] sliding");
+                    assert_eq!(ka.k, kb.k, "{label}: kv[{i}] k differs");
+                    assert_eq!(ka.v, kb.v, "{label}: kv[{i}] v differs");
+                }
+                (LayerState::Recurrent(ra), LayerState::Recurrent(rb)) => {
+                    assert_eq!(ra.conv.len(), rb.conv.len(), "{label}: rec[{i}] conv len");
+                    for (j, (&xa, &xb)) in ra.conv.iter().zip(&rb.conv).enumerate() {
+                        assert_eq!(
+                            xa.to_bits(),
+                            xb.to_bits(),
+                            "{label}: rec[{i}].conv[{j}] differs ({xa} vs {xb})"
+                        );
+                    }
+                    assert_eq!(ra.s.len(), rb.s.len(), "{label}: rec[{i}] s len");
+                    for (j, (&xa, &xb)) in ra.s.iter().zip(&rb.s).enumerate() {
+                        assert_eq!(
+                            xa.to_bits(),
+                            xb.to_bits(),
+                            "{label}: rec[{i}].s[{j}] differs ({xa} vs {xb})"
+                        );
+                    }
+                }
+                (LayerState::None, LayerState::None) => {}
+                _ => panic!("{label}: layer[{i}] variant mismatch"),
+            }
+        }
+        assert_eq!(a.logits.len(), b.logits.len(), "{label}: logits.len");
+        for (j, (&xa, &xb)) in a.logits.iter().zip(&b.logits).enumerate() {
+            assert_eq!(
+                xa.to_bits(),
+                xb.to_bits(),
+                "{label}: handoff logits[{j}] differs ({xa} vs {xb})"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_qwen35_aux_tap_emu_child(dsp_dir: &std::path::Path, model_path: &std::path::Path) {
+        use aegon_core::vision::ImageEmbeds;
+
+        struct RecordingTapSink {
+            prefer_dev: bool,
+            aux_dim: usize,
+            expected_pos: usize,
+            pieces: Vec<(usize, usize, u64)>,
+            rows: Vec<f32>,
+        }
+        impl AuxHiddenSink for RecordingTapSink {
+            fn prefers_device_buffer(&self) -> bool {
+                self.prefer_dev
+            }
+            fn on_aux_chunk(
+                &mut self,
+                start_pos: usize,
+                count: usize,
+                chunk: AuxHiddenChunk<'_>,
+            ) -> Result<(), String> {
+                assert_eq!(start_pos, self.expected_pos, "non-contiguous aux chunk start_pos");
+                assert!(
+                    (1..=Q4_PREFILL_MAX_B).contains(&count),
+                    "chunk count {count} exceeds Q4_PREFILL_MAX_B"
+                );
+                match chunk {
+                    AuxHiddenChunk::DeviceBuffer {
+                        handle,
+                        byte_offset,
+                        dtype,
+                    } => {
+                        assert_eq!(dtype, AuxHiddenDtype::F32);
+                        assert_ne!(handle, 0);
+                        let ptr = (handle + byte_offset) as usize as *const f32;
+                        // SAFETY: host emulator maps rpcmem directly at its 32-bit host address.
+                        let sl = unsafe { std::slice::from_raw_parts(ptr, count * self.aux_dim) };
+                        self.rows.extend_from_slice(sl);
+                        self.pieces.push((start_pos, count, byte_offset));
+                    }
+                    AuxHiddenChunk::HostF32(sl) => {
+                        assert_eq!(sl.len(), count * self.aux_dim);
+                        self.rows.extend_from_slice(sl);
+                        self.pieces.push((start_pos, count, 0));
+                    }
+                }
+                self.expected_pos += count;
+                Ok(())
+            }
+            fn rollback(&mut self, pos: usize) {
+                self.expected_pos = pos;
+                self.rows.truncate(pos * self.aux_dim);
+            }
+        }
+
+        let ws = WeightSource::open(model_path).unwrap();
+        let model = Arc::new(Qwen35HexagonModel::load(ws, dsp_dir.to_str().unwrap(), 512).unwrap());
+        assert!(model.hmx_on, "expected HMX host sim to enable model.hmx_on");
+        let hmx_b = qwen35_hmx_max_prefill_batch(&model.cfg);
+        assert_eq!(hmx_b, 128);
+
+        let tap_layers = [0usize, 2, 3];
+        let aux_dim = tap_layers.len() * model.cfg.hidden_size;
+        let row_bytes = (aux_dim * 4) as u64;
+
+        let mut plain_s = Qwen35HexagonSession::new(Arc::clone(&model), 512, 2).unwrap();
+        let mut dev_s = Qwen35HexagonSession::new(Arc::clone(&model), 512, 2).unwrap();
+        let mut host_s = Qwen35HexagonSession::new(Arc::clone(&model), 512, 2).unwrap();
+        dev_s.set_aux_hidden_layers(&tap_layers).unwrap();
+        host_s.set_aux_hidden_layers(&tap_layers).unwrap();
+        assert_eq!(dev_s.aux_tap_max_rows, 128);
+        assert_eq!(host_s.aux_tap_max_rows, 128);
+
+        let lengths = [1usize, 31, 32, 33, 64, 95, 96, 97, 127, 128, 129, 200, 300];
+        for &len in &lengths {
+            let toks: Vec<u32> = (0..len).map(|i| ((i * 7 + 3) % 62 + 1) as u32).collect();
+            plain_s.reset();
+            dev_s.reset();
+            host_s.reset();
+
+            let mut dev_sink = RecordingTapSink {
+                prefer_dev: true,
+                aux_dim,
+                expected_pos: 0,
+                pieces: Vec::new(),
+                rows: Vec::new(),
+            };
+            let mut host_sink = RecordingTapSink {
+                prefer_dev: false,
+                aux_dim,
+                expected_pos: 0,
+                pieces: Vec::new(),
+                rows: Vec::new(),
+            };
+
+            plain_s.prefill_tokens(&toks).unwrap();
+            dev_s.prefill_tokens_with_aux(&toks, Some(&mut dev_sink)).unwrap();
+            host_s.prefill_tokens_with_aux(&toks, Some(&mut host_sink)).unwrap();
+
+            assert_eq!(dev_sink.expected_pos, len);
+            assert_eq!(host_sink.expected_pos, len);
+            assert_eq!(dev_sink.rows.len(), len * aux_dim);
+            assert_eq!(host_sink.rows.len(), len * aux_dim);
+
+            let plan = qwen35_prefill_block_plan(len, hmx_b);
+            let mut expected_pieces = Vec::new();
+            let mut blk_start = 0usize;
+            for blk in plan {
+                let mut d = 0usize;
+                while d < blk {
+                    let p = (blk - d).min(Q4_PREFILL_MAX_B);
+                    expected_pieces.push((blk_start + d, p, (d as u64) * row_bytes));
+                    d += p;
+                }
+                blk_start += blk;
+            }
+            assert_eq!(dev_sink.pieces, expected_pieces, "device piece plan mismatch for len={len}");
+
+            for i in 0..(len * aux_dim) {
+                assert_eq!(
+                    dev_sink.rows[i].to_bits(),
+                    host_sink.rows[i].to_bits(),
+                    "len={len}: dev vs host tap diff at flat idx {i}"
+                );
+            }
+
+            let mut st_plain = HandoffState::default();
+            let mut st_dev = HandoffState::default();
+            let mut st_host = HandoffState::default();
+            plain_s.export_state(&mut st_plain).unwrap();
+            dev_s.export_state(&mut st_dev).unwrap();
+            host_s.export_state(&mut st_host).unwrap();
+            assert_handoff_bits_equal(&st_plain, &st_dev, &format!("len={len} plain_vs_dev"));
+            assert_handoff_bits_equal(&st_plain, &st_host, &format!("len={len} plain_vs_host"));
+            for v in 0..model.cfg.vocab_size {
+                assert_eq!(
+                    plain_s.logits[v].to_bits(),
+                    dev_s.logits[v].to_bits(),
+                    "len={len}: logits[{v}] plain vs dev differ"
+                );
+                assert_eq!(
+                    plain_s.logits[v].to_bits(),
+                    host_s.logits[v].to_bits(),
+                    "len={len}: logits[{v}] plain vs host differ"
+                );
+            }
+            if len == 200 {
+                host_s.reset();
+                let mut split_sink = RecordingTapSink {
+                    prefer_dev: true,
+                    aux_dim,
+                    expected_pos: 0,
+                    pieces: Vec::new(),
+                    rows: Vec::new(),
+                };
+                host_s.prefill_tokens_with_aux(&toks[..128], Some(&mut split_sink)).unwrap();
+                host_s.prefill_tokens_with_aux(&toks[128..], Some(&mut split_sink)).unwrap();
+                assert_eq!(split_sink.rows.len(), dev_sink.rows.len());
+                for p in 0..len {
+                    let lo = p * aux_dim;
+                    let hi = lo + aux_dim;
+                    for d in lo..hi {
+                        assert_eq!(
+                            dev_sink.rows[d].to_bits(),
+                            split_sink.rows[d].to_bits(),
+                            "len=200 split vs one-shot tap diff at pos={p} col={}",
+                            d - lo
+                        );
+                    }
+                }
+            }
+        }
+
+        plain_s.reset();
+        dev_s.reset();
+        let t1: Vec<u32> = (0..103).map(|i| ((i * 5 + 2) % 62 + 1) as u32).collect();
+        let t2: Vec<u32> = (0..65).map(|i| ((i * 11 + 4) % 62 + 1) as u32).collect();
+        let mut mt_sink = RecordingTapSink {
+            prefer_dev: true,
+            aux_dim,
+            expected_pos: 0,
+            pieces: Vec::new(),
+            rows: Vec::new(),
+        };
+        plain_s.prefill_tokens(&t1).unwrap();
+        dev_s.prefill_tokens_with_aux(&t1, Some(&mut mt_sink)).unwrap();
+        plain_s.prefill_tokens(&t2).unwrap();
+        dev_s.prefill_tokens_with_aux(&t2, Some(&mut mt_sink)).unwrap();
+        assert_eq!(mt_sink.expected_pos, t1.len() + t2.len());
+        let mut st_p_mt = HandoffState::default();
+        let mut st_d_mt = HandoffState::default();
+        plain_s.export_state(&mut st_p_mt).unwrap();
+        dev_s.export_state(&mut st_d_mt).unwrap();
+        assert_handoff_bits_equal(&st_p_mt, &st_d_mt, "followup_turn");
+        for v in 0..model.cfg.vocab_size {
+            assert_eq!(plain_s.logits[v].to_bits(), dev_s.logits[v].to_bits());
+        }
+
+        plain_s.reset();
+        dev_s.reset();
+        let img_data: Vec<f32> = (0..(20 * model.cfg.hidden_size))
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let img = ImageEmbeds {
+            dim: model.cfg.hidden_size,
+            grid_h: 4,
+            grid_w: 5,
+            data: img_data,
+        };
+        let p_a: Vec<u32> = (0..35).map(|i| (i % 60 + 2) as u32).collect();
+        let p_b: Vec<u32> = (0..15).map(|i| (i % 60 + 3) as u32).collect();
+        let spans = [
+            PrefillSpan::Tokens(&p_a),
+            PrefillSpan::Image(&img),
+            PrefillSpan::Tokens(&p_b),
+        ];
+        let mut img_sink = RecordingTapSink {
+            prefer_dev: true,
+            aux_dim,
+            expected_pos: 0,
+            pieces: Vec::new(),
+            rows: Vec::new(),
+        };
+        plain_s.prefill_spans(&spans).unwrap();
+        dev_s.prefill_spans_with_aux(&spans, Some(&mut img_sink)).unwrap();
+        assert_eq!(img_sink.expected_pos, 70);
+        let mut st_p_im = HandoffState::default();
+        let mut st_d_im = HandoffState::default();
+        plain_s.export_state(&mut st_p_im).unwrap();
+        dev_s.export_state(&mut st_d_im).unwrap();
+        assert_handoff_bits_equal(&st_p_im, &st_d_im, "image_spans");
+
+        let t128: Vec<u32> = (0..128).map(|i| ((i * 5 + 2) % 62 + 1) as u32).collect();
+        plain_s.reset();
+        plain_s.prefill_tokens(&t1).unwrap();
+        let logits_103_b128 = plain_s.logits.clone();
+        plain_s.reset();
+        plain_s.prefill_tokens(&t128).unwrap();
+        let logits_128_b128 = plain_s.logits.clone();
+        // SAFETY: isolated single-threaded child process for env override check.
+        unsafe { std::env::set_var("AEGON_HEXAGON_PREFILL_B", "32") };
+        plain_s.reset();
+        plain_s.prefill_tokens(&t1).unwrap();
+        let max_103_diff = logits_103_b128
+            .iter()
+            .zip(&plain_s.logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let diff_103_bits = logits_103_b128
+            .iter()
+            .zip(&plain_s.logits)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        plain_s.reset();
+        plain_s.prefill_tokens(&t128).unwrap();
+        let max_128_diff = logits_128_b128
+            .iter()
+            .zip(&plain_s.logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let diff_128_bits = logits_128_b128
+            .iter()
+            .zip(&plain_s.logits)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        eprintln!(
+            "[hmx-host-sim] B=32 vs B=128: 103tok(HMX+HVX tail) diff_bits={diff_103_bits}/{} max_abs={max_103_diff:.6e}; 128tok(pure HMX) diff_bits={diff_128_bits}/{} max_abs={max_128_diff:.6e}",
+            logits_103_b128.len(),
+            logits_128_b128.len()
+        );
+        assert!(diff_103_bits > 0, "expected B=32 vs B=128 to diverge on 103 tokens");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn qwen35_aux_tap_prefill_state_bits_and_taps_match_plain_on_host_emulator() {
+        if let Ok(dsp_dir) = std::env::var("AEGON_Q35_TAP_EMU_DSP_DIR") {
+            let model_path =
+                std::path::PathBuf::from(std::env::var("AEGON_Q35_TAP_EMU_MODEL").unwrap());
+            run_qwen35_aux_tap_emu_child(std::path::Path::new(&dsp_dir), &model_path);
+            return;
+        }
+
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
+        let pid = std::process::id();
+        let tmp_dir = std::env::temp_dir().join(format!("aegon_q35_tap_emu_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let shim_c = tmp_dir.join("host_fastrpc_hmx_shim.c");
+        let shim_so = tmp_dir.join("libcdsprpc.so");
+        std::fs::write(&shim_c, QWEN35_HMX_EMU_SHIM_C).unwrap();
+        let status = std::process::Command::new("cc")
+            .args([
+                "-O0",
+                "-fPIC",
+                "-shared",
+                "-Wno-unused-function",
+                "-Wno-psabi",
+                "-I",
+            ])
+            .arg(&dsp_dir)
+            .arg(&shim_c)
+            .arg("-o")
+            .arg(&shim_so)
+            .args(["-lpthread", "-lm"])
+            .status()
+            .expect("compile host FastRPC HMX shim");
+        assert!(status.success(), "compiling host FastRPC HMX shim failed");
+
+        let model_path = tmp_dir.join("synth_qwen35_dense.aegon");
+        write_synth_dense_qwen35_pack(&model_path);
+
+        let exe = std::env::current_exe().expect("current test executable");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "qwen35_dsp::tests::qwen35_aux_tap_prefill_state_bits_and_taps_match_plain_on_host_emulator",
+                "--nocapture",
+            ])
+            .env("LD_LIBRARY_PATH", &tmp_dir)
+            .env("AEGON_Q35_TAP_EMU_DSP_DIR", &tmp_dir)
+            .env("AEGON_Q35_TAP_EMU_MODEL", &model_path)
+            .output()
+            .expect("run qwen35 aux tap HMX emulator child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        eprintln!("{stderr}");
+        assert!(
+            out.status.success(),
+            "qwen35 aux tap HMX emulator child failed (rc={:?}):\nstderr:\n{stderr}\nstdout:\n{stdout}",
+            out.status.code()
+        );
     }
 }

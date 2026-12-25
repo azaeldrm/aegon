@@ -1,3 +1,5 @@
+static void run_dflash_topk_slice(uint32_t tid);
+
 static inline void run_worker_job(uint32_t tid) {
     switch (g_ctx.job_kind) {
         case JOB_KIND_GEMV:         run_q4_gemv_slice(tid); break;
@@ -121,6 +123,7 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_DORY2_GDP:              run_dory2_gdp_slice(tid); break;
         case JOB_KIND_DORY2_CONV_SILU:        run_dory2_conv_silu_slice(tid); break;
         case JOB_KIND_DORY2_COND:             run_dory2_cond_slice(tid); break;
+        case JOB_KIND_DFLASH_TOPK:            run_dflash_topk_slice(tid); break;
         default: break;
     }
 }

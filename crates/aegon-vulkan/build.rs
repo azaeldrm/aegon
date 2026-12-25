@@ -127,6 +127,7 @@ fn main() {
         "vk_q4_gemv_glu_flat",
         "vk_q4_gemm",
         "vk_q4_gemm_exact",
+        "vk_q4_gemm_glu_exact",
         "vk_q2k_gemv",
         "vk_q4k_gemv",
         "vk_q2g32_gemv",
@@ -137,6 +138,8 @@ fn main() {
         "vk_q2g64_gemv_glu",
         "vk_q3g32_gemv",
         "vk_q3g32_gemv_glu",
+        "vk_q3g32_gemm_exact",
+        "vk_q3g32_gemm_glu_exact",
         "vk_f32_gemv",
         "vk_rmsnorm",
         "vk_rmsnorm_fuse",
@@ -246,6 +249,10 @@ fn main() {
         "vk_dspark_attn",
         "vk_dspark_markov_s1",
         "vk_dspark_markov_s2",
+        "vk_dflash_conv",
+        "vk_dflash_attn",
+        "vk_dflash_topk_s1",
+        "vk_dflash_topk_s2",
     ] {
         let src = shader_dir.join(format!("{name}.comp"));
         let dst = out_dir.join(format!("{name}.spv"));

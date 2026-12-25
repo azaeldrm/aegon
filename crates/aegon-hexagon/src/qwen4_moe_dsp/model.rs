@@ -264,11 +264,15 @@ pub struct Qwen4MoeHexagonModel {
     pub state_layout: Qwen4MoeHexStateLayout,
     pub(super) state_total_bytes: usize,
     pub(super) layer_snap_offs: Vec<(u32, u32)>,
+    pub(super) layer_dn_idx: Vec<Option<usize>>,
     pub(super) snap_step_stride: usize,
+    pub(super) n_recurrent: usize,
+    pub(super) snap_input_row_bytes: usize,
     pub(super) restore_entries: Vec<Qwen4RestoreEntry>,
     pub(super) can_batch_method16: bool,
     pub(super) inv_freq: Vec<f32>,
     pub(super) mem_at_load: Option<(u64, u64)>,
+    pub(super) aux_tap_tracker: AuxTapOwnerTracker,
 }
 
 unsafe impl Send for Qwen4MoeHexagonModel {}
@@ -320,9 +324,12 @@ impl Qwen4MoeHexagonModel {
         debug_assert_eq!(state_layout.total_bytes, state_snap_layout.state_total_bytes);
         let layer_state_offs = state_snap_layout.layer_state_offs;
         let layer_snap_offs = state_snap_layout.layer_snap_offs;
+        let layer_dn_idx = state_snap_layout.layer_dn_idx;
         let restore_entries = state_snap_layout.restore_entries;
         let state_total_bytes = state_snap_layout.state_total_bytes;
         let snap_step_stride = state_snap_layout.snap_step_stride;
+        let n_recurrent = state_snap_layout.n_recurrent;
+        let snap_input_row_bytes = state_snap_layout.snap_input_row_bytes;
 
         check_mandatory_pinned_for_mem(0, state_total_bytes as u64, 0, mem_at_load)
             .map_err(|e| e.to_string())?;
@@ -405,6 +412,7 @@ impl Qwen4MoeHexagonModel {
                     shexp_inter: sh_inter as u32,
                     kv_capacity: max_ctx as u32,
                     rms_norm_eps: cfg.rms_norm_eps,
+                    layer_idx: l as u32,
                     ..Default::default()
                 };
 
@@ -708,11 +716,15 @@ impl Qwen4MoeHexagonModel {
             state_layout,
             state_total_bytes,
             layer_snap_offs,
+            layer_dn_idx,
             snap_step_stride,
+            n_recurrent,
+            snap_input_row_bytes,
             restore_entries,
             can_batch_method16,
             inv_freq,
             mem_at_load,
+            aux_tap_tracker: AuxTapOwnerTracker::new(),
         })
     }
 
@@ -724,6 +736,27 @@ impl Qwen4MoeHexagonModel {
     #[inline]
     pub fn yield_dsp(&self) {
         self.dsp_lease.yield_resources(&self.rpc, self.dsp_handle);
+    }
+
+    #[inline]
+    pub fn lm_head_dsp_info_any(&self) -> Option<(u32, u32, bool)> {
+        if self.lm_head_dsp_va == 0
+            || self.lm_head_dsp_va > u32::MAX as u64
+            || (self.lm_head_dsp_va & 127) != 0
+            || self.weights.hadamard_log2(&self.lm_head_name) != 0
+            || self.weights.is_q2_g32(&self.lm_head_name)
+            || self.weights.is_q2_g64(&self.lm_head_name)
+            || self.weights.is_q3_g32(&self.lm_head_name)
+        {
+            return None;
+        }
+        let expected_sc_off = q4_g32_scales_offset(self.cfg.vocab_size, self.cfg.hidden_size) as u32;
+        if self.lm_head_sc_off != expected_sc_off
+            || self.weights.q4_soa_size_bytes(&self.lm_head_name).is_err()
+        {
+            return None;
+        }
+        Some((self.lm_head_dsp_va as u32, self.lm_head_sc_off, false))
     }
 
     #[inline]

@@ -118,7 +118,10 @@ fn ple_verify_snapshots_restore_exact_step_state() {
     let mut live = PleState::new(eos, state_len, dilation, hc_hs);
     let mut snaps = PleVerifySnapshots::new();
 
-    let tokens = [101u32, 202u32, eos, 404u32];
+    snaps.ensure_for(&live, DEFAULT_VERIFY_BATCH);
+    assert_eq!(snaps.slots.len(), DEFAULT_VERIFY_BATCH - 1);
+
+    let tokens = [101u32, 202u32, eos, 404u32, 505u32, 606u32, eos, 808u32];
     let mut expected_after: Vec<PleState> = Vec::new();
     for (t, &tok) in tokens.iter().enumerate() {
         if tok == eos {
@@ -138,9 +141,10 @@ fn ple_verify_snapshots_restore_exact_step_state() {
         }
     }
 
-    assert_eq!(live, expected_after[3]);
+    assert_eq!(snaps.slots.len(), MAX_VERIFY_BATCH - 1);
+    assert_eq!(live, expected_after[MAX_VERIFY_BATCH - 1]);
 
-    for keep in [3usize, 2, 1] {
+    for keep in (1..MAX_VERIFY_BATCH).rev() {
         let mut restored = live.clone();
         snaps.restore_kept(keep, &mut restored).unwrap();
         assert_eq!(restored, expected_after[keep - 1]);
@@ -148,7 +152,51 @@ fn ple_verify_snapshots_restore_exact_step_state() {
 
     let mut tmp = live.clone();
     assert!(snaps.restore_kept(0, &mut tmp).is_err());
-    assert!(snaps.restore_kept(4, &mut tmp).is_err());
+    assert!(snaps.restore_kept(MAX_VERIFY_BATCH, &mut tmp).is_err());
+}
+
+#[test]
+fn verify_batch8_lazy_budget_and_plain_decode_unchanged() {
+    let cfg = sample_qwen4_35b_cfg();
+    let layout = build_state_and_snap_layout(&cfg, 4096, KvFormat::Q8G32);
+    assert_eq!(layout.n_recurrent, 30);
+    assert_eq!(
+        snap_bytes_for_batch(layout.snap_step_stride, layout.n_recurrent, layout.snap_input_row_bytes, 1),
+        0
+    );
+    let b4_snap = snap_bytes_for_batch(
+        layout.snap_step_stride,
+        layout.n_recurrent,
+        layout.snap_input_row_bytes,
+        DEFAULT_VERIFY_BATCH,
+    );
+    let b8_snap = snap_bytes_for_batch(
+        layout.snap_step_stride,
+        layout.n_recurrent,
+        layout.snap_input_row_bytes,
+        MAX_VERIFY_BATCH,
+    );
+    assert_eq!(
+        b4_snap,
+        align_up((layout.snap_step_stride + 3 * layout.n_recurrent * layout.snap_input_row_bytes) as u64, 4096)
+    );
+    assert_eq!(
+        b8_snap,
+        align_up((layout.snap_step_stride + 7 * layout.n_recurrent * layout.snap_input_row_bytes) as u64, 4096)
+    );
+    assert!(b8_snap < 75 * 1024 * 1024, "compact replay snap at B=8 must stay under 75 MiB, got {b8_snap}");
+    assert!(b8_snap > b4_snap);
+
+    let r1 = compute_dsp_dynamic_va_reserve_for_verify(&cfg, 1, None);
+    let r4 = compute_dsp_dynamic_va_reserve_for_verify(&cfg, DEFAULT_VERIFY_BATCH, None);
+    let r8 = compute_dsp_dynamic_va_reserve_for_verify(&cfg, MAX_VERIFY_BATCH, None);
+    assert_eq!(r1, 16 * 1024 * 1024);
+    assert_eq!(r4, 64 * 1024 * 1024);
+    assert_eq!(r8, 64 * 1024 * 1024);
+
+    for b in 1..=MAX_VERIFY_BATCH {
+        assert!(q4p_batch_fits_l2(&cfg, b), "Qwen4-35B L2 must fit B={b}");
+    }
 }
 
 #[test]
@@ -2725,11 +2773,15 @@ fn make_tracking_step_link_session(
         state_layout,
         state_total_bytes,
         layer_snap_offs: Vec::new(),
+        layer_dn_idx: vec![None; cfg.num_hidden_layers],
         snap_step_stride: 0,
+        n_recurrent: 0,
+        snap_input_row_bytes: 0,
         restore_entries: Vec::new(),
         can_batch_method16: false,
         inv_freq: vec![1.0f32; cfg.rotary_dim / 2],
         mem_at_load: None,
+        aux_tap_tracker: AuxTapOwnerTracker::new(),
     });
 
     let state_ptr = va.rpc.alloc_rpcmem(state_total_bytes).unwrap();
@@ -2817,6 +2869,10 @@ fn make_tracking_step_link_session(
         snap_ptr: std::ptr::null_mut(),
         snap_size: 0,
         snap_dsp_va: 0,
+        snap_max_batch: 0,
+        speculative_wanted: false,
+        verify_buf_cap: 0,
+        drafter_reserved_va: 0,
         expert_cache,
         step_link: Some(link),
         step_link_mem: Some((mem_ptr, mem_dsp_va)),
@@ -2825,10 +2881,19 @@ fn make_tracking_step_link_session(
         prefetch_top: usize::MAX,
         profile: false,
         prof_tokens: 0,
+        verify_passes: 0,
+        verify_tokens_total: 0,
+        verify_unique_experts_total: 0,
+        verify_routed_assignments_total: 0,
+        verify_demand_misses_total: 0,
+        verify_demand_miss_bytes_total: 0,
+        verify_dio_bytes_total: 0,
+        last_verify_stats: Qwen4VerifyStats::default(),
+        last_replay_us: 0,
         logits_hash_enabled: false,
         logits_hash: LOGITS_HASH_INIT,
         logits_hash_steps: 0,
-        verify_hashes_after: [0u64; 4],
+        verify_hashes_after: [0u64; MAX_VERIFY_BATCH],
         verify_hashes_len: 0,
         lookahead_hidden: vec![0.0f32; hs],
         lookahead_mixed_b: Vec::new(),
@@ -2855,6 +2920,15 @@ fn make_tracking_step_link_session(
         act_sc: vec![0.0f32; hc_hs / 32],
         act_sum: vec![0i32; hc_hs / 32],
         aux_buf: [0.0f32; 128],
+        session_id: model.aux_tap_tracker.alloc_session_id(),
+        aux_hidden_layers: Vec::new(),
+        aux_final_slot: None,
+        aux_tap_cfg: AegonAuxTapCfg::default(),
+        aux_tap_ptr: std::ptr::null_mut(),
+        aux_tap_size: 0,
+        aux_tap_dsp_va: 0,
+        aux_tap_rows: 0,
+        aux_tap_host_synced: Cell::new(false),
         logits: vec![0.0f32; cfg.vocab_size],
         logits_valid: false,
         model,
@@ -3491,4 +3565,278 @@ fn twopool_mixed_host_simulation_eviction_parity() {
     ref_eng.drain_prefetches();
     tp_eng.drain_prefetches();
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn qwen4_moe_hexagon_aux_tap_validation_lifecycle_and_zero_cost() {
+    let (_va, mut sess, _counters, _path) = make_tracking_step_link_session("aux_tap_lifecycle");
+    let n_layers = sess.model.cfg.num_hidden_layers;
+    let hs = sess.model.cfg.hidden_size;
+    let base_pinned = sess.pinned_bytes();
+
+    assert!(sess.supports_aux_hidden());
+    assert!(sess.aux_hidden_layers().is_empty());
+    assert!(sess.verify_aux_hidden(0).is_empty());
+    assert!(sess.verify_aux_hidden_device().is_none());
+    assert_eq!(sess.model.aux_tap_tracker.current_owner(), 0);
+
+    assert!(sess.set_aux_hidden_layers(&[n_layers + 1]).is_err());
+    assert!(sess.set_aux_hidden_layers(&[0, 0]).is_err());
+    assert!(sess.set_aux_hidden_layers(&[0, 1, 2, 3, 4, 5, 6, 7, 8]).is_err());
+    assert_eq!(sess.pinned_bytes(), base_pinned);
+
+    sess.set_aux_hidden_layers(&[0, n_layers]).unwrap();
+    assert_eq!(sess.aux_hidden_layers(), &[0, n_layers]);
+    assert_eq!(sess.aux_final_slot, Some(1));
+    assert_ne!(sess.aux_tap_dsp_va, 0);
+    assert!(sess.pinned_bytes() > base_pinned);
+    assert_eq!(sess.model.aux_tap_tracker.current_owner(), sess.session_id);
+    assert!(sess.verify_aux_hidden_device().is_none());
+
+    let mixed_rows: Vec<f32> = (0..2 * hs).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    sess.aux_tap_rows = 2;
+    sess.write_final_aux_tap_rows(&mixed_rows, 2).unwrap();
+    let view = sess.verify_aux_hidden_device().expect("device view present");
+    assert_eq!(view.handle, sess.aux_tap_dsp_va);
+    assert_eq!(view.rows, 2);
+    assert_eq!(view.row_stride_bytes, 2 * hs * 4);
+    assert_eq!(view.dtype, AuxHiddenDtype::F32);
+    assert_eq!(&sess.verify_aux_hidden(0)[hs..2 * hs], &mixed_rows[..hs]);
+    assert_eq!(&sess.verify_aux_hidden(1)[hs..2 * hs], &mixed_rows[hs..2 * hs]);
+    assert!(sess.verify_aux_hidden(2).is_empty());
+
+    sess.reset();
+    assert!(sess.verify_aux_hidden(0).is_empty());
+    assert!(sess.verify_aux_hidden_device().is_none());
+
+    sess.set_aux_hidden_layers(&[]).unwrap();
+    assert!(sess.aux_hidden_layers().is_empty());
+    assert_eq!(sess.aux_tap_dsp_va, 0);
+    assert_eq!(sess.pinned_bytes(), base_pinned);
+    assert_eq!(sess.model.aux_tap_tracker.current_owner(), 0);
+    let _ = std::fs::remove_file(&_path);
+}
+
+#[test]
+fn qwen4_moe_hexagon_pause_step_link_keeps_dsp_lease_active() {
+    let (_va, mut sess, _counters, path) = make_tracking_step_link_session("pause_keeps_lease");
+    assert!(sess.model.dsp_lease.is_active());
+    sess.pause_step_link().unwrap();
+    assert!(
+        sess.model.dsp_lease.is_active(),
+        "pause_step_link must keep the DSP lease active within a turn"
+    );
+    sess.yield_dsp();
+    assert!(
+        !sess.model.dsp_lease.is_active(),
+        "yield_dsp must release the DSP lease between turns"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn qwen4_moe_hexagon_lm_head_dsp_info_any_accepts_q4_and_rejects_invalid() {
+    use crate::fastrpc::test_va_rpc::TestVaGuard;
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    use aegon_core::mtp_weights::q8_g32_total_bytes;
+    use aegon_core::quant::{q2_g32_total_bytes, q2_g64_total_bytes, q3_g32_total_bytes, q4_g32_total_bytes};
+
+    let mut cfg = sample_qwen4_35b_cfg();
+    cfg.num_hidden_layers = 1;
+    cfg.recurrent_layers = vec![false];
+    cfg.vocab_size = 16;
+    cfg.hidden_size = 64;
+    cfg.hc_count = 2;
+    cfg.hc_lowrank = 16;
+    cfg.num_attention_heads = 2;
+    cfg.num_key_value_heads = 1;
+    cfg.head_dim = 32;
+    cfg.rotary_dim = 32;
+    cfg.num_experts = 2;
+    cfg.num_experts_per_tok = 1;
+    cfg.moe_intermediate_size = 32;
+    cfg.shared_expert_intermediate_size = 32;
+    cfg.ple_layers = vec![];
+    cfg.tie_word_embeddings = false;
+    let expected_sc_off = q4_g32_scales_offset(cfg.vocab_size, cfg.hidden_size) as u32;
+    let cfg_json = cfg.to_json_bytes();
+    let tok_json = r#"{"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+    let tok_bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
+    let state_layout = Qwen4MoeHexStateLayout::from_config(&cfg, 8);
+    let state_total_bytes = state_layout.total_bytes;
+
+    let va = TestVaGuard::new(4 * 1024 * 1024);
+    let build_model = |tag: &str,
+                       head: Option<(DType, u32, Vec<u8>)>,
+                       lm_head_dsp_va: u64,
+                       lm_head_sc_off: u32| {
+        let path = std::env::temp_dir().join(format!(
+            "aegon_q4_lm_head_info_{}_{}_{}.aegon",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, &cfg_json, &tok_bin).unwrap();
+            if let Some((dt, flags, data)) = head {
+                wr.add_tensor_with_flags(
+                    "output.weight",
+                    dt,
+                    &[cfg.vocab_size as u64, cfg.hidden_size as u64],
+                    flags,
+                    &data,
+                )
+                .unwrap();
+            }
+            wr.finish().unwrap();
+        }
+        let weights = WeightSource::open(&path).unwrap();
+        let tokenizer = AegonTokenizer::from_bytes(&tok_bin).unwrap();
+        let model = Qwen4MoeHexagonModel {
+            weights,
+            cfg: cfg.clone(),
+            tokenizer,
+            rpc: Arc::clone(&va.rpc),
+            dsp_handle: 1,
+            vtcm_bytes: 0,
+            dsp_lease: DspResourceLease::new(4, 8 * 1024 * 1024, false, true),
+            slabs: Vec::new(),
+            layer_descs: vec![Qwen4LayerDesc::default(); cfg.num_hidden_layers],
+            expert_names: Vec::new(),
+            max_expert_bytes: 0,
+            ple_weights: (0..cfg.num_hidden_layers).map(|_| None).collect(),
+            output_hc_norm: vec![1.0f32; cfg.hc_hidden_size()],
+            output_hc_down: "output_hc_down.weight".to_string(),
+            output_hc_up: "output_hc_up.weight".to_string(),
+            lm_head_name: "output.weight".to_string(),
+            lm_head_ptr: std::ptr::null_mut(),
+            lm_head_size: 0,
+            lm_head_dsp_va,
+            lm_head_sc_off,
+            kv_format: KvFormat::F16,
+            state_layout: state_layout.clone(),
+            state_total_bytes,
+            layer_snap_offs: Vec::new(),
+            layer_dn_idx: vec![None; cfg.num_hidden_layers],
+            snap_step_stride: 0,
+            n_recurrent: 0,
+            snap_input_row_bytes: 0,
+            restore_entries: Vec::new(),
+            can_batch_method16: false,
+            inv_freq: vec![1.0f32; cfg.rotary_dim / 2],
+            mem_at_load: None,
+            aux_tap_tracker: AuxTapOwnerTracker::new(),
+        };
+        (model, path)
+    };
+
+    let q4_bytes = vec![0u8; q4_g32_total_bytes(cfg.vocab_size, cfg.hidden_size)];
+    let (m_ok, p_ok) = build_model(
+        "ok_q4",
+        Some((DType::Q4G32, 0, q4_bytes.clone())),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_ok.lm_head_dsp_info_any(), Some((0x2000_0000, expected_sc_off, false)));
+    drop(m_ok);
+    let _ = std::fs::remove_file(&p_ok);
+
+    let (m_unm, p_unm) = build_model(
+        "unmapped",
+        Some((DType::Q4G32, 0, q4_bytes.clone())),
+        0,
+        expected_sc_off,
+    );
+    assert_eq!(m_unm.lm_head_dsp_info_any(), None);
+    drop(m_unm);
+    let _ = std::fs::remove_file(&p_unm);
+
+    let (m_hi, p_hi) = build_model(
+        "va_u64",
+        Some((DType::Q4G32, 0, q4_bytes.clone())),
+        0x1_0000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_hi.lm_head_dsp_info_any(), None);
+    drop(m_hi);
+    let _ = std::fs::remove_file(&p_hi);
+
+    let (m_al, p_al) = build_model(
+        "misaligned",
+        Some((DType::Q4G32, 0, q4_bytes.clone())),
+        0x2000_0040,
+        expected_sc_off,
+    );
+    assert_eq!(m_al.lm_head_dsp_info_any(), None);
+    drop(m_al);
+    let _ = std::fs::remove_file(&p_al);
+
+    let (m_sc, p_sc) = build_model(
+        "bad_sc_off",
+        Some((DType::Q4G32, 0, q4_bytes.clone())),
+        0x2000_0000,
+        expected_sc_off + 4,
+    );
+    assert_eq!(m_sc.lm_head_dsp_info_any(), None);
+    drop(m_sc);
+    let _ = std::fs::remove_file(&p_sc);
+
+    let (m_rot, p_rot) = build_model(
+        "rotated",
+        Some((DType::Q4G32, 6, q4_bytes)),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_rot.lm_head_dsp_info_any(), None);
+    drop(m_rot);
+    let _ = std::fs::remove_file(&p_rot);
+
+    let (m_q3, p_q3) = build_model(
+        "q3",
+        Some((DType::Q3G32, 0, vec![0u8; q3_g32_total_bytes(cfg.vocab_size, cfg.hidden_size)])),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_q3.lm_head_dsp_info_any(), None);
+    drop(m_q3);
+    let _ = std::fs::remove_file(&p_q3);
+
+    let (m_q2_32, p_q2_32) = build_model(
+        "q2_32",
+        Some((DType::Q2G32, 0, vec![0u8; q2_g32_total_bytes(cfg.vocab_size, cfg.hidden_size)])),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_q2_32.lm_head_dsp_info_any(), None);
+    drop(m_q2_32);
+    let _ = std::fs::remove_file(&p_q2_32);
+
+    let (m_q2_64, p_q2_64) = build_model(
+        "q2_64",
+        Some((DType::Q2G64, 0, vec![0u8; q2_g64_total_bytes(cfg.vocab_size, cfg.hidden_size)])),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_q2_64.lm_head_dsp_info_any(), None);
+    drop(m_q2_64);
+    let _ = std::fs::remove_file(&p_q2_64);
+
+    let (m_q8, p_q8) = build_model(
+        "q8",
+        Some((DType::Q8G32, 0, vec![0u8; q8_g32_total_bytes(cfg.vocab_size, cfg.hidden_size)])),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_q8.lm_head_dsp_info_any(), None);
+    drop(m_q8);
+    let _ = std::fs::remove_file(&p_q8);
+
+    let (m_miss, p_miss) = build_model("missing", None, 0x2000_0000, expected_sc_off);
+    assert_eq!(m_miss.lm_head_dsp_info_any(), None);
+    drop(m_miss);
+    let _ = std::fs::remove_file(&p_miss);
+    drop(va);
 }

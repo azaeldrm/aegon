@@ -599,12 +599,12 @@ impl VkContext {
         let mut cache_sig: u64 = 0xcbf29ce484222325;
         for spv in [
             SPV_Q4_GEMV, SPV_Q4_GEMV_FLAT, SPV_Q4_GEMV_F16, SPV_Q4_GEMV_GLU, SPV_Q4_GEMV_GLU_FLAT, SPV_Q4_GEMV_GLU_F16,
-            SPV_Q4_GEMM, SPV_Q4_GEMM_EXACT, SPV_Q4_GEMM_F16, SPV_Q4_GEMM_DP4A, SPV_Q4_GEMM_DP4A_TILED,
+            SPV_Q4_GEMM, SPV_Q4_GEMM_EXACT, SPV_Q4_GEMM_GLU_EXACT, SPV_Q4_GEMM_F16, SPV_Q4_GEMM_DP4A, SPV_Q4_GEMM_DP4A_TILED,
             SPV_QUANT_ACT, SPV_QUANT_ACT_VERIFY, SPV_FWHT, SPV_QUANT_ACT_HAD, SPV_Q2K_GEMV, SPV_Q4K_GEMV,
             SPV_Q2G32_GEMV, SPV_Q2G32_GEMV_GLU, SPV_Q2G32_GEMM, SPV_Q2G32_GEMM_GLU,
             SPV_Q2G32_GEMM_DP4A, SPV_Q2G32_GEMM_DP4A_GLU, SPV_Q2G32_TRUNK_GEMM_DP4A, SPV_Q2G32_GEMM_DP4A_TILED,
             SPV_Q2G64_GEMV, SPV_Q2G64_GEMV_GLU, SPV_Q2G64_GEMM_DP4A, SPV_Q2G64_GEMM_DP4A_TILED,
-            SPV_Q3G32_GEMV, SPV_Q3G32_GEMV_GLU, SPV_Q3G32_GEMM_DP4A, SPV_Q3G32_GEMM_DP4A_TILED,
+            SPV_Q3G32_GEMV, SPV_Q3G32_GEMV_GLU, SPV_Q3G32_GEMM_EXACT, SPV_Q3G32_GEMM_GLU_EXACT, SPV_Q3G32_GEMM_DP4A, SPV_Q3G32_GEMM_DP4A_TILED,
             SPV_F32_GEMV, SPV_RMSNORM, SPV_RMSNORM_FUSE, SPV_RMSNORM_BATCH, SPV_ACT_MUL, SPV_ATTN,
             SPV_ATTN_Q8, SPV_ATTN_Q8_OLD, SPV_ATTN_Q8_COMBINE,
             SPV_DELTANET, SPV_CONV_SILU, SPV_QWEN4_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8,
@@ -871,6 +871,11 @@ impl VkContext {
         let p_q4_gemv_glu_flat = make_pipe(SPV_Q4_GEMV_GLU_FLAT, 3, 36)?;
         let p_q4_gemm = make_pipe(SPV_Q4_GEMM, 3, 32)?;
         let p_q4_gemm_exact = make_pipe(SPV_Q4_GEMM_EXACT, 3, 32)?;
+        let p_q4_gemm_glu_exact = make_pipe(
+            SPV_Q4_GEMM_GLU_EXACT,
+            3,
+            std::mem::size_of::<crate::ops::VerifyGemmGluPush>() as u32,
+        )?;
         let p_q4_gemm_f16 = if f16_prefill_ok {
             make_pipe(SPV_Q4_GEMM_F16, 3, 32).ok()
         } else {
@@ -939,6 +944,16 @@ impl VkContext {
         };
         let p_q3g32_gemv = make_pipe(SPV_Q3G32_GEMV, 3, 36)?;
         let p_q3g32_gemv_glu = make_pipe(SPV_Q3G32_GEMV_GLU, 3, 44)?;
+        let p_q3g32_gemm_exact = make_pipe(
+            SPV_Q3G32_GEMM_EXACT,
+            3,
+            std::mem::size_of::<crate::ops::Q3g32GemmPush>() as u32,
+        )?;
+        let p_q3g32_gemm_glu_exact = make_pipe(
+            SPV_Q3G32_GEMM_GLU_EXACT,
+            3,
+            std::mem::size_of::<crate::ops::Q3VerifyGemmGluPush>() as u32,
+        )?;
         let p_q3g32_moe_gemv = make_pipe(SPV_Q3G32_MOE_GEMV, 3, 36)?;
         let p_q3g32_moe_gemm = make_pipe(SPV_Q3G32_MOE_GEMM, 3, 36)?;
         let p_q3g32_moe_gemm_glu = make_pipe(SPV_Q3G32_MOE_GEMM_GLU, 4, 52)?;
@@ -1122,6 +1137,7 @@ impl VkContext {
             p_q4_gemv_glu_flat,
             p_q4_gemm,
             p_q4_gemm_exact,
+            p_q4_gemm_glu_exact,
             p_q4_gemm_f16,
             p_q4_gemm_dp4a,
             p_q4_gemm_dp4a_tiled,
@@ -1147,6 +1163,8 @@ impl VkContext {
             p_q2g64_gemm_dp4a_tiled,
             p_q3g32_gemv,
             p_q3g32_gemv_glu,
+            p_q3g32_gemm_exact,
+            p_q3g32_gemm_glu_exact,
             p_q3g32_moe_gemv,
             p_q3g32_moe_gemm,
             p_q3g32_moe_gemm_glu,
