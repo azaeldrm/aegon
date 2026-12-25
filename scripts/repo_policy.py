@@ -16,6 +16,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
+from gen_catalog import catalog_problems
 from policy_contracts import CONTRACTS
 from source_lexer import COMMENT, DOCSTRING, STRING, Token, blank, scanner_for, tokens
 
@@ -388,6 +389,10 @@ def check_gradle_no_stop(repo: Repo) -> list[str]:
     return bad
 
 
+def check_catalog(repo: Repo) -> list[str]:
+    return catalog_problems(repo.read)
+
+
 COMMENT_EXEMPT = re.compile(r"(?:.*/)?gradlew(?:\.bat)?")
 API_DOCS = {
     "include/aegon.h": "c",
@@ -622,6 +627,7 @@ CHECKS: dict[str, Callable[[Repo], list[str]]] = {
     "ignore-files": check_ignore_files,
     "agent-files": check_agent_files,
     "gradle-no-stop": check_gradle_no_stop,
+    "catalog": check_catalog,
     "comments": check_comments,
 }
 
@@ -636,6 +642,7 @@ DESCRIPTIONS: dict[str, str] = {
     "ignore-files": ".gitignore covers build output, matches no tracked file, and .ignore hides only noise.",
     "agent-files": "AGENTS.md is the only agent instruction file, and the repository has no symlinks.",
     "gradle-no-stop": "No tracked script or workflow stops the Gradle daemon (pass --no-daemon instead).",
+    "catalog": "models.json is valid, agrees with publish-hf.py, and its generated Kotlin and TypeScript are current.",
     "comments": "Code has no comments or docstrings; public API docs are short, attached and cannot go stale.",
 }
 

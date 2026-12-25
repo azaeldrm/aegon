@@ -642,6 +642,16 @@ export {
 } from './chatTemplate';
 
 export {
+  AEGON_MODELS,
+  PUBLISHED_MODELS,
+  findModel,
+  recommendedModel,
+  type AegonDrafterFile,
+  type AegonDrafterSpec,
+  type AegonModelSpec,
+} from './catalog';
+
+export {
   createMurmurAegonAdapter,
   EdgeLlmError,
   type AegonDriver,
