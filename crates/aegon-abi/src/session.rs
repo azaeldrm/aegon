@@ -55,6 +55,8 @@ pub struct AegonSession {
     pub(super) dspark_paused_for_session: bool,
     pub(super) dspark_cpu_aux_start: usize,
     pub(super) dspark_cpu_aux_buf: Vec<f32>,
+    pub(super) dflash_npu_aux_start: usize,
+    pub(super) dflash_npu_aux_buf: Vec<f32>,
     pub(super) mtp_kv_slots: MtpKvSlots,
     pub(super) mtp_commit_tokens: Vec<u32>,
     pub(super) mtp_commit_hiddens: Vec<f32>,
@@ -259,6 +261,8 @@ unsafe fn aegon_session_create_inner(
         dspark_paused_for_session: false,
         dspark_cpu_aux_start: 0,
         dspark_cpu_aux_buf: Vec::new(),
+        dflash_npu_aux_start: 0,
+        dflash_npu_aux_buf: Vec::new(),
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
@@ -349,6 +353,8 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
             }
             s.dspark_cpu_aux_start = 0;
             s.dspark_cpu_aux_buf.clear();
+            s.dflash_npu_aux_start = 0;
+            s.dflash_npu_aux_buf.clear();
             s.spec_policy.start_conversation();
             s.spec_stats = AegonSpecStats::default();
             s.pending_tokens.clear();

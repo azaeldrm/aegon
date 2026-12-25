@@ -213,6 +213,9 @@ fn detach_draft_model(s: &mut AegonSession) -> Result<(), String> {
     s.dspark_paused_for_session = false;
     s.dspark_cpu_aux_start = 0;
     s.dspark_cpu_aux_buf.clear();
+    s.dflash_npu_aux_start = 0;
+    s.dflash_npu_aux_buf.clear();
+    s.dflash_npu_aux_buf.shrink_to_fit();
     s.inner.set_prefill_hidden_window(0);
     s.inner.set_aux_host_readback(true);
     let _ = s.inner.set_aux_hidden_layers(&[]);
@@ -232,6 +235,9 @@ fn configure_per_token_mtp(s: &mut AegonSession) {
     s.dspark_paused_for_session = false;
     s.dspark_cpu_aux_start = 0;
     s.dspark_cpu_aux_buf.clear();
+    s.dflash_npu_aux_start = 0;
+    s.dflash_npu_aux_buf.clear();
+    s.dflash_npu_aux_buf.shrink_to_fit();
     s.inner.set_aux_host_readback(true);
     let _ = s.inner.set_aux_hidden_layers(&[]);
     s.inner.restore_drafter_va();
@@ -492,6 +498,9 @@ fn attach_dflash_draft_model(
     s.mtp_drafter = None;
     s.dspark_cpu_aux_start = 0;
     s.dspark_cpu_aux_buf.clear();
+    s.dflash_npu_aux_start = 0;
+    s.dflash_npu_aux_buf.clear();
+    s.dflash_npu_aux_buf.shrink_to_fit();
     s.inner.restore_drafter_va();
     let mut eff_max_k = max_wanted;
     while eff_max_k > 1 && !s.inner.can_speculative_verify(1 + eff_max_k) {
