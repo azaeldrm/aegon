@@ -31,6 +31,7 @@ pub struct Qwen4MoeHexagonSession {
     pub(super) verify_demand_miss_bytes_total: u64,
     pub(super) verify_dio_bytes_total: u64,
     pub(super) last_verify_stats: Qwen4VerifyStats,
+    pub(super) last_replay_us: u64,
     pub(super) logits_hash_enabled: bool,
     pub(super) logits_hash: u64,
     pub(super) logits_hash_steps: u64,
@@ -354,6 +355,7 @@ impl Qwen4MoeHexagonSession {
             verify_demand_miss_bytes_total: 0,
             verify_dio_bytes_total: 0,
             last_verify_stats: Qwen4VerifyStats::default(),
+            last_replay_us: 0,
             logits_hash_enabled,
             logits_hash: LOGITS_HASH_INIT,
             logits_hash_steps: 0,
@@ -443,6 +445,35 @@ impl Qwen4MoeHexagonSession {
     #[inline]
     pub fn last_verify_stats(&self) -> Qwen4VerifyStats {
         self.last_verify_stats
+    }
+
+    #[inline]
+    pub fn last_replay_us(&self) -> u64 {
+        self.last_replay_us
+    }
+
+    #[inline]
+    pub fn cache_io_counters(&self) -> (u64, u64, u64, u64) {
+        let st = self.expert_cache.stats();
+        let dio = self
+            .expert_cache
+            .direct_io_stats()
+            .map(|(_, s)| s.bytes_read)
+            .unwrap_or(0);
+        let t2_hits = self
+            .expert_cache
+            .ram_tier_stats()
+            .map(|s| s.hits)
+            .unwrap_or(0);
+        (st.hits, st.misses, dio, t2_hits)
+    }
+
+    #[inline]
+    pub fn ram_tier_bytes_resident(&self) -> u64 {
+        self.expert_cache
+            .ram_tier_stats()
+            .map(|s| s.bytes_resident)
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -987,6 +1018,7 @@ impl Qwen4MoeHexagonSession {
         let vocab = self.model.cfg.vocab_size;
 
         if b == 1 {
+            let stats_before = self.expert_cache.stats();
             let dio_before = self
                 .expert_cache
                 .direct_io_stats()
@@ -1001,6 +1033,7 @@ impl Qwen4MoeHexagonSession {
             }
             logits_out[0].copy_from_slice(&self.logits);
             self.last_verify_batch = 1;
+            let stats_after = self.expert_cache.stats();
             let dio_after = self
                 .expert_cache
                 .direct_io_stats()
@@ -1008,13 +1041,15 @@ impl Qwen4MoeHexagonSession {
                 .unwrap_or(0);
             let n_layers = self.model.cfg.num_hidden_layers as u64;
             let top_k = self.model.cfg.num_experts_per_tok as u64;
+            let misses = stats_after.misses.saturating_sub(stats_before.misses);
+            let dio_delta = dio_after.saturating_sub(dio_before);
             self.last_verify_stats = Qwen4VerifyStats {
                 batch: 1,
                 unique_experts: n_layers * top_k,
                 routed_assignments: n_layers * top_k,
-                demand_misses: 0,
-                demand_miss_bytes: 0,
-                dio_bytes: dio_after.saturating_sub(dio_before),
+                demand_misses: misses,
+                demand_miss_bytes: dio_delta,
+                dio_bytes: dio_delta,
             };
             return Ok(());
         }
@@ -1174,6 +1209,7 @@ impl Qwen4MoeHexagonSession {
             self.verify_hashes_len = 0;
         }
         self.last_verify_batch = 0;
+        self.last_replay_us = 0;
 
         if keep_tokens == batch_len {
             return Ok(());
@@ -1256,6 +1292,7 @@ impl Qwen4MoeHexagonSession {
             self.model
                 .rpc
                 .invoke(self.model.dsp_handle, 16, 3, 1, &mut args)?;
+            self.last_replay_us = utimer_ns(stats[1]) / 1000;
         }
         Ok(())
     }

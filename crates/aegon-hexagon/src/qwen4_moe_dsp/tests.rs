@@ -2889,6 +2889,7 @@ fn make_tracking_step_link_session(
         verify_demand_miss_bytes_total: 0,
         verify_dio_bytes_total: 0,
         last_verify_stats: Qwen4VerifyStats::default(),
+        last_replay_us: 0,
         logits_hash_enabled: false,
         logits_hash: LOGITS_HASH_INIT,
         logits_hash_steps: 0,
