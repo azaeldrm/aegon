@@ -30,7 +30,7 @@ apps/aegon-bench    bindings/expo-aegon    android/aegon-sdk (AAR)    aegon-cli
 | `aegon-abi` | The `aegon_*` C functions, backend selection, and `aegon-cli` | all of the above |
 | `aegon-probe` | Hardware probes for CPU, Vulkan, FastRPC and storage. Not part of the engine | nothing |
 
-File names say the model family: `qwen35*` also runs LFM, MiniCPM5 and Granite; `gemma4*`; `qwen4_moe*`; `dory2*` runs looped Nemotron Dory2 models (CPU, Vulkan and Hexagon); `mtp_*`, `dspark*`, and `dflash*` (`aegon-core/src/dflash.rs`, `aegon-cpu/src/dflash.rs`, `aegon-vulkan/src/dflash_vk.rs`, `aegon-hexagon/src/dflash_dsp.rs`) are drafters. The packer CLI is `aegon-core/src/bin/aegon_pack.rs`; benchmark tools are in each crate's `src/bin/`.
+File names say the model family: `qwen35*` also runs LFM, MiniCPM5 and Granite; `gemma4*`; `qwen4_moe*`; `dory2*` runs looped Nemotron Dory2 models (CPU, Vulkan and Hexagon); `mtp_*`, `dspark*`, and `dflash*` (`aegon-core/src/dflash.rs`, `aegon-cpu/src/dflash.rs`, `aegon-vulkan/src/dflash_vk.rs`, `aegon-hexagon/src/dflash_dsp.rs`) are drafters. On the S24 Ultra, the DFlash drafter is recommended for Granite 4.2 3B on Hexagon; it is not recommended for Qwen4-35B-A3B on phones or for LFM3-1.7B on Hexagon (`BENCHMARKS.md`, section Y). The packer CLI is `aegon-core/src/bin/aegon_pack.rs`; benchmark tools are in each crate's `src/bin/`.
 
 The largest modules are folders. Their `mod.rs` holds the imports and shared helpers, and each file starts with a line saying what it covers:
 

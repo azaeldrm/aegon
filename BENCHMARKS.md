@@ -1112,6 +1112,73 @@ Not measured in this pass: `q3_m` packs on the phone, hot-phone runs, and `Grani
 
 ¹ Cool rerun on AC power (`51% → 52%`, `36.8–37.1 °C`, Thermal Status 0), replacing the hot-phone (`41.3–42.1 °C`) `34.2 tok/s` figure in section V2; 3/3 prose outputs byte-identical to plain, `ORION-9472` recalled on the 1,159-token HMX run. Raw logs: `.local/missions/q4-drafters/`.
 
+### Y. DFlash and DFlash2 drafters on the NPU, the GPU and the CPU (`feature/dflash2`, `838d49f`, 2026-12-25, S24 Ultra)
+
+What changed:
+- **One runner for DFlash v1 and DFlash2** on Hexagon, Vulkan and CPU, tested with `LiquidAI/LFM3-1.7B-DFlash2`, `intel-ai/granite-4.2-3b-speculator.dflash` and `RadixArk/Qwen4-35B-A3B-Dflash2`.
+- **Drafted text on the NPU now matches plain decoding** (`42163ee`). Before, attaching a drafter changed the prefill block sizes, HMX rounded differently, and LFM3 and Granite could write different text.
+- **Faster LFM3 draft round on the NPU** (`82a6acd`): about 38 ms with the changes switched off, 22 ms with them on.
+
+**Which drafter to use on this phone:**
+
+| Model | Backend | Advice |
+| :--- | :--- | :--- |
+| Granite 4.2 3B | Hexagon | Use it: faster on all four texts, also against n-gram drafting alone |
+| LFM3-1.7B | Vulkan | Clear gain on maths only; about the same as n-gram drafting alone on the other texts |
+| LFM3-1.7B | Hexagon | Not recommended: n-gram drafting alone is faster on prose and grounded text |
+| Qwen4-35B-A3B | Hexagon | Not recommended: expected slower than plain on prose, code and maths (Y4) |
+
+**Y1. Speed on the NPU** (greedy, 256 new tokens, decode tok/s through the C API). Plain and drafted are medians of 3 runs in alternating order. "N-gram only" is speculative decoding without a drafter model: median of 3 for LFM3, one run at the end for Granite. The drafted runs use n-gram drafts as well.
+
+| Model | Text | Plain | N-gram only | Drafter + n-gram | Against plain | Against n-gram only |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Granite 4.2 3B | Prose | 19.5 | 19.9 | **24.3** | **1.24×** | 1.22× |
+| Granite 4.2 3B | Code | 18.7 | 19.1 | **28.8** | **1.54×** | 1.51× |
+| Granite 4.2 3B | Maths | 18.6 | 20.3 | **27.6** | **1.48×** | 1.36× |
+| Granite 4.2 3B | Grounded | 19.2 | 38.7 | **41.1** | **2.14×** | 1.06× |
+| LFM3-1.7B | Prose | 35.8 | **38.9** | 34.8 | 0.97× | 0.89× |
+| LFM3-1.7B | Code | 38.6 | 50.0 | **53.1** | 1.38× | 1.06× |
+| LFM3-1.7B | Maths | 39.5 | 41.7 | **45.5** | 1.15× | 1.09× |
+| LFM3-1.7B | Grounded | 39.6 | **66.8** | 59.3 | 1.50× | 0.89× |
+
+- Tokens per drafter round (accepted drafts plus one; prose / code / maths / grounded): Granite 1.73 / 2.52 / 2.41 / 3.68, LFM3 1.20 / 2.00 / 3.67 / 5.48. On LFM3 prose and code the policy paused the drafter after 4–6 rounds.
+- Why LFM3 gains little: one draft round costs 21–29 ms and a plain token about 25 ms. The drafter always computes a full block of 16 tokens. Granite's drafter needs only 8–12 ms, against about 52 ms for a plain token.
+
+**Y2. Speed on the GPU, LFM3-1.7B.** Medians of 2 runs in alternating order, n-gram only once. The GPU read 1,000 MHz before and after every run.
+
+| Text | Plain | N-gram only | Drafter + n-gram | Against plain | Against n-gram only |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Prose | 39.4 | 38.0 | 41.0 | 1.04× | 1.08× |
+| Code | 39.7 | 49.7 | 50.0 | 1.26× | 1.01× |
+| Maths | 38.3 | 41.7 | **59.2** | **1.54×** | **1.42×** |
+| Grounded | 40.5 | 73.5 | 76.0 | 1.88× | 1.03× |
+
+**Y3. LFM3 draft round on the NPU, by switch** (one run per setting, one after the other; wall ms per round on prose / code):
+
+| Setting | Draft round |
+| :--- | :---: |
+| All off | 38.3 / 38.2 |
+| `AEGON_DFLASH_OPT1` (vector convolution) | 22.3 / 23.0 |
+| `OPT1` + `OPT2` (fused draft operations, default) | 22.1 / 21.6 |
+| `OPT1` + `OPT2` + `OPT3` (UDMA weight copies for HMX) | 25.9 / 24.5 |
+| HVX only (`AEGON_DFLASH_HMX=0`) | 26.2 / 26.4 |
+
+`OPT1` gives nearly all of the gain. `OPT3` was slower, so it stays off. Tokens per second in this sweep are not comparable between settings, because phone speed drifted and the policy chose different drafts.
+
+**Y4. Qwen4-35B-A3B: drafting is not recommended on this phone.** Checking 2 tokens in one batch costs 2.1–2.2× a plain step on the NPU (`Q2_G64` pack, mean 307 ms against 144 ms, 0 wrong tokens in 2,048 rows). With the acceptance measured on the PC, drafting is expected to reach 0.67× on prose, 0.81–0.84× on code, 0.88–0.92× on maths and 1.02–1.06× on grounded text. This is an estimate: the drafter itself was not run on the phone.
+
+**Y5. Memory and downloads.** Peak RSS on the NPU: LFM3 971 → 1,094 MiB (plain figure from an earlier build, `5ca3ff0`), Granite 1,859 (n-gram only) → 1,909 MiB. On the GPU: LFM3 1,185 (n-gram only) → 1,512 MiB. The drafter files are 646 MiB for LFM3 and 1,434 MiB for Granite.
+
+**Y6. Correctness.** Every comparison made on the phone matched plain decoding, token by token:
+- LFM3 and Granite on the NPU: 4 texts × 256 tokens, 3 prompt lengths chosen to hit the earlier fault, a follow-up turn, and every drafted run in Y1. LFM3 also after a session reset, and its n-gram-only runs.
+- LFM3 on the GPU: every drafted run in Y2.
+- `LFM3-1.7B-DSpark` on the NPU, which used the same prefill path: code (128 tokens) and the 3 prompt lengths.
+- No fallback from HMX to HVX. The Granite and GPU n-gram-only runs and the switch sweep in Y3 had no plain run beside them, so their text was not compared.
+
+Conditions: on battery (77% → 57%), background apps closed. The LFM3 NPU runs were the hottest: skin 40–46 °C, battery 36–41 °C, thermal status up to 3. The other speed runs stayed at thermal status 0–1. Raw logs: `.local/missions/dflash2/phone/main/run2/results/`; `phone/main/summarize.py` rebuilds the tables.
+
+---
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).
