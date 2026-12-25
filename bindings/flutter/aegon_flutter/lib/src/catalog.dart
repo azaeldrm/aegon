@@ -445,7 +445,7 @@ const List<AegonModelSpec> aegonModels = <AegonModelSpec>[
     vulkanOnly: false,
     supportsLoops: false,
     tier: 'M',
-    published: false,
+    published: true,
   ),
 ];
 
