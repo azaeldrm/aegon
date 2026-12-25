@@ -1,4 +1,5 @@
 use super::*;
+use aegon_core::config::Qwen4MoeConfig;
 
 #[allow(clippy::large_enum_variant)]
 pub(super) enum SessionInner {
@@ -73,6 +74,12 @@ impl SessionInner {
             SessionInner::Dory2Hexagon(s) => s.model.yield_dsp(),
             _ => {}
         }
+    }
+    pub(super) fn pause_dsp_step_link(&mut self) -> Result<(), String> {
+        if let SessionInner::Qwen4MoeHexagon(s) = self {
+            s.pause_step_link()?;
+        }
+        Ok(())
     }
     pub(super) fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         match self {
@@ -277,6 +284,9 @@ impl SessionInner {
             SessionInner::Qwen35Cpu(s) => s.supports_aux_hidden(),
             SessionInner::Qwen35Vulkan(s) => s.supports_aux_hidden(),
             SessionInner::Qwen35Hexagon(s) => s.supports_aux_hidden(),
+            SessionInner::Qwen4MoeCpu(s) => s.supports_aux_hidden(),
+            SessionInner::Qwen4MoeVulkan(s) => s.supports_aux_hidden(),
+            SessionInner::Qwen4MoeHexagon(s) => s.supports_aux_hidden(),
             _ => false,
         }
     }
@@ -285,6 +295,9 @@ impl SessionInner {
             SessionInner::Qwen35Cpu(s) => s.set_aux_hidden_layers(layers),
             SessionInner::Qwen35Vulkan(s) => s.set_aux_hidden_layers(layers),
             SessionInner::Qwen35Hexagon(s) => s.set_aux_hidden_layers(layers),
+            SessionInner::Qwen4MoeCpu(s) => s.set_aux_hidden_layers(layers),
+            SessionInner::Qwen4MoeVulkan(s) => s.set_aux_hidden_layers(layers),
+            SessionInner::Qwen4MoeHexagon(s) => s.set_aux_hidden_layers(layers),
             _ => {
                 if layers.is_empty() {
                     Ok(())
@@ -295,8 +308,10 @@ impl SessionInner {
         }
     }
     pub(super) fn set_aux_host_readback(&mut self, enable: bool) {
-        if let SessionInner::Qwen35Vulkan(s) = self {
-            s.set_aux_host_readback(enable);
+        match self {
+            SessionInner::Qwen35Vulkan(s) => s.set_aux_host_readback(enable),
+            SessionInner::Qwen4MoeVulkan(s) => s.set_aux_host_readback(enable),
+            _ => {}
         }
     }
     pub(super) fn verify_aux_hidden(&self, row: usize) -> &[f32] {
@@ -304,6 +319,9 @@ impl SessionInner {
             SessionInner::Qwen35Cpu(s) => s.verify_aux_hidden(row),
             SessionInner::Qwen35Vulkan(s) => s.verify_aux_hidden(row),
             SessionInner::Qwen35Hexagon(s) => s.verify_aux_hidden(row),
+            SessionInner::Qwen4MoeCpu(s) => s.verify_aux_hidden(row),
+            SessionInner::Qwen4MoeVulkan(s) => s.verify_aux_hidden(row),
+            SessionInner::Qwen4MoeHexagon(s) => s.verify_aux_hidden(row),
             _ => &[],
         }
     }
@@ -311,18 +329,23 @@ impl SessionInner {
         match self {
             SessionInner::Qwen35Vulkan(s) => s.verify_aux_hidden_device(),
             SessionInner::Qwen35Hexagon(s) => s.verify_aux_hidden_device(),
+            SessionInner::Qwen4MoeVulkan(s) => s.verify_aux_hidden_device(),
+            SessionInner::Qwen4MoeHexagon(s) => s.verify_aux_hidden_device(),
             _ => None,
         }
     }
     pub(super) fn reserve_va_for_drafter(&mut self, drafter_va_bytes: usize) -> Result<(), String> {
         match self {
             SessionInner::Qwen35Hexagon(s) => s.reserve_va_for_drafter(drafter_va_bytes),
+            SessionInner::Qwen4MoeHexagon(s) => s.reserve_va_for_drafter(drafter_va_bytes),
             _ => Ok(()),
         }
     }
     pub(super) fn restore_drafter_va(&mut self) {
-        if let SessionInner::Qwen35Hexagon(s) = self {
-            s.restore_drafter_va();
+        match self {
+            SessionInner::Qwen35Hexagon(s) => s.restore_drafter_va(),
+            SessionInner::Qwen4MoeHexagon(s) => s.restore_drafter_va(),
+            _ => {}
         }
     }
     pub(super) fn prefill_tokens_with_aux(
@@ -334,6 +357,9 @@ impl SessionInner {
             SessionInner::Qwen35Cpu(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
             SessionInner::Qwen35Vulkan(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
             SessionInner::Qwen35Hexagon(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
+            SessionInner::Qwen4MoeCpu(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
+            SessionInner::Qwen4MoeVulkan(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
+            SessionInner::Qwen4MoeHexagon(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
             _ => {
                 if aux_sink.is_some() {
                     Err("aux hidden prefill tap not supported on this backend".into())
@@ -385,10 +411,20 @@ impl SessionInner {
             _ => None,
         }
     }
+    pub(super) fn qwen4_moe_cfg(&self) -> Option<&Qwen4MoeConfig> {
+        match self {
+            SessionInner::Qwen4MoeCpu(s) => Some(&s.model.cfg),
+            SessionInner::Qwen4MoeVulkan(s) => Some(&s.model.cfg),
+            SessionInner::Qwen4MoeHexagon(s) => Some(&s.model.cfg),
+            _ => None,
+        }
+    }
     pub(super) fn vocab_size(&self) -> usize {
         if let Some(c) = self.gemma4_cfg() {
             c.vocab_size
         } else if let Some(c) = self.qwen35_cfg() {
+            c.vocab_size
+        } else if let Some(c) = self.qwen4_moe_cfg() {
             c.vocab_size
         } else {
             self.logits().len().max(1)

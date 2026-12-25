@@ -22,7 +22,9 @@ pub(super) fn parse_spec_max_k_str(val: Option<&str>) -> usize {
 
 pub(super) fn session_spec_max_k(inner: &SessionInner) -> usize {
     match inner {
-        SessionInner::Gemma4Vulkan(_) | SessionInner::Qwen35Vulkan(_) => {
+        SessionInner::Gemma4Vulkan(_)
+        | SessionInner::Qwen35Vulkan(_)
+        | SessionInner::Qwen4MoeVulkan(_) => {
             let env_v = std::env::var("AEGON_SPEC_MAX_K").ok();
             parse_spec_max_k_str(env_v.as_deref())
         }
@@ -359,7 +361,9 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
 pub unsafe extern "C" fn aegon_session_destroy(session: *mut AegonSession) {
     ffi_void_guard("aegon_session_destroy", || {
         if !session.is_null() {
-            unsafe { drop(Box::from_raw(session)) };
+            let mut boxed = unsafe { Box::from_raw(session) };
+            let _ = boxed.inner.pause_dsp_step_link();
+            drop(boxed);
         }
     });
 }
