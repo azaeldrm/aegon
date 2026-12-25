@@ -1,6 +1,7 @@
 package dev.aegon.chat.settings
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import dev.aegon.chat.chat.ChatTemplateFamily
@@ -71,7 +72,7 @@ class SettingsStoreTest {
     val base = AppSettings()
 
     assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(backend = Backend.HEXAGON)))
-    assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(backend = Backend.HYBRID)))
+    assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(backend = Backend.VULKAN)))
     assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(contextSize = 8192)))
     assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(speculativeDecoding = false)))
 
@@ -124,20 +125,51 @@ class SettingsStoreTest {
   }
 
   @Test
-  fun dataStoreRoundTripsHybridBackendAndQ3MProfile() = runTest {
-    val storeFile = tempFolder.newFile("aegon_settings_hybrid_q3m.preferences_pb")
+  fun dataStoreRoundTripsHexagonBackendAndQ3MProfile() = runTest {
+    val storeFile = tempFolder.newFile("aegon_settings_hexagon_q3m.preferences_pb")
     val dataStore = PreferenceDataStoreFactory.create(
       scope = backgroundScope,
       produceFile = { storeFile },
     )
     val store = SettingsStore(dataStore)
 
-    store.setBackend(Backend.HYBRID)
+    store.setBackend(Backend.HEXAGON)
     store.setProfile(PackProfile.Q3_M)
 
     val loaded = store.settings.first()
-    assertEquals(Backend.HYBRID, loaded.backend)
+    assertEquals(Backend.HEXAGON, loaded.backend)
     assertEquals(PackProfile.Q3_M, loaded.profile)
+  }
+
+  @Test
+  fun storedHybridBackendFallsBackToAutoWithoutLosingOtherSettings() = runTest {
+    val mapped = SettingsMapper.fromPreferences(
+      mutablePreferencesOf(
+        SettingsKeys.BACKEND to "HYBRID",
+        SettingsKeys.THEME to ThemeMode.LIGHT.name,
+        SettingsKeys.CONTEXT_SIZE to 8192,
+        SettingsKeys.ACTIVE_MODEL_ID to "gemma-4-E2B-it-q4.aegon",
+      ),
+    )
+    assertEquals(Backend.AUTO, mapped.backend)
+    assertEquals(ThemeMode.LIGHT, mapped.theme)
+    assertEquals(8192, mapped.contextSize)
+    assertEquals("gemma-4-E2B-it-q4.aegon", mapped.activeModelId)
+
+    val storeFile = tempFolder.newFile("aegon_settings_legacy_hybrid.preferences_pb")
+    val dataStore = PreferenceDataStoreFactory.create(
+      scope = backgroundScope,
+      produceFile = { storeFile },
+    )
+    dataStore.edit { prefs ->
+      prefs[SettingsKeys.BACKEND] = "HYBRID"
+      prefs[SettingsKeys.TEMPERATURE] = 0.4
+      prefs[SettingsKeys.MAX_OUTPUT_TOKENS] = 1024
+    }
+    val loaded = SettingsStore(dataStore).settings.first()
+    assertEquals(Backend.AUTO, loaded.backend)
+    assertEquals(0.4, loaded.temperature, 1e-6)
+    assertEquals(1024, loaded.maxOutputTokens)
   }
 
   @Test

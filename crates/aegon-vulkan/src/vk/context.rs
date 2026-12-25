@@ -98,10 +98,6 @@ pub struct VkContext {
     pub p_rmsnorm_batch: VkPipelineObj,
     pub p_qwen4_conv_silu: VkPipelineObj,
     pub p_moe_gather_q8: VkPipelineObj,
-    pub p_kv_export_vhf: Option<VkPipelineObj>,
-    pub p_kv_import_vhf: Option<VkPipelineObj>,
-    pub p_kv_export_q8: Option<VkPipelineObj>,
-    pub p_kv_import_q8: Option<VkPipelineObj>,
     pub p_q4_verify_gemm: [VkPipelineObj; 5],
     pub p_q4_verify_flat8: [VkPipelineObj; 5],
     pub p_q4_verify_gemm_glu: [VkPipelineObj; 5],
@@ -393,10 +389,6 @@ impl Drop for VkContext {
                 &self.p_q2g32_gemm_dp4a_tiled,
                 &self.p_q2g64_gemm_dp4a,
                 &self.p_q2g64_gemm_dp4a_tiled,
-                &self.p_kv_export_vhf,
-                &self.p_kv_import_vhf,
-                &self.p_kv_export_q8,
-                &self.p_kv_import_q8,
             ].into_iter().flatten() {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 if p.owns_layout {

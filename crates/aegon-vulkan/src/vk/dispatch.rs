@@ -337,8 +337,6 @@ impl VkContext {
         }
         let align = self.min_storage_buffer_offset_alignment.max(1);
         let max_range = self.max_storage_buffer_range as u64;
-        #[cfg(debug_assertions)]
-        self.debug_track_dispatch_ranges(pipe, bufs);
         for &(b, off, rng) in bufs {
             if off % align != 0 {
                 return Err(format!(

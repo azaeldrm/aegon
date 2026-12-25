@@ -485,11 +485,9 @@ fn qwen4_moe_35b_scale_hexagon_roundtrip_and_timing() {
 #[test]
 fn qwen4_moe_q8_layout_handoff_roundtrip_and_error_paths() {
     use aegon_core::handoff::{
-        KvFormat, KvLayerQ8, f16_head_major_to_q8g32, kv_q8_tensor_bytes, q8g32_to_f16_head_major,
+        KvFormat, f16_head_major_to_q8g32, kv_q8_tensor_bytes, q8g32_to_f16_head_major,
     };
-    use aegon_hexagon::qwen4_moe_dsp::{
-        Qwen4MoeHexLayerOff, export_qwen4_moe_state_q8_from_bytes,
-    };
+    use aegon_hexagon::qwen4_moe_dsp::Qwen4MoeHexLayerOff;
 
     let cfg = synthetic_qwen4_moe_cfg(4, true);
     let dst_cap = 64usize;
@@ -523,75 +521,6 @@ fn qwen4_moe_q8_layout_handoff_roundtrip_and_error_paths() {
     }
     assert!(prev_end <= q8_layout.total_bytes);
 
-    let mut rng = Lcg(0xfeed_face);
-    let mut q8_layers = Vec::new();
-    for off in &q8_layout.layers {
-        match *off {
-            Qwen4MoeHexLayerOff::FullAttn { .. } => {
-                let mut kv = KvLayerQ8::new(cfg.num_key_value_heads, cfg.head_dim, src_cap, false);
-                for b in kv.k.iter_mut().chain(kv.v.iter_mut()) {
-                    *b = (((rng.next_u32() % 255) as i32 - 127) as i8) as u8;
-                }
-                for s in kv.k_sc.iter_mut().chain(kv.v_sc.iter_mut()) {
-                    *s = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
-                }
-                q8_layers.push(LayerState::KvQ8(kv));
-            }
-            Qwen4MoeHexLayerOff::DeltaNet { .. } => {
-                q8_layers.push(LayerState::Recurrent(RecurrentLayerState {
-                    conv: (0..q8_layout.conv_len).map(|_| rng.f32()).collect(),
-                    s: (0..q8_layout.s_len).map(|_| rng.f32()).collect(),
-                }));
-            }
-        }
-    }
-    let ple_conv_len = q8_layout.ple_state_len * q8_layout.ple_hc_hs;
-    q8_layers.push(LayerState::Recurrent(RecurrentLayerState {
-        conv: (0..ple_conv_len).map(|_| rng.f32()).collect(),
-        s: vec![0.0, 42.0, 0.0, 99.0],
-    }));
-    let logits: Vec<f32> = (0..cfg.vocab_size).map(|_| rng.f32()).collect();
-    let st_q8 = HandoffState {
-        arch: QWEN4_MOE_HANDOFF_ARCH.into(),
-        pos,
-        rope_delta: 0,
-        layers: q8_layers,
-        logits: logits.clone(),
-    };
-
-    let mut q8_buf = vec![0u8; q8_layout.total_bytes];
-    let mut ple = None;
-    import_qwen4_moe_state_into_bytes(&q8_layout, &mut q8_buf, &mut ple, dst_cap, &st_q8).unwrap();
-    let mut out_q8 = HandoffState::default();
-    export_qwen4_moe_state_q8_from_bytes(&q8_layout, &q8_buf, ple.as_ref(), pos, &logits, &mut out_q8)
-        .unwrap();
-    assert_eq!(out_q8.pos, pos);
-    assert_eq!(out_q8.logits, logits);
-    let sc_per = cfg.head_dim / 32;
-    for (l, (sa, sb)) in st_q8.layers.iter().zip(out_q8.layers.iter()).enumerate() {
-        match (sa, sb) {
-            (LayerState::KvQ8(a), LayerState::KvQ8(b)) => {
-                for h in 0..cfg.num_key_value_heads {
-                    for p in 0..pos {
-                        let aq = (h * src_cap + p) * cfg.head_dim;
-                        let bq = (h * dst_cap + p) * cfg.head_dim;
-                        assert_eq!(&a.k[aq..aq + cfg.head_dim], &b.k[bq..bq + cfg.head_dim], "K l={l} h={h} p={p}");
-                        assert_eq!(&a.v[aq..aq + cfg.head_dim], &b.v[bq..bq + cfg.head_dim], "V l={l} h={h} p={p}");
-                        let aso = (h * src_cap + p) * sc_per;
-                        let bso = (h * dst_cap + p) * sc_per;
-                        assert_eq!(&a.k_sc[aso..aso + sc_per], &b.k_sc[bso..bso + sc_per], "Ksc l={l} h={h} p={p}");
-                        assert_eq!(&a.v_sc[aso..aso + sc_per], &b.v_sc[bso..bso + sc_per], "Vsc l={l} h={h} p={p}");
-                    }
-                }
-            }
-            (LayerState::Recurrent(a), LayerState::Recurrent(b)) => {
-                assert_eq!(a.conv, b.conv);
-                assert_eq!(a.s, b.s);
-            }
-            _ => panic!("layer mismatch {l}"),
-        }
-    }
-
     let st_fp16 = build_patterned_state(&cfg, src_cap, pos, [42, 99]);
     let mut q8_from_fp16 = vec![0u8; q8_layout.total_bytes];
     let mut ple2 = None;
@@ -623,12 +552,19 @@ fn qwen4_moe_q8_layout_handoff_roundtrip_and_error_paths() {
         }
     }
 
-    let sentinel = vec![0x6Du8; f32_layout.total_bytes];
+    let mut bad_st = st_fp16.clone();
+    let full_idx = q8_layout
+        .layers
+        .iter()
+        .position(|o| matches!(o, Qwen4MoeHexLayerOff::FullAttn { .. }))
+        .unwrap();
+    bad_st.layers[full_idx] = LayerState::None;
+    let sentinel = vec![0x6Du8; q8_layout.total_bytes];
     let mut untouched = sentinel.clone();
-    let orig_ple = ple.clone();
-    assert!(import_qwen4_moe_state_into_bytes(&f32_layout, &mut untouched, &mut ple, dst_cap, &st_q8).is_err());
+    let orig_ple = ple2.clone();
+    assert!(import_qwen4_moe_state_into_bytes(&q8_layout, &mut untouched, &mut ple2, dst_cap, &bad_st).is_err());
     assert_eq!(untouched, sentinel);
-    assert_eq!(ple, orig_ple);
+    assert_eq!(ple2, orig_ple);
 }
 
 #[test]

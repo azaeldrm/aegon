@@ -18,7 +18,7 @@ public data class AegonEngineOptions @JvmOverloads constructor(
     public val backend: Backend = Backend.AUTO,
     /** CPU worker thread count, or `0` for automatic selection. */
     public val numThreads: Int = 0,
-    /** Model-load context cap in tokens, or `0` for default (8192; 4096 for MoE on Hexagon/Hybrid). */
+    /** Model-load context cap in tokens, or `0` for default (8192; 4096 for MoE on Hexagon). */
     public val maxContextLen: Int = 0,
     /** Engine-level speculative decoding mode. */
     public val speculativeMode: SpeculativeMode = SpeculativeMode.DEFAULT,

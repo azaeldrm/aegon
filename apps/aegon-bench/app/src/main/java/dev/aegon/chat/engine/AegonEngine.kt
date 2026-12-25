@@ -45,7 +45,6 @@ data class EngineState(
     if (!isContextReduced) return null
     val backendName = when (activeBackend ?: requestedBackend) {
       Backend.HEXAGON -> "Hexagon"
-      Backend.HYBRID -> "Hybrid"
       Backend.VULKAN -> "Vulkan"
       Backend.CPU -> "CPU"
       Backend.AUTO, null -> return null
@@ -324,7 +323,7 @@ class AegonEngine internal constructor(
           maxContextLen = effectiveCtx,
           speculativeMode = specMode,
         )
-        if (backend == Backend.HEXAGON || backend == Backend.HYBRID) {
+        if (backend == Backend.HEXAGON) {
           val modelLimit = native.modelMaxContext(newEngine, modelFile.absolutePath)
           if (modelLimit > 0 && modelLimit < effectiveCtx) {
             effectiveCtx = modelLimit

@@ -4,8 +4,7 @@ use std::sync::Arc;
 use aegon_core::config::{Gemma4Config, LayerType};
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::handoff::{
-    HandoffPhaseTimings, HandoffState, KvFormat, KvLayerF16, KvLayerQ8, KvStateHandoff, LayerState,
-    VhfLayerRef, VhfLayerSpec, VhfTransferView, kv_q8_scale_offset,
+    HandoffState, KvFormat, KvLayerF16, KvStateHandoff, LayerState, kv_q8_scale_offset,
 };
 use aegon_core::quant::{
     f16_to_f32, q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
@@ -21,8 +20,7 @@ use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
 use crate::{
     HEXAGON_DENSE_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat,
     binary_search_max_ctx, compute_dsp_dynamic_va_reserve_generic, copy_dsp_mat_striped,
-    copy_q8g32_planes_to_hex_buf, copy_q8g32_u16sc_to_hex_buf, dequantize_hex_q8_buf_to_f16,
-    dequantize_q8g32_row_to_f32, dsp_va_reserve_env_override_mb, export_hex_q8_buf_to_planes,
+    dequantize_hex_q8_buf_to_f16, dequantize_q8g32_row_to_f32, dsp_va_reserve_env_override_mb,
     hex_kv_format_from_env, hex_kv_format_to_dsp_u32, hex_kv_tensor_bytes, hex_speculative_enabled,
     hvx_stripe_enabled, mat_dtype_at, mat_is_striped, max_ctx_ceiling, merge_group_had,
     pack_had_log2, pack_mat_dtype, pack_mat_striped, quantize_f16_to_hex_q8_buf, should_stripe_mat,
@@ -350,48 +348,22 @@ pub fn import_gemma4_kv_to_hexagon_buf(
                 desc.head_dim
             ));
         }
-        let (src_n_kv, src_hd, src_cap, src_sliding) = match (desc.format, ls) {
-            (KvFormat::F16, LayerState::Kv(src)) | (KvFormat::Q8G32, LayerState::Kv(src)) => {
-                let src_expected = src.n_kv * src.cap * src.head_dim;
-                if src.k.len() != src_expected || src.v.len() != src_expected {
-                    return Err(format!(
-                        "gemma4 hexagon import: layer {l} k/v len ({},{}) != expected {}",
-                        src.k.len(),
-                        src.v.len(),
-                        src_expected
-                    ));
-                }
-                (src.n_kv, src.head_dim, src.cap, src.sliding)
-            }
-            (KvFormat::Q8G32, LayerState::KvQ8(src)) => {
-                let src_expected = src.n_kv * src.cap * src.head_dim;
-                let sc_expected = src_expected / 32;
-                if src.k.len() != src_expected
-                    || src.v.len() != src_expected
-                    || src.k_sc.len() != sc_expected
-                    || src.v_sc.len() != sc_expected
-                {
-                    return Err(format!(
-                        "gemma4 hexagon import: layer {l} q8 k/v/sc len ({},{},{},{}) != expected ({src_expected},{sc_expected})",
-                        src.k.len(),
-                        src.v.len(),
-                        src.k_sc.len(),
-                        src.v_sc.len(),
-                    ));
-                }
-                (src.n_kv, src.head_dim, src.cap, src.sliding)
-            }
-            (KvFormat::F16, LayerState::KvQ8(_)) => {
-                return Err(format!(
-                    "gemma4 hexagon import: layer {l} is LayerState::KvQ8 but target KV format is F16"
-                ));
-            }
-            (_, _) => {
-                return Err(format!(
-                    "gemma4 hexagon import: layer {l} is not a compatible KV LayerState"
-                ));
-            }
+        let LayerState::Kv(src) = ls else {
+            return Err(format!(
+                "gemma4 hexagon import: layer {l} is not LayerState::Kv"
+            ));
         };
+        let src_expected = src.n_kv * src.cap * src.head_dim;
+        if src.k.len() != src_expected || src.v.len() != src_expected {
+            return Err(format!(
+                "gemma4 hexagon import: layer {l} k/v len ({},{}) != expected {}",
+                src.k.len(),
+                src.v.len(),
+                src_expected
+            ));
+        }
+        let (src_n_kv, src_hd, src_cap, src_sliding) =
+            (src.n_kv, src.head_dim, src.cap, src.sliding);
         if src_n_kv != desc.n_kv || src_hd != desc.head_dim {
             return Err(format!(
                 "gemma4 hexagon import: layer {l} shape mismatch src=({src_n_kv},{src_hd}) dst=({},{})",
@@ -478,14 +450,6 @@ pub fn import_gemma4_kv_to_hexagon_buf(
                 desc: HexagonKvLayerDesc,
                 dst: &'a mut [u8],
             },
-            Q8FromQ8 {
-                src_q: &'a [u8],
-                src_sc: &'a [u16],
-                src_cap: usize,
-                src_sliding: bool,
-                desc: HexagonKvLayerDesc,
-                dst: &'a mut [u8],
-            },
         }
         const SLOT_CHUNK: usize = 512;
         let mut small = Vec::with_capacity(layout.len() * 4);
@@ -556,24 +520,6 @@ pub fn import_gemma4_kv_to_hexagon_buf(
                         dst: v_dst,
                     });
                 }
-                (KvFormat::Q8G32, LayerState::KvQ8(src)) => {
-                    target.push(Task::Q8FromQ8 {
-                        src_q: &src.k,
-                        src_sc: &src.k_sc,
-                        src_cap: src.cap,
-                        src_sliding: src.sliding,
-                        desc,
-                        dst: k_dst,
-                    });
-                    target.push(Task::Q8FromQ8 {
-                        src_q: &src.v,
-                        src_sc: &src.v_sc,
-                        src_cap: src.cap,
-                        src_sliding: src.sliding,
-                        desc,
-                        dst: v_dst,
-                    });
-                }
                 _ => unreachable!(),
             }
         }
@@ -587,20 +533,6 @@ pub fn import_gemma4_kv_to_hexagon_buf(
             Task::Q8FromF16 { src, src_cap, src_sliding, desc, dst } => {
                 quantize_f16_to_hex_q8_buf(
                     src,
-                    desc.n_kv,
-                    desc.head_dim,
-                    src_cap,
-                    src_sliding,
-                    desc.cap,
-                    desc.sliding,
-                    pos,
-                    dst,
-                );
-            }
-            Task::Q8FromQ8 { src_q, src_sc, src_cap, src_sliding, desc, dst } => {
-                copy_q8g32_u16sc_to_hex_buf(
-                    src_q,
-                    src_sc,
                     desc.n_kv,
                     desc.head_dim,
                     src_cap,
@@ -629,7 +561,7 @@ pub fn import_gemma4_kv_to_hexagon_buf(
                 let w = match &t {
                     Task::F16Contiguous { src, .. } => src.len(),
                     Task::F16Remap { desc, .. } => pos.min(desc.cap) * desc.head_dim,
-                    Task::Q8FromF16 { desc, .. } | Task::Q8FromQ8 { desc, .. } => {
+                    Task::Q8FromF16 { desc, .. } => {
                         desc.n_kv * pos.min(desc.cap) * desc.head_dim
                     }
                 };
@@ -669,423 +601,12 @@ pub fn import_gemma4_kv_to_hexagon_buf(
                         &src.v, desc.n_kv, desc.head_dim, src.cap, src.sliding, desc.cap, desc.sliding, pos, v_dst,
                     );
                 }
-                (KvFormat::Q8G32, LayerState::KvQ8(src)) => {
-                    copy_q8g32_u16sc_to_hex_buf(
-                        &src.k, &src.k_sc, desc.n_kv, desc.head_dim, src.cap, src.sliding, desc.cap, desc.sliding, pos, k_dst,
-                    );
-                    copy_q8g32_u16sc_to_hex_buf(
-                        &src.v, &src.v_sc, desc.n_kv, desc.head_dim, src.cap, src.sliding, desc.cap, desc.sliding, pos, v_dst,
-                    );
-                }
                 _ => unreachable!(),
             }
         }
     }
 
     Ok(())
-}
-
-pub fn import_gemma4_vhf_to_hexagon_buf(
-    view: &VhfTransferView<'_>,
-    layout: &[HexagonKvLayerDesc],
-    max_ctx: usize,
-    sliding_window: usize,
-    vocab_size: usize,
-    kv_buf: &mut [u8],
-) -> Result<(), String> {
-    if view.arch != "gemma4" {
-        return Err(format!("gemma4 hexagon vhf import: arch mismatch {:?} != \"gemma4\"", view.arch));
-    }
-    if view.pos > max_ctx {
-        return Err(format!("gemma4 hexagon vhf import: pos {} exceeds max_ctx {}", view.pos, max_ctx));
-    }
-    if !view.logits.is_empty() && view.logits.len() != vocab_size {
-        return Err(format!(
-            "gemma4 hexagon vhf import: logits len {} != vocab_size {}",
-            view.logits.len(),
-            vocab_size
-        ));
-    }
-    if view.layers.len() != layout.len() {
-        return Err(format!(
-            "gemma4 hexagon vhf import: layers len {} != producer count {}",
-            view.layers.len(),
-            layout.len()
-        ));
-    }
-
-    let pos = view.pos;
-    for (l, (ls, desc)) in view.layers.iter().zip(layout.iter()).enumerate() {
-        if desc.head_dim == 0 || desc.head_dim % 64 != 0 {
-            return Err(format!(
-                "gemma4 hexagon vhf import: layer {l} head_dim {} must be a positive multiple of 64",
-                desc.head_dim
-            ));
-        }
-        let (n_kv, head_dim, src_cap, head_stride_slots, live_slots, src_sliding) =
-            match (desc.format, ls) {
-                (
-                    KvFormat::F16,
-                    &VhfLayerRef::Kv {
-                        n_kv,
-                        head_dim,
-                        cap,
-                        head_stride_slots,
-                        live_slots,
-                        sliding,
-                        k,
-                        v,
-                    },
-                ) => {
-                    let min_bytes = n_kv * head_stride_slots * head_dim * 2;
-                    if k.len() < min_bytes || v.len() < min_bytes {
-                        return Err(format!(
-                            "gemma4 hexagon vhf import: layer {l} k/v bytes ({},{}) < expected {min_bytes}",
-                            k.len(),
-                            v.len()
-                        ));
-                    }
-                    (n_kv, head_dim, cap, head_stride_slots, live_slots, sliding)
-                }
-                (
-                    KvFormat::Q8G32,
-                    &VhfLayerRef::KvQ8 {
-                        n_kv,
-                        head_dim,
-                        cap,
-                        head_stride_slots,
-                        live_slots,
-                        sliding,
-                        k,
-                        v,
-                        k_sc,
-                        v_sc,
-                    },
-                ) => {
-                    let min_q = n_kv * head_stride_slots * head_dim;
-                    let min_sc = n_kv * head_stride_slots * (head_dim / 32) * 2;
-                    if k.len() < min_q || v.len() < min_q || k_sc.len() < min_sc || v_sc.len() < min_sc {
-                        return Err(format!(
-                            "gemma4 hexagon vhf import: layer {l} q8 bytes (k={},v={},k_sc={},v_sc={}) < expected (q={min_q}, sc={min_sc})",
-                            k.len(),
-                            v.len(),
-                            k_sc.len(),
-                            v_sc.len(),
-                        ));
-                    }
-                    (n_kv, head_dim, cap, head_stride_slots, live_slots, sliding)
-                }
-                (KvFormat::Q8G32, VhfLayerRef::Kv { .. }) => {
-                    return Err(format!(
-                        "gemma4 hexagon vhf import: layer {l} format mismatch (got VhfLayerRef::Kv F16, target expects Q8G32)"
-                    ));
-                }
-                (KvFormat::F16, VhfLayerRef::KvQ8 { .. }) => {
-                    return Err(format!(
-                        "gemma4 hexagon vhf import: layer {l} format mismatch (got VhfLayerRef::KvQ8, target expects F16)"
-                    ));
-                }
-                (_, _) => {
-                    return Err(format!(
-                        "gemma4 hexagon vhf import: layer {l} is not a KV view matching {:?}",
-                        desc.format
-                    ));
-                }
-            };
-        if n_kv != desc.n_kv || head_dim != desc.head_dim {
-            return Err(format!(
-                "gemma4 hexagon vhf import: layer {l} shape mismatch src=({n_kv},{head_dim}) dst=({},{})",
-                desc.n_kv, desc.head_dim
-            ));
-        }
-        let need_src_slots = if src_sliding { pos.min(src_cap) } else { pos };
-        if live_slots < need_src_slots || head_stride_slots < live_slots {
-            return Err(format!(
-                "gemma4 hexagon vhf import: layer {l} live_slots={live_slots} stride={head_stride_slots} < need={need_src_slots}"
-            ));
-        }
-        let layer_bytes = desc.tensor_bytes();
-        if desc.k_off.checked_add(layer_bytes).is_none_or(|end| end > kv_buf.len())
-            || desc.v_off.checked_add(layer_bytes).is_none_or(|end| end > kv_buf.len())
-        {
-            return Err(format!(
-                "gemma4 hexagon vhf import: layer {l} offsets ({}, {}) + {} exceed kv_buf len {}",
-                desc.k_off,
-                desc.v_off,
-                layer_bytes,
-                kv_buf.len()
-            ));
-        }
-        if !desc.sliding {
-            if pos > desc.cap {
-                return Err(format!("gemma4 hexagon vhf import: full layer {l} pos {pos} > dst cap {}", desc.cap));
-            }
-            if pos > src_cap {
-                return Err(format!("gemma4 hexagon vhf import: full layer {l} pos {pos} > src cap {src_cap}"));
-            }
-        } else if src_sliding {
-            if pos > src_cap && src_cap < sliding_window {
-                return Err(format!(
-                    "gemma4 hexagon vhf import: sliding layer {l} src cap {src_cap} < sliding_window {sliding_window} at pos {pos}"
-                ));
-            }
-        } else if pos > src_cap {
-            return Err(format!(
-                "gemma4 hexagon vhf import: sliding layer {l} linear src cap {src_cap} < pos {pos}"
-            ));
-        }
-    }
-
-    if pos == 0 || layout.is_empty() {
-        return Ok(());
-    }
-
-    let copy_one_tensor_f16 = |src: &[u8],
-                               src_cap: usize,
-                               src_stride: usize,
-                               src_sliding: bool,
-                               desc: &HexagonKvLayerDesc,
-                               dst: &mut [u8]| {
-        let row_bytes = desc.head_dim * 2;
-        let same_slot_order = (src_cap == desc.cap && src_sliding == desc.sliding)
-            || (!desc.sliding && !src_sliding);
-        let live_slots = if desc.sliding { pos.min(desc.cap) } else { pos };
-        if same_slot_order {
-            if desc.n_kv == 1 || (live_slots == desc.cap && src_stride == desc.cap) {
-                let bytes = desc.n_kv * live_slots * row_bytes;
-                dst[..bytes].copy_from_slice(&src[..bytes]);
-            } else {
-                let copy_bytes = live_slots * row_bytes;
-                for h in 0..desc.n_kv {
-                    let so = h * src_stride * row_bytes;
-                    let d_o = h * desc.cap * row_bytes;
-                    dst[d_o..d_o + copy_bytes].copy_from_slice(&src[so..so + copy_bytes]);
-                }
-            }
-        } else {
-            let src_start = if src_sliding { pos.saturating_sub(src_cap) } else { 0 };
-            let start = if desc.sliding { src_start.max(pos.saturating_sub(desc.cap)) } else { src_start };
-            for h in 0..desc.n_kv {
-                let s_head = h * src_stride * row_bytes;
-                let d_head = h * desc.cap * row_bytes;
-                for p in start..pos {
-                    let ss = if src_sliding { p % src_cap } else { p };
-                    let ds = if desc.sliding { p % desc.cap } else { p };
-                    let so = s_head + ss * row_bytes;
-                    let d_o = d_head + ds * row_bytes;
-                    dst[d_o..d_o + row_bytes].copy_from_slice(&src[so..so + row_bytes]);
-                }
-            }
-        }
-    };
-
-    let monotonic = {
-        let mut cur = 0usize;
-        let mut ok = true;
-        for d in layout {
-            let b = d.tensor_bytes();
-            if d.k_off < cur || d.v_off < d.k_off + b {
-                ok = false;
-                break;
-            }
-            cur = d.v_off + b;
-        }
-        ok
-    };
-
-    if monotonic {
-        enum CopyJob<'a> {
-            F16 {
-                src: &'a [u8],
-                src_cap: usize,
-                src_stride: usize,
-                src_sliding: bool,
-                desc: HexagonKvLayerDesc,
-                dst: &'a mut [u8],
-            },
-            Q8 {
-                src_q: &'a [u8],
-                src_sc: &'a [u8],
-                src_cap: usize,
-                src_stride: usize,
-                src_sliding: bool,
-                desc: HexagonKvLayerDesc,
-                dst: &'a mut [u8],
-            },
-        }
-        let mut jobs = Vec::with_capacity(layout.len() * 2);
-        let mut rem = kv_buf;
-        let mut cur = 0usize;
-        for (ls, &desc) in view.layers.iter().zip(layout.iter()) {
-            let b = desc.tensor_bytes();
-            let (_, r0) = rem.split_at_mut(desc.k_off - cur);
-            let (k_dst, r1) = r0.split_at_mut(b);
-            let (_, r2) = r1.split_at_mut(desc.v_off - (desc.k_off + b));
-            let (v_dst, r3) = r2.split_at_mut(b);
-            rem = r3;
-            cur = desc.v_off + b;
-            match *ls {
-                VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } => {
-                    jobs.push(CopyJob::F16 { src: k, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: k_dst });
-                    jobs.push(CopyJob::F16 { src: v, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: v_dst });
-                }
-                VhfLayerRef::KvQ8 { cap, head_stride_slots, sliding, k, v, k_sc, v_sc, .. } => {
-                    jobs.push(CopyJob::Q8 { src_q: k, src_sc: k_sc, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: k_dst });
-                    jobs.push(CopyJob::Q8 { src_q: v, src_sc: v_sc, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: v_dst });
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        let total_live_bytes: usize = layout
-            .iter()
-            .map(|d| {
-                let live = if d.sliding { pos.min(d.cap) } else { pos };
-                2 * hex_kv_tensor_bytes(d.format, false, d.n_kv, live, d.head_dim)
-            })
-            .sum();
-        let n_threads = if total_live_bytes >= 2 * 1024 * 1024 {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(4)
-                .min(jobs.len().max(1))
-        } else {
-            1
-        };
-
-        let run_job = |j: CopyJob<'_>| match j {
-            CopyJob::F16 { src, src_cap, src_stride, src_sliding, desc, dst } => {
-                copy_one_tensor_f16(src, src_cap, src_stride, src_sliding, &desc, dst);
-            }
-            CopyJob::Q8 { src_q, src_sc, src_cap, src_stride, src_sliding, desc, dst } => {
-                copy_q8g32_planes_to_hex_buf(
-                    src_q,
-                    src_sc,
-                    desc.n_kv,
-                    desc.head_dim,
-                    src_cap,
-                    src_stride,
-                    src_sliding,
-                    desc.cap,
-                    desc.sliding,
-                    pos,
-                    dst,
-                );
-            }
-        };
-
-        if n_threads <= 1 {
-            for j in jobs {
-                run_job(j);
-            }
-        } else {
-            let mut buckets: Vec<Vec<CopyJob<'_>>> = (0..n_threads).map(|_| Vec::new()).collect();
-            let mut loads = vec![0usize; n_threads];
-            for j in jobs {
-                let d = match &j {
-                    CopyJob::F16 { desc, .. } | CopyJob::Q8 { desc, .. } => desc,
-                };
-                let w = d.n_kv * (if d.sliding { pos.min(d.cap) } else { pos }) * d.head_dim;
-                let bi = loads.iter().enumerate().min_by_key(|&(_, &l)| l).unwrap().0;
-                loads[bi] += w;
-                buckets[bi].push(j);
-            }
-            std::thread::scope(|s| {
-                for bucket in buckets {
-                    s.spawn(move || {
-                        for j in bucket {
-                            run_job(j);
-                        }
-                    });
-                }
-            });
-        }
-    } else {
-        for (ls, desc) in view.layers.iter().zip(layout.iter()) {
-            let b = desc.tensor_bytes();
-            match *ls {
-                VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } => {
-                    copy_one_tensor_f16(k, cap, head_stride_slots, sliding, desc, &mut kv_buf[desc.k_off..desc.k_off + b]);
-                    copy_one_tensor_f16(v, cap, head_stride_slots, sliding, desc, &mut kv_buf[desc.v_off..desc.v_off + b]);
-                }
-                VhfLayerRef::KvQ8 { cap, head_stride_slots, sliding, k, v, k_sc, v_sc, .. } => {
-                    copy_q8g32_planes_to_hex_buf(
-                        k, k_sc, desc.n_kv, desc.head_dim, cap, head_stride_slots, sliding, desc.cap, desc.sliding, pos, &mut kv_buf[desc.k_off..desc.k_off + b],
-                    );
-                    copy_q8g32_planes_to_hex_buf(
-                        v, v_sc, desc.n_kv, desc.head_dim, cap, head_stride_slots, sliding, desc.cap, desc.sliding, pos, &mut kv_buf[desc.v_off..desc.v_off + b],
-                    );
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    Ok(())
-}
-
-pub fn build_gemma4_hexagon_vhf_layers<'a>(
-    kv_buf: &'a [u8],
-    layout: &[HexagonKvLayerDesc],
-    pos: usize,
-) -> Result<Vec<VhfLayerRef<'a>>, String> {
-    let mut layers = Vec::with_capacity(layout.len());
-    for (l, d) in layout.iter().enumerate() {
-        if d.head_dim == 0 || d.head_dim % 64 != 0 {
-            return Err(format!(
-                "gemma4 hexagon vhf export: layer {l} head_dim {} must be a positive multiple of 64",
-                d.head_dim
-            ));
-        }
-        if !d.sliding && pos > d.cap {
-            return Err(format!("gemma4 hexagon vhf export: full layer {l} pos {pos} > cap {}", d.cap));
-        }
-        let b = d.tensor_bytes();
-        if d.k_off.checked_add(b).is_none_or(|e| e > kv_buf.len())
-            || d.v_off.checked_add(b).is_none_or(|e| e > kv_buf.len())
-        {
-            return Err(format!(
-                "gemma4 hexagon vhf export: layer {l} offsets ({},{}) + {b} exceed kv_buf len {}",
-                d.k_off,
-                d.v_off,
-                kv_buf.len()
-            ));
-        }
-        let live_slots = if d.sliding { pos.min(d.cap) } else { pos };
-        match d.format {
-            KvFormat::F16 => {
-                layers.push(VhfLayerRef::Kv {
-                    n_kv: d.n_kv,
-                    head_dim: d.head_dim,
-                    cap: d.cap,
-                    head_stride_slots: d.cap,
-                    live_slots,
-                    sliding: d.sliding,
-                    k: &kv_buf[d.k_off..d.k_off + b],
-                    v: &kv_buf[d.v_off..d.v_off + b],
-                });
-            }
-            KvFormat::Q8G32 => {
-                let q_bytes = d.n_kv * d.cap * d.head_dim;
-                let sc_off = d.scale_offset();
-                let sc_bytes = d.n_kv * d.cap * (d.head_dim / 32) * 2;
-                layers.push(VhfLayerRef::KvQ8 {
-                    n_kv: d.n_kv,
-                    head_dim: d.head_dim,
-                    cap: d.cap,
-                    head_stride_slots: d.cap,
-                    live_slots,
-                    sliding: d.sliding,
-                    k: &kv_buf[d.k_off..d.k_off + q_bytes],
-                    v: &kv_buf[d.v_off..d.v_off + q_bytes],
-                    k_sc: &kv_buf[d.k_off + sc_off..d.k_off + sc_off + sc_bytes],
-                    v_sc: &kv_buf[d.v_off + sc_off..d.v_off + sc_off + sc_bytes],
-                });
-            }
-        }
-    }
-    Ok(layers)
 }
 
 pub fn export_gemma4_kv_from_hexagon_buf(
@@ -1235,148 +756,6 @@ pub fn export_gemma4_kv_from_hexagon_buf(
                 s.spawn(move || {
                     for t in bucket {
                         run_task(t);
-                    }
-                });
-            }
-        });
-    }
-
-    Ok(())
-}
-
-pub fn export_gemma4_kv_q8_from_hexagon_buf(
-    kv_buf: &[u8],
-    layout: &[HexagonKvLayerDesc],
-    pos: usize,
-    logits: &[f32],
-    out: &mut HandoffState,
-) -> Result<(), String> {
-    for (l, desc) in layout.iter().enumerate() {
-        if desc.format != KvFormat::Q8G32 {
-            return Err(format!(
-                "gemma4 hexagon q8 export: layer {l} format is {:?}, expected Q8G32",
-                desc.format
-            ));
-        }
-        if desc.head_dim == 0 || desc.head_dim % 64 != 0 {
-            return Err(format!(
-                "gemma4 hexagon q8 export: layer {l} head_dim {} must be a positive multiple of 64",
-                desc.head_dim
-            ));
-        }
-        if !desc.sliding && pos > desc.cap {
-            return Err(format!(
-                "gemma4 hexagon q8 export: full layer {l} pos {pos} > cap {}",
-                desc.cap
-            ));
-        }
-        let b = desc.tensor_bytes();
-        if desc.k_off.checked_add(b).is_none_or(|end| end > kv_buf.len())
-            || desc.v_off.checked_add(b).is_none_or(|end| end > kv_buf.len())
-        {
-            return Err(format!(
-                "gemma4 hexagon q8 export: layer {l} offsets ({}, {}) + {b} exceed kv_buf len {}",
-                desc.k_off,
-                desc.v_off,
-                kv_buf.len()
-            ));
-        }
-    }
-
-    out.arch.clear();
-    out.arch.push_str("gemma4");
-    out.pos = pos;
-    out.rope_delta = 0;
-    out.logits.resize(logits.len(), 0.0);
-    out.logits.copy_from_slice(logits);
-
-    out.layers.truncate(layout.len());
-    for (l, desc) in layout.iter().enumerate() {
-        if l < out.layers.len() {
-            match &mut out.layers[l] {
-                LayerState::KvQ8(kv) => kv.reshape(desc.n_kv, desc.head_dim, desc.cap, desc.sliding),
-                slot => {
-                    *slot = LayerState::KvQ8(KvLayerQ8::new(
-                        desc.n_kv,
-                        desc.head_dim,
-                        desc.cap,
-                        desc.sliding,
-                    ))
-                }
-            }
-        } else {
-            out.layers.push(LayerState::KvQ8(KvLayerQ8::new(
-                desc.n_kv,
-                desc.head_dim,
-                desc.cap,
-                desc.sliding,
-            )));
-        }
-    }
-
-    if pos == 0 || layout.is_empty() {
-        return Ok(());
-    }
-
-    struct Task<'a> {
-        src: &'a [u8],
-        desc: HexagonKvLayerDesc,
-        dst_q: &'a mut [u8],
-        dst_sc: &'a mut [u16],
-    }
-    let mut jobs = Vec::with_capacity(layout.len() * 2);
-    for (ls, &desc) in out.layers.iter_mut().zip(layout.iter()) {
-        let LayerState::KvQ8(kv) = ls else { unreachable!() };
-        let b = desc.tensor_bytes();
-        jobs.push(Task {
-            src: &kv_buf[desc.k_off..desc.k_off + b],
-            desc,
-            dst_q: kv.k.as_mut_slice(),
-            dst_sc: kv.k_sc.as_mut_slice(),
-        });
-        jobs.push(Task {
-            src: &kv_buf[desc.v_off..desc.v_off + b],
-            desc,
-            dst_q: kv.v.as_mut_slice(),
-            dst_sc: kv.v_sc.as_mut_slice(),
-        });
-    }
-
-    let run = |t: Task<'_>| {
-        export_hex_q8_buf_to_planes(
-            t.src,
-            t.desc.n_kv,
-            t.desc.head_dim,
-            t.desc.cap,
-            t.desc.sliding,
-            pos,
-            t.dst_q,
-            t.dst_sc,
-        );
-    };
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(4)
-        .min(jobs.len().max(1));
-    if n_threads <= 1 {
-        for t in jobs {
-            run(t);
-        }
-    } else {
-        let mut buckets: Vec<Vec<Task<'_>>> = (0..n_threads).map(|_| Vec::new()).collect();
-        let mut loads = vec![0usize; n_threads];
-        for t in jobs {
-            let w = t.desc.n_kv * pos.min(t.desc.cap) * t.desc.head_dim;
-            let bi = loads.iter().enumerate().min_by_key(|&(_, &l)| l).unwrap().0;
-            loads[bi] += w;
-            buckets[bi].push(t);
-        }
-        std::thread::scope(|s| {
-            for bucket in buckets {
-                s.spawn(move || {
-                    for t in bucket {
-                        run(t);
                     }
                 });
             }
@@ -1878,11 +1257,6 @@ pub fn planned_gemma4_hexagon_bytes_with_format(
         legacy_2k_fp_kv as u64,
     );
     Ok(mandatory.saturating_add(if use_dsp_lm { lm_head_bytes } else { 0 }))
-}
-
-pub fn planned_gemma4_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
-    let fmt = hex_kv_format_from_env()?;
-    planned_gemma4_hexagon_bytes_with_format(weights, max_ctx, fmt)
 }
 
 impl Gemma4HexagonModel {
@@ -2808,7 +2182,6 @@ pub struct Gemma4HexagonSession {
     onecall_aux: Vec<f32>,
     logits_batch: Vec<f32>,
     mtp_kv_raw: Vec<u8>,
-    last_handoff_phases: HandoffPhaseTimings,
     hex_argmax: bool,
     hex_onecall: bool,
     verify_top2: [crate::DspTop2; 4],
@@ -2964,7 +2337,6 @@ impl Gemma4HexagonSession {
             onecall_aux: Vec::new(),
             logits_batch: Vec::new(),
             mtp_kv_raw: Vec::new(),
-            last_handoff_phases: HandoffPhaseTimings::default(),
             hex_argmax: crate::hex_argmax_enabled(),
             hex_onecall: crate::hex_onecall_enabled(),
             verify_top2: [crate::DspTop2::default(); 4],
@@ -4503,41 +3875,30 @@ impl KvStateHandoff for Gemma4HexagonSession {
     }
 
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
-        let mut phases = HandoffPhaseTimings::default();
         if self.pos > 0 {
-            let t_sync = std::time::Instant::now();
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
             }];
             self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
-            phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
         }
-        let t_cp = std::time::Instant::now();
         let kv_slice = unsafe { std::slice::from_raw_parts(self.kv_ptr, self.kv_size) };
         let logits = if self.logits_valid { &self.logits[..] } else { &[] };
-        let res = export_gemma4_kv_from_hexagon_buf(
+        export_gemma4_kv_from_hexagon_buf(
             kv_slice,
             &self.model.kv_layout,
             self.pos,
             logits,
             out,
-        );
-        phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
-        self.last_handoff_phases = phases;
-        res
+        )
     }
 
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
-        let mut phases = HandoffPhaseTimings::default();
         if self.pos > 0 {
-            let t_drain = std::time::Instant::now();
             let mut drain_args = [RemoteArg {
                 buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
             }];
             let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut drain_args);
-            phases.sync_ms += t_drain.elapsed().as_secs_f64() * 1e3;
         }
-        let t_cp = std::time::Instant::now();
         let kv_slice = unsafe { std::slice::from_raw_parts_mut(self.kv_ptr, self.kv_size) };
         import_gemma4_kv_to_hexagon_buf(
             st,
@@ -4547,9 +3908,7 @@ impl KvStateHandoff for Gemma4HexagonSession {
             self.model.cfg.vocab_size,
             kv_slice,
         )?;
-        phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
         if st.pos > 0 {
-            let t_sync = std::time::Instant::now();
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
             }];
@@ -4557,7 +3916,6 @@ impl KvStateHandoff for Gemma4HexagonSession {
                 self.reset();
                 return Err(format!("gemma4 hexagon cache sync failed during import_state: {e}"));
             }
-            phases.sync_ms += t_sync.elapsed().as_secs_f64() * 1e3;
         }
         self.pos = st.pos;
         if !st.logits.is_empty() {
@@ -4567,147 +3925,7 @@ impl KvStateHandoff for Gemma4HexagonSession {
             self.logits.fill(0.0);
             self.logits_valid = false;
         }
-        self.last_handoff_phases = phases;
         Ok(())
-    }
-
-    fn accepts_q8_state(&self) -> bool {
-        self.model.kv_format == KvFormat::Q8G32
-    }
-
-    fn export_state_q8(&mut self, out: &mut HandoffState) -> Result<bool, String> {
-        if self.model.kv_format != KvFormat::Q8G32 {
-            return Ok(false);
-        }
-        let mut phases = HandoffPhaseTimings::default();
-        if self.pos > 0 {
-            let t_sync = std::time::Instant::now();
-            let mut sync_args = [RemoteArg {
-                buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
-            }];
-            self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
-            phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
-        }
-        let t_cp = std::time::Instant::now();
-        let kv_slice = unsafe { std::slice::from_raw_parts(self.kv_ptr, self.kv_size) };
-        let logits = if self.logits_valid { &self.logits[..] } else { &[] };
-        export_gemma4_kv_q8_from_hexagon_buf(
-            kv_slice,
-            &self.model.kv_layout,
-            self.pos,
-            logits,
-            out,
-        )?;
-        phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
-        self.last_handoff_phases = phases;
-        Ok(true)
-    }
-
-    fn supports_vhf_handoff(&self) -> bool {
-        true
-    }
-
-    fn vhf_layer_specs(&self) -> Option<Vec<Option<VhfLayerSpec>>> {
-        Some(
-            self.model
-                .kv_layout
-                .iter()
-                .map(|d| {
-                    Some(VhfLayerSpec {
-                        n_kv: d.n_kv,
-                        head_dim: d.head_dim,
-                        cap: d.cap,
-                        sliding: d.sliding,
-                        format: d.format,
-                    })
-                })
-                .collect(),
-        )
-    }
-
-    fn export_vhf_with(
-        &mut self,
-        _dst_specs: Option<&[Option<VhfLayerSpec>]>,
-        consumer: &mut dyn FnMut(&VhfTransferView<'_>) -> Result<Option<HandoffPhaseTimings>, String>,
-    ) -> Result<Option<(HandoffPhaseTimings, u64)>, String> {
-        let mut sync_ms = 0.0;
-        if self.pos > 0 {
-            let t_sync = std::time::Instant::now();
-            let mut sync_args = [RemoteArg {
-                buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
-            }];
-            self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
-            sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
-        }
-        let kv_slice = unsafe { std::slice::from_raw_parts(self.kv_ptr, self.kv_size) };
-        let layers = build_gemma4_hexagon_vhf_layers(kv_slice, &self.model.kv_layout, self.pos)?;
-        let logits = if self.logits_valid { &self.logits[..] } else { &[] };
-        let view = VhfTransferView {
-            arch: "gemma4",
-            pos: self.pos,
-            rope_delta: 0,
-            layers: &layers,
-            logits,
-        };
-        let bytes = view.live_payload_bytes();
-        let Some(mut imp_phases) = consumer(&view)? else {
-            return Ok(None);
-        };
-        imp_phases.sync_ms += sync_ms;
-        imp_phases.used_gpu = true;
-        self.last_handoff_phases = imp_phases;
-        Ok(Some((imp_phases, bytes)))
-    }
-
-    fn import_vhf(
-        &mut self,
-        view: &VhfTransferView<'_>,
-    ) -> Result<Option<HandoffPhaseTimings>, String> {
-        let mut phases = HandoffPhaseTimings { used_gpu: true, ..Default::default() };
-        if self.pos > 0 {
-            let t_drain = std::time::Instant::now();
-            let mut drain_args = [RemoteArg {
-                buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
-            }];
-            let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut drain_args);
-            phases.sync_ms += t_drain.elapsed().as_secs_f64() * 1e3;
-        }
-        let t_cp = std::time::Instant::now();
-        let kv_slice = unsafe { std::slice::from_raw_parts_mut(self.kv_ptr, self.kv_size) };
-        import_gemma4_vhf_to_hexagon_buf(
-            view,
-            &self.model.kv_layout,
-            self.max_ctx,
-            self.model.cfg.sliding_window,
-            self.model.cfg.vocab_size,
-            kv_slice,
-        )?;
-        phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
-        if view.pos > 0 {
-            let t_sync = std::time::Instant::now();
-            let mut sync_args = [RemoteArg {
-                buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
-            }];
-            if let Err(e) = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args) {
-                self.reset();
-                return Err(format!("gemma4 hexagon cache sync failed during import_vhf: {e}"));
-            }
-            phases.sync_ms += t_sync.elapsed().as_secs_f64() * 1e3;
-        }
-        self.pos = view.pos;
-        if !view.logits.is_empty() {
-            self.logits.copy_from_slice(view.logits);
-            self.logits_valid = true;
-        } else {
-            self.logits.fill(0.0);
-            self.logits_valid = false;
-        }
-        self.last_handoff_phases = phases;
-        Ok(Some(phases))
-    }
-
-    fn last_handoff_phases(&self) -> HandoffPhaseTimings {
-        self.last_handoff_phases
     }
 }
 
@@ -4962,13 +4180,6 @@ mod tests {
         let mut exported = HandoffState::default();
         sess.export_state(&mut exported).unwrap();
         assert!(exported.logits.is_empty(), "fresh session must export empty logits");
-        let mut vhf_len = usize::MAX;
-        sess.export_vhf_with(None, &mut |view| {
-            vhf_len = view.logits.len();
-            Ok(Some(HandoffPhaseTimings::default()))
-        })
-        .unwrap();
-        assert_eq!(vhf_len, 0, "fresh session VHF export must have empty logits");
 
         let mut st_with_logits = HandoffState::default();
         sess.export_state(&mut st_with_logits).unwrap();
@@ -4977,11 +4188,6 @@ mod tests {
         let mut exported2 = HandoffState::default();
         sess.export_state(&mut exported2).unwrap();
         assert_eq!(exported2.logits, st_with_logits.logits);
-        sess.export_vhf_with(None, &mut |view| {
-            assert_eq!(view.logits, st_with_logits.logits.as_slice());
-            Ok(Some(HandoffPhaseTimings::default()))
-        })
-        .unwrap();
 
         sess.reset();
         let mut exported3 = HandoffState::default();
@@ -5008,10 +4214,10 @@ mod tests {
     }
 
     #[test]
-    fn gemma4_session_q8_handoff_trait_methods() {
+    fn gemma4_session_q8_f16_state_roundtrip() {
         use crate::fastrpc::test_va_rpc::TestVaGuard;
         use aegon_core::format::{AegonWriter, ArchId};
-        use aegon_core::handoff::{LayerState, VhfLayerRef, f32_to_f16_fast};
+        use aegon_core::handoff::{LayerState, f32_to_f16_fast};
 
         let va = TestVaGuard::new(64 * 1024 * 1024);
         let tmp_path = std::env::temp_dir().join(format!(
@@ -5097,24 +4303,7 @@ mod tests {
         };
 
         let mut fp_sess = Gemma4HexagonSession::new(make_model(KvFormat::F16), 32, 1).unwrap();
-        assert!(!fp_sess.accepts_q8_state());
-        assert!(
-            fp_sess
-                .vhf_layer_specs()
-                .unwrap()
-                .iter()
-                .all(|s| s.as_ref().unwrap().format == KvFormat::F16)
-        );
-
         let mut q8_sess = Gemma4HexagonSession::new(make_model(KvFormat::Q8G32), 32, 1).unwrap();
-        assert!(q8_sess.accepts_q8_state());
-        assert!(
-            q8_sess
-                .vhf_layer_specs()
-                .unwrap()
-                .iter()
-                .all(|s| s.as_ref().unwrap().format == KvFormat::Q8G32)
-        );
 
         let mut st_fp = HandoffState::default();
         fp_sess.export_state(&mut st_fp).unwrap();
@@ -5133,24 +4322,11 @@ mod tests {
         q8_sess.import_state(&st_fp).unwrap();
         assert_eq!(q8_sess.pos, 5);
 
-        let mut st_q8 = HandoffState::default();
-        q8_sess.export_state_q8(&mut st_q8).unwrap();
-        assert_eq!(st_q8.pos, 5);
-        assert_eq!(st_q8.logits, st_fp.logits);
-        assert!(st_q8.layers.iter().all(|l| matches!(l, LayerState::KvQ8 { .. })));
-
-        q8_sess.reset();
-        q8_sess.import_state(&st_q8).unwrap();
-        q8_sess
-            .export_vhf_with(None, &mut |view| {
-                assert_eq!(view.pos, 5);
-                assert_eq!(view.layers.len(), 2);
-                for l in view.layers {
-                    assert!(matches!(l, VhfLayerRef::KvQ8 { .. }));
-                }
-                Ok(Some(HandoffPhaseTimings::default()))
-            })
-            .unwrap();
+        let mut st_out = HandoffState::default();
+        q8_sess.export_state(&mut st_out).unwrap();
+        assert_eq!(st_out.pos, 5);
+        assert_eq!(st_out.logits, st_fp.logits);
+        assert!(st_out.layers.iter().all(|l| matches!(l, LayerState::Kv(_))));
 
         drop(q8_sess);
         drop(fp_sess);

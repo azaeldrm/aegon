@@ -1,17 +1,5 @@
-pub mod hybrid;
-pub mod hybrid_moe;
 mod multimodal;
 pub use multimodal::parse_ppm;
-pub use hybrid::{
-    HybridBackendSession, HybridConfig, HybridHandoffStats, HybridModelSlot, HybridSession,
-    ProcMemoryKiB, read_proc_self_memory_kib,
-};
-pub use hybrid_moe::{
-    Gemma4StagedFactory, Gemma4StagedHybridModel, Gemma4StagedHybridSession, Qwen35StagedFactory,
-    Qwen35StagedHybridModel, Qwen35StagedHybridSession, Qwen4MoeHybridModel, Qwen4MoeHybridSession,
-    Qwen4MoeStagedFactory, StagedHybridConfig, StagedHybridFactory, StagedHybridModel,
-    StagedHybridSession, StagedHybridStats,
-};
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -24,7 +12,6 @@ use std::time::Instant;
 use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config, with_moe_top_k};
 use aegon_core::dory2::Dory2KvMode;
 use aegon_core::dspark::{AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink, DSparkConfig};
-use aegon_core::mem_guard::{HybridMode, choose_hybrid_mode_live};
 use aegon_core::mtp::{
     MtpDrafter, MtpKvSlots, MtpQuantFormat, NgramDrafter, verify_draft_ids_eos,
     verify_draft_with_sampler_eos,
@@ -55,18 +42,15 @@ use aegon_hexagon::dspark_dsp::{
 };
 use aegon_hexagon::gemma4_dsp::{
     Gemma4HexagonModel, Gemma4HexagonSession, max_hexagon_ctx as gemma4_max_hexagon_ctx,
-    planned_gemma4_hexagon_bytes,
 };
 use aegon_hexagon::hex_kv_format_from_env;
 use aegon_hexagon::mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 use aegon_hexagon::mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
 use aegon_hexagon::qwen35_dsp::{
     Qwen35HexagonModel, Qwen35HexagonSession, max_hexagon_ctx as qwen35_max_hexagon_ctx,
-    planned_qwen35_hexagon_bytes,
 };
 use aegon_hexagon::qwen4_moe_dsp::{
     Qwen4MoeHexagonModel, Qwen4MoeHexagonSession, max_hexagon_ctx as qwen4_moe_max_hexagon_ctx,
-    planned_qwen4_moe_hexagon_bytes,
 };
 use aegon_vulkan::{
     DSparkGpuQuant, DSparkVulkanDrafter, Dory2VulkanModel, Dory2VulkanSession,
@@ -78,7 +62,6 @@ use aegon_vulkan::vk::with_vk_cache_path;
 
 mod types;
 mod engine;
-mod backends;
 mod model;
 mod drafter;
 mod test_support;

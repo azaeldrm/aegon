@@ -45,7 +45,6 @@ object AegonNative {
   const val BACKEND_CPU = 1
   const val BACKEND_HEXAGON = 2
   const val BACKEND_VULKAN = 3
-  const val BACKEND_HYBRID = 4
 
   const val STATUS_OK = 0
   const val STATUS_ERR_INVALID_ARG = -1

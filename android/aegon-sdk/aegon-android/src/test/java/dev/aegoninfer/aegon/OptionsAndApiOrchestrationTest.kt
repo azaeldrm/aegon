@@ -26,13 +26,13 @@ class OptionsAndApiOrchestrationTest {
         assertNull(defaults.vkCachePath)
 
         val custom = AegonEngineOptions(
-            backend = Backend.HYBRID,
+            backend = Backend.HEXAGON,
             numThreads = 4,
             maxContextLen = 4096,
             speculativeMode = SpeculativeMode.OFF,
             vkCachePath = "/tmp/custom-cache.bin",
         )
-        assertEquals(Backend.HYBRID, custom.backend)
+        assertEquals(Backend.HEXAGON, custom.backend)
         assertEquals(4, custom.numThreads)
         assertEquals(4096, custom.maxContextLen)
         assertEquals(SpeculativeMode.OFF, custom.speculativeMode)
@@ -156,7 +156,7 @@ class OptionsAndApiOrchestrationTest {
 
         val engine = AegonEngine.createInternal(
             options = AegonEngineOptions(
-                backend = Backend.HYBRID,
+                backend = Backend.HEXAGON,
                 numThreads = 4,
                 maxContextLen = 4096,
                 speculativeMode = SpeculativeMode.OFF,
@@ -166,7 +166,7 @@ class OptionsAndApiOrchestrationTest {
             native = fake,
         )
 
-        assertEquals(Backend.HYBRID.nativeCode, fake.lastBackend)
+        assertEquals(Backend.HEXAGON.nativeCode, fake.lastBackend)
         assertEquals(4, fake.lastNumThreads)
         assertEquals(dspDir.absolutePath, fake.lastDspLibDir)
         assertEquals(
@@ -235,7 +235,7 @@ class OptionsAndApiOrchestrationTest {
         }
         assertEquals(listOf("🔥", "!"), mmPieces)
 
-        assertEquals(Backend.HYBRID, session.getStats().activeBackend)
+        assertEquals(Backend.HEXAGON, session.getStats().activeBackend)
         assertEquals(5L, session.getSpecStats().mtpAccepted)
         assertEquals(1, session.getVisionStats().images)
 
@@ -523,7 +523,7 @@ class OptionsAndApiOrchestrationTest {
         }
 
         override fun getStats(sessionPtr: Long): NativeStats =
-            NativeStats(Backend.HYBRID.nativeCode, 16, 10.0, 32, 400.0, 4_000_000L)
+            NativeStats(Backend.HEXAGON.nativeCode, 16, 10.0, 32, 400.0, 4_000_000L)
 
         override fun getSpecStats(sessionPtr: Long): NativeSpecStats =
             NativeSpecStats(1, 2, 1, 3, 9, 5, 4, 10.0, 20.0, 30.0)

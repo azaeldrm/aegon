@@ -403,20 +403,20 @@ class ChatControllerTest {
   }
 
   @Test
-  fun hybridBackendSurfacesHybridBadgeInStatusAndTurnStats() = runTest {
-    val engine = FakeChatEngine(resolvedBackend = Backend.HYBRID)
+  fun vulkanBackendSurfacesVulkanBadgeInStatusAndTurnStats() = runTest {
+    val engine = FakeChatEngine(resolvedBackend = Backend.VULKAN)
     val controller = ChatController(engine = engine, scope = this)
     val model = sampleModel()
-    val settings = AppSettings(backend = Backend.HYBRID)
+    val settings = AppSettings(backend = Backend.VULKAN)
 
-    controller.sendMessage("Test hybrid", model, settings)!!.join()
+    controller.sendMessage("Test vulkan", model, settings)!!.join()
 
-    assertEquals(Backend.HYBRID, engine.loadCalls.single().backend)
+    assertEquals(Backend.VULKAN, engine.loadCalls.single().backend)
     val assistantMsg = controller.messages.value.last()
-    assertEquals("Hybrid (GPU+NPU)", assistantMsg.stats?.backendLabel)
+    assertEquals("Vulkan GPU", assistantMsg.stats?.backendLabel)
     val status = controller.engineStatus.value
     assertTrue(status is ChatEngineStatus.Ready)
-    assertEquals(Backend.HYBRID, (status as ChatEngineStatus.Ready).backend)
+    assertEquals(Backend.VULKAN, (status as ChatEngineStatus.Ready).backend)
   }
 
   @Test

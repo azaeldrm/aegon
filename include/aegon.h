@@ -18,7 +18,6 @@ typedef enum aegon_backend {
     AEGON_BACKEND_CPU     = 1,
     AEGON_BACKEND_HEXAGON = 2,
     AEGON_BACKEND_VULKAN  = 3,
-    AEGON_BACKEND_HYBRID  = 4,
 } aegon_backend_t;
 
 /** Return status codes for C ABI calls; details are available via aegon_last_error(). */
@@ -66,7 +65,7 @@ typedef struct aegon_engine_opts {
     const char *vk_cache_path;
     /**
      * Model-load context cap in tokens; 0 = read-only env AEGON_MAX_CTX else 8192 (4096 for MoE on
-     * Hexagon/Hybrid, capped to model limit). Explicit requests above a model's Hexagon limit fail.
+     * Hexagon, capped to model limit). Explicit requests above a model's Hexagon limit fail.
      */
     uint32_t max_context_len;
     /** aegon_speculative_mode_t: AEGON_SPECULATIVE_DEFAULT (0), _ON (1), or _OFF (2). */
@@ -119,7 +118,7 @@ void aegon_model_free(aegon_model_t *model);
 
 /**
  * Query max loadable context length (tokens) for model_path without loading weights or backends.
- * HEXAGON/HYBRID write the DSP limit (> 0), or 0 with AEGON_ERR_BACKEND if the model cannot fit.
+ * HEXAGON writes the DSP limit (> 0), or 0 with AEGON_ERR_BACKEND if the model cannot fit.
  * VULKAN/CPU/AUTO return AEGON_OK with metadata max context, or 0 for no known limit.
  */
 aegon_status_t aegon_model_max_context(const aegon_engine_t *engine, const char *model_path, uint32_t *out_max_context);

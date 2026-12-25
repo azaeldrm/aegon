@@ -4,16 +4,14 @@ use std::sync::Arc;
 
 use aegon::{
     AegonBackend, AegonEngine, AegonEngineOpts, AegonModel, AegonSession, AegonSessionOpts,
-    AegonSpecStats, AegonStatus, HybridConfig, HybridSession, SpecTestHooks, aegon_decode_step,
-    aegon_engine_create, aegon_engine_destroy, aegon_generate, aegon_last_error, aegon_model_free,
-    aegon_model_load, aegon_prefill, aegon_session_create, aegon_session_destroy,
-    aegon_session_get_spec_stats, aegon_session_reset, aegon_session_set_draft_model,
-    aegon_tokenize, session_create_hybrid_vk_gemma4, session_create_hybrid_vk_qwen35,
-    session_create_vk_gemma4, session_create_vk_qwen35, session_gemma4_drafter_state_equals,
-    session_hybrid_stats, session_pos, session_qwen35_drafter_state_diff,
+    AegonSpecStats, AegonStatus, SpecTestHooks, aegon_decode_step, aegon_engine_create,
+    aegon_engine_destroy, aegon_generate, aegon_last_error, aegon_model_free, aegon_model_load,
+    aegon_prefill, aegon_session_create, aegon_session_destroy, aegon_session_get_spec_stats,
+    aegon_session_reset, aegon_session_set_draft_model, aegon_tokenize,
+    qwen35_compare_kv_per_position, session_create_vk_gemma4, session_create_vk_qwen35,
+    session_gemma4_drafter_state_equals, session_pos, session_qwen35_drafter_state_diff,
     session_qwen35_drafter_state_equals, session_qwen35_gpu_drafter_state_equals,
     session_qwen35_gpu_read_kv, session_set_spec_test_hooks, session_set_speculative_enabled,
-    qwen35_compare_kv_per_position,
 };
 use aegon_core::mtp::{MtpDrafter, MtpKvSlots};
 use aegon_core::quant::f16_to_f32;
@@ -479,7 +477,7 @@ fn check_vk_vs_cpu_reference<FNew>(
     );
 }
 
-fn run_vulkan_and_hybrid_gemma4(label: &str, model_path: &str, draft_dir: &str) {
+fn run_vulkan_gemma4(label: &str, model_path: &str, draft_dir: &str) {
     if !Path::new(model_path).is_file() || !Path::new(draft_dir).is_dir() {
         eprintln!("[skip] {label}: missing model or drafter");
         return;
@@ -580,92 +578,10 @@ fn run_vulkan_and_hybrid_gemma4(label: &str, model_path: &str, draft_dir: &str) 
         unsafe { aegon_session_destroy(s) };
     }
 
-    {
-        let t1 = format_turn1(false, PROSE_TURN1);
-        let t2 = format_turn2(false, "Summarize in 10 words.");
-        let t3 = format_turn2(false, GROUNDED_PROMPT);
-        for &keep_prefill in &[true, false] {
-            let cfg = HybridConfig {
-                keep_prefill,
-                prefill_min_tokens: 24,
-                verbose: false,
-                prefill_label: "vk_prefill",
-                decode_label: "vk_decode",
-            };
-            let h_plain = HybridSession::new(
-                Some(Gemma4VulkanSession::new(Arc::clone(&vm), 1024, 4).unwrap()),
-                Gemma4VulkanSession::new(Arc::clone(&vm), 1024, 4).unwrap(),
-                cfg.clone(),
-                None,
-            );
-            let h_mtp = HybridSession::new(
-                Some(Gemma4VulkanSession::new(Arc::clone(&vm), 1024, 4).unwrap()),
-                Gemma4VulkanSession::new(Arc::clone(&vm), 1024, 4).unwrap(),
-                cfg,
-                None,
-            );
-            let s_plain = session_create_hybrid_vk_gemma4(
-                PathBuf::from(model_path),
-                h_plain,
-                4,
-                0.0,
-                64,
-                0.95,
-                42,
-                false,
-            );
-            let s_mtp = session_create_hybrid_vk_gemma4(
-                PathBuf::from(model_path),
-                h_mtp,
-                4,
-                0.0,
-                64,
-                0.95,
-                42,
-                true,
-            );
-            attach_draft(s_mtp, draft_dir);
-            unsafe {
-                session_set_spec_test_hooks(
-                    s_mtp,
-                    Some(SpecTestHooks {
-                        forced_k_pattern: vec![2, 3, 1, 0, 3],
-                        disable_ngram: false,
-                        corrupt_pos_pattern: vec![None, Some(1), Some(0), None, Some(2)],
-                    }),
-                );
-            }
-            let p1 = run_generate(s_plain, &t1, 32);
-            let p2 = run_generate(s_plain, &t2, 24);
-            let p3 = run_generate(s_plain, &t3, 32);
-            let m1 = run_generate(s_mtp, &t1, 32);
-            let m2 = run_generate(s_mtp, &t2, 24);
-            let m3 = run_generate(s_mtp, &t3, 32);
-            assert_eq!(m1.tokens, p1.tokens, "[hybrid-{label} keep={keep_prefill}] turn 1 mismatch");
-            assert_eq!(m2.tokens, p2.tokens, "[hybrid-{label} keep={keep_prefill}] turn 2 mismatch");
-            assert_eq!(m3.tokens, p3.tokens, "[hybrid-{label} keep={keep_prefill}] turn 3 mismatch");
-            let hs = unsafe { session_hybrid_stats(s_mtp) }.expect("hybrid stats");
-            assert!(hs.prefill_to_decode_count >= 1);
-            if keep_prefill {
-                assert!(hs.decode_to_prefill_count >= 1);
-            } else {
-                assert!(hs.prefill_released);
-            }
-            eprintln!(
-                "[hybrid-{label} keep_vk={keep_prefill}] 3-turn MTP EXACT (handoffs={})",
-                hs.handoff_count
-            );
-            unsafe {
-                aegon_session_destroy(s_plain);
-                aegon_session_destroy(s_mtp);
-            }
-        }
-    }
-
     check_vk_vs_cpu_reference(&format!("vk-{label}"), model_path, draft_dir, false, make_vk);
 }
 
-fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) {
+fn run_vulkan_qwen35(label: &str, model_path: &str, draft_dir: &str) {
     if !Path::new(model_path).is_file() || !Path::new(draft_dir).is_dir() {
         eprintln!("[skip] {label}: missing model or drafter");
         return;
@@ -856,88 +772,6 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
         unsafe { aegon_session_destroy(s) };
     }
 
-    {
-        let t1 = format_turn1(true, PROSE_TURN1);
-        let t2 = format_turn2(true, "Summarize in 10 words.");
-        let t3 = format_turn2(true, GROUNDED_PROMPT);
-        for &keep_prefill in &[true, false] {
-            let cfg = HybridConfig {
-                keep_prefill,
-                prefill_min_tokens: 24,
-                verbose: false,
-                prefill_label: "vk_prefill",
-                decode_label: "vk_decode",
-            };
-            let h_plain = HybridSession::new(
-                Some(Qwen35VulkanSession::new(Arc::clone(&vm), 1024).unwrap()),
-                Qwen35VulkanSession::new(Arc::clone(&vm), 1024).unwrap(),
-                cfg.clone(),
-                None,
-            );
-            let h_mtp = HybridSession::new(
-                Some(Qwen35VulkanSession::new(Arc::clone(&vm), 1024).unwrap()),
-                Qwen35VulkanSession::new(Arc::clone(&vm), 1024).unwrap(),
-                cfg,
-                None,
-            );
-            let s_plain = session_create_hybrid_vk_qwen35(
-                PathBuf::from(model_path),
-                h_plain,
-                4,
-                0.0,
-                64,
-                0.95,
-                42,
-                false,
-            );
-            let s_mtp = session_create_hybrid_vk_qwen35(
-                PathBuf::from(model_path),
-                h_mtp,
-                4,
-                0.0,
-                64,
-                0.95,
-                42,
-                true,
-            );
-            attach_draft(s_mtp, draft_dir);
-            unsafe {
-                session_set_spec_test_hooks(
-                    s_mtp,
-                    Some(SpecTestHooks {
-                        forced_k_pattern: vec![2, 3, 1, 0, 3],
-                        disable_ngram: false,
-                        corrupt_pos_pattern: vec![None, Some(1), Some(0), None, Some(2)],
-                    }),
-                );
-            }
-            let p1 = run_generate(s_plain, &t1, 32);
-            let p2 = run_generate(s_plain, &t2, 24);
-            let p3 = run_generate(s_plain, &t3, 32);
-            let m1 = run_generate(s_mtp, &t1, 32);
-            let m2 = run_generate(s_mtp, &t2, 24);
-            let m3 = run_generate(s_mtp, &t3, 32);
-            assert_eq!(m1.tokens, p1.tokens, "[hybrid-{label} keep={keep_prefill}] turn 1 mismatch");
-            assert_eq!(m2.tokens, p2.tokens, "[hybrid-{label} keep={keep_prefill}] turn 2 mismatch");
-            assert_eq!(m3.tokens, p3.tokens, "[hybrid-{label} keep={keep_prefill}] turn 3 mismatch");
-            let hs = unsafe { session_hybrid_stats(s_mtp) }.expect("hybrid stats");
-            assert!(hs.prefill_to_decode_count >= 1);
-            if keep_prefill {
-                assert!(hs.decode_to_prefill_count >= 1);
-            } else {
-                assert!(hs.prefill_released);
-            }
-            eprintln!(
-                "[hybrid-{label} keep_vk={keep_prefill}] 3-turn MTP EXACT (handoffs={})",
-                hs.handoff_count
-            );
-            unsafe {
-                aegon_session_destroy(s_plain);
-                aegon_session_destroy(s_mtp);
-            }
-        }
-    }
-
     check_vk_vs_cpu_reference(&format!("vk-{label}"), model_path, draft_dir, true, make_vk);
 }
 
@@ -991,23 +825,23 @@ fn draft_model_validation_errors_are_clear_and_never_crash() {
 }
 
 #[test]
-fn vulkan_and_hybrid_gemma4_e2b() {
-    run_vulkan_and_hybrid_gemma4("E2B", E2B_MODEL, E2B_DRAFT);
+fn vulkan_gemma4_e2b() {
+    run_vulkan_gemma4("E2B", E2B_MODEL, E2B_DRAFT);
 }
 
 #[test]
-fn vulkan_and_hybrid_gemma4_e4b() {
-    run_vulkan_and_hybrid_gemma4("E4B", E4B_MODEL, E4B_DRAFT);
+fn vulkan_gemma4_e4b() {
+    run_vulkan_gemma4("E4B", E4B_MODEL, E4B_DRAFT);
 }
 
 #[test]
-fn vulkan_and_hybrid_qwen35_2b() {
-    run_vulkan_and_hybrid_qwen35("Q2B", Q2B_MODEL, Q2B_DRAFT);
+fn vulkan_qwen35_2b() {
+    run_vulkan_qwen35("Q2B", Q2B_MODEL, Q2B_DRAFT);
 }
 
 #[test]
-fn vulkan_and_hybrid_qwen35_4b() {
-    run_vulkan_and_hybrid_qwen35("Q4B", Q4B_MODEL, Q4B_DRAFT);
+fn vulkan_qwen35_4b() {
+    run_vulkan_qwen35("Q4B", Q4B_MODEL, Q4B_DRAFT);
 }
 
 #[test]

@@ -37,7 +37,7 @@ aegon-cli gemma-4-E2B.aegon "What does this say?" --image photo.ppm --backend vu
 ```
 - `--image` takes a binary PPM and can be repeated; `--image-tokens N` limits the detail per image (default: 280 tokens for Gemma 4, 1024 for Qwen3.5).
 - In C, put `AEGON_IMAGE_MARKER` in the prompt where each image goes and call `aegon_generate_multimodal()` with RGB pixels (see `include/aegon.h`). Files without a vision encoder keep working as text-only models.
-- The encoder runs on the GPU for the Vulkan, Hexagon and Hybrid backends, and on the CPU for the CPU backend or if the GPU can't be used. It loads on the first image, so text-only chats don't pay for it.
+- The encoder runs on the GPU for the Vulkan and Hexagon backends, and on the CPU for the CPU backend or if the GPU can't be used. It loads on the first image, so text-only chats don't pay for it.
 - The encoders are checked layer by layer against Hugging Face's own model code (`crates/aegon-cpu/tests/vision_reference.rs`, `crates/aegon-vulkan/tests/vision_parity.rs`).
 
 ## Toolchain Setup
@@ -94,13 +94,8 @@ Full commit-by-commit benchmark evolution is tracked in [BENCHMARKS.md](BENCHMAR
   - **Hardware User-DMA Decode, on by default (`AEGON_HVX_UDMA`)**: Hexagon v75 User DMA is self-probed at init and streams single-token decode weights (`Q4_G32`/`Q3_G32`/`Q2_G32` GEMV + fused `gate+up+GLU+quant`) and batched `Q4_G32`/`Q3_G32` GEMMs (speculative verify and Hexagon prefill, `B=2..32`), for matrices ≥ 1.5M weights, into VTCM ping-pong tiles via DDR-resident descriptors with `src_bypass=1`. Set `AEGON_HVX_UDMA=0` to opt out to the `l2fetch` path, or `AEGON_HVX_UDMA=2` for `src_bypass=0`; a failed probe falls back to `l2fetch` automatically.
 - **Auto backend routing**: `Hexagon NPU → Vulkan GPU → CPU oracle`.
 - **Smooth screen during GPU work (`AEGON_VK_GLOBAL_PRIORITY`)**: on Android the Vulkan queue runs at low system priority, so the phone keeps drawing at full rate while the model computes. `default` turns this off, `medium` asks for normal priority explicitly; other systems use `default`.
-- **Hybrid Backend (`AEGON_BACKEND_HYBRID = 4` / `aegon-cli --backend hybrid`)**: Pairs Adreno Vulkan Compute batched prefill with Hexagon v75 4-HVX decode (including adaptive speculative verification on Hexagon) over the direct `Q8_G32` head-major KV / FP32 recurrent state handoff seam (`crates/aegon-core/src/handoff.rs`, with FP16 fallback when `AEGON_HEX_KV=fp`). Supported for Gemma 4, Qwen3.5 and Qwen4 MoE. Qwen4 MoE runs in stages (Vulkan is released before Hexagon loads) and is currently slower than plain `--backend hexagon`, which stays the recommended backend for it. If GPU prefill fails on a Gemma 4 or Qwen3.5 session, it continues on Hexagon; context length is capped consistently at `min(vulkan_max_ctx, hexagon_max_ctx)`, where the Hexagon limit is computed per model from the DSP address space.
-  - `AEGON_HYBRID_KEEP_VK` (default `1`): `1` keeps the Vulkan model + session resident for fast multi-turn prefills (resyncing Hexagon → Vulkan before long follow-ups); `0` drops the Vulkan session, staging buffers, and Vulkan weight slabs (when unshared by other sessions) right after the first prefill + handoff to minimize RSS, running subsequent turns on Hexagon.
-  - `AEGON_HYBRID_PREFILL_MIN_TOKENS` (default `32`): Prefill chunks shorter than this threshold execute directly on Hexagon without incurring a state handoff.
-  - Measured on S24 Ultra (`q3_m`, ~1.5K-token needle): Gemma 4 E2B peak RSS `2.35 GB` with both backends resident, `1.17 GB` after `KEEP_VK=0` release; E4B `2.74 GB` / `0.55 GB`; Qwen3.5-2B `2.05 GB` / `1.02 GB`; Qwen3.5-4B `3.49 GB` (see `BENCHMARKS.md` §2b).
+- **`aegon-cli` extras:**
   - `aegon-cli --followup "TEXT"` (repeatable) continues the same session with another user turn, for multi-turn testing.
-  - `AEGON_HYBRID_GPU_HANDOFF` (default `1`): convert KV state with Vulkan compute shaders (6–33 ms per handoff at ~1.4K tokens); `0` uses the CPU path.
-  - `AEGON_HYBRID_VERBOSE` (default `0`): Set to `1` to log each handoff direction, positions, payload size (bytes / MiB), export/import latency (ms), short-prefill bypasses, and `KEEP_VK=0` releases to `stderr`.
   - Peak RSS (`VmHWM`) and current RSS (`VmRSS`) are read from `/proc/self/status` and printed in `aegon-cli` stats (`--stats`).
 
 ### Milestone 4 — Lossless Adaptive Speculative Decoding (MTP / N-Gram) & Murmur Drop-In Pack

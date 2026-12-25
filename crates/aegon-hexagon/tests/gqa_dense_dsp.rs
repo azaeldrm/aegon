@@ -4,14 +4,11 @@ use std::sync::OnceLock;
 
 use aegon_core::config::Qwen35Config;
 use aegon_core::format::DATA_ALIGN;
-use aegon_core::handoff::{
-    HandoffState, KvLayerF16, LayerState, VhfTransferView, f32_to_f16_fast,
-};
+use aegon_core::handoff::{HandoffState, KvLayerF16, LayerState, f32_to_f16_fast};
 use aegon_hexagon::qwen35_dsp::{
     HEXAGON_MAX_MAPPED_RPCMEM_BYTES, Qwen35HexLayerOff, Qwen35HexStateLayout,
-    build_qwen35_hexagon_vhf_layers, check_qwen35_hexagon_memory_budget,
-    export_qwen35_state_from_bytes, fill_qwen35_mrope_aux, import_qwen35_state_into_bytes,
-    import_qwen35_vhf_into_bytes, validate_qwen35_hexagon_config,
+    check_qwen35_hexagon_memory_budget, export_qwen35_state_from_bytes, fill_qwen35_mrope_aux,
+    import_qwen35_state_into_bytes, validate_qwen35_hexagon_config,
     validate_qwen35_hexagon_norm_quant_tails, vhf_pack_f16_row_to_le_bytes,
     vhf_unpack_le_bytes_to_f16_row,
 };
@@ -271,20 +268,6 @@ fn gqa_dense_state_layout_and_vhf_roundtrip_all_four_shapes() {
                 _ => panic!("{name} l={l} expected Kv"),
             }
         }
-
-        let vhf_layers = build_qwen35_hexagon_vhf_layers(&layout, &buf, pos)
-            .unwrap_or_else(|e| panic!("{name}: build Vhf layers failed: {e}"));
-        let view = VhfTransferView {
-            arch: "qwen35",
-            pos,
-            rope_delta: 0,
-            layers: &vhf_layers,
-            logits: &state.logits,
-        };
-        let mut buf2 = vec![0u8; layout.total_bytes];
-        import_qwen35_vhf_into_bytes(&layout, &mut buf2, kv_cap, &view)
-            .unwrap_or_else(|e| panic!("{name}: direct Vhf import failed: {e}"));
-        assert_eq!(buf, buf2, "{name}: direct Vhf byte roundtrip mismatch");
     }
 }
 

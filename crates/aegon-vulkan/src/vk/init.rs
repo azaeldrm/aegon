@@ -608,7 +608,7 @@ impl VkContext {
             SPV_F32_GEMV, SPV_RMSNORM, SPV_RMSNORM_FUSE, SPV_RMSNORM_BATCH, SPV_ACT_MUL, SPV_ATTN,
             SPV_ATTN_Q8, SPV_ATTN_Q8_OLD, SPV_ATTN_Q8_COMBINE,
             SPV_DELTANET, SPV_CONV_SILU, SPV_QWEN4_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8,
-            SPV_HC_OPS, SPV_HC_OPS_BATCH, SPV_MOE_GATHER_Q8, SPV_KV_EXPORT_VHF, SPV_KV_IMPORT_VHF,
+            SPV_HC_OPS, SPV_HC_OPS_BATCH, SPV_MOE_GATHER_Q8,
             spv_q4_vg, SPV_Q4_VERIFY_FLAT8, spv_q4_vg_glu,
             spv_q3_vg, spv_q3_vg_glu,
             SPV_Q2G32_VERIFY_GEMM, SPV_Q2G32_VERIFY_GEMM_GLU,
@@ -1006,10 +1006,6 @@ impl VkContext {
         let p_rmsnorm_batch = make_pipe(SPV_RMSNORM_BATCH, 3, 24)?;
         let p_qwen4_conv_silu = make_pipe(SPV_QWEN4_CONV_SILU, 4, 36)?;
         let p_moe_gather_q8 = make_pipe(SPV_MOE_GATHER_Q8, 5, 28)?;
-        let p_kv_export_vhf = make_pipe(SPV_KV_EXPORT_VHF, 2, std::mem::size_of::<KvExportVhfPush>() as u32).ok();
-        let p_kv_import_vhf = make_pipe(SPV_KV_IMPORT_VHF, 2, std::mem::size_of::<KvImportVhfPush>() as u32).ok();
-        let p_kv_export_q8 = make_pipe(SPV_KV_EXPORT_Q8, 2, std::mem::size_of::<KvExportQ8Push>() as u32).ok();
-        let p_kv_import_q8 = make_pipe(SPV_KV_IMPORT_Q8, 2, std::mem::size_of::<KvImportQ8Push>() as u32).ok();
         let p_q4_verify_gemm = make_pipe_spec5(spv_q4_vg, vg_bindings, vg_q4_push)?;
         let p_q4_verify_flat8 = make_pipe_spec5(SPV_Q4_VERIFY_FLAT8, 3, std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32)?;
         let p_q4_verify_gemm_glu = make_pipe_spec5(spv_q4_vg_glu, vg_bindings, vg_q4_glu_push)?;
@@ -1173,10 +1169,6 @@ impl VkContext {
             p_rmsnorm_batch,
             p_qwen4_conv_silu,
             p_moe_gather_q8,
-            p_kv_export_vhf,
-            p_kv_import_vhf,
-            p_kv_export_q8,
-            p_kv_import_q8,
             p_q4_verify_gemm,
             p_q4_verify_flat8,
             p_q4_verify_gemm_glu,

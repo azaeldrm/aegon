@@ -18,9 +18,6 @@ object BenchText {
     "The benchmark could not start because the local server is still answering a request. Try again when it finishes."
   const val MEMORY_NOTE =
     "Memory is what the app itself used. Memory that only the GPU or the NPU can see is not included."
-  const val HYBRID_LOAD_NOTE =
-    "This model is too large for both processors at once, so hybrid loads them during prefill. " +
-      "That time counts as prefill, not as load."
 
   fun writing(rate: Double): String = number(rate, 2)
   fun reading(rate: Double): String = number(rate, 1)

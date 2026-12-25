@@ -522,7 +522,6 @@ pub struct DSparkHexagonDrafter {
 
     anchor_embed_buf: Vec<f32>,
     call_rope_cs: Vec<f32>,
-    prefers_device_prefill: bool,
     profile: bool,
 }
 
@@ -630,7 +629,6 @@ impl DSparkHexagonDrafter {
             high_water_written: 0,
             anchor_embed_buf: vec![0.0f32; hs],
             call_rope_cs: Vec::with_capacity(64 * 128),
-            prefers_device_prefill: true,
             profile: crate::dense_profile_enabled(),
         })
     }
@@ -673,11 +671,6 @@ impl DSparkHexagonDrafter {
     #[inline]
     pub fn draft_dir(&self) -> &Path {
         &self.draft_dir
-    }
-
-    #[inline]
-    pub fn set_prefers_device_prefill(&mut self, enable: bool) {
-        self.prefers_device_prefill = enable;
     }
 
     pub fn reset(&mut self) {
@@ -968,7 +961,7 @@ impl DSparkHexagonDrafter {
 
 impl AuxHiddenSink for DSparkHexagonDrafter {
     fn prefers_device_buffer(&self) -> bool {
-        self.prefers_device_prefill
+        true
     }
 
     fn on_aux_chunk(

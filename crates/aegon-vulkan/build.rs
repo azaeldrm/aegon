@@ -202,10 +202,6 @@ fn main() {
     }
 
     for name in [
-        "vk_kv_export_vhf",
-        "vk_kv_import_vhf",
-        "vk_kv_export_q8",
-        "vk_kv_import_q8",
         "vk_q4_verify_gemm",
         "vk_q4_verify_flat8",
         "vk_q4_verify_gemm_glu",

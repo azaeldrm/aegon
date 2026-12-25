@@ -12,7 +12,7 @@ use aegon::{
     aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
     aegon_session_get_spec_stats, aegon_session_get_stats, aegon_session_get_vision_stats,
     aegon_session_max_context, aegon_session_set_draft_model, aegon_session_set_loops, parse_ppm,
-    read_proc_self_memory_kib, session_hybrid_stats, session_staged_hybrid_stats,
+    read_proc_self_memory_kib,
 };
 
 unsafe extern "C" fn print_cb(
@@ -97,7 +97,6 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
                     "cpu" => AegonBackend::Cpu,
                     "hexagon" | "dsp" | "npu" => AegonBackend::Hexagon,
                     "vulkan" | "gpu" => AegonBackend::Vulkan,
-                    "hybrid" => AegonBackend::Hybrid,
                     _ => AegonBackend::Auto,
                 };
             }
@@ -168,7 +167,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--loops N] [--share-attn-cache] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
+        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--loops N] [--share-attn-cache] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
         std::process::exit(1);
     }
     let CliArgs {
@@ -349,8 +348,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         aegon_session_get_stats(session, &mut stats);
         aegon_session_get_spec_stats(session, &mut spec_stats);
     }
-    let hybrid_stats = unsafe { session_hybrid_stats(session) };
-    let staged_stats = unsafe { session_staged_hybrid_stats(session) };
     let mem_kib = read_proc_self_memory_kib();
     let net_tok_s = stats.decode_tokens as f64 / (stats.decode_ms / 1e3).max(1e-6);
     eprintln!(
@@ -403,40 +400,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             vs.images, vs.image_tokens, vs.encode_ms, vs.encoder_backend, vs.load_ms
         );
     }
-    if let Some(hs) = hybrid_stats {
-        eprintln!(
-            "  Hybrid:  {} handoffs ({} vk->hex {:.1} ms, {} hex->vk {:.1} ms, {:.2} MiB total, vk_released={})",
-            hs.handoff_count,
-            hs.prefill_to_decode_count,
-            hs.prefill_to_decode_ms,
-            hs.decode_to_prefill_count,
-            hs.decode_to_prefill_ms,
-            hs.total_handoff_bytes as f64 / (1024.0 * 1024.0),
-            hs.prefill_released,
-        );
-    }
-    if let Some(ss) = staged_stats {
-        let fmt_rss = |kib: Option<u64>| match kib {
-            Some(k) => format!("{:.1} MiB", k as f64 / 1024.0),
-            None => "n/a".to_string(),
-        };
-        eprintln!(
-            "  Staged:  load_vk={:.1} ms prefill={:.1} ms export={:.1} ms release_vk={:.1} ms init_hex={:.1} ms import={:.1} ms | rss: before_drop={} after_drop={} after_hex_init={}",
-            ss.prefill_load_ms,
-            ss.prefill_exec_ms,
-            ss.handoff_export_ms,
-            ss.prefill_release_ms,
-            ss.decode_init_ms,
-            ss.handoff_import_ms,
-            fmt_rss(ss.rss_before_drop_kib),
-            fmt_rss(ss.rss_after_drop_kib),
-            fmt_rss(ss.rss_after_decode_init_kib),
-        );
-    }
     if let Some(mem) = mem_kib {
         let hwm_mib = mem.vm_hwm_kib.map(|k| k as f64 / 1024.0);
         let rss_mib = mem.vm_rss_kib.map(|k| k as f64 / 1024.0);
-        if extended_stats || stats.active_backend == AegonBackend::Hybrid || hwm_mib.is_some() {
+        if extended_stats || hwm_mib.is_some() {
             match (hwm_mib, rss_mib) {
                 (Some(hwm), Some(rss)) => {
                     eprintln!("  Memory:  Peak RSS (VmHWM) {:.1} MiB, Current RSS (VmRSS) {:.1} MiB", hwm, rss);

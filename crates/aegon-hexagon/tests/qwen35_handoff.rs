@@ -5,16 +5,15 @@ use std::time::Instant;
 use aegon_core::config::Qwen35Config;
 use aegon_core::format::DATA_ALIGN;
 use aegon_core::handoff::{
-    HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState, VhfTransferView,
-    copy_kv_remap, f32_to_f16_fast,
+    HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState, copy_kv_remap,
+    f32_to_f16_fast,
 };
 use aegon_core::quant::f16_to_f32;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
 use aegon_hexagon::qwen35_dsp::{
-    Qwen35HexLayerOff, Qwen35HexStateLayout, build_qwen35_hexagon_vhf_layers,
-    export_qwen35_state_from_bytes, import_qwen35_state_into_bytes, import_qwen35_vhf_into_bytes,
-    vhf_pack_f16_row_to_le_bytes, vhf_unpack_le_bytes_to_f16_row,
+    Qwen35HexLayerOff, Qwen35HexStateLayout, export_qwen35_state_from_bytes,
+    import_qwen35_state_into_bytes, vhf_pack_f16_row_to_le_bytes, vhf_unpack_le_bytes_to_f16_row,
 };
 
 struct Lcg(u64);
@@ -544,61 +543,6 @@ fn qwen35_cpu_hexagon_byte_roundtrip_end_to_end() {
 }
 
 #[test]
-fn qwen35_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
-    let cfg = qwen35_2b_like_config();
-    let hex_cap = 2048usize;
-    let layout = Qwen35HexStateLayout::from_config(&cfg, hex_cap);
-
-    let pos = 317usize;
-    let canon = build_patterned_state(&cfg, hex_cap, pos);
-    let mut ref_buf = vec![0x99u8; layout.total_bytes];
-    import_qwen35_state_into_bytes(&layout, &mut ref_buf, hex_cap, &canon).unwrap();
-
-    let borrowed = build_qwen35_hexagon_vhf_layers(&layout, &ref_buf, pos).unwrap();
-    let view = VhfTransferView {
-        arch: "qwen35",
-        pos,
-        rope_delta: 0,
-        layers: &borrowed,
-        logits: &canon.logits,
-    };
-    let mut direct_buf = vec![0x99u8; layout.total_bytes];
-    import_qwen35_vhf_into_bytes(&layout, &mut direct_buf, hex_cap, &view).unwrap();
-    assert_eq!(direct_buf, ref_buf, "direct Vhf import must match canonical bit-for-bit");
-
-    let sentinel = vec![0x33u8; layout.total_bytes];
-    let mut untouched = sentinel.clone();
-    let bad = VhfTransferView {
-        arch: "gemma4",
-        pos,
-        rope_delta: 0,
-        layers: &borrowed,
-        logits: &canon.logits,
-    };
-    assert!(import_qwen35_vhf_into_bytes(&layout, &mut untouched, hex_cap, &bad).is_err());
-    assert_eq!(untouched, sentinel);
-
-    let src_2k = vec![0x42u8; layout.total_bytes];
-    let mut dst_2k = vec![0u8; layout.total_bytes];
-    let layers_2k = build_qwen35_hexagon_vhf_layers(&layout, &src_2k, hex_cap).unwrap();
-    let view_2k = VhfTransferView {
-        arch: "qwen35",
-        pos: hex_cap,
-        rope_delta: 0,
-        layers: &layers_2k,
-        logits: &[],
-    };
-    import_qwen35_vhf_into_bytes(&layout, &mut dst_2k, hex_cap, &view_2k).unwrap();
-    let t0 = Instant::now();
-    import_qwen35_vhf_into_bytes(&layout, &mut dst_2k, hex_cap, &view_2k).unwrap();
-    let direct_ms = t0.elapsed().as_secs_f64() * 1e3;
-    eprintln!(
-        "[qwen35-2b hex 2K direct Vhf memcpy] import_vhf={direct_ms:.2} ms ({:.2} MiB)",
-        view_2k.live_payload_bytes() as f64 / (1024.0 * 1024.0)
-    );
-}
-
-#[test]
 fn qwen35_hexagon_mrope_aux_and_rope_delta_validation() {
     use aegon_core::vision::mrope_axis;
     use aegon_hexagon::qwen35_dsp::fill_qwen35_mrope_aux;
@@ -631,40 +575,16 @@ fn qwen35_hexagon_mrope_aux_and_rope_delta_validation() {
     st.rope_delta = -31;
     assert!(import_qwen35_state_into_bytes(&layout, &mut untouched, 64, &st).is_err());
     assert_eq!(untouched, sentinel);
-
-    let borrowed = build_qwen35_hexagon_vhf_layers(&layout, &buf, 30).unwrap();
-    let ok_view = VhfTransferView {
-        arch: "qwen35",
-        pos: 30,
-        rope_delta: -18,
-        layers: &borrowed,
-        logits: &st.logits,
-    };
-    let mut dst_vhf = vec![0u8; layout.total_bytes];
-    import_qwen35_vhf_into_bytes(&layout, &mut dst_vhf, 64, &ok_view).unwrap();
-    assert_eq!(dst_vhf, buf);
-
-    let bad_view = VhfTransferView {
-        arch: "qwen35",
-        pos: 30,
-        rope_delta: -31,
-        layers: &borrowed,
-        logits: &st.logits,
-    };
-    assert!(import_qwen35_vhf_into_bytes(&layout, &mut untouched, 64, &bad_view).is_err());
-    assert_eq!(untouched, sentinel);
 }
 
 #[test]
 fn qwen35_q8_layout_handoff_remap_and_error_paths() {
     use aegon_core::config::{ConvMixConfig, DenseLayerKind};
     use aegon_core::handoff::{
-        KvFormat, KvLayerQ8, VhfLayerRef, f16_head_major_to_q8g32, kv_q8_scale_offset,
-        kv_q8_tensor_bytes, q8g32_to_f16_head_major,
+        KvFormat, f16_head_major_to_q8g32, kv_q8_scale_offset, kv_q8_tensor_bytes,
+        q8g32_to_f16_head_major,
     };
-    use aegon_hexagon::qwen35_dsp::{
-        export_qwen35_state_q8_from_bytes, qwen35_snap_budget_bytes_with_format,
-    };
+    use aegon_hexagon::qwen35_dsp::qwen35_snap_budget_bytes_with_format;
 
     let mut cfg = synthetic_qwen35_config(4);
     cfg.head_dim = 128;
@@ -724,80 +644,7 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
     assert_eq!(stride_q8 % (DATA_ALIGN as usize), 0);
 
     let mut rng = Lcg(0x9e37_79b9);
-    let mut layers = Vec::new();
-    for off in &q8_layout.layers {
-        match *off {
-            Qwen35HexLayerOff::FullAttn { .. } => {
-                let mut kv = KvLayerQ8::new(cfg.num_key_value_heads, cfg.head_dim, 96, false);
-                for b in kv.k.iter_mut().chain(kv.v.iter_mut()) {
-                    *b = (((rng.next_u32() % 255) as i32 - 127) as i8) as u8;
-                }
-                for s in kv.k_sc.iter_mut().chain(kv.v_sc.iter_mut()) {
-                    *s = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
-                }
-                layers.push(LayerState::KvQ8(kv));
-            }
-            Qwen35HexLayerOff::SlidingAttn { .. } => {
-                let mut kv = KvLayerQ8::new(cfg.num_key_value_heads, cfg.head_dim, 24, true);
-                for b in kv.k.iter_mut().chain(kv.v.iter_mut()) {
-                    *b = (((rng.next_u32() % 255) as i32 - 127) as i8) as u8;
-                }
-                for s in kv.k_sc.iter_mut().chain(kv.v_sc.iter_mut()) {
-                    *s = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
-                }
-                layers.push(LayerState::KvQ8(kv));
-            }
-            Qwen35HexLayerOff::ShortConv { conv_len, .. } => {
-                let conv: Vec<f32> = (0..conv_len).map(|_| rng.f32()).collect();
-                layers.push(LayerState::Recurrent(RecurrentLayerState { conv, s: Vec::new() }));
-            }
-            Qwen35HexLayerOff::DeltaNet { .. } => unreachable!(),
-        }
-    }
     let logits: Vec<f32> = (0..cfg.vocab_size).map(|_| rng.f32()).collect();
-    let st_q8 = HandoffState { arch: "qwen35".into(), pos, rope_delta: 0, layers, logits: logits.clone() };
-
-    let mut q8_buf = vec![0u8; q8_layout.total_bytes];
-    import_qwen35_state_into_bytes(&q8_layout, &mut q8_buf, max_ctx, &st_q8).unwrap();
-
-    let mut out_q8 = HandoffState::default();
-    export_qwen35_state_q8_from_bytes(&q8_layout, &q8_buf, pos, &logits, &mut out_q8).unwrap();
-    for (l, (sa, sb)) in st_q8.layers.iter().zip(out_q8.layers.iter()).enumerate() {
-        match (sa, sb) {
-            (LayerState::KvQ8(a), LayerState::KvQ8(b)) => {
-                let start = if b.sliding { pos.saturating_sub(b.cap) } else { 0 };
-                let sc_per = b.head_dim / 32;
-                for h in 0..b.n_kv {
-                    for p in start..pos {
-                        let ss = if a.sliding { p % a.cap } else { p };
-                        let ds = if b.sliding { p % b.cap } else { p };
-                        let aq = (h * a.cap + ss) * b.head_dim;
-                        let bq = (h * b.cap + ds) * b.head_dim;
-                        assert_eq!(&a.k[aq..aq + b.head_dim], &b.k[bq..bq + b.head_dim], "K l={l} h={h} p={p}");
-                        assert_eq!(&a.v[aq..aq + b.head_dim], &b.v[bq..bq + b.head_dim], "V l={l} h={h} p={p}");
-                        let aso = (h * a.cap + ss) * sc_per;
-                        let bso = (h * b.cap + ds) * sc_per;
-                        assert_eq!(&a.k_sc[aso..aso + sc_per], &b.k_sc[bso..bso + sc_per], "Ksc l={l} h={h} p={p}");
-                        assert_eq!(&a.v_sc[aso..aso + sc_per], &b.v_sc[bso..bso + sc_per], "Vsc l={l} h={h} p={p}");
-                    }
-                }
-            }
-            (LayerState::Recurrent(a), LayerState::Recurrent(b)) => {
-                assert_eq!(a.conv, b.conv);
-                assert_eq!(a.s, b.s);
-            }
-            _ => panic!("layer variant mismatch at {l}"),
-        }
-    }
-
-    let q8_vhf = build_qwen35_hexagon_vhf_layers(&q8_layout, &q8_buf, pos).unwrap();
-    assert!(matches!(q8_vhf[1], VhfLayerRef::KvQ8 { .. }));
-    assert!(matches!(q8_vhf[2], VhfLayerRef::KvQ8 { .. }));
-    let q8_view = VhfTransferView { arch: "qwen35", pos, rope_delta: 0, layers: &q8_vhf, logits: &logits };
-    let mut q8_buf2 = vec![0u8; q8_layout.total_bytes];
-    import_qwen35_vhf_into_bytes(&q8_layout, &mut q8_buf2, max_ctx, &q8_view).unwrap();
-    assert_eq!(q8_buf2, q8_buf);
-
     let mut fp16_layers = Vec::new();
     for off in &q8_layout.layers {
         match *off {
@@ -849,20 +696,12 @@ fn qwen35_q8_layout_handoff_remap_and_error_paths() {
         }
     }
 
-    let f16_buf = vec![0u8; f16_layout.total_bytes];
-    let f16_vhf = build_qwen35_hexagon_vhf_layers(&f16_layout, &f16_buf, pos).unwrap();
-    let f16_view = VhfTransferView { arch: "qwen35", pos, rope_delta: 0, layers: &f16_vhf, logits: &[] };
+    let mut bad_st = st_fp16.clone();
+    bad_st.layers[1] = LayerState::None;
     let sentinel_q8 = vec![0x3Cu8; q8_layout.total_bytes];
     let mut untouched_q8 = sentinel_q8.clone();
-    assert!(import_qwen35_vhf_into_bytes(&q8_layout, &mut untouched_q8, max_ctx, &f16_view).is_err());
+    assert!(import_qwen35_state_into_bytes(&q8_layout, &mut untouched_q8, max_ctx, &bad_st).is_err());
     assert_eq!(untouched_q8, sentinel_q8);
-
-    let sentinel_f16 = vec![0xC3u8; f16_layout.total_bytes];
-    let mut untouched_f16 = sentinel_f16.clone();
-    assert!(import_qwen35_vhf_into_bytes(&f16_layout, &mut untouched_f16, max_ctx, &q8_view).is_err());
-    assert_eq!(untouched_f16, sentinel_f16);
-    assert!(import_qwen35_state_into_bytes(&f16_layout, &mut untouched_f16, max_ctx, &st_q8).is_err());
-    assert_eq!(untouched_f16, sentinel_f16);
     let _ = kv_q8_scale_offset(2, 16, 128);
 }
 
@@ -931,10 +770,9 @@ fn qwen35_q8_sliding_rollback_restore_entries_exact() {
 #[test]
 fn qwen35_lfm3_sliding_slack_handoff_restore_and_ram_delta() {
     use aegon_core::config::{ConvMixConfig, DenseLayerKind};
-    use aegon_core::handoff::{KvFormat, KvLayerF16, KvLayerQ8, kv_q8_scale_offset, kv_q8_tensor_bytes};
+    use aegon_core::handoff::{KvFormat, KvLayerF16, kv_q8_scale_offset, kv_q8_tensor_bytes};
     use aegon_hexagon::qwen35_dsp::{
-        QWEN35_SW_SLACK, SlidingRestoreLayer, build_sliding_restore_entries,
-        export_qwen35_state_q8_from_bytes, qwen35_sliding_kv_cap,
+        QWEN35_SW_SLACK, SlidingRestoreLayer, build_sliding_restore_entries, qwen35_sliding_kv_cap,
     };
 
     let mut cfg = synthetic_qwen35_config(24);
@@ -982,20 +820,10 @@ fn qwen35_lfm3_sliding_slack_handoff_restore_and_ram_delta() {
 
     let mut rng = Lcg(0x51A0_2560);
     for &pos in &[200usize, 300usize, 1000usize] {
-        let mut q8_layers = Vec::with_capacity(24);
         let mut f16_layers = Vec::with_capacity(24);
         for off in &q8_layout.layers {
             match *off {
                 Qwen35HexLayerOff::FullAttn { .. } => {
-                    let mut q = KvLayerQ8::new(4, 128, max_ctx, false);
-                    for b in q.k.iter_mut().chain(q.v.iter_mut()) {
-                        *b = (((rng.next_u32() % 255) as i32 - 127) as i8) as u8;
-                    }
-                    for s in q.k_sc.iter_mut().chain(q.v_sc.iter_mut()) {
-                        *s = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
-                    }
-                    q8_layers.push(LayerState::KvQ8(q));
-
                     let mut f = KvLayerF16::new(4, 128, max_ctx, false);
                     for x in f.k.iter_mut().chain(f.v.iter_mut()) {
                         *x = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
@@ -1003,15 +831,6 @@ fn qwen35_lfm3_sliding_slack_handoff_restore_and_ram_delta() {
                     f16_layers.push(LayerState::Kv(f));
                 }
                 Qwen35HexLayerOff::SlidingAttn { .. } => {
-                    let mut q = KvLayerQ8::new(4, 128, 256, true);
-                    for b in q.k.iter_mut().chain(q.v.iter_mut()) {
-                        *b = (((rng.next_u32() % 255) as i32 - 127) as i8) as u8;
-                    }
-                    for s in q.k_sc.iter_mut().chain(q.v_sc.iter_mut()) {
-                        *s = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
-                    }
-                    q8_layers.push(LayerState::KvQ8(q));
-
                     let mut f = KvLayerF16::new(4, 128, 256, true);
                     for x in f.k.iter_mut().chain(f.v.iter_mut()) {
                         *x = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
@@ -1020,39 +839,9 @@ fn qwen35_lfm3_sliding_slack_handoff_restore_and_ram_delta() {
                 }
                 Qwen35HexLayerOff::ShortConv { conv_len, .. } => {
                     let conv: Vec<f32> = (0..conv_len).map(|_| rng.f32()).collect();
-                    q8_layers.push(LayerState::Recurrent(RecurrentLayerState { conv: conv.clone(), s: Vec::new() }));
                     f16_layers.push(LayerState::Recurrent(RecurrentLayerState { conv, s: Vec::new() }));
                 }
                 Qwen35HexLayerOff::DeltaNet { .. } => unreachable!(),
-            }
-        }
-        let st_q8 = HandoffState { arch: "qwen35".into(), pos, rope_delta: 0, layers: q8_layers, logits: Vec::new() };
-        let mut q8_buf = vec![0x5Au8; q8_layout.total_bytes];
-        import_qwen35_state_into_bytes(&q8_layout, &mut q8_buf, max_ctx, &st_q8).unwrap();
-
-        let vhf = build_qwen35_hexagon_vhf_layers(&q8_layout, &q8_buf, pos).unwrap();
-        let view = VhfTransferView { arch: "qwen35", pos, rope_delta: 0, layers: &vhf, logits: &[] };
-        let mut q8_buf2 = vec![0xA5u8; q8_layout.total_bytes];
-        import_qwen35_vhf_into_bytes(&q8_layout, &mut q8_buf2, max_ctx, &view).unwrap();
-
-        let mut out_q8 = HandoffState::default();
-        export_qwen35_state_q8_from_bytes(&q8_layout, &q8_buf2, pos, &[], &mut out_q8).unwrap();
-        for (l, (sa, sb)) in st_q8.layers.iter().zip(out_q8.layers.iter()).enumerate() {
-            if let (LayerState::KvQ8(a), LayerState::KvQ8(b)) = (sa, sb) {
-                assert_eq!(a.cap, b.cap, "pos={pos} layer={l} exported sliding cap must stay canonical 256");
-                let start = if b.sliding { pos.saturating_sub(b.cap) } else { 0 };
-                let sc_per = 128 / 32;
-                for h in 0..4 {
-                    for p in start..pos {
-                        let s = if b.sliding { p % b.cap } else { p };
-                        let qo = (h * b.cap + s) * 128;
-                        let so = (h * b.cap + s) * sc_per;
-                        assert_eq!(&a.k[qo..qo + 128], &b.k[qo..qo + 128], "Q8 K pos={pos} l={l} h={h} p={p}");
-                        assert_eq!(&a.v[qo..qo + 128], &b.v[qo..qo + 128], "Q8 V pos={pos} l={l} h={h} p={p}");
-                        assert_eq!(&a.k_sc[so..so + sc_per], &b.k_sc[so..so + sc_per]);
-                        assert_eq!(&a.v_sc[so..so + sc_per], &b.v_sc[so..so + sc_per]);
-                    }
-                }
             }
         }
 
@@ -1075,9 +864,19 @@ fn qwen35_lfm3_sliding_slack_handoff_restore_and_ram_delta() {
             }
         }
 
+        let mut q8_buf = vec![0x5Au8; q8_layout.total_bytes];
+        import_qwen35_state_into_bytes(&q8_layout, &mut q8_buf, max_ctx, &st_f16).unwrap();
+        let mut out_q8_f16 = HandoffState::default();
+        export_qwen35_state_from_bytes(&q8_layout, &q8_buf, pos, &[], &mut out_q8_f16).unwrap();
+        for (l, (sa, sb)) in st_f16.layers.iter().zip(out_q8_f16.layers.iter()).enumerate() {
+            if let (LayerState::Kv(a), LayerState::Kv(b)) = (sa, sb) {
+                assert_eq!(a.cap, b.cap, "Q8->F16 pos={pos} layer={l} exported sliding cap must stay canonical 256");
+            }
+        }
+
         if pos == 300 {
-            let mut bad = st_q8.clone();
-            bad.layers[4] = LayerState::KvQ8(KvLayerQ8::new(4, 128, 128, true));
+            let mut bad = st_f16.clone();
+            bad.layers[4] = LayerState::Kv(KvLayerF16::new(4, 128, 128, true));
             let sentinel = vec![0x77u8; q8_layout.total_bytes];
             let mut untouched = sentinel.clone();
             assert!(import_qwen35_state_into_bytes(&q8_layout, &mut untouched, max_ctx, &bad).is_err());

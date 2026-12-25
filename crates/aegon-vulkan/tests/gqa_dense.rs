@@ -484,24 +484,9 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
     );
     assert_eq!(argmax(&dst_canon.logits), argmax(&seq_logits[0]), "{}: canonical handoff argmax", spec.name);
 
-    let mut dst_vhf = Qwen35VulkanSession::new(Arc::clone(&vk_model), 64).unwrap();
-    let dst_specs = dst_vhf.vhf_layer_specs();
-    let vhf_res = src_sess
-        .export_vhf_with(dst_specs.as_deref(), &mut |view| dst_vhf.import_vhf(view))
-        .unwrap();
-    assert!(vhf_res.is_some(), "{}: expected GPU Vhf fast path", spec.name);
-    dst_vhf.forward_token(extra[0], true).unwrap();
-    let cos_vhf = cosine_sim(&dst_vhf.logits, &seq_logits[0]);
-    assert!(
-        cos_vhf > 0.999,
-        "{}: Vhf handoff roundtrip cosine={cos_vhf:.6}",
-        spec.name
-    );
-    assert_eq!(argmax(&dst_vhf.logits), argmax(&seq_logits[0]), "{}: Vhf handoff argmax", spec.name);
-
     let _ = fs::remove_file(&path);
     eprintln!(
-        "[PASS] synthetic {} (hd={} {}/{} qk_norm={} gated={} scale={:.5} tie={}): cos_cpu={:?} cos_pf={:.6} cos_vhf={:.6}",
+        "[PASS] synthetic {} (hd={} {}/{} qk_norm={} gated={} scale={:.5} tie={}): cos_cpu={:?} cos_pf={:.6} cos_canon={:.6}",
         spec.name,
         spec.head_dim,
         spec.num_heads,
@@ -512,7 +497,7 @@ fn verify_synthetic_gqa_dense(spec: &SynthSpec, check_cpu: bool) {
         spec.tie_word_embeddings,
         cos_prompt.map(|c| format!("{c:.6}")),
         cos_pf,
-        cos_vhf
+        cos_canon
     );
 }
 
@@ -1234,22 +1219,12 @@ fn verify_synth_moe(spec: &SynthMoeSpec) {
     vk_seq.export_state(&mut state).unwrap();
     let mut vk_can = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
     vk_can.import_state(&state).unwrap();
-    let mut vk_vhf = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
-    let dst_specs = vk_vhf.vhf_layer_specs();
-    let vhf_res = vk_seq
-        .export_vhf_with(dst_specs.as_deref(), &mut |view| vk_vhf.import_vhf(view))
-        .unwrap();
-    assert!(vhf_res.is_some(), "{}: expected GPU Vhf fast path", spec.name);
     let probe = (13 % spec.vocab_size) as u32;
     vk_seq.forward_token(probe, true).unwrap();
     vk_can.forward_token(probe, true).unwrap();
-    vk_vhf.forward_token(probe, true).unwrap();
     let cos_can = cosine_sim(&vk_can.logits, &vk_seq.logits);
-    let cos_vhf = cosine_sim(&vk_vhf.logits, &vk_seq.logits);
     assert!(cos_can > 0.999, "{}: canonical handoff cos={cos_can:.6}", spec.name);
-    assert!(cos_vhf > 0.999, "{}: vhf handoff cos={cos_vhf:.6}", spec.name);
     assert_eq!(argmax(&vk_can.logits), argmax(&vk_seq.logits), "{}: canonical handoff argmax", spec.name);
-    assert_eq!(argmax(&vk_vhf.logits), argmax(&vk_seq.logits), "{}: vhf handoff argmax", spec.name);
 }
 
 #[test]
@@ -1593,18 +1568,16 @@ fn check_real_minicpm5_15b_q3m() {
         assert_bits_eq(&format!("{label} post-rollback keep=2"), &vk_sess.logits, &seq[2]);
         eprintln!("[{label}] verify B=4 + rollback BIT-EXACT PASS");
 
+        let mut st = HandoffState::default();
+        vk_sess.export_state(&mut st).unwrap();
         let mut vk_sess2 = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
-        let dst_specs = vk_sess2.vhf_layer_specs();
-        let vhf_res = vk_sess
-            .export_vhf_with(dst_specs.as_deref(), &mut |view| vk_sess2.import_vhf(view))
-            .unwrap();
-        assert!(vhf_res.is_some(), "{label}: expected GPU Vhf fast path");
+        vk_sess2.import_state(&st).unwrap();
         vk_sess.forward_token(draft[3], true).unwrap();
         vk_sess2.forward_token(draft[3], true).unwrap();
-        let cos_vhf = cosine_sim(&vk_sess2.logits, &vk_sess.logits);
-        assert!(cos_vhf > 0.9999, "{label}: vhf handoff cos={cos_vhf:.6}");
-        assert_eq!(argmax(&vk_sess2.logits), argmax(&vk_sess.logits), "{label}: vhf handoff argmax");
-        eprintln!("[{label}] Vhf handoff PASS (cos={cos_vhf:.6}, argmax match)");
+        let cos_state = cosine_sim(&vk_sess2.logits, &vk_sess.logits);
+        assert!(cos_state > 0.999, "{label}: state handoff cos={cos_state:.6}");
+        assert_eq!(argmax(&vk_sess2.logits), argmax(&vk_sess.logits), "{label}: state handoff argmax");
+        eprintln!("[{label}] state handoff PASS (cos={cos_state:.6}, argmax match)");
 
         let mut tok = argmax(&vk_sess.logits);
         for _ in 0..4 {
@@ -2038,29 +2011,19 @@ fn synth_conv_mix_lfm_suite() {
         let mut vk_from_cpu = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
         vk_from_cpu.import_state(&cpu_st).unwrap();
 
-        let mut vk_vhf = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
-        let dst_specs = vk_vhf.vhf_layer_specs();
-        let vhf_res = vk_seq
-            .export_vhf_with(dst_specs.as_deref(), &mut |view| vk_vhf.import_vhf(view))
-            .unwrap();
-        assert!(vhf_res.is_some(), "lfm3 expected GPU Vhf fast path");
-
         vk_seq.forward_token(probe, true).unwrap();
         vk_can.forward_token(probe, true).unwrap();
         cpu_from_vk.forward_token(probe, true).unwrap();
         vk_from_cpu.forward_token(probe, true).unwrap();
-        vk_vhf.forward_token(probe, true).unwrap();
 
         let c1 = cosine_sim(&vk_can.logits, &vk_seq.logits);
         let c2 = cosine_sim(&cpu_from_vk.logits, &vk_seq.logits);
         let c3 = cosine_sim(&vk_from_cpu.logits, &vk_seq.logits);
-        let c4 = cosine_sim(&vk_vhf.logits, &vk_seq.logits);
-        eprintln!("[PASS] synth lfm3_like_k7_sw256 handoff@300: vk->vk_can={c1:.6} vk->cpu={c2:.6} cpu->vk={c3:.6} vk->vk_vhf={c4:.6}");
-        assert!(c1 > 0.999 && c2 > 0.999 && c3 > 0.999 && c4 > 0.999);
+        eprintln!("[PASS] synth lfm3_like_k7_sw256 handoff@300: vk->vk_can={c1:.6} vk->cpu={c2:.6} cpu->vk={c3:.6}");
+        assert!(c1 > 0.999 && c2 > 0.999 && c3 > 0.999);
         assert_eq!(argmax(&vk_can.logits), argmax(&vk_seq.logits));
         assert_eq!(argmax(&cpu_from_vk.logits), argmax(&vk_seq.logits));
         assert_eq!(argmax(&vk_from_cpu.logits), argmax(&vk_seq.logits));
-        assert_eq!(argmax(&vk_vhf.logits), argmax(&vk_seq.logits));
     }
 
     {
@@ -2156,20 +2119,16 @@ fn synth_conv_mix_lfm_suite() {
         vk_seq.export_state(&mut st).unwrap();
         let mut cpu_from_vk = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 2);
         cpu_from_vk.import_state(&st).unwrap();
-        let mut vk_vhf = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
-        let dst_specs = vk_vhf.vhf_layer_specs();
-        let vhf_res = vk_seq
-            .export_vhf_with(dst_specs.as_deref(), &mut |view| vk_vhf.import_vhf(view))
-            .unwrap();
-        assert!(vhf_res.is_some());
+        let mut vk_can = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        vk_can.import_state(&st).unwrap();
         let probe = 33u32;
         vk_seq.forward_token(probe, true).unwrap();
         cpu_from_vk.forward_token(probe, true).unwrap();
-        vk_vhf.forward_token(probe, true).unwrap();
+        vk_can.forward_token(probe, true).unwrap();
         assert!(cosine_sim(&cpu_from_vk.logits, &vk_seq.logits) > 0.999);
-        assert!(cosine_sim(&vk_vhf.logits, &vk_seq.logits) > 0.9999);
+        assert!(cosine_sim(&vk_can.logits, &vk_seq.logits) > 0.999);
         assert_eq!(argmax(&cpu_from_vk.logits), argmax(&vk_seq.logits));
-        assert_eq!(argmax(&vk_vhf.logits), argmax(&vk_seq.logits));
+        assert_eq!(argmax(&vk_can.logits), argmax(&vk_seq.logits));
         eprintln!("[PASS] synth lfm25_like_k3_moe: verify B=2/4/8 + rollback BIT-EXACT + handoff PASS");
     }
 }
@@ -2393,18 +2352,16 @@ fn run_real_lfm_model(model_path: &str, ref_prefix: &str, label: &str, needle_ma
         assert_bits_eq(&format!("{label} post-rollback keep=2"), &vk_sess.logits, &seq[2]);
         eprintln!("[{label}] verify B=4 + rollback (past needle len={}) BIT-EXACT PASS", ids.len());
 
+        let mut st = HandoffState::default();
+        vk_sess.export_state(&mut st).unwrap();
         let mut vk_sess2 = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
-        let dst_specs = vk_sess2.vhf_layer_specs();
-        let vhf_res = vk_sess
-            .export_vhf_with(dst_specs.as_deref(), &mut |view| vk_sess2.import_vhf(view))
-            .unwrap();
-        assert!(vhf_res.is_some(), "{label}: expected GPU Vhf fast path");
+        vk_sess2.import_state(&st).unwrap();
         vk_sess.forward_token(draft[3], true).unwrap();
         vk_sess2.forward_token(draft[3], true).unwrap();
-        let cos_vhf = cosine_sim(&vk_sess2.logits, &vk_sess.logits);
-        assert!(cos_vhf > 0.999, "{label}: vhf handoff cos={cos_vhf:.6}");
-        assert_eq!(argmax(&vk_sess2.logits), argmax(&vk_sess.logits), "{label}: vhf handoff argmax");
-        eprintln!("[{label}] Vhf handoff@{pos} PASS (cos={cos_vhf:.6}, argmax match)", pos = vk_sess.pos - 1);
+        let cos_state = cosine_sim(&vk_sess2.logits, &vk_sess.logits);
+        assert!(cos_state > 0.999, "{label}: state handoff cos={cos_state:.6}");
+        assert_eq!(argmax(&vk_sess2.logits), argmax(&vk_sess.logits), "{label}: state handoff argmax");
+        eprintln!("[{label}] state handoff@{pos} PASS (cos={cos_state:.6}, argmax match)", pos = vk_sess.pos - 1);
 
         let mut tok = argmax(&vk_sess.logits);
         for _ in 0..4 {

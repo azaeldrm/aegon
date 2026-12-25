@@ -68,16 +68,6 @@ class BenchTextTest {
   }
 
   @Test
-  fun onlyTheLargestQwenModelsLoadWhileReading() {
-    val done = BenchResult.Done(BenchFakes.measurement(0.1, 9.0, 5.0))
-    fun notes(name: String, processor: BenchProcessor) =
-      BenchFakes.run(1, true, processor to done).copy(modelName = name).hybridLoadsWhileReading
-    assertEquals(true, notes("qwen4-35b-a3b", BenchProcessor.HYBRID))
-    assertEquals(false, notes("qwen4-35b-a3b", BenchProcessor.VULKAN))
-    assertEquals(false, notes("qwen3.5-2b", BenchProcessor.HYBRID))
-  }
-
-  @Test
   fun thePromptIsAlwaysExactlyAsLong() {
     val words: (String) -> IntArray = { text -> text.split(" ").indices.toList().toIntArray() }
     val prompt = BenchPrompt.tokens(words)
