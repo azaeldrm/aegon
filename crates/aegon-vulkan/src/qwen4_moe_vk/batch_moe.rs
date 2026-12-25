@@ -161,31 +161,174 @@ impl Qwen4MoeVulkanSession {
                 &[&layer.shexp_gate, &layer.shexp_up],
                 exact_fp32,
             )?;
-            Self::dispatch_mat_gemm_batch(
-                vk,
-                ws,
-                slab,
-                layer.shexp_gate,
-                sh_x,
-                &ws.act_buf,
-                ws.off_sh_gate,
-                b_u,
-                layer.shexp_gate.rows,
-                exact_fp32,
-            )?;
-            Self::dispatch_mat_gemm_batch(
-                vk,
-                ws,
-                slab,
-                layer.shexp_up,
-                sh_x,
-                &ws.act_buf,
-                ws.off_sh_up,
-                b_u,
-                layer.shexp_up.rows,
-                exact_fp32,
-            )?;
-            vk.barrier();
+            if exact_fp32 {
+                let gate = &layer.shexp_gate;
+                let up = &layer.shexp_up;
+                if gate.kind == up.kind {
+                    let gy = b_u.div_ceil(4);
+                    match gate.kind {
+                        MatKind::Q4G32 => {
+                            let n_groups = gate.cols >> 5;
+                            let needs_gemv = vk.f16_decode
+                                || (vk.use_flat_gemv
+                                    && (n_groups & 63) != 0
+                                    && (n_groups & 15) == 0
+                                    && (gate.rows & 7) == 0);
+                            if needs_gemv {
+                                let x_stride_v4 = gate.cols >> 2;
+                                for t in 0..b_u {
+                                    vk.dispatch_q4_gemv_glu(
+                                        slab,
+                                        &ws.act_buf,
+                                        &ws.act_buf,
+                                        &Q4GemvGluPush {
+                                            rows: gate.rows,
+                                            cols: gate.cols,
+                                            g_qs_word_off: gate.qs_word_off,
+                                            g_sc_word_off: gate.sc_word_off,
+                                            u_qs_word_off: up.qs_word_off,
+                                            u_sc_word_off: up.sc_word_off,
+                                            x_vec4_off: sh_x / 4 + t * x_stride_v4,
+                                            y_f32_off: ws.off_sh_act + t * sh_inter,
+                                            mode: 0,
+                                        },
+                                    )?;
+                                }
+                            } else {
+                                vk.dispatch(
+                                    &vk.p_q4_gemm_glu_exact,
+                                    &[slab, &ws.act_buf, &ws.act_buf],
+                                    &VerifyGemmGluPush {
+                                        rows: gate.rows,
+                                        cols: gate.cols,
+                                        g_qs_word_off: gate.qs_word_off,
+                                        g_sc_word_off: gate.sc_word_off,
+                                        u_qs_word_off: up.qs_word_off,
+                                        u_sc_word_off: up.sc_word_off,
+                                        x_vec4_off: sh_x / 4,
+                                        y_f32_off: ws.off_sh_act,
+                                        batch: b_u,
+                                        y_row_stride: sh_inter,
+                                        mode: 0,
+                                    },
+                                    gate.rows.div_ceil(2).min(65535),
+                                    gy,
+                                    1,
+                                )?;
+                            }
+                        }
+                        MatKind::Q3G32 => {
+                            vk.dispatch(
+                                &vk.p_q3g32_gemm_glu_exact,
+                                &[slab, &ws.act_buf, &ws.act_buf],
+                                &Q3VerifyGemmGluPush {
+                                    rows: gate.rows,
+                                    cols: gate.cols,
+                                    g_qs_word_off: gate.qs_word_off,
+                                    g_hi1_word_off: gate.hi1_word_off,
+                                    g_sc_word_off: gate.sc_word_off,
+                                    u_qs_word_off: up.qs_word_off,
+                                    u_hi1_word_off: up.hi1_word_off,
+                                    u_sc_word_off: up.sc_word_off,
+                                    x_vec4_off: sh_x / 4,
+                                    y_f32_off: ws.off_sh_act,
+                                    batch: b_u,
+                                    y_row_stride: sh_inter,
+                                    mode: 0,
+                                },
+                                gate.rows.div_ceil(2).min(65535),
+                                gy,
+                                1,
+                            )?;
+                        }
+                        MatKind::Q2G64 => {
+                            vk.dispatch(
+                                &vk.p_q2g64_verify_gemm_glu,
+                                &[slab, &ws.act_buf, &ws.act_buf],
+                                &VerifyGemmGluPush {
+                                    rows: gate.rows,
+                                    cols: gate.cols,
+                                    g_qs_word_off: gate.qs_word_off,
+                                    g_sc_word_off: gate.sc_word_off,
+                                    u_qs_word_off: up.qs_word_off,
+                                    u_sc_word_off: up.sc_word_off,
+                                    x_vec4_off: sh_x / 4,
+                                    y_f32_off: ws.off_sh_act,
+                                    batch: b_u,
+                                    y_row_stride: sh_inter,
+                                    mode: 0,
+                                },
+                                gate.rows.div_ceil(4).min(65535),
+                                gy,
+                                1,
+                            )?;
+                        }
+                        MatKind::Q2G32 => {
+                            vk.dispatch(
+                                &vk.p_q2g32_gemm_glu,
+                                &[slab, &ws.act_buf, &ws.act_buf, &ws.meta_buf],
+                                &Q2g32GemmGluPush {
+                                    rows: gate.rows,
+                                    cols: gate.cols,
+                                    g_qs_word_off: gate.qs_word_off,
+                                    g_sc_word_off: gate.sc_word_off,
+                                    u_qs_word_off: up.qs_word_off,
+                                    u_sc_word_off: up.sc_word_off,
+                                    x_vec4_off: sh_x / 4,
+                                    y_f32_off: ws.off_sh_act,
+                                    batch: b_u,
+                                    y_row_stride: sh_inter,
+                                    idx_off: 0xFFFF_FFFF,
+                                },
+                                gate.rows.div_ceil(2).min(65535),
+                                gy,
+                                1,
+                            )?;
+                        }
+                    }
+                } else {
+                    let x_stride_v4 = gate.cols >> 2;
+                    for t in 0..b_u {
+                        vk.dispatch_mat_gemv_glu(
+                            slab,
+                            gate,
+                            up,
+                            &ws.act_buf,
+                            &ws.act_buf,
+                            sh_x / 4 + t * x_stride_v4,
+                            ws.off_sh_act + t * sh_inter,
+                            ws.off_sh_up + t * sh_inter,
+                            0,
+                        )?;
+                    }
+                }
+            } else {
+                Self::dispatch_mat_gemm_batch(
+                    vk,
+                    ws,
+                    slab,
+                    layer.shexp_gate,
+                    sh_x,
+                    &ws.act_buf,
+                    ws.off_sh_gate,
+                    b_u,
+                    layer.shexp_gate.rows,
+                    exact_fp32,
+                )?;
+                Self::dispatch_mat_gemm_batch(
+                    vk,
+                    ws,
+                    slab,
+                    layer.shexp_up,
+                    sh_x,
+                    &ws.act_buf,
+                    ws.off_sh_up,
+                    b_u,
+                    layer.shexp_up.rows,
+                    exact_fp32,
+                )?;
+                vk.barrier();
+            }
             if vk.is_profiling() {
                 vk.prof_mark("pre_w0_rot_sh");
             }
@@ -213,7 +356,7 @@ impl Qwen4MoeVulkanSession {
             (a_min, a_max, need_mul, need_q8)
         };
 
-        if run_shared {
+        if run_shared && !exact_fp32 {
             vk.dispatch(
                 &vk.p_act_mul,
                 &[&ws.act_buf, &ws.act_buf, &ws.act_buf],

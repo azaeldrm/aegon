@@ -32,10 +32,10 @@ use aegon_cpu::pool::CpuPool;
 use crate::ops::{
     ActMulPush, AttnQ8Push, AuxTapPush, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsBatchPush, HcOpsPush,
     MoeGatherQ8Push, Q2GemmDp4aPush, Q2g32GemmDp4aGluPush, Q2g32GemmDp4aPush, Q2g32GemmGluPush,
-    Q2g32GemmPush, Q2g32GemvGluPush, Q2g32GemvPush, Q2kGemvPush, Q3g32GemmGluPush, Q3g32GemmPush,
-    Q4GemmDp4aPush, Q4GemmPush,
+    Q2g32GemmPush, Q2g32GemvGluPush, Q2g32GemvPush, Q2kGemvPush, Q3VerifyGemmGluPush, Q3g32GemmGluPush,
+    Q3g32GemmPush, Q4GemmDp4aPush, Q4GemmPush,
     Q4GemvGluPush, Q4GemvPush, QkNormRopeQ8Push, QuantActPush, Qwen4ConvSiluPush,
-    RmsNormBatchPush, RmsNormPush, SlabBuilder,
+    RmsNormBatchPush, RmsNormPush, SlabBuilder, VerifyGemmGluPush, VerifyGemmPush,
 };
 use crate::vk::{
     MatKind, MatSlice, MixedLmHeadChunk, Q3g32GemmDp4aPush, Q3g32GemvPush,

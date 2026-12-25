@@ -136,10 +136,10 @@ void main() {
             }
         }
 
-        a0 = subgroupAdd(a0);
-        a1 = subgroupAdd(a1);
-        a2 = subgroupAdd(a2);
-        a3 = subgroupAdd(a3);
+        a0.x = subgroupAdd(a0.x); a1.x = subgroupAdd(a1.x); a2.x = subgroupAdd(a2.x); a3.x = subgroupAdd(a3.x);
+        if (t_cnt > 1u) { a0.y = subgroupAdd(a0.y); a1.y = subgroupAdd(a1.y); a2.y = subgroupAdd(a2.y); a3.y = subgroupAdd(a3.y); }
+        if (t_cnt > 2u) { a0.z = subgroupAdd(a0.z); a1.z = subgroupAdd(a1.z); a2.z = subgroupAdd(a2.z); a3.z = subgroupAdd(a3.z); }
+        if (t_cnt > 3u) { a0.w = subgroupAdd(a0.w); a1.w = subgroupAdd(a1.w); a2.w = subgroupAdd(a2.w); a3.w = subgroupAdd(a3.w); }
 
         if (gl_NumSubgroups == 1u) {
             if (lid == 0u) {

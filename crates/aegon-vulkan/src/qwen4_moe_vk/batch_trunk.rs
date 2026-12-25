@@ -120,24 +120,47 @@ impl Qwen4MoeVulkanSession {
                 );
             }
             return match mat.kind {
-                MatKind::Q3G32 => vk.dispatch(
-                    &vk.p_q3g32_moe_gemm,
-                    &[slab, &ws.act_buf, out_buf],
-                    &Q3g32GemmPush {
-                        rows: mat.rows,
-                        cols: mat.cols,
-                        qs_word_off: mat.qs_word_off,
-                        hi1_word_off: mat.hi1_word_off,
-                        sc_word_off: mat.sc_word_off,
-                        x_vec4_off: x_f32_off / 4,
-                        y_f32_off,
-                        batch: b_u,
-                        y_row_stride,
-                    },
-                    mat.rows.div_ceil(16).min(65535),
-                    b_u.div_ceil(4),
-                    1,
-                ),
+                MatKind::Q3G32 => {
+                    if exact_fp32 {
+                        vk.dispatch(
+                            &vk.p_q3g32_gemm_exact,
+                            &[slab, &ws.act_buf, out_buf],
+                            &Q3g32GemmPush {
+                                rows: mat.rows,
+                                cols: mat.cols,
+                                qs_word_off: mat.qs_word_off,
+                                hi1_word_off: mat.hi1_word_off,
+                                sc_word_off: mat.sc_word_off,
+                                x_vec4_off: x_f32_off / 4,
+                                y_f32_off,
+                                batch: b_u,
+                                y_row_stride,
+                            },
+                            mat.rows.div_ceil(4).min(65535),
+                            b_u.div_ceil(4),
+                            1,
+                        )
+                    } else {
+                        vk.dispatch(
+                            &vk.p_q3g32_moe_gemm,
+                            &[slab, &ws.act_buf, out_buf],
+                            &Q3g32GemmPush {
+                                rows: mat.rows,
+                                cols: mat.cols,
+                                qs_word_off: mat.qs_word_off,
+                                hi1_word_off: mat.hi1_word_off,
+                                sc_word_off: mat.sc_word_off,
+                                x_vec4_off: x_f32_off / 4,
+                                y_f32_off,
+                                batch: b_u,
+                                y_row_stride,
+                            },
+                            mat.rows.div_ceil(16).min(65535),
+                            b_u.div_ceil(4),
+                            1,
+                        )
+                    }
+                }
                 MatKind::Q2G32 => vk.dispatch(
                     &vk.p_q2g32_gemm,
                     &[slab, &ws.act_buf, out_buf],
@@ -155,23 +178,48 @@ impl Qwen4MoeVulkanSession {
                     b_u.div_ceil(4),
                     1,
                 ),
-                MatKind::Q2G64 => vk.dispatch(
-                    &vk.p_q2g64_moe_gemm,
-                    &[slab, &ws.act_buf, out_buf],
-                    &Q2g32GemmPush {
-                        rows: mat.rows,
-                        cols: mat.cols,
-                        qs_word_off: mat.qs_word_off,
-                        sc_word_off: mat.sc_word_off,
-                        x_vec4_off: x_f32_off / 4,
-                        y_f32_off,
-                        batch: b_u,
-                        y_row_stride,
-                    },
-                    mat.rows.div_ceil(16).min(65535),
-                    b_u.div_ceil(4),
-                    1,
-                ),
+                MatKind::Q2G64 => {
+                    if exact_fp32 {
+                        vk.dispatch(
+                            &vk.p_q2g64_verify_gemm,
+                            &[slab, &ws.act_buf, out_buf],
+                            &VerifyGemmPush {
+                                rows: mat.rows,
+                                cols: mat.cols,
+                                qs_word_off: mat.qs_word_off,
+                                sc_word_off: mat.sc_word_off,
+                                x_vec4_off: x_f32_off / 4,
+                                y_f32_off,
+                                batch: b_u,
+                                y_row_stride,
+                                alpha: 1.0,
+                                ple_off: 0,
+                                ple_stride: 0,
+                            },
+                            mat.rows.div_ceil(4).min(65535),
+                            b_u.div_ceil(4),
+                            1,
+                        )
+                    } else {
+                        vk.dispatch(
+                            &vk.p_q2g64_moe_gemm,
+                            &[slab, &ws.act_buf, out_buf],
+                            &Q2g32GemmPush {
+                                rows: mat.rows,
+                                cols: mat.cols,
+                                qs_word_off: mat.qs_word_off,
+                                sc_word_off: mat.sc_word_off,
+                                x_vec4_off: x_f32_off / 4,
+                                y_f32_off,
+                                batch: b_u,
+                                y_row_stride,
+                            },
+                            mat.rows.div_ceil(16).min(65535),
+                            b_u.div_ceil(4),
+                            1,
+                        )
+                    }
+                }
                 MatKind::Q4G32 => unreachable!(),
             };
         }
@@ -219,7 +267,15 @@ impl Qwen4MoeVulkanSession {
                 );
             }
         }
-        if mat.cols == 256 {
+        let n_groups = mat.cols >> 5;
+        let q4_needs_gemv_fallback = (n_groups == 8 && (mat.rows & 31) == 0)
+            || (exact_fp32
+                && (vk.f16_decode
+                    || (vk.use_flat_gemv
+                        && (n_groups & 63) != 0
+                        && (n_groups & 15) == 0
+                        && (mat.rows & 15) == 0)));
+        if q4_needs_gemv_fallback {
             let x_stride_v4 = mat.cols / 4;
             for t in 0..b_u {
                 vk.dispatch_q4_gemv(

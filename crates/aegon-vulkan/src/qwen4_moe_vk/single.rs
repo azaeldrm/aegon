@@ -87,7 +87,7 @@ impl Qwen4MoeVulkanSession {
         Ok(())
     }
 
-    fn record_layer_trunk(&self, l: usize, pos: usize) -> Result<(), String> {
+    pub(super) fn record_layer_trunk(&self, l: usize, pos: usize) -> Result<(), String> {
         let m = &self.model;
         let cfg = &m.cfg;
         let vk = &m.vk;
