@@ -343,6 +343,9 @@ class Lexer(unittest.TestCase):
         ("a.comp", "#define A 1 // y\nfloat f = 1.0 / 2.0; /* z */", ["// y", "/* z */"]),
         ("a.cpp", 'auto s = R"x(// no )" )x"; int n = 1\'000\'000; // y', ["// y"]),
         ("a.kt", 'val s = "a ${f("// no") /* y */} // no"; val r = """ // no "q" ${ x // z\n }"""', ["/* y */", "// z"]),
+        ("a.dart", "final s = 'a // no ${f(\"// no\") /* y */} /* no */'; /* p /* q */ r */ // z\n", ["/* y */", "/* p /* q */ r */", "// z"]),
+        ("a.dart", "final a = r'// no ${ /* no */ }'; final b = r'''// no\n/* no */'''; final c = '''' // no ${x // y\n}''';", ["// y"]),
+        ("a.dart", 'final a = r"// no"; final b = r"""/* no */"""; final c = "\\${ /* no */ }"; // y\n', ["// y"]),
         ("a.ts", 'const r = /[/*"]\\/\\/x/g; const q = a / b / c; // y', ["// y"]),
         ("a.ts", "const t = `// no ${g(`/* no */`) /* y */} http://x`;", ["/* y */"]),
         ("a.gradle", "def a = 'x//no'; def b = \"${c /* y */}//no\" // z", ["/* y */", "// z"]),
@@ -372,6 +375,7 @@ class Lexer(unittest.TestCase):
 class Comments(PolicyTest):
     KT = "android/aegon-sdk/aegon-android/src/main/java/dev/aegoninfer/aegon/PolicySample.kt"
     TS = "bindings/expo-aegon/src/policySample.ts"
+    DART = "bindings/flutter/aegon_flutter/lib/src/policy_sample.dart"
     RS = "crates/aegon-core/src/policy_sample.rs"
 
     def caught(self, path, text, expected):
@@ -393,6 +397,9 @@ class Comments(PolicyTest):
             ("apps/aegon-bench/app/build.gradle.kts", "// note\n"),
             ("bindings/expo-aegon/android/build.gradle", "// note\n"),
             ("bindings/expo-aegon/plugin/s.js", "/** Docs. */\nmodule.exports = 1;\n"),
+            ("bindings/flutter/aegon_flutter/test/s_test.dart", "/// Docs.\nvoid main() {}\n"),
+            ("bindings/flutter/aegon_flutter/example/lib/main.dart", "// note\nvoid main() {}\n"),
+            ("bindings/flutter/aegon_flutter/android/src/main/kotlin/dev/aegoninfer/aegon/flutter/S.kt", "/** Docs. */\nclass S\n"),
             ("site/tools/s.mjs", "const a = 1; // note\n"),
             ("site/s.css", "/* note */\n"),
             ("site/s.html", "<!-- note -->\n"),
@@ -446,6 +453,15 @@ class Comments(PolicyTest):
         self.clean(self.KT, "/** File. */\npackage a\n\n/** Docs. */\n@Suppress(\"x\")\npublic class A {\n  /** Docs. */\n  fun b() {}\n}\n")
         self.clean(self.KT, "package a\n\n/** Docs. */\nclass A private constructor(val b: Int) {\n  /** Docs. */\n  fun c() {}\n}\n")
         self.clean(self.TS, "/** Docs. */\nexport interface A {\n  /** Docs. */\n  b?: number;\n}\n")
+        self.clean(
+            self.DART,
+            "/// Library doc.\nlibrary;\n\n/// Public class.\nfinal class A {\n  /// Public ctor.\n  const A(this.x);\n"
+            "  /// Public field.\n  final int x;\n  /// Public method.\n  void run() {}\n}\n",
+        )
+        self.clean(
+            self.DART,
+            "/// Public enum.\nenum E {\n  /// Entry.\n  auto('auto');\n  /// Ctor.\n  const E(this.wire);\n  /// Wire.\n  final String wire;\n}\n",
+        )
         header = self.real.read(policy.HEADER)
         for path, text, expected in (
             (self.KT, "package a\n\n/** Docs. */\n\nclass A\n", "not directly above"),
@@ -458,6 +474,20 @@ class Comments(PolicyTest):
             (self.TS, "const x = 1;\n/** Docs. */\n", "not directly above"),
             (self.TS, "const x = 1;\n/* note */\nexport const a = 1;\n", "use /** */"),
             (self.TS, "function a() {\n  /** Docs. */\n  const b = 1;\n}\n", "inside a function"),
+            (self.DART, "/// Docs.\n\nclass A {}\n", "not directly above"),
+            (self.DART, "/// Docs.\nclass _A {}\n", "not public"),
+            (self.DART, "/// Docs.\nvoid _f() {}\n", "not public"),
+            (self.DART, "/// Docs.\nconst int _x = 1;\n", "not public"),
+            (self.DART, "class A {\n  /// Docs.\n  const A._();\n}\n", "not public"),
+            (self.DART, "class _A {\n  /// Docs.\n  void b() {}\n}\n", "inside a type that is not public"),
+            (self.DART, "void a() {\n  /// Docs.\n  final int b = 1;\n}\n", "inside a function"),
+            (self.DART, "/** Docs. */\nclass A {}\n", "use ///"),
+            (self.DART, "/// Docs.\n// note\nclass A {}\n", "use ///"),
+            (self.DART, "const int a = 1; /// Docs.\n", "trailing"),
+            (self.DART, "/// Docs.\nimport 'dart:async';\n", "not directly above"),
+            (self.DART, "/// See foo.dart:12.\nclass A {}\n", "API doc contains a"),
+            (self.DART, "/// a\n" * (policy.DOC_MAX_LINES + 1) + "class A {}\n", "API doc is"),
+            (self.DART, "/// a\n" * (policy.DOC_HEADER_MAX_LINES + 1) + "library;\n", "file header is"),
         ):
             with self.subTest(text):
                 self.caught(path, text, expected)
@@ -493,6 +523,71 @@ class Contracts(PolicyTest):
     KOTLIN = "src/main/java/dev/aegoninfer/aegon/"
     EXPO_NATIVE = "bindings/expo-aegon/android/src/main/java/expo/modules/aegon/AegonNative.kt"
     APP_NATIVE = "apps/aegon-bench/app/src/main/java/dev/aegon/chat/engine/AegonNative.kt"
+    FLUTTER_DART_CONTRACT = "bindings/flutter/aegon_flutter/lib/src/channel_contract.dart"
+    FLUTTER_KT_CONTRACT = "bindings/flutter/aegon_flutter/android/src/main/kotlin/dev/aegoninfer/aegon/flutter/AegonContract.kt"
+    FLUTTER_TYPES = "bindings/flutter/aegon_flutter/lib/src/types.dart"
+    FLUTTER_CHAT = "bindings/flutter/aegon_flutter/lib/src/chat_template.dart"
+
+    FLUTTER_OVERLAY = (
+        (
+            FLUTTER_DART_CONTRACT,
+            b"abstract final class AegonChannelContract {\n"
+            b"  static const String channelName = 'dev.aegoninfer.aegon.flutter/methods';\n"
+            b"  static const String methodCreateEngine = 'createEngine';\n"
+            b"  static const String errorInvalidArg = 'ERR_INVALID_ARG';\n"
+            b"  static const String errorIo = 'ERR_IO';\n"
+            b"  static const String errorFormat = 'ERR_FORMAT';\n"
+            b"  static const String errorBackend = 'ERR_BACKEND';\n"
+            b"  static const String errorOom = 'ERR_OOM';\n"
+            b"  static const String errorContextFull = 'ERR_CONTEXT_FULL';\n"
+            b"  static const String errorCancelled = 'ERR_CANCELLED';\n"
+            b"  static const String errorInternal = 'ERR_INTERNAL';\n"
+            b"  static const String errorUnknown = 'ERR_UNKNOWN';\n"
+            b"}\n",
+        ),
+        (
+            FLUTTER_KT_CONTRACT,
+            b"package dev.aegoninfer.aegon.flutter\n"
+            b"internal object AegonContract {\n"
+            b'  const val CHANNEL_NAME = "dev.aegoninfer.aegon.flutter/methods"\n'
+            b'  const val METHOD_CREATE_ENGINE = "createEngine"\n'
+            b'  const val ERROR_INVALID_ARG = "ERR_INVALID_ARG"\n'
+            b'  const val ERROR_IO = "ERR_IO"\n'
+            b'  const val ERROR_FORMAT = "ERR_FORMAT"\n'
+            b'  const val ERROR_BACKEND = "ERR_BACKEND"\n'
+            b'  const val ERROR_OOM = "ERR_OOM"\n'
+            b'  const val ERROR_CONTEXT_FULL = "ERR_CONTEXT_FULL"\n'
+            b'  const val ERROR_CANCELLED = "ERR_CANCELLED"\n'
+            b'  const val ERROR_INTERNAL = "ERR_INTERNAL"\n'
+            b'  const val ERROR_UNKNOWN = "ERR_UNKNOWN"\n'
+            b"}\n",
+        ),
+        (
+            FLUTTER_TYPES,
+            b"const String aegonImageMarker = '<__aegon_image__>';\n"
+            b"enum AegonBackend {\n"
+            b"  auto('auto'), cpu('cpu'), hexagon('hexagon'), vulkan('vulkan');\n"
+            b"  const AegonBackend(this.wireName);\n"
+            b"  final String wireName;\n"
+            b"}\n"
+            b"enum AegonSpeculativeMode {\n"
+            b"  defaultMode('default'), on('on'), off('off');\n"
+            b"  const AegonSpeculativeMode(this.wireName);\n"
+            b"  final String wireName;\n"
+            b"}\n"
+            b"enum AegonPackProfile {\n"
+            b"  q4('q4'), q3M('q3_m'), q3S('q3_s');\n"
+            b"  const AegonPackProfile(this.wireName);\n"
+            b"  final String wireName;\n"
+            b"}\n",
+        ),
+        (
+            FLUTTER_CHAT,
+            b"enum AegonChatTemplate {\n"
+            b"  auto, gemma4, qwen35, qwen4, lfm3, minicpm5, granite4, dory2, chatml,\n"
+            b"}\n",
+        ),
+    )
 
     def tampered(self, check, cases):
         for path, old, new, expected in cases:
@@ -521,6 +616,28 @@ class Contracts(PolicyTest):
             (self.EXPO + "src/index.ts", "Cancelled = -7", "Cancelled = -6", "AegonStatusCode is"),
             (self.EXPO + "src/index.ts", "'<__aegon_image__>'", "'<image>'", "image marker differs"),
         ))
+        self.assertClean("binding-mirrors", dict(self.FLUTTER_OVERLAY))
+        for path, old, new, expected in (
+            (self.FLUTTER_DART_CONTRACT, "'createEngine'", "'makeEngine'", "value mismatch"),
+            (self.FLUTTER_KT_CONTRACT, '  const val METHOD_CREATE_ENGINE = "createEngine"\n', "", "only in Dart"),
+            (self.FLUTTER_DART_CONTRACT, "  static const String errorCancelled = 'ERR_CANCELLED';\n", "", "ERR_CANCELLED"),
+            (self.FLUTTER_TYPES, "vulkan('vulkan')", "hybrid('hybrid')", "AegonBackend wire values"),
+            (self.FLUTTER_TYPES, "off('off')", "disabled('disabled')", "AegonSpeculativeMode wire values"),
+            (self.FLUTTER_TYPES, "q3S('q3_s')", "q2M('q2_m')", "AegonPackProfile wire values"),
+            (self.FLUTTER_TYPES, "'<__aegon_image__>'", "'<img>'", "image marker differs"),
+        ):
+            with self.subTest(path=path, new=new):
+                overlay = dict(self.FLUTTER_OVERLAY)
+                overlay[path] = overlay[path].decode().replace(old, new, 1).encode()
+                self.assertCaught("binding-mirrors", overlay, expected)
+        both_missing = dict(self.FLUTTER_OVERLAY)
+        both_missing[self.FLUTTER_DART_CONTRACT] = (
+            both_missing[self.FLUTTER_DART_CONTRACT].decode().replace("  static const String errorIo = 'ERR_IO';\n", "").encode()
+        )
+        both_missing[self.FLUTTER_KT_CONTRACT] = (
+            both_missing[self.FLUTTER_KT_CONTRACT].decode().replace('  const val ERROR_IO = "ERR_IO"\n', "").encode()
+        )
+        self.assertCaught("binding-mirrors", both_missing, "ERR_IO")
 
     def test_jni(self):
         sdk, expo = self.SDK + "src/main/cpp/aegon_jni.cpp", self.EXPO + "android/src/main/cpp/aegon_jni.cpp"
@@ -573,6 +690,10 @@ class Contracts(PolicyTest):
             (reader, "HEADER_SIZE = 4096L", "HEADER_SIZE = 8192L", "HEADER_SIZE differs"),
             (self.EXPO + "src/chatTemplate.ts", "  | 'granite4'\n", "", "template families differ"),
         ))
+        self.assertClean("aegon-format", dict(self.FLUTTER_OVERLAY))
+        bad_chat = dict(self.FLUTTER_OVERLAY)
+        bad_chat[self.FLUTTER_CHAT] = bad_chat[self.FLUTTER_CHAT].decode().replace("granite4, ", "").encode()
+        self.assertCaught("aegon-format", bad_chat, "template families differ")
 
     def test_native_build(self):
         cmake, android = self.SDK + "src/main/cpp/CMakeLists.txt", "scripts/build-android.sh"

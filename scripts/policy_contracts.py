@@ -18,6 +18,11 @@ EXPO_JNI = "bindings/expo-aegon/android/src/main/cpp/"
 APP_KOTLIN = "apps/aegon-bench/app/src/main/java/dev/aegon/chat/"
 APP_JNI = "apps/aegon-bench/app/src/main/cpp/"
 EXPO_TS = "bindings/expo-aegon/src/index.ts"
+FLUTTER_ROOT = "bindings/flutter/aegon_flutter/"
+FLUTTER_DART_CONTRACT = f"{FLUTTER_ROOT}lib/src/channel_contract.dart"
+FLUTTER_KOTLIN_CONTRACT = f"{FLUTTER_ROOT}android/src/main/kotlin/dev/aegoninfer/aegon/flutter/AegonContract.kt"
+FLUTTER_TYPES = f"{FLUTTER_ROOT}lib/src/types.dart"
+FLUTTER_CHAT_TEMPLATE = f"{FLUTTER_ROOT}lib/src/chat_template.dart"
 HEXAGON_SRC = "crates/aegon-hexagon/src/"
 DSP_SRC = "dsp/aegon_dsp/"
 VULKAN_SRC = "crates/aegon-vulkan/src/"
@@ -227,6 +232,89 @@ def constants(code: str, pattern: str) -> dict[str, str]:
     return {name: value.strip().strip("\"'") for name, value in re.findall(pattern, code, re.M)}
 
 
+def upper_snake(name: str) -> str:
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).upper()
+
+
+def _check_flutter_mirrors(repo: Source, enums: Mapping[str, Mapping[str, int]], marker: str) -> list[str]:
+    bad: list[str] = []
+    dart_src = repo.read(FLUTTER_DART_CONTRACT)
+    kotlin_src = repo.read(FLUTTER_KOTLIN_CONTRACT)
+    dart_entries: dict[str, str] = {}
+    kotlin_entries: dict[str, str] = {}
+    if dart_src is None:
+        bad.append(f"{FLUTTER_DART_CONTRACT}: missing")
+    else:
+        body = re.search(
+            r"\babstract\s+final\s+class\s+AegonChannelContract\s*\{([^}]*)\}",
+            without_comments(FLUTTER_DART_CONTRACT, dart_src),
+            re.S,
+        )
+        dart_pat = re.compile(
+            r"\bstatic\s+const\s+String\s+([a-z][A-Za-z0-9]*)\s*=\s*(?:'([^']*)'|\"([^\"]*)\")\s*;"
+        )
+        raw = dart_pat.findall(body[1]) if body else []
+        extra = dart_pat.sub("", body[1]).strip() if body else "missing"
+        dart_entries = {upper_snake(k): (v1 if v1 or not v2 else v2) for k, v1, v2 in raw}
+        if not raw or len(dart_entries) != len(raw) or extra:
+            bad.append(f"{FLUTTER_DART_CONTRACT}: AegonChannelContract must contain only static const String lowerCamel constants")
+    if kotlin_src is None:
+        bad.append(f"{FLUTTER_KOTLIN_CONTRACT}: missing")
+    else:
+        body = re.search(
+            r"\binternal\s+object\s+AegonContract\s*\{([^}]*)\}",
+            without_comments(FLUTTER_KOTLIN_CONTRACT, kotlin_src),
+            re.S,
+        )
+        kt_pat = re.compile(r'\bconst\s+val\s+([A-Z][A-Z0-9_]*)\s*(?::\s*String\s*)?=\s*"([^"]*)"')
+        raw = kt_pat.findall(body[1]) if body else []
+        extra = kt_pat.sub("", body[1]).strip() if body else "missing"
+        kotlin_entries = dict(raw)
+        if not raw or len(kotlin_entries) != len(raw) or extra:
+            bad.append(f"{FLUTTER_KOTLIN_CONTRACT}: AegonContract must contain only flat const val UPPER_SNAKE constants")
+    if dart_entries and kotlin_entries and dart_entries != kotlin_entries:
+        only_dart = sorted(dart_entries.keys() - kotlin_entries.keys())
+        only_kt = sorted(kotlin_entries.keys() - dart_entries.keys())
+        diff_vals = sorted(k for k in dart_entries.keys() & kotlin_entries.keys() if dart_entries[k] != kotlin_entries[k])
+        parts = []
+        if only_dart:
+            parts.append(f"only in Dart: {only_dart}")
+        if only_kt:
+            parts.append(f"only in Kotlin: {only_kt}")
+        if diff_vals:
+            parts.append(f"value mismatch: {diff_vals}")
+        bad.append(f"{FLUTTER_DART_CONTRACT}: AegonChannelContract differs from AegonContract ({'; '.join(parts)})")
+
+    expected_errs = {name.removeprefix("AEGON_") for name, value in enums.get("aegon_status_t", {}).items() if value != 0}
+    for path, entries in ((FLUTTER_DART_CONTRACT, dart_entries), (FLUTTER_KOTLIN_CONTRACT, kotlin_entries)):
+        if not entries:
+            continue
+        actual_errs = {v for k, v in entries.items() if k.startswith("ERROR_")}
+        missing_errs = sorted(expected_errs - actual_errs)
+        if missing_errs:
+            bad.append(f"{path}: missing aegon_status_t error codes {missing_errs}")
+
+    types_src = repo.read(FLUTTER_TYPES)
+    if types_src is None:
+        bad.append(f"{FLUTTER_TYPES}: missing")
+        return bad
+    types_code = without_comments(FLUTTER_TYPES, types_src)
+    for c_name, prefix, dart_enum in (
+        ("aegon_backend_t", "AEGON_BACKEND_", "AegonBackend"),
+        ("aegon_speculative_mode_t", "AEGON_SPECULATIVE_", "AegonSpeculativeMode"),
+        ("aegon_pack_profile_t", "AEGON_PACK_", "AegonPackProfile"),
+    ):
+        want = {name.removeprefix(prefix).lower() for name in enums.get(c_name, {})}
+        body = re.search(rf"\benum\s+{dart_enum}\b[^{{]*\{{([^;}}]*)", types_code, re.S)
+        got = re.findall(r"\b[a-zA-Z_]\w*\s*\(\s*['\"]([^'\"]*)['\"]", body[1]) if body else []
+        if not want or len(got) != len(set(got)) or set(got) != want:
+            bad.append(f"{FLUTTER_TYPES}: {dart_enum} wire values are {got}, {HEADER} has {sorted(want)}")
+    dart_marker = re.search(r"\bconst\s+(?:String\s+)?aegonImageMarker\s*=\s*['\"]([^'\"]*)['\"]", types_code)
+    if not marker or not dart_marker or dart_marker[1] != marker:
+        bad.append(f"{FLUTTER_TYPES}: image marker differs from {HEADER} ({marker!r})")
+    return bad
+
+
 def check_binding_mirrors(repo: Source) -> list[str]:
     bad: list[str] = []
     enums = header_enums(repo)
@@ -275,6 +363,7 @@ def check_binding_mirrors(repo: Source) -> list[str]:
         found = re.search(r"\b(?:AEGON_)?IMAGE_MARKER\b[^=;\n]*=\s*[\"']([^\"']*)[\"']", code_of(repo, path))
         if not marker or not found or found[1] != marker:
             bad.append(f"{path}: image marker differs from {HEADER} ({marker!r})")
+    bad.extend(_check_flutter_mirrors(repo, enums, marker))
     return bad
 
 
@@ -613,6 +702,23 @@ def check_format(repo: Source) -> list[str]:
     families = {e.replace("_", "").lower() for e in re.findall(r"^\s*([A-Z][A-Z0-9_]+)\b", entries[1], re.M)} if entries else set()
     if not families or not union or families != set(re.findall(r"'(\w+)'", union[1])):
         bad.append(f"{APP_KOTLIN}chat/ChatTemplate.kt: template families differ from bindings/expo-aegon/src/chatTemplate.ts")
+    flutter_chat_src = repo.read(FLUTTER_CHAT_TEMPLATE)
+    if flutter_chat_src is None:
+        bad.append(f"{FLUTTER_CHAT_TEMPLATE}: missing")
+    else:
+        dart_enum = re.search(
+            r"\benum\s+AegonChatTemplate\b[^{]*\{([^;}]*)",
+            without_comments(FLUTTER_CHAT_TEMPLATE, flutter_chat_src),
+            re.S,
+        )
+        dart_families: set[str] = set()
+        if dart_enum:
+            for item in split_top(dart_enum[1]):
+                stripped = re.sub(r"^\s*(?:@[\w.:]+(?:\([^)]*\))?\s+)*", "", item)
+                if m := re.match(r"([a-zA-Z_]\w*)\b", stripped):
+                    dart_families.add(m[1].replace("_", "").lower())
+        if not families or not dart_families or dart_families != families:
+            bad.append(f"{FLUTTER_CHAT_TEMPLATE}: template families differ from {APP_KOTLIN}chat/ChatTemplate.kt")
     return bad
 
 
@@ -663,11 +769,11 @@ def check_native_build(repo: Source) -> list[str]:
 
 CONTRACTS: tuple[tuple[str, Callable[[Source], list[str]], str], ...] = (
     ("c-abi-types", check_c_abi_types, "Enums, structs, signatures and trim levels in aegon.h equal those in Rust."),
-    ("binding-mirrors", check_binding_mirrors, "Kotlin, Expo and TypeScript repeat the enum values of aegon.h exactly."),
+    ("binding-mirrors", check_binding_mirrors, "Kotlin, Expo, TypeScript and Flutter repeat the enum values and contracts of aegon.h exactly."),
     ("jni", check_jni, "JNI lookups match Kotlin and the R8 keep rules, and use no Modified UTF-8 or critical calls."),
     ("dsp-abi", check_dsp_abi, "Constants, struct sizes and method numbers shared by Rust and dsp/ are equal."),
     ("shader-abi", check_shader_abi, "Shader bindings and push constants match their pipelines and Vulkan 1.1 limits."),
-    ("aegon-format", check_format, "The .aegon constants and chat template names agree in Rust, Kotlin, TypeScript and Python."),
+    ("aegon-format", check_format, "The .aegon constants and chat template names agree in Rust, Kotlin, TypeScript, Dart and Python."),
     ("native-build", check_native_build, "Zero warnings, 16 KB pages, private STL, bare sonames, path remapping, FastRPC manifests, LLVM cache key."),
     ("engine-rules", check_engine_rules, "No MADV_PAGEOUT, DSP mappings drop before the model, vision support agrees."),
 )

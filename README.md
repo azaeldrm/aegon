@@ -14,6 +14,7 @@ Standalone, zero-SDK, bare-metal on-edge LLM inference engine written in Rust + 
 Want to use Aegon in your own app? **[docs/quickstart.md](docs/quickstart.md)** has copy-paste examples for:
 - **Android (Kotlin/Java):** `aegon-android-<ver>.aar` / `aegon-android-<ver>-maven.zip` (`dev.aegoninfer:aegon-android`, `arm64-v8a` + CPU-only `x86_64` for emulators). It extracts the Hexagon DSP skeleton for you.
 - **Expo / React Native:** `expo-aegon-<ver>.tgz` ([`bindings/expo-aegon`](bindings/expo-aegon/)) — install the `.tgz`, run `npx expo prebuild`, done (no Rust or LLVM needed; supports `-PaegonPrebuiltDir` and source builds in local checkouts).
+- **Flutter (Android):** [`bindings/flutter/aegon_flutter`](bindings/flutter/aegon_flutter/) — Dart + Kotlin `MethodChannel` plugin backed by `dev.aegoninfer:aegon-android` (no Rust or LLVM needed; supports `AEGON_MAVEN_REPO`).
 - **C/C++:** `aegon-native-android-<ver>.tar.gz` (`arm64-v8a` + CPU-only `x86_64` `libaegon.so`, DSP skeleton + `.sha256`, `aegon.h`, `aegon-cli`, `aegon-pack`).
 - **CLI:** `aegon-cli-<ver>-arm64` / `aegon-pack` on a phone over adb, or built for Linux.
 
@@ -28,6 +29,7 @@ Tagged releases (`v*`) build all of these with [`.github/workflows/release-apk.y
 - `crates/aegon-abi`: Stable C ABI (`libaegon.so`, including on-device streaming `.gguf` → `.aegon` packing via `aegon_pack_file()`) and `aegon-cli`.
 - `crates/aegon-probe`: Milestone 0 hardware capability & ceiling probes (Hexagon, Vulkan, CPU, Android APK sandbox).
 - `bindings/expo-aegon`: Standalone Android / Expo native module (TypeScript + Kotlin + JNI) bundling `libaegon.so` + `assets/dsp/libaegon_dsp_skel.so`, including a drop-in Murmur `MurmurEdgeLlm` adapter (`createMurmurAegonAdapter`), Gemma 4 / Qwen3.5 / Qwen4 chat templates, and zero-SDK Expo config plugin (`plugin/withAegonAndroid.js`).
+- `bindings/flutter/aegon_flutter`: Flutter Android plugin (Dart + Kotlin `MethodChannel`) backed by `dev.aegoninfer:aegon-android`, with streaming generation, chat templates, model catalog and minimal example app.
 
 ## Image input
 Gemma 4 E2B/E4B and Qwen3.5 2B/4B can read images. The vision encoder is packed into the same `.aegon` file as the text model:

@@ -73,13 +73,14 @@ A new shader needs an entry in the matching list in `build.rs`. DP4A shaders hav
 
 ## Android
 
-Four separate projects. The first three package the native libraries, each with its own JNI glue (`aegon_jni.cpp`).
+Five separate projects. The first three package the native libraries, each with its own JNI glue (`aegon_jni.cpp`); the Flutter plugin consumes the published `aegon-android` AAR.
 
 | Folder | What it is | Built by |
 |---|---|---|
 | `apps/aegon-bench/` | The Aegon Bench app (`dev.aegoninfer.bench`; Kotlin package `dev.aegon.chat`, `arm64-v8a` only): chat, benchmarks, model downloads, local API server | `scripts/build-apk.sh` (verified by `scripts/verify-apk.sh`) |
 | `android/aegon-sdk/` | Dual-ABI (`arm64-v8a` + `x86_64`) Gradle SDK published as an AAR + Maven zip (`aegon-android/`), and `consumer-smoke/`, a small app that proves the AAR can be consumed | `scripts/build-aar.sh` (verified by `scripts/verify-aar.sh`) |
 | `bindings/expo-aegon/` | Dual-ABI (`arm64-v8a` + `x86_64`) Expo module. `android/` is its native half, built inside the host Expo app; `plugin/` edits that app's manifest; release tarballs bake prebuilts into `android/prebuilt/` | `scripts/sync-libs.sh` fills `bindings/expo-aegon/android/prebuilt/`, then the host app |
+| `bindings/flutter/aegon_flutter/` | Flutter Android plugin (`dev.aegoninfer.aegon.flutter`, Dart + Kotlin `MethodChannel`) consuming `dev.aegoninfer:aegon-android`, plus a minimal `example/` app | `flutter analyze` / `flutter test`, and Gradle inside the host app |
 | `probes/apk/` | One-activity app that runs `aegon-probe` on a phone. No Gradle project | by hand |
 
 The SDK and bench scripts copy native libraries into `src/main/jniLibs/` and `src/main/assets/dsp/` (with `.sha256` verified at Gradle time in the SDK), while `bindings/expo-aegon/scripts/sync-libs.sh` fills `bindings/expo-aegon/android/prebuilt/`; all of these directories are gitignored. The DSP library goes only in `assets/dsp/`: Android rejects an ELF32 file in `jniLibs/`.
@@ -88,7 +89,7 @@ The SDK and bench scripts copy native libraries into `src/main/jniLibs/` and `sr
 
 - `include/aegon.h`: the public C header. `bindings/expo-aegon` keeps an identical tracked copy.
 - `scripts/`: checks (`check.py`, `repo_policy.py`, `test-all.py`), builds, package verification, Q4 calibration (`calibrate-q4.py`) and Hugging Face publishing.
-- `models.json`: the one place for model download links, sizes, SHA-256s and capabilities. `scripts/gen_catalog.py` writes `AegonCatalog.kt` (SDK), `catalog.ts` (Expo) and `CatalogData.kt` (bench app) from it, and checks it against `scripts/publish-hf.py`.
+- `models.json`: the one place for model download links, sizes, SHA-256s and capabilities. `scripts/gen_catalog.py` writes `AegonCatalog.kt` (SDK), `catalog.ts` (Expo), `catalog.dart` (Flutter) and `CatalogData.kt` (bench app) from it, and checks it against `scripts/publish-hf.py`.
 - `site/`: static website; see `site/README.md`.
 - `.local/` (gitignored): worktrees, models, caches and mission notes.
 

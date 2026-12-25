@@ -50,6 +50,13 @@ KOTLIN = re.compile(
     rf'{LINE_COMMENT}|{NESTED_COMMENT}|(?P<open>"""|")|(?P<string>{SQ_LINE})|(?P<skip>`[^`\n]*`)|(?P<brace>[{{}}])',
     re.S,
 )
+DART = re.compile(
+    rf"{LINE_COMMENT}|{NESTED_COMMENT}"
+    r"|(?P<string>(?<![\w$])r(?:'''.*?'''|\"\"\".*?\"\"\"|'[^'\n]*'|\"[^\"\n]*\"))"
+    r"|(?P<open>'''|\"\"\"|'|\")"
+    r"|(?P<brace>[{}])",
+    re.S,
+)
 SCRIPT = re.compile(
     rf"{LINE_COMMENT}|{BLOCK_COMMENT}|(?P<open>`)"
     rf'|(?P<string>"(?:\\.|[^"\\\n])*"|{SQ_LINE})|(?P<slash>/)|(?P<brace>[{{}}])',
@@ -81,6 +88,8 @@ NESTED_EDGE = re.compile(r"/\*|\*/")
 INTERPOLATED = {
     '"': re.compile(r'\\.|(?P<sub>\$\{)|(?P<close>")', re.S),
     '"""': re.compile(r'\\.|(?P<sub>\$\{)|(?P<close>"{3,})', re.S),
+    "'": re.compile(r"\\.|(?P<sub>\$\{)|(?P<close>')", re.S),
+    "'''": re.compile(r"\\.|(?P<sub>\$\{)|(?P<close>'{3,})", re.S),
     "`": re.compile(r"\\.|(?P<sub>\$\{)|(?P<close>`)", re.S),
 }
 KOTLIN_RAW = re.compile(r'(?P<sub>\$\{)|(?P<close>"{3,})', re.S)
@@ -367,6 +376,7 @@ SCANNERS: dict[str, Callable[[str], Tokens]] = {
     **dict.fromkeys((".c", ".h", ".cc", ".cpp", ".hpp", ".inc", ".comp", ".glsl", ".s", ".S"), _c),
     ".java": _flat_language(JAVA),
     **dict.fromkeys((".kt", ".kts"), _braced_language(KOTLIN)),
+    ".dart": _braced_language(DART),
     **dict.fromkeys((".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx"), _script),
     ".gradle": _braced_language(GROOVY),
     ".css": _flat_language(CSS),

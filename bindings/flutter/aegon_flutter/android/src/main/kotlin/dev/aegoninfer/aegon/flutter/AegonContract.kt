@@ -1,0 +1,42 @@
+package dev.aegoninfer.aegon.flutter
+
+internal object AegonContract {
+    const val CHANNEL_NAME = "dev.aegoninfer.aegon.flutter/methods"
+
+    const val METHOD_CREATE_ENGINE = "createEngine"
+    const val METHOD_CLOSE_ENGINE = "closeEngine"
+    const val METHOD_LOAD_MODEL = "loadModel"
+    const val METHOD_CLOSE_MODEL = "closeModel"
+    const val METHOD_MODEL_HAS_VISION = "modelHasVision"
+    const val METHOD_TOKENIZE = "tokenize"
+    const val METHOD_CREATE_SESSION = "createSession"
+    const val METHOD_RESET_SESSION = "resetSession"
+    const val METHOD_CLOSE_SESSION = "closeSession"
+    const val METHOD_SET_DRAFT_MODEL = "setDraftModel"
+    const val METHOD_SET_LOOPS = "setLoops"
+    const val METHOD_GET_LOOPS = "getLoops"
+    const val METHOD_PREFILL = "prefill"
+    const val METHOD_PREFILL_MULTIMODAL = "prefillMultimodal"
+    const val METHOD_DECODE_STEP = "decodeStep"
+    const val METHOD_GENERATE = "generate"
+    const val METHOD_GENERATE_MULTIMODAL = "generateMultimodal"
+    const val METHOD_CANCEL_GENERATION = "cancelGeneration"
+    const val METHOD_GET_STATS = "getStats"
+    const val METHOD_GET_SPEC_STATS = "getSpecStats"
+    const val METHOD_GET_VISION_STATS = "getVisionStats"
+    const val METHOD_PACK_FILE = "packFile"
+    const val METHOD_CANCEL_PACK = "cancelPack"
+
+    const val EVENT_TOKEN = "onToken"
+    const val EVENT_PACK_PROGRESS = "onPackProgress"
+
+    const val ERROR_INVALID_ARG = "ERR_INVALID_ARG"
+    const val ERROR_IO = "ERR_IO"
+    const val ERROR_FORMAT = "ERR_FORMAT"
+    const val ERROR_BACKEND = "ERR_BACKEND"
+    const val ERROR_OOM = "ERR_OOM"
+    const val ERROR_CONTEXT_FULL = "ERR_CONTEXT_FULL"
+    const val ERROR_CANCELLED = "ERR_CANCELLED"
+    const val ERROR_INTERNAL = "ERR_INTERNAL"
+    const val ERROR_UNKNOWN = "ERR_UNKNOWN"
+}
