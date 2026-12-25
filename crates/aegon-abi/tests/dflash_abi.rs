@@ -1442,12 +1442,20 @@ enum BenchArmMode {
     Both,
     PlainOnly,
     DraftOnly,
+    NgramOnly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrafterKindMode {
+    DFlash,
+    DSpark,
 }
 
 #[derive(Clone, Copy, Default)]
 struct ThermalSnap {
     batt_c: Option<f64>,
     skin_c: Option<f64>,
+    gpu_c: Option<f64>,
     max_c: Option<f64>,
 }
 
@@ -1464,9 +1472,10 @@ struct DspMemEstimate {
     drafter_gpu_kv_mib: Option<f64>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct HexagonProfileParse {
     cpu_fallback: bool,
+    dspark_hex_seen: bool,
     draft_rounds: u64,
     draft_wall_ms: f64,
     draft_dsp_ms: f64,
@@ -1475,6 +1484,15 @@ struct HexagonProfileParse {
     mlp_ms: f64,
     head_ms: f64,
     sel_ms: f64,
+    sub_conv_ms: f64,
+    sub_kp_ms: f64,
+    sub_nr_ms: f64,
+    sub_act_ms: f64,
+    sub_gu_ms: f64,
+    sub_dn_ms: f64,
+    sub_topk_ms: f64,
+    last_path: Option<String>,
+    last_opt: Option<String>,
     ingest_calls: u64,
     ingest_toks: u64,
     ingest_wall_ms: f64,
@@ -1582,6 +1600,9 @@ fn parse_hexagon_profile(stderr_text: &str) -> HexagonProfileParse {
         if line.contains("falling back to CPU") {
             out.cpu_fallback = true;
         }
+        if line.contains("[dspark-hex]") {
+            out.dspark_hex_seen = true;
+        }
         if line.contains("[dflash-hex] draft ") {
             out.draft_rounds += 1;
             out.draft_wall_ms += parse_after_f64(line, "wall=").unwrap_or(0.0);
@@ -1591,6 +1612,24 @@ fn parse_hexagon_profile(stderr_text: &str) -> HexagonProfileParse {
             out.mlp_ms += parse_after_f64(line, "mlp=").unwrap_or(0.0);
             out.head_ms += parse_after_f64(line, "head=").unwrap_or(0.0);
             out.sel_ms += parse_after_f64(line, "sel=").unwrap_or(0.0);
+            out.sub_conv_ms += parse_after_f64(line, "conv=").unwrap_or(0.0);
+            out.sub_kp_ms += parse_after_f64(line, "kp=").unwrap_or(0.0);
+            out.sub_nr_ms += parse_after_f64(line, "nr=").unwrap_or(0.0);
+            out.sub_act_ms += parse_after_f64(line, "act=").unwrap_or(0.0);
+            out.sub_gu_ms += parse_after_f64(line, "gu=").unwrap_or(0.0);
+            out.sub_dn_ms += parse_after_f64(line, "dn=").unwrap_or(0.0);
+            out.sub_topk_ms += parse_after_f64(line, "topk=").unwrap_or(0.0);
+            if let Some(rest) = line.split("path=[").nth(1)
+                && let Some(end) = rest.find(']')
+            {
+                out.last_path = Some(rest[..end].to_string());
+            }
+            if let Some(rest) = line.split("opt=").nth(1) {
+                let end = rest.find(' ').unwrap_or(rest.len());
+                if end > 0 {
+                    out.last_opt = Some(rest[..end].to_string());
+                }
+            }
             out.hmx_ran += parse_after_u64(line, "hmx=").unwrap_or(0);
             out.hmx_fb += parse_after_u64(line, "/fb=").unwrap_or(0);
         } else if line.contains("[dflash-hex] ingest ") {
@@ -1645,9 +1684,41 @@ fn read_thermal_snap(thermal_root: &Path) -> ThermalSnap {
             && snap.skin_c.is_none()
         {
             snap.skin_c = Some(deg);
+        } else if ztype.contains("gpu") {
+            snap.gpu_c = Some(snap.gpu_c.map_or(deg, |g| g.max(deg)));
         }
     }
     snap
+}
+
+fn read_gpu_clock_mhz(override_file: Option<&Path>) -> Option<f64> {
+    let parse_clk = |path: &Path| -> Option<f64> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let val = raw.trim().parse::<f64>().ok()?;
+        if !val.is_finite() || val <= 0.0 {
+            return None;
+        }
+        if val > 100_000.0 {
+            Some(val / 1e6)
+        } else if val > 10_000.0 {
+            Some(val / 1e3)
+        } else {
+            Some(val)
+        }
+    };
+    if let Some(p) = override_file {
+        return parse_clk(p);
+    }
+    for cand in [
+        "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq",
+        "/sys/class/kgsl/kgsl-3d0/gpuclk",
+        "/sys/class/kgsl/kgsl-3d0/clock_mhz",
+    ] {
+        if let Some(mhz) = parse_clk(Path::new(cand)) {
+            return Some(mhz);
+        }
+    }
+    None
 }
 
 fn cooldown_between_arms(thermal_root: &Path, min_s: u64, max_s: u64, target_mc: i64) -> u64 {
@@ -1752,8 +1823,25 @@ fn parse_arm_mode_env() -> BenchArmMode {
     {
         Some("plain") => BenchArmMode::PlainOnly,
         Some("draft") | Some("spec") => BenchArmMode::DraftOnly,
+        Some("ngram") => BenchArmMode::NgramOnly,
         None | Some("") | Some("both") => BenchArmMode::Both,
-        Some(other) => panic!("unsupported AEGON_DFLASH_ARM='{other}' (expected both, plain, or draft)"),
+        Some(other) => {
+            panic!("unsupported AEGON_DFLASH_ARM='{other}' (expected both, plain, draft, or ngram)")
+        }
+    }
+}
+
+fn parse_drafter_kind_env() -> DrafterKindMode {
+    match std::env::var("AEGON_DFLASH_DRAFTER_KIND")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("dspark") => DrafterKindMode::DSpark,
+        None | Some("") | Some("dflash") => DrafterKindMode::DFlash,
+        Some(other) => {
+            panic!("unsupported AEGON_DFLASH_DRAFTER_KIND='{other}' (expected dflash or dspark)")
+        }
     }
 }
 
@@ -1864,6 +1952,8 @@ struct PlainRunOutcome {
     rss_mib: f64,
     th_pre: ThermalSnap,
     th_post: ThermalSnap,
+    gpu_pre_mhz: Option<f64>,
+    gpu_post_mhz: Option<f64>,
     prof: HexagonProfileParse,
 }
 
@@ -1881,6 +1971,8 @@ struct DraftRunOutcome {
     rss_mib: f64,
     th_pre: ThermalSnap,
     th_post: ThermalSnap,
+    gpu_pre_mhz: Option<f64>,
+    gpu_post_mhz: Option<f64>,
     prof: HexagonProfileParse,
 }
 
@@ -1914,10 +2006,12 @@ fn run_plain_category(
     max_new: usize,
     expected_backend: AegonBackend,
     thermal_root: &Path,
+    gpu_clk_file: Option<&Path>,
     label: &str,
     cat: &str,
 ) -> PlainRunOutcome {
     let th_pre = read_thermal_snap(thermal_root);
+    let gpu_pre_mhz = read_gpu_clock_mhz(gpu_clk_file);
     let cap = (expected_backend == AegonBackend::Hexagon).then(StderrCapture::start);
     unsafe { aegon_session_reset(s) };
     assert_eq!(
@@ -1940,6 +2034,7 @@ fn run_plain_category(
     let captured = cap.map(StderrCapture::finish).unwrap_or_default();
     let prof = parse_hexagon_profile(&captured);
     let th_post = read_thermal_snap(thermal_root);
+    let gpu_post_mhz = read_gpu_clock_mhz(gpu_clk_file);
     let (hwm_mib, rss_mib) = current_rss_hwm_mib();
     assert_eq!(
         stats.active_backend, expected_backend,
@@ -1964,6 +2059,93 @@ fn run_plain_category(
         rss_mib,
         th_pre,
         th_post,
+        gpu_pre_mhz,
+        gpu_post_mhz,
+        prof,
+    }
+}
+
+fn run_ngram_category(
+    s: *mut AegonSession,
+    prompt_ids: &[i32],
+    max_new: usize,
+    expected_backend: AegonBackend,
+    thermal_root: &Path,
+    gpu_clk_file: Option<&Path>,
+    label: &str,
+    cat: &str,
+) -> DraftRunOutcome {
+    let th_pre = read_thermal_snap(thermal_root);
+    let gpu_pre_mhz = read_gpu_clock_mhz(gpu_clk_file);
+    let cap = (expected_backend == AegonBackend::Hexagon).then(StderrCapture::start);
+    unsafe { aegon_session_reset(s) };
+    assert_eq!(
+        unsafe { aegon_prefill(s, prompt_ids.as_ptr(), prompt_ids.len()) },
+        AegonStatus::Ok,
+        "[{label}/{cat}] ngram prefill failed: {}",
+        last_err()
+    );
+    let mut prev_sp = get_spec_stats(s);
+    let mut mtp_k_hist = [0usize; MAX_DRAFT_K + 1];
+    let mut ng_k_hist = [0usize; MAX_DRAFT_K + 1];
+    let t0 = Instant::now();
+    let mut toks = Vec::with_capacity(max_new);
+    for _ in 0..max_new {
+        let mut tok = -1i32;
+        let rc = unsafe { aegon_decode_step(s, &mut tok) };
+        assert_eq!(rc, AegonStatus::Ok, "[{label}/{cat}] ngram decode failed: {}", last_err());
+        toks.push(tok);
+        let cur_sp = get_spec_stats(s);
+        if cur_sp.ngram_rounds > prev_sp.ngram_rounds {
+            let dk = (cur_sp.ngram_drafted - prev_sp.ngram_drafted) as usize;
+            ng_k_hist[dk.min(MAX_DRAFT_K)] += 1;
+        } else if cur_sp.plain_steps > prev_sp.plain_steps {
+            mtp_k_hist[0] += 1;
+        }
+        prev_sp = cur_sp;
+    }
+    let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let mut stats = empty_stats();
+    unsafe { aegon_session_get_stats(s, &mut stats) };
+    let spec = get_spec_stats(s);
+    let captured = cap.map(StderrCapture::finish).unwrap_or_default();
+    let prof = parse_hexagon_profile(&captured);
+    let th_post = read_thermal_snap(thermal_root);
+    let gpu_post_mhz = read_gpu_clock_mhz(gpu_clk_file);
+    let (hwm_mib, rss_mib) = current_rss_hwm_mib();
+    assert_eq!(
+        stats.active_backend, expected_backend,
+        "[{label}/{cat}] ngram backend mismatch: got {:?}, expected {:?}",
+        stats.active_backend, expected_backend
+    );
+    assert_eq!(
+        spec.mtp_rounds, 0,
+        "[{label}/{cat}] ngram-only arm must have mtp_rounds == 0 (got {})",
+        spec.mtp_rounds
+    );
+    if expected_backend == AegonBackend::Hexagon {
+        assert_eq!(
+            prof.prefill_hmx_fb, 0,
+            "[{label}/{cat}] ngram Hexagon prefill HMX fallback={} > 0\n{captured}",
+            prof.prefill_hmx_fb
+        );
+    }
+    DraftRunOutcome {
+        toks,
+        decode_ms: stats.decode_ms,
+        wall_ms,
+        prefill_ms: stats.prefill_ms,
+        prefill_tok: stats.prefill_tokens,
+        stats,
+        spec,
+        mtp_k_hist,
+        ng_k_hist,
+        hwm_mib,
+        rss_mib,
+        th_pre,
+        th_post,
+        gpu_pre_mhz,
+        gpu_post_mhz,
         prof,
     }
 }
@@ -1973,11 +2155,14 @@ fn run_draft_category(
     prompt_ids: &[i32],
     max_new: usize,
     expected_backend: AegonBackend,
+    drafter_kind: DrafterKindMode,
     thermal_root: &Path,
+    gpu_clk_file: Option<&Path>,
     label: &str,
     cat: &str,
 ) -> DraftRunOutcome {
     let th_pre = read_thermal_snap(thermal_root);
+    let gpu_pre_mhz = read_gpu_clock_mhz(gpu_clk_file);
     let cap = StderrCapture::start();
     unsafe { aegon_session_reset(s) };
     assert_eq!(
@@ -2015,6 +2200,7 @@ fn run_draft_category(
     let captured = cap.finish();
     let prof = parse_hexagon_profile(&captured);
     let th_post = read_thermal_snap(thermal_root);
+    let gpu_post_mhz = read_gpu_clock_mhz(gpu_clk_file);
     let (hwm_mib, rss_mib) = current_rss_hwm_mib();
 
     assert_eq!(
@@ -2038,10 +2224,26 @@ fn run_draft_category(
             "[{label}/{cat}] Hexagon prefill HMX fallback={} > 0\n{captured}",
             prof.prefill_hmx_fb
         );
-        if spec.mtp_rounds > 0 {
+        if spec.mtp_rounds > 0 && drafter_kind == DrafterKindMode::DFlash {
+            let dflash_hmx_off = matches!(
+                std::env::var("AEGON_DFLASH_HMX")
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("0") | Some("off") | Some("false")
+            ) || matches!(
+                std::env::var("AEGON_DFLASH_HMX_MIN_B")
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("0") | Some("off") | Some("false")
+            ) || std::env::var("AEGON_DFLASH_HMX_MIN_B")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .is_some_and(|v| v > 16);
             assert!(
-                prof.draft_rounds > 0 && prof.hmx_ran > 0,
-                "[{label}/{cat}] Hexagon drafter did not emit [dflash-hex] HMX events (draft_rounds={}, hmx_ran={})\n{captured}",
+                prof.draft_rounds > 0 && (dflash_hmx_off || prof.hmx_ran > 0),
+                "[{label}/{cat}] Hexagon drafter did not emit expected [dflash-hex] events (draft_rounds={}, hmx_ran={}, dflash_hmx_off={dflash_hmx_off})\n{captured}",
                 prof.draft_rounds,
                 prof.hmx_ran
             );
@@ -2062,6 +2264,8 @@ fn run_draft_category(
         rss_mib,
         th_pre,
         th_post,
+        gpu_pre_mhz,
+        gpu_post_mhz,
         prof,
     }
 }
@@ -2115,8 +2319,10 @@ fn format_pair_jsonl(
     order: &str,
     max_new: usize,
     plain: Option<&PlainRunOutcome>,
+    ngram: Option<&DraftRunOutcome>,
     draft: Option<&DraftRunOutcome>,
     first_diff: Option<usize>,
+    ngram_first_diff: Option<usize>,
     dsp_mem: &DspMemEstimate,
 ) -> String {
     let epoch = SystemTime::now()
@@ -2124,9 +2330,18 @@ fn format_pair_jsonl(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let plain_tok_s = plain.map(|p| (max_new as f64) / (p.decode_ms / 1e3).max(1e-6));
+    let ngram_tok_s = ngram.map(|n| (max_new as f64) / (n.decode_ms / 1e3).max(1e-6));
     let draft_tok_s = draft.map(|d| (max_new as f64) / (d.decode_ms / 1e3).max(1e-6));
     let speedup = match (plain_tok_s, draft_tok_s) {
         (Some(p), Some(d)) if p > 0.0 => Some(d / p),
+        _ => None,
+    };
+    let ngram_only_speedup = match (plain_tok_s, ngram_tok_s) {
+        (Some(p), Some(n)) if p > 0.0 => Some(n / p),
+        _ => None,
+    };
+    let drafter_over_ngram = match (ngram_tok_s, draft_tok_s) {
+        (Some(n), Some(d)) if n > 0.0 => Some(d / n),
         _ => None,
     };
     let (tok_per_step, mtp_tok_r, sp_fields, k_hist_s, ng_hist_s, prof_fields) = match draft {
@@ -2160,8 +2375,20 @@ fn format_pair_jsonl(
                 ver_per_r,
                 sp.plain_ms,
             );
+            let path_json = d
+                .prof
+                .last_path
+                .as_deref()
+                .map(json_escape)
+                .unwrap_or_else(|| "null".to_string());
+            let opt_json = d
+                .prof
+                .last_opt
+                .as_deref()
+                .map(json_escape)
+                .unwrap_or_else(|| "null".to_string());
             let pr_s = format!(
-                "\"hex_draft_rounds\":{},\"hex_draft_wall_ms_per_r\":{:.3},\"hex_draft_dsp_ms_per_r\":{:.3},\"hex_proj_ms_per_r\":{:.3},\"hex_attn_ms_per_r\":{:.3},\"hex_mlp_ms_per_r\":{:.3},\"hex_head_ms_per_r\":{:.3},\"hex_sel_ms_per_r\":{:.3},\"hex_ingest_calls\":{},\"hex_ingest_toks\":{},\"hex_ingest_wall_ms\":{:.3},\"hex_ingest_dsp_ms\":{:.3},\"hex_ingest_fc_ms\":{:.3},\"hex_ingest_kv_ms\":{:.3},\"hmx_ran\":{},\"hmx_fb\":{},\"prefill_hmx_ran\":{},\"prefill_hmx_fb\":{}",
+                "\"hex_draft_rounds\":{},\"hex_draft_wall_ms_per_r\":{:.3},\"hex_draft_dsp_ms_per_r\":{:.3},\"hex_proj_ms_per_r\":{:.3},\"hex_attn_ms_per_r\":{:.3},\"hex_mlp_ms_per_r\":{:.3},\"hex_head_ms_per_r\":{:.3},\"hex_sel_ms_per_r\":{:.3},\"hex_sub_conv_ms_per_r\":{:.3},\"hex_sub_kp_ms_per_r\":{:.3},\"hex_sub_nr_ms_per_r\":{:.3},\"hex_sub_act_ms_per_r\":{:.3},\"hex_sub_gu_ms_per_r\":{:.3},\"hex_sub_dn_ms_per_r\":{:.3},\"hex_sub_topk_ms_per_r\":{:.3},\"hex_path\":{path_json},\"hex_opt\":{opt_json},\"hex_ingest_calls\":{},\"hex_ingest_toks\":{},\"hex_ingest_wall_ms\":{:.3},\"hex_ingest_dsp_ms\":{:.3},\"hex_ingest_fc_ms\":{:.3},\"hex_ingest_kv_ms\":{:.3},\"hmx_ran\":{},\"hmx_fb\":{},\"prefill_hmx_ran\":{},\"prefill_hmx_fb\":{}",
                 d.prof.draft_rounds,
                 if d.prof.draft_rounds > 0 { d.prof.draft_wall_ms / dr } else { 0.0 },
                 if d.prof.draft_rounds > 0 { d.prof.draft_dsp_ms / dr } else { 0.0 },
@@ -2170,6 +2397,13 @@ fn format_pair_jsonl(
                 if d.prof.draft_rounds > 0 { d.prof.mlp_ms / dr } else { 0.0 },
                 if d.prof.draft_rounds > 0 { d.prof.head_ms / dr } else { 0.0 },
                 if d.prof.draft_rounds > 0 { d.prof.sel_ms / dr } else { 0.0 },
+                if d.prof.draft_rounds > 0 { d.prof.sub_conv_ms / dr } else { 0.0 },
+                if d.prof.draft_rounds > 0 { d.prof.sub_kp_ms / dr } else { 0.0 },
+                if d.prof.draft_rounds > 0 { d.prof.sub_nr_ms / dr } else { 0.0 },
+                if d.prof.draft_rounds > 0 { d.prof.sub_act_ms / dr } else { 0.0 },
+                if d.prof.draft_rounds > 0 { d.prof.sub_gu_ms / dr } else { 0.0 },
+                if d.prof.draft_rounds > 0 { d.prof.sub_dn_ms / dr } else { 0.0 },
+                if d.prof.draft_rounds > 0 { d.prof.sub_topk_ms / dr } else { 0.0 },
                 d.prof.ingest_calls,
                 d.prof.ingest_toks,
                 d.prof.ingest_wall_ms,
@@ -2198,23 +2432,64 @@ fn format_pair_jsonl(
             "null".to_string(),
             format!(
                 "\"hex_draft_rounds\":0,\"hex_draft_wall_ms_per_r\":0.0,\"hex_draft_dsp_ms_per_r\":0.0,\"hex_proj_ms_per_r\":0.0,\"hex_attn_ms_per_r\":0.0,\"hex_mlp_ms_per_r\":0.0,\"hex_head_ms_per_r\":0.0,\"hex_sel_ms_per_r\":0.0,\"hex_ingest_calls\":0,\"hex_ingest_toks\":0,\"hex_ingest_wall_ms\":0.0,\"hex_ingest_dsp_ms\":0.0,\"hex_ingest_fc_ms\":0.0,\"hex_ingest_kv_ms\":0.0,\"hmx_ran\":0,\"hmx_fb\":0,\"prefill_hmx_ran\":{},\"prefill_hmx_fb\":{}",
-                plain.map_or(0, |p| p.prof.prefill_hmx_ran),
-                plain.map_or(0, |p| p.prof.prefill_hmx_fb),
+                plain.map_or_else(
+                    || ngram.map_or(0, |n| n.prof.prefill_hmx_ran),
+                    |p| p.prof.prefill_hmx_ran
+                ),
+                plain.map_or_else(
+                    || ngram.map_or(0, |n| n.prof.prefill_hmx_fb),
+                    |p| p.prof.prefill_hmx_fb
+                ),
             ),
         ),
     };
 
-    let (hwm_mib, rss_mib, vtcm_mb) = match (draft, plain) {
-        (Some(d), _) => (d.hwm_mib, d.rss_mib, d.stats.vtcm_bytes as f64 / (1024.0 * 1024.0)),
-        (None, Some(p)) => (p.hwm_mib, p.rss_mib, p.stats.vtcm_bytes as f64 / (1024.0 * 1024.0)),
-        (None, None) => (0.0, 0.0, 0.0),
+    let ng_only_fields = match ngram {
+        Some(n) => {
+            let ng_diff_s = ngram_first_diff.map_or_else(|| "null".to_string(), |i| i.to_string());
+            let ng_exact = if plain.is_some() {
+                if ngram_first_diff.is_none() { "true" } else { "false" }
+            } else {
+                "true"
+            };
+            let ng_steps = n.spec.ngram_rounds + n.spec.plain_steps;
+            let ng_tps = (max_new as f64) / (ng_steps.max(1) as f64);
+            format!(
+                "\"ngram_tok_s\":{},\"ngram_decode_ms\":{:.3},\"ngram_only_speedup\":{},\"drafter_over_ngram\":{},\"ngram_only_tok_per_step\":{ng_tps:.3},\"ngram_only_rounds\":{},\"ngram_only_accepted\":{},\"ngram_only_drafted\":{},\"ngram_only_plain_steps\":{},\"ngram_only_first_diff\":{ng_diff_s},\"ngram_only_exact_ids\":{ng_exact},\"ngram_only_hist\":{}",
+                fmt_opt_f64(ngram_tok_s),
+                n.decode_ms,
+                fmt_opt_f64(ngram_only_speedup),
+                fmt_opt_f64(drafter_over_ngram),
+                n.spec.ngram_rounds,
+                n.spec.ngram_accepted,
+                n.spec.ngram_drafted,
+                n.spec.plain_steps,
+                fmt_usize_arr(&n.ng_k_hist),
+            )
+        }
+        None => "\"ngram_tok_s\":null,\"ngram_decode_ms\":null,\"ngram_only_speedup\":null,\"drafter_over_ngram\":null,\"ngram_only_tok_per_step\":null,\"ngram_only_rounds\":0,\"ngram_only_accepted\":0,\"ngram_only_drafted\":0,\"ngram_only_plain_steps\":0,\"ngram_only_first_diff\":null,\"ngram_only_exact_ids\":null,\"ngram_only_hist\":null".to_string(),
     };
-    let th_pre = plain.map(|p| p.th_pre).or_else(|| draft.map(|d| d.th_pre)).unwrap_or_default();
-    let th_post = draft.map(|d| d.th_post).or_else(|| plain.map(|p| p.th_post)).unwrap_or_default();
+
+    let (hwm_mib, rss_mib, vtcm_mb) = match (draft, ngram, plain) {
+        (Some(d), _, _) => (d.hwm_mib, d.rss_mib, d.stats.vtcm_bytes as f64 / (1024.0 * 1024.0)),
+        (None, Some(n), _) => (n.hwm_mib, n.rss_mib, n.stats.vtcm_bytes as f64 / (1024.0 * 1024.0)),
+        (None, None, Some(p)) => (p.hwm_mib, p.rss_mib, p.stats.vtcm_bytes as f64 / (1024.0 * 1024.0)),
+        (None, None, None) => (0.0, 0.0, 0.0),
+    };
+    let th_pre = plain
+        .map(|p| p.th_pre)
+        .or_else(|| ngram.map(|n| n.th_pre))
+        .or_else(|| draft.map(|d| d.th_pre))
+        .unwrap_or_default();
+    let th_post = draft
+        .map(|d| d.th_post)
+        .or_else(|| ngram.map(|n| n.th_post))
+        .or_else(|| plain.map(|p| p.th_post))
+        .unwrap_or_default();
     let first_diff_s = first_diff.map_or_else(|| "null".to_string(), |i| i.to_string());
 
     format!(
-        "{{\"epoch\":{epoch},\"tag\":{},\"kind\":{},\"backend\":{},\"category\":{},\"repeat\":{repeat},\"order\":{},\"tokens\":{max_new},\"first_diff\":{first_diff_s},\"exact_ids\":{},\"plain_tok_s\":{},\"plain_decode_ms\":{},\"plain_wall_ms\":{},\"plain_prefill_ms\":{},\"plain_prefill_tok\":{},\"spec_tok_s\":{},\"spec_decode_ms\":{},\"spec_wall_ms\":{},\"spec_prefill_ms\":{},\"spec_prefill_tok\":{},\"speedup\":{},\"tok_per_step\":{},\"mtp_tok_per_round\":{},{sp_fields},\"k_hist\":{k_hist_s},\"ng_hist\":{ng_hist_s},{prof_fields},\"vm_hwm_mib\":{hwm_mib:.2},\"vm_rss_mib\":{rss_mib:.2},\"vtcm_mb\":{vtcm_mb:.2},\"drafter_file_mib\":{},\"target_dsp_planned_mib\":{},\"drafter_dsp_va_mib\":{},\"drafter_weight_mib\":{},\"drafter_kv_mib\":{},\"drafter_host_sel_mib\":{},\"target_gpu_planned_mib\":{},\"drafter_gpu_weight_mib\":{},\"drafter_gpu_kv_mib\":{},\"batt_pre_c\":{},\"batt_post_c\":{},\"skin_pre_c\":{},\"skin_post_c\":{},\"max_pre_c\":{},\"max_post_c\":{}}}",
+        "{{\"epoch\":{epoch},\"tag\":{},\"kind\":{},\"backend\":{},\"category\":{},\"repeat\":{repeat},\"order\":{},\"tokens\":{max_new},\"first_diff\":{first_diff_s},\"exact_ids\":{},\"plain_tok_s\":{},\"plain_decode_ms\":{},\"plain_wall_ms\":{},\"plain_prefill_ms\":{},\"plain_prefill_tok\":{},\"spec_tok_s\":{},\"spec_decode_ms\":{},\"spec_wall_ms\":{},\"spec_prefill_ms\":{},\"spec_prefill_tok\":{},\"speedup\":{},\"tok_per_step\":{},\"mtp_tok_per_round\":{},{ng_only_fields},{sp_fields},\"k_hist\":{k_hist_s},\"ng_hist\":{ng_hist_s},{prof_fields},\"vm_hwm_mib\":{hwm_mib:.2},\"vm_rss_mib\":{rss_mib:.2},\"vtcm_mb\":{vtcm_mb:.2},\"drafter_file_mib\":{},\"target_dsp_planned_mib\":{},\"drafter_dsp_va_mib\":{},\"drafter_weight_mib\":{},\"drafter_kv_mib\":{},\"drafter_host_sel_mib\":{},\"target_gpu_planned_mib\":{},\"drafter_gpu_weight_mib\":{},\"drafter_gpu_kv_mib\":{},\"batt_pre_c\":{},\"batt_post_c\":{},\"skin_pre_c\":{},\"skin_post_c\":{},\"gpu_pre_c\":{},\"gpu_post_c\":{},\"max_pre_c\":{},\"max_post_c\":{},\"plain_gpu_pre_c\":{},\"plain_gpu_post_c\":{},\"spec_gpu_pre_c\":{},\"spec_gpu_post_c\":{},\"plain_gpu_pre_mhz\":{},\"plain_gpu_post_mhz\":{},\"spec_gpu_pre_mhz\":{},\"spec_gpu_post_mhz\":{}}}",
         json_escape(tag),
         json_escape(kind),
         json_escape(backend_name(backend)),
@@ -2247,9 +2522,145 @@ fn format_pair_jsonl(
         fmt_opt_f64(th_post.batt_c),
         fmt_opt_f64(th_pre.skin_c),
         fmt_opt_f64(th_post.skin_c),
+        fmt_opt_f64(th_pre.gpu_c),
+        fmt_opt_f64(th_post.gpu_c),
         fmt_opt_f64(th_pre.max_c),
         fmt_opt_f64(th_post.max_c),
+        fmt_opt_f64(plain.and_then(|p| p.th_pre.gpu_c)),
+        fmt_opt_f64(plain.and_then(|p| p.th_post.gpu_c)),
+        fmt_opt_f64(draft.and_then(|d| d.th_pre.gpu_c)),
+        fmt_opt_f64(draft.and_then(|d| d.th_post.gpu_c)),
+        fmt_opt_f64(plain.and_then(|p| p.gpu_pre_mhz)),
+        fmt_opt_f64(plain.and_then(|p| p.gpu_post_mhz)),
+        fmt_opt_f64(draft.and_then(|d| d.gpu_pre_mhz)),
+        fmt_opt_f64(draft.and_then(|d| d.gpu_post_mhz)),
     )
+}
+
+fn build_exact_len_prompt(model: *const AegonModel, chat: ChatTemplate, target_len: usize) -> Vec<i32> {
+    let empty_turn = chat.format_user_turn("", false);
+    let marker = "__AEGON_TAIL_SPLIT_MARK__";
+    let marked = chat.format_user_turn(marker, false);
+    let (prefix_str, suffix_str) = marked
+        .split_once(marker)
+        .unwrap_or((empty_turn.as_str(), ""));
+    let prefix_ids = tokenize_prompt(model, prefix_str);
+    let suffix_ids = tokenize_prompt(model, suffix_str);
+    assert!(
+        target_len > prefix_ids.len() + suffix_ids.len(),
+        "target_len {target_len} too short for chat wrapper ({} + {})",
+        prefix_ids.len(),
+        suffix_ids.len()
+    );
+    let need_body = target_len - prefix_ids.len() - suffix_ids.len();
+    let mut long_body = String::new();
+    while long_body.len() < need_body * 8 + 256 {
+        if !long_body.is_empty() {
+            long_body.push(' ');
+        }
+        long_body.push_str(PROMPT_PROSE_1);
+    }
+    let body_ids = tokenize_prompt(model, &long_body);
+    assert!(
+        body_ids.len() >= need_body,
+        "body tokens {} < needed {need_body}",
+        body_ids.len()
+    );
+    let mut out = Vec::with_capacity(target_len);
+    out.extend_from_slice(&prefix_ids);
+    out.extend_from_slice(&body_ids[..need_body]);
+    out.extend_from_slice(&suffix_ids);
+    assert_eq!(out.len(), target_len);
+    out
+}
+
+fn run_tail_lengths_check(
+    model: *mut AegonModel,
+    base_opts: &AegonSessionOpts,
+    spec_opts: &AegonSessionOpts,
+    draft_dir: &str,
+    chat: ChatTemplate,
+    backend: AegonBackend,
+    drafter_kind: DrafterKindMode,
+    max_new: usize,
+    thermal_root: &Path,
+    gpu_clk_file: Option<&Path>,
+    dsp_mem: &DspMemEstimate,
+    jsonl_path: Option<&Path>,
+    tag: &str,
+    label: &str,
+    mismatches: &mut Vec<String>,
+) {
+    let tail_cases = [
+        ("tail_135_mod7", 135usize),
+        ("tail_150_mod22", 150usize),
+        ("tail_128_mod0", 128usize),
+    ];
+    let mut base_s: *mut AegonSession = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { aegon_session_create(model, base_opts, &mut base_s) },
+        AegonStatus::Ok,
+        "[{label}/tails] base create failed: {}",
+        last_err()
+    );
+    let spec_s = create_draft_session(model, spec_opts, draft_dir, backend, label);
+
+    for (cat, target_len) in tail_cases {
+        let prompt_ids = build_exact_len_prompt(model, chat, target_len);
+        let p = run_plain_category(
+            base_s,
+            &prompt_ids,
+            max_new,
+            backend,
+            thermal_root,
+            gpu_clk_file,
+            label,
+            cat,
+        );
+        let d = run_draft_category(
+            spec_s,
+            &prompt_ids,
+            max_new,
+            backend,
+            drafter_kind,
+            thermal_root,
+            gpu_clk_file,
+            label,
+            cat,
+        );
+        assert_eq!(p.prefill_tok as usize, target_len, "[{label}/{cat}] plain prefill_tok mismatch");
+        assert_eq!(d.prefill_tok as usize, target_len, "[{label}/{cat}] draft prefill_tok mismatch");
+        let first_diff = p.toks.iter().zip(&d.toks).position(|(a, b)| a != b);
+        let line = format_pair_jsonl(
+            tag,
+            "tail",
+            backend,
+            cat,
+            1,
+            "plain_first",
+            max_new,
+            Some(&p),
+            None,
+            Some(&d),
+            first_diff,
+            None,
+            dsp_mem,
+        );
+        emit_jsonl(jsonl_path, &line);
+        if let Some(pos) = first_diff {
+            let msg = format!(
+                "[{label}/{cat}] tail len={target_len} mismatch at pos {pos}: base={} spec={}",
+                p.toks[pos], d.toks[pos]
+            );
+            eprintln!("{msg}");
+            mismatches.push(msg);
+        }
+    }
+
+    unsafe {
+        aegon_session_destroy(spec_s);
+        aegon_session_destroy(base_s);
+    }
 }
 
 fn run_multiturn_check(
@@ -2412,8 +2823,10 @@ fn run_reset_repeated_prompt_check(
     draft_dir: &str,
     chat: ChatTemplate,
     backend: AegonBackend,
+    drafter_kind: DrafterKindMode,
     max_new: usize,
     thermal_root: &Path,
+    gpu_clk_file: Option<&Path>,
     dsp_mem: &DspMemEstimate,
     jsonl_path: Option<&Path>,
     tag: &str,
@@ -2424,14 +2837,52 @@ fn run_reset_repeated_prompt_check(
 
     let mut base_s: *mut AegonSession = std::ptr::null_mut();
     assert_eq!(unsafe { aegon_session_create(model, base_opts, &mut base_s) }, AegonStatus::Ok);
-    let b1 = run_plain_category(base_s, &p1, max_new, backend, thermal_root, label, "reset_b1");
-    let b2 = run_plain_category(base_s, &p1, max_new, backend, thermal_root, label, "reset_b2");
+    let b1 = run_plain_category(
+        base_s,
+        &p1,
+        max_new,
+        backend,
+        thermal_root,
+        gpu_clk_file,
+        label,
+        "reset_b1",
+    );
+    let b2 = run_plain_category(
+        base_s,
+        &p1,
+        max_new,
+        backend,
+        thermal_root,
+        gpu_clk_file,
+        label,
+        "reset_b2",
+    );
     unsafe { aegon_session_destroy(base_s) };
     assert_eq!(b1.toks, b2.toks, "[{label}/reset] plain post-reset non-deterministic");
 
     let spec_s = create_draft_session(model, spec_opts, draft_dir, backend, label);
-    let s1 = run_draft_category(spec_s, &p1, max_new, backend, thermal_root, label, "reset_s1");
-    let s2 = run_draft_category(spec_s, &p1, max_new, backend, thermal_root, label, "reset_s2");
+    let s1 = run_draft_category(
+        spec_s,
+        &p1,
+        max_new,
+        backend,
+        drafter_kind,
+        thermal_root,
+        gpu_clk_file,
+        label,
+        "reset_s1",
+    );
+    let s2 = run_draft_category(
+        spec_s,
+        &p1,
+        max_new,
+        backend,
+        drafter_kind,
+        thermal_root,
+        gpu_clk_file,
+        label,
+        "reset_s2",
+    );
     unsafe { aegon_session_destroy(spec_s) };
 
     let d1 = b1.toks.iter().zip(&s1.toks).position(|(a, b)| a != b);
@@ -2474,6 +2925,8 @@ fn run_real_4cat_abi_bench(
 ) {
     let backend = parse_backend_env(AegonBackend::Vulkan);
     let arm_mode = parse_arm_mode_env();
+    let drafter_kind = parse_drafter_kind_env();
+    let include_ngram = std::env::var("AEGON_DFLASH_INCLUDE_NGRAM").ok().as_deref() == Some("1");
     let model_path = std::env::var("AEGON_DFLASH_MODEL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -2519,6 +2972,10 @@ fn run_real_4cat_abi_bench(
     let thermal_root = std::env::var("AEGON_DFLASH_THERMAL_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/sys/class/thermal"));
+    let gpu_clk_file = std::env::var("AEGON_DFLASH_GPU_CLK_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let jsonl_path = std::env::var("AEGON_DFLASH_JSONL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -2527,17 +2984,22 @@ fn run_real_4cat_abi_bench(
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| label.to_string());
+    let run_tails = std::env::var("AEGON_DFLASH_RUN_TAILS").ok().as_deref() == Some("1");
     let run_multiturn = std::env::var("AEGON_DFLASH_RUN_MULTITURN").ok().as_deref() == Some("1");
     let run_reset = std::env::var("AEGON_DFLASH_RUN_RESET").ok().as_deref() == Some("1");
     let skip_main = std::env::var("AEGON_DFLASH_SKIP_MAIN").ok().as_deref() == Some("1");
 
     assert!(Path::new(&model_path).is_file(), "missing {model_path}");
-    if arm_mode != BenchArmMode::PlainOnly {
+    let needs_drafter = !matches!(arm_mode, BenchArmMode::PlainOnly | BenchArmMode::NgramOnly)
+        || run_tails
+        || run_multiturn
+        || run_reset;
+    if needs_drafter {
         assert!(Path::new(&draft_dir).is_dir(), "missing {draft_dir}");
     }
 
     let expected_dev = expected_mtp_device_for_backend(backend);
-    if arm_mode != BenchArmMode::PlainOnly {
+    if needs_drafter {
         if let Ok(cur) = std::env::var("AEGON_MTP_DEVICE") {
             let cur_norm = cur.trim().to_ascii_lowercase();
             if !cur_norm.is_empty() && cur_norm != "auto" {
@@ -2628,37 +3090,123 @@ fn run_real_4cat_abi_bench(
                 for rep in 1..=repeats {
                     for (cat, prompt_ids) in &cases {
                         cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
-                        let p = run_plain_category(base_s, prompt_ids, max_new, backend, &thermal_root, label, cat);
+                        let p = run_plain_category(
+                            base_s,
+                            prompt_ids,
+                            max_new,
+                            backend,
+                            &thermal_root,
+                            gpu_clk_file.as_deref(),
+                            label,
+                            cat,
+                        );
                         let line = format_pair_jsonl(
-                            &tag, "plain_only", backend, cat, rep, "plain_only", max_new, Some(&p), None, None, &dsp_mem,
+                            &tag,
+                            "plain_only",
+                            backend,
+                            cat,
+                            rep,
+                            "plain_only",
+                            max_new,
+                            Some(&p),
+                            None,
+                            None,
+                            None,
+                            None,
+                            &dsp_mem,
                         );
                         emit_jsonl(jsonl_path.as_deref(), &line);
                     }
                 }
                 unsafe { aegon_session_destroy(base_s) };
             }
+            BenchArmMode::NgramOnly => {
+                let mut ng_s: *mut AegonSession = std::ptr::null_mut();
+                assert_eq!(unsafe { aegon_session_create(model, &spec_opts, &mut ng_s) }, AegonStatus::Ok);
+                for rep in 1..=repeats {
+                    for (cat, prompt_ids) in &cases {
+                        cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
+                        let n = run_ngram_category(
+                            ng_s,
+                            prompt_ids,
+                            max_new,
+                            backend,
+                            &thermal_root,
+                            gpu_clk_file.as_deref(),
+                            label,
+                            cat,
+                        );
+                        let line = format_pair_jsonl(
+                            &tag,
+                            "ngram_only",
+                            backend,
+                            cat,
+                            rep,
+                            "ngram_only",
+                            max_new,
+                            None,
+                            Some(&n),
+                            None,
+                            None,
+                            None,
+                            &dsp_mem,
+                        );
+                        emit_jsonl(jsonl_path.as_deref(), &line);
+                    }
+                }
+                unsafe { aegon_session_destroy(ng_s) };
+            }
             BenchArmMode::DraftOnly => {
                 let spec_s = create_draft_session(model, &spec_opts, &draft_dir, backend, label);
                 for rep in 1..=repeats {
                     for (cat, prompt_ids) in &cases {
                         cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
-                        let d = run_draft_category(spec_s, prompt_ids, max_new, backend, &thermal_root, label, cat);
+                        let d = run_draft_category(
+                            spec_s,
+                            prompt_ids,
+                            max_new,
+                            backend,
+                            drafter_kind,
+                            &thermal_root,
+                            gpu_clk_file.as_deref(),
+                            label,
+                            cat,
+                        );
                         let line = format_pair_jsonl(
-                            &tag, "draft_only", backend, cat, rep, "draft_only", max_new, None, Some(&d), None, &dsp_mem,
+                            &tag,
+                            "draft_only",
+                            backend,
+                            cat,
+                            rep,
+                            "draft_only",
+                            max_new,
+                            None,
+                            None,
+                            Some(&d),
+                            None,
+                            None,
+                            &dsp_mem,
                         );
                         emit_jsonl(jsonl_path.as_deref(), &line);
                     }
                 }
                 unsafe { aegon_session_destroy(spec_s) };
             }
-            BenchArmMode::Both if repeats == 1 && !alternating && !fresh_session => {
+            BenchArmMode::Both if repeats == 1 && !alternating && !fresh_session && !include_ngram => {
                 let mut base_s: *mut AegonSession = std::ptr::null_mut();
                 assert_eq!(unsafe { aegon_session_create(model, &base_opts, &mut base_s) }, AegonStatus::Ok);
                 let mut base_results: Vec<PlainRunOutcome> = Vec::with_capacity(cases.len());
                 for (cat, prompt_ids) in &cases {
                     cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
                     base_results.push(run_plain_category(
-                        base_s, prompt_ids, max_new, backend, &thermal_root, label, cat,
+                        base_s,
+                        prompt_ids,
+                        max_new,
+                        backend,
+                        &thermal_root,
+                        gpu_clk_file.as_deref(),
+                        label,
+                        cat,
                     ));
                 }
                 unsafe { aegon_session_destroy(base_s) };
@@ -2666,10 +3214,32 @@ fn run_real_4cat_abi_bench(
                 let spec_s = create_draft_session(model, &spec_opts, &draft_dir, backend, label);
                 for ((cat, prompt_ids), p) in cases.iter().zip(&base_results) {
                     cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
-                    let d = run_draft_category(spec_s, prompt_ids, max_new, backend, &thermal_root, label, cat);
+                    let d = run_draft_category(
+                        spec_s,
+                        prompt_ids,
+                        max_new,
+                        backend,
+                        drafter_kind,
+                        &thermal_root,
+                        gpu_clk_file.as_deref(),
+                        label,
+                        cat,
+                    );
                     let first_diff = p.toks.iter().zip(&d.toks).position(|(a, b)| a != b);
                     let line = format_pair_jsonl(
-                        &tag, "pair", backend, cat, 1, "plain_first", max_new, Some(p), Some(&d), first_diff, &dsp_mem,
+                        &tag,
+                        "pair",
+                        backend,
+                        cat,
+                        1,
+                        "plain_first",
+                        max_new,
+                        Some(p),
+                        None,
+                        Some(&d),
+                        first_diff,
+                        None,
+                        &dsp_mem,
                     );
                     emit_jsonl(jsonl_path.as_deref(), &line);
                     let status_tag = if let Some(pos) = first_diff {
@@ -2717,38 +3287,153 @@ fn run_real_4cat_abi_bench(
                 unsafe { aegon_session_destroy(spec_s) };
             }
             BenchArmMode::Both => {
+                let mut shared_base: *mut AegonSession = std::ptr::null_mut();
+                let mut shared_ngram: *mut AegonSession = std::ptr::null_mut();
+                let mut shared_spec: *mut AegonSession = std::ptr::null_mut();
+                if !fresh_session {
+                    assert_eq!(
+                        unsafe { aegon_session_create(model, &base_opts, &mut shared_base) },
+                        AegonStatus::Ok
+                    );
+                    if include_ngram {
+                        assert_eq!(
+                            unsafe { aegon_session_create(model, &spec_opts, &mut shared_ngram) },
+                            AegonStatus::Ok
+                        );
+                    }
+                    shared_spec = create_draft_session(model, &spec_opts, &draft_dir, backend, label);
+                }
                 for rep in 1..=repeats {
-                    let draft_first = alternating && (rep % 2 == 0);
-                    let order = if draft_first { "draft_first" } else { "plain_first" };
-                    for (cat, prompt_ids) in &cases {
-                        let (p, d) = if draft_first {
+                    for (cat_idx, (cat, prompt_ids)) in cases.iter().enumerate() {
+                        let draft_first = alternating && (((rep - 1) + cat_idx) % 2 == 1);
+                        let order = if draft_first { "draft_first" } else { "plain_first" };
+                        let run_p = || {
                             cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
-                            let spec_s = create_draft_session(model, &spec_opts, &draft_dir, backend, label);
-                            let d = run_draft_category(spec_s, prompt_ids, max_new, backend, &thermal_root, label, cat);
-                            unsafe { aegon_session_destroy(spec_s) };
+                            if fresh_session {
+                                let mut s: *mut AegonSession = std::ptr::null_mut();
+                                assert_eq!(
+                                    unsafe { aegon_session_create(model, &base_opts, &mut s) },
+                                    AegonStatus::Ok
+                                );
+                                let out = run_plain_category(
+                                    s,
+                                    prompt_ids,
+                                    max_new,
+                                    backend,
+                                    &thermal_root,
+                                    gpu_clk_file.as_deref(),
+                                    label,
+                                    cat,
+                                );
+                                unsafe { aegon_session_destroy(s) };
+                                out
+                            } else {
+                                run_plain_category(
+                                    shared_base,
+                                    prompt_ids,
+                                    max_new,
+                                    backend,
+                                    &thermal_root,
+                                    gpu_clk_file.as_deref(),
+                                    label,
+                                    cat,
+                                )
+                            }
+                        };
+                        let run_n = || {
+                            cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
+                            if fresh_session {
+                                let mut s: *mut AegonSession = std::ptr::null_mut();
+                                assert_eq!(
+                                    unsafe { aegon_session_create(model, &spec_opts, &mut s) },
+                                    AegonStatus::Ok
+                                );
+                                let out = run_ngram_category(
+                                    s,
+                                    prompt_ids,
+                                    max_new,
+                                    backend,
+                                    &thermal_root,
+                                    gpu_clk_file.as_deref(),
+                                    label,
+                                    cat,
+                                );
+                                unsafe { aegon_session_destroy(s) };
+                                out
+                            } else {
+                                run_ngram_category(
+                                    shared_ngram,
+                                    prompt_ids,
+                                    max_new,
+                                    backend,
+                                    &thermal_root,
+                                    gpu_clk_file.as_deref(),
+                                    label,
+                                    cat,
+                                )
+                            }
+                        };
+                        let run_d = || {
+                            cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
+                            if fresh_session {
+                                let s = create_draft_session(model, &spec_opts, &draft_dir, backend, label);
+                                let out = run_draft_category(
+                                    s,
+                                    prompt_ids,
+                                    max_new,
+                                    backend,
+                                    drafter_kind,
+                                    &thermal_root,
+                                    gpu_clk_file.as_deref(),
+                                    label,
+                                    cat,
+                                );
+                                unsafe { aegon_session_destroy(s) };
+                                out
+                            } else {
+                                run_draft_category(
+                                    shared_spec,
+                                    prompt_ids,
+                                    max_new,
+                                    backend,
+                                    drafter_kind,
+                                    &thermal_root,
+                                    gpu_clk_file.as_deref(),
+                                    label,
+                                    cat,
+                                )
+                            }
+                        };
 
-                            cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
-                            let mut base_s: *mut AegonSession = std::ptr::null_mut();
-                            assert_eq!(unsafe { aegon_session_create(model, &base_opts, &mut base_s) }, AegonStatus::Ok);
-                            let p = run_plain_category(base_s, prompt_ids, max_new, backend, &thermal_root, label, cat);
-                            unsafe { aegon_session_destroy(base_s) };
-                            (p, d)
+                        let (p, n, d) = if draft_first {
+                            let d = run_d();
+                            let n = include_ngram.then(run_n);
+                            let p = run_p();
+                            (p, n, d)
                         } else {
-                            cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
-                            let mut base_s: *mut AegonSession = std::ptr::null_mut();
-                            assert_eq!(unsafe { aegon_session_create(model, &base_opts, &mut base_s) }, AegonStatus::Ok);
-                            let p = run_plain_category(base_s, prompt_ids, max_new, backend, &thermal_root, label, cat);
-                            unsafe { aegon_session_destroy(base_s) };
-
-                            cooldown_between_arms(&thermal_root, cooldown_min_s, cooldown_max_s, cooldown_target_mc);
-                            let spec_s = create_draft_session(model, &spec_opts, &draft_dir, backend, label);
-                            let d = run_draft_category(spec_s, prompt_ids, max_new, backend, &thermal_root, label, cat);
-                            unsafe { aegon_session_destroy(spec_s) };
-                            (p, d)
+                            let p = run_p();
+                            let n = include_ngram.then(run_n);
+                            let d = run_d();
+                            (p, n, d)
                         };
                         let first_diff = p.toks.iter().zip(&d.toks).position(|(a, b)| a != b);
+                        let ng_diff = n
+                            .as_ref()
+                            .and_then(|no| p.toks.iter().zip(&no.toks).position(|(a, b)| a != b));
                         let line = format_pair_jsonl(
-                            &tag, "pair", backend, cat, rep, order, max_new, Some(&p), Some(&d), first_diff, &dsp_mem,
+                            &tag,
+                            "pair",
+                            backend,
+                            cat,
+                            rep,
+                            order,
+                            max_new,
+                            Some(&p),
+                            n.as_ref(),
+                            Some(&d),
+                            first_diff,
+                            ng_diff,
+                            &dsp_mem,
                         );
                         emit_jsonl(jsonl_path.as_deref(), &line);
                         if let Some(pos) = first_diff {
@@ -2759,10 +3444,51 @@ fn run_real_4cat_abi_bench(
                             eprintln!("{msg}");
                             mismatches.push(msg);
                         }
+                        if let (Some(no), Some(pos)) = (n.as_ref(), ng_diff) {
+                            let msg = format!(
+                                "[{label}/{cat}/r{rep}] ngram-only mismatch at pos {pos}: base={} ngram={}",
+                                p.toks[pos], no.toks[pos]
+                            );
+                            eprintln!("{msg}");
+                            mismatches.push(msg);
+                        }
+                    }
+                }
+                if !fresh_session {
+                    unsafe {
+                        aegon_session_destroy(shared_spec);
+                        if !shared_ngram.is_null() {
+                            aegon_session_destroy(shared_ngram);
+                        }
+                        aegon_session_destroy(shared_base);
                     }
                 }
             }
         }
+    }
+
+    if run_tails {
+        let tail_tok: usize = std::env::var("AEGON_DFLASH_TAIL_TOKENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        run_tail_lengths_check(
+            model,
+            &base_opts,
+            &spec_opts,
+            &draft_dir,
+            chat,
+            backend,
+            drafter_kind,
+            tail_tok,
+            &thermal_root,
+            gpu_clk_file.as_deref(),
+            &dsp_mem,
+            jsonl_path.as_deref(),
+            &tag,
+            label,
+            &mut mismatches,
+        );
     }
 
     if run_multiturn {
@@ -2799,8 +3525,10 @@ fn run_real_4cat_abi_bench(
             &draft_dir,
             chat,
             backend,
+            drafter_kind,
             rs_tok,
             &thermal_root,
+            gpu_clk_file.as_deref(),
             &dsp_mem,
             jsonl_path.as_deref(),
             &tag,
