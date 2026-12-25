@@ -34,7 +34,7 @@ Hardware quirks, ordering rules, and non-obvious invariants that are not enforce
 
 ## Hexagon host side
 
-- `crates/aegon-hexagon/src/fastrpc.rs` (`FAST_RPC_DSP_DIR`) and `crates/aegon-probe/src/fastrpc.rs` (`PROBE_DSP_DIR`): Set `ADSP_LIBRARY_PATH` and `DSP_LIBRARY_PATH` at most once per process via `OnceLock` before `dlopen` of `libcdsprpc.so`; POSIX `setenv` is not thread-safe against concurrent `getenv` calls inside `libcdsprpc.so`, and the library reads those variables when locating unsigned DSP skeletons.
+- `crates/aegon-hexagon/src/fastrpc.rs` (`FAST_RPC_DSP_DIR`) and `crates/aegon-probe/src/fastrpc.rs` (`PROBE_DSP_DIR`): Set `ADSP_LIBRARY_PATH` and `DSP_LIBRARY_PATH` at most once per process via `OnceLock` before `dlopen` of `libcdsprpc.so`; POSIX `setenv` is not thread-safe against concurrent `getenv` calls inside `libcdsprpc.so`, and the library reads those variables when locating unsigned DSP skeletons. Apps sharing the NPU with another FastRPC/QNN runtime must include both skeleton directories in `ADSP_LIBRARY_PATH` / `DSP_LIBRARY_PATH` before either runtime initializes `libcdsprpc.so`.
 - `crates/aegon-hexagon/src/fastrpc.rs` (`FastRpc::map_static`): Passes `flags = 0` to `remote_mem_map` specifically for `REMOTE_MAP_MEM_STATIC` (writeback cached).
 - `crates/aegon-hexagon/src/lib.rs` (`rmsnorm_exact`): Computes `1.0f32 / (ss / n + eps).sqrt()` rather than `powf(-0.5)` so host RMSNorm matches `dsp_rmsnorm_exact` in `dsp/aegon_dsp/skel_dense_step.inc` bit-for-bit; the two formulas differ in the last bit on about a quarter of inputs and can flip near-tied greedy tokens.
 - `crates/aegon-hexagon/src/qwen35_dsp.rs` (`HEXAGON_DENSE_MAPPED_RPCMEM_BYTES`, `HEXAGON_MAX_MAPPED_RPCMEM_BYTES`): Dense models use the 3084 MiB window (measured on S24 Ultra with 3017 MiB statically mapped plus a 64 MiB dynamic verify reserve inside the 32-bit CDSP SMMU VA space), while MoE backends size their expert cache from the smaller 2355 MiB `HEXAGON_MAX_MAPPED_RPCMEM_BYTES` so they do not pin excess RAM.
@@ -141,5 +141,4 @@ Hardware quirks, ordering rules, and non-obvious invariants that are not enforce
 ## Website
 
 - `site/index.html`: Keep `<meta name="color-scheme" content="dark light">` and `<meta name="darkreader-lock">` so Dark Reader and forced dark modes do not recolour the site's custom dark and light themes.
-- `site/js/ripple.js` (`tick`): Clamp elapsed time with `Math.max(0, Math.min(50, now - last))` because `requestAnimationFrame` can stamp the first frame after a pause slightly earlier than `last`.
 - `site/tools/check.mjs`: Intentionally skips fetching the external GitHub source link because the repository may be private; calls `waitForLoadState("networkidle")` before `page.reload()` so reloading does not cancel light-mode backdrop SVG fetches mid-request.
