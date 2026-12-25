@@ -53,6 +53,7 @@ mod hf_tensors;
 mod hf_dense;
 mod dory2;
 mod from_safetensors;
+mod trunk_gptq;
 
 pub use options::*;
 pub use report::*;
@@ -70,6 +71,7 @@ use hf_tensors::*;
 use hf_dense::*;
 use dory2::*;
 use from_safetensors::*;
+use trunk_gptq::*;
 
 pub fn pack_file(
     input: &Path,
@@ -149,3 +151,9 @@ pub fn pack_file_with_vision(
 mod tests;
 #[cfg(test)]
 mod dory2_tests;
+#[cfg(test)]
+mod tests_trunk_gptq_dense;
+#[cfg(test)]
+mod tests_trunk_gptq_qwen35;
+#[cfg(test)]
+mod tests_trunk_gptq_gemma4;

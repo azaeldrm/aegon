@@ -1503,6 +1503,8 @@ pub struct TrunkHessMeta {
     pub attn_o_cols: usize,
     pub dense_inter: usize,
     pub shared_inter: usize,
+    pub arch: String,
+    pub extra: std::collections::BTreeMap<String, String>,
 }
 
 impl TrunkHessMeta {
@@ -1521,6 +1523,8 @@ impl TrunkHessMeta {
         let mut attn_o_cols: Option<usize> = None;
         let mut dense_inter: Option<usize> = None;
         let mut shared_inter: Option<usize> = None;
+        let mut arch = String::from("gqa_dense");
+        let mut extra = std::collections::BTreeMap::new();
 
         for (lineno, raw) in text.lines().enumerate() {
             let line = raw.trim();
@@ -1557,7 +1561,10 @@ impl TrunkHessMeta {
                 "attn_o_cols" => attn_o_cols = Some(parse_u("attn_o_cols")?),
                 "dense_inter" => dense_inter = Some(parse_u("dense_inter")?),
                 "shared_inter" => shared_inter = Some(parse_u("shared_inter")?),
-                _ => {}
+                "arch" => arch = v.to_string(),
+                _ => {
+                    extra.insert(k.to_string(), v.to_string());
+                }
             }
         }
 
@@ -1579,11 +1586,22 @@ impl TrunkHessMeta {
         let layers = layers.ok_or_else(|| format!("{}: missing layers", meta_path.display()))?;
         let first_moe_layer = first_moe_layer.unwrap_or(layers);
         let hidden = hidden.ok_or_else(|| format!("{}: missing hidden", meta_path.display()))?;
-        let attn_o_cols =
-            attn_o_cols.ok_or_else(|| format!("{}: missing attn_o_cols", meta_path.display()))?;
+        if !matches!(arch.as_str(), "gqa_dense" | "qwen35" | "gemma4") {
+            return Err(format!(
+                "{}: unsupported trunk_hess arch '{arch}' (expected gqa_dense, qwen35, or gemma4)",
+                meta_path.display()
+            ));
+        }
+        let attn_o_cols = match (attn_o_cols, arch.as_str()) {
+            (Some(v), _) => v,
+            (None, "gqa_dense") => {
+                return Err(format!("{}: missing attn_o_cols", meta_path.display()));
+            }
+            (None, _) => 0,
+        };
         let dense_inter = dense_inter.unwrap_or(0);
         let shared_inter = shared_inter.unwrap_or(0);
-        if tokens == 0 || layers == 0 || hidden == 0 || attn_o_cols == 0 {
+        if tokens == 0 || layers == 0 || hidden == 0 || (arch == "gqa_dense" && attn_o_cols == 0) {
             return Err(format!("{}: zero dimension/tokens in trunk_hess meta", meta_path.display()));
         }
         Ok(Self {
@@ -1598,7 +1616,35 @@ impl TrunkHessMeta {
             attn_o_cols,
             dense_inter,
             shared_inter,
+            arch,
+            extra,
         })
+    }
+
+    pub fn extra_usize(&self, key: &str) -> Result<Option<usize>, String> {
+        match self.extra.get(key) {
+            None => Ok(None),
+            Some(v) => v
+                .parse::<usize>()
+                .map(Some)
+                .map_err(|_| format!("trunk_hess meta: invalid {key}='{v}'")),
+        }
+    }
+
+    pub fn validate_arch(&self, arch: &str, num_layers: usize, hidden: usize) -> Result<(), String> {
+        if self.arch != arch {
+            return Err(format!("trunk_hess arch '{}' != model arch '{arch}'", self.arch));
+        }
+        if self.layers != num_layers {
+            return Err(format!(
+                "trunk_hess layers {} != model layers {num_layers}",
+                self.layers
+            ));
+        }
+        if self.hidden != hidden {
+            return Err(format!("trunk_hess hidden {} != model hidden {hidden}", self.hidden));
+        }
+        Ok(())
     }
 
     pub fn validate_gqa_dense(
@@ -1610,6 +1656,9 @@ impl TrunkHessMeta {
         dense_inter: usize,
         shared_inter: usize,
     ) -> Result<(), String> {
+        if self.arch != "gqa_dense" {
+            return Err(format!("trunk_hess arch '{}' != model arch 'gqa_dense'", self.arch));
+        }
         if self.layers != num_layers {
             return Err(format!(
                 "trunk_hess layers {} != model layers {num_layers}",
@@ -1688,6 +1737,9 @@ impl TrunkHessDir {
     }
     pub fn lm_head_in_path(&self) -> PathBuf {
         self.dir.join("lm_head_in.triu.f64")
+    }
+    pub fn layer_path(&self, layer: usize, key: &str) -> PathBuf {
+        self.dir.join(format!("layer{layer:02}.{key}.triu.f64"))
     }
 
     pub fn load_hinv_chol_with_mult(
