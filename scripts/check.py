@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 BINDING = "bindings/expo-aegon"
+FLUTTER_BINDING = "bindings/flutter/aegon_flutter"
 SETUP_LINTERS = "./scripts/setup-linters.sh"
 KTLINT_BIN = ".toolchain/ktlint/ktlint"
 ESLINT_BIN = f"{BINDING}/node_modules/eslint/bin/eslint.js"
@@ -21,12 +22,14 @@ HELP_TEXT = """The one command that checks the repository. Runs every step, then
 
     ./scripts/check.py --policy-only   repository invariants alone (about a second)
     ./scripts/check.py [--quick]       policy, model catalog, ruff, ktlint, eslint, script tests, Expo typecheck,
-                                       site benchmark rows, clippy, Rust tests (test-all.py --quick)
+                                       Flutter analyze/test (when flutter is on PATH), site benchmark rows,
+                                       clippy, Rust tests (test-all.py --quick)
     ./scripts/check.py --full          the same with test-all.py --full: the gate before a merge
 
 Run ./scripts/setup-linters.sh once to install ruff, ktlint, eslint and clippy. --include-site
-adds the website's browser check. The Rust tests use both GPUs: look at nvidia-smi first, and
-give worktrees their own CARGO_TARGET_DIR. The Android build is separate (scripts/build-apk.sh).
+adds the website's browser check. Flutter analyze and test run only when flutter is on PATH.
+The Rust tests use both GPUs: look at nvidia-smi first, and give worktrees their own
+CARGO_TARGET_DIR. The Android build is separate (scripts/build-apk.sh).
 """
 
 
@@ -36,6 +39,7 @@ class Step(NamedTuple):
     needs: str | None = None
     hint: str = ""
     probe: list[str] | None = None
+    cwd: str | None = None
 
 
 def build_env() -> dict[str, str]:
@@ -59,7 +63,7 @@ def resolve_cmd(cmd: list[str], env: dict[str, str]) -> list[str] | None:
     return [found, *cmd[1:]] if found else None
 
 
-def steps(mode: str, include_site: bool) -> list[Step]:
+def steps(mode: str, include_site: bool, has_flutter: bool = False) -> list[Step]:
     policy = Step("repo policy", [sys.executable, "scripts/repo_policy.py"])
     site = Step("site browser check", ["node", "site/tools/check.mjs"])
     if mode == "policy-only":
@@ -79,7 +83,10 @@ def steps(mode: str, include_site: bool) -> list[Step]:
                 "apps/aegon-bench/**/*.kts",
                 "bindings/expo-aegon/android/**/*.kt",
                 "bindings/expo-aegon/android/**/*.kts",
+                f"{FLUTTER_BINDING}/**/*.kt",
+                f"{FLUTTER_BINDING}/**/*.kts",
                 "!**/build/**",
+                "!**/.dart_tool/**",
             ],
             needs=KTLINT_BIN,
             hint=SETUP_LINTERS,
@@ -106,6 +113,13 @@ def steps(mode: str, include_site: bool) -> list[Step]:
             needs=f"{BINDING}/node_modules",
             hint=SETUP_LINTERS,
         ),
+    ]
+    if has_flutter:
+        todo += [
+            Step("Flutter analyze", ["flutter", "analyze"], cwd=FLUTTER_BINDING),
+            Step("Flutter test", ["flutter", "test"], cwd=FLUTTER_BINDING),
+        ]
+    todo += [
         Step("site benchmark rows", ["node", "site/tools/benchmarks.mjs", "--check"]),
         Step(
             "clippy",
@@ -123,6 +137,7 @@ def run(step: Step) -> bool:
         print(f"{step.needs} is missing. Run: {step.hint}")
         return False
     env = build_env()
+    workdir = ROOT / step.cwd if step.cwd else ROOT
     resolved = resolve_cmd(step.cmd, env)
     if resolved is None:
         suffix = f". Run: {step.hint}" if step.hint else ""
@@ -132,7 +147,7 @@ def run(step: Step) -> bool:
         probe_cmd = resolve_cmd(step.probe, env)
         if probe_cmd is None or subprocess.run(
             probe_cmd,
-            cwd=ROOT,
+            cwd=workdir,
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -141,7 +156,7 @@ def run(step: Step) -> bool:
             print(f"{step.name} is not installed{suffix}")
             return False
     try:
-        return subprocess.run(resolved, cwd=ROOT, env=env).returncode == 0
+        return subprocess.run(resolved, cwd=workdir, env=env).returncode == 0
     except FileNotFoundError:
         suffix = f". Run: {step.hint}" if step.hint else ""
         print(f"{step.cmd[0]} is not installed{suffix}")
@@ -161,7 +176,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.set_defaults(mode="quick")
     args = parser.parse_args(argv)
 
-    todo = steps(args.mode, args.include_site)
+    has_flutter = shutil.which("flutter", path=build_env()["PATH"]) is not None
+    todo = steps(args.mode, args.include_site, has_flutter=has_flutter)
     failed = []
     for step in todo:
         print(f"\n━━ {step.name} ━━", flush=True)
@@ -170,8 +186,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{'ok' if ok else 'FAILED'}: {step.name} ({time.monotonic() - start:.0f}s)", flush=True)
         if not ok:
             failed.append(step.name)
+    not_run = []
+    if args.mode != "policy-only" and not has_flutter:
+        not_run.append("Flutter analyze, Flutter test (flutter is not on PATH)")
     if not args.include_site:
-        print("\nNot run: site browser check (--include-site)")
+        not_run.append("site browser check (--include-site)")
+    if not_run:
+        print("\nNot run: " + "; ".join(not_run))
     if failed:
         print(f"\nCheck failed: {', '.join(failed)} ({len(failed)} of {len(todo)} steps).")
         return 1

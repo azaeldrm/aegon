@@ -402,6 +402,7 @@ API_DOC_ROOTS = (
     ("android/aegon-sdk/aegon-android/src/main/", ".kt", "kotlin"),
     ("bindings/expo-aegon/src/", ".ts", "typescript"),
     ("bindings/expo-aegon/android/src/main/", ".kt", "kotlin"),
+    ("bindings/flutter/aegon_flutter/lib/", ".dart", "dart"),
 )
 DOC_MAX_LINES = 5
 DOC_HEADER_MAX_LINES = 12
@@ -411,7 +412,7 @@ RUST_ATTRIBUTE = re.compile(r"\s*#!?\[")
 RUST_DOC_ATTRIBUTE = re.compile(r"#!?\s*\[\s*doc\s*=")
 STALE_DOC = (
     (re.compile(r"\b(?:TODO|FIXME|HACK|XXX)\b"), "work marker"),
-    (re.compile(r"\blines?\s+\d+|#L\d+|\.(?:rs|kt|ts|c|h|cpp|inc|comp|py):\d+", re.I), "line number"),
+    (re.compile(r"\blines?\s+\d+|#L\d+|\.(?:rs|kt|ts|dart|c|h|cpp|inc|comp|py):\d+", re.I), "line number"),
     (re.compile(r"\b(?:tok(?:ens?)?|[KMGT]i?B|[KMGT]bit)\s*/\s*s(?:ec(?:ond)?)?\b", re.I), "benchmark figure"),
     (re.compile(r"\d\s*(?:ms|us|\u00b5s|\u03bcs|ns)\b"), "timing figure"),
     (re.compile(r"\b20\d\d-"), "calendar date"),
@@ -515,13 +516,80 @@ API_CONTAINER = {
     "c": re.compile(r"\b(?:struct|enum|union)\b|\bextern\b"),
     "kotlin": re.compile(r"\b(?:class|interface|object)\b"),
     "typescript": re.compile(r"^\s*export\b|^\s*(?:readonly\s+)?\w+\??\s*:\s*$"),
+    "dart": re.compile(r"\b(?:class|mixin|enum|extension)\b"),
 }
+
+DART_KEYWORDS = frozenset({
+    "assert", "break", "case", "catch", "continue", "default", "do", "else", "finally", "for", "if",
+    "import", "in", "part", "rethrow", "return", "super", "switch", "this", "throw", "try", "while", "with", "yield",
+})
+DART_TYPE_DECL = re.compile(
+    r"^(?:(?:abstract|base|interface|final|sealed|mixin)\s+)*(?:class|mixin|enum|typedef)\s+([A-Za-z_$]\w*)\b"
+)
+DART_EXT_DECL = re.compile(r"^extension\s+(?:type\s+(?:const\s+)?)?([A-Za-z_$]\w*)\b")
+DART_CTOR_DECL = re.compile(r"^(?:(?:const|factory|external)\s+)*([A-Za-z_$]\w*)(?:\.([A-Za-z_$]\w*))?\s*\(")
+DART_OP_DECL = re.compile(r"\boperator\s*(?:==|!=|<=|>=|<<|>>>|>>|~/|\[\]=|\[\]|[+\-*/%&|^~<>])\s*\(")
+DART_FN_TYPE = re.compile(r"\bFunction\s*(?:<[^<>]*>)?\s*\([^()]*\)\??")
+DART_TRAILING_GENERIC = re.compile(r"<[^<>]*>\s*$")
+DART_LIBRARY = re.compile(r"^\s*library\b")
+ANNOTATION = re.compile(r"\s*@[\w.:]+(?:\([^()]*(?:\([^()]*\)[^()]*)*\))?\s*")
+
+
+def _dart_decl_name(declaration: str) -> str | None:
+    s = declaration.strip()
+    while m := ANNOTATION.match(s):
+        s = s[m.end() :]
+    if not s:
+        return None
+    if m := DART_TYPE_DECL.match(s):
+        return m[1]
+    if re.match(r"^extension\b", s):
+        if re.match(r"^extension\s+on\b", s):
+            return "_"
+        m = DART_EXT_DECL.match(s)
+        return m[1] if m else None
+    if re.match(r"^export\b", s):
+        return "export"
+    if DART_OP_DECL.search(s):
+        return "operator"
+    if m := DART_CTOR_DECL.match(s):
+        if m[1] in DART_KEYWORDS:
+            return None
+        if m[2] is not None:
+            return m[2] if m[2].startswith("_") else m[1]
+        return m[1]
+    head = s
+    while (reduced := DART_FN_TYPE.sub(" ", head)) != head:
+        head = reduced
+    head = re.sub(r"^\([^()]*\)\??\s+", "", head)
+    depth, end = 0, len(head)
+    for i, ch in enumerate(head):
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth:
+            depth -= 1
+        elif depth == 0 and ch in "={;,(":
+            end = i
+            break
+    if end == len(head):
+        return None
+    prefix = head[:end].strip()
+    while (reduced := DART_TRAILING_GENERIC.sub("", prefix)) != prefix:
+        prefix = reduced
+    first = re.match(r"([A-Za-z_$]\w*)\b", prefix)
+    if not first or first[1] in DART_KEYWORDS:
+        return None
+    m = re.search(r"([A-Za-z_$]\w*)$", prefix)
+    return m[1] if m else None
 
 
 KOTLIN_KEYWORD = re.compile(r"\b(?:class|interface|object|fun|val|var|typealias|constructor)\b")
 
 
 def is_hidden(language: str, declaration: str) -> bool:
+    if language == "dart":
+        name = _dart_decl_name(declaration)
+        return name is not None and name.startswith("_")
     modifiers = KOTLIN_KEYWORD.split(declaration, maxsplit=1)[0] if language == "kotlin" else declaration
     return bool(API_HIDDEN[language].search(modifiers))
 
@@ -539,7 +607,13 @@ def open_containers(bare: str, pos: int) -> list[str]:
 
 
 def api_doc_violations(language: str, block: Comment, code: str, bare: str) -> list[str]:
-    if not block.text.startswith("/**"):
+    if language == "dart":
+        if not all(
+            ln.lstrip().startswith("///") and not ln.lstrip().startswith("////")
+            for ln in block.text.split("\n")
+        ):
+            return ["use /// for public API docs; other comments are forbidden"]
+    elif not block.text.startswith("/**"):
         return ["use /** */ for public API docs; other comments are forbidden"]
     if not block.own_line:
         return ["a trailing doc comment is not attached to a declaration"]
@@ -547,21 +621,26 @@ def api_doc_violations(language: str, block: Comment, code: str, bare: str) -> l
     if not comment_words(block.text):
         bad.append("API doc is empty")
     count = block.last_line - block.line + 1
-    if not code[: block.start].strip():
+    skipped, first_line = following_code(bare, block.end)
+    if not code[: block.start].strip() and (
+        language != "dart" or (skipped == 0 and bool(DART_LIBRARY.match(first_line)))
+    ):
         if count > DOC_HEADER_MAX_LINES:
             bad.append(f"file header is {count} lines (max {DOC_HEADER_MAX_LINES})")
         return bad
     if count > DOC_MAX_LINES:
         bad.append(f"API doc is {count} lines (max {DOC_MAX_LINES})")
-    skipped, line = following_code(bare, block.end)
-    if skipped:
+    if skipped or not first_line.strip():
         return [*bad, "API doc is not directly above a declaration"]
     rest = bare[bare.find("\n", block.end) + 1 :]
-    while m := re.match(r"\s*@[\w.:]+(?:\([^()]*(?:\([^()]*\)[^()]*)*\))?\s*", rest):
+    while m := ANNOTATION.match(rest):
         rest = rest[m.end() :]
     line = rest.split("\n", 1)[0]
     if is_hidden(language, line):
         bad.append("API doc on a declaration that is not public")
+    elif language == "dart":
+        if _dart_decl_name(line) is None:
+            bad.append("API doc is not directly above a declaration")
     elif not API_DECLARATION[language].match(line):
         bad.append("API doc is not directly above a declaration")
     for opener in open_containers(bare, block.start):
@@ -642,7 +721,7 @@ DESCRIPTIONS: dict[str, str] = {
     "ignore-files": ".gitignore covers build output, matches no tracked file, and .ignore hides only noise.",
     "agent-files": "AGENTS.md is the only agent instruction file, and the repository has no symlinks.",
     "gradle-no-stop": "No tracked script or workflow stops the Gradle daemon (pass --no-daemon instead).",
-    "catalog": "models.json is valid, agrees with publish-hf.py, and its generated Kotlin and TypeScript are current.",
+    "catalog": "models.json is valid, agrees with publish-hf.py, and its generated Kotlin, TypeScript and Dart are current.",
     "comments": "Code has no comments or docstrings; public API docs are short, attached and cannot go stale.",
 }
 

@@ -15,7 +15,7 @@ import repo_policy as policy
 
 REAL = gen.reader_for(gen.ROOT)
 CATALOG = json.loads(REAL(gen.CATALOG) or "")
-OUTPUTS = (gen.SDK_KOTLIN, gen.EXPO_TS, gen.BENCH_KOTLIN)
+OUTPUTS = (gen.SDK_KOTLIN, gen.EXPO_TS, gen.FLUTTER_DART, gen.BENCH_KOTLIN)
 
 
 def find(data, model_id):
@@ -50,6 +50,7 @@ class RealCatalog(CatalogTest):
             self.assertNotIn(model["fileName"], REAL(gen.BENCH_KOTLIN))
             self.assertIn(model["fileName"], REAL(gen.SDK_KOTLIN))
             self.assertIn(model["fileName"], REAL(gen.EXPO_TS))
+            self.assertIn(model["fileName"], REAL(gen.FLUTTER_DART))
 
     def test_no_output_mentions_the_retired_hybrid_backend(self):
         for path in (gen.CATALOG, *OUTPUTS):
@@ -203,11 +204,19 @@ class GeneratedFiles(CatalogTest):
     def test_strings_are_escaped(self):
         self.assertEqual(gen.kotlin_literal('a$b"c'), '"a\\$b\\"c"')
         self.assertEqual(gen.typescript_literal("it's \"x\""), "'it\\'s \"x\"'")
+        self.assertEqual(gen.dart_literal('a$b\'c\\d"e'), "'a\\$b\\'c\\\\d\"e'")
+
+    def test_long_dart_values_wrap_like_dart_format(self):
+        fits, wraps = "a" * 70, "a" * 71
+        self.assertEqual(gen.dart_fields({"url": fits}, ("url",), 2), [f"  url: '{fits}',"])
+        self.assertEqual(gen.dart_fields({"url": wraps}, ("url",), 2), ["  url:", f"      '{wraps}',"])
 
     def test_repo_policy_catches_a_hand_edit(self):
-        text = REAL(gen.EXPO_TS).replace("tier: 'S'", "tier: 'M'", 1)
-        found = policy.CHECKS["catalog"](policy.Repo(policy.ROOT, {gen.EXPO_TS: text.encode()}))
-        self.assertEqual(found, [f"{gen.EXPO_TS}: out of date. Run ./scripts/gen_catalog.py"])
+        for path in (gen.EXPO_TS, gen.FLUTTER_DART):
+            with self.subTest(path):
+                text = REAL(path).replace("tier: 'S'", "tier: 'M'", 1)
+                found = policy.CHECKS["catalog"](policy.Repo(policy.ROOT, {path: text.encode()}))
+                self.assertEqual(found, [f"{path}: out of date. Run ./scripts/gen_catalog.py"])
 
 
 class CommandLine(CatalogTest):
