@@ -31,6 +31,8 @@
 #define DFLASH_PATH_HEAD_HMX         (1u << 6)
 #define DFLASH_PATH_HEAD_HVX         (1u << 7)
 #define DFLASH_PATH_UDMA             (1u << 8)
+#define DFLASH_PATH_HMX_UDMA         (1u << 9)
+#define DFLASH_PATH_UDMA_TRIPPED     (1u << 10)
 #define DFLASH_STATS_LEN             16u
 #define DFLASH_HMX_MIN_B             5u
 #define DFLASH_HEAD_V_CHUNK          8192u
@@ -254,6 +256,7 @@ static void dflash_mat_q4(
     const uint8_t *qs, const uint16_t *sc, uint32_t striped,
     const float *x_f32, uint32_t rows, uint32_t cols, uint32_t batch, float *out,
     uint32_t allow_hmx, uint32_t hmx_min_b, uint32_t act_prepared,
+    uint32_t use_hmx_udma,
     uint32_t path_hmx_bit, uint32_t path_hvx_bit,
     uint32_t *hmx_ran, uint32_t *hmx_fb
 ) {
@@ -264,9 +267,14 @@ static void dflash_mat_q4(
             hmx_prepare_act_f32(x_f32, batch, cols);
             if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - t0;
         }
-        if (dispatch_q4_hmx_gemm_b(qs, sc, rows, cols, batch, out, striped)) {
+        uint32_t udma_active = (use_hmx_udma && hmx_udma_hw_ready() && cols <= HMX_UDMA_GEMM_MAX_COLS) ? 1u : 0u;
+        int ok = use_hmx_udma
+            ? dispatch_q4_hmx_gemm_b_udma(qs, sc, rows, cols, batch, out, striped)
+            : dispatch_q4_hmx_gemm_b(qs, sc, rows, cols, batch, out, striped);
+        if (ok) {
             (*hmx_ran)++;
             g_dflash_prof.path_mask |= path_hmx_bit;
+            if (udma_active) g_dflash_prof.path_mask |= DFLASH_PATH_HMX_UDMA;
             return;
         }
         if (!hmx_is_ready()) {
@@ -294,7 +302,7 @@ static void dflash_qkv_q4(
     const uint8_t *v_qs, const uint16_t *v_sc,
     const float *x_f32, uint32_t q_dim, uint32_t kv_dim, uint32_t hs, uint32_t batch,
     float *q_out, float *k_out, float *v_out,
-    uint32_t allow_hmx, uint32_t hmx_min_b,
+    uint32_t allow_hmx, uint32_t hmx_min_b, uint32_t use_hmx_udma,
     uint32_t *hmx_ran, uint32_t *hmx_fb
 ) {
     uint32_t prof = g_dflash_prof.enabled;
@@ -304,12 +312,23 @@ static void dflash_qkv_q4(
         uint64_t t0 = prof ? read_utimer() : 0u;
         hmx_prepare_act_f32(x_f32, batch, hs);
         if (prof) g_dflash_prof.act_pack_ticks += read_utimer() - t0;
-        if (dispatch_q4_hmx_gemm_b(q_qs, q_sc, q_dim, hs, batch, q_out, 1u)) {
+        uint32_t udma_active = (use_hmx_udma && hmx_udma_hw_ready() && hs <= HMX_UDMA_GEMM_MAX_COLS) ? 1u : 0u;
+        int ok_q = use_hmx_udma
+            ? dispatch_q4_hmx_gemm_b_udma(q_qs, q_sc, q_dim, hs, batch, q_out, 1u)
+            : dispatch_q4_hmx_gemm_b(q_qs, q_sc, q_dim, hs, batch, q_out, 1u);
+        if (ok_q) {
             (*hmx_ran)++;
             g_dflash_prof.path_mask |= DFLASH_PATH_PROJ_HMX;
-            if (dispatch_q4_hmx_gemm_b(k_qs, k_sc, kv_dim, hs, batch, k_out, 1u)) {
+            if (udma_active) g_dflash_prof.path_mask |= DFLASH_PATH_HMX_UDMA;
+            int ok_k = use_hmx_udma
+                ? dispatch_q4_hmx_gemm_b_udma(k_qs, k_sc, kv_dim, hs, batch, k_out, 1u)
+                : dispatch_q4_hmx_gemm_b(k_qs, k_sc, kv_dim, hs, batch, k_out, 1u);
+            if (ok_k) {
                 (*hmx_ran)++;
-                if (dispatch_q4_hmx_gemm_b(v_qs, v_sc, kv_dim, hs, batch, v_out, 1u)) {
+                int ok_v = use_hmx_udma
+                    ? dispatch_q4_hmx_gemm_b_udma(v_qs, v_sc, kv_dim, hs, batch, v_out, 1u)
+                    : dispatch_q4_hmx_gemm_b(v_qs, v_sc, kv_dim, hs, batch, v_out, 1u);
+                if (ok_v) {
                     (*hmx_ran)++;
                     return;
                 }
@@ -803,7 +822,7 @@ static void dflash_run_mlp(
     const uint8_t *down_qs, const uint16_t *down_sc,
     uint32_t hs, uint32_t inter, uint32_t run_b,
     float *mlp_gate, float *mlp_up, float *mlp_down,
-    uint32_t allow_hmx, uint32_t hmx_min_b,
+    uint32_t allow_hmx, uint32_t hmx_min_b, uint32_t use_hmx_udma,
     uint32_t *hmx_ran, uint32_t *hmx_fb
 ) {
     uint32_t prof = g_dflash_prof.enabled;
@@ -812,11 +831,19 @@ static void dflash_run_mlp(
         uint64_t *p_gu  = prof ? &g_dflash_prof.mlp_gu_ticks : NULL;
         uint64_t *p_act = prof ? &g_dflash_prof.act_pack_ticks : NULL;
         uint64_t *p_dn  = prof ? &g_dflash_prof.mlp_down_ticks : NULL;
-        if (dispatch_q4_hmx_fused_swiglu_mlp_b(
+        uint32_t udma_active = (use_hmx_udma && hmx_udma_hw_ready()
+            && (hs <= HMX_UDMA_FUSED_MAX_HS || inter <= HMX_UDMA_GEMM_MAX_COLS)) ? 1u : 0u;
+        int ok = use_hmx_udma
+            ? dispatch_q4_hmx_fused_swiglu_mlp_b_udma(
                 mlp_in, gate_qs, gate_sc, 1u, up_qs, up_sc, 1u, down_qs, down_sc, 1u,
-                hs, inter, run_b, mlp_down, p_gu, p_act, p_dn)) {
+                hs, inter, run_b, mlp_down, p_gu, p_act, p_dn)
+            : dispatch_q4_hmx_fused_swiglu_mlp_b(
+                mlp_in, gate_qs, gate_sc, 1u, up_qs, up_sc, 1u, down_qs, down_sc, 1u,
+                hs, inter, run_b, mlp_down, p_gu, p_act, p_dn);
+        if (ok) {
             (*hmx_ran)++;
             g_dflash_prof.path_mask |= DFLASH_PATH_MLP_HMX;
+            if (udma_active) g_dflash_prof.path_mask |= DFLASH_PATH_HMX_UDMA;
             return;
         }
         if (!hmx_is_ready()) {
@@ -1172,6 +1199,7 @@ static void dflash_head_and_proj(
 
     uint32_t prof = g_dflash_prof.enabled;
     uint32_t opt1 = (D->flags & DFLASH_FLAG_OPT1) ? 1u : 0u;
+    uint32_t opt3 = (D->flags & DFLASH_FLAG_OPT3) ? 1u : 0u;
     uint32_t head_hmx_min_b = (opt1 && hmx_min_b < 9u) ? 9u : hmx_min_b;
     uint32_t v_chunk = (opt1 && k_keep <= 8u) ? DFLASH_HEAD_V_CHUNK_OPT1 : DFLASH_HEAD_V_CHUNK;
     uint32_t use_hmx = (allow_hmx && k_keep >= head_hmx_min_b && hmx_can_handle(32u, hs, k_keep)) ? 1u : 0u;
@@ -1194,9 +1222,14 @@ static void dflash_head_and_proj(
         if (v_hmx > 0u) {
             const uint8_t  *qs_c = head_qs + (size_t)v0 * q_row_stride;
             const uint16_t *sc_c = head_sc + (size_t)v0 * sc_row_stride;
-            if (dispatch_q4_hmx_gemm_b(qs_c, sc_c, v_hmx, hs, k_keep, logits_tile, head_striped)) {
+            uint32_t udma_active = (opt3 && hmx_udma_hw_ready() && hs <= HMX_UDMA_GEMM_MAX_COLS) ? 1u : 0u;
+            int ok_h = opt3
+                ? dispatch_q4_hmx_gemm_b_udma(qs_c, sc_c, v_hmx, hs, k_keep, logits_tile, head_striped)
+                : dispatch_q4_hmx_gemm_b(qs_c, sc_c, v_hmx, hs, k_keep, logits_tile, head_striped);
+            if (ok_h) {
                 (*hmx_ran)++;
                 g_dflash_prof.path_mask |= DFLASH_PATH_HEAD_HMX;
+                if (udma_active) g_dflash_prof.path_mask |= DFLASH_PATH_HMX_UDMA;
                 uint64_t tf0 = prof ? read_utimer() : 0u;
                 dflash_head_topk_fold(st, logits_tile, k_keep, v0, v_hmx, top_k, d2t_mask);
                 if (prof) g_dflash_prof.head_topk_ticks += read_utimer() - tf0;
@@ -1288,7 +1321,7 @@ static void dflash_head_and_proj(
             && g_hmx_act.batch == k_keep && g_hmx_act.cols == hs) ? 1u : 0u;
         dflash_mat_q4(
             hp_qs, hp_sc, 1u, draft_h, rank, hs, k_keep, out->hp,
-            allow_hmx, head_hmx_min_b, hmx_act_ready,
+            allow_hmx, head_hmx_min_b, hmx_act_ready, opt3,
             DFLASH_PATH_HEAD_HMX, DFLASH_PATH_HEAD_HVX,
             hmx_ran, hmx_fb
         );
@@ -1341,7 +1374,7 @@ static int dflash_ingest_body(
 
     dflash_mat_q4(
         fc_qs, fc_sc, 1u, aux_f32, hs, aux_dim, n_tok, ctx_buf,
-        allow_hmx, hmx_min_b, 0u,
+        allow_hmx, hmx_min_b, 0u, 0u,
         DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX,
         &hmx_ran, &hmx_fb
     );
@@ -1501,6 +1534,7 @@ static int dflash_draft_body(
     uint32_t allow_hmx_attn = (allow_hmx && hmx_min_b <= DFLASH_MAX_BLOCK) ? 1u : 0u;
     uint32_t opt1         = (D->flags & DFLASH_FLAG_OPT1) ? 1u : 0u;
     uint32_t opt2         = (D->flags & DFLASH_FLAG_OPT2) ? 1u : 0u;
+    uint32_t opt3         = (D->flags & DFLASH_FLAG_OPT3) ? 1u : 0u;
     uint32_t prof         = g_dflash_prof.enabled;
     uint32_t kv_cap       = D->kv_slot_cap;
     uint32_t kv_window    = D->kv_window;
@@ -1584,7 +1618,7 @@ static int dflash_draft_body(
             dflash_mat_q4(
                 slab + L->attn_conv_kp_qs_off, (const uint16_t *)(slab + L->attn_conv_kp_sc_off), 1u,
                 n_buf, conv_rows, hs, run_b, conv_d,
-                allow_hmx, hmx_min_b, 0u,
+                allow_hmx, hmx_min_b, 0u, opt3,
                 DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX,
                 &hmx_ran, &hmx_fb
             );
@@ -1610,7 +1644,7 @@ static int dflash_draft_body(
             dflash_mat_q4(
                 slab + L->q_qs_off, (const uint16_t *)(slab + L->q_sc_off), 1u,
                 attn_in, qkv_dim, hs, run_b, qkv_buf,
-                allow_hmx, hmx_min_b, 0u,
+                allow_hmx, hmx_min_b, 0u, opt3,
                 DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX,
                 &hmx_ran, &hmx_fb
             );
@@ -1620,7 +1654,7 @@ static int dflash_draft_body(
                 slab + L->k_qs_off, (const uint16_t *)(slab + L->k_sc_off),
                 slab + L->v_qs_off, (const uint16_t *)(slab + L->v_sc_off),
                 attn_in, q_dim, kv_dim, hs, run_b, q_buf, k_buf, v_buf,
-                allow_hmx, hmx_min_b, &hmx_ran, &hmx_fb
+                allow_hmx, hmx_min_b, opt3, &hmx_ran, &hmx_fb
             );
         }
 
@@ -1693,7 +1727,7 @@ static int dflash_draft_body(
         dflash_mat_q4(
             slab + L->o_qs_off, (const uint16_t *)(slab + L->o_sc_off), 1u,
             attn_out, hs, q_dim, run_b, o_buf,
-            allow_hmx, hmx_min_b, 0u,
+            allow_hmx, hmx_min_b, 0u, opt3,
             DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX,
             &hmx_ran, &hmx_fb
         );
@@ -1719,7 +1753,7 @@ static int dflash_draft_body(
             dflash_mat_q4(
                 slab + L->mlp_conv_kp_qs_off, (const uint16_t *)(slab + L->mlp_conv_kp_sc_off), 1u,
                 n_buf, conv_rows, hs, run_b, conv_d,
-                allow_hmx, hmx_min_b, 0u,
+                allow_hmx, hmx_min_b, 0u, opt3,
                 DFLASH_PATH_PROJ_HMX, DFLASH_PATH_PROJ_HVX,
                 &hmx_ran, &hmx_fb
             );
@@ -1744,7 +1778,7 @@ static int dflash_draft_body(
             slab + L->up_qs_off,   (const uint16_t *)(slab + L->up_sc_off),
             slab + L->down_qs_off, (const uint16_t *)(slab + L->down_sc_off),
             hs, inter, run_b, mlp_gate, mlp_up, o_buf,
-            allow_hmx, hmx_min_b, &hmx_ran, &hmx_fb
+            allow_hmx, hmx_min_b, opt3, &hmx_ran, &hmx_fb
         );
         if (has_conv) {
             uint64_t tc0 = prof ? read_utimer() : 0u;
@@ -1923,6 +1957,7 @@ static int op_dflash(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     stats[6] = ((uint64_t)out->hmx_fallback << 32) | (uint64_t)out->hmx_ran;
     stats[7] = out->produced;
     if (stats_n >= DFLASH_STATS_LEN) {
+        if (hmx_udma_was_tripped()) g_dflash_prof.path_mask |= DFLASH_PATH_UDMA_TRIPPED;
         stats[8]  = g_dflash_prof.conv_ticks;
         stats[9]  = g_dflash_prof.conv_kp_ticks;
         stats[10] = g_dflash_prof.norm_rope_ticks;

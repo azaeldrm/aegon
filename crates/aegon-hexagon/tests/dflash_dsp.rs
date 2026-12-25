@@ -20,24 +20,36 @@ use aegon_hexagon::dflash_dsp::{
     DFLASH_FLAG_HAS_SELECTOR, DFLASH_FLAG_KV_Q8, DFLASH_FLAG_OPT1, DFLASH_FLAG_OPT2,
     DFLASH_FLAG_OPT3, DFLASH_FLAG_PROFILE, DFLASH_FLAG_RETURN_HIDDEN, DFLASH_FLAG_USE_DRAFT_HEAD,
     DFLASH_HMX_MIN_B, DFLASH_LM_HEAD_PLAIN, DFLASH_LM_HEAD_STRIPED, DFLASH_MAX_INGEST,
-    DFLASH_STATS_LEN, DFLASH_SUBOP_DRAFT, DFLASH_SUBOP_INGEST, DFlashDesc, DFlashHostSelector,
-    DFlashKvLayout, DFlashOut, DFlashRingGuard, DFlashSlabLayout, decode_v1_chain,
-    estimate_dflash_dsp_memory, fill_dflash_rope_cs, format_dflash_path_mask,
-    pack_dflash_weight_slab_into, parse_dflash_hmx_env, parse_dflash_opt_env,
-    validate_qwen4_lm_head,
+    DFLASH_PATH_HMX_UDMA, DFLASH_PATH_UDMA_TRIPPED, DFLASH_STATS_LEN, DFLASH_SUBOP_DRAFT,
+    DFLASH_SUBOP_INGEST, DFlashDesc, DFlashHexagonConfig, DFlashHostSelector, DFlashKvLayout,
+    DFlashOut, DFlashRingGuard, DFlashSlabLayout, decode_v1_chain, estimate_dflash_dsp_memory,
+    fill_dflash_rope_cs, format_dflash_path_mask, pack_dflash_weight_slab_into,
+    parse_dflash_hmx_env, parse_dflash_opt_env, validate_qwen4_lm_head,
 };
 use aegon_hexagon::dspark_dsp::stripe_q4_g32_in_place;
 
-fn build_dflash_host_driver(hmx_sim: bool) -> &'static PathBuf {
+fn build_dflash_host_driver_ex(hmx_sim: bool, opt_g: bool) -> &'static PathBuf {
     static BIN_HVX: OnceLock<PathBuf> = OnceLock::new();
     static BIN_HMX: OnceLock<PathBuf> = OnceLock::new();
-    let slot = if hmx_sim { &BIN_HMX } else { &BIN_HVX };
+    static BIN_HVX_OG: OnceLock<PathBuf> = OnceLock::new();
+    static BIN_HMX_OG: OnceLock<PathBuf> = OnceLock::new();
+    let slot = match (hmx_sim, opt_g) {
+        (false, false) => &BIN_HVX,
+        (true, false) => &BIN_HMX,
+        (false, true) => &BIN_HVX_OG,
+        (true, true) => &BIN_HMX_OG,
+    };
     slot.get_or_init(|| {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
         let tmp = std::env::temp_dir();
         let pid = std::process::id();
-        let tag = if hmx_sim { "hmx" } else { "hvx" };
+        let tag = match (hmx_sim, opt_g) {
+            (false, false) => "hvx",
+            (true, false) => "hmx",
+            (false, true) => "hvx_og",
+            (true, true) => "hmx_og",
+        };
         let src_path = tmp.join(format!("aegon_dflash_{tag}_driver_{pid}.c"));
         let bin_path = tmp.join(format!("aegon_dflash_{tag}_driver_{pid}"));
 
@@ -166,6 +178,33 @@ int main(int argc, char **argv) {
             fflush(stdout);
             continue;
         }
+        if (op == 6u) {
+            int32_t fail_after = -1;
+            if (!read_exact(&fail_after, sizeof(fail_after))) return 5;
+#ifdef AEGON_HMX_HOST_SIM
+            __atomic_store_n(&g_hmx_udma_sim_fail_after, fail_after, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_udma_disabled, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_hmx_udma_tripped, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_hmx_udma_sim_used, 0u, __ATOMIC_RELEASE);
+#else
+            (void)fail_after;
+#endif
+            int32_t zero = 0;
+            fwrite(&zero, 4u, 1u, stdout);
+            fflush(stdout);
+            continue;
+        }
+        if (op == 7u) {
+            uint32_t info[3] = { 0u, 0u, 0u };
+#ifdef AEGON_HMX_HOST_SIM
+            info[0] = __atomic_load_n(&g_hmx_udma_sim_used, __ATOMIC_ACQUIRE);
+            info[1] = __atomic_load_n(&g_hmx_udma_tripped, __ATOMIC_ACQUIRE);
+            info[2] = __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE);
+#endif
+            fwrite(info, sizeof(info), 1u, stdout);
+            fflush(stdout);
+            continue;
+        }
         if (op == 5u) {
             int32_t fail_pair[2] = { -1, -1 };
             if (!read_exact(fail_pair, sizeof(fail_pair))) return 5;
@@ -179,6 +218,33 @@ int main(int argc, char **argv) {
 #endif
             int32_t zero = 0;
             fwrite(&zero, 4u, 1u, stdout);
+            fflush(stdout);
+            continue;
+        }
+        if (op == 6u) {
+            int32_t fail_after = -1;
+            if (!read_exact(&fail_after, sizeof(fail_after))) return 5;
+#ifdef AEGON_HMX_HOST_SIM
+            __atomic_store_n(&g_hmx_udma_sim_fail_after, fail_after, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_udma_disabled, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_hmx_udma_tripped, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_hmx_udma_sim_used, 0u, __ATOMIC_RELEASE);
+#else
+            (void)fail_after;
+#endif
+            int32_t zero = 0;
+            fwrite(&zero, 4u, 1u, stdout);
+            fflush(stdout);
+            continue;
+        }
+        if (op == 7u) {
+            uint32_t info[3] = { 0u, 0u, 0u };
+#ifdef AEGON_HMX_HOST_SIM
+            info[0] = __atomic_load_n(&g_hmx_udma_sim_used, __ATOMIC_ACQUIRE);
+            info[1] = __atomic_load_n(&g_hmx_udma_tripped, __ATOMIC_ACQUIRE);
+            info[2] = __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE);
+#endif
+            fwrite(info, sizeof(info), 1u, stdout);
             fflush(stdout);
             continue;
         }
@@ -276,7 +342,7 @@ int main(int argc, char **argv) {
         let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
         let mut cmd = Command::new(&cc);
         cmd.args([
-            "-O0",
+            if opt_g { "-Og" } else { "-O0" },
             "-Wall",
             "-Wextra",
             "-Werror",
@@ -346,7 +412,76 @@ impl EmuDFlash {
         selector: Option<DFlashHostSelector>,
         draft_to_target: Option<Vec<u32>>,
     ) -> Self {
-        let bin = build_dflash_host_driver(hmx_sim);
+        Self::spawn_with_opt(
+            hmx_sim,
+            false,
+            cfg,
+            has_own_lm_head,
+            slab_layout,
+            kv_layout,
+            weight_slab,
+            lm_head_bytes,
+            lm_head_sc_off,
+            lm_head_layout,
+            aux_dev_bytes,
+            hmx_min_b,
+            selector,
+            draft_to_target,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_fast(
+        hmx_sim: bool,
+        cfg: DFlashConfig,
+        has_own_lm_head: bool,
+        slab_layout: DFlashSlabLayout,
+        kv_layout: DFlashKvLayout,
+        weight_slab: &[u8],
+        lm_head_bytes: &[u8],
+        lm_head_sc_off: u32,
+        lm_head_layout: u32,
+        aux_dev_bytes: usize,
+        hmx_min_b: u32,
+        selector: Option<DFlashHostSelector>,
+        draft_to_target: Option<Vec<u32>>,
+    ) -> Self {
+        Self::spawn_with_opt(
+            hmx_sim,
+            true,
+            cfg,
+            has_own_lm_head,
+            slab_layout,
+            kv_layout,
+            weight_slab,
+            lm_head_bytes,
+            lm_head_sc_off,
+            lm_head_layout,
+            aux_dev_bytes,
+            hmx_min_b,
+            selector,
+            draft_to_target,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_opt(
+        hmx_sim: bool,
+        opt_g: bool,
+        cfg: DFlashConfig,
+        has_own_lm_head: bool,
+        slab_layout: DFlashSlabLayout,
+        kv_layout: DFlashKvLayout,
+        weight_slab: &[u8],
+        lm_head_bytes: &[u8],
+        lm_head_sc_off: u32,
+        lm_head_layout: u32,
+        aux_dev_bytes: usize,
+        hmx_min_b: u32,
+        selector: Option<DFlashHostSelector>,
+        draft_to_target: Option<Vec<u32>>,
+    ) -> Self {
+        let bin = build_dflash_host_driver_ex(hmx_sim, opt_g);
         let mut child = Command::new(bin)
             .arg(kv_layout.total_bytes.to_string())
             .arg(aux_dev_bytes.to_string())
@@ -405,6 +540,27 @@ impl EmuDFlash {
         let mut b = [0u8; 4];
         self.stdout.read_exact(&mut b).unwrap();
         assert_eq!(i32::from_le_bytes(b), 0);
+    }
+
+    fn arm_udma_fail(&mut self, fail_after: i32) {
+        self.stdin.write_all(&6u32.to_le_bytes()).unwrap();
+        self.stdin.write_all(&fail_after.to_le_bytes()).unwrap();
+        self.stdin.flush().unwrap();
+        let mut b = [0u8; 4];
+        self.stdout.read_exact(&mut b).unwrap();
+        assert_eq!(i32::from_le_bytes(b), 0);
+    }
+
+    fn query_udma_sim(&mut self) -> (u32, u32, u32) {
+        self.stdin.write_all(&7u32.to_le_bytes()).unwrap();
+        self.stdin.flush().unwrap();
+        let mut b = [0u8; 12];
+        self.stdout.read_exact(&mut b).unwrap();
+        (
+            u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            u32::from_le_bytes(b[8..12].try_into().unwrap()),
+        )
     }
 
     fn base_desc(&self, subop: u32, return_hidden: bool) -> DFlashDesc {
@@ -2274,6 +2430,382 @@ fn dflash_opt1_opt2_env_bit_identity_and_group16_conv() {
     }
 }
 
+#[test]
+fn dflash_opt3_udma_workers_fault_injection_and_no_leak() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let src_path = tmp.join(format!("aegon_dflash_opt3_fault_{pid}.c"));
+    let bin_path = tmp.join(format!("aegon_dflash_opt3_fault_{pid}"));
+
+    let driver = r#"
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#include <pthread.h>
+
+#include "aegon_dsp_skel.c"
+
+#define MAKE_SCALAR(method, n_in, n_out) \
+    ((((uint32_t)(method) & 0x1fu) << 24) | (((uint32_t)(n_in) & 0xffu) << 16) | (((uint32_t)(n_out) & 0xffu) << 8))
+
+static uint64_t g_rng = 0x9e3779b97f4a7c15ULL;
+static uint32_t rng_u32(void) {
+    g_rng = g_rng * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (uint32_t)(g_rng >> 32);
+}
+
+static void *xalloc128(size_t n) {
+    void *p = NULL;
+    size_t sz = (n + 127u) & ~(size_t)127u;
+    if (posix_memalign(&p, 128u, sz) != 0 || !p) exit(90);
+    memset(p, 0, sz);
+    return p;
+}
+
+static void fill_f32(float *dst, size_t n, float scale) {
+    for (size_t i = 0; i < n; i++) {
+        float u = ((float)(rng_u32() >> 8) / (float)(1u << 24)) * 2.0f - 1.0f;
+        dst[i] = u * scale;
+    }
+}
+
+static void fill_q4(uint8_t *qs, uint16_t *sc, uint32_t rows, uint32_t cols) {
+    size_t qn = (size_t)rows * (cols >> 1);
+    size_t sn = (size_t)rows * (cols >> 5);
+    for (size_t i = 0; i < qn; i++) qs[i] = (uint8_t)(rng_u32() & 0xffu);
+    static const uint16_t k_scales[4] = { 0x3400u, 0x3800u, 0x3000u, 0x2c00u };
+    for (size_t i = 0; i < sn; i++) sc[i] = k_scales[rng_u32() & 3u];
+}
+
+static void reset_udma_sim(int32_t fail_after, int32_t fail_block) {
+    __atomic_store_n(&g_hmx_udma_sim_fail_after, fail_after, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hmx_udma_sim_fail_block, fail_block, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_udma_disabled, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hmx_udma_tripped, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hmx_udma_sim_used, 0u, __ATOMIC_RELEASE);
+}
+
+static void require_eq(const char *tag, const float *a, const float *b, size_t n) {
+    if (memcmp(a, b, n * sizeof(float)) != 0) {
+        for (size_t i = 0; i < n; i++) {
+            uint32_t ua, ub;
+            memcpy(&ua, &a[i], 4u);
+            memcpy(&ub, &b[i], 4u);
+            if (ua != ub) {
+                fprintf(stderr, "%s: mismatch at %zu: %g (0x%08x) vs %g (0x%08x)\n",
+                        tag, i, a[i], ua, b[i], ub);
+                exit(10);
+            }
+        }
+    }
+}
+
+int main(void) {
+    uint32_t init_in[4] = { 4u, 8u * 1024u * 1024u, 0u, 1u };
+    uint64_t init_out[6] = { 0, 0, 0, 0, 0, 0 };
+    remote_arg init_args[2];
+    init_args[0].buf.pv = init_in;  init_args[0].buf.nLen = sizeof(init_in);
+    init_args[1].buf.pv = init_out; init_args[1].buf.nLen = sizeof(init_out);
+    if (aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(2u, 1u, 1u), init_args) != 0 || !hmx_is_ready()) {
+        fprintf(stderr, "init failed\n");
+        return 1;
+    }
+
+    const uint32_t batch = 8u;
+    const uint32_t hs = 512u;
+    const uint32_t inter = 512u;
+
+    float    *x       = (float *)xalloc128((size_t)batch * hs * 4u);
+    uint8_t  *g_qs    = (uint8_t *)xalloc128((size_t)inter * (hs >> 1));
+    uint16_t *g_sc    = (uint16_t *)xalloc128((size_t)inter * (hs >> 5) * 2u);
+    uint8_t  *u_qs    = (uint8_t *)xalloc128((size_t)inter * (hs >> 1));
+    uint16_t *u_sc    = (uint16_t *)xalloc128((size_t)inter * (hs >> 5) * 2u);
+    uint8_t  *d_qs    = (uint8_t *)xalloc128((size_t)hs * (inter >> 1));
+    uint16_t *d_sc    = (uint16_t *)xalloc128((size_t)hs * (inter >> 5) * 2u);
+    float    *ref_g   = (float *)xalloc128((size_t)batch * inter * 4u);
+    float    *got_g   = (float *)xalloc128((size_t)batch * inter * 4u);
+    float    *ref_m   = (float *)xalloc128((size_t)batch * hs * 4u);
+    float    *got_m   = (float *)xalloc128((size_t)batch * hs * 4u);
+    float    *ref_ge  = (float *)xalloc128((size_t)batch * hs * 4u);
+    float    *got_ge  = (float *)xalloc128((size_t)batch * hs * 4u);
+
+    fill_f32(x, (size_t)batch * hs, 1.0f);
+    fill_q4(g_qs, g_sc, inter, hs);
+    fill_q4(u_qs, u_sc, inter, hs);
+    fill_q4(d_qs, d_sc, hs, inter);
+
+    uint32_t n_blocks = inter >> 5;
+    for (uint32_t striped = 0u; striped <= 1u; striped++) {
+        reset_udma_sim(-1, -1);
+        hmx_prepare_act_f32(x, batch, hs);
+        if (!dispatch_q4_hmx_gemm_b(g_qs, g_sc, inter, hs, batch, ref_g, striped)) return 2;
+        if (g_hmx_udma_sim_used != 0u) return 3;
+
+        reset_udma_sim(-1, -1);
+        if (!dispatch_q4_hmx_gemm_b_udma(g_qs, g_sc, inter, hs, batch, got_g, striped)) return 4;
+        uint32_t gemm_ops = g_hmx_udma_sim_used;
+        if (gemm_ops < 3u || g_udma_disabled != 0u || g_hmx_udma_tripped != 0u) return 5;
+        require_eq("gemm_udma_clean", got_g, ref_g, (size_t)batch * inter);
+
+        int32_t fa_list[3] = { 0, -1, -1 };
+        int32_t fb_list[3] = { -1, (int32_t)(n_blocks / 2u), (int32_t)(n_blocks - 1u) };
+        for (int fi = 0; fi < 3; fi++) {
+            reset_udma_sim(fa_list[fi], fb_list[fi]);
+            memset(got_g, 0, (size_t)batch * inter * 4u);
+            if (!dispatch_q4_hmx_gemm_b_udma(g_qs, g_sc, inter, hs, batch, got_g, striped)) return 6;
+            if (!hmx_is_ready() || g_udma_disabled != 1u || g_hmx_udma_tripped != 1u) return 7;
+            require_eq("gemm_udma_fault", got_g, ref_g, (size_t)batch * inter);
+            uint32_t used_before = g_hmx_udma_sim_used;
+            memset(got_g, 0, (size_t)batch * inter * 4u);
+            if (!dispatch_q4_hmx_gemm_b_udma(g_qs, g_sc, inter, hs, batch, got_g, striped)) return 8;
+            if (g_hmx_udma_sim_used != used_before) return 9;
+            require_eq("gemm_udma_post_fault", got_g, ref_g, (size_t)batch * inter);
+        }
+    }
+
+    reset_udma_sim(-1, -1);
+    if (!dispatch_q4_hmx_fused_swiglu_mlp_b(
+            x, g_qs, g_sc, 1u, u_qs, u_sc, 1u, d_qs, d_sc, 1u,
+            hs, inter, batch, ref_m, NULL, NULL, NULL)) return 11;
+    if (g_hmx_udma_sim_used != 0u) return 12;
+
+    if (!dispatch_q4_hmx_fused_mlp_b(
+            x, g_qs, g_sc, 1u, u_qs, u_sc, 1u, d_qs, d_sc, 1u,
+            hs, inter, batch, ref_ge, NULL, NULL, NULL)) return 13;
+    if (g_hmx_udma_sim_used != 0u) return 14;
+
+    reset_udma_sim(-1, -1);
+    if (!dispatch_q4_hmx_fused_swiglu_mlp_b_udma(
+            x, g_qs, g_sc, 1u, u_qs, u_sc, 1u, d_qs, d_sc, 1u,
+            hs, inter, batch, got_m, NULL, NULL, NULL)) return 15;
+    uint32_t mlp_ops = g_hmx_udma_sim_used;
+    uint32_t gu_blocks = inter >> 5;
+    if (mlp_ops < gu_blocks || g_udma_disabled != 0u || g_hmx_udma_tripped != 0u) return 16;
+    require_eq("mlp_udma_clean", got_m, ref_m, (size_t)batch * hs);
+
+    int32_t mlp_fa[4] = { 0, -1, -1, (int32_t)(gu_blocks + 2u) };
+    int32_t mlp_fb[4] = { -1, (int32_t)(gu_blocks / 2u), (int32_t)(gu_blocks - 1u), -1 };
+    for (int fi = 0; fi < 4; fi++) {
+        reset_udma_sim(mlp_fa[fi], mlp_fb[fi]);
+        memset(got_m, 0, (size_t)batch * hs * 4u);
+        if (!dispatch_q4_hmx_fused_swiglu_mlp_b_udma(
+                x, g_qs, g_sc, 1u, u_qs, u_sc, 1u, d_qs, d_sc, 1u,
+                hs, inter, batch, got_m, NULL, NULL, NULL)) return 17;
+        if (!hmx_is_ready() || g_udma_disabled != 1u || g_hmx_udma_tripped != 1u) return 18;
+        require_eq("mlp_udma_fault", got_m, ref_m, (size_t)batch * hs);
+        uint32_t used_before = g_hmx_udma_sim_used;
+        memset(got_m, 0, (size_t)batch * hs * 4u);
+        if (!dispatch_q4_hmx_fused_swiglu_mlp_b_udma(
+                x, g_qs, g_sc, 1u, u_qs, u_sc, 1u, d_qs, d_sc, 1u,
+                hs, inter, batch, got_m, NULL, NULL, NULL)) return 19;
+        if (g_hmx_udma_sim_used != used_before) return 20;
+        require_eq("mlp_udma_post_fault", got_m, ref_m, (size_t)batch * hs);
+    }
+
+    reset_udma_sim(-1, -1);
+    if (dispatch_q4_hmx_gemm_b_udma(g_qs, g_sc, 31u, hs, batch, got_g, 1u) != 0) return 21;
+    if (g_hmx_next_use_udma != 0u) return 22;
+    if (dispatch_q4_hmx_fused_swiglu_mlp_b_udma(
+            x, g_qs, g_sc, 1u, u_qs, u_sc, 1u, d_qs, d_sc, 1u,
+            128u, inter, batch, got_m, NULL, NULL, NULL) != 0) return 23;
+    if (g_hmx_next_use_udma != 0u) return 24;
+    hmx_prepare_act_f32(x, batch, hs);
+    if (dispatch_q4_hmx_gemm_b_udma(g_qs, g_sc, inter, hs, batch + 1u, got_g, 1u) != 0) return 25;
+    if (g_hmx_next_use_udma != 0u) return 26;
+
+    memset(got_g, 0, (size_t)batch * inter * 4u);
+    if (!dispatch_q4_hmx_gemm_b(g_qs, g_sc, inter, hs, batch, got_g, 1u)) return 27;
+    if (g_hmx_udma_sim_used != 0u) return 28;
+    require_eq("target_gemm_no_leak", got_g, ref_g, (size_t)batch * inter);
+
+    memset(got_ge, 0, (size_t)batch * hs * 4u);
+    if (!dispatch_q4_hmx_fused_mlp_b(
+            x, g_qs, g_sc, 1u, u_qs, u_sc, 1u, d_qs, d_sc, 1u,
+            hs, inter, batch, got_ge, NULL, NULL, NULL)) return 29;
+    if (g_hmx_udma_sim_used != 0u) return 30;
+    require_eq("target_geglu_no_leak", got_ge, ref_ge, (size_t)batch * hs);
+
+    memset(got_m, 0, (size_t)batch * hs * 4u);
+    if (!dispatch_q4_hmx_fused_swiglu_mlp_b(
+            x, g_qs, g_sc, 1u, u_qs, u_sc, 1u, d_qs, d_sc, 1u,
+            hs, inter, batch, got_m, NULL, NULL, NULL)) return 31;
+    if (g_hmx_udma_sim_used != 0u) return 32;
+    require_eq("target_swiglu_no_leak", got_m, ref_m, (size_t)batch * hs);
+
+    aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(5u, 0u, 0u), NULL);
+    free(x); free(g_qs); free(g_sc); free(u_qs); free(u_sc); free(d_qs); free(d_sc);
+    free(ref_g); free(got_g); free(ref_m); free(got_m); free(ref_ge); free(got_ge);
+    return 0;
+}
+"#;
+    std::fs::write(&src_path, driver).expect("write opt3 fault check driver");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let out = Command::new(&cc)
+        .args([
+            "-O0",
+            "-DAEGON_HMX_HOST_SIM=1",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-function",
+            "-Wno-psabi",
+            "-I",
+        ])
+        .arg(&dsp_dir)
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .args(["-lpthread", "-lm"])
+        .output()
+        .expect("compile opt3 fault check");
+    let _ = std::fs::remove_file(&src_path);
+    assert!(
+        out.status.success(),
+        "compile opt3 fault check failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = Command::new(&bin_path).output().expect("run opt3 fault check");
+    let _ = std::fs::remove_file(&bin_path);
+    assert!(
+        run.status.success(),
+        "opt3 fault/no-leak check failed (code {:?}):\n{}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn dflash_opt3_all_fixtures_bit_identical_and_e2e_fault_fallback() {
+    if std::env::var("AEGON_DFLASH_OPT3").is_err() {
+        assert!(!DFlashHexagonConfig::default().opt3);
+    }
+
+    let assert_f32_bits_eq = |label: &str, a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{label}: bit diff at [{i}]: {x} ({:#010x}) vs {y} ({:#010x})",
+                x.to_bits(),
+                y.to_bits()
+            );
+        }
+    };
+
+    let cases: &[(&str, DFlashVariant, usize, usize, usize, usize, bool, bool, usize)] = &[
+        ("opt3_lfm3_g16", DFlashVariant::Lfm3DFlash2, 16, 4, 4, 128, false, false, 16),
+        ("opt3_radix_g32", DFlashVariant::RadixArkDFlash2, 8, 4, 2, 128, true, false, 32),
+        ("opt3_redhat_g32", DFlashVariant::SpeculatorsDFlash2, 8, 4, 2, 256, false, false, 32),
+        ("opt3_granite_v1", DFlashVariant::SpeculatorsDFlashV1, 8, 4, 4, 128, true, true, 32),
+    ];
+
+    for &(tag, variant, block, nh, nkv, hd, causal, own_head, conv_g) in cases {
+        let fx = build_synthetic_dflash_conv_g(
+            tag,
+            variant,
+            2,
+            256,
+            512,
+            nh,
+            nkv,
+            hd,
+            block,
+            Some(64),
+            causal,
+            variant != DFlashVariant::Lfm3DFlash2,
+            320,
+            if own_head { 192 } else { 320 },
+            own_head,
+            true,
+            conv_g,
+            0x3333_4444_5555_0000 ^ (conv_g as u64),
+        );
+        let loader = DFlashLoader::open(&fx.dir).unwrap();
+        let cfg = loader.cfg().clone();
+        let hs = cfg.hidden_size;
+        let aux_dim = cfg.aux_dim();
+        let mask_e =
+            &fx.embed_f32[cfg.mask_token_id as usize * hs..(cfg.mask_token_id as usize + 1) * hs];
+
+        let slab_layout = DFlashSlabLayout::compute(&cfg, own_head, false).unwrap();
+        let mut weight_slab = vec![0u8; slab_layout.total_bytes];
+        pack_dflash_weight_slab_into(&loader, mask_e, &slab_layout, false, 2, &mut weight_slab)
+            .unwrap();
+        let kv_layout = DFlashKvLayout::compute(&cfg, 64, true).unwrap();
+
+        let mut rng = Rng(0xCAFE_BABE);
+        let aux_all: Vec<f32> = (0..18 * aux_dim).map(|_| rng.f32(1.0)).collect();
+        let anchor = 7u32;
+        let anchor_e = &fx.embed_f32[anchor as usize * hs..(anchor as usize + 1) * hs];
+        let k_test = block - 1;
+
+        let mut emu = EmuDFlash::spawn(
+            true,
+            cfg.clone(),
+            own_head,
+            slab_layout,
+            kv_layout,
+            &weight_slab,
+            &fx.lm_head_q4_bytes,
+            fx.lm_head_sc_off,
+            fx.lm_head_layout,
+            32 * aux_dim * 4,
+            DFLASH_HMX_MIN_B,
+            DFlashHostSelector::from_loader(&loader, 2).unwrap(),
+            loader.draft_to_target().map(|s| s.to_vec()),
+        );
+        emu.opt3 = true;
+        emu.arm_udma_fail(-1);
+        emu.ingest(0, 18, &aux_all, false);
+        let (used_ingest, _, _) = emu.query_udma_sim();
+        assert_eq!(used_ingest, 0, "{tag}: OPT3 must not run during ingest");
+
+        emu.opt3 = false;
+        let (t0, _, h0, o0) = emu.draft(anchor, anchor_e, k_test, true);
+        let m0 = emu.last_stats[15] as u32;
+        let (used0, _, _) = emu.query_udma_sim();
+        assert_eq!(used0, 0, "{tag}: OPT3=0 must not touch UDMA staging");
+        assert_eq!(m0 & DFLASH_PATH_HMX_UDMA, 0);
+
+        emu.opt3 = true;
+        let (t1, _, h1, o1) = emu.draft(anchor, anchor_e, k_test, true);
+        let m1 = emu.last_stats[15] as u32;
+        let (used1, tripped1, disabled1) = emu.query_udma_sim();
+        assert!(used1 > 0, "{tag}: OPT3=1 must run UDMA staged workers");
+        assert_eq!(tripped1, 0);
+        assert_eq!(disabled1, 0);
+        assert_ne!(m1 & DFLASH_PATH_HMX_UDMA, 0);
+        assert_eq!(m1 & DFLASH_PATH_UDMA_TRIPPED, 0);
+        assert!(format_dflash_path_mask(m1).contains("hmx_udma=1"));
+        assert_eq!(t1, t0, "{tag}: OPT3 tokens differ");
+        assert_f32_bits_eq(&format!("{tag} OPT3 hid"), &h1, &h0);
+        assert_eq!(o1.top_ids, o0.top_ids);
+        assert_f32_bits_eq(&format!("{tag} OPT3 top_logits"), &o1.top_logits, &o0.top_logits);
+        assert_f32_bits_eq(&format!("{tag} OPT3 top_mass"), &o1.top_mass, &o0.top_mass);
+        assert_f32_bits_eq(&format!("{tag} OPT3 hp"), &o1.hp, &o0.hp);
+
+        if tag == "opt3_lfm3_g16" {
+            emu.arm_udma_fail(3);
+            let (tf, _, hf, of) = emu.draft(anchor, anchor_e, k_test, true);
+            let mf = emu.last_stats[15] as u32;
+            let (usedf, trippedf, disabledf) = emu.query_udma_sim();
+            assert!(usedf > 0 && trippedf == 1 && disabledf == 1);
+            assert_eq!(of.hmx_fallback, 0);
+            assert_ne!(mf & DFLASH_PATH_UDMA_TRIPPED, 0);
+            assert!(format_dflash_path_mask(mf).contains("udma_trip=1"));
+            assert_eq!(tf, t0);
+            assert_f32_bits_eq("lfm3 OPT3 fault hid", &hf, &h0);
+            assert_eq!(of.top_ids, o0.top_ids);
+        }
+    }
+}
+
 fn read_st_i32(st: &SafetensorsFile, name: &str) -> Vec<u32> {
     let (info, raw) = st.tensor_bytes(name).unwrap();
     match info.dtype {
@@ -2548,7 +3080,7 @@ fn real_lfm3_dflash2_emulator() {
     for hmx_sim in [false, true] {
         let etag = if hmx_sim { "HMX" } else { "HVX" };
         let sel = DFlashHostSelector::from_loader(&loader, 16).unwrap();
-        let mut emu = EmuDFlash::spawn(
+        let mut emu = EmuDFlash::spawn_fast(
             hmx_sim,
             cfg.clone(),
             false,
@@ -2611,6 +3143,17 @@ fn real_lfm3_dflash2_emulator() {
                 let (e_toks, _, e_hid, e_out) = emu.draft(anchor, &anc_e, 15, true);
                 if total_rounds == 0 {
                     eprintln!("EMU {etag} LFM3 round 0 took {:.2}s", t0.elapsed().as_secs_f64());
+                }
+                if hmx_sim && ri == 0 {
+                    emu.opt3 = true;
+                    emu.arm_udma_fail(-1);
+                    let (o3_toks, _, o3_hid, o3_out) = emu.draft(anchor, &anc_e, 15, true);
+                    let (used, tripped, disabled) = emu.query_udma_sim();
+                    emu.opt3 = false;
+                    assert!(used > 0 && tripped == 0 && disabled == 0);
+                    assert_eq!(o3_toks, e_toks);
+                    assert_eq!(o3_out.top_ids, e_out.top_ids);
+                    assert!(o3_hid.iter().zip(&e_hid).all(|(a, b)| a.to_bits() == b.to_bits()));
                 }
                 let c_det = cpu.draft_detailed(anchor, 15).unwrap();
                 let ref_ch = &ref_chains[ri * 15..(ri + 1) * 15];
@@ -2757,7 +3300,7 @@ fn real_qwen4_radixark_and_granite_emulator() {
         for hmx_sim in [false, true] {
             let etag = if hmx_sim { "HMX" } else { "HVX" };
             let sel = DFlashHostSelector::from_loader(&loader, 16).unwrap();
-            let mut emu = EmuDFlash::spawn(
+            let mut emu = EmuDFlash::spawn_fast(
                 hmx_sim,
                 cfg.clone(),
                 false,
@@ -2820,6 +3363,17 @@ fn real_qwen4_radixark_and_granite_emulator() {
                         eprintln!("EMU {etag} RadixArk round 0 took {:.2}s", t0.elapsed().as_secs_f64());
                         let (e_k3, _, _, _) = emu.draft(anchor, &anc_e, 3, false);
                         assert_eq!(e_k3, &e_toks[..3], "RadixArk causal k=3 must match k=7 prefix");
+                    }
+                    if hmx_sim && ri == 0 {
+                        emu.opt3 = true;
+                        emu.arm_udma_fail(-1);
+                        let (o3_toks, _, o3_hid, o3_out) = emu.draft(anchor, &anc_e, 7, true);
+                        let (used, tripped, disabled) = emu.query_udma_sim();
+                        emu.opt3 = false;
+                        assert!(used > 0 && tripped == 0 && disabled == 0);
+                        assert_eq!(o3_toks, e_toks);
+                        assert_eq!(o3_out.top_ids, e_out.top_ids);
+                        assert!(o3_hid.iter().zip(&e_hid).all(|(a, b)| a.to_bits() == b.to_bits()));
                     }
                     let c_det = cpu.draft_detailed(anchor, 7).unwrap();
                     let ref_ch = &ref_chains[ri * 7..(ri + 1) * 7];
@@ -2887,7 +3441,7 @@ fn real_qwen4_radixark_and_granite_emulator() {
         ];
         for hmx_sim in [false, true] {
             let etag = if hmx_sim { "HMX" } else { "HVX" };
-            let mut emu = EmuDFlash::spawn(
+            let mut emu = EmuDFlash::spawn_fast(
                 hmx_sim,
                 cfg.clone(),
                 has_own_head,
@@ -2950,6 +3504,17 @@ fn real_qwen4_radixark_and_granite_emulator() {
                         eprintln!("EMU {etag} Granite round 0 took {:.2}s", t0.elapsed().as_secs_f64());
                         let (e_k3, _, _, _) = emu.draft(anchor, &anc_e, 3, false);
                         assert_eq!(e_k3, &e_toks[..3], "Granite causal k=3 must match k=15 prefix");
+                    }
+                    if hmx_sim && ri == 0 {
+                        emu.opt3 = true;
+                        emu.arm_udma_fail(-1);
+                        let (o3_toks, _, o3_hid, o3_out) = emu.draft(anchor, &anc_e, 15, true);
+                        let (used, tripped, disabled) = emu.query_udma_sim();
+                        emu.opt3 = false;
+                        assert!(used > 0 && tripped == 0 && disabled == 0);
+                        assert_eq!(o3_toks, e_toks);
+                        assert_eq!(o3_out.top_ids, e_out.top_ids);
+                        assert!(o3_hid.iter().zip(&e_hid).all(|(a, b)| a.to_bits() == b.to_bits()));
                     }
                     let c_det = cpu.draft_detailed(anchor, 15).unwrap();
                     let ref_ch = &ref_chains[ri * 15..(ri + 1) * 15];

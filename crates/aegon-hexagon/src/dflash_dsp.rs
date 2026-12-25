@@ -53,6 +53,8 @@ pub const DFLASH_PATH_MLP_HVX: u32 = 1 << 5;
 pub const DFLASH_PATH_HEAD_HMX: u32 = 1 << 6;
 pub const DFLASH_PATH_HEAD_HVX: u32 = 1 << 7;
 pub const DFLASH_PATH_UDMA: u32 = 1 << 8;
+pub const DFLASH_PATH_HMX_UDMA: u32 = 1 << 9;
+pub const DFLASH_PATH_UDMA_TRIPPED: u32 = 1 << 10;
 pub const DFLASH_STATS_LEN: usize = 16;
 
 pub const DFLASH_HMX_MIN_B: u32 = 5;
@@ -1017,7 +1019,14 @@ pub fn format_dflash_path_mask(mask: u32) -> String {
     let m = stage(DFLASH_PATH_MLP_HMX, DFLASH_PATH_MLP_HVX);
     let h = stage(DFLASH_PATH_HEAD_HMX, DFLASH_PATH_HEAD_HVX);
     let udma = if (mask & DFLASH_PATH_UDMA) != 0 { 1 } else { 0 };
-    format!("p={p},a={a},m={m},h={h},udma={udma}")
+    let mut s = format!("p={p},a={a},m={m},h={h},udma={udma}");
+    if (mask & DFLASH_PATH_HMX_UDMA) != 0 {
+        s.push_str(",hmx_udma=1");
+    }
+    if (mask & DFLASH_PATH_UDMA_TRIPPED) != 0 {
+        s.push_str(",udma_trip=1");
+    }
+    s
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1152,6 +1161,7 @@ pub struct DFlashHexagonDrafter {
     call_rope_cs: Vec<f32>,
     prefers_device_prefill: bool,
     profile: bool,
+    udma_trip_logged: bool,
     counters: DFlashProfileCounters,
 }
 
@@ -1357,6 +1367,7 @@ impl DFlashHexagonDrafter {
             call_rope_cs: Vec::with_capacity(DFLASH_MAX_INGEST * hd),
             prefers_device_prefill: true,
             profile: crate::dense_profile_enabled(),
+            udma_trip_logged: false,
             counters: DFlashProfileCounters::default(),
         })
     }
@@ -1814,6 +1825,12 @@ impl DFlashHexagonDrafter {
         let mlp_down_ms = ticks_to_ms(stats[13]);
         let head_topk_ms = ticks_to_ms(stats[14]);
         let path_mask = stats[15] as u32;
+        if (path_mask & DFLASH_PATH_UDMA_TRIPPED) != 0 && !self.udma_trip_logged {
+            self.udma_trip_logged = true;
+            eprintln!(
+                "[dflash-hex] WARNING: HMX UDMA staging hit a timeout or DM error and set g_udma_disabled=1; UDMA is now disabled for both DFlash and the target model for the rest of this process"
+            );
+        }
 
         self.counters.draft_rounds += 1;
         self.counters.draft_tokens += out_tokens.len() as u64;
