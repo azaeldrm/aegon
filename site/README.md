@@ -24,7 +24,7 @@ Add it to `site/tools/benchmarks.json` (sizes and memory in GiB, as in `BENCHMAR
 node site/tools/benchmarks.mjs
 ```
 
-This rewrites the speed list in `index.html`. Keep the models in the JSON ordered by the prefill speed of their shown row, fastest first. Each row shows the Hybrid result, or the mode named in the model's `row`, and opens to compare the modes. Sizes, load times and memory stay in the JSON as a record; the page does not show them. Keep the conditions as close as possible; the page leaves them out, and `BENCHMARKS.md` records them. The opening figures and the profile sizes are edited by hand.
+This rewrites the speed list and the Model families speed lines in `index.html`. Each model has a `hexagon` and/or `vulkan` object (reads, writes, memory, optional load and a short `note` shown under the name in that mode). A toggle above the list switches every row between the two processors; rows sort by the prefill of the chosen processor, and a model without that processor sits at the end, marked "GPU only" or "NPU only". The opening figures are edited by hand.
 
 ## Check
 
@@ -48,10 +48,11 @@ The workflow downloads the APK from the release, writes its version, size and SH
 ## Content rules
 
 - Every number comes from `BENCHMARKS.md`, mostly its section 0: `reads` is prefill, `writes` is prose decode with the model's drafter where one helps on prose, otherwise plain prose decode. Grounded decode is left out. Some Vulkan rows (and Hexagon prefill on Qwen3.5-4B) were measured with the q4 file. Per model:
-  - Gemma 4 E2B on Hexagon: prefill with HMX (section V, 727-token prompt), so its row shows Hexagon. The opening figure uses the same number.
+  - Gemma 4 E2B on Hexagon: prefill with HMX (section V, 727-token prompt); decode and memory are Q4 with its drafter on a cool phone (section X4). The opening figures use the same numbers.
+  - Qwen3.5-2B, Qwen3.5-4B and Gemma 4 E4B on Hexagon: decode and memory are Q4 with the drafter (section X4).
   - LFM3-1.7B, MiniCPM5-2B, Granite 4.2 3B/8B: section O1 (`q4`), needle prefill and plain prose decode, because n-gram drafting barely helps on prose and their DSpark drafters are slower there on the phone (LFM3's DSpark figures from section T are in its note). Granite 4.2 8B runs only on Vulkan.
   - MiniCPM5-15B-A2.5B: section U2 (`q2_m`, 12 experts), prefill on the 543-token prompt and decode on the short prompt, with 5.8–6.6 GiB free. Its note gives the free memory and the U3 speed with about 5 GiB free.
   - Qwen4-35B-A3B on Hexagon: the BF16 mixed two-pool file of section R, the 588-token run (prefill 10.01, decode 6.51), which sits inside the 6.2–6.7 tok/s of everyday answers. The 30-token counting run (9.45) is in its note. Its Vulkan figures are from the older `Q2_G32` file.
-- A model's `note` appears inside its dropdown. Use it only for what a single number hides; keep test conditions and before-and-after engine results off the page otherwise.
+- A `note` appears as one short line under the model name, only while its processor is selected. Use it only for what a single number hides; keep test conditions and before-and-after engine results off the page otherwise.
 - Models under 5 tok/s decode on the phone stay off the page. `memory` is peak RSS, in GiB where `BENCHMARKS.md` gives MiB. Load times in the JSON are from older runs.
 - Marks, icons, backdrops and fonts are copied unchanged from the design deck. The marks and icons are also inlined at the top of `index.html`; update both together.

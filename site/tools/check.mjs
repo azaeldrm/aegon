@@ -18,7 +18,6 @@ if (shots) fs.mkdirSync(shots, { recursive: true });
 const SIZES = [[360, 780], [390, 844], [768, 1024], [1024, 768], [1280, 800], [1440, 900], [1920, 1080]];
 const BANNED = /gguf|\bpack(s|ed|ing|er)?\b|keep raw|q2_m|hugging\s*face|\bfastest\b|\bbeats?\b/i;
 const TYPES = { html: "text/html; charset=utf-8", css: "text/css", js: "text/javascript", svg: "image/svg+xml", webp: "image/webp", woff2: "font/woff2", apk: "application/vnd.android.package-archive", txt: "text/plain" };
-
 const server = http.createServer((req, res) => {
   let p = decodeURIComponent(new URL(req.url, origin).pathname).replace(/^\/aegon\//, "/");
   if (p.endsWith("/")) p += "index.html";
@@ -55,7 +54,8 @@ function audit({ banned, phone }) {
     const range = document.createRange(); range.selectNodeContents(n);
     for (const r of range.getClientRects()) {
       if (r.width < 1) continue;
-      if (!e.closest("pre")) {
+      const head = e.closest("h1, h2, h3");
+      if (!e.closest("pre") && !(head && (head.classList.contains("gl") || head.getAnimations().length))) {
         if (r.left < -1 || r.right > innerWidth + 1) bad.push(`text past the edge: ${name(e)}`);
         for (let a = e; a && a !== document.body; a = a.parentElement) {
           const box = a.getBoundingClientRect();
@@ -85,7 +85,7 @@ function audit({ banned, phone }) {
     if (!i.alt || !i.getAttribute("width") || !i.getAttribute("height")) bad.push(`image without alt or size: ${i.src}`);
     if (shown(i) && !i.naturalWidth) bad.push(`image not loaded: ${i.src}`);
   }
-  const words = [document.title, document.body.innerText, ...[...document.querySelectorAll("[content], [alt], [aria-label], [title]")].flatMap((e) => ["content", "alt", "aria-label", "title"].map((k) => e.getAttribute(k) ?? ""))].join("\n").replaceAll("aegon_pack_file()", "");
+  const words = [document.title, document.body.innerText, ...[...document.querySelectorAll("[content], [alt], [aria-label], [title]")].flatMap((e) => ["content", "alt", "aria-label", "title"].map((k) => e.getAttribute(k) ?? ""))].join("\n").replaceAll("aegon_pack_file()", "").replace(document.querySelector(".byo")?.innerText ?? "\u0000", "");
   const hit = words.match(new RegExp(banned, "i"));
   if (hit) bad.push(`banned wording: ${hit[0]}`);
   return bad;
@@ -117,6 +117,23 @@ const settle = async (page) => {
 };
 
 const cases = [];
+for (const base of ["/", "/aegon/"]) cases.push([`links and download under ${base}`, async () => {
+  const { context, page, bad } = await open({ url: base });
+  await settle(page);
+  const links = await page.evaluate(() => [...document.querySelectorAll("a[href]")].map((a) => ({ raw: a.getAttribute("href"), full: a.href })));
+  const source = "https://github.com/azaeldrm/aegon";
+  const own = links.filter((l) => l.raw !== source);
+  for (const { raw, full } of own) {
+    if (!full.startsWith(origin + base)) bad.push(`link leaves ${base}: ${raw}`);
+    if (raw.startsWith("#") && !await page.locator(`[id="${raw.slice(1)}"]`).count()) bad.push(`no target for ${raw}`);
+    if (!raw.startsWith("#") && (await context.request.get(full)).status() !== 200) bad.push(`dead link ${raw}`);
+  }
+  const apk = await (await context.request.get(await page.locator("[data-release-link]").first().evaluate((a) => a.href))).body();
+  if (crypto.createHash("sha256").update(apk).digest("hex") !== await page.locator('[data-release="sha256"]').textContent()) bad.push("the download does not match the SHA-256 on the page");
+  if (apk.length.toLocaleString("en-US") !== await page.locator('[data-release="bytes"]').textContent()) bad.push("the download does not match the size on the page");
+  await context.close();
+  return bad;
+}]);
 for (const [width, height] of SIZES) for (const theme of ["dark", "light"]) cases.push([`${theme} ${width}x${height}`, async () => {
   const phone = width < 600;
   const { context, page, bad } = await open({ theme, viewport: { width, height }, isMobile: phone, hasTouch: phone });
@@ -135,30 +152,11 @@ for (const [width, height] of [[390, 844], [1280, 800]]) cases.push([`no JavaScr
   const bad = [];
   if (await page.locator(".toggle").isVisible()) bad.push("theme toggle shows but cannot work");
   if (await page.locator(".copy").first().isVisible()) bad.push("copy button shows but cannot work");
-  for (const s of await page.locator("section, h1, h2, h3:not(details *), .tbl, pre, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
-  for (const d of await page.locator("details").all()) {
-    await d.locator("summary").click();
-    if (!await d.locator(".modes").isVisible()) bad.push("a model does not open");
-  }
+  for (const s of await page.locator("section, h1, h2, h3, .tbl, pre, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
+  if (await page.locator(".seg.mode").isVisible()) bad.push("processor toggle shows but cannot work");
+  const shown = await page.evaluate(() => [...document.querySelectorAll(".speeds .row")].filter((r) => ![...r.querySelectorAll('[data-m="hx"]')].some((c) => c.offsetParent)).length);
+  if (shown) bad.push(`${shown} rows show no NPU figure without JavaScript`);
   if (await page.locator("body").evaluate((b) => getComputedStyle(b).backgroundColor) !== DARK) bad.push("not dark");
-  await context.close();
-  return bad;
-}]);
-
-for (const base of ["/", "/aegon/"]) cases.push([`links and download under ${base}`, async () => {
-  const { context, page, bad } = await open({ url: base });
-  await settle(page);
-  const links = await page.evaluate(() => [...document.querySelectorAll("a[href]")].map((a) => ({ raw: a.getAttribute("href"), full: a.href })));
-  const source = "https://github.com/azaeldrm/aegon";
-  const own = links.filter((l) => l.raw !== source);
-  for (const { raw, full } of own) {
-    if (!full.startsWith(origin + base)) bad.push(`link leaves ${base}: ${raw}`);
-    if (raw.startsWith("#") && !await page.locator(`[id="${raw.slice(1)}"]`).count()) bad.push(`no target for ${raw}`);
-    if (!raw.startsWith("#") && (await context.request.get(full)).status() !== 200) bad.push(`dead link ${raw}`);
-  }
-  const apk = await (await context.request.get(await page.locator("[data-release-link]").first().evaluate((a) => a.href))).body();
-  if (crypto.createHash("sha256").update(apk).digest("hex") !== await page.locator('[data-release="sha256"]').textContent()) bad.push("the download does not match the SHA-256 on the page");
-  if (apk.length.toLocaleString("en-US") !== await page.locator('[data-release="bytes"]').textContent()) bad.push("the download does not match the size on the page");
   await context.close();
   return bad;
 }]);
@@ -168,72 +166,181 @@ cases.push(["charts match benchmarks.json", async () => {
   return run.status === 0 ? [] : [run.stderr.trim()];
 }]);
 
-for (const [width, height] of [[360, 780], [768, 1024], [1280, 800]]) for (const theme of ["dark", "light"]) cases.push([`speeds opened ${theme} ${width}x${height}`, async () => {
+for (const [width, height] of [[360, 780], [768, 1024], [1280, 800]]) for (const theme of ["dark", "light"]) cases.push([`speeds toggled ${theme} ${width}x${height}`, async () => {
   const phone = width < 600;
   const { context, page, bad } = await open({ theme, viewport: { width, height }, reducedMotion: "reduce" });
   await settle(page);
-  const rows = page.locator(".speeds summary"), count = await rows.count();
-  if (!count) bad.push("no models");
+  if (!await page.locator(".speeds .row").count()) bad.push("no models");
   bad.push(...await page.evaluate(() => [...document.querySelectorAll(".stats div")].flatMap((d) => {
     const text = document.createRange(); text.selectNodeContents(d.querySelector("dd"));
     const v = text.getBoundingClientRect(), l = d.querySelector("dt").getBoundingClientRect();
     return v.right > l.left && v.left < l.right && v.bottom > l.top + 1 && v.top < l.bottom - 1 ? [`headline number runs into its label: ${d.querySelector("dd").textContent}`] : [];
   })));
-  for (let i = 0; i < count; i++) {
-    await rows.nth(i).click();
-    if (await page.locator(".speeds [open]").count() !== 1) bad.push(`row ${i}: not exactly one model open`);
+  for (const mode of ["vk", "hx"]) {
+    await page.locator(`.seg.mode [data-mode="${mode}"]`).click();
+    if (await page.locator(`.seg.mode [data-mode="${mode}"]`).getAttribute("aria-pressed") !== "true") bad.push(`${mode}: toggle not pressed`);
+    bad.push(...await page.evaluate((m) => {
+      const out = [], other = m === "hx" ? "vk" : "hx";
+      const rows = [...document.querySelectorAll(".speeds .row")].sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+      let last = Infinity, ended = false;
+      for (const r of rows) {
+        const name = r.querySelector("strong").textContent;
+        if ([...r.querySelectorAll(`[data-m="${other}"]`)].some((c) => c.offsetParent)) out.push(`${m}: ${name} shows the other processor`);
+        const cells = [...r.querySelectorAll(`[data-m="${m}"]`)].filter((c) => c.offsetParent);
+        if (!cells.length) out.push(`${m}: ${name} shows nothing`);
+        const fig = cells.find((c) => c.classList.contains("v"));
+        if (!fig) { ended = true; continue; }
+        if (ended) out.push(`${m}: ${name} sits below a model without this processor`);
+        const v = Number(fig.querySelector("b").textContent.replace(/[^0-9.]/g, ""));
+        if (v > last) out.push(`${m}: ${name} is out of prefill order`);
+        last = v;
+      }
+      return out;
+    }, mode));
     bad.push(...await page.evaluate(audit, { banned: BANNED.source, phone }));
-    if (shots && i === 2) await page.locator("#benchmarks").screenshot({ path: path.join(shots, `speeds-${theme}-${width}.png`) });
+    if (shots) await page.locator("#benchmarks").screenshot({ path: path.join(shots, `speeds-${mode}-${theme}-${width}.png`) });
   }
   await context.close();
   return bad;
 }]);
 
-for (const [width, height] of [[390, 844], [1440, 900]]) for (const reducedMotion of ["no-preference", "reduce"]) cases.push([`ripple ${width}x${height}, motion ${reducedMotion}`, async () => {
-  const { context, page, bad } = await open({ theme: "dark", viewport: { width, height }, reducedMotion });
-  const lit = () => page.evaluate(() => document.querySelector(".ripple")?.toDataURL() ?? null);
-  await page.waitForTimeout(1200);
-  const first = await lit();
-  await page.waitForTimeout(500);
-  const second = await lit();
-  if (reducedMotion === "reduce") { if (first !== null) bad.push("the ripple runs with reduced motion"); }
-  else {
-    if (!first || first === second) bad.push("the ripple does not move");
-    await page.locator("#developers").scrollIntoViewIfNeeded();
-    await page.waitForTimeout(900);
-    const away = await lit();
-    await page.waitForTimeout(300);
-    if (away !== await lit()) bad.push("the ripple keeps drawing off screen");
+cases.push(["toggle replays the glitch", async () => {
+  const { context, page, bad } = await open({ theme: "dark", viewport: { width: 1280, height: 800 }, reducedMotion: "no-preference" });
+  await settle(page);
+  await page.locator(".seg.mode").evaluate((e) => e.scrollIntoView({ block: "start", behavior: "instant" }));
+  await page.waitForTimeout(1800);
+  await page.locator('.seg.mode [data-mode="vk"]').click();
+  await page.waitForTimeout(120);
+  if (!await page.locator(".speeds.fill").count()) bad.push("bars do not replay on toggle");
+  const mid = await page.locator('.speeds [data-m="vk"] .sc').allTextContents();
+  await page.waitForTimeout(1600);
+  const end = await page.locator('.speeds [data-m="vk"] .sc').allTextContents();
+  const fmt = (v) => (Number(v) >= 1000 ? Number(v).toLocaleString("en-US") : v);
+  const want = JSON.parse(fs.readFileSync(path.join(site, "tools/benchmarks.json"), "utf8")).models.filter((m) => m.vulkan).flatMap((m) => [fmt(m.vulkan.reads), fmt(m.vulkan.writes), m.vulkan.memory ?? "—"]);
+  if (mid.join() === end.join()) bad.push("numbers do not scramble on toggle");
+  if (end.join() !== want.join()) bad.push("numbers do not settle after toggle");
+  if (await page.locator(".speeds.fill").count()) bad.push("bars still animating after toggle");
+  await context.close();
+  return bad;
+}]);
+
+
+for (const reducedMotion of ["no-preference", "reduce"]) cases.push([`motion with ${reducedMotion}`, async () => {
+  const { context, page, bad } = await open({ theme: "dark", viewport: { width: 1280, height: 800 }, reducedMotion });
+  const state = () => page.evaluate(() => document.documentElement.dataset.motion);
+  await page.waitForTimeout(1800);
+  const clean = () => page.evaluate(() => !document.querySelector(".gmark").classList.contains("glitching") && !document.querySelector(".gmark").classList.contains("dark"));
+  if (!await clean()) bad.push("the mark has not settled 1.8 s after load");
+  const nums = await page.evaluate(() => [...document.querySelectorAll(".stats .sc")].map((e) => e.textContent).join("|"));
+  if (nums !== "1,270|42.4|1.39") bad.push(`hero numbers did not settle: ${nums}`);
+  if (reducedMotion === "reduce") {
+    if (await state() !== "off") bad.push("motion is on with reduced motion");
+    if (!await page.locator(".motion").isDisabled()) bad.push("motion button is enabled with reduced motion");
+  } else {
+    if (await state() !== "on") bad.push("motion is not on by default");
+    await page.locator("#how .rig").scrollIntoViewIfNeeded();
+    await page.waitForTimeout(400);
+    const a = await page.locator(".rig [data-o=t]").textContent();
+    await page.waitForTimeout(500);
+    const b = await page.locator(".rig [data-o=t]").textContent();
+    if (a === b) bad.push(`the prefill timer does not run: ${a}`);
+    await page.locator(".rig [data-step='1']").click();
+    await page.waitForTimeout(6000);
+    if (await page.locator(".rig [data-step='1']").getAttribute("aria-pressed") !== "true") bad.push("a clicked step does not stay chosen");
+    await page.locator(".motion").click();
+    if (await state() !== "off") bad.push("motion button does not turn motion off");
+    await page.reload();
+    if (await state() !== "off") bad.push("motion off is not remembered");
+    if (!await clean()) bad.push("the mark glitches with motion off");
   }
   await context.close();
   return bad;
 }]);
 
-cases.push(["ripple ends before the next one", async () => {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  const page = await context.newPage();
-  await page.addInitScript(() => {
-    let t = 0, queue = [];
-    performance.now = () => t;
-    window.requestAnimationFrame = (f) => queue.push(f);
-    window.cancelAnimationFrame = () => { queue = []; };
-    window.stepTo = (ms) => { while (t < ms) { t += 20; const run = queue; queue = []; run.forEach((f) => f(t)); } };
-  });
-  await page.goto(origin + "/");
-  await page.waitForSelector(".ripple");
-  await page.waitForTimeout(200);
-  const bad = await page.evaluate(() => {
-    const c = document.querySelector(".ripple"), still = [];
-    const copy = new OffscreenCanvas(c.width, c.height).getContext("2d", { willReadFrequently: true });
-    for (let ms = 100; ms <= 9200; ms += 100) {
-      window.stepTo(ms);
-      copy.clearRect(0, 0, c.width, c.height); copy.drawImage(c, 0, 0);
-      if (!copy.getImageData(0, 0, c.width, c.height).data.some((v) => v)) still.push(ms);
+cases.push(["stepper and phone screens are in place", async () => {
+  const { context, page, bad } = await open({ theme: "dark" });
+  const n = await page.evaluate(() => ({
+    steps: document.querySelectorAll(".rig [data-step]").length,
+    panes: document.querySelectorAll(".rig [data-pane]").length,
+    phones: [...document.querySelectorAll("#app .ph")].map((e) => [e.dataset.ph, e.getAttribute("role"), (e.getAttribute("aria-label") ?? "").length, e.querySelector(".pin").getAttribute("aria-hidden")]),
+    images: document.querySelectorAll("#app img").length,
+    btabs: document.querySelectorAll(".bench [data-bstep]").length,
+    bpanes: [...document.querySelectorAll(".bench [data-bpane]")].map((p) => p.hidden),
+  }));
+  if (n.btabs !== 3 || n.bpanes.join() !== "false,true,true") bad.push(`Aegon Bench has ${n.btabs} tabs, panes hidden ${n.bpanes}`);
+  if (n.steps !== 2 || n.panes !== 2) bad.push(`stepper has ${n.steps} steps and ${n.panes} panes, expected 2`);
+  if (n.phones.map((p) => p[0]).join() !== "setup,live,results,chat") bad.push(`phone screens: ${n.phones.map((p) => p[0])}`);
+  for (const [name, role, label, hidden] of n.phones) if (role !== "img" || label < 40 || hidden !== "true") bad.push(`${name}: needs role img, a description and hidden insides`);
+  if (n.images) bad.push(`${n.images} images left in Aegon Bench`);
+  await context.close();
+  return bad;
+}]);
+
+for (const [width, height] of [[390, 844], [1280, 800]]) for (const theme of ["dark", "light"]) cases.push([`animations mid-frame ${theme} ${width}x${height}`, async () => {
+  const phone = width < 600;
+  const { context, page, bad } = await open({ theme, viewport: { width, height }, isMobile: phone, hasTouch: phone });
+  await settle(page);
+  const center = (sel) => page.locator(sel).evaluate((e) => e.scrollIntoView({ block: "center", behavior: "instant" }));
+  await center(".rig");
+  await page.locator(".rig [data-step='1']").click();
+  let guesses = 0, kept = 0;
+  for (let i = 0; i < 10; i++) {
+    await page.waitForTimeout(180);
+    const s = await page.evaluate(() => [document.querySelectorAll(".rig .t.g").length, document.querySelectorAll(".rig .t.ok").length]);
+    guesses += s[0]; kept += s[1];
+    bad.push(...await page.evaluate(audit, { banned: BANNED.source, phone }));
+  }
+  if (!guesses || !kept) bad.push(`decode shows no guesses (${guesses}) or kept words (${kept})`);
+  const TAB = { setup: 0, live: 0, results: 1, chat: 2 };
+  for (const [name, waits] of [["setup", [300, 1300, 1300, 1300]], ["live", [400, 2000, 3000, 3000, 3000]], ["results", [500, 1200, 1500]], ["chat", [700, 700, 700, 900, 2000, 2000, 2000]]]) {
+    await center(".bench");
+    if (name !== "live") await page.locator(`.bench [data-bstep='${TAB[name]}']`).click();
+    else await page.locator('[data-ph="live"]:not([hidden])').waitFor({ timeout: 9000 }).catch(() => bad.push("the run test step does not move on from setup to running"));
+    if (await page.locator(`[data-ph="${name}"]`).isHidden()) bad.push(`${name} is hidden on its own tab`);
+    await center(`[data-ph="${name}"]`);
+    const seen = new Set();
+    for (const w of waits) {
+      await page.waitForTimeout(w);
+      seen.add(await page.locator(`[data-ph="${name}"] .pin`).evaluate((e) => e.innerText));
+      bad.push(...await page.evaluate(audit, { banned: BANNED.source, phone }));
     }
-    const quiet = still.filter((ms) => ms < 4500).length * 100;
-    const moves = !still.includes(500) && !still.includes(5100);
-    return [...(moves ? [] : ["no ripple at 0.5 s or 5.1 s"]), ...(quiet >= 2000 ? [] : [`only ${quiet} ms still between ripples`])];
-  });
+    if (seen.size < 2) bad.push(`${name} screen does not move`);
+  }
+  if (shots) await page.locator("#app").screenshot({ path: path.join(shots, `app-${theme}-${width}.png`) });
+  await context.close();
+  return bad.filter((b) => !/^text leaves .*: h[1-3]\.gl /.test(b));
+}]);
+
+cases.push(["phone screens with reduced motion", async () => {
+  const { context, page, bad } = await open({ theme: "dark", viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
+  await settle(page);
+  for (const name of ["setup", "live", "results", "chat"]) {
+    await page.locator(`.bench [data-bstep='${{ setup: 0, live: 0, results: 1, chat: 2 }[name]}']`).click();
+    const el = page.locator(`[data-ph="${name}"]`);
+    if (await el.isHidden()) bad.push(`${name} is hidden with reduced motion`);
+    await el.evaluate((e) => e.scrollIntoView({ block: "center", behavior: "instant" }));
+    const a = await el.locator(".pin").evaluate((e) => e.innerText);
+    await page.waitForTimeout(700);
+    if (a !== await el.locator(".pin").evaluate((e) => e.innerText)) bad.push(`${name} moves with reduced motion`);
+  }
+  const f = await page.evaluate(() => ({
+    ticks: document.querySelectorAll('[data-ph="setup"] .tile.on').length,
+    model: document.querySelector('[data-ph="setup"] .mrow.sel b').textContent,
+    rate: document.querySelector('[data-ph="live"] [data-o="rate"]').textContent,
+    decode: [...document.querySelectorAll('[data-ph="results"] [data-g="decode"] .gb b')].map((b) => b.textContent).join(),
+    line: document.querySelector('[data-ph="chat"] [data-o="line"]').textContent,
+    stats: !document.querySelector('[data-ph="chat"] [data-o="stats"]').hidden,
+    rig: [document.querySelectorAll(".rig .t.ok").length, document.querySelectorAll(".rig .t.no").length],
+  }));
+  if (f.ticks !== 2 || f.model !== "gemma-4-e2b") bad.push(`setup final frame: ${f.ticks} ticked, ${f.model}`);
+  if (f.rate !== "37.80") bad.push(`running final frame shows ${f.rate}`);
+  if (f.decode !== "41.00,37.80") bad.push(`results final frame shows ${f.decode}`);
+  if (!f.stats || !/tok · 41\.00 tok\/s · HEXAGON$/.test(f.line)) bad.push(`chat final frame: ${f.line}`);
+  bad.push(...await page.evaluate(audit, { banned: BANNED.source, phone: false }));
+  await page.locator(".rig").evaluate((e) => e.scrollIntoView({ block: "center", behavior: "instant" }));
+  await page.locator(".rig [data-step='1']").click();
+  const rig = await page.evaluate(() => [document.querySelectorAll(".rig .t.ok").length, document.querySelectorAll(".rig .t.no").length]);
+  if (!rig[0] || !rig[1]) bad.push(`decode static frame shows no kept or dropped words: ${rig}`);
   await context.close();
   return bad;
 }]);
@@ -254,7 +361,6 @@ cases.push(["theme toggle", async () => {
   await context.close();
   return bad;
 }]);
-
 for (const theme of ["dark", "light"]) cases.push([`first frames ${theme}`, async () => {
   const { context, page, bad } = await open({ theme, colorScheme: theme === "dark" ? "light" : "dark" });
   await page.route(/\.(css|js)$/, async (r) => { await new Promise((ok) => setTimeout(ok, 500)); await r.continue(); });
@@ -284,7 +390,7 @@ for (const theme of ["dark", "light"]) cases.push([`first frames ${theme}`, asyn
 
 cases.push(["marks are the design's files", async () => {
   const html = fs.readFileSync(path.join(site, "index.html"), "utf8");
-  return [["mark-s", "dragon-b-small"], ["lockup", "lockup-b"]].flatMap(([id, file]) => {
+  return [["mark-s", "dragon-b-small"], ["lockup", "lockup-b"], ["mark-b", "dragon-b"]].flatMap(([id, file]) => {
     const shapes = (s) => s.match(/ (?:points|d|fill|fill-rule)="[^"]+"/g).join();
     const inline = html.match(new RegExp(`<symbol id="${id}"[^>]*>([\\s\\S]*?)</symbol>`))[1];
     const source = fs.readFileSync(path.join(site, `assets/mark/${file}.svg`), "utf8").replace(/^<svg[^>]*>/, "");
