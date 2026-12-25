@@ -67,6 +67,32 @@ public class AegonSession internal constructor(
         }
     }
 
+    /** Returns the session's effective context length in tokens; throws [IllegalStateException] if closed. */
+    public fun maxContext(): Int = withSessionHandle { ptr -> native.sessionMaxContext(ptr) }
+
+    /**
+     * Replaces the session sampler without resetting the KV cache or speculative state.
+     * @throws IllegalArgumentException on invalid parameters, [AegonException] on error, or [IllegalStateException] if closed.
+     */
+    @JvmOverloads
+    public fun setSampling(
+        temperature: Float,
+        topP: Float = 0.95f,
+        topK: Int = 40,
+        seed: Long = 0L,
+    ) {
+        require(temperature.isFinite() && temperature >= 0.0f) {
+            "temperature must be finite and >= 0.0f, got $temperature"
+        }
+        require(topP.isFinite() && topP >= 0.0f && topP <= 1.0f) {
+            "topP must be finite and in [0.0f, 1.0f], got $topP"
+        }
+        require(topK >= 0) { "topK must be >= 0, got $topK" }
+        withSessionHandle { ptr ->
+            native.setSampling(ptr, temperature, topP, topK, seed)
+        }
+    }
+
     /**
      * Attaches a native MTP draft model directory, or passes `null`/blank to detach.
      * Must be called before prefill or after [reset]. Throws [AegonException] on error.

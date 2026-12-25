@@ -38,6 +38,29 @@ public class AegonEngine internal constructor(
     /** Loads a `.aegon` or `.gguf` model from [modelFile]. */
     public fun loadModel(modelFile: File): AegonModel = loadModel(modelFile.absolutePath)
 
+    /**
+     * Queries the maximum loadable context length in tokens for [modelPath] without loading weights.
+     * Returns `0` when the active backend reports no known limit.
+     * @throws AegonException on I/O or backend errors, or [IllegalStateException] if closed.
+     */
+    public fun modelMaxContext(modelPath: String): Int {
+        require(modelPath.isNotBlank()) { "Model path must not be blank" }
+        return native.modelMaxContext(requireHandle(), modelPath)
+    }
+
+    /** Queries the maximum loadable context length in tokens for [modelFile] without loading weights. */
+    public fun modelMaxContext(modelFile: File): Int = modelMaxContext(modelFile.absolutePath)
+
+    /**
+     * Sets active MoE experts per token for subsequently loaded models (`0` uses the default).
+     * Ignored by dense models and models already loaded.
+     * @throws IllegalArgumentException if [topK] is negative, [AegonException] on error, or [IllegalStateException] if closed.
+     */
+    public fun setMoeTopK(topK: Int) {
+        require(topK >= 0) { "topK must be >= 0, got $topK" }
+        native.setMoeTopK(requireHandle(), topK)
+    }
+
     /** Destroys the engine; idempotent. Close associated [AegonModel] and [AegonSession] instances first. */
     override fun close() {
         val ptr = handle.getAndSet(0L)
@@ -76,6 +99,19 @@ public class AegonEngine internal constructor(
                 native = JniAegonNativeBridge,
             )
         }
+
+        /**
+         * Reclaims memory across active sessions according to [level] and returns bytes released.
+         * Thread-safe; safe to call from the main thread during inference.
+         */
+        @JvmStatic
+        public fun trimMemory(level: AegonTrimLevel): Long =
+            trimMemoryInternal(level = level, native = JniAegonNativeBridge)
+
+        internal fun trimMemoryInternal(
+            level: AegonTrimLevel,
+            native: AegonNativeBridge,
+        ): Long = native.trimMemory(level.nativeCode)
 
         internal fun isExtractNativeLibsEnabled(applicationInfoFlags: Int): Boolean =
             (applicationInfoFlags and ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS) != 0

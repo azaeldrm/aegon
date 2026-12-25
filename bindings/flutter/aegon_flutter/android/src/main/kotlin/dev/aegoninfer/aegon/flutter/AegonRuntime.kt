@@ -11,6 +11,7 @@ import dev.aegoninfer.aegon.AegonSpecStats
 import dev.aegoninfer.aegon.AegonStats
 import dev.aegoninfer.aegon.AegonStatus
 import dev.aegoninfer.aegon.AegonTokenCallback
+import dev.aegoninfer.aegon.AegonTrimLevel
 import dev.aegoninfer.aegon.AegonVisionStats
 import dev.aegoninfer.aegon.Backend
 import dev.aegoninfer.aegon.SpeculativeMode
@@ -127,6 +128,15 @@ internal object AegonWireCodec {
         }
     }
 
+    fun parseTrimLevel(raw: Any?): AegonTrimLevel {
+        val value = toExactInt(
+            raw ?: throw IllegalArgumentException("Missing integer argument 'level'"),
+            "level",
+        )
+        return AegonTrimLevel.fromNativeCodeOrNull(value)
+            ?: throw IllegalArgumentException("Unsupported trim level: $value")
+    }
+
     fun requireArgs(arguments: Any?): Map<*, *> =
         arguments as? Map<*, *> ?: throw IllegalArgumentException("Arguments must be a map")
 
@@ -159,6 +169,19 @@ internal object AegonWireCodec {
     fun optionalLong(args: Map<*, *>, key: String, default: Long): Long {
         val raw = args[key] ?: return default
         return toExactLong(raw, key)
+    }
+
+    fun requireFloat(args: Map<*, *>, key: String): Float {
+        val raw = args[key]
+            ?: throw IllegalArgumentException("Missing number argument '$key'")
+        if (raw !is Number) {
+            throw IllegalArgumentException("Argument '$key' must be a number")
+        }
+        val value = raw.toFloat()
+        if (!value.isFinite()) {
+            throw IllegalArgumentException("Argument '$key' must be finite")
+        }
+        return value
     }
 
     fun optionalFloat(args: Map<*, *>, key: String, default: Float): Float {
@@ -390,6 +413,9 @@ internal class AegonRuntime(
             when (method) {
                 AegonContract.METHOD_CREATE_ENGINE -> handleCreateEngine(arguments, once)
                 AegonContract.METHOD_CLOSE_ENGINE -> handleCloseEngine(arguments, once)
+                AegonContract.METHOD_MODEL_MAX_CONTEXT -> handleModelMaxContext(arguments, once)
+                AegonContract.METHOD_SET_MOE_TOP_K -> handleSetMoeTopK(arguments, once)
+                AegonContract.METHOD_TRIM_MEMORY -> handleTrimMemory(arguments, once)
                 AegonContract.METHOD_LOAD_MODEL -> handleLoadModel(arguments, once)
                 AegonContract.METHOD_CLOSE_MODEL -> handleCloseModel(arguments, once)
                 AegonContract.METHOD_MODEL_HAS_VISION -> handleModelHasVision(arguments, once)
@@ -397,6 +423,8 @@ internal class AegonRuntime(
                 AegonContract.METHOD_CREATE_SESSION -> handleCreateSession(arguments, once)
                 AegonContract.METHOD_RESET_SESSION -> handleResetSession(arguments, once)
                 AegonContract.METHOD_CLOSE_SESSION -> handleCloseSession(arguments, once)
+                AegonContract.METHOD_SESSION_MAX_CONTEXT -> handleSessionMaxContext(arguments, once)
+                AegonContract.METHOD_SET_SAMPLING -> handleSetSampling(arguments, once)
                 AegonContract.METHOD_SET_DRAFT_MODEL -> handleSetDraftModel(arguments, once)
                 AegonContract.METHOD_SET_LOOPS -> handleSetLoops(arguments, once)
                 AegonContract.METHOD_GET_LOOPS -> handleGetLoops(arguments, once)
@@ -489,6 +517,37 @@ internal class AegonRuntime(
         }
     }
 
+    private fun handleModelMaxContext(arguments: Any?, once: OnceResult) {
+        val args = AegonWireCodec.requireArgs(arguments)
+        val engineId = AegonWireCodec.requireString(args, "engineId")
+        val modelPath = normalizeLocalPath(AegonWireCodec.requireString(args, "modelPath"))
+        require(modelPath.isNotBlank()) { "Model path must not be blank" }
+        submitInference(once) {
+            val engine = getEngine(engineId)
+                ?: throw IllegalArgumentException("Unknown or closed engine handle: $engineId")
+            once.success(engine.handle.modelMaxContext(modelPath))
+        }
+    }
+
+    private fun handleSetMoeTopK(arguments: Any?, once: OnceResult) {
+        val args = AegonWireCodec.requireArgs(arguments)
+        val engineId = AegonWireCodec.requireString(args, "engineId")
+        val topK = AegonWireCodec.requireInt(args, "topK")
+        require(topK >= 0) { "topK must be >= 0, got $topK" }
+        submitInference(once) {
+            val engine = getEngine(engineId)
+                ?: throw IllegalArgumentException("Unknown or closed engine handle: $engineId")
+            engine.handle.setMoeTopK(topK)
+            once.success(null)
+        }
+    }
+
+    private fun handleTrimMemory(arguments: Any?, once: OnceResult) {
+        val args = AegonWireCodec.requireArgs(arguments)
+        val level = AegonWireCodec.parseTrimLevel(args["level"])
+        once.success(sdk.trimMemory(level))
+    }
+
     private fun handleLoadModel(arguments: Any?, once: OnceResult) {
         val args = AegonWireCodec.requireArgs(arguments)
         val engineId = AegonWireCodec.requireString(args, "engineId")
@@ -573,6 +632,34 @@ internal class AegonRuntime(
         cancelSessionById(sessionId)
         submitInference(once) {
             closeSessionOnInference(sessionId)
+            once.success(null)
+        }
+    }
+
+    private fun handleSessionMaxContext(arguments: Any?, once: OnceResult) {
+        val args = AegonWireCodec.requireArgs(arguments)
+        val sessionId = AegonWireCodec.requireString(args, "sessionId")
+        submitInference(once) {
+            val session = getSession(sessionId)
+                ?: throw IllegalArgumentException("Unknown or closed session handle: $sessionId")
+            once.success(session.handle.maxContext())
+        }
+    }
+
+    private fun handleSetSampling(arguments: Any?, once: OnceResult) {
+        val args = AegonWireCodec.requireArgs(arguments)
+        val sessionId = AegonWireCodec.requireString(args, "sessionId")
+        val temperature = AegonWireCodec.requireFloat(args, "temperature")
+        val topP = AegonWireCodec.optionalFloat(args, "topP", 0.95f)
+        val topK = AegonWireCodec.optionalInt(args, "topK", 40)
+        val seed = AegonWireCodec.optionalLong(args, "seed", 0L)
+        require(temperature >= 0.0f) { "temperature must be >= 0.0, got $temperature" }
+        require(topP in 0.0f..1.0f) { "topP must be in [0.0, 1.0], got $topP" }
+        require(topK >= 0) { "topK must be >= 0, got $topK" }
+        submitInference(once) {
+            val session = getSession(sessionId)
+                ?: throw IllegalArgumentException("Unknown or closed session handle: $sessionId")
+            session.handle.setSampling(temperature, topP, topK, seed)
             once.success(null)
         }
     }

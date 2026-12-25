@@ -42,5 +42,6 @@ export 'src/types.dart'
         AegonSpeculativeMode,
         AegonStats,
         AegonTokenEvent,
+        AegonTrimLevel,
         AegonVisionStats,
         aegonImageMarker;

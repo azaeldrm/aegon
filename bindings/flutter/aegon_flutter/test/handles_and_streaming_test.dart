@@ -49,6 +49,23 @@ final class _FakePlatform extends AegonPlatform {
   }
 
   @override
+  Future<int> modelMaxContext(String engineId, String modelPath) async {
+    log.add('modelMaxContext:$engineId:$modelPath');
+    return 8192;
+  }
+
+  @override
+  Future<void> setMoeTopK(String engineId, int topK) async {
+    log.add('setMoeTopK:$engineId:$topK');
+  }
+
+  @override
+  Future<int> trimMemory(AegonTrimLevel level) async {
+    log.add('trimMemory:${level.value}');
+    return level.value * 1024;
+  }
+
+  @override
   Future<String> loadModel(String engineId, String path) async {
     log.add('loadModel:$engineId:$path');
     final Completer<String>? gate = loadModelGate;
@@ -98,6 +115,23 @@ final class _FakePlatform extends AegonPlatform {
   @override
   Future<void> closeSession(String sessionId) async {
     log.add('closeSession:$sessionId');
+  }
+
+  @override
+  Future<int> sessionMaxContext(String sessionId) async {
+    log.add('sessionMaxContext:$sessionId');
+    return 4096;
+  }
+
+  @override
+  Future<void> setSampling(
+    String sessionId, {
+    required double temperature,
+    double topP = 0.95,
+    int topK = 40,
+    int seed = 0,
+  }) async {
+    log.add('setSampling:$sessionId:$temperature:$topP:$topK:$seed');
   }
 
   @override
@@ -618,6 +652,8 @@ void main() {
         1,
       );
       expect(session.reset, throwsStateError);
+      expect(session.maxContext, throwsStateError);
+      expect(() => session.setSampling(temperature: 0.5), throwsStateError);
       expect(() => session.generate('x'), throwsStateError);
       expect(session.getStats, throwsStateError);
 
@@ -640,6 +676,8 @@ void main() {
         1,
       );
       expect(() => engine.loadModel('/other.aegon'), throwsStateError);
+      expect(() => engine.modelMaxContext('/other.aegon'), throwsStateError);
+      expect(() => engine.setMoeTopK(2), throwsStateError);
     });
 
     test(
@@ -800,5 +838,117 @@ void main() {
         throwsArgumentError,
       );
     });
+  });
+
+  group('engine and session runtime controls', () {
+    test('modelMaxContext validates path and forwards to platform', () async {
+      final AegonEngine engine = await AegonFlutter.createEngine();
+
+      expect(await engine.modelMaxContext('/m.aegon'), 8192);
+      expect(fake.log, contains('modelMaxContext:eng_1:/m.aegon'));
+
+      expect(() => engine.modelMaxContext(''), throwsArgumentError);
+      expect(() => engine.modelMaxContext('   '), throwsArgumentError);
+
+      await engine.close();
+    });
+
+    test(
+      'setMoeTopK validates non-negative topK and forwards to platform',
+      () async {
+        final AegonEngine engine = await AegonFlutter.createEngine();
+
+        await engine.setMoeTopK(0);
+        await engine.setMoeTopK(6);
+        expect(
+          fake.log,
+          containsAllInOrder(<String>[
+            'setMoeTopK:eng_1:0',
+            'setMoeTopK:eng_1:6',
+          ]),
+        );
+
+        expect(() => engine.setMoeTopK(-1), throwsArgumentError);
+
+        await engine.close();
+      },
+    );
+
+    test(
+      'AegonEngine.trimMemory forwards every trim level without an engine',
+      () async {
+        for (final AegonTrimLevel level in AegonTrimLevel.values) {
+          expect(await AegonEngine.trimMemory(level), level.value * 1024);
+        }
+        expect(fake.log, <String>[
+          'trimMemory:10',
+          'trimMemory:20',
+          'trimMemory:40',
+          'trimMemory:80',
+        ]);
+      },
+    );
+
+    test(
+      'session maxContext and setSampling validate inputs and use defaults',
+      () async {
+        final AegonEngine engine = await AegonFlutter.createEngine();
+        final AegonModel model = await engine.loadModel('/m.aegon');
+        final AegonSession session = await model.createSession();
+
+        expect(await session.maxContext(), 4096);
+        expect(fake.log, contains('sessionMaxContext:ses_3'));
+
+        await session.setSampling(temperature: 0.0);
+        await session.setSampling(
+          temperature: 0.7,
+          topP: 0.9,
+          topK: 0,
+          seed: 42,
+        );
+        expect(
+          fake.log,
+          containsAllInOrder(<String>[
+            'setSampling:ses_3:0.0:0.95:40:0',
+            'setSampling:ses_3:0.7:0.9:0:42',
+          ]),
+        );
+
+        expect(
+          () => session.setSampling(temperature: -0.1),
+          throwsArgumentError,
+        );
+        expect(
+          () => session.setSampling(temperature: double.nan),
+          throwsArgumentError,
+        );
+        expect(
+          () => session.setSampling(temperature: double.infinity),
+          throwsArgumentError,
+        );
+        expect(
+          () => session.setSampling(temperature: 0.5, topP: -0.01),
+          throwsArgumentError,
+        );
+        expect(
+          () => session.setSampling(temperature: 0.5, topP: 1.01),
+          throwsArgumentError,
+        );
+        expect(
+          () => session.setSampling(temperature: 0.5, topP: double.nan),
+          throwsArgumentError,
+        );
+        expect(
+          () => session.setSampling(temperature: 0.5, topP: double.infinity),
+          throwsArgumentError,
+        );
+        expect(
+          () => session.setSampling(temperature: 0.5, topK: -1),
+          throwsArgumentError,
+        );
+
+        await engine.close();
+      },
+    );
   });
 }

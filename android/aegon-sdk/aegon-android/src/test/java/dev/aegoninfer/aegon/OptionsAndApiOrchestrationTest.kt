@@ -176,6 +176,14 @@ class OptionsAndApiOrchestrationTest {
         assertEquals(4096, fake.lastEngineMaxContextLen)
         assertEquals(SpeculativeMode.OFF.nativeCode, fake.lastEngineSpeculativeMode)
 
+        assertEquals(8192, engine.modelMaxContext("/data/local/tmp/gemma4.aegon"))
+        assertEquals("/data/local/tmp/gemma4.aegon", fake.lastModelMaxContextPath)
+        assertEquals(8192, engine.modelMaxContext(File("/data/local/tmp/gemma4.aegon")))
+        engine.setMoeTopK(4)
+        assertEquals(4, fake.lastMoeTopK)
+        engine.setMoeTopK(0)
+        assertEquals(0, fake.lastMoeTopK)
+
         val model = engine.loadModel("/data/local/tmp/gemma4.aegon")
         assertTrue(model.hasVision)
         assertArrayEquals(intArrayOf(1, 2, 3), model.tokenize("hi", addBos = true))
@@ -188,6 +196,20 @@ class OptionsAndApiOrchestrationTest {
             ),
         )
         assertEquals(SpeculativeMode.ON.nativeCode, fake.lastSessionSpeculativeMode)
+        assertEquals(4096, session.maxContext())
+        session.setSampling(temperature = 0.6f)
+        assertEquals(0.6f, fake.lastSamplingTemperature, 0f)
+        assertEquals(0.95f, fake.lastSamplingTopP, 0f)
+        assertEquals(40, fake.lastSamplingTopK)
+        assertEquals(0L, fake.lastSamplingSeed)
+        session.setSampling(temperature = 0.8f, topP = 0.9f, topK = 64, seed = 77L)
+        assertEquals(0.8f, fake.lastSamplingTemperature, 0f)
+        assertEquals(0.9f, fake.lastSamplingTopP, 0f)
+        assertEquals(64, fake.lastSamplingTopK)
+        assertEquals(77L, fake.lastSamplingSeed)
+
+        assertEquals(1024L, AegonEngine.trimMemoryInternal(AegonTrimLevel.BACKGROUND, fake))
+        assertEquals(AegonTrimLevel.BACKGROUND.nativeCode, fake.lastTrimLevel)
         session.setDraftModel("/data/local/tmp/draft")
         assertEquals("/data/local/tmp/draft", fake.lastDraftDir)
         session.setDraftModel("")
@@ -374,6 +396,82 @@ class OptionsAndApiOrchestrationTest {
         engine.close()
     }
 
+    @Test
+    fun newEngineAndSessionValidationAndClosedGuards() {
+        val fake = FakeNativeBridge()
+        val engine = AegonEngine.createInternal(
+            options = AegonEngineOptions(),
+            dspDir = null,
+            cacheDir = null,
+            native = fake,
+        )
+
+        try {
+            engine.modelMaxContext("   ")
+            fail("Expected IllegalArgumentException for blank modelPath")
+        } catch (_: IllegalArgumentException) {
+        }
+
+        try {
+            engine.setMoeTopK(-1)
+            fail("Expected IllegalArgumentException for negative topK")
+        } catch (_: IllegalArgumentException) {
+        }
+
+        val session = AegonSession(sessionPtr = 305L, options = AegonSessionOptions(), native = fake)
+
+        for (badTemp in floatArrayOf(-0.1f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            try {
+                session.setSampling(temperature = badTemp)
+                fail("Expected IllegalArgumentException for temperature=$badTemp")
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+
+        for (badTopP in floatArrayOf(-0.01f, 1.01f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            try {
+                session.setSampling(temperature = 0.5f, topP = badTopP)
+                fail("Expected IllegalArgumentException for topP=$badTopP")
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+
+        try {
+            session.setSampling(temperature = 0.5f, topK = -1)
+            fail("Expected IllegalArgumentException for negative topK")
+        } catch (_: IllegalArgumentException) {
+        }
+
+        session.close()
+        try {
+            session.maxContext()
+            fail("Expected IllegalStateException on closed session maxContext()")
+        } catch (_: IllegalStateException) {
+        }
+        try {
+            session.setSampling(temperature = 0.5f)
+            fail("Expected IllegalStateException on closed session setSampling()")
+        } catch (_: IllegalStateException) {
+        }
+
+        engine.close()
+        try {
+            engine.modelMaxContext("/data/local/tmp/model.aegon")
+            fail("Expected IllegalStateException on closed engine modelMaxContext()")
+        } catch (_: IllegalStateException) {
+        }
+        try {
+            engine.setMoeTopK(2)
+            fail("Expected IllegalStateException on closed engine setMoeTopK()")
+        } catch (_: IllegalStateException) {
+        }
+
+        for (level in AegonTrimLevel.entries) {
+            assertEquals(1024L, AegonEngine.trimMemoryInternal(level, fake))
+            assertEquals(level.nativeCode, fake.lastTrimLevel)
+        }
+    }
+
     private class FakeNativeBridge : AegonNativeBridge {
         var lastBackend: Int = -1
         var lastNumThreads: Int = -1
@@ -381,7 +479,14 @@ class OptionsAndApiOrchestrationTest {
         var lastVkCachePath: String? = null
         var lastEngineMaxContextLen: Int = -1
         var lastEngineSpeculativeMode: Int = -1
+        var lastModelMaxContextPath: String? = null
+        var lastMoeTopK: Int = -1
+        var lastTrimLevel: Int = -1
         var lastSessionSpeculativeMode: Int = -1
+        var lastSamplingTemperature: Float = -1f
+        var lastSamplingTopP: Float = -1f
+        var lastSamplingTopK: Int = -1
+        var lastSamplingSeed: Long = -1L
         var lastDraftDir: String? = "unset"
         var lastLoops: Int = 2
         var lastMaxLoops: Int = 4
@@ -404,6 +509,11 @@ class OptionsAndApiOrchestrationTest {
 
         override fun getLastError(): String = ""
 
+        override fun trimMemory(level: Int): Long {
+            lastTrimLevel = level
+            return 1024L
+        }
+
         override fun createEngine(
             backend: Int,
             numThreads: Int,
@@ -423,6 +533,15 @@ class OptionsAndApiOrchestrationTest {
 
         override fun destroyEngine(enginePtr: Long) {
             destroyedEngines += 1
+        }
+
+        override fun modelMaxContext(enginePtr: Long, modelPath: String): Int {
+            lastModelMaxContextPath = modelPath
+            return 8192
+        }
+
+        override fun setMoeTopK(enginePtr: Long, topK: Int) {
+            lastMoeTopK = topK
         }
 
         override fun loadModel(enginePtr: Long, modelPath: String): Long = 200L
@@ -453,6 +572,21 @@ class OptionsAndApiOrchestrationTest {
         override fun destroySession(sessionPtr: Long) {
             destroyedSessionPtrs.add(sessionPtr)
             destroyedSessionCount.incrementAndGet()
+        }
+
+        override fun sessionMaxContext(sessionPtr: Long): Int = 4096
+
+        override fun setSampling(
+            sessionPtr: Long,
+            temperature: Float,
+            topP: Float,
+            topK: Int,
+            seed: Long,
+        ) {
+            lastSamplingTemperature = temperature
+            lastSamplingTopP = topP
+            lastSamplingTopK = topK
+            lastSamplingSeed = seed
         }
 
         override fun setDraftModel(sessionPtr: Long, draftDir: String?) {

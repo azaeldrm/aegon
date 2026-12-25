@@ -16,6 +16,7 @@ import dev.aegoninfer.aegon.AegonPackProfile
 import dev.aegoninfer.aegon.AegonPacker
 import dev.aegoninfer.aegon.AegonSession
 import dev.aegoninfer.aegon.AegonSessionOptions
+import dev.aegoninfer.aegon.AegonTrimLevel
 import dev.aegoninfer.aegon.Backend
 
 class SmokeActivity : Activity() {
@@ -32,6 +33,8 @@ class SmokeActivity : Activity() {
         val output = StringBuilder()
         try {
             AegonEngine.create(this, AegonEngineOptions(backend = Backend.AUTO, numThreads = 0)).use { engine ->
+                engine.setMoeTopK(0)
+                val maxModelCtx = engine.modelMaxContext(modelPath)
                 AegonModel.load(engine, modelPath).use { model ->
                     val tokens = model.tokenize("Hello Aegon", addBos = true)
                     val visionCapable = model.hasVision
@@ -46,6 +49,8 @@ class SmokeActivity : Activity() {
                             seed = 42L,
                         ),
                     ).use { session ->
+                        val sessionCtx = session.maxContext()
+                        session.setSampling(temperature = 0.7f, topP = 0.9f, topK = 40, seed = 99L)
                         session.setDraftModel(draftDir)
                         session.prefill(tokens)
                         session.decodeStep()
@@ -71,8 +76,15 @@ class SmokeActivity : Activity() {
                         val stats = session.getStats()
                         val spec = session.getSpecStats()
                         val vision = session.getVisionStats()
+                        val trimmed = AegonEngine.trimMemory(AegonTrimLevel.MODERATE)
                         output.append(" [")
                             .append(stats.activeBackend)
+                            .append(", modelCtx=")
+                            .append(maxModelCtx)
+                            .append(", sessionCtx=")
+                            .append(sessionCtx)
+                            .append(", trimmed=")
+                            .append(trimmed)
                             .append(", mtp=")
                             .append(spec.mtpAccepted)
                             .append(", imgs=")

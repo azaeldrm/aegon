@@ -309,6 +309,12 @@ def _check_flutter_mirrors(repo: Source, enums: Mapping[str, Mapping[str, int]],
         got = re.findall(r"\b[a-zA-Z_]\w*\s*\(\s*['\"]([^'\"]*)['\"]", body[1]) if body else []
         if not want or len(got) != len(set(got)) or set(got) != want:
             bad.append(f"{FLUTTER_TYPES}: {dart_enum} wire values are {got}, {HEADER} has {sorted(want)}")
+    levels = re.findall(r"^#define\s+AEGON_TRIM_LEVEL_(\w+)\s+(\d+)", code_of(repo, HEADER), re.M)
+    trim_want = {(c := camel(name.lower()))[:1].lower() + c[1:]: int(value) for name, value in levels}
+    trim_body = re.search(r"\benum\s+AegonTrimLevel\b[^{]*\{([^;}]*)", types_code, re.S)
+    trim_got = {n: int(v) for n, v in re.findall(r"\b([a-zA-Z_]\w*)\s*\(\s*(-?\d+)\s*\)", trim_body[1])} if trim_body else {}
+    if not trim_want or trim_got != trim_want:
+        bad.append(f"{FLUTTER_TYPES}: AegonTrimLevel is {trim_got}, {HEADER} has {trim_want}")
     dart_marker = re.search(r"\bconst\s+(?:String\s+)?aegonImageMarker\s*=\s*['\"]([^'\"]*)['\"]", types_code)
     if not marker or not dart_marker or dart_marker[1] != marker:
         bad.append(f"{FLUTTER_TYPES}: image marker differs from {HEADER} ({marker!r})")
@@ -326,6 +332,13 @@ def check_binding_mirrors(repo: Source) -> list[str]:
     for name, value in levels.items():
         if native[f"{APP_KOTLIN}engine/AegonNative.kt"].get(name) != value:
             bad.append(f"{APP_KOTLIN}engine/AegonNative.kt: {name} must be {value} as in {HEADER}")
+    trim_want = {name.removeprefix("TRIM_LEVEL_"): int(value) for name, value in levels.items()}
+    trim_code = code_of(repo, f"{SDK_KOTLIN}AegonTrimLevel.kt")
+    trim_body = re.search(r"\benum\s+class\s+AegonTrimLevel\b[^{]*\{(.*?)(?:;|\})", trim_code, re.S)
+    trim_entries = re.findall(r"\b([A-Z][A-Z0-9_]*)\((-?\d+)\)", trim_body[1]) if trim_body else []
+    trim_got = {name: int(value) for name, value in trim_entries}
+    if not trim_want or trim_got != trim_want:
+        bad.append(f"{SDK_KOTLIN}AegonTrimLevel.kt: AegonTrimLevel is {trim_got}, {HEADER} has {trim_want}")
     for c_name, prefix, file, kotlin, expo in (
         ("aegon_backend_t", "AEGON_BACKEND_", "Backend.kt", "Backend", "BACKEND_"),
         ("aegon_status_t", "AEGON_", "AegonStatus.kt", "AegonStatus", "STATUS_"),

@@ -13,6 +13,7 @@ import dev.aegoninfer.aegon.AegonSpecStats
 import dev.aegoninfer.aegon.AegonStats
 import dev.aegoninfer.aegon.AegonStatus
 import dev.aegoninfer.aegon.AegonTokenCallback
+import dev.aegoninfer.aegon.AegonTrimLevel
 import dev.aegoninfer.aegon.AegonVisionStats
 import dev.aegoninfer.aegon.Backend
 import dev.aegoninfer.aegon.SpeculativeMode
@@ -109,9 +110,23 @@ private class FakeSession(
     var lastPrefillMultimodalImages: List<AegonImage>? = null
     var resetCount = 0
     var decodeStepValue = 42
+    var maxContextValue = 4096
+    var lastSamplingTemperature: Float? = null
+    var lastSamplingTopP: Float? = null
+    var lastSamplingTopK: Int? = null
+    var lastSamplingSeed: Long? = null
 
     override fun reset() {
         resetCount += 1
+    }
+
+    override fun maxContext(): Int = maxContextValue
+
+    override fun setSampling(temperature: Float, topP: Float, topK: Int, seed: Long) {
+        lastSamplingTemperature = temperature
+        lastSamplingTopP = topP
+        lastSamplingTopK = topK
+        lastSamplingSeed = seed
     }
 
     override fun setDraftModel(draftModelDir: String?) {
@@ -238,6 +253,18 @@ private class FakeEngine(
     val closed = AtomicBoolean(false)
     val createdModels = Collections.synchronizedList(ArrayList<FakeModel>())
     var onLoadModelHook: (() -> Unit)? = null
+    var lastModelMaxContextPath: String? = null
+    var modelMaxContextValue = 8192
+    var lastMoeTopK: Int? = null
+
+    override fun modelMaxContext(modelPath: String): Int {
+        lastModelMaxContextPath = modelPath
+        return modelMaxContextValue
+    }
+
+    override fun setMoeTopK(topK: Int) {
+        lastMoeTopK = topK
+    }
 
     override fun loadModel(path: String): ModelHandle {
         onLoadModelHook?.invoke()
@@ -259,6 +286,8 @@ private class FakeSdk(
 ) : AegonSdk {
     private val engineCounter = AtomicInteger(0)
     val createdEngines = Collections.synchronizedList(ArrayList<FakeEngine>())
+    val trimCalls = Collections.synchronizedList(ArrayList<AegonTrimLevel>())
+    var trimMemoryResult = 2097152L
     var onCreateEngineHook: ((AegonEngineOptions) -> Unit)? = null
     var onLoadModelHook: (() -> Unit)? = null
     var onCreateSessionHook: (() -> Unit)? = null
@@ -306,6 +335,11 @@ private class FakeSdk(
         }.also { it.onLoadModelHook = onLoadModelHook }
         createdEngines.add(engine)
         return engine
+    }
+
+    override fun trimMemory(level: AegonTrimLevel): Long {
+        trimCalls.add(level)
+        return trimMemoryResult
     }
 
     override fun packFile(
@@ -455,6 +489,12 @@ private fun testArgumentParsingAndImageHelpers() {
     checkEq(AegonPackProfile.Q3_M, AegonWireCodec.parsePackProfile("q3_m"))
     checkEq(AegonPackProfile.Q3_S, AegonWireCodec.parsePackProfile("q3_s"))
 
+    checkEq(AegonTrimLevel.MODERATE, AegonWireCodec.parseTrimLevel(10))
+    checkEq(AegonTrimLevel.UI_HIDDEN, AegonWireCodec.parseTrimLevel(20))
+    checkEq(AegonTrimLevel.BACKGROUND, AegonWireCodec.parseTrimLevel(40))
+    checkEq(AegonTrimLevel.COMPLETE, AegonWireCodec.parseTrimLevel(80))
+    checkEq(AegonTrimLevel.BACKGROUND, AegonWireCodec.parseTrimLevel(40L))
+
     fun assertInvalidArg(block: () -> Unit, label: String) {
         var threw = false
         try {
@@ -469,6 +509,9 @@ private fun testArgumentParsingAndImageHelpers() {
     assertInvalidArg({ AegonWireCodec.parseBackend("") }, "reject empty backend")
     assertInvalidArg({ AegonWireCodec.parseSpeculativeMode("maybe") }, "reject bad spec mode")
     assertInvalidArg({ AegonWireCodec.parsePackProfile("q8") }, "reject bad profile")
+    assertInvalidArg({ AegonWireCodec.parseTrimLevel(null) }, "reject null trim level")
+    assertInvalidArg({ AegonWireCodec.parseTrimLevel(15) }, "reject unknown trim level")
+    assertInvalidArg({ AegonWireCodec.parseTrimLevel("background") }, "reject string trim level")
     assertInvalidArg({ AegonWireCodec.parseEngineOptions(mapOf("numThreads" to -1)) }, "negative numThreads")
     assertInvalidArg({ AegonWireCodec.parseSessionOptions(mapOf("topP" to 1.5)) }, "topP > 1")
     assertInvalidArg({ AegonWireCodec.parseSessionOptions(mapOf("temperature" to -0.1)) }, "negative temp")
@@ -942,6 +985,15 @@ private fun testPackingNotBlockedByInferenceAndCancelQueuedPack() {
         checkEq(0.5, packEvents[0].second["fraction"])
         checkEq("quantizing", packEvents[0].second["stage"])
 
+        val trimDuringInference = callSync(
+            runtime,
+            AegonContract.METHOD_TRIM_MEMORY,
+            mapOf("level" to 80),
+        )
+        checkEq(2097152L, trimDuringInference, "trimMemory succeeds while inference is blocked")
+        checkEq(listOf(AegonTrimLevel.COMPLETE), sdk.trimCalls.toList())
+        checkEq(0, infSink.totalReplies, "inference is still blocked after trimMemory")
+
         releaseInference.countDown()
         infSink.awaitSuccess()
 
@@ -1004,6 +1056,37 @@ private fun testAllSessionModelMethodsAndWireStats() {
     )
     try {
         val e1 = callSync(runtime, AegonContract.METHOD_CREATE_ENGINE, mapOf("backend" to "hexagon")) as String
+        val fakeEngine = sdk.createdEngines[0]
+        checkEq(
+            8192,
+            callSync(
+                runtime,
+                AegonContract.METHOD_MODEL_MAX_CONTEXT,
+                mapOf("engineId" to e1, "modelPath" to "file:///models/m.aegon"),
+            ),
+        )
+        checkEq("/models/m.aegon", fakeEngine.lastModelMaxContextPath)
+        checkEq(null, callSync(runtime, AegonContract.METHOD_SET_MOE_TOP_K, mapOf("engineId" to e1, "topK" to 6)))
+        checkEq(6, fakeEngine.lastMoeTopK)
+        checkEq(2097152L, callSync(runtime, AegonContract.METHOD_TRIM_MEMORY, mapOf("level" to 40)))
+        checkEq(listOf(AegonTrimLevel.BACKGROUND), sdk.trimCalls.toList())
+
+        val badMoeTopKSink = RecordingSink()
+        runtime.handleCall(
+            AegonContract.METHOD_SET_MOE_TOP_K,
+            mapOf("engineId" to e1, "topK" to -1),
+            badMoeTopKSink,
+        )
+        checkEq(AegonContract.ERROR_INVALID_ARG, badMoeTopKSink.awaitErrorCode())
+
+        val badTrimSink = RecordingSink()
+        runtime.handleCall(
+            AegonContract.METHOD_TRIM_MEMORY,
+            mapOf("level" to 99),
+            badTrimSink,
+        )
+        checkEq(AegonContract.ERROR_INVALID_ARG, badTrimSink.awaitErrorCode())
+
         val m1 = callSync(runtime, AegonContract.METHOD_LOAD_MODEL, mapOf("engineId" to e1, "path" to "file:///models/m.aegon")) as String
         checkEq(true, callSync(runtime, AegonContract.METHOD_MODEL_HAS_VISION, mapOf("modelId" to m1)))
 
@@ -1021,8 +1104,66 @@ private fun testAllSessionModelMethodsAndWireStats() {
         ) as String
 
         checkEq(null, callSync(runtime, AegonContract.METHOD_RESET_SESSION, mapOf("sessionId" to s1)))
-        checkEq(null, callSync(runtime, AegonContract.METHOD_SET_DRAFT_MODEL, mapOf("sessionId" to s1, "path" to "file:///draft")))
+        checkEq(4096, callSync(runtime, AegonContract.METHOD_SESSION_MAX_CONTEXT, mapOf("sessionId" to s1)))
         val fakeSession = sdk.createdEngines[0].createdModels[0].createdSessions[0]
+
+        checkEq(
+            null,
+            callSync(
+                runtime,
+                AegonContract.METHOD_SET_SAMPLING,
+                mapOf("sessionId" to s1, "temperature" to 0.5),
+            ),
+        )
+        checkEq(0.5f, fakeSession.lastSamplingTemperature)
+        checkEq(0.95f, fakeSession.lastSamplingTopP)
+        checkEq(40, fakeSession.lastSamplingTopK)
+        checkEq(0L, fakeSession.lastSamplingSeed)
+
+        checkEq(
+            null,
+            callSync(
+                runtime,
+                AegonContract.METHOD_SET_SAMPLING,
+                mapOf(
+                    "sessionId" to s1,
+                    "temperature" to 0.8,
+                    "topP" to 0.9,
+                    "topK" to 25,
+                    "seed" to 1234L,
+                ),
+            ),
+        )
+        checkEq(0.8f, fakeSession.lastSamplingTemperature)
+        checkEq(0.9f, fakeSession.lastSamplingTopP)
+        checkEq(25, fakeSession.lastSamplingTopK)
+        checkEq(1234L, fakeSession.lastSamplingSeed)
+
+        val badTempSink = RecordingSink()
+        runtime.handleCall(
+            AegonContract.METHOD_SET_SAMPLING,
+            mapOf("sessionId" to s1, "temperature" to -0.1),
+            badTempSink,
+        )
+        checkEq(AegonContract.ERROR_INVALID_ARG, badTempSink.awaitErrorCode())
+
+        val badTopPSink = RecordingSink()
+        runtime.handleCall(
+            AegonContract.METHOD_SET_SAMPLING,
+            mapOf("sessionId" to s1, "temperature" to 0.5, "topP" to 1.5),
+            badTopPSink,
+        )
+        checkEq(AegonContract.ERROR_INVALID_ARG, badTopPSink.awaitErrorCode())
+
+        val badTopKSink = RecordingSink()
+        runtime.handleCall(
+            AegonContract.METHOD_SET_SAMPLING,
+            mapOf("sessionId" to s1, "temperature" to 0.5, "topK" to -1),
+            badTopKSink,
+        )
+        checkEq(AegonContract.ERROR_INVALID_ARG, badTopKSink.awaitErrorCode())
+
+        checkEq(null, callSync(runtime, AegonContract.METHOD_SET_DRAFT_MODEL, mapOf("sessionId" to s1, "path" to "file:///draft")))
         checkEq("/draft", fakeSession.lastDraftPath)
         checkEq(null, callSync(runtime, AegonContract.METHOD_SET_DRAFT_MODEL, mapOf("sessionId" to s1, "path" to null)))
         checkEq(null, fakeSession.lastDraftPath)

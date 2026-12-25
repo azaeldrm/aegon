@@ -62,6 +62,7 @@ internal data class NativeVisionStats(
 
 internal interface AegonNativeBridge {
     fun getLastError(): String
+    fun trimMemory(level: Int): Long
     fun createEngine(
         backend: Int,
         numThreads: Int,
@@ -71,6 +72,8 @@ internal interface AegonNativeBridge {
         speculativeMode: Int,
     ): Long
     fun destroyEngine(enginePtr: Long)
+    fun modelMaxContext(enginePtr: Long, modelPath: String): Int
+    fun setMoeTopK(enginePtr: Long, topK: Int)
     fun loadModel(enginePtr: Long, modelPath: String): Long
     fun freeModel(modelPtr: Long)
     fun modelHasVision(modelPtr: Long): Boolean
@@ -85,6 +88,14 @@ internal interface AegonNativeBridge {
     ): Long
     fun resetSession(sessionPtr: Long)
     fun destroySession(sessionPtr: Long)
+    fun sessionMaxContext(sessionPtr: Long): Int
+    fun setSampling(
+        sessionPtr: Long,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+    )
     fun setDraftModel(sessionPtr: Long, draftDir: String?)
     fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean)
     fun getLoops(sessionPtr: Long): IntArray
@@ -146,6 +157,9 @@ internal object AegonNative {
     external fun nativeGetLastError(): String
 
     @JvmStatic
+    external fun nativeTrimMemory(level: Int): Long
+
+    @JvmStatic
     external fun nativeCreateEngine(
         backend: Int,
         numThreads: Int,
@@ -157,6 +171,12 @@ internal object AegonNative {
 
     @JvmStatic
     external fun nativeDestroyEngine(enginePtr: Long)
+
+    @JvmStatic
+    external fun nativeModelMaxContext(enginePtr: Long, modelPath: String): Int
+
+    @JvmStatic
+    external fun nativeSetMoeTopK(enginePtr: Long, topK: Int)
 
     @JvmStatic
     external fun nativeLoadModel(enginePtr: Long, modelPath: String): Long
@@ -183,6 +203,18 @@ internal object AegonNative {
 
     @JvmStatic
     external fun nativeDestroySession(sessionPtr: Long)
+
+    @JvmStatic
+    external fun nativeSessionMaxContext(sessionPtr: Long): Int
+
+    @JvmStatic
+    external fun nativeSetSampling(
+        sessionPtr: Long,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+    )
 
     @JvmStatic
     external fun nativeSetDraftModel(sessionPtr: Long, draftDir: String?)
@@ -267,6 +299,8 @@ internal object AegonNative {
 internal object JniAegonNativeBridge : AegonNativeBridge {
     override fun getLastError(): String = AegonNative.nativeGetLastError()
 
+    override fun trimMemory(level: Int): Long = AegonNative.nativeTrimMemory(level)
+
     override fun createEngine(
         backend: Int,
         numThreads: Int,
@@ -284,6 +318,12 @@ internal object JniAegonNativeBridge : AegonNativeBridge {
     )
 
     override fun destroyEngine(enginePtr: Long) = AegonNative.nativeDestroyEngine(enginePtr)
+
+    override fun modelMaxContext(enginePtr: Long, modelPath: String): Int =
+        AegonNative.nativeModelMaxContext(enginePtr, modelPath)
+
+    override fun setMoeTopK(enginePtr: Long, topK: Int) =
+        AegonNative.nativeSetMoeTopK(enginePtr, topK)
 
     override fun loadModel(enginePtr: Long, modelPath: String): Long =
         AegonNative.nativeLoadModel(enginePtr, modelPath)
@@ -313,6 +353,17 @@ internal object JniAegonNativeBridge : AegonNativeBridge {
     override fun resetSession(sessionPtr: Long) = AegonNative.nativeResetSession(sessionPtr)
 
     override fun destroySession(sessionPtr: Long) = AegonNative.nativeDestroySession(sessionPtr)
+
+    override fun sessionMaxContext(sessionPtr: Long): Int =
+        AegonNative.nativeSessionMaxContext(sessionPtr)
+
+    override fun setSampling(
+        sessionPtr: Long,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+    ) = AegonNative.nativeSetSampling(sessionPtr, temperature, topP, topK, seed)
 
     override fun setDraftModel(sessionPtr: Long, draftDir: String?) =
         AegonNative.nativeSetDraftModel(sessionPtr, draftDir)

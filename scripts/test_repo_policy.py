@@ -579,6 +579,11 @@ class Contracts(PolicyTest):
             b"  q4('q4'), q3M('q3_m'), q3S('q3_s');\n"
             b"  const AegonPackProfile(this.wireName);\n"
             b"  final String wireName;\n"
+            b"}\n"
+            b"enum AegonTrimLevel {\n"
+            b"  moderate(10), uiHidden(20), background(40), complete(80);\n"
+            b"  const AegonTrimLevel(this.value);\n"
+            b"  final int value;\n"
             b"}\n",
         ),
         (
@@ -610,6 +615,7 @@ class Contracts(PolicyTest):
             (self.SDK + self.KOTLIN + "Backend.kt", "VULKAN(3)", "VULKAN(4)", "Backend is"),
             (self.SDK + self.KOTLIN + "AegonStatus.kt", "ERR_IO(-2)", "ERR_IO(-3)", "AegonStatus is"),
             (self.SDK + self.KOTLIN + "AegonOptions.kt", "OFF(2)", "OFF(3)", "SpeculativeMode is"),
+            (self.SDK + self.KOTLIN + "AegonTrimLevel.kt", "COMPLETE(80)", "COMPLETE(90)", "AegonTrimLevel is"),
             (self.EXPO_NATIVE, "PACK_PROFILE_Q3_S = 2", "PACK_PROFILE_Q3_S = 3", "PACK_PROFILE_* is"),
             (self.APP_NATIVE, "BACKEND_VULKAN = 3", "BACKEND_VULKAN = 2", "BACKEND_* is"),
             (self.APP_NATIVE, "TRIM_LEVEL_COMPLETE = 80", "TRIM_LEVEL_COMPLETE = 60", "TRIM_LEVEL_COMPLETE must be 80"),
@@ -624,6 +630,7 @@ class Contracts(PolicyTest):
             (self.FLUTTER_TYPES, "vulkan('vulkan')", "hybrid('hybrid')", "AegonBackend wire values"),
             (self.FLUTTER_TYPES, "off('off')", "disabled('disabled')", "AegonSpeculativeMode wire values"),
             (self.FLUTTER_TYPES, "q3S('q3_s')", "q2M('q2_m')", "AegonPackProfile wire values"),
+            (self.FLUTTER_TYPES, "uiHidden(20)", "uiHidden(30)", "AegonTrimLevel is"),
             (self.FLUTTER_TYPES, "'<__aegon_image__>'", "'<img>'", "image marker differs"),
         ):
             with self.subTest(path=path, new=new):

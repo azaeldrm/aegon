@@ -14,9 +14,14 @@ import dev.aegoninfer.aegon.AegonSessionOptions
 import dev.aegoninfer.aegon.AegonSpecStats
 import dev.aegoninfer.aegon.AegonStats
 import dev.aegoninfer.aegon.AegonTokenCallback
+import dev.aegoninfer.aegon.AegonTrimLevel
 import dev.aegoninfer.aegon.AegonVisionStats
 
 internal interface EngineHandle {
+    fun modelMaxContext(modelPath: String): Int
+
+    fun setMoeTopK(topK: Int)
+
     fun loadModel(path: String): ModelHandle
 
     fun close()
@@ -34,6 +39,10 @@ internal interface ModelHandle {
 
 internal interface SessionHandle {
     fun reset()
+
+    fun maxContext(): Int
+
+    fun setSampling(temperature: Float, topP: Float, topK: Int, seed: Long)
 
     fun setDraftModel(draftModelDir: String?)
 
@@ -70,6 +79,8 @@ internal interface SessionHandle {
 internal interface AegonSdk {
     fun createEngine(options: AegonEngineOptions): EngineHandle
 
+    fun trimMemory(level: AegonTrimLevel): Long
+
     fun packFile(
         inputPath: String,
         outputPath: String,
@@ -93,6 +104,8 @@ internal class RealAegonSdk(
     override fun createEngine(options: AegonEngineOptions): EngineHandle =
         RealEngineHandle(AegonEngine.create(context, options))
 
+    override fun trimMemory(level: AegonTrimLevel): Long = AegonEngine.trimMemory(level)
+
     override fun packFile(
         inputPath: String,
         outputPath: String,
@@ -113,6 +126,10 @@ internal class RealAegonSdk(
 private class RealEngineHandle(
     private val delegate: AegonEngine,
 ) : EngineHandle {
+    override fun modelMaxContext(modelPath: String): Int = delegate.modelMaxContext(modelPath)
+
+    override fun setMoeTopK(topK: Int) = delegate.setMoeTopK(topK)
+
     override fun loadModel(path: String): ModelHandle =
         RealModelHandle(delegate.loadModel(path))
 
@@ -138,6 +155,11 @@ private class RealSessionHandle(
     private val delegate: AegonSession,
 ) : SessionHandle {
     override fun reset() = delegate.reset()
+
+    override fun maxContext(): Int = delegate.maxContext()
+
+    override fun setSampling(temperature: Float, topP: Float, topK: Int, seed: Long) =
+        delegate.setSampling(temperature, topP, topK, seed)
 
     override fun setDraftModel(draftModelDir: String?) = delegate.setDraftModel(draftModelDir)
 
