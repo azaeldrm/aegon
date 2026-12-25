@@ -1106,10 +1106,11 @@ Not measured in this pass: `q3_m` packs on the phone, hot-phone runs, and `Grani
 | Model (Q4 pack + published HF drafter) | Prose plain → drafted (tok/s) | Speedup | Long HMX prefill (tok/s) | Long drafted decode (tok/s) | Mean tok/step (prose / long) | Peak RSS plain → drafted (MiB) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `Qwen3.5-2B` (`Qwen3.5-2B-q4.aegon`, `116M` MTP) | `37.6` → **`42.4`** (`42.4–42.9`) | **1.13×** | `548.0` (`1,350/0`) | **`48.5`** | `1.73` / `2.17` | `1,078` → `1,092` |
+| `Gemma 4 E2B` (`gemma-4-E2B-it-q4.aegon`, `158M` asst.) ¹ | `27.6` → **`41.0`** (`40.4–41.5`) | **1.48×** | `1,181.1` (`1,224/0`) | **`39.8`** | `1.53` / `2.42` | `1,299` → `1,428` |
 | `Qwen3.5-4B` (`Qwen3.5-4B-q4.aegon`, `230M` MTP) | `16.6` → **`22.7`** (`22.6–22.9`) | **1.37×** | `222.8` (`1,800/0`) | **`22.0`** | `2.02` / `1.91` | `1,991` → `2,350` |
 | `Gemma 4 E4B` (`gemma-4-E4B-it-q4.aegon`, `152M` asst.) | `14.8` → **`19.7`** (`19.4–20.3`) | **1.33×** | `408.2` (`1,953/0`) | **`23.4`** | `1.44–1.53` / `2.52` | `2,569` → `2,697` |
 
-*(Gemma 4 E2B QAT Q4 + drafter on Hexagon HMX is in section V: `34.2` / `32.4` / `19.8` tok/s at `727` / `1,861` / `7,637` prompt tokens, Peak RSS `1,427 MiB`.)* Raw logs: `.local/missions/q4-drafters/`.
+¹ Cool rerun on AC power (`51% → 52%`, `36.8–37.1 °C`, Thermal Status 0), replacing the hot-phone (`41.3–42.1 °C`) `34.2 tok/s` figure in section V2; 3/3 prose outputs byte-identical to plain, `ORION-9472` recalled on the 1,159-token HMX run. Raw logs: `.local/missions/q4-drafters/`.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
