@@ -177,19 +177,47 @@ static inline void udma_dcache_clean_range(const void *addr, uint32_t len) {
 #endif
 }
 
-static __attribute__((always_inline)) inline void udma_desc_publish(const void *desc) {
+static __attribute__((always_inline)) inline void udma_desc_clean_nosync(const void *desc) {
 #ifdef __hexagon__
     __asm__ volatile("dccleaninva(%0)" : : "r"(desc) : "memory");
-    __asm__ volatile("syncht" ::: "memory");
 #else
     (void)desc;
 #endif
+}
+
+static __attribute__((always_inline)) inline void udma_desc_sync(void) {
+#ifdef __hexagon__
+    __asm__ volatile("syncht" ::: "memory");
+#endif
+}
+
+static __attribute__((always_inline)) inline void udma_desc_publish(const void *desc) {
+    udma_desc_clean_nosync(desc);
+    udma_desc_sync();
 }
 
 static __attribute__((always_inline)) inline void udma_start(void *desc) {
 #ifdef __hexagon__
     __asm__ volatile("" ::: "memory");
     Q6_dmstart_A(desc);
+#elif defined(AEGON_HOST_UDMA_EMU)
+    udma_desc_1d_t *d = (udma_desc_1d_t *)desc;
+    while (d != NULL) {
+        uint32_t dt = (d->ctrl & UDMA_CTRL_DESCTYPE_MASK) >> UDMA_CTRL_DESCTYPE_SHIFT;
+        if (dt == 0u) {
+            uint32_t len = d->ctrl & UDMA_CTRL_LEN_MASK;
+            __builtin_memcpy(d->dst, d->src, len);
+        } else {
+            const udma_desc_2d_t *d2 = (const udma_desc_2d_t *)d;
+            const uint8_t *s = (const uint8_t *)d2->src;
+            uint8_t *t = (uint8_t *)d2->dst;
+            for (uint32_t r = 0u; r < d2->roi_height; r++) {
+                __builtin_memcpy(t + (size_t)r * d2->dst_stride, s + (size_t)r * d2->src_stride, d2->roi_width);
+            }
+        }
+        d->ctrl |= UDMA_CTRL_DSTATE_DONE;
+        d = (udma_desc_1d_t *)d->next;
+    }
 #else
     (void)desc;
 #endif

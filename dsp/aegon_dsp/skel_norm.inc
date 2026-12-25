@@ -1038,11 +1038,28 @@ static void run_f32_gemv_slice(uint32_t tid) {
 
 static void f32_gemv_rows_aligned(const float *mat, const HVX_Vector *xv, float *out, uint32_t n, uint32_t cols) {
     uint32_t n_vec = cols >> 5;
-    for (uint32_t r = 0; r < n; r += 2u) {
+    HVX_Vector v_zero = Q6_V_vzero();
+    uint32_t r = 0u;
+    for (; r + 4u <= n; r += 4u) {
+        const HVX_Vector *mv0 = (const HVX_Vector *)(mat + (size_t)r * cols);
+        const HVX_Vector *mv1 = mv0 + n_vec;
+        const HVX_Vector *mv2 = mv1 + n_vec;
+        const HVX_Vector *mv3 = mv2 + n_vec;
+        HVX_Vector a0 = v_zero, a1 = v_zero, a2 = v_zero, a3 = v_zero;
+        for (uint32_t v = 0u; v < n_vec; v++) {
+            HVX_Vector xi = xv[v];
+            a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(mv0[v], xi));
+            a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(mv1[v], xi));
+            a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_VsfVsf(mv2[v], xi));
+            a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_VsfVsf(mv3[v], xi));
+        }
+        hvx_reduce4_qf32_store(a0, a1, a2, a3, out, 1u, r, 0u);
+    }
+    for (; r < n; r += 2u) {
         const HVX_Vector *mv0 = (const HVX_Vector *)(mat + (size_t)r * cols);
         const HVX_Vector *mv1 = (r + 1u < n) ? mv0 + n_vec : mv0;
-        HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero();
-        for (uint32_t v = 0; v < n_vec; v++) {
+        HVX_Vector a0 = v_zero, a1 = v_zero;
+        for (uint32_t v = 0u; v < n_vec; v++) {
             HVX_Vector xi = xv[v];
             a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(mv0[v], xi));
             a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(mv1[v], xi));
@@ -1073,12 +1090,6 @@ static void run_f32_gemv_udma_slice(uint32_t tid) {
     udma_desc_publish(&desc[0].d1);
     udma_start(&desc[0].d1);
     while (r < r1) {
-        uint32_t st = 0u;
-        if (udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &st) != UDMA_OK) {
-            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
-            f32_gemv_rows_aligned(fj->mat0 + (size_t)r * cols, xv, fj->out0 + r, r1 - r, cols);
-            return;
-        }
         uint32_t next = r + take;
         uint32_t take_next = (r1 - next < tile) ? r1 - next : tile;
         uint32_t other = cur ^ 1u;
@@ -1086,7 +1097,15 @@ static void run_f32_gemv_udma_slice(uint32_t tid) {
             udma_desc_1d_t *d = &desc[other * 4u].d1;
             udma_build_1d(d, NULL, fj->mat0 + (size_t)next * cols, slot + other * UDMA_SLOT_BYTES, take_next * row_bytes, ctrl);
             udma_desc_publish(d);
-            udma_start(d);
+        }
+        uint32_t st = 0u;
+        if (udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &st) != UDMA_OK) {
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            f32_gemv_rows_aligned(fj->mat0 + (size_t)r * cols, xv, fj->out0 + r, r1 - r, cols);
+            return;
+        }
+        if (take_next > 0u) {
+            udma_start(&desc[other * 4u].d1);
         }
         f32_gemv_rows_aligned((const float *)(slot + cur * UDMA_SLOT_BYTES), xv, fj->out0 + r, take, cols);
         r = next;
@@ -1098,9 +1117,112 @@ static void run_f32_gemv_udma_slice(uint32_t tid) {
 __attribute__((noinline))
 static void run_hc_norm_quant_slice(uint32_t tid) {
     const hc_norm_quant_job_t *j = &g_ctx.hc_nq_job;
-    size_t off = (size_t)tid * j->hs;
-    dsp_rmsnorm(j->h_streams + off, j->weight + off, j->hs, j->eps, j->out + off);
-    run_quant_slice(tid);
+    uint32_t hs = j->hs;
+    size_t off = (size_t)tid * hs;
+    const float *x_src = j->h_streams + off;
+    const float *w_src = j->weight + off;
+    float *out_dst = j->out + off;
+
+    if ((hs & 255u) != 0u
+        || (((uintptr_t)x_src | (uintptr_t)out_dst) & 127u) != 0u
+        || (j->inject_src != NULL && (((uintptr_t)j->inject_src | (uintptr_t)j->h_streams_mut) & 127u) != 0u)) {
+        if (j->inject_src != NULL) {
+            uint32_t hs_v = hs >> 5;
+            HVX_Vector vw = hvx_splat_f32(j->inject_w[tid]);
+            const HVX_Vector *sub_v = (const HVX_Vector *)j->inject_src;
+            HVX_Vector *hv = (HVX_Vector *)(j->h_streams_mut + off);
+            for (uint32_t v = 0u; v < hs_v; v++) {
+                hv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sub_v[v], vw), hv[v]));
+            }
+        }
+        dsp_rmsnorm(x_src, w_src, hs, j->eps, out_dst);
+        run_quant_slice(tid);
+        return;
+    }
+
+    uint32_t nv = hs >> 5;
+    uint32_t n_g8_s = hs >> 8;
+    uint32_t g8_off = tid * n_g8_s;
+    HVX_Vector ss_v = Q6_V_vzero();
+
+    if (j->inject_src != NULL) {
+        HVX_Vector vw = hvx_splat_f32(j->inject_w[tid]);
+        const HVX_Vector *sub_v = (const HVX_Vector *)j->inject_src;
+        HVX_Vector *hv = (HVX_Vector *)(j->h_streams_mut + off);
+        for (uint32_t i = 0u; i < nv; i++) {
+            HVX_Vector vi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sub_v[i], vw), hv[i]));
+            hv[i] = vi;
+            ss_v = Q6_Vqf32_vadd_Vqf32Vqf32(ss_v, Q6_Vqf32_vmpy_VsfVsf(vi, vi));
+        }
+    } else {
+        const HVX_Vector *xv = (const HVX_Vector *)x_src;
+        for (uint32_t i = 0u; i < nv; i++) {
+            HVX_Vector vi = xv[i];
+            ss_v = Q6_Vqf32_vadd_Vqf32Vqf32(ss_v, Q6_Vqf32_vmpy_VsfVsf(vi, vi));
+        }
+    }
+
+    float ss = hvx_reduce_qf32_scalar(ss_v);
+    HVX_Vector v_inv = hvx_splat_f32(1.0f / dsp_sqrtf(ss / (float)hs + j->eps));
+    const HVX_Vector *xv = (const HVX_Vector *)x_src;
+    HVX_Vector *ov = (HVX_Vector *)out_dst;
+    HVX_Vector *vlo_dst = (HVX_Vector *)g_ctx.x_lo;
+    HVX_Vector *vhi_dst = (HVX_Vector *)g_ctx.x_hi;
+    uint32_t w_al = (((uintptr_t)w_src) & 127u) == 0u;
+
+    if (w_al) {
+        const HVX_Vector *wv = (const HVX_Vector *)w_src;
+        for (uint32_t g8 = 0u; g8 < n_g8_s; g8++) {
+            uint32_t g_loc_base = g8 << 3;
+            uint32_t g_glb_base = (g8_off + g8) << 3;
+            HVX_Vector acc_lo = Q6_V_vzero(), acc_hi = Q6_V_vzero();
+            for (uint32_t k = 0u; k < 8u; k++) {
+                uint32_t gl = g_loc_base + k;
+                uint32_t gg = g_glb_base + k;
+                HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv[gl], v_inv));
+                HVX_Vector yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wv[gl]));
+                ov[gl] = yn;
+                HVX_Vector vb = hvx_quant_group32_vec(
+                    yn, &g_ctx.x_sc_hf[gg], &g_ctx.x_sc_f32[gg], &g_ctx.x_sum_x8[gg]
+                );
+                acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
+                acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
+            }
+            vlo_dst[g8_off + g8] = acc_lo;
+            vhi_dst[g8_off + g8] = acc_hi;
+        }
+    } else {
+        for (uint32_t g8 = 0u; g8 < n_g8_s; g8++) {
+            uint32_t g_loc_base = g8 << 3;
+            uint32_t g_glb_base = (g8_off + g8) << 3;
+            HVX_Vector acc_lo = Q6_V_vzero(), acc_hi = Q6_V_vzero();
+            for (uint32_t k = 0u; k < 8u; k++) {
+                uint32_t gl = g_loc_base + k;
+                uint32_t gg = g_glb_base + k;
+                HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv[gl], v_inv));
+                HVX_Vector wi = hvx_load_unaligned(w_src + (gl << 5));
+                HVX_Vector yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wi));
+                ov[gl] = yn;
+                HVX_Vector vb = hvx_quant_group32_vec(
+                    yn, &g_ctx.x_sc_hf[gg], &g_ctx.x_sc_f32[gg], &g_ctx.x_sum_x8[gg]
+                );
+                acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
+                acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
+            }
+            vlo_dst[g8_off + g8] = acc_lo;
+            vhi_dst[g8_off + g8] = acc_hi;
+        }
+    }
+
+    if (tid == 0u) {
+        uint32_t n_groups = (g_ctx.n_threads * hs) >> 5;
+        uint32_t pad_end = (n_groups + 63u) & ~63u;
+        for (uint32_t g = n_groups; g < pad_end; g++) {
+            g_ctx.x_sc_f32[g] = 0.0f;
+            g_ctx.x_sc_hf[g] = 0u;
+            g_ctx.x_sum_x8[g] = 0;
+        }
+    }
 }
 
 static HVX_Vector g_hvx_settle_buf[MAX_WORKERS][16];

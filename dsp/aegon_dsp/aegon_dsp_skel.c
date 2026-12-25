@@ -113,6 +113,7 @@ static inline float f16_bits_to_f32(uint16_t h) {
 #include "skel_expert_jobs.inc"
 #include "skel_q8_jobs.inc"
 #include "dory2_hvx.inc"
+#include "qwen4_trunk_fuse.inc"
 #include "skel_workers.inc"
 #include "hmx_f16.inc"
 #include "hmx_attn.inc"

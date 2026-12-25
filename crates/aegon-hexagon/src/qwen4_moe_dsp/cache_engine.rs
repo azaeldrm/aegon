@@ -227,7 +227,7 @@ impl HexagonCacheEngine {
             .unwrap_or(0)
     }
 
-    pub(super) fn resolve_misses_against_t2(
+    pub(crate) fn resolve_misses_against_t2(
         &self,
         storage: &[ExpertSlotStorage],
         layer: usize,
@@ -1269,7 +1269,7 @@ impl HexagonCacheEngine {
         out
     }
 
-    pub(super) fn drain_prefetches(&mut self) {
+    pub(crate) fn drain_prefetches(&mut self) {
         self.cancel_all_inflight();
         self.prefetch_pool.drain_all();
     }

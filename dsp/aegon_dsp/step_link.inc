@@ -46,6 +46,7 @@ static void run_step_link_sync_slice(uint32_t tid) {
 
 static int32_t step_link_run(step_link_t *m) {
     if (m->method != 9u && m->method != 14u && m->method != 15u) return -99;
+    if (!g_ctx.initialized) return -1;
     if (m->n_sync > STEP_LINK_MAX_SYNC) return -2;
     if (m->n_sync > 0u) {
         g_ctx.step_link_mem = m;
@@ -73,7 +74,7 @@ static int32_t step_link_run(step_link_t *m) {
 
 static int op_step_link_serve(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     (void)n_out;
-    if (!g_ctx.initialized || n_in < 1u || pra[0].buf.nLen < 12u) return -1;
+    if (n_in < 1u || pra[0].buf.nLen < 12u) return -1;
     const uint32_t *p = (const uint32_t *)pra[0].buf.pv;
     step_link_t *m = (step_link_t *)(uintptr_t)p[0];
     uint32_t last = p[1];
