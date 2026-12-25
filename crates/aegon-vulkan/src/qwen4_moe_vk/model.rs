@@ -614,6 +614,10 @@ impl Qwen4MoeVulkanModel {
             mem_at_load,
         })
     }
+
+    pub fn lm_chunks(&self) -> &[MixedLmHeadChunk] {
+        &self.lm_chunks
+    }
 }
 
 impl Drop for Qwen4MoeVulkanModel {

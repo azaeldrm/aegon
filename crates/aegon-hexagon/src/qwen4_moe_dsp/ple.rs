@@ -109,8 +109,10 @@ impl PleVerifySnapshots {
         Self { slots: Vec::new() }
     }
 
-    pub(super) fn ensure_for(&mut self, template: &PleState) {
-        let need = MAX_VERIFY_BATCH - 1;
+    pub(super) fn ensure_for(&mut self, template: &PleState, batch_cap: usize) {
+        let need = batch_cap
+            .saturating_sub(1)
+            .min(MAX_VERIFY_BATCH - 1);
         if self.slots.len() < need {
             self.slots.resize_with(need, || template.clone());
         }
@@ -118,7 +120,7 @@ impl PleVerifySnapshots {
 
     pub(super) fn capture_step(&mut self, step_idx: usize, ple: &PleState) {
         debug_assert!(step_idx < MAX_VERIFY_BATCH - 1);
-        self.ensure_for(ple);
+        self.ensure_for(ple, step_idx + 2);
         self.slots[step_idx].copy_from(ple);
     }
 
@@ -135,13 +137,20 @@ impl PleVerifySnapshots {
     }
 }
 
-pub(super) fn try_alloc_snap_rpcmem(
+pub(super) fn try_alloc_snap_rpcmem_for_batch(
     rpc: &FastRpc,
     dsp_handle: u64,
-    snap_step_stride: usize,
+    snap_base_bytes: usize,
+    n_recurrent: usize,
+    snap_input_row_bytes: usize,
+    max_batch: usize,
 ) -> Result<(*mut u8, usize, u64), String> {
-    let snap_size = align_up(((MAX_VERIFY_BATCH - 1) * snap_step_stride) as u64, 4096) as usize;
+    let snap_size = snap_bytes_for_batch(snap_base_bytes, n_recurrent, snap_input_row_bytes, max_batch) as usize;
+    if snap_size == 0 {
+        return Ok((std::ptr::null_mut(), 0, 0));
+    }
     let ptr = rpc.alloc_rpcmem(snap_size)?;
+    // SAFETY: `alloc_rpcmem` returned a valid writable buffer of `snap_size` bytes.
     unsafe { std::ptr::write_bytes(ptr, 0, snap_size) };
     let fd = match rpc.to_fd(ptr) {
         Ok(fd) => fd,

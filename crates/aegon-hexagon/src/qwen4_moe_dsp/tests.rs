@@ -118,7 +118,10 @@ fn ple_verify_snapshots_restore_exact_step_state() {
     let mut live = PleState::new(eos, state_len, dilation, hc_hs);
     let mut snaps = PleVerifySnapshots::new();
 
-    let tokens = [101u32, 202u32, eos, 404u32];
+    snaps.ensure_for(&live, DEFAULT_VERIFY_BATCH);
+    assert_eq!(snaps.slots.len(), DEFAULT_VERIFY_BATCH - 1);
+
+    let tokens = [101u32, 202u32, eos, 404u32, 505u32, 606u32, eos, 808u32];
     let mut expected_after: Vec<PleState> = Vec::new();
     for (t, &tok) in tokens.iter().enumerate() {
         if tok == eos {
@@ -138,9 +141,10 @@ fn ple_verify_snapshots_restore_exact_step_state() {
         }
     }
 
-    assert_eq!(live, expected_after[3]);
+    assert_eq!(snaps.slots.len(), MAX_VERIFY_BATCH - 1);
+    assert_eq!(live, expected_after[MAX_VERIFY_BATCH - 1]);
 
-    for keep in [3usize, 2, 1] {
+    for keep in (1..MAX_VERIFY_BATCH).rev() {
         let mut restored = live.clone();
         snaps.restore_kept(keep, &mut restored).unwrap();
         assert_eq!(restored, expected_after[keep - 1]);
@@ -148,7 +152,51 @@ fn ple_verify_snapshots_restore_exact_step_state() {
 
     let mut tmp = live.clone();
     assert!(snaps.restore_kept(0, &mut tmp).is_err());
-    assert!(snaps.restore_kept(4, &mut tmp).is_err());
+    assert!(snaps.restore_kept(MAX_VERIFY_BATCH, &mut tmp).is_err());
+}
+
+#[test]
+fn verify_batch8_lazy_budget_and_plain_decode_unchanged() {
+    let cfg = sample_qwen4_35b_cfg();
+    let layout = build_state_and_snap_layout(&cfg, 4096, KvFormat::Q8G32);
+    assert_eq!(layout.n_recurrent, 30);
+    assert_eq!(
+        snap_bytes_for_batch(layout.snap_step_stride, layout.n_recurrent, layout.snap_input_row_bytes, 1),
+        0
+    );
+    let b4_snap = snap_bytes_for_batch(
+        layout.snap_step_stride,
+        layout.n_recurrent,
+        layout.snap_input_row_bytes,
+        DEFAULT_VERIFY_BATCH,
+    );
+    let b8_snap = snap_bytes_for_batch(
+        layout.snap_step_stride,
+        layout.n_recurrent,
+        layout.snap_input_row_bytes,
+        MAX_VERIFY_BATCH,
+    );
+    assert_eq!(
+        b4_snap,
+        align_up((layout.snap_step_stride + 3 * layout.n_recurrent * layout.snap_input_row_bytes) as u64, 4096)
+    );
+    assert_eq!(
+        b8_snap,
+        align_up((layout.snap_step_stride + 7 * layout.n_recurrent * layout.snap_input_row_bytes) as u64, 4096)
+    );
+    assert!(b8_snap < 75 * 1024 * 1024, "compact replay snap at B=8 must stay under 75 MiB, got {b8_snap}");
+    assert!(b8_snap > b4_snap);
+
+    let r1 = compute_dsp_dynamic_va_reserve_for_verify(&cfg, 1, None);
+    let r4 = compute_dsp_dynamic_va_reserve_for_verify(&cfg, DEFAULT_VERIFY_BATCH, None);
+    let r8 = compute_dsp_dynamic_va_reserve_for_verify(&cfg, MAX_VERIFY_BATCH, None);
+    assert_eq!(r1, 16 * 1024 * 1024);
+    assert_eq!(r4, 64 * 1024 * 1024);
+    assert_eq!(r8, 64 * 1024 * 1024);
+
+    for b in 1..=MAX_VERIFY_BATCH {
+        assert!(q4p_batch_fits_l2(&cfg, b), "Qwen4-35B L2 must fit B={b}");
+    }
 }
 
 #[test]
@@ -2725,11 +2773,15 @@ fn make_tracking_step_link_session(
         state_layout,
         state_total_bytes,
         layer_snap_offs: Vec::new(),
+        layer_dn_idx: vec![None; cfg.num_hidden_layers],
         snap_step_stride: 0,
+        n_recurrent: 0,
+        snap_input_row_bytes: 0,
         restore_entries: Vec::new(),
         can_batch_method16: false,
         inv_freq: vec![1.0f32; cfg.rotary_dim / 2],
         mem_at_load: None,
+        aux_tap_tracker: AuxTapOwnerTracker::new(),
     });
 
     let state_ptr = va.rpc.alloc_rpcmem(state_total_bytes).unwrap();
@@ -2817,6 +2869,10 @@ fn make_tracking_step_link_session(
         snap_ptr: std::ptr::null_mut(),
         snap_size: 0,
         snap_dsp_va: 0,
+        snap_max_batch: 0,
+        speculative_wanted: false,
+        verify_buf_cap: 0,
+        drafter_reserved_va: 0,
         expert_cache,
         step_link: Some(link),
         step_link_mem: Some((mem_ptr, mem_dsp_va)),
@@ -2825,10 +2881,18 @@ fn make_tracking_step_link_session(
         prefetch_top: usize::MAX,
         profile: false,
         prof_tokens: 0,
+        verify_passes: 0,
+        verify_tokens_total: 0,
+        verify_unique_experts_total: 0,
+        verify_routed_assignments_total: 0,
+        verify_demand_misses_total: 0,
+        verify_demand_miss_bytes_total: 0,
+        verify_dio_bytes_total: 0,
+        last_verify_stats: Qwen4VerifyStats::default(),
         logits_hash_enabled: false,
         logits_hash: LOGITS_HASH_INIT,
         logits_hash_steps: 0,
-        verify_hashes_after: [0u64; 4],
+        verify_hashes_after: [0u64; MAX_VERIFY_BATCH],
         verify_hashes_len: 0,
         lookahead_hidden: vec![0.0f32; hs],
         lookahead_mixed_b: Vec::new(),
@@ -2855,6 +2919,15 @@ fn make_tracking_step_link_session(
         act_sc: vec![0.0f32; hc_hs / 32],
         act_sum: vec![0i32; hc_hs / 32],
         aux_buf: [0.0f32; 128],
+        session_id: model.aux_tap_tracker.alloc_session_id(),
+        aux_hidden_layers: Vec::new(),
+        aux_final_slot: None,
+        aux_tap_cfg: AegonAuxTapCfg::default(),
+        aux_tap_ptr: std::ptr::null_mut(),
+        aux_tap_size: 0,
+        aux_tap_dsp_va: 0,
+        aux_tap_rows: 0,
+        aux_tap_host_synced: Cell::new(false),
         logits: vec![0.0f32; cfg.vocab_size],
         logits_valid: false,
         model,
@@ -3491,4 +3564,54 @@ fn twopool_mixed_host_simulation_eviction_parity() {
     ref_eng.drain_prefetches();
     tp_eng.drain_prefetches();
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn qwen4_moe_hexagon_aux_tap_validation_lifecycle_and_zero_cost() {
+    let (_va, mut sess, _counters, _path) = make_tracking_step_link_session("aux_tap_lifecycle");
+    let n_layers = sess.model.cfg.num_hidden_layers;
+    let hs = sess.model.cfg.hidden_size;
+    let base_pinned = sess.pinned_bytes();
+
+    assert!(sess.supports_aux_hidden());
+    assert!(sess.aux_hidden_layers().is_empty());
+    assert!(sess.verify_aux_hidden(0).is_empty());
+    assert!(sess.verify_aux_hidden_device().is_none());
+    assert_eq!(sess.model.aux_tap_tracker.current_owner(), 0);
+
+    assert!(sess.set_aux_hidden_layers(&[n_layers + 1]).is_err());
+    assert!(sess.set_aux_hidden_layers(&[0, 0]).is_err());
+    assert!(sess.set_aux_hidden_layers(&[0, 1, 2, 3, 4, 5, 6, 7, 8]).is_err());
+    assert_eq!(sess.pinned_bytes(), base_pinned);
+
+    sess.set_aux_hidden_layers(&[0, n_layers]).unwrap();
+    assert_eq!(sess.aux_hidden_layers(), &[0, n_layers]);
+    assert_eq!(sess.aux_final_slot, Some(1));
+    assert_ne!(sess.aux_tap_dsp_va, 0);
+    assert!(sess.pinned_bytes() > base_pinned);
+    assert_eq!(sess.model.aux_tap_tracker.current_owner(), sess.session_id);
+    assert!(sess.verify_aux_hidden_device().is_none());
+
+    let mixed_rows: Vec<f32> = (0..2 * hs).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    sess.aux_tap_rows = 2;
+    sess.write_final_aux_tap_rows(&mixed_rows, 2).unwrap();
+    let view = sess.verify_aux_hidden_device().expect("device view present");
+    assert_eq!(view.handle, sess.aux_tap_dsp_va);
+    assert_eq!(view.rows, 2);
+    assert_eq!(view.row_stride_bytes, 2 * hs * 4);
+    assert_eq!(view.dtype, AuxHiddenDtype::F32);
+    assert_eq!(&sess.verify_aux_hidden(0)[hs..2 * hs], &mixed_rows[..hs]);
+    assert_eq!(&sess.verify_aux_hidden(1)[hs..2 * hs], &mixed_rows[hs..2 * hs]);
+    assert!(sess.verify_aux_hidden(2).is_empty());
+
+    sess.reset();
+    assert!(sess.verify_aux_hidden(0).is_empty());
+    assert!(sess.verify_aux_hidden_device().is_none());
+
+    sess.set_aux_hidden_layers(&[]).unwrap();
+    assert!(sess.aux_hidden_layers().is_empty());
+    assert_eq!(sess.aux_tap_dsp_va, 0);
+    assert_eq!(sess.pinned_bytes(), base_pinned);
+    assert_eq!(sess.model.aux_tap_tracker.current_owner(), 0);
+    let _ = std::fs::remove_file(&_path);
 }

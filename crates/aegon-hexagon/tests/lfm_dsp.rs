@@ -2575,7 +2575,7 @@ fn test_dsp_snapshot_batch_bounds_guards() {
 
     let mut pdesc_dn = TestQwen4PrefillDesc {
         op_code: 0,
-        batch: 5,
+        batch: 9,
         flags: 1,
         hs: hs as u32,
         hc: 1,
@@ -2593,10 +2593,10 @@ fn test_dsp_snapshot_batch_bounds_guards() {
     pdesc_dn.layer.layer_flags = Q4_LAYER_FLAG_STD_RESIDUAL;
     let (rc, _) = emu.invoke(
         16,
-        &[as_bytes(&pdesc_dn), slice_as_bytes(&aux_5), slice_as_bytes(&h_5)],
-        &[5 * 128, 64],
+        &[as_bytes(&pdesc_dn), slice_as_bytes(&aux_9), slice_as_bytes(&h_9)],
+        &[9 * 128, 64],
     );
-    assert_eq!(rc, -2, "Method 16 must reject Qwen4 DeltaNet batch=5 when snap_dsp_va != 0");
+    assert_eq!(rc, -2, "Method 16 must reject Qwen4 DeltaNet batch=9 when snap_dsp_va != 0");
     assert_eq!(emu.read_mem(snap_va, 4096), canary, "Method 16 DeltaNet must not touch snap buffer on rejection");
 
     let mut pdesc_sc = pdesc_dn;

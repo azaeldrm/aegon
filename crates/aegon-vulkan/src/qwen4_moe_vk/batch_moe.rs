@@ -2,8 +2,8 @@ use super::*;
 
 impl Qwen4MoeVulkanSession {
     #[inline]
-    fn dtype_uses_dp4a(vk: &VkContext, b_u: u32, dt: ExpertDType) -> bool {
-        if !Self::use_moe_dp4a(vk, b_u) {
+    fn dtype_uses_dp4a(vk: &VkContext, b_u: u32, dt: ExpertDType, exact_fp32: bool) -> bool {
+        if !Self::use_moe_dp4a(vk, b_u, exact_fp32) {
             return false;
         }
         match dt {
@@ -73,6 +73,7 @@ impl Qwen4MoeVulkanSession {
         n_total_assigns: u32,
         groups: &[VkExpertGroup],
         assign_tok: &[u32],
+        exact_fp32: bool,
     ) -> Result<(), String> {
         let model = &self.model;
         let cfg = &model.cfg;
@@ -94,7 +95,7 @@ impl Qwen4MoeVulkanSession {
         if en.is_aegon() {
             for &dt in &ExpertDType::ALL {
                 if (en.dtype_mask & (1u8 << dt.fmt_id())) != 0 {
-                    let ok = Self::dtype_uses_dp4a(vk, b_u, dt);
+                    let ok = Self::dtype_uses_dp4a(vk, b_u, dt, exact_fp32);
                     dt_dp4a[dt.fmt_id() as usize] = ok;
                     layer_any_dp4a |= ok;
                 }
@@ -158,6 +159,7 @@ impl Qwen4MoeVulkanSession {
                 hs,
                 b_u,
                 &[&layer.shexp_gate, &layer.shexp_up],
+                exact_fp32,
             )?;
             Self::dispatch_mat_gemm_batch(
                 vk,
@@ -169,6 +171,7 @@ impl Qwen4MoeVulkanSession {
                 ws.off_sh_gate,
                 b_u,
                 layer.shexp_gate.rows,
+                exact_fp32,
             )?;
             Self::dispatch_mat_gemm_batch(
                 vk,
@@ -180,6 +183,7 @@ impl Qwen4MoeVulkanSession {
                 ws.off_sh_up,
                 b_u,
                 layer.shexp_up.rows,
+                exact_fp32,
             )?;
             vk.barrier();
             if vk.is_profiling() {
@@ -551,6 +555,7 @@ impl Qwen4MoeVulkanSession {
                 sh_inter,
                 b_u,
                 &[&layer.shexp_down],
+                exact_fp32,
             )?
         } else {
             ws.off_sh_act
@@ -675,6 +680,7 @@ impl Qwen4MoeVulkanSession {
                 ws.off_moe_acc,
                 b_u,
                 layer.shexp_down.rows,
+                exact_fp32,
             )?;
         }
         if en.is_aegon() {
@@ -954,6 +960,9 @@ impl Qwen4MoeVulkanSession {
         b_u: u32,
         logits_mode: LogitsMode,
         snap_bufs: Option<&[VkBuf]>,
+        exact_fp32: bool,
+        aux_dst: Option<&VkBuf>,
+        aux_host_dst: Option<&VkBuf>,
     ) -> Result<bool, String> {
         let model = &self.model;
         let cfg = &model.cfg;
@@ -989,7 +998,7 @@ impl Qwen4MoeVulkanSession {
         let can_fuse_next =
             (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
         if can_fuse_next {
-            self.record_layer_trunk_batch(ws, l + 1, pos0, b_u, snap_bufs)?;
+            self.record_layer_trunk_batch(ws, l + 1, pos0, b_u, snap_bufs, exact_fp32, aux_dst)?;
             Ok(true)
         } else if l + 1 < cfg.num_hidden_layers {
             vk.barrier_transfer();
@@ -1002,25 +1011,89 @@ impl Qwen4MoeVulkanSession {
             );
             Ok(false)
         } else {
+            let final_slot = self.aux_layer_slot.get(cfg.num_hidden_layers).copied().flatten();
+            let tap_final = final_slot.is_some() && aux_dst.is_some();
             match logits_mode {
-                LogitsMode::None => {}
+                LogitsMode::None => {
+                    if let (Some(dst), Some(slot)) = (aux_dst, final_slot) {
+                        self.record_hc_mix_batch(
+                            ws,
+                            b_u,
+                            &model.lm_slab,
+                            model.output_hc_norm_f32,
+                            model.output_hc_down,
+                            model.output_hc_up,
+                            false,
+                            exact_fp32,
+                        )?;
+                        let p_tap = self.p_aux_tap.as_ref().expect("aux tap pipeline");
+                        let hs_v4 = hs / 4;
+                        vk.dispatch(
+                            p_tap,
+                            &[&ws.act_buf, dst],
+                            &AuxTapPush {
+                                hs_vec4: hs_v4,
+                                n_aux: self.aux_layers.len() as u32,
+                                slot,
+                                src_vec4_off: ws.off_mixed / 4,
+                                dst_vec4_off: 0,
+                            },
+                            hs_v4.div_ceil(64),
+                            b_u,
+                            1,
+                        )?;
+                    }
+                }
                 LogitsMode::LastOnly => {
-                    let last_h = ws.off_h_streams + (b_u - 1) * hc_hs;
-                    self.record_single_hc_mix_on(
-                        ws,
-                        last_h,
-                        &model.lm_slab,
-                        model.output_hc_norm_f32,
-                        model.output_hc_down,
-                        model.output_hc_up,
-                    )?;
+                    let lm_src = if tap_final {
+                        let dst = aux_dst.unwrap();
+                        let slot = final_slot.unwrap();
+                        self.record_hc_mix_batch(
+                            ws,
+                            b_u,
+                            &model.lm_slab,
+                            model.output_hc_norm_f32,
+                            model.output_hc_down,
+                            model.output_hc_up,
+                            false,
+                            exact_fp32,
+                        )?;
+                        let p_tap = self.p_aux_tap.as_ref().expect("aux tap pipeline");
+                        let hs_v4 = hs / 4;
+                        vk.dispatch(
+                            p_tap,
+                            &[&ws.act_buf, dst],
+                            &AuxTapPush {
+                                hs_vec4: hs_v4,
+                                n_aux: self.aux_layers.len() as u32,
+                                slot,
+                                src_vec4_off: ws.off_mixed / 4,
+                                dst_vec4_off: 0,
+                            },
+                            hs_v4.div_ceil(64),
+                            b_u,
+                            1,
+                        )?;
+                        ws.off_mixed + (b_u - 1) * hs
+                    } else {
+                        let last_h = ws.off_h_streams + (b_u - 1) * hc_hs;
+                        self.record_single_hc_mix_on(
+                            ws,
+                            last_h,
+                            &model.lm_slab,
+                            model.output_hc_norm_f32,
+                            model.output_hc_down,
+                            model.output_hc_up,
+                        )?;
+                        ws.off_mixed
+                    };
                     let lm_had = model.lm_chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
                     let lm_x = if lm_had > 0 {
-                        vk.cmd_fwht(&ws.act_buf, &ws.act_buf, ws.off_mixed, ws.off_rot, hs, lm_had)?;
+                        vk.cmd_fwht(&ws.act_buf, &ws.act_buf, lm_src, ws.off_rot, hs, lm_had)?;
                         vk.barrier();
                         ws.off_rot
                     } else {
-                        ws.off_mixed
+                        lm_src
                     };
                     for chunk in &model.lm_chunks {
                         vk.dispatch_mat_gemv(
@@ -1045,9 +1118,28 @@ impl Qwen4MoeVulkanSession {
                         model.output_hc_down,
                         model.output_hc_up,
                         false,
+                        exact_fp32,
                     )?;
+                    if let (Some(dst), Some(slot)) = (aux_dst, final_slot) {
+                        let p_tap = self.p_aux_tap.as_ref().expect("aux tap pipeline");
+                        let hs_v4 = hs / 4;
+                        vk.dispatch(
+                            p_tap,
+                            &[&ws.act_buf, dst],
+                            &AuxTapPush {
+                                hs_vec4: hs_v4,
+                                n_aux: self.aux_layers.len() as u32,
+                                slot,
+                                src_vec4_off: ws.off_mixed / 4,
+                                dst_vec4_off: 0,
+                            },
+                            hs_v4.div_ceil(64),
+                            b_u,
+                            1,
+                        )?;
+                    }
                     let lm_mats: Vec<&MatSlice> = model.lm_chunks.iter().map(|c| &c.mat).collect();
-                    let lm_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_mixed, hs, b_u, &lm_mats)?;
+                    let lm_x = Self::prepare_trunk_batch_input(vk, ws, ws.off_mixed, hs, b_u, &lm_mats, exact_fp32)?;
                     for chunk in &model.lm_chunks {
                         Self::dispatch_mat_gemm_batch(
                             vk,
@@ -1059,9 +1151,20 @@ impl Qwen4MoeVulkanSession {
                             ws.io_logits_f32 + chunk.row_start,
                             b_u,
                             cfg.vocab_size as u32,
+                            exact_fp32,
                         )?;
                     }
                 }
+            }
+            if let (Some(dst), Some(host_dst)) = (aux_dst, aux_host_dst) {
+                vk.barrier_transfer();
+                vk.cmd_copy(
+                    dst,
+                    0,
+                    host_dst,
+                    0,
+                    (b_u as usize) * self.aux_layers.len() * (hs as usize) * 4,
+                );
             }
             Ok(false)
         }

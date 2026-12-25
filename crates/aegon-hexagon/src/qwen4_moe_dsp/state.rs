@@ -994,9 +994,29 @@ pub fn export_qwen4_moe_state_q8_from_bytes(
 pub(super) struct StateSnapLayout {
     pub(super) layer_state_offs: Vec<(u32, u32)>,
     pub(super) layer_snap_offs: Vec<(u32, u32)>,
+    pub(super) layer_dn_idx: Vec<Option<usize>>,
     pub(super) restore_entries: Vec<Qwen4RestoreEntry>,
     pub(super) state_total_bytes: usize,
     pub(super) snap_step_stride: usize,
+    pub(super) n_recurrent: usize,
+    pub(super) snap_input_row_bytes: usize,
+}
+
+#[inline]
+pub(super) fn snap_input_row_bytes(cfg: &Qwen4MoeConfig) -> usize {
+    let qkv_dim = cfg.ssm_qkv_dim();
+    align_up(((qkv_dim + 128) * 4) as u64, DATA_ALIGN) as usize
+}
+
+#[inline]
+pub(super) fn layer_snap_inputs_off(
+    snap_base_bytes: usize,
+    dn_idx: usize,
+    snap_max_batch: usize,
+    row_bytes: usize,
+) -> u32 {
+    let rows_per_layer = snap_max_batch.saturating_sub(1).min(MAX_VERIFY_BATCH - 1);
+    (snap_base_bytes + dn_idx * rows_per_layer * row_bytes) as u32
 }
 
 pub(super) fn build_state_and_snap_layout(
@@ -1014,7 +1034,9 @@ pub(super) fn build_state_and_snap_layout(
     let mut snap_cursor = 0u64;
     let mut layer_state_offs = Vec::with_capacity(cfg.num_hidden_layers);
     let mut layer_snap_offs = Vec::with_capacity(cfg.num_hidden_layers);
+    let mut layer_dn_idx = Vec::with_capacity(cfg.num_hidden_layers);
     let mut restore_entries = Vec::new();
+    let mut n_recurrent = 0usize;
 
     for l in 0..cfg.num_hidden_layers {
         if cfg.is_recurrent(l) {
@@ -1035,6 +1057,8 @@ pub(super) fn build_state_and_snap_layout(
             let snap_s_off = snap_cursor as u32;
             snap_cursor += s_bytes;
             layer_snap_offs.push((snap_conv_off, snap_s_off));
+            layer_dn_idx.push(Some(n_recurrent));
+            n_recurrent += 1;
 
             restore_entries.push(Qwen4RestoreEntry {
                 dst_off: conv_off,
@@ -1056,14 +1080,18 @@ pub(super) fn build_state_and_snap_layout(
             st_cursor += bytes;
             layer_state_offs.push((k_off, v_off));
             layer_snap_offs.push((0u32, 0u32));
+            layer_dn_idx.push(None);
         }
     }
 
     StateSnapLayout {
         layer_state_offs,
         layer_snap_offs,
+        layer_dn_idx,
         restore_entries,
         state_total_bytes: align_up(st_cursor, 4096) as usize,
         snap_step_stride: align_up(snap_cursor, DATA_ALIGN) as usize,
+        n_recurrent,
+        snap_input_row_bytes: if n_recurrent > 0 { snap_input_row_bytes(cfg) } else { 0 },
     }
 }

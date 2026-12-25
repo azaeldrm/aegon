@@ -157,6 +157,8 @@ fn qwen4_moe_vk_batched_prefill_and_verify_e2e() {
         let mut s_ver = Qwen4MoeVulkanSession::new(Arc::clone(&model), 1024, 4)
             .expect("create verify session");
         assert!(s_ver.can_speculative_verify(4));
+        assert!(s_ver.can_speculative_verify(8));
+        assert!(!s_ver.can_speculative_verify(9));
         for (i, &tok) in prompt_ids.iter().enumerate() {
             s_ver.forward_token(tok, i + 1 == prompt_ids.len()).expect("verify session ref prefill");
         }
@@ -1051,7 +1053,7 @@ fn synthetic_qwen4_moe_vk_q3_q2_trunk_verify_batch_parity() {
     let _ = std::fs::remove_file(&path);
 
     let prompt = [2u32, 5, 7, 3, 11, 4, 9, 6, 13, 8];
-    let verify_toks = [10u32, 12, 3, 14];
+    let verify_toks_all = [10u32, 12, 3, 14, 7, 1, 9, 5];
 
     let mut s_tok = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
     for (i, &t) in prompt.iter().enumerate() {
@@ -1059,47 +1061,643 @@ fn synthetic_qwen4_moe_vk_q3_q2_trunk_verify_batch_parity() {
     }
     let tok_prefill_last = s_tok.logits.clone();
     let mut tok_ver_logits = Vec::new();
-    for &t in &verify_toks {
+    for &t in &verify_toks_all {
         s_tok.forward_token(t, true).unwrap();
         tok_ver_logits.push(s_tok.logits.clone());
     }
 
-    let mut s_ver = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
-    for (i, &t) in prompt.iter().enumerate() {
-        s_ver.forward_token(t, i + 1 == prompt.len()).unwrap();
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+
+    for b in 1..=8usize {
+        let mut s_ver = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
+        assert!(s_ver.can_speculative_verify(b));
+        for (i, &t) in prompt.iter().enumerate() {
+            s_ver.forward_token(t, i + 1 == prompt.len()).unwrap();
+        }
+        let mut bat_ver_logits = Vec::new();
+        s_ver.forward_verify_batch(&verify_toks_all[..b], &mut bat_ver_logits).unwrap();
+        s_ver.commit_verify(b, b).unwrap();
+        let d_ver: f32 = bat_ver_logits[..b]
+            .iter()
+            .zip(tok_ver_logits[..b].iter())
+            .map(|(a, b)| max_diff(a, b))
+            .fold(0.0f32, f32::max);
+        assert!(
+            d_ver < 1e-4,
+            "Q3/Q2 trunk verify B={b} vs decode drifted (Q8 DP4A leak?): {d_ver}"
+        );
+        for i in 0..b {
+            assert_eq!(
+                argmax(&bat_ver_logits[i]),
+                argmax(&tok_ver_logits[i]),
+                "verify B={b} token {i} argmax mismatch"
+            );
+        }
     }
-    let mut bat_ver_logits = Vec::new();
-    s_ver.forward_verify_batch(&verify_toks, &mut bat_ver_logits).unwrap();
-    s_ver.commit_verify(verify_toks.len(), verify_toks.len()).unwrap();
 
     let mut s_pre = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
     s_pre.prefill_tokens(&prompt).unwrap();
     let bat_prefill_last = s_pre.logits.clone();
 
-    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
-        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
-    };
     let d_pre = max_diff(&bat_prefill_last, &tok_prefill_last);
-    let d_ver: f32 = bat_ver_logits
-        .iter()
-        .zip(tok_ver_logits.iter())
-        .map(|(a, b)| max_diff(a, b))
-        .fold(0.0f32, f32::max);
     let logit_scale = tok_prefill_last.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
     let pre_tol = (0.10 * logit_scale).max(0.10);
     eprintln!(
-        "[Synthetic Q3/Q2 Trunk Parity] has_dp4a={} prefill_diff={d_pre:.7} (tol={pre_tol:.4}) verify_max_diff={d_ver:.7}",
+        "[Synthetic Q3/Q2 Trunk Parity B=1..8] has_dp4a={} prefill_diff={d_pre:.7} (tol={pre_tol:.4})",
         model.vk.has_dp4a
     );
     assert!(bat_prefill_last.iter().all(|v| v.is_finite()));
     assert!(d_pre < pre_tol, "Q3/Q2 trunk batched prefill vs decode exceeded tolerance: {d_pre} >= {pre_tol}");
-    assert!(d_ver < 1e-4, "Q3/Q2 trunk verify batch vs decode drifted (Q8 DP4A leak?): {d_ver}");
-    for i in 0..verify_toks.len() {
-        assert_eq!(
-            argmax(&bat_ver_logits[i]),
-            argmax(&tok_ver_logits[i]),
-            "verify token {i} argmax mismatch"
+}
+
+#[test]
+fn synthetic_qwen4_moe_vk_deltanet_ple_verify_b1_to_b8_and_rollback() {
+    use aegon_core::format::{AegonWriter, ArchId, DType, encode_expert_map_entry};
+    use aegon_core::quant::{
+        q4_row_stride_bytes, quantize_matrix_q2_g64, quantize_matrix_q3_g32,
+        quantize_matrix_q4_g32, quantize_row_packed_q4_g32,
+    };
+
+    let gen_vec = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = 2.0 * (((s >> 33) as f32) / ((1u64 << 31) as f32)) - 1.0;
+                u * scale
+            })
+            .collect()
+    };
+
+    let hs = 128usize;
+    let hc = 2usize;
+    let hc_hs = hs * hc;
+    let hc_lr = 64usize;
+    let inter = 64usize;
+    let n_layers = 2usize;
+    let n_experts = 8usize;
+    let topk = 4usize;
+    let vocab = 16usize;
+    let ple_head_dim = 32usize;
+    let ple_heads = 2usize;
+    let ple_emb_dim = 2 * ple_heads * ple_head_dim;
+    let ple_rows = 32usize;
+
+    let cfg = Qwen4MoeConfig {
+        vocab_size: vocab,
+        hidden_size: hs,
+        num_hidden_layers: n_layers,
+        hc_count: hc,
+        hc_lowrank: hc_lr,
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        head_dim: 64,
+        rotary_dim: 64,
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-6,
+        recurrent_layers: vec![true, false],
+        indexer_n_heads: 1,
+        indexer_head_dim: 32,
+        indexer_budget: 64,
+        indexer_compress_ratio: 4,
+        ssm_conv_kernel: 4,
+        ssm_state_size: 32,
+        ssm_num_k_heads: 2,
+        ssm_num_v_heads: 2,
+        ssm_inner_size: 64,
+        num_experts: n_experts,
+        num_experts_per_tok: topk,
+        moe_intermediate_size: inter,
+        shared_expert_intermediate_size: inter,
+        ple_layers: vec![1],
+        ple_ngram_size: 3,
+        ple_heads_per_ngram: ple_heads,
+        ple_head_dim,
+        ple_conv_kernel: 4,
+        ple_eos_token_id: 1,
+        ple_layer_multipliers: vec![3, 5, 7],
+        ple_head_offsets: vec![0, 8, 16, 24],
+        ple_head_vocab_sizes: vec![8, 8, 8, 8],
+        tie_word_embeddings: false,
+        eos_token_ids: vec![1],
+    };
+    let tok = AegonTokenizer {
+        vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+        token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+        merges: std::collections::HashMap::new(),
+        special_tokens: vec![],
+        byte_tokens: [0u32; 256],
+        bos_id: 0,
+        eos_id: 1,
+        is_gpt2_byte_bpe: true,
+        add_bos_default: false,
+        pre_tokenizer: aegon_core::tokenizer::PreTokenizer::LegacyQwenGpt2,
+    };
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let q4_mat = |r: usize, c: usize, seed: u64| -> Vec<u8> {
+        quantize_matrix_q4_g32(&gen_vec(r * c, seed, 0.25), r, c)
+    };
+    let rowpacked = |r: usize, c: usize, seed: u64| -> Vec<u8> {
+        let vals = gen_vec(r * c, seed, 0.7);
+        let rs = q4_row_stride_bytes(c);
+        let mut out = vec![0u8; r * rs];
+        for row in 0..r {
+            quantize_row_packed_q4_g32(
+                &vals[row * c..(row + 1) * c],
+                &mut out[row * rs..(row + 1) * rs],
+            );
+        }
+        out
+    };
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_vk_q4m_dn_ple_b8_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr =
+            AegonWriter::create(&path, ArchId::QwenMoE, &cfg.to_json_bytes(), &tok.to_bytes())
+                .unwrap();
+        wr.add_tensor(
+            "token_embd.weight",
+            DType::Q4G32,
+            &[vocab as u64, hs as u64],
+            &rowpacked(vocab, hs, 1),
+        )
+        .unwrap();
+        wr.add_tensor(
+            "per_layer_token_embd.weight",
+            DType::Q4G32,
+            &[ple_rows as u64, ple_head_dim as u64],
+            &rowpacked(ple_rows, ple_head_dim, 2),
+        )
+        .unwrap();
+        wr.add_tensor(
+            "output.weight",
+            DType::Q4G32,
+            &[vocab as u64, hs as u64],
+            &q4_mat(vocab, hs, 3),
+        )
+        .unwrap();
+        wr.add_tensor(
+            "output_hc_norm.weight",
+            DType::F32,
+            &[hc_hs as u64],
+            &f32_bytes(&vec![1.0; hc_hs]),
+        )
+        .unwrap();
+        wr.add_tensor(
+            "output_hc_down.weight",
+            DType::Q4G32,
+            &[hc_lr as u64, hc_hs as u64],
+            &q4_mat(hc_lr, hc_hs, 4),
+        )
+        .unwrap();
+        wr.add_tensor(
+            "output_hc_up.weight",
+            DType::Q4G32,
+            &[hc_hs as u64, hc_lr as u64],
+            &q4_mat(hc_hs, hc_lr, 5),
+        )
+        .unwrap();
+
+        let qkv_dim = cfg.ssm_qkv_dim();
+        let inner = cfg.ssm_inner_size;
+        let d_v = cfg.ssm_v_head_dim();
+        for l in 0..n_layers {
+            let p = format!("blk.{l}");
+            let s0 = 30 + (l as u64) * 30;
+            if cfg.has_ple(l) {
+                wr.add_tensor(
+                    &format!("{p}.ple_key.weight"),
+                    DType::Q4G32,
+                    &[hc_hs as u64, ple_emb_dim as u64],
+                    &q4_mat(hc_hs, ple_emb_dim, s0 + 20),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ple_value.weight"),
+                    DType::Q4G32,
+                    &[hs as u64, ple_emb_dim as u64],
+                    &q4_mat(hs, ple_emb_dim, s0 + 21),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ple_norm_key.weight"),
+                    DType::F32,
+                    &[hc_hs as u64],
+                    &f32_bytes(&vec![1.0; hc_hs]),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ple_norm_query.weight"),
+                    DType::F32,
+                    &[hc_hs as u64],
+                    &f32_bytes(&vec![1.0; hc_hs]),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ple_norm_conv.weight"),
+                    DType::F32,
+                    &[hc_hs as u64],
+                    &f32_bytes(&vec![1.0; hc_hs]),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ple_conv1d.weight"),
+                    DType::F32,
+                    &[(hc_hs * 4) as u64],
+                    &f32_bytes(&gen_vec(hc_hs * 4, s0 + 22, 0.2)),
+                )
+                .unwrap();
+            }
+            wr.add_tensor(
+                &format!("{p}.hc_attn_norm.weight"),
+                DType::F32,
+                &[hc_hs as u64],
+                &f32_bytes(&vec![1.0; hc_hs]),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.hc_attn_down_inject.weight"),
+                DType::Q4G32,
+                &[(hc_lr + hc) as u64, hc_hs as u64],
+                &q4_mat(hc_lr + hc, hc_hs, s0),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.hc_attn_up.weight"),
+                DType::Q4G32,
+                &[hc_hs as u64, hc_lr as u64],
+                &q4_mat(hc_hs, hc_lr, s0 + 1),
+            )
+            .unwrap();
+
+            if cfg.is_recurrent(l) {
+                wr.add_tensor(
+                    &format!("{p}.attn_qkv_gate.weight"),
+                    DType::Q4G32,
+                    &[(qkv_dim + inner) as u64, hs as u64],
+                    &q4_mat(qkv_dim + inner, hs, s0 + 2),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ssm_beta_alpha.weight"),
+                    DType::F32,
+                    &[(2 * cfg.ssm_num_v_heads * hs) as u64],
+                    &f32_bytes(&gen_vec(2 * cfg.ssm_num_v_heads * hs, s0 + 3, 0.1)),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ssm_out.weight"),
+                    DType::Q4G32,
+                    &[hs as u64, inner as u64],
+                    &q4_mat(hs, inner, s0 + 4),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ssm_conv1d.weight"),
+                    DType::F32,
+                    &[(qkv_dim * 4) as u64],
+                    &f32_bytes(&gen_vec(qkv_dim * 4, s0 + 5, 0.2)),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ssm_a"),
+                    DType::F32,
+                    &[cfg.ssm_num_v_heads as u64],
+                    &f32_bytes(&vec![-0.4; cfg.ssm_num_v_heads]),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ssm_dt.bias"),
+                    DType::F32,
+                    &[cfg.ssm_num_v_heads as u64],
+                    &f32_bytes(&vec![0.1; cfg.ssm_num_v_heads]),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.ssm_norm.weight"),
+                    DType::F32,
+                    &[d_v as u64],
+                    &f32_bytes(&vec![1.0; d_v]),
+                )
+                .unwrap();
+            } else {
+                wr.add_tensor(
+                    &format!("{p}.attn_q.weight"),
+                    DType::Q4G32,
+                    &[256, hs as u64],
+                    &q4_mat(256, hs, s0 + 2),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.attn_k.weight"),
+                    DType::Q4G32,
+                    &[64, hs as u64],
+                    &q4_mat(64, hs, s0 + 3),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.attn_v.weight"),
+                    DType::Q4G32,
+                    &[64, hs as u64],
+                    &q4_mat(64, hs, s0 + 4),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.attn_output.weight"),
+                    DType::Q4G32,
+                    &[hs as u64, 128],
+                    &q4_mat(hs, 128, s0 + 5),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.attn_q_norm.weight"),
+                    DType::F32,
+                    &[64],
+                    &f32_bytes(&vec![1.0; 64]),
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.attn_k_norm.weight"),
+                    DType::F32,
+                    &[64],
+                    &f32_bytes(&vec![1.0; 64]),
+                )
+                .unwrap();
+            }
+
+            wr.add_tensor(
+                &format!("{p}.hc_ffn_norm.weight"),
+                DType::F32,
+                &[hc_hs as u64],
+                &f32_bytes(&vec![1.0; hc_hs]),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.hc_ffn_down_inject.weight"),
+                DType::Q4G32,
+                &[(hc_lr + hc) as u64, hc_hs as u64],
+                &q4_mat(hc_lr + hc, hc_hs, s0 + 6),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.hc_ffn_up.weight"),
+                DType::Q4G32,
+                &[hc_hs as u64, hc_lr as u64],
+                &q4_mat(hc_hs, hc_lr, s0 + 7),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.ffn_gate_inp.weight"),
+                DType::F32,
+                &[(n_experts * hs) as u64],
+                &f32_bytes(&gen_vec(n_experts * hs, s0 + 8, 0.3)),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.ffn_gate_inp_shexp.weight"),
+                DType::F32,
+                &[hs as u64],
+                &f32_bytes(&gen_vec(hs, s0 + 9, 0.2)),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.ffn_gate_shexp.weight"),
+                DType::Q4G32,
+                &[inter as u64, hs as u64],
+                &q4_mat(inter, hs, s0 + 10),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.ffn_up_shexp.weight"),
+                DType::Q4G32,
+                &[inter as u64, hs as u64],
+                &q4_mat(inter, hs, s0 + 11),
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.ffn_down_shexp.weight"),
+                DType::Q4G32,
+                &[hs as u64, inter as u64],
+                &q4_mat(hs, inter, s0 + 12),
+            )
+            .unwrap();
+
+            let s2 = ExpertDType::Q2G64.record_bytes(hs, inter);
+            let s3 = ExpertDType::Q3G32.record_bytes(hs, inter);
+            let mut b2 = Vec::new();
+            let mut b3 = Vec::new();
+            let mut map_u16 = Vec::with_capacity(n_experts);
+            let mut i2 = 0usize;
+            let mut i3 = 0usize;
+            for e in 0..n_experts {
+                let s = 400 + (l as u64) * 50 + (e as u64) * 3;
+                if e % 2 == 0 {
+                    b2.extend_from_slice(&quantize_matrix_q2_g64(&gen_vec(inter * hs, s, 0.25), inter, hs));
+                    b2.extend_from_slice(&quantize_matrix_q2_g64(&gen_vec(inter * hs, s + 1, 0.25), inter, hs));
+                    b2.extend_from_slice(&quantize_matrix_q2_g64(&gen_vec(hs * inter, s + 2, 0.25), hs, inter));
+                    map_u16.push(encode_expert_map_entry(ExpertDType::Q2G64, i2).unwrap());
+                    i2 += 1;
+                } else {
+                    b3.extend_from_slice(&quantize_matrix_q3_g32(&gen_vec(inter * hs, s, 0.25), inter, hs));
+                    b3.extend_from_slice(&quantize_matrix_q3_g32(&gen_vec(inter * hs, s + 1, 0.25), inter, hs));
+                    b3.extend_from_slice(&quantize_matrix_q3_g32(&gen_vec(hs * inter, s + 2, 0.25), hs, inter));
+                    map_u16.push(encode_expert_map_entry(ExpertDType::Q3G32, i3).unwrap());
+                    i3 += 1;
+                }
+            }
+            let map_bytes: Vec<u8> = map_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            wr.add_tensor(&ExpertDType::Q2G64.tensor_name(l), DType::Q2G64, &[i2 as u64, s2 as u64], &b2).unwrap();
+            wr.add_tensor(&ExpertDType::Q3G32.tensor_name(l), DType::Q3G32, &[i3 as u64, s3 as u64], &b3).unwrap();
+            wr.add_tensor(&format!("{p}.exps_map"), DType::U16, &[n_experts as u64], &map_bytes).unwrap();
+        }
+        wr.finish().unwrap();
+    }
+
+    let cpu_model = Arc::new(aegon_cpu::qwen4_moe::Qwen4MoeCpuModel::load(WeightSource::open(&path).unwrap()).unwrap());
+    let model = Arc::new(Qwen4MoeVulkanModel::load(WeightSource::open(&path).unwrap(), 64).unwrap());
+    let _ = std::fs::remove_file(&path);
+
+    let prompt = [2u32, 5, 7, 3];
+    let batch8 = [10u32, 12, 1, 14, 7, 4, 9, 5];
+    let follow_tok = 11u32;
+
+    let mut s_ref = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
+    assert!(s_ref.supports_aux_hidden());
+    assert!(s_ref.verify_aux_hidden(0).is_empty());
+    assert!(s_ref.verify_aux_hidden_device().is_none());
+    assert!(s_ref.set_aux_hidden_layers(&[3]).is_err());
+    assert!(s_ref.set_aux_hidden_layers(&[1, 1]).is_err());
+    s_ref.set_aux_hidden_layers(&[0, 1, 2]).unwrap();
+    assert_eq!(s_ref.aux_hidden_layers(), &[0, 1, 2]);
+    let mut ref_prompt_taps = Vec::new();
+    for (i, &t) in prompt.iter().enumerate() {
+        s_ref.forward_token(t, i + 1 == prompt.len()).unwrap();
+        ref_prompt_taps.extend_from_slice(s_ref.verify_aux_hidden(0));
+    }
+    let mut ref_logits = Vec::new();
+    let mut ref_batch_taps = Vec::new();
+    for &t in &batch8 {
+        s_ref.forward_token(t, true).unwrap();
+        ref_logits.push(s_ref.logits.clone());
+        ref_batch_taps.push(s_ref.verify_aux_hidden(0).to_vec());
+    }
+
+    let mut s_cpu = aegon_cpu::qwen4_moe::Qwen4MoeCpuSession::new(cpu_model, 64, 2);
+    s_cpu.set_aux_hidden_layers(&[0, 1, 2]).unwrap();
+    for (i, &t) in prompt.iter().enumerate() {
+        s_cpu.forward_token(t, i + 1 == prompt.len()).unwrap();
+    }
+    for (t_idx, &t) in batch8.iter().enumerate() {
+        s_cpu.forward_token(t, true).unwrap();
+        let cpu_tap = s_cpu.verify_aux_hidden(0);
+        let vk_tap = &ref_batch_taps[t_idx];
+        let max_d = vk_tap
+            .iter()
+            .zip(cpu_tap.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let scale = cpu_tap.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let dot: f64 = vk_tap.iter().zip(cpu_tap.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let na: f64 = vk_tap.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let nb: f64 = cpu_tap.iter().map(|&b| (b as f64) * (b as f64)).sum::<f64>().sqrt();
+        let cos = dot / (na * nb).max(1e-12);
+        let tol = (0.05 * scale).max(5e-2);
+        assert!(
+            max_d < tol && cos > 0.999,
+            "Vulkan vs CPU Qwen4 aux tap parity tok={t_idx} max_diff={max_d} tol={tol} cos={cos:.6}"
         );
+    }
+
+    for b in 1..=8usize {
+        let mut s_ver = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
+        assert!(s_ver.can_speculative_verify(b));
+        s_ver.set_aux_hidden_layers(&[0, 1, 2]).unwrap();
+        for (i, &t) in prompt.iter().enumerate() {
+            s_ver.forward_token(t, i + 1 == prompt.len()).unwrap();
+        }
+        let mut ver_logits = Vec::new();
+        s_ver.forward_verify_batch(&batch8[..b], &mut ver_logits).unwrap();
+        let dev_view = s_ver.verify_aux_hidden_device().expect("verify_aux_hidden_device");
+        assert_eq!(dev_view.rows, b);
+        assert_eq!(dev_view.row_stride_bytes, 3 * hs * 4);
+        assert_eq!(dev_view.dtype, AuxHiddenDtype::F32);
+        for t in 0..b {
+            let max_d = ver_logits[t]
+                .iter()
+                .zip(ref_logits[t].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_d < 1e-4,
+                "Vulkan DeltaNet+PLE verify B={b} tok={t} max_diff={max_d}"
+            );
+            assert_eq!(argmax(&ver_logits[t]), argmax(&ref_logits[t]));
+            let tap_d = s_ver
+                .verify_aux_hidden(t)
+                .iter()
+                .zip(ref_batch_taps[t].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                tap_d < 1e-4,
+                "Vulkan DeltaNet+PLE verify B={b} aux tap tok={t} max_diff={tap_d}"
+            );
+        }
+        s_ver.commit_verify(b, b).unwrap();
+    }
+
+    {
+        struct VkRecSink {
+            host_data: Vec<f32>,
+            dev_chunks: usize,
+            prefer_dev: bool,
+        }
+        impl AuxHiddenSink for VkRecSink {
+            fn prefers_device_buffer(&self) -> bool {
+                self.prefer_dev
+            }
+            fn on_aux_chunk(
+                &mut self,
+                _start_pos: usize,
+                count: usize,
+                chunk: AuxHiddenChunk<'_>,
+            ) -> Result<(), String> {
+                match chunk {
+                    AuxHiddenChunk::HostF32(s) => {
+                        self.host_data.extend_from_slice(s);
+                        Ok(())
+                    }
+                    AuxHiddenChunk::DeviceBuffer { handle, dtype, .. } => {
+                        assert_ne!(handle, 0);
+                        assert_eq!(dtype, AuxHiddenDtype::F32);
+                        self.dev_chunks += count;
+                        Ok(())
+                    }
+                }
+            }
+        }
+
+        let mut s_pre = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
+        let mut host_sink = VkRecSink { host_data: Vec::new(), dev_chunks: 0, prefer_dev: false };
+        assert!(s_pre.prefill_tokens_with_aux(&prompt, Some(&mut host_sink)).is_err());
+        s_pre.set_aux_hidden_layers(&[0, 1, 2]).unwrap();
+        s_pre.prefill_tokens_with_aux(&prompt, Some(&mut host_sink)).unwrap();
+        assert_eq!(host_sink.host_data.len(), ref_prompt_taps.len());
+        let max_pre_tap_d = host_sink
+            .host_data
+            .iter()
+            .zip(ref_prompt_taps.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_pre_tap_d < 1e-4, "Vulkan prefill aux tap max_diff={max_pre_tap_d}");
+
+        s_pre.reset();
+        let mut dev_sink = VkRecSink { host_data: Vec::new(), dev_chunks: 0, prefer_dev: true };
+        s_pre.prefill_tokens_with_aux(&prompt, Some(&mut dev_sink)).unwrap();
+        assert_eq!(dev_sink.dev_chunks, prompt.len());
+
+        s_pre.set_aux_hidden_layers(&[]).unwrap();
+        assert!(s_pre.aux_hidden_layers().is_empty());
+        assert!(s_pre.verify_aux_hidden(0).is_empty());
+        assert!(s_pre.verify_aux_hidden_device().is_none());
+    }
+
+    for keep in 1..=8usize {
+        let mut s_cl = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
+        for &t in &prompt {
+            s_cl.forward_token(t, false).unwrap();
+        }
+        for &t in &batch8[..keep] {
+            s_cl.forward_token(t, false).unwrap();
+        }
+        s_cl.forward_token(follow_tok, true).unwrap();
+
+        let mut s_rb = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
+        for &t in &prompt {
+            s_rb.forward_token(t, false).unwrap();
+        }
+        let mut ver_logits = Vec::new();
+        s_rb.forward_verify_batch(&batch8, &mut ver_logits).unwrap();
+        s_rb.commit_verify(8, keep).unwrap();
+        assert_eq!(s_rb.pos, prompt.len() + keep);
+        s_rb.forward_token(follow_tok, true).unwrap();
+
+        let max_d = s_rb
+            .logits
+            .iter()
+            .zip(s_cl.logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_d < 1e-4,
+            "Vulkan DeltaNet+PLE B=8 rollback keep={keep} continuation max_diff={max_d}"
+        );
+        assert_eq!(argmax(&s_rb.logits), argmax(&s_cl.logits));
     }
 }
 
@@ -1183,4 +1781,97 @@ fn qwen4_moe_vk_load_validates_expert_and_topk_bounds() {
         let _ = std::fs::remove_file(&p);
         assert!(err.contains(needle), "case ({ne}, {tk}): expected '{needle}' in err '{err}'");
     }
+}
+
+#[test]
+fn qwen4_moe_vk_real_35b_verify_b8_and_aux_taps_e2e() {
+    let model_path = match std::env::var("AEGON_QWEN4_MODEL") {
+        Ok(p) if !p.trim().is_empty() && Path::new(&p).exists() => p,
+        _ => {
+            eprintln!("skipping qwen4_moe_vk_real_35b_verify_b8_and_aux_taps_e2e: AEGON_QWEN4_MODEL unset");
+            return;
+        }
+    };
+    let ws = WeightSource::open(Path::new(&model_path)).expect("open Qwen4-35B pack");
+    let model = Arc::new(Qwen4MoeVulkanModel::load(ws, 512).expect("load Qwen4-35B VK"));
+    let prompt_ids = model.tokenizer.encode(
+        "<|im_start|>user\nExplain speculative decoding in one short paragraph.<|im_end|>\n<|im_start|>assistant\n",
+        false,
+    );
+    let n_layers = model.cfg.num_hidden_layers;
+    let tap_ids = [0usize, 20, 24, 35, 39, n_layers];
+
+    let mut s_ref = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 512, 4, false)
+        .expect("ref session");
+    s_ref.set_aux_hidden_layers(&tap_ids).expect("set ref taps");
+    for (i, &t) in prompt_ids.iter().enumerate() {
+        s_ref.forward_token(t, i + 1 == prompt_ids.len()).expect("ref prompt");
+    }
+    let mut seq_toks = Vec::with_capacity(9);
+    let mut cur = argmax(&s_ref.logits) as u32;
+    seq_toks.push(cur);
+    let mut ref_logits = Vec::with_capacity(8);
+    let mut ref_taps = Vec::with_capacity(8);
+    for _ in 0..8 {
+        s_ref.forward_token(cur, true).expect("ref decode");
+        ref_logits.push(s_ref.logits.clone());
+        ref_taps.push(s_ref.verify_aux_hidden(0).to_vec());
+        cur = argmax(&s_ref.logits) as u32;
+        seq_toks.push(cur);
+    }
+
+    let batch8: Vec<u32> = seq_toks[..8].to_vec();
+    let mut s_ver = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 512, 4, false)
+        .expect("ver session");
+    assert!(s_ver.can_speculative_verify(8));
+    assert!(!s_ver.can_speculative_verify(9));
+    s_ver.set_aux_hidden_layers(&tap_ids).expect("set ver taps");
+    for (i, &t) in prompt_ids.iter().enumerate() {
+        s_ver.forward_token(t, i + 1 == prompt_ids.len()).expect("ver prompt");
+    }
+    let mut ver_logits = Vec::new();
+    s_ver.forward_verify_batch(&batch8, &mut ver_logits).expect("verify B=8");
+    let view = s_ver.verify_aux_hidden_device().expect("device tap view");
+    assert_eq!(view.rows, 8);
+    assert_eq!(view.row_stride_bytes, tap_ids.len() * model.cfg.hidden_size * 4);
+
+    let mut worst_logit_d = 0.0f32;
+    let mut worst_tap_d = 0.0f32;
+    for t in 0..8 {
+        let ld = ver_logits[t]
+            .iter()
+            .zip(ref_logits[t].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let td = s_ver
+            .verify_aux_hidden(t)
+            .iter()
+            .zip(ref_taps[t].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        worst_logit_d = worst_logit_d.max(ld);
+        worst_tap_d = worst_tap_d.max(td);
+        assert_eq!(
+            argmax(&ver_logits[t]),
+            argmax(&ref_logits[t]),
+            "Real 35B B=8 verify argmax mismatch at row {t} (max_diff={ld})"
+        );
+        assert!(ld < 1e-2, "Real 35B B=8 verify logit diff too high at row {t}: {ld}");
+        assert!(td < 1e-2, "Real 35B B=8 verify tap diff too high at row {t}: {td}");
+    }
+    eprintln!(
+        "[Real 35B VK Verify B=8] 8/8 argmax exact | worst_logit_diff={worst_logit_d:.6} | worst_tap_diff={worst_tap_d:.6} | taps={tap_ids:?}"
+    );
+
+    s_ver.commit_verify(8, 4).expect("rollback keep=4");
+    s_ver.forward_token(batch8[4], true).expect("continue after rollback keep=4");
+    let rb_d = s_ver
+        .logits
+        .iter()
+        .zip(ref_logits[4].iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(argmax(&s_ver.logits), argmax(&ref_logits[4]), "Real 35B B=8 rollback keep=4 argmax mismatch (diff={rb_d})");
+    assert!(rb_d < 1e-2, "Real 35B B=8 rollback keep=4 logit diff too high: {rb_d}");
+    eprintln!("[Real 35B VK Rollback keep=4] argmax exact | max_diff={rb_d:.6}");
 }

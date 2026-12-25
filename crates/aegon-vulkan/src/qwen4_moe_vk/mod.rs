@@ -6,6 +6,7 @@ mod cal_dump;
 use cal_dump::CalDumpWriter;
 
 use aegon_core::config::Qwen4MoeConfig;
+use aegon_core::dspark::{AuxHiddenChunk, AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink};
 use aegon_core::format::{ExpertDType, align_up};
 use aegon_core::gguf::GgmlType;
 use aegon_core::handoff::{
@@ -30,7 +31,7 @@ use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::ops::{
-    ActMulPush, AttnQ8Push, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsBatchPush, HcOpsPush,
+    ActMulPush, AttnQ8Push, AuxTapPush, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsBatchPush, HcOpsPush,
     MoeGatherQ8Push, Q2GemmDp4aPush, Q2g32GemmDp4aGluPush, Q2g32GemmDp4aPush, Q2g32GemmGluPush,
     Q2g32GemmPush, Q2g32GemvGluPush, Q2g32GemvPush, Q2kGemvPush, Q3g32GemmGluPush, Q3g32GemmPush,
     Q4GemmDp4aPush, Q4GemmPush,
@@ -39,7 +40,7 @@ use crate::ops::{
 };
 use crate::vk::{
     MatKind, MatSlice, MixedLmHeadChunk, Q3g32GemmDp4aPush, Q3g32GemvPush,
-    VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, build_lm_head_chunks_auto, packed_f32_bytes_u64,
+    VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkPipelineObj, build_lm_head_chunks_auto, packed_f32_bytes_u64,
     packed_matrix_bytes_u64, push_matrix_auto, vk_device_shares_system_ram,
 };
 use crate::vk_expert_cache::{
@@ -61,6 +62,9 @@ use workspace::*;
 pub use session::*;
 
 const LAYERS_PER_SLAB: usize = 3;
+pub(super) const DEFAULT_VERIFY_BATCH: usize = 4;
+pub(super) const MAX_VERIFY_BATCH: usize = 8;
+pub(super) const SPV_AUX_TAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_aux_tap.spv"));
 
 #[inline]
 fn silu(x: f32) -> f32 {

@@ -206,14 +206,14 @@ impl Qwen4MoeHexagonSession {
             true,
             &mut h_streams_b,
             &mut aux_b,
-            &mut routes,
+            &mut routes[..b],
         );
         let batch_log = self.read_dbg_log(model);
         let _ = Self::dbg_probe_ctrl(model, 0, 0, 0, false, 0, 0, None, None);
 
         self.verify_h_streams_b = h_streams_b;
         self.verify_aux_b = aux_b;
-        run_res?;
+        let _ = run_res?;
         let batch_log = batch_log?;
 
         self.compute_final_logits_batch(model, b)?;
@@ -226,13 +226,13 @@ impl Qwen4MoeHexagonSession {
                 logits_out[t].resize(vocab, 0.0f32);
             }
             logits_out[t].copy_from_slice(&self.verify_logits_batch[t * vocab..(t + 1) * vocab]);
-            if self.logits_hash_enabled && t < 4 {
+            if self.logits_hash_enabled && t < MAX_VERIFY_BATCH {
                 running_h = logits_hash_fold(running_h, &logits_out[t]);
                 self.verify_hashes_after[t] = running_h;
             }
         }
         if self.logits_hash_enabled {
-            self.verify_hashes_len = b.min(4);
+            self.verify_hashes_len = b.min(MAX_VERIFY_BATCH);
         }
 
         let n_layers = model.cfg.num_hidden_layers.min(Q4_DBG_MAX_LAYERS);

@@ -8,6 +8,8 @@ impl Qwen4MoeVulkanSession {
         logits_mode: LogitsMode,
         snapshot_deltanet: bool,
         logits_out: Option<&mut Vec<Vec<f32>>>,
+        aux_dst: Option<&VkBuf>,
+        aux_host_dst: Option<&VkBuf>,
     ) -> Result<(), String> {
         let b = tokens.len();
         debug_assert!(b >= 2 && b <= ws.bmax);
@@ -26,6 +28,7 @@ impl Qwen4MoeVulkanSession {
         let n_exp = cfg.num_experts;
         let b_u = b as u32;
         let n_assigns = b * top_k;
+        let exact_fp32 = snapshot_deltanet || logits_mode == LogitsMode::All;
 
         for (t, &tok) in tokens.iter().enumerate() {
             model
@@ -110,7 +113,7 @@ impl Qwen4MoeVulkanSession {
                     b * hc_hs * 4,
                 );
                 vk.barrier_transfer();
-                self.record_layer_trunk_batch(ws, l, pos0, b_u, snap_slice)?;
+                self.record_layer_trunk_batch(ws, l, pos0, b_u, snap_slice, exact_fp32, aux_dst)?;
                 if do_vk_prof { vk.prof_mark("pre_trunk_solo"); }
                 vk.submit_and_wait()?;
                 if do_vk_prof
@@ -196,7 +199,7 @@ impl Qwen4MoeVulkanSession {
 
             if self.lookahead && l + 1 < cfg.num_hidden_layers {
                 let rep_off = if self.cal_dump.is_some() {
-                    let rep_tok = if b <= 4 { 0 } else { b - 1 };
+                    let rep_tok = if exact_fp32 { 0 } else { b - 1 };
                     rep_tok * hs
                 } else {
                     0
@@ -453,6 +456,7 @@ impl Qwen4MoeVulkanSession {
                             global_a_cursor,
                             &hit_groups,
                             &assign_tok,
+                            exact_fp32,
                         )?;
                         if do_vk_prof {
                             vk.prof_mark(if l < 22 { "pre_w2_lo" } else { "pre_w2_hi" });
@@ -471,6 +475,9 @@ impl Qwen4MoeVulkanSession {
                                 b_u,
                                 logits_mode,
                                 snap_slice,
+                                exact_fp32,
+                                aux_dst,
+                                aux_host_dst,
                             )?;
                             if do_vk_prof { vk.prof_mark("pre_epilogue"); }
                         }
@@ -527,6 +534,7 @@ impl Qwen4MoeVulkanSession {
                             global_a_cursor,
                             &hit_groups,
                             &assign_tok,
+                            exact_fp32,
                         )?;
                         if do_vk_prof {
                             vk.prof_mark(if l < 22 { "pre_w2_lo" } else { "pre_w2_hi" });
@@ -623,6 +631,7 @@ impl Qwen4MoeVulkanSession {
                                 global_a_cursor,
                                 post_slice,
                                 &assign_tok,
+                                exact_fp32,
                             )?;
                             if do_vk_prof {
                                 vk.prof_mark(if l < 22 { "pre_w2_lo" } else { "pre_w2_hi" });
@@ -641,6 +650,9 @@ impl Qwen4MoeVulkanSession {
                                     b_u,
                                     logits_mode,
                                     snap_slice,
+                                    exact_fp32,
+                                    aux_dst,
+                                    aux_host_dst,
                                 )?;
                                 if do_vk_prof { vk.prof_mark("pre_epilogue"); }
                             }
@@ -704,6 +716,7 @@ impl Qwen4MoeVulkanSession {
                             global_a_cursor,
                             &hit_groups,
                             &assign_tok,
+                            exact_fp32,
                         )?;
                         vk.submit_and_wait()?;
 
@@ -784,6 +797,7 @@ impl Qwen4MoeVulkanSession {
                                 global_a_cursor,
                                 post_slice,
                                 &assign_tok,
+                                exact_fp32,
                             )?;
                             if is_final_sub {
                                 vk.barrier();
@@ -799,6 +813,9 @@ impl Qwen4MoeVulkanSession {
                                     b_u,
                                     logits_mode,
                                     snap_slice,
+                                    exact_fp32,
+                                    aux_dst,
+                                    aux_host_dst,
                                 )?;
                             }
                             vk.submit_async()?;
@@ -858,13 +875,13 @@ impl Qwen4MoeVulkanSession {
                                 .add(ws.io_logits_f32 as usize + t * cfg.vocab_size);
                             ptr::copy_nonoverlapping(src, out[t].as_mut_ptr(), cfg.vocab_size);
                         }
-                        if self.logits_hash_enabled && t < 4 {
+                        if self.logits_hash_enabled && t < MAX_VERIFY_BATCH {
                             running = logits_hash_fold(running, &out[t]);
                             self.verify_hashes_after[t] = running;
                         }
                     }
                     if self.logits_hash_enabled {
-                        self.verify_hashes_len = b.min(4);
+                        self.verify_hashes_len = b.min(MAX_VERIFY_BATCH);
                     }
                 }
             }

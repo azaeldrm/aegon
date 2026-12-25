@@ -104,6 +104,25 @@ impl Qwen4MoeVulkanSession {
         let eps = cfg.rms_norm_eps;
 
         self.record_hc_mix(vk, slab, layer.hc_attn_norm_f32, layer.hc_attn_down, layer.hc_attn_up, true)?;
+        if let Some(slot) = self.aux_layer_slot.get(l).copied().flatten() {
+            let p_tap = self.p_aux_tap.as_ref().expect("aux tap pipeline");
+            let aux_dev = self.aux_verify_dev.as_ref().expect("aux verify dev buffer");
+            let hs_v4 = hs / 4;
+            vk.dispatch(
+                p_tap,
+                &[&self.act_buf, aux_dev],
+                &AuxTapPush {
+                    hs_vec4: hs_v4,
+                    n_aux: self.aux_layers.len() as u32,
+                    slot,
+                    src_vec4_off: self.off_mixed / 4,
+                    dst_vec4_off: 0,
+                },
+                hs_v4.div_ceil(64),
+                1,
+                1,
+            )?;
+        }
 
         match &layer.spec {
             VkQwen4Spec::DeltaNet {
@@ -848,11 +867,97 @@ impl Qwen4MoeVulkanSession {
         Ok(())
     }
 
+    fn record_single_final_epilogue(&self, compute_logits: bool) -> Result<(), String> {
+        let model = &self.model;
+        let vk = &model.vk;
+        let hs = model.cfg.hidden_size as u32;
+        let final_slot = self
+            .aux_layer_slot
+            .get(model.cfg.num_hidden_layers)
+            .copied()
+            .flatten();
+        if compute_logits || final_slot.is_some() {
+            self.record_hc_mix(
+                vk,
+                &model.lm_slab,
+                model.output_hc_norm_f32,
+                model.output_hc_down,
+                model.output_hc_up,
+                false,
+            )?;
+            if let Some(slot) = final_slot {
+                let p_tap = self.p_aux_tap.as_ref().expect("aux tap pipeline");
+                let aux_dev = self.aux_verify_dev.as_ref().expect("aux verify dev buffer");
+                let hs_v4 = hs / 4;
+                vk.dispatch(
+                    p_tap,
+                    &[&self.act_buf, aux_dev],
+                    &AuxTapPush {
+                        hs_vec4: hs_v4,
+                        n_aux: self.aux_layers.len() as u32,
+                        slot,
+                        src_vec4_off: self.off_mixed / 4,
+                        dst_vec4_off: 0,
+                    },
+                    hs_v4.div_ceil(64),
+                    1,
+                    1,
+                )?;
+            }
+        }
+        if compute_logits {
+            let lm_had = model.lm_chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
+            let lm_x = if lm_had > 0 {
+                vk.cmd_fwht(
+                    &self.act_buf,
+                    &self.act_buf,
+                    self.off_mixed,
+                    self.off_rot,
+                    hs,
+                    lm_had,
+                )?;
+                vk.barrier();
+                self.off_rot
+            } else {
+                self.off_mixed
+            };
+            for chunk in &model.lm_chunks {
+                vk.dispatch_mat_gemv(
+                    &chunk.slab,
+                    &chunk.mat,
+                    None,
+                    &self.act_buf,
+                    &self.io_buf,
+                    lm_x / 4,
+                    self.io_logits_f32 + chunk.row_start,
+                    1.0,
+                    0,
+                )?;
+            }
+        }
+        if !self.aux_layers.is_empty()
+            && self.aux_host_readback
+            && let (Some(aux_dev), Some(aux_host)) =
+                (self.aux_verify_dev.as_ref(), self.aux_verify_host_buf.as_ref())
+        {
+            vk.barrier_transfer();
+            vk.cmd_copy(
+                aux_dev,
+                0,
+                aux_host,
+                0,
+                self.aux_layers.len() * (hs as usize) * 4,
+            );
+        }
+        Ok(())
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.ensure_aux_verify_host_buf()?;
         let _ = self.expert_cache.maybe_check_t2_pressure(self.pinned_bytes());
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
@@ -1085,29 +1190,8 @@ impl Qwen4MoeVulkanSession {
                     vk.barrier_transfer();
                     vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
                     trunk_already_run = false;
-                } else if compute_logits {
-                    self.record_hc_mix(vk, &model.lm_slab, model.output_hc_norm_f32, model.output_hc_down, model.output_hc_up, false)?;
-                    let lm_had = model.lm_chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
-                    let lm_x = if lm_had > 0 {
-                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mixed, self.off_rot, hs as u32, lm_had)?;
-                        vk.barrier();
-                        self.off_rot
-                    } else {
-                        self.off_mixed
-                    };
-                    for chunk in &model.lm_chunks {
-                        vk.dispatch_mat_gemv(
-                            &chunk.slab,
-                            &chunk.mat,
-                            None,
-                            &self.act_buf,
-                            &self.io_buf,
-                            lm_x / 4,
-                            self.io_logits_f32 + chunk.row_start,
-                            1.0,
-                            0,
-                        )?;
-                    }
+                } else {
+                    self.record_single_final_epilogue(compute_logits)?;
                     trunk_already_run = false;
                 }
                 if do_vk_prof { vk.prof_mark(if can_fuse_next { "dec_trunk_fused" } else { "dec_lm_or_copy" }); }
@@ -1184,29 +1268,8 @@ impl Qwen4MoeVulkanSession {
                     vk.barrier_transfer();
                     vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
                     trunk_already_run = false;
-                } else if compute_logits {
-                    self.record_hc_mix(vk, &model.lm_slab, model.output_hc_norm_f32, model.output_hc_down, model.output_hc_up, false)?;
-                    let lm_had = model.lm_chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
-                    let lm_x = if lm_had > 0 {
-                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mixed, self.off_rot, hs as u32, lm_had)?;
-                        vk.barrier();
-                        self.off_rot
-                    } else {
-                        self.off_mixed
-                    };
-                    for chunk in &model.lm_chunks {
-                        vk.dispatch_mat_gemv(
-                            &chunk.slab,
-                            &chunk.mat,
-                            None,
-                            &self.act_buf,
-                            &self.io_buf,
-                            lm_x / 4,
-                            self.io_logits_f32 + chunk.row_start,
-                            1.0,
-                            0,
-                        )?;
-                    }
+                } else {
+                    self.record_single_final_epilogue(compute_logits)?;
                     trunk_already_run = false;
                 }
                 if do_vk_prof { vk.prof_mark(if can_fuse_next { "dec_trunk_fused" } else { "dec_lm_or_copy" }); }
@@ -1231,6 +1294,23 @@ impl Qwen4MoeVulkanSession {
         }
         if self.profile {
             self.prof_tokens += 1;
+        }
+        if !self.aux_layers.is_empty() {
+            self.aux_verify_rows = 1;
+            if self.aux_host_readback
+                && let Some(aux_host) = self.aux_verify_host_buf.as_ref()
+            {
+                let total = self.aux_layers.len() * hs;
+                self.aux_verify_host.resize(total, 0.0);
+                // SAFETY: `aux_host` is host-visible and holds `total` f32s copied by GPU.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        aux_host.mapped as *const f32,
+                        self.aux_verify_host.as_mut_ptr(),
+                        total,
+                    );
+                }
+            }
         }
         if compute_logits {
             unsafe {
