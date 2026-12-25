@@ -83,7 +83,7 @@ pub(super) fn build_miss_src<'a>(
     if en.is_aegon() {
         if let Some(df) = direct_file {
             let (_, loc, _) = weights.expert_io_location(layer, eid as usize)?;
-            if loc.aligned_4k {
+            if loc.aligned_4k || df.is_using_buffered() {
                 return Ok(MissSrc::AegonDirect {
                     file: df.clone(),
                     offset: loc.file_offset,
@@ -141,7 +141,7 @@ pub(super) fn build_prefetch_src(
     if en.is_aegon() {
         if let Some(df) = direct_file {
             let (_, loc, _) = weights.expert_io_location(layer, eid as usize).ok()?;
-            if loc.aligned_4k {
+            if loc.aligned_4k || df.is_using_buffered() {
                 return Some((
                     PrefetchSrc::DirectRead {
                         file: df.clone(),
@@ -838,6 +838,186 @@ impl HexagonExpertCache {
         )
     }
 
+    pub(crate) fn select_io_and_ram_tier_single(
+        weights: &WeightSource,
+        num_layers: usize,
+        num_experts: usize,
+        expert_names: &[ExpertNames],
+        t1_slots: usize,
+        t1_bytes: usize,
+        t2_slot_stride: usize,
+        experts_not_in_t1: usize,
+        direct_file: Option<DirectExpertFile>,
+    ) -> (
+        Option<DirectExpertFile>,
+        Option<Arc<MoeRamTier>>,
+        aegon_core::moe_ram_tier::MincoreProbeStatus,
+    ) {
+        let remaining_bytes = (experts_not_in_t1 as u64).saturating_mul(t2_slot_stride as u64);
+        let (pc_opt, probe_status) = Self::try_open_page_cache_tier(
+            weights,
+            num_layers,
+            num_experts,
+            expert_names,
+            remaining_bytes,
+        );
+        let (df, ram_tier) = if let Some((pc_df, pc_t2)) = pc_opt {
+            (Some(pc_df), Some(pc_t2))
+        } else {
+            let ram_tier = MoeRamTier::from_env(
+                num_layers,
+                num_experts,
+                t2_slot_stride,
+                experts_not_in_t1,
+                direct_file.is_some(),
+            );
+            (direct_file, ram_tier)
+        };
+        Self::log_t2_init_profile(
+            t1_slots,
+            t1_bytes,
+            df.as_ref(),
+            ram_tier.as_ref(),
+            probe_status,
+        );
+        (df, ram_tier, probe_status)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_io_and_ram_tier_two_class(
+        weights: &WeightSource,
+        num_layers: usize,
+        num_experts: usize,
+        expert_names: &[ExpertNames],
+        t1_slots: usize,
+        t1_bytes: usize,
+        t2_strides: [usize; 2],
+        experts_not_in_t1: [usize; 2],
+        direct_file: Option<DirectExpertFile>,
+    ) -> (
+        Option<DirectExpertFile>,
+        Option<Arc<MoeRamTier>>,
+        aegon_core::moe_ram_tier::MincoreProbeStatus,
+    ) {
+        let remaining_bytes = (experts_not_in_t1[0] as u64)
+            .saturating_mul(t2_strides[0] as u64)
+            .saturating_add((experts_not_in_t1[1] as u64).saturating_mul(t2_strides[1] as u64));
+        let (pc_opt, probe_status) = Self::try_open_page_cache_tier(
+            weights,
+            num_layers,
+            num_experts,
+            expert_names,
+            remaining_bytes,
+        );
+        let (df, ram_tier) = if let Some((pc_df, pc_t2)) = pc_opt {
+            (Some(pc_df), Some(pc_t2))
+        } else {
+            let ram_tier = MoeRamTier::from_env_two_class(
+                num_layers,
+                num_experts,
+                t2_strides,
+                experts_not_in_t1,
+                direct_file.is_some(),
+            );
+            (direct_file, ram_tier)
+        };
+        Self::log_t2_init_profile(
+            t1_slots,
+            t1_bytes,
+            df.as_ref(),
+            ram_tier.as_ref(),
+            probe_status,
+        );
+        (df, ram_tier, probe_status)
+    }
+
+    fn try_open_page_cache_tier(
+        weights: &WeightSource,
+        num_layers: usize,
+        num_experts: usize,
+        expert_names: &[ExpertNames],
+        remaining_bytes: u64,
+    ) -> (
+        Option<(DirectExpertFile, Arc<MoeRamTier>)>,
+        aegon_core::moe_ram_tier::MincoreProbeStatus,
+    ) {
+        use aegon_core::moe_prefetch::{DirectIoMode, direct_io_mode_from_env};
+        use aegon_core::moe_ram_tier::{
+            MincoreProbeStatus, PageCacheSpec, RamTierBackend, RamTierMode,
+            ram_tier_backend_from_env, ram_tier_mode_from_env,
+        };
+
+        let mode = ram_tier_mode_from_env();
+        if mode == RamTierMode::Disabled || remaining_bytes == 0 {
+            return (None, MincoreProbeStatus::Skipped);
+        }
+        if !expert_names.iter().all(|en| en.is_aegon()) {
+            return (None, MincoreProbeStatus::Skipped);
+        }
+        let backend = ram_tier_backend_from_env();
+        let dio_mode = direct_io_mode_from_env();
+        let use_pc = match backend {
+            RamTierBackend::PageCache => true,
+            RamTierBackend::Anon => false,
+            RamTierBackend::Auto => dio_mode != DirectIoMode::Force,
+        };
+        if !use_pc {
+            return (None, MincoreProbeStatus::Skipped);
+        }
+        let Some(spec) = PageCacheSpec::from_weights(weights, num_layers, num_experts) else {
+            return (None, MincoreProbeStatus::Skipped);
+        };
+        let Ok(df) = DirectExpertFile::open_buffered_random(&spec.path) else {
+            return (None, MincoreProbeStatus::Skipped);
+        };
+        let (tier_opt, status) = MoeRamTier::from_mode_page_cache_with_status(
+            num_layers,
+            num_experts,
+            spec,
+            remaining_bytes,
+            mode,
+        );
+        match tier_opt {
+            Some(tier) => (Some((df, tier)), status),
+            None => (None, status),
+        }
+    }
+
+    fn log_t2_init_profile(
+        t1_slots: usize,
+        t1_bytes: usize,
+        direct_file: Option<&DirectExpertFile>,
+        ram_tier: Option<&Arc<MoeRamTier>>,
+        probe_status: aegon_core::moe_ram_tier::MincoreProbeStatus,
+    ) {
+        if !profile_enabled() {
+            return;
+        }
+        let io_label = direct_file
+            .map(|df| df.active_path_label())
+            .unwrap_or("legacy_mmap");
+        if let Some(t2) = ram_tier {
+            eprintln!(
+                "[aegon-t2 init] t1_slots={} ({:.1} MiB) backend={} max={:.1} MiB reserve={:.1} MiB io={} mincore={}",
+                t1_slots,
+                t1_bytes as f64 / (1024.0 * 1024.0),
+                t2.backend_label(),
+                t2.max_bytes() as f64 / (1024.0 * 1024.0),
+                t2.reserve_bytes() as f64 / (1024.0 * 1024.0),
+                io_label,
+                probe_status.as_str(),
+            );
+        } else {
+            eprintln!(
+                "[aegon-t2 init] t1_slots={} ({:.1} MiB) backend=disabled io={} mincore={}",
+                t1_slots,
+                t1_bytes as f64 / (1024.0 * 1024.0),
+                io_label,
+                probe_status.as_str(),
+            );
+        }
+    }
+
     pub(super) fn new_with_plan_for_verify(
         rpc: Arc<FastRpc>,
         dsp_handle: u64,
@@ -951,12 +1131,16 @@ impl HexagonExpertCache {
                     .next_multiple_of(4096)
                     .min(info.slot_strides[1]),
             ];
-            let ram_tier = MoeRamTier::from_env_two_class(
+            let (direct_file, ram_tier, _) = Self::select_io_and_ram_tier_two_class(
+                weights,
                 cfg.num_hidden_layers,
                 cfg.num_experts,
+                expert_names,
+                cap,
+                total_bytes,
                 t2_strides,
                 experts_not_in_t1,
-                direct_file.is_some(),
+                direct_file,
             );
             let mut engine = HexagonCacheEngine::new_two_pool(
                 cfg.num_hidden_layers,
@@ -1085,12 +1269,16 @@ impl HexagonExpertCache {
             .unwrap_or(slot_stride)
             .next_multiple_of(4096)
             .min(slot_stride);
-        let ram_tier = MoeRamTier::from_env(
+        let (direct_file, ram_tier, _) = Self::select_io_and_ram_tier_single(
+            weights,
             cfg.num_hidden_layers,
             cfg.num_experts,
+            expert_names,
+            cap,
+            total_bytes,
             t2_slot_stride,
             experts_not_in_t1,
-            direct_file.is_some(),
+            direct_file,
         );
         let mut engine = HexagonCacheEngine::new_with_tiers(
             cfg.num_hidden_layers,
@@ -1733,6 +1921,27 @@ impl MoeExpertStore for HexagonExpertCache {
 impl Drop for HexagonExpertCache {
     fn drop(&mut self) {
         self.engine.drain_prefetches();
+        if profile_enabled()
+            && let Some(t2) = self.engine.ram_tier_stats()
+        {
+            eprintln!(
+                "[aegon-t2 summary] backend={} hits={} misses={} ({:.1}%) demotions={} evictions={} kernel_reclaimed={} resident={:.1} MiB peak={:.1} MiB slots={} freed_pressure={:.1} MiB ({}) freed_trim={:.1} MiB ({})",
+                if t2.is_page_cache { "pagecache" } else { "anon" },
+                t2.hits,
+                t2.misses,
+                t2.hit_rate() * 100.0,
+                t2.demotions,
+                t2.evictions,
+                t2.kernel_reclaimed,
+                t2.bytes_resident as f64 / (1024.0 * 1024.0),
+                t2.peak_bytes_resident as f64 / (1024.0 * 1024.0),
+                t2.slots_occupied,
+                t2.bytes_freed_pressure as f64 / (1024.0 * 1024.0),
+                t2.chunks_freed_pressure,
+                t2.bytes_freed_trim as f64 / (1024.0 * 1024.0),
+                t2.chunks_freed_trim,
+            );
+        }
         for s in &self.slabs {
             if s.dsp_va != 0 {
                 self.rpc.unmap_static(s.dsp_va, s.size);
@@ -1749,5 +1958,326 @@ impl Drop for HexagonExpertCache {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod page_cache_tier_tests {
+    use super::*;
+    use aegon_core::moe_ram_tier::{PageCacheEntryLoc, PageCacheSpec, RamTierConfig};
+    use std::alloc::{Layout, alloc, dealloc};
+    use std::io::Write;
+
+    #[test]
+    fn hexagon_cache_engine_page_cache_t2_byte_exact_and_trim_safe() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "aegon_hvx_pc_tier_test_{}.bin",
+            std::process::id()
+        ));
+        let padded_len = 16_384usize;
+        let payload_bytes = 12_000usize;
+        let slot_stride = HexagonExpertCache::slot_stride_for(padded_len);
+        let n_layers = 2usize;
+        let n_experts = 8usize;
+        let n_slots = 2usize;
+
+        let mut file_bytes = vec![0u8; n_layers * n_experts * padded_len];
+        let mut locations = Vec::with_capacity(n_layers * n_experts);
+        for l in 0..n_layers {
+            for e in 0..n_experts {
+                let idx = l * n_experts + e;
+                let base = idx * padded_len;
+                for i in 0..payload_bytes {
+                    file_bytes[base + i] = (((l + 1) * 53 + (e + 1) * 97) ^ (i * 29)) as u8;
+                }
+                locations.push(PageCacheEntryLoc {
+                    file_offset: base as u64,
+                    payload_len: payload_bytes as u32,
+                    padded_len: padded_len as u32,
+                });
+            }
+        }
+        {
+            let mut f = std::fs::File::create(&tmp_path).unwrap();
+            f.write_all(&file_bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let df = DirectExpertFile::open_buffered_random(&tmp_path).unwrap();
+        df.advise_dontneed(0, file_bytes.len());
+
+        let slab_layout = Layout::from_size_align(n_slots * slot_stride, 4096).unwrap();
+        // SAFETY: `slab_layout` has non-zero size and 4096-byte alignment; freed before test returns.
+        let slab_ptr = unsafe { alloc(slab_layout) };
+        assert!(!slab_ptr.is_null());
+        // SAFETY: `slab_ptr` points to `n_slots * slot_stride` writable bytes.
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xCC, n_slots * slot_stride) };
+        let storage: Vec<ExpertSlotStorage> = (0..n_slots)
+            .map(|i| {
+                let off = i * slot_stride;
+                ExpertSlotStorage {
+                    slab_idx: 0,
+                    offset: off,
+                    stride: slot_stride,
+                    // SAFETY: `off < n_slots * slot_stride`.
+                    ptr: unsafe { slab_ptr.add(off) },
+                    dsp_va: 0x3400_0000 + off as u32,
+                }
+            })
+            .collect();
+
+        let en = ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: true,
+            is_aegon_3d: false,
+            aegon_homo_dtype: Some(ExpertDType::Q2G64),
+            aegon_mixed_dtypes: None,
+            exp_fmt: 3,
+            down_fmt: 3,
+            hs: 0,
+            inter: 0,
+            exps_had_log2: 0,
+            gate: String::new(),
+            up: String::new(),
+            down: String::new(),
+            gate_bytes: 4000,
+            up_bytes: 4000,
+            down_bytes: 4000,
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+        };
+
+        let mut t2_cfg = RamTierConfig::new(
+            n_layers,
+            n_experts,
+            padded_len,
+            (6 * padded_len) as u64,
+        );
+        t2_cfg.reserve_bytes = 0;
+        t2_cfg.register_global = false;
+        let spec = PageCacheSpec {
+            path: tmp_path.clone(),
+            locations,
+            min_offset: 0,
+            max_end: file_bytes.len() as u64,
+        };
+        let t2 = MoeRamTier::new_page_cache(t2_cfg, spec).unwrap();
+
+        let mut eng = HexagonCacheEngine::new_with_tiers(
+            n_layers,
+            n_experts,
+            2,
+            n_slots,
+            slot_stride,
+            1,
+            Some(df.clone()),
+            Some(Arc::clone(&t2)),
+            vec![payload_bytes; n_layers],
+        );
+
+        let load_pair = |eng: &mut HexagonCacheEngine, pair: [u32; 2]| {
+            let mut decs = [SlotDecision::Hit(0); 2];
+            eng.plan_single_with_retry(&storage, 0, &pair, &mut decs).unwrap();
+            let mut filled = [false; 2];
+            let misses: Vec<_> = decs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| match *d {
+                    SlotDecision::Miss(slot) => Some((i, slot, pair[i])),
+                    _ => None,
+                })
+                .collect();
+            if !misses.is_empty() {
+                let evs = eng.cache.last_evictions();
+                eng.resolve_misses_against_t2(&storage, 0, payload_bytes, &misses, evs, &mut filled);
+            }
+            let mut jobs = Vec::new();
+            for (i, d) in decs.iter().enumerate() {
+                if let SlotDecision::Miss(slot) = *d
+                    && !filled[i]
+                {
+                    jobs.push(MissJob {
+                        dst_addr: storage[slot].ptr as usize,
+                        slot_stride,
+                        src: MissSrc::AegonDirect {
+                            file: df.clone(),
+                            offset: (pair[i] as usize * padded_len) as u64,
+                            payload_len: payload_bytes,
+                            padded_len,
+                        },
+                    });
+                }
+            }
+            run_miss_jobs_dio(&jobs, &en, slot_stride, eng.direct_pool()).unwrap();
+            for (i, d) in decs.iter().enumerate() {
+                let slot = d.slot();
+                // SAFETY: `storage[slot].ptr` is valid for `slot_stride` bytes.
+                let got = unsafe { std::slice::from_raw_parts(storage[slot].ptr, slot_stride) };
+                let eid = pair[i] as usize;
+                assert_eq!(
+                    &got[..payload_bytes],
+                    &file_bytes[eid * padded_len..eid * padded_len + payload_bytes]
+                );
+                assert!(got[payload_bytes..payload_bytes + 128].iter().all(|&b| b == 0));
+            }
+            for s in 0..n_slots {
+                if let Some(k) = eng.cache.slot_key(s) {
+                    assert!(!t2.contains(k), "duplicate key {k:?} in T1 and PageCache T2");
+                }
+            }
+        };
+
+        load_pair(&mut eng, [0, 1]);
+        assert_eq!(df.stats().buffered_reads, 2);
+        assert_eq!(t2.stats().demotions, 0);
+
+        load_pair(&mut eng, [2, 3]);
+        assert_eq!(df.stats().buffered_reads, 4);
+        assert!(t2.contains(ExpertKey::new(0, 0)));
+        assert!(t2.contains(ExpertKey::new(0, 1)));
+        assert_eq!(t2.bytes_resident(), (2 * padded_len) as u64);
+
+        load_pair(&mut eng, [0, 1]);
+        assert_eq!(
+            df.stats().buffered_reads,
+            4,
+            "PageCache T2 hits must skip flash reads completely"
+        );
+        assert_eq!(t2.stats().hits, 2);
+        assert!(t2.contains(ExpertKey::new(0, 2)));
+        assert!(t2.contains(ExpertKey::new(0, 3)));
+        assert!(!t2.contains(ExpertKey::new(0, 0)));
+        assert!(!t2.contains(ExpertKey::new(0, 1)));
+
+        let freed = t2.trim_all();
+        assert_eq!(freed, (2 * padded_len) as u64);
+        assert_eq!(t2.bytes_resident(), 0);
+        assert!(!t2.is_page_in_core(ExpertKey::new(0, 2)));
+        assert!(!t2.is_page_in_core(ExpertKey::new(0, 3)));
+
+        load_pair(&mut eng, [2, 3]);
+        assert_eq!(df.stats().buffered_reads, 6);
+
+        eng.drain_prefetches();
+        drop(eng);
+        // SAFETY: `slab_ptr` was allocated with `slab_layout`.
+        unsafe { dealloc(slab_ptr, slab_layout) };
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn mincore_unsupported_falls_back_to_anon_t2_and_direct_io() {
+        use aegon_core::format::{AegonWriter, ArchId, DType, TENSOR_FLAG_EXPERT_ALIGN_4K};
+        use aegon_core::moe_ram_tier::{MincoreProbeStatus, ScopedMincoreProbeOverride};
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "aegon_hvx_mincore_fb_{}.aegon",
+            std::process::id()
+        ));
+        let hs = 512usize;
+        let inter = 256usize;
+        let n_layers = 2usize;
+        let n_experts = 8usize;
+        let dt = ExpertDType::Q2G64;
+        let rec = dt.record_bytes(hs, inter);
+        let stride_4k = rec.next_multiple_of(4096);
+
+        let mut wr = AegonWriter::create(&tmp_path, ArchId::QwenMoE, b"{}", b"").unwrap();
+        for l in 0..n_layers {
+            let mut blob = vec![0u8; n_experts * stride_4k];
+            for e in 0..n_experts {
+                let b0 = e * stride_4k;
+                for i in 0..rec {
+                    blob[b0 + i] = ((l * 31 + e * 17 + i) & 0xFF) as u8;
+                }
+            }
+            wr.add_tensor_with_flags(
+                &format!("blk.{l}.{}", dt.tensor_suffix()),
+                dt.dtype(),
+                &[n_experts as u64, stride_4k as u64],
+                TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &blob,
+            )
+            .unwrap();
+        }
+        wr.add_tensor("dummy.norm", DType::F32, &[4], &[0u8; 16])
+            .unwrap();
+        wr.finish().unwrap();
+
+        let ws = WeightSource::open(&tmp_path).unwrap();
+        let make_en = || ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: true,
+            is_aegon_3d: false,
+            aegon_homo_dtype: Some(dt),
+            aegon_mixed_dtypes: None,
+            exp_fmt: 3,
+            down_fmt: 3,
+            hs,
+            inter,
+            exps_had_log2: 0,
+            gate: String::new(),
+            up: String::new(),
+            down: String::new(),
+            gate_bytes: dt.gate_bytes(hs, inter),
+            up_bytes: dt.gate_bytes(hs, inter),
+            down_bytes: dt.down_bytes(hs, inter),
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+        };
+        let ens = vec![make_en(), make_en()];
+
+        let evict_fd = aegon_core::moe_prefetch::DirectExpertFile::open_buffered_random(&tmp_path)
+            .unwrap();
+        let file_len = std::fs::metadata(&tmp_path).unwrap().len() as usize;
+        evict_fd.advise_dontneed(0, file_len);
+        drop(evict_fd);
+
+        let df_ok = open_direct_expert_file_for_weights(&ws).unwrap();
+        let (sel_df_ok, sel_t2_ok, status_ok) = HexagonExpertCache::select_io_and_ram_tier_single(
+            &ws,
+            n_layers,
+            n_experts,
+            &ens,
+            4,
+            4 * stride_4k,
+            stride_4k,
+            12,
+            df_ok,
+        );
+        assert_eq!(status_ok, MincoreProbeStatus::Ok);
+        assert!(sel_df_ok.as_ref().is_some_and(|d| d.is_using_buffered()));
+        assert!(sel_t2_ok.as_ref().is_some_and(|t| t.is_page_cache()));
+        drop(sel_t2_ok);
+
+        {
+            let _deny = ScopedMincoreProbeOverride::new(false);
+            let df_fb = open_direct_expert_file_for_weights(&ws).unwrap();
+            let had_direct = df_fb.as_ref().is_some_and(|d| d.has_direct());
+            let (sel_df_fb, sel_t2_fb, status_fb) =
+                HexagonExpertCache::select_io_and_ram_tier_single(
+                    &ws,
+                    n_layers,
+                    n_experts,
+                    &ens,
+                    4,
+                    4 * stride_4k,
+                    stride_4k,
+                    12,
+                    df_fb,
+                );
+            assert_eq!(status_fb, MincoreProbeStatus::Unsupported);
+            if had_direct {
+                assert!(sel_df_fb.as_ref().is_some_and(|d| d.has_direct()));
+                let t2 = sel_t2_fb.expect("fallback must keep anonymous T2 active");
+                assert!(!t2.is_page_cache());
+                assert_eq!(t2.backend_label(), "anon");
+            }
+        }
+
+        drop(ws);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

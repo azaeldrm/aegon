@@ -865,7 +865,44 @@ pub struct DirectExpertFile {
     inner: Arc<DirectExpertFileInner>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn posix_fadvise_file(file: &File, offset: u64, len: usize, advice: i32) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    let off = offset.min(i64::MAX as u64) as i64;
+    let sz = (len as u64).min(i64::MAX as u64) as i64;
+    // SAFETY: `file.as_raw_fd()` is an open descriptor and `posix_fadvise` only hints kernel page cache.
+    unsafe {
+        let _ = posix_fadvise(file.as_raw_fd(), off, sz, advice);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn posix_fadvise_file(_file: &File, _offset: u64, _len: usize, _advice: i32) {}
+
 impl DirectExpertFile {
+    pub fn open_buffered_random(path: &Path) -> io::Result<Self> {
+        let df = Self::open(path, DirectIoMode::Off)?;
+        posix_fadvise_file(&df.inner.buffered, 0, 0, 1);
+        Ok(df)
+    }
+
+    pub fn advise_willneed(&self, offset: u64, len: usize) {
+        if len > 0 {
+            posix_fadvise_file(&self.inner.buffered, offset, len, 3);
+        }
+    }
+
+    pub fn advise_dontneed(&self, offset: u64, len: usize) {
+        if len > 0 {
+            let aligned_off = offset & !4095u64;
+            let end = offset.saturating_add(len as u64).next_multiple_of(4096);
+            posix_fadvise_file(&self.inner.buffered, aligned_off, (end - aligned_off) as usize, 4);
+        }
+    }
+
     pub fn open(path: &Path, mode: DirectIoMode) -> io::Result<Self> {
         let buffered = File::open(path)?;
         let align = probe_dio_align(path);
@@ -1625,6 +1662,14 @@ impl PoolShared {
             self.running_io.fetch_add(1, Ordering::AcqRel);
             match item {
                 WorkItem::Demand(task) => {
+                    if task.reqs.len() > 1 {
+                        for req in &task.reqs {
+                            if req.file.is_using_buffered() {
+                                req.file
+                                    .advise_willneed(req.offset, req.padded_len.max(req.payload_len));
+                            }
+                        }
+                    }
                     let mut res = Ok(());
                     for req in &task.reqs {
                         let t0 = Instant::now();
