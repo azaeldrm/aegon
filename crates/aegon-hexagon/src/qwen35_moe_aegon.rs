@@ -8,7 +8,6 @@ use aegon_core::moe_cache::{
     read_q3_pool_pct_env, read_system_memory,
 };
 use aegon_core::moe_prefetch::open_direct_expert_file_for_weights;
-use aegon_core::moe_ram_tier::MoeRamTier;
 use aegon_core::quant::{q3_g32_total_bytes, q4_g32_total_bytes};
 use aegon_core::weights::WeightSource;
 
@@ -832,12 +831,16 @@ pub(crate) fn build_qwen35_aegon_expert_cache(
                     .next_multiple_of(4096)
                     .min(info.slot_strides[1]),
             ];
-            let ram_tier = MoeRamTier::from_env_two_class(
+            let (direct_file, ram_tier, _) = HexagonExpertCache::select_io_and_ram_tier_two_class(
+                weights,
                 cfg.num_hidden_layers,
                 moe.num_experts,
+                expert_names,
+                cap,
+                total_bytes,
                 t2_strides,
                 experts_not_in_t1,
-                direct_file.is_some(),
+                direct_file,
             );
             let mut engine = HexagonCacheEngine::new_two_pool(
                 cfg.num_hidden_layers,
@@ -942,12 +945,16 @@ pub(crate) fn build_qwen35_aegon_expert_cache(
                 .max(*slot_stride)
                 .next_multiple_of(4096)
                 .min(*slot_stride);
-            let ram_tier = MoeRamTier::from_env(
+            let (direct_file, ram_tier, _) = HexagonExpertCache::select_io_and_ram_tier_single(
+                weights,
                 cfg.num_hidden_layers,
                 moe.num_experts,
+                expert_names,
+                cap,
+                total_bytes,
                 t2_slot_stride,
                 experts_not_in_t1,
-                direct_file.is_some(),
+                direct_file,
             );
             let mut engine = HexagonCacheEngine::new_with_tiers(
                 cfg.num_hidden_layers,
@@ -1278,5 +1285,296 @@ mod tests {
             assert_eq!(dt, if k % 2 == 0 { 0 } else { 2 });
         }
         let _ = Qwen4RouteOut::default();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn minicpm5_two_pool_page_cache_t2_byte_exact_and_mincore_fallback() {
+        let _backend = aegon_core::moe_ram_tier::ScopedRamTierBackendOverride::new(
+            aegon_core::moe_ram_tier::RamTierBackend::PageCache,
+        );
+        use aegon_core::format::{AegonWriter, ArchId, DType, TENSOR_FLAG_EXPERT_ALIGN_4K};
+        use aegon_core::moe_cache::{ExpertKey, SlotDecision};
+        use aegon_core::moe_ram_tier::{
+            MincoreProbeStatus, MoeRamTier, PageCacheSpec, RamTierConfig,
+            ScopedMincoreProbeOverride,
+        };
+        use crate::qwen4_moe_dsp::{MissJob, MissSrc, run_miss_jobs_dio};
+        use std::alloc::{Layout, alloc, dealloc};
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "aegon_minicpm5_pc_t2_{}.aegon",
+            std::process::id()
+        ));
+        let hs = 512usize;
+        let inter = 512usize;
+        let num_layers = 3usize;
+        let first_moe = 1usize;
+        let n_experts = 8usize;
+        let q2_rec = ExpertDType::Q2G64.record_bytes(hs, inter);
+        let q3_rec = ExpertDType::Q3G32.record_bytes(hs, inter);
+        let q2_s4k = q2_rec.next_multiple_of(4096);
+        let q3_s4k = q3_rec.next_multiple_of(4096);
+
+        let mut expected_blobs: Vec<Vec<u8>> = vec![Vec::new(); num_layers * n_experts];
+        let mut wr = AegonWriter::create(&tmp_path, ArchId::GqaDense, b"{}", b"").unwrap();
+        wr.add_tensor("blk.0.attn_norm.weight", DType::F32, &[4], &[0u8; 16])
+            .unwrap();
+        for l in first_moe..num_layers {
+            let mut q2_blob = vec![0u8; 4 * q2_s4k];
+            let mut q3_blob = vec![0u8; 4 * q3_s4k];
+            let mut map_bytes = Vec::with_capacity(n_experts * 2);
+            let mut q2_i = 0usize;
+            let mut q3_i = 0usize;
+            for e in 0..n_experts {
+                let is_q3 = e % 2 == 1;
+                if is_q3 {
+                    let b0 = q3_i * q3_s4k;
+                    let mut pat = vec![0u8; q3_rec];
+                    for (k, b) in pat.iter_mut().enumerate() {
+                        *b = (((l + 1) * 41 + (e + 1) * 73) ^ (k * 19)) as u8;
+                    }
+                    q3_blob[b0..b0 + q3_rec].copy_from_slice(&pat);
+                    expected_blobs[l * n_experts + e] = pat;
+                    let code: u16 = ((ExpertDType::Q3G32.fmt_id() as u16) << 14) | (q3_i as u16);
+                    map_bytes.extend_from_slice(&code.to_le_bytes());
+                    q3_i += 1;
+                } else {
+                    let b0 = q2_i * q2_s4k;
+                    let mut pat = vec![0u8; q2_rec];
+                    for (k, b) in pat.iter_mut().enumerate() {
+                        *b = (((l + 1) * 29 + (e + 1) * 61) ^ (k * 13)) as u8;
+                    }
+                    q2_blob[b0..b0 + q2_rec].copy_from_slice(&pat);
+                    expected_blobs[l * n_experts + e] = pat;
+                    let code: u16 = ((ExpertDType::Q2G64.fmt_id() as u16) << 14) | (q2_i as u16);
+                    map_bytes.extend_from_slice(&code.to_le_bytes());
+                    q2_i += 1;
+                }
+            }
+            wr.add_tensor_with_flags(
+                &format!("blk.{l}.{}", ExpertDType::Q2G64.tensor_suffix()),
+                ExpertDType::Q2G64.dtype(),
+                &[4, q2_s4k as u64],
+                TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &q2_blob,
+            )
+            .unwrap();
+            wr.add_tensor_with_flags(
+                &format!("blk.{l}.{}", ExpertDType::Q3G32.tensor_suffix()),
+                ExpertDType::Q3G32.dtype(),
+                &[4, q3_s4k as u64],
+                TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &q3_blob,
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("blk.{l}.exps_map"),
+                DType::U16,
+                &[n_experts as u64],
+                &map_bytes,
+            )
+            .unwrap();
+        }
+        wr.finish().unwrap();
+
+        let ws = WeightSource::open(&tmp_path).unwrap();
+        let dtypes_per_layer: Vec<ExpertDType> = (0..n_experts)
+            .map(|e| if e % 2 == 1 { ExpertDType::Q3G32 } else { ExpertDType::Q2G64 })
+            .collect();
+        let make_en = || ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: false,
+            is_aegon_3d: false,
+            aegon_homo_dtype: None,
+            aegon_mixed_dtypes: Some(dtypes_per_layer.clone()),
+            exp_fmt: 5,
+            down_fmt: 5,
+            hs,
+            inter,
+            exps_had_log2: 0,
+            gate: String::new(),
+            up: String::new(),
+            down: String::new(),
+            gate_bytes: 0,
+            up_bytes: 0,
+            down_bytes: 0,
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+        };
+        let expert_names = vec![make_en(), make_en()];
+        let t2_strides = [q2_s4k, q3_s4k];
+
+        let df_raw = open_direct_expert_file_for_weights(&ws).unwrap();
+        if let Some(ref d) = df_raw {
+            let file_len = std::fs::metadata(&tmp_path).unwrap().len() as usize;
+            d.advise_dontneed(0, file_len);
+        }
+        let (sel_df, sel_t2, status_ok) = HexagonExpertCache::select_io_and_ram_tier_two_class(
+            &ws,
+            num_layers,
+            n_experts,
+            &expert_names,
+            2,
+            q2_s4k + q3_s4k,
+            t2_strides,
+            [7, 7],
+            df_raw,
+        );
+        assert_eq!(status_ok, MincoreProbeStatus::Ok);
+        let df = sel_df.expect("buffered DirectExpertFile active");
+        assert!(df.is_using_buffered());
+        let selected_t2 = sel_t2.expect("PageCache T2 active for MiniCPM5");
+        assert!(selected_t2.is_page_cache());
+        drop(selected_t2);
+
+        {
+            let _deny = ScopedMincoreProbeOverride::new(false);
+            let df_fb = open_direct_expert_file_for_weights(&ws).unwrap();
+            let had_direct = df_fb.as_ref().is_some_and(|d| d.has_direct());
+            let (fb_df, fb_t2, status_fb) = HexagonExpertCache::select_io_and_ram_tier_two_class(
+                &ws,
+                num_layers,
+                n_experts,
+                &expert_names,
+                2,
+                q2_s4k + q3_s4k,
+                t2_strides,
+                [7, 7],
+                df_fb,
+            );
+            assert_eq!(status_fb, MincoreProbeStatus::Unsupported);
+            if had_direct {
+                assert!(fb_df.as_ref().is_some_and(|d| d.has_direct()));
+                assert!(fb_t2.as_ref().is_some_and(|t| !t.is_page_cache()));
+            }
+        }
+
+        let spec = PageCacheSpec::from_weights(&ws, num_layers, n_experts).unwrap();
+        let mut t2_cfg = RamTierConfig::new(num_layers, n_experts, q3_s4k, (12 * q3_s4k) as u64);
+        t2_cfg.reserve_bytes = 0;
+        t2_cfg.register_global = false;
+        let t2 = MoeRamTier::new_page_cache(t2_cfg, spec).unwrap();
+
+        let s0 = HexagonExpertCache::slot_stride_for(q2_rec);
+        let s1 = HexagonExpertCache::slot_stride_for(q3_rec);
+        let lay0 = Layout::from_size_align(s0, 4096).unwrap();
+        let lay1 = Layout::from_size_align(s1, 4096).unwrap();
+        // SAFETY: non-zero 4096-aligned layouts, freed before test returns.
+        let p0 = unsafe { alloc(lay0) };
+        // SAFETY: non-zero 4096-aligned layouts, freed before test returns.
+        let p1 = unsafe { alloc(lay1) };
+        let storage = vec![
+            ExpertSlotStorage {
+                slab_idx: 0,
+                offset: 0,
+                stride: s0,
+                ptr: p0,
+                dsp_va: 0x4000_0000,
+            },
+            ExpertSlotStorage {
+                slab_idx: 1,
+                offset: 0,
+                stride: s1,
+                ptr: p1,
+                dsp_va: 0x4100_0000,
+            },
+        ];
+        let mut key_classes = vec![0u8; num_layers * n_experts];
+        for l in first_moe..num_layers {
+            for e in 0..n_experts {
+                key_classes[l * n_experts + e] = u8::from(e % 2 == 1);
+            }
+        }
+        let mut eng = HexagonCacheEngine::new_two_pool(
+            num_layers,
+            n_experts,
+            2,
+            [1, 1],
+            key_classes,
+            s1,
+            1,
+            Some(df.clone()),
+            Some(Arc::clone(&t2)),
+            vec![0, q3_rec, q3_rec],
+        );
+        eng.set_mixed_expert_payloads_offset(hs, inter, first_moe, num_layers, &expert_names);
+
+        let load_pair = |eng: &mut HexagonCacheEngine, layer: usize, pair: [u32; 2]| {
+            let mut decs = [SlotDecision::Hit(0); 2];
+            eng.plan_single_with_retry(&storage, layer, &pair, &mut decs).unwrap();
+            let mut filled = [false; 2];
+            let misses: Vec<_> = decs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| match *d {
+                    SlotDecision::Miss(slot) => Some((i, slot, pair[i])),
+                    _ => None,
+                })
+                .collect();
+            if !misses.is_empty() {
+                let evs = eng.cache.last_evictions();
+                eng.resolve_misses_against_t2(&storage, layer, q3_rec, &misses, evs, &mut filled);
+            }
+            let mut jobs = Vec::new();
+            for (i, d) in decs.iter().enumerate() {
+                if let SlotDecision::Miss(slot) = *d
+                    && !filled[i]
+                {
+                    let (_, loc, _) = ws.expert_io_location(layer, pair[i] as usize).unwrap();
+                    jobs.push(MissJob {
+                        dst_addr: storage[slot].ptr as usize,
+                        slot_stride: storage[slot].stride,
+                        src: MissSrc::AegonDirect {
+                            file: df.clone(),
+                            offset: loc.file_offset,
+                            payload_len: loc.payload_len,
+                            padded_len: loc.padded_len,
+                        },
+                    });
+                }
+            }
+            run_miss_jobs_dio(&jobs, &expert_names[layer - first_moe], s1, eng.direct_pool())
+                .unwrap();
+            for (i, d) in decs.iter().enumerate() {
+                let slot = d.slot();
+                let exp = &expected_blobs[layer * n_experts + pair[i] as usize];
+                // SAFETY: `storage[slot].ptr` is valid for `storage[slot].stride` bytes.
+                let got = unsafe { std::slice::from_raw_parts(storage[slot].ptr, storage[slot].stride) };
+                assert_eq!(&got[..exp.len()], exp.as_slice());
+                assert!(got[exp.len()..exp.len() + 128].iter().all(|&b| b == 0));
+            }
+        };
+
+        load_pair(&mut eng, 1, [0, 1]);
+        assert_eq!(df.stats().buffered_reads, 2);
+
+        load_pair(&mut eng, 1, [2, 3]);
+        assert_eq!(df.stats().buffered_reads, 4);
+        assert!(t2.contains(ExpertKey::new(1, 0)));
+        assert!(t2.contains(ExpertKey::new(1, 1)));
+
+        load_pair(&mut eng, 1, [0, 1]);
+        assert_eq!(df.stats().buffered_reads, 4);
+        assert_eq!(t2.stats().hits, 2);
+        assert!(t2.contains(ExpertKey::new(1, 2)));
+        assert!(t2.contains(ExpertKey::new(1, 3)));
+
+        let freed = t2.trim_all();
+        assert_eq!(freed, (q2_s4k + q3_s4k) as u64);
+        assert!(!t2.is_page_in_core(ExpertKey::new(1, 2)));
+        assert!(!t2.is_page_in_core(ExpertKey::new(1, 3)));
+
+        eng.drain_prefetches();
+        drop(eng);
+        drop(t2);
+        // SAFETY: `p0` and `p1` were allocated with `lay0` and `lay1`.
+        unsafe {
+            dealloc(p0, lay0);
+            dealloc(p1, lay1);
+        }
+        drop(ws);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

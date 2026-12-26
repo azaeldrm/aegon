@@ -41,9 +41,51 @@ impl NgramPrep {
     ) -> Result<Self, String> {
         let cfg = &model.cfg;
         let (hs, hc_hs) = (cfg.hidden_size, cfg.hc_hidden_size());
+        let rows: Vec<usize> = ngram_rows(cfg, token_id, prev).collect();
+        let head_dim = cfg.ple_head_dim;
         let mut emb = vec![0.0f32; cfg.ple_embed_dim()];
-        for (row, e) in ngram_rows(cfg, token_id, prev).zip(emb.chunks_exact_mut(cfg.ple_head_dim)) {
-            model.weights.lookup_row_f32("per_layer_token_embd.weight", row, e)?;
+        if rows.len() >= 2 && pool.num_threads() > 1 {
+            struct LookupCtx<'a> {
+                weights: &'a WeightSource,
+                rows: &'a [usize],
+                head_dim: usize,
+                emb_ptr: *mut f32,
+                err: Mutex<Option<String>>,
+            }
+            fn lookup_worker(tid: usize, nt: usize, ctx_ptr: usize) {
+                // SAFETY: `ctx_ptr` points to `LookupCtx` on the caller stack for `dispatch`.
+                let ctx = unsafe { &*(ctx_ptr as *const LookupCtx<'_>) };
+                let mut h = tid;
+                while h < ctx.rows.len() {
+                    // SAFETY: each `h` is handled by one worker, so slices in `emb` are disjoint.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(ctx.emb_ptr.add(h * ctx.head_dim), ctx.head_dim)
+                    };
+                    if let Err(e) = ctx.weights.lookup_row_f32("per_layer_token_embd.weight", ctx.rows[h], dst) {
+                        let mut g = ctx.err.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(e);
+                        }
+                        return;
+                    }
+                    h += nt;
+                }
+            }
+            let ctx = LookupCtx {
+                weights: &model.weights,
+                rows: &rows,
+                head_dim,
+                emb_ptr: emb.as_mut_ptr(),
+                err: Mutex::new(None),
+            };
+            pool.dispatch(&ctx, lookup_worker);
+            if let Some(e) = ctx.err.into_inner().unwrap() {
+                return Err(e);
+            }
+        } else {
+            for (&row, e) in rows.iter().zip(emb.chunks_exact_mut(head_dim)) {
+                model.weights.lookup_row_f32("per_layer_token_embd.weight", row, e)?;
+            }
         }
         let n = emb.len();
         let (mut q, mut sc, mut sum) = (vec![0i8; n], vec![0.0f32; n / 32], vec![0i32; n / 32]);

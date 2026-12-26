@@ -228,6 +228,75 @@ fn top_k_by_score_and_probs(
     }
 }
 
+#[inline]
+fn dot_i8_i16(row: &[i8], x: &[i16]) -> i32 {
+    debug_assert_eq!(row.len(), x.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vaddq_s32, vaddvq_s32, vdupq_n_s32, vget_low_s8, vget_low_s16, vld1q_s8, vld1q_s16,
+            vmlal_high_s16, vmlal_s16, vmovl_high_s8, vmovl_s8,
+        };
+        let n = row.len();
+        let chunks = n / 16;
+        let rp = row.as_ptr();
+        let xp = x.as_ptr();
+        // SAFETY: `c * 16 + 15 < n` for all iterations and NEON is baseline on aarch64.
+        let mut sum = unsafe {
+            let mut acc0 = vdupq_n_s32(0);
+            let mut acc1 = vdupq_n_s32(0);
+            let mut acc2 = vdupq_n_s32(0);
+            let mut acc3 = vdupq_n_s32(0);
+            for c in 0..chunks {
+                let off = c * 16;
+                let w = vld1q_s8(rp.add(off));
+                let w_lo = vmovl_s8(vget_low_s8(w));
+                let w_hi = vmovl_high_s8(w);
+                let x_lo = vld1q_s16(xp.add(off));
+                let x_hi = vld1q_s16(xp.add(off + 8));
+                acc0 = vmlal_s16(acc0, vget_low_s16(w_lo), vget_low_s16(x_lo));
+                acc1 = vmlal_high_s16(acc1, w_lo, x_lo);
+                acc2 = vmlal_s16(acc2, vget_low_s16(w_hi), vget_low_s16(x_hi));
+                acc3 = vmlal_high_s16(acc3, w_hi, x_hi);
+            }
+            vaddvq_s32(vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3)))
+        };
+        for i in (chunks * 16)..n {
+            sum += row[i] as i32 * x[i] as i32;
+        }
+        sum
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let n = row.len();
+        let chunks = n / 8;
+        let mut s0 = 0i32;
+        let mut s1 = 0i32;
+        let mut s2 = 0i32;
+        let mut s3 = 0i32;
+        let mut s4 = 0i32;
+        let mut s5 = 0i32;
+        let mut s6 = 0i32;
+        let mut s7 = 0i32;
+        for c in 0..chunks {
+            let i = c * 8;
+            s0 += row[i] as i32 * x[i] as i32;
+            s1 += row[i + 1] as i32 * x[i + 1] as i32;
+            s2 += row[i + 2] as i32 * x[i + 2] as i32;
+            s3 += row[i + 3] as i32 * x[i + 3] as i32;
+            s4 += row[i + 4] as i32 * x[i + 4] as i32;
+            s5 += row[i + 5] as i32 * x[i + 5] as i32;
+            s6 += row[i + 6] as i32 * x[i + 6] as i32;
+            s7 += row[i + 7] as i32 * x[i + 7] as i32;
+        }
+        let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+        for i in (chunks * 8)..n {
+            sum += row[i] as i32 * x[i] as i32;
+        }
+        sum
+    }
+}
+
 pub struct RouterI8 {
     weights: Vec<i8>,
     scales: Vec<f32>,
@@ -264,8 +333,7 @@ impl RouterI8 {
         scratch.clear();
         scratch.extend(hidden.iter().map(|v| (v / x_scale) as i16));
         let scores = self.weights.chunks_exact(self.hidden_size).zip(&self.scales).map(|(row, scale)| {
-            let sum: i32 = row.iter().zip(scratch.iter()).map(|(&w, &x)| w as i32 * x as i32).sum();
-            sum as f32 * scale * x_scale
+            dot_i8_i16(row, scratch) as f32 * scale * x_scale
         });
         top_k_by_score_and_probs(scores, &mut out_experts[..k], out_scores, None);
         k
@@ -288,8 +356,7 @@ impl RouterI8 {
         scratch.clear();
         scratch.extend(hidden.iter().map(|v| (v / x_scale) as i16));
         let scores = self.weights.chunks_exact(self.hidden_size).zip(&self.scales).map(|(row, scale)| {
-            let sum: i32 = row.iter().zip(scratch.iter()).map(|(&w, &x)| w as i32 * x as i32).sum();
-            sum as f32 * scale * x_scale
+            dot_i8_i16(row, scratch) as f32 * scale * x_scale
         });
         top_k_by_score_and_probs(scores, &mut out_experts[..k], None, Some(&mut out_probs[..k]));
         k
@@ -865,7 +932,44 @@ pub struct DirectExpertFile {
     inner: Arc<DirectExpertFileInner>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn posix_fadvise_file(file: &File, offset: u64, len: usize, advice: i32) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    let off = offset.min(i64::MAX as u64) as i64;
+    let sz = (len as u64).min(i64::MAX as u64) as i64;
+    // SAFETY: `file.as_raw_fd()` is an open descriptor and `posix_fadvise` only hints kernel page cache.
+    unsafe {
+        let _ = posix_fadvise(file.as_raw_fd(), off, sz, advice);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn posix_fadvise_file(_file: &File, _offset: u64, _len: usize, _advice: i32) {}
+
 impl DirectExpertFile {
+    pub fn open_buffered_random(path: &Path) -> io::Result<Self> {
+        let df = Self::open(path, DirectIoMode::Off)?;
+        posix_fadvise_file(&df.inner.buffered, 0, 0, 1);
+        Ok(df)
+    }
+
+    pub fn advise_willneed(&self, offset: u64, len: usize) {
+        if len > 0 {
+            posix_fadvise_file(&self.inner.buffered, offset, len, 3);
+        }
+    }
+
+    pub fn advise_dontneed(&self, offset: u64, len: usize) {
+        if len > 0 {
+            let aligned_off = offset & !4095u64;
+            let end = offset.saturating_add(len as u64).next_multiple_of(4096);
+            posix_fadvise_file(&self.inner.buffered, aligned_off, (end - aligned_off) as usize, 4);
+        }
+    }
+
     pub fn open(path: &Path, mode: DirectIoMode) -> io::Result<Self> {
         let buffered = File::open(path)?;
         let align = probe_dio_align(path);
@@ -1195,6 +1299,26 @@ fn read_expert_into(
     Ok(())
 }
 
+#[inline]
+pub fn cache_write_back(ptr: *const u8, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: cache maintenance does not alter memory contents; the caller owns the range.
+    unsafe {
+        if len == 0 {
+            return;
+        }
+        let mut p = ptr as usize & !63;
+        let end = ptr as usize + len;
+        while p < end {
+            std::arch::asm!("dc cvac, {}", in(reg) p, options(nostack, preserves_flags));
+            p += 64;
+        }
+        std::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (ptr, len);
+}
+
 #[cfg(unix)]
 pub fn madvise_willneed(ptr: *const u8, len: usize) {
     unsafe extern "C" {
@@ -1496,6 +1620,7 @@ struct SlotSync {
     state: AtomicU8,
     generation: AtomicU64,
     error_code: AtomicI32,
+    cleaned_dcache: AtomicBool,
 }
 
 impl SlotSync {
@@ -1504,6 +1629,7 @@ impl SlotSync {
             state: AtomicU8::new(SLOT_IDLE),
             generation: AtomicU64::new(0),
             error_code: AtomicI32::new(0),
+            cleaned_dcache: AtomicBool::new(false),
         }
     }
 }
@@ -1547,6 +1673,9 @@ struct PoolShared {
     pinned_cpu: AtomicI32,
     queued_prefetches: AtomicUsize,
     running_io: AtomicUsize,
+    running_prefetches: AtomicUsize,
+    prefetch_worker_limit: AtomicUsize,
+    clean_dcache: AtomicBool,
     ema_read_us_x100: AtomicU64,
 }
 
@@ -1598,7 +1727,10 @@ impl PoolShared {
                     if let Some(d) = q.demand_jobs.pop_front() {
                         break WorkItem::Demand(d);
                     }
-                    if let Some(QueuedJob { job, generation }) = q.jobs.pop_front() {
+                    if self.running_prefetches.load(Ordering::Acquire)
+                        < self.prefetch_worker_limit.load(Ordering::Acquire)
+                        && let Some(QueuedJob { job, generation }) = q.jobs.pop_front()
+                    {
                         let sync = &self.slots[job.slot];
                         if sync.generation.load(Ordering::Acquire) == generation
                             && sync
@@ -1612,6 +1744,7 @@ impl PoolShared {
                                 .is_ok()
                         {
                             self.queued_prefetches.fetch_sub(1, Ordering::AcqRel);
+                            self.running_prefetches.fetch_add(1, Ordering::AcqRel);
                             break WorkItem::Prefetch(job);
                         }
                         continue;
@@ -1625,6 +1758,14 @@ impl PoolShared {
             self.running_io.fetch_add(1, Ordering::AcqRel);
             match item {
                 WorkItem::Demand(task) => {
+                    if task.reqs.len() > 1 {
+                        for req in &task.reqs {
+                            if req.file.is_using_buffered() {
+                                req.file
+                                    .advise_willneed(req.offset, req.padded_len.max(req.payload_len));
+                            }
+                        }
+                    }
                     let mut res = Ok(());
                     for req in &task.reqs {
                         let t0 = Instant::now();
@@ -1657,7 +1798,16 @@ impl PoolShared {
                     let t0 = Instant::now();
                     let res = execute_copy(&job, &mut bounce);
                     let el = t0.elapsed();
+                    let do_clean = res.is_ok() && self.clean_dcache.load(Ordering::Acquire);
+                    if do_clean {
+                        let payload_len = job.src.total_len();
+                        if payload_len > 0 {
+                            cache_write_back(job.dst, payload_len);
+                        }
+                    }
+                    sync.cleaned_dcache.store(do_clean, Ordering::Release);
                     self.running_io.fetch_sub(1, Ordering::AcqRel);
+                    self.running_prefetches.fetch_sub(1, Ordering::AcqRel);
                     match res {
                         Ok(()) => {
                             self.record_read_duration(el);
@@ -1671,6 +1821,12 @@ impl PoolShared {
                         }
                     }
                     self.notify_slot(job.slot);
+                    if self.prefetch_worker_limit.load(Ordering::Acquire) < usize::MAX
+                        && self.queued_prefetches.load(Ordering::Acquire) > 0
+                    {
+                        let _g = self.queue.lock().unwrap();
+                        self.queue_cv.notify_one();
+                    }
                 }
             }
         }
@@ -1826,6 +1982,9 @@ impl PrefetchPool {
             pinned_cpu: AtomicI32::new(if is_direct { -2 } else { -1 }),
             queued_prefetches: AtomicUsize::new(0),
             running_io: AtomicUsize::new(0),
+            running_prefetches: AtomicUsize::new(0),
+            prefetch_worker_limit: AtomicUsize::new(usize::MAX),
+            clean_dcache: AtomicBool::new(true),
             ema_read_us_x100: AtomicU64::new(PoolShared::DEFAULT_EMA_READ_US_X100),
         });
 
@@ -1878,6 +2037,31 @@ impl PrefetchPool {
     #[inline]
     pub fn num_workers(&self) -> usize {
         self.workers.len()
+    }
+
+    #[inline]
+    pub fn set_clean_dcache(&self, enabled: bool) {
+        self.shared.clean_dcache.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn clean_dcache(&self) -> bool {
+        self.shared.clean_dcache.load(Ordering::Acquire)
+    }
+
+    pub fn set_prefetch_worker_limit(&self, limit: usize) {
+        let clamped = limit.max(1);
+        let prev = self.shared.prefetch_worker_limit.swap(clamped, Ordering::AcqRel);
+        if clamped > prev {
+            let _g = self.shared.queue.lock().unwrap();
+            self.shared.queue_cv.notify_all();
+        }
+    }
+
+    #[inline]
+    pub fn slot_was_dcache_cleaned(&self, slot: usize) -> bool {
+        slot < self.shared.slots.len()
+            && self.shared.slots[slot].cleaned_dcache.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1978,6 +2162,7 @@ impl PrefetchPool {
             }
         }
 
+        sync.cleaned_dcache.store(false, Ordering::Relaxed);
         sync.error_code.store(0, Ordering::Relaxed);
         {
             let mut q = self.shared.queue.lock().unwrap();
@@ -3243,5 +3428,58 @@ mod tests {
         pool.drain_all();
         assert_eq!(pool.queued_count(), 0);
         drop(dsts);
+    }
+
+    #[test]
+    fn prefetch_worker_limit_and_clean_dcache_toggle_complete_all_jobs() {
+        let num_slots = 8usize;
+        let pool = PrefetchPool::new(num_slots, 4);
+        let src = [0x3Cu8; 256];
+        let mut dsts = vec![vec![0u8; 256]; num_slots];
+
+        pool.set_clean_dcache(false);
+        pool.set_prefetch_worker_limit(1);
+        for (slot, dst) in dsts.iter_mut().enumerate().take(num_slots) {
+            unsafe {
+                pool.submit(PrefetchJob {
+                    slot,
+                    src: PrefetchSrc::Mmap {
+                        ptr: src.as_ptr() as usize,
+                        len: src.len(),
+                    },
+                    dst: dst.as_mut_ptr(),
+                    len: dst.len(),
+                })
+                .unwrap();
+            }
+        }
+        for (slot, dst) in dsts.iter().enumerate().take(num_slots) {
+            assert_eq!(pool.wait_slot(slot), PrefetchOutcome::Ready);
+            assert!(!pool.slot_was_dcache_cleaned(slot));
+            assert_eq!(dst.as_slice(), &src);
+        }
+
+        pool.set_clean_dcache(true);
+        pool.set_prefetch_worker_limit(usize::MAX);
+        for (slot, dst) in dsts.iter_mut().enumerate().take(num_slots) {
+            dst.fill(0);
+            unsafe {
+                pool.submit(PrefetchJob {
+                    slot,
+                    src: PrefetchSrc::Mmap {
+                        ptr: src.as_ptr() as usize,
+                        len: src.len(),
+                    },
+                    dst: dst.as_mut_ptr(),
+                    len: dst.len(),
+                })
+                .unwrap();
+            }
+        }
+        for (slot, dst) in dsts.iter().enumerate().take(num_slots) {
+            assert_eq!(pool.wait_slot(slot), PrefetchOutcome::Ready);
+            assert!(pool.slot_was_dcache_cleaned(slot));
+            assert_eq!(dst.as_slice(), &src);
+        }
     }
 }
