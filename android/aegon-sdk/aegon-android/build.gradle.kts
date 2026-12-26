@@ -16,6 +16,7 @@ import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.bundling.Zip
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -222,7 +223,10 @@ androidComponents {
 
 kotlin {
   explicitApi()
+  coreLibrariesVersion = "2.0.21"
   compilerOptions {
+    languageVersion.set(KotlinVersion.KOTLIN_2_0)
+    apiVersion.set(KotlinVersion.KOTLIN_2_0)
     jvmTarget.set(JvmTarget.JVM_17)
     allWarningsAsErrors.set(true)
   }

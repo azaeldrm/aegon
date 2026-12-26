@@ -226,7 +226,7 @@ class ChatControllerTest {
 
     assertEquals(0, engine.resetCount)
     assertEquals(
-      "<|im_end|>\n<|im_start|>user\nFollow up<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+      "<|im_end|>\n<|im_start|>user\nFollow up<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
       engine.generatedPrompts[1],
     )
   }

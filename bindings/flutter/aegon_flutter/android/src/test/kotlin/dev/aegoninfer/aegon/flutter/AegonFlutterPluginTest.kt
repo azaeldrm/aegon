@@ -2,10 +2,18 @@ package dev.aegoninfer.aegon.flutter
 
 import dev.aegoninfer.aegon.AegonCancelledException
 import dev.aegoninfer.aegon.AegonContextFullException
+import dev.aegoninfer.aegon.AegonDownloadControl
+import dev.aegoninfer.aegon.AegonDownloadPhase
+import dev.aegoninfer.aegon.AegonDownloadProgress
+import dev.aegoninfer.aegon.AegonDownloadProgressCallback
+import dev.aegoninfer.aegon.AegonDownloadedModel
+import dev.aegoninfer.aegon.AegonDrafterFile
+import dev.aegoninfer.aegon.AegonDrafterSpec
 import dev.aegoninfer.aegon.AegonEngineOptions
 import dev.aegoninfer.aegon.AegonException
 import dev.aegoninfer.aegon.AegonImage
 import dev.aegoninfer.aegon.AegonLoops
+import dev.aegoninfer.aegon.AegonModelSpec
 import dev.aegoninfer.aegon.AegonPackProfile
 import dev.aegoninfer.aegon.AegonPackProgressCallback
 import dev.aegoninfer.aegon.AegonSessionOptions
@@ -17,6 +25,7 @@ import dev.aegoninfer.aegon.AegonTrimLevel
 import dev.aegoninfer.aegon.AegonVisionStats
 import dev.aegoninfer.aegon.Backend
 import dev.aegoninfer.aegon.SpeculativeMode
+import java.io.File
 import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -322,6 +331,82 @@ private class FakeSdk(
             throw AegonCancelledException("cancelled")
         }
     }
+    var recommendedSpec: AegonModelSpec = AegonModelSpec(
+        id = "test-model",
+        name = "Test Model",
+        family = "qwen35",
+        repo = "example/test-model",
+        fileName = "test-model.aegon",
+        url = "https://example.com/test-model.aegon",
+        sizeBytes = 1024L,
+        sha256 = "abc",
+        quant = "q4",
+        archId = 2,
+        minRamGb = 6,
+        defaultMaxCtx = 4096,
+        hasVision = true,
+        isMoE = false,
+        vulkanOnly = false,
+        supportsLoops = false,
+        tier = "S",
+        published = true,
+        drafter = AegonDrafterSpec(
+            kind = "qwen_mtp",
+            dirName = "drafter",
+            files = listOf(
+                AegonDrafterFile(
+                    name = "mtp.safetensors",
+                    url = "https://example.com/mtp.safetensors",
+                    sizeBytes = 256L,
+                    sha256 = "def",
+                ),
+            ),
+        ),
+    )
+    var isDownloadedResult = false
+    var deleteResult = false
+    var lastIsDownloadedArgs: Triple<AegonModelSpec, Boolean, String?>? = null
+    var lastDeleteArgs: Pair<AegonModelSpec, String?>? = null
+    var downloadBehavior: (
+        spec: AegonModelSpec,
+        includeDrafter: Boolean,
+        wifiOnly: Boolean,
+        modelDir: String?,
+        control: AegonDownloadControl,
+        onProgress: AegonDownloadProgressCallback?,
+    ) -> AegonDownloadedModel = { spec, includeDrafter, _, modelDir, control, onProgress ->
+        onProgress?.onProgress(
+            AegonDownloadProgress(
+                phase = AegonDownloadPhase.DOWNLOADING,
+                fileName = spec.fileName,
+                bytesDone = spec.sizeBytes / 2,
+                totalBytes = spec.sizeBytes,
+            ),
+        )
+        if (control.isCancelled) {
+            throw AegonCancelledException("cancelled")
+        }
+        onProgress?.onProgress(
+            AegonDownloadProgress(
+                phase = AegonDownloadPhase.VERIFYING,
+                fileName = spec.fileName,
+                bytesDone = spec.sizeBytes,
+                totalBytes = spec.sizeBytes,
+            ),
+        )
+        if (control.isCancelled) {
+            throw AegonCancelledException("cancelled")
+        }
+        val baseDir = modelDir ?: "/files/aegon-models"
+        AegonDownloadedModel(
+            modelFile = File("$baseDir/${spec.fileName}"),
+            drafterDir = if (includeDrafter && spec.drafter != null) {
+                File("$baseDir/${spec.id}-drafter")
+            } else {
+                null
+            },
+        )
+    }
 
     override fun createEngine(options: AegonEngineOptions): EngineHandle {
         onCreateEngineHook?.invoke(options)
@@ -350,6 +435,41 @@ private class FakeSdk(
         onProgress: AegonPackProgressCallback?,
     ) {
         packBehavior(inputPath, outputPath, profile, visionGgufPath, onProgress)
+    }
+
+    override fun recommendedModel(): AegonModelSpec = recommendedSpec
+
+    override fun downloadModel(
+        spec: AegonModelSpec,
+        includeDrafter: Boolean,
+        wifiOnly: Boolean,
+        modelDir: String?,
+        control: AegonDownloadControl,
+        onProgress: AegonDownloadProgressCallback?,
+    ): AegonDownloadedModel = downloadBehavior(
+        spec,
+        includeDrafter,
+        wifiOnly,
+        modelDir,
+        control,
+        onProgress,
+    )
+
+    override fun isModelDownloaded(
+        spec: AegonModelSpec,
+        includeDrafter: Boolean,
+        modelDir: String?,
+    ): Boolean {
+        lastIsDownloadedArgs = Triple(spec, includeDrafter, modelDir)
+        return isDownloadedResult
+    }
+
+    override fun deleteDownloadedModel(
+        spec: AegonModelSpec,
+        modelDir: String?,
+    ): Boolean {
+        lastDeleteArgs = spec to modelDir
+        return deleteResult
     }
 }
 
@@ -1239,6 +1359,340 @@ private fun testAllSessionModelMethodsAndWireStats() {
     }
 }
 
+private fun sampleSpecMap(drafter: Any? = null): Map<String, Any?> = mapOf(
+    "id" to "custom-1",
+    "name" to "Custom 1B",
+    "family" to "qwen35",
+    "repo" to "example/custom",
+    "fileName" to "custom-1b.aegon",
+    "url" to "https://example.com/custom-1b.aegon",
+    "sizeBytes" to 2048L,
+    "sha256" to "abc123",
+    "quant" to "q4",
+    "archId" to 2,
+    "minRamGb" to 6,
+    "defaultMaxCtx" to 4096,
+    "hasVision" to true,
+    "isMoE" to false,
+    "vulkanOnly" to false,
+    "supportsLoops" to true,
+    "tier" to "S",
+    "published" to false,
+    "drafter" to drafter,
+)
+
+private fun testDownloadLifecycleAndCancelAndDetach() {
+    val sdk = FakeSdk()
+    val events = Collections.synchronizedList(ArrayList<Pair<String, Map<String, Any?>>>())
+    val runtime = createTestRuntime(sdk = sdk, events = events)
+
+    val rec = callSync(runtime, AegonContract.METHOD_RECOMMENDED_MODEL, emptyMap()) as Map<*, *>
+    checkEq("test-model", rec["id"])
+    checkEq("qwen35", rec["family"])
+    checkEq(1024L, rec["sizeBytes"])
+    checkEq(true, rec["hasVision"])
+    val recDrafter = rec["drafter"] as Map<*, *>
+    checkEq("qwen_mtp", recDrafter["kind"])
+    val recFiles = recDrafter["files"] as List<*>
+    checkEq(1, recFiles.size)
+
+    val drafterMap = mapOf(
+        "kind" to "qwen_mtp",
+        "dirName" to "drafter",
+        "files" to listOf(
+            mapOf(
+                "name" to "mtp.safetensors",
+                "url" to "https://example.com/mtp.safetensors",
+                "sizeBytes" to 512L,
+                "sha256" to "def456",
+            ),
+        ),
+    )
+
+    val withDrafter = callSync(
+        runtime,
+        AegonContract.METHOD_DOWNLOAD_MODEL,
+        mapOf(
+            "requestId" to "dl-1",
+            "spec" to sampleSpecMap(drafterMap),
+            "includeDrafter" to true,
+            "wifiOnly" to false,
+            "modelDir" to "/custom/models",
+        ),
+    ) as Map<*, *>
+    checkEq("/custom/models/custom-1b.aegon", withDrafter["modelPath"])
+    checkEq("/custom/models/custom-1-drafter", withDrafter["drafterDir"])
+
+    val dlEvents = events.filter { it.first == AegonContract.EVENT_DOWNLOAD_PROGRESS }
+    checkEq(2, dlEvents.size)
+    checkEq("downloading", dlEvents[0].second["phase"])
+    checkEq("verifying", dlEvents[1].second["phase"])
+    checkEq("dl-1", dlEvents[0].second["requestId"])
+
+    val withoutDrafter = callSync(
+        runtime,
+        AegonContract.METHOD_DOWNLOAD_MODEL,
+        mapOf(
+            "requestId" to "dl-2",
+            "spec" to sampleSpecMap(null),
+            "includeDrafter" to false,
+        ),
+    ) as Map<*, *>
+    checkEq("/files/aegon-models/custom-1b.aegon", withoutDrafter["modelPath"])
+    checkEq(null, withoutDrafter["drafterDir"])
+
+    sdk.isDownloadedResult = true
+    sdk.deleteResult = true
+    checkEq(
+        true,
+        callSync(
+            runtime,
+            AegonContract.METHOD_IS_MODEL_DOWNLOADED,
+            mapOf("spec" to sampleSpecMap(), "includeDrafter" to false, "modelDir" to "/m"),
+        ),
+    )
+    checkEq(false, sdk.lastIsDownloadedArgs?.second)
+    checkEq("/m", sdk.lastIsDownloadedArgs?.third)
+    checkEq(
+        true,
+        callSync(
+            runtime,
+            AegonContract.METHOD_DELETE_DOWNLOADED_MODEL,
+            mapOf("spec" to sampleSpecMap(), "modelDir" to "/m"),
+        ),
+    )
+    checkEq("/m", sdk.lastDeleteArgs?.second)
+
+    val badCases = listOf(
+        mapOf("requestId" to "bad-1", "spec" to "not-a-map"),
+        mapOf("requestId" to "bad-2", "spec" to sampleSpecMap().minus("url")),
+        mapOf("requestId" to "bad-3", "spec" to sampleSpecMap() + ("sizeBytes" to -1L)),
+        mapOf("requestId" to "bad-4", "spec" to sampleSpecMap() + ("hasVision" to "yes")),
+        mapOf("requestId" to "bad-5", "spec" to sampleSpecMap(drafter = "bad")),
+        mapOf("requestId" to "bad-6", "spec" to sampleSpecMap(), "modelDir" to "  "),
+    )
+    for (badArgs in badCases) {
+        val sink = RecordingSink()
+        runtime.handleCall(AegonContract.METHOD_DOWNLOAD_MODEL, badArgs, sink)
+        checkEq(AegonContract.ERROR_INVALID_ARG, sink.awaitErrorCode(), "bad case ${badArgs["requestId"]}")
+    }
+
+    val dlStarted = CountDownLatch(1)
+    val releaseDl = CountDownLatch(1)
+    sdk.downloadBehavior = { spec, _, _, _, control, onProgress ->
+        dlStarted.countDown()
+        checkTrue(releaseDl.await(5, TimeUnit.SECONDS))
+        onProgress?.onProgress(
+            AegonDownloadProgress(
+                phase = AegonDownloadPhase.DOWNLOADING,
+                fileName = spec.fileName,
+                bytesDone = 100L,
+                totalBytes = spec.sizeBytes,
+            ),
+        )
+        if (control.isCancelled) {
+            throw AegonCancelledException("cancelled")
+        }
+        AegonDownloadedModel(File("/x/${spec.fileName}"), null)
+    }
+
+    val runningSink = RecordingSink()
+    runtime.handleCall(
+        AegonContract.METHOD_DOWNLOAD_MODEL,
+        mapOf("requestId" to "dl-run", "spec" to sampleSpecMap()),
+        runningSink,
+    )
+    checkTrue(dlStarted.await(5, TimeUnit.SECONDS))
+
+    val queuedSink = RecordingSink()
+    runtime.handleCall(
+        AegonContract.METHOD_DOWNLOAD_MODEL,
+        mapOf("requestId" to "dl-queue", "spec" to sampleSpecMap()),
+        queuedSink,
+    )
+
+    checkEq(false, callSync(runtime, AegonContract.METHOD_CANCEL_DOWNLOAD, mapOf("requestId" to "wrong")))
+    checkEq(true, callSync(runtime, AegonContract.METHOD_CANCEL_DOWNLOAD, mapOf("requestId" to "dl-queue")))
+    checkEq(false, callSync(runtime, AegonContract.METHOD_CANCEL_DOWNLOAD, mapOf("requestId" to "dl-queue")))
+    checkEq(true, callSync(runtime, AegonContract.METHOD_CANCEL_DOWNLOAD, mapOf("requestId" to "dl-run")))
+
+    releaseDl.countDown()
+    checkEq(AegonContract.ERROR_CANCELLED, runningSink.awaitErrorCode())
+    checkEq(AegonContract.ERROR_CANCELLED, queuedSink.awaitErrorCode())
+
+    val detachStarted = CountDownLatch(1)
+    val releaseDetach = CountDownLatch(1)
+    val sawCancelOnDetach = AtomicBoolean(false)
+    sdk.downloadBehavior = { spec, _, _, _, control, onProgress ->
+        detachStarted.countDown()
+        checkTrue(releaseDetach.await(5, TimeUnit.SECONDS))
+        sawCancelOnDetach.set(control.isCancelled)
+        onProgress?.onProgress(
+            AegonDownloadProgress(
+                phase = AegonDownloadPhase.DOWNLOADING,
+                fileName = spec.fileName,
+                bytesDone = 100L,
+                totalBytes = spec.sizeBytes,
+            ),
+        )
+        if (control.isCancelled) {
+            throw AegonCancelledException("detached")
+        }
+        AegonDownloadedModel(File("/x/${spec.fileName}"), null)
+    }
+
+    val detachSink = RecordingSink()
+    runtime.handleCall(
+        AegonContract.METHOD_DOWNLOAD_MODEL,
+        mapOf("requestId" to "dl-detach", "spec" to sampleSpecMap()),
+        detachSink,
+    )
+    checkTrue(detachStarted.await(5, TimeUnit.SECONDS))
+
+    val eventsBeforeDetach = events.size
+    runtime.detach()
+    checkEq(1, detachSink.totalReplies)
+    checkEq(AegonContract.ERROR_CANCELLED, detachSink.awaitErrorCode())
+    releaseDetach.countDown()
+    checkTrue(runtime.awaitExecutorsTerminated(5000))
+    checkTrue(sawCancelOnDetach.get(), "download control cancelled on detach")
+    checkEq(eventsBeforeDetach, events.size, "no events after detach")
+    checkEq(1, detachSink.totalReplies, "still answered once")
+}
+
+private fun testDownloadNotBlockedByInferenceOrPacking() {
+    val sdk = FakeSdk()
+    val infBlocked = CountDownLatch(1)
+    val releaseInf = CountDownLatch(1)
+    val packBlocked = CountDownLatch(1)
+    val releasePack = CountDownLatch(1)
+    sdk.generateBehavior = { _, _, _, _, _ ->
+        infBlocked.countDown()
+        checkTrue(releaseInf.await(5, TimeUnit.SECONDS))
+        false
+    }
+    sdk.packBehavior = { _, _, _, _, _ ->
+        packBlocked.countDown()
+        checkTrue(releasePack.await(5, TimeUnit.SECONDS))
+    }
+
+    val runtime = createTestRuntime(sdk = sdk)
+    try {
+        val e1 = callSync(runtime, AegonContract.METHOD_CREATE_ENGINE, emptyMap()) as String
+        val m1 = callSync(runtime, AegonContract.METHOD_LOAD_MODEL, mapOf("engineId" to e1, "path" to "/m.aegon")) as String
+        val s1 = callSync(runtime, AegonContract.METHOD_CREATE_SESSION, mapOf("modelId" to m1)) as String
+
+        val infSink = RecordingSink()
+        runtime.handleCall(
+            AegonContract.METHOD_GENERATE,
+            mapOf("sessionId" to s1, "requestId" to "inf-b", "prompt" to "slow", "maxNewTokens" to 1),
+            infSink,
+        )
+        checkTrue(infBlocked.await(5, TimeUnit.SECONDS))
+
+        val packSink = RecordingSink()
+        runtime.handleCall(
+            AegonContract.METHOD_PACK_FILE,
+            mapOf(
+                "requestId" to "pack-b",
+                "inputPath" to "/in.gguf",
+                "outputPath" to "/tmp/aegon-dl-block/out.aegon",
+            ),
+            packSink,
+        )
+        checkTrue(packBlocked.await(5, TimeUnit.SECONDS))
+
+        val dlRes = callSync(
+            runtime,
+            AegonContract.METHOD_DOWNLOAD_MODEL,
+            mapOf("requestId" to "dl-free", "spec" to sampleSpecMap()),
+        ) as Map<*, *>
+        checkEq("/files/aegon-models/custom-1b.aegon", dlRes["modelPath"])
+        checkEq(0, infSink.totalReplies)
+        checkEq(0, packSink.totalReplies)
+
+        releasePack.countDown()
+        releaseInf.countDown()
+        packSink.awaitSuccess()
+        infSink.awaitSuccess()
+    } finally {
+        runtime.detach()
+        checkTrue(runtime.awaitExecutorsTerminated(5000))
+    }
+}
+
+private fun testConcurrentDownloadsAndPromptCancel() {
+    val sdk = FakeSdk()
+    val firstStarted = CountDownLatch(1)
+    val releaseFirst = CountDownLatch(1)
+    val waitStarted = CountDownLatch(1)
+    val releaseWait = CountDownLatch(1)
+    sdk.downloadBehavior = { spec, _, _, _, control, _ ->
+        when (spec.id) {
+            "dl-blocker" -> {
+                firstStarted.countDown()
+                checkTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                if (control.isCancelled) {
+                    throw AegonCancelledException("cancelled")
+                }
+                AegonDownloadedModel(File("/x/${spec.fileName}"), null)
+            }
+            "dl-waiter" -> {
+                waitStarted.countDown()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!control.isCancelled && System.nanoTime() < deadline) {
+                    Thread.sleep(5)
+                }
+                releaseWait.countDown()
+                if (control.isCancelled) {
+                    throw AegonCancelledException("cancelled")
+                }
+                AegonDownloadedModel(File("/x/${spec.fileName}"), null)
+            }
+            else -> AegonDownloadedModel(File("/x/${spec.fileName}"), null)
+        }
+    }
+
+    val runtime = createTestRuntime(sdk = sdk)
+    try {
+        val blockerSink = RecordingSink()
+        runtime.handleCall(
+            AegonContract.METHOD_DOWNLOAD_MODEL,
+            mapOf("requestId" to "dl-b", "spec" to sampleSpecMap() + ("id" to "dl-blocker")),
+            blockerSink,
+        )
+        checkTrue(firstStarted.await(5, TimeUnit.SECONDS), "first download blocked")
+
+        val fastRes = callSync(
+            runtime,
+            AegonContract.METHOD_DOWNLOAD_MODEL,
+            mapOf("requestId" to "dl-fast", "spec" to sampleSpecMap() + ("id" to "dl-fast")),
+        ) as Map<*, *>
+        checkEq("/x/custom-1b.aegon", fastRes["modelPath"])
+        checkEq(0, blockerSink.totalReplies, "first download is still blocked")
+
+        val waiterSink = RecordingSink()
+        runtime.handleCall(
+            AegonContract.METHOD_DOWNLOAD_MODEL,
+            mapOf("requestId" to "dl-w", "spec" to sampleSpecMap() + ("id" to "dl-waiter")),
+            waiterSink,
+        )
+        checkTrue(waitStarted.await(5, TimeUnit.SECONDS), "waiting download started concurrently")
+        checkEq(true, callSync(runtime, AegonContract.METHOD_CANCEL_DOWNLOAD, mapOf("requestId" to "dl-w")))
+        checkEq(AegonContract.ERROR_CANCELLED, waiterSink.awaitErrorCode(3000), "waiting download cancelled promptly")
+        checkEq(0, blockerSink.totalReplies, "first download is still blocked after cancelling second")
+
+        releaseFirst.countDown()
+        val blockerRes = blockerSink.awaitSuccess() as Map<*, *>
+        checkEq("/x/custom-1b.aegon", blockerRes["modelPath"])
+    } finally {
+        releaseFirst.countDown()
+        releaseWait.countDown()
+        runtime.detach()
+        checkTrue(runtime.awaitExecutorsTerminated(5000))
+    }
+}
+
 fun main() {
     val tests = listOf(
         "onceResultConcurrentAndTrackerDetach" to ::testOnceResultConcurrentAndTrackerDetach,
@@ -1251,6 +1705,9 @@ fun main() {
         "reattachCreatesIndependentRuntime" to ::testReattachCreatesIndependentRuntime,
         "packingNotBlockedByInferenceAndCancelQueuedPack" to ::testPackingNotBlockedByInferenceAndCancelQueuedPack,
         "allSessionModelMethodsAndWireStats" to ::testAllSessionModelMethodsAndWireStats,
+        "downloadLifecycleAndCancelAndDetach" to ::testDownloadLifecycleAndCancelAndDetach,
+        "downloadNotBlockedByInferenceOrPacking" to ::testDownloadNotBlockedByInferenceOrPacking,
+        "concurrentDownloadsAndPromptCancel" to ::testConcurrentDownloadsAndPromptCancel,
     )
     for ((name, fn) in tests) {
         fn()

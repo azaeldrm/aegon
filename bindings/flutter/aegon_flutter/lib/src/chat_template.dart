@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import 'catalog.dart';
 import 'types.dart';
 
 /// Supported chat prompt template families (`auto` infers from a model path).
@@ -122,103 +123,178 @@ AegonChatTemplate detectChatTemplate(String? modelPath) {
 }
 
 /// Formats [messages] into the raw prompt string expected by the model tokenizer.
+/// Picks the family from [template], then [model], then [modelPath].
 String formatChatMessages(
   List<AegonChatMessage> messages, {
   AegonChatTemplate template = AegonChatTemplate.auto,
   String? modelPath,
+  AegonModelSpec? model,
   bool enableThinking = false,
+  bool addGenerationPrompt = true,
 }) {
-  final AegonChatTemplate family = template == AegonChatTemplate.auto
-      ? detectChatTemplate(modelPath)
-      : template;
+  final AegonChatTemplate fromModel = model != null
+      ? AegonChatTemplate.fromName(model.family)
+      : AegonChatTemplate.auto;
+  final AegonChatTemplate family = template != AegonChatTemplate.auto
+      ? template
+      : fromModel != AegonChatTemplate.auto
+      ? fromModel
+      : detectChatTemplate(modelPath ?? model?.fileName);
+
+  final String? systemMessage =
+      messages.isNotEmpty && messages.first.role == AegonChatRole.system
+      ? _formatMessageContent(messages.first)
+      : null;
+  final List<AegonChatMessage> body = systemMessage != null
+      ? messages.sublist(1)
+      : messages;
 
   if (family == AegonChatTemplate.gemma4) {
     final StringBuffer out = StringBuffer();
-    for (final AegonChatMessage msg in messages) {
-      final String roleTag = switch (msg.role) {
-        AegonChatRole.system => 'system',
-        AegonChatRole.user => 'user',
-        AegonChatRole.assistant => 'model',
-      };
+    if (enableThinking || systemMessage != null) {
       out
-        ..write('<|turn>')
-        ..write(roleTag)
-        ..write('\n')
-        ..write(_formatMessageContent(msg))
+        ..write('<|turn>system\n')
+        ..write(enableThinking ? '<|think|>\n' : '')
+        ..write(_trimPy(systemMessage ?? ''))
         ..write('<turn|>\n');
     }
-    out.write('<|turn>model\n');
-    return out.toString();
-  }
-
-  if (family == AegonChatTemplate.dory2) {
-    final bool hasLeadingSystem =
-        messages.isNotEmpty && messages.first.role == AegonChatRole.system;
-    final String systemMessage = hasLeadingSystem
-        ? _formatMessageContent(messages.first)
-        : '';
-    final List<AegonChatMessage> loopMessages = hasLeadingSystem
-        ? messages.sublist(1)
-        : messages;
-    int lastUserIdx = -1;
-    for (int i = 0; i < loopMessages.length; i++) {
-      if (loopMessages[i].role == AegonChatRole.user) {
-        lastUserIdx = i;
+    for (int i = 0; i < body.length; i++) {
+      final AegonChatMessage msg = body[i];
+      final bool isAssistant = msg.role == AegonChatRole.assistant;
+      final bool prevAssistant =
+          i > 0 && body[i - 1].role == AegonChatRole.assistant;
+      final bool nextAssistant =
+          i + 1 < body.length && body[i + 1].role == AegonChatRole.assistant;
+      if (!(isAssistant && prevAssistant)) {
+        out
+          ..write('<|turn>')
+          ..write(isAssistant ? 'model' : msg.role.name)
+          ..write('\n');
+      }
+      final String content = _formatMessageContent(msg);
+      out.write(isAssistant ? _stripChannel(content) : _trimPy(content));
+      if (!(isAssistant && nextAssistant)) {
+        out.write('<turn|>\n');
       }
     }
-    final StringBuffer out = StringBuffer()
-      ..write('<|im_start|>system\n')
-      ..write(systemMessage)
-      ..write('<|im_end|>\n');
-    for (int i = 0; i < loopMessages.length; i++) {
-      final AegonChatMessage msg = loopMessages[i];
-      if (msg.role == AegonChatRole.assistant) {
-        final String raw = _formatMessageContent(msg);
-        final String content =
-            !raw.contains('<think>') && !raw.contains('</think>')
-            ? '<think></think>$raw'
-            : raw;
-        final String rendered;
-        if (i < lastUserIdx) {
-          final String stripped =
-              content.contains('<think>') && content.contains('</think>')
-              ? '<think></think>${content.substring(content.lastIndexOf('</think>') + '</think>'.length)}'
-              : content;
-          rendered = _trimJs(stripped);
-        } else {
-          rendered = _trimJs(content);
-        }
-        out
-          ..write('<|im_start|>assistant\n')
-          ..write(rendered)
-          ..write('<|im_end|>\n');
-      } else {
-        out
-          ..write('<|im_start|>')
-          ..write(msg.role.name)
-          ..write('\n')
-          ..write(_formatMessageContent(msg))
-          ..write('<|im_end|>\n');
-      }
+    if (addGenerationPrompt) {
+      out.write('<|turn>model\n');
     }
-    out
-      ..write('<|im_start|>assistant\n')
-      ..write(_assistantThinkingSuffix(family, enableThinking));
     return out.toString();
   }
 
   final StringBuffer out = StringBuffer();
-  for (final AegonChatMessage msg in messages) {
-    out
-      ..write('<|im_start|>')
-      ..write(msg.role.name)
-      ..write('\n')
-      ..write(_formatMessageContent(msg))
-      ..write('<|im_end|>\n');
+  if (family == AegonChatTemplate.lfm3) {
+    out.write('<|startoftext|>');
   }
-  out
-    ..write('<|im_start|>assistant\n')
-    ..write(_assistantThinkingSuffix(family, enableThinking));
+  if (family == AegonChatTemplate.granite4 ||
+      family == AegonChatTemplate.dory2) {
+    out.write(_turn('system', systemMessage ?? ''));
+  } else if (family == AegonChatTemplate.qwen4) {
+    final String effort = enableThinking ? 'high' : 'off';
+    out.write(_turn('system', 'Reasoning effort is set to $effort.'));
+    if (systemMessage != null) {
+      out.write(_turn('system', systemMessage));
+    }
+  } else if (family == AegonChatTemplate.lfm3) {
+    if (systemMessage != null && systemMessage.isNotEmpty) {
+      out.write(_turn('system', systemMessage));
+    }
+  } else if (systemMessage != null) {
+    out.write(
+      _turn(
+        'system',
+        family == AegonChatTemplate.qwen35
+            ? _trimPy(systemMessage)
+            : systemMessage,
+      ),
+    );
+  }
+
+  int lastUserIdx = -1;
+  for (int i = 0; i < body.length; i++) {
+    if (body[i].role != AegonChatRole.user) {
+      continue;
+    }
+    if (family == AegonChatTemplate.qwen35) {
+      final String trimmed = _trimPy(_formatMessageContent(body[i]));
+      if (trimmed.startsWith('<tool_response>') &&
+          trimmed.endsWith('</tool_response>')) {
+        continue;
+      }
+    }
+    lastUserIdx = i;
+  }
+
+  for (int i = 0; i < body.length; i++) {
+    final AegonChatMessage msg = body[i];
+    final String raw = _formatMessageContent(msg);
+    if (msg.role != AegonChatRole.assistant) {
+      out.write(
+        _turn(
+          msg.role.name,
+          family == AegonChatTemplate.qwen35 ? _trimPy(raw) : raw,
+        ),
+      );
+      continue;
+    }
+    String content = family != AegonChatTemplate.chatml
+        ? _repairReasoning(raw)
+        : raw;
+    if (family == AegonChatTemplate.qwen35) {
+      final (String reasoning, String answer) = _splitReasoning(
+        _trimPy(content),
+      );
+      content = i > lastUserIdx
+          ? '<think>\n${_trimPy(reasoning)}\n</think>\n\n$answer'
+          : answer;
+    } else if (family == AegonChatTemplate.qwen4) {
+      final (String reasoning, String answer) = content.contains('</think>')
+          ? _splitReasoning(content)
+          : ('', content);
+      content = '<think>${_trimPy(reasoning)}</think>${_trimPy(answer)}';
+    } else if (family == AegonChatTemplate.minicpm5) {
+      final (String reasoning, String answer) = _splitReasoning(content);
+      if (reasoning.isNotEmpty) {
+        content =
+            '<think>\n${_trimNewlines(reasoning)}\n</think>\n\n'
+            '${_trimLeftNewlines(answer)}';
+      } else if (!answer.contains('<think>') && !answer.contains('</think>')) {
+        content = '<think>\n\n</think>\n\n${_trimLeftNewlines(answer)}';
+      } else {
+        content = answer;
+      }
+    } else if (family == AegonChatTemplate.lfm3) {
+      if (i < lastUserIdx) {
+        final int closeIdx = content.lastIndexOf('</think>');
+        content =
+            '<think></think>'
+            '${closeIdx >= 0 ? _trimPy(content.substring(closeIdx + '</think>'.length)) : content}';
+      } else if (!content.contains('</think>')) {
+        content = '<think></think>$content';
+      }
+    } else if (family == AegonChatTemplate.granite4 ||
+        family == AegonChatTemplate.dory2) {
+      if (!content.contains('<think>') && !content.contains('</think>')) {
+        content = '<think></think>$content';
+      }
+      if (i < lastUserIdx &&
+          content.contains('<think>') &&
+          content.contains('</think>')) {
+        content =
+            '<think></think>'
+            '${content.substring(content.lastIndexOf('</think>') + '</think>'.length)}';
+      }
+      content = _trimPy(content);
+    }
+    out.write(_turn('assistant', content));
+  }
+
+  if (addGenerationPrompt) {
+    out
+      ..write('<|im_start|>assistant\n')
+      ..write(_assistantThinkingSuffix(family, enableThinking));
+  }
   return out.toString();
 }
 
@@ -239,12 +315,52 @@ String formatIncrementalChatTurn(
   final String body = _formatUserContent(userMessage, imageCount);
 
   if (family == AegonChatTemplate.gemma4) {
-    return '<turn|>\n<|turn>user\n$body<turn|>\n<|turn>model\n';
+    return '<turn|>\n<|turn>user\n${_trimPy(body)}<turn|>\n<|turn>model\n';
   }
 
-  return '<|im_end|>\n<|im_start|>user\n$body<|im_end|>\n'
+  final String userBody = family == AegonChatTemplate.qwen35
+      ? _trimPy(body)
+      : body;
+  return '<|im_end|>\n${_turn('user', userBody)}'
       '<|im_start|>assistant\n'
       '${_assistantThinkingSuffix(family, enableThinking)}';
+}
+
+String _turn(String role, String content) =>
+    '<|im_start|>$role\n$content<|im_end|>\n';
+
+String _repairReasoning(String content) =>
+    content.contains('</think>') && !content.contains('<think>')
+    ? '<think>$content'
+    : content;
+
+(String, String) _splitReasoning(String content) {
+  final int closeIdx = content.indexOf('</think>');
+  if (closeIdx < 0) {
+    return ('', content);
+  }
+  final String beforeClose = _trimRightNewlines(content.substring(0, closeIdx));
+  final int openIdx = beforeClose.lastIndexOf('<think>');
+  final String reasoning = _trimLeftNewlines(
+    openIdx >= 0
+        ? beforeClose.substring(openIdx + '<think>'.length)
+        : beforeClose,
+  );
+  final int lastCloseIdx = content.lastIndexOf('</think>');
+  final String answer = _trimLeftNewlines(
+    content.substring(lastCloseIdx + '</think>'.length),
+  );
+  return (reasoning, answer);
+}
+
+String _stripChannel(String content) {
+  final List<String> parts = content.split('<channel|>');
+  final StringBuffer out = StringBuffer();
+  for (final String part in parts) {
+    final int openIdx = part.indexOf('<|channel>');
+    out.write(openIdx >= 0 ? part.substring(0, openIdx) : part);
+  }
+  return _trimPy(out.toString());
 }
 
 String _formatMessageContent(AegonChatMessage msg) {
@@ -275,11 +391,10 @@ String _assistantThinkingSuffix(
   AegonChatTemplate family,
   bool enableThinking,
 ) => switch (family) {
-  AegonChatTemplate.qwen35 ||
-  AegonChatTemplate.qwen4 => enableThinking ? '' : '<think>\n</think>\n',
-  AegonChatTemplate.lfm3 => enableThinking ? '<think>' : '<think></think>',
-  AegonChatTemplate.minicpm5 =>
+  AegonChatTemplate.qwen35 || AegonChatTemplate.minicpm5 =>
     enableThinking ? '<think>\n' : '<think>\n\n</think>\n\n',
+  AegonChatTemplate.qwen4 ||
+  AegonChatTemplate.lfm3 => enableThinking ? '<think>' : '<think></think>',
   AegonChatTemplate.granite4 ||
   AegonChatTemplate.dory2 => enableThinking ? '<think>\n' : '<think></think>',
   AegonChatTemplate.gemma4 ||
@@ -287,31 +402,45 @@ String _assistantThinkingSuffix(
   AegonChatTemplate.auto => '',
 };
 
-bool _isJsWhitespace(int codeUnit) {
-  if (codeUnit == 0x20 || (codeUnit >= 0x09 && codeUnit <= 0x0D)) {
-    return true;
-  }
-  if (codeUnit < 0xA0) {
-    return false;
-  }
-  return codeUnit == 0xA0 ||
-      codeUnit == 0x1680 ||
-      (codeUnit >= 0x2000 && codeUnit <= 0x200A) ||
-      codeUnit == 0x2028 ||
-      codeUnit == 0x2029 ||
-      codeUnit == 0x202F ||
-      codeUnit == 0x205F ||
-      codeUnit == 0x3000 ||
-      codeUnit == 0xFEFF;
-}
-
-String _trimJs(String value) {
+String _trimLeftNewlines(String value) {
   int start = 0;
-  int end = value.length;
-  while (start < end && _isJsWhitespace(value.codeUnitAt(start))) {
+  while (start < value.length && value.codeUnitAt(start) == 0x0A) {
     start += 1;
   }
-  while (end > start && _isJsWhitespace(value.codeUnitAt(end - 1))) {
+  return value.substring(start);
+}
+
+String _trimRightNewlines(String value) {
+  int end = value.length;
+  while (end > 0 && value.codeUnitAt(end - 1) == 0x0A) {
+    end -= 1;
+  }
+  return value.substring(0, end);
+}
+
+String _trimNewlines(String value) =>
+    _trimRightNewlines(_trimLeftNewlines(value));
+
+bool _isPyWhitespace(int codeUnit) =>
+    (codeUnit >= 0x09 && codeUnit <= 0x0D) ||
+    (codeUnit >= 0x1C && codeUnit <= 0x20) ||
+    codeUnit == 0x85 ||
+    codeUnit == 0xA0 ||
+    codeUnit == 0x1680 ||
+    (codeUnit >= 0x2000 && codeUnit <= 0x200A) ||
+    codeUnit == 0x2028 ||
+    codeUnit == 0x2029 ||
+    codeUnit == 0x202F ||
+    codeUnit == 0x205F ||
+    codeUnit == 0x3000;
+
+String _trimPy(String value) {
+  int start = 0;
+  int end = value.length;
+  while (start < end && _isPyWhitespace(value.codeUnitAt(start))) {
+    start += 1;
+  }
+  while (end > start && _isPyWhitespace(value.codeUnitAt(end - 1))) {
     end -= 1;
   }
   return value.substring(start, end);

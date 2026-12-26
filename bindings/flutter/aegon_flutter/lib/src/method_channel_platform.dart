@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
+import 'catalog.dart';
 import 'channel_contract.dart';
 import 'platform.dart';
 import 'types.dart';
@@ -20,6 +21,9 @@ class MethodChannelAegonPlatform extends AegonPlatform {
       StreamController<AegonTokenEvent>.broadcast(sync: true);
   final StreamController<AegonPackProgressEvent> _packProgressController =
       StreamController<AegonPackProgressEvent>.broadcast(sync: true);
+  final StreamController<AegonDownloadProgressEvent>
+  _downloadProgressController =
+      StreamController<AegonDownloadProgressEvent>.broadcast(sync: true);
 
   void _ensureHandlerRegistered() {
     if (_handlerRegistered) {
@@ -39,6 +43,12 @@ class MethodChannelAegonPlatform extends AegonPlatform {
   Stream<AegonPackProgressEvent> get packProgressEvents {
     _ensureHandlerRegistered();
     return _packProgressController.stream;
+  }
+
+  @override
+  Stream<AegonDownloadProgressEvent> get downloadProgressEvents {
+    _ensureHandlerRegistered();
+    return _downloadProgressController.stream;
   }
 
   Future<Object?> _handleNativeCall(MethodCall call) async {
@@ -61,6 +71,18 @@ class MethodChannelAegonPlatform extends AegonPlatform {
             requestId: _readString(map, 'requestId'),
             fraction: _readDouble(map, 'fraction'),
             stage: _readString(map, 'stage'),
+          ),
+        );
+      case AegonChannelContract.eventDownloadProgress:
+        final Map<Object?, Object?> map = _asMap(call.arguments, call.method);
+        _downloadProgressController.add(
+          AegonDownloadProgressEvent(
+            requestId: _readString(map, 'requestId'),
+            phase: _readDownloadPhase(map, 'phase'),
+            fileName: _readString(map, 'fileName'),
+            bytesDone: _readInt(map, 'bytesDone'),
+            totalBytes: _readInt(map, 'totalBytes'),
+            fraction: _readDouble(map, 'fraction'),
           ),
         );
     }
@@ -471,6 +493,71 @@ class MethodChannelAegonPlatform extends AegonPlatform {
     AegonChannelContract.methodCancelPack,
     <String, Object?>{'requestId': requestId},
   );
+
+  @override
+  Future<AegonModelSpec> recommendedModel() async {
+    final Map<Object?, Object?> map = _asMap(
+      await _invokeRequired<Object>(
+        AegonChannelContract.methodRecommendedModel,
+      ),
+      AegonChannelContract.methodRecommendedModel,
+    );
+    return _modelSpecFromMap(map);
+  }
+
+  @override
+  Future<AegonDownloadedModel> downloadModel({
+    required String requestId,
+    required AegonModelSpec spec,
+    bool includeDrafter = true,
+    bool wifiOnly = false,
+    String? modelDir,
+  }) async {
+    final Map<Object?, Object?> map = _asMap(
+      await _invokeRequired<Object>(
+        AegonChannelContract.methodDownloadModel,
+        <String, Object?>{
+          'requestId': requestId,
+          'spec': _modelSpecToMap(spec),
+          'includeDrafter': includeDrafter,
+          'wifiOnly': wifiOnly,
+          'modelDir': modelDir,
+        },
+      ),
+      AegonChannelContract.methodDownloadModel,
+    );
+    return AegonDownloadedModel(
+      modelPath: _readString(map, 'modelPath'),
+      drafterDir: _readOptionalString(map, 'drafterDir'),
+    );
+  }
+
+  @override
+  Future<bool> cancelDownload(String requestId) => _invokeRequired<bool>(
+    AegonChannelContract.methodCancelDownload,
+    <String, Object?>{'requestId': requestId},
+  );
+
+  @override
+  Future<bool> isModelDownloaded(
+    AegonModelSpec spec, {
+    bool includeDrafter = true,
+    String? modelDir,
+  }) => _invokeRequired<bool>(
+    AegonChannelContract.methodIsModelDownloaded,
+    <String, Object?>{
+      'spec': _modelSpecToMap(spec),
+      'includeDrafter': includeDrafter,
+      'modelDir': modelDir,
+    },
+  );
+
+  @override
+  Future<bool> deleteDownloadedModel(AegonModelSpec spec, {String? modelDir}) =>
+      _invokeRequired<bool>(
+        AegonChannelContract.methodDeleteDownloadedModel,
+        <String, Object?>{'spec': _modelSpecToMap(spec), 'modelDir': modelDir},
+      );
 }
 
 Map<Object?, Object?> _asMap(Object? value, String source) {
@@ -490,6 +577,121 @@ String _readString(Map<Object?, Object?> map, String key) {
   }
   throw AegonException(AegonErrorCode.internal, 'Expected String for $key');
 }
+
+String? _readOptionalString(Map<Object?, Object?> map, String key) {
+  final Object? value = map[key];
+  if (value == null) {
+    return null;
+  }
+  if (value is String) {
+    return value;
+  }
+  throw AegonException(
+    AegonErrorCode.internal,
+    'Expected String or null for $key',
+  );
+}
+
+AegonDownloadPhase _readDownloadPhase(Map<Object?, Object?> map, String key) {
+  final String raw = _readString(map, key);
+  try {
+    return AegonDownloadPhase.fromWireName(raw);
+  } on FormatException catch (error) {
+    throw AegonException(AegonErrorCode.internal, error.message);
+  }
+}
+
+Map<String, Object?> _modelSpecToMap(AegonModelSpec spec) {
+  final AegonDrafterSpec? drafter = spec.drafter;
+  return <String, Object?>{
+    'id': spec.id,
+    'name': spec.name,
+    'family': spec.family,
+    'repo': spec.repo,
+    'fileName': spec.fileName,
+    'url': spec.url,
+    'sizeBytes': spec.sizeBytes,
+    'sha256': spec.sha256,
+    'quant': spec.quant,
+    'archId': spec.archId,
+    'minRamGb': spec.minRamGb,
+    'defaultMaxCtx': spec.defaultMaxCtx,
+    'hasVision': spec.hasVision,
+    'isMoE': spec.isMoE,
+    'vulkanOnly': spec.vulkanOnly,
+    'supportsLoops': spec.supportsLoops,
+    'tier': spec.tier,
+    'published': spec.published,
+    'drafter': drafter == null
+        ? null
+        : <String, Object?>{
+            'kind': drafter.kind,
+            'dirName': drafter.dirName,
+            'files': <Map<String, Object?>>[
+              for (final AegonDrafterFile file in drafter.files)
+                <String, Object?>{
+                  'name': file.name,
+                  'url': file.url,
+                  'sizeBytes': file.sizeBytes,
+                  'sha256': file.sha256,
+                },
+            ],
+          },
+  };
+}
+
+AegonModelSpec _modelSpecFromMap(Map<Object?, Object?> map) {
+  final Object? rawDrafter = map['drafter'];
+  AegonDrafterSpec? drafter;
+  if (rawDrafter != null) {
+    final Map<Object?, Object?> drafterMap = _asMap(rawDrafter, 'drafter');
+    final Object? rawFiles = drafterMap['files'];
+    if (rawFiles is! List<Object?>) {
+      throw const AegonException(
+        AegonErrorCode.internal,
+        'Expected List for drafter.files',
+      );
+    }
+    final List<AegonDrafterFile> files = <AegonDrafterFile>[
+      for (int i = 0; i < rawFiles.length; i++)
+        _drafterFileFromMap(_asMap(rawFiles[i], 'drafter.files[$i]')),
+    ];
+    drafter = AegonDrafterSpec(
+      kind: _readString(drafterMap, 'kind'),
+      dirName: _readString(drafterMap, 'dirName'),
+      files: files,
+    );
+  }
+  return AegonModelSpec(
+    id: _readString(map, 'id'),
+    name: _readString(map, 'name'),
+    family: _readString(map, 'family'),
+    repo: _readString(map, 'repo'),
+    fileName: _readString(map, 'fileName'),
+    url: _readString(map, 'url'),
+    sizeBytes: _readInt(map, 'sizeBytes'),
+    sha256: _readString(map, 'sha256'),
+    quant: _readString(map, 'quant'),
+    archId: _readInt(map, 'archId'),
+    minRamGb: _readInt(map, 'minRamGb'),
+    defaultMaxCtx: _readInt(map, 'defaultMaxCtx'),
+    hasVision: _readBool(map, 'hasVision'),
+    isMoE: _readBool(map, 'isMoE'),
+    vulkanOnly: _readBool(map, 'vulkanOnly'),
+    supportsLoops: _readBool(map, 'supportsLoops'),
+    tier: _readString(map, 'tier'),
+    published: _readBool(map, 'published'),
+    drafter: drafter,
+  );
+}
+
+AegonDrafterFile _drafterFileFromMap(Map<Object?, Object?> map) =>
+    AegonDrafterFile(
+      name: _readString(map, 'name'),
+      url: _readString(map, 'url'),
+      sizeBytes: _readInt(map, 'sizeBytes'),
+      sha256: _readString(map, 'sha256'),
+    );
 
 int _readInt(Map<Object?, Object?> map, String key) {
   final Object? value = map[key];

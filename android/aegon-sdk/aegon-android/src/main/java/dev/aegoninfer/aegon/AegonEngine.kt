@@ -1,5 +1,6 @@
 package dev.aegoninfer.aegon
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.util.Log
@@ -97,6 +98,25 @@ public class AegonEngine internal constructor(
                 dspDir = dspDir,
                 cacheDir = appContext.cacheDir,
                 native = JniAegonNativeBridge,
+            )
+        }
+
+        /** Returns `true` when this device reports arm64-v8a support and a Hexagon v75 SoC (`SM8650*`). */
+        @JvmStatic
+        public fun isHexagonAvailable(): Boolean = HexagonSupport.isHexagonAvailable()
+
+        /**
+         * Returns the strongest published model that comfortably fits the device RAM and backend.
+         * Uses `ActivityManager.MemoryInfo.totalMem` and [isHexagonAvailable].
+         */
+        @JvmStatic
+        public fun recommendedModel(context: Context): AegonModelSpec {
+            val appContext = context.applicationContext ?: context
+            val memoryInfo = ActivityManager.MemoryInfo()
+            appContext.getSystemService(ActivityManager::class.java)?.getMemoryInfo(memoryInfo)
+            return AegonCatalog.recommendedModel(
+                totalRamBytes = memoryInfo.totalMem,
+                hasHexagon = isHexagonAvailable(),
             )
         }
 

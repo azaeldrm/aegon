@@ -590,7 +590,13 @@ class Contracts(PolicyTest):
             FLUTTER_CHAT,
             b"enum AegonChatTemplate {\n"
             b"  auto, gemma4, qwen35, qwen4, lfm3, minicpm5, granite4, dory2, chatml,\n"
-            b"}\n",
+            b"}\n"
+            b"String _assistantThinkingSuffix(AegonChatTemplate family, bool enableThinking) => switch (family) {\n"
+            b"  AegonChatTemplate.qwen35 || AegonChatTemplate.minicpm5 => enableThinking ? '<think>\\n' : '<think>\\n\\n</think>\\n\\n',\n"
+            b"  AegonChatTemplate.qwen4 || AegonChatTemplate.lfm3 => enableThinking ? '<think>' : '<think></think>',\n"
+            b"  AegonChatTemplate.granite4 || AegonChatTemplate.dory2 => enableThinking ? '<think>\\n' : '<think></think>',\n"
+            b"  AegonChatTemplate.gemma4 || AegonChatTemplate.chatml || AegonChatTemplate.auto => '',\n"
+            b"};\n",
         ),
     )
 
@@ -645,6 +651,24 @@ class Contracts(PolicyTest):
             both_missing[self.FLUTTER_KT_CONTRACT].decode().replace('  const val ERROR_IO = "ERR_IO"\n', "").encode()
         )
         self.assertCaught("binding-mirrors", both_missing, "ERR_IO")
+        for name in ("ModelFileDownloader.kt", "HexagonSupport.kt"):
+            sdk_path = f"{self.SDK}{self.KOTLIN}{name}"
+            expo_path = f"bindings/expo-aegon/android/src/main/java/expo/modules/aegon/{name}"
+            sdk_src = self.real.read(sdk_path)
+            expo_body = sdk_src.replace(
+                "package dev.aegoninfer.aegon", "package expo.modules.aegon", 1
+            ).replace("\n    ", "\n  ")
+            mirror_ok = {expo_path: expo_body.encode()}
+            self.assertEqual(
+                [v for v in self.violations("binding-mirrors", mirror_ok) if name in v],
+                [],
+            )
+            self.assertCaught("binding-mirrors", {expo_path: None}, f"{expo_path}: missing mirror")
+            self.assertCaught(
+                "binding-mirrors",
+                {expo_path: (expo_body + "\ninternal val drift = 1\n").encode()},
+                f"{expo_path}: differs from {sdk_path}",
+            )
 
     def test_jni(self):
         sdk, expo = self.SDK + "src/main/cpp/aegon_jni.cpp", self.EXPO + "android/src/main/cpp/aegon_jni.cpp"
@@ -701,6 +725,12 @@ class Contracts(PolicyTest):
         bad_chat = dict(self.FLUTTER_OVERLAY)
         bad_chat[self.FLUTTER_CHAT] = bad_chat[self.FLUTTER_CHAT].decode().replace("granite4, ", "").encode()
         self.assertCaught("aegon-format", bad_chat, "template families differ")
+        self.tampered("aegon-format", (
+            (self.SDK + self.KOTLIN + "AegonChatTemplate.kt", "    GRANITE4,\n", "", "template families differ"),
+            (self.SDK + self.KOTLIN + "AegonChatTemplate.kt", 'QWEN4, LFM3 ->\n                if (enableThinking) "<think>" else "<think></think>"', 'QWEN4, LFM3 ->\n                if (enableThinking) "<think>" else "<think>\\n</think>"', "thinking suffix for lfm3"),
+            ("crates/aegon-core/src/chat.rs", "    Dory2,\n", "", "ChatTemplate variants"),
+            ("crates/aegon-core/src/chat.rs", '(Self::Qwen4 | Self::Lfm3, true) => "<think>"', '(Self::Qwen4 | Self::Lfm3, true) => "<think>\\n"', "thinking suffix for Qwen4"),
+        ))
 
     def test_native_build(self):
         cmake, android = self.SDK + "src/main/cpp/CMakeLists.txt", "scripts/build-android.sh"

@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:aegon_flutter/aegon_flutter.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -72,7 +75,7 @@ void main() {
   });
 
   group('formatChatMessages', () {
-    test('formats Gemma 4 conversations identically to Kotlin and TS', () {
+    test('formats Gemma 4 conversations with official upstream rules', () {
       const List<AegonChatMessage> messages = <AegonChatMessage>[
         AegonChatMessage.system('Be concise.'),
         AegonChatMessage.user('Hi'),
@@ -95,6 +98,7 @@ void main() {
           template: AegonChatTemplate.gemma4,
           enableThinking: true,
         ),
+        '<|turn>system\n<|think|>\n<turn|>\n'
         '<|turn>user\nPing<turn|>\n<|turn>model\n',
       );
       expect(
@@ -114,7 +118,7 @@ void main() {
         formatChatMessages(qwen35Messages, modelPath: 'Qwen3.5-2B-Q4_K_M.gguf'),
         '<|im_start|>system\nYou are helpful.<|im_end|>\n'
         '<|im_start|>user\nWhat is 2+2?<|im_end|>\n'
-        '<|im_start|>assistant\n<think>\n</think>\n',
+        '<|im_start|>assistant\n<think>\n\n</think>\n\n',
       );
       expect(
         formatChatMessages(
@@ -124,7 +128,7 @@ void main() {
         ),
         '<|im_start|>system\nYou are helpful.<|im_end|>\n'
         '<|im_start|>user\nWhat is 2+2?<|im_end|>\n'
-        '<|im_start|>assistant\n',
+        '<|im_start|>assistant\n<think>\n',
       );
 
       const List<AegonChatMessage> qwen4Messages = <AegonChatMessage>[
@@ -137,10 +141,11 @@ void main() {
           qwen4Messages,
           modelPath: 'Qwen4-35B-A3B-Q2_G32.aegon',
         ),
+        '<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n'
         '<|im_start|>user\nHello<|im_end|>\n'
-        '<|im_start|>assistant\nHi there<|im_end|>\n'
+        '<|im_start|>assistant\n<think></think>Hi there<|im_end|>\n'
         '<|im_start|>user\nExplain MoE<|im_end|>\n'
-        '<|im_start|>assistant\n<think>\n</think>\n',
+        '<|im_start|>assistant\n<think></think>',
       );
       expect(
         formatChatMessages(
@@ -148,73 +153,85 @@ void main() {
           template: AegonChatTemplate.qwen4,
           enableThinking: true,
         ),
+        '<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n'
         '<|im_start|>user\nHello<|im_end|>\n'
-        '<|im_start|>assistant\nHi there<|im_end|>\n'
+        '<|im_start|>assistant\n<think></think>Hi there<|im_end|>\n'
         '<|im_start|>user\nExplain MoE<|im_end|>\n'
-        '<|im_start|>assistant\n',
+        '<|im_start|>assistant\n<think>',
       );
     });
 
-    test('formats LFM3, MiniCPM5, Granite 4, and ChatML with thinking flags', () {
-      const List<AegonChatMessage> msgs = <AegonChatMessage>[
-        AegonChatMessage.user('Hello'),
-      ];
-      expect(
-        formatChatMessages(msgs, modelPath: 'LFM3-1.7B-q4.aegon'),
-        '<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>',
-      );
-      expect(
-        formatChatMessages(
-          msgs,
-          modelPath: 'LFM3-1.7B-q4.aegon',
-          enableThinking: true,
-        ),
-        '<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>',
-      );
-      expect(
-        formatChatMessages(msgs, modelPath: 'MiniCPM5-2B-q4.aegon'),
-        '<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
-      );
-      expect(
-        formatChatMessages(
-          msgs,
-          modelPath: 'MiniCPM5-2B-q4.aegon',
-          enableThinking: true,
-        ),
-        '<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n',
-      );
-      expect(
-        formatChatMessages(msgs, modelPath: 'granite-4.2-8b-q4.aegon'),
-        '<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>',
-      );
-      expect(
-        formatChatMessages(
-          msgs,
-          template: AegonChatTemplate.granite4,
-          enableThinking: true,
-        ),
-        '<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n',
-      );
-      expect(
-        formatChatMessages(const <AegonChatMessage>[
-          AegonChatMessage.system('Stay brief.'),
-          AegonChatMessage.user('Ping'),
-        ], template: AegonChatTemplate.chatml),
-        '<|im_start|>system\nStay brief.<|im_end|>\n'
-        '<|im_start|>user\nPing<|im_end|>\n'
-        '<|im_start|>assistant\n',
-      );
-      expect(
-        formatChatMessages(
-          const <AegonChatMessage>[AegonChatMessage.user('Ping')],
-          template: AegonChatTemplate.chatml,
-          enableThinking: true,
-        ),
-        '<|im_start|>user\nPing<|im_end|>\n<|im_start|>assistant\n',
-      );
-    });
+    test(
+      'formats LFM3, MiniCPM5, Granite 4, and ChatML with thinking flags',
+      () {
+        const List<AegonChatMessage> msgs = <AegonChatMessage>[
+          AegonChatMessage.user('Hello'),
+        ];
+        expect(
+          formatChatMessages(msgs, modelPath: 'LFM3-1.7B-q4.aegon'),
+          '<|startoftext|><|im_start|>user\nHello<|im_end|>\n'
+          '<|im_start|>assistant\n<think></think>',
+        );
+        expect(
+          formatChatMessages(
+            msgs,
+            modelPath: 'LFM3-1.7B-q4.aegon',
+            enableThinking: true,
+          ),
+          '<|startoftext|><|im_start|>user\nHello<|im_end|>\n'
+          '<|im_start|>assistant\n<think>',
+        );
+        expect(
+          formatChatMessages(msgs, modelPath: 'MiniCPM5-2B-q4.aegon'),
+          '<|im_start|>user\nHello<|im_end|>\n'
+          '<|im_start|>assistant\n<think>\n\n</think>\n\n',
+        );
+        expect(
+          formatChatMessages(
+            msgs,
+            modelPath: 'MiniCPM5-2B-q4.aegon',
+            enableThinking: true,
+          ),
+          '<|im_start|>user\nHello<|im_end|>\n'
+          '<|im_start|>assistant\n<think>\n',
+        );
+        expect(
+          formatChatMessages(msgs, modelPath: 'granite-4.2-8b-q4.aegon'),
+          '<|im_start|>system\n<|im_end|>\n'
+          '<|im_start|>user\nHello<|im_end|>\n'
+          '<|im_start|>assistant\n<think></think>',
+        );
+        expect(
+          formatChatMessages(
+            msgs,
+            template: AegonChatTemplate.granite4,
+            enableThinking: true,
+          ),
+          '<|im_start|>system\n<|im_end|>\n'
+          '<|im_start|>user\nHello<|im_end|>\n'
+          '<|im_start|>assistant\n<think>\n',
+        );
+        expect(
+          formatChatMessages(const <AegonChatMessage>[
+            AegonChatMessage.system('Stay brief.'),
+            AegonChatMessage.user('Ping'),
+          ], template: AegonChatTemplate.chatml),
+          '<|im_start|>system\nStay brief.<|im_end|>\n'
+          '<|im_start|>user\nPing<|im_end|>\n'
+          '<|im_start|>assistant\n',
+        );
+        expect(
+          formatChatMessages(
+            const <AegonChatMessage>[AegonChatMessage.user('Ping')],
+            template: AegonChatTemplate.chatml,
+            enableThinking: true,
+          ),
+          '<|im_start|>user\nPing<|im_end|>\n<|im_start|>assistant\n',
+        );
+      },
+    );
 
-    test('formats Dory2 single-turn, multi-turn, and edge cases matching TS', () {
+    test('formats Dory2 single-turn, multi-turn, and edge cases', () {
       expect(
         formatChatMessages(const <AegonChatMessage>[
           AegonChatMessage.user('Hello'),
@@ -338,7 +355,7 @@ void main() {
         ], template: AegonChatTemplate.dory2),
         '<|im_start|>system\n<|im_end|>\n'
         '<|im_start|>user\nQ1<|im_end|>\n'
-        '<|im_start|>assistant\n<think></think>ok<|im_end|>\n'
+        '<|im_start|>assistant\n<think></think>ok\uFEFF<|im_end|>\n'
         '<|im_start|>user\nQ2<|im_end|>\n'
         '<|im_start|>assistant\n<think></think>',
       );
@@ -350,7 +367,7 @@ void main() {
         ], template: AegonChatTemplate.dory2),
         '<|im_start|>system\n<|im_end|>\n'
         '<|im_start|>user\nQ1<|im_end|>\n'
-        '<|im_start|>assistant\n<think></think>ok\u0085<|im_end|>\n'
+        '<|im_start|>assistant\n<think></think>ok<|im_end|>\n'
         '<|im_start|>user\nQ2<|im_end|>\n'
         '<|im_start|>assistant\n<think></think>',
       );
@@ -379,7 +396,7 @@ void main() {
           imageCount: 1,
         ),
         '<|im_end|>\n<|im_start|>user\n${aegonImageMarker}Look at this<|im_end|>\n'
-        '<|im_start|>assistant\n<think>\n</think>\n',
+        '<|im_start|>assistant\n<think>\n\n</think>\n\n',
       );
       expect(
         formatIncrementalChatTurn(
@@ -399,6 +416,118 @@ void main() {
       expect(
         () => formatIncrementalChatTurn('Bad', imageCount: -1),
         throwsArgumentError,
+      );
+    });
+
+    test('matches every shared vector in chat_template_vectors.json', () {
+      final File vectorsFile = File(
+        '../../../android/aegon-sdk/aegon-android/src/test/resources/'
+        'chat_template_vectors.json',
+      );
+      expect(vectorsFile.existsSync(), isTrue);
+      final List<dynamic> vectors =
+          jsonDecode(vectorsFile.readAsStringSync()) as List<dynamic>;
+      expect(vectors, isNotEmpty);
+
+      for (final dynamic raw in vectors) {
+        final Map<String, dynamic> entry = raw as Map<String, dynamic>;
+        final String name = entry['name'] as String;
+        final AegonChatTemplate template = AegonChatTemplate.fromName(
+          entry['template'] as String,
+        );
+        final List<dynamic> rawMessages = entry['messages'] as List<dynamic>;
+        final List<AegonChatMessage> messages = <AegonChatMessage>[
+          for (final dynamic msg in rawMessages)
+            AegonChatMessage(
+              role: AegonChatRole.values.byName(
+                (msg as Map<String, dynamic>)['role'] as String,
+              ),
+              content: msg['content'] as String,
+            ),
+        ];
+        final bool enableThinking = entry['enableThinking'] as bool;
+        final bool addGenerationPrompt = entry['addGenerationPrompt'] as bool;
+        final String expected = entry['expected'] as String;
+
+        expect(
+          formatChatMessages(
+            messages,
+            template: template,
+            enableThinking: enableThinking,
+            addGenerationPrompt: addGenerationPrompt,
+          ),
+          expected,
+          reason: name,
+        );
+      }
+    });
+
+    test('matches every shared vector in chat_followup_vectors.json', () {
+      final File vectorsFile = File(
+        '../../../android/aegon-sdk/aegon-android/src/test/resources/'
+        'chat_followup_vectors.json',
+      );
+      expect(vectorsFile.existsSync(), isTrue);
+      final List<dynamic> vectors =
+          jsonDecode(vectorsFile.readAsStringSync()) as List<dynamic>;
+      expect(vectors, isNotEmpty);
+
+      for (final dynamic raw in vectors) {
+        final Map<String, dynamic> entry = raw as Map<String, dynamic>;
+        final String name = entry['name'] as String;
+        final AegonChatTemplate template = AegonChatTemplate.fromName(
+          entry['template'] as String,
+        );
+        final bool enableThinking = entry['enableThinking'] as bool;
+        final String userMessage = entry['userMessage'] as String;
+        final String expected = entry['expected'] as String;
+
+        expect(
+          formatIncrementalChatTurn(
+            userMessage,
+            template: template,
+            enableThinking: enableThinking,
+          ),
+          expected,
+          reason: name,
+        );
+      }
+    });
+
+    test('picks template from model spec family and respects overrides', () {
+      final AegonModelSpec gemma = findModel('gemma-4-e2b')!;
+      final AegonModelSpec qwen = findModel('qwen3.5-2b')!;
+      const List<AegonChatMessage> msgs = <AegonChatMessage>[
+        AegonChatMessage.user('Hi'),
+      ];
+
+      expect(
+        formatChatMessages(msgs, model: gemma),
+        '<|turn>user\nHi<turn|>\n<|turn>model\n',
+      );
+      expect(
+        formatChatMessages(msgs, model: gemma, addGenerationPrompt: false),
+        '<|turn>user\nHi<turn|>\n',
+      );
+      expect(
+        formatChatMessages(msgs, model: qwen),
+        formatChatMessages(msgs, template: AegonChatTemplate.qwen35),
+      );
+      expect(
+        formatChatMessages(msgs, model: qwen, addGenerationPrompt: false),
+        formatChatMessages(
+          msgs,
+          template: AegonChatTemplate.qwen35,
+          addGenerationPrompt: false,
+        ),
+      );
+      expect(
+        formatChatMessages(
+          msgs,
+          model: qwen,
+          template: AegonChatTemplate.gemma4,
+        ),
+        '<|turn>user\nHi<turn|>\n<|turn>model\n',
       );
     });
   });

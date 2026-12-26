@@ -73,9 +73,54 @@ npm --prefix bindings/expo-aegon run build
 
 1. **Engine & JNI Libraries (`libaegon.so`, `libaegon_jni.so`):** Staged per requested ABI (`arm64-v8a`, `x86_64`) with 16 KB `PT_LOAD` page alignment and static C++ STL (`c++_static` + `-Wl,--exclude-libs,ALL`) so `expo-aegon` never conflicts with React Native's `libc++_shared.so`.
 2. **Hexagon ELF32 DSP Skeleton (`assets/dsp/libaegon_dsp_skel.so`):** Verified against `dsp/libaegon_dsp_skel.so.sha256` at Gradle time and staged under `assets/dsp/` (never `jniLibs/`) when `arm64-v8a` is enabled. `DspAssets.kt` extracts it at runtime into `context.filesDir/aegon_dsp/`.
-3. **FastRPC Native Library Declaration (`AndroidManifest.xml`):** Declares `<uses-native-library android:name="libcdsprpc.so" android:required="false" />` and `expo.useLegacyPackaging=true` via the config plugin. `libcdsprpc.so` is provided by the device and never bundled.
+3. **FastRPC Native Library Declaration (`AndroidManifest.xml`):** The library manifest declares `<uses-native-library android:name="libcdsprpc.so" android:required="false" />`, which Gradle merges into your app; the config plugin sets `expo.useLegacyPackaging=true`. `libcdsprpc.so` is provided by the device and never bundled.
 
 ## TypeScript API Usage
+
+### Quick Start (3 Steps)
+
+```ts
+import {
+  recommendedModel,
+  downloadModel,
+  createEngine,
+  loadModel,
+  createSession,
+  setDraftModel,
+  formatChatMessages,
+  generate,
+  destroySession,
+  freeModel,
+  destroyEngine,
+} from 'expo-aegon';
+
+const spec = recommendedModel();
+const { modelPath, drafterDir } = await downloadModel(spec, {
+  onProgress: ({ fraction, fileName }) => {
+    console.log(`${fileName}: ${Math.round(fraction * 100)}%`);
+  },
+});
+
+const engine = await createEngine();
+const model = await loadModel(engine, modelPath);
+const session = await createSession(model, { maxContextLen: spec.defaultMaxCtx });
+try {
+  if (drafterDir) {
+    await setDraftModel(session, drafterDir);
+  }
+  const prompt = formatChatMessages([{ role: 'user', content: 'Hello!' }], {
+    model: spec,
+  });
+  const result = await generate(session, prompt);
+  console.log(result.text);
+} finally {
+  await destroySession(session);
+  await freeModel(model);
+  await destroyEngine(engine);
+}
+```
+
+Passing `{ wifiOnly: true }` to `downloadModel()` requires `<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />` in your app's `AndroidManifest.xml`.
 
 ### Text Generation & Speculative Decoding
 
@@ -233,9 +278,12 @@ bindings/expo-aegon/
 │   └── sync-libs.sh
 ├── src/
 │   ├── AegonModule.ts
+│   ├── catalog.ts
 │   ├── chatTemplate.ts
 │   ├── murmurAdapter.ts
 │   └── index.ts
+├── test/
+│   └── expo-aegon.test.mjs
 └── android/
     ├── build.gradle
     ├── consumer-rules.pro
@@ -255,6 +303,8 @@ bindings/expo-aegon/
         └── java/expo/modules/aegon/
             ├── AegonNative.kt
             ├── DspAssets.kt
+            ├── HexagonSupport.kt
             ├── ImageDecoder.kt
+            ├── ModelFileDownloader.kt
             └── AegonModule.kt
 ```

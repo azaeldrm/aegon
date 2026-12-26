@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'catalog.dart';
 import 'platform.dart';
 import 'types.dart';
 
@@ -15,8 +16,64 @@ String _nextRequestId(String prefix) {
   return '${prefix}_${_isolateTag}_$_requestSeq';
 }
 
-/// Entry point for creating engines and packing `.aegon` archives.
+/// Entry point for creating engines, downloading models, and packing `.aegon` archives.
 abstract final class AegonFlutter {
+  /// Returns the strongest published model recommended for this device.
+  static Future<AegonModelSpec> recommendedModel() =>
+      AegonPlatform.instance.recommendedModel();
+
+  /// Downloads and verifies [spec] (and optionally its drafter) on device.
+  static AegonDownloadTask downloadModel(
+    AegonModelSpec spec, {
+    bool includeDrafter = true,
+    bool wifiOnly = false,
+    String? modelDir,
+  }) {
+    if (modelDir != null && modelDir.trim().isEmpty) {
+      throw ArgumentError.value(modelDir, 'modelDir', 'must not be blank');
+    }
+    final AegonPlatform platform = AegonPlatform.instance;
+    final String requestId = _nextRequestId('dl');
+    return AegonDownloadTask._(
+      platform: platform,
+      requestId: requestId,
+      spec: spec,
+      includeDrafter: includeDrafter,
+      wifiOnly: wifiOnly,
+      modelDir: modelDir,
+    );
+  }
+
+  /// Returns `true` when [spec] (and its drafter if requested) is verified on device.
+  static Future<bool> isModelDownloaded(
+    AegonModelSpec spec, {
+    bool includeDrafter = true,
+    String? modelDir,
+  }) {
+    if (modelDir != null && modelDir.trim().isEmpty) {
+      throw ArgumentError.value(modelDir, 'modelDir', 'must not be blank');
+    }
+    return AegonPlatform.instance.isModelDownloaded(
+      spec,
+      includeDrafter: includeDrafter,
+      modelDir: modelDir,
+    );
+  }
+
+  /// Deletes [spec], its drafter, markers, and partial files from device storage.
+  static Future<bool> deleteDownloadedModel(
+    AegonModelSpec spec, {
+    String? modelDir,
+  }) {
+    if (modelDir != null && modelDir.trim().isEmpty) {
+      throw ArgumentError.value(modelDir, 'modelDir', 'must not be blank');
+    }
+    return AegonPlatform.instance.deleteDownloadedModel(
+      spec,
+      modelDir: modelDir,
+    );
+  }
+
   /// Creates an [AegonEngine] configured with [options].
   static Future<AegonEngine> createEngine([AegonEngineOptions? options]) async {
     final AegonPlatform platform = AegonPlatform.instance;
@@ -145,6 +202,79 @@ final class AegonPackTask {
         outputPath: outputPath,
         profile: profile,
         visionGgufPath: visionGgufPath,
+      );
+    } finally {
+      _finished = true;
+      unawaited(sub.cancel());
+      if (!_progressController.isClosed) {
+        unawaited(_progressController.close());
+      }
+    }
+  }
+}
+
+/// Handle to an active on-device model download operation.
+final class AegonDownloadTask {
+  AegonDownloadTask._({
+    required AegonPlatform platform,
+    required this.requestId,
+    required AegonModelSpec spec,
+    required bool includeDrafter,
+    required bool wifiOnly,
+    String? modelDir,
+  }) : _platform = platform {
+    _done = _run(
+      spec: spec,
+      includeDrafter: includeDrafter,
+      wifiOnly: wifiOnly,
+      modelDir: modelDir,
+    );
+    unawaited(_done.then((AegonDownloadedModel _) {}, onError: (Object _) {}));
+  }
+
+  final AegonPlatform _platform;
+  final StreamController<AegonDownloadProgressEvent> _progressController =
+      StreamController<AegonDownloadProgressEvent>.broadcast();
+  late final Future<AegonDownloadedModel> _done;
+  bool _finished = false;
+
+  /// Correlation ID for this download task.
+  final String requestId;
+
+  /// Broadcast stream of download progress events; closes when download ends.
+  Stream<AegonDownloadProgressEvent> get progress => _progressController.stream;
+
+  /// Completes with the verified file paths, or fails with [AegonException].
+  Future<AegonDownloadedModel> get done => _done;
+
+  /// Signals native cancellation; returns `true` if the task was cancelled.
+  Future<bool> cancel() {
+    if (_finished) {
+      return Future<bool>.value(false);
+    }
+    return _platform.cancelDownload(requestId);
+  }
+
+  Future<AegonDownloadedModel> _run({
+    required AegonModelSpec spec,
+    required bool includeDrafter,
+    required bool wifiOnly,
+    String? modelDir,
+  }) async {
+    final StreamSubscription<AegonDownloadProgressEvent> sub = _platform
+        .downloadProgressEvents
+        .listen((AegonDownloadProgressEvent event) {
+          if (event.requestId == requestId && !_progressController.isClosed) {
+            _progressController.add(event);
+          }
+        });
+    try {
+      return await _platform.downloadModel(
+        requestId: requestId,
+        spec: spec,
+        includeDrafter: includeDrafter,
+        wifiOnly: wifiOnly,
+        modelDir: modelDir,
       );
     } finally {
       _finished = true;

@@ -31,9 +31,15 @@ internal object AegonContract {
     const val METHOD_GET_VISION_STATS = "getVisionStats"
     const val METHOD_PACK_FILE = "packFile"
     const val METHOD_CANCEL_PACK = "cancelPack"
+    const val METHOD_RECOMMENDED_MODEL = "recommendedModel"
+    const val METHOD_DOWNLOAD_MODEL = "downloadModel"
+    const val METHOD_CANCEL_DOWNLOAD = "cancelDownload"
+    const val METHOD_IS_MODEL_DOWNLOADED = "isModelDownloaded"
+    const val METHOD_DELETE_DOWNLOADED_MODEL = "deleteDownloadedModel"
 
     const val EVENT_TOKEN = "onToken"
     const val EVENT_PACK_PROGRESS = "onPackProgress"
+    const val EVENT_DOWNLOAD_PROGRESS = "onDownloadProgress"
 
     const val ERROR_INVALID_ARG = "ERR_INVALID_ARG"
     const val ERROR_IO = "ERR_IO"

@@ -11,9 +11,12 @@ final class _FakeExamplePlatform extends AegonPlatform {
       StreamController<AegonTokenEvent>.broadcast(sync: true);
   final StreamController<AegonPackProgressEvent> packController =
       StreamController<AegonPackProgressEvent>.broadcast(sync: true);
+  final StreamController<AegonDownloadProgressEvent> downloadController =
+      StreamController<AegonDownloadProgressEvent>.broadcast(sync: true);
 
   final List<String> closedHandles = <String>[];
   final List<String> cancelledRequests = <String>[];
+  String? lastDraftModelDir;
   String? lastPrompt;
   Completer<AegonGenerationResult>? pendingGeneration;
   String? pendingRequestId;
@@ -25,6 +28,10 @@ final class _FakeExamplePlatform extends AegonPlatform {
   @override
   Stream<AegonPackProgressEvent> get packProgressEvents =>
       packController.stream;
+
+  @override
+  Stream<AegonDownloadProgressEvent> get downloadProgressEvents =>
+      downloadController.stream;
 
   @override
   Future<String> createEngine(AegonEngineOptions options) async => 'eng_1';
@@ -88,7 +95,9 @@ final class _FakeExamplePlatform extends AegonPlatform {
   }) async {}
 
   @override
-  Future<void> setDraftModel(String sessionId, String? path) async {}
+  Future<void> setDraftModel(String sessionId, String? path) async {
+    lastDraftModelDir = path;
+  }
 
   @override
   Future<void> setLoops(
@@ -231,9 +240,41 @@ final class _FakeExamplePlatform extends AegonPlatform {
   @override
   Future<bool> cancelPack(String requestId) async => false;
 
+  @override
+  Future<AegonModelSpec> recommendedModel() async => findModel('gemma-4-e2b')!;
+
+  @override
+  Future<AegonDownloadedModel> downloadModel({
+    required String requestId,
+    required AegonModelSpec spec,
+    bool includeDrafter = true,
+    bool wifiOnly = false,
+    String? modelDir,
+  }) async => AegonDownloadedModel(
+    modelPath: '/data/models/${spec.fileName}',
+    drafterDir: spec.drafter != null ? '/data/models/${spec.id}-drafter' : null,
+  );
+
+  @override
+  Future<bool> cancelDownload(String requestId) async => false;
+
+  @override
+  Future<bool> isModelDownloaded(
+    AegonModelSpec spec, {
+    bool includeDrafter = true,
+    String? modelDir,
+  }) async => true;
+
+  @override
+  Future<bool> deleteDownloadedModel(
+    AegonModelSpec spec, {
+    String? modelDir,
+  }) async => false;
+
   Future<void> dispose() async {
     await tokenController.close();
     await packController.close();
+    await downloadController.close();
   }
 }
 
@@ -255,13 +296,13 @@ void main() {
   ) async {
     await tester.pumpWidget(const AegonExampleApp());
 
-    await tester.enterText(
-      find.byKey(const Key('modelPathField')),
-      '/data/models/gemma-4-E2B-it-q4.aegon',
-    );
     await tester.tap(find.byKey(const Key('loadButton')));
     await tester.pumpAndSettle();
-    expect(find.text('Model loaded'), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.byKey(const Key('statusText'))).data,
+      'Model loaded: Gemma 4 E2B',
+    );
+    expect(fake.lastDraftModelDir, '/data/models/gemma-4-e2b-drafter');
 
     await tester.enterText(find.byKey(const Key('promptField')), 'Hi');
     await tester.tap(find.byKey(const Key('sendButton')));

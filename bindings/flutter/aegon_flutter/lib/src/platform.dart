@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import 'catalog.dart';
 import 'method_channel_platform.dart';
 import 'types.dart';
 
@@ -19,6 +20,9 @@ abstract class AegonPlatform {
 
   /// Stream of progress events emitted by native model packing calls.
   Stream<AegonPackProgressEvent> get packProgressEvents;
+
+  /// Stream of progress events emitted by native model download calls.
+  Stream<AegonDownloadProgressEvent> get downloadProgressEvents;
 
   /// Creates an engine and returns its native handle ID.
   Future<String> createEngine(AegonEngineOptions options);
@@ -134,4 +138,29 @@ abstract class AegonPlatform {
 
   /// Cancels an active packing task matching [requestId].
   Future<bool> cancelPack(String requestId);
+
+  /// Returns the strongest published model recommended for this device.
+  Future<AegonModelSpec> recommendedModel();
+
+  /// Downloads and verifies [spec] (and optionally its drafter) on device.
+  Future<AegonDownloadedModel> downloadModel({
+    required String requestId,
+    required AegonModelSpec spec,
+    bool includeDrafter = true,
+    bool wifiOnly = false,
+    String? modelDir,
+  });
+
+  /// Cancels an active download task matching [requestId].
+  Future<bool> cancelDownload(String requestId);
+
+  /// Returns whether [spec] (and its drafter if requested) is verified on device.
+  Future<bool> isModelDownloaded(
+    AegonModelSpec spec, {
+    bool includeDrafter = true,
+    String? modelDir,
+  });
+
+  /// Deletes [spec], its drafter, markers, and partial files from device storage.
+  Future<bool> deleteDownloadedModel(AegonModelSpec spec, {String? modelDir});
 }

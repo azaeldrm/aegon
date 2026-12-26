@@ -5,38 +5,40 @@ const AEGON_GRADLE_PROPERTIES = {
 };
 
 function setGradleProperties(items) {
-  return [
-    ...items.filter(
-      (item) => item.type !== 'property' || !(item.key in AEGON_GRADLE_PROPERTIES)
-    ),
-    ...Object.entries(AEGON_GRADLE_PROPERTIES).map(([key, value]) => ({
-      type: 'property',
-      key,
-      value,
-    })),
-  ];
+  const kept = [];
+  const written = new Set();
+  for (const item of items) {
+    if (item.type !== 'property' || !(item.key in AEGON_GRADLE_PROPERTIES)) {
+      kept.push(item);
+    } else if (!written.has(item.key)) {
+      written.add(item.key);
+      kept.push({ ...item, value: AEGON_GRADLE_PROPERTIES[item.key] });
+    }
+  }
+  for (const [key, value] of Object.entries(AEGON_GRADLE_PROPERTIES)) {
+    if (!written.has(key)) {
+      kept.push({ type: 'property', key, value });
+    }
+  }
+  return kept;
 }
 
-function ensureFastRpcNativeLibrary(manifest) {
+function dropDuplicateFastRpcNativeLibrary(manifest) {
   const application = manifest?.manifest?.application?.[0];
-  if (!application) {
+  const libs = application?.['uses-native-library'];
+  if (!Array.isArray(libs)) {
     return manifest;
   }
-  const libs = Array.isArray(application['uses-native-library'])
-    ? application['uses-native-library']
-    : [];
-  const hasCdsprpc = libs.some(
-    (entry) => entry?.$?.['android:name'] === 'libcdsprpc.so'
+  const kept = libs.filter(
+    (entry) =>
+      entry?.$?.['android:name'] !== 'libcdsprpc.so' ||
+      entry.$['android:required'] !== 'false'
   );
-  if (!hasCdsprpc) {
-    libs.push({
-      $: {
-        'android:name': 'libcdsprpc.so',
-        'android:required': 'false',
-      },
-    });
+  if (kept.length > 0) {
+    application['uses-native-library'] = kept;
+  } else {
+    delete application['uses-native-library'];
   }
-  application['uses-native-library'] = libs;
   return manifest;
 }
 
@@ -46,11 +48,11 @@ module.exports = function withAegonAndroid(config) {
     return c;
   });
   next = withAndroidManifest(next, (c) => {
-    c.modResults = ensureFastRpcNativeLibrary(c.modResults);
+    c.modResults = dropDuplicateFastRpcNativeLibrary(c.modResults);
     return c;
   });
   return next;
 };
 
 module.exports.setGradleProperties = setGradleProperties;
-module.exports.ensureFastRpcNativeLibrary = ensureFastRpcNativeLibrary;
+module.exports.dropDuplicateFastRpcNativeLibrary = dropDuplicateFastRpcNativeLibrary;

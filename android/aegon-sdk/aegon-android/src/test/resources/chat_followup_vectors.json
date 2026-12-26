@@ -1,0 +1,114 @@
+[
+ {
+  "name": "gemma4/plain",
+  "template": "gemma4",
+  "enableThinking": false,
+  "userMessage": " Next \n",
+  "expected": "<turn|>\n<|turn>user\nNext<turn|>\n<|turn>model\n"
+ },
+ {
+  "name": "gemma4/think",
+  "template": "gemma4",
+  "enableThinking": true,
+  "userMessage": " Next \n",
+  "expected": "<turn|>\n<|turn>user\nNext<turn|>\n<|turn>model\n"
+ },
+ {
+  "name": "qwen35/plain",
+  "template": "qwen35",
+  "enableThinking": false,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "qwen35/think",
+  "template": "qwen35",
+  "enableThinking": true,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "qwen4/plain",
+  "template": "qwen4",
+  "enableThinking": false,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "qwen4/think",
+  "template": "qwen4",
+  "enableThinking": true,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "lfm3/plain",
+  "template": "lfm3",
+  "enableThinking": false,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "lfm3/think",
+  "template": "lfm3",
+  "enableThinking": true,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "minicpm5/plain",
+  "template": "minicpm5",
+  "enableThinking": false,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "minicpm5/think",
+  "template": "minicpm5",
+  "enableThinking": true,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "granite4/plain",
+  "template": "granite4",
+  "enableThinking": false,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "granite4/think",
+  "template": "granite4",
+  "enableThinking": true,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "dory2/plain",
+  "template": "dory2",
+  "enableThinking": false,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "dory2/think",
+  "template": "dory2",
+  "enableThinking": true,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "chatml/plain",
+  "template": "chatml",
+  "enableThinking": false,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "chatml/think",
+  "template": "chatml",
+  "enableThinking": true,
+  "userMessage": " Next \n",
+  "expected": "<|im_end|>\n<|im_start|>user\n Next \n<|im_end|>\n<|im_start|>assistant\n"
+ }
+]
