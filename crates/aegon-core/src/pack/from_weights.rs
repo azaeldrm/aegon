@@ -1,5 +1,86 @@
 use super::*;
 
+fn qwen35_ssm_v_head_perm(n_k: usize, n_v: usize) -> Result<Option<Vec<usize>>, PackError> {
+    if n_k == 0 || n_v == 0 || !n_v.is_multiple_of(n_k) {
+        return Err(PackError::Format(format!(
+            "invalid SSM head counts n_k={n_k}, n_v={n_v}"
+        )));
+    }
+    if n_v == n_k {
+        return Ok(None);
+    }
+    let ratio = n_v / n_k;
+    let mut perm = Vec::with_capacity(n_v);
+    for sub in 0..ratio {
+        for k in 0..n_k {
+            perm.push(k * ratio + sub);
+        }
+    }
+    Ok(Some(perm))
+}
+
+fn load_hinv_chol_head_permuted(
+    th: &TrunkHessDir,
+    path: &Path,
+    cols: usize,
+    head_dim: usize,
+    perm: Option<&[usize]>,
+    had_log2: u32,
+    damp_ratio: f64,
+    num_threads: usize,
+) -> Result<Vec<f32>, PackError> {
+    let Some(perm) = perm else {
+        return th
+            .load_hinv_chol(path, cols, had_log2, damp_ratio, num_threads)
+            .map_err(PackError::Format);
+    };
+    if perm.len() * head_dim != cols {
+        return Err(PackError::Format(format!(
+            "head permutation length {} * head_dim {head_dim} != cols {cols}",
+            perm.len()
+        )));
+    }
+    let h_src = crate::gptq::load_triu_f64_hessian(path, cols).map_err(PackError::Format)?;
+    let mut h_perm = vec![0.0f64; cols * cols];
+    for (dst_hi, &src_hi) in perm.iter().enumerate() {
+        let d_r0 = dst_hi * head_dim;
+        let s_r0 = src_hi * head_dim;
+        for r in 0..head_dim {
+            let d_row = (d_r0 + r) * cols;
+            let s_row = (s_r0 + r) * cols;
+            for (dst_hj, &src_hj) in perm.iter().enumerate() {
+                let d_c0 = dst_hj * head_dim;
+                let s_c0 = src_hj * head_dim;
+                h_perm[d_row + d_c0..d_row + d_c0 + head_dim]
+                    .copy_from_slice(&h_src[s_row + s_c0..s_row + s_c0 + head_dim]);
+            }
+        }
+    }
+    drop(h_src);
+    if had_log2 > 0 {
+        crate::gptq::rotate_hessian_fwht_f64(&mut h_perm, cols, had_log2)
+            .map_err(PackError::Format)?;
+    }
+    let (u, mult) =
+        crate::gptq::try_compute_hinv_chol_parallel(&h_perm, cols, damp_ratio, num_threads)
+            .map_err(|reason| {
+                PackError::Format(format!(
+                    "trunk Hessian '{}' cannot be factorized: {reason}",
+                    path.display()
+                ))
+            })?;
+    if mult > 1.0 {
+        eprintln!(
+            "WARNING: trunk Hessian '{}' required escalated damping {:.4} ({:.0}x base {:.4})",
+            path.display(),
+            damp_ratio * mult,
+            mult,
+            damp_ratio
+        );
+    }
+    Ok(u)
+}
+
 pub(super) fn pack_from_gguf(
     gguf_path: &Path,
     vision: Option<&VisionWeights>,
@@ -33,11 +114,46 @@ pub(super) fn pack_from_weight_source(
 ) -> Result<PackSummary, PackError> {
     let t0 = Instant::now();
     let profile = opts.profile;
-    if opts.trunk_gptq || opts.trunk_had_log2 > 0 || opts.copy_experts_from.is_some() {
+    let arch = w.arch();
+    if opts.copy_experts_from.is_some() {
         return Err(PackError::InvalidArg(
-            "--trunk-gptq, --trunk-hadamard-block, and --copy-experts-from are only supported for HF GqaDense/MiniCPM5-MoE models"
-                .into(),
+            "--copy-experts-from is only supported for HF GqaDense/MiniCPM5-MoE models".into(),
         ));
+    }
+    if opts.trunk_had_log2 > 0 && !opts.trunk_gptq {
+        return Err(PackError::InvalidArg(
+            "--trunk-hadamard-block requires --trunk-gptq".into(),
+        ));
+    }
+    if opts.trunk_gptq {
+        if !matches!(w, WeightSource::HfSafetensors(_)) {
+            return Err(PackError::InvalidArg(
+                "--trunk-gptq is not supported for GGUF inputs (use HF safetensors directory)"
+                    .into(),
+            ));
+        }
+        if arch != ModelArch::Qwen35 {
+            return Err(PackError::InvalidArg(format!(
+                "--trunk-gptq is only supported for HF Qwen3.5 in this path (got {arch:?})"
+            )));
+        }
+        if profile != PackProfile::Q4 {
+            return Err(PackError::InvalidArg(format!(
+                "--trunk-gptq for Qwen3.5 only supports --profile q4 (got --profile {})",
+                profile.as_str()
+            )));
+        }
+        if opts.calib_dir.is_none() {
+            return Err(PackError::InvalidArg(
+                "--trunk-gptq requires --calib <dir> containing trunk_hess/".into(),
+            ));
+        }
+        if !matches!(opts.trunk_had_log2, 0 | 6 | 7) {
+            return Err(PackError::InvalidArg(format!(
+                "unsupported --trunk-hadamard-block log2={} (expected 0, 6, or 7)",
+                opts.trunk_had_log2
+            )));
+        }
     }
     if profile == PackProfile::Bf16 {
         return Err(PackError::InvalidArg(
@@ -48,7 +164,6 @@ pub(super) fn pack_from_weight_source(
     let eff_had = opts.effective_had_log2();
     let verbose = opts.verbose_stderr;
 
-    let arch = w.arch();
     let tok = w.load_tokenizer().map_err(PackError::Format)?;
     let tok_bin = tok.to_bytes();
     let mut stats = PackStats::default();
@@ -85,9 +200,12 @@ pub(super) fn pack_from_weight_source(
 
     let tmp_path = tmp_path_for(out_path);
     let mut guard = TmpFileGuard::new(tmp_path.clone());
-    if opts.calib_dir.is_some() && arch != ModelArch::Qwen4Moe {
+    if opts.calib_dir.is_some()
+        && arch != ModelArch::Qwen4Moe
+        && !(arch == ModelArch::Qwen35 && opts.trunk_gptq)
+    {
         return Err(PackError::InvalidArg(format!(
-            "--calib is currently only supported for Qwen4Moe models (got {arch:?})"
+            "--calib without --trunk-gptq is only supported for Qwen4Moe models (got {arch:?})"
         )));
     }
     let mut calib_done_report: Option<CalibReport> = None;
@@ -263,6 +381,51 @@ pub(super) fn pack_from_weight_source(
                 }
                 None => None,
             };
+            let trunk_had = opts.trunk_had_log2;
+            let gptq_threads = pack_thread_count();
+            let has_full = (0..cfg.num_hidden_layers).any(|l| cfg.is_full_attention(l));
+            let has_linear = (0..cfg.num_hidden_layers).any(|l| !cfg.is_full_attention(l));
+            let trunk_hess: Option<TrunkHessDir> = if opts.trunk_gptq {
+                let dir = opts.calib_dir.as_deref().unwrap();
+                let th = TrunkHessDir::open(dir).map_err(PackError::Format)?;
+                th.meta
+                    .validate_arch("qwen35", cfg.num_hidden_layers, cfg.hidden_size)
+                    .map_err(PackError::Format)?;
+                if trunk_had > 0 {
+                    let blk = 1usize << trunk_had;
+                    let full_o_cols = cfg.num_attention_heads * cfg.head_dim;
+                    let ssm_o_cols = cfg.ssm_inner_size;
+                    if !cfg.hidden_size.is_multiple_of(blk)
+                        || !cfg.intermediate_size.is_multiple_of(blk)
+                        || (has_full && !full_o_cols.is_multiple_of(blk))
+                        || (has_linear && !ssm_o_cols.is_multiple_of(blk))
+                    {
+                        return Err(PackError::Format(format!(
+                            "--trunk-hadamard-block {blk} incompatible with Qwen3.5 trunk dims (hidden={}, inter={}, attn_o_cols={full_o_cols}, ssm_inner_size={ssm_o_cols})",
+                            cfg.hidden_size, cfg.intermediate_size
+                        )));
+                    }
+                }
+                if verbose {
+                    eprintln!(
+                        "Loaded Qwen3.5 trunk GPTQ Hessians from {} (format={}, tokens={}, had_block={}, damp={}, threads={})",
+                        th.dir.display(),
+                        th.meta.format,
+                        th.meta.tokens,
+                        if trunk_had > 0 { 1usize << trunk_had } else { 0 },
+                        GPTQ_DAMP_Q4_TRUNK,
+                        gptq_threads
+                    );
+                }
+                Some(th)
+            } else {
+                None
+            };
+            let ssm_v_perm: Option<Vec<usize>> = if trunk_hess.is_some() && has_linear {
+                qwen35_ssm_v_head_perm(cfg.ssm_num_k_heads, cfg.ssm_num_v_heads)?
+            } else {
+                None
+            };
             let mut est_total = est_gguf_rowpacked(&w, "token_embd.weight");
             if !cfg.tie_word_embeddings {
                 est_total += est_gguf_q4(&w, "output.weight");
@@ -305,7 +468,35 @@ pub(super) fn pack_from_weight_source(
                 tracker,
             )?;
             if !cfg.tie_word_embeddings {
-                let b = pack_gguf_q4_soa(&w, "output.weight", use_mse_q4, &mut writer, &mut stats)?;
+                let b = if let Some(ref th) = trunk_hess
+                    && th.lm_head_in_path().is_file()
+                {
+                    if verbose {
+                        eprintln!("Packing output.weight (Q4_G32 MSE + GPTQ, unrotated)...");
+                    }
+                    let lm_cols = w.matrix_shape("output.weight").map_err(PackError::Format)?.1;
+                    let u_lm = th
+                        .load_hinv_chol(
+                            &th.lm_head_in_path(),
+                            lm_cols,
+                            0,
+                            GPTQ_DAMP_Q4_TRUNK,
+                            gptq_threads,
+                        )
+                        .map_err(PackError::Format)?;
+                    pack_ws_matrix_gptq(
+                        &w,
+                        "output.weight",
+                        0,
+                        &u_lm,
+                        gptq_threads,
+                        false,
+                        &mut writer,
+                        &mut stats,
+                    )?
+                } else {
+                    pack_gguf_q4_soa(&w, "output.weight", use_mse_q4, &mut writer, &mut stats)?
+                };
                 tracker.advance(b, "Packing output.weight")?;
             }
             pack_gguf_f32(&w, "output_norm.weight", &mut writer, &mut stats)?;
@@ -328,20 +519,65 @@ pub(super) fn pack_from_weight_source(
                     let kc = w.matrix_shape(&kn).map_err(PackError::Format)?.1;
                     let vc = w.matrix_shape(&vn).map_err(PackError::Format)?.1;
                     let oc = w.matrix_shape(&on).map_err(PackError::Format)?.1;
-                    let qkv_had = profile.trunk_group_had_log2(eff_had, &[qc, kc, vc]);
-                    let o_had = profile.trunk_group_had_log2(eff_had, &[oc]);
-                    let qq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnQk, qc);
-                    let kq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnQk, kc);
-                    let vq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnVo, vc);
-                    let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnVo, oc);
-                    let b = pack_gguf_matrix_general(&w, &qn, qq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_matrix_general(&w, &kn, kq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_matrix_general(&w, &vn, vq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_matrix_general(&w, &on, oq, o_had, use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
+                    if let Some(ref th) = trunk_hess {
+                        let u_attn_in = th
+                            .load_hinv_chol(
+                                &th.attn_in_path(l),
+                                qc,
+                                trunk_had,
+                                GPTQ_DAMP_Q4_TRUNK,
+                                gptq_threads,
+                            )
+                            .map_err(PackError::Format)?;
+                        for name in [&qn, &kn, &vn] {
+                            let b = pack_ws_matrix_gptq(
+                                &w,
+                                name,
+                                trunk_had,
+                                &u_attn_in,
+                                gptq_threads,
+                                true,
+                                &mut writer,
+                                &mut stats,
+                            )?;
+                            tracker.advance(b, stage.clone())?;
+                        }
+                        let u_o_in = th
+                            .load_hinv_chol(
+                                &th.attn_o_in_path(l),
+                                oc,
+                                trunk_had,
+                                GPTQ_DAMP_Q4_TRUNK,
+                                gptq_threads,
+                            )
+                            .map_err(PackError::Format)?;
+                        let b = pack_ws_matrix_gptq(
+                            &w,
+                            &on,
+                            trunk_had,
+                            &u_o_in,
+                            gptq_threads,
+                            true,
+                            &mut writer,
+                            &mut stats,
+                        )?;
+                        tracker.advance(b, stage.clone())?;
+                    } else {
+                        let qkv_had = profile.trunk_group_had_log2(eff_had, &[qc, kc, vc]);
+                        let o_had = profile.trunk_group_had_log2(eff_had, &[oc]);
+                        let qq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnQk, qc);
+                        let kq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnQk, kc);
+                        let vq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnVo, vc);
+                        let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnVo, oc);
+                        let b = pack_gguf_matrix_general(&w, &qn, qq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &kn, kq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &vn, vq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &on, oq, o_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                    }
                     pack_gguf_f32(&w, &format!("{p}.attn_q_norm.weight"), &mut writer, &mut stats)?;
                     pack_gguf_f32(&w, &format!("{p}.attn_k_norm.weight"), &mut writer, &mut stats)?;
                 } else {
@@ -351,17 +587,63 @@ pub(super) fn pack_from_weight_source(
                     let qkvc = w.matrix_shape(&qkvn).map_err(PackError::Format)?.1;
                     let gc = w.matrix_shape(&gn).map_err(PackError::Format)?.1;
                     let oc = w.matrix_shape(&on).map_err(PackError::Format)?.1;
-                    let in_had = profile.trunk_group_had_log2(eff_had, &[qkvc, gc]);
-                    let out_had = profile.trunk_group_had_log2(eff_had, &[oc]);
-                    let qkvq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, qkvc);
-                    let gq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, gc);
-                    let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, oc);
-                    let b = pack_gguf_matrix_general(&w, &qkvn, qkvq, in_had, use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_matrix_general(&w, &gn, gq, in_had, use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_matrix_general(&w, &on, oq, out_had, use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
+                    if let Some(ref th) = trunk_hess {
+                        let u_attn_in = th
+                            .load_hinv_chol(
+                                &th.attn_in_path(l),
+                                qkvc,
+                                trunk_had,
+                                GPTQ_DAMP_Q4_TRUNK,
+                                gptq_threads,
+                            )
+                            .map_err(PackError::Format)?;
+                        for name in [&qkvn, &gn] {
+                            let b = pack_ws_matrix_gptq(
+                                &w,
+                                name,
+                                trunk_had,
+                                &u_attn_in,
+                                gptq_threads,
+                                true,
+                                &mut writer,
+                                &mut stats,
+                            )?;
+                            tracker.advance(b, stage.clone())?;
+                        }
+                        let u_o_in = load_hinv_chol_head_permuted(
+                            th,
+                            &th.attn_o_in_path(l),
+                            oc,
+                            cfg.ssm_v_head_dim(),
+                            ssm_v_perm.as_deref(),
+                            trunk_had,
+                            GPTQ_DAMP_Q4_TRUNK,
+                            gptq_threads,
+                        )?;
+                        let b = pack_ws_matrix_gptq(
+                            &w,
+                            &on,
+                            trunk_had,
+                            &u_o_in,
+                            gptq_threads,
+                            true,
+                            &mut writer,
+                            &mut stats,
+                        )?;
+                        tracker.advance(b, stage.clone())?;
+                    } else {
+                        let in_had = profile.trunk_group_had_log2(eff_had, &[qkvc, gc]);
+                        let out_had = profile.trunk_group_had_log2(eff_had, &[oc]);
+                        let qkvq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, qkvc);
+                        let gq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, gc);
+                        let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, oc);
+                        let b = pack_gguf_matrix_general(&w, &qkvn, qkvq, in_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &gn, gq, in_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &on, oq, out_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                    }
                     pack_gguf_f32(&w, &format!("{p}.ssm_alpha.weight"), &mut writer, &mut stats)?;
                     pack_gguf_f32(&w, &format!("{p}.ssm_beta.weight"), &mut writer, &mut stats)?;
                     pack_gguf_f32(&w, &format!("{p}.ssm_conv1d.weight"), &mut writer, &mut stats)?;
@@ -375,17 +657,62 @@ pub(super) fn pack_from_weight_source(
                 let gc = w.matrix_shape(&gn).map_err(PackError::Format)?.1;
                 let uc = w.matrix_shape(&un).map_err(PackError::Format)?.1;
                 let dc = w.matrix_shape(&dn).map_err(PackError::Format)?.1;
-                let gu_had = profile.trunk_group_had_log2(eff_had, &[gc, uc]);
-                let d_had = profile.trunk_group_had_log2(eff_had, &[dc]);
-                let gq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, gc);
-                let uq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, uc);
-                let dq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, dc);
-                let b = pack_gguf_matrix_general(&w, &gn, gq, gu_had, use_mse_q4, &mut writer, &mut stats)?;
-                tracker.advance(b, stage.clone())?;
-                let b = pack_gguf_matrix_general(&w, &un, uq, gu_had, use_mse_q4, &mut writer, &mut stats)?;
-                tracker.advance(b, stage.clone())?;
-                let b = pack_gguf_matrix_general(&w, &dn, dq, d_had, use_mse_q4, &mut writer, &mut stats)?;
-                tracker.advance(b, stage.clone())?;
+                if let Some(ref th) = trunk_hess {
+                    let u_mlp_in = th
+                        .load_hinv_chol(
+                            &th.mlp_in_path(l),
+                            gc,
+                            trunk_had,
+                            GPTQ_DAMP_Q4_TRUNK,
+                            gptq_threads,
+                        )
+                        .map_err(PackError::Format)?;
+                    for name in [&gn, &un] {
+                        let b = pack_ws_matrix_gptq(
+                            &w,
+                            name,
+                            trunk_had,
+                            &u_mlp_in,
+                            gptq_threads,
+                            true,
+                            &mut writer,
+                            &mut stats,
+                        )?;
+                        tracker.advance(b, stage.clone())?;
+                    }
+                    let u_down_in = th
+                        .load_hinv_chol(
+                            &th.mlp_down_in_path(l),
+                            dc,
+                            trunk_had,
+                            GPTQ_DAMP_Q4_TRUNK,
+                            gptq_threads,
+                        )
+                        .map_err(PackError::Format)?;
+                    let b = pack_ws_matrix_gptq(
+                        &w,
+                        &dn,
+                        trunk_had,
+                        &u_down_in,
+                        gptq_threads,
+                        true,
+                        &mut writer,
+                        &mut stats,
+                    )?;
+                    tracker.advance(b, stage.clone())?;
+                } else {
+                    let gu_had = profile.trunk_group_had_log2(eff_had, &[gc, uc]);
+                    let d_had = profile.trunk_group_had_log2(eff_had, &[dc]);
+                    let gq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, gc);
+                    let uq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, uc);
+                    let dq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, dc);
+                    let b = pack_gguf_matrix_general(&w, &gn, gq, gu_had, use_mse_q4, &mut writer, &mut stats)?;
+                    tracker.advance(b, stage.clone())?;
+                    let b = pack_gguf_matrix_general(&w, &un, uq, gu_had, use_mse_q4, &mut writer, &mut stats)?;
+                    tracker.advance(b, stage.clone())?;
+                    let b = pack_gguf_matrix_general(&w, &dn, dq, d_had, use_mse_q4, &mut writer, &mut stats)?;
+                    tracker.advance(b, stage.clone())?;
+                }
                 if verbose && ((l + 1) % 6 == 0 || l + 1 == cfg.num_hidden_layers) {
                     eprintln!(
                         "  Packed layer {}/{} ({:.1}s)",

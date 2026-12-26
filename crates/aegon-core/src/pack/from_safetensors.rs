@@ -1,5 +1,40 @@
 use super::*;
 
+fn pack_st_gptq_q4(
+    st: &mut File,
+    map: &HashMap<String, StTensorInfo>,
+    src_name: &str,
+    dst_name: &str,
+    had_log2: u32,
+    hinv_u: &[f32],
+    num_threads: usize,
+    record_trunk: bool,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+) -> Result<u64, PackError> {
+    let info = map
+        .get(src_name)
+        .ok_or_else(|| PackError::Format(format!("missing tensor {src_name}")))?;
+    let b = pack_gptq_tensor_info(
+        MatrixQuant::Q4G32,
+        st,
+        src_name,
+        info,
+        dst_name,
+        had_log2,
+        hinv_u,
+        num_threads,
+        writer,
+        stats,
+    )?;
+    if record_trunk {
+        let rows = info.shape[0] as usize;
+        let cols = info.shape[1] as usize;
+        stats.record_trunk(rows, cols, b);
+    }
+    Ok(b)
+}
+
 pub(super) fn pack_from_safetensors_dir(
     model_dir: &Path,
     vision: Option<&VisionWeights>,
@@ -32,10 +67,38 @@ pub(super) fn pack_from_safetensors_dir(
 
     let t0 = Instant::now();
     let profile = opts.profile;
-    if opts.trunk_gptq || opts.trunk_had_log2 > 0 || opts.copy_experts_from.is_some() {
+    let trunk_gptq = opts.trunk_gptq;
+    let trunk_had = opts.trunk_had_log2;
+    if opts.copy_experts_from.is_some() {
         return Err(PackError::InvalidArg(
-            "--trunk-gptq, --trunk-hadamard-block, and --copy-experts-from are only supported for HF GqaDense/MiniCPM5-MoE models"
-                .into(),
+            "--copy-experts-from is not supported for Gemma 4 models".into(),
+        ));
+    }
+    if trunk_had > 0 && !trunk_gptq {
+        return Err(PackError::InvalidArg(
+            "--trunk-hadamard-block requires --trunk-gptq".into(),
+        ));
+    }
+    if trunk_gptq {
+        if profile != PackProfile::Q4 {
+            return Err(PackError::InvalidArg(format!(
+                "--trunk-gptq on Gemma 4 only supports --profile q4 (got {})",
+                profile.as_str()
+            )));
+        }
+        if opts.calib_dir.is_none() {
+            return Err(PackError::InvalidArg(
+                "--trunk-gptq requires --calib <dir> containing trunk_hess/".into(),
+            ));
+        }
+        if !matches!(trunk_had, 0 | 6 | 7) {
+            return Err(PackError::InvalidArg(format!(
+                "unsupported --trunk-hadamard-block log2={trunk_had} (expected 0, 6, or 7)"
+            )));
+        }
+    } else if opts.calib_dir.is_some() {
+        return Err(PackError::InvalidArg(
+            "--calib on Gemma 4 requires --trunk-gptq".into(),
         ));
     }
     if profile == PackProfile::Bf16 {
@@ -45,6 +108,7 @@ pub(super) fn pack_from_safetensors_dir(
     }
     let use_mse_q4 = opts.effective_mse_q4();
     let eff_had = opts.effective_had_log2();
+    let summary_had = if trunk_gptq { trunk_had } else { eff_had };
     let verbose = opts.verbose_stderr;
     let mut stats = PackStats::default();
 
@@ -65,7 +129,7 @@ pub(super) fn pack_from_safetensors_dir(
             "Loaded Gemma4 config (profile={}, mse_q4={}, had_block={}): layers={} hidden={} inter={} heads={}/{} head_dim={}/{} kv_shared={} ple_dim={}",
             profile.as_str(),
             use_mse_q4,
-            if eff_had > 0 { 1usize << eff_had } else { 0 },
+            if summary_had > 0 { 1usize << summary_had } else { 0 },
             cfg.num_hidden_layers,
             cfg.hidden_size,
             cfg.intermediate_size,
@@ -95,6 +159,75 @@ pub(super) fn pack_from_safetensors_dir(
     if verbose {
         eprintln!("Parsed safetensors header: {} tensors", map.len());
     }
+
+    let st_cols = |name: &str| -> Result<usize, PackError> {
+        let info = map
+            .get(name)
+            .ok_or_else(|| PackError::Format(format!("missing tensor {name}")))?;
+        Ok(*info
+            .shape
+            .get(1)
+            .ok_or_else(|| PackError::Format(format!("expected 2D matrix for {name}")))?
+            as usize)
+    };
+
+    let gptq_threads = pack_thread_count();
+    let trunk_hess: Option<TrunkHessDir> = if trunk_gptq {
+        let dir = opts.calib_dir.as_deref().unwrap();
+        let th = TrunkHessDir::open(dir).map_err(PackError::Format)?;
+        th.meta
+            .validate_arch("gemma4", cfg.num_hidden_layers, cfg.hidden_size)
+            .map_err(PackError::Format)?;
+        if trunk_had > 0 {
+            let blk = 1usize << trunk_had;
+            let check_div = |name: &str| -> Result<(), PackError> {
+                let cols = st_cols(name)?;
+                if !cols.is_multiple_of(blk) {
+                    return Err(PackError::Format(format!(
+                        "--trunk-hadamard-block {blk} requires cols % {blk} == 0 for {name} (got {cols})"
+                    )));
+                }
+                Ok(())
+            };
+            for l in 0..cfg.num_hidden_layers {
+                let pfx = format!("model.language_model.layers.{l}");
+                check_div(&format!("{pfx}.self_attn.q_proj.weight"))?;
+                check_div(&format!("{pfx}.self_attn.o_proj.weight"))?;
+                if !cfg.is_kv_shared(l) {
+                    check_div(&format!("{pfx}.self_attn.k_proj.weight"))?;
+                    let v_src = format!("{pfx}.self_attn.v_proj.weight");
+                    if map.contains_key(&v_src) {
+                        check_div(&v_src)?;
+                    }
+                }
+                check_div(&format!("{pfx}.mlp.gate_proj.weight"))?;
+                check_div(&format!("{pfx}.mlp.up_proj.weight"))?;
+                check_div(&format!("{pfx}.mlp.down_proj.weight"))?;
+                if cfg.hidden_size_per_layer_input > 0 {
+                    if th.layer_path(l, "ple_gate_in").is_file() {
+                        check_div(&format!("{pfx}.per_layer_input_gate.weight"))?;
+                    }
+                    if th.layer_path(l, "ple_proj_in").is_file() {
+                        check_div(&format!("{pfx}.per_layer_projection.weight"))?;
+                    }
+                }
+            }
+        }
+        if verbose {
+            eprintln!(
+                "Loaded Gemma4 trunk GPTQ Hessians from {} (format={}, tokens={}, had_block={}, damp={}, threads={})",
+                th.dir.display(),
+                th.meta.format,
+                th.meta.tokens,
+                if trunk_had > 0 { 1usize << trunk_had } else { 0 },
+                GPTQ_DAMP_Q4_TRUNK,
+                gptq_threads
+            );
+        }
+        Some(th)
+    } else {
+        None
+    };
 
     let mut est_total = est_st_rowpacked(&map, "model.language_model.embed_tokens.weight");
     if cfg.hidden_size_per_layer_input > 0 {
@@ -195,17 +328,6 @@ pub(super) fn pack_from_safetensors_dir(
         &mut stats,
     )?;
 
-    let st_cols = |name: &str| -> Result<usize, PackError> {
-        let info = map
-            .get(name)
-            .ok_or_else(|| PackError::Format(format!("missing tensor {name}")))?;
-        Ok(*info
-            .shape
-            .get(1)
-            .ok_or_else(|| PackError::Format(format!("expected 2D matrix for {name}")))?
-            as usize)
-    };
-
     for l in 0..cfg.num_hidden_layers {
         let pfx = format!("model.language_model.layers.{l}");
         let dst = format!("l{l}");
@@ -229,31 +351,55 @@ pub(super) fn pack_from_safetensors_dir(
         let v_src = format!("{pfx}.self_attn.v_proj.weight");
         let q_cols = st_cols(&q_src)?;
         let o_cols = st_cols(&o_src)?;
-        let mut qkv_cols = vec![q_cols];
-        if !cfg.is_kv_shared(l) {
-            qkv_cols.push(st_cols(&k_src)?);
-            qkv_cols.push(st_cols(&v_src)?);
-        }
-        let qkv_had = profile.trunk_group_had_log2(eff_had, &qkv_cols);
-        let o_had = profile.trunk_group_had_log2(eff_had, &[o_cols]);
 
-        let q_q = profile.trunk_quant(l, cfg.num_hidden_layers, qk_kind, q_cols);
-        let o_q = profile.trunk_quant(l, cfg.num_hidden_layers, vo_kind, o_cols);
-        let b = pack_st_matrix_general(&mut st, &map, &q_src, &format!("{dst}.q"), q_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
-        tracker.advance(b, stage.clone())?;
-        let b = pack_st_matrix_general(&mut st, &map, &o_src, &format!("{dst}.o"), o_q, o_had, use_mse_q4, &mut writer, &mut stats)?;
-        tracker.advance(b, stage.clone())?;
+        if let Some(ref th) = trunk_hess {
+            let u_attn_in = th
+                .load_hinv_chol(&th.attn_in_path(l), q_cols, trunk_had, GPTQ_DAMP_Q4_TRUNK, gptq_threads)
+                .map_err(PackError::Format)?;
+            let b = pack_st_gptq_q4(&mut st, &map, &q_src, &format!("{dst}.q"), trunk_had, &u_attn_in, gptq_threads, true, &mut writer, &mut stats)?;
+            tracker.advance(b, stage.clone())?;
+            if !cfg.is_kv_shared(l) {
+                pack_f32_tensor(&mut st, &map, &format!("{pfx}.self_attn.k_norm.weight"), &format!("{dst}.k_norm"), &mut writer, &mut stats)?;
+                let b = pack_st_gptq_q4(&mut st, &map, &k_src, &format!("{dst}.k"), trunk_had, &u_attn_in, gptq_threads, true, &mut writer, &mut stats)?;
+                tracker.advance(b, stage.clone())?;
+                if map.contains_key(&v_src) {
+                    let b = pack_st_gptq_q4(&mut st, &map, &v_src, &format!("{dst}.v"), trunk_had, &u_attn_in, gptq_threads, true, &mut writer, &mut stats)?;
+                    tracker.advance(b, stage.clone())?;
+                }
+            }
+            drop(u_attn_in);
+            let u_o_in = th
+                .load_hinv_chol(&th.attn_o_in_path(l), o_cols, trunk_had, GPTQ_DAMP_Q4_TRUNK, gptq_threads)
+                .map_err(PackError::Format)?;
+            let b = pack_st_gptq_q4(&mut st, &map, &o_src, &format!("{dst}.o"), trunk_had, &u_o_in, gptq_threads, true, &mut writer, &mut stats)?;
+            tracker.advance(b, stage.clone())?;
+        } else {
+            let mut qkv_cols = vec![q_cols];
+            if !cfg.is_kv_shared(l) {
+                qkv_cols.push(st_cols(&k_src)?);
+                qkv_cols.push(st_cols(&v_src)?);
+            }
+            let qkv_had = profile.trunk_group_had_log2(eff_had, &qkv_cols);
+            let o_had = profile.trunk_group_had_log2(eff_had, &[o_cols]);
 
-        if !cfg.is_kv_shared(l) {
-            pack_f32_tensor(&mut st, &map, &format!("{pfx}.self_attn.k_norm.weight"), &format!("{dst}.k_norm"), &mut writer, &mut stats)?;
-            let k_cols = st_cols(&k_src)?;
-            let v_cols = st_cols(&v_src)?;
-            let k_q = profile.trunk_quant(l, cfg.num_hidden_layers, qk_kind, k_cols);
-            let v_q = profile.trunk_quant(l, cfg.num_hidden_layers, vo_kind, v_cols);
-            let b = pack_st_matrix_general(&mut st, &map, &k_src, &format!("{dst}.k"), k_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
+            let q_q = profile.trunk_quant(l, cfg.num_hidden_layers, qk_kind, q_cols);
+            let o_q = profile.trunk_quant(l, cfg.num_hidden_layers, vo_kind, o_cols);
+            let b = pack_st_matrix_general(&mut st, &map, &q_src, &format!("{dst}.q"), q_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
             tracker.advance(b, stage.clone())?;
-            let b = pack_st_matrix_general(&mut st, &map, &v_src, &format!("{dst}.v"), v_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
+            let b = pack_st_matrix_general(&mut st, &map, &o_src, &format!("{dst}.o"), o_q, o_had, use_mse_q4, &mut writer, &mut stats)?;
             tracker.advance(b, stage.clone())?;
+
+            if !cfg.is_kv_shared(l) {
+                pack_f32_tensor(&mut st, &map, &format!("{pfx}.self_attn.k_norm.weight"), &format!("{dst}.k_norm"), &mut writer, &mut stats)?;
+                let k_cols = st_cols(&k_src)?;
+                let v_cols = st_cols(&v_src)?;
+                let k_q = profile.trunk_quant(l, cfg.num_hidden_layers, qk_kind, k_cols);
+                let v_q = profile.trunk_quant(l, cfg.num_hidden_layers, vo_kind, v_cols);
+                let b = pack_st_matrix_general(&mut st, &map, &k_src, &format!("{dst}.k"), k_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
+                tracker.advance(b, stage.clone())?;
+                let b = pack_st_matrix_general(&mut st, &map, &v_src, &format!("{dst}.v"), v_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
+                tracker.advance(b, stage.clone())?;
+            }
         }
 
         let g_src = format!("{pfx}.mlp.gate_proj.weight");
@@ -262,23 +408,67 @@ pub(super) fn pack_from_safetensors_dir(
         let g_cols = st_cols(&g_src)?;
         let u_cols = st_cols(&u_src)?;
         let d_cols = st_cols(&d_src)?;
-        let gu_had = profile.trunk_group_had_log2(eff_had, &[g_cols, u_cols]);
-        let d_had = profile.trunk_group_had_log2(eff_had, &[d_cols]);
-        let g_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, g_cols);
-        let u_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, u_cols);
-        let d_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, d_cols);
-        let b = pack_st_matrix_general(&mut st, &map, &g_src, &format!("{dst}.gate"), g_q, gu_had, use_mse_q4, &mut writer, &mut stats)?;
-        tracker.advance(b, stage.clone())?;
-        let b = pack_st_matrix_general(&mut st, &map, &u_src, &format!("{dst}.up"), u_q, gu_had, use_mse_q4, &mut writer, &mut stats)?;
-        tracker.advance(b, stage.clone())?;
-        let b = pack_st_matrix_general(&mut st, &map, &d_src, &format!("{dst}.down"), d_q, d_had, use_mse_q4, &mut writer, &mut stats)?;
-        tracker.advance(b, stage.clone())?;
+        if let Some(ref th) = trunk_hess {
+            let u_mlp_in = th
+                .load_hinv_chol(&th.mlp_in_path(l), g_cols, trunk_had, GPTQ_DAMP_Q4_TRUNK, gptq_threads)
+                .map_err(PackError::Format)?;
+            let b = pack_st_gptq_q4(&mut st, &map, &g_src, &format!("{dst}.gate"), trunk_had, &u_mlp_in, gptq_threads, true, &mut writer, &mut stats)?;
+            tracker.advance(b, stage.clone())?;
+            let b = pack_st_gptq_q4(&mut st, &map, &u_src, &format!("{dst}.up"), trunk_had, &u_mlp_in, gptq_threads, true, &mut writer, &mut stats)?;
+            tracker.advance(b, stage.clone())?;
+            drop(u_mlp_in);
+            let u_down_in = th
+                .load_hinv_chol(&th.mlp_down_in_path(l), d_cols, trunk_had, GPTQ_DAMP_Q4_TRUNK, gptq_threads)
+                .map_err(PackError::Format)?;
+            let b = pack_st_gptq_q4(&mut st, &map, &d_src, &format!("{dst}.down"), trunk_had, &u_down_in, gptq_threads, true, &mut writer, &mut stats)?;
+            tracker.advance(b, stage.clone())?;
+        } else {
+            let gu_had = profile.trunk_group_had_log2(eff_had, &[g_cols, u_cols]);
+            let d_had = profile.trunk_group_had_log2(eff_had, &[d_cols]);
+            let g_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, g_cols);
+            let u_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, u_cols);
+            let d_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, d_cols);
+            let b = pack_st_matrix_general(&mut st, &map, &g_src, &format!("{dst}.gate"), g_q, gu_had, use_mse_q4, &mut writer, &mut stats)?;
+            tracker.advance(b, stage.clone())?;
+            let b = pack_st_matrix_general(&mut st, &map, &u_src, &format!("{dst}.up"), u_q, gu_had, use_mse_q4, &mut writer, &mut stats)?;
+            tracker.advance(b, stage.clone())?;
+            let b = pack_st_matrix_general(&mut st, &map, &d_src, &format!("{dst}.down"), d_q, d_had, use_mse_q4, &mut writer, &mut stats)?;
+            tracker.advance(b, stage.clone())?;
+        }
 
         if cfg.hidden_size_per_layer_input > 0 {
-            let b = pack_q4_soa_tensor(&mut st, &map, &format!("{pfx}.per_layer_input_gate.weight"), &format!("{dst}.ple_gate"), use_mse_q4, &mut writer, &mut stats)?;
-            tracker.advance(b, stage.clone())?;
-            let b = pack_q4_soa_tensor(&mut st, &map, &format!("{pfx}.per_layer_projection.weight"), &format!("{dst}.ple_proj"), use_mse_q4, &mut writer, &mut stats)?;
-            tracker.advance(b, stage.clone())?;
+            let pg_src = format!("{pfx}.per_layer_input_gate.weight");
+            let pp_src = format!("{pfx}.per_layer_projection.weight");
+            if let Some(ref th) = trunk_hess {
+                let pg_hess = th.layer_path(l, "ple_gate_in");
+                let b = if pg_hess.is_file() {
+                    let pg_cols = st_cols(&pg_src)?;
+                    let u_pg = th
+                        .load_hinv_chol(&pg_hess, pg_cols, trunk_had, GPTQ_DAMP_Q4_TRUNK, gptq_threads)
+                        .map_err(PackError::Format)?;
+                    pack_st_gptq_q4(&mut st, &map, &pg_src, &format!("{dst}.ple_gate"), trunk_had, &u_pg, gptq_threads, false, &mut writer, &mut stats)?
+                } else {
+                    pack_q4_soa_tensor(&mut st, &map, &pg_src, &format!("{dst}.ple_gate"), use_mse_q4, &mut writer, &mut stats)?
+                };
+                tracker.advance(b, stage.clone())?;
+
+                let pp_hess = th.layer_path(l, "ple_proj_in");
+                let b = if pp_hess.is_file() {
+                    let pp_cols = st_cols(&pp_src)?;
+                    let u_pp = th
+                        .load_hinv_chol(&pp_hess, pp_cols, trunk_had, GPTQ_DAMP_Q4_TRUNK, gptq_threads)
+                        .map_err(PackError::Format)?;
+                    pack_st_gptq_q4(&mut st, &map, &pp_src, &format!("{dst}.ple_proj"), trunk_had, &u_pp, gptq_threads, false, &mut writer, &mut stats)?
+                } else {
+                    pack_q4_soa_tensor(&mut st, &map, &pp_src, &format!("{dst}.ple_proj"), use_mse_q4, &mut writer, &mut stats)?
+                };
+                tracker.advance(b, stage.clone())?;
+            } else {
+                let b = pack_q4_soa_tensor(&mut st, &map, &pg_src, &format!("{dst}.ple_gate"), use_mse_q4, &mut writer, &mut stats)?;
+                tracker.advance(b, stage.clone())?;
+                let b = pack_q4_soa_tensor(&mut st, &map, &pp_src, &format!("{dst}.ple_proj"), use_mse_q4, &mut writer, &mut stats)?;
+                tracker.advance(b, stage.clone())?;
+            }
             pack_f32_tensor(&mut st, &map, &format!("{pfx}.post_per_layer_input_norm.weight"), &format!("{dst}.post_ple_norm"), &mut writer, &mut stats)?;
         }
 
@@ -309,7 +499,7 @@ pub(super) fn pack_from_safetensors_dir(
     tracker.finish();
 
     if verbose {
-        stats.print(profile, use_mse_q4, eff_had);
+        stats.print(profile, use_mse_q4, summary_had);
         eprintln!(
             "DONE: wrote {} ({:.2} GB) in {:.1}s",
             out_path.display(),
@@ -322,7 +512,7 @@ pub(super) fn pack_from_safetensors_dir(
         arch: ModelArch::Gemma4,
         profile,
         mse_q4: use_mse_q4,
-        had_log2: eff_had,
+        had_log2: summary_had,
         stats,
         output_bytes,
         elapsed_secs,

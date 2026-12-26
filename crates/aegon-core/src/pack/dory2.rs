@@ -38,7 +38,7 @@ fn parse_dory2_hf_dir(
     Ok((cfg, cond_dim, bos_id))
 }
 
-fn validate_dory2_pack_opts(opts: &PackOptions, vision: Option<&VisionWeights>) -> Result<(), PackError> {
+pub(super) fn validate_dory2_pack_opts(opts: &PackOptions, vision: Option<&VisionWeights>) -> Result<(), PackError> {
     if vision.is_some() {
         return Err(PackError::Format(
             "vision encoder packing is not supported for Dory2 models".into(),
@@ -50,15 +50,15 @@ fn validate_dory2_pack_opts(opts: &PackOptions, vision: Option<&VisionWeights>) 
             opts.profile.as_str()
         )));
     }
-    if opts.calib_dir.is_some()
-        || opts.trunk_gptq
-        || opts.trunk_had_log2 > 0
-        || opts.copy_experts_from.is_some()
-        || opts.moe_mixed_budget.is_some()
-    {
+    if opts.trunk_gptq || opts.trunk_had_log2 > 0 || opts.calib_dir.is_some() {
         return Err(PackError::InvalidArg(
-            "Dory2 packing does not support --calib, --trunk-gptq, --trunk-hadamard-block, --copy-experts-from, or --moe-mixed"
+            "Dory2 packing does not support --calib, --trunk-gptq, or --trunk-hadamard-block (pack Q4 RTN first, then run scripts/calibrate-q4.py which uses scripts/calibrate_dory2.py)"
                 .into(),
+        ));
+    }
+    if opts.copy_experts_from.is_some() || opts.moe_mixed_budget.is_some() {
+        return Err(PackError::InvalidArg(
+            "Dory2 packing does not support --copy-experts-from or --moe-mixed".into(),
         ));
     }
     Ok(())

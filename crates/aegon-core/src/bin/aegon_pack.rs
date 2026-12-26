@@ -9,7 +9,8 @@ use aegon_core::pack::{
 const USAGE: &str = "\
 Usage:
   aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm | --moe-mixed-per-layer] [--moe-mixed-pin-super <N>] [--moe-mixed-pin-edge-layers <N>] [--trunk-gptq] [--trunk-hadamard-block <0|64|128>] [--copy-experts-from <existing.aegon>] [--dry-run] <hf_model_dir | model.gguf> [output.aegon]
-  aegon-pack repack [--no-verify] <input.aegon> <output.aegon>";
+  aegon-pack repack [--no-verify] <input.aegon> <output.aegon>
+  Note: --trunk-gptq calibrates Q4_G32 trunk matrices only (--profile q4 on dense models; non-bf16 on MoE).";
 
 enum CliCmd {
     Pack {
@@ -264,6 +265,9 @@ fn parse_cli() -> Result<CliCmd, String> {
     }
     if explicit_trunk_had && !trunk_gptq {
         return Err("--trunk-hadamard-block requires --trunk-gptq".into());
+    }
+    if trunk_gptq && profile == PackProfile::Bf16 {
+        return Err("--trunk-gptq cannot be combined with --profile bf16".into());
     }
     if trunk_gptq && calib_dir.is_none() && !dry_run {
         return Err("--trunk-gptq requires --calib <dir> containing trunk_hess/".into());

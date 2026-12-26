@@ -1,5 +1,64 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+fn pack_q4_gptq_reordered_heads_info(
+    st: &mut File,
+    src_name: &str,
+    info: &StTensorInfo,
+    head_dim: usize,
+    perm: &[usize],
+    dst_name: &str,
+    had_log2: u32,
+    hinv_u: &[f32],
+    num_threads: usize,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+) -> Result<u64, PackError> {
+    if info.shape.len() != 2 {
+        return Err(PackError::Format(format!("expected 2D matrix for {src_name}")));
+    }
+    let rows = info.shape[0] as usize;
+    let cols = info.shape[1] as usize;
+    if !rows.is_multiple_of(head_dim) || perm.len() != head_dim {
+        return Err(PackError::Format(format!(
+            "cannot reorder heads for '{src_name}': rows={rows} head_dim={head_dim}"
+        )));
+    }
+    let n_bytes = (info.data_end - info.data_start) as usize;
+    let mut raw = vec![0u8; n_bytes];
+    st.seek(SeekFrom::Start(info.data_start))
+        .map_err(|e| PackError::Io(e.to_string()))?;
+    st.read_exact(&mut raw)
+        .map_err(|e| PackError::Io(e.to_string()))?;
+    let row_bytes = cols * elem_size(&info.dtype);
+    let mut w = vec![0.0f32; rows * cols];
+    let n_heads = rows / head_dim;
+    for h in 0..n_heads {
+        for (dst_d, &src_d) in perm.iter().enumerate() {
+            let sr = h * head_dim + src_d;
+            let dr = h * head_dim + dst_d;
+            decode_raw_to_f32(
+                &raw[sr * row_bytes..(sr + 1) * row_bytes],
+                info.dtype.as_str(),
+                &mut w[dr * cols..(dr + 1) * cols],
+            )
+            .map_err(|e| PackError::Format(format!("{src_name}: {e}")))?;
+        }
+    }
+    drop(raw);
+    write_trunk_gptq_f32(
+        MatrixQuant::Q4G32,
+        &mut w,
+        &info.shape,
+        dst_name,
+        had_log2,
+        hinv_u,
+        num_threads,
+        writer,
+        stats,
+    )
+}
+
 pub(super) fn estimate_hf_gqa_dense_plan(
     model_dir: &Path,
     cfg_root: &JsonValue,
@@ -27,10 +86,24 @@ pub(super) fn estimate_hf_gqa_dense_plan(
             "--trunk-hadamard-block requires --trunk-gptq".into(),
         ));
     }
-    if opts.trunk_gptq && profile == PackProfile::Bf16 {
-        return Err(PackError::InvalidArg(
-            "--trunk-gptq cannot be combined with --profile bf16".into(),
-        ));
+    if opts.trunk_gptq {
+        if profile == PackProfile::Bf16 {
+            return Err(PackError::InvalidArg(
+                "--trunk-gptq cannot be combined with --profile bf16".into(),
+            ));
+        }
+        if !is_moe_model && profile != PackProfile::Q4 {
+            return Err(PackError::InvalidArg(format!(
+                "--trunk-gptq on dense GqaDense models only supports --profile q4 (got '{}')",
+                profile.as_str()
+            )));
+        }
+        if opts.trunk_had_log2 != 0 && opts.trunk_had_log2 != 6 && opts.trunk_had_log2 != 7 {
+            return Err(PackError::InvalidArg(format!(
+                "unsupported --trunk-hadamard-block log2={} (expected 0, 6, or 7)",
+                opts.trunk_had_log2
+            )));
+        }
     }
     if opts.copy_experts_from.is_some() && !use_aegon_expert_records {
         return Err(PackError::InvalidArg(
@@ -336,6 +409,12 @@ pub(super) fn pack_from_hf_gqa_dense(
                 "--trunk-gptq cannot be combined with --profile bf16".into(),
             ));
         }
+        if !is_moe_model && profile != PackProfile::Q4 {
+            return Err(PackError::InvalidArg(format!(
+                "--trunk-gptq on dense GqaDense models only supports --profile q4 (got '{}')",
+                profile.as_str()
+            )));
+        }
         if opts.calib_dir.is_none() {
             return Err(PackError::InvalidArg(
                 "--trunk-gptq requires --calib <dir> containing trunk_hess/".into(),
@@ -466,12 +545,6 @@ pub(super) fn pack_from_hf_gqa_dense(
     } else {
         None
     };
-
-    if trunk_gptq && (is_lfm || lfm3_perm.is_some()) {
-        return Err(PackError::InvalidArg(
-            "--trunk-gptq is not supported for ShortConv or LFM3 head-reordered models".into(),
-        ));
-    }
 
     let (mlp_pfx_moe, gate_suf_moe, up_suf_moe, down_suf_moe) = if is_lfm {
         ("feed_forward", "w1", "w3", "w2")
@@ -892,7 +965,8 @@ pub(super) fn pack_from_hf_gqa_dense(
                     gptq_threads,
                 )
                 .map_err(PackError::Format)?;
-            let b = pack_q4_gptq_tensor_info(
+            let b = pack_gptq_tensor_info(
+                MatrixQuant::Q4G32,
                 st,
                 "lm_head.weight",
                 info,
@@ -1078,38 +1152,101 @@ pub(super) fn pack_from_hf_gqa_dense(
             }
             let ic = shards.cols(&in_src)?;
             let oc = shards.cols(&out_src)?;
-            let in_had = if is_moe_model {
+            let in_had = if trunk_hess.is_some() {
+                trunk_had
+            } else if is_moe_model {
                 0
             } else {
                 profile.trunk_group_had_log2(eff_had, &[ic])
             };
-            let out_had = if is_moe_model {
+            let out_had = if trunk_hess.is_some() {
+                trunk_had
+            } else if is_moe_model {
                 0
             } else {
                 profile.trunk_group_had_log2(eff_had, &[oc])
             };
-            pack_trunk_mat(
-                &mut shards,
-                &in_src,
-                &format!("{dst}.shortconv.in_proj.weight"),
-                choose_trunk_q(TrunkKind::SlidingOrDeltaNet, ic),
-                ic,
-                in_had,
-                &mut writer,
-                &mut stats,
-                tracker,
-            )?;
-            pack_trunk_mat(
-                &mut shards,
-                &out_src,
-                &format!("{dst}.shortconv.out_proj.weight"),
-                choose_trunk_q(TrunkKind::SlidingOrDeltaNet, oc),
-                oc,
-                out_had,
-                &mut writer,
-                &mut stats,
-                tracker,
-            )?;
+            if let Some(ref th) = trunk_hess {
+                let u_in = th
+                    .load_hinv_chol(
+                        &th.attn_in_path(l),
+                        ic,
+                        in_had,
+                        GPTQ_DAMP_Q4_TRUNK,
+                        gptq_threads,
+                    )
+                    .map_err(PackError::Format)?;
+                {
+                    let (st, info) = shards.file_and_info_mut(&in_src)?;
+                    let rows = info.shape[0] as usize;
+                    let cols = info.shape[1] as usize;
+                    let b = pack_gptq_tensor_info(
+                        MatrixQuant::Q4G32,
+                        st,
+                        &in_src,
+                        info,
+                        &format!("{dst}.shortconv.in_proj.weight"),
+                        in_had,
+                        &u_in,
+                        gptq_threads,
+                        &mut writer,
+                        &mut stats,
+                    )?;
+                    stats.record_trunk(rows, cols, b);
+                    tracker.advance(b, stage.clone())?;
+                }
+                let u_out = th
+                    .load_hinv_chol(
+                        &th.attn_o_in_path(l),
+                        oc,
+                        out_had,
+                        GPTQ_DAMP_Q4_TRUNK,
+                        gptq_threads,
+                    )
+                    .map_err(PackError::Format)?;
+                {
+                    let (st, info) = shards.file_and_info_mut(&out_src)?;
+                    let rows = info.shape[0] as usize;
+                    let cols = info.shape[1] as usize;
+                    let b = pack_gptq_tensor_info(
+                        MatrixQuant::Q4G32,
+                        st,
+                        &out_src,
+                        info,
+                        &format!("{dst}.shortconv.out_proj.weight"),
+                        out_had,
+                        &u_out,
+                        gptq_threads,
+                        &mut writer,
+                        &mut stats,
+                    )?;
+                    stats.record_trunk(rows, cols, b);
+                    tracker.advance(b, stage.clone())?;
+                }
+            } else {
+                pack_trunk_mat(
+                    &mut shards,
+                    &in_src,
+                    &format!("{dst}.shortconv.in_proj.weight"),
+                    choose_trunk_q(TrunkKind::SlidingOrDeltaNet, ic),
+                    ic,
+                    in_had,
+                    &mut writer,
+                    &mut stats,
+                    tracker,
+                )?;
+                pack_trunk_mat(
+                    &mut shards,
+                    &out_src,
+                    &format!("{dst}.shortconv.out_proj.weight"),
+                    choose_trunk_q(TrunkKind::SlidingOrDeltaNet, oc),
+                    oc,
+                    out_had,
+                    &mut writer,
+                    &mut stats,
+                    tracker,
+                )?;
+            }
             {
                 let (st, info) = shards.file_and_info_mut(&conv_src)?;
                 let valid_shape = info.shape == [cfg.hidden_size as u64, 1, conv_k as u64]
@@ -1187,25 +1324,50 @@ pub(super) fn pack_from_hf_gqa_dense(
                         gptq_threads,
                     )
                     .map_err(PackError::Format)?;
-                for (src_name, dst_name) in [
-                    (q_src.as_str(), format!("{dst}.attn_q.weight")),
-                    (k_src.as_str(), format!("{dst}.attn_k.weight")),
-                    (v_src.as_str(), format!("{dst}.attn_v.weight")),
+                for (src_name, dst_name, perm_opt) in [
+                    (
+                        q_src.as_str(),
+                        format!("{dst}.attn_q.weight"),
+                        lfm3_perm.as_deref().filter(|_| reorder_full),
+                    ),
+                    (
+                        k_src.as_str(),
+                        format!("{dst}.attn_k.weight"),
+                        lfm3_perm.as_deref().filter(|_| reorder_full),
+                    ),
+                    (v_src.as_str(), format!("{dst}.attn_v.weight"), None),
                 ] {
                     let (st, info) = shards.file_and_info_mut(src_name)?;
                     let rows = info.shape[0] as usize;
                     let cols = info.shape[1] as usize;
-                    let b = pack_q4_gptq_tensor_info(
-                        st,
-                        src_name,
-                        info,
-                        &dst_name,
-                        qkv_had,
-                        &u_attn_in,
-                        gptq_threads,
-                        &mut writer,
-                        &mut stats,
-                    )?;
+                    let b = if let Some(perm) = perm_opt {
+                        pack_q4_gptq_reordered_heads_info(
+                            st,
+                            src_name,
+                            info,
+                            cfg.head_dim,
+                            perm,
+                            &dst_name,
+                            qkv_had,
+                            &u_attn_in,
+                            gptq_threads,
+                            &mut writer,
+                            &mut stats,
+                        )?
+                    } else {
+                        pack_gptq_tensor_info(
+                            MatrixQuant::Q4G32,
+                            st,
+                            src_name,
+                            info,
+                            &dst_name,
+                            qkv_had,
+                            &u_attn_in,
+                            gptq_threads,
+                            &mut writer,
+                            &mut stats,
+                        )?
+                    };
                     stats.record_trunk(rows, cols, b);
                     tracker.advance(b, stage.clone())?;
                 }
@@ -1222,7 +1384,8 @@ pub(super) fn pack_from_hf_gqa_dense(
                     let (st, info) = shards.file_and_info_mut(&o_src)?;
                     let rows = info.shape[0] as usize;
                     let cols = info.shape[1] as usize;
-                    let b = pack_q4_gptq_tensor_info(
+                    let b = pack_gptq_tensor_info(
+                        MatrixQuant::Q4G32,
                         st,
                         &o_src,
                         info,
@@ -1451,7 +1614,8 @@ pub(super) fn pack_from_hf_gqa_dense(
                         let (st, info) = shards.file_and_info_mut(src_name)?;
                         let rows = info.shape[0] as usize;
                         let cols = info.shape[1] as usize;
-                        let b = pack_q4_gptq_tensor_info(
+                        let b = pack_gptq_tensor_info(
+                            MatrixQuant::Q4G32,
                             st,
                             src_name,
                             info,
@@ -1478,7 +1642,8 @@ pub(super) fn pack_from_hf_gqa_dense(
                         let (st, info) = shards.file_and_info_mut(&sd_src)?;
                         let rows = info.shape[0] as usize;
                         let cols = info.shape[1] as usize;
-                        let b = pack_q4_gptq_tensor_info(
+                        let b = pack_gptq_tensor_info(
+                            MatrixQuant::Q4G32,
                             st,
                             &sd_src,
                             info,
@@ -1710,7 +1875,8 @@ pub(super) fn pack_from_hf_gqa_dense(
                     let (st, info) = shards.file_and_info_mut(src_name)?;
                     let rows = info.shape[0] as usize;
                     let cols = info.shape[1] as usize;
-                    let b = pack_q4_gptq_tensor_info(
+                    let b = pack_gptq_tensor_info(
+                        MatrixQuant::Q4G32,
                         st,
                         src_name,
                         info,
@@ -1737,7 +1903,8 @@ pub(super) fn pack_from_hf_gqa_dense(
                     let (st, info) = shards.file_and_info_mut(&d_src)?;
                     let rows = info.shape[0] as usize;
                     let cols = info.shape[1] as usize;
-                    let b = pack_q4_gptq_tensor_info(
+                    let b = pack_gptq_tensor_info(
+                        MatrixQuant::Q4G32,
                         st,
                         &d_src,
                         info,
