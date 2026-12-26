@@ -20,7 +20,7 @@
 
 ## Rules & Invariants
 
-`scripts/repo_policy.py` enforces the rules marked ✓. When one of them changes, change its check and its test in `scripts/test_repo_policy.py` too.
+`scripts/repo_policy.py` enforces the rules marked ✓. When one of them changes, change its check in `scripts/policy/` and its test next to it too. Every check needs a test that makes it report a violation; the suite fails without one.
 
 - ✓ **Zero proprietary vendor SDKs:** never add Qualcomm Hexagon SDK, QNN, SNPE, LiteRT, `qaic`, vendor AARs, or bundled `libcdsprpc.so` (enforced by `scripts/verify-apk.sh`).
 - ✓ **Clean-room HMX only:** HMX code lives in `dsp/`, compiles with upstream LLVM, and carries an `HMX provenance:` comment naming its public sources (Qualcomm's public HMX manual 80-N2040-62, LLVM, XNNPACK, `qualcomm/hexagon-mlir`, `qualcomm/fastrpc`, `oxstack/oxe`). Never read or copy Hexagon SDK headers, or ggml's `hmx-utils.h` / `haozixu/htp-ops-lib` (no licence). HVX must stay a working fallback.
@@ -37,5 +37,6 @@
 - ✓ **No comments in code:** code explains itself through names, types, asserts and tests. Only three comments are allowed: a shebang on line 1, `HMX provenance:` in `dsp/`, and `// SAFETY: ...` directly above an `unsafe` block, fn, impl or trait (5 lines at most). A rule worth writing down becomes an assert, a test or a policy check; a fact no machine can check goes in `docs/ENGINE_NOTES.md`.
 - ✓ **Docstrings on external APIs only:** `include/aegon.h`, `android/aegon-sdk/aegon-android/src/main/`, `bindings/expo-aegon/` and `bindings/flutter/aegon_flutter/lib/` (`///` blocks). Attach each one to a public declaration, state the contract (parameters, results, errors), and keep it to 5 lines (12 for a file header). No TODOs, line numbers, dates, commit hashes or speed figures.
 - ✓ **Model catalog:** model links, sizes, SHA-256s and capabilities live only in `models.json`. Edit it, then run `./scripts/gen_catalog.py`; never edit `AegonCatalog.kt`, `catalog.ts`, `catalog.dart` or `CatalogData.kt` by hand. Set `published` to `true` only once the Hugging Face repo is public.
-- ✓ **Shared contracts:** `scripts/policy_contracts.py` compares values that live in more than one language: DSP descriptors and FastRPC methods, shader interfaces, the `.aegon` format, chat template names, JNI descriptors and keep rules, and native build flags.
+- ✓ **Shared contracts:** the checks in `scripts/policy/` compare values that live in more than one language: DSP descriptors and FastRPC methods, shader interfaces, the `.aegon` format, chat template names, JNI descriptors and keep rules, and native build flags.
+- ✓ **Shared script helpers:** a helper used by several scripts lives once, in `scripts/lib/` or `scripts/policy/repo.py`, and is listed in `SINGLE_HOMES` (`scripts/policy/hygiene.py`).
 - ✓ **Agent instructions:** `AGENTS.md` only. No `CLAUDE.md`, no symlinks.

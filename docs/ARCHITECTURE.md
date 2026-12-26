@@ -32,14 +32,23 @@ apps/aegon-bench    bindings/expo-aegon    android/aegon-sdk (AAR)    aegon-cli
 
 File names say the model family: `qwen35*` also runs LFM, MiniCPM5 and Granite; `gemma4*`; `qwen4_moe*`; `dory2*` runs looped Nemotron Dory2 models (CPU, Vulkan and Hexagon); `mtp_*`, `dspark*`, and `dflash*` (`aegon-core/src/dflash.rs`, `aegon-cpu/src/dflash.rs`, `aegon-vulkan/src/dflash_vk.rs`, `aegon-hexagon/src/dflash_dsp.rs`) are drafters. On the S24 Ultra, the DFlash drafter is recommended for Granite 4.2 3B on Hexagon; it is not recommended for Qwen4-35B-A3B on phones or for LFM3-1.7B on Hexagon (`BENCHMARKS.md`, section Y). The packer CLI is `aegon-core/src/bin/aegon_pack.rs`; benchmark tools are in each crate's `src/bin/`.
 
-The largest modules are folders. Their `mod.rs` holds the imports and shared helpers, and each file starts with a line saying what it covers:
+The largest modules are folders. Their `mod.rs` holds the imports, shared helpers and re-exports, so callers use the same paths as for a single file. File names say the topic, and unit tests are in `tests.rs`:
 
 | Folder | Start with |
 |---|---|
 | `aegon-core/src/pack/` | `options`, then `from_weights` (GGUF), `from_safetensors` and `hf_dense` (Hugging Face), `moe` (experts), `repack` |
+| `aegon-core/src/weights/` | `mod.rs` (`WeightSource`), then `gguf_source` or `hf_safetensors` and `hf_read`; `views` (tensor views, `madvise`), `soa_encode` (packed matrix writers) |
+| `aegon-core/src/gptq/` | `quantize`, then `hessian` (Hessian and Cholesky maths), `trunk_hess` (Hessian files), `calib` (metadata, reports), `mixed_alloc` (expert bit allocation) |
+| `aegon-core/src/moe_cache/` | `single_pool` (`ExpertCache`), `two_pool`, `policy` (pinned memory budgets) |
+| `aegon-core/src/moe_ram_tier/` | `options`, then `tier` (`MoeRamTier`), `state`, `page_cache` (`mmap`, `madvise`) |
+| `aegon-cpu/src/qwen35/` | `session`, then `single` (one token) or `verify` (batch); `model`, `state` (per-layer state), `handoff` |
 | `aegon-vulkan/src/vk/` | `context` (`VkContext`), `init`, `matmul`, `verify`, `attention`, `sync` (barriers) |
+| `aegon-vulkan/src/qwen35_vk/` | `session`, then `forward` (decode and verify) or `prefill`; `model`, `budget` (memory planning), `handoff` |
 | `aegon-vulkan/src/qwen4_moe_vk/` | `session`, then `single` (one token) or `batch`, `batch_trunk`, `batch_moe` |
+| `aegon-hexagon/src/qwen35_dsp/` | `session`, then `step` (one token), `prefill` or `verify`; `config` (limits, checks), `budget` (mapped memory), `model`, `state` (export and import), `moe_session` |
+| `aegon-hexagon/src/gemma4_dsp/` | `session`, `model`, `state` (KV export and import) |
 | `aegon-hexagon/src/qwen4_moe_dsp/` | `session`, then `step` (one token) or `prefill`; `desc` (structs shared with the DSP), `expert_cache` |
+| `aegon-hexagon/src/bin/hvx_gemv_bench/` | `main` (options, order of the runs), then one file per kernel family |
 | `aegon-abi/src/` | `lib.rs` lists the parts: `engine`, `model`, `session`, `drafter`, `decode`, `images`, `packing` |
 
 ## Hexagon kernels (`dsp/`)
@@ -51,7 +60,7 @@ The largest modules are folders. Their `mod.rs` holds the imports and shared hel
   - **Starting that work:** `skel_dispatch` for one token, `skel_dispatch_batch` for batches.
   - **FastRPC methods:** `skel_gemma4`, `skel_qwen35`, `skel_qwen4_moe` and `skel_dory2` for token/step execution, `skel_*_batch` for prefill and verify, `skel_dense_step`, `skel_mtp`, `dflash_hvx` (Method 31 DFlash/DFlash2 ingest and draft), `skel_bench_ops`.
 - The other `*_hvx.inc` files are kernels by weight format, shared with the PC tests.
-- `hvx_*_verify.c` compile those same kernels for the PC with `hvx_host_emu.h`. The `aegon-hexagon` tests use them.
+- `hvx_*_verify.c` compile those same kernels for the PC with `hvx_host_emu.h`. The `aegon-hexagon` tests use them. The largest, `hvx_host_verify.c`, is one translation unit whose self-tests are in `host_verify/*.inc`.
 - `hmx_f16.inc` and `hmx_attn.inc` run prefill (Gemma 4, Qwen3.5/LFM/Granite, Dory2) and DFlash draft rounds on the HMX matrix unit:
   - **When:** target prefill batches of 16 or more tokens (prefill uses chunks of 128), plus DFlash draft blocks (`B >= 5`, and `B * G >= 32` for attention via `dflash_hvx.inc`). Target decode and target speculative verify always use HVX.
   - **Matmuls:** HVX threads expand Q4 weights to FP16 tiles in VTCM while thread 0 drives HMX. GEGLU runs on those tiles, so the MLP does not pass through main memory.
@@ -88,7 +97,15 @@ The SDK and bench scripts copy native libraries into `src/main/jniLibs/` and `sr
 ## The rest
 
 - `include/aegon.h`: the public C header. `bindings/expo-aegon` keeps an identical tracked copy.
-- `scripts/`: checks (`check.py`, `repo_policy.py`, `test-all.py`), builds, package verification, Q4 calibration (`calibrate-q4.py`) and Hugging Face publishing.
+- `scripts/`: checks (`check.py`, `repo_policy.py`, `test-all.py`), builds, package verification, Q4 calibration (`calibrate-q4.py`) and Hugging Face publishing. The files directly in `scripts/` are the commands; the larger ones keep their code in a folder:
+
+  | Folder | Holds |
+  |---|---|
+  | `scripts/policy/` | The checks behind `repo_policy.py`, by topic, each with its `test_*.py`. `registry.py` lists them; `test_registry.py` fails if a check has no test that makes it report a violation |
+  | `scripts/lib/` | Helpers used by several scripts: `cli.sh` (shell), `elf.py`, `calibration.py`, `loader.py`, `test_artifacts.py` (fake ELF, ZIP and AAR files). The `single-homes` check rejects copies elsewhere |
+  | `scripts/publish_hf/`, `scripts/gen_catalog/` | Packages behind `publish-hf.py` and `gen_catalog.py` |
+  | `scripts/verify-aar/`, `scripts/package-release/` | Python steps and templates called by the shell scripts of the same name |
+
 - `models.json`: the one place for model download links, sizes, SHA-256s and capabilities. `scripts/gen_catalog.py` writes `AegonCatalog.kt` (SDK), `catalog.ts` (Expo), `catalog.dart` (Flutter) and `CatalogData.kt` (bench app) from it, and checks it against `scripts/publish-hf.py`.
 - `site/`: static website; see `site/README.md`.
 - `.local/` (gitignored): worktrees, models, caches and mission notes.
