@@ -241,6 +241,53 @@ static inline size_t q4p_align128(size_t x) {
     return (x + 127u) & ~((size_t)127u);
 }
 
+enum {
+    Q4PT_HC_NORM = 0,
+    Q4PT_HC_DOWN,
+    Q4PT_HC_UP,
+    Q4PT_HC_MIX,
+    Q4PT_QKV,
+    Q4PT_BETA,
+    Q4PT_CONV,
+    Q4PT_DELTANET,
+    Q4PT_SSM_OUT,
+    Q4PT_ATTN_QKV,
+    Q4PT_ATTN_ROPE,
+    Q4PT_ATTN,
+    Q4PT_ATTN_OUT,
+    Q4PT_INJECT,
+    Q4PT_ROUTER,
+    Q4PT_TOPK,
+    Q4PT_SHEXP,
+    Q4PT_TRUNK_OTHER,
+    Q4PT_MOE_QUANT,
+    Q4PT_MOE_EXPERTS,
+    Q4PT_MOE_REDUCE,
+    Q4PT_MOE_OTHER,
+    Q4PT_DSP_TOTAL,
+    Q4PT_DSP_LAYERS,
+    Q4PT_DSP_TOKENS,
+    Q4PT_DSP_CALLS,
+    Q4PT_COUNT
+};
+static uint32_t g_q4p_prof_enabled = 0u;
+static uint64_t g_q4p_prof_ticks[Q4PT_COUNT];
+static uint64_t g_q4p_prof_last;
+
+static inline void q4p_prof_begin(void) {
+    if (__builtin_expect(g_q4p_prof_enabled, 0)) {
+        g_q4p_prof_last = read_utimer();
+    }
+}
+
+static inline void q4p_prof_mark(uint32_t slot) {
+    if (__builtin_expect(g_q4p_prof_enabled, 0)) {
+        uint64_t now = read_utimer();
+        g_q4p_prof_ticks[slot] += now - g_q4p_prof_last;
+        g_q4p_prof_last = now;
+    }
+}
+
 static int q4p_hc_mix_batch(
     const float *h_streams_b,
     const uint8_t *slab,
@@ -261,6 +308,7 @@ static int q4p_hc_mix_batch(
     float *up_b       = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hc_hs * 4u);
     if (off > sizeof(g_prefill_l2)) return -3;
 
+    q4p_prof_begin();
     for (uint32_t t = 0; t < batch; t++) {
         const float *ht = h_streams_b + (size_t)t * hc_hs;
         float *nt = hc_norm_b + (size_t)t * hc_hs;
@@ -268,12 +316,14 @@ static int q4p_hc_mix_batch(
             dsp_rmsnorm(ht + (size_t)s * hs, nw + (size_t)s * hs, hs, eps, nt + (size_t)s * hs);
         }
     }
+    q4p_prof_mark(Q4PT_HC_NORM);
 
     q4p_dispatch_quant_xb(hc_norm_b, batch, hc_hs);
     q4p_dispatch_q4_gemm_b(
         slab + down_qs_off, (const uint16_t *)(slab + down_sc_off),
         lr + hc, hc_hs, batch, down_b
     );
+    q4p_prof_mark(Q4PT_HC_DOWN);
 
     uint32_t down_stride = lr + hc;
     for (uint32_t t = 0; t < batch; t++) {
@@ -287,14 +337,17 @@ static int q4p_hc_mix_batch(
             inj[s] = 2.0f * dsp_sigmoid_fast(dt[lr + s] * inv_hc);
         }
     }
+    q4p_prof_mark(Q4PT_HC_MIX);
 
     q4p_dispatch_quant_xb(down_act_b, batch, lr);
     q4p_dispatch_q4_gemm_b(
         slab + up_qs_off, (const uint16_t *)(slab + up_sc_off),
         hc_hs, lr, batch, up_b
     );
+    q4p_prof_mark(Q4PT_HC_UP);
 
     dispatch_hc_sigmoid_mix_b(up_b, hc_norm_b, mixed_out_b, hs, hc, batch, inv_hc);
+    q4p_prof_mark(Q4PT_HC_MIX);
     return 0;
 }
 
@@ -362,12 +415,14 @@ static int q4p_run_trunk_batch(
     float *beta_buf    = (float *)(g_l2_scratch + 428u * 1024u);
     float *attn_inj_b  = (float *)(g_l2_scratch + 436u * 1024u);
 
+    q4p_prof_begin();
     if (aux_all != g_q4p_aux_b) {
         __builtin_memcpy(g_q4p_aux_b, aux_all, (size_t)batch * 128u * sizeof(float));
     }
     if ((D->op_code == 0u) && (D->flags & 1u)) {
         __builtin_memcpy(h_streams_b, h_in, (size_t)batch * hc_hs * sizeof(float));
     }
+    q4p_prof_mark(Q4PT_TRUNK_OTHER);
 
     if (std_res) {
         const float *nw = (const float *)(slab + L->hc_attn_norm_off);
@@ -375,6 +430,7 @@ static int q4p_run_trunk_batch(
             dsp_rmsnorm(h_streams_b + (size_t)t * hs, nw, hs, eps, mixed_in_b + (size_t)t * hs);
             attn_inj_b[t] = 1.0f;
         }
+        q4p_prof_mark(Q4PT_HC_NORM);
     } else if (q4p_hc_mix_batch(
         h_streams_b, slab,
         L->hc_attn_norm_off,
@@ -386,11 +442,13 @@ static int q4p_run_trunk_batch(
         return -3;
     } else {
         aegon_aux_tap_record_batch(g_q4_cur_layer_idx, mixed_in_b, batch, hs, hs);
+        q4p_prof_mark(Q4PT_TRUNK_OTHER);
     }
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         uint32_t nb = batch < Q4_DBG_MAX_TOKS ? batch : Q4_DBG_MAX_TOKS;
         for (uint32_t t = 0; t < nb; t++) q4_dbg_record_f32(g_q4_dbg_layer, t, 0u, mixed_in_b + (size_t)t * hs, hs);
     }
+    q4p_prof_mark(Q4PT_TRUNK_OTHER);
 
     uint32_t md = L->mat_dtypes;
     uint32_t hp = L->had_log2_pack;
@@ -410,6 +468,7 @@ static int q4p_run_trunk_batch(
             slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
             3u * hs, hs, batch, bcx_b
         );
+        q4p_prof_mark(Q4PT_QKV);
 
         uint8_t *snap_buf = (D->snap_dsp_va != 0u && batch >= 2u)
             ? (uint8_t *)(uintptr_t)D->snap_dsp_va
@@ -427,6 +486,7 @@ static int q4p_run_trunk_batch(
         g_ctx.shortconv_job.snap_conv_base = snap_buf ? (float *)(snap_buf + D->snap_conv_off) : NULL;
         g_ctx.shortconv_job.snap_stride_f32 = snap_stride_f32;
         dispatch_current_job();
+        q4p_prof_mark(Q4PT_CONV);
 
         uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
         dispatch_quant_xb_ex(y_b, batch, hs, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
@@ -435,6 +495,7 @@ static int q4p_run_trunk_batch(
             slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
             hs, hs, batch, sublayer_b
         );
+        q4p_prof_mark(Q4PT_SSM_OUT);
     } else if (!L->is_full_attn) {
         size_t qkv_gate_bytes = q4p_align128((size_t)batch * (qkv_dim + inner) * 4u);
         size_t qkv_bytes      = q4p_align128((size_t)batch * qkv_dim * 4u);
@@ -460,6 +521,7 @@ static int q4p_run_trunk_batch(
             slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
             qkv_dim + inner, hs, batch, qkv_gate_b
         );
+        q4p_prof_mark(Q4PT_QKV);
 
         const float *ba_f32 = (const float *)(slab + L->beta_alpha_f32_off);
         dispatch_f32_gemm_ab_b(
@@ -484,6 +546,7 @@ static int q4p_run_trunk_batch(
                 }
             }
         }
+        q4p_prof_mark(Q4PT_BETA);
 
         uint8_t *snap_buf = (D->snap_dsp_va != 0u && batch >= 2u)
             ? (uint8_t *)(uintptr_t)D->snap_dsp_va
@@ -504,6 +567,7 @@ static int q4p_run_trunk_batch(
                 __builtin_memcpy(row + qkv_dim, alpha_buf + (size_t)t * 64u, 64u * sizeof(float));
                 __builtin_memcpy(row + qkv_dim + 64u, beta_buf + (size_t)t * 64u, 64u * sizeof(float));
             }
+            q4p_prof_mark(Q4PT_TRUNK_OTHER);
         }
 
         g_ctx.job_kind = JOB_KIND_CONV_SILU_B;
@@ -515,6 +579,7 @@ static int q4p_run_trunk_batch(
         g_ctx.conv_job.snap_conv_base = (snap_buf && !snap_replay) ? (float *)(snap_buf + D->snap_conv_off) : NULL;
         g_ctx.conv_job.snap_conv_stride_f32 = snap_stride_f32;
         dispatch_current_job();
+        q4p_prof_mark(Q4PT_CONV);
 
         g_ctx.job_kind = JOB_KIND_DELTANET_B;
         g_ctx.dn_job.q_all = qkv_b;
@@ -539,6 +604,7 @@ static int q4p_run_trunk_batch(
         g_ctx.dn_job.snap_s_base = (snap_buf && !snap_replay) ? (float *)(snap_buf + D->snap_s_off) : NULL;
         g_ctx.dn_job.snap_s_stride_f32 = snap_stride_f32;
         dispatch_current_job();
+        q4p_prof_mark(Q4PT_DELTANET);
 
         uint32_t out_dt = mat_dtype_at(md, 3u);
         dispatch_quant_xb_ex(attn_b, batch, inner, qmask_for_dtype(out_dt), had_at(hp, 1u));
@@ -547,6 +613,7 @@ static int q4p_run_trunk_batch(
             slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
             hs, inner, batch, sublayer_b
         );
+        q4p_prof_mark(Q4PT_SSM_OUT);
     } else {
         size_t q_gate_bytes = gated_attn ? q4p_align128((size_t)batch * q_dim * 2u * 4u) : 0u;
         size_t kv_bytes     = q4p_align128((size_t)batch * kv_dim * 4u);
@@ -588,6 +655,7 @@ static int q4p_run_trunk_batch(
         dispatch_mat_gemm_b_ex(q_dt, q_st, slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), gated_attn ? (q_dim * 2u) : q_dim, hs, batch, gated_attn ? q_gate_b : q_buf_b);
         dispatch_mat_gemm_b_ex(k_dt, k_st, slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, batch, k_b);
         dispatch_mat_gemm_b_ex(v_dt, v_st, slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, batch, v_b);
+        q4p_prof_mark(Q4PT_ATTN_QKV);
 
         float *kv_k_base = (float *)(state_buf + L->kv_k_off);
         float *kv_v_base = (float *)(state_buf + L->kv_v_off);
@@ -618,6 +686,7 @@ static int q4p_run_trunk_batch(
         g_ctx.qkv_rope_job.pos0 = pos0;
         g_ctx.qkv_rope_job.kv_fmt = kv_fmt;
         dispatch_current_job();
+        q4p_prof_mark(Q4PT_ATTN_ROPE);
 
         g_ctx.job_kind = JOB_KIND_ATTN_B;
         g_ctx.attn_job.q_buf = q_buf_b;
@@ -639,10 +708,12 @@ static int q4p_run_trunk_batch(
         g_ctx.attn_job.kv_fmt = kv_fmt;
         g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
+        q4p_prof_mark(Q4PT_ATTN);
 
         uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
         dispatch_quant_xb_ex(attn_b, batch, q_dim, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
         dispatch_mat_gemm_b_ex(out_dt, out_st, slab + L->o_qs_off, slab + L->o_hi_off, (const uint16_t *)(slab + L->o_sc_off), hs, q_dim, batch, sublayer_b);
+        q4p_prof_mark(Q4PT_ATTN_OUT);
     }
 
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
@@ -663,6 +734,7 @@ static int q4p_run_trunk_batch(
             }
         }
     }
+    q4p_prof_mark(Q4PT_INJECT);
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         uint32_t nb = batch < Q4_DBG_MAX_TOKS ? batch : Q4_DBG_MAX_TOKS;
         for (uint32_t t = 0; t < nb; t++) q4_dbg_record_f32(g_q4_dbg_layer, t, 2u, h_streams_b + (size_t)t * hc_hs, hc_hs);
@@ -674,6 +746,7 @@ static int q4p_run_trunk_batch(
             dsp_rmsnorm(h_streams_b + (size_t)t * hs, nw, hs, eps, mixed_in_b + (size_t)t * hs);
             ffn_inj_b[t] = 1.0f;
         }
+        q4p_prof_mark(Q4PT_HC_NORM);
     } else if (q4p_hc_mix_batch(
         h_streams_b, slab,
         L->hc_ffn_norm_off,
@@ -688,6 +761,7 @@ static int q4p_run_trunk_batch(
         uint32_t nb = batch < Q4_DBG_MAX_TOKS ? batch : Q4_DBG_MAX_TOKS;
         for (uint32_t t = 0; t < nb; t++) q4_dbg_record_f32(g_q4_dbg_layer, t, 3u, mixed_in_b + (size_t)t * hs, hs);
     }
+    q4p_prof_mark(Q4PT_TRUNK_OTHER);
 
     uint32_t n_exp = L->num_experts;
     uint32_t top_k = L->top_k;
@@ -718,6 +792,7 @@ static int q4p_run_trunk_batch(
             );
         }
     }
+    q4p_prof_mark(Q4PT_ROUTER);
 
     const float *r_bias = (L->router_bias_f32_off != 0u) ? (const float *)(slab + L->router_bias_f32_off) : NULL;
     for (uint32_t t = 0; t < batch; t++) {
@@ -737,6 +812,7 @@ static int q4p_run_trunk_batch(
             q4_dbg_record_u32(g_q4_dbg_layer, t, 4u, rwords, top_k * 2u);
         }
     }
+    q4p_prof_mark(Q4PT_TOPK);
 
     if (L->shexp_inter == 0u) {
         __builtin_memset(shexp_out_b, 0, (size_t)batch * hs * sizeof(float));
@@ -801,6 +877,7 @@ static int q4p_run_trunk_batch(
             }
         }
     }
+    q4p_prof_mark(Q4PT_SHEXP);
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         uint32_t nb = batch < Q4_DBG_MAX_TOKS ? batch : Q4_DBG_MAX_TOKS;
         for (uint32_t t = 0; t < nb; t++) q4_dbg_record_f32(g_q4_dbg_layer, t, 5u, shexp_out_b + (size_t)t * hs, hs);
@@ -850,11 +927,15 @@ static int q4p_run_moe_group_batch(
         float *ffn_inj_b   = (float *)(g_prefill_l2 + Q4P_OFF_FFN_INJ);
 
         if (D->flags & 1u) {
+            q4p_prof_begin();
             if (in_is_q3) {
                 dispatch_q3_stripe_quant_xb(mixed_in_b, batch, hs, 0u);
             } else {
                 dispatch_q4_stripe_quant_xb(mixed_in_b, batch, hs);
             }
+            q4p_prof_mark(Q4PT_MOE_QUANT);
+        } else {
+            q4p_prof_begin();
         }
 
         size_t exp_out_bytes = (size_t)batch * (size_t)top_k * (size_t)hs * sizeof(float);
@@ -977,6 +1058,7 @@ static int q4p_run_moe_group_batch(
         }
 
         if (D->flags & 2u) {
+            q4p_prof_mark(Q4PT_MOE_EXPERTS);
             if (use_canonical) {
                 g_ctx.job_kind = JOB_KIND_Q4_MOE_REDUCE_B;
                 g_ctx.q4_red_b_job.shexp_out_b = shexp_out_b;
@@ -998,9 +1080,13 @@ static int q4p_run_moe_group_batch(
                     }
                 }
             }
+            q4p_prof_mark(Q4PT_MOE_REDUCE);
             if (g_q4_cur_std_res) {
                 aegon_aux_tap_record_batch(g_q4_cur_layer_idx, h_streams_b, batch, hs, hc * hs);
             }
+            q4p_prof_mark(Q4PT_MOE_OTHER);
+        } else {
+            q4p_prof_mark(Q4PT_MOE_EXPERTS);
         }
         *out_total_pairs = total_pairs;
         return 0;
@@ -1016,6 +1102,7 @@ static int q4p_run_moe_group_batch(
     uint8_t *q2g_table = g_prefill_l2 + Q4P_OFF_Q2G_TABLE;
     uint8_t *q3g_table = g_prefill_l2 + Q4P_OFF_Q3G_TABLE;
 
+    q4p_prof_begin();
     uint32_t is_g64   = (D->flags & 8u) != 0u;
     uint32_t is_q3    = (D->flags & Q4P_FLAG_IS_Q3G32) != 0u;
     uint32_t is_mixed = (D->flags & Q4P_FLAG_MIXED_DTYPE) != 0u;
@@ -1075,6 +1162,7 @@ static int q4p_run_moe_group_batch(
                 }
             }
         }
+        q4p_prof_mark(Q4PT_MOE_QUANT);
     }
 
     size_t exp_out_bytes = (size_t)batch * (size_t)top_k * (size_t)hs * sizeof(float);
@@ -1088,6 +1176,7 @@ static int q4p_run_moe_group_batch(
         if (is_mixed && AEGON_GRP_DTYPE(raw_nt) > AEGON_EXP_DTYPE_Q3_G32) return -2;
         if (m > 0u && m <= batch) total_pairs += m;
     }
+    q4p_prof_mark(Q4PT_MOE_OTHER);
 
     if (use_canonical && n_groups >= g_ctx.n_threads) {
         if (is_mixed) {
@@ -1371,6 +1460,7 @@ static int q4p_run_moe_group_batch(
     }
 
     if (D->flags & 2u) {
+        q4p_prof_mark(Q4PT_MOE_EXPERTS);
         if (use_canonical) {
             g_ctx.job_kind = JOB_KIND_Q4_MOE_REDUCE_B;
             g_ctx.q4_red_b_job.shexp_out_b = shexp_out_b;
@@ -1392,6 +1482,7 @@ static int q4p_run_moe_group_batch(
                 }
             }
         }
+        q4p_prof_mark(Q4PT_MOE_REDUCE);
         if (g_q4_cur_std_res) {
             aegon_aux_tap_record_batch(g_q4_cur_layer_idx, h_streams_b, batch, hs, hc * hs);
         }
@@ -1401,6 +1492,9 @@ static int q4p_run_moe_group_batch(
             for (uint32_t t = 0; t < nb; t++) q4_dbg_record_f32(g_q4_dbg_layer, t, 6u, h_streams_b + (size_t)t * hc_hs, hc_hs);
             g_q4_dbg_layer++;
         }
+        q4p_prof_mark(Q4PT_MOE_OTHER);
+    } else {
+        q4p_prof_mark(Q4PT_MOE_EXPERTS);
     }
 
     *out_total_pairs = total_pairs;
@@ -1558,6 +1652,31 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
             return 0;
         } else if (D->flags == 7u) {
             return op_replay_qwen4_deltanet(pra, n_in, n_out);
+        } else if (D->flags == 8u) {
+            if (D->batch == 1u) {
+                __builtin_memset(g_q4p_prof_ticks, 0, sizeof(g_q4p_prof_ticks));
+                g_q4p_prof_enabled = 1u;
+                return 0;
+            }
+            if (pra[n_in].buf.nLen < sizeof(g_q4p_prof_ticks)) return -3;
+            __builtin_memcpy(pra[n_in].buf.pv, g_q4p_prof_ticks, sizeof(g_q4p_prof_ticks));
+            __builtin_memset(g_q4p_prof_ticks, 0, sizeof(g_q4p_prof_ticks));
+            if (D->batch == 0u) g_q4p_prof_enabled = 0u;
+            return 0;
+        } else if (D->flags == 9u) {
+            size_t bytes = (size_t)D->up_bytes;
+            if (bytes > (size_t)Q4_PREFILL_MAX_B * 8192u * sizeof(float)) return -2;
+            uint8_t *hs_buf = g_prefill_l2 + Q4P_OFF_H_STREAMS;
+            if (D->batch == 0u) {
+                if (pra[n_in].buf.nLen < bytes) return -3;
+                __builtin_memcpy(pra[n_in].buf.pv, hs_buf, bytes);
+                return 0;
+            } else if (D->batch == 1u) {
+                if (n_in < 2u || pra[1].buf.nLen < bytes) return -3;
+                __builtin_memcpy(hs_buf, pra[1].buf.pv, bytes);
+                return 0;
+            }
+            return -4;
         }
         return -4;
     }
@@ -1617,6 +1736,14 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
 
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
+    if (__builtin_expect(g_q4p_prof_enabled, 0)) {
+        g_q4p_prof_ticks[Q4PT_DSP_TOTAL] += t1 - t0;
+        g_q4p_prof_ticks[Q4PT_DSP_CALLS] += 1u;
+        if (rc == 0 && D->op_code == 1u && (D->flags & 2u)) {
+            g_q4p_prof_ticks[Q4PT_DSP_LAYERS] += 1u;
+            g_q4p_prof_ticks[Q4PT_DSP_TOKENS] += batch;
+        }
+    }
     hvx_leave(locked);
 
     uint64_t *stats = (uint64_t *)pra[n_in + 1].buf.pv;

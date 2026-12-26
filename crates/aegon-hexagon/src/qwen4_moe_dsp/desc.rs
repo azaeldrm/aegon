@@ -257,6 +257,46 @@ pub(super) const Q4_TRUNK_STEPS: [&str; 16] = [
     "attn_out", "inject", "router", "topk", "shexp",
 ];
 
+pub(super) const Q4PT_MOE_QUANT: usize = 18;
+pub(super) const Q4PT_DSP_TOTAL: usize = 22;
+pub(super) const Q4PT_DSP_LAYERS: usize = 23;
+pub(super) const Q4PT_DSP_CALLS: usize = 25;
+pub(super) const Q4PT_COUNT: usize = 26;
+
+pub(super) const Q4P_PROF_TRUNK_NAMES: [&str; 18] = [
+    "hc_norm",
+    "hc_down",
+    "hc_up",
+    "hc_mix",
+    "qkv",
+    "beta",
+    "conv",
+    "deltanet",
+    "ssm_out",
+    "attn_qkv",
+    "attn_rope",
+    "attn",
+    "attn_out",
+    "inject",
+    "router",
+    "topk",
+    "shexp",
+    "trunk_other",
+];
+
+pub(super) const Q4P_PROF_MOE_NAMES: [&str; 4] = [
+    "moe_quant",
+    "moe_experts",
+    "moe_reduce",
+    "moe_other",
+];
+
+const _: () = {
+    assert!(Q4P_PROF_TRUNK_NAMES.len() == Q4PT_MOE_QUANT);
+    assert!(Q4PT_MOE_QUANT + Q4P_PROF_MOE_NAMES.len() == Q4PT_DSP_TOTAL);
+    assert!(Q4PT_DSP_CALLS + 1 == Q4PT_COUNT);
+};
+
 pub(crate) fn utimer_ns(ticks: u64) -> u64 {
     ticks * 10_000 / 192
 }
