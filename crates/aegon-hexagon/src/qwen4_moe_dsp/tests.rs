@@ -3836,3 +3836,77 @@ fn qwen4_moe_hexagon_lm_head_dsp_info_any_accepts_q4_and_rejects_invalid() {
     let _ = std::fs::remove_file(&p_miss);
     drop(va);
 }
+
+#[test]
+fn big_prefill_batch_l2_slots_minicpm_cap_and_split_groups() {
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+
+    let q4 = sample_qwen4_35b_cfg();
+    assert!(supports_big_prefill_batch(&q4));
+    assert!(q4p_big_batch_fits_l2(&q4, 64, false));
+    assert!(q4p_big_batch_fits_l2(&q4, 128, false));
+    assert!(q4p_big_batch_fits_l2(&q4, 64, true));
+    assert!(!q4p_big_batch_fits_l2(&q4, 128, true));
+
+    assert_eq!(compute_max_prefill_batch_big(&q4, 2800, false, 128), 128);
+    assert_eq!(compute_max_prefill_batch_big(&q4, 2800, false, 64), 64);
+    assert_eq!(compute_max_prefill_batch_big(&q4, 2800, false, 32), 32);
+    let mixed_b = compute_max_prefill_batch_big(&q4, 2800, true, 128);
+    assert!((64..128).contains(&mixed_b), "got mixed_b={mixed_b}");
+    assert_eq!(compute_max_prefill_batch_big(&q4, 271, false, 128), 31);
+    assert_eq!(compute_max_prefill_batch_big(&q4, 144, false, 128), 16);
+
+    let mut mcpm = sample_qwen4_35b_cfg();
+    mcpm.hc_count = 1;
+    assert!(!supports_big_prefill_batch(&mcpm));
+    assert_eq!(compute_max_prefill_batch_big(&mcpm, 2800, false, 128), 32);
+
+    let mut cfg = sample_qwen4_35b_cfg();
+    cfg.num_hidden_layers = 1;
+    cfg.num_experts = 4;
+    cfg.num_experts_per_tok = 2;
+    let hs = cfg.hidden_size;
+    let inter = cfg.moe_intermediate_size;
+    let rec = ExpertDType::Q2G64.record_bytes(hs, inter);
+    let slot_stride = align_up((rec + 128) as u64, 4096) as usize;
+    let mut slab = vec![0u8; 8 * slot_stride];
+    let storage: Vec<ExpertSlotStorage> = (0..8)
+        .map(|i| ExpertSlotStorage {
+            slab_idx: 0,
+            offset: i * slot_stride,
+            stride: slot_stride,
+            ptr: unsafe { slab.as_mut_ptr().add(i * slot_stride) },
+            dsp_va: 0x4000_0000 + (i * slot_stride) as u32,
+        })
+        .collect();
+    let path = std::env::temp_dir().join(format!("aegon_p2_split_{}.aegon", std::process::id()));
+    let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, &cfg.to_json_bytes(), b"").unwrap();
+    let exp_data = vec![0u8; 4 * rec];
+    wr.add_tensor_with_flags("blk.0.exps_q2g64", DType::Q2G64, &[4, rec as u64], 0, &exp_data)
+        .unwrap();
+    wr.finish().unwrap();
+    let weights = aegon_core::weights::WeightSource::open(&path).unwrap();
+    let en = inspect_layer_experts(&weights, &cfg, 0).unwrap();
+
+    let mut routes = vec![Qwen4RouteOut::default(); 64];
+    for (t, r) in routes.iter_mut().enumerate() {
+        r.top_idx[..2].copy_from_slice(&[0, 1 + (t as u32 & 1)]);
+        r.top_w[..2].copy_from_slice(&[0.6, 0.4]);
+    }
+    let mut engine = HexagonCacheEngine::new(1, 4, 2, 8, slot_stride, 1);
+    let plan = engine
+        .plan_grouped_batch(&storage, &weights, 0, &en, &routes, 2)
+        .unwrap();
+    assert_eq!(plan.unique_experts, 3);
+    assert_eq!(plan.miss_ptrs.len(), 3);
+    assert_eq!(plan.miss_group_ranges.len(), 3);
+    assert_eq!(plan.miss_groups.len(), 4);
+    assert_eq!(plan.miss_group_ranges[0], 0..2);
+    assert_eq!(plan.miss_groups[0].n_toks, 32);
+    assert_eq!(plan.miss_groups[1].n_toks, 32);
+    assert_eq!(plan.miss_groups[0].exp_dsp_va, plan.miss_groups[1].exp_dsp_va);
+    assert_eq!(plan.miss_groups[2].n_toks, 32);
+    assert_eq!(plan.miss_groups[3].n_toks, 32);
+    engine.drain_prefetches();
+    let _ = std::fs::remove_file(&path);
+}

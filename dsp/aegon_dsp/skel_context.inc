@@ -98,6 +98,7 @@ typedef struct {
 } hc_sigmoid_mix_job_t;
 
 #define Q4_PREFILL_MAX_B    32u
+#define Q4P_BIG_MAX_B       128u
 #define Q4_PREFILL_MAX_UNIQ 512u
 
 typedef struct {
@@ -411,7 +412,7 @@ static float   g_q4_thr_gate[4][2048] __attribute__((aligned(128)));
 static float   g_q4_thr_up[4][2048]   __attribute__((aligned(128)));
 static float   g_q4_exp_out[16][2048] __attribute__((aligned(128)));
 static float   g_q4_exp_w[16];
-static float   g_q4p_exp_w[Q4_PREFILL_MAX_B][16];
+static float   g_q4p_exp_w[Q4P_BIG_MAX_B][16];
 static float   g_q4p_aux_b[Q4_PREFILL_MAX_B * 128u] __attribute__((aligned(128)));
 
 #define Q4_DBG_MAX_LAYERS 64u

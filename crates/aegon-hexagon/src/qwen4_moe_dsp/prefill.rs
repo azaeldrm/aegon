@@ -350,6 +350,7 @@ impl Qwen4MoeHexagonSession {
     ) -> Result<Qwen4VerifyStats, String> {
         let cfg = &model.cfg;
         let batch = chunk_toks.len();
+        let is_big = batch > Q4_PREFILL_MAX_B;
         let hs = cfg.hidden_size;
         let hc = cfg.hc_count;
         let hc_hs = cfg.hc_hidden_size();
@@ -472,101 +473,53 @@ impl Qwen4MoeHexagonSession {
                 if want_la && self.lookahead_mixed_b.len() < batch * hs {
                     self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
                 }
-                let trunk_flags = (if load_h_in { 1u32 } else { 0u32 })
-                    | (if want_la { 2u32 } else { 0u32 })
-                    | (if use_dn_snap { Q4P_FLAG_SNAP_REPLAY } else { 0u32 });
-
-                let trunk_desc = Qwen4PrefillDesc {
-                    op_code: 0,
-                    batch: batch as u32,
-                    flags: trunk_flags,
-                    hs: hs as u32,
-                    hc: hc as u32,
-                    inter: cfg.moe_intermediate_size as u32,
-                    gate_bytes: 0,
-                    up_bytes: 0,
-                    n_groups: 0,
-                    snap_dsp_va: if use_dn_snap {
-                        self.snap_dsp_va as u32
-                    } else {
-                        0
-                    },
-                    snap_step_stride: snap_inputs_off,
-                    snap_conv_off,
-                    snap_s_off,
-                    exps_had_log2: 0,
-                    top_k: top_k as u32,
-                    layer: ldesc,
-                };
-                let t_tr = prof_on.then(Instant::now);
-                if want_la {
-                    let mut trunk_args = [
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: (&trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
-                                n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
-                            },
-                        },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: aux_batch.as_ptr() as *mut c_void,
-                                n_len: batch * 128 * 4,
-                            },
-                        },
-                        if load_h_in {
-                            RemoteArg {
-                                buf: RemoteBuf {
-                                    pv: h_streams_b.as_ptr() as *mut c_void,
-                                    n_len: batch * hc_hs * 4,
-                                },
-                            }
-                        } else {
-                            RemoteArg {
-                                buf: RemoteBuf {
-                                    pv: dummy_in.as_mut_ptr().cast(),
-                                    n_len: 4,
-                                },
-                            }
-                        },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: routes.as_mut_ptr().cast(),
-                                n_len: batch * std::mem::size_of::<Qwen4RouteOut>(),
-                            },
-                        },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: trunk_stats.as_mut_ptr().cast(),
-                                n_len: std::mem::size_of_val(&trunk_stats),
-                            },
-                        },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: self.lookahead_mixed_b.as_mut_ptr().cast(),
-                                n_len: batch * hs * 4,
-                            },
-                        },
-                    ];
-                    model.rpc.invoke(model.dsp_handle, 16, 3, 3, &mut trunk_args)?;
+                let en_cur = &model.expert_names[l];
+                let big_dtype_flag = if en_cur.is_aegon_mixed() {
+                    Q4P_FLAG_MIXED_DTYPE
+                } else if let Some(dt) = en_cur.aegon_homogeneous_dtype() {
+                    match dt {
+                        ExpertDType::Q2G32 => 0u32,
+                        ExpertDType::Q2G64 => Q4P_FLAG_IS_G64,
+                        ExpertDType::Q3G32 => Q4P_FLAG_IS_Q3G32,
+                        ExpertDType::Q4G32 => 0u32,
+                    }
                 } else {
-                    let mut trunk_args = [
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: (&trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
-                                n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
-                            },
-                        },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: aux_batch.as_ptr() as *mut c_void,
-                                n_len: batch * 128 * 4,
-                            },
-                        },
-                        if load_h_in {
+                    0u32
+                };
+
+                let t_tr = prof_on.then(Instant::now);
+                if is_big {
+                    let mut sub_off = 0usize;
+                    while sub_off < batch {
+                        let sub_b = (batch - sub_off).min(Q4_PREFILL_MAX_B);
+                        let mut sdesc = ldesc;
+                        sdesc.pos = (pos0 + sub_off) as u32;
+                        let trunk_flags = (if load_h_in { 1u32 } else { 0u32 })
+                            | (if want_la { 2u32 } else { 0u32 })
+                            | big_dtype_flag;
+                        let trunk_desc = Qwen4PrefillDesc {
+                            op_code: 3,
+                            batch: sub_b as u32,
+                            flags: trunk_flags,
+                            hs: hs as u32,
+                            hc: hc as u32,
+                            inter: cfg.moe_intermediate_size as u32,
+                            gate_bytes: batch as u32,
+                            up_bytes: sub_off as u32,
+                            n_groups: 0,
+                            snap_dsp_va: 0,
+                            snap_step_stride: 0,
+                            snap_conv_off: 0,
+                            snap_s_off: 0,
+                            exps_had_log2: en_cur.exps_had_log2,
+                            top_k: top_k as u32,
+                            layer: sdesc,
+                        };
+                        let h_arg = if load_h_in {
                             RemoteArg {
                                 buf: RemoteBuf {
-                                    pv: h_streams_b.as_ptr() as *mut c_void,
-                                    n_len: batch * hc_hs * 4,
+                                    pv: h_streams_b[sub_off * hc_hs..(sub_off + sub_b) * hc_hs].as_ptr() as *mut c_void,
+                                    n_len: sub_b * hc_hs * 4,
                                 },
                             }
                         } else {
@@ -576,21 +529,194 @@ impl Qwen4MoeHexagonSession {
                                     n_len: 4,
                                 },
                             }
+                        };
+                        if want_la {
+                            let mut trunk_args = [
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: (&trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
+                                        n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+                                    },
+                                },
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: aux_batch[sub_off * 128..(sub_off + sub_b) * 128].as_ptr() as *mut c_void,
+                                        n_len: sub_b * 128 * 4,
+                                    },
+                                },
+                                h_arg,
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: routes[sub_off..sub_off + sub_b].as_mut_ptr().cast(),
+                                        n_len: sub_b * std::mem::size_of::<Qwen4RouteOut>(),
+                                    },
+                                },
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: trunk_stats.as_mut_ptr().cast(),
+                                        n_len: std::mem::size_of_val(&trunk_stats),
+                                    },
+                                },
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: self.lookahead_mixed_b[sub_off * hs..(sub_off + sub_b) * hs].as_mut_ptr().cast(),
+                                        n_len: sub_b * hs * 4,
+                                    },
+                                },
+                            ];
+                            model.rpc.invoke(model.dsp_handle, 16, 3, 3, &mut trunk_args)?;
+                        } else {
+                            let mut trunk_args = [
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: (&trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
+                                        n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+                                    },
+                                },
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: aux_batch[sub_off * 128..(sub_off + sub_b) * 128].as_ptr() as *mut c_void,
+                                        n_len: sub_b * 128 * 4,
+                                    },
+                                },
+                                h_arg,
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: routes[sub_off..sub_off + sub_b].as_mut_ptr().cast(),
+                                        n_len: sub_b * std::mem::size_of::<Qwen4RouteOut>(),
+                                    },
+                                },
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: trunk_stats.as_mut_ptr().cast(),
+                                        n_len: std::mem::size_of_val(&trunk_stats),
+                                    },
+                                },
+                            ];
+                            model.rpc.invoke(model.dsp_handle, 16, 3, 2, &mut trunk_args)?;
+                        }
+                        sub_off += sub_b;
+                    }
+                } else {
+                    let trunk_flags = (if load_h_in { 1u32 } else { 0u32 })
+                        | (if want_la { 2u32 } else { 0u32 })
+                        | (if use_dn_snap { Q4P_FLAG_SNAP_REPLAY } else { 0u32 });
+
+                    let trunk_desc = Qwen4PrefillDesc {
+                        op_code: 0,
+                        batch: batch as u32,
+                        flags: trunk_flags,
+                        hs: hs as u32,
+                        hc: hc as u32,
+                        inter: cfg.moe_intermediate_size as u32,
+                        gate_bytes: 0,
+                        up_bytes: 0,
+                        n_groups: 0,
+                        snap_dsp_va: if use_dn_snap {
+                            self.snap_dsp_va as u32
+                        } else {
+                            0
                         },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: routes.as_mut_ptr().cast(),
-                                n_len: batch * std::mem::size_of::<Qwen4RouteOut>(),
+                        snap_step_stride: snap_inputs_off,
+                        snap_conv_off,
+                        snap_s_off,
+                        exps_had_log2: 0,
+                        top_k: top_k as u32,
+                        layer: ldesc,
+                    };
+                    if want_la {
+                        let mut trunk_args = [
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: (&trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
+                                    n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+                                },
                             },
-                        },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: trunk_stats.as_mut_ptr().cast(),
-                                n_len: std::mem::size_of_val(&trunk_stats),
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: aux_batch.as_ptr() as *mut c_void,
+                                    n_len: batch * 128 * 4,
+                                },
                             },
-                        },
-                    ];
-                    model.rpc.invoke(model.dsp_handle, 16, 3, 2, &mut trunk_args)?;
+                            if load_h_in {
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: h_streams_b.as_ptr() as *mut c_void,
+                                        n_len: batch * hc_hs * 4,
+                                    },
+                                }
+                            } else {
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: dummy_in.as_mut_ptr().cast(),
+                                        n_len: 4,
+                                    },
+                                }
+                            },
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: routes.as_mut_ptr().cast(),
+                                    n_len: batch * std::mem::size_of::<Qwen4RouteOut>(),
+                                },
+                            },
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: trunk_stats.as_mut_ptr().cast(),
+                                    n_len: std::mem::size_of_val(&trunk_stats),
+                                },
+                            },
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: self.lookahead_mixed_b.as_mut_ptr().cast(),
+                                    n_len: batch * hs * 4,
+                                },
+                            },
+                        ];
+                        model.rpc.invoke(model.dsp_handle, 16, 3, 3, &mut trunk_args)?;
+                    } else {
+                        let mut trunk_args = [
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: (&trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
+                                    n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+                                },
+                            },
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: aux_batch.as_ptr() as *mut c_void,
+                                    n_len: batch * 128 * 4,
+                                },
+                            },
+                            if load_h_in {
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: h_streams_b.as_ptr() as *mut c_void,
+                                        n_len: batch * hc_hs * 4,
+                                    },
+                                }
+                            } else {
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: dummy_in.as_mut_ptr().cast(),
+                                        n_len: 4,
+                                    },
+                                }
+                            },
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: routes.as_mut_ptr().cast(),
+                                    n_len: batch * std::mem::size_of::<Qwen4RouteOut>(),
+                                },
+                            },
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: trunk_stats.as_mut_ptr().cast(),
+                                    n_len: std::mem::size_of_val(&trunk_stats),
+                                },
+                            },
+                        ];
+                        model.rpc.invoke(model.dsp_handle, 16, 3, 2, &mut trunk_args)?;
+                    }
                 }
                 if let Some(t) = t_tr {
                     let dt = t.elapsed().as_nanos() as u64;
@@ -626,7 +752,7 @@ impl Qwen4MoeHexagonSession {
                 prof.plan_cpu_ns += dt.saturating_sub(dw);
             }
 
-            let layer_uniq = (plan.hit_groups.len() + plan.miss_groups.len()) as u64;
+            let layer_uniq = plan.unique_experts;
             let mut layer_misses = 0u64;
             let mut layer_miss_bytes = 0u64;
             pass_stats.unique_experts += layer_uniq;
@@ -697,7 +823,8 @@ impl Qwen4MoeHexagonSession {
                 }
             }
 
-            let can_fuse_next = !replay_on
+            let can_fuse_next = !is_big
+                && !replay_on
                 && (l + 1 < cfg.num_hidden_layers)
                 && model.ple_weights[l + 1].is_none();
             let want_next_la =
@@ -710,6 +837,7 @@ impl Qwen4MoeHexagonSession {
                 || (l + 1 == cfg.num_hidden_layers && need_final_h);
 
             let make_moe_desc = |n_groups: usize, flags: u32, fuse_next: bool| {
+                let eff_flags = if is_big { flags & !1u32 } else { flags };
                 let mut desc = build_prefill_moe_desc(
                     en,
                     batch,
@@ -718,8 +846,11 @@ impl Qwen4MoeHexagonSession {
                     cfg.moe_intermediate_size,
                     top_k,
                     n_groups,
-                    flags,
+                    eff_flags,
                 );
+                if is_big {
+                    desc.op_code = 4;
+                }
                 if fuse_next {
                     let nl = l + 1;
                     desc.flags |= 16u32 | if want_next_la { 32u32 } else { 0u32 };
@@ -749,7 +880,7 @@ impl Qwen4MoeHexagonSession {
                 desc
             };
 
-            let n_miss_uniq = plan.miss_groups.len();
+            let n_miss_uniq = plan.miss_ptrs.len();
             let mut miss_ranges: Vec<std::ops::Range<usize>> = Vec::new();
             let mut ms = 0usize;
             while ms < n_miss_uniq {
@@ -757,6 +888,13 @@ impl Qwen4MoeHexagonSession {
                 miss_ranges.push(ms..me);
                 ms = me;
             }
+            let gather_miss_groups = |r: &std::ops::Range<usize>| -> Vec<Qwen4ExpGroup> {
+                let mut out = Vec::with_capacity(r.len());
+                for mi in r.clone() {
+                    out.extend_from_slice(&plan.miss_groups[plan.miss_group_ranges[mi].clone()]);
+                }
+                out
+            };
 
             if miss_ranges.is_empty() {
                 let flags = 1u32 | 2u32 | if !can_fuse_next && next_needs_h { 4u32 } else { 0u32 };
@@ -854,7 +992,8 @@ impl Qwen4MoeHexagonSession {
                         } else {
                             0u32
                         };
-                    let desc = make_moe_desc(r_cur.len(), flags, fuse_this);
+                    let cur_groups = gather_miss_groups(&r_cur);
+                    let desc = make_moe_desc(cur_groups.len(), flags, fuse_this);
 
                     if !is_last {
                         let r_next = miss_ranges[ci + 1].clone();
@@ -865,7 +1004,7 @@ impl Qwen4MoeHexagonSession {
                                 let r = Self::invoke_prefill_moe_chunk(
                                     model,
                                     &desc,
-                                    &plan.miss_groups[r_cur.clone()],
+                                    &cur_groups,
                                     &plan.miss_ptrs[r_cur.clone()],
                                     &plan.miss_sync_lens[r_cur.clone()],
                                     None,
@@ -915,7 +1054,7 @@ impl Qwen4MoeHexagonSession {
                         Self::invoke_prefill_moe_chunk(
                             model,
                             &desc,
-                            &plan.miss_groups[r_cur.clone()],
+                            &cur_groups,
                             &plan.miss_ptrs[r_cur.clone()],
                             &plan.miss_sync_lens[r_cur],
                             h_out_opt,
@@ -951,61 +1090,136 @@ impl Qwen4MoeHexagonSession {
                 prof.replay_overhead_ns += t_ro.elapsed().as_nanos() as u64;
 
                 let t_w_wall = Instant::now();
-                let mut w_ldesc = model.layer_descs[l];
-                w_ldesc.pos = pos0 as u32;
-                w_ldesc.state_dsp_va = self.state_dsp_va as u32;
-                let w_trunk_desc = Qwen4PrefillDesc {
-                    op_code: 0,
-                    batch: batch as u32,
-                    flags: 0,
-                    hs: hs as u32,
-                    hc: hc as u32,
-                    inter: cfg.moe_intermediate_size as u32,
-                    gate_bytes: 0,
-                    up_bytes: 0,
-                    n_groups: 0,
-                    snap_dsp_va: 0,
-                    snap_step_stride: 0,
-                    snap_conv_off: 0,
-                    snap_s_off: 0,
-                    exps_had_log2: 0,
-                    top_k: top_k as u32,
-                    layer: w_ldesc,
-                };
-                let mut w_trunk_args = [
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: (&w_trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
-                            n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
-                        },
-                    },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: aux_batch.as_ptr() as *mut c_void,
-                            n_len: batch * 128 * 4,
-                        },
-                    },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: dummy_in.as_mut_ptr().cast(),
-                            n_len: 4,
-                        },
-                    },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: warm_routes.as_mut_ptr().cast(),
-                            n_len: batch * std::mem::size_of::<Qwen4RouteOut>(),
-                        },
-                    },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: trunk_stats.as_mut_ptr().cast(),
-                            n_len: std::mem::size_of_val(&trunk_stats),
-                        },
-                    },
-                ];
                 let t_wt = Instant::now();
-                model.rpc.invoke(model.dsp_handle, 16, 3, 2, &mut w_trunk_args)?;
+                if is_big {
+                    let en_cur = &model.expert_names[l];
+                    let big_dtype_flag = if en_cur.is_aegon_mixed() {
+                        Q4P_FLAG_MIXED_DTYPE
+                    } else if let Some(dt) = en_cur.aegon_homogeneous_dtype() {
+                        match dt {
+                            ExpertDType::Q2G32 => 0u32,
+                            ExpertDType::Q2G64 => Q4P_FLAG_IS_G64,
+                            ExpertDType::Q3G32 => Q4P_FLAG_IS_Q3G32,
+                            ExpertDType::Q4G32 => 0u32,
+                        }
+                    } else {
+                        0u32
+                    };
+                    let mut sub_off = 0usize;
+                    while sub_off < batch {
+                        let sub_b = (batch - sub_off).min(Q4_PREFILL_MAX_B);
+                        let mut w_ldesc = model.layer_descs[l];
+                        w_ldesc.pos = (pos0 + sub_off) as u32;
+                        w_ldesc.state_dsp_va = self.state_dsp_va as u32;
+                        let w_trunk_desc = Qwen4PrefillDesc {
+                            op_code: 3,
+                            batch: sub_b as u32,
+                            flags: big_dtype_flag,
+                            hs: hs as u32,
+                            hc: hc as u32,
+                            inter: cfg.moe_intermediate_size as u32,
+                            gate_bytes: batch as u32,
+                            up_bytes: sub_off as u32,
+                            n_groups: 0,
+                            snap_dsp_va: 0,
+                            snap_step_stride: 0,
+                            snap_conv_off: 0,
+                            snap_s_off: 0,
+                            exps_had_log2: en_cur.exps_had_log2,
+                            top_k: top_k as u32,
+                            layer: w_ldesc,
+                        };
+                        let mut w_trunk_args = [
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: (&w_trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
+                                    n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+                                },
+                            },
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: aux_batch[sub_off * 128..(sub_off + sub_b) * 128].as_ptr() as *mut c_void,
+                                    n_len: sub_b * 128 * 4,
+                                },
+                            },
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: dummy_in.as_mut_ptr().cast(),
+                                    n_len: 4,
+                                },
+                            },
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: warm_routes[sub_off..sub_off + sub_b].as_mut_ptr().cast(),
+                                    n_len: sub_b * std::mem::size_of::<Qwen4RouteOut>(),
+                                },
+                            },
+                            RemoteArg {
+                                buf: RemoteBuf {
+                                    pv: trunk_stats.as_mut_ptr().cast(),
+                                    n_len: std::mem::size_of_val(&trunk_stats),
+                                },
+                            },
+                        ];
+                        model.rpc.invoke(model.dsp_handle, 16, 3, 2, &mut w_trunk_args)?;
+                        sub_off += sub_b;
+                    }
+                } else {
+                    let mut w_ldesc = model.layer_descs[l];
+                    w_ldesc.pos = pos0 as u32;
+                    w_ldesc.state_dsp_va = self.state_dsp_va as u32;
+                    let w_trunk_desc = Qwen4PrefillDesc {
+                        op_code: 0,
+                        batch: batch as u32,
+                        flags: 0,
+                        hs: hs as u32,
+                        hc: hc as u32,
+                        inter: cfg.moe_intermediate_size as u32,
+                        gate_bytes: 0,
+                        up_bytes: 0,
+                        n_groups: 0,
+                        snap_dsp_va: 0,
+                        snap_step_stride: 0,
+                        snap_conv_off: 0,
+                        snap_s_off: 0,
+                        exps_had_log2: 0,
+                        top_k: top_k as u32,
+                        layer: w_ldesc,
+                    };
+                    let mut w_trunk_args = [
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: (&w_trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
+                                n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: aux_batch.as_ptr() as *mut c_void,
+                                n_len: batch * 128 * 4,
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: dummy_in.as_mut_ptr().cast(),
+                                n_len: 4,
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: warm_routes.as_mut_ptr().cast(),
+                                n_len: batch * std::mem::size_of::<Qwen4RouteOut>(),
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: trunk_stats.as_mut_ptr().cast(),
+                                n_len: std::mem::size_of_val(&trunk_stats),
+                            },
+                        },
+                    ];
+                    model.rpc.invoke(model.dsp_handle, 16, 3, 2, &mut w_trunk_args)?;
+                }
                 let wt_ns = t_wt.elapsed().as_nanos() as u64;
                 warm.trunk_rpc_ns += wt_ns;
                 warm.dsp_calls_wall_ns += wt_ns;
@@ -1129,15 +1343,25 @@ impl Qwen4MoeHexagonSession {
         for v in &mut self.prefill_last_preds {
             v.clear();
         }
+        let any_mixed = model.expert_names.iter().any(|e| e.is_aegon_mixed());
+        let any_striped = model.expert_names.iter().any(|e| e.stripe_spec().exp_fmt != 0);
+        let allow_big = supports_big_prefill_batch(cfg)
+            && self.aux_hidden_layers.is_empty()
+            && !any_striped;
+        let max_req = if allow_big {
+            Q4P_BIG_MAX_B
+        } else {
+            Q4_PREFILL_MAX_B
+        };
         let requested_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(Q4_PREFILL_MAX_B)
-            .clamp(1, Q4_PREFILL_MAX_B);
+            .unwrap_or(max_req)
+            .clamp(1, max_req);
         let prefill_b = if let Some((_, caps, _, max_layer)) = self.expert_cache.two_pool_info() {
-            compute_max_prefill_batch_two_pool(cfg, caps, max_layer, requested_b)
+            compute_max_prefill_batch_two_pool_big(cfg, caps, max_layer, any_mixed, requested_b)
         } else {
-            compute_max_prefill_batch(cfg, self.expert_cache.slot_count(), requested_b)
+            compute_max_prefill_batch_big(cfg, self.expert_cache.slot_count(), any_mixed, requested_b)
         };
         let can_batch = model.can_batch_method16 && tokens.len() >= 4 && prefill_b >= 4;
 

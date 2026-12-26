@@ -1107,34 +1107,43 @@ impl HexagonCacheEngine {
         }
         let mut hit_groups = Vec::with_capacity(n_groups);
         let mut miss_groups = Vec::with_capacity(n_groups);
+        let mut miss_group_ranges = Vec::with_capacity(n_groups);
         let mut miss_ptrs = Vec::with_capacity(n_groups);
         let mut miss_sync_lens = Vec::with_capacity(n_groups);
         let mut miss_jobs = Vec::with_capacity(n_groups);
 
-        let mut used_rank_mask = [0u16; Q4_PREFILL_MAX_B];
+        let mut used_rank_mask = [0u16; Q4P_BIG_MAX_B];
 
         for gi in 0..n_groups {
             let eg = self.grouped_plan.groups[gi];
             let slot = eg.slot;
             let st = storage[slot];
-            let mut grp = Qwen4ExpGroup {
-                exp_dsp_va: st.dsp_va,
-                n_toks: 0,
-                tok_idx: [0; Q4_PREFILL_MAX_B],
-                tok_k: [0; Q4_PREFILL_MAX_B],
-                tok_w: [0.0; Q4_PREFILL_MAX_B],
-            };
-            let toks = self.grouped_plan.group_tokens(&eg);
-            let ws = self.grouped_plan.group_weights(&eg);
-            let n = toks.len().min(Q4_PREFILL_MAX_B);
-            for i in 0..n {
-                let tok = toks[i] as usize;
-                grp.tok_idx[i] = tok as u8;
-                grp.tok_k[i] =
-                    resolve_tok_rank_k(routes, tok, eg.expert, top_k, &mut used_rank_mask);
-                grp.tok_w[i] = ws[i];
+            let mut split_grps: Vec<Qwen4ExpGroup> = Vec::with_capacity(
+                (eg.tok_count as usize).div_ceil(Q4_PREFILL_MAX_B),
+            );
+            {
+                let toks = self.grouped_plan.group_tokens(&eg);
+                let ws = self.grouped_plan.group_weights(&eg);
+                for off in (0..toks.len()).step_by(Q4_PREFILL_MAX_B) {
+                    let n = (toks.len() - off).min(Q4_PREFILL_MAX_B);
+                    let mut grp = Qwen4ExpGroup {
+                        exp_dsp_va: st.dsp_va,
+                        n_toks: 0,
+                        tok_idx: [0; Q4_PREFILL_MAX_B],
+                        tok_k: [0; Q4_PREFILL_MAX_B],
+                        tok_w: [0.0; Q4_PREFILL_MAX_B],
+                    };
+                    for i in 0..n {
+                        let tok = toks[off + i] as usize;
+                        grp.tok_idx[i] = tok as u8;
+                        grp.tok_k[i] =
+                            resolve_tok_rank_k(routes, tok, eg.expert, top_k, &mut used_rank_mask);
+                        grp.tok_w[i] = ws[off + i];
+                    }
+                    grp.n_toks = encode_group_n_toks(en, eg.expert, n as u32);
+                    split_grps.push(grp);
+                }
             }
-            grp.n_toks = encode_group_n_toks(en, eg.expert, n as u32);
 
             match eg.status {
                 GroupStatus::Hit => {
@@ -1144,12 +1153,14 @@ impl HexagonCacheEngine {
                         let sync_len = (payload_bytes + 128).min(st.stride);
                         self.needs_dsp_sync[slot] = false;
                         self.needs_cpu_clean[slot] = false;
-                        miss_groups.push(grp);
+                        let gs = miss_groups.len();
+                        miss_groups.extend_from_slice(&split_grps);
+                        miss_group_ranges.push(gs..miss_groups.len());
                         miss_ptrs.push(st.ptr as usize);
                         miss_sync_lens.push(sync_len);
                         miss_jobs.push(None);
                     } else {
-                        hit_groups.push(grp);
+                        hit_groups.extend_from_slice(&split_grps);
                     }
                 }
                 GroupStatus::PrefetchPending => {
@@ -1160,7 +1171,9 @@ impl HexagonCacheEngine {
                         self.await_pending_slot_with_stripe(storage, slot, payload_bytes, stripe);
                     self.needs_dsp_sync[slot] = false;
                     self.needs_cpu_clean[slot] = false;
-                    miss_groups.push(grp);
+                    let gs = miss_groups.len();
+                    miss_groups.extend_from_slice(&split_grps);
+                    miss_group_ranges.push(gs..miss_groups.len());
                     miss_ptrs.push(st.ptr as usize);
                     miss_sync_lens.push(sync_len);
                     if ready {
@@ -1198,7 +1211,9 @@ impl HexagonCacheEngine {
                     let sync_len = (payload_bytes + 128).min(st.stride);
                     self.needs_dsp_sync[slot] = false;
                     self.needs_cpu_clean[slot] = false;
-                    miss_groups.push(grp);
+                    let gs = miss_groups.len();
+                    miss_groups.extend_from_slice(&split_grps);
+                    miss_group_ranges.push(gs..miss_groups.len());
                     miss_ptrs.push(st.ptr as usize);
                     miss_sync_lens.push(sync_len);
                     if filled_from_t2[gi] {
@@ -1223,8 +1238,10 @@ impl HexagonCacheEngine {
         }
 
         Ok(PrefillExpertPlan {
+            unique_experts: n_groups as u64,
             hit_groups,
             miss_groups,
+            miss_group_ranges,
             miss_ptrs,
             miss_sync_lens,
             miss_jobs,

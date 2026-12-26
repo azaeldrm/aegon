@@ -88,6 +88,7 @@ pub(crate) fn batch_prefetch_workers() -> usize {
         .unwrap_or(DEFAULT_BATCH_PREFETCH_WORKERS)
 }
 pub(crate) const Q4_PREFILL_MAX_B: usize = 32;
+pub(crate) const Q4P_BIG_MAX_B: usize = 128;
 const Q4_PREFILL_L2_BYTES: usize = 4096 * 1024;
 const Q4_PREFILL_CANONICAL_L2_BYTES: usize = 5888 * 1024;
 const Q4P_OFF_SCRATCH: usize = 1700 * 1024;
