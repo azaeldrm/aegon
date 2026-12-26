@@ -93,6 +93,7 @@ pub(crate) fn batch_prefetch_workers() -> usize {
         .unwrap_or(DEFAULT_BATCH_PREFETCH_WORKERS)
 }
 pub(crate) const Q4_PREFILL_MAX_B: usize = 32;
+pub(crate) const Q4P_BIG_MAX_B: usize = 128;
 const Q4_PREFILL_L2_BYTES: usize = 4096 * 1024;
 const Q4_PREFILL_CANONICAL_L2_BYTES: usize = 5888 * 1024;
 const Q4P_OFF_SCRATCH: usize = 1700 * 1024;
@@ -127,6 +128,19 @@ const Q4_EXP_MODE_AEGON_MIXED: u32 = 5;
 const Q4P_FLAG_IS_G64: u32 = 8;
 const Q4P_FLAG_IS_Q3G32: u32 = 1 << 9;
 const Q4P_FLAG_MIXED_DTYPE: u32 = 1 << 10;
+pub(crate) const Q4P_FLAG_TRUNK_HMX: u32 = 1 << 12;
+
+pub(crate) fn qwen4_trunk_hmx_enabled() -> bool {
+    let global_on = std::env::var("AEGON_HEXAGON_HMX")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    if !global_on {
+        return false;
+    }
+    std::env::var("AEGON_HEXAGON_QWEN4_TRUNK_HMX")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
 
 const _: () = {
     assert!(
@@ -157,6 +171,7 @@ const _: () = {
         Q4P_FLAG_EXP_DN_Q4_STRIPE,
         Q4P_FLAG_IS_Q3G32,
         Q4P_FLAG_MIXED_DTYPE,
+        Q4P_FLAG_TRUNK_HMX,
     ];
     let mut prefill_mask = 0u32;
     let mut j = 0;
