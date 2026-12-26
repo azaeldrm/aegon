@@ -480,11 +480,103 @@ static void dec_check_output_hc_and_head(uint32_t has_udma) {
         has_udma, max_mixed_diff, max_logit_diff, got_top2.best_id, cpu_argmax);
 }
 
+static void dec_check_ple_proj(uint32_t has_udma) {
+    (void)has_udma;
+    const uint32_t hs = 512u;
+    const uint32_t hc = 4u;
+    const uint32_t hc_hs = hc * hs;
+    const uint32_t emb_dim = 512u;
+    const float eps = 1e-6f;
+
+    uint32_t nk_off = 0u;
+    uint32_t nk_bytes = hc_hs * 4u;
+    uint32_t k_qs_off = (nk_bytes + 127u) & ~127u;
+    uint32_t k_qb = hc_hs * (emb_dim >> 1);
+    uint32_t k_sc_off = k_qs_off + k_qb;
+    uint32_t k_sb = hc_hs * (emb_dim >> 5) * 2u;
+    uint32_t v_qs_off = (k_sc_off + k_sb + 127u) & ~127u;
+    uint32_t v_qb = hs * (emb_dim >> 1);
+    uint32_t v_sc_off = v_qs_off + v_qb;
+    uint32_t v_sb = hs * (emb_dim >> 5) * 2u;
+    uint32_t vo_off = (v_sc_off + v_sb + 127u) & ~127u;
+    uint32_t slab_bytes = vo_off + hs * 4u;
+
+    uint8_t *slab = (uint8_t *)dec_xalloc_low32(slab_bytes);
+    float *nk = (float *)(slab + nk_off);
+    dec_fill_f32(nk, hc_hs, 0.7f, 1.3f);
+    dec_fill_q4(slab + k_qs_off, (uint16_t *)(slab + k_sc_off), hc_hs, emb_dim, 0.002f, 0.02f);
+    dec_fill_q4(slab + v_qs_off, (uint16_t *)(slab + v_sc_off), hs, emb_dim, 0.002f, 0.02f);
+
+    float *emb = (float *)dec_xalloc_low32(emb_dim * sizeof(float));
+    dec_fill_f32(emb, emb_dim, -1.0f, 1.0f);
+
+    int8_t *xq = (int8_t *)calloc(emb_dim, 1u);
+    float *xsc = (float *)calloc(emb_dim >> 5, sizeof(float));
+    int32_t *xsum = (int32_t *)calloc(emb_dim >> 5, sizeof(int32_t));
+    float *cpu_k = (float *)calloc(hc_hs, sizeof(float));
+    float *cpu_kn = (float *)calloc(hc_hs, sizeof(float));
+    float *cpu_v = (float *)calloc(hs, sizeof(float));
+    dec_cpu_quant_q8_g32(emb, emb_dim, xq, xsc, xsum);
+    dec_cpu_q4_gemv(slab + k_qs_off, (const uint16_t *)(slab + k_sc_off), hc_hs, emb_dim, xq, xsc, xsum, cpu_k);
+    dec_cpu_q4_gemv(slab + v_qs_off, (const uint16_t *)(slab + v_sc_off), hs, emb_dim, xq, xsc, xsum, cpu_v);
+    for (uint32_t s = 0u; s < hc; s++) {
+        dec_cpu_rmsnorm(cpu_k + s * hs, nk + s * hs, hs, eps, cpu_kn + s * hs);
+    }
+
+    qwen4_ple_proj_desc_t pd;
+    memset(&pd, 0, sizeof(pd));
+    pd.hs = hs;
+    pd.hc = hc;
+    pd.emb_dim = emb_dim;
+    pd.eps = eps;
+    pd.ple_slab_va = (uint32_t)(uintptr_t)slab;
+    pd.norm_key_off = nk_off;
+    pd.key_qs_off = k_qs_off;
+    pd.key_sc_off = k_sc_off;
+    pd.val_qs_off = v_qs_off;
+    pd.val_sc_off = v_sc_off;
+    pd.val_out_off = vo_off;
+
+    step_link_t *sl = (step_link_t *)dec_xalloc_low32(sizeof(step_link_t));
+    memcpy(sl->aux, &pd, sizeof(pd));
+    memcpy(sl->h_out, emb, emb_dim * sizeof(float));
+    sl->method = STEP_LINK_PLE_PROJ;
+    int32_t rc = step_link_run(sl);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL step_link STEP_LINK_PLE_PROJ rc=%d\n", rc);
+        exit(1);
+    }
+
+    const float *dsp_kn = sl->h_out;
+    const float *dsp_v = (const float *)(slab + vo_off);
+    float max_kn_diff = 0.0f;
+    float max_v_diff = 0.0f;
+    for (uint32_t i = 0u; i < hc_hs; i++) {
+        float d = fabsf(dsp_kn[i] - cpu_kn[i]);
+        if (d > max_kn_diff) max_kn_diff = d;
+    }
+    for (uint32_t i = 0u; i < hs; i++) {
+        float d = fabsf(dsp_v[i] - cpu_v[i]);
+        if (d > max_v_diff) max_v_diff = d;
+    }
+    if (max_kn_diff > 1e-2f || max_v_diff > 1e-2f) {
+        fprintf(stderr, "FAIL ple_proj diff too large: max_kn_diff=%g max_v_diff=%g\n", max_kn_diff, max_v_diff);
+        exit(1);
+    }
+
+    dec_xfree_low32(sl, sizeof(step_link_t));
+    free(cpu_v); free(cpu_kn); free(cpu_k); free(xsum); free(xsc); free(xq);
+    dec_xfree_low32(emb, emb_dim * sizeof(float));
+    dec_xfree_low32(slab, slab_bytes);
+    printf("PASS decode ple_proj (udma_emu=%u): max_kn_diff=%.6g max_v_diff=%.6g\n", has_udma, max_kn_diff, max_v_diff);
+}
+
 static void verify_decode(uint32_t has_udma) {
     dec_dsp_init(has_udma ? 1u : 0u);
     dec_check_top2_edge_cases();
     dec_check_lm_head_top2(has_udma);
     dec_check_output_hc_and_head(has_udma);
+    dec_check_ple_proj(has_udma);
 }
 
 static void verify_prefill(uint32_t has_udma) {

@@ -44,6 +44,8 @@ pub struct Qwen4MoeHexagonSession {
     pub(super) prefill_last_preds: Vec<Vec<(u32, f32)>>,
     pub(super) recording_prefill_preds: bool,
     pub(super) ple_state: Option<PleState>,
+    pub(super) ngram_worker: Option<NgramWorker>,
+    pub(super) ple_dsp_on: bool,
     pub(super) verify_ple_snaps: PleVerifySnapshots,
     pub(super) verify_h_streams_b: Vec<f32>,
     pub(super) verify_aux_b: Vec<f32>,
@@ -311,6 +313,7 @@ impl Qwen4MoeHexagonSession {
         } else {
             None
         };
+        let ple_dsp_on = !std::env::var("AEGON_HEX_PLE_DSP").is_ok_and(|v| v == "0");
 
         let n_thr = if num_threads == 0 {
             std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(4)
@@ -329,10 +332,16 @@ impl Qwen4MoeHexagonSession {
         let logits_hash_enabled = logits_hash_env_enabled();
         let effective_ctx = max_ctx.min(model.state_layout.kv_capacity);
 
+        let pool = Arc::new(CpuPool::new(n_thr));
+        let ngram_worker = if ple_state.is_some() {
+            NgramWorker::new(Arc::clone(&model), Arc::clone(&pool)).ok()
+        } else {
+            None
+        };
         Ok(Self {
             max_ctx: effective_ctx,
             pos: 0,
-            pool: Arc::new(CpuPool::new(n_thr)),
+            pool,
             state_ptr,
             state_size,
             state_dsp_va,
@@ -372,6 +381,8 @@ impl Qwen4MoeHexagonSession {
             prefill_last_preds: vec![Vec::new(); model.cfg.num_hidden_layers],
             recording_prefill_preds: false,
             ple_state,
+            ngram_worker,
+            ple_dsp_on,
             verify_ple_snaps: PleVerifySnapshots::new(),
             verify_h_streams_b: Vec::new(),
             verify_aux_b: Vec::new(),

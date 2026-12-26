@@ -3,6 +3,7 @@
 #define STEP_LINK_HEAD_M9 0x10009u
 #define STEP_LINK_HEAD_M15 0x1000fu
 #define STEP_LINK_OUTPUT_HEAD 0x10010u
+#define STEP_LINK_PLE_PROJ 0x10011u
 
 typedef struct {
     uint32_t cmd_seq;
@@ -48,6 +49,23 @@ static void run_step_link_sync_slice(uint32_t tid) {
 }
 
 static int32_t step_link_run(step_link_t *m) {
+    if (m->method == STEP_LINK_PLE_PROJ) {
+        if (!g_ctx.initialized) return -1;
+        qwen4_ple_proj_desc_t pd;
+        __builtin_memcpy(&pd, m->aux, sizeof(pd));
+        if (!qwen4_ple_proj_desc_ok(&pd)) return -2;
+        udma_dcache_clean_range(m->h_out, pd.emb_dim * (uint32_t)sizeof(float));
+        int locked = hvx_enter();
+        uint64_t t0 = read_utimer();
+        int rc = run_qwen4_ple_proj(&pd, m->h_out, m->h_out);
+        uint64_t t1 = read_utimer();
+        hvx_leave(locked);
+        m->stats[0] = 0u;
+        m->stats[1] = t1 - t0;
+        m->stats[2] = 0u;
+        m->stats[3] = t1 - t0;
+        return rc;
+    }
     if (m->method == STEP_LINK_OUTPUT_HEAD) {
         if (!g_ctx.initialized) return -1;
         qwen4_output_head_desc_t hd;
@@ -171,6 +189,12 @@ static int op_step_link_serve(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
                 if (m->sync_bytes != 0u && m->rc == 0) {
                     const qwen4_layer_desc_t *L = (const qwen4_layer_desc_t *)&m->step;
                     out_bytes += L->hidden_size * 4u;
+                }
+            } else if (m->method == STEP_LINK_PLE_PROJ) {
+                if (m->rc == 0) {
+                    qwen4_ple_proj_desc_t pd;
+                    __builtin_memcpy(&pd, m->aux, sizeof(pd));
+                    out_bytes += pd.hc * pd.hs * 4u;
                 }
             } else if (m->method == STEP_LINK_HEAD_M9 || m->method == STEP_LINK_HEAD_M15 || m->method == STEP_LINK_OUTPUT_HEAD) {
                 if (m->rc == 0) {

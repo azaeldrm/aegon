@@ -7,8 +7,35 @@ pub const METHOD_STEP_LINK_SERVE: u32 = 27;
 pub const STEP_LINK_HEAD_M9: u32 = 0x10009;
 pub const STEP_LINK_HEAD_M15: u32 = 0x1000f;
 pub const STEP_LINK_OUTPUT_HEAD: u32 = 0x10010;
+pub const STEP_LINK_PLE_PROJ: u32 = 0x10011;
 pub const Q4_OUT_HEAD_FLAG_TOP2: u32 = 1;
 pub const Q4_OUT_HEAD_FLAG_RET_MIXED: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Qwen4PleProjDesc {
+    pub hs: u32,
+    pub hc: u32,
+    pub emb_dim: u32,
+    pub eps: f32,
+    pub ple_slab_va: u32,
+    pub norm_key_off: u32,
+    pub key_qs_off: u32,
+    pub key_sc_off: u32,
+    pub val_qs_off: u32,
+    pub val_sc_off: u32,
+    pub val_out_off: u32,
+    pub _pad: u32,
+}
+const _: () = assert!(std::mem::size_of::<Qwen4PleProjDesc>() == 48);
+
+impl Qwen4PleProjDesc {
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `#[repr(C)]` plain integers and floats, no padding holes.
+        unsafe { std::slice::from_raw_parts((self as *const Self).cast(), std::mem::size_of::<Self>()) }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -122,7 +149,7 @@ const _: () = {
 
 pub use aegon_core::moe_prefetch::cache_write_back;
 
-fn cache_invalidate(ptr: *const u8, len: usize) {
+pub(crate) fn cache_invalidate(ptr: *const u8, len: usize) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: as above; user space only has "clean and invalidate", which is safe on clean lines.
     unsafe {
@@ -410,6 +437,45 @@ impl StepLink {
         let packed = pack_sync_lens(sync_va, sync_lens, slot_strides)?;
         let max_sync = sync_lens.iter().copied().max().unwrap_or(0);
         self.post_inner(method, step, &aux_bytes, sync_va, max_sync, packed)
+    }
+
+    pub fn post_ple_proj(
+        &mut self,
+        desc: &Qwen4PleProjDesc,
+        emb: &[f32],
+    ) -> Result<(), String> {
+        if self.pause_posted {
+            self.pause()?;
+        }
+        const MAX_H_OUT: usize = 4 * 2048;
+        if emb.len() > MAX_H_OUT {
+            return Err(format!(
+                "step link: ple emb length {} exceeds mailbox capacity {}",
+                emb.len(),
+                MAX_H_OUT
+            ));
+        }
+        let mut aux_bytes = [0f32; 128];
+        // SAFETY: `aux_bytes` is 512 bytes >= 48 bytes (`Qwen4PleProjDesc`).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                desc.as_bytes().as_ptr(),
+                aux_bytes.as_mut_ptr().cast::<u8>(),
+                std::mem::size_of::<Qwen4PleProjDesc>(),
+            );
+            let m = self.mem;
+            (*m).aux = aux_bytes;
+            (&mut (*m).h_out)[..emb.len()].copy_from_slice(emb);
+            (*m).n_sync = 0;
+            (*m).sync_bytes = 0;
+            (*m).method = STEP_LINK_PLE_PROJ;
+            cache_write_back((*m).h_out.as_ptr().cast(), emb.len() * 4);
+        }
+        self.publish();
+        if !self.shared.serving.load(Ordering::Acquire) {
+            self.start_serving(self.seq.wrapping_sub(1));
+        }
+        Ok(())
     }
 
     pub fn post_output_head(

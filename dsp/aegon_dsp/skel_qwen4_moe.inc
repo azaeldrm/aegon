@@ -1085,3 +1085,59 @@ static int run_qwen4_output_hc_lm_head(
     }
     return 0;
 }
+
+typedef struct {
+    uint32_t hs;
+    uint32_t hc;
+    uint32_t emb_dim;
+    float    eps;
+    uint32_t ple_slab_va;
+    uint32_t norm_key_off;
+    uint32_t key_qs_off;
+    uint32_t key_sc_off;
+    uint32_t val_qs_off;
+    uint32_t val_sc_off;
+    uint32_t val_out_off;
+    uint32_t _pad;
+} qwen4_ple_proj_desc_t;
+_Static_assert(sizeof(qwen4_ple_proj_desc_t) == 48u, "qwen4_ple_proj_desc_t ABI size mismatch");
+
+static int qwen4_ple_proj_desc_ok(const qwen4_ple_proj_desc_t *P) {
+    if (P->hs == 0u || P->hs > 2048u || (P->hs & 255u) != 0u) return 0;
+    if (P->hc == 0u || P->hc > 4u || (uint64_t)P->hc * (uint64_t)P->hs > 8192u) return 0;
+    if (P->emb_dim == 0u || P->emb_dim > 2048u || (P->emb_dim & 255u) != 0u) return 0;
+    if (P->ple_slab_va == 0u || (P->val_out_off & 127u) != 0u) return 0;
+    return 1;
+}
+
+static int run_qwen4_ple_proj(
+    const qwen4_ple_proj_desc_t *P,
+    const float *emb_in,
+    float *key_n_out
+) {
+    if (!g_ctx.initialized || !qwen4_ple_proj_desc_ok(P)) return -2;
+    const uint8_t *slab = (const uint8_t *)(uintptr_t)P->ple_slab_va;
+    uint8_t *slab_mut = (uint8_t *)(uintptr_t)P->ple_slab_va;
+    uint32_t hs = P->hs;
+    uint32_t hc = P->hc;
+    uint32_t hc_hs = hc * hs;
+    uint32_t emb_dim = P->emb_dim;
+    float *key_buf = (float *)(g_l2_scratch + 0u * 1024u);
+    float *val_out = (float *)(slab_mut + P->val_out_off);
+
+    dispatch_quant_act(emb_in, emb_dim);
+    dispatch_q4_gemv_maybe_udma(
+        slab + P->key_qs_off, (const uint16_t *)(slab + P->key_sc_off),
+        hc_hs, emb_dim, 0u, key_buf
+    );
+    dispatch_q4_gemv_maybe_udma(
+        slab + P->val_qs_off, (const uint16_t *)(slab + P->val_sc_off),
+        hs, emb_dim, 0u, val_out
+    );
+    const float *nw = (const float *)(slab + P->norm_key_off);
+    for (uint32_t s = 0u; s < hc; s++) {
+        dsp_rmsnorm(key_buf + s * hs, nw + s * hs, hs, P->eps, key_n_out + s * hs);
+    }
+    udma_dcache_clean_range(val_out, hs * (uint32_t)sizeof(float));
+    return 0;
+}

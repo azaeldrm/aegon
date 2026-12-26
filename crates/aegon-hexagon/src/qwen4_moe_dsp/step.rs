@@ -60,24 +60,33 @@ impl Qwen4MoeHexagonSession {
     pub(super) fn start_ngram_prep(&self, tokens: &[u32]) -> NgramAhead {
         let first = self.model.ple_weights.iter().position(|w| w.is_some());
         let (Some(layer), Some(st)) = (first, &self.ple_state) else { return NgramAhead(None) };
-        let (model, pool, tokens, mut prev) = (self.model.clone(), self.pool.clone(), tokens.to_vec(), st.prev_tokens);
-        NgramAhead(Some(std::thread::spawn(move || {
-            let cfg = &model.cfg;
-            let ple_w = model.ple_weights[layer].as_ref().ok_or("missing PLE weights")?;
-            let mut p = prev;
-            for &tok in &tokens {
-                for row in ngram_rows(cfg, tok, p) {
-                    model.weights.hint_row("per_layer_token_embd.weight", row);
-                }
-                p = next_prev_tokens(cfg, tok, p);
-            }
-            let mut out = Vec::with_capacity(tokens.len());
-            for &tok in &tokens {
-                out.push(NgramPrep::new(&model, &pool, ple_w, tok, prev)?);
-                prev = next_prev_tokens(cfg, tok, prev);
-            }
-            Ok(out)
-        })))
+        let lookup_only = tokens.len() == 1
+            && self.ple_dsp_on
+            && self.step_link.is_some()
+            && self.model.ple_proj_desc().is_some();
+        if let Some(ref worker) = self.ngram_worker {
+            return worker.submit(layer, tokens, st.prev_tokens, lookup_only);
+        }
+        NgramAhead(None)
+    }
+
+    pub(super) fn run_ple_proj_dsp(&mut self, emb: &[f32]) -> Result<NgramPrep, String> {
+        let desc = self.model.ple_proj_desc().ok_or("missing PLE DSP descriptor")?;
+        let hs = self.model.cfg.hidden_size;
+        let hc_hs = self.model.cfg.hc_hidden_size();
+        let link = self.step_link.as_mut().ok_or("missing step link for PLE DSP")?;
+        let mut key_n = vec![0.0f32; hc_hs];
+        let mut stats = [0u64; 4];
+        link.post_ple_proj(&desc, emb)?;
+        link.wait(&mut stats, None, &mut key_n)?;
+        let val_ptr = unsafe { self.model.ple_dsp_ptr.add(desc.val_out_off as usize) };
+        cache_invalidate(val_ptr, hs * 4);
+        // SAFETY: `val_ptr` holds `hs` f32 values cleaned by DSP and invalidated above.
+        let val = unsafe { std::slice::from_raw_parts(val_ptr.cast::<f32>(), hs).to_vec() };
+        if moe_prof::on() {
+            moe_prof::DSP_TRUNK.add_ns(utimer_ns(stats[1]));
+        }
+        Ok(NgramPrep { key_n, val, emb: Vec::new() })
     }
 
     pub(super) fn ngram_prep(&self, ahead: &mut NgramAhead, tokens: &[u32], ple_w: &PleLayerWeights) -> Result<Vec<NgramPrep>, String> {
@@ -1012,7 +1021,11 @@ impl Qwen4MoeHexagonSession {
         for l in 0..cfg.num_hidden_layers {
             if !trunk_already_run {
                 if let Some(ple_w) = &model.ple_weights[l] {
-                    let prep = self.ngram_prep(&mut ngram, &[token_id], ple_w)?;
+                    let mut prep = self.ngram_prep(&mut ngram, &[token_id], ple_w)?;
+                    if !prep[0].emb.is_empty() {
+                        let emb = std::mem::take(&mut prep[0].emb);
+                        prep[0] = self.run_ple_proj_dsp(&emb)?;
+                    }
                     self.run_ple_layer(token_id, ple_w, &prep[0])?;
                 }
                 let want_la = self.lookahead_enabled && (l + 1 < cfg.num_hidden_layers);
