@@ -420,6 +420,56 @@ static void dec_check_output_hc_and_head(uint32_t has_udma) {
         exit(1);
     }
 
+    const uint32_t vb = 4u;
+    float *h_batch = (float *)dec_xalloc_low32((size_t)vb * hc_hs * sizeof(float));
+    float *m_batch = (float *)dec_xalloc_low32((size_t)vb * hs * sizeof(float));
+    aegon_top2_t plain_top2[4];
+    aegon_top2_t batch_top2[4];
+    dec_fill_f32(h_batch, (size_t)vb * hc_hs, -1.0f, 1.0f);
+    qwen4_output_head_desc_t hd_only = hd;
+    hd_only.flags = Q4_OUT_HEAD_FLAG_RET_MIXED;
+    hd_only.lm_head_va = 0u;
+    for (uint32_t t = 0u; t < vb; t++) {
+        memcpy(sl->aux, &hd, sizeof(hd));
+        memcpy(sl->h_out, h_batch + (size_t)t * hc_hs, hc_hs * sizeof(float));
+        sl->method = STEP_LINK_OUTPUT_HEAD;
+        if (step_link_run(sl) != 0) exit(1);
+        memcpy(&plain_top2[t], &sl->route, sizeof(aegon_top2_t));
+        float plain_mixed[2048];
+        memcpy(plain_mixed, sl->h_out, hs * sizeof(float));
+
+        memcpy(sl->aux, &hd_only, sizeof(hd_only));
+        memcpy(sl->h_out, h_batch + (size_t)t * hc_hs, hc_hs * sizeof(float));
+        sl->method = STEP_LINK_OUTPUT_HEAD;
+        if (step_link_run(sl) != 0) exit(1);
+        if (memcmp(sl->h_out, plain_mixed, hs * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL verify DSP collapse mixed_in != plain t=%u\n", t);
+            exit(1);
+        }
+        memcpy(m_batch + (size_t)t * hs, sl->h_out, hs * sizeof(float));
+    }
+    uint32_t p10_t2[8] = { vocab, hs, lm_sc_off, vb, (uint32_t)(uintptr_t)lm_mat, has_udma ? 1u : 0u, 0u, AEGON_GEMV_FLAG_TOP2 };
+    pra[0].buf.pv = &dummy; pra[0].buf.nLen = 4u;
+    pra[1].buf.pv = m_batch; pra[1].buf.nLen = (size_t)vb * hs * sizeof(float);
+    pra[2].buf.pv = p10_t2; pra[2].buf.nLen = sizeof(p10_t2);
+    pra[3].buf.pv = batch_top2; pra[3].buf.nLen = (size_t)vb * sizeof(aegon_top2_t);
+    pra[4].buf.pv = stats; pra[4].buf.nLen = sizeof(stats);
+    if (aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(10u, 3u, 2u), pra) != 0) exit(2);
+    for (uint32_t t = 0u; t < vb; t++) {
+        if (plain_top2[t].best_id != batch_top2[t].best_id
+            || plain_top2[t].best_bits != batch_top2[t].best_bits
+            || plain_top2[t].second_id != batch_top2[t].second_id
+            || plain_top2[t].second_bits != batch_top2[t].second_bits
+            || plain_top2[t].flags != batch_top2[t].flags) {
+            fprintf(stderr, "FAIL verify DSP top2 != plain t=%u: plain=(%u,0x%08x,%u,0x%08x) batch=(%u,0x%08x,%u,0x%08x)\n",
+                t, plain_top2[t].best_id, plain_top2[t].best_bits, plain_top2[t].second_id, plain_top2[t].second_bits,
+                batch_top2[t].best_id, batch_top2[t].best_bits, batch_top2[t].second_id, batch_top2[t].second_bits);
+            exit(1);
+        }
+    }
+    dec_xfree_low32(m_batch, (size_t)vb * hs * sizeof(float));
+    dec_xfree_low32(h_batch, (size_t)vb * hc_hs * sizeof(float));
+
     dec_xfree_low32(dsp_logits, vocab * sizeof(float));
     dec_xfree_low32(sl, sizeof(step_link_t));
     free(xsum); free(xsc); free(xq); free(cpu_logits); free(cpu_mixed); free(cpu_up); free(cpu_down); free(cpu_hn);

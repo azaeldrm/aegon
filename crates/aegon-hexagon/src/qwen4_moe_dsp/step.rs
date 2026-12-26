@@ -604,26 +604,6 @@ impl Qwen4MoeHexagonSession {
             self.compute_final_logits(model)?;
             return Ok((crate::gemma4_dsp::argmax_raw(&self.logits), false));
         };
-        if let Some(head) = model.output_head_desc(Q4_OUT_HEAD_FLAG_TOP2 | Q4_OUT_HEAD_FLAG_RET_MIXED)
-            && let Some(link) = self.step_link.as_mut()
-        {
-            let mut stats = [0u64; 4];
-            let mut route_raw = [0u8; ROUTE_BYTES];
-            link.post_output_head(&head, &self.h_streams)?;
-            link.wait(&mut stats, Some(&mut route_raw), &mut self.mixed_in[..hs])?;
-            if moe_prof::on() {
-                moe_prof::DSP_HEAD.add_ns(utimer_ns(stats[3]));
-            }
-            // SAFETY: `route_raw` is 128 bytes >= 24 bytes (`DspTop2`), read unaligned to avoid UB.
-            let top2 = unsafe { std::ptr::read_unaligned(route_raw.as_ptr().cast::<DspTop2>()) };
-            self.last_top2 = top2;
-            if Self::top2_usable(top2, cfg.vocab_size) {
-                self.logits_valid = false;
-                return Ok((top2.best_id, true));
-            }
-            self.invoke_lm_head_full_single(model)?;
-            return Ok((crate::gemma4_dsp::argmax_raw(&self.logits), false));
-        }
         if let Some(link) = self.step_link.as_mut() {
             link.begin_pause();
         }
@@ -819,20 +799,45 @@ impl Qwen4MoeHexagonSession {
         let h_b = std::mem::take(&mut self.verify_h_streams_b);
         let mut m_b = std::mem::take(&mut self.verify_mixed_b);
         let mut collapse_res = Ok(());
-        for t in 0..batch {
-            let res = self.collapse_output_hc_single(
-                model,
-                &h_b[t * hc_hs..(t + 1) * hc_hs],
-                &mut m_b[t * hs..(t + 1) * hs],
-            );
-            if res.is_err() {
-                collapse_res = res;
-                break;
+        if let Some(head) = model.output_head_desc(Q4_OUT_HEAD_FLAG_RET_MIXED)
+            && self.step_link.is_some()
+        {
+            for t in 0..batch {
+                let mut stats = [0u64; 4];
+                let res = self
+                    .step_link
+                    .as_mut()
+                    .unwrap()
+                    .post_output_head(&head, &h_b[t * hc_hs..(t + 1) * hc_hs])
+                    .and_then(|()| {
+                        self.step_link.as_mut().unwrap().wait(
+                            &mut stats,
+                            None,
+                            &mut m_b[t * hs..(t + 1) * hs],
+                        )
+                    });
+                if res.is_err() {
+                    collapse_res = res;
+                    break;
+                }
+            }
+        } else {
+            for t in 0..batch {
+                let res = self.collapse_output_hc_single(
+                    model,
+                    &h_b[t * hc_hs..(t + 1) * hc_hs],
+                    &mut m_b[t * hs..(t + 1) * hs],
+                );
+                if res.is_err() {
+                    collapse_res = res;
+                    break;
+                }
             }
         }
         self.verify_h_streams_b = h_b;
         self.verify_mixed_b = m_b;
         collapse_res?;
+        self.pause_step_link()?;
 
         let params = [
             vocab as u32,
