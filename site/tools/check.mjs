@@ -122,7 +122,7 @@ for (const base of ["/", "/aegon/"]) cases.push([`links and download under ${bas
   await settle(page);
   const links = await page.evaluate(() => [...document.querySelectorAll("a[href]")].map((a) => ({ raw: a.getAttribute("href"), full: a.href })));
   const source = "https://github.com/azaeldrm/aegon";
-  const own = links.filter((l) => l.raw !== source);
+  const own = links.filter((l) => l.raw !== source && !l.raw.startsWith(`${source}/`));
   for (const { raw, full } of own) {
     if (!full.startsWith(origin + base)) bad.push(`link leaves ${base}: ${raw}`);
     if (raw.startsWith("#") && !await page.locator(`[id="${raw.slice(1)}"]`).count()) bad.push(`no target for ${raw}`);
@@ -154,6 +154,8 @@ for (const [width, height] of [[390, 844], [1280, 800]]) cases.push([`no JavaScr
   if (await page.locator(".copy").first().isVisible()) bad.push("copy button shows but cannot work");
   for (const s of await page.locator("section, h1, h2, h3, .tbl, pre, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
   if (await page.locator(".seg.mode").isVisible()) bad.push("processor toggle shows but cannot work");
+  if (await page.locator(".langs").isVisible()) bad.push("developer tabs show but cannot work");
+  if (await page.locator(".way:visible").count() !== 4) bad.push("not every developer panel shows without JavaScript");
   const shown = await page.evaluate(() => [...document.querySelectorAll(".speeds .row")].filter((r) => ![...r.querySelectorAll('[data-m="hx"]')].some((c) => c.offsetParent)).length);
   if (shown) bad.push(`${shown} rows show no NPU figure without JavaScript`);
   if (await page.locator("body").evaluate((b) => getComputedStyle(b).backgroundColor) !== DARK) bad.push("not dark");
@@ -213,6 +215,54 @@ for (const [reducedMotion, [width, height]] of [["no-preference", [1280, 800]], 
   await page.waitForTimeout(1800);
   if (await page.locator("canvas.decoder").count()) bad.push("decode still on screen after 1.8 s");
   if (await page.evaluate(() => document.documentElement.classList.contains("decode"))) bad.push("the cover is still up");
+  await context.close();
+  return bad;
+}]);
+
+const WAYS = ["kotlin", "expo", "flutter", "c"];
+for (const [width, height] of [[360, 780], [768, 1024], [1280, 800]]) for (const theme of ["dark", "light"]) cases.push([`developer tabs ${theme} ${width}x${height}`, async () => {
+  const phone = width < 600;
+  const { context, page, bad } = await open({ theme, viewport: { width, height }, reducedMotion: "reduce" });
+  await page.waitForLoadState("networkidle");
+  await context.addInitScript(() => { Object.defineProperty(navigator, "clipboard", { value: { writeText: async (t) => { window.copied = t; } } }); });
+  await page.reload();
+  await settle(page);
+  if (await page.locator('.langs [role="tab"]').count() !== WAYS.length) bad.push("not four developer tabs");
+  for (const way of WAYS) {
+    await page.locator(`#tab-${way}`).click();
+    if (await page.locator(`#tab-${way}`).getAttribute("aria-selected") !== "true") bad.push(`${way}: tab not selected`);
+    const shown = await page.evaluate(() => [...document.querySelectorAll(".way")].filter((p) => !p.hidden && p.offsetParent).map((p) => p.id));
+    if (shown.join() !== `way-${way}`) bad.push(`${way}: panels shown ${shown.join() || "none"}`);
+    if (await page.locator(`#way-${way} .how > li`).count() !== 3) bad.push(`${way}: not three steps`);
+    const copies = page.locator(`#way-${way} .copy`);
+    if (!await copies.count()) bad.push(`${way}: no copy buttons`);
+    for (let i = 0; i < await copies.count(); i++) if (!await copies.nth(i).isVisible()) bad.push(`${way}: copy button ${i} hidden`);
+    const last = copies.last();
+    await last.click();
+    if (!await last.locator("span").filter({ hasText: "Copied" }).waitFor({ timeout: 2000 }).then(() => true, () => false)) bad.push(`${way}: copy button did not say Copied`);
+    const want = await last.evaluate((b) => b.parentElement.querySelector("code").textContent);
+    if (await page.evaluate(() => window.copied) !== want) bad.push(`${way}: copied text is not the code`);
+    bad.push(...(await page.evaluate(audit, { banned: BANNED.source, phone })).map((b) => `${way}: ${b}`));
+    if (shots) await page.locator("#developers").screenshot({ path: path.join(shots, `dev-${way}-${theme}-${width}.png`) });
+  }
+  await context.close();
+  return bad;
+}]);
+
+cases.push(["developer tabs work from the keyboard", async () => {
+  const { context, page, bad } = await open({ theme: "dark" });
+  const sel = () => page.evaluate(() => [document.querySelector('.langs [aria-selected="true"]').id, document.activeElement.id]);
+  await page.locator("#tab-kotlin").focus();
+  for (const [key, want] of [["ArrowRight", "tab-expo"], ["ArrowRight", "tab-flutter"], ["End", "tab-c"], ["ArrowRight", "tab-kotlin"], ["ArrowLeft", "tab-c"], ["Home", "tab-kotlin"]]) {
+    await page.keyboard.press(key);
+    const [on, focused] = await sel();
+    if (on !== want || focused !== want) bad.push(`${key}: selected ${on}, focus on ${focused}, wanted ${want}`);
+  }
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Tab");
+  if (!await page.evaluate(() => document.activeElement.closest("#way-expo"))) bad.push("Tab from the tabs does not reach the open panel");
+  const tabStops = await page.evaluate(() => [...document.querySelectorAll('.langs [role="tab"]')].filter((t) => t.tabIndex === 0).length);
+  if (tabStops !== 1) bad.push(`${tabStops} tabs in the Tab order`);
   await context.close();
   return bad;
 }]);

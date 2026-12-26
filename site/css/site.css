@@ -561,3 +561,37 @@ svg.gl { animation: flick-ic 180ms steps(1) both; }
 .decode::after { content: ""; position: fixed; inset: 0; z-index: 2147483646; background: var(--bg); animation: uncover 0s 2.5s forwards; }
 @keyframes uncover { to { visibility: hidden; } }
 canvas.decoder { position: fixed; inset: 0; z-index: 2147483647; width: 100%; height: 100%; pointer-events: none; }
+
+.langs { display: none; flex-wrap: wrap; gap: 3px; width: max-content; max-width: 100%; margin-top: 48px; padding: 3px; border: 1px solid var(--line); border-radius: 8px; }
+.js .langs { display: flex; }
+.langs button { min-height: 44px; padding: 0 18px; border: 0; border-radius: 6px; background: none; color: var(--text-muted); font: 500 15px/1 var(--font-ui); cursor: pointer; }
+.langs button:hover { color: var(--text); }
+.langs button[aria-selected="true"] { background: var(--surface-2); color: var(--text); }
+.langs button[aria-selected="true"]::before { content: ""; display: inline-block; width: 8px; height: 9px; margin-right: 9px; clip-path: var(--hexp); background: var(--signal-text); }
+.way { margin-top: 40px; }
+.js .way { margin-top: 28px; }
+.way[hidden] { display: none; }
+.js .way .wt { display: none; }
+.way .wt { font-size: 20px; }
+.how { display: grid; gap: 40px; margin: 24px 0 0; padding: 0; list-style: none; counter-reset: none; }
+.js .way .how { margin-top: 0; }
+.how li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 16px clamp(24px, 4vw, 56px); align-items: start; padding-top: 24px; border-top: 1px solid var(--line); }
+.how h4 { margin: 0; font: 600 17px/1.3 var(--font-ui); }
+.how .tx p { margin: 6px 0 0; font-size: 15px; line-height: 1.55; color: var(--text-muted); }
+.how .cds { min-width: 0; }
+.how .fn { margin-top: 16px; font: 400 13px/1.3 var(--font-mono); color: var(--text-muted); }
+.how .fn:first-child { margin-top: 0; }
+.how .box { margin-top: 8px; }
+.way .more { margin-top: 28px; font-size: 15px; color: var(--text-muted); }
+.way.swap { animation: tear 220ms steps(1) both; }
+@media (max-width: 860px) {
+  .how li { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+  .langs { width: 100%; display: none; }
+  .js .langs { display: grid; grid-template-columns: 1fr 1fr; }
+  .langs button { padding: 0 6px; font-size: 13px; white-space: nowrap; }
+  .how .box pre { padding: 14px 16px; font-size: 13px; }
+}
+@media (prefers-reduced-motion: reduce) { .way.swap { animation: none !important; } }
+:root[data-motion="off"] .way.swap { animation: none !important; }
