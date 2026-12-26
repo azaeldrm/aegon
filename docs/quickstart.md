@@ -38,18 +38,26 @@ dependencies { implementation("dev.aegoninfer:aegon-android:<ver>") }
 import dev.aegoninfer.aegon.*
 
 // Off the main thread. The Hexagon DSP skeleton is extracted automatically.
+// 1. Pick the model for this phone, download it (resumes if interrupted) and check its SHA-256.
+val spec = AegonEngine.recommendedModel(context)
+val files = AegonModelStore(context).download(spec) { Log.i("aegon", "${it.fileName} ${(it.fraction * 100).toInt()}%") }
+
+// 2. Load it.
 AegonEngine.create(context, AegonEngineOptions(backend = Backend.AUTO)).use { engine ->
-  engine.loadModel(File(context.filesDir, "gemma-4-E2B.aegon")).use { model ->
-    model.createSession(AegonSessionOptions(maxContextLen = 4096)).use { session ->
+  engine.loadModel(files.modelFile).use { model ->
+    model.createSession(AegonSessionOptions(maxContextLen = spec.defaultMaxCtx)).use { session ->
+      files.drafterDir?.let { session.setDraftModel(it.path) } // optional: speculative decoding
+
+      // 3. Format the chat for this model and generate.
+      val prompt = formatChatMessages(listOf(AegonChatMessage.user("Hello!")), spec)
       session.generate(prompt, maxNewTokens = 256) { _, piece -> print(piece); false } // true = stop
-      val stats = session.getStats()
-      Log.i("aegon", "${stats.activeBackend} ${stats.decodeTokensPerSec} tok/s")
     }
   }
 }
 ```
 
-- `prompt` must already use the model's chat template. Aegon doesn't apply it for you.
+- `AegonModelStore` keeps models in `<filesDir>/aegon-models` (or a folder you pass). Interrupted downloads continue from their `.part` file; `isDownloaded(spec)` and `delete(spec)` manage the files. Pass an `AegonDownloadControl` and call its `cancel()` to stop. The app needs the `INTERNET` permission, and `wifiOnly = true` also needs `ACCESS_NETWORK_STATE`.
+- The engine takes a finished prompt. `formatChatMessages` writes it the way each model's official chat template does; pass `enableThinking = true` for reasoning. For your own model file, pass `modelPath` instead of the spec. To continue a conversation in the same session, use `AegonChatTemplate.formatIncrementalTurn`.
 - Call `session.cancel()` from any thread to stop generating. Errors are thrown as `AegonException`; its `status` holds the engine's status code and its message the engine's own error text.
 - For images, write `AEGON_IMAGE_MARKER` in the prompt where each image goes, then call `session.generateWithImages(prompt, listOf(AegonImage.fromBitmap(bitmap)), 256) { _, p -> ... }`. Check `model.hasVision` first.
 - For speculative decoding, call `session.setDraftModel(dir)` and read the results with `session.getSpecStats()`. `AegonPacker.packFile(input, output, AegonPackProfile.Q3_M)` packs a model on the device.
@@ -108,10 +116,17 @@ Add `"plugins": ["expo-aegon"]` to `app.json`, then run `npx expo prebuild --pla
 ```ts
 import * as Aegon from 'expo-aegon';
 
+const spec = Aegon.recommendedModel();                             // best published model for this phone
+const files = await Aegon.downloadModel(spec, {                    // resumes, then checks SHA-256
+  onProgress: ({ fraction }) => setProgress(fraction),
+});
+
 const engine = await Aegon.createEngine({ backend: 'auto' });     // or 'vulkan' | 'hexagon' | 'cpu'
-const model = await Aegon.loadModel(engine, `${dir}/gemma-4-E2B.aegon`);
-const session = await Aegon.createSession(model, { maxContextLen: 4096, temperature: 0 });
+const model = await Aegon.loadModel(engine, files.modelPath);
+const session = await Aegon.createSession(model, { maxContextLen: spec.defaultMaxCtx });
 try {
+  if (files.drafterDir) await Aegon.setDraftModel(session, files.drafterDir);
+  const prompt = Aegon.formatChatMessages([{ role: 'user', content: 'Hello!' }], { model: spec });
   const res = await Aegon.generate(session, prompt, {
     maxNewTokens: 256,
     onToken: (e) => append(e.piece),
@@ -125,7 +140,7 @@ try {
 await Aegon.destroySession(session); await Aegon.freeModel(model); await Aegon.destroyEngine(engine);
 ```
 
-`setDraftModel`, `setLoops`, `getLoops`, `getSpecStats`, `getVisionStats`, `packFile` and `cancelGeneration` are also available. See [`bindings/expo-aegon/README.md`](../bindings/expo-aegon/README.md).
+`isModelDownloaded`, `deleteDownloadedModel`, `setLoops`, `getLoops`, `getSpecStats`, `getVisionStats`, `packFile` and `cancelGeneration` are also available. See [`bindings/expo-aegon/README.md`](../bindings/expo-aegon/README.md).
 
 ## CLI: `aegon-cli` and `aegon-pack`
 
