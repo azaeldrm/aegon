@@ -30,9 +30,10 @@ public open class AegonException(
 }
 
 /** Thrown when an operation is cancelled cooperatively by a callback. */
-public class AegonCancelledException(
+public class AegonCancelledException @JvmOverloads constructor(
     message: String,
-) : AegonException(AegonStatus.ERR_CANCELLED, message)
+    cause: Throwable? = null,
+) : AegonException(AegonStatus.ERR_CANCELLED, message, cause)
 
 /** Thrown when a session exceeds its context length; call [AegonSession.reset] before retrying. */
 public class AegonContextFullException(
