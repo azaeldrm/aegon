@@ -137,6 +137,14 @@ await sub.cancel();
 
 Close handles when done (`session.close()`, `model.close()`, `engine.close()`). `close()` is idempotent. Closing a model closes its sessions first; closing an engine closes its sessions, then its models. Using any closed handle (or a child whose parent was closed) throws `StateError`.
 
+## Runtime controls & memory trimming
+
+- `await engine.modelMaxContext(modelPath)` queries the maximum loadable context length (in tokens) for a model without loading weights.
+- `await engine.setMoeTopK(topK)` sets active MoE experts per token for subsequently loaded models (`0` restores the default).
+- `await session.maxContext()` returns the session's effective context length in tokens.
+- `await session.setSampling(temperature: ..., topP: 0.95, topK: 40, seed: 0)` replaces the session sampler without resetting the KV cache or position.
+- `await AegonEngine.trimMemory(AegonTrimLevel.background)` reclaims memory across active sessions (`moderate`, `uiHidden`, `background`, `complete`) and returns bytes released; safe to call during inference.
+
 ## Packing models on device
 
 Use `AegonFlutter.packFile` (or `AegonFlutter.packFileWithVision`) to convert a local `.gguf` file or safetensors directory into an `.aegon` archive with live progress and cancellation:

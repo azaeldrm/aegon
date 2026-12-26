@@ -123,6 +123,32 @@ class MethodChannelAegonPlatform extends AegonPlatform {
   }
 
   @override
+  Future<int> modelMaxContext(String engineId, String modelPath) async {
+    final num value = await _invokeRequired<num>(
+      AegonChannelContract.methodModelMaxContext,
+      <String, Object?>{'engineId': engineId, 'modelPath': modelPath},
+    );
+    return value.toInt();
+  }
+
+  @override
+  Future<void> setMoeTopK(String engineId, int topK) async {
+    await _invoke<void>(
+      AegonChannelContract.methodSetMoeTopK,
+      <String, Object?>{'engineId': engineId, 'topK': topK},
+    );
+  }
+
+  @override
+  Future<int> trimMemory(AegonTrimLevel level) async {
+    final num value = await _invokeRequired<num>(
+      AegonChannelContract.methodTrimMemory,
+      <String, Object?>{'level': level.value},
+    );
+    return value.toInt();
+  }
+
+  @override
   Future<String> loadModel(String engineId, String path) =>
       _invokeRequired<String>(
         AegonChannelContract.methodLoadModel,
@@ -195,6 +221,35 @@ class MethodChannelAegonPlatform extends AegonPlatform {
     await _invoke<void>(
       AegonChannelContract.methodCloseSession,
       <String, Object?>{'sessionId': sessionId},
+    );
+  }
+
+  @override
+  Future<int> sessionMaxContext(String sessionId) async {
+    final num value = await _invokeRequired<num>(
+      AegonChannelContract.methodSessionMaxContext,
+      <String, Object?>{'sessionId': sessionId},
+    );
+    return value.toInt();
+  }
+
+  @override
+  Future<void> setSampling(
+    String sessionId, {
+    required double temperature,
+    double topP = 0.95,
+    int topK = 40,
+    int seed = 0,
+  }) async {
+    await _invoke<void>(
+      AegonChannelContract.methodSetSampling,
+      <String, Object?>{
+        'sessionId': sessionId,
+        'temperature': temperature,
+        'topP': topP,
+        'topK': topK,
+        'seed': seed,
+      },
     );
   }
 

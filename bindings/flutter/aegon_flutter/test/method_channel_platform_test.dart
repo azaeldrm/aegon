@@ -51,10 +51,13 @@ void main() {
 
     responder = (MethodCall call) async => switch (call.method) {
       AegonChannelContract.methodCreateEngine => 'eng_1',
+      AegonChannelContract.methodModelMaxContext => 8192,
+      AegonChannelContract.methodTrimMemory => 1048576,
       AegonChannelContract.methodLoadModel => 'mod_1',
       AegonChannelContract.methodModelHasVision => true,
       AegonChannelContract.methodTokenize => Int32List.fromList(<int>[1, 2, 3]),
       AegonChannelContract.methodCreateSession => 'ses_1',
+      AegonChannelContract.methodSessionMaxContext => 4096,
       AegonChannelContract.methodGetLoops => <String, Object?>{
         'loops': 2,
         'maxLoops': 4,
@@ -113,6 +116,12 @@ void main() {
       'eng_1',
     );
     await platform.closeEngine('eng_1');
+    expect(
+      await platform.modelMaxContext('eng_1', '/models/gemma.aegon'),
+      8192,
+    );
+    await platform.setMoeTopK('eng_1', 4);
+    expect(await platform.trimMemory(AegonTrimLevel.background), 1048576);
     expect(await platform.loadModel('eng_1', '/models/gemma.aegon'), 'mod_1');
     await platform.closeModel('mod_1');
     expect(await platform.modelHasVision('mod_1'), isTrue);
@@ -136,6 +145,14 @@ void main() {
     );
     await platform.resetSession('ses_1');
     await platform.closeSession('ses_1');
+    expect(await platform.sessionMaxContext('ses_1'), 4096);
+    await platform.setSampling(
+      'ses_1',
+      temperature: 0.6,
+      topP: 0.85,
+      topK: 32,
+      seed: 1234,
+    );
     await platform.setDraftModel('ses_1', '/models/drafter');
     await platform.setDraftModel('ses_1', null);
     await platform.setLoops('ses_1', 2, shareAttentionCache: true);
@@ -239,6 +256,18 @@ void main() {
         <String, Object?>{'engineId': 'eng_1'},
       ),
       (
+        AegonChannelContract.methodModelMaxContext,
+        <String, Object?>{
+          'engineId': 'eng_1',
+          'modelPath': '/models/gemma.aegon',
+        },
+      ),
+      (
+        AegonChannelContract.methodSetMoeTopK,
+        <String, Object?>{'engineId': 'eng_1', 'topK': 4},
+      ),
+      (AegonChannelContract.methodTrimMemory, <String, Object?>{'level': 40}),
+      (
         AegonChannelContract.methodLoadModel,
         <String, Object?>{'engineId': 'eng_1', 'path': '/models/gemma.aegon'},
       ),
@@ -273,6 +302,20 @@ void main() {
       (
         AegonChannelContract.methodCloseSession,
         <String, Object?>{'sessionId': 'ses_1'},
+      ),
+      (
+        AegonChannelContract.methodSessionMaxContext,
+        <String, Object?>{'sessionId': 'ses_1'},
+      ),
+      (
+        AegonChannelContract.methodSetSampling,
+        <String, Object?>{
+          'sessionId': 'ses_1',
+          'temperature': 0.6,
+          'topP': 0.85,
+          'topK': 32,
+          'seed': 1234,
+        },
       ),
       (
         AegonChannelContract.methodSetDraftModel,

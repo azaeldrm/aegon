@@ -838,6 +838,14 @@ JNIEXPORT jstring JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeGetLastErr
     return new_jstring_from_utf8(env, err, std::strlen(err));
 }
 
+JNIEXPORT jlong JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeTrimMemory(
+    JNIEnv*,
+    jclass,
+    jint level
+) {
+    return static_cast<jlong>(aegon_trim_memory(static_cast<int32_t>(level)));
+}
+
 JNIEXPORT jlong JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeCreateEngine(
     JNIEnv* env,
     jclass,
@@ -887,6 +895,62 @@ JNIEXPORT void JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeDestroyEngine
 ) {
     if (engine_ptr != 0) {
         aegon_engine_destroy(from_handle<aegon_engine_t>(engine_ptr));
+    }
+}
+
+JNIEXPORT jint JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeModelMaxContext(
+    JNIEnv* env,
+    jclass,
+    jlong engine_ptr,
+    jstring model_path
+) {
+    if (engine_ptr == 0 || model_path == nullptr) {
+        throw_invalid_arg(env, "engine_ptr and model_path must be non-null");
+        return 0;
+    }
+
+    std::string path_str;
+    if (!copy_jstring_utf8(env, model_path, path_str) || path_str.empty()) {
+        throw_invalid_arg(env, "model_path must be a non-empty string");
+        return 0;
+    }
+
+    uint32_t max_ctx = 0;
+    const aegon_status_t status = aegon_model_max_context(
+        from_handle<const aegon_engine_t>(engine_ptr),
+        path_str.c_str(),
+        &max_ctx
+    );
+    if (status != AEGON_OK) {
+        throw_aegon_exception(env, status, "aegon_model_max_context failed");
+        return 0;
+    }
+
+    const uint32_t max_jint = static_cast<uint32_t>(std::numeric_limits<jint>::max());
+    return static_cast<jint>(std::min(max_ctx, max_jint));
+}
+
+JNIEXPORT void JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeSetMoeTopK(
+    JNIEnv* env,
+    jclass,
+    jlong engine_ptr,
+    jint top_k
+) {
+    if (engine_ptr == 0) {
+        throw_invalid_arg(env, "engine_ptr must be non-null");
+        return;
+    }
+    if (top_k < 0) {
+        throw_invalid_arg(env, "top_k must be >= 0");
+        return;
+    }
+
+    const aegon_status_t status = aegon_engine_set_moe_top_k(
+        from_handle<aegon_engine_t>(engine_ptr),
+        static_cast<uint32_t>(top_k)
+    );
+    if (status != AEGON_OK) {
+        throw_aegon_exception(env, status, "aegon_engine_set_moe_top_k failed");
     }
 }
 
@@ -1003,6 +1067,49 @@ JNIEXPORT void JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeDestroySessio
 ) {
     if (session_ptr != 0) {
         aegon_session_destroy(from_handle<aegon_session_t>(session_ptr));
+    }
+}
+
+JNIEXPORT jint JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeSessionMaxContext(
+    JNIEnv*,
+    jclass,
+    jlong session_ptr
+) {
+    if (session_ptr == 0) {
+        return 0;
+    }
+    const uint32_t ctx = aegon_session_max_context(from_handle<const aegon_session_t>(session_ptr));
+    const uint32_t max_jint = static_cast<uint32_t>(std::numeric_limits<jint>::max());
+    return static_cast<jint>(std::min(ctx, max_jint));
+}
+
+JNIEXPORT void JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeSetSampling(
+    JNIEnv* env,
+    jclass,
+    jlong session_ptr,
+    jfloat temperature,
+    jfloat top_p,
+    jint top_k,
+    jlong seed
+) {
+    if (session_ptr == 0) {
+        throw_invalid_arg(env, "session_ptr must be non-null");
+        return;
+    }
+    if (top_k < 0) {
+        throw_invalid_arg(env, "top_k must be >= 0");
+        return;
+    }
+
+    const aegon_status_t status = aegon_session_set_sampling(
+        from_handle<aegon_session_t>(session_ptr),
+        temperature,
+        top_p,
+        static_cast<uint32_t>(top_k),
+        static_cast<uint64_t>(seed)
+    );
+    if (status != AEGON_OK) {
+        throw_aegon_exception(env, status, "aegon_session_set_sampling failed");
     }
 }
 

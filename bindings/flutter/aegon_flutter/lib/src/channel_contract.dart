@@ -4,6 +4,9 @@ abstract final class AegonChannelContract {
 
   static const String methodCreateEngine = 'createEngine';
   static const String methodCloseEngine = 'closeEngine';
+  static const String methodModelMaxContext = 'modelMaxContext';
+  static const String methodSetMoeTopK = 'setMoeTopK';
+  static const String methodTrimMemory = 'trimMemory';
   static const String methodLoadModel = 'loadModel';
   static const String methodCloseModel = 'closeModel';
   static const String methodModelHasVision = 'modelHasVision';
@@ -11,6 +14,8 @@ abstract final class AegonChannelContract {
   static const String methodCreateSession = 'createSession';
   static const String methodResetSession = 'resetSession';
   static const String methodCloseSession = 'closeSession';
+  static const String methodSessionMaxContext = 'sessionMaxContext';
+  static const String methodSetSampling = 'setSampling';
   static const String methodSetDraftModel = 'setDraftModel';
   static const String methodSetLoops = 'setLoops';
   static const String methodGetLoops = 'getLoops';

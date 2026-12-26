@@ -178,6 +178,28 @@ final class AegonEngine {
     }
   }
 
+  /// Reclaims memory across active sessions according to [level]; returns bytes released.
+  static Future<int> trimMemory(AegonTrimLevel level) =>
+      AegonPlatform.instance.trimMemory(level);
+
+  /// Queries the max loadable context length in tokens for [modelPath].
+  Future<int> modelMaxContext(String modelPath) {
+    _requireOpen();
+    if (modelPath.trim().isEmpty) {
+      throw ArgumentError.value(modelPath, 'modelPath', 'must not be blank');
+    }
+    return _platform.modelMaxContext(_id, modelPath);
+  }
+
+  /// Sets active MoE experts per token for subsequently loaded models (`0` = default).
+  Future<void> setMoeTopK(int topK) {
+    _requireOpen();
+    if (topK < 0) {
+      throw ArgumentError.value(topK, 'topK', 'must be >= 0');
+    }
+    return _platform.setMoeTopK(_id, topK);
+  }
+
   /// Loads a `.aegon` or `.gguf` model from [path].
   Future<AegonModel> loadModel(String path) async {
     _requireOpen();
@@ -326,6 +348,46 @@ final class AegonSession {
   Future<void> reset() {
     _requireOpen();
     return _platform.resetSession(_id);
+  }
+
+  /// Returns this session's effective context length in tokens.
+  Future<int> maxContext() {
+    _requireOpen();
+    return _platform.sessionMaxContext(_id);
+  }
+
+  /// Replaces the session sampler without resetting the KV cache or position.
+  Future<void> setSampling({
+    required double temperature,
+    double topP = 0.95,
+    int topK = 40,
+    int seed = 0,
+  }) {
+    _requireOpen();
+    if (!temperature.isFinite || temperature < 0.0) {
+      throw ArgumentError.value(
+        temperature,
+        'temperature',
+        'must be finite and >= 0.0',
+      );
+    }
+    if (!topP.isFinite || topP < 0.0 || topP > 1.0) {
+      throw ArgumentError.value(
+        topP,
+        'topP',
+        'must be finite and in [0.0, 1.0]',
+      );
+    }
+    if (topK < 0) {
+      throw ArgumentError.value(topK, 'topK', 'must be >= 0');
+    }
+    return _platform.setSampling(
+      _id,
+      temperature: temperature,
+      topP: topP,
+      topK: topK,
+      seed: seed,
+    );
   }
 
   /// Attaches a draft model directory, or passes `null` to detach.

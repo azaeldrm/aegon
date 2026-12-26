@@ -43,6 +43,22 @@ void main() {
       }
       expect(AegonPackProfile.fromWireName('other'), AegonPackProfile.q3M);
     });
+
+    test('AegonTrimLevel matches native integer trim levels', () {
+      expect(
+        AegonTrimLevel.values.map((AegonTrimLevel t) => t.value).toList(),
+        <int>[10, 20, 40, 80],
+      );
+      expect(AegonTrimLevel.moderate.value, 10);
+      expect(AegonTrimLevel.uiHidden.value, 20);
+      expect(AegonTrimLevel.background.value, 40);
+      expect(AegonTrimLevel.complete.value, 80);
+      for (final AegonTrimLevel level in AegonTrimLevel.values) {
+        expect(AegonTrimLevel.fromValue(level.value), level);
+      }
+      expect(AegonTrimLevel.fromValue(0), isNull);
+      expect(AegonTrimLevel.fromValue(99), isNull);
+    });
   });
 
   group('options validation', () {

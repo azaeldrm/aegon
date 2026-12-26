@@ -5,6 +5,9 @@ internal object AegonContract {
 
     const val METHOD_CREATE_ENGINE = "createEngine"
     const val METHOD_CLOSE_ENGINE = "closeEngine"
+    const val METHOD_MODEL_MAX_CONTEXT = "modelMaxContext"
+    const val METHOD_SET_MOE_TOP_K = "setMoeTopK"
+    const val METHOD_TRIM_MEMORY = "trimMemory"
     const val METHOD_LOAD_MODEL = "loadModel"
     const val METHOD_CLOSE_MODEL = "closeModel"
     const val METHOD_MODEL_HAS_VISION = "modelHasVision"
@@ -12,6 +15,8 @@ internal object AegonContract {
     const val METHOD_CREATE_SESSION = "createSession"
     const val METHOD_RESET_SESSION = "resetSession"
     const val METHOD_CLOSE_SESSION = "closeSession"
+    const val METHOD_SESSION_MAX_CONTEXT = "sessionMaxContext"
+    const val METHOD_SET_SAMPLING = "setSampling"
     const val METHOD_SET_DRAFT_MODEL = "setDraftModel"
     const val METHOD_SET_LOOPS = "setLoops"
     const val METHOD_GET_LOOPS = "getLoops"

@@ -26,6 +26,15 @@ abstract class AegonPlatform {
   /// Closes an engine and its associated models and sessions.
   Future<void> closeEngine(String engineId);
 
+  /// Queries the maximum loadable context length in tokens for [modelPath].
+  Future<int> modelMaxContext(String engineId, String modelPath);
+
+  /// Sets active MoE experts per token on [engineId] for subsequent loads.
+  Future<void> setMoeTopK(String engineId, int topK);
+
+  /// Reclaims memory across active sessions according to [level].
+  Future<int> trimMemory(AegonTrimLevel level);
+
   /// Loads a model on [engineId] from [path] and returns its native handle ID.
   Future<String> loadModel(String engineId, String path);
 
@@ -46,6 +55,18 @@ abstract class AegonPlatform {
 
   /// Cancels active work and closes [sessionId].
   Future<void> closeSession(String sessionId);
+
+  /// Returns the effective context length in tokens for [sessionId].
+  Future<int> sessionMaxContext(String sessionId);
+
+  /// Replaces sampling parameters for [sessionId] without resetting KV state.
+  Future<void> setSampling(
+    String sessionId, {
+    required double temperature,
+    double topP = 0.95,
+    int topK = 40,
+    int seed = 0,
+  });
 
   /// Attaches a draft model directory to [sessionId], or `null` to detach.
   Future<void> setDraftModel(String sessionId, String? path);

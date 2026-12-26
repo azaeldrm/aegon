@@ -35,6 +35,15 @@ final class _FakeExamplePlatform extends AegonPlatform {
   }
 
   @override
+  Future<int> modelMaxContext(String engineId, String modelPath) async => 8192;
+
+  @override
+  Future<void> setMoeTopK(String engineId, int topK) async {}
+
+  @override
+  Future<int> trimMemory(AegonTrimLevel level) async => 0;
+
+  @override
   Future<String> loadModel(String engineId, String path) async => 'mod_1';
 
   @override
@@ -65,6 +74,18 @@ final class _FakeExamplePlatform extends AegonPlatform {
   Future<void> closeSession(String sessionId) async {
     closedHandles.add('session:$sessionId');
   }
+
+  @override
+  Future<int> sessionMaxContext(String sessionId) async => 4096;
+
+  @override
+  Future<void> setSampling(
+    String sessionId, {
+    required double temperature,
+    double topP = 0.95,
+    int topK = 40,
+    int seed = 0,
+  }) async {}
 
   @override
   Future<void> setDraftModel(String sessionId, String? path) async {}

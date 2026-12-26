@@ -75,6 +75,30 @@ enum AegonPackProfile {
   }
 }
 
+/// Memory pressure level passed to [AegonEngine.trimMemory].
+enum AegonTrimLevel {
+  moderate(10),
+  uiHidden(20),
+  background(40),
+  complete(80);
+
+  /// Creates an [AegonTrimLevel] with its native integer level value.
+  const AegonTrimLevel(this.value);
+
+  /// Native trim level matching Android `ComponentCallbacks2.TRIM_MEMORY_*`.
+  final int value;
+
+  /// Resolves a native integer trim level, or returns `null` if unrecognized.
+  static AegonTrimLevel? fromValue(int value) {
+    for (final AegonTrimLevel entry in values) {
+      if (entry.value == value) {
+        return entry;
+      }
+    }
+    return null;
+  }
+}
+
 /// Typed error codes returned by native Aegon operations.
 enum AegonErrorCode {
   invalidArg(AegonChannelContract.errorInvalidArg),

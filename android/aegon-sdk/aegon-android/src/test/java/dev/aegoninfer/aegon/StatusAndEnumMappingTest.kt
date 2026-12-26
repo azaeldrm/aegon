@@ -74,6 +74,27 @@ class StatusAndEnumMappingTest {
     }
 
     @Test
+    fun trimLevelEnumMatchesCAbiValues() {
+        assertEquals(10, AegonTrimLevel.MODERATE.nativeCode)
+        assertEquals(20, AegonTrimLevel.UI_HIDDEN.nativeCode)
+        assertEquals(40, AegonTrimLevel.BACKGROUND.nativeCode)
+        assertEquals(80, AegonTrimLevel.COMPLETE.nativeCode)
+
+        for (level in AegonTrimLevel.entries) {
+            assertEquals(level, AegonTrimLevel.fromNativeCode(level.nativeCode))
+            assertEquals(level, AegonTrimLevel.fromNativeCodeOrNull(level.nativeCode))
+        }
+        assertNull(AegonTrimLevel.fromNativeCodeOrNull(0))
+        assertNull(AegonTrimLevel.fromNativeCodeOrNull(15))
+        assertNull(AegonTrimLevel.fromNativeCodeOrNull(100))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun trimLevelFromNativeCodeThrowsOnUnknown() {
+        AegonTrimLevel.fromNativeCode(15)
+    }
+
+    @Test
     fun statusToExceptionMappingProducesTypedSubclasses() {
         val cancelled = AegonException.fromNativeCode(-7, "user stopped")
         assertTrue(cancelled is AegonCancelledException)
