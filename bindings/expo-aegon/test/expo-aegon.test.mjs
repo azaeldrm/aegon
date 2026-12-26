@@ -507,3 +507,50 @@ describe('expo-aegon bindings', () => {
     );
   });
 });
+
+describe('config plugin', () => {
+  const { setGradleProperties, dropDuplicateFastRpcNativeLibrary } = require('../app.plugin.js');
+  const comment = { type: 'comment', value: 'Use legacy packaging' };
+  const other = { type: 'property', key: 'hermesEnabled', value: 'true' };
+  const packaging = (value) => ({ type: 'property', key: 'expo.useLegacyPackaging', value });
+  const fastRpc = (required) => ({
+    $: { 'android:name': 'libcdsprpc.so', 'android:required': required },
+  });
+  const manifestWith = (libs) => ({
+    manifest: { application: [{ $: {}, 'uses-native-library': libs }] },
+  });
+
+  it('sets legacy packaging in place under its comment', () => {
+    assert.deepEqual(setGradleProperties([comment, packaging('false'), other]), [
+      comment,
+      packaging('true'),
+      other,
+    ]);
+  });
+
+  it('adds legacy packaging once and is idempotent', () => {
+    const once = setGradleProperties([other]);
+    assert.deepEqual(once, [other, packaging('true')]);
+    assert.deepEqual(setGradleProperties(once), once);
+    assert.deepEqual(setGradleProperties([...once, packaging('false')]), once);
+  });
+
+  it('leaves the FastRPC declaration to the library manifest', () => {
+    const app = (manifest) => manifest.manifest.application[0];
+    assert.equal(
+      'uses-native-library' in app(dropDuplicateFastRpcNativeLibrary(manifestWith([fastRpc('false')]))),
+      false
+    );
+    const vendor = { $: { 'android:name': 'libOpenCL.so', 'android:required': 'false' } };
+    assert.deepEqual(
+      app(dropDuplicateFastRpcNativeLibrary(manifestWith([fastRpc('false'), vendor])))['uses-native-library'],
+      [vendor]
+    );
+    assert.deepEqual(
+      app(dropDuplicateFastRpcNativeLibrary(manifestWith([fastRpc('true')])))['uses-native-library'],
+      [fastRpc('true')]
+    );
+    const bare = { manifest: { application: [{ $: {} }] } };
+    assert.deepEqual(dropDuplicateFastRpcNativeLibrary(structuredClone(bare)), bare);
+  });
+});

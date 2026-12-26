@@ -73,7 +73,7 @@ npm --prefix bindings/expo-aegon run build
 
 1. **Engine & JNI Libraries (`libaegon.so`, `libaegon_jni.so`):** Staged per requested ABI (`arm64-v8a`, `x86_64`) with 16 KB `PT_LOAD` page alignment and static C++ STL (`c++_static` + `-Wl,--exclude-libs,ALL`) so `expo-aegon` never conflicts with React Native's `libc++_shared.so`.
 2. **Hexagon ELF32 DSP Skeleton (`assets/dsp/libaegon_dsp_skel.so`):** Verified against `dsp/libaegon_dsp_skel.so.sha256` at Gradle time and staged under `assets/dsp/` (never `jniLibs/`) when `arm64-v8a` is enabled. `DspAssets.kt` extracts it at runtime into `context.filesDir/aegon_dsp/`.
-3. **FastRPC Native Library Declaration (`AndroidManifest.xml`):** Declares `<uses-native-library android:name="libcdsprpc.so" android:required="false" />` and `expo.useLegacyPackaging=true` via the config plugin. `libcdsprpc.so` is provided by the device and never bundled.
+3. **FastRPC Native Library Declaration (`AndroidManifest.xml`):** The library manifest declares `<uses-native-library android:name="libcdsprpc.so" android:required="false" />`, which Gradle merges into your app; the config plugin sets `expo.useLegacyPackaging=true`. `libcdsprpc.so` is provided by the device and never bundled.
 
 ## TypeScript API Usage
 
