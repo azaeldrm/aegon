@@ -4050,3 +4050,233 @@ fn start_ngram_prep_single_token_returns_complete_prep() {
     drop(sess);
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn verify_batch_ple_dsp_matches_plain_steps_bit_exact() {
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    let (va, mut sess, _ctr, tmp_path_old) = make_tracking_step_link_session("ple_verify_eq");
+    let _ = std::fs::remove_file(&tmp_path_old);
+    let mut cfg = sess.model.cfg.clone();
+    cfg.ple_layers = vec![1];
+    cfg.ple_heads_per_ngram = 1;
+    cfg.ple_head_dim = 32;
+    cfg.ple_head_offsets = vec![0; 2];
+    cfg.ple_head_vocab_sizes = vec![4; 2];
+    let hs = cfg.hidden_size;
+    let hc_hs = cfg.hc_hidden_size();
+    let emb_dim = cfg.ple_embed_dim();
+    let tokens = [0u32, 1u32, 2u32];
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "aegon_q4_ple_verify_eq_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let cfg_json = cfg.to_json_bytes();
+        let mut wr = AegonWriter::create(&tmp_path, ArchId::QwenMoE, &cfg_json, b"").unwrap();
+        let mut emb = vec![0f32; 4 * cfg.ple_head_dim];
+        for (i, v) in emb.iter_mut().enumerate() {
+            *v = (i as f32) * 0.03125 - 1.0;
+        }
+        let emb_bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let key_bytes = vec![0u8; hc_hs * emb_dim * 4];
+        let val_bytes = vec![0u8; hs * emb_dim * 4];
+        wr.add_tensor(
+            "per_layer_token_embd.weight",
+            DType::F32,
+            &[4, cfg.ple_head_dim as u64],
+            &emb_bytes,
+        )
+        .unwrap();
+        wr.add_tensor(
+            "ple_key.weight",
+            DType::F32,
+            &[hc_hs as u64, emb_dim as u64],
+            &key_bytes,
+        )
+        .unwrap();
+        wr.add_tensor(
+            "ple_value.weight",
+            DType::F32,
+            &[hs as u64, emb_dim as u64],
+            &val_bytes,
+        )
+        .unwrap();
+        wr.finish().unwrap();
+    }
+
+    let ple_buf_bytes = 4096usize;
+    let ple_dsp_ptr = va.rpc.alloc_rpcmem(ple_buf_bytes).unwrap();
+    unsafe { std::ptr::write_bytes(ple_dsp_ptr, 0, ple_buf_bytes) };
+    let ple_fd = va.rpc.to_fd(ple_dsp_ptr).unwrap();
+    let ple_dsp_va = va
+        .rpc
+        .map_static(ple_fd, ple_dsp_ptr as u64, ple_buf_bytes)
+        .unwrap();
+
+    let mem_size = size_of::<StepLinkMem>();
+    let mem_ptr = va.rpc.alloc_rpcmem(mem_size).unwrap();
+    unsafe { std::ptr::write_bytes(mem_ptr, 0, mem_size) };
+    let mem_fd = va.rpc.to_fd(mem_ptr).unwrap();
+    let mem_dsp_va = va.rpc.map_static(mem_fd, mem_ptr as u64, mem_size).unwrap();
+    let mem_addr = mem_ptr as usize;
+    let val_addr = ple_dsp_ptr as usize;
+    let ple_calls = Arc::new(AtomicUsize::new(0));
+    let ple_calls_c = Arc::clone(&ple_calls);
+    let serve: crate::step_link::ServeFn = Box::new(move |[_va, mut last, _idle]| {
+        let m = mem_addr as *mut u8;
+        loop {
+            // SAFETY: mailbox and ple_dsp_ptr remain mapped until `sess` and `model` drop.
+            unsafe {
+                let cmd_seq = &*(m as *const AtomicU32);
+                let seq = cmd_seq.load(Ordering::Acquire);
+                if seq == last {
+                    std::thread::yield_now();
+                    continue;
+                }
+                let method = *(m as *const u32).add(1);
+                let done_seq = &*(m.add(1152) as *const AtomicU32);
+                let rc_ptr = m.add(1156) as *mut i32;
+                let stop = method == u32::MAX;
+                if stop {
+                    *rc_ptr = 0;
+                } else if method == crate::step_link::STEP_LINK_PLE_PROJ {
+                    ple_calls_c.fetch_add(1, Ordering::SeqCst);
+                    let h_out = m.add(128) as *mut f32;
+                    let mut sum = 0.0f32;
+                    for i in 0..emb_dim {
+                        sum += *h_out.add(i);
+                    }
+                    for i in 0..hc_hs {
+                        *h_out.add(i) = sum + (i as f32) * 0.25;
+                    }
+                    let v_out = val_addr as *mut f32;
+                    for i in 0..hs {
+                        *v_out.add(i) = sum * 0.5 - (i as f32) * 0.125;
+                    }
+                    *rc_ptr = 0;
+                } else {
+                    *rc_ptr = -99;
+                }
+                last = seq;
+                done_seq.store(seq, Ordering::Release);
+                if stop {
+                    return Ok(());
+                }
+            }
+        }
+    });
+    // SAFETY: `mem_ptr` points to a mapped `StepLinkMem` freed only after `drop(sess)`.
+    let step_link = unsafe { StepLink::new(mem_ptr.cast::<StepLinkMem>(), mem_dsp_va as u32, serve) }.unwrap();
+
+    let weights = WeightSource::open(&tmp_path).unwrap();
+    let tok_json = r#"{"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+    let tok_bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
+    let tokenizer = AegonTokenizer::from_bytes(&tok_bin).unwrap();
+    let model = Arc::new(Qwen4MoeHexagonModel {
+        weights,
+        cfg: cfg.clone(),
+        tokenizer,
+        rpc: Arc::clone(&sess.model.rpc),
+        dsp_handle: 1,
+        vtcm_bytes: 0,
+        dsp_lease: DspResourceLease::new(4, 8 * 1024 * 1024, false, true),
+        slabs: Vec::new(),
+        layer_descs: vec![Qwen4LayerDesc::default(); cfg.num_hidden_layers],
+        expert_names: Vec::new(),
+        max_expert_bytes: 0,
+        ple_weights: (0..cfg.num_hidden_layers)
+            .map(|l| {
+                (l == 1).then(|| PleLayerWeights {
+                    key_proj: "ple_key.weight".to_string(),
+                    value_proj: "ple_value.weight".to_string(),
+                    norm_key: vec![1.0f32; hc_hs],
+                    norm_query: vec![1.0f32; hc_hs],
+                    norm_conv: vec![1.0f32; hc_hs],
+                    conv1d: vec![0.0f32; hc_hs * cfg.ple_conv_kernel],
+                })
+            })
+            .collect(),
+        output_hc_norm: Vec::new(),
+        output_hc_down: String::new(),
+        output_hc_up: String::new(),
+        output_hc_ptr: std::ptr::null_mut(),
+        output_hc_size: 0,
+        output_hc_dsp_va: 0,
+        output_hc_norm_off: 0,
+        output_hc_down_qs_off: 0,
+        output_hc_down_sc_off: 0,
+        output_hc_up_qs_off: 0,
+        output_hc_up_sc_off: 0,
+        ple_dsp_ptr,
+        ple_dsp_size: ple_buf_bytes,
+        ple_dsp_va,
+        ple_norm_key_off: 0,
+        ple_key_qs_off: 0,
+        ple_key_sc_off: 0,
+        ple_val_qs_off: 0,
+        ple_val_sc_off: 0,
+        ple_val_out_off: 0,
+        lm_head_name: String::new(),
+        lm_head_ptr: std::ptr::null_mut(),
+        lm_head_size: 0,
+        lm_head_dsp_va: 0,
+        lm_head_sc_off: 0,
+        kv_format: KvFormat::F16,
+        state_layout: sess.model.state_layout.clone(),
+        state_total_bytes: sess.model.state_total_bytes,
+        layer_snap_offs: Vec::new(),
+        layer_dn_idx: vec![None; cfg.num_hidden_layers],
+        snap_step_stride: 0,
+        n_recurrent: 0,
+        snap_input_row_bytes: 0,
+        restore_entries: Vec::new(),
+        can_batch_method16: false,
+        inv_freq: Vec::new(),
+        mem_at_load: None,
+        aux_tap_tracker: AuxTapOwnerTracker::new(),
+    });
+    let pool = Arc::new(CpuPool::new(1));
+    sess.ngram_worker = Some(NgramWorker::new(Arc::clone(&model), Arc::clone(&pool)).unwrap());
+    sess.pool = pool;
+    sess.model = Arc::clone(&model);
+    sess.step_link = Some(step_link);
+    sess.ple_dsp_on = true;
+    sess.ple_state = Some(Qwen4MoePleState::new(cfg.ple_eos_token_id, 4, 1, hc_hs));
+
+    let verify_preps = sess
+        .prepare_ple_dsp_for_verify(&model, &tokens)
+        .unwrap()
+        .expect("verify batch must use DSP PLE projection when enabled");
+    assert_eq!(verify_preps.len(), tokens.len());
+    assert_eq!(ple_calls.load(Ordering::SeqCst), tokens.len());
+
+    let mut prev = [cfg.ple_eos_token_id; 2];
+    for (i, &tok) in tokens.iter().enumerate() {
+        sess.ple_state.as_mut().unwrap().prev_tokens = prev;
+        let mut ahead = sess.start_ngram_prep_ex(&[tok], true);
+        let mut p = ahead.take().unwrap().unwrap();
+        let emb = std::mem::take(&mut p[0].emb);
+        let plain = sess.run_ple_proj_dsp(&emb).unwrap();
+        assert_eq!(verify_preps[i].key_n.len(), plain.key_n.len());
+        assert_eq!(verify_preps[i].val.len(), plain.val.len());
+        for (a, b) in verify_preps[i].key_n.iter().zip(plain.key_n.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in verify_preps[i].val.iter().zip(plain.val.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        prev = next_prev_tokens(&cfg, tok, prev);
+    }
+
+    sess.ple_dsp_on = false;
+    assert!(sess.prepare_ple_dsp_for_verify(&model, &tokens).unwrap().is_none());
+
+    drop(sess);
+    drop(model);
+    va.rpc.unmap_static(mem_dsp_va, mem_size);
+    va.rpc.free_rpcmem(mem_ptr);
+    let _ = std::fs::remove_file(&tmp_path);
+}

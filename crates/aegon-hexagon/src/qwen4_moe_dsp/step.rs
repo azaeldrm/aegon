@@ -90,6 +90,33 @@ impl Qwen4MoeHexagonSession {
         Ok(NgramPrep { key_n, val, emb: Vec::new() })
     }
 
+    pub(super) fn prepare_ple_dsp_for_verify(
+        &mut self,
+        model: &Qwen4MoeHexagonModel,
+        chunk_toks: &[u32],
+    ) -> Result<Option<Vec<NgramPrep>>, String> {
+        if !self.ple_dsp_on
+            || self.step_link.is_none()
+            || model.ple_proj_desc().is_none()
+            || self.ple_state.is_none()
+        {
+            return Ok(None);
+        }
+        let Some(first) = model.ple_weights.iter().position(|w| w.is_some()) else {
+            return Ok(None);
+        };
+        let ple_w = model.ple_weights[first].as_ref().unwrap();
+        let mut ngram = self.start_ngram_prep_ex(chunk_toks, true);
+        let mut preps = self.ngram_prep(&mut ngram, chunk_toks, ple_w)?;
+        for p in &mut preps {
+            if !p.emb.is_empty() {
+                let emb = std::mem::take(&mut p.emb);
+                *p = self.run_ple_proj_dsp(&emb)?;
+            }
+        }
+        Ok(Some(preps))
+    }
+
     pub(super) fn ngram_prep(&self, ahead: &mut NgramAhead, tokens: &[u32], ple_w: &PleLayerWeights) -> Result<Vec<NgramPrep>, String> {
         let t = moe_prof::start();
         let res = ahead.take().unwrap_or_else(|| {
