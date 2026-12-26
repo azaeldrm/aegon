@@ -155,3 +155,9 @@ class GradleNoStop(PolicyTest):
                 ".github/workflows/release-apk.yml": f"# avoid {GRADLEW_STOP_CMD}\nrun: ./gradlew --no-daemon build\n".encode(),
             },
         )
+
+
+class Catalog(PolicyTest):
+    def test_catches_hand_edit(self):
+        path = "bindings/expo-aegon/src/catalog.ts"
+        self.assertCaught("catalog", self.edit(path, "    tier: 'S',", "    tier: 'M',"), "out of date")

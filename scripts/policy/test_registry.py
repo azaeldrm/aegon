@@ -9,7 +9,7 @@ from pathlib import Path
 
 import repo_policy as policy
 
-from policy.testing import PolicyTest
+from policy.testing import CAUGHT_CHECKS, RAN_TESTS, PolicyTest
 
 
 class RealRepository(PolicyTest):
@@ -44,3 +44,27 @@ class CommandLine(unittest.TestCase):
         self.assertIn("libcdsprpc.so: vendor SDK file", out)
         self.assertIn("libaegon_dsp_skel.so: Hexagon ELF32 library under jniLibs", out)
         self.assertIn("link: symlink", out)
+
+
+def _iter_cases(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _iter_cases(item)
+        else:
+            yield item
+
+
+class TamperCoverage(unittest.TestCase):
+    def test_every_check_has_a_tamper_test(self):
+        missing = set(policy.CHECKS) - CAUGHT_CHECKS
+        if missing:
+            here = Path(__file__).resolve().parent
+            suite = unittest.TestLoader().discover(str(here), pattern="test_*.py", top_level_dir=str(here.parent))
+            result = unittest.TestResult()
+            for case in _iter_cases(suite):
+                if not missing:
+                    break
+                if isinstance(case, PolicyTest) and not isinstance(case, RealRepository) and case.id() not in RAN_TESTS:
+                    case.run(result)
+                    missing = set(policy.CHECKS) - CAUGHT_CHECKS
+        self.assertEqual(sorted(missing), [], f"checks without a passing assertCaught tamper test: {sorted(missing)}")

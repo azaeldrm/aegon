@@ -13,9 +13,15 @@ class OverlayOnly(policy.Repo):
 
 
 PER_FILE_CHECKS = {"vendor-sdks", "hmx", "gradle-no-stop", "comments"}
+CAUGHT_CHECKS: set[str] = set()
+RAN_TESTS: set[str] = set()
 
 
 class PolicyTest(unittest.TestCase):
+    def run(self, result=None):
+        RAN_TESTS.add(self.id())
+        return super().run(result)
+
     def setUp(self):
         self.real = policy.Repo()
 
@@ -35,6 +41,7 @@ class PolicyTest(unittest.TestCase):
     def assertCaught(self, check, overlay, expected):
         found = self.violations(check, overlay)
         self.assertTrue(any(expected in v for v in found), f"{check}: no {expected!r} in {found}")
+        CAUGHT_CHECKS.add(check)
 
     def assertClean(self, check, overlay):
         self.assertEqual(self.violations(check, overlay), [])
