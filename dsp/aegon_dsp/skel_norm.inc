@@ -1123,6 +1123,8 @@ static void run_hc_norm_quant_slice(uint32_t tid) {
     const float *w_src = j->weight + off;
     float *out_dst = j->out + off;
 
+    l2fetch_1d(w_src, hs << 2);
+
     if ((hs & 255u) != 0u
         || (((uintptr_t)x_src | (uintptr_t)out_dst) & 127u) != 0u
         || (j->inject_src != NULL && (((uintptr_t)j->inject_src | (uintptr_t)j->h_streams_mut) & 127u) != 0u)) {
@@ -1141,8 +1143,6 @@ static void run_hc_norm_quant_slice(uint32_t tid) {
     }
 
     uint32_t nv = hs >> 5;
-    uint32_t n_g8_s = hs >> 8;
-    uint32_t g8_off = tid * n_g8_s;
     HVX_Vector ss_v = Q6_V_vzero();
 
     if (j->inject_src != NULL) {
@@ -1166,63 +1166,23 @@ static void run_hc_norm_quant_slice(uint32_t tid) {
     HVX_Vector v_inv = hvx_splat_f32(1.0f / dsp_sqrtf(ss / (float)hs + j->eps));
     const HVX_Vector *xv = (const HVX_Vector *)x_src;
     HVX_Vector *ov = (HVX_Vector *)out_dst;
-    HVX_Vector *vlo_dst = (HVX_Vector *)g_ctx.x_lo;
-    HVX_Vector *vhi_dst = (HVX_Vector *)g_ctx.x_hi;
     uint32_t w_al = (((uintptr_t)w_src) & 127u) == 0u;
 
     if (w_al) {
         const HVX_Vector *wv = (const HVX_Vector *)w_src;
-        for (uint32_t g8 = 0u; g8 < n_g8_s; g8++) {
-            uint32_t g_loc_base = g8 << 3;
-            uint32_t g_glb_base = (g8_off + g8) << 3;
-            HVX_Vector acc_lo = Q6_V_vzero(), acc_hi = Q6_V_vzero();
-            for (uint32_t k = 0u; k < 8u; k++) {
-                uint32_t gl = g_loc_base + k;
-                uint32_t gg = g_glb_base + k;
-                HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv[gl], v_inv));
-                HVX_Vector yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wv[gl]));
-                ov[gl] = yn;
-                HVX_Vector vb = hvx_quant_group32_vec(
-                    yn, &g_ctx.x_sc_hf[gg], &g_ctx.x_sc_f32[gg], &g_ctx.x_sum_x8[gg]
-                );
-                acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
-                acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
-            }
-            vlo_dst[g8_off + g8] = acc_lo;
-            vhi_dst[g8_off + g8] = acc_hi;
+        for (uint32_t i = 0u; i < nv; i++) {
+            HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv[i], v_inv));
+            ov[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wv[i]));
         }
     } else {
-        for (uint32_t g8 = 0u; g8 < n_g8_s; g8++) {
-            uint32_t g_loc_base = g8 << 3;
-            uint32_t g_glb_base = (g8_off + g8) << 3;
-            HVX_Vector acc_lo = Q6_V_vzero(), acc_hi = Q6_V_vzero();
-            for (uint32_t k = 0u; k < 8u; k++) {
-                uint32_t gl = g_loc_base + k;
-                uint32_t gg = g_glb_base + k;
-                HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv[gl], v_inv));
-                HVX_Vector wi = hvx_load_unaligned(w_src + (gl << 5));
-                HVX_Vector yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wi));
-                ov[gl] = yn;
-                HVX_Vector vb = hvx_quant_group32_vec(
-                    yn, &g_ctx.x_sc_hf[gg], &g_ctx.x_sc_f32[gg], &g_ctx.x_sum_x8[gg]
-                );
-                acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
-                acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
-            }
-            vlo_dst[g8_off + g8] = acc_lo;
-            vhi_dst[g8_off + g8] = acc_hi;
+        for (uint32_t i = 0u; i < nv; i++) {
+            HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv[i], v_inv));
+            HVX_Vector wi = hvx_load_unaligned(w_src + (i << 5));
+            ov[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wi));
         }
     }
 
-    if (tid == 0u) {
-        uint32_t n_groups = (g_ctx.n_threads * hs) >> 5;
-        uint32_t pad_end = (n_groups + 63u) & ~63u;
-        for (uint32_t g = n_groups; g < pad_end; g++) {
-            g_ctx.x_sc_f32[g] = 0.0f;
-            g_ctx.x_sc_hf[g] = 0u;
-            g_ctx.x_sum_x8[g] = 0;
-        }
-    }
+    run_quant_slice(tid);
 }
 
 static HVX_Vector g_hvx_settle_buf[MAX_WORKERS][16];

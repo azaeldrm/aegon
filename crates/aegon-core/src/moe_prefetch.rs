@@ -228,6 +228,75 @@ fn top_k_by_score_and_probs(
     }
 }
 
+#[inline]
+fn dot_i8_i16(row: &[i8], x: &[i16]) -> i32 {
+    debug_assert_eq!(row.len(), x.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vaddq_s32, vaddvq_s32, vdupq_n_s32, vget_low_s8, vget_low_s16, vld1q_s8, vld1q_s16,
+            vmlal_high_s16, vmlal_s16, vmovl_high_s8, vmovl_s8,
+        };
+        let n = row.len();
+        let chunks = n / 16;
+        let rp = row.as_ptr();
+        let xp = x.as_ptr();
+        // SAFETY: `c * 16 + 15 < n` for all iterations and NEON is baseline on aarch64.
+        let mut sum = unsafe {
+            let mut acc0 = vdupq_n_s32(0);
+            let mut acc1 = vdupq_n_s32(0);
+            let mut acc2 = vdupq_n_s32(0);
+            let mut acc3 = vdupq_n_s32(0);
+            for c in 0..chunks {
+                let off = c * 16;
+                let w = vld1q_s8(rp.add(off));
+                let w_lo = vmovl_s8(vget_low_s8(w));
+                let w_hi = vmovl_high_s8(w);
+                let x_lo = vld1q_s16(xp.add(off));
+                let x_hi = vld1q_s16(xp.add(off + 8));
+                acc0 = vmlal_s16(acc0, vget_low_s16(w_lo), vget_low_s16(x_lo));
+                acc1 = vmlal_high_s16(acc1, w_lo, x_lo);
+                acc2 = vmlal_s16(acc2, vget_low_s16(w_hi), vget_low_s16(x_hi));
+                acc3 = vmlal_high_s16(acc3, w_hi, x_hi);
+            }
+            vaddvq_s32(vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3)))
+        };
+        for i in (chunks * 16)..n {
+            sum += row[i] as i32 * x[i] as i32;
+        }
+        sum
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let n = row.len();
+        let chunks = n / 8;
+        let mut s0 = 0i32;
+        let mut s1 = 0i32;
+        let mut s2 = 0i32;
+        let mut s3 = 0i32;
+        let mut s4 = 0i32;
+        let mut s5 = 0i32;
+        let mut s6 = 0i32;
+        let mut s7 = 0i32;
+        for c in 0..chunks {
+            let i = c * 8;
+            s0 += row[i] as i32 * x[i] as i32;
+            s1 += row[i + 1] as i32 * x[i + 1] as i32;
+            s2 += row[i + 2] as i32 * x[i + 2] as i32;
+            s3 += row[i + 3] as i32 * x[i + 3] as i32;
+            s4 += row[i + 4] as i32 * x[i + 4] as i32;
+            s5 += row[i + 5] as i32 * x[i + 5] as i32;
+            s6 += row[i + 6] as i32 * x[i + 6] as i32;
+            s7 += row[i + 7] as i32 * x[i + 7] as i32;
+        }
+        let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+        for i in (chunks * 8)..n {
+            sum += row[i] as i32 * x[i] as i32;
+        }
+        sum
+    }
+}
+
 pub struct RouterI8 {
     weights: Vec<i8>,
     scales: Vec<f32>,
@@ -264,8 +333,7 @@ impl RouterI8 {
         scratch.clear();
         scratch.extend(hidden.iter().map(|v| (v / x_scale) as i16));
         let scores = self.weights.chunks_exact(self.hidden_size).zip(&self.scales).map(|(row, scale)| {
-            let sum: i32 = row.iter().zip(scratch.iter()).map(|(&w, &x)| w as i32 * x as i32).sum();
-            sum as f32 * scale * x_scale
+            dot_i8_i16(row, scratch) as f32 * scale * x_scale
         });
         top_k_by_score_and_probs(scores, &mut out_experts[..k], out_scores, None);
         k
@@ -288,8 +356,7 @@ impl RouterI8 {
         scratch.clear();
         scratch.extend(hidden.iter().map(|v| (v / x_scale) as i16));
         let scores = self.weights.chunks_exact(self.hidden_size).zip(&self.scales).map(|(row, scale)| {
-            let sum: i32 = row.iter().zip(scratch.iter()).map(|(&w, &x)| w as i32 * x as i32).sum();
-            sum as f32 * scale * x_scale
+            dot_i8_i16(row, scratch) as f32 * scale * x_scale
         });
         top_k_by_score_and_probs(scores, &mut out_experts[..k], None, Some(&mut out_probs[..k]));
         k
@@ -1232,6 +1299,26 @@ fn read_expert_into(
     Ok(())
 }
 
+#[inline]
+pub fn cache_write_back(ptr: *const u8, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: cache maintenance does not alter memory contents; the caller owns the range.
+    unsafe {
+        if len == 0 {
+            return;
+        }
+        let mut p = ptr as usize & !63;
+        let end = ptr as usize + len;
+        while p < end {
+            std::arch::asm!("dc cvac, {}", in(reg) p, options(nostack, preserves_flags));
+            p += 64;
+        }
+        std::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (ptr, len);
+}
+
 #[cfg(unix)]
 pub fn madvise_willneed(ptr: *const u8, len: usize) {
     unsafe extern "C" {
@@ -1702,6 +1789,12 @@ impl PoolShared {
                     let t0 = Instant::now();
                     let res = execute_copy(&job, &mut bounce);
                     let el = t0.elapsed();
+                    if res.is_ok() {
+                        let payload_len = job.src.total_len();
+                        if payload_len > 0 {
+                            cache_write_back(job.dst, payload_len);
+                        }
+                    }
                     self.running_io.fetch_sub(1, Ordering::AcqRel);
                     match res {
                         Ok(()) => {
@@ -2021,6 +2114,20 @@ impl PrefetchPool {
             {
                 break;
             }
+        }
+
+        match &job.src {
+            PrefetchSrc::Mmap { ptr, len } if *len > 0 => {
+                madvise_willneed(*ptr as *const u8, *len);
+            }
+            PrefetchSrc::MmapSegments { segments, count } => {
+                for &(addr, len) in segments.iter().take((*count).min(3)) {
+                    if len > 0 {
+                        madvise_willneed(addr as *const u8, len);
+                    }
+                }
+            }
+            _ => {}
         }
 
         sync.error_code.store(0, Ordering::Relaxed);

@@ -293,6 +293,7 @@ impl HexagonCacheEngine {
             };
             if hit {
                 self.zero_hvx_tail(storage, slot, new_len);
+                cache_write_back(storage[slot].ptr, (new_len + 128).min(slot_stride));
                 filled[ci] = true;
             }
         }
@@ -341,6 +342,7 @@ impl HexagonCacheEngine {
             };
             if hit {
                 self.zero_hvx_tail(storage, slot, new_len);
+                cache_write_back(storage[slot].ptr, (new_len + 128).min(slot_stride));
                 filled[ci] = true;
             }
         }
@@ -391,9 +393,20 @@ impl HexagonCacheEngine {
         stripe: ExpertStripeSpec,
     ) {
         let stride = storage[slot].stride;
-        let dst = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, stride) };
-        stripe_expert_slot_in_place(dst, stripe);
-        self.zero_hvx_tail(storage, slot, payload_bytes);
+        let tail_end = (payload_bytes + 128).min(stride);
+        if stripe.exp_fmt == EXP_FMT_Q4_STRIPE || stripe.exp_fmt == EXP_FMT_Q3_STRIPE {
+            let dst = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, stride) };
+            stripe_expert_slot_in_place(dst, stripe);
+            self.zero_hvx_tail(storage, slot, payload_bytes);
+            cache_write_back(storage[slot].ptr, tail_end);
+        } else {
+            self.zero_hvx_tail(storage, slot, payload_bytes);
+            if payload_bytes < tail_end {
+                // SAFETY: `payload_bytes < tail_end <= stride` inside `storage[slot].ptr`.
+                let tail_ptr = unsafe { storage[slot].ptr.add(payload_bytes) };
+                cache_write_back(tail_ptr, tail_end - payload_bytes);
+            }
+        }
     }
 
     pub(crate) fn reap_completed_prefetches(&mut self, storage: &[ExpertSlotStorage]) {
@@ -958,6 +971,7 @@ impl HexagonCacheEngine {
                             false,
                         ) {
                             self.zero_hvx_tail(storage, slot, payload_bytes);
+                            cache_write_back(st.ptr, sync_len);
                         } else {
                             let src = build_miss_src(
                                 weights,

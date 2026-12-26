@@ -107,11 +107,32 @@ impl Qwen4MoeHexagonSession {
         want_lookahead_hidden: bool,
         route_out: &mut Qwen4RouteOut,
     ) -> Result<(), String> {
-        self.pause_step_link()?;
         let mut desc = model.layer_descs[layer];
         desc.pos = pos as u32;
         desc.state_dsp_va = self.state_dsp_va as u32;
         let mut stats = [0u64; 4];
+        if let Some(link) = self.step_link.as_mut() {
+            let t = moe_prof::start();
+            let hs = model.cfg.hidden_size;
+            link.post_layer_start(
+                desc.as_bytes(),
+                &self.aux_buf,
+                &self.h_streams,
+                want_lookahead_hidden,
+            )?;
+            let h_out: &mut [f32] = if want_lookahead_hidden {
+                &mut self.lookahead_hidden[..hs]
+            } else {
+                &mut []
+            };
+            link.wait(&mut stats, Some(route_out.as_bytes_mut()), h_out)?;
+            if let Some(t) = t {
+                moe_prof::RPC.add(t);
+                moe_prof::DSP_TRUNK.add_ns(utimer_ns(stats[1]));
+            }
+            return Ok(());
+        }
+        self.pause_step_link()?;
         if want_lookahead_hidden {
             let hs = model.cfg.hidden_size;
             let mut args = [
@@ -203,6 +224,7 @@ impl Qwen4MoeHexagonSession {
         miss_vas: &[u32],
         miss_sync_lens: &[usize],
         miss_slot_strides: &[usize],
+        lookahead_layer: Option<usize>,
         next_route: &mut Qwen4RouteOut,
         stats: &mut [u64; 4],
     ) -> Result<(), String> {
@@ -211,11 +233,9 @@ impl Qwen4MoeHexagonSession {
         debug_assert_eq!(miss_slot_strides.len(), miss_sync_lens.len());
         let hs = model.cfg.hidden_size;
         let hc_hs = model.cfg.hc_hidden_size();
+        let top_k = model.cfg.num_experts_per_tok;
         if let Some(link) = self.step_link.as_mut() {
             let t = moe_prof::start();
-            for (&p, &sync_len) in miss_ptrs.iter().zip(miss_sync_lens) {
-                cache_write_back(p as *const u8, sync_len);
-            }
             link.post_with_sync_lens(
                 method,
                 step.as_bytes(),
@@ -224,6 +244,33 @@ impl Qwen4MoeHexagonSession {
                 miss_sync_lens,
                 miss_slot_strides,
             )?;
+            if let Some(next_l) = lookahead_layer {
+                let tp = moe_prof::start();
+                predict_batch_lookahead_with_probs(
+                    &self.lookahead_hidden,
+                    1,
+                    hs,
+                    &self.lookahead_routers[next_l],
+                    model.cfg.num_experts,
+                    top_k,
+                    top_k.min(self.prefetch_top),
+                    &mut self.lookahead_eids,
+                    &mut self.lookahead_scratch,
+                );
+                if self.recording_prefill_preds {
+                    self.prefill_last_preds[next_l].clear();
+                    self.prefill_last_preds[next_l].extend_from_slice(&self.lookahead_eids);
+                }
+                let _ = self.expert_cache.hint_next_layer_experts_gated(
+                    &model.weights,
+                    next_l,
+                    &model.expert_names[next_l],
+                    &self.lookahead_eids,
+                );
+                if let Some(tp) = tp {
+                    moe_prof::PREDICT.add(tp);
+                }
+            }
             let h_out: &mut [f32] = match step.return_h_streams {
                 1 => &mut self.h_streams[..hc_hs],
                 2 => &mut self.lookahead_hidden[..hs],
@@ -232,10 +279,38 @@ impl Qwen4MoeHexagonSession {
             link.wait(stats, Some(next_route.as_bytes_mut()), h_out)?;
             if let Some(t) = t {
                 moe_prof::RPC.add(t);
+                moe_prof::DSP_SYNC.add_ns(utimer_ns(stats[0]));
                 moe_prof::DSP_EXPERTS.add_ns(utimer_ns(stats[2]));
                 moe_prof::DSP_TRUNK.add_ns(utimer_ns(stats[3]));
             }
             return Ok(());
+        }
+        if let Some(next_l) = lookahead_layer {
+            let tp = moe_prof::start();
+            predict_batch_lookahead_with_probs(
+                &self.lookahead_hidden,
+                1,
+                hs,
+                &self.lookahead_routers[next_l],
+                model.cfg.num_experts,
+                top_k,
+                top_k.min(self.prefetch_top),
+                &mut self.lookahead_eids,
+                &mut self.lookahead_scratch,
+            );
+            if self.recording_prefill_preds {
+                self.prefill_last_preds[next_l].clear();
+                self.prefill_last_preds[next_l].extend_from_slice(&self.lookahead_eids);
+            }
+            let _ = self.expert_cache.hint_next_layer_experts_gated(
+                &model.weights,
+                next_l,
+                &model.expert_names[next_l],
+                &self.lookahead_eids,
+            );
+            if let Some(tp) = tp {
+                moe_prof::PREDICT.add(tp);
+            }
         }
         let (inline_miss_ptrs, inline_miss_lens): (&[usize], &[usize]) = if miss_ptrs.len() > 11 {
             sync_miss_ptrs_fastrpc_per_slot(
@@ -387,6 +462,11 @@ impl Qwen4MoeHexagonSession {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
 
+        if model.lm_head_dsp_va != 0
+            && let Some(link) = self.step_link.as_mut()
+        {
+            link.begin_pause();
+        }
         let h_tmp = std::mem::take(&mut self.h_streams);
         let mut m_tmp = std::mem::take(&mut self.mixed_in);
         let collapse_res = self.collapse_output_hc_single(model, &h_tmp, &mut m_tmp);
@@ -666,33 +746,10 @@ impl Qwen4MoeHexagonSession {
                 }
             }
 
-            if self.lookahead_enabled && have_lookahead_hidden && l + 1 < cfg.num_hidden_layers {
-                let t = moe_prof::start();
-                predict_batch_lookahead_with_probs(
-                    &self.lookahead_hidden,
-                    1,
-                    hs,
-                    &self.lookahead_routers[l + 1],
-                    cfg.num_experts,
-                    top_k,
-                    top_k.min(self.prefetch_top),
-                    &mut self.lookahead_eids,
-                    &mut self.lookahead_scratch,
-                );
-                if self.recording_prefill_preds {
-                    self.prefill_last_preds[l + 1].clear();
-                    self.prefill_last_preds[l + 1].extend_from_slice(&self.lookahead_eids);
-                }
-                let _ = self.expert_cache.hint_next_layer_experts_gated(
-                    &model.weights,
-                    l + 1,
-                    &model.expert_names[l + 1],
-                    &self.lookahead_eids,
-                );
-                if let Some(t) = t {
-                    moe_prof::PREDICT.add(t);
-                }
-            }
+            let lookahead_layer = (self.lookahead_enabled
+                && have_lookahead_hidden
+                && l + 1 < cfg.num_hidden_layers)
+                .then_some(l + 1);
 
             let can_fuse_next =
                 (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
@@ -723,6 +780,12 @@ impl Qwen4MoeHexagonSession {
                 s
             };
 
+            let skip_overlap = if self.step_link.is_some() {
+                plan.hits.len() < 2
+            } else {
+                plan.hits.len() < 4 || plan.miss_jobs.len() < 2
+            };
+
             if plan.miss_exec.is_empty() {
                 let hit_items = plan.hit_items();
                 let step = make_base_step(&hit_items, true);
@@ -734,6 +797,7 @@ impl Qwen4MoeHexagonSession {
                     &[],
                     &[],
                     &[],
+                    lookahead_layer,
                     &mut next_route,
                     &mut stats,
                 )?;
@@ -748,10 +812,11 @@ impl Qwen4MoeHexagonSession {
                     &plan.miss_vas,
                     &plan.miss_sync_lens,
                     &plan.miss_slot_strides,
+                    lookahead_layer,
                     &mut next_route,
                     &mut stats,
                 )?;
-            } else if plan.hits.len() < 4 || plan.miss_jobs.len() < 2 {
+            } else if skip_overlap {
                 let t = moe_prof::start();
                 run_miss_jobs_dio(
                     &plan.miss_jobs,
@@ -772,6 +837,7 @@ impl Qwen4MoeHexagonSession {
                     &plan.miss_vas,
                     &plan.miss_sync_lens,
                     &plan.miss_slot_strides,
+                    lookahead_layer,
                     &mut next_route,
                     &mut stats,
                 )?;
@@ -785,10 +851,21 @@ impl Qwen4MoeHexagonSession {
                     std::thread::scope(|s| {
                         run_miss_jobs_in_scope_dio(s, &plan.miss_jobs, en, slot_stride, dio_pool)
                     })?;
+                    let dsp_done_early = link.finished();
                     let mut hit_stats = [0u64; 4];
                     link.wait(&mut hit_stats, None, &mut [])?;
-                    if moe_prof::on() {
-                        moe_prof::DSP_EXPERTS.add_ns(utimer_ns(hit_stats[1]));
+                    if let Some(t) = t {
+                        let total_ns = t.elapsed().as_nanos() as u64;
+                        let m14_dsp_ns = utimer_ns(hit_stats[1]);
+                        let m14_rpc_ns = if dsp_done_early {
+                            m14_dsp_ns.min(total_ns)
+                        } else {
+                            total_ns
+                        };
+                        moe_prof::RPC.add_ns(m14_rpc_ns);
+                        moe_prof::RPC_OVERLAP.add_ns(m14_rpc_ns);
+                        moe_prof::DSP_EXPERTS.add_ns(m14_dsp_ns);
+                        moe_prof::DEMAND_OVERLAP.add_ns(total_ns);
                     }
                 } else {
                     let rpc_res: Result<(), String> = std::thread::scope(|s| {
@@ -830,9 +907,9 @@ impl Qwen4MoeHexagonSession {
                         miss_res
                     });
                     rpc_res?;
-                }
-                if let Some(t) = t {
-                    moe_prof::DEMAND_OVERLAP.add(t);
+                    if let Some(t) = t {
+                        moe_prof::DEMAND_OVERLAP.add(t);
+                    }
                 }
 
                 let miss_items = plan.miss_items();
@@ -845,6 +922,7 @@ impl Qwen4MoeHexagonSession {
                     &plan.miss_vas,
                     &plan.miss_sync_lens,
                     &plan.miss_slot_strides,
+                    lookahead_layer,
                     &mut next_route,
                     &mut stats,
                 )?;

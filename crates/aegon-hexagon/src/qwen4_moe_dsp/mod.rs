@@ -69,7 +69,7 @@ pub use session::*;
 
 const LAYERS_PER_SLAB: usize = 8;
 pub(crate) const EXPERT_CACHE_SLAB_BYTES: usize = 256 * 1024 * 1024;
-pub(crate) const PREFETCH_POOL_WORKERS: usize = 2;
+pub(crate) const PREFETCH_POOL_WORKERS: usize = 4;
 pub(crate) const Q4_PREFILL_MAX_B: usize = 32;
 const Q4_PREFILL_L2_BYTES: usize = 4096 * 1024;
 const Q4_PREFILL_CANONICAL_L2_BYTES: usize = 5888 * 1024;

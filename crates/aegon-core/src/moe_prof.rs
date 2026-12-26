@@ -11,6 +11,24 @@ pub fn set_phase(phase: usize) {
     PHASE.store(phase, Relaxed);
 }
 
+pub fn phase() -> usize {
+    PHASE.load(Relaxed)
+}
+
+pub struct PhaseGuard(usize);
+
+impl PhaseGuard {
+    pub fn enter(phase: usize) -> Self {
+        Self(PHASE.swap(phase, Relaxed))
+    }
+}
+
+impl Drop for PhaseGuard {
+    fn drop(&mut self) {
+        PHASE.store(self.0, Relaxed);
+    }
+}
+
 pub struct Timer {
     n: [AtomicU64; 3],
     ns: [AtomicU64; 3],
@@ -45,6 +63,10 @@ pub static NGRAM_ROWS: Timer = Timer::new();
 pub static DSP_EXPERTS: Timer = Timer::new();
 pub static DSP_TRUNK: Timer = Timer::new();
 pub static DSP_HEAD: Timer = Timer::new();
+pub static DSP_SYNC: Timer = Timer::new();
+pub static SL_PAUSE: Timer = Timer::new();
+pub static SL_RESTART: Timer = Timer::new();
+pub static VERIFY_RPC: Timer = Timer::new();
 pub static DEMAND_RAM: Timer = Timer::new();
 pub static DEMAND_FLASH: Timer = Timer::new();
 pub static PREFETCH_RAM: Timer = Timer::new();
@@ -85,9 +107,38 @@ pub fn report(label: &str) {
             let (n, ms) = x.take(phase);
             (n as f64 / t, ms / t)
         };
-        let [rpc, rpc_ov, experts, trunk, head, logits, predict, ngram, wait, sync, overlap] = [
-            &RPC, &RPC_OVERLAP, &DSP_EXPERTS, &DSP_TRUNK, &DSP_HEAD, &LOGITS, &PREDICT, &NGRAM_ROWS,
-            &WAIT_PREFETCH, &DEMAND_SYNC, &DEMAND_OVERLAP,
+        let [
+            rpc,
+            rpc_ov,
+            experts,
+            trunk,
+            head,
+            dsp_sync,
+            sl_pause,
+            sl_restart,
+            verify_rpc,
+            logits,
+            predict,
+            ngram,
+            wait,
+            sync,
+            overlap,
+        ] = [
+            &RPC,
+            &RPC_OVERLAP,
+            &DSP_EXPERTS,
+            &DSP_TRUNK,
+            &DSP_HEAD,
+            &DSP_SYNC,
+            &SL_PAUSE,
+            &SL_RESTART,
+            &VERIFY_RPC,
+            &LOGITS,
+            &PREDICT,
+            &NGRAM_ROWS,
+            &WAIT_PREFETCH,
+            &DEMAND_SYNC,
+            &DEMAND_OVERLAP,
         ]
         .map(take);
         let each = [&DEMAND_RAM, &DEMAND_FLASH, &PREFETCH_RAM, &PREFETCH_FLASH].map(|x| {
@@ -100,9 +151,11 @@ pub fn report(label: &str) {
         let stall = wait.1 + sync.1 + (overlap.1 - rpc_ov.1);
         let step = total / t;
         eprintln!(
-            "[moe-prof {label} {name}] tokens={steps} step={step:.1} ms = load wait {stall:.1} (prefetch {:.1} in {:.1}x, sync {:.1} in {:.1}x, beyond dsp {:.1} in {:.1}x) + other {:.1} | dsp calls {:.1} ms in {:.1}x: experts {:.1} trunk {:.1} head {:.1} call overhead {:.1} | logits {:.1} predict {:.1} ngram {:.1} | loads: demand ram {} flash {}; prefetch ram {} flash {}",
+            "[moe-prof {label} {name}] tokens={steps} step={step:.1} ms = load wait {stall:.1} (prefetch {:.1} in {:.1}x, sync {:.1} in {:.1}x, beyond dsp {:.1} in {:.1}x) + other {:.1} | dsp calls {:.1} ms in {:.1}x: experts {:.1} trunk {:.1} head {:.1} call overhead {:.1} (sync {:.1} pause {:.1} in {:.1}x restarts {:.1}x) | logits {:.1} predict {:.1} ngram {:.1} verify {:.1} in {:.1}x | loads: demand ram {} flash {}; prefetch ram {} flash {}",
             wait.1, wait.0, sync.1, sync.0, overlap.1 - rpc_ov.1, overlap.0,
-            step - stall, rpc.1, rpc.0, experts.1, trunk.1, head.1, rpc.1 - experts.1 - trunk.1 - head.1, logits.1, predict.1, ngram.1,
+            step - stall, rpc.1, rpc.0, experts.1, trunk.1, head.1, rpc.1 - experts.1 - trunk.1 - head.1,
+            dsp_sync.1, sl_pause.1, sl_pause.0, sl_restart.0,
+            logits.1, predict.1, ngram.1, verify_rpc.1, verify_rpc.0,
             each[0], each[1], each[2], each[3],
         );
     }

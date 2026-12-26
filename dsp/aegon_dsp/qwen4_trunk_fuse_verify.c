@@ -239,6 +239,21 @@ static void compare_trunk_runs(
     check_exact(tag, st_ref, st_got, state_bytes);
 }
 
+typedef struct {
+    step_link_t *mem;
+    int rc;
+} step_link_serve_arg_t;
+
+static void *step_link_serve_thread(void *arg) {
+    step_link_serve_arg_t *a = (step_link_serve_arg_t *)arg;
+    uint32_t params[3] = { (uint32_t)(uintptr_t)a->mem, 0u, 100000000u };
+    remote_arg pra[1];
+    pra[0].buf.pv = params;
+    pra[0].buf.nLen = sizeof(params);
+    a->rc = aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(27u, 1u, 0u), pra);
+    return NULL;
+}
+
 static void test_qwen4_deltanet(uint32_t has_udma) {
     const uint32_t hs = 2048u, hc = 4u, lr = 256u, hc_hs = hc * hs;
     const uint32_t n_kh = 16u, n_vh = 32u, d_k = 128u, inner = 4096u;
@@ -345,6 +360,80 @@ static void test_qwen4_deltanet(uint32_t has_udma) {
     run_trunk_snapshot(&L, h_init, hc_hs, st_init, st_got, state_bytes, 1u, 1u, has_udma, got);
     compare_trunk_runs("qwen4_deltanet_dbg", ref, st_ref, got, st_got, hc_hs, hs, 0u, 1u);
     g_q4_dbg_enabled = 0u;
+
+    for (uint32_t want_la = 0u; want_la <= 1u; want_la++) {
+        memcpy(st_ref, st_init, state_bytes);
+        memcpy(st_got, st_init, state_bytes);
+        qwen4_layer_desc_t Ld = L;
+        Ld.pos = 0u;
+        Ld.state_dsp_va = (uint32_t)(uintptr_t)st_ref;
+        float aux_buf[128];
+        fill_aux_rope(aux_buf, 64u, 0u);
+        qwen4_route_out_t ro_ref, ro_got;
+        memset(&ro_ref, 0, sizeof(ro_ref));
+        memset(&ro_got, 0, sizeof(ro_got));
+        uint64_t stats_ref[4] = {0, 0, 0, 0};
+        float la_ref[2048];
+        memset(la_ref, 0, sizeof(la_ref));
+        remote_arg pra[6];
+        pra[0].buf.pv = &Ld; pra[0].buf.nLen = sizeof(Ld);
+        pra[1].buf.pv = aux_buf; pra[1].buf.nLen = sizeof(aux_buf);
+        pra[2].buf.pv = h_init; pra[2].buf.nLen = hc_hs * 4u;
+        pra[3].buf.pv = &ro_ref; pra[3].buf.nLen = sizeof(ro_ref);
+        pra[4].buf.pv = stats_ref; pra[4].buf.nLen = sizeof(stats_ref);
+        pra[5].buf.pv = la_ref; pra[5].buf.nLen = hs * 4u;
+        int rc_dir = aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(8u, 3u, want_la ? 3u : 2u), pra);
+        if (rc_dir != 0) {
+            fprintf(stderr, "FAIL step_link_m8: direct m8 rc=%d\n", rc_dir);
+            exit(1);
+        }
+        float h_ref_after[8192];
+        memcpy(h_ref_after, g_q4_h_streams, hc_hs * 4u);
+
+        step_link_t *sl = (step_link_t *)xalloc_low32(sizeof(step_link_t));
+        step_link_serve_arg_t sarg = { sl, -777 };
+        pthread_t sth;
+        if (pthread_create(&sth, NULL, step_link_serve_thread, &sarg) != 0) {
+            fprintf(stderr, "FAIL step_link_m8: pthread_create failed\n");
+            exit(1);
+        }
+        Ld.state_dsp_va = (uint32_t)(uintptr_t)st_got;
+        memcpy(&sl->step, &Ld, sizeof(Ld));
+        memcpy(sl->aux, aux_buf, sizeof(aux_buf));
+        memcpy(sl->h_out, h_init, hc_hs * 4u);
+        sl->n_sync = 0u;
+        sl->sync_bytes = want_la;
+        sl->method = 8u;
+        __atomic_store_n(&sl->cmd_seq, 1u, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&sl->done_seq, __ATOMIC_ACQUIRE) != 1u) {}
+        int rc_sl = sl->rc;
+        sl->method = STEP_LINK_STOP;
+        sl->n_sync = 0u;
+        __atomic_store_n(&sl->cmd_seq, 2u, __ATOMIC_RELEASE);
+        pthread_join(sth, NULL);
+        if (sarg.rc != 0 || rc_sl != 0) {
+            fprintf(stderr, "FAIL step_link_m8(want_la=%u): sarg.rc=%d sl.rc=%d\n", want_la, sarg.rc, rc_sl);
+            exit(1);
+        }
+        ro_got = sl->route;
+        if (memcmp(&ro_ref, &ro_got, sizeof(ro_ref)) != 0) {
+            fprintf(stderr, "FAIL step_link_m8(want_la=%u): route mismatch\n", want_la);
+            exit(1);
+        }
+        if (want_la && memcmp(la_ref, sl->h_out, hs * 4u) != 0) {
+            fprintf(stderr, "FAIL step_link_m8(want_la=1): lookahead_hidden mismatch\n");
+            exit(1);
+        }
+        if (memcmp(h_ref_after, g_q4_h_streams, hc_hs * 4u) != 0) {
+            fprintf(stderr, "FAIL step_link_m8(want_la=%u): g_q4_h_streams mismatch\n", want_la);
+            exit(1);
+        }
+        if (memcmp(st_ref, st_got, state_bytes) != 0) {
+            fprintf(stderr, "FAIL step_link_m8(want_la=%u): state mismatch\n", want_la);
+            exit(1);
+        }
+        xfree_low32(sl, sizeof(step_link_t));
+    }
 
     xfree_low32(slab, slab_bytes);
     xfree_low32(st_init, state_bytes);
@@ -559,21 +648,6 @@ static void test_minicpm5_fullattn(uint32_t kv_flag, const char *kv_name, uint32
     xfree_low32(st_ref, state_bytes);
     xfree_low32(st_got, state_bytes);
     printf("PASS --minicpm5-%s (udma=%u): 0 differing bits across 4 tokens + KV\n", kv_name, has_udma);
-}
-
-typedef struct {
-    step_link_t *mem;
-    int rc;
-} step_link_serve_arg_t;
-
-static void *step_link_serve_thread(void *arg) {
-    step_link_serve_arg_t *a = (step_link_serve_arg_t *)arg;
-    uint32_t params[3] = { (uint32_t)(uintptr_t)a->mem, 0u, 100000000u };
-    remote_arg pra[1];
-    pra[0].buf.pv = params;
-    pra[0].buf.nLen = sizeof(params);
-    a->rc = aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(27u, 1u, 0u), pra);
-    return NULL;
 }
 
 static void test_step_link_when_yielded(void) {

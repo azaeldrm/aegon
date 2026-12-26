@@ -4,7 +4,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const METHOD_STEP_LINK_SERVE: u32 = 27;
-const IDLE_TICKS: u32 = 384_000;
+const IDLE_TICKS: u32 = 1_920_000;
 const STOP: u32 = u32::MAX;
 const MAX_SYNC: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,20 +76,7 @@ const _: () = {
     );
 };
 
-pub fn cache_write_back(ptr: *const u8, len: usize) {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: cache maintenance does not change memory contents; the caller owns the range.
-    unsafe {
-        let mut p = ptr as usize & !63;
-        while p < ptr as usize + len {
-            std::arch::asm!("dc cvac, {}", in(reg) p, options(nostack, preserves_flags));
-            p += 64;
-        }
-        std::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    let _ = (ptr, len);
-}
+pub use aegon_core::moe_prefetch::cache_write_back;
 
 fn cache_invalidate(ptr: *const u8, len: usize) {
     #[cfg(target_arch = "aarch64")]
@@ -128,6 +115,7 @@ pub type ServeFn = Box<dyn Fn([u32; 3]) -> Result<(), String> + Send>;
 pub struct StepLink {
     mem: *mut StepLinkMem,
     seq: u32,
+    pause_posted: bool,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
@@ -170,7 +158,7 @@ impl StepLink {
                 }
             })
             .map_err(|e| format!("step link thread: {e}"))?;
-        let mut link = Self { mem, seq: 0, shared, thread: Some(thread) };
+        let mut link = Self { mem, seq: 0, pause_posted: false, shared, thread: Some(thread) };
         link.post(0, &[0; STEP_BYTES], &[0.0; 128], &[], 0)?;
         match link.wait_rc()? {
             RC_UNKNOWN_METHOD => Ok(link),
@@ -179,6 +167,9 @@ impl StepLink {
     }
 
     fn start_serving(&self, last_done: u32) {
+        if aegon_core::moe_prof::on() {
+            aegon_core::moe_prof::SL_RESTART.add_ns(0);
+        }
         let mut c = self.shared.control.lock().unwrap();
         self.shared.serving.store(true, Ordering::Release);
         c.start = Some(last_done);
@@ -190,24 +181,49 @@ impl StepLink {
         self.shared.serving.load(Ordering::Acquire)
     }
 
-    pub fn pause(&mut self) -> Result<(), String> {
+    pub fn begin_pause(&mut self) {
+        if self.pause_posted {
+            return;
+        }
         {
             let mut c = self.shared.control.lock().unwrap();
             if !c.in_serve {
                 c.start = None;
                 self.shared.serving.store(false, Ordering::Release);
-                if let Some(e) = c.error.take() {
-                    return Err(format!("step link: {e}"));
-                }
-                return Ok(());
+                return;
             }
         }
-        // SAFETY: we own `mem`, and no other request is in flight when `pause` is called.
+        // SAFETY: we own `mem`, and no other request is in flight when `begin_pause` is called.
         unsafe {
             (*self.mem).method = STOP;
             (*self.mem).n_sync = 0;
         }
         self.publish();
+        self.pause_posted = true;
+    }
+
+    pub fn pause(&mut self) -> Result<(), String> {
+        let t = aegon_core::moe_prof::start();
+        if !self.pause_posted {
+            {
+                let mut c = self.shared.control.lock().unwrap();
+                if !c.in_serve {
+                    c.start = None;
+                    self.shared.serving.store(false, Ordering::Release);
+                    if let Some(e) = c.error.take() {
+                        return Err(format!("step link: {e}"));
+                    }
+                    return Ok(());
+                }
+            }
+            // SAFETY: we own `mem`, and no other request is in flight when `pause` is called.
+            unsafe {
+                (*self.mem).method = STOP;
+                (*self.mem).n_sync = 0;
+            }
+            self.publish();
+        }
+        self.pause_posted = false;
 
         let deadline = Instant::now() + TIMEOUT;
         let mut c = self.shared.control.lock().unwrap();
@@ -221,8 +237,54 @@ impl StepLink {
                 return Err("step link: timed out waiting for Method 27 to pause".into());
             }
         }
+        if let Some(t) = t {
+            aegon_core::moe_prof::SL_PAUSE.add(t);
+        }
         if let Some(e) = c.error.take() {
             return Err(format!("step link: {e}"));
+        }
+        Ok(())
+    }
+
+    pub fn post_layer_start(
+        &mut self,
+        desc_bytes: &[u8],
+        aux: &[f32; 128],
+        h_streams: &[f32],
+        want_lookahead: bool,
+    ) -> Result<(), String> {
+        if self.pause_posted {
+            self.pause()?;
+        }
+        const MAX_H_OUT: usize = 4 * 2048;
+        if desc_bytes.len() > STEP_BYTES {
+            return Err(format!(
+                "step link: layer_start desc {} exceeds STEP_BYTES {}",
+                desc_bytes.len(),
+                STEP_BYTES
+            ));
+        }
+        if h_streams.len() > MAX_H_OUT {
+            return Err(format!(
+                "step link: h_streams length {} exceeds mailbox capacity {}",
+                h_streams.len(),
+                MAX_H_OUT
+            ));
+        }
+        // SAFETY: we own `mem`; DSP reads only after `cmd_seq` is published.
+        unsafe {
+            let m = self.mem;
+            (&mut (*m).step)[..desc_bytes.len()].copy_from_slice(desc_bytes);
+            (*m).aux = *aux;
+            (&mut (*m).h_out)[..h_streams.len()].copy_from_slice(h_streams);
+            (*m).n_sync = 0;
+            (*m).sync_bytes = u32::from(want_lookahead);
+            (*m).method = 8;
+            cache_write_back((*m).h_out.as_ptr().cast(), h_streams.len() * 4);
+        }
+        self.publish();
+        if !self.shared.serving.load(Ordering::Acquire) {
+            self.start_serving(self.seq.wrapping_sub(1));
         }
         Ok(())
     }
@@ -297,6 +359,9 @@ impl StepLink {
         sync_bytes: usize,
         sync_len_128: [u16; MAX_SYNC],
     ) -> Result<(), String> {
+        if self.pause_posted {
+            self.pause()?;
+        }
         if sync_va.len() > MAX_SYNC {
             return Err(format!("step link: {} slots to sync, limit {MAX_SYNC}", sync_va.len()));
         }
@@ -328,7 +393,7 @@ impl StepLink {
         cache_write_back(self.mem.cast(), 64);
     }
 
-    fn finished(&self) -> bool {
+    pub(crate) fn finished(&self) -> bool {
         // SAFETY: valid for the lifetime of the link; the CPU never writes this line.
         unsafe {
             let done = &raw const (*self.mem).done_seq;
@@ -433,7 +498,7 @@ pub(crate) fn fake_dsp_recorder(
                 let method = (*m).method;
                 let stop = method == STOP;
                 if !stop {
-                    if method == 9 || method == 14 || method == 15 {
+                    if method == 8 || method == 9 || method == 14 || method == 15 {
                         let n_sync = (*m).n_sync;
                         let n = (n_sync as usize).min(MAX_SYNC);
                         log.lock().unwrap().push(RecordedStepLinkReq {
@@ -484,9 +549,15 @@ mod tests {
                     }
                     let stop = (*m).method == STOP;
                     if !stop {
-                        (*m).rc = if (*m).method == 9 { 0 } else { RC_UNKNOWN_METHOD };
-                        for i in 0..128 {
-                            (*m).h_out[i] = (*m).aux[i] + (*m).step[0] as f32;
+                        (*m).rc = if (*m).method == 9 || (*m).method == 8 { 0 } else { RC_UNKNOWN_METHOD };
+                        if (*m).method == 8 {
+                            for i in 0..128 {
+                                (*m).h_out[i] += (*m).aux[i];
+                            }
+                        } else {
+                            for i in 0..128 {
+                                (*m).h_out[i] = (*m).aux[i] + (*m).step[0] as f32;
+                            }
                         }
                         (*m).stats = [seq as u64, (*m).n_sync as u64, (*m).sync_va[0] as u64, (*m).sync_bytes as u64];
                         (*m).route = [(*m).step[1]; ROUTE_BYTES];
@@ -580,5 +651,33 @@ mod tests {
         let err = link.wait(&mut stats, None, &mut oversized).unwrap_err();
         assert!(err.contains("exceeds mailbox capacity"), "unexpected err: {err}");
         run_steps(&mut link, 2, Duration::ZERO);
+    }
+
+    #[test]
+    fn begin_pause_and_post_layer_start_work() {
+        let mut mem = mailbox();
+        let p: *mut StepLinkMem = &mut *mem;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut link =
+            unsafe { StepLink::new(p, 0x1000, fake_dsp(p as usize, calls.clone(), TIMEOUT)) }
+                .unwrap();
+        let desc = [3u8; 312];
+        let aux = [2.0f32; 128];
+        let h_in = [5.0f32; 128];
+        link.post_layer_start(&desc, &aux, &h_in, true).unwrap();
+        let (mut stats, mut route, mut la) = ([0u64; 4], [0u8; ROUTE_BYTES], [0.0f32; 128]);
+        link.wait(&mut stats, Some(&mut route), &mut la).unwrap();
+        assert!(la.iter().all(|&v| v == 7.0));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        link.begin_pause();
+        link.begin_pause();
+        link.pause().unwrap();
+        assert!(!link.is_serving());
+        link.pause().unwrap();
+
+        link.post_layer_start(&desc, &aux, &h_in, false).unwrap();
+        link.wait(&mut stats, Some(&mut route), &mut []).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -3,7 +3,18 @@
 
 static uint32_t g_q4_trunk_fuse = 1u;
 
-static __attribute__((always_inline)) inline void hc_up_mix_quant_tile128(
+typedef struct {
+    HVX_Vector x_lo0;
+    HVX_Vector x_hi0;
+    HVX_Vector v_xsum_rep4;
+    HVX_Vector v_xsc_rep8;
+    HVX_Vector v_0f;
+    HVX_Vector v_zero;
+    HVX_Vector v_inv_hc;
+} hc_up_ctx_t;
+
+__attribute__((noinline))
+static void hc_up_mix_tile128_compute(
     const uint8_t * const *qs_s,
     const uint16_t * const *sc_s,
     const float *hc_norm_buf,
@@ -11,23 +22,23 @@ static __attribute__((always_inline)) inline void hc_up_mix_quant_tile128(
     uint32_t hs,
     uint32_t hc,
     uint32_t d_cur,
-    uint32_t tile_idx,
-    uint32_t quant_q4,
-    HVX_Vector x_lo0, HVX_Vector x_hi0,
-    HVX_Vector v_xsum_rep4, HVX_Vector v_xsc_rep8,
-    HVX_Vector v_0f, HVX_Vector v_zero, HVX_Vector v_inv_hc,
-    HVX_Vector *acc_lo_io, HVX_Vector *acc_hi_io,
-    HVX_Vector *vlo_dst, HVX_Vector *vhi_dst,
-    uint16_t *sc_hf_dst, float *sc_f32_dst, int32_t *sum_x8_dst
+    const hc_up_ctx_t *ctx
 ) {
-    HVX_Vector acc_lo = *acc_lo_io;
-    HVX_Vector acc_hi = *acc_hi_io;
     HVX_Vector *mv = (HVX_Vector *)mixed_out;
+    HVX_Vector x_lo0 = ctx->x_lo0;
+    HVX_Vector x_hi0 = ctx->x_hi0;
+    HVX_Vector v_xsum_rep4 = ctx->v_xsum_rep4;
+    HVX_Vector v_xsc_rep8 = ctx->v_xsc_rep8;
+    HVX_Vector v_0f = ctx->v_0f;
+    HVX_Vector v_zero = ctx->v_zero;
+    HVX_Vector v_inv_hc = ctx->v_inv_hc;
 
+    Q4S_NO_UNROLL
     for (uint32_t rv = 0u; rv < 4u; rv++) {
         uint32_t r_loc = rv << 5;
         uint32_t vec_idx = (d_cur >> 5) + rv;
         HVX_Vector mix_acc = v_zero;
+        Q4S_NO_UNROLL
         for (uint32_t s = 0u; s < hc; s++) {
             const HVX_Vector *qr = (const HVX_Vector *)qs_s[s] + r_loc;
             const uint16_t *sr = sc_s[s] + ((size_t)r_loc << 3);
@@ -40,23 +51,63 @@ static __attribute__((always_inline)) inline void hc_up_mix_quant_tile128(
             const HVX_Vector *hn_s = (const HVX_Vector *)(hc_norm_buf + (size_t)s * hs);
             mix_acc = Q6_Vqf32_vadd_Vqf32Vqf32(mix_acc, Q6_Vqf32_vmpy_VsfVsf(sg, hn_s[vec_idx]));
         }
-        HVX_Vector v_mix = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(mix_acc), v_inv_hc));
-        mv[vec_idx] = v_mix;
-        if (quant_q4) {
-            HVX_Vector vb = hvx_quant_group32_vec(v_mix, &sc_hf_dst[vec_idx], &sc_f32_dst[vec_idx], &sum_x8_dst[vec_idx]);
-            acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
-            acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
-        }
+        mv[vec_idx] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(mix_acc), v_inv_hc));
     }
-    if (quant_q4 && (tile_idx & 1u) != 0u) {
+}
+
+__attribute__((noinline))
+static void hc_up_quant_tile128(
+    const float *mixed_out,
+    uint32_t d_cur,
+    uint32_t tile_idx,
+    HVX_Vector *acc_lo_io, HVX_Vector *acc_hi_io,
+    HVX_Vector *vlo_dst, HVX_Vector *vhi_dst,
+    uint16_t *sc_hf_dst, float *sc_f32_dst, int32_t *sum_x8_dst
+) {
+    const HVX_Vector *mv = (const HVX_Vector *)mixed_out;
+    HVX_Vector acc_lo = *acc_lo_io;
+    HVX_Vector acc_hi = *acc_hi_io;
+    uint32_t base = d_cur >> 5;
+    Q4S_NO_UNROLL
+    for (uint32_t rv = 0u; rv < 4u; rv++) {
+        uint32_t vec_idx = base + rv;
+        HVX_Vector vb = hvx_quant_group32_vec(mv[vec_idx], &sc_hf_dst[vec_idx], &sc_f32_dst[vec_idx], &sum_x8_dst[vec_idx]);
+        acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
+        acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
+    }
+    if ((tile_idx & 1u) != 0u) {
         uint32_t g8 = d_cur >> 8;
         vlo_dst[g8] = acc_lo;
         vhi_dst[g8] = acc_hi;
-        acc_lo = v_zero;
-        acc_hi = v_zero;
+        acc_lo = Q6_V_vzero();
+        acc_hi = Q6_V_vzero();
     }
     *acc_lo_io = acc_lo;
     *acc_hi_io = acc_hi;
+}
+
+static inline void hc_up_mix_quant_tile128(
+    const uint8_t * const *qs_s,
+    const uint16_t * const *sc_s,
+    const float *hc_norm_buf,
+    float *mixed_out,
+    uint32_t hs,
+    uint32_t hc,
+    uint32_t d_cur,
+    uint32_t tile_idx,
+    uint32_t quant_q4,
+    const hc_up_ctx_t *ctx,
+    HVX_Vector *acc_lo_io, HVX_Vector *acc_hi_io,
+    HVX_Vector *vlo_dst, HVX_Vector *vhi_dst,
+    uint16_t *sc_hf_dst, float *sc_f32_dst, int32_t *sum_x8_dst
+) {
+    hc_up_mix_tile128_compute(qs_s, sc_s, hc_norm_buf, mixed_out, hs, hc, d_cur, ctx);
+    if (quant_q4) {
+        hc_up_quant_tile128(
+            mixed_out, d_cur, tile_idx, acc_lo_io, acc_hi_io,
+            vlo_dst, vhi_dst, sc_hf_dst, sc_f32_dst, sum_x8_dst
+        );
+    }
 }
 
 __attribute__((noinline))
@@ -82,15 +133,17 @@ static void run_hc_up_mix_quant_slice(uint32_t tid) {
     float *sc_f32_dst   = g_x_sc_f32_l2[nxt_bank];
     int32_t *sum_x8_dst = g_x_sum_l2[nxt_bank];
 
-    HVX_Vector x_lo0  = ((const HVX_Vector *)g_ctx.x_lo)[0];
-    HVX_Vector x_hi0  = ((const HVX_Vector *)g_ctx.x_hi)[0];
     HVX_Vector x_sum0 = ((const HVX_Vector *)g_ctx.x_sum_x8)[0];
     HVX_Vector x_sc0  = ((const HVX_Vector *)g_ctx.x_sc_hf)[0];
-    HVX_Vector v_0f   = Q6_Vb_vsplat_R(0x0f);
     HVX_Vector v_zero = Q6_V_vzero();
-    HVX_Vector v_inv_hc = hvx_splat_f32(j->inv_hc);
-    HVX_Vector v_xsum_rep4 = q4s_rep32_x4(x_sum0, v_zero);
-    HVX_Vector v_xsc_rep8  = q4s_rep16_x8(x_sc0, v_zero);
+    hc_up_ctx_t ctx;
+    ctx.x_lo0       = ((const HVX_Vector *)g_ctx.x_lo)[0];
+    ctx.x_hi0       = ((const HVX_Vector *)g_ctx.x_hi)[0];
+    ctx.v_xsum_rep4 = q4s_rep32_x4(x_sum0, v_zero);
+    ctx.v_xsc_rep8  = q4s_rep16_x8(x_sc0, v_zero);
+    ctx.v_0f        = Q6_Vb_vsplat_R(0x0f);
+    ctx.v_zero      = v_zero;
+    ctx.v_inv_hc    = hvx_splat_f32(j->inv_hc);
 
     HVX_Vector acc_lo = v_zero;
     HVX_Vector acc_hi = v_zero;
@@ -161,8 +214,7 @@ static void run_hc_up_mix_quant_slice(uint32_t tid) {
                     }
                     hc_up_mix_quant_tile128(
                         qs_s, sc_s, j->hc_norm_buf, j->mixed_out, hs, hc, d_cur, tile_idx, quant_q4,
-                        x_lo0, x_hi0, v_xsum_rep4, v_xsc_rep8, v_0f, v_zero, v_inv_hc,
-                        &acc_lo, &acc_hi, vlo_dst, vhi_dst, sc_hf_dst, sc_f32_dst, sum_x8_dst
+                        &ctx, &acc_lo, &acc_hi, vlo_dst, vhi_dst, sc_hf_dst, sc_f32_dst, sum_x8_dst
                     );
                 }
                 break;
@@ -179,8 +231,7 @@ static void run_hc_up_mix_quant_slice(uint32_t tid) {
             }
             hc_up_mix_quant_tile128(
                 qs_s, sc_s, j->hc_norm_buf, j->mixed_out, hs, hc, d_cur, tile_idx, quant_q4,
-                x_lo0, x_hi0, v_xsum_rep4, v_xsc_rep8, v_0f, v_zero, v_inv_hc,
-                &acc_lo, &acc_hi, vlo_dst, vhi_dst, sc_hf_dst, sc_f32_dst, sum_x8_dst
+                &ctx, &acc_lo, &acc_hi, vlo_dst, vhi_dst, sc_hf_dst, sc_f32_dst, sum_x8_dst
             );
             d_cur = d_next;
             tile_idx++;
@@ -202,8 +253,7 @@ static void run_hc_up_mix_quant_slice(uint32_t tid) {
             }
             hc_up_mix_quant_tile128(
                 qs_s, sc_s, j->hc_norm_buf, j->mixed_out, hs, hc, d_cur, tile_idx, quant_q4,
-                x_lo0, x_hi0, v_xsum_rep4, v_xsc_rep8, v_0f, v_zero, v_inv_hc,
-                &acc_lo, &acc_hi, vlo_dst, vhi_dst, sc_hf_dst, sc_f32_dst, sum_x8_dst
+                &ctx, &acc_lo, &acc_hi, vlo_dst, vhi_dst, sc_hf_dst, sc_f32_dst, sum_x8_dst
             );
         }
     }
@@ -371,7 +421,8 @@ static void run_q4_gemv_multi_slice(uint32_t tid) {
     }
 }
 
-static __attribute__((always_inline)) inline void dn_conv_silu_range(
+__attribute__((noinline))
+static void dn_conv_silu_range(
     const float *x, const float *w, float *conv_hist, float *out,
     uint32_t dim, uint32_t c0, uint32_t c1
 ) {
