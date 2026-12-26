@@ -133,6 +133,20 @@ pub(super) struct NgramWorkerState {
     pending: Option<NgramJob>,
     done: Option<(u64, Result<Vec<NgramPrep>, String>)>,
     quit: bool,
+    dead: bool,
+}
+
+struct WorkerExitGuard(Arc<NgramSharedState>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let (lock, _, done_cv) = &*self.0;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.dead = true;
+        g.quit = true;
+        g.pending = None;
+        done_cv.notify_all();
+    }
 }
 
 pub(super) struct NgramWorker {
@@ -148,6 +162,7 @@ impl NgramWorker {
                 pending: None,
                 done: None,
                 quit: false,
+                dead: false,
             }),
             std::sync::Condvar::new(),
             std::sync::Condvar::new(),
@@ -156,10 +171,11 @@ impl NgramWorker {
         let thread = std::thread::Builder::new()
             .name("aegon-ngram".into())
             .spawn(move || {
+                let _exit_guard = WorkerExitGuard(Arc::clone(&st));
                 let (lock, wake, done_cv) = &*st;
                 loop {
                     let job = {
-                        let mut g = lock.lock().unwrap();
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(j) = g.pending.take() {
                                 break j;
@@ -167,10 +183,10 @@ impl NgramWorker {
                             if g.quit {
                                 return;
                             }
-                            g = wake.wait(g).unwrap();
+                            g = wake.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let res = (|| -> Result<Vec<NgramPrep>, String> {
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let cfg = &model.cfg;
                         let ple_w = model.ple_weights[job.layer].as_ref().ok_or("missing PLE weights")?;
                         let mut p = job.prev;
@@ -192,8 +208,9 @@ impl NgramWorker {
                             prev = next_prev_tokens(cfg, tok, prev);
                         }
                         Ok(out)
-                    })();
-                    let mut g = lock.lock().unwrap();
+                    }))
+                    .unwrap_or_else(|_| Err("n-gram thread panicked".into()));
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                     g.done = Some((job.seq, res));
                     done_cv.notify_all();
                 }
@@ -210,9 +227,12 @@ impl NgramWorker {
         lookup_only: bool,
     ) -> NgramAhead {
         let (lock, wake, _) = &*self.state;
-        let mut g = lock.lock().unwrap();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.next_seq = g.next_seq.wrapping_add(1);
         let seq = g.next_seq;
+        if g.dead || g.quit {
+            return NgramAhead(Some((Arc::clone(&self.state), seq)));
+        }
         g.pending = Some(NgramJob {
             seq,
             layer,
@@ -229,7 +249,7 @@ impl Drop for NgramWorker {
     fn drop(&mut self) {
         let (lock, wake, _) = &*self.state;
         {
-            let mut g = lock.lock().unwrap();
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             g.quit = true;
             g.pending = None;
             wake.notify_one();
@@ -248,17 +268,17 @@ impl NgramAhead {
     pub(super) fn take(&mut self) -> Option<Result<Vec<NgramPrep>, String>> {
         let (st, seq) = self.0.take()?;
         let (lock, _, done_cv) = &*st;
-        let mut g = lock.lock().unwrap();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some((dseq, _)) = &g.done
                 && *dseq == seq
             {
                 return g.done.take().map(|(_, r)| r);
             }
-            if g.quit {
+            if g.dead || g.quit {
                 return Some(Err("ngram worker stopped".into()));
             }
-            g = done_cv.wait(g).unwrap();
+            g = done_cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
 }

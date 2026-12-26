@@ -3902,3 +3902,151 @@ fn top2_usable_rejects_non_finite_and_oob() {
     assert_eq!(h0, h1);
     assert_ne!(h0, h2);
 }
+
+#[test]
+fn ngram_worker_panic_returns_err_without_hanging() {
+    let (_va, sess, _ctr, tmp_path) = make_tracking_step_link_session("ngram_panic");
+    let pool = Arc::new(CpuPool::new(1));
+    let worker = NgramWorker::new(Arc::clone(&sess.model), pool).unwrap();
+    let mut ahead = worker.submit(usize::MAX, &[0], [0, 0], false);
+    let res = ahead.take();
+    assert!(matches!(res, Some(Err(ref e)) if e.contains("panicked")));
+    drop(worker);
+    drop(sess);
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn start_ngram_prep_single_token_returns_complete_prep() {
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    let (_va, mut sess, _ctr, tmp_path_old) = make_tracking_step_link_session("ngram_1tok_base");
+    let _ = std::fs::remove_file(&tmp_path_old);
+    let mut cfg = sess.model.cfg.clone();
+    cfg.ple_layers = vec![1];
+    cfg.ple_heads_per_ngram = 1;
+    cfg.ple_head_dim = 32;
+    cfg.ple_head_offsets = vec![0; 2];
+    cfg.ple_head_vocab_sizes = vec![4; 2];
+    let hs = cfg.hidden_size;
+    let hc_hs = cfg.hc_hidden_size();
+    let emb_dim = cfg.ple_embed_dim();
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "aegon_q4_ngram_1tok_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let cfg_json = cfg.to_json_bytes();
+        let mut wr = AegonWriter::create(&tmp_path, ArchId::QwenMoE, &cfg_json, b"").unwrap();
+        let emb_bytes = vec![0u8; 4 * cfg.ple_head_dim * 4];
+        let key_bytes = vec![0u8; hc_hs * emb_dim * 4];
+        let val_bytes = vec![0u8; hs * emb_dim * 4];
+        wr.add_tensor(
+            "per_layer_token_embd.weight",
+            DType::F32,
+            &[4, cfg.ple_head_dim as u64],
+            &emb_bytes,
+        )
+        .unwrap();
+        wr.add_tensor(
+            "ple_key.weight",
+            DType::F32,
+            &[hc_hs as u64, emb_dim as u64],
+            &key_bytes,
+        )
+        .unwrap();
+        wr.add_tensor(
+            "ple_value.weight",
+            DType::F32,
+            &[hs as u64, emb_dim as u64],
+            &val_bytes,
+        )
+        .unwrap();
+        wr.finish().unwrap();
+    }
+    let weights = WeightSource::open(&tmp_path).unwrap();
+    let tok_json = r#"{"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+    let tok_bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
+    let tokenizer = AegonTokenizer::from_bytes(&tok_bin).unwrap();
+    let model = Arc::new(Qwen4MoeHexagonModel {
+        weights,
+        cfg: cfg.clone(),
+        tokenizer,
+        rpc: Arc::clone(&sess.model.rpc),
+        dsp_handle: 1,
+        vtcm_bytes: 0,
+        dsp_lease: DspResourceLease::new(4, 8 * 1024 * 1024, false, true),
+        slabs: Vec::new(),
+        layer_descs: vec![Qwen4LayerDesc::default(); cfg.num_hidden_layers],
+        expert_names: Vec::new(),
+        max_expert_bytes: 0,
+        ple_weights: (0..cfg.num_hidden_layers)
+            .map(|l| {
+                (l == 1).then(|| PleLayerWeights {
+                    key_proj: "ple_key.weight".to_string(),
+                    value_proj: "ple_value.weight".to_string(),
+                    norm_key: vec![1.0f32; hc_hs],
+                    norm_query: vec![1.0f32; hc_hs],
+                    norm_conv: vec![1.0f32; hc_hs],
+                    conv1d: vec![0.0f32; hc_hs * cfg.ple_conv_kernel],
+                })
+            })
+            .collect(),
+        output_hc_norm: Vec::new(),
+        output_hc_down: String::new(),
+        output_hc_up: String::new(),
+        output_hc_ptr: std::ptr::null_mut(),
+        output_hc_size: 0,
+        output_hc_dsp_va: 0,
+        output_hc_norm_off: 0,
+        output_hc_down_qs_off: 0,
+        output_hc_down_sc_off: 0,
+        output_hc_up_qs_off: 0,
+        output_hc_up_sc_off: 0,
+        ple_dsp_ptr: std::ptr::null_mut(),
+        ple_dsp_size: 0,
+        ple_dsp_va: 0x1000_0000,
+        ple_norm_key_off: 0,
+        ple_key_qs_off: 0,
+        ple_key_sc_off: 0,
+        ple_val_qs_off: 0,
+        ple_val_sc_off: 0,
+        ple_val_out_off: 0,
+        lm_head_name: String::new(),
+        lm_head_ptr: std::ptr::null_mut(),
+        lm_head_size: 0,
+        lm_head_dsp_va: 0,
+        lm_head_sc_off: 0,
+        kv_format: KvFormat::F16,
+        state_layout: sess.model.state_layout.clone(),
+        state_total_bytes: sess.model.state_total_bytes,
+        layer_snap_offs: Vec::new(),
+        layer_dn_idx: vec![None; cfg.num_hidden_layers],
+        snap_step_stride: 0,
+        n_recurrent: 0,
+        snap_input_row_bytes: 0,
+        restore_entries: Vec::new(),
+        can_batch_method16: false,
+        inv_freq: Vec::new(),
+        mem_at_load: None,
+        aux_tap_tracker: AuxTapOwnerTracker::new(),
+    });
+    let pool = Arc::new(CpuPool::new(1));
+    sess.ngram_worker = Some(NgramWorker::new(Arc::clone(&model), Arc::clone(&pool)).unwrap());
+    sess.pool = pool;
+    sess.model = model;
+    sess.ple_dsp_on = true;
+    sess.ple_state = Some(Qwen4MoePleState::new(cfg.ple_eos_token_id, 4, 1, hc_hs));
+    assert!(sess.step_link.is_some());
+    assert!(sess.model.ple_proj_desc().is_some());
+
+    let mut ahead = sess.start_ngram_prep(&[0]);
+    let preps = ahead.take().unwrap().unwrap();
+    assert_eq!(preps.len(), 1);
+    assert_eq!(preps[0].key_n.len(), hc_hs);
+    assert_eq!(preps[0].val.len(), hs);
+    assert!(preps[0].emb.is_empty());
+
+    drop(sess);
+    let _ = std::fs::remove_file(&tmp_path);
+}

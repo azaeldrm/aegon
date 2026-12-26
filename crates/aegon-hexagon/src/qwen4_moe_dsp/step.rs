@@ -58,12 +58,12 @@ impl Qwen4MoeHexagonSession {
     }
 
     pub(super) fn start_ngram_prep(&self, tokens: &[u32]) -> NgramAhead {
+        self.start_ngram_prep_ex(tokens, false)
+    }
+
+    pub(super) fn start_ngram_prep_ex(&self, tokens: &[u32], lookup_only: bool) -> NgramAhead {
         let first = self.model.ple_weights.iter().position(|w| w.is_some());
         let (Some(layer), Some(st)) = (first, &self.ple_state) else { return NgramAhead(None) };
-        let lookup_only = tokens.len() == 1
-            && self.ple_dsp_on
-            && self.step_link.is_some()
-            && self.model.ple_proj_desc().is_some();
         if let Some(ref worker) = self.ngram_worker {
             return worker.submit(layer, tokens, st.prev_tokens, lookup_only);
         }
@@ -79,6 +79,7 @@ impl Qwen4MoeHexagonSession {
         let mut stats = [0u64; 4];
         link.post_ple_proj(&desc, emb)?;
         link.wait(&mut stats, None, &mut key_n)?;
+        // SAFETY: `ple_dsp_ptr` maps `ple_dsp_size` bytes and `val_out_off + hs * 4` fits inside it.
         let val_ptr = unsafe { self.model.ple_dsp_ptr.add(desc.val_out_off as usize) };
         cache_invalidate(val_ptr, hs * 4);
         // SAFETY: `val_ptr` holds `hs` f32 values cleaned by DSP and invalidated above.
@@ -989,7 +990,10 @@ impl Qwen4MoeHexagonSession {
         let top_k = cfg.num_experts_per_tok;
         let stats_before = self.expert_cache.stats();
 
-        let mut ngram = self.start_ngram_prep(&[token_id]);
+        let lookup_only = self.ple_dsp_on
+            && self.step_link.is_some()
+            && self.model.ple_proj_desc().is_some();
+        let mut ngram = self.start_ngram_prep_ex(&[token_id], lookup_only);
 
         model
             .weights
