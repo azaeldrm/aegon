@@ -754,7 +754,7 @@ class Contracts(PolicyTest):
         moved = source.replace(field + "\n", "", 1).replace(model + "\n", model + "\n" + field + "\n", 1)
         self.assertCaught("engine-rules", {drafter: moved.encode()}, "before `model`")
         self.tampered("engine-rules", (
-            ("crates/aegon-core/src/moe_ram_tier.rs", "const MADV_DONTNEED", "const MADV_PAGEOUT", "MADV_PAGEOUT"),
+            ("crates/aegon-core/src/moe_ram_tier/page_cache.rs", "const MADV_DONTNEED", "const MADV_PAGEOUT", "MADV_PAGEOUT"),
             (
                 "crates/aegon-abi/src/model.rs", "| ModelInner::Qwen35Vulkan(_)",
                 "| ModelInner::Qwen35Vulkan(_) | ModelInner::Qwen4MoeCpu(_)", "Qwen4MoeCpu",

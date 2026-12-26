@@ -233,11 +233,11 @@ def check_c_abi_types(repo: Source) -> list[str]:
     if not (enums and structs and prototypes):
         bad.append(f"{HEADER}: found no enums, structs or functions to compare")
 
-    tier = code_of(repo, "crates/aegon-core/src/moe_ram_tier.rs")
+    tier = code_of(repo, "crates/aegon-core/src/moe_ram_tier/mod.rs")
     levels = re.findall(r"^#define\s+AEGON_(TRIM_LEVEL_\w+)\s+(\d+)", header, re.M)
     for name, value in levels:
         if not re.search(rf"\bconst\s+{name}\s*:\s*i32\s*=\s*{value}\s*;", tier):
-            bad.append(f"{HEADER}: AEGON_{name} is {value}, moe_ram_tier.rs disagrees")
+            bad.append(f"{HEADER}: AEGON_{name} is {value}, moe_ram_tier/mod.rs disagrees")
     return bad
 
 
