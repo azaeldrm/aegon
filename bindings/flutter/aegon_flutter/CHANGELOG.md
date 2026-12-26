@@ -1,6 +1,7 @@
-## Unreleased
+## 0.2.0
 
-* Add `AegonFlutter.recommendedModel()`, `AegonFlutter.downloadModel()`, `AegonDownloadTask`, `AegonFlutter.isModelDownloaded()`, and `AegonFlutter.deleteDownloadedModel()` wrapping `dev.aegoninfer:aegon-android` (`AegonModelStore` and `AegonEngine.recommendedModel`).
+* Expose `modelMaxContext`, `setMoeTopK`, `session.maxContext`, `setSampling`, and `trimMemory` (`AegonTrimLevel`).
+* Add `AegonFlutter.recommendedModel()`, `AegonFlutter.downloadModel()`, `AegonDownloadTask`, `AegonFlutter.isModelDownloaded()`, and `AegonFlutter.deleteDownloadedModel()` wrapping `dev.aegoninfer:aegon-android:0.2.0` (`AegonModelStore` and `AegonEngine.recommendedModel`).
 * Add `model` (`AegonModelSpec?`) and `addGenerationPrompt` (default `true`) parameters to `formatChatMessages`.
 * Align chat template formatting and follow-up turns with official upstream `chat_template.jinja` rules across all families, verified against both `chat_template_vectors.json` and `chat_followup_vectors.json`.
 

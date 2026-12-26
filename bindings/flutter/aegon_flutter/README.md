@@ -4,7 +4,7 @@ Android Flutter plugin for the **Aegon** on-device LLM inference engine (`dev.ae
 
 ## Install
 
-`aegon_flutter` is not published on pub.dev. The download and recommendation APIs require an `aegon-android` build from the same source revision or a release later than `v0.1.1` (neither `v0.1.0` nor `v0.1.1` includes `AegonModelStore` or `AegonEngine.recommendedModel`). Depend on it by path or git in `pubspec.yaml`:
+`aegon_flutter` is not published on pub.dev. Use release `v0.2.0` or newer (matching `dev.aegoninfer:aegon-android:0.2.0`, which includes `AegonModelStore` and `AegonEngine.recommendedModel`). Depend on it by path or git in `pubspec.yaml`:
 
 ```yaml
 dependencies:
@@ -25,7 +25,7 @@ dependencies:
 
 ### Android Maven artifact & app settings
 
-For a release newer than `v0.1.1`, unzip the Maven archive (`aegon-android-v<ver>-maven.zip`) to a local directory:
+Download and unzip the Maven archive (`aegon-android-v0.2.0-maven.zip`) to a local directory:
 
 ```sh
 unzip -q aegon-android-v<ver>-maven.zip -d /path/to/aegon-maven

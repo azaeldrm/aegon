@@ -346,14 +346,14 @@
         <h2>For developers</h2>
         <div>
           <p class="lede">Add Aegon to an Android app in three steps. Pick your stack.</p>
-          <p class="muted">Every library comes from the <a href="https://github.com/azaeldrm/aegon/releases/tag/v0.1.1">v0.1.1 release</a> on <a href="https://github.com/azaeldrm/aegon">GitHub</a>, under the MIT licence, and includes the model catalog with each model’s download link and SHA-256.</p>
+          <p class="muted">Every library comes from the <a href="https://github.com/azaeldrm/aegon/releases/tag/v0.2.0">v0.2.0 release</a> on <a href="https://github.com/azaeldrm/aegon">GitHub</a>, under the MIT licence, and includes the model catalog with each model’s download link and SHA-256.</p>
         </div>
       </div>
       <div class="langs" role="tablist" aria-label="Language"><button type="button" role="tab" id="tab-kotlin" aria-controls="way-kotlin" aria-selected="true" tabindex="0">Kotlin / Android</button><button type="button" role="tab" id="tab-expo" aria-controls="way-expo" aria-selected="false" tabindex="-1">Expo / React Native</button><button type="button" role="tab" id="tab-flutter" aria-controls="way-flutter" aria-selected="false" tabindex="-1">Flutter</button><button type="button" role="tab" id="tab-c" aria-controls="way-c" aria-selected="false" tabindex="-1">C / CLI</button></div>
       <div class="way" role="tabpanel" id="way-kotlin" aria-labelledby="tab-kotlin">
         <h3 class="wt">Kotlin / Android</h3>
-        <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The Android library comes as a local Maven repository in a zip. Unzip it next to your project.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.1.1/aegon-android-v0.1.1-maven.zip
-unzip -q aegon-android-v0.1.1-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Add the library</h4><p>Point Gradle at that folder. Turn on legacy packaging so Android extracts the native libraries at install.</p></div><div class="cds"><div class="fn">settings.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: settings.gradle.kts"><code>dependencyResolutionManagement {
+        <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The Android library comes as a local Maven repository in a zip. Unzip it in your project folder.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-android-v0.2.0-maven.zip
+unzip -q aegon-android-v0.2.0-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Add the library</h4><p>Point Gradle at that folder. Turn on legacy packaging so Android extracts the native libraries at install. The app needs the internet permission to download models.</p></div><div class="cds"><div class="fn">settings.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: settings.gradle.kts"><code>dependencyResolutionManagement {
   repositories {
     google()
     mavenCentral()
@@ -364,20 +364,24 @@ unzip -q aegon-android-v0.1.1-maven.zip -d aegon-maven</code></pre><button class
   packaging { jniLibs { useLegacyPackaging = true } }
 }
 dependencies {
-  implementation(&quot;dev.aegoninfer:aegon-android:0.1.1&quot;)
-}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>3. Generate</h4><p><code>AegonCatalog.recommendedModel()</code> picks the best model that fits the phone’s memory. Download its <code>url</code> to the file below and check its <code>sha256</code>, then run this off the main thread. Write the prompt in the model’s chat format.</p></div><div class="cds"><div class="fn">Kotlin</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 3: Kotlin"><code>import android.app.ActivityManager
+  implementation(&quot;dev.aegoninfer:aegon-android:0.2.0&quot;)
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">app/src/main/AndroidManifest.xml</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: app/src/main/AndroidManifest.xml"><code>&lt;uses-permission android:name=&quot;android.permission.INTERNET&quot; /&gt;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>3. Chat</h4><p><code>recommendedModel()</code> picks the best model for this phone’s memory and NPU. <code>AegonModelStore</code> downloads it with its draft model, resumes after a cut and checks the SHA-256. <code>formatChatMessages()</code> writes the prompt in the model’s chat format. Run this off the main thread.</p></div><div class="cds"><div class="fn">Kotlin</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 3: Kotlin"><code>import android.util.Log
 import dev.aegoninfer.aegon.*
-import java.io.File
 
-val memory = ActivityManager.MemoryInfo()
-context.getSystemService(ActivityManager::class.java).getMemoryInfo(memory)
-val spec = AegonCatalog.recommendedModel(memory.totalMem)
-val file = File(context.filesDir, spec.fileName)
+val spec = AegonEngine.recommendedModel(context)
+val files = AegonModelStore(context).download(spec) { p -&gt;
+  Log.i(&quot;aegon&quot;, &quot;${(p.fraction * 100).toInt()}%&quot;)
+}
 
 AegonEngine.create(context).use { engine -&gt;
-  engine.loadModel(file).use { model -&gt;
+  engine.loadModel(files.modelFile).use { model -&gt;
     val options = AegonSessionOptions(maxContextLen = spec.defaultMaxCtx)
     model.createSession(options).use { session -&gt;
+      files.drafterDir?.let { session.setDraftModel(it.path) }
+      val prompt = formatChatMessages(
+        listOf(AegonChatMessage.user(&quot;What is an NPU?&quot;)),
+        spec,
+      )
       session.generate(prompt, maxNewTokens = 256) { _, piece -&gt;
         print(piece)
         false
@@ -389,26 +393,29 @@ AegonEngine.create(context).use { engine -&gt;
       </div>
       <div class="way" role="tabpanel" id="way-expo" aria-labelledby="tab-expo">
         <h3 class="wt">Expo / React Native</h3>
-        <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>One package with the native libraries already built. No Rust or LLVM needed.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.1.1/expo-aegon-v0.1.1.tgz
-npm install ./expo-aegon-v0.1.1.tgz
-npx expo install expo-device</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Setup</h4><p>Add the config plugin, then build the app. Expo Go cannot load native modules.</p></div><div class="cds"><div class="fn">app.json</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 2: app.json"><code>{
+        <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>One package with the native libraries already built. No Rust or LLVM needed.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/expo-aegon-v0.2.0.tgz
+npm install ./expo-aegon-v0.2.0.tgz</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Setup</h4><p>Add the config plugin, then build the app. Expo Go cannot load native modules.</p></div><div class="cds"><div class="fn">app.json</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 2: app.json"><code>{
   &quot;expo&quot;: {
     &quot;plugins&quot;: [&quot;expo-aegon&quot;]
   }
 }</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 2: Terminal"><code>npx expo prebuild --platform android
-npx expo run:android</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>3. Chat</h4><p><code>recommendedModel()</code> picks the best model that fits the phone’s memory. Download its <code>url</code> into <code>modelDir</code> and check its <code>sha256</code>. <code>formatChatMessages()</code> writes the prompt in the model’s chat format.</p></div><div class="cds"><div class="fn">TypeScript</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 3: TypeScript"><code>import * as Device from &#x27;expo-device&#x27;;
-import * as Aegon from &#x27;expo-aegon&#x27;;
+npx expo run:android</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>3. Chat</h4><p><code>recommendedModel()</code> picks the best model for this phone’s memory and NPU. <code>downloadModel()</code> fetches it with its draft model, resumes after a cut and checks the SHA-256. <code>formatChatMessages()</code> writes the prompt in the model’s chat format.</p></div><div class="cds"><div class="fn">TypeScript</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 3: TypeScript"><code>import * as Aegon from &#x27;expo-aegon&#x27;;
 
-const spec = Aegon.recommendedModel(Device.totalMemory ?? 0);
+const spec = Aegon.recommendedModel();
+const files = await Aegon.downloadModel(spec, {
+  onProgress: ({ fraction }) =&gt; console.log(Math.round(fraction * 100)),
+});
+
 const engine = await Aegon.createEngine({ backend: &#x27;auto&#x27; });
-const model = await Aegon.loadModel(engine, `${modelDir}/${spec.fileName}`);
+const model = await Aegon.loadModel(engine, files.modelPath);
 const session = await Aegon.createSession(model, {
   maxContextLen: spec.defaultMaxCtx,
 });
+if (files.drafterDir) await Aegon.setDraftModel(session, files.drafterDir);
 
 const prompt = Aegon.formatChatMessages(
   [{ role: &#x27;user&#x27;, content: &#x27;What is an NPU?&#x27; }],
-  { template: spec.family },
+  { model: spec },
 );
 const { text } = await Aegon.generate(session, prompt, {
   maxNewTokens: 256,
@@ -418,13 +425,13 @@ const { text } = await Aegon.generate(session, prompt, {
       </div>
       <div class="way" role="tabpanel" id="way-flutter" aria-labelledby="tab-flutter">
         <h3 class="wt">Flutter</h3>
-        <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>Add the plugin from Git at the v0.1.1 tag.</p></div><div class="cds"><div class="fn">pubspec.yaml</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 1: pubspec.yaml"><code>dependencies:
+        <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>Add the plugin from Git at the v0.2.0 tag.</p></div><div class="cds"><div class="fn">pubspec.yaml</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 1: pubspec.yaml"><code>dependencies:
   aegon_flutter:
     git:
       url: https://github.com/azaeldrm/aegon.git
-      ref: v0.1.1
-      path: bindings/flutter/aegon_flutter</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Setup</h4><p>Unzip the Android library next to your app and point Gradle at it. Turn on legacy packaging so Android extracts the native libraries at install.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.1.1/aegon-android-v0.1.1-maven.zip
-unzip -q aegon-android-v0.1.1-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/build.gradle.kts"><code>allprojects {
+      ref: v0.2.0
+      path: bindings/flutter/aegon_flutter</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Setup</h4><p>Unzip the Android library in your app folder and point Gradle at it. Turn on legacy packaging so Android extracts the native libraries at install. Release builds need the internet permission to download models.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-android-v0.2.0-maven.zip
+unzip -q aegon-android-v0.2.0-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/build.gradle.kts"><code>allprojects {
   repositories {
     google()
     mavenCentral()
@@ -433,18 +440,25 @@ unzip -q aegon-android-v0.1.1-maven.zip -d aegon-maven</code></pre><button class
 }</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/app/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/app/build.gradle.kts"><code>android {
   defaultConfig { minSdk = 31 }
   packaging { jniLibs { useLegacyPackaging = true } }
-}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>3. Chat</h4><p><code>recommendedModel()</code> picks the best model that fits the phone’s memory. Download its <code>url</code> into <code>modelDir</code> and check its <code>sha256</code>. <code>formatChatMessages()</code> writes the prompt in the model’s chat format.</p></div><div class="cds"><div class="fn">Dart</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 3: Dart"><code>import &#x27;package:aegon_flutter/aegon_flutter.dart&#x27;;
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/app/src/main/AndroidManifest.xml</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/app/src/main/AndroidManifest.xml"><code>&lt;uses-permission android:name=&quot;android.permission.INTERNET&quot; /&gt;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>3. Chat</h4><p><code>recommendedModel()</code> picks the best model for this phone’s memory and NPU. <code>downloadModel()</code> fetches it with its draft model, resumes after a cut and checks the SHA-256. <code>formatChatMessages()</code> writes the prompt in the model’s chat format.</p></div><div class="cds"><div class="fn">Dart</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 3: Dart"><code>import &#x27;package:aegon_flutter/aegon_flutter.dart&#x27;;
+import &#x27;package:flutter/foundation.dart&#x27;;
 
-Future&lt;String&gt; ask(int totalRamBytes, String modelDir) async {
-  final spec = recommendedModel(totalRamBytes);
+Future&lt;String&gt; ask() async {
+  final spec = await AegonFlutter.recommendedModel();
+  final task = AegonFlutter.downloadModel(spec);
+  task.progress.listen((e) =&gt; debugPrint(&#x27;${(e.fraction * 100).round()}%&#x27;));
+  final files = await task.done;
+
   final engine = await AegonFlutter.createEngine();
-  final model = await engine.loadModel(&#x27;$modelDir/${spec.fileName}&#x27;);
+  final model = await engine.loadModel(files.modelPath);
   final session = await model.createSession(
     AegonSessionOptions(maxContextLen: spec.defaultMaxCtx),
   );
+  if (files.drafterDir != null) await session.setDraftModel(files.drafterDir);
+
   final prompt = formatChatMessages(
     const [AegonChatMessage.user(&#x27;What is an NPU?&#x27;)],
-    template: AegonChatTemplate.fromName(spec.family),
+    model: spec,
   );
   final reply = StringBuffer();
   await for (final token in session.generate(prompt, maxNewTokens: 256)) {
@@ -457,9 +471,9 @@ Future&lt;String&gt; ask(int totalRamBytes, String modelDir) async {
       </div>
       <div class="way" role="tabpanel" id="way-c" aria-labelledby="tab-c">
         <h3 class="wt">C / CLI</h3>
-        <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The native bundle: <code>libaegon.so</code> for arm64-v8a and x86_64, the NPU code, <code>aegon.h</code> and <code>aegon-cli</code>.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.1.1/aegon-native-android-v0.1.1.tar.gz
-tar xzf aegon-native-android-v0.1.1.tar.gz
-cd aegon-native-android-v0.1.1</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Run on a phone</h4><p>Over adb, with your model file in the same folder. Keep the model family in the file name: the tool picks the chat format from it.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 2: Terminal"><code>adb shell mkdir -p /data/local/tmp/aegon
+        <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The native bundle: <code>libaegon.so</code> for arm64-v8a and x86_64, the NPU code, <code>aegon.h</code> and <code>aegon-cli</code>.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-native-android-v0.2.0.tar.gz
+tar xzf aegon-native-android-v0.2.0.tar.gz
+cd aegon-native-android-v0.2.0</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Run on a phone</h4><p>Over adb, with your model file in the same folder. Keep the model family in the file name: the tool picks the chat format from it.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 2: Terminal"><code>adb shell mkdir -p /data/local/tmp/aegon
 adb push bin/aegon-cli dsp/libaegon_dsp_skel.so /data/local/tmp/aegon/
 adb push qwen3.5-2b.aegon /data/local/tmp/aegon/
 adb shell &quot;cd /data/local/tmp/aegon &amp;&amp; ./aegon-cli \
@@ -477,7 +491,7 @@ static int on_token(int32_t id, const char *text, size_t len,
 int main(void) {
     const char *prompt =
         &quot;&lt;|im_start|&gt;user\nWhat is an NPU?&lt;|im_end|&gt;\n&quot;
-        &quot;&lt;|im_start|&gt;assistant\n&quot;;
+        &quot;&lt;|im_start|&gt;assistant\n&lt;think&gt;\n\n&lt;/think&gt;\n\n&quot;;
     aegon_engine_opts_t engine_opts = {
         .backend = AEGON_BACKEND_AUTO,
         .dsp_lib_dir = &quot;/data/local/tmp/aegon&quot;,
@@ -500,7 +514,8 @@ int main(void) {
     if (engine) aegon_engine_destroy(engine);
     return ok ? 0 : 1;
 }</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 3: Terminal"><code>$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang \
-  -O2 -Iinclude hello.c -Llib/arm64-v8a -laegon -o hello
+  -O2 -Iinclude hello.c -Llib/arm64-v8a -laegon \
+  -Wl,-z,max-page-size=16384 -Wl,-rpath,&#x27;$ORIGIN&#x27; -o hello
 adb push hello lib/arm64-v8a/libaegon.so /data/local/tmp/aegon/
 adb shell &quot;cd /data/local/tmp/aegon &amp;&amp; LD_LIBRARY_PATH=. ./hello&quot;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li></ol>
         <p class="more">More in <a href="https://github.com/azaeldrm/aegon/blob/main/docs/quickstart.md#c--c-native-tarball">the C and CLI quickstart</a>.</p>
