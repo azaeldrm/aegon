@@ -279,10 +279,246 @@ static void verify_prefill_big_batch(void) {
     munmap(exp_buf, exp_total);
 }
 
+#if AEGON_HMX_ACTIVE
+static float vp_f16_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1fu;
+    uint32_t m = h & 0x3ffu;
+    uint32_t u;
+    if (e == 0u) {
+        if (m == 0u) { u = s; }
+        else {
+            e = 1u;
+            while ((m & 0x400u) == 0u) { m <<= 1; e--; }
+            m &= 0x3ffu;
+            u = s | ((e + 112u) << 23) | (m << 13);
+        }
+    } else if (e == 31u) {
+        u = s | 0x7f800000u | (m << 13);
+    } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static uint16_t vp_f32_to_f16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    uint32_t s = (u >> 16) & 0x8000u;
+    int32_t e = (int32_t)((u >> 23) & 0xffu) - 127 + 15;
+    uint32_t m = u & 0x7fffffu;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7c00u);
+    return (uint16_t)(s | ((uint32_t)e << 10) | (m >> 13));
+}
+
+static void vp_ref_q4_gemm(
+    const uint8_t *qs, const uint16_t *sc, const float *x,
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out
+) {
+    uint32_t n_grp = cols >> 5;
+    uint32_t q_stride = cols >> 1;
+    for (uint32_t t = 0u; t < batch; t++) {
+        const float *xt = x + (size_t)t * cols;
+        float *ot = out + (size_t)t * rows;
+        for (uint32_t r = 0u; r < rows; r++) {
+            const uint8_t *qr = qs + (size_t)r * q_stride;
+            const uint16_t *sr = sc + (size_t)r * n_grp;
+            double acc = 0.0;
+            for (uint32_t g = 0u; g < n_grp; g++) {
+                float d = vp_f16_to_f32(sr[g]);
+                const uint8_t *qg = qr + g * 16u;
+                double gs = 0.0;
+                for (uint32_t j = 0u; j < 16u; j++) {
+                    int8_t lo = (int8_t)(qg[j] & 0x0fu) - 8;
+                    int8_t hi = (int8_t)(qg[j] >> 4) - 8;
+                    gs += (double)lo * (double)xt[g * 32u + j];
+                    gs += (double)hi * (double)xt[g * 32u + 16u + j];
+                }
+                acc += (double)d * gs;
+            }
+            ot[r] = (float)acc;
+        }
+    }
+}
+
+static double vp_rel_rms(const float *a, const float *b, uint32_t n, float *max_abs) {
+    double se = 0.0, sr = 0.0;
+    float ma = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) {
+        double d = (double)a[i] - (double)b[i];
+        se += d * d;
+        sr += (double)b[i] * (double)b[i];
+        float ad = (float)fabs(d);
+        if (ad > ma) ma = ad;
+    }
+    if (max_abs) *max_abs = ma;
+    return sqrt(se / (sr > 1e-30 ? sr : 1e-30));
+}
+
+static uint32_t vp_top8_diff(const qwen4_route_out_t *a, const qwen4_route_out_t *b, uint32_t batch) {
+    uint32_t changed = 0u;
+    for (uint32_t t = 0u; t < batch; t++) {
+        for (uint32_t k = 0u; k < 8u; k++) {
+            uint32_t found = 0u;
+            for (uint32_t j = 0u; j < 8u; j++) {
+                if (a[t].top_idx[k] == b[t].top_idx[j]) { found = 1u; break; }
+            }
+            if (!found) changed++;
+        }
+    }
+    return changed;
+}
+
+static void verify_prefill_hmx_trunk(void) {
+    vp_ensure_init(1u);
+    if (__atomic_load_n(&g_hmx.ok, __ATOMIC_ACQUIRE) == 0u) {
+        fprintf(stderr, "FAIL: HMX sim not active\n");
+        exit(1);
+    }
+
+    const uint32_t hs = 512u, hc = 4u, lr = 256u, n_exp = 256u, top_k = 8u, batch = 32u;
+    const uint32_t hc_hs = hc * hs;
+    const uint32_t down_rows = lr + hc;
+    const size_t slab_bytes = 16u * 1024u * 1024u;
+    uint8_t *slab = (uint8_t *)mmap(
+        NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0
+    );
+    if (slab == MAP_FAILED) { fprintf(stderr, "FAIL: HMX slab mmap\n"); exit(1); }
+    memset(slab, 0, slab_bytes);
+
+    vp_rng_state = 0xfeedfaceu;
+    uint32_t off = 0u;
+    uint32_t norm_off = off; off += (hc_hs * 4u + 127u) & ~127u;
+    uint32_t down_qs_off = off; off += (down_rows * (hc_hs >> 1) + 127u) & ~127u;
+    uint32_t down_sc_off = off; off += (down_rows * (hc_hs >> 5) * 2u + 127u) & ~127u;
+    uint32_t up_qs_off = off; off += (hc_hs * (lr >> 1) + 127u) & ~127u;
+    uint32_t up_sc_off = off; off += (hc_hs * (lr >> 5) * 2u + 127u) & ~127u;
+    uint32_t router_off = off; off += (n_exp * hs * 4u + 127u) & ~127u;
+    uint32_t bias_off = off; off += (n_exp * 4u + 127u) & ~127u;
+
+    float *nw = (float *)(slab + norm_off);
+    for (uint32_t i = 0u; i < hc_hs; i++) nw[i] = 0.8f + 0.4f * vp_rng_f32(1.0f);
+    for (uint32_t i = 0u; i < down_rows * (hc_hs >> 1); i++) slab[down_qs_off + i] = (uint8_t)vp_rng_u32();
+    uint16_t *dsc = (uint16_t *)(slab + down_sc_off);
+    for (uint32_t i = 0u; i < down_rows * (hc_hs >> 5); i++) dsc[i] = vp_f32_to_f16(0.01f + fabsf(vp_rng_f32(0.02f)));
+    for (uint32_t i = 0u; i < hc_hs * (lr >> 1); i++) slab[up_qs_off + i] = (uint8_t)vp_rng_u32();
+    uint16_t *usc = (uint16_t *)(slab + up_sc_off);
+    for (uint32_t i = 0u; i < hc_hs * (lr >> 5); i++) usc[i] = vp_f32_to_f16(0.02f + fabsf(vp_rng_f32(0.03f)));
+    float *rw = (float *)(slab + router_off);
+    for (uint32_t i = 0u; i < n_exp * hs; i++) rw[i] = vp_rng_f32(0.1f);
+    float *rb = (float *)(slab + bias_off);
+    for (uint32_t i = 0u; i < n_exp; i++) rb[i] = vp_rng_f32(0.05f);
+
+    static float h_in[32u * 2048u] __attribute__((aligned(128)));
+    static float mixed_hvx[32u * 512u] __attribute__((aligned(128)));
+    static float mixed_hmx[32u * 512u] __attribute__((aligned(128)));
+    static float mixed_fb[32u * 512u] __attribute__((aligned(128)));
+    static float inj_hvx[32u * 4u] __attribute__((aligned(128)));
+    static float inj_hmx[32u * 4u] __attribute__((aligned(128)));
+    static float inj_fb[32u * 4u] __attribute__((aligned(128)));
+    static float hc_norm_ref[32u * 2048u] __attribute__((aligned(128)));
+    static float down_ref[32u * 260u] __attribute__((aligned(128)));
+    static float down_act_ref[32u * 256u] __attribute__((aligned(128)));
+    static float up_ref[32u * 2048u] __attribute__((aligned(128)));
+    static float mixed_ref[32u * 512u] __attribute__((aligned(128)));
+    static float logits_ref[32u * 256u], logits_hvx[32u * 256u], logits_hmx[32u * 256u];
+    static qwen4_route_out_t r_ref[32], r_hvx[32], r_hmx[32];
+
+    for (uint32_t i = 0u; i < batch * hc_hs; i++) h_in[i] = vp_rng_f32(1.0f);
+
+    int rc0 = q4p_hc_mix_batch(h_in, slab, norm_off, down_qs_off, down_sc_off, up_qs_off, up_sc_off,
+                               batch, hs, hc, lr, 1e-6f, Q4P_OFF_SCRATCH, 0u, mixed_hvx, inj_hvx);
+    int rc1 = q4p_hc_mix_batch(h_in, slab, norm_off, down_qs_off, down_sc_off, up_qs_off, up_sc_off,
+                               batch, hs, hc, lr, 1e-6f, Q4P_OFF_SCRATCH, 1u, mixed_hmx, inj_hmx);
+    g_hmx_sim_fail_after = 0;
+    int rc2 = q4p_hc_mix_batch(h_in, slab, norm_off, down_qs_off, down_sc_off, up_qs_off, up_sc_off,
+                               batch, hs, hc, lr, 1e-6f, Q4P_OFF_SCRATCH, 1u, mixed_fb, inj_fb);
+    g_hmx_sim_fail_after = -1;
+    if (rc0 != 0 || rc1 != 0 || rc2 != 0) {
+        fprintf(stderr, "FAIL: hc_mix rc hvx=%d hmx=%d fb=%d\n", rc0, rc1, rc2);
+        exit(1);
+    }
+    float inv_hc = 1.0f / (float)hc;
+    for (uint32_t t = 0u; t < batch; t++) {
+        for (uint32_t s = 0u; s < hc; s++) {
+            const float *ht = h_in + (size_t)t * hc_hs + (size_t)s * hs;
+            const float *nws = nw + (size_t)s * hs;
+            float *nt = hc_norm_ref + (size_t)t * hc_hs + (size_t)s * hs;
+            double ss = 0.0;
+            for (uint32_t i = 0u; i < hs; i++) ss += (double)ht[i] * ht[i];
+            float scale = 1.0f / sqrtf((float)(ss / hs) + 1e-6f);
+            for (uint32_t i = 0u; i < hs; i++) nt[i] = ht[i] * scale * nws[i];
+        }
+    }
+    vp_ref_q4_gemm(slab + down_qs_off, dsc, hc_norm_ref, down_rows, hc_hs, batch, down_ref);
+    for (uint32_t t = 0u; t < batch; t++) {
+        for (uint32_t i = 0u; i < lr; i++) {
+            float x = down_ref[t * down_rows + i] * inv_hc;
+            down_act_ref[t * lr + i] = x / (1.0f + expf(-x));
+        }
+    }
+    vp_ref_q4_gemm(slab + up_qs_off, usc, down_act_ref, hc_hs, lr, batch, up_ref);
+    for (uint32_t t = 0u; t < batch; t++) {
+        for (uint32_t i = 0u; i < hs; i++) {
+            double acc = 0.0;
+            for (uint32_t s = 0u; s < hc; s++) {
+                float u = up_ref[t * hc_hs + s * hs + i];
+                float g = 1.0f / (1.0f + expf(-u));
+                acc += (double)hc_norm_ref[t * hc_hs + s * hs + i] * (double)g;
+            }
+            mixed_ref[t * hs + i] = (float)(acc * (double)inv_hc);
+        }
+    }
+    float ma_hv = 0.0f, ma_hm = 0.0f, ma_hh = 0.0f, ma_fb = 0.0f;
+    double r_hvx_ref = vp_rel_rms(mixed_hvx, mixed_ref, batch * hs, &ma_hv);
+    double r_hmx_ref = vp_rel_rms(mixed_hmx, mixed_ref, batch * hs, &ma_hm);
+    double r_hmx_hvx = vp_rel_rms(mixed_hmx, mixed_hvx, batch * hs, &ma_hh);
+    double r_fb_hvx  = vp_rel_rms(mixed_fb,  mixed_hvx, batch * hs, &ma_fb);
+
+    for (uint32_t t = 0u; t < batch; t++) {
+        for (uint32_t e = 0u; e < n_exp; e++) {
+            double a0 = 0.0, a1 = 0.0, a2 = 0.0;
+            for (uint32_t i = 0u; i < hs; i++) {
+                double w = (double)rw[e * hs + i];
+                a0 += w * mixed_ref[t * hs + i];
+                a1 += w * mixed_hvx[t * hs + i];
+                a2 += w * mixed_hmx[t * hs + i];
+            }
+            logits_ref[t * n_exp + e] = (float)a0;
+            logits_hvx[t * n_exp + e] = (float)a1;
+            logits_hmx[t * n_exp + e] = (float)a2;
+        }
+        q4_route_select(logits_ref + t * n_exp, rb, n_exp, top_k, 1u, 1.0f, 1e-20f, &r_ref[t]);
+        q4_route_select(logits_hvx + t * n_exp, rb, n_exp, top_k, 1u, 1.0f, 1e-20f, &r_hvx[t]);
+        q4_route_select(logits_hmx + t * n_exp, rb, n_exp, top_k, 1u, 1.0f, 1e-20f, &r_hmx[t]);
+    }
+    uint32_t ch_hvx_ref = vp_top8_diff(r_hvx, r_ref, batch);
+    uint32_t ch_hmx_ref = vp_top8_diff(r_hmx, r_ref, batch);
+    uint32_t ch_hmx_hvx = vp_top8_diff(r_hmx, r_hvx, batch);
+    printf("HMX_TRUNK_CHECK hc_mix: hvx_vs_ref=%.3e hmx_vs_ref=%.3e hmx_vs_hvx=%.3e fb_vs_hvx=%.3e (max=%.3e)\n",
+           r_hvx_ref, r_hmx_ref, r_hmx_hvx, r_fb_hvx, ma_fb);
+    printf("HMX_ROUTER_TOP8: hvx_vs_ref=%u/256 (%.2f%%) hmx_vs_ref=%u/256 (%.2f%%) hmx_vs_hvx=%u/256 (%.2f%%)\n",
+           ch_hvx_ref, 100.0 * ch_hvx_ref / 256.0,
+           ch_hmx_ref, 100.0 * ch_hmx_ref / 256.0,
+           ch_hmx_hvx, 100.0 * ch_hmx_hvx / 256.0);
+    if (r_hmx_ref > 5e-3 || r_fb_hvx > 1e-5) {
+        fprintf(stderr, "FAIL: HMX parity or fallback exceeded limit (hmx_vs_ref=%.3e fb_vs_hvx=%.3e)\n", r_hmx_ref, r_fb_hvx);
+        exit(1);
+    }
+    munmap(slab, slab_bytes);
+}
+#endif
+
 static void verify_prefill(uint32_t has_udma) {
     (void)has_udma;
     verify_prefill_prof_ctrl();
     verify_prefill_big_batch();
+#if AEGON_HMX_ACTIVE
+    verify_prefill_hmx_trunk();
+#endif
 }
 
 int main(void) {

@@ -160,6 +160,50 @@ _Static_assert(__builtin_offsetof(qwen4_prefill_desc_t, layer) == 60u, "qwen4_pr
 #define Q4P_FLAG_IS_Q3G32         (1u << 9)
 #define Q4P_FLAG_MIXED_DTYPE      (1u << 10)
 #define Q4P_FLAG_SNAP_REPLAY      (1u << 11)
+#define Q4P_FLAG_TRUNK_HMX        (1u << 12)
+
+static inline int q4p_hmx_try_prep_act(
+    uint32_t use_hmx, const float *x_all, uint32_t batch, uint32_t cols
+) {
+#if AEGON_HMX_ACTIVE
+    if (use_hmx && batch >= HMX_PREFILL_MIN_B && hmx_can_handle(32u, cols, batch)) {
+        hmx_prepare_act_f32(x_all, batch, cols);
+        return 1;
+    }
+#else
+    (void)use_hmx; (void)x_all; (void)batch; (void)cols;
+#endif
+    return 0;
+}
+
+static inline int q4p_hmx_try_mat_gemm_b(
+    uint32_t use_hmx, uint32_t dt, uint32_t st, uint32_t had,
+    const uint8_t *qs, const uint8_t *hi, const uint16_t *sc,
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out
+) {
+#if AEGON_HMX_ACTIVE
+    if (use_hmx && had == 0u && batch >= HMX_PREFILL_MIN_B
+        && hmx_mat_eligible(dt, had, rows, cols, batch)) {
+        return dispatch_hmx_mat_gemm_b(dt, qs, hi, sc, rows, cols, batch, out, st);
+    }
+#else
+    (void)use_hmx; (void)dt; (void)st; (void)had;
+    (void)qs; (void)hi; (void)sc; (void)rows; (void)cols; (void)batch; (void)out;
+#endif
+    return 0;
+}
+
+static inline void q4p_silu_mul_f32(float *dst, const float *up, uint32_t n) {
+    uint32_t nv = n >> 5;
+    HVX_Vector *dv = (HVX_Vector *)dst;
+    const HVX_Vector *uv = (const HVX_Vector *)up;
+    for (uint32_t v = 0u; v < nv; v++) {
+        dv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(dv[v]), uv[v]));
+    }
+    for (uint32_t i = nv << 5; i < n; i++) {
+        dst[i] = dsp_silu_fast(dst[i]) * up[i];
+    }
+}
 
 typedef struct {
     uint32_t state_dsp_va;
@@ -407,6 +451,7 @@ static int q4p_hc_mix_batch(
     uint32_t up_qs_off, uint32_t up_sc_off,
     uint32_t batch, uint32_t hs, uint32_t hc, uint32_t lr, float eps,
     size_t scratch_off,
+    uint32_t use_hmx,
     float *mixed_out_b, float *inj_out_b
 ) {
     uint32_t hc_hs = hc * hs;
@@ -414,10 +459,11 @@ static int q4p_hc_mix_batch(
     const float *nw = (const float *)(slab + norm_off);
 
     size_t off = scratch_off;
-    float *hc_norm_b  = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hc_hs * 4u);
-    float *down_b     = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * (lr + hc) * 4u);
-    float *down_act_b = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * lr * 4u);
-    float *up_b       = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hc_hs * 4u);
+    float *hc_norm_b   = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hc_hs * 4u);
+    float *down_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * (lr + hc) * 4u);
+    float *down_act_b  = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * lr * 4u);
+    float *up_b        = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hc_hs * 4u);
+    float *down_tail_b = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hc * 4u);
     if (off > sizeof(g_prefill_l2)) return -3;
 
     q4p_prof_begin();
@@ -430,32 +476,77 @@ static int q4p_hc_mix_batch(
     }
     q4p_prof_mark(Q4PT_HC_NORM);
 
-    q4p_dispatch_quant_xb(hc_norm_b, batch, hc_hs);
-    q4p_dispatch_q4_gemm_b(
-        slab + down_qs_off, (const uint16_t *)(slab + down_sc_off),
-        lr + hc, hc_hs, batch, down_b
-    );
+    uint32_t down_hmx_ok = 0u;
+    if (use_hmx && lr >= 32u && (lr & 31u) == 0u) {
+        if (q4p_hmx_try_prep_act(use_hmx, hc_norm_b, batch, hc_hs)) {
+            if (q4p_hmx_try_mat_gemm_b(
+                use_hmx, MAT_DTYPE_Q4_G32, 0u, 0u,
+                slab + down_qs_off, NULL, (const uint16_t *)(slab + down_sc_off),
+                lr, hc_hs, batch, down_b
+            )) {
+                q4p_dispatch_quant_xb(hc_norm_b, batch, hc_hs);
+                q4p_dispatch_q4_gemm_b(
+                    slab + down_qs_off + (size_t)lr * (hc_hs >> 1),
+                    (const uint16_t *)(slab + down_sc_off) + (size_t)lr * (hc_hs >> 5),
+                    hc, hc_hs, batch, down_tail_b
+                );
+                down_hmx_ok = 1u;
+            }
+        }
+    }
+    if (!down_hmx_ok) {
+        q4p_dispatch_quant_xb(hc_norm_b, batch, hc_hs);
+        q4p_dispatch_q4_gemm_b(
+            slab + down_qs_off, (const uint16_t *)(slab + down_sc_off),
+            lr + hc, hc_hs, batch, down_b
+        );
+    }
     q4p_prof_mark(Q4PT_HC_DOWN);
 
-    uint32_t down_stride = lr + hc;
-    for (uint32_t t = 0; t < batch; t++) {
-        const float *dt = down_b + (size_t)t * down_stride;
-        float *da = down_act_b + (size_t)t * lr;
-        float *inj = inj_out_b + (size_t)t * hc;
-        for (uint32_t i = 0; i < lr; i++) {
-            da[i] = dsp_silu_fast(dt[i] * inv_hc);
+    if (down_hmx_ok) {
+        for (uint32_t t = 0; t < batch; t++) {
+            const float *dt = down_b + (size_t)t * lr;
+            const float *tt = down_tail_b + (size_t)t * hc;
+            float *da = down_act_b + (size_t)t * lr;
+            float *inj = inj_out_b + (size_t)t * hc;
+            for (uint32_t i = 0; i < lr; i++) {
+                da[i] = dsp_silu_fast(dt[i] * inv_hc);
+            }
+            for (uint32_t s = 0; s < hc; s++) {
+                inj[s] = 2.0f * dsp_sigmoid_fast(tt[s] * inv_hc);
+            }
         }
-        for (uint32_t s = 0; s < hc; s++) {
-            inj[s] = 2.0f * dsp_sigmoid_fast(dt[lr + s] * inv_hc);
+    } else {
+        uint32_t down_stride = lr + hc;
+        for (uint32_t t = 0; t < batch; t++) {
+            const float *dt = down_b + (size_t)t * down_stride;
+            float *da = down_act_b + (size_t)t * lr;
+            float *inj = inj_out_b + (size_t)t * hc;
+            for (uint32_t i = 0; i < lr; i++) {
+                da[i] = dsp_silu_fast(dt[i] * inv_hc);
+            }
+            for (uint32_t s = 0; s < hc; s++) {
+                inj[s] = 2.0f * dsp_sigmoid_fast(dt[lr + s] * inv_hc);
+            }
         }
     }
     q4p_prof_mark(Q4PT_HC_MIX);
 
-    q4p_dispatch_quant_xb(down_act_b, batch, lr);
-    q4p_dispatch_q4_gemm_b(
-        slab + up_qs_off, (const uint16_t *)(slab + up_sc_off),
-        hc_hs, lr, batch, up_b
-    );
+    uint32_t up_hmx_ok = 0u;
+    if (use_hmx && q4p_hmx_try_prep_act(use_hmx, down_act_b, batch, lr)) {
+        up_hmx_ok = (uint32_t)q4p_hmx_try_mat_gemm_b(
+            use_hmx, MAT_DTYPE_Q4_G32, 0u, 0u,
+            slab + up_qs_off, NULL, (const uint16_t *)(slab + up_sc_off),
+            hc_hs, lr, batch, up_b
+        );
+    }
+    if (!up_hmx_ok) {
+        q4p_dispatch_quant_xb(down_act_b, batch, lr);
+        q4p_dispatch_q4_gemm_b(
+            slab + up_qs_off, (const uint16_t *)(slab + up_sc_off),
+            hc_hs, lr, batch, up_b
+        );
+    }
     q4p_prof_mark(Q4PT_HC_UP);
 
     dispatch_hc_sigmoid_mix_b(up_b, hc_norm_b, mixed_out_b, hs, hc, batch, inv_hc);
@@ -502,6 +593,7 @@ static int q4p_run_trunk_batch_into(
     uint32_t sig_bias_router = (lflags & Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS) != 0u;
     uint32_t no_shexp_gate = (lflags & Q4_LAYER_FLAG_NO_SHEXP_GATE) != 0u;
     uint32_t is_shortconv = (lflags & Q4_LAYER_FLAG_SHORTCONV) != 0u;
+    uint32_t use_hmx = (D->flags & Q4P_FLAG_TRUNK_HMX) != 0u;
     g_q4_cur_layer_idx = L->layer_idx;
     g_q4_cur_std_res = std_res;
     float eps = L->rms_norm_eps;
@@ -552,6 +644,7 @@ static int q4p_run_trunk_batch_into(
         L->hc_attn_up_qs_off, L->hc_attn_up_sc_off,
         batch, hs, hc, lr, eps,
         scratch_off,
+        use_hmx,
         mixed_in_b, attn_inj_b
     ) != 0) {
         return -3;
@@ -630,12 +723,23 @@ static int q4p_run_trunk_batch_into(
         sublayer_b        = (float *)(g_prefill_l2 + sub_off);
 
         uint32_t in_dt = mat_dtype_at(md, 0u);
-        dispatch_quant_xb_ex(mixed_in_b, batch, hs, qmask_for_dtype(in_dt), had_at(hp, 0u));
-        dispatch_mat_gemm_b(
-            in_dt,
-            slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
-            qkv_dim + inner, hs, batch, qkv_gate_b
-        );
+        uint32_t in_had = had_at(hp, 0u);
+        uint32_t qkv_hmx_ok = 0u;
+        if (use_hmx && in_had == 0u && q4p_hmx_try_prep_act(use_hmx, mixed_in_b, batch, hs)) {
+            qkv_hmx_ok = (uint32_t)q4p_hmx_try_mat_gemm_b(
+                use_hmx, in_dt, 0u, in_had,
+                slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
+                qkv_dim + inner, hs, batch, qkv_gate_b
+            );
+        }
+        if (!qkv_hmx_ok) {
+            dispatch_quant_xb_ex(mixed_in_b, batch, hs, qmask_for_dtype(in_dt), in_had);
+            dispatch_mat_gemm_b(
+                in_dt,
+                slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
+                qkv_dim + inner, hs, batch, qkv_gate_b
+            );
+        }
         q4p_prof_mark(Q4PT_QKV);
 
         const float *ba_f32 = (const float *)(slab + L->beta_alpha_f32_off);
@@ -722,12 +826,23 @@ static int q4p_run_trunk_batch_into(
         q4p_prof_mark(Q4PT_DELTANET);
 
         uint32_t out_dt = mat_dtype_at(md, 3u);
-        dispatch_quant_xb_ex(attn_b, batch, inner, qmask_for_dtype(out_dt), had_at(hp, 1u));
-        dispatch_mat_gemm_b(
-            out_dt,
-            slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
-            hs, inner, batch, sublayer_b
-        );
+        uint32_t out_had = had_at(hp, 1u);
+        uint32_t ssm_out_hmx_ok = 0u;
+        if (use_hmx && out_had == 0u && q4p_hmx_try_prep_act(use_hmx, attn_b, batch, inner)) {
+            ssm_out_hmx_ok = (uint32_t)q4p_hmx_try_mat_gemm_b(
+                use_hmx, out_dt, 0u, out_had,
+                slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
+                hs, inner, batch, sublayer_b
+            );
+        }
+        if (!ssm_out_hmx_ok) {
+            dispatch_quant_xb_ex(attn_b, batch, inner, qmask_for_dtype(out_dt), out_had);
+            dispatch_mat_gemm_b(
+                out_dt,
+                slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
+                hs, inner, batch, sublayer_b
+            );
+        }
         q4p_prof_mark(Q4PT_SSM_OUT);
     } else {
         size_t q_gate_bytes = gated_attn ? q4p_align128((size_t)batch * q_dim * 2u * 4u) : 0u;
@@ -765,11 +880,24 @@ static int q4p_run_trunk_batch_into(
         uint32_t q_dt = mat_dtype_at(md, 0u), q_st = mat_is_striped(md, 0u);
         uint32_t k_dt = mat_dtype_at(md, 1u), k_st = mat_is_striped(md, 1u);
         uint32_t v_dt = mat_dtype_at(md, 2u), v_st = mat_is_striped(md, 2u);
+        uint32_t in_had = had_at(hp, 0u);
         uint32_t in_qmask = qmask_for_mat(q_dt, q_st) | qmask_for_mat(k_dt, k_st) | qmask_for_mat(v_dt, v_st);
-        dispatch_quant_xb_ex(mixed_in_b, batch, hs, in_qmask, had_at(hp, 0u));
-        dispatch_mat_gemm_b_ex(q_dt, q_st, slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), gated_attn ? (q_dim * 2u) : q_dim, hs, batch, gated_attn ? q_gate_b : q_buf_b);
-        dispatch_mat_gemm_b_ex(k_dt, k_st, slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, batch, k_b);
-        dispatch_mat_gemm_b_ex(v_dt, v_st, slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, batch, v_b);
+        uint32_t q_rows = gated_attn ? (q_dim * 2u) : q_dim;
+        float *q_dst_p = gated_attn ? q_gate_b : q_buf_b;
+        uint32_t hvx_q_ready = 0u;
+        uint32_t act_prepped = (use_hmx && in_had == 0u) ? (uint32_t)q4p_hmx_try_prep_act(use_hmx, mixed_in_b, batch, hs) : 0u;
+        if (!act_prepped || !q4p_hmx_try_mat_gemm_b(use_hmx, q_dt, q_st, in_had, slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), q_rows, hs, batch, q_dst_p)) {
+            if (!hvx_q_ready) { dispatch_quant_xb_ex(mixed_in_b, batch, hs, in_qmask, in_had); hvx_q_ready = 1u; }
+            dispatch_mat_gemm_b_ex(q_dt, q_st, slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), q_rows, hs, batch, q_dst_p);
+        }
+        if (!act_prepped || !q4p_hmx_try_mat_gemm_b(use_hmx, k_dt, k_st, in_had, slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, batch, k_b)) {
+            if (!hvx_q_ready) { dispatch_quant_xb_ex(mixed_in_b, batch, hs, in_qmask, in_had); hvx_q_ready = 1u; }
+            dispatch_mat_gemm_b_ex(k_dt, k_st, slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, batch, k_b);
+        }
+        if (!act_prepped || !q4p_hmx_try_mat_gemm_b(use_hmx, v_dt, v_st, in_had, slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, batch, v_b)) {
+            if (!hvx_q_ready) { dispatch_quant_xb_ex(mixed_in_b, batch, hs, in_qmask, in_had); hvx_q_ready = 1u; }
+            dispatch_mat_gemm_b_ex(v_dt, v_st, slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, batch, v_b);
+        }
         q4p_prof_mark(Q4PT_ATTN_QKV);
 
         float *kv_k_base = (float *)(state_buf + L->kv_k_off);
@@ -826,8 +954,19 @@ static int q4p_run_trunk_batch_into(
         q4p_prof_mark(Q4PT_ATTN);
 
         uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
-        dispatch_quant_xb_ex(attn_b, batch, q_dim, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
-        dispatch_mat_gemm_b_ex(out_dt, out_st, slab + L->o_qs_off, slab + L->o_hi_off, (const uint16_t *)(slab + L->o_sc_off), hs, q_dim, batch, sublayer_b);
+        uint32_t out_had = had_at(hp, 1u);
+        uint32_t attn_out_hmx_ok = 0u;
+        if (use_hmx && out_had == 0u && q4p_hmx_try_prep_act(use_hmx, attn_b, batch, q_dim)) {
+            attn_out_hmx_ok = (uint32_t)q4p_hmx_try_mat_gemm_b(
+                use_hmx, out_dt, out_st, out_had,
+                slab + L->o_qs_off, slab + L->o_hi_off, (const uint16_t *)(slab + L->o_sc_off),
+                hs, q_dim, batch, sublayer_b
+            );
+        }
+        if (!attn_out_hmx_ok) {
+            dispatch_quant_xb_ex(attn_b, batch, q_dim, qmask_for_mat(out_dt, out_st), out_had);
+            dispatch_mat_gemm_b_ex(out_dt, out_st, slab + L->o_qs_off, slab + L->o_hi_off, (const uint16_t *)(slab + L->o_sc_off), hs, q_dim, batch, sublayer_b);
+        }
         q4p_prof_mark(Q4PT_ATTN_OUT);
     }
 
@@ -869,6 +1008,7 @@ static int q4p_run_trunk_batch_into(
         L->hc_ffn_up_qs_off, L->hc_ffn_up_sc_off,
         batch, hs, hc, lr, eps,
         scratch_off,
+        use_hmx,
         mixed_in_b, ffn_inj_b
     ) != 0) {
         return -3;
@@ -959,27 +1099,61 @@ static int q4p_run_trunk_batch_into(
             uint32_t sg_dt = mat_dtype_at(md, 4u), sg_st = mat_is_striped(md, 4u);
             uint32_t su_dt = mat_dtype_at(md, 5u), su_st = mat_is_striped(md, 5u);
             uint32_t sd_dt = mat_dtype_at(md, 6u), sd_st = mat_is_striped(md, 6u);
-            dispatch_quant_xb_ex(
-                mixed_in_b, batch, hs,
-                qmask_for_mat(sg_dt, sg_st) | qmask_for_mat(su_dt, su_st),
-                had_at(hp, 2u)
-            );
-            dispatch_mat_gemm_b_ex(
-                sg_dt, sg_st,
+            uint32_t s_in_had = had_at(hp, 2u);
+            uint32_t sd_had = had_at(hp, 3u);
+            uint32_t s_in_qmask = qmask_for_mat(sg_dt, sg_st) | qmask_for_mat(su_dt, su_st);
+            uint32_t hvx_s_ready = 0u;
+            uint32_t act_prepped = (use_hmx && s_in_had == 0u) ? (uint32_t)q4p_hmx_try_prep_act(use_hmx, mixed_in_b, batch, hs) : 0u;
+            if (!act_prepped || !q4p_hmx_try_mat_gemm_b(
+                use_hmx, sg_dt, sg_st, s_in_had,
                 slab + L->shexp_gate_qs_off, slab + L->shexp_gate_hi_off, (const uint16_t *)(slab + L->shexp_gate_sc_off),
                 L->shexp_inter, hs, batch, shexp_gate_b
-            );
-            dispatch_mat_gemm_b_ex(
-                su_dt, su_st,
+            )) {
+                if (!hvx_s_ready) { dispatch_quant_xb_ex(mixed_in_b, batch, hs, s_in_qmask, s_in_had); hvx_s_ready = 1u; }
+                dispatch_mat_gemm_b_ex(
+                    sg_dt, sg_st,
+                    slab + L->shexp_gate_qs_off, slab + L->shexp_gate_hi_off, (const uint16_t *)(slab + L->shexp_gate_sc_off),
+                    L->shexp_inter, hs, batch, shexp_gate_b
+                );
+            }
+            if (!act_prepped || !q4p_hmx_try_mat_gemm_b(
+                use_hmx, su_dt, su_st, s_in_had,
                 slab + L->shexp_up_qs_off, slab + L->shexp_up_hi_off, (const uint16_t *)(slab + L->shexp_up_sc_off),
                 L->shexp_inter, hs, batch, shexp_up_b
-            );
-            dispatch_glu_quant_xb_ex_st(shexp_gate_b, shexp_up_b, batch, L->shexp_inter, 1u, sd_dt, had_at(hp, 3u), sd_st);
-            dispatch_mat_gemm_b_ex(
-                sd_dt, sd_st,
-                slab + L->shexp_down_qs_off, slab + L->shexp_down_hi_off, (const uint16_t *)(slab + L->shexp_down_sc_off),
-                hs, L->shexp_inter, batch, shexp_out_b
-            );
+            )) {
+                if (!hvx_s_ready) { dispatch_quant_xb_ex(mixed_in_b, batch, hs, s_in_qmask, s_in_had); hvx_s_ready = 1u; }
+                dispatch_mat_gemm_b_ex(
+                    su_dt, su_st,
+                    slab + L->shexp_up_qs_off, slab + L->shexp_up_hi_off, (const uint16_t *)(slab + L->shexp_up_sc_off),
+                    L->shexp_inter, hs, batch, shexp_up_b
+                );
+            }
+            uint32_t sd_hmx_ok = 0u;
+            if (use_hmx && sd_had == 0u && batch >= HMX_PREFILL_MIN_B) {
+                q4p_silu_mul_f32(shexp_gate_b, shexp_up_b, batch * L->shexp_inter);
+                if (q4p_hmx_try_prep_act(use_hmx, shexp_gate_b, batch, L->shexp_inter)) {
+                    sd_hmx_ok = (uint32_t)q4p_hmx_try_mat_gemm_b(
+                        use_hmx, sd_dt, sd_st, sd_had,
+                        slab + L->shexp_down_qs_off, slab + L->shexp_down_hi_off, (const uint16_t *)(slab + L->shexp_down_sc_off),
+                        hs, L->shexp_inter, batch, shexp_out_b
+                    );
+                }
+                if (!sd_hmx_ok) {
+                    dispatch_quant_xb_ex(shexp_gate_b, batch, L->shexp_inter, qmask_for_mat(sd_dt, sd_st), sd_had);
+                    dispatch_mat_gemm_b_ex(
+                        sd_dt, sd_st,
+                        slab + L->shexp_down_qs_off, slab + L->shexp_down_hi_off, (const uint16_t *)(slab + L->shexp_down_sc_off),
+                        hs, L->shexp_inter, batch, shexp_out_b
+                    );
+                }
+            } else {
+                dispatch_glu_quant_xb_ex_st(shexp_gate_b, shexp_up_b, batch, L->shexp_inter, 1u, sd_dt, sd_had, sd_st);
+                dispatch_mat_gemm_b_ex(
+                    sd_dt, sd_st,
+                    slab + L->shexp_down_qs_off, slab + L->shexp_down_hi_off, (const uint16_t *)(slab + L->shexp_down_sc_off),
+                    hs, L->shexp_inter, batch, shexp_out_b
+                );
+            }
         }
 
         if (!no_shexp_gate) {

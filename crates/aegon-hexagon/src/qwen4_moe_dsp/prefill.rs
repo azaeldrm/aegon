@@ -379,6 +379,11 @@ impl Qwen4MoeHexagonSession {
         };
         let mut all_groups: Vec<Qwen4ExpGroup> = Vec::new();
 
+        let trunk_hmx_flag = if !capture_snaps && qwen4_trunk_hmx_enabled() {
+            Q4P_FLAG_TRUNK_HMX
+        } else {
+            0u32
+        };
         let t_embd = prof_on.then(Instant::now);
         let mut ngram = self.start_ngram_prep(chunk_toks);
 
@@ -407,7 +412,6 @@ impl Qwen4MoeHexagonSession {
         for l in 0..cfg.num_hidden_layers {
             let has_ple = model.ple_weights[l].is_some();
             let load_h_in = (l == 0) || has_ple;
-            let mut replay_pre_ov = 0u64;
             if replay_on {
                 let t_sv = Instant::now();
                 if !load_h_in {
@@ -416,8 +420,7 @@ impl Qwen4MoeHexagonSession {
                 if cfg.is_recurrent(l) {
                     self.prefill_save_layer_dn(model, l, &mut saved_dn_in)?;
                 }
-                replay_pre_ov = t_sv.elapsed().as_nanos() as u64;
-                prof.replay_overhead_ns += replay_pre_ov;
+                prof.replay_overhead_ns += t_sv.elapsed().as_nanos() as u64;
             }
             if !trunk_already_run {
                 if let Some(ple_w) = &model.ple_weights[l] {
@@ -496,7 +499,8 @@ impl Qwen4MoeHexagonSession {
                         sdesc.pos = (pos0 + sub_off) as u32;
                         let trunk_flags = (if load_h_in { 1u32 } else { 0u32 })
                             | (if want_la { 2u32 } else { 0u32 })
-                            | big_dtype_flag;
+                            | big_dtype_flag
+                            | trunk_hmx_flag;
                         let trunk_desc = Qwen4PrefillDesc {
                             op_code: 3,
                             batch: sub_b as u32,
@@ -600,7 +604,8 @@ impl Qwen4MoeHexagonSession {
                 } else {
                     let trunk_flags = (if load_h_in { 1u32 } else { 0u32 })
                         | (if want_la { 2u32 } else { 0u32 })
-                        | (if use_dn_snap { Q4P_FLAG_SNAP_REPLAY } else { 0u32 });
+                        | (if use_dn_snap { Q4P_FLAG_SNAP_REPLAY } else { 0u32 })
+                        | trunk_hmx_flag;
 
                     let trunk_desc = Qwen4PrefillDesc {
                         op_code: 0,
@@ -725,7 +730,6 @@ impl Qwen4MoeHexagonSession {
                 }
                 have_la_mixed = want_la;
             }
-            let _ = replay_pre_ov;
 
             let en = &model.expert_names[l];
             let slot_stride = self.expert_cache.slot_stride();
@@ -853,7 +857,7 @@ impl Qwen4MoeHexagonSession {
                 }
                 if fuse_next {
                     let nl = l + 1;
-                    desc.flags |= 16u32 | if want_next_la { 32u32 } else { 0u32 };
+                    desc.flags |= 16u32 | (if want_next_la { 32u32 } else { 0u32 }) | trunk_hmx_flag;
                     let mut nldesc = model.layer_descs[nl];
                     nldesc.pos = pos0 as u32;
                     nldesc.state_dsp_va = self.state_dsp_va as u32;
@@ -1114,7 +1118,7 @@ impl Qwen4MoeHexagonSession {
                         let w_trunk_desc = Qwen4PrefillDesc {
                             op_code: 3,
                             batch: sub_b as u32,
-                            flags: big_dtype_flag,
+                            flags: big_dtype_flag | trunk_hmx_flag,
                             hs: hs as u32,
                             hc: hc as u32,
                             inter: cfg.moe_intermediate_size as u32,
@@ -1171,7 +1175,7 @@ impl Qwen4MoeHexagonSession {
                     let w_trunk_desc = Qwen4PrefillDesc {
                         op_code: 0,
                         batch: batch as u32,
-                        flags: 0,
+                        flags: trunk_hmx_flag,
                         hs: hs as u32,
                         hc: hc as u32,
                         inter: cfg.moe_intermediate_size as u32,
