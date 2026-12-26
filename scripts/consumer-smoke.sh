@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${SCRIPT_DIR}/lib/cli.sh"
 
 EXPO_TEMPLATE="${AEGON_SMOKE_EXPO_TEMPLATE:-blank-typescript@sdk-58}"
 
@@ -112,7 +113,7 @@ done
 [[ -n "${VERSION}" ]] || { echo "error: --version is required" >&2; usage >&2; exit 2; }
 [[ -n "${RELEASE_DIR}" ]] || { echo "error: --release-dir is required" >&2; usage >&2; exit 2; }
 
-if [[ "${VERSION}" == *"/"* ]] || [[ "${VERSION}" == *".."* ]] || [[ "${VERSION}" =~ [[:space:]] ]]; then
+if ! is_safe_version "${VERSION}"; then
   echo "error: invalid --version '${VERSION}'" >&2
   exit 2
 fi
@@ -136,10 +137,7 @@ case_selected() {
   return 1
 }
 
-ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-if [[ -z "${ANDROID_SDK}" && -d "${HOME}/Android/Sdk" ]]; then
-  ANDROID_SDK="${HOME}/Android/Sdk"
-fi
+ANDROID_SDK="$(resolve_android_home)"
 if [[ -z "${ANDROID_SDK}" || ! -d "${ANDROID_SDK}" ]]; then
   echo "error: Android SDK not found; set ANDROID_HOME" >&2
   exit 1
@@ -182,7 +180,7 @@ GIT_TOP="$(git -C "${REPO_ROOT}" rev-parse --show-toplevel 2>/dev/null || echo "
 GIT_TOP="$(cd "${GIT_TOP}" && pwd -P)"
 
 if [[ -n "${WORK_ARG}" ]]; then
-  WORK_DIR="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${WORK_ARG}")"
+  WORK_DIR="$(python3 -B -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${WORK_ARG}")"
   case "${WORK_DIR}" in
     "/"|"/tmp"|"/var/tmp"|"${HOME}")
       echo "error: refusing unsafe --work directory: ${WORK_DIR}" >&2
@@ -229,7 +227,7 @@ EOF
   chmod +x "${NO_RUST_BIN}/${tool}"
 done
 
-SANITIZED_PATH="$(python3 - "${PATH}" "${NO_RUST_BIN}" <<'PY'
+SANITIZED_PATH="$(python3 -B - "${PATH}" "${NO_RUST_BIN}" <<'PY'
 import os, sys
 parts = [p for p in sys.argv[1].split(os.pathsep) if p and ".cargo" not in p and ".toolchain" not in p]
 print(os.pathsep.join([sys.argv[2]] + parts))
@@ -304,12 +302,14 @@ verify_apk_contents() {
   local apk_path="$2"
   local require_dsp_sha="$3"
 
-  python3 - "${case_name}" "${apk_path}" "${require_dsp_sha}" <<'PY'
+  PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 -B - "${case_name}" "${apk_path}" "${require_dsp_sha}" <<'PY'
 import hashlib
 import re
 import struct
 import sys
 import zipfile
+
+from lib.elf import find_build_path_leaks, parse_elf64_dt_needed, parse_elf64_pt_loads
 
 case_name, apk_path, req_sha = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 errors: list[str] = []
@@ -326,39 +326,6 @@ FORBIDDEN = [
     re.compile(r"qualcomm", re.IGNORECASE),
 ]
 
-BUILD_PATH_RE = re.compile(
-    rb"(/(?:srv|home|Users|root|github/workspace)/[^\x00-\x1f\"'\s<>]{1,120}"
-    rb"|(?<!/data/local)(?<!/var)/tmp/[^\x00-\x1f\"'\s<>]{1,120})"
-)
-
-
-def parse_elf64_needed(elf: bytes) -> list[str]:
-    e_shoff = struct.unpack_from("<Q", elf, 40)[0]
-    e_shentsize, e_shnum = struct.unpack_from("<HH", elf, 58)
-    dyn_sec = None
-    for idx in range(e_shnum):
-        off = e_shoff + idx * e_shentsize
-        sh_type = struct.unpack_from("<I", elf, off + 4)[0]
-        if sh_type == 6:  # SHT_DYNAMIC
-            sh_offset, sh_size, sh_link = struct.unpack_from("<QQI", elf, off + 24)
-            dyn_sec = (sh_offset, sh_size, sh_link)
-            break
-    if not dyn_sec:
-        return []
-    dyn_off, dyn_sz, str_idx = dyn_sec
-    str_hdr = e_shoff + str_idx * e_shentsize
-    str_off, str_sz = struct.unpack_from("<QQ", elf, str_hdr + 24)
-    dynstr = elf[str_off:str_off + str_sz]
-    needed = []
-    for pos in range(dyn_off, dyn_off + dyn_sz, 16):
-        d_tag, d_val = struct.unpack_from("<qQ", elf, pos)
-        if d_tag == 0:
-            break
-        if d_tag == 1:
-            end = dynstr.find(b"\x00", d_val)
-            needed.append(dynstr[d_val:end].decode("utf-8", errors="replace"))
-    return needed
-
 
 def check_elf64(entry: str, data: bytes, exp_machine: int, check_jni_deps: bool) -> None:
     if len(data) < 64 or data[:4] != b"\x7fELF":
@@ -371,23 +338,18 @@ def check_elf64(entry: str, data: bytes, exp_machine: int, check_jni_deps: bool)
     if e_machine != exp_machine:
         errors.append(f"{entry}: expected e_machine={exp_machine}, got {e_machine}")
         return
-    e_phoff = struct.unpack_from("<Q", data, 32)[0]
-    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
-    loads = 0
-    for i in range(e_phnum):
-        off = e_phoff + i * e_phentsize
-        if struct.unpack_from("<I", data, off)[0] == 1:
-            loads += 1
-            p_align = struct.unpack_from("<Q", data, off + 48)[0]
+    aligns = parse_elf64_pt_loads(data)
+    if not aligns:
+        errors.append(f"{entry}: no PT_LOAD segments")
+    else:
+        for i, p_align in enumerate(aligns):
             if p_align < 16384:
                 errors.append(f"{entry}: PT_LOAD {i} p_align={p_align} < 16384")
-    if loads == 0:
-        errors.append(f"{entry}: no PT_LOAD segments")
-    m = BUILD_PATH_RE.search(data)
-    if m:
-        errors.append(f"{entry}: build-machine path leak: {m.group(1).decode('utf-8', errors='replace')!r}")
+    leaks = find_build_path_leaks(data, limit=1)
+    if leaks:
+        errors.append(f"{entry}: build-machine path leak: {leaks[0]!r}")
     if check_jni_deps:
-        needed = parse_elf64_needed(data)
+        needed = parse_elf64_dt_needed(data)
         if "libaegon.so" not in needed:
             errors.append(f"{entry}: DT_NEEDED missing bare 'libaegon.so' (got {needed})")
         for dep in needed:
@@ -462,7 +424,7 @@ run_case_maven() {
     return 1
   fi
 
-  python3 - "${REPO_ROOT}/android/aegon-sdk/consumer-smoke" "${smoke_dir}" <<'PY' || return 1
+  python3 -B - "${REPO_ROOT}/android/aegon-sdk/consumer-smoke" "${smoke_dir}" <<'PY' || return 1
 import os, shutil, sys
 src_root, dst_root = sys.argv[1], sys.argv[2]
 skip = {"build", ".gradle", ".kotlin", ".cxx"}

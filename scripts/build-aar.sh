@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPTS_DIR}/.." && pwd)"
+source "${SCRIPTS_DIR}/lib/cli.sh"
 SDK_DIR="${ROOT_DIR}/android/aegon-sdk"
 MODULE_DIR="${SDK_DIR}/aegon-android"
 
@@ -70,9 +72,7 @@ if [[ -z "${VERSION}" ]]; then
   echo "ERROR: Could not determine SDK version from --version or gradle.properties" >&2
   exit 1
 fi
-if [[ "${VERSION}" =~ ^v[0-9] ]]; then
-  VERSION="${VERSION#v}"
-fi
+VERSION="$(strip_v_prefix "${VERSION}")"
 
 if [[ -z "${OUT_DIR}" ]]; then
   OUT_DIR="${DIST_DIR}/aar"
@@ -104,12 +104,12 @@ fi
 
 DSP_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so"
 DSP_SHA_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so.sha256"
-EXPECTED_DSP_SHA="$(awk 'NR==1 { print tolower($1) }' "${DSP_SHA_SRC}")"
+EXPECTED_DSP_SHA="$(read_sha256_sidecar "${DSP_SHA_SRC}")"
 if [[ ! "${EXPECTED_DSP_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
   echo "ERROR: Malformed SHA-256 sidecar in ${DSP_SHA_SRC}: $(cat "${DSP_SHA_SRC}")" >&2
   exit 1
 fi
-ACTUAL_DSP_SHA="$(sha256sum "${DSP_SRC}" | awk '{ print tolower($1) }')"
+ACTUAL_DSP_SHA="$(sha256_of_file "${DSP_SRC}")"
 if [[ "${ACTUAL_DSP_SHA}" != "${EXPECTED_DSP_SHA}" ]]; then
   echo "ERROR: DSP skeleton SHA-256 mismatch for ${DSP_SRC}: expected ${EXPECTED_DSP_SHA} from ${DSP_SHA_SRC}, got ${ACTUAL_DSP_SHA}" >&2
   exit 1
@@ -143,10 +143,9 @@ ls -lh \
   "${PREBUILT_INC_DIR}/aegon.h"
 
 if [[ -z "${ANDROID_HOME:-}" ]]; then
-  if [[ -n "${ANDROID_SDK_ROOT:-}" ]]; then
-    export ANDROID_HOME="${ANDROID_SDK_ROOT}"
-  elif [[ -d "${HOME}/Android/Sdk" ]]; then
-    export ANDROID_HOME="${HOME}/Android/Sdk"
+  RESOLVED_ANDROID_HOME="$(resolve_android_home)"
+  if [[ -n "${RESOLVED_ANDROID_HOME}" ]]; then
+    export ANDROID_HOME="${RESOLVED_ANDROID_HOME}"
   fi
 fi
 
