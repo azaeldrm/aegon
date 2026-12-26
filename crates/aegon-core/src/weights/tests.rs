@@ -1,0 +1,583 @@
+use super::*;
+use crate::format::AegonWriter;
+use crate::quant::{quantize_matrix_q3_g32, quantize_matrix_q4_g32};
+
+#[test]
+fn aegon_q3_g32_weight_source_roundtrip() {
+    let rows = 16usize;
+    let cols = 512usize;
+    let w: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i as f32 * 0.17).sin()) * 0.6)
+        .collect();
+    let q3_bytes = quantize_matrix_q3_g32(&w, rows, cols);
+    let q4_bytes = quantize_matrix_q4_g32(&w, rows, cols);
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_q3_roundtrip_test_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::Gemma4Text, b"{}", b"").unwrap();
+        wr.add_tensor("l1.gate", DType::Q3G32, &[rows as u64, cols as u64], &q3_bytes)
+            .unwrap();
+        wr.add_tensor("l0.gate", DType::Q4G32, &[rows as u64, cols as u64], &q4_bytes)
+            .unwrap();
+        wr.finish().unwrap();
+    }
+
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert!(ws.is_q3_g32("l1.gate"));
+    assert!(!ws.is_q3_g32("l0.gate"));
+    assert!(!ws.is_q3_g32("missing"));
+
+    assert!(matches!(
+        ws.matrix("l1.gate").unwrap(),
+        TensorView::AegonQ3Soa { rows: 16, cols: 512, .. }
+    ));
+    assert_eq!(ws.q3_soa_size_bytes("l1.gate").unwrap(), q3_bytes.len());
+    let mut copy_q3 = vec![0u8; ws.q3_soa_size_bytes("l1.gate").unwrap()];
+    assert_eq!(ws.write_matrix_as_q3_soa("l1.gate", &mut copy_q3).unwrap(), (rows, cols));
+    assert_eq!(copy_q3, q3_bytes);
+
+    let mut repacked_q3 = vec![0u8; ws.q3_soa_size_bytes("l0.gate").unwrap()];
+    assert_eq!(
+        ws.write_matrix_as_q3_soa("l0.gate", &mut repacked_q3).unwrap(),
+        (rows, cols)
+    );
+    assert_eq!(repacked_q3.len(), q3_g32_total_bytes(rows, cols));
+
+    let mut repacked_q4 = vec![0u8; ws.q4_soa_size_bytes("l1.gate").unwrap()];
+    assert_eq!(
+        ws.write_matrix_as_q4_soa("l1.gate", &mut repacked_q4).unwrap(),
+        (rows, cols)
+    );
+    let mut row_f32 = vec![0.0f32; cols];
+    ws.lookup_row_f32("l1.gate", 3, &mut row_f32).unwrap();
+    let mut ref_row = vec![0.0f32; cols];
+    let hi1_off = q3_g32_hi1_offset(rows, cols);
+    let sc_off = q3_g32_scales_offset(rows, cols);
+    dequantize_row_q3_g32_bytes(
+        &q3_bytes[3 * (cols / 4)..4 * (cols / 4)],
+        &q3_bytes[hi1_off + 3 * (cols / 8)..hi1_off + 4 * (cols / 8)],
+        &q3_bytes[sc_off + 3 * (cols / 32) * 2..sc_off + 4 * (cols / 32) * 2],
+        &mut ref_row,
+    );
+    assert_eq!(row_f32, ref_row);
+}
+
+#[test]
+fn aegon_q2_and_hadamard_weight_source_roundtrip() {
+    use crate::quant::{quantize_matrix_q2_g32, quantize_matrix_q2_g64};
+    let rows = 16usize;
+    let cols = 512usize;
+    let w: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i as f32 * 0.23).sin()) * 0.5)
+        .collect();
+    let q2_32 = quantize_matrix_q2_g32(&w, rows, cols);
+    let q2_64 = quantize_matrix_q2_g64(&w, rows, cols);
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_q2_had_roundtrip_test_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::QwenDense, b"{}", b"").unwrap();
+        wr.add_tensor_with_flags("blk.1.ffn_gate.weight", DType::Q2G64, &[rows as u64, cols as u64], 6, &q2_64)
+            .unwrap();
+        wr.add_tensor_with_flags("blk.1.ffn_down.weight", DType::Q2G32, &[rows as u64, cols as u64], 7, &q2_32)
+            .unwrap();
+        wr.finish().unwrap();
+    }
+
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert!(ws.is_q2_g64("blk.1.ffn_gate.weight"));
+    assert!(!ws.is_q2_g32("blk.1.ffn_gate.weight"));
+    assert_eq!(ws.hadamard_log2("blk.1.ffn_gate.weight"), 6);
+
+    assert!(ws.is_q2_g32("blk.1.ffn_down.weight"));
+    assert!(!ws.is_q2_g64("blk.1.ffn_down.weight"));
+    assert_eq!(ws.hadamard_log2("blk.1.ffn_down.weight"), 7);
+
+    assert_eq!(ws.hadamard_log2("missing"), 0);
+
+    assert!(matches!(
+        ws.matrix("blk.1.ffn_gate.weight").unwrap(),
+        TensorView::AegonQ2G64Soa { rows: 16, cols: 512, .. }
+    ));
+    assert!(matches!(
+        ws.matrix("blk.1.ffn_down.weight").unwrap(),
+        TensorView::AegonQ2G32Soa { rows: 16, cols: 512, .. }
+    ));
+
+    let mut dst64 = vec![0u8; ws.q2_g64_soa_size_bytes("blk.1.ffn_gate.weight").unwrap()];
+    assert_eq!(ws.write_matrix_as_q2_g64_soa("blk.1.ffn_gate.weight", &mut dst64).unwrap(), (rows, cols));
+    assert_eq!(dst64, q2_64);
+
+    let mut dst32 = vec![0u8; ws.q2_g32_soa_size_bytes("blk.1.ffn_down.weight").unwrap()];
+    assert_eq!(ws.write_matrix_as_q2_g32_soa("blk.1.ffn_down.weight", &mut dst32).unwrap(), (rows, cols));
+    assert_eq!(dst32, q2_32);
+}
+
+#[test]
+fn mixed_and_homogeneous_expert_format_roundtrip_and_legacy_compat() {
+    let hs = 64usize;
+    let inter = 64usize;
+    let s_q2g64 = ExpertDType::Q2G64.record_bytes(hs, inter);
+    let s_q2g32 = ExpertDType::Q2G32.record_bytes(hs, inter);
+    let s_q3g32 = ExpertDType::Q3G32.record_bytes(hs, inter);
+    let s_q4g32 = ExpertDType::Q4G32.record_bytes(hs, inter);
+    assert!(s_q2g64 < s_q2g32 && s_q2g32 < s_q3g32 && s_q3g32 < s_q4g32);
+
+    let make_rec = |len: usize, tag: u8| -> Vec<u8> {
+        (0..len).map(|i| tag.wrapping_add((i % 251) as u8)).collect()
+    };
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_mixed_experts_rt_{}.aegon",
+        std::process::id()
+    ));
+    let l0_e0 = make_rec(s_q2g32, 10);
+    let l0_e1 = make_rec(s_q2g32, 11);
+    let l0_e2 = make_rec(s_q2g32, 12);
+    let l0_e3 = make_rec(s_q2g32, 13);
+    let mut l0_blob = Vec::new();
+    for b in [&l0_e0, &l0_e1, &l0_e2, &l0_e3] {
+        l0_blob.extend_from_slice(b);
+    }
+
+    let l1_recs: Vec<Vec<u8>> = (0..4).map(|e| make_rec(s_q3g32, 20 + e as u8)).collect();
+    let mut l1_blob = Vec::new();
+    for b in &l1_recs {
+        l1_blob.extend_from_slice(b);
+    }
+
+    let l2_e0 = make_rec(s_q2g64, 30);
+    let l2_e1 = make_rec(s_q3g32, 31);
+    let l2_e2 = make_rec(s_q2g64, 32);
+    let l2_e3 = make_rec(s_q3g32, 33);
+    let mut l2_q2 = Vec::new();
+    l2_q2.extend_from_slice(&l2_e0);
+    l2_q2.extend_from_slice(&l2_e2);
+    let mut l2_q3 = Vec::new();
+    l2_q3.extend_from_slice(&l2_e1);
+    l2_q3.extend_from_slice(&l2_e3);
+    let l2_map_u16 = [
+        encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+        encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+        encode_expert_map_entry(ExpertDType::Q2G64, 1).unwrap(),
+        encode_expert_map_entry(ExpertDType::Q3G32, 1).unwrap(),
+    ];
+    let l2_map_bytes: Vec<u8> = l2_map_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, b"{}", b"").unwrap();
+        wr.add_tensor("blk.0.exps_q2g32", DType::Q2G32, &[4, s_q2g32 as u64], &l0_blob)
+            .unwrap();
+        wr.add_tensor_with_flags("blk.1.exps_q3g32", DType::Q3G32, &[4, s_q3g32 as u64], 6, &l1_blob)
+            .unwrap();
+        wr.add_tensor_with_flags("blk.2.exps_q2g64", DType::Q2G64, &[2, s_q2g64 as u64], 6, &l2_q2)
+            .unwrap();
+        wr.add_tensor_with_flags("blk.2.exps_q3g32", DType::Q3G32, &[2, s_q3g32 as u64], 6, &l2_q3)
+            .unwrap();
+        wr.add_tensor("blk.2.exps_map", DType::U16, &[4], &l2_map_bytes)
+            .unwrap();
+        wr.finish().unwrap();
+    }
+
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(ws.max_expert_bytes(), s_q3g32);
+    assert!(ws.has_aegon_experts(0));
+    assert!(ws.has_aegon_experts(1));
+    assert!(ws.has_aegon_experts(2));
+    assert!(!ws.has_aegon_experts(3));
+
+    assert_eq!(ws.layer_expert_had_log2(0), 0);
+    assert_eq!(ws.layer_expert_dtypes(0).unwrap(), vec![ExpertDType::Q2G32; 4]);
+    assert_eq!(ws.expert_bytes(0, 0).unwrap(), l0_e0.as_slice());
+    assert_eq!(ws.expert_bytes(0, 2).unwrap(), l0_e2.as_slice());
+    assert_eq!(ws.aegon_q2g32_expert(0, 2).unwrap(), l0_e2.as_slice());
+    let (dt, off, len, had) = ws.expert_location(0, 3).unwrap();
+    assert_eq!((dt, len, had), (ExpertDType::Q2G32, s_q2g32, 0));
+    assert!(off > 0);
+
+    assert_eq!(ws.layer_expert_had_log2(1), 6);
+    assert_eq!(ws.layer_expert_dtypes(1).unwrap(), vec![ExpertDType::Q3G32; 4]);
+    for e in 0..4 {
+        assert_eq!(ws.expert_bytes(1, e).unwrap(), l1_recs[e].as_slice());
+        assert_eq!(ws.aegon_q3g32_expert(1, e).unwrap(), l1_recs[e].as_slice());
+    }
+
+    assert_eq!(ws.layer_expert_had_log2(2), 6);
+    assert_eq!(
+        ws.layer_expert_dtypes(2).unwrap(),
+        vec![
+            ExpertDType::Q2G64,
+            ExpertDType::Q3G32,
+            ExpertDType::Q2G64,
+            ExpertDType::Q3G32
+        ]
+    );
+    assert_eq!(ws.expert_bytes(2, 0).unwrap(), l2_e0.as_slice());
+    assert_eq!(ws.expert_bytes(2, 1).unwrap(), l2_e1.as_slice());
+    assert_eq!(ws.expert_bytes(2, 2).unwrap(), l2_e2.as_slice());
+    assert_eq!(ws.expert_bytes(2, 3).unwrap(), l2_e3.as_slice());
+    let (dt1, _, len1, had1) = ws.expert_location(2, 1).unwrap();
+    assert_eq!((dt1, len1, had1), (ExpertDType::Q3G32, s_q3g32, 6));
+    assert!(ws.expert_location(2, 4).is_err());
+}
+
+#[test]
+fn mixed_expert_map_validation_rejects_malformed_files() {
+    let s_q2 = ExpertDType::Q2G64.record_bytes(64, 64);
+    let s_q3 = ExpertDType::Q3G32.record_bytes(64, 64);
+    let p_q2 = vec![0u8; 2 * s_q2];
+    let p_q3 = vec![0u8; 2 * s_q3];
+    let u16_bytes = |vals: &[u16]| -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+
+    let check_err = |tag: &str, build: &dyn Fn(&mut AegonWriter)| {
+        let path = std::env::temp_dir().join(format!(
+            "aegon_bad_exps_{tag}_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, b"{}", b"").unwrap();
+            build(&mut wr);
+            wr.finish().unwrap();
+        }
+        let res = WeightSource::open(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_err(), "expected validation failure for case '{tag}'");
+    };
+
+    check_err("missing_map", &|wr| {
+        wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+        wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
+    });
+
+    check_err("dup_entry", &|wr| {
+        wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+        wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
+        let map = u16_bytes(&[
+            encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 1).unwrap(),
+        ]);
+        wr.add_tensor("blk.0.exps_map", DType::U16, &[4], &map).unwrap();
+    });
+
+    check_err("oob_local_idx", &|wr| {
+        wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+        wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
+        let map = u16_bytes(&[
+            encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q2G64, 2).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 1).unwrap(),
+        ]);
+        wr.add_tensor("blk.0.exps_map", DType::U16, &[4], &map).unwrap();
+    });
+
+    check_err("absent_fmt", &|wr| {
+        wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+        let map = u16_bytes(&[
+            encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+        ]);
+        wr.add_tensor("blk.0.exps_map", DType::U16, &[2], &map).unwrap();
+    });
+
+    check_err("len_mismatch", &|wr| {
+        wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+        wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
+        let map = u16_bytes(&[
+            encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+        ]);
+        wr.add_tensor("blk.0.exps_map", DType::U16, &[2], &map).unwrap();
+    });
+
+    check_err("mismatched_had", &|wr| {
+        wr.add_tensor_with_flags("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], 6, &p_q2)
+            .unwrap();
+        wr.add_tensor_with_flags("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], 0, &p_q3)
+            .unwrap();
+        let map = u16_bytes(&[
+            encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q2G64, 1).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 1).unwrap(),
+        ]);
+        wr.add_tensor("blk.0.exps_map", DType::U16, &[4], &map).unwrap();
+    });
+
+    check_err("wrong_map_dtype", &|wr| {
+        wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+        let map = u16_bytes(&[
+            encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q2G64, 1).unwrap(),
+        ]);
+        wr.add_tensor("blk.0.exps_map", DType::F16, &[2], &map).unwrap();
+    });
+
+    check_err("map_only", &|wr| {
+        let map = u16_bytes(&[0u16, 1u16]);
+        wr.add_tensor("blk.0.exps_map", DType::U16, &[2], &map).unwrap();
+    });
+
+    check_err("wrong_exp_dtype", &|wr| {
+        wr.add_tensor("blk.0.exps_q3g32", DType::Q2G32, &[2, s_q3 as u64], &p_q3).unwrap();
+    });
+}
+
+#[test]
+fn aegon_matrix_explicit_dtype_dispatch() {
+    use crate::quant::f32_to_f16;
+    let path = std::env::temp_dir().join(format!(
+        "aegon_weights_dtype_dispatch_{}.aegon",
+        std::process::id()
+    ));
+    let f32_vals = [1.25f32, -2.5, 3.0, 4.5, -0.5, 0.25, 6.0, -7.0];
+    let f32_bytes: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let f16_bytes: Vec<u8> = f32_vals.iter().flat_map(|v| f32_to_f16(*v).to_le_bytes()).collect();
+    let q4_bytes = vec![0u8; q4_g32_total_bytes(2, 32)];
+    let q4_rp_bytes = vec![0u8; 2 * q4_row_stride_bytes(32)];
+    let q8_bytes = vec![0u8; 2 * 32 + 4];
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::QwenDense, b"{}", b"").unwrap();
+        wr.add_tensor("m_f32", DType::F32, &[2, 4], &f32_bytes).unwrap();
+        wr.add_tensor("m_f16", DType::F16, &[2, 4], &f16_bytes).unwrap();
+        wr.add_tensor("m_q4", DType::Q4G32, &[2, 32], &q4_bytes).unwrap();
+        wr.add_tensor("token_embd.weight", DType::Q4G32, &[2, 32], &q4_rp_bytes).unwrap();
+        wr.add_tensor("m_q8", DType::Q8G32, &[2, 32], &q8_bytes).unwrap();
+        wr.add_tensor("m_u16", DType::U16, &[2, 4], &[0u8; 16]).unwrap();
+        wr.add_tensor("vec_1d", DType::F32, &[4], &f32_bytes[..16]).unwrap();
+        wr.finish().unwrap();
+    }
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert!(matches!(
+        ws.matrix("m_f32").unwrap(),
+        TensorView::Gguf { ggml_type: GgmlType::F32, rows: 2, cols: 4, .. }
+    ));
+    assert!(matches!(
+        ws.matrix("m_f16").unwrap(),
+        TensorView::Gguf { ggml_type: GgmlType::F16, rows: 2, cols: 4, .. }
+    ));
+    assert!(matches!(
+        ws.matrix("m_q4").unwrap(),
+        TensorView::AegonQ4Soa { rows: 2, cols: 32, .. }
+    ));
+    assert!(matches!(
+        ws.matrix("token_embd.weight").unwrap(),
+        TensorView::AegonQ4RowPacked { rows: 2, cols: 32, .. }
+    ));
+    assert!(ws.matrix("m_q8").is_err());
+    assert!(ws.matrix("m_u16").is_err());
+    assert!(ws.matrix("vec_1d").is_err());
+
+    let mut row1 = [0.0f32; 4];
+    ws.lookup_row_f32("m_f32", 1, &mut row1).unwrap();
+    assert_eq!(row1, [-0.5, 0.25, 6.0, -7.0]);
+    ws.lookup_row_f32("m_f16", 1, &mut row1).unwrap();
+    assert_eq!(row1, [-0.5, 0.25, 6.0, -7.0]);
+}
+
+#[test]
+fn gqa_dense_moe_format_index_accepts_contract_and_validates() {
+    use crate::config::{MoeFfnConfig, Qwen35Config};
+    use crate::format::TENSOR_FLAG_EXPERT_ALIGN_4K;
+
+    let hs = 64usize;
+    let inter = 64usize;
+    let num_experts = 6usize;
+    let cfg = Qwen35Config {
+        num_hidden_layers: 3,
+        hidden_size: hs,
+        intermediate_size: 128,
+        vocab_size: 64,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        rotary_dim: 16,
+        mrope_sections: [0, 0, 0],
+        rope_theta: 5_000_000.0,
+        rms_norm_eps: 1e-6,
+        full_attention_interval: 1,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_inner_size: 0,
+        tie_word_embeddings: false,
+        eos_token_ids: vec![1],
+        qk_norm: false,
+        gated_attention: true,
+        attention_scale: 0.25,
+        conv_mix: None,
+        moe: Some(MoeFfnConfig {
+            num_experts,
+            top_k: 2,
+            expert_intermediate: inter,
+            shared_intermediate: 64,
+            first_moe_layer: 1,
+            routed_scaling: 3.66,
+            norm_eps: 1e-20,
+        }),
+    };
+    let cfg_bytes = cfg.to_json_bytes();
+
+    let p_q2 = ExpertDType::Q2G64.record_bytes(hs, inter);
+    let p_q3 = ExpertDType::Q3G32.record_bytes(hs, inter);
+    let p_q4 = ExpertDType::Q4G32.record_bytes(hs, inter);
+    let s_q2 = align_up(p_q2 as u64, EXPERT_ALIGN) as usize;
+    let s_q3 = align_up(p_q3 as u64, EXPERT_ALIGN) as usize;
+    let s_q4 = align_up(p_q4 as u64, EXPERT_ALIGN) as usize;
+
+    let make_padded = |payload_len: usize, stride: usize, tag: u8| -> Vec<u8> {
+        let mut v = vec![0u8; stride];
+        for (i, b) in v[..payload_len].iter_mut().enumerate() {
+            *b = tag.wrapping_add((i % 251) as u8);
+        }
+        v
+    };
+
+    let mut l1_q2 = Vec::new();
+    for tag in [10u8, 11, 13, 14] {
+        l1_q2.extend_from_slice(&make_padded(p_q2, s_q2, tag));
+    }
+    let mut l1_q3 = Vec::new();
+    for tag in [12u8, 15] {
+        l1_q3.extend_from_slice(&make_padded(p_q3, s_q3, tag));
+    }
+    let l1_map_u16 = [
+        encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+        encode_expert_map_entry(ExpertDType::Q2G64, 1).unwrap(),
+        encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+        encode_expert_map_entry(ExpertDType::Q2G64, 2).unwrap(),
+        encode_expert_map_entry(ExpertDType::Q2G64, 3).unwrap(),
+        encode_expert_map_entry(ExpertDType::Q3G32, 1).unwrap(),
+    ];
+    let l1_map_bytes: Vec<u8> = l1_map_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let mut l2_q4 = Vec::new();
+    for e in 0..num_experts {
+        l2_q4.extend_from_slice(&make_padded(p_q4, s_q4, 40 + e as u8));
+    }
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_gqa_dense_moe_idx_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::GqaDense, &cfg_bytes, b"").unwrap();
+        wr.add_tensor_with_flags(
+            "blk.1.exps_q2g64",
+            DType::Q2G64,
+            &[4, s_q2 as u64],
+            6 | TENSOR_FLAG_EXPERT_ALIGN_4K,
+            &l1_q2,
+        )
+        .unwrap();
+        wr.add_tensor_with_flags(
+            "blk.1.exps_q3g32",
+            DType::Q3G32,
+            &[2, s_q3 as u64],
+            6 | TENSOR_FLAG_EXPERT_ALIGN_4K,
+            &l1_q3,
+        )
+        .unwrap();
+        wr.add_tensor("blk.1.exps_map", DType::U16, &[num_experts as u64], &l1_map_bytes)
+            .unwrap();
+        wr.add_tensor_with_flags(
+            "blk.2.exps_q4g32",
+            DType::Q4G32,
+            &[num_experts as u64, s_q4 as u64],
+            TENSOR_FLAG_EXPERT_ALIGN_4K,
+            &l2_q4,
+        )
+        .unwrap();
+        wr.finish().unwrap();
+    }
+
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(ws.arch(), ModelArch::GqaDense);
+    assert!(!ws.has_aegon_experts(0));
+    assert!(ws.has_aegon_experts(1));
+    assert!(ws.has_aegon_experts(2));
+    assert_eq!(ws.max_expert_bytes(), p_q4);
+    assert_eq!(ws.max_expert_padded_bytes(), s_q4);
+    assert_eq!(ws.layer_expert_had_log2(0), 0);
+    assert_eq!(ws.layer_expert_had_log2(1), 6);
+    assert_eq!(ws.layer_expert_had_log2(2), 0);
+    assert_eq!(
+        ws.layer_expert_dtypes(1).unwrap(),
+        vec![
+            ExpertDType::Q2G64,
+            ExpertDType::Q2G64,
+            ExpertDType::Q3G32,
+            ExpertDType::Q2G64,
+            ExpertDType::Q2G64,
+            ExpertDType::Q3G32,
+        ]
+    );
+    let loc_1_2 = ws.aegon_expert_location(1, 2).unwrap();
+    assert!(loc_1_2.aligned_4k);
+    assert_eq!(loc_1_2.file_offset % EXPERT_ALIGN, 0);
+    assert_eq!(loc_1_2.payload_len, p_q3);
+    assert_eq!(loc_1_2.padded_len, s_q3);
+    assert_eq!(ws.expert_bytes(1, 2).unwrap(), &l1_q3[..p_q3]);
+    assert_eq!(ws.expert_bytes(1, 5).unwrap(), &l1_q3[s_q3..s_q3 + p_q3]);
+    assert_eq!(ws.expert_bytes(2, 3).unwrap(), &l2_q4[3 * s_q4..3 * s_q4 + p_q4]);
+
+    let bad0 = std::env::temp_dir().join(format!(
+        "aegon_gqa_dense_moe_bad0_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&bad0, ArchId::GqaDense, &cfg_bytes, b"").unwrap();
+        wr.add_tensor_with_flags(
+            "blk.0.exps_q4g32",
+            DType::Q4G32,
+            &[num_experts as u64, s_q4 as u64],
+            TENSOR_FLAG_EXPERT_ALIGN_4K,
+            &l2_q4,
+        )
+        .unwrap();
+        wr.finish().unwrap();
+    }
+    assert!(WeightSource::open(&bad0).is_err());
+    let _ = std::fs::remove_file(&bad0);
+
+    let mut dense_cfg = cfg.clone();
+    dense_cfg.moe = None;
+    let bad_dense = std::env::temp_dir().join(format!(
+        "aegon_gqa_dense_nomoe_bad_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&bad_dense, ArchId::GqaDense, &dense_cfg.to_json_bytes(), b"").unwrap();
+        wr.add_tensor_with_flags(
+            "blk.1.exps_q4g32",
+            DType::Q4G32,
+            &[num_experts as u64, s_q4 as u64],
+            TENSOR_FLAG_EXPERT_ALIGN_4K,
+            &l2_q4,
+        )
+        .unwrap();
+        wr.finish().unwrap();
+    }
+    assert!(WeightSource::open(&bad_dense).is_err());
+    let _ = std::fs::remove_file(&bad_dense);
+}
