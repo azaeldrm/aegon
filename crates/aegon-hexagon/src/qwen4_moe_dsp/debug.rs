@@ -217,6 +217,7 @@ impl Qwen4MoeHexagonSession {
         let batch_log = batch_log?;
 
         self.compute_final_logits_batch(model, b)?;
+        self.verify_logits_valid = true;
         if logits_out.len() < b {
             logits_out.resize_with(b, || vec![0.0f32; vocab]);
         }

@@ -2907,6 +2907,9 @@ fn make_tracking_step_link_session(
         verify_aux_b: Vec::new(),
         verify_mixed_b: Vec::new(),
         verify_logits_batch: Vec::new(),
+        verify_top2: [DspTop2::default(); MAX_VERIFY_BATCH],
+        verify_logits_valid: false,
+        last_top2: DspTop2::default(),
         last_verify_batch: 0,
         h_streams: vec![0.0f32; hc_hs],
         hc_norm_buf: vec![0.0f32; hc_hs],
@@ -3835,4 +3838,30 @@ fn qwen4_moe_hexagon_lm_head_dsp_info_any_accepts_q4_and_rejects_invalid() {
     drop(m_miss);
     let _ = std::fs::remove_file(&p_miss);
     drop(va);
+}
+
+#[test]
+fn top2_usable_rejects_non_finite_and_oob() {
+    let ok = DspTop2 {
+        best_id: 7,
+        best_bits: 1.5f32.to_bits(),
+        second_id: 3,
+        second_bits: 1.0f32.to_bits(),
+        flags: 0,
+        reserved: 0,
+    };
+    assert!(Qwen4MoeHexagonSession::top2_usable(ok, 16));
+    assert!(!Qwen4MoeHexagonSession::top2_usable(ok, 7));
+
+    let flagged = DspTop2 { flags: 1, ..ok };
+    assert!(!Qwen4MoeHexagonSession::top2_usable(flagged, 16));
+
+    let neg_inf = DspTop2 { best_bits: f32::NEG_INFINITY.to_bits(), ..ok };
+    assert!(!Qwen4MoeHexagonSession::top2_usable(neg_inf, 16));
+
+    let h0 = hash_top2_entry(LOGITS_HASH_INIT, ok.best_id, ok);
+    let h1 = hash_top2_entry(LOGITS_HASH_INIT, ok.best_id, ok);
+    let h2 = hash_top2_entry(LOGITS_HASH_INIT, ok.second_id, ok);
+    assert_eq!(h0, h1);
+    assert_ne!(h0, h2);
 }

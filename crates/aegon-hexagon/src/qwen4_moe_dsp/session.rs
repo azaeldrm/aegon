@@ -49,6 +49,9 @@ pub struct Qwen4MoeHexagonSession {
     pub(super) verify_aux_b: Vec<f32>,
     pub(super) verify_mixed_b: Vec<f32>,
     pub(super) verify_logits_batch: Vec<f32>,
+    pub(super) verify_top2: [DspTop2; MAX_VERIFY_BATCH],
+    pub(super) verify_logits_valid: bool,
+    pub(super) last_top2: DspTop2,
     pub(super) last_verify_batch: usize,
     pub(super) h_streams: Vec<f32>,
     pub(super) hc_norm_buf: Vec<f32>,
@@ -373,6 +376,9 @@ impl Qwen4MoeHexagonSession {
             verify_aux_b: Vec::new(),
             verify_mixed_b: Vec::new(),
             verify_logits_batch: Vec::new(),
+            verify_top2: [DspTop2::default(); MAX_VERIFY_BATCH],
+            verify_logits_valid: false,
+            last_top2: DspTop2::default(),
             last_verify_batch: 0,
             h_streams: vec![0.0f32; hc_hs],
             hc_norm_buf: vec![0.0f32; hc_hs],
@@ -425,6 +431,8 @@ impl Qwen4MoeHexagonSession {
         self.recording_prefill_preds = false;
         self.pos = 0;
         self.last_verify_batch = 0;
+        self.verify_logits_valid = false;
+        self.last_top2 = DspTop2::default();
         self.aux_tap_rows = 0;
         self.aux_tap_host_synced.set(false);
         self.logits_hash = LOGITS_HASH_INIT;
@@ -913,7 +921,27 @@ impl Qwen4MoeHexagonSession {
         }
     }
 
+    #[inline]
+    pub fn last_top2(&self) -> DspTop2 {
+        self.last_top2
+    }
+
+    #[inline]
+    pub(super) fn can_dsp_lm_top2(&self) -> bool {
+        self.model.lm_head_dsp_info_any().is_some()
+            && self.model.cfg.hidden_size.is_multiple_of(256)
+            && self.model.cfg.vocab_size > 0
+    }
+
     pub fn ensure_verify_batch_cap(&mut self, batch_len: usize) -> Result<(), String> {
+        self.ensure_verify_batch_cap_ex(batch_len, true)
+    }
+
+    pub(super) fn ensure_verify_batch_cap_ex(
+        &mut self,
+        batch_len: usize,
+        need_logits: bool,
+    ) -> Result<(), String> {
         if batch_len <= 1 {
             return Ok(());
         }
@@ -931,8 +959,10 @@ impl Qwen4MoeHexagonSession {
             self.verify_h_streams_b.resize(target_cap * hc_hs, 0.0f32);
             self.verify_aux_b.resize(target_cap * 128, 0.0f32);
             self.verify_mixed_b.resize(target_cap * hs, 0.0f32);
-            self.verify_logits_batch.resize(target_cap * vocab, 0.0f32);
             self.verify_buf_cap = target_cap;
+        }
+        if need_logits && self.verify_logits_batch.len() < target_cap * vocab {
+            self.verify_logits_batch.resize(target_cap * vocab, 0.0f32);
         }
         if let Some(ple) = &self.ple_state {
             self.verify_ple_snaps.ensure_for(ple, target_cap);
@@ -1091,6 +1121,7 @@ impl Qwen4MoeHexagonSession {
         let mut pass_stats = run_res?;
 
         self.compute_final_logits_batch(&model, b)?;
+        self.verify_logits_valid = true;
         drop(_prof_guard);
         if let Some(t) = t_verify {
             moe_prof::VERIFY_RPC.add(t);
@@ -1182,6 +1213,169 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
+    pub fn forward_verify_batch_greedy(
+        &mut self,
+        tokens: &[u32],
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        self.model.ensure_dsp_active()?;
+        let b = tokens.len();
+        if !(1..=MAX_VERIFY_BATCH).contains(&b) {
+            return Err(format!(
+                "Qwen4MoE forward_verify_batch_greedy expects 1..={MAX_VERIFY_BATCH} tokens"
+            ));
+        }
+        let pos0 = self.pos;
+        if pos0 + b > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let vocab = self.model.cfg.vocab_size;
+
+        if b == 1 {
+            let stats_before = self.expert_cache.stats();
+            let dio_before = self
+                .expert_cache
+                .direct_io_stats()
+                .map(|(_, s)| s.bytes_read)
+                .unwrap_or(0);
+            let tok = self.forward_token_argmax(tokens[0])?;
+            out_tokens.clear();
+            out_tokens.push(tok);
+            self.verify_hashes_len = 0;
+            self.verify_logits_valid = self.logits_valid;
+            self.last_verify_batch = 1;
+            let stats_after = self.expert_cache.stats();
+            let dio_after = self
+                .expert_cache
+                .direct_io_stats()
+                .map(|(_, s)| s.bytes_read)
+                .unwrap_or(0);
+            let n_layers = self.model.cfg.num_hidden_layers as u64;
+            let top_k = self.model.cfg.num_experts_per_tok as u64;
+            let misses = stats_after.misses.saturating_sub(stats_before.misses);
+            let dio_delta = dio_after.saturating_sub(dio_before);
+            self.last_verify_stats = Qwen4VerifyStats {
+                batch: 1,
+                unique_experts: n_layers * top_k,
+                routed_assignments: n_layers * top_k,
+                demand_misses: misses,
+                demand_miss_bytes: dio_delta,
+                dio_bytes: dio_delta,
+            };
+            return Ok(());
+        }
+
+        let use_top2 = self.can_dsp_lm_top2() && !verify_debug_enabled();
+        self.ensure_verify_batch_cap_ex(b, !use_top2)?;
+        if !self.can_speculative_verify(b) {
+            return Err("Qwen4MoE speculative verify unsupported for current model/cache config".into());
+        }
+        if !use_top2 {
+            let mut logits_tmp = Vec::new();
+            self.forward_verify_batch(tokens, &mut logits_tmp)?;
+            out_tokens.clear();
+            out_tokens.reserve(b);
+            for row in logits_tmp.iter().take(b) {
+                out_tokens.push(crate::gemma4_dsp::argmax_raw(row));
+            }
+            return Ok(());
+        }
+        self.ensure_aux_tap_active()?;
+
+        let model = Arc::clone(&self.model);
+        let dio_before = self
+            .expert_cache
+            .direct_io_stats()
+            .map(|(_, s)| s.bytes_read)
+            .unwrap_or(0);
+        let mut h_streams_b = std::mem::take(&mut self.verify_h_streams_b);
+        let mut aux_b = std::mem::take(&mut self.verify_aux_b);
+        let mut routes = [Qwen4RouteOut::default(); MAX_VERIFY_BATCH];
+
+        let t_verify = moe_prof::start();
+        let _prof_guard = moe_prof::PhaseGuard::enter(moe_prof::UNTIMED);
+        let run_res = self.run_method16_chunk(
+            &model,
+            tokens,
+            pos0,
+            true,
+            true,
+            &mut h_streams_b,
+            &mut aux_b,
+            &mut routes[..b],
+        );
+        self.verify_h_streams_b = h_streams_b;
+        self.verify_aux_b = aux_b;
+        let mut pass_stats = run_res?;
+
+        let used_top2 = self.compute_final_logits_batch_top2(&model, b)?;
+        self.verify_logits_valid = !used_top2;
+        drop(_prof_guard);
+        if let Some(t) = t_verify {
+            moe_prof::VERIFY_RPC.add(t);
+        }
+        if !self.aux_hidden_layers.is_empty() {
+            self.aux_tap_rows = b;
+            self.aux_tap_host_synced.set(false);
+            if self.aux_final_slot.is_some() {
+                let m_b = std::mem::take(&mut self.verify_mixed_b);
+                let wres = self.write_final_aux_tap_rows(&m_b, b);
+                self.verify_mixed_b = m_b;
+                wres?;
+            }
+        }
+
+        out_tokens.clear();
+        out_tokens.reserve(b);
+        let mut running_h = self.logits_hash;
+        if used_top2 {
+            for t in 0..b {
+                let id = self.verify_top2[t].best_id;
+                out_tokens.push(id);
+                if (self.profile || self.logits_hash_enabled) && t < MAX_VERIFY_BATCH {
+                    running_h = hash_top2_entry(running_h, id, self.verify_top2[t]);
+                    self.verify_hashes_after[t] = running_h;
+                }
+            }
+        } else {
+            for t in 0..b {
+                let row = &self.verify_logits_batch[t * vocab..(t + 1) * vocab];
+                let id = crate::gemma4_dsp::argmax_raw(row);
+                out_tokens.push(id);
+                if (self.profile || self.logits_hash_enabled) && t < MAX_VERIFY_BATCH {
+                    running_h = logits_hash_fold(running_h, row);
+                    self.verify_hashes_after[t] = running_h;
+                }
+            }
+        }
+        if self.profile || self.logits_hash_enabled {
+            self.verify_hashes_len = b.min(MAX_VERIFY_BATCH);
+        }
+
+        let dio_after = self
+            .expert_cache
+            .direct_io_stats()
+            .map(|(_, s)| s.bytes_read)
+            .unwrap_or(0);
+        pass_stats.dio_bytes = dio_after.saturating_sub(dio_before);
+        self.last_verify_stats = pass_stats;
+        self.verify_passes += 1;
+        self.verify_tokens_total += b as u64;
+        self.verify_unique_experts_total += pass_stats.unique_experts;
+        self.verify_routed_assignments_total += pass_stats.routed_assignments;
+        self.verify_demand_misses_total += pass_stats.demand_misses;
+        self.verify_demand_miss_bytes_total += pass_stats.demand_miss_bytes;
+        self.verify_dio_bytes_total += pass_stats.dio_bytes;
+
+        self.pos += b;
+        self.last_verify_batch = b;
+        self.logits_valid = false;
+        if self.profile {
+            self.prof_tokens += b as u64;
+        }
+        Ok(())
+    }
+
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         if keep_tokens < 1 || keep_tokens > batch_len || self.pos < batch_len {
             return Err(format!(
@@ -1200,13 +1394,15 @@ impl Qwen4MoeHexagonSession {
                 self.h_streams
                     .copy_from_slice(&self.verify_h_streams_b[k_idx * hc_hs..(k_idx + 1) * hc_hs]);
             }
-            if self.verify_logits_batch.len() >= (k_idx + 1) * vocab {
+            if self.verify_logits_valid && self.verify_logits_batch.len() >= (k_idx + 1) * vocab {
                 self.logits
                     .copy_from_slice(&self.verify_logits_batch[k_idx * vocab..(k_idx + 1) * vocab]);
                 self.logits_valid = true;
+            } else {
+                self.logits_valid = false;
             }
         }
-        if self.logits_hash_enabled
+        if (self.profile || self.logits_hash_enabled)
             && self.verify_hashes_len == batch_len
             && keep_tokens <= MAX_VERIFY_BATCH
         {
@@ -1214,6 +1410,7 @@ impl Qwen4MoeHexagonSession {
             self.logits_hash_steps += keep_tokens as u64;
             self.verify_hashes_len = 0;
         }
+        self.verify_logits_valid = false;
         self.last_verify_batch = 0;
         self.last_replay_us = 0;
 

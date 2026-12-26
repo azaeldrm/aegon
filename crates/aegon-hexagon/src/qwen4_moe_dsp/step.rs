@@ -458,22 +458,15 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    pub(super) fn compute_final_logits(&mut self, model: &Qwen4MoeHexagonModel) -> Result<(), String> {
+    pub(super) fn top2_usable(top2: DspTop2, vocab: usize) -> bool {
+        (top2.flags & 1) == 0
+            && top2.best_bits != 0xff80_0000
+            && (top2.best_id as usize) < vocab
+    }
+
+    fn invoke_lm_head_full_single(&mut self, model: &Qwen4MoeHexagonModel) -> Result<(), String> {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
-
-        if model.lm_head_dsp_va != 0
-            && let Some(link) = self.step_link.as_mut()
-        {
-            link.begin_pause();
-        }
-        let h_tmp = std::mem::take(&mut self.h_streams);
-        let mut m_tmp = std::mem::take(&mut self.mixed_in);
-        let collapse_res = self.collapse_output_hc_single(model, &h_tmp, &mut m_tmp);
-        self.h_streams = h_tmp;
-        self.mixed_in = m_tmp;
-        collapse_res?;
-
         if model.lm_head_dsp_va != 0 {
             self.pause_step_link()?;
             let gemv_params = [
@@ -543,34 +536,111 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    pub(super) fn compute_final_logits_batch(
+    pub(super) fn compute_final_logits(&mut self, model: &Qwen4MoeHexagonModel) -> Result<(), String> {
+        if model.lm_head_dsp_va != 0
+            && let Some(link) = self.step_link.as_mut()
+        {
+            link.begin_pause();
+        }
+        let h_tmp = std::mem::take(&mut self.h_streams);
+        let mut m_tmp = std::mem::take(&mut self.mixed_in);
+        let collapse_res = self.collapse_output_hc_single(model, &h_tmp, &mut m_tmp);
+        self.h_streams = h_tmp;
+        self.mixed_in = m_tmp;
+        collapse_res?;
+        self.invoke_lm_head_full_single(model)
+    }
+
+    pub(super) fn compute_final_logits_top2(
+        &mut self,
+        model: &Qwen4MoeHexagonModel,
+    ) -> Result<(u32, bool), String> {
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let Some((dsp_va, sc_off, _)) = model.lm_head_dsp_info_any() else {
+            self.compute_final_logits(model)?;
+            return Ok((crate::gemma4_dsp::argmax_raw(&self.logits), false));
+        };
+        if let Some(link) = self.step_link.as_mut() {
+            link.begin_pause();
+        }
+        let h_tmp = std::mem::take(&mut self.h_streams);
+        let mut m_tmp = std::mem::take(&mut self.mixed_in);
+        let collapse_res = self.collapse_output_hc_single(model, &h_tmp, &mut m_tmp);
+        self.h_streams = h_tmp;
+        self.mixed_in = m_tmp;
+        collapse_res?;
+
+        self.pause_step_link()?;
+        let gemv_params = [
+            cfg.vocab_size as u32,
+            hs as u32,
+            sc_off,
+            1u32,
+            dsp_va,
+            u32::MAX,
+            0u32,
+            AEGON_GEMV_FLAG_TOP2,
+        ];
+        let mut dummy = [0u32; 1];
+        let mut top2 = DspTop2::default();
+        let mut lm_stats = [0u64; 4];
+        let mut lm_args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: dummy.as_mut_ptr().cast(),
+                    n_len: 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.mixed_in.as_ptr() as *mut c_void,
+                    n_len: hs * 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: gemv_params.as_ptr() as *mut c_void,
+                    n_len: std::mem::size_of_val(&gemv_params),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&mut top2 as *mut DspTop2).cast(),
+                    n_len: std::mem::size_of::<DspTop2>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: lm_stats.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&lm_stats),
+                },
+            },
+        ];
+        model.rpc.invoke(model.dsp_handle, 3, 3, 2, &mut lm_args)?;
+        if moe_prof::on() {
+            moe_prof::DSP_HEAD.add_ns(utimer_ns(lm_stats[1]));
+        }
+        self.last_top2 = top2;
+        if Self::top2_usable(top2, cfg.vocab_size) {
+            self.logits_valid = false;
+            return Ok((top2.best_id, true));
+        }
+        self.invoke_lm_head_full_single(model)?;
+        Ok((crate::gemma4_dsp::argmax_raw(&self.logits), false))
+    }
+
+    pub(super) fn invoke_lm_head_full_batch(
         &mut self,
         model: &Qwen4MoeHexagonModel,
         batch: usize,
     ) -> Result<(), String> {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
-        let hc_hs = cfg.hc_hidden_size();
         let vocab = cfg.vocab_size;
-
-        let h_b = std::mem::take(&mut self.verify_h_streams_b);
-        let mut m_b = std::mem::take(&mut self.verify_mixed_b);
-        let mut collapse_res = Ok(());
-        for t in 0..batch {
-            let res = self.collapse_output_hc_single(
-                model,
-                &h_b[t * hc_hs..(t + 1) * hc_hs],
-                &mut m_b[t * hs..(t + 1) * hs],
-            );
-            if res.is_err() {
-                collapse_res = res;
-                break;
-            }
+        if self.verify_logits_batch.len() < batch * vocab {
+            self.verify_logits_batch.resize(batch * vocab, 0.0f32);
         }
-        self.verify_h_streams_b = h_b;
-        self.verify_mixed_b = m_b;
-        collapse_res?;
-
         if model.lm_head_dsp_va != 0 && (hs & 255) == 0 {
             let params = [
                 vocab as u32,
@@ -639,6 +709,120 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
+    pub(super) fn compute_final_logits_batch(
+        &mut self,
+        model: &Qwen4MoeHexagonModel,
+        batch: usize,
+    ) -> Result<(), String> {
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let hc_hs = cfg.hc_hidden_size();
+
+        let h_b = std::mem::take(&mut self.verify_h_streams_b);
+        let mut m_b = std::mem::take(&mut self.verify_mixed_b);
+        let mut collapse_res = Ok(());
+        for t in 0..batch {
+            let res = self.collapse_output_hc_single(
+                model,
+                &h_b[t * hc_hs..(t + 1) * hc_hs],
+                &mut m_b[t * hs..(t + 1) * hs],
+            );
+            if res.is_err() {
+                collapse_res = res;
+                break;
+            }
+        }
+        self.verify_h_streams_b = h_b;
+        self.verify_mixed_b = m_b;
+        collapse_res?;
+        self.invoke_lm_head_full_batch(model, batch)
+    }
+
+    pub(super) fn compute_final_logits_batch_top2(
+        &mut self,
+        model: &Qwen4MoeHexagonModel,
+        batch: usize,
+    ) -> Result<bool, String> {
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let hc_hs = cfg.hc_hidden_size();
+        let vocab = cfg.vocab_size;
+
+        let Some((dsp_va, sc_off, _)) = model.lm_head_dsp_info_any() else {
+            self.compute_final_logits_batch(model, batch)?;
+            return Ok(false);
+        };
+
+        let h_b = std::mem::take(&mut self.verify_h_streams_b);
+        let mut m_b = std::mem::take(&mut self.verify_mixed_b);
+        let mut collapse_res = Ok(());
+        for t in 0..batch {
+            let res = self.collapse_output_hc_single(
+                model,
+                &h_b[t * hc_hs..(t + 1) * hc_hs],
+                &mut m_b[t * hs..(t + 1) * hs],
+            );
+            if res.is_err() {
+                collapse_res = res;
+                break;
+            }
+        }
+        self.verify_h_streams_b = h_b;
+        self.verify_mixed_b = m_b;
+        collapse_res?;
+
+        let params = [
+            vocab as u32,
+            hs as u32,
+            sc_off,
+            batch as u32,
+            dsp_va,
+            0u32,
+            0u32,
+            AEGON_GEMV_FLAG_TOP2,
+        ];
+        let mut dummy = [0u32; 1];
+        let mut lm_stats = [0u64; 4];
+        let mut lm_args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: dummy.as_mut_ptr().cast(),
+                    n_len: 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.verify_mixed_b.as_ptr() as *mut c_void,
+                    n_len: batch * hs * 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: params.as_ptr() as *mut c_void,
+                    n_len: std::mem::size_of_val(&params),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.verify_top2.as_mut_ptr().cast(),
+                    n_len: batch * std::mem::size_of::<DspTop2>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: lm_stats.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&lm_stats),
+                },
+            },
+        ];
+        model.rpc.invoke(model.dsp_handle, 10, 3, 2, &mut lm_args)?;
+        if (0..batch).all(|t| Self::top2_usable(self.verify_top2[t], vocab)) {
+            return Ok(true);
+        }
+        self.invoke_lm_head_full_batch(model, batch)?;
+        Ok(false)
+    }
+
     pub fn yield_dsp(&mut self) {
         let _ = self.pause_step_link();
         self.model.yield_dsp();
@@ -647,20 +831,36 @@ impl Qwen4MoeHexagonSession {
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         self.model.ensure_dsp_active()?;
         if compute_logits && moe_prof::on() && std::env::var("AEGON_MOE_REPLAY").is_ok_and(|v| v == "1") {
-            return self.forward_token_twice(token_id);
+            let _ = self.forward_token_twice(token_id, false)?;
+            return Ok(());
         }
-        self.forward_token_once(token_id, compute_logits)
+        let _ = self.forward_token_once(token_id, compute_logits, false)?;
+        Ok(())
     }
 
-    fn forward_token_twice(&mut self, token_id: u32) -> Result<(), String> {
+    pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        self.model.ensure_dsp_active()?;
+        let use_top2 = self.can_dsp_lm_top2();
+        if moe_prof::on() && std::env::var("AEGON_MOE_REPLAY").is_ok_and(|v| v == "1") {
+            return self.forward_token_twice(token_id, use_top2);
+        }
+        let (tok, _) = self.forward_token_once(token_id, true, use_top2)?;
+        if !use_top2 {
+            return Ok(crate::gemma4_dsp::argmax_raw(&self.logits));
+        }
+        Ok(tok)
+    }
+
+    fn forward_token_twice(&mut self, token_id: u32, top2_only: bool) -> Result<u32, String> {
         let model = Arc::clone(&self.model);
         moe_prof::set_phase(moe_prof::UNTIMED);
         let (pos, h, ple) = (self.pos, self.h_streams.clone(), self.ple_state.clone());
         let state = self.save_deltanet_state_for_debug(&model)?;
         moe_prof::set_phase(moe_prof::NORMAL);
-        self.forward_token_once(token_id, true)?;
+        let (tok0, used_top2_0) = self.forward_token_once(token_id, true, top2_only)?;
         moe_prof::set_phase(moe_prof::UNTIMED);
-        let logits = self.logits.clone();
+        let saved_top2 = self.last_top2;
+        let logits = if used_top2_0 { Vec::new() } else { self.logits.clone() };
         self.expert_cache.drain_prefetches();
         self.pos = pos;
         self.h_streams.copy_from_slice(&h);
@@ -668,18 +868,36 @@ impl Qwen4MoeHexagonSession {
         self.restore_deltanet_state_for_debug(&model, &state)?;
         let lookahead = std::mem::replace(&mut self.lookahead_enabled, false);
         moe_prof::set_phase(moe_prof::WARM);
-        let res = self.forward_token_once(token_id, true);
+        let res = self.forward_token_once(token_id, true, top2_only);
         moe_prof::set_phase(moe_prof::NORMAL);
         self.lookahead_enabled = lookahead;
-        res?;
-        let diff = logits.iter().zip(&self.logits).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-        if diff != 0 {
-            eprintln!("[moe-prof] replay at {pos} changed {diff} logits");
+        let (tok1, used_top2_1) = res?;
+        if used_top2_0 && used_top2_1 {
+            if saved_top2.best_id != self.last_top2.best_id
+                || saved_top2.best_bits != self.last_top2.best_bits
+                || saved_top2.second_id != self.last_top2.second_id
+                || saved_top2.second_bits != self.last_top2.second_bits
+                || saved_top2.flags != self.last_top2.flags
+            {
+                eprintln!("[moe-prof] replay at {pos} changed top2: {saved_top2:?} -> {:?}", self.last_top2);
+            }
+        } else if !used_top2_0 && !used_top2_1 {
+            let diff = logits.iter().zip(&self.logits).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            if diff != 0 {
+                eprintln!("[moe-prof] replay at {pos} changed {diff} logits");
+            }
+        } else if tok0 != tok1 {
+            eprintln!("[moe-prof] replay at {pos} changed argmax: {tok0} -> {tok1}");
         }
-        Ok(())
+        Ok(tok1)
     }
 
-    fn forward_token_once(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+    fn forward_token_once(
+        &mut self,
+        token_id: u32,
+        compute_logits: bool,
+        top2_only: bool,
+    ) -> Result<(u32, bool), String> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
@@ -1010,25 +1228,34 @@ impl Qwen4MoeHexagonSession {
                 write_res?;
             }
             self.logits_valid = false;
-            return Ok(());
+            return Ok((0, false));
         }
 
         let t = moe_prof::start();
-        let res = self.compute_final_logits(&model);
-        if res.is_ok() && self.aux_final_slot.is_some() {
+        let (tok, used_top2) = if top2_only {
+            self.compute_final_logits_top2(&model)?
+        } else {
+            self.compute_final_logits(&model)?;
+            (0, false)
+        };
+        if self.aux_final_slot.is_some() {
             let m_tmp = std::mem::take(&mut self.mixed_in);
             let wres = self.write_final_aux_tap_rows(&m_tmp, 1);
             self.mixed_in = m_tmp;
             wres?;
         }
-        if res.is_ok() && (self.profile || self.logits_hash_enabled) {
-            self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
+        if self.profile || self.logits_hash_enabled {
+            if used_top2 {
+                self.logits_hash = hash_top2_entry(self.logits_hash, tok, self.last_top2);
+            } else {
+                self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
+            }
             self.logits_hash_steps += 1;
         }
         if let (Some(t), Some(t_step)) = (t, t_step) {
             moe_prof::LOGITS.add(t);
             moe_prof::STEP.add(t_step);
         }
-        res
+        Ok((tok, used_top2))
     }
 }

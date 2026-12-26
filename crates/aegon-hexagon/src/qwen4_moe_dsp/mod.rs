@@ -35,10 +35,11 @@ use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
 use crate::qwen35_dsp::{AegonAuxTapCfg, AuxTapOwnerTracker};
 use crate::step_link::{METHOD_STEP_LINK_SERVE, ROUTE_BYTES, STEP_BYTES, StepLink, StepLinkMem, cache_write_back};
 use crate::{
-    HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32, MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat,
-    binary_search_max_ctx, copy_dsp_mat, dequantize_hex_q8_buf_to_f16, hex_kv_format_from_env,
-    hex_kv_tensor_bytes, hex_speculative_enabled, mat_dtype_at, max_ctx_ceiling, merge_group_had,
-    pack_had_log2, pack_mat_dtype, quantize_f16_to_hex_q8_buf, validate_had_log2,
+    AEGON_GEMV_FLAG_TOP2, DspTop2, HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32,
+    MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat, binary_search_max_ctx, copy_dsp_mat,
+    dequantize_hex_q8_buf_to_f16, hash_top2_entry, hex_kv_format_from_env, hex_kv_tensor_bytes,
+    hex_speculative_enabled, mat_dtype_at, max_ctx_ceiling, merge_group_had, pack_had_log2,
+    pack_mat_dtype, quantize_f16_to_hex_q8_buf, validate_had_log2,
 };
 
 mod desc;
