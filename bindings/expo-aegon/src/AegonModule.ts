@@ -14,6 +14,42 @@ export interface NativePackProgressEvent {
   stage: string;
 }
 
+export interface NativeDownloadProgressEvent {
+  requestId: string;
+  phase: string;
+  fileName: string;
+  bytesDone: number;
+  totalBytes: number;
+  fraction: number;
+}
+
+export interface NativeDownloadedModel {
+  modelPath: string;
+  drafterDir: string | null;
+}
+
+export interface NativeDownloadDrafterFile {
+  readonly name: string;
+  readonly url: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+}
+
+export interface NativeDownloadDrafterSpec {
+  readonly kind: string;
+  readonly dirName: string;
+  readonly files: readonly NativeDownloadDrafterFile[];
+}
+
+export interface NativeModelSpec {
+  readonly id: string;
+  readonly fileName: string;
+  readonly url: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly drafter?: NativeDownloadDrafterSpec | null;
+}
+
 export interface NativeSessionStats {
   activeBackend: string;
   prefillTokens: number;
@@ -135,6 +171,32 @@ export interface ExpoAegonNativeModule {
   ): Promise<void>;
   cancelPack(requestId: string | null): Promise<boolean>;
 
+  getDeviceTotalRamBytes(): number;
+  isHexagonAvailable(): boolean;
+  downloadModel(
+    spec: NativeModelSpec,
+    options: {
+      includeDrafter?: boolean;
+      wifiOnly?: boolean;
+      modelDir?: string;
+    },
+    requestId: string
+  ): Promise<NativeDownloadedModel>;
+  cancelDownload(requestId: string | null): Promise<boolean>;
+  isModelDownloaded(
+    spec: NativeModelSpec,
+    options: {
+      includeDrafter?: boolean;
+      modelDir?: string;
+    }
+  ): Promise<boolean>;
+  deleteDownloadedModel(
+    spec: NativeModelSpec,
+    options: {
+      modelDir?: string;
+    }
+  ): Promise<boolean>;
+
   addListener(
     eventName: 'onToken',
     listener: (event: NativeTokenEvent) => void
@@ -142,6 +204,10 @@ export interface ExpoAegonNativeModule {
   addListener(
     eventName: 'onPackProgress',
     listener: (event: NativePackProgressEvent) => void
+  ): NativeEventSubscription;
+  addListener(
+    eventName: 'onDownloadProgress',
+    listener: (event: NativeDownloadProgressEvent) => void
   ): NativeEventSubscription;
 }
 

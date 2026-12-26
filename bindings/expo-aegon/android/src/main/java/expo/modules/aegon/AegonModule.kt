@@ -1,6 +1,9 @@
 package expo.modules.aegon
 
+import android.app.ActivityManager
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.CodedException
@@ -8,6 +11,8 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -25,6 +30,7 @@ class AegonModule : Module() {
     private const val INFERENCE_STACK_SIZE_BYTES = 8L * 1024L * 1024L
     private const val PACKER_STACK_SIZE_BYTES = 8L * 1024L * 1024L
     private const val VK_CACHE_FILENAME = "aegon_vk_pipeline_cache.bin"
+    private const val DEFAULT_MODELS_DIR_NAME = "aegon-models"
 
     private fun parseSpeculativeMode(value: Any?): Int = when (value) {
       null -> AegonNative.SPECULATIVE_DEFAULT
@@ -114,14 +120,196 @@ class AegonModule : Module() {
       "loadMs" to stats.loadMs,
       "encoderBackend" to backendToString(stats.encoderBackend)
     )
+
+    private fun resolveModelsDir(context: Context, modelDir: String?): File {
+      val normalized = modelDir?.takeIf { it.isNotBlank() }?.let(::normalizeLocalPath)
+      return if (normalized != null) {
+        File(normalized)
+      } else {
+        File((context.applicationContext ?: context).filesDir, DEFAULT_MODELS_DIR_NAME)
+      }
+    }
+
+    private fun drafterDirName(specId: String): String = "$specId-drafter"
+
+    private fun asStringKeyMap(raw: Any?, label: String): Map<String, Any?> {
+      if (raw !is Map<*, *>) {
+        throw ModelFileDownloadException(
+          ModelFileDownloadException.Kind.INVALID,
+          "Invalid $label."
+        )
+      }
+      val result = HashMap<String, Any?>(raw.size)
+      for ((k, v) in raw) {
+        if (k !is String) {
+          throw ModelFileDownloadException(
+            ModelFileDownloadException.Kind.INVALID,
+            "Invalid $label key."
+          )
+        }
+        result[k] = v
+      }
+      return result
+    }
+
+    private fun parseRequiredString(map: Map<String, Any?>, key: String, label: String): String {
+      val value = map[key]
+      if (value !is String || value.isBlank()) {
+        throw ModelFileDownloadException(
+          ModelFileDownloadException.Kind.INVALID,
+          "Missing or invalid $label."
+        )
+      }
+      return value
+    }
+
+    private fun parseRequiredPositiveLong(map: Map<String, Any?>, key: String, label: String): Long {
+      val value = map[key]
+      if (value !is Number) {
+        throw ModelFileDownloadException(
+          ModelFileDownloadException.Kind.INVALID,
+          "Missing or invalid $label."
+        )
+      }
+      val d = value.toDouble()
+      if (!d.isFinite() || d % 1.0 != 0.0 || d <= 0.0 || d > Long.MAX_VALUE.toDouble()) {
+        throw ModelFileDownloadException(
+          ModelFileDownloadException.Kind.INVALID,
+          "Invalid $label."
+        )
+      }
+      val parsed = value.toLong()
+      if (parsed <= 0L) {
+        throw ModelFileDownloadException(
+          ModelFileDownloadException.Kind.INVALID,
+          "Invalid $label."
+        )
+      }
+      return parsed
+    }
+
+    private data class ParsedDownloadPlan(
+      val modelFile: File,
+      val drafterDir: File?,
+      val requests: List<ModelFileRequest>
+    )
+
+    private fun parseDownloadPlan(
+      dir: File,
+      spec: Map<String, Any?>,
+      includeDrafter: Boolean
+    ): ParsedDownloadPlan {
+      val specId = parseRequiredString(spec, "id", "model id")
+      val fileName = parseRequiredString(spec, "fileName", "model fileName")
+      val url = parseRequiredString(spec, "url", "model url")
+      val sizeBytes = parseRequiredPositiveLong(spec, "sizeBytes", "model sizeBytes")
+      val sha256 = parseRequiredString(spec, "sha256", "model sha256")
+      val requests = mutableListOf(
+        ModelFileRequest(
+          targetDir = dir,
+          fileName = fileName,
+          url = url,
+          sizeBytes = sizeBytes,
+          sha256 = sha256
+        )
+      )
+      var drafterDir: File? = null
+      val rawDrafter = spec["drafter"]
+      if (includeDrafter && rawDrafter != null) {
+        val drafterMap = asStringKeyMap(rawDrafter, "drafter specification")
+        val rawFiles = drafterMap["files"]
+        if (rawFiles !is List<*>) {
+          throw ModelFileDownloadException(
+            ModelFileDownloadException.Kind.INVALID,
+            "Missing or invalid drafter files."
+          )
+        }
+        if (rawFiles.isNotEmpty()) {
+          val dName = drafterDirName(specId)
+          ModelFileDownloader.validatePlainName(dName, "drafter directory name")
+          val targetDrafterDir = File(dir, dName)
+          for (entry in rawFiles) {
+            val fileMap = asStringKeyMap(entry, "drafter file entry")
+            requests += ModelFileRequest(
+              targetDir = targetDrafterDir,
+              fileName = parseRequiredString(fileMap, "name", "drafter file name"),
+              url = parseRequiredString(fileMap, "url", "drafter file url"),
+              sizeBytes = parseRequiredPositiveLong(fileMap, "sizeBytes", "drafter file sizeBytes"),
+              sha256 = parseRequiredString(fileMap, "sha256", "drafter file sha256")
+            )
+          }
+          drafterDir = targetDrafterDir
+        }
+      }
+      return ParsedDownloadPlan(
+        modelFile = File(dir, fileName),
+        drafterDir = drafterDir,
+        requests = requests
+      )
+    }
+
+    private fun resolveConnectionFactory(context: Context, wifiOnly: Boolean): (URL) -> HttpURLConnection {
+      if (!wifiOnly) {
+        return { it.openConnection() as HttpURLConnection }
+      }
+      val ctx = context.applicationContext ?: context
+      val cm = try {
+        ctx.getSystemService(ConnectivityManager::class.java)
+      } catch (e: SecurityException) {
+        throw ModelFileDownloadException(
+          ModelFileDownloadException.Kind.IO,
+          "wifiOnly requires android.permission.ACCESS_NETWORK_STATE permission.",
+          e
+        )
+      } ?: throw ModelFileDownloadException(
+        ModelFileDownloadException.Kind.IO,
+        "ConnectivityManager is unavailable."
+      )
+      val network = try {
+        cm.activeNetwork
+      } catch (e: SecurityException) {
+        throw ModelFileDownloadException(
+          ModelFileDownloadException.Kind.IO,
+          "wifiOnly requires android.permission.ACCESS_NETWORK_STATE permission.",
+          e
+        )
+      } ?: throw ModelFileDownloadException(
+        ModelFileDownloadException.Kind.IO,
+        "No active Wi-Fi or Ethernet connection."
+      )
+      val capabilities = try {
+        cm.getNetworkCapabilities(network)
+      } catch (e: SecurityException) {
+        throw ModelFileDownloadException(
+          ModelFileDownloadException.Kind.IO,
+          "wifiOnly requires android.permission.ACCESS_NETWORK_STATE permission.",
+          e
+        )
+      }
+      val isWifiOrEthernet = capabilities != null &&
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+        (
+          capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+          )
+      if (!isWifiOrEthernet) {
+        throw ModelFileDownloadException(
+          ModelFileDownloadException.Kind.IO,
+          "wifiOnly is set, but the active network is not Wi-Fi or Ethernet."
+        )
+      }
+      return { url -> network.openConnection(url) as HttpURLConnection }
+    }
   }
 
   private val idCounter = AtomicLong(0L)
+  private val downloadThreadCounter = AtomicLong(0L)
   private val engines = ConcurrentHashMap<String, Long>()
   private val models = ConcurrentHashMap<String, Long>()
   private val sessions = ConcurrentHashMap<String, Long>()
   private val activeCancellations = ConcurrentHashMap<String, AtomicBoolean>()
   private val activePackCancellations = ConcurrentHashMap<String, AtomicBoolean>()
+  private val activeDownloadCancellations = ConcurrentHashMap<String, ModelFileDownloadControl>()
 
   private val inferenceExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
     Thread(null, runnable, "aegon-inference", INFERENCE_STACK_SIZE_BYTES).apply {
@@ -131,6 +319,13 @@ class AegonModule : Module() {
 
   private val packExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
     Thread(null, runnable, "aegon-packer", PACKER_STACK_SIZE_BYTES).apply {
+      isDaemon = true
+    }
+  }
+
+  private val downloadExecutor: ExecutorService = Executors.newCachedThreadPool { runnable ->
+    val threadNum = downloadThreadCounter.incrementAndGet()
+    Thread(runnable, "aegon-downloader-$threadNum").apply {
       isDaemon = true
     }
   }
@@ -152,6 +347,14 @@ class AegonModule : Module() {
     }
     is ImageDecodeException -> {
       AegonCodedException(err.errorCode, err.message ?: "Image decode failed", err)
+    }
+    is ModelFileDownloadException -> {
+      val code = when (err.kind) {
+        ModelFileDownloadException.Kind.CANCELLED -> "ERR_CANCELLED"
+        ModelFileDownloadException.Kind.INVALID -> "ERR_INVALID_ARG"
+        ModelFileDownloadException.Kind.IO -> "ERR_IO"
+      }
+      AegonCodedException(code, err.message ?: "Download failed", err)
     }
     is IllegalArgumentException -> {
       AegonCodedException("ERR_INVALID_ARG", err.message ?: "Invalid argument", err)
@@ -270,7 +473,21 @@ class AegonModule : Module() {
       "IMAGE_MARKER" to AegonNative.IMAGE_MARKER
     )
 
-    Events("onToken", "onPackProgress")
+    Events("onToken", "onPackProgress", "onDownloadProgress")
+
+    Function("getDeviceTotalRamBytes") {
+      val context = requireContext()
+      val ctx = context.applicationContext ?: context
+      val am = ctx.getSystemService(ActivityManager::class.java)
+        ?: throw IllegalStateException("ActivityManager is unavailable")
+      val info = ActivityManager.MemoryInfo()
+      am.getMemoryInfo(info)
+      info.totalMem.toDouble()
+    }
+
+    Function("isHexagonAvailable") {
+      HexagonSupport.isHexagonAvailable()
+    }
 
     AsyncFunction("createEngine") { options: Map<String, Any?>?, promise: Promise ->
       val context = try {
@@ -619,6 +836,135 @@ class AegonModule : Module() {
       }
     }
 
+    AsyncFunction("downloadModel") {
+        spec: Map<String, Any?>,
+        options: Map<String, Any?>?,
+        requestId: String,
+        promise: Promise ->
+
+      val context = try {
+        requireContext()
+      } catch (t: Throwable) {
+        rejectWithError(promise, t)
+        return@AsyncFunction
+      }
+
+      val control = ModelFileDownloadControl()
+      activeDownloadCancellations[requestId] = control
+
+      runOnExecutor(downloadExecutor, promise) {
+        try {
+          if (control.isCancelled) {
+            throw ModelFileDownloadException(
+              ModelFileDownloadException.Kind.CANCELLED,
+              "Download cancelled before start."
+            )
+          }
+          val includeDrafter = (options?.get("includeDrafter") as? Boolean) ?: true
+          val wifiOnly = (options?.get("wifiOnly") as? Boolean) ?: false
+          val dir = resolveModelsDir(context, options?.get("modelDir") as? String)
+          val plan = parseDownloadPlan(dir, spec, includeDrafter)
+          val connectionFactory = resolveConnectionFactory(context, wifiOnly)
+          val downloader = ModelFileDownloader(connectionFactory = connectionFactory)
+          downloader.downloadBatch(
+            requests = plan.requests,
+            control = control,
+            onProgress = { progress ->
+              sendEvent(
+                "onDownloadProgress",
+                mapOf(
+                  "requestId" to requestId,
+                  "phase" to when (progress.phase) {
+                    ModelFileDownloadPhase.DOWNLOADING -> "downloading"
+                    ModelFileDownloadPhase.VERIFYING -> "verifying"
+                  },
+                  "fileName" to progress.fileName,
+                  "bytesDone" to progress.bytesDone.toDouble(),
+                  "totalBytes" to progress.totalBytes.toDouble(),
+                  "fraction" to progress.fraction.toDouble()
+                )
+              )
+            }
+          )
+          mapOf(
+            "modelPath" to plan.modelFile.absolutePath,
+            "drafterDir" to plan.drafterDir?.absolutePath
+          )
+        } finally {
+          activeDownloadCancellations.remove(requestId, control)
+        }
+      }
+    }
+
+    AsyncFunction("cancelDownload") { requestId: String? ->
+      if (!requestId.isNullOrBlank()) {
+        val control = activeDownloadCancellations[requestId]
+        if (control != null) {
+          control.cancel()
+          true
+        } else {
+          false
+        }
+      } else {
+        var signalled = false
+        activeDownloadCancellations.values.forEach { control ->
+          control.cancel()
+          signalled = true
+        }
+        signalled
+      }
+    }
+
+    AsyncFunction("isModelDownloaded") {
+        spec: Map<String, Any?>,
+        options: Map<String, Any?>?,
+        promise: Promise ->
+
+      val context = try {
+        requireContext()
+      } catch (t: Throwable) {
+        rejectWithError(promise, t)
+        return@AsyncFunction
+      }
+
+      runOnExecutor(downloadExecutor, promise) {
+        val includeDrafter = (options?.get("includeDrafter") as? Boolean) ?: true
+        val dir = resolveModelsDir(context, options?.get("modelDir") as? String)
+        val plan = parseDownloadPlan(dir, spec, includeDrafter)
+        val downloader = ModelFileDownloader()
+        plan.requests.all { downloader.isVerified(it) }
+      }
+    }
+
+    AsyncFunction("deleteDownloadedModel") {
+        spec: Map<String, Any?>,
+        options: Map<String, Any?>?,
+        promise: Promise ->
+
+      val context = try {
+        requireContext()
+      } catch (t: Throwable) {
+        rejectWithError(promise, t)
+        return@AsyncFunction
+      }
+
+      runOnExecutor(downloadExecutor, promise) {
+        val specId = parseRequiredString(spec, "id", "model id")
+        val fileName = parseRequiredString(spec, "fileName", "model fileName")
+        val dName = drafterDirName(specId)
+        ModelFileDownloader.validatePlainName(fileName, "file name")
+        ModelFileDownloader.validatePlainName(dName, "drafter directory name")
+        val dir = resolveModelsDir(context, options?.get("modelDir") as? String)
+        val downloader = ModelFileDownloader()
+        var deleted = downloader.deleteFiles(dir, fileName)
+        val drafterDir = File(dir, dName)
+        if (drafterDir.exists() && drafterDir.deleteRecursively()) {
+          deleted = true
+        }
+        deleted
+      }
+    }
+
     OnDestroy {
       activeCancellations.values.forEach { it.set(true) }
       activeCancellations.clear()
@@ -627,6 +973,8 @@ class AegonModule : Module() {
       }
       activePackCancellations.values.forEach { it.set(true) }
       activePackCancellations.clear()
+      activeDownloadCancellations.values.forEach { it.cancel() }
+      activeDownloadCancellations.clear()
 
       runCatching {
         inferenceExecutor.execute {
@@ -649,6 +997,7 @@ class AegonModule : Module() {
       }
       inferenceExecutor.shutdown()
       packExecutor.shutdown()
+      downloadExecutor.shutdown()
     }
   }
 }

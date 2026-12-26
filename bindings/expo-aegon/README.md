@@ -77,6 +77,51 @@ npm --prefix bindings/expo-aegon run build
 
 ## TypeScript API Usage
 
+### Quick Start (3 Steps)
+
+```ts
+import {
+  recommendedModel,
+  downloadModel,
+  createEngine,
+  loadModel,
+  createSession,
+  setDraftModel,
+  formatChatMessages,
+  generate,
+  destroySession,
+  freeModel,
+  destroyEngine,
+} from 'expo-aegon';
+
+const spec = recommendedModel();
+const { modelPath, drafterDir } = await downloadModel(spec, {
+  onProgress: ({ fraction, fileName }) => {
+    console.log(`${fileName}: ${Math.round(fraction * 100)}%`);
+  },
+});
+
+const engine = await createEngine();
+const model = await loadModel(engine, modelPath);
+const session = await createSession(model, { maxContextLen: spec.defaultMaxCtx });
+try {
+  if (drafterDir) {
+    await setDraftModel(session, drafterDir);
+  }
+  const prompt = formatChatMessages([{ role: 'user', content: 'Hello!' }], {
+    model: spec,
+  });
+  const result = await generate(session, prompt);
+  console.log(result.text);
+} finally {
+  await destroySession(session);
+  await freeModel(model);
+  await destroyEngine(engine);
+}
+```
+
+Passing `{ wifiOnly: true }` to `downloadModel()` requires `<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />` in your app's `AndroidManifest.xml`.
+
 ### Text Generation & Speculative Decoding
 
 ```ts
@@ -233,9 +278,12 @@ bindings/expo-aegon/
 │   └── sync-libs.sh
 ├── src/
 │   ├── AegonModule.ts
+│   ├── catalog.ts
 │   ├── chatTemplate.ts
 │   ├── murmurAdapter.ts
 │   └── index.ts
+├── test/
+│   └── expo-aegon.test.mjs
 └── android/
     ├── build.gradle
     ├── consumer-rules.pro
@@ -255,6 +303,8 @@ bindings/expo-aegon/
         └── java/expo/modules/aegon/
             ├── AegonNative.kt
             ├── DspAssets.kt
+            ├── HexagonSupport.kt
             ├── ImageDecoder.kt
+            ├── ModelFileDownloader.kt
             └── AegonModule.kt
 ```

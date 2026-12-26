@@ -1,4 +1,5 @@
 import ExpoAegon, {
+  type NativeDownloadProgressEvent,
   type NativeEventSubscription,
   type NativeImageInput,
   type NativePackProgressEvent,
@@ -8,6 +9,10 @@ import ExpoAegon, {
   type NativeTokenEvent,
   type NativeVisionStats,
 } from './AegonModule';
+import {
+  recommendedModel as catalogRecommendedModel,
+  type AegonModelSpec,
+} from './catalog';
 
 /**
  * Prompt placeholder marking each image in `GenerateOptions.images`, in order.
@@ -189,6 +194,56 @@ export interface PackProgressEvent {
   fraction: number;
   /** Human-readable packing stage description. */
   stage: string;
+}
+
+/** Phase reported by `onDownloadProgress` events. */
+export type DownloadPhase = 'downloading' | 'verifying';
+
+export interface DownloadProgressEvent {
+  /** Correlation ID for the active `downloadModel()` call. */
+  requestId: string;
+  /** Current transfer phase (`'downloading'` or `'verifying'`). */
+  phase: DownloadPhase;
+  /** File currently being transferred or verified. */
+  fileName: string;
+  /** Combined completed bytes across model and requested drafter files. */
+  bytesDone: number;
+  /** Combined total bytes across model and requested drafter files. */
+  totalBytes: number;
+  /** Normalized progress fraction in `[0.0, 1.0]`. */
+  fraction: number;
+}
+
+export interface DownloadModelOptions {
+  /** Download companion drafter files when defined. Defaults to `true`. */
+  includeDrafter?: boolean;
+  /** Require a Wi-Fi or Ethernet connection (needs `ACCESS_NETWORK_STATE`). Defaults to `false`. */
+  wifiOnly?: boolean;
+  /** Storage directory path or `file://` URI. Defaults to `<filesDir>/aegon-models`. */
+  modelDir?: string;
+  /** Progress callback invoked during download and verification. */
+  onProgress?: (event: DownloadProgressEvent) => void;
+  /** Optional `AbortSignal` to cancel downloading early (rejects with `ERR_CANCELLED`). */
+  signal?: AbortSignalLike;
+}
+
+export interface DownloadedModel {
+  /** Absolute path to the verified `.aegon` model file. */
+  modelPath: string;
+  /** Absolute path to the drafter directory, or `null` when absent or skipped. */
+  drafterDir: string | null;
+}
+
+export interface ModelDownloadedOptions {
+  /** Require companion drafter files to be verified as well. Defaults to `true`. */
+  includeDrafter?: boolean;
+  /** Storage directory path or `file://` URI. Defaults to `<filesDir>/aegon-models`. */
+  modelDir?: string;
+}
+
+export interface DeleteModelOptions {
+  /** Storage directory path or `file://` URI. Defaults to `<filesDir>/aegon-models`. */
+  modelDir?: string;
 }
 
 export interface GenerateOptions {
@@ -479,6 +534,53 @@ export function addPackProgressListener(
   });
 }
 
+function normalizeDownloadPhase(phase: string): DownloadPhase {
+  return phase === 'verifying' ? 'verifying' : 'downloading';
+}
+
+/** Subscribe to `onDownloadProgress` events emitted during `downloadModel()`. */
+export function addDownloadProgressListener(
+  listener: (event: DownloadProgressEvent) => void
+): EventSubscription {
+  return ExpoAegon.addListener(
+    'onDownloadProgress',
+    (raw: NativeDownloadProgressEvent) => {
+      listener({
+        requestId: raw.requestId,
+        phase: normalizeDownloadPhase(raw.phase),
+        fileName: raw.fileName,
+        bytesDone: raw.bytesDone,
+        totalBytes: raw.totalBytes,
+        fraction: raw.fraction,
+      });
+    }
+  );
+}
+
+/** Return total device RAM in bytes reported by Android. */
+export function getDeviceTotalRamBytes(): number {
+  return ExpoAegon.getDeviceTotalRamBytes();
+}
+
+/** Return `true` when the device supports the Hexagon NPU backend. */
+export function isHexagonAvailable(): boolean {
+  return ExpoAegon.isHexagonAvailable();
+}
+
+/**
+ * Return the strongest published model that fits the device, or the smallest if none does.
+ * Missing `totalRamBytes` or `hasHexagon` values are read synchronously from the native module.
+ */
+export function recommendedModel(
+  totalRamBytes?: number,
+  hasHexagon?: boolean
+): AegonModelSpec {
+  const ram =
+    totalRamBytes === undefined ? getDeviceTotalRamBytes() : totalRamBytes;
+  const hexagon = hasHexagon === undefined ? isHexagonAvailable() : hasHexagon;
+  return catalogRecommendedModel(ram, hexagon);
+}
+
 /** Cancel an active `generate()` call; returns `true` if a running generation was signalled. */
 export async function cancelGeneration(
   session: SessionHandle
@@ -633,6 +735,88 @@ export async function cancelPack(requestId?: string): Promise<boolean> {
   return ExpoAegon.cancelPack(requestId ?? null);
 }
 
+/**
+ * Download and verify a model (and optional drafter) into device storage.
+ * Cancellation via `options.signal` or `cancelDownload()` rejects with `ERR_CANCELLED`.
+ */
+export async function downloadModel(
+  spec: AegonModelSpec,
+  options: DownloadModelOptions = {}
+): Promise<DownloadedModel> {
+  const requestId = nextRequestId('dl');
+
+  if (options.signal?.aborted) {
+    throw createCodedError('ERR_CANCELLED', 'Download cancelled before start');
+  }
+
+  let progressSub: EventSubscription | null = null;
+  if (options.onProgress) {
+    const userCallback = options.onProgress;
+    progressSub = addDownloadProgressListener((event) => {
+      if (event.requestId === requestId) {
+        userCallback(event);
+      }
+    });
+  }
+
+  const onAbort = () => {
+    void cancelDownload(requestId);
+  };
+
+  if (options.signal?.addEventListener) {
+    options.signal.addEventListener('abort', onAbort);
+  }
+
+  try {
+    const result = await ExpoAegon.downloadModel(
+      spec,
+      {
+        includeDrafter: options.includeDrafter ?? true,
+        wifiOnly: options.wifiOnly ?? false,
+        modelDir: options.modelDir,
+      },
+      requestId
+    );
+    return {
+      modelPath: result.modelPath,
+      drafterDir: result.drafterDir,
+    };
+  } finally {
+    if (progressSub) {
+      progressSub.remove();
+    }
+    if (options.signal?.removeEventListener) {
+      options.signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
+/** Cancel an active `downloadModel()` call (by `requestId`, or all active downloads if omitted). */
+export async function cancelDownload(requestId?: string): Promise<boolean> {
+  return ExpoAegon.cancelDownload(requestId ?? null);
+}
+
+/** Return `true` if `spec` (and its drafter when `includeDrafter` is `true`) is verified on disk. */
+export async function isModelDownloaded(
+  spec: AegonModelSpec,
+  options: ModelDownloadedOptions = {}
+): Promise<boolean> {
+  return ExpoAegon.isModelDownloaded(spec, {
+    includeDrafter: options.includeDrafter ?? true,
+    modelDir: options.modelDir,
+  });
+}
+
+/** Delete downloaded files, markers, and partial transfers for `spec`. */
+export async function deleteDownloadedModel(
+  spec: AegonModelSpec,
+  options: DeleteModelOptions = {}
+): Promise<boolean> {
+  return ExpoAegon.deleteDownloadedModel(spec, {
+    modelDir: options.modelDir,
+  });
+}
+
 export {
   detectChatTemplate,
   formatChatMessages,
@@ -645,7 +829,6 @@ export {
   AEGON_MODELS,
   PUBLISHED_MODELS,
   findModel,
-  recommendedModel,
   type AegonDrafterFile,
   type AegonDrafterSpec,
   type AegonModelSpec,
@@ -670,6 +853,9 @@ export default {
   isAegonError,
   getAegonErrorCode,
   statusCodeToErrorCode,
+  getDeviceTotalRamBytes,
+  isHexagonAvailable,
+  recommendedModel,
   createEngine,
   destroyEngine,
   loadModel,
@@ -689,6 +875,11 @@ export default {
   getVisionStats,
   packFile,
   cancelPack,
+  downloadModel,
+  cancelDownload,
+  isModelDownloaded,
+  deleteDownloadedModel,
   addTokenListener,
   addPackProgressListener,
+  addDownloadProgressListener,
 };

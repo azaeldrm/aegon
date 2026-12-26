@@ -18,6 +18,7 @@
     "build": "tsc",
     "clean": "rm -rf build",
     "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
     "sync-libs": "bash scripts/sync-libs.sh"
   },
   "keywords": [
