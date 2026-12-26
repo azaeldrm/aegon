@@ -284,6 +284,9 @@ impl Qwen4MoeHexagonSession {
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
     ) -> Result<Qwen4VerifyStats, String> {
+        if let Some(link) = self.step_link.as_mut() {
+            link.pause()?;
+        }
         let mut dummy_prof = PrefillProf::default();
         let mut dummy_warm = PrefillProf::default();
         self.run_method16_chunk_prof(
