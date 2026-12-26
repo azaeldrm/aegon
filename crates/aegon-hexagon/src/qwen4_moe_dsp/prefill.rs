@@ -114,6 +114,32 @@ impl Qwen4MoeHexagonSession {
         if let Some(link) = self.step_link.as_mut() {
             link.pause()?;
         }
+        self.expert_cache.set_batch_prefetch_mode(true);
+        let res = self.run_method16_chunk_inner(
+            model,
+            chunk_toks,
+            pos0,
+            capture_snaps,
+            need_final_h,
+            h_streams_b,
+            aux_batch,
+            routes,
+        );
+        self.expert_cache.set_batch_prefetch_mode(false);
+        res
+    }
+
+    fn run_method16_chunk_inner(
+        &mut self,
+        model: &Qwen4MoeHexagonModel,
+        chunk_toks: &[u32],
+        pos0: usize,
+        capture_snaps: bool,
+        need_final_h: bool,
+        h_streams_b: &mut [f32],
+        aux_batch: &mut [f32],
+        routes: &mut [Qwen4RouteOut],
+    ) -> Result<Qwen4VerifyStats, String> {
         let cfg = &model.cfg;
         let batch = chunk_toks.len();
         let hs = cfg.hidden_size;

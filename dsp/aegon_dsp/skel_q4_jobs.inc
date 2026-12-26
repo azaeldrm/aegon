@@ -50,6 +50,9 @@ static void run_q4_gemv_slice(uint32_t tid) {
         } else {
             run_q4_gemv_soa_blk64(job->qs_all, job->sc_all, job->out, r0, r1, n_blk64);
         }
+        if (job->has_out_scale != 0u) {
+            hvx_vec_scale_inplace(job->out + r0, job->out_scale, r1 - r0);
+        }
         return;
     }
 
@@ -145,6 +148,9 @@ static void run_q4_gemv_slice(uint32_t tid) {
         } else {
             job->out[r] = hvx_reduce_qf32_scalar(acc_qf32);
         }
+    }
+    if (job->has_out_scale != 0u) {
+        hvx_vec_scale_inplace(job->out + r0, job->out_scale, r1 - r0);
     }
 }
 

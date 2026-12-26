@@ -8,6 +8,8 @@ static void dispatch_q4_gemv(const uint8_t *qs_all, const uint16_t *sc_all, uint
     g_ctx.job.udma_mode = 0u;
     g_ctx.job.udma_tile_cap = UDMA_DEFAULT_TILE_CAP;
     g_ctx.job.top2_mode = 0u;
+    g_ctx.job.has_out_scale = 0u;
+    g_ctx.job.out_scale = 1.0f;
     g_ctx.job.udma_status = 0u;
     g_ctx.job.udma_flags = 0u;
     g_ctx.job.out = out;
@@ -28,12 +30,36 @@ static void dispatch_q4_gemv_udma(
     g_ctx.job.udma_mode = udma_mode;
     g_ctx.job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
     g_ctx.job.top2_mode = 0u;
+    g_ctx.job.has_out_scale = 0u;
+    g_ctx.job.out_scale = 1.0f;
     g_ctx.job.udma_status = 0u;
     g_ctx.job.udma_flags = 0u;
     g_ctx.job.out = out;
     dispatch_current_job();
     if (out_dm_status) *out_dm_status |= g_ctx.job.udma_status;
     if (out_sw_flags)  *out_sw_flags  |= g_ctx.job.udma_flags;
+}
+
+static void dispatch_q4_gemv_scaled_udma(
+    const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
+    float *out, uint32_t has_scale, float out_scale
+) {
+    uint32_t use_udma = (udma_runtime_ready() && cols >= 256u && (cols & 255u) == 0u) ? 1u : 0u;
+    g_ctx.job_kind = use_udma ? JOB_KIND_GEMV_UDMA : JOB_KIND_GEMV;
+    g_ctx.job.qs_all = qs_all;
+    g_ctx.job.sc_all = sc_all;
+    g_ctx.job.rows = rows;
+    g_ctx.job.cols = cols;
+    g_ctx.job.row_stride = 0u;
+    g_ctx.job.udma_mode = use_udma ? g_udma_default_mode : 0u;
+    g_ctx.job.udma_tile_cap = UDMA_DEFAULT_TILE_CAP;
+    g_ctx.job.top2_mode = 0u;
+    g_ctx.job.has_out_scale = has_scale;
+    g_ctx.job.out_scale = out_scale;
+    g_ctx.job.udma_status = 0u;
+    g_ctx.job.udma_flags = 0u;
+    g_ctx.job.out = out;
+    dispatch_current_job();
 }
 
 static void dispatch_q4_gemv_top2_mode(
@@ -51,6 +77,8 @@ static void dispatch_q4_gemv_top2_mode(
     g_ctx.job.udma_mode = udma_mode;
     g_ctx.job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
     g_ctx.job.top2_mode = 1u;
+    g_ctx.job.has_out_scale = 0u;
+    g_ctx.job.out_scale = 1.0f;
     g_ctx.job.udma_status = 0u;
     g_ctx.job.udma_flags = 0u;
     g_ctx.job.out = NULL;
@@ -948,7 +976,7 @@ static void dispatch_f32_gemm_ab_b(
     dispatch_current_job();
 }
 
-#define UDMA_MIN_F32_BYTES (2048u * 1024u)
+#define UDMA_MIN_F32_BYTES (512u * 1024u)
 static void dispatch_f32_gemv(
     const float *mat0, const float *mat1, const float *x,
     float *out0, float *out1, uint32_t rows, uint32_t cols
@@ -994,5 +1022,79 @@ static void dispatch_hc_sigmoid_mix_b(
     g_ctx.hc_mix_job.hc = hc;
     g_ctx.hc_mix_job.batch = batch;
     g_ctx.hc_mix_job.inv_hc = inv_hc;
+    dispatch_current_job();
+}
+
+__attribute__((noinline))
+static void dispatch_hc_up_mix_quant(
+    const uint8_t *up_qs, const uint16_t *up_sc,
+    const float *hc_norm_buf, float *mixed_out,
+    uint32_t hs, uint32_t hc, float inv_hc, uint32_t quant_q4
+) {
+    uint32_t nxt = g_ctx.act_bank ^ 1u;
+    g_ctx.job_kind = JOB_KIND_HC_UP_MIX_QUANT;
+    g_ctx.hc_umq_job.up_qs = up_qs;
+    g_ctx.hc_umq_job.up_sc = up_sc;
+    g_ctx.hc_umq_job.hc_norm_buf = hc_norm_buf;
+    g_ctx.hc_umq_job.mixed_out = mixed_out;
+    g_ctx.hc_umq_job.hs = hs;
+    g_ctx.hc_umq_job.hc = hc;
+    g_ctx.hc_umq_job.inv_hc = inv_hc;
+    g_ctx.hc_umq_job.quant_q4 = quant_q4;
+    g_ctx.hc_umq_job.udma_mode = udma_runtime_ready() ? g_udma_default_mode : 0u;
+    dispatch_current_job();
+    if (quant_q4) {
+        commit_glu_dst_bank(MAT_DTYPE_Q4_G32, nxt);
+    }
+}
+
+__attribute__((noinline))
+static void dispatch_q4_gemv_multi3(
+    const uint8_t *qs0, const uint16_t *sc0, uint32_t rows0, float *out0,
+    const uint8_t *qs1, const uint16_t *sc1, uint32_t rows1, float *out1,
+    const uint8_t *qs2, const uint16_t *sc2, uint32_t rows2, float *out2,
+    uint32_t cols
+) {
+    uint32_t total_rows = rows0 + rows1 + rows2;
+    g_ctx.job_kind = JOB_KIND_Q4_GEMV_MULTI;
+    g_ctx.q4_multi_job.qs[0] = qs0; g_ctx.q4_multi_job.sc[0] = sc0; g_ctx.q4_multi_job.rows[0] = rows0; g_ctx.q4_multi_job.out[0] = out0;
+    g_ctx.q4_multi_job.qs[1] = qs1; g_ctx.q4_multi_job.sc[1] = sc1; g_ctx.q4_multi_job.rows[1] = rows1; g_ctx.q4_multi_job.out[1] = out1;
+    g_ctx.q4_multi_job.qs[2] = qs2; g_ctx.q4_multi_job.sc[2] = sc2; g_ctx.q4_multi_job.rows[2] = rows2; g_ctx.q4_multi_job.out[2] = out2;
+    g_ctx.q4_multi_job.n_mats = 3u;
+    g_ctx.q4_multi_job.cols = cols;
+    g_ctx.q4_multi_job.udma_mode = (udma_runtime_ready()
+        && udma_gemv_big_enough(total_rows, cols)
+        && cols >= 256u
+        && (cols & 255u) == 0u) ? g_udma_default_mode : 0u;
+    dispatch_current_job();
+}
+
+__attribute__((noinline))
+static void dispatch_q4_dn_qkv_beta_conv(
+    const uint8_t *qkv_qs, const uint16_t *qkv_sc,
+    uint32_t qkv_total_rows, uint32_t qkv_dim, uint32_t cols,
+    float *qkv_out,
+    const float *conv_w, float *conv_hist, float *conv_out,
+    const float *ba_f32, const float *x_f32, float *ba_out, uint32_t ba_rows
+) {
+    g_ctx.job_kind = JOB_KIND_Q4_DN_QKV_BETA_CONV;
+    g_ctx.dn_qbc_job.qkv_qs = qkv_qs;
+    g_ctx.dn_qbc_job.qkv_sc = qkv_sc;
+    g_ctx.dn_qbc_job.qkv_total_rows = qkv_total_rows;
+    g_ctx.dn_qbc_job.qkv_dim = qkv_dim;
+    g_ctx.dn_qbc_job.cols = cols;
+    g_ctx.dn_qbc_job.qkv_out = qkv_out;
+    g_ctx.dn_qbc_job.conv_w = conv_w;
+    g_ctx.dn_qbc_job.conv_hist = conv_hist;
+    g_ctx.dn_qbc_job.conv_out = conv_out;
+    g_ctx.dn_qbc_job.ba_f32 = ba_f32;
+    g_ctx.dn_qbc_job.x_f32 = x_f32;
+    g_ctx.dn_qbc_job.ba_out = ba_out;
+    g_ctx.dn_qbc_job.ba_rows = ba_rows;
+    g_ctx.dn_qbc_job.udma_mode = (udma_runtime_ready()
+        && cols >= 256u
+        && (cols & 255u) == 0u
+        && cols * 8u <= UDMA_SLOT_BYTES
+        && ((((uintptr_t)ba_f32) | ((uintptr_t)x_f32)) & 127u) == 0u) ? g_udma_default_mode : 0u;
     dispatch_current_job();
 }

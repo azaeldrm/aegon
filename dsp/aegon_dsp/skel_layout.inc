@@ -168,6 +168,11 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_DORY2_CONV_SILU         120u
 #define JOB_KIND_DORY2_COND              121u
 #define JOB_KIND_DFLASH_TOPK             122u
+#define JOB_KIND_HC_UP_MIX_QUANT         123u
+#define JOB_KIND_Q4_GEMV_MULTI           124u
+#define JOB_KIND_Q4_DN_QKV_BETA_CONV     125u
+#define JOB_KIND_DELTANET_QUANT          126u
+#define JOB_KIND_ATTN_PREP_QUANT         127u
 
 #define MAT_DTYPE_Q4_G32 0u
 #define MAT_DTYPE_Q3_G32 1u
@@ -236,6 +241,8 @@ typedef struct {
     uint32_t udma_mode;
     uint32_t udma_tile_cap;
     uint32_t top2_mode;
+    uint32_t has_out_scale;
+    float    out_scale;
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } gemv_job_t;

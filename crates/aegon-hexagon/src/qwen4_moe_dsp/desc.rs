@@ -84,6 +84,13 @@ pub(crate) struct Qwen4LayerDesc {
 }
 const _: () = assert!(std::mem::size_of::<Qwen4LayerDesc>() == 312);
 
+impl Qwen4LayerDesc {
+    pub(crate) fn as_bytes(&self) -> &[u8; 312] {
+        // SAFETY: same size (checked above), `repr(C)`, no padding.
+        unsafe { &*(self as *const Self).cast() }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Qwen4RouteOut {

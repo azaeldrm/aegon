@@ -124,6 +124,11 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_DORY2_CONV_SILU:        run_dory2_conv_silu_slice(tid); break;
         case JOB_KIND_DORY2_COND:             run_dory2_cond_slice(tid); break;
         case JOB_KIND_DFLASH_TOPK:            run_dflash_topk_slice(tid); break;
+        case JOB_KIND_HC_UP_MIX_QUANT:        run_hc_up_mix_quant_slice(tid); break;
+        case JOB_KIND_Q4_GEMV_MULTI:          run_q4_gemv_multi_slice(tid); break;
+        case JOB_KIND_Q4_DN_QKV_BETA_CONV:    run_q4_dn_qkv_beta_conv_slice(tid); break;
+        case JOB_KIND_DELTANET_QUANT:         run_deltanet_quant_slice(tid); break;
+        case JOB_KIND_ATTN_PREP_QUANT:        run_attn_prep_quant_slice(tid); break;
         default: break;
     }
 }

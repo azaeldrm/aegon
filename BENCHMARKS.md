@@ -1178,6 +1178,33 @@ Conditions: on battery (77% → 57%), background apps closed. The LFM3 NPU runs 
 
 ---
 
+### Z. Faster non-expert work for `Qwen4-35B-A3B` on the NPU (`feature/moe-trunk-fusion`, `935759a`, 2026-12-25, S24 Ultra)
+
+Before = `d5789ad`. Hexagon, `Qwen4-35B-A3B` `Q2_G64`, `--temp 0`, `AEGON_PROFILE=1`, on battery, 29.3–36.9 °C over the session, runs in alternating order. Logits hashes are identical before and after in every pair (replay `8195af03688f1825`, prose `9f234a9546f6b5fc`, needle `9185f7280113c4c3`, needle without drafting `cd30befa529c8a89`), the text is the same, and every needle run returns `ORION-9472`.
+
+What changed:
+- **Step link works again.** Since the NPU is released at the end of model load, the one long FastRPC call that serves decode steps failed to start (`method=27 0x4e`) and every step paid separate calls. It now starts while the NPU is released. This also affects MiniCPM5-15B, which was not measured here.
+- **Fewer, fused NPU passes** for the non-expert layer work, with more weights streamed by User DMA: worker barriers per token 760 → 440.
+- **Host work hidden behind the NPU**: next-layer expert prediction and cache write-back no longer run on the decode thread between NPU steps; 4 prefetch readers in decode, 2 during batched prefill and verify.
+
+**Z1. Decode, tok/s**
+
+| | Before | After |
+| :--- | :---: | :---: |
+| Prose, 127 tokens (3 runs) | `7.37`, `7.39`, `6.83` | **`8.50`, `8.92`, `8.72`** |
+| 613-token needle, plain (drafting off) | `6.57` | **`9.13`** |
+| 613-token needle, n-gram drafting (default) | `6.94` | `6.82` |
+
+**Z2. Prefill, tok/s**: 613 tokens `11.22`, `10.83` before, `10.99`, `10.98` after; 35-token prompt `7.65`–`7.93` before, `7.43`–`7.97` after. Peak RSS `2.2`–`2.6 GB` on both builds.
+
+**Z3. ms per token, experts already in memory** (`AEGON_MOE_REPLAY=1`): `89.4` → **`57.8`**. Of that, non-expert NPU work `38.2` → `29.9`, call overhead `14.4` → `1.4`.
+
+**Z4. Where a real prose token goes after the change** (107.5 ms): waiting for experts from flash `34.5`, NPU calls `60.9` (non-expert `35.5`, experts `15.2`, output layer `5.9`, call overhead `4.3`), logits on the CPU `8.2`.
+
+- **Not adopted: a page-cache RAM tier** for evicted experts (`AEGON_MOE_RAM_TIER_BACKEND=pagecache`, off by default). The kernel reclaimed about 60% of the experts it parked; 613-token needle prefill fell to `9.70` and drafted decode to `5.52` (separate session, 34–35 °C). This `Q2_G64` pack is not 4 KiB-aligned, so it reads experts through `mmap` and the file cache already acts as the RAM tier.
+- **An intermediate build was slower on prefill and drafted decode** (613-token prefill `9.85`, drafted needle `5.27`): `madvise` at prefetch submit blocked the decode thread. Removed in the final build.
+- MiniCPM5-15B-A2.5B was not on the phone and was not measured.
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).

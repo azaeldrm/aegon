@@ -188,7 +188,62 @@ typedef struct {
     float *out;
     uint32_t hs;
     float eps;
+    float *h_streams_mut;
+    const float *inject_src;
+    const float *inject_w;
 } hc_norm_quant_job_t;
+
+typedef struct {
+    const uint8_t  *up_qs;
+    const uint16_t *up_sc;
+    const float    *hc_norm_buf;
+    float          *mixed_out;
+    uint32_t        hs;
+    uint32_t        hc;
+    uint32_t        quant_q4;
+    float           inv_hc;
+    uint32_t        udma_mode;
+} hc_up_mix_quant_job_t;
+
+typedef struct {
+    const uint8_t  *qs[3];
+    const uint16_t *sc[3];
+    float          *out[3];
+    uint32_t        rows[3];
+    uint32_t        n_mats;
+    uint32_t        cols;
+    uint32_t        udma_mode;
+} q4_gemv_multi_job_t;
+
+typedef struct {
+    const uint8_t  *qkv_qs;
+    const uint16_t *qkv_sc;
+    float          *qkv_out;
+    uint32_t        qkv_total_rows;
+    uint32_t        qkv_dim;
+    uint32_t        cols;
+    const float    *conv_w;
+    float          *conv_hist;
+    float          *conv_out;
+    const float    *ba_f32;
+    const float    *x_f32;
+    float          *ba_out;
+    uint32_t        ba_rows;
+    uint32_t        udma_mode;
+} q4_dn_qkv_beta_conv_job_t;
+
+typedef struct {
+    const float *q_src;
+    float       *q_dst;
+    float       *gate_dst;
+    const float *q_nw;
+    const float *cos_t;
+    const float *sin_t;
+    float        eps;
+    uint32_t     rotary_dim;
+    uint32_t     gated;
+    uint32_t     quant_out_q4;
+} attn_prep_quant_job_t;
 
 typedef struct {
     void *vtcm_base;
@@ -257,6 +312,10 @@ typedef struct {
     q4_moe_reduce_batch_job_t q4_red_b_job;
     const void *step_link_mem;
     hc_norm_quant_job_t hc_nq_job;
+    hc_up_mix_quant_job_t hc_umq_job;
+    q4_gemv_multi_job_t q4_multi_job;
+    q4_dn_qkv_beta_conv_job_t dn_qbc_job;
+    attn_prep_quant_job_t attn_pq_job;
     dory2_conv_job_t dory2_conv_job;
     dory2_gdp_job_t dory2_gdp_job;
     dory2_cond_job_t dory2_cond_job;

@@ -7,6 +7,10 @@ static void run_q4_gemv_vtcm_rem0(
         q4s_gemv_2048_vtcm(qs_sub, sc_sub, out_sub, n_rows);
         return;
     }
+    if (g_q4_short_fast && cols >= 4096u) {
+        q4s_gemv_blk64_vtcm(qs_sub, sc_sub, out_sub, n_rows, cols >> 11);
+        return;
+    }
     uint32_t q_stride = cols >> 1;
     uint32_t n_groups = cols >> 5;
     uint32_t n_blk64  = cols >> 11;
@@ -578,21 +582,12 @@ static void run_q4_gemv_glu_quant_udma_slice(uint32_t tid) {
         udma_build_1d(d1, d2,   gj->gate_sc + (size_t)r_cur * n_col_groups, slot_buf[0] + 48u * 1024u,  take_cur * sc_row_bytes, ctrl_flags);
         udma_build_1d(d2, d3,   gj->up_qs   + (size_t)r_cur * q_stride,     slot_buf[0] + 64u * 1024u,  take_cur * q_stride,     ctrl_flags);
         udma_build_1d(d3, NULL, gj->up_sc   + (size_t)r_cur * n_col_groups, slot_buf[0] + 112u * 1024u, take_cur * sc_row_bytes, ctrl_flags);
-        udma_desc_publish(d0); udma_desc_publish(d1); udma_desc_publish(d2); udma_desc_publish(d3);
+        udma_desc_clean_nosync(d0); udma_desc_clean_nosync(d1); udma_desc_clean_nosync(d2); udma_desc_clean_nosync(d3);
+        udma_desc_sync();
         udma_start(d0);
     }
 
     while (r_cur < r1) {
-        uint32_t dm_raw = 0u;
-        int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
-        dm_st |= dm_raw;
-        if (rc != UDMA_OK) {
-            sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
-            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
-            run_q4_gemv_glu_quant_range(gj, (r_cur & ~(unit_rows - 1u)) >> 5, g1, unit_g, tid);
-            break;
-        }
-
         uint32_t r_next = r_cur + take_cur;
         uint32_t take_next = 0u;
         uint32_t nxt = cur ^ 1u;
@@ -606,8 +601,22 @@ static void run_q4_gemv_glu_quant_udma_slice(uint32_t tid) {
             udma_build_1d(d1, d2,   gj->gate_sc + (size_t)r_next * n_col_groups, slot_buf[nxt] + 48u * 1024u,  take_next * sc_row_bytes, ctrl_flags);
             udma_build_1d(d2, d3,   gj->up_qs   + (size_t)r_next * q_stride,     slot_buf[nxt] + 64u * 1024u,  take_next * q_stride,     ctrl_flags);
             udma_build_1d(d3, NULL, gj->up_sc   + (size_t)r_next * n_col_groups, slot_buf[nxt] + 112u * 1024u, take_next * sc_row_bytes, ctrl_flags);
-            udma_desc_publish(d0); udma_desc_publish(d1); udma_desc_publish(d2); udma_desc_publish(d3);
-            udma_start(d0);
+            udma_desc_clean_nosync(d0); udma_desc_clean_nosync(d1); udma_desc_clean_nosync(d2); udma_desc_clean_nosync(d3);
+            udma_desc_sync();
+        }
+
+        uint32_t dm_raw = 0u;
+        int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
+        dm_st |= dm_raw;
+        if (rc != UDMA_OK) {
+            sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            run_q4_gemv_glu_quant_range(gj, (r_cur & ~(unit_rows - 1u)) >> 5, g1, unit_g, tid);
+            break;
+        }
+
+        if (take_next > 0u) {
+            udma_start(&desc_bank[nxt][0].d1);
         }
 
         uint32_t acc_off = r_cur & (unit_rows - 1u);
@@ -736,10 +745,18 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
     uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes;
     _Static_assert(96u * 1024u + 31u * 1024u + 1024u <= UDMA_SLOT_BYTES, "Q4 UDMA VTCM slot partition plus 1024B scale tail exceeds UDMA_SLOT_BYTES");
     uint32_t tile_rows = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
-    uint32_t tile_cap = job->udma_tile_cap ? job->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
+    uint32_t default_cap = (cols == 256u) ? 512u
+        : (cols == 512u) ? 256u
+        : (cols == 1024u) ? 128u
+        : (cols == 2048u) ? 96u
+        : UDMA_DEFAULT_TILE_CAP;
+    uint32_t tile_cap = (job->udma_tile_cap && job->udma_tile_cap != UDMA_DEFAULT_TILE_CAP)
+        ? job->udma_tile_cap
+        : default_cap;
     if (tile_rows > tile_cap) tile_rows = tile_cap;
     if (job->top2_mode != 0u && tile_rows > AEGON_TOP2_TILE_ROWS) tile_rows = AEGON_TOP2_TILE_ROWS;
-    tile_rows &= ~1u;
+    if (job->has_out_scale != 0u && tile_rows >= 32u) tile_rows &= ~31u;
+    else tile_rows &= ~1u;
 
     if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
         || g_ctx.vtcm_bytes < UDMA_VTCM_MIN_BYTES
@@ -781,12 +798,27 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
         udma_desc_1d_t *ds = &desc_bank[0][1].d1;
         udma_build_1d(dq, ds,   job->qs_all + (size_t)r_cur * q_stride, slot_buf[0] + 0u,          take_cur * q_stride,     ctrl_flags);
         udma_build_1d(ds, NULL, job->sc_all + (size_t)r_cur * n_groups, slot_buf[0] + 96u * 1024u, take_cur * sc_row_bytes, ctrl_flags);
-        udma_desc_publish(dq);
-        udma_desc_publish(ds);
+        udma_desc_clean_nosync(dq);
+        udma_desc_clean_nosync(ds);
+        udma_desc_sync();
         udma_start(dq);
     }
 
     while (r_cur < r1) {
+        uint32_t r_next = r_cur + take_cur;
+        uint32_t take_next = 0u;
+        uint32_t nxt = cur ^ 1u;
+        if (r_next < r1) {
+            take_next = (r1 - r_next) < tile_rows ? (r1 - r_next) : tile_rows;
+            udma_desc_1d_t *dq = &desc_bank[nxt][0].d1;
+            udma_desc_1d_t *ds = &desc_bank[nxt][1].d1;
+            udma_build_1d(dq, ds,   job->qs_all + (size_t)r_next * q_stride, slot_buf[nxt] + 0u,          take_next * q_stride,     ctrl_flags);
+            udma_build_1d(ds, NULL, job->sc_all + (size_t)r_next * n_groups, slot_buf[nxt] + 96u * 1024u, take_next * sc_row_bytes, ctrl_flags);
+            udma_desc_clean_nosync(dq);
+            udma_desc_clean_nosync(ds);
+            udma_desc_sync();
+        }
+
         uint32_t dm_raw = 0u;
         int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
         dm_st |= dm_raw;
@@ -797,22 +829,15 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
                 run_q4_gemv_fallback_top2(job, r_cur, r1, v_tail_mask, sc_pad64, &g_ctx.thr_top2[tid][0], g_top2_tile_out[tid]);
             } else {
                 run_q4_gemv_fallback_range(job, r_cur, r1, v_tail_mask, sc_pad64);
+                if (job->has_out_scale != 0u) {
+                    hvx_vec_scale_inplace(job->out + r_cur, job->out_scale, r1 - r_cur);
+                }
             }
             break;
         }
 
-        uint32_t r_next = r_cur + take_cur;
-        uint32_t take_next = 0u;
-        uint32_t nxt = cur ^ 1u;
-        if (r_next < r1) {
-            take_next = (r1 - r_next) < tile_rows ? (r1 - r_next) : tile_rows;
-            udma_desc_1d_t *dq = &desc_bank[nxt][0].d1;
-            udma_desc_1d_t *ds = &desc_bank[nxt][1].d1;
-            udma_build_1d(dq, ds,   job->qs_all + (size_t)r_next * q_stride, slot_buf[nxt] + 0u,          take_next * q_stride,     ctrl_flags);
-            udma_build_1d(ds, NULL, job->sc_all + (size_t)r_next * n_groups, slot_buf[nxt] + 96u * 1024u, take_next * sc_row_bytes, ctrl_flags);
-            udma_desc_publish(dq);
-            udma_desc_publish(ds);
-            udma_start(dq);
+        if (take_next > 0u) {
+            udma_start(&desc_bank[nxt][0].d1);
         }
 
         const uint8_t *qs_tile = slot_buf[cur];
@@ -823,6 +848,9 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
             aegon_top2_update_slice(&g_ctx.thr_top2[tid][0], tile_out, r_cur, take_cur);
         } else {
             run_q4_gemv_subblock_vtcm(qs_tile, sc_tile, job->out + r_cur, take_cur, cols, v_tail_mask);
+            if (job->has_out_scale != 0u) {
+                hvx_vec_scale_inplace(job->out + r_cur, job->out_scale, take_cur);
+            }
         }
 
         r_cur = r_next;

@@ -2827,7 +2827,7 @@ fn make_tracking_step_link_session(
                     *rc_ptr = 0;
                     st_c.fetch_add(1, Ordering::SeqCst);
                 } else {
-                    *rc_ptr = if method == 9 || method == 14 || method == 15 {
+                    *rc_ptr = if method == 8 || method == 9 || method == 14 || method == 15 {
                         0
                     } else {
                         -99
@@ -3083,31 +3083,27 @@ fn step_link_paused_before_method3_and_method8() {
 
         sess.invoke_layer_start(&model, 1, 0, false, &mut route)
             .unwrap();
-        assert!(!ctr.in_flight.load(Ordering::SeqCst));
-        assert!(!sess.step_link.as_ref().unwrap().is_serving());
-        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 1);
+        assert!(ctr.in_flight.load(Ordering::SeqCst));
+        assert!(sess.step_link.as_ref().unwrap().is_serving());
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before);
+        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), calls_after_l0);
 
         sess.invoke_layer_start(&model, 0, 1, false, &mut route)
             .unwrap();
-        assert!(!ctr.in_flight.load(Ordering::SeqCst));
-        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 1);
-
-        arm_session_step_link(&mut sess);
-        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), calls_after_l0 + 1);
         assert!(ctr.in_flight.load(Ordering::SeqCst));
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before);
+        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), calls_after_l0);
 
         sess.compute_final_logits(&model).unwrap();
         assert!(!ctr.in_flight.load(Ordering::SeqCst));
         assert!(!sess.step_link.as_ref().unwrap().is_serving());
-        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 2);
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 1);
 
         sess.invoke_layer_start(&model, 0, 2, false, &mut route)
             .unwrap();
-        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 2);
-
-        arm_session_step_link(&mut sess);
-        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), calls_after_l0 + 2);
         assert!(ctr.in_flight.load(Ordering::SeqCst));
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 1);
+        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), calls_after_l0 + 1);
 
         drop(sess);
         let _ = std::fs::remove_file(&tmp_path);

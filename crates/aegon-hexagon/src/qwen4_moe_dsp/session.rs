@@ -1074,6 +1074,8 @@ impl Qwen4MoeHexagonSession {
         let mut aux_b = std::mem::take(&mut self.verify_aux_b);
         let mut routes = [Qwen4RouteOut::default(); MAX_VERIFY_BATCH];
 
+        let t_verify = moe_prof::start();
+        let _prof_guard = moe_prof::PhaseGuard::enter(moe_prof::UNTIMED);
         let run_res = self.run_method16_chunk(
             &model,
             tokens,
@@ -1089,6 +1091,10 @@ impl Qwen4MoeHexagonSession {
         let mut pass_stats = run_res?;
 
         self.compute_final_logits_batch(&model, b)?;
+        drop(_prof_guard);
+        if let Some(t) = t_verify {
+            moe_prof::VERIFY_RPC.add(t);
+        }
         if !self.aux_hidden_layers.is_empty() {
             self.aux_tap_rows = b;
             self.aux_tap_host_synced.set(false);

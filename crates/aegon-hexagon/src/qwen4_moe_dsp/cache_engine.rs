@@ -24,6 +24,7 @@ pub(crate) struct HexagonCacheEngine {
     pub(crate) prefetch_pool: PrefetchPool,
     pub(crate) slot_stride: usize,
     pub(crate) needs_dsp_sync: Vec<bool>,
+    pub(crate) needs_cpu_clean: Vec<bool>,
     pub(super) inflight_slots: Vec<(usize, usize, usize, u32, ExpertStripeSpec)>,
     pub(super) gate: PrefetchGate,
     pub(super) les_stats: PrefetchLesStats,
@@ -104,6 +105,7 @@ impl HexagonCacheEngine {
             prefetch_pool,
             slot_stride,
             needs_dsp_sync: vec![false; capacity],
+            needs_cpu_clean: vec![false; capacity],
             inflight_slots: Vec::with_capacity(64),
             gate: PrefetchGate::from_env(),
             les_stats: PrefetchLesStats::default(),
@@ -149,6 +151,7 @@ impl HexagonCacheEngine {
             prefetch_pool,
             slot_stride: max_slot_stride,
             needs_dsp_sync: vec![false; total_cap],
+            needs_cpu_clean: vec![false; total_cap],
             inflight_slots: Vec::with_capacity(64),
             gate: PrefetchGate::from_env(),
             les_stats: PrefetchLesStats::default(),
@@ -227,7 +230,7 @@ impl HexagonCacheEngine {
             .unwrap_or(0)
     }
 
-    pub(super) fn resolve_misses_against_t2(
+    pub(crate) fn resolve_misses_against_t2(
         &self,
         storage: &[ExpertSlotStorage],
         layer: usize,
@@ -293,6 +296,9 @@ impl HexagonCacheEngine {
             };
             if hit {
                 self.zero_hvx_tail(storage, slot, new_len);
+                if self.prefetch_pool.clean_dcache() {
+                    cache_write_back(storage[slot].ptr, (new_len + 128).min(slot_stride));
+                }
                 filled[ci] = true;
             }
         }
@@ -341,6 +347,9 @@ impl HexagonCacheEngine {
             };
             if hit {
                 self.zero_hvx_tail(storage, slot, new_len);
+                if self.prefetch_pool.clean_dcache() {
+                    cache_write_back(storage[slot].ptr, (new_len + 128).min(slot_stride));
+                }
                 filled[ci] = true;
             }
         }
@@ -384,16 +393,32 @@ impl HexagonCacheEngine {
 
     #[inline]
     fn finish_prefetched_slot(
-        &self,
+        &mut self,
         storage: &[ExpertSlotStorage],
         slot: usize,
         payload_bytes: usize,
         stripe: ExpertStripeSpec,
     ) {
         let stride = storage[slot].stride;
-        let dst = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, stride) };
-        stripe_expert_slot_in_place(dst, stripe);
+        let tail_end = (payload_bytes + 128).min(stride);
+        let striped = stripe.exp_fmt == EXP_FMT_Q4_STRIPE || stripe.exp_fmt == EXP_FMT_Q3_STRIPE;
+        if striped {
+            let dst = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, stride) };
+            stripe_expert_slot_in_place(dst, stripe);
+        }
         self.zero_hvx_tail(storage, slot, payload_bytes);
+        if self.prefetch_pool.clean_dcache() {
+            if striped || !self.prefetch_pool.slot_was_dcache_cleaned(slot) {
+                cache_write_back(storage[slot].ptr, tail_end);
+            } else if payload_bytes < tail_end {
+                // SAFETY: `payload_bytes < tail_end <= stride` inside `storage[slot].ptr`.
+                let tail_ptr = unsafe { storage[slot].ptr.add(payload_bytes) };
+                cache_write_back(tail_ptr, tail_end - payload_bytes);
+            }
+            self.needs_cpu_clean[slot] = false;
+        } else {
+            self.needs_cpu_clean[slot] = true;
+        }
     }
 
     pub(crate) fn reap_completed_prefetches(&mut self, storage: &[ExpertSlotStorage]) {
@@ -911,6 +936,10 @@ impl HexagonCacheEngine {
                         let payload_bytes = expert_payload_bytes(weights, layer, en, eid)?;
                         validate_slot_payload_fits(payload_bytes, st.stride, "decode hit sync")?;
                         let sync_len = (payload_bytes + 128).min(st.stride);
+                        if self.needs_cpu_clean[slot] {
+                            cache_write_back(st.ptr, sync_len);
+                            self.needs_cpu_clean[slot] = false;
+                        }
                         self.needs_dsp_sync[slot] = false;
                         miss_exec.push((st.dsp_va, w, slot_k));
                         miss_dtypes.push(dtype);
@@ -941,6 +970,10 @@ impl HexagonCacheEngine {
                     let sync_len = (payload_bytes + 128).min(st.stride);
                     let ready =
                         self.await_pending_slot_with_stripe(storage, slot, payload_bytes, stripe);
+                    if ready && self.needs_cpu_clean[slot] {
+                        cache_write_back(st.ptr, sync_len);
+                        self.needs_cpu_clean[slot] = false;
+                    }
                     self.needs_dsp_sync[slot] = false;
                     synced_slots.push(slot);
                     miss_exec.push((st.dsp_va, w, slot_k));
@@ -958,6 +991,8 @@ impl HexagonCacheEngine {
                             false,
                         ) {
                             self.zero_hvx_tail(storage, slot, payload_bytes);
+                            cache_write_back(st.ptr, sync_len);
+                            self.needs_cpu_clean[slot] = false;
                         } else {
                             let src = build_miss_src(
                                 weights,
@@ -981,6 +1016,7 @@ impl HexagonCacheEngine {
                     validate_slot_payload_fits(payload_bytes, st.stride, "decode miss")?;
                     let sync_len = (payload_bytes + 128).min(st.stride);
                     self.needs_dsp_sync[slot] = false;
+                    self.needs_cpu_clean[slot] = false;
                     synced_slots.push(slot);
                     miss_exec.push((st.dsp_va, w, slot_k));
                     miss_dtypes.push(dtype);
@@ -1107,6 +1143,7 @@ impl HexagonCacheEngine {
                         validate_slot_payload_fits(payload_bytes, st.stride, "grouped hit sync")?;
                         let sync_len = (payload_bytes + 128).min(st.stride);
                         self.needs_dsp_sync[slot] = false;
+                        self.needs_cpu_clean[slot] = false;
                         miss_groups.push(grp);
                         miss_ptrs.push(st.ptr as usize);
                         miss_sync_lens.push(sync_len);
@@ -1122,6 +1159,7 @@ impl HexagonCacheEngine {
                     let ready =
                         self.await_pending_slot_with_stripe(storage, slot, payload_bytes, stripe);
                     self.needs_dsp_sync[slot] = false;
+                    self.needs_cpu_clean[slot] = false;
                     miss_groups.push(grp);
                     miss_ptrs.push(st.ptr as usize);
                     miss_sync_lens.push(sync_len);
@@ -1159,6 +1197,7 @@ impl HexagonCacheEngine {
                     validate_slot_payload_fits(payload_bytes, st.stride, "grouped miss")?;
                     let sync_len = (payload_bytes + 128).min(st.stride);
                     self.needs_dsp_sync[slot] = false;
+                    self.needs_cpu_clean[slot] = false;
                     miss_groups.push(grp);
                     miss_ptrs.push(st.ptr as usize);
                     miss_sync_lens.push(sync_len);
@@ -1269,7 +1308,7 @@ impl HexagonCacheEngine {
         out
     }
 
-    pub(super) fn drain_prefetches(&mut self) {
+    pub(crate) fn drain_prefetches(&mut self) {
         self.cancel_all_inflight();
         self.prefetch_pool.drain_all();
     }
@@ -1279,16 +1318,18 @@ impl HexagonCacheEngine {
         if kept_slots < self.cache.capacity() {
             self.cache.resize_capacity(kept_slots);
             self.needs_dsp_sync.truncate(kept_slots);
+            self.needs_cpu_clean.truncate(kept_slots);
         }
         if new_cap != self.cache.capacity() {
             self.cache.resize_capacity(new_cap);
             self.needs_dsp_sync.resize(new_cap, false);
+            self.needs_cpu_clean.resize(new_cap, false);
         }
         self.last_la_submit = None;
         self.prefetch_pool = if self.direct_file.is_some() {
             PrefetchPool::new_direct(new_cap)
         } else {
-            PrefetchPool::new(new_cap, PREFETCH_POOL_WORKERS)
+            PrefetchPool::new(new_cap, prefetch_pool_workers())
         };
     }
 
@@ -1306,6 +1347,12 @@ impl HexagonCacheEngine {
         new_sync.extend_from_slice(&self.needs_dsp_sync[old_caps[0]..old_caps[0] + kept_caps[1]]);
         new_sync.resize(new_caps[0] + new_caps[1], false);
         self.needs_dsp_sync = new_sync;
+        let mut new_clean = Vec::with_capacity(new_caps[0] + new_caps[1]);
+        new_clean.extend_from_slice(&self.needs_cpu_clean[..kept_caps[0]]);
+        new_clean.resize(new_caps[0], false);
+        new_clean.extend_from_slice(&self.needs_cpu_clean[old_caps[0]..old_caps[0] + kept_caps[1]]);
+        new_clean.resize(new_caps[0] + new_caps[1], false);
+        self.needs_cpu_clean = new_clean;
 
         if kept_caps != old_caps {
             self.cache.resize_two_pool_capacities(kept_caps);
@@ -1318,7 +1365,7 @@ impl HexagonCacheEngine {
         self.prefetch_pool = if self.direct_file.is_some() {
             PrefetchPool::new_direct(total_cap)
         } else {
-            PrefetchPool::new(total_cap, PREFETCH_POOL_WORKERS)
+            PrefetchPool::new(total_cap, prefetch_pool_workers())
         };
     }
 }
