@@ -185,12 +185,21 @@ class PublishScript(CatalogTest):
         self.assertProblem("lfm3-2b is not in scripts/publish-hf.py")
 
     def test_renamed_published_file(self):
-        script = REAL(gen.PUBLISH_SCRIPT)
+        specs = REAL(gen.PUBLISH_SPECS)
         old = 'files={"q4": "LFM3-1.7B-q4.aegon"}'
-        self.assertIn(old, script)
+        self.assertIn(old, specs)
         self.assertProblem(
-            "lfm3-1.7b files is", {gen.PUBLISH_SCRIPT: script.replace(old, 'files={"q4": "LFM3-q4.aegon"}')}
+            "lfm3-1.7b files is", {gen.PUBLISH_SPECS: specs.replace(old, 'files={"q4": "LFM3-q4.aegon"}')}
         )
+
+    def test_arch_ids_overlay_ignores_cached_modules(self):
+        import publish_hf
+
+        self.assertIn(5, publish_hf.ARCH_IDS)
+        validate = REAL(gen.PUBLISH_VALIDATE)
+        old = '5: "Dory2",'
+        self.assertIn(old, validate)
+        self.assertProblem("ARCH_IDS differs", {gen.PUBLISH_VALIDATE: validate.replace(old, "")})
 
 
 class GeneratedFiles(CatalogTest):
@@ -241,7 +250,7 @@ class CommandLine(CatalogTest):
     def test_check_reports_and_generate_repairs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for path in (gen.CATALOG, gen.PUBLISH_SCRIPT, *OUTPUTS):
+            for path in (gen.CATALOG, *gen.PUBLISH_FILES, *OUTPUTS):
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_text(REAL(path), encoding="utf-8")
             self.assertEqual(self.run_main("--check", "--root", tmp), 0)
@@ -257,8 +266,9 @@ class CommandLine(CatalogTest):
     def test_invalid_catalog_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "scripts").mkdir()
-            (root / gen.PUBLISH_SCRIPT).write_text(REAL(gen.PUBLISH_SCRIPT), encoding="utf-8")
+            for path in gen.PUBLISH_FILES:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(REAL(path), encoding="utf-8")
             (root / gen.CATALOG).write_text("{}", encoding="utf-8")
             self.assertEqual(self.run_main("--root", tmp), 1)
             self.assertEqual({p.name for p in root.iterdir()}, {"scripts", gen.CATALOG})

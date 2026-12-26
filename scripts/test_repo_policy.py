@@ -714,7 +714,7 @@ class Contracts(PolicyTest):
         self.tampered("aegon-format", (
             (core, "EXPERT_ALIGN: u64 = 4096", "EXPERT_ALIGN: u64 = 8192", "EXPERT_ALIGN is 4096"),
             (core, "GqaDense = 4", "GqaDense = 5", "ARCH_IDS differs"),
-            ("scripts/publish-hf.py", '8: "U16"', '9: "U16"', "DTYPES differs"),
+            ("scripts/publish_hf/validate.py", '8: "U16"', '9: "U16"', "DTYPES differs"),
             ("scripts/calibrate-q4.py", "ENTRY_SIZE = 128", "ENTRY_SIZE = 64", "ENTRY_SIZE is 64"),
             ("scripts/calibrate-q4.py", 'MAGIC = b"AEGON', 'MAGIC = b"AEGOM', "file magic differs"),
             (reader, "ARCH_QWEN_MOE = 3", "ARCH_QWEN_MOE = 5", "ARCH_* differs"),

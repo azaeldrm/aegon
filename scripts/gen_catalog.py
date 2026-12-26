@@ -17,6 +17,9 @@ USAGE = "Validates models.json and writes the Kotlin, TypeScript and Dart model 
 
 CATALOG = "models.json"
 PUBLISH_SCRIPT = "scripts/publish-hf.py"
+PUBLISH_SPECS = "scripts/publish_hf/specs.py"
+PUBLISH_VALIDATE = "scripts/publish_hf/validate.py"
+PUBLISH_FILES = (PUBLISH_VALIDATE, PUBLISH_SPECS)
 SDK_KOTLIN = "android/aegon-sdk/aegon-android/src/main/java/dev/aegoninfer/aegon/AegonCatalog.kt"
 EXPO_TS = "bindings/expo-aegon/src/catalog.ts"
 FLUTTER_DART = "bindings/flutter/aegon_flutter/lib/src/catalog.dart"
@@ -185,19 +188,38 @@ def is_recommendable(model: dict[str, Any]) -> bool:
     return model["published"] and not model["isMoE"]
 
 
-def load_publish_script(source: str) -> types.ModuleType:
-    module = types.ModuleType("aegon_publish_hf")
-    module.__file__ = str(ROOT / PUBLISH_SCRIPT)
-    previous = sys.modules.get(module.__name__)
-    sys.modules[module.__name__] = module
+def load_publish_package(read: Reader) -> types.ModuleType:
+    pkg_name = "_aegon_publish_hf_overlay"
+    specs_name = f"{pkg_name}.specs"
+    validate_name = f"{pkg_name}.validate"
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = []
+    specs_mod = types.ModuleType(specs_name)
+    specs_mod.__package__ = pkg_name
+    specs_mod.__file__ = str(ROOT / PUBLISH_SPECS)
+    validate_mod = types.ModuleType(validate_name)
+    validate_mod.__package__ = pkg_name
+    validate_mod.__file__ = str(ROOT / PUBLISH_VALIDATE)
+    saved = {name: sys.modules.get(name) for name in (pkg_name, specs_name, validate_name)}
+    sys.modules[pkg_name] = pkg
+    sys.modules[specs_name] = specs_mod
+    sys.modules[validate_name] = validate_mod
     try:
-        exec(compile(source, PUBLISH_SCRIPT, "exec"), module.__dict__)
+        specs_src = read(PUBLISH_SPECS)
+        validate_src = read(PUBLISH_VALIDATE)
+        assert specs_src is not None and validate_src is not None
+        exec(compile(specs_src, PUBLISH_SPECS, "exec"), specs_mod.__dict__)
+        exec(compile(validate_src, PUBLISH_VALIDATE, "exec"), validate_mod.__dict__)
+        pkg.MODEL_REGISTRY = specs_mod.MODEL_REGISTRY
+        pkg.DEFAULT_ORG = specs_mod.DEFAULT_ORG
+        pkg.ARCH_IDS = validate_mod.ARCH_IDS
     finally:
-        if previous is None:
-            del sys.modules[module.__name__]
-        else:
-            sys.modules[module.__name__] = previous
-    return module
+        for name, previous in saved.items():
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+    return pkg
 
 
 def publish_mismatches(models: list[dict[str, Any]], publish: types.ModuleType) -> list[str]:
@@ -836,16 +858,18 @@ def render_all(models: list[dict[str, Any]]) -> dict[str, str]:
 
 
 def load_models(read: Reader) -> tuple[list[dict[str, Any]], list[str]]:
-    text, publish = read(CATALOG), read(PUBLISH_SCRIPT)
-    missing = [f"{path}: missing" for path, found in ((CATALOG, text), (PUBLISH_SCRIPT, publish)) if found is None]
-    if text is None or publish is None:
+    text = read(CATALOG)
+    publish_texts = {path: read(path) for path in PUBLISH_FILES}
+    missing = [f"{CATALOG}: missing"] if text is None else []
+    missing += [f"{path}: missing" for path, found in publish_texts.items() if found is None]
+    if missing:
         return [], missing
     try:
         models = parse_catalog(text)
     except CatalogError as e:
         message = str(e)
         return [], [message if message.startswith(CATALOG) else f"{CATALOG}: {message}"]
-    return models, publish_mismatches(models, load_publish_script(publish))
+    return models, publish_mismatches(models, load_publish_package(read))
 
 
 def catalog_problems(read: Reader) -> list[str]:

@@ -904,7 +904,7 @@ def check_format(repo: Source) -> list[str]:
     bad: list[str] = []
     code = code_of(repo, FORMAT)
     ours = {name: evaluate(value, dict(RUST_CONST.findall(code))) for name, value in RUST_CONST.findall(code)}
-    publish, calibrate = "scripts/publish-hf.py", "scripts/calibrate-q4.py"
+    publish, calibrate = "scripts/publish_hf/validate.py", "scripts/calibrate-q4.py"
     python = {path: code_of(repo, path) for path in (publish, calibrate)}
     values = {path: dict(re.findall(PYTHON_CONST, text, re.M)) for path, text in python.items()}
     for path, names in (
