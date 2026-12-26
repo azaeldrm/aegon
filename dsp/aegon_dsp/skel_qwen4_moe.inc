@@ -791,27 +791,36 @@ static void run_qwen4_trunk_inplace(
 
     uint32_t n_exp = L->num_experts;
     uint32_t top_k = L->top_k;
-    dispatch_f32_gemv(
-        (const float *)(slab + L->router_f32_off), NULL,
-        g_q4_mixed_in, router_logits, NULL, n_exp, hs
-    );
-    q4_step_done(Q4T_ROUTER);
+    const float *router_w = (const float *)(slab + L->router_f32_off);
     const float *r_bias = (L->router_bias_f32_off != 0u) ? (const float *)(slab + L->router_bias_f32_off) : NULL;
-    q4_route_select(
-        router_logits, r_bias, n_exp, top_k,
-        sig_bias_router, L->routed_scaling, L->router_norm_eps, route_out
-    );
-    if (__builtin_expect(g_q4_dbg_enabled, 0)) {
-        uint32_t rwords[32];
-        for (uint32_t k = 0; k < top_k; k++) {
-            rwords[k] = route_out->top_idx[k];
-            union { float f; uint32_t u; } wf = { route_out->top_w[k] };
-            rwords[top_k + k] = wf.u;
-        }
-        q4_dbg_record_u32(g_q4_dbg_layer, g_q4_dbg_tok, 4u, rwords, top_k * 2u);
-    }
+    uint32_t fuse_router_shexp = (g_q4_trunk_fuse
+        && !g_q4_dbg_enabled
+        && L->shexp_inter > 0u
+        && ffn_mixed_quant
+        && sg_dt == su_dt
+        && sg_dt == MAT_DTYPE_Q4_G32
+        && sg_st == 0u
+        && su_st == 0u
+        && sd_st == 0u) ? 1u : 0u;
 
-    q4_step_done(Q4T_TOPK);
+    if (!fuse_router_shexp) {
+        dispatch_f32_gemv(router_w, NULL, g_q4_mixed_in, router_logits, NULL, n_exp, hs);
+        q4_step_done(Q4T_ROUTER);
+        q4_route_select(
+            router_logits, r_bias, n_exp, top_k,
+            sig_bias_router, L->routed_scaling, L->router_norm_eps, route_out
+        );
+        if (__builtin_expect(g_q4_dbg_enabled, 0)) {
+            uint32_t rwords[32];
+            for (uint32_t k = 0; k < top_k; k++) {
+                rwords[k] = route_out->top_idx[k];
+                union { float f; uint32_t u; } wf = { route_out->top_w[k] };
+                rwords[top_k + k] = wf.u;
+            }
+            q4_dbg_record_u32(g_q4_dbg_layer, g_q4_dbg_tok, 4u, rwords, top_k * 2u);
+        }
+        q4_step_done(Q4T_TOPK);
+    }
 
     if (L->shexp_inter == 0u) {
         __builtin_memset(g_q4_shexp_out, 0, (size_t)hs * sizeof(float));
@@ -849,11 +858,35 @@ static void run_qwen4_trunk_inplace(
                     L->shexp_inter, hs, 1u, sd_dt, s_dn_had
                 );
             } else {
+                if (fuse_router_shexp) {
+                    uint32_t router_udma = (n_exp * hs * 4u >= UDMA_MIN_F32_BYTES && (hs & 31u) == 0u
+                        && hs * 8u <= UDMA_SLOT_BYTES
+                        && ((((uintptr_t)router_w) | ((uintptr_t)g_q4_mixed_in)) & 127u) == 0u
+                        && udma_runtime_ready()) ? 1u : 0u;
+                    g_ctx.f32_gemv_job.mat0 = router_w;
+                    g_ctx.f32_gemv_job.mat1 = NULL;
+                    g_ctx.f32_gemv_job.x = g_q4_mixed_in;
+                    g_ctx.f32_gemv_job.out0 = router_logits;
+                    g_ctx.f32_gemv_job.out1 = NULL;
+                    g_ctx.f32_gemv_job.rows = n_exp;
+                    g_ctx.f32_gemv_job.cols = hs;
+                    g_q4_fused_router_job.use_udma = router_udma;
+                    g_q4_fused_router_job.active = 1u;
+                }
                 dispatch_q4_gemv_glu_quant_full(
                     slab + L->shexp_gate_qs_off, (const uint16_t *)(slab + L->shexp_gate_sc_off),
                     slab + L->shexp_up_qs_off,   (const uint16_t *)(slab + L->shexp_up_sc_off),
                     L->shexp_inter, hs, 1u, sd_dt, s_dn_had
                 );
+                if (fuse_router_shexp) {
+                    g_q4_fused_router_job.active = 0u;
+                    q4_step_done(Q4T_ROUTER);
+                    q4_route_select(
+                        router_logits, r_bias, n_exp, top_k,
+                        sig_bias_router, L->routed_scaling, L->router_norm_eps, route_out
+                    );
+                    q4_step_done(Q4T_TOPK);
+                }
             }
         } else {
             dispatch_mat_gemv_ex(sg_dt, sg_st, slab + L->shexp_gate_qs_off, slab + L->shexp_gate_hi_off, (const uint16_t *)(slab + L->shexp_gate_sc_off), L->shexp_inter, hs, shexp_gate);

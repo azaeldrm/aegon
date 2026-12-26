@@ -485,8 +485,21 @@ static void run_q4_gemv_glu_quant_range(
     }
 }
 
+typedef struct {
+    uint32_t active;
+    uint32_t use_udma;
+} q4_fused_router_job_t;
+static q4_fused_router_job_t g_q4_fused_router_job;
+
 __attribute__((noinline))
 static void run_q4_gemv_glu_quant_slice(uint32_t tid) {
+    if (g_q4_fused_router_job.active) {
+        if (g_q4_fused_router_job.use_udma && __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) == 0u) {
+            run_f32_gemv_udma_slice(tid);
+        } else {
+            run_f32_gemv_slice(tid);
+        }
+    }
     const gemv_glu_job_t *gj = &g_ctx.glu_job;
     uint32_t nt = g_ctx.n_threads;
     uint32_t rows = gj->rows;
@@ -505,6 +518,13 @@ static void run_q4_gemv_glu_quant_slice(uint32_t tid) {
 
 __attribute__((noinline))
 static void run_q4_gemv_glu_quant_udma_slice(uint32_t tid) {
+    if (g_q4_fused_router_job.active) {
+        if (g_q4_fused_router_job.use_udma && __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) == 0u) {
+            run_f32_gemv_udma_slice(tid);
+        } else {
+            run_f32_gemv_slice(tid);
+        }
+    }
     const gemv_glu_job_t *gj = &g_ctx.glu_job;
     uint32_t nt = g_ctx.n_threads;
     uint32_t rows = gj->rows;
@@ -570,6 +590,69 @@ static void run_q4_gemv_glu_quant_udma_slice(uint32_t tid) {
 
     uint32_t r0 = g0 << 5;
     uint32_t r1 = g1 << 5;
+    if (cols == 2048u && unit_rows == 128u && ((r1 - r0) & 127u) == 0u) {
+        _Static_assert(64u * 1024u + 64u * 128u + 1024u <= UDMA_SLOT_BYTES, "Q4 GLU 64-row gate-then-up UDMA tile exceeds UDMA_SLOT_BYTES");
+        uint32_t n_phases = ((r1 - r0) >> 6) << 1;
+        uint32_t cur = 0u;
+        {
+            udma_desc_1d_t *d0 = &desc_bank[0][0].d1;
+            udma_desc_1d_t *d1 = &desc_bank[0][1].d1;
+            udma_build_1d(d0, d1,   gj->gate_qs + (size_t)r0 * q_stride,     slot_buf[0] + 0u,          64u * q_stride,     ctrl_flags);
+            udma_build_1d(d1, NULL, gj->gate_sc + (size_t)r0 * n_col_groups, slot_buf[0] + 64u * 1024u, 64u * sc_row_bytes, ctrl_flags);
+            udma_desc_clean_nosync(d0);
+            udma_desc_clean_nosync(d1);
+            udma_desc_sync();
+            udma_start(d0);
+        }
+        for (uint32_t p = 0u; p < n_phases; p++) {
+            uint32_t nxt = cur ^ 1u;
+            uint32_t blk64 = p >> 1;
+            uint32_t is_up = p & 1u;
+            uint32_t rp = r0 + (blk64 << 6);
+            if (p + 1u < n_phases) {
+                uint32_t nb = (p + 1u) >> 1;
+                uint32_t nu = (p + 1u) & 1u;
+                uint32_t rn = r0 + (nb << 6);
+                const uint8_t *nq = nu ? gj->up_qs : gj->gate_qs;
+                const uint16_t *ns = nu ? gj->up_sc : gj->gate_sc;
+                udma_desc_1d_t *d0 = &desc_bank[nxt][0].d1;
+                udma_desc_1d_t *d1 = &desc_bank[nxt][1].d1;
+                udma_build_1d(d0, d1,   nq + (size_t)rn * q_stride,     slot_buf[nxt] + 0u,          64u * q_stride,     ctrl_flags);
+                udma_build_1d(d1, NULL, ns + (size_t)rn * n_col_groups, slot_buf[nxt] + 64u * 1024u, 64u * sc_row_bytes, ctrl_flags);
+                udma_desc_clean_nosync(d0);
+                udma_desc_clean_nosync(d1);
+                udma_desc_sync();
+            }
+            uint32_t dm_raw = 0u;
+            int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
+            dm_st |= dm_raw;
+            if (rc != UDMA_OK) {
+                sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
+                __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+                run_q4_gemv_glu_quant_range(gj, (rp & ~(unit_rows - 1u)) >> 5, g1, unit_g, tid);
+                break;
+            }
+            if (p + 1u < n_phases) {
+                udma_start(&desc_bank[nxt][0].d1);
+            }
+            float *dst_buf = (is_up ? u128 : g128) + ((blk64 & 1u) << 6);
+            run_q4_gemv_subblock_vtcm(
+                slot_buf[cur] + 0u, (const uint16_t *)(slot_buf[cur] + 64u * 1024u),
+                dst_buf, 64u, cols, v_tail_mask
+            );
+            if (is_up != 0u && (blk64 & 1u) != 0u) {
+                hvx_glu_fwht_quant_store_block(
+                    g128, u128, (rp - 64u) >> 5, unit_g,
+                    gj->is_silu, gj->dst_dtype, gj->dst_had_log2, &gj->dst
+                );
+            }
+            cur = nxt;
+        }
+        if (tid == 0u) hvx_glu_pad_dst_tail(n_row_groups, gj->dst_dtype, &gj->dst);
+        __atomic_fetch_or(&g_ctx.glu_job.udma_status, dm_st, __ATOMIC_RELAXED);
+        __atomic_fetch_or(&g_ctx.glu_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
+        return;
+    }
     uint32_t cur = 0u;
     uint32_t r_cur = r0;
     uint32_t take_cur = (r1 - r_cur) < sub_rows ? (r1 - r_cur) : sub_rows;
