@@ -131,7 +131,31 @@ pub fn parse_ram_tier_backend(raw: Option<&str>) -> RamTierBackend {
     RamTierBackend::Auto
 }
 
+thread_local! {
+    static RAM_TIER_BACKEND_OVERRIDE: Cell<Option<RamTierBackend>> = const { Cell::new(None) };
+}
+
+pub struct ScopedRamTierBackendOverride {
+    prev: Option<RamTierBackend>,
+}
+
+impl ScopedRamTierBackendOverride {
+    pub fn new(backend: RamTierBackend) -> Self {
+        let prev = RAM_TIER_BACKEND_OVERRIDE.with(|c| c.replace(Some(backend)));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedRamTierBackendOverride {
+    fn drop(&mut self) {
+        RAM_TIER_BACKEND_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
 pub fn ram_tier_backend_from_env() -> RamTierBackend {
+    if let Some(b) = RAM_TIER_BACKEND_OVERRIDE.with(Cell::get) {
+        return b;
+    }
     let raw = std::env::var("AEGON_MOE_RAM_TIER_BACKEND").ok();
     parse_ram_tier_backend(raw.as_deref())
 }

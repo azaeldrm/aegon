@@ -1290,6 +1290,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn minicpm5_two_pool_page_cache_t2_byte_exact_and_mincore_fallback() {
+        let _backend = aegon_core::moe_ram_tier::ScopedRamTierBackendOverride::new(
+            aegon_core::moe_ram_tier::RamTierBackend::PageCache,
+        );
         use aegon_core::format::{AegonWriter, ArchId, DType, TENSOR_FLAG_EXPERT_ALIGN_4K};
         use aegon_core::moe_cache::{ExpertKey, SlotDecision};
         use aegon_core::moe_ram_tier::{

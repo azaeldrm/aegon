@@ -941,7 +941,6 @@ impl HexagonExpertCache {
         Option<(DirectExpertFile, Arc<MoeRamTier>)>,
         aegon_core::moe_ram_tier::MincoreProbeStatus,
     ) {
-        use aegon_core::moe_prefetch::{DirectIoMode, direct_io_mode_from_env};
         use aegon_core::moe_ram_tier::{
             MincoreProbeStatus, PageCacheSpec, RamTierBackend, RamTierMode,
             ram_tier_backend_from_env, ram_tier_mode_from_env,
@@ -955,11 +954,10 @@ impl HexagonExpertCache {
             return (None, MincoreProbeStatus::Skipped);
         }
         let backend = ram_tier_backend_from_env();
-        let dio_mode = direct_io_mode_from_env();
         let use_pc = match backend {
             RamTierBackend::PageCache => true,
             RamTierBackend::Anon => false,
-            RamTierBackend::Auto => dio_mode != DirectIoMode::Force,
+            RamTierBackend::Auto => false,
         };
         if !use_pc {
             return (None, MincoreProbeStatus::Skipped);
@@ -2168,6 +2166,9 @@ mod page_cache_tier_tests {
 
     #[test]
     fn mincore_unsupported_falls_back_to_anon_t2_and_direct_io() {
+        let _backend = aegon_core::moe_ram_tier::ScopedRamTierBackendOverride::new(
+            aegon_core::moe_ram_tier::RamTierBackend::PageCache,
+        );
         use aegon_core::format::{AegonWriter, ArchId, DType, TENSOR_FLAG_EXPERT_ALIGN_4K};
         use aegon_core::moe_ram_tier::{MincoreProbeStatus, ScopedMincoreProbeOverride};
 
