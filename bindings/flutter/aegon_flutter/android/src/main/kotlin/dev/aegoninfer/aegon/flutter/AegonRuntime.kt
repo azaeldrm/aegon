@@ -1,9 +1,16 @@
 package dev.aegoninfer.aegon.flutter
 
 import dev.aegoninfer.aegon.AegonCancelledException
+import dev.aegoninfer.aegon.AegonDownloadControl
+import dev.aegoninfer.aegon.AegonDownloadPhase
+import dev.aegoninfer.aegon.AegonDownloadProgressCallback
+import dev.aegoninfer.aegon.AegonDownloadedModel
+import dev.aegoninfer.aegon.AegonDrafterFile
+import dev.aegoninfer.aegon.AegonDrafterSpec
 import dev.aegoninfer.aegon.AegonEngineOptions
 import dev.aegoninfer.aegon.AegonException
 import dev.aegoninfer.aegon.AegonImage
+import dev.aegoninfer.aegon.AegonModelSpec
 import dev.aegoninfer.aegon.AegonPackProfile
 import dev.aegoninfer.aegon.AegonPackProgressCallback
 import dev.aegoninfer.aegon.AegonSessionOptions
@@ -202,6 +209,129 @@ internal object AegonWireCodec {
             ?: throw IllegalArgumentException("Argument '$key' must be a boolean")
     }
 
+    fun requireBoolean(args: Map<*, *>, key: String): Boolean {
+        val raw = args[key]
+            ?: throw IllegalArgumentException("Missing boolean argument '$key'")
+        return raw as? Boolean
+            ?: throw IllegalArgumentException("Argument '$key' must be a boolean")
+    }
+
+    fun requireLong(args: Map<*, *>, key: String): Long {
+        val raw = args[key]
+            ?: throw IllegalArgumentException("Missing integer argument '$key'")
+        return toExactLong(raw, key)
+    }
+
+    fun parseOptionalModelDir(args: Map<*, *>): String? {
+        val raw = optionalString(args, "modelDir") ?: return null
+        if (raw.isBlank()) {
+            throw IllegalArgumentException("Argument 'modelDir' must not be blank")
+        }
+        return normalizeLocalPath(raw)
+    }
+
+    fun parseModelSpec(raw: Any?): AegonModelSpec {
+        val map = raw as? Map<*, *>
+            ?: throw IllegalArgumentException("Argument 'spec' must be a map")
+        val sizeBytes = requireLong(map, "sizeBytes")
+        if (sizeBytes < 0L) {
+            throw IllegalArgumentException("Argument 'sizeBytes' must be >= 0")
+        }
+        val drafter = when (val rawDrafter = map["drafter"]) {
+            null -> null
+            is Map<*, *> -> {
+                val rawFiles = rawDrafter["files"] as? List<*>
+                    ?: throw IllegalArgumentException("Argument 'drafter.files' must be a list")
+                val files = rawFiles.mapIndexed { index, entry ->
+                    val fileMap = entry as? Map<*, *>
+                        ?: throw IllegalArgumentException("Drafter file at index $index must be a map")
+                    val fileSize = requireLong(fileMap, "sizeBytes")
+                    if (fileSize < 0L) {
+                        throw IllegalArgumentException("Drafter file sizeBytes at index $index must be >= 0")
+                    }
+                    AegonDrafterFile(
+                        name = requireString(fileMap, "name"),
+                        url = requireString(fileMap, "url"),
+                        sizeBytes = fileSize,
+                        sha256 = requireString(fileMap, "sha256"),
+                    )
+                }
+                AegonDrafterSpec(
+                    kind = requireString(rawDrafter, "kind"),
+                    dirName = requireString(rawDrafter, "dirName"),
+                    files = files,
+                )
+            }
+            else -> throw IllegalArgumentException("Argument 'drafter' must be a map or null")
+        }
+        return AegonModelSpec(
+            id = requireString(map, "id"),
+            name = requireString(map, "name"),
+            family = requireString(map, "family"),
+            repo = requireString(map, "repo", allowEmpty = true),
+            fileName = requireString(map, "fileName"),
+            url = requireString(map, "url"),
+            sizeBytes = sizeBytes,
+            sha256 = requireString(map, "sha256"),
+            quant = requireString(map, "quant", allowEmpty = true),
+            archId = requireInt(map, "archId"),
+            minRamGb = requireInt(map, "minRamGb"),
+            defaultMaxCtx = requireInt(map, "defaultMaxCtx"),
+            hasVision = requireBoolean(map, "hasVision"),
+            isMoE = requireBoolean(map, "isMoE"),
+            vulkanOnly = requireBoolean(map, "vulkanOnly"),
+            supportsLoops = requireBoolean(map, "supportsLoops"),
+            tier = requireString(map, "tier", allowEmpty = true),
+            published = requireBoolean(map, "published"),
+            drafter = drafter,
+        )
+    }
+
+    fun modelSpecToMap(spec: AegonModelSpec): Map<String, Any?> = mapOf(
+        "id" to spec.id,
+        "name" to spec.name,
+        "family" to spec.family,
+        "repo" to spec.repo,
+        "fileName" to spec.fileName,
+        "url" to spec.url,
+        "sizeBytes" to spec.sizeBytes,
+        "sha256" to spec.sha256,
+        "quant" to spec.quant,
+        "archId" to spec.archId,
+        "minRamGb" to spec.minRamGb,
+        "defaultMaxCtx" to spec.defaultMaxCtx,
+        "hasVision" to spec.hasVision,
+        "isMoE" to spec.isMoE,
+        "vulkanOnly" to spec.vulkanOnly,
+        "supportsLoops" to spec.supportsLoops,
+        "tier" to spec.tier,
+        "published" to spec.published,
+        "drafter" to spec.drafter?.let { drafter ->
+            mapOf(
+                "kind" to drafter.kind,
+                "dirName" to drafter.dirName,
+                "files" to drafter.files.map { file ->
+                    mapOf(
+                        "name" to file.name,
+                        "url" to file.url,
+                        "sizeBytes" to file.sizeBytes,
+                        "sha256" to file.sha256,
+                    )
+                },
+            )
+        },
+    )
+
+    fun downloadPhaseToWire(phase: AegonDownloadPhase): String = when (phase) {
+        AegonDownloadPhase.DOWNLOADING -> "downloading"
+        AegonDownloadPhase.VERIFYING -> "verifying"
+    }
+
+    fun downloadedModelToMap(result: AegonDownloadedModel): Map<String, Any?> = mapOf(
+        "modelPath" to result.modelFile.path,
+        "drafterDir" to result.drafterDir?.path,
+    )
+
     fun requireIntArray(args: Map<*, *>, key: String): IntArray {
         val raw = args[key]
             ?: throw IllegalArgumentException("Missing integer list argument '$key'")
@@ -383,8 +513,17 @@ internal class AegonRuntime(
     private val generationLock = Any()
     private val activeGenerations = HashMap<String, GenerationRequest>()
 
+    private class DownloadRequest(
+        val control: AegonDownloadControl = AegonDownloadControl(),
+        val cancelRequested: AtomicBoolean = AtomicBoolean(false),
+    )
+
     private val packLock = Any()
     private val activePacks = HashMap<String, AtomicBoolean>()
+
+    private val downloadLock = Any()
+    private val activeDownloads = HashMap<String, DownloadRequest>()
+    private val downloadThreadSeq = AtomicLong(0L)
 
     private val inferenceExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(null, runnable, "aegon-inference", EXECUTOR_STACK_SIZE_BYTES).apply {
@@ -394,6 +533,12 @@ internal class AegonRuntime(
 
     private val packExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(null, runnable, "aegon-packer", EXECUTOR_STACK_SIZE_BYTES).apply {
+            isDaemon = true
+        }
+    }
+
+    private val downloadExecutor: ExecutorService = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "aegon-downloader-${downloadThreadSeq.incrementAndGet()}").apply {
             isDaemon = true
         }
     }
@@ -440,6 +585,11 @@ internal class AegonRuntime(
                 AegonContract.METHOD_GET_VISION_STATS -> handleGetVisionStats(arguments, once)
                 AegonContract.METHOD_PACK_FILE -> handlePackFile(arguments, once)
                 AegonContract.METHOD_CANCEL_PACK -> handleCancelPack(arguments, once)
+                AegonContract.METHOD_RECOMMENDED_MODEL -> handleRecommendedModel(once)
+                AegonContract.METHOD_DOWNLOAD_MODEL -> handleDownloadModel(arguments, once)
+                AegonContract.METHOD_CANCEL_DOWNLOAD -> handleCancelDownload(arguments, once)
+                AegonContract.METHOD_IS_MODEL_DOWNLOADED -> handleIsModelDownloaded(arguments, once)
+                AegonContract.METHOD_DELETE_DOWNLOADED_MODEL -> handleDeleteDownloadedModel(arguments, once)
                 else -> once.notImplemented()
             }
         } catch (t: Throwable) {
@@ -473,6 +623,16 @@ internal class AegonRuntime(
             flag.set(true)
         }
 
+        val downloadReqs = synchronized(downloadLock) {
+            val list = activeDownloads.values.toList()
+            activeDownloads.clear()
+            list
+        }
+        for (req in downloadReqs) {
+            req.cancelRequested.set(true)
+            runCatching { req.control.cancel() }
+        }
+
         pendingResults.detachAll(AegonContract.ERROR_CANCELLED, "Plugin detached")
 
         runCatching {
@@ -482,6 +642,7 @@ internal class AegonRuntime(
         }
         inferenceExecutor.shutdown()
         packExecutor.shutdown()
+        downloadExecutor.shutdown()
     }
 
     internal fun awaitExecutorsTerminated(timeoutMs: Long): Boolean {
@@ -490,7 +651,9 @@ internal class AegonRuntime(
         val infDone = inferenceExecutor.awaitTermination(remaining1, TimeUnit.NANOSECONDS)
         val remaining2 = (deadline - System.nanoTime()).coerceAtLeast(1L)
         val packDone = packExecutor.awaitTermination(remaining2, TimeUnit.NANOSECONDS)
-        return infDone && packDone
+        val remaining3 = (deadline - System.nanoTime()).coerceAtLeast(1L)
+        val dlDone = downloadExecutor.awaitTermination(remaining3, TimeUnit.NANOSECONDS)
+        return infDone && packDone && dlDone
     }
 
     private fun handleCreateEngine(arguments: Any?, once: OnceResult) {
@@ -983,6 +1146,125 @@ internal class AegonRuntime(
             flag != null && flag.compareAndSet(false, true)
         }
         once.success(cancelled)
+    }
+
+    private fun handleRecommendedModel(once: OnceResult) {
+        once.success(AegonWireCodec.modelSpecToMap(sdk.recommendedModel()))
+    }
+
+    private fun handleDownloadModel(arguments: Any?, once: OnceResult) {
+        val args = AegonWireCodec.requireArgs(arguments)
+        val requestId = AegonWireCodec.requireString(args, "requestId")
+        val spec = AegonWireCodec.parseModelSpec(args["spec"])
+        val includeDrafter = AegonWireCodec.optionalBoolean(args, "includeDrafter", true)
+        val wifiOnly = AegonWireCodec.optionalBoolean(args, "wifiOnly", false)
+        val modelDir = AegonWireCodec.parseOptionalModelDir(args)
+
+        val req = DownloadRequest()
+        synchronized(downloadLock) {
+            if (detached.get()) {
+                once.error(AegonContract.ERROR_CANCELLED, "Plugin detached")
+                return
+            }
+            if (activeDownloads.containsKey(requestId)) {
+                throw IllegalArgumentException("Download requestId already active: $requestId")
+            }
+            activeDownloads[requestId] = req
+        }
+
+        val submitted = submitToExecutor(downloadExecutor, once) {
+            try {
+                if (detached.get()) return@submitToExecutor
+                if (req.cancelRequested.get() || req.control.isCancelled) {
+                    throw AegonCancelledException("Download cancelled")
+                }
+
+                val progressCb = AegonDownloadProgressCallback { progress ->
+                    if (req.cancelRequested.get() || req.control.isCancelled || detached.get()) {
+                        return@AegonDownloadProgressCallback
+                    }
+                    emitEvent(
+                        AegonContract.EVENT_DOWNLOAD_PROGRESS,
+                        mapOf(
+                            "requestId" to requestId,
+                            "phase" to AegonWireCodec.downloadPhaseToWire(progress.phase),
+                            "fileName" to progress.fileName,
+                            "bytesDone" to progress.bytesDone,
+                            "totalBytes" to progress.totalBytes,
+                            "fraction" to progress.fraction.coerceIn(0f, 1f).toDouble(),
+                        ),
+                    )
+                }
+
+                val result = sdk.downloadModel(
+                    spec = spec,
+                    includeDrafter = includeDrafter,
+                    wifiOnly = wifiOnly,
+                    modelDir = modelDir,
+                    control = req.control,
+                    onProgress = progressCb,
+                )
+
+                if (req.cancelRequested.get() || req.control.isCancelled) {
+                    throw AegonCancelledException("Download cancelled")
+                }
+                if (!detached.get()) {
+                    once.success(AegonWireCodec.downloadedModelToMap(result))
+                }
+            } finally {
+                synchronized(downloadLock) {
+                    activeDownloads.remove(requestId, req)
+                }
+            }
+        }
+        if (!submitted) {
+            synchronized(downloadLock) {
+                activeDownloads.remove(requestId, req)
+            }
+        }
+    }
+
+    private fun handleCancelDownload(arguments: Any?, once: OnceResult) {
+        val args = AegonWireCodec.requireArgs(arguments)
+        val requestId = AegonWireCodec.requireString(args, "requestId")
+        val req = synchronized(downloadLock) {
+            val current = activeDownloads[requestId]
+            if (current != null && current.cancelRequested.compareAndSet(false, true)) {
+                current
+            } else {
+                null
+            }
+        }
+        if (req != null) {
+            runCatching { req.control.cancel() }
+        }
+        once.success(req != null)
+    }
+
+    private fun handleIsModelDownloaded(arguments: Any?, once: OnceResult) {
+        val args = AegonWireCodec.requireArgs(arguments)
+        val spec = AegonWireCodec.parseModelSpec(args["spec"])
+        val includeDrafter = AegonWireCodec.optionalBoolean(args, "includeDrafter", true)
+        val modelDir = AegonWireCodec.parseOptionalModelDir(args)
+        once.success(
+            sdk.isModelDownloaded(
+                spec = spec,
+                includeDrafter = includeDrafter,
+                modelDir = modelDir,
+            ),
+        )
+    }
+
+    private fun handleDeleteDownloadedModel(arguments: Any?, once: OnceResult) {
+        val args = AegonWireCodec.requireArgs(arguments)
+        val spec = AegonWireCodec.parseModelSpec(args["spec"])
+        val modelDir = AegonWireCodec.parseOptionalModelDir(args)
+        once.success(
+            sdk.deleteDownloadedModel(
+                spec = spec,
+                modelDir = modelDir,
+            ),
+        )
     }
 
     private fun resolveImages(

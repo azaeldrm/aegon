@@ -602,6 +602,105 @@ final class AegonPackProgressEvent {
       'fraction: $fraction, stage: $stage)';
 }
 
+/// Download lifecycle phase reported in [AegonDownloadProgressEvent].
+enum AegonDownloadPhase {
+  downloading('downloading'),
+  verifying('verifying');
+
+  /// Creates an [AegonDownloadPhase] with its wire name.
+  const AegonDownloadPhase(this.wireName);
+
+  /// Wire string received over the platform channel.
+  final String wireName;
+
+  /// Resolves a wire string to an [AegonDownloadPhase], or throws [FormatException].
+  static AegonDownloadPhase fromWireName(String value) => switch (value) {
+    'downloading' => AegonDownloadPhase.downloading,
+    'verifying' => AegonDownloadPhase.verifying,
+    _ => throw FormatException('Unknown download phase: $value'),
+  };
+}
+
+/// Progress update emitted while downloading or verifying a model archive.
+@immutable
+final class AegonDownloadProgressEvent {
+  /// Creates an [AegonDownloadProgressEvent].
+  const AegonDownloadProgressEvent({
+    required this.requestId,
+    required this.phase,
+    required this.fileName,
+    required this.bytesDone,
+    required this.totalBytes,
+    required this.fraction,
+  });
+
+  /// Correlation ID for the download request.
+  final String requestId;
+
+  /// Current download or verification phase.
+  final AegonDownloadPhase phase;
+
+  /// Name of the file currently being downloaded or verified.
+  final String fileName;
+
+  /// Combined bytes processed across model and drafter files.
+  final int bytesDone;
+
+  /// Combined total bytes expected across model and drafter files.
+  final int totalBytes;
+
+  /// Normalized progress fraction in `[0.0, 1.0]`.
+  final double fraction;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AegonDownloadProgressEvent &&
+          requestId == other.requestId &&
+          phase == other.phase &&
+          fileName == other.fileName &&
+          bytesDone == other.bytesDone &&
+          totalBytes == other.totalBytes &&
+          fraction == other.fraction;
+
+  @override
+  int get hashCode =>
+      Object.hash(requestId, phase, fileName, bytesDone, totalBytes, fraction);
+
+  @override
+  String toString() =>
+      'AegonDownloadProgressEvent(requestId: $requestId, '
+      'phase: ${phase.wireName}, fileName: $fileName, '
+      'bytesDone: $bytesDone, totalBytes: $totalBytes, fraction: $fraction)';
+}
+
+/// Local filesystem locations of a verified downloaded model.
+@immutable
+final class AegonDownloadedModel {
+  /// Creates an [AegonDownloadedModel].
+  const AegonDownloadedModel({required this.modelPath, this.drafterDir});
+
+  /// Local path to the verified `.aegon` model file.
+  final String modelPath;
+
+  /// Local directory holding verified drafter files, or `null` if absent.
+  final String? drafterDir;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AegonDownloadedModel &&
+          modelPath == other.modelPath &&
+          drafterDir == other.drafterDir;
+
+  @override
+  int get hashCode => Object.hash(modelPath, drafterDir);
+
+  @override
+  String toString() =>
+      'AegonDownloadedModel(modelPath: $modelPath, drafterDir: $drafterDir)';
+}
+
 /// Summary returned by the platform when a generation call finishes.
 @immutable
 final class AegonGenerationResult {

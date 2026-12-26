@@ -39,14 +39,15 @@ class AegonDemoPage extends StatefulWidget {
 }
 
 class _AegonDemoPageState extends State<AegonDemoPage> {
-  final TextEditingController _modelPathController = TextEditingController();
   final TextEditingController _promptController = TextEditingController();
-  final FocusNode _modelPathFocus = FocusNode();
   final FocusNode _promptFocus = FocusNode();
 
   AegonEngine? _engine;
   AegonModel? _model;
   AegonSession? _session;
+  AegonModelSpec? _spec;
+  AegonDownloadTask? _downloadTask;
+  StreamSubscription<AegonDownloadProgressEvent>? _downloadSub;
   StreamSubscription<AegonTokenEvent>? _generationSub;
 
   bool _loading = false;
@@ -62,9 +63,7 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
 
   @override
   void dispose() {
-    _modelPathController.dispose();
     _promptController.dispose();
-    _modelPathFocus.dispose();
     _promptFocus.dispose();
     unawaited(_closeAll());
     super.dispose();
@@ -75,12 +74,21 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
     _generationSub = null;
     await sub?.cancel();
 
+    final StreamSubscription<AegonDownloadProgressEvent>? dlSub = _downloadSub;
+    _downloadSub = null;
+    await dlSub?.cancel();
+
+    final AegonDownloadTask? dlTask = _downloadTask;
+    _downloadTask = null;
+    await dlTask?.cancel();
+
     final AegonSession? session = _session;
     final AegonModel? model = _model;
     final AegonEngine? engine = _engine;
     _session = null;
     _model = null;
     _engine = null;
+    _spec = null;
 
     try {
       await session?.close();
@@ -94,13 +102,12 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
   }
 
   Future<void> _loadModel() async {
-    final String path = _modelPathController.text.trim();
-    if (path.isEmpty || _loading) {
+    if (_loading) {
       return;
     }
     setState(() {
       _loading = true;
-      _status = 'Loading model...';
+      _status = 'Selecting recommended model...';
       _output = '';
     });
 
@@ -110,9 +117,43 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
     AegonModel? model;
     AegonSession? session;
     try {
+      final AegonModelSpec spec = await AegonFlutter.recommendedModel();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _status = 'Downloading ${spec.name}...';
+      });
+      final AegonDownloadTask task = AegonFlutter.downloadModel(spec);
+      _downloadTask = task;
+      _downloadSub = task.progress.listen((AegonDownloadProgressEvent event) {
+        if (!mounted) {
+          return;
+        }
+        final int pct = (event.fraction * 100).round();
+        setState(() {
+          _status = '${event.phase.wireName} ${event.fileName}: $pct%';
+        });
+      });
+      final AegonDownloadedModel downloaded = await task.done;
+      unawaited(_downloadSub?.cancel());
+      _downloadSub = null;
+      _downloadTask = null;
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _status = 'Loading ${spec.name}...';
+      });
       engine = await AegonFlutter.createEngine(AegonEngineOptions());
-      model = await engine.loadModel(path);
-      session = await model.createSession(AegonSessionOptions());
+      model = await engine.loadModel(downloaded.modelPath);
+      session = await model.createSession(
+        AegonSessionOptions(maxContextLen: spec.defaultMaxCtx),
+      );
+      if (downloaded.drafterDir != null) {
+        await session.setDraftModel(downloaded.drafterDir);
+      }
       if (!mounted) {
         await session.close();
         await model.close();
@@ -123,10 +164,14 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
         _engine = engine;
         _model = model;
         _session = session;
+        _spec = spec;
         _loading = false;
-        _status = 'Model loaded';
+        _status = 'Model loaded: ${spec.name}';
       });
     } on Object catch (error) {
+      await _downloadSub?.cancel();
+      _downloadSub = null;
+      _downloadTask = null;
       await session?.close();
       await model?.close();
       await engine?.close();
@@ -163,7 +208,7 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
 
     final String prompt = formatChatMessages(<AegonChatMessage>[
       AegonChatMessage.user(userText),
-    ], modelPath: _model?.path);
+    ], model: _spec);
 
     setState(() {
       _generating = true;
@@ -307,19 +352,12 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
                 ),
               ),
               const SizedBox(height: 12),
-              _field(
-                fieldKey: const Key('modelPathField'),
-                label: 'Model path (.aegon or .gguf)',
-                controller: _modelPathController,
-                focusNode: _modelPathFocus,
-              ),
-              const SizedBox(height: 12),
               Row(
                 children: <Widget>[
                   Expanded(
                     child: _button(
                       buttonKey: const Key('loadButton'),
-                      label: 'Load',
+                      label: 'Download & Load',
                       onTap: _loading ? null : _loadModel,
                     ),
                   ),

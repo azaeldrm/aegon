@@ -30,9 +30,15 @@ abstract final class AegonChannelContract {
   static const String methodGetVisionStats = 'getVisionStats';
   static const String methodPackFile = 'packFile';
   static const String methodCancelPack = 'cancelPack';
+  static const String methodRecommendedModel = 'recommendedModel';
+  static const String methodDownloadModel = 'downloadModel';
+  static const String methodCancelDownload = 'cancelDownload';
+  static const String methodIsModelDownloaded = 'isModelDownloaded';
+  static const String methodDeleteDownloadedModel = 'deleteDownloadedModel';
 
   static const String eventToken = 'onToken';
   static const String eventPackProgress = 'onPackProgress';
+  static const String eventDownloadProgress = 'onDownloadProgress';
 
   static const String errorInvalidArg = 'ERR_INVALID_ARG';
   static const String errorIo = 'ERR_IO';

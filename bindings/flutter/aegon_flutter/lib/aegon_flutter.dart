@@ -2,7 +2,13 @@
 library;
 
 export 'src/aegon.dart'
-    show AegonEngine, AegonFlutter, AegonModel, AegonPackTask, AegonSession;
+    show
+        AegonDownloadTask,
+        AegonEngine,
+        AegonFlutter,
+        AegonModel,
+        AegonPackTask,
+        AegonSession;
 export 'src/catalog.dart'
     show
         AegonDrafterFile,
@@ -27,6 +33,9 @@ export 'src/platform.dart' show AegonPlatform;
 export 'src/types.dart'
     show
         AegonBackend,
+        AegonDownloadPhase,
+        AegonDownloadProgressEvent,
+        AegonDownloadedModel,
         AegonEngineOptions,
         AegonErrorCode,
         AegonException,

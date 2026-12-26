@@ -1,11 +1,16 @@
 package dev.aegoninfer.aegon.flutter
 
 import android.content.Context
+import dev.aegoninfer.aegon.AegonDownloadControl
+import dev.aegoninfer.aegon.AegonDownloadProgressCallback
+import dev.aegoninfer.aegon.AegonDownloadedModel
 import dev.aegoninfer.aegon.AegonEngine
 import dev.aegoninfer.aegon.AegonEngineOptions
 import dev.aegoninfer.aegon.AegonImage
 import dev.aegoninfer.aegon.AegonLoops
 import dev.aegoninfer.aegon.AegonModel
+import dev.aegoninfer.aegon.AegonModelSpec
+import dev.aegoninfer.aegon.AegonModelStore
 import dev.aegoninfer.aegon.AegonPackProfile
 import dev.aegoninfer.aegon.AegonPackProgressCallback
 import dev.aegoninfer.aegon.AegonPacker
@@ -16,6 +21,7 @@ import dev.aegoninfer.aegon.AegonStats
 import dev.aegoninfer.aegon.AegonTokenCallback
 import dev.aegoninfer.aegon.AegonTrimLevel
 import dev.aegoninfer.aegon.AegonVisionStats
+import java.io.File
 
 internal interface EngineHandle {
     fun modelMaxContext(modelPath: String): Int
@@ -88,6 +94,28 @@ internal interface AegonSdk {
         visionGgufPath: String?,
         onProgress: AegonPackProgressCallback?,
     )
+
+    fun recommendedModel(): AegonModelSpec
+
+    fun downloadModel(
+        spec: AegonModelSpec,
+        includeDrafter: Boolean,
+        wifiOnly: Boolean,
+        modelDir: String?,
+        control: AegonDownloadControl,
+        onProgress: AegonDownloadProgressCallback?,
+    ): AegonDownloadedModel
+
+    fun isModelDownloaded(
+        spec: AegonModelSpec,
+        includeDrafter: Boolean,
+        modelDir: String?,
+    ): Boolean
+
+    fun deleteDownloadedModel(
+        spec: AegonModelSpec,
+        modelDir: String?,
+    ): Boolean
 }
 
 internal fun interface ImageUriDecoder {
@@ -121,6 +149,37 @@ internal class RealAegonSdk(
             onProgress = onProgress,
         )
     }
+
+    override fun recommendedModel(): AegonModelSpec = AegonEngine.recommendedModel(context)
+
+    override fun downloadModel(
+        spec: AegonModelSpec,
+        includeDrafter: Boolean,
+        wifiOnly: Boolean,
+        modelDir: String?,
+        control: AegonDownloadControl,
+        onProgress: AegonDownloadProgressCallback?,
+    ): AegonDownloadedModel = modelStore(modelDir).download(
+        spec = spec,
+        includeDrafter = includeDrafter,
+        wifiOnly = wifiOnly,
+        control = control,
+        onProgress = onProgress,
+    )
+
+    override fun isModelDownloaded(
+        spec: AegonModelSpec,
+        includeDrafter: Boolean,
+        modelDir: String?,
+    ): Boolean = modelStore(modelDir).isDownloaded(spec = spec, includeDrafter = includeDrafter)
+
+    override fun deleteDownloadedModel(
+        spec: AegonModelSpec,
+        modelDir: String?,
+    ): Boolean = modelStore(modelDir).delete(spec)
+
+    private fun modelStore(modelDir: String?): AegonModelStore =
+        if (modelDir != null) AegonModelStore(context, File(modelDir)) else AegonModelStore(context)
 }
 
 private class RealEngineHandle(

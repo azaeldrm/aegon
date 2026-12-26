@@ -15,6 +15,13 @@ final class _FakePlatform extends AegonPlatform {
       <String, Completer<AegonGenerationResult>>{};
   final Map<String, String> requestToSession = <String, String>{};
   final Map<String, Completer<void>> activePacks = <String, Completer<void>>{};
+  final Map<String, Completer<AegonDownloadedModel>> activeDownloads =
+      <String, Completer<AegonDownloadedModel>>{};
+  final StreamController<AegonDownloadProgressEvent> downloadController =
+      StreamController<AegonDownloadProgressEvent>.broadcast(sync: true);
+  AegonModelSpec recommendedSpec = findModel('lfm3-1.7b')!;
+  bool isDownloadedResult = false;
+  bool deleteResult = false;
 
   int _seq = 0;
   Completer<String>? loadModelGate;
@@ -34,6 +41,10 @@ final class _FakePlatform extends AegonPlatform {
   @override
   Stream<AegonPackProgressEvent> get packProgressEvents =>
       packController.stream;
+
+  @override
+  Stream<AegonDownloadProgressEvent> get downloadProgressEvents =>
+      downloadController.stream;
 
   @override
   Future<String> createEngine(AegonEngineOptions options) async {
@@ -305,9 +316,67 @@ final class _FakePlatform extends AegonPlatform {
     return false;
   }
 
+  @override
+  Future<AegonModelSpec> recommendedModel() async {
+    log.add('recommendedModel');
+    return recommendedSpec;
+  }
+
+  @override
+  Future<AegonDownloadedModel> downloadModel({
+    required String requestId,
+    required AegonModelSpec spec,
+    bool includeDrafter = true,
+    bool wifiOnly = false,
+    String? modelDir,
+  }) {
+    log.add(
+      'downloadModel:$requestId:${spec.id}:$includeDrafter:$wifiOnly:$modelDir',
+    );
+    final Completer<AegonDownloadedModel> completer =
+        Completer<AegonDownloadedModel>();
+    activeDownloads[requestId] = completer;
+    return completer.future;
+  }
+
+  @override
+  Future<bool> cancelDownload(String requestId) async {
+    log.add('cancelDownload:$requestId');
+    final Completer<AegonDownloadedModel>? target = activeDownloads.remove(
+      requestId,
+    );
+    if (target != null && !target.isCompleted) {
+      target.completeError(
+        const AegonException(AegonErrorCode.cancelled, 'Download cancelled'),
+      );
+      return true;
+    }
+    return false;
+  }
+
+  @override
+  Future<bool> isModelDownloaded(
+    AegonModelSpec spec, {
+    bool includeDrafter = true,
+    String? modelDir,
+  }) async {
+    log.add('isModelDownloaded:${spec.id}:$includeDrafter:$modelDir');
+    return isDownloadedResult;
+  }
+
+  @override
+  Future<bool> deleteDownloadedModel(
+    AegonModelSpec spec, {
+    String? modelDir,
+  }) async {
+    log.add('deleteDownloadedModel:${spec.id}:$modelDir');
+    return deleteResult;
+  }
+
   Future<void> dispose() async {
     await tokenController.close();
     await packController.close();
+    await downloadController.close();
   }
 }
 
@@ -948,6 +1017,188 @@ void main() {
         );
 
         await engine.close();
+      },
+    );
+  });
+
+  group('downloading', () {
+    test('recommendedModel forwards to platform', () async {
+      final AegonModelSpec expected = findModel('qwen3.5-4b')!;
+      fake.recommendedSpec = expected;
+      final AegonModelSpec actual = await AegonFlutter.recommendedModel();
+      expect(actual, same(expected));
+      expect(fake.log, contains('recommendedModel'));
+    });
+
+    test(
+      'downloadModel filters progress by requestId and resolves with drafter',
+      () async {
+        final AegonModelSpec spec = findModel('gemma-4-e2b')!;
+        final AegonDownloadTask task = AegonFlutter.downloadModel(
+          spec,
+          includeDrafter: true,
+          wifiOnly: true,
+          modelDir: '/data/models',
+        );
+        expect(
+          fake.log,
+          contains(
+            'downloadModel:${task.requestId}:gemma-4-e2b:true:true:/data/models',
+          ),
+        );
+
+        final List<AegonDownloadProgressEvent> received =
+            <AegonDownloadProgressEvent>[];
+        final Completer<void> progressDone = Completer<void>();
+        task.progress.listen(received.add, onDone: progressDone.complete);
+
+        fake.downloadController.add(
+          const AegonDownloadProgressEvent(
+            requestId: 'other_dl',
+            phase: AegonDownloadPhase.downloading,
+            fileName: 'other.aegon',
+            bytesDone: 10,
+            totalBytes: 100,
+            fraction: 0.1,
+          ),
+        );
+        fake.downloadController.add(
+          AegonDownloadProgressEvent(
+            requestId: task.requestId,
+            phase: AegonDownloadPhase.verifying,
+            fileName: spec.fileName,
+            bytesDone: spec.sizeBytes,
+            totalBytes: spec.sizeBytes,
+            fraction: 1.0,
+          ),
+        );
+
+        const AegonDownloadedModel expectedResult = AegonDownloadedModel(
+          modelPath: '/data/models/gemma-4-E2B-it-q4.aegon',
+          drafterDir: '/data/models/gemma-4-e2b-drafter',
+        );
+        fake.activeDownloads.remove(task.requestId)!.complete(expectedResult);
+
+        expect(await task.done, expectedResult);
+        await progressDone.future;
+        expect(received, <AegonDownloadProgressEvent>[
+          AegonDownloadProgressEvent(
+            requestId: task.requestId,
+            phase: AegonDownloadPhase.verifying,
+            fileName: spec.fileName,
+            bytesDone: spec.sizeBytes,
+            totalBytes: spec.sizeBytes,
+            fraction: 1.0,
+          ),
+        ]);
+        expect(await task.cancel(), isFalse);
+      },
+    );
+
+    test(
+      'downloadModel resolves without drafter and supports cancel',
+      () async {
+        final AegonModelSpec spec = findModel('minicpm5-2b')!;
+        final AegonDownloadTask task1 = AegonFlutter.downloadModel(
+          spec,
+          includeDrafter: false,
+        );
+        fake.activeDownloads
+            .remove(task1.requestId)!
+            .complete(
+              const AegonDownloadedModel(
+                modelPath: '/files/aegon-models/MiniCPM5-2B-q4.aegon',
+              ),
+            );
+        final AegonDownloadedModel res1 = await task1.done;
+        expect(res1.modelPath, '/files/aegon-models/MiniCPM5-2B-q4.aegon');
+        expect(res1.drafterDir, isNull);
+
+        final AegonDownloadTask task2 = AegonFlutter.downloadModel(spec);
+        final Completer<void> progressDone = Completer<void>();
+        task2.progress.listen(
+          (AegonDownloadProgressEvent _) {},
+          onDone: progressDone.complete,
+        );
+        expect(await task2.cancel(), isTrue);
+        await expectLater(
+          task2.done,
+          throwsA(
+            isA<AegonException>().having(
+              (AegonException e) => e.code,
+              'code',
+              AegonErrorCode.cancelled,
+            ),
+          ),
+        );
+        await progressDone.future;
+      },
+    );
+
+    test(
+      'downloadModel propagates errors and rejects blank modelDir',
+      () async {
+        final AegonModelSpec spec = findModel('lfm3-1.7b')!;
+        final AegonDownloadTask task = AegonFlutter.downloadModel(spec);
+        fake.activeDownloads
+            .remove(task.requestId)!
+            .completeError(
+              const AegonException(AegonErrorCode.io, 'SHA-256 mismatch'),
+            );
+        await expectLater(
+          task.done,
+          throwsA(
+            isA<AegonException>()
+                .having((AegonException e) => e.code, 'code', AegonErrorCode.io)
+                .having(
+                  (AegonException e) => e.message,
+                  'message',
+                  'SHA-256 mismatch',
+                ),
+          ),
+        );
+
+        expect(
+          () => AegonFlutter.downloadModel(spec, modelDir: '  '),
+          throwsArgumentError,
+        );
+        expect(
+          () => AegonFlutter.isModelDownloaded(spec, modelDir: ''),
+          throwsArgumentError,
+        );
+        expect(
+          () => AegonFlutter.deleteDownloadedModel(spec, modelDir: ''),
+          throwsArgumentError,
+        );
+      },
+    );
+
+    test(
+      'isModelDownloaded and deleteDownloadedModel forward options',
+      () async {
+        final AegonModelSpec spec = findModel('qwen3.5-2b')!;
+        fake.isDownloadedResult = true;
+        fake.deleteResult = true;
+
+        expect(
+          await AegonFlutter.isModelDownloaded(
+            spec,
+            includeDrafter: false,
+            modelDir: '/m',
+          ),
+          isTrue,
+        );
+        expect(
+          await AegonFlutter.deleteDownloadedModel(spec, modelDir: '/m'),
+          isTrue,
+        );
+        expect(
+          fake.log,
+          containsAllInOrder(<String>[
+            'isModelDownloaded:qwen3.5-2b:false:/m',
+            'deleteDownloadedModel:qwen3.5-2b:/m',
+          ]),
+        );
       },
     );
   });

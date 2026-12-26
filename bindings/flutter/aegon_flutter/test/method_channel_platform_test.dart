@@ -100,6 +100,45 @@ void main() {
         'encoderBackend': 'vulkan',
       },
       AegonChannelContract.methodCancelPack => true,
+      AegonChannelContract.methodRecommendedModel => <String, Object?>{
+        'id': 'custom-1',
+        'name': 'Custom 1B',
+        'family': 'qwen35',
+        'repo': 'example/custom-1b',
+        'fileName': 'custom-1b.aegon',
+        'url': 'https://example.com/custom-1b.aegon',
+        'sizeBytes': 123456,
+        'sha256': 'abc123',
+        'quant': 'q4',
+        'archId': 2,
+        'minRamGb': 6,
+        'defaultMaxCtx': 4096,
+        'hasVision': true,
+        'isMoE': false,
+        'vulkanOnly': false,
+        'supportsLoops': true,
+        'tier': 'S',
+        'published': false,
+        'drafter': <String, Object?>{
+          'kind': 'qwen_mtp',
+          'dirName': 'drafter',
+          'files': <Map<String, Object?>>[
+            <String, Object?>{
+              'name': 'mtp.safetensors',
+              'url': 'https://example.com/mtp.safetensors',
+              'sizeBytes': 4096,
+              'sha256': 'def456',
+            },
+          ],
+        },
+      },
+      AegonChannelContract.methodDownloadModel => <String, Object?>{
+        'modelPath': '/models/custom-1b.aegon',
+        'drafterDir': '/models/custom-1-drafter',
+      },
+      AegonChannelContract.methodCancelDownload => true,
+      AegonChannelContract.methodIsModelDownloaded => true,
+      AegonChannelContract.methodDeleteDownloadedModel => true,
       _ => null,
     };
 
@@ -228,6 +267,77 @@ void main() {
     );
     expect(await platform.cancelPack('pack_1'), isTrue);
 
+    final AegonModelSpec customSpec = await platform.recommendedModel();
+    expect(customSpec.id, 'custom-1');
+    expect(customSpec.name, 'Custom 1B');
+    expect(customSpec.family, 'qwen35');
+    expect(customSpec.hasVision, isTrue);
+    expect(customSpec.supportsLoops, isTrue);
+    expect(customSpec.drafter, isNotNull);
+    expect(customSpec.drafter!.kind, 'qwen_mtp');
+    expect(customSpec.drafter!.files.single.name, 'mtp.safetensors');
+    expect(customSpec.drafter!.files.single.sizeBytes, 4096);
+
+    final Map<String, Object?> expectedSpecMap = <String, Object?>{
+      'id': 'custom-1',
+      'name': 'Custom 1B',
+      'family': 'qwen35',
+      'repo': 'example/custom-1b',
+      'fileName': 'custom-1b.aegon',
+      'url': 'https://example.com/custom-1b.aegon',
+      'sizeBytes': 123456,
+      'sha256': 'abc123',
+      'quant': 'q4',
+      'archId': 2,
+      'minRamGb': 6,
+      'defaultMaxCtx': 4096,
+      'hasVision': true,
+      'isMoE': false,
+      'vulkanOnly': false,
+      'supportsLoops': true,
+      'tier': 'S',
+      'published': false,
+      'drafter': <String, Object?>{
+        'kind': 'qwen_mtp',
+        'dirName': 'drafter',
+        'files': <Map<String, Object?>>[
+          <String, Object?>{
+            'name': 'mtp.safetensors',
+            'url': 'https://example.com/mtp.safetensors',
+            'sizeBytes': 4096,
+            'sha256': 'def456',
+          },
+        ],
+      },
+    };
+
+    expect(
+      await platform.downloadModel(
+        requestId: 'dl_1',
+        spec: customSpec,
+        includeDrafter: true,
+        wifiOnly: true,
+        modelDir: '/custom/dir',
+      ),
+      const AegonDownloadedModel(
+        modelPath: '/models/custom-1b.aegon',
+        drafterDir: '/models/custom-1-drafter',
+      ),
+    );
+    expect(await platform.cancelDownload('dl_1'), isTrue);
+    expect(
+      await platform.isModelDownloaded(
+        customSpec,
+        includeDrafter: false,
+        modelDir: '/custom/dir',
+      ),
+      isTrue,
+    );
+    expect(
+      await platform.deleteDownloadedModel(customSpec, modelDir: '/custom/dir'),
+      isTrue,
+    );
+
     final List<Map<String, Object?>> expectedImages = <Map<String, Object?>>[
       <String, Object?>{'uri': '/data/photo.jpg', 'maxTokens': 256},
       <String, Object?>{
@@ -239,8 +349,8 @@ void main() {
       },
     ];
 
-    final List<(String, Map<String, Object?>)>
-    expectedCalls = <(String, Map<String, Object?>)>[
+    final List<(String, Map<String, Object?>?)>
+    expectedCalls = <(String, Map<String, Object?>?)>[
       (
         AegonChannelContract.methodCreateEngine,
         <String, Object?>{
@@ -406,11 +516,38 @@ void main() {
         AegonChannelContract.methodCancelPack,
         <String, Object?>{'requestId': 'pack_1'},
       ),
+      (AegonChannelContract.methodRecommendedModel, null),
+      (
+        AegonChannelContract.methodDownloadModel,
+        <String, Object?>{
+          'requestId': 'dl_1',
+          'spec': expectedSpecMap,
+          'includeDrafter': true,
+          'wifiOnly': true,
+          'modelDir': '/custom/dir',
+        },
+      ),
+      (
+        AegonChannelContract.methodCancelDownload,
+        <String, Object?>{'requestId': 'dl_1'},
+      ),
+      (
+        AegonChannelContract.methodIsModelDownloaded,
+        <String, Object?>{
+          'spec': expectedSpecMap,
+          'includeDrafter': false,
+          'modelDir': '/custom/dir',
+        },
+      ),
+      (
+        AegonChannelContract.methodDeleteDownloadedModel,
+        <String, Object?>{'spec': expectedSpecMap, 'modelDir': '/custom/dir'},
+      ),
     ];
 
     expect(calls.length, expectedCalls.length);
     for (int i = 0; i < expectedCalls.length; i++) {
-      final (String method, Map<String, Object?> args) = expectedCalls[i];
+      final (String method, Map<String, Object?>? args) = expectedCalls[i];
       expect(calls[i].method, method, reason: 'call $i method');
       expect(calls[i].arguments, equals(args), reason: 'call $i args');
     }
@@ -419,11 +556,16 @@ void main() {
   test('dispatches reverse native token and pack progress events', () async {
     final List<AegonTokenEvent> tokens = <AegonTokenEvent>[];
     final List<AegonPackProgressEvent> progress = <AegonPackProgressEvent>[];
+    final List<AegonDownloadProgressEvent> downloads =
+        <AegonDownloadProgressEvent>[];
     final StreamSubscription<AegonTokenEvent> tokenSub = platform.tokenEvents
         .listen(tokens.add);
     final StreamSubscription<AegonPackProgressEvent> packSub = platform
         .packProgressEvents
         .listen(progress.add);
+    final StreamSubscription<AegonDownloadProgressEvent> downloadSub = platform
+        .downloadProgressEvents
+        .listen(downloads.add);
 
     const StandardMethodCodec codec = StandardMethodCodec();
     await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -455,6 +597,24 @@ void main() {
           ),
           (ByteData? _) {},
         );
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+          AegonChannelContract.channelName,
+          codec.encodeMethodCall(
+            const MethodCall(
+              AegonChannelContract.eventDownloadProgress,
+              <String, Object?>{
+                'requestId': 'dl_7',
+                'phase': 'verifying',
+                'fileName': 'model.aegon',
+                'bytesDone': 500,
+                'totalBytes': 1000,
+                'fraction': 0.5,
+              },
+            ),
+          ),
+          (ByteData? _) {},
+        );
 
     expect(tokens, <AegonTokenEvent>[
       const AegonTokenEvent(
@@ -472,10 +632,74 @@ void main() {
         stage: 'quantizing',
       ),
     ]);
+    expect(downloads, <AegonDownloadProgressEvent>[
+      const AegonDownloadProgressEvent(
+        requestId: 'dl_7',
+        phase: AegonDownloadPhase.verifying,
+        fileName: 'model.aegon',
+        bytesDone: 500,
+        totalBytes: 1000,
+        fraction: 0.5,
+      ),
+    ]);
 
     await tokenSub.cancel();
     await packSub.cancel();
+    await downloadSub.cancel();
   });
+
+  test(
+    'validates downloadModel and recommendedModel replies strictly',
+    () async {
+      final AegonModelSpec spec = findModel('minicpm5-2b')!;
+
+      responder = (MethodCall _) async => <String, Object?>{
+        'modelPath': '/models/a.aegon',
+        'drafterDir': null,
+      };
+      expect(
+        await platform.downloadModel(requestId: 'dl_ok', spec: spec),
+        const AegonDownloadedModel(
+          modelPath: '/models/a.aegon',
+          drafterDir: null,
+        ),
+      );
+
+      responder = (MethodCall _) async => <String, Object?>{
+        'modelPath': '/models/a.aegon',
+        'drafterDir': 123,
+      };
+      await expectLater(
+        platform.downloadModel(requestId: 'dl_bad', spec: spec),
+        throwsA(
+          isA<AegonException>().having(
+            (AegonException e) => e.code,
+            'code',
+            AegonErrorCode.internal,
+          ),
+        ),
+      );
+
+      responder = (MethodCall _) async => <String, Object?>{
+        'id': 'missing-rest',
+      };
+      await expectLater(
+        platform.recommendedModel(),
+        throwsA(
+          isA<AegonException>().having(
+            (AegonException e) => e.code,
+            'code',
+            AegonErrorCode.internal,
+          ),
+        ),
+      );
+
+      expect(
+        () => AegonDownloadPhase.fromWireName('unknown'),
+        throwsFormatException,
+      );
+    },
+  );
 
   test(
     'maps PlatformException codes and MissingPluginException to AegonException',
