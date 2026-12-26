@@ -1,5 +1,4 @@
 import contextlib
-import importlib.util
 import io
 import struct
 import sys
@@ -8,9 +7,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-spec = importlib.util.spec_from_file_location("calibrate_q4", Path(__file__).with_name("calibrate-q4.py"))
-cal = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cal)
+from lib.loader import load_script
+
+cal = load_script("calibrate_q4", Path(__file__).with_name("calibrate-q4.py"))
 
 
 def entry(name: str, dtype: int, shape: tuple[int, ...], offset: int, size: int, flags: int = 0) -> bytes:

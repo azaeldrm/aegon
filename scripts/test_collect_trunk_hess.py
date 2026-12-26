@@ -10,12 +10,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from lib.loader import load_script
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 
-spec = importlib.util.spec_from_file_location("collect_trunk_hess", SCRIPTS_DIR / "collect_trunk_hess.py")
-col = importlib.util.module_from_spec(spec)
-sys.modules["collect_trunk_hess"] = col
-spec.loader.exec_module(col)
+col = load_script("collect_trunk_hess", SCRIPTS_DIR / "collect_trunk_hess.py")
 
 HAS_TORCH_TRANSFORMERS = (
     importlib.util.find_spec("torch") is not None and importlib.util.find_spec("transformers") is not None
