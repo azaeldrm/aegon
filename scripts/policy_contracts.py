@@ -23,6 +23,19 @@ FLUTTER_DART_CONTRACT = f"{FLUTTER_ROOT}lib/src/channel_contract.dart"
 FLUTTER_KOTLIN_CONTRACT = f"{FLUTTER_ROOT}android/src/main/kotlin/dev/aegoninfer/aegon/flutter/AegonContract.kt"
 FLUTTER_TYPES = f"{FLUTTER_ROOT}lib/src/types.dart"
 FLUTTER_CHAT_TEMPLATE = f"{FLUTTER_ROOT}lib/src/chat_template.dart"
+RUST_CHAT = "crates/aegon-core/src/chat.rs"
+MIRRORED_KOTLIN = ("ModelFileDownloader.kt", "HexagonSupport.kt")
+RUST_CHAT_FAMILY_MAP = {
+    "Gemma4": ("gemma4",),
+    "Qwen": ("qwen35",),
+    "Qwen4": ("qwen4",),
+    "MiniCpm5": ("minicpm5",),
+    "Granite": ("granite4",),
+    "Lfm2": (),
+    "Lfm3": ("lfm3",),
+    "Dory2": ("dory2",),
+}
+BINDING_ONLY_CHAT_FAMILIES = frozenset({"auto", "chatml"})
 HEXAGON_SRC = "crates/aegon-hexagon/src/"
 DSP_SRC = "dsp/aegon_dsp/"
 VULKAN_SRC = "crates/aegon-vulkan/src/"
@@ -321,6 +334,30 @@ def _check_flutter_mirrors(repo: Source, enums: Mapping[str, Mapping[str, int]],
     return bad
 
 
+def _normalize_mirrored_kotlin(text: str) -> list[str]:
+    return [
+        line.lstrip()
+        for line in text.splitlines()
+        if not re.match(r"^\s*package\s+[\w.]+\s*$", line)
+    ]
+
+
+def _check_mirrored_kotlin(repo: Source) -> list[str]:
+    bad: list[str] = []
+    for name in MIRRORED_KOTLIN:
+        sdk_path = f"{SDK_KOTLIN}{name}"
+        expo_path = f"{EXPO_KOTLIN}{name}"
+        sdk_src = repo.read(sdk_path)
+        expo_src = repo.read(expo_path)
+        if sdk_src is None:
+            bad.append(f"{sdk_path}: missing")
+        elif expo_src is None:
+            bad.append(f"{expo_path}: missing mirror of {sdk_path}")
+        elif _normalize_mirrored_kotlin(sdk_src) != _normalize_mirrored_kotlin(expo_src):
+            bad.append(f"{expo_path}: differs from {sdk_path} (only package line and leading whitespace may differ)")
+    return bad
+
+
 def check_binding_mirrors(repo: Source) -> list[str]:
     bad: list[str] = []
     enums = header_enums(repo)
@@ -377,6 +414,7 @@ def check_binding_mirrors(repo: Source) -> list[str]:
         if not marker or not found or found[1] != marker:
             bad.append(f"{path}: image marker differs from {HEADER} ({marker!r})")
     bad.extend(_check_flutter_mirrors(repo, enums, marker))
+    bad.extend(_check_mirrored_kotlin(repo))
     return bad
 
 
@@ -680,6 +718,188 @@ def discriminants(code: str, name: str) -> dict[int, str]:
     return {int(value): key for key, value in re.findall(r"(\w+)\s*=\s*(\d+)", m[1])} if m else {}
 
 
+def _decode_str_literal(raw: str) -> str:
+    return raw.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
+
+
+def _extract_kt_thinking(code: str, prefix: str) -> dict[str, tuple[str, str]]:
+    m = re.search(r"\bfun\s+assistantThinkingSuffix\b[^{]*=\s*when\s*\([^)]*\)\s*\{([^}]*)\}", code, re.S)
+    if not m:
+        return {}
+    result: dict[str, tuple[str, str]] = {}
+    pat = re.compile(
+        r"((?:(?:" + re.escape(prefix) + r")?[A-Z][A-Z0-9_]*\s*,\s*)*(?:" + re.escape(prefix) + r")?[A-Z][A-Z0-9_]*)\s*->\s*"
+        r"(?:if\s*\(\s*enableThinking\s*\)\s*\"((?:\\.|[^\"])*)\"\s*else\s*\"((?:\\.|[^\"])*)\"|\"((?:\\.|[^\"])*)\")",
+        re.S,
+    )
+    for branch in pat.finditer(m[1]):
+        if branch[4] is not None:
+            pair = (_decode_str_literal(branch[4]), _decode_str_literal(branch[4]))
+        else:
+            pair = (_decode_str_literal(branch[2]), _decode_str_literal(branch[3]))
+        for key in branch[1].split(","):
+            name = key.strip().removeprefix(prefix).replace("_", "").lower()
+            result[name] = pair
+    return result
+
+
+def _extract_dart_thinking(code: str) -> dict[str, tuple[str, str]]:
+    m = re.search(r"\b_assistantThinkingSuffix\b[^=]*=>\s*switch\s*\([^)]*\)\s*\{([^}]*)\}", code, re.S)
+    if not m:
+        return {}
+    result: dict[str, tuple[str, str]] = {}
+    pat = re.compile(
+        r"((?:AegonChatTemplate\.[a-zA-Z0-9_]+\s*\|\|\s*)*AegonChatTemplate\.[a-zA-Z0-9_]+)\s*=>\s*"
+        r"(?:enableThinking\s*\?\s*'((?:\\.|[^'])*)'\s*:\s*'((?:\\.|[^'])*)'|'((?:\\.|[^'])*)')",
+        re.S,
+    )
+    for branch in pat.finditer(m[1]):
+        if branch[4] is not None:
+            pair = (_decode_str_literal(branch[4]), _decode_str_literal(branch[4]))
+        else:
+            pair = (_decode_str_literal(branch[2]), _decode_str_literal(branch[3]))
+        for key in branch[1].split("||"):
+            name = key.strip().removeprefix("AegonChatTemplate.").replace("_", "").lower()
+            result[name] = pair
+    return result
+
+
+def _extract_ts_thinking(code: str) -> dict[str, tuple[str, str]]:
+    m = re.search(r"\bfunction\s+assistantThinkingSuffix\b[^{]*\{(.*?)\n\}", code, re.S)
+    if not m:
+        return {}
+    result: dict[str, tuple[str, str]] = {}
+    pat = re.compile(
+        r"((?:case\s+'[^']+'\s*:\s*)+|default\s*:\s*)return\s+"
+        r"(?:enableThinking\s*\?\s*'((?:\\.|[^'])*)'\s*:\s*'((?:\\.|[^'])*)'|'((?:\\.|[^'])*)')\s*;",
+        re.S,
+    )
+    for branch in pat.finditer(m[1]):
+        if branch[4] is not None:
+            pair = (_decode_str_literal(branch[4]), _decode_str_literal(branch[4]))
+        else:
+            pair = (_decode_str_literal(branch[2]), _decode_str_literal(branch[3]))
+        cases = re.findall(r"case\s+'([^']+)'\s*:", branch[1])
+        if cases:
+            for name in cases:
+                result[name] = pair
+        elif "default" in branch[1]:
+            for name in ("gemma4", "chatml", "auto"):
+                result.setdefault(name, pair)
+    return result
+
+
+def _extract_rust_thinking(code: str) -> dict[str, tuple[str, str]]:
+    m = re.search(r"\bfn\s+thinking_suffix\s*\([^)]*\)\s*->\s*&'static\s+str\s*\{\s*match\s*\(\s*self\s*,\s*think\s*\)\s*\{([^}]*)\}", code, re.S)
+    if not m:
+        return {}
+    pairs: dict[str, dict[bool, str]] = {}
+    arm_pat = re.compile(r"\(\s*([^,]+)\s*,\s*(true|false|_)\s*\)\s*=>\s*\"((?:\\.|[^\"])*)\"")
+    for arm in arm_pat.finditer(m[1]):
+        val = _decode_str_literal(arm[3])
+        for raw_variant in arm[1].split("|"):
+            variant = raw_variant.strip().removeprefix("Self::")
+            entry = pairs.setdefault(variant, {})
+            if arm[2] == "_":
+                entry[True] = val
+                entry[False] = val
+            else:
+                entry[arm[2] == "true"] = val
+    return {
+        variant: (entry[True], entry[False])
+        for variant, entry in pairs.items()
+        if True in entry and False in entry
+    }
+
+
+def _check_chat_templates(repo: Source) -> list[str]:
+    bad: list[str] = []
+    app_path = f"{APP_KOTLIN}chat/ChatTemplate.kt"
+    sdk_path = f"{SDK_KOTLIN}AegonChatTemplate.kt"
+    expo_path = "bindings/expo-aegon/src/chatTemplate.ts"
+
+    app = code_of(repo, app_path)
+    expo = code_of(repo, expo_path)
+    entries = re.search(r"\benum\s+class\s+ChatTemplate\w*\b[^{]*\{([^;}]*)", app)
+    union = re.search(r"\btype\s+\w+\s*=\s*((?:\|?\s*'\w+'\s*)+);", expo)
+    families = {e.replace("_", "").lower() for e in re.findall(r"^\s*([A-Z][A-Z0-9_]+)\b", entries[1], re.M)} if entries else set()
+    if not families or not union or families != set(re.findall(r"'(\w+)'", union[1])):
+        bad.append(f"{app_path}: template families differ from {expo_path}")
+
+    sdk_src = repo.read(sdk_path)
+    sdk_code = without_comments(sdk_path, sdk_src) if sdk_src is not None else ""
+    if sdk_src is None:
+        bad.append(f"{sdk_path}: missing")
+    else:
+        sdk_enum = re.search(r"\benum\s+class\s+AegonChatTemplate\b[^{]*\{([^;}]*)", sdk_code)
+        sdk_families = {e.replace("_", "").lower() for e in re.findall(r"^\s*([A-Z][A-Z0-9_]+)\b", sdk_enum[1], re.M)} if sdk_enum else set()
+        if not families or not sdk_families or sdk_families != families:
+            bad.append(f"{sdk_path}: template families differ from {app_path}")
+
+    flutter_chat_src = repo.read(FLUTTER_CHAT_TEMPLATE)
+    flutter_code = without_comments(FLUTTER_CHAT_TEMPLATE, flutter_chat_src) if flutter_chat_src is not None else ""
+    if flutter_chat_src is None:
+        bad.append(f"{FLUTTER_CHAT_TEMPLATE}: missing")
+    else:
+        dart_enum = re.search(r"\benum\s+AegonChatTemplate\b[^{]*\{([^;}]*)", flutter_code, re.S)
+        dart_families: set[str] = set()
+        if dart_enum:
+            for item in split_top(dart_enum[1]):
+                stripped = re.sub(r"^\s*(?:@[\w.:]+(?:\([^)]*\))?\s+)*", "", item)
+                if m := re.match(r"([a-zA-Z_]\w*)\b", stripped):
+                    dart_families.add(m[1].replace("_", "").lower())
+        if not families or not dart_families or dart_families != families:
+            bad.append(f"{FLUTTER_CHAT_TEMPLATE}: template families differ from {app_path}")
+
+    rust_src = repo.read(RUST_CHAT)
+    rust_code = without_comments(RUST_CHAT, rust_src) if rust_src is not None else ""
+    if rust_src is None:
+        bad.append(f"{RUST_CHAT}: missing")
+    else:
+        rust_enum = re.search(r"\bpub\s+enum\s+ChatTemplate\s*\{([^}]*)\}", rust_code)
+        rust_variants = {item.strip() for item in split_top(rust_enum[1]) if item.strip()} if rust_enum else set()
+        if rust_variants != set(RUST_CHAT_FAMILY_MAP):
+            bad.append(f"{RUST_CHAT}: ChatTemplate variants {sorted(rust_variants)} differ from mapping {sorted(RUST_CHAT_FAMILY_MAP)}")
+        mapped_families = {f for mapped in RUST_CHAT_FAMILY_MAP.values() for f in mapped} | BINDING_ONLY_CHAT_FAMILIES
+        if families and mapped_families != families:
+            bad.append(f"{RUST_CHAT}: mapped chat families {sorted(mapped_families)} differ from {sorted(families)}")
+
+    app_think = _extract_kt_thinking(app, "ChatTemplateFamily.")
+    sdk_think = _extract_kt_thinking(sdk_code, "")
+    dart_think = _extract_dart_thinking(flutter_code)
+    ts_think = _extract_ts_thinking(expo)
+    rust_think = _extract_rust_thinking(rust_code)
+
+    for family in sorted(families - {"auto"}):
+        sources = {
+            app_path: app_think.get(family),
+            sdk_path: sdk_think.get(family),
+            FLUTTER_CHAT_TEMPLATE: dart_think.get(family),
+            expo_path: ts_think.get(family),
+        }
+        ref = sdk_think.get(family)
+        if ref is None:
+            bad.append(f"{sdk_path}: missing thinking suffix for {family}")
+            continue
+        for src_path, got in sources.items():
+            if got != ref:
+                bad.append(f"{src_path}: thinking suffix for {family} is {got!r}, {sdk_path} has {ref!r}")
+
+    if rust_src is not None:
+        for rust_variant, mapped in RUST_CHAT_FAMILY_MAP.items():
+            if not mapped:
+                continue
+            r_pair = rust_think.get(rust_variant)
+            if r_pair is None:
+                bad.append(f"{RUST_CHAT}: missing thinking suffix for {rust_variant}")
+                continue
+            for family in mapped:
+                b_pair = sdk_think.get(family)
+                if b_pair is not None and r_pair != b_pair:
+                    bad.append(f"{RUST_CHAT}: thinking suffix for {rust_variant} is {r_pair!r}, {family} SDK has {b_pair!r}")
+    return bad
+
+
 def check_format(repo: Source) -> list[str]:
     bad: list[str] = []
     code = code_of(repo, FORMAT)
@@ -711,30 +931,7 @@ def check_format(repo: Source) -> list[str]:
     for theirs, name in (("HEADER_SIZE", "HEADER_SIZE"), ("SUPPORTED_VERSION", "AEGON_VERSION")):
         if kotlin.get(theirs) != str(ours.get(name)):
             bad.append(f"{reader}: {theirs} differs from {name} in {FORMAT}")
-    app = code_of(repo, f"{APP_KOTLIN}chat/ChatTemplate.kt")
-    expo = code_of(repo, "bindings/expo-aegon/src/chatTemplate.ts")
-    entries = re.search(r"\benum\s+class\s+ChatTemplate\w*\b[^{]*\{([^;}]*)", app)
-    union = re.search(r"\btype\s+\w+\s*=\s*((?:\|?\s*'\w+'\s*)+);", expo)
-    families = {e.replace("_", "").lower() for e in re.findall(r"^\s*([A-Z][A-Z0-9_]+)\b", entries[1], re.M)} if entries else set()
-    if not families or not union or families != set(re.findall(r"'(\w+)'", union[1])):
-        bad.append(f"{APP_KOTLIN}chat/ChatTemplate.kt: template families differ from bindings/expo-aegon/src/chatTemplate.ts")
-    flutter_chat_src = repo.read(FLUTTER_CHAT_TEMPLATE)
-    if flutter_chat_src is None:
-        bad.append(f"{FLUTTER_CHAT_TEMPLATE}: missing")
-    else:
-        dart_enum = re.search(
-            r"\benum\s+AegonChatTemplate\b[^{]*\{([^;}]*)",
-            without_comments(FLUTTER_CHAT_TEMPLATE, flutter_chat_src),
-            re.S,
-        )
-        dart_families: set[str] = set()
-        if dart_enum:
-            for item in split_top(dart_enum[1]):
-                stripped = re.sub(r"^\s*(?:@[\w.:]+(?:\([^)]*\))?\s+)*", "", item)
-                if m := re.match(r"([a-zA-Z_]\w*)\b", stripped):
-                    dart_families.add(m[1].replace("_", "").lower())
-        if not families or not dart_families or dart_families != families:
-            bad.append(f"{FLUTTER_CHAT_TEMPLATE}: template families differ from {APP_KOTLIN}chat/ChatTemplate.kt")
+    bad.extend(_check_chat_templates(repo))
     return bad
 
 
