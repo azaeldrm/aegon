@@ -19,6 +19,7 @@ from policy.hygiene import (
     check_hmx,
     check_ignore_files,
     check_portable_paths,
+    check_single_homes,
     check_vendor_sdks,
 )
 from policy.repo import ROOT, Repo, Source
@@ -39,6 +40,7 @@ CHECKS: dict[str, Callable[[Repo], list[str]]] = {
     "gradle-no-stop": check_gradle_no_stop,
     "catalog": check_catalog,
     "comments": check_comments,
+    "single-homes": check_single_homes,
 }
 
 DESCRIPTIONS: dict[str, str] = {
@@ -54,6 +56,7 @@ DESCRIPTIONS: dict[str, str] = {
     "gradle-no-stop": "No tracked script or workflow stops the Gradle daemon (pass --no-daemon instead).",
     "catalog": "models.json is valid, agrees with publish-hf.py, and its generated Kotlin, TypeScript and Dart are current.",
     "comments": "Code has no comments or docstrings; public API docs are short, attached and cannot go stale.",
+    "single-homes": "Shared script helpers are defined only in their single home file.",
 }
 
 CONTRACTS: tuple[tuple[str, Callable[[Source], list[str]], str], ...] = (

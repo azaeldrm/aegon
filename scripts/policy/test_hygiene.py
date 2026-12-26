@@ -161,3 +161,76 @@ class Catalog(PolicyTest):
     def test_catches_hand_edit(self):
         path = "bindings/expo-aegon/src/catalog.ts"
         self.assertCaught("catalog", self.edit(path, "    tier: 'S',", "    tier: 'M',"), "out of date")
+
+
+class SingleHomes(PolicyTest):
+    def test_catches_duplicate_python_def_and_class(self):
+        self.assertCaught("single-homes", {"scripts/dup.py": b"def line_of(text, pos):\n    return 0\n"}, "line_of belongs in scripts/policy/repo.py")
+        self.assertCaught("single-homes", {"scripts/dup.py": b"class Repo:\n    pass\n"}, "Repo belongs in scripts/policy/repo.py")
+        self.assertCaught("single-homes", {"scripts/dup.py": b"def split_passes(sizes, limit):\n    return []\n"}, "split_passes belongs in scripts/lib/calibration.py")
+        self.assertCaught("single-homes", {"scripts/dup.py": b"def load_script(name, path):\n    return None\n"}, "load_script belongs in scripts/lib/loader.py")
+
+    def test_catches_duplicate_module_constant(self):
+        for body in (b"TOOLS = []\n", b"TOOLS: list[object] = []\n", b"SYSTEM_PROMPTS = ()\n"):
+            with self.subTest(body=body):
+                self.assertCaught("single-homes", {"scripts/dup.py": body}, "belongs in scripts/lib/calibration.py")
+        self.assertCaught(
+            "single-homes",
+            self.edit("scripts/lib/calibration.py", "TOOL_RESULTS = ", "RESULTS = "),
+            "no longer defines TOOL_RESULTS",
+        )
+        self.assertClean(
+            "single-homes",
+            {
+                "scripts/ok.py": b"from lib.calibration import TOOLS\ndef f():\n    TOOLS = []\n    return TOOLS\n",
+            },
+        )
+
+    def test_catches_duplicate_embedded_python_in_shell(self):
+        script = b"#!/usr/bin/env bash\npython3 - <<'EOF'\ndef evaluate(expr, names):\n    return 0\nEOF\n"
+        self.assertCaught("single-homes", {"scripts/dup.sh": script}, "evaluate belongs in scripts/policy/repo.py")
+
+    def test_catches_duplicate_shell_function(self):
+        for body in (b"require_opt_arg() {\n  echo x\n}\n", b"function require_opt_arg {\n  echo x\n}\n"):
+            with self.subTest(body=body):
+                self.assertCaught("single-homes", {"bindings/dup.sh": body}, "require_opt_arg belongs in scripts/lib/cli.sh")
+        self.assertClean("single-homes", {"scripts/ok.sh": b"# require_opt_arg() {}\nrequire_opt_arg x\n"})
+
+    def test_catches_duplicate_elf_and_test_artifacts(self):
+        self.assertCaught(
+            "single-homes",
+            {"scripts/dup.py": b"def parse_elf64_pt_loads(elf):\n    return []\n"},
+            "parse_elf64_pt_loads belongs in scripts/lib/elf.py",
+        )
+        self.assertCaught(
+            "single-homes",
+            {"scripts/dup.py": b"def make_elf64():\n    return b''\n"},
+            "make_elf64 belongs in scripts/lib/test_artifacts.py",
+        )
+        self.assertCaught(
+            "single-homes",
+            {"scripts/dup.sh": b"#!/usr/bin/env bash\npython3 - <<'EOF'\ndef write_zip(path, entries):\n    return path\nEOF\n"},
+            "write_zip belongs in scripts/lib/test_artifacts.py",
+        )
+        self.assertCaught(
+            "single-homes",
+            self.edit("scripts/lib/elf.py", "BUILD_PATH_RE = ", "PATH_RE = "),
+            "no longer defines BUILD_PATH_RE",
+        )
+
+    def test_catches_missing_home_or_removed_helper(self):
+        self.assertCaught("single-homes", {"scripts/policy/repo.py": None}, "scripts/policy/repo.py: missing")
+        self.assertCaught(
+            "single-homes",
+            self.edit("scripts/policy/repo.py", "def line_of(", "def line_number("),
+            "no longer defines line_of",
+        )
+
+    def test_allows_calls_comments_and_strings(self):
+        self.assertClean(
+            "single-homes",
+            {
+                "scripts/ok.py": b'x = "def line_of(a, b):"\ny = line_of(x, 0)\n',
+                "scripts/ok.sh": b"#!/usr/bin/env bash\n# def line_of(a, b):\necho ok\n",
+            },
+        )

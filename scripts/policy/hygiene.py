@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import os
 import re
 import subprocess
@@ -186,3 +187,116 @@ def check_gradle_no_stop(repo: Repo) -> list[str]:
 
 def check_catalog(repo: Repo) -> list[str]:
     return catalog_problems(repo.read)
+
+
+SINGLE_HOMES: tuple[tuple[str, tuple[str, ...], re.Pattern[str]], ...] = (
+    (
+        "scripts/policy/repo.py",
+        ("Repo", "strip_comments", "line_of", "code_of", "scan_code", "evaluate", "split_top", "constants", "under"),
+        re.compile(r"^scripts/.*\.(?:py|sh)$"),
+    ),
+    (
+        "scripts/lib/calibration.py",
+        ("split_passes", "_tool", "TOOLS", "TOOL_CHATS", "SYSTEM_PROMPTS", "TOOL_RESULTS"),
+        re.compile(r"^scripts/.*\.(?:py|sh)$"),
+    ),
+    (
+        "scripts/lib/loader.py",
+        ("load_script",),
+        re.compile(r"^scripts/.*\.(?:py|sh)$"),
+    ),
+    (
+        "scripts/lib/cli.sh",
+        (
+            "require_opt_arg",
+            "is_safe_version",
+            "strip_v_prefix",
+            "read_sha256_sidecar",
+            "sha256_of_file",
+            "resolve_android_home",
+        ),
+        re.compile(r"^(?:scripts|bindings|dsp)/.*\.sh$"),
+    ),
+    (
+        "scripts/lib/elf.py",
+        (
+            "ElfError",
+            "BUILD_PATH_RE",
+            "read_cstr",
+            "parse_elf_ident",
+            "parse_elf64_details",
+            "parse_elf64_pt_loads",
+            "parse_elf64_dt_needed",
+            "find_build_path_leaks",
+        ),
+        re.compile(r"^scripts/.*\.(?:py|sh)$"),
+    ),
+    (
+        "scripts/lib/test_artifacts.py",
+        ("make_elf32", "make_elf32_hexagon", "make_elf64", "make_minimal_elf64", "make_jar", "write_zip"),
+        re.compile(r"^scripts/.*\.(?:py|sh)$"),
+    ),
+)
+
+
+def _defined_names(path: str, text: str, wanted: frozenset[str]) -> set[str]:
+    if not wanted:
+        return set()
+    if path.endswith(".py"):
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            pass
+        else:
+            found = {
+                node.name
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in wanted
+            }
+            for node in tree.body:
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and target.id in wanted:
+                            found.add(target.id)
+                elif (
+                    isinstance(node, ast.AnnAssign)
+                    and node.value is not None
+                    and isinstance(node.target, ast.Name)
+                    and node.target.id in wanted
+                ):
+                    found.add(node.target.id)
+            return found
+    code = strip_comments(path, text)
+    alt = "|".join(re.escape(name) for name in sorted(wanted))
+    py_def = re.compile(rf"(?:^|[;\n\"'])\s*(?:async\s+)?(?:def|class)\s+({alt})\s*[:(]", re.M)
+    py_assign = re.compile(rf"(?:^|\n)[ \t]*({alt})\s*(?::[^=\n]+)?=(?!=)", re.M)
+    found = set(py_def.findall(code)) | set(py_assign.findall(code))
+    if path.endswith((".sh", ".bash")):
+        sh_def = re.compile(rf"(?:^|[;\n])\s*(?:function\s+({alt})(?:\s*\(\s*\)|\s*\{{|\s*$)|({alt})\s*\(\s*\))", re.M)
+        for a, b in sh_def.findall(code):
+            found.add(a or b)
+    return found
+
+
+def check_single_homes(repo: Repo) -> list[str]:
+    bad: list[str] = []
+    files = repo.files()
+    for home, names, where in SINGLE_HOMES:
+        wanted = frozenset(names)
+        home_text = repo.read(home)
+        if home_text is None:
+            bad.append(f"{home}: missing")
+        else:
+            present = _defined_names(home, home_text, wanted)
+            missing = [name for name in names if name not in present]
+            if missing:
+                bad.append(f"{home}: no longer defines {', '.join(missing)}")
+        for path in files:
+            if path == home or not where.search(path):
+                continue
+            text = repo.read(path)
+            if text is None:
+                continue
+            for name in sorted(_defined_names(path, text, wanted)):
+                bad.append(f"{path}: {name} belongs in {home}")
+    return bad
