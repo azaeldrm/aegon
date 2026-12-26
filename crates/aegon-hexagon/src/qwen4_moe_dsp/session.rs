@@ -51,6 +51,7 @@ pub struct Qwen4MoeHexagonSession {
     pub(super) verify_logits_batch: Vec<f32>,
     pub(super) verify_top2: [DspTop2; MAX_VERIFY_BATCH],
     pub(super) verify_logits_valid: bool,
+    pub(super) hex_argmax: bool,
     pub(super) last_top2: DspTop2,
     pub(super) last_verify_batch: usize,
     pub(super) h_streams: Vec<f32>,
@@ -378,6 +379,7 @@ impl Qwen4MoeHexagonSession {
             verify_logits_batch: Vec::new(),
             verify_top2: [DspTop2::default(); MAX_VERIFY_BATCH],
             verify_logits_valid: false,
+            hex_argmax: crate::hex_argmax_enabled(),
             last_top2: DspTop2::default(),
             last_verify_batch: 0,
             h_streams: vec![0.0f32; hc_hs],
@@ -928,7 +930,8 @@ impl Qwen4MoeHexagonSession {
 
     #[inline]
     pub(super) fn can_dsp_lm_top2(&self) -> bool {
-        self.model.lm_head_dsp_info_any().is_some()
+        self.hex_argmax
+            && self.model.lm_head_dsp_info_any().is_some()
             && self.model.cfg.hidden_size.is_multiple_of(256)
             && self.model.cfg.vocab_size > 0
     }

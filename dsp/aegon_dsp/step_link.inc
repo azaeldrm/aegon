@@ -1,5 +1,8 @@
 #define STEP_LINK_STOP 0xFFFFFFFFu
 #define STEP_LINK_MAX_SYNC 16u
+#define STEP_LINK_HEAD_M9 0x10009u
+#define STEP_LINK_HEAD_M15 0x1000fu
+#define STEP_LINK_OUTPUT_HEAD 0x10010u
 
 typedef struct {
     uint32_t cmd_seq;
@@ -45,6 +48,24 @@ static void run_step_link_sync_slice(uint32_t tid) {
 }
 
 static int32_t step_link_run(step_link_t *m) {
+    if (m->method == STEP_LINK_OUTPUT_HEAD) {
+        if (!g_ctx.initialized) return -1;
+        qwen4_output_head_desc_t hd;
+        __builtin_memcpy(&hd, m->aux, sizeof(hd));
+        if (!qwen4_output_head_desc_ok(&hd)) return -2;
+        uint32_t h_bytes = hd.hc * hd.hs * (uint32_t)sizeof(float);
+        udma_dcache_clean_range(m->h_out, h_bytes);
+        int locked = hvx_enter();
+        uint64_t t0 = read_utimer();
+        int rc = run_qwen4_output_hc_lm_head(&hd, m->h_out, (aegon_top2_t *)&m->route, m->h_out);
+        uint64_t t1 = read_utimer();
+        hvx_leave(locked);
+        m->stats[0] = 0u;
+        m->stats[1] = t1 - t0;
+        m->stats[2] = 0u;
+        m->stats[3] = t1 - t0;
+        return rc;
+    }
     if (m->method == 8u) {
         if (!g_ctx.initialized) return -1;
         const qwen4_layer_desc_t *L = (const qwen4_layer_desc_t *)&m->step;
@@ -69,9 +90,18 @@ static int32_t step_link_run(step_link_t *m) {
         }
         return op_run_qwen4_layer_start(pra, 3u, want_la ? 3u : 2u);
     }
-    if (m->method != 9u && m->method != 14u && m->method != 15u) return -99;
+    uint32_t with_head = (m->method == STEP_LINK_HEAD_M9 || m->method == STEP_LINK_HEAD_M15) ? 1u : 0u;
+    uint32_t base_method = (m->method == STEP_LINK_HEAD_M9) ? 9u
+        : (m->method == STEP_LINK_HEAD_M15) ? 15u
+        : m->method;
+    if (base_method != 9u && base_method != 14u && base_method != 15u) return -99;
     if (!g_ctx.initialized) return -1;
     if (m->n_sync > STEP_LINK_MAX_SYNC) return -2;
+    qwen4_output_head_desc_t hd;
+    if (with_head) {
+        __builtin_memcpy(&hd, m->aux, sizeof(hd));
+        if (!qwen4_output_head_desc_ok(&hd) || hd.hs != m->step.hs || hd.hc != m->step.hc) return -2;
+    }
     uint64_t sync_ticks = 0u;
     if (m->n_sync > 0u) {
         uint64_t ts0 = read_utimer();
@@ -83,7 +113,7 @@ static int32_t step_link_run(step_link_t *m) {
     remote_arg pra[5];
     pra[0].buf.pv = &m->step;
     pra[0].buf.nLen = sizeof(m->step);
-    if (m->method == 14u) {
+    if (base_method == 14u) {
         pra[1].buf.pv = m->stats;
         pra[1].buf.nLen = sizeof(m->stats);
         int32_t rc = op_run_qwen4_moe_hits(pra, 1u, 1u);
@@ -98,7 +128,16 @@ static int32_t step_link_run(step_link_t *m) {
     pra[3].buf.nLen = sizeof(m->h_out);
     pra[4].buf.pv = m->stats;
     pra[4].buf.nLen = sizeof(m->stats);
-    int32_t rc = (m->method == 9u) ? op_run_qwen4_moe_and_next(pra, 2u, 3u) : op_run_qwen4_moe_finish(pra, 2u, 3u);
+    int32_t rc = (base_method == 9u) ? op_run_qwen4_moe_and_next(pra, 2u, 3u) : op_run_qwen4_moe_finish(pra, 2u, 3u);
+    if (with_head && rc == 0) {
+        int locked = hvx_enter();
+        uint64_t th0 = read_utimer();
+        rc = run_qwen4_output_hc_lm_head(&hd, g_q4_h_streams, (aegon_top2_t *)&m->route, m->h_out);
+        uint64_t th1 = read_utimer();
+        hvx_leave(locked);
+        m->stats[3] = th1 - th0;
+        m->stats[1] += th1 - th0;
+    }
     m->stats[0] = sync_ticks;
     return rc;
 }
@@ -132,6 +171,14 @@ static int op_step_link_serve(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
                 if (m->sync_bytes != 0u && m->rc == 0) {
                     const qwen4_layer_desc_t *L = (const qwen4_layer_desc_t *)&m->step;
                     out_bytes += L->hidden_size * 4u;
+                }
+            } else if (m->method == STEP_LINK_HEAD_M9 || m->method == STEP_LINK_HEAD_M15 || m->method == STEP_LINK_OUTPUT_HEAD) {
+                if (m->rc == 0) {
+                    qwen4_output_head_desc_t hd;
+                    __builtin_memcpy(&hd, m->aux, sizeof(hd));
+                    if ((hd.flags & Q4_OUT_HEAD_FLAG_RET_MIXED) != 0u) {
+                        out_bytes += hd.hs * 4u;
+                    }
                 }
             } else {
                 if (m->method != 14u && m->step.return_h_streams == 1u) out_bytes += m->step.hc * m->step.hs * 4u;

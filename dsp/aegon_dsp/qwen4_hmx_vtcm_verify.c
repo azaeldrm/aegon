@@ -230,10 +230,211 @@ static void dec_check_lm_head_top2(uint32_t has_udma) {
     printf("PASS decode lm_head top2 parity (method 3 & 10, B=1/4/8, udma_emu=%u)\n", has_udma);
 }
 
+static void dec_cpu_rmsnorm(const float *x, const float *w, uint32_t n, float eps, float *out) {
+    float ss = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) ss += x[i] * x[i];
+    float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    for (uint32_t i = 0u; i < n; i++) out[i] = x[i] * inv * w[i];
+}
+
+static void dec_cpu_quant_q8_g32(const float *x, uint32_t n, int8_t *q, float *sc, int32_t *sum) {
+    uint32_t ng = n >> 5;
+    for (uint32_t g = 0u; g < ng; g++) {
+        const float *b = x + (g << 5);
+        float amax = 0.0f;
+        for (uint32_t i = 0u; i < 32u; i++) {
+            float a = fabsf(b[i]);
+            if (a > amax) amax = a;
+        }
+        float s = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+        float inv = s > 0.0f ? (1.0f / s) : 0.0f;
+        sc[g] = s;
+        int32_t sm = 0;
+        for (uint32_t i = 0u; i < 32u; i++) {
+            float v = b[i] * inv;
+            int32_t qi = (int32_t)rintf(v);
+            if (qi > 127) qi = 127;
+            if (qi < -127) qi = -127;
+            q[(g << 5) + i] = (int8_t)qi;
+            sm += qi;
+        }
+        sum[g] = sm;
+    }
+}
+
+static void dec_cpu_q4_gemv(
+    const uint8_t *qs, const uint16_t *sc, uint32_t rows, uint32_t cols,
+    const int8_t *xq, const float *xsc, const int32_t *xsum, float *out
+) {
+    uint32_t ng = cols >> 5;
+    uint32_t q_stride = cols >> 1;
+    for (uint32_t r = 0u; r < rows; r++) {
+        const uint8_t *qr = qs + (size_t)r * q_stride;
+        const uint16_t *sr = sc + (size_t)r * ng;
+        float acc = 0.0f;
+        for (uint32_t g = 0u; g < ng; g++) {
+            float ws = f16_bits_to_f32(sr[g]);
+            int32_t dot = 0;
+            uint32_t off = g << 5;
+            const uint8_t *qblk = qr + (g << 4);
+            for (uint32_t i = 0u; i < 16u; i++) {
+                uint8_t byte = qblk[i];
+                int32_t w_lo = (int32_t)(byte & 0x0fu) - 8;
+                int32_t w_hi = (int32_t)(byte >> 4) - 8;
+                dot += w_lo * (int32_t)xq[off + i] + w_hi * (int32_t)xq[off + 16u + i];
+            }
+            (void)xsum;
+            acc += (float)dot * ws * xsc[g];
+        }
+        out[r] = acc;
+    }
+}
+
+static void dec_check_output_hc_and_head(uint32_t has_udma) {
+    const uint32_t hs = 2048u;
+    const uint32_t hc = 4u;
+    const uint32_t hc_hs = hc * hs;
+    const uint32_t lr = 256u;
+    const uint32_t vocab = 512u;
+    const float eps = 1e-6f;
+
+    uint32_t norm_off = 0u;
+    uint32_t norm_bytes = hc_hs * 4u;
+    uint32_t down_qs_off = (norm_bytes + 127u) & ~127u;
+    uint32_t down_qb = lr * (hc_hs >> 1);
+    uint32_t down_sc_off = down_qs_off + down_qb;
+    uint32_t down_sb = lr * (hc_hs >> 5) * 2u;
+    uint32_t up_qs_off = (down_sc_off + down_sb + 127u) & ~127u;
+    uint32_t up_qb = hc_hs * (lr >> 1);
+    uint32_t up_sc_off = up_qs_off + up_qb;
+    uint32_t up_sb = hc_hs * (lr >> 5) * 2u;
+    uint32_t slab_bytes = up_sc_off + up_sb;
+
+    uint8_t *hc_slab = (uint8_t *)dec_xalloc_low32(slab_bytes);
+    float *nw = (float *)(hc_slab + norm_off);
+    dec_fill_f32(nw, hc_hs, 0.7f, 1.3f);
+    dec_fill_q4(hc_slab + down_qs_off, (uint16_t *)(hc_slab + down_sc_off), lr, hc_hs, 0.002f, 0.02f);
+    dec_fill_q4(hc_slab + up_qs_off, (uint16_t *)(hc_slab + up_sc_off), hc_hs, lr, 0.002f, 0.02f);
+
+    uint32_t lm_sc_off = vocab * (hs >> 1);
+    uint32_t lm_bytes = lm_sc_off + vocab * (hs >> 5) * 2u;
+    uint8_t *lm_mat = (uint8_t *)dec_xalloc_low32(lm_bytes);
+    dec_fill_q4(lm_mat, (uint16_t *)(lm_mat + lm_sc_off), vocab, hs, 0.005f, 0.04f);
+
+    float *h_in = (float *)dec_xalloc_low32(hc_hs * sizeof(float));
+    dec_fill_f32(h_in, hc_hs, -1.0f, 1.0f);
+
+    float *cpu_hn = (float *)calloc(hc_hs, sizeof(float));
+    float *cpu_down = (float *)calloc(lr, sizeof(float));
+    float *cpu_up = (float *)calloc(hc_hs, sizeof(float));
+    float *cpu_mixed = (float *)calloc(hs, sizeof(float));
+    float *cpu_logits = (float *)calloc(vocab, sizeof(float));
+    int8_t *xq = (int8_t *)calloc(hc_hs, 1u);
+    float *xsc = (float *)calloc(hc_hs >> 5, sizeof(float));
+    int32_t *xsum = (int32_t *)calloc(hc_hs >> 5, sizeof(int32_t));
+
+    float inv_hc = 1.0f / (float)hc;
+    for (uint32_t s = 0u; s < hc; s++) {
+        dec_cpu_rmsnorm(h_in + s * hs, nw + s * hs, hs, eps, cpu_hn + s * hs);
+    }
+    dec_cpu_quant_q8_g32(cpu_hn, hc_hs, xq, xsc, xsum);
+    dec_cpu_q4_gemv(hc_slab + down_qs_off, (const uint16_t *)(hc_slab + down_sc_off), lr, hc_hs, xq, xsc, xsum, cpu_down);
+    for (uint32_t i = 0u; i < lr; i++) {
+        float x = cpu_down[i] * inv_hc;
+        cpu_down[i] = x / (1.0f + expf(-x));
+    }
+    dec_cpu_quant_q8_g32(cpu_down, lr, xq, xsc, xsum);
+    dec_cpu_q4_gemv(hc_slab + up_qs_off, (const uint16_t *)(hc_slab + up_sc_off), hc_hs, lr, xq, xsc, xsum, cpu_up);
+    for (uint32_t s = 0u; s < hc; s++) {
+        for (uint32_t d = 0u; d < hs; d++) {
+            float sg = 1.0f / (1.0f + expf(-cpu_up[s * hs + d]));
+            cpu_mixed[d] += sg * cpu_hn[s * hs + d];
+        }
+    }
+    for (uint32_t d = 0u; d < hs; d++) cpu_mixed[d] *= inv_hc;
+    dec_cpu_quant_q8_g32(cpu_mixed, hs, xq, xsc, xsum);
+    dec_cpu_q4_gemv(lm_mat, (const uint16_t *)(lm_mat + lm_sc_off), vocab, hs, xq, xsc, xsum, cpu_logits);
+    uint32_t cpu_argmax = dec_argmax_temp0(cpu_logits, vocab);
+
+    qwen4_output_head_desc_t hd;
+    memset(&hd, 0, sizeof(hd));
+    hd.flags = Q4_OUT_HEAD_FLAG_TOP2 | Q4_OUT_HEAD_FLAG_RET_MIXED;
+    hd.hs = hs;
+    hd.hc = hc;
+    hd.lr = lr;
+    hd.vocab = vocab;
+    hd.eps = eps;
+    hd.hc_slab_va = (uint32_t)(uintptr_t)hc_slab;
+    hd.norm_off = norm_off;
+    hd.down_qs_off = down_qs_off;
+    hd.down_sc_off = down_sc_off;
+    hd.up_qs_off = up_qs_off;
+    hd.up_sc_off = up_sc_off;
+    hd.lm_head_va = (uint32_t)(uintptr_t)lm_mat;
+    hd.lm_head_sc_off = lm_sc_off;
+
+    step_link_t *sl = (step_link_t *)dec_xalloc_low32(sizeof(step_link_t));
+    memcpy(sl->aux, &hd, sizeof(hd));
+    memcpy(sl->h_out, h_in, hc_hs * sizeof(float));
+    sl->method = STEP_LINK_OUTPUT_HEAD;
+    int32_t rc = step_link_run(sl);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL step_link STEP_LINK_OUTPUT_HEAD rc=%d\n", rc);
+        exit(1);
+    }
+
+    aegon_top2_t got_top2;
+    memcpy(&got_top2, &sl->route, sizeof(got_top2));
+
+    float *dsp_logits = (float *)dec_xalloc_low32(vocab * sizeof(float));
+    uint32_t dummy = 0u;
+    uint32_t p3[8] = { vocab, hs, lm_sc_off, 1u, (uint32_t)(uintptr_t)lm_mat, has_udma ? 1u : 0u, 0u, 0u };
+    uint64_t stats[4];
+    remote_arg pra[5];
+    pra[0].buf.pv = &dummy; pra[0].buf.nLen = 4u;
+    pra[1].buf.pv = sl->h_out; pra[1].buf.nLen = hs * sizeof(float);
+    pra[2].buf.pv = p3; pra[2].buf.nLen = sizeof(p3);
+    pra[3].buf.pv = dsp_logits; pra[3].buf.nLen = vocab * sizeof(float);
+    pra[4].buf.pv = stats; pra[4].buf.nLen = sizeof(stats);
+    if (aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(3u, 3u, 2u), pra) != 0) exit(2);
+
+    float max_mixed_diff = 0.0f;
+    for (uint32_t d = 0u; d < hs; d++) {
+        float diff = fabsf(sl->h_out[d] - cpu_mixed[d]);
+        if (diff > max_mixed_diff) max_mixed_diff = diff;
+    }
+    float max_logit_diff = 0.0f;
+    for (uint32_t v = 0u; v < vocab; v++) {
+        float diff = fabsf(dsp_logits[v] - cpu_logits[v]);
+        if (diff > max_logit_diff) max_logit_diff = diff;
+    }
+    uint32_t dsp_full_argmax = dec_argmax_temp0(dsp_logits, vocab);
+    if (got_top2.flags != 0u || got_top2.best_id != dsp_full_argmax) {
+        fprintf(stderr, "FAIL output_hc top2 != dsp full argmax: top2=(%u,flags=%u) full=%u\n",
+            got_top2.best_id, got_top2.flags, dsp_full_argmax);
+        exit(1);
+    }
+    if (max_mixed_diff > 1e-2f || max_logit_diff > 5e-1f) {
+        fprintf(stderr, "FAIL output_hc diff too large: max_mixed_diff=%g max_logit_diff=%g\n",
+            max_mixed_diff, max_logit_diff);
+        exit(1);
+    }
+
+    dec_xfree_low32(dsp_logits, vocab * sizeof(float));
+    dec_xfree_low32(sl, sizeof(step_link_t));
+    free(xsum); free(xsc); free(xq); free(cpu_logits); free(cpu_mixed); free(cpu_up); free(cpu_down); free(cpu_hn);
+    dec_xfree_low32(h_in, hc_hs * sizeof(float));
+    dec_xfree_low32(lm_mat, lm_bytes);
+    dec_xfree_low32(hc_slab, slab_bytes);
+    printf("PASS decode output_hc+lm_head+top2 (udma_emu=%u): max_mixed_diff=%.6g max_logit_diff=%.6g argmax_dsp=%u argmax_cpu=%u\n",
+        has_udma, max_mixed_diff, max_logit_diff, got_top2.best_id, cpu_argmax);
+}
+
 static void verify_decode(uint32_t has_udma) {
     dec_dsp_init(has_udma ? 1u : 0u);
     dec_check_top2_edge_cases();
     dec_check_lm_head_top2(has_udma);
+    dec_check_output_hc_and_head(has_udma);
 }
 
 static void verify_prefill(uint32_t has_udma) {

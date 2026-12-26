@@ -215,6 +215,49 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_moe_step_with_head(
+        &mut self,
+        model: &Qwen4MoeHexagonModel,
+        method: u32,
+        step: &Qwen4MoeStepDesc,
+        head: &Qwen4OutputHeadDesc,
+        miss_vas: &[u32],
+        miss_sync_lens: &[usize],
+        miss_slot_strides: &[usize],
+        top2_out: &mut DspTop2,
+        stats: &mut [u64; 4],
+    ) -> Result<(), String> {
+        let hs = model.cfg.hidden_size;
+        let link = self.step_link.as_mut().ok_or("missing step link for fused output head")?;
+        let t = moe_prof::start();
+        let ret_mixed = (head.flags & Q4_OUT_HEAD_FLAG_RET_MIXED) != 0;
+        let mut route_raw = [0u8; ROUTE_BYTES];
+        link.post_with_head(
+            method,
+            step.as_bytes(),
+            head,
+            miss_vas,
+            miss_sync_lens,
+            miss_slot_strides,
+        )?;
+        let h_out: &mut [f32] = if ret_mixed {
+            &mut self.mixed_in[..hs]
+        } else {
+            &mut []
+        };
+        link.wait(stats, Some(&mut route_raw), h_out)?;
+        if let Some(t) = t {
+            moe_prof::RPC.add(t);
+            moe_prof::DSP_SYNC.add_ns(utimer_ns(stats[0]));
+            moe_prof::DSP_EXPERTS.add_ns(utimer_ns(stats[2]));
+            moe_prof::DSP_HEAD.add_ns(utimer_ns(stats[3]));
+        }
+        // SAFETY: `route_raw` is 128 bytes >= 24 bytes (`DspTop2`), read unaligned to avoid UB.
+        *top2_out = unsafe { std::ptr::read_unaligned(route_raw.as_ptr().cast::<DspTop2>()) };
+        Ok(())
+    }
+
     fn invoke_moe_step(
         &mut self,
         model: &Qwen4MoeHexagonModel,
@@ -561,6 +604,26 @@ impl Qwen4MoeHexagonSession {
             self.compute_final_logits(model)?;
             return Ok((crate::gemma4_dsp::argmax_raw(&self.logits), false));
         };
+        if let Some(head) = model.output_head_desc(Q4_OUT_HEAD_FLAG_TOP2 | Q4_OUT_HEAD_FLAG_RET_MIXED)
+            && let Some(link) = self.step_link.as_mut()
+        {
+            let mut stats = [0u64; 4];
+            let mut route_raw = [0u8; ROUTE_BYTES];
+            link.post_output_head(&head, &self.h_streams)?;
+            link.wait(&mut stats, Some(&mut route_raw), &mut self.mixed_in[..hs])?;
+            if moe_prof::on() {
+                moe_prof::DSP_HEAD.add_ns(utimer_ns(stats[3]));
+            }
+            // SAFETY: `route_raw` is 128 bytes >= 24 bytes (`DspTop2`), read unaligned to avoid UB.
+            let top2 = unsafe { std::ptr::read_unaligned(route_raw.as_ptr().cast::<DspTop2>()) };
+            self.last_top2 = top2;
+            if Self::top2_usable(top2, cfg.vocab_size) {
+                self.logits_valid = false;
+                return Ok((top2.best_id, true));
+            }
+            self.invoke_lm_head_full_single(model)?;
+            return Ok((crate::gemma4_dsp::argmax_raw(&self.logits), false));
+        }
         if let Some(link) = self.step_link.as_mut() {
             link.begin_pause();
         }
@@ -934,6 +997,13 @@ impl Qwen4MoeHexagonSession {
 
         let mut trunk_already_run = false;
         let mut have_lookahead_hidden = false;
+        let fused_head_desc = if compute_logits && top2_only && self.step_link.is_some() {
+            model.output_head_desc(Q4_OUT_HEAD_FLAG_TOP2 | Q4_OUT_HEAD_FLAG_RET_MIXED)
+        } else {
+            None
+        };
+        let mut fused_head_done = false;
+        let mut fused_top2 = DspTop2::default();
         for l in 0..cfg.num_hidden_layers {
             if !trunk_already_run {
                 if let Some(ple_w) = &model.ple_weights[l] {
@@ -1004,36 +1074,67 @@ impl Qwen4MoeHexagonSession {
                 plan.hits.len() < 4 || plan.miss_jobs.len() < 2
             };
 
+            let fuse_tail_head = (l + 1 == cfg.num_hidden_layers) && fused_head_desc.is_some();
             if plan.miss_exec.is_empty() {
                 let hit_items = plan.hit_items();
-                let step = make_base_step(&hit_items, true);
-                self.invoke_moe_step(
-                    &model,
-                    9,
-                    &step,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    lookahead_layer,
-                    &mut next_route,
-                    &mut stats,
-                )?;
+                let step = make_base_step(&hit_items, !fuse_tail_head);
+                if let (true, Some(ref head)) = (fuse_tail_head, fused_head_desc) {
+                    self.invoke_moe_step_with_head(
+                        &model,
+                        STEP_LINK_HEAD_M9,
+                        &step,
+                        head,
+                        &[],
+                        &[],
+                        &[],
+                        &mut fused_top2,
+                        &mut stats,
+                    )?;
+                    fused_head_done = true;
+                } else {
+                    self.invoke_moe_step(
+                        &model,
+                        9,
+                        &step,
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        lookahead_layer,
+                        &mut next_route,
+                        &mut stats,
+                    )?;
+                }
             } else if plan.miss_jobs.is_empty() {
                 let all_exec = plan.all_items();
-                let step = make_base_step(&all_exec, true);
-                self.invoke_moe_step(
-                    &model,
-                    9,
-                    &step,
-                    &plan.miss_ptrs,
-                    &plan.miss_vas,
-                    &plan.miss_sync_lens,
-                    &plan.miss_slot_strides,
-                    lookahead_layer,
-                    &mut next_route,
-                    &mut stats,
-                )?;
+                let step = make_base_step(&all_exec, !fuse_tail_head);
+                if let (true, Some(ref head)) = (fuse_tail_head, fused_head_desc) {
+                    self.invoke_moe_step_with_head(
+                        &model,
+                        STEP_LINK_HEAD_M9,
+                        &step,
+                        head,
+                        &plan.miss_vas,
+                        &plan.miss_sync_lens,
+                        &plan.miss_slot_strides,
+                        &mut fused_top2,
+                        &mut stats,
+                    )?;
+                    fused_head_done = true;
+                } else {
+                    self.invoke_moe_step(
+                        &model,
+                        9,
+                        &step,
+                        &plan.miss_ptrs,
+                        &plan.miss_vas,
+                        &plan.miss_sync_lens,
+                        &plan.miss_slot_strides,
+                        lookahead_layer,
+                        &mut next_route,
+                        &mut stats,
+                    )?;
+                }
             } else if skip_overlap {
                 let t = moe_prof::start();
                 run_miss_jobs_dio(
@@ -1046,19 +1147,34 @@ impl Qwen4MoeHexagonSession {
                     moe_prof::DEMAND_SYNC.add(t);
                 }
                 let all_exec = plan.all_items();
-                let step = make_base_step(&all_exec, true);
-                self.invoke_moe_step(
-                    &model,
-                    9,
-                    &step,
-                    &plan.miss_ptrs,
-                    &plan.miss_vas,
-                    &plan.miss_sync_lens,
-                    &plan.miss_slot_strides,
-                    lookahead_layer,
-                    &mut next_route,
-                    &mut stats,
-                )?;
+                let step = make_base_step(&all_exec, !fuse_tail_head);
+                if let (true, Some(ref head)) = (fuse_tail_head, fused_head_desc) {
+                    self.invoke_moe_step_with_head(
+                        &model,
+                        STEP_LINK_HEAD_M9,
+                        &step,
+                        head,
+                        &plan.miss_vas,
+                        &plan.miss_sync_lens,
+                        &plan.miss_slot_strides,
+                        &mut fused_top2,
+                        &mut stats,
+                    )?;
+                    fused_head_done = true;
+                } else {
+                    self.invoke_moe_step(
+                        &model,
+                        9,
+                        &step,
+                        &plan.miss_ptrs,
+                        &plan.miss_vas,
+                        &plan.miss_sync_lens,
+                        &plan.miss_slot_strides,
+                        lookahead_layer,
+                        &mut next_route,
+                        &mut stats,
+                    )?;
+                }
             } else {
                 let hit_items = plan.hit_items();
                 let hit_step = make_base_step(&hit_items, false);
@@ -1162,19 +1278,34 @@ impl Qwen4MoeHexagonSession {
                 };
 
                 let miss_items = plan.miss_items();
-                let miss_step = make_base_step(&miss_items, true);
-                self.invoke_moe_step(
-                    &model,
-                    15,
-                    &miss_step,
-                    &plan.miss_ptrs,
-                    &plan.miss_vas,
-                    &plan.miss_sync_lens,
-                    &plan.miss_slot_strides,
-                    m15_lookahead,
-                    &mut next_route,
-                    &mut stats,
-                )?;
+                let miss_step = make_base_step(&miss_items, !fuse_tail_head);
+                if let (true, Some(ref head)) = (fuse_tail_head, fused_head_desc) {
+                    self.invoke_moe_step_with_head(
+                        &model,
+                        STEP_LINK_HEAD_M15,
+                        &miss_step,
+                        head,
+                        &plan.miss_vas,
+                        &plan.miss_sync_lens,
+                        &plan.miss_slot_strides,
+                        &mut fused_top2,
+                        &mut stats,
+                    )?;
+                    fused_head_done = true;
+                } else {
+                    self.invoke_moe_step(
+                        &model,
+                        15,
+                        &miss_step,
+                        &plan.miss_ptrs,
+                        &plan.miss_vas,
+                        &plan.miss_sync_lens,
+                        &plan.miss_slot_strides,
+                        m15_lookahead,
+                        &mut next_route,
+                        &mut stats,
+                    )?;
+                }
             }
 
             if can_fuse_next {
@@ -1232,7 +1363,16 @@ impl Qwen4MoeHexagonSession {
         }
 
         let t = moe_prof::start();
-        let (tok, used_top2) = if top2_only {
+        let (tok, used_top2) = if fused_head_done {
+            self.last_top2 = fused_top2;
+            if Self::top2_usable(fused_top2, cfg.vocab_size) {
+                self.logits_valid = false;
+                (fused_top2.best_id, true)
+            } else {
+                self.invoke_lm_head_full_single(&model)?;
+                (crate::gemma4_dsp::argmax_raw(&self.logits), false)
+            }
+        } else if top2_only {
             self.compute_final_logits_top2(&model)?
         } else {
             self.compute_final_logits(&model)?;
