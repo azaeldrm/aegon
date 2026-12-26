@@ -973,3 +973,115 @@ static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_
     stats[3] = t1 - t_moe;
     return 0;
 }
+
+#define Q4_OUT_HEAD_FLAG_TOP2      1u
+#define Q4_OUT_HEAD_FLAG_RET_MIXED 2u
+
+typedef struct {
+    uint32_t flags;
+    uint32_t hs;
+    uint32_t hc;
+    uint32_t lr;
+    uint32_t vocab;
+    float    eps;
+    uint32_t hc_slab_va;
+    uint32_t norm_off;
+    uint32_t down_qs_off;
+    uint32_t down_sc_off;
+    uint32_t up_qs_off;
+    uint32_t up_sc_off;
+    uint32_t lm_head_va;
+    uint32_t lm_head_sc_off;
+    uint32_t _pad[2];
+} qwen4_output_head_desc_t;
+_Static_assert(sizeof(qwen4_output_head_desc_t) == 64u, "qwen4_output_head_desc_t ABI size mismatch");
+
+static int qwen4_output_head_desc_ok(const qwen4_output_head_desc_t *H) {
+    if (H->hs == 0u || H->hs > 2048u || (H->hs & 255u) != 0u) return 0;
+    if (H->hc == 0u || H->hc > 4u || (uint64_t)H->hc * (uint64_t)H->hs > 8192u) return 0;
+    if (H->lr == 0u || H->lr > 1024u || (H->lr & 255u) != 0u) return 0;
+    if (H->hc_slab_va == 0u) return 0;
+    if ((H->flags & Q4_OUT_HEAD_FLAG_TOP2) != 0u) {
+        if (H->vocab == 0u || H->lm_head_va == 0u || (H->lm_head_va & 127u) != 0u) return 0;
+    }
+    return 1;
+}
+
+static int run_qwen4_output_hc_lm_head(
+    const qwen4_output_head_desc_t *H,
+    const float *h_streams_in,
+    aegon_top2_t *out_top2,
+    float *out_mixed
+) {
+    if (!g_ctx.initialized || !qwen4_output_head_desc_ok(H)) return -2;
+    const uint8_t *hc_slab = (const uint8_t *)(uintptr_t)H->hc_slab_va;
+    const float *nw = (const float *)(hc_slab + H->norm_off);
+    uint32_t hs = H->hs;
+    uint32_t hc = H->hc;
+    uint32_t lr = H->lr;
+    uint32_t hc_hs = hc * hs;
+    float inv_hc = 1.0f / (float)hc;
+
+    uint8_t *vbase = g_l2_scratch;
+    float *hc_norm_buf = (float *)(vbase + 0u * 1024u);
+    float *hc_up_buf   = (float *)(vbase + 32u * 1024u);
+    float *down_buf    = (float *)(vbase + 64u * 1024u);
+
+    if (hc == g_ctx.n_threads && (hs & 255u) == 0u && hc_hs > 256u) {
+        g_ctx.job_kind = JOB_KIND_HC_NORM_QUANT;
+        g_ctx.hc_nq_job.h_streams = h_streams_in;
+        g_ctx.hc_nq_job.weight = nw;
+        g_ctx.hc_nq_job.out = hc_norm_buf;
+        g_ctx.hc_nq_job.hs = hs;
+        g_ctx.hc_nq_job.eps = H->eps;
+        g_ctx.hc_nq_job.h_streams_mut = NULL;
+        g_ctx.hc_nq_job.inject_src = NULL;
+        g_ctx.hc_nq_job.inject_w = NULL;
+        g_ctx.quant_job.src0 = hc_norm_buf;
+        g_ctx.quant_job.src1 = NULL;
+        g_ctx.quant_job.cols = hc_hs;
+        g_ctx.quant_job.batch = 1u;
+        g_ctx.quant_job.had_log2 = 0u;
+        g_ctx.quant_job.qmask = QMASK_Q4;
+        dispatch_current_job();
+    } else {
+        for (uint32_t s = 0u; s < hc; s++) {
+            dsp_rmsnorm(h_streams_in + s * hs, nw + s * hs, hs, H->eps, hc_norm_buf + s * hs);
+        }
+        dispatch_quant_act(hc_norm_buf, hc_hs);
+    }
+
+    dispatch_q4_gemv_maybe_udma(
+        hc_slab + H->down_qs_off, (const uint16_t *)(hc_slab + H->down_sc_off),
+        lr, hc_hs, 0u, down_buf
+    );
+    for (uint32_t i = 0u; i < lr; i++) {
+        down_buf[i] = dsp_silu_fast(down_buf[i] * inv_hc);
+    }
+    dispatch_quant_act(down_buf, lr);
+
+    if (g_q4_trunk_fuse && g_q4_short_fast && lr == 256u && hc <= 4u && (hs & 255u) == 0u) {
+        dispatch_hc_up_mix_quant(
+            hc_slab + H->up_qs_off, (const uint16_t *)(hc_slab + H->up_sc_off),
+            hc_norm_buf, g_q4_mixed_in, hs, hc, inv_hc, 1u
+        );
+    } else {
+        dispatch_q4_gemv_maybe_udma(
+            hc_slab + H->up_qs_off, (const uint16_t *)(hc_slab + H->up_sc_off),
+            hc_hs, lr, 0u, hc_up_buf
+        );
+        dispatch_hc_sigmoid_mix(hc_up_buf, hc_norm_buf, g_q4_mixed_in, hs, hc, inv_hc);
+        dispatch_quant_act(g_q4_mixed_in, hs);
+    }
+
+    if ((H->flags & Q4_OUT_HEAD_FLAG_RET_MIXED) != 0u && out_mixed != NULL) {
+        __builtin_memcpy(out_mixed, g_q4_mixed_in, (size_t)hs * sizeof(float));
+    }
+
+    if ((H->flags & Q4_OUT_HEAD_FLAG_TOP2) != 0u && out_top2 != NULL) {
+        const uint8_t *lm_qs = (const uint8_t *)(uintptr_t)H->lm_head_va;
+        const uint16_t *lm_sc = (const uint16_t *)(lm_qs + H->lm_head_sc_off);
+        dispatch_q4_gemv_top2_maybe_udma(lm_qs, lm_sc, H->vocab, hs, out_top2);
+    }
+    return 0;
+}

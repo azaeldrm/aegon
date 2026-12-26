@@ -105,6 +105,7 @@ impl SessionInner {
                 | SessionInner::Dory2Vulkan(_)
                 | SessionInner::Gemma4Hexagon(_)
                 | SessionInner::Qwen35Hexagon(_)
+                | SessionInner::Qwen4MoeHexagon(_)
                 | SessionInner::Dory2Hexagon(_)
         )
     }
@@ -115,6 +116,7 @@ impl SessionInner {
             SessionInner::Dory2Vulkan(s) => s.forward_token_argmax(token_id),
             SessionInner::Gemma4Hexagon(s) => s.forward_token_argmax(token_id),
             SessionInner::Qwen35Hexagon(s) => s.forward_token_argmax(token_id),
+            SessionInner::Qwen4MoeHexagon(s) => s.forward_token_argmax(token_id),
             SessionInner::Dory2Hexagon(s) => s.forward_token_argmax(token_id),
             _ => unreachable!(),
         }
@@ -126,6 +128,7 @@ impl SessionInner {
                 | SessionInner::Qwen35Vulkan(_)
                 | SessionInner::Gemma4Hexagon(_)
                 | SessionInner::Qwen35Hexagon(_)
+                | SessionInner::Qwen4MoeHexagon(_)
         )
     }
     pub(super) fn forward_verify_argmax(
@@ -138,6 +141,7 @@ impl SessionInner {
             SessionInner::Qwen35Vulkan(s) => s.forward_verify_argmax(tokens, out_ids),
             SessionInner::Gemma4Hexagon(s) => s.forward_verify_batch_greedy(tokens, out_ids),
             SessionInner::Qwen35Hexagon(s) => s.forward_verify_batch_greedy(tokens, out_ids),
+            SessionInner::Qwen4MoeHexagon(s) => s.forward_verify_batch_greedy(tokens, out_ids),
             _ => unreachable!(),
         }
     }

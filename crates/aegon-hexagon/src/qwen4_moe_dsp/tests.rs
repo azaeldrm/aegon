@@ -2764,6 +2764,14 @@ fn make_tracking_step_link_session(
         output_hc_norm: vec![1.0f32; hc_hs],
         output_hc_down: "output_hc_down.weight".to_string(),
         output_hc_up: "output_hc_up.weight".to_string(),
+        output_hc_ptr: std::ptr::null_mut(),
+        output_hc_size: 0,
+        output_hc_dsp_va: 0,
+        output_hc_norm_off: 0,
+        output_hc_down_qs_off: 0,
+        output_hc_down_sc_off: 0,
+        output_hc_up_qs_off: 0,
+        output_hc_up_sc_off: 0,
         lm_head_name: "output.weight".to_string(),
         lm_head_ptr: std::ptr::null_mut(),
         lm_head_size: 0,
@@ -2907,6 +2915,10 @@ fn make_tracking_step_link_session(
         verify_aux_b: Vec::new(),
         verify_mixed_b: Vec::new(),
         verify_logits_batch: Vec::new(),
+        verify_top2: [DspTop2::default(); MAX_VERIFY_BATCH],
+        verify_logits_valid: false,
+        hex_argmax: true,
+        last_top2: DspTop2::default(),
         last_verify_batch: 0,
         h_streams: vec![0.0f32; hc_hs],
         hc_norm_buf: vec![0.0f32; hc_hs],
@@ -3707,6 +3719,14 @@ fn qwen4_moe_hexagon_lm_head_dsp_info_any_accepts_q4_and_rejects_invalid() {
             output_hc_norm: vec![1.0f32; cfg.hc_hidden_size()],
             output_hc_down: "output_hc_down.weight".to_string(),
             output_hc_up: "output_hc_up.weight".to_string(),
+            output_hc_ptr: std::ptr::null_mut(),
+            output_hc_size: 0,
+            output_hc_dsp_va: 0,
+            output_hc_norm_off: 0,
+            output_hc_down_qs_off: 0,
+            output_hc_down_sc_off: 0,
+            output_hc_up_qs_off: 0,
+            output_hc_up_sc_off: 0,
             lm_head_name: "output.weight".to_string(),
             lm_head_ptr: std::ptr::null_mut(),
             lm_head_size: 0,
@@ -3909,4 +3929,107 @@ fn big_prefill_batch_l2_slots_minicpm_cap_and_split_groups() {
     assert_eq!(plan.miss_groups[3].n_toks, 32);
     engine.drain_prefetches();
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn top2_usable_rejects_non_finite_and_oob() {
+    let ok = DspTop2 {
+        best_id: 7,
+        best_bits: 1.5f32.to_bits(),
+        second_id: 3,
+        second_bits: 1.0f32.to_bits(),
+        flags: 0,
+        reserved: 0,
+    };
+    assert!(Qwen4MoeHexagonSession::top2_usable(ok, 16));
+    assert!(!Qwen4MoeHexagonSession::top2_usable(ok, 7));
+
+    let flagged = DspTop2 { flags: 1, ..ok };
+    assert!(!Qwen4MoeHexagonSession::top2_usable(flagged, 16));
+
+    let neg_inf = DspTop2 { best_bits: f32::NEG_INFINITY.to_bits(), ..ok };
+    assert!(!Qwen4MoeHexagonSession::top2_usable(neg_inf, 16));
+
+    let h0 = hash_top2_entry(LOGITS_HASH_INIT, ok.best_id, ok);
+    let h1 = hash_top2_entry(LOGITS_HASH_INIT, ok.best_id, ok);
+    let h2 = hash_top2_entry(LOGITS_HASH_INIT, ok.second_id, ok);
+    assert_eq!(h0, h1);
+    assert_ne!(h0, h2);
+}
+
+#[test]
+fn budget_counts_output_hc_buffer_matching_model() {
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    use aegon_core::quant::q4_g32_total_bytes;
+
+    let mut cfg = sample_qwen4_35b_cfg();
+    cfg.num_hidden_layers = 1;
+    cfg.num_experts = 4;
+    cfg.num_experts_per_tok = 2;
+    cfg.recurrent_layers = vec![false];
+    cfg.ple_layers = Vec::new();
+    let hs = cfg.hidden_size;
+    let hc = cfg.hc_count;
+    let hc_hs = cfg.hc_hidden_size();
+    let lr = cfg.hc_lowrank;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let sh_inter = cfg.shared_expert_intermediate_size;
+    let inter = cfg.moe_intermediate_size;
+
+    let write_pack = |path: &std::path::Path, ohc_had: u32| {
+        let mut wr = AegonWriter::create(path, ArchId::QwenMoE, &cfg.to_json_bytes(), b"").unwrap();
+        let f32_zeros = |n: usize| vec![0u8; n * 4];
+        let q4_zeros = |r: usize, c: usize| vec![0u8; q4_g32_total_bytes(r, c)];
+        let rec = ExpertDType::Q2G64.record_bytes(hs, inter);
+
+        let p = "blk.0";
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_norm.weight"), DType::F32, &[hc_hs as u64], 0, &f32_zeros(hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_down_inject.weight"), DType::Q4G32, &[(lr + hc) as u64, hc_hs as u64], 0, &q4_zeros(lr + hc, hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_up.weight"), DType::Q4G32, &[hc_hs as u64, lr as u64], 0, &q4_zeros(hc_hs, lr)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_q_norm.weight"), DType::F32, &[cfg.head_dim as u64], 0, &f32_zeros(cfg.head_dim)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_k_norm.weight"), DType::F32, &[cfg.head_dim as u64], 0, &f32_zeros(cfg.head_dim)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_q.weight"), DType::Q4G32, &[(q_dim * 2) as u64, hs as u64], 0, &q4_zeros(q_dim * 2, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_k.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], 0, &q4_zeros(kv_dim, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_v.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], 0, &q4_zeros(kv_dim, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_output.weight"), DType::Q4G32, &[hs as u64, q_dim as u64], 0, &q4_zeros(hs, q_dim)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_norm.weight"), DType::F32, &[hc_hs as u64], 0, &f32_zeros(hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_down_inject.weight"), DType::Q4G32, &[(lr + hc) as u64, hc_hs as u64], 0, &q4_zeros(lr + hc, hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_up.weight"), DType::Q4G32, &[hc_hs as u64, lr as u64], 0, &q4_zeros(hc_hs, lr)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[cfg.num_experts as u64, hs as u64], 0, &f32_zeros(cfg.num_experts * hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_inp_shexp.weight"), DType::F32, &[hs as u64], 0, &f32_zeros(hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_shexp.weight"), DType::Q4G32, &[sh_inter as u64, hs as u64], 0, &q4_zeros(sh_inter, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_up_shexp.weight"), DType::Q4G32, &[sh_inter as u64, hs as u64], 0, &q4_zeros(sh_inter, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_down_shexp.weight"), DType::Q4G32, &[hs as u64, sh_inter as u64], 0, &q4_zeros(hs, sh_inter)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.exps_q2g64"), DType::Q2G64, &[4, rec as u64], 0, &vec![0u8; 4 * rec]).unwrap();
+        wr.add_tensor_with_flags("output_hc_norm.weight", DType::F32, &[hc_hs as u64], 0, &f32_zeros(hc_hs)).unwrap();
+        wr.add_tensor_with_flags("output_hc_down.weight", DType::Q4G32, &[lr as u64, hc_hs as u64], ohc_had, &q4_zeros(lr, hc_hs)).unwrap();
+        wr.add_tensor_with_flags("output_hc_up.weight", DType::Q4G32, &[hc_hs as u64, lr as u64], 0, &q4_zeros(hc_hs, lr)).unwrap();
+        wr.add_tensor_with_flags("output.weight", DType::Q4G32, &[cfg.vocab_size as u64, hs as u64], 0, &q4_zeros(cfg.vocab_size, hs)).unwrap();
+        wr.finish().unwrap();
+    };
+
+    let p_on = std::env::temp_dir().join(format!("aegon_ohc_on_{}.aegon", std::process::id()));
+    let p_off = std::env::temp_dir().join(format!("aegon_ohc_off_{}.aegon", std::process::id()));
+    write_pack(&p_on, 0);
+    write_pack(&p_off, 6);
+    let w_on = aegon_core::weights::WeightSource::open(&p_on).unwrap();
+    let w_off = aegon_core::weights::WeightSource::open(&p_off).unwrap();
+    let wb_on = qwen4_moe_static_weight_breakdown(&w_on, &cfg).unwrap();
+    let wb_off = qwen4_moe_static_weight_breakdown(&w_off, &cfg).unwrap();
+
+    let norm_b = (hc_hs * 4) as u64;
+    let down_b = w_on.q4_soa_size_bytes("output_hc_down.weight").unwrap() as u64;
+    let up_b = w_on.q4_soa_size_bytes("output_hc_up.weight").unwrap() as u64;
+    let expected = align_up(
+        align_up(align_up(norm_b, DATA_ALIGN) + down_b, DATA_ALIGN) + up_b,
+        4096,
+    );
+    assert_eq!(expected, 2_392_064);
+    assert_eq!(wb_on.trunk_plus_lm_bytes - wb_off.trunk_plus_lm_bytes, expected);
+    assert_eq!(wb_on.output_hc_bytes, expected);
+    assert_eq!(wb_off.output_hc_bytes, 0);
+
+    let _ = std::fs::remove_file(&p_on);
+    let _ = std::fs::remove_file(&p_off);
 }

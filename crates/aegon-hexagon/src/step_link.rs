@@ -4,6 +4,40 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const METHOD_STEP_LINK_SERVE: u32 = 27;
+pub const STEP_LINK_HEAD_M9: u32 = 0x10009;
+pub const STEP_LINK_HEAD_M15: u32 = 0x1000f;
+pub const STEP_LINK_OUTPUT_HEAD: u32 = 0x10010;
+pub const Q4_OUT_HEAD_FLAG_TOP2: u32 = 1;
+pub const Q4_OUT_HEAD_FLAG_RET_MIXED: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Qwen4OutputHeadDesc {
+    pub flags: u32,
+    pub hs: u32,
+    pub hc: u32,
+    pub lr: u32,
+    pub vocab: u32,
+    pub eps: f32,
+    pub hc_slab_va: u32,
+    pub norm_off: u32,
+    pub down_qs_off: u32,
+    pub down_sc_off: u32,
+    pub up_qs_off: u32,
+    pub up_sc_off: u32,
+    pub lm_head_va: u32,
+    pub lm_head_sc_off: u32,
+    pub _pad: [u32; 2],
+}
+const _: () = assert!(std::mem::size_of::<Qwen4OutputHeadDesc>() == 64);
+
+impl Qwen4OutputHeadDesc {
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `#[repr(C)]` plain integers and floats, no padding holes.
+        unsafe { std::slice::from_raw_parts((self as *const Self).cast(), std::mem::size_of::<Self>()) }
+    }
+}
 const DEFAULT_IDLE_MS: u32 = 100;
 const UTIMER_TICKS_PER_MS: u32 = 19_200;
 const STOP: u32 = u32::MAX;
@@ -132,6 +166,50 @@ pub struct StepLink {
 
 // SAFETY: `mem` is only accessed through `&mut self`; the DSP follows the mailbox protocol.
 unsafe impl Send for StepLink {}
+
+fn pack_sync_lens(
+    sync_va: &[u32],
+    sync_lens: &[usize],
+    slot_strides: &[usize],
+) -> Result<[u16; MAX_SYNC], String> {
+    if sync_va.len() > MAX_SYNC {
+        return Err(format!("step link: {} slots to sync, limit {MAX_SYNC}", sync_va.len()));
+    }
+    if sync_lens.len() != sync_va.len() || slot_strides.len() != sync_va.len() {
+        return Err(format!(
+            "step link: sync metadata length mismatch (va={}, lens={}, strides={})",
+            sync_va.len(),
+            sync_lens.len(),
+            slot_strides.len()
+        ));
+    }
+    let mut packed = [0u16; MAX_SYNC];
+    for i in 0..sync_va.len() {
+        let len = sync_lens[i];
+        let stride = slot_strides[i];
+        if len == 0 {
+            return Err(format!("step link: zero sync_len for slot {i}"));
+        }
+        let units = len.div_ceil(128);
+        if units > u16::MAX as usize {
+            return Err(format!(
+                "step link: sync_len {len} ({units} x 128B) overflows u16 for slot {i}"
+            ));
+        }
+        let rounded = units * 128;
+        debug_assert!(
+            rounded <= stride,
+            "step link: rounded sync_len {rounded} exceeds slot stride {stride}"
+        );
+        if rounded > stride {
+            return Err(format!(
+                "step link: rounded sync_len {rounded} exceeds slot stride {stride} for slot {i}"
+            ));
+        }
+        packed[i] = units as u16;
+    }
+    Ok(packed)
+}
 
 impl StepLink {
     pub unsafe fn new(mem: *mut StepLinkMem, dsp_va: u32, serve: ServeFn) -> Result<Self, String> {
@@ -311,6 +389,68 @@ impl StepLink {
         self.post_inner(method, step, aux, sync_va, sync_bytes, [0u16; MAX_SYNC])
     }
 
+    pub fn post_with_head(
+        &mut self,
+        method: u32,
+        step: &[u8; STEP_BYTES],
+        head: &Qwen4OutputHeadDesc,
+        sync_va: &[u32],
+        sync_lens: &[usize],
+        slot_strides: &[usize],
+    ) -> Result<(), String> {
+        let mut aux_bytes = [0f32; 128];
+        // SAFETY: `aux_bytes` is 512 bytes >= 64 bytes (`Qwen4OutputHeadDesc`).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                head.as_bytes().as_ptr(),
+                aux_bytes.as_mut_ptr().cast::<u8>(),
+                std::mem::size_of::<Qwen4OutputHeadDesc>(),
+            );
+        }
+        let packed = pack_sync_lens(sync_va, sync_lens, slot_strides)?;
+        let max_sync = sync_lens.iter().copied().max().unwrap_or(0);
+        self.post_inner(method, step, &aux_bytes, sync_va, max_sync, packed)
+    }
+
+    pub fn post_output_head(
+        &mut self,
+        head: &Qwen4OutputHeadDesc,
+        h_streams: &[f32],
+    ) -> Result<(), String> {
+        if self.pause_posted {
+            self.pause()?;
+        }
+        const MAX_H_OUT: usize = 4 * 2048;
+        if h_streams.len() > MAX_H_OUT {
+            return Err(format!(
+                "step link: h_streams length {} exceeds mailbox capacity {}",
+                h_streams.len(),
+                MAX_H_OUT
+            ));
+        }
+        let mut aux_bytes = [0f32; 128];
+        // SAFETY: `aux_bytes` is 512 bytes >= 64 bytes (`Qwen4OutputHeadDesc`).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                head.as_bytes().as_ptr(),
+                aux_bytes.as_mut_ptr().cast::<u8>(),
+                std::mem::size_of::<Qwen4OutputHeadDesc>(),
+            );
+            let m = self.mem;
+            (*m).aux = aux_bytes;
+            (&mut (*m).h_out)[..h_streams.len()].copy_from_slice(h_streams);
+            (*m).n_sync = 0;
+            (*m).sync_bytes = 0;
+            (*m).method = STEP_LINK_OUTPUT_HEAD;
+            cache_write_back((*m).h_out.as_ptr().cast(), h_streams.len() * 4);
+        }
+        self.publish();
+        if !self.shared.serving.load(Ordering::Acquire) {
+            self.start_serving(self.seq.wrapping_sub(1));
+        }
+        Ok(())
+    }
+
     pub fn post_with_sync_lens(
         &mut self,
         method: u32,
@@ -320,44 +460,8 @@ impl StepLink {
         sync_lens: &[usize],
         slot_strides: &[usize],
     ) -> Result<(), String> {
-        if sync_va.len() > MAX_SYNC {
-            return Err(format!("step link: {} slots to sync, limit {MAX_SYNC}", sync_va.len()));
-        }
-        if sync_lens.len() != sync_va.len() || slot_strides.len() != sync_va.len() {
-            return Err(format!(
-                "step link: sync metadata length mismatch (va={}, lens={}, strides={})",
-                sync_va.len(),
-                sync_lens.len(),
-                slot_strides.len()
-            ));
-        }
-        let mut packed = [0u16; MAX_SYNC];
-        let mut max_sync = 0usize;
-        for i in 0..sync_va.len() {
-            let len = sync_lens[i];
-            let stride = slot_strides[i];
-            if len == 0 {
-                return Err(format!("step link: zero sync_len for slot {i}"));
-            }
-            let units = len.div_ceil(128);
-            if units > u16::MAX as usize {
-                return Err(format!(
-                    "step link: sync_len {len} ({units} x 128B) overflows u16 for slot {i}"
-                ));
-            }
-            let rounded = units * 128;
-            debug_assert!(
-                rounded <= stride,
-                "step link: rounded sync_len {rounded} exceeds slot stride {stride}"
-            );
-            if rounded > stride {
-                return Err(format!(
-                    "step link: rounded sync_len {rounded} exceeds slot stride {stride} for slot {i}"
-                ));
-            }
-            packed[i] = units as u16;
-            max_sync = max_sync.max(len);
-        }
+        let packed = pack_sync_lens(sync_va, sync_lens, slot_strides)?;
+        let max_sync = sync_lens.iter().copied().max().unwrap_or(0);
         self.post_inner(method, step, aux, sync_va, max_sync, packed)
     }
 

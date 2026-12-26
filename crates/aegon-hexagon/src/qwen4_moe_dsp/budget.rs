@@ -143,8 +143,10 @@ pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), Str
 }
 
 pub(super) struct Qwen4MoeWeightBreakdown {
-    trunk_plus_lm_bytes: u64,
+    pub(super) trunk_plus_lm_bytes: u64,
     lm_head_bytes: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) output_hc_bytes: u64,
     pub(super) max_expert_bytes: usize,
     pub(super) total_model_experts: usize,
     pub(super) slot_stride: u64,
@@ -153,7 +155,7 @@ pub(super) struct Qwen4MoeWeightBreakdown {
     max_model_bytes: u64,
 }
 
-fn qwen4_moe_static_weight_breakdown(
+pub(super) fn qwen4_moe_static_weight_breakdown(
     weights: &WeightSource,
     cfg: &Qwen4MoeConfig,
 ) -> Result<Qwen4MoeWeightBreakdown, String> {
@@ -260,6 +262,36 @@ fn qwen4_moe_static_weight_breakdown(
     };
     trunk_plus_lm_bytes = trunk_plus_lm_bytes.saturating_add(lm_head_bytes);
 
+    let ohc_down_name = "output_hc_down.weight";
+    let ohc_up_name = "output_hc_up.weight";
+    let ohc_dsp_ok = cfg.hidden_size.is_multiple_of(256)
+        && cfg.hc_lowrank.is_multiple_of(256)
+        && cfg.hc_count <= 4
+        && cfg.hc_hidden_size() <= 8192
+        && weights.hadamard_log2(ohc_down_name) == 0
+        && weights.hadamard_log2(ohc_up_name) == 0
+        && !weights.is_q2_g32(ohc_down_name)
+        && !weights.is_q2_g64(ohc_down_name)
+        && !weights.is_q3_g32(ohc_down_name)
+        && !weights.is_q2_g32(ohc_up_name)
+        && !weights.is_q2_g64(ohc_up_name)
+        && !weights.is_q3_g32(ohc_up_name);
+    let output_hc_bytes = if ohc_dsp_ok
+        && let (Ok(norm_sz), Ok(down_sz), Ok(up_sz)) = (
+            weights.f32_vec_bytes("output_hc_norm.weight"),
+            weights.q4_soa_size_bytes(ohc_down_name),
+            weights.q4_soa_size_bytes(ohc_up_name),
+        )
+    {
+        let mut cur = align_up(norm_sz as u64, DATA_ALIGN);
+        cur = align_up(cur.saturating_add(down_sz as u64), DATA_ALIGN);
+        cur = cur.saturating_add(up_sz as u64);
+        align_up(cur, 4096)
+    } else {
+        0
+    };
+    trunk_plus_lm_bytes = trunk_plus_lm_bytes.saturating_add(output_hc_bytes);
+
     let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
     let (slot_stride, floor_bytes, min_cache_bytes, max_model_bytes) = if max_expert_bytes > 0 {
         let stride = align_up((max_expert_bytes + 128) as u64, 4096);
@@ -277,6 +309,7 @@ fn qwen4_moe_static_weight_breakdown(
     Ok(Qwen4MoeWeightBreakdown {
         trunk_plus_lm_bytes,
         lm_head_bytes,
+        output_hc_bytes,
         max_expert_bytes,
         total_model_experts,
         slot_stride,
