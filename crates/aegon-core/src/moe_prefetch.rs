@@ -1620,6 +1620,7 @@ struct SlotSync {
     state: AtomicU8,
     generation: AtomicU64,
     error_code: AtomicI32,
+    cleaned_dcache: AtomicBool,
 }
 
 impl SlotSync {
@@ -1628,6 +1629,7 @@ impl SlotSync {
             state: AtomicU8::new(SLOT_IDLE),
             generation: AtomicU64::new(0),
             error_code: AtomicI32::new(0),
+            cleaned_dcache: AtomicBool::new(false),
         }
     }
 }
@@ -1671,6 +1673,9 @@ struct PoolShared {
     pinned_cpu: AtomicI32,
     queued_prefetches: AtomicUsize,
     running_io: AtomicUsize,
+    running_prefetches: AtomicUsize,
+    prefetch_worker_limit: AtomicUsize,
+    clean_dcache: AtomicBool,
     ema_read_us_x100: AtomicU64,
 }
 
@@ -1722,7 +1727,10 @@ impl PoolShared {
                     if let Some(d) = q.demand_jobs.pop_front() {
                         break WorkItem::Demand(d);
                     }
-                    if let Some(QueuedJob { job, generation }) = q.jobs.pop_front() {
+                    if self.running_prefetches.load(Ordering::Acquire)
+                        < self.prefetch_worker_limit.load(Ordering::Acquire)
+                        && let Some(QueuedJob { job, generation }) = q.jobs.pop_front()
+                    {
                         let sync = &self.slots[job.slot];
                         if sync.generation.load(Ordering::Acquire) == generation
                             && sync
@@ -1736,6 +1744,7 @@ impl PoolShared {
                                 .is_ok()
                         {
                             self.queued_prefetches.fetch_sub(1, Ordering::AcqRel);
+                            self.running_prefetches.fetch_add(1, Ordering::AcqRel);
                             break WorkItem::Prefetch(job);
                         }
                         continue;
@@ -1789,13 +1798,16 @@ impl PoolShared {
                     let t0 = Instant::now();
                     let res = execute_copy(&job, &mut bounce);
                     let el = t0.elapsed();
-                    if res.is_ok() {
+                    let do_clean = res.is_ok() && self.clean_dcache.load(Ordering::Acquire);
+                    if do_clean {
                         let payload_len = job.src.total_len();
                         if payload_len > 0 {
                             cache_write_back(job.dst, payload_len);
                         }
                     }
+                    sync.cleaned_dcache.store(do_clean, Ordering::Release);
                     self.running_io.fetch_sub(1, Ordering::AcqRel);
+                    self.running_prefetches.fetch_sub(1, Ordering::AcqRel);
                     match res {
                         Ok(()) => {
                             self.record_read_duration(el);
@@ -1809,6 +1821,12 @@ impl PoolShared {
                         }
                     }
                     self.notify_slot(job.slot);
+                    if self.prefetch_worker_limit.load(Ordering::Acquire) < usize::MAX
+                        && self.queued_prefetches.load(Ordering::Acquire) > 0
+                    {
+                        let _g = self.queue.lock().unwrap();
+                        self.queue_cv.notify_one();
+                    }
                 }
             }
         }
@@ -1964,6 +1982,9 @@ impl PrefetchPool {
             pinned_cpu: AtomicI32::new(if is_direct { -2 } else { -1 }),
             queued_prefetches: AtomicUsize::new(0),
             running_io: AtomicUsize::new(0),
+            running_prefetches: AtomicUsize::new(0),
+            prefetch_worker_limit: AtomicUsize::new(usize::MAX),
+            clean_dcache: AtomicBool::new(true),
             ema_read_us_x100: AtomicU64::new(PoolShared::DEFAULT_EMA_READ_US_X100),
         });
 
@@ -2016,6 +2037,31 @@ impl PrefetchPool {
     #[inline]
     pub fn num_workers(&self) -> usize {
         self.workers.len()
+    }
+
+    #[inline]
+    pub fn set_clean_dcache(&self, enabled: bool) {
+        self.shared.clean_dcache.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn clean_dcache(&self) -> bool {
+        self.shared.clean_dcache.load(Ordering::Acquire)
+    }
+
+    pub fn set_prefetch_worker_limit(&self, limit: usize) {
+        let clamped = limit.max(1);
+        let prev = self.shared.prefetch_worker_limit.swap(clamped, Ordering::AcqRel);
+        if clamped > prev {
+            let _g = self.shared.queue.lock().unwrap();
+            self.shared.queue_cv.notify_all();
+        }
+    }
+
+    #[inline]
+    pub fn slot_was_dcache_cleaned(&self, slot: usize) -> bool {
+        slot < self.shared.slots.len()
+            && self.shared.slots[slot].cleaned_dcache.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -2116,20 +2162,7 @@ impl PrefetchPool {
             }
         }
 
-        match &job.src {
-            PrefetchSrc::Mmap { ptr, len } if *len > 0 => {
-                madvise_willneed(*ptr as *const u8, *len);
-            }
-            PrefetchSrc::MmapSegments { segments, count } => {
-                for &(addr, len) in segments.iter().take((*count).min(3)) {
-                    if len > 0 {
-                        madvise_willneed(addr as *const u8, len);
-                    }
-                }
-            }
-            _ => {}
-        }
-
+        sync.cleaned_dcache.store(false, Ordering::Relaxed);
         sync.error_code.store(0, Ordering::Relaxed);
         {
             let mut q = self.shared.queue.lock().unwrap();
@@ -3395,5 +3428,58 @@ mod tests {
         pool.drain_all();
         assert_eq!(pool.queued_count(), 0);
         drop(dsts);
+    }
+
+    #[test]
+    fn prefetch_worker_limit_and_clean_dcache_toggle_complete_all_jobs() {
+        let num_slots = 8usize;
+        let pool = PrefetchPool::new(num_slots, 4);
+        let src = [0x3Cu8; 256];
+        let mut dsts = vec![vec![0u8; 256]; num_slots];
+
+        pool.set_clean_dcache(false);
+        pool.set_prefetch_worker_limit(1);
+        for (slot, dst) in dsts.iter_mut().enumerate().take(num_slots) {
+            unsafe {
+                pool.submit(PrefetchJob {
+                    slot,
+                    src: PrefetchSrc::Mmap {
+                        ptr: src.as_ptr() as usize,
+                        len: src.len(),
+                    },
+                    dst: dst.as_mut_ptr(),
+                    len: dst.len(),
+                })
+                .unwrap();
+            }
+        }
+        for (slot, dst) in dsts.iter().enumerate().take(num_slots) {
+            assert_eq!(pool.wait_slot(slot), PrefetchOutcome::Ready);
+            assert!(!pool.slot_was_dcache_cleaned(slot));
+            assert_eq!(dst.as_slice(), &src);
+        }
+
+        pool.set_clean_dcache(true);
+        pool.set_prefetch_worker_limit(usize::MAX);
+        for (slot, dst) in dsts.iter_mut().enumerate().take(num_slots) {
+            dst.fill(0);
+            unsafe {
+                pool.submit(PrefetchJob {
+                    slot,
+                    src: PrefetchSrc::Mmap {
+                        ptr: src.as_ptr() as usize,
+                        len: src.len(),
+                    },
+                    dst: dst.as_mut_ptr(),
+                    len: dst.len(),
+                })
+                .unwrap();
+            }
+        }
+        for (slot, dst) in dsts.iter().enumerate().take(num_slots) {
+            assert_eq!(pool.wait_slot(slot), PrefetchOutcome::Ready);
+            assert!(pool.slot_was_dcache_cleaned(slot));
+            assert_eq!(dst.as_slice(), &src);
+        }
     }
 }

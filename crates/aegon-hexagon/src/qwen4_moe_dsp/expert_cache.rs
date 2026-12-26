@@ -782,7 +782,7 @@ impl HexagonExpertCache {
             top_k,
             cap,
             slot_stride,
-            PREFETCH_POOL_WORKERS,
+            prefetch_pool_workers(),
         );
         Ok(Self {
             rpc,
@@ -1147,7 +1147,7 @@ impl HexagonExpertCache {
                 caps,
                 key_classes,
                 info.slot_strides[1],
-                PREFETCH_POOL_WORKERS,
+                prefetch_pool_workers(),
                 direct_file,
                 ram_tier,
                 layer_payload_bytes,
@@ -1284,7 +1284,7 @@ impl HexagonExpertCache {
             cfg.num_experts_per_tok,
             cap,
             slot_stride,
-            PREFETCH_POOL_WORKERS,
+            prefetch_pool_workers(),
             direct_file,
             ram_tier,
             layer_payload_bytes,
@@ -1776,6 +1776,20 @@ impl HexagonExpertCache {
             self.engine.resize_two_pool_slots(old_caps, old_caps, new_caps);
         }
         added_bytes
+    }
+
+    pub(crate) fn set_batch_prefetch_mode(&self, active: bool) {
+        if active {
+            self.engine.prefetch_pool.set_clean_dcache(false);
+            self.engine
+                .prefetch_pool
+                .set_prefetch_worker_limit(batch_prefetch_workers());
+        } else {
+            self.engine.prefetch_pool.set_clean_dcache(true);
+            self.engine
+                .prefetch_pool
+                .set_prefetch_worker_limit(usize::MAX);
+        }
     }
 }
 

@@ -845,9 +845,37 @@ impl Qwen4MoeHexagonSession {
                 let hit_items = plan.hit_items();
                 let hit_step = make_base_step(&hit_items, false);
                 let t = moe_prof::start();
-                let dio_pool = self.expert_cache.direct_pool();
-                if let Some(link) = self.step_link.as_mut() {
+                let m15_lookahead = if let Some(link) = self.step_link.as_mut() {
                     link.post(14, hit_step.as_bytes(), &self.aux_buf, &[], 0)?;
+                    if let Some(next_l) = lookahead_layer {
+                        let tp = moe_prof::start();
+                        predict_batch_lookahead_with_probs(
+                            &self.lookahead_hidden,
+                            1,
+                            hs,
+                            &self.lookahead_routers[next_l],
+                            cfg.num_experts,
+                            top_k,
+                            top_k.min(self.prefetch_top),
+                            &mut self.lookahead_eids,
+                            &mut self.lookahead_scratch,
+                        );
+                        if self.recording_prefill_preds {
+                            self.prefill_last_preds[next_l].clear();
+                            self.prefill_last_preds[next_l]
+                                .extend_from_slice(&self.lookahead_eids);
+                        }
+                        let _ = self.expert_cache.hint_next_layer_experts_gated(
+                            &model.weights,
+                            next_l,
+                            &model.expert_names[next_l],
+                            &self.lookahead_eids,
+                        );
+                        if let Some(tp) = tp {
+                            moe_prof::PREDICT.add(tp);
+                        }
+                    }
+                    let dio_pool = self.expert_cache.direct_pool();
                     std::thread::scope(|s| {
                         run_miss_jobs_in_scope_dio(s, &plan.miss_jobs, en, slot_stride, dio_pool)
                     })?;
@@ -867,7 +895,9 @@ impl Qwen4MoeHexagonSession {
                         moe_prof::DSP_EXPERTS.add_ns(m14_dsp_ns);
                         moe_prof::DEMAND_OVERLAP.add_ns(total_ns);
                     }
+                    None
                 } else {
+                    let dio_pool = self.expert_cache.direct_pool();
                     let rpc_res: Result<(), String> = std::thread::scope(|s| {
                         let rpc_handle = s.spawn(|| {
                             let mut hit_stats = [0u64; 4];
@@ -910,7 +940,8 @@ impl Qwen4MoeHexagonSession {
                     if let Some(t) = t {
                         moe_prof::DEMAND_OVERLAP.add(t);
                     }
-                }
+                    lookahead_layer
+                };
 
                 let miss_items = plan.miss_items();
                 let miss_step = make_base_step(&miss_items, true);
@@ -922,7 +953,7 @@ impl Qwen4MoeHexagonSession {
                     &plan.miss_vas,
                     &plan.miss_sync_lens,
                     &plan.miss_slot_strides,
-                    lookahead_layer,
+                    m15_lookahead,
                     &mut next_route,
                     &mut stats,
                 )?;

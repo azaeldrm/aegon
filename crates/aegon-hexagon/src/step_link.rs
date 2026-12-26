@@ -4,8 +4,18 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const METHOD_STEP_LINK_SERVE: u32 = 27;
-const IDLE_TICKS: u32 = 1_920_000;
+const DEFAULT_IDLE_MS: u32 = 100;
+const UTIMER_TICKS_PER_MS: u32 = 19_200;
 const STOP: u32 = u32::MAX;
+
+fn idle_ticks_from_env() -> u32 {
+    let ms = std::env::var("AEGON_STEP_LINK_IDLE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(1, 1000))
+        .unwrap_or(DEFAULT_IDLE_MS);
+    ms.saturating_mul(UTIMER_TICKS_PER_MS)
+}
 const MAX_SYNC: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const RC_UNKNOWN_METHOD: i32 = -99;
@@ -128,6 +138,7 @@ impl StepLink {
         cache_write_back(mem.cast(), std::mem::size_of::<StepLinkMem>());
         let shared = Arc::new(Shared::default());
         let sh = shared.clone();
+        let idle_ticks = idle_ticks_from_env();
         let thread = std::thread::Builder::new()
             .name("aegon-step-link".into())
             .spawn(move || {
@@ -145,7 +156,7 @@ impl StepLink {
                             c = sh.wake.wait(c).unwrap();
                         }
                     };
-                    let res = serve([dsp_va, last, IDLE_TICKS]);
+                    let res = serve([dsp_va, last, idle_ticks]);
                     {
                         let mut c = sh.control.lock().unwrap();
                         if let Err(e) = res {
