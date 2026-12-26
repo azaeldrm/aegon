@@ -469,9 +469,9 @@ class AegonModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("ExpoAegon")
 
-    Constants(
-      "IMAGE_MARKER" to AegonNative.IMAGE_MARKER
-    )
+    Property("IMAGE_MARKER") {
+      AegonNative.IMAGE_MARKER
+    }
 
     Events("onToken", "onPackProgress", "onDownloadProgress")
 
