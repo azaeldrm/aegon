@@ -1,0 +1,1410 @@
+use std::ffi::c_void;
+use std::time::Instant;
+
+use aegon_core::quant::{
+    f16_to_f32, f32_to_f16, fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes,
+    q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
+    q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes, quantize_act_q8_g32,
+    quantize_matrix_q2_g32, quantize_matrix_q2_g64, quantize_matrix_q3_g32,
+    quantize_matrix_q4_g32, quantize_row_q2_g32,
+};
+use aegon_cpu::kernels::{q2_g32_gemv_pool, q2_g64_gemv_pool, q3_g32_gemv_pool, q4_g32_gemv_pool};
+use aegon_cpu::pool::CpuPool;
+use aegon_hexagon::fastrpc::{
+    format_hmx_init_status, read_hexagon_hmx_env, read_hvx_udma_env, FastRpc, RemoteArg, RemoteBuf,
+};
+
+const UTIMER_HZ: f64 = 19_200_000.0;
+const UDMA_CANARY_FLOATS: usize = 64;
+const UDMA_CANARY_BITS: u32 = 0xDEAD_BEEF;
+const UDMA_MAX_ABS_TOL: f32 = 0.0006;
+const LM_HEAD_CPU_TOL: f32 = 1e-3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UdmaProbeTest {
+    pass: u64,
+    dm_status: u64,
+    timeout_flag: u64,
+    bytes: u64,
+    cycles: u64,
+    utimer_ticks: u64,
+    mismatch_count: u64,
+    first_bad_off: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UdmaProbeReport {
+    version: u64,
+    overall_pass: u64,
+    g_udma_ok_val: u64,
+    g_udma_dis_val: u64,
+    n_threads: u64,
+    vtcm_bytes: u64,
+    src_bypass: u64,
+    dstate_mask: u64,
+    tests: [UdmaProbeTest; 4],
+}
+const _: () = {
+    assert!(
+        std::mem::size_of::<UdmaProbeTest>() == 64,
+        "UdmaProbeTest must match DSP udma_probe_test_t (64 bytes)"
+    );
+    assert!(
+        std::mem::size_of::<UdmaProbeReport>() == 320,
+        "UdmaProbeReport must match DSP udma_probe_report_t (320 bytes)"
+    );
+};
+
+#[inline]
+fn udma_probe_pattern_byte(idx: u32) -> u8 {
+    (((idx.wrapping_mul(2654435761u32)) >> 24) ^ (idx & 0xFF) ^ 0xA5) as u8
+}
+
+fn fill_output_with_canary(y_rpc: *mut u8, rows: usize) {
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(y_rpc as *mut u32, rows + UDMA_CANARY_FLOATS);
+        slice[..rows].fill(0u32);
+        slice[rows..].fill(UDMA_CANARY_BITS);
+    }
+}
+
+fn check_canary(y_rpc: *const u8, rows: usize, label: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let slice = unsafe { std::slice::from_raw_parts(y_rpc as *const u32, rows + UDMA_CANARY_FLOATS) };
+    for (i, &bits) in slice[rows..].iter().enumerate() {
+        if bits != UDMA_CANARY_BITS {
+            return Err(format!(
+                "OOB write detected after output buffer in {label}: canary[{i}] = 0x{bits:08x} != 0x{UDMA_CANARY_BITS:08x}"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn run_udma_probe_once(
+    rpc: &FastRpc,
+    handle: u64,
+    src_rpc: *mut u8,
+    src_bytes: usize,
+    flags: u32,
+    timeout_ms: u32,
+    bw_iters: u32,
+    tag: &str,
+) -> Result<UdmaProbeReport, Box<dyn std::error::Error>> {
+    let params = [flags, timeout_ms, bw_iters, 0u32];
+    let mut rep = UdmaProbeReport::default();
+    let mut args = [
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: src_rpc.cast(),
+                n_len: src_bytes,
+            },
+        },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: params.as_ptr() as *mut c_void,
+                n_len: std::mem::size_of_val(&params),
+            },
+        },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: (&mut rep as *mut UdmaProbeReport).cast(),
+                n_len: std::mem::size_of::<UdmaProbeReport>(),
+            },
+        },
+    ];
+    rpc.invoke(handle, 20, 2, 1, &mut args)?;
+    println!(
+        "UDMA Probe [{tag}]: overall_pass={} g_udma_ok={} g_udma_disabled={} threads={} vtcm={:.2} MB src_bypass={}",
+        rep.overall_pass,
+        rep.g_udma_ok_val,
+        rep.g_udma_dis_val,
+        rep.n_threads,
+        rep.vtcm_bytes as f64 / (1024.0 * 1024.0),
+        rep.src_bypass
+    );
+    let names = [
+        "1D-small+chain+dmwait",
+        "1D-dmlink            ",
+        "2D-strided           ",
+        "1D-1MB-DDR->VTCM-BW  ",
+    ];
+    for (i, t) in rep.tests.iter().enumerate() {
+        let secs = t.utimer_ticks as f64 / UTIMER_HZ;
+        let gbps = if secs > 0.0 {
+            (t.bytes as f64) / secs / 1e9
+        } else {
+            0.0
+        };
+        let dstate_all = (rep.dstate_mask >> i) & 1;
+        let dstate_any = (rep.dstate_mask >> (4 + i)) & 1;
+        let dstate_bits = ((rep.dstate_mask >> (8 + 8 * i)) & 0xff) as u32;
+        println!(
+            "  [{i}] {}: pass={} dm_status=0x{:08x} timeout={} bytes={} cycles={} time={:.3} ms ({:.2} GB/s) mismatches={} first_bad={} dstate(all={},any={},bits=0x{:02x})",
+            names[i],
+            t.pass,
+            t.dm_status,
+            t.timeout_flag,
+            t.bytes,
+            t.cycles,
+            secs * 1e3,
+            gbps,
+            t.mismatch_count,
+            t.first_bad_off,
+            dstate_all,
+            dstate_any,
+            dstate_bits
+        );
+    }
+    Ok(rep)
+}
+
+fn run_udma_probe_pair(
+    rpc: &FastRpc,
+    handle: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("=== UDMA Hardware Probe (Method 20) ===");
+    let probe_bytes = 1024usize * 1024usize;
+    let probe_src = rpc.alloc_rpcmem(probe_bytes)?;
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(probe_src, probe_bytes);
+        for (i, b) in dst.iter_mut().enumerate() {
+            *b = udma_probe_pattern_byte(i as u32);
+        }
+    }
+    if let Ok(v) = std::env::var("AEGON_UDMA_PROBE_FLAGS") {
+        let f = u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0);
+        let r = run_udma_probe_once(rpc, handle, probe_src, probe_bytes, f, 100u32, 1u32, "staged");
+        println!("staged flags=0x{f:x} -> {:?}", r.as_ref().map(|r| (r.tests[0].pass, r.tests[0].dm_status, r.tests[0].timeout_flag, r.tests[0].mismatch_count, r.tests[0].first_bad_off, r.tests[0].utimer_ticks)).map_err(|e| e.to_string()));
+        rpc.free_rpcmem(probe_src);
+        std::process::exit(0);
+    }
+    let rep_b1 = run_udma_probe_once(rpc, handle, probe_src, probe_bytes, 0x7u32, 100u32, 16u32, "src_bypass=1")?;
+    let rep_b0 = run_udma_probe_once(rpc, handle, probe_src, probe_bytes, 0x0u32, 100u32, 16u32, "src_bypass=0")?;
+    rpc.free_rpcmem(probe_src);
+
+    if rep_b1.overall_pass == 0 || rep_b0.overall_pass == 0 {
+        return Err(format!(
+            "UDMA probe failed: bypass1_pass={} bypass0_pass={} g_udma_disabled={}",
+            rep_b1.overall_pass, rep_b0.overall_pass, rep_b0.g_udma_dis_val
+        )
+        .into());
+    }
+    Ok(())
+}
+
+
+mod udma_bench;
+mod tile_lm_head;
+mod verify_batch;
+mod experts;
+mod stripe;
+mod q8_gate;
+mod hmx_bench;
+
+use self::udma_bench::*;
+use self::tile_lm_head::*;
+use self::verify_batch::*;
+use self::experts::*;
+use self::stripe::*;
+use self::q8_gate::*;
+use self::hmx_bench::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args_cli: Vec<String> = std::env::args().collect();
+    let dsp_dir = args_cli
+        .get(1)
+        .filter(|s| !s.starts_with("--"))
+        .cloned()
+        .unwrap_or_else(|| "/data/local/tmp/aegon".to_string());
+    let only_sub3 = args_cli.iter().any(|a| a == "--only-sub3");
+
+    let rpc = FastRpc::load(Some(&dsp_dir))?;
+    rpc.enable_unsigned_pd()?;
+    let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+    let handle = rpc.open(uri)?;
+    println!("Opened {uri} handle=0x{handle:016x}");
+
+    let udma_flag = read_hvx_udma_env();
+    let hmx_flag = read_hexagon_hmx_env();
+    let init_params = [4u32, 8u32 * 1024 * 1024, udma_flag, hmx_flag];
+    let mut init_out = [0u64; 6];
+    let mut init_args = [
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: init_params.as_ptr() as *mut c_void,
+                n_len: std::mem::size_of_val(&init_params),
+            },
+        },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: init_out.as_mut_ptr().cast(),
+                n_len: std::mem::size_of_val(&init_out),
+            },
+        },
+    ];
+    rpc.invoke(handle, 2, 1, 1, &mut init_args)?;
+    let udma_hi = (init_out[4] >> 32) as u32;
+    let udma_on = (udma_hi & 0x3) == 0x3;
+    println!(
+        "DSP init: status={} vtcm={:.2} MB threads={} power_vote_mask=0x{:x} | UDMA={} (mode {}) | {}",
+        init_out[0],
+        init_out[1] as f64 / (1024.0 * 1024.0),
+        init_out[2],
+        init_out[3],
+        if udma_on { "on" } else { "off" },
+        (udma_hi >> 5) & 0x7,
+        format_hmx_init_status(hmx_flag, init_out[5])
+    );
+
+    let bench_udma = std::env::var("AEGON_BENCH_UDMA")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "0")
+        .is_some();
+    let bench_udma_glu = std::env::var("AEGON_BENCH_UDMA_GLU")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "0")
+        .is_some();
+    let bench_udma_batch = std::env::var("AEGON_BENCH_UDMA_BATCH")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "0")
+        .is_some();
+    let bench_udma_tile = std::env::var("AEGON_BENCH_UDMA_TILE")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "0")
+        .is_some();
+    let bench_lm_head = std::env::var("AEGON_BENCH_LM_HEAD")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "0")
+        .is_some();
+    let verify_batch_exact = args_cli.iter().any(|a| a == "--verify-batch-exact")
+        || std::env::var("AEGON_VERIFY_BATCH_EXACT")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")
+            .is_some();
+    let bench_experts = args_cli.iter().any(|a| a == "--experts")
+        || std::env::var("AEGON_BENCH_EXPERTS")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")
+            .is_some();
+    if bench_experts {
+        let res = run_experts_bench_suite(&rpc, handle);
+        rpc.close(handle);
+        return res;
+    }
+    if args_cli.iter().any(|a| a == "--linkstress") {
+        let res = run_link_stress(&rpc, handle);
+        rpc.close(handle);
+        return res;
+    }
+    let bench_q4short = args_cli.iter().any(|a| a == "--q4short")
+        || std::env::var("AEGON_BENCH_Q4SHORT")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")
+            .is_some();
+    if bench_q4short {
+        let res = run_q4_short_bench_suite(&rpc, handle);
+        rpc.close(handle);
+        return res;
+    }
+    let shape_filter_owned: Option<String> = args_cli
+        .iter()
+        .find_map(|a| a.strip_prefix("--shape=").map(|s| s.to_string()));
+    let shape_filter = shape_filter_owned.as_deref();
+    let bench_l2fetch = args_cli.iter().any(|a| a == "--l2fetch");
+    let bench_q4stripe = args_cli.iter().any(|a| a == "--q4stripe")
+        || std::env::var("AEGON_BENCH_Q4STRIPE")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")
+            .is_some();
+    if bench_q4stripe {
+        let res = run_q4_stripe_bench_suite(&rpc, handle, false, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    if args_cli.iter().any(|a| a == "--q4wide") {
+        let res = run_q4_stripe_bench_suite(&rpc, handle, true, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    let bench_q3stripe = args_cli.iter().any(|a| a == "--q3stripe");
+    if bench_q3stripe {
+        let res = run_q3_stripe_bench_suite(&rpc, handle, false, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    if args_cli.iter().any(|a| a == "--q3wide") {
+        let res = run_q3_stripe_bench_suite(&rpc, handle, true, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    let bench_q3glu = args_cli.iter().any(|a| a == "--q3glu");
+    if bench_q3glu {
+        let res = run_glu_stripe_bench_suite(&rpc, handle, true, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    let bench_q4glu = args_cli.iter().any(|a| a == "--q4glu");
+    if bench_q4glu {
+        let res = run_glu_stripe_bench_suite(&rpc, handle, false, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    if args_cli.iter().any(|a| a == "--q4prefill") {
+        let res = run_prefill_stripe_bench_suite(&rpc, handle, false, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    if args_cli.iter().any(|a| a == "--q3prefill") {
+        let res = run_prefill_stripe_bench_suite(&rpc, handle, true, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    let bench_q8gate = args_cli.iter().any(|a| a == "--q8-gate")
+        || std::env::var("AEGON_BENCH_Q8_GATE")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")
+            .is_some();
+    if bench_q8gate {
+        let res = run_q8_gate_bench_suite(&rpc, handle);
+        rpc.close(handle);
+        return res;
+    }
+    let bench_hmx = args_cli.iter().any(|a| a == "--hmx")
+        || std::env::var("AEGON_BENCH_HMX")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")
+            .is_some();
+    if bench_hmx {
+        let striped = args_cli.iter().any(|a| a == "--striped");
+        let res = run_hmx_bench_suite(&rpc, handle, shape_filter, striped);
+        rpc.close(handle);
+        return res;
+    }
+    if bench_udma
+        || bench_udma_glu
+        || bench_udma_batch
+        || bench_udma_tile
+        || bench_lm_head
+        || verify_batch_exact
+    {
+        let pool = CpuPool::new(8);
+        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            run_udma_probe_pair(&rpc, handle)?;
+            if verify_batch_exact {
+                run_verify_batch_exact_suite(&rpc, handle)?;
+            }
+            if bench_udma {
+                run_udma_bench_suite(&rpc, handle, &pool)?;
+            }
+            if bench_udma_glu {
+                run_udma_glu_bench_suite(&rpc, handle, &pool)?;
+            }
+            if bench_udma_batch {
+                run_udma_batch_bench_suite(&rpc, handle, &pool)?;
+            }
+            if bench_udma_tile {
+                run_udma_tile_sweep_suite(&rpc, handle, &pool)?;
+            }
+            if bench_lm_head {
+                run_udma_lm_head_bench_suite(&rpc, handle, &pool)?;
+            }
+            Ok(())
+        })();
+        rpc.close(handle);
+        return res;
+    }
+
+    let pool = CpuPool::new(8);
+    if !only_sub3 {
+    let rows = 10240usize;
+    let cols = 2560usize;
+    let sc_off = q4_g32_scales_offset(rows, cols);
+    let total = q4_g32_total_bytes(rows, cols);
+
+    let mut w_f32 = vec![0.0f32; rows * cols];
+    for i in 0..w_f32.len() {
+        let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+        w_f32[i] = v * 0.1;
+    }
+    let mat_cpu = quantize_matrix_q4_g32(&w_f32, rows, cols);
+    drop(w_f32);
+
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.13).sin()) * 0.7).collect();
+
+    let mut xq = vec![0i8; cols];
+    let mut xsc = vec![0.0f32; cols / 32];
+    let mut xsum = vec![0i32; cols / 32];
+    quantize_act_q8_g32(&x, &mut xq, &mut xsc, &mut xsum);
+    let mut y_ref = vec![0.0f32; rows];
+    q4_g32_gemv_pool(&pool, &mat_cpu, rows, cols, &xq, &xsc, &xsum, &mut y_ref);
+    let t_cpu = Instant::now();
+    for _ in 0..10 {
+        q4_g32_gemv_pool(&pool, &mat_cpu, rows, cols, &xq, &xsc, &xsum, &mut y_ref);
+    }
+    let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1e3 / 10.0;
+    let cpu_gbps = (total as f64) / (cpu_ms * 1e-3) / 1e9;
+    println!("CPU 8T Q4_G32 GEMV [{rows}x{cols}]: {cpu_ms:.3} ms ({cpu_gbps:.2} GB/s)");
+
+    let mat_rpc = rpc.alloc_rpcmem(total)?;
+    let x_rpc = rpc.alloc_rpcmem(cols * 4)?;
+    let y_rpc = rpc.alloc_rpcmem(rows * 4)?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(mat_cpu.as_ptr(), mat_rpc, total);
+        std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, x_rpc, cols * 4);
+    }
+
+    let iters = 20u32;
+    let params = [rows as u32, cols as u32, sc_off as u32, iters];
+    let mut stats = [0u64; 4];
+    let mut args = [
+        RemoteArg { buf: RemoteBuf { pv: mat_rpc.cast(), n_len: total } },
+        RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: cols * 4 } },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: params.as_ptr() as *mut c_void,
+                n_len: std::mem::size_of_val(&params),
+            },
+        },
+        RemoteArg { buf: RemoteBuf { pv: y_rpc.cast(), n_len: rows * 4 } },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: stats.as_mut_ptr().cast(),
+                n_len: std::mem::size_of_val(&stats),
+            },
+        },
+    ];
+
+    let warmup_p = [rows as u32, cols as u32, sc_off as u32, 2u32];
+    args[2].buf.pv = warmup_p.as_ptr() as *mut c_void;
+    rpc.invoke(handle, 3, 3, 2, &mut args)?;
+
+    args[2].buf.pv = params.as_ptr() as *mut c_void;
+    let t_wall = Instant::now();
+    rpc.invoke(handle, 3, 3, 2, &mut args)?;
+    let wall_ms = t_wall.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+    let y_dsp = unsafe { std::slice::from_raw_parts(y_rpc as *const f32, rows) };
+    let mut max_diff = 0.0f32;
+    let mut worst_i = 0usize;
+    for i in 0..rows {
+        let d = (y_dsp[i] - y_ref[i]).abs();
+        if d > max_diff {
+            max_diff = d;
+            worst_i = i;
+        }
+    }
+
+    let dsp_s = (stats[1] as f64 / UTIMER_HZ) / iters as f64;
+    let dsp_gbps = (stats[2] as f64 / iters as f64) / dsp_s / 1e9;
+    let mhz = (stats[0] as f64 / (stats[1] as f64 / UTIMER_HZ)) / 1e6;
+    println!(
+        "DSP 4-HVX Q4_G32 GEMV [{rows}x{cols}]: {:.3} ms (wall {:.3} ms) -> {dsp_gbps:.2} GB/s (~{mhz:.0} MHz)",
+        dsp_s * 1e3,
+        wall_ms
+    );
+    println!(
+        "Verification vs CPU oracle: max_abs_diff = {max_diff:.6} (worst row {worst_i}: dsp={} ref={})",
+        y_dsp[worst_i], y_ref[worst_i]
+    );
+
+    {
+        let batch = 32usize;
+        let x_b_rpc = rpc.alloc_rpcmem(batch * cols * 4)?;
+        let y_b_rpc = rpc.alloc_rpcmem(batch * rows * 4)?;
+        unsafe {
+            let xb = std::slice::from_raw_parts_mut(x_b_rpc as *mut f32, batch * cols);
+            for t in 0..batch {
+                xb[t * cols..(t + 1) * cols].copy_from_slice(&x);
+            }
+        }
+        let b_params = [rows as u32, cols as u32, sc_off as u32, batch as u32, 0u32, 0u32];
+        let mut b_stats = [0u64; 4];
+        let mut b_args = [
+            RemoteArg { buf: RemoteBuf { pv: mat_rpc.cast(), n_len: total } },
+            RemoteArg { buf: RemoteBuf { pv: x_b_rpc.cast(), n_len: batch * cols * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: b_params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&b_params) } },
+            RemoteArg { buf: RemoteBuf { pv: y_b_rpc.cast(), n_len: batch * rows * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: b_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&b_stats) } },
+        ];
+        rpc.invoke(handle, 10, 3, 2, &mut b_args)?;
+        let t_b = Instant::now();
+        let b_iters = 10;
+        let mut b_ticks = 0u64;
+        for _ in 0..b_iters {
+            rpc.invoke(handle, 10, 3, 2, &mut b_args)?;
+            b_ticks += b_stats[1];
+        }
+        let b_wall_ms = t_b.elapsed().as_secs_f64() * 1e3 / b_iters as f64;
+        let b_s = (b_ticks as f64 / UTIMER_HZ) / b_iters as f64;
+        let macs = 2.0 * (rows as f64) * (cols as f64) * (batch as f64);
+        let gops = macs / b_s / 1e9;
+        let yb = unsafe { std::slice::from_raw_parts(y_b_rpc as *const f32, batch * rows) };
+        let mut b_diff = 0.0f32;
+        for t in 0..batch {
+            for r in 0..rows {
+                let d = (yb[t * rows + r] - y_ref[r]).abs();
+                if d > b_diff { b_diff = d; }
+            }
+        }
+        println!(
+            "DSP 4-HVX Batched Q4 GEMM B={batch} [{rows}x{cols}]: {:.3} ms (wall {:.3} ms) -> {gops:.1} GOPS (max_diff={b_diff:.6})",
+            b_s * 1e3, b_wall_ms
+        );
+        rpc.free_rpcmem(x_b_rpc);
+        rpc.free_rpcmem(y_b_rpc);
+    }
+
+    {
+        let batch = 32usize;
+        let e2b_rows = 6144usize;
+        let e2b_cols = 1536usize;
+        let e2b_sc_off = q4_g32_scales_offset(e2b_rows, e2b_cols);
+        let e2b_total = q4_g32_total_bytes(e2b_rows, e2b_cols);
+
+        let mut w_e2b = vec![0.0f32; e2b_rows * e2b_cols];
+        for i in 0..w_e2b.len() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            w_e2b[i] = v * 0.1;
+        }
+        let mat_e2b = quantize_matrix_q4_g32(&w_e2b, e2b_rows, e2b_cols);
+        drop(w_e2b);
+
+        let x_e2b: Vec<f32> = (0..e2b_cols).map(|i| ((i as f32 * 0.17).sin()) * 0.7).collect();
+        let mut xq_e = vec![0i8; e2b_cols];
+        let mut xsc_e = vec![0.0f32; e2b_cols / 32];
+        let mut xsum_e = vec![0i32; e2b_cols / 32];
+        quantize_act_q8_g32(&x_e2b, &mut xq_e, &mut xsc_e, &mut xsum_e);
+        let mut y_ref_e2b = vec![0.0f32; e2b_rows];
+        q4_g32_gemv_pool(&pool, &mat_e2b, e2b_rows, e2b_cols, &xq_e, &xsc_e, &xsum_e, &mut y_ref_e2b);
+
+        let mat_e2b_rpc = rpc.alloc_rpcmem(e2b_total)?;
+        let x_b_rpc = rpc.alloc_rpcmem(batch * e2b_cols * 4)?;
+        let y_b_rpc = rpc.alloc_rpcmem(batch * e2b_rows * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mat_e2b.as_ptr(), mat_e2b_rpc, e2b_total);
+            let xb = std::slice::from_raw_parts_mut(x_b_rpc as *mut f32, batch * e2b_cols);
+            for t in 0..batch {
+                xb[t * e2b_cols..(t + 1) * e2b_cols].copy_from_slice(&x_e2b);
+            }
+        }
+        let b_params = [e2b_rows as u32, e2b_cols as u32, e2b_sc_off as u32, batch as u32, 0u32, 0u32];
+        let mut b_stats = [0u64; 4];
+        let mut b_args = [
+            RemoteArg { buf: RemoteBuf { pv: mat_e2b_rpc.cast(), n_len: e2b_total } },
+            RemoteArg { buf: RemoteBuf { pv: x_b_rpc.cast(), n_len: batch * e2b_cols * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: b_params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&b_params) } },
+            RemoteArg { buf: RemoteBuf { pv: y_b_rpc.cast(), n_len: batch * e2b_rows * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: b_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&b_stats) } },
+        ];
+        rpc.invoke(handle, 10, 3, 2, &mut b_args)?;
+        let t_b = Instant::now();
+        let b_iters = 10;
+        let mut b_ticks = 0u64;
+        for _ in 0..b_iters {
+            rpc.invoke(handle, 10, 3, 2, &mut b_args)?;
+            b_ticks += b_stats[1];
+        }
+        let b_wall_ms = t_b.elapsed().as_secs_f64() * 1e3 / b_iters as f64;
+        let b_s = (b_ticks as f64 / UTIMER_HZ) / b_iters as f64;
+        let macs = 2.0 * (e2b_rows as f64) * (e2b_cols as f64) * (batch as f64);
+        let gops = macs / b_s / 1e9;
+        let yb = unsafe { std::slice::from_raw_parts(y_b_rpc as *const f32, batch * e2b_rows) };
+        let mut b_diff = 0.0f32;
+        for t in 0..batch {
+            for r in 0..e2b_rows {
+                let d = (yb[t * e2b_rows + r] - y_ref_e2b[r]).abs();
+                if d > b_diff { b_diff = d; }
+            }
+        }
+        println!(
+            "DSP 4-HVX Batched Q4 GEMM B={batch} [{e2b_rows}x{e2b_cols}]: {:.3} ms (wall {:.3} ms) -> {gops:.1} GOPS (max_diff={b_diff:.6})",
+            b_s * 1e3, b_wall_ms
+        );
+        rpc.free_rpcmem(mat_e2b_rpc);
+        rpc.free_rpcmem(x_b_rpc);
+        rpc.free_rpcmem(y_b_rpc);
+    }
+
+    for &(v_rows, v_cols, v_label) in &[
+        (2560usize, 256usize, "ple_proj-256"),
+        (1024usize, 1536usize, "e2b-1536"),
+        (1024usize, 2048usize, "blk64-2048"),
+        (1024usize, 2560usize, "e4b-2560"),
+        (512usize, 9216usize, "qwen35-4b-9216"),
+        (512usize, 12288usize, "e2b-double-12288"),
+    ] {
+        let v_sc_off = q4_g32_scales_offset(v_rows, v_cols);
+        let v_total = q4_g32_total_bytes(v_rows, v_cols);
+        let mut w_v = vec![0.0f32; v_rows * v_cols];
+        for i in 0..w_v.len() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            w_v[i] = v * 0.1;
+        }
+        let mat_v = quantize_matrix_q4_g32(&w_v, v_rows, v_cols);
+        drop(w_v);
+
+        let mat_v_rpc = rpc.alloc_rpcmem(v_total)?;
+        unsafe { std::ptr::copy_nonoverlapping(mat_v.as_ptr(), mat_v_rpc, v_total) };
+
+        let mut xs_v = vec![0.0f32; 4 * v_cols];
+        let mut refs_v = vec![0.0f32; 4 * v_rows];
+        let mut xq_v = vec![0i8; v_cols];
+        let mut xsc_v = vec![0.0f32; v_cols / 32];
+        let mut xsum_v = vec![0i32; v_cols / 32];
+        for t in 0..4 {
+            for i in 0..v_cols {
+                xs_v[t * v_cols + i] = ((i as f32 * (0.11 + 0.05 * t as f32) + t as f32).sin()) * 0.7;
+            }
+            let xt = &xs_v[t * v_cols..(t + 1) * v_cols];
+            quantize_act_q8_g32(xt, &mut xq_v, &mut xsc_v, &mut xsum_v);
+            q4_g32_gemv_pool(&pool, &mat_v, v_rows, v_cols, &xq_v, &xsc_v, &xsum_v, &mut refs_v[t * v_rows..(t + 1) * v_rows]);
+        }
+
+        let x_v_rpc = rpc.alloc_rpcmem(4 * v_cols * 4)?;
+        let y_v_rpc = rpc.alloc_rpcmem(4 * v_rows * 4)?;
+        unsafe { std::ptr::copy_nonoverlapping(xs_v.as_ptr() as *const u8, x_v_rpc, 4 * v_cols * 4) };
+
+        for &vb in &[2usize, 3usize, 4usize] {
+            let sentinel = 12345.625f32;
+            unsafe {
+                let y_all = std::slice::from_raw_parts_mut(y_v_rpc as *mut f32, 4 * v_rows);
+                y_all.fill(sentinel);
+            }
+            let v_params = [v_rows as u32, v_cols as u32, v_sc_off as u32, vb as u32, 0u32, 0u32];
+            let mut v_stats = [0u64; 4];
+            let mut v_args = [
+                RemoteArg { buf: RemoteBuf { pv: mat_v_rpc.cast(), n_len: v_total } },
+                RemoteArg { buf: RemoteBuf { pv: x_v_rpc.cast(), n_len: vb * v_cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: v_params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&v_params) } },
+                RemoteArg { buf: RemoteBuf { pv: y_v_rpc.cast(), n_len: vb * v_rows * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: v_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&v_stats) } },
+            ];
+            rpc.invoke(handle, 10, 3, 2, &mut v_args)?;
+            let y_all = unsafe { std::slice::from_raw_parts(y_v_rpc as *const f32, 4 * v_rows) };
+            let mut v_diff = 0.0f32;
+            for t in 0..vb {
+                for r in 0..v_rows {
+                    let d = (y_all[t * v_rows + r] - refs_v[t * v_rows + r]).abs();
+                    if d > v_diff { v_diff = d; }
+                }
+            }
+            for idx in vb * v_rows..4 * v_rows {
+                if y_all[idx] != sentinel {
+                    return Err(format!("OOB write detected on {v_label} B={vb} at idx={idx}: got {}", y_all[idx]).into());
+                }
+            }
+            let v_ms = (v_stats[1] as f64 / UTIMER_HZ) * 1e3;
+            println!("DSP 4-HVX SpecVerify Q4 GEMM [{v_label}] B={vb} [{v_rows}x{v_cols}]: {v_ms:.3} ms max_diff={v_diff:.6}");
+            let tol = 1e-3f32 * ((v_cols as f32 / 2560.0).sqrt()).max(1.0);
+            if v_diff >= tol {
+                return Err(format!("SpecVerify Q4 GEMM oracle failed on {v_label} B={vb}: max_diff={v_diff:.6} >= {tol:.6}").into());
+            }
+        }
+        rpc.free_rpcmem(mat_v_rpc);
+        rpc.free_rpcmem(x_v_rpc);
+        rpc.free_rpcmem(y_v_rpc);
+    }
+
+    for &(q2_rows, q2_cols) in &[(512usize, 2048usize), (2048usize, 512usize)] {
+        let q2_sc_off = q2_g32_scales_offset(q2_rows, q2_cols);
+        let q2_total = q2_g32_total_bytes(q2_rows, q2_cols);
+
+        let mut w_q2 = vec![0.0f32; q2_rows * q2_cols];
+        for i in 0..w_q2.len() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            w_q2[i] = v * 0.15;
+        }
+        let mat_q2 = quantize_matrix_q2_g32_local(&w_q2, q2_rows, q2_cols);
+        drop(w_q2);
+
+        let x_q2: Vec<f32> = (0..q2_cols).map(|i| ((i as f32 * 0.19).cos()) * 0.8).collect();
+        let mut y_ref_q2 = vec![0.0f32; q2_rows];
+        q2_g32_gemv_ref(&mat_q2, q2_rows, q2_cols, &x_q2, &mut y_ref_q2);
+
+        let mat_q2_rpc = rpc.alloc_rpcmem(q2_total)?;
+        let x_q2_rpc = rpc.alloc_rpcmem(q2_cols * 4)?;
+        let y_q2_rpc = rpc.alloc_rpcmem(q2_rows * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mat_q2.as_ptr(), mat_q2_rpc, q2_total);
+            std::ptr::copy_nonoverlapping(x_q2.as_ptr() as *const u8, x_q2_rpc, q2_cols * 4);
+        }
+
+        let q2_params = [q2_rows as u32, q2_cols as u32, q2_sc_off as u32, 0u32];
+        let mut q2_stats = [0u64; 4];
+        let mut q2_args = [
+            RemoteArg { buf: RemoteBuf { pv: mat_q2_rpc.cast(), n_len: q2_total } },
+            RemoteArg { buf: RemoteBuf { pv: x_q2_rpc.cast(), n_len: q2_cols * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: q2_params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&q2_params) } },
+            RemoteArg { buf: RemoteBuf { pv: y_q2_rpc.cast(), n_len: q2_rows * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: q2_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&q2_stats) } },
+        ];
+        rpc.invoke(handle, 11, 3, 2, &mut q2_args)?;
+        let q2_iters = 50usize;
+        let mut q2_ticks = 0u64;
+        let mut q2_cycles = 0u64;
+        let t_q2 = Instant::now();
+        for _ in 0..q2_iters {
+            rpc.invoke(handle, 11, 3, 2, &mut q2_args)?;
+            q2_cycles += q2_stats[0];
+            q2_ticks += q2_stats[1];
+        }
+        let q2_wall_ms = t_q2.elapsed().as_secs_f64() * 1e3 / q2_iters as f64;
+        let q2_s = (q2_ticks as f64 / UTIMER_HZ) / q2_iters as f64;
+        let q2_gbps = (q2_total as f64) / q2_s / 1e9;
+        let q2_mhz = (q2_cycles as f64 / (q2_ticks as f64 / UTIMER_HZ)) / 1e6;
+
+        let y_q2_dsp = unsafe { std::slice::from_raw_parts(y_q2_rpc as *const f32, q2_rows) };
+        let mut q2_max_diff = 0.0f32;
+        let mut q2_worst_r = 0usize;
+        for r in 0..q2_rows {
+            let d = (y_q2_dsp[r] - y_ref_q2[r]).abs();
+            if d > q2_max_diff {
+                q2_max_diff = d;
+                q2_worst_r = r;
+            }
+        }
+        println!(
+            "DSP 4-HVX Q2_G32 GEMV [{q2_rows}x{q2_cols}]: {:.3} ms (wall {:.3} ms) -> {q2_gbps:.2} GB/s (~{q2_mhz:.0} MHz) max_abs_diff={q2_max_diff:.6} (worst row {q2_worst_r}: dsp={} ref={})",
+            q2_s * 1e3, q2_wall_ms, y_q2_dsp[q2_worst_r], y_ref_q2[q2_worst_r]
+        );
+
+        rpc.free_rpcmem(mat_q2_rpc);
+        rpc.free_rpcmem(x_q2_rpc);
+        rpc.free_rpcmem(y_q2_rpc);
+    }
+
+    let attn_cases: &[(usize, usize, usize, usize, bool, usize, usize, &str)] = &[
+        (8, 2, 256, 1024, false, 0, 1024, "E4B-sliding/Qwen35-2B"),
+        (16, 4, 256, 1024, false, 0, 1024, "Qwen35-4B-full"),
+        (8, 2, 512, 1024, false, 0, 1024, "Gemma4-E4B-full"),
+        (8, 1, 512, 1024, false, 0, 1024, "Gemma4-E2B-full"),
+        (8, 2, 256, 512, true, 500, 544, "Gemma4-sliding-wrap"),
+    ];
+    for &(n_heads, n_kv, hd, seq_len, is_sliding, start_pos, kv_cap, label) in attn_cases {
+        let q_len = n_heads * hd;
+        let kv_elems = n_kv * kv_cap * hd;
+        let mut q_cpu = vec![0.0f32; q_len];
+        let mut k_cpu = vec![0.0f32; kv_elems];
+        let mut v_cpu = vec![0.0f32; kv_elems];
+        for i in 0..q_len {
+            let r = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            q_cpu[i] = r * 1.2;
+        }
+        for i in 0..kv_elems {
+            let rk = ((i.wrapping_mul(22695477).wrapping_add(1) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            let rv = ((i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            k_cpu[i] = rk * 1.1;
+            v_cpu[i] = rv * 0.8;
+        }
+        for kvh in 0..n_kv {
+            let peak_slot = if is_sliding { (start_pos + 17) % kv_cap } else { start_pos + 17 };
+            let qh = &q_cpu[(kvh * (n_heads / n_kv)) * hd..(kvh * (n_heads / n_kv) + 1) * hd];
+            let ks = &mut k_cpu[(kvh * kv_cap + peak_slot) * hd..(kvh * kv_cap + peak_slot + 1) * hd];
+            for d in 0..hd {
+                ks[d] = qh[d] * 0.7;
+            }
+        }
+
+        let mut out_ref = vec![0.0f32; q_len];
+        gqa_attn_f32_ref(
+            &q_cpu, &k_cpu, &v_cpu,
+            n_heads, n_kv, hd, kv_cap, is_sliding, start_pos, seq_len,
+            &mut out_ref,
+        );
+
+        let q_rpc = rpc.alloc_rpcmem(q_len * 4)?;
+        let k_rpc = rpc.alloc_rpcmem(kv_elems * 4)?;
+        let v_rpc = rpc.alloc_rpcmem(kv_elems * 4)?;
+        let out_rpc = rpc.alloc_rpcmem(q_len * 4)?;
+        let kv_hf_bytes = 2 * kv_elems * 2;
+        let kv_hf_rpc = rpc.alloc_rpcmem(kv_hf_bytes)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(q_cpu.as_ptr() as *const u8, q_rpc, q_len * 4);
+            std::ptr::copy_nonoverlapping(k_cpu.as_ptr() as *const u8, k_rpc, kv_elems * 4);
+            std::ptr::copy_nonoverlapping(v_cpu.as_ptr() as *const u8, v_rpc, kv_elems * 4);
+        }
+
+        let warm_p = [
+            n_heads as u32, n_kv as u32, hd as u32, seq_len as u32,
+            2u32, is_sliding as u32, start_pos as u32, kv_cap as u32,
+        ];
+        let bench_iters = 50u32;
+        let run_p = [
+            n_heads as u32, n_kv as u32, hd as u32, seq_len as u32,
+            bench_iters, is_sliding as u32, start_pos as u32, kv_cap as u32,
+        ];
+        let mut a_stats = [0u64; 4];
+        let mut a_args = [
+            RemoteArg { buf: RemoteBuf { pv: q_rpc.cast(), n_len: q_len * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: k_rpc.cast(), n_len: kv_elems * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: v_rpc.cast(), n_len: kv_elems * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: warm_p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&warm_p) } },
+            RemoteArg { buf: RemoteBuf { pv: out_rpc.cast(), n_len: q_len * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: kv_hf_rpc.cast(), n_len: kv_hf_bytes } },
+            RemoteArg { buf: RemoteBuf { pv: a_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&a_stats) } },
+        ];
+        rpc.invoke(handle, 17, 4, 3, &mut a_args)?;
+
+        a_args[3].buf.pv = run_p.as_ptr() as *mut c_void;
+        let t_a = Instant::now();
+        rpc.invoke(handle, 17, 4, 3, &mut a_args)?;
+        let a_wall_ms = t_a.elapsed().as_secs_f64() * 1e3 / bench_iters as f64;
+        let a_s = (a_stats[1] as f64 / UTIMER_HZ) / bench_iters as f64;
+        let a_gbps = (a_stats[2] as f64 / bench_iters as f64) / a_s / 1e9;
+        let a_mhz = if a_stats[1] > 0 {
+            (a_stats[0] as f64 / (a_stats[1] as f64 / UTIMER_HZ)) / 1e6
+        } else {
+            0.0
+        };
+
+        let out_dsp = unsafe { std::slice::from_raw_parts(out_rpc as *const f32, q_len) };
+        let mut a_max_diff = 0.0f32;
+        let mut a_worst = 0usize;
+        for i in 0..q_len {
+            let d = (out_dsp[i] - out_ref[i]).abs();
+            if d > a_max_diff {
+                a_max_diff = d;
+                a_worst = i;
+            }
+        }
+        println!(
+            "DSP 4-HVX FP16 GQA [{label}] (H={n_heads},KV={n_kv},hd={hd},L={seq_len},g_sz={}): {:.3} ms (wall {:.3} ms) -> {a_gbps:.2} GB/s (~{a_mhz:.0} MHz) max_abs_diff={a_max_diff:.6} (worst[{a_worst}]: dsp={} ref={})",
+            a_stats[3], a_s * 1e3, a_wall_ms, out_dsp[a_worst], out_ref[a_worst]
+        );
+        if a_max_diff >= 2e-3 {
+            return Err(format!(
+                "FP16 GQA oracle failed on {label}: max_abs_diff={a_max_diff:.6} >= 2e-3"
+            ).into());
+        }
+
+        rpc.free_rpcmem(q_rpc);
+        rpc.free_rpcmem(k_rpc);
+        rpc.free_rpcmem(v_rpc);
+        rpc.free_rpcmem(out_rpc);
+        rpc.free_rpcmem(kv_hf_rpc);
+    }
+
+    let q3_cases: &[(usize, usize, &str)] = &[
+        (1024, 1536, "e2b-1536"),
+        (1024, 2048, "blk64-2048"),
+        (10240, 2560, "e4b-gate-2560"),
+        (1536, 6144, "e2b-down-6144"),
+        (512, 9216, "qwen35-4b-9216"),
+        (2560, 10240, "e4b-down-10240"),
+        (1536, 12288, "e2b-double-12288"),
+    ];
+    for &(q3_rows, q3_cols, q3_label) in q3_cases {
+        let q3_hi1_off = q3_g32_hi1_offset(q3_rows, q3_cols);
+        let q3_sc_off = q3_g32_scales_offset(q3_rows, q3_cols);
+        let q3_total = q3_g32_total_bytes(q3_rows, q3_cols);
+
+        let mut w_q3 = vec![0.0f32; q3_rows * q3_cols];
+        for i in 0..w_q3.len() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            w_q3[i] = v * 0.08;
+        }
+        let mat_q3 = quantize_matrix_q3_g32(&w_q3, q3_rows, q3_cols);
+        drop(w_q3);
+
+        let max_b = 32usize;
+        let mut xs_q3 = vec![0.0f32; max_b * q3_cols];
+        let mut refs_q3 = vec![0.0f32; 4 * q3_rows];
+        let mut xq_q3 = vec![0i8; q3_cols];
+        let mut xsc_q3 = vec![0.0f32; q3_cols / 32];
+        let mut xsum_q3 = vec![0i32; q3_cols / 32];
+        for t in 0..4 {
+            for i in 0..q3_cols {
+                xs_q3[t * q3_cols + i] = ((i as f32 * (0.13 + 0.04 * t as f32) + t as f32 * 0.7).sin()) * 0.65;
+            }
+            let xt = &xs_q3[t * q3_cols..(t + 1) * q3_cols];
+            quantize_act_q8_g32(xt, &mut xq_q3, &mut xsc_q3, &mut xsum_q3);
+            q3_g32_gemv_pool(
+                &pool,
+                &mat_q3,
+                q3_rows,
+                q3_cols,
+                &xq_q3,
+                &xsc_q3,
+                &xsum_q3,
+                &mut refs_q3[t * q3_rows..(t + 1) * q3_rows],
+            );
+        }
+        for t in 4..max_b {
+            let src_t = t & 3;
+            let (left, right) = xs_q3.split_at_mut(t * q3_cols);
+            right[..q3_cols].copy_from_slice(&left[src_t * q3_cols..(src_t + 1) * q3_cols]);
+        }
+
+        let mat_q3_rpc = rpc.alloc_rpcmem(q3_total)?;
+        let x_q3_rpc = rpc.alloc_rpcmem(max_b * q3_cols * 4)?;
+        let y_q3_rpc = rpc.alloc_rpcmem(max_b * q3_rows * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mat_q3.as_ptr(), mat_q3_rpc, q3_total);
+            std::ptr::copy_nonoverlapping(xs_q3.as_ptr() as *const u8, x_q3_rpc, max_b * q3_cols * 4);
+        }
+
+        for &qb in &[1usize, 2usize, 3usize, 4usize, 32usize] {
+            let sentinel = 98765.25f32;
+            if qb <= 4 {
+                unsafe {
+                    let y_all = std::slice::from_raw_parts_mut(y_q3_rpc as *mut f32, 4 * q3_rows);
+                    y_all.fill(sentinel);
+                }
+            }
+            let q3_warm = [
+                q3_rows as u32,
+                q3_cols as u32,
+                q3_hi1_off as u32,
+                q3_sc_off as u32,
+                qb as u32,
+                2u32,
+                0u32,
+            ];
+            let bench_iters = if qb == 1 { 20u32 } else if qb <= 4 { 10u32 } else { 5u32 };
+            let q3_run = [
+                q3_rows as u32,
+                q3_cols as u32,
+                q3_hi1_off as u32,
+                q3_sc_off as u32,
+                qb as u32,
+                bench_iters,
+                0u32,
+            ];
+            let mut q3_stats = [0u64; 4];
+            let mut q3_args = [
+                RemoteArg { buf: RemoteBuf { pv: mat_q3_rpc.cast(), n_len: q3_total } },
+                RemoteArg { buf: RemoteBuf { pv: x_q3_rpc.cast(), n_len: qb * q3_cols * 4 } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: q3_warm.as_ptr() as *mut c_void,
+                        n_len: std::mem::size_of_val(&q3_warm),
+                    },
+                },
+                RemoteArg { buf: RemoteBuf { pv: y_q3_rpc.cast(), n_len: qb * q3_rows * 4 } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: q3_stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&q3_stats),
+                    },
+                },
+            ];
+            rpc.invoke(handle, 19, 3, 2, &mut q3_args)?;
+
+            q3_args[2].buf.pv = q3_run.as_ptr() as *mut c_void;
+            let t_q3 = Instant::now();
+            rpc.invoke(handle, 19, 3, 2, &mut q3_args)?;
+            let wall_ms = t_q3.elapsed().as_secs_f64() * 1e3 / bench_iters as f64;
+            let dsp_s = (q3_stats[1] as f64 / UTIMER_HZ) / bench_iters as f64;
+            let gbps = (q3_stats[2] as f64 / bench_iters as f64) / dsp_s / 1e9;
+            let gops = (2.0 * (q3_rows as f64) * (q3_cols as f64) * (qb as f64)) / dsp_s / 1e9;
+            let mhz = if q3_stats[1] > 0 {
+                (q3_stats[0] as f64 / (q3_stats[1] as f64 / UTIMER_HZ)) / 1e6
+            } else {
+                0.0
+            };
+
+            let y_all = unsafe { std::slice::from_raw_parts(y_q3_rpc as *const f32, max_b * q3_rows) };
+            let mut max_diff = 0.0f32;
+            let mut worst_t = 0usize;
+            let mut worst_r = 0usize;
+            for t in 0..qb {
+                let ref_slice = &refs_q3[(t & 3) * q3_rows..((t & 3) + 1) * q3_rows];
+                for r in 0..q3_rows {
+                    let d = (y_all[t * q3_rows + r] - ref_slice[r]).abs();
+                    if d > max_diff {
+                        max_diff = d;
+                        worst_t = t;
+                        worst_r = r;
+                    }
+                }
+            }
+            if qb <= 4 {
+                for idx in qb * q3_rows..4 * q3_rows {
+                    if y_all[idx] != sentinel {
+                        return Err(format!(
+                            "Q3_G32 OOB write detected on {q3_label} B={qb} at idx={idx}: got {}",
+                            y_all[idx]
+                        )
+                        .into());
+                    }
+                }
+            }
+            println!(
+                "DSP 4-HVX Q3_G32 [{q3_label}] B={qb:<2} [{q3_rows}x{q3_cols}]: {:.3} ms (wall {:.3} ms) -> {gbps:.2} GB/s, {gops:.1} GOPS (~{mhz:.0} MHz) max_abs_diff={max_diff:.6} (worst[t={worst_t},r={worst_r}]: dsp={} ref={})",
+                dsp_s * 1e3,
+                wall_ms,
+                y_all[worst_t * q3_rows + worst_r],
+                refs_q3[(worst_t & 3) * q3_rows + worst_r]
+            );
+            let q3_tol = 5e-4f32 * ((q3_cols as f32 / 2560.0).sqrt()).max(1.0);
+            if max_diff >= q3_tol {
+                return Err(format!(
+                    "Q3_G32 oracle failed on {q3_label} B={qb}: max_abs_diff={max_diff:.6} >= {q3_tol:.6}"
+                )
+                .into());
+            }
+        }
+
+        rpc.free_rpcmem(mat_q3_rpc);
+        rpc.free_rpcmem(x_q3_rpc);
+        rpc.free_rpcmem(y_q3_rpc);
+    }
+
+    rpc.free_rpcmem(mat_rpc);
+    rpc.free_rpcmem(x_rpc);
+    rpc.free_rpcmem(y_rpc);
+    }
+
+    println!("\n=== Method 22: Pure-HVX FWHT (B=64 / B=128) Oracle & Benchmark ===");
+    for &(cols_h, had_log2, batch_h) in &[
+        (2048usize, 6u32, 1usize),
+        (2048usize, 7u32, 1usize),
+        (2560usize, 6u32, 1usize),
+        (2560usize, 7u32, 1usize),
+        (10240usize, 6u32, 1usize),
+        (10240usize, 7u32, 1usize),
+        (2560usize, 6u32, 4usize),
+        (2560usize, 7u32, 4usize),
+    ] {
+        let n_el = batch_h * cols_h;
+        let x_h: Vec<f32> = (0..n_el)
+            .map(|i| ((i as f32 * 0.19 + 0.3).sin()) * 1.3 + ((i as f32 * 0.07).cos()) * 0.4)
+            .collect();
+        let mut y_ref_h = x_h.clone();
+        for t in 0..batch_h {
+            fwht_inplace(&mut y_ref_h[t * cols_h..(t + 1) * cols_h], had_log2);
+        }
+
+        let x_h_rpc = rpc.alloc_rpcmem(n_el * 4)?;
+        let y_h_rpc = rpc.alloc_rpcmem(n_el * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(x_h.as_ptr() as *const u8, x_h_rpc, n_el * 4);
+        }
+        let iters_h = 100u32;
+        let warm_p = [cols_h as u32, had_log2, batch_h as u32, 5u32];
+        let run_p = [cols_h as u32, had_log2, batch_h as u32, iters_h];
+        let mut h_stats = [0u64; 4];
+        let mut h_args = [
+            RemoteArg { buf: RemoteBuf { pv: x_h_rpc.cast(), n_len: n_el * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: warm_p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&warm_p) } },
+            RemoteArg { buf: RemoteBuf { pv: y_h_rpc.cast(), n_len: n_el * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: h_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&h_stats) } },
+        ];
+        rpc.invoke(handle, 22, 2, 2, &mut h_args)?;
+        h_args[1].buf.pv = run_p.as_ptr() as *mut c_void;
+        rpc.invoke(handle, 22, 2, 2, &mut h_args)?;
+
+        let y_dsp_h = unsafe { std::slice::from_raw_parts(y_h_rpc as *const f32, n_el) };
+        let mut max_diff = 0.0f32;
+        for i in 0..n_el {
+            let d = (y_dsp_h[i] - y_ref_h[i]).abs();
+            if d > max_diff { max_diff = d; }
+        }
+        let dsp_us = ((h_stats[1] as f64 / UTIMER_HZ) / iters_h as f64) * 1e6;
+        println!(
+            "DSP 4-HVX FWHT B={} [batch={batch_h} x {cols_h:<5}]: {:6.2} us/call  max_abs_diff={max_diff:.2e}",
+            1u32 << had_log2,
+            dsp_us
+        );
+        if max_diff >= 1e-5 {
+            return Err(format!(
+                "FWHT oracle failed for B={} cols={cols_h} batch={batch_h}: max_abs_diff={max_diff:.2e}",
+                1u32 << had_log2
+            ).into());
+        }
+        rpc.free_rpcmem(x_h_rpc);
+        rpc.free_rpcmem(y_h_rpc);
+    }
+
+    println!("\n=== Method 23: Pure-HVX Q2_G32 / Q2_G64 Trunk GEMV & GEMM + FWHT Oracle & Benchmark ===");
+    let q2_shapes: &[(&str, bool, usize, usize, u32, &[usize])] = &[
+        ("Q2_G32_512_odd_h6",  false,   513,   512, 6, &[1, 2, 3, 4, 8]),
+        ("Q2_G32_1536_odd_h7", false,  1027,  1536, 7, &[1, 2, 3, 4, 8]),
+        ("Q2_G32_E4B_gate_h0", false, 10240,  2560, 0, &[1]),
+        ("Q2_G32_E4B_gate_h6", false, 10240,  2560, 6, &[1, 4, 8]),
+        ("Q2_G32_E4B_down_h7", false,  2560, 10240, 7, &[1, 4]),
+        ("Q2_G64_512_odd_h6",  true,    513,   512, 6, &[1, 2, 3, 4, 8]),
+        ("Q2_G64_1536_odd_h7", true,   1027,  1536, 7, &[1, 2, 3, 4, 8]),
+        ("Q2_G64_4096_al_h6",  true,   2048,  4096, 6, &[1, 4, 8]),
+        ("Q2_G64_E4B_gate_h0", true,  10240,  2560, 0, &[1]),
+        ("Q2_G64_E4B_gate_h6", true,  10240,  2560, 6, &[1, 2, 3, 4, 8]),
+        ("Q2_G64_E4B_down_h7", true,   2560, 10240, 7, &[1, 4]),
+        ("Q2_G64_Q35_down_h6", true,   2560,  9216, 6, &[1, 4]),
+    ];
+    for &(label, is_g64, q2_rows, q2_cols, had_log2, batches) in q2_shapes {
+        let mut w_q2 = vec![0.0f32; q2_rows * q2_cols];
+        for i in 0..w_q2.len() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            w_q2[i] = v * 0.1;
+        }
+        let (mat_q2, sc_off_q2, total_q2) = if is_g64 {
+            (
+                quantize_matrix_q2_g64(&w_q2, q2_rows, q2_cols),
+                q2_g64_scales_offset(q2_rows, q2_cols),
+                q2_g64_total_bytes(q2_rows, q2_cols),
+            )
+        } else {
+            (
+                quantize_matrix_q2_g32(&w_q2, q2_rows, q2_cols),
+                q2_g32_scales_offset(q2_rows, q2_cols),
+                q2_g32_total_bytes(q2_rows, q2_cols),
+            )
+        };
+        drop(w_q2);
+
+        let max_b = batches.iter().copied().max().unwrap_or(1).max(4);
+        let mut xs_q2 = vec![0.0f32; max_b * q2_cols];
+        let mut refs_q2 = vec![0.0f32; 4 * q2_rows];
+        let mut xq_t = vec![0i8; q2_cols];
+        let mut xsc_t = vec![0.0f32; q2_cols / 32];
+        let mut xsum_t = vec![0i32; q2_cols / 32];
+        for t in 0..4usize {
+            let x_slice: Vec<f32> = (0..q2_cols)
+                .map(|i| ((i as f32 * (0.11 + 0.03 * t as f32) + t as f32).sin()) * 0.7)
+                .collect();
+            for b_slot in (t..max_b).step_by(4) {
+                xs_q2[b_slot * q2_cols..(b_slot + 1) * q2_cols].copy_from_slice(&x_slice);
+            }
+            let mut x_rot = x_slice;
+            if had_log2 != 0 {
+                fwht_inplace(&mut x_rot, had_log2);
+            }
+            quantize_act_q8_g32(&x_rot, &mut xq_t, &mut xsc_t, &mut xsum_t);
+            let out_ref = &mut refs_q2[t * q2_rows..(t + 1) * q2_rows];
+            if is_g64 {
+                q2_g64_gemv_pool(&pool, &mat_q2, q2_rows, q2_cols, &xq_t, &xsc_t, &xsum_t, out_ref);
+            } else {
+                q2_g32_gemv_pool(&pool, &mat_q2, q2_rows, q2_cols, &xq_t, &xsc_t, &xsum_t, out_ref);
+            }
+        }
+
+        let mat_q2_rpc = rpc.alloc_rpcmem(total_q2)?;
+        let x_q2_rpc = rpc.alloc_rpcmem(max_b * q2_cols * 4)?;
+        let y_q2_rpc = rpc.alloc_rpcmem(max_b * q2_rows * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mat_q2.as_ptr(), mat_q2_rpc, total_q2);
+            std::ptr::copy_nonoverlapping(xs_q2.as_ptr() as *const u8, x_q2_rpc, max_b * q2_cols * 4);
+        }
+
+        let sentinel = 1337.25f32;
+        for &qb in batches {
+            unsafe {
+                let y_mut = std::slice::from_raw_parts_mut(y_q2_rpc as *mut f32, max_b * q2_rows);
+                y_mut.fill(sentinel);
+            }
+            let bench_iters = if q2_rows >= 2560 && qb == 1 { 20u32 } else { 5u32 };
+            let q2_warm = [
+                q2_rows as u32,
+                q2_cols as u32,
+                sc_off_q2 as u32,
+                is_g64 as u32,
+                had_log2,
+                qb as u32,
+                2u32,
+                0u32,
+            ];
+            let q2_run = [
+                q2_rows as u32,
+                q2_cols as u32,
+                sc_off_q2 as u32,
+                is_g64 as u32,
+                had_log2,
+                qb as u32,
+                bench_iters,
+                0u32,
+            ];
+            let mut q2_stats = [0u64; 4];
+            let mut q2_args = [
+                RemoteArg { buf: RemoteBuf { pv: mat_q2_rpc.cast(), n_len: total_q2 } },
+                RemoteArg { buf: RemoteBuf { pv: x_q2_rpc.cast(), n_len: qb * q2_cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: q2_warm.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&q2_warm) } },
+                RemoteArg { buf: RemoteBuf { pv: y_q2_rpc.cast(), n_len: qb * q2_rows * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: q2_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&q2_stats) } },
+            ];
+            rpc.invoke(handle, 23, 3, 2, &mut q2_args)?;
+            q2_args[2].buf.pv = q2_run.as_ptr() as *mut c_void;
+            let t_q2 = Instant::now();
+            rpc.invoke(handle, 23, 3, 2, &mut q2_args)?;
+            let wall_ms = t_q2.elapsed().as_secs_f64() * 1e3 / bench_iters as f64;
+            let dsp_s = (q2_stats[1] as f64 / UTIMER_HZ) / bench_iters as f64;
+            let gbps = (q2_stats[2] as f64 / bench_iters as f64) / dsp_s / 1e9;
+            let gops = (2.0 * (q2_rows as f64) * (q2_cols as f64) * (qb as f64)) / dsp_s / 1e9;
+
+            let y_all = unsafe { std::slice::from_raw_parts(y_q2_rpc as *const f32, max_b * q2_rows) };
+            let mut max_diff = 0.0f32;
+            let mut worst_t = 0usize;
+            let mut worst_r = 0usize;
+            for t in 0..qb {
+                let ref_slice = &refs_q2[(t & 3) * q2_rows..((t & 3) + 1) * q2_rows];
+                for r in 0..q2_rows {
+                    let d = (y_all[t * q2_rows + r] - ref_slice[r]).abs();
+                    if d > max_diff {
+                        max_diff = d;
+                        worst_t = t;
+                        worst_r = r;
+                    }
+                }
+            }
+            if qb <= 4 {
+                for idx in qb * q2_rows..4 * q2_rows {
+                    if y_all[idx] != sentinel {
+                        return Err(format!(
+                            "Q2 OOB write detected on {label} B={qb} at idx={idx}: got {}",
+                            y_all[idx]
+                        ).into());
+                    }
+                }
+            }
+            println!(
+                "DSP 4-HVX [{label:<19}] B={qb:<2} [{q2_rows:>5}x{q2_cols:<5}]: {:.3} ms (wall {:.3} ms) -> {gbps:5.2} GB/s, {gops:6.1} GOPS  max_abs_diff={max_diff:.6} (worst[t={worst_t},r={worst_r}]: dsp={:.5} ref={:.5})",
+                dsp_s * 1e3,
+                wall_ms,
+                y_all[worst_t * q2_rows + worst_r],
+                refs_q2[(worst_t & 3) * q2_rows + worst_r]
+            );
+            let q2_tol = 1.5e-3f32 * ((q2_cols as f32 / 2560.0).sqrt()).max(1.0);
+            if max_diff >= q2_tol {
+                return Err(format!(
+                    "Q2 oracle failed on {label} B={qb}: max_abs_diff={max_diff:.6} >= {q2_tol:.6}"
+                ).into());
+            }
+        }
+        rpc.free_rpcmem(mat_q2_rpc);
+        rpc.free_rpcmem(x_q2_rpc);
+        rpc.free_rpcmem(y_q2_rpc);
+    }
+
+    println!("\n=== Method 24: Fused Q2 Gate+Up+GLU+FWHT+Quant+Down Oracle & Benchmark ===");
+    let glu_cases: &[(&str, bool, bool, usize, usize, u32, u32)] = &[
+        ("Q2_G32_GeGLU_h6",  false, false,  2048, 1024, 6, 6),
+        ("Q2_G32_SwiGLU_h7", false, true,   2048, 1024, 7, 7),
+        ("Q2_G64_GeGLU_h6",  true,  false,  2048, 1024, 6, 6),
+        ("Q2_G64_SwiGLU_h7", true,  true,   2048, 1024, 7, 7),
+        ("Q2_G64_E4B_GeGLU", true,  false, 10240, 2560, 6, 7),
+    ];
+    for &(label, is_g64, is_silu, inter, hs, gu_had, dn_had) in glu_cases {
+        let mk_w = |r: usize, c: usize, seed: usize| -> Vec<f32> {
+            (0..r * c)
+                .map(|i| {
+                    let v = ((i.wrapping_add(seed).wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+                    v * 0.1
+                })
+                .collect()
+        };
+        let wg_f = mk_w(inter, hs, 17);
+        let wu_f = mk_w(inter, hs, 53);
+        let wd_f = mk_w(hs, inter, 97);
+        let (mg, mu, md, g_sc, u_sc, d_sc) = if is_g64 {
+            (
+                quantize_matrix_q2_g64(&wg_f, inter, hs),
+                quantize_matrix_q2_g64(&wu_f, inter, hs),
+                quantize_matrix_q2_g64(&wd_f, hs, inter),
+                q2_g64_scales_offset(inter, hs),
+                q2_g64_scales_offset(inter, hs),
+                q2_g64_scales_offset(hs, inter),
+            )
+        } else {
+            (
+                quantize_matrix_q2_g32(&wg_f, inter, hs),
+                quantize_matrix_q2_g32(&wu_f, inter, hs),
+                quantize_matrix_q2_g32(&wd_f, hs, inter),
+                q2_g32_scales_offset(inter, hs),
+                q2_g32_scales_offset(inter, hs),
+                q2_g32_scales_offset(hs, inter),
+            )
+        };
+        let x_in: Vec<f32> = (0..hs).map(|i| ((i as f32 * 0.13).sin()) * 0.7).collect();
+        let mut x_rot = x_in.clone();
+        if gu_had != 0 { fwht_inplace(&mut x_rot, gu_had); }
+        let mut xq_h = vec![0i8; hs];
+        let mut xsc_h = vec![0.0f32; hs / 32];
+        let mut xsum_h = vec![0i32; hs / 32];
+        quantize_act_q8_g32(&x_rot, &mut xq_h, &mut xsc_h, &mut xsum_h);
+        let mut gate_ref = vec![0.0f32; inter];
+        let mut up_ref = vec![0.0f32; inter];
+        if is_g64 {
+            q2_g64_gemv_pool(&pool, &mg, inter, hs, &xq_h, &xsc_h, &xsum_h, &mut gate_ref);
+            q2_g64_gemv_pool(&pool, &mu, inter, hs, &xq_h, &xsc_h, &xsum_h, &mut up_ref);
+        } else {
+            q2_g32_gemv_pool(&pool, &mg, inter, hs, &xq_h, &xsc_h, &xsum_h, &mut gate_ref);
+            q2_g32_gemv_pool(&pool, &mu, inter, hs, &xq_h, &xsc_h, &xsum_h, &mut up_ref);
+        }
+        let mut act_ref = vec![0.0f32; inter];
+        for i in 0..inter {
+            let g = gate_ref[i];
+            let a = if is_silu {
+                g / (1.0 + (-g).exp())
+            } else {
+                const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+                0.5 * g * (1.0 + (SQRT_2_OVER_PI * (g + 0.044715 * g * g * g)).tanh())
+            };
+            act_ref[i] = a * up_ref[i];
+        }
+        if dn_had != 0 { fwht_inplace(&mut act_ref, dn_had); }
+        let mut aq = vec![0i8; inter];
+        let mut asc = vec![0.0f32; inter / 32];
+        let mut asum = vec![0i32; inter / 32];
+        quantize_act_q8_g32(&act_ref, &mut aq, &mut asc, &mut asum);
+        let mut y_ref_g = vec![0.0f32; hs];
+        if is_g64 {
+            q2_g64_gemv_pool(&pool, &md, hs, inter, &aq, &asc, &asum, &mut y_ref_g);
+        } else {
+            q2_g32_gemv_pool(&pool, &md, hs, inter, &aq, &asc, &asum, &mut y_ref_g);
+        }
+
+        let g_rpc = rpc.alloc_rpcmem(mg.len())?;
+        let u_rpc = rpc.alloc_rpcmem(mu.len())?;
+        let d_rpc = rpc.alloc_rpcmem(md.len())?;
+        let x_rpc_g = rpc.alloc_rpcmem(hs * 4)?;
+        let y_rpc_g = rpc.alloc_rpcmem(hs * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mg.as_ptr(), g_rpc, mg.len());
+            std::ptr::copy_nonoverlapping(mu.as_ptr(), u_rpc, mu.len());
+            std::ptr::copy_nonoverlapping(md.as_ptr(), d_rpc, md.len());
+            std::ptr::copy_nonoverlapping(x_in.as_ptr() as *const u8, x_rpc_g, hs * 4);
+        }
+        let iters_g = if inter >= 10240 { 10u32 } else { 5u32 };
+        let warm_g = [inter as u32, hs as u32, g_sc as u32, u_sc as u32, d_sc as u32, is_g64 as u32, is_silu as u32, gu_had, dn_had, 2u32];
+        let run_g = [inter as u32, hs as u32, g_sc as u32, u_sc as u32, d_sc as u32, is_g64 as u32, is_silu as u32, gu_had, dn_had, iters_g];
+        let mut g_stats = [0u64; 4];
+        let mut g_args = [
+            RemoteArg { buf: RemoteBuf { pv: g_rpc.cast(), n_len: mg.len() } },
+            RemoteArg { buf: RemoteBuf { pv: u_rpc.cast(), n_len: mu.len() } },
+            RemoteArg { buf: RemoteBuf { pv: d_rpc.cast(), n_len: md.len() } },
+            RemoteArg { buf: RemoteBuf { pv: x_rpc_g.cast(), n_len: hs * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: warm_g.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&warm_g) } },
+            RemoteArg { buf: RemoteBuf { pv: y_rpc_g.cast(), n_len: hs * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: g_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&g_stats) } },
+        ];
+        rpc.invoke(handle, 24, 5, 2, &mut g_args)?;
+        g_args[4].buf.pv = run_g.as_ptr() as *mut c_void;
+        rpc.invoke(handle, 24, 5, 2, &mut g_args)?;
+
+        let y_dsp_g = unsafe { std::slice::from_raw_parts(y_rpc_g as *const f32, hs) };
+        let mut max_diff = 0.0f32;
+        for i in 0..hs {
+            let d = (y_dsp_g[i] - y_ref_g[i]).abs();
+            if d > max_diff { max_diff = d; }
+        }
+        let dsp_s = (g_stats[1] as f64 / UTIMER_HZ) / iters_g as f64;
+        let gbps = (g_stats[2] as f64 / iters_g as f64) / dsp_s / 1e9;
+        println!(
+            "DSP 4-HVX Fused GLU [{label:<17}] [{hs}->{inter}->{hs}]: {:.3} ms -> {gbps:5.2} GB/s  max_abs_diff={max_diff:.6}",
+            dsp_s * 1e3
+        );
+        if max_diff >= 1.5e-2 {
+            return Err(format!("Fused Q2 GLU oracle failed on {label}: max_abs_diff={max_diff:.6}").into());
+        }
+        rpc.free_rpcmem(g_rpc);
+        rpc.free_rpcmem(u_rpc);
+        rpc.free_rpcmem(d_rpc);
+        rpc.free_rpcmem(x_rpc_g);
+        rpc.free_rpcmem(y_rpc_g);
+    }
+
+    rpc.close(handle);
+    Ok(())
+}

@@ -6,18 +6,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from lib.loader import load_script
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 
-
-def _load_script(name: str, filename: str):
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS_DIR / filename)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-dory2 = _load_script("calibrate_dory2", "calibrate_dory2.py")
-cal = _load_script("calibrate_q4", "calibrate-q4.py")
+dory2 = load_script("calibrate_dory2", SCRIPTS_DIR / "calibrate_dory2.py")
+cal = load_script("calibrate_q4", SCRIPTS_DIR / "calibrate-q4.py")
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 

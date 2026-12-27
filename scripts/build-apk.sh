@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPTS_DIR}/.." && pwd)"
+source "${SCRIPTS_DIR}/lib/cli.sh"
 APP_DIR="${ROOT_DIR}/apps/aegon-bench"
 
 SKIP_NATIVE=0
@@ -102,12 +104,12 @@ fi
 
 DSP_SHA_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so.sha256"
 if [[ -f "${DSP_SHA_SRC}" ]]; then
-  EXPECTED_DSP_SHA="$(awk 'NR==1 { print tolower($1) }' "${DSP_SHA_SRC}")"
+  EXPECTED_DSP_SHA="$(read_sha256_sidecar "${DSP_SHA_SRC}")"
   if [[ ! "${EXPECTED_DSP_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
     echo "ERROR: Malformed SHA-256 sidecar in ${DSP_SHA_SRC}" >&2
     exit 1
   fi
-  ACTUAL_DSP_SHA="$(sha256sum "${DSP_SRC}" | awk '{ print tolower($1) }')"
+  ACTUAL_DSP_SHA="$(sha256_of_file "${DSP_SRC}")"
   if [[ "${ACTUAL_DSP_SHA}" != "${EXPECTED_DSP_SHA}" ]]; then
     echo "ERROR: DSP skeleton SHA-256 mismatch: expected ${EXPECTED_DSP_SHA}, got ${ACTUAL_DSP_SHA}" >&2
     exit 1
@@ -136,10 +138,9 @@ if [[ "${SYNC_ONLY}" -eq 1 ]]; then
 fi
 
 if [[ -z "${ANDROID_HOME:-}" ]]; then
-  if [[ -n "${ANDROID_SDK_ROOT:-}" ]]; then
-    export ANDROID_HOME="${ANDROID_SDK_ROOT}"
-  elif [[ -d "${HOME}/Android/Sdk" ]]; then
-    export ANDROID_HOME="${HOME}/Android/Sdk"
+  RESOLVED_ANDROID_HOME="$(resolve_android_home)"
+  if [[ -n "${RESOLVED_ANDROID_HOME}" ]]; then
+    export ANDROID_HOME="${RESOLVED_ANDROID_HOME}"
   fi
 fi
 

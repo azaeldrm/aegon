@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import struct
 import subprocess
@@ -11,21 +10,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import publish_hf
+
 SCRIPT_PATH = Path(__file__).resolve().parent / "publish-hf.py"
-
-
-def load_publish_hf():
-    spec = importlib.util.spec_from_file_location("publish_hf", SCRIPT_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    import sys
-
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-publish_hf = load_publish_hf()
 
 
 def build_synthetic_aegon(

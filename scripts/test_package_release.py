@@ -6,56 +6,18 @@ import hashlib
 import json
 import os
 import shutil
-import struct
 import subprocess
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
+from lib.test_artifacts import make_elf32_hexagon
+from lib.test_artifacts import make_minimal_elf64 as make_elf64
+
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_SCRIPT = ROOT / "scripts" / "package-release.sh"
 EXPO_DIR = ROOT / "bindings" / "expo-aegon"
-
-
-def make_elf64(
-    *,
-    e_machine: int,
-    e_type: int = 3,
-    p_align: int = 16384,
-    payload: bytes = b"",
-) -> bytes:
-    phoff = 64
-    phentsize = 56
-    phnum = 1
-    header_end = phoff + phentsize * phnum
-    total_size = header_end + len(payload)
-
-    buf = bytearray(total_size)
-    buf[0:4] = b"\x7fELF"
-    buf[4] = 2
-    buf[5] = 1
-    buf[6] = 1
-    struct.pack_into("<HHI", buf, 16, e_type, e_machine, 1)
-    struct.pack_into("<Q", buf, 32, phoff)
-    struct.pack_into("<HHH", buf, 52, 64, phentsize, phnum)
-
-    struct.pack_into("<IIQQQQQQ", buf, phoff, 1, 5, 0, 0, 0, total_size, total_size, p_align)
-    if payload:
-        buf[header_end:] = payload
-    return bytes(buf)
-
-
-def make_elf32_hexagon(*, e_machine: int = 164, e_type: int = 3, payload: bytes = b"") -> bytes:
-    buf = bytearray(64 + len(payload))
-    buf[0:4] = b"\x7fELF"
-    buf[4] = 1
-    buf[5] = 1
-    buf[6] = 1
-    struct.pack_into("<HHI", buf, 16, e_type, e_machine, 1)
-    if payload:
-        buf[64:] = payload
-    return bytes(buf)
 
 
 class PackageReleaseTest(unittest.TestCase):

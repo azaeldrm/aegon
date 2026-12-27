@@ -1,0 +1,1333 @@
+use super::*;
+
+static LIVE_TIERS: OnceLock<Mutex<Vec<Weak<MoeRamTier>>>> = OnceLock::new();
+
+fn registry() -> &'static Mutex<Vec<Weak<MoeRamTier>>> {
+    LIVE_TIERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_tier(tier: &Arc<MoeRamTier>) {
+    let mut guard = registry().lock().unwrap();
+    guard.retain(|w| w.strong_count() > 0);
+    guard.push(Arc::downgrade(tier));
+}
+
+struct PageCacheBacking {
+    file: unix_page_cache::PageCacheFile,
+    locations: Vec<PageCacheEntryLoc>,
+    state: Mutex<PageCacheState>,
+}
+
+struct AnonBacking {
+    num_classes: usize,
+    class_strides: [usize; 2],
+    chunk_mmap_bytes: usize,
+    slots_per_chunk: [usize; 2],
+    max_slots_per_chunk: usize,
+    max_chunks: usize,
+    state: Mutex<RamTierState>,
+}
+
+enum TierBacking {
+    Anon(AnonBacking),
+    PageCache(PageCacheBacking),
+}
+
+fn trim_target_pct(level: i32) -> u64 {
+    if level >= TRIM_LEVEL_BACKGROUND {
+        100
+    } else if level >= TRIM_LEVEL_UI_HIDDEN {
+        75
+    } else if level >= TRIM_LEVEL_RUNNING_CRITICAL {
+        50
+    } else if level >= TRIM_LEVEL_MODERATE {
+        25
+    } else {
+        0
+    }
+}
+
+pub fn trim_all_ram_tiers(level: i32) -> u64 {
+    if level < TRIM_LEVEL_MODERATE {
+        return 0;
+    }
+    let live: Vec<Arc<MoeRamTier>> = {
+        let mut guard = registry().lock().unwrap();
+        let mut out = Vec::with_capacity(guard.len());
+        guard.retain(|w| {
+            if let Some(arc) = w.upgrade() {
+                out.push(arc);
+                true
+            } else {
+                false
+            }
+        });
+        out
+    };
+    let mut total_freed = 0u64;
+    for tier in live {
+        total_freed = total_freed.saturating_add(tier.trim_level(level));
+    }
+    total_freed
+}
+
+pub struct MoeRamTier {
+    cfg: RamTierConfig,
+    mem_reader: Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
+    created_at: Instant,
+    last_check_ms: AtomicU64,
+    backing: TierBacking,
+}
+
+impl MoeRamTier {
+    pub fn from_env(
+        num_layers: usize,
+        num_experts: usize,
+        slot_stride: usize,
+        experts_not_in_t1: usize,
+        direct_io_active: bool,
+    ) -> Option<Arc<Self>> {
+        Self::from_mode(
+            num_layers,
+            num_experts,
+            slot_stride,
+            experts_not_in_t1,
+            direct_io_active,
+            ram_tier_mode_from_env(),
+        )
+    }
+
+    pub fn from_env_two_class(
+        num_layers: usize,
+        num_experts: usize,
+        slot_strides: [usize; 2],
+        experts_not_in_t1: [usize; 2],
+        direct_io_active: bool,
+    ) -> Option<Arc<Self>> {
+        Self::from_mode_two_class(
+            num_layers,
+            num_experts,
+            slot_strides,
+            experts_not_in_t1,
+            direct_io_active,
+            ram_tier_mode_from_env(),
+        )
+    }
+
+    pub fn from_env_page_cache(
+        num_layers: usize,
+        num_experts: usize,
+        spec: PageCacheSpec,
+        remaining_bytes: u64,
+    ) -> Option<Arc<Self>> {
+        Self::from_mode_page_cache(
+            num_layers,
+            num_experts,
+            spec,
+            remaining_bytes,
+            ram_tier_mode_from_env(),
+        )
+    }
+
+    pub fn from_mode_page_cache(
+        num_layers: usize,
+        num_experts: usize,
+        spec: PageCacheSpec,
+        remaining_bytes: u64,
+        mode: RamTierMode,
+    ) -> Option<Arc<Self>> {
+        Self::from_mode_page_cache_with_status(num_layers, num_experts, spec, remaining_bytes, mode)
+            .0
+    }
+
+    pub fn from_mode_page_cache_with_status(
+        num_layers: usize,
+        num_experts: usize,
+        spec: PageCacheSpec,
+        remaining_bytes: u64,
+        mode: RamTierMode,
+    ) -> (Option<Arc<Self>>, MincoreProbeStatus) {
+        if num_layers == 0 || num_experts == 0 || remaining_bytes == 0 {
+            return (None, MincoreProbeStatus::Skipped);
+        }
+        let max_entry = spec
+            .locations
+            .iter()
+            .map(|l| l.padded_len as usize)
+            .max()
+            .unwrap_or(0);
+        if max_entry == 0 {
+            return (None, MincoreProbeStatus::Skipped);
+        }
+        let max_bytes = match mode {
+            RamTierMode::Disabled => return (None, MincoreProbeStatus::Skipped),
+            RamTierMode::Auto => {
+                page_cache_auto_budget_bytes(remaining_bytes, read_system_memory_effective())
+            }
+            RamTierMode::FixedMb(mb) => {
+                let cap = (mb as u64).saturating_mul(1024 * 1024);
+                cap.min(remaining_bytes)
+            }
+        };
+        if max_bytes < max_entry as u64 {
+            return (None, MincoreProbeStatus::Skipped);
+        }
+        let mut cfg = RamTierConfig::new(num_layers, num_experts, max_entry, max_bytes);
+        cfg.reserve_bytes = ram_tier_reserve_bytes_from_env(0);
+        cfg.turn_headroom_margin_bytes = mem_margin_bytes();
+        match Self::new_page_cache(cfg, spec) {
+            Ok(tier) => (Some(tier), MincoreProbeStatus::Ok),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                (None, MincoreProbeStatus::Unsupported)
+            }
+            Err(_) => (None, MincoreProbeStatus::Unsupported),
+        }
+    }
+
+    pub fn from_mode_two_class(
+        num_layers: usize,
+        num_experts: usize,
+        slot_strides: [usize; 2],
+        experts_not_in_t1: [usize; 2],
+        direct_io_active: bool,
+        mode: RamTierMode,
+    ) -> Option<Arc<Self>> {
+        let [s0, s1] = slot_strides;
+        let [r0, r1] = experts_not_in_t1;
+        if s0 == 0 || s1 == 0 || s0 >= s1 {
+            return Self::from_mode(
+                num_layers,
+                num_experts,
+                s0.max(s1),
+                r0.saturating_add(r1),
+                direct_io_active,
+                mode,
+            );
+        }
+        if r0 == 0 && r1 == 0 {
+            return None;
+        }
+        if r0 == 0 {
+            return Self::from_mode(num_layers, num_experts, s1, r1, direct_io_active, mode);
+        }
+        if r1 == 0 {
+            return Self::from_mode(num_layers, num_experts, s0, r0, direct_io_active, mode);
+        }
+        let remaining_bytes = (r0 as u64)
+            .saturating_mul(s0 as u64)
+            .saturating_add((r1 as u64).saturating_mul(s1 as u64));
+        let max_bytes = match mode {
+            RamTierMode::Disabled => return None,
+            RamTierMode::Auto => {
+                if !direct_io_active {
+                    return None;
+                }
+                remaining_bytes
+            }
+            RamTierMode::FixedMb(mb) => {
+                let cap = (mb as u64).saturating_mul(1024 * 1024);
+                cap.min(remaining_bytes)
+            }
+        };
+        let s1_aligned = s1.next_multiple_of(4096) as u64;
+        if max_bytes < s1_aligned {
+            return Self::from_mode(num_layers, num_experts, s0, r0, direct_io_active, mode);
+        }
+        let mut cfg = RamTierConfig::new_two_class(num_layers, num_experts, s0, s1, max_bytes);
+        cfg.chunk_bytes = ram_tier_chunk_bytes_from_env();
+        if max_bytes >= 2 * s1_aligned && max_bytes / (cfg.chunk_bytes as u64) < 2 {
+            cfg.chunk_bytes = ((max_bytes / 2) as usize).max(s1_aligned as usize);
+        } else if (cfg.chunk_bytes as u64) > max_bytes {
+            cfg.chunk_bytes = max_bytes as usize;
+        }
+        cfg.reserve_bytes = ram_tier_reserve_bytes_from_env(cfg.chunk_bytes as u64);
+        cfg.turn_headroom_margin_bytes = mem_margin_bytes();
+        Some(Self::new(cfg))
+    }
+
+    pub fn from_mode(
+        num_layers: usize,
+        num_experts: usize,
+        slot_stride: usize,
+        experts_not_in_t1: usize,
+        direct_io_active: bool,
+        mode: RamTierMode,
+    ) -> Option<Arc<Self>> {
+        if slot_stride == 0 || experts_not_in_t1 == 0 {
+            return None;
+        }
+        let remaining_bytes = (experts_not_in_t1 as u64).saturating_mul(slot_stride as u64);
+        let max_bytes = match mode {
+            RamTierMode::Disabled => return None,
+            RamTierMode::Auto => {
+                if !direct_io_active {
+                    return None;
+                }
+                remaining_bytes
+            }
+            RamTierMode::FixedMb(mb) => {
+                let cap = (mb as u64).saturating_mul(1024 * 1024);
+                cap.min(remaining_bytes)
+            }
+        };
+        if max_bytes < slot_stride as u64 {
+            return None;
+        }
+        let mut cfg = RamTierConfig::new(num_layers, num_experts, slot_stride, max_bytes);
+        cfg.chunk_bytes = ram_tier_chunk_bytes_from_env();
+        if (cfg.chunk_bytes as u64) > max_bytes {
+            cfg.chunk_bytes = max_bytes as usize;
+        }
+        cfg.reserve_bytes = ram_tier_reserve_bytes_from_env(cfg.chunk_bytes as u64);
+        cfg.turn_headroom_margin_bytes = mem_margin_bytes();
+        Some(Self::new(cfg))
+    }
+
+    pub fn new(cfg: RamTierConfig) -> Arc<Self> {
+        Self::with_mem_reader(cfg, Arc::new(read_system_memory_effective))
+    }
+
+    pub fn new_page_cache(cfg: RamTierConfig, spec: PageCacheSpec) -> io::Result<Arc<Self>> {
+        Self::with_page_cache_mem_reader(cfg, spec, Arc::new(read_system_memory_effective))
+    }
+
+    pub fn with_page_cache_mem_reader(
+        cfg: RamTierConfig,
+        spec: PageCacheSpec,
+        mem_reader: Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
+    ) -> io::Result<Arc<Self>> {
+        let total = cfg
+            .num_layers
+            .checked_mul(cfg.num_experts)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expert table overflow"))?;
+        if spec.locations.len() != total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "page-cache locations len mismatch",
+            ));
+        }
+        let file = unix_page_cache::PageCacheFile::open(&spec.path, spec.min_offset, spec.max_end)?;
+        let tier = Arc::new(Self {
+            cfg,
+            mem_reader,
+            created_at: Instant::now(),
+            last_check_ms: AtomicU64::new(0),
+            backing: TierBacking::PageCache(PageCacheBacking {
+                file,
+                locations: spec.locations,
+                state: Mutex::new(PageCacheState::new(total)),
+            }),
+        });
+        if cfg.register_global {
+            register_tier(&tier);
+        }
+        Ok(tier)
+    }
+
+    pub fn with_mem_reader(
+        cfg: RamTierConfig,
+        mem_reader: Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
+    ) -> Arc<Self> {
+        assert!(cfg.slot_stride > 0, "slot_stride must be > 0");
+        let two_class = cfg.small_slot_stride > 0 && cfg.small_slot_stride < cfg.slot_stride;
+        let (num_classes, class_strides, chunk_mmap_bytes, slots_per_chunk, max_chunks) =
+            if two_class {
+                let s0 = cfg.small_slot_stride;
+                let s1 = cfg.slot_stride;
+                let s1_aligned = s1.next_multiple_of(4096);
+                let target = cfg.chunk_bytes.max(s1_aligned);
+                let cap_usize = cfg.max_bytes.min(usize::MAX as u64) as usize;
+                let chunk_mmap_bytes = if cap_usize >= s1_aligned {
+                    (target.min(cap_usize) & !4095).max(s1_aligned)
+                } else {
+                    s1_aligned
+                };
+                let spc0 = (chunk_mmap_bytes / s0).max(1);
+                let spc1 = (chunk_mmap_bytes / s1).max(1);
+                let max_chunks = if cfg.max_bytes < chunk_mmap_bytes as u64 {
+                    0
+                } else {
+                    (cfg.max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
+                };
+                (2usize, [s0, s1], chunk_mmap_bytes, [spc0, spc1], max_chunks)
+            } else {
+                let target_chunk = cfg.chunk_bytes.max(cfg.slot_stride);
+                let max_chunk_by_cap =
+                    (cfg.max_bytes.min(usize::MAX as u64) as usize).max(cfg.slot_stride);
+                let eff_chunk_target = target_chunk.min(max_chunk_by_cap);
+                let spc = (eff_chunk_target / cfg.slot_stride).max(1);
+                let raw_chunk_bytes = spc.saturating_mul(cfg.slot_stride);
+                let chunk_mmap_bytes = raw_chunk_bytes.next_multiple_of(4096);
+                let max_chunks = if cfg.max_bytes < chunk_mmap_bytes as u64 {
+                    0
+                } else {
+                    (cfg.max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
+                };
+                (
+                    1usize,
+                    [cfg.slot_stride, cfg.slot_stride],
+                    chunk_mmap_bytes,
+                    [spc, spc],
+                    max_chunks,
+                )
+            };
+        let max_slots_per_chunk = slots_per_chunk[0].max(slots_per_chunk[1]);
+
+        let tier = Arc::new(Self {
+            cfg,
+            mem_reader,
+            created_at: Instant::now(),
+            last_check_ms: AtomicU64::new(0),
+            backing: TierBacking::Anon(AnonBacking {
+                num_classes,
+                class_strides,
+                chunk_mmap_bytes,
+                slots_per_chunk,
+                max_slots_per_chunk,
+                max_chunks,
+                state: Mutex::new(RamTierState::new(
+                    cfg.num_layers,
+                    cfg.num_experts,
+                    max_chunks,
+                    max_slots_per_chunk,
+                )),
+            }),
+        });
+        if cfg.register_global {
+            register_tier(&tier);
+        }
+        tier
+    }
+
+    #[inline]
+    pub fn is_page_cache(&self) -> bool {
+        matches!(self.backing, TierBacking::PageCache(_))
+    }
+
+    #[inline]
+    pub fn backend_label(&self) -> &'static str {
+        match self.backing {
+            TierBacking::Anon(_) => "anon",
+            TierBacking::PageCache(_) => "pagecache",
+        }
+    }
+
+    #[inline]
+    pub const fn reserve_bytes(&self) -> u64 {
+        self.cfg.reserve_bytes
+    }
+
+    #[inline]
+    pub fn is_two_class(&self) -> bool {
+        match &self.backing {
+            TierBacking::Anon(a) => a.num_classes == 2,
+            TierBacking::PageCache(_) => false,
+        }
+    }
+
+    #[inline]
+    pub const fn slot_stride(&self) -> usize {
+        self.cfg.slot_stride
+    }
+
+    #[inline]
+    pub fn class_strides(&self) -> [usize; 2] {
+        match &self.backing {
+            TierBacking::Anon(a) => a.class_strides,
+            TierBacking::PageCache(_) => [self.cfg.slot_stride, self.cfg.slot_stride],
+        }
+    }
+
+    #[inline]
+    pub fn chunk_bytes(&self) -> usize {
+        match &self.backing {
+            TierBacking::Anon(a) => a.chunk_mmap_bytes,
+            TierBacking::PageCache(_) => self.cfg.chunk_bytes,
+        }
+    }
+
+    #[inline]
+    pub fn slots_per_chunk(&self) -> usize {
+        match &self.backing {
+            TierBacking::Anon(a) => a.slots_per_chunk[0],
+            TierBacking::PageCache(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn slots_per_chunk_for_class(&self, cls: usize) -> usize {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                if cls == 0 {
+                    a.slots_per_chunk[0]
+                } else {
+                    a.slots_per_chunk[1]
+                }
+            }
+            TierBacking::PageCache(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn max_chunks(&self) -> usize {
+        match &self.backing {
+            TierBacking::Anon(a) => a.max_chunks,
+            TierBacking::PageCache(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub const fn max_bytes(&self) -> u64 {
+        self.cfg.max_bytes
+    }
+
+    pub fn chunks_resident_by_class(&self) -> [usize; 2] {
+        match &self.backing {
+            TierBacking::Anon(a) => a.state.lock().unwrap().chunks_by_class,
+            TierBacking::PageCache(_) => [0, 0],
+        }
+    }
+
+    pub fn is_page_in_core(&self, key: ExpertKey) -> bool {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return false;
+        }
+        match &self.backing {
+            TierBacking::Anon(_) => self.contains(key),
+            TierBacking::PageCache(pc) => {
+                let idx = (key.layer as usize) * self.cfg.num_experts + (key.expert as usize);
+                let loc = pc.locations[idx];
+                loc.payload_len > 0 && pc.file.is_resident(loc.file_offset, loc.payload_len as usize)
+            }
+        }
+    }
+
+    pub fn contains(&self, key: ExpertKey) -> bool {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return false;
+        }
+        match &self.backing {
+            TierBacking::Anon(a) => a.state.lock().unwrap().key_index.get(key).is_some(),
+            TierBacking::PageCache(pc) => {
+                let idx = (key.layer as usize) * self.cfg.num_experts + (key.expert as usize);
+                let mut st = pc.state.lock().unwrap();
+                if !st.nodes[idx].present {
+                    return false;
+                }
+                let loc = pc.locations[idx];
+                if pc.file.is_resident(loc.file_offset, loc.payload_len as usize) {
+                    true
+                } else {
+                    st.remove_present(idx, loc.padded_len as u64);
+                    st.kernel_reclaimed += 1;
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn protect_predicted(&self, key: ExpertKey) -> bool {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return false;
+        }
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let mut st = a.state.lock().unwrap();
+                let Some(slot_idx) = st.key_index.get(key) else {
+                    return false;
+                };
+                st.set_pred_protected(
+                    slot_idx,
+                    key.layer as usize,
+                    a.max_slots_per_chunk,
+                    a.slots_per_chunk,
+                )
+            }
+            TierBacking::PageCache(pc) => {
+                let idx = (key.layer as usize) * self.cfg.num_experts + (key.expert as usize);
+                let mut st = pc.state.lock().unwrap();
+                if !st.nodes[idx].present {
+                    return false;
+                }
+                let loc = pc.locations[idx];
+                if !pc.file.is_resident(loc.file_offset, loc.payload_len as usize) {
+                    st.remove_present(idx, loc.padded_len as u64);
+                    st.kernel_reclaimed += 1;
+                    return false;
+                }
+                st.set_pred_protected(idx, key.layer as usize)
+            }
+        }
+    }
+
+    pub fn contains_and_protect(&self, key: ExpertKey) -> bool {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return false;
+        }
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let mut st = a.state.lock().unwrap();
+                let Some(slot_idx) = st.key_index.get(key) else {
+                    return false;
+                };
+                let _ = st.set_pred_protected(
+                    slot_idx,
+                    key.layer as usize,
+                    a.max_slots_per_chunk,
+                    a.slots_per_chunk,
+                );
+                true
+            }
+            TierBacking::PageCache(pc) => {
+                let idx = (key.layer as usize) * self.cfg.num_experts + (key.expert as usize);
+                let mut st = pc.state.lock().unwrap();
+                if !st.nodes[idx].present {
+                    return false;
+                }
+                let loc = pc.locations[idx];
+                if !pc.file.is_resident(loc.file_offset, loc.payload_len as usize) {
+                    st.remove_present(idx, loc.padded_len as u64);
+                    st.kernel_reclaimed += 1;
+                    return false;
+                }
+                let _ = st.set_pred_protected(idx, key.layer as usize);
+                true
+            }
+        }
+    }
+
+    pub fn is_pred_protected(&self, key: ExpertKey) -> bool {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return false;
+        }
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let st = a.state.lock().unwrap();
+                st.key_index
+                    .get(key)
+                    .is_some_and(|s| st.slots[s].protected_for_layer != NONE_IDX)
+            }
+            TierBacking::PageCache(pc) => {
+                let idx = (key.layer as usize) * self.cfg.num_experts + (key.expert as usize);
+                let st = pc.state.lock().unwrap();
+                st.nodes[idx].present && st.nodes[idx].protected_for_layer != NONE_IDX
+            }
+        }
+    }
+
+    pub fn retire_predicted_for_layer(&self, layer: usize) -> usize {
+        let target = layer as u32;
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let mut st = a.state.lock().unwrap();
+                let mut retired = 0usize;
+                let mut i = 0usize;
+                while i < st.pred_protected_slots.len() {
+                    let slot = st.pred_protected_slots[i];
+                    if st.slots[slot].protected_for_layer == target {
+                        st.slots[slot].protected_for_layer = NONE_IDX;
+                        st.pred_protected_slots.swap_remove(i);
+                        if let Some(c) = st.chunks[slot / a.max_slots_per_chunk].as_mut() {
+                            c.protected = c.protected.saturating_sub(1);
+                        }
+                        retired += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                retired
+            }
+            TierBacking::PageCache(pc) => {
+                let mut st = pc.state.lock().unwrap();
+                let mut retired = 0usize;
+                let mut i = 0usize;
+                while i < st.pred_protected_slots.len() {
+                    let idx = st.pred_protected_slots[i];
+                    if st.nodes[idx].protected_for_layer == target {
+                        st.nodes[idx].protected_for_layer = NONE_IDX;
+                        st.pred_protected_slots.swap_remove(i);
+                        retired += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                retired
+            }
+        }
+    }
+
+    pub fn retire_all_predicted(&self) -> usize {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let mut st = a.state.lock().unwrap();
+                let retired = st.pred_protected_slots.len();
+                let slots: Vec<usize> = std::mem::take(&mut st.pred_protected_slots);
+                for slot in slots {
+                    st.slots[slot].protected_for_layer = NONE_IDX;
+                    if let Some(c) = st.chunks[slot / a.max_slots_per_chunk].as_mut() {
+                        c.protected = c.protected.saturating_sub(1);
+                    }
+                }
+                retired
+            }
+            TierBacking::PageCache(pc) => {
+                let mut st = pc.state.lock().unwrap();
+                let retired = st.pred_protected_slots.len();
+                let slots: Vec<usize> = std::mem::take(&mut st.pred_protected_slots);
+                for idx in slots {
+                    st.nodes[idx].protected_for_layer = NONE_IDX;
+                }
+                retired
+            }
+        }
+    }
+
+    pub fn pred_protected_count(&self) -> usize {
+        match &self.backing {
+            TierBacking::Anon(a) => a.state.lock().unwrap().pred_protected_slots.len(),
+            TierBacking::PageCache(pc) => pc.state.lock().unwrap().pred_protected_slots.len(),
+        }
+    }
+
+    pub fn take_into(&self, key: ExpertKey, dst: &mut [u8]) -> Option<usize> {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return None;
+        }
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let mut st = a.state.lock().unwrap();
+                let Some(slot_idx) = st.key_index.get(key) else {
+                    st.misses += 1;
+                    return None;
+                };
+                let payload_len = st.slots[slot_idx].payload_len as usize;
+                if payload_len > dst.len() {
+                    st.misses += 1;
+                    return None;
+                }
+                let src = st.slot_ptr(slot_idx, a.max_slots_per_chunk, a.class_strides);
+                // SAFETY: `src` points to `payload_len` valid bytes in a resident chunk and `dst` is non-overlapping.
+                unsafe { ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), payload_len) };
+
+                st.key_index.remove(key);
+                st.remove_slot(slot_idx, a.max_slots_per_chunk);
+                st.hits += 1;
+                Some(payload_len)
+            }
+            TierBacking::PageCache(pc) => {
+                let idx = (key.layer as usize) * self.cfg.num_experts + (key.expert as usize);
+                let loc = pc.locations[idx];
+                let payload_len = loc.payload_len as usize;
+                {
+                    let mut st = pc.state.lock().unwrap();
+                    if !st.nodes[idx].present || payload_len == 0 || payload_len > dst.len() {
+                        st.misses += 1;
+                        return None;
+                    }
+                    if !pc.file.is_resident(loc.file_offset, payload_len) {
+                        st.remove_present(idx, loc.padded_len as u64);
+                        st.kernel_reclaimed += 1;
+                        st.misses += 1;
+                        return None;
+                    }
+                    st.remove_present(idx, loc.padded_len as u64);
+                }
+                match pc.file.read_into(loc.file_offset, &mut dst[..payload_len]) {
+                    Ok(()) => {
+                        pc.state.lock().unwrap().hits += 1;
+                        Some(payload_len)
+                    }
+                    Err(_) => {
+                        pc.state.lock().unwrap().misses += 1;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    fn demote_page_cache(&self, pc: &PageCacheBacking, key: ExpertKey, freq: u8) -> bool {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return false;
+        }
+        let idx = (key.layer as usize) * self.cfg.num_experts + (key.expert as usize);
+        let loc = pc.locations[idx];
+        let payload_len = loc.payload_len as usize;
+        let padded_len = loc.padded_len as u64;
+        if payload_len == 0 || padded_len == 0 {
+            return false;
+        }
+        if padded_len > self.cfg.max_bytes {
+            pc.file.advise_dontneed(loc.file_offset, loc.padded_len as usize);
+            return false;
+        }
+        if let Some((_, mem_avail)) = (self.mem_reader)()
+            && mem_avail < self.cfg.reserve_bytes
+        {
+            pc.file.advise_dontneed(loc.file_offset, loc.padded_len as usize);
+            return false;
+        }
+        if !pc.file.is_resident(loc.file_offset, payload_len) {
+            return false;
+        }
+        let mut to_evict: Vec<(u64, usize)> = Vec::new();
+        {
+            let mut st = pc.state.lock().unwrap();
+            if st.nodes[idx].present {
+                st.nodes[idx].freq = freq;
+                st.move_to_front(idx);
+                st.demotions += 1;
+                return true;
+            }
+            while st.bytes_resident.saturating_add(padded_len) > self.cfg.max_bytes {
+                let Some(victim) = st.find_lru_victim() else {
+                    break;
+                };
+                let vloc = pc.locations[victim];
+                st.remove_present(victim, vloc.padded_len as u64);
+                st.evictions += 1;
+                to_evict.push((vloc.file_offset, vloc.padded_len as usize));
+            }
+            if st.bytes_resident.saturating_add(padded_len) > self.cfg.max_bytes {
+                drop(st);
+                for (off, len) in to_evict {
+                    pc.file.advise_dontneed(off, len);
+                }
+                pc.file.advise_dontneed(loc.file_offset, loc.padded_len as usize);
+                return false;
+            }
+            st.nodes[idx].freq = freq;
+            st.push_front(idx);
+            st.bytes_resident = st.bytes_resident.saturating_add(padded_len);
+            if st.bytes_resident > st.peak_bytes_resident {
+                st.peak_bytes_resident = st.bytes_resident;
+            }
+            st.demotions += 1;
+        }
+        for (off, len) in to_evict {
+            pc.file.advise_dontneed(off, len);
+        }
+        true
+    }
+
+    pub fn demote(&self, key: ExpertKey, src: &[u8], freq: u8) -> bool {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let mut st = a.state.lock().unwrap();
+                st.demote_locked(
+                    &self.cfg,
+                    a.num_classes,
+                    a.class_strides,
+                    a.chunk_mmap_bytes,
+                    a.max_slots_per_chunk,
+                    a.slots_per_chunk,
+                    self.mem_reader.as_ref(),
+                    key,
+                    src,
+                    freq,
+                )
+            }
+            TierBacking::PageCache(pc) => self.demote_page_cache(pc, key, freq),
+        }
+    }
+
+    pub fn swap_or_demote(
+        &self,
+        old_key: ExpertKey,
+        old_freq: u8,
+        old_len: usize,
+        new_key: ExpertKey,
+        new_len: usize,
+        t1_slot_buf: &mut [u8],
+    ) -> bool {
+        debug_assert_ne!(old_key, new_key);
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let mut st = a.state.lock().unwrap();
+                let new_in_range = (new_key.layer as usize) < self.cfg.num_layers
+                    && (new_key.expert as usize) < self.cfg.num_experts;
+                if new_in_range && let Some(slot_idx) = st.key_index.get(new_key) {
+                    let stored_len = st.slots[slot_idx].payload_len as usize;
+                    let stored_cls = st.slots[slot_idx].class as usize;
+                    if stored_len <= t1_slot_buf.len()
+                        && old_len <= self.cfg.slot_stride
+                        && old_len <= t1_slot_buf.len()
+                        && (new_len == 0 || stored_len == new_len)
+                    {
+                        let old_in_range = (old_key.layer as usize) < self.cfg.num_layers
+                            && (old_key.expert as usize) < self.cfg.num_experts;
+                        let old_cls_opt = if old_in_range && old_len > 0 {
+                            class_for_len(old_len, a.num_classes, a.class_strides)
+                        } else {
+                            None
+                        };
+
+                        if old_cls_opt == Some(stored_cls) {
+                            let t2_ptr =
+                                st.slot_ptr(slot_idx, a.max_slots_per_chunk, a.class_strides);
+                            let common = old_len.min(stored_len);
+                            let mut tmp = [0u8; 4096];
+                            let mut off = 0usize;
+                            while off < common {
+                                let n = (common - off).min(tmp.len());
+                                // SAFETY: `t1_slot_buf` and `t2_ptr` are distinct buffers with at least `common` bytes.
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        t1_slot_buf.as_ptr().add(off),
+                                        tmp.as_mut_ptr(),
+                                        n,
+                                    );
+                                    ptr::copy_nonoverlapping(
+                                        t2_ptr.add(off),
+                                        t1_slot_buf.as_mut_ptr().add(off),
+                                        n,
+                                    );
+                                    ptr::copy_nonoverlapping(tmp.as_ptr(), t2_ptr.add(off), n);
+                                }
+                                off += n;
+                            }
+                            if stored_len > common {
+                                // SAFETY: `t2_ptr` holds `stored_len` bytes and `t1_slot_buf` fits `stored_len`.
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        t2_ptr.add(common),
+                                        t1_slot_buf.as_mut_ptr().add(common),
+                                        stored_len - common,
+                                    );
+                                }
+                            } else if old_len > common {
+                                // SAFETY: `t1_slot_buf` holds `old_len` bytes and `t2_ptr` fits `old_len`.
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        t1_slot_buf.as_ptr().add(common),
+                                        t2_ptr.add(common),
+                                        old_len - common,
+                                    );
+                                }
+                            }
+
+                            st.key_index.remove(new_key);
+                            st.clear_pred_protected(slot_idx, a.max_slots_per_chunk);
+                            if let Some(dup) = st.key_index.get(old_key) {
+                                st.key_index.remove(old_key);
+                                st.remove_slot(dup, a.max_slots_per_chunk);
+                            }
+                            st.slots[slot_idx].key = old_key;
+                            st.slots[slot_idx].payload_len = old_len as u32;
+                            st.slots[slot_idx].freq = old_freq;
+                            st.key_index.insert(old_key, slot_idx);
+                            st.move_to_front_lru(slot_idx);
+                            st.touch_seq = st.touch_seq.wrapping_add(1);
+                            let seq = st.touch_seq;
+                            if let Some(c) = st.chunks[slot_idx / a.max_slots_per_chunk].as_mut() {
+                                c.last_touch_seq = seq;
+                            }
+                            st.demotions += 1;
+                            st.hits += 1;
+                            return true;
+                        } else if let Some(old_cls) = old_cls_opt {
+                            if let Some(dup) = st.key_index.get(old_key) {
+                                st.key_index.remove(old_key);
+                                st.remove_slot(dup, a.max_slots_per_chunk);
+                            }
+                            if let Some(dst_slot) = st.pop_free(old_cls) {
+                                let dst_ptr =
+                                    st.slot_ptr(dst_slot, a.max_slots_per_chunk, a.class_strides);
+                                let src_ptr =
+                                    st.slot_ptr(slot_idx, a.max_slots_per_chunk, a.class_strides);
+                                // SAFETY: `dst_ptr`, `src_ptr`, and `t1_slot_buf` are disjoint valid buffers.
+                                unsafe {
+                                    ptr::copy_nonoverlapping(t1_slot_buf.as_ptr(), dst_ptr, old_len);
+                                    ptr::copy_nonoverlapping(
+                                        src_ptr,
+                                        t1_slot_buf.as_mut_ptr(),
+                                        stored_len,
+                                    );
+                                }
+                                st.key_index.remove(new_key);
+                                st.remove_slot(slot_idx, a.max_slots_per_chunk);
+
+                                st.slots[dst_slot].key = old_key;
+                                st.slots[dst_slot].payload_len = old_len as u32;
+                                st.slots[dst_slot].freq = old_freq;
+                                st.key_index.insert(old_key, dst_slot);
+                                st.push_front(T2SlotState::Occupied, old_cls, dst_slot);
+                                st.touch_seq = st.touch_seq.wrapping_add(1);
+                                let seq = st.touch_seq;
+                                if let Some(c) =
+                                    st.chunks[dst_slot / a.max_slots_per_chunk].as_mut()
+                                {
+                                    c.occupied += 1;
+                                    c.last_touch_seq = seq;
+                                }
+                                st.demotions += 1;
+                                st.hits += 1;
+                                return true;
+                            }
+                            let old_bytes = t1_slot_buf[..old_len].to_vec();
+                            let src_ptr =
+                                st.slot_ptr(slot_idx, a.max_slots_per_chunk, a.class_strides);
+                            // SAFETY: `src_ptr` holds `stored_len` bytes and `t1_slot_buf` fits `stored_len`.
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    src_ptr,
+                                    t1_slot_buf.as_mut_ptr(),
+                                    stored_len,
+                                );
+                            }
+                            st.key_index.remove(new_key);
+                            st.remove_slot(slot_idx, a.max_slots_per_chunk);
+                            st.demote_locked(
+                                &self.cfg,
+                                a.num_classes,
+                                a.class_strides,
+                                a.chunk_mmap_bytes,
+                                a.max_slots_per_chunk,
+                                a.slots_per_chunk,
+                                self.mem_reader.as_ref(),
+                                old_key,
+                                &old_bytes,
+                                old_freq,
+                            );
+                            st.hits += 1;
+                            return true;
+                        } else {
+                            let src_ptr =
+                                st.slot_ptr(slot_idx, a.max_slots_per_chunk, a.class_strides);
+                            // SAFETY: `src_ptr` holds `stored_len` bytes and `t1_slot_buf` fits `stored_len`.
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    src_ptr,
+                                    t1_slot_buf.as_mut_ptr(),
+                                    stored_len,
+                                );
+                            }
+                            st.key_index.remove(new_key);
+                            st.remove_slot(slot_idx, a.max_slots_per_chunk);
+                            st.hits += 1;
+                            return true;
+                        }
+                    }
+                }
+
+                st.misses += 1;
+                if old_len > 0 && old_len <= t1_slot_buf.len() {
+                    st.demote_locked(
+                        &self.cfg,
+                        a.num_classes,
+                        a.class_strides,
+                        a.chunk_mmap_bytes,
+                        a.max_slots_per_chunk,
+                        a.slots_per_chunk,
+                        self.mem_reader.as_ref(),
+                        old_key,
+                        &t1_slot_buf[..old_len],
+                        old_freq,
+                    );
+                }
+                false
+            }
+            TierBacking::PageCache(pc) => {
+                let hit = if new_len == 0 {
+                    self.take_into(new_key, t1_slot_buf).is_some()
+                } else if new_len <= t1_slot_buf.len() {
+                    self.take_into(new_key, &mut t1_slot_buf[..new_len]).is_some()
+                } else {
+                    pc.state.lock().unwrap().misses += 1;
+                    false
+                };
+                if old_len > 0 {
+                    let _ = self.demote_page_cache(pc, old_key, old_freq);
+                }
+                hit
+            }
+        }
+    }
+
+    pub fn remove(&self, key: ExpertKey) -> bool {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return false;
+        }
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let mut st = a.state.lock().unwrap();
+                let Some(slot_idx) = st.key_index.get(key) else {
+                    return false;
+                };
+                st.key_index.remove(key);
+                st.remove_slot(slot_idx, a.max_slots_per_chunk);
+                true
+            }
+            TierBacking::PageCache(pc) => {
+                let idx = (key.layer as usize) * self.cfg.num_experts + (key.expert as usize);
+                let mut st = pc.state.lock().unwrap();
+                if !st.nodes[idx].present {
+                    return false;
+                }
+                let loc = pc.locations[idx];
+                st.remove_present(idx, loc.padded_len as u64);
+                true
+            }
+        }
+    }
+
+    pub fn maybe_check_pressure(&self, pinned_bytes: u64) -> usize {
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        let last = self.last_check_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < self.cfg.pressure_check_interval_ms {
+            return 0;
+        }
+        if self
+            .last_check_ms
+            .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return 0;
+        }
+        self.check_pressure_now(pinned_bytes)
+    }
+
+    pub fn check_pressure_now(&self, pinned_bytes: u64) -> usize {
+        self.check_pressure_inner(pinned_bytes).0
+    }
+
+    pub fn check_pressure_now_bytes(&self, pinned_bytes: u64) -> u64 {
+        self.check_pressure_inner(pinned_bytes).1
+    }
+
+    fn pressure_deficit_bytes(&self, pinned_bytes: u64) -> u64 {
+        let sys_mem = (self.mem_reader)();
+        let Some((_, mem_avail)) = sys_mem else {
+            return 0;
+        };
+        let headroom = recheck_pinned_headroom_with(
+            pinned_bytes,
+            self.cfg.turn_headroom_margin_bytes,
+            None,
+            sys_mem,
+        );
+        let shrink_trigger = match &self.backing {
+            TierBacking::Anon(a) => self
+                .cfg
+                .reserve_bytes
+                .saturating_sub(a.chunk_mmap_bytes as u64),
+            TierBacking::PageCache(_) => self.cfg.reserve_bytes,
+        };
+        let reserve_deficit = if mem_avail < shrink_trigger {
+            self.cfg.reserve_bytes.saturating_sub(mem_avail)
+        } else {
+            0
+        };
+        let headroom_deficit = match headroom {
+            HeadroomStatus::Low { deficit_bytes, .. } => deficit_bytes,
+            HeadroomStatus::Safe { .. } | HeadroomStatus::Unavailable => 0,
+        };
+        reserve_deficit.max(headroom_deficit)
+    }
+
+    fn shrink_by_bytes(&self, target_free_bytes: u64, is_trim: bool) -> (usize, u64) {
+        if target_free_bytes == 0 {
+            return (0, 0);
+        }
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let mut st = a.state.lock().unwrap();
+                let mut freed_chunks = 0usize;
+                let mut freed_bytes = 0u64;
+                while freed_bytes < target_free_bytes && st.chunks_resident > 0 {
+                    let Some(c_idx) = st.pick_coldest_chunk() else {
+                        break;
+                    };
+                    let b = st.free_chunk(
+                        c_idx,
+                        a.max_slots_per_chunk,
+                        a.slots_per_chunk,
+                        is_trim,
+                    );
+                    if b == 0 {
+                        break;
+                    }
+                    freed_chunks += 1;
+                    freed_bytes = freed_bytes.saturating_add(b);
+                }
+                (freed_chunks, freed_bytes)
+            }
+            TierBacking::PageCache(pc) => {
+                let mut evicted: Vec<(u64, usize)> = Vec::new();
+                let mut freed_bytes = 0u64;
+                {
+                    let mut st = pc.state.lock().unwrap();
+                    while freed_bytes < target_free_bytes && st.lru.len > 0 {
+                        let Some(victim) = st.find_lru_victim() else {
+                            break;
+                        };
+                        let loc = pc.locations[victim];
+                        let len = loc.padded_len as u64;
+                        st.remove_present(victim, len);
+                        evicted.push((loc.file_offset, loc.padded_len as usize));
+                        freed_bytes = freed_bytes.saturating_add(len);
+                    }
+                    let cnt = evicted.len() as u64;
+                    if is_trim {
+                        st.entries_freed_trim = st.entries_freed_trim.saturating_add(cnt);
+                        st.bytes_freed_trim = st.bytes_freed_trim.saturating_add(freed_bytes);
+                    } else {
+                        st.entries_freed_pressure = st.entries_freed_pressure.saturating_add(cnt);
+                        st.bytes_freed_pressure =
+                            st.bytes_freed_pressure.saturating_add(freed_bytes);
+                    }
+                }
+                let freed_count = evicted.len();
+                for (off, len) in evicted {
+                    pc.file.advise_dontneed(off, len);
+                }
+                (freed_count, freed_bytes)
+            }
+        }
+    }
+
+    fn check_pressure_inner(&self, pinned_bytes: u64) -> (usize, u64) {
+        let target_free_bytes = self.pressure_deficit_bytes(pinned_bytes);
+        self.shrink_by_bytes(target_free_bytes, false)
+    }
+
+    pub fn trim_level(&self, level: i32) -> u64 {
+        let pct = trim_target_pct(level);
+        if pct == 0 {
+            return 0;
+        }
+        if pct >= 100 {
+            return self.trim_all();
+        }
+        let resident = self.bytes_resident();
+        let level_target = resident.saturating_mul(pct).div_ceil(100);
+        let pressure_target = self.pressure_deficit_bytes(0);
+        let target_free = level_target.max(pressure_target);
+        self.shrink_by_bytes(target_free, true).1
+    }
+
+    pub fn trim_all(&self) -> u64 {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let mut st = a.state.lock().unwrap();
+                st.trim_all(a.max_slots_per_chunk, a.slots_per_chunk)
+            }
+            TierBacking::PageCache(pc) => {
+                let freed = {
+                    let mut st = pc.state.lock().unwrap();
+                    let freed = st.bytes_resident;
+                    let cnt = st.lru.len as u64;
+                    for node in &mut st.nodes {
+                        *node = PcNode::absent();
+                    }
+                    st.lru = SlotList::empty();
+                    st.pred_protected_slots.clear();
+                    st.bytes_resident = 0;
+                    st.entries_freed_trim = st.entries_freed_trim.saturating_add(cnt);
+                    st.bytes_freed_trim = st.bytes_freed_trim.saturating_add(freed);
+                    freed
+                };
+                pc.file.advise_dontneed_all();
+                freed
+            }
+        }
+    }
+
+    pub fn stats(&self) -> RamTierStats {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let st = a.state.lock().unwrap();
+                RamTierStats {
+                    hits: st.hits,
+                    misses: st.misses,
+                    demotions: st.demotions,
+                    evictions: st.evictions,
+                    kernel_reclaimed: 0,
+                    bytes_resident: st.bytes_resident,
+                    peak_bytes_resident: st.peak_bytes_resident,
+                    chunks_allocated: st.chunks_allocated,
+                    chunks_resident: st.chunks_resident as u64,
+                    chunks_freed_pressure: st.chunks_freed_pressure,
+                    chunks_freed_trim: st.chunks_freed_trim,
+                    bytes_freed_pressure: st.bytes_freed_pressure,
+                    bytes_freed_trim: st.bytes_freed_trim,
+                    slots_occupied: (st.lru[0].len + st.lru[1].len) as u64,
+                    is_page_cache: false,
+                }
+            }
+            TierBacking::PageCache(pc) => {
+                let st = pc.state.lock().unwrap();
+                RamTierStats {
+                    hits: st.hits,
+                    misses: st.misses,
+                    demotions: st.demotions,
+                    evictions: st.evictions,
+                    kernel_reclaimed: st.kernel_reclaimed,
+                    bytes_resident: st.bytes_resident,
+                    peak_bytes_resident: st.peak_bytes_resident,
+                    chunks_allocated: 0,
+                    chunks_resident: st.lru.len as u64,
+                    chunks_freed_pressure: st.entries_freed_pressure,
+                    chunks_freed_trim: st.entries_freed_trim,
+                    bytes_freed_pressure: st.bytes_freed_pressure,
+                    bytes_freed_trim: st.bytes_freed_trim,
+                    slots_occupied: st.lru.len as u64,
+                    is_page_cache: true,
+                }
+            }
+        }
+    }
+
+    pub fn bytes_resident(&self) -> u64 {
+        match &self.backing {
+            TierBacking::Anon(a) => a.state.lock().unwrap().bytes_resident,
+            TierBacking::PageCache(pc) => pc.state.lock().unwrap().bytes_resident,
+        }
+    }
+
+    pub fn chunks_resident(&self) -> usize {
+        match &self.backing {
+            TierBacking::Anon(a) => a.state.lock().unwrap().chunks_resident,
+            TierBacking::PageCache(pc) => pc.state.lock().unwrap().lru.len,
+        }
+    }
+}
+
+impl Drop for MoeRamTier {
+    fn drop(&mut self) {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                if let Ok(mut st) = a.state.lock() {
+                    let _ = st.trim_all(a.max_slots_per_chunk, a.slots_per_chunk);
+                }
+            }
+            TierBacking::PageCache(pc) => {
+                if let Ok(mut st) = pc.state.lock() {
+                    for node in &mut st.nodes {
+                        *node = PcNode::absent();
+                    }
+                    st.lru = SlotList::empty();
+                    st.pred_protected_slots.clear();
+                    st.bytes_resident = 0;
+                }
+                pc.file.advise_dontneed_all();
+            }
+        }
+    }
+}

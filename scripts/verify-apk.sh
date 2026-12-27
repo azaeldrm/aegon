@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 usage() {
   cat <<EOF
 Usage: $(basename "$0") <path-to-apk>
@@ -77,78 +79,16 @@ APKANALYZER_BIN="$(find_apkanalyzer || true)"
 
 echo "=== Verifying APK contents, ELF architectures, 16 KB alignment & path hygiene: ${APK_PATH} ==="
 
-python3 - "${APK_PATH}" <<'PY'
+PYTHONPATH="${SCRIPTS_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 -B - "${APK_PATH}" <<'PY'
 import re
 import struct
 import sys
 import zipfile
 
+from lib.elf import find_build_path_leaks, parse_elf64_dt_needed, parse_elf64_pt_loads
+
 apk_path = sys.argv[1]
 errors: list[str] = []
-
-BUILD_PATH_RE = re.compile(
-    rb"(/(?:srv|home|Users|root|github/workspace)/[^\x00-\x1f\"'\s<>]{1,120}"
-    rb"|(?<!/data/local)(?<!/var)/tmp/[^\x00-\x1f\"'\s<>]{1,120})"
-)
-
-
-def find_build_path_leaks(data: bytes) -> list[str]:
-    hits = []
-    seen = set()
-    for m in BUILD_PATH_RE.finditer(data):
-        s = m.group(1).decode("utf-8", errors="replace")
-        if s not in seen:
-            seen.add(s)
-            hits.append(s)
-            if len(hits) >= 5:
-                break
-    return hits
-
-
-def parse_elf64_pt_loads(elf: bytes) -> list[int]:
-    endian = "<" if elf[5] == 1 else ">"
-    e_phoff = struct.unpack_from(endian + "Q", elf, 32)[0]
-    e_phentsize, e_phnum = struct.unpack_from(endian + "HH", elf, 54)
-    if e_phnum == 0 or e_phentsize < 56 or e_phoff + e_phnum * e_phentsize > len(elf):
-        return []
-    aligns = []
-    for i in range(e_phnum):
-        off = e_phoff + i * e_phentsize
-        p_type = struct.unpack_from(endian + "I", elf, off)[0]
-        if p_type == 1:  # PT_LOAD
-            p_align = struct.unpack_from(endian + "Q", elf, off + 48)[0]
-            aligns.append(p_align)
-    return aligns
-
-
-def parse_elf64_dt_needed(elf: bytes) -> list[str]:
-    endian = "<" if elf[5] == 1 else ">"
-    e_shoff = struct.unpack_from(endian + "Q", elf, 40)[0]
-    e_shentsize, e_shnum = struct.unpack_from(endian + "HH", elf, 58)
-    dyn_sec = None
-    if e_shoff != 0 and e_shnum != 0 and e_shoff + e_shnum * e_shentsize <= len(elf):
-        for idx in range(e_shnum):
-            off = e_shoff + idx * e_shentsize
-            sh_type = struct.unpack_from(endian + "I", elf, off + 4)[0]
-            sh_offset, sh_size, sh_link = struct.unpack_from(endian + "QQI", elf, off + 24)
-            if sh_type == 6:  # SHT_DYNAMIC
-                dyn_sec = (sh_offset, sh_size, sh_link)
-                break
-    if not dyn_sec:
-        return []
-    dyn_off, dyn_sz, str_idx = dyn_sec
-    str_hdr = e_shoff + str_idx * e_shentsize
-    str_off, str_sz = struct.unpack_from(endian + "QQ", elf, str_hdr + 24)
-    dynstr = elf[str_off:str_off + str_sz]
-    needed = []
-    for pos in range(dyn_off, dyn_off + dyn_sz - 15, 16):
-        d_tag, d_val = struct.unpack_from(endian + "qQ", elf, pos)
-        if d_tag == 0:
-            break
-        if d_tag == 1:  # DT_NEEDED
-            end = dynstr.find(b"\x00", d_val)
-            needed.append(dynstr[d_val:end].decode("utf-8", errors="replace"))
-    return needed
 
 
 with zipfile.ZipFile(apk_path, "r") as zf:
@@ -279,7 +219,7 @@ echo "=== Verifying AndroidManifest.xml invariants ==="
 
 if [[ -n "${AAPT2_BIN}" ]]; then
   MANIFEST_TREE="$("${AAPT2_BIN}" dump xmltree --file AndroidManifest.xml "${APK_PATH}")"
-  python3 - "${MANIFEST_TREE}" <<'PY'
+  python3 -B - "${MANIFEST_TREE}" <<'PY'
 import re
 import sys
 
@@ -327,7 +267,7 @@ if errors:
 PY
 elif [[ -n "${APKANALYZER_BIN}" ]]; then
   MANIFEST_XML="$("${APKANALYZER_BIN}" manifest print "${APK_PATH}")"
-  python3 - "${MANIFEST_XML}" <<'PY'
+  python3 -B - "${MANIFEST_XML}" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
 

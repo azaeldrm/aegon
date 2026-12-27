@@ -76,8 +76,8 @@ fn tracking_fake_dsp(
 #[test]
 fn qwen35_moe_step_link_flushes_miss_ptrs_and_quiesces_before_batch() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let src = std::fs::read_to_string(manifest_dir.join("src/qwen35_dsp.rs"))
-        .expect("read src/qwen35_dsp.rs");
+    let src = std::fs::read_to_string(manifest_dir.join("src/qwen35_dsp/moe_session.rs"))
+        .expect("read src/qwen35_dsp/moe_session.rs");
 
     let invoke_start = src
         .find("fn invoke_moe_step(")

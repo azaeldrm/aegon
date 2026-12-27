@@ -1,0 +1,68 @@
+Aegon Native Android SDK Bundle
+===============================
+
+Version:  @VERSION@
+Git SHA:  @GIT_SHA_FULL@ (@GIT_SHA@)
+Targets:  Android arm64-v8a (Vulkan + Hexagon v75 + CPU) & x86_64 (CPU-only, emulators)
+
+Contents
+--------
+  lib/arm64-v8a/libaegon.so      Android arm64-v8a (ELF64 AArch64, 16 KB pages) core engine
+  lib/x86_64/libaegon.so         Android x86_64 (ELF64 x86-64, 16 KB pages) CPU-only engine
+  dsp/libaegon_dsp_skel.so       Hexagon v75 DSP skeleton (ELF32 QDSP6, HVX + UDMA + HMX)
+  dsp/libaegon_dsp_skel.so.sha256 SHA-256 checksum for dsp/libaegon_dsp_skel.so
+  bin/aegon-cli                  Android arm64-v8a (ELF64 AArch64) standalone inference CLI
+@PACK_DOC_LINE@
+  include/aegon.h                C ABI header for libaegon.so
+  LICENSE                        MIT license
+  README-native.txt              This file
+
+Linking Against libaegon.so (Android NDK clang)
+-----------------------------------------------
+Compile and link a native arm64-v8a C/C++ binary or JNI library with NDK clang:
+
+  $ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang \
+    -O2 -Iinclude your_app.c \
+    -Llib/arm64-v8a -laegon \
+    -Wl,-z,max-page-size=16384 -Wl,-rpath,'$ORIGIN' \
+    -o your_app
+
+In an Android APK / CMake project:
+  - Place lib/<abi>/libaegon.so into jniLibs/<abi>/, link your JNI library with
+    target_link_directories(... "${AEGON_PREBUILT_DIR}") and
+    target_link_libraries(... "-l:libaegon.so") so DT_NEEDED records the bare
+    soname "libaegon.so", and load it via System.loadLibrary("aegon").
+  - Add include/ to your C/C++ include directories and #include "aegon.h".
+  - x86_64 is CPU-only for Android emulators; filter to arm64-v8a for lean phone APKs.
+
+Using with a Local expo-aegon Checkout (-PaegonPrebuiltDir)
+-----------------------------------------------------------
+This archive's directory layout matches expo-aegon's prebuilt Gradle mode directly.
+Extract it and pass:
+
+  -PaegonPrebuiltDir=/path/to/aegon-native-android-<ver>
+
+(or set AEGON_PREBUILT_DIR) when building with Gradle. No Rust or LLVM is required.
+
+Hexagon DSP Skeleton (dsp/libaegon_dsp_skel.so)
+-----------------------------------------------
+  - libaegon_dsp_skel.so is a Hexagon v75 ELF32 (QUALCOMM DSP6) shared object.
+  - NEVER place libaegon_dsp_skel.so in jniLibs/: Android PackageManager rejects
+    ELF32 libraries inside arm64-v8a or x86_64 jniLibs.
+  - Bundle it in APK assets (assets/dsp/libaegon_dsp_skel.so) and extract it at
+    runtime to a readable app directory (such as context.filesDir/dsp), or push
+    it via adb to a readable directory on the device for CLI binaries.
+  - Pass that directory path in aegon_engine_opts_t.dsp_lib_dir when calling
+    aegon_engine_create().
+
+Device FastRPC Runtime (libcdsprpc.so) — Never Bundled
+------------------------------------------------------
+  - Aegon uses zero proprietary vendor SDKs. libcdsprpc.so is provided by the
+    Qualcomm Android device itself (vendor partition) and is NEVER bundled in
+    this archive or in any Aegon APK/AAR.
+  - Android apps that want Hexagon DSP acceleration should declare both of the
+    following in AndroidManifest.xml:
+      * android:extractNativeLibs="true" on <application>
+      * <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+    On devices without libcdsprpc.so, Aegon automatically falls back to Vulkan
+    or CPU backends when AEGON_BACKEND_AUTO is selected.
