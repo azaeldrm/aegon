@@ -1377,6 +1377,7 @@ mod tests {
             .unwrap();
         }
         wr.finish().unwrap();
+        std::fs::File::open(&tmp_path).unwrap().sync_all().unwrap();
 
         let ws = WeightSource::open(&tmp_path).unwrap();
         let dtypes_per_layer: Vec<ExpertDType> = (0..n_experts)
