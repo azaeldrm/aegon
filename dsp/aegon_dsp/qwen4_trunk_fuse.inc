@@ -111,6 +111,45 @@ static inline void hc_up_mix_quant_tile128(
 }
 
 __attribute__((noinline))
+static void hc_up_accum_stream_rows(
+    const uint8_t *qs_s,
+    const uint16_t *sc_s,
+    const float *hc_norm_buf,
+    HVX_Vector *mix_acc_thr,
+    uint32_t hs,
+    uint32_t s,
+    uint32_t d0,
+    uint32_t n_vec,
+    const hc_up_ctx_t *ctx
+) {
+    HVX_Vector x_lo0 = ctx->x_lo0;
+    HVX_Vector x_hi0 = ctx->x_hi0;
+    HVX_Vector v_xsum_rep4 = ctx->v_xsum_rep4;
+    HVX_Vector v_xsc_rep8 = ctx->v_xsc_rep8;
+    HVX_Vector v_0f = ctx->v_0f;
+    HVX_Vector v_zero = ctx->v_zero;
+    const HVX_Vector *hn_s = (const HVX_Vector *)(hc_norm_buf + (size_t)s * hs);
+
+    Q4S_NO_UNROLL
+    for (uint32_t rv = 0u; rv < n_vec; rv++) {
+        uint32_t r_loc = rv << 5;
+        uint32_t vec_idx = (d0 >> 5) + rv;
+        const HVX_Vector *qr = (const HVX_Vector *)qs_s + r_loc;
+        const uint16_t *sr = sc_s + ((size_t)r_loc << 3);
+        HVX_Vector o0 = q4s_cols256_pack8(qr +  0u, sr +   0u, x_lo0, x_hi0, v_xsum_rep4, v_xsc_rep8, v_0f);
+        HVX_Vector o1 = q4s_cols256_pack8(qr +  8u, sr +  64u, x_lo0, x_hi0, v_xsum_rep4, v_xsc_rep8, v_0f);
+        HVX_Vector o2 = q4s_cols256_pack8(qr + 16u, sr + 128u, x_lo0, x_hi0, v_xsum_rep4, v_xsc_rep8, v_0f);
+        HVX_Vector o3 = q4s_cols256_pack8(qr + 24u, sr + 192u, x_lo0, x_hi0, v_xsum_rep4, v_xsc_rep8, v_0f);
+        HVX_Vector v_up = q4s_fold4_sf(q4s_fold8(o0, o1), q4s_fold8(o2, o3));
+        HVX_Vector sg = hvx_sigmoid_fast(v_up);
+        HVX_Vector term = Q6_Vqf32_vmpy_VsfVsf(sg, hn_s[vec_idx]);
+        mix_acc_thr[rv] = (s == 0u)
+            ? Q6_Vqf32_vadd_Vqf32Vqf32(v_zero, term)
+            : Q6_Vqf32_vadd_Vqf32Vqf32(mix_acc_thr[rv], term);
+    }
+}
+
+__attribute__((noinline))
 static void run_hc_up_mix_quant_slice(uint32_t tid) {
     const hc_up_mix_quant_job_t *j = &g_ctx.hc_umq_job;
     uint32_t hs = j->hs;
@@ -125,6 +164,7 @@ static void run_hc_up_mix_quant_slice(uint32_t tid) {
 
     uint32_t d0 = g8_0 << 8;
     uint32_t d1 = g8_1 << 8;
+    uint32_t n_rows = d1 - d0;
     uint32_t quant_q4 = j->quant_q4;
     uint32_t nxt_bank = g_ctx.act_bank ^ 1u;
     HVX_Vector *vlo_dst = (HVX_Vector *)g_x_lo_l2[nxt_bank];
@@ -152,7 +192,86 @@ static void run_hc_up_mix_quant_slice(uint32_t tid) {
         && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES
         && hc <= 4u) ? 1u : 0u;
 
-    if (use_udma) {
+    if (use_udma && hc == 4u && n_rows <= 512u && (n_rows & 127u) == 0u && tid < MAX_WORKERS) {
+        _Static_assert(512u * 128u + 512u * 16u + 1024u <= UDMA_SLOT_BYTES, "HC up stream-major UDMA tile exceeds UDMA_SLOT_BYTES");
+        _Static_assert((size_t)MAX_WORKERS * 512u * sizeof(float) <= 32u * 1024u, "HC up stream-major mix_acc exceeds hc_up_buf");
+
+        uint8_t *slot_buf[2];
+        slot_buf[0] = g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
+        slot_buf[1] = slot_buf[0] + UDMA_SLOT_BYTES;
+        udma_desc_slot_t *desc_bank[2];
+        desc_bank[0] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 0u;
+        desc_bank[1] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 4u;
+        uint32_t ctrl_flags = udma_mode_ctrl_flags(j->udma_mode);
+        uint32_t qs_bytes = n_rows * 128u;
+        uint32_t sc_bytes = n_rows * 16u;
+        uint32_t n_vec = n_rows >> 5;
+        HVX_Vector *mix_acc_thr = (HVX_Vector *)(g_l2_scratch + 32u * 1024u) + (size_t)tid * 16u;
+
+        uint32_t cur = 0u;
+        {
+            udma_desc_1d_t *dq = &desc_bank[0][0].d1;
+            udma_desc_1d_t *ds = &desc_bank[0][1].d1;
+            udma_build_1d(dq, ds,   j->up_qs + (size_t)d0 * 128u, slot_buf[0] + 0u,          qs_bytes, ctrl_flags);
+            udma_build_1d(ds, NULL, j->up_sc + (size_t)d0 *   8u, slot_buf[0] + 64u * 1024u, sc_bytes, ctrl_flags);
+            udma_desc_clean_nosync(dq);
+            udma_desc_clean_nosync(ds);
+            udma_desc_sync();
+            udma_start(dq);
+        }
+
+        for (uint32_t s = 0u; s < hc; s++) {
+            uint32_t nxt = cur ^ 1u;
+            if (s + 1u < hc) {
+                size_t row_off = (size_t)(s + 1u) * hs + d0;
+                udma_desc_1d_t *dq = &desc_bank[nxt][0].d1;
+                udma_desc_1d_t *ds = &desc_bank[nxt][1].d1;
+                udma_build_1d(dq, ds,   j->up_qs + row_off * 128u, slot_buf[nxt] + 0u,          qs_bytes, ctrl_flags);
+                udma_build_1d(ds, NULL, j->up_sc + row_off *   8u, slot_buf[nxt] + 64u * 1024u, sc_bytes, ctrl_flags);
+                udma_desc_clean_nosync(dq);
+                udma_desc_clean_nosync(ds);
+                udma_desc_sync();
+            }
+
+            uint32_t dm_raw = 0u;
+            int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
+            if (rc != UDMA_OK) {
+                __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+                for (; s < hc; s++) {
+                    size_t row_off = (size_t)s * hs + d0;
+                    hc_up_accum_stream_rows(
+                        j->up_qs + row_off * 128u, j->up_sc + row_off * 8u,
+                        j->hc_norm_buf, mix_acc_thr, hs, s, d0, n_vec, &ctx
+                    );
+                }
+                break;
+            }
+            if (s + 1u < hc) {
+                udma_start(&desc_bank[nxt][0].d1);
+            }
+            hc_up_accum_stream_rows(
+                slot_buf[cur] + 0u, (const uint16_t *)(slot_buf[cur] + 64u * 1024u),
+                j->hc_norm_buf, mix_acc_thr, hs, s, d0, n_vec, &ctx
+            );
+            cur = nxt;
+        }
+
+        HVX_Vector *mv = (HVX_Vector *)j->mixed_out;
+        HVX_Vector v_inv_hc = ctx.v_inv_hc;
+        Q4S_NO_UNROLL
+        for (uint32_t rv = 0u; rv < n_vec; rv++) {
+            mv[(d0 >> 5) + rv] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(mix_acc_thr[rv]), v_inv_hc));
+        }
+        if (quant_q4) {
+            uint32_t tile_idx = 0u;
+            for (uint32_t d_cur = d0; d_cur < d1; d_cur += 128u, tile_idx++) {
+                hc_up_quant_tile128(
+                    j->mixed_out, d_cur, tile_idx, &acc_lo, &acc_hi,
+                    vlo_dst, vhi_dst, sc_hf_dst, sc_f32_dst, sum_x8_dst
+                );
+            }
+        }
+    } else if (use_udma) {
         _Static_assert(4u * 32u * 1024u <= UDMA_SLOT_BYTES, "HC up mix UDMA 4-stream partition exceeds UDMA_SLOT_BYTES");
         _Static_assert(128u * 128u + 128u * 16u + 1024u <= 32u * 1024u, "HC up mix per-stream tile exceeds 32KB");
         _Static_assert(2u * 4u * 2u <= UDMA_DESC_SLOTS_PER_THR, "HC up mix double-buffered descriptors exceed UDMA_DESC_SLOTS_PER_THR");

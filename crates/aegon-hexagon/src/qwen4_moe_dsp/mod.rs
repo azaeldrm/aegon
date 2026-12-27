@@ -33,12 +33,17 @@ use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
 use crate::qwen35_dsp::{AegonAuxTapCfg, AuxTapOwnerTracker};
-use crate::step_link::{METHOD_STEP_LINK_SERVE, ROUTE_BYTES, STEP_BYTES, StepLink, StepLinkMem, cache_write_back};
+use crate::step_link::{
+    METHOD_STEP_LINK_SERVE, Q4_OUT_HEAD_FLAG_RET_MIXED, Q4_OUT_HEAD_FLAG_TOP2, ROUTE_BYTES,
+    STEP_BYTES, STEP_LINK_HEAD_M9, STEP_LINK_HEAD_M15, Qwen4OutputHeadDesc, Qwen4PleProjDesc,
+    StepLink, StepLinkMem, cache_invalidate, cache_write_back,
+};
 use crate::{
-    HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32, MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat,
-    binary_search_max_ctx, copy_dsp_mat, dequantize_hex_q8_buf_to_f16, hex_kv_format_from_env,
-    hex_kv_tensor_bytes, hex_speculative_enabled, mat_dtype_at, max_ctx_ceiling, merge_group_had,
-    pack_had_log2, pack_mat_dtype, quantize_f16_to_hex_q8_buf, validate_had_log2,
+    AEGON_GEMV_FLAG_TOP2, DspTop2, HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32,
+    MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat, binary_search_max_ctx, copy_dsp_mat,
+    dequantize_hex_q8_buf_to_f16, hash_top2_entry, hex_kv_format_from_env, hex_kv_tensor_bytes,
+    hex_speculative_enabled, mat_dtype_at, max_ctx_ceiling, merge_group_had, pack_had_log2,
+    pack_mat_dtype, quantize_f16_to_hex_q8_buf, validate_had_log2,
 };
 
 mod desc;
@@ -88,6 +93,7 @@ pub(crate) fn batch_prefetch_workers() -> usize {
         .unwrap_or(DEFAULT_BATCH_PREFETCH_WORKERS)
 }
 pub(crate) const Q4_PREFILL_MAX_B: usize = 32;
+pub(crate) const Q4P_BIG_MAX_B: usize = 128;
 const Q4_PREFILL_L2_BYTES: usize = 4096 * 1024;
 const Q4_PREFILL_CANONICAL_L2_BYTES: usize = 5888 * 1024;
 const Q4P_OFF_SCRATCH: usize = 1700 * 1024;
@@ -122,6 +128,19 @@ const Q4_EXP_MODE_AEGON_MIXED: u32 = 5;
 const Q4P_FLAG_IS_G64: u32 = 8;
 const Q4P_FLAG_IS_Q3G32: u32 = 1 << 9;
 const Q4P_FLAG_MIXED_DTYPE: u32 = 1 << 10;
+pub(crate) const Q4P_FLAG_TRUNK_HMX: u32 = 1 << 12;
+
+pub(crate) fn qwen4_trunk_hmx_enabled() -> bool {
+    let global_on = std::env::var("AEGON_HEXAGON_HMX")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    if !global_on {
+        return false;
+    }
+    std::env::var("AEGON_HEXAGON_QWEN4_TRUNK_HMX")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
 
 const _: () = {
     assert!(
@@ -152,6 +171,7 @@ const _: () = {
         Q4P_FLAG_EXP_DN_Q4_STRIPE,
         Q4P_FLAG_IS_Q3G32,
         Q4P_FLAG_MIXED_DTYPE,
+        Q4P_FLAG_TRUNK_HMX,
     ];
     let mut prefill_mask = 0u32;
     let mut j = 0;

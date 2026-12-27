@@ -29,9 +29,76 @@ pub(super) type PleState = Qwen4MoePleState;
 pub(super) struct NgramPrep {
     pub(super) key_n: Vec<f32>,
     pub(super) val: Vec<f32>,
+    pub(super) emb: Vec<f32>,
+}
+
+fn lookup_ngram_emb(
+    model: &Qwen4MoeHexagonModel,
+    pool: &CpuPool,
+    token_id: u32,
+    prev: [u32; 2],
+) -> Result<Vec<f32>, String> {
+    let cfg = &model.cfg;
+    let rows: Vec<usize> = ngram_rows(cfg, token_id, prev).collect();
+    let head_dim = cfg.ple_head_dim;
+    let mut emb = vec![0.0f32; cfg.ple_embed_dim()];
+    if rows.len() >= 2 && pool.num_threads() > 1 {
+        struct LookupCtx<'a> {
+            weights: &'a WeightSource,
+            rows: &'a [usize],
+            head_dim: usize,
+            emb_ptr: *mut f32,
+            err: Mutex<Option<String>>,
+        }
+        fn lookup_worker(tid: usize, nt: usize, ctx_ptr: usize) {
+            // SAFETY: `ctx_ptr` points to `LookupCtx` on the caller stack for `dispatch`.
+            let ctx = unsafe { &*(ctx_ptr as *const LookupCtx<'_>) };
+            let mut h = tid;
+            while h < ctx.rows.len() {
+                // SAFETY: each `h` is handled by one worker, so slices in `emb` are disjoint.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(ctx.emb_ptr.add(h * ctx.head_dim), ctx.head_dim)
+                };
+                if let Err(e) = ctx.weights.lookup_row_f32("per_layer_token_embd.weight", ctx.rows[h], dst) {
+                    let mut g = ctx.err.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                    return;
+                }
+                h += nt;
+            }
+        }
+        let ctx = LookupCtx {
+            weights: &model.weights,
+            rows: &rows,
+            head_dim,
+            emb_ptr: emb.as_mut_ptr(),
+            err: Mutex::new(None),
+        };
+        pool.dispatch(&ctx, lookup_worker);
+        if let Some(e) = ctx.err.into_inner().unwrap() {
+            return Err(e);
+        }
+    } else {
+        for (&row, e) in rows.iter().zip(emb.chunks_exact_mut(head_dim)) {
+            model.weights.lookup_row_f32("per_layer_token_embd.weight", row, e)?;
+        }
+    }
+    Ok(emb)
 }
 
 impl NgramPrep {
+    pub(super) fn lookup_only(
+        model: &Qwen4MoeHexagonModel,
+        pool: &CpuPool,
+        token_id: u32,
+        prev: [u32; 2],
+    ) -> Result<Self, String> {
+        let emb = lookup_ngram_emb(model, pool, token_id, prev)?;
+        Ok(Self { key_n: Vec::new(), val: Vec::new(), emb })
+    }
+
     pub(super) fn new(
         model: &Qwen4MoeHexagonModel,
         pool: &CpuPool,
@@ -41,52 +108,7 @@ impl NgramPrep {
     ) -> Result<Self, String> {
         let cfg = &model.cfg;
         let (hs, hc_hs) = (cfg.hidden_size, cfg.hc_hidden_size());
-        let rows: Vec<usize> = ngram_rows(cfg, token_id, prev).collect();
-        let head_dim = cfg.ple_head_dim;
-        let mut emb = vec![0.0f32; cfg.ple_embed_dim()];
-        if rows.len() >= 2 && pool.num_threads() > 1 {
-            struct LookupCtx<'a> {
-                weights: &'a WeightSource,
-                rows: &'a [usize],
-                head_dim: usize,
-                emb_ptr: *mut f32,
-                err: Mutex<Option<String>>,
-            }
-            fn lookup_worker(tid: usize, nt: usize, ctx_ptr: usize) {
-                // SAFETY: `ctx_ptr` points to `LookupCtx` on the caller stack for `dispatch`.
-                let ctx = unsafe { &*(ctx_ptr as *const LookupCtx<'_>) };
-                let mut h = tid;
-                while h < ctx.rows.len() {
-                    // SAFETY: each `h` is handled by one worker, so slices in `emb` are disjoint.
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(ctx.emb_ptr.add(h * ctx.head_dim), ctx.head_dim)
-                    };
-                    if let Err(e) = ctx.weights.lookup_row_f32("per_layer_token_embd.weight", ctx.rows[h], dst) {
-                        let mut g = ctx.err.lock().unwrap();
-                        if g.is_none() {
-                            *g = Some(e);
-                        }
-                        return;
-                    }
-                    h += nt;
-                }
-            }
-            let ctx = LookupCtx {
-                weights: &model.weights,
-                rows: &rows,
-                head_dim,
-                emb_ptr: emb.as_mut_ptr(),
-                err: Mutex::new(None),
-            };
-            pool.dispatch(&ctx, lookup_worker);
-            if let Some(e) = ctx.err.into_inner().unwrap() {
-                return Err(e);
-            }
-        } else {
-            for (&row, e) in rows.iter().zip(emb.chunks_exact_mut(head_dim)) {
-                model.weights.lookup_row_f32("per_layer_token_embd.weight", row, e)?;
-            }
-        }
+        let emb = lookup_ngram_emb(model, pool, token_id, prev)?;
         let n = emb.len();
         let (mut q, mut sc, mut sum) = (vec![0i8; n], vec![0.0f32; n / 32], vec![0i32; n / 32]);
         quantize_act_q8_g32(&emb, &mut q, &mut sc, &mut sum);
@@ -94,16 +116,170 @@ impl NgramPrep {
         gemv_view_pool(pool, model.weights.matrix(&ple_w.key_proj)?, &emb, &q, &sc, &sum, &mut key);
         gemv_view_pool(pool, model.weights.matrix(&ple_w.value_proj)?, &emb, &q, &sc, &sum, &mut val);
         group_rmsnorm(&key, &ple_w.norm_key, hs, cfg.rms_norm_eps, &mut key_n);
-        Ok(Self { key_n, val })
+        Ok(Self { key_n, val, emb: Vec::new() })
     }
 }
 
-pub(super) struct NgramAhead(pub(super) Option<std::thread::JoinHandle<Result<Vec<NgramPrep>, String>>>);
+struct NgramJob {
+    seq: u64,
+    layer: usize,
+    tokens: Vec<u32>,
+    prev: [u32; 2],
+    lookup_only: bool,
+}
+
+pub(super) struct NgramWorkerState {
+    next_seq: u64,
+    pending: Option<NgramJob>,
+    done: Option<(u64, Result<Vec<NgramPrep>, String>)>,
+    quit: bool,
+    dead: bool,
+}
+
+struct WorkerExitGuard(Arc<NgramSharedState>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let (lock, _, done_cv) = &*self.0;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.dead = true;
+        g.quit = true;
+        g.pending = None;
+        done_cv.notify_all();
+    }
+}
+
+pub(super) struct NgramWorker {
+    state: Arc<(Mutex<NgramWorkerState>, std::sync::Condvar, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NgramWorker {
+    pub(super) fn new(model: Arc<Qwen4MoeHexagonModel>, pool: Arc<CpuPool>) -> Result<Self, String> {
+        let state = Arc::new((
+            Mutex::new(NgramWorkerState {
+                next_seq: 0,
+                pending: None,
+                done: None,
+                quit: false,
+                dead: false,
+            }),
+            std::sync::Condvar::new(),
+            std::sync::Condvar::new(),
+        ));
+        let st = Arc::clone(&state);
+        let thread = std::thread::Builder::new()
+            .name("aegon-ngram".into())
+            .spawn(move || {
+                let _exit_guard = WorkerExitGuard(Arc::clone(&st));
+                let (lock, wake, done_cv) = &*st;
+                loop {
+                    let job = {
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(j) = g.pending.take() {
+                                break j;
+                            }
+                            if g.quit {
+                                return;
+                            }
+                            g = wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cfg = &model.cfg;
+                        let ple_w = model.ple_weights[job.layer].as_ref().ok_or("missing PLE weights")?;
+                        let mut p = job.prev;
+                        for &tok in &job.tokens {
+                            for row in ngram_rows(cfg, tok, p) {
+                                model.weights.hint_row("per_layer_token_embd.weight", row);
+                            }
+                            p = next_prev_tokens(cfg, tok, p);
+                        }
+                        let mut prev = job.prev;
+                        let mut out = Vec::with_capacity(job.tokens.len());
+                        for &tok in &job.tokens {
+                            let item = if job.lookup_only {
+                                NgramPrep::lookup_only(&model, &pool, tok, prev)?
+                            } else {
+                                NgramPrep::new(&model, &pool, ple_w, tok, prev)?
+                            };
+                            out.push(item);
+                            prev = next_prev_tokens(cfg, tok, prev);
+                        }
+                        Ok(out)
+                    }))
+                    .unwrap_or_else(|_| Err("n-gram thread panicked".into()));
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.done = Some((job.seq, res));
+                    done_cv.notify_all();
+                }
+            })
+            .map_err(|e| format!("ngram worker thread: {e}"))?;
+        Ok(Self { state, thread: Some(thread) })
+    }
+
+    pub(super) fn submit(
+        &self,
+        layer: usize,
+        tokens: &[u32],
+        prev: [u32; 2],
+        lookup_only: bool,
+    ) -> NgramAhead {
+        let (lock, wake, _) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.next_seq = g.next_seq.wrapping_add(1);
+        let seq = g.next_seq;
+        if g.dead || g.quit {
+            return NgramAhead(Some((Arc::clone(&self.state), seq)));
+        }
+        g.pending = Some(NgramJob {
+            seq,
+            layer,
+            tokens: tokens.to_vec(),
+            prev,
+            lookup_only,
+        });
+        wake.notify_one();
+        NgramAhead(Some((Arc::clone(&self.state), seq)))
+    }
+}
+
+impl Drop for NgramWorker {
+    fn drop(&mut self) {
+        let (lock, wake, _) = &*self.state;
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.quit = true;
+            g.pending = None;
+            wake.notify_one();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+type NgramSharedState = (Mutex<NgramWorkerState>, std::sync::Condvar, std::sync::Condvar);
+
+pub(super) struct NgramAhead(pub(super) Option<(Arc<NgramSharedState>, u64)>);
 
 impl NgramAhead {
     pub(super) fn take(&mut self) -> Option<Result<Vec<NgramPrep>, String>> {
-        let t = self.0.take()?;
-        Some(t.join().unwrap_or_else(|_| Err("n-gram thread panicked".into())))
+        let (st, seq) = self.0.take()?;
+        let (lock, _, done_cv) = &*st;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some((dseq, _)) = &g.done
+                && *dseq == seq
+            {
+                return g.done.take().map(|(_, r)| r);
+            }
+            if g.dead || g.quit {
+                return Some(Err("ngram worker stopped".into()));
+            }
+            g = done_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 

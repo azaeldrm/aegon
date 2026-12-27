@@ -57,6 +57,124 @@ impl Qwen4MoeHexagonSession {
         model.rpc.invoke(model.dsp_handle, 16, n_in, 1, &mut args)
     }
 
+    pub(super) fn prefill_prof_enable(model: &Qwen4MoeHexagonModel) -> bool {
+        Self::dbg_probe_ctrl(model, 8, 1, 0, false, 0, 0, None, None).is_ok()
+    }
+
+    pub(super) fn prefill_prof_read_clear(
+        model: &Qwen4MoeHexagonModel,
+        disable: bool,
+    ) -> Option<[u64; Q4PT_COUNT]> {
+        let mut ticks = [0u64; Q4PT_COUNT];
+        // SAFETY: plain integers viewed as bytes for FastRPC output buffer.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                ticks.as_mut_ptr().cast::<u8>(),
+                std::mem::size_of_val(&ticks),
+            )
+        };
+        let mode = if disable { 0u32 } else { 2u32 };
+        Self::dbg_probe_ctrl(model, 8, mode, 0, false, 0, 0, None, Some(bytes))
+            .ok()
+            .map(|()| ticks)
+    }
+
+    pub(super) fn prefill_save_h_streams(
+        model: &Qwen4MoeHexagonModel,
+        buf: &mut [u8],
+    ) -> Result<(), String> {
+        Self::dbg_probe_ctrl(model, 9, 0, 0, false, 0, buf.len() as u32, None, Some(buf))
+    }
+
+    pub(super) fn prefill_restore_h_streams(
+        model: &Qwen4MoeHexagonModel,
+        buf: &[u8],
+    ) -> Result<(), String> {
+        Self::dbg_probe_ctrl(model, 9, 1, 0, false, 0, buf.len() as u32, Some(buf), None)
+    }
+
+    pub(super) fn prefill_save_layer_dn(
+        &self,
+        model: &Qwen4MoeHexagonModel,
+        layer: usize,
+        buf: &mut [u8],
+    ) -> Result<(), String> {
+        let ldesc = &model.layer_descs[layer];
+        let qkv_dim = model.cfg.ssm_qkv_dim();
+        let conv_bytes = 3 * qkv_dim * 4;
+        let s_bytes = model.cfg.ssm_num_v_heads * model.cfg.ssm_state_size * model.cfg.ssm_v_head_dim() * 4;
+        if buf.len() < conv_bytes + s_bytes {
+            return Err("prefill_save_layer_dn buffer too small".into());
+        }
+        const CHUNK: usize = 256 * 1024;
+        for (dst_off, n, out_off) in [
+            (ldesc.state_conv_off, conv_bytes, 0usize),
+            (ldesc.state_s_off, s_bytes, conv_bytes),
+        ] {
+            let mut rem = n;
+            let mut cur = 0usize;
+            while rem > 0 {
+                let take = rem.min(CHUNK);
+                let va = (self.state_dsp_va as u32) + dst_off + (cur as u32);
+                Self::dbg_probe_ctrl(
+                    model,
+                    3,
+                    0,
+                    0,
+                    false,
+                    va,
+                    take as u32,
+                    None,
+                    Some(&mut buf[out_off + cur..out_off + cur + take]),
+                )?;
+                cur += take;
+                rem -= take;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prefill_restore_layer_dn(
+        &self,
+        model: &Qwen4MoeHexagonModel,
+        layer: usize,
+        buf: &[u8],
+    ) -> Result<(), String> {
+        let ldesc = &model.layer_descs[layer];
+        let qkv_dim = model.cfg.ssm_qkv_dim();
+        let conv_bytes = 3 * qkv_dim * 4;
+        let s_bytes = model.cfg.ssm_num_v_heads * model.cfg.ssm_state_size * model.cfg.ssm_v_head_dim() * 4;
+        if buf.len() < conv_bytes + s_bytes {
+            return Err("prefill_restore_layer_dn buffer too small".into());
+        }
+        const CHUNK: usize = 256 * 1024;
+        for (dst_off, n, in_off) in [
+            (ldesc.state_conv_off, conv_bytes, 0usize),
+            (ldesc.state_s_off, s_bytes, conv_bytes),
+        ] {
+            let mut rem = n;
+            let mut cur = 0usize;
+            while rem > 0 {
+                let take = rem.min(CHUNK);
+                let va = (self.state_dsp_va as u32) + dst_off + (cur as u32);
+                Self::dbg_probe_ctrl(
+                    model,
+                    4,
+                    0,
+                    0,
+                    false,
+                    va,
+                    take as u32,
+                    Some(&buf[in_off + cur..in_off + cur + take]),
+                    None,
+                )?;
+                cur += take;
+                rem -= take;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn report_trunk_steps(&self, label: &str) {
         let mut ticks = [0u64; Q4_TRUNK_STEPS.len() + 1];
         // SAFETY: plain integers, viewed as bytes for the call.
@@ -217,6 +335,7 @@ impl Qwen4MoeHexagonSession {
         let batch_log = batch_log?;
 
         self.compute_final_logits_batch(model, b)?;
+        self.verify_logits_valid = true;
         if logits_out.len() < b {
             logits_out.resize_with(b, || vec![0.0f32; vocab]);
         }

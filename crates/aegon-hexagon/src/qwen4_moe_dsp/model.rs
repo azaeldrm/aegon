@@ -255,6 +255,23 @@ pub struct Qwen4MoeHexagonModel {
     pub(super) output_hc_norm: Vec<f32>,
     pub(super) output_hc_down: String,
     pub(super) output_hc_up: String,
+    pub(super) output_hc_ptr: *mut u8,
+    pub(super) output_hc_size: usize,
+    pub(super) output_hc_dsp_va: u64,
+    pub(super) output_hc_norm_off: u32,
+    pub(super) output_hc_down_qs_off: u32,
+    pub(super) output_hc_down_sc_off: u32,
+    pub(super) output_hc_up_qs_off: u32,
+    pub(super) output_hc_up_sc_off: u32,
+    pub(super) ple_dsp_ptr: *mut u8,
+    pub(super) ple_dsp_size: usize,
+    pub(super) ple_dsp_va: u64,
+    pub(super) ple_norm_key_off: u32,
+    pub(super) ple_key_qs_off: u32,
+    pub(super) ple_key_sc_off: u32,
+    pub(super) ple_val_qs_off: u32,
+    pub(super) ple_val_sc_off: u32,
+    pub(super) ple_val_out_off: u32,
     pub(super) lm_head_name: String,
     pub(super) lm_head_ptr: *mut u8,
     pub(super) lm_head_size: usize,
@@ -282,7 +299,10 @@ impl Qwen4MoeHexagonModel {
     #[inline]
     pub fn pinned_trunk_bytes(&self) -> u64 {
         let slabs: u64 = self.slabs.iter().map(|s| s.size as u64).sum();
-        slabs.saturating_add(self.lm_head_size as u64)
+        slabs
+            .saturating_add(self.lm_head_size as u64)
+            .saturating_add(self.output_hc_size as u64)
+            .saturating_add(self.ple_dsp_size as u64)
     }
 
     #[inline]
@@ -684,6 +704,194 @@ impl Qwen4MoeHexagonModel {
             }
         }
 
+        let mut output_hc_ptr = std::ptr::null_mut();
+        let mut output_hc_size = 0usize;
+        let mut output_hc_dsp_va = 0u64;
+        let mut output_hc_norm_off = 0u32;
+        let mut output_hc_down_qs_off = 0u32;
+        let mut output_hc_down_sc_off = 0u32;
+        let mut output_hc_up_qs_off = 0u32;
+        let mut output_hc_up_sc_off = 0u32;
+        let ohc_down_name = "output_hc_down.weight";
+        let ohc_up_name = "output_hc_up.weight";
+        let ohc_dsp_ok = cfg.hidden_size.is_multiple_of(256)
+            && cfg.hc_lowrank.is_multiple_of(256)
+            && cfg.hc_count <= 4
+            && cfg.hc_hidden_size() <= 8192
+            && weights.hadamard_log2(ohc_down_name) == 0
+            && weights.hadamard_log2(ohc_up_name) == 0
+            && !weights.is_q2_g32(ohc_down_name)
+            && !weights.is_q2_g64(ohc_down_name)
+            && !weights.is_q3_g32(ohc_down_name)
+            && !weights.is_q2_g32(ohc_up_name)
+            && !weights.is_q2_g64(ohc_up_name)
+            && !weights.is_q3_g32(ohc_up_name);
+        if ohc_dsp_ok
+            && let (Ok(down_sz), Ok(up_sz)) = (
+                weights.q4_soa_size_bytes(ohc_down_name),
+                weights.q4_soa_size_bytes(ohc_up_name),
+            )
+        {
+            let mut cur = 0u64;
+            let n_off = cur as u32;
+            cur += (output_hc_norm.len() * 4) as u64;
+            cur = align_up(cur, DATA_ALIGN);
+            let d_qs_off = cur as u32;
+            cur += down_sz as u64;
+            cur = align_up(cur, DATA_ALIGN);
+            let u_qs_off = cur as u32;
+            cur += up_sz as u64;
+            let alloc_sz = align_up(cur, 4096) as usize;
+            let ohc_fits = check_mandatory_pinned_for_mem(
+                trunk_pinned_so_far.saturating_add(alloc_sz as u64),
+                state_total_bytes as u64,
+                0,
+                mem_at_load,
+            )
+            .is_ok();
+            if ohc_fits && let Ok(p) = rpc.alloc_rpcmem(alloc_sz) {
+                let dst = unsafe { std::slice::from_raw_parts_mut(p, alloc_sz) };
+                dst.fill(0);
+                for (i, &val) in output_hc_norm.iter().enumerate() {
+                    let off = n_off as usize + i * 4;
+                    dst[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                }
+                let wrote_ok = weights
+                    .write_matrix_as_q4_soa(ohc_down_name, &mut dst[d_qs_off as usize..d_qs_off as usize + down_sz])
+                    .is_ok()
+                    && weights
+                        .write_matrix_as_q4_soa(ohc_up_name, &mut dst[u_qs_off as usize..u_qs_off as usize + up_sz])
+                        .is_ok();
+                if wrote_ok {
+                    if let Ok(fd) = rpc.to_fd(p) {
+                        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: p.cast(), n_len: alloc_sz } }];
+                        let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                        if let Ok(rva) = rpc.map_static(fd, p as u64, alloc_sz) {
+                            if rva != 0 && rva <= u32::MAX as u64 {
+                                output_hc_ptr = p;
+                                output_hc_size = alloc_sz;
+                                output_hc_dsp_va = rva;
+                                output_hc_norm_off = n_off;
+                                output_hc_down_qs_off = d_qs_off;
+                                output_hc_down_sc_off = d_qs_off + q4_g32_scales_offset(lr, hc_hs) as u32;
+                                output_hc_up_qs_off = u_qs_off;
+                                output_hc_up_sc_off = u_qs_off + q4_g32_scales_offset(hc_hs, lr) as u32;
+                            } else {
+                                if rva != 0 {
+                                    rpc.unmap_static(rva, alloc_sz);
+                                }
+                                rpc.free_rpcmem(p);
+                            }
+                        } else {
+                            rpc.free_rpcmem(p);
+                        }
+                    } else {
+                        rpc.free_rpcmem(p);
+                    }
+                } else {
+                    rpc.free_rpcmem(p);
+                }
+            }
+        }
+
+        let mut ple_dsp_ptr = std::ptr::null_mut();
+        let mut ple_dsp_size = 0usize;
+        let mut ple_dsp_va = 0u64;
+        let mut ple_norm_key_off = 0u32;
+        let mut ple_key_qs_off = 0u32;
+        let mut ple_key_sc_off = 0u32;
+        let mut ple_val_qs_off = 0u32;
+        let mut ple_val_sc_off = 0u32;
+        let mut ple_val_out_off = 0u32;
+        if let Some(ple_l) = ple_weights.iter().position(|w| w.is_some())
+            && let Some(ref pw) = ple_weights[ple_l]
+            && cfg.hidden_size.is_multiple_of(256)
+            && cfg.hc_count <= 4
+            && cfg.hc_hidden_size() <= 8192
+            && cfg.ple_embed_dim().is_multiple_of(256)
+            && cfg.ple_embed_dim() <= 2048
+            && weights.hadamard_log2(&pw.key_proj) == 0
+            && weights.hadamard_log2(&pw.value_proj) == 0
+            && !weights.is_q2_g32(&pw.key_proj)
+            && !weights.is_q2_g64(&pw.key_proj)
+            && !weights.is_q3_g32(&pw.key_proj)
+            && !weights.is_q2_g32(&pw.value_proj)
+            && !weights.is_q2_g64(&pw.value_proj)
+            && !weights.is_q3_g32(&pw.value_proj)
+            && let (Ok(ksz), Ok(vsz)) = (
+                weights.q4_soa_size_bytes(&pw.key_proj),
+                weights.q4_soa_size_bytes(&pw.value_proj),
+            )
+        {
+            let emb_dim = cfg.ple_embed_dim();
+            let mut cur = 0u64;
+            let nk_off = cur as u32;
+            cur += (pw.norm_key.len() * 4) as u64;
+            cur = align_up(cur, DATA_ALIGN);
+            let k_qs_off = cur as u32;
+            cur += ksz as u64;
+            cur = align_up(cur, DATA_ALIGN);
+            let v_qs_off = cur as u32;
+            cur += vsz as u64;
+            cur = align_up(cur, DATA_ALIGN);
+            let vo_off = cur as u32;
+            cur += (hs * 4) as u64;
+            let alloc_sz = align_up(cur, 4096) as usize;
+            let ple_fits = check_mandatory_pinned_for_mem(
+                trunk_pinned_so_far
+                    .saturating_add(output_hc_size as u64)
+                    .saturating_add(alloc_sz as u64),
+                state_total_bytes as u64,
+                0,
+                mem_at_load,
+            )
+            .is_ok();
+            if ple_fits && let Ok(p) = rpc.alloc_rpcmem(alloc_sz) {
+                let dst = unsafe { std::slice::from_raw_parts_mut(p, alloc_sz) };
+                dst.fill(0);
+                for (i, &val) in pw.norm_key.iter().enumerate() {
+                    let off = nk_off as usize + i * 4;
+                    dst[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                }
+                let wrote_ok = weights
+                    .write_matrix_as_q4_soa(&pw.key_proj, &mut dst[k_qs_off as usize..k_qs_off as usize + ksz])
+                    .is_ok()
+                    && weights
+                        .write_matrix_as_q4_soa(&pw.value_proj, &mut dst[v_qs_off as usize..v_qs_off as usize + vsz])
+                        .is_ok();
+                if wrote_ok {
+                    if let Ok(fd) = rpc.to_fd(p) {
+                        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: p.cast(), n_len: alloc_sz } }];
+                        let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                        if let Ok(rva) = rpc.map_static(fd, p as u64, alloc_sz) {
+                            if rva != 0 && rva <= u32::MAX as u64 {
+                                ple_dsp_ptr = p;
+                                ple_dsp_size = alloc_sz;
+                                ple_dsp_va = rva;
+                                ple_norm_key_off = nk_off;
+                                ple_key_qs_off = k_qs_off;
+                                ple_key_sc_off = k_qs_off + q4_g32_scales_offset(hc_hs, emb_dim) as u32;
+                                ple_val_qs_off = v_qs_off;
+                                ple_val_sc_off = v_qs_off + q4_g32_scales_offset(hs, emb_dim) as u32;
+                                ple_val_out_off = vo_off;
+                            } else {
+                                if rva != 0 {
+                                    rpc.unmap_static(rva, alloc_sz);
+                                }
+                                rpc.free_rpcmem(p);
+                            }
+                        } else {
+                            rpc.free_rpcmem(p);
+                        }
+                    } else {
+                        rpc.free_rpcmem(p);
+                    }
+                } else {
+                    rpc.free_rpcmem(p);
+                }
+            }
+        }
+
         let half_r = cfg.rotary_dim / 2;
         let inv_freq: Vec<f32> = (0..half_r)
             .map(|k| 1.0 / cfg.rope_theta.powf((2 * k) as f32 / cfg.rotary_dim as f32))
@@ -707,6 +915,23 @@ impl Qwen4MoeHexagonModel {
             output_hc_norm,
             output_hc_down: "output_hc_down.weight".to_string(),
             output_hc_up: "output_hc_up.weight".to_string(),
+            output_hc_ptr,
+            output_hc_size,
+            output_hc_dsp_va,
+            output_hc_norm_off,
+            output_hc_down_qs_off,
+            output_hc_down_sc_off,
+            output_hc_up_qs_off,
+            output_hc_up_sc_off,
+            ple_dsp_ptr,
+            ple_dsp_size,
+            ple_dsp_va,
+            ple_norm_key_off,
+            ple_key_qs_off,
+            ple_key_sc_off,
+            ple_val_qs_off,
+            ple_val_sc_off,
+            ple_val_out_off,
             lm_head_name,
             lm_head_ptr,
             lm_head_size,
@@ -760,6 +985,63 @@ impl Qwen4MoeHexagonModel {
     }
 
     #[inline]
+    pub(super) fn ple_proj_desc(&self) -> Option<Qwen4PleProjDesc> {
+        if self.ple_dsp_va == 0
+            || self.ple_dsp_va > u32::MAX as u64
+            || (self.ple_dsp_va & 127) != 0
+        {
+            return None;
+        }
+        Some(Qwen4PleProjDesc {
+            hs: self.cfg.hidden_size as u32,
+            hc: self.cfg.hc_count as u32,
+            emb_dim: self.cfg.ple_embed_dim() as u32,
+            eps: self.cfg.rms_norm_eps,
+            ple_slab_va: self.ple_dsp_va as u32,
+            norm_key_off: self.ple_norm_key_off,
+            key_qs_off: self.ple_key_qs_off,
+            key_sc_off: self.ple_key_sc_off,
+            val_qs_off: self.ple_val_qs_off,
+            val_sc_off: self.ple_val_sc_off,
+            val_out_off: self.ple_val_out_off,
+            _pad: 0u32,
+        })
+    }
+
+    #[inline]
+    pub(super) fn output_head_desc(&self, flags: u32) -> Option<Qwen4OutputHeadDesc> {
+        if self.output_hc_dsp_va == 0
+            || self.output_hc_dsp_va > u32::MAX as u64
+            || (self.output_hc_dsp_va & 127) != 0
+        {
+            return None;
+        }
+        let (lm_va, lm_sc_off) = if (flags & Q4_OUT_HEAD_FLAG_TOP2) != 0 {
+            let (va, sc, _) = self.lm_head_dsp_info_any()?;
+            (va, sc)
+        } else {
+            (0u32, 0u32)
+        };
+        Some(Qwen4OutputHeadDesc {
+            flags,
+            hs: self.cfg.hidden_size as u32,
+            hc: self.cfg.hc_count as u32,
+            lr: self.cfg.hc_lowrank as u32,
+            vocab: self.cfg.vocab_size as u32,
+            eps: self.cfg.rms_norm_eps,
+            hc_slab_va: self.output_hc_dsp_va as u32,
+            norm_off: self.output_hc_norm_off,
+            down_qs_off: self.output_hc_down_qs_off,
+            down_sc_off: self.output_hc_down_sc_off,
+            up_qs_off: self.output_hc_up_qs_off,
+            up_sc_off: self.output_hc_up_sc_off,
+            lm_head_va: lm_va,
+            lm_head_sc_off: lm_sc_off,
+            _pad: [0u32; 2],
+        })
+    }
+
+    #[inline]
     pub(super) fn layer_router_f32(&self, layer: usize) -> &[f32] {
         let slab_idx = layer / LAYERS_PER_SLAB;
         let off = self.layer_descs[layer].router_f32_off as usize;
@@ -778,6 +1060,18 @@ impl Drop for Qwen4MoeHexagonModel {
                 self.rpc.unmap_static(s.dsp_va, s.size);
             }
             self.rpc.free_rpcmem(s.ptr);
+        }
+        if !self.ple_dsp_ptr.is_null() {
+            if self.ple_dsp_va != 0 {
+                self.rpc.unmap_static(self.ple_dsp_va, self.ple_dsp_size);
+            }
+            self.rpc.free_rpcmem(self.ple_dsp_ptr);
+        }
+        if !self.output_hc_ptr.is_null() {
+            if self.output_hc_dsp_va != 0 {
+                self.rpc.unmap_static(self.output_hc_dsp_va, self.output_hc_size);
+            }
+            self.rpc.free_rpcmem(self.output_hc_ptr);
         }
         if !self.lm_head_ptr.is_null() {
             if self.lm_head_dsp_va != 0 {

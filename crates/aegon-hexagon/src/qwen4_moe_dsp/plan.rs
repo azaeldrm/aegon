@@ -64,31 +64,211 @@ pub(super) fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
     moe_end <= Q4_PREFILL_L2_BYTES && exp_out_end <= Q4_PREFILL_CANONICAL_L2_BYTES
 }
 
-pub(super) fn compute_max_prefill_batch(cfg: &Qwen4MoeConfig, cache_slots: usize, requested_b: usize) -> usize {
-    let cap_b = requested_b.clamp(1, Q4_PREFILL_MAX_B);
+pub(super) const Q4P_Q2G_TOK_STRIDE: usize = 2432;
+pub(super) const Q4P_Q3G_TOK_STRIDE: usize = 2688;
+pub(super) const Q4P_TOTAL_L2_BYTES: usize = 13824 * 1024;
+
+pub(super) fn supports_big_prefill_batch(cfg: &Qwen4MoeConfig) -> bool {
+    cfg.hc_count > 1
+        && cfg.hc_count <= 4
+        && cfg.hidden_size <= 2048
+        && (cfg.hidden_size & 511) == 0
+        && cfg.num_experts_per_tok <= 16
+        && cfg.ple_layers.len() <= 1
+}
+
+pub(super) fn q4p_big_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize, is_mixed: bool) -> bool {
+    if batch == 0 || batch > Q4P_BIG_MAX_B || !supports_big_prefill_batch(cfg) {
+        return false;
+    }
+    let hs = cfg.hidden_size;
+    let hc = cfg.hc_count;
+    let hc_hs = cfg.hc_hidden_size();
+    let lr = cfg.hc_lowrank;
+    let qkv_dim = cfg.ssm_qkv_dim();
+    let inner = cfg.ssm_inner_size;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let sub_b = batch.min(Q4_PREFILL_MAX_B);
+
+    let persist_end = q4p_align128(batch * hc_hs * 4)
+        + q4p_align128(batch * hs * 4)
+        + q4p_align128(batch * hc * 4)
+        + q4p_align128(batch * Q4P_Q2G_TOK_STRIDE)
+        + if is_mixed {
+            q4p_align128(batch * Q4P_Q3G_TOK_STRIDE)
+        } else {
+            0
+        };
+    if persist_end >= Q4P_TOTAL_L2_BYTES {
+        return false;
+    }
+    let sub_scratch = persist_end + q4p_align128(sub_b * hs * 4);
+    let hc_end = sub_scratch
+        + q4p_align128(sub_b * hc_hs * 4)
+        + q4p_align128(sub_b * (lr + hc) * 4)
+        + q4p_align128(sub_b * lr * 4)
+        + q4p_align128(sub_b * hc_hs * 4);
+    if hc_end > Q4P_TOTAL_L2_BYTES {
+        return false;
+    }
+    if (0..cfg.num_hidden_layers).any(|l| cfg.is_recurrent(l)) {
+        let qkv_gate_bytes = q4p_align128(sub_b * (qkv_dim + inner) * 4);
+        let qkv_bytes = q4p_align128(sub_b * qkv_dim * 4);
+        let inner_bytes = q4p_align128(sub_b * inner * 4);
+        let hs_bytes = q4p_align128(sub_b * hs * 4);
+        let z_off = sub_scratch + qkv_gate_bytes.max(qkv_bytes + inner_bytes);
+        let sub_off = if hs_bytes <= qkv_bytes {
+            sub_scratch
+        } else {
+            sub_scratch + qkv_bytes + inner_bytes
+        };
+        if z_off + inner_bytes > Q4P_TOTAL_L2_BYTES || sub_off + hs_bytes > Q4P_TOTAL_L2_BYTES {
+            return false;
+        }
+    }
+    if (0..cfg.num_hidden_layers).any(|l| !cfg.is_recurrent(l)) {
+        let q_gate_bytes = q4p_align128(sub_b * q_dim * 2 * 4);
+        let kv_bytes = q4p_align128(sub_b * kv_dim * 4);
+        let q_bytes = q4p_align128(sub_b * q_dim * 4);
+        let hs_bytes = q4p_align128(sub_b * hs * 4);
+        let rope_end = sub_scratch + q_gate_bytes + 2 * kv_bytes + 2 * q_bytes;
+        let out_end = sub_scratch + q_bytes + hs_bytes;
+        if rope_end > Q4P_TOTAL_L2_BYTES || out_end > Q4P_TOTAL_L2_BYTES {
+            return false;
+        }
+    }
+    let r_end = sub_scratch
+        + q4p_align128(sub_b * cfg.num_experts * 4)
+        + 2 * q4p_align128(sub_b * cfg.shared_expert_intermediate_size * 4);
+    if r_end > Q4P_TOTAL_L2_BYTES {
+        return false;
+    }
+    let exp_out_end = persist_end + q4p_align128(batch * cfg.num_experts_per_tok * hs * 4);
+    exp_out_end <= Q4P_TOTAL_L2_BYTES
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PrefillBatchChoice {
+    pub(super) used: usize,
+    pub(super) requested: usize,
+}
+
+#[inline]
+pub(super) fn is_striped_exp_fmt(fmt: u32) -> bool {
+    fmt == EXP_FMT_Q4_STRIPE || fmt == EXP_FMT_Q3_STRIPE
+}
+
+#[inline]
+pub(super) fn is_expert_striped(spec: ExpertStripeSpec) -> bool {
+    is_striped_exp_fmt(spec.exp_fmt) || is_striped_exp_fmt(spec.down_fmt)
+}
+
+#[inline]
+pub(super) fn is_big_batch_expert_fmt(spec: ExpertStripeSpec) -> bool {
+    !is_expert_striped(spec)
+        && matches!(spec.exp_fmt, 2..=5)
+        && matches!(spec.down_fmt, 2..=5)
+}
+
+pub(super) fn choose_prefill_batch(
+    cfg: &Qwen4MoeConfig,
+    expert_names: &[ExpertNames],
+    has_aux_hidden_layers: bool,
+    two_pool: Option<([usize; 2], [usize; 2])>,
+    single_pool_slots: usize,
+    env_prefill_b: Option<usize>,
+) -> PrefillBatchChoice {
+    let any_mixed = expert_names.iter().any(|e| e.is_aegon_mixed());
+    let all_big_fmt = expert_names
+        .iter()
+        .all(|e| is_big_batch_expert_fmt(e.stripe_spec()));
+    let allow_big = supports_big_prefill_batch(cfg) && !has_aux_hidden_layers && all_big_fmt;
+    let max_req = if allow_big {
+        Q4P_BIG_MAX_B
+    } else {
+        Q4_PREFILL_MAX_B
+    };
+    let requested = env_prefill_b.unwrap_or(max_req).max(1);
+    let clamped_req = requested.min(max_req);
+    let used = if let Some((caps, max_layer)) = two_pool {
+        compute_max_prefill_batch_two_pool_big(cfg, caps, max_layer, any_mixed, clamped_req)
+    } else {
+        compute_max_prefill_batch_big(cfg, single_pool_slots, any_mixed, clamped_req)
+    };
+    PrefillBatchChoice { used, requested }
+}
+
+pub(super) fn format_prefill_b(used: usize, requested: usize) -> String {
+    if used < requested {
+        format!("B={used} (asked {requested})")
+    } else {
+        format!("B={used}")
+    }
+}
+
+pub(super) fn compute_max_prefill_batch_big(
+    cfg: &Qwen4MoeConfig,
+    cache_slots: usize,
+    is_mixed: bool,
+    requested_b: usize,
+) -> usize {
+    let cap_b = if supports_big_prefill_batch(cfg) {
+        requested_b.clamp(1, Q4P_BIG_MAX_B)
+    } else {
+        requested_b.clamp(1, Q4_PREFILL_MAX_B)
+    };
     for b in (1..=cap_b).rev() {
         let max_uniq = (b * cfg.num_experts_per_tok).min(cfg.num_experts);
-        if max_uniq + 16 <= cache_slots && q4p_batch_fits_l2(cfg, b) {
+        if max_uniq + 16 > cache_slots {
+            continue;
+        }
+        if b <= Q4_PREFILL_MAX_B {
+            if q4p_batch_fits_l2(cfg, b) {
+                return b;
+            }
+        } else if q4p_big_batch_fits_l2(cfg, b, is_mixed) {
             return b;
         }
     }
     0
 }
 
-pub(super) fn compute_max_prefill_batch_two_pool(
+pub(super) fn compute_max_prefill_batch_two_pool_big(
     cfg: &Qwen4MoeConfig,
     class_caps: [usize; 2],
     max_layer_experts: [usize; 2],
+    is_mixed: bool,
     requested_b: usize,
 ) -> usize {
-    let cap_b = requested_b.clamp(1, Q4_PREFILL_MAX_B);
+    let cap_b = if supports_big_prefill_batch(cfg) {
+        requested_b.clamp(1, Q4P_BIG_MAX_B)
+    } else {
+        requested_b.clamp(1, Q4_PREFILL_MAX_B)
+    };
     for b in (1..=cap_b).rev() {
         let need0 = (b * cfg.num_experts_per_tok).min(max_layer_experts[0]);
         let need1 = (b * cfg.num_experts_per_tok).min(max_layer_experts[1]);
-        if need0 + 16 <= class_caps[0]
-            && need1 + 16 <= class_caps[1]
-            && q4p_batch_fits_l2(cfg, b)
-        {
+        if need0 + 16 > class_caps[0] || need1 + 16 > class_caps[1] {
+            continue;
+        }
+        if b <= Q4_PREFILL_MAX_B {
+            if q4p_batch_fits_l2(cfg, b) {
+                return b;
+            }
+        } else if q4p_big_batch_fits_l2(cfg, b, is_mixed) {
+            return b;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+pub(super) fn compute_max_prefill_batch(cfg: &Qwen4MoeConfig, cache_slots: usize, requested_b: usize) -> usize {
+    let cap_b = requested_b.clamp(1, Q4_PREFILL_MAX_B);
+    for b in (1..=cap_b).rev() {
+        let max_uniq = (b * cfg.num_experts_per_tok).min(cfg.num_experts);
+        if max_uniq + 16 <= cache_slots && q4p_batch_fits_l2(cfg, b) {
             return b;
         }
     }
@@ -133,7 +313,7 @@ pub(super) fn resolve_tok_rank_k(
     tok: usize,
     expert: u32,
     top_k: usize,
-    used_mask: &mut [u16; Q4_PREFILL_MAX_B],
+    used_mask: &mut [u16],
 ) -> u8 {
     let r = &routes[tok];
     let mask = used_mask[tok];
@@ -275,8 +455,10 @@ impl LayerExpertPlan<'_> {
 }
 
 pub(crate) struct PrefillExpertPlan<'a> {
+    pub(crate) unique_experts: u64,
     pub(crate) hit_groups: Vec<Qwen4ExpGroup>,
     pub(crate) miss_groups: Vec<Qwen4ExpGroup>,
+    pub(crate) miss_group_ranges: Vec<std::ops::Range<usize>>,
     pub(crate) miss_ptrs: Vec<usize>,
     pub(crate) miss_sync_lens: Vec<usize>,
     pub(crate) miss_jobs: Vec<Option<MissJob<'a>>>,
