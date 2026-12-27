@@ -1205,6 +1205,51 @@ What changed:
 - **An intermediate build was slower on prefill and drafted decode** (613-token prefill `9.85`, drafted needle `5.27`): `madvise` at prefetch submit blocked the decode thread. Removed in the final build.
 - MiniCPM5-15B-A2.5B was not on the phone and was not measured.
 
+### AA. HMX prefill, 128-token expert batches and a shorter in-memory decode step for `Qwen4-35B-A3B` (`feature/qwen4-hmx-vtcm`, `54277f0` and `88be31f`, 2026-12-27, S24 Ultra)
+
+Before = `v0.2.0` (`f030b55`). Hexagon, `Qwen4-35B-A3B` `Q2_G64`, `--temp 0`, `--max-ctx 2048`, `AEGON_PROFILE=1`, unplugged. Session 1: battery 40% to 20%, 34–39 °C, mirrored order. Session 2 (batch sizes): battery 13% down to 4%, 26–32 °C. No Aegon crash. `ORION-9472` was found in every normal needle run.
+
+What changed:
+- **HMX on the non-expert prefill layers** (`Q4_G32`), clean-room, with HVX as the fallback (`AEGON_HEXAGON_QWEN4_TRUNK_HMX=0`).
+- **Expert batches of up to 128 prompt tokens** (`AEGON_HEXAGON_PREFILL_B`): each expert that is read serves more tokens.
+- **Token pick on the DSP** (`AEGON_HEX_ARGMAX=0` turns it off), **embedding projection on the DSP with its lookups on a persistent worker** (`AEGON_HEX_PLE_DSP=0` turns the DSP part off), and the router and shared expert fused into one stage: worker barriers per token 480 to 440.
+
+**AA1. Prefill of the 624-token needle prompt, tok/s, drafting off**
+
+| Build | Batch | Session | Runs |
+| :--- | :---: | :---: | :---: |
+| `v0.2.0` | 32 | 1 | `11.19`, `11.72` |
+| New, HMX off | 32 | 1 | `11.70`, `11.48` |
+| New, HMX on | 32 | 1 | `13.16`–`13.84` (6 runs of `50f72d2`) |
+| New, HMX on | 32 | 2 | `13.75`, `13.97` |
+| New, HMX on | 64 | 2 | `17.32`, `13.54` |
+| **New, HMX on (default)** | **128** | 2 | **`18.19`, `17.42`** |
+
+The slower batch-64 run had fewer expert cache slots (2,103 against 2,655). Expert bytes loaded per prompt token: about 35 MiB at batch 32 with a full cache, 26–28 MiB at batch 128. The logits hash is the same for all three batch sizes.
+
+**AA2. Where batch-32 prefill time goes on the DSP, ms per layer and 32-token batch, HMX off → on**: non-expert layers `20.0` → `10.4` (`qkv` `5.0` → `0.8`, `hc_up` `2.5` → `0.5`, `ssm_out` `1.4` → `0.35`, `attn_qkv` `1.3` → `0.2`, shared expert `1.3` → `0.3`), routed experts `19.7` → `19.6` (still HVX), DeltaNet recurrence `0.95`. With all experts already in memory: `19.39` → `25.66` tok/s.
+
+**AA3. Decode**
+
+| | `v0.2.0` | DSP token pick (`50f72d2`) | All changes (`54277f0`) |
+| :--- | :---: | :---: | :---: |
+| ms per token, experts in memory (`AEGON_MOE_REPLAY=1`, 1 run) | `56.9` | `54.6` | **`48.6`** |
+| of that, NPU calls | `48.7` | `48.2` | `47.6` |
+| Prose, 127 tokens, tok/s (2 runs) | `9.18`, `9.60` | `9.41`, `9.49` | `9.51`, `9.88` |
+| Needle, drafting on, tok/s (1 run) | `6.60` | `6.53` | `6.44` |
+
+The in-memory gain is CPU work removed; the NPU part barely moved. Real prose decode still waits for flash, and its gain is within run-to-run variation. The 40 fewer barriers were worth about 0.3 ms per token.
+
+**AA4. Output compared with `v0.2.0`**
+- With HMX, the DSP token pick and the DSP embedding projection off, logits hashes equal `v0.2.0` (prose `3042c751682e8388`, needle `20ad0e56f04ecbc3`).
+- The DSP token pick and the stage fusion did not change any text.
+- HMX and the DSP embedding projection each change some wording: both prompts diverge from `v0.2.0` partway through, with fluent text on both sides. Answer quality on real prompts was not measured.
+
+**Not measured or not usable**
+- From 8% battery on, the phone throttled (NPU call overhead up to 18 ms per step), so the speeds of the last five runs of session 2 are not reported: batch 128 without HMX, batch 128 with drafting, and the in-memory replays.
+- How the in-memory gain splits between the lookup worker and the DSP projection.
+- MiniCPM5-15B was not run; it keeps batches of 32.
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).
