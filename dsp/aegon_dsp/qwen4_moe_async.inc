@@ -1,3 +1,12 @@
+// HMX provenance:
+//   No new HMX instruction sequences or tile layouts are added in this file.
+//   It only dispatches existing helpers from `dsp/aegon_dsp/hmx_f16.inc`
+//   (`hmx_can_handle`, `hmx_mat_eligible`, `hmx_prepare_act_f32`, and
+//   `dispatch_hmx_mat_gemm_b`), which cite Qualcomm Hexagon HMX Programmer's
+//   Reference Manual 80-N2040-62 Rev AA, upstream LLVM a3d24e4a (Apache-2.0),
+//   google/XNNPACK (BSD-3), qualcomm/hexagon-mlir (BSD-3), qualcomm/fastrpc
+//   cee3789f (BSD-3), and oxstack/oxe fd0f0088 (MIT).
+
 static inline void q4p_dispatch_quant_xb(const float *x_all, uint32_t batch, uint32_t cols) {
     g_ctx.job_kind = JOB_KIND_QUANT_B;
     g_ctx.quant_job.src0 = x_all;

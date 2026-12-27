@@ -1,3 +1,14 @@
+// HMX provenance:
+//   No new HMX instruction sequences or tile layouts are added in this file.
+//   The host-sim tests only invoke `op_init`, `q4p_hc_mix_batch`,
+//   `q4p_hmx_try_prep_act`, and `q4p_hmx_try_mat_gemm_b` (reusing existing
+//   `dsp/aegon_dsp/hmx_f16.inc` helpers: `hmx_can_handle`, `hmx_mat_eligible`,
+//   `hmx_prepare_act_f32`, `dispatch_hmx_mat_gemm_b`, plus `g_hmx.ok` and
+//   `g_hmx_sim_fail_after`), citing Qualcomm Hexagon HMX Programmer's Reference
+//   Manual 80-N2040-62 Rev AA, upstream LLVM a3d24e4a (Apache-2.0),
+//   google/XNNPACK (BSD-3), qualcomm/hexagon-mlir (BSD-3), qualcomm/fastrpc
+//   cee3789f (BSD-3), and oxstack/oxe fd0f0088 (MIT).
+
 #define _GNU_SOURCE
 #include <math.h>
 #include <pthread.h>
