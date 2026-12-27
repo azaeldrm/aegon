@@ -136,7 +136,7 @@ fn qwen35_moe_step_link_flushes_miss_ptrs_and_quiesces_before_batch() {
         .find("fn run_method16_chunk(")
         .expect("find run_method16_chunk");
     assert!(
-        q4_src[m16_start..m16_start + 512].contains("link.pause()"),
+        q4_src[m16_start..m16_start + 1024].contains("link.pause()"),
         "Qwen4MoeHexagonSession::run_method16_chunk must pause Method 27 before Method 16"
     );
 }

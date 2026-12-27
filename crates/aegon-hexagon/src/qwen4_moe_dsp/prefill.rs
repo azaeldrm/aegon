@@ -284,6 +284,11 @@ impl Qwen4MoeHexagonSession {
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
     ) -> Result<Qwen4VerifyStats, String> {
+        let ple_prefetched = if capture_snaps {
+            self.prepare_ple_dsp_for_verify(model, chunk_toks)?
+        } else {
+            None
+        };
         if let Some(link) = self.step_link.as_mut() {
             link.pause()?;
         }
@@ -298,6 +303,7 @@ impl Qwen4MoeHexagonSession {
             h_streams_b,
             aux_batch,
             routes,
+            ple_prefetched,
             &mut dummy_prof,
             &mut dummy_warm,
         )
@@ -314,6 +320,7 @@ impl Qwen4MoeHexagonSession {
         h_streams_b: &mut [f32],
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
+        ple_prefetched: Option<Vec<NgramPrep>>,
         prof: &mut PrefillProf,
         warm: &mut PrefillProf,
     ) -> Result<Qwen4VerifyStats, String> {
@@ -330,6 +337,7 @@ impl Qwen4MoeHexagonSession {
             h_streams_b,
             aux_batch,
             routes,
+            ple_prefetched,
             prof,
             warm,
         );
@@ -348,6 +356,7 @@ impl Qwen4MoeHexagonSession {
         h_streams_b: &mut [f32],
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
+        mut ple_prefetched: Option<Vec<NgramPrep>>,
         prof: &mut PrefillProf,
         warm: &mut PrefillProf,
     ) -> Result<Qwen4VerifyStats, String> {
@@ -388,7 +397,11 @@ impl Qwen4MoeHexagonSession {
             0u32
         };
         let t_embd = prof_on.then(Instant::now);
-        let mut ngram = self.start_ngram_prep(chunk_toks);
+        let mut ngram = if ple_prefetched.is_some() {
+            NgramAhead(None)
+        } else {
+            self.start_ngram_prep(chunk_toks)
+        };
 
         for (t, &tok) in chunk_toks.iter().enumerate() {
             model
@@ -428,7 +441,10 @@ impl Qwen4MoeHexagonSession {
             if !trunk_already_run {
                 if let Some(ple_w) = &model.ple_weights[l] {
                     let t_ple = prof_on.then(Instant::now);
-                    let prep = self.ngram_prep(&mut ngram, chunk_toks, ple_w)?;
+                    let prep = match ple_prefetched.take() {
+                        Some(p) => p,
+                        None => self.ngram_prep(&mut ngram, chunk_toks, ple_w)?,
+                    };
                     for (t, &tok) in chunk_toks.iter().enumerate() {
                         let base = t * hc_hs;
                         self.h_streams
@@ -1478,6 +1494,7 @@ impl Qwen4MoeHexagonSession {
                 &mut h_streams_b,
                 &mut aux_batch,
                 &mut routes,
+                None,
                 &mut prof,
                 &mut warm,
             ) {

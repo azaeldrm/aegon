@@ -491,11 +491,282 @@ static void dec_check_output_hc_and_head(uint32_t has_udma) {
         has_udma, max_mixed_diff, max_logit_diff, got_top2.best_id, cpu_argmax);
 }
 
+static void dec_check_ple_proj(uint32_t has_udma) {
+    (void)has_udma;
+    const uint32_t hs = 512u;
+    const uint32_t hc = 4u;
+    const uint32_t hc_hs = hc * hs;
+    const uint32_t emb_dim = 512u;
+    const float eps = 1e-6f;
+
+    uint32_t nk_off = 0u;
+    uint32_t nk_bytes = hc_hs * 4u;
+    uint32_t k_qs_off = (nk_bytes + 127u) & ~127u;
+    uint32_t k_qb = hc_hs * (emb_dim >> 1);
+    uint32_t k_sc_off = k_qs_off + k_qb;
+    uint32_t k_sb = hc_hs * (emb_dim >> 5) * 2u;
+    uint32_t v_qs_off = (k_sc_off + k_sb + 127u) & ~127u;
+    uint32_t v_qb = hs * (emb_dim >> 1);
+    uint32_t v_sc_off = v_qs_off + v_qb;
+    uint32_t v_sb = hs * (emb_dim >> 5) * 2u;
+    uint32_t vo_off = (v_sc_off + v_sb + 127u) & ~127u;
+    uint32_t slab_bytes = vo_off + hs * 4u;
+
+    uint8_t *slab = (uint8_t *)dec_xalloc_low32(slab_bytes);
+    float *nk = (float *)(slab + nk_off);
+    dec_fill_f32(nk, hc_hs, 0.7f, 1.3f);
+    dec_fill_q4(slab + k_qs_off, (uint16_t *)(slab + k_sc_off), hc_hs, emb_dim, 0.002f, 0.02f);
+    dec_fill_q4(slab + v_qs_off, (uint16_t *)(slab + v_sc_off), hs, emb_dim, 0.002f, 0.02f);
+
+    float *emb = (float *)dec_xalloc_low32(emb_dim * sizeof(float));
+    dec_fill_f32(emb, emb_dim, -1.0f, 1.0f);
+
+    int8_t *xq = (int8_t *)calloc(emb_dim, 1u);
+    float *xsc = (float *)calloc(emb_dim >> 5, sizeof(float));
+    int32_t *xsum = (int32_t *)calloc(emb_dim >> 5, sizeof(int32_t));
+    float *cpu_k = (float *)calloc(hc_hs, sizeof(float));
+    float *cpu_kn = (float *)calloc(hc_hs, sizeof(float));
+    float *cpu_v = (float *)calloc(hs, sizeof(float));
+    dec_cpu_quant_q8_g32(emb, emb_dim, xq, xsc, xsum);
+    dec_cpu_q4_gemv(slab + k_qs_off, (const uint16_t *)(slab + k_sc_off), hc_hs, emb_dim, xq, xsc, xsum, cpu_k);
+    dec_cpu_q4_gemv(slab + v_qs_off, (const uint16_t *)(slab + v_sc_off), hs, emb_dim, xq, xsc, xsum, cpu_v);
+    for (uint32_t s = 0u; s < hc; s++) {
+        dec_cpu_rmsnorm(cpu_k + s * hs, nk + s * hs, hs, eps, cpu_kn + s * hs);
+    }
+
+    qwen4_ple_proj_desc_t pd;
+    memset(&pd, 0, sizeof(pd));
+    pd.hs = hs;
+    pd.hc = hc;
+    pd.emb_dim = emb_dim;
+    pd.eps = eps;
+    pd.ple_slab_va = (uint32_t)(uintptr_t)slab;
+    pd.norm_key_off = nk_off;
+    pd.key_qs_off = k_qs_off;
+    pd.key_sc_off = k_sc_off;
+    pd.val_qs_off = v_qs_off;
+    pd.val_sc_off = v_sc_off;
+    pd.val_out_off = vo_off;
+
+    step_link_t *sl = (step_link_t *)dec_xalloc_low32(sizeof(step_link_t));
+    memcpy(sl->aux, &pd, sizeof(pd));
+    memcpy(sl->h_out, emb, emb_dim * sizeof(float));
+    sl->method = STEP_LINK_PLE_PROJ;
+    int32_t rc = step_link_run(sl);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL step_link STEP_LINK_PLE_PROJ rc=%d\n", rc);
+        exit(1);
+    }
+
+    const float *dsp_kn = sl->h_out;
+    const float *dsp_v = (const float *)(slab + vo_off);
+    float max_kn_diff = 0.0f;
+    float max_v_diff = 0.0f;
+    for (uint32_t i = 0u; i < hc_hs; i++) {
+        float d = fabsf(dsp_kn[i] - cpu_kn[i]);
+        if (d > max_kn_diff) max_kn_diff = d;
+    }
+    for (uint32_t i = 0u; i < hs; i++) {
+        float d = fabsf(dsp_v[i] - cpu_v[i]);
+        if (d > max_v_diff) max_v_diff = d;
+    }
+    if (max_kn_diff > 1e-2f || max_v_diff > 1e-2f) {
+        fprintf(stderr, "FAIL ple_proj diff too large: max_kn_diff=%g max_v_diff=%g\n", max_kn_diff, max_v_diff);
+        exit(1);
+    }
+
+    dec_xfree_low32(sl, sizeof(step_link_t));
+    free(cpu_v); free(cpu_kn); free(cpu_k); free(xsum); free(xsc); free(xq);
+    dec_xfree_low32(emb, emb_dim * sizeof(float));
+    dec_xfree_low32(slab, slab_bytes);
+    printf("PASS decode ple_proj (udma_emu=%u): max_kn_diff=%.6g max_v_diff=%.6g\n", has_udma, max_kn_diff, max_v_diff);
+}
+
+static uint32_t dec_bump(uint32_t *cur, uint32_t bytes, uint32_t align) {
+    uint32_t off = (*cur + align - 1u) & ~(align - 1u);
+    *cur = off + bytes;
+    return off;
+}
+
+static void dec_check_exact_bytes(const char *tag, const void *a, const void *b, size_t n) {
+    if (memcmp(a, b, n) != 0) {
+        const uint32_t *ua = (const uint32_t *)a;
+        const uint32_t *ub = (const uint32_t *)b;
+        for (size_t i = 0u; i < n / 4u; i++) {
+            if (ua[i] != ub[i]) {
+                fprintf(stderr, "FAIL %s: first diff idx=%zu ref=0x%08x got=0x%08x\n", tag, i, ua[i], ub[i]);
+                break;
+            }
+        }
+        exit(1);
+    }
+}
+
+static void dec_check_trunk_phase4_barriers(uint32_t has_udma) {
+    const uint32_t hs = 2048u, hc = 4u, lr = 256u, hc_hs = hc * hs;
+    const uint32_t n_exp = 256u, top_k = 8u, shexp_inter = 512u;
+    uint32_t bar_dn[2] = {0u, 0u};
+    uint32_t bar_fa[2] = {0u, 0u};
+
+    for (uint32_t is_fa = 0u; is_fa <= 1u; is_fa++) {
+        uint32_t cur = 0u, st_cur = 0u;
+        qwen4_layer_desc_t L;
+        memset(&L, 0, sizeof(L));
+        L.is_full_attn = is_fa;
+        L.hidden_size = hs;
+        L.hc_count = hc;
+        L.hc_lowrank = lr;
+        L.num_experts = n_exp;
+        L.top_k = top_k;
+        L.shexp_inter = shexp_inter;
+        L.rms_norm_eps = 1e-6f;
+        L.hc_attn_norm_off    = dec_bump(&cur, hc_hs * 4u, 128u);
+        L.hc_attn_down_qs_off = dec_bump(&cur, (lr + hc) * (hc_hs >> 1), 128u);
+        L.hc_attn_down_sc_off = dec_bump(&cur, (lr + hc) * (hc_hs >> 5) * 2u, 128u);
+        L.hc_attn_up_qs_off   = dec_bump(&cur, hc_hs * (lr >> 1), 128u);
+        L.hc_attn_up_sc_off   = dec_bump(&cur, hc_hs * (lr >> 5) * 2u, 128u);
+        uint32_t n_kh = 16u, n_vh = 32u, d_k = 128u, inner = 4096u;
+        uint32_t qkv_dim = 2u * n_kh * d_k + inner;
+        uint32_t qkv_total = qkv_dim + inner;
+        uint32_t n_heads = 16u, n_kv = 2u, hd = 256u, q_dim = n_heads * hd, kv_dim = n_kv * hd, kv_cap = 32u;
+        if (!is_fa) {
+            L.ssm_num_k_heads = n_kh; L.ssm_num_v_heads = n_vh; L.ssm_state_size = d_k; L.ssm_inner_size = inner;
+            L.qkv_gate_qs_off    = dec_bump(&cur, qkv_total * (hs >> 1), 128u);
+            L.qkv_gate_sc_off    = dec_bump(&cur, qkv_total * (hs >> 5) * 2u, 128u);
+            L.beta_alpha_f32_off = dec_bump(&cur, (2u * n_vh) * hs * 4u, 128u);
+            L.ssm_out_qs_off     = dec_bump(&cur, hs * (inner >> 1), 128u);
+            L.ssm_out_sc_off     = dec_bump(&cur, hs * (inner >> 5) * 2u, 128u);
+            L.ssm_conv1d_off     = dec_bump(&cur, qkv_dim * 4u * 4u, 128u);
+            L.ssm_a_off          = dec_bump(&cur, n_vh * 4u, 128u);
+            L.ssm_dt_bias_off    = dec_bump(&cur, n_vh * 4u, 128u);
+            L.ssm_norm_off       = dec_bump(&cur, d_k * 4u, 128u);
+            L.state_conv_off     = dec_bump(&st_cur, 3u * qkv_dim * 4u, 128u);
+            L.state_s_off        = dec_bump(&st_cur, n_vh * d_k * d_k * 4u, 128u);
+        } else {
+            L.num_heads = n_heads; L.num_kv_heads = n_kv; L.head_dim = hd; L.rotary_dim = 64u;
+            L.kv_capacity = kv_cap; L.pos = 8u;
+            L.q_qs_off   = dec_bump(&cur, (q_dim * 2u) * (hs >> 1), 128u);
+            L.q_sc_off   = dec_bump(&cur, (q_dim * 2u) * (hs >> 5) * 2u, 128u);
+            L.k_qs_off   = dec_bump(&cur, kv_dim * (hs >> 1), 128u);
+            L.k_sc_off   = dec_bump(&cur, kv_dim * (hs >> 5) * 2u, 128u);
+            L.v_qs_off   = dec_bump(&cur, kv_dim * (hs >> 1), 128u);
+            L.v_sc_off   = dec_bump(&cur, kv_dim * (hs >> 5) * 2u, 128u);
+            L.o_qs_off = dec_bump(&cur, hs * (q_dim >> 1), 128u);
+            L.o_sc_off = dec_bump(&cur, hs * (q_dim >> 5) * 2u, 128u);
+            L.q_norm_off = dec_bump(&cur, hd * 4u, 128u);
+            L.k_norm_off = dec_bump(&cur, hd * 4u, 128u);
+            L.kv_k_off   = dec_bump(&st_cur, (size_t)kv_cap * kv_dim * 4u, 128u);
+            L.kv_v_off   = dec_bump(&st_cur, (size_t)kv_cap * kv_dim * 4u, 128u);
+        }
+        L.hc_ffn_norm_off    = dec_bump(&cur, hc_hs * 4u, 128u);
+        L.hc_ffn_down_qs_off = dec_bump(&cur, (lr + hc) * (hc_hs >> 1), 128u);
+        L.hc_ffn_down_sc_off = dec_bump(&cur, (lr + hc) * (hc_hs >> 5) * 2u, 128u);
+        L.hc_ffn_up_qs_off   = dec_bump(&cur, hc_hs * (lr >> 1), 128u);
+        L.hc_ffn_up_sc_off   = dec_bump(&cur, hc_hs * (lr >> 5) * 2u, 128u);
+        L.router_f32_off     = dec_bump(&cur, n_exp * hs * 4u, 128u);
+        L.shexp_gate_inp_off = dec_bump(&cur, hs * 4u, 128u);
+        L.shexp_gate_qs_off  = dec_bump(&cur, shexp_inter * (hs >> 1), 128u);
+        L.shexp_gate_sc_off  = dec_bump(&cur, shexp_inter * (hs >> 5) * 2u, 128u);
+        L.shexp_up_qs_off    = dec_bump(&cur, shexp_inter * (hs >> 1), 128u);
+        L.shexp_up_sc_off    = dec_bump(&cur, shexp_inter * (hs >> 5) * 2u, 128u);
+        L.shexp_down_qs_off  = dec_bump(&cur, hs * (shexp_inter >> 1), 128u);
+        L.shexp_down_sc_off  = dec_bump(&cur, hs * (shexp_inter >> 5) * 2u, 128u);
+
+        uint8_t *slab = (uint8_t *)dec_xalloc_low32(cur);
+        uint8_t *st_init = (uint8_t *)dec_xalloc_low32(st_cur);
+        uint8_t *st_run = (uint8_t *)dec_xalloc_low32(st_cur);
+        L.slab_dsp_va = (uint32_t)(uintptr_t)slab;
+        L.state_dsp_va = (uint32_t)(uintptr_t)st_run;
+
+        dec_fill_f32((float *)(slab + L.hc_attn_norm_off), hc_hs, 0.7f, 1.3f);
+        dec_fill_q4(slab + L.hc_attn_down_qs_off, (uint16_t *)(slab + L.hc_attn_down_sc_off), lr + hc, hc_hs, 0.002f, 0.01f);
+        dec_fill_q4(slab + L.hc_attn_up_qs_off, (uint16_t *)(slab + L.hc_attn_up_sc_off), hc_hs, lr, 0.005f, 0.02f);
+        if (!is_fa) {
+            dec_fill_q4(slab + L.qkv_gate_qs_off, (uint16_t *)(slab + L.qkv_gate_sc_off), qkv_total, hs, 0.003f, 0.015f);
+            dec_fill_f32((float *)(slab + L.beta_alpha_f32_off), (size_t)(2u * n_vh) * hs, -0.05f, 0.05f);
+            dec_fill_q4(slab + L.ssm_out_qs_off, (uint16_t *)(slab + L.ssm_out_sc_off), hs, inner, 0.003f, 0.012f);
+            dec_fill_f32((float *)(slab + L.ssm_conv1d_off), (size_t)qkv_dim * 4u, -0.2f, 0.2f);
+            dec_fill_f32((float *)(slab + L.ssm_a_off), n_vh, -0.6f, -0.1f);
+            dec_fill_f32((float *)(slab + L.ssm_dt_bias_off), n_vh, -0.5f, 0.5f);
+            dec_fill_f32((float *)(slab + L.ssm_norm_off), d_k, 0.8f, 1.2f);
+            dec_fill_f32((float *)(st_init + L.state_conv_off), (size_t)3u * qkv_dim, -0.2f, 0.2f);
+            dec_fill_f32((float *)(st_init + L.state_s_off), (size_t)n_vh * d_k * d_k, -0.1f, 0.1f);
+        } else {
+            dec_fill_q4(slab + L.q_qs_off, (uint16_t *)(slab + L.q_sc_off), q_dim * 2u, hs, 0.003f, 0.015f);
+            dec_fill_q4(slab + L.k_qs_off, (uint16_t *)(slab + L.k_sc_off), kv_dim, hs, 0.003f, 0.015f);
+            dec_fill_q4(slab + L.v_qs_off, (uint16_t *)(slab + L.v_sc_off), kv_dim, hs, 0.003f, 0.015f);
+            dec_fill_q4(slab + L.o_qs_off, (uint16_t *)(slab + L.o_sc_off), hs, q_dim, 0.003f, 0.012f);
+            dec_fill_f32((float *)(slab + L.q_norm_off), hd, 0.8f, 1.2f);
+            dec_fill_f32((float *)(slab + L.k_norm_off), hd, 0.8f, 1.2f);
+            dec_fill_f32((float *)(st_init + L.kv_k_off), (size_t)kv_cap * kv_dim, -0.2f, 0.2f);
+            dec_fill_f32((float *)(st_init + L.kv_v_off), (size_t)kv_cap * kv_dim, -0.2f, 0.2f);
+        }
+        dec_fill_f32((float *)(slab + L.hc_ffn_norm_off), hc_hs, 0.7f, 1.3f);
+        dec_fill_q4(slab + L.hc_ffn_down_qs_off, (uint16_t *)(slab + L.hc_ffn_down_sc_off), lr + hc, hc_hs, 0.002f, 0.01f);
+        dec_fill_q4(slab + L.hc_ffn_up_qs_off, (uint16_t *)(slab + L.hc_ffn_up_sc_off), hc_hs, lr, 0.005f, 0.02f);
+        dec_fill_f32((float *)(slab + L.router_f32_off), (size_t)n_exp * hs, -0.05f, 0.05f);
+        dec_fill_f32((float *)(slab + L.shexp_gate_inp_off), hs, -0.05f, 0.05f);
+        dec_fill_q4(slab + L.shexp_gate_qs_off, (uint16_t *)(slab + L.shexp_gate_sc_off), shexp_inter, hs, 0.003f, 0.015f);
+        dec_fill_q4(slab + L.shexp_up_qs_off, (uint16_t *)(slab + L.shexp_up_sc_off), shexp_inter, hs, 0.003f, 0.015f);
+        dec_fill_q4(slab + L.shexp_down_qs_off, (uint16_t *)(slab + L.shexp_down_sc_off), hs, shexp_inter, 0.003f, 0.015f);
+
+        float *h_init = (float *)dec_xalloc_low32(hc_hs * 4u);
+        float *aux = (float *)dec_xalloc_low32(128u * 4u);
+        dec_fill_f32(h_init, hc_hs, -0.5f, 0.5f);
+        for (uint32_t i = 0u; i < 64u; i++) { aux[i] = 1.0f; aux[64u + i] = 0.0f; }
+
+        float *h_ref = (float *)calloc(hc_hs, 4u);
+        float *m_ref = (float *)calloc(hs, 4u);
+        float *s_ref = (float *)calloc(hs, 4u);
+        qwen4_route_out_t ro_ref, ro_got;
+
+        for (uint32_t fuse = 0u; fuse <= 1u; fuse++) {
+            g_q4_trunk_fuse = fuse;
+            memcpy(g_q4_h_streams, h_init, hc_hs * 4u);
+            memcpy(st_run, st_init, st_cur);
+            memset(&ro_got, 0, sizeof(ro_got));
+            g_q4_host_barrier_count = 0u;
+            run_qwen4_trunk_inplace(&L, aux, &ro_got);
+            if (is_fa) bar_fa[fuse] = g_q4_host_barrier_count;
+            else       bar_dn[fuse] = g_q4_host_barrier_count;
+            if (fuse == 0u) {
+                memcpy(h_ref, g_q4_h_streams, hc_hs * 4u);
+                memcpy(m_ref, g_q4_mixed_in, hs * 4u);
+                memcpy(s_ref, g_q4_shexp_out, hs * 4u);
+                ro_ref = ro_got;
+            } else {
+                dec_check_exact_bytes(is_fa ? "p4_fa_h_streams" : "p4_dn_h_streams", h_ref, g_q4_h_streams, hc_hs * 4u);
+                dec_check_exact_bytes(is_fa ? "p4_fa_mixed_in" : "p4_dn_mixed_in", m_ref, g_q4_mixed_in, hs * 4u);
+                dec_check_exact_bytes(is_fa ? "p4_fa_shexp_out" : "p4_dn_shexp_out", s_ref, g_q4_shexp_out, hs * 4u);
+                dec_check_exact_bytes(is_fa ? "p4_fa_route" : "p4_dn_route", &ro_ref, &ro_got, sizeof(ro_ref));
+            }
+        }
+        g_q4_trunk_fuse = 1u;
+        free(s_ref); free(m_ref); free(h_ref);
+        dec_xfree_low32(aux, 128u * 4u);
+        dec_xfree_low32(h_init, hc_hs * 4u);
+        dec_xfree_low32(st_run, st_cur);
+        dec_xfree_low32(st_init, st_cur);
+        dec_xfree_low32(slab, cur);
+    }
+
+    uint32_t tok_unfused = 30u * bar_dn[0] + 10u * bar_fa[0];
+    uint32_t tok_fused   = 30u * bar_dn[1] + 10u * bar_fa[1];
+    if (tok_fused >= tok_unfused) {
+        fprintf(stderr, "FAIL phase4 barrier reduction: unfused=%u fused=%u\n", tok_unfused, tok_fused);
+        exit(1);
+    }
+    printf("PASS decode phase4_trunk (udma_emu=%u): dn_bar=%u->%u fa_bar=%u->%u trunk_40L=%u->%u\n",
+        has_udma, bar_dn[0], bar_dn[1], bar_fa[0], bar_fa[1], tok_unfused, tok_fused);
+}
+
 static void verify_decode(uint32_t has_udma) {
     dec_dsp_init(has_udma ? 1u : 0u);
     dec_check_top2_edge_cases();
     dec_check_lm_head_top2(has_udma);
     dec_check_output_hc_and_head(has_udma);
+    dec_check_ple_proj(has_udma);
+    dec_check_trunk_phase4_barriers(has_udma);
 }
 
 static void verify_prefill_prof_ctrl(void) {

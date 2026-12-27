@@ -118,6 +118,15 @@ static inline float f16_bits_to_f32(uint16_t h) {
 #include "hmx_f16.inc"
 #include "hmx_attn.inc"
 
+#ifndef __hexagon__
+static uint32_t g_q4_host_barrier_count = 0u;
+static inline void q4_host_dispatch_counted(void) {
+    g_q4_host_barrier_count++;
+    dispatch_current_job();
+}
+#define dispatch_current_job() q4_host_dispatch_counted()
+#endif
+
 #include "skel_dispatch.inc"
 #include "skel_init.inc"
 #include "skel_gemma4.inc"

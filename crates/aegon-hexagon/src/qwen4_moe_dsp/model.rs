@@ -263,6 +263,15 @@ pub struct Qwen4MoeHexagonModel {
     pub(super) output_hc_down_sc_off: u32,
     pub(super) output_hc_up_qs_off: u32,
     pub(super) output_hc_up_sc_off: u32,
+    pub(super) ple_dsp_ptr: *mut u8,
+    pub(super) ple_dsp_size: usize,
+    pub(super) ple_dsp_va: u64,
+    pub(super) ple_norm_key_off: u32,
+    pub(super) ple_key_qs_off: u32,
+    pub(super) ple_key_sc_off: u32,
+    pub(super) ple_val_qs_off: u32,
+    pub(super) ple_val_sc_off: u32,
+    pub(super) ple_val_out_off: u32,
     pub(super) lm_head_name: String,
     pub(super) lm_head_ptr: *mut u8,
     pub(super) lm_head_size: usize,
@@ -293,6 +302,7 @@ impl Qwen4MoeHexagonModel {
         slabs
             .saturating_add(self.lm_head_size as u64)
             .saturating_add(self.output_hc_size as u64)
+            .saturating_add(self.ple_dsp_size as u64)
     }
 
     #[inline]
@@ -784,6 +794,104 @@ impl Qwen4MoeHexagonModel {
             }
         }
 
+        let mut ple_dsp_ptr = std::ptr::null_mut();
+        let mut ple_dsp_size = 0usize;
+        let mut ple_dsp_va = 0u64;
+        let mut ple_norm_key_off = 0u32;
+        let mut ple_key_qs_off = 0u32;
+        let mut ple_key_sc_off = 0u32;
+        let mut ple_val_qs_off = 0u32;
+        let mut ple_val_sc_off = 0u32;
+        let mut ple_val_out_off = 0u32;
+        if let Some(ple_l) = ple_weights.iter().position(|w| w.is_some())
+            && let Some(ref pw) = ple_weights[ple_l]
+            && cfg.hidden_size.is_multiple_of(256)
+            && cfg.hc_count <= 4
+            && cfg.hc_hidden_size() <= 8192
+            && cfg.ple_embed_dim().is_multiple_of(256)
+            && cfg.ple_embed_dim() <= 2048
+            && weights.hadamard_log2(&pw.key_proj) == 0
+            && weights.hadamard_log2(&pw.value_proj) == 0
+            && !weights.is_q2_g32(&pw.key_proj)
+            && !weights.is_q2_g64(&pw.key_proj)
+            && !weights.is_q3_g32(&pw.key_proj)
+            && !weights.is_q2_g32(&pw.value_proj)
+            && !weights.is_q2_g64(&pw.value_proj)
+            && !weights.is_q3_g32(&pw.value_proj)
+            && let (Ok(ksz), Ok(vsz)) = (
+                weights.q4_soa_size_bytes(&pw.key_proj),
+                weights.q4_soa_size_bytes(&pw.value_proj),
+            )
+        {
+            let emb_dim = cfg.ple_embed_dim();
+            let mut cur = 0u64;
+            let nk_off = cur as u32;
+            cur += (pw.norm_key.len() * 4) as u64;
+            cur = align_up(cur, DATA_ALIGN);
+            let k_qs_off = cur as u32;
+            cur += ksz as u64;
+            cur = align_up(cur, DATA_ALIGN);
+            let v_qs_off = cur as u32;
+            cur += vsz as u64;
+            cur = align_up(cur, DATA_ALIGN);
+            let vo_off = cur as u32;
+            cur += (hs * 4) as u64;
+            let alloc_sz = align_up(cur, 4096) as usize;
+            let ple_fits = check_mandatory_pinned_for_mem(
+                trunk_pinned_so_far
+                    .saturating_add(output_hc_size as u64)
+                    .saturating_add(alloc_sz as u64),
+                state_total_bytes as u64,
+                0,
+                mem_at_load,
+            )
+            .is_ok();
+            if ple_fits && let Ok(p) = rpc.alloc_rpcmem(alloc_sz) {
+                let dst = unsafe { std::slice::from_raw_parts_mut(p, alloc_sz) };
+                dst.fill(0);
+                for (i, &val) in pw.norm_key.iter().enumerate() {
+                    let off = nk_off as usize + i * 4;
+                    dst[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                }
+                let wrote_ok = weights
+                    .write_matrix_as_q4_soa(&pw.key_proj, &mut dst[k_qs_off as usize..k_qs_off as usize + ksz])
+                    .is_ok()
+                    && weights
+                        .write_matrix_as_q4_soa(&pw.value_proj, &mut dst[v_qs_off as usize..v_qs_off as usize + vsz])
+                        .is_ok();
+                if wrote_ok {
+                    if let Ok(fd) = rpc.to_fd(p) {
+                        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: p.cast(), n_len: alloc_sz } }];
+                        let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                        if let Ok(rva) = rpc.map_static(fd, p as u64, alloc_sz) {
+                            if rva != 0 && rva <= u32::MAX as u64 {
+                                ple_dsp_ptr = p;
+                                ple_dsp_size = alloc_sz;
+                                ple_dsp_va = rva;
+                                ple_norm_key_off = nk_off;
+                                ple_key_qs_off = k_qs_off;
+                                ple_key_sc_off = k_qs_off + q4_g32_scales_offset(hc_hs, emb_dim) as u32;
+                                ple_val_qs_off = v_qs_off;
+                                ple_val_sc_off = v_qs_off + q4_g32_scales_offset(hs, emb_dim) as u32;
+                                ple_val_out_off = vo_off;
+                            } else {
+                                if rva != 0 {
+                                    rpc.unmap_static(rva, alloc_sz);
+                                }
+                                rpc.free_rpcmem(p);
+                            }
+                        } else {
+                            rpc.free_rpcmem(p);
+                        }
+                    } else {
+                        rpc.free_rpcmem(p);
+                    }
+                } else {
+                    rpc.free_rpcmem(p);
+                }
+            }
+        }
+
         let half_r = cfg.rotary_dim / 2;
         let inv_freq: Vec<f32> = (0..half_r)
             .map(|k| 1.0 / cfg.rope_theta.powf((2 * k) as f32 / cfg.rotary_dim as f32))
@@ -815,6 +923,15 @@ impl Qwen4MoeHexagonModel {
             output_hc_down_sc_off,
             output_hc_up_qs_off,
             output_hc_up_sc_off,
+            ple_dsp_ptr,
+            ple_dsp_size,
+            ple_dsp_va,
+            ple_norm_key_off,
+            ple_key_qs_off,
+            ple_key_sc_off,
+            ple_val_qs_off,
+            ple_val_sc_off,
+            ple_val_out_off,
             lm_head_name,
             lm_head_ptr,
             lm_head_size,
@@ -865,6 +982,30 @@ impl Qwen4MoeHexagonModel {
             return None;
         }
         Some((self.lm_head_dsp_va as u32, self.lm_head_sc_off, false))
+    }
+
+    #[inline]
+    pub(super) fn ple_proj_desc(&self) -> Option<Qwen4PleProjDesc> {
+        if self.ple_dsp_va == 0
+            || self.ple_dsp_va > u32::MAX as u64
+            || (self.ple_dsp_va & 127) != 0
+        {
+            return None;
+        }
+        Some(Qwen4PleProjDesc {
+            hs: self.cfg.hidden_size as u32,
+            hc: self.cfg.hc_count as u32,
+            emb_dim: self.cfg.ple_embed_dim() as u32,
+            eps: self.cfg.rms_norm_eps,
+            ple_slab_va: self.ple_dsp_va as u32,
+            norm_key_off: self.ple_norm_key_off,
+            key_qs_off: self.ple_key_qs_off,
+            key_sc_off: self.ple_key_sc_off,
+            val_qs_off: self.ple_val_qs_off,
+            val_sc_off: self.ple_val_sc_off,
+            val_out_off: self.ple_val_out_off,
+            _pad: 0u32,
+        })
     }
 
     #[inline]
@@ -919,6 +1060,12 @@ impl Drop for Qwen4MoeHexagonModel {
                 self.rpc.unmap_static(s.dsp_va, s.size);
             }
             self.rpc.free_rpcmem(s.ptr);
+        }
+        if !self.ple_dsp_ptr.is_null() {
+            if self.ple_dsp_va != 0 {
+                self.rpc.unmap_static(self.ple_dsp_va, self.ple_dsp_size);
+            }
+            self.rpc.free_rpcmem(self.ple_dsp_ptr);
         }
         if !self.output_hc_ptr.is_null() {
             if self.output_hc_dsp_va != 0 {

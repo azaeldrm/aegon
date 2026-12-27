@@ -35,8 +35,8 @@ use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
 use crate::qwen35_dsp::{AegonAuxTapCfg, AuxTapOwnerTracker};
 use crate::step_link::{
     METHOD_STEP_LINK_SERVE, Q4_OUT_HEAD_FLAG_RET_MIXED, Q4_OUT_HEAD_FLAG_TOP2, ROUTE_BYTES,
-    STEP_BYTES, STEP_LINK_HEAD_M9, STEP_LINK_HEAD_M15, Qwen4OutputHeadDesc, StepLink,
-    StepLinkMem, cache_write_back,
+    STEP_BYTES, STEP_LINK_HEAD_M9, STEP_LINK_HEAD_M15, Qwen4OutputHeadDesc, Qwen4PleProjDesc,
+    StepLink, StepLinkMem, cache_invalidate, cache_write_back,
 };
 use crate::{
     AEGON_GEMV_FLAG_TOP2, DspTop2, HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32,
