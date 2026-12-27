@@ -874,7 +874,37 @@ static void vp_ensure_init(uint32_t hmx_enable) {
     }
 }
 
-static void verify_prefill_big_batch(void) {
+static void vp_fill_exp_mat(uint8_t *dst, uint32_t dt, uint32_t rows, uint32_t cols) {
+    uint32_t hi1_off = 0u, sc_off = 0u, total = 0u, n_sc = 0u;
+    if (dt == AEGON_EXP_DTYPE_Q2_G64) {
+        aegon_q2g64_mat_layout(rows, cols, &sc_off, &total);
+        n_sc = rows * (cols >> 6);
+    } else if (dt == AEGON_EXP_DTYPE_Q2_G32) {
+        aegon_q2g32_mat_layout(rows, cols, &sc_off, &total);
+        n_sc = rows * (cols >> 5);
+    } else {
+        aegon_q3g32_mat_layout(rows, cols, &hi1_off, &sc_off, &total);
+        n_sc = rows * (cols >> 5);
+    }
+    memset(dst, 0, total);
+    uint32_t q_bytes = rows * (cols >> 2);
+    for (uint32_t i = 0u; i < q_bytes; i++) dst[i] = (uint8_t)vp_rng_u32();
+    if (dt == AEGON_EXP_DTYPE_Q3_G32) {
+        uint32_t h_bytes = rows * (cols >> 3);
+        for (uint32_t i = 0u; i < h_bytes; i++) dst[hi1_off + i] = (uint8_t)vp_rng_u32();
+    }
+    for (uint32_t i = 0u; i < n_sc; i++) ((uint16_t *)(dst + sc_off))[i] = 0x2400u;
+}
+
+static void vp_verify_big_fmt_case(
+    const char *label,
+    uint32_t fmt_mode,
+    uint32_t big_b,
+    uint32_t top_k,
+    uint32_t n_exp,
+    const uint32_t *exp_dts,
+    uint32_t expected_ng
+) {
     static float mixed_src[128u * 512u] __attribute__((aligned(128)));
     static float shexp_src[128u * 512u] __attribute__((aligned(128)));
     static float h_init[128u * 4u * 512u] __attribute__((aligned(128)));
@@ -883,6 +913,190 @@ static void verify_prefill_big_batch(void) {
     static float h_rev[128u * 4u * 512u] __attribute__((aligned(128)));
     static float ffn_inj[128u * 4u] __attribute__((aligned(128)));
 
+    const uint32_t hs = 512u, hc = 4u, inter = 512u;
+    const uint32_t is_g64 = (fmt_mode == 3u) ? 1u : 0u;
+    const uint32_t is_q3 = (fmt_mode == 4u) ? 1u : 0u;
+    const uint32_t is_mixed = (fmt_mode == 5u) ? 1u : 0u;
+    const uint32_t dtype_flag = is_mixed ? Q4P_FLAG_MIXED_DTYPE : (is_q3 ? Q4P_FLAG_IS_Q3G32 : (is_g64 ? 8u : 0u));
+
+    uint32_t g_bytes[3] = {0u, 0u, 0u}, rec_bytes = 0u;
+    for (uint32_t e = 0u; e < n_exp; e++) {
+        uint32_t hi1 = 0u, sc = 0u, gb = 0u, db = 0u;
+        if (exp_dts[e] == AEGON_EXP_DTYPE_Q2_G64) {
+            aegon_q2g64_mat_layout(inter, hs, &sc, &gb);
+            aegon_q2g64_mat_layout(hs, inter, &sc, &db);
+        } else if (exp_dts[e] == AEGON_EXP_DTYPE_Q2_G32) {
+            aegon_q2g32_mat_layout(inter, hs, &sc, &gb);
+            aegon_q2g32_mat_layout(hs, inter, &sc, &db);
+        } else {
+            aegon_q3g32_mat_layout(inter, hs, &hi1, &sc, &gb);
+            aegon_q3g32_mat_layout(hs, inter, &hi1, &sc, &db);
+        }
+        g_bytes[e] = gb;
+        uint32_t rb = (2u * gb + db + 127u) & ~127u;
+        if (rb > rec_bytes) rec_bytes = rb;
+    }
+
+    size_t exp_total = (size_t)n_exp * rec_bytes;
+    uint8_t *exp_buf = (uint8_t *)mmap(
+        NULL, exp_total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0
+    );
+    if (exp_buf == MAP_FAILED) {
+        fprintf(stderr, "FAIL: %s exp_buf mmap(MAP_32BIT, %zu)\n", label, exp_total);
+        exit(1);
+    }
+
+    vp_rng_state = 0xcafebabeu ^ (fmt_mode * 0x101u) ^ (expected_ng * 17u);
+    for (uint32_t e = 0u; e < n_exp; e++) {
+        uint8_t *eb = exp_buf + (size_t)e * rec_bytes;
+        memset(eb, 0, rec_bytes);
+        vp_fill_exp_mat(eb, exp_dts[e], inter, hs);
+        vp_fill_exp_mat(eb + g_bytes[e], exp_dts[e], inter, hs);
+        vp_fill_exp_mat(eb + 2u * g_bytes[e], exp_dts[e], hs, inter);
+    }
+    for (uint32_t i = 0u; i < big_b * hs; i++) {
+        mixed_src[i] = vp_rng_f32(1.0f);
+        shexp_src[i] = vp_rng_f32(0.5f);
+    }
+    for (uint32_t i = 0u; i < big_b * hc * hs; i++) h_init[i] = vp_rng_f32(0.25f);
+    for (uint32_t i = 0u; i < big_b * hc; i++) ffn_inj[i] = 0.5f + 0.1f * (float)(i & 3u);
+
+    uint8_t tok_e[128][2];
+    float tok_w[128][2];
+    for (uint32_t t = 0u; t < big_b; t++) {
+        if (top_k == 1u) {
+            tok_e[t][0] = (uint8_t)(t % n_exp);
+            tok_w[t][0] = 1.0f;
+        } else {
+            tok_e[t][0] = 0u;
+            tok_e[t][1] = (uint8_t)(1u + (t & 1u));
+            tok_w[t][0] = 0.6f;
+            tok_w[t][1] = 0.4f;
+        }
+    }
+
+    uint32_t n_chunks = big_b / 32u;
+    for (uint32_t c = 0u; c < n_chunks; c++) {
+        uint32_t t0 = c * 32u;
+        q4p_layout_t dl;
+        q4p_default_layout(&dl);
+        memcpy(dl.h_streams_b, h_init + (size_t)t0 * hc * hs, (size_t)32u * hc * hs * 4u);
+        memcpy(dl.mixed_in_b, mixed_src + (size_t)t0 * hs, (size_t)32u * hs * 4u);
+        memcpy(dl.shexp_out_b, shexp_src + (size_t)t0 * hs, (size_t)32u * hs * 4u);
+        memcpy(dl.ffn_inj_b, ffn_inj + (size_t)t0 * hc, (size_t)32u * hc * 4u);
+
+        qwen4_exp_group_t g32[3];
+        uint32_t cnt[3] = {0u, 0u, 0u};
+        memset(g32, 0, sizeof(g32));
+        for (uint32_t e = 0u; e < n_exp; e++) g32[e].exp_dsp_va = (uint32_t)(uintptr_t)(exp_buf + (size_t)e * rec_bytes);
+        for (uint32_t t = 0u; t < 32u; t++) {
+            for (uint32_t k = 0u; k < top_k; k++) {
+                uint32_t e = tok_e[t0 + t][k];
+                uint32_t p = cnt[e]++;
+                g32[e].tok_idx[p] = (uint8_t)t;
+                g32[e].tok_k[p] = (uint8_t)k;
+                g32[e].tok_w[p] = tok_w[t0 + t][k];
+            }
+        }
+        uint32_t ng32 = 0u;
+        qwen4_exp_group_t g32_pack[3];
+        memset(g32_pack, 0, sizeof(g32_pack));
+        for (uint32_t e = 0u; e < n_exp; e++) {
+            if (cnt[e] == 0u) continue;
+            g32_pack[ng32] = g32[e];
+            g32_pack[ng32].n_toks = is_mixed ? AEGON_GRP_PACK_NTOKS(cnt[e], exp_dts[e]) : cnt[e];
+            ng32++;
+        }
+        qwen4_prefill_desc_t d32;
+        memset(&d32, 0, sizeof(d32));
+        d32.op_code = 1u; d32.batch = 32u; d32.flags = 1u | 2u | dtype_flag;
+        d32.hs = hs; d32.hc = hc; d32.inter = inter;
+        d32.gate_bytes = is_mixed ? 0u : g_bytes[0];
+        d32.up_bytes = is_mixed ? 0u : g_bytes[0];
+        d32.n_groups = ng32; d32.top_k = top_k;
+        uint64_t pairs = 0u;
+        int rc = q4p_run_moe_group_batch_into(&d32, g32_pack, &pairs, &dl);
+        if (rc != 0 || pairs != (uint64_t)32u * top_k) {
+            fprintf(stderr, "FAIL: %s ref B=32 rc=%d pairs=%llu\n", label, rc, (unsigned long long)pairs);
+            exit(1);
+        }
+        memcpy(h_ref + (size_t)t0 * hc * hs, dl.h_streams_b, (size_t)32u * hc * hs * 4u);
+    }
+
+    qwen4_exp_group_t g_fwd[16], g_rev[16];
+    uint32_t g_cnt[16];
+    uint32_t g_dt[16];
+    memset(g_fwd, 0, sizeof(g_fwd));
+    memset(g_cnt, 0, sizeof(g_cnt));
+    memset(g_dt, 0, sizeof(g_dt));
+    uint32_t ng = 0u;
+    for (uint32_t e = 0u; e < n_exp; e++) {
+        uint32_t va = (uint32_t)(uintptr_t)(exp_buf + (size_t)e * rec_bytes);
+        uint32_t cur = 0u;
+        for (uint32_t t = 0u; t < big_b; t++) {
+            for (uint32_t k = 0u; k < top_k; k++) {
+                if (tok_e[t][k] != e) continue;
+                if (cur == 0u || g_cnt[cur - 1u] == Q4_PREFILL_MAX_B || g_fwd[cur - 1u].exp_dsp_va != va) {
+                    cur = ++ng;
+                    g_fwd[cur - 1u].exp_dsp_va = va;
+                    g_dt[cur - 1u] = exp_dts[e];
+                }
+                uint32_t p = g_cnt[cur - 1u]++;
+                g_fwd[cur - 1u].tok_idx[p] = (uint8_t)t;
+                g_fwd[cur - 1u].tok_k[p] = (uint8_t)k;
+                g_fwd[cur - 1u].tok_w[p] = tok_w[t][k];
+            }
+        }
+    }
+    if (ng != expected_ng) {
+        fprintf(stderr, "FAIL: %s expected %u split groups, got %u\n", label, expected_ng, ng);
+        exit(1);
+    }
+    for (uint32_t i = 0u; i < ng; i++) {
+        g_fwd[i].n_toks = is_mixed ? AEGON_GRP_PACK_NTOKS(g_cnt[i], g_dt[i]) : g_cnt[i];
+    }
+    for (uint32_t i = 0u; i < ng; i++) g_rev[i] = g_fwd[ng - 1u - i];
+
+    for (uint32_t pass = 0u; pass < 2u; pass++) {
+        q4p_layout_t bl;
+        if (q4p_big_layout(big_b, hs, hc, is_mixed, &bl) != 0) { fprintf(stderr, "FAIL: %s bl\n", label); exit(1); }
+        memcpy(bl.h_streams_b, h_init, (size_t)big_b * hc * hs * 4u);
+        memcpy(bl.shexp_out_b, shexp_src, (size_t)big_b * hs * 4u);
+        memcpy(bl.ffn_inj_b, ffn_inj, (size_t)big_b * hc * 4u);
+        for (uint32_t sub = 0u; sub < big_b; sub += 32u) {
+            uint8_t *q2_sub = bl.q2g_table + (size_t)sub * Q4P_Q2G_TOK_STRIDE;
+            uint8_t *q3_sub = bl.q3g_table ? (bl.q3g_table + (size_t)sub * Q4P_Q3G_TOK_STRIDE) : NULL;
+            q4p_quant_q2g_rows(mixed_src + (size_t)sub * hs, 32u, hs, 0u, is_g64, is_q3, is_mixed, q2_sub, q3_sub);
+        }
+        qwen4_prefill_desc_t db;
+        memset(&db, 0, sizeof(db));
+        db.op_code = 4u; db.batch = big_b; db.flags = 2u | dtype_flag;
+        db.hs = hs; db.hc = hc; db.inter = inter;
+        db.gate_bytes = is_mixed ? 0u : g_bytes[0];
+        db.up_bytes = is_mixed ? 0u : g_bytes[0];
+        db.n_groups = ng; db.top_k = top_k;
+        uint64_t pairs = 0u;
+        int rc = q4p_run_moe_group_batch_into(&db, pass == 0u ? g_fwd : g_rev, &pairs, &bl);
+        if (rc != 0 || pairs != (uint64_t)big_b * top_k) {
+            fprintf(stderr, "FAIL: %s big B=%u pass=%u rc=%d pairs=%llu\n", label, big_b, pass, rc, (unsigned long long)pairs);
+            exit(1);
+        }
+        memcpy(pass == 0u ? h_fwd : h_rev, bl.h_streams_b, (size_t)big_b * hc * hs * 4u);
+    }
+
+    if (memcmp(h_ref, h_fwd, (size_t)big_b * hc * hs * 4u) != 0) {
+        fprintf(stderr, "FAIL: %s big B=%u fwd differs from %uxB=32 ref\n", label, big_b, n_chunks);
+        exit(1);
+    }
+    if (memcmp(h_fwd, h_rev, (size_t)big_b * hc * hs * 4u) != 0) {
+        fprintf(stderr, "FAIL: %s big B=%u rev differs from fwd\n", label, big_b);
+        exit(1);
+    }
+
+    munmap(exp_buf, exp_total);
+}
+
+static void verify_prefill_big_batch(void) {
     q4p_layout_t lay64, lay128, lay64m, lay128m;
     if (q4p_big_layout(64u, 2048u, 4u, 0u, &lay64) != 0) { fprintf(stderr, "FAIL: lay64\n"); exit(1); }
     if (lay64.scratch_off + (size_t)64u * 8u * 2048u * 4u > sizeof(g_prefill_l2)) { fprintf(stderr, "FAIL: lay64 exp_out\n"); exit(1); }
@@ -898,141 +1112,21 @@ static void verify_prefill_big_batch(void) {
 
     vp_ensure_init(0u);
 
-    const uint32_t hs = 512u, hc = 4u, inter = 512u, top_k = 2u, big_b = 128u;
-    uint32_t g_sc_off, g_bytes, d_sc_off, d_bytes;
-    aegon_q2g64_mat_layout(inter, hs, &g_sc_off, &g_bytes);
-    aegon_q2g64_mat_layout(hs, inter, &d_sc_off, &d_bytes);
-    uint32_t rec_bytes = (2u * g_bytes + d_bytes + 127u) & ~127u;
-    const uint32_t n_exp = 3u;
-    size_t exp_total = (size_t)n_exp * rec_bytes;
-    uint8_t *exp_buf = (uint8_t *)mmap(
-        NULL, exp_total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0
-    );
-    if (exp_buf == MAP_FAILED) {
-        fprintf(stderr, "FAIL: exp_buf mmap(MAP_32BIT, %zu)\n", exp_total);
-        exit(1);
-    }
-    vp_rng_state = 0xcafebabeu;
-    for (uint32_t e = 0u; e < n_exp; e++) {
-        uint8_t *eb = exp_buf + (size_t)e * rec_bytes;
-        memset(eb, 0, rec_bytes);
-        for (uint32_t i = 0u; i < inter * (hs >> 2); i++) eb[i] = (uint8_t)vp_rng_u32();
-        for (uint32_t i = 0u; i < inter * (hs >> 6); i++) ((uint16_t *)(eb + g_sc_off))[i] = 0x2400u;
-        uint8_t *ub = eb + g_bytes;
-        for (uint32_t i = 0u; i < inter * (hs >> 2); i++) ub[i] = (uint8_t)vp_rng_u32();
-        for (uint32_t i = 0u; i < inter * (hs >> 6); i++) ((uint16_t *)(ub + g_sc_off))[i] = 0x2400u;
-        uint8_t *db = ub + g_bytes;
-        for (uint32_t i = 0u; i < hs * (inter >> 2); i++) db[i] = (uint8_t)vp_rng_u32();
-        for (uint32_t i = 0u; i < hs * (inter >> 6); i++) ((uint16_t *)(db + d_sc_off))[i] = 0x2400u;
-    }
+    const uint32_t dt_q2g32[3] = {AEGON_EXP_DTYPE_Q2_G32, AEGON_EXP_DTYPE_Q2_G32, AEGON_EXP_DTYPE_Q2_G32};
+    const uint32_t dt_q2g64[3] = {AEGON_EXP_DTYPE_Q2_G64, AEGON_EXP_DTYPE_Q2_G64, AEGON_EXP_DTYPE_Q2_G64};
+    const uint32_t dt_q3g32[3] = {AEGON_EXP_DTYPE_Q3_G32, AEGON_EXP_DTYPE_Q3_G32, AEGON_EXP_DTYPE_Q3_G32};
+    const uint32_t dt_mixed3[3] = {AEGON_EXP_DTYPE_Q2_G64, AEGON_EXP_DTYPE_Q2_G32, AEGON_EXP_DTYPE_Q3_G32};
+    const uint32_t dt_mixed2[2] = {AEGON_EXP_DTYPE_Q2_G32, AEGON_EXP_DTYPE_Q3_G32};
 
-    for (uint32_t i = 0u; i < big_b * hs; i++) {
-        mixed_src[i] = vp_rng_f32(1.0f);
-        shexp_src[i] = vp_rng_f32(0.5f);
-    }
-    for (uint32_t i = 0u; i < big_b * hc * hs; i++) h_init[i] = vp_rng_f32(0.25f);
-    for (uint32_t i = 0u; i < big_b * hc; i++) ffn_inj[i] = 0.5f + 0.1f * (float)(i & 3u);
+    vp_verify_big_fmt_case("q2g32_b128_par", 2u, 128u, 2u, 3u, dt_q2g32, 8u);
+    vp_verify_big_fmt_case("q2g64_b128_par", 3u, 128u, 2u, 3u, dt_q2g64, 8u);
+    vp_verify_big_fmt_case("q3g32_b128_par", 4u, 128u, 2u, 3u, dt_q3g32, 8u);
+    vp_verify_big_fmt_case("mixed_b64_par",  5u,  64u, 2u, 3u, dt_mixed3, 4u);
 
-    uint8_t tok_e[128][2];
-    float tok_w[128][2];
-    for (uint32_t t = 0u; t < big_b; t++) {
-        tok_e[t][0] = 0u;
-        tok_e[t][1] = (uint8_t)(1u + (t & 1u));
-        tok_w[t][0] = 0.6f;
-        tok_w[t][1] = 0.4f;
-    }
-
-    for (uint32_t c = 0u; c < 4u; c++) {
-        uint32_t t0 = c * 32u;
-        q4p_layout_t dl;
-        q4p_default_layout(&dl);
-        memcpy(dl.h_streams_b, h_init + (size_t)t0 * hc * hs, (size_t)32u * hc * hs * 4u);
-        memcpy(dl.mixed_in_b, mixed_src + (size_t)t0 * hs, (size_t)32u * hs * 4u);
-        memcpy(dl.shexp_out_b, shexp_src + (size_t)t0 * hs, (size_t)32u * hs * 4u);
-        memcpy(dl.ffn_inj_b, ffn_inj + (size_t)t0 * hc, (size_t)32u * hc * 4u);
-
-        qwen4_exp_group_t g32[3];
-        memset(g32, 0, sizeof(g32));
-        for (uint32_t e = 0u; e < n_exp; e++) g32[e].exp_dsp_va = (uint32_t)(uintptr_t)(exp_buf + (size_t)e * rec_bytes);
-        for (uint32_t t = 0u; t < 32u; t++) {
-            for (uint32_t k = 0u; k < top_k; k++) {
-                uint32_t e = tok_e[t0 + t][k];
-                uint32_t p = g32[e].n_toks++;
-                g32[e].tok_idx[p] = (uint8_t)t;
-                g32[e].tok_k[p] = (uint8_t)k;
-                g32[e].tok_w[p] = tok_w[t0 + t][k];
-            }
-        }
-        qwen4_prefill_desc_t d32;
-        memset(&d32, 0, sizeof(d32));
-        d32.op_code = 1u; d32.batch = 32u; d32.flags = 1u | 2u | 8u;
-        d32.hs = hs; d32.hc = hc; d32.inter = inter;
-        d32.gate_bytes = g_bytes; d32.up_bytes = g_bytes;
-        d32.n_groups = 3u; d32.top_k = top_k;
-        uint64_t pairs = 0u;
-        int rc = q4p_run_moe_group_batch_into(&d32, g32, &pairs, &dl);
-        if (rc != 0 || pairs != 64u) { fprintf(stderr, "FAIL: ref B=32 rc=%d pairs=%llu\n", rc, (unsigned long long)pairs); exit(1); }
-        memcpy(h_ref + (size_t)t0 * hc * hs, dl.h_streams_b, (size_t)32u * hc * hs * 4u);
-    }
-
-    qwen4_exp_group_t g_fwd[8], g_rev[8];
-    memset(g_fwd, 0, sizeof(g_fwd));
-    uint32_t ng = 0u;
-    for (uint32_t e = 0u; e < n_exp; e++) {
-        uint32_t va = (uint32_t)(uintptr_t)(exp_buf + (size_t)e * rec_bytes);
-        uint32_t cur = 0u;
-        for (uint32_t t = 0u; t < big_b; t++) {
-            for (uint32_t k = 0u; k < top_k; k++) {
-                if (tok_e[t][k] != e) continue;
-                if (cur == 0u || g_fwd[cur - 1u].n_toks == Q4_PREFILL_MAX_B || g_fwd[cur - 1u].exp_dsp_va != va) {
-                    cur = ++ng;
-                    g_fwd[cur - 1u].exp_dsp_va = va;
-                }
-                uint32_t p = g_fwd[cur - 1u].n_toks++;
-                g_fwd[cur - 1u].tok_idx[p] = (uint8_t)t;
-                g_fwd[cur - 1u].tok_k[p] = (uint8_t)k;
-                g_fwd[cur - 1u].tok_w[p] = tok_w[t][k];
-            }
-        }
-    }
-    if (ng != 8u) { fprintf(stderr, "FAIL: expected 8 split groups (4+2+2), got %u\n", ng); exit(1); }
-    for (uint32_t i = 0u; i < ng; i++) g_rev[i] = g_fwd[ng - 1u - i];
-
-    for (uint32_t pass = 0u; pass < 2u; pass++) {
-        q4p_layout_t bl;
-        if (q4p_big_layout(big_b, hs, hc, 0u, &bl) != 0) { fprintf(stderr, "FAIL: bl\n"); exit(1); }
-        memcpy(bl.h_streams_b, h_init, (size_t)big_b * hc * hs * 4u);
-        memcpy(bl.shexp_out_b, shexp_src, (size_t)big_b * hs * 4u);
-        memcpy(bl.ffn_inj_b, ffn_inj, (size_t)big_b * hc * 4u);
-        for (uint32_t sub = 0u; sub < big_b; sub += 32u) {
-            q4p_quant_q2g_rows(mixed_src + (size_t)sub * hs, 32u, hs, 0u, 1u, 0u, 0u,
-                               bl.q2g_table + (size_t)sub * Q4P_Q2G_TOK_STRIDE, NULL);
-        }
-        qwen4_prefill_desc_t db;
-        memset(&db, 0, sizeof(db));
-        db.op_code = 4u; db.batch = big_b; db.flags = 2u | 8u;
-        db.hs = hs; db.hc = hc; db.inter = inter;
-        db.gate_bytes = g_bytes; db.up_bytes = g_bytes;
-        db.n_groups = ng; db.top_k = top_k;
-        uint64_t pairs = 0u;
-        int rc = q4p_run_moe_group_batch_into(&db, pass == 0u ? g_fwd : g_rev, &pairs, &bl);
-        if (rc != 0 || pairs != (uint64_t)big_b * top_k) {
-            fprintf(stderr, "FAIL: big B=128 pass=%u rc=%d pairs=%llu\n", pass, rc, (unsigned long long)pairs);
-            exit(1);
-        }
-        memcpy(pass == 0u ? h_fwd : h_rev, bl.h_streams_b, (size_t)big_b * hc * hs * 4u);
-    }
-
-    if (memcmp(h_ref, h_fwd, (size_t)big_b * hc * hs * 4u) != 0) {
-        fprintf(stderr, "FAIL: big B=128 fwd differs from 4xB=32 ref\n");
-        exit(1);
-    }
-    if (memcmp(h_fwd, h_rev, (size_t)big_b * hc * hs * 4u) != 0) {
-        fprintf(stderr, "FAIL: big B=128 rev differs from fwd (order-dependent!)\n");
-        exit(1);
-    }
-
-    munmap(exp_buf, exp_total);
+    vp_verify_big_fmt_case("q2g32_b64_seq", 2u, 64u, 1u, 2u, dt_q2g32, 2u);
+    vp_verify_big_fmt_case("q2g64_b64_seq", 3u, 64u, 1u, 2u, dt_q2g64, 2u);
+    vp_verify_big_fmt_case("q3g32_b64_seq", 4u, 64u, 1u, 2u, dt_q3g32, 2u);
+    vp_verify_big_fmt_case("mixed_b64_seq", 5u, 64u, 1u, 2u, dt_mixed2, 2u);
 }
 
 #if AEGON_HMX_ACTIVE

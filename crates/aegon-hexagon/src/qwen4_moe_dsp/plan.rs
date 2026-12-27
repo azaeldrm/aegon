@@ -148,6 +148,65 @@ pub(super) fn q4p_big_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize, is_mixed
     exp_out_end <= Q4P_TOTAL_L2_BYTES
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PrefillBatchChoice {
+    pub(super) used: usize,
+    pub(super) requested: usize,
+}
+
+#[inline]
+pub(super) fn is_striped_exp_fmt(fmt: u32) -> bool {
+    fmt == EXP_FMT_Q4_STRIPE || fmt == EXP_FMT_Q3_STRIPE
+}
+
+#[inline]
+pub(super) fn is_expert_striped(spec: ExpertStripeSpec) -> bool {
+    is_striped_exp_fmt(spec.exp_fmt) || is_striped_exp_fmt(spec.down_fmt)
+}
+
+#[inline]
+pub(super) fn is_big_batch_expert_fmt(spec: ExpertStripeSpec) -> bool {
+    !is_expert_striped(spec)
+        && matches!(spec.exp_fmt, 2..=5)
+        && matches!(spec.down_fmt, 2..=5)
+}
+
+pub(super) fn choose_prefill_batch(
+    cfg: &Qwen4MoeConfig,
+    expert_names: &[ExpertNames],
+    has_aux_hidden_layers: bool,
+    two_pool: Option<([usize; 2], [usize; 2])>,
+    single_pool_slots: usize,
+    env_prefill_b: Option<usize>,
+) -> PrefillBatchChoice {
+    let any_mixed = expert_names.iter().any(|e| e.is_aegon_mixed());
+    let all_big_fmt = expert_names
+        .iter()
+        .all(|e| is_big_batch_expert_fmt(e.stripe_spec()));
+    let allow_big = supports_big_prefill_batch(cfg) && !has_aux_hidden_layers && all_big_fmt;
+    let max_req = if allow_big {
+        Q4P_BIG_MAX_B
+    } else {
+        Q4_PREFILL_MAX_B
+    };
+    let requested = env_prefill_b.unwrap_or(max_req).max(1);
+    let clamped_req = requested.min(max_req);
+    let used = if let Some((caps, max_layer)) = two_pool {
+        compute_max_prefill_batch_two_pool_big(cfg, caps, max_layer, any_mixed, clamped_req)
+    } else {
+        compute_max_prefill_batch_big(cfg, single_pool_slots, any_mixed, clamped_req)
+    };
+    PrefillBatchChoice { used, requested }
+}
+
+pub(super) fn format_prefill_b(used: usize, requested: usize) -> String {
+    if used < requested {
+        format!("B={used} (asked {requested})")
+    } else {
+        format!("B={used}")
+    }
+}
+
 pub(super) fn compute_max_prefill_batch_big(
     cfg: &Qwen4MoeConfig,
     cache_slots: usize,

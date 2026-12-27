@@ -4515,3 +4515,485 @@ fn budget_counts_ple_dsp_buffer_matching_model() {
     let _ = std::fs::remove_file(&p_on);
     let _ = std::fs::remove_file(&p_off);
 }
+
+#[test]
+fn choose_prefill_batch_from_inspect_layer_experts_q2g64_and_striped() {
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+
+    let cfg = sample_qwen4_35b_cfg();
+    let hs = cfg.hidden_size;
+    let inter = cfg.moe_intermediate_size;
+    let rec = ExpertDType::Q2G64.record_bytes(hs, inter);
+    let path = std::env::temp_dir().join(format!(
+        "aegon_prefill_b_inspect_q2g64_{}.aegon",
+        std::process::id()
+    ));
+    let mut one_cfg = cfg.clone();
+    one_cfg.num_hidden_layers = 1;
+    one_cfg.num_experts = 4;
+    one_cfg.num_experts_per_tok = 2;
+    let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, &one_cfg.to_json_bytes(), b"").unwrap();
+    wr.add_tensor_with_flags(
+        "blk.0.exps_q2g64",
+        DType::Q2G64,
+        &[4, rec as u64],
+        0,
+        &vec![0u8; 4 * rec],
+    )
+    .unwrap();
+    wr.finish().unwrap();
+    let weights = aegon_core::weights::WeightSource::open(&path).unwrap();
+    let en = inspect_layer_experts(&weights, &one_cfg, 0).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(en.exp_fmt, Q4_EXP_MODE_AEGON_Q2G64);
+    assert_eq!(en.down_fmt, Q4_EXP_MODE_AEGON_Q2G64);
+    assert!(en.stripe_spec().exp_fmt != 0);
+    assert!(!is_expert_striped(en.stripe_spec()));
+
+    let layers = [en];
+    assert_eq!(
+        choose_prefill_batch(&cfg, &layers, false, None, 2800, None),
+        PrefillBatchChoice { used: 128, requested: 128 }
+    );
+    assert_eq!(
+        choose_prefill_batch(&cfg, &layers, false, None, 2800, Some(64)),
+        PrefillBatchChoice { used: 64, requested: 64 }
+    );
+    assert_eq!(
+        choose_prefill_batch(&cfg, &layers, false, None, 2800, Some(128)),
+        PrefillBatchChoice { used: 128, requested: 128 }
+    );
+    assert_eq!(
+        choose_prefill_batch(&cfg, &layers, true, None, 2800, Some(128)),
+        PrefillBatchChoice { used: 32, requested: 128 }
+    );
+
+    let mut mcpm = cfg.clone();
+    mcpm.hc_count = 1;
+    assert_eq!(
+        choose_prefill_batch(&mcpm, &layers, false, None, 2800, Some(128)),
+        PrefillBatchChoice { used: 32, requested: 128 }
+    );
+
+    let mk_fmt = |exp_fmt: u32, down_fmt: u32| ExpertNames {
+        is_aegon_q2g32: exp_fmt == Q4_EXP_MODE_AEGON_Q2G32,
+        is_aegon_q2g64: exp_fmt == Q4_EXP_MODE_AEGON_Q2G64,
+        is_aegon_3d: false,
+        aegon_homo_dtype: match exp_fmt {
+            Q4_EXP_MODE_AEGON_Q2G32 => Some(ExpertDType::Q2G32),
+            Q4_EXP_MODE_AEGON_Q2G64 => Some(ExpertDType::Q2G64),
+            Q4_EXP_MODE_AEGON_Q3G32 => Some(ExpertDType::Q3G32),
+            _ => None,
+        },
+        aegon_mixed_dtypes: (exp_fmt == Q4_EXP_MODE_AEGON_MIXED)
+            .then(|| vec![ExpertDType::Q2G64; 4]),
+        exp_fmt,
+        down_fmt,
+        hs,
+        inter,
+        exps_had_log2: 0,
+        gate: String::new(),
+        up: String::new(),
+        down: String::new(),
+        gate_is_q4k: false,
+        up_is_q4k: false,
+        down_is_q4k: false,
+        gate_bytes: 0,
+        up_bytes: 0,
+        down_bytes: 0,
+    };
+
+    for (ef, df) in [
+        (EXP_FMT_Q4_STRIPE, EXP_FMT_Q4_STRIPE),
+        (EXP_FMT_Q3_STRIPE, EXP_FMT_Q3_STRIPE),
+        (EXP_FMT_Q3_STRIPE, EXP_FMT_Q4_STRIPE),
+        (EXP_FMT_Q4_STRIPE, Q4_EXP_MODE_AEGON_Q2G64),
+        (Q4_EXP_MODE_AEGON_Q2G64, EXP_FMT_Q4_STRIPE),
+        (Q4_EXP_MODE_AEGON_Q2G64, EXP_FMT_Q3_STRIPE),
+        (0, 0),
+    ] {
+        let striped = [mk_fmt(ef, df)];
+        assert_eq!(
+            choose_prefill_batch(&cfg, &striped, false, None, 2800, Some(128)),
+            PrefillBatchChoice { used: 32, requested: 128 },
+            "expected cap 32 for exp_fmt={ef} down_fmt={df}"
+        );
+    }
+
+    for fmt in [
+        Q4_EXP_MODE_AEGON_Q2G32,
+        Q4_EXP_MODE_AEGON_Q2G64,
+        Q4_EXP_MODE_AEGON_Q3G32,
+    ] {
+        let ok = [mk_fmt(fmt, fmt)];
+        assert_eq!(
+            choose_prefill_batch(&cfg, &ok, false, None, 2800, None),
+            PrefillBatchChoice { used: 128, requested: 128 },
+            "expected 128 for homogeneous fmt={fmt}"
+        );
+    }
+
+    let mixed = [mk_fmt(Q4_EXP_MODE_AEGON_MIXED, Q4_EXP_MODE_AEGON_MIXED)];
+    let mc = choose_prefill_batch(&cfg, &mixed, false, None, 2800, Some(128));
+    assert!((64..128).contains(&mc.used));
+    assert_eq!(mc.requested, 128);
+}
+
+#[test]
+fn format_prefill_b_shows_asked_when_lower() {
+    assert_eq!(format_prefill_b(32, 128), "B=32 (asked 128)");
+    assert_eq!(format_prefill_b(64, 128), "B=64 (asked 128)");
+    assert_eq!(format_prefill_b(128, 128), "B=128");
+    assert_eq!(format_prefill_b(32, 32), "B=32");
+    assert_eq!(format_prefill_b(31, 64), "B=31 (asked 64)");
+}
+
+fn fill_rng_f32_bytes(state: &mut u64, n: usize, scale: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n * 4);
+    for _ in 0..n {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((*state >> 40) as u32) as f32 / (1u32 << 24) as f32;
+        out.extend_from_slice(&((u * 2.0 - 1.0) * scale).to_le_bytes());
+    }
+    out
+}
+
+fn fill_rng_q4_g32(state: &mut u64, rows: usize, cols: usize) -> Vec<u8> {
+    use aegon_core::quant::q4_g32_total_bytes;
+
+    let mut out = vec![0u8; q4_g32_total_bytes(rows, cols)];
+    let sc_off = q4_g32_scales_offset(rows, cols);
+    for b in &mut out[..rows * (cols / 2)] {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *b = (*state >> 56) as u8;
+    }
+    let n_sc = rows * (cols / 32);
+    for i in 0..n_sc {
+        let off = sc_off + i * 2;
+        out[off..off + 2].copy_from_slice(&0x2400u16.to_le_bytes());
+    }
+    out
+}
+
+fn fill_rng_q2_g64_exp(state: &mut u64, hs: usize, inter: usize) -> Vec<u8> {
+    let g_bytes = aegon_core::quant::q2_g64_total_bytes(inter, hs);
+    let d_bytes = aegon_core::quant::q2_g64_total_bytes(hs, inter);
+    let g_sc_off = align_up((inter * (hs / 4)) as u64, 128) as usize;
+    let d_sc_off = align_up((hs * (inter / 4)) as u64, 128) as usize;
+    let mut rec = vec![0u8; g_bytes * 2 + d_bytes];
+    for (base, rows, cols, sc_off) in [
+        (0, inter, hs, g_sc_off),
+        (g_bytes, inter, hs, g_sc_off),
+        (g_bytes * 2, hs, inter, d_sc_off),
+    ] {
+        for b in &mut rec[base..base + rows * (cols / 4)] {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (*state >> 56) as u8;
+        }
+        let n_sc = rows * (cols / 64);
+        for i in 0..n_sc {
+            let off = base + sc_off + i * 2;
+            rec[off..off + 2].copy_from_slice(&0x2400u16.to_le_bytes());
+        }
+    }
+    rec
+}
+
+fn write_e2e_q2g64_prefill_pack(path: &std::path::Path, cfg: &Qwen4MoeConfig) {
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+
+    let hs = cfg.hidden_size;
+    let hc = cfg.hc_count;
+    let hc_hs = cfg.hc_hidden_size();
+    let lr = cfg.hc_lowrank;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let qkv_dim = cfg.ssm_qkv_dim();
+    let inner = cfg.ssm_inner_size;
+    let sh_inter = cfg.shared_expert_intermediate_size;
+    let inter = cfg.moe_intermediate_size;
+    let tok_json = r#"{"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+    let tok_bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
+    let mut wr = AegonWriter::create(path, ArchId::QwenMoE, &cfg.to_json_bytes(), &tok_bin).unwrap();
+    let mut rng = 0x1234_5678_9abc_def0u64;
+
+    wr.add_tensor_with_flags(
+        "token_embd.weight",
+        DType::F32,
+        &[cfg.vocab_size as u64, hs as u64],
+        0,
+        &fill_rng_f32_bytes(&mut rng, cfg.vocab_size * hs, 0.25),
+    )
+    .unwrap();
+
+    for l in 0..cfg.num_hidden_layers {
+        let p = format!("blk.{l}");
+        let ones_f32 = |n: usize| -> Vec<u8> {
+            let mut v = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                v.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            v
+        };
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_norm.weight"), DType::F32, &[hc_hs as u64], 0, &ones_f32(hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_down_inject.weight"), DType::Q4G32, &[(lr + hc) as u64, hc_hs as u64], 0, &fill_rng_q4_g32(&mut rng, lr + hc, hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_up.weight"), DType::Q4G32, &[hc_hs as u64, lr as u64], 0, &fill_rng_q4_g32(&mut rng, hc_hs, lr)).unwrap();
+
+        if cfg.is_recurrent(l) {
+            wr.add_tensor_with_flags(&format!("{p}.attn_qkv_gate.weight"), DType::Q4G32, &[(qkv_dim + inner) as u64, hs as u64], 0, &fill_rng_q4_g32(&mut rng, qkv_dim + inner, hs)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.ssm_beta_alpha.weight"), DType::F32, &[(2 * cfg.ssm_num_v_heads) as u64, hs as u64], 0, &fill_rng_f32_bytes(&mut rng, 2 * cfg.ssm_num_v_heads * hs, 0.1)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.ssm_out.weight"), DType::Q4G32, &[hs as u64, inner as u64], 0, &fill_rng_q4_g32(&mut rng, hs, inner)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.ssm_conv1d.weight"), DType::F32, &[qkv_dim as u64, cfg.ssm_conv_kernel as u64], 0, &fill_rng_f32_bytes(&mut rng, qkv_dim * cfg.ssm_conv_kernel, 0.25)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.ssm_a"), DType::F32, &[cfg.ssm_num_v_heads as u64], 0, &fill_rng_f32_bytes(&mut rng, cfg.ssm_num_v_heads, 0.1)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.ssm_dt.bias"), DType::F32, &[cfg.ssm_num_v_heads as u64], 0, &fill_rng_f32_bytes(&mut rng, cfg.ssm_num_v_heads, 0.1)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.ssm_norm.weight"), DType::F32, &[cfg.ssm_v_head_dim() as u64], 0, &ones_f32(cfg.ssm_v_head_dim())).unwrap();
+        } else {
+            wr.add_tensor_with_flags(&format!("{p}.attn_q_norm.weight"), DType::F32, &[cfg.head_dim as u64], 0, &ones_f32(cfg.head_dim)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.attn_k_norm.weight"), DType::F32, &[cfg.head_dim as u64], 0, &ones_f32(cfg.head_dim)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.attn_q.weight"), DType::Q4G32, &[(q_dim * 2) as u64, hs as u64], 0, &fill_rng_q4_g32(&mut rng, q_dim * 2, hs)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.attn_k.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], 0, &fill_rng_q4_g32(&mut rng, kv_dim, hs)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.attn_v.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], 0, &fill_rng_q4_g32(&mut rng, kv_dim, hs)).unwrap();
+            wr.add_tensor_with_flags(&format!("{p}.attn_output.weight"), DType::Q4G32, &[hs as u64, q_dim as u64], 0, &fill_rng_q4_g32(&mut rng, hs, q_dim)).unwrap();
+        }
+
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_norm.weight"), DType::F32, &[hc_hs as u64], 0, &ones_f32(hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_down_inject.weight"), DType::Q4G32, &[(lr + hc) as u64, hc_hs as u64], 0, &fill_rng_q4_g32(&mut rng, lr + hc, hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_up.weight"), DType::Q4G32, &[hc_hs as u64, lr as u64], 0, &fill_rng_q4_g32(&mut rng, hc_hs, lr)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[cfg.num_experts as u64, hs as u64], 0, &fill_rng_f32_bytes(&mut rng, cfg.num_experts * hs, 0.2)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_inp_shexp.weight"), DType::F32, &[hs as u64], 0, &fill_rng_f32_bytes(&mut rng, hs, 0.2)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_shexp.weight"), DType::Q4G32, &[sh_inter as u64, hs as u64], 0, &fill_rng_q4_g32(&mut rng, sh_inter, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_up_shexp.weight"), DType::Q4G32, &[sh_inter as u64, hs as u64], 0, &fill_rng_q4_g32(&mut rng, sh_inter, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_down_shexp.weight"), DType::Q4G32, &[hs as u64, sh_inter as u64], 0, &fill_rng_q4_g32(&mut rng, hs, sh_inter)).unwrap();
+
+        let rec_bytes = ExpertDType::Q2G64.record_bytes(hs, inter);
+        let mut exps = Vec::with_capacity(cfg.num_experts * rec_bytes);
+        for _ in 0..cfg.num_experts {
+            let mut rec = fill_rng_q2_g64_exp(&mut rng, hs, inter);
+            assert_eq!(rec.len(), rec_bytes);
+            exps.append(&mut rec);
+        }
+        wr.add_tensor_with_flags(&format!("{p}.exps_q2g64"), DType::Q2G64, &[cfg.num_experts as u64, rec_bytes as u64], 0, &exps).unwrap();
+    }
+
+    let ones_hc = vec![1.0f32; hc_hs];
+    let ones_hc_b: Vec<u8> = ones_hc.iter().flat_map(|v| v.to_le_bytes()).collect();
+    wr.add_tensor_with_flags("output_hc_norm.weight", DType::F32, &[hc_hs as u64], 0, &ones_hc_b).unwrap();
+    wr.add_tensor_with_flags("output_hc_down.weight", DType::Q4G32, &[lr as u64, hc_hs as u64], 0, &fill_rng_q4_g32(&mut rng, lr, hc_hs)).unwrap();
+    wr.add_tensor_with_flags("output_hc_up.weight", DType::Q4G32, &[hc_hs as u64, lr as u64], 0, &fill_rng_q4_g32(&mut rng, hc_hs, lr)).unwrap();
+    wr.add_tensor_with_flags("output.weight", DType::Q4G32, &[cfg.vocab_size as u64, hs as u64], 0, &fill_rng_q4_g32(&mut rng, cfg.vocab_size, hs)).unwrap();
+    wr.finish().unwrap();
+}
+
+#[test]
+fn q2g64_session_prefill_gt_128_uses_b128_and_matches_b32_bit_exact() {
+    if std::env::var("AEGON_TEST_Q2G64_E2E_CHILD").is_ok() {
+        let model_path = std::env::var("AEGON_TEST_Q2G64_MODEL").unwrap();
+        let dsp_dir = std::env::var("AEGON_TEST_Q2G64_DSP_DIR").unwrap();
+        let logits_path = std::env::var("AEGON_TEST_Q2G64_LOGITS").unwrap();
+        let stats_path = std::env::var("AEGON_TEST_Q2G64_STATS").unwrap();
+        let _ = std::fs::remove_file(&stats_path);
+        let ws = WeightSource::open(std::path::Path::new(&model_path)).unwrap();
+        let model = Arc::new(Qwen4MoeHexagonModel::load(ws, &dsp_dir, 256).unwrap());
+        let mut sess = Qwen4MoeHexagonSession::new(model, 256, 2).unwrap();
+        sess.profile = true;
+        let prompt: Vec<u32> = (0u32..136u32).map(|i| i % 64).collect();
+        sess.prefill_tokens(&prompt).unwrap();
+        assert!(sess.logits_valid);
+        assert!(sess.logits.iter().all(|v| v.is_finite()));
+        assert!(sess.logits.iter().any(|&v| v != 0.0));
+        let mut bytes = Vec::with_capacity(sess.logits.len() * 4);
+        for &v in &sess.logits {
+            bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        std::fs::write(&logits_path, &bytes).unwrap();
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("aegon_q2g64_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
+    let shim_c = tmp_dir.join("cdsprpc_shim.c");
+    let shim_so = tmp_dir.join("libcdsprpc.so");
+    let shim_src = r#"
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "aegon_dsp_skel.c"
+
+static pthread_mutex_t g_rpc_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { void *ptr; size_t sz; } g_allocs[4096];
+static uint64_t g_op1 = 0, g_op3 = 0, g_op4 = 0, g_max_op1 = 0, g_max_op4 = 0;
+
+static void write_stats(void) {
+    const char *p = getenv("AEGON_TEST_Q2G64_STATS");
+    if (!p || !*p) return;
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    fprintf(f, "%llu %llu %llu %llu %llu\n",
+        (unsigned long long)g_op1, (unsigned long long)g_op3, (unsigned long long)g_op4,
+        (unsigned long long)g_max_op1, (unsigned long long)g_max_op4);
+    fclose(f);
+}
+
+void rpcmem_init(void) {}
+int remote_session_control(uint32_t req, void *data, uint32_t len) { (void)req; (void)data; (void)len; return 0; }
+int remote_handle64_open(const char *uri, uint64_t *h) { (void)uri; *h = 1; return 0; }
+int remote_handle64_close(uint64_t h) { (void)h; write_stats(); return 0; }
+int remote_handle64_control(uint64_t h, uint32_t req, void *data, uint32_t len) { (void)h; (void)req; (void)data; (void)len; return 0; }
+int remote_handle64_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
+    pthread_mutex_lock(&g_rpc_mu);
+    uint32_t m = (sc >> 24) & 0x1fu;
+    if (m == 16u && pra && pra[0].buf.pv && pra[0].buf.nLen >= 8u) {
+        const qwen4_prefill_desc_t *d = (const qwen4_prefill_desc_t *)pra[0].buf.pv;
+        if (d->op_code == 1u) { g_op1++; if (d->batch > g_max_op1) g_max_op1 = d->batch; }
+        else if (d->op_code == 3u) { g_op3++; }
+        else if (d->op_code == 4u) { g_op4++; if (d->batch > g_max_op4) g_max_op4 = d->batch; }
+    }
+    int rc = aegon_dsp_skel_handle_invoke(h, sc, pra);
+    write_stats();
+    pthread_mutex_unlock(&g_rpc_mu);
+    return rc;
+}
+void *rpcmem_alloc2(int heap, uint32_t flags, size_t size) {
+    (void)heap; (void)flags;
+    size_t sz = ((size ? size : 4096u) + 4095u) & ~4095u;
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    pthread_mutex_lock(&g_rpc_mu);
+    for (int i = 0; i < 4096; i++) {
+        if (!g_allocs[i].ptr) { g_allocs[i].ptr = p; g_allocs[i].sz = sz; break; }
+    }
+    pthread_mutex_unlock(&g_rpc_mu);
+    return p;
+}
+void *rpcmem_alloc(int heap, uint32_t flags, int size) { return size < 0 ? NULL : rpcmem_alloc2(heap, flags, (size_t)size); }
+void rpcmem_free(void *ptr) {
+    if (!ptr) return;
+    pthread_mutex_lock(&g_rpc_mu);
+    for (int i = 0; i < 4096; i++) {
+        if (g_allocs[i].ptr == ptr) {
+            munmap(ptr, g_allocs[i].sz);
+            g_allocs[i].ptr = NULL;
+            g_allocs[i].sz = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_rpc_mu);
+}
+int rpcmem_to_fd(void *ptr) { (void)ptr; return 1; }
+int remote_mem_map(int fd, int flags, int attrs, uint64_t vaddr, size_t size, uint64_t *out_rva) {
+    (void)fd; (void)flags; (void)attrs;
+    if (vaddr == 0 || vaddr + size > 0xffffffffULL) return -12;
+    *out_rva = vaddr;
+    return 0;
+}
+int remote_mem_unmap(int fd, uint64_t rva, size_t size) { (void)fd; (void)rva; (void)size; return 0; }
+"#;
+    std::fs::write(&shim_c, shim_src).unwrap();
+    let status = std::process::Command::new("cc")
+        .args([
+            "-O0",
+            "-shared",
+            "-fPIC",
+            "-Wno-psabi",
+            "-Wno-unused-function",
+            "-Wno-unused-parameter",
+            "-pthread",
+        ])
+        .arg(format!("-I{}", dsp_dir.display()))
+        .arg(&shim_c)
+        .arg("-o")
+        .arg(&shim_so)
+        .arg("-lm")
+        .status()
+        .unwrap();
+    assert!(status.success(), "cc failed building libcdsprpc.so shim");
+
+    let mut cfg = sample_qwen4_35b_cfg();
+    cfg.num_hidden_layers = 2;
+    cfg.recurrent_layers = vec![true, false];
+    cfg.vocab_size = 128;
+    cfg.hidden_size = 512;
+    cfg.hc_count = 4;
+    cfg.hc_lowrank = 256;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.rotary_dim = 64;
+    cfg.ssm_num_k_heads = 2;
+    cfg.ssm_num_v_heads = 4;
+    cfg.ssm_state_size = 128;
+    cfg.ssm_inner_size = 512;
+    cfg.ssm_conv_kernel = 4;
+    cfg.num_experts = 16;
+    cfg.num_experts_per_tok = 2;
+    cfg.moe_intermediate_size = 512;
+    cfg.shared_expert_intermediate_size = 256;
+    cfg.ple_layers = Vec::new();
+    let model_path = tmp_dir.join("q2g64_e2e.aegon");
+    write_e2e_q2g64_prefill_pack(&model_path, &cfg);
+
+    let run_mode = |tag: &str, req_b: Option<&str>| -> (Vec<u8>, [u64; 5], String) {
+        let logits_path = tmp_dir.join(format!("logits_{tag}.bin"));
+        let stats_path = tmp_dir.join(format!("stats_{tag}.txt"));
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact")
+            .arg("qwen4_moe_dsp::tests::q2g64_session_prefill_gt_128_uses_b128_and_matches_b32_bit_exact")
+            .arg("--nocapture")
+            .env("LD_LIBRARY_PATH", &tmp_dir)
+            .env("AEGON_TEST_Q2G64_E2E_CHILD", "1")
+            .env("AEGON_TEST_Q2G64_MODEL", &model_path)
+            .env("AEGON_TEST_Q2G64_DSP_DIR", &tmp_dir)
+            .env("AEGON_TEST_Q2G64_LOGITS", &logits_path)
+            .env("AEGON_TEST_Q2G64_STATS", &stats_path)
+            .env("AEGON_STEP_LINK", "0")
+            .env("AEGON_HEXAGON_HMX", "0")
+            .env("AEGON_HVX_UDMA", "0")
+            .env("AEGON_PROFILE", "1");
+        if let Some(b) = req_b {
+            cmd.env("AEGON_HEXAGON_PREFILL_B", b);
+        } else {
+            cmd.env_remove("AEGON_HEXAGON_PREFILL_B");
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "child {tag} failed:\nstdout:\n{}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let logits = std::fs::read(&logits_path).unwrap();
+        let stats_txt = std::fs::read_to_string(&stats_path).unwrap();
+        let vals: Vec<u64> = stats_txt
+            .split_whitespace()
+            .map(|s| s.parse::<u64>().unwrap())
+            .collect();
+        assert_eq!(vals.len(), 5);
+        (logits, [vals[0], vals[1], vals[2], vals[3], vals[4]], stderr)
+    };
+
+    let (logits_b128, stats_b128, err_b128) = run_mode("b128", Some("128"));
+    let (logits_def, stats_def, err_def) = run_mode("def", None);
+    let (logits_b32, stats_b32, err_b32) = run_mode("b32", Some("32"));
+
+    assert!(stats_b128[1] > 0 && stats_b128[2] > 0 && stats_b128[4] == 128, "b128 stats={stats_b128:?} stderr={err_b128}");
+    assert!(err_b128.contains("B=128 ") && !err_b128.contains("(asked "), "err_b128={err_b128}");
+    assert!(stats_def[1] > 0 && stats_def[2] > 0 && stats_def[4] == 128, "def stats={stats_def:?} stderr={err_def}");
+    assert!(err_def.contains("B=128 ") && !err_def.contains("(asked "), "err_def={err_def}");
+    assert!(stats_b32[1] == 0 && stats_b32[2] == 0 && stats_b32[3] == 32, "b32 stats={stats_b32:?} stderr={err_b32}");
+    assert!(err_b32.contains("B=32 ") && !err_b32.contains("(asked "), "err_b32={err_b32}");
+
+    assert_eq!(logits_b128.len(), cfg.vocab_size * 4);
+    assert_eq!(logits_b128, logits_b32, "B=128 logits differ from B=32");
+    assert_eq!(logits_def, logits_b32, "default logits differ from B=32");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

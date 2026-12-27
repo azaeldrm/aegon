@@ -53,6 +53,7 @@ impl PrefillProf {
         &self,
         label: &str,
         prefill_b: usize,
+        requested_b: usize,
         pf_hits: u64,
         pf_wasted: u64,
         slots: usize,
@@ -108,12 +109,12 @@ impl PrefillProf {
         } else {
             String::new()
         };
+        let b_str = format_prefill_b(prefill_b, requested_b);
         eprintln!(
-            "[prefill-prof {label}] tokens={} batched={} layers={} B={} wall={:.1} ms ({:.2} tok/s, {:.2} ms/layer) | embd={:.1} ple={:.1} trunk_rpc={:.1} plan_cpu={:.1} pf_wait={:.1} ({}x) predict={:.1} moe_sync={:.1} load_sync={:.1} ov_npu={:.1} ov_load_wait={:.1} tail={:.1} final_logits={:.1} aux={:.1} other={:.1}{extra_diff}",
+            "[prefill-prof {label}] tokens={} batched={} layers={} {b_str} wall={:.1} ms ({:.2} tok/s, {:.2} ms/layer) | embd={:.1} ple={:.1} trunk_rpc={:.1} plan_cpu={:.1} pf_wait={:.1} ({}x) predict={:.1} moe_sync={:.1} load_sync={:.1} ov_npu={:.1} ov_load_wait={:.1} tail={:.1} final_logits={:.1} aux={:.1} other={:.1}{extra_diff}",
             self.tokens_total,
             self.tokens_batched,
             layers,
-            prefill_b,
             wall_ms,
             tok_s,
             wall_ms / layer_div,
@@ -1366,26 +1367,23 @@ impl Qwen4MoeHexagonSession {
         for v in &mut self.prefill_last_preds {
             v.clear();
         }
-        let any_mixed = model.expert_names.iter().any(|e| e.is_aegon_mixed());
-        let any_striped = model.expert_names.iter().any(|e| e.stripe_spec().exp_fmt != 0);
-        let allow_big = supports_big_prefill_batch(cfg)
-            && self.aux_hidden_layers.is_empty()
-            && !any_striped;
-        let max_req = if allow_big {
-            Q4P_BIG_MAX_B
-        } else {
-            Q4_PREFILL_MAX_B
-        };
-        let requested_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
+        let env_prefill_b: Option<usize> = std::env::var("AEGON_HEXAGON_PREFILL_B")
             .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(max_req)
-            .clamp(1, max_req);
-        let prefill_b = if let Some((_, caps, _, max_layer)) = self.expert_cache.two_pool_info() {
-            compute_max_prefill_batch_two_pool_big(cfg, caps, max_layer, any_mixed, requested_b)
-        } else {
-            compute_max_prefill_batch_big(cfg, self.expert_cache.slot_count(), any_mixed, requested_b)
-        };
+            .and_then(|s| s.parse().ok());
+        let two_pool = self
+            .expert_cache
+            .two_pool_info()
+            .map(|(_, caps, _, max_layer)| (caps, max_layer));
+        let b_choice = choose_prefill_batch(
+            cfg,
+            &model.expert_names,
+            !self.aux_hidden_layers.is_empty(),
+            two_pool,
+            self.expert_cache.slot_count(),
+            env_prefill_b,
+        );
+        let prefill_b = b_choice.used;
+        let requested_b = b_choice.requested;
         let can_batch = model.can_batch_method16 && tokens.len() >= 4 && prefill_b >= 4;
 
         if !can_batch {
@@ -1598,14 +1596,14 @@ impl Qwen4MoeHexagonSession {
         let sa = self.expert_cache.stats();
         let pf_hits = sa.prefetch_hits - stats_before.prefetch_hits;
         let pf_wasted = sa.prefetch_wasted - stats_before.prefetch_wasted;
+        let b_str = format_prefill_b(prefill_b, requested_b);
         if debug_moe_enabled() {
             let dh = sa.hits - stats_before.hits;
             let dm = sa.misses - stats_before.misses;
             let tot = (dh + dm).max(1);
             eprintln!(
-                "[aegon-qwen4-moe] prefill tokens={} B={} batched=true uniq_hits={} uniq_misses={} hit_rate={:.1}% pf_hit={} pf_waste={} slots={}",
+                "[aegon-qwen4-moe] prefill tokens={} {b_str} batched=true uniq_hits={} uniq_misses={} hit_rate={:.1}% pf_hit={} pf_waste={} slots={}",
                 tokens.len(),
-                prefill_b,
                 dh,
                 dm,
                 100.0 * (dh as f64) / (tot as f64),
@@ -1619,6 +1617,7 @@ impl Qwen4MoeHexagonSession {
             prof.print_summary(
                 "normal",
                 prefill_b,
+                requested_b,
                 pf_hits,
                 pf_wasted,
                 self.expert_cache.slot_count(),
@@ -1627,6 +1626,7 @@ impl Qwen4MoeHexagonSession {
                 warm.print_summary(
                     "warm",
                     prefill_b,
+                    requested_b,
                     0,
                     0,
                     self.expert_cache.slot_count(),
