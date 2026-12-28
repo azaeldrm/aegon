@@ -57,7 +57,7 @@
     document.body.append(canvas);
     const ctx = canvas.getContext("2d");
     const GLYPHS = "▓▒░█#%/<>=+:01";
-    const HOLD = 1000;
+    const HOLD = 750;
     const TOTAL = HOLD + 930;
     let W = 0, H = 0, cell = 14, cols = 0, rows = 0, x0 = 0, y0 = 0, cells = [];
     const layout = () => {
