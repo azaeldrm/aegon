@@ -73,6 +73,11 @@ pub fn trim_all_ram_tiers(level: i32) -> u64 {
 
 pub struct MoeRamTier {
     cfg: RamTierConfig,
+    hard_max_bytes: u64,
+    effective_max_bytes: AtomicU64,
+    cap_grows: AtomicU64,
+    cap_shrinks: AtomicU64,
+    last_cap_change_ms: AtomicU64,
     mem_reader: Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
     created_at: Instant,
     last_check_ms: AtomicU64,
@@ -161,9 +166,7 @@ impl MoeRamTier {
         }
         let max_bytes = match mode {
             RamTierMode::Disabled => return (None, MincoreProbeStatus::Skipped),
-            RamTierMode::Auto => {
-                page_cache_auto_budget_bytes(remaining_bytes, read_system_memory_effective())
-            }
+            RamTierMode::Auto => remaining_bytes,
             RamTierMode::FixedMb(mb) => {
                 let cap = (mb as u64).saturating_mul(1024 * 1024);
                 cap.min(remaining_bytes)
@@ -173,6 +176,8 @@ impl MoeRamTier {
             return (None, MincoreProbeStatus::Skipped);
         }
         let mut cfg = RamTierConfig::new(num_layers, num_experts, max_entry, max_bytes);
+        cfg.hard_max_bytes = remaining_bytes;
+        cfg.adaptive_cap = matches!(mode, RamTierMode::Auto);
         cfg.reserve_bytes = ram_tier_reserve_bytes_from_env(0);
         cfg.turn_headroom_margin_bytes = mem_margin_bytes();
         match Self::new_page_cache(cfg, spec) {
@@ -234,6 +239,8 @@ impl MoeRamTier {
             return Self::from_mode(num_layers, num_experts, s0, r0, direct_io_active, mode);
         }
         let mut cfg = RamTierConfig::new_two_class(num_layers, num_experts, s0, s1, max_bytes);
+        cfg.hard_max_bytes = remaining_bytes;
+        cfg.adaptive_cap = matches!(mode, RamTierMode::Auto);
         cfg.chunk_bytes = ram_tier_chunk_bytes_from_env();
         if max_bytes >= 2 * s1_aligned && max_bytes / (cfg.chunk_bytes as u64) < 2 {
             cfg.chunk_bytes = ((max_bytes / 2) as usize).max(s1_aligned as usize);
@@ -274,6 +281,8 @@ impl MoeRamTier {
             return None;
         }
         let mut cfg = RamTierConfig::new(num_layers, num_experts, slot_stride, max_bytes);
+        cfg.hard_max_bytes = remaining_bytes;
+        cfg.adaptive_cap = matches!(mode, RamTierMode::Auto);
         cfg.chunk_bytes = ram_tier_chunk_bytes_from_env();
         if (cfg.chunk_bytes as u64) > max_bytes {
             cfg.chunk_bytes = max_bytes as usize;
@@ -306,9 +315,27 @@ impl MoeRamTier {
                 "page-cache locations len mismatch",
             ));
         }
+        let hard_max_bytes = if cfg.adaptive_cap {
+            cfg.hard_max_bytes.max(cfg.max_bytes)
+        } else {
+            cfg.max_bytes
+        };
+        let initial_cap = if cfg.adaptive_cap {
+            match (mem_reader)() {
+                Some((_, avail)) => avail.saturating_sub(cfg.reserve_bytes).min(cfg.max_bytes),
+                None => cfg.max_bytes,
+            }
+        } else {
+            cfg.max_bytes
+        };
         let file = unix_page_cache::PageCacheFile::open(&spec.path, spec.min_offset, spec.max_end)?;
         let tier = Arc::new(Self {
             cfg,
+            hard_max_bytes,
+            effective_max_bytes: AtomicU64::new(initial_cap),
+            cap_grows: AtomicU64::new(0),
+            cap_shrinks: AtomicU64::new(0),
+            last_cap_change_ms: AtomicU64::new(u64::MAX),
             mem_reader,
             created_at: Instant::now(),
             last_check_ms: AtomicU64::new(0),
@@ -329,6 +356,11 @@ impl MoeRamTier {
         mem_reader: Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
     ) -> Arc<Self> {
         assert!(cfg.slot_stride > 0, "slot_stride must be > 0");
+        let hard_max_bytes = if cfg.adaptive_cap {
+            cfg.hard_max_bytes.max(cfg.max_bytes)
+        } else {
+            cfg.max_bytes
+        };
         let two_class = cfg.small_slot_stride > 0 && cfg.small_slot_stride < cfg.slot_stride;
         let (num_classes, class_strides, chunk_mmap_bytes, slots_per_chunk, max_chunks) =
             if two_class {
@@ -336,7 +368,7 @@ impl MoeRamTier {
                 let s1 = cfg.slot_stride;
                 let s1_aligned = s1.next_multiple_of(4096);
                 let target = cfg.chunk_bytes.max(s1_aligned);
-                let cap_usize = cfg.max_bytes.min(usize::MAX as u64) as usize;
+                let cap_usize = hard_max_bytes.min(usize::MAX as u64) as usize;
                 let chunk_mmap_bytes = if cap_usize >= s1_aligned {
                     (target.min(cap_usize) & !4095).max(s1_aligned)
                 } else {
@@ -344,24 +376,24 @@ impl MoeRamTier {
                 };
                 let spc0 = (chunk_mmap_bytes / s0).max(1);
                 let spc1 = (chunk_mmap_bytes / s1).max(1);
-                let max_chunks = if cfg.max_bytes < chunk_mmap_bytes as u64 {
+                let max_chunks = if hard_max_bytes < chunk_mmap_bytes as u64 {
                     0
                 } else {
-                    (cfg.max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
+                    (hard_max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
                 };
                 (2usize, [s0, s1], chunk_mmap_bytes, [spc0, spc1], max_chunks)
             } else {
                 let target_chunk = cfg.chunk_bytes.max(cfg.slot_stride);
                 let max_chunk_by_cap =
-                    (cfg.max_bytes.min(usize::MAX as u64) as usize).max(cfg.slot_stride);
+                    (hard_max_bytes.min(usize::MAX as u64) as usize).max(cfg.slot_stride);
                 let eff_chunk_target = target_chunk.min(max_chunk_by_cap);
                 let spc = (eff_chunk_target / cfg.slot_stride).max(1);
                 let raw_chunk_bytes = spc.saturating_mul(cfg.slot_stride);
                 let chunk_mmap_bytes = raw_chunk_bytes.next_multiple_of(4096);
-                let max_chunks = if cfg.max_bytes < chunk_mmap_bytes as u64 {
+                let max_chunks = if hard_max_bytes < chunk_mmap_bytes as u64 {
                     0
                 } else {
-                    (cfg.max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
+                    (hard_max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
                 };
                 (
                     1usize,
@@ -372,9 +404,27 @@ impl MoeRamTier {
                 )
             };
         let max_slots_per_chunk = slots_per_chunk[0].max(slots_per_chunk[1]);
+        let align_down = |v: u64| {
+            let c = chunk_mmap_bytes as u64;
+            v.checked_div(c).map_or(0, |n| n * c)
+        };
+        let initial_cap = if cfg.adaptive_cap {
+            let raw = match (mem_reader)() {
+                Some((_, avail)) => avail.saturating_sub(cfg.reserve_bytes).min(cfg.max_bytes),
+                None => cfg.max_bytes,
+            };
+            align_down(raw)
+        } else {
+            align_down(cfg.max_bytes)
+        };
 
         let tier = Arc::new(Self {
             cfg,
+            hard_max_bytes,
+            effective_max_bytes: AtomicU64::new(initial_cap),
+            cap_grows: AtomicU64::new(0),
+            cap_shrinks: AtomicU64::new(0),
+            last_cap_change_ms: AtomicU64::new(u64::MAX),
             mem_reader,
             created_at: Instant::now(),
             last_check_ms: AtomicU64::new(0),
@@ -478,7 +528,61 @@ impl MoeRamTier {
 
     #[inline]
     pub const fn max_bytes(&self) -> u64 {
-        self.cfg.max_bytes
+        self.hard_max_bytes
+    }
+
+    #[inline]
+    pub fn effective_max_bytes(&self) -> u64 {
+        self.effective_max_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn effective_max_chunks(&self) -> usize {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let c = a.chunk_mmap_bytes as u64;
+                self.effective_max_bytes
+                    .load(Ordering::Acquire)
+                    .checked_div(c)
+                    .unwrap_or(0) as usize
+            }
+            TierBacking::PageCache(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub const fn is_adaptive(&self) -> bool {
+        self.cfg.adaptive_cap
+    }
+
+    #[inline]
+    fn align_cap_bytes(&self, bytes: u64) -> u64 {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let c = a.chunk_mmap_bytes as u64;
+                bytes.checked_div(c).map_or(0, |n| n * c)
+            }
+            TierBacking::PageCache(_) => bytes,
+        }
+    }
+
+    #[inline]
+    fn grow_step_bytes(&self) -> u64 {
+        let unit = match &self.backing {
+            TierBacking::Anon(a) => a.chunk_mmap_bytes as u64,
+            TierBacking::PageCache(_) => self.cfg.slot_stride as u64,
+        };
+        self.cfg.grow_hysteresis_bytes.max(unit)
+    }
+
+    #[inline]
+    fn elastic_target_bytes(&self, resident: u64, post_avail: u64) -> u64 {
+        let excess = post_avail.saturating_sub(self.cfg.reserve_bytes);
+        let raw = match &self.backing {
+            TierBacking::Anon(_) => resident.saturating_add(excess).min(self.hard_max_bytes),
+            TierBacking::PageCache(_) => excess.min(self.hard_max_bytes),
+        };
+        self.align_cap_bytes(raw)
     }
 
     pub fn chunks_resident_by_class(&self) -> [usize; 2] {
@@ -771,7 +875,8 @@ impl MoeRamTier {
         if payload_len == 0 || padded_len == 0 {
             return false;
         }
-        if padded_len > self.cfg.max_bytes {
+        let cap = self.effective_max_bytes.load(Ordering::Acquire);
+        if padded_len > cap {
             pc.file.advise_dontneed(loc.file_offset, loc.padded_len as usize);
             return false;
         }
@@ -793,7 +898,7 @@ impl MoeRamTier {
                 st.demotions += 1;
                 return true;
             }
-            while st.bytes_resident.saturating_add(padded_len) > self.cfg.max_bytes {
+            while st.bytes_resident.saturating_add(padded_len) > cap {
                 let Some(victim) = st.find_lru_victim() else {
                     break;
                 };
@@ -802,7 +907,7 @@ impl MoeRamTier {
                 st.evictions += 1;
                 to_evict.push((vloc.file_offset, vloc.padded_len as usize));
             }
-            if st.bytes_resident.saturating_add(padded_len) > self.cfg.max_bytes {
+            if st.bytes_resident.saturating_add(padded_len) > cap {
                 drop(st);
                 for (off, len) in to_evict {
                     pc.file.advise_dontneed(off, len);
@@ -827,9 +932,11 @@ impl MoeRamTier {
     pub fn demote(&self, key: ExpertKey, src: &[u8], freq: u8) -> bool {
         match &self.backing {
             TierBacking::Anon(a) => {
+                let effective_max_bytes = self.effective_max_bytes.load(Ordering::Acquire);
                 let mut st = a.state.lock().unwrap();
                 st.demote_locked(
                     &self.cfg,
+                    effective_max_bytes,
                     a.num_classes,
                     a.class_strides,
                     a.chunk_mmap_bytes,
@@ -991,8 +1098,11 @@ impl MoeRamTier {
                             }
                             st.key_index.remove(new_key);
                             st.remove_slot(slot_idx, a.max_slots_per_chunk);
+                            let effective_max_bytes =
+                                self.effective_max_bytes.load(Ordering::Acquire);
                             st.demote_locked(
                                 &self.cfg,
+                                effective_max_bytes,
                                 a.num_classes,
                                 a.class_strides,
                                 a.chunk_mmap_bytes,
@@ -1026,8 +1136,10 @@ impl MoeRamTier {
 
                 st.misses += 1;
                 if old_len > 0 && old_len <= t1_slot_buf.len() {
+                    let effective_max_bytes = self.effective_max_bytes.load(Ordering::Acquire);
                     st.demote_locked(
                         &self.cfg,
+                        effective_max_bytes,
                         a.num_classes,
                         a.class_strides,
                         a.chunk_mmap_bytes,
@@ -1111,8 +1223,112 @@ impl MoeRamTier {
         self.check_pressure_inner(pinned_bytes).1
     }
 
+    pub fn rebalance_for_turn(&self, pinned_bytes: u64) -> RebalanceOutcome {
+        let sys_mem = (self.mem_reader)();
+        let target_free_bytes = self.pressure_deficit_bytes_with(pinned_bytes, sys_mem);
+        let (chunks_freed, bytes_freed) = self.shrink_by_bytes(target_free_bytes, false);
+        if !self.cfg.adaptive_cap {
+            let cap = self.effective_max_bytes.load(Ordering::Acquire);
+            return RebalanceOutcome {
+                prev_effective_max_bytes: cap,
+                effective_max_bytes: cap,
+                chunks_freed,
+                bytes_freed,
+                grew: false,
+                shrunk: false,
+            };
+        }
+        let Some((_, mem_avail)) = sys_mem else {
+            let cap = self.effective_max_bytes.load(Ordering::Acquire);
+            return RebalanceOutcome {
+                prev_effective_max_bytes: cap,
+                effective_max_bytes: cap,
+                chunks_freed,
+                bytes_freed,
+                grew: false,
+                shrunk: false,
+            };
+        };
+        let post_avail = match &self.backing {
+            TierBacking::Anon(_) => mem_avail.saturating_add(bytes_freed),
+            TierBacking::PageCache(_) => mem_avail,
+        };
+        let resident = self.bytes_resident();
+        let (prev_effective_max_bytes, effective_max_bytes, grew, shrunk) =
+            self.adapt_cap(resident, post_avail, bytes_freed > 0);
+        RebalanceOutcome {
+            prev_effective_max_bytes,
+            effective_max_bytes,
+            chunks_freed,
+            bytes_freed,
+            grew,
+            shrunk,
+        }
+    }
+
+    fn adapt_cap(
+        &self,
+        resident: u64,
+        post_avail: u64,
+        did_shrink: bool,
+    ) -> (u64, u64, bool, bool) {
+        let hard_cap = self.align_cap_bytes(self.hard_max_bytes);
+        let mut target = self.elastic_target_bytes(resident, post_avail).min(hard_cap);
+        if did_shrink {
+            target = target.min(self.align_cap_bytes(resident));
+        }
+        let hysteresis = self.grow_step_bytes();
+        loop {
+            let cur_cap = self.effective_max_bytes.load(Ordering::Acquire);
+            if target < cur_cap {
+                let now_ms = self.created_at.elapsed().as_millis() as u64;
+                if self
+                    .effective_max_bytes
+                    .compare_exchange(cur_cap, target, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.cap_shrinks.fetch_add(1, Ordering::Relaxed);
+                    self.last_cap_change_ms.store(now_ms, Ordering::Release);
+                    return (cur_cap, target, false, true);
+                }
+                continue;
+            }
+            if target == cur_cap {
+                return (cur_cap, cur_cap, false, false);
+            }
+            if post_avail < self.cfg.reserve_bytes.saturating_add(hysteresis) {
+                return (cur_cap, cur_cap, false, false);
+            }
+            let grows_by = target.saturating_sub(cur_cap);
+            let reaches_hard_cap = target == hard_cap;
+            if grows_by < hysteresis && !reaches_hard_cap {
+                return (cur_cap, cur_cap, false, false);
+            }
+            let now_ms = self.created_at.elapsed().as_millis() as u64;
+            let last = self.last_cap_change_ms.load(Ordering::Acquire);
+            if last != u64::MAX
+                && now_ms.saturating_sub(last) < self.cfg.pressure_check_interval_ms
+            {
+                return (cur_cap, cur_cap, false, false);
+            }
+            if self
+                .effective_max_bytes
+                .compare_exchange(cur_cap, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.cap_grows.fetch_add(1, Ordering::Relaxed);
+                self.last_cap_change_ms.store(now_ms, Ordering::Release);
+                return (cur_cap, target, true, false);
+            }
+        }
+    }
+
     fn pressure_deficit_bytes(&self, pinned_bytes: u64) -> u64 {
         let sys_mem = (self.mem_reader)();
+        self.pressure_deficit_bytes_with(pinned_bytes, sys_mem)
+    }
+
+    fn pressure_deficit_bytes_with(&self, pinned_bytes: u64, sys_mem: Option<(u64, u64)>) -> u64 {
         let Some((_, mem_avail)) = sys_mem else {
             return 0;
         };
@@ -1203,8 +1419,8 @@ impl MoeRamTier {
     }
 
     fn check_pressure_inner(&self, pinned_bytes: u64) -> (usize, u64) {
-        let target_free_bytes = self.pressure_deficit_bytes(pinned_bytes);
-        self.shrink_by_bytes(target_free_bytes, false)
+        let out = self.rebalance_for_turn(pinned_bytes);
+        (out.chunks_freed, out.bytes_freed)
     }
 
     pub fn trim_level(&self, level: i32) -> u64 {
@@ -1250,6 +1466,9 @@ impl MoeRamTier {
     }
 
     pub fn stats(&self) -> RamTierStats {
+        let effective_max_bytes = self.effective_max_bytes.load(Ordering::Acquire);
+        let cap_grows = self.cap_grows.load(Ordering::Relaxed);
+        let cap_shrinks = self.cap_shrinks.load(Ordering::Relaxed);
         match &self.backing {
             TierBacking::Anon(a) => {
                 let st = a.state.lock().unwrap();
@@ -1261,6 +1480,9 @@ impl MoeRamTier {
                     kernel_reclaimed: 0,
                     bytes_resident: st.bytes_resident,
                     peak_bytes_resident: st.peak_bytes_resident,
+                    effective_max_bytes,
+                    cap_grows,
+                    cap_shrinks,
                     chunks_allocated: st.chunks_allocated,
                     chunks_resident: st.chunks_resident as u64,
                     chunks_freed_pressure: st.chunks_freed_pressure,
@@ -1281,6 +1503,9 @@ impl MoeRamTier {
                     kernel_reclaimed: st.kernel_reclaimed,
                     bytes_resident: st.bytes_resident,
                     peak_bytes_resident: st.peak_bytes_resident,
+                    effective_max_bytes,
+                    cap_grows,
+                    cap_shrinks,
                     chunks_allocated: 0,
                     chunks_resident: st.lru.len as u64,
                     chunks_freed_pressure: st.entries_freed_pressure,

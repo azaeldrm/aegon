@@ -1053,3 +1053,425 @@ fn page_cache_probe_unsupported_triggers_clean_fallback_status() {
     drop(tier_ok);
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn elastic_anon_starts_low_grows_on_recovery_without_reload() {
+    use crate::mem_guard::ScopedMemAvailableOverride;
+
+    let _trim_guard = GLOBAL_TRIM_TEST_LOCK.lock().unwrap();
+    const MIB: u64 = 1024 * 1024;
+    let slot_stride = 4096usize;
+    let experts_not_in_t1 = 2048usize;
+    let remaining_bytes = (experts_not_in_t1 * slot_stride) as u64;
+    let reserve_default = mem_margin_bytes().saturating_add(remaining_bytes);
+
+    let _low = ScopedMemAvailableOverride::new(Some(reserve_default.saturating_sub(MIB)));
+    let t2 = MoeRamTier::from_mode(
+        4,
+        512,
+        slot_stride,
+        experts_not_in_t1,
+        true,
+        RamTierMode::Auto,
+    )
+    .expect("Auto mode should construct even when initial MemAvailable is tight");
+    assert!(t2.is_adaptive());
+    assert_eq!(t2.max_bytes(), remaining_bytes);
+    assert_eq!(t2.effective_max_bytes(), 0);
+    assert_eq!(t2.effective_max_chunks(), 0);
+    assert!(!t2.demote(ExpertKey::new(0, 0), &make_pattern(0, 0, slot_stride), 1));
+    assert_eq!(t2.bytes_resident(), 0);
+
+    let _high = ScopedMemAvailableOverride::new(Some(
+        t2.reserve_bytes()
+            .saturating_add(DEFAULT_T2_HYSTERESIS_BYTES)
+            .saturating_add(remaining_bytes),
+    ));
+    let out = t2.rebalance_for_turn(0);
+    assert!(out.grew);
+    assert!(!out.shrunk);
+    assert_eq!(out.prev_effective_max_bytes, 0);
+    assert_eq!(out.effective_max_bytes, remaining_bytes);
+    assert_eq!(t2.effective_max_bytes(), remaining_bytes);
+    assert_eq!(t2.effective_max_chunks(), 1);
+    assert_eq!(t2.stats().cap_grows, 1);
+    assert_eq!(t2.stats().effective_max_bytes, remaining_bytes);
+
+    assert!(t2.demote(ExpertKey::new(0, 0), &make_pattern(0, 0, slot_stride), 3));
+    assert_eq!(t2.chunks_resident(), 1);
+    let mut dst = vec![0u8; slot_stride];
+    assert_eq!(t2.take_into(ExpertKey::new(0, 0), &mut dst), Some(slot_stride));
+    assert_eq!(dst, make_pattern(0, 0, slot_stride));
+}
+
+#[test]
+fn elastic_anon_shrink_hysteresis_cooldown_and_recovery() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let slot_stride = 4096usize;
+    let chunk_bytes = 128 * 1024usize;
+    let hard_max = (6 * chunk_bytes) as u64;
+    let reserve = 2 * GIB;
+    let avail = Arc::new(AtomicU64::new(5 * GIB));
+
+    let mut cfg = RamTierConfig::new(2, 256, slot_stride, hard_max);
+    cfg.chunk_bytes = chunk_bytes;
+    cfg.reserve_bytes = reserve;
+    cfg.turn_headroom_margin_bytes = 1536 * MIB;
+    cfg.grow_hysteresis_bytes = 256 * MIB;
+    cfg.pressure_check_interval_ms = 0;
+    cfg.adaptive_cap = true;
+    cfg.register_global = false;
+    let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(12 * GIB, Arc::clone(&avail)));
+    assert_eq!(t2.effective_max_bytes(), hard_max);
+
+    for e in 0..192u32 {
+        assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, slot_stride), 1));
+    }
+    assert_eq!(t2.chunks_resident(), 6);
+
+    avail.store(reserve - (2 * chunk_bytes) as u64, Ordering::Release);
+    let shrink_out = t2.rebalance_for_turn(3 * GIB);
+    assert_eq!(shrink_out.chunks_freed, 2);
+    assert_eq!(shrink_out.bytes_freed, (2 * chunk_bytes) as u64);
+    assert!(shrink_out.shrunk);
+    assert!(!shrink_out.grew);
+    assert_eq!(t2.chunks_resident(), 4);
+    assert_eq!(t2.effective_max_bytes(), (4 * chunk_bytes) as u64);
+    assert_eq!(t2.stats().cap_shrinks, 1);
+
+    avail.store(reserve + 100 * MIB, Ordering::Release);
+    let no_thrash = t2.rebalance_for_turn(3 * GIB);
+    assert!(!no_thrash.grew);
+    assert!(!no_thrash.shrunk);
+    assert_eq!(t2.effective_max_bytes(), (4 * chunk_bytes) as u64);
+    assert!(t2.demote(ExpertKey::new(1, 0), &make_pattern(1, 0, slot_stride), 5));
+    assert_eq!(t2.chunks_resident(), 4);
+
+    avail.store(reserve + 300 * MIB, Ordering::Release);
+    let grow_out = t2.rebalance_for_turn(3 * GIB);
+    assert!(grow_out.grew);
+    assert!(!grow_out.shrunk);
+    assert_eq!(grow_out.effective_max_bytes, hard_max);
+    assert_eq!(t2.effective_max_chunks(), 6);
+    assert_eq!(t2.stats().cap_grows, 1);
+
+    for e in 1..65u32 {
+        assert!(t2.demote(ExpertKey::new(1, e), &make_pattern(1, e, slot_stride), 2));
+    }
+    assert_eq!(t2.chunks_resident(), 6);
+
+    let mut cfg_cd = cfg;
+    cfg_cd.pressure_check_interval_ms = 500;
+    let avail_cd = Arc::new(AtomicU64::new(5 * GIB));
+    let t2_cd = MoeRamTier::with_mem_reader(cfg_cd, fake_mem(12 * GIB, Arc::clone(&avail_cd)));
+    for e in 0..192u32 {
+        assert!(t2_cd.demote(ExpertKey::new(0, e), &make_pattern(0, e, slot_stride), 1));
+    }
+    avail_cd.store(reserve - (2 * chunk_bytes) as u64, Ordering::Release);
+    assert!(t2_cd.rebalance_for_turn(0).shrunk);
+    avail_cd.store(reserve + 400 * MIB, Ordering::Release);
+    let blocked = t2_cd.rebalance_for_turn(0);
+    assert!(!blocked.grew);
+    assert_eq!(t2_cd.stats().cap_grows, 0);
+}
+
+#[test]
+fn elastic_anon_maybe_check_pressure_and_trim_recovery() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let slot_stride = 4096usize;
+    let chunk_bytes = 64 * 1024usize;
+    let hard_max = (8 * chunk_bytes) as u64;
+    let reserve = 2 * GIB;
+    let avail = Arc::new(AtomicU64::new(reserve + 2 * chunk_bytes as u64));
+
+    let mut cfg = RamTierConfig::new(2, 256, slot_stride, hard_max);
+    cfg.chunk_bytes = chunk_bytes;
+    cfg.reserve_bytes = reserve;
+    cfg.turn_headroom_margin_bytes = 1536 * MIB;
+    cfg.grow_hysteresis_bytes = 256 * MIB;
+    cfg.pressure_check_interval_ms = 0;
+    cfg.adaptive_cap = true;
+    cfg.register_global = false;
+    let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(12 * GIB, Arc::clone(&avail)));
+    assert_eq!(t2.effective_max_chunks(), 2);
+
+    for e in 0..32u32 {
+        assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, slot_stride), 2));
+    }
+    assert_eq!(t2.chunks_resident(), 2);
+
+    assert!(t2.trim_level(TRIM_LEVEL_MODERATE) >= chunk_bytes as u64);
+    assert_eq!(t2.chunks_resident(), 1);
+    assert_eq!(t2.trim_all(), chunk_bytes as u64);
+    assert_eq!(t2.chunks_resident(), 0);
+
+    avail.store(reserve + 512 * MIB, Ordering::Release);
+    assert_eq!(t2.maybe_check_pressure(0), 0);
+    assert_eq!(t2.effective_max_bytes(), hard_max);
+    assert_eq!(t2.stats().cap_grows, 1);
+
+    for e in 0..128u32 {
+        assert!(t2.demote(ExpertKey::new(1, e), &make_pattern(1, e, slot_stride), 3));
+    }
+    assert_eq!(t2.chunks_resident(), 8);
+    assert_eq!(t2.bytes_resident(), hard_max);
+}
+
+#[test]
+fn elastic_anon_two_class_grows_and_shrinks_both_classes() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let small_stride = 4096usize;
+    let large_stride = 8192usize;
+    let chunk_bytes = 64 * 1024usize;
+    let hard_max = (4 * chunk_bytes) as u64;
+    let reserve = 2 * GIB;
+    let avail = Arc::new(AtomicU64::new(reserve + chunk_bytes as u64));
+
+    let mut cfg = RamTierConfig::new_two_class(4, 128, small_stride, large_stride, hard_max);
+    cfg.chunk_bytes = chunk_bytes;
+    cfg.reserve_bytes = reserve;
+    cfg.turn_headroom_margin_bytes = 1536 * MIB;
+    cfg.grow_hysteresis_bytes = 256 * MIB;
+    cfg.pressure_check_interval_ms = 0;
+    cfg.adaptive_cap = true;
+    cfg.register_global = false;
+    let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(12 * GIB, Arc::clone(&avail)));
+    assert!(t2.is_two_class());
+    assert_eq!(t2.effective_max_chunks(), 1);
+
+    for e in 0..16u32 {
+        assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, 3900), 1));
+    }
+    assert_eq!(t2.chunks_resident_by_class(), [1, 0]);
+
+    avail.store(reserve + 512 * MIB, Ordering::Release);
+    let grow = t2.rebalance_for_turn(0);
+    assert!(grow.grew);
+    assert_eq!(t2.effective_max_chunks(), 4);
+
+    for e in 0..16u32 {
+        assert!(t2.demote(ExpertKey::new(1, e), &make_pattern(1, e, 7800), 2));
+    }
+    for e in 16..32u32 {
+        assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, 3900), 2));
+    }
+    assert_eq!(t2.chunks_resident_by_class(), [2, 2]);
+    assert_eq!(t2.bytes_resident(), hard_max);
+
+    avail.store(reserve - (2 * chunk_bytes) as u64, Ordering::Release);
+    let shrink = t2.rebalance_for_turn(0);
+    assert!(shrink.shrunk);
+    assert_eq!(shrink.chunks_freed, 2);
+    assert_eq!(t2.chunks_resident(), 2);
+    assert_eq!(t2.effective_max_chunks(), 2);
+
+    avail.store(reserve + 512 * MIB, Ordering::Release);
+    let regrow = t2.rebalance_for_turn(0);
+    assert!(regrow.grew);
+    assert_eq!(t2.effective_max_chunks(), 4);
+}
+
+#[test]
+fn elastic_fixed_mb_never_grows_or_shrinks_cap() {
+    use crate::mem_guard::ScopedMemAvailableOverride;
+
+    let _trim_guard = GLOBAL_TRIM_TEST_LOCK.lock().unwrap();
+    const MIB: u64 = 1024 * 1024;
+    let _low = ScopedMemAvailableOverride::new(Some(500 * MIB));
+    let t2 = MoeRamTier::from_mode(4, 512, 8192, 1024, true, RamTierMode::FixedMb(1)).unwrap();
+    assert!(!t2.is_adaptive());
+    assert_eq!(t2.max_bytes(), MIB);
+    assert_eq!(t2.effective_max_bytes(), MIB);
+
+    let out_low = t2.rebalance_for_turn(0);
+    assert!(!out_low.grew);
+    assert!(!out_low.shrunk);
+    assert_eq!(t2.effective_max_bytes(), MIB);
+
+    let _high = ScopedMemAvailableOverride::new(Some(16 * 1024 * MIB));
+    let out_high = t2.rebalance_for_turn(0);
+    assert!(!out_high.grew);
+    assert!(!out_high.shrunk);
+    assert_eq!(t2.effective_max_bytes(), MIB);
+    assert_eq!(t2.stats().cap_grows, 0);
+    assert_eq!(t2.stats().cap_shrinks, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn elastic_page_cache_grows_shrinks_hysteresis_and_trim_recovery() {
+    use crate::mem_guard::ScopedMemAvailableOverride;
+    use crate::moe_prefetch::DirectExpertFile;
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+
+    let _trim_guard = GLOBAL_TRIM_TEST_LOCK.lock().unwrap();
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let num_layers = 2usize;
+    let num_experts = 8usize;
+    let payload_len = 12_288usize;
+    let padded_len = 16_384usize;
+    let total = num_layers * num_experts;
+    let hard_max = (total * padded_len) as u64;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "aegon_pc_elastic_test_{}.bin",
+        std::process::id()
+    ));
+    let mut raw_file = vec![0u8; total * padded_len];
+    let mut locations = Vec::with_capacity(total);
+    for l in 0..num_layers {
+        for e in 0..num_experts {
+            let idx = l * num_experts + e;
+            let off = idx * padded_len;
+            let pat = make_pattern(l, e as u32, payload_len);
+            raw_file[off..off + payload_len].copy_from_slice(&pat);
+            locations.push(PageCacheEntryLoc {
+                file_offset: off as u64,
+                payload_len: payload_len as u32,
+                padded_len: padded_len as u32,
+            });
+        }
+    }
+    {
+        let mut f = File::create(&tmp_path).unwrap();
+        f.write_all(&raw_file).unwrap();
+        f.sync_all().unwrap();
+    }
+    let df = DirectExpertFile::open_buffered_random(&tmp_path).unwrap();
+    df.advise_dontneed(0, raw_file.len());
+
+    let reserve = 2 * GIB;
+    let avail = Arc::new(AtomicU64::new(reserve + (2 * padded_len) as u64));
+    let mut cfg = RamTierConfig::new(num_layers, num_experts, padded_len, hard_max);
+    cfg.hard_max_bytes = hard_max;
+    cfg.reserve_bytes = reserve;
+    cfg.turn_headroom_margin_bytes = 1536 * MIB;
+    cfg.grow_hysteresis_bytes = 256 * MIB;
+    cfg.pressure_check_interval_ms = 0;
+    cfg.adaptive_cap = true;
+    cfg.register_global = false;
+
+    let spec = PageCacheSpec {
+        path: tmp_path.clone(),
+        locations: locations.clone(),
+        min_offset: 0,
+        max_end: raw_file.len() as u64,
+    };
+    let t2 = MoeRamTier::with_page_cache_mem_reader(
+        cfg,
+        spec.clone(),
+        fake_mem(12 * GIB, Arc::clone(&avail)),
+    )
+    .unwrap();
+    assert_eq!(t2.effective_max_bytes(), (2 * padded_len) as u64);
+
+    let read_fd = File::open(&tmp_path).unwrap();
+    let populate = |l: usize, e: u32| {
+        let loc = locations[l * num_experts + e as usize];
+        let mut tmp = vec![0u8; loc.payload_len as usize];
+        read_fd.read_exact_at(&mut tmp, loc.file_offset).unwrap();
+        tmp
+    };
+
+    for e in 0..4u32 {
+        let p = populate(0, e);
+        assert!(t2.demote(ExpertKey::new(0, e), &p, 1));
+    }
+    assert_eq!(t2.chunks_resident(), 2);
+
+    avail.store(reserve + 100 * MIB, Ordering::Release);
+    assert!(!t2.rebalance_for_turn(0).grew);
+    assert_eq!(t2.effective_max_bytes(), (2 * padded_len) as u64);
+
+    avail.store(reserve + 300 * MIB, Ordering::Release);
+    let grow = t2.rebalance_for_turn(0);
+    assert!(grow.grew);
+    assert_eq!(t2.effective_max_bytes(), hard_max);
+    assert_eq!(t2.stats().cap_grows, 1);
+
+    for e in 0..8u32 {
+        let p = populate(0, e);
+        assert!(t2.demote(ExpertKey::new(0, e), &p, 2));
+    }
+    assert_eq!(t2.chunks_resident(), 8);
+
+    avail.store(reserve - padded_len as u64, Ordering::Release);
+    let shrink = t2.rebalance_for_turn(0);
+    assert!(shrink.shrunk);
+    assert!(shrink.bytes_freed >= padded_len as u64);
+    assert_eq!(t2.effective_max_bytes(), 0);
+    assert_eq!(t2.stats().cap_shrinks, 1);
+
+    let remaining = t2.bytes_resident();
+    assert_eq!(t2.trim_all(), remaining);
+    assert_eq!(t2.bytes_resident(), 0);
+    avail.store(reserve + 512 * MIB, Ordering::Release);
+    let recover = t2.rebalance_for_turn(0);
+    assert!(recover.grew);
+    assert_eq!(t2.effective_max_bytes(), hard_max);
+
+    let p = populate(1, 0);
+    assert!(t2.demote(ExpertKey::new(1, 0), &p, 4));
+    let mut dst = vec![0u8; padded_len];
+    assert_eq!(t2.take_into(ExpertKey::new(1, 0), &mut dst), Some(payload_len));
+    assert_eq!(&dst[..payload_len], make_pattern(1, 0, payload_len).as_slice());
+
+    {
+        let _low = ScopedMemAvailableOverride::new(Some(500 * MIB));
+        let (auto_tier, status) = MoeRamTier::from_mode_page_cache_with_status(
+            num_layers,
+            num_experts,
+            spec,
+            hard_max,
+            RamTierMode::Auto,
+        );
+        assert_eq!(status, MincoreProbeStatus::Ok);
+        let auto_tier = auto_tier.unwrap();
+        assert!(auto_tier.is_adaptive());
+        assert_eq!(auto_tier.effective_max_bytes(), 0);
+        let _high = ScopedMemAvailableOverride::new(Some(
+            auto_tier
+                .reserve_bytes()
+                .saturating_add(DEFAULT_T2_HYSTERESIS_BYTES)
+                .saturating_add(hard_max),
+        ));
+        let out = auto_tier.rebalance_for_turn(0);
+        assert!(out.grew);
+        assert_eq!(auto_tier.effective_max_bytes(), hard_max);
+    }
+
+    drop(t2);
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn elastic_rebalance_for_turn_latency_sub_100us() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let chunk_bytes = 64 * 1024usize;
+    let hard_max = (8 * chunk_bytes) as u64;
+    let avail = Arc::new(AtomicU64::new(6 * GIB));
+
+    let mut cfg = RamTierConfig::new(2, 128, 4096, hard_max);
+    cfg.chunk_bytes = chunk_bytes;
+    cfg.reserve_bytes = 2 * GIB;
+    cfg.turn_headroom_margin_bytes = 1536 * MIB;
+    cfg.adaptive_cap = true;
+    cfg.register_global = false;
+    let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(12 * GIB, avail));
+
+    let iters = 1000usize;
+    let start = Instant::now();
+    for _ in 0..iters {
+        let out = t2.rebalance_for_turn(0);
+        assert!(!out.grew && !out.shrunk && out.chunks_freed == 0);
+    }
+    let avg_us = start.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+    assert!(avg_us < 100.0, "rebalance_for_turn avg latency too high: {avg_us:.2} us");
+}

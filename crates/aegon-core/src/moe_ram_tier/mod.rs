@@ -21,6 +21,7 @@ const MIN_T2_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_T2_CHUNK_BYTES: usize = 512 * 1024 * 1024;
 
 pub const DEFAULT_T2_RESERVE_BYTES: u64 = DEFAULT_MEM_MARGIN_BYTES + DEFAULT_T2_CHUNK_BYTES as u64;
+pub const DEFAULT_T2_HYSTERESIS_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const DEFAULT_PRESSURE_CHECK_INTERVAL_MS: u64 = 500;
 
@@ -40,6 +41,11 @@ const _: () = {
         "DEFAULT_T2_RESERVE_BYTES must stay at or above mem_guard default margin"
     );
     assert!(
+        DEFAULT_T2_HYSTERESIS_BYTES >= DEFAULT_T2_CHUNK_BYTES as u64
+            && DEFAULT_T2_HYSTERESIS_BYTES.is_multiple_of(4096),
+        "DEFAULT_T2_HYSTERESIS_BYTES must cover at least one chunk and stay page-aligned"
+    );
+    assert!(
         TRIM_LEVEL_MODERATE < TRIM_LEVEL_RUNNING_CRITICAL
             && TRIM_LEVEL_RUNNING_CRITICAL < TRIM_LEVEL_UI_HIDDEN
             && TRIM_LEVEL_UI_HIDDEN < TRIM_LEVEL_BACKGROUND
@@ -55,11 +61,11 @@ mod tier;
 
 pub use options::{
     MincoreProbeStatus, PageCacheEntryLoc, PageCacheSpec, RamTierBackend, RamTierConfig,
-    RamTierMode, RamTierStats, ScopedMincoreProbeOverride, ScopedRamTierBackendOverride,
-    mincore_probe_override, page_cache_auto_budget_bytes, parse_ram_tier_backend,
-    parse_ram_tier_chunk_bytes, parse_ram_tier_mode, parse_ram_tier_reserve_bytes,
-    ram_tier_backend_from_env, ram_tier_chunk_bytes_from_env, ram_tier_mode_from_env,
-    ram_tier_reserve_bytes_from_env,
+    RamTierMode, RamTierStats, RebalanceOutcome, ScopedMincoreProbeOverride,
+    ScopedRamTierBackendOverride, mincore_probe_override, page_cache_auto_budget_bytes,
+    parse_ram_tier_backend, parse_ram_tier_chunk_bytes, parse_ram_tier_mode,
+    parse_ram_tier_reserve_bytes, ram_tier_backend_from_env, ram_tier_chunk_bytes_from_env,
+    ram_tier_mode_from_env, ram_tier_reserve_bytes_from_env,
 };
 use page_cache::{unix_anon, unix_page_cache};
 use state::{PageCacheState, PcNode, RamTierState, SlotList, T2SlotState, class_for_len};
