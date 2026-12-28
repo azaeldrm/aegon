@@ -1226,11 +1226,12 @@ impl HexagonExpertCache {
             .unwrap_or("legacy_mmap");
         if let Some(t2) = ram_tier {
             eprintln!(
-                "[aegon-t2 init] t1_slots={} ({:.1} MiB) backend={} max={:.1} MiB reserve={:.1} MiB io={} mincore={}",
+                "[aegon-t2 init] t1_slots={} ({:.1} MiB) backend={} max={:.1} MiB eff={:.1} MiB reserve={:.1} MiB io={} mincore={}",
                 t1_slots,
                 t1_bytes as f64 / (1024.0 * 1024.0),
                 t2.backend_label(),
                 t2.max_bytes() as f64 / (1024.0 * 1024.0),
+                t2.effective_max_bytes() as f64 / (1024.0 * 1024.0),
                 t2.reserve_bytes() as f64 / (1024.0 * 1024.0),
                 io_label,
                 probe_status.as_str(),
@@ -2499,7 +2500,7 @@ impl Drop for HexagonExpertCache {
             && let Some(t2) = self.engine.ram_tier_stats()
         {
             eprintln!(
-                "[aegon-t2 summary] backend={} hits={} misses={} ({:.1}%) demotions={} evictions={} kernel_reclaimed={} resident={:.1} MiB peak={:.1} MiB slots={} freed_pressure={:.1} MiB ({}) freed_trim={:.1} MiB ({})",
+                "[aegon-t2 summary] backend={} hits={} misses={} ({:.1}%) demotions={} evictions={} kernel_reclaimed={} resident={:.1} MiB peak={:.1} MiB slots={} freed_pressure={:.1} MiB ({}) freed_trim={:.1} MiB ({}) eff_max={:.1} MiB cap_grows={} cap_shrinks={}",
                 if t2.is_page_cache { "pagecache" } else { "anon" },
                 t2.hits,
                 t2.misses,
@@ -2514,6 +2515,9 @@ impl Drop for HexagonExpertCache {
                 t2.chunks_freed_pressure,
                 t2.bytes_freed_trim as f64 / (1024.0 * 1024.0),
                 t2.chunks_freed_trim,
+                t2.effective_max_bytes as f64 / (1024.0 * 1024.0),
+                t2.cap_grows,
+                t2.cap_shrinks,
             );
         }
         for s in &self.slabs {

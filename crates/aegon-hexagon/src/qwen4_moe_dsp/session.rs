@@ -1745,7 +1745,7 @@ impl Drop for Qwen4MoeHexagonSession {
             }
             if let Some(t2) = self.expert_cache.ram_tier_stats() {
                 eprintln!(
-                    "[aegon-t2 dsp] hits={} misses={} ({:.1}%) demotions={} evictions={} resident={:.1} MiB (peak={:.1} MiB) chunks={} freed_pressure={} freed_trim={}",
+                    "[aegon-t2 dsp] hits={} misses={} ({:.1}%) demotions={} evictions={} resident={:.1} MiB (peak={:.1} MiB) chunks={} freed_pressure={} freed_trim={} eff_max={:.1} MiB cap_grows={} cap_shrinks={}",
                     t2.hits,
                     t2.misses,
                     t2.hit_rate() * 100.0,
@@ -1756,6 +1756,9 @@ impl Drop for Qwen4MoeHexagonSession {
                     t2.chunks_resident,
                     t2.chunks_freed_pressure,
                     t2.chunks_freed_trim,
+                    t2.effective_max_bytes as f64 / (1024.0 * 1024.0),
+                    t2.cap_grows,
+                    t2.cap_shrinks,
                 );
             } else {
                 eprintln!("[aegon-t2 dsp] disabled");
