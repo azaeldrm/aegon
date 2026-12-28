@@ -501,13 +501,14 @@ impl RamTierState {
     fn try_grow_chunk(
         &mut self,
         cfg: &RamTierConfig,
+        effective_max_bytes: u64,
         chunk_mmap_bytes: usize,
         max_slots_per_chunk: usize,
         slots_per_chunk: [usize; 2],
         cls: usize,
         mem_reader: &(dyn Fn() -> Option<(u64, u64)> + Send + Sync),
     ) -> bool {
-        if self.bytes_resident.saturating_add(chunk_mmap_bytes as u64) > cfg.max_bytes {
+        if self.bytes_resident.saturating_add(chunk_mmap_bytes as u64) > effective_max_bytes {
             return false;
         }
         let Some(chunk_idx) = self.chunks.iter().position(|c| c.is_none()) else {
@@ -659,9 +660,11 @@ impl RamTierState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn demote_locked(
         &mut self,
         cfg: &RamTierConfig,
+        effective_max_bytes: u64,
         num_classes: usize,
         class_strides: [usize; 2],
         chunk_mmap_bytes: usize,
@@ -709,6 +712,7 @@ impl RamTierState {
             }
         } else if self.try_grow_chunk(
             cfg,
+            effective_max_bytes,
             chunk_mmap_bytes,
             max_slots_per_chunk,
             slots_per_chunk,
