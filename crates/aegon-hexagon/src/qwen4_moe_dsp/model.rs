@@ -371,6 +371,9 @@ impl Qwen4MoeHexagonModel {
         let mem_at_load = read_system_memory();
         let cfg = weights.load_qwen4_moe_config()?;
         validate_qwen4_moe_hexagon_config(&cfg)?;
+        if !cfg.ple_layers.is_empty() && crate::ple_random_enabled() {
+            let _ = weights.advise_tensor_random("per_layer_token_embd.weight");
+        }
         if max_ctx == 0 {
             return Err("qwen4 moe hexagon: max_ctx must be > 0".into());
         }

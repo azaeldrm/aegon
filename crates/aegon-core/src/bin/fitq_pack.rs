@@ -30,6 +30,200 @@ enum TrunkDTypeMode {
     Q3G32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EngramDTypeMode {
+    Q4,
+    Bf16,
+}
+
+fn parse_engram_dtype_mode(s: &str) -> Result<EngramDTypeMode, String> {
+    match s {
+        "q4" => Ok(EngramDTypeMode::Q4),
+        "bf16" => Ok(EngramDTypeMode::Bf16),
+        other => Err(format!(
+            "unknown --engram-dtype '{other}' (expected q4 or bf16)"
+        )),
+    }
+}
+
+fn resolve_fitq_engram_sources(
+    ckpt: &FitqCheckpoint,
+    cfg: &Qwen4MoeConfig,
+) -> Result<Vec<String>, String> {
+    let lm_pfx = ckpt
+        .names
+        .layers
+        .strip_suffix(".layers.")
+        .unwrap_or(ckpt.names.layers.trim_end_matches('.'));
+    for &ple_l in &cfg.ple_layers {
+        let base = format!("{lm_pfx}.layers.{ple_l}.ple.ple_embedding.ngram_embedding");
+        let single = format!("{base}.weight");
+        if ckpt.records().contains_key(&single) {
+            return Ok(vec![single]);
+        }
+        let shard_pfx = format!("{base}.shard_");
+        let mut shards: Vec<(usize, String)> = Vec::new();
+        for name in ckpt.records().keys() {
+            if let Some(rest) = name.strip_prefix(&shard_pfx)
+                && let Some(idx_str) = rest.strip_suffix(".weight")
+                && let Ok(idx) = idx_str.parse::<usize>()
+            {
+                shards.push((idx, name.clone()));
+            }
+        }
+        if !shards.is_empty() {
+            shards.sort_by_key(|(idx, _)| *idx);
+            for (expected, (got, _)) in shards.iter().enumerate() {
+                if *got != expected {
+                    return Err(format!(
+                        "non-contiguous FITQ engram shard index {got} (expected {expected})"
+                    ));
+                }
+            }
+            return Ok(shards.into_iter().map(|(_, name)| name).collect());
+        }
+    }
+    for fallback in [
+        "per_layer_token_embd.weight".to_string(),
+        format!("{lm_pfx}.per_layer_embedding.weight"),
+    ] {
+        if ckpt.records().contains_key(&fallback) {
+            return Ok(vec![fallback]);
+        }
+    }
+    Err("no exact engram table found in FITQ checkpoint".into())
+}
+
+fn stream_fitq_engram_bf16(
+    ckpt: &FitqCheckpoint,
+    cfg: &Qwen4MoeConfig,
+    base_shape: &[u64],
+    writer: &mut AegonWriter,
+) -> Result<u64, String> {
+    if base_shape.len() != 2 {
+        return Err(format!(
+            "base per_layer_token_embd.weight must be 2D, got {base_shape:?}"
+        ));
+    }
+    let exp_rows = base_shape[0];
+    let exp_cols = base_shape[1];
+    let sources = resolve_fitq_engram_sources(ckpt, cfg)?;
+    let mut total_rows = 0u64;
+    for name in &sources {
+        let rec = &ckpt.records()[name];
+        if rec.shape.len() != 2 || rec.shape[1] as u64 != exp_cols {
+            return Err(format!(
+                "FITQ engram '{name}' shape {:?} expected [*, {exp_cols}]",
+                rec.shape
+            ));
+        }
+        match &rec.kind {
+            FitqRecordKind::Exact { dtype, .. }
+                if matches!(dtype.as_str(), "BF16" | "F16" | "F32") => {}
+            other => {
+                return Err(format!(
+                    "FITQ engram '{name}' must be exact BF16/F16/F32, got {other:?}"
+                ));
+            }
+        }
+        total_rows = total_rows
+            .checked_add(rec.shape[0] as u64)
+            .ok_or_else(|| "FITQ engram row count overflow".to_string())?;
+    }
+    if total_rows != exp_rows {
+        return Err(format!(
+            "FITQ engram total rows {total_rows} != base shape rows {exp_rows}"
+        ));
+    }
+    let total_bytes = total_rows
+        .checked_mul(exp_cols)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| "FITQ engram byte size overflow".to_string())?;
+    let tidx = writer.begin_streaming_tensor_with_flags(
+        "per_layer_token_embd.weight",
+        DType::BF16,
+        &[total_rows, exp_cols],
+        0,
+    )?;
+    const CHUNK_ELEMS: usize = 4 * 1024 * 1024;
+    let mut out_buf = Vec::new();
+    for name in &sources {
+        let rec = &ckpt.records()[name];
+        let elems = rec.shape[0]
+            .checked_mul(rec.shape[1])
+            .ok_or_else(|| format!("FITQ engram '{name}' shape overflow"))?;
+        match &rec.kind {
+            FitqRecordKind::Exact { dtype, data_key } if dtype == "BF16" => {
+                let raw = ckpt.raw_part(data_key)?;
+                let want = elems
+                    .checked_mul(2)
+                    .ok_or_else(|| format!("FITQ engram '{name}' byte size overflow"))?;
+                if raw.len() != want {
+                    return Err(format!(
+                        "FITQ engram '{name}' BF16 bytes {} != {want}",
+                        raw.len()
+                    ));
+                }
+                writer.write_tensor_chunk(tidx, raw)?;
+            }
+            FitqRecordKind::Exact { dtype, data_key } if dtype == "F32" => {
+                let raw = ckpt.raw_part(data_key)?;
+                let want = elems
+                    .checked_mul(4)
+                    .ok_or_else(|| format!("FITQ engram '{name}' byte size overflow"))?;
+                if raw.len() != want {
+                    return Err(format!(
+                        "FITQ engram '{name}' F32 bytes {} != {want}",
+                        raw.len()
+                    ));
+                }
+                let mut off = 0usize;
+                while off < elems {
+                    let take = CHUNK_ELEMS.min(elems - off);
+                    out_buf.resize(take * 2, 0);
+                    let src = &raw[off * 4..(off + take) * 4];
+                    for (i, c) in src.chunks_exact(4).enumerate() {
+                        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        out_buf[i * 2..i * 2 + 2].copy_from_slice(&f32_to_bf16_round(v).to_le_bytes());
+                    }
+                    writer.write_tensor_chunk(tidx, &out_buf[..take * 2])?;
+                    off += take;
+                }
+            }
+            FitqRecordKind::Exact { dtype, data_key } if dtype == "F16" => {
+                let raw = ckpt.raw_part(data_key)?;
+                let want = elems
+                    .checked_mul(2)
+                    .ok_or_else(|| format!("FITQ engram '{name}' byte size overflow"))?;
+                if raw.len() != want {
+                    return Err(format!(
+                        "FITQ engram '{name}' F16 bytes {} != {want}",
+                        raw.len()
+                    ));
+                }
+                let mut off = 0usize;
+                while off < elems {
+                    let take = CHUNK_ELEMS.min(elems - off);
+                    out_buf.resize(take * 2, 0);
+                    let src = &raw[off * 2..(off + take) * 2];
+                    for (i, c) in src.chunks_exact(2).enumerate() {
+                        let v = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                        out_buf[i * 2..i * 2 + 2].copy_from_slice(&f32_to_bf16_round(v).to_le_bytes());
+                    }
+                    writer.write_tensor_chunk(tidx, &out_buf[..take * 2])?;
+                    off += take;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "FITQ engram '{name}' must be exact BF16/F16/F32, got {other:?}"
+                ));
+            }
+        }
+    }
+    Ok(total_bytes)
+}
+
 fn parse_overlay_dtype(s: &str) -> Result<DType, String> {
     match s {
         "F32" => Ok(DType::F32),
@@ -587,7 +781,7 @@ fn encode_trunk_tensor(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: fitq_pack --base <p00.aegon> --fitq <fitq_dir> --out <out.aegon> [--overlay <dir>] [--fitq-trunk] [--trunk-dtype match-base|q4g32|q3g32] [--allow-partial] [--allow-trim] [--no-verify]"
+        "usage: fitq_pack --base <p00.aegon> --fitq <fitq_dir> --out <out.aegon> [--overlay <dir>] [--fitq-trunk] [--trunk-dtype match-base|q4g32|q3g32] [--engram-dtype q4|bf16] [--allow-partial] [--allow-trim] [--no-verify]"
     );
     std::process::exit(2);
 }
@@ -600,6 +794,7 @@ fn main() {
     let mut out_path: Option<PathBuf> = None;
     let mut fitq_trunk = false;
     let mut trunk_dtype_mode = TrunkDTypeMode::MatchBase;
+    let mut engram_dtype_mode = EngramDTypeMode::Q4;
     let mut allow_partial = false;
     let mut allow_trim = false;
     let mut verify_digests = true;
@@ -631,6 +826,24 @@ fn main() {
                     Some("q3g32") => TrunkDTypeMode::Q3G32,
                     _ => usage(),
                 };
+            }
+            "--engram-dtype" => {
+                i += 1;
+                let Some(val) = args.get(i).map(String::as_str) else {
+                    eprintln!("--engram-dtype requires a value (q4 | bf16)");
+                    usage();
+                };
+                engram_dtype_mode = parse_engram_dtype_mode(val).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    usage();
+                });
+            }
+            s if s.starts_with("--engram-dtype=") => {
+                let val = s.strip_prefix("--engram-dtype=").unwrap();
+                engram_dtype_mode = parse_engram_dtype_mode(val).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    usage();
+                });
             }
             "--allow-partial" => allow_partial = true,
             "--allow-trim" => allow_trim = true,
@@ -682,6 +895,7 @@ fn main() {
     let mut non_expert_bytes = 0u64;
     let mut ple_bytes = 0u64;
     let mut base_expert_bytes_kept = 0u64;
+    let mut wrote_engram_bf16 = false;
 
     for t in &base.tensors {
         if let Some(l) = parse_legacy_expert_layer(&t.name)
@@ -692,7 +906,18 @@ fn main() {
         let is_expert = parse_legacy_expert_layer(&t.name).is_some();
         let is_ple =
             t.name.contains("per_layer_token_embd") || t.name.contains("ple_") || t.name.contains(".ple.");
-        if let Some(ov) = overlay.get(&t.name) {
+        if t.name == "per_layer_token_embd.weight" && engram_dtype_mode == EngramDTypeMode::Bf16 {
+            if overlay.contains_key(&t.name) {
+                panic!("cannot combine --engram-dtype bf16 with overlay entry '{}'", t.name);
+            }
+            let ndim = t.ndim as usize;
+            let shape = &t.shape[..ndim];
+            let written = stream_fitq_engram_bf16(&ckpt, &cfg, shape, &mut writer)
+                .unwrap_or_else(|e| panic!("stream fitq bf16 engram: {e}"));
+            non_expert_bytes += written;
+            ple_bytes += written;
+            wrote_engram_bf16 = true;
+        } else if let Some(ov) = overlay.get(&t.name) {
             let bytes = fs::read(&ov.file)
                 .unwrap_or_else(|e| panic!("read overlay {}: {e}", ov.file.display()));
             writer
@@ -746,6 +971,10 @@ fn main() {
                 }
             }
         }
+    }
+
+    if engram_dtype_mode == EngramDTypeMode::Bf16 && !cfg.ple_layers.is_empty() && !wrote_engram_bf16 {
+        panic!("--engram-dtype bf16 requested but base pack lacks per_layer_token_embd.weight");
     }
 
     for name in overlay.keys() {
@@ -962,4 +1191,211 @@ fn main() {
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     println!("code_counts={}", hist.join(","));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegon_core::fitq::{compute_weights_sha256_v2, sha256_hex};
+    use aegon_core::format::ArchId;
+
+    fn make_st_shard(tensors: &[(&str, &str, &[u64], &[u8])]) -> (Vec<u8>, usize) {
+        let mut header = String::from("{");
+        let mut body = Vec::new();
+        for (idx, (name, dtype, shape, raw)) in tensors.iter().enumerate() {
+            if idx > 0 {
+                header.push(',');
+            }
+            let start = body.len();
+            body.extend_from_slice(raw);
+            let end = body.len();
+            let shape_s = shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            header.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_s}],\"data_offsets\":[{start},{end}]}}"
+            ));
+        }
+        header.push('}');
+        let hdr_bytes = header.as_bytes();
+        let mut out = Vec::with_capacity(8 + hdr_bytes.len() + body.len());
+        out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(hdr_bytes);
+        out.extend_from_slice(&body);
+        (out, 8 + hdr_bytes.len())
+    }
+
+    fn write_fitq_exact_engram_ckpt(
+        dir: &Path,
+        tensors: &[(&str, &str, &[u64], &[u8])],
+    ) -> FitqCheckpoint {
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).unwrap();
+        let (shard_bytes, data_off) = make_st_shard(tensors);
+        let shard_name = "model-00000-of-00001.safetensors";
+        fs::write(dir.join(shard_name), &shard_bytes).unwrap();
+        let shard_sha = sha256_hex(&shard_bytes);
+
+        let mut t_entries = Vec::new();
+        let mut ts_entries = Vec::new();
+        for (name, dtype, shape, raw) in tensors {
+            let shape_s = shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            t_entries.push(format!(
+                "\"{name}\":{{\"dtype\":\"{dtype}\",\"kind\":\"exact\",\"layer\":1,\"parts\":{{\"data\":\"{name}\"}},\"role\":\"table\",\"shape\":[{shape_s}],\"shard\":0}}"
+            ));
+            ts_entries.push(format!("\"{name}\":\"{}\"", sha256_hex(raw)));
+        }
+        let tensors_json = format!("{{{}}}", t_entries.join(","));
+        let ts_json = format!("{{{}}}", ts_entries.join(","));
+        let tensors_val = parse_json(tensors_json.as_bytes()).unwrap();
+        let ts_val = parse_json(ts_json.as_bytes()).unwrap();
+        let weights_sha = compute_weights_sha256_v2(&tensors_val, &ts_val).unwrap();
+        let zero_sig = "0".repeat(64);
+        let mk_manifest = |sig: &str| {
+            format!(
+                "{{\"format\":\"FITQ\",\"meta\":{{\"a8_block_size\":128,\"names\":{{\"embedding\":\"model.language_model.embed_tokens.weight\",\"experts\":\"model.language_model.layers.{{l}}.mlp.experts.\",\"head\":\"lm_head.weight\",\"layers\":\"model.language_model.layers.\"}},\"partial\":null,\"shards\":[{{\"bytes\":{},\"data_offset\":{data_off},\"file\":\"{shard_name}\",\"sha256\":\"{shard_sha}\"}}],\"signature\":\"{sig}\",\"tensor_sha256\":{ts_json},\"weights_sha256\":\"{weights_sha}\"}},\"tensors\":{tensors_json},\"tile_order\":\"input_major\",\"version\":2}}",
+                shard_bytes.len()
+            )
+        };
+        let sig = sha256_hex(mk_manifest(&zero_sig).as_bytes());
+        let manifest = mk_manifest(&sig);
+        fs::write(dir.join("fitq_manifest.json"), manifest.as_bytes()).unwrap();
+        FitqCheckpoint::open_with_options(dir, false, false, true).unwrap()
+    }
+
+    fn test_cfg(ple_layers: Vec<usize>) -> Qwen4MoeConfig {
+        Qwen4MoeConfig {
+            hidden_size: 64,
+            num_hidden_layers: 2,
+            recurrent_layers: vec![true, false],
+            hc_count: 2,
+            hc_lowrank: 16,
+            rms_norm_eps: 1e-6,
+            vocab_size: 8,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 32,
+            rotary_dim: 16,
+            rope_theta: 10000.0,
+            indexer_n_heads: 1,
+            indexer_head_dim: 32,
+            indexer_budget: 64,
+            indexer_compress_ratio: 4,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 32,
+            ssm_num_k_heads: 2,
+            ssm_num_v_heads: 2,
+            ssm_inner_size: 64,
+            num_experts: 2,
+            num_experts_per_tok: 1,
+            moe_intermediate_size: 64,
+            shared_expert_intermediate_size: 64,
+            ple_layers,
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 4,
+            ple_conv_kernel: 4,
+            ple_eos_token_id: 1,
+            ple_layer_multipliers: vec![131, 257, 521],
+            ple_head_offsets: vec![0, 2, 4, 6],
+            ple_head_vocab_sizes: vec![2, 2, 2, 2],
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+        }
+    }
+
+    #[test]
+    fn engram_dtype_parser_accepts_q4_and_bf16_and_rejects_others() {
+        assert!(parse_engram_dtype_mode("q4").unwrap() == EngramDTypeMode::Q4);
+        assert!(parse_engram_dtype_mode("bf16").unwrap() == EngramDTypeMode::Bf16);
+        assert!(parse_engram_dtype_mode("q8").is_err());
+        assert!(parse_engram_dtype_mode("").is_err());
+    }
+
+    #[test]
+    fn stream_fitq_engram_bf16_concatenates_shards_exact() {
+        let dir = env::temp_dir().join(format!("aegon_fitq_engram_sharded_{}", std::process::id()));
+        let out = env::temp_dir().join(format!("aegon_fitq_engram_sharded_{}.aegon", std::process::id()));
+        let s0_vals: Vec<u16> = (0..16u16).map(|i| f32_to_bf16_round((i as f32) * 0.25 - 2.0)).collect();
+        let s1_vals: Vec<u16> = (16..32u16).map(|i| f32_to_bf16_round((i as f32) * 0.25 - 2.0)).collect();
+        let s0_bytes: Vec<u8> = s0_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let s1_bytes: Vec<u8> = s1_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ckpt = write_fitq_exact_engram_ckpt(
+            &dir,
+            &[
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                    "BF16",
+                    &[4, 4],
+                    &s0_bytes,
+                ),
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight",
+                    "BF16",
+                    &[4, 4],
+                    &s1_bytes,
+                ),
+            ],
+        );
+        let cfg = test_cfg(vec![1]);
+        let mut wr = AegonWriter::create(&out, ArchId::QwenMoE, &cfg.to_json_bytes(), b"").unwrap();
+        let written = stream_fitq_engram_bf16(&ckpt, &cfg, &[8, 4], &mut wr).unwrap();
+        assert_eq!(written, 8 * 4 * 2);
+        wr.finish().unwrap();
+
+        let af = AegonFile::open(&out).unwrap();
+        let (entry, got) = af.tensor("per_layer_token_embd.weight").unwrap();
+        assert_eq!(entry.dtype, DType::BF16);
+        assert_eq!(entry.ndim, 2);
+        assert_eq!(&entry.shape[..2], &[8, 4]);
+        assert_eq!(entry.flags, 0);
+        let mut want = s0_bytes.clone();
+        want.extend_from_slice(&s1_bytes);
+        assert_eq!(got, want.as_slice());
+
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_fitq_engram_bf16_handles_single_and_f32_and_errors_when_missing() {
+        let dir = env::temp_dir().join(format!("aegon_fitq_engram_f32_{}", std::process::id()));
+        let out = env::temp_dir().join(format!("aegon_fitq_engram_f32_{}.aegon", std::process::id()));
+        let vals: Vec<f32> = (0..12).map(|i| (i as f32) * 0.5 - 3.0).collect();
+        let f32_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ckpt = write_fitq_exact_engram_ckpt(
+            &dir,
+            &[("model.language_model.per_layer_embedding.weight", "F32", &[3, 4], &f32_bytes)],
+        );
+        let cfg = test_cfg(vec![1]);
+        let mut wr = AegonWriter::create(&out, ArchId::QwenMoE, &cfg.to_json_bytes(), b"").unwrap();
+        let written = stream_fitq_engram_bf16(&ckpt, &cfg, &[3, 4], &mut wr).unwrap();
+        assert_eq!(written, 3 * 4 * 2);
+        wr.finish().unwrap();
+
+        let af = AegonFile::open(&out).unwrap();
+        let (entry, got) = af.tensor("per_layer_token_embd.weight").unwrap();
+        assert_eq!(entry.dtype, DType::BF16);
+        assert_eq!(entry.flags, 0);
+        let want: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| f32_to_bf16_round(v).to_le_bytes())
+            .collect();
+        assert_eq!(got, want.as_slice());
+
+        let dir_empty = env::temp_dir().join(format!("aegon_fitq_engram_empty_{}", std::process::id()));
+        let ckpt_empty = write_fitq_exact_engram_ckpt(&dir_empty, &[]);
+        let mut wr2 = AegonWriter::create(&out, ArchId::QwenMoE, &cfg.to_json_bytes(), b"").unwrap();
+        assert!(stream_fitq_engram_bf16(&ckpt_empty, &cfg, &[3, 4], &mut wr2).is_err());
+
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_empty);
+    }
 }

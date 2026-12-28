@@ -185,11 +185,38 @@ impl PackProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EngramDType {
+    #[default]
+    Q4,
+    Bf16,
+}
+
+impl EngramDType {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "q4" => Ok(Self::Q4),
+            "bf16" => Ok(Self::Bf16),
+            other => Err(format!(
+                "unknown --engram-dtype '{other}' (expected q4 or bf16)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Q4 => "q4",
+            Self::Bf16 => "bf16",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackOptions {
     pub profile: PackProfile,
     pub mse_q4: bool,
     pub moe_q2_g64: bool,
+    pub engram_dtype: EngramDType,
     pub had_log2: u32,
     pub align_experts_4k: bool,
     pub verbose_stderr: bool,
@@ -219,6 +246,7 @@ impl PackOptions {
             profile,
             mse_q4: profile != PackProfile::Bf16,
             moe_q2_g64: matches!(profile, PackProfile::Q3M | PackProfile::Q3S),
+            engram_dtype: EngramDType::Q4,
             had_log2: DEFAULT_HADAMARD_BLOCK.trailing_zeros(),
             align_experts_4k: true,
             verbose_stderr: false,

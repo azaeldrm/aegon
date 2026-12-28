@@ -461,6 +461,109 @@ pub(super) fn pack_gguf_q4_rowpacked_streaming(
     Ok(())
 }
 
+pub(super) fn pack_gguf_bf16_rowpacked_streaming(
+    w: &WeightSource,
+    name: &str,
+    verbose: bool,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+    tracker: &mut ProgressTracker<'_>,
+) -> Result<(), PackError> {
+    let (rows, cols) = w.matrix_shape(name).map_err(PackError::Format)?;
+    let row_out_bytes = cols
+        .checked_mul(2)
+        .ok_or_else(|| PackError::Format(format!("{name}: row width {cols} overflow")))?;
+    let total_bytes = (rows as u64)
+        .checked_mul(row_out_bytes as u64)
+        .ok_or_else(|| PackError::Format(format!("{name}: shape {rows}x{cols} overflow")))?;
+    let tidx = writer
+        .begin_streaming_tensor(name, DType::BF16, &[rows as u64, cols as u64])
+        .map_err(PackError::Io)?;
+    const CHUNK_BYTES: usize = 32 * 1024 * 1024;
+    if let Ok(TensorView::Gguf {
+        ggml_type: crate::gguf::GgmlType::BF16,
+        bytes,
+        ..
+    }) = w.matrix(name)
+    {
+        if bytes.len() as u64 != total_bytes {
+            return Err(PackError::Format(format!(
+                "{name}: BF16 byte length {} != expected {total_bytes}",
+                bytes.len()
+            )));
+        }
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let take = CHUNK_BYTES.min(bytes.len() - off);
+            writer
+                .write_tensor_chunk(tidx, &bytes[off..off + take])
+                .map_err(PackError::Io)?;
+            off += take;
+            tracker.advance(take as u64, format!("Packing {name}"))?;
+        }
+    } else {
+        let (src, _, _) = PackMatSrc::open(w, name)?;
+        let chunk_rows = (CHUNK_BYTES / row_out_bytes.max(1)).clamp(64, 131072);
+        let alloc_rows = chunk_rows.min(rows.max(1));
+        let n_threads = pack_thread_count();
+        let mut out_buf = vec![0u8; alloc_rows * row_out_bytes];
+        let mut done = 0usize;
+        while done < rows {
+            let take = alloc_rows.min(rows - done);
+            let out_slice = &mut out_buf[..take * row_out_bytes];
+            let per_thr = take.div_ceil(n_threads);
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            std::thread::scope(|s| {
+                let mut out_rem = out_slice;
+                let mut r0 = 0usize;
+                while r0 < take {
+                    let cnt = per_thr.min(take - r0);
+                    let (o_ch, o_next) = out_rem.split_at_mut(cnt * row_out_bytes);
+                    let start_r = done + r0;
+                    out_rem = o_next;
+                    r0 += cnt;
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; cols];
+                        for r in 0..cnt {
+                            if let Err(e) = src.read_row(start_r + r, &mut f32_row) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
+                            let out_row = &mut o_ch[r * row_out_bytes..(r + 1) * row_out_bytes];
+                            for (c, &v) in f32_row.iter().enumerate() {
+                                let b = f32_to_bf16(v).to_le_bytes();
+                                out_row[c * 2] = b[0];
+                                out_row[c * 2 + 1] = b[1];
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(PackError::Format(e));
+            }
+            let chunk_out_bytes = take * row_out_bytes;
+            writer
+                .write_tensor_chunk(tidx, &out_buf[..chunk_out_bytes])
+                .map_err(PackError::Io)?;
+            w.release_matrix_rows(name, done, done + take);
+            done += take;
+            tracker.advance(chunk_out_bytes as u64, format!("Packing {name}"))?;
+        }
+    }
+    w.release_tensor_pages(name);
+    stats.bf16_tensors += 1;
+    stats.bf16_bytes += total_bytes;
+    if verbose {
+        eprintln!("  [{name}] {rows}x{cols} row-major BF16 done");
+    }
+    Ok(())
+}
+
 pub(super) fn read_weight_source_matrix_f32(
     w: &WeightSource,
     name: &str,

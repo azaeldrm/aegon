@@ -252,6 +252,9 @@ impl Qwen4MoeVulkanModel {
     pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
         let mem_at_load = read_system_memory();
         let cfg = weights.load_qwen4_moe_config()?;
+        if !cfg.ple_layers.is_empty() {
+            let _ = weights.advise_tensor_random("per_layer_token_embd.weight");
+        }
         if cfg.num_experts == 0 || cfg.num_experts > 256 {
             return Err(format!(
                 "unsupported Qwen4 MoE num_experts={} (expected 1..=256)",
