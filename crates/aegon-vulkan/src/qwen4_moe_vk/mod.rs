@@ -38,7 +38,8 @@ use crate::ops::{
     RmsNormBatchPush, RmsNormPush, SlabBuilder, VerifyGemmGluPush, VerifyGemmPush,
 };
 use crate::vk::{
-    MatKind, MatSlice, MixedLmHeadChunk, Q3g32GemmDp4aPush, Q3g32GemvPush,
+    FitqFwhtPush, FitqGemmPush, MatKind, MatSlice, MixedLmHeadChunk, Q3g32GemmDp4aPush,
+    Q3g32GemvPush,
     VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkPipelineObj, build_lm_head_chunks_auto, packed_f32_bytes_u64,
     packed_matrix_bytes_u64, push_matrix_auto, vk_device_shares_system_ram,
 };
@@ -89,5 +90,7 @@ fn group_rmsnorm(x: &[f32], weight: &[f32], group_size: usize, eps: f32, out: &m
     }
 }
 
+#[cfg(test)]
+mod fitq_tests;
 #[cfg(test)]
 mod tests;

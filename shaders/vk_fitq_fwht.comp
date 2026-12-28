@@ -1,0 +1,82 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer XBuf     { float x_in[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer YBuf    { float y_out[]; };
+layout(std430, set = 0, binding = 2) readonly buffer SignsBuf { uint signs[]; };
+layout(std430, set = 0, binding = 3) readonly buffer IdxBuf   { uint assign_tok[]; };
+
+layout(push_constant) uniform Push {
+    uint total_blocks;
+    uint block_size;
+    uint vec_len;
+    uint x_f32_off;
+    uint y_f32_off;
+    uint signs_word_off;
+    uint idx_off;
+    uint mode;
+    uint batch;
+} pc;
+
+shared float s_data[2048];
+
+float sign_at(uint col) {
+    uint w = signs[pc.signs_word_off + (col >> 5u)];
+    return ((w & (1u << (col & 31u))) != 0u) ? -1.0 : 1.0;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint bsz = pc.block_size;
+    uint b_idx = gl_WorkGroupID.x;
+    if (b_idx >= pc.total_blocks) return;
+
+    uint base_elem = b_idx * bsz;
+    uint t = base_elem / pc.vec_len;
+    uint col0 = base_elem - t * pc.vec_len;
+    uint src_t = (pc.idx_off == 0xFFFFFFFFu) ? t : assign_tok[pc.idx_off + t];
+    uint x_base = pc.x_f32_off + src_t * pc.vec_len + col0;
+    uint y_base = pc.y_f32_off + t * pc.vec_len + col0;
+
+    if (bsz <= 1u) {
+        for (uint i = tid; i < bsz; i += 256u) {
+            y_out[y_base + i] = x_in[x_base + i];
+        }
+        return;
+    }
+
+    for (uint i = tid; i < bsz; i += 256u) {
+        float v = x_in[x_base + i];
+        if (pc.mode == 1u) {
+            v *= sign_at(col0 + i);
+        }
+        s_data[i] = v;
+    }
+    barrier();
+
+    uint half_b = bsz >> 1u;
+    for (uint h = 1u; h < bsz; h <<= 1u) {
+        uint two_h = h << 1u;
+        for (uint p = tid; p < half_b; p += 256u) {
+            uint grp = p / h;
+            uint rem = p - grp * h;
+            uint i0 = grp * two_h + rem;
+            uint i1 = i0 + h;
+            float a = s_data[i0];
+            float b = s_data[i1];
+            s_data[i0] = a + b;
+            s_data[i1] = a - b;
+        }
+        barrier();
+    }
+
+    float inv_sqrt = inversesqrt(float(bsz));
+    for (uint i = tid; i < bsz; i += 256u) {
+        float v = s_data[i] * inv_sqrt;
+        if (pc.mode == 2u) {
+            v *= sign_at(col0 + i);
+        }
+        y_out[y_base + i] = v;
+    }
+}

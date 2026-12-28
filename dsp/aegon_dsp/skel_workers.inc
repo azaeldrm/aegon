@@ -129,6 +129,8 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_Q4_DN_QKV_BETA_CONV:    run_q4_dn_qkv_beta_conv_slice(tid); break;
         case JOB_KIND_DELTANET_QUANT:         run_deltanet_quant_slice(tid); break;
         case JOB_KIND_ATTN_PREP_QUANT:        run_attn_prep_quant_slice(tid); break;
+        case JOB_KIND_FITQ_EXPERTS:           run_fitq_experts_slice(tid); break;
+        case JOB_KIND_FITQ_EXPERTS_BATCH:     run_fitq_experts_batch_slice(tid); break;
         default: break;
     }
 }

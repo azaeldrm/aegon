@@ -110,6 +110,7 @@ static inline float f16_bits_to_f32(uint16_t h) {
 #include "q2_experts_hvx.inc"
 #include "q3_experts_hvx.inc"
 #include "q34_experts_hvx.inc"
+#include "fitq_hvx.inc"
 #include "skel_expert_jobs.inc"
 #include "skel_q8_jobs.inc"
 #include "dory2_hvx.inc"

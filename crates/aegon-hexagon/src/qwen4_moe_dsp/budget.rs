@@ -188,6 +188,8 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
 
     let mut trunk_plus_lm_bytes = 0u64;
     let mut max_expert_bytes = 0usize;
+    let mut all_fitq_strides: Vec<u64> = Vec::new();
+    let mut all_layers_fitq = true;
     let mut start = 0usize;
     while start < cfg.num_hidden_layers {
         let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
@@ -223,12 +225,21 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
             alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_up_shexp.weight"), sh_inter, hs)?;
             alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_down_shexp.weight"), hs, sh_inter)?;
 
-            if weights.has_aegon_experts(l) {
+            if weights.has_fitq_experts(l) {
+                let n_exp = weights.fitq_expert_count(l)?;
+                for eid in 0..n_exp {
+                    let loc = weights.fitq_expert_location(l, eid)?;
+                    max_expert_bytes = max_expert_bytes.max(loc.payload_len);
+                    all_fitq_strides.push(align_up((loc.payload_len + 128) as u64, 4096));
+                }
+            } else if weights.has_aegon_experts(l) {
+                all_layers_fitq = false;
                 let dtypes = weights.layer_expert_dtypes(l)?;
                 for dt in dtypes {
                     max_expert_bytes = max_expert_bytes.max(dt.record_bytes(hs, cfg.moe_intermediate_size));
                 }
             } else {
+                all_layers_fitq = false;
                 let gb = match weights.expert_matrix(&format!("{p}.ffn_gate_exps.weight"), 0)? {
                     TensorView::Gguf { bytes, .. } => bytes.len(),
                     _ => 0,
@@ -340,7 +351,11 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
             .max(64)
             .min(total_model_experts.max(1));
         let floor_b = (floor_slots as u64).saturating_mul(stride);
-        let max_b = (total_model_experts as u64).saturating_mul(stride);
+        let max_b = if all_layers_fitq && !all_fitq_strides.is_empty() {
+            all_fitq_strides.iter().copied().fold(0u64, u64::saturating_add)
+        } else {
+            (total_model_experts as u64).saturating_mul(stride)
+        };
         let min_b = MOE_MIN_EXPERT_CACHE_BYTES.max(floor_b).min(max_b);
         (stride, floor_b, min_b, max_b)
     } else {

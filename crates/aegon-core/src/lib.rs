@@ -4,6 +4,7 @@ pub mod dflash;
 pub mod dory2;
 mod dory2_unicode;
 pub mod dspark;
+pub mod fitq;
 pub mod format;
 pub mod gguf;
 pub mod gguf_quant;

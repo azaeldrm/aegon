@@ -173,6 +173,8 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_Q4_DN_QKV_BETA_CONV     125u
 #define JOB_KIND_DELTANET_QUANT          126u
 #define JOB_KIND_ATTN_PREP_QUANT         127u
+#define JOB_KIND_FITQ_EXPERTS            128u
+#define JOB_KIND_FITQ_EXPERTS_BATCH      129u
 
 #define MAT_DTYPE_Q4_G32 0u
 #define MAT_DTYPE_Q3_G32 1u

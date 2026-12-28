@@ -1,0 +1,231 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ESlab { uint eslab[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { float x_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint streams_word_off;
+    uint srow_word_off;
+    uint code_id;
+    uint unit_bits;
+    uint x_f32_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+    uint x_row_stride;
+} pc;
+
+const uint K0[4] = uint[4](0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u);
+const uint K1[4] = uint[4](0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u);
+
+const uint V_TAB[15]   = uint[15](16u, 16u, 8u, 8u, 8u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u);
+const uint L_TAB[15]   = uint[15](32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 24u, 32u, 32u, 32u, 24u, 32u);
+const uint KSC_TAB[15] = uint[15](8u, 12u, 8u, 10u, 12u, 7u, 8u, 10u, 8u, 6u, 8u, 10u, 8u, 6u, 8u);
+const uint FB_TAB[15]  = uint[15](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 2u, 2u, 2u, 3u, 4u, 4u);
+const uint SC_TAB[15]  = uint[15](1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 4u, 3u, 3u);
+const uint DEL_TAB[15] = uint[15](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 8u, 4u, 4u, 4u, 7u, 4u, 4u);
+const uint W_TAB[15]   = uint[15](4u, 6u, 8u, 10u, 12u, 14u, 16u, 20u, 24u, 28u, 32u, 36u, 40u, 44u, 48u);
+const uint FAM_TAB[15] = uint[15](0u, 1u, 2u, 3u, 3u, 3u, 4u, 4u, 3u, 3u, 4u, 4u, 4u, 4u, 5u);
+const float CTR_TAB[15] = float[15](
+    1.5, 1.0, 7.5, 15.0, 15.0, 15.0, 22.5, 22.5,
+    19.0, 21.0, 28.5, 28.5, 114.5, 97.5, 120.0
+);
+
+shared float s_sub[16][8];
+
+uint read_fine(uint tile_base, uint tile_stride, uint wc, uint t, uint f_bits) {
+    if (f_bits == 0u) return 0u;
+    if (f_bits == 1u) {
+        uint u = eslab[tile_base + (wc + (t >> 3u)) * tile_stride];
+        return (u >> (t & 7u)) & 0x01010101u;
+    }
+    if (f_bits == 2u) {
+        uint u = eslab[tile_base + (wc + (t >> 2u)) * tile_stride];
+        return (u >> (2u * (t & 3u))) & 0x03030303u;
+    }
+    if (f_bits == 3u) {
+        uint g = t >> 3u;
+        uint s = t & 7u;
+        uint pb = tile_base + (wc + 3u * g) * tile_stride;
+        uint u0 = eslab[pb];
+        uint u1 = eslab[pb + tile_stride];
+        uint u2 = eslab[pb + 2u * tile_stride];
+        if (s == 0u) return u0 & 0x07070707u;
+        if (s == 1u) return (u0 >> 3u) & 0x07070707u;
+        if (s == 2u) return u1 & 0x07070707u;
+        if (s == 3u) return (u1 >> 3u) & 0x07070707u;
+        if (s == 4u) return u2 & 0x07070707u;
+        if (s == 5u) return (u2 >> 3u) & 0x07070707u;
+        if (s == 6u) return ((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u);
+        return ((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u);
+    }
+    uint u = eslab[tile_base + (wc + (t >> 1u)) * tile_stride];
+    return (u >> (4u * (t & 1u))) & 0x0F0F0F0Fu;
+}
+
+uint extract_state(uint tile_base, uint tile_stride, uint wc, uint t, uint ksc, uint L, uint B) {
+    int sb = int((t + 1u) * ksc) - int(L);
+    if (sb < 0) sb += int(B);
+    uint sbit = uint(sb);
+    uint w0_idx = sbit >> 5u;
+    uint b_off = sbit & 31u;
+    uint raw0 = eslab[tile_base + w0_idx * tile_stride];
+    uint sh = 32u - L;
+    if (b_off == 0u) {
+        return raw0 >> sh;
+    }
+    if (b_off + L <= 32u) {
+        return (raw0 << b_off) >> sh;
+    }
+    uint w1_idx = w0_idx + 1u;
+    if (w1_idx == wc) w1_idx = 0u;
+    uint raw1 = eslab[tile_base + w1_idx * tile_stride];
+    return ((raw0 << b_off) | (raw1 >> (32u - b_off))) >> sh;
+}
+
+void main() {
+    uint t_batch = gl_WorkGroupID.y;
+    if (t_batch >= pc.batch) return;
+
+    uint lid = gl_LocalInvocationID.x;
+    uint r_tile = gl_WorkGroupID.x;
+    uint r0 = r_tile * 16u;
+    if (r0 >= pc.rows) return;
+
+    uint x_base = pc.x_f32_off + t_batch * pc.x_row_stride;
+    uint y_base = pc.y_f32_off + t_batch * pc.y_row_stride;
+    float acc[16];
+    for (uint rl = 0u; rl < 16u; ++rl) acc[rl] = 0.0;
+
+    float scale_mul = 1.0;
+    if (pc.code_id == 15u) {
+        uint n_words_row = pc.cols >> 2u;
+        for (uint wi = lid; wi < n_words_row; wi += 64u) {
+            uint cb = x_base + wi * 4u;
+            vec4 xv = vec4(x_in[cb], x_in[cb + 1u], x_in[cb + 2u], x_in[cb + 3u]);
+            for (uint rl = 0u; rl < 16u; ++rl) {
+                uint row = r0 + rl;
+                if (row < pc.rows) {
+                    uint pw = eslab[pc.streams_word_off + row * n_words_row + wi];
+                    vec4 qv = vec4(
+                        float(int(pw & 0xFFu) - 128),
+                        float(int((pw >> 8u) & 0xFFu) - 128),
+                        float(int((pw >> 16u) & 0xFFu) - 128),
+                        float(int((pw >> 24u) & 0xFFu) - 128)
+                    );
+                    acc[rl] += dot(qv, xv);
+                }
+            }
+        }
+    } else {
+        uint cid = pc.code_id;
+        uint V = V_TAB[cid];
+        uint L = L_TAB[cid];
+        uint ksc = KSC_TAB[cid];
+        uint f_bits = FB_TAB[cid];
+        uint sc = SC_TAB[cid];
+        uint del = DEL_TAB[cid];
+        uint W = W_TAB[cid];
+        uint fam = FAM_TAB[cid];
+        float centre = CTR_TAB[cid];
+        scale_mul = uintBitsToFloat(pc.unit_bits);
+
+        uint n_steps = 256u / V;
+        uint wc = (n_steps * ksc + 31u) >> 5u;
+        uint B = n_steps * ksc;
+        uint steps_per_row = 16u / V;
+        uint nq = V >> 2u;
+        uint nt_n = pc.rows >> 4u;
+        uint nt_k = pc.cols >> 4u;
+        uint grp = r_tile >> 5u;
+        uint t0 = grp << 5u;
+        uint lane = r_tile - t0;
+        uint g_tiles = min(32u, nt_n - t0);
+        uint grp_word_off = t0 * nt_k * W;
+        uint tile_stride = g_tiles;
+
+        for (uint kt = lid; kt < nt_k; kt += 64u) {
+            uint tile_base = pc.streams_word_off + grp_word_off + kt * W * g_tiles + lane;
+            uint xb = x_base + kt * 16u;
+            vec4 xv[4];
+            xv[0] = vec4(x_in[xb + 0u],  x_in[xb + 1u],  x_in[xb + 2u],  x_in[xb + 3u]);
+            xv[1] = vec4(x_in[xb + 4u],  x_in[xb + 5u],  x_in[xb + 6u],  x_in[xb + 7u]);
+            xv[2] = vec4(x_in[xb + 8u],  x_in[xb + 9u],  x_in[xb + 10u], x_in[xb + 11u]);
+            xv[3] = vec4(x_in[xb + 12u], x_in[xb + 13u], x_in[xb + 14u], x_in[xb + 15u]);
+
+            for (uint rl = 0u; rl < 16u; ++rl) {
+                float r_acc = acc[rl];
+                for (uint st_i = 0u; st_i < steps_per_row; ++st_i) {
+                    uint t = rl * steps_per_row + st_i;
+                    uint st = extract_state(tile_base, tile_stride, wc, t, ksc, L, B);
+                    uint ph = t & 3u;
+                    uint A = st * K0[ph];
+                    uint Bw = st * K1[ph];
+                    uint fw = read_fine(tile_base, tile_stride, wc, t, f_bits);
+                    uint qv_base = (st_i * V) >> 2u;
+                    for (uint q = 0u; q < nq; ++q) {
+                        uint cw;
+                        if (fam == 0u) {
+                            cw = (A >> (2u * q)) & 0x03030303u;
+                        } else if (fam == 1u) {
+                            uint S = A - ((A >> 1u) & 0x55555555u);
+                            cw = (S >> (2u * q)) & 0x03030303u;
+                        } else if (fam == 2u) {
+                            cw = (q == 0u) ? (A & 0x0F0F0F0Fu) : ((A >> 4u) & 0x0F0F0F0Fu);
+                        } else if (fam == 3u) {
+                            uint X = (q == 0u) ? A : Bw;
+                            cw = X - 15u * ((X >> 4u) & 0x0F0F0F0Fu);
+                        } else if (fam == 4u) {
+                            cw = (A - 15u * ((A >> 4u) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+                        } else {
+                            cw = (A - 15u * ((A >> 4u) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4u) & 0x0F0F0F0Fu));
+                        }
+                        if (f_bits != 0u) {
+                            uint q0 = sc * (cw & 0xFFu) + del * (fw & 0xFFu);
+                            uint q1 = sc * ((cw >> 8u) & 0xFFu) + del * ((fw >> 8u) & 0xFFu);
+                            uint q2 = sc * ((cw >> 16u) & 0xFFu) + del * ((fw >> 16u) & 0xFFu);
+                            uint q3 = sc * ((cw >> 24u) & 0xFFu) + del * ((fw >> 24u) & 0xFFu);
+                            vec4 wv = vec4(float(q0), float(q1), float(q2), float(q3)) - vec4(centre);
+                            r_acc += dot(wv, xv[qv_base + q]);
+                        } else {
+                            vec4 wv = vec4(
+                                float(cw & 0xFFu),
+                                float((cw >> 8u) & 0xFFu),
+                                float((cw >> 16u) & 0xFFu),
+                                float((cw >> 24u) & 0xFFu)
+                            ) - vec4(centre);
+                            r_acc += dot(wv, xv[qv_base + q]);
+                        }
+                    }
+                }
+                acc[rl] = r_acc;
+            }
+        }
+    }
+
+    for (uint rl = 0u; rl < 16u; ++rl) {
+        float s = subgroupAdd(acc[rl]);
+        if (subgroupElect()) {
+            s_sub[rl][gl_SubgroupID] = s;
+        }
+    }
+    barrier();
+
+    if (lid < 16u) {
+        uint row = r0 + lid;
+        if (row < pc.rows) {
+            float total = 0.0;
+            for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+                total += s_sub[lid][sg];
+            }
+            float sr = uintBitsToFloat(eslab[pc.srow_word_off + row]);
+            y_out[y_base + row] = (total * scale_mul) * sr;
+        }
+    }
+}

@@ -13,6 +13,9 @@ pub(crate) struct ExpertNames {
     pub(crate) is_aegon_q2g32: bool,
     pub(crate) is_aegon_q2g64: bool,
     pub(crate) is_aegon_3d: bool,
+    pub(crate) is_fitq: bool,
+    pub(crate) fitq_shared_gu_in: bool,
+    pub(crate) fitq_payload_bytes: Option<Vec<usize>>,
     pub(crate) aegon_homo_dtype: Option<ExpertDType>,
     pub(crate) aegon_mixed_dtypes: Option<Vec<ExpertDType>>,
     pub(crate) exp_fmt: u32,
@@ -77,7 +80,9 @@ impl ExpertNames {
 
     #[inline]
     pub(crate) fn max_payload_bytes(&self) -> usize {
-        if let Some(ref dts) = self.aegon_mixed_dtypes {
+        if let Some(ref fb) = self.fitq_payload_bytes {
+            fb.iter().copied().max().unwrap_or(0)
+        } else if let Some(ref dts) = self.aegon_mixed_dtypes {
             dts.iter()
                 .map(|dt| dt.record_bytes(self.hs, self.inter))
                 .max()
@@ -110,6 +115,48 @@ pub(super) fn inspect_layer_experts(
     let g_name = format!("{p}.ffn_gate_exps.weight");
     let u_name = format!("{p}.ffn_up_exps.weight");
     let d_name = format!("{p}.ffn_down_exps.weight");
+    if weights.has_fitq_experts(layer) {
+        let count = weights.fitq_expert_count(layer)?;
+        if count == 0 {
+            return Err(format!("layer {layer} has empty FITQ expert table"));
+        }
+        if count != cfg.num_experts {
+            return Err(format!(
+                "layer {layer} FITQ expert count {count} != config num_experts {}",
+                cfg.num_experts
+            ));
+        }
+        let mut payload_bytes = Vec::with_capacity(count);
+        for eid in 0..count {
+            let loc = weights.fitq_expert_location(layer, eid)?;
+            payload_bytes.push(loc.payload_len);
+        }
+        let shared_gu_in = weights.fitq_layer_shared_gu_in(layer);
+        return Ok(ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: false,
+            is_aegon_3d: false,
+            is_fitq: true,
+            fitq_shared_gu_in: shared_gu_in,
+            fitq_payload_bytes: Some(payload_bytes),
+            aegon_homo_dtype: None,
+            aegon_mixed_dtypes: None,
+            exp_fmt: Q4_EXP_MODE_FITQ,
+            down_fmt: Q4_EXP_MODE_FITQ,
+            hs: cfg.hidden_size,
+            inter: cfg.moe_intermediate_size,
+            exps_had_log2: 0,
+            gate: g_name,
+            up: u_name,
+            down: d_name,
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+            gate_bytes: 0,
+            up_bytes: 0,
+            down_bytes: 0,
+        });
+    }
     if weights.has_aegon_experts(layer) {
         let dtypes = weights.layer_expert_dtypes(layer)?;
         if dtypes.is_empty() {
@@ -153,6 +200,9 @@ pub(super) fn inspect_layer_experts(
                 is_aegon_q2g32: first_dt == ExpertDType::Q2G32,
                 is_aegon_q2g64: first_dt == ExpertDType::Q2G64,
                 is_aegon_3d: false,
+                is_fitq: false,
+                fitq_shared_gu_in: false,
+                fitq_payload_bytes: None,
                 aegon_homo_dtype: Some(first_dt),
                 aegon_mixed_dtypes: None,
                 exp_fmt: fmt,
@@ -175,6 +225,9 @@ pub(super) fn inspect_layer_experts(
                 is_aegon_q2g32: false,
                 is_aegon_q2g64: false,
                 is_aegon_3d: false,
+                is_fitq: false,
+                fitq_shared_gu_in: false,
+                fitq_payload_bytes: None,
                 aegon_homo_dtype: None,
                 aegon_mixed_dtypes: Some(dtypes),
                 exp_fmt: 5,
@@ -219,6 +272,9 @@ pub(super) fn inspect_layer_experts(
             is_aegon_q2g32: false,
             is_aegon_q2g64: false,
             is_aegon_3d: false,
+            is_fitq: false,
+            fitq_shared_gu_in: false,
+            fitq_payload_bytes: None,
             aegon_homo_dtype: None,
             aegon_mixed_dtypes: None,
             exp_fmt: 0,
@@ -896,7 +952,7 @@ impl Qwen4MoeHexagonModel {
         let inv_freq: Vec<f32> = (0..half_r)
             .map(|k| 1.0 / cfg.rope_theta.powf((2 * k) as f32 / cfg.rotary_dim as f32))
             .collect();
-        let all_aegon_experts = expert_names.iter().all(|e| e.is_aegon());
+        let all_aegon_experts = expert_names.iter().all(|e| e.is_aegon() || e.is_fitq);
         let can_batch_method16 = supports_method16_batch(&cfg, all_aegon_experts);
 
         Ok(Self {

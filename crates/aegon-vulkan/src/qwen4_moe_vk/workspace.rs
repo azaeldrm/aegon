@@ -17,6 +17,7 @@ pub(super) enum LogitsMode {
 }
 
 pub(super) struct VkExpertGroup {
+    pub(super) eid: u32,
     pub(super) a_start: u32,
     pub(super) m: u32,
     pub(super) slab_idx: usize,

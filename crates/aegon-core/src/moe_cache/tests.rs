@@ -1394,6 +1394,7 @@ fn twopool_real_trace_sim() {
             match &mut cache_per_doc {
                 ExpertCachePolicy::Single(c) => c.clear(),
                 ExpertCachePolicy::TwoPool(tp) => tp.clear(),
+                ExpertCachePolicy::MultiPool(mp) => mp.clear(),
             }
             cache_per_doc.reset_stats();
             for t in tok_off..tok_off + dlen {
@@ -1462,4 +1463,176 @@ fn twopool_real_trace_sim() {
             replay(&format!("two-pool Q3={pct:4.1}%"), budget, Some(pct), false);
         }
     }
+}
+
+#[test]
+fn multi_pool_bucketing_from_12_strides_to_8() {
+    let num_layers = 4usize;
+    let num_experts = 12usize;
+    let distinct: Vec<usize> = (1..=12).map(|i| i * 4096).collect();
+    let mut strides = Vec::with_capacity(num_layers * num_experts);
+    for _l in 0..num_layers {
+        for e in 0..num_experts {
+            strides.push(distinct[e]);
+        }
+    }
+    let (info, key_classes) = bucket_expert_strides(&strides, num_layers, num_experts, 8);
+    assert_eq!(info.slot_strides.len(), 8);
+    assert_eq!(info.total_experts.iter().sum::<usize>(), num_layers * num_experts);
+    assert_eq!(key_classes.len(), num_layers * num_experts);
+    for w in info.slot_strides.windows(2) {
+        assert!(w[0] < w[1]);
+    }
+    for (idx, &orig) in strides.iter().enumerate() {
+        let cls = key_classes[idx] as usize;
+        assert!(cls < 8);
+        assert!(orig <= info.slot_strides[cls]);
+    }
+
+    let (info_exact, kc_exact) = bucket_expert_strides(
+        &[4096, 8192, 16384, 4096, 8192, 16384],
+        2,
+        3,
+        8,
+    );
+    assert_eq!(info_exact.slot_strides, vec![4096, 8192, 16384]);
+    assert_eq!(info_exact.total_experts, vec![2, 2, 2]);
+    assert_eq!(info_exact.max_layer_experts, vec![1, 1, 1]);
+    assert_eq!(kc_exact, vec![0, 1, 2, 0, 1, 2]);
+}
+
+#[test]
+fn multi_pool_budget_100pct_fit_and_constrained() {
+    let info = MultiPoolClassInfo {
+        slot_strides: vec![4096, 8192, 16384, 32768],
+        total_experts: vec![10, 10, 10, 10],
+        max_layer_experts: vec![5, 5, 5, 5],
+    };
+    let full_bytes: usize = info
+        .slot_strides
+        .iter()
+        .zip(info.total_experts.iter())
+        .map(|(&s, &n)| s * n)
+        .sum();
+    let plan_full = plan_multi_pool_budget(&info, full_bytes, 4, 65536);
+    assert_eq!(plan_full.target_slots, info.total_experts);
+    assert_eq!(plan_full.total_planned_bytes(), full_bytes);
+    assert_eq!(plan_full.slots_per_slab, vec![16, 8, 4, 2]);
+
+    let constrained_budget = full_bytes / 2;
+    let plan_c = plan_multi_pool_budget(&info, constrained_budget, 2, 65536);
+    assert!(plan_c.total_planned_bytes() <= constrained_budget);
+    for c in 0..4 {
+        assert!(plan_c.target_slots[c] >= plan_c.floor_slots[c]);
+        assert!(plan_c.target_slots[c] <= info.total_experts[c]);
+        assert!(plan_c.floor_slots[c] >= 1);
+    }
+}
+
+#[test]
+fn multi_pool_cache_single_grouped_prefetch_and_isolation() {
+    let num_layers = 4usize;
+    let num_experts = 24usize;
+    let top_k = 8usize;
+    let num_classes = 8usize;
+    let key_classes: Vec<u8> = (0..num_layers * num_experts)
+        .map(|i| ((i % num_experts) % num_classes) as u8)
+        .collect();
+    let caps = vec![4usize; num_classes];
+    let mut policy = ExpertCachePolicy::MultiPool(MultiPoolExpertCache::new(
+        num_layers,
+        num_experts,
+        top_k,
+        caps.clone(),
+        key_classes.clone(),
+        64,
+    ));
+    assert!(policy.is_multi_pool());
+    assert!(!policy.is_two_pool());
+    assert_eq!(policy.capacity(), 32);
+    assert_eq!(policy.multi_class_capacities(), Some(caps.clone()));
+    assert_eq!(policy.class_capacities(), None);
+
+    let mut out = [SlotDecision::Hit(0); 8];
+    let eids = [0, 1, 2, 3, 4, 5, 6, 7];
+    let s1 = policy.plan_single(0, &eids, &mut out).unwrap();
+    assert_eq!(s1.misses, 8);
+    for (i, &d) in out.iter().enumerate() {
+        let cls = policy.slot_class(d.slot());
+        assert_eq!(cls, i);
+        assert_eq!(policy.class_of(0, eids[i]), i);
+    }
+    let s2 = policy.plan_single(0, &eids, &mut out).unwrap();
+    assert_eq!(s2.hits, 8);
+
+    let pslot = policy.prefetch_reserve_with_eviction(1, 10).unwrap().0;
+    assert_eq!(policy.slot_class(pslot), 10 % num_classes);
+    assert_eq!(policy.inflight_prefetches(), 1);
+    policy.prefetch_complete(pslot);
+    assert_eq!(policy.inflight_prefetches(), 0);
+    assert_eq!(policy.peek(1, 10), Some((pslot, SlotState::Ready)));
+
+    let cslot = policy.prefetch_reserve_with_eviction(2, 11).unwrap().0;
+    assert_eq!(policy.inflight_prefetches(), 1);
+    policy.prefetch_cancel(cslot);
+    assert_eq!(policy.inflight_prefetches(), 0);
+    assert_eq!(policy.peek(2, 11), None);
+
+    let mut gplan = GroupedPlan::with_capacity(num_experts, 64);
+    let assigns = vec![
+        ExpertAssignment { token: 0, expert: 0, weight: 0.5 },
+        ExpertAssignment { token: 1, expert: 0, weight: 0.3 },
+        ExpertAssignment { token: 0, expert: 3, weight: 0.2 },
+        ExpertAssignment { token: 1, expert: 15, weight: 0.4 },
+    ];
+    policy.plan_grouped(0, &assigns, &mut gplan).unwrap();
+    assert_eq!(gplan.groups.len(), 3);
+    assert_eq!(gplan.hit_groups.len(), 2);
+    assert_eq!(gplan.miss_groups.len(), 1);
+    for grp in &gplan.groups {
+        assert_eq!(policy.slot_class(grp.slot), policy.class_of(0, grp.expert));
+    }
+
+    for round in 0..10u32 {
+        let eid = (round * num_classes as u32) % num_experts as u32;
+        let l = (round as usize) % num_layers;
+        let _ = policy.plan_single(l, &[eid], &mut out[..1]).unwrap();
+    }
+    for ev in policy.last_evictions() {
+        assert_eq!(policy.slot_class(ev.slot), 0);
+        assert_eq!(policy.class_of(ev.key.layer as usize, ev.key.expert), 0);
+    }
+
+    let cstats = policy.multi_class_stats().unwrap();
+    assert_eq!(cstats.len(), num_classes);
+    let mut sum_hits = 0u64;
+    let mut sum_misses = 0u64;
+    for cs in &cstats {
+        sum_hits += cs.hits;
+        sum_misses += cs.misses;
+    }
+    assert_eq!(sum_hits, policy.stats().hits);
+    assert_eq!(sum_misses, policy.stats().misses);
+
+    let new_caps = vec![2, 3, 4, 2, 3, 4, 2, 3];
+    let deltas = policy.resize_multi_pool_capacities(&new_caps);
+    assert_eq!(deltas.len(), num_classes);
+    assert_eq!(policy.multi_class_capacities(), Some(new_caps));
+    assert_eq!(policy.capacity(), 23);
+    policy.clear();
+    assert_eq!(policy.peek(0, 0), None);
+}
+
+#[test]
+fn multi_pool_cache_3_classes() {
+    let key_classes: Vec<u8> = (0..18).map(|i| (i % 3) as u8).collect();
+    let mut mp = MultiPoolExpertCache::new(3, 6, 3, vec![2, 3, 4], key_classes, 16);
+    assert_eq!(mp.num_classes(), 3);
+    assert_eq!(mp.capacity(), 9);
+    let mut out = [SlotDecision::Hit(0); 3];
+    let s = mp.plan_single(0, &[0, 1, 2], &mut out).unwrap();
+    assert_eq!(s.misses, 3);
+    assert_eq!(mp.slot_class(out[0].slot()), 0);
+    assert_eq!(mp.slot_class(out[1].slot()), 1);
+    assert_eq!(mp.slot_class(out[2].slot()), 2);
 }

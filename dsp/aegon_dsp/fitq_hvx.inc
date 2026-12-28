@@ -1,0 +1,1368 @@
+#define FITQ_EXPERT_MAGIC 0x46495451u
+#define FITQ_EXPERT_FLAG_HVX_INTERLEAVED 1u
+#define FITQ_PLAIN8_CODE_ID 15u
+#define FITQ_MAX_ROT 2048u
+#define FITQ_HVX_TILE_GROUP 32u
+
+#define FITQ_K0_0 ((int32_t)0xA4B0A0D3u)
+#define FITQ_K0_1 ((int32_t)0x56A38BFBu)
+#define FITQ_K0_2 ((int32_t)0x67BC822Du)
+#define FITQ_K0_3 ((int32_t)0xED744423u)
+
+#define FITQ_K1_0 ((int32_t)0xCA260199u)
+#define FITQ_K1_1 ((int32_t)0xE0A3BAE7u)
+#define FITQ_K1_2 ((int32_t)0x30541CA5u)
+#define FITQ_K1_3 ((int32_t)0x6764AA37u)
+
+typedef struct {
+    uint32_t magic;
+    uint32_t gu_code_id;
+    uint32_t dn_code_id;
+    uint32_t gu_rot_in;
+    uint32_t gu_rot_out;
+    uint32_t dn_rot_in;
+    uint32_t dn_rot_out;
+    uint32_t gu_unit_bits;
+    uint32_t dn_unit_bits;
+    uint32_t gu_streams_off_w;
+    uint32_t gu_srow_off_w;
+    uint32_t gu_out_signs_off_w;
+    uint32_t dn_streams_off_w;
+    uint32_t dn_srow_off_w;
+    uint32_t dn_out_signs_off_w;
+    uint32_t dn_in_signs_off_w;
+    uint32_t gu_in_signs_off_w;
+    uint32_t hs;
+    uint32_t inter;
+    uint32_t flags;
+} fitq_expert_hdr_t;
+_Static_assert(sizeof(fitq_expert_hdr_t) == 80u, "fitq_expert_hdr_t ABI size mismatch");
+
+typedef struct {
+    uint8_t  family;
+    uint8_t  vec_len;
+    uint8_t  window_l;
+    uint8_t  ks_c;
+    uint8_t  f_bits;
+    uint8_t  sc;
+    uint8_t  delta;
+    uint8_t  words_per_tile;
+    float    centre;
+} fitq_code_meta_t;
+
+static const fitq_code_meta_t g_fitq_codes[15] = {
+    { 0u, 16u, 32u,  8u, 0u, 1u, 0u,  4u,   1.5f },
+    { 1u, 16u, 32u, 12u, 0u, 1u, 0u,  6u,   1.0f },
+    { 2u,  8u, 32u,  8u, 0u, 1u, 0u,  8u,   7.5f },
+    { 3u,  8u, 32u, 10u, 0u, 1u, 0u, 10u,  15.0f },
+    { 3u,  8u, 32u, 12u, 0u, 1u, 0u, 12u,  15.0f },
+    { 3u,  4u, 32u,  7u, 0u, 1u, 0u, 14u,  15.0f },
+    { 4u,  4u, 32u,  8u, 0u, 1u, 0u, 16u,  22.5f },
+    { 4u,  4u, 32u, 10u, 0u, 1u, 0u, 20u,  22.5f },
+    { 3u,  4u, 32u,  8u, 1u, 1u, 8u, 24u,  19.0f },
+    { 3u,  4u, 24u,  6u, 2u, 1u, 4u, 28u,  21.0f },
+    { 4u,  4u, 32u,  8u, 2u, 1u, 4u, 32u,  28.5f },
+    { 4u,  4u, 32u, 10u, 2u, 1u, 4u, 36u,  28.5f },
+    { 4u,  4u, 32u,  8u, 3u, 4u, 7u, 40u, 114.5f },
+    { 4u,  4u, 24u,  6u, 4u, 3u, 4u, 44u,  97.5f },
+    { 5u,  4u, 32u,  8u, 4u, 3u, 4u, 48u, 120.0f },
+};
+
+static const uint32_t g_fitq_k0_u32[4] = {
+    0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u
+};
+
+static const uint32_t g_fitq_k1_u32[4] = {
+    0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u
+};
+
+static __attribute__((always_inline)) inline float fitq_f32_from_bits(uint32_t u) {
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+
+static __attribute__((always_inline)) inline void fitq_load_k0(HVX_Vector k0[4]) {
+    k0[0] = Q6_V_vsplat_R(FITQ_K0_0);
+    k0[1] = Q6_V_vsplat_R(FITQ_K0_1);
+    k0[2] = Q6_V_vsplat_R(FITQ_K0_2);
+    k0[3] = Q6_V_vsplat_R(FITQ_K0_3);
+}
+
+static __attribute__((always_inline)) inline void fitq_load_k1(HVX_Vector k1[4]) {
+    k1[0] = Q6_V_vsplat_R(FITQ_K1_0);
+    k1[1] = Q6_V_vsplat_R(FITQ_K1_1);
+    k1[2] = Q6_V_vsplat_R(FITQ_K1_2);
+    k1[3] = Q6_V_vsplat_R(FITQ_K1_3);
+}
+
+static __attribute__((always_inline)) inline HVX_Vector fitq_win(
+    HVX_Vector prev, HVX_Vector curr, int32_t sh
+) {
+    if (sh == 0) return curr;
+    return Q6_V_vor_VV(Q6_Vw_vasl_VwR(prev, 32 - sh), Q6_Vuw_vlsr_VuwR(curr, sh));
+}
+
+static __attribute__((always_inline)) inline HVX_Vector fitq_fold_q2(
+    HVX_Vector x, HVX_Vector m0f
+) {
+    HVX_Vector lo = Q6_V_vand_VV(x, m0f);
+    HVX_Vector hi = Q6_V_vand_VV(Q6_Vub_vlsr_VubR(x, 4), m0f);
+    return Q6_Vb_vadd_VbVb(lo, hi);
+}
+
+static __attribute__((always_inline)) inline HVX_Vector fitq_fold_q3(
+    HVX_Vector a, HVX_Vector b, HVX_Vector m0f
+) {
+    HVX_Vector al = Q6_V_vand_VV(a, m0f);
+    HVX_Vector ah = Q6_V_vand_VV(Q6_Vub_vlsr_VubR(a, 4), m0f);
+    HVX_Vector bl = Q6_V_vand_VV(b, m0f);
+    return Q6_Vb_vadd_VbVb(Q6_Vb_vadd_VbVb(al, ah), bl);
+}
+
+#ifdef __hexagon__
+#define FITQ_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#else
+#define FITQ_NO_UNROLL
+#endif
+
+static __attribute__((noinline)) void fitq_fq0p5_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4];
+    fitq_load_k0(k0);
+    HVX_Vector m03 = Q6_V_vsplat_R(0x03030303);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 4u;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        int32_t xv0 = (int32_t)x[0], xv1 = (int32_t)x[1], xv2 = (int32_t)x[2], xv3 = (int32_t)x[3];
+        HVX_Vector prev = w[3];
+        FITQ_NO_UNROLL
+        for (int g = 0; g < 4; g++) {
+            HVX_Vector curr = w[g];
+            HVX_Vector s0 = Q6_V_vor_VV(Q6_Vw_vasl_VwR(prev, 8), Q6_Vuw_vlsr_VuwR(curr, 24));
+            HVX_Vector s1 = Q6_V_vor_VV(Q6_Vw_vasl_VwR(prev, 16), Q6_Vuw_vlsr_VuwR(curr, 16));
+            HVX_Vector s2 = Q6_V_vor_VV(Q6_Vw_vasl_VwR(prev, 24), Q6_Vuw_vlsr_VuwR(curr, 8));
+            HVX_Vector s3 = curr;
+            HVX_Vector p0 = Q6_Vw_vmpyieo_VhVh(s0, k0[0]);
+            HVX_Vector p1 = Q6_Vw_vmpyieo_VhVh(s1, k0[1]);
+            HVX_Vector p2 = Q6_Vw_vmpyieo_VhVh(s2, k0[2]);
+            HVX_Vector p3 = Q6_Vw_vmpyieo_VhVh(s3, k0[3]);
+            p0 = Q6_Vw_vmpyieacc_VwVwVuh(p0, s0, k0[0]);
+            p1 = Q6_Vw_vmpyieacc_VwVwVuh(p1, s1, k0[1]);
+            p2 = Q6_Vw_vmpyieacc_VwVwVuh(p2, s2, k0[2]);
+            p3 = Q6_Vw_vmpyieacc_VwVwVuh(p3, s3, k0[3]);
+            int r0 = 4 * g;
+            HVX_Vector a0 = acc[r0 + 0];
+            HVX_Vector a1 = acc[r0 + 1];
+            HVX_Vector a2 = acc[r0 + 2];
+            HVX_Vector a3 = acc[r0 + 3];
+            a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(p0, m03), xv0);
+            a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p0, 2), m03), xv1);
+            a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p0, 4), m03), xv2);
+            a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p0, 6), m03), xv3);
+            a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(p1, m03), xv0);
+            a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p1, 2), m03), xv1);
+            a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p1, 4), m03), xv2);
+            a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p1, 6), m03), xv3);
+            a2 = Q6_Vw_vrmpyacc_VwVubRb(a2, Q6_V_vand_VV(p2, m03), xv0);
+            a2 = Q6_Vw_vrmpyacc_VwVubRb(a2, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p2, 2), m03), xv1);
+            a2 = Q6_Vw_vrmpyacc_VwVubRb(a2, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p2, 4), m03), xv2);
+            a2 = Q6_Vw_vrmpyacc_VwVubRb(a2, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p2, 6), m03), xv3);
+            a3 = Q6_Vw_vrmpyacc_VwVubRb(a3, Q6_V_vand_VV(p3, m03), xv0);
+            a3 = Q6_Vw_vrmpyacc_VwVubRb(a3, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p3, 2), m03), xv1);
+            a3 = Q6_Vw_vrmpyacc_VwVubRb(a3, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p3, 4), m03), xv2);
+            a3 = Q6_Vw_vrmpyacc_VwVubRb(a3, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p3, 6), m03), xv3);
+            acc[r0 + 0] = a0;
+            acc[r0 + 1] = a1;
+            acc[r0 + 2] = a2;
+            acc[r0 + 3] = a3;
+            prev = curr;
+        }
+    }
+}
+
+static __attribute__((always_inline)) inline void fitq_fq0p75_step4(
+    HVX_Vector s0, HVX_Vector s1, HVX_Vector s2, HVX_Vector s3,
+    const uint32_t * __restrict x,
+    const HVX_Vector k0[4],
+    HVX_Vector m55,
+    HVX_Vector m03,
+    HVX_Vector * __restrict acc,
+    int r0
+) {
+    HVX_Vector p0 = Q6_Vw_vmpyieo_VhVh(s0, k0[0]);
+    HVX_Vector p1 = Q6_Vw_vmpyieo_VhVh(s1, k0[1]);
+    HVX_Vector p2 = Q6_Vw_vmpyieo_VhVh(s2, k0[2]);
+    HVX_Vector p3 = Q6_Vw_vmpyieo_VhVh(s3, k0[3]);
+    p0 = Q6_Vw_vmpyieacc_VwVwVuh(p0, s0, k0[0]);
+    p1 = Q6_Vw_vmpyieacc_VwVwVuh(p1, s1, k0[1]);
+    p2 = Q6_Vw_vmpyieacc_VwVwVuh(p2, s2, k0[2]);
+    p3 = Q6_Vw_vmpyieacc_VwVwVuh(p3, s3, k0[3]);
+    p0 = Q6_Vw_vsub_VwVw(p0, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p0, 1), m55));
+    p1 = Q6_Vw_vsub_VwVw(p1, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p1, 1), m55));
+    p2 = Q6_Vw_vsub_VwVw(p2, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p2, 1), m55));
+    p3 = Q6_Vw_vsub_VwVw(p3, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p3, 1), m55));
+    HVX_Vector a0 = acc[r0 + 0];
+    HVX_Vector a1 = acc[r0 + 1];
+    HVX_Vector a2 = acc[r0 + 2];
+    HVX_Vector a3 = acc[r0 + 3];
+    a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(p0, m03), (int32_t)x[0]);
+    a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p0, 2), m03), (int32_t)x[1]);
+    a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p0, 4), m03), (int32_t)x[2]);
+    a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p0, 6), m03), (int32_t)x[3]);
+    a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(p1, m03), (int32_t)x[0]);
+    a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p1, 2), m03), (int32_t)x[1]);
+    a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p1, 4), m03), (int32_t)x[2]);
+    a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p1, 6), m03), (int32_t)x[3]);
+    a2 = Q6_Vw_vrmpyacc_VwVubRb(a2, Q6_V_vand_VV(p2, m03), (int32_t)x[0]);
+    a2 = Q6_Vw_vrmpyacc_VwVubRb(a2, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p2, 2), m03), (int32_t)x[1]);
+    a2 = Q6_Vw_vrmpyacc_VwVubRb(a2, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p2, 4), m03), (int32_t)x[2]);
+    a2 = Q6_Vw_vrmpyacc_VwVubRb(a2, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p2, 6), m03), (int32_t)x[3]);
+    a3 = Q6_Vw_vrmpyacc_VwVubRb(a3, Q6_V_vand_VV(p3, m03), (int32_t)x[0]);
+    a3 = Q6_Vw_vrmpyacc_VwVubRb(a3, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p3, 2), m03), (int32_t)x[1]);
+    a3 = Q6_Vw_vrmpyacc_VwVubRb(a3, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p3, 4), m03), (int32_t)x[2]);
+    a3 = Q6_Vw_vrmpyacc_VwVubRb(a3, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p3, 6), m03), (int32_t)x[3]);
+    acc[r0 + 0] = a0;
+    acc[r0 + 1] = a1;
+    acc[r0 + 2] = a2;
+    acc[r0 + 3] = a3;
+}
+
+static __attribute__((noinline)) void fitq_fq0p75_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4];
+    fitq_load_k0(k0);
+    HVX_Vector m55 = Q6_V_vsplat_R(0x55555555);
+    HVX_Vector m03 = Q6_V_vsplat_R(0x03030303);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 6u;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        for (int h = 0; h < 2; h++) {
+            const HVX_Vector *wh = w + h * 3;
+            HVX_Vector wm1 = w[h == 0 ? 5 : 2];
+            HVX_Vector w0 = wh[0], w1 = wh[1], w2 = wh[2];
+            fitq_fq0p75_step4(
+                fitq_win(wm1, w0, 20), fitq_win(wm1, w0, 8),
+                fitq_win(w0, w1, 28), fitq_win(w0, w1, 16),
+                x, k0, m55, m03, acc, h * 8
+            );
+            fitq_fq0p75_step4(
+                fitq_win(w0, w1, 4), fitq_win(w1, w2, 24),
+                fitq_win(w1, w2, 12), w2,
+                x, k0, m55, m03, acc, h * 8 + 4
+            );
+        }
+    }
+}
+
+static __attribute__((noinline)) void fitq_fq1_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4];
+    fitq_load_k0(k0);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 8u;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        int32_t xv0 = (int32_t)x[0], xv1 = (int32_t)x[1], xv2 = (int32_t)x[2], xv3 = (int32_t)x[3];
+        HVX_Vector prev = w[7];
+        FITQ_NO_UNROLL
+        for (int g = 0; g < 8; g++) {
+            HVX_Vector curr = w[g];
+            HVX_Vector s0 = Q6_V_vor_VV(Q6_Vw_vasl_VwR(prev, 8), Q6_Vuw_vlsr_VuwR(curr, 24));
+            HVX_Vector s1 = Q6_V_vor_VV(Q6_Vw_vasl_VwR(prev, 16), Q6_Vuw_vlsr_VuwR(curr, 16));
+            HVX_Vector s2 = Q6_V_vor_VV(Q6_Vw_vasl_VwR(prev, 24), Q6_Vuw_vlsr_VuwR(curr, 8));
+            HVX_Vector s3 = curr;
+            HVX_Vector p0 = Q6_Vw_vmpyieo_VhVh(s0, k0[0]);
+            HVX_Vector p1 = Q6_Vw_vmpyieo_VhVh(s1, k0[1]);
+            HVX_Vector p2 = Q6_Vw_vmpyieo_VhVh(s2, k0[2]);
+            HVX_Vector p3 = Q6_Vw_vmpyieo_VhVh(s3, k0[3]);
+            p0 = Q6_Vw_vmpyieacc_VwVwVuh(p0, s0, k0[0]);
+            p1 = Q6_Vw_vmpyieacc_VwVwVuh(p1, s1, k0[1]);
+            p2 = Q6_Vw_vmpyieacc_VwVwVuh(p2, s2, k0[2]);
+            p3 = Q6_Vw_vmpyieacc_VwVwVuh(p3, s3, k0[3]);
+            int r0 = 2 * g;
+            int r1 = 2 * g + 1;
+            HVX_Vector a0 = acc[r0];
+            HVX_Vector a1 = acc[r1];
+            a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(p0, m0f), xv0);
+            a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p0, 4), m0f), xv1);
+            a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(p1, m0f), xv2);
+            a0 = Q6_Vw_vrmpyacc_VwVubRb(a0, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p1, 4), m0f), xv3);
+            a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(p2, m0f), xv0);
+            a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p2, 4), m0f), xv1);
+            a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(p3, m0f), xv2);
+            a1 = Q6_Vw_vrmpyacc_VwVubRb(a1, Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p3, 4), m0f), xv3);
+            acc[r0] = a0;
+            acc[r1] = a1;
+            prev = curr;
+        }
+    }
+}
+
+static __attribute__((always_inline)) inline void fitq_fq1p25_step4(
+    HVX_Vector x0, HVX_Vector x1, HVX_Vector x2, HVX_Vector x3,
+    const uint32_t * __restrict x,
+    const HVX_Vector k0[4],
+    const HVX_Vector k1[4],
+    HVX_Vector m0f,
+    HVX_Vector * __restrict acc,
+    int t0
+) {
+    HVX_Vector a0 = Q6_Vw_vmpyieo_VhVh(x0, k0[0]);
+    HVX_Vector b0 = Q6_Vw_vmpyieo_VhVh(x0, k1[0]);
+    HVX_Vector a1 = Q6_Vw_vmpyieo_VhVh(x1, k0[1]);
+    HVX_Vector b1 = Q6_Vw_vmpyieo_VhVh(x1, k1[1]);
+    a0 = Q6_Vw_vmpyieacc_VwVwVuh(a0, x0, k0[0]);
+    b0 = Q6_Vw_vmpyieacc_VwVwVuh(b0, x0, k1[0]);
+    a1 = Q6_Vw_vmpyieacc_VwVwVuh(a1, x1, k0[1]);
+    b1 = Q6_Vw_vmpyieacc_VwVwVuh(b1, x1, k1[1]);
+    int r0 = t0 >> 1;
+    HVX_Vector ac0 = acc[r0];
+    ac0 = Q6_Vw_vrmpyacc_VwVubRb(ac0, fitq_fold_q2(a0, m0f), (int32_t)x[0]);
+    ac0 = Q6_Vw_vrmpyacc_VwVubRb(ac0, fitq_fold_q2(b0, m0f), (int32_t)x[1]);
+    ac0 = Q6_Vw_vrmpyacc_VwVubRb(ac0, fitq_fold_q2(a1, m0f), (int32_t)x[2]);
+    ac0 = Q6_Vw_vrmpyacc_VwVubRb(ac0, fitq_fold_q2(b1, m0f), (int32_t)x[3]);
+    acc[r0] = ac0;
+    HVX_Vector a2 = Q6_Vw_vmpyieo_VhVh(x2, k0[2]);
+    HVX_Vector b2 = Q6_Vw_vmpyieo_VhVh(x2, k1[2]);
+    HVX_Vector a3 = Q6_Vw_vmpyieo_VhVh(x3, k0[3]);
+    HVX_Vector b3 = Q6_Vw_vmpyieo_VhVh(x3, k1[3]);
+    a2 = Q6_Vw_vmpyieacc_VwVwVuh(a2, x2, k0[2]);
+    b2 = Q6_Vw_vmpyieacc_VwVwVuh(b2, x2, k1[2]);
+    a3 = Q6_Vw_vmpyieacc_VwVwVuh(a3, x3, k0[3]);
+    b3 = Q6_Vw_vmpyieacc_VwVwVuh(b3, x3, k1[3]);
+    HVX_Vector ac1 = acc[r0 + 1];
+    ac1 = Q6_Vw_vrmpyacc_VwVubRb(ac1, fitq_fold_q2(a2, m0f), (int32_t)x[0]);
+    ac1 = Q6_Vw_vrmpyacc_VwVubRb(ac1, fitq_fold_q2(b2, m0f), (int32_t)x[1]);
+    ac1 = Q6_Vw_vrmpyacc_VwVubRb(ac1, fitq_fold_q2(a3, m0f), (int32_t)x[2]);
+    ac1 = Q6_Vw_vrmpyacc_VwVubRb(ac1, fitq_fold_q2(b3, m0f), (int32_t)x[3]);
+    acc[r0 + 1] = ac1;
+}
+
+static __attribute__((noinline)) void fitq_fq1p25_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4], k1[4];
+    fitq_load_k0(k0);
+    fitq_load_k1(k1);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 10u;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        for (int h = 0; h < 2; h++) {
+            const HVX_Vector *wh = w + h * 5;
+            const uint32_t *xh = x;
+            HVX_Vector *ah = acc + h * 8;
+            HVX_Vector wm1 = w[h == 0 ? 9 : 4];
+            HVX_Vector w0 = wh[0], w1 = wh[1], w2 = wh[2], w3 = wh[3], w4 = wh[4];
+            fitq_fq1p25_step4(
+                fitq_win(wm1, w0, 22), fitq_win(wm1, w0, 12),
+                fitq_win(wm1, w0, 2),  fitq_win(w0, w1, 24),
+                xh, k0, k1, m0f, ah, 0
+            );
+            fitq_fq1p25_step4(
+                fitq_win(w0, w1, 14), fitq_win(w0, w1, 4),
+                fitq_win(w1, w2, 26), fitq_win(w1, w2, 16),
+                xh, k0, k1, m0f, ah, 4
+            );
+            fitq_fq1p25_step4(
+                fitq_win(w1, w2, 6),  fitq_win(w2, w3, 28),
+                fitq_win(w2, w3, 18), fitq_win(w2, w3, 8),
+                xh, k0, k1, m0f, ah, 8
+            );
+            fitq_fq1p25_step4(
+                fitq_win(w3, w4, 30), fitq_win(w3, w4, 20),
+                fitq_win(w3, w4, 10), w4,
+                xh, k0, k1, m0f, ah, 12
+            );
+        }
+    }
+}
+
+static __attribute__((noinline)) void fitq_fq1p5_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4], k1[4];
+    fitq_load_k0(k0);
+    fitq_load_k1(k1);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 12u;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        for (int h = 0; h < 4; h++) {
+            const HVX_Vector *wh = w + h * 3;
+            const uint32_t *xh = x;
+            HVX_Vector *ah = acc + h * 4;
+            HVX_Vector wm1 = w[h == 0 ? 11 : (h * 3 - 1)];
+            HVX_Vector w0 = wh[0], w1 = wh[1], w2 = wh[2];
+            fitq_fq1p25_step4(
+                fitq_win(wm1, w0, 20), fitq_win(wm1, w0, 8),
+                fitq_win(w0, w1, 28),  fitq_win(w0, w1, 16),
+                xh, k0, k1, m0f, ah, 0
+            );
+            fitq_fq1p25_step4(
+                fitq_win(w0, w1, 4),  fitq_win(w1, w2, 24),
+                fitq_win(w1, w2, 12), w2,
+                xh, k0, k1, m0f, ah, 4
+            );
+        }
+    }
+}
+
+static __attribute__((always_inline)) inline void fitq_fq1p75_step4_defer(
+    HVX_Vector x0, HVX_Vector x1, HVX_Vector x2, HVX_Vector x3,
+    const uint32_t * __restrict x,
+    const HVX_Vector k0[4],
+    HVX_Vector m0f,
+    HVX_Vector mf0,
+    HVX_Vector * __restrict acc,
+    int r
+) {
+    HVX_Vector a0 = Q6_Vw_vmpyieo_VhVh(x0, k0[0]);
+    HVX_Vector a1 = Q6_Vw_vmpyieo_VhVh(x1, k0[1]);
+    HVX_Vector a2 = Q6_Vw_vmpyieo_VhVh(x2, k0[2]);
+    HVX_Vector a3 = Q6_Vw_vmpyieo_VhVh(x3, k0[3]);
+    a0 = Q6_Vw_vmpyieacc_VwVwVuh(a0, x0, k0[0]);
+    a1 = Q6_Vw_vmpyieacc_VwVwVuh(a1, x1, k0[1]);
+    a2 = Q6_Vw_vmpyieacc_VwVwVuh(a2, x2, k0[2]);
+    a3 = Q6_Vw_vmpyieacc_VwVwVuh(a3, x3, k0[3]);
+    HVX_Vector alo = acc[r];
+    HVX_Vector ahi = Q6_Vw_vrmpy_VubRb(Q6_V_vand_VV(a0, mf0), (int32_t)x[0]);
+    alo = Q6_Vw_vrmpyacc_VwVubRb(alo, Q6_V_vand_VV(a0, m0f), (int32_t)x[0]);
+    ahi = Q6_Vw_vrmpyacc_VwVubRb(ahi, Q6_V_vand_VV(a1, mf0), (int32_t)x[1]);
+    alo = Q6_Vw_vrmpyacc_VwVubRb(alo, Q6_V_vand_VV(a1, m0f), (int32_t)x[1]);
+    ahi = Q6_Vw_vrmpyacc_VwVubRb(ahi, Q6_V_vand_VV(a2, mf0), (int32_t)x[2]);
+    alo = Q6_Vw_vrmpyacc_VwVubRb(alo, Q6_V_vand_VV(a2, m0f), (int32_t)x[2]);
+    ahi = Q6_Vw_vrmpyacc_VwVubRb(ahi, Q6_V_vand_VV(a3, mf0), (int32_t)x[3]);
+    alo = Q6_Vw_vrmpyacc_VwVubRb(alo, Q6_V_vand_VV(a3, m0f), (int32_t)x[3]);
+    acc[r] = Q6_Vw_vadd_VwVw(alo, Q6_Vw_vasr_VwR(ahi, 4));
+}
+
+static __attribute__((noinline)) void fitq_fq1p75_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4];
+    fitq_load_k0(k0);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    HVX_Vector mf0 = Q6_V_vsplat_R((int32_t)0xF0F0F0F0u);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 14u;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        for (int h = 0; h < 2; h++) {
+            const HVX_Vector *wh = w + h * 7;
+            const uint32_t *xh = x;
+            HVX_Vector *ah = acc + h * 8;
+            HVX_Vector p = w[h == 0 ? 13 : 6];
+            HVX_Vector c = wh[0];
+            fitq_fq1p75_step4_defer(fitq_win(p, c, 25), fitq_win(p, c, 18), fitq_win(p, c, 11), fitq_win(p, c, 4), xh, k0, m0f, mf0, ah, 0);
+            p = c; c = wh[1];
+            fitq_fq1p75_step4_defer(fitq_win(p, c, 29), fitq_win(p, c, 22), fitq_win(p, c, 15), fitq_win(p, c, 8), xh, k0, m0f, mf0, ah, 1);
+            HVX_Vector n = wh[2];
+            fitq_fq1p75_step4_defer(fitq_win(p, c, 1), fitq_win(c, n, 26), fitq_win(c, n, 19), fitq_win(c, n, 12), xh, k0, m0f, mf0, ah, 2);
+            p = c; c = n; n = wh[3];
+            fitq_fq1p75_step4_defer(fitq_win(p, c, 5), fitq_win(c, n, 30), fitq_win(c, n, 23), fitq_win(c, n, 16), xh, k0, m0f, mf0, ah, 3);
+            p = c; c = n; n = wh[4];
+            fitq_fq1p75_step4_defer(fitq_win(p, c, 9), fitq_win(p, c, 2), fitq_win(c, n, 27), fitq_win(c, n, 20), xh, k0, m0f, mf0, ah, 4);
+            p = c; c = n; n = wh[5];
+            fitq_fq1p75_step4_defer(fitq_win(p, c, 13), fitq_win(p, c, 6), fitq_win(c, n, 31), fitq_win(c, n, 24), xh, k0, m0f, mf0, ah, 5);
+            p = c; c = n; n = wh[6];
+            fitq_fq1p75_step4_defer(fitq_win(p, c, 17), fitq_win(p, c, 10), fitq_win(p, c, 3), fitq_win(c, n, 28), xh, k0, m0f, mf0, ah, 6);
+            p = c; c = n;
+            fitq_fq1p75_step4_defer(fitq_win(p, c, 21), fitq_win(p, c, 14), fitq_win(p, c, 7), c, xh, k0, m0f, mf0, ah, 7);
+        }
+    }
+}
+
+static __attribute__((noinline)) void fitq_fq2_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4], k1[4];
+    fitq_load_k0(k0);
+    fitq_load_k1(k1);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 16u;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        int32_t xv0 = (int32_t)x[0], xv1 = (int32_t)x[1], xv2 = (int32_t)x[2], xv3 = (int32_t)x[3];
+        HVX_Vector prev = w[15];
+        for (int r = 0; r < 16; r++) {
+            HVX_Vector curr = w[r];
+            HVX_Vector s0 = Q6_V_vor_VV(Q6_Vw_vasl_VwR(prev, 8), Q6_Vuw_vlsr_VuwR(curr, 24));
+            HVX_Vector s1 = Q6_V_vor_VV(Q6_Vw_vasl_VwR(prev, 16), Q6_Vuw_vlsr_VuwR(curr, 16));
+            HVX_Vector s2 = Q6_V_vor_VV(Q6_Vw_vasl_VwR(prev, 24), Q6_Vuw_vlsr_VuwR(curr, 8));
+            HVX_Vector s3 = curr;
+            HVX_Vector pa0 = Q6_Vw_vmpyieo_VhVh(s0, k0[0]);
+            HVX_Vector pb0 = Q6_Vw_vmpyieo_VhVh(s0, k1[0]);
+            HVX_Vector pa1 = Q6_Vw_vmpyieo_VhVh(s1, k0[1]);
+            HVX_Vector pb1 = Q6_Vw_vmpyieo_VhVh(s1, k1[1]);
+            pa0 = Q6_Vw_vmpyieacc_VwVwVuh(pa0, s0, k0[0]);
+            pb0 = Q6_Vw_vmpyieacc_VwVwVuh(pb0, s0, k1[0]);
+            pa1 = Q6_Vw_vmpyieacc_VwVwVuh(pa1, s1, k0[1]);
+            pb1 = Q6_Vw_vmpyieacc_VwVwVuh(pb1, s1, k1[1]);
+            HVX_Vector a = acc[r];
+            a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_fold_q3(pa0, pb0, m0f), xv0);
+            a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_fold_q3(pa1, pb1, m0f), xv1);
+            HVX_Vector pa2 = Q6_Vw_vmpyieo_VhVh(s2, k0[2]);
+            HVX_Vector pb2 = Q6_Vw_vmpyieo_VhVh(s2, k1[2]);
+            HVX_Vector pa3 = Q6_Vw_vmpyieo_VhVh(s3, k0[3]);
+            HVX_Vector pb3 = Q6_Vw_vmpyieo_VhVh(s3, k1[3]);
+            pa2 = Q6_Vw_vmpyieacc_VwVwVuh(pa2, s2, k0[2]);
+            pb2 = Q6_Vw_vmpyieacc_VwVwVuh(pb2, s2, k1[2]);
+            pa3 = Q6_Vw_vmpyieacc_VwVwVuh(pa3, s3, k0[3]);
+            pb3 = Q6_Vw_vmpyieacc_VwVwVuh(pb3, s3, k1[3]);
+            a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_fold_q3(pa2, pb2, m0f), xv2);
+            a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_fold_q3(pa3, pb3, m0f), xv3);
+            acc[r] = a;
+            prev = curr;
+        }
+    }
+}
+
+static __attribute__((noinline)) void fitq_block_epilogue(
+    const HVX_Vector * __restrict acc,
+    float scale,
+    uint32_t n_vec,
+    HVX_Vector * __restrict y_acc
+) {
+    HVX_Vector vs = hvx_splat_f32(scale);
+    for (uint32_t i = 0u; i < n_vec; i++) {
+        HVX_Vector f = Q6_Vsf_equals_Vw(acc[i]);
+        HVX_Vector p = Q6_Vqf32_vmpy_VsfVsf(f, vs);
+        y_acc[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(p, y_acc[i]));
+    }
+}
+
+static __attribute__((noinline)) void fitq_row_epilogue(
+    const HVX_Vector * __restrict y_acc,
+    const HVX_Vector * __restrict s_row,
+    float unit,
+    float centre_dot,
+    uint32_t n_vec,
+    HVX_Vector * __restrict y_out
+) {
+    HVX_Vector vu = hvx_splat_f32(unit);
+    HVX_Vector vc = hvx_splat_f32(centre_dot);
+    for (uint32_t i = 0u; i < n_vec; i++) {
+        HVX_Vector d = Q6_Vqf32_vsub_VsfVsf(y_acc[i], vc);
+        HVX_Vector su = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s_row[i], vu));
+        y_out[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(d), su));
+    }
+}
+
+static __attribute__((always_inline)) inline void fitq_fwht_stage_pair(HVX_Vector *a, HVX_Vector *b) {
+    HVX_VectorPair p = Q6_W_vdeal_VVR(*b, *a, -4);
+    HVX_Vector e = Q6_V_lo_W(p);
+    HVX_Vector o = Q6_V_hi_W(p);
+    *a = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(e, o));
+    *b = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(e, o));
+}
+
+static __attribute__((always_inline)) inline void fitq_fwht128_unscaled(HVX_Vector v[4]) {
+    for (int i = 0; i < 2; i++) {
+        HVX_Vector a = v[2 * i + 0];
+        HVX_Vector b = v[2 * i + 1];
+        fitq_fwht_stage_pair(&a, &b);
+        fitq_fwht_stage_pair(&a, &b);
+        fitq_fwht_stage_pair(&a, &b);
+        fitq_fwht_stage_pair(&a, &b);
+        fitq_fwht_stage_pair(&a, &b);
+        fitq_fwht_stage_pair(&a, &b);
+        v[2 * i + 0] = a;
+        v[2 * i + 1] = b;
+    }
+    HVX_Vector a0 = v[0], a1 = v[1], b0 = v[2], b1 = v[3];
+    v[0] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a0, b0));
+    v[1] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a1, b1));
+    v[2] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(a0, b0));
+    v[3] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(a1, b1));
+}
+
+static __attribute__((noinline)) void fitq_fwht_outer_blocks(
+    HVX_Vector * __restrict buf,
+    uint32_t n_blocks,
+    uint32_t vecs_per_block,
+    float inv_sqrt
+) {
+    HVX_Vector vsc = hvx_splat_f32(inv_sqrt);
+    for (uint32_t b = 0u; b < n_blocks; b++) {
+        HVX_Vector *v = buf + (size_t)b * vecs_per_block;
+        for (uint32_t s = 4u; s < vecs_per_block; s <<= 1) {
+            for (uint32_t base = 0u; base < vecs_per_block; base += 2u * s) {
+                for (uint32_t i = 0u; i < s; i++) {
+                    HVX_Vector a = v[base + i];
+                    HVX_Vector c = v[base + i + s];
+                    v[base + i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, c));
+                    v[base + i + s] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(a, c));
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < vecs_per_block; i++) {
+            v[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v[i], vsc));
+        }
+    }
+}
+
+static __attribute__((always_inline)) inline void fitq_apply_sign_bits(
+    const float *src,
+    float *dst,
+    const uint32_t * __restrict sign_words,
+    uint32_t bit_off,
+    uint32_t n
+) {
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t bi = bit_off + i;
+        uint32_t neg = (sign_words[bi >> 5] >> (bi & 31u)) & 1u;
+        uint32_t bits;
+        __builtin_memcpy(&bits, &src[i], 4);
+        bits ^= (neg << 31);
+        __builtin_memcpy(&dst[i], &bits, 4);
+    }
+}
+
+static inline float fitq_inv_sqrt_pow2(uint32_t block) {
+    switch (block) {
+        case 1u: return 1.0f;
+        case 2u: return 0.7071067811865476f;
+        case 4u: return 0.5f;
+        case 8u: return 0.3535533905932738f;
+        case 16u: return 0.25f;
+        case 32u: return 0.1767766952966369f;
+        case 64u: return 0.125f;
+        case 128u: return 0.08838834764831845f;
+        case 256u: return 0.0625f;
+        case 512u: return 0.04419417382415922f;
+        case 1024u: return 0.03125f;
+        case 2048u: return 0.02209708691207961f;
+        default: return 1.0f;
+    }
+}
+
+static __attribute__((noinline)) void fitq_fwht_transform_f32(
+    const float *src,
+    float *dst,
+    uint32_t n,
+    uint32_t block,
+    const uint32_t * __restrict sign_words,
+    uint32_t sign_bit_off,
+    uint32_t sign_before
+) {
+    if (block <= 1u) {
+        if (src != dst) __builtin_memcpy(dst, src, (size_t)n * sizeof(float));
+        return;
+    }
+    if (sign_before) {
+        fitq_apply_sign_bits(src, dst, sign_words, sign_bit_off, n);
+    } else if (src != dst) {
+        __builtin_memcpy(dst, src, (size_t)n * sizeof(float));
+    }
+
+    float inv_sqrt = fitq_inv_sqrt_pow2(block);
+    if (block >= 128u && (n & 127u) == 0u && (((uintptr_t)dst) & 127u) == 0u) {
+        HVX_Vector *dv = (HVX_Vector *)dst;
+        uint32_t n128 = n >> 7;
+        for (uint32_t b = 0u; b < n128; b++) {
+            HVX_Vector v[4] = { dv[4u * b + 0u], dv[4u * b + 1u], dv[4u * b + 2u], dv[4u * b + 3u] };
+            fitq_fwht128_unscaled(v);
+            dv[4u * b + 0u] = v[0];
+            dv[4u * b + 1u] = v[1];
+            dv[4u * b + 2u] = v[2];
+            dv[4u * b + 3u] = v[3];
+        }
+        fitq_fwht_outer_blocks(dv, n / block, block >> 5, inv_sqrt);
+    } else {
+        for (uint32_t c0 = 0u; c0 < n; c0 += block) {
+            float *ch = dst + c0;
+            for (uint32_t h = 1u; h < block; h <<= 1) {
+                for (uint32_t base = 0u; base < block; base += 2u * h) {
+                    for (uint32_t j = 0u; j < h; j++) {
+                        float a = ch[base + j];
+                        float b = ch[base + j + h];
+                        ch[base + j] = a + b;
+                        ch[base + j + h] = a - b;
+                    }
+                }
+            }
+            for (uint32_t j = 0u; j < block; j++) {
+                ch[j] *= inv_sqrt;
+            }
+        }
+    }
+
+    if (!sign_before) {
+        fitq_apply_sign_bits(dst, dst, sign_words, sign_bit_off, n);
+    }
+}
+
+static __attribute__((noinline)) void fitq_a8_quant_blk128(
+    const HVX_Vector * __restrict src,
+    uint32_t n_blocks,
+    HVX_Vector * __restrict dst_q,
+    float * __restrict dst_scale,
+    int32_t * __restrict dst_sum
+) {
+    HVX_Vector vabs = Q6_V_vsplat_R(0x7FFFFFFF);
+    HVX_Vector v127 = Q6_V_vsplat_R(127);
+    HVX_Vector vm127 = Q6_V_vsplat_R(-127);
+    for (uint32_t b = 0u; b < n_blocks; b++) {
+        HVX_Vector v0 = src[4u * b + 0u];
+        HVX_Vector v1 = src[4u * b + 1u];
+        HVX_Vector v2 = src[4u * b + 2u];
+        HVX_Vector v3 = src[4u * b + 3u];
+        HVX_Vector m = Q6_Vw_vmax_VwVw(
+            Q6_Vw_vmax_VwVw(Q6_V_vand_VV(v0, vabs), Q6_V_vand_VV(v1, vabs)),
+            Q6_Vw_vmax_VwVw(Q6_V_vand_VV(v2, vabs), Q6_V_vand_VV(v3, vabs))
+        );
+        m = Q6_Vw_vmax_VwVw(m, Q6_V_vror_VR(m, 64));
+        m = Q6_Vw_vmax_VwVw(m, Q6_V_vror_VR(m, 32));
+        m = Q6_Vw_vmax_VwVw(m, Q6_V_vror_VR(m, 16));
+        m = Q6_Vw_vmax_VwVw(m, Q6_V_vror_VR(m, 8));
+        m = Q6_Vw_vmax_VwVw(m, Q6_V_vror_VR(m, 4));
+        int32_t amax_i = Q6_R_vextract_VR(m, 0);
+        float amax;
+        __builtin_memcpy(&amax, &amax_i, 4);
+        if (amax < 1e-8f) amax = 1e-8f;
+        float s_inv = 127.0f / amax;
+        float sc = amax / 127.0f;
+        dst_scale[b] = sc;
+        HVX_Vector vs = hvx_splat_f32(s_inv);
+        HVX_Vector vmag = hvx_splat_f32(12582912.0f);
+        HVX_Vector q0 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v0, vs), vmag)), vmag)));
+        HVX_Vector q1 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v1, vs), vmag)), vmag)));
+        HVX_Vector q2 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v2, vs), vmag)), vmag)));
+        HVX_Vector q3 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
+            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v3, vs), vmag)), vmag)));
+        q0 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(q0, v127), vm127);
+        q1 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(q1, v127), vm127);
+        q2 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(q2, v127), vm127);
+        q3 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(q3, v127), vm127);
+        HVX_Vector sm = Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(q0, q1), Q6_Vw_vadd_VwVw(q2, q3));
+        sm = Q6_Vw_vadd_VwVw(sm, Q6_V_vror_VR(sm, 64));
+        sm = Q6_Vw_vadd_VwVw(sm, Q6_V_vror_VR(sm, 32));
+        sm = Q6_Vw_vadd_VwVw(sm, Q6_V_vror_VR(sm, 16));
+        sm = Q6_Vw_vadd_VwVw(sm, Q6_V_vror_VR(sm, 8));
+        sm = Q6_Vw_vadd_VwVw(sm, Q6_V_vror_VR(sm, 4));
+        dst_sum[b] = Q6_R_vextract_VR(sm, 0);
+        HVX_Vector h01 = Q6_Vh_vpacke_VwVw(q1, q0);
+        HVX_Vector h23 = Q6_Vh_vpacke_VwVw(q3, q2);
+        dst_q[b] = Q6_Vb_vpacke_VhVh(h23, h01);
+    }
+}
+
+static uint32_t fitq_a8_block_size(uint32_t k) {
+    uint32_t low = k & (~k + 1u);
+    return (low < 128u) ? low : 128u;
+}
+
+static __attribute__((noinline)) void fitq_a8_quant_generic(
+    const float * __restrict src,
+    uint32_t k,
+    int8_t * __restrict dst_q,
+    float * __restrict dst_scale,
+    int32_t * __restrict dst_sum
+) {
+    uint32_t b_sz = fitq_a8_block_size(k);
+    if (b_sz == 128u && (k & 127u) == 0u && ((((uintptr_t)src | (uintptr_t)dst_q)) & 127u) == 0u) {
+        fitq_a8_quant_blk128((const HVX_Vector *)src, k >> 7, (HVX_Vector *)dst_q, dst_scale, dst_sum);
+        return;
+    }
+    uint32_t n_blocks = k / b_sz;
+    for (uint32_t b = 0u; b < n_blocks; b++) {
+        const float *sl = src + (size_t)b * b_sz;
+        float amax = 1e-8f;
+        for (uint32_t i = 0u; i < b_sz; i++) {
+            float av = sl[i] < 0.0f ? -sl[i] : sl[i];
+            if (av > amax) amax = av;
+        }
+        float s_inv = 127.0f / amax;
+        dst_scale[b] = amax / 127.0f;
+        int32_t acc = 0;
+        for (uint32_t i = 0u; i < b_sz; i++) {
+            float x = sl[i] * s_inv;
+            volatile float mag = 12582912.0f;
+            volatile float added = x + mag;
+            float rounded = added - mag;
+            int32_t qi = (int32_t)rounded;
+            if (qi > 127) qi = 127;
+            if (qi < -127) qi = -127;
+            dst_q[(size_t)b * b_sz + i] = (int8_t)qi;
+            acc += qi;
+        }
+        dst_sum[b] = acc;
+    }
+}
+
+static __attribute__((noinline)) void fitq_decode_tile_q_scalar(
+    uint32_t code_id,
+    const uint32_t * __restrict words,
+    uint8_t * __restrict out_q,
+    uint32_t * __restrict fw_tmp
+) {
+    const fitq_code_meta_t *cm = &g_fitq_codes[code_id];
+    uint32_t vec_len = cm->vec_len;
+    uint32_t n_steps = 256u / vec_len;
+    uint32_t ks_c = cm->ks_c;
+    uint32_t win_l = cm->window_l;
+    uint32_t f_bits = cm->f_bits;
+    uint32_t wc = (n_steps * ks_c + 31u) >> 5;
+    uint32_t total_bits = n_steps * ks_c;
+
+    if (f_bits == 0u) {
+        for (uint32_t s = 0u; s < n_steps; s++) fw_tmp[s] = 0u;
+    } else {
+        const uint32_t *pw = words + wc;
+        if (f_bits == 1u) {
+            uint32_t ng = n_steps >> 3;
+            for (uint32_t g = 0u; g < ng; g++) {
+                uint32_t u = pw[g];
+                for (uint32_t s = 0u; s < 8u; s++) fw_tmp[8u * g + s] = (u >> s) & 0x01010101u;
+            }
+            if ((n_steps & 7u) == 4u) {
+                uint32_t u = pw[ng];
+                for (uint32_t s = 0u; s < 4u; s++) fw_tmp[8u * ng + s] = (u >> s) & 0x01010101u;
+            }
+        } else if (f_bits == 2u) {
+            uint32_t ng = n_steps >> 2;
+            for (uint32_t g = 0u; g < ng; g++) {
+                uint32_t u = pw[g];
+                for (uint32_t s = 0u; s < 4u; s++) fw_tmp[4u * g + s] = (u >> (2u * s)) & 0x03030303u;
+            }
+        } else if (f_bits == 3u) {
+            uint32_t ng = n_steps >> 3;
+            for (uint32_t g = 0u; g < ng; g++) {
+                uint32_t u0 = pw[3u * g + 0u];
+                uint32_t u1 = pw[3u * g + 1u];
+                uint32_t u2 = pw[3u * g + 2u];
+                fw_tmp[8u * g + 0u] = u0 & 0x07070707u;
+                fw_tmp[8u * g + 1u] = (u0 >> 3) & 0x07070707u;
+                fw_tmp[8u * g + 2u] = u1 & 0x07070707u;
+                fw_tmp[8u * g + 3u] = (u1 >> 3) & 0x07070707u;
+                fw_tmp[8u * g + 4u] = u2 & 0x07070707u;
+                fw_tmp[8u * g + 5u] = (u2 >> 3) & 0x07070707u;
+                fw_tmp[8u * g + 6u] = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+                fw_tmp[8u * g + 7u] = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+            }
+            if ((n_steps & 7u) == 4u) {
+                uint32_t u0 = pw[3u * ng + 0u];
+                uint32_t u1 = pw[3u * ng + 1u];
+                fw_tmp[8u * ng + 0u] = u0 & 0x07070707u;
+                fw_tmp[8u * ng + 1u] = (u0 >> 3) & 0x07070707u;
+                fw_tmp[8u * ng + 2u] = u1 & 0x07070707u;
+                fw_tmp[8u * ng + 3u] = (u1 >> 3) & 0x07070707u;
+            }
+        } else {
+            uint32_t ng = n_steps >> 1;
+            for (uint32_t g = 0u; g < ng; g++) {
+                uint32_t u = pw[g];
+                fw_tmp[2u * g + 0u] = u & 0x0F0F0F0Fu;
+                fw_tmp[2u * g + 1u] = (u >> 4) & 0x0F0F0F0Fu;
+            }
+        }
+    }
+
+    uint32_t nq = vec_len >> 2;
+    uint32_t fam = cm->family;
+    uint32_t sc = cm->sc;
+    uint32_t delta = cm->delta;
+    uint32_t mask_l = (win_l == 32u) ? 0xFFFFFFFFu : ((1u << win_l) - 1u);
+    for (uint32_t t = 0u; t < n_steps; t++) {
+        uint32_t end_bit = (t + 1u) * ks_c;
+        uint32_t w_idx = (end_bit - 1u) >> 5;
+        uint32_t prev_idx = (w_idx == 0u) ? (wc - 1u) : (w_idx - 1u);
+        uint32_t sh = (32u - (end_bit & 31u)) & 31u;
+        uint32_t st;
+        if (sh == 0u) {
+            st = words[w_idx];
+        } else if (total_bits >= 32u) {
+            st = (words[prev_idx] << (32u - sh)) | (words[w_idx] >> sh);
+        } else {
+            st = 0u;
+        }
+        st &= mask_l;
+        uint32_t ph = t & 3u;
+        uint32_t a = st * g_fitq_k0_u32[ph];
+        uint32_t b = st * g_fitq_k1_u32[ph];
+        uint32_t fw = fw_tmp[t];
+        for (uint32_t q = 0u; q < nq; q++) {
+            uint32_t cw;
+            if (fam == 0u) {
+                cw = (a >> (2u * q)) & 0x03030303u;
+            } else if (fam == 1u) {
+                uint32_t s = a - ((a >> 1) & 0x55555555u);
+                cw = (s >> (2u * q)) & 0x03030303u;
+            } else if (fam == 2u) {
+                cw = (q == 0u ? a : (a >> 4)) & 0x0F0F0F0Fu;
+            } else if (fam == 3u) {
+                uint32_t x = (q == 0u) ? a : b;
+                cw = x - 15u * ((x >> 4) & 0x0F0F0F0Fu);
+            } else if (fam == 4u) {
+                cw = (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (b & 0x0F0F0F0Fu);
+            } else {
+                cw = (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (b - 15u * ((b >> 4) & 0x0F0F0F0Fu));
+            }
+            for (uint32_t e = 0u; e < 4u; e++) {
+                uint32_t cv = (cw >> (8u * e)) & 0xFFu;
+                uint32_t fv = f_bits ? ((fw >> (8u * e)) & 0xFFu) : 0u;
+                out_q[t * vec_len + 4u * q + e] = (uint8_t)(sc * cv + delta * fv);
+            }
+        }
+    }
+}
+
+typedef struct {
+    float    *gu_out;
+    float    *x_rot;
+    float    *dn_rot;
+    int8_t   *a8_q;
+    float    *a8_sc;
+    int32_t  *a8_sum;
+    HVX_Vector *acc;
+    HVX_Vector *y_acc;
+    HVX_Vector *y_lin;
+    uint32_t *fw_tmp;
+    uint32_t *tile_words;
+    uint8_t  *tile_q;
+    float    *tmp_rot;
+} fitq_thr_ws_t;
+
+#define FITQ_THR_WS_BYTES (64u * 1024u)
+_Static_assert((size_t)MAX_WORKERS * FITQ_THR_WS_BYTES <= 256u * 1024u, "FITQ thread workspace exceeds 256 KB");
+_Static_assert(256u * 1024u + 4096u <= sizeof(g_l2_scratch), "FITQ scratch exceeds g_l2_scratch");
+
+static inline void fitq_bind_thr_ws(uint32_t tid, fitq_thr_ws_t *ws) {
+    uint8_t *base = g_l2_scratch + (size_t)tid * FITQ_THR_WS_BYTES;
+    ws->gu_out     = (float *)(base + 0u);
+    ws->x_rot      = (float *)(base + 16384u);
+    ws->dn_rot     = (float *)(base + 24576u);
+    ws->a8_q       = (int8_t *)(base + 32768u);
+    ws->a8_sc      = (float *)(base + 34816u);
+    ws->a8_sum     = (int32_t *)(base + 34944u);
+    ws->acc        = (HVX_Vector *)(base + 36864u);
+    ws->y_acc      = (HVX_Vector *)(base + 38912u);
+    ws->y_lin      = (HVX_Vector *)(base + 40960u);
+    ws->fw_tmp     = (uint32_t *)(base + 43008u);
+    ws->tile_words = (uint32_t *)(base + 43264u);
+    ws->tile_q     = base + 43520u;
+    ws->tmp_rot    = (float *)(base + 44032u);
+}
+
+static __attribute__((noinline)) void fitq_matvec_group_general(
+    uint32_t code_id,
+    uint32_t rows,
+    uint32_t cols,
+    const uint32_t * __restrict streams_hvx,
+    const float * __restrict s_row,
+    float unit,
+    const float * __restrict x_rot,
+    uint32_t use_a8,
+    const int8_t * __restrict a8_q,
+    const float * __restrict a8_sc,
+    float sc_sum_a,
+    float * __restrict out,
+    fitq_thr_ws_t *ws
+) {
+    uint32_t b_a8 = fitq_a8_block_size(cols);
+    uint32_t n_blocks = cols / b_a8;
+    if (code_id == FITQ_PLAIN8_CODE_ID) {
+        const uint8_t *u8 = (const uint8_t *)streams_hvx;
+        float centre = 128.0f;
+        if (use_a8) {
+            for (uint32_t r = 0u; r < rows; r++) {
+                const uint8_t *rb = u8 + (size_t)r * cols;
+                float acc_f = 0.0f;
+                for (uint32_t blk = 0u; blk < n_blocks; blk++) {
+                    uint32_t c0 = blk * b_a8;
+                    int32_t d = 0;
+                    for (uint32_t c = 0u; c < b_a8; c++) {
+                        d += (int32_t)rb[c0 + c] * (int32_t)a8_q[c0 + c];
+                    }
+                    acc_f += a8_sc[blk] * (float)d;
+                }
+                out[r] = s_row[r] * (acc_f - centre * sc_sum_a);
+            }
+        } else {
+            for (uint32_t r = 0u; r < rows; r++) {
+                const uint8_t *rb = u8 + (size_t)r * cols;
+                float sum = 0.0f;
+                for (uint32_t c = 0u; c < cols; c++) {
+                    sum += ((float)rb[c] - centre) * x_rot[c];
+                }
+                out[r] = s_row[r] * sum;
+            }
+        }
+        return;
+    }
+
+    const fitq_code_meta_t *cm = &g_fitq_codes[code_id];
+    uint32_t nt_n = rows >> 4;
+    uint32_t nt_k = cols >> 4;
+    uint32_t w_words = cm->words_per_tile;
+    uint32_t n_grp = (nt_n + 31u) >> 5;
+    float centre = cm->centre;
+
+    for (uint32_t grp = 0u; grp < n_grp; grp++) {
+        uint32_t t0 = grp << 5;
+        uint32_t g_tiles = (nt_n - t0 < 32u) ? (nt_n - t0) : 32u;
+        size_t grp_word_off = (size_t)t0 * nt_k * w_words;
+        for (uint32_t lane = 0u; lane < g_tiles; lane++) {
+            float row_acc[16];
+            for (uint32_t tr = 0u; tr < 16u; tr++) row_acc[tr] = 0.0f;
+            uint32_t prev_blk = 0xFFFFFFFFu;
+            int32_t row_blk_i32[16];
+            for (uint32_t tr = 0u; tr < 16u; tr++) row_blk_i32[tr] = 0;
+
+            for (uint32_t kt = 0u; kt < nt_k; kt++) {
+                uint32_t c0 = kt << 4;
+                uint32_t blk = c0 / b_a8;
+                if (use_a8 && blk != prev_blk) {
+                    if (prev_blk != 0xFFFFFFFFu) {
+                        float sc = a8_sc[prev_blk];
+                        for (uint32_t tr = 0u; tr < 16u; tr++) {
+                            row_acc[tr] += sc * (float)row_blk_i32[tr];
+                            row_blk_i32[tr] = 0;
+                        }
+                    }
+                    prev_blk = blk;
+                }
+                for (uint32_t w = 0u; w < w_words; w++) {
+                    ws->tile_words[w] = streams_hvx[grp_word_off + ((size_t)kt * w_words + w) * g_tiles + lane];
+                }
+                fitq_decode_tile_q_scalar(code_id, ws->tile_words, ws->tile_q, ws->fw_tmp);
+                if (use_a8) {
+                    for (uint32_t tr = 0u; tr < 16u; tr++) {
+                        const uint8_t *qr = ws->tile_q + tr * 16u;
+                        const int8_t *xr = a8_q + c0;
+                        int32_t d = 0;
+                        for (uint32_t tc = 0u; tc < 16u; tc++) {
+                            d += (int32_t)qr[tc] * (int32_t)xr[tc];
+                        }
+                        row_blk_i32[tr] += d;
+                    }
+                } else {
+                    for (uint32_t tr = 0u; tr < 16u; tr++) {
+                        const uint8_t *qr = ws->tile_q + tr * 16u;
+                        const float *xr = x_rot + c0;
+                        float s = 0.0f;
+                        for (uint32_t tc = 0u; tc < 16u; tc++) {
+                            s += ((float)qr[tc] - centre) * xr[tc];
+                        }
+                        row_acc[tr] += s;
+                    }
+                }
+            }
+            if (use_a8 && prev_blk != 0xFFFFFFFFu) {
+                float sc = a8_sc[prev_blk];
+                for (uint32_t tr = 0u; tr < 16u; tr++) {
+                    row_acc[tr] += sc * (float)row_blk_i32[tr];
+                }
+            }
+            uint32_t rg_base = (t0 + lane) << 4;
+            if (use_a8) {
+                float cdot = centre * sc_sum_a;
+                for (uint32_t tr = 0u; tr < 16u; tr++) {
+                    uint32_t rg = rg_base + tr;
+                    out[rg] = s_row[rg] * unit * (row_acc[tr] - cdot);
+                }
+            } else {
+                for (uint32_t tr = 0u; tr < 16u; tr++) {
+                    uint32_t rg = rg_base + tr;
+                    out[rg] = s_row[rg] * unit * row_acc[tr];
+                }
+            }
+        }
+    }
+}
+
+static __attribute__((noinline)) void fitq_matvec_hvx_a8_ws(
+    uint32_t code_id,
+    uint32_t rows,
+    uint32_t cols,
+    const uint32_t * __restrict streams_hvx,
+    const float * __restrict s_row,
+    float unit,
+    const float * __restrict x_rot,
+    uint32_t use_a8,
+    const int8_t * __restrict pre_a8_q,
+    const float * __restrict pre_a8_sc,
+    const int32_t * __restrict pre_a8_sum,
+    float * __restrict out,
+    fitq_thr_ws_t *ws
+) {
+    uint32_t b_a8 = fitq_a8_block_size(cols);
+    uint32_t n_blocks = cols / b_a8;
+    const int8_t *a8_q = pre_a8_q;
+    const float *a8_sc = pre_a8_sc;
+    const int32_t *a8_sum = pre_a8_sum;
+    float sc_sum_a = 0.0f;
+
+    if (use_a8) {
+        if (!a8_q) {
+            fitq_a8_quant_generic(x_rot, cols, ws->a8_q, ws->a8_sc, ws->a8_sum);
+            a8_q = ws->a8_q;
+            a8_sc = ws->a8_sc;
+            a8_sum = ws->a8_sum;
+        }
+        for (uint32_t b = 0u; b < n_blocks; b++) {
+            sc_sum_a += a8_sc[b] * (float)a8_sum[b];
+        }
+    }
+
+    uint32_t nt_n = rows >> 4;
+    uint32_t aligned_ok = (((uintptr_t)streams_hvx | (uintptr_t)s_row) & 127u) == 0u;
+    if (code_id <= 6u && use_a8 && (cols & 127u) == 0u && (nt_n & 31u) == 0u && aligned_ok) {
+        const fitq_code_meta_t *cm = &g_fitq_codes[code_id];
+        uint32_t w_words = cm->words_per_tile;
+        uint32_t nt_k = cols >> 4;
+        uint32_t n_grp = nt_n >> 5;
+        uint32_t n_a8 = cols >> 7;
+        const uint32_t *xw = (const uint32_t *)a8_q;
+        HVX_Vector v_zero = Q6_V_vzero();
+        float cdot = cm->centre * sc_sum_a;
+
+        for (uint32_t grp = 0u; grp < n_grp; grp++) {
+            const HVX_Vector *grp_st = (const HVX_Vector *)(streams_hvx + (size_t)grp * 32u * nt_k * w_words);
+            for (uint32_t i = 0u; i < 16u; i++) ws->y_acc[i] = v_zero;
+
+            for (uint32_t b = 0u; b < n_a8; b++) {
+                for (uint32_t i = 0u; i < 16u; i++) ws->acc[i] = v_zero;
+                const HVX_Vector *bst = grp_st + (size_t)b * 8u * w_words;
+                const uint32_t *bx = xw + (size_t)b * 32u;
+                switch (code_id) {
+                    case 0u: fitq_fq0p5_dot_blk(bst, bx, 8u, ws->acc); break;
+                    case 1u: fitq_fq0p75_dot_blk(bst, bx, 8u, ws->acc); break;
+                    case 2u: fitq_fq1_dot_blk(bst, bx, 8u, ws->acc); break;
+                    case 3u: fitq_fq1p25_dot_blk(bst, bx, 8u, ws->acc); break;
+                    case 4u: fitq_fq1p5_dot_blk(bst, bx, 8u, ws->acc); break;
+                    case 5u: fitq_fq1p75_dot_blk(bst, bx, 8u, ws->acc); break;
+                    default: fitq_fq2_dot_blk(bst, bx, 8u, ws->acc); break;
+                }
+                fitq_block_epilogue(ws->acc, a8_sc[b], 16u, ws->y_acc);
+            }
+
+            const float *af = (const float *)ws->y_acc;
+            float *lf = (float *)ws->y_lin;
+            for (uint32_t t = 0u; t < 32u; t++) {
+                for (uint32_t r = 0u; r < 16u; r++) {
+                    lf[t * 16u + r] = af[r * 32u + t];
+                }
+            }
+            const HVX_Vector *sr_v = (const HVX_Vector *)(s_row + (size_t)grp * 512u);
+            if ((((uintptr_t)(out + (size_t)grp * 512u)) & 127u) == 0u) {
+                fitq_row_epilogue(ws->y_lin, sr_v, unit, cdot, 16u, (HVX_Vector *)(out + (size_t)grp * 512u));
+            } else {
+                fitq_row_epilogue(ws->y_lin, sr_v, unit, cdot, 16u, ws->y_acc);
+                __builtin_memcpy(out + (size_t)grp * 512u, ws->y_acc, 512u * sizeof(float));
+            }
+        }
+        return;
+    }
+
+    fitq_matvec_group_general(
+        code_id, rows, cols, streams_hvx, s_row, unit, x_rot, use_a8, a8_q, a8_sc, sc_sum_a, out, ws
+    );
+}
+
+static __attribute__((noinline)) void fitq_run_expert_blob(
+    const uint8_t * __restrict rec,
+    const float * __restrict x_in,
+    const int8_t * __restrict shared_gu_q,
+    const float * __restrict shared_gu_sc,
+    const int32_t * __restrict shared_gu_sum,
+    float * __restrict out,
+    fitq_thr_ws_t *ws
+) {
+    const fitq_expert_hdr_t *hdr = (const fitq_expert_hdr_t *)rec;
+    const uint32_t *words = (const uint32_t *)rec;
+    uint32_t hs = hdr->hs;
+    uint32_t inter = hdr->inter;
+    uint32_t gu_n = 2u * inter;
+
+    const uint32_t *gu_streams = words + hdr->gu_streams_off_w;
+    const float *gu_srow = (const float *)(words + hdr->gu_srow_off_w);
+    const uint32_t *gu_in_signs = (hdr->gu_rot_in > 1u) ? (words + hdr->gu_in_signs_off_w) : NULL;
+    const uint32_t *gu_out_signs = (hdr->gu_rot_out > 1u) ? (words + hdr->gu_out_signs_off_w) : NULL;
+
+    const uint32_t *dn_streams = words + hdr->dn_streams_off_w;
+    const float *dn_srow = (const float *)(words + hdr->dn_srow_off_w);
+    const uint32_t *dn_in_signs = (hdr->dn_rot_in > 1u) ? (words + hdr->dn_in_signs_off_w) : NULL;
+    const uint32_t *dn_out_signs = (hdr->dn_rot_out > 1u) ? (words + hdr->dn_out_signs_off_w) : NULL;
+
+    uint32_t gu_use_a8 = hdr->gu_rot_in > 1u ? 1u : 0u;
+    if (shared_gu_q && gu_use_a8) {
+        fitq_matvec_hvx_a8_ws(
+            hdr->gu_code_id, gu_n, hs, gu_streams, gu_srow,
+            fitq_f32_from_bits(hdr->gu_unit_bits),
+            NULL, 1u, shared_gu_q, shared_gu_sc, shared_gu_sum,
+            ws->gu_out, ws
+        );
+    } else {
+        fitq_fwht_transform_f32(x_in, ws->x_rot, hs, hdr->gu_rot_in, gu_in_signs, 0u, 1u);
+        fitq_matvec_hvx_a8_ws(
+            hdr->gu_code_id, gu_n, hs, gu_streams, gu_srow,
+            fitq_f32_from_bits(hdr->gu_unit_bits),
+            ws->x_rot, gu_use_a8, NULL, NULL, NULL,
+            ws->gu_out, ws
+        );
+    }
+
+    if (hdr->gu_rot_out > 1u) {
+        fitq_fwht_transform_f32(ws->gu_out, ws->gu_out, inter, hdr->gu_rot_out, gu_out_signs, 0u, 0u);
+        fitq_fwht_transform_f32(ws->gu_out + inter, ws->gu_out + inter, inter, hdr->gu_rot_out, gu_out_signs, inter, 0u);
+    }
+
+    uint32_t inter_v = inter >> 5;
+    if ((inter & 31u) == 0u && (((uintptr_t)ws->gu_out) & 127u) == 0u) {
+        HVX_Vector *gv = (HVX_Vector *)ws->gu_out;
+        const HVX_Vector *uv = (const HVX_Vector *)(ws->gu_out + inter);
+        for (uint32_t v = 0u; v < inter_v; v++) {
+            gv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(gv[v]), uv[v]));
+        }
+    } else {
+        for (uint32_t i = 0u; i < inter; i++) {
+            float g = ws->gu_out[i];
+            ws->gu_out[i] = dsp_silu_fast(g) * ws->gu_out[inter + i];
+        }
+    }
+
+    uint32_t dn_use_a8 = hdr->dn_rot_in > 1u ? 1u : 0u;
+    fitq_fwht_transform_f32(ws->gu_out, ws->dn_rot, inter, hdr->dn_rot_in, dn_in_signs, 0u, 1u);
+    fitq_matvec_hvx_a8_ws(
+        hdr->dn_code_id, hs, inter, dn_streams, dn_srow,
+        fitq_f32_from_bits(hdr->dn_unit_bits),
+        ws->dn_rot, dn_use_a8, NULL, NULL, NULL,
+        out, ws
+    );
+    if (hdr->dn_rot_out > 1u) {
+        fitq_fwht_transform_f32(out, out, hs, hdr->dn_rot_out, dn_out_signs, 0u, 0u);
+    }
+}
+
+static inline size_t fitq_a8_tok_stride(uint32_t hs) {
+    size_t q_b = (hs + 127u) & ~((size_t)127u);
+    size_t n_blk = hs >> 7;
+    if (n_blk == 0u) n_blk = 1u;
+    size_t meta_b = (n_blk * 8u + 127u) & ~((size_t)127u);
+    return q_b + meta_b;
+}
+
+static inline uint32_t fitq_shared_gu_check_single(const q2k_experts_job_t *jb) {
+    if (jb->top_k == 0u) return 0u;
+    const uint8_t *r0 = (const uint8_t *)(uintptr_t)jb->exp_dsp_va[0];
+    if (!r0) return 0u;
+    const fitq_expert_hdr_t *h0 = (const fitq_expert_hdr_t *)r0;
+    if (h0->gu_rot_in <= 1u || (h0->hs & 127u) != 0u) return 0u;
+    uint32_t sw = (h0->hs + 31u) >> 5;
+    const uint32_t *s0 = ((const uint32_t *)r0) + h0->gu_in_signs_off_w;
+    for (uint32_t k = 1u; k < jb->top_k; k++) {
+        const uint8_t *rk = (const uint8_t *)(uintptr_t)jb->exp_dsp_va[k];
+        if (!rk) return 0u;
+        const fitq_expert_hdr_t *hk = (const fitq_expert_hdr_t *)rk;
+        if (hk->gu_rot_in != h0->gu_rot_in || hk->hs != h0->hs) return 0u;
+        const uint32_t *sk = ((const uint32_t *)rk) + hk->gu_in_signs_off_w;
+        if (__builtin_memcmp(s0, sk, (size_t)sw * 4u) != 0) return 0u;
+    }
+    return 1u;
+}
+
+#define FITQ_SHARED_GU_OFF (256u * 1024u)
+
+static __attribute__((noinline)) void run_fitq_experts_slice(uint32_t tid) {
+    q2k_experts_job_t *jb = &g_ctx.q2k_job;
+    uint32_t top_k = jb->top_k;
+    if (top_k == 0u) return;
+    fitq_thr_ws_t ws;
+    fitq_bind_thr_ws(tid, &ws);
+
+    const int8_t *sh_q = NULL;
+    const float *sh_sc = NULL;
+    const int32_t *sh_sum = NULL;
+    if (jb->up_is_q4k != 0u) {
+        uint8_t *sh_base = g_l2_scratch + FITQ_SHARED_GU_OFF;
+        sh_q   = (const int8_t *)(sh_base + 0u);
+        sh_sc  = (const float *)(sh_base + 2048u);
+        sh_sum = (const int32_t *)(sh_base + 2176u);
+    }
+
+    for (;;) {
+        uint32_t k = __atomic_fetch_add(&g_ctx.q2g_batch_job.next_group, 1u, __ATOMIC_RELAXED);
+        if (k >= top_k) break;
+        const uint8_t *rec = (const uint8_t *)(uintptr_t)jb->exp_dsp_va[k];
+        uint32_t slot = jb->exp_slot[k];
+        jb->exp_w_base[slot] = jb->top_w[k];
+        fitq_run_expert_blob(
+            rec, g_q4_mixed_in, sh_q, sh_sc, sh_sum,
+            jb->exp_out_base + (size_t)slot * jb->hs, &ws
+        );
+    }
+}
+
+static __attribute__((noinline)) void run_fitq_experts_batch_slice(uint32_t tid) {
+    q2g_experts_batch_job_t *jb = &g_ctx.q2g_batch_job;
+    uint32_t n_groups = jb->n_groups;
+    uint32_t batch = jb->batch;
+    uint32_t top_k = jb->top_k;
+    uint32_t hs = jb->hs;
+    uint32_t shared_gu = jb->is_g64;
+    size_t a8_stride = fitq_a8_tok_stride(hs);
+    size_t q_b = (hs + 127u) & ~((size_t)127u);
+    uint32_t n_blk = hs >> 7;
+    if (n_blk == 0u) n_blk = 1u;
+
+    fitq_thr_ws_t ws;
+    fitq_bind_thr_ws(tid, &ws);
+
+    for (;;) {
+        uint32_t g = __atomic_fetch_add(&jb->next_group, 1u, __ATOMIC_RELAXED);
+        if (g >= n_groups) break;
+        const qwen4_exp_group_t *grp = &jb->groups[g];
+        uint32_t m_tot = grp->n_toks;
+        if (m_tot == 0u || m_tot > batch || grp->exp_dsp_va == 0u) continue;
+        const uint8_t *rec = (const uint8_t *)(uintptr_t)grp->exp_dsp_va;
+
+        for (uint32_t j = 0u; j < m_tot; j++) {
+            uint32_t tok = (uint32_t)grp->tok_idx[j];
+            uint32_t tk  = (uint32_t)grp->tok_k[j];
+            float *d_out = jb->exp_out_b + ((size_t)tok * top_k + tk) * hs;
+            jb->exp_w_b[(size_t)tok * 16u + tk] = grp->tok_w[j];
+            if (shared_gu && jb->q2g_table) {
+                const uint8_t *aslot = jb->q2g_table + (size_t)tok * a8_stride;
+                fitq_run_expert_blob(
+                    rec, NULL,
+                    (const int8_t *)aslot,
+                    (const float *)(aslot + q_b),
+                    (const int32_t *)(aslot + q_b + n_blk * 4u),
+                    d_out, &ws
+                );
+            } else {
+                const float *xin = ((const float *)jb->q3g_table) + (size_t)tok * hs;
+                fitq_run_expert_blob(rec, xin, NULL, NULL, NULL, d_out, &ws);
+            }
+        }
+    }
+}

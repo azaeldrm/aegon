@@ -128,8 +128,10 @@ impl ExpertFormatLayout {
 pub(crate) struct ExpertNames {
     pub has_experts: bool,
     pub is_aegon: bool,
+    pub is_fitq: bool,
     pub exps_had: u32,
     pub expert_dtypes: Vec<ExpertDType>,
+    pub fitq_payload_bytes: Vec<usize>,
     pub dtype_mask: u8,
     pub gate: String,
     pub up: String,
@@ -147,8 +149,10 @@ impl ExpertNames {
         Self {
             has_experts: false,
             is_aegon: false,
+            is_fitq: false,
             exps_had: 0,
             expert_dtypes: Vec::new(),
+            fitq_payload_bytes: Vec::new(),
             dtype_mask: 0,
             gate: String::new(),
             up: String::new(),
@@ -173,9 +177,37 @@ impl ExpertNames {
         Self {
             has_experts: true,
             is_aegon: true,
+            is_fitq: false,
             exps_had,
             expert_dtypes,
+            fitq_payload_bytes: Vec::new(),
             dtype_mask,
+            gate,
+            up,
+            down,
+            gate_ty: GgmlType::Q2K,
+            up_ty: GgmlType::Q2K,
+            down_ty: GgmlType::Q2K,
+            gate_bytes: 0,
+            up_bytes: 0,
+            down_bytes: 0,
+        }
+    }
+
+    pub(crate) fn fitq(
+        fitq_payload_bytes: Vec<usize>,
+        gate: String,
+        up: String,
+        down: String,
+    ) -> Self {
+        Self {
+            has_experts: true,
+            is_aegon: false,
+            is_fitq: true,
+            exps_had: 0,
+            expert_dtypes: Vec::new(),
+            fitq_payload_bytes,
+            dtype_mask: 0,
             gate,
             up,
             down,
@@ -191,6 +223,16 @@ impl ExpertNames {
     #[inline]
     pub(crate) fn is_aegon(&self) -> bool {
         self.has_experts && self.is_aegon
+    }
+
+    #[inline]
+    pub(crate) fn is_fitq(&self) -> bool {
+        self.has_experts && self.is_fitq
+    }
+
+    #[inline]
+    pub(crate) fn is_packed_aegon(&self) -> bool {
+        self.is_aegon() || self.is_fitq()
     }
 
     #[inline]
@@ -353,6 +395,7 @@ pub(crate) struct VkExpertCache {
     pub(crate) ram_tier: Option<Arc<MoeRamTier>>,
     dtype_record_bytes: [usize; 4],
     layer_expert_dtypes: Vec<Vec<ExpertDType>>,
+    layer_fitq_payload_bytes: Vec<Vec<usize>>,
     layer_gguf_payload_bytes: Vec<usize>,
     pub(crate) prefetch_pool: Option<PrefetchPool>,
     pub(crate) prefetch_staging: VkBuf,
@@ -768,6 +811,10 @@ impl VkExpertCache {
             .iter()
             .map(|en| en.expert_dtypes.clone())
             .collect();
+        let layer_fitq_payload_bytes: Vec<Vec<usize>> = expert_names
+            .iter()
+            .map(|en| en.fitq_payload_bytes.clone())
+            .collect();
         let layer_gguf_payload_bytes: Vec<usize> = expert_names
             .iter()
             .map(|en| en.gate_bytes + en.up_bytes + en.down_bytes)
@@ -841,6 +888,7 @@ impl VkExpertCache {
             ram_tier,
             dtype_record_bytes,
             layer_expert_dtypes,
+            layer_fitq_payload_bytes,
             layer_gguf_payload_bytes,
             prefetch_pool,
             prefetch_staging,
@@ -863,6 +911,11 @@ impl VkExpertCache {
     #[inline]
     pub(crate) fn payload_len_for_key(&self, key: ExpertKey) -> usize {
         let l = key.layer as usize;
+        if let Some(lens) = self.layer_fitq_payload_bytes.get(l)
+            && let Some(&len) = lens.get(key.expert as usize)
+        {
+            return len;
+        }
         if let Some(dts) = self.layer_expert_dtypes.get(l)
             && let Some(&dt) = dts.get(key.expert as usize)
         {
@@ -1062,7 +1115,11 @@ impl VkExpertCache {
         layer: usize,
         eid: usize,
     ) -> Result<AegonExpertLocation, String> {
-        weights.aegon_expert_location(layer, eid)
+        if weights.has_fitq_experts(layer) {
+            weights.fitq_expert_location(layer, eid)
+        } else {
+            weights.aegon_expert_location(layer, eid)
+        }
     }
 
     #[inline]
@@ -1123,7 +1180,20 @@ impl VkExpertCache {
         en: &ExpertNames,
         eid: usize,
     ) -> Result<ExpertSrc, String> {
-        if en.is_aegon() {
+        if en.is_fitq() {
+            let blob = weights.fitq_expert_bytes(layer, eid)?;
+            let len = blob.len();
+            Ok(ExpertSrc {
+                g_src: blob.as_ptr() as usize,
+                u_src: 0,
+                d_src: 0,
+                g_len: len,
+                u_len: 0,
+                d_len: 0,
+                total_len: len,
+                is_contiguous: true,
+            })
+        } else if en.is_aegon() {
             let blob = weights.expert_bytes(layer, eid)?;
             let len = blob.len();
             Ok(ExpertSrc {
@@ -1169,7 +1239,9 @@ impl VkExpertCache {
         en: &ExpertNames,
         eid: usize,
     ) -> Result<usize, String> {
-        if en.is_aegon() {
+        if en.is_fitq() {
+            Ok(weights.fitq_expert_location(layer, eid)?.payload_len)
+        } else if en.is_aegon() {
             Ok(weights.expert_location(layer, eid)?.2)
         } else {
             Ok(en.gate_bytes + en.up_bytes + en.down_bytes)
@@ -1511,7 +1583,7 @@ impl VkExpertCache {
         }
 
         let (src, job_len) = if let Some(ref df) = self.direct_file
-            && en.is_aegon()
+            && en.is_packed_aegon()
             && let Ok(loc) = Self::expert_aegon_loc(weights, target_layer, eid)
             && loc.aligned_4k
         {
@@ -1816,7 +1888,7 @@ impl VkExpertCache {
             if !t2_hit {
                 self.les_stats.demand_flash_reads += 1;
                 if let (Some(df), Some(pool)) = (&self.direct_file, &self.prefetch_pool)
-                    && en.is_aegon()
+                    && en.is_packed_aegon()
                     && let Ok(loc) = Self::expert_aegon_loc(weights, layer, info.eid)
                     && loc.aligned_4k
                 {
@@ -2009,7 +2081,7 @@ impl VkExpertCache {
                         }
                     }
                     let job = if self.direct_file.is_some()
-                        && en.is_aegon()
+                        && en.is_packed_aegon()
                         && let Ok(loc) = Self::expert_aegon_loc(weights, layer, eid)
                         && loc.aligned_4k
                     {
@@ -2138,7 +2210,7 @@ impl VkExpertCache {
                 }
             }
             let job = if self.direct_file.is_some()
-                && en.is_aegon()
+                && en.is_packed_aegon()
                 && let Ok(loc) = Self::expert_aegon_loc(weights, layer, eid)
                 && loc.aligned_4k
             {

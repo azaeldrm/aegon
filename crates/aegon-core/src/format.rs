@@ -44,6 +44,7 @@ pub enum DType {
     Q3G32 = 6,
     Q2G64 = 7,
     U16 = 8,
+    Fitq = 9,
 }
 
 impl DType {
@@ -58,6 +59,7 @@ impl DType {
             6 => Ok(Self::Q3G32),
             7 => Ok(Self::Q2G64),
             8 => Ok(Self::U16),
+            9 => Ok(Self::Fitq),
             _ => Err(format!("unknown DType {v}")),
         }
     }
@@ -175,6 +177,28 @@ pub fn decode_expert_map_entry(entry: u16) -> (ExpertDType, usize) {
 pub const TENSOR_FLAG_HAD_MASK: u32 = 0x0f;
 pub const TENSOR_FLAG_EXPERT_ALIGN_4K: u32 = 1 << 4;
 pub const TENSOR_FLAG_VALID_MASK: u32 = TENSOR_FLAG_HAD_MASK | TENSOR_FLAG_EXPERT_ALIGN_4K;
+
+pub const FITQ_LAYER_DIR_MAGIC: u32 = 0x4649_5444;
+pub const FITQ_LAYER_DIR_VERSION: u32 = 1;
+pub const FITQ_LAYER_DIR_HEADER_BYTES: usize = 16;
+pub const FITQ_LAYER_DIR_ENTRY_BYTES: usize = 16;
+
+pub fn encode_fitq_layer_dir(entries: &[(u64, u32, u32)]) -> Vec<u8> {
+    let raw_bytes = FITQ_LAYER_DIR_HEADER_BYTES + entries.len() * FITQ_LAYER_DIR_ENTRY_BYTES;
+    let total_bytes = align_up(raw_bytes as u64, EXPERT_ALIGN) as usize;
+    let mut out = vec![0u8; total_bytes];
+    out[0..4].copy_from_slice(&FITQ_LAYER_DIR_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&FITQ_LAYER_DIR_VERSION.to_le_bytes());
+    out[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&0u32.to_le_bytes());
+    for (i, &(rel_offset, payload_len, padded_len)) in entries.iter().enumerate() {
+        let off = FITQ_LAYER_DIR_HEADER_BYTES + i * FITQ_LAYER_DIR_ENTRY_BYTES;
+        out[off..off + 8].copy_from_slice(&rel_offset.to_le_bytes());
+        out[off + 8..off + 12].copy_from_slice(&payload_len.to_le_bytes());
+        out[off + 12..off + 16].copy_from_slice(&padded_len.to_le_bytes());
+    }
+    out
+}
 
 const _: () = {
     assert!(DATA_ALIGN.is_power_of_two(), "DATA_ALIGN must be a power of two for align_up");
@@ -307,7 +331,8 @@ impl TensorEntry {
                 && (name.ends_with(".exps_q2g64")
                     || name.ends_with(".exps_q2g32")
                     || name.ends_with(".exps_q3g32")
-                    || name.ends_with(".exps_q4g32"))
+                    || name.ends_with(".exps_q4g32")
+                    || name.ends_with(".exps_fitq"))
             {
                 if shape[1] % EXPERT_ALIGN != 0 {
                     return Err(format!(
@@ -321,6 +346,12 @@ impl TensorEntry {
                         shape[0], shape[1]
                     ));
                 }
+            }
+            if ndim == 1 && name.ends_with(".exps_fitq") && shape[0] != data_size {
+                return Err(format!(
+                    "tensor '{name}': 1D data_size {data_size} != shape[0] ({})",
+                    shape[0]
+                ));
             }
         }
         Ok(Self {
@@ -515,6 +546,21 @@ pub(crate) struct LayerExpertTable {
     pub slots: Vec<ExpertSlot>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct FitqExpertSlot {
+    pub header: crate::fitq::FitqExpertHeader,
+    pub file_offset: u64,
+    pub payload_len: usize,
+    pub padded_len: usize,
+    pub aligned_4k: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LayerFitqTable {
+    pub slots: Vec<FitqExpertSlot>,
+    pub shared_gu_in: bool,
+}
+
 pub struct AegonFile {
     pub mmap: MmapFile,
     pub header: FileHeader,
@@ -523,8 +569,268 @@ pub struct AegonFile {
     path: PathBuf,
     moe_expert_dims: Option<(usize, usize)>,
     pub(crate) moe_experts: std::collections::HashMap<usize, LayerExpertTable>,
+    pub(crate) fitq_experts: std::collections::HashMap<usize, LayerFitqTable>,
     pub(crate) max_expert_bytes: usize,
     pub(crate) max_expert_padded_bytes: usize,
+}
+
+fn parse_blk_fitq_name(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("blk.")?;
+    let (layer_str, suffix) = rest.split_once('.')?;
+    if suffix != "exps_fitq" {
+        return None;
+    }
+    layer_str.parse::<usize>().ok()
+}
+
+fn build_fitq_expert_index(
+    moe_expert_dims: Option<(usize, usize)>,
+    moe_num_experts: Option<usize>,
+    data: &[u8],
+    tensors: &[TensorEntry],
+    legacy_experts: &std::collections::HashMap<usize, LayerExpertTable>,
+) -> Result<(std::collections::HashMap<usize, LayerFitqTable>, usize, usize), String> {
+    let file_len = data.len() as u64;
+    let mut out = std::collections::HashMap::new();
+    let mut max_bytes = 0usize;
+    let mut max_padded = 0usize;
+    for entry in tensors {
+        let Some(layer) = parse_blk_fitq_name(&entry.name) else {
+            continue;
+        };
+        if legacy_experts.contains_key(&layer) {
+            return Err(format!(
+                "layer {layer} has both legacy blk.{layer}.exps_* and blk.{layer}.exps_fitq"
+            ));
+        }
+        if entry.dtype != DType::Fitq {
+            return Err(format!(
+                "tensor '{}' has dtype {:?}, expected Fitq",
+                entry.name, entry.dtype
+            ));
+        }
+        let end = entry
+            .data_offset
+            .checked_add(entry.data_size)
+            .ok_or_else(|| format!("tensor '{}': offset overflow", entry.name))?;
+        if end > file_len {
+            return Err(format!("tensor '{}' out of bounds", entry.name));
+        }
+        let slots = if entry.ndim == 1 {
+            if !entry.is_expert_align_4k() {
+                return Err(format!(
+                    "tensor '{}' 1D layout requires TENSOR_FLAG_EXPERT_ALIGN_4K",
+                    entry.name
+                ));
+            }
+            if entry.shape[0] != entry.data_size {
+                return Err(format!(
+                    "tensor '{}' 1D shape[0] {} != data_size {}",
+                    entry.name, entry.shape[0], entry.data_size
+                ));
+            }
+            if entry.data_size < FITQ_LAYER_DIR_HEADER_BYTES as u64 {
+                return Err(format!(
+                    "tensor '{}' too small for FITQ layer directory header",
+                    entry.name
+                ));
+            }
+            let base = entry.data_offset as usize;
+            let magic = u32::from_le_bytes(data[base..base + 4].try_into().unwrap());
+            let version = u32::from_le_bytes(data[base + 4..base + 8].try_into().unwrap());
+            let num_experts = u32::from_le_bytes(data[base + 8..base + 12].try_into().unwrap()) as usize;
+            let flags = u32::from_le_bytes(data[base + 12..base + 16].try_into().unwrap());
+            if magic != FITQ_LAYER_DIR_MAGIC {
+                return Err(format!(
+                    "tensor '{}': bad FITQ layer dir magic 0x{magic:08x}",
+                    entry.name
+                ));
+            }
+            if version != FITQ_LAYER_DIR_VERSION {
+                return Err(format!(
+                    "tensor '{}': unsupported FITQ layer dir version {version}",
+                    entry.name
+                ));
+            }
+            if num_experts == 0 {
+                return Err(format!(
+                    "tensor '{}': FITQ layer directory has 0 experts",
+                    entry.name
+                ));
+            }
+            if flags != 0 {
+                return Err(format!(
+                    "tensor '{}': unsupported FITQ layer dir flags 0x{flags:x}",
+                    entry.name
+                ));
+            }
+            if let Some(exp_n) = moe_num_experts
+                && num_experts != exp_n
+            {
+                return Err(format!(
+                    "tensor '{}': num_experts {num_experts} != config {exp_n}",
+                    entry.name
+                ));
+            }
+            let dir_raw = FITQ_LAYER_DIR_HEADER_BYTES
+                .checked_add(
+                    num_experts
+                        .checked_mul(FITQ_LAYER_DIR_ENTRY_BYTES)
+                        .ok_or_else(|| format!("tensor '{}': dir size overflow", entry.name))?,
+                )
+                .ok_or_else(|| format!("tensor '{}': dir size overflow", entry.name))?;
+            let dir_bytes = align_up(dir_raw as u64, EXPERT_ALIGN);
+            if dir_bytes > entry.data_size {
+                return Err(format!(
+                    "tensor '{}': FITQ dir size {dir_bytes} exceeds data_size {}",
+                    entry.name, entry.data_size
+                ));
+            }
+            let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(num_experts);
+            let mut slots = Vec::with_capacity(num_experts);
+            for eid in 0..num_experts {
+                let eo = base + FITQ_LAYER_DIR_HEADER_BYTES + eid * FITQ_LAYER_DIR_ENTRY_BYTES;
+                let rel_offset = u64::from_le_bytes(data[eo..eo + 8].try_into().unwrap());
+                let payload_len = u32::from_le_bytes(data[eo + 8..eo + 12].try_into().unwrap()) as usize;
+                let padded_len = u32::from_le_bytes(data[eo + 12..eo + 16].try_into().unwrap()) as usize;
+                if rel_offset < dir_bytes || !rel_offset.is_multiple_of(EXPERT_ALIGN) {
+                    return Err(format!(
+                        "tensor '{}': expert {eid} rel_offset {rel_offset} invalid (dir_bytes={dir_bytes})",
+                        entry.name
+                    ));
+                }
+                if payload_len < crate::fitq::FITQ_EXPERT_HEADER_BYTES || payload_len > padded_len {
+                    return Err(format!(
+                        "tensor '{}': expert {eid} invalid len payload={payload_len} padded={padded_len}",
+                        entry.name
+                    ));
+                }
+                if !(padded_len as u64).is_multiple_of(EXPERT_ALIGN) {
+                    return Err(format!(
+                        "tensor '{}': expert {eid} padded_len {padded_len} not 4096-aligned",
+                        entry.name
+                    ));
+                }
+                let rel_end = rel_offset
+                    .checked_add(padded_len as u64)
+                    .ok_or_else(|| format!("tensor '{}': expert {eid} offset overflow", entry.name))?;
+                if rel_end > entry.data_size {
+                    return Err(format!(
+                        "tensor '{}': expert {eid} [{rel_offset}..{rel_end}) out of bounds (data_size={})",
+                        entry.name, entry.data_size
+                    ));
+                }
+                intervals.push((rel_offset, rel_end));
+                let file_offset = entry.data_offset + rel_offset;
+                let abs_start = file_offset as usize;
+                let hdr = crate::fitq::FitqExpertHeader::from_bytes(
+                    &data[abs_start..abs_start + payload_len],
+                )?;
+                if let Some((hs, inter)) = moe_expert_dims {
+                    hdr.validate_against_dims(hs, inter)?;
+                }
+                max_bytes = max_bytes.max(payload_len);
+                max_padded = max_padded.max(padded_len);
+                let aligned_4k =
+                    file_offset.is_multiple_of(EXPERT_ALIGN) && (padded_len as u64).is_multiple_of(EXPERT_ALIGN);
+                slots.push(FitqExpertSlot {
+                    header: hdr,
+                    file_offset,
+                    payload_len,
+                    padded_len,
+                    aligned_4k,
+                });
+            }
+            intervals.sort_unstable();
+            for pair in intervals.windows(2) {
+                if pair[0].1 > pair[1].0 {
+                    return Err(format!(
+                        "tensor '{}': overlapping FITQ expert regions [{}, {}) and [{}, {})",
+                        entry.name, pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                    ));
+                }
+            }
+            slots
+        } else if entry.ndim == 2 {
+            let n_rows = usize::try_from(entry.shape[0])
+                .map_err(|_| format!("tensor '{}': row count overflow", entry.name))?;
+            let stride = usize::try_from(entry.shape[1])
+                .map_err(|_| format!("tensor '{}': stride overflow", entry.name))?;
+            if n_rows == 0 || stride < crate::fitq::FITQ_EXPERT_HEADER_BYTES {
+                return Err(format!(
+                    "tensor '{}' invalid shape [{n_rows}, {stride}]",
+                    entry.name
+                ));
+            }
+            if let Some(exp_n) = moe_num_experts
+                && n_rows != exp_n
+            {
+                return Err(format!(
+                    "tensor '{}': num_experts {n_rows} != config {exp_n}",
+                    entry.name
+                ));
+            }
+            let expected_bytes = (n_rows as u64)
+                .checked_mul(stride as u64)
+                .ok_or_else(|| format!("tensor '{}': size overflow", entry.name))?;
+            if entry.data_size != expected_bytes {
+                return Err(format!(
+                    "tensor '{}' data_size {} != shape product {}",
+                    entry.name, entry.data_size, expected_bytes
+                ));
+            }
+            let mut slots = Vec::with_capacity(n_rows);
+            for eid in 0..n_rows {
+                let file_offset = entry.data_offset + (eid as u64) * (stride as u64);
+                let s = file_offset as usize;
+                let hdr = crate::fitq::FitqExpertHeader::from_bytes(&data[s..s + stride])?;
+                if let Some((hs, inter)) = moe_expert_dims {
+                    hdr.validate_against_dims(hs, inter)?;
+                }
+                let aligned_4k =
+                    file_offset.is_multiple_of(EXPERT_ALIGN) && (stride as u64).is_multiple_of(EXPERT_ALIGN);
+                max_bytes = max_bytes.max(stride);
+                max_padded = max_padded.max(stride);
+                slots.push(FitqExpertSlot {
+                    header: hdr,
+                    file_offset,
+                    payload_len: stride,
+                    padded_len: stride,
+                    aligned_4k,
+                });
+            }
+            slots
+        } else {
+            return Err(format!(
+                "tensor '{}' must be 1D or 2D, got ndim={}",
+                entry.name, entry.ndim
+            ));
+        };
+
+        let shared_gu_in = if let Some(first) = slots.first() {
+            let ri = first.header.gu_rot_in;
+            if ri <= 1 {
+                false
+            } else {
+                let sign_bytes_len = (first.header.hs as usize).div_ceil(32) * 4;
+                let f_off = first.file_offset as usize + first.header.gu_in_signs_off_w as usize * 4;
+                let ref_signs = &data[f_off..f_off + sign_bytes_len];
+                slots.iter().skip(1).all(|sl| {
+                    if sl.header.gu_rot_in != ri {
+                        return false;
+                    }
+                    let off = sl.file_offset as usize + sl.header.gu_in_signs_off_w as usize * 4;
+                    &data[off..off + sign_bytes_len] == ref_signs
+                })
+            }
+        } else {
+            false
+        };
+        if out.insert(layer, LayerFitqTable { slots, shared_gu_in }).is_some() {
+            return Err(format!("duplicate FITQ expert tensor for layer {layer}"));
+        }
+    }
+    Ok((out, max_bytes, max_padded))
 }
 
 fn parse_blk_exps_name(name: &str) -> Option<(usize, &str)> {
@@ -903,6 +1209,21 @@ impl AegonFile {
         }
         let (moe_expert_dims, moe_experts, max_expert_bytes, max_expert_padded_bytes) =
             build_moe_expert_index(&header, data, &tensors)?;
+        let moe_num_experts = if header.arch_id == ArchId::QwenMoE && header.config_len > 2 {
+            let s = header.config_offset as usize;
+            let e = s + header.config_len as usize;
+            if e <= data.len() {
+                crate::config::Qwen4MoeConfig::from_json_bytes(&data[s..e])
+                    .ok()
+                    .map(|c| c.num_experts)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (fitq_experts, max_fitq_bytes, max_fitq_padded) =
+            build_fitq_expert_index(moe_expert_dims, moe_num_experts, data, &tensors, &moe_experts)?;
         Ok(Self {
             mmap,
             header,
@@ -911,8 +1232,9 @@ impl AegonFile {
             path: path.to_path_buf(),
             moe_expert_dims,
             moe_experts,
-            max_expert_bytes,
-            max_expert_padded_bytes,
+            fitq_experts,
+            max_expert_bytes: max_expert_bytes.max(max_fitq_bytes),
+            max_expert_padded_bytes: max_expert_padded_bytes.max(max_fitq_padded),
         })
     }
 
@@ -1440,6 +1762,7 @@ mod tests {
             DType::Q3G32,
             DType::Q2G64,
             DType::U16,
+            DType::Fitq,
         ] {
             let expected = match d {
                 DType::F32 => 0,
@@ -1451,11 +1774,12 @@ mod tests {
                 DType::Q3G32 => 6,
                 DType::Q2G64 => 7,
                 DType::U16 => 8,
+                DType::Fitq => 9,
             };
             assert_eq!(d as u32, expected);
             assert_eq!(DType::from_u32(expected).unwrap(), d);
         }
-        assert!(DType::from_u32(9).is_err());
+        assert!(DType::from_u32(10).is_err());
 
         for dt in ExpertDType::ALL {
             for local_idx in [0usize, 1, EXPS_MAP_MAX_LOCAL_IDX] {

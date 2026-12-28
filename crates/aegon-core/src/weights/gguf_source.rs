@@ -185,6 +185,108 @@ impl WeightSource {
         }
     }
 
+    pub fn has_fitq_experts(&self, layer: usize) -> bool {
+        match self {
+            Self::Aegon(f) => f.fitq_experts.contains_key(&layer),
+            Self::Gguf(_) | Self::HfSafetensors(_) => false,
+        }
+    }
+
+    pub fn fitq_expert_count(&self, layer: usize) -> Result<usize, String> {
+        match self {
+            Self::Aegon(f) => {
+                let tbl = f
+                    .fitq_experts
+                    .get(&layer)
+                    .ok_or_else(|| format!("layer {layer} has no FITQ experts"))?;
+                Ok(tbl.slots.len())
+            }
+            Self::Gguf(_) | Self::HfSafetensors(_) => {
+                Err("fitq_expert_count is only supported for .aegon archives".into())
+            }
+        }
+    }
+
+    pub fn fitq_expert_location(
+        &self,
+        layer: usize,
+        eid: usize,
+    ) -> Result<AegonExpertLocation, String> {
+        match self {
+            Self::Aegon(f) => {
+                let tbl = f
+                    .fitq_experts
+                    .get(&layer)
+                    .ok_or_else(|| format!("layer {layer} has no FITQ experts"))?;
+                let slot = tbl.slots.get(eid).ok_or_else(|| {
+                    format!(
+                        "FITQ expert_idx {eid} out of range for layer {layer} ({} experts)",
+                        tbl.slots.len()
+                    )
+                })?;
+                Ok(AegonExpertLocation {
+                    file_offset: slot.file_offset,
+                    payload_len: slot.payload_len,
+                    padded_len: slot.padded_len,
+                    aligned_4k: slot.aligned_4k,
+                })
+            }
+            Self::Gguf(_) | Self::HfSafetensors(_) => {
+                Err("fitq_expert_location is only supported for .aegon archives".into())
+            }
+        }
+    }
+
+    pub fn fitq_expert_header(
+        &self,
+        layer: usize,
+        eid: usize,
+    ) -> Result<crate::fitq::FitqExpertHeader, String> {
+        match self {
+            Self::Aegon(f) => {
+                let tbl = f
+                    .fitq_experts
+                    .get(&layer)
+                    .ok_or_else(|| format!("layer {layer} has no FITQ experts"))?;
+                let slot = tbl.slots.get(eid).ok_or_else(|| {
+                    format!(
+                        "FITQ expert_idx {eid} out of range for layer {layer} ({} experts)",
+                        tbl.slots.len()
+                    )
+                })?;
+                Ok(slot.header)
+            }
+            Self::Gguf(_) | Self::HfSafetensors(_) => {
+                Err("fitq_expert_header is only supported for .aegon archives".into())
+            }
+        }
+    }
+
+    pub fn fitq_expert_bytes(&self, layer: usize, eid: usize) -> Result<&[u8], String> {
+        match self {
+            Self::Aegon(f) => {
+                let loc = self.fitq_expert_location(layer, eid)?;
+                let start = loc.file_offset as usize;
+                let end = start + loc.payload_len;
+                Ok(&f.mmap.as_bytes()[start..end])
+            }
+            Self::Gguf(_) | Self::HfSafetensors(_) => {
+                Err("fitq_expert_bytes is only supported for .aegon archives".into())
+            }
+        }
+    }
+
+    pub fn fitq_layer_shared_gu_in(&self, layer: usize) -> bool {
+        match self {
+            Self::Aegon(f) => f
+                .fitq_experts
+                .get(&layer)
+                .map(|t| t.shared_gu_in)
+                .unwrap_or(false),
+            Self::Gguf(_) | Self::HfSafetensors(_) => false,
+        }
+    }
+
     pub fn layer_expert_had_log2(&self, layer: usize) -> u32 {
         match self {
             Self::Aegon(f) => f.moe_experts.get(&layer).map(|t| t.had_log2).unwrap_or(0),
@@ -417,6 +519,7 @@ impl WeightSource {
                     DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa { bytes, rows, cols }),
                     DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa { bytes, rows, cols }),
                     DType::U16 => Err(format!("tensor '{logical_name}' is a U16 map, not a weight matrix")),
+                    DType::Fitq => Err(format!("tensor '{logical_name}' is a FITQ expert tensor, not a weight matrix")),
                     DType::Q8G32 => Err(format!(
                         "unsupported .aegon matrix dtype Q8G32 for tensor '{logical_name}'"
                     )),

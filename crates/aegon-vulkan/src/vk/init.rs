@@ -900,6 +900,8 @@ impl VkContext {
         };
         let p_quant_act = make_pipe(SPV_QUANT_ACT, 3, 16)?;
         let p_fwht = make_pipe(SPV_FWHT, 2, 16)?;
+        let p_fitq_fwht = make_pipe(SPV_FITQ_FWHT, 4, 36)?;
+        let p_fitq_gemm = make_pipe(SPV_FITQ_GEMM, 3, 44)?;
         let p_quant_act_had = make_pipe(SPV_QUANT_ACT_HAD, 3, 20)?;
         let p_q2k_gemv = make_pipe(SPV_Q2K_GEMV, 3, 24)?;
         let p_q4k_gemv = make_pipe(SPV_Q4K_GEMV, 3, 24)?;
@@ -1143,6 +1145,8 @@ impl VkContext {
             p_q4_gemm_dp4a_tiled,
             p_quant_act,
             p_fwht,
+            p_fitq_fwht,
+            p_fitq_gemm,
             p_quant_act_had,
             p_q2k_gemv,
             p_q4k_gemv,

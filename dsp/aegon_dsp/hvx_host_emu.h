@@ -406,6 +406,77 @@ static inline HVX_VectorPair Q6_W_vshuff_VVR(HVX_Vector vu, HVX_Vector vv, int32
     return out;
 }
 
+static inline HVX_Vector Q6_Vuw_vlsr_VuwR(HVX_Vector a, int32_t r) {
+    HVX_Vector out;
+    uint32_t sh = (uint32_t)r & 31u;
+    for (int i = 0; i < 32; i++) {
+        uint32_t x;
+        memcpy(&x, a.b + i * 4, 4);
+        x = (sh == 0u) ? x : (x >> sh);
+        memcpy(out.b + i * 4, &x, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vmpyieo_VhVh(HVX_Vector u, HVX_Vector v) {
+    HVX_Vector out;
+    for (int i = 0; i < 32; i++) {
+        uint32_t uw, vw;
+        memcpy(&uw, u.b + i * 4, 4);
+        memcpy(&vw, v.b + i * 4, 4);
+        int32_t ulo = (int32_t)(int16_t)(uw & 0xffffu);
+        int32_t vhi = (int32_t)(int16_t)(vw >> 16);
+        uint32_t res = (uint32_t)(ulo * vhi) << 16;
+        memcpy(out.b + i * 4, &res, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vmpyieacc_VwVwVuh(HVX_Vector acc, HVX_Vector u, HVX_Vector v) {
+    HVX_Vector out;
+    for (int i = 0; i < 32; i++) {
+        uint32_t aw, uw, vw;
+        memcpy(&aw, acc.b + i * 4, 4);
+        memcpy(&uw, u.b + i * 4, 4);
+        memcpy(&vw, v.b + i * 4, 4);
+        uint32_t vlo = vw & 0xffffu;
+        uint32_t res = aw + uw * vlo;
+        memcpy(out.b + i * 4, &res, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vrmpy_VubRb(HVX_Vector vub, int32_t rb) {
+    HVX_Vector out;
+    uint32_t u = (uint32_t)rb;
+    for (int w = 0; w < 32; w++) {
+        int32_t sum = 0;
+        for (int j = 0; j < 4; j++) {
+            uint8_t a = vub.b[w * 4 + j];
+            int8_t b = (int8_t)((u >> (8 * j)) & 0xffu);
+            sum += (int32_t)a * (int32_t)b;
+        }
+        memcpy(out.b + w * 4, &sum, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vrmpyacc_VwVubRb(HVX_Vector acc, HVX_Vector vub, int32_t rb) {
+    HVX_Vector out;
+    uint32_t u = (uint32_t)rb;
+    for (int w = 0; w < 32; w++) {
+        int32_t sum;
+        memcpy(&sum, acc.b + w * 4, 4);
+        for (int j = 0; j < 4; j++) {
+            uint8_t a = vub.b[w * 4 + j];
+            int8_t b = (int8_t)((u >> (8 * j)) & 0xffu);
+            sum += (int32_t)a * (int32_t)b;
+        }
+        memcpy(out.b + w * 4, &sum, 4);
+    }
+    return out;
+}
+
 static inline HVX_Vector Q6_Vw_vrmpy_VubVb(HVX_Vector vub, HVX_Vector vb) {
     HVX_Vector out;
     for (int w = 0; w < 32; w++) {

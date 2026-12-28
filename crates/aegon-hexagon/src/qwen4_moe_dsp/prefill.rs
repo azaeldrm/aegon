@@ -497,7 +497,14 @@ impl Qwen4MoeHexagonSession {
                     self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
                 }
                 let en_cur = &model.expert_names[l];
-                let big_dtype_flag = if en_cur.is_aegon_mixed() {
+                let big_dtype_flag = if en_cur.is_fitq {
+                    Q4P_FLAG_FITQ
+                        | if en_cur.fitq_shared_gu_in {
+                            Q4P_FLAG_FITQ_SHARED_GU
+                        } else {
+                            0u32
+                        }
+                } else if en_cur.is_aegon_mixed() {
                     Q4P_FLAG_MIXED_DTYPE
                 } else if let Some(dt) = en_cur.aegon_homogeneous_dtype() {
                     match dt {
@@ -1117,7 +1124,14 @@ impl Qwen4MoeHexagonSession {
                 let t_wt = Instant::now();
                 if is_big {
                     let en_cur = &model.expert_names[l];
-                    let big_dtype_flag = if en_cur.is_aegon_mixed() {
+                    let big_dtype_flag = if en_cur.is_fitq {
+                        Q4P_FLAG_FITQ
+                            | if en_cur.fitq_shared_gu_in {
+                                Q4P_FLAG_FITQ_SHARED_GU
+                            } else {
+                                0u32
+                            }
+                    } else if en_cur.is_aegon_mixed() {
                         Q4P_FLAG_MIXED_DTYPE
                     } else if let Some(dt) = en_cur.aegon_homogeneous_dtype() {
                         match dt {
@@ -1370,15 +1384,12 @@ impl Qwen4MoeHexagonSession {
         let env_prefill_b: Option<usize> = std::env::var("AEGON_HEXAGON_PREFILL_B")
             .ok()
             .and_then(|s| s.parse().ok());
-        let two_pool = self
-            .expert_cache
-            .two_pool_info()
-            .map(|(_, caps, _, max_layer)| (caps, max_layer));
-        let b_choice = choose_prefill_batch(
+        let multi_pool = self.expert_cache.multi_pool_info();
+        let b_choice = choose_prefill_batch_multi(
             cfg,
             &model.expert_names,
             !self.aux_hidden_layers.is_empty(),
-            two_pool,
+            multi_pool.as_ref().map(|(c, _, m)| (c.as_slice(), m.as_slice())),
             self.expert_cache.slot_count(),
             env_prefill_b,
         );

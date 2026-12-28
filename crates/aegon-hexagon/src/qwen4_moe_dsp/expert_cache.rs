@@ -65,7 +65,10 @@ pub(super) fn expert_payload_bytes(
     en: &ExpertNames,
     eid: u32,
 ) -> Result<usize, String> {
-    if en.is_aegon() {
+    if en.is_fitq {
+        let loc = weights.fitq_expert_location(layer, eid as usize)?;
+        Ok(loc.payload_len)
+    } else if en.is_aegon() {
         let (_, _, len, _) = weights.expert_location(layer, eid as usize)?;
         Ok(len)
     } else {
@@ -80,6 +83,20 @@ pub(super) fn build_miss_src<'a>(
     eid: u32,
     direct_file: Option<&DirectExpertFile>,
 ) -> Result<MissSrc<'a>, String> {
+    if en.is_fitq {
+        if let Some(df) = direct_file {
+            let loc = weights.fitq_expert_location(layer, eid as usize)?;
+            if loc.aligned_4k || df.is_using_buffered() {
+                return Ok(MissSrc::AegonDirect {
+                    file: df.clone(),
+                    offset: loc.file_offset,
+                    payload_len: loc.payload_len,
+                    padded_len: loc.padded_len,
+                });
+            }
+        }
+        return Ok(MissSrc::Aegon(weights.fitq_expert_bytes(layer, eid as usize)?));
+    }
     if en.is_aegon() {
         if let Some(df) = direct_file {
             let (_, loc, _) = weights.expert_io_location(layer, eid as usize)?;
@@ -138,6 +155,34 @@ pub(super) fn build_prefetch_src(
     eid: u32,
     direct_file: Option<&DirectExpertFile>,
 ) -> Option<(PrefetchSrc, usize)> {
+    if en.is_fitq {
+        if let Some(df) = direct_file {
+            let loc = weights.fitq_expert_location(layer, eid as usize).ok()?;
+            if loc.aligned_4k || df.is_using_buffered() {
+                return Some((
+                    PrefetchSrc::DirectRead {
+                        file: df.clone(),
+                        offset: loc.file_offset,
+                        payload_len: loc.payload_len,
+                        padded_len: loc.padded_len,
+                    },
+                    loc.payload_len,
+                ));
+            }
+        }
+        let loc = weights.fitq_expert_location(layer, eid as usize).ok()?;
+        let blob = weights.fitq_expert_bytes(layer, eid as usize).ok()?;
+        if blob.len() < loc.payload_len {
+            return None;
+        }
+        return Some((
+            PrefetchSrc::Mmap {
+                ptr: blob.as_ptr() as usize,
+                len: loc.payload_len,
+            },
+            loc.payload_len,
+        ));
+    }
     if en.is_aegon() {
         if let Some(df) = direct_file {
             let (_, loc, _) = weights.expert_io_location(layer, eid as usize).ok()?;
@@ -290,6 +335,57 @@ pub(super) fn analyze_expert_size_classes(
     ))
 }
 
+pub(super) fn analyze_fitq_size_classes(
+    cfg: &Qwen4MoeConfig,
+    expert_names: &[ExpertNames],
+) -> Option<(MultiPoolClassInfo, Vec<u8>)> {
+    if expert_names.len() != cfg.num_hidden_layers || expert_names.is_empty() || cfg.num_experts == 0 {
+        return None;
+    }
+    if !expert_names.iter().all(|en| en.is_fitq) {
+        return None;
+    }
+    let total = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+    let mut strides = Vec::with_capacity(total);
+    for en in expert_names {
+        let payloads = en.fitq_payload_bytes.as_ref()?;
+        if payloads.len() != cfg.num_experts {
+            return None;
+        }
+        for &p in payloads {
+            strides.push(HexagonExpertCache::slot_stride_for(p));
+        }
+    }
+    let mut distinct: Vec<usize> = Vec::new();
+    for &s in &strides {
+        if !distinct.contains(&s) {
+            distinct.push(s);
+        }
+    }
+    if distinct.len() < 2 {
+        return None;
+    }
+    let (info, key_classes) = bucket_expert_strides(
+        &strides,
+        cfg.num_hidden_layers,
+        cfg.num_experts,
+        MAX_MULTI_POOL_CLASSES,
+    );
+    if info.slot_strides.len() < 2 {
+        return None;
+    }
+    Some((info, key_classes))
+}
+
+pub(crate) struct MultiPoolMeta {
+    pub(crate) info: MultiPoolClassInfo,
+    pub(crate) floor_slots: Vec<usize>,
+    pub(crate) pool_slabs: Vec<Vec<(Qwen4RpcSlab, usize)>>,
+    pub(crate) pool_storage: Vec<Vec<ExpertSlotStorage>>,
+    pub(crate) pool_bytes: Vec<usize>,
+    pub(crate) top_k: usize,
+}
+
 pub(crate) struct TwoPoolMeta {
     pub(crate) info: TwoPoolClassInfo,
     pub(crate) dtypes: [ExpertDType; 2],
@@ -306,6 +402,7 @@ pub(crate) struct HexagonExpertCache {
     pub(super) slabs: Vec<Qwen4RpcSlab>,
     pub(super) storage: Vec<ExpertSlotStorage>,
     pub(super) two_pool: Option<TwoPoolMeta>,
+    pub(super) multi_pool: Option<MultiPoolMeta>,
     pub(super) engine: HexagonCacheEngine,
     pub(super) total_bytes: usize,
 }
@@ -639,6 +736,137 @@ pub(crate) fn allocate_two_pool_slabs_with_va_reserve<M: DspSlabMapper>(
     Ok(allocated)
 }
 
+pub(crate) fn allocate_multi_pool_slabs_with_va_reserve<M: DspSlabMapper>(
+    mapper: &mut M,
+    plan: MultiPoolBudgetPlan,
+    hard_floor: &[usize],
+    va_reserve_bytes: usize,
+) -> Result<Vec<Vec<(M::Handle, usize)>>, String> {
+    const MIN_STEP_SLOTS: usize = 8;
+    let k = plan.slot_strides.len();
+    debug_assert_eq!(hard_floor.len(), k);
+
+    let mut guard = if va_reserve_bytes > 0 {
+        Some(mapper.map_region(va_reserve_bytes, false).map_err(|e| {
+            format!(
+                "failed to reserve {:.1} MiB 32-bit Hexagon DSP VA headroom before multi-pool expert cache: {e}",
+                va_reserve_bytes as f64 / (1024.0 * 1024.0)
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let mut allocated: Vec<Vec<(M::Handle, usize)>> = (0..k).map(|_| Vec::new()).collect();
+    let mut alloc_slots = vec![0usize; k];
+    let mut alloc_bytes = vec![0usize; k];
+    let mut rem_slots = plan.target_slots.clone();
+    let mut step_slots: Vec<usize> = plan.slots_per_slab.iter().map(|&s| s.max(1)).collect();
+    let mut exhausted = vec![false; k];
+    let target_bytes: Vec<usize> = plan.pool_bytes.iter().map(|&b| b.max(1)).collect();
+
+    loop {
+        let mut pick: Option<usize> = None;
+        for c in 0..k {
+            if rem_slots[c] == 0 || exhausted[c] {
+                continue;
+            }
+            if alloc_slots[c] < plan.floor_slots[c] {
+                pick = Some(c);
+                break;
+            }
+        }
+        if pick.is_none() {
+            let mut best_ratio = f64::INFINITY;
+            for c in 0..k {
+                if rem_slots[c] == 0 || exhausted[c] {
+                    continue;
+                }
+                let r = (alloc_bytes[c] as f64) / (target_bytes[c] as f64);
+                if r < best_ratio {
+                    best_ratio = r;
+                    pick = Some(c);
+                }
+            }
+        }
+        let Some(c) = pick else {
+            break;
+        };
+
+        let take = rem_slots[c].min(step_slots[c]);
+        let slab_bytes = take.saturating_mul(plan.slot_strides[c]);
+        match mapper.map_region(slab_bytes, true) {
+            Ok(handle) => {
+                allocated[c].push((handle, take));
+                alloc_slots[c] = alloc_slots[c].saturating_add(take);
+                alloc_bytes[c] = alloc_bytes[c].saturating_add(slab_bytes);
+                rem_slots[c] -= take;
+            }
+            Err(_) => {
+                if take <= MIN_STEP_SLOTS {
+                    exhausted[c] = true;
+                } else {
+                    step_slots[c] = (take / 2).max(MIN_STEP_SLOTS);
+                }
+            }
+        }
+    }
+
+    let floor_ok = (0..k).all(|c| alloc_slots[c] >= plan.floor_slots[c]);
+    if !floor_ok {
+        for slabs_c in &mut allocated {
+            for (h, _) in slabs_c.drain(..) {
+                mapper.unmap_region(h);
+            }
+        }
+        let mut fallback_ok = false;
+        for floors in [plan.floor_slots.as_slice(), hard_floor] {
+            let mut mapped_tmp: Vec<(M::Handle, usize)> = Vec::with_capacity(k);
+            let mut ok = true;
+            for (c, &fl) in floors.iter().enumerate() {
+                let bytes = fl.saturating_mul(plan.slot_strides[c]);
+                if bytes == 0 {
+                    continue;
+                }
+                match mapper.map_region(bytes, true) {
+                    Ok(h) => mapped_tmp.push((h, fl)),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let mut iter = mapped_tmp.into_iter();
+                for (c, &fl) in floors.iter().enumerate() {
+                    if fl.saturating_mul(plan.slot_strides[c]) == 0 {
+                        continue;
+                    }
+                    if let Some(entry) = iter.next() {
+                        allocated[c].push(entry);
+                    }
+                }
+                fallback_ok = true;
+                break;
+            }
+            for (h, _) in mapped_tmp {
+                mapper.unmap_region(h);
+            }
+        }
+        if !fallback_ok {
+            if let Some(g) = guard.take() {
+                mapper.unmap_region(g);
+            }
+            return Err("failed to statically map fallback multi-pool Hexagon expert cache".into());
+        }
+    }
+
+    if let Some(g) = guard.take() {
+        mapper.unmap_region(g);
+    }
+    Ok(allocated)
+}
+
 impl HexagonExpertCache {
     #[inline]
     pub(crate) fn slot_stride_for(max_expert_bytes: usize) -> usize {
@@ -658,6 +886,7 @@ impl HexagonExpertCache {
             slabs,
             storage,
             two_pool,
+            multi_pool: None,
             engine,
             total_bytes,
         }
@@ -789,6 +1018,7 @@ impl HexagonExpertCache {
             slabs,
             storage,
             two_pool: None,
+            multi_pool: None,
             engine,
             total_bytes,
         })
@@ -1051,6 +1281,118 @@ impl HexagonExpertCache {
 
         let effective_budget_bytes = clamped.budget_bytes.min(desired) as usize;
 
+        if let Some((info, key_classes)) = analyze_fitq_size_classes(cfg, expert_names) {
+            let k = info.slot_strides.len();
+            let mp_plan = plan_multi_pool_budget(
+                &info,
+                effective_budget_bytes,
+                cfg.num_experts_per_tok,
+                EXPERT_CACHE_SLAB_BYTES,
+            );
+            let hard_floor: Vec<usize> = (0..k)
+                .map(|c| {
+                    cfg.num_experts_per_tok
+                        .max(1)
+                        .min(info.max_layer_experts[c].max(1))
+                        .min(info.total_experts[c])
+                })
+                .collect();
+            let mut mapper = FastRpcSlabMapper {
+                rpc: &rpc,
+                dsp_handle,
+            };
+            let mapped = allocate_multi_pool_slabs_with_va_reserve(
+                &mut mapper,
+                mp_plan.clone(),
+                &hard_floor,
+                va_reserve_bytes,
+            )?;
+            let mut pool_slabs: Vec<Vec<(Qwen4RpcSlab, usize)>> = (0..k).map(|_| Vec::new()).collect();
+            let mut pool_storage: Vec<Vec<ExpertSlotStorage>> = (0..k).map(|_| Vec::new()).collect();
+            let mut pool_bytes = vec![0usize; k];
+            for (c, slabs_c) in mapped.into_iter().enumerate() {
+                let s_stride = info.slot_strides[c];
+                for (slab, n_slots) in slabs_c {
+                    let slab_idx = pool_slabs[c].len();
+                    for i in 0..n_slots {
+                        let off = i * s_stride;
+                        pool_storage[c].push(ExpertSlotStorage {
+                            slab_idx,
+                            offset: off,
+                            stride: s_stride,
+                            ptr: unsafe { slab.ptr.add(off) },
+                            dsp_va: (slab.dsp_va + off as u64) as u32,
+                        });
+                    }
+                    pool_bytes[c] = pool_bytes[c].saturating_add(slab.size);
+                    pool_slabs[c].push((slab, n_slots));
+                }
+            }
+            let caps: Vec<usize> = pool_storage.iter().map(Vec::len).collect();
+            let total_bytes: usize = pool_bytes.iter().copied().sum();
+            let mut storage = Vec::with_capacity(caps.iter().copied().sum());
+            for ps in &pool_storage {
+                storage.extend_from_slice(ps);
+            }
+            let cap = storage.len();
+            let max_stride = info.slot_strides.iter().copied().max().unwrap_or(slot_stride);
+            let layer_payload_bytes: Vec<usize> = expert_names
+                .iter()
+                .map(|en| en.max_payload_bytes())
+                .collect();
+            let experts_not_in_t1 = total_model_experts.saturating_sub(cap);
+            let t2_slot_stride = layer_payload_bytes
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(max_stride)
+                .next_multiple_of(4096)
+                .min(max_stride);
+            let (direct_file, ram_tier, _) = Self::select_io_and_ram_tier_single(
+                weights,
+                cfg.num_hidden_layers,
+                cfg.num_experts,
+                expert_names,
+                cap,
+                total_bytes,
+                t2_slot_stride,
+                experts_not_in_t1,
+                direct_file,
+            );
+            let mut engine = HexagonCacheEngine::new_multi_pool(
+                cfg.num_hidden_layers,
+                cfg.num_experts,
+                cfg.num_experts_per_tok,
+                caps.clone(),
+                key_classes,
+                max_stride,
+                prefetch_pool_workers(),
+                direct_file,
+                ram_tier,
+                layer_payload_bytes,
+            );
+            engine.set_fitq_expert_payloads(expert_names);
+            let eff_floors: Vec<usize> = (0..k)
+                .map(|c| mp_plan.floor_slots[c].min(caps[c]))
+                .collect();
+            return Ok(Self {
+                rpc,
+                slabs: Vec::new(),
+                storage,
+                two_pool: None,
+                multi_pool: Some(MultiPoolMeta {
+                    info,
+                    floor_slots: eff_floors,
+                    pool_slabs,
+                    pool_storage,
+                    pool_bytes,
+                    top_k: cfg.num_experts_per_tok,
+                }),
+                engine,
+                total_bytes,
+            });
+        }
+
         if let Some((info, dtypes, key_classes)) = analyze_expert_size_classes(cfg, expert_names) {
             let large_pct_override = read_q3_pool_pct_env();
             let tp_plan = plan_two_pool_budget(
@@ -1191,6 +1533,7 @@ impl HexagonExpertCache {
                     top_k: cfg.num_experts_per_tok,
                     large_pct_override,
                 }),
+                multi_pool: None,
                 engine,
                 total_bytes,
             });
@@ -1290,11 +1633,13 @@ impl HexagonExpertCache {
             layer_payload_bytes,
         );
         engine.set_mixed_expert_payloads(cfg.hidden_size, cfg.moe_intermediate_size, expert_names);
+        engine.set_fitq_expert_payloads(expert_names);
         Ok(Self {
             rpc,
             slabs,
             storage,
             two_pool: None,
+            multi_pool: None,
             engine,
             total_bytes,
         })
@@ -1359,24 +1704,67 @@ impl HexagonExpertCache {
         ))
     }
 
+    pub(crate) fn multi_pool_info(&self) -> Option<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+        if let Some(meta) = self.two_pool.as_ref() {
+            return Some((
+                vec![meta.pool_storage[0].len(), meta.pool_storage[1].len()],
+                meta.pool_bytes.to_vec(),
+                meta.info.max_layer_experts.to_vec(),
+            ));
+        }
+        let meta = self.multi_pool.as_ref()?;
+        Some((
+            meta.pool_storage.iter().map(Vec::len).collect(),
+            meta.pool_bytes.clone(),
+            meta.info.max_layer_experts.clone(),
+        ))
+    }
+
+    pub(crate) fn multi_pool_stats(&self) -> Option<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<CacheStats>)> {
+        let meta = self.multi_pool.as_ref()?;
+        let cs = self.engine.cache.multi_class_stats()?;
+        Some((
+            meta.info.slot_strides.clone(),
+            meta.pool_storage.iter().map(Vec::len).collect(),
+            meta.pool_bytes.clone(),
+            cs,
+        ))
+    }
+
     pub(crate) fn set_verify_batch_floor(&mut self, verify_batch: usize) {
-        let Some(meta) = self.two_pool.as_mut() else {
-            return;
-        };
         let b = verify_batch.clamp(1, MAX_VERIFY_BATCH);
-        let need = b.saturating_mul(meta.top_k.max(1));
-        for c in 0..2 {
-            let hard = meta
-                .top_k
-                .max(1)
-                .min(meta.info.max_layer_experts[c].max(1))
-                .min(meta.info.total_experts[c]);
-            let pref = need
-                .min(meta.info.max_layer_experts[c].max(1))
-                .saturating_add(16)
-                .min(meta.info.total_experts[c])
-                .max(hard);
-            meta.floor_slots[c] = pref.min(meta.pool_storage[c].len());
+        if let Some(meta) = self.two_pool.as_mut() {
+            let need = b.saturating_mul(meta.top_k.max(1));
+            for c in 0..2 {
+                let hard = meta
+                    .top_k
+                    .max(1)
+                    .min(meta.info.max_layer_experts[c].max(1))
+                    .min(meta.info.total_experts[c]);
+                let pref = need
+                    .min(meta.info.max_layer_experts[c].max(1))
+                    .saturating_add(16)
+                    .min(meta.info.total_experts[c])
+                    .max(hard);
+                meta.floor_slots[c] = pref.min(meta.pool_storage[c].len());
+            }
+            return;
+        }
+        if let Some(meta) = self.multi_pool.as_mut() {
+            let need = b.saturating_mul(meta.top_k.max(1));
+            for c in 0..meta.info.slot_strides.len() {
+                let hard = meta
+                    .top_k
+                    .max(1)
+                    .min(meta.info.max_layer_experts[c].max(1))
+                    .min(meta.info.total_experts[c]);
+                let pref = need
+                    .min(meta.info.max_layer_experts[c].max(1))
+                    .saturating_add(16)
+                    .min(meta.info.total_experts[c])
+                    .max(hard);
+                meta.floor_slots[c] = pref.min(meta.pool_storage[c].len());
+            }
         }
     }
 
@@ -1402,6 +1790,19 @@ impl HexagonExpertCache {
             let surplus = (cap0 - need0)
                 .saturating_mul(meta.info.slot_strides[0])
                 .saturating_add((cap1 - need1).saturating_mul(meta.info.slot_strides[1]));
+            surplus >= release_bytes
+        } else if let Some(meta) = self.multi_pool.as_ref() {
+            let mut surplus = 0usize;
+            for c in 0..meta.info.slot_strides.len() {
+                let need = (b * cfg.num_experts_per_tok)
+                    .min(meta.info.max_layer_experts[c])
+                    .saturating_add(16);
+                let cap = meta.pool_storage[c].len();
+                if cap < need {
+                    return false;
+                }
+                surplus = surplus.saturating_add((cap - need).saturating_mul(meta.info.slot_strides[c]));
+            }
             surplus >= release_bytes
         } else {
             let min_slots = (b * cfg.num_experts_per_tok)
@@ -1439,6 +1840,9 @@ impl HexagonExpertCache {
         }
         if self.two_pool.is_some() {
             return self.release_va_two_pool(dsp_handle, release_bytes, min_slots);
+        }
+        if self.multi_pool.is_some() {
+            return self.release_va_multi_pool(dsp_handle, release_bytes, min_slots);
         }
         let slot_stride = self.engine.slot_stride;
         let cur_slots = self.storage.len();
@@ -1657,6 +2061,9 @@ impl HexagonExpertCache {
         if self.two_pool.is_some() {
             return self.restore_va_two_pool(dsp_handle, target_max_va_bytes, verify_batch);
         }
+        if self.multi_pool.is_some() {
+            return self.restore_va_multi_pool(dsp_handle, target_max_va_bytes);
+        }
         let slot_stride = self.engine.slot_stride;
         if slot_stride == 0 {
             return 0;
@@ -1774,6 +2181,161 @@ impl HexagonExpertCache {
             self.storage.extend_from_slice(&meta.pool_storage[0]);
             self.storage.extend_from_slice(&meta.pool_storage[1]);
             self.engine.resize_two_pool_slots(old_caps, old_caps, new_caps);
+        }
+        added_bytes
+    }
+
+    fn release_va_multi_pool(
+        &mut self,
+        dsp_handle: u64,
+        release_bytes: usize,
+        min_slots: usize,
+    ) -> Result<usize, String> {
+        let meta = self.multi_pool.as_mut().unwrap();
+        let k = meta.info.slot_strides.len();
+        let old_caps: Vec<usize> = meta.pool_storage.iter().map(Vec::len).collect();
+        let surplus_slots: Vec<usize> = (0..k)
+            .map(|c| old_caps[c].saturating_sub(meta.floor_slots[c]))
+            .collect();
+        let surplus_bytes: Vec<usize> = (0..k)
+            .map(|c| surplus_slots[c].saturating_mul(meta.info.slot_strides[c]))
+            .collect();
+        let max_releasable: usize = surplus_bytes.iter().copied().sum();
+        if release_bytes > max_releasable {
+            return Err(format!(
+                "cannot release {:.2} MiB from multi-pool Hexagon expert cache: max releasable is {:.2} MiB",
+                release_bytes as f64 / 1048576.0,
+                max_releasable as f64 / 1048576.0,
+            ));
+        }
+        let mut target_keep_slots = old_caps.clone();
+        let mut rem_drop = release_bytes;
+        for c in (0..k).rev() {
+            if rem_drop == 0 {
+                break;
+            }
+            let stride = meta.info.slot_strides[c];
+            let drop_s = rem_drop.div_ceil(stride).min(surplus_slots[c]);
+            target_keep_slots[c] -= drop_s;
+            rem_drop = rem_drop.saturating_sub(drop_s.saturating_mul(stride));
+        }
+        let kept_sum: usize = target_keep_slots.iter().copied().sum();
+        if kept_sum < min_slots {
+            return Err(format!(
+                "cannot release {:.2} MiB from multi-pool Hexagon expert cache: would leave {kept_sum} < min_slots {min_slots}",
+                release_bytes as f64 / 1048576.0,
+            ));
+        }
+        self.engine.drain_prefetches();
+        let meta = self.multi_pool.as_mut().unwrap();
+        let mut kept_caps = old_caps.clone();
+        let mut freed_bytes = 0usize;
+        for c in 0..k {
+            let stride = meta.info.slot_strides[c];
+            let target_keep = target_keep_slots[c];
+            while meta.pool_storage[c].len() > target_keep {
+                let Some((slab, n_slots)) = meta.pool_slabs[c].pop() else {
+                    break;
+                };
+                self.rpc.unmap_static(slab.dsp_va, slab.size);
+                self.rpc.free_rpcmem(slab.ptr);
+                meta.pool_bytes[c] = meta.pool_bytes[c].saturating_sub(slab.size);
+                self.total_bytes = self.total_bytes.saturating_sub(slab.size);
+                let new_len = meta.pool_storage[c].len().saturating_sub(n_slots);
+                meta.pool_storage[c].truncate(new_len);
+                freed_bytes = freed_bytes.saturating_add(slab.size);
+            }
+            kept_caps[c] = meta.pool_storage[c].len();
+            let mut rem_slots = target_keep.saturating_sub(kept_caps[c]);
+            let slots_per_slab = (EXPERT_CACHE_SLAB_BYTES / stride).max(1);
+            while rem_slots > 0 {
+                let take = rem_slots.min(slots_per_slab);
+                match Self::alloc_and_map_slab(&self.rpc, dsp_handle, take, stride) {
+                    Ok(slab) => {
+                        let slab_idx = meta.pool_slabs[c].len();
+                        for i in 0..take {
+                            let off = i * stride;
+                            meta.pool_storage[c].push(ExpertSlotStorage {
+                                slab_idx,
+                                offset: off,
+                                stride,
+                                ptr: unsafe { slab.ptr.add(off) },
+                                dsp_va: (slab.dsp_va + off as u64) as u32,
+                            });
+                        }
+                        meta.pool_bytes[c] = meta.pool_bytes[c].saturating_add(slab.size);
+                        self.total_bytes = self.total_bytes.saturating_add(slab.size);
+                        freed_bytes = freed_bytes.saturating_sub(slab.size);
+                        meta.pool_slabs[c].push((slab, take));
+                        rem_slots -= take;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        let new_caps: Vec<usize> = meta.pool_storage.iter().map(Vec::len).collect();
+        self.storage.clear();
+        for ps in &meta.pool_storage {
+            self.storage.extend_from_slice(ps);
+        }
+        self.engine.resize_multi_pool_slots(&old_caps, &kept_caps, &new_caps);
+        Ok(freed_bytes)
+    }
+
+    fn restore_va_multi_pool(&mut self, dsp_handle: u64, target_max_va_bytes: usize) -> usize {
+        let (info, top_k, old_caps) = {
+            let meta = self.multi_pool.as_ref().unwrap();
+            (
+                meta.info.clone(),
+                meta.top_k,
+                meta.pool_storage.iter().map(Vec::len).collect::<Vec<_>>(),
+            )
+        };
+        let plan = plan_multi_pool_budget(&info, target_max_va_bytes, top_k, EXPERT_CACHE_SLAB_BYTES);
+        let k = info.slot_strides.len();
+        let target_caps: Vec<usize> = (0..k).map(|c| plan.target_slots[c].max(old_caps[c])).collect();
+        if target_caps == old_caps {
+            return 0;
+        }
+        self.engine.drain_prefetches();
+        let meta = self.multi_pool.as_mut().unwrap();
+        let mut added_bytes = 0usize;
+        for c in 0..k {
+            let stride = info.slot_strides[c];
+            let slots_per_slab = (EXPERT_CACHE_SLAB_BYTES / stride).max(1);
+            let mut need = target_caps[c].saturating_sub(meta.pool_storage[c].len());
+            while need > 0 {
+                let take = need.min(slots_per_slab);
+                match Self::alloc_and_map_slab(&self.rpc, dsp_handle, take, stride) {
+                    Ok(slab) => {
+                        let slab_idx = meta.pool_slabs[c].len();
+                        for i in 0..take {
+                            let off = i * stride;
+                            meta.pool_storage[c].push(ExpertSlotStorage {
+                                slab_idx,
+                                offset: off,
+                                stride,
+                                ptr: unsafe { slab.ptr.add(off) },
+                                dsp_va: (slab.dsp_va + off as u64) as u32,
+                            });
+                        }
+                        meta.pool_bytes[c] = meta.pool_bytes[c].saturating_add(slab.size);
+                        self.total_bytes = self.total_bytes.saturating_add(slab.size);
+                        added_bytes = added_bytes.saturating_add(slab.size);
+                        meta.pool_slabs[c].push((slab, take));
+                        need -= take;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        let new_caps: Vec<usize> = meta.pool_storage.iter().map(Vec::len).collect();
+        if new_caps != old_caps {
+            self.storage.clear();
+            for ps in &meta.pool_storage {
+                self.storage.extend_from_slice(ps);
+            }
+            self.engine.resize_multi_pool_slots(&old_caps, &old_caps, &new_caps);
         }
         added_bytes
     }
@@ -1970,6 +2532,16 @@ impl Drop for HexagonExpertCache {
                 }
             }
         }
+        if let Some(meta) = self.multi_pool.take() {
+            for slabs_c in meta.pool_slabs {
+                for (s, _) in slabs_c {
+                    if s.dsp_va != 0 {
+                        self.rpc.unmap_static(s.dsp_va, s.size);
+                    }
+                    self.rpc.free_rpcmem(s.ptr);
+                }
+            }
+        }
     }
 }
 
@@ -2042,6 +2614,9 @@ mod page_cache_tier_tests {
             is_aegon_q2g32: false,
             is_aegon_q2g64: true,
             is_aegon_3d: false,
+            is_fitq: false,
+            fitq_shared_gu_in: false,
+            fitq_payload_bytes: None,
             aegon_homo_dtype: Some(ExpertDType::Q2G64),
             aegon_mixed_dtypes: None,
             exp_fmt: 3,
@@ -2225,6 +2800,9 @@ mod page_cache_tier_tests {
             is_aegon_q2g32: false,
             is_aegon_q2g64: true,
             is_aegon_3d: false,
+            is_fitq: false,
+            fitq_shared_gu_in: false,
+            fitq_payload_bytes: None,
             aegon_homo_dtype: Some(dt),
             aegon_mixed_dtypes: None,
             exp_fmt: 3,
