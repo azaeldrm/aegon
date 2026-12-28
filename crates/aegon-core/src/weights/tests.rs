@@ -351,12 +351,24 @@ fn aegon_matrix_explicit_dtype_dispatch() {
     let q4_bytes = vec![0u8; q4_g32_total_bytes(2, 32)];
     let q4_rp_bytes = vec![0u8; 2 * q4_row_stride_bytes(32)];
     let q8_bytes = vec![0u8; 2 * 32 + 4];
+    let q8_ple_vals: Vec<f32> = (0..64).map(|i| (i as f32) * 0.03125 - 1.0).collect();
+    let mut q8_ple_bytes = vec![0u8; 2 * q8_row_stride_bytes(32)];
+    for r in 0..2 {
+        let rs = q8_row_stride_bytes(32);
+        crate::quant::quantize_row_packed_q8_g32(
+            &q8_ple_vals[r * 32..(r + 1) * 32],
+            &mut q8_ple_bytes[r * rs..(r + 1) * rs],
+        );
+    }
+    let q8_ple_bad = vec![0u8; 2 * q8_row_stride_bytes(32) - 1];
     {
         let mut wr = AegonWriter::create(&path, ArchId::QwenDense, b"{}", b"").unwrap();
         wr.add_tensor("m_f32", DType::F32, &[2, 4], &f32_bytes).unwrap();
         wr.add_tensor("m_f16", DType::F16, &[2, 4], &f16_bytes).unwrap();
         wr.add_tensor("m_q4", DType::Q4G32, &[2, 32], &q4_bytes).unwrap();
         wr.add_tensor("token_embd.weight", DType::Q4G32, &[2, 32], &q4_rp_bytes).unwrap();
+        wr.add_tensor("per_layer_token_embd.weight", DType::Q8G32, &[2, 32], &q8_ple_bytes).unwrap();
+        wr.add_tensor("ple", DType::Q8G32, &[2, 32], &q8_ple_bad).unwrap();
         wr.add_tensor("m_q8", DType::Q8G32, &[2, 32], &q8_bytes).unwrap();
         wr.add_tensor("m_u16", DType::U16, &[2, 4], &[0u8; 16]).unwrap();
         wr.add_tensor("vec_1d", DType::F32, &[4], &f32_bytes[..16]).unwrap();
@@ -381,6 +393,11 @@ fn aegon_matrix_explicit_dtype_dispatch() {
         ws.matrix("token_embd.weight").unwrap(),
         TensorView::AegonQ4RowPacked { rows: 2, cols: 32, .. }
     ));
+    assert!(matches!(
+        ws.matrix("per_layer_token_embd.weight").unwrap(),
+        TensorView::AegonQ8RowPacked { rows: 2, cols: 32, .. }
+    ));
+    assert!(ws.matrix("ple").is_err());
     assert!(ws.matrix("m_q8").is_err());
     assert!(ws.matrix("m_u16").is_err());
     assert!(ws.matrix("vec_1d").is_err());

@@ -104,6 +104,7 @@ pub(super) fn madvise_random_interior(_ptr: *const u8, _len: usize) -> bool {
 pub enum TensorView<'a> {
     AegonQ4Soa { bytes: &'a [u8], rows: usize, cols: usize },
     AegonQ4RowPacked { bytes: &'a [u8], rows: usize, cols: usize },
+    AegonQ8RowPacked { bytes: &'a [u8], rows: usize, cols: usize },
     AegonQ3Soa { bytes: &'a [u8], rows: usize, cols: usize },
     AegonQ2G32Soa { bytes: &'a [u8], rows: usize, cols: usize },
     AegonQ2G64Soa { bytes: &'a [u8], rows: usize, cols: usize },
@@ -126,6 +127,11 @@ pub(super) fn dequantize_view_row(view: TensorView<'_>, r: usize, dst: &mut [f32
         TensorView::AegonQ4RowPacked { bytes, cols, .. } => {
             let stride = q4_row_stride_bytes(cols);
             dequantize_row_packed_q4_g32(&bytes[r * stride..(r + 1) * stride], dst);
+            Ok(())
+        }
+        TensorView::AegonQ8RowPacked { bytes, cols, .. } => {
+            let stride = q8_row_stride_bytes(cols);
+            dequantize_row_packed_q8_g32(&bytes[r * stride..(r + 1) * stride], dst);
             Ok(())
         }
         TensorView::AegonQ3Soa { bytes, rows, cols } => {

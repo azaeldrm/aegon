@@ -434,6 +434,7 @@ impl Qwen35CpuModel {
                             let (r, c) = match v {
                                 TensorView::AegonQ4Soa { rows, cols, .. }
                                 | TensorView::AegonQ4RowPacked { rows, cols, .. }
+                                | TensorView::AegonQ8RowPacked { rows, cols, .. }
                                 | TensorView::AegonQ3Soa { rows, cols, .. }
                                 | TensorView::AegonQ2G32Soa { rows, cols, .. }
                                 | TensorView::AegonQ2G64Soa { rows, cols, .. }

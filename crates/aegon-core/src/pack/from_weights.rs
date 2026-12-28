@@ -954,6 +954,14 @@ pub(super) fn pack_from_weight_source(
                         &mut stats,
                         tracker,
                     )?,
+                    EngramDType::Q8 => pack_gguf_q8_rowpacked_streaming(
+                        &w,
+                        "per_layer_token_embd.weight",
+                        verbose,
+                        &mut writer,
+                        &mut stats,
+                        tracker,
+                    )?,
                     EngramDType::Bf16 => pack_gguf_bf16_rowpacked_streaming(
                         &w,
                         "per_layer_token_embd.weight",

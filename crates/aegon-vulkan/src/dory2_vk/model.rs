@@ -197,6 +197,7 @@ fn release_matrix_pages(weights: &WeightSource, name: &str) {
         let bytes = match view {
             TensorView::AegonQ4Soa { bytes, .. }
             | TensorView::AegonQ4RowPacked { bytes, .. }
+            | TensorView::AegonQ8RowPacked { bytes, .. }
             | TensorView::AegonQ3Soa { bytes, .. }
             | TensorView::AegonQ2G32Soa { bytes, .. }
             | TensorView::AegonQ2G64Soa { bytes, .. }

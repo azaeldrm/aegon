@@ -461,6 +461,81 @@ pub(super) fn pack_gguf_q4_rowpacked_streaming(
     Ok(())
 }
 
+pub(super) fn pack_gguf_q8_rowpacked_streaming(
+    w: &WeightSource,
+    name: &str,
+    verbose: bool,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+    tracker: &mut ProgressTracker<'_>,
+) -> Result<(), PackError> {
+    let (src, rows, cols) = PackMatSrc::open(w, name)?;
+    if !cols.is_multiple_of(32) {
+        return Err(PackError::Format(format!(
+            "Q8_G32 requires cols % 32 == 0 for {name} (got {cols})"
+        )));
+    }
+    let row_out_bytes = q8_row_stride_bytes(cols);
+    let chunk_rows = (32 * 1024 * 1024 / row_out_bytes.max(1)).clamp(64, 131072);
+    let alloc_rows = chunk_rows.min(rows.max(1));
+    let n_threads = pack_thread_count();
+
+    let tidx = writer
+        .begin_streaming_tensor(name, DType::Q8G32, &[rows as u64, cols as u64])
+        .map_err(PackError::Io)?;
+    let mut out_buf = vec![0u8; alloc_rows * row_out_bytes];
+    let mut done = 0usize;
+    while done < rows {
+        let take = alloc_rows.min(rows - done);
+        let out_slice = &mut out_buf[..take * row_out_bytes];
+        let per_thr = take.div_ceil(n_threads);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            let mut out_rem = out_slice;
+            let mut r0 = 0usize;
+            while r0 < take {
+                let cnt = per_thr.min(take - r0);
+                let (o_ch, o_next) = out_rem.split_at_mut(cnt * row_out_bytes);
+                let start_r = done + r0;
+                out_rem = o_next;
+                r0 += cnt;
+                let err_ref = &first_err;
+                s.spawn(move || {
+                    let mut f32_row = vec![0.0f32; cols];
+                    for r in 0..cnt {
+                        if let Err(e) = src.read_row(start_r + r, &mut f32_row) {
+                            let mut guard = err_ref.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            return;
+                        }
+                        let out_row = &mut o_ch[r * row_out_bytes..(r + 1) * row_out_bytes];
+                        quantize_row_packed_q8_g32(&f32_row, out_row);
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(PackError::Format(e));
+        }
+        let chunk_out_bytes = take * row_out_bytes;
+        writer
+            .write_tensor_chunk(tidx, &out_buf[..chunk_out_bytes])
+            .map_err(PackError::Io)?;
+        w.release_matrix_rows(name, done, done + take);
+        done += take;
+        tracker.advance(chunk_out_bytes as u64, format!("Packing {name}"))?;
+    }
+    w.release_tensor_pages(name);
+    stats.q8_row_tensors += 1;
+    stats.q8_row_bytes += (rows as u64) * (row_out_bytes as u64);
+    if verbose {
+        eprintln!("  [{name}] {rows}x{cols} row-packed Q8_G32 done");
+    }
+    Ok(())
+}
+
 pub(super) fn pack_gguf_bf16_rowpacked_streaming(
     w: &WeightSource,
     name: &str,

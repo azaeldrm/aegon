@@ -28,7 +28,8 @@ use crate::quant::{
     bf16_to_f32, f16_to_f32, f32_to_f16, fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes,
     q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
     q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes, q4_row_stride_bytes,
-    quantize_row_packed_q4_g32, quantize_row_packed_q4_g32_mse, quantize_row_q2_g32, quantize_row_q2_g32_mse, quantize_row_q2_g64,
+    q8_row_stride_bytes, quantize_row_packed_q4_g32, quantize_row_packed_q4_g32_mse,
+    quantize_row_packed_q8_g32, quantize_row_q2_g32, quantize_row_q2_g32_mse, quantize_row_q2_g64,
     quantize_row_q3_g32, quantize_row_q4_g32, quantize_row_q4_g32_mse,
 };
 use crate::tokenizer::AegonTokenizer;
