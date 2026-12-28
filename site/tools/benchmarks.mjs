@@ -59,10 +59,10 @@ ${models.map(row).join("\n")}
 
 const figure = (m) => {
   const [mode, label] = MODES.find(([o]) => m[o]);
-  return `${label.split(" ")[0]}: ${num(m[mode].reads)} tok/s prefill, ${num(m[mode].writes)} tok/s decode.`;
+  return `${num(m[mode].writes)} tok/s${mode === "hexagon" ? "" : ` <em>${label.split(" ")[1]}</em>`}`;
 };
 const byName = Object.fromEntries(models.map((m) => [m.name, m]));
-next = next.replace(/(<span class="fig" data-model="([^"]+)">)[^<]*(<\/span>)/g, (_, open, name, close) => `${open}${byName[name] ? figure(byName[name]) : "Not benchmarked yet."}${close}`);
+next = next.replace(/(<span class="fig" data-model="([^"]+)">)(?:[^<]|<em>[^<]*<\/em>)*(<\/span>)/g, (_, open, name, close) => `${open}${byName[name] ? figure(byName[name]) : "Not benchmarked yet."}${close}`);
 
 if (process.argv.includes("--check")) {
   if (next !== html) { console.error("index.html is out of date: run node tools/benchmarks.mjs"); process.exit(1); }
