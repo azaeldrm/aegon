@@ -212,8 +212,11 @@ for (const [reducedMotion, [width, height]] of [["no-preference", [1280, 800]], 
   if (reducedMotion === "reduce") { if (early) bad.push("the page decodes with reduced motion"); }
   else if (!early) bad.push("no decode on landing");
   else if (early.w !== early.vw || early.h !== early.vh) bad.push(`decode does not fill the screen: ${early.w}x${early.h} on ${early.vw}x${early.vh}`);
-  await page.waitForTimeout(1800);
-  if (await page.locator("canvas.decoder").count()) bad.push("decode still on screen after 1.8 s");
+  await page.waitForTimeout(800);
+  if (reducedMotion !== "reduce" && !await page.locator("canvas.decoder").count()) bad.push("decode ended before 0.8 s: it should hold");
+  if (reducedMotion !== "reduce" && !await page.evaluate(() => document.querySelector(".gmark").classList.contains("dark") && /[▓▒░█#%/]/.test(document.querySelector(".stats .sc").textContent))) bad.push("the hero intro started under the decode");
+  await page.waitForTimeout(1900);
+  if (await page.locator("canvas.decoder").count()) bad.push("decode still on screen after 2.7 s");
   if (await page.evaluate(() => document.documentElement.classList.contains("decode"))) bad.push("the cover is still up");
   await context.close();
   return bad;
@@ -291,9 +294,9 @@ cases.push(["toggle replays the glitch", async () => {
 for (const reducedMotion of ["no-preference", "reduce"]) cases.push([`motion with ${reducedMotion}`, async () => {
   const { context, page, bad } = await open({ theme: "dark", viewport: { width: 1280, height: 800 }, reducedMotion });
   const state = () => page.evaluate(() => document.documentElement.dataset.motion);
-  await page.waitForTimeout(1800);
+  await page.waitForTimeout(5000);
   const clean = () => page.evaluate(() => !document.querySelector(".gmark").classList.contains("glitching") && !document.querySelector(".gmark").classList.contains("dark"));
-  if (!await clean()) bad.push("the mark has not settled 1.8 s after load");
+  if (!await clean()) bad.push("the mark has not settled 5 s after load");
   const nums = await page.evaluate(() => [...document.querySelectorAll(".stats .sc")].map((e) => e.textContent).join("|"));
   if (nums !== "1,270|42.4|1.39") bad.push(`hero numbers did not settle: ${nums}`);
   if (reducedMotion === "reduce") {

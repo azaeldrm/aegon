@@ -46,17 +46,19 @@
     for (const k of ["bg", "line", "text", "text-muted", "signal", "signal-text", "bar-2", "bar-3", "surface", "ch-a", "ch-b"]) colors[k] = cs.getPropertyValue("--" + k).trim();
   };
   readColors();
+  let decoding = root.classList.contains("decode") && on() && !document.hidden;
 
   const decoder = () => {
-    if (!root.classList.contains("decode")) return;
-    if (!on() || document.hidden) { root.classList.remove("decode"); return; }
+    if (!root.classList.contains("decode")) { decoding = false; return; }
+    if (!on() || document.hidden) { decoding = false; root.classList.remove("decode"); return; }
     const canvas = document.createElement("canvas");
     canvas.className = "decoder";
     canvas.setAttribute("aria-hidden", "true");
     document.body.append(canvas);
     const ctx = canvas.getContext("2d");
     const GLYPHS = "▓▒░█#%/<>=+:01";
-    const TOTAL = 1150;
+    const HOLD = 1000;
+    const TOTAL = HOLD + 930;
     let W = 0, H = 0, cell = 14, cols = 0, rows = 0, x0 = 0, y0 = 0, cells = [];
     const layout = () => {
       const dpr = Math.min(devicePixelRatio || 1, 2);
@@ -69,7 +71,7 @@
       cells = Array.from({ length: cols * rows }, (_, i) => {
         const r = Math.floor(i / cols), c = i % cols;
         const sweep = r / rows * 0.7 + Math.abs(c / cols - 0.5) * 0.18;
-        return { at: 220 + sweep * 640 + rand() * 230, g: Math.floor(rand() * GLYPHS.length), lit: rand() < 0.05 };
+        return { at: HOLD + sweep * 640 + rand() * 230, g: Math.floor(rand() * GLYPHS.length), lit: rand() < 0.05 };
       });
       ctx.font = `500 ${Math.round(cell * 0.82)}px ${getComputedStyle(root).getPropertyValue("--font-mono") || "monospace"}`;
       ctx.textAlign = "center"; ctx.textBaseline = "middle";
@@ -79,7 +81,7 @@
     const draw = () => {
       if (shift.length !== rows) shift = new Float32Array(rows);
       shift.fill(0);
-      if (t > 260 && t < 900 && rand() < 0.45) {
+      if (t > 120 && t < HOLD + 680 && rand() < (t < HOLD ? 0.3 : 0.45)) {
         const band = Math.floor(rand() * rows), len = 1 + Math.floor(rand() * 4), dx = (rand() < 0.5 ? -1 : 1) * cell * (1 + Math.floor(rand() * 3));
         for (let r = band; r < Math.min(rows, band + len); r++) shift[r] = dx;
       }
@@ -102,6 +104,7 @@
           if (left >= 0 && left > 70) continue;
           const x = x0 + c * cell + cell / 2 + dx, cy = y + cell / 2;
           if (rand() < 0.3) k.g = Math.floor(rand() * GLYPHS.length);
+          if (t < HOLD && rand() < 0.004) k.lit = !k.lit;
           const ch = GLYPHS[k.g];
           if (left >= 0) {
             ctx.fillStyle = colors["ch-a"]; ctx.fillText(ch, x - 1.5, cy);
@@ -124,6 +127,8 @@
       canvas.remove();
       root.classList.remove("decode");
       removeEventListener("resize", layout);
+      decoding = false;
+      for (const f of listeners) f();
     };
     const r = runner((dt) => {
       t += dt; acc += dt;
@@ -231,7 +236,7 @@
       return frames;
     };
     let t = 0, booted = !on(), nextTear = 3500 + rand() * 2500, tear = null, tearAt = 0, lastFrame = -1, visible = false;
-    if (!booted) mark.classList.add("dark");
+    if (!booted) { mark.classList.add("dark"); for (const n of numbers) n.el.textContent = scramble(n.text, 0); }
     const settleNumbers = () => { for (const n of numbers) n.el.textContent = n.text; };
     const finishBoot = () => { booted = true; clean(); mark.classList.remove("dark"); settleNumbers(); };
     const r = runner((dt) => {
@@ -259,7 +264,7 @@
     const update = () => {
       if (!on()) { if (!booted) finishBoot(); if (tear) { tear = null; clean(); } }
       top.classList.toggle("vis", visible && !document.hidden);
-      r.set(visible);
+      r.set(visible && !decoding);
     };
     watch(top, (v) => { visible = v; update(); });
     listeners.push(update);
