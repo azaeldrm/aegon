@@ -1196,7 +1196,12 @@ fn test_fitq_matrix_matvec_and_dequantize_all_codes() {
     let cols = 128usize;
     let mut rng = 0xDEAD_BEEF_CAFE_1234u64;
     let x: Vec<f32> = (0..cols).map(|_| test_rng_f32(&mut rng)).collect();
-    let code_names = ["fq1p5", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "plain8"];
+    let code_names: Vec<&str> = FITQ_CODES
+        .iter()
+        .map(|c| c.name)
+        .chain(std::iter::once("plain8"))
+        .collect();
+    assert_eq!(code_names.len(), 16);
     let rot_configs = [(1usize, 1usize), (64usize, 1usize), (64usize, 32usize)];
 
     for cname in code_names {
@@ -1224,9 +1229,7 @@ fn test_fitq_matrix_matvec_and_dequantize_all_codes() {
             } else {
                 let spec = fitq_code_by_name(cname).unwrap();
                 let nw = (rows / 16) * (cols / 16) * spec.words_per_tile;
-                let words: Vec<u32> = (0..nw)
-                    .map(|_| test_rng_u32(&mut rng) & 0x0101_0101)
-                    .collect();
+                let words: Vec<u32> = (0..nw).map(|_| test_rng_u32(&mut rng)).collect();
                 let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 (spec.id, spec.default_unit, raw)
             };
@@ -1364,4 +1367,324 @@ fn test_pack_dense_fitq_from_hf_and_base_roundtrip() {
     let _ = fs::remove_file(&base_out);
     let _ = fs::remove_file(&out_from_hf);
     let _ = fs::remove_file(&out_from_base);
+}
+
+#[test]
+fn test_fitq_matrix_header_rejects_overlapping_and_out_of_order_spans() {
+    let rows = 64usize;
+    let cols = 64usize;
+    let spec = fitq_code_by_name("fq2").unwrap();
+    let streams = vec![0u8; (rows / 16) * (cols / 16) * spec.words_per_tile * 4];
+    let s_row = vec![0.02f32; rows];
+    let in_signs = vec![0x55AA_55AAu32; cols.div_ceil(32)];
+    let out_signs = vec![0x33CC_33CCu32; rows.div_ceil(32)];
+    let (rec, hdr) = pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id: spec.id,
+            rot_in: 64,
+            rot_out: 32,
+            unit: spec.default_unit,
+            streams_or_u8: &streams,
+            s_row: &s_row,
+            out_signs_words: Some(&out_signs),
+            in_signs_words: Some(&in_signs),
+        },
+    )
+    .unwrap();
+    assert!(FitqMatrixHeader::from_bytes(&rec).is_ok());
+
+    let set_word = |buf: &mut [u8], idx: usize, val: u32| {
+        buf[idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());
+    };
+
+    let mut srow_overlaps_streams = rec.clone();
+    set_word(&mut srow_overlaps_streams, 9, hdr.streams_off_w);
+    assert!(FitqMatrixHeader::from_bytes(&srow_overlaps_streams).is_err());
+
+    let mut in_signs_overlaps_srow = rec.clone();
+    set_word(&mut in_signs_overlaps_srow, 10, hdr.srow_off_w);
+    assert!(FitqMatrixHeader::from_bytes(&in_signs_overlaps_srow).is_err());
+
+    let mut out_signs_overlaps_in_signs = rec.clone();
+    set_word(&mut out_signs_overlaps_in_signs, 11, hdr.in_signs_off_w);
+    assert!(FitqMatrixHeader::from_bytes(&out_signs_overlaps_in_signs).is_err());
+
+    let mut signs_swapped = rec.clone();
+    set_word(&mut signs_swapped, 10, hdr.out_signs_off_w);
+    set_word(&mut signs_swapped, 11, hdr.in_signs_off_w);
+    assert!(FitqMatrixHeader::from_bytes(&signs_swapped).is_err());
+}
+
+#[test]
+fn test_fitq_matrix_record_validation_srow_sign_tails_and_ring_pad() {
+    let rows = 48usize;
+    let cols = 48usize;
+    let spec = fitq_code_by_name("fq2").unwrap();
+    let streams = vec![0u8; (rows / 16) * (cols / 16) * spec.words_per_tile * 4];
+    let s_row = vec![0.02f32; rows];
+    let valid_signs = vec![0x0000_FFFFu32, 0x0000_FFFFu32];
+
+    let (rec, hdr) = pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id: spec.id,
+            rot_in: 16,
+            rot_out: 16,
+            unit: spec.default_unit,
+            streams_or_u8: &streams,
+            s_row: &s_row,
+            out_signs_words: Some(&valid_signs),
+            in_signs_words: Some(&valid_signs),
+        },
+    )
+    .unwrap();
+    assert_eq!(validate_fitq_matrix_record(&rec).unwrap(), hdr);
+
+    let set_word = |buf: &mut [u8], idx: usize, val: u32| {
+        buf[idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    let x = vec![0.5f32; cols];
+    let mut y = vec![0.0f32; rows];
+
+    for bad_s in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.0f32,
+        1e-40f32,
+    ] {
+        let mut bad = rec.clone();
+        set_word(&mut bad, hdr.srow_off_w as usize + 3, bad_s.to_bits());
+        assert!(validate_fitq_matrix_record(&bad).is_err(), "accepted bad s_row={bad_s}");
+        assert!(matvec_fitq_matrix_f32(&bad, &x, &mut y).is_err());
+        assert!(matvec_fitq_matrix_with_header_f32(&hdr, &bad, &x, &mut y).is_err());
+    }
+
+    let bad_signs = vec![0x0000_FFFFu32, 0x0001_0000u32];
+    assert!(pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id: spec.id,
+            rot_in: 16,
+            rot_out: 16,
+            unit: spec.default_unit,
+            streams_or_u8: &streams,
+            s_row: &s_row,
+            out_signs_words: Some(&valid_signs),
+            in_signs_words: Some(&bad_signs),
+        },
+    )
+    .is_err());
+    assert!(pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id: spec.id,
+            rot_in: 16,
+            rot_out: 16,
+            unit: spec.default_unit,
+            streams_or_u8: &streams,
+            s_row: &s_row,
+            out_signs_words: Some(&bad_signs),
+            in_signs_words: Some(&valid_signs),
+        },
+    )
+    .is_err());
+
+    let mut bad_in = rec.clone();
+    set_word(&mut bad_in, hdr.in_signs_off_w as usize + 1, 0x0001_0000u32);
+    assert!(validate_fitq_matrix_record(&bad_in).is_err());
+    assert!(matvec_fitq_matrix_with_header_f32(&hdr, &bad_in, &x, &mut y).is_err());
+
+    let mut bad_out = rec.clone();
+    set_word(&mut bad_out, hdr.out_signs_off_w as usize + 1, 0x8000_0000u32);
+    assert!(validate_fitq_matrix_record(&bad_out).is_err());
+    assert!(matvec_fitq_matrix_with_header_f32(&hdr, &bad_out, &x, &mut y).is_err());
+
+    let fq1p75 = fitq_code_by_name("fq1p75").unwrap();
+    let mut ring_words = vec![0u32; 4];
+    let mut q_out = vec![0u8; 8 * fq1p75.vec_len];
+    assert!(decode_ring_q(fq1p75, 8, &ring_words, &mut q_out).is_ok());
+    ring_words[1] = 1;
+    assert!(decode_ring_q(fq1p75, 8, &ring_words, &mut q_out).is_err());
+
+    let fq3 = fitq_code_by_name("fq3").unwrap();
+    let (wc, wf) = ring_word_counts(fq3, 12).unwrap();
+    let mut fq3_words = vec![0u32; wc + wf];
+    let mut q3_out = vec![0u8; 12 * fq3.vec_len];
+    assert!(decode_ring_q(fq3, 12, &fq3_words, &mut q3_out).is_ok());
+    fq3_words[wc + wf - 1] = 0x1000_0000;
+    assert!(decode_ring_q(fq3, 12, &fq3_words, &mut q3_out).is_err());
+
+    let fq5 = fitq_code_by_name("fq5").unwrap();
+    let (wc5, wf5) = ring_word_counts(fq5, 12).unwrap();
+    let mut fq5_words = vec![0u32; wc5 + wf5];
+    let mut q5_out = vec![0u8; 12 * fq5.vec_len];
+    assert!(decode_ring_q(fq5, 12, &fq5_words, &mut q5_out).is_ok());
+    fq5_words[wc5 + wf5 - 1] = 0x4000_0000;
+    assert!(decode_ring_q(fq5, 12, &fq5_words, &mut q5_out).is_err());
+}
+
+fn write_custom_dense_ckpt(dir: &Path, mats: &[(&str, usize, usize, &str, &[u8], &[f32])]) {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+    let mut owned_parts: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
+    let mut t_entries = Vec::new();
+    let mut ts_entries = Vec::new();
+    for &(name, rows, cols, cname, streams_raw, s_row) in mats {
+        let s_row_raw: Vec<u8> = s_row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut part_pairs = BTreeMap::new();
+        let mut hash_chunks: Vec<&[u8]> = Vec::new();
+        let st_key = format!("{name}.streams");
+        owned_parts.push((
+            st_key.clone(),
+            "U32".into(),
+            vec![(streams_raw.len() / 4) as u64],
+            streams_raw.to_vec(),
+        ));
+        part_pairs.insert("streams", st_key);
+        let srow_key = format!("{name}.s_row");
+        owned_parts.push((srow_key.clone(), "F32".into(), vec![rows as u64], s_row_raw));
+        part_pairs.insert("s_row", srow_key);
+        let mut parts_json_entries = Vec::new();
+        for (pk, pv) in &part_pairs {
+            parts_json_entries.push(format!("\"{pk}\":\"{pv}\""));
+            let (_, _, _, raw) = owned_parts.iter().find(|(n, _, _, _)| n == pv).unwrap();
+            hash_chunks.push(raw.as_slice());
+        }
+        let t_sha = bytes_to_hex(&sha256_chunks(&hash_chunks));
+        let spec = fitq_code_by_name(cname).unwrap();
+        t_entries.push(format!(
+            "\"{name}\":{{\"code\":\"{cname}\",\"effort\":\"1x\",\"kind\":\"packed\",\"layer\":0,\"parts\":{{{}}},\"role\":\"dense\",\"rot_in\":1,\"rot_out\":1,\"shape\":[{rows},{cols}],\"shard\":0,\"sign_in\":null,\"tile_order\":\"input_major\",\"unit\":{:.10}}}",
+            parts_json_entries.join(","),
+            spec.default_unit
+        ));
+        ts_entries.push(format!("\"{name}\":\"{t_sha}\""));
+    }
+    let st_refs: Vec<(&str, &str, &[u64], &[u8])> = owned_parts
+        .iter()
+        .map(|(n, dt, sh, b)| (n.as_str(), dt.as_str(), sh.as_slice(), b.as_slice()))
+        .collect();
+    let (shard_bytes, data_off) = make_st_shard_bytes(&st_refs);
+    let shard_name = "model-00000-of-00001.safetensors";
+    fs::write(dir.join(shard_name), &shard_bytes).unwrap();
+    let shard_sha = sha256_hex(&shard_bytes);
+    let tensors_json = format!("{{{}}}", t_entries.join(","));
+    let ts_json = format!("{{{}}}", ts_entries.join(","));
+    let tensors_val = parse_json(tensors_json.as_bytes()).unwrap();
+    let ts_val = parse_json(ts_json.as_bytes()).unwrap();
+    let weights_sha = compute_weights_sha256_v2(&tensors_val, &ts_val).unwrap();
+    let zero_sig = "0".repeat(64);
+    let mk_manifest = |sig: &str| {
+        format!(
+            "{{\"format\":\"FITQ\",\"meta\":{{\"a8_block_size\":128,\"names\":{{\"embedding\":\"model.embed_tokens.weight\",\"experts\":\"model.layers.{{l}}.mlp.experts.\",\"head\":\"lm_head.weight\",\"layers\":\"model.layers.\"}},\"partial\":null,\"shards\":[{{\"bytes\":{},\"data_offset\":{data_off},\"file\":\"{shard_name}\",\"sha256\":\"{shard_sha}\"}}],\"signature\":\"{sig}\",\"tensor_sha256\":{ts_json},\"weights_sha256\":\"{weights_sha}\"}},\"tensors\":{tensors_json},\"tile_order\":\"input_major\",\"version\":2}}",
+            shard_bytes.len()
+        )
+    };
+    let sig = sha256_hex(mk_manifest(&zero_sig).as_bytes());
+    fs::write(dir.join("fitq_manifest.json"), mk_manifest(&sig).as_bytes()).unwrap();
+}
+
+#[test]
+fn test_pack_dense_fitq_atomicity_aliasing_and_unmatched() {
+    let hs = 64usize;
+    let inter = 128usize;
+    let q_dim = 64usize;
+    let kv_dim = 64usize;
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("aegon-dense-fitq-atomicity-{pid}"));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let hf_dir = root.join("hf");
+    let base_path = root.join("base.aegon");
+    let out_dir = root.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let out_path = out_dir.join("existing.aegon");
+    build_synthetic_dense_hf_dir(&hf_dir, hs, inter, q_dim, kv_dim);
+    let pack_opts = crate::pack::PackOptions::new(crate::pack::PackProfile::Q4);
+    crate::pack::pack_file(&hf_dir, &base_path, &pack_opts, &mut |_| true).unwrap();
+    let orig_base = fs::read(&base_path).unwrap();
+
+    let ckpt_zero = root.join("ckpt_zero");
+    let spec = fitq_code_by_name("fq2").unwrap();
+    let st_64 = vec![0u8; (64 / 16) * (64 / 16) * spec.words_per_tile * 4];
+    let srow_64 = vec![0.02f32; 64];
+    write_custom_dense_ckpt(
+        &ckpt_zero,
+        &[("lm_head.weight", 64, 64, "fq2", &st_64, &srow_64)],
+    );
+
+    assert!(pack_dense_fitq_from_base(&base_path, &ckpt_zero, &base_path, false, false, true).is_err());
+    assert_eq!(fs::read(&base_path).unwrap(), orig_base);
+
+    #[cfg(unix)]
+    {
+        let alias_link = root.join("base-alias.aegon");
+        std::os::unix::fs::symlink(&base_path, &alias_link).unwrap();
+        assert!(
+            pack_dense_fitq_from_base(&base_path, &ckpt_zero, &alias_link, false, false, true)
+                .is_err()
+        );
+        assert_eq!(fs::read(&base_path).unwrap(), orig_base);
+    }
+
+    let sentinel = b"PREEXISTING_VALID_OUTPUT_SENTINEL".to_vec();
+    fs::write(&out_path, &sentinel).unwrap();
+    assert!(pack_dense_fitq_from_base(&base_path, &ckpt_zero, &out_path, false, false, true).is_err());
+    assert_eq!(fs::read(&out_path).unwrap(), sentinel);
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1);
+
+    let ckpt_bad_srow = root.join("ckpt_bad_srow");
+    let mut bad_srow = vec![0.02f32; 64];
+    bad_srow[5] = f32::NAN;
+    write_custom_dense_ckpt(
+        &ckpt_bad_srow,
+        &[(
+            "model.layers.0.self_attn.q_proj.weight",
+            64,
+            64,
+            "fq2",
+            &st_64,
+            &bad_srow,
+        )],
+    );
+    assert!(
+        pack_dense_fitq_from_base(&base_path, &ckpt_bad_srow, &out_path, false, false, true)
+            .is_err()
+    );
+    assert_eq!(fs::read(&out_path).unwrap(), sentinel);
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1);
+
+    let ckpt_unmatched = root.join("ckpt_unmatched");
+    write_custom_dense_ckpt(
+        &ckpt_unmatched,
+        &[
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                64,
+                64,
+                "fq2",
+                &st_64,
+                &srow_64,
+            ),
+            ("z_extra.weight", 64, 64, "fq2", &st_64, &srow_64),
+            ("lm_head.weight", 64, 64, "fq2", &st_64, &srow_64),
+        ],
+    );
+    let rep =
+        pack_dense_fitq_from_base(&base_path, &ckpt_unmatched, &out_path, false, false, true)
+            .unwrap();
+    assert_eq!(rep.fitq_tensors, 1);
+    assert_eq!(
+        rep.unmatched_records,
+        vec!["lm_head.weight".to_string(), "z_extra.weight".to_string()]
+    );
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1);
+
+    let _ = fs::remove_dir_all(&root);
 }

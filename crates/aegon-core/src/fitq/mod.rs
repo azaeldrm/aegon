@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::format::{AegonFile, AegonWriter, DType, MmapFile};
 use crate::json::{JsonValue, parse_json};
@@ -1073,6 +1074,89 @@ pub fn validate_signs_words(words: &[u32], n: usize, block: usize) -> Result<(),
     Ok(())
 }
 
+#[inline]
+fn read_u32_at(bytes: &[u8], word_idx: usize) -> u32 {
+    let o = word_idx * 4;
+    u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+}
+
+fn validate_signs_words_at(
+    bytes: &[u8],
+    word_off: usize,
+    n: usize,
+    block: usize,
+) -> Result<(), String> {
+    if n == 0 || !block.is_power_of_two() || !n.is_multiple_of(block) {
+        return Err(format!("invalid FITQ signs n={n} block={block}"));
+    }
+    let need = n.div_ceil(32);
+    let end_b = word_off
+        .checked_add(need)
+        .and_then(|w| w.checked_mul(4))
+        .ok_or_else(|| "FITQ signs offset overflow".to_string())?;
+    if end_b > bytes.len() {
+        return Err(format!("FITQ signs span ends at byte {end_b} > {}", bytes.len()));
+    }
+    let rem = n & 31;
+    if rem != 0 {
+        let pad_mask = !((1u32 << rem) - 1);
+        let tail = read_u32_at(bytes, word_off + need - 1);
+        if (tail & pad_mask) != 0 {
+            return Err(format!(
+                "FITQ signs tail word has non-zero unused high bits 0x{:08x}",
+                tail & pad_mask
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_signs_and_fwht_in_f32_bytes(
+    src: &[f32],
+    rot_in: usize,
+    bytes: &[u8],
+    in_signs_off_w: usize,
+    dst: &mut [f32],
+) -> Result<(), String> {
+    let n = src.len();
+    if dst.len() != n {
+        return Err(format!("FITQ dst len {} != src len {n}", dst.len()));
+    }
+    if rot_in <= 1 {
+        dst.copy_from_slice(src);
+        return Ok(());
+    }
+    validate_signs_words_at(bytes, in_signs_off_w, n, rot_in)?;
+    for i in 0..n {
+        let w = read_u32_at(bytes, in_signs_off_w + (i >> 5));
+        let neg = (w >> (i & 31)) & 1;
+        dst[i] = if neg != 0 { -src[i] } else { src[i] };
+    }
+    fwht_inplace_f32(dst, rot_in)
+}
+
+fn apply_fwht_and_signs_out_f32_bytes(
+    buf: &mut [f32],
+    rot_out: usize,
+    bytes: &[u8],
+    out_signs_off_w: usize,
+) -> Result<(), String> {
+    if rot_out <= 1 {
+        return Ok(());
+    }
+    let n = buf.len();
+    validate_signs_words_at(bytes, out_signs_off_w, n, rot_out)?;
+    fwht_inplace_f32(buf, rot_out)?;
+    for (i, v) in buf.iter_mut().enumerate() {
+        let w = read_u32_at(bytes, out_signs_off_w + (i >> 5));
+        let neg = (w >> (i & 31)) & 1;
+        if neg != 0 {
+            *v = -*v;
+        }
+    }
+    Ok(())
+}
+
 pub fn decode_signs(words: &[u32], n: usize, block: usize) -> Result<Vec<u8>, String> {
     validate_signs_words(words, n, block)?;
     let mut neg = Vec::with_capacity(n);
@@ -1238,34 +1322,42 @@ fn silu_f32(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-pub fn matvec_fitq_hvx_a8(
+fn matvec_fitq_hvx_core<R: Fn(usize) -> u32, S: Fn(usize) -> f32>(
     code_id: u8,
     rows: usize,
     cols: usize,
-    streams_hvx: &[u32],
-    s_row: &[f32],
+    stream_word_len: usize,
+    read_stream_word: R,
+    read_srow: S,
     unit: f32,
     x_rot: &[f32],
     use_a8: bool,
+    validate_srow: bool,
     out: &mut [f32],
 ) -> Result<(), String> {
     if rows == 0 || cols == 0 || !rows.is_multiple_of(16) || !cols.is_multiple_of(16) {
         return Err(format!("FITQ matvec shape [{rows}, {cols}] must be multiples of 16"));
     }
-    if x_rot.len() != cols || out.len() != rows || s_row.len() != rows {
+    if x_rot.len() != cols || out.len() != rows {
         return Err(format!(
-            "FITQ matvec len mismatch: shape=[{rows},{cols}] x={} out={} s_row={}",
+            "FITQ matvec len mismatch: shape=[{rows},{cols}] x={} out={}",
             x_rot.len(),
-            out.len(),
-            s_row.len()
+            out.len()
         ));
     }
     let need_w = fitq_matrix_payload_words(code_id, rows, cols)?;
-    if streams_hvx.len() < need_w {
+    if stream_word_len < need_w {
         return Err(format!(
-            "FITQ matvec streams too short: {} < {need_w}",
-            streams_hvx.len()
+            "FITQ matvec streams too short: {stream_word_len} < {need_w}"
         ));
+    }
+    if validate_srow {
+        for r in 0..rows {
+            let s = read_srow(r);
+            if !s.is_finite() || s.abs() < f32::MIN_POSITIVE {
+                return Err(format!("FITQ s_row[{r}]={s} is not finite normal"));
+            }
+        }
     }
 
     let b_a8 = 128usize.min(cols.isolate_lowest_one());
@@ -1295,12 +1387,12 @@ pub fn matvec_fitq_hvx_a8(
                     let c0 = blk * b_a8;
                     for c in 0..b_a8 {
                         let bi = row_byte_off + c0 + c;
-                        let u = (streams_hvx[bi >> 2] >> ((bi & 3) * 8)) & 0xFF;
+                        let u = (read_stream_word(bi >> 2) >> ((bi & 3) * 8)) & 0xFF;
                         d += (u as i32) * (a_q[c0 + c] as i32);
                     }
                     acc_f += a_sc[blk] * (d as f32);
                 }
-                out[r] = s_row[r] * (acc_f - centre * sc_sum_a);
+                out[r] = read_srow(r) * (acc_f - centre * sc_sum_a);
             }
         } else {
             for r in 0..rows {
@@ -1308,10 +1400,10 @@ pub fn matvec_fitq_hvx_a8(
                 let mut sum = 0.0f32;
                 for c in 0..cols {
                     let bi = row_byte_off + c;
-                    let u = (streams_hvx[bi >> 2] >> ((bi & 3) * 8)) & 0xFF;
+                    let u = (read_stream_word(bi >> 2) >> ((bi & 3) * 8)) & 0xFF;
                     sum += ((u as f32) - centre) * x_rot[c];
                 }
-                out[r] = s_row[r] * sum;
+                out[r] = read_srow(r) * sum;
             }
         }
         return Ok(());
@@ -1325,7 +1417,11 @@ pub fn matvec_fitq_hvx_a8(
     let n_grp = nt_n.div_ceil(FITQ_HVX_TILE_GROUP);
     let mut tile_words = [0u32; 48];
     let mut tile_q = [0u8; 256];
-    let mut acc_blk = vec![0i32; FITQ_HVX_TILE_GROUP * 16 * n_blocks];
+    let mut acc_blk = if use_a8 {
+        vec![0i32; FITQ_HVX_TILE_GROUP * 16 * n_blocks]
+    } else {
+        Vec::new()
+    };
     let mut acc_f32 = [0.0f32; FITQ_HVX_TILE_GROUP * 16];
 
     for grp in 0..n_grp {
@@ -1343,7 +1439,8 @@ pub fn matvec_fitq_hvx_a8(
             let blk = c0 / b_a8;
             for lane in 0..g_tiles {
                 for w in 0..w_words {
-                    tile_words[w] = streams_hvx[grp_word_off + (kt * w_words + w) * g_tiles + lane];
+                    tile_words[w] =
+                        read_stream_word(grp_word_off + (kt * w_words + w) * g_tiles + lane);
                 }
                 decode_tile_q(spec, &tile_words[..w_words], &mut tile_q)?;
                 let r_base = lane * 16;
@@ -1379,16 +1476,50 @@ pub fn matvec_fitq_hvx_a8(
                     acc_f += a_sc[b] * (row_acc[b] as f32);
                 }
                 let rg = row_global_base + r;
-                out[rg] = s_row[rg] * unit * (acc_f - spec.centre * sc_sum_a);
+                out[rg] = read_srow(rg) * unit * (acc_f - spec.centre * sc_sum_a);
             }
         } else {
             for r in 0..grp_rows {
                 let rg = row_global_base + r;
-                out[rg] = s_row[rg] * unit * acc_f32[r];
+                out[rg] = read_srow(rg) * unit * acc_f32[r];
             }
         }
     }
     Ok(())
+}
+
+pub fn matvec_fitq_hvx_a8(
+    code_id: u8,
+    rows: usize,
+    cols: usize,
+    streams_hvx: &[u32],
+    s_row: &[f32],
+    unit: f32,
+    x_rot: &[f32],
+    use_a8: bool,
+    out: &mut [f32],
+) -> Result<(), String> {
+    if s_row.len() != rows {
+        return Err(format!(
+            "FITQ matvec len mismatch: shape=[{rows},{cols}] x={} out={} s_row={}",
+            x_rot.len(),
+            out.len(),
+            s_row.len()
+        ));
+    }
+    matvec_fitq_hvx_core(
+        code_id,
+        rows,
+        cols,
+        streams_hvx.len(),
+        |i| streams_hvx[i],
+        |r| s_row[r],
+        unit,
+        x_rot,
+        use_a8,
+        false,
+        out,
+    )
 }
 
 pub fn matvec_fitq_hvx_f32(
@@ -3168,24 +3299,31 @@ impl FitqMatrixHeader {
         }
         let total_w = bytes.len() / 4;
         let stream_w = fitq_matrix_payload_words(hdr.code_id as u8, rows, cols)?;
-        let check_span = |off: u32, len: usize, align_w: usize, min_off: usize, label: &str| -> Result<(), String> {
-            let start = off as usize;
-            if !start.is_multiple_of(align_w) {
-                return Err(format!(
-                    "FITQ matrix {label} word offset {start} is not {}-word aligned",
-                    align_w
-                ));
-            }
-            let end = start
-                .checked_add(len)
-                .ok_or_else(|| format!("FITQ matrix {label} offset overflow"))?;
-            if start < min_off || end > total_w {
-                return Err(format!(
-                    "FITQ matrix {label} span [{start}..{end}) out of bounds (min {min_off}, record {total_w} words)"
-                ));
-            }
-            Ok(())
-        };
+        let mut prev_end = FITQ_SECTION_ALIGN_WORDS;
+        let mut check_span =
+            |off: u32, len: usize, align_w: usize, min_off: usize, label: &str| -> Result<(), String> {
+                let start = off as usize;
+                if !start.is_multiple_of(align_w) {
+                    return Err(format!(
+                        "FITQ matrix {label} word offset {start} is not {align_w}-word aligned"
+                    ));
+                }
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| format!("FITQ matrix {label} offset overflow"))?;
+                if start < min_off || end > total_w {
+                    return Err(format!(
+                        "FITQ matrix {label} span [{start}..{end}) out of bounds (min {min_off}, record {total_w} words)"
+                    ));
+                }
+                if start < prev_end {
+                    return Err(format!(
+                        "FITQ matrix {label} span [{start}..{end}) overlaps or precedes previous section ending at word {prev_end}"
+                    ));
+                }
+                prev_end = end;
+                Ok(())
+            };
         check_span(
             hdr.streams_off_w,
             stream_w,
@@ -3244,6 +3382,50 @@ impl FitqMatrixHeader {
         }
         Ok(())
     }
+}
+
+pub fn validate_fitq_matrix_record(rec: &[u8]) -> Result<FitqMatrixHeader, String> {
+    let hdr = FitqMatrixHeader::from_bytes(rec)?;
+    let rows = hdr.rows as usize;
+    let cols = hdr.cols as usize;
+    let srow_off = hdr.srow_off_w as usize;
+    for r in 0..rows {
+        let s = f32::from_bits(read_u32_at(rec, srow_off + r));
+        if !s.is_finite() || s.abs() < f32::MIN_POSITIVE {
+            return Err(format!("FITQ matrix s_row[{r}]={s} is not finite normal"));
+        }
+    }
+    if hdr.rot_in > 1 {
+        validate_signs_words_at(rec, hdr.in_signs_off_w as usize, cols, hdr.rot_in as usize)?;
+    }
+    if hdr.rot_out > 1 {
+        validate_signs_words_at(rec, hdr.out_signs_off_w as usize, rows, hdr.rot_out as usize)?;
+    }
+    if hdr.code_id != FITQ_PLAIN8_CODE_ID as u32 {
+        let spec = fitq_code_by_id(hdr.code_id as u8)?;
+        let nt_n = rows / 16;
+        let nt_k = cols / 16;
+        let w_words = spec.words_per_tile;
+        let streams_off = hdr.streams_off_w as usize;
+        let n_grp = nt_n.div_ceil(FITQ_HVX_TILE_GROUP);
+        let mut tile_words = [0u32; 48];
+        let mut tile_q = [0u8; 256];
+        for grp in 0..n_grp {
+            let t0 = grp * FITQ_HVX_TILE_GROUP;
+            let g_tiles = (nt_n - t0).min(FITQ_HVX_TILE_GROUP);
+            let grp_word_off = streams_off + t0 * nt_k * w_words;
+            for kt in 0..nt_k {
+                for lane in 0..g_tiles {
+                    for w in 0..w_words {
+                        tile_words[w] =
+                            read_u32_at(rec, grp_word_off + (kt * w_words + w) * g_tiles + lane);
+                    }
+                    decode_tile_q(spec, &tile_words[..w_words], &mut tile_q)?;
+                }
+            }
+        }
+    }
+    Ok(hdr)
 }
 
 pub fn pack_fitq_matrix_record(
@@ -3370,17 +3552,26 @@ pub fn pack_fitq_matrix_record(
         bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
     bytes[..FITQ_MATRIX_HEADER_BYTES].copy_from_slice(&hdr_bytes);
-    FitqMatrixHeader::from_bytes(&bytes)?;
+    validate_fitq_matrix_record(&bytes)?;
     Ok((bytes, hdr))
 }
 
-fn matvec_fitq_matrix_impl(
+pub fn matvec_fitq_matrix_with_header_f32(
+    hdr: &FitqMatrixHeader,
+    rec: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    matvec_fitq_matrix_with_header_impl(hdr, rec, x, out, false)
+}
+
+fn matvec_fitq_matrix_with_header_impl(
+    hdr: &FitqMatrixHeader,
     rec: &[u8],
     x: &[f32],
     out: &mut [f32],
     use_a8_if_rotated: bool,
 ) -> Result<(), String> {
-    let hdr = FitqMatrixHeader::from_bytes(rec)?;
     let rows = hdr.rows as usize;
     let cols = hdr.cols as usize;
     if x.len() != cols || out.len() != rows {
@@ -3390,58 +3581,60 @@ fn matvec_fitq_matrix_impl(
             out.len()
         ));
     }
-    let words = read_u32_le_vec(rec)?;
     let stream_w = fitq_matrix_payload_words(hdr.code_id as u8, rows, cols)?;
-    let streams = &words[hdr.streams_off_w as usize..hdr.streams_off_w as usize + stream_w];
-    let s_row: Vec<f32> = words[hdr.srow_off_w as usize..hdr.srow_off_w as usize + rows]
-        .iter()
-        .map(|&w| f32::from_bits(w))
-        .collect();
-    validate_linear_s_row(&s_row, rows)?;
-    let in_signs = if hdr.rot_in > 1 {
-        let s = hdr.in_signs_off_w as usize;
-        let sl = &words[s..s + cols.div_ceil(32)];
-        validate_signs_words(sl, cols, hdr.rot_in as usize)?;
-        Some(sl)
-    } else {
-        None
-    };
-    let out_signs = if hdr.rot_out > 1 {
-        let s = hdr.out_signs_off_w as usize;
-        let sl = &words[s..s + rows.div_ceil(32)];
-        validate_signs_words(sl, rows, hdr.rot_out as usize)?;
-        Some(sl)
-    } else {
-        None
-    };
+    let streams_off_b = (hdr.streams_off_w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "FITQ matrix streams offset overflow".to_string())?;
+    let streams_len_b = stream_w
+        .checked_mul(4)
+        .ok_or_else(|| "FITQ matrix streams length overflow".to_string())?;
+    let streams_bytes = rec
+        .get(streams_off_b..streams_off_b.checked_add(streams_len_b).ok_or_else(|| "FITQ matrix streams end overflow".to_string())?)
+        .ok_or_else(|| "FITQ matrix streams span out of bounds".to_string())?;
+    let srow_off_b = (hdr.srow_off_w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "FITQ matrix srow offset overflow".to_string())?;
+    let srow_len_b = rows
+        .checked_mul(4)
+        .ok_or_else(|| "FITQ matrix srow length overflow".to_string())?;
+    let srow_bytes = rec
+        .get(srow_off_b..srow_off_b.checked_add(srow_len_b).ok_or_else(|| "FITQ matrix srow end overflow".to_string())?)
+        .ok_or_else(|| "FITQ matrix srow span out of bounds".to_string())?;
+
     let mut x_rot = vec![0.0f32; cols];
-    apply_signs_and_fwht_in_f32(x, hdr.rot_in as usize, in_signs, &mut x_rot);
-    if use_a8_if_rotated {
-        matvec_fitq_hvx_a8(
-            hdr.code_id as u8,
-            rows,
-            cols,
-            streams,
-            &s_row,
-            f32::from_bits(hdr.unit_bits),
-            &x_rot,
-            hdr.rot_in > 1,
-            out,
-        )?;
-    } else {
-        matvec_fitq_hvx_f32(
-            hdr.code_id as u8,
-            rows,
-            cols,
-            streams,
-            &s_row,
-            f32::from_bits(hdr.unit_bits),
-            &x_rot,
-            out,
-        )?;
-    }
-    apply_fwht_and_signs_out_f32(out, hdr.rot_out as usize, out_signs);
+    apply_signs_and_fwht_in_f32_bytes(
+        x,
+        hdr.rot_in as usize,
+        rec,
+        hdr.in_signs_off_w as usize,
+        &mut x_rot,
+    )?;
+    let use_a8 = use_a8_if_rotated && hdr.rot_in > 1;
+    matvec_fitq_hvx_core(
+        hdr.code_id as u8,
+        rows,
+        cols,
+        stream_w,
+        |i| read_u32_at(streams_bytes, i),
+        |r| f32::from_bits(read_u32_at(srow_bytes, r)),
+        f32::from_bits(hdr.unit_bits),
+        &x_rot,
+        use_a8,
+        true,
+        out,
+    )?;
+    apply_fwht_and_signs_out_f32_bytes(out, hdr.rot_out as usize, rec, hdr.out_signs_off_w as usize)?;
     Ok(())
+}
+
+fn matvec_fitq_matrix_impl(
+    rec: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    use_a8_if_rotated: bool,
+) -> Result<(), String> {
+    let hdr = FitqMatrixHeader::from_bytes(rec)?;
+    matvec_fitq_matrix_with_header_impl(&hdr, rec, x, out, use_a8_if_rotated)
 }
 
 pub fn matvec_fitq_matrix_f32(rec: &[u8], x: &[f32], out: &mut [f32]) -> Result<(), String> {
@@ -3605,6 +3798,65 @@ pub struct DenseFitqPackReport {
     pub fitq_bytes: u64,
     pub kept_bytes: u64,
     pub code_counts: BTreeMap<String, usize>,
+    pub unmatched_records: Vec<String>,
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn unique_sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output.aegon");
+    let tmp_name = format!(".{fname}.{tag}-{}-{nanos}-{seq}.tmp", std::process::id());
+    target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name)
+}
+
+fn resolved_abs_path(path: &Path) -> Result<PathBuf, String> {
+    if path.exists() {
+        return fs::canonicalize(path)
+            .map_err(|e| format!("canonicalize {}: {e}", path.display()));
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("output path {} has no file name", path.display()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("canonicalize parent {}: {e}", parent.display()))?;
+    Ok(canon_parent.join(file_name))
 }
 
 fn dense_fitq_candidate_names(aegon_name: &str, layers_pfx: &str) -> Option<Vec<String>> {
@@ -3663,15 +3915,27 @@ pub fn pack_dense_fitq_from_base(
     allow_trim: bool,
     verify_digests: bool,
 ) -> Result<DenseFitqPackReport, String> {
+    let base_abs = resolved_abs_path(base_path)?;
+    let out_abs = resolved_abs_path(out_path)?;
+    if base_abs == out_abs {
+        return Err(format!(
+            "output path {} must not alias base path {}",
+            out_path.display(),
+            base_path.display()
+        ));
+    }
     let base = AegonFile::open(base_path)?;
     let ckpt = FitqCheckpoint::open_with_options(fitq_dir, allow_partial, allow_trim, verify_digests)?;
+    let tmp_path = unique_sibling_temp_path(out_path, "dense-fitq");
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let mut writer = AegonWriter::create(
-        out_path,
+        &tmp_path,
         base.header.arch_id,
         base.config_bytes(),
         base.tokenizer_bytes(),
     )?;
     let mut report = DenseFitqPackReport::default();
+    let mut matched_records = BTreeSet::new();
 
     for t in &base.tensors {
         let ndim = t.ndim as usize;
@@ -3688,6 +3952,7 @@ pub fn pack_dense_fitq_from_base(
             let (blob, hdr) = pack_fitq_matrix_from_record(&ckpt, &rec_name, rows, cols)?;
             let cname = fitq_code_name(hdr.code_id as u8)?.to_string();
             writer.add_tensor_with_flags(&t.name, DType::Fitq, &[rows as u64, cols as u64], 0, &blob)?;
+            matched_records.insert(rec_name);
             report.fitq_tensors += 1;
             report.fitq_bytes += blob.len() as u64;
             *report.code_counts.entry(cname).or_insert(0) += 1;
@@ -3700,14 +3965,27 @@ pub fn pack_dense_fitq_from_base(
     }
 
     if report.fitq_tensors == 0 {
-        let _ = fs::remove_file(out_path);
         return Err(format!(
             "no dense FITQ linear weights in {} matched {}",
             fitq_dir.display(),
             base_path.display()
         ));
     }
+    report.unmatched_records = ckpt
+        .records()
+        .keys()
+        .filter(|name| !matched_records.contains(*name))
+        .cloned()
+        .collect();
     writer.finish()?;
+    fs::rename(&tmp_path, out_path).map_err(|e| {
+        format!(
+            "rename {} -> {}: {e}",
+            tmp_path.display(),
+            out_path.display()
+        )
+    })?;
+    tmp_guard.disarm();
     Ok(report)
 }
 
@@ -3719,34 +3997,19 @@ pub fn pack_dense_fitq_from_hf(
     allow_trim: bool,
     verify_digests: bool,
 ) -> Result<DenseFitqPackReport, String> {
-    let tmp_name = format!(
-        ".aegon-dense-fitq-base-{}-{}.aegon",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let tmp_base = out_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join(tmp_name);
+    let tmp_base = unique_sibling_temp_path(out_path, "dense-fitq-base");
+    let _tmp_base_guard = TempFileGuard::new(tmp_base.clone());
     let opts = crate::pack::PackOptions::new(crate::pack::PackProfile::Q4);
-    if let Err(e) = crate::pack::pack_file(hf_dir, &tmp_base, &opts, &mut |_| true) {
-        let _ = fs::remove_file(&tmp_base);
-        return Err(format!("pack HF base {}: {e}", hf_dir.display()));
-    }
-    let res = pack_dense_fitq_from_base(
+    crate::pack::pack_file(hf_dir, &tmp_base, &opts, &mut |_| true)
+        .map_err(|e| format!("pack HF base {}: {e}", hf_dir.display()))?;
+    pack_dense_fitq_from_base(
         &tmp_base,
         fitq_dir,
         out_path,
         allow_partial,
         allow_trim,
         verify_digests,
-    );
-    let _ = fs::remove_file(&tmp_base);
-    res
+    )
 }
 
 #[cfg(test)]

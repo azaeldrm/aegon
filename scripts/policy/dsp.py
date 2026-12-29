@@ -36,8 +36,84 @@ STRUCT_ALIASES = {
 C_DEFINE = re.compile(r"^#\s*define\s+([A-Z][A-Z0-9_]+)[ \t]+(\S.*?)\s*$", re.M)
 RUST_SIZE = re.compile(r"size_of::<(\w+)>\(\)\s*==\s*([^,)]+)")
 C_SIZE = re.compile(r"_Static_assert\(\s*sizeof\((\w+)\)\s*==\s*([^,]+),")
+C_TYPEDEF_STRUCT = re.compile(r"\btypedef\s+struct\s*\{([^}]*)\}\s*(\w+)\s*;")
 RPC_INVOKE = re.compile(r"\brpc\s*\.\s*invoke(?:_untimed)?\(\s*[\w.]*handle\s*,\s*(\d+|[A-Z][A-Z0-9_]+)\s*,")
 UDMA_PRIVILEGED = re.compile(r"\b(?:dmcfgrd|dmcfgwr|dmsyncht|dmtlbsynch)\b")
+FITQ_CORE_RS = "crates/aegon-core/src/fitq/mod.rs"
+
+
+def _check_fitq_matrix_header(repo: Source, dsp: dict[str, str], c_names: dict[str, str], c_sizes: dict[str, int]) -> list[str]:
+    bad: list[str] = []
+    rs_code = code_of(repo, FITQ_CORE_RS)
+    rs_consts = dict(RUST_CONST.findall(rs_code))
+    fitq_shared = 0
+    for name, value in rs_consts.items():
+        if name not in c_names:
+            continue
+        ours, theirs = evaluate(value, rs_consts), evaluate(c_names[name], c_names)
+        if ours is None or theirs is None:
+            continue
+        fitq_shared += 1
+        if ours != theirs:
+            bad.append(f"{FITQ_CORE_RS}: {name} is {ours}, dsp/ defines {theirs}")
+    if not fitq_shared:
+        bad.append(f"{FITQ_CORE_RS}: found no FITQ constants shared with dsp/")
+
+    hdr_bytes = evaluate(rs_consts.get("FITQ_MATRIX_HEADER_BYTES", ""), rs_consts)
+    hdr_words = evaluate(rs_consts.get("FITQ_MATRIX_HEADER_WORDS", ""), rs_consts)
+    c_hdr_size = c_sizes.get("fitq_matrix_hdr_t")
+    if hdr_bytes is None or hdr_words is None or c_hdr_size is None:
+        bad.append(f"{FITQ_CORE_RS}: missing FITQ_MATRIX_HEADER_* or fitq_matrix_hdr_t _Static_assert")
+    elif c_hdr_size != hdr_bytes or hdr_words * 4 != hdr_bytes:
+        bad.append(
+            f"{FITQ_CORE_RS}: FITQ_MATRIX_HEADER_BYTES is {hdr_bytes} ({hdr_words} words), "
+            f"fitq_matrix_hdr_t is {c_hdr_size} in dsp/"
+        )
+
+    rs_fields: list[tuple[str, str]] | None = None
+    for m in RUST_STRUCT.finditer(rs_code):
+        if m[1] == "FitqMatrixHeader":
+            rs_fields = []
+            for f in split_top(m[2]):
+                fm = re.search(r"\b(\w+)\s*:\s*(\w+)$", f)
+                if fm:
+                    rs_fields.append((fm[1], fm[2]))
+            break
+
+    c_fields: list[tuple[str, str]] | None = None
+    c_reserved = 0
+    fitq_c = dsp.get(f"{DSP_SRC}fitq_hvx.inc", "")
+    for m in C_TYPEDEF_STRUCT.finditer(fitq_c):
+        if m[2] == "fitq_matrix_hdr_t":
+            c_fields = []
+            for raw in m[1].split(";"):
+                stmt = raw.strip()
+                if not stmt:
+                    continue
+                arr = re.fullmatch(r"uint32_t\s+reserved\s*\[\s*(\d+)\s*\]", stmt)
+                if arr:
+                    c_reserved += int(arr[1])
+                    continue
+                fm = re.fullmatch(r"(\w+)\s+(\w+)", stmt)
+                if fm:
+                    c_fields.append((fm[2], fm[1]))
+            break
+
+    if not rs_fields or not c_fields:
+        bad.append(f"{FITQ_CORE_RS}: missing FitqMatrixHeader or fitq_matrix_hdr_t definition")
+    else:
+        rs_names = [n for n, _ in rs_fields]
+        c_field_names = [n for n, _ in c_fields]
+        if rs_names != c_field_names:
+            bad.append(f"{FITQ_CORE_RS}: FitqMatrixHeader fields {rs_names} != fitq_matrix_hdr_t {c_field_names}")
+        if any(ty != "u32" for _, ty in rs_fields) or any(ty != "uint32_t" for _, ty in c_fields):
+            bad.append(f"{FITQ_CORE_RS}: FitqMatrixHeader / fitq_matrix_hdr_t fields must all be u32 / uint32_t")
+        if hdr_words is not None and len(c_fields) + c_reserved != hdr_words:
+            bad.append(
+                f"{DSP_SRC}fitq_hvx.inc: fitq_matrix_hdr_t has {len(c_fields) + c_reserved} words, "
+                f"expected {hdr_words}"
+            )
+    return bad
 
 
 def check_dsp_abi(repo: Source) -> list[str]:
@@ -104,6 +180,7 @@ def check_dsp_abi(repo: Source) -> list[str]:
     accepted = re.search(r"\bmatch\s+had_log2\s*\{\s*([\d\s|]+)=>", code_of(repo, "crates/aegon-core/src/format.rs"))
     if not accepted or set(re.findall(r"\d+", accepted[1])) - {"0"} != rotations:
         bad.append(f"{DSP_SRC}fwht_hvx.inc: handles had_log2 {sorted(rotations)}, format.rs accepts other values")
+    bad.extend(_check_fitq_matrix_header(repo, dsp, c_names, c_sizes))
     if not (shared and pairs and methods):
         bad.append(f"{HEXAGON_SRC}: found no constants, structs or methods shared with dsp/")
     return bad

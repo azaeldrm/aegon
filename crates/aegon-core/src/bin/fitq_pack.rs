@@ -582,6 +582,13 @@ fn main() {
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
         println!("code_counts={}", hist.join(","));
+        if !report.unmatched_records.is_empty() {
+            eprintln!(
+                "warning: {} unmatched FITQ records skipped: {}",
+                report.unmatched_records.len(),
+                report.unmatched_records.join(", ")
+            );
+        }
         return;
     }
     if hf_dir.is_some() {

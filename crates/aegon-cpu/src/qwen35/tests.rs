@@ -2033,7 +2033,12 @@ fn check_dense_fitq_model_parity(
 
 #[test]
 fn gqa_dense_fitq_all_codes_and_rot_out_parity() {
-    let codes = ["fq1p5", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "plain8"];
+    let codes: Vec<&str> = aegon_core::fitq::FITQ_CODES
+        .iter()
+        .map(|c| c.name)
+        .chain(std::iter::once("plain8"))
+        .collect();
+    assert_eq!(codes.len(), 16);
     let mut worst_ref = 0.0f32;
     let mut worst_seq = 0.0f32;
     for (idx, &code) in codes.iter().enumerate() {
@@ -2064,6 +2069,54 @@ fn gqa_dense_fitq_all_codes_and_rot_out_parity() {
     }
     assert!(worst_ref <= 1e-5, "worst ref err {worst_ref} > 1e-5");
     assert!(worst_seq <= 1e-5, "worst seq err {worst_seq} > 1e-5");
+}
+
+#[test]
+#[should_panic(expected = "FITQ dense matvec failed during pooled GEMM")]
+fn gemm_fitq_pool_reports_worker_error_without_deadlock() {
+    use aegon_core::fitq::{FitqMatrixPackInput, fitq_code_by_name, pack_fitq_matrix_record};
+
+    let rows = 32usize;
+    let cols = 64usize;
+    let spec = fitq_code_by_name("fq2").unwrap();
+    let streams = vec![0u8; (rows / 16) * (cols / 16) * spec.words_per_tile * 4];
+    let s_row = vec![0.02f32; rows];
+    let (mut bad, hdr) = pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id: spec.id,
+            rot_in: 1,
+            rot_out: 1,
+            unit: spec.default_unit,
+            streams_or_u8: &streams,
+            s_row: &s_row,
+            out_signs_words: None,
+            in_signs_words: None,
+        },
+    )
+    .unwrap();
+    let off = (hdr.srow_off_w as usize) * 4;
+    bad[off..off + 4].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+
+    let pool = crate::pool::CpuPool::new(4);
+    let batch = 8usize;
+    let x_f32 = vec![0.25f32; batch * cols];
+    let mut out = vec![1.0f32; batch * rows];
+    crate::kernels::gemm_view_pool(
+        &pool,
+        aegon_core::weights::TensorView::AegonFitq {
+            bytes: &bad,
+            rows,
+            cols,
+        },
+        batch,
+        &x_f32,
+        &[],
+        &[],
+        &[],
+        &mut out,
+    );
 }
 
 #[test]

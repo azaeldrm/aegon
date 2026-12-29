@@ -839,3 +839,72 @@ fn aegon_fitq_matrix_weight_source_roundtrip() {
     let mut q4_dst = vec![0u8; q4_g32_total_bytes(rows, cols)];
     assert!(ws.write_matrix_rows_as_q4_soa("blk.0.attn_q.weight", 0, rows, &mut q4_dst).is_err());
 }
+
+#[test]
+fn weight_source_rejects_malformed_fitq_matrix_at_load() {
+    use crate::fitq::{FitqMatrixPackInput, fitq_code_by_name, pack_fitq_matrix_record};
+
+    let rows = 48usize;
+    let cols = 48usize;
+    let spec = fitq_code_by_name("fq2").unwrap();
+    let streams = vec![0u8; (rows / 16) * (cols / 16) * spec.words_per_tile * 4];
+    let s_row = vec![0.02f32; rows];
+    let signs = vec![0x0000_FFFFu32, 0x0000_FFFFu32];
+    let (good, hdr) = pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id: spec.id,
+            rot_in: 16,
+            rot_out: 16,
+            unit: spec.default_unit,
+            streams_or_u8: &streams,
+            s_row: &s_row,
+            out_signs_words: Some(&signs),
+            in_signs_words: Some(&signs),
+        },
+    )
+    .unwrap();
+
+    let set_word = |buf: &mut [u8], idx: usize, val: u32| {
+        buf[idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    let mut bad_srow_nan = good.clone();
+    set_word(&mut bad_srow_nan, hdr.srow_off_w as usize, f32::NAN.to_bits());
+    let mut bad_srow_sub = good.clone();
+    set_word(&mut bad_srow_sub, hdr.srow_off_w as usize + 1, 1e-40f32.to_bits());
+    let mut bad_sign_tail = good.clone();
+    set_word(&mut bad_sign_tail, hdr.in_signs_off_w as usize + 1, 0x0001_0000u32);
+    let mut bad_overlap = good.clone();
+    set_word(&mut bad_overlap, 9, hdr.streams_off_w);
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_fitq_bad_ws_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::GqaDense, b"{}", b"").unwrap();
+        for (name, blob) in [
+            ("blk.0.bad_nan.weight", &bad_srow_nan),
+            ("blk.0.bad_sub.weight", &bad_srow_sub),
+            ("blk.0.bad_sign.weight", &bad_sign_tail),
+            ("blk.0.bad_overlap.weight", &bad_overlap),
+        ] {
+            wr.add_tensor_with_flags(name, DType::Fitq, &[rows as u64, cols as u64], 0, blob)
+                .unwrap();
+        }
+        wr.finish().unwrap();
+    }
+
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    for name in [
+        "blk.0.bad_nan.weight",
+        "blk.0.bad_sub.weight",
+        "blk.0.bad_sign.weight",
+        "blk.0.bad_overlap.weight",
+    ] {
+        assert!(ws.fitq_matrix_bytes(name).is_err(), "{name} should fail fitq_matrix_bytes");
+        assert!(ws.matrix(name).is_err(), "{name} should fail matrix()");
+    }
+}

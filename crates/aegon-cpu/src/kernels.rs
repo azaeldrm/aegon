@@ -927,7 +927,8 @@ fn gemm_batch_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-struct GemmFitqCtx {
+struct GemmFitqCtx<'a> {
+    hdr: &'a aegon_core::fitq::FitqMatrixHeader,
     bytes_ptr: *const u8,
     bytes_len: usize,
     x_f32_ptr: *const f32,
@@ -935,11 +936,12 @@ struct GemmFitqCtx {
     rows: usize,
     cols: usize,
     batch: usize,
+    failed: std::sync::atomic::AtomicBool,
 }
 
 fn gemm_fitq_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     // SAFETY: `ctx_ptr` points to a live `GemmFitqCtx` for the duration of dispatch.
-    let c = unsafe { &*(ctx_ptr as *const GemmFitqCtx) };
+    let c = unsafe { &*(ctx_ptr as *const GemmFitqCtx<'_>) };
     // SAFETY: `bytes_ptr`/`bytes_len` reference an immutable slice live across dispatch.
     let bytes = unsafe { std::slice::from_raw_parts(c.bytes_ptr, c.bytes_len) };
     let mut t = tid;
@@ -948,7 +950,10 @@ fn gemm_fitq_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
         let x = unsafe { std::slice::from_raw_parts(c.x_f32_ptr.add(t * c.cols), c.cols) };
         // SAFETY: each worker processes disjoint `t` indices, so output slices do not alias.
         let out = unsafe { std::slice::from_raw_parts_mut(c.out_ptr.add(t * c.rows), c.rows) };
-        aegon_core::fitq::matvec_fitq_matrix_f32(bytes, x, out).expect("FITQ dense matvec");
+        if aegon_core::fitq::matvec_fitq_matrix_with_header_f32(c.hdr, bytes, x, out).is_err() {
+            out.fill(0.0);
+            c.failed.store(true, std::sync::atomic::Ordering::Release);
+        }
         t += n_thr;
     }
 }
@@ -981,9 +986,14 @@ pub fn gemm_view_pool(
             "gemm_view_pool x_f32 len {} < batch({batch}) * cols({cols})",
             x_f32.len()
         );
+        let hdr = aegon_core::fitq::FitqMatrixHeader::from_bytes(bytes)
+            .expect("FITQ dense matrix header");
+        hdr.validate_against_dims(rows, cols)
+            .expect("FITQ dense matrix dims");
         if pool.num_threads() <= 1 {
             for t in 0..batch {
-                aegon_core::fitq::matvec_fitq_matrix_f32(
+                aegon_core::fitq::matvec_fitq_matrix_with_header_f32(
+                    &hdr,
                     bytes,
                     &x_f32[t * cols..(t + 1) * cols],
                     &mut out[t * rows..(t + 1) * rows],
@@ -992,6 +1002,7 @@ pub fn gemm_view_pool(
             }
         } else {
             let ctx = GemmFitqCtx {
+                hdr: &hdr,
                 bytes_ptr: bytes.as_ptr(),
                 bytes_len: bytes.len(),
                 x_f32_ptr: x_f32.as_ptr(),
@@ -999,8 +1010,13 @@ pub fn gemm_view_pool(
                 rows,
                 cols,
                 batch,
+                failed: std::sync::atomic::AtomicBool::new(false),
             };
             pool.dispatch(&ctx, gemm_fitq_worker);
+            assert!(
+                !ctx.failed.load(std::sync::atomic::Ordering::Acquire),
+                "FITQ dense matvec failed during pooled GEMM"
+            );
         }
         return;
     }

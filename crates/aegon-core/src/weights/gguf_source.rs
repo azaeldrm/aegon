@@ -546,7 +546,7 @@ impl WeightSource {
                                 e.ndim
                             ));
                         }
-                        let hdr = crate::fitq::FitqMatrixHeader::from_bytes(bytes)?;
+                        let hdr = crate::fitq::validate_fitq_matrix_record(bytes)?;
                         hdr.validate_against_dims(rows, cols)?;
                         Ok(TensorView::AegonFitq { bytes, rows, cols })
                     }
@@ -634,7 +634,7 @@ impl WeightSource {
         }
         let rows = e.shape[0] as usize;
         let cols = e.shape[1] as usize;
-        let hdr = crate::fitq::FitqMatrixHeader::from_bytes(bytes)?;
+        let hdr = crate::fitq::validate_fitq_matrix_record(bytes)?;
         hdr.validate_against_dims(rows, cols)?;
         Ok((bytes, hdr))
     }
