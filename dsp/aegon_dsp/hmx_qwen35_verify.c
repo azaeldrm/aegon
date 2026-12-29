@@ -478,7 +478,8 @@ static int test_six_model_production_shapes_and_widths(void) {
         { "Granite-3B q_proj",    2560u,  2560u, 128u, 1u, 1 },
         { "Granite-3B ffn_down",  2560u,  8192u, 128u, 1u, 1 },
         { "Granite-8B ffn_gate", 12800u,  4096u,  96u, 1u, 1 },
-        { "Granite-8B ffn_down",  4096u, 12800u,  96u, 0u, 0 },
+        { "Granite-8B ffn_down",  4096u, 12800u,  96u, 0u, 1 },
+        { "Over-cap ffn_down",    4096u, HMX_MAX_COLS + 512u, 96u, 0u, 0 },
     };
     for (uint32_t i = 0u; i < (uint32_t)(sizeof(mat_checks) / sizeof(mat_checks[0])); i++) {
         int ok = qwen35_hmx_mat_eligible(MAT_DTYPE_Q4_G32, 0u, mat_checks[i].rows, mat_checks[i].cols, mat_checks[i].batch);
@@ -524,7 +525,7 @@ static int test_six_model_production_shapes_and_widths(void) {
         { "LFM3-1.7B",    2048u,  7680u, 128u, 1 },
         { "MiniCPM5-2B",  2048u,  6144u, 128u, 1 },
         { "Granite-3B",   2560u,  8192u, 128u, 1 },
-        { "Granite-8B",   4096u, 12800u,  96u, 0 },
+        { "Granite-8B",   4096u, 12800u,  96u, 1 },
     };
     for (uint32_t i = 0u; i < (uint32_t)(sizeof(fused_plans) / sizeof(fused_plans[0])); i++) {
         int elig_q4 = qwen35_hmx_mat_eligible(MAT_DTYPE_Q4_G32, 0u, fused_plans[i].inter, fused_plans[i].hs, fused_plans[i].batch)
@@ -641,7 +642,7 @@ static int test_six_model_production_shapes_and_widths(void) {
         fprintf(stderr, "FAIL: Granite-8B B=128 expected -3 L2 overflow guard, got %d\n", rc_ovf);
         return 210;
     }
-    printf("PROD_SHAPES: all 6 models verified (including Granite-8B B=128 -3 guard & cols=12800 fallback)\n");
+    printf("PROD_SHAPES: all 6 models verified (including Granite-8B B=128 -3 guard, cols=12800 HMX, & over-cap fallback)\n");
     return 0;
 }
 

@@ -1,4 +1,8 @@
 #define FITQ_EXPERT_MAGIC 0x46495451u
+#define FITQ_MATRIX_MAGIC 0x4649544Du
+#define FITQ_MATRIX_HEADER_WORDS 16u
+#define FITQ_MATRIX_HEADER_BYTES 64u
+#define FITQ_DENSE_MAX_DIM 16384u
 #define FITQ_EXPERT_FLAG_HVX_INTERLEAVED 1u
 #define FITQ_PLAIN8_CODE_ID 15u
 #define FITQ_MAX_ROT 2048u
@@ -37,6 +41,23 @@ typedef struct {
     uint32_t flags;
 } fitq_expert_hdr_t;
 _Static_assert(sizeof(fitq_expert_hdr_t) == 80u, "fitq_expert_hdr_t ABI size mismatch");
+
+typedef struct {
+    uint32_t magic;
+    uint32_t code_id;
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t rot_in;
+    uint32_t rot_out;
+    uint32_t unit_bits;
+    uint32_t flags;
+    uint32_t streams_off_w;
+    uint32_t srow_off_w;
+    uint32_t in_signs_off_w;
+    uint32_t out_signs_off_w;
+    uint32_t reserved[4];
+} fitq_matrix_hdr_t;
+_Static_assert(sizeof(fitq_matrix_hdr_t) == 64u, "fitq_matrix_hdr_t ABI size mismatch");
 
 typedef struct {
     uint8_t  family;
@@ -1442,6 +1463,233 @@ static __attribute__((noinline)) void run_fitq_experts_batch_slice(uint32_t tid)
                 const float *xin = ((const float *)jb->q3g_table) + (size_t)tok * hs;
                 fitq_run_expert_blob(rec, xin, NULL, NULL, NULL, d_out, &ws);
             }
+        }
+    }
+}
+
+typedef struct __attribute__((aligned(128))) {
+    HVX_Vector acc[16];
+    HVX_Vector y_acc[16];
+    HVX_Vector y_lin[16];
+    uint32_t   fw_tmp[64];
+    uint32_t   tile_words[64];
+    uint8_t    tile_q[256];
+} fitq_dense_thr_ws_t;
+
+static float               g_fitq_dense_x_rot[FITQ_DENSE_MAX_DIM]      __attribute__((aligned(128)));
+static int8_t              g_fitq_dense_a8_q[FITQ_DENSE_MAX_DIM]       __attribute__((aligned(128)));
+static float               g_fitq_dense_a8_sc[1024]                    __attribute__((aligned(128)));
+static int32_t             g_fitq_dense_a8_sum[1024]                   __attribute__((aligned(128)));
+static fitq_dense_thr_ws_t g_fitq_dense_thr_ws[MAX_WORKERS]            __attribute__((aligned(128)));
+
+static __attribute__((noinline)) void run_fitq_dense_gemv_slice(uint32_t tid) {
+    const uint32_t code_id = g_ctx.fitq_dense_job.code_id;
+    const uint32_t rows = g_ctx.fitq_dense_job.rows;
+    const uint32_t cols = g_ctx.fitq_dense_job.cols;
+    const uint32_t use_a8 = g_ctx.fitq_dense_job.use_a8;
+    const uint32_t * __restrict streams = g_ctx.fitq_dense_job.streams;
+    const float * __restrict s_row = g_ctx.fitq_dense_job.s_row;
+    const float * __restrict x_rot = g_ctx.fitq_dense_job.x_rot;
+    const int8_t * __restrict a8_q = g_ctx.fitq_dense_job.a8_q;
+    const float * __restrict a8_sc = g_ctx.fitq_dense_job.a8_sc;
+    const float unit = g_ctx.fitq_dense_job.unit;
+    const float sc_sum_a = g_ctx.fitq_dense_job.sc_sum_a;
+    float * __restrict out = g_ctx.fitq_dense_job.out;
+    fitq_dense_thr_ws_t *ws = &g_fitq_dense_thr_ws[tid];
+    uint32_t nt = g_ctx.n_threads;
+
+    if (code_id <= 6u && use_a8 && (cols & 127u) == 0u && (rows & 511u) == 0u
+        && (((uintptr_t)streams | (uintptr_t)s_row) & 127u) == 0u) {
+        const fitq_code_meta_t *cm = &g_fitq_codes[code_id];
+        uint32_t w_words = cm->words_per_tile;
+        uint32_t nt_n = rows >> 4;
+        uint32_t nt_k = cols >> 4;
+        uint32_t n_grp = nt_n >> 5;
+        uint32_t n_a8 = cols >> 7;
+        uint32_t blk_vecs = 8u * w_words;
+        uint32_t blk_bytes = blk_vecs * 128u;
+        uint32_t warm_b = (n_a8 < 2u) ? n_a8 : 2u;
+        const uint32_t *xw = (const uint32_t *)a8_q;
+        HVX_Vector v_zero = Q6_V_vzero();
+        float cdot = cm->centre * sc_sum_a;
+
+        for (uint32_t grp = tid; grp < n_grp; grp += nt) {
+            const HVX_Vector *grp_st = (const HVX_Vector *)(streams + (size_t)grp * 32u * nt_k * w_words);
+            if (warm_b > 0u) {
+                l2fetch_1d(grp_st, warm_b * blk_bytes);
+                l2fetch_1d(s_row + (size_t)grp * 512u, 2048u);
+            }
+            for (uint32_t i = 0u; i < 16u; i++) ws->y_acc[i] = v_zero;
+            for (uint32_t b = 0u; b < n_a8; b++) {
+                if (b + 2u < n_a8) {
+                    l2fetch_1d(grp_st + (size_t)(b + 2u) * blk_vecs, blk_bytes);
+                }
+                for (uint32_t i = 0u; i < 16u; i++) ws->acc[i] = v_zero;
+                const HVX_Vector *bst = grp_st + (size_t)b * blk_vecs;
+                const uint32_t *bx = xw + (size_t)b * 32u;
+                switch (code_id) {
+                    case 0u: fitq_fq0p5_dot_blk(bst, bx, 8u, ws->acc); break;
+                    case 1u: fitq_fq0p75_dot_blk(bst, bx, 8u, ws->acc); break;
+                    case 2u: fitq_fq1_dot_blk(bst, bx, 8u, ws->acc); break;
+                    case 3u: fitq_fq1p25_dot_blk(bst, bx, 8u, ws->acc); break;
+                    case 4u: fitq_fq1p5_dot_blk(bst, bx, 8u, ws->acc); break;
+                    case 5u: fitq_fq1p75_dot_blk(bst, bx, 8u, ws->acc); break;
+                    default: fitq_fq2_dot_blk(bst, bx, 8u, ws->acc); break;
+                }
+                fitq_block_epilogue(ws->acc, a8_sc[b], 16u, ws->y_acc);
+            }
+            fitq_transpose_16x32_pingpong(ws->y_acc, ws->y_lin);
+            const HVX_Vector *sr_v = (const HVX_Vector *)(s_row + (size_t)grp * 512u);
+            if ((((uintptr_t)(out + (size_t)grp * 512u)) & 127u) == 0u) {
+                fitq_row_epilogue(ws->y_acc, sr_v, unit, cdot, 16u, (HVX_Vector *)(out + (size_t)grp * 512u));
+            } else {
+                fitq_row_epilogue(ws->y_acc, sr_v, unit, cdot, 16u, ws->y_lin);
+                __builtin_memcpy(out + (size_t)grp * 512u, ws->y_lin, 512u * sizeof(float));
+            }
+        }
+        return;
+    }
+
+    uint32_t b_a8 = fitq_a8_block_size(cols);
+    uint32_t n_blocks = cols / b_a8;
+
+    if (code_id == FITQ_PLAIN8_CODE_ID) {
+        const uint8_t *u8 = (const uint8_t *)streams;
+        float centre = 128.0f;
+        float cdot = centre * sc_sum_a;
+        if (use_a8) {
+            for (uint32_t r = tid; r < rows; r += nt) {
+                const uint8_t *rb = u8 + (size_t)r * cols;
+                float acc_f = 0.0f;
+                for (uint32_t blk = 0u; blk < n_blocks; blk++) {
+                    uint32_t c0 = blk * b_a8;
+                    int32_t d = 0;
+                    for (uint32_t c = 0u; c < b_a8; c++) {
+                        d += (int32_t)rb[c0 + c] * (int32_t)a8_q[c0 + c];
+                    }
+                    acc_f += a8_sc[blk] * (float)d;
+                }
+                out[r] = s_row[r] * (acc_f - cdot);
+            }
+        } else {
+            for (uint32_t r = tid; r < rows; r += nt) {
+                const uint8_t *rb = u8 + (size_t)r * cols;
+                float sum = 0.0f;
+                for (uint32_t c = 0u; c < cols; c++) {
+                    sum += ((float)rb[c] - centre) * x_rot[c];
+                }
+                out[r] = s_row[r] * sum;
+            }
+        }
+        return;
+    }
+
+    if (code_id >= 15u) return;
+
+    const fitq_code_meta_t *cm = &g_fitq_codes[code_id];
+    uint32_t nt_n = rows >> 4;
+    uint32_t nt_k = cols >> 4;
+    uint32_t w_words = cm->words_per_tile;
+    float centre = cm->centre;
+    float cdot = centre * sc_sum_a;
+
+    for (uint32_t tg = tid; tg < nt_n; tg += nt) {
+        uint32_t t0 = tg & ~31u;
+        uint32_t lane = tg & 31u;
+        uint32_t g_tiles = (nt_n - t0 < 32u) ? (nt_n - t0) : 32u;
+        size_t grp_word_off = (size_t)t0 * nt_k * w_words;
+
+        float row_acc[16];
+        int32_t row_blk_i32[16];
+        for (uint32_t tr = 0u; tr < 16u; tr++) {
+            row_acc[tr] = 0.0f;
+            row_blk_i32[tr] = 0;
+        }
+        uint32_t prev_blk = 0xFFFFFFFFu;
+
+        for (uint32_t kt = 0u; kt < nt_k; kt++) {
+            uint32_t c0 = kt << 4;
+            uint32_t blk = c0 / b_a8;
+            if (use_a8 && blk != prev_blk) {
+                if (prev_blk != 0xFFFFFFFFu) {
+                    float sc = a8_sc[prev_blk];
+                    for (uint32_t tr = 0u; tr < 16u; tr++) {
+                        row_acc[tr] += sc * (float)row_blk_i32[tr];
+                        row_blk_i32[tr] = 0;
+                    }
+                }
+                prev_blk = blk;
+            }
+            for (uint32_t w = 0u; w < w_words; w++) {
+                ws->tile_words[w] = streams[grp_word_off + ((size_t)kt * w_words + w) * g_tiles + lane];
+            }
+            fitq_decode_tile_q_scalar(code_id, ws->tile_words, ws->tile_q, ws->fw_tmp);
+            if (use_a8) {
+                for (uint32_t tr = 0u; tr < 16u; tr++) {
+                    const uint8_t *qr = ws->tile_q + tr * 16u;
+                    const int8_t *xr = a8_q + c0;
+                    int32_t d = 0;
+                    for (uint32_t tc = 0u; tc < 16u; tc++) {
+                        d += (int32_t)qr[tc] * (int32_t)xr[tc];
+                    }
+                    row_blk_i32[tr] += d;
+                }
+            } else {
+                for (uint32_t tr = 0u; tr < 16u; tr++) {
+                    const uint8_t *qr = ws->tile_q + tr * 16u;
+                    const float *xr = x_rot + c0;
+                    float s = 0.0f;
+                    for (uint32_t tc = 0u; tc < 16u; tc++) {
+                        s += ((float)qr[tc] - centre) * xr[tc];
+                    }
+                    row_acc[tr] += s;
+                }
+            }
+        }
+        if (use_a8 && prev_blk != 0xFFFFFFFFu) {
+            float sc = a8_sc[prev_blk];
+            for (uint32_t tr = 0u; tr < 16u; tr++) {
+                row_acc[tr] += sc * (float)row_blk_i32[tr];
+            }
+        }
+        uint32_t rg_base = tg << 4;
+        if (use_a8) {
+            for (uint32_t tr = 0u; tr < 16u; tr++) {
+                uint32_t rg = rg_base + tr;
+                out[rg] = s_row[rg] * unit * (row_acc[tr] - cdot);
+            }
+        } else {
+            for (uint32_t tr = 0u; tr < 16u; tr++) {
+                uint32_t rg = rg_base + tr;
+                out[rg] = s_row[rg] * unit * row_acc[tr];
+            }
+        }
+    }
+}
+
+static __attribute__((noinline)) void run_fitq_dense_fwht_out_slice(uint32_t tid) {
+    float *out_b = g_ctx.fitq_fwht_out_job.out_b;
+    const uint32_t *out_signs = g_ctx.fitq_fwht_out_job.out_signs;
+    uint32_t rows = g_ctx.fitq_fwht_out_job.rows;
+    uint32_t batch = g_ctx.fitq_fwht_out_job.batch;
+    uint32_t rot_out = g_ctx.fitq_fwht_out_job.rot_out;
+    uint32_t nt = g_ctx.n_threads;
+
+    if (rot_out <= 1u || batch == 0u || rows == 0u) return;
+    if ((rows % rot_out) == 0u) {
+        uint32_t n_blk = rows / rot_out;
+        uint32_t total = batch * n_blk;
+        for (uint32_t idx = tid; idx < total; idx += nt) {
+            uint32_t t = idx / n_blk;
+            uint32_t b = idx - t * n_blk;
+            uint32_t r0 = b * rot_out;
+            float *dst = out_b + (size_t)t * rows + r0;
+            fitq_fwht_transform_f32(dst, dst, rot_out, rot_out, out_signs, r0, 0u);
+        }
+    } else {
+        for (uint32_t t = tid; t < batch; t += nt) {
+            float *dst = out_b + (size_t)t * rows;
+            fitq_fwht_transform_f32(dst, dst, rows, rot_out, out_signs, 0u, 0u);
         }
     }
 }

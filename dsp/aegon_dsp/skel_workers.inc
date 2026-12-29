@@ -1,4 +1,5 @@
 static void run_dflash_topk_slice(uint32_t tid);
+static void run_hmx_pack_fitq_act_slice(uint32_t tid);
 
 static inline void run_worker_job(uint32_t tid) {
     switch (g_ctx.job_kind) {
@@ -131,6 +132,9 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_ATTN_PREP_QUANT:        run_attn_prep_quant_slice(tid); break;
         case JOB_KIND_FITQ_EXPERTS:           run_fitq_experts_slice(tid); break;
         case JOB_KIND_FITQ_EXPERTS_BATCH:     run_fitq_experts_batch_slice(tid); break;
+        case JOB_KIND_FITQ_DENSE_GEMV:        run_fitq_dense_gemv_slice(tid); break;
+        case JOB_KIND_FITQ_DENSE_FWHT_OUT:    run_fitq_dense_fwht_out_slice(tid); break;
+        case JOB_KIND_HMX_FITQ_PACK_ACT:      run_hmx_pack_fitq_act_slice(tid); break;
         default: break;
     }
 }

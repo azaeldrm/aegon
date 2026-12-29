@@ -39,7 +39,7 @@ use crate::qwen4_moe_dsp::{
 };
 use crate::step_link::{METHOD_STEP_LINK_SERVE, StepLink, StepLinkMem, cache_write_back};
 use crate::{
-    MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat,
+    MAT_DTYPE_FITQ, MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat,
     binary_search_max_ctx, compute_dsp_dynamic_va_reserve_generic, copy_dsp_mat_striped,
     dequantize_hex_q8_buf_to_f16, dequantize_q8g32_row_to_f16, dsp_va_reserve_env_override_mb,
     hex_kv_format_from_env, hex_kv_snapshot_slot_bytes, hex_kv_tensor_bytes,

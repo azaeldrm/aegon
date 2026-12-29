@@ -399,6 +399,7 @@ pub(crate) const MAT_DTYPE_Q4_G32: u32 = 0;
 pub(crate) const MAT_DTYPE_Q3_G32: u32 = 1;
 pub(crate) const MAT_DTYPE_Q2_G32: u32 = 2;
 pub(crate) const MAT_DTYPE_Q2_G64: u32 = 3;
+pub(crate) const MAT_DTYPE_FITQ: u32 = 5;
 
 pub(crate) const DENSE_LOGITS_HASH_INIT: u64 = 0xcbf2_9ce4_8422_2325;
 const DENSE_LOGITS_HASH_PRIME: u64 = 0x100_0000_01b3;
@@ -673,6 +674,9 @@ pub(crate) fn merge_group_had(
 
 #[inline]
 pub(crate) fn select_dsp_mat_dtype(weights: &WeightSource, name: &str, cols: usize) -> u32 {
+    if weights.is_fitq(name) {
+        return MAT_DTYPE_FITQ;
+    }
     if cols >= 512 && cols.is_multiple_of(512) {
         if weights.is_q2_g64(name) {
             return MAT_DTYPE_Q2_G64;
@@ -694,6 +698,14 @@ pub(crate) fn alloc_dsp_mat(
     rows: usize,
     cols: usize,
 ) -> Result<(u32, u32, u32, u32, u32), String> {
+    if weights.is_fitq(name) {
+        let (bytes, hdr) = weights.fitq_matrix_bytes(name)?;
+        hdr.validate_against_dims(rows, cols)?;
+        *cursor = align_up(*cursor, DATA_ALIGN);
+        let off = *cursor as u32;
+        *cursor += bytes.len() as u64;
+        return Ok((off, 0u32, 0u32, MAT_DTYPE_FITQ, 0u32));
+    }
     let had_log2 = validate_had_log2(name, weights.hadamard_log2(name), cols)?;
     let dtype = select_dsp_mat_dtype(weights, name, cols);
     let len = match dtype {
@@ -827,6 +839,10 @@ pub(crate) fn copy_dsp_mat(
     dtype: u32,
 ) -> Result<(), String> {
     match dtype {
+        MAT_DTYPE_FITQ => {
+            let (bytes, _hdr) = weights.fitq_matrix_bytes(name)?;
+            buf[off as usize..off as usize + bytes.len()].copy_from_slice(bytes);
+        }
         MAT_DTYPE_Q2_G64 => {
             let sz = weights.q2_g64_soa_size_bytes(name)?;
             weights.write_matrix_as_q2_g64_soa(name, &mut buf[off as usize..off as usize + sz])?;
@@ -858,6 +874,11 @@ pub(crate) fn copy_dsp_mat_striped(
     striped: bool,
 ) -> Result<std::time::Duration, String> {
     let sz = match dtype {
+        MAT_DTYPE_FITQ => {
+            let (bytes, _hdr) = weights.fitq_matrix_bytes(name)?;
+            buf[off as usize..off as usize + bytes.len()].copy_from_slice(bytes);
+            bytes.len()
+        }
         MAT_DTYPE_Q2_G64 => {
             let sz = weights.q2_g64_soa_size_bytes(name)?;
             weights.write_matrix_as_q2_g64_soa(name, &mut buf[off as usize..off as usize + sz])?;
