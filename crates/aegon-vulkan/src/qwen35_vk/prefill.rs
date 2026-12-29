@@ -23,6 +23,11 @@ impl Qwen35VulkanSession {
         if aux_sink.is_some() && n_aux == 0 {
             return Err("prefill_spans_with_aux called without set_aux_hidden_layers".into());
         }
+        self.wait_prewarm_if_pending();
+        let _prewarm_guard = self
+            .bounded_moe
+            .as_mut()
+            .map(|bs| bs.expert_cache.enter_foreground());
         let sink_prefers_dev = aux_sink.as_ref().is_some_and(|s| s.prefers_device_buffer());
         let rope0 = self.next_rope_pos()?;
         let (rows, next_rope) = flatten_spans(spans, rope0, true);

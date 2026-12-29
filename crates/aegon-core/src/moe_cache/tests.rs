@@ -1711,3 +1711,52 @@ fn prewarm_empty_slots_and_install_single_two_multi() {
     assert_eq!(mp_out[1], SlotDecision::Hit(2));
     assert_eq!(mp_out[2], SlotDecision::Hit(4));
 }
+
+#[test]
+fn analyze_fitq_size_classes_and_t2_strides() {
+    let uniform_l0 = [3000usize, 3500, 4000, 2000];
+    let uniform_l1 = [1000usize, 3900, 4096, 2500];
+    assert_eq!(
+        analyze_fitq_size_classes(&[&uniform_l0, &uniform_l1], 4, 0),
+        None
+    );
+
+    assert_eq!(analyze_fitq_size_classes(&[], 4, 0), None);
+    assert_eq!(analyze_fitq_size_classes(&[&uniform_l0], 0, 0), None);
+    assert_eq!(analyze_fitq_size_classes(&[&uniform_l0], 3, 0), None);
+    let with_zero = [4096usize, 0, 8192, 12288];
+    assert_eq!(analyze_fitq_size_classes(&[&with_zero], 4, 0), None);
+
+    let tp_l0 = [3968usize, 4096];
+    assert_eq!(analyze_fitq_size_classes(&[&tp_l0], 2, 0), None);
+    let (tp_info, tp_kc) = analyze_fitq_size_classes(&[&tp_l0], 2, 128).unwrap();
+    assert_eq!(tp_info.slot_strides, vec![4096, 8192]);
+    assert_eq!(tp_kc, vec![0, 1]);
+    let tp_t2 = compute_multi_pool_t2_strides(&tp_info, &tp_kc, &[&tp_l0], 2);
+    assert_eq!(tp_t2, vec![4096, 4096]);
+
+    let eight_l0: Vec<usize> = (1..=8).map(|i| i * 4096 - 100).collect();
+    let (info8, kc8) = analyze_fitq_size_classes(&[&eight_l0], 8, 128).unwrap();
+    assert_eq!(info8.slot_strides.len(), 8);
+    assert_eq!(kc8, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    let t2_8 = compute_multi_pool_t2_strides(&info8, &kc8, &[&eight_l0], 8);
+    let expected_t2_8: Vec<usize> = (1..=8).map(|i| i * 4096).collect();
+    assert_eq!(t2_8, expected_t2_8);
+
+    let twelve_l0: Vec<usize> = (1..=12).map(|i| i * 4096).collect();
+    let twelve_l1: Vec<usize> = (1..=12).map(|i| i * 4096 - 500).collect();
+    let (info12, kc12) = analyze_fitq_size_classes(&[&twelve_l0, &twelve_l1], 12, 0).unwrap();
+    assert_eq!(info12.slot_strides.len(), MAX_MULTI_POOL_CLASSES);
+    assert_eq!(kc12.len(), 24);
+    let t2_12 = compute_multi_pool_t2_strides(&info12, &kc12, &[&twelve_l0, &twelve_l1], 12);
+    assert_eq!(t2_12.len(), MAX_MULTI_POOL_CLASSES);
+    for c in 0..MAX_MULTI_POOL_CLASSES {
+        assert!(t2_12[c] <= info12.slot_strides[c]);
+        assert_eq!(t2_12[c] % 4096, 0);
+    }
+
+    assert_eq!(analyze_fitq_size_classes(&[&[3968usize, 3969]], 2, 0), None);
+    let (info_tail, kc_tail) = analyze_fitq_size_classes(&[&[3968usize, 3969]], 2, 128).unwrap();
+    assert_eq!(info_tail.slot_strides, vec![4096, 8192]);
+    assert_eq!(kc_tail, vec![0, 1]);
+}

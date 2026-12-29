@@ -43,6 +43,11 @@ impl Qwen35VulkanSession {
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.wait_prewarm_if_pending();
+        let _prewarm_guard = self
+            .bounded_moe
+            .as_mut()
+            .map(|bs| bs.expert_cache.enter_foreground());
         let is_uniform_rope = rope == [rope[0]; 3];
         debug_assert!(is_uniform_rope || b == 1);
         let rope_pc_pos = if is_uniform_rope { rope[0] } else { self.off_rope | 0x8000_0000 };
@@ -985,17 +990,15 @@ impl Qwen35VulkanSession {
                     let can_single_fit = if b == 1
                         && (vk.is_uma || top_k <= bs.expert_cache.miss_chunk_cap)
                     {
-                        if let Some([c0, c1]) = bs.expert_cache.cache.class_capacities() {
-                            let mut n0 = 0usize;
-                            let mut n1 = 0usize;
+                        if let Some(caps) = bs.expert_cache.cache.multi_class_capacities() {
+                            let mut counts = [0usize; aegon_core::moe_cache::MAX_MULTI_POOL_CLASSES];
                             for &eid in &bs.route_ids_host[..top_k] {
-                                if bs.expert_cache.cache.class_of(l_idx, eid) == 0 {
-                                    n0 += 1;
-                                } else {
-                                    n1 += 1;
+                                let cls = bs.expert_cache.cache.class_of(l_idx, eid);
+                                if cls < caps.len() {
+                                    counts[cls] += 1;
                                 }
                             }
-                            n0 <= c0 && n1 <= c1
+                            counts[..caps.len()].iter().zip(caps.iter()).all(|(&n, &c)| n <= c)
                         } else {
                             top_k <= bs.expert_cache.cache.capacity()
                         }

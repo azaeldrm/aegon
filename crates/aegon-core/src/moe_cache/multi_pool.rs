@@ -4,6 +4,76 @@ use super::*;
 
 pub const MAX_MULTI_POOL_CLASSES: usize = 8;
 
+pub fn analyze_fitq_size_classes(
+    layer_payload_bytes: &[&[usize]],
+    num_experts: usize,
+    tail_pad_bytes: usize,
+) -> Option<(MultiPoolClassInfo, Vec<u8>)> {
+    let num_layers = layer_payload_bytes.len();
+    if num_layers == 0 || num_experts == 0 {
+        return None;
+    }
+    let total = num_layers.checked_mul(num_experts)?;
+    let mut strides = Vec::with_capacity(total);
+    let mut min_stride = usize::MAX;
+    let mut max_stride = 0usize;
+    for payloads in layer_payload_bytes {
+        if payloads.len() != num_experts {
+            return None;
+        }
+        for &p in *payloads {
+            if p == 0 {
+                return None;
+            }
+            let s = crate::format::align_up(p.saturating_add(tail_pad_bytes) as u64, 4096) as usize;
+            min_stride = min_stride.min(s);
+            max_stride = max_stride.max(s);
+            strides.push(s);
+        }
+    }
+    if min_stride == max_stride {
+        return None;
+    }
+    let (info, key_classes) =
+        bucket_expert_strides(&strides, num_layers, num_experts, MAX_MULTI_POOL_CLASSES);
+    if info.slot_strides.len() < 2 {
+        return None;
+    }
+    Some((info, key_classes))
+}
+
+pub fn compute_multi_pool_t2_strides(
+    info: &MultiPoolClassInfo,
+    key_classes: &[u8],
+    layer_payload_bytes: &[&[usize]],
+    num_experts: usize,
+) -> Vec<usize> {
+    let k = info.slot_strides.len();
+    let mut max_payload_in_class = vec![0usize; k];
+    for (l, payloads) in layer_payload_bytes.iter().enumerate() {
+        for (e, &p) in payloads.iter().enumerate().take(num_experts) {
+            let idx = l * num_experts + e;
+            if let Some(&cls_u8) = key_classes.get(idx) {
+                let c = cls_u8 as usize;
+                if c < k {
+                    max_payload_in_class[c] = max_payload_in_class[c].max(p);
+                }
+            }
+        }
+    }
+    (0..k)
+        .map(|c| {
+            if max_payload_in_class[c] > 0 {
+                max_payload_in_class[c]
+                    .next_multiple_of(4096)
+                    .min(info.slot_strides[c])
+            } else {
+                info.slot_strides[c]
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiPoolClassInfo {
     pub slot_strides: Vec<usize>,

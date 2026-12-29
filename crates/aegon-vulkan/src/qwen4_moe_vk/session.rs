@@ -10,6 +10,7 @@ pub struct Qwen4MoeVulkanSession {
     pub(super) act_buf: VkBuf,
     pub(super) io_buf: VkBuf,
     pub(super) expert_cache: VkExpertCache,
+    pub(super) prewarm_wait_pending: bool,
     pub(super) lookahead: bool,
     pub(super) grouped_plan: GroupedPlan,
     pub(super) pred_hidden: Vec<f32>,
@@ -341,6 +342,7 @@ impl Qwen4MoeVulkanSession {
             act_buf,
             io_buf,
             expert_cache,
+            prewarm_wait_pending: prewarm_wait_from_env(),
             lookahead,
             grouped_plan: GroupedPlan::with_capacity(cfg.num_experts, 64 * top_k),
             pred_hidden: vec![0.0f32; hs],
@@ -433,6 +435,7 @@ impl Qwen4MoeVulkanSession {
     }
 
     pub fn reset(&mut self) {
+        let _prewarm_guard = self.expert_cache.enter_foreground();
         self.expert_cache.cancel_all_prefetches();
         for v in &mut self.prefill_last_preds {
             v.clear();
@@ -490,6 +493,27 @@ impl Qwen4MoeVulkanSession {
     #[inline]
     pub fn cache_stats(&self) -> CacheStats {
         self.expert_cache.stats()
+    }
+
+    #[inline]
+    pub fn prewarm_stats(&self) -> PrewarmStats {
+        self.expert_cache.prewarm_stats()
+    }
+
+    pub fn wait_prewarm_done(&mut self) -> PrewarmStats {
+        self.prewarm_wait_pending = false;
+        self.expert_cache.wait_prewarm_done()
+    }
+
+    #[inline]
+    pub fn prewarm_wait_pending(&self) -> bool {
+        self.prewarm_wait_pending
+    }
+
+    pub fn wait_prewarm_if_pending(&mut self) {
+        if self.prewarm_wait_pending {
+            let _ = self.wait_prewarm_done();
+        }
     }
 
     #[inline]
@@ -699,6 +723,8 @@ impl Qwen4MoeVulkanSession {
         if aux_sink.is_some() && self.aux_layers.is_empty() {
             return Err("prefill_tokens_with_aux called without set_aux_hidden_layers".into());
         }
+        self.wait_prewarm_if_pending();
+        let _prewarm_guard = self.expert_cache.enter_foreground();
         self.recheck_turn_headroom();
         for v in &mut self.prefill_last_preds {
             v.clear();
@@ -877,6 +903,8 @@ impl Qwen4MoeVulkanSession {
         if self.pos + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.wait_prewarm_if_pending();
+        let _prewarm_guard = self.expert_cache.enter_foreground();
         if b == 1 {
             self.forward_token(tokens[0], true)?;
             logits_out.resize_with(1, || vec![0.0f32; self.model.cfg.vocab_size]);
@@ -993,6 +1021,7 @@ impl Qwen4MoeVulkanSession {
 
 impl Drop for Qwen4MoeVulkanSession {
     fn drop(&mut self) {
+        self.expert_cache.stop_prewarmer();
         let st = self.expert_cache.stats();
         let les = self.expert_cache.les_stats;
         let t1_prot = self.expert_cache.cache.pred_protected_count();
@@ -1038,8 +1067,16 @@ impl Drop for Qwen4MoeVulkanSession {
                 eprintln!("[aegon-dio vk] path=legacy_mmap direct_reads=0 bounce_reads=0 buffered_reads=0 bytes=0");
             }
             if let Some(t2) = self.expert_cache.ram_tier_stats() {
+                let t2_classes = self
+                    .expert_cache
+                    .ram_tier
+                    .as_ref()
+                    .map(|t| t.num_classes())
+                    .unwrap_or(0);
                 eprintln!(
-                    "[aegon-t2 vk] hits={} misses={} ({:.1}%) demotions={} evictions={} resident={:.1} MiB (peak={:.1} MiB) chunks={} freed_pressure={} freed_trim={}",
+                    "[aegon-t2 vk] backend={} classes={} hits={} misses={} ({:.1}%) demotions={} evictions={} resident={:.1} MiB (peak={:.1} MiB) chunks={} freed_pressure={} freed_trim={} eff_max={:.1} MiB cap_grows={} cap_shrinks={}",
+                    if t2.is_page_cache { "pagecache" } else { "anon" },
+                    t2_classes,
                     t2.hits,
                     t2.misses,
                     t2.hit_rate() * 100.0,
@@ -1050,10 +1087,26 @@ impl Drop for Qwen4MoeVulkanSession {
                     t2.chunks_resident,
                     t2.chunks_freed_pressure,
                     t2.chunks_freed_trim,
+                    t2.effective_max_bytes as f64 / (1024.0 * 1024.0),
+                    t2.cap_grows,
+                    t2.cap_shrinks,
                 );
             } else {
                 eprintln!("[aegon-t2 vk] disabled");
             }
+            let pw = self.expert_cache.prewarm_stats();
+            eprintln!(
+                "[aegon-prewarm vk] prewarm_experts={} (t1={} t2={} total={}) prewarm_mb={:.1} prewarm_ms={} active_ms={} prewarm_mb_s={:.1} prewarm_status={}",
+                pw.experts_prewarmed,
+                pw.t1_experts,
+                pw.t2_experts,
+                pw.experts_total,
+                pw.bytes_prewarmed as f64 / (1024.0 * 1024.0),
+                pw.elapsed_ms,
+                pw.active_ms,
+                pw.active_mb_per_s(),
+                pw.status.as_str(),
+            );
             let gate_cfg = self.expert_cache.gate.cfg;
             eprintln!(
                 "[aegon-les vk] gate={} min_p={:.3} max={} | pf/tok: sub={:.2} used={:.2} waste={:.2} cancel={:.2} gated={:.2} res_prot={:.2} (tot sub={} used={} waste={} cancel={} [stale={} dem={}]) | prot_slots: t1={}(peak={}) t2={}(peak={}) | pf_wait={:.3}ms/tok ({}x) | demand_reads={:.2}/tok (tot={}) | warmup_sub={}",

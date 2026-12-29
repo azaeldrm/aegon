@@ -309,7 +309,8 @@ mod two_pool;
 
 pub use multi_pool::{
     MAX_MULTI_POOL_CLASSES, MultiPoolBudgetPlan, MultiPoolClassInfo, MultiPoolExpertCache,
-    bucket_expert_strides, plan_multi_pool_budget,
+    analyze_fitq_size_classes, bucket_expert_strides, compute_multi_pool_t2_strides,
+    plan_multi_pool_budget,
 };
 pub use policy::{
     DEVICE_CAP_8GB_BYTES, DEVICE_CAP_12GB_BYTES, DEVICE_CAP_16GB_BYTES, ExpertCachePolicy,
