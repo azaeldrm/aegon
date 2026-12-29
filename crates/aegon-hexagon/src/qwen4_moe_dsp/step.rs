@@ -986,6 +986,7 @@ impl Qwen4MoeHexagonSession {
 
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         self.model.ensure_dsp_active()?;
+        self.wait_prewarm_if_pending();
         let _prewarm_guard = self.expert_cache.enter_foreground();
         if compute_logits && moe_prof::on() && std::env::var("AEGON_MOE_REPLAY").is_ok_and(|v| v == "1") {
             let _ = self.forward_token_twice(token_id, false)?;
@@ -997,6 +998,7 @@ impl Qwen4MoeHexagonSession {
 
     pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
         self.model.ensure_dsp_active()?;
+        self.wait_prewarm_if_pending();
         let _prewarm_guard = self.expert_cache.enter_foreground();
         let use_top2 = self.can_dsp_lm_top2();
         if moe_prof::on() && std::env::var("AEGON_MOE_REPLAY").is_ok_and(|v| v == "1") {

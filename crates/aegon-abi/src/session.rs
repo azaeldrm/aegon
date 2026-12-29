@@ -464,3 +464,25 @@ pub unsafe extern "C" fn aegon_session_get_stats(
         AegonStatus::Ok
     })
 }
+
+// SAFETY: caller must pass a valid non-null `AegonSession` pointer exclusively owned for this call.
+pub unsafe fn session_wait_prewarm(
+    session: *mut AegonSession,
+) -> Option<aegon_core::moe_ram_tier::PrewarmStats> {
+    if session.is_null() {
+        return None;
+    }
+    // SAFETY: `session` is non-null and exclusively borrowed per caller contract.
+    let s = unsafe { &mut *session };
+    s.inner.wait_prewarm_done()
+}
+
+// SAFETY: caller must pass a valid non-null `AegonSession` pointer for the duration of this call.
+pub unsafe fn session_prewarm_wait_pending(session: *const AegonSession) -> bool {
+    if session.is_null() {
+        return false;
+    }
+    // SAFETY: `session` is non-null and readable for the duration of this call.
+    let s = unsafe { &*session };
+    s.inner.prewarm_wait_pending()
+}

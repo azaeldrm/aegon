@@ -81,6 +81,23 @@ impl SessionInner {
         }
         Ok(())
     }
+    pub(super) fn wait_prewarm_done(&mut self) -> Option<aegon_core::moe_ram_tier::PrewarmStats> {
+        match self {
+            SessionInner::Qwen4MoeHexagon(s) => Some(s.wait_prewarm_done()),
+            _ => None,
+        }
+    }
+    pub(super) fn prewarm_wait_pending(&self) -> bool {
+        match self {
+            SessionInner::Qwen4MoeHexagon(s) => s.prewarm_wait_pending(),
+            _ => false,
+        }
+    }
+    pub(super) fn wait_prewarm_if_pending(&mut self) {
+        if let SessionInner::Qwen4MoeHexagon(s) = self {
+            s.wait_prewarm_if_pending();
+        }
+    }
     pub(super) fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         match self {
             SessionInner::Gemma4Cpu(s) => s.forward_token(token_id, compute_logits),

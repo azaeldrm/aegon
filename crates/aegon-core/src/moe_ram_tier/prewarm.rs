@@ -44,7 +44,19 @@ pub struct PrewarmStats {
     pub t2_experts: u64,
     pub bytes_prewarmed: u64,
     pub elapsed_ms: u64,
+    pub active_ms: u64,
     pub status: PrewarmStatus,
+}
+
+impl PrewarmStats {
+    #[inline]
+    pub fn active_mb_per_s(&self) -> f64 {
+        if self.active_ms == 0 || self.bytes_prewarmed == 0 {
+            0.0
+        } else {
+            (self.bytes_prewarmed as f64 / (1024.0 * 1024.0)) / (self.active_ms as f64 / 1000.0)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +230,8 @@ struct PrewarmControl {
     paused_ack: bool,
     stop: bool,
     done: bool,
+    active_dur: Duration,
+    active_segment_start: Option<Instant>,
     stats: PrewarmStats,
 }
 
@@ -269,6 +283,8 @@ impl RamTierPrewarmer {
                     paused_ack: true,
                     stop: false,
                     done: true,
+                    active_dur: Duration::ZERO,
+                    active_segment_start: None,
                     stats: PrewarmStats {
                         status: PrewarmStatus::Disabled,
                         ..PrewarmStats::default()
@@ -290,6 +306,8 @@ impl RamTierPrewarmer {
                         paused_ack: true,
                         stop: false,
                         done: true,
+                        active_dur: Duration::ZERO,
+                        active_segment_start: None,
                         stats: PrewarmStats {
                             status: PrewarmStatus::Complete,
                             ..PrewarmStats::default()
@@ -305,12 +323,15 @@ impl RamTierPrewarmer {
         cfg.entries
             .sort_unstable_by_key(|e| (e.file_offset, e.key.layer, e.key.expert));
         let experts_total = cfg.entries.len() as u64;
+        let started_at = Instant::now();
         let shared = Arc::new(PrewarmShared {
             ctrl: Mutex::new(PrewarmControl {
                 fg_active: 0,
                 paused_ack: false,
                 stop: false,
                 done: false,
+                active_dur: Duration::ZERO,
+                active_segment_start: Some(started_at),
                 stats: PrewarmStats {
                     experts_total,
                     status: PrewarmStatus::Running,
@@ -318,7 +339,7 @@ impl RamTierPrewarmer {
                 },
             }),
             cv: Condvar::new(),
-            started_at: Instant::now(),
+            started_at,
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -333,6 +354,7 @@ impl RamTierPrewarmer {
             },
             Err(_) => {
                 let mut ctrl = shared.ctrl.lock().unwrap();
+                ctrl.active_segment_start = None;
                 ctrl.done = true;
                 ctrl.paused_ack = true;
                 ctrl.stats.status = PrewarmStatus::Stopped;
@@ -373,7 +395,15 @@ impl RamTierPrewarmer {
         let ctrl = self.shared.ctrl.lock().unwrap();
         let mut stats = ctrl.stats;
         if !ctrl.done {
-            stats.elapsed_ms = self.shared.started_at.elapsed().as_millis() as u64;
+            let now = Instant::now();
+            let elapsed_dur = now.saturating_duration_since(self.shared.started_at);
+            let mut active_dur = ctrl.active_dur;
+            if let Some(seg_start) = ctrl.active_segment_start {
+                active_dur = active_dur.saturating_add(now.saturating_duration_since(seg_start));
+            }
+            let active_dur = active_dur.min(elapsed_dur);
+            stats.elapsed_ms = elapsed_dur.as_millis() as u64;
+            stats.active_ms = active_dur.as_millis() as u64;
         }
         stats
     }
@@ -576,6 +606,11 @@ fn check_stop_and_wait_paused(shared: &PrewarmShared, resume_grace: Duration) ->
     if ctrl.fg_active == 0 {
         return false;
     }
+    if let Some(seg_start) = ctrl.active_segment_start.take() {
+        ctrl.active_dur = ctrl
+            .active_dur
+            .saturating_add(Instant::now().saturating_duration_since(seg_start));
+    }
     ctrl.paused_ack = true;
     shared.cv.notify_all();
     loop {
@@ -613,6 +648,7 @@ fn check_stop_and_wait_paused(shared: &PrewarmShared, resume_grace: Duration) ->
         }
     }
     ctrl.paused_ack = false;
+    ctrl.active_segment_start = Some(Instant::now());
     false
 }
 
@@ -831,8 +867,17 @@ fn run_prewarm_loop(shared: Arc<PrewarmShared>, ram_tier: Arc<MoeRamTier>, cfg: 
     drop(scratch);
     drop(pc_scratch);
     let mut ctrl = shared.ctrl.lock().unwrap();
+    let now = Instant::now();
+    if let Some(seg_start) = ctrl.active_segment_start.take() {
+        ctrl.active_dur = ctrl
+            .active_dur
+            .saturating_add(now.saturating_duration_since(seg_start));
+    }
+    let elapsed_dur = now.saturating_duration_since(shared.started_at);
+    let active_dur = ctrl.active_dur.min(elapsed_dur);
     ctrl.stats.status = final_status;
-    ctrl.stats.elapsed_ms = shared.started_at.elapsed().as_millis() as u64;
+    ctrl.stats.elapsed_ms = elapsed_dur.as_millis() as u64;
+    ctrl.stats.active_ms = active_dur.as_millis() as u64;
     ctrl.done = true;
     ctrl.paused_ack = true;
     shared.cv.notify_all();

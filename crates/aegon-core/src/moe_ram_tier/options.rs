@@ -345,6 +345,32 @@ pub fn prewarm_enabled_from_env() -> bool {
     parse_prewarm_enabled(raw.as_deref())
 }
 
+pub fn parse_prewarm_wait(raw: Option<&str>) -> bool {
+    let Some(v) = raw else {
+        return false;
+    };
+    let t = v.trim();
+    if t.is_empty()
+        || t == "0"
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("off")
+    {
+        return false;
+    }
+    if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on") {
+        return true;
+    }
+    eprintln!(
+        "[aegon-prewarm] unrecognized AEGON_MOE_PREWARM_WAIT='{t}' (expected 0|1|true|false|on|off); defaulting to off"
+    );
+    false
+}
+
+pub fn prewarm_wait_from_env() -> bool {
+    let raw = std::env::var("AEGON_MOE_PREWARM_WAIT").ok();
+    parse_prewarm_wait(raw.as_deref())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RamTierConfig {
     pub num_layers: usize,

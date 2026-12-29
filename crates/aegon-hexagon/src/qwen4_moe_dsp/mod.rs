@@ -29,6 +29,7 @@ use aegon_core::moe_prefetch::{
 use aegon_core::moe_ram_tier::{
     MoeRamTier, OwnedPrewarmPauseGuard, PrewarmConfig, PrewarmEntry, PrewarmStats, PrewarmStatus,
     PrewarmT1Bridge, PrewarmT1Slot, RamTierPrewarmer, RamTierStats, prewarm_enabled_from_env,
+    prewarm_wait_from_env,
 };
 use aegon_core::quant::{f16_to_f32, q4_g32_scales_offset, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
