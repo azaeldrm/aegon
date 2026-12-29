@@ -1254,6 +1254,7 @@ impl Qwen4MoeVulkanSession {
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let _prewarm_guard = self.expert_cache.enter_foreground();
         self.ensure_aux_verify_host_buf()?;
         let _ = self.expert_cache.maybe_check_t2_pressure(self.pinned_bytes());
         let model = Arc::clone(&self.model);

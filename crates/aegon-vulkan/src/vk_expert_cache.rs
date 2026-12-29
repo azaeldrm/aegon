@@ -5,8 +5,10 @@ use aegon_core::format::{ExpertDType, align_up};
 use aegon_core::gguf::GgmlType;
 use aegon_core::moe_cache::{
     CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
-    ExpertCachePolicy, ExpertKey, GroupedPlan, MIN_EXPERT_CACHE_SLOTS, PinnedBudgetInput,
-    PinnedBudgetPlan, SlotDecision, TwoPoolClassInfo, TwoPoolExpertCache, plan_pinned_budget_with,
+    ExpertCachePolicy, ExpertKey, GroupedPlan, MAX_MULTI_POOL_CLASSES, MIN_EXPERT_CACHE_SLOTS,
+    MultiPoolBudgetPlan, MultiPoolClassInfo, MultiPoolExpertCache, PinnedBudgetInput,
+    PinnedBudgetPlan, SlotDecision, TwoPoolClassInfo, TwoPoolExpertCache, analyze_fitq_size_classes,
+    compute_multi_pool_t2_strides, plan_multi_pool_budget, plan_pinned_budget_with,
     plan_slabs_pinned_for_mem, plan_two_pool_budget, read_q3_pool_pct_env,
 };
 use aegon_core::moe_prefetch::{
@@ -15,7 +17,13 @@ use aegon_core::moe_prefetch::{
     open_direct_expert_file_for_weights, plan_prefill_warmup, swap_or_demote_ram_tier,
     try_promote_from_ram_tier,
 };
-use aegon_core::moe_ram_tier::{MoeRamTier, RamTierStats};
+use aegon_core::moe_prof;
+use aegon_core::moe_ram_tier::{
+    MincoreProbeStatus, MoeRamTier, OwnedPrewarmPauseGuard, PageCacheSpec, PrewarmConfig,
+    PrewarmEntry, PrewarmStats, PrewarmStatus, PrewarmT1Bridge, PrewarmT1Slot, RamTierBackend,
+    RamTierMode, RamTierPrewarmer, RamTierStats, prewarm_enabled_from_env,
+    ram_tier_backend_from_env, ram_tier_mode_from_env,
+};
 use aegon_core::quant::{
     q2_g32_scales_offset, q2_g64_scales_offset, q3_g32_hi1_offset, q3_g32_scales_offset,
     q4_g32_scales_offset,
@@ -274,7 +282,7 @@ pub(crate) struct MissJob {
     pub file_offset: u64,
     pub payload_len: usize,
     pub padded_len: usize,
-    pub aligned_4k: bool,
+    pub use_direct_io: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -292,6 +300,23 @@ pub(crate) struct PendingSlotInfo {
     pub eid: usize,
     pub slab_idx: usize,
     pub byte_off: usize,
+}
+
+pub(crate) fn analyze_vk_fitq_size_classes(
+    expert_names: &[ExpertNames],
+    num_experts: usize,
+) -> Option<(MultiPoolClassInfo, Vec<u8>)> {
+    if expert_names.is_empty() || num_experts == 0 {
+        return None;
+    }
+    let mut slices: Vec<&[usize]> = Vec::with_capacity(expert_names.len());
+    for en in expert_names {
+        if !en.has_experts || !en.is_fitq() || en.fitq_payload_bytes.len() != num_experts {
+            return None;
+        }
+        slices.push(&en.fitq_payload_bytes);
+    }
+    analyze_fitq_size_classes(&slices, num_experts, 0)
 }
 
 pub(crate) struct TwoPoolAnalysis {
@@ -390,9 +415,12 @@ pub(crate) struct VkExpertCache {
     pub(crate) slot_stride: usize,
     pub(crate) cache: ExpertCachePolicy,
     pub(crate) two_pool_strides: Option<[usize; 2]>,
+    pub(crate) multi_pool_strides: Option<Vec<usize>>,
     pub(crate) lookahead: bool,
     pub(crate) direct_file: Option<DirectExpertFile>,
     pub(crate) ram_tier: Option<Arc<MoeRamTier>>,
+    pub(crate) prewarmer: RamTierPrewarmer,
+    pub(crate) prewarm_t1_bridge: Option<Arc<PrewarmT1Bridge>>,
     dtype_record_bytes: [usize; 4],
     layer_expert_dtypes: Vec<Vec<ExpertDType>>,
     layer_fitq_payload_bytes: Vec<Vec<usize>>,
@@ -590,15 +618,157 @@ impl VkExpertCache {
             }
         }
 
-        let two_pool_analysis = analyze_vk_expert_size_classes(expert_names, hs, moe_inter, num_experts);
+        let fitq_multi_analysis = analyze_vk_fitq_size_classes(expert_names, num_experts);
+        let two_pool_analysis = if fitq_multi_analysis.is_none() {
+            analyze_vk_expert_size_classes(expert_names, hs, moe_inter, num_experts)
+        } else {
+            None
+        };
 
         let mut slabs: Vec<VkBuf> = Vec::new();
         let mut slot_locs: Vec<(usize, usize)> = Vec::new();
         let mut slot_strides: Vec<usize> = Vec::new();
         let mut two_pool_strides: Option<[usize; 2]> = None;
+        let mut multi_pool_strides: Option<Vec<usize>> = None;
         let mut two_pool_t2_info: Option<([usize; 2], [usize; 2])> = None;
+        let mut multi_pool_t2_info: Option<(Vec<usize>, Vec<usize>)> = None;
+        let prof_enabled = Self::profile_enabled(&vk);
 
-        let cache = if let Some(tp) = two_pool_analysis
+        let cache = if let Some((info, key_classes)) = fitq_multi_analysis {
+            let k = info.slot_strides.len();
+            let mp_plan = plan_multi_pool_budget(
+                &info,
+                effective_budget_bytes.min(usize::MAX as u64) as usize,
+                top_k,
+                VK_EXPERT_SLAB_BYTES,
+            );
+            check_multi_pool_uma_budget(effective_uma, &mp_plan, effective_budget_bytes)?;
+            let mut rem = mp_plan.target_slots.clone();
+            let mut step_slots: Vec<usize> =
+                mp_plan.slots_per_slab.iter().map(|&s| s.max(1)).collect();
+            let mut pool_locs: Vec<Vec<(usize, usize)>> = (0..k).map(|_| Vec::new()).collect();
+            let mut alloc_slots = vec![0usize; k];
+            let mut alloc_bytes = vec![0usize; k];
+            let target_b: Vec<usize> = mp_plan.pool_bytes.iter().map(|&b| b.max(1)).collect();
+            let mut exhausted = vec![false; k];
+
+            loop {
+                let mut pick: Option<usize> = None;
+                for c in 0..k {
+                    if rem[c] == 0 || exhausted[c] {
+                        continue;
+                    }
+                    if alloc_slots[c] < mp_plan.floor_slots[c] {
+                        pick = Some(c);
+                        break;
+                    }
+                }
+                if pick.is_none() {
+                    let mut best_ratio = f64::INFINITY;
+                    for c in 0..k {
+                        if rem[c] == 0 || exhausted[c] {
+                            continue;
+                        }
+                        let r = (alloc_bytes[c] as f64) / (target_b[c] as f64);
+                        if r < best_ratio {
+                            best_ratio = r;
+                            pick = Some(c);
+                        }
+                    }
+                }
+                let Some(c) = pick else {
+                    break;
+                };
+                let stride = info.slot_strides[c];
+                let mut take = rem[c].min(step_slots[c]);
+                let mut ok = false;
+                while take >= 1 {
+                    let bytes = take.saturating_mul(stride);
+                    if let Ok(buf) = vk.alloc_buffer(bytes, vk.is_uma) {
+                        let slab_idx = slabs.len();
+                        for i in 0..take {
+                            pool_locs[c].push((slab_idx, i * stride));
+                        }
+                        slabs.push(buf);
+                        rem[c] -= take;
+                        alloc_slots[c] += take;
+                        alloc_bytes[c] += bytes;
+                        ok = true;
+                        break;
+                    }
+                    if take == 1 {
+                        break;
+                    }
+                    take = (take / 2).max(1);
+                    step_slots[c] = take;
+                }
+                if !ok {
+                    exhausted[c] = true;
+                }
+            }
+
+            let hard_floor: Vec<usize> = (0..k)
+                .map(|c| {
+                    top_k
+                        .max(1)
+                        .min(info.max_layer_experts[c].max(1))
+                        .min(info.total_experts[c])
+                })
+                .collect();
+            if (0..k).any(|c| pool_locs[c].len() < hard_floor[c]) {
+                let got: Vec<usize> = pool_locs.iter().map(Vec::len).collect();
+                for s in slabs.drain(..) {
+                    vk.free_buffer(s);
+                }
+                return Err(format!(
+                    "Vulkan multi-pool expert cache OOM: allocated {got:?} slots below decode floor {hard_floor:?}"
+                ));
+            }
+
+            let caps: Vec<usize> = pool_locs.iter().map(Vec::len).collect();
+            let total_slots: usize = caps.iter().copied().sum();
+            slot_locs.reserve(total_slots);
+            slot_strides.reserve(total_slots);
+            for (c, locs) in pool_locs.iter_mut().enumerate() {
+                let stride = info.slot_strides[c];
+                for loc in locs.drain(..) {
+                    slot_locs.push(loc);
+                    slot_strides.push(stride);
+                }
+            }
+            let payload_slices: Vec<&[usize]> = expert_names
+                .iter()
+                .map(|en| en.fitq_payload_bytes.as_slice())
+                .collect();
+            let t2_strides =
+                compute_multi_pool_t2_strides(&info, &key_classes, &payload_slices, num_experts);
+            let not_in_t1: Vec<usize> = (0..k)
+                .map(|c| info.total_experts[c].saturating_sub(caps[c]))
+                .collect();
+            multi_pool_strides = Some(info.slot_strides.clone());
+            multi_pool_t2_info = Some((t2_strides, not_in_t1));
+            if prof_enabled {
+                let total_bytes: usize = alloc_bytes.iter().copied().sum();
+                let desc: Vec<String> = (0..k)
+                    .map(|c| format!("c{c}={}({}KiB)", caps[c], info.slot_strides[c] / 1024))
+                    .collect();
+                eprintln!(
+                    "[aegon:vk-cache] multi-pool: {} = {} slots ({:.1} MiB, classes={})",
+                    desc.join(" + "),
+                    total_slots,
+                    total_bytes as f64 / (1024.0 * 1024.0),
+                    k,
+                );
+            }
+            ExpertCachePolicy::MultiPool(MultiPoolExpertCache::new(
+                num_layers,
+                num_experts,
+                top_k,
+                caps,
+                key_classes,
+                64 * top_k.max(1),
+            ))
+        } else if let Some(tp) = two_pool_analysis
             && let Ok(tp_plan) = plan_two_pool_budget(
                 tp.info,
                 effective_budget_bytes.min(usize::MAX as u64) as usize,
@@ -696,8 +866,7 @@ impl VkExpertCache {
                     tp.info.total_experts[1].saturating_sub(cap1),
                 ],
             ));
-            if vk.is_profiling() || std::env::var("AEGON_PROFILE").map(|v| v == "1").unwrap_or(false)
-            {
+            if prof_enabled {
                 let total_mib = (alloc_bytes[0] + alloc_bytes[1]) as f64 / (1024.0 * 1024.0);
                 eprintln!(
                     "[aegon:vk-cache] two-pool: cap0={} ({} KiB) + cap1={} ({} KiB) = {} slots ({:.1} MiB, large={:.1}%)",
@@ -819,22 +988,46 @@ impl VkExpertCache {
             .iter()
             .map(|en| en.gate_bytes + en.up_bytes + en.down_bytes)
             .collect();
-        let ram_tier = if let Some((t2_strides, not_in_t1)) = two_pool_t2_info {
-            MoeRamTier::from_env_two_class(
+        let t1_bytes_usize = slabs.iter().map(|s| s.size).sum::<usize>();
+        let (direct_file, ram_tier, _) = if let Some((t2_strides, not_in_t1)) = multi_pool_t2_info {
+            Self::select_io_and_ram_tier_multi(
+                &vk,
+                weights,
                 num_layers,
                 num_experts,
+                expert_names,
+                cap,
+                t1_bytes_usize,
+                &t2_strides,
+                &not_in_t1,
+                direct_file,
+            )
+        } else if let Some((t2_strides, not_in_t1)) = two_pool_t2_info {
+            Self::select_io_and_ram_tier_two_class(
+                &vk,
+                weights,
+                num_layers,
+                num_experts,
+                expert_names,
+                cap,
+                t1_bytes_usize,
                 t2_strides,
                 not_in_t1,
-                direct_file.is_some(),
+                direct_file,
             )
         } else {
             let experts_not_in_t1 = total_model_experts.saturating_sub(cap);
-            MoeRamTier::from_env(
+            Self::select_io_and_ram_tier_single(
+                &vk,
+                weights,
                 num_layers,
                 num_experts,
+                expert_names,
+                cap,
+                t1_bytes_usize,
                 slot_stride,
                 experts_not_in_t1,
-                direct_file.is_some(),
+                direct_file,
             )
         };
 
@@ -873,6 +1066,32 @@ impl VkExpertCache {
             None
         };
 
+        let pinned_bytes = if effective_uma {
+            budget
+                .trunk_pinned_bytes
+                .saturating_add(budget.kv_pinned_bytes)
+                .saturating_add(t1_bytes_usize as u64)
+                .saturating_add(demote_staging.size as u64)
+        } else {
+            (staging.size as u64)
+                .saturating_add(prefetch_staging.size as u64)
+                .saturating_add(demote_staging.size as u64)
+        };
+        let (prewarmer, prewarm_t1_bridge) = Self::start_prewarmer_if_enabled(
+            &vk,
+            &cache,
+            ram_tier.as_ref(),
+            direct_file.as_ref(),
+            weights,
+            expert_names,
+            num_layers,
+            num_experts,
+            &slabs,
+            &slot_locs,
+            &slot_strides,
+            pinned_bytes,
+        );
+
         Ok(Self {
             vk,
             slabs,
@@ -883,9 +1102,12 @@ impl VkExpertCache {
             slot_stride,
             cache,
             two_pool_strides,
+            multi_pool_strides,
             lookahead,
             direct_file,
             ram_tier,
+            prewarmer,
+            prewarm_t1_bridge,
             dtype_record_bytes,
             layer_expert_dtypes,
             layer_fitq_payload_bytes,
@@ -906,6 +1128,361 @@ impl VkExpertCache {
             slot_pending_demote: vec![None; cap],
             in_flight_demotes: Vec::with_capacity(demote_cap),
         })
+    }
+
+    #[inline]
+    pub(crate) fn profile_enabled(vk: &VkContext) -> bool {
+        vk.is_profiling()
+            || std::env::var("AEGON_PROFILE").map(|v| v == "1").unwrap_or(false)
+            || moe_prof::on()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_io_and_ram_tier_single(
+        vk: &VkContext,
+        weights: &WeightSource,
+        num_layers: usize,
+        num_experts: usize,
+        expert_names: &[ExpertNames],
+        t1_slots: usize,
+        t1_bytes: usize,
+        t2_slot_stride: usize,
+        experts_not_in_t1: usize,
+        direct_file: Option<DirectExpertFile>,
+    ) -> (
+        Option<DirectExpertFile>,
+        Option<Arc<MoeRamTier>>,
+        MincoreProbeStatus,
+    ) {
+        let remaining_bytes = (experts_not_in_t1 as u64).saturating_mul(t2_slot_stride as u64);
+        let (pc_opt, probe_status) = Self::try_open_page_cache_tier(
+            weights,
+            num_layers,
+            num_experts,
+            expert_names,
+            remaining_bytes,
+        );
+        let (df, ram_tier) = if let Some((pc_df, pc_t2)) = pc_opt {
+            (Some(pc_df), Some(pc_t2))
+        } else {
+            let ram_tier = MoeRamTier::from_env(
+                num_layers,
+                num_experts,
+                t2_slot_stride,
+                experts_not_in_t1,
+                direct_file.is_some(),
+            );
+            (direct_file, ram_tier)
+        };
+        Self::log_t2_init_profile(
+            vk,
+            t1_slots,
+            t1_bytes,
+            df.as_ref(),
+            ram_tier.as_ref(),
+            probe_status,
+        );
+        (df, ram_tier, probe_status)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_io_and_ram_tier_multi(
+        vk: &VkContext,
+        weights: &WeightSource,
+        num_layers: usize,
+        num_experts: usize,
+        expert_names: &[ExpertNames],
+        t1_slots: usize,
+        t1_bytes: usize,
+        t2_strides: &[usize],
+        experts_not_in_t1: &[usize],
+        direct_file: Option<DirectExpertFile>,
+    ) -> (
+        Option<DirectExpertFile>,
+        Option<Arc<MoeRamTier>>,
+        MincoreProbeStatus,
+    ) {
+        let remaining_bytes = t2_strides
+            .iter()
+            .zip(experts_not_in_t1.iter())
+            .fold(0u64, |acc, (&s, &n)| {
+                acc.saturating_add((n as u64).saturating_mul(s as u64))
+            });
+        let (pc_opt, probe_status) = Self::try_open_page_cache_tier(
+            weights,
+            num_layers,
+            num_experts,
+            expert_names,
+            remaining_bytes,
+        );
+        let (df, ram_tier) = if let Some((pc_df, pc_t2)) = pc_opt {
+            (Some(pc_df), Some(pc_t2))
+        } else {
+            let ram_tier = MoeRamTier::from_env_multi_class(
+                num_layers,
+                num_experts,
+                t2_strides,
+                experts_not_in_t1,
+                direct_file.is_some(),
+            );
+            (direct_file, ram_tier)
+        };
+        Self::log_t2_init_profile(
+            vk,
+            t1_slots,
+            t1_bytes,
+            df.as_ref(),
+            ram_tier.as_ref(),
+            probe_status,
+        );
+        (df, ram_tier, probe_status)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_io_and_ram_tier_two_class(
+        vk: &VkContext,
+        weights: &WeightSource,
+        num_layers: usize,
+        num_experts: usize,
+        expert_names: &[ExpertNames],
+        t1_slots: usize,
+        t1_bytes: usize,
+        t2_strides: [usize; 2],
+        experts_not_in_t1: [usize; 2],
+        direct_file: Option<DirectExpertFile>,
+    ) -> (
+        Option<DirectExpertFile>,
+        Option<Arc<MoeRamTier>>,
+        MincoreProbeStatus,
+    ) {
+        Self::select_io_and_ram_tier_multi(
+            vk,
+            weights,
+            num_layers,
+            num_experts,
+            expert_names,
+            t1_slots,
+            t1_bytes,
+            &t2_strides,
+            &experts_not_in_t1,
+            direct_file,
+        )
+    }
+
+    fn try_open_page_cache_tier(
+        weights: &WeightSource,
+        num_layers: usize,
+        num_experts: usize,
+        expert_names: &[ExpertNames],
+        remaining_bytes: u64,
+    ) -> (Option<(DirectExpertFile, Arc<MoeRamTier>)>, MincoreProbeStatus) {
+        let mode = ram_tier_mode_from_env();
+        if mode == RamTierMode::Disabled || remaining_bytes == 0 {
+            return (None, MincoreProbeStatus::Skipped);
+        }
+        if !expert_names.iter().all(ExpertNames::is_packed_aegon) {
+            return (None, MincoreProbeStatus::Skipped);
+        }
+        let backend = ram_tier_backend_from_env();
+        let use_pc = match backend {
+            RamTierBackend::PageCache => true,
+            RamTierBackend::Anon | RamTierBackend::Auto => false,
+        };
+        if !use_pc {
+            return (None, MincoreProbeStatus::Skipped);
+        }
+        let Some(spec) = PageCacheSpec::from_weights(weights, num_layers, num_experts) else {
+            return (None, MincoreProbeStatus::Skipped);
+        };
+        let Ok(df) = DirectExpertFile::open_buffered_random(&spec.path) else {
+            return (None, MincoreProbeStatus::Skipped);
+        };
+        let (tier_opt, status) = MoeRamTier::from_mode_page_cache_with_status(
+            num_layers,
+            num_experts,
+            spec,
+            remaining_bytes,
+            mode,
+        );
+        match tier_opt {
+            Some(tier) => (Some((df, tier)), status),
+            None => (None, status),
+        }
+    }
+
+    fn log_t2_init_profile(
+        vk: &VkContext,
+        t1_slots: usize,
+        t1_bytes: usize,
+        direct_file: Option<&DirectExpertFile>,
+        ram_tier: Option<&Arc<MoeRamTier>>,
+        probe_status: MincoreProbeStatus,
+    ) {
+        if !Self::profile_enabled(vk) {
+            return;
+        }
+        let io_label = direct_file
+            .map(DirectExpertFile::active_path_label)
+            .unwrap_or("legacy_mmap");
+        if let Some(t2) = ram_tier {
+            eprintln!(
+                "[aegon-t2 init] t1_slots={} ({:.1} MiB) backend={} classes={} chunk={:.0}MiB max={:.1} MiB eff={:.1} MiB reserve={:.1} MiB io={} mincore={}",
+                t1_slots,
+                t1_bytes as f64 / (1024.0 * 1024.0),
+                t2.backend_label(),
+                t2.num_classes(),
+                t2.chunk_bytes() as f64 / (1024.0 * 1024.0),
+                t2.max_bytes() as f64 / (1024.0 * 1024.0),
+                t2.effective_max_bytes() as f64 / (1024.0 * 1024.0),
+                t2.reserve_bytes() as f64 / (1024.0 * 1024.0),
+                io_label,
+                probe_status.as_str(),
+            );
+        } else {
+            eprintln!(
+                "[aegon-t2 init] t1_slots={} ({:.1} MiB) backend=disabled io={} mincore={}",
+                t1_slots,
+                t1_bytes as f64 / (1024.0 * 1024.0),
+                io_label,
+                probe_status.as_str(),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_prewarmer_if_enabled(
+        vk: &VkContext,
+        cache: &ExpertCachePolicy,
+        ram_tier: Option<&Arc<MoeRamTier>>,
+        direct_file: Option<&DirectExpertFile>,
+        weights: &WeightSource,
+        expert_names: &[ExpertNames],
+        num_layers: usize,
+        num_experts: usize,
+        slabs: &[VkBuf],
+        slot_locs: &[(usize, usize)],
+        slot_strides: &[usize],
+        pinned_bytes: u64,
+    ) -> (RamTierPrewarmer, Option<Arc<PrewarmT1Bridge>>) {
+        let Some(ram_tier) = ram_tier else {
+            return (RamTierPrewarmer::disabled(), None);
+        };
+        if !prewarm_enabled_from_env() {
+            return (RamTierPrewarmer::disabled(), None);
+        }
+        let WeightSource::Aegon(af) = weights else {
+            return (RamTierPrewarmer::disabled(), None);
+        };
+        let mut entries = Vec::with_capacity(num_layers.saturating_mul(num_experts));
+        for (layer, en) in expert_names.iter().enumerate().take(num_layers) {
+            if !en.has_experts {
+                continue;
+            }
+            if en.is_fitq() {
+                for eid in 0..num_experts {
+                    if let Ok(loc) = weights.fitq_expert_location(layer, eid)
+                        && loc.payload_len > 0
+                    {
+                        entries.push(PrewarmEntry {
+                            key: ExpertKey::new(layer, eid as u32),
+                            file_offset: loc.file_offset,
+                            payload_len: loc.payload_len as u32,
+                            padded_len: loc.padded_len.max(loc.payload_len) as u32,
+                            pool_class: cache.class_of(layer, eid as u32) as u8,
+                        });
+                    }
+                }
+            } else if en.is_aegon() {
+                for eid in 0..num_experts {
+                    if let Ok((_, loc, _)) = weights.expert_io_location(layer, eid)
+                        && loc.payload_len > 0
+                    {
+                        entries.push(PrewarmEntry {
+                            key: ExpertKey::new(layer, eid as u32),
+                            file_offset: loc.file_offset,
+                            payload_len: loc.payload_len as u32,
+                            padded_len: loc.padded_len.max(loc.payload_len) as u32,
+                            pool_class: cache.class_of(layer, eid as u32) as u8,
+                        });
+                    }
+                }
+            }
+        }
+        if entries.is_empty() {
+            return (RamTierPrewarmer::disabled(), None);
+        }
+        let bridge = if vk.is_uma {
+            let num_classes = cache
+                .multi_class_capacities()
+                .map(|v| v.len())
+                .unwrap_or(1)
+                .max(1);
+            let mut initial_free_slots: Vec<Vec<PrewarmT1Slot>> =
+                (0..num_classes).map(|_| Vec::new()).collect();
+            for (cls, slot_idx) in cache.empty_slots() {
+                if (cls as usize) < num_classes && slot_idx < slot_locs.len() {
+                    let (slab_idx, byte_off) = slot_locs[slot_idx];
+                    let base = slabs[slab_idx].mapped;
+                    if !base.is_null() {
+                        // SAFETY: UMA slabs are persistently host-mapped and `byte_off + stride <= slab.size`.
+                        let ptr = unsafe { base.add(byte_off) };
+                        initial_free_slots[cls as usize].push(PrewarmT1Slot {
+                            slot_idx,
+                            ptr,
+                            stride: slot_strides[slot_idx],
+                            pool_class: cls,
+                        });
+                    }
+                }
+            }
+            Some(Arc::new(PrewarmT1Bridge::new(
+                num_layers,
+                num_experts,
+                num_classes,
+                initial_free_slots,
+                None,
+            )))
+        } else {
+            None
+        };
+        let prewarm_cfg = PrewarmConfig {
+            path: Some(af.path().to_path_buf()),
+            entries,
+            use_direct_io: direct_file.is_some_and(DirectExpertFile::has_direct),
+            t1_bridge: bridge.as_ref().map(Arc::clone),
+            pinned_bytes,
+            ..PrewarmConfig::default()
+        };
+        let prewarmer = RamTierPrewarmer::start(Arc::clone(ram_tier), prewarm_cfg);
+        (prewarmer, bridge)
+    }
+
+    pub(crate) fn enter_foreground(&mut self) -> OwnedPrewarmPauseGuard {
+        let guard = self.prewarmer.enter_foreground_owned();
+        self.reap_prewarmed_t1();
+        guard
+    }
+
+    pub(crate) fn reap_prewarmed_t1(&mut self) {
+        if let Some(ref bridge) = self.prewarm_t1_bridge {
+            for item in bridge.drain_completed() {
+                let _ = self.cache.install_prewarmed_slot(item.slot_idx, item.key);
+            }
+            bridge.clear_free_slots();
+        }
+    }
+
+    pub(crate) fn prewarm_stats(&self) -> PrewarmStats {
+        self.prewarmer.stats()
+    }
+
+    pub(crate) fn stop_prewarmer(&self) {
+        self.prewarmer.stop();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_prewarm_done(&self) {
+        self.prewarmer.wait_until_done();
     }
 
     #[inline]
@@ -1143,34 +1720,7 @@ impl VkExpertCache {
     }
 
     pub(crate) fn partition_waves(&self, layer: usize, unique_eids: &[usize]) -> Vec<Vec<usize>> {
-        if unique_eids.is_empty() {
-            return Vec::new();
-        }
-        if let Some([c0, c1]) = self.cache.class_capacities() {
-            let lim0 = if c0 <= 16 { c0.max(1) } else { (c0 * 3 / 4).max(1) };
-            let lim1 = if c1 <= 16 { c1.max(1) } else { (c1 * 3 / 4).max(1) };
-            let max_total = self.max_resolve_wave().max(lim0.min(lim1));
-            let mut waves: Vec<Vec<usize>> = Vec::new();
-            let mut cur: Vec<usize> = Vec::new();
-            let mut n = [0usize; 2];
-            for &eid in unique_eids {
-                let cls = self.cache.class_of(layer, eid as u32);
-                let lim = if cls == 0 { lim0 } else { lim1 };
-                if !cur.is_empty() && (n[cls] + 1 > lim || cur.len() >= max_total) {
-                    waves.push(std::mem::take(&mut cur));
-                    n = [0, 0];
-                }
-                cur.push(eid);
-                n[cls] += 1;
-            }
-            if !cur.is_empty() {
-                waves.push(cur);
-            }
-            waves
-        } else {
-            let max_w = self.max_resolve_wave().max(1);
-            unique_eids.chunks(max_w).map(|c| c.to_vec()).collect()
-        }
+        partition_waves_for_policy(&self.cache, layer, unique_eids, self.max_resolve_wave())
     }
 
     #[inline]
@@ -1585,7 +2135,7 @@ impl VkExpertCache {
         let (src, job_len) = if let Some(ref df) = self.direct_file
             && en.is_packed_aegon()
             && let Ok(loc) = Self::expert_aegon_loc(weights, target_layer, eid)
-            && loc.aligned_4k
+            && (loc.aligned_4k || df.is_using_buffered())
         {
             if validate_slot_payload_fits(loc.payload_len, slot_cap, "vk_prefetch_direct").is_err()
                 || validate_slot_payload_fits(loc.padded_len, dst_cap, "vk_prefetch_direct_pad")
@@ -1890,7 +2440,7 @@ impl VkExpertCache {
                 if let (Some(df), Some(pool)) = (&self.direct_file, &self.prefetch_pool)
                     && en.is_packed_aegon()
                     && let Ok(loc) = Self::expert_aegon_loc(weights, layer, info.eid)
-                    && loc.aligned_4k
+                    && (loc.aligned_4k || df.is_using_buffered())
                 {
                     validate_slot_payload_fits(
                         loc.padded_len,
@@ -2080,10 +2630,10 @@ impl VkExpertCache {
                             continue;
                         }
                     }
-                    let job = if self.direct_file.is_some()
+                    let job = if let Some(ref df) = self.direct_file
                         && en.is_packed_aegon()
                         && let Ok(loc) = Self::expert_aegon_loc(weights, layer, eid)
-                        && loc.aligned_4k
+                        && (loc.aligned_4k || df.is_using_buffered())
                     {
                         validate_slot_payload_fits(loc.padded_len, dst_cap, "vk_plan_resolve_pad")?;
                         MissJob {
@@ -2093,7 +2643,7 @@ impl VkExpertCache {
                             file_offset: loc.file_offset,
                             payload_len: loc.payload_len,
                             padded_len: loc.padded_len,
-                            aligned_4k: true,
+                            use_direct_io: true,
                         }
                     } else {
                         let exp_src = Self::expert_src(weights, layer, en, eid)?;
@@ -2104,7 +2654,7 @@ impl VkExpertCache {
                             file_offset: 0,
                             payload_len: exp_src.total_len,
                             padded_len: exp_src.total_len,
-                            aligned_4k: false,
+                            use_direct_io: false,
                         }
                     };
                     out_jobs.push(job);
@@ -2209,10 +2759,10 @@ impl VkExpertCache {
                     continue;
                 }
             }
-            let job = if self.direct_file.is_some()
+            let job = if let Some(ref df) = self.direct_file
                 && en.is_packed_aegon()
                 && let Ok(loc) = Self::expert_aegon_loc(weights, layer, eid)
-                && loc.aligned_4k
+                && (loc.aligned_4k || df.is_using_buffered())
             {
                 validate_slot_payload_fits(loc.padded_len, dst_cap, "vk_prepare_grouped_miss_pad")?;
                 MissJob {
@@ -2222,7 +2772,7 @@ impl VkExpertCache {
                     file_offset: loc.file_offset,
                     payload_len: loc.payload_len,
                     padded_len: loc.padded_len,
-                    aligned_4k: true,
+                    use_direct_io: true,
                 }
             } else {
                 let exp_src = Self::expert_src(weights, layer, en, eid)?;
@@ -2233,7 +2783,7 @@ impl VkExpertCache {
                     file_offset: 0,
                     payload_len: exp_src.total_len,
                     padded_len: exp_src.total_len,
-                    aligned_4k: false,
+                    use_direct_io: false,
                 }
             };
             out_jobs.push(job);
@@ -2247,7 +2797,7 @@ impl VkExpertCache {
         }
         self.les_stats.demand_flash_reads += jobs.len() as u64;
         if let (Some(df), Some(dio_pool)) = (&self.direct_file, &self.prefetch_pool)
-            && jobs.iter().all(|j| j.aligned_4k)
+            && jobs.iter().all(|j| j.use_direct_io)
         {
             let mut reqs = Vec::with_capacity(jobs.len());
             for j in jobs {
@@ -2311,10 +2861,48 @@ impl VkExpertCache {
 
 impl Drop for VkExpertCache {
     fn drop(&mut self) {
+        self.prewarmer.stop();
         if let Some(pool) = &self.prefetch_pool {
             pool.drain_all();
         }
         self.prefetch_pool = None;
+        if Self::profile_enabled(&self.vk) {
+            let pw = self.prewarmer.stats();
+            if self.ram_tier.is_some() || pw.status != PrewarmStatus::Disabled {
+                eprintln!(
+                    "[aegon-prewarm summary] prewarm_experts={} (t1={} t2={} total={}) prewarm_mb={:.1} prewarm_ms={} prewarm_status={}",
+                    pw.experts_prewarmed,
+                    pw.t1_experts,
+                    pw.t2_experts,
+                    pw.experts_total,
+                    pw.bytes_prewarmed as f64 / (1024.0 * 1024.0),
+                    pw.elapsed_ms,
+                    pw.status.as_str(),
+                );
+            }
+            if let Some(t2) = self.ram_tier_stats() {
+                eprintln!(
+                    "[aegon-t2 summary] backend={} hits={} misses={} ({:.1}%) demotions={} evictions={} kernel_reclaimed={} resident={:.1} MiB peak={:.1} MiB slots={} freed_pressure={:.1} MiB ({}) freed_trim={:.1} MiB ({}) eff_max={:.1} MiB cap_grows={} cap_shrinks={}",
+                    if t2.is_page_cache { "pagecache" } else { "anon" },
+                    t2.hits,
+                    t2.misses,
+                    t2.hit_rate() * 100.0,
+                    t2.demotions,
+                    t2.evictions,
+                    t2.kernel_reclaimed,
+                    t2.bytes_resident as f64 / (1024.0 * 1024.0),
+                    t2.peak_bytes_resident as f64 / (1024.0 * 1024.0),
+                    t2.slots_occupied,
+                    t2.bytes_freed_pressure as f64 / (1024.0 * 1024.0),
+                    t2.chunks_freed_pressure,
+                    t2.bytes_freed_trim as f64 / (1024.0 * 1024.0),
+                    t2.chunks_freed_trim,
+                    t2.effective_max_bytes as f64 / (1024.0 * 1024.0),
+                    t2.cap_grows,
+                    t2.cap_shrinks,
+                );
+            }
+        }
         for s in self.slabs.drain(..) {
             self.vk.free_buffer(s);
         }
@@ -2354,5 +2942,252 @@ impl Drop for VkExpertCache {
         if ds.buffer != 0 {
             self.vk.free_buffer(ds);
         }
+    }
+}
+
+pub(crate) fn check_multi_pool_uma_budget(
+    effective_uma: bool,
+    mp_plan: &MultiPoolBudgetPlan,
+    effective_budget_bytes: u64,
+) -> Result<(), String> {
+    if !effective_uma {
+        return Ok(());
+    }
+    let floor_bytes = mp_plan
+        .floor_slots
+        .iter()
+        .zip(mp_plan.slot_strides.iter())
+        .fold(0u64, |acc, (&fl, &s)| {
+            acc.saturating_add((fl as u64).saturating_mul(s as u64))
+        });
+    if floor_bytes > effective_budget_bytes {
+        return Err(format!(
+            "Vulkan multi-pool expert cache decode floor ({:.1} MiB) exceeds safe UMA pinned budget ({:.1} MiB); refusing to allocate",
+            floor_bytes as f64 / (1024.0 * 1024.0),
+            effective_budget_bytes as f64 / (1024.0 * 1024.0),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn partition_waves_for_policy(
+    cache: &ExpertCachePolicy,
+    layer: usize,
+    unique_eids: &[usize],
+    max_resolve_wave: usize,
+) -> Vec<Vec<usize>> {
+    if unique_eids.is_empty() {
+        return Vec::new();
+    }
+    if let Some(caps) = cache.multi_class_capacities() {
+        let mut lims = [1usize; MAX_MULTI_POOL_CLASSES];
+        let mut min_lim = usize::MAX;
+        for (c, &cap_c) in caps.iter().enumerate() {
+            let lim = if cap_c <= 16 {
+                cap_c.max(1)
+            } else {
+                (cap_c * 3 / 4).max(1)
+            };
+            lims[c] = lim;
+            min_lim = min_lim.min(lim);
+        }
+        let max_total = max_resolve_wave.max(min_lim);
+        let mut waves: Vec<Vec<usize>> = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
+        let mut n = [0usize; MAX_MULTI_POOL_CLASSES];
+        for &eid in unique_eids {
+            let cls = cache.class_of(layer, eid as u32);
+            let lim = lims[cls];
+            if !cur.is_empty() && (n[cls] + 1 > lim || cur.len() >= max_total) {
+                waves.push(std::mem::take(&mut cur));
+                n = [0usize; MAX_MULTI_POOL_CLASSES];
+            }
+            cur.push(eid);
+            n[cls] += 1;
+        }
+        if !cur.is_empty() {
+            waves.push(cur);
+        }
+        waves
+    } else {
+        let max_w = max_resolve_wave.max(1);
+        unique_eids.chunks(max_w).map(|c| c.to_vec()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analyze_vk_fitq_size_classes_cpu_only() {
+        let dense = ExpertNames::dense_placeholder();
+        assert!(analyze_vk_fitq_size_classes(&[dense], 4).is_none());
+        assert!(analyze_vk_fitq_size_classes(&[], 4).is_none());
+
+        let uniform = vec![
+            ExpertNames::fitq(vec![3000, 3500, 4000, 4096], String::new(), String::new(), String::new()),
+            ExpertNames::fitq(vec![2000, 2500, 3000, 3900], String::new(), String::new(), String::new()),
+        ];
+        assert!(analyze_vk_fitq_size_classes(&uniform, 4).is_none());
+
+        let p8: Vec<usize> = (1..=8).map(|i| i * 4096 - 64).collect();
+        let multi8 = vec![
+            ExpertNames::fitq(p8.clone(), String::new(), String::new(), String::new()),
+            ExpertNames::fitq(p8.clone(), String::new(), String::new(), String::new()),
+        ];
+        let (info, kc) = analyze_vk_fitq_size_classes(&multi8, 8).unwrap();
+        assert_eq!(info.slot_strides.len(), 8);
+        assert_eq!(kc.len(), 16);
+        assert_eq!(info.total_experts, vec![2; 8]);
+        assert_eq!(info.max_layer_experts, vec![1; 8]);
+
+        let mixed = vec![
+            ExpertNames::fitq(p8, String::new(), String::new(), String::new()),
+            ExpertNames::aegon(
+                0,
+                vec![ExpertDType::Q4G32; 8],
+                1 << ExpertDType::Q4G32.fmt_id(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        ];
+        assert!(analyze_vk_fitq_size_classes(&mixed, 8).is_none());
+    }
+
+    #[test]
+    fn multi_pool_budget_and_wave_partition_cpu_only() {
+        let num_layers = 2usize;
+        let num_experts = 24usize;
+        let num_classes = 8usize;
+        let payloads: Vec<usize> = (0..num_experts)
+            .map(|e| ((e % num_classes) + 1) * 16_384 - 128)
+            .collect();
+        let ens: Vec<ExpertNames> = (0..num_layers)
+            .map(|_| ExpertNames::fitq(payloads.clone(), String::new(), String::new(), String::new()))
+            .collect();
+        let (info, key_classes) = analyze_vk_fitq_size_classes(&ens, num_experts).unwrap();
+        assert_eq!(info.slot_strides.len(), num_classes);
+
+        let full_bytes: usize = info
+            .slot_strides
+            .iter()
+            .zip(info.total_experts.iter())
+            .map(|(&s, &n)| s * n)
+            .sum();
+        let budget = full_bytes / 2;
+        let plan = plan_multi_pool_budget(&info, budget, 2, VK_EXPERT_SLAB_BYTES);
+        assert!(plan.total_planned_bytes() <= budget);
+        for c in 0..num_classes {
+            assert!(plan.target_slots[c] >= plan.floor_slots[c]);
+        }
+
+        let caps = vec![2, 3, 2, 2, 2, 2, 2, 2];
+        let cache = ExpertCachePolicy::MultiPool(MultiPoolExpertCache::new(
+            num_layers,
+            num_experts,
+            2,
+            caps.clone(),
+            key_classes,
+            32,
+        ));
+        let unique_eids: Vec<usize> = (0..num_experts).collect();
+        let waves = partition_waves_for_policy(&cache, 0, &unique_eids, 16);
+        assert!(waves.len() >= 2);
+        let mut seen = 0usize;
+        for w in &waves {
+            let mut per_cls = [0usize; MAX_MULTI_POOL_CLASSES];
+            for &eid in w {
+                per_cls[cache.class_of(0, eid as u32)] += 1;
+                seen += 1;
+            }
+            for c in 0..num_classes {
+                assert!(
+                    per_cls[c] <= caps[c],
+                    "wave class {c} count {} exceeded cap {}",
+                    per_cls[c],
+                    caps[c]
+                );
+            }
+        }
+        assert_eq!(seen, num_experts);
+
+        let empty_waves = partition_waves_for_policy(&cache, 0, &[], 16);
+        assert!(empty_waves.is_empty());
+
+        let single = ExpertCachePolicy::Single(ExpertCache::new(ExpertCacheConfig::new(
+            num_layers,
+            num_experts,
+            2,
+            8,
+        )));
+        let s_waves = partition_waves_for_policy(&single, 0, &unique_eids, 8);
+        assert_eq!(s_waves.len(), 3);
+        assert!(s_waves.iter().all(|w| w.len() == 8));
+    }
+
+    #[test]
+    fn t2_multi_class_8_class_selects_16mib_chunks_cpu_only() {
+        let strides: Vec<usize> = [
+            49_152, 73_728, 98_304, 147_456, 196_608, 294_912, 491_520, 786_432,
+        ]
+        .into_iter()
+        .collect();
+        let t2_med = MoeRamTier::from_mode_multi_class(
+            8,
+            24,
+            &strides,
+            &[22usize; 8],
+            true,
+            RamTierMode::FixedMb(64),
+        )
+        .expect("medium 8-class T2 should activate");
+        assert_eq!(t2_med.num_classes(), 8);
+        assert!(t2_med.chunk_bytes() <= aegon_core::moe_ram_tier::DEFAULT_T2_MULTI_CLASS_CHUNK_BYTES);
+
+        let t2_large = MoeRamTier::from_mode_multi_class(
+            8,
+            160,
+            &strides,
+            &[128usize; 8],
+            true,
+            RamTierMode::FixedMb(512),
+        )
+        .expect("large 8-class T2 should activate");
+        assert_eq!(t2_large.num_classes(), 8);
+        assert_eq!(
+            t2_large.chunk_bytes(),
+            aegon_core::moe_ram_tier::DEFAULT_T2_MULTI_CLASS_CHUNK_BYTES
+        );
+
+        let t2_tiny = MoeRamTier::from_mode_multi_class(
+            4,
+            8,
+            &strides,
+            &[2usize; 8],
+            true,
+            RamTierMode::FixedMb(64),
+        )
+        .expect("tiny T2 should collapse cleanly");
+        assert_eq!(t2_tiny.num_classes(), 1);
+    }
+
+    #[test]
+    fn check_multi_pool_uma_budget_enforces_floor_cap_cpu_only() {
+        let info = MultiPoolClassInfo {
+            slot_strides: vec![65_536; 8],
+            total_experts: vec![16; 8],
+            max_layer_experts: vec![4; 8],
+        };
+        let tight_budget = 512 * 1024usize;
+        let mp_plan = plan_multi_pool_budget(&info, tight_budget, 2, VK_EXPERT_SLAB_BYTES);
+        assert!(check_multi_pool_uma_budget(true, &mp_plan, tight_budget as u64).is_err());
+        assert!(check_multi_pool_uma_budget(false, &mp_plan, tight_budget as u64).is_ok());
+
+        let floor_bytes = (8 * 2 * 65_536) as u64;
+        let ok_plan = plan_multi_pool_budget(&info, floor_bytes as usize, 2, VK_EXPERT_SLAB_BYTES);
+        assert!(check_multi_pool_uma_budget(true, &ok_plan, floor_bytes).is_ok());
+        assert!(ok_plan.total_planned_bytes() as u64 <= floor_bytes);
     }
 }

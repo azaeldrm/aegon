@@ -1070,6 +1070,7 @@ impl Qwen35BoundedSessionState {
     }
 
     pub(crate) fn destroy_buffers(&mut self, vk: &VkContext) {
+        self.expert_cache.stop_prewarmer();
         self.expert_cache.cancel_all_prefetches();
         if self.profile && self.prof_tokens > 0 {
             let st = self.expert_cache.stats();
@@ -1103,21 +1104,35 @@ impl Qwen35BoundedSessionState {
                 self.expert_cache.slot_locs.len(),
                 self.expert_cache.slabs.iter().map(|s| s.size).sum::<usize>() / (1024 * 1024),
             );
-            if let Some(cs) = self.expert_cache.cache.class_stats()
-                && let Some(cc) = self.expert_cache.cache.class_capacities()
+            if let Some(cs) = self.expert_cache.cache.multi_class_stats()
+                && let Some(cc) = self.expert_cache.cache.multi_class_capacities()
             {
-                let st_str = self
-                    .expert_cache
-                    .two_pool_strides
-                    .map(|[s0, s1]| format!(" ({}K/{}K)", s0 / 1024, s1 / 1024))
-                    .unwrap_or_default();
-                eprint!(
-                    " | two-pool{st_str}: c0={:.1}%({}sl) c1={:.1}%({}sl)",
-                    cs[0].hit_rate() * 100.0,
-                    cc[0],
-                    cs[1].hit_rate() * 100.0,
-                    cc[1],
-                );
+                if cs.len() == 2 && cc.len() == 2 && self.expert_cache.two_pool_strides.is_some() {
+                    let st_str = self
+                        .expert_cache
+                        .two_pool_strides
+                        .map(|[s0, s1]| format!(" ({}K/{}K)", s0 / 1024, s1 / 1024))
+                        .unwrap_or_default();
+                    eprint!(
+                        " | two-pool{st_str}: c0={:.1}%({}sl) c1={:.1}%({}sl)",
+                        cs[0].hit_rate() * 100.0,
+                        cc[0],
+                        cs[1].hit_rate() * 100.0,
+                        cc[1],
+                    );
+                } else {
+                    eprint!(" | multi-pool({}):", cc.len());
+                    for (c, (st_c, &cap_c)) in cs.iter().zip(cc.iter()).enumerate() {
+                        let stride_k = self
+                            .expert_cache
+                            .multi_pool_strides
+                            .as_ref()
+                            .and_then(|v| v.get(c))
+                            .map(|&s| format!("@{}K", s / 1024))
+                            .unwrap_or_default();
+                        eprint!(" c{c}={:.1}%({cap_c}sl{stride_k})", st_c.hit_rate() * 100.0);
+                    }
+                }
             }
             if let Some(t2) = self.expert_cache.ram_tier_stats() {
                 eprint!(

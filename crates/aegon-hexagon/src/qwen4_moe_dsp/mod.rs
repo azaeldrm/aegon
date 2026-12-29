@@ -12,12 +12,12 @@ use aegon_core::handoff::{
 use aegon_core::moe_cache::{
     CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
     ExpertCachePolicy, ExpertKey, GroupStatus, GroupedPlan, HeadroomStatus,
-    MAX_MULTI_POOL_CLASSES, MultiPoolBudgetPlan, MultiPoolClassInfo, MultiPoolExpertCache,
-    PinnedBudgetPlan, SlotDecision, TURN_HEADROOM_MIN_BYTES, TwoPoolBudgetPlan, TwoPoolClassInfo,
-    TwoPoolExpertCache, bucket_expert_strides, cache_budget_bytes_with,
-    check_mandatory_pinned_for_mem, effective_mem_at_load, plan_multi_pool_budget, plan_slabs,
-    plan_slabs_pinned_for_mem, plan_two_pool_budget, read_q3_pool_pct_env, read_system_memory,
-    recheck_pinned_headroom,
+    MultiPoolBudgetPlan, MultiPoolClassInfo, MultiPoolExpertCache, PinnedBudgetPlan, SlotDecision,
+    TURN_HEADROOM_MIN_BYTES, TwoPoolBudgetPlan, TwoPoolClassInfo, TwoPoolExpertCache,
+    analyze_fitq_size_classes as core_analyze_fitq_size_classes, cache_budget_bytes_with,
+    check_mandatory_pinned_for_mem, compute_multi_pool_t2_strides, effective_mem_at_load,
+    plan_multi_pool_budget, plan_slabs, plan_slabs_pinned_for_mem, plan_two_pool_budget,
+    read_q3_pool_pct_env, read_system_memory, recheck_pinned_headroom,
 };
 use aegon_core::moe_prof;
 use aegon_core::moe_prefetch::{

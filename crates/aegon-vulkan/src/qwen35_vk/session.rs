@@ -361,6 +361,7 @@ impl Qwen35VulkanSession {
 
     pub fn reset(&mut self) {
         if let Some(bs) = &mut self.bounded_moe {
+            let _prewarm_guard = bs.expert_cache.enter_foreground();
             bs.expert_cache.cancel_all_prefetches();
         }
         self.pos = 0;

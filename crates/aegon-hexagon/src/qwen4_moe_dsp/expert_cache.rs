@@ -373,39 +373,14 @@ pub(super) fn analyze_fitq_size_classes(
     if expert_names.len() != cfg.num_hidden_layers || expert_names.is_empty() || cfg.num_experts == 0 {
         return None;
     }
-    if !expert_names.iter().all(|en| en.is_fitq) {
-        return None;
-    }
-    let total = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
-    let mut strides = Vec::with_capacity(total);
+    let mut slices: Vec<&[usize]> = Vec::with_capacity(expert_names.len());
     for en in expert_names {
-        let payloads = en.fitq_payload_bytes.as_ref()?;
-        if payloads.len() != cfg.num_experts {
+        if !en.is_fitq {
             return None;
         }
-        for &p in payloads {
-            strides.push(HexagonExpertCache::slot_stride_for(p));
-        }
+        slices.push(en.fitq_payload_bytes.as_deref()?);
     }
-    let mut distinct: Vec<usize> = Vec::new();
-    for &s in &strides {
-        if !distinct.contains(&s) {
-            distinct.push(s);
-        }
-    }
-    if distinct.len() < 2 {
-        return None;
-    }
-    let (info, key_classes) = bucket_expert_strides(
-        &strides,
-        cfg.num_hidden_layers,
-        cfg.num_experts,
-        MAX_MULTI_POOL_CLASSES,
-    );
-    if info.slot_strides.len() < 2 {
-        return None;
-    }
-    Some((info, key_classes))
+    core_analyze_fitq_size_classes(&slices, cfg.num_experts, 128)
 }
 
 pub(crate) struct MultiPoolMeta {
@@ -1540,28 +1515,17 @@ impl HexagonExpertCache {
             let experts_not_in_t1: Vec<usize> = (0..k)
                 .map(|c| info.total_experts[c].saturating_sub(caps[c]))
                 .collect();
-            let mut max_payload_in_class = vec![0usize; k];
-            for (l, en) in expert_names.iter().enumerate().take(cfg.num_hidden_layers) {
-                if let Some(ref payloads) = en.fitq_payload_bytes {
-                    for (e, &p) in payloads.iter().enumerate().take(cfg.num_experts) {
-                        let c = key_classes[l * cfg.num_experts + e] as usize;
-                        if c < k {
-                            max_payload_in_class[c] = max_payload_in_class[c].max(p);
-                        }
-                    }
-                }
-            }
-            let t2_strides: Vec<usize> = (0..k)
-                .map(|c| {
-                    if max_payload_in_class[c] > 0 {
-                        max_payload_in_class[c]
-                            .next_multiple_of(4096)
-                            .min(info.slot_strides[c])
-                    } else {
-                        info.slot_strides[c]
-                    }
-                })
+            let payload_slices: Vec<&[usize]> = expert_names
+                .iter()
+                .take(cfg.num_hidden_layers)
+                .filter_map(|en| en.fitq_payload_bytes.as_deref())
                 .collect();
+            let t2_strides = compute_multi_pool_t2_strides(
+                &info,
+                &key_classes,
+                &payload_slices,
+                cfg.num_experts,
+            );
             let (direct_file, ram_tier, _) = Self::select_io_and_ram_tier_multi(
                 weights,
                 cfg.num_hidden_layers,

@@ -462,6 +462,7 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
             None
         };
 
+        let _prewarm_guard = self.expert_cache.enter_foreground();
         self.expert_cache.cancel_all_prefetches();
 
         let align16 = |x: usize| (x + 15) & !15;

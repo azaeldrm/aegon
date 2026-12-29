@@ -1,4 +1,5 @@
 use super::*;
+use aegon_core::moe_cache::{MAX_MULTI_POOL_CLASSES, bucket_expert_strides};
 
 fn sample_qwen4_35b_cfg() -> Qwen4MoeConfig {
     let num_hidden_layers = 40;
