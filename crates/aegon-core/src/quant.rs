@@ -263,6 +263,41 @@ pub fn dequantize_row_packed_q4_g32(row_bytes: &[u8], dst: &mut [f32]) {
 }
 
 #[inline]
+pub fn q8_row_stride_bytes(cols: usize) -> usize {
+    cols + (cols / 32) * 2
+}
+
+pub fn quantize_row_packed_q8_g32(src: &[f32], out_row: &mut [u8]) {
+    let cols = src.len();
+    debug_assert!(cols.is_multiple_of(32));
+    debug_assert_eq!(out_row.len(), q8_row_stride_bytes(cols));
+    let (qs_part, sc_part) = out_row.split_at_mut(cols);
+    crate::mtp_weights::quantize_row_q8_g32(src, qs_part, sc_part);
+}
+
+pub fn dequantize_row_q8_g32(qs: &[u8], sc_bytes: &[u8], dst: &mut [f32]) {
+    let cols = dst.len();
+    debug_assert!(cols.is_multiple_of(32));
+    debug_assert_eq!(qs.len(), cols);
+    debug_assert_eq!(sc_bytes.len(), (cols / 32) * 2);
+    let n_groups = cols / 32;
+    for g in 0..n_groups {
+        let sc = f16_to_f32(u16::from_le_bytes([sc_bytes[g * 2], sc_bytes[g * 2 + 1]]));
+        let qg = &qs[g * 32..(g + 1) * 32];
+        let out = &mut dst[g * 32..(g + 1) * 32];
+        for j in 0..32 {
+            out[j] = (qg[j] as i8 as f32) * sc;
+        }
+    }
+}
+
+pub fn dequantize_row_packed_q8_g32(row_bytes: &[u8], dst: &mut [f32]) {
+    let cols = dst.len();
+    let (qs_part, sc_part) = row_bytes.split_at(cols);
+    dequantize_row_q8_g32(qs_part, sc_part, dst);
+}
+
+#[inline]
 pub fn q2_g32_scales_offset(rows: usize, cols: usize) -> usize {
     align_up((rows * (cols / 4)) as u64, DATA_ALIGN) as usize
 }

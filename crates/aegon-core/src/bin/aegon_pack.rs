@@ -9,7 +9,7 @@ use aegon_core::pack::{
 
 const USAGE: &str = "\
 Usage:
-  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--engram-dtype <q4|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm | --moe-mixed-per-layer] [--moe-mixed-pin-super <N>] [--moe-mixed-pin-edge-layers <N>] [--trunk-gptq] [--trunk-hadamard-block <0|64|128>] [--copy-experts-from <existing.aegon>] [--dry-run] <hf_model_dir | model.gguf> [output.aegon]
+  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--engram-dtype <q4|q8|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm | --moe-mixed-per-layer] [--moe-mixed-pin-super <N>] [--moe-mixed-pin-edge-layers <N>] [--trunk-gptq] [--trunk-hadamard-block <0|64|128>] [--copy-experts-from <existing.aegon>] [--dry-run] <hf_model_dir | model.gguf> [output.aegon]
   aegon-pack repack [--no-verify] <input.aegon> <output.aegon>
   Note: --trunk-gptq calibrates Q4_G32 trunk matrices only (--profile q4 on dense models; non-bf16 on MoE).";
 
@@ -105,7 +105,7 @@ fn parse_cli() -> Result<CliCmd, String> {
         } else if a == "--engram-dtype" {
             i += 1;
             if i >= args.len() {
-                return Err("--engram-dtype requires a value (q4 | bf16)".into());
+                return Err("--engram-dtype requires a value (q4 | q8 | bf16)".into());
             }
             engram_dtype = EngramDType::parse(&args[i])?;
         } else if let Some(val) = a.strip_prefix("--engram-dtype=") {

@@ -825,6 +825,7 @@ impl Qwen35HeadSource {
                     other => {
                         let rows = match other {
                             TensorView::AegonQ4Soa { rows, .. }
+                            | TensorView::AegonQ8RowPacked { rows, .. }
                             | TensorView::AegonQ3Soa { rows, .. }
                             | TensorView::AegonQ2G32Soa { rows, .. }
                             | TensorView::AegonQ2G64Soa { rows, .. } => rows,

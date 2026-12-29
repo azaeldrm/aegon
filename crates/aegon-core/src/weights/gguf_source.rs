@@ -515,6 +515,26 @@ impl WeightSource {
                         Ok(TensorView::AegonQ4RowPacked { bytes, rows, cols })
                     }
                     DType::Q4G32 => Ok(TensorView::AegonQ4Soa { bytes, rows, cols }),
+                    DType::Q8G32
+                        if matches!(
+                            logical_name,
+                            "embed" | "ple" | "token_embd.weight" | "per_layer_token_embd.weight"
+                        ) =>
+                    {
+                        if !cols.is_multiple_of(32) {
+                            return Err(format!(
+                                "Q8_G32 row-packed tensor '{logical_name}' cols ({cols}) must be a multiple of 32"
+                            ));
+                        }
+                        let expected = rows.checked_mul(q8_row_stride_bytes(cols));
+                        if expected != Some(bytes.len()) {
+                            return Err(format!(
+                                "Q8_G32 row-packed tensor '{logical_name}' byte length {} != expected {expected:?}",
+                                bytes.len()
+                            ));
+                        }
+                        Ok(TensorView::AegonQ8RowPacked { bytes, rows, cols })
+                    }
                     DType::Q3G32 => Ok(TensorView::AegonQ3Soa { bytes, rows, cols }),
                     DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa { bytes, rows, cols }),
                     DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa { bytes, rows, cols }),
@@ -707,6 +727,7 @@ impl WeightSource {
     pub fn hint_row(&self, logical_name: &str, row_idx: usize) {
         let (bytes, stride, rows) = match self.matrix(logical_name) {
             Ok(TensorView::AegonQ4RowPacked { bytes, rows, cols }) => (bytes, q4_row_stride_bytes(cols), rows),
+            Ok(TensorView::AegonQ8RowPacked { bytes, rows, cols }) => (bytes, q8_row_stride_bytes(cols), rows),
             Ok(TensorView::Gguf { ggml_type, bytes, rows, cols }) => match ggml_type.row_bytes(cols) {
                 Ok(stride) => (bytes, stride, rows),
                 Err(_) => return,
@@ -729,6 +750,7 @@ impl WeightSource {
         let bytes = match self.matrix(logical_name) {
             Ok(TensorView::AegonQ4Soa { bytes, .. })
             | Ok(TensorView::AegonQ4RowPacked { bytes, .. })
+            | Ok(TensorView::AegonQ8RowPacked { bytes, .. })
             | Ok(TensorView::AegonQ3Soa { bytes, .. })
             | Ok(TensorView::AegonQ2G32Soa { bytes, .. })
             | Ok(TensorView::AegonQ2G64Soa { bytes, .. })
@@ -750,6 +772,12 @@ impl WeightSource {
                 let r = row_idx.min(rows - 1);
                 let stride = q4_row_stride_bytes(cols);
                 dequantize_row_packed_q4_g32(&bytes[r * stride..(r + 1) * stride], dst);
+                Ok(())
+            }
+            TensorView::AegonQ8RowPacked { bytes, rows, cols } => {
+                let r = row_idx.min(rows - 1);
+                let stride = q8_row_stride_bytes(cols);
+                dequantize_row_packed_q8_g32(&bytes[r * stride..(r + 1) * stride], dst);
                 Ok(())
             }
             TensorView::AegonQ3Soa { bytes, rows, cols } => {
@@ -792,6 +820,7 @@ impl WeightSource {
         Ok(match view {
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ8RowPacked { rows, cols, .. }
             | TensorView::AegonQ3Soa { rows, cols, .. }
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
             | TensorView::AegonQ2G64Soa { rows, cols, .. }
@@ -823,6 +852,7 @@ impl WeightSource {
         let (total_rows, cols) = match view {
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ8RowPacked { rows, cols, .. }
             | TensorView::AegonQ3Soa { rows, cols, .. }
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
             | TensorView::AegonQ2G64Soa { rows, cols, .. }
@@ -856,7 +886,8 @@ impl WeightSource {
             }
             TensorView::AegonQ3Soa { .. }
             | TensorView::AegonQ2G32Soa { .. }
-            | TensorView::AegonQ2G64Soa { .. } => {
+            | TensorView::AegonQ2G64Soa { .. }
+            | TensorView::AegonQ8RowPacked { .. } => {
                 let mut f32_row = vec![0.0f32; cols];
                 let mut sc_tmp = vec![0u16; n_groups];
                 for r in 0..row_count {

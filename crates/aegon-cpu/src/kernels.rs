@@ -2,7 +2,7 @@ use aegon_core::gguf::GgmlType;
 use aegon_core::gguf_quant::dot_gguf_row;
 use aegon_core::quant::{
     f16_to_f32, q2_g32_scales_offset, q2_g64_scales_offset, q3_g32_hi1_offset,
-    q3_g32_scales_offset, q4_g32_scales_offset, q4_row_stride_bytes,
+    q3_g32_scales_offset, q4_g32_scales_offset, q4_row_stride_bytes, q8_row_stride_bytes,
 };
 use aegon_core::weights::TensorView;
 use crate::pool::CpuPool;
@@ -661,6 +661,14 @@ pub fn dot_view_row(
             let row = &bytes[r * stride..(r + 1) * stride];
             dot_q4_g32_row(&row[..q_bytes], &row[q_bytes..q_bytes + s_bytes], xq, xsc, xsum)
         }
+        TensorView::AegonQ8RowPacked { bytes, cols, .. } => {
+            let stride = q8_row_stride_bytes(cols);
+            let s_bytes = (cols / 32) * 2;
+            let row = &bytes[r * stride..(r + 1) * stride];
+            // SAFETY: `i8` and `u8` share size 1, alignment 1, and all bit patterns are valid.
+            let wq = unsafe { std::slice::from_raw_parts(row.as_ptr() as *const i8, cols) };
+            crate::mtp_gemma4::dot_q8_g32_row(wq, &row[cols..cols + s_bytes], xq, xsc)
+        }
         TensorView::AegonQ3Soa { bytes, rows, cols } => {
             let hi1_off = q3_g32_hi1_offset(rows, cols);
             let sc_off = q3_g32_scales_offset(rows, cols);
@@ -727,6 +735,18 @@ pub fn gemv_view_pool(
             assert!(xq.len() >= cols && xsc.len() >= cols / 32 && xsum.len() >= cols / 32);
             q4_rowpacked_gemv_pool(pool, bytes, rows, cols, xq, xsc, xsum, out);
         }
+        TensorView::AegonQ8RowPacked { bytes, rows, cols } => {
+            assert!(out.len() >= rows, "gemv_view_pool out len {} < rows {rows}", out.len());
+            assert!(xq.len() >= cols && xsc.len() >= cols / 32 && xsum.len() >= cols / 32);
+            let stride = q8_row_stride_bytes(cols);
+            let s_bytes = (cols / 32) * 2;
+            for r in 0..rows {
+                let row = &bytes[r * stride..(r + 1) * stride];
+                // SAFETY: `i8` and `u8` share size 1, alignment 1, and all bit patterns are valid.
+                let wq = unsafe { std::slice::from_raw_parts(row.as_ptr() as *const i8, cols) };
+                out[r] = crate::mtp_gemma4::dot_q8_g32_row(wq, &row[cols..cols + s_bytes], xq, xsc);
+            }
+        }
         TensorView::AegonQ3Soa { bytes, rows, cols } => {
             assert!(out.len() >= rows, "gemv_view_pool out len {} < rows {rows}", out.len());
             assert!(xq.len() >= cols && xsc.len() >= cols / 32 && xsum.len() >= cols / 32);
@@ -778,6 +798,7 @@ pub fn gemv_view_pool(
 enum GemmKind {
     Q4Soa,
     Q4RowPacked,
+    Q8RowPacked,
     Q3Soa,
     Q2G32Soa,
     Q2G64Soa,
@@ -834,6 +855,17 @@ fn gemm_batch_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
                     let xsc = unsafe { std::slice::from_raw_parts(c.xsc_ptr.add(t * n_groups), n_groups) };
                     let xsum = unsafe { std::slice::from_raw_parts(c.xsum_ptr.add(t * n_groups), n_groups) };
                     let val = dot_q4_g32_row(qs_row, sc_row, xq, xsc, xsum);
+                    unsafe { *c.out_ptr.add(t * c.rows + r) = val };
+                }
+            }
+            GemmKind::Q8RowPacked => {
+                let base = unsafe { c.p0.add(r * c.s0) };
+                let wq_row = unsafe { std::slice::from_raw_parts(base as *const i8, c.s1) };
+                let sc_row = unsafe { std::slice::from_raw_parts(base.add(c.s1), c.s2) };
+                for t in 0..b {
+                    let xq = unsafe { std::slice::from_raw_parts(c.xq_ptr.add(t * c.cols), c.cols) };
+                    let xsc = unsafe { std::slice::from_raw_parts(c.xsc_ptr.add(t * n_groups), n_groups) };
+                    let val = crate::mtp_gemma4::dot_q8_g32_row(wq_row, sc_row, xq, xsc);
                     unsafe { *c.out_ptr.add(t * c.rows + r) = val };
                 }
             }
@@ -925,6 +957,17 @@ pub fn gemm_view_pool(
             std::ptr::null(),
             q4_row_stride_bytes(cols),
             cols / 2,
+            (cols / 32) * 2,
+            rows,
+            cols,
+        ),
+        TensorView::AegonQ8RowPacked { bytes, rows, cols } => (
+            GemmKind::Q8RowPacked,
+            bytes.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            q8_row_stride_bytes(cols),
+            cols,
             (cols / 32) * 2,
             rows,
             cols,

@@ -11,9 +11,9 @@ use aegon_core::format::{
 };
 use aegon_core::json::parse_json;
 use aegon_core::quant::{
-    bf16_to_f32, f16_to_f32, f32_to_f16, q4_row_stride_bytes, quantize_matrix_q2_g32,
-    quantize_matrix_q2_g64, quantize_matrix_q3_g32, quantize_matrix_q4_g32,
-    quantize_row_packed_q4_g32,
+    bf16_to_f32, f16_to_f32, f32_to_f16, q4_row_stride_bytes, q8_row_stride_bytes,
+    quantize_matrix_q2_g32, quantize_matrix_q2_g64, quantize_matrix_q3_g32, quantize_matrix_q4_g32,
+    quantize_row_packed_q4_g32, quantize_row_packed_q8_g32,
 };
 
 struct OverlayEntry {
@@ -33,15 +33,17 @@ enum TrunkDTypeMode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EngramDTypeMode {
     Q4,
+    Q8,
     Bf16,
 }
 
 fn parse_engram_dtype_mode(s: &str) -> Result<EngramDTypeMode, String> {
     match s {
         "q4" => Ok(EngramDTypeMode::Q4),
+        "q8" => Ok(EngramDTypeMode::Q8),
         "bf16" => Ok(EngramDTypeMode::Bf16),
         other => Err(format!(
-            "unknown --engram-dtype '{other}' (expected q4 or bf16)"
+            "unknown --engram-dtype '{other}' (expected q4, q8, or bf16)"
         )),
     }
 }
@@ -219,6 +221,163 @@ fn stream_fitq_engram_bf16(
                     "FITQ engram '{name}' must be exact BF16/F16/F32, got {other:?}"
                 ));
             }
+        }
+    }
+    Ok(total_bytes)
+}
+
+fn stream_fitq_engram_q8(
+    ckpt: &FitqCheckpoint,
+    cfg: &Qwen4MoeConfig,
+    base_shape: &[u64],
+    writer: &mut AegonWriter,
+) -> Result<u64, String> {
+    if base_shape.len() != 2 {
+        return Err(format!(
+            "base per_layer_token_embd.weight must be 2D, got {base_shape:?}"
+        ));
+    }
+    let exp_rows = base_shape[0];
+    let exp_cols = base_shape[1] as usize;
+    if !exp_cols.is_multiple_of(32) {
+        return Err(format!(
+            "Q8_G32 engram cols ({exp_cols}) must be a multiple of 32"
+        ));
+    }
+    let sources = resolve_fitq_engram_sources(ckpt, cfg)?;
+    let mut total_rows = 0u64;
+    for name in &sources {
+        let rec = &ckpt.records()[name];
+        if rec.shape.len() != 2 || rec.shape[1] as u64 != exp_cols as u64 {
+            return Err(format!(
+                "FITQ engram '{name}' shape {:?} expected [*, {exp_cols}]",
+                rec.shape
+            ));
+        }
+        match &rec.kind {
+            FitqRecordKind::Exact { dtype, .. }
+                if matches!(dtype.as_str(), "BF16" | "F16" | "F32") => {}
+            other => {
+                return Err(format!(
+                    "FITQ engram '{name}' must be exact BF16/F16/F32, got {other:?}"
+                ));
+            }
+        }
+        total_rows = total_rows
+            .checked_add(rec.shape[0] as u64)
+            .ok_or_else(|| "FITQ engram row count overflow".to_string())?;
+    }
+    if total_rows != exp_rows {
+        return Err(format!(
+            "FITQ engram total rows {total_rows} != base shape rows {exp_rows}"
+        ));
+    }
+    let row_out_bytes = q8_row_stride_bytes(exp_cols);
+    let total_bytes = total_rows
+        .checked_mul(row_out_bytes as u64)
+        .ok_or_else(|| "FITQ engram byte size overflow".to_string())?;
+    let tidx = writer.begin_streaming_tensor_with_flags(
+        "per_layer_token_embd.weight",
+        DType::Q8G32,
+        &[total_rows, exp_cols as u64],
+        0,
+    )?;
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .max(1);
+    let chunk_rows = (32 * 1024 * 1024 / row_out_bytes.max(1)).clamp(64, 131072);
+    let mut out_buf = Vec::new();
+    for name in &sources {
+        let rec = &ckpt.records()[name];
+        let rows = rec.shape[0];
+        let elems = rows
+            .checked_mul(exp_cols)
+            .ok_or_else(|| format!("FITQ engram '{name}' shape overflow"))?;
+        let (dtype_tag, raw) = match &rec.kind {
+            FitqRecordKind::Exact { dtype, data_key } if dtype == "BF16" => {
+                let raw = ckpt.raw_part(data_key)?;
+                let want = elems
+                    .checked_mul(2)
+                    .ok_or_else(|| format!("FITQ engram '{name}' byte size overflow"))?;
+                if raw.len() != want {
+                    return Err(format!("FITQ engram '{name}' BF16 bytes {} != {want}", raw.len()));
+                }
+                (0u8, raw)
+            }
+            FitqRecordKind::Exact { dtype, data_key } if dtype == "F16" => {
+                let raw = ckpt.raw_part(data_key)?;
+                let want = elems
+                    .checked_mul(2)
+                    .ok_or_else(|| format!("FITQ engram '{name}' byte size overflow"))?;
+                if raw.len() != want {
+                    return Err(format!("FITQ engram '{name}' F16 bytes {} != {want}", raw.len()));
+                }
+                (1u8, raw)
+            }
+            FitqRecordKind::Exact { dtype, data_key } if dtype == "F32" => {
+                let raw = ckpt.raw_part(data_key)?;
+                let want = elems
+                    .checked_mul(4)
+                    .ok_or_else(|| format!("FITQ engram '{name}' byte size overflow"))?;
+                if raw.len() != want {
+                    return Err(format!("FITQ engram '{name}' F32 bytes {} != {want}", raw.len()));
+                }
+                (2u8, raw)
+            }
+            other => {
+                return Err(format!(
+                    "FITQ engram '{name}' must be exact BF16/F16/F32, got {other:?}"
+                ));
+            }
+        };
+        let row_in_bytes = if dtype_tag == 2 { exp_cols * 4 } else { exp_cols * 2 };
+        let mut done = 0usize;
+        while done < rows {
+            let take = chunk_rows.min(rows - done);
+            out_buf.resize(take * row_out_bytes, 0);
+            let per_thr = take.div_ceil(n_threads);
+            let raw_chunk = &raw[done * row_in_bytes..(done + take) * row_in_bytes];
+            std::thread::scope(|s| {
+                let mut out_rem = out_buf.as_mut_slice();
+                let mut r0 = 0usize;
+                while r0 < take {
+                    let cnt = per_thr.min(take - r0);
+                    let (o_ch, o_next) = out_rem.split_at_mut(cnt * row_out_bytes);
+                    let in_ch = &raw_chunk[r0 * row_in_bytes..(r0 + cnt) * row_in_bytes];
+                    out_rem = o_next;
+                    r0 += cnt;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; exp_cols];
+                        for r in 0..cnt {
+                            let src_row = &in_ch[r * row_in_bytes..(r + 1) * row_in_bytes];
+                            match dtype_tag {
+                                0 => {
+                                    for (c, ch) in src_row.chunks_exact(2).enumerate() {
+                                        f32_row[c] = bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+                                    }
+                                }
+                                1 => {
+                                    for (c, ch) in src_row.chunks_exact(2).enumerate() {
+                                        f32_row[c] = f16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+                                    }
+                                }
+                                _ => {
+                                    for (c, ch) in src_row.chunks_exact(4).enumerate() {
+                                        f32_row[c] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                                    }
+                                }
+                            }
+                            quantize_row_packed_q8_g32(
+                                &f32_row,
+                                &mut o_ch[r * row_out_bytes..(r + 1) * row_out_bytes],
+                            );
+                        }
+                    });
+                }
+            });
+            writer.write_tensor_chunk(tidx, &out_buf[..take * row_out_bytes])?;
+            done += take;
         }
     }
     Ok(total_bytes)
@@ -736,6 +895,25 @@ fn encode_trunk_tensor(
             }
             out
         }
+        DType::Q8G32 => {
+            if !is_row_packed_table || shape.len() != 2 {
+                return Err(format!("Q8G32 trunk '{name}' must be a 2D row-packed table, got {shape:?}"));
+            }
+            let r = shape[0] as usize;
+            let c = shape[1] as usize;
+            if !c.is_multiple_of(32) {
+                return Err(format!("Q8G32 trunk '{name}' cols ({c}) must be a multiple of 32"));
+            }
+            let rs = q8_row_stride_bytes(c);
+            let mut out = vec![0u8; r * rs];
+            for row in 0..r {
+                quantize_row_packed_q8_g32(
+                    &vals[row * c..(row + 1) * c],
+                    &mut out[row * rs..(row + 1) * rs],
+                );
+            }
+            out
+        }
         DType::Q4G32 => {
             if shape.len() != 2 {
                 return Err(format!("Q4G32 trunk '{name}' must be 2D, got {shape:?}"));
@@ -781,7 +959,7 @@ fn encode_trunk_tensor(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: fitq_pack --base <p00.aegon> --fitq <fitq_dir> --out <out.aegon> [--overlay <dir>] [--fitq-trunk] [--trunk-dtype match-base|q4g32|q3g32] [--engram-dtype q4|bf16] [--allow-partial] [--allow-trim] [--no-verify]"
+        "usage: fitq_pack --base <p00.aegon> --fitq <fitq_dir> --out <out.aegon> [--overlay <dir>] [--fitq-trunk] [--trunk-dtype match-base|q4g32|q3g32] [--engram-dtype q4|q8|bf16] [--allow-partial] [--allow-trim] [--no-verify]"
     );
     std::process::exit(2);
 }
@@ -830,7 +1008,7 @@ fn main() {
             "--engram-dtype" => {
                 i += 1;
                 let Some(val) = args.get(i).map(String::as_str) else {
-                    eprintln!("--engram-dtype requires a value (q4 | bf16)");
+                    eprintln!("--engram-dtype requires a value (q4 | q8 | bf16)");
                     usage();
                 };
                 engram_dtype_mode = parse_engram_dtype_mode(val).unwrap_or_else(|e| {
@@ -895,7 +1073,7 @@ fn main() {
     let mut non_expert_bytes = 0u64;
     let mut ple_bytes = 0u64;
     let mut base_expert_bytes_kept = 0u64;
-    let mut wrote_engram_bf16 = false;
+    let mut wrote_engram_override = false;
 
     for t in &base.tensors {
         if let Some(l) = parse_legacy_expert_layer(&t.name)
@@ -906,17 +1084,30 @@ fn main() {
         let is_expert = parse_legacy_expert_layer(&t.name).is_some();
         let is_ple =
             t.name.contains("per_layer_token_embd") || t.name.contains("ple_") || t.name.contains(".ple.");
-        if t.name == "per_layer_token_embd.weight" && engram_dtype_mode == EngramDTypeMode::Bf16 {
+        if t.name == "per_layer_token_embd.weight" && engram_dtype_mode != EngramDTypeMode::Q4 {
             if overlay.contains_key(&t.name) {
-                panic!("cannot combine --engram-dtype bf16 with overlay entry '{}'", t.name);
+                panic!(
+                    "cannot combine --engram-dtype {} with overlay entry '{}'",
+                    match engram_dtype_mode {
+                        EngramDTypeMode::Q4 => "q4",
+                        EngramDTypeMode::Q8 => "q8",
+                        EngramDTypeMode::Bf16 => "bf16",
+                    },
+                    t.name
+                );
             }
             let ndim = t.ndim as usize;
             let shape = &t.shape[..ndim];
-            let written = stream_fitq_engram_bf16(&ckpt, &cfg, shape, &mut writer)
-                .unwrap_or_else(|e| panic!("stream fitq bf16 engram: {e}"));
+            let written = match engram_dtype_mode {
+                EngramDTypeMode::Bf16 => stream_fitq_engram_bf16(&ckpt, &cfg, shape, &mut writer)
+                    .unwrap_or_else(|e| panic!("stream fitq bf16 engram: {e}")),
+                EngramDTypeMode::Q8 => stream_fitq_engram_q8(&ckpt, &cfg, shape, &mut writer)
+                    .unwrap_or_else(|e| panic!("stream fitq q8 engram: {e}")),
+                EngramDTypeMode::Q4 => unreachable!(),
+            };
             non_expert_bytes += written;
             ple_bytes += written;
-            wrote_engram_bf16 = true;
+            wrote_engram_override = true;
         } else if let Some(ov) = overlay.get(&t.name) {
             let bytes = fs::read(&ov.file)
                 .unwrap_or_else(|e| panic!("read overlay {}: {e}", ov.file.display()));
@@ -973,8 +1164,18 @@ fn main() {
         }
     }
 
-    if engram_dtype_mode == EngramDTypeMode::Bf16 && !cfg.ple_layers.is_empty() && !wrote_engram_bf16 {
-        panic!("--engram-dtype bf16 requested but base pack lacks per_layer_token_embd.weight");
+    if engram_dtype_mode != EngramDTypeMode::Q4
+        && !cfg.ple_layers.is_empty()
+        && !wrote_engram_override
+    {
+        panic!(
+            "--engram-dtype {} requested but base pack lacks per_layer_token_embd.weight",
+            match engram_dtype_mode {
+                EngramDTypeMode::Q4 => "q4",
+                EngramDTypeMode::Q8 => "q8",
+                EngramDTypeMode::Bf16 => "bf16",
+            }
+        );
     }
 
     for name in overlay.keys() {
@@ -1311,10 +1512,11 @@ mod tests {
     }
 
     #[test]
-    fn engram_dtype_parser_accepts_q4_and_bf16_and_rejects_others() {
+    fn engram_dtype_parser_accepts_q4_q8_and_bf16_and_rejects_others() {
         assert!(parse_engram_dtype_mode("q4").unwrap() == EngramDTypeMode::Q4);
+        assert!(parse_engram_dtype_mode("q8").unwrap() == EngramDTypeMode::Q8);
         assert!(parse_engram_dtype_mode("bf16").unwrap() == EngramDTypeMode::Bf16);
-        assert!(parse_engram_dtype_mode("q8").is_err());
+        assert!(parse_engram_dtype_mode("fp16").is_err());
         assert!(parse_engram_dtype_mode("").is_err());
     }
 
@@ -1397,5 +1599,77 @@ mod tests {
         let _ = fs::remove_file(&out);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_empty);
+    }
+
+    #[test]
+    fn stream_fitq_engram_q8_handles_sharded_bf16_and_f32() {
+        let dir = env::temp_dir().join(format!("aegon_fitq_engram_q8_{}", std::process::id()));
+        let out = env::temp_dir().join(format!("aegon_fitq_engram_q8_{}.aegon", std::process::id()));
+        let rows = 6usize;
+        let cols = 128usize;
+        let vals: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 37) % 1009) as f32 / 504.5 - 1.0) * 0.5)
+            .collect();
+        let half = (rows / 2) * cols;
+        let s0_bytes: Vec<u8> = vals[..half]
+            .iter()
+            .flat_map(|&v| f32_to_bf16_round(v).to_le_bytes())
+            .collect();
+        let s1_bytes: Vec<u8> = vals[half..]
+            .iter()
+            .flat_map(|&v| f32_to_bf16_round(v).to_le_bytes())
+            .collect();
+        let ckpt = write_fitq_exact_engram_ckpt(
+            &dir,
+            &[
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                    "BF16",
+                    &[(rows / 2) as u64, cols as u64],
+                    &s0_bytes,
+                ),
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight",
+                    "BF16",
+                    &[(rows / 2) as u64, cols as u64],
+                    &s1_bytes,
+                ),
+            ],
+        );
+        let cfg = test_cfg(vec![1]);
+        let mut wr = AegonWriter::create(&out, ArchId::QwenMoE, &cfg.to_json_bytes(), b"").unwrap();
+        let written = stream_fitq_engram_q8(&ckpt, &cfg, &[rows as u64, cols as u64], &mut wr).unwrap();
+        let want_bytes = (rows * q8_row_stride_bytes(cols)) as u64;
+        assert_eq!(q8_row_stride_bytes(cols), 136);
+        assert_eq!(written, want_bytes);
+        wr.finish().unwrap();
+
+        let af = AegonFile::open(&out).unwrap();
+        let (entry, got) = af.tensor("per_layer_token_embd.weight").unwrap();
+        assert_eq!(entry.dtype, DType::Q8G32);
+        assert_eq!(entry.ndim, 2);
+        assert_eq!(&entry.shape[..2], &[rows as u64, cols as u64]);
+        assert_eq!(entry.flags, 0);
+        assert_eq!(got.len() as u64, want_bytes);
+
+        let ws = aegon_core::weights::WeightSource::open(&out).unwrap();
+        let mut row_out = vec![0.0f32; cols];
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for r in 0..rows {
+            ws.lookup_row_f32("per_layer_token_embd.weight", r, &mut row_out)
+                .unwrap();
+            for c in 0..cols {
+                let ref_v = bf16_to_f32(f32_to_bf16_round(vals[r * cols + c]));
+                let d = (row_out[c] - ref_v) as f64;
+                sq_err += d * d;
+                sq_ref += (ref_v as f64) * (ref_v as f64);
+            }
+        }
+        let rel_rmse = (sq_err / sq_ref.max(1e-12)).sqrt();
+        assert!(rel_rmse < 0.01, "fitq Q8_G32 rel_rmse too high: {rel_rmse}");
+
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

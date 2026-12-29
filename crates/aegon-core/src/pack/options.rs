@@ -189,6 +189,7 @@ impl PackProfile {
 pub enum EngramDType {
     #[default]
     Q4,
+    Q8,
     Bf16,
 }
 
@@ -196,9 +197,10 @@ impl EngramDType {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "q4" => Ok(Self::Q4),
+            "q8" => Ok(Self::Q8),
             "bf16" => Ok(Self::Bf16),
             other => Err(format!(
-                "unknown --engram-dtype '{other}' (expected q4 or bf16)"
+                "unknown --engram-dtype '{other}' (expected q4, q8, or bf16)"
             )),
         }
     }
@@ -206,6 +208,7 @@ impl EngramDType {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Q4 => "q4",
+            Self::Q8 => "q8",
             Self::Bf16 => "bf16",
         }
     }

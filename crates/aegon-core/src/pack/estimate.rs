@@ -9,6 +9,10 @@ pub(super) fn est_gguf_rowpacked(w: &WeightSource, name: &str) -> u64 {
 pub(super) fn est_gguf_engram(w: &WeightSource, name: &str, engram_dtype: EngramDType) -> u64 {
     match engram_dtype {
         EngramDType::Q4 => est_gguf_rowpacked(w, name),
+        EngramDType::Q8 => w
+            .matrix_shape(name)
+            .map(|(r, c)| (r as u64) * (q8_row_stride_bytes(c) as u64))
+            .unwrap_or(0),
         EngramDType::Bf16 => w
             .matrix_shape(name)
             .map(|(r, c)| (r as u64) * (c as u64) * 2)

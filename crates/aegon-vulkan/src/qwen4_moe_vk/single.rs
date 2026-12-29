@@ -1109,6 +1109,13 @@ impl Qwen4MoeVulkanSession {
                     madvise_willneed(unsafe { bytes.as_ptr().add(r * stride) }, stride);
                 }
             }
+            Ok(TensorView::AegonQ8RowPacked { bytes, rows: n_rows, cols }) => {
+                let stride = aegon_core::quant::q8_row_stride_bytes(cols);
+                for gh in 0..(2 * h_per) {
+                    let r = rows[gh].min(n_rows - 1);
+                    madvise_willneed(unsafe { bytes.as_ptr().add(r * stride) }, stride);
+                }
+            }
             _ => {}
         }
         for gh in 0..(2 * h_per) {

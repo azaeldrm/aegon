@@ -192,7 +192,8 @@ impl WeightSource {
             }
             TensorView::AegonQ3Soa { rows, cols, .. }
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
-            | TensorView::AegonQ2G64Soa { rows, cols, .. } => {
+            | TensorView::AegonQ2G64Soa { rows, cols, .. }
+            | TensorView::AegonQ8RowPacked { rows, cols, .. } => {
                 let sc_off = q4_g32_scales_offset(rows, cols);
                 let expected = q4_g32_total_bytes(rows, cols);
                 if dst.len() < expected {
@@ -363,7 +364,8 @@ impl WeightSource {
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
             | TensorView::AegonQ2G64Soa { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. }
-            | TensorView::AegonQ4RowPacked { rows, cols, .. } => {
+            | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ8RowPacked { rows, cols, .. } => {
                 Ok(q4_g32_total_bytes(rows, cols))
             }
         }
@@ -379,6 +381,7 @@ impl WeightSource {
             TensorView::AegonQ3Soa { bytes, .. } => Ok(bytes.len()),
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ8RowPacked { rows, cols, .. }
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
             | TensorView::AegonQ2G64Soa { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. } => Ok(q3_g32_total_bytes(rows, cols)),
@@ -395,6 +398,7 @@ impl WeightSource {
             TensorView::AegonQ2G32Soa { bytes, .. } => Ok(bytes.len()),
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ8RowPacked { rows, cols, .. }
             | TensorView::AegonQ3Soa { rows, cols, .. }
             | TensorView::AegonQ2G64Soa { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. } => Ok(q2_g32_total_bytes(rows, cols)),
@@ -411,6 +415,7 @@ impl WeightSource {
             TensorView::AegonQ2G64Soa { bytes, .. } => Ok(bytes.len()),
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ8RowPacked { rows, cols, .. }
             | TensorView::AegonQ3Soa { rows, cols, .. }
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. } => Ok(q2_g64_total_bytes(rows, cols)),
@@ -774,6 +779,7 @@ impl WeightSource {
                 Ok((rows, cols))
             }
             TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ8RowPacked { rows, cols, .. }
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
             | TensorView::AegonQ2G64Soa { rows, cols, .. } => {
                 let hi1_off = q3_g32_hi1_offset(rows, cols);
