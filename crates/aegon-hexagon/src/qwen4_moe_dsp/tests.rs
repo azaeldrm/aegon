@@ -2880,6 +2880,8 @@ fn make_tracking_step_link_session(
         two_pool: None,
         multi_pool: None,
         engine: HexagonCacheEngine::new(cfg.num_hidden_layers, cfg.num_experts, cfg.num_experts_per_tok, 0, 4096, 1),
+        prewarmer: RamTierPrewarmer::disabled(),
+        prewarm_t1_bridge: None,
         total_bytes: 0,
     };
     let dilation = cfg.ple_ngram_size;
@@ -6330,6 +6332,113 @@ fn fitq_budget_does_not_add_extra_4k_page_for_unpadded_payloads() {
 }
 
 #[test]
+fn choose_prefill_batch_multi_tight_ram_8bucket_keeps_b128() {
+    let mut cfg = sample_qwen4_35b_cfg();
+    cfg.num_experts = 512;
+    cfg.num_experts_per_tok = 8;
+    let fitq_en = ExpertNames {
+        is_aegon_q2g32: false,
+        is_aegon_q2g64: false,
+        is_aegon_3d: false,
+        is_fitq: true,
+        fitq_shared_gu_in: true,
+        fitq_payload_bytes: Some(vec![64 * 1024; cfg.num_experts]),
+        aegon_homo_dtype: None,
+        aegon_mixed_dtypes: None,
+        exp_fmt: Q4_EXP_MODE_FITQ,
+        down_fmt: Q4_EXP_MODE_FITQ,
+        hs: cfg.hidden_size,
+        inter: cfg.moe_intermediate_size,
+        exps_had_log2: 0,
+        gate: String::new(),
+        up: String::new(),
+        down: String::new(),
+        gate_is_q4k: false,
+        up_is_q4k: false,
+        down_is_q4k: false,
+        gate_bytes: 0,
+        up_bytes: 0,
+        down_bytes: 0,
+    };
+    let layers = [fitq_en];
+    let caps = [40usize, 52, 60, 72, 84, 96, 64, 48];
+    let max_layer = [180usize, 160, 140, 120, 180, 200, 150, 90];
+    assert_eq!(
+        choose_prefill_batch_multi(
+            &cfg,
+            &layers,
+            false,
+            Some((&caps, &max_layer)),
+            caps.iter().sum(),
+            None,
+        ),
+        PrefillBatchChoice {
+            used: 128,
+            requested: 128,
+        }
+    );
+    assert_eq!(
+        choose_prefill_batch_multi(
+            &cfg,
+            &layers,
+            false,
+            Some((&caps, &max_layer)),
+            caps.iter().sum(),
+            Some(64),
+        ),
+        PrefillBatchChoice {
+            used: 64,
+            requested: 64,
+        }
+    );
+    let zero_active_caps = [40usize, 0, 60, 72, 84, 96, 64, 48];
+    assert_eq!(
+        choose_prefill_batch_multi(
+            &cfg,
+            &layers,
+            false,
+            Some((&zero_active_caps, &max_layer)),
+            zero_active_caps.iter().sum(),
+            None,
+        ),
+        PrefillBatchChoice {
+            used: 0,
+            requested: 128,
+        }
+    );
+    let zero_inactive_caps = [40usize, 0, 60, 72, 84, 96, 64, 48];
+    let zero_inactive_ml = [180usize, 0, 140, 120, 180, 200, 150, 90];
+    assert_eq!(
+        choose_prefill_batch_multi(
+            &cfg,
+            &layers,
+            false,
+            Some((&zero_inactive_caps, &zero_inactive_ml)),
+            zero_inactive_caps.iter().sum(),
+            None,
+        ),
+        PrefillBatchChoice {
+            used: 128,
+            requested: 128,
+        }
+    );
+    assert_eq!(
+        choose_prefill_batch_multi(&cfg, &layers, false, None, 1, None),
+        PrefillBatchChoice {
+            used: 128,
+            requested: 128,
+        }
+    );
+    assert_eq!(
+        choose_prefill_batch_multi(&cfg, &layers, false, None, 0, None),
+        PrefillBatchChoice {
+            used: 0,
+            requested: 128,
+        }
+    );
+}
+
+#[test]
 fn rejects_non_dividing_hadamard_log2_at_load_and_host_fallback() {
     use aegon_core::format::{AegonWriter, ArchId, DType};
     use aegon_core::quant::{q3_g32_total_bytes, q4_g32_total_bytes};
@@ -6425,4 +6534,685 @@ fn rejects_non_dividing_hadamard_log2_at_load_and_host_fallback() {
         .err()
         .expect("expected error for ple_key non-dividing hadamard_log2");
     assert!(err_ple.contains("ple_key.weight"), "got: {err_ple}");
+}
+
+#[test]
+fn partition_prefill_waves_prioritizes_t1_hits_and_respects_caps() {
+    let n_layers = 2usize;
+    let n_experts = 16usize;
+    let top_k = 2usize;
+    let caps = vec![2usize, 3, 2, 2];
+    let mut key_classes = vec![0u8; n_layers * n_experts];
+    for e in 0..n_experts {
+        let cls = match e {
+            0..=1 => 0u8,
+            2..=9 => 1u8,
+            10..=12 => 2u8,
+            _ => 3u8,
+        };
+        key_classes[e] = cls;
+        key_classes[n_experts + e] = cls;
+    }
+
+    let mut eng = HexagonCacheEngine::new_multi_pool(
+        n_layers,
+        n_experts,
+        top_k,
+        caps.clone(),
+        key_classes.clone(),
+        4096,
+        1,
+        None,
+        None,
+        vec![4096; n_layers],
+    );
+
+    let mut init_plan = GroupedPlan::with_capacity(n_experts, 8);
+    eng.cache
+        .plan_grouped(
+            0,
+            &[
+                ExpertAssignment {
+                    token: 0,
+                    expert: 7,
+                    weight: 0.5,
+                },
+                ExpertAssignment {
+                    token: 0,
+                    expert: 9,
+                    weight: 0.5,
+                },
+            ],
+            &mut init_plan,
+        )
+        .unwrap();
+    assert!(eng.cache.peek(0, 7).is_some());
+    assert!(eng.cache.peek(0, 9).is_some());
+
+    let mut routes = Vec::new();
+    for (t, (e0, e1)) in [
+        (2u32, 3u32),
+        (4, 5),
+        (6, 7),
+        (8, 9),
+        (0, 10),
+        (1, 11),
+        (12, 13),
+        (3, 5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = Qwen4RouteOut::default();
+        r.top_idx[0] = e0;
+        r.top_idx[1] = e1;
+        r.top_w[0] = 0.25 + t as f32 * 0.01;
+        r.top_w[1] = 0.75 - t as f32 * 0.01;
+        routes.push(r);
+    }
+
+    let waves = eng.partition_prefill_waves(0, &routes, top_k);
+    assert_eq!(waves.len(), 3, "8 unique experts in cap=3 bucket => 3 waves");
+
+    let mut wave0_b1: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut all_assigns: Vec<(u32, u32, u32)> = Vec::new();
+    for (wi, w) in waves.iter().enumerate() {
+        let mut per_cls: Vec<std::collections::BTreeSet<u32>> =
+            (0..caps.len()).map(|_| std::collections::BTreeSet::new()).collect();
+        for a in w {
+            let cls = key_classes[a.expert as usize] as usize;
+            per_cls[cls].insert(a.expert);
+            if wi == 0 && cls == 1 {
+                wave0_b1.insert(a.expert);
+            }
+            all_assigns.push((a.token, a.expert, a.weight.to_bits()));
+        }
+        for (cls, set) in per_cls.iter().enumerate() {
+            assert!(
+                set.len() <= caps[cls],
+                "wave {wi} class {cls} has {} unique > cap {}",
+                set.len(),
+                caps[cls]
+            );
+        }
+    }
+    assert!(wave0_b1.contains(&7), "T1 hit expert 7 must be in wave 0: {wave0_b1:?}");
+    assert!(wave0_b1.contains(&9), "T1 hit expert 9 must be in wave 0: {wave0_b1:?}");
+    assert_eq!(wave0_b1.len(), 3);
+
+    let mut expected_assigns: Vec<(u32, u32, u32)> = Vec::new();
+    for (t, r) in routes.iter().enumerate() {
+        for k in 0..top_k {
+            expected_assigns.push((t as u32, r.top_idx[k], r.top_w[k].to_bits()));
+        }
+    }
+    all_assigns.sort_unstable();
+    expected_assigns.sort_unstable();
+    assert_eq!(all_assigns, expected_assigns);
+}
+
+#[test]
+fn fitq_tight_ram_multiwave_b128_matches_b32_and_b1_bit_exact_on_dsp_sim() {
+    if std::env::var("AEGON_TEST_FITQ_MW_CHILD").is_ok() {
+        let model_path = std::env::var("AEGON_TEST_FITQ_MW_MODEL").unwrap();
+        let dsp_dir = std::env::var("AEGON_TEST_FITQ_MW_DSP_DIR").unwrap();
+        let mode = std::env::var("AEGON_TEST_FITQ_MW_MODE").unwrap();
+        let out_path = std::env::var("AEGON_TEST_FITQ_MW_LOGITS").unwrap();
+        let ws = WeightSource::open(std::path::Path::new(&model_path)).unwrap();
+        let model = Arc::new(Qwen4MoeHexagonModel::load(ws, &dsp_dir, 256).unwrap());
+        let mut sess = Qwen4MoeHexagonSession::new(model, 256, 2).unwrap();
+        if mode == "b128_tight" {
+            let (old_caps, new_caps) = {
+                let meta = sess
+                    .expert_cache
+                    .multi_pool
+                    .as_ref()
+                    .expect("expected multi-pool FITQ cache");
+                let old_caps: Vec<usize> = meta.pool_storage.iter().map(Vec::len).collect();
+                let new_caps = vec![1usize; old_caps.len()];
+                (old_caps, new_caps)
+            };
+            sess.expert_cache.engine.drain_prefetches();
+            let meta = sess.expert_cache.multi_pool.as_mut().unwrap();
+            for (c, &nc) in new_caps.iter().enumerate() {
+                meta.pool_storage[c].truncate(nc);
+            }
+            sess.expert_cache.storage.clear();
+            for ps in &meta.pool_storage {
+                sess.expert_cache.storage.extend_from_slice(ps);
+            }
+            sess.expert_cache
+                .engine
+                .resize_multi_pool_slots(&old_caps, &new_caps, &new_caps);
+            let (caps_after, _, max_layer_after) = sess.expert_cache.multi_pool_info().unwrap();
+            assert!(caps_after.iter().all(|&c| c == 1), "caps={caps_after:?}");
+            assert!(
+                max_layer_after.iter().any(|&ml| ml > 1),
+                "max_layer={max_layer_after:?}"
+            );
+            assert!(sess.can_speculative_verify(4));
+        }
+        let prompt: Vec<u32> = (0u32..136u32).map(|i| i % 64).collect();
+        match mode.as_str() {
+            "b1" => {
+                for (i, &tok) in prompt.iter().enumerate() {
+                    let want = i + 1 == prompt.len();
+                    sess.forward_token(tok, want).unwrap();
+                }
+            }
+            "b32" | "b128_tight" => {
+                sess.prefill_tokens(&prompt).unwrap();
+            }
+            other => panic!("unknown mode {other}"),
+        }
+        assert!(sess.logits_valid);
+        assert!(sess.logits.iter().all(|v| v.is_finite()));
+        let mut b = Vec::with_capacity(sess.logits.len() * 4);
+        for &v in &sess.logits {
+            b.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        std::fs::write(&out_path, &b).unwrap();
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("aegon_fitq_mw_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
+    let shim_c = tmp_dir.join("cdsprpc_shim.c");
+    let shim_so = tmp_dir.join("libcdsprpc.so");
+    let shim_src = r#"
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "aegon_dsp_skel.c"
+
+static pthread_mutex_t g_rpc_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { void *ptr; size_t sz; } g_allocs[4096];
+static uint64_t g_op1 = 0, g_op3 = 0, g_op4 = 0, g_op4_red = 0, g_max_op1 = 0, g_max_op4 = 0;
+
+static void write_stats(void) {
+    const char *p = getenv("AEGON_TEST_FITQ_MW_STATS");
+    if (!p || !*p) return;
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    fprintf(f, "%llu %llu %llu %llu %llu %llu\n",
+        (unsigned long long)g_op1, (unsigned long long)g_op3, (unsigned long long)g_op4,
+        (unsigned long long)g_op4_red, (unsigned long long)g_max_op1, (unsigned long long)g_max_op4);
+    fclose(f);
+}
+
+void rpcmem_init(void) {}
+int remote_session_control(uint32_t req, void *data, uint32_t len) { (void)req; (void)data; (void)len; return 0; }
+int remote_handle64_open(const char *uri, uint64_t *h) { (void)uri; *h = 1; return 0; }
+int remote_handle64_close(uint64_t h) { (void)h; write_stats(); return 0; }
+int remote_handle64_control(uint64_t h, uint32_t req, void *data, uint32_t len) { (void)h; (void)req; (void)data; (void)len; return 0; }
+int remote_handle64_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
+    pthread_mutex_lock(&g_rpc_mu);
+    uint32_t m = (sc >> 24) & 0x1fu;
+    if (m == 16u && pra && pra[0].buf.pv && pra[0].buf.nLen >= 12u) {
+        const qwen4_prefill_desc_t *d = (const qwen4_prefill_desc_t *)pra[0].buf.pv;
+        if (d->op_code == 1u) { g_op1++; if (d->batch > g_max_op1) g_max_op1 = d->batch; }
+        else if (d->op_code == 3u) { g_op3++; }
+        else if (d->op_code == 4u) {
+            g_op4++;
+            if (d->flags & 2u) g_op4_red++;
+            if (d->batch > g_max_op4) g_max_op4 = d->batch;
+        }
+    }
+    int rc = aegon_dsp_skel_handle_invoke(h, sc, pra);
+    write_stats();
+    pthread_mutex_unlock(&g_rpc_mu);
+    return rc;
+}
+void *rpcmem_alloc2(int heap, uint32_t flags, size_t size) {
+    (void)heap; (void)flags;
+    size_t sz = ((size ? size : 4096u) + 4095u) & ~4095u;
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    pthread_mutex_lock(&g_rpc_mu);
+    for (int i = 0; i < 4096; i++) {
+        if (!g_allocs[i].ptr) { g_allocs[i].ptr = p; g_allocs[i].sz = sz; break; }
+    }
+    pthread_mutex_unlock(&g_rpc_mu);
+    return p;
+}
+void *rpcmem_alloc(int heap, uint32_t flags, int size) { return size < 0 ? NULL : rpcmem_alloc2(heap, flags, (size_t)size); }
+void rpcmem_free(void *ptr) {
+    if (!ptr) return;
+    pthread_mutex_lock(&g_rpc_mu);
+    for (int i = 0; i < 4096; i++) {
+        if (g_allocs[i].ptr == ptr) {
+            munmap(ptr, g_allocs[i].sz);
+            g_allocs[i].ptr = NULL;
+            g_allocs[i].sz = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_rpc_mu);
+}
+int rpcmem_to_fd(void *ptr) { (void)ptr; return 1; }
+int remote_mem_map(int fd, int flags, int attrs, uint64_t vaddr, size_t size, uint64_t *out_rva) {
+    (void)fd; (void)flags; (void)attrs;
+    if (vaddr == 0 || vaddr + size > 0xffffffffULL) return -12;
+    *out_rva = vaddr;
+    return 0;
+}
+int remote_mem_unmap(int fd, uint64_t rva, size_t size) { (void)fd; (void)rva; (void)size; return 0; }
+"#;
+    std::fs::write(&shim_c, shim_src).unwrap();
+    let status = std::process::Command::new("cc")
+        .args([
+            "-O0",
+            "-shared",
+            "-fPIC",
+            "-Wno-psabi",
+            "-Wno-unused-function",
+            "-Wno-unused-parameter",
+            "-pthread",
+        ])
+        .arg(format!("-I{}", dsp_dir.display()))
+        .arg(&shim_c)
+        .arg("-o")
+        .arg(&shim_so)
+        .arg("-lm")
+        .status()
+        .unwrap();
+    assert!(status.success(), "cc failed building libcdsprpc.so shim");
+
+    let mut cfg = sample_qwen4_35b_cfg();
+    cfg.num_hidden_layers = 2;
+    cfg.recurrent_layers = vec![true, false];
+    cfg.vocab_size = 128;
+    cfg.hidden_size = 512;
+    cfg.hc_count = 4;
+    cfg.hc_lowrank = 256;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.rotary_dim = 64;
+    cfg.ssm_num_k_heads = 2;
+    cfg.ssm_num_v_heads = 4;
+    cfg.ssm_state_size = 128;
+    cfg.ssm_inner_size = 512;
+    cfg.ssm_conv_kernel = 4;
+    cfg.num_experts = 16;
+    cfg.num_experts_per_tok = 4;
+    cfg.moe_intermediate_size = 512;
+    cfg.shared_expert_intermediate_size = 256;
+    cfg.ple_layers = Vec::new();
+
+    let mixed_codes = [0u8, 1, 2, 3, 4, 5, 6, 8, 15];
+    let model_path = tmp_dir.join("fitq_mw.aegon");
+    write_e2e_fitq_pack(&model_path, &cfg, true, &mixed_codes, &mixed_codes, None);
+
+    let run_child = |tag: &str, mode: &str, req_b: Option<&str>| -> (Vec<f32>, [u64; 6]) {
+        let lp = tmp_dir.join(format!("logits_{tag}.bin"));
+        let sp = tmp_dir.join(format!("stats_{tag}.txt"));
+        let _ = std::fs::remove_file(&sp);
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact")
+            .arg("qwen4_moe_dsp::tests::fitq_tight_ram_multiwave_b128_matches_b32_and_b1_bit_exact_on_dsp_sim")
+            .arg("--nocapture")
+            .env("LD_LIBRARY_PATH", &tmp_dir)
+            .env("AEGON_TEST_FITQ_MW_CHILD", "1")
+            .env("AEGON_TEST_FITQ_MW_MODEL", &model_path)
+            .env("AEGON_TEST_FITQ_MW_DSP_DIR", &tmp_dir)
+            .env("AEGON_TEST_FITQ_MW_MODE", mode)
+            .env("AEGON_TEST_FITQ_MW_LOGITS", &lp)
+            .env("AEGON_TEST_FITQ_MW_STATS", &sp)
+            .env("AEGON_STEP_LINK", "0")
+            .env("AEGON_HEXAGON_HMX", "0")
+            .env("AEGON_HVX_UDMA", "0");
+        if let Some(b) = req_b {
+            cmd.env("AEGON_HEXAGON_PREFILL_B", b);
+        } else {
+            cmd.env_remove("AEGON_HEXAGON_PREFILL_B");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "child {tag} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lb = std::fs::read(&lp).unwrap();
+        let logits = lb
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let txt = std::fs::read_to_string(&sp).unwrap_or_else(|_| "0 0 0 0 0 0".into());
+        let v: Vec<u64> = txt.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        (logits, [v[0], v[1], v[2], v[3], v[4], v[5]])
+    };
+
+    let (b1_l, _) = run_child("b1", "b1", None);
+    let (b32_l, b32_st) = run_child("b32", "b32", Some("32"));
+    let (b128_l, b128_st) = run_child("b128_tight", "b128_tight", Some("128"));
+
+    assert_eq!(b32_st[2], 0, "b32 must not use op4: {b32_st:?}");
+    assert_eq!(b32_st[4], 32, "b32 max_op1 != 32: {b32_st:?}");
+    assert_eq!(b128_st[5], 128, "b128_tight must execute B=128: {b128_st:?}");
+    assert_eq!(
+        b128_st[3], cfg.num_hidden_layers as u64,
+        "b128_tight must reduce once per layer: {b128_st:?}"
+    );
+    assert!(
+        b128_st[2] > b128_st[3],
+        "b128_tight must run multiple op4 waves per layer: {b128_st:?}"
+    );
+
+    let diff_b32: usize = b128_l
+        .iter()
+        .zip(b32_l.iter())
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let diff_b1: usize = b128_l
+        .iter()
+        .zip(b1_l.iter())
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(
+        diff_b32,
+        0,
+        "b128_tight vs b32 diff_bits={diff_b32} rel_l2={:.3e}",
+        rel_l2(&b128_l, &b32_l)
+    );
+    assert_eq!(
+        diff_b1,
+        0,
+        "b128_tight vs b1 diff_bits={diff_b1} rel_l2={:.3e}",
+        rel_l2(&b128_l, &b1_l)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn build_prewarm_test_shim(tmp_dir: &std::path::Path) {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
+    let shim_c = tmp_dir.join("cdsprpc_shim.c");
+    let shim_so = tmp_dir.join("libcdsprpc.so");
+    let shim_src = r#"
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include "aegon_dsp_skel.c"
+
+static pthread_mutex_t g_rpc_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { void *ptr; size_t sz; } g_allocs[4096];
+
+void rpcmem_init(void) {}
+int remote_session_control(uint32_t req, void *data, uint32_t len) { (void)req; (void)data; (void)len; return 0; }
+int remote_handle64_open(const char *uri, uint64_t *h) { (void)uri; *h = 1; return 0; }
+int remote_handle64_close(uint64_t h) { (void)h; return 0; }
+int remote_handle64_control(uint64_t h, uint32_t req, void *data, uint32_t len) { (void)h; (void)req; (void)data; (void)len; return 0; }
+int remote_handle64_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
+    pthread_mutex_lock(&g_rpc_mu);
+    int rc = aegon_dsp_skel_handle_invoke(h, sc, pra);
+    pthread_mutex_unlock(&g_rpc_mu);
+    return rc;
+}
+void *rpcmem_alloc2(int heap, uint32_t flags, size_t size) {
+    (void)heap; (void)flags;
+    size_t sz = ((size ? size : 4096u) + 4095u) & ~4095u;
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    pthread_mutex_lock(&g_rpc_mu);
+    for (int i = 0; i < 4096; i++) {
+        if (!g_allocs[i].ptr) { g_allocs[i].ptr = p; g_allocs[i].sz = sz; break; }
+    }
+    pthread_mutex_unlock(&g_rpc_mu);
+    return p;
+}
+void *rpcmem_alloc(int heap, uint32_t flags, int size) { return size < 0 ? NULL : rpcmem_alloc2(heap, flags, (size_t)size); }
+void rpcmem_free(void *ptr) {
+    if (!ptr) return;
+    pthread_mutex_lock(&g_rpc_mu);
+    for (int i = 0; i < 4096; i++) {
+        if (g_allocs[i].ptr == ptr) {
+            munmap(ptr, g_allocs[i].sz);
+            g_allocs[i].ptr = NULL;
+            g_allocs[i].sz = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_rpc_mu);
+}
+int rpcmem_to_fd(void *ptr) { (void)ptr; return 1; }
+int remote_mem_map(int fd, int flags, int attrs, uint64_t vaddr, size_t size, uint64_t *out_rva) {
+    (void)fd; (void)flags; (void)attrs;
+    if (vaddr == 0 || vaddr + size > 0xffffffffULL) return -12;
+    *out_rva = vaddr;
+    return 0;
+}
+int remote_mem_unmap(int fd, uint64_t rva, size_t size) { (void)fd; (void)rva; (void)size; return 0; }
+"#;
+    std::fs::write(&shim_c, shim_src).unwrap();
+    let status = std::process::Command::new("cc")
+        .args([
+            "-O0",
+            "-shared",
+            "-fPIC",
+            "-Wno-psabi",
+            "-Wno-unused-function",
+            "-Wno-unused-parameter",
+            "-pthread",
+        ])
+        .arg(format!("-I{}", dsp_dir.display()))
+        .arg(&shim_c)
+        .arg("-o")
+        .arg(&shim_so)
+        .arg("-lm")
+        .status()
+        .unwrap();
+    assert!(status.success(), "cc failed building libcdsprpc.so shim");
+}
+
+fn prewarm_test_cfg() -> Qwen4MoeConfig {
+    let mut cfg = sample_qwen4_35b_cfg();
+    cfg.num_hidden_layers = 2;
+    cfg.recurrent_layers = vec![true, false];
+    cfg.vocab_size = 128;
+    cfg.hidden_size = 512;
+    cfg.hc_count = 4;
+    cfg.hc_lowrank = 256;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.rotary_dim = 64;
+    cfg.ssm_num_k_heads = 2;
+    cfg.ssm_num_v_heads = 4;
+    cfg.ssm_state_size = 128;
+    cfg.ssm_inner_size = 512;
+    cfg.ssm_conv_kernel = 4;
+    cfg.num_experts = 64;
+    cfg.num_experts_per_tok = 2;
+    cfg.moe_intermediate_size = 512;
+    cfg.shared_expert_intermediate_size = 256;
+    cfg.ple_layers = Vec::new();
+    cfg
+}
+
+#[test]
+fn hexagon_session_prewarm_populates_t1_and_t2_and_matches_disabled_bit_exact() {
+    if std::env::var("AEGON_TEST_PREWARM_CHILD").is_ok() {
+        let model_path = std::env::var("AEGON_TEST_PREWARM_MODEL").unwrap();
+        let dsp_dir = std::env::var("AEGON_TEST_PREWARM_DSP_DIR").unwrap();
+        let mode = std::env::var("AEGON_TEST_PREWARM_MODE").unwrap();
+        let out_path = std::env::var("AEGON_TEST_PREWARM_LOGITS").unwrap();
+        let ws = WeightSource::open(std::path::Path::new(&model_path)).unwrap();
+        let model = Arc::new(Qwen4MoeHexagonModel::load(ws, &dsp_dir, 256).unwrap());
+        let mut sess = Qwen4MoeHexagonSession::new(model, 256, 2).unwrap();
+        assert!(
+            sess.expert_cache.engine.ram_tier.is_some(),
+            "expected T2 ram_tier to be active"
+        );
+        if mode == "enabled" {
+            sess.expert_cache.wait_prewarm_done();
+            let pw = sess.prewarm_stats();
+            assert_eq!(pw.status, PrewarmStatus::Complete, "pw={pw:?}");
+            assert!(pw.t1_experts > 0, "expected t1_experts > 0, got {pw:?}");
+            assert!(pw.t2_experts > 0, "expected t2_experts > 0, got {pw:?}");
+            assert_eq!(pw.experts_prewarmed, pw.experts_total, "pw={pw:?}");
+        } else {
+            let pw = sess.prewarm_stats();
+            assert_eq!(pw.status, PrewarmStatus::Disabled, "pw={pw:?}");
+            assert_eq!(pw.experts_prewarmed, 0, "pw={pw:?}");
+        }
+
+        let prompt: Vec<u32> = (0u32..16u32).map(|i| i % 64).collect();
+        sess.prefill_tokens(&prompt).unwrap();
+        let mut out_logits = sess.logits.clone();
+        sess.forward_token(7, true).unwrap();
+        out_logits.extend_from_slice(&sess.logits);
+
+        if mode == "enabled" {
+            let dio_reads = sess
+                .expert_cache
+                .direct_io_stats()
+                .map(|(_, s)| s.direct_reads + s.bounce_reads + s.buffered_reads)
+                .unwrap_or(0);
+            assert_eq!(dio_reads, 0, "expected 0 demand UFS reads after full prewarm");
+            let t2 = sess.expert_cache.ram_tier_stats().unwrap();
+            assert_eq!(t2.misses, 0, "expected 0 T2 misses after full prewarm: {t2:?}");
+        }
+
+        let mut b = Vec::with_capacity(out_logits.len() * 4);
+        for v in out_logits {
+            b.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        std::fs::write(&out_path, &b).unwrap();
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("aegon_hex_prewarm_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    build_prewarm_test_shim(&tmp_dir);
+
+    let cfg = prewarm_test_cfg();
+    let model_path = tmp_dir.join("prewarm_fitq.aegon");
+    write_e2e_fitq_pack(&model_path, &cfg, true, &[0, 1, 2, 3], &[0, 1, 2, 3], None);
+
+    let run_child = |tag: &str, mode: &str, prewarm_env: &str| -> (Vec<f32>, String) {
+        let lp = tmp_dir.join(format!("logits_{tag}.bin"));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("qwen4_moe_dsp::tests::hexagon_session_prewarm_populates_t1_and_t2_and_matches_disabled_bit_exact")
+            .arg("--nocapture")
+            .env("LD_LIBRARY_PATH", &tmp_dir)
+            .env("AEGON_TEST_PREWARM_CHILD", "1")
+            .env("AEGON_TEST_PREWARM_MODEL", &model_path)
+            .env("AEGON_TEST_PREWARM_DSP_DIR", &tmp_dir)
+            .env("AEGON_TEST_PREWARM_MODE", mode)
+            .env("AEGON_TEST_PREWARM_LOGITS", &lp)
+            .env("AEGON_MOE_CACHE_MB", "1")
+            .env("AEGON_MOE_RAM_TIER_MB", "64")
+            .env("AEGON_MOE_RAM_TIER_RESERVE_MB", "0")
+            .env("AEGON_MOE_PREWARM", prewarm_env)
+            .env("AEGON_PROFILE", "1")
+            .env("AEGON_STEP_LINK", "0")
+            .env("AEGON_HEXAGON_HMX", "0")
+            .env("AEGON_HVX_UDMA", "0")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "child {tag} failed:\nstdout:\n{}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(&out.stdout),
+        );
+        let lb = std::fs::read(&lp).unwrap();
+        let logits = lb
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        (logits, stderr)
+    };
+
+    let (enabled_l, enabled_err) = run_child("enabled", "enabled", "1");
+    let (disabled_l, disabled_err) = run_child("disabled", "disabled", "0");
+
+    assert!(enabled_err.contains("[aegon-prewarm dsp]"), "stderr={enabled_err}");
+    assert!(enabled_err.contains("prewarm_status=complete"), "stderr={enabled_err}");
+    assert!(enabled_err.contains("[aegon-prewarm summary]"), "stderr={enabled_err}");
+    assert!(disabled_err.contains("prewarm_status=disabled"), "stderr={disabled_err}");
+
+    let diff_bits = enabled_l
+        .iter()
+        .zip(disabled_l.iter())
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(diff_bits, 0, "prewarm enabled vs disabled diff_bits={diff_bits}");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn hexagon_prewarm_disabled_spawns_no_thread_and_drop_is_clean() {
+    if std::env::var("AEGON_TEST_PREWARM_LIFE_CHILD").is_ok() {
+        let model_path = std::env::var("AEGON_TEST_PREWARM_LIFE_MODEL").unwrap();
+        let dsp_dir = std::env::var("AEGON_TEST_PREWARM_LIFE_DSP_DIR").unwrap();
+        let mode = std::env::var("AEGON_TEST_PREWARM_LIFE_MODE").unwrap();
+        let ws = WeightSource::open(std::path::Path::new(&model_path)).unwrap();
+        let model = Arc::new(Qwen4MoeHexagonModel::load(ws, &dsp_dir, 256).unwrap());
+        let sess = Qwen4MoeHexagonSession::new(model, 256, 2).unwrap();
+        if mode == "disabled" {
+            let pw = sess.prewarm_stats();
+            assert_eq!(pw.status, PrewarmStatus::Disabled, "pw={pw:?}");
+            assert_eq!(pw.experts_prewarmed, 0);
+            assert!(sess.expert_cache.prewarm_t1_bridge.is_none());
+            assert!(sess.expert_cache.prewarmer.is_done());
+        } else {
+            assert!(sess.expert_cache.prewarm_t1_bridge.is_some());
+        }
+        drop(sess);
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("aegon_hex_prewarm_life_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    build_prewarm_test_shim(&tmp_dir);
+
+    let cfg = prewarm_test_cfg();
+    let model_path = tmp_dir.join("prewarm_life.aegon");
+    write_e2e_fitq_pack(&model_path, &cfg, true, &[0, 1, 2, 3], &[0, 1, 2, 3], None);
+
+    for (mode, env_val) in [("disabled", "0"), ("drop_mid_prewarm", "1")] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("qwen4_moe_dsp::tests::hexagon_prewarm_disabled_spawns_no_thread_and_drop_is_clean")
+            .arg("--nocapture")
+            .env("LD_LIBRARY_PATH", &tmp_dir)
+            .env("AEGON_TEST_PREWARM_LIFE_CHILD", "1")
+            .env("AEGON_TEST_PREWARM_LIFE_MODEL", &model_path)
+            .env("AEGON_TEST_PREWARM_LIFE_DSP_DIR", &tmp_dir)
+            .env("AEGON_TEST_PREWARM_LIFE_MODE", mode)
+            .env("AEGON_MOE_CACHE_MB", "1")
+            .env("AEGON_MOE_RAM_TIER_MB", "64")
+            .env("AEGON_MOE_RAM_TIER_RESERVE_MB", "0")
+            .env("AEGON_MOE_PREWARM", env_val)
+            .env("AEGON_STEP_LINK", "0")
+            .env("AEGON_HEXAGON_HMX", "0")
+            .env("AEGON_HVX_UDMA", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child {mode} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

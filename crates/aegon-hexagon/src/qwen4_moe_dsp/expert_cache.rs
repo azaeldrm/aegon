@@ -36,6 +36,37 @@ pub(crate) trait MoeExpertStore {
         routes: &[Qwen4RouteOut],
         top_k: usize,
     ) -> Result<PrefillExpertPlan<'a>, String>;
+    fn partition_prefill_waves(
+        &self,
+        _layer: usize,
+        routes: &[Qwen4RouteOut],
+        top_k: usize,
+    ) -> Vec<Vec<ExpertAssignment>> {
+        let mut single = Vec::with_capacity(routes.len().saturating_mul(top_k));
+        for (t, r) in routes.iter().enumerate() {
+            for k in 0..top_k {
+                single.push(ExpertAssignment {
+                    token: t as u32,
+                    expert: r.top_idx[k],
+                    weight: r.top_w[k],
+                });
+            }
+        }
+        vec![single]
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn plan_grouped_assignments<'a>(
+        &mut self,
+        weights: &'a WeightSource,
+        layer: usize,
+        en: &ExpertNames,
+        _assignments: &[ExpertAssignment],
+        routes: &[Qwen4RouteOut],
+        top_k: usize,
+        _used_rank_mask: &mut [u16; Q4P_BIG_MAX_B],
+    ) -> Result<PrefillExpertPlan<'a>, String> {
+        self.plan_grouped_batch(weights, layer, en, routes, top_k)
+    }
     fn hint_next_layer_experts(
         &mut self,
         weights: &WeightSource,
@@ -404,6 +435,8 @@ pub(crate) struct HexagonExpertCache {
     pub(super) two_pool: Option<TwoPoolMeta>,
     pub(super) multi_pool: Option<MultiPoolMeta>,
     pub(super) engine: HexagonCacheEngine,
+    pub(super) prewarmer: RamTierPrewarmer,
+    pub(super) prewarm_t1_bridge: Option<Arc<PrewarmT1Bridge>>,
     pub(super) total_bytes: usize,
 }
 
@@ -888,6 +921,8 @@ impl HexagonExpertCache {
             two_pool,
             multi_pool: None,
             engine,
+            prewarmer: RamTierPrewarmer::disabled(),
+            prewarm_t1_bridge: None,
             total_bytes,
         }
     }
@@ -1020,6 +1055,8 @@ impl HexagonExpertCache {
             two_pool: None,
             multi_pool: None,
             engine,
+            prewarmer: RamTierPrewarmer::disabled(),
+            prewarm_t1_bridge: None,
             total_bytes,
         })
     }
@@ -1247,6 +1284,128 @@ impl HexagonExpertCache {
         }
     }
 
+    fn start_prewarmer_if_enabled(
+        engine: &HexagonCacheEngine,
+        weights: &WeightSource,
+        cfg: &Qwen4MoeConfig,
+        expert_names: &[ExpertNames],
+        storage: &[ExpertSlotStorage],
+    ) -> (RamTierPrewarmer, Option<Arc<PrewarmT1Bridge>>) {
+        let Some(ram_tier) = engine.ram_tier.as_ref() else {
+            return (RamTierPrewarmer::disabled(), None);
+        };
+        if !prewarm_enabled_from_env() {
+            return (RamTierPrewarmer::disabled(), None);
+        }
+        let WeightSource::Aegon(af) = weights else {
+            return (RamTierPrewarmer::disabled(), None);
+        };
+        let mut entries =
+            Vec::with_capacity(cfg.num_hidden_layers.saturating_mul(cfg.num_experts));
+        for (layer, en) in expert_names.iter().enumerate().take(cfg.num_hidden_layers) {
+            if is_expert_striped(en.stripe_spec()) {
+                continue;
+            }
+            if en.is_fitq {
+                for eid in 0..cfg.num_experts {
+                    if let Ok(loc) = weights.fitq_expert_location(layer, eid)
+                        && loc.payload_len > 0
+                    {
+                        entries.push(PrewarmEntry {
+                            key: ExpertKey::new(layer, eid as u32),
+                            file_offset: loc.file_offset,
+                            payload_len: loc.payload_len as u32,
+                            padded_len: loc.padded_len.max(loc.payload_len) as u32,
+                            pool_class: engine.cache.class_of(layer, eid as u32) as u8,
+                        });
+                    }
+                }
+            } else if en.is_aegon() {
+                for eid in 0..cfg.num_experts {
+                    if let Ok((_, loc, _)) = weights.expert_io_location(layer, eid)
+                        && loc.payload_len > 0
+                    {
+                        entries.push(PrewarmEntry {
+                            key: ExpertKey::new(layer, eid as u32),
+                            file_offset: loc.file_offset,
+                            payload_len: loc.payload_len as u32,
+                            padded_len: loc.padded_len.max(loc.payload_len) as u32,
+                            pool_class: engine.cache.class_of(layer, eid as u32) as u8,
+                        });
+                    }
+                }
+            }
+        }
+        if entries.is_empty() {
+            return (RamTierPrewarmer::disabled(), None);
+        }
+        let num_classes = engine
+            .cache
+            .multi_class_capacities()
+            .map(|v| v.len())
+            .unwrap_or(1)
+            .max(1);
+        let mut initial_free_slots: Vec<Vec<PrewarmT1Slot>> =
+            (0..num_classes).map(|_| Vec::new()).collect();
+        for (cls, slot_idx) in engine.cache.empty_slots() {
+            if (cls as usize) < num_classes && slot_idx < storage.len() {
+                let st = storage[slot_idx];
+                initial_free_slots[cls as usize].push(PrewarmT1Slot {
+                    slot_idx,
+                    ptr: st.ptr,
+                    stride: st.stride,
+                    pool_class: cls,
+                });
+            }
+        }
+        let bridge = Arc::new(PrewarmT1Bridge::new(
+            cfg.num_hidden_layers,
+            cfg.num_experts,
+            num_classes,
+            initial_free_slots,
+            None,
+        ));
+        let prewarm_cfg = PrewarmConfig {
+            path: Some(af.path().to_path_buf()),
+            entries,
+            use_direct_io: engine
+                .direct_file
+                .as_ref()
+                .is_some_and(DirectExpertFile::has_direct),
+            t1_bridge: Some(Arc::clone(&bridge)),
+            ..PrewarmConfig::default()
+        };
+        let prewarmer = RamTierPrewarmer::start(Arc::clone(ram_tier), prewarm_cfg);
+        (prewarmer, Some(bridge))
+    }
+
+    pub(crate) fn enter_foreground(&mut self) -> OwnedPrewarmPauseGuard {
+        let guard = self.prewarmer.enter_foreground_owned();
+        self.reap_prewarmed_t1();
+        guard
+    }
+
+    pub(crate) fn reap_prewarmed_t1(&mut self) {
+        if let Some(ref bridge) = self.prewarm_t1_bridge {
+            for item in bridge.drain_completed() {
+                if self.engine.cache.install_prewarmed_slot(item.slot_idx, item.key) {
+                    self.engine.needs_dsp_sync[item.slot_idx] = true;
+                    self.engine.needs_cpu_clean[item.slot_idx] = false;
+                }
+            }
+            bridge.clear_free_slots();
+        }
+    }
+
+    pub(crate) fn prewarm_stats(&self) -> PrewarmStats {
+        self.prewarmer.stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_prewarm_done(&self) {
+        self.prewarmer.wait_until_done();
+    }
+
     pub(super) fn new_with_plan_for_verify(
         rpc: Arc<FastRpc>,
         dsp_handle: u64,
@@ -1376,6 +1535,8 @@ impl HexagonExpertCache {
             let eff_floors: Vec<usize> = (0..k)
                 .map(|c| mp_plan.floor_slots[c].min(caps[c]))
                 .collect();
+            let (prewarmer, prewarm_t1_bridge) =
+                Self::start_prewarmer_if_enabled(&engine, weights, cfg, expert_names, &storage);
             return Ok(Self {
                 rpc,
                 slabs: Vec::new(),
@@ -1390,6 +1551,8 @@ impl HexagonExpertCache {
                     top_k: cfg.num_experts_per_tok,
                 }),
                 engine,
+                prewarmer,
+                prewarm_t1_bridge,
                 total_bytes,
             });
         }
@@ -1520,6 +1683,8 @@ impl HexagonExpertCache {
                 tp_plan.floor_slots[0].min(caps[0]),
                 tp_plan.floor_slots[1].min(caps[1]),
             ];
+            let (prewarmer, prewarm_t1_bridge) =
+                Self::start_prewarmer_if_enabled(&engine, weights, cfg, expert_names, &storage);
             return Ok(Self {
                 rpc,
                 slabs: Vec::new(),
@@ -1536,6 +1701,8 @@ impl HexagonExpertCache {
                 }),
                 multi_pool: None,
                 engine,
+                prewarmer,
+                prewarm_t1_bridge,
                 total_bytes,
             });
         }
@@ -1635,6 +1802,8 @@ impl HexagonExpertCache {
         );
         engine.set_mixed_expert_payloads(cfg.hidden_size, cfg.moe_intermediate_size, expert_names);
         engine.set_fitq_expert_payloads(expert_names);
+        let (prewarmer, prewarm_t1_bridge) =
+            Self::start_prewarmer_if_enabled(&engine, weights, cfg, expert_names, &storage);
         Ok(Self {
             rpc,
             slabs,
@@ -1642,6 +1811,8 @@ impl HexagonExpertCache {
             two_pool: None,
             multi_pool: None,
             engine,
+            prewarmer,
+            prewarm_t1_bridge,
             total_bytes,
         })
     }
@@ -1836,6 +2007,7 @@ impl HexagonExpertCache {
         min_slots: usize,
         total_model_experts: usize,
     ) -> Result<usize, String> {
+        let _prewarm_guard = self.enter_foreground();
         if release_bytes == 0 {
             return Ok(0);
         }
@@ -2059,6 +2231,7 @@ impl HexagonExpertCache {
         total_model_experts: usize,
         verify_batch: usize,
     ) -> usize {
+        let _prewarm_guard = self.enter_foreground();
         if self.two_pool.is_some() {
             return self.restore_va_two_pool(dsp_handle, target_max_va_bytes, verify_batch);
         }
@@ -2438,6 +2611,37 @@ impl MoeExpertStore for HexagonExpertCache {
             .plan_grouped_batch(&self.storage, weights, layer, en, routes, top_k)
     }
 
+    fn partition_prefill_waves(
+        &self,
+        layer: usize,
+        routes: &[Qwen4RouteOut],
+        top_k: usize,
+    ) -> Vec<Vec<ExpertAssignment>> {
+        self.engine.partition_prefill_waves(layer, routes, top_k)
+    }
+
+    fn plan_grouped_assignments<'a>(
+        &mut self,
+        weights: &'a WeightSource,
+        layer: usize,
+        en: &ExpertNames,
+        assignments: &[ExpertAssignment],
+        routes: &[Qwen4RouteOut],
+        top_k: usize,
+        used_rank_mask: &mut [u16; Q4P_BIG_MAX_B],
+    ) -> Result<PrefillExpertPlan<'a>, String> {
+        self.engine.plan_grouped_assignments(
+            &self.storage,
+            weights,
+            layer,
+            en,
+            assignments,
+            routes,
+            top_k,
+            used_rank_mask,
+        )
+    }
+
     fn hint_next_layer_experts(
         &mut self,
         weights: &WeightSource,
@@ -2495,7 +2699,23 @@ impl MoeExpertStore for HexagonExpertCache {
 
 impl Drop for HexagonExpertCache {
     fn drop(&mut self) {
+        self.prewarmer.stop();
         self.engine.drain_prefetches();
+        if profile_enabled() {
+            let pw = self.prewarmer.stats();
+            if self.engine.ram_tier_stats().is_some() || pw.status != PrewarmStatus::Disabled {
+                eprintln!(
+                    "[aegon-prewarm summary] prewarm_experts={} (t1={} t2={} total={}) prewarm_mb={:.1} prewarm_ms={} prewarm_status={}",
+                    pw.experts_prewarmed,
+                    pw.t1_experts,
+                    pw.t2_experts,
+                    pw.experts_total,
+                    pw.bytes_prewarmed as f64 / (1024.0 * 1024.0),
+                    pw.elapsed_ms,
+                    pw.status.as_str(),
+                );
+            }
+        }
         if profile_enabled()
             && let Some(t2) = self.engine.ram_tier_stats()
         {

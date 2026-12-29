@@ -758,100 +758,20 @@ impl Qwen4MoeHexagonSession {
                 have_la_mixed = want_la;
             }
 
+            const Q4_PREFILL_MAX_UNIQ: usize = 512;
             let en = &model.expert_names[l];
             let slot_stride = self.expert_cache.slot_stride();
-            let les_before = if prof_on {
-                self.expert_cache.les_stats().0
-            } else {
-                PrefetchLesStats::default()
-            };
-            let t_plan = prof_on.then(Instant::now);
-            let plan = self.expert_cache.plan_grouped_batch(
-                &model.weights,
-                l,
-                en,
-                &routes[..batch],
-                top_k,
-            )?;
-            if let Some(t) = t_plan {
-                let dt = t.elapsed().as_nanos() as u64;
-                let les_after = self.expert_cache.les_stats().0;
-                let dw = les_after.wait_ns.saturating_sub(les_before.wait_ns);
-                let dev = les_after.wait_events.saturating_sub(les_before.wait_events);
-                prof.pf_wait_ns += dw;
-                prof.pf_wait_events += dev;
-                prof.plan_cpu_ns += dt.saturating_sub(dw);
-            }
-
-            let layer_uniq = plan.unique_experts;
+            let waves = self
+                .expert_cache
+                .partition_prefill_waves(l, &routes[..batch], top_k);
+            let n_waves = waves.len();
+            let mut used_rank_mask = [0u16; Q4P_BIG_MAX_B];
+            let mut layer_uniq = 0u64;
             let mut layer_misses = 0u64;
             let mut layer_miss_bytes = 0u64;
-            pass_stats.unique_experts += layer_uniq;
-            pass_stats.routed_assignments += (batch * top_k) as u64;
-            for j in plan.miss_jobs.iter().flatten() {
-                layer_misses += 1;
-                layer_miss_bytes += match &j.src {
-                    MissSrc::Aegon(b) => b.len() as u64,
-                    MissSrc::AegonDirect { payload_len, .. } => *payload_len as u64,
-                    MissSrc::Gguf { gate, up, down } => {
-                        (gate.len() + up.len() + down.len()) as u64
-                    }
-                };
-            }
-            pass_stats.demand_misses += layer_misses;
-            pass_stats.demand_miss_bytes += layer_miss_bytes;
-            if prof_on {
-                prof.unique_experts += layer_uniq;
-                prof.demand_misses += layer_misses;
-                prof.demand_miss_bytes += layer_miss_bytes;
-            }
-
-            if need_final_h && !capture_snaps && l == 0 && batch > 0 {
-                let r_last = &routes[batch - 1];
-                let slot_vec = &mut self.prefill_last_preds[0];
-                slot_vec.clear();
-                for k in 0..top_k {
-                    slot_vec.push((r_last.top_idx[k], r_last.top_w[k] * 0.6));
-                }
-            }
-
-            if have_la_mixed && l + 1 < cfg.num_hidden_layers {
-                let t_pred = prof_on.then(Instant::now);
-                if need_final_h && !capture_snaps && batch > 0 {
-                    let last_h = &self.lookahead_mixed_b[(batch - 1) * hs..batch * hs];
-                    predict_batch_lookahead_with_probs(
-                        last_h,
-                        1,
-                        hs,
-                        &self.lookahead_routers[l + 1],
-                        cfg.num_experts,
-                        top_k,
-                        top_k,
-                        &mut self.prefill_last_preds[l + 1],
-                        &mut self.lookahead_scratch,
-                    );
-                }
-                let max_cand = (batch * top_k).min(MAX_BATCH_LOOKAHEAD_EXPERTS);
-                predict_batch_lookahead_with_probs(
-                    &self.lookahead_mixed_b[..batch * hs],
-                    batch,
-                    hs,
-                    &self.lookahead_routers[l + 1],
-                    cfg.num_experts,
-                    top_k,
-                    max_cand,
-                    &mut self.lookahead_eids,
-                    &mut self.lookahead_scratch,
-                );
-                let _ = self.expert_cache.hint_next_layer_experts_gated(
-                    &model.weights,
-                    l + 1,
-                    &model.expert_names[l + 1],
-                    &self.lookahead_eids,
-                );
-                if let Some(t) = t_pred {
-                    prof.predict_ns += t.elapsed().as_nanos() as u64;
-                }
+            let mut did_prequant = false;
+            if replay_on && n_waves == 1 {
+                all_groups.clear();
             }
 
             let can_fuse_next = !is_big
@@ -911,197 +831,404 @@ impl Qwen4MoeHexagonSession {
                 desc
             };
 
-            let n_miss_uniq = plan.miss_ptrs.len();
-            let mut miss_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-            let mut ms = 0usize;
-            while ms < n_miss_uniq {
-                let me = (ms + Q4_PREFILL_MISS_CHUNK).min(n_miss_uniq);
-                miss_ranges.push(ms..me);
-                ms = me;
-            }
-            let gather_miss_groups = |r: &std::ops::Range<usize>| -> Vec<Qwen4ExpGroup> {
-                let mut out = Vec::with_capacity(r.len());
-                for mi in r.clone() {
-                    out.extend_from_slice(&plan.miss_groups[plan.miss_group_ranges[mi].clone()]);
-                }
-                out
-            };
+            pass_stats.routed_assignments += (batch * top_k) as u64;
 
-            if miss_ranges.is_empty() {
-                let flags = 1u32 | 2u32 | if !can_fuse_next && next_needs_h { 4u32 } else { 0u32 };
-                let desc = make_moe_desc(plan.hit_groups.len(), flags, can_fuse_next);
-                let h_out_opt = if !can_fuse_next && next_needs_h {
-                    Some(&mut h_streams_b[..batch * hc_hs])
+            for (wi, wave_assigns) in waves.iter().enumerate() {
+                let is_last_wave = wi + 1 == n_waves;
+                let les_before = if prof_on {
+                    self.expert_cache.les_stats().0
                 } else {
-                    None
+                    PrefetchLesStats::default()
                 };
-                let next_ro_opt = if can_fuse_next {
-                    Some(&mut routes[..batch])
-                } else {
-                    None
-                };
-                let next_la_opt = if want_next_la {
-                    Some(&mut self.lookahead_mixed_b[..batch * hs])
-                } else {
-                    None
-                };
-                let t_m = prof_on.then(Instant::now);
-                Self::invoke_prefill_moe_chunk(
-                    model,
-                    &desc,
-                    &plan.hit_groups,
-                    &[],
-                    &[],
-                    h_out_opt,
-                    next_ro_opt,
-                    next_la_opt,
+                let t_plan = prof_on.then(Instant::now);
+                let plan = self.expert_cache.plan_grouped_assignments(
+                    &model.weights,
+                    l,
+                    en,
+                    wave_assigns,
+                    &routes[..batch],
+                    top_k,
+                    &mut used_rank_mask,
                 )?;
-                if let Some(t) = t_m {
+                if let Some(t) = t_plan {
                     let dt = t.elapsed().as_nanos() as u64;
-                    prof.moe_sync_ns += dt;
-                    prof.dsp_calls_wall_ns += dt;
+                    let les_after = self.expert_cache.les_stats().0;
+                    let dw = les_after.wait_ns.saturating_sub(les_before.wait_ns);
+                    let dev = les_after.wait_events.saturating_sub(les_before.wait_events);
+                    prof.pf_wait_ns += dw;
+                    prof.pf_wait_events += dev;
+                    prof.plan_cpu_ns += dt.saturating_sub(dw);
                 }
-            } else {
-                let dio_pool = self.expert_cache.direct_pool();
-                let first_miss_range = miss_ranges[0].clone();
-                let did_prequant = if !plan.hit_groups.is_empty() {
-                    let hit_desc = make_moe_desc(plan.hit_groups.len(), 1u32, false);
-                    let t_ov = prof_on.then(Instant::now);
-                    let (rpc_res, rpc_ns): (Result<(), String>, u64) = std::thread::scope(|s| {
-                        let rpc_handle = s.spawn(|| {
-                            let tr = prof_on.then(Instant::now);
-                            let r = Self::invoke_prefill_moe_chunk(
-                                model,
-                                &hit_desc,
-                                &plan.hit_groups,
-                                &[],
-                                &[],
-                                None,
-                                None,
-                                None,
+
+                layer_uniq += plan.unique_experts;
+                pass_stats.unique_experts += plan.unique_experts;
+                for j in plan.miss_jobs.iter().flatten() {
+                    layer_misses += 1;
+                    let mb = match &j.src {
+                        MissSrc::Aegon(b) => b.len() as u64,
+                        MissSrc::AegonDirect { payload_len, .. } => *payload_len as u64,
+                        MissSrc::Gguf { gate, up, down } => {
+                            (gate.len() + up.len() + down.len()) as u64
+                        }
+                    };
+                    layer_miss_bytes += mb;
+                    pass_stats.demand_misses += 1;
+                    pass_stats.demand_miss_bytes += mb;
+                }
+
+                if replay_on && n_waves == 1 {
+                    all_groups.extend_from_slice(&plan.hit_groups);
+                    all_groups.extend_from_slice(&plan.miss_groups);
+                }
+
+                if is_last_wave {
+                    if need_final_h && !capture_snaps && l == 0 && batch > 0 {
+                        let r_last = &routes[batch - 1];
+                        let slot_vec = &mut self.prefill_last_preds[0];
+                        slot_vec.clear();
+                        for k in 0..top_k {
+                            slot_vec.push((r_last.top_idx[k], r_last.top_w[k] * 0.6));
+                        }
+                    }
+
+                    if have_la_mixed && l + 1 < cfg.num_hidden_layers {
+                        let t_pred = prof_on.then(Instant::now);
+                        if need_final_h && !capture_snaps && batch > 0 {
+                            let last_h = &self.lookahead_mixed_b[(batch - 1) * hs..batch * hs];
+                            predict_batch_lookahead_with_probs(
+                                last_h,
+                                1,
+                                hs,
+                                &self.lookahead_routers[l + 1],
+                                cfg.num_experts,
+                                top_k,
+                                top_k,
+                                &mut self.prefill_last_preds[l + 1],
+                                &mut self.lookahead_scratch,
                             );
-                            let ns = tr.map_or(0, |x| x.elapsed().as_nanos() as u64);
-                            (r, ns)
-                        });
-                        let miss_res = run_miss_jobs_opt_in_scope_dio(
-                            s,
+                        }
+                        let max_cand = (batch * top_k).min(MAX_BATCH_LOOKAHEAD_EXPERTS);
+                        predict_batch_lookahead_with_probs(
+                            &self.lookahead_mixed_b[..batch * hs],
+                            batch,
+                            hs,
+                            &self.lookahead_routers[l + 1],
+                            cfg.num_experts,
+                            top_k,
+                            max_cand,
+                            &mut self.lookahead_eids,
+                            &mut self.lookahead_scratch,
+                        );
+                        let _ = self.expert_cache.hint_next_layer_experts_gated(
+                            &model.weights,
+                            l + 1,
+                            &model.expert_names[l + 1],
+                            &self.lookahead_eids,
+                        );
+                        if let Some(t) = t_pred {
+                            prof.predict_ns += t.elapsed().as_nanos() as u64;
+                        }
+                    }
+                }
+
+                let mut hit_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+                let mut hs_off = 0usize;
+                while hs_off < plan.hit_groups.len() {
+                    let he = (hs_off + Q4_PREFILL_MAX_UNIQ).min(plan.hit_groups.len());
+                    hit_ranges.push(hs_off..he);
+                    hs_off = he;
+                }
+
+                let n_miss_uniq = plan.miss_ptrs.len();
+                let mut miss_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+                let mut ms = 0usize;
+                while ms < n_miss_uniq {
+                    let me = (ms + Q4_PREFILL_MISS_CHUNK).min(n_miss_uniq);
+                    miss_ranges.push(ms..me);
+                    ms = me;
+                }
+                let gather_miss_groups = |r: &std::ops::Range<usize>| -> Vec<Qwen4ExpGroup> {
+                    let mut out = Vec::with_capacity(r.len());
+                    for mi in r.clone() {
+                        out.extend_from_slice(&plan.miss_groups[plan.miss_group_ranges[mi].clone()]);
+                    }
+                    out
+                };
+
+                if miss_ranges.is_empty() {
+                    if hit_ranges.is_empty() {
+                        if is_last_wave {
+                            let flags = (if !did_prequant { 1u32 } else { 0u32 })
+                                | 2u32
+                                | if !can_fuse_next && next_needs_h { 4u32 } else { 0u32 };
+                            did_prequant = true;
+                            let desc = make_moe_desc(0, flags, can_fuse_next);
+                            let h_out_opt = if !can_fuse_next && next_needs_h {
+                                Some(&mut h_streams_b[..batch * hc_hs])
+                            } else {
+                                None
+                            };
+                            let next_ro_opt = if can_fuse_next {
+                                Some(&mut routes[..batch])
+                            } else {
+                                None
+                            };
+                            let next_la_opt = if want_next_la {
+                                Some(&mut self.lookahead_mixed_b[..batch * hs])
+                            } else {
+                                None
+                            };
+                            let t_m = prof_on.then(Instant::now);
+                            Self::invoke_prefill_moe_chunk(
+                                model,
+                                &desc,
+                                &[],
+                                &[],
+                                &[],
+                                h_out_opt,
+                                next_ro_opt,
+                                next_la_opt,
+                            )?;
+                            if let Some(t) = t_m {
+                                let dt = t.elapsed().as_nanos() as u64;
+                                prof.moe_sync_ns += dt;
+                                prof.dsp_calls_wall_ns += dt;
+                            }
+                        }
+                    } else {
+                        for (hi, hr) in hit_ranges.iter().enumerate() {
+                            let is_last_call = is_last_wave && (hi + 1 == hit_ranges.len());
+                            let fuse_this = is_last_call && can_fuse_next;
+                            let flags = (if !did_prequant { 1u32 } else { 0u32 })
+                                | if is_last_call {
+                                    2u32 | if !fuse_this && next_needs_h { 4u32 } else { 0u32 }
+                                } else {
+                                    0u32
+                                };
+                            did_prequant = true;
+                            let desc = make_moe_desc(hr.len(), flags, fuse_this);
+                            let h_out_opt = if is_last_call && !fuse_this && next_needs_h {
+                                Some(&mut h_streams_b[..batch * hc_hs])
+                            } else {
+                                None
+                            };
+                            let next_ro_opt = if fuse_this {
+                                Some(&mut routes[..batch])
+                            } else {
+                                None
+                            };
+                            let next_la_opt = if fuse_this && want_next_la {
+                                Some(&mut self.lookahead_mixed_b[..batch * hs])
+                            } else {
+                                None
+                            };
+                            let t_m = prof_on.then(Instant::now);
+                            Self::invoke_prefill_moe_chunk(
+                                model,
+                                &desc,
+                                &plan.hit_groups[hr.clone()],
+                                &[],
+                                &[],
+                                h_out_opt,
+                                next_ro_opt,
+                                next_la_opt,
+                            )?;
+                            if let Some(t) = t_m {
+                                let dt = t.elapsed().as_nanos() as u64;
+                                prof.moe_sync_ns += dt;
+                                prof.dsp_calls_wall_ns += dt;
+                            }
+                        }
+                    }
+                } else {
+                    let dio_pool = self.expert_cache.direct_pool();
+                    let first_miss_range = miss_ranges[0].clone();
+                    if !hit_ranges.is_empty() {
+                        for (hi, hr) in hit_ranges.iter().enumerate() {
+                            let is_last_hit = hi + 1 == hit_ranges.len();
+                            let flags = if !did_prequant { 1u32 } else { 0u32 };
+                            did_prequant = true;
+                            let hit_desc = make_moe_desc(hr.len(), flags, false);
+                            if is_last_hit {
+                                let t_ov = prof_on.then(Instant::now);
+                                let (rpc_res, rpc_ns): (Result<(), String>, u64) =
+                                    std::thread::scope(|s| {
+                                        let rpc_handle = s.spawn(|| {
+                                            let tr = prof_on.then(Instant::now);
+                                            let r = Self::invoke_prefill_moe_chunk(
+                                                model,
+                                                &hit_desc,
+                                                &plan.hit_groups[hr.clone()],
+                                                &[],
+                                                &[],
+                                                None,
+                                                None,
+                                                None,
+                                            );
+                                            let ns = tr.map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                            (r, ns)
+                                        });
+                                        let miss_res = run_miss_jobs_opt_in_scope_dio(
+                                            s,
+                                            &plan.miss_jobs[first_miss_range.clone()],
+                                            en,
+                                            slot_stride,
+                                            dio_pool,
+                                        );
+                                        let (rpc_join, ns) = match rpc_handle.join() {
+                                            Ok(v) => v,
+                                            Err(_) => {
+                                                (Err("Method 16 hit thread panicked".to_string()), 0)
+                                            }
+                                        };
+                                        (rpc_join.and(miss_res), ns)
+                                    });
+                                if let Some(t) = t_ov {
+                                    let ov_wall = t.elapsed().as_nanos() as u64;
+                                    prof.ov_npu_ns += ov_wall.min(rpc_ns);
+                                    prof.ov_load_wait_ns += ov_wall.saturating_sub(rpc_ns);
+                                    prof.dsp_calls_wall_ns += rpc_ns;
+                                }
+                                rpc_res?;
+                            } else {
+                                let t_m = prof_on.then(Instant::now);
+                                Self::invoke_prefill_moe_chunk(
+                                    model,
+                                    &hit_desc,
+                                    &plan.hit_groups[hr.clone()],
+                                    &[],
+                                    &[],
+                                    None,
+                                    None,
+                                    None,
+                                )?;
+                                if let Some(t) = t_m {
+                                    let dt = t.elapsed().as_nanos() as u64;
+                                    prof.moe_sync_ns += dt;
+                                    prof.dsp_calls_wall_ns += dt;
+                                }
+                            }
+                        }
+                    } else {
+                        let t_ld = prof_on.then(Instant::now);
+                        run_miss_jobs_opt_dio(
                             &plan.miss_jobs[first_miss_range],
                             en,
                             slot_stride,
                             dio_pool,
-                        );
-                        let (rpc_join, ns) = match rpc_handle.join() {
-                            Ok(v) => v,
-                            Err(_) => (Err("Method 16 hit thread panicked".to_string()), 0),
-                        };
-                        (rpc_join.and(miss_res), ns)
-                    });
-                    if let Some(t) = t_ov {
-                        let ov_wall = t.elapsed().as_nanos() as u64;
-                        prof.ov_npu_ns += ov_wall.min(rpc_ns);
-                        prof.ov_load_wait_ns += ov_wall.saturating_sub(rpc_ns);
-                        prof.dsp_calls_wall_ns += rpc_ns;
-                    }
-                    rpc_res?;
-                    true
-                } else {
-                    let t_ld = prof_on.then(Instant::now);
-                    run_miss_jobs_opt_dio(&plan.miss_jobs[first_miss_range], en, slot_stride, dio_pool)?;
-                    if let Some(t) = t_ld {
-                        prof.load_sync_ns += t.elapsed().as_nanos() as u64;
-                    }
-                    false
-                };
-
-                for ci in 0..miss_ranges.len() {
-                    let r_cur = miss_ranges[ci].clone();
-                    let is_last = ci + 1 == miss_ranges.len();
-                    let fuse_this = is_last && can_fuse_next;
-                    let flags = (if ci == 0 && !did_prequant { 1u32 } else { 0u32 })
-                        | if is_last {
-                            2u32 | if !fuse_this && next_needs_h { 4u32 } else { 0u32 }
-                        } else {
-                            0u32
-                        };
-                    let cur_groups = gather_miss_groups(&r_cur);
-                    let desc = make_moe_desc(cur_groups.len(), flags, fuse_this);
-
-                    if !is_last {
-                        let r_next = miss_ranges[ci + 1].clone();
-                        let t_ov = prof_on.then(Instant::now);
-                        let (rpc_res, rpc_ns): (Result<(), String>, u64) = std::thread::scope(|s| {
-                            let rpc_handle = s.spawn(|| {
-                                let tr = prof_on.then(Instant::now);
-                                let r = Self::invoke_prefill_moe_chunk(
-                                    model,
-                                    &desc,
-                                    &cur_groups,
-                                    &plan.miss_ptrs[r_cur.clone()],
-                                    &plan.miss_sync_lens[r_cur.clone()],
-                                    None,
-                                    None,
-                                    None,
-                                );
-                                let ns = tr.map_or(0, |x| x.elapsed().as_nanos() as u64);
-                                (r, ns)
-                            });
-                            let miss_res = run_miss_jobs_opt_in_scope_dio(
-                                s,
-                                &plan.miss_jobs[r_next],
-                                en,
-                                slot_stride,
-                                dio_pool,
-                            );
-                            let (rpc_join, ns) = match rpc_handle.join() {
-                                Ok(v) => v,
-                                Err(_) => (Err("Method 16 miss thread panicked".to_string()), 0),
-                            };
-                            (rpc_join.and(miss_res), ns)
-                        });
-                        if let Some(t) = t_ov {
-                            let ov_wall = t.elapsed().as_nanos() as u64;
-                            prof.ov_npu_ns += ov_wall.min(rpc_ns);
-                            prof.ov_load_wait_ns += ov_wall.saturating_sub(rpc_ns);
-                            prof.dsp_calls_wall_ns += rpc_ns;
-                        }
-                        rpc_res?;
-                    } else {
-                        let h_out_opt = if !fuse_this && next_needs_h {
-                            Some(&mut h_streams_b[..batch * hc_hs])
-                        } else {
-                            None
-                        };
-                        let next_ro_opt = if fuse_this {
-                            Some(&mut routes[..batch])
-                        } else {
-                            None
-                        };
-                        let next_la_opt = if fuse_this && want_next_la {
-                            Some(&mut self.lookahead_mixed_b[..batch * hs])
-                        } else {
-                            None
-                        };
-                        let t_m = prof_on.then(Instant::now);
-                        Self::invoke_prefill_moe_chunk(
-                            model,
-                            &desc,
-                            &cur_groups,
-                            &plan.miss_ptrs[r_cur.clone()],
-                            &plan.miss_sync_lens[r_cur],
-                            h_out_opt,
-                            next_ro_opt,
-                            next_la_opt,
                         )?;
-                        if let Some(t) = t_m {
-                            let dt = t.elapsed().as_nanos() as u64;
-                            prof.moe_sync_ns += dt;
-                            prof.dsp_calls_wall_ns += dt;
+                        if let Some(t) = t_ld {
+                            prof.load_sync_ns += t.elapsed().as_nanos() as u64;
+                        }
+                    }
+
+                    for ci in 0..miss_ranges.len() {
+                        let r_cur = miss_ranges[ci].clone();
+                        let is_last_miss = ci + 1 == miss_ranges.len();
+                        let is_last_call = is_last_wave && is_last_miss;
+                        let fuse_this = is_last_call && can_fuse_next;
+                        let flags = (if !did_prequant { 1u32 } else { 0u32 })
+                            | if is_last_call {
+                                2u32 | if !fuse_this && next_needs_h { 4u32 } else { 0u32 }
+                            } else {
+                                0u32
+                            };
+                        did_prequant = true;
+                        let cur_groups = gather_miss_groups(&r_cur);
+                        let desc = make_moe_desc(cur_groups.len(), flags, fuse_this);
+
+                        if !is_last_miss {
+                            let r_next = miss_ranges[ci + 1].clone();
+                            let t_ov = prof_on.then(Instant::now);
+                            let (rpc_res, rpc_ns): (Result<(), String>, u64) =
+                                std::thread::scope(|s| {
+                                    let rpc_handle = s.spawn(|| {
+                                        let tr = prof_on.then(Instant::now);
+                                        let r = Self::invoke_prefill_moe_chunk(
+                                            model,
+                                            &desc,
+                                            &cur_groups,
+                                            &plan.miss_ptrs[r_cur.clone()],
+                                            &plan.miss_sync_lens[r_cur.clone()],
+                                            None,
+                                            None,
+                                            None,
+                                        );
+                                        let ns = tr.map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                        (r, ns)
+                                    });
+                                    let miss_res = run_miss_jobs_opt_in_scope_dio(
+                                        s,
+                                        &plan.miss_jobs[r_next],
+                                        en,
+                                        slot_stride,
+                                        dio_pool,
+                                    );
+                                    let (rpc_join, ns) = match rpc_handle.join() {
+                                        Ok(v) => v,
+                                        Err(_) => {
+                                            (Err("Method 16 miss thread panicked".to_string()), 0)
+                                        }
+                                    };
+                                    (rpc_join.and(miss_res), ns)
+                                });
+                            if let Some(t) = t_ov {
+                                let ov_wall = t.elapsed().as_nanos() as u64;
+                                prof.ov_npu_ns += ov_wall.min(rpc_ns);
+                                prof.ov_load_wait_ns += ov_wall.saturating_sub(rpc_ns);
+                                prof.dsp_calls_wall_ns += rpc_ns;
+                            }
+                            rpc_res?;
+                        } else {
+                            let h_out_opt = if is_last_call && !fuse_this && next_needs_h {
+                                Some(&mut h_streams_b[..batch * hc_hs])
+                            } else {
+                                None
+                            };
+                            let next_ro_opt = if fuse_this {
+                                Some(&mut routes[..batch])
+                            } else {
+                                None
+                            };
+                            let next_la_opt = if fuse_this && want_next_la {
+                                Some(&mut self.lookahead_mixed_b[..batch * hs])
+                            } else {
+                                None
+                            };
+                            let t_m = prof_on.then(Instant::now);
+                            Self::invoke_prefill_moe_chunk(
+                                model,
+                                &desc,
+                                &cur_groups,
+                                &plan.miss_ptrs[r_cur.clone()],
+                                &plan.miss_sync_lens[r_cur],
+                                h_out_opt,
+                                next_ro_opt,
+                                next_la_opt,
+                            )?;
+                            if let Some(t) = t_m {
+                                let dt = t.elapsed().as_nanos() as u64;
+                                prof.moe_sync_ns += dt;
+                                prof.dsp_calls_wall_ns += dt;
+                            }
                         }
                     }
                 }
             }
 
-            if replay_on {
+            if prof_on {
+                prof.unique_experts += layer_uniq;
+                prof.demand_misses += layer_misses;
+                prof.demand_miss_bytes += layer_miss_bytes;
+            }
+
+            if replay_on && n_waves > 1 {
+                let t_ro = Instant::now();
+                if let Some(dt) = Self::prefill_prof_read_clear(model, false) {
+                    prof.add_dsp_ticks(dt);
+                }
+                prof.replay_overhead_ns += t_ro.elapsed().as_nanos() as u64;
+            } else if replay_on {
                 let t_ro = Instant::now();
                 if let Some(dt) = Self::prefill_prof_read_clear(model, false) {
                     prof.add_dsp_ticks(dt);
@@ -1115,9 +1242,6 @@ impl Qwen4MoeHexagonSession {
                 if cfg.is_recurrent(l) {
                     self.prefill_restore_layer_dn(model, l, &saved_dn_in)?;
                 }
-                all_groups.clear();
-                all_groups.extend_from_slice(&plan.hit_groups);
-                all_groups.extend_from_slice(&plan.miss_groups);
                 prof.replay_overhead_ns += t_ro.elapsed().as_nanos() as u64;
 
                 let t_w_wall = Instant::now();
@@ -1366,6 +1490,7 @@ impl Qwen4MoeHexagonSession {
         if aux_sink.is_some() && self.aux_hidden_layers.is_empty() {
             return Err("prefill_tokens_with_aux called without set_aux_hidden_layers".into());
         }
+        let _prewarm_guard = self.expert_cache.enter_foreground();
         self.recheck_turn_headroom();
         self.ensure_aux_tap_active()?;
 

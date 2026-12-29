@@ -436,6 +436,7 @@ impl Qwen4MoeHexagonSession {
     }
 
     pub fn reset(&mut self) {
+        let _prewarm_guard = self.expert_cache.enter_foreground();
         self.expert_cache.drain_prefetches();
         let _ = self.pause_step_link();
         for v in &mut self.prefill_last_preds {
@@ -466,6 +467,11 @@ impl Qwen4MoeHexagonSession {
     #[inline]
     pub fn last_verify_stats(&self) -> Qwen4VerifyStats {
         self.last_verify_stats
+    }
+
+    #[inline]
+    pub fn prewarm_stats(&self) -> PrewarmStats {
+        self.expert_cache.prewarm_stats()
     }
 
     #[inline]
@@ -790,13 +796,14 @@ impl Qwen4MoeHexagonSession {
         }
         let cfg = &self.model.cfg;
         let cache_ok = if let Some((caps, _, max_layer)) = self.expert_cache.multi_pool_info() {
-            caps.iter().zip(max_layer.iter()).all(|(&cap, &ml)| {
-                let need = (batch_len * cfg.num_experts_per_tok).min(ml);
-                cap >= need + 16 || cap >= ml
-            })
+            !caps.is_empty()
+                && caps.len() == max_layer.len()
+                && caps
+                    .iter()
+                    .zip(max_layer.iter())
+                    .all(|(&cap, &ml)| ml == 0 || cap >= 1)
         } else {
-            let max_uniq = (batch_len * cfg.num_experts_per_tok).min(cfg.num_experts);
-            self.expert_cache.slot_count() >= max_uniq + 16
+            self.expert_cache.slot_count() >= 1
         };
         let snap_ok = if self.model.restore_entries.is_empty() {
             true
@@ -1060,6 +1067,7 @@ impl Qwen4MoeHexagonSession {
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let _prewarm_guard = self.expert_cache.enter_foreground();
         let vocab = self.model.cfg.vocab_size;
 
         if b == 1 {
@@ -1244,6 +1252,7 @@ impl Qwen4MoeHexagonSession {
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let _prewarm_guard = self.expert_cache.enter_foreground();
         let vocab = self.model.cfg.vocab_size;
 
         if b == 1 {
@@ -1634,6 +1643,7 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
 
 impl Drop for Qwen4MoeHexagonSession {
     fn drop(&mut self) {
+        self.expert_cache.prewarmer.stop();
         self.step_link = None;
         if let Some((ptr, dsp_va)) = self.step_link_mem.take() {
             self.model.rpc.unmap_static(dsp_va, size_of::<StepLinkMem>());
@@ -1763,6 +1773,17 @@ impl Drop for Qwen4MoeHexagonSession {
             } else {
                 eprintln!("[aegon-t2 dsp] disabled");
             }
+            let pw = self.expert_cache.prewarm_stats();
+            eprintln!(
+                "[aegon-prewarm dsp] prewarm_experts={} (t1={} t2={} total={}) prewarm_mb={:.1} prewarm_ms={} prewarm_status={}",
+                pw.experts_prewarmed,
+                pw.t1_experts,
+                pw.t2_experts,
+                pw.experts_total,
+                pw.bytes_prewarmed as f64 / (1024.0 * 1024.0),
+                pw.elapsed_ms,
+                pw.status.as_str(),
+            );
             let n = self.prof_tokens as f64;
             eprintln!(
                 "[aegon-les dsp] gate={} min_p={:.3} max={} | pf/tok: sub={:.2} used={:.2} waste={:.2} cancel={:.2} gated={:.2} res_prot={:.2} (tot sub={} used={} waste={} cancel={} [stale={} dem={}]) | prot_slots: t1={}(peak={}) t2={}(peak={}) | pf_wait={:.3}ms/tok ({}x) | demand_reads={:.2}/tok (tot={}) | warmup_sub={}",

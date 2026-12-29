@@ -26,7 +26,10 @@ use aegon_core::moe_prefetch::{
     RouterI8, logits_hash_env_enabled, logits_hash_fold, open_direct_expert_file_for_weights,
     plan_prefill_warmup, swap_or_demote_ram_tier, try_promote_from_ram_tier,
 };
-use aegon_core::moe_ram_tier::{MoeRamTier, RamTierStats};
+use aegon_core::moe_ram_tier::{
+    MoeRamTier, OwnedPrewarmPauseGuard, PrewarmConfig, PrewarmEntry, PrewarmStats, PrewarmStatus,
+    PrewarmT1Bridge, PrewarmT1Slot, RamTierPrewarmer, RamTierStats, prewarm_enabled_from_env,
+};
 use aegon_core::quant::{f16_to_f32, q4_g32_scales_offset, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::{TensorView, WeightSource};

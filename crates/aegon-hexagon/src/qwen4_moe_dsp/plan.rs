@@ -222,31 +222,36 @@ pub(super) fn choose_prefill_batch_multi(
     let requested = env_prefill_b.unwrap_or(max_req).max(1);
     let clamped_req = requested.min(max_req);
     let used = if let Some((caps, max_layer)) = multi_pool {
-        let cap_b = if supports_big_prefill_batch(cfg) {
-            clamped_req.clamp(1, Q4P_BIG_MAX_B)
+        let pools_ok = !caps.is_empty()
+            && caps.len() == max_layer.len()
+            && caps
+                .iter()
+                .zip(max_layer.iter())
+                .all(|(&cap, &ml)| ml == 0 || cap >= 1);
+        if !pools_ok {
+            0
         } else {
-            clamped_req.clamp(1, Q4_PREFILL_MAX_B)
-        };
-        let mut found = 0usize;
-        for b in (1..=cap_b).rev() {
-            let ok = caps.iter().zip(max_layer.iter()).all(|(&cap, &ml)| {
-                let need = (b * cfg.num_experts_per_tok).min(ml);
-                cap >= need + 16 || cap >= ml
-            });
-            if !ok {
-                continue;
-            }
-            let fits = if b <= Q4_PREFILL_MAX_B {
-                q4p_batch_fits_l2(cfg, b)
+            let cap_b = if supports_big_prefill_batch(cfg) {
+                clamped_req.clamp(1, Q4P_BIG_MAX_B)
             } else {
-                q4p_big_batch_fits_l2_ex(cfg, b, any_mixed, any_fitq, fitq_shared_gu)
+                clamped_req.clamp(1, Q4_PREFILL_MAX_B)
             };
-            if fits {
-                found = b;
-                break;
+            let mut found = 0usize;
+            for b in (1..=cap_b).rev() {
+                let fits = if b <= Q4_PREFILL_MAX_B {
+                    q4p_batch_fits_l2(cfg, b)
+                } else {
+                    q4p_big_batch_fits_l2_ex(cfg, b, any_mixed, any_fitq, fitq_shared_gu)
+                };
+                if fits {
+                    found = b;
+                    break;
+                }
             }
+            found
         }
-        found
+    } else if single_pool_slots == 0 {
+        0
     } else {
         let cap_b = if supports_big_prefill_batch(cfg) {
             clamped_req.clamp(1, Q4P_BIG_MAX_B)
@@ -255,10 +260,6 @@ pub(super) fn choose_prefill_batch_multi(
         };
         let mut found = 0usize;
         for b in (1..=cap_b).rev() {
-            let max_uniq = (b * cfg.num_experts_per_tok).min(cfg.num_experts);
-            if max_uniq + 16 > single_pool_slots {
-                continue;
-            }
             let fits = if b <= Q4_PREFILL_MAX_B {
                 q4p_batch_fits_l2(cfg, b)
             } else {
