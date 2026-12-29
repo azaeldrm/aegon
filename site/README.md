@@ -24,7 +24,7 @@ Add it to `site/tools/benchmarks.json` (sizes and memory in GiB, as in `BENCHMAR
 node site/tools/benchmarks.mjs
 ```
 
-This rewrites the speed list and the Model families speed lines in `index.html`. Each model has a `hexagon` and/or `vulkan` object (reads, writes, memory, optional load and a short `note` shown under the name in that mode). A toggle above the list switches every row between the two processors; rows sort by the prefill of the chosen processor, and a model without that processor sits at the end, marked "GPU only" or "NPU only". The opening figures are edited by hand.
+This rewrites the speed list and the decode figure beside each model in Model families (marked GPU when the model has no NPU figures) in `index.html`. Each model has a `hexagon` and/or `vulkan` object (reads, writes, memory, optional load and a short `note` shown under the name in that mode). A toggle above the list switches every row between the two processors; rows sort by the prefill of the chosen processor, and a model without that processor sits at the end, marked "GPU only" or "NPU only". The opening figures are edited by hand.
 
 ## Check
 
