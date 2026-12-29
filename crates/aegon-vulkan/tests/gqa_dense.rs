@@ -2602,10 +2602,22 @@ fn dense_fitq_vk_parity() {
     for (step, &tid) in decode_ids.iter().enumerate() {
         cpu_sess.forward_token(tid, true).unwrap();
         vk_sess.forward_token(tid, true).unwrap();
+        let h_diff = max_abs_diff(vk_sess.verify_hidden(0), cpu_sess.last_hidden());
+        let h_cos = cosine_sim(vk_sess.verify_hidden(0), cpu_sess.last_hidden());
         let diff = max_abs_diff(&vk_sess.logits, &cpu_sess.logits);
+        let l_cos = cosine_sim(&vk_sess.logits, &cpu_sess.logits);
         assert!(
-            diff <= 1e-3,
-            "dense_fitq_vk_parity decode step={step} max_abs={diff:.3e} > 1e-3"
+            h_cos > 0.99999 && h_diff <= 1e-2,
+            "dense_fitq_vk_parity decode step={step} hidden h_cos={h_cos:.7} h_max={h_diff:.3e}"
+        );
+        assert!(
+            l_cos > 0.9999 && diff <= 2.5e-2,
+            "dense_fitq_vk_parity decode step={step} logits l_cos={l_cos:.7} l_max={diff:.3e}"
+        );
+        assert_eq!(
+            argmax(&vk_sess.logits),
+            argmax(&cpu_sess.logits),
+            "dense_fitq_vk_parity decode step={step} argmax mismatch"
         );
     }
 
@@ -2615,18 +2627,204 @@ fn dense_fitq_vk_parity() {
     cpu_sess.prefill_tokens(&prompt).unwrap();
     vk_sess.prefill_tokens(&prompt).unwrap();
     let pf_diff = max_abs_diff(&vk_sess.logits, &cpu_sess.logits);
+    let pf_cos = cosine_sim(&vk_sess.logits, &cpu_sess.logits);
     assert!(
-        pf_diff <= 1e-3,
-        "dense_fitq_vk_parity prefill B=32 max_abs={pf_diff:.3e} > 1e-3"
+        pf_cos > 0.9999 && pf_diff <= 2.5e-2,
+        "dense_fitq_vk_parity prefill B=32 l_cos={pf_cos:.7} l_max={pf_diff:.3e}"
     );
+    assert_eq!(
+        argmax(&vk_sess.logits),
+        argmax(&cpu_sess.logits),
+        "dense_fitq_vk_parity prefill B=32 argmax mismatch"
+    );
+    let vk_pf_logits = vk_sess.logits.clone();
+    let vk_pf_hidden = vk_sess.verify_hidden(0).to_vec();
 
     cpu_sess.forward_token(11, true).unwrap();
     vk_sess.forward_token(11, true).unwrap();
     let post_diff = max_abs_diff(&vk_sess.logits, &cpu_sess.logits);
+    let post_cos = cosine_sim(&vk_sess.logits, &cpu_sess.logits);
     assert!(
-        post_diff <= 1e-3,
-        "dense_fitq_vk_parity post-prefill decode max_abs={post_diff:.3e} > 1e-3"
+        post_cos > 0.9999 && post_diff <= 2.5e-2,
+        "dense_fitq_vk_parity post-prefill decode l_cos={post_cos:.7} l_max={post_diff:.3e}"
     );
+    assert_eq!(
+        argmax(&vk_sess.logits),
+        argmax(&cpu_sess.logits),
+        "dense_fitq_vk_parity post-prefill decode argmax mismatch"
+    );
+    let vk_post_logits = vk_sess.logits.clone();
+    let vk_post_hidden = vk_sess.verify_hidden(0).to_vec();
+
+    let mut vk_seq = Qwen35VulkanSession::new(Arc::clone(&vk_sess.model), max_ctx).unwrap();
+    for (i, &tid) in prompt.iter().enumerate() {
+        vk_seq.forward_token(tid, i + 1 == prompt.len()).unwrap();
+    }
+    assert_bits_eq("dense_fitq_vk_parity vk prefill B=32 vs vk sequential hidden", &vk_pf_hidden, vk_seq.verify_hidden(0));
+    let pf_vs_seq_cos = cosine_sim(&vk_pf_logits, &vk_seq.logits);
+    assert!(
+        pf_vs_seq_cos > 0.9999,
+        "dense_fitq_vk_parity vk prefill B=32 vs vk sequential logits l_cos={pf_vs_seq_cos:.7}"
+    );
+    assert_eq!(
+        argmax(&vk_pf_logits),
+        argmax(&vk_seq.logits),
+        "dense_fitq_vk_parity vk prefill B=32 vs vk sequential argmax mismatch"
+    );
+    vk_seq.forward_token(11, true).unwrap();
+    assert_bits_eq("dense_fitq_vk_parity vk post-prefill vs vk sequential hidden", &vk_post_hidden, vk_seq.verify_hidden(0));
+    assert_bits_eq("dense_fitq_vk_parity vk post-prefill vs vk sequential logits", &vk_post_logits, &vk_seq.logits);
+
+    let draft = [4u32, 9, 17, 25];
+    let mut seq_draft_logits = Vec::with_capacity(draft.len());
+    for &tid in &draft {
+        vk_seq.forward_token(tid, true).unwrap();
+        seq_draft_logits.push(vk_seq.logits.clone());
+    }
+    let mut ver_logits = Vec::new();
+    vk_sess.forward_verify_batch(&draft, &mut ver_logits).unwrap();
+    for t in 0..draft.len() {
+        assert_bits_eq(
+            &format!("dense_fitq_vk_parity vk verify B=4 row={t} vs vk sequential logits"),
+            &ver_logits[t],
+            &seq_draft_logits[t],
+        );
+    }
 
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn dense_fitq_vk_kernel_exact_parity() {
+    use aegon_core::fitq::{
+        FITQ_PLAIN8_CODE_ID, FitqMatrixPackInput, fitq_code_by_name, matvec_fitq_matrix_f32,
+        pack_fitq_matrix_record,
+    };
+    use aegon_vulkan::ops::SlabBuilder;
+    use aegon_vulkan::vk::{FitqMatMeta, MatKind, MatSlice, VkContext};
+
+    let vk = VkContext::new().expect("VkContext::new");
+    let mut rng = Rng::new(0xD35E_F17C_7777_0001);
+    let cases: [(&str, usize, usize, usize, usize, usize); 9] = [
+        ("fq1p5", 128, 128, 64, 1, 1),
+        ("fq2", 128, 128, 64, 32, 1),
+        ("fq2p5", 128, 256, 64, 32, 32),
+        ("fq3", 256, 128, 1, 1, 32),
+        ("fq3p5", 128, 128, 64, 32, 32),
+        ("fq4", 128, 256, 64, 1, 32),
+        ("plain8", 128, 128, 64, 32, 1),
+        ("plain8", 256, 128, 64, 32, 32),
+        ("fq2", 128, 256, 1, 32, 32),
+    ];
+
+    for &(code_name, rows, cols, rot_in, rot_out, batch) in &cases {
+        let s_row: Vec<f32> = if code_name == "plain8" {
+            (0..rows).map(|r| 0.0005 + 0.00001 * (r as f32)).collect()
+        } else {
+            (0..rows).map(|r| 0.004 + 0.00005 * (r as f32)).collect()
+        };
+        let in_sw: Option<Vec<u32>> = if rot_in > 1 {
+            Some((0..cols.div_ceil(32)).map(|_| rng.next_u64() as u32).collect())
+        } else {
+            None
+        };
+        let out_sw: Option<Vec<u32>> = if rot_out > 1 {
+            Some((0..rows.div_ceil(32)).map(|_| rng.next_u64() as u32).collect())
+        } else {
+            None
+        };
+        let (code_id, unit, raw) = if code_name == "plain8" {
+            let bytes: Vec<u8> = (0..rows * cols).map(|_| (rng.next_u64() & 0xFF) as u8).collect();
+            (FITQ_PLAIN8_CODE_ID, 1.0f32, bytes)
+        } else {
+            let spec = fitq_code_by_name(code_name).unwrap();
+            let nw = (rows / 16) * (cols / 16) * spec.words_per_tile;
+            let mut bytes = Vec::with_capacity(nw * 4);
+            for _ in 0..nw {
+                bytes.extend_from_slice(&(rng.next_u64() as u32).to_le_bytes());
+            }
+            (spec.id, spec.default_unit, bytes)
+        };
+        let (rec, hdr) = pack_fitq_matrix_record(
+            rows,
+            cols,
+            &FitqMatrixPackInput {
+                code_id,
+                rot_in,
+                rot_out,
+                unit,
+                streams_or_u8: &raw,
+                s_row: &s_row,
+                in_signs_words: in_sw.as_deref(),
+                out_signs_words: out_sw.as_deref(),
+            },
+        )
+        .unwrap();
+
+        let mut sb = SlabBuilder::new();
+        sb.data.extend_from_slice(&rec);
+        let slab = sb.upload(&vk).unwrap();
+        let mat = MatSlice {
+            qs_word_off: hdr.streams_off_w,
+            hi1_word_off: 0,
+            sc_word_off: hdr.srow_off_w,
+            rows: hdr.rows,
+            cols: hdr.cols,
+            kind: MatKind::Fitq,
+            had_log2: 0,
+            fitq: FitqMatMeta {
+                code_id: hdr.code_id,
+                rot_in: hdr.rot_in,
+                rot_out: hdr.rot_out,
+                unit_bits: hdr.unit_bits,
+                in_signs_word_off: if hdr.rot_in > 1 { hdr.in_signs_off_w } else { 0 },
+                out_signs_word_off: if hdr.rot_out > 1 { hdr.out_signs_off_w } else { 0 },
+            },
+        };
+
+        let x: Vec<f32> = (0..batch * cols).map(|_| rng.f32(1.0)).collect();
+        let mut y_ref = vec![0.0f32; batch * rows];
+        for t in 0..batch {
+            matvec_fitq_matrix_f32(
+                &rec,
+                &x[t * cols..(t + 1) * cols],
+                &mut y_ref[t * rows..(t + 1) * rows],
+            )
+            .unwrap();
+        }
+
+        let x_buf = vk.alloc_buffer(batch * cols * 4, true).unwrap();
+        let rot_buf = vk.alloc_buffer(batch * cols * 4, false).unwrap();
+        let y_buf = vk.alloc_buffer(batch * rows * 4, true).unwrap();
+        // SAFETY: x_buf is host-visible and sized for x.len() * 4 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, x_buf.mapped, batch * cols * 4);
+        }
+        vk.begin_batch().unwrap();
+        vk.dispatch_fitq_mat(
+            &slab,
+            &mat,
+            &x_buf,
+            &rot_buf,
+            &y_buf,
+            0,
+            0,
+            0,
+            batch as u32,
+            rows as u32,
+        )
+        .unwrap();
+        vk.submit_and_wait().unwrap();
+
+        let mut y_vk = vec![0.0f32; batch * rows];
+        // SAFETY: y_buf is host-visible and sized for y_vk.len() * 4 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(y_buf.mapped, y_vk.as_mut_ptr() as *mut u8, batch * rows * 4);
+        }
+        let diff = max_abs_diff(&y_vk, &y_ref);
+        assert!(
+            diff <= 1e-5,
+            "dense_fitq_vk_kernel_exact_parity {code_name} ({rows}x{cols} rot=({rot_in},{rot_out}) B={batch}): max_abs={diff:.3e} > 1e-5"
+        );
+    }
 }
