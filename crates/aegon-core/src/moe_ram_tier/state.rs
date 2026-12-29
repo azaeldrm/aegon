@@ -140,29 +140,32 @@ unsafe impl Send for AnonChunk {}
 pub(super) const fn class_for_len(
     payload_len: usize,
     num_classes: usize,
-    class_strides: [usize; 2],
+    class_strides: &[usize; MAX_T2_CLASSES],
 ) -> Option<usize> {
-    let max_stride = if num_classes == 2 {
-        class_strides[1]
-    } else {
-        class_strides[0]
-    };
-    if payload_len == 0 || payload_len > max_stride {
+    if payload_len == 0 || num_classes == 0 {
         return None;
     }
-    if num_classes == 2 && payload_len > class_strides[0] {
-        Some(1)
+    let limit = if num_classes <= MAX_T2_CLASSES {
+        num_classes
     } else {
-        Some(0)
+        MAX_T2_CLASSES
+    };
+    let mut c = 0usize;
+    while c < limit {
+        if payload_len <= class_strides[c] {
+            return Some(c);
+        }
+        c += 1;
     }
+    None
 }
 
 pub(super) struct RamTierState {
     pub(super) chunks: Vec<Option<AnonChunk>>,
-    pub(super) chunks_by_class: [usize; 2],
+    pub(super) chunks_by_class: [usize; MAX_T2_CLASSES],
     pub(super) slots: Vec<T2SlotNode>,
-    free: [SlotList; 2],
-    pub(super) lru: [SlotList; 2],
+    free: [SlotList; MAX_T2_CLASSES],
+    pub(super) lru: [SlotList; MAX_T2_CLASSES],
     pub(super) key_index: T2KeyIndex,
     pub(super) pred_protected_slots: Vec<usize>,
     max_pred_protected: usize,
@@ -196,10 +199,10 @@ impl RamTierState {
         };
         Self {
             chunks: (0..max_chunks).map(|_| None).collect(),
-            chunks_by_class: [0, 0],
+            chunks_by_class: [0; MAX_T2_CLASSES],
             slots: vec![T2SlotNode::unmapped(); total_slots],
-            free: [SlotList::empty(); 2],
-            lru: [SlotList::empty(); 2],
+            free: [SlotList::empty(); MAX_T2_CLASSES],
+            lru: [SlotList::empty(); MAX_T2_CLASSES],
             key_index: T2KeyIndex::new(num_layers, num_experts),
             pred_protected_slots: Vec::with_capacity(max_pred_protected),
             max_pred_protected,
@@ -220,10 +223,16 @@ impl RamTierState {
     }
 
     #[inline]
-    fn resident_slots(&self, slots_per_chunk: [usize; 2]) -> usize {
-        self.chunks_by_class[0]
-            .saturating_mul(slots_per_chunk[0])
-            .saturating_add(self.chunks_by_class[1].saturating_mul(slots_per_chunk[1]))
+    fn resident_slots(
+        &self,
+        num_classes: usize,
+        slots_per_chunk: &[usize; MAX_T2_CLASSES],
+    ) -> usize {
+        let mut total = 0usize;
+        for c in 0..num_classes {
+            total = total.saturating_add(self.chunks_by_class[c].saturating_mul(slots_per_chunk[c]));
+        }
+        total
     }
 
     #[inline]
@@ -232,13 +241,14 @@ impl RamTierState {
         slot: usize,
         layer: usize,
         max_slots_per_chunk: usize,
-        slots_per_chunk: [usize; 2],
+        num_classes: usize,
+        slots_per_chunk: &[usize; MAX_T2_CLASSES],
     ) -> bool {
         if self.slots[slot].protected_for_layer != NONE_IDX {
             self.slots[slot].protected_for_layer = layer as u32;
             return true;
         }
-        let resident_slots = self.resident_slots(slots_per_chunk);
+        let resident_slots = self.resident_slots(num_classes, slots_per_chunk);
         let dyn_cap = self
             .max_pred_protected
             .min(resident_slots.saturating_sub(1));
@@ -314,6 +324,33 @@ impl RamTierState {
     }
 
     #[inline]
+    pub(super) fn push_back(&mut self, st: T2SlotState, cls: usize, idx: usize) {
+        let old_tail = self.list_mut(st, cls).tail;
+        let idx_u32 = idx as u32;
+        self.slots[idx].state = st;
+        self.slots[idx].class = cls as u8;
+        self.slots[idx].prev = old_tail;
+        self.slots[idx].next = NONE_IDX;
+        if old_tail != NONE_IDX {
+            self.slots[old_tail as usize].next = idx_u32;
+        } else {
+            self.list_mut(st, cls).head = idx_u32;
+        }
+        self.list_mut(st, cls).tail = idx_u32;
+        self.list_mut(st, cls).len += 1;
+    }
+
+    #[inline]
+    pub(super) fn has_free_slot(&self, cls: usize) -> bool {
+        self.free[cls].head != NONE_IDX
+    }
+
+    #[inline]
+    pub(super) fn has_empty_chunk_other_than(&self, exclude_cls: usize) -> bool {
+        self.find_empty_chunk_other_than(exclude_cls).is_some()
+    }
+
+    #[inline]
     pub(super) fn move_to_front_lru(&mut self, idx: usize) {
         let cls = self.slots[idx].class as usize;
         if self.lru[cls].head == idx as u32 {
@@ -338,7 +375,7 @@ impl RamTierState {
         &self,
         slot_idx: usize,
         max_slots_per_chunk: usize,
-        class_strides: [usize; 2],
+        class_strides: &[usize; MAX_T2_CLASSES],
     ) -> *mut u8 {
         let chunk_idx = slot_idx / max_slots_per_chunk;
         let local = slot_idx % max_slots_per_chunk;
@@ -383,11 +420,11 @@ impl RamTierState {
         best_slot
     }
 
-    fn find_empty_chunk(&self, cls: usize) -> Option<usize> {
+    fn find_empty_chunk_other_than(&self, exclude_cls: usize) -> Option<usize> {
         self.chunks.iter().position(|c_opt| {
-            c_opt
-                .as_ref()
-                .is_some_and(|c| c.class as usize == cls && c.occupied == 0 && c.protected == 0)
+            c_opt.as_ref().is_some_and(|c| {
+                c.class as usize != exclude_cls && c.occupied == 0 && c.protected == 0
+            })
         })
     }
 
@@ -396,7 +433,7 @@ impl RamTierState {
         chunk_idx: usize,
         new_cls: usize,
         max_slots_per_chunk: usize,
-        slots_per_chunk: [usize; 2],
+        slots_per_chunk: &[usize; MAX_T2_CLASSES],
     ) {
         let old_cls = self.chunks[chunk_idx]
             .as_ref()
@@ -432,32 +469,32 @@ impl RamTierState {
 
     fn reclaim_coldest_chunk_for_class(
         &mut self,
-        from_cls: usize,
         to_cls: usize,
         max_slots_per_chunk: usize,
-        slots_per_chunk: [usize; 2],
+        slots_per_chunk: &[usize; MAX_T2_CLASSES],
     ) -> bool {
-        let mut best: Option<(usize, bool, bool, u64)> = None;
+        let mut best: Option<(usize, usize, bool, bool, u64)> = None;
         for (idx, c_opt) in self.chunks.iter().enumerate() {
             let Some(c) = c_opt else { continue };
-            if c.class as usize != from_cls {
+            let c_cls = c.class as usize;
+            if c_cls == to_cls {
                 continue;
             }
             let is_empty = c.occupied == 0;
             let no_prot = c.protected == 0;
             let replace = match best {
                 None => true,
-                Some((_, b_empty, b_no_prot, b_seq)) => {
+                Some((_, _, b_empty, b_no_prot, b_seq)) => {
                     (is_empty && !b_empty)
                         || (is_empty == b_empty && no_prot && !b_no_prot)
                         || (is_empty == b_empty && no_prot == b_no_prot && c.last_touch_seq < b_seq)
                 }
             };
             if replace {
-                best = Some((idx, is_empty, no_prot, c.last_touch_seq));
+                best = Some((idx, c_cls, is_empty, no_prot, c.last_touch_seq));
             }
         }
-        let Some((chunk_idx, _, _, _)) = best else {
+        let Some((chunk_idx, from_cls, _, _, _)) = best else {
             return false;
         };
 
@@ -498,13 +535,14 @@ impl RamTierState {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_grow_chunk(
         &mut self,
         cfg: &RamTierConfig,
         effective_max_bytes: u64,
         chunk_mmap_bytes: usize,
         max_slots_per_chunk: usize,
-        slots_per_chunk: [usize; 2],
+        slots_per_chunk: &[usize; MAX_T2_CLASSES],
         cls: usize,
         mem_reader: &(dyn Fn() -> Option<(u64, u64)> + Send + Sync),
     ) -> bool {
@@ -553,7 +591,7 @@ impl RamTierState {
         &mut self,
         chunk_idx: usize,
         max_slots_per_chunk: usize,
-        slots_per_chunk: [usize; 2],
+        slots_per_chunk: &[usize; MAX_T2_CLASSES],
         is_trim: bool,
     ) -> u64 {
         let Some(chunk) = self.chunks[chunk_idx].take() else {
@@ -622,7 +660,11 @@ impl RamTierState {
         best.map(|(idx, _, _, _)| idx)
     }
 
-    pub(super) fn trim_all(&mut self, max_slots_per_chunk: usize, slots_per_chunk: [usize; 2]) -> u64 {
+    pub(super) fn trim_all(
+        &mut self,
+        max_slots_per_chunk: usize,
+        slots_per_chunk: &[usize; MAX_T2_CLASSES],
+    ) -> u64 {
         let mut freed = 0u64;
         for c_idx in 0..self.chunks.len() {
             if let Some(chunk) = self.chunks[c_idx].take() {
@@ -640,9 +682,9 @@ impl RamTierState {
         }
         self.key_index.clear();
         self.pred_protected_slots.clear();
-        self.free = [SlotList::empty(); 2];
-        self.lru = [SlotList::empty(); 2];
-        self.chunks_by_class = [0, 0];
+        self.free = [SlotList::empty(); MAX_T2_CLASSES];
+        self.lru = [SlotList::empty(); MAX_T2_CLASSES];
+        self.chunks_by_class = [0; MAX_T2_CLASSES];
         self.chunks_resident = 0;
         self.bytes_resident = 0;
         freed
@@ -666,10 +708,10 @@ impl RamTierState {
         cfg: &RamTierConfig,
         effective_max_bytes: u64,
         num_classes: usize,
-        class_strides: [usize; 2],
+        class_strides: &[usize; MAX_T2_CLASSES],
         chunk_mmap_bytes: usize,
         max_slots_per_chunk: usize,
-        slots_per_chunk: [usize; 2],
+        slots_per_chunk: &[usize; MAX_T2_CLASSES],
         mem_reader: &(dyn Fn() -> Option<(u64, u64)> + Send + Sync),
         key: ExpertKey,
         src: &[u8],
@@ -702,8 +744,8 @@ impl RamTierState {
 
         let slot_idx = if let Some(s) = self.pop_free(cls) {
             s
-        } else if num_classes == 2
-            && let Some(empty_c) = self.find_empty_chunk(1 - cls)
+        } else if num_classes > 1
+            && let Some(empty_c) = self.find_empty_chunk_other_than(cls)
         {
             self.reassign_empty_chunk(empty_c, cls, max_slots_per_chunk, slots_per_chunk);
             match self.pop_free(cls) {
@@ -733,14 +775,8 @@ impl RamTierState {
             }
             self.evictions += 1;
             victim
-        } else if num_classes == 2
-            && self.chunks_by_class[1 - cls] > 0
-            && self.reclaim_coldest_chunk_for_class(
-                1 - cls,
-                cls,
-                max_slots_per_chunk,
-                slots_per_chunk,
-            )
+        } else if num_classes > 1
+            && self.reclaim_coldest_chunk_for_class(cls, max_slots_per_chunk, slots_per_chunk)
         {
             match self.pop_free(cls) {
                 Some(s) => s,
@@ -765,6 +801,112 @@ impl RamTierState {
         }
         self.demotions += 1;
         true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_prewarm_insert_locked(
+        &mut self,
+        cfg: &RamTierConfig,
+        effective_max_bytes: u64,
+        num_classes: usize,
+        class_strides: &[usize; MAX_T2_CLASSES],
+        chunk_mmap_bytes: usize,
+        max_slots_per_chunk: usize,
+        slots_per_chunk: &[usize; MAX_T2_CLASSES],
+        mem_reader: &(dyn Fn() -> Option<(u64, u64)> + Send + Sync),
+        key: ExpertKey,
+        src: &[u8],
+    ) -> PrewarmInsertOutcome {
+        let Some(cls) = class_for_len(src.len(), num_classes, class_strides) else {
+            return PrewarmInsertOutcome::UnsupportedSize;
+        };
+        if (key.layer as usize) >= cfg.num_layers || (key.expert as usize) >= cfg.num_experts {
+            return PrewarmInsertOutcome::UnsupportedSize;
+        }
+        if self.key_index.get(key).is_some() {
+            return PrewarmInsertOutcome::AlreadyPresent;
+        }
+        if effective_max_bytes == 0 || self.bytes_resident > effective_max_bytes {
+            return PrewarmInsertOutcome::CapReached;
+        }
+        let sys_mem = mem_reader();
+        if let Some((_, mem_avail)) = sys_mem
+            && mem_avail < cfg.reserve_bytes
+        {
+            return PrewarmInsertOutcome::MemoryPressure;
+        }
+
+        let slot_idx = if let Some(s) = self.pop_free(cls) {
+            s
+        } else if num_classes > 1
+            && let Some(empty_c) = self.find_empty_chunk_other_than(cls)
+        {
+            self.reassign_empty_chunk(empty_c, cls, max_slots_per_chunk, slots_per_chunk);
+            match self.pop_free(cls) {
+                Some(s) => s,
+                None => return PrewarmInsertOutcome::CapReached,
+            }
+        } else {
+            if self.bytes_resident.saturating_add(chunk_mmap_bytes as u64) > effective_max_bytes {
+                return PrewarmInsertOutcome::CapReached;
+            }
+            let Some(chunk_idx) = self.chunks.iter().position(|c| c.is_none()) else {
+                return PrewarmInsertOutcome::CapReached;
+            };
+            if let Some((_, mem_avail)) = sys_mem {
+                let needed = cfg.reserve_bytes.saturating_add(chunk_mmap_bytes as u64);
+                if mem_avail < needed {
+                    return PrewarmInsertOutcome::MemoryPressure;
+                }
+            }
+            let Some(ptr) = unix_anon::alloc_anon(chunk_mmap_bytes) else {
+                return PrewarmInsertOutcome::MemoryPressure;
+            };
+            self.touch_seq = self.touch_seq.wrapping_add(1);
+            let seq = self.touch_seq;
+            self.chunks[chunk_idx] = Some(AnonChunk {
+                ptr,
+                byte_len: chunk_mmap_bytes,
+                class: cls as u8,
+                occupied: 0,
+                protected: 0,
+                last_touch_seq: seq,
+            });
+            let base = chunk_idx * max_slots_per_chunk;
+            for local in (0..slots_per_chunk[cls]).rev() {
+                let s_idx = base + local;
+                self.slots[s_idx] = T2SlotNode::unmapped();
+                self.push_front(T2SlotState::Free, cls, s_idx);
+            }
+            self.chunks_by_class[cls] += 1;
+            self.chunks_resident += 1;
+            self.chunks_allocated += 1;
+            self.bytes_resident = self.bytes_resident.saturating_add(chunk_mmap_bytes as u64);
+            if self.bytes_resident > self.peak_bytes_resident {
+                self.peak_bytes_resident = self.bytes_resident;
+            }
+            match self.pop_free(cls) {
+                Some(s) => s,
+                None => return PrewarmInsertOutcome::CapReached,
+            }
+        };
+
+        let dst = self.slot_ptr(slot_idx, max_slots_per_chunk, class_strides);
+        // SAFETY: `dst` points to a free resident slot of at least `class_strides[cls] >= src.len()` bytes and `src` is disjoint.
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+        self.slots[slot_idx].key = key;
+        self.slots[slot_idx].payload_len = src.len() as u32;
+        self.slots[slot_idx].freq = 0;
+        self.key_index.insert(key, slot_idx);
+        self.push_back(T2SlotState::Occupied, cls, slot_idx);
+        if let Some(c) = self.chunks[slot_idx / max_slots_per_chunk].as_mut() {
+            if c.occupied == 0 {
+                self.touch_seq = self.touch_seq.wrapping_add(1);
+                c.last_touch_seq = self.touch_seq;
+            }
+            c.occupied += 1;
+        }
+        PrewarmInsertOutcome::Inserted
     }
 }
 
@@ -865,6 +1007,22 @@ impl PageCacheState {
             self.lru.tail = idx_u32;
         }
         self.lru.head = idx_u32;
+        self.lru.len += 1;
+    }
+
+    #[inline]
+    pub(super) fn push_back(&mut self, idx: usize) {
+        let old_tail = self.lru.tail;
+        let idx_u32 = idx as u32;
+        self.nodes[idx].present = true;
+        self.nodes[idx].prev = old_tail;
+        self.nodes[idx].next = NONE_IDX;
+        if old_tail != NONE_IDX {
+            self.nodes[old_tail as usize].next = idx_u32;
+        } else {
+            self.lru.head = idx_u32;
+        }
+        self.lru.tail = idx_u32;
         self.lru.len += 1;
     }
 

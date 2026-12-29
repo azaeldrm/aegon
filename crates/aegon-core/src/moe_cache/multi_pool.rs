@@ -398,6 +398,31 @@ impl MultiPoolExpertCache {
         self.pools[c].slot_key(local)
     }
 
+    pub fn empty_slots(&self) -> Vec<(u8, usize)> {
+        let total_free: usize = self.pools.iter().map(ExpertCache::free_len).sum();
+        let mut out = Vec::with_capacity(total_free);
+        for c in 0..self.pools.len() {
+            let off = self.slot_offsets[c];
+            for (_, local) in self.pools[c].empty_slots() {
+                out.push((c as u8, off + local));
+            }
+        }
+        out
+    }
+
+    pub fn install_prewarmed_slot(&mut self, slot: usize, key: ExpertKey) -> bool {
+        if (key.layer as usize) >= self.num_layers || (key.expert as usize) >= self.num_experts {
+            return false;
+        }
+        let c = self.class_of(key.layer as usize, key.expert);
+        let off = self.slot_offsets[c];
+        let cap = self.pools[c].capacity();
+        if slot < off || slot >= off + cap {
+            return false;
+        }
+        self.pools[c].install_prewarmed_slot(slot - off, key)
+    }
+
     #[inline]
     pub fn freq_estimate(&self, key: ExpertKey) -> u8 {
         if (key.layer as usize) >= self.num_layers || (key.expert as usize) >= self.num_experts {

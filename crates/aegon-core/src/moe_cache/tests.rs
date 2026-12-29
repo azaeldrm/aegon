@@ -1643,3 +1643,71 @@ fn multi_pool_cache_rejects_out_of_range_key_class() {
     let key_classes = vec![0, 1, 2, 0];
     let _ = MultiPoolExpertCache::new(2, 2, 2, vec![2, 2], key_classes, 8);
 }
+
+#[test]
+fn prewarm_empty_slots_and_install_single_two_multi() {
+    let mut single = ExpertCache::new(ExpertCacheConfig::new(2, 16, 2, 4));
+    assert_eq!(single.empty_slots(), vec![(0, 0), (0, 1), (0, 2), (0, 3)]);
+    assert!(single.install_prewarmed_slot(2, ExpertKey::new(0, 5)));
+    assert!(!single.install_prewarmed_slot(2, ExpertKey::new(0, 6)));
+    assert!(!single.install_prewarmed_slot(1, ExpertKey::new(0, 5)));
+    assert!(!single.install_prewarmed_slot(4, ExpertKey::new(0, 7)));
+    assert!(!single.install_prewarmed_slot(1, ExpertKey::new(2, 0)));
+    assert_eq!(single.empty_slots(), vec![(0, 0), (0, 1), (0, 3)]);
+    let mut out = [SlotDecision::Hit(0); 2];
+    let sum = single.plan_single(0, &[5], &mut out[..1]).unwrap();
+    assert_eq!(sum.hits, 1);
+    assert_eq!(out[0], SlotDecision::Hit(2));
+
+    let mut ev_single = ExpertCache::new(ExpertCacheConfig {
+        num_layers: 2,
+        num_experts: 16,
+        top_k: 2,
+        capacity: 3,
+        probation_capacity: Some(3),
+    });
+    let mut ev_out = [SlotDecision::Hit(0); 2];
+    ev_single.plan_single(0, &[1, 2], &mut ev_out).unwrap();
+    assert!(ev_single.install_prewarmed_slot(2, ExpertKey::new(0, 9)));
+    let miss_sum = ev_single.plan_single(0, &[10], &mut ev_out[..1]).unwrap();
+    assert_eq!(miss_sum.misses, 1);
+    assert_eq!(ev_out[0], SlotDecision::Miss(2));
+
+    let tp_classes: Vec<u8> = (0..16).map(|i| (i % 2) as u8).collect();
+    let mut tp = ExpertCachePolicy::TwoPool(TwoPoolExpertCache::new(2, 8, 2, [2, 2], tp_classes, 8));
+    assert_eq!(tp.empty_slots(), vec![(0, 0), (0, 1), (1, 2), (1, 3)]);
+    assert!(!tp.install_prewarmed_slot(2, ExpertKey::new(0, 0)));
+    assert!(!tp.install_prewarmed_slot(0, ExpertKey::new(0, 1)));
+    assert!(tp.install_prewarmed_slot(1, ExpertKey::new(0, 0)));
+    assert!(tp.install_prewarmed_slot(3, ExpertKey::new(0, 1)));
+    assert!(!tp.install_prewarmed_slot(1, ExpertKey::new(0, 2)));
+    assert!(!tp.install_prewarmed_slot(0, ExpertKey::new(0, 0)));
+    assert_eq!(tp.empty_slots(), vec![(0, 0), (1, 2)]);
+    let tp_sum = tp.plan_single(0, &[0, 1], &mut out).unwrap();
+    assert_eq!(tp_sum.hits, 2);
+    assert_eq!(out[0], SlotDecision::Hit(1));
+    assert_eq!(out[1], SlotDecision::Hit(3));
+
+    let mp_classes: Vec<u8> = (0..18).map(|i| (i % 3) as u8).collect();
+    let mut mp = ExpertCachePolicy::MultiPool(MultiPoolExpertCache::new(
+        3,
+        6,
+        3,
+        vec![2, 1, 2],
+        mp_classes,
+        8,
+    ));
+    assert_eq!(mp.empty_slots(), vec![(0, 0), (0, 1), (1, 2), (2, 3), (2, 4)]);
+    assert!(!mp.install_prewarmed_slot(2, ExpertKey::new(0, 0)));
+    assert!(!mp.install_prewarmed_slot(0, ExpertKey::new(0, 2)));
+    assert!(mp.install_prewarmed_slot(1, ExpertKey::new(0, 0)));
+    assert!(mp.install_prewarmed_slot(2, ExpertKey::new(0, 1)));
+    assert!(mp.install_prewarmed_slot(4, ExpertKey::new(0, 2)));
+    assert_eq!(mp.empty_slots(), vec![(0, 0), (2, 3)]);
+    let mut mp_out = [SlotDecision::Hit(0); 3];
+    let mp_sum = mp.plan_single(0, &[0, 1, 2], &mut mp_out).unwrap();
+    assert_eq!(mp_sum.hits, 3);
+    assert_eq!(mp_out[0], SlotDecision::Hit(1));
+    assert_eq!(mp_out[1], SlotDecision::Hit(2));
+    assert_eq!(mp_out[2], SlotDecision::Hit(4));
+}

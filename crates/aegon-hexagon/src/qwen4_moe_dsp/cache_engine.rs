@@ -1134,6 +1134,127 @@ impl HexagonCacheEngine {
         })
     }
 
+    pub(crate) fn partition_prefill_waves(
+        &self,
+        layer: usize,
+        routes: &[Qwen4RouteOut],
+        top_k: usize,
+    ) -> Vec<Vec<ExpertAssignment>> {
+        let total = routes.len().saturating_mul(top_k);
+        if total == 0 {
+            return vec![Vec::new()];
+        }
+        let caps: Vec<usize> = self
+            .cache
+            .multi_class_capacities()
+            .unwrap_or_else(|| vec![self.cache.capacity()]);
+        let n_classes = caps.len();
+        if n_classes == 0 {
+            return vec![Vec::new()];
+        }
+
+        let mut by_class: Vec<Vec<(u32, u8, Vec<ExpertAssignment>)>> =
+            (0..n_classes).map(|_| Vec::new()).collect();
+        let mut eid_loc: Vec<(u16, u32)> = vec![(u16::MAX, 0); 512];
+
+        for (t, r) in routes.iter().enumerate() {
+            for k in 0..top_k {
+                let eid = r.top_idx[k];
+                let eid_idx = eid as usize;
+                if eid_idx >= eid_loc.len() {
+                    eid_loc.resize(eid_idx + 1, (u16::MAX, 0));
+                }
+                let assign = ExpertAssignment {
+                    token: t as u32,
+                    expert: eid,
+                    weight: r.top_w[k],
+                };
+                if eid_loc[eid_idx].0 == u16::MAX {
+                    let cls = self.cache.class_of(layer, eid).min(n_classes - 1);
+                    let tier = if self.cache.peek(layer, eid).is_some() {
+                        0u8
+                    } else if self
+                        .ram_tier
+                        .as_ref()
+                        .is_some_and(|t2| t2.contains(ExpertKey::new(layer, eid)))
+                    {
+                        1u8
+                    } else {
+                        2u8
+                    };
+                    let idx = by_class[cls].len() as u32;
+                    by_class[cls].push((eid, tier, vec![assign]));
+                    eid_loc[eid_idx] = (cls as u16, idx);
+                } else {
+                    let (cls, idx) = eid_loc[eid_idx];
+                    by_class[cls as usize][idx as usize].2.push(assign);
+                }
+            }
+        }
+
+        let mut n_waves = 1usize;
+        let mut overflowing = false;
+        for (cls, entries) in by_class.iter().enumerate() {
+            if entries.len() > caps[cls] {
+                overflowing = true;
+                n_waves = n_waves.max(entries.len().div_ceil(caps[cls].max(1)));
+            }
+        }
+
+        if !overflowing {
+            let mut single = Vec::with_capacity(total);
+            for (t, r) in routes.iter().enumerate() {
+                for k in 0..top_k {
+                    single.push(ExpertAssignment {
+                        token: t as u32,
+                        expert: r.top_idx[k],
+                        weight: r.top_w[k],
+                    });
+                }
+            }
+            return vec![single];
+        }
+
+        for (cls, entries) in by_class.iter_mut().enumerate() {
+            if entries.len() > caps[cls] {
+                entries.sort_unstable_by_key(|&(eid, tier, _)| (tier, eid));
+            }
+        }
+
+        let mut waves: Vec<Vec<ExpertAssignment>> = (0..n_waves).map(|_| Vec::new()).collect();
+        for (cls, entries) in by_class.into_iter().enumerate() {
+            let cap = caps[cls].max(1);
+            for (wi, wave) in waves.iter_mut().enumerate() {
+                let start = wi * cap;
+                if start >= entries.len() {
+                    break;
+                }
+                let end = (start + cap).min(entries.len());
+                for (_, _, assigns) in &entries[start..end] {
+                    wave.extend_from_slice(assigns);
+                }
+            }
+        }
+        waves
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_grouped_assignments<'a>(
+        &mut self,
+        storage: &[ExpertSlotStorage],
+        weights: &'a WeightSource,
+        layer: usize,
+        en: &ExpertNames,
+        assignments: &[ExpertAssignment],
+        routes: &[Qwen4RouteOut],
+        top_k: usize,
+        used_rank_mask: &mut [u16; Q4P_BIG_MAX_B],
+    ) -> Result<PrefillExpertPlan<'a>, String> {
+        self.assignments_buf.clear();
+        self.assignments_buf.extend_from_slice(assignments);
+        self.plan_grouped_inner(storage, weights, layer, en, routes, top_k, used_rank_mask)
+    }
+
     pub(crate) fn plan_grouped_batch<'a>(
         &mut self,
         storage: &[ExpertSlotStorage],
@@ -1153,7 +1274,21 @@ impl HexagonCacheEngine {
                 });
             }
         }
+        let mut used_rank_mask = [0u16; Q4P_BIG_MAX_B];
+        self.plan_grouped_inner(storage, weights, layer, en, routes, top_k, &mut used_rank_mask)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn plan_grouped_inner<'a>(
+        &mut self,
+        storage: &[ExpertSlotStorage],
+        weights: &'a WeightSource,
+        layer: usize,
+        en: &ExpertNames,
+        routes: &[Qwen4RouteOut],
+        top_k: usize,
+        used_rank_mask: &mut [u16; Q4P_BIG_MAX_B],
+    ) -> Result<PrefillExpertPlan<'a>, String> {
         self.plan_grouped_with_retry(storage, layer)?;
 
         let stripe = en.stripe_spec();
@@ -1185,8 +1320,6 @@ impl HexagonCacheEngine {
         let mut miss_sync_lens = Vec::with_capacity(n_groups);
         let mut miss_jobs = Vec::with_capacity(n_groups);
 
-        let mut used_rank_mask = [0u16; Q4P_BIG_MAX_B];
-
         for gi in 0..n_groups {
             let eg = self.grouped_plan.groups[gi];
             let slot = eg.slot;
@@ -1210,7 +1343,7 @@ impl HexagonCacheEngine {
                         let tok = toks[off + i] as usize;
                         grp.tok_idx[i] = tok as u8;
                         grp.tok_k[i] =
-                            resolve_tok_rank_k(routes, tok, eg.expert, top_k, &mut used_rank_mask);
+                            resolve_tok_rank_k(routes, tok, eg.expert, top_k, used_rank_mask);
                         grp.tok_w[i] = ws[off + i];
                     }
                     grp.n_toks = encode_group_n_toks(en, eg.expert, n as u32);

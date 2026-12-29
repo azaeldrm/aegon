@@ -112,13 +112,18 @@ pub fn ram_tier_backend_from_env() -> RamTierBackend {
     parse_ram_tier_backend(raw.as_deref())
 }
 
-pub fn parse_ram_tier_chunk_bytes(raw: Option<&str>) -> usize {
+pub fn parse_ram_tier_chunk_bytes_for_classes(raw: Option<&str>, num_classes: usize) -> usize {
+    let default_bytes = if num_classes > 2 {
+        DEFAULT_T2_MULTI_CLASS_CHUNK_BYTES
+    } else {
+        DEFAULT_T2_CHUNK_BYTES
+    };
     let Some(v) = raw else {
-        return DEFAULT_T2_CHUNK_BYTES;
+        return default_bytes;
     };
     let t = v.trim();
     if t.is_empty() {
-        return DEFAULT_T2_CHUNK_BYTES;
+        return default_bytes;
     }
     if let Ok(mb) = t.parse::<usize>()
         && mb > 0
@@ -130,14 +135,22 @@ pub fn parse_ram_tier_chunk_bytes(raw: Option<&str>) -> usize {
     }
     eprintln!(
         "[aegon-t2] unrecognized AEGON_MOE_RAM_TIER_CHUNK_MB='{t}'; defaulting to {} MiB",
-        DEFAULT_T2_CHUNK_BYTES / (1024 * 1024)
+        default_bytes / (1024 * 1024)
     );
-    DEFAULT_T2_CHUNK_BYTES
+    default_bytes
+}
+
+pub fn ram_tier_chunk_bytes_from_env_for_classes(num_classes: usize) -> usize {
+    let raw = std::env::var("AEGON_MOE_RAM_TIER_CHUNK_MB").ok();
+    parse_ram_tier_chunk_bytes_for_classes(raw.as_deref(), num_classes)
+}
+
+pub fn parse_ram_tier_chunk_bytes(raw: Option<&str>) -> usize {
+    parse_ram_tier_chunk_bytes_for_classes(raw, 1)
 }
 
 pub fn ram_tier_chunk_bytes_from_env() -> usize {
-    let raw = std::env::var("AEGON_MOE_RAM_TIER_CHUNK_MB").ok();
-    parse_ram_tier_chunk_bytes(raw.as_deref())
+    ram_tier_chunk_bytes_from_env_for_classes(1)
 }
 
 pub fn parse_ram_tier_reserve_bytes(
@@ -298,11 +311,47 @@ pub fn ram_tier_mode_from_env() -> RamTierMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrewarmInsertOutcome {
+    Inserted,
+    AlreadyPresent,
+    CapReached,
+    MemoryPressure,
+    UnsupportedSize,
+}
+
+pub fn parse_prewarm_enabled(raw: Option<&str>) -> bool {
+    let Some(v) = raw else {
+        return true;
+    };
+    let t = v.trim();
+    if t.is_empty()
+        || t == "1"
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("on")
+    {
+        return true;
+    }
+    if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") {
+        return false;
+    }
+    eprintln!(
+        "[aegon-prewarm] unrecognized AEGON_MOE_PREWARM='{t}' (expected 0|1|true|false|on|off); defaulting to on"
+    );
+    true
+}
+
+pub fn prewarm_enabled_from_env() -> bool {
+    let raw = std::env::var("AEGON_MOE_PREWARM").ok();
+    parse_prewarm_enabled(raw.as_deref())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RamTierConfig {
     pub num_layers: usize,
     pub num_experts: usize,
     pub slot_stride: usize,
-    pub small_slot_stride: usize,
+    pub class_strides: [usize; MAX_T2_CLASSES],
+    pub num_classes: usize,
     pub max_bytes: u64,
     pub hard_max_bytes: u64,
     pub chunk_bytes: usize,
@@ -321,11 +370,14 @@ impl RamTierConfig {
         slot_stride: usize,
         max_bytes: u64,
     ) -> Self {
+        let mut class_strides = [0usize; MAX_T2_CLASSES];
+        class_strides[0] = slot_stride;
         Self {
             num_layers,
             num_experts,
             slot_stride,
-            small_slot_stride: 0,
+            class_strides,
+            num_classes: 1,
             max_bytes,
             hard_max_bytes: max_bytes,
             chunk_bytes: DEFAULT_T2_CHUNK_BYTES,
@@ -345,20 +397,73 @@ impl RamTierConfig {
         large_slot_stride: usize,
         max_bytes: u64,
     ) -> Self {
-        let small = if small_slot_stride > 0 && small_slot_stride < large_slot_stride {
-            small_slot_stride
+        let mut class_strides = [0usize; MAX_T2_CLASSES];
+        let num_classes = if small_slot_stride > 0 && small_slot_stride < large_slot_stride {
+            class_strides[0] = small_slot_stride;
+            class_strides[1] = large_slot_stride;
+            2
         } else {
-            0
+            class_strides[0] = large_slot_stride;
+            1
         };
         Self {
             num_layers,
             num_experts,
             slot_stride: large_slot_stride,
-            small_slot_stride: small,
+            class_strides,
+            num_classes,
             max_bytes,
             hard_max_bytes: max_bytes,
             chunk_bytes: DEFAULT_T2_CHUNK_BYTES,
             reserve_bytes: DEFAULT_T2_RESERVE_BYTES,
+            grow_hysteresis_bytes: DEFAULT_T2_HYSTERESIS_BYTES,
+            turn_headroom_margin_bytes: TURN_HEADROOM_MIN_BYTES,
+            pressure_check_interval_ms: DEFAULT_PRESSURE_CHECK_INTERVAL_MS,
+            adaptive_cap: false,
+            register_global: true,
+        }
+    }
+
+    pub fn new_multi_class(
+        num_layers: usize,
+        num_experts: usize,
+        strides: &[usize],
+        max_bytes: u64,
+    ) -> Self {
+        let mut uniq: Vec<usize> = strides.iter().copied().filter(|&s| s > 0).collect();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let mut class_strides = [0usize; MAX_T2_CLASSES];
+        let (num_classes, slot_stride) = if uniq.is_empty() {
+            (0, 0)
+        } else if uniq.len() <= MAX_T2_CLASSES {
+            for (i, &s) in uniq.iter().enumerate() {
+                class_strides[i] = s;
+            }
+            (uniq.len(), uniq[uniq.len() - 1])
+        } else {
+            let n = uniq.len();
+            for b in 0..MAX_T2_CLASSES {
+                let end = ((b + 1) * n) / MAX_T2_CLASSES;
+                class_strides[b] = uniq[end - 1];
+            }
+            (MAX_T2_CLASSES, uniq[n - 1])
+        };
+        let chunk_bytes = if num_classes > 2 {
+            DEFAULT_T2_MULTI_CLASS_CHUNK_BYTES
+        } else {
+            DEFAULT_T2_CHUNK_BYTES
+        };
+        Self {
+            num_layers,
+            num_experts,
+            slot_stride,
+            class_strides,
+            num_classes,
+            max_bytes,
+            hard_max_bytes: max_bytes,
+            chunk_bytes,
+            reserve_bytes: DEFAULT_MEM_MARGIN_BYTES.saturating_add(chunk_bytes as u64),
             grow_hysteresis_bytes: DEFAULT_T2_HYSTERESIS_BYTES,
             turn_headroom_margin_bytes: TURN_HEADROOM_MIN_BYTES,
             pressure_check_interval_ms: DEFAULT_PRESSURE_CHECK_INTERVAL_MS,

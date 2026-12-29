@@ -116,6 +116,24 @@ impl ExpertCachePolicy {
     }
 
     #[inline]
+    pub fn empty_slots(&self) -> Vec<(u8, usize)> {
+        match self {
+            Self::Single(c) => c.empty_slots(),
+            Self::TwoPool(tp) => tp.empty_slots(),
+            Self::MultiPool(mp) => mp.empty_slots(),
+        }
+    }
+
+    #[inline]
+    pub fn install_prewarmed_slot(&mut self, slot: usize, key: ExpertKey) -> bool {
+        match self {
+            Self::Single(c) => c.install_prewarmed_slot(slot, key),
+            Self::TwoPool(tp) => tp.install_prewarmed_slot(slot, key),
+            Self::MultiPool(mp) => mp.install_prewarmed_slot(slot, key),
+        }
+    }
+
+    #[inline]
     pub fn freq_estimate(&self, key: ExpertKey) -> u8 {
         match self {
             Self::Single(c) => c.freq_estimate(key),

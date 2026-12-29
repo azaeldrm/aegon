@@ -20,17 +20,17 @@ struct PageCacheBacking {
 
 struct AnonBacking {
     num_classes: usize,
-    class_strides: [usize; 2],
+    class_strides: [usize; MAX_T2_CLASSES],
     chunk_mmap_bytes: usize,
-    slots_per_chunk: [usize; 2],
+    slots_per_chunk: [usize; MAX_T2_CLASSES],
     max_slots_per_chunk: usize,
     max_chunks: usize,
     state: Mutex<RamTierState>,
 }
 
 enum TierBacking {
-    Anon(AnonBacking),
-    PageCache(PageCacheBacking),
+    Anon(Box<AnonBacking>),
+    PageCache(Box<PageCacheBacking>),
 }
 
 fn trim_target_pct(level: i32) -> u64 {
@@ -119,6 +119,23 @@ impl MoeRamTier {
         )
     }
 
+    pub fn from_env_multi_class(
+        num_layers: usize,
+        num_experts: usize,
+        slot_strides: &[usize],
+        experts_not_in_t1: &[usize],
+        direct_io_active: bool,
+    ) -> Option<Arc<Self>> {
+        Self::from_mode_multi_class(
+            num_layers,
+            num_experts,
+            slot_strides,
+            experts_not_in_t1,
+            direct_io_active,
+            ram_tier_mode_from_env(),
+        )
+    }
+
     pub fn from_env_page_cache(
         num_layers: usize,
         num_experts: usize,
@@ -189,6 +206,129 @@ impl MoeRamTier {
         }
     }
 
+    pub fn from_mode_multi_class(
+        num_layers: usize,
+        num_experts: usize,
+        slot_strides: &[usize],
+        experts_not_in_t1: &[usize],
+        direct_io_active: bool,
+        mode: RamTierMode,
+    ) -> Option<Arc<Self>> {
+        let mut pairs: Vec<(usize, usize)> = slot_strides
+            .iter()
+            .zip(experts_not_in_t1.iter())
+            .filter_map(|(&s, &n)| if s > 0 && n > 0 { Some((s, n)) } else { None })
+            .collect();
+        if pairs.is_empty() {
+            return None;
+        }
+        pairs.sort_unstable_by_key(|&(s, _)| s);
+        let mut active: Vec<(usize, usize)> = Vec::with_capacity(pairs.len());
+        for (s, n) in pairs {
+            if let Some(last) = active.last_mut()
+                && last.0 == s
+            {
+                last.1 = last.1.saturating_add(n);
+            } else {
+                active.push((s, n));
+            }
+        }
+        if active.len() > MAX_T2_CLASSES {
+            let n = active.len();
+            let mut collapsed: Vec<(usize, usize)> = Vec::with_capacity(MAX_T2_CLASSES);
+            let mut start = 0usize;
+            for b in 0..MAX_T2_CLASSES {
+                let end = ((b + 1) * n) / MAX_T2_CLASSES;
+                let max_stride = active[end - 1].0;
+                let count: usize = active[start..end].iter().map(|&(_, c)| c).sum();
+                collapsed.push((max_stride, count));
+                start = end;
+            }
+            active = collapsed;
+        }
+        let remaining_bytes = active.iter().fold(0u64, |acc, &(s, n)| {
+            acc.saturating_add((n as u64).saturating_mul(s as u64))
+        });
+        let max_bytes = match mode {
+            RamTierMode::Disabled => return None,
+            RamTierMode::Auto => {
+                if !direct_io_active {
+                    return None;
+                }
+                remaining_bytes
+            }
+            RamTierMode::FixedMb(mb) => {
+                let cap = (mb as u64).saturating_mul(1024 * 1024);
+                cap.min(remaining_bytes)
+            }
+        };
+        while active.len() > 1
+            && max_bytes < active.last().unwrap().0.next_multiple_of(4096) as u64
+        {
+            active.pop();
+        }
+        if active.is_empty() {
+            return None;
+        }
+        let mut max_bytes = max_bytes;
+        if active.len() > 2 {
+            let min_multi_bytes = (active.len() as u64).saturating_mul(MIN_T2_CHUNK_BYTES as u64);
+            if max_bytes < min_multi_bytes {
+                let max_stride = active.last().unwrap().0;
+                let total_count: usize = active
+                    .iter()
+                    .fold(0usize, |acc, &(_, c)| acc.saturating_add(c));
+                let collapsed_rem = (total_count as u64).saturating_mul(max_stride as u64);
+                max_bytes = match mode {
+                    RamTierMode::Disabled => return None,
+                    RamTierMode::Auto => collapsed_rem,
+                    RamTierMode::FixedMb(mb) => (mb as u64)
+                        .saturating_mul(1024 * 1024)
+                        .min(collapsed_rem),
+                };
+                active = vec![(max_stride, total_count)];
+            }
+        }
+        if active.len() == 1 {
+            let (s0, r0) = active[0];
+            let rem = (r0 as u64).saturating_mul(s0 as u64);
+            let eff_max = max_bytes.min(rem);
+            if eff_max < s0 as u64 {
+                return None;
+            }
+            let mut cfg = RamTierConfig::new(num_layers, num_experts, s0, eff_max);
+            cfg.hard_max_bytes = rem;
+            cfg.adaptive_cap = matches!(mode, RamTierMode::Auto);
+            cfg.chunk_bytes = ram_tier_chunk_bytes_from_env_for_classes(1);
+            if (cfg.chunk_bytes as u64) > eff_max {
+                cfg.chunk_bytes = eff_max as usize;
+            }
+            cfg.reserve_bytes = ram_tier_reserve_bytes_from_env(cfg.chunk_bytes as u64);
+            cfg.turn_headroom_margin_bytes = mem_margin_bytes();
+            return Some(Self::new(cfg));
+        }
+        let max_s_aligned = active.last().unwrap().0.next_multiple_of(4096) as u64;
+        let active_strides: Vec<usize> = active.iter().map(|&(s, _)| s).collect();
+        let active_rem = active.iter().fold(0u64, |acc, &(s, n)| {
+            acc.saturating_add((n as u64).saturating_mul(s as u64))
+        });
+        let eff_max = max_bytes.min(active_rem);
+        let mut cfg = RamTierConfig::new_multi_class(num_layers, num_experts, &active_strides, eff_max);
+        cfg.hard_max_bytes = active_rem;
+        cfg.adaptive_cap = matches!(mode, RamTierMode::Auto);
+        cfg.chunk_bytes = ram_tier_chunk_bytes_from_env_for_classes(active.len());
+        let min_chunks = active.len() as u64;
+        if eff_max >= min_chunks * max_s_aligned && eff_max / (cfg.chunk_bytes as u64) < min_chunks
+        {
+            cfg.chunk_bytes = ((eff_max / min_chunks) as usize).max(max_s_aligned as usize);
+        } else if (cfg.chunk_bytes as u64) > eff_max {
+            cfg.chunk_bytes = eff_max as usize;
+        }
+        cfg.reserve_bytes = ram_tier_reserve_bytes_from_env(cfg.chunk_bytes as u64);
+        cfg.turn_headroom_margin_bytes = mem_margin_bytes();
+        Some(Self::new(cfg))
+    }
+
     pub fn from_mode_two_class(
         num_layers: usize,
         num_experts: usize,
@@ -200,56 +340,23 @@ impl MoeRamTier {
         let [s0, s1] = slot_strides;
         let [r0, r1] = experts_not_in_t1;
         if s0 == 0 || s1 == 0 || s0 >= s1 {
-            return Self::from_mode(
+            return Self::from_mode_multi_class(
                 num_layers,
                 num_experts,
-                s0.max(s1),
-                r0.saturating_add(r1),
+                &[s0.max(s1)],
+                &[r0.saturating_add(r1)],
                 direct_io_active,
                 mode,
             );
         }
-        if r0 == 0 && r1 == 0 {
-            return None;
-        }
-        if r0 == 0 {
-            return Self::from_mode(num_layers, num_experts, s1, r1, direct_io_active, mode);
-        }
-        if r1 == 0 {
-            return Self::from_mode(num_layers, num_experts, s0, r0, direct_io_active, mode);
-        }
-        let remaining_bytes = (r0 as u64)
-            .saturating_mul(s0 as u64)
-            .saturating_add((r1 as u64).saturating_mul(s1 as u64));
-        let max_bytes = match mode {
-            RamTierMode::Disabled => return None,
-            RamTierMode::Auto => {
-                if !direct_io_active {
-                    return None;
-                }
-                remaining_bytes
-            }
-            RamTierMode::FixedMb(mb) => {
-                let cap = (mb as u64).saturating_mul(1024 * 1024);
-                cap.min(remaining_bytes)
-            }
-        };
-        let s1_aligned = s1.next_multiple_of(4096) as u64;
-        if max_bytes < s1_aligned {
-            return Self::from_mode(num_layers, num_experts, s0, r0, direct_io_active, mode);
-        }
-        let mut cfg = RamTierConfig::new_two_class(num_layers, num_experts, s0, s1, max_bytes);
-        cfg.hard_max_bytes = remaining_bytes;
-        cfg.adaptive_cap = matches!(mode, RamTierMode::Auto);
-        cfg.chunk_bytes = ram_tier_chunk_bytes_from_env();
-        if max_bytes >= 2 * s1_aligned && max_bytes / (cfg.chunk_bytes as u64) < 2 {
-            cfg.chunk_bytes = ((max_bytes / 2) as usize).max(s1_aligned as usize);
-        } else if (cfg.chunk_bytes as u64) > max_bytes {
-            cfg.chunk_bytes = max_bytes as usize;
-        }
-        cfg.reserve_bytes = ram_tier_reserve_bytes_from_env(cfg.chunk_bytes as u64);
-        cfg.turn_headroom_margin_bytes = mem_margin_bytes();
-        Some(Self::new(cfg))
+        Self::from_mode_multi_class(
+            num_layers,
+            num_experts,
+            &slot_strides,
+            &experts_not_in_t1,
+            direct_io_active,
+            mode,
+        )
     }
 
     pub fn from_mode(
@@ -260,36 +367,14 @@ impl MoeRamTier {
         direct_io_active: bool,
         mode: RamTierMode,
     ) -> Option<Arc<Self>> {
-        if slot_stride == 0 || experts_not_in_t1 == 0 {
-            return None;
-        }
-        let remaining_bytes = (experts_not_in_t1 as u64).saturating_mul(slot_stride as u64);
-        let max_bytes = match mode {
-            RamTierMode::Disabled => return None,
-            RamTierMode::Auto => {
-                if !direct_io_active {
-                    return None;
-                }
-                remaining_bytes
-            }
-            RamTierMode::FixedMb(mb) => {
-                let cap = (mb as u64).saturating_mul(1024 * 1024);
-                cap.min(remaining_bytes)
-            }
-        };
-        if max_bytes < slot_stride as u64 {
-            return None;
-        }
-        let mut cfg = RamTierConfig::new(num_layers, num_experts, slot_stride, max_bytes);
-        cfg.hard_max_bytes = remaining_bytes;
-        cfg.adaptive_cap = matches!(mode, RamTierMode::Auto);
-        cfg.chunk_bytes = ram_tier_chunk_bytes_from_env();
-        if (cfg.chunk_bytes as u64) > max_bytes {
-            cfg.chunk_bytes = max_bytes as usize;
-        }
-        cfg.reserve_bytes = ram_tier_reserve_bytes_from_env(cfg.chunk_bytes as u64);
-        cfg.turn_headroom_margin_bytes = mem_margin_bytes();
-        Some(Self::new(cfg))
+        Self::from_mode_multi_class(
+            num_layers,
+            num_experts,
+            &[slot_stride],
+            &[experts_not_in_t1],
+            direct_io_active,
+            mode,
+        )
     }
 
     pub fn new(cfg: RamTierConfig) -> Arc<Self> {
@@ -339,11 +424,11 @@ impl MoeRamTier {
             mem_reader,
             created_at: Instant::now(),
             last_check_ms: AtomicU64::new(0),
-            backing: TierBacking::PageCache(PageCacheBacking {
+            backing: TierBacking::PageCache(Box::new(PageCacheBacking {
                 file,
                 locations: spec.locations,
                 state: Mutex::new(PageCacheState::new(total)),
-            }),
+            })),
         });
         if cfg.register_global {
             register_tier(&tier);
@@ -361,49 +446,62 @@ impl MoeRamTier {
         } else {
             cfg.max_bytes
         };
-        let two_class = cfg.small_slot_stride > 0 && cfg.small_slot_stride < cfg.slot_stride;
-        let (num_classes, class_strides, chunk_mmap_bytes, slots_per_chunk, max_chunks) =
-            if two_class {
-                let s0 = cfg.small_slot_stride;
-                let s1 = cfg.slot_stride;
-                let s1_aligned = s1.next_multiple_of(4096);
-                let target = cfg.chunk_bytes.max(s1_aligned);
-                let cap_usize = hard_max_bytes.min(usize::MAX as u64) as usize;
-                let chunk_mmap_bytes = if cap_usize >= s1_aligned {
-                    (target.min(cap_usize) & !4095).max(s1_aligned)
-                } else {
-                    s1_aligned
-                };
-                let spc0 = (chunk_mmap_bytes / s0).max(1);
-                let spc1 = (chunk_mmap_bytes / s1).max(1);
-                let max_chunks = if hard_max_bytes < chunk_mmap_bytes as u64 {
-                    0
-                } else {
-                    (hard_max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
-                };
-                (2usize, [s0, s1], chunk_mmap_bytes, [spc0, spc1], max_chunks)
+        let mut active_strides: Vec<usize> = if cfg.num_classes == 0 {
+            vec![cfg.slot_stride]
+        } else {
+            cfg.class_strides[..cfg.num_classes.min(MAX_T2_CLASSES)]
+                .iter()
+                .copied()
+                .filter(|&s| s > 0)
+                .collect()
+        };
+        if active_strides.is_empty() {
+            active_strides.push(cfg.slot_stride);
+        }
+        active_strides.sort_unstable();
+        active_strides.dedup();
+        let num_classes = active_strides.len();
+        let mut class_strides = [0usize; MAX_T2_CLASSES];
+        for (i, &s) in active_strides.iter().enumerate() {
+            class_strides[i] = s;
+        }
+        let mut slots_per_chunk = [0usize; MAX_T2_CLASSES];
+        let (chunk_mmap_bytes, max_chunks) = if num_classes >= 2 {
+            let max_stride = class_strides[num_classes - 1];
+            let max_s_aligned = max_stride.next_multiple_of(4096);
+            let target = cfg.chunk_bytes.max(max_s_aligned);
+            let cap_usize = hard_max_bytes.min(usize::MAX as u64) as usize;
+            let chunk_mmap_bytes = if cap_usize >= max_s_aligned {
+                (target.min(cap_usize) & !4095).max(max_s_aligned)
             } else {
-                let target_chunk = cfg.chunk_bytes.max(cfg.slot_stride);
-                let max_chunk_by_cap =
-                    (hard_max_bytes.min(usize::MAX as u64) as usize).max(cfg.slot_stride);
-                let eff_chunk_target = target_chunk.min(max_chunk_by_cap);
-                let spc = (eff_chunk_target / cfg.slot_stride).max(1);
-                let raw_chunk_bytes = spc.saturating_mul(cfg.slot_stride);
-                let chunk_mmap_bytes = raw_chunk_bytes.next_multiple_of(4096);
-                let max_chunks = if hard_max_bytes < chunk_mmap_bytes as u64 {
-                    0
-                } else {
-                    (hard_max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
-                };
-                (
-                    1usize,
-                    [cfg.slot_stride, cfg.slot_stride],
-                    chunk_mmap_bytes,
-                    [spc, spc],
-                    max_chunks,
-                )
+                max_s_aligned
             };
-        let max_slots_per_chunk = slots_per_chunk[0].max(slots_per_chunk[1]);
+            for c in 0..num_classes {
+                slots_per_chunk[c] = (chunk_mmap_bytes / class_strides[c]).max(1);
+            }
+            let max_chunks = if hard_max_bytes < chunk_mmap_bytes as u64 {
+                0
+            } else {
+                (hard_max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
+            };
+            (chunk_mmap_bytes, max_chunks)
+        } else {
+            let s0 = class_strides[0];
+            let target_chunk = cfg.chunk_bytes.max(s0);
+            let max_chunk_by_cap = (hard_max_bytes.min(usize::MAX as u64) as usize).max(s0);
+            let eff_chunk_target = target_chunk.min(max_chunk_by_cap);
+            let spc = (eff_chunk_target / s0).max(1);
+            let raw_chunk_bytes = spc.saturating_mul(s0);
+            let chunk_mmap_bytes = raw_chunk_bytes.next_multiple_of(4096);
+            let max_chunks = if hard_max_bytes < chunk_mmap_bytes as u64 {
+                0
+            } else {
+                (hard_max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
+            };
+            slots_per_chunk[0] = spc;
+            (chunk_mmap_bytes, max_chunks)
+        };
+        let max_slots_per_chunk = slots_per_chunk[0];
         let align_down = |v: u64| {
             let c = chunk_mmap_bytes as u64;
             v.checked_div(c).map_or(0, |n| n * c)
@@ -428,7 +526,7 @@ impl MoeRamTier {
             mem_reader,
             created_at: Instant::now(),
             last_check_ms: AtomicU64::new(0),
-            backing: TierBacking::Anon(AnonBacking {
+            backing: TierBacking::Anon(Box::new(AnonBacking {
                 num_classes,
                 class_strides,
                 chunk_mmap_bytes,
@@ -441,7 +539,7 @@ impl MoeRamTier {
                     max_chunks,
                     max_slots_per_chunk,
                 )),
-            }),
+            })),
         });
         if cfg.register_global {
             register_tier(&tier);
@@ -468,9 +566,25 @@ impl MoeRamTier {
     }
 
     #[inline]
+    pub fn num_classes(&self) -> usize {
+        match &self.backing {
+            TierBacking::Anon(a) => a.num_classes,
+            TierBacking::PageCache(_) => 1,
+        }
+    }
+
+    #[inline]
     pub fn is_two_class(&self) -> bool {
         match &self.backing {
             TierBacking::Anon(a) => a.num_classes == 2,
+            TierBacking::PageCache(_) => false,
+        }
+    }
+
+    #[inline]
+    pub fn is_multi_class(&self) -> bool {
+        match &self.backing {
+            TierBacking::Anon(a) => a.num_classes >= 2,
             TierBacking::PageCache(_) => false,
         }
     }
@@ -483,8 +597,22 @@ impl MoeRamTier {
     #[inline]
     pub fn class_strides(&self) -> [usize; 2] {
         match &self.backing {
-            TierBacking::Anon(a) => a.class_strides,
+            TierBacking::Anon(a) => {
+                if a.num_classes >= 2 {
+                    [a.class_strides[0], a.class_strides[1]]
+                } else {
+                    [a.class_strides[0], a.class_strides[0]]
+                }
+            }
             TierBacking::PageCache(_) => [self.cfg.slot_stride, self.cfg.slot_stride],
+        }
+    }
+
+    #[inline]
+    pub fn multi_class_strides(&self) -> Vec<usize> {
+        match &self.backing {
+            TierBacking::Anon(a) => a.class_strides[..a.num_classes].to_vec(),
+            TierBacking::PageCache(_) => vec![self.cfg.slot_stride],
         }
     }
 
@@ -508,10 +636,10 @@ impl MoeRamTier {
     pub fn slots_per_chunk_for_class(&self, cls: usize) -> usize {
         match &self.backing {
             TierBacking::Anon(a) => {
-                if cls == 0 {
-                    a.slots_per_chunk[0]
+                if cls < a.num_classes {
+                    a.slots_per_chunk[cls]
                 } else {
-                    a.slots_per_chunk[1]
+                    0
                 }
             }
             TierBacking::PageCache(_) => 0,
@@ -534,6 +662,11 @@ impl MoeRamTier {
     #[inline]
     pub fn effective_max_bytes(&self) -> u64 {
         self.effective_max_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn cap_shrinks(&self) -> u64 {
+        self.cap_shrinks.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -587,8 +720,21 @@ impl MoeRamTier {
 
     pub fn chunks_resident_by_class(&self) -> [usize; 2] {
         match &self.backing {
-            TierBacking::Anon(a) => a.state.lock().unwrap().chunks_by_class,
+            TierBacking::Anon(a) => {
+                let st = a.state.lock().unwrap();
+                [st.chunks_by_class[0], st.chunks_by_class[1]]
+            }
             TierBacking::PageCache(_) => [0, 0],
+        }
+    }
+
+    pub fn chunks_resident_all_classes(&self) -> Vec<usize> {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let st = a.state.lock().unwrap();
+                st.chunks_by_class[..a.num_classes].to_vec()
+            }
+            TierBacking::PageCache(_) => Vec::new(),
         }
     }
 
@@ -650,7 +796,8 @@ impl MoeRamTier {
                     slot_idx,
                     key.layer as usize,
                     a.max_slots_per_chunk,
-                    a.slots_per_chunk,
+                    a.num_classes,
+                    &a.slots_per_chunk,
                 )
             }
             TierBacking::PageCache(pc) => {
@@ -686,7 +833,8 @@ impl MoeRamTier {
                     slot_idx,
                     key.layer as usize,
                     a.max_slots_per_chunk,
-                    a.slots_per_chunk,
+                    a.num_classes,
+                    &a.slots_per_chunk,
                 );
                 true
             }
@@ -821,7 +969,7 @@ impl MoeRamTier {
                     st.misses += 1;
                     return None;
                 }
-                let src = st.slot_ptr(slot_idx, a.max_slots_per_chunk, a.class_strides);
+                let src = st.slot_ptr(slot_idx, a.max_slots_per_chunk, &a.class_strides);
                 // SAFETY: `src` points to `payload_len` valid bytes in a resident chunk and `dst` is non-overlapping.
                 unsafe { ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), payload_len) };
 
@@ -938,10 +1086,10 @@ impl MoeRamTier {
                     &self.cfg,
                     effective_max_bytes,
                     a.num_classes,
-                    a.class_strides,
+                    &a.class_strides,
                     a.chunk_mmap_bytes,
                     a.max_slots_per_chunk,
-                    a.slots_per_chunk,
+                    &a.slots_per_chunk,
                     self.mem_reader.as_ref(),
                     key,
                     src,
@@ -950,6 +1098,160 @@ impl MoeRamTier {
             }
             TierBacking::PageCache(pc) => self.demote_page_cache(pc, key, freq),
         }
+    }
+
+    pub fn check_prewarm_headroom(&self, next_bytes: usize) -> PrewarmInsertOutcome {
+        let effective_max_bytes = self.effective_max_bytes.load(Ordering::Acquire);
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let Some(cls) = class_for_len(next_bytes, a.num_classes, &a.class_strides) else {
+                    return PrewarmInsertOutcome::UnsupportedSize;
+                };
+                if effective_max_bytes == 0 {
+                    return PrewarmInsertOutcome::CapReached;
+                }
+                let needs_grow = {
+                    let st = a.state.lock().unwrap();
+                    if st.bytes_resident > effective_max_bytes {
+                        return PrewarmInsertOutcome::CapReached;
+                    }
+                    let has_room = st.has_free_slot(cls)
+                        || (a.num_classes > 1 && st.has_empty_chunk_other_than(cls));
+                    if has_room {
+                        false
+                    } else {
+                        if st.bytes_resident.saturating_add(a.chunk_mmap_bytes as u64)
+                            > effective_max_bytes
+                            || st.chunks_resident >= a.max_chunks
+                        {
+                            return PrewarmInsertOutcome::CapReached;
+                        }
+                        true
+                    }
+                };
+                if let Some((_, mem_avail)) = (self.mem_reader)() {
+                    let needed = if needs_grow {
+                        self.cfg
+                            .reserve_bytes
+                            .saturating_add(a.chunk_mmap_bytes as u64)
+                    } else {
+                        self.cfg.reserve_bytes
+                    };
+                    if mem_avail < needed {
+                        return PrewarmInsertOutcome::MemoryPressure;
+                    }
+                }
+                PrewarmInsertOutcome::Inserted
+            }
+            TierBacking::PageCache(pc) => {
+                if next_bytes == 0 {
+                    return PrewarmInsertOutcome::UnsupportedSize;
+                }
+                if effective_max_bytes == 0 {
+                    return PrewarmInsertOutcome::CapReached;
+                }
+                if let Some((_, mem_avail)) = (self.mem_reader)()
+                    && mem_avail < self.cfg.reserve_bytes
+                {
+                    return PrewarmInsertOutcome::MemoryPressure;
+                }
+                let padded = next_bytes.next_multiple_of(4096) as u64;
+                let st = pc.state.lock().unwrap();
+                if st.bytes_resident.saturating_add(padded) > effective_max_bytes {
+                    PrewarmInsertOutcome::CapReached
+                } else {
+                    PrewarmInsertOutcome::Inserted
+                }
+            }
+        }
+    }
+
+    pub fn try_prewarm_insert_anon(&self, key: ExpertKey, src: &[u8]) -> PrewarmInsertOutcome {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let effective_max_bytes = self.effective_max_bytes.load(Ordering::Acquire);
+                let mut st = a.state.lock().unwrap();
+                st.try_prewarm_insert_locked(
+                    &self.cfg,
+                    effective_max_bytes,
+                    a.num_classes,
+                    &a.class_strides,
+                    a.chunk_mmap_bytes,
+                    a.max_slots_per_chunk,
+                    &a.slots_per_chunk,
+                    self.mem_reader.as_ref(),
+                    key,
+                    src,
+                )
+            }
+            TierBacking::PageCache(_) => PrewarmInsertOutcome::UnsupportedSize,
+        }
+    }
+
+    pub fn try_prewarm_page_cache(
+        &self,
+        key: ExpertKey,
+        scratch: &mut Vec<u8>,
+    ) -> PrewarmInsertOutcome {
+        let TierBacking::PageCache(pc) = &self.backing else {
+            return PrewarmInsertOutcome::UnsupportedSize;
+        };
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return PrewarmInsertOutcome::UnsupportedSize;
+        }
+        let idx = (key.layer as usize) * self.cfg.num_experts + (key.expert as usize);
+        let loc = pc.locations[idx];
+        let payload_len = loc.payload_len as usize;
+        let padded_len = loc.padded_len as u64;
+        if payload_len == 0 || padded_len == 0 {
+            return PrewarmInsertOutcome::UnsupportedSize;
+        }
+        {
+            let mut st = pc.state.lock().unwrap();
+            if st.nodes[idx].present {
+                if pc.file.is_resident(loc.file_offset, payload_len) {
+                    return PrewarmInsertOutcome::AlreadyPresent;
+                }
+                st.remove_present(idx, padded_len);
+                st.kernel_reclaimed += 1;
+            }
+            let cap = self.effective_max_bytes.load(Ordering::Acquire);
+            if cap == 0 || st.bytes_resident.saturating_add(padded_len) > cap {
+                return PrewarmInsertOutcome::CapReached;
+            }
+        }
+        if let Some((_, mem_avail)) = (self.mem_reader)()
+            && mem_avail < self.cfg.reserve_bytes
+        {
+            return PrewarmInsertOutcome::MemoryPressure;
+        }
+        scratch.resize(payload_len, 0u8);
+        if let Err(e) = pc.file.read_into(loc.file_offset, &mut scratch[..payload_len]) {
+            return if e.kind() == io::ErrorKind::OutOfMemory {
+                PrewarmInsertOutcome::MemoryPressure
+            } else {
+                PrewarmInsertOutcome::UnsupportedSize
+            };
+        }
+        let mut st = pc.state.lock().unwrap();
+        if st.nodes[idx].present {
+            return PrewarmInsertOutcome::AlreadyPresent;
+        }
+        let cap = self.effective_max_bytes.load(Ordering::Acquire);
+        if cap == 0 || st.bytes_resident.saturating_add(padded_len) > cap {
+            drop(st);
+            pc.file.advise_dontneed(loc.file_offset, loc.padded_len as usize);
+            return PrewarmInsertOutcome::CapReached;
+        }
+        st.nodes[idx].freq = 0;
+        st.push_back(idx);
+        st.bytes_resident = st.bytes_resident.saturating_add(padded_len);
+        if st.bytes_resident > st.peak_bytes_resident {
+            st.peak_bytes_resident = st.bytes_resident;
+        }
+        PrewarmInsertOutcome::Inserted
     }
 
     pub fn swap_or_demote(
@@ -978,14 +1280,14 @@ impl MoeRamTier {
                         let old_in_range = (old_key.layer as usize) < self.cfg.num_layers
                             && (old_key.expert as usize) < self.cfg.num_experts;
                         let old_cls_opt = if old_in_range && old_len > 0 {
-                            class_for_len(old_len, a.num_classes, a.class_strides)
+                            class_for_len(old_len, a.num_classes, &a.class_strides)
                         } else {
                             None
                         };
 
                         if old_cls_opt == Some(stored_cls) {
                             let t2_ptr =
-                                st.slot_ptr(slot_idx, a.max_slots_per_chunk, a.class_strides);
+                                st.slot_ptr(slot_idx, a.max_slots_per_chunk, &a.class_strides);
                             let common = old_len.min(stored_len);
                             let mut tmp = [0u8; 4096];
                             let mut off = 0usize;
@@ -1053,9 +1355,9 @@ impl MoeRamTier {
                             }
                             if let Some(dst_slot) = st.pop_free(old_cls) {
                                 let dst_ptr =
-                                    st.slot_ptr(dst_slot, a.max_slots_per_chunk, a.class_strides);
+                                    st.slot_ptr(dst_slot, a.max_slots_per_chunk, &a.class_strides);
                                 let src_ptr =
-                                    st.slot_ptr(slot_idx, a.max_slots_per_chunk, a.class_strides);
+                                    st.slot_ptr(slot_idx, a.max_slots_per_chunk, &a.class_strides);
                                 // SAFETY: `dst_ptr`, `src_ptr`, and `t1_slot_buf` are disjoint valid buffers.
                                 unsafe {
                                     ptr::copy_nonoverlapping(t1_slot_buf.as_ptr(), dst_ptr, old_len);
@@ -1087,7 +1389,7 @@ impl MoeRamTier {
                             }
                             let old_bytes = t1_slot_buf[..old_len].to_vec();
                             let src_ptr =
-                                st.slot_ptr(slot_idx, a.max_slots_per_chunk, a.class_strides);
+                                st.slot_ptr(slot_idx, a.max_slots_per_chunk, &a.class_strides);
                             // SAFETY: `src_ptr` holds `stored_len` bytes and `t1_slot_buf` fits `stored_len`.
                             unsafe {
                                 ptr::copy_nonoverlapping(
@@ -1104,10 +1406,10 @@ impl MoeRamTier {
                                 &self.cfg,
                                 effective_max_bytes,
                                 a.num_classes,
-                                a.class_strides,
+                                &a.class_strides,
                                 a.chunk_mmap_bytes,
                                 a.max_slots_per_chunk,
-                                a.slots_per_chunk,
+                                &a.slots_per_chunk,
                                 self.mem_reader.as_ref(),
                                 old_key,
                                 &old_bytes,
@@ -1117,7 +1419,7 @@ impl MoeRamTier {
                             return true;
                         } else {
                             let src_ptr =
-                                st.slot_ptr(slot_idx, a.max_slots_per_chunk, a.class_strides);
+                                st.slot_ptr(slot_idx, a.max_slots_per_chunk, &a.class_strides);
                             // SAFETY: `src_ptr` holds `stored_len` bytes and `t1_slot_buf` fits `stored_len`.
                             unsafe {
                                 ptr::copy_nonoverlapping(
@@ -1141,10 +1443,10 @@ impl MoeRamTier {
                         &self.cfg,
                         effective_max_bytes,
                         a.num_classes,
-                        a.class_strides,
+                        &a.class_strides,
                         a.chunk_mmap_bytes,
                         a.max_slots_per_chunk,
-                        a.slots_per_chunk,
+                        &a.slots_per_chunk,
                         self.mem_reader.as_ref(),
                         old_key,
                         &t1_slot_buf[..old_len],
@@ -1373,7 +1675,7 @@ impl MoeRamTier {
                     let b = st.free_chunk(
                         c_idx,
                         a.max_slots_per_chunk,
-                        a.slots_per_chunk,
+                        &a.slots_per_chunk,
                         is_trim,
                     );
                     if b == 0 {
@@ -1442,7 +1744,7 @@ impl MoeRamTier {
         match &self.backing {
             TierBacking::Anon(a) => {
                 let mut st = a.state.lock().unwrap();
-                st.trim_all(a.max_slots_per_chunk, a.slots_per_chunk)
+                st.trim_all(a.max_slots_per_chunk, &a.slots_per_chunk)
             }
             TierBacking::PageCache(pc) => {
                 let freed = {
@@ -1489,7 +1791,10 @@ impl MoeRamTier {
                     chunks_freed_trim: st.chunks_freed_trim,
                     bytes_freed_pressure: st.bytes_freed_pressure,
                     bytes_freed_trim: st.bytes_freed_trim,
-                    slots_occupied: (st.lru[0].len + st.lru[1].len) as u64,
+                    slots_occupied: st.lru[..a.num_classes]
+                        .iter()
+                        .map(|l| l.len as u64)
+                        .sum(),
                     is_page_cache: false,
                 }
             }
@@ -1539,7 +1844,7 @@ impl Drop for MoeRamTier {
         match &self.backing {
             TierBacking::Anon(a) => {
                 if let Ok(mut st) = a.state.lock() {
-                    let _ = st.trim_all(a.max_slots_per_chunk, a.slots_per_chunk);
+                    let _ = st.trim_all(a.max_slots_per_chunk, &a.slots_per_chunk);
                 }
             }
             TierBacking::PageCache(pc) => {
