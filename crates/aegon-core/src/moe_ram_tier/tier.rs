@@ -537,6 +537,11 @@ impl MoeRamTier {
     }
 
     #[inline]
+    pub fn cap_shrinks(&self) -> u64 {
+        self.cap_shrinks.load(Ordering::Relaxed)
+    }
+
+    #[inline]
     pub fn effective_max_chunks(&self) -> usize {
         match &self.backing {
             TierBacking::Anon(a) => {
@@ -950,6 +955,160 @@ impl MoeRamTier {
             }
             TierBacking::PageCache(pc) => self.demote_page_cache(pc, key, freq),
         }
+    }
+
+    pub fn check_prewarm_headroom(&self, next_bytes: usize) -> PrewarmInsertOutcome {
+        let effective_max_bytes = self.effective_max_bytes.load(Ordering::Acquire);
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let Some(cls) = class_for_len(next_bytes, a.num_classes, a.class_strides) else {
+                    return PrewarmInsertOutcome::UnsupportedSize;
+                };
+                if effective_max_bytes == 0 {
+                    return PrewarmInsertOutcome::CapReached;
+                }
+                let needs_grow = {
+                    let st = a.state.lock().unwrap();
+                    if st.bytes_resident > effective_max_bytes {
+                        return PrewarmInsertOutcome::CapReached;
+                    }
+                    let has_room = st.has_free_slot(cls)
+                        || (a.num_classes == 2 && st.has_empty_chunk(1 - cls));
+                    if has_room {
+                        false
+                    } else {
+                        if st.bytes_resident.saturating_add(a.chunk_mmap_bytes as u64)
+                            > effective_max_bytes
+                            || st.chunks_resident >= a.max_chunks
+                        {
+                            return PrewarmInsertOutcome::CapReached;
+                        }
+                        true
+                    }
+                };
+                if let Some((_, mem_avail)) = (self.mem_reader)() {
+                    let needed = if needs_grow {
+                        self.cfg
+                            .reserve_bytes
+                            .saturating_add(a.chunk_mmap_bytes as u64)
+                    } else {
+                        self.cfg.reserve_bytes
+                    };
+                    if mem_avail < needed {
+                        return PrewarmInsertOutcome::MemoryPressure;
+                    }
+                }
+                PrewarmInsertOutcome::Inserted
+            }
+            TierBacking::PageCache(pc) => {
+                if next_bytes == 0 {
+                    return PrewarmInsertOutcome::UnsupportedSize;
+                }
+                if effective_max_bytes == 0 {
+                    return PrewarmInsertOutcome::CapReached;
+                }
+                if let Some((_, mem_avail)) = (self.mem_reader)()
+                    && mem_avail < self.cfg.reserve_bytes
+                {
+                    return PrewarmInsertOutcome::MemoryPressure;
+                }
+                let padded = next_bytes.next_multiple_of(4096) as u64;
+                let st = pc.state.lock().unwrap();
+                if st.bytes_resident.saturating_add(padded) > effective_max_bytes {
+                    PrewarmInsertOutcome::CapReached
+                } else {
+                    PrewarmInsertOutcome::Inserted
+                }
+            }
+        }
+    }
+
+    pub fn try_prewarm_insert_anon(&self, key: ExpertKey, src: &[u8]) -> PrewarmInsertOutcome {
+        match &self.backing {
+            TierBacking::Anon(a) => {
+                let effective_max_bytes = self.effective_max_bytes.load(Ordering::Acquire);
+                let mut st = a.state.lock().unwrap();
+                st.try_prewarm_insert_locked(
+                    &self.cfg,
+                    effective_max_bytes,
+                    a.num_classes,
+                    a.class_strides,
+                    a.chunk_mmap_bytes,
+                    a.max_slots_per_chunk,
+                    a.slots_per_chunk,
+                    self.mem_reader.as_ref(),
+                    key,
+                    src,
+                )
+            }
+            TierBacking::PageCache(_) => PrewarmInsertOutcome::UnsupportedSize,
+        }
+    }
+
+    pub fn try_prewarm_page_cache(
+        &self,
+        key: ExpertKey,
+        scratch: &mut Vec<u8>,
+    ) -> PrewarmInsertOutcome {
+        let TierBacking::PageCache(pc) = &self.backing else {
+            return PrewarmInsertOutcome::UnsupportedSize;
+        };
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return PrewarmInsertOutcome::UnsupportedSize;
+        }
+        let idx = (key.layer as usize) * self.cfg.num_experts + (key.expert as usize);
+        let loc = pc.locations[idx];
+        let payload_len = loc.payload_len as usize;
+        let padded_len = loc.padded_len as u64;
+        if payload_len == 0 || padded_len == 0 {
+            return PrewarmInsertOutcome::UnsupportedSize;
+        }
+        {
+            let mut st = pc.state.lock().unwrap();
+            if st.nodes[idx].present {
+                if pc.file.is_resident(loc.file_offset, payload_len) {
+                    return PrewarmInsertOutcome::AlreadyPresent;
+                }
+                st.remove_present(idx, padded_len);
+                st.kernel_reclaimed += 1;
+            }
+            let cap = self.effective_max_bytes.load(Ordering::Acquire);
+            if cap == 0 || st.bytes_resident.saturating_add(padded_len) > cap {
+                return PrewarmInsertOutcome::CapReached;
+            }
+        }
+        if let Some((_, mem_avail)) = (self.mem_reader)()
+            && mem_avail < self.cfg.reserve_bytes
+        {
+            return PrewarmInsertOutcome::MemoryPressure;
+        }
+        scratch.resize(payload_len, 0u8);
+        if let Err(e) = pc.file.read_into(loc.file_offset, &mut scratch[..payload_len]) {
+            return if e.kind() == io::ErrorKind::OutOfMemory {
+                PrewarmInsertOutcome::MemoryPressure
+            } else {
+                PrewarmInsertOutcome::UnsupportedSize
+            };
+        }
+        let mut st = pc.state.lock().unwrap();
+        if st.nodes[idx].present {
+            return PrewarmInsertOutcome::AlreadyPresent;
+        }
+        let cap = self.effective_max_bytes.load(Ordering::Acquire);
+        if cap == 0 || st.bytes_resident.saturating_add(padded_len) > cap {
+            drop(st);
+            pc.file.advise_dontneed(loc.file_offset, loc.padded_len as usize);
+            return PrewarmInsertOutcome::CapReached;
+        }
+        st.nodes[idx].freq = 0;
+        st.push_back(idx);
+        st.bytes_resident = st.bytes_resident.saturating_add(padded_len);
+        if st.bytes_resident > st.peak_bytes_resident {
+            st.peak_bytes_resident = st.bytes_resident;
+        }
+        PrewarmInsertOutcome::Inserted
     }
 
     pub fn swap_or_demote(

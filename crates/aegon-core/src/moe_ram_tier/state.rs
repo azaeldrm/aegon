@@ -314,6 +314,33 @@ impl RamTierState {
     }
 
     #[inline]
+    pub(super) fn push_back(&mut self, st: T2SlotState, cls: usize, idx: usize) {
+        let old_tail = self.list_mut(st, cls).tail;
+        let idx_u32 = idx as u32;
+        self.slots[idx].state = st;
+        self.slots[idx].class = cls as u8;
+        self.slots[idx].prev = old_tail;
+        self.slots[idx].next = NONE_IDX;
+        if old_tail != NONE_IDX {
+            self.slots[old_tail as usize].next = idx_u32;
+        } else {
+            self.list_mut(st, cls).head = idx_u32;
+        }
+        self.list_mut(st, cls).tail = idx_u32;
+        self.list_mut(st, cls).len += 1;
+    }
+
+    #[inline]
+    pub(super) fn has_free_slot(&self, cls: usize) -> bool {
+        self.free[cls].head != NONE_IDX
+    }
+
+    #[inline]
+    pub(super) fn has_empty_chunk(&self, cls: usize) -> bool {
+        self.find_empty_chunk(cls).is_some()
+    }
+
+    #[inline]
     pub(super) fn move_to_front_lru(&mut self, idx: usize) {
         let cls = self.slots[idx].class as usize;
         if self.lru[cls].head == idx as u32 {
@@ -766,6 +793,112 @@ impl RamTierState {
         self.demotions += 1;
         true
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_prewarm_insert_locked(
+        &mut self,
+        cfg: &RamTierConfig,
+        effective_max_bytes: u64,
+        num_classes: usize,
+        class_strides: [usize; 2],
+        chunk_mmap_bytes: usize,
+        max_slots_per_chunk: usize,
+        slots_per_chunk: [usize; 2],
+        mem_reader: &(dyn Fn() -> Option<(u64, u64)> + Send + Sync),
+        key: ExpertKey,
+        src: &[u8],
+    ) -> PrewarmInsertOutcome {
+        let Some(cls) = class_for_len(src.len(), num_classes, class_strides) else {
+            return PrewarmInsertOutcome::UnsupportedSize;
+        };
+        if (key.layer as usize) >= cfg.num_layers || (key.expert as usize) >= cfg.num_experts {
+            return PrewarmInsertOutcome::UnsupportedSize;
+        }
+        if self.key_index.get(key).is_some() {
+            return PrewarmInsertOutcome::AlreadyPresent;
+        }
+        if effective_max_bytes == 0 || self.bytes_resident > effective_max_bytes {
+            return PrewarmInsertOutcome::CapReached;
+        }
+        let sys_mem = mem_reader();
+        if let Some((_, mem_avail)) = sys_mem
+            && mem_avail < cfg.reserve_bytes
+        {
+            return PrewarmInsertOutcome::MemoryPressure;
+        }
+
+        let slot_idx = if let Some(s) = self.pop_free(cls) {
+            s
+        } else if num_classes == 2
+            && let Some(empty_c) = self.find_empty_chunk(1 - cls)
+        {
+            self.reassign_empty_chunk(empty_c, cls, max_slots_per_chunk, slots_per_chunk);
+            match self.pop_free(cls) {
+                Some(s) => s,
+                None => return PrewarmInsertOutcome::CapReached,
+            }
+        } else {
+            if self.bytes_resident.saturating_add(chunk_mmap_bytes as u64) > effective_max_bytes {
+                return PrewarmInsertOutcome::CapReached;
+            }
+            let Some(chunk_idx) = self.chunks.iter().position(|c| c.is_none()) else {
+                return PrewarmInsertOutcome::CapReached;
+            };
+            if let Some((_, mem_avail)) = sys_mem {
+                let needed = cfg.reserve_bytes.saturating_add(chunk_mmap_bytes as u64);
+                if mem_avail < needed {
+                    return PrewarmInsertOutcome::MemoryPressure;
+                }
+            }
+            let Some(ptr) = unix_anon::alloc_anon(chunk_mmap_bytes) else {
+                return PrewarmInsertOutcome::MemoryPressure;
+            };
+            self.touch_seq = self.touch_seq.wrapping_add(1);
+            let seq = self.touch_seq;
+            self.chunks[chunk_idx] = Some(AnonChunk {
+                ptr,
+                byte_len: chunk_mmap_bytes,
+                class: cls as u8,
+                occupied: 0,
+                protected: 0,
+                last_touch_seq: seq,
+            });
+            let base = chunk_idx * max_slots_per_chunk;
+            for local in (0..slots_per_chunk[cls]).rev() {
+                let s_idx = base + local;
+                self.slots[s_idx] = T2SlotNode::unmapped();
+                self.push_front(T2SlotState::Free, cls, s_idx);
+            }
+            self.chunks_by_class[cls] += 1;
+            self.chunks_resident += 1;
+            self.chunks_allocated += 1;
+            self.bytes_resident = self.bytes_resident.saturating_add(chunk_mmap_bytes as u64);
+            if self.bytes_resident > self.peak_bytes_resident {
+                self.peak_bytes_resident = self.bytes_resident;
+            }
+            match self.pop_free(cls) {
+                Some(s) => s,
+                None => return PrewarmInsertOutcome::CapReached,
+            }
+        };
+
+        let dst = self.slot_ptr(slot_idx, max_slots_per_chunk, class_strides);
+        // SAFETY: `dst` points to a free resident slot of at least `class_strides[cls] >= src.len()` bytes and `src` is disjoint.
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+        self.slots[slot_idx].key = key;
+        self.slots[slot_idx].payload_len = src.len() as u32;
+        self.slots[slot_idx].freq = 0;
+        self.key_index.insert(key, slot_idx);
+        self.push_back(T2SlotState::Occupied, cls, slot_idx);
+        if let Some(c) = self.chunks[slot_idx / max_slots_per_chunk].as_mut() {
+            if c.occupied == 0 {
+                self.touch_seq = self.touch_seq.wrapping_add(1);
+                c.last_touch_seq = self.touch_seq;
+            }
+            c.occupied += 1;
+        }
+        PrewarmInsertOutcome::Inserted
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -865,6 +998,22 @@ impl PageCacheState {
             self.lru.tail = idx_u32;
         }
         self.lru.head = idx_u32;
+        self.lru.len += 1;
+    }
+
+    #[inline]
+    pub(super) fn push_back(&mut self, idx: usize) {
+        let old_tail = self.lru.tail;
+        let idx_u32 = idx as u32;
+        self.nodes[idx].present = true;
+        self.nodes[idx].prev = old_tail;
+        self.nodes[idx].next = NONE_IDX;
+        if old_tail != NONE_IDX {
+            self.nodes[old_tail as usize].next = idx_u32;
+        } else {
+            self.lru.head = idx_u32;
+        }
+        self.lru.tail = idx_u32;
         self.lru.len += 1;
     }
 

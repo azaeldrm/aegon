@@ -444,6 +444,41 @@ impl ExpertCache {
         self.free.len
     }
 
+    pub fn empty_slots(&self) -> Vec<(u8, usize)> {
+        let mut out = Vec::with_capacity(self.free.len);
+        for (idx, s) in self.slots.iter().enumerate() {
+            if s.state == SlotState::Empty {
+                out.push((0, idx));
+            }
+        }
+        out
+    }
+
+    pub fn install_prewarmed_slot(&mut self, slot: usize, key: ExpertKey) -> bool {
+        if slot >= self.capacity
+            || (key.layer as usize) >= self.num_layers
+            || (key.expert as usize) >= self.num_experts
+        {
+            return false;
+        }
+        if self.slots[slot].state != SlotState::Empty {
+            return false;
+        }
+        if self.key_index.get(key).is_some() {
+            return false;
+        }
+        self.unlink(slot);
+        let s = &mut self.slots[slot];
+        s.key = key;
+        s.state = SlotState::Ready;
+        s.pin_epoch = 0;
+        s.prefetched_unused = false;
+        s.protected_for_layer = NONE_IDX;
+        self.key_index.insert(key, slot);
+        self.push_back(Segment::Probation, slot);
+        true
+    }
+
     #[inline]
     pub const fn inflight_prefetches(&self) -> usize {
         self.inflight_prefetches
@@ -1359,6 +1394,22 @@ impl ExpertCache {
             self.list_mut(seg).tail = idx_u32;
         }
         self.list_mut(seg).head = idx_u32;
+        self.list_mut(seg).len += 1;
+    }
+
+    #[inline]
+    fn push_back(&mut self, seg: Segment, idx: usize) {
+        let old_tail = self.list_mut(seg).tail;
+        let idx_u32 = idx as u32;
+        self.slots[idx].segment = seg;
+        self.slots[idx].prev = old_tail;
+        self.slots[idx].next = NONE_IDX;
+        if old_tail != NONE_IDX {
+            self.slots[old_tail as usize].next = idx_u32;
+        } else {
+            self.list_mut(seg).head = idx_u32;
+        }
+        self.list_mut(seg).tail = idx_u32;
         self.list_mut(seg).len += 1;
     }
 

@@ -56,18 +56,23 @@ const _: () = {
 
 mod options;
 mod page_cache;
+mod prewarm;
 mod state;
 mod tier;
 
 pub use options::{
-    MincoreProbeStatus, PageCacheEntryLoc, PageCacheSpec, RamTierBackend, RamTierConfig,
-    RamTierMode, RamTierStats, RebalanceOutcome, ScopedMincoreProbeOverride,
+    MincoreProbeStatus, PageCacheEntryLoc, PageCacheSpec, PrewarmInsertOutcome, RamTierBackend,
+    RamTierConfig, RamTierMode, RamTierStats, RebalanceOutcome, ScopedMincoreProbeOverride,
     ScopedRamTierBackendOverride, mincore_probe_override, page_cache_auto_budget_bytes,
-    parse_ram_tier_backend, parse_ram_tier_chunk_bytes, parse_ram_tier_mode,
-    parse_ram_tier_reserve_bytes, ram_tier_backend_from_env, ram_tier_chunk_bytes_from_env,
-    ram_tier_mode_from_env, ram_tier_reserve_bytes_from_env,
+    parse_prewarm_enabled, parse_ram_tier_backend, parse_ram_tier_chunk_bytes, parse_ram_tier_mode,
+    parse_ram_tier_reserve_bytes, prewarm_enabled_from_env, ram_tier_backend_from_env,
+    ram_tier_chunk_bytes_from_env, ram_tier_mode_from_env, ram_tier_reserve_bytes_from_env,
 };
 use page_cache::{unix_anon, unix_page_cache};
+pub use prewarm::{
+    OwnedPrewarmPauseGuard, PrewarmConfig, PrewarmEntry, PrewarmPauseGuard, PrewarmStats,
+    PrewarmStatus, PrewarmT1Bridge, PrewarmT1Completed, PrewarmT1Slot, RamTierPrewarmer,
+};
 use state::{PageCacheState, PcNode, RamTierState, SlotList, T2SlotState, class_for_len};
 pub use tier::{MoeRamTier, trim_all_ram_tiers};
 
