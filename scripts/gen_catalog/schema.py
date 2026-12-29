@@ -33,7 +33,7 @@ MAX_SAFE_INTEGER = 2**53 - 1
 MAX_INT32 = 2**31 - 1
 
 FAMILIES = ("gemma4", "qwen35", "qwen4", "lfm3", "minicpm5", "granite4", "dory2")
-QUANTS = ("q4", "q2_m")
+QUANTS = ("q4",)
 TIERS = ("S", "M", "L")
 DRAFTER_KINDS = ("gemma_assistant", "qwen_mtp", "lfm3_dspark", "dflash")
 DORY2_ARCH_ID = 5

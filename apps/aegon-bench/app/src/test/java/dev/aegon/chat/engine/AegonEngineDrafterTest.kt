@@ -202,7 +202,7 @@ class AegonEngineDrafterTest {
   val tempFolder = TemporaryFolder()
 
   private fun createModelWithDrafter(
-    name: String = "Qwen3.5-2B-q3_m.aegon",
+    name: String = "Qwen3.5-2B-q4.aegon",
     complete: Boolean = true,
   ): Pair<File, File> {
     val modelsDir = tempFolder.newFolder("models_${System.nanoTime()}")
@@ -302,7 +302,7 @@ class AegonEngineDrafterTest {
   @Test
   fun skipsAttachWhenAbsentPartialOrSpeculativeDisabled() = runTest {
     val modelsAbsent = tempFolder.newFolder("models_absent")
-    val modelAbsent = File(modelsAbsent, "Qwen3.5-2B-q3_m.aegon").apply { writeBytes(ByteArray(16)) }
+    val modelAbsent = File(modelsAbsent, "Qwen3.5-2B-q4.aegon").apply { writeBytes(ByteArray(16)) }
     val bridgeAbsent = FakeNativeBridge()
     val engineAbsent = newEngine(bridgeAbsent)
     try {
@@ -427,7 +427,7 @@ class AegonEngineDrafterTest {
   @Test
   fun hexagonQueriesModelMaxContextAndLoadsWithMinOfSettingAndLimit() = runTest {
     val modelsDir = tempFolder.newFolder("models_ctx_limit")
-    val modelFile = File(modelsDir, "Qwen3.5-4B-q3_m.aegon").apply { writeBytes(ByteArray(32) { 3 }) }
+    val modelFile = File(modelsDir, "Qwen3.5-4B-q4.aegon").apply { writeBytes(ByteArray(32) { 3 }) }
 
     val hexBridge = FakeNativeBridge(
       modelMaxContextLimit = 9472,

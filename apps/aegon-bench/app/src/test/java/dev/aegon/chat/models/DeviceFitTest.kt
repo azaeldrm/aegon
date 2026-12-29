@@ -12,7 +12,7 @@ class DeviceFitTest {
   private val ram8 = 7_600_000_000L
   private val ram6 = 5_700_000_000L
 
-  private fun size(preset: ModelPreset, profile: PackProfile = PackProfile.Q3_M) =
+  private fun size(preset: ModelPreset, profile: PackProfile = PackProfile.Q4) =
     OptimizedSizes.of(preset, profile).bytes
 
   @Test
@@ -67,7 +67,7 @@ class DeviceFitTest {
     assertEquals(Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES, lfm3Drafter.runtimeBytesForBackend(null))
     assertEquals(0L, lfm3Drafter.runtimeBytesForBackend(Backend.HEXAGON))
 
-    assertFalse(DeviceFit.fitsInRam(ModelCatalog.GEMMA_4_E4B, PackProfile.Q3_M, ram8))
+    assertFalse(DeviceFit.fitsInRam(ModelCatalog.GEMMA_4_E4B, PackProfile.Q4, ram8))
   }
 
   @Test
@@ -224,6 +224,6 @@ class DeviceFitTest {
       DeviceFit.extraContextBytes(32768, backend = Backend.VULKAN),
     )
 
-    assertTrue(DeviceFit.fitsInRam(ModelCatalog.QWEN_35_2B, PackProfile.Q3_M, ram12, contextSize = 32768, backend = Backend.AUTO))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.QWEN_35_2B, PackProfile.Q4, ram12, contextSize = 32768, backend = Backend.AUTO))
   }
 }

@@ -9,28 +9,23 @@ class ModelLabelParserTest {
 
   @Test
   fun parsesCuratedAegonProfilesAndMoeQuantTags() {
-    val q3m = ModelLabelParser.parse("gemma-4-e2b-it-q3_m.aegon")
-    assertEquals("Gemma 4 E2B", q3m.familyLabel)
-    assertEquals("q3_m", q3m.quantTag)
-    assertEquals(ModelFormat.AEGON, q3m.format)
-    assertEquals(ChatTemplateFamily.GEMMA4, q3m.templateFamily)
-    assertEquals("Gemma 4 E2B · q3_m", q3m.displayLabel)
+    val q4 = ModelLabelParser.parse("gemma-4-e2b-it-q4.aegon")
+    assertEquals("Gemma 4 E2B", q4.familyLabel)
+    assertEquals("q4", q4.quantTag)
+    assertEquals(ModelFormat.AEGON, q4.format)
+    assertEquals(ChatTemplateFamily.GEMMA4, q4.templateFamily)
+    assertEquals("Gemma 4 E2B · q4", q4.displayLabel)
 
     val q3s = ModelLabelParser.parse("gemma-4-E4B-q3_s.aegon")
     assertEquals("Gemma 4 E4B", q3s.familyLabel)
     assertEquals("q3_s", q3s.quantTag)
     assertEquals(ModelFormat.AEGON, q3s.format)
 
-    val q2m = ModelLabelParser.parse("Qwen3.5-4B-q2_m.aegon")
-    assertEquals("Qwen3.5-4B", q2m.familyLabel)
-    assertEquals("q2_m", q2m.quantTag)
-    assertEquals(ModelFormat.AEGON, q2m.format)
-    assertEquals(ChatTemplateFamily.QWEN35, q2m.templateFamily)
-
-    val q4 = ModelLabelParser.parse("Qwen3.5-2B-q4.aegon")
-    assertEquals("Qwen3.5-2B", q4.familyLabel)
-    assertEquals("q4", q4.quantTag)
-    assertEquals(ModelFormat.AEGON, q4.format)
+    val qwen4 = ModelLabelParser.parse("Qwen3.5-4B-q4.aegon")
+    assertEquals("Qwen3.5-4B", qwen4.familyLabel)
+    assertEquals("q4", qwen4.quantTag)
+    assertEquals(ModelFormat.AEGON, qwen4.format)
+    assertEquals(ChatTemplateFamily.QWEN35, qwen4.templateFamily)
 
     val moe = ModelLabelParser.parse("Qwen4-35B-A3B-Q2_G32.aegon")
     assertEquals("Qwen4-35B-A3B", moe.familyLabel)
@@ -56,9 +51,7 @@ class ModelLabelParserTest {
 
   @Test
   fun normalizesUnderscorelessProfileTags() {
-    assertEquals("q3_m", ModelLabelParser.parse("Qwen3.5-2B-q3m.aegon").quantTag)
     assertEquals("q3_s", ModelLabelParser.parse("gemma-4-E4B-q3s.aegon").quantTag)
-    assertEquals("q2_m", ModelLabelParser.parse("Qwen4-35B-A3B-q2m.aegon").quantTag)
     assertEquals("q4", ModelLabelParser.parse("Qwen3.5-4B-q4.aegon").quantTag)
   }
 

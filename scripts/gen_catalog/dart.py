@@ -105,7 +105,7 @@ final class AegonModelSpec {
   /// Lowercase hex SHA-256 of the `.aegon` file.
   final String sha256;
 
-  /// Quantization profile: `q4` or `q2_m`.
+  /// Quantization profile: `q4`.
   final String quant;
 
   /// Architecture number stored in the `.aegon` header.

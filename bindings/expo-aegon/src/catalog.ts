@@ -41,7 +41,7 @@ export interface AegonModelSpec {
   /** Lowercase hex SHA-256 of the `.aegon` file. */
   readonly sha256: string;
   /** Quantization profile. */
-  readonly quant: 'q4' | 'q2_m';
+  readonly quant: 'q4';
   /** Architecture number stored in the `.aegon` header. */
   readonly archId: number;
   /** Smallest advertised phone RAM, in GB, the model is meant for. */
@@ -336,48 +336,6 @@ export const AEGON_MODELS: readonly AegonModelSpec[] = [
     vulkanOnly: true,
     supportsLoops: false,
     tier: 'L',
-    published: true,
-    drafter: null,
-  },
-  {
-    id: 'qwen4-35b-a3b',
-    name: 'Qwen4-35B-A3B',
-    family: 'qwen4',
-    repo: 'AegonInfer/Qwen4-35B-A3B-aegon',
-    fileName: 'Qwen4-35B-A3B-q2_m.aegon',
-    url: 'https://huggingface.co/AegonInfer/Qwen4-35B-A3B-aegon/resolve/main/Qwen4-35B-A3B-q2_m.aegon',
-    sizeBytes: 23129326336,
-    sha256: 'c06797e675d9897b4c90d71caac1cb86fa14d951e012446f36c1f6e0a03e9526',
-    quant: 'q2_m',
-    archId: 3,
-    minRamGb: 12,
-    defaultMaxCtx: 4096,
-    hasVision: false,
-    isMoE: true,
-    vulkanOnly: false,
-    supportsLoops: false,
-    tier: 'M',
-    published: true,
-    drafter: null,
-  },
-  {
-    id: 'minicpm5-15b-a2.5b',
-    name: 'MiniCPM5-15B-A2.5B',
-    family: 'minicpm5',
-    repo: 'AegonInfer/MiniCPM5-15B-A2.5B-aegon',
-    fileName: 'MiniCPM5-15B-A2.5B-q2_m.aegon',
-    url: 'https://huggingface.co/AegonInfer/MiniCPM5-15B-A2.5B-aegon/resolve/main/MiniCPM5-15B-A2.5B-q2_m.aegon',
-    sizeBytes: 5988304000,
-    sha256: 'e9c5a805b8f9410c380f89d0389907f5e08817f2383c324bdaf238861a489322',
-    quant: 'q2_m',
-    archId: 4,
-    minRamGb: 12,
-    defaultMaxCtx: 4096,
-    hasVision: false,
-    isMoE: true,
-    vulkanOnly: false,
-    supportsLoops: false,
-    tier: 'M',
     published: true,
     drafter: null,
   },

@@ -225,32 +225,4 @@ object CatalogData {
     hasVision = false,
     vulkanOnly = true,
   )
-
-  val QWEN4_35B_A3B = CatalogModel(
-    name = "Qwen4-35B-A3B",
-    repo = "AegonInfer/Qwen4-35B-A3B-aegon",
-    quant = "q2_m",
-    file = CatalogFile(
-      name = "Qwen4-35B-A3B-q2_m.aegon",
-      url = "https://huggingface.co/AegonInfer/Qwen4-35B-A3B-aegon/resolve/main/Qwen4-35B-A3B-q2_m.aegon",
-      sizeBytes = 23129326336L,
-      sha256 = "c06797e675d9897b4c90d71caac1cb86fa14d951e012446f36c1f6e0a03e9526",
-    ),
-    hasVision = false,
-    vulkanOnly = false,
-  )
-
-  val MINICPM5_15B_A2_5B = CatalogModel(
-    name = "MiniCPM5-15B-A2.5B",
-    repo = "AegonInfer/MiniCPM5-15B-A2.5B-aegon",
-    quant = "q2_m",
-    file = CatalogFile(
-      name = "MiniCPM5-15B-A2.5B-q2_m.aegon",
-      url = "https://huggingface.co/AegonInfer/MiniCPM5-15B-A2.5B-aegon/resolve/main/MiniCPM5-15B-A2.5B-q2_m.aegon",
-      sizeBytes = 5988304000L,
-      sha256 = "e9c5a805b8f9410c380f89d0389907f5e08817f2383c324bdaf238861a489322",
-    ),
-    hasVision = false,
-    vulkanOnly = false,
-  )
 }

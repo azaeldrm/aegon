@@ -125,8 +125,8 @@ class SettingsStoreTest {
   }
 
   @Test
-  fun dataStoreRoundTripsHexagonBackendAndQ3MProfile() = runTest {
-    val storeFile = tempFolder.newFile("aegon_settings_hexagon_q3m.preferences_pb")
+  fun dataStoreRoundTripsHexagonBackendAndQ4Profile() = runTest {
+    val storeFile = tempFolder.newFile("aegon_settings_hexagon_q4.preferences_pb")
     val dataStore = PreferenceDataStoreFactory.create(
       scope = backgroundScope,
       produceFile = { storeFile },
@@ -134,11 +134,11 @@ class SettingsStoreTest {
     val store = SettingsStore(dataStore)
 
     store.setBackend(Backend.HEXAGON)
-    store.setProfile(PackProfile.Q3_M)
+    store.setProfile(PackProfile.Q4)
 
     val loaded = store.settings.first()
     assertEquals(Backend.HEXAGON, loaded.backend)
-    assertEquals(PackProfile.Q3_M, loaded.profile)
+    assertEquals(PackProfile.Q4, loaded.profile)
   }
 
   @Test

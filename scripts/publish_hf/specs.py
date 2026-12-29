@@ -496,86 +496,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         extra_tags=("gemma4", "vision", "speculative"),
     ),
-    ModelEntry(
-        id="qwen4-35b-a3b",
-        wave=2,
-        repo_name="Qwen4-35B-A3B-aegon",
-        display_name="Qwen4-35B-A3B",
-        upstream_repo="Qwen/Qwen4-35B-A3B",
-        upstream_revision=None,
-        weights_source=WeightsSource(
-            kind="bf16_safetensors",
-            repo="Qwen/Qwen4-35B-A3B",
-            description="official upstream BF16 safetensors (`Qwen/Qwen4-35B-A3B`)",
-        ),
-        local_hf_dirs=("Qwen4-35B-A3B",),
-        license=APACHE_2_0,
-        has_upstream_license_file=True,
-        arch_blurb=(
-            "40-layer 256×Top-8 sparse MoE + 20B Engram decoder (3:1 DeltaNet + GQA) "
-            "with mixed 2-bit / 3-bit experts streamed from storage."
-        ),
-        expected_arch_id=3,
-        files={"q2_m": "Qwen4-35B-A3B-q2_m.aegon"},
-        drafter=None,
-        vision=None,
-        backends=("hexagon", "vulkan"),
-        backend_notes=(
-            "**Hexagon v75 recommended on 12 GB phones (`BENCHMARKS.md §R2, §R3`):** with about "
-            "6 GiB of RAM available, this file used `1.3–1.9 GiB` peak RSS plus a `2.2 GiB` pinned "
-            "expert cache. It needs about 3.8 GiB available to load, and runs slower when RAM is "
-            "short. The counting prompts below are repetitive and easy for the cache; short everyday "
-            "answers decoded at `6.2–6.7 tok/s`. On the phone, this file was tested on Hexagon only."
-        ),
-        benchmark=BenchmarkQuoteSpec(
-            section_kind="r2",
-            section_ref="§R2 (this exact file)",
-            lookup_key="Qwen4-35B-A3B",
-            gguf_origin_note=False,
-        ),
-        extra_tags=("qwen4", "moe"),
-        in_app_catalog=False,
-    ),
-    ModelEntry(
-        id="minicpm5-15b-a2.5b",
-        wave=2,
-        repo_name="MiniCPM5-15B-A2.5B-aegon",
-        display_name="MiniCPM5-15B-A2.5B",
-        upstream_repo="openbmb/MiniCPM5-15B-A2.5B",
-        upstream_revision=None,
-        weights_source=WeightsSource(
-            kind="bf16_safetensors",
-            repo="openbmb/MiniCPM5-15B-A2.5B",
-            description="official upstream BF16 safetensors (`openbmb/MiniCPM5-15B-A2.5B`)",
-        ),
-        local_hf_dirs=("MiniCPM5-15B-A2.5B",),
-        license=APACHE_2_0,
-        has_upstream_license_file=False,
-        arch_blurb=(
-            "28-layer sparse MoE decoder (15B total / 2.5B active parameters; 160 experts per "
-            "MoE layer plus one shared expert; trained with 16 active per token, Aegon runs 12 by default)."
-        ),
-        expected_arch_id=4,
-        files={"q2_m": "MiniCPM5-15B-A2.5B-q2_m.aegon"},
-        drafter=None,
-        vision=None,
-        backends=("hexagon", "vulkan"),
-        backend_notes=(
-            "**Hexagon and Vulkan both run on 12 GB phones (`BENCHMARKS.md §U`).** Routed experts are "
-            "streamed from flash through a bounded cache, so speed depends on free RAM: the main "
-            "figures below come from a freshly restarted phone with background apps closed. "
-            "`AEGON_MOE_TOP_K=16` uses all trained experts (closer to the original, slower). Vulkan "
-            "refuses to load below about 3.3 GiB of free memory; Hexagon needs the least."
-        ),
-        benchmark=BenchmarkQuoteSpec(
-            section_kind="scoreboard",
-            section_ref="§0 / §U",
-            lookup_key="MiniCPM5-15B-A2.5B",
-            gguf_origin_note=False,
-        ),
-        extra_tags=("minicpm5", "moe"),
-        in_app_catalog=False,
-    ),
 )
 
 PROFILE_EXPLANATIONS: dict[str, str] = {
@@ -584,24 +504,9 @@ PROFILE_EXPLANATIONS: dict[str, str] = {
         "(`Q4_G32`, 4.5 bits/weight: packed 4-bit nibbles with 128-byte-aligned FP16 "
         "per-32-element scales for direct HVX/NEON/Vulkan loads). RMSNorm weights stay FP32."
     ),
-    "q3_m": (
-        "**`q3_m`** — Quality-preserving mixed-precision profile (`PackProfile::Q3M`): "
-        "middle-layer (`1..num_layers-2`) MLP projections (`gate`/`up`/`down`) with "
-        "`cols >= 512 && cols % 512 == 0` use MSE-clipped symmetric group-32 3-bit "
-        "3-plane SoA (`Q3_G32`, 3.5 bits/weight), while layer 0, the final 2 layers, all "
-        "attention / DeltaNet projections, Per-Layer Embeddings (PLE), embeddings, and "
-        "`lm_head` stay MSE-clipped `Q4_G32` (4.5 bits/weight)."
-    ),
     "q2_g64": (
         "**`q2_g64`** — MoE expert profile using MSE-clipped symmetric group-64 2-bit SoA "
         "(`Q2_G64`, 2.25 bits/weight) for routed experts and `Q4_G32` for shared layers."
-    ),
-    "q2_m": (
-        "**`q2_m`** — Mixed-precision MoE profile: each routed expert is stored either as "
-        "group-64 2-bit SoA (`Q2_G64`, 2.25 bits/weight) or, where it lowers measured error most, "
-        "as group-32 3-bit SoA (`Q3_G32`, 3.5 bits/weight). Experts are quantized with GPTQ "
-        "using a calibration capture from the official BF16 model. Attention, shared experts, "
-        "embeddings and `lm_head` use `Q4_G32`. Expert records are 4 KiB-aligned for direct I/O."
     ),
 }
 

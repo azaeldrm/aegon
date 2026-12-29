@@ -273,7 +273,7 @@ class BenchScreensTest {
     }) {
       rule.onNodeWithText("Run benchmark").assertIsDisplayed()
       state = BenchState(runs = listOf(full, older), freshRunId = full.id)
-      rule.onNodeWithText("Today 21:04 · q3_m").assertIsDisplayed()
+      rule.onNodeWithText("Today 21:04 · q4").assertIsDisplayed()
       rule.onNodeWithContentDescription("Vulkan, decode: 15.42 tokens per second").performScrollTo().performClick()
       rule.onNodeWithText("Copy numbers").assertIsDisplayed()
       rule.onNodeWithText("Run again").performClick()
@@ -287,7 +287,7 @@ class BenchScreensTest {
       rule.onNodeWithText("Results").performClick()
       rule.onNodeWithText("Past runs").performClick()
       rule.onNodeWithText("Yesterday 18:30 · 2 processors").performClick()
-      rule.onNodeWithText("Yesterday 18:30 · q3_m").assertIsDisplayed()
+      rule.onNodeWithText("Yesterday 18:30 · q4").assertIsDisplayed()
     }
   }
 

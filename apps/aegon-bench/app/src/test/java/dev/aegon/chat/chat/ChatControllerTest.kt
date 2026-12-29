@@ -150,7 +150,7 @@ class ChatControllerTest {
   }
 
   private fun sampleModel(
-    fileName: String = "gemma-4-E2B-it-q3_m.aegon",
+    fileName: String = "gemma-4-E2B-it-q4.aegon",
     family: ChatTemplateFamily = ChatTemplateFamily.GEMMA4,
     hasVision: Boolean = false,
   ): InstalledModel = InstalledModel(
@@ -160,7 +160,7 @@ class ChatControllerTest {
     format = ModelFormat.AEGON,
     sizeBytes = 2_000_000_000L,
     familyLabel = "Gemma 4 E2B",
-    quantTag = "q3_m",
+    quantTag = "q4",
     templateFamily = family,
     hasVision = hasVision,
   )
@@ -200,7 +200,7 @@ class ChatControllerTest {
   fun followUpTurnUsesIncrementalKvWithClosingTurnMarker() = runTest {
     val engine = FakeChatEngine(resolvedBackend = Backend.VULKAN)
     val controller = ChatController(engine = engine, scope = this)
-    val gemmaModel = sampleModel("gemma-4-E2B-it-q3_m.aegon", ChatTemplateFamily.GEMMA4)
+    val gemmaModel = sampleModel("gemma-4-E2B-it-q4.aegon", ChatTemplateFamily.GEMMA4)
     val settings = AppSettings()
 
     controller.sendMessage("First question", gemmaModel, settings)!!.join()
@@ -218,7 +218,7 @@ class ChatControllerTest {
   fun followUpTurnQwenUsesImEndClosingMarker() = runTest {
     val engine = FakeChatEngine(resolvedBackend = Backend.CPU)
     val controller = ChatController(engine = engine, scope = this)
-    val qwenModel = sampleModel("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35)
+    val qwenModel = sampleModel("Qwen3.5-2B-q4.aegon", ChatTemplateFamily.QWEN35)
     val settings = AppSettings()
 
     controller.sendMessage("Hello", qwenModel, settings)!!.join()
@@ -314,8 +314,8 @@ class ChatControllerTest {
   fun modelSwitchReleasesOldEngineAndLoadsNewModel() = runTest {
     val engine = FakeChatEngine()
     val controller = ChatController(engine = engine, scope = this)
-    val modelA = sampleModel("gemma-4-E2B-it-q3_m.aegon", ChatTemplateFamily.GEMMA4)
-    val modelB = sampleModel("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35)
+    val modelA = sampleModel("gemma-4-E2B-it-q4.aegon", ChatTemplateFamily.GEMMA4)
+    val modelB = sampleModel("Qwen3.5-2B-q4.aegon", ChatTemplateFamily.QWEN35)
     val settings = AppSettings()
 
     controller.sendMessage("Hi A", modelA, settings)!!.join()
@@ -473,7 +473,7 @@ class ChatControllerTest {
       ImagePixels(rgb = byteArrayOf(tag, 0, 0), width = 1, height = 1, maxTokens = maxTokens)
     }
     val controller = ChatController(engine = engine, scope = this, imagePixelLoader = loader)
-    val gemma = sampleModel("gemma-4-E2B-it-q3_m.aegon", ChatTemplateFamily.GEMMA4, hasVision = true)
+    val gemma = sampleModel("gemma-4-E2B-it-q4.aegon", ChatTemplateFamily.GEMMA4, hasVision = true)
     val settings = AppSettings()
 
     val img1 = ChatImageAttachment("1", "/cache/1.jpg", 1, 1)
@@ -517,7 +517,7 @@ class ChatControllerTest {
       ImagePixels(rgb = byteArrayOf(att.id.toInt().toByte(), 0, 0), width = 1, height = 1, maxTokens = maxTokens)
     }
     val controller = ChatController(engine = engine, scope = this, imagePixelLoader = loader)
-    val qwen = sampleModel("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35, hasVision = true)
+    val qwen = sampleModel("Qwen3.5-2B-q4.aegon", ChatTemplateFamily.QWEN35, hasVision = true)
     val settings = AppSettings(contextSize = 1200, maxOutputTokens = 256)
 
     val img1 = ChatImageAttachment("1", "/cache/1.jpg", 1, 1)
@@ -745,8 +745,8 @@ class ChatControllerTest {
     val engine = FakeChatEngine(resolvedBackend = Backend.VULKAN)
     val gate = EngineGate()
     val controller = ChatController(engine = engine, scope = this, gate = gate)
-    val modelA = sampleModel("gemma-4-E2B-it-q3_m.aegon", ChatTemplateFamily.GEMMA4)
-    val modelB = sampleModel("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35)
+    val modelA = sampleModel("gemma-4-E2B-it-q4.aegon", ChatTemplateFamily.GEMMA4)
+    val modelB = sampleModel("Qwen3.5-2B-q4.aegon", ChatTemplateFamily.QWEN35)
     val settings = AppSettings(backend = Backend.VULKAN)
 
     controller.sendMessage("Chat 1", modelA, settings)!!.join()
@@ -810,7 +810,7 @@ class ChatControllerTest {
       maxContextLimit = 700,
     )
     val controller = ChatController(engine = engine, scope = this)
-    val model = sampleModel("Qwen3.5-4B-q3_m.aegon", ChatTemplateFamily.QWEN35)
+    val model = sampleModel("Qwen3.5-4B-q4.aegon", ChatTemplateFamily.QWEN35)
     val settings = AppSettings(
       backend = Backend.HEXAGON,
       contextSize = 16384,

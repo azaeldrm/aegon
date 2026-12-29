@@ -56,7 +56,7 @@ public data class AegonModelSpec(
     public val sizeBytes: Long,
     /** Lowercase hex SHA-256 of the `.aegon` file. */
     public val sha256: String,
-    /** Quantization profile: `q4` or `q2_m`. */
+    /** Quantization profile: `q4`. */
     public val quant: String,
     /** Architecture number stored in the `.aegon` header. */
     public val archId: Int,

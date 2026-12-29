@@ -99,7 +99,7 @@ class ModelDownloaderTest {
 
   private val payload: ByteArray = ByteArray(1_048_576) { i -> ((i * 31 + 17) and 0xFF).toByte() }
   private val payloadSha256: String = sha256Hex(payload)
-  private val testFileName = "Qwen3.5-2B-q3_m.aegon"
+  private val testFileName = "Qwen3.5-2B-q4.aegon"
 
   private val loopbackUrlValidator: (String) -> String? = { raw ->
     (ModelUrlValidator.validateInternal(raw, allowHttp = true) as? UrlValidationResult.Invalid)?.reason
@@ -692,24 +692,29 @@ class ModelDownloaderTest {
     assertEquals(drafter.configExpectedBytes + 50_000L, combined.single().partBytes)
     assertEquals(preset.totalDownloadBytes, combined.single().expectedBytes)
 
-    val siblingArtifact = PrebuiltArtifact(
-      profile = dev.aegon.chat.engine.PackProfile.Q3_M,
-      fileName = "Qwen3.5-2B-q3_m.aegon",
-      url = "${Wave1Artifacts.ORG_BASE_URL}/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q3_m.aegon",
-      sizeBytes = 1_635_290_368L,
-      sha256 = "a735f6281805bb6ccd94c13b0a70ed24629ecbae1ce2616a3ca6979ca83f4351",
+    val siblingPreset = preset.copy(
+      id = "qwen35-2b-sibling",
+      fileName = "Qwen3.5-2B-sibling-q4.aegon",
+      url = "${Wave1Artifacts.ORG_BASE_URL}/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-sibling-q4.aegon",
+      artifacts = mapOf(
+        dev.aegon.chat.engine.PackProfile.Q4 to PrebuiltArtifact(
+          profile = dev.aegon.chat.engine.PackProfile.Q4,
+          fileName = "Qwen3.5-2B-sibling-q4.aegon",
+          url = "${Wave1Artifacts.ORG_BASE_URL}/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-sibling-q4.aegon",
+          sizeBytes = 1_635_290_368L,
+          sha256 = "a735f6281805bb6ccd94c13b0a70ed24629ecbae1ce2616a3ca6979ca83f4351",
+        ),
+      ),
     )
-    val twoProfileCatalog = listOf(
-      preset.copy(artifacts = preset.artifacts + (dev.aegon.chat.engine.PackProfile.Q3_M to siblingArtifact)),
-    )
-    val siblingPart = File(modelsDir, "${siblingArtifact.fileName}${ModelDownloader.PART_SUFFIX}").apply {
+    val twoPresetCatalog = listOf(preset, siblingPreset)
+    val siblingPart = File(modelsDir, "${siblingPreset.fileName}${ModelDownloader.PART_SUFFIX}").apply {
       writeBytes(ByteArray(16))
     }
-    downloader.clearCompanionDownload(preset.fileName, catalog = twoProfileCatalog)
-    assertTrue("Shared staging must not be deleted while sibling profile download needs it", stage.exists())
+    downloader.clearCompanionDownload(preset.fileName, catalog = twoPresetCatalog)
+    assertTrue("Shared staging must not be deleted while sibling model download needs it", stage.exists())
 
     assertTrue(siblingPart.delete())
-    downloader.clearCompanionDownload(preset.fileName, catalog = twoProfileCatalog)
+    downloader.clearCompanionDownload(preset.fileName, catalog = twoPresetCatalog)
     assertFalse("Unshared staging must be deleted on discard", stage.exists())
   }
 

@@ -67,7 +67,7 @@ class InteractionTest {
 
   @Composable
   private fun Models(state: ModelManagerUiState, page: ModelsPage) =
-    ModelsScreen(state, SampleData.device, PackProfile.Q3_M, page, {}, SampleData.modelsActions)
+    ModelsScreen(state, SampleData.device, PackProfile.Q4, page, {}, SampleData.modelsActions)
 
   @Test
   fun anotherTabKeepsTheTypedMessageAndTheReadingPosition() {

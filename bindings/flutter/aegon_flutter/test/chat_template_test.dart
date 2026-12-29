@@ -12,7 +12,7 @@ void main() {
         AegonChatTemplate.gemma4,
       );
       expect(
-        detectChatTemplate('/data/models/Gemma-4-E4B-q3_m.aegon'),
+        detectChatTemplate('/data/models/Gemma-4-E4B-q4.aegon'),
         AegonChatTemplate.gemma4,
       );
       expect(
@@ -26,7 +26,7 @@ void main() {
         AegonChatTemplate.qwen35,
       );
       expect(
-        detectChatTemplate('qwen3_5-4b-q3_m.aegon'),
+        detectChatTemplate('qwen3_5-4b-q4.aegon'),
         AegonChatTemplate.qwen35,
       );
       expect(
@@ -104,7 +104,7 @@ void main() {
       expect(
         formatChatMessages(const <AegonChatMessage>[
           AegonChatMessage.user('Ping'),
-        ], modelPath: '/files/models/gemma-4-E2B-it-q3_m.aegon'),
+        ], modelPath: '/files/models/gemma-4-E2B-it-q4.aegon'),
         '<|turn>user\nPing<turn|>\n<|turn>model\n',
       );
     });

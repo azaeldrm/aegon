@@ -25,7 +25,7 @@ class DraftModelAttachmentTest {
   @Test
   fun attachesWhenCompleteAndSkipsWhenAbsentPartialOrSpecOff() {
     val modelsDir = tempFolder.newFolder("models")
-    val aegonFile = File(modelsDir, "Qwen3.5-2B-q3_m.aegon").apply { writeBytes(ByteArray(16)) }
+    val aegonFile = File(modelsDir, "Qwen3.5-2B-q4.aegon").apply { writeBytes(ByteArray(16)) }
     val ggufFile = File(modelsDir, "Qwen3.5-2B-Q4_K_M.gguf").apply { writeBytes(ByteArray(16)) }
     val attached = mutableListOf<Pair<Long, String>>()
     val warnings = mutableListOf<String>()
@@ -45,7 +45,7 @@ class DraftModelAttachmentTest {
     assertTrue(attached.isEmpty())
     assertTrue(warnings.isEmpty())
 
-    val dir = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m").apply { mkdirs() }
+    val dir = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q4").apply { mkdirs() }
     File(dir, DrafterStorage.CONFIG_FILE_NAME).writeText("{}")
     File(dir, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(32) { 1 })
     assertNull(DraftModelAttachment.resolveCompleteDir(aegonFile))
@@ -103,8 +103,8 @@ class DraftModelAttachmentTest {
   @Test
   fun survivesNonOkStatusAndThrowableLoggingWarning() {
     val modelsDir = tempFolder.newFolder("models_err")
-    val aegonFile = File(modelsDir, "gemma-4-E2B-it-q3_m.aegon").apply { writeBytes(ByteArray(16)) }
-    createCompleteDrafterDir(modelsDir, "gemma-4-E2B-it-q3_m", DrafterStorage.GEMMA_WEIGHTS_FILE_NAME)
+    val aegonFile = File(modelsDir, "gemma-4-E2B-it-q4.aegon").apply { writeBytes(ByteArray(16)) }
+    createCompleteDrafterDir(modelsDir, "gemma-4-E2B-it-q4", DrafterStorage.GEMMA_WEIGHTS_FILE_NAME)
 
     val warnings = mutableListOf<String>()
 
@@ -213,8 +213,8 @@ class DraftModelAttachmentTest {
     assertNull(DraftModelAttachment.resolveCompleteDir(renamedFile, Backend.HEXAGON))
     assertEquals(renamedDir, DraftModelAttachment.resolveCompleteDir(renamedFile, Backend.VULKAN))
 
-    val qwenFile = File(modelsDir, "Qwen3.5-2B-q3_m.aegon").apply { writeBytes(ByteArray(16)) }
-    val qwenDir = createCompleteDrafterDir(modelsDir, "Qwen3.5-2B-q3_m", DrafterStorage.QWEN_WEIGHTS_FILE_NAME)
+    val qwenFile = File(modelsDir, "Qwen3.5-2B-q4.aegon").apply { writeBytes(ByteArray(16)) }
+    val qwenDir = createCompleteDrafterDir(modelsDir, "Qwen3.5-2B-q4", DrafterStorage.QWEN_WEIGHTS_FILE_NAME)
     assertFalse(DrafterStorage.isDsparkDir(qwenDir))
     assertFalse(DraftModelAttachment.isVulkanOnlyDrafter(qwenFile, qwenDir))
     assertEquals(qwenDir, DraftModelAttachment.resolveCompleteDir(qwenFile, Backend.HEXAGON))
