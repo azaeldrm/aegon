@@ -262,7 +262,13 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
         .max(weights.max_expert_bytes())
         .max(weights.max_expert_padded_bytes());
 
-    let lm_head_dsp_ok = weights.hadamard_log2(lm_head_name) == 0
+    let lm_had = weights.hadamard_log2(lm_head_name);
+    let lm_had_ok = lm_had == 0
+        || (hs > 0
+            && hs.is_multiple_of(32)
+            && lm_had < usize::BITS
+            && hs.is_multiple_of(1usize << lm_had));
+    let lm_head_dsp_ok = lm_had_ok
         && !weights.is_q2_g32(lm_head_name)
         && !weights.is_q2_g64(lm_head_name);
     let lm_head_bytes = if lm_head_dsp_ok {
@@ -277,18 +283,26 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
 
     let ohc_down_name = "output_hc_down.weight";
     let ohc_up_name = "output_hc_up.weight";
+    let hc_hs = cfg.hc_hidden_size();
+    let lr = cfg.hc_lowrank;
+    let had_ok_for = |name: &str, cols: usize| {
+        let had = weights.hadamard_log2(name);
+        had == 0
+            || (cols > 0
+                && cols.is_multiple_of(32)
+                && had < usize::BITS
+                && cols.is_multiple_of(1usize << had))
+    };
     let ohc_dsp_ok = cfg.hidden_size.is_multiple_of(256)
         && cfg.hc_lowrank.is_multiple_of(256)
         && cfg.hc_count <= 4
-        && cfg.hc_hidden_size() <= 8192
-        && weights.hadamard_log2(ohc_down_name) == 0
-        && weights.hadamard_log2(ohc_up_name) == 0
+        && hc_hs <= 8192
+        && had_ok_for(ohc_down_name, hc_hs)
+        && had_ok_for(ohc_up_name, lr)
         && !weights.is_q2_g32(ohc_down_name)
         && !weights.is_q2_g64(ohc_down_name)
-        && !weights.is_q3_g32(ohc_down_name)
         && !weights.is_q2_g32(ohc_up_name)
-        && !weights.is_q2_g64(ohc_up_name)
-        && !weights.is_q3_g32(ohc_up_name);
+        && !weights.is_q2_g64(ohc_up_name);
     let output_hc_bytes = if ohc_dsp_ok
         && let (Ok(norm_sz), Ok(down_sz), Ok(up_sz)) = (
             weights.f32_vec_bytes("output_hc_norm.weight"),

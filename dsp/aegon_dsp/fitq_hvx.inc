@@ -1030,6 +1030,8 @@ static __attribute__((noinline)) void fitq_matvec_group_general(
         uint32_t t0 = grp << 5;
         uint32_t g_tiles = (nt_n - t0 < 32u) ? (nt_n - t0) : 32u;
         size_t grp_word_off = (size_t)t0 * nt_k * w_words;
+        uint32_t grp_bytes = g_tiles * nt_k * w_words * 4u;
+        l2fetch_1d(streams_hvx + grp_word_off, (grp_bytes < 16384u) ? grp_bytes : 16384u);
         for (uint32_t lane = 0u; lane < g_tiles; lane++) {
             float row_acc[16];
             for (uint32_t tr = 0u; tr < 16u; tr++) row_acc[tr] = 0.0f;
@@ -1099,6 +1101,55 @@ static __attribute__((noinline)) void fitq_matvec_group_general(
     }
 }
 
+static inline uint32_t fitq_stream_prefetch_bytes(
+    uint32_t code_id,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t cap
+) {
+    uint32_t total = 0u;
+    if (code_id == FITQ_PLAIN8_CODE_ID) {
+        total = rows * cols;
+    } else if (code_id < 15u) {
+        uint32_t nt_n = (rows + 15u) >> 4;
+        uint32_t nt_k = (cols + 15u) >> 4;
+        total = nt_n * nt_k * (uint32_t)g_fitq_codes[code_id].words_per_tile * 4u;
+    }
+    return (total < cap) ? total : cap;
+}
+
+static __attribute__((noinline)) void fitq_transpose_16x32_pingpong(
+    HVX_Vector * __restrict a,
+    HVX_Vector * __restrict b
+) {
+    for (uint32_t i = 0u; i < 8u; i++) {
+        HVX_VectorPair p = Q6_W_vshuff_VVR(a[2u * i + 1u], a[2u * i], -4);
+        b[i] = Q6_V_lo_W(p);
+        b[8u + i] = Q6_V_hi_W(p);
+    }
+    for (uint32_t h = 0u; h < 2u; h++) {
+        uint32_t base = h * 8u;
+        for (uint32_t j = 0u; j < 4u; j++) {
+            HVX_VectorPair p = Q6_W_vshuff_VVR(b[base + 2u * j + 1u], b[base + 2u * j], -8);
+            a[base + j] = Q6_V_lo_W(p);
+            a[base + 4u + j] = Q6_V_hi_W(p);
+        }
+    }
+    for (uint32_t q = 0u; q < 4u; q++) {
+        uint32_t base = q * 4u;
+        for (uint32_t j = 0u; j < 2u; j++) {
+            HVX_VectorPair p = Q6_W_vshuff_VVR(a[base + 2u * j + 1u], a[base + 2u * j], -16);
+            b[base + j] = Q6_V_lo_W(p);
+            b[base + 2u + j] = Q6_V_hi_W(p);
+        }
+    }
+    for (uint32_t o = 0u; o < 8u; o++) {
+        HVX_VectorPair p = Q6_W_vshuff_VVR(b[2u * o + 1u], b[2u * o], -32);
+        a[2u * o] = Q6_V_lo_W(p);
+        a[2u * o + 1u] = Q6_V_hi_W(p);
+    }
+}
+
 static __attribute__((noinline)) void fitq_matvec_hvx_a8_ws(
     uint32_t code_id,
     uint32_t rows,
@@ -1141,17 +1192,32 @@ static __attribute__((noinline)) void fitq_matvec_hvx_a8_ws(
         uint32_t nt_k = cols >> 4;
         uint32_t n_grp = nt_n >> 5;
         uint32_t n_a8 = cols >> 7;
+        uint32_t blk_vecs = 8u * w_words;
+        uint32_t blk_bytes = blk_vecs * 128u;
+        uint32_t grp_vecs = nt_k * w_words;
+        uint32_t warm_b = (n_a8 < 2u) ? n_a8 : 2u;
         const uint32_t *xw = (const uint32_t *)a8_q;
         HVX_Vector v_zero = Q6_V_vzero();
         float cdot = cm->centre * sc_sum_a;
+
+        if (n_grp > 0u && warm_b > 0u) {
+            l2fetch_1d(streams_hvx, warm_b * blk_bytes);
+            l2fetch_1d(s_row, 2048u);
+        }
 
         for (uint32_t grp = 0u; grp < n_grp; grp++) {
             const HVX_Vector *grp_st = (const HVX_Vector *)(streams_hvx + (size_t)grp * 32u * nt_k * w_words);
             for (uint32_t i = 0u; i < 16u; i++) ws->y_acc[i] = v_zero;
 
             for (uint32_t b = 0u; b < n_a8; b++) {
+                if (b + 2u < n_a8) {
+                    l2fetch_1d(grp_st + (size_t)(b + 2u) * blk_vecs, blk_bytes);
+                } else if ((b + 2u == n_a8 || (n_a8 == 1u && b == 0u)) && grp + 1u < n_grp) {
+                    l2fetch_1d(grp_st + (size_t)grp_vecs, warm_b * blk_bytes);
+                    l2fetch_1d(s_row + (size_t)(grp + 1u) * 512u, 2048u);
+                }
                 for (uint32_t i = 0u; i < 16u; i++) ws->acc[i] = v_zero;
-                const HVX_Vector *bst = grp_st + (size_t)b * 8u * w_words;
+                const HVX_Vector *bst = grp_st + (size_t)b * blk_vecs;
                 const uint32_t *bx = xw + (size_t)b * 32u;
                 switch (code_id) {
                     case 0u: fitq_fq0p5_dot_blk(bst, bx, 8u, ws->acc); break;
@@ -1165,19 +1231,13 @@ static __attribute__((noinline)) void fitq_matvec_hvx_a8_ws(
                 fitq_block_epilogue(ws->acc, a8_sc[b], 16u, ws->y_acc);
             }
 
-            const float *af = (const float *)ws->y_acc;
-            float *lf = (float *)ws->y_lin;
-            for (uint32_t t = 0u; t < 32u; t++) {
-                for (uint32_t r = 0u; r < 16u; r++) {
-                    lf[t * 16u + r] = af[r * 32u + t];
-                }
-            }
+            fitq_transpose_16x32_pingpong(ws->y_acc, ws->y_lin);
             const HVX_Vector *sr_v = (const HVX_Vector *)(s_row + (size_t)grp * 512u);
             if ((((uintptr_t)(out + (size_t)grp * 512u)) & 127u) == 0u) {
-                fitq_row_epilogue(ws->y_lin, sr_v, unit, cdot, 16u, (HVX_Vector *)(out + (size_t)grp * 512u));
+                fitq_row_epilogue(ws->y_acc, sr_v, unit, cdot, 16u, (HVX_Vector *)(out + (size_t)grp * 512u));
             } else {
-                fitq_row_epilogue(ws->y_lin, sr_v, unit, cdot, 16u, ws->y_acc);
-                __builtin_memcpy(out + (size_t)grp * 512u, ws->y_acc, 512u * sizeof(float));
+                fitq_row_epilogue(ws->y_acc, sr_v, unit, cdot, 16u, ws->y_lin);
+                __builtin_memcpy(out + (size_t)grp * 512u, ws->y_lin, 512u * sizeof(float));
             }
         }
         return;
@@ -1222,6 +1282,12 @@ static __attribute__((noinline)) void fitq_run_expert_blob(
             ws->gu_out, ws
         );
     } else {
+        uint32_t gu_pf = fitq_stream_prefetch_bytes(hdr->gu_code_id, gu_n, hs, 16384u);
+        if (gu_pf > 0u) {
+            uint32_t gu_sr_pf = (gu_n < 512u) ? (gu_n * 4u) : 2048u;
+            l2fetch_1d(gu_streams, gu_pf);
+            l2fetch_1d(gu_srow, gu_sr_pf);
+        }
         fitq_fwht_transform_f32(x_in, ws->x_rot, hs, hdr->gu_rot_in, gu_in_signs, 0u, 1u);
         fitq_matvec_hvx_a8_ws(
             hdr->gu_code_id, gu_n, hs, gu_streams, gu_srow,
@@ -1234,6 +1300,13 @@ static __attribute__((noinline)) void fitq_run_expert_blob(
     if (hdr->gu_rot_out > 1u) {
         fitq_fwht_transform_f32(ws->gu_out, ws->gu_out, inter, hdr->gu_rot_out, gu_out_signs, 0u, 0u);
         fitq_fwht_transform_f32(ws->gu_out + inter, ws->gu_out + inter, inter, hdr->gu_rot_out, gu_out_signs, inter, 0u);
+    }
+
+    uint32_t dn_pf = fitq_stream_prefetch_bytes(hdr->dn_code_id, hs, inter, 16384u);
+    if (dn_pf > 0u) {
+        uint32_t dn_sr_pf = (hs < 512u) ? (hs * 4u) : 2048u;
+        l2fetch_1d(dn_streams, dn_pf);
+        l2fetch_1d(dn_srow, dn_sr_pf);
     }
 
     uint32_t inter_v = inter >> 5;

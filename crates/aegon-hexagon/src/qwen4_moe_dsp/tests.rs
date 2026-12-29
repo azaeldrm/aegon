@@ -3835,13 +3835,23 @@ fn qwen4_moe_hexagon_lm_head_dsp_info_any_accepts_q4_and_rejects_invalid() {
 
     let (m_rot, p_rot) = build_model(
         "rotated",
-        Some((DType::Q4G32, 6, q4_bytes)),
+        Some((DType::Q4G32, 6, q4_bytes.clone())),
         0x2000_0000,
         expected_sc_off,
     );
-    assert_eq!(m_rot.lm_head_dsp_info_any(), None);
+    assert_eq!(m_rot.lm_head_dsp_info_any(), Some((0x2000_0000, expected_sc_off, false)));
     drop(m_rot);
     let _ = std::fs::remove_file(&p_rot);
+
+    let (m_rot_bad, p_rot_bad) = build_model(
+        "rotated_bad",
+        Some((DType::Q4G32, 7, q4_bytes)),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_rot_bad.lm_head_dsp_info_any(), None);
+    drop(m_rot_bad);
+    let _ = std::fs::remove_file(&p_rot_bad);
 
     let (m_q3, p_q3) = build_model(
         "q3",
@@ -3849,9 +3859,19 @@ fn qwen4_moe_hexagon_lm_head_dsp_info_any_accepts_q4_and_rejects_invalid() {
         0x2000_0000,
         expected_sc_off,
     );
-    assert_eq!(m_q3.lm_head_dsp_info_any(), None);
+    assert_eq!(m_q3.lm_head_dsp_info_any(), Some((0x2000_0000, expected_sc_off, false)));
     drop(m_q3);
     let _ = std::fs::remove_file(&p_q3);
+
+    let (m_q3_rot, p_q3_rot) = build_model(
+        "q3_rot",
+        Some((DType::Q3G32, 6, vec![0u8; q3_g32_total_bytes(cfg.vocab_size, cfg.hidden_size)])),
+        0x2000_0000,
+        expected_sc_off,
+    );
+    assert_eq!(m_q3_rot.lm_head_dsp_info_any(), Some((0x2000_0000, expected_sc_off, false)));
+    drop(m_q3_rot);
+    let _ = std::fs::remove_file(&p_q3_rot);
 
     let (m_q2_32, p_q2_32) = build_model(
         "q2_32",
@@ -4388,10 +4408,16 @@ fn budget_counts_output_hc_buffer_matching_model() {
     let sh_inter = cfg.shared_expert_intermediate_size;
     let inter = cfg.moe_intermediate_size;
 
-    let write_pack = |path: &std::path::Path, ohc_had: u32| {
+    let write_pack = |path: &std::path::Path, ohc_dt: DType, ohc_had: u32| {
         let mut wr = AegonWriter::create(path, ArchId::QwenMoE, &cfg.to_json_bytes(), b"").unwrap();
         let f32_zeros = |n: usize| vec![0u8; n * 4];
         let q4_zeros = |r: usize, c: usize| vec![0u8; q4_g32_total_bytes(r, c)];
+        let ohc_down_bytes = match ohc_dt {
+            DType::Q4G32 => q4_zeros(lr, hc_hs),
+            DType::Q3G32 => vec![0u8; aegon_core::quant::q3_g32_total_bytes(lr, hc_hs)],
+            DType::Q2G64 => vec![0u8; aegon_core::quant::q2_g64_total_bytes(lr, hc_hs)],
+            _ => unreachable!(),
+        };
         let rec = ExpertDType::Q2G64.record_bytes(hs, inter);
 
         let p = "blk.0";
@@ -4414,19 +4440,27 @@ fn budget_counts_output_hc_buffer_matching_model() {
         wr.add_tensor_with_flags(&format!("{p}.ffn_down_shexp.weight"), DType::Q4G32, &[hs as u64, sh_inter as u64], 0, &q4_zeros(hs, sh_inter)).unwrap();
         wr.add_tensor_with_flags(&format!("{p}.exps_q2g64"), DType::Q2G64, &[4, rec as u64], 0, &vec![0u8; 4 * rec]).unwrap();
         wr.add_tensor_with_flags("output_hc_norm.weight", DType::F32, &[hc_hs as u64], 0, &f32_zeros(hc_hs)).unwrap();
-        wr.add_tensor_with_flags("output_hc_down.weight", DType::Q4G32, &[lr as u64, hc_hs as u64], ohc_had, &q4_zeros(lr, hc_hs)).unwrap();
+        wr.add_tensor_with_flags("output_hc_down.weight", ohc_dt, &[lr as u64, hc_hs as u64], ohc_had, &ohc_down_bytes).unwrap();
         wr.add_tensor_with_flags("output_hc_up.weight", DType::Q4G32, &[hc_hs as u64, lr as u64], 0, &q4_zeros(hc_hs, lr)).unwrap();
         wr.add_tensor_with_flags("output.weight", DType::Q4G32, &[cfg.vocab_size as u64, hs as u64], 0, &q4_zeros(cfg.vocab_size, hs)).unwrap();
         wr.finish().unwrap();
     };
 
     let p_on = std::env::temp_dir().join(format!("aegon_ohc_on_{}.aegon", std::process::id()));
+    let p_rot = std::env::temp_dir().join(format!("aegon_ohc_rot_{}.aegon", std::process::id()));
+    let p_q3_rot = std::env::temp_dir().join(format!("aegon_ohc_q3_rot_{}.aegon", std::process::id()));
     let p_off = std::env::temp_dir().join(format!("aegon_ohc_off_{}.aegon", std::process::id()));
-    write_pack(&p_on, 0);
-    write_pack(&p_off, 6);
+    write_pack(&p_on, DType::Q4G32, 0);
+    write_pack(&p_rot, DType::Q4G32, 6);
+    write_pack(&p_q3_rot, DType::Q3G32, 6);
+    write_pack(&p_off, DType::Q2G64, 0);
     let w_on = aegon_core::weights::WeightSource::open(&p_on).unwrap();
+    let w_rot = aegon_core::weights::WeightSource::open(&p_rot).unwrap();
+    let w_q3_rot = aegon_core::weights::WeightSource::open(&p_q3_rot).unwrap();
     let w_off = aegon_core::weights::WeightSource::open(&p_off).unwrap();
     let wb_on = qwen4_moe_static_weight_breakdown(&w_on, &cfg).unwrap();
+    let wb_rot = qwen4_moe_static_weight_breakdown(&w_rot, &cfg).unwrap();
+    let wb_q3_rot = qwen4_moe_static_weight_breakdown(&w_q3_rot, &cfg).unwrap();
     let wb_off = qwen4_moe_static_weight_breakdown(&w_off, &cfg).unwrap();
 
     let norm_b = (hc_hs * 4) as u64;
@@ -4438,10 +4472,16 @@ fn budget_counts_output_hc_buffer_matching_model() {
     );
     assert_eq!(expected, 2_392_064);
     assert_eq!(wb_on.trunk_plus_lm_bytes - wb_off.trunk_plus_lm_bytes, expected);
+    assert_eq!(wb_rot.trunk_plus_lm_bytes - wb_off.trunk_plus_lm_bytes, expected);
+    assert_eq!(wb_q3_rot.trunk_plus_lm_bytes - wb_off.trunk_plus_lm_bytes, expected);
     assert_eq!(wb_on.output_hc_bytes, expected);
+    assert_eq!(wb_rot.output_hc_bytes, expected);
+    assert_eq!(wb_q3_rot.output_hc_bytes, expected);
     assert_eq!(wb_off.output_hc_bytes, 0);
 
     let _ = std::fs::remove_file(&p_on);
+    let _ = std::fs::remove_file(&p_rot);
+    let _ = std::fs::remove_file(&p_q3_rot);
     let _ = std::fs::remove_file(&p_off);
 }
 
@@ -6010,8 +6050,17 @@ fn t3hc_q3g32_had6_budget_and_cpu_fallbacks_match_unrotated() {
     let bws = WeightSource::open(&bpath).unwrap();
     let _ = std::fs::remove_file(&bpath);
     let wb = qwen4_moe_static_weight_breakdown(&bws, &bcfg).unwrap();
-    assert_eq!(wb.output_hc_bytes, 0);
-    assert!(wb.trunk_plus_lm_bytes > 0);
+    let expected_ohc = align_up(
+        align_up(
+            align_up((bhc_hs * 4) as u64, DATA_ALIGN)
+                + bws.q4_soa_size_bytes("output_hc_down.weight").unwrap() as u64,
+            DATA_ALIGN,
+        ) + bws.q4_soa_size_bytes("output_hc_up.weight").unwrap() as u64,
+        4096,
+    );
+    let expected_lm = align_up(bws.q4_soa_size_bytes("output.weight").unwrap() as u64, 4096);
+    assert_eq!(wb.output_hc_bytes, expected_ohc);
+    assert!(wb.trunk_plus_lm_bytes >= expected_ohc + expected_lm);
 
     let (_va, mut sess, _ctr, old_tmp) = make_tracking_step_link_session("t3hc_cpu_fb");
     let _ = std::fs::remove_file(&old_tmp);
