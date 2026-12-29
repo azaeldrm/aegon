@@ -208,7 +208,10 @@ static void *hmx_sim_worker_trampoline(void *arg) {
 static inline void dispatch_current_job(void) {
 #ifdef AEGON_HMX_HOST_SIM
     if ((g_ctx.job_kind == JOB_KIND_HMX_Q4_GEMM_B
-         || g_ctx.job_kind == JOB_KIND_HMX_FUSED_GU_GEGLU)
+         || g_ctx.job_kind == JOB_KIND_HMX_FUSED_GU_GEGLU
+         || g_ctx.job_kind == JOB_KIND_HMX_FITQ_PACK_ACT
+         || g_ctx.job_kind == JOB_KIND_FITQ_DENSE_GEMV
+         || g_ctx.job_kind == JOB_KIND_FITQ_DENSE_FWHT_OUT)
         && g_ctx.n_threads > 1u) {
         pthread_t th[MAX_WORKERS];
         uint32_t nt = g_ctx.n_threads;

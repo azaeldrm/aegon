@@ -50,6 +50,137 @@ static uint32_t f32_to_bits(float f) {
     return u;
 }
 
+typedef struct {
+    uint8_t family;
+    uint8_t vec_len;
+    uint8_t window_l;
+    uint8_t ks_c;
+    uint8_t f_bits;
+    uint8_t sc;
+    uint8_t delta;
+    uint8_t words_per_tile;
+    int16_t centre_x2;
+} ref_fitq_code_t;
+
+static const ref_fitq_code_t k_ref_codes[16] = {
+    { 0u, 16u, 32u,  8u, 0u, 1u, 0u,  4u,   3 },
+    { 1u, 16u, 32u, 12u, 0u, 1u, 0u,  6u,   2 },
+    { 2u,  8u, 32u,  8u, 0u, 1u, 0u,  8u,  15 },
+    { 3u,  8u, 32u, 10u, 0u, 1u, 0u, 10u,  30 },
+    { 3u,  8u, 32u, 12u, 0u, 1u, 0u, 12u,  30 },
+    { 3u,  4u, 32u,  7u, 0u, 1u, 0u, 14u,  30 },
+    { 4u,  4u, 32u,  8u, 0u, 1u, 0u, 16u,  45 },
+    { 4u,  4u, 32u, 10u, 0u, 1u, 0u, 20u,  45 },
+    { 3u,  4u, 32u,  8u, 1u, 1u, 8u, 24u,  38 },
+    { 3u,  4u, 24u,  6u, 2u, 1u, 4u, 28u,  42 },
+    { 4u,  4u, 32u,  8u, 2u, 1u, 4u, 32u,  57 },
+    { 4u,  4u, 32u, 10u, 2u, 1u, 4u, 36u,  57 },
+    { 4u,  4u, 32u,  8u, 3u, 4u, 7u, 40u, 229 },
+    { 4u,  4u, 24u,  6u, 4u, 3u, 4u, 44u, 195 },
+    { 5u,  4u, 32u,  8u, 4u, 3u, 4u, 48u, 240 },
+    { 0u,  0u,  0u,  0u, 0u, 0u, 0u,  0u, 256 },
+};
+
+static const uint32_t k_ref_k0[4] = {
+    0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u
+};
+
+static const uint32_t k_ref_k1[4] = {
+    0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u
+};
+
+static uint32_t ref_get_bit_msb(const uint32_t *words, uint32_t pos) {
+    uint32_t w = words[pos >> 5];
+    uint32_t sh = 31u - (pos & 31u);
+    return (w >> sh) & 1u;
+}
+
+static void ref_decode_tile_q(uint32_t code_id, const uint32_t *words, uint8_t *out_q) {
+    const ref_fitq_code_t *cm = &k_ref_codes[code_id];
+    uint32_t vec_len = cm->vec_len;
+    uint32_t n_steps = 256u / vec_len;
+    uint32_t ks_c = cm->ks_c;
+    uint32_t win_l = cm->window_l;
+    uint32_t f_bits = cm->f_bits;
+    uint32_t total_bits = n_steps * ks_c;
+    uint32_t wc = (total_bits + 31u) >> 5;
+    uint32_t fw[64];
+    memset(fw, 0, sizeof(fw));
+
+    if (f_bits > 0u) {
+        const uint32_t *pw = words + wc;
+        if (f_bits == 1u) {
+            for (uint32_t g = 0u; g < n_steps / 8u; g++) {
+                uint32_t u = pw[g];
+                for (uint32_t s = 0u; s < 8u; s++) fw[8u * g + s] = (u >> s) & 0x01010101u;
+            }
+        } else if (f_bits == 2u) {
+            for (uint32_t g = 0u; g < n_steps / 4u; g++) {
+                uint32_t u = pw[g];
+                for (uint32_t s = 0u; s < 4u; s++) fw[4u * g + s] = (u >> (2u * s)) & 0x03030303u;
+            }
+        } else if (f_bits == 3u) {
+            for (uint32_t g = 0u; g < n_steps / 8u; g++) {
+                uint32_t u0 = pw[3u * g + 0u];
+                uint32_t u1 = pw[3u * g + 1u];
+                uint32_t u2 = pw[3u * g + 2u];
+                fw[8u * g + 0u] = u0 & 0x07070707u;
+                fw[8u * g + 1u] = (u0 >> 3) & 0x07070707u;
+                fw[8u * g + 2u] = u1 & 0x07070707u;
+                fw[8u * g + 3u] = (u1 >> 3) & 0x07070707u;
+                fw[8u * g + 4u] = u2 & 0x07070707u;
+                fw[8u * g + 5u] = (u2 >> 3) & 0x07070707u;
+                fw[8u * g + 6u] = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+                fw[8u * g + 7u] = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+            }
+        } else {
+            for (uint32_t g = 0u; g < n_steps / 2u; g++) {
+                uint32_t u = pw[g];
+                fw[2u * g + 0u] = u & 0x0F0F0F0Fu;
+                fw[2u * g + 1u] = (u >> 4) & 0x0F0F0F0Fu;
+            }
+        }
+    }
+
+    uint32_t nq = vec_len >> 2;
+    for (uint32_t t = 0u; t < n_steps; t++) {
+        int32_t end_bit = (int32_t)((t + 1u) * ks_c);
+        uint32_t st = 0u;
+        for (int32_t i = 0; i < (int32_t)win_l; i++) {
+            int32_t pos = end_bit - (int32_t)win_l + i;
+            while (pos < 0) pos += (int32_t)total_bits;
+            pos %= (int32_t)total_bits;
+            st = (st << 1) | ref_get_bit_msb(words, (uint32_t)pos);
+        }
+        uint32_t ph = t & 3u;
+        uint32_t a = st * k_ref_k0[ph];
+        uint32_t b = st * k_ref_k1[ph];
+        for (uint32_t q = 0u; q < nq; q++) {
+            uint32_t cw = 0u;
+            if (cm->family == 0u) {
+                cw = (a >> (2u * q)) & 0x03030303u;
+            } else if (cm->family == 1u) {
+                uint32_t s = a - ((a >> 1) & 0x55555555u);
+                cw = (s >> (2u * q)) & 0x03030303u;
+            } else if (cm->family == 2u) {
+                cw = (q == 0u ? a : (a >> 4)) & 0x0F0F0F0Fu;
+            } else if (cm->family == 3u) {
+                uint32_t x = (q == 0u) ? a : b;
+                cw = x - 15u * ((x >> 4) & 0x0F0F0F0Fu);
+            } else if (cm->family == 4u) {
+                cw = (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (b & 0x0F0F0F0Fu);
+            } else {
+                cw = (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (b - 15u * ((b >> 4) & 0x0F0F0F0Fu));
+            }
+            for (uint32_t e = 0u; e < 4u; e++) {
+                uint32_t cv = (cw >> (8u * e)) & 0xFFu;
+                uint32_t fv = f_bits ? ((fw[t] >> (8u * e)) & 0xFFu) : 0u;
+                out_q[t * vec_len + 4u * q + e] = (uint8_t)(cm->sc * cv + cm->delta * fv);
+            }
+        }
+    }
+}
+
 static uint8_t *build_fitq_matrix(
     uint32_t code_id,
     uint32_t rows,
@@ -100,7 +231,7 @@ static uint8_t *build_fitq_matrix(
     hdr->rot_in = rot_in;
     hdr->rot_out = rot_out;
     hdr->unit_bits = (code_id == FITQ_PLAIN8_CODE_ID) ? f32_to_bits(1.0f) : f32_to_bits(unit);
-    hdr->flags = (code_id == FITQ_PLAIN8_CODE_ID) ? 0u : FITQ_EXPERT_FLAG_HVX_INTERLEAVED;
+    hdr->flags = FITQ_EXPERT_FLAG_HVX_INTERLEAVED;
     hdr->streams_off_w = (uint32_t)(streams_off >> 2);
     hdr->srow_off_w = (uint32_t)(srow_off >> 2);
     hdr->in_signs_off_w = (uint32_t)(in_signs_off >> 2);
@@ -151,7 +282,7 @@ static void ref_expand_fitq_32rows_kchunk(
     const uint32_t *streams = words + hdr->streams_off_w;
     uint32_t code_id = hdr->code_id;
     uint32_t kt = k_len >> 5;
-    int16_t cx2 = g_fitq_centre_x2[code_id];
+    int16_t cx2 = k_ref_codes[code_id].centre_x2;
     uint16_t half_ws = (code_id == FITQ_PLAIN8_CODE_ID)
         ? 0x2000u
         : f32_to_f16_bits(0.5f * fitq_f32_from_bits(hdr->unit_bits));
@@ -159,7 +290,6 @@ static void ref_expand_fitq_32rows_kchunk(
 
     uint8_t tile_q[256];
     uint32_t tw[64];
-    uint32_t fwt[64];
     uint8_t blk[32][32];
 
     for (uint32_t g = 0u; g < kt; g++) {
@@ -172,7 +302,7 @@ static void ref_expand_fitq_32rows_kchunk(
         } else {
             uint32_t nt_n = hdr->rows >> 4;
             uint32_t nt_k = cols >> 4;
-            uint32_t w_words = g_fitq_codes[code_id].words_per_tile;
+            uint32_t w_words = k_ref_codes[code_id].words_per_tile;
             uint32_t t_lo = r0 >> 4;
             uint32_t t0 = t_lo & ~31u;
             uint32_t g_tiles = (nt_n - t0 < 32u) ? (nt_n - t0) : 32u;
@@ -184,7 +314,7 @@ static void ref_expand_fitq_32rows_kchunk(
                     for (uint32_t w = 0u; w < w_words; w++) {
                         tw[w] = streams[grp_off + ((size_t)kti * w_words + w) * g_tiles + lane];
                     }
-                    fitq_decode_tile_q_scalar(code_id, tw, tile_q, fwt);
+                    ref_decode_tile_q(code_id, tw, tile_q);
                     for (uint32_t tr = 0u; tr < 16u; tr++) {
                         memcpy(&blk[rh * 16u + tr][ch * 16u], tile_q + tr * 16u, 16u);
                     }
@@ -219,7 +349,7 @@ static void ref_fitq_gemm_f32(
     const uint32_t *out_signs = (hdr->rot_out > 1u) ? (words + hdr->out_signs_off_w) : NULL;
     uint32_t code_id = hdr->code_id;
     float unit = (code_id == FITQ_PLAIN8_CODE_ID) ? 1.0f : fitq_f32_from_bits(hdr->unit_bits);
-    float centre = (code_id == FITQ_PLAIN8_CODE_ID) ? 128.0f : g_fitq_codes[code_id].centre;
+    float centre = 0.5f * (float)k_ref_codes[code_id].centre_x2;
 
     float *x_rot_b = (float *)xalloc_aligned(128u, (size_t)batch * cols * 4u);
     for (uint32_t t = 0u; t < batch; t++) {
@@ -248,9 +378,8 @@ static void ref_fitq_gemm_f32(
     } else {
         uint32_t nt_n = rows >> 4;
         uint32_t nt_k = cols >> 4;
-        uint32_t w_words = g_fitq_codes[code_id].words_per_tile;
+        uint32_t w_words = k_ref_codes[code_id].words_per_tile;
         uint32_t tw[64];
-        uint32_t fwt[64];
         uint8_t tile_q[256];
         for (uint32_t tg = 0u; tg < nt_n; tg++) {
             uint32_t t0 = tg & ~31u;
@@ -263,7 +392,7 @@ static void ref_fitq_gemm_f32(
                 for (uint32_t w = 0u; w < w_words; w++) {
                     tw[w] = streams[grp_off + ((size_t)kt * w_words + w) * g_tiles + lane];
                 }
-                fitq_decode_tile_q_scalar(code_id, tw, tile_q, fwt);
+                ref_decode_tile_q(code_id, tw, tile_q);
                 for (uint32_t tr = 0u; tr < 16u; tr++) {
                     uint32_t r = rbase + tr;
                     const uint8_t *qr = tile_q + tr * 16u;
@@ -339,6 +468,21 @@ static void init_sim_dsp(uint32_t n_threads) {
     g_ctx.x_sc_hf = g_x_sc_hf_l2[0];
     g_ctx.x_sc_f32 = g_x_sc_f32_l2[0];
     g_ctx.x_sum_x8 = g_x_sum_l2[0];
+    for (uint32_t q = 0u; q < 4u; q++) g_ctx.x_q3[q] = g_x_q3_q[0][q];
+    g_ctx.x_q3_sc_hf = g_x_q3_sc_hf[0];
+    g_ctx.x_q3_sum_x7 = g_x_q3_sum_x7[0];
+    g_ctx.x_q2_sum_x3 = g_x_q2_sum_x3[0];
+    for (uint32_t q = 0u; q < 4u; q++) g_ctx.x_q2g64[q] = g_x_q2g64_q[0][q];
+    g_ctx.x_q2g64_sc_hf = g_x_q2g64_sc_hf[0];
+    g_ctx.x_q2g64_sum_even_x3 = g_x_q2g64_sum_even_x3[0];
+    g_ctx.x_q2g64_sum_odd_x3 = g_x_q2g64_sum_odd_x3[0];
+    for (uint32_t t = 0u; t < MAX_WORKERS; t++) {
+        g_ctx.thr_out_v[t] = (float *)(g_ctx.vtcm_base + VTCM_THR_OUT_OFF + t * 128u);
+    }
+    g_ctx.f16_lut = (float *)(g_ctx.vtcm_base + VTCM_F16_LUT_OFF);
+    for (uint32_t h = 0u; h < 65536u; h++) {
+        g_ctx.f16_lut[h] = f16_bits_to_f32((uint16_t)h);
+    }
     g_hmx.vtcm_base = g_ctx.vtcm_base + VTCM_HMX_OFF;
     g_hmx.vtcm_bytes = VTCM_HMX_SIZE;
     g_hmx.ok = 1u;
@@ -356,7 +500,9 @@ static void free_sim_dsp(void) {
 
 static int test_tile_expand_exact(void) {
     uint64_t rng = 0x123456789ABCDEF0ULL;
-    static const uint32_t codes[] = { 0u, 1u, 2u, 4u, 6u, 7u, 8u, 10u, 12u, 14u, 15u };
+    static const uint32_t codes[] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u
+    };
     uint32_t rows = 512u, cols = 256u;
     uint16_t *got = (uint16_t *)xalloc_aligned(128u, (size_t)(cols / 32u) * 2048u);
     uint16_t *ref = (uint16_t *)xalloc_aligned(128u, (size_t)(cols / 32u) * 2048u);
@@ -438,8 +584,8 @@ static int test_tile_gemm(void) {
         g_hmx.ok = 1u;
         g_hmx_act.packed_valid = 0u;
         int ok = dispatch_hmx_fitq_gemm_b(rec, x_b, c->rows, c->cols, c->batch, y_hmx);
-        if (!ok) {
-            fprintf(stderr, "FAIL %s: dispatch_hmx_fitq_gemm_b returned 0\n", c->label);
+        if (ok <= 0) {
+            fprintf(stderr, "FAIL %s: dispatch_hmx_fitq_gemm_b returned %d\n", c->label, ok);
             fails++;
         } else if (c->check_exact_ref) {
             float *y_ref = (float *)xalloc_aligned(128u, (size_t)c->batch * c->rows * 4u);
@@ -837,6 +983,490 @@ static int verify_slab_from_files(
     return (rc_hmx != 0 || rc_hvx != 0 || werr != 0) ? 1 : 0;
 }
 
+static void fill_random_q4_soa(uint8_t *slab, size_t *off, uint32_t rows, uint32_t cols, uint32_t *qs_off, uint32_t *sc_off, float sc_val, uint64_t *rng) {
+    size_t q_bytes = (size_t)rows * (cols >> 1);
+    size_t s_bytes = (size_t)rows * (cols >> 5) * 2u;
+    size_t q_pos = align_up_sz(*off, 128u);
+    for (size_t i = 0u; i < q_bytes; i++) slab[q_pos + i] = (uint8_t)(rng_next(rng) & 255u);
+    size_t s_pos = align_up_sz(q_pos + q_bytes, 128u);
+    uint16_t *sc = (uint16_t *)(slab + s_pos);
+    for (size_t i = 0u; i < s_bytes / 2u; i++) {
+        float mag = 0.5f + 0.5f * (float)((rng_next(rng) & 255u) / 255.0f);
+        sc[i] = f32_to_f16_bits(sc_val * mag);
+    }
+    *off = s_pos + s_bytes;
+    *qs_off = (uint32_t)q_pos;
+    *sc_off = (uint32_t)s_pos;
+}
+
+static int test_reg_h1(void) {
+    uint64_t rng = 0x1111222233334444ULL;
+    const uint32_t num_layers = 2u;
+    const uint32_t hs = 512u, inter = 1024u;
+    const uint32_t n_heads = 8u, n_kv = 4u, hd = 64u;
+    const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd;
+    const uint32_t kv_cap = 64u, batch = 32u;
+
+    uint8_t *slab = (uint8_t *)xalloc_aligned(128u, 32u * 1024u * 1024u);
+    size_t slab_off = 0u, state_off = 0u;
+    qwen35_slab_desc_t sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.num_layers = num_layers;
+    sd.hidden_size = hs;
+    sd.intermediate_size = inter;
+    sd.num_heads = n_heads;
+    sd.num_kv_heads = n_kv;
+    sd.head_dim = hd;
+    sd.rotary_dim = hd;
+    sd.kv_capacity = kv_cap;
+    sd.rms_norm_eps = 1e-5f;
+    sd.attention_scale = 1.0f / sqrtf((float)hd);
+    sd.flags = QWEN35_SLAB_FLAG_QK_NORM;
+
+    float *norm_tmp = (float *)xalloc_aligned(128u, hs * 4u);
+    for (uint32_t li = 0u; li < num_layers; li++) {
+        qwen35_layer_desc_t *L = &sd.layers[li];
+        L->layer_idx = li;
+        L->is_full_attn = QWEN35_LAYER_FULL_ATTN;
+        L->fitq_mask = 0x7Fu;
+        for (uint32_t i = 0u; i < hs; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+        L->attn_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hs * 4u);
+        for (uint32_t i = 0u; i < hs; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+        L->post_attn_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hs * 4u);
+        for (uint32_t i = 0u; i < hd; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+        L->q_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hd * 4u);
+        for (uint32_t i = 0u; i < hd; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+        L->k_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hd * 4u);
+
+        uint32_t mr[7] = { q_dim, kv_dim, kv_dim, hs, inter, inter, hs };
+        uint32_t mc[7] = { hs, hs, hs, q_dim, hs, hs, inter };
+        uint32_t *offs[7] = {
+            &L->q_qs_off, &L->k_qs_off, &L->v_qs_off, &L->o_qs_off,
+            &L->ffn_gate_qs_off, &L->ffn_up_qs_off, &L->ffn_down_qs_off
+        };
+        for (uint32_t s = 0u; s < 7u; s++) {
+            uint32_t force_hvx = (s == 3u || s == 6u) ? 1u : 0u;
+            float unit = force_hvx ? 1e-9f : 0.0625f;
+            float srow_amp = force_hvx ? 1e6f : 0.008f;
+            size_t mb = 0u;
+            uint8_t *m = build_fitq_matrix(6u, mr[s], mc[s], 256u, 1u, unit, srow_amp, &rng, &mb);
+            *offs[s] = (uint32_t)append_blob(slab, &slab_off, m, mb);
+            free(m);
+        }
+        size_t kv_bytes = (size_t)n_kv * kv_cap * hd * 2u;
+        L->kv_k_off = (uint32_t)state_off;
+        state_off += align_up_sz(kv_bytes, 128u);
+        L->kv_v_off = (uint32_t)state_off;
+        state_off += align_up_sz(kv_bytes, 128u);
+    }
+    free(norm_tmp);
+
+    float *aux_all = (float *)xalloc_aligned(128u, (size_t)batch * 128u * 4u);
+    for (uint32_t t = 0u; t < batch; t++) {
+        float *c = aux_all + (size_t)t * 128u;
+        float *s = c + 64u;
+        for (uint32_t j = 0u; j < hd / 2u; j++) {
+            float ang = (float)t * powf(10000.0f, -2.0f * (float)j / (float)hd);
+            c[j] = cosf(ang);
+            s[j] = sinf(ang);
+        }
+    }
+
+    int fails = 0;
+    uint8_t *st_hmx = (uint8_t *)xalloc_aligned(128u, state_off);
+    uint8_t *st_hvx = (uint8_t *)xalloc_aligned(128u, state_off);
+    float *h_in = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+    float *out_hmx = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+    float *out_hvx = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+    g_hmx.ok = 1u;
+    g_hmx.step = HMX_STEP_OK;
+    g_hmx_act.packed_valid = 0u;
+
+    for (uint32_t call = 0u; call < 2u; call++) {
+        for (size_t i = 0u; i < (size_t)batch * hs; i++) h_in[i] = rng_f32(&rng, 0.5f);
+        memset(st_hmx, 0, state_off);
+        memset(st_hvx, 0, state_off);
+        uint64_t sub_ticks[3] = { 0u, 0u, 0u };
+        uint64_t hmx_counts[2] = { 0u, 0u };
+        uint64_t attn_sub[4] = { 0u, 0u, 0u, 0u };
+        uint64_t dn_sub[4] = { 0u, 0u, 0u, 0u };
+
+        memcpy(g_prefill_l2, h_in, (size_t)batch * hs * 4u);
+        int rc_hmx = run_qwen35_slab_batch_hmx_body(
+            slab, &sd, 0u, batch, aux_all, st_hmx, sub_ticks, hmx_counts, attn_sub, dn_sub
+        );
+        memcpy(out_hmx, g_prefill_l2, (size_t)batch * hs * 4u);
+
+        memcpy(g_prefill_l2, h_in, (size_t)batch * hs * 4u);
+        int rc_hvx = run_qwen35_slab_batch_body(
+            slab, &sd, 0u, batch, aux_all, st_hvx, NULL, 0u, sub_ticks
+        );
+        memcpy(out_hvx, g_prefill_l2, (size_t)batch * hs * 4u);
+
+        err_stats_t e = cmp_f32(out_hmx, out_hvx, (size_t)batch * hs);
+        int bad = (rc_hmx != 0 || rc_hvx != 0 || g_hmx.ok != 1u
+                   || hmx_counts[0] != 10u || hmx_counts[1] != 0u
+                   || e.cos_sim < 0.9999 || e.rel_l2 > 2.5e-2);
+        printf("%s reg_h1_call%u: ok=%u hmx=(%llu,%llu) rel=%.2e cos=%.6f max=%.2e\n",
+               bad ? "FAIL" : "PASS", call, g_hmx.ok,
+               (unsigned long long)hmx_counts[0], (unsigned long long)hmx_counts[1],
+               e.rel_l2, e.cos_sim, e.max_abs);
+        if (bad) fails++;
+    }
+
+    free(slab);
+    free(aux_all);
+    free(st_hmx);
+    free(st_hvx);
+    free(h_in);
+    free(out_hmx);
+    free(out_hvx);
+    return fails;
+}
+
+static int test_reg_h2(void) {
+    uint64_t rng = 0x5555666677778888ULL;
+    const uint32_t num_layers = 2u;
+    const uint32_t hs = 512u, inter = 1024u;
+    const uint32_t n_heads = 8u, n_kv = 4u, hd = 64u;
+    const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd;
+    const uint32_t kv_cap = 64u, batch = 32u;
+
+    uint8_t *slab = (uint8_t *)xalloc_aligned(128u, 32u * 1024u * 1024u);
+    size_t slab_off = 0u, state_off = 0u;
+    qwen35_slab_desc_t sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.num_layers = num_layers;
+    sd.hidden_size = hs;
+    sd.intermediate_size = inter;
+    sd.num_heads = n_heads;
+    sd.num_kv_heads = n_kv;
+    sd.head_dim = hd;
+    sd.rotary_dim = hd;
+    sd.kv_capacity = kv_cap;
+    sd.rms_norm_eps = 1e-5f;
+    sd.attention_scale = 1.0f / sqrtf((float)hd);
+    sd.flags = QWEN35_SLAB_FLAG_QK_NORM;
+
+    static const uint32_t is_fitq[2][7] = {
+        { 1u, 0u, 0u, 1u, 1u, 0u, 0u },
+        { 0u, 1u, 0u, 0u, 0u, 1u, 1u },
+    };
+
+    float *norm_tmp = (float *)xalloc_aligned(128u, hs * 4u);
+    for (uint32_t li = 0u; li < num_layers; li++) {
+        qwen35_layer_desc_t *L = &sd.layers[li];
+        L->layer_idx = li;
+        L->is_full_attn = QWEN35_LAYER_FULL_ATTN;
+        for (uint32_t i = 0u; i < hs; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+        L->attn_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hs * 4u);
+        for (uint32_t i = 0u; i < hs; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+        L->post_attn_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hs * 4u);
+        for (uint32_t i = 0u; i < hd; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+        L->q_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hd * 4u);
+        for (uint32_t i = 0u; i < hd; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+        L->k_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hd * 4u);
+
+        uint32_t mr[7] = { q_dim, kv_dim, kv_dim, hs, inter, inter, hs };
+        uint32_t mc[7] = { hs, hs, hs, q_dim, hs, hs, inter };
+        uint32_t *qoffs[7] = {
+            &L->q_qs_off, &L->k_qs_off, &L->v_qs_off, &L->o_qs_off,
+            &L->ffn_gate_qs_off, &L->ffn_up_qs_off, &L->ffn_down_qs_off
+        };
+        uint32_t *soffs[7] = {
+            &L->q_sc_off, &L->k_sc_off, &L->v_sc_off, &L->o_sc_off,
+            &L->ffn_gate_sc_off, &L->ffn_up_sc_off, &L->ffn_down_sc_off
+        };
+        for (uint32_t s = 0u; s < 7u; s++) {
+            if (is_fitq[li][s]) {
+                L->fitq_mask |= 1u << s;
+                size_t mb = 0u;
+                uint8_t *m = build_fitq_matrix(6u, mr[s], mc[s], 256u, 1u, 0.0625f, 0.008f, &rng, &mb);
+                *qoffs[s] = (uint32_t)append_blob(slab, &slab_off, m, mb);
+                free(m);
+            } else {
+                fill_random_q4_soa(slab, &slab_off, mr[s], mc[s], qoffs[s], soffs[s], 0.005f, &rng);
+            }
+        }
+        size_t kv_bytes = (size_t)n_kv * kv_cap * hd * 2u;
+        L->kv_k_off = (uint32_t)state_off;
+        state_off += align_up_sz(kv_bytes, 128u);
+        L->kv_v_off = (uint32_t)state_off;
+        state_off += align_up_sz(kv_bytes, 128u);
+    }
+    free(norm_tmp);
+
+    float *aux_all = (float *)xalloc_aligned(128u, (size_t)batch * 128u * 4u);
+    for (uint32_t t = 0u; t < batch; t++) {
+        float *c = aux_all + (size_t)t * 128u;
+        float *s = c + 64u;
+        for (uint32_t j = 0u; j < hd / 2u; j++) {
+            float ang = (float)t * powf(10000.0f, -2.0f * (float)j / (float)hd);
+            c[j] = cosf(ang);
+            s[j] = sinf(ang);
+        }
+    }
+    float *h_in = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+    for (size_t i = 0u; i < (size_t)batch * hs; i++) h_in[i] = rng_f32(&rng, 0.5f);
+    uint8_t *st_hmx = (uint8_t *)xalloc_aligned(128u, state_off);
+    uint8_t *st_hvx = (uint8_t *)xalloc_aligned(128u, state_off);
+    float *out_hmx = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+    float *out_hvx = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+
+    uint64_t sub_ticks[3] = { 0u, 0u, 0u };
+    uint64_t hmx_counts[2] = { 0u, 0u };
+    uint64_t attn_sub[4] = { 0u, 0u, 0u, 0u };
+    uint64_t dn_sub[4] = { 0u, 0u, 0u, 0u };
+
+    g_hmx.ok = 1u;
+    g_hmx.step = HMX_STEP_OK;
+    g_hmx_act.packed_valid = 0u;
+    memcpy(g_prefill_l2, h_in, (size_t)batch * hs * 4u);
+    int rc_hmx = run_qwen35_slab_batch_hmx_body(
+        slab, &sd, 0u, batch, aux_all, st_hmx, sub_ticks, hmx_counts, attn_sub, dn_sub
+    );
+    memcpy(out_hmx, g_prefill_l2, (size_t)batch * hs * 4u);
+
+    g_hmx.ok = 0u;
+    g_hmx.step = HMX_STEP_DISABLED;
+    memcpy(g_prefill_l2, h_in, (size_t)batch * hs * 4u);
+    int rc_hvx = run_qwen35_slab_batch_body(
+        slab, &sd, 0u, batch, aux_all, st_hvx, NULL, 0u, sub_ticks
+    );
+    memcpy(out_hvx, g_prefill_l2, (size_t)batch * hs * 4u);
+
+    err_stats_t e = cmp_f32(out_hmx, out_hvx, (size_t)batch * hs);
+    int bad = (rc_hmx != 0 || rc_hvx != 0
+               || hmx_counts[0] != 14u || hmx_counts[1] != 0u
+               || e.cos_sim < 0.9999 || e.rel_l2 > 2.5e-2);
+    printf("%s reg_h2_mixed_fitq_q4: rc=(%d,%d) hmx=(%llu,%llu) rel=%.2e cos=%.6f max=%.2e\n",
+           bad ? "FAIL" : "PASS", rc_hmx, rc_hvx,
+           (unsigned long long)hmx_counts[0], (unsigned long long)hmx_counts[1],
+           e.rel_l2, e.cos_sim, e.max_abs);
+
+    free(slab);
+    free(aux_all);
+    free(h_in);
+    free(st_hmx);
+    free(st_hvx);
+    free(out_hmx);
+    free(out_hvx);
+    return bad ? 1 : 0;
+}
+
+static int test_reg_m2_m5_m6(void) {
+    int fails = 0;
+    uint64_t rng = 0x9999AAAABBBBCCCCULL;
+
+    {
+        uint32_t rows = 512u, cols = 4096u, batch = 32u;
+        uint8_t *rec = build_fitq_matrix(6u, rows, cols, 2048u, 1u, 0.0625f, 0.02f, &rng, NULL);
+        float *x_b = (float *)xalloc_aligned(128u, (size_t)batch * cols * 4u);
+        float *y_got = (float *)xalloc_aligned(128u, (size_t)batch * rows * 4u);
+        float *y_hvx = (float *)xalloc_aligned(128u, (size_t)batch * rows * 4u);
+        for (size_t i = 0u; i < (size_t)batch * cols; i++) x_b[i] = rng_f32(&rng, 0.5f);
+        dispatch_fitq_dense_gemm_hvx_b(rec, x_b, rows, cols, batch, y_hvx);
+
+        uint32_t orig_vtcm = g_hmx.vtcm_bytes;
+        uint64_t hmx_counts[2] = { 0u, 0u };
+        g_hmx.vtcm_bytes = 400u * 1024u;
+        g_hmx.ok = 1u;
+        g_hmx.step = HMX_STEP_OK;
+        g_hmx_act.packed_valid = 0u;
+        qwen35_prefill_mat(MAT_DTYPE_FITQ, 0u, 0u, rec, NULL, NULL, x_b, rows, cols, batch, y_got, hmx_counts);
+        err_stats_t e1 = cmp_f32(y_got, y_hvx, (size_t)batch * rows);
+        int bad1 = (g_hmx.ok != 1u || hmx_counts[0] != 1u || hmx_counts[1] != 0u || e1.rel_l2 > 2.5e-2);
+        printf("%s reg_m2_rot2048_tight_vtcm: ok=%u hmx=(%llu,%llu) rel=%.2e\n",
+               bad1 ? "FAIL" : "PASS", g_hmx.ok,
+               (unsigned long long)hmx_counts[0], (unsigned long long)hmx_counts[1], e1.rel_l2);
+        if (bad1) fails++;
+
+        hmx_counts[0] = 0u;
+        hmx_counts[1] = 0u;
+        g_hmx.vtcm_bytes = 200u * 1024u;
+        g_hmx.ok = 1u;
+        g_hmx.step = HMX_STEP_OK;
+        g_hmx_act.packed_valid = 0u;
+        qwen35_prefill_mat(MAT_DTYPE_FITQ, 0u, 0u, rec, NULL, NULL, x_b, rows, cols, batch, y_got, hmx_counts);
+        err_stats_t e2 = cmp_f32(y_got, y_hvx, (size_t)batch * rows);
+        int bad2 = (g_hmx.ok != 1u || hmx_counts[0] != 0u || hmx_counts[1] != 1u || e2.max_abs > 1e-6);
+        printf("%s reg_m2_rot2048_soft_fallback: ok=%u hmx=(%llu,%llu) max=%.2e\n",
+               bad2 ? "FAIL" : "PASS", g_hmx.ok,
+               (unsigned long long)hmx_counts[0], (unsigned long long)hmx_counts[1], e2.max_abs);
+        if (bad2) fails++;
+
+        g_hmx.vtcm_bytes = orig_vtcm;
+        free(rec); free(x_b); free(y_got); free(y_hvx);
+    }
+
+    {
+        uint32_t rows = 512u, cols = 1024u, batch = 32u;
+        static const float units[2] = { 1e-9f, 1e5f };
+        static const float srows[2] = { 1e6f, 1e-7f };
+        float *x_b = (float *)xalloc_aligned(128u, (size_t)batch * cols * 4u);
+        float *y_got = (float *)xalloc_aligned(128u, (size_t)batch * rows * 4u);
+        float *y_hvx = (float *)xalloc_aligned(128u, (size_t)batch * rows * 4u);
+        for (size_t i = 0u; i < (size_t)batch * cols; i++) x_b[i] = rng_f32(&rng, 0.5f);
+        for (int u = 0; u < 2; u++) {
+            uint8_t *rec = build_fitq_matrix(6u, rows, cols, 256u, 1u, units[u], srows[u], &rng, NULL);
+            dispatch_fitq_dense_gemm_hvx_b(rec, x_b, rows, cols, batch, y_hvx);
+            uint64_t hmx_counts[2] = { 0u, 0u };
+            g_hmx.ok = 1u;
+            g_hmx.step = HMX_STEP_OK;
+            g_hmx_act.packed_valid = 0u;
+            qwen35_prefill_mat(MAT_DTYPE_FITQ, 0u, 0u, rec, NULL, NULL, x_b, rows, cols, batch, y_got, hmx_counts);
+            err_stats_t e = cmp_f32(y_got, y_hvx, (size_t)batch * rows);
+            int bad = (g_hmx.ok != 1u || hmx_counts[0] != 0u || hmx_counts[1] != 0u || e.max_abs > 1e-6);
+            printf("%s reg_m6_unit_%d: ok=%u hmx=(%llu,%llu) max=%.2e\n",
+                   bad ? "FAIL" : "PASS", u, g_hmx.ok,
+                   (unsigned long long)hmx_counts[0], (unsigned long long)hmx_counts[1], e.max_abs);
+            if (bad) fails++;
+            free(rec);
+        }
+        free(x_b); free(y_got); free(y_hvx);
+    }
+
+    {
+        uint32_t rows = 512u, cols = 1024u;
+        uint8_t *rec = build_fitq_matrix(6u, rows, cols, 256u, 1u, 0.0625f, 0.05f, &rng, NULL);
+        fitq_matrix_hdr_t *hdr = (fitq_matrix_hdr_t *)rec;
+        hdr->flags = 0u;
+        float *x = (float *)xalloc_aligned(128u, (size_t)cols * 4u);
+        float *out = (float *)xalloc_aligned(128u, (size_t)rows * 4u);
+        for (uint32_t i = 0u; i < rows; i++) out[i] = 123.0f;
+        dispatch_fitq_dense_gemv_hvx(rec, x, rows, cols, out);
+        int nz = 0;
+        for (uint32_t i = 0u; i < rows; i++) if (out[i] != 0.0f) nz = 1;
+        for (uint32_t i = 0u; i < rows; i++) out[i] = 456.0f;
+        dispatch_fitq_dense_gemm_hvx_b(rec, x, rows, cols, 1u, out);
+        for (uint32_t i = 0u; i < rows; i++) if (out[i] != 0.0f) nz = 1;
+
+        float fw_buf[128];
+        for (int i = 0; i < 128; i++) fw_buf[i] = (float)(i + 1);
+        fitq_fwht_transform_f32(fw_buf, fw_buf, 100u, 64u, NULL, 0u, 0u);
+        int sentinel_bad = 0;
+        for (int i = 0; i < 128; i++) if (fw_buf[i] != (float)(i + 1)) sentinel_bad = 1;
+        int bad = (nz || sentinel_bad);
+        printf("%s reg_m5_invalid_hdr_and_fwht_guard: zero_fail=%d sentinel_bad=%d\n",
+               bad ? "FAIL" : "PASS", nz, sentinel_bad);
+        if (bad) fails++;
+        free(rec); free(x); free(out);
+    }
+
+    return fails;
+}
+
+static int test_reg_h3_hs768(void) {
+    uint64_t rng = 0x3333444455556666ULL;
+    const uint32_t hs = 768u, inter = 1536u;
+    const uint32_t n_heads = 12u, n_kv = 4u, hd = 64u;
+    const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd;
+    const uint32_t kv_cap = 32u, batch = 4u;
+
+    uint8_t *slab = (uint8_t *)xalloc_aligned(128u, 32u * 1024u * 1024u);
+    size_t slab_off = 0u, state_off = 0u;
+    qwen35_slab_desc_t sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.num_layers = 1u;
+    sd.hidden_size = hs;
+    sd.intermediate_size = inter;
+    sd.num_heads = n_heads;
+    sd.num_kv_heads = n_kv;
+    sd.head_dim = hd;
+    sd.rotary_dim = hd;
+    sd.kv_capacity = kv_cap;
+    sd.rms_norm_eps = 1e-5f;
+    sd.attention_scale = 1.0f / sqrtf((float)hd);
+    sd.flags = QWEN35_SLAB_FLAG_QK_NORM;
+
+    qwen35_layer_desc_t *L = &sd.layers[0];
+    L->layer_idx = 0u;
+    L->is_full_attn = QWEN35_LAYER_FULL_ATTN;
+    L->fitq_mask = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 6);
+
+    float *norm_tmp = (float *)xalloc_aligned(128u, hs * 4u);
+    for (uint32_t i = 0u; i < hs; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+    L->attn_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hs * 4u);
+    for (uint32_t i = 0u; i < hs; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+    L->post_attn_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hs * 4u);
+    for (uint32_t i = 0u; i < hd; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+    L->q_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hd * 4u);
+    for (uint32_t i = 0u; i < hd; i++) norm_tmp[i] = 0.8f + 0.4f * ((float)(rng_next(&rng) & 255u) / 255.0f);
+    L->k_norm_off = (uint32_t)append_blob(slab, &slab_off, norm_tmp, hd * 4u);
+    free(norm_tmp);
+
+    uint32_t mr[7] = { q_dim, kv_dim, kv_dim, hs, inter, inter, hs };
+    uint32_t mc[7] = { hs, hs, hs, q_dim, hs, hs, inter };
+    uint32_t *qoffs[7] = {
+        &L->q_qs_off, &L->k_qs_off, &L->v_qs_off, &L->o_qs_off,
+        &L->ffn_gate_qs_off, &L->ffn_up_qs_off, &L->ffn_down_qs_off
+    };
+    uint32_t *soffs[7] = {
+        &L->q_sc_off, &L->k_sc_off, &L->v_sc_off, &L->o_sc_off,
+        &L->ffn_gate_sc_off, &L->ffn_up_sc_off, &L->ffn_down_sc_off
+    };
+    for (uint32_t s = 0u; s < 7u; s++) {
+        if ((L->fitq_mask & (1u << s)) != 0u) {
+            size_t mb = 0u;
+            uint8_t *m = build_fitq_matrix(6u, mr[s], mc[s], 256u, 1u, 0.0625f, 0.008f, &rng, &mb);
+            *qoffs[s] = (uint32_t)append_blob(slab, &slab_off, m, mb);
+            free(m);
+        } else {
+            fill_random_q4_soa(slab, &slab_off, mr[s], mc[s], qoffs[s], soffs[s], 0.005f, &rng);
+        }
+    }
+    size_t kv_bytes = (size_t)n_kv * kv_cap * hd * 2u;
+    L->kv_k_off = (uint32_t)state_off;
+    state_off += align_up_sz(kv_bytes, 128u);
+    L->kv_v_off = (uint32_t)state_off;
+    state_off += align_up_sz(kv_bytes, 128u);
+
+    float *aux_all = (float *)xalloc_aligned(128u, (size_t)batch * 128u * 4u);
+    for (uint32_t t = 0u; t < batch; t++) {
+        float *c = aux_all + (size_t)t * 128u;
+        float *s = c + 64u;
+        for (uint32_t j = 0u; j < hd / 2u; j++) {
+            float ang = (float)t * powf(10000.0f, -2.0f * (float)j / (float)hd);
+            c[j] = cosf(ang);
+            s[j] = sinf(ang);
+        }
+    }
+    float *h_in = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+    for (size_t i = 0u; i < (size_t)batch * hs; i++) h_in[i] = rng_f32(&rng, 0.5f);
+    uint8_t *st_b = (uint8_t *)xalloc_aligned(128u, state_off);
+    uint8_t *st_1 = (uint8_t *)xalloc_aligned(128u, state_off);
+    float *out_b = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+    float *out_1 = (float *)xalloc_aligned(128u, (size_t)batch * hs * 4u);
+    uint64_t sub_ticks[3] = { 0u, 0u, 0u };
+
+    g_hmx.ok = 0u;
+    g_hmx.step = HMX_STEP_DISABLED;
+    memcpy(g_prefill_l2, h_in, (size_t)batch * hs * 4u);
+    int rc_b = run_qwen35_slab_batch_body(slab, &sd, 0u, batch, aux_all, st_b, NULL, 0u, sub_ticks);
+    memcpy(out_b, g_prefill_l2, (size_t)batch * hs * 4u);
+
+    for (uint32_t t = 0u; t < batch; t++) {
+        memcpy(g_l2_scratch, h_in + (size_t)t * hs, (size_t)hs * 4u);
+        run_qwen35_slab_b1_body(slab, &sd, t, aux_all + (size_t)t * 128u, st_1, sub_ticks);
+        memcpy(out_1 + (size_t)t * hs, g_l2_scratch, (size_t)hs * 4u);
+    }
+
+    err_stats_t e = cmp_f32(out_b, out_1, (size_t)batch * hs);
+    err_stats_t e_tail = cmp_f32(out_b + 512u, out_1 + 512u, 256u);
+    int bad = (rc_b != 0 || e.max_abs > 1e-4 || e_tail.max_abs > 1e-4);
+    printf("%s reg_h3_hs768_mixed: rc=%d max=%.2e tail_max=%.2e\n",
+           bad ? "FAIL" : "PASS", rc_b, e.max_abs, e_tail.max_abs);
+
+    free(slab);
+    free(aux_all);
+    free(h_in);
+    free(st_b);
+    free(st_1);
+    free(out_b);
+    free(out_1);
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--verify-slab") == 0) {
         if (argc != 9) {
@@ -848,20 +1478,28 @@ int main(int argc, char **argv) {
         free_sim_dsp();
         return rc;
     }
-    int do_tile = 0, do_gqa = 0;
+    int do_tile = 0, do_gqa = 0, do_reg = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--tile-gemm") == 0) do_tile = 1;
         else if (strcmp(argv[i], "--gqa-e2e") == 0) do_gqa = 1;
+        else if (strcmp(argv[i], "--regressions") == 0) do_reg = 1;
     }
-    if (!do_tile && !do_gqa) {
+    if (!do_tile && !do_gqa && !do_reg) {
         do_tile = 1;
         do_gqa = 1;
+        do_reg = 1;
     }
 
     init_sim_dsp(4u);
     int fails = 0;
     if (do_tile) fails += test_tile_gemm();
     if (do_gqa) fails += test_gqa_e2e();
+    if (do_reg) {
+        fails += test_reg_h1();
+        fails += test_reg_h2();
+        fails += test_reg_m2_m5_m6();
+        fails += test_reg_h3_hs768();
+    }
     free_sim_dsp();
 
     if (fails != 0) {

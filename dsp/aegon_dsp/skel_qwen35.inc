@@ -179,9 +179,13 @@ static __attribute__((noinline)) void dispatch_fitq_dense_gemv_hvx(
     uint32_t cols,
     float * __restrict out
 ) {
-    if (!rec || !x_in || !out || rows == 0u || cols == 0u || cols > FITQ_DENSE_MAX_DIM) return;
+    if (!out || rows == 0u) return;
+    if (!rec || !x_in || cols == 0u || cols > FITQ_DENSE_MAX_DIM
+        || !fitq_dense_hdr_valid((const fitq_matrix_hdr_t *)rec, rows, cols)) {
+        __builtin_memset(out, 0, (size_t)rows * sizeof(float));
+        return;
+    }
     const fitq_matrix_hdr_t *hdr = (const fitq_matrix_hdr_t *)rec;
-    if (hdr->magic != FITQ_MATRIX_MAGIC) return;
     const uint32_t *words = (const uint32_t *)rec;
     const uint32_t *streams = words + hdr->streams_off_w;
     const float *s_row = (const float *)(words + hdr->srow_off_w);
@@ -238,9 +242,13 @@ static __attribute__((noinline)) void dispatch_fitq_dense_gemm_hvx_b(
     uint32_t batch,
     float * __restrict out_b
 ) {
-    if (!rec || !x_in_b || !out_b || rows == 0u || cols == 0u || batch == 0u || cols > FITQ_DENSE_MAX_DIM) return;
+    if (!out_b || rows == 0u || batch == 0u) return;
+    if (!rec || !x_in_b || cols == 0u || cols > FITQ_DENSE_MAX_DIM
+        || !fitq_dense_hdr_valid((const fitq_matrix_hdr_t *)rec, rows, cols)) {
+        __builtin_memset(out_b, 0, (size_t)batch * rows * sizeof(float));
+        return;
+    }
     const fitq_matrix_hdr_t *hdr = (const fitq_matrix_hdr_t *)rec;
-    if (hdr->magic != FITQ_MATRIX_MAGIC) return;
     const uint32_t *words = (const uint32_t *)rec;
     const uint32_t *streams = words + hdr->streams_off_w;
     const float *s_row = (const float *)(words + hdr->srow_off_w);
@@ -327,9 +335,6 @@ static inline void qwen35_norm_res_quant_b1(
     float eps, float layer_scalar, uint32_t cols, uint32_t quant_qmask, uint32_t had_log2
 ) {
     dispatch_norm_res_quant_ex(h, add_src, post_nw, pre_nw, norm_out, eps, layer_scalar, cols, quant_qmask, had_log2);
-    if (norm_out && pre_nw && cols < 512u && (quant_qmask != QMASK_Q4 || had_log2 != 0u)) {
-        dsp_rmsnorm(h, pre_nw, cols, eps, norm_out);
-    }
 }
 
 static void run_qwen35_slab_b1_body(

@@ -767,19 +767,19 @@ impl Qwen35HexagonModel {
                         d.snap_s_off = snap_s_off;
                         let qkv_name = format!("{p}.attn_qkv.weight");
                         let (o, h, s, dt, qkv_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &qkv_name, qkv_dim, cfg.hidden_size)?;
+                            crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &qkv_name, qkv_dim, cfg.hidden_size)?;
                         d.qkv_qs_off = o; d.qkv_hi_off = h; d.qkv_sc_off = s;
                         record_layer_slot_dtype(&mut d, 0, dt);
 
                         let gdn_name = format!("{p}.attn_gate.weight");
                         let (o, h, s, dt, gdn_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &gdn_name, cfg.ssm_inner_size, cfg.hidden_size)?;
+                            crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &gdn_name, cfg.ssm_inner_size, cfg.hidden_size)?;
                         d.gate_dn_qs_off = o; d.gate_dn_hi_off = h; d.gate_dn_sc_off = s;
                         record_layer_slot_dtype(&mut d, 1, dt);
                         let in_had = merge_group_had(&format!("{p}.dn_in"), &qkv_name, qkv_had, &gdn_name, gdn_had)?;
                         pack_had_log2(&mut d.had_log2_pack, 0, in_had);
 
-                        let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                        let (o, h, s, dt, out_had) = crate::alloc_dsp_mat_allow_fitq(
                             &weights,
                             &mut cursor,
                             &format!("{p}.ssm_out.weight"),
@@ -803,7 +803,7 @@ impl Qwen35HexagonModel {
                         d.state_conv_off = conv_off;
                         d.snap_conv_off = snap_conv_off;
                         let in_name = format!("{p}.shortconv.in_proj.weight");
-                        let (o, h, s, dt, in_had) = alloc_dsp_mat(
+                        let (o, h, s, dt, in_had) = crate::alloc_dsp_mat_allow_fitq(
                             &weights,
                             &mut cursor,
                             &in_name,
@@ -814,7 +814,7 @@ impl Qwen35HexagonModel {
                         record_layer_slot_dtype(&mut d, 0, dt);
                         pack_had_log2(&mut d.had_log2_pack, 0, in_had);
 
-                        let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                        let (o, h, s, dt, out_had) = crate::alloc_dsp_mat_allow_fitq(
                             &weights,
                             &mut cursor,
                             &format!("{p}.shortconv.out_proj.weight"),
@@ -845,26 +845,26 @@ impl Qwen35HexagonModel {
 
                         let q_name = format!("{p}.attn_q.weight");
                         let (o, h, s, dt, q_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &q_name, q_rows, cfg.hidden_size)?;
+                            crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &q_name, q_rows, cfg.hidden_size)?;
                         d.q_qs_off = o; d.q_hi_off = h; d.q_sc_off = s;
                         record_layer_slot_dtype(&mut d, 0, dt);
 
                         let k_name = format!("{p}.attn_k.weight");
                         let (o, h, s, dt, k_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, cfg.hidden_size)?;
+                            crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &k_name, kv_dim, cfg.hidden_size)?;
                         d.k_qs_off = o; d.k_hi_off = h; d.k_sc_off = s;
                         record_layer_slot_dtype(&mut d, 1, dt);
                         let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, q_had, &k_name, k_had)?;
 
                         let v_name = format!("{p}.attn_v.weight");
                         let (o, h, s, dt, v_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, cfg.hidden_size)?;
+                            crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &v_name, kv_dim, cfg.hidden_size)?;
                         d.v_qs_off = o; d.v_hi_off = h; d.v_sc_off = s;
                         record_layer_slot_dtype(&mut d, 2, dt);
                         let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, in_had, &v_name, v_had)?;
                         pack_had_log2(&mut d.had_log2_pack, 0, in_had);
 
-                        let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                        let (o, h, s, dt, out_had) = crate::alloc_dsp_mat_allow_fitq(
                             &weights,
                             &mut cursor,
                             &format!("{p}.attn_output.weight"),
@@ -879,19 +879,19 @@ impl Qwen35HexagonModel {
 
                 let fg_name = format!("{p}.ffn_gate.weight");
                 let (o, h, s, dt, fg_had) =
-                    alloc_dsp_mat(&weights, &mut cursor, &fg_name, cfg.intermediate_size, cfg.hidden_size)?;
+                    crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &fg_name, cfg.intermediate_size, cfg.hidden_size)?;
                 d.ffn_gate_qs_off = o; d.ffn_gate_hi_off = h; d.ffn_gate_sc_off = s;
                 record_layer_slot_dtype(&mut d, 4, dt);
 
                 let fu_name = format!("{p}.ffn_up.weight");
                 let (o, h, s, dt, fu_had) =
-                    alloc_dsp_mat(&weights, &mut cursor, &fu_name, cfg.intermediate_size, cfg.hidden_size)?;
+                    crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &fu_name, cfg.intermediate_size, cfg.hidden_size)?;
                 d.ffn_up_qs_off = o; d.ffn_up_hi_off = h; d.ffn_up_sc_off = s;
                 record_layer_slot_dtype(&mut d, 5, dt);
                 let gu_had = merge_group_had(&format!("{p}.ffn_gu"), &fg_name, fg_had, &fu_name, fu_had)?;
                 pack_had_log2(&mut d.had_log2_pack, 2, gu_had);
 
-                let (o, h, s, dt, fd_had) = alloc_dsp_mat(
+                let (o, h, s, dt, fd_had) = crate::alloc_dsp_mat_allow_fitq(
                     &weights,
                     &mut cursor,
                     &format!("{p}.ffn_down.weight"),

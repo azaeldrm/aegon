@@ -114,6 +114,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_body(
             qwen35_layer_needs_norm(L0, head_gate) ? norm_b : NULL,
             eps, 1.0f, batch, hs, qwen35_layer_in_qmask(L0), had_at(L0->had_log2_pack, 0u)
         );
+        hmx_invalidate_act_cache();
     }
 
     for (uint32_t li = 0; li < sd->num_layers; li++) {
@@ -389,6 +390,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_body(
             qwen35_layer_needs_ffn_norm(L) ? norm_b : NULL,
             eps, 1.0f, batch, hs, gu_qmask, had_at(hp, 2u)
         );
+        hmx_invalidate_act_cache();
         uint32_t any_fitq_ffn = (gate_dt == MAT_DTYPE_FITQ || up_dt == MAT_DTYPE_FITQ || down_dt == MAT_DTYPE_FITQ) ? 1u : 0u;
         if (!any_fitq_ffn && batch >= 2u && batch <= 4u && gate_dt == up_dt && gate_st == up_st && (inter & 511u) == 0u
             && (down_dt == MAT_DTYPE_Q3_G32 || down_dt == MAT_DTYPE_Q4_G32)
@@ -427,6 +429,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_body(
             qwen35_mat_gemm_b_hvx(up_dt,   up_st,   slab + L->ffn_up_qs_off,   slab + L->ffn_up_hi_off,   (const uint16_t *)(slab + L->ffn_up_sc_off),   norm_b, inter, hs, batch, mlp_up_b);
             if (down_dt == MAT_DTYPE_FITQ) {
                 qwen35_swiglu_f32_b_inplace(mlp_gate_b, mlp_up_b, batch, inter);
+            hmx_invalidate_act_cache();
             } else {
                 dispatch_glu_quant_xb_ex_st(mlp_gate_b, mlp_up_b, batch, inter, 1u, down_dt, had_at(hp, 3u), down_st);
             }
@@ -441,8 +444,10 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_body(
                     qwen35_layer_needs_norm(Ln, head_gate) ? norm_b : NULL,
                     eps, 1.0f, batch, hs, qwen35_layer_in_qmask(Ln), had_at(Ln->had_log2_pack, 0u)
                 );
+                hmx_invalidate_act_cache();
             } else {
                 dispatch_norm_fuse_b_ex(h_b, mlp_o_b, post_ffn_nw, NULL, NULL, eps, 1.0f, batch, hs, 0u, 0u);
+                hmx_invalidate_act_cache();
             }
             aegon_aux_tap_record_batch(L->layer_idx, h_b, batch, hs, hs);
         }
@@ -461,12 +466,7 @@ static inline int qwen35_hmx_fitq_eligible(
     if (batch < HMX_PREFILL_MIN_B || !hmx_can_handle(rows, cols, batch)) return 0;
     if (!qs) return 0;
     const fitq_matrix_hdr_t *hdr = (const fitq_matrix_hdr_t *)qs;
-    if (hdr->magic != FITQ_MATRIX_MAGIC || hdr->code_id > FITQ_PLAIN8_CODE_ID) return 0;
-    if (hdr->rows != rows || hdr->cols != cols) return 0;
-    if (hdr->rot_in > FITQ_MAX_ROT || hdr->rot_out > FITQ_MAX_ROT) return 0;
-    if (hdr->rot_in > 1u && ((cols % hdr->rot_in) != 0u || (hdr->rot_in & (hdr->rot_in - 1u)) != 0u)) return 0;
-    if (hdr->rot_out > 1u && ((rows % hdr->rot_out) != 0u || (hdr->rot_out & (hdr->rot_out - 1u)) != 0u)) return 0;
-    return 1;
+    return fitq_dense_hdr_valid(hdr, rows, cols) && hmx_fitq_unit_f16_ok(hdr);
 }
 
 static inline int qwen35_hmx_mat_eligible(
@@ -483,26 +483,32 @@ static __attribute__((noinline)) void qwen35_prefill_mat(
 ) {
     if (dtype == MAT_DTYPE_FITQ) {
         if (qwen35_hmx_fitq_eligible(qs, rows, cols, batch)) {
-            if (dispatch_hmx_fitq_gemm_b(qs, x_f32, rows, cols, batch, out)) {
+            int rc = dispatch_hmx_fitq_gemm_b(qs, x_f32, rows, cols, batch, out);
+            if (rc > 0) {
                 hmx_counts[0]++;
                 return;
             }
-            __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
-            g_hmx.step = HMX_STEP_RUNTIME_OFF;
-            hmx_release_op_lock();
+            if (rc < 0) {
+                __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+                g_hmx.step = HMX_STEP_RUNTIME_OFF;
+                hmx_release_op_lock();
+            }
             hmx_counts[1]++;
         }
         dispatch_fitq_dense_gemm_hvx_b(qs, x_f32, rows, cols, batch, out);
         return;
     }
     if (qwen35_hmx_mat_eligible(dtype, had_log2, rows, cols, batch)) {
-        if (dispatch_hmx_mat_gemm_b(dtype, qs, hi, sc, rows, cols, batch, out, striped)) {
+        int rc = dispatch_hmx_mat_gemm_b_ex(dtype, qs, hi, sc, rows, cols, batch, out, striped);
+        if (rc > 0) {
             hmx_counts[0]++;
             return;
         }
-        __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
-        g_hmx.step = HMX_STEP_RUNTIME_OFF;
-        hmx_release_op_lock();
+        if (rc < 0) {
+            __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+            g_hmx.step = HMX_STEP_RUNTIME_OFF;
+            hmx_release_op_lock();
+        }
         hmx_counts[1]++;
     }
     uint32_t qm = qmask_for_mat(dtype, striped);
@@ -517,17 +523,24 @@ static __attribute__((noinline)) void qwen35_prefill_mat(
 static __attribute__((noinline)) void qwen35_swiglu_f32_b_inplace(
     float * __restrict gate_io, const float * __restrict up_src, uint32_t batch, uint32_t cols
 ) {
-    uint32_t total_v = batch * (cols >> 5);
-    HVX_Vector *gv = (HVX_Vector *)gate_io;
-    const HVX_Vector *uv = (const HVX_Vector *)up_src;
-    for (uint32_t v = 0u; v < total_v; v++) {
-        if ((v & 15u) == 0u && v + 16u < total_v) {
-            uint32_t rem = total_v - (v + 16u);
-            uint32_t pf = (rem < 16u) ? rem : 16u;
-            l2fetch_1d(gv + v + 16u, pf << 7);
-            l2fetch_1d(uv + v + 16u, pf << 7);
+    if ((cols & 31u) == 0u && (((uintptr_t)gate_io | (uintptr_t)up_src) & 127u) == 0u) {
+        uint32_t total_v = batch * (cols >> 5);
+        HVX_Vector *gv = (HVX_Vector *)gate_io;
+        const HVX_Vector *uv = (const HVX_Vector *)up_src;
+        for (uint32_t v = 0u; v < total_v; v++) {
+            if ((v & 15u) == 0u && v + 16u < total_v) {
+                uint32_t rem = total_v - (v + 16u);
+                uint32_t pf = (rem < 16u) ? rem : 16u;
+                l2fetch_1d(gv + v + 16u, pf << 7);
+                l2fetch_1d(uv + v + 16u, pf << 7);
+            }
+            gv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(gv[v]), uv[v]));
         }
-        gv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(gv[v]), uv[v]));
+    } else {
+        size_t total = (size_t)batch * cols;
+        for (size_t i = 0u; i < total; i++) {
+            gate_io[i] = dsp_silu_fast(gate_io[i]) * up_src[i];
+        }
     }
 }
 
@@ -781,6 +794,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
                    "qwen35 HMX prefill beta_buf exceeds g_l2_scratch");
 
     uint64_t acc_dn = 0, acc_attn = 0, acc_mlp = 0;
+    hmx_invalidate_act_cache();
 
     if (sd->num_layers > 0u) {
         const qwen35_layer_desc_t *L0 = &sd->layers[0];
@@ -788,6 +802,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             h_b, NULL, NULL, (const float *)(slab + L0->attn_norm_off), norm_b,
             eps, 1.0f, batch, hs, 0u, 0u
         );
+        hmx_invalidate_act_cache();
     }
 
     for (uint32_t li = 0u; li < sd->num_layers; li++) {
@@ -859,6 +874,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             dn_sub[3] += td4 - td3;
 
             {
+                hmx_invalidate_act_cache();
                 uint32_t out_dt = qwen35_mat_dtype_at(L, 3u), out_st = mat_is_striped(md, 3u);
                 if (qwen35_hmx_mat_eligible(out_dt, out_had, hs, inner, batch)) {
                     hmx_prepare_act_f32(dn_attn_b, batch, inner);
@@ -892,6 +908,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             uint64_t td2 = read_utimer();
             dn_sub[2] += td2 - td1;
             {
+                hmx_invalidate_act_cache();
                 uint32_t out_dt = qwen35_mat_dtype_at(L, 3u), out_st = mat_is_striped(md, 3u);
                 if (qwen35_hmx_mat_eligible(out_dt, out_had, hs, hs, batch)) {
                     hmx_prepare_act_f32(sc_y_b, batch, hs);
@@ -1007,6 +1024,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             }
 
             {
+                hmx_invalidate_act_cache();
                 uint32_t out_dt = qwen35_mat_dtype_at(L, 3u), out_st = mat_is_striped(md, 3u);
                 if (qwen35_hmx_mat_eligible(out_dt, out_had, hs, q_dim, batch)) {
                     hmx_prepare_act_f32(at_out_b, batch, q_dim);
@@ -1028,6 +1046,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             h_b, layer_o_b, post_op_nw, (const float *)(slab + L->post_attn_norm_off), norm_b,
             eps, 1.0f, batch, hs, 0u, 0u
         );
+        hmx_invalidate_act_cache();
 
         int mlp_fused_ok = 0;
         if (qwen35_hmx_mat_eligible(gate_dt, gu_had, inter, hs, batch)
@@ -1056,6 +1075,7 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
             qwen35_prefill_mat(up_dt,   up_st,   gu_had, slab + L->ffn_up_qs_off,   slab + L->ffn_up_hi_off,   (const uint16_t *)(slab + L->ffn_up_sc_off),   norm_b, inter, hs, batch, mlp_up_b,   hmx_counts);
 
             qwen35_swiglu_f32_b_inplace(mlp_gate_b, mlp_up_b, batch, inter);
+            hmx_invalidate_act_cache();
 
             if (qwen35_hmx_mat_eligible(down_dt, dn_had, hs, inter, batch)) {
                 hmx_prepare_act_f32(mlp_gate_b, batch, inter);
@@ -1071,8 +1091,10 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_hmx_body(
                     h_b, mlp_o_b, post_ffn_nw, (const float *)(slab + Ln->attn_norm_off), norm_b,
                     eps, 1.0f, batch, hs, 0u, 0u
                 );
+                hmx_invalidate_act_cache();
             } else {
                 dispatch_norm_fuse_b_ex(h_b, mlp_o_b, post_ffn_nw, NULL, NULL, eps, 1.0f, batch, hs, 0u, 0u);
+                hmx_invalidate_act_cache();
             }
             aegon_aux_tap_record_batch(L->layer_idx, h_b, batch, hs, hs);
         }
@@ -1121,6 +1143,7 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     uint64_t dn_sub[4] = {0, 0, 0, 0};
 
     __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
+    hmx_invalidate_act_cache();
 
     int locked = 0;
     locked = hvx_enter();

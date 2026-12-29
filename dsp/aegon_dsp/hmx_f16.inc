@@ -2960,6 +2960,22 @@ static inline void hmx_setup_kchunk_job(
     }
 }
 
+static inline void hmx_invalidate_act_cache(void) {
+    g_hmx_act.packed_valid = 0u;
+    g_hmx_act.x_all = NULL;
+    g_hmx_act.in_signs = NULL;
+    g_hmx_act.rot_in = 1u;
+}
+
+static inline int hmx_fitq_unit_f16_ok(const fitq_matrix_hdr_t *hdr) {
+    if (!hdr) return 0;
+    if (hdr->code_id == FITQ_PLAIN8_CODE_ID) return 1;
+    float unit = fitq_f32_from_bits(hdr->unit_bits);
+    float half_u = 0.5f * unit;
+    if (!(half_u >= 6.103515625e-5f) || !(half_u * 510.0f <= 65504.0f)) return 0;
+    return 1;
+}
+
 static void hmx_prepare_act_f32(const float *x_all, uint32_t batch, uint32_t cols) {
     g_hmx_act.x_all = x_all;
     g_hmx_act.batch = batch;
@@ -2984,7 +3000,7 @@ static void hmx_prepare_act_f32(const float *x_all, uint32_t batch, uint32_t col
     g_hmx_act.packed_valid = 1u;
 }
 
-static int dispatch_hmx_mat_gemm_b(
+static int dispatch_hmx_mat_gemm_b_ex(
     uint32_t dtype,
     const uint8_t *qs_all, const uint8_t *hi_all, const uint16_t *sc_all,
     uint32_t rows, uint32_t cols, uint32_t batch, float *out,
@@ -2994,7 +3010,12 @@ static int dispatch_hmx_mat_gemm_b(
     g_hmx_next_use_udma = 0u;
     if (!hmx_can_handle_dtype(dtype, rows, cols, batch)) return 0;
     if (dtype == MAT_DTYPE_Q3_G32 && !hi_all) return 0;
-    if (!g_hmx_act.x_all || g_hmx_act.batch != batch || g_hmx_act.cols != cols || g_hmx_act.rot_in != 1u) return 0;
+    if (!g_hmx_act.x_all || g_hmx_act.batch != batch || g_hmx_act.cols != cols) return 0;
+    if (g_hmx_act.rot_in != 1u) {
+        g_hmx_act.packed_valid = 0u;
+        g_hmx_act.rot_in = 1u;
+        g_hmx_act.in_signs = NULL;
+    }
     if (!hmx_ensure_locked()) return 0;
 
     uint32_t na = (batch + 31u) >> 5;
@@ -3044,10 +3065,19 @@ static int dispatch_hmx_mat_gemm_b(
         dispatch_current_job();
         if (g_hmx_job.abort_flag != 0u) {
             g_hmx_act.packed_valid = 0u;
-            return 0;
+            return -1;
         }
     }
     return 1;
+}
+
+static inline int dispatch_hmx_mat_gemm_b(
+    uint32_t dtype,
+    const uint8_t *qs_all, const uint8_t *hi_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out,
+    uint32_t striped
+) {
+    return dispatch_hmx_mat_gemm_b_ex(dtype, qs_all, hi_all, sc_all, rows, cols, batch, out, striped) > 0;
 }
 
 static inline void hmx_plan_vtcm_fitq(
@@ -3057,18 +3087,28 @@ static inline void hmx_plan_vtcm_fitq(
     uint32_t k_chunk = 0u, n_slots = 0u;
     hmx_plan_vtcm(cols, na, avail_bytes, &k_chunk, &n_slots);
     if (rot_in > 1024u && k_chunk > 0u && (k_chunk % rot_in) != 0u) {
-        k_chunk = (k_chunk / rot_in) * rot_in;
-        if (k_chunk == 0u) {
+        uint32_t rounded = (k_chunk / rot_in) * rot_in;
+        if (rounded == 0u) {
+            if (cols < rot_in || (cols % rot_in) != 0u) {
+                *out_k_chunk = 0u;
+                *out_n_slots = 0u;
+                return;
+            }
+            rounded = rot_in;
+        }
+        uint32_t usable = (avail_bytes > HMX_TILE_BYTES) ? (avail_bytes - HMX_TILE_BYTES) : 0u;
+        uint32_t kt = rounded >> 5;
+        uint32_t act_b = na * kt * HMX_TILE_BYTES;
+        uint32_t slot_b = (kt + na) * HMX_TILE_BYTES;
+        uint32_t fit_slots = (usable > act_b && slot_b > 0u) ? ((usable - act_b) / slot_b) : 0u;
+        if (fit_slots > HMX_MAX_RING_SLOTS) fit_slots = HMX_MAX_RING_SLOTS;
+        if (fit_slots == 0u) {
             *out_k_chunk = 0u;
             *out_n_slots = 0u;
             return;
         }
-        uint32_t usable = (avail_bytes > HMX_TILE_BYTES) ? (avail_bytes - HMX_TILE_BYTES) : 0u;
-        uint32_t kt = k_chunk >> 5;
-        uint32_t act_b = na * kt * HMX_TILE_BYTES;
-        uint32_t slot_b = (kt + na) * HMX_TILE_BYTES;
-        n_slots = (usable > act_b && slot_b > 0u) ? ((usable - act_b) / slot_b) : 0u;
-        if (n_slots > HMX_MAX_RING_SLOTS) n_slots = HMX_MAX_RING_SLOTS;
+        k_chunk = rounded;
+        n_slots = fit_slots;
     }
     *out_k_chunk = k_chunk;
     *out_n_slots = n_slots;
@@ -3091,11 +3131,7 @@ static __attribute__((noinline)) int dispatch_hmx_fitq_gemm_b(
     if (!rec || !x_all || !out) return 0;
     if (!hmx_can_handle(rows, cols, batch)) return 0;
     const fitq_matrix_hdr_t *hdr = (const fitq_matrix_hdr_t *)rec;
-    if (hdr->magic != FITQ_MATRIX_MAGIC || hdr->code_id > FITQ_PLAIN8_CODE_ID) return 0;
-    if (hdr->rows != rows || hdr->cols != cols) return 0;
-    if (hdr->rot_in > FITQ_MAX_ROT || hdr->rot_out > FITQ_MAX_ROT) return 0;
-    if (hdr->rot_in > 1u && ((cols % hdr->rot_in) != 0u || (hdr->rot_in & (hdr->rot_in - 1u)) != 0u)) return 0;
-    if (hdr->rot_out > 1u && ((rows % hdr->rot_out) != 0u || (hdr->rot_out & (hdr->rot_out - 1u)) != 0u)) return 0;
+    if (!fitq_dense_hdr_valid(hdr, rows, cols) || !hmx_fitq_unit_f16_ok(hdr)) return 0;
     if (!hmx_ensure_locked()) return 0;
 
     uint32_t na = (batch + 31u) >> 5;
@@ -3170,7 +3206,7 @@ static __attribute__((noinline)) int dispatch_hmx_fitq_gemm_b(
         dispatch_current_job();
         if (g_hmx_job.abort_flag != 0u) {
             g_hmx_act.packed_valid = 0u;
-            return 0;
+            return -1;
         }
     }
 

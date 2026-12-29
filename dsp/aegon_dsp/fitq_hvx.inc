@@ -59,6 +59,34 @@ typedef struct {
 } fitq_matrix_hdr_t;
 _Static_assert(sizeof(fitq_matrix_hdr_t) == 64u, "fitq_matrix_hdr_t ABI size mismatch");
 
+static inline int fitq_dense_hdr_valid(
+    const fitq_matrix_hdr_t *hdr, uint32_t rows, uint32_t cols
+) {
+    if (!hdr || hdr->magic != FITQ_MATRIX_MAGIC) return 0;
+    if (hdr->rows != rows || hdr->cols != cols) return 0;
+    if (rows == 0u || cols == 0u || rows > FITQ_DENSE_MAX_DIM || cols > FITQ_DENSE_MAX_DIM) return 0;
+    if (hdr->code_id > FITQ_PLAIN8_CODE_ID) return 0;
+    if (hdr->flags != FITQ_EXPERT_FLAG_HVX_INTERLEAVED) return 0;
+    uint32_t rot_in = hdr->rot_in;
+    uint32_t rot_out = hdr->rot_out;
+    if (rot_in == 0u || rot_in > FITQ_MAX_ROT || (rot_in & (rot_in - 1u)) != 0u || (cols % rot_in) != 0u) return 0;
+    if (rot_out == 0u || rot_out > FITQ_MAX_ROT || (rot_out & (rot_out - 1u)) != 0u || (rows % rot_out) != 0u) return 0;
+    uint32_t exp_bits = hdr->unit_bits & 0x7f800000u;
+    if ((hdr->unit_bits & 0x80000000u) != 0u || exp_bits == 0u || exp_bits == 0x7f800000u) return 0;
+    if (hdr->streams_off_w < FITQ_MATRIX_HEADER_WORDS || hdr->srow_off_w < FITQ_MATRIX_HEADER_WORDS) return 0;
+    if ((hdr->streams_off_w & 31u) != 0u || (hdr->srow_off_w & 31u) != 0u) return 0;
+    if (rot_in > 1u && (hdr->in_signs_off_w < FITQ_MATRIX_HEADER_WORDS || (hdr->in_signs_off_w & 3u) != 0u)) return 0;
+    if (rot_in <= 1u && hdr->in_signs_off_w != 0u) return 0;
+    if (rot_out > 1u && (hdr->out_signs_off_w < FITQ_MATRIX_HEADER_WORDS || (hdr->out_signs_off_w & 3u) != 0u)) return 0;
+    if (rot_out <= 1u && hdr->out_signs_off_w != 0u) return 0;
+    if (hdr->code_id == FITQ_PLAIN8_CODE_ID) {
+        if (hdr->unit_bits != 0x3f800000u) return 0;
+    } else {
+        if ((rows & 15u) != 0u || (cols & 15u) != 0u) return 0;
+    }
+    return 1;
+}
+
 typedef struct {
     uint8_t  family;
     uint8_t  vec_len;
@@ -695,6 +723,7 @@ static __attribute__((noinline)) void fitq_fwht_transform_f32(
         if (src != dst) __builtin_memcpy(dst, src, (size_t)n * sizeof(float));
         return;
     }
+    if ((n % block) != 0u) return;
     if (sign_before) {
         fitq_apply_sign_bits(src, dst, sign_words, sign_bit_off, n);
     } else if (src != dst) {

@@ -828,3 +828,388 @@ fn dense_fitq_gqa_hexagon_budget_and_cpu_oracle_parity() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hmx_fitq_pr11_regressions_host_sim() {
+    let bin = build_hmx_fitq_dense_verify();
+    let out = Command::new(bin)
+        .arg("--regressions")
+        .output()
+        .expect("run hmx_fitq_dense_verify --regressions");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "hmx_fitq_dense_verify --regressions failed:\n{stdout}\n{stderr}"
+    );
+    assert!(stdout.contains("PASS reg_h1_call0"), "{stdout}");
+    assert!(stdout.contains("PASS reg_h1_call1"), "{stdout}");
+    assert!(stdout.contains("PASS reg_h2_mixed_fitq_q4"), "{stdout}");
+    assert!(stdout.contains("PASS reg_m2_rot2048_tight_vtcm"), "{stdout}");
+    assert!(stdout.contains("PASS reg_m2_rot2048_soft_fallback"), "{stdout}");
+    assert!(stdout.contains("PASS reg_m6_unit_0"), "{stdout}");
+    assert!(stdout.contains("PASS reg_m6_unit_1"), "{stdout}");
+    assert!(stdout.contains("PASS reg_m5_invalid_hdr_and_fwht_guard"), "{stdout}");
+    assert!(stdout.contains("PASS reg_h3_hs768_mixed"), "{stdout}");
+    assert!(stdout.contains("ALL PASSED"), "{stdout}");
+}
+
+#[test]
+fn dense_fitq_hs768_cpu_oracle_parity() {
+    let dir = std::env::temp_dir().join(format!("aegon_dense_fitq_hs768_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cfg = Qwen35Config {
+        vocab_size: 128,
+        hidden_size: 768,
+        intermediate_size: 1536,
+        num_hidden_layers: 2,
+        full_attention_interval: 1,
+        num_attention_heads: 12,
+        num_key_value_heads: 4,
+        head_dim: 64,
+        rotary_dim: 64,
+        mrope_sections: Qwen35Config::default_mrope_sections(64),
+        rope_theta: 10_000.0,
+        rms_norm_eps: 1e-5,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_inner_size: 0,
+        tie_word_embeddings: false,
+        eos_token_ids: vec![1],
+        qk_norm: true,
+        gated_attention: false,
+        attention_scale: 1.0 / (64.0f32).sqrt(),
+        moe: None,
+        conv_mix: None,
+    };
+
+    let layer_specs: [[(&str, usize, usize); 7]; 2] = [
+        [
+            ("fq2", 256, 64),
+            ("fq2p5", 256, 1),
+            ("fq3", 256, 64),
+            ("fq2", 256, 1),
+            ("fq2", 256, 64),
+            ("fq3", 256, 1),
+            ("plain8", 256, 64),
+        ],
+        [
+            ("plain8", 256, 1),
+            ("fq2", 256, 64),
+            ("fq2p5", 256, 1),
+            ("fq3", 256, 64),
+            ("fq2p5", 256, 1),
+            ("fq2", 256, 64),
+            ("fq2", 256, 1),
+        ],
+    ];
+
+    let model_path = dir.join("dense_fitq_hs768.aegon");
+    write_synthetic_fitq_gqa_aegon(&model_path, &cfg, &layer_specs, 0xF17D_0768_2026);
+    validate_qwen35_hexagon_config(&cfg).unwrap();
+
+    let batch = 8usize;
+    let kv_cap = 32usize;
+    let prompt: Vec<u32> = (0..batch).map(|i| ((i * 5 + 1) % cfg.vocab_size) as u32).collect();
+
+    let cpu_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&model_path).unwrap()).unwrap());
+    let mut cpu_sess = Qwen35CpuSession::new(Arc::clone(&cpu_model), kv_cap, 2);
+    cpu_sess.set_prefill_hidden_window(batch);
+    cpu_sess.prefill_tokens(&prompt).unwrap();
+    let (_, cpu_hidden_all) = cpu_sess.prefill_hidden();
+
+    let mut h_in = vec![0.0f32; batch * cfg.hidden_size];
+    for (t, &tok) in prompt.iter().enumerate() {
+        cpu_model
+            .embed_token(tok, &mut h_in[t * cfg.hidden_size..(t + 1) * cfg.hidden_size])
+            .unwrap();
+    }
+
+    let ws = WeightSource::open(&model_path).unwrap();
+    let state_layout = Qwen35HexStateLayout::from_config_with_format(&cfg, kv_cap, KvFormat::F16);
+    let mut slab_bytes = Vec::<u8>::new();
+    let push_aligned = |buf: &mut Vec<u8>, src: &[u8]| -> u32 {
+        let off = align_up(buf.len() as u64, DATA_ALIGN) as usize;
+        buf.resize(off, 0);
+        buf.extend_from_slice(src);
+        off as u32
+    };
+    let push_f32 = |buf: &mut Vec<u8>, name: &str| -> u32 {
+        let v = ws.read_f32_vec(name).unwrap();
+        push_aligned(buf, &f32_slice_to_bytes(&v))
+    };
+    let push_fitq = |buf: &mut Vec<u8>, name: &str, rows: usize, cols: usize| -> u32 {
+        let (bytes, hdr) = ws.fitq_matrix_bytes(name).unwrap();
+        hdr.validate_against_dims(rows, cols).unwrap();
+        push_aligned(buf, bytes)
+    };
+
+    let mut layers = [TestQwen35LayerDesc::default(); MAX_SLAB_LAYERS];
+    let q_dim_u = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim_u = cfg.num_key_value_heads * cfg.head_dim;
+    for l in 0..cfg.num_hidden_layers {
+        let p = format!("blk.{l}");
+        let (k_off, v_off) = match state_layout.layers[l] {
+            Qwen35HexLayerOff::FullAttn { k_off, v_off } => (k_off as u32, v_off as u32),
+            other => panic!("expected FullAttn, got {other:?}"),
+        };
+        let mut d = TestQwen35LayerDesc {
+            layer_idx: l as u32,
+            is_full_attn: QWEN35_LAYER_FULL_ATTN,
+            attn_norm_off: push_f32(&mut slab_bytes, &format!("{p}.attn_norm.weight")),
+            post_attn_norm_off: push_f32(&mut slab_bytes, &format!("{p}.post_attention_norm.weight")),
+            q_norm_off: push_f32(&mut slab_bytes, &format!("{p}.attn_q_norm.weight")),
+            k_norm_off: push_f32(&mut slab_bytes, &format!("{p}.attn_k_norm.weight")),
+            kv_k_off: k_off,
+            kv_v_off: v_off,
+            fitq_mask: 0x7f,
+            ..Default::default()
+        };
+        d.q_qs_off = push_fitq(&mut slab_bytes, &format!("{p}.attn_q.weight"), q_dim_u, cfg.hidden_size);
+        d.k_qs_off = push_fitq(&mut slab_bytes, &format!("{p}.attn_k.weight"), kv_dim_u, cfg.hidden_size);
+        d.v_qs_off = push_fitq(&mut slab_bytes, &format!("{p}.attn_v.weight"), kv_dim_u, cfg.hidden_size);
+        d.o_qs_off = push_fitq(&mut slab_bytes, &format!("{p}.attn_output.weight"), cfg.hidden_size, q_dim_u);
+        d.ffn_gate_qs_off =
+            push_fitq(&mut slab_bytes, &format!("{p}.ffn_gate.weight"), cfg.intermediate_size, cfg.hidden_size);
+        d.ffn_up_qs_off =
+            push_fitq(&mut slab_bytes, &format!("{p}.ffn_up.weight"), cfg.intermediate_size, cfg.hidden_size);
+        d.ffn_down_qs_off =
+            push_fitq(&mut slab_bytes, &format!("{p}.ffn_down.weight"), cfg.hidden_size, cfg.intermediate_size);
+        layers[l] = d;
+    }
+
+    let desc = TestQwen35SlabDesc {
+        num_layers: cfg.num_hidden_layers as u32,
+        pos: 0,
+        hidden_size: cfg.hidden_size as u32,
+        intermediate_size: cfg.intermediate_size as u32,
+        num_heads: cfg.num_attention_heads as u32,
+        num_kv_heads: cfg.num_key_value_heads as u32,
+        head_dim: cfg.head_dim as u32,
+        rotary_dim: cfg.rotary_dim as u32,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_state_size: 0,
+        ssm_inner_size: 0,
+        kv_capacity: kv_cap as u32,
+        rms_norm_eps: cfg.rms_norm_eps,
+        slab_dsp_va: 0,
+        state_dsp_va: 0,
+        snap_dsp_va: 0,
+        snap_step_stride: 0,
+        attention_scale: cfg.attention_scale,
+        flags: QWEN35_SLAB_FLAG_QK_NORM,
+        conv_kernel: 0,
+        sliding_window: 0,
+        sw_kv_capacity: 0,
+        layers,
+    };
+
+    let inv_freq: Vec<f32> = (0..cfg.rotary_dim / 2)
+        .map(|k| 1.0 / cfg.rope_theta.powf((2 * k) as f32 / cfg.rotary_dim as f32))
+        .collect();
+    let mut aux = vec![0.0f32; batch * 128];
+    for t in 0..batch {
+        fill_qwen35_mrope_aux(
+            &inv_freq,
+            cfg.mrope_sections,
+            [t as u32, t as u32, t as u32],
+            &mut aux[t * 128..(t + 1) * 128],
+        );
+    }
+
+    let desc_path = dir.join("desc.bin");
+    let slab_path = dir.join("slab.bin");
+    let aux_path = dir.join("aux.bin");
+    let h_in_path = dir.join("h_in.bin");
+    let out_hmx_path = dir.join("h_out_hmx.bin");
+    let out_hvx_path = dir.join("h_out_hvx.bin");
+    let out_b1_path = dir.join("h_out_b1.bin");
+
+    std::fs::write(&desc_path, as_bytes(&desc)).unwrap();
+    std::fs::write(&slab_path, &slab_bytes).unwrap();
+    std::fs::write(&aux_path, f32_slice_to_bytes(&aux)).unwrap();
+    std::fs::write(&h_in_path, f32_slice_to_bytes(&h_in)).unwrap();
+
+    let bin = build_hmx_fitq_dense_verify();
+    let out = Command::new(bin)
+        .arg("--verify-slab")
+        .arg(&desc_path)
+        .arg(&slab_path)
+        .arg(&aux_path)
+        .arg(&h_in_path)
+        .arg(&out_hmx_path)
+        .arg(&out_hvx_path)
+        .arg(&out_b1_path)
+        .output()
+        .expect("run hmx_fitq_dense_verify --verify-slab hs768");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "hs768 verify failed:\n{stdout}\n{stderr}");
+
+    let h_out_hvx_raw = bytes_to_f32_vec(&std::fs::read(&out_hvx_path).unwrap());
+    let h_out_b1_raw = bytes_to_f32_vec(&std::fs::read(&out_b1_path).unwrap());
+    let (_, _, hvx_b1_max) = stats(&h_out_hvx_raw, &h_out_b1_raw);
+
+    let out_norm = ws.read_f32_vec("output_norm.weight").unwrap();
+    let apply_final_norm = |raw: &[f32]| -> Vec<f32> {
+        let hs = cfg.hidden_size;
+        let mut normed = vec![0.0f32; raw.len()];
+        for t in 0..batch {
+            let x = &raw[t * hs..(t + 1) * hs];
+            let ss: f32 = x.iter().map(|v| v * v).sum();
+            let inv = 1.0f32 / (ss / (hs as f32) + cfg.rms_norm_eps).sqrt();
+            let y = &mut normed[t * hs..(t + 1) * hs];
+            for i in 0..hs {
+                y[i] = x[i] * inv * out_norm[i];
+            }
+        }
+        normed
+    };
+    let h_out_hvx = apply_final_norm(&h_out_hvx_raw);
+    let h_out_b1 = apply_final_norm(&h_out_b1_raw);
+    let (hvx_cos, hvx_rel, _) = stats(&h_out_hvx, cpu_hidden_all);
+    let (b1_cos, b1_rel, _) = stats(&h_out_b1, cpu_hidden_all);
+    let (tail_cos, tail_rel, _) = stats(&h_out_b1[512..768], &cpu_hidden_all[512..768]);
+    assert!(hvx_cos > 0.9999, "hs768 hvx vs cpu: cos={hvx_cos} rel={hvx_rel}");
+    assert!(b1_cos > 0.9999, "hs768 b1 vs cpu: cos={b1_cos} rel={b1_rel}");
+    assert!(tail_cos > 0.9999, "hs768 tail vs cpu: cos={tail_cos} rel={tail_rel}");
+    assert!(hvx_b1_max <= 1e-4, "hs768 hvx vs b1 max={hvx_b1_max}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dense_fitq_loader_rejects_non_qwen35_and_nonzero_had_log2() {
+    let dir = std::env::temp_dir().join(format!("aegon_dense_fitq_reject_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut rng = 0xDEAD_BEEF_1234_5678u64;
+    let tok_bytes = dummy_tokenizer(128).to_bytes();
+
+    let gemma_path = dir.join("gemma4_fitq.aegon");
+    let gemma_cfg = aegon_core::config::Gemma4Config {
+        vocab_size: 128,
+        hidden_size: 512,
+        intermediate_size: 1024,
+        use_double_wide_mlp: false,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 64,
+        global_head_dim: 64,
+        sliding_window: 128,
+        num_kv_shared_layers: 0,
+        hidden_size_per_layer_input: 0,
+        vocab_size_per_layer_input: 0,
+        rms_norm_eps: 1e-5,
+        final_logit_softcapping: 0.0,
+        rope_theta_sliding: 10_000.0,
+        rope_theta_full: 10_000.0,
+        partial_rotary_factor_full: 1.0,
+        tie_word_embeddings: true,
+        bos_token_id: 0,
+        eos_token_ids: vec![1],
+        layer_types: vec![aegon_core::config::LayerType::Full],
+    };
+    let mut gwr = AegonWriter::create(&gemma_path, ArchId::Gemma4Text, &gemma_cfg.to_json_bytes(), &tok_bytes).unwrap();
+    gwr.add_tensor("token_embd.weight", DType::Q4G32, &[128, 512], &make_q4_rowpacked(128, 512, &mut rng)).unwrap();
+    gwr.add_tensor("output_norm.weight", DType::F32, &[512], &f32_slice_to_bytes(&vec![1.0f32; 512])).unwrap();
+    for name in [
+        "l0.in_norm",
+        "l0.post_attn_norm",
+        "l0.pre_ffn_norm",
+        "l0.post_ffn_norm",
+    ] {
+        gwr.add_tensor(name, DType::F32, &[512], &f32_slice_to_bytes(&vec![1.0f32; 512])).unwrap();
+    }
+    for name in ["l0.q_norm", "l0.k_norm"] {
+        gwr.add_tensor(name, DType::F32, &[64], &f32_slice_to_bytes(&vec![1.0f32; 64])).unwrap();
+    }
+    gwr.add_tensor("l0.q", DType::Fitq, &[256, 512], &make_fitq_record(256, 512, "fq2", 256, 1, &mut rng)).unwrap();
+    for (n, r, c) in [
+        ("l0.k", 128, 512),
+        ("l0.v", 128, 512),
+        ("l0.o", 512, 256),
+        ("l0.gate", 1024, 512),
+        ("l0.up", 1024, 512),
+        ("l0.down", 512, 1024),
+    ] {
+        gwr.add_tensor(n, DType::Q4G32, &[r as u64, c as u64], &make_q4_soa(r, c, &mut rng)).unwrap();
+    }
+    gwr.finish().unwrap();
+    let gws = WeightSource::open(&gemma_path).unwrap();
+    let gerr = aegon_hexagon::gemma4_dsp::planned_gemma4_hexagon_bytes_with_format(&gws, 64, KvFormat::F16)
+        .expect_err("non-Qwen35 loader must reject 2D FITQ tensor");
+    assert!(gerr.contains("FITQ"), "unexpected gemma4 error: {gerr}");
+
+    let q_path = dir.join("qwen35_fitq_had.aegon");
+    let cfg = Qwen35Config {
+        vocab_size: 128,
+        hidden_size: 512,
+        intermediate_size: 1024,
+        num_hidden_layers: 1,
+        full_attention_interval: 1,
+        num_attention_heads: 8,
+        num_key_value_heads: 4,
+        head_dim: 64,
+        rotary_dim: 64,
+        mrope_sections: Qwen35Config::default_mrope_sections(64),
+        rope_theta: 10_000.0,
+        rms_norm_eps: 1e-5,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_inner_size: 0,
+        tie_word_embeddings: false,
+        eos_token_ids: vec![1],
+        qk_norm: true,
+        gated_attention: false,
+        attention_scale: 1.0 / (64.0f32).sqrt(),
+        moe: None,
+        conv_mix: None,
+    };
+    let mut qwr = AegonWriter::create(&q_path, ArchId::GqaDense, &cfg.to_json_bytes(), &tok_bytes).unwrap();
+    qwr.add_tensor("token_embd.weight", DType::Q4G32, &[128, 512], &make_q4_rowpacked(128, 512, &mut rng)).unwrap();
+    qwr.add_tensor("output.weight", DType::Q4G32, &[128, 512], &make_q4_soa(128, 512, &mut rng)).unwrap();
+    qwr.add_tensor("output_norm.weight", DType::F32, &[512], &f32_slice_to_bytes(&vec![1.0f32; 512])).unwrap();
+    for (n, len) in [
+        ("blk.0.attn_norm.weight", 512),
+        ("blk.0.post_attention_norm.weight", 512),
+        ("blk.0.attn_q_norm.weight", 64),
+        ("blk.0.attn_k_norm.weight", 64),
+    ] {
+        qwr.add_tensor(n, DType::F32, &[len as u64], &f32_slice_to_bytes(&vec![1.0f32; len])).unwrap();
+    }
+    qwr.add_tensor_with_flags(
+        "blk.0.attn_q.weight",
+        DType::Fitq,
+        &[512, 512],
+        6,
+        &make_fitq_record(512, 512, "fq2", 256, 1, &mut rng),
+    )
+    .unwrap();
+    for (n, r, c) in [
+        ("blk.0.attn_k.weight", 256, 512),
+        ("blk.0.attn_v.weight", 256, 512),
+        ("blk.0.attn_output.weight", 512, 512),
+        ("blk.0.ffn_gate.weight", 1024, 512),
+        ("blk.0.ffn_up.weight", 1024, 512),
+        ("blk.0.ffn_down.weight", 512, 1024),
+    ] {
+        qwr.add_tensor(n, DType::Q4G32, &[r as u64, c as u64], &make_q4_soa(r, c, &mut rng)).unwrap();
+    }
+    qwr.finish().unwrap();
+    let qws = WeightSource::open(&q_path).unwrap();
+    let qerr = max_hexagon_ctx(&qws, KvFormat::F16, 0)
+        .expect_err("qwen35_dsp must reject 2D FITQ tensor with non-zero had_log2");
+    assert!(qerr.contains("had_log2"), "unexpected qwen35 error: {qerr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

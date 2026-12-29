@@ -699,12 +699,9 @@ pub(crate) fn alloc_dsp_mat(
     cols: usize,
 ) -> Result<(u32, u32, u32, u32, u32), String> {
     if weights.is_fitq(name) {
-        let (bytes, hdr) = weights.fitq_matrix_bytes(name)?;
-        hdr.validate_against_dims(rows, cols)?;
-        *cursor = align_up(*cursor, DATA_ALIGN);
-        let off = *cursor as u32;
-        *cursor += bytes.len() as u64;
-        return Ok((off, 0u32, 0u32, MAT_DTYPE_FITQ, 0u32));
+        return Err(format!(
+            "FITQ dense matrix is not supported by this Hexagon loader: '{name}'"
+        ));
     }
     let had_log2 = validate_had_log2(name, weights.hadamard_log2(name), cols)?;
     let dtype = select_dsp_mat_dtype(weights, name, cols);
@@ -727,6 +724,30 @@ pub(crate) fn alloc_dsp_mat(
         _ => (0u32, off + q4_g32_scales_offset(rows, cols) as u32),
     };
     Ok((off, hi, sc, dtype, had_log2))
+}
+
+pub(crate) fn alloc_dsp_mat_allow_fitq(
+    weights: &WeightSource,
+    cursor: &mut u64,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<(u32, u32, u32, u32, u32), String> {
+    if weights.is_fitq(name) {
+        let had_log2 = weights.hadamard_log2(name);
+        if had_log2 != 0 {
+            return Err(format!(
+                "FITQ dense matrix does not support non-zero had_log2={had_log2} for tensor '{name}'"
+            ));
+        }
+        let (bytes, hdr) = weights.fitq_matrix_bytes(name)?;
+        hdr.validate_against_dims(rows, cols)?;
+        *cursor = align_up(*cursor, DATA_ALIGN);
+        let off = *cursor as u32;
+        *cursor += bytes.len() as u64;
+        return Ok((off, 0u32, 0u32, MAT_DTYPE_FITQ, 0u32));
+    }
+    alloc_dsp_mat(weights, cursor, name, rows, cols)
 }
 
 pub fn q4_stripe_rearrange_in_place(mat: &mut [u8], rows: usize, cols: usize) {
