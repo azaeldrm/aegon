@@ -10,6 +10,7 @@ pub struct Qwen4MoeVulkanSession {
     pub(super) act_buf: VkBuf,
     pub(super) io_buf: VkBuf,
     pub(super) expert_cache: VkExpertCache,
+    pub(super) prewarm_wait_pending: bool,
     pub(super) lookahead: bool,
     pub(super) grouped_plan: GroupedPlan,
     pub(super) pred_hidden: Vec<f32>,
@@ -341,6 +342,7 @@ impl Qwen4MoeVulkanSession {
             act_buf,
             io_buf,
             expert_cache,
+            prewarm_wait_pending: prewarm_wait_from_env(),
             lookahead,
             grouped_plan: GroupedPlan::with_capacity(cfg.num_experts, 64 * top_k),
             pred_hidden: vec![0.0f32; hs],
@@ -498,9 +500,20 @@ impl Qwen4MoeVulkanSession {
         self.expert_cache.prewarm_stats()
     }
 
-    #[cfg(test)]
-    pub(crate) fn wait_prewarm_done(&self) {
-        self.expert_cache.wait_prewarm_done();
+    pub fn wait_prewarm_done(&mut self) -> PrewarmStats {
+        self.prewarm_wait_pending = false;
+        self.expert_cache.wait_prewarm_done()
+    }
+
+    #[inline]
+    pub fn prewarm_wait_pending(&self) -> bool {
+        self.prewarm_wait_pending
+    }
+
+    pub fn wait_prewarm_if_pending(&mut self) {
+        if self.prewarm_wait_pending {
+            let _ = self.wait_prewarm_done();
+        }
     }
 
     #[inline]
@@ -710,6 +723,7 @@ impl Qwen4MoeVulkanSession {
         if aux_sink.is_some() && self.aux_layers.is_empty() {
             return Err("prefill_tokens_with_aux called without set_aux_hidden_layers".into());
         }
+        self.wait_prewarm_if_pending();
         let _prewarm_guard = self.expert_cache.enter_foreground();
         self.recheck_turn_headroom();
         for v in &mut self.prefill_last_preds {
@@ -889,6 +903,7 @@ impl Qwen4MoeVulkanSession {
         if self.pos + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.wait_prewarm_if_pending();
         let _prewarm_guard = self.expert_cache.enter_foreground();
         if b == 1 {
             self.forward_token(tokens[0], true)?;
@@ -1081,13 +1096,15 @@ impl Drop for Qwen4MoeVulkanSession {
             }
             let pw = self.expert_cache.prewarm_stats();
             eprintln!(
-                "[aegon-prewarm vk] prewarm_experts={} (t1={} t2={} total={}) prewarm_mb={:.1} prewarm_ms={} prewarm_status={}",
+                "[aegon-prewarm vk] prewarm_experts={} (t1={} t2={} total={}) prewarm_mb={:.1} prewarm_ms={} active_ms={} prewarm_mb_s={:.1} prewarm_status={}",
                 pw.experts_prewarmed,
                 pw.t1_experts,
                 pw.t2_experts,
                 pw.experts_total,
                 pw.bytes_prewarmed as f64 / (1024.0 * 1024.0),
                 pw.elapsed_ms,
+                pw.active_ms,
+                pw.active_mb_per_s(),
                 pw.status.as_str(),
             );
             let gate_cfg = self.expert_cache.gate.cfg;

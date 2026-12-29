@@ -43,6 +43,7 @@ impl Qwen35VulkanSession {
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.wait_prewarm_if_pending();
         let _prewarm_guard = self
             .bounded_moe
             .as_mut()

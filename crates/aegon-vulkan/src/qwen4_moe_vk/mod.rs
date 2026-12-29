@@ -23,7 +23,7 @@ use aegon_core::moe_prefetch::{
     predict_router_topk_with_probs,
 };
 use aegon_core::moe_prof;
-use aegon_core::moe_ram_tier::PrewarmStats;
+use aegon_core::moe_ram_tier::{PrewarmStats, prewarm_wait_from_env};
 use aegon_core::quant::quantize_act_q8_g32;
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::{TensorView, WeightSource};

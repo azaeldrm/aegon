@@ -105,6 +105,7 @@ pub struct Qwen35VulkanSession {
     pub(super) aux_verify_rows: usize,
     pub(super) handoff_staging: Option<VkHostBuf>,
     pub(super) bounded_moe: Option<Qwen35BoundedSessionState>,
+    pub(super) prewarm_wait_pending: bool,
     pub(super) logits_valid: bool,
     pub logits: Vec<f32>,
 }
@@ -352,11 +353,31 @@ impl Qwen35VulkanSession {
             aux_verify_host: Vec::new(),
             aux_verify_rows: 0,
             handoff_staging: None,
+            prewarm_wait_pending: bounded_moe.is_some()
+                && aegon_core::moe_ram_tier::prewarm_wait_from_env(),
             bounded_moe,
             logits_valid: false,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
+    }
+
+    pub fn wait_prewarm_done(&mut self) -> Option<aegon_core::moe_ram_tier::PrewarmStats> {
+        self.prewarm_wait_pending = false;
+        self.bounded_moe
+            .as_mut()
+            .map(|bs| bs.expert_cache.wait_prewarm_done())
+    }
+
+    #[inline]
+    pub fn prewarm_wait_pending(&self) -> bool {
+        self.prewarm_wait_pending
+    }
+
+    pub fn wait_prewarm_if_pending(&mut self) {
+        if self.prewarm_wait_pending {
+            let _ = self.wait_prewarm_done();
+        }
     }
 
     pub fn reset(&mut self) {

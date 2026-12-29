@@ -23,6 +23,7 @@ impl Qwen35VulkanSession {
         if aux_sink.is_some() && n_aux == 0 {
             return Err("prefill_spans_with_aux called without set_aux_hidden_layers".into());
         }
+        self.wait_prewarm_if_pending();
         let _prewarm_guard = self
             .bounded_moe
             .as_mut()

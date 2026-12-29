@@ -84,18 +84,25 @@ impl SessionInner {
     pub(super) fn wait_prewarm_done(&mut self) -> Option<aegon_core::moe_ram_tier::PrewarmStats> {
         match self {
             SessionInner::Qwen4MoeHexagon(s) => Some(s.wait_prewarm_done()),
+            SessionInner::Qwen4MoeVulkan(s) => Some(s.wait_prewarm_done()),
+            SessionInner::Qwen35Vulkan(s) => s.wait_prewarm_done(),
             _ => None,
         }
     }
     pub(super) fn prewarm_wait_pending(&self) -> bool {
         match self {
             SessionInner::Qwen4MoeHexagon(s) => s.prewarm_wait_pending(),
+            SessionInner::Qwen4MoeVulkan(s) => s.prewarm_wait_pending(),
+            SessionInner::Qwen35Vulkan(s) => s.prewarm_wait_pending(),
             _ => false,
         }
     }
     pub(super) fn wait_prewarm_if_pending(&mut self) {
-        if let SessionInner::Qwen4MoeHexagon(s) = self {
-            s.wait_prewarm_if_pending();
+        match self {
+            SessionInner::Qwen4MoeHexagon(s) => s.wait_prewarm_if_pending(),
+            SessionInner::Qwen4MoeVulkan(s) => s.wait_prewarm_if_pending(),
+            SessionInner::Qwen35Vulkan(s) => s.wait_prewarm_if_pending(),
+            _ => {}
         }
     }
     pub(super) fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {

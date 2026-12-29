@@ -1683,8 +1683,7 @@ fn fitq_vk_prewarm_populates_and_matches_disabled_bit_exact() {
             return;
         }
         if mode == "enabled" {
-            sess.wait_prewarm_done();
-            let pw = sess.prewarm_stats();
+            let pw = sess.wait_prewarm_done();
             assert!(
                 matches!(
                     pw.status,
@@ -1693,6 +1692,7 @@ fn fitq_vk_prewarm_populates_and_matches_disabled_bit_exact() {
                 ),
                 "expected Complete or CapReached: {pw:?}"
             );
+            assert!(pw.active_ms <= pw.elapsed_ms, "pw={pw:?}");
             if model.vk.is_uma {
                 assert!(pw.t1_experts > 0, "UMA expected t1_experts > 0: {pw:?}");
                 assert!(pw.t2_experts > 0, "UMA expected t2_experts > 0: {pw:?}");
@@ -1779,6 +1779,8 @@ fn fitq_vk_prewarm_populates_and_matches_disabled_bit_exact() {
 
     assert!(enabled_err.contains("[aegon-prewarm vk]"), "stderr={enabled_err}");
     assert!(enabled_err.contains("[aegon-prewarm summary]"), "stderr={enabled_err}");
+    assert!(enabled_err.contains("active_ms="), "stderr={enabled_err}");
+    assert!(enabled_err.contains("prewarm_mb_s="), "stderr={enabled_err}");
     assert!(
         enabled_err.contains("prewarm_status=complete")
             || enabled_err.contains("prewarm_status=cap_reached"),
@@ -1792,6 +1794,115 @@ fn fitq_vk_prewarm_populates_and_matches_disabled_bit_exact() {
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
     assert_eq!(diff_bits, 0, "prewarm enabled vs disabled diff_bits={diff_bits}");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn fitq_vk_prewarm_wait_populates_and_reports_active_ms() {
+    if std::env::var("AEGON_VK_PW_WAIT_CHILD").is_ok() {
+        let model_path = std::env::var("AEGON_VK_PW_WAIT_MODEL").unwrap();
+        let mode = std::env::var("AEGON_VK_PW_WAIT_MODE").unwrap();
+        let ws = WeightSource::open(Path::new(&model_path)).unwrap();
+        let model = Arc::new(Qwen4MoeVulkanModel::load(ws, 64).unwrap());
+        let mut sess = Qwen4MoeVulkanSession::new(Arc::clone(&model), 64, 2).unwrap();
+        assert!(sess.expert_cache.ram_tier.is_some(), "expected T2 active");
+        if mode == "env_wait" {
+            assert!(
+                sess.prewarm_wait_pending(),
+                "expected prewarm_wait_pending=true under AEGON_MOE_PREWARM_WAIT=1"
+            );
+        } else {
+            assert!(!sess.prewarm_wait_pending());
+            let pw = sess.wait_prewarm_done();
+            assert!(!sess.prewarm_wait_pending());
+            assert!(
+                matches!(
+                    pw.status,
+                    aegon_core::moe_ram_tier::PrewarmStatus::Complete
+                        | aegon_core::moe_ram_tier::PrewarmStatus::CapReached
+                ),
+                "explicit wait expected Complete or CapReached: {pw:?}"
+            );
+            assert!(pw.active_ms <= pw.elapsed_ms, "pw={pw:?}");
+            assert!(pw.active_mb_per_s() >= 0.0, "pw={pw:?}");
+            if model.vk.is_uma {
+                assert!(pw.t1_experts > 0, "UMA pw={pw:?}");
+                assert!(pw.t2_experts > 0, "UMA pw={pw:?}");
+                if let Some(ref bridge) = sess.expert_cache.prewarm_t1_bridge {
+                    assert!(
+                        bridge.drain_completed().is_empty(),
+                        "expected T1 prewarmed slots already reaped by wait_prewarm_done"
+                    );
+                }
+            } else {
+                assert_eq!(pw.t1_experts, 0, "dGPU pw={pw:?}");
+                assert!(pw.t2_experts > 0, "dGPU pw={pw:?}");
+            }
+        }
+
+        let prompt: Vec<u32> = (0u32..12u32).map(|i| i % 32).collect();
+        sess.prefill_tokens(&prompt).unwrap();
+        assert!(
+            !sess.prewarm_wait_pending(),
+            "expected prewarm_wait_pending cleared before/at turn 1"
+        );
+        sess.forward_token(7, true).unwrap();
+
+        let pw = sess.prewarm_stats();
+        assert!(
+            matches!(
+                pw.status,
+                aegon_core::moe_ram_tier::PrewarmStatus::Complete
+                    | aegon_core::moe_ram_tier::PrewarmStatus::CapReached
+            ),
+            "mode={mode} pw={pw:?}"
+        );
+        assert!(pw.active_ms <= pw.elapsed_ms, "mode={mode} pw={pw:?}");
+        assert!(pw.t2_experts > 0, "mode={mode} pw={pw:?}");
+        return;
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("aegon_vk_pw_wait_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let model_path = tmp_dir.join("pw_wait_mp8_fitq.aegon");
+    let n_classes = write_synthetic_8class_fitq_model(&model_path);
+    assert_eq!(n_classes, 8);
+
+    for (mode, wait_env) in [("env_wait", "1"), ("explicit", "0")] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("qwen4_moe_vk::fitq_tests::fitq_vk_prewarm_wait_populates_and_reports_active_ms")
+            .arg("--nocapture")
+            .env("AEGON_VK_PW_WAIT_CHILD", "1")
+            .env("AEGON_VK_PW_WAIT_MODEL", &model_path)
+            .env("AEGON_VK_PW_WAIT_MODE", mode)
+            .env("AEGON_MOE_CACHE_MB", "5")
+            .env("AEGON_MOE_RAM_TIER_MB", "64")
+            .env("AEGON_MOE_RAM_TIER_RESERVE_MB", "0")
+            .env("AEGON_MOE_PREWARM", "1")
+            .env("AEGON_MOE_PREWARM_WAIT", wait_env)
+            .env("AEGON_PROFILE", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "child {mode} failed:\nstdout:\n{}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(&out.stdout),
+        );
+        assert!(stderr.contains("[aegon-prewarm vk]"), "mode={mode} stderr={stderr}");
+        assert!(stderr.contains("[aegon-prewarm summary]"), "mode={mode} stderr={stderr}");
+        assert!(stderr.contains("active_ms="), "mode={mode} stderr={stderr}");
+        assert!(stderr.contains("prewarm_mb_s="), "mode={mode} stderr={stderr}");
+        assert!(
+            stderr.contains("prewarm_status=complete")
+                || stderr.contains("prewarm_status=cap_reached"),
+            "mode={mode} stderr={stderr}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
