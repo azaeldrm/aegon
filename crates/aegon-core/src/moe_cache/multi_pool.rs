@@ -259,7 +259,10 @@ impl MultiPoolExpertCache {
             num_layers.saturating_mul(num_experts),
             "key_classes length must equal num_layers * num_experts"
         );
-        debug_assert!(key_classes.iter().all(|&c| (c as usize) < num_classes));
+        assert!(
+            key_classes.iter().all(|&c| (c as usize) < num_classes),
+            "key_classes contains out-of-range class index for {num_classes} classes"
+        );
 
         let mut pools = Vec::with_capacity(num_classes);
         let mut slot_offsets = Vec::with_capacity(num_classes);

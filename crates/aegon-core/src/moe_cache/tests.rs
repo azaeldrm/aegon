@@ -1636,3 +1636,10 @@ fn multi_pool_cache_3_classes() {
     assert_eq!(mp.slot_class(out[1].slot()), 1);
     assert_eq!(mp.slot_class(out[2].slot()), 2);
 }
+
+#[test]
+#[should_panic(expected = "out-of-range class index")]
+fn multi_pool_cache_rejects_out_of_range_key_class() {
+    let key_classes = vec![0, 1, 2, 0];
+    let _ = MultiPoolExpertCache::new(2, 2, 2, vec![2, 2], key_classes, 8);
+}

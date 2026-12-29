@@ -214,11 +214,16 @@ impl PageCacheSpec {
         let mut max_end = 0u64;
         let mut found = 0usize;
         for l in 0..num_layers {
-            if !weights.has_aegon_experts(l) {
+            let is_fitq = weights.has_fitq_experts(l);
+            if !is_fitq && !weights.has_aegon_experts(l) {
                 continue;
             }
             for e in 0..num_experts {
-                let (_, loc, _) = weights.expert_io_location(l, e).ok()?;
+                let loc = if is_fitq {
+                    weights.fitq_expert_location(l, e).ok()?
+                } else {
+                    weights.expert_io_location(l, e).ok()?.1
+                };
                 if loc.payload_len == 0 {
                     continue;
                 }

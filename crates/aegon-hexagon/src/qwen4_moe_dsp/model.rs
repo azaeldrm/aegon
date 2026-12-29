@@ -396,6 +396,20 @@ impl Qwen4MoeHexagonModel {
         } else {
             "output.weight".to_string()
         };
+        let ohc_down_name = "output_hc_down.weight";
+        let ohc_up_name = "output_hc_up.weight";
+        validate_host_had_log2(&lm_head_name, weights.hadamard_log2(&lm_head_name), cfg.hidden_size)?;
+        validate_host_had_log2(ohc_down_name, weights.hadamard_log2(ohc_down_name), cfg.hc_hidden_size())?;
+        validate_host_had_log2(ohc_up_name, weights.hadamard_log2(ohc_up_name), cfg.hc_lowrank)?;
+        let ple_dim = cfg.ple_embed_dim();
+        for l in 0..cfg.num_hidden_layers {
+            if cfg.has_ple(l) {
+                let kp = format!("blk.{l}.ple_key.weight");
+                let vp = format!("blk.{l}.ple_value.weight");
+                validate_host_had_log2(&kp, weights.hadamard_log2(&kp), ple_dim)?;
+                validate_host_had_log2(&vp, weights.hadamard_log2(&vp), ple_dim)?;
+            }
+        }
         let mut max_expert_bytes = weights.max_expert_bytes();
 
         let state_snap_layout = build_state_and_snap_layout(&cfg, max_ctx, kv_format);
@@ -623,9 +637,10 @@ impl Qwen4MoeHexagonModel {
 
                 slab_descs.push(d);
                 let en = inspect_layer_experts(&weights, &cfg, l)?;
-                max_expert_bytes = max_expert_bytes
-                    .max(en.max_payload_bytes())
-                    .max(weights.max_expert_padded_bytes());
+                max_expert_bytes = max_expert_bytes.max(en.max_payload_bytes());
+                if !en.is_fitq {
+                    max_expert_bytes = max_expert_bytes.max(weights.max_expert_padded_bytes());
+                }
                 expert_names.push(en);
                 if cfg.has_ple(l) {
                     ple_weights.push(Some(PleLayerWeights {
@@ -740,12 +755,8 @@ impl Qwen4MoeHexagonModel {
         let mut lm_head_size = 0usize;
         let mut lm_head_dsp_va = 0u64;
         let mut lm_head_sc_off = 0u32;
-        let lm_had = weights.hadamard_log2(&lm_head_name);
-        let lm_had_ok = lm_had == 0
-            || (hs > 0
-                && hs.is_multiple_of(32)
-                && lm_had < usize::BITS
-                && hs.is_multiple_of(1usize << lm_had));
+        let lm_had = validate_host_had_log2(&lm_head_name, weights.hadamard_log2(&lm_head_name), hs)?;
+        let lm_had_ok = lm_had == 0 || hs.is_multiple_of(32);
         let lm_head_dsp_ok = lm_had_ok
             && !weights.is_q2_g32(&lm_head_name)
             && !weights.is_q2_g64(&lm_head_name);
@@ -796,22 +807,16 @@ impl Qwen4MoeHexagonModel {
         let mut output_hc_down_sc_off = 0u32;
         let mut output_hc_up_qs_off = 0u32;
         let mut output_hc_up_sc_off = 0u32;
-        let ohc_down_name = "output_hc_down.weight";
-        let ohc_up_name = "output_hc_up.weight";
-        let had_ok_for = |name: &str, cols: usize| {
-            let had = weights.hadamard_log2(name);
-            had == 0
-                || (cols > 0
-                    && cols.is_multiple_of(32)
-                    && had < usize::BITS
-                    && cols.is_multiple_of(1usize << had))
-        };
+        let ohc_down_had =
+            validate_host_had_log2(ohc_down_name, weights.hadamard_log2(ohc_down_name), hc_hs)?;
+        let ohc_up_had =
+            validate_host_had_log2(ohc_up_name, weights.hadamard_log2(ohc_up_name), lr)?;
         let ohc_dsp_ok = cfg.hidden_size.is_multiple_of(256)
             && cfg.hc_lowrank.is_multiple_of(256)
             && cfg.hc_count <= 4
             && hc_hs <= 8192
-            && had_ok_for(ohc_down_name, hc_hs)
-            && had_ok_for(ohc_up_name, lr)
+            && (ohc_down_had == 0 || hc_hs.is_multiple_of(32))
+            && (ohc_up_had == 0 || lr.is_multiple_of(32))
             && !weights.is_q2_g32(ohc_down_name)
             && !weights.is_q2_g64(ohc_down_name)
             && !weights.is_q2_g32(ohc_up_name)

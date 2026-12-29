@@ -212,10 +212,117 @@ class PublishHfValidationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = build_synthetic_aegon(
                 Path(tmp) / "bad-dtype.aegon",
-                tensors=[("blk.0.w", 9, 1, (4, 0, 0, 0), 8192, 128, 0)],
+                tensors=[("blk.0.w", 10, 1, (4, 0, 0, 0), 8192, 128, 0)],
             )
-            with self.assertRaisesRegex(ValueError, "unknown dtype 9"):
+            with self.assertRaisesRegex(ValueError, "unknown dtype 10"):
                 publish_hf.validate_aegon_file(p, expected_arch_id=3, profile="q4", expect_vision=False)
+
+    def test_validates_fitq_1d_and_2d_exps_fitq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p_ok_1d = build_synthetic_aegon(
+                Path(tmp) / "fitq-1d.aegon",
+                tensors=[
+                    (
+                        "blk.0.exps_fitq",
+                        9,
+                        1,
+                        (8192, 0, 0, 0),
+                        8192,
+                        8192,
+                        publish_hf.TENSOR_FLAG_EXPERT_ALIGN_4K,
+                    ),
+                    ("blk.0.attn_q.weight", 4, 2, (128, 128, 0, 0), 16384, 8192, 0),
+                ],
+            )
+            info = publish_hf.validate_aegon_file(
+                p_ok_1d, expected_arch_id=3, profile="q4", expect_vision=False
+            )
+            self.assertEqual(info.dtype_counts["Fitq"], 1)
+
+            p_bad_1d_len = build_synthetic_aegon(
+                Path(tmp) / "fitq-1d-bad-len.aegon",
+                tensors=[
+                    (
+                        "blk.0.exps_fitq",
+                        9,
+                        1,
+                        (4096, 0, 0, 0),
+                        8192,
+                        8192,
+                        publish_hf.TENSOR_FLAG_EXPERT_ALIGN_4K,
+                    )
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "1D data_size"):
+                publish_hf.validate_aegon_file(
+                    p_bad_1d_len, expected_arch_id=3, profile="q2_g64", expect_vision=False
+                )
+
+            p_bad_1d_flag = build_synthetic_aegon(
+                Path(tmp) / "fitq-1d-no-flag.aegon",
+                tensors=[("blk.0.exps_fitq", 9, 1, (8192, 0, 0, 0), 8192, 8192, 0)],
+            )
+            with self.assertRaisesRegex(ValueError, "requires EXPERT_ALIGN_4K"):
+                publish_hf.validate_aegon_file(
+                    p_bad_1d_flag, expected_arch_id=3, profile="q2_g64", expect_vision=False
+                )
+
+            p_bad_2d_stride = build_synthetic_aegon(
+                Path(tmp) / "fitq-2d-bad-stride.aegon",
+                tensors=[
+                    (
+                        "blk.0.exps_fitq",
+                        9,
+                        2,
+                        (2, 2048, 0, 0),
+                        8192,
+                        4096,
+                        publish_hf.TENSOR_FLAG_EXPERT_ALIGN_4K,
+                    )
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "expert stride"):
+                publish_hf.validate_aegon_file(
+                    p_bad_2d_stride, expected_arch_id=3, profile="q2_g64", expect_vision=False
+                )
+
+            p_bad_2d_prod = build_synthetic_aegon(
+                Path(tmp) / "fitq-2d-bad-prod.aegon",
+                tensors=[
+                    (
+                        "blk.0.exps_fitq",
+                        9,
+                        2,
+                        (3, 4096, 0, 0),
+                        8192,
+                        8192,
+                        publish_hf.TENSOR_FLAG_EXPERT_ALIGN_4K,
+                    )
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "n_experts"):
+                publish_hf.validate_aegon_file(
+                    p_bad_2d_prod, expected_arch_id=3, profile="q2_g64", expect_vision=False
+                )
+
+            p_bad_dtype = build_synthetic_aegon(
+                Path(tmp) / "fitq-bad-dtype.aegon",
+                tensors=[
+                    (
+                        "blk.0.exps_fitq",
+                        4,
+                        1,
+                        (8192, 0, 0, 0),
+                        8192,
+                        8192,
+                        publish_hf.TENSOR_FLAG_EXPERT_ALIGN_4K,
+                    )
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "expected Fitq"):
+                publish_hf.validate_aegon_file(
+                    p_bad_dtype, expected_arch_id=3, profile="q4", expect_vision=False
+                )
 
     def test_lfm3_dspark_registry_manifest_and_section_t_card(self) -> None:
         entry = publish_hf.select_models(["lfm3-1.7b"], include_wave2=False)[0]

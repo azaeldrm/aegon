@@ -272,5 +272,18 @@ fn group_rmsnorm(x: &[f32], weight: &[f32], group_size: usize, eps: f32, out: &m
     }
 }
 
+#[inline]
+pub(super) fn validate_host_had_log2(name: &str, had: u32, cols: usize) -> Result<u32, String> {
+    if had == 0 {
+        return Ok(0);
+    }
+    if cols == 0 || had >= usize::BITS || !cols.is_multiple_of(1usize << had) {
+        return Err(format!(
+            "tensor '{name}' cols={cols} incompatible with hadamard_log2={had}"
+        ));
+    }
+    Ok(had)
+}
+
 #[cfg(test)]
 mod tests;

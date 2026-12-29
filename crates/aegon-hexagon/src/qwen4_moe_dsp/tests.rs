@@ -6263,3 +6263,166 @@ fn t3hc_q3g32_had6_budget_and_cpu_fallbacks_match_unrotated() {
     assert_eq!(&sess.verify_logits_batch[..vocab], logits_rot.as_slice());
     assert_eq!(&sess.verify_logits_batch[vocab..2 * vocab], logits_rot.as_slice());
 }
+
+#[test]
+fn fitq_budget_does_not_add_extra_4k_page_for_unpadded_payloads() {
+    let mut cfg = sample_qwen4_35b_cfg();
+    cfg.num_hidden_layers = 2;
+    cfg.num_experts = 4;
+    cfg.num_experts_per_tok = 2;
+    cfg.hidden_size = 512;
+    cfg.hc_lowrank = 256;
+    cfg.ssm_inner_size = 512;
+    cfg.ssm_num_v_heads = 4;
+    cfg.ssm_num_k_heads = 4;
+    cfg.ssm_state_size = 64;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.rotary_dim = 64;
+    cfg.shared_expert_intermediate_size = 512;
+    cfg.moe_intermediate_size = 256;
+    cfg.vocab_size = 128;
+    cfg.ple_layers.clear();
+    cfg.recurrent_layers = vec![true, false];
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_fitq_budget_no_extra_4k_{}.aegon",
+        std::process::id()
+    ));
+    write_e2e_fitq_pack(&path, &cfg, true, &[3], &[3], Some(128));
+    let weights = WeightSource::open(&path).unwrap();
+
+    let pc_spec = aegon_core::moe_ram_tier::PageCacheSpec::from_weights(
+        &weights,
+        cfg.num_hidden_layers,
+        cfg.num_experts,
+    )
+    .expect("PageCacheSpec::from_weights must support FITQ archives");
+    assert_eq!(pc_spec.locations.len(), cfg.num_hidden_layers * cfg.num_experts);
+    for l in 0..cfg.num_hidden_layers {
+        for e in 0..cfg.num_experts {
+            let loc = weights.fitq_expert_location(l, e).unwrap();
+            let entry = pc_spec.locations[l * cfg.num_experts + e];
+            assert_eq!(entry.file_offset, loc.file_offset);
+            assert_eq!(entry.payload_len as usize, loc.payload_len);
+            assert_eq!(entry.padded_len as usize, loc.padded_len);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+
+    let max_payload = weights.max_expert_bytes();
+    let max_padded = weights.max_expert_padded_bytes();
+    assert_ne!(max_payload % 4096, 0, "test expects non-4K-multiple FITQ payload");
+    assert_eq!(max_padded as u64, align_up(max_payload as u64, 4096));
+
+    let wb = qwen4_moe_static_weight_breakdown(&weights, &cfg).unwrap();
+    let expected_stride = align_up((max_payload + 128) as u64, 4096);
+    assert_eq!(wb.max_expert_bytes, max_payload);
+    assert_eq!(wb.slot_stride, expected_stride);
+    assert_eq!(wb.slot_stride, max_padded as u64);
+
+    let en0 = inspect_layer_experts(&weights, &cfg, 0).unwrap();
+    assert_eq!(
+        HexagonExpertCache::slot_stride_for(en0.max_payload_bytes()) as u64,
+        wb.slot_stride
+    );
+}
+
+#[test]
+fn rejects_non_dividing_hadamard_log2_at_load_and_host_fallback() {
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    use aegon_core::quant::{q3_g32_total_bytes, q4_g32_total_bytes};
+
+    assert_eq!(validate_host_had_log2("ok_zero", 0, 64).unwrap(), 0);
+    assert_eq!(validate_host_had_log2("ok_div", 6, 64).unwrap(), 6);
+    assert!(validate_host_had_log2("bad_div", 7, 64).is_err());
+    assert!(validate_host_had_log2("bad_zero_cols", 6, 0).is_err());
+    assert!(validate_host_had_log2("bad_shift", usize::BITS, 256).is_err());
+
+    let mut cfg = sample_qwen4_35b_cfg();
+    cfg.num_hidden_layers = 1;
+    cfg.num_experts = 2;
+    cfg.num_experts_per_tok = 1;
+    cfg.hidden_size = 256;
+    cfg.hc_count = 1;
+    cfg.hc_lowrank = 64;
+    cfg.num_attention_heads = 2;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.rotary_dim = 64;
+    cfg.shared_expert_intermediate_size = 256;
+    cfg.moe_intermediate_size = 128;
+    cfg.vocab_size = 64;
+    cfg.ple_layers = vec![0];
+    cfg.ple_ngram_size = 2;
+    cfg.ple_heads_per_ngram = 1;
+    cfg.ple_head_dim = 64;
+    cfg.recurrent_layers = vec![false];
+
+    let build_bad_archive = |tag: &str, ohc_up_had: u32, ple_key_had: u32| -> WeightSource {
+        let hs = cfg.hidden_size;
+        let hc_hs = cfg.hc_hidden_size();
+        let lr = cfg.hc_lowrank;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let sh_inter = cfg.shared_expert_intermediate_size;
+        let ple_dim = cfg.ple_embed_dim();
+        let p = "blk.0";
+        let path = std::env::temp_dir().join(format!(
+            "aegon_bad_had_{tag}_{}.aegon",
+            std::process::id()
+        ));
+        let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, &cfg.to_json_bytes(), b"").unwrap();
+        let zf32 = |n: usize| vec![0u8; n * 4];
+        let zq4 = |r: usize, c: usize| vec![0u8; q4_g32_total_bytes(r, c)];
+        let zq3 = |r: usize, c: usize| vec![0u8; q3_g32_total_bytes(r, c)];
+        wr.add_tensor_with_flags("token_embd.weight", DType::F32, &[cfg.vocab_size as u64, hs as u64], 0, &zf32(cfg.vocab_size * hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_norm.weight"), DType::F32, &[hc_hs as u64], 0, &zf32(hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_down_inject.weight"), DType::Q4G32, &[(lr + cfg.hc_count) as u64, hc_hs as u64], 0, &zq4(lr + cfg.hc_count, hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_up.weight"), DType::Q4G32, &[hc_hs as u64, lr as u64], 0, &zq4(hc_hs, lr)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_q_norm.weight"), DType::F32, &[cfg.head_dim as u64], 0, &zf32(cfg.head_dim)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_k_norm.weight"), DType::F32, &[cfg.head_dim as u64], 0, &zf32(cfg.head_dim)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_q.weight"), DType::Q4G32, &[(q_dim * 2) as u64, hs as u64], 0, &zq4(q_dim * 2, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_k.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], 0, &zq4(kv_dim, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_v.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], 0, &zq4(kv_dim, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_output.weight"), DType::Q4G32, &[hs as u64, q_dim as u64], 0, &zq4(hs, q_dim)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_norm.weight"), DType::F32, &[hc_hs as u64], 0, &zf32(hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_down_inject.weight"), DType::Q4G32, &[(lr + cfg.hc_count) as u64, hc_hs as u64], 0, &zq4(lr + cfg.hc_count, hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_up.weight"), DType::Q4G32, &[hc_hs as u64, lr as u64], 0, &zq4(hc_hs, lr)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[cfg.num_experts as u64, hs as u64], 0, &zf32(cfg.num_experts * hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_inp_shexp.weight"), DType::F32, &[hs as u64], 0, &zf32(hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_shexp.weight"), DType::Q4G32, &[sh_inter as u64, hs as u64], 0, &zq4(sh_inter, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_up_shexp.weight"), DType::Q4G32, &[sh_inter as u64, hs as u64], 0, &zq4(sh_inter, hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_down_shexp.weight"), DType::Q4G32, &[hs as u64, sh_inter as u64], 0, &zq4(hs, sh_inter)).unwrap();
+        let rec_b = ExpertDType::Q2G64.record_bytes(hs, cfg.moe_intermediate_size);
+        let stride = align_up(rec_b as u64, 4096) as usize;
+        wr.add_tensor_with_flags(&format!("{p}.exps_q2g64"), DType::Q2G64, &[cfg.num_experts as u64, stride as u64], aegon_core::format::TENSOR_FLAG_EXPERT_ALIGN_4K, &vec![0u8; cfg.num_experts * stride]).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ple_norm_key.weight"), DType::F32, &[hc_hs as u64], 0, &zf32(hc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ple_key.weight"), DType::Q3G32, &[hc_hs as u64, ple_dim as u64], ple_key_had, &zq3(hc_hs, ple_dim)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ple_value.weight"), DType::Q3G32, &[hs as u64, ple_dim as u64], 0, &zq3(hs, ple_dim)).unwrap();
+        wr.add_tensor_with_flags("output_hc_norm.weight", DType::F32, &[hc_hs as u64], 0, &zf32(hc_hs)).unwrap();
+        wr.add_tensor_with_flags("output_hc_down.weight", DType::Q3G32, &[lr as u64, hc_hs as u64], 0, &zq3(lr, hc_hs)).unwrap();
+        wr.add_tensor_with_flags("output_hc_up.weight", DType::Q3G32, &[hc_hs as u64, lr as u64], ohc_up_had, &zq3(hc_hs, lr)).unwrap();
+        wr.add_tensor_with_flags("output.weight", DType::Q3G32, &[cfg.vocab_size as u64, hs as u64], 0, &zq3(cfg.vocab_size, hs)).unwrap();
+        wr.finish().unwrap();
+        let ws = WeightSource::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        ws
+    };
+
+    let ws_ok = build_bad_archive("ok", 6, 6);
+    assert!(qwen4_moe_static_weight_breakdown(&ws_ok, &cfg).is_ok());
+
+    let ws_bad_ohc = build_bad_archive("ohc", 7, 0);
+    let err_ohc = qwen4_moe_static_weight_breakdown(&ws_bad_ohc, &cfg)
+        .err()
+        .expect("expected error for output_hc_up non-dividing hadamard_log2");
+    assert!(err_ohc.contains("output_hc_up.weight"), "got: {err_ohc}");
+
+    let ws_bad_ple = build_bad_archive("ple", 0, 7);
+    let err_ple = qwen4_moe_static_weight_breakdown(&ws_bad_ple, &cfg)
+        .err()
+        .expect("expected error for ple_key non-dividing hadamard_log2");
+    assert!(err_ple.contains("ple_key.weight"), "got: {err_ple}");
+}

@@ -512,3 +512,200 @@ fn test_fitq_refusals() {
     bad_half[1] = 0x10;
     assert!(decode_ring_q(code, 4, &bad_half, &mut short_q).is_err());
 }
+
+fn sign_test_fitq_manifest(template_with_zero_sig: &str) -> String {
+    let zeros = "0".repeat(64);
+    assert!(template_with_zero_sig.contains(&format!("\"signature\":\"{zeros}\"")));
+    let sig = sha256_hex(template_with_zero_sig.as_bytes());
+    template_with_zero_sig.replacen(&format!("\"signature\":\"{zeros}\""), &format!("\"signature\":\"{sig}\""), 1)
+}
+
+fn make_minimal_safetensors(entries: &[(&str, &str, &[usize], &[u8])]) -> (Vec<u8>, usize) {
+    let mut off = 0usize;
+    let mut header_parts = Vec::with_capacity(entries.len());
+    let mut body = Vec::new();
+    for (name, dtype, shape, data) in entries {
+        let start = off;
+        let end = start + data.len();
+        let shape_s = shape
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        header_parts.push(format!(
+            "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_s}],\"data_offsets\":[{start},{end}]}}"
+        ));
+        body.extend_from_slice(data);
+        off = end;
+    }
+    let header_json = format!("{{{}}}", header_parts.join(","));
+    let hb = header_json.as_bytes();
+    let mut out = Vec::with_capacity(8 + hb.len() + body.len());
+    out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+    out.extend_from_slice(hb);
+    let data_offset = out.len();
+    out.extend_from_slice(&body);
+    (out, data_offset)
+}
+
+#[test]
+fn test_fitq_manifest_rejects_shard_path_traversal() {
+    let zeros = "0".repeat(64);
+    let empty_tensors_val = crate::json::parse_json(b"{}").unwrap();
+    let weights_sha = compute_weights_sha256_v2(&empty_tensors_val, &empty_tensors_val).unwrap();
+    for (idx, bad_file) in [
+        "../evil.safetensors",
+        "/etc/passwd",
+        "sub/shard.safetensors",
+        "dir\\shard.safetensors",
+        "",
+        "..",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "aegon-fitq-bad-shard-{}-{idx}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let escaped = bad_file.replace('\\', "\\\\");
+        let raw = format!(
+            "{{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\",\"meta\":{{\"partial\":null,\"names\":{{\"embedding\":\"e\",\"experts\":\"x\",\"head\":\"h\",\"layers\":\"l\"}},\"signature\":\"{zeros}\",\"weights_sha256\":\"{weights_sha}\",\"tensor_sha256\":{{}},\"shards\":[{{\"file\":\"{escaped}\",\"bytes\":8,\"data_offset\":8,\"sha256\":\"{zeros}\"}}]}},\"tensors\":{{}}}}"
+        );
+        let signed = sign_test_fitq_manifest(&raw);
+        fs::write(tmp.join("fitq_manifest.json"), signed.as_bytes()).unwrap();
+        let err = FitqCheckpoint::open_with_options(&tmp, false, false, false)
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection for shard file '{bad_file}'"));
+        assert!(
+            err.contains("invalid meta.shards[0].file"),
+            "unexpected error for '{bad_file}': {err}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[test]
+fn test_fitq_manifest_rejects_non_2d_int8row_and_packedrow() {
+    let zeros = "0".repeat(64);
+    let (st_bytes, doff) = make_minimal_safetensors(&[
+        ("sc", "F16", &[2], &[0u8; 4]),
+        ("u8", "U8", &[4], &[128u8; 4]),
+        ("st", "U32", &[4], &[0u8; 16]),
+    ]);
+    let st_sha = sha256_hex(&st_bytes);
+    let cases = [
+        (
+            "int8row_1d",
+            "\"t0\":{\"kind\":\"int8row\",\"layer\":0,\"role\":\"embed\",\"shape\":[4],\"shard\":0,\"parts\":{\"scale\":\"sc\",\"u8\":\"u8\"}}",
+            "int8row tensor 't0' must be 2D",
+        ),
+        (
+            "packedrow_3d",
+            "\"t0\":{\"kind\":\"packedrow\",\"layer\":0,\"role\":\"embed\",\"shape\":[1,2,32],\"shard\":0,\"code\":\"fq3\",\"unit\":0.5,\"parts\":{\"scale\":\"sc\",\"streams\":\"st\"}}",
+            "packedrow tensor 't0' must be 2D",
+        ),
+    ];
+    for (tag, tensor_entry, want_err) in cases {
+        let tmp = std::env::temp_dir().join(format!(
+            "aegon-fitq-shape-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("shard.safetensors"), &st_bytes).unwrap();
+        let tensors_json = format!("{{{tensor_entry}}}");
+        let tsha_json = format!("{{\"t0\":\"{zeros}\"}}");
+        let t_val = crate::json::parse_json(tensors_json.as_bytes()).unwrap();
+        let s_val = crate::json::parse_json(tsha_json.as_bytes()).unwrap();
+        let weights_sha = compute_weights_sha256_v2(&t_val, &s_val).unwrap();
+        let raw = format!(
+            "{{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\",\"meta\":{{\"partial\":null,\"names\":{{\"embedding\":\"e\",\"experts\":\"x\",\"head\":\"h\",\"layers\":\"l\"}},\"signature\":\"{zeros}\",\"weights_sha256\":\"{weights_sha}\",\"tensor_sha256\":{tsha_json},\"shards\":[{{\"file\":\"shard.safetensors\",\"bytes\":{},\"data_offset\":{doff},\"sha256\":\"{st_sha}\"}}]}},\"tensors\":{tensors_json}}}",
+            st_bytes.len()
+        );
+        let signed = sign_test_fitq_manifest(&raw);
+        fs::write(tmp.join("fitq_manifest.json"), signed.as_bytes()).unwrap();
+        let err = FitqCheckpoint::open_with_options(&tmp, false, false, false)
+            .err()
+            .unwrap_or_else(|| panic!("expected error for {tag}"));
+        assert!(err.contains(want_err), "tag={tag} got: {err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[test]
+fn test_fitq_hardening_overflow_unit_srow_and_a8_quant() {
+    let code = fitq_code_by_name("fq3").unwrap();
+    let big_mul16 = (usize::MAX / 16) & !15usize;
+    assert!(ring_word_counts(code, usize::MAX & !3usize).is_err());
+    assert!(decode_ring_q(code, usize::MAX & !3usize, &[], &mut []).is_err());
+    assert!(decode_packed_q_matrix(code, big_mul16, 32, &[]).is_err());
+    assert!(decode_plain8_rotated_f32(big_mul16, 32, &[], &[]).is_err());
+    assert!(decode_int8row_f32(usize::MAX, 2, &[], &[]).is_err());
+    assert!(packedrow_row_words(code, 64).is_ok());
+    assert!(decode_packedrow_f32(code, usize::MAX, 64, 0.5, &[], &[]).is_err());
+
+    let hs = 32usize;
+    let inter = 16usize;
+    let gu_bytes = vec![128u8; 2 * inter * hs];
+    let dn_bytes = vec![128u8; hs * inter];
+    let gu_srow = vec![0.25f32; 2 * inter];
+    let dn_srow = vec![0.25f32; hs];
+    let gu_in = FitqMatrixPackInput {
+        code_id: FITQ_PLAIN8_CODE_ID,
+        rot_in: 1,
+        rot_out: 1,
+        unit: 1.0,
+        streams_or_u8: &gu_bytes,
+        s_row: &gu_srow,
+        out_signs_words: None,
+        in_signs_words: None,
+    };
+    let dn_in = FitqMatrixPackInput {
+        code_id: FITQ_PLAIN8_CODE_ID,
+        rot_in: 1,
+        rot_out: 1,
+        unit: 1.0,
+        streams_or_u8: &dn_bytes,
+        s_row: &dn_srow,
+        out_signs_words: None,
+        in_signs_words: None,
+    };
+    let (rec, hdr) = pack_fitq_expert_record_from_parts(hs, inter, &gu_in, &dn_in).unwrap();
+
+    for bad_u in [0.0f32, -0.5f32, f32::NAN, f32::INFINITY] {
+        let mut bad_gu = rec.clone();
+        bad_gu[7 * 4..8 * 4].copy_from_slice(&bad_u.to_bits().to_le_bytes());
+        assert!(FitqExpertHeader::from_bytes(&bad_gu).is_err());
+        let mut bad_dn = rec.clone();
+        bad_dn[8 * 4..9 * 4].copy_from_slice(&bad_u.to_bits().to_le_bytes());
+        assert!(FitqExpertHeader::from_bytes(&bad_dn).is_err());
+    }
+
+    for bad_s in [0.0f32, f32::NAN, f32::INFINITY] {
+        let mut bad_gu_s = rec.clone();
+        let off = hdr.gu_srow_off_w as usize * 4;
+        bad_gu_s[off..off + 4].copy_from_slice(&bad_s.to_bits().to_le_bytes());
+        assert!(FitqExpertHeader::from_bytes(&bad_gu_s).is_err());
+        let mut bad_dn_s = rec.clone();
+        let off = hdr.dn_srow_off_w as usize * 4;
+        bad_dn_s[off..off + 4].copy_from_slice(&bad_s.to_bits().to_le_bytes());
+        assert!(FitqExpertHeader::from_bytes(&bad_dn_s).is_err());
+    }
+
+    let (q0, sc0, sm0) = a8_block_quantize(&[], Some(128));
+    assert!(q0.is_empty() && sc0.is_empty() && sm0.is_empty());
+
+    let (qz, scz, smz) = a8_block_quantize(&[1.0, -2.0, 0.5, -0.25], Some(0));
+    assert_eq!(qz.len(), 4);
+    assert_eq!(scz.len(), 1);
+    assert_eq!(smz.len(), 1);
+
+    let x64: Vec<f32> = (0..64).map(|i| (i as f32) * 0.1 - 3.0).collect();
+    let (q64, sc64, sm64) = a8_block_quantize(&x64, Some(128));
+    assert_eq!(q64.len(), 64);
+    assert_eq!(sc64.len(), 1);
+    assert_eq!(sm64.len(), 1);
+}

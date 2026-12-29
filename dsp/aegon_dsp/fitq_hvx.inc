@@ -775,9 +775,15 @@ static __attribute__((noinline)) void fitq_a8_quant_blk128(
     }
 }
 
-static uint32_t fitq_a8_block_size(uint32_t k) {
+static inline uint32_t fitq_a8_block_size(uint32_t k) {
+    if (k == 0u) return 1u;
     uint32_t low = k & (~k + 1u);
     return (low < 128u) ? low : 128u;
+}
+
+static inline uint32_t fitq_a8_block_count(uint32_t k) {
+    if (k == 0u) return 1u;
+    return k / fitq_a8_block_size(k);
 }
 
 static __attribute__((noinline)) void fitq_a8_quant_generic(
@@ -787,6 +793,7 @@ static __attribute__((noinline)) void fitq_a8_quant_generic(
     float * __restrict dst_scale,
     int32_t * __restrict dst_sum
 ) {
+    if (k == 0u) return;
     uint32_t b_sz = fitq_a8_block_size(k);
     if (b_sz == 128u && (k & 127u) == 0u && ((((uintptr_t)src | (uintptr_t)dst_q)) & 127u) == 0u) {
         fitq_a8_quant_blk128((const HVX_Vector *)src, k >> 7, (HVX_Vector *)dst_q, dst_scale, dst_sum);
@@ -962,7 +969,7 @@ static inline void fitq_bind_thr_ws(uint32_t tid, fitq_thr_ws_t *ws) {
     ws->dn_rot     = (float *)(base + 24576u);
     ws->a8_q       = (int8_t *)(base + 32768u);
     ws->a8_sc      = (float *)(base + 34816u);
-    ws->a8_sum     = (int32_t *)(base + 34944u);
+    ws->a8_sum     = (int32_t *)(base + 35328u);
     ws->acc        = (HVX_Vector *)(base + 36864u);
     ws->y_acc      = (HVX_Vector *)(base + 38912u);
     ws->y_lin      = (HVX_Vector *)(base + 40960u);
@@ -1338,8 +1345,7 @@ static __attribute__((noinline)) void fitq_run_expert_blob(
 
 static inline size_t fitq_a8_tok_stride(uint32_t hs) {
     size_t q_b = (hs + 127u) & ~((size_t)127u);
-    size_t n_blk = hs >> 7;
-    if (n_blk == 0u) n_blk = 1u;
+    size_t n_blk = (size_t)fitq_a8_block_count(hs);
     size_t meta_b = (n_blk * 8u + 127u) & ~((size_t)127u);
     return q_b + meta_b;
 }
@@ -1404,8 +1410,7 @@ static __attribute__((noinline)) void run_fitq_experts_batch_slice(uint32_t tid)
     uint32_t shared_gu = jb->is_g64;
     size_t a8_stride = fitq_a8_tok_stride(hs);
     size_t q_b = (hs + 127u) & ~((size_t)127u);
-    uint32_t n_blk = hs >> 7;
-    if (n_blk == 0u) n_blk = 1u;
+    uint32_t n_blk = fitq_a8_block_count(hs);
 
     fitq_thr_ws_t ws;
     fitq_bind_thr_ws(tid, &ws);
@@ -1415,12 +1420,13 @@ static __attribute__((noinline)) void run_fitq_experts_batch_slice(uint32_t tid)
         if (g >= n_groups) break;
         const qwen4_exp_group_t *grp = &jb->groups[g];
         uint32_t m_tot = grp->n_toks;
-        if (m_tot == 0u || m_tot > batch || grp->exp_dsp_va == 0u) continue;
+        if (m_tot == 0u || m_tot > Q4_PREFILL_MAX_B || m_tot > batch || grp->exp_dsp_va == 0u) continue;
         const uint8_t *rec = (const uint8_t *)(uintptr_t)grp->exp_dsp_va;
 
         for (uint32_t j = 0u; j < m_tot; j++) {
             uint32_t tok = (uint32_t)grp->tok_idx[j];
             uint32_t tk  = (uint32_t)grp->tok_k[j];
+            if (tok >= batch || tk >= top_k) continue;
             float *d_out = jb->exp_out_b + ((size_t)tok * top_k + tk) * hs;
             jb->exp_w_b[(size_t)tok * 16u + tk] = grp->tok_w[j];
             if (shared_gu && jb->q2g_table) {

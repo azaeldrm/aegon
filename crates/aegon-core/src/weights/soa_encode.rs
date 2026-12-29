@@ -203,6 +203,8 @@ impl WeightSource {
                 let q_stride = cols / 2;
                 let n_groups = cols / 32;
                 let s_stride = n_groups * 2;
+                dst[rows * q_stride..sc_off].fill(0);
+                dst[sc_off + rows * s_stride..expected].fill(0);
                 let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
                 let sc_all = &mut sc_rest[..rows * s_stride];
                 let n_thr = std::thread::available_parallelism()
@@ -261,6 +263,8 @@ impl WeightSource {
                 let q_stride = cols / 2;
                 let n_groups = cols / 32;
                 let s_stride = n_groups * 2;
+                dst[rows * q_stride..sc_off].fill(0);
+                dst[sc_off + rows * s_stride..expected].fill(0);
                 let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
                 let sc_all = &mut sc_rest[..rows * s_stride];
 
@@ -341,6 +345,8 @@ impl WeightSource {
                 let q_stride = cols / 2;
                 let s_stride = (cols / 32) * 2;
                 let row_stride = q4_row_stride_bytes(cols);
+                dst[rows * q_stride..sc_off].fill(0);
+                dst[sc_off + rows * s_stride..expected].fill(0);
                 let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
                 let sc_all = &mut sc_rest[..rows * s_stride];
                 for r in 0..rows {

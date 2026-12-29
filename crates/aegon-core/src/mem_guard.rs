@@ -76,6 +76,19 @@ pub fn explicit_moe_cache_bytes() -> Option<u64> {
     parse_explicit_moe_cache_bytes(moe.as_deref(), legacy.as_deref())
 }
 
+#[inline]
+pub fn parse_ple_random_enabled(env_val: Option<&str>) -> bool {
+    env_val
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+#[inline]
+pub fn ple_random_enabled() -> bool {
+    let raw = std::env::var("AEGON_PLE_RANDOM").ok();
+    parse_ple_random_enabled(raw.as_deref())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClampedCacheBudget {
     pub budget_bytes: u64,
@@ -387,5 +400,15 @@ Cached:         1800000 kB
         assert_eq!(parse_explicit_moe_cache_bytes(None, Some("1024")), Some(1024 * MIB));
         assert_eq!(parse_explicit_moe_cache_bytes(Some(""), Some(" 512 ")), Some(512 * MIB));
         assert_eq!(parse_explicit_moe_cache_bytes(None, None), None);
+    }
+
+    #[test]
+    fn parse_ple_random_enabled_defaults_true_and_honors_zero_and_false() {
+        assert!(parse_ple_random_enabled(None));
+        assert!(parse_ple_random_enabled(Some("1")));
+        assert!(parse_ple_random_enabled(Some("true")));
+        assert!(!parse_ple_random_enabled(Some("0")));
+        assert!(!parse_ple_random_enabled(Some("false")));
+        assert!(!parse_ple_random_enabled(Some("FALSE")));
     }
 }

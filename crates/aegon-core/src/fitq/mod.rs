@@ -533,9 +533,8 @@ impl FitqExpertHeader {
         }
         let gu_unit = f32::from_bits(hdr.gu_unit_bits);
         let dn_unit = f32::from_bits(hdr.dn_unit_bits);
-        if !gu_unit.is_finite() || !dn_unit.is_finite() {
-            return Err("FITQ expert header contains non-finite unit".into());
-        }
+        validate_unit(gu_unit).map_err(|e| format!("FITQ expert header gu_unit invalid: {e}"))?;
+        validate_unit(dn_unit).map_err(|e| format!("FITQ expert header dn_unit invalid: {e}"))?;
         let total_w = bytes.len() / 4;
         let gu_stream_w = fitq_matrix_payload_words(hdr.gu_code_id as u8, gu_n, hs)?;
         let dn_stream_w = fitq_matrix_payload_words(hdr.dn_code_id as u8, hs, inter)?;
@@ -572,6 +571,20 @@ impl FitqExpertHeader {
         if hdr.dn_rot_in > 1 {
             check_span(hdr.dn_in_signs_off_w, inter.div_ceil(32), false, "dn_in_signs")?;
         }
+        let check_srow = |off_w: u32, len: usize, label: &str| -> Result<(), String> {
+            let start = off_w as usize;
+            for i in 0..len {
+                let s = f32::from_bits(rw(start + i));
+                if !s.is_finite() || s.abs() < f32::MIN_POSITIVE {
+                    return Err(format!(
+                        "FITQ expert {label}[{i}]={s} is not finite normal"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check_srow(hdr.gu_srow_off_w, gu_n, "gu_srow")?;
+        check_srow(hdr.dn_srow_off_w, hs, "dn_srow")?;
         Ok(hdr)
     }
 
@@ -784,18 +797,24 @@ pub fn ring_word_counts(code: FitqCodeSpec, n_steps: usize) -> Result<(usize, us
     if n_steps == 0 || !n_steps.is_multiple_of(4) {
         return Err(format!("FITQ ring n_steps={n_steps} must be a positive multiple of 4"));
     }
-    if n_steps.saturating_mul(code.ks_c) < code.window_l {
+    let total_bits = n_steps
+        .checked_mul(code.ks_c)
+        .ok_or_else(|| "FITQ ring bit count overflow".to_string())?;
+    if total_bits < code.window_l {
         return Err(format!(
             "FITQ code {} ring n_steps={n_steps} too short for L={}",
             code.name, code.window_l
         ));
     }
-    let wc = (n_steps * code.ks_c).div_ceil(32);
+    let wc = total_bits.div_ceil(32);
     let wf = match code.f_bits {
         0 => 0,
         1 => n_steps.div_ceil(8),
         2 => n_steps / 4,
-        3 => (3 * n_steps).div_ceil(8),
+        3 => n_steps
+            .checked_mul(3)
+            .ok_or_else(|| "FITQ ring fine word count overflow".to_string())?
+            .div_ceil(8),
         4 => n_steps / 2,
         other => return Err(format!("unsupported FITQ f_bits={other}")),
     };
@@ -814,7 +833,9 @@ pub fn decode_ring_q(
     out_q: &mut [u8],
 ) -> Result<(), String> {
     let (wc, wf) = ring_word_counts(code, n_steps)?;
-    let need_words = wc + wf;
+    let need_words = wc
+        .checked_add(wf)
+        .ok_or_else(|| "FITQ ring word count overflow".to_string())?;
     if words.len() < need_words {
         return Err(format!(
             "FITQ {} ring stream too short: {} < {need_words} words",
@@ -822,7 +843,9 @@ pub fn decode_ring_q(
             words.len()
         ));
     }
-    let need_vals = n_steps * code.vec_len;
+    let need_vals = n_steps
+        .checked_mul(code.vec_len)
+        .ok_or_else(|| "FITQ ring output size overflow".to_string())?;
     if out_q.len() < need_vals {
         return Err(format!(
             "FITQ {} ring output too short: {} < {need_vals}",
@@ -830,8 +853,13 @@ pub fn decode_ring_q(
             out_q.len()
         ));
     }
-    let total_bits = n_steps * code.ks_c;
-    let cpad = 32 * wc - total_bits;
+    let total_bits = n_steps
+        .checked_mul(code.ks_c)
+        .ok_or_else(|| "FITQ ring bit count overflow".to_string())?;
+    let cpad = 32usize
+        .checked_mul(wc)
+        .ok_or_else(|| "FITQ ring padded bit count overflow".to_string())?
+        - total_bits;
     if cpad > 0 {
         let mask = (1u32 << cpad) - 1;
         if (words[wc - 1] & mask) != 0 {
@@ -1525,7 +1553,13 @@ pub fn decode_packed_q_matrix(
     }
     let nt_n = n / 16;
     let nt_k = k / 16;
-    let need = nt_k * nt_n * code.words_per_tile;
+    let need = nt_k
+        .checked_mul(nt_n)
+        .and_then(|v| v.checked_mul(code.words_per_tile))
+        .ok_or_else(|| "FITQ packed streams size overflow".to_string())?;
+    let total_elems = n
+        .checked_mul(k)
+        .ok_or_else(|| "FITQ packed matrix size overflow".to_string())?;
     if streams.len() != need {
         return Err(format!(
             "FITQ {} streams words {} != expected {need}",
@@ -1533,7 +1567,7 @@ pub fn decode_packed_q_matrix(
             streams.len()
         ));
     }
-    let mut out_q = vec![0u8; n * k];
+    let mut out_q = vec![0u8; total_elems];
     let mut tile_q = [0u8; 256];
     for tk in 0..nt_k {
         for tn in 0..nt_n {
@@ -1579,11 +1613,14 @@ pub fn decode_plain8_rotated_f32(
     if n == 0 || k == 0 || !n.is_multiple_of(16) || !k.is_multiple_of(16) {
         return Err(format!("FITQ plain8 shape [{n}, {k}] must be multiples of 16"));
     }
-    if u8_data.len() != n * k {
-        return Err(format!("FITQ plain8 u8 len {} != {}", u8_data.len(), n * k));
+    let total_elems = n
+        .checked_mul(k)
+        .ok_or_else(|| "FITQ plain8 matrix size overflow".to_string())?;
+    if u8_data.len() != total_elems {
+        return Err(format!("FITQ plain8 u8 len {} != {total_elems}", u8_data.len()));
     }
     validate_linear_s_row(s_row, n)?;
-    let mut w = Vec::with_capacity(n * k);
+    let mut w = Vec::with_capacity(total_elems);
     for r in 0..n {
         let sr = s_row[r];
         let row = &u8_data[r * k..(r + 1) * k];
@@ -1603,8 +1640,11 @@ pub fn unrotate_weight_f64_to_f32(
     rot_out: usize,
     out_signs_neg: Option<&[u8]>,
 ) -> Result<Vec<f32>, String> {
-    if w_tilde.len() != n * k {
-        return Err(format!("unrotate weight len {} != {}", w_tilde.len(), n * k));
+    let total_elems = n
+        .checked_mul(k)
+        .ok_or_else(|| "unrotate matrix size overflow".to_string())?;
+    if w_tilde.len() != total_elems {
+        return Err(format!("unrotate weight len {} != {total_elems}", w_tilde.len()));
     }
     if !rot_in.is_power_of_two() || !k.is_multiple_of(rot_in) {
         return Err(format!("invalid rot_in={rot_in} for K={k}"));
@@ -1659,10 +1699,13 @@ pub fn decode_int8row_f32(
     if scales_f16.len() != rows {
         return Err(format!("FITQ int8row scales len {} != {rows}", scales_f16.len()));
     }
-    if u8_data.len() != rows * d {
-        return Err(format!("FITQ int8row u8 len {} != {}", u8_data.len(), rows * d));
+    let total_elems = rows
+        .checked_mul(d)
+        .ok_or_else(|| "FITQ int8row matrix size overflow".to_string())?;
+    if u8_data.len() != total_elems {
+        return Err(format!("FITQ int8row u8 len {} != {total_elems}", u8_data.len()));
     }
-    let mut out = Vec::with_capacity(rows * d);
+    let mut out = Vec::with_capacity(total_elems);
     for r in 0..rows {
         let s = f16_to_f32(scales_f16[r]);
         if !s.is_finite() || s == 0.0 {
@@ -1687,10 +1730,15 @@ pub fn packedrow_row_words(code: FitqCodeSpec, d: usize) -> Result<usize, String
     }
     let full = d / 256;
     let rem = d % 256;
-    let mut words = full * code.words_per_tile;
+    let mut words = full
+        .checked_mul(code.words_per_tile)
+        .ok_or_else(|| "FITQ packedrow word count overflow".to_string())?;
     if rem > 0 {
         let (wc, wf) = ring_word_counts(code, rem / code.vec_len)?;
-        words += wc + wf;
+        words = words
+            .checked_add(wc)
+            .and_then(|v| v.checked_add(wf))
+            .ok_or_else(|| "FITQ packedrow word count overflow".to_string())?;
     }
     Ok(words)
 }
@@ -1711,16 +1759,21 @@ pub fn decode_packedrow_f32(
     if scales_f16.len() != rows {
         return Err(format!("FITQ packedrow scales len {} != {rows}", scales_f16.len()));
     }
-    if streams.len() != rows * row_words {
+    let need_streams = rows
+        .checked_mul(row_words)
+        .ok_or_else(|| "FITQ packedrow streams size overflow".to_string())?;
+    if streams.len() != need_streams {
         return Err(format!(
-            "FITQ packedrow streams words {} != {}",
-            streams.len(),
-            rows * row_words
+            "FITQ packedrow streams words {} != {need_streams}",
+            streams.len()
         ));
     }
+    let total_elems = rows
+        .checked_mul(d)
+        .ok_or_else(|| "FITQ packedrow output size overflow".to_string())?;
     let full = d / 256;
     let rem = d % 256;
-    let mut out = Vec::with_capacity(rows * d);
+    let mut out = Vec::with_capacity(total_elems);
     let mut row_q = vec![0u8; d];
     for r in 0..rows {
         let s = f16_to_f32(scales_f16[r]);
@@ -1749,16 +1802,19 @@ pub fn decode_packedrow_f32(
 
 pub fn a8_block_quantize(x_rot: &[f32], block_size: Option<usize>) -> (Vec<i8>, Vec<f32>, Vec<i32>) {
     let k = x_rot.len();
+    if k == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let lpow2 = k.isolate_lowest_one();
     let b = match block_size {
+        Some(0) | None => k,
         Some(bs) => bs.min(lpow2),
-        None => k,
     };
     let n_blocks = k / b;
     let mut q = vec![0i8; k];
     let mut scale = vec![0.0f32; n_blocks];
     let mut bsum = vec![0i32; n_blocks];
-    if block_size == Some(128) {
+    if b == 128 && k.is_multiple_of(128) {
         quantize_a8_blk128(x_rot, &mut q, &mut scale, &mut bsum);
         return (q, scale, bsum);
     }
@@ -2433,6 +2489,16 @@ impl FitqCheckpoint {
         let mut st_tensors = BTreeMap::new();
         for (sidx, sdesc) in shards_arr.iter().enumerate() {
             let fname = req_str(sdesc, "file", "meta.shards")?;
+            if fname.is_empty()
+                || fname == "."
+                || fname == ".."
+                || fname.contains("..")
+                || !fname
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            {
+                return Err(format!("invalid meta.shards[{sidx}].file '{fname}'"));
+            }
             let exp_bytes = req_usize(sdesc, "bytes", "meta.shards")?;
             let exp_doff = req_usize(sdesc, "data_offset", "meta.shards")?;
             let exp_sha = req_str(sdesc, "sha256", "meta.shards")?;
@@ -2628,11 +2694,19 @@ impl FitqCheckpoint {
                         out_signs_key,
                     }
                 }
-                "int8row" => FitqRecordKind::Int8Row {
-                    scale_key: get_part("scale")?,
-                    u8_key: get_part("u8")?,
-                },
+                "int8row" => {
+                    if shape.len() != 2 {
+                        return Err(format!("int8row tensor '{name}' must be 2D"));
+                    }
+                    FitqRecordKind::Int8Row {
+                        scale_key: get_part("scale")?,
+                        u8_key: get_part("u8")?,
+                    }
+                }
                 "packedrow" => {
+                    if shape.len() != 2 {
+                        return Err(format!("packedrow tensor '{name}' must be 2D"));
+                    }
                     let code_str = req_str(rec, "code", name)?;
                     let code = fitq_code_by_name(code_str)?;
                     let unit = rec

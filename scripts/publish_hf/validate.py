@@ -23,7 +23,7 @@ TENSOR_FLAG_HAD_MASK = 0x0F
 TENSOR_FLAG_EXPERT_ALIGN_4K = 1 << 4
 TENSOR_FLAG_VALID_MASK = TENSOR_FLAG_HAD_MASK | TENSOR_FLAG_EXPERT_ALIGN_4K
 VALID_HAD_LOG2 = frozenset({0, 6, 7})
-EXPERT_2D_SUFFIXES = (".exps_q2g64", ".exps_q2g32", ".exps_q3g32", ".exps_q4g32")
+EXPERT_2D_SUFFIXES = (".exps_q2g64", ".exps_q2g32", ".exps_q3g32", ".exps_q4g32", ".exps_fitq")
 
 ARCH_IDS = {
     1: "Gemma4Text",
@@ -279,6 +279,30 @@ def validate_aegon_file(
                             f"{path}: tensor '{name}' data_size={data_size} != "
                             f"n_experts ({shape[0]}) * stride ({shape[1]})"
                         )
+                if ndim == 1 and name.endswith(".exps_fitq") and shape[0] != data_size:
+                    raise ValueError(
+                        f"{path}: tensor '{name}' 1D data_size={data_size} != shape[0] ({shape[0]})"
+                    )
+            if name.endswith(".exps_fitq"):
+                if dtype_id != 9:
+                    raise ValueError(
+                        f"{path}: tensor '{name}' has dtype {DTYPES[dtype_id]}, expected Fitq"
+                    )
+                if ndim == 1:
+                    if (flags & TENSOR_FLAG_EXPERT_ALIGN_4K) == 0:
+                        raise ValueError(
+                            f"{path}: tensor '{name}' 1D layout requires EXPERT_ALIGN_4K"
+                        )
+                elif ndim == 2:
+                    if shape[0] * shape[1] != data_size:
+                        raise ValueError(
+                            f"{path}: tensor '{name}' data_size={data_size} != "
+                            f"n_experts ({shape[0]}) * stride ({shape[1]})"
+                        )
+                else:
+                    raise ValueError(
+                        f"{path}: tensor '{name}' must be 1D or 2D, got ndim={ndim}"
+                    )
             if data_offset + data_size > file_size:
                 raise ValueError(
                     f"{path}: tensor '{name}' out of bounds offset={data_offset} "

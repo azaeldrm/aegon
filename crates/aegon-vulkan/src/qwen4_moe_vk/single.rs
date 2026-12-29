@@ -542,7 +542,7 @@ impl Qwen4MoeVulkanSession {
                     let (slab_idx, byte_off) = exp_locs[k];
                     let eslab = &self.expert_cache.slabs[slab_idx];
                     let base_w = (byte_off / 4) as u32;
-                    let gu_off = self.off_exp_gate + (k as u32) * (2 * moe_inter);
+                    let gu_off = self.off_exp_gu + (k as u32) * (2 * moe_inter);
                     vk.dispatch(
                         &vk.p_fitq_gemm,
                         &[eslab, &self.act_buf, &self.act_buf],
@@ -570,7 +570,7 @@ impl Qwen4MoeVulkanSession {
                     let (slab_idx, byte_off) = exp_locs[k];
                     let eslab = &self.expert_cache.slabs[slab_idx];
                     let base_w = (byte_off / 4) as u32;
-                    let gu_off = self.off_exp_gate + (k as u32) * (2 * moe_inter);
+                    let gu_off = self.off_exp_gu + (k as u32) * (2 * moe_inter);
                     let x_gu_off = if hdr.gu_rot_in > 1 {
                         vk.dispatch(
                             &vk.p_fitq_fwht,
@@ -625,7 +625,7 @@ impl Qwen4MoeVulkanSession {
                     let (slab_idx, byte_off) = exp_locs[k];
                     let eslab = &self.expert_cache.slabs[slab_idx];
                     let base_w = (byte_off / 4) as u32;
-                    let gu_off = self.off_exp_gate + (k as u32) * (2 * moe_inter);
+                    let gu_off = self.off_exp_gu + (k as u32) * (2 * moe_inter);
                     vk.dispatch(
                         &vk.p_fitq_fwht,
                         &[&self.act_buf, &self.act_buf, eslab, &self.act_buf],
@@ -650,7 +650,7 @@ impl Qwen4MoeVulkanSession {
                 vk.barrier();
             }
             for &k in &active_ks {
-                let gu_off = self.off_exp_gate + (k as u32) * (2 * moe_inter);
+                let gu_off = self.off_exp_gu + (k as u32) * (2 * moe_inter);
                 vk.dispatch(
                     &vk.p_act_mul,
                     &[&self.act_buf, &self.act_buf, &self.act_buf],

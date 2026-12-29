@@ -113,8 +113,16 @@ impl NgramPrep {
         let (mut q, mut sc, mut sum) = (vec![0i8; n], vec![0.0f32; n / 32], vec![0i32; n / 32]);
         quantize_act_q8_g32(&emb, &mut q, &mut sc, &mut sum);
         let (mut key, mut key_n, mut val) = (vec![0.0f32; hc_hs], vec![0.0f32; hc_hs], vec![0.0f32; hs]);
-        let key_had = model.weights.hadamard_log2(&ple_w.key_proj);
-        let val_had = model.weights.hadamard_log2(&ple_w.value_proj);
+        let key_had = validate_host_had_log2(
+            &ple_w.key_proj,
+            model.weights.hadamard_log2(&ple_w.key_proj),
+            n,
+        )?;
+        let val_had = validate_host_had_log2(
+            &ple_w.value_proj,
+            model.weights.hadamard_log2(&ple_w.value_proj),
+            n,
+        )?;
         let mut rot_buf = Vec::new();
         let mut rot_q = Vec::new();
         let mut rot_sc = Vec::new();

@@ -42,6 +42,7 @@ pub struct Qwen4MoeVulkanSession {
     pub(super) off_moe_acc: u32,
     pub(super) off_exp_gate: u32,
     pub(super) off_exp_up: u32,
+    pub(super) off_exp_gu: u32,
     pub(super) off_exp_act: u32,
     pub(super) off_exp_down: u32,
     pub(super) off_exp_w: u32,
@@ -174,6 +175,7 @@ impl Qwen4MoeVulkanSession {
             off_moe_acc,
             off_exp_gate,
             off_exp_up,
+            off_exp_gu,
             off_exp_act,
             off_exp_down,
             off_rot,
@@ -371,6 +373,7 @@ impl Qwen4MoeVulkanSession {
             off_moe_acc,
             off_exp_gate,
             off_exp_up,
+            off_exp_gu,
             off_exp_act,
             off_exp_down,
             off_exp_w,
@@ -1158,6 +1161,7 @@ struct SingleActOffsets {
     off_moe_acc: u32,
     off_exp_gate: u32,
     off_exp_up: u32,
+    off_exp_gu: u32,
     off_exp_act: u32,
     off_exp_down: u32,
     off_rot: u32,
@@ -1207,6 +1211,7 @@ fn compute_single_act_offsets(
     let off_moe_acc = cur; cur = align16(cur + hs as u32);
     let off_exp_gate = cur; cur = align16(cur + (top_k * moe_inter) as u32);
     let off_exp_up = cur; cur = align16(cur + (top_k * moe_inter) as u32);
+    let off_exp_gu = cur; cur = align16(cur + (2 * top_k * moe_inter) as u32);
     let off_exp_act = cur; cur = align16(cur + (top_k * moe_inter) as u32);
     let off_exp_down = cur; cur = align16(cur + (top_k * hs) as u32);
     let max_rot = hc_hs.max(q_dim).max(inner).max(sh_inter).max(16);
@@ -1234,6 +1239,7 @@ fn compute_single_act_offsets(
         off_moe_acc,
         off_exp_gate,
         off_exp_up,
+        off_exp_gu,
         off_exp_act,
         off_exp_down,
         off_rot,
@@ -1267,6 +1273,8 @@ mod layout_tests {
             assert_eq!(off.off_hc_inj, off.off_exp_w + 16);
             assert_eq!(off.off_exp_w % 16, 0);
             assert_eq!(off.off_hc_inj % 16, 0);
+            assert!(off.off_exp_gu >= off.off_exp_up + (8 * 512));
+            assert!(off.off_exp_act >= off.off_exp_gu + (2 * 8 * 512));
             assert!(off.total_f32 > off.off_exp_in_rot);
         }
     }

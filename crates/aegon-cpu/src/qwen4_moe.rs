@@ -168,7 +168,7 @@ impl Qwen4MoeCpuModel {
                 cfg.ple_layers
             ));
         }
-        if !cfg.ple_layers.is_empty() {
+        if !cfg.ple_layers.is_empty() && aegon_core::mem_guard::ple_random_enabled() {
             let _ = weights.advise_tensor_random("per_layer_token_embd.weight");
         }
         let tokenizer = weights.load_tokenizer()?;

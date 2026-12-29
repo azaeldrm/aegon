@@ -712,3 +712,35 @@ fn write_matrix_as_unrotated_q4_soa_matches_rotated_q3_and_passthrough() {
     let mut bad_dst = vec![0u8; ws.q4_soa_size_bytes("hc_bad_cols").unwrap()];
     assert!(ws.write_matrix_as_unrotated_q4_soa("hc_bad_cols", &mut bad_dst).is_err());
 }
+
+#[test]
+fn write_matrix_as_q4_soa_zeros_alignment_padding_gaps() {
+    let rows = 1usize;
+    let cols = 64usize;
+    let w: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) - 32.0) * 0.05).collect();
+    let q3_bytes = quantize_matrix_q3_g32(&w, rows, cols);
+    let path = std::env::temp_dir().join(format!(
+        "aegon_q4_soa_pad_zero_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, b"{}", b"").unwrap();
+        wr.add_tensor_with_flags("m_q3", DType::Q3G32, &[rows as u64, cols as u64], 0, &q3_bytes)
+            .unwrap();
+        wr.finish().unwrap();
+    }
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let sc_off = q4_g32_scales_offset(rows, cols);
+    let expected = q4_g32_total_bytes(rows, cols);
+    let q_stride = cols / 2;
+    let s_stride = (cols / 32) * 2;
+    assert!(rows * q_stride < sc_off);
+    assert!(sc_off + rows * s_stride <= expected);
+
+    let mut dst = vec![0xAAu8; expected];
+    assert_eq!(ws.write_matrix_as_q4_soa("m_q3", &mut dst).unwrap(), (rows, cols));
+    assert!(dst[rows * q_stride..sc_off].iter().all(|&b| b == 0));
+    assert!(dst[sc_off + rows * s_stride..expected].iter().all(|&b| b == 0));
+}

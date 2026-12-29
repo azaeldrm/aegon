@@ -1253,6 +1253,9 @@ static int q4p_run_moe_group_batch_into(
 
         q4p_prof_begin();
         size_t a8_stride = fitq_a8_tok_stride(hs);
+        if (D->op_code != 4u && shared_gu && a8_stride > Q4P_Q2G_TOK_STRIDE) {
+            shared_gu = 0u;
+        }
         size_t exp_out_off = scratch_off;
         if (D->op_code == 4u) {
             exp_out_off = scratch_off + (shared_gu
@@ -1269,8 +1272,7 @@ static int q4p_run_moe_group_batch_into(
             const fitq_expert_hdr_t *h0 = (const fitq_expert_hdr_t *)r0;
             const uint32_t *s0 = (h0->gu_rot_in > 1u) ? (((const uint32_t *)r0) + h0->gu_in_signs_off_w) : NULL;
             size_t q_b = (hs + 127u) & ~((size_t)127u);
-            uint32_t n_blk = hs >> 7;
-            if (n_blk == 0u) n_blk = 1u;
+            uint32_t n_blk = fitq_a8_block_count(hs);
             fitq_thr_ws_t ws;
             fitq_bind_thr_ws(0u, &ws);
             for (uint32_t t = 0u; t < batch; t++) {

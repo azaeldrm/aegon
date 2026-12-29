@@ -490,7 +490,11 @@ impl Qwen4MoeHexagonSession {
             cfg.rms_norm_eps,
             &mut self.hc_norm_buf,
         );
-        let down_had = model.weights.hadamard_log2(&model.output_hc_down);
+        let down_had = validate_host_had_log2(
+            &model.output_hc_down,
+            model.weights.hadamard_log2(&model.output_hc_down),
+            hc_hs,
+        )?;
         let down_v = model.weights.matrix(&model.output_hc_down)?;
         let down_rot = if down_had != 0 {
             let mut v = self.hc_norm_buf[..hc_hs].to_vec();
@@ -518,7 +522,11 @@ impl Qwen4MoeHexagonSession {
         for v in &mut self.hc_down_act {
             *v = silu(*v * inv_hc);
         }
-        let up_had = model.weights.hadamard_log2(&model.output_hc_up);
+        let up_had = validate_host_had_log2(
+            &model.output_hc_up,
+            model.weights.hadamard_log2(&model.output_hc_up),
+            lr,
+        )?;
         if up_had != 0 {
             aegon_core::quant::fwht_inplace(&mut self.hc_down_act[..lr], up_had);
         }
@@ -608,7 +616,11 @@ impl Qwen4MoeHexagonSession {
                 moe_prof::DSP_HEAD.add_ns(utimer_ns(lm_stats[1]));
             }
         } else {
-            let lm_had = model.weights.hadamard_log2(&model.lm_head_name);
+            let lm_had = validate_host_had_log2(
+                &model.lm_head_name,
+                model.weights.hadamard_log2(&model.lm_head_name),
+                hs,
+            )?;
             let lm_rot = if lm_had != 0 {
                 let mut v = self.mixed_in[..hs].to_vec();
                 aegon_core::quant::fwht_inplace(&mut v, lm_had);
@@ -789,7 +801,11 @@ impl Qwen4MoeHexagonSession {
             model.rpc.invoke(model.dsp_handle, 10, 3, 2, &mut lm_args)?;
         } else {
             let lm_v = model.weights.matrix(&model.lm_head_name)?;
-            let lm_had = model.weights.hadamard_log2(&model.lm_head_name);
+            let lm_had = validate_host_had_log2(
+                &model.lm_head_name,
+                model.weights.hadamard_log2(&model.lm_head_name),
+                hs,
+            )?;
             let mut lm_rot = if lm_had != 0 {
                 vec![0.0f32; hs]
             } else {

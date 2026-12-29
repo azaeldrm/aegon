@@ -143,6 +143,7 @@ void main() {
         uint nq = V >> 2u;
         uint nt_n = pc.rows >> 4u;
         uint nt_k = pc.cols >> 4u;
+        if (r_tile >= nt_n) return;
         uint grp = r_tile >> 5u;
         uint t0 = grp << 5u;
         uint lane = r_tile - t0;

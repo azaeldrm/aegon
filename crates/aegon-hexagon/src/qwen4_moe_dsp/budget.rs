@@ -189,7 +189,7 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
     let mut trunk_plus_lm_bytes = 0u64;
     let mut max_expert_bytes = 0usize;
     let mut all_fitq_strides: Vec<u64> = Vec::new();
-    let mut all_layers_fitq = true;
+    let mut all_layers_fitq = cfg.num_hidden_layers > 0;
     let mut start = 0usize;
     while start < cfg.num_hidden_layers {
         let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
@@ -258,16 +258,13 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
         trunk_plus_lm_bytes = trunk_plus_lm_bytes.saturating_add(align_up(cursor, 4096));
         start = end;
     }
-    max_expert_bytes = max_expert_bytes
-        .max(weights.max_expert_bytes())
-        .max(weights.max_expert_padded_bytes());
+    max_expert_bytes = max_expert_bytes.max(weights.max_expert_bytes());
+    if !all_layers_fitq {
+        max_expert_bytes = max_expert_bytes.max(weights.max_expert_padded_bytes());
+    }
 
-    let lm_had = weights.hadamard_log2(lm_head_name);
-    let lm_had_ok = lm_had == 0
-        || (hs > 0
-            && hs.is_multiple_of(32)
-            && lm_had < usize::BITS
-            && hs.is_multiple_of(1usize << lm_had));
+    let lm_had = validate_host_had_log2(lm_head_name, weights.hadamard_log2(lm_head_name), hs)?;
+    let lm_had_ok = lm_had == 0 || hs.is_multiple_of(32);
     let lm_head_dsp_ok = lm_had_ok
         && !weights.is_q2_g32(lm_head_name)
         && !weights.is_q2_g64(lm_head_name);
@@ -285,20 +282,14 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
     let ohc_up_name = "output_hc_up.weight";
     let hc_hs = cfg.hc_hidden_size();
     let lr = cfg.hc_lowrank;
-    let had_ok_for = |name: &str, cols: usize| {
-        let had = weights.hadamard_log2(name);
-        had == 0
-            || (cols > 0
-                && cols.is_multiple_of(32)
-                && had < usize::BITS
-                && cols.is_multiple_of(1usize << had))
-    };
+    let ohc_down_had = validate_host_had_log2(ohc_down_name, weights.hadamard_log2(ohc_down_name), hc_hs)?;
+    let ohc_up_had = validate_host_had_log2(ohc_up_name, weights.hadamard_log2(ohc_up_name), lr)?;
     let ohc_dsp_ok = cfg.hidden_size.is_multiple_of(256)
         && cfg.hc_lowrank.is_multiple_of(256)
         && cfg.hc_count <= 4
         && hc_hs <= 8192
-        && had_ok_for(ohc_down_name, hc_hs)
-        && had_ok_for(ohc_up_name, lr)
+        && (ohc_down_had == 0 || hc_hs.is_multiple_of(32))
+        && (ohc_up_had == 0 || lr.is_multiple_of(32))
         && !weights.is_q2_g32(ohc_down_name)
         && !weights.is_q2_g64(ohc_down_name)
         && !weights.is_q2_g32(ohc_up_name)
@@ -318,6 +309,16 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
         0
     };
     trunk_plus_lm_bytes = trunk_plus_lm_bytes.saturating_add(output_hc_bytes);
+
+    let ple_dim = cfg.ple_embed_dim();
+    for l in 0..cfg.num_hidden_layers {
+        if cfg.has_ple(l) {
+            let kp = format!("blk.{l}.ple_key.weight");
+            let vp = format!("blk.{l}.ple_value.weight");
+            validate_host_had_log2(&kp, weights.hadamard_log2(&kp), ple_dim)?;
+            validate_host_had_log2(&vp, weights.hadamard_log2(&vp), ple_dim)?;
+        }
+    }
 
     let ple_dsp_bytes = if let Some(ple_l) = (0..cfg.num_hidden_layers).find(|&l| cfg.has_ple(l))
         && cfg.hidden_size.is_multiple_of(256)

@@ -1180,7 +1180,7 @@ impl HexagonExpertCache {
         if mode == RamTierMode::Disabled || remaining_bytes == 0 {
             return (None, MincoreProbeStatus::Skipped);
         }
-        if !expert_names.iter().all(|en| en.is_aegon()) {
+        if !expert_names.iter().all(|en| en.is_aegon() || en.is_fitq) {
             return (None, MincoreProbeStatus::Skipped);
         }
         let backend = ram_tier_backend_from_env();
