@@ -11,9 +11,7 @@ use aegon_core::format::{
 };
 use aegon_core::json::parse_json;
 use aegon_core::quant::{
-    bf16_to_f32, f16_to_f32, f32_to_f16, q4_row_stride_bytes, q8_row_stride_bytes,
-    quantize_matrix_q2_g32, quantize_matrix_q2_g64, quantize_matrix_q3_g32, quantize_matrix_q4_g32,
-    quantize_row_packed_q4_g32, quantize_row_packed_q8_g32,
+    bf16_to_f32, f16_to_f32, q8_row_stride_bytes, quantize_row_packed_q8_g32,
 };
 
 struct OverlayEntry {
@@ -21,13 +19,6 @@ struct OverlayEntry {
     shape: Vec<u64>,
     flags: u32,
     file: PathBuf,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TrunkDTypeMode {
-    MatchBase,
-    Q4G32,
-    Q3G32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -470,496 +461,15 @@ fn parse_legacy_expert_layer(name: &str) -> Option<usize> {
     }
 }
 
-fn ssm_v_head_perm(n_k: usize, n_v: usize) -> Option<Vec<usize>> {
-    if n_k == 0 || n_v == 0 || !n_v.is_multiple_of(n_k) || n_v == n_k {
-        return None;
-    }
-    let ratio = n_v / n_k;
-    let mut perm = Vec::with_capacity(n_v);
-    for sub in 0..ratio {
-        for k in 0..n_k {
-            perm.push(k * ratio + sub);
-        }
-    }
-    Some(perm)
-}
-
-fn decode_fitq_tensor_f32(ckpt: &FitqCheckpoint, name: &str) -> Result<Vec<f32>, String> {
-    let rec = ckpt
-        .records()
-        .get(name)
-        .ok_or_else(|| format!("missing FITQ tensor '{name}'"))?;
-    match &rec.kind {
-        FitqRecordKind::Exact { dtype, data_key } => {
-            let raw = ckpt.raw_part(data_key)?;
-            match dtype.as_str() {
-                "F32" => {
-                    if !raw.len().is_multiple_of(4) {
-                        return Err(format!("exact F32 '{name}' len {} not multiple of 4", raw.len()));
-                    }
-                    Ok(raw
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect())
-                }
-                "BF16" => {
-                    if !raw.len().is_multiple_of(2) {
-                        return Err(format!("exact BF16 '{name}' len {} not multiple of 2", raw.len()));
-                    }
-                    Ok(raw
-                        .chunks_exact(2)
-                        .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                        .collect())
-                }
-                "F16" => {
-                    if !raw.len().is_multiple_of(2) {
-                        return Err(format!("exact F16 '{name}' len {} not multiple of 2", raw.len()));
-                    }
-                    Ok(raw
-                        .chunks_exact(2)
-                        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                        .collect())
-                }
-                other => Err(format!("unsupported exact dtype '{other}' for '{name}'")),
-            }
-        }
-        FitqRecordKind::Packed { .. }
-        | FitqRecordKind::Plain8 { .. }
-        | FitqRecordKind::Int8Row { .. }
-        | FitqRecordKind::PackedRow { .. } => ckpt.decode_unrotated_f32(name),
-        FitqRecordKind::Signs { .. } => Err(format!("cannot decode signs tensor '{name}' as f32")),
-    }
-}
-
-fn permute_rows_blocked(
-    src: &[f32],
-    rows: usize,
-    cols: usize,
-    unpermuted_prefix_rows: usize,
-    block_rows: usize,
-    perm: Option<&[usize]>,
-) -> Vec<f32> {
-    let Some(p) = perm else {
-        return src.to_vec();
-    };
-    let mut out = vec![0.0f32; rows * cols];
-    let prefix_elems = unpermuted_prefix_rows * cols;
-    out[..prefix_elems].copy_from_slice(&src[..prefix_elems]);
-    let blk_elems = block_rows * cols;
-    for (dst_h, &src_h) in p.iter().enumerate() {
-        let s0 = prefix_elems + src_h * blk_elems;
-        let d0 = prefix_elems + dst_h * blk_elems;
-        out[d0..d0 + blk_elems].copy_from_slice(&src[s0..s0 + blk_elems]);
-    }
-    out
-}
-
-fn permute_cols_blocked(
-    src: &[f32],
-    rows: usize,
-    cols: usize,
-    head_dim: usize,
-    perm: Option<&[usize]>,
-) -> Vec<f32> {
-    let Some(p) = perm else {
-        return src.to_vec();
-    };
-    let mut out = vec![0.0f32; rows * cols];
-    for r in 0..rows {
-        let sr = &src[r * cols..(r + 1) * cols];
-        let dr = &mut out[r * cols..(r + 1) * cols];
-        for (dst_h, &src_h) in p.iter().enumerate() {
-            let s0 = src_h * head_dim;
-            let d0 = dst_h * head_dim;
-            dr[d0..d0 + head_dim].copy_from_slice(&sr[s0..s0 + head_dim]);
-        }
-    }
-    out
-}
-
-fn try_extract_fitq_trunk_f32(
-    ckpt: &FitqCheckpoint,
-    cfg: &Qwen4MoeConfig,
-    base_name: &str,
-) -> Result<Option<Vec<f32>>, String> {
-    let lm_pfx = ckpt
-        .names
-        .layers
-        .strip_suffix(".layers.")
-        .unwrap_or(ckpt.names.layers.trim_end_matches('.'));
-    let v_perm = ssm_v_head_perm(cfg.ssm_num_k_heads, cfg.ssm_num_v_heads);
-    let qk_rows = 2 * cfg.ssm_num_k_heads * cfg.ssm_state_size;
-    let v_head_dim = cfg.ssm_v_head_dim();
-    let hs = cfg.hidden_size;
-
-    let add_one_vec = |mut v: Vec<f32>| -> Vec<f32> {
-        for x in &mut v {
-            *x += 1.0;
-        }
-        v
-    };
-
-    if base_name == "token_embd.weight" {
-        if ckpt.records().contains_key(&ckpt.names.embedding) {
-            return Ok(Some(decode_fitq_tensor_f32(ckpt, &ckpt.names.embedding)?));
-        }
-        return Ok(None);
-    }
-    if base_name == "output.weight" {
-        if ckpt.records().contains_key(&ckpt.names.head) {
-            return Ok(Some(decode_fitq_tensor_f32(ckpt, &ckpt.names.head)?));
-        }
-        return Ok(None);
-    }
-    if base_name == "output_hc_norm.weight" {
-        let k = format!("{lm_pfx}.hyper_connection_mixer.hc_norm.weight");
-        if ckpt.records().contains_key(&k) {
-            return Ok(Some(add_one_vec(decode_fitq_tensor_f32(ckpt, &k)?)));
-        }
-        return Ok(None);
-    }
-    if base_name == "output_hc_down.weight" {
-        let k = format!("{lm_pfx}.hyper_connection_mixer.input_mix_weight_down.weight");
-        if ckpt.records().contains_key(&k) {
-            return Ok(Some(decode_fitq_tensor_f32(ckpt, &k)?));
-        }
-        return Ok(None);
-    }
-    if base_name == "output_hc_up.weight" {
-        let k = format!("{lm_pfx}.hyper_connection_mixer.input_mix_weight_up.weight");
-        if ckpt.records().contains_key(&k) {
-            return Ok(Some(decode_fitq_tensor_f32(ckpt, &k)?));
-        }
-        return Ok(None);
-    }
-
-    let Some(rest) = base_name.strip_prefix("blk.") else {
-        return Ok(None);
-    };
-    let Some((ls, suffix)) = rest.split_once('.') else {
-        return Ok(None);
-    };
-    let Ok(l) = ls.parse::<usize>() else {
-        return Ok(None);
-    };
-    let lp = format!("{}{l}", ckpt.names.layers);
-
-    let try_direct = |key: String| -> Result<Option<Vec<f32>>, String> {
-        if ckpt.records().contains_key(&key) {
-            Ok(Some(decode_fitq_tensor_f32(ckpt, &key)?))
-        } else {
-            Ok(None)
-        }
-    };
-    let try_norm_plus1 = |key: String| -> Result<Option<Vec<f32>>, String> {
-        if ckpt.records().contains_key(&key) {
-            Ok(Some(add_one_vec(decode_fitq_tensor_f32(ckpt, &key)?)))
-        } else {
-            Ok(None)
-        }
-    };
-
-    match suffix {
-        "hc_attn_norm.weight" => try_norm_plus1(format!("{lp}.attn_hyper_connection.hc_norm.weight")),
-        "hc_ffn_norm.weight" => try_norm_plus1(format!("{lp}.mlp_hyper_connection.hc_norm.weight")),
-        "hc_attn_up.weight" => try_direct(format!("{lp}.attn_hyper_connection.input_mix_weight_up.weight")),
-        "hc_ffn_up.weight" => try_direct(format!("{lp}.mlp_hyper_connection.input_mix_weight_up.weight")),
-        "hc_attn_down_inject.weight" | "hc_ffn_down_inject.weight" => {
-            let hc_pfx = if suffix.starts_with("hc_attn") {
-                "attn_hyper_connection"
-            } else {
-                "mlp_hyper_connection"
-            };
-            let dn_k = format!("{lp}.{hc_pfx}.input_mix_weight_down.weight");
-            let inj_k = format!("{lp}.{hc_pfx}.block_inject_weight.weight");
-            if ckpt.records().contains_key(&dn_k) && ckpt.records().contains_key(&inj_k) {
-                let mut v = decode_fitq_tensor_f32(ckpt, &dn_k)?;
-                v.extend_from_slice(&decode_fitq_tensor_f32(ckpt, &inj_k)?);
-                Ok(Some(v))
-            } else {
-                Ok(None)
-            }
-        }
-        "attn_qkv_gate.weight" => {
-            let fused_k = format!("{lp}.linear_attn.in_proj_qkv_gate.weight");
-            if ckpt.records().contains_key(&fused_k) {
-                return Ok(Some(decode_fitq_tensor_f32(ckpt, &fused_k)?));
-            }
-            let qkv_k = format!("{lp}.linear_attn.in_proj_qkv.weight");
-            let z_k = format!("{lp}.linear_attn.in_proj_z.weight");
-            if ckpt.records().contains_key(&qkv_k) && ckpt.records().contains_key(&z_k) {
-                let qkv_dim = cfg.ssm_qkv_dim();
-                let qkv = permute_rows_blocked(
-                    &decode_fitq_tensor_f32(ckpt, &qkv_k)?,
-                    qkv_dim,
-                    hs,
-                    qk_rows,
-                    v_head_dim,
-                    v_perm.as_deref(),
-                );
-                let z = permute_rows_blocked(
-                    &decode_fitq_tensor_f32(ckpt, &z_k)?,
-                    cfg.ssm_inner_size,
-                    hs,
-                    0,
-                    v_head_dim,
-                    v_perm.as_deref(),
-                );
-                let mut out = qkv;
-                out.extend_from_slice(&z);
-                Ok(Some(out))
-            } else {
-                Ok(None)
-            }
-        }
-        "ssm_beta_alpha.weight" => {
-            let fused_k = format!("{lp}.linear_attn.in_proj_beta_alpha.weight");
-            if ckpt.records().contains_key(&fused_k) {
-                return Ok(Some(decode_fitq_tensor_f32(ckpt, &fused_k)?));
-            }
-            let b_k = format!("{lp}.linear_attn.in_proj_b.weight");
-            let a_k = format!("{lp}.linear_attn.in_proj_a.weight");
-            if ckpt.records().contains_key(&b_k) && ckpt.records().contains_key(&a_k) {
-                let b = permute_rows_blocked(
-                    &decode_fitq_tensor_f32(ckpt, &b_k)?,
-                    cfg.ssm_num_v_heads,
-                    hs,
-                    0,
-                    1,
-                    v_perm.as_deref(),
-                );
-                let a = permute_rows_blocked(
-                    &decode_fitq_tensor_f32(ckpt, &a_k)?,
-                    cfg.ssm_num_v_heads,
-                    hs,
-                    0,
-                    1,
-                    v_perm.as_deref(),
-                );
-                let mut out = b;
-                out.extend_from_slice(&a);
-                Ok(Some(out))
-            } else {
-                Ok(None)
-            }
-        }
-        "ssm_out.weight" => {
-            let k = format!("{lp}.linear_attn.out_proj.weight");
-            if ckpt.records().contains_key(&k) {
-                let v = decode_fitq_tensor_f32(ckpt, &k)?;
-                Ok(Some(permute_cols_blocked(
-                    &v,
-                    hs,
-                    cfg.ssm_inner_size,
-                    v_head_dim,
-                    v_perm.as_deref(),
-                )))
-            } else {
-                Ok(None)
-            }
-        }
-        "ssm_conv1d.weight" => {
-            let k = format!("{lp}.linear_attn.conv1d.weight");
-            if ckpt.records().contains_key(&k) {
-                let rec = &ckpt.records()[&k];
-                let kern = *rec.shape.last().unwrap_or(&1);
-                let v = decode_fitq_tensor_f32(ckpt, &k)?;
-                Ok(Some(permute_rows_blocked(
-                    &v,
-                    rec.shape[0],
-                    kern,
-                    qk_rows,
-                    v_head_dim,
-                    v_perm.as_deref(),
-                )))
-            } else {
-                Ok(None)
-            }
-        }
-        "ssm_a" => {
-            let k = format!("{lp}.linear_attn.A_log");
-            if ckpt.records().contains_key(&k) {
-                let mut raw = decode_fitq_tensor_f32(ckpt, &k)?;
-                for x in &mut raw {
-                    *x = -x.exp();
-                }
-                if let Some(ref p) = v_perm {
-                    Ok(Some(p.iter().map(|&idx| raw[idx]).collect()))
-                } else {
-                    Ok(Some(raw))
-                }
-            } else {
-                Ok(None)
-            }
-        }
-        "ssm_dt.bias" => {
-            let k = format!("{lp}.linear_attn.dt_bias");
-            if ckpt.records().contains_key(&k) {
-                let raw = decode_fitq_tensor_f32(ckpt, &k)?;
-                if let Some(ref p) = v_perm {
-                    Ok(Some(p.iter().map(|&idx| raw[idx]).collect()))
-                } else {
-                    Ok(Some(raw))
-                }
-            } else {
-                Ok(None)
-            }
-        }
-        "ssm_norm.weight" => try_direct(format!("{lp}.linear_attn.norm.weight")),
-        "attn_q.weight" => try_direct(format!("{lp}.self_attn.q_proj.weight")),
-        "attn_k.weight" => try_direct(format!("{lp}.self_attn.k_proj.weight")),
-        "attn_v.weight" => try_direct(format!("{lp}.self_attn.v_proj.weight")),
-        "attn_output.weight" => try_direct(format!("{lp}.self_attn.o_proj.weight")),
-        "attn_q_norm.weight" => try_norm_plus1(format!("{lp}.self_attn.q_norm.weight")),
-        "attn_k_norm.weight" => try_norm_plus1(format!("{lp}.self_attn.k_norm.weight")),
-        "indexer.q_proj.weight" | "indexer.k_proj.weight" => {
-            let qk_k = format!("{lp}.self_attn.indexer.index_qk_proj.weight");
-            if ckpt.records().contains_key(&qk_k) {
-                let iq_rows = cfg.indexer_n_heads * cfg.indexer_head_dim;
-                let ik_rows = cfg.indexer_head_dim;
-                let v = decode_fitq_tensor_f32(ckpt, &qk_k)?;
-                if suffix == "indexer.q_proj.weight" {
-                    Ok(Some(v[..iq_rows * hs].to_vec()))
-                } else {
-                    Ok(Some(v[iq_rows * hs..(iq_rows + ik_rows) * hs].to_vec()))
-                }
-            } else {
-                Ok(None)
-            }
-        }
-        "indexer.q_norm.weight" => try_norm_plus1(format!("{lp}.self_attn.indexer.q_layernorm.weight")),
-        "indexer.k_norm.weight" => try_norm_plus1(format!("{lp}.self_attn.indexer.k_layernorm.weight")),
-        "ffn_gate_inp.weight" => try_direct(format!("{lp}.mlp.gate.weight")),
-        "ffn_gate_inp_shexp.weight" => try_direct(format!("{lp}.mlp.shared_expert_gate.weight")),
-        "ffn_gate_shexp.weight" => try_direct(format!("{lp}.mlp.shared_expert.gate_proj.weight")),
-        "ffn_up_shexp.weight" => try_direct(format!("{lp}.mlp.shared_expert.up_proj.weight")),
-        "ffn_down_shexp.weight" => try_direct(format!("{lp}.mlp.shared_expert.down_proj.weight")),
-        "ple_key.weight" => try_direct(format!("{lp}.ple.key_proj.weight")),
-        "ple_value.weight" => try_direct(format!("{lp}.ple.value_proj.weight")),
-        "ple_norm_key.weight" => try_norm_plus1(format!("{lp}.ple.norm_key.weight")),
-        "ple_norm_query.weight" => try_norm_plus1(format!("{lp}.ple.norm_query.weight")),
-        "ple_norm_conv.weight" => try_norm_plus1(format!("{lp}.ple.norm_conv.weight")),
-        "ple_conv1d.weight" => try_direct(format!("{lp}.ple.conv1d.weight")),
-        _ => Ok(None),
-    }
-}
-
 fn f32_to_bf16_round(x: f32) -> u16 {
     let bits = x.to_bits();
     let round = ((bits >> 16) & 1).wrapping_add(0x7FFF);
     (bits.wrapping_add(round) >> 16) as u16
 }
 
-fn encode_trunk_tensor(
-    name: &str,
-    vals: &[f32],
-    shape: &[u64],
-    base_dtype: DType,
-    mode: TrunkDTypeMode,
-) -> Result<(DType, Vec<u8>), String> {
-    let is_row_packed_table = name == "token_embd.weight" || name == "per_layer_token_embd.weight";
-    let target_dtype = if is_row_packed_table {
-        base_dtype
-    } else {
-        match mode {
-            TrunkDTypeMode::MatchBase => base_dtype,
-            TrunkDTypeMode::Q4G32 => match base_dtype {
-                DType::Q4G32 | DType::Q3G32 | DType::Q2G32 | DType::Q2G64 => DType::Q4G32,
-                other => other,
-            },
-            TrunkDTypeMode::Q3G32 => match base_dtype {
-                DType::Q4G32 | DType::Q3G32 | DType::Q2G32 | DType::Q2G64 => DType::Q3G32,
-                other => other,
-            },
-        }
-    };
-    let bytes = match target_dtype {
-        DType::F32 => {
-            let mut out = Vec::with_capacity(vals.len() * 4);
-            for &v in vals {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            out
-        }
-        DType::F16 => {
-            let mut out = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
-            }
-            out
-        }
-        DType::BF16 => {
-            let mut out = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                out.extend_from_slice(&f32_to_bf16_round(v).to_le_bytes());
-            }
-            out
-        }
-        DType::Q8G32 => {
-            if !is_row_packed_table || shape.len() != 2 {
-                return Err(format!("Q8G32 trunk '{name}' must be a 2D row-packed table, got {shape:?}"));
-            }
-            let r = shape[0] as usize;
-            let c = shape[1] as usize;
-            if !c.is_multiple_of(32) {
-                return Err(format!("Q8G32 trunk '{name}' cols ({c}) must be a multiple of 32"));
-            }
-            let rs = q8_row_stride_bytes(c);
-            let mut out = vec![0u8; r * rs];
-            for row in 0..r {
-                quantize_row_packed_q8_g32(
-                    &vals[row * c..(row + 1) * c],
-                    &mut out[row * rs..(row + 1) * rs],
-                );
-            }
-            out
-        }
-        DType::Q4G32 => {
-            if shape.len() != 2 {
-                return Err(format!("Q4G32 trunk '{name}' must be 2D, got {shape:?}"));
-            }
-            let r = shape[0] as usize;
-            let c = shape[1] as usize;
-            if is_row_packed_table {
-                let rs = q4_row_stride_bytes(c);
-                let mut out = vec![0u8; r * rs];
-                for row in 0..r {
-                    quantize_row_packed_q4_g32(
-                        &vals[row * c..(row + 1) * c],
-                        &mut out[row * rs..(row + 1) * rs],
-                    );
-                }
-                out
-            } else {
-                quantize_matrix_q4_g32(vals, r, c)
-            }
-        }
-        DType::Q3G32 => {
-            if shape.len() != 2 {
-                return Err(format!("Q3G32 trunk '{name}' must be 2D, got {shape:?}"));
-            }
-            quantize_matrix_q3_g32(vals, shape[0] as usize, shape[1] as usize)
-        }
-        DType::Q2G64 => {
-            if shape.len() != 2 {
-                return Err(format!("Q2G64 trunk '{name}' must be 2D, got {shape:?}"));
-            }
-            quantize_matrix_q2_g64(vals, shape[0] as usize, shape[1] as usize)
-        }
-        DType::Q2G32 => {
-            if shape.len() != 2 {
-                return Err(format!("Q2G32 trunk '{name}' must be 2D, got {shape:?}"));
-            }
-            quantize_matrix_q2_g32(vals, shape[0] as usize, shape[1] as usize)
-        }
-        other => return Err(format!("unsupported trunk target dtype {other:?} for '{name}'")),
-    };
-    Ok((target_dtype, bytes))
-}
-
 fn usage() -> ! {
     eprintln!(
-        "usage: fitq_pack --base <p00.aegon> --fitq <fitq_dir> --out <out.aegon> [--overlay <dir>] [--fitq-trunk] [--trunk-dtype match-base|q4g32|q3g32] [--engram-dtype q4|q8|bf16] [--allow-partial] [--allow-trim] [--no-verify]"
+        "usage: fitq_pack --base <p00.aegon> --fitq <fitq_dir> --out <out.aegon> [--overlay <dir>] [--engram-dtype q4|q8|bf16] [--allow-partial] [--allow-trim] [--no-verify]"
     );
     std::process::exit(2);
 }
@@ -970,8 +480,6 @@ fn main() {
     let mut overlay_dir: Option<PathBuf> = None;
     let mut fitq_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
-    let mut fitq_trunk = false;
-    let mut trunk_dtype_mode = TrunkDTypeMode::MatchBase;
     let mut engram_dtype_mode = EngramDTypeMode::Q4;
     let mut allow_partial = false;
     let mut allow_trim = false;
@@ -994,16 +502,6 @@ fn main() {
             "--out" => {
                 i += 1;
                 out_path = args.get(i).map(PathBuf::from);
-            }
-            "--fitq-trunk" => fitq_trunk = true,
-            "--trunk-dtype" => {
-                i += 1;
-                trunk_dtype_mode = match args.get(i).map(String::as_str) {
-                    Some("match-base") => TrunkDTypeMode::MatchBase,
-                    Some("q4g32") => TrunkDTypeMode::Q4G32,
-                    Some("q3g32") => TrunkDTypeMode::Q3G32,
-                    _ => usage(),
-                };
             }
             "--engram-dtype" => {
                 i += 1;
@@ -1069,7 +567,6 @@ fn main() {
     .expect("create output .aegon");
 
     let mut used_overlay = BTreeSet::new();
-    let mut fitq_trunk_tensors = 0usize;
     let mut non_expert_bytes = 0u64;
     let mut ple_bytes = 0u64;
     let mut base_expert_bytes_kept = 0u64;
@@ -1115,33 +612,6 @@ fn main() {
                 .add_tensor_with_flags(&t.name, ov.dtype, &ov.shape, ov.flags, &bytes)
                 .expect("write overlay tensor");
             used_overlay.insert(t.name.clone());
-            non_expert_bytes += bytes.len() as u64;
-            if is_ple {
-                ple_bytes += bytes.len() as u64;
-            }
-        } else if fitq_trunk
-            && !is_expert
-            && let Some(vals) = try_extract_fitq_trunk_f32(&ckpt, &cfg, &t.name)
-                .unwrap_or_else(|e| panic!("extract fitq trunk '{}': {e}", t.name))
-        {
-            let ndim = t.ndim as usize;
-            let shape = &t.shape[..ndim];
-            let exp_elems: usize = shape.iter().map(|&d| d as usize).product();
-            if vals.len() != exp_elems {
-                panic!(
-                    "fitq trunk '{}' element count {} != base shape {:?} ({exp_elems})",
-                    t.name,
-                    vals.len(),
-                    shape
-                );
-            }
-            let (out_dtype, bytes) =
-                encode_trunk_tensor(&t.name, &vals, shape, t.dtype, trunk_dtype_mode)
-                    .unwrap_or_else(|e| panic!("encode fitq trunk '{}': {e}", t.name));
-            writer
-                .add_tensor_with_flags(&t.name, out_dtype, shape, 0, &bytes)
-                .expect("write fitq trunk tensor");
-            fitq_trunk_tensors += 1;
             non_expert_bytes += bytes.len() as u64;
             if is_ple {
                 ple_bytes += bytes.len() as u64;
@@ -1367,7 +837,6 @@ fn main() {
     let gb = |b: u64| -> f64 { b as f64 / 1e9 };
     println!("fitq_layers={}", fitq_layers.len());
     println!("overlay_tensors={}", used_overlay.len());
-    println!("fitq_trunk_tensors={fitq_trunk_tensors}");
     println!("experts_streams_bytes={exp_streams_bytes} ({:.6} GB)", gb(exp_streams_bytes));
     println!("experts_scales_bytes={exp_scales_bytes} ({:.6} GB)", gb(exp_scales_bytes));
     println!("experts_out_signs_bytes={exp_out_signs_bytes} ({:.6} GB)", gb(exp_out_signs_bytes));
