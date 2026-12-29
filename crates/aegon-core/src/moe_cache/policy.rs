@@ -529,54 +529,27 @@ impl HeadroomStatus {
     }
 }
 
-pub fn parse_proc_meminfo(contents: &str) -> Option<(u64, u64)> {
-    let mut mem_total_kb: Option<u64> = None;
-    let mut mem_avail_kb: Option<u64> = None;
-    let mut mem_free_kb: u64 = 0;
-    let mut buffers_kb: u64 = 0;
-    let mut cached_kb: u64 = 0;
-
-    for line in contents.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(key) = parts.next() else {
-            continue;
-        };
-        let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-            continue;
-        };
-        match key {
-            "MemTotal:" => mem_total_kb = Some(val),
-            "MemAvailable:" => mem_avail_kb = Some(val),
-            "MemFree:" => mem_free_kb = val,
-            "Buffers:" => buffers_kb = val,
-            "Cached:" => cached_kb = val,
-            _ => {}
-        }
-    }
-
-    let total = mem_total_kb?.saturating_mul(1024);
-    let avail = mem_avail_kb
-        .unwrap_or_else(|| mem_free_kb.saturating_add(buffers_kb).saturating_add(cached_kb))
-        .saturating_mul(1024);
-    Some((total, avail))
-}
-
-pub fn read_system_memory() -> Option<(u64, u64)> {
-    let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
-    parse_proc_meminfo(&contents)
-}
+pub use crate::mem_guard::{parse_proc_meminfo, read_system_memory};
 
 pub fn read_system_memory_effective() -> Option<(u64, u64)> {
-    match crate::mem_guard::mem_available_override() {
-        None => read_system_memory(),
-        Some(None) => None,
-        Some(Some(avail)) => {
-            let total = read_system_memory()
-                .map(|(t, _)| t.max(avail))
-                .unwrap_or(avail);
-            Some((total, avail))
-        }
-    }
+    let total_ov = crate::mem_guard::mem_total_override();
+    let avail_ov = crate::mem_guard::mem_available_override();
+    let raw = if total_ov.is_none() || avail_ov.is_none() {
+        read_system_memory()
+    } else {
+        None
+    };
+    let avail = match avail_ov {
+        None => raw?.1,
+        Some(None) => return None,
+        Some(Some(a)) => a,
+    };
+    let total = match total_ov {
+        None => raw.map(|(t, _)| t.max(avail)).unwrap_or(avail),
+        Some(None) => return None,
+        Some(Some(t)) => t.max(avail),
+    };
+    Some((total, avail))
 }
 
 pub fn device_pinned_cap_bytes(mem_total: u64) -> u64 {

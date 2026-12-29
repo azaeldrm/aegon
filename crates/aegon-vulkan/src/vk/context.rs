@@ -11,6 +11,7 @@ pub struct VkContext {
     pub(super) capture_lazy_pipe_stats: bool,
     pub attn_cfg: AttnQ8Config,
     pub f16_decode: bool,
+    pub flat_gemv_supported: bool,
     pub use_flat_gemv: bool,
     pub max_storage_buffer_range: u32,
     pub max_push_constants_size: u32,

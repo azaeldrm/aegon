@@ -916,9 +916,10 @@ impl Gemma4VulkanSession {
                 &RmsNormPush {
                     group_size: hs_u,
                     x_off: self.off_h,
-                    w_off: l0.in_norm_f32 | 0x8000_0000,
+                    w_off: l0.in_norm_f32,
                     y_off: self.off_norm,
                     eps,
+                    w_broadcast: 1,
                 },
                 b_u, 1, 1,
             )?;
@@ -1040,6 +1041,7 @@ impl Gemma4VulkanSession {
                     rope_theta,
                     eps,
                     norm_v,
+                    mrope_off: u32::MAX,
                 },
                 wg_cnt, b_u, 1,
             )?;
@@ -1256,9 +1258,10 @@ impl Gemma4VulkanSession {
                     &RmsNormPush {
                         group_size: hs_u,
                         x_off: self.off_h,
-                        w_off: m.final_norm_f32 | 0x8000_0000,
+                        w_off: m.final_norm_f32,
                         y_off: self.off_norm,
                         eps,
+                        w_broadcast: 1,
                     },
                     b_u, 1, 1,
                 )?;
@@ -1603,9 +1606,10 @@ impl Gemma4VulkanSession {
                         &RmsNormPush {
                             group_size: hs_u,
                             x_off: b_h,
-                            w_off: l0.in_norm_f32 | 0x8000_0000,
+                            w_off: l0.in_norm_f32,
                             y_off: b_norm,
                             eps,
+                            w_broadcast: 1,
                         },
                         b_u, 1, 1,
                     )?;
@@ -1666,6 +1670,7 @@ impl Gemma4VulkanSession {
                             kv_v_q8_off: layer.kv_v_q8,
                             kv_v_sc_off: layer.kv_v_sc,
                             kv_slot: kv_slot0, kv_stride, pos: pos0 as u32, rope_theta, eps, norm_v: norm_v_packed,
+                            mrope_off: u32::MAX,
                         },
                         n_heads + n_kv, b_u, 1,
                     )?;

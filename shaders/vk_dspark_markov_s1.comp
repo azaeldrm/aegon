@@ -47,11 +47,6 @@ float read_w2_scale(uint sh_idx) {
     return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
 }
 
-vec2 read_w2_scale_pair(uint sh_idx_even) {
-    uint widx = pc.w2_sc_word_off + (sh_idx_even >> 1u);
-    return unpackHalf2x16(w2_u4[widx >> 2u][widx & 3u]);
-}
-
 float read_w1_f32(uint fidx) {
     return uintBitsToFloat(w1_u4[fidx >> 2u][fidx & 3u]);
 }
@@ -113,45 +108,21 @@ void main() {
     uint best_i = 0xFFFFFFFFu;
     uint w2_qs_base = pc.w2_qs_word_off >> 2u;
     uint stride = n_blocks * 64u;
-    bool even_groups = ((n_groups & 1u) == 0u);
 
     for (uint v = wg * 64u + lid; v < pc.vocab; v += stride) {
         uint row_u4 = w2_qs_base + v * n_u4;
         uint sc_base = v * n_groups;
         float md = 0.0;
-        if (even_groups) {
-            for (uint g = 0u; g < n_groups; g += 2u) {
-                vec2 sp = read_w2_scale_pair(sc_base + g);
-                uvec4 q0 = w2_u4[row_u4 + (g << 1u) + 0u];
-                uvec4 q1 = w2_u4[row_u4 + (g << 1u) + 1u];
-                uint eb0 = g << 3u;
-                float d0 = (dot(unpackSnorm4x8(q0.x), s_e[eb0 + 0u]) + dot(unpackSnorm4x8(q0.y), s_e[eb0 + 1u]))
-                         + (dot(unpackSnorm4x8(q0.z), s_e[eb0 + 2u]) + dot(unpackSnorm4x8(q0.w), s_e[eb0 + 3u]));
-                float d1 = (dot(unpackSnorm4x8(q1.x), s_e[eb0 + 4u]) + dot(unpackSnorm4x8(q1.y), s_e[eb0 + 5u]))
-                         + (dot(unpackSnorm4x8(q1.z), s_e[eb0 + 6u]) + dot(unpackSnorm4x8(q1.w), s_e[eb0 + 7u]));
-                md = fma(d0 + d1, sp.x, md);
-
-                uvec4 q2 = w2_u4[row_u4 + (g << 1u) + 2u];
-                uvec4 q3 = w2_u4[row_u4 + (g << 1u) + 3u];
-                uint eb1 = eb0 + 8u;
-                float d2 = (dot(unpackSnorm4x8(q2.x), s_e[eb1 + 0u]) + dot(unpackSnorm4x8(q2.y), s_e[eb1 + 1u]))
-                         + (dot(unpackSnorm4x8(q2.z), s_e[eb1 + 2u]) + dot(unpackSnorm4x8(q2.w), s_e[eb1 + 3u]));
-                float d3 = (dot(unpackSnorm4x8(q3.x), s_e[eb1 + 4u]) + dot(unpackSnorm4x8(q3.y), s_e[eb1 + 5u]))
-                         + (dot(unpackSnorm4x8(q3.z), s_e[eb1 + 6u]) + dot(unpackSnorm4x8(q3.w), s_e[eb1 + 7u]));
-                md = fma(d2 + d3, sp.y, md);
-            }
-        } else {
-            for (uint g = 0u; g < n_groups; g++) {
-                float sc = read_w2_scale(sc_base + g);
-                uvec4 q0 = w2_u4[row_u4 + (g << 1u)];
-                uvec4 q1 = w2_u4[row_u4 + (g << 1u) + 1u];
-                uint eb = g << 3u;
-                float d0 = (dot(unpackSnorm4x8(q0.x), s_e[eb + 0u]) + dot(unpackSnorm4x8(q0.y), s_e[eb + 1u]))
-                         + (dot(unpackSnorm4x8(q0.z), s_e[eb + 2u]) + dot(unpackSnorm4x8(q0.w), s_e[eb + 3u]));
-                float d1 = (dot(unpackSnorm4x8(q1.x), s_e[eb + 4u]) + dot(unpackSnorm4x8(q1.y), s_e[eb + 5u]))
-                         + (dot(unpackSnorm4x8(q1.z), s_e[eb + 6u]) + dot(unpackSnorm4x8(q1.w), s_e[eb + 7u]));
-                md = fma(d0 + d1, sc, md);
-            }
+        for (uint g = 0u; g < n_groups; g++) {
+            float sc = read_w2_scale(sc_base + g);
+            uvec4 q0 = w2_u4[row_u4 + (g << 1u)];
+            uvec4 q1 = w2_u4[row_u4 + (g << 1u) + 1u];
+            uint eb = g << 3u;
+            float d0 = (dot(unpackSnorm4x8(q0.x), s_e[eb + 0u]) + dot(unpackSnorm4x8(q0.y), s_e[eb + 1u]))
+                     + (dot(unpackSnorm4x8(q0.z), s_e[eb + 2u]) + dot(unpackSnorm4x8(q0.w), s_e[eb + 3u]));
+            float d1 = (dot(unpackSnorm4x8(q1.x), s_e[eb + 4u]) + dot(unpackSnorm4x8(q1.y), s_e[eb + 5u]))
+                     + (dot(unpackSnorm4x8(q1.z), s_e[eb + 6u]) + dot(unpackSnorm4x8(q1.w), s_e[eb + 7u]));
+            md = fma(d0 + d1, sc, md);
         }
         float score = base_logits[pc.base_off + v] + md * 127.0;
         if (best_i == 0xFFFFFFFFu || score > best_v || (score == best_v && v < best_i)) {

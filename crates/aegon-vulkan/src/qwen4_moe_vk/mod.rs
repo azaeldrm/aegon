@@ -15,7 +15,7 @@ use aegon_core::handoff::{
 };
 use aegon_core::moe_cache::{
     CacheStats, ExpertAssignment, GroupStatus, GroupedPlan, HeadroomStatus,
-    TURN_HEADROOM_MIN_BYTES, cache_budget_bytes_with, check_mandatory_pinned_for_mem,
+    cache_budget_bytes_with, check_mandatory_pinned_for_mem,
     effective_mem_at_load, read_system_memory, recheck_pinned_headroom,
 };
 use aegon_core::moe_prefetch::{

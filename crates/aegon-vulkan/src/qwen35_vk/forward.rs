@@ -50,7 +50,11 @@ impl Qwen35VulkanSession {
             .map(|bs| bs.expert_cache.enter_foreground());
         let is_uniform_rope = rope == [rope[0]; 3];
         debug_assert!(is_uniform_rope || b == 1);
-        let rope_pc_pos = if is_uniform_rope { rope[0] } else { self.off_rope | 0x8000_0000 };
+        let (rope_pc_pos, rope_pc_mrope_off) = if is_uniform_rope {
+            (rope[0], u32::MAX)
+        } else {
+            (0, self.off_rope)
+        };
         let m = Arc::clone(&self.model);
         let cfg = &m.cfg;
         let vk = &m.vk;
@@ -130,9 +134,10 @@ impl Qwen35VulkanSession {
                 &RmsNormPush {
                     group_size: hs_u,
                     x_off: self.off_h,
-                    w_off: l0.attn_norm_f32 | 0x8000_0000,
+                    w_off: l0.attn_norm_f32,
                     y_off: self.off_norm,
                     eps,
+                    w_broadcast: 1,
                 },
                 b_u, 1, 1,
             )?;
@@ -324,6 +329,7 @@ impl Qwen35VulkanSession {
                             rope_theta: *rope_theta,
                             eps,
                             norm_v: 0,
+                            mrope_off: rope_pc_mrope_off,
                         },
                         (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, b_u, 1,
                     )?;
@@ -1458,9 +1464,10 @@ impl Qwen35VulkanSession {
                     &RmsNormPush {
                         group_size: hs_u,
                         x_off: self.off_h,
-                        w_off: m.final_norm_f32 | 0x8000_0000,
+                        w_off: m.final_norm_f32,
                         y_off: self.off_norm,
                         eps,
+                        w_broadcast: 1,
                     },
                     b_u, 1, 1,
                 )?;

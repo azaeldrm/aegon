@@ -33,6 +33,7 @@ pub(super) const VK_SUCCESS: VkResult = 0;
 pub(super) const VK_ERROR_DEVICE_LOST: VkResult = -4;
 
 pub const VK_MAX_SUBMIT_MACS: u64 = 40_000_000_000;
+pub const VK_MAX_SUBMIT_MACS_NO_DP4A: u64 = 4_000_000_000;
 
 pub const VK_CONTEXT_SCRATCH_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -61,7 +62,11 @@ pub(super) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub(super) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub(super) const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 pub(super) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
+pub(super) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1000059001;
+pub(super) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1000094000;
 pub(super) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1000082000;
+pub(super) const VK_SUBGROUP_FEATURE_ARITHMETIC_BIT: VkFlags = 0x04;
+pub(super) const VK_SUBGROUP_FEATURE_SHUFFLE_BIT: VkFlags = 0x10;
 pub(super) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR: u32 = 1000269000;
 pub(super) const VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR: u32 = 1000269001;
 pub(super) const VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR: u32 = 1000269002;
@@ -232,7 +237,44 @@ pub(super) struct VkPhysicalDeviceProperties {
     sparse_raw: [u8; 20],
 }
 
+#[repr(C)]
+pub(super) struct VkPhysicalDeviceProperties2 {
+    pub(super) s_type: u32,
+    pub(super) p_next: *mut c_void,
+    pub(super) properties: VkPhysicalDeviceProperties,
+}
+
+#[repr(C)]
+pub(super) struct VkPhysicalDeviceSubgroupProperties {
+    pub(super) s_type: u32,
+    pub(super) p_next: *mut c_void,
+    pub(super) subgroup_size: u32,
+    pub(super) supported_stages: VkFlags,
+    pub(super) supported_operations: VkFlags,
+    pub(super) quad_operations_in_all_stages: VkBool32,
+}
+
 const _: () = {
+    assert!(
+        std::mem::offset_of!(VkPhysicalDeviceProperties2, properties) == 16,
+        "VkPhysicalDeviceProperties2::properties must sit at offset 16"
+    );
+    assert!(
+        std::mem::size_of::<VkPhysicalDeviceProperties2>() == 840,
+        "VkPhysicalDeviceProperties2 must be 840 bytes"
+    );
+    assert!(
+        std::mem::offset_of!(VkPhysicalDeviceSubgroupProperties, subgroup_size) == 16,
+        "VkPhysicalDeviceSubgroupProperties::subgroup_size must sit at offset 16"
+    );
+    assert!(
+        std::mem::offset_of!(VkPhysicalDeviceSubgroupProperties, supported_operations) == 24,
+        "VkPhysicalDeviceSubgroupProperties::supported_operations must sit at offset 24"
+    );
+    assert!(
+        std::mem::size_of::<VkPhysicalDeviceSubgroupProperties>() == 32,
+        "VkPhysicalDeviceSubgroupProperties must be 32 bytes"
+    );
     assert!(
         std::mem::offset_of!(VkPhysicalDeviceProperties, limits_raw) == 296,
         "VkPhysicalDeviceProperties::limits_raw must sit at Vulkan C ABI offset 296"
@@ -636,6 +678,7 @@ pub(super) type PfnCmdWriteTimestamp = unsafe extern "C" fn(VkCommandBuffer, VkF
 pub(super) type PfnGetQueryPoolResults = unsafe extern "C" fn(VkDevice, VkQueryPool, u32, u32, usize, *mut c_void, VkDeviceSize, VkFlags) -> VkResult;
 pub(super) type PfnEnumerateInstanceVersion = unsafe extern "C" fn(*mut u32) -> VkResult;
 pub(super) type PfnGetPhysicalDeviceFeatures2 = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
+pub(super) type PfnGetPhysicalDeviceProperties2 = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
 pub(super) type PfnEnumerateDeviceExtensionProperties = unsafe extern "C" fn(VkPhysicalDevice, *const c_char, *mut u32, *mut VkExtensionProperties) -> VkResult;
 pub(super) type PfnGetDeviceProcAddr = unsafe extern "C" fn(VkDevice, *const c_char) -> *mut c_void;
 pub(super) type PfnGetPipelineExecutablePropertiesKHR = unsafe extern "C" fn(VkDevice, *const VkPipelineInfoKHR, *mut u32, *mut VkPipelineExecutablePropertiesKHR) -> VkResult;

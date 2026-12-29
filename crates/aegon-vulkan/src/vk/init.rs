@@ -1,5 +1,34 @@
 use super::*;
 
+pub(super) fn select_instance_api_version(reported: u32) -> u32 {
+    if reported >= vk_make_api_version(0, 1, 3, 0) {
+        vk_make_api_version(0, 1, 3, 0)
+    } else if reported >= vk_make_api_version(0, 1, 2, 0) {
+        vk_make_api_version(0, 1, 2, 0)
+    } else {
+        vk_make_api_version(0, 1, 1, 0)
+    }
+}
+
+pub(super) fn select_default_max_submit_macs(is_uma: bool, has_dp4a: bool) -> u64 {
+    if is_uma && !has_dp4a {
+        VK_MAX_SUBMIT_MACS_NO_DP4A
+    } else {
+        VK_MAX_SUBMIT_MACS
+    }
+}
+
+pub(super) fn select_f16_prefill_enabled(env_val: Option<&str>, has_f16: bool) -> bool {
+    match env_val.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => has_f16,
+        _ => false,
+    }
+}
+
+pub(super) fn subgroup_supports_flat_gemv(subgroup_size: u32, supported_operations: VkFlags) -> bool {
+    subgroup_size >= 16 && (supported_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0
+}
+
 impl VkContext {
     pub(super) fn new_inner(force_timestamps: bool, explicit_cache_path: Option<&Path>) -> Result<Self, String> {
         let verify_kernel_env = VerifyKernel::from_env()?;
@@ -30,8 +59,8 @@ impl VkContext {
             load_vk_proc::<PfnEnumerateInstanceVersion>(get_proc, ptr::null_mut(), "vkEnumerateInstanceVersion")
         } {
             let mut v = vk_make_api_version(0, 1, 1, 0);
-            if unsafe { enum_ver(&mut v) } == VK_SUCCESS && v >= vk_make_api_version(0, 1, 3, 0) {
-                vk_make_api_version(0, 1, 3, 0)
+            if unsafe { enum_ver(&mut v) } == VK_SUCCESS {
+                select_instance_api_version(v)
             } else {
                 vk_make_api_version(0, 1, 1, 0)
             }
@@ -181,6 +210,7 @@ impl VkContext {
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
         let mut ext_has_pipe_exec = false;
+        let mut ext_has_f16i8 = false;
         let mut ext_priority: Option<&CStr> = None;
         if let Ok(enum_exts) = unsafe {
             load_vk_proc::<PfnEnumerateDeviceExtensionProperties>(
@@ -199,6 +229,8 @@ impl VkContext {
                         let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) }.to_string_lossy();
                         if name == "VK_KHR_pipeline_executable_properties" {
                             ext_has_pipe_exec = true;
+                        } else if name == "VK_KHR_shader_float16_int8" {
+                            ext_has_f16i8 = true;
                         } else if name == "VK_KHR_global_priority" {
                             ext_priority = Some(c"VK_KHR_global_priority");
                         } else if name == "VK_EXT_global_priority" && ext_priority.is_none() {
@@ -237,6 +269,9 @@ impl VkContext {
             && best_api_ver >= vk_make_api_version(0, 1, 2, 0);
         let can_vk13 = inst_api_ver >= vk_make_api_version(0, 1, 3, 0)
             && best_api_ver >= vk_make_api_version(0, 1, 3, 0);
+        let query_f16 = can_vk12 || ext_has_f16i8;
+        let query_dp4a = can_vk13;
+        let query_m4 = can_vk13;
         if let Ok(get_feat2) = unsafe {
             load_vk_proc::<PfnGetPhysicalDeviceFeatures2>(get_proc, instance, "vkGetPhysicalDeviceFeatures2")
         } {
@@ -245,13 +280,15 @@ impl VkContext {
                 pep_feat.p_next = head;
                 head = (&mut pep_feat as *mut VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR).cast();
             }
-            if can_vk13 {
+            if query_m4 {
                 m4_feat.p_next = head;
                 head = (&mut m4_feat as *mut VkPhysicalDeviceMaintenance4Features).cast();
+            }
+            if query_dp4a {
                 dp_feat.p_next = head;
                 head = (&mut dp_feat as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures).cast();
             }
-            if can_vk12 {
+            if query_f16 {
                 f16_feat.p_next = head;
                 head = (&mut f16_feat as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast();
             }
@@ -262,13 +299,13 @@ impl VkContext {
                     features: [0; 55],
                 };
                 unsafe { get_feat2(best_phys, &mut f2) };
-                if can_vk12 && f16_env_ok && f16_feat.shader_float16 != 0 {
+                if query_f16 && f16_env_ok && f16_feat.shader_float16 != 0 {
                     has_f16 = true;
                 }
-                if dp4a_env_ok && can_vk13 && dp_feat.shader_integer_dot_product != 0 {
+                if dp4a_env_ok && query_dp4a && dp_feat.shader_integer_dot_product != 0 {
                     has_dp4a = true;
                 }
-                if can_vk13 && m4_feat.maintenance4 != 0 {
+                if query_m4 && m4_feat.maintenance4 != 0 {
                     has_maintenance4 = true;
                 }
                 if ext_has_pipe_exec && pep_feat.pipeline_executable_info != 0 {
@@ -276,6 +313,31 @@ impl VkContext {
                 }
             }
         }
+        let (subgroup_size, subgroup_ops, flat_gemv_ok) = if let Ok(get_props2) = unsafe {
+            load_vk_proc::<PfnGetPhysicalDeviceProperties2>(get_proc, instance, "vkGetPhysicalDeviceProperties2")
+        } {
+            let mut sub_props = VkPhysicalDeviceSubgroupProperties {
+                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+                p_next: ptr::null_mut(),
+                subgroup_size: 0,
+                supported_stages: 0,
+                supported_operations: 0,
+                quad_operations_in_all_stages: 0,
+            };
+            let mut p2 = VkPhysicalDeviceProperties2 {
+                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                p_next: (&mut sub_props as *mut VkPhysicalDeviceSubgroupProperties).cast(),
+                properties: unsafe { std::mem::zeroed() },
+            };
+            unsafe { get_props2(best_phys, &mut p2) };
+            (
+                sub_props.subgroup_size,
+                sub_props.supported_operations,
+                subgroup_supports_flat_gemv(sub_props.subgroup_size, sub_props.supported_operations),
+            )
+        } else {
+            (0, 0, true)
+        };
         f16_feat.shader_float16 = if has_f16 { 1 } else { 0 };
         f16_feat.shader_int8 = 0;
         f16_feat.p_next = ptr::null_mut();
@@ -304,11 +366,14 @@ impl VkContext {
         }
         let dev_pnext: *const c_void = dev_pnext_mut;
         let pep_ext_name = CString::new("VK_KHR_pipeline_executable_properties").unwrap();
-        let mut enabled_exts: Vec<*const c_char> = if has_pipe_exec_props {
-            vec![pep_ext_name.as_ptr()]
-        } else {
-            Vec::new()
-        };
+        let f16_ext_name = CString::new("VK_KHR_shader_float16_int8").unwrap();
+        let mut enabled_exts: Vec<*const c_char> = Vec::new();
+        if has_pipe_exec_props {
+            enabled_exts.push(pep_ext_name.as_ptr());
+        }
+        if has_f16 && !can_vk12 {
+            enabled_exts.push(f16_ext_name.as_ptr());
+        }
 
         let create = |exts: &[*const c_char], queue_pnext: *const c_void| {
             let prio = 1.0f32;
@@ -360,6 +425,11 @@ impl VkContext {
             }
         }
         if log_init {
+            eprintln!(
+                "[vk] subgroup: size={subgroup_size}, arith={}, shuffle={}, flat_gemv_ok={flat_gemv_ok}",
+                (subgroup_ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0,
+                (subgroup_ops & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0
+            );
             eprintln!(
                 "[vk] queue priority: wanted {want_priority:?}, extension {ext_priority:?}, got {global_priority:?}"
             );
@@ -565,37 +635,6 @@ impl VkContext {
             None
         };
 
-        let verify_kernel = verify_kernel_env
-            .unwrap_or(if has_dp4a { VerifyKernel::Dp4a } else { VerifyKernel::Cur });
-        let (spv_q4_vg, spv_q4_vg_glu, spv_q3_vg, spv_q3_vg_glu, vg_bindings, vg_q4_push, vg_q4_glu_push, vg_q3_push, vg_q3_glu_push) = match verify_kernel {
-            VerifyKernel::Cur => (
-                SPV_Q4_VERIFY_GEMM,
-                SPV_Q4_VERIFY_GEMM_GLU,
-                SPV_Q3G32_VERIFY_GEMM,
-                SPV_Q3G32_VERIFY_GEMM_GLU,
-                3u32,
-                std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32,
-                std::mem::size_of::<crate::ops::VerifyGemmGluPush>() as u32,
-                std::mem::size_of::<crate::ops::Q3VerifyGemmPush>() as u32,
-                std::mem::size_of::<crate::ops::Q3VerifyGemmGluPush>() as u32,
-            ),
-            VerifyKernel::Dp4a => {
-                if !has_dp4a {
-                    return Err("AEGON_VK_VERIFY_KERNEL=dp4a requires shaderIntegerDotProduct".into());
-                }
-                (
-                    SPV_Q4_VERIFY_DP4A,
-                    SPV_Q4_VERIFY_DP4A_GLU,
-                    SPV_Q3G32_VERIFY_DP4A,
-                    SPV_Q3G32_VERIFY_DP4A_GLU,
-                    4u32,
-                    std::mem::size_of::<crate::ops::VerifyDp4aPush>() as u32,
-                    std::mem::size_of::<crate::ops::VerifyDp4aGluPush>() as u32,
-                    std::mem::size_of::<crate::ops::Q3VerifyDp4aPush>() as u32,
-                    std::mem::size_of::<crate::ops::Q3VerifyDp4aGluPush>() as u32,
-                )
-            }
-        };
         let mut cache_sig: u64 = 0xcbf29ce484222325;
         for spv in [
             SPV_Q4_GEMV, SPV_Q4_GEMV_FLAT, SPV_Q4_GEMV_F16, SPV_Q4_GEMV_GLU, SPV_Q4_GEMV_GLU_FLAT, SPV_Q4_GEMV_GLU_F16,
@@ -609,8 +648,10 @@ impl VkContext {
             SPV_ATTN_Q8, SPV_ATTN_Q8_OLD, SPV_ATTN_Q8_COMBINE,
             SPV_DELTANET, SPV_CONV_SILU, SPV_QWEN4_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8,
             SPV_HC_OPS, SPV_HC_OPS_BATCH, SPV_MOE_GATHER_Q8,
-            spv_q4_vg, SPV_Q4_VERIFY_FLAT8, spv_q4_vg_glu,
-            spv_q3_vg, spv_q3_vg_glu,
+            SPV_Q4_VERIFY_GEMM, SPV_Q4_VERIFY_FLAT8, SPV_Q4_VERIFY_GEMM_GLU,
+            SPV_Q3G32_VERIFY_GEMM, SPV_Q3G32_VERIFY_GEMM_GLU,
+            SPV_Q4_VERIFY_DP4A, SPV_Q4_VERIFY_DP4A_GLU,
+            SPV_Q3G32_VERIFY_DP4A, SPV_Q3G32_VERIFY_DP4A_GLU,
             SPV_Q2G32_VERIFY_GEMM, SPV_Q2G32_VERIFY_GEMM_GLU,
             SPV_Q2G64_VERIFY_GEMM, SPV_Q2G64_VERIFY_GEMM_GLU,
             SPV_Q2G64_MOE_GEMV, SPV_Q2G64_MOE_GEMM, SPV_Q2G64_MOE_GEMM_GLU,
@@ -846,8 +887,8 @@ impl VkContext {
 
         let f16_decode_ok = has_f16
             && std::env::var("AEGON_VK_F16_DECODE").map(|v| v == "1").unwrap_or(false);
-        let f16_prefill_ok = has_f16
-            && std::env::var("AEGON_VK_F16_PREFILL").map(|v| v == "1").unwrap_or(false);
+        let f16_prefill_env = std::env::var("AEGON_VK_F16_PREFILL").ok();
+        let f16_prefill_ok = select_f16_prefill_enabled(f16_prefill_env.as_deref(), has_f16);
         let flat_mode: u32 = if f16_decode_ok {
             0
         } else {
@@ -856,19 +897,36 @@ impl VkContext {
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(1)
         };
-        let use_flat_gemv = flat_mode >= 2;
+        let mut flat_gemv_supported = flat_gemv_ok;
         let p_q4_gemv = if f16_decode_ok {
             make_pipe(SPV_Q4_GEMV_F16, 3, 32).or_else(|_| make_pipe(SPV_Q4_GEMV, 3, 32))?
         } else {
             make_pipe(SPV_Q4_GEMV, 3, 32)?
         };
-        let p_q4_gemv_flat = make_pipe(SPV_Q4_GEMV_FLAT, 3, 32)?;
         let p_q4_gemv_glu = if f16_decode_ok {
             make_pipe(SPV_Q4_GEMV_GLU_F16, 3, 36).or_else(|_| make_pipe(SPV_Q4_GEMV_GLU, 3, 36))?
         } else {
             make_pipe(SPV_Q4_GEMV_GLU, 3, 36)?
         };
-        let p_q4_gemv_glu_flat = make_pipe(SPV_Q4_GEMV_GLU_FLAT, 3, 36)?;
+        let (p_q4_gemv_flat, p_q4_gemv_glu_flat) = if flat_gemv_supported {
+            match make_pipe(SPV_Q4_GEMV_FLAT, 3, 32) {
+                Ok(pf) => match make_pipe(SPV_Q4_GEMV_GLU_FLAT, 3, 36) {
+                    Ok(pgf) => (pf, pgf),
+                    Err(_) => {
+                        unsafe { destroy_pipeline(device, pf.pipeline, ptr::null()) };
+                        flat_gemv_supported = false;
+                        (make_pipe(SPV_Q4_GEMV, 3, 32)?, make_pipe(SPV_Q4_GEMV_GLU, 3, 36)?)
+                    }
+                },
+                Err(_) => {
+                    flat_gemv_supported = false;
+                    (make_pipe(SPV_Q4_GEMV, 3, 32)?, make_pipe(SPV_Q4_GEMV_GLU, 3, 36)?)
+                }
+            }
+        } else {
+            (make_pipe(SPV_Q4_GEMV, 3, 32)?, make_pipe(SPV_Q4_GEMV_GLU, 3, 36)?)
+        };
+        let use_flat_gemv = flat_gemv_supported && flat_mode >= 2;
         let p_q4_gemm = make_pipe(SPV_Q4_GEMM, 3, 32)?;
         let p_q4_gemm_exact = make_pipe(SPV_Q4_GEMM_EXACT, 3, 32)?;
         let p_q4_gemm_glu_exact = make_pipe(
@@ -970,7 +1028,11 @@ impl VkContext {
             None
         };
         let p_f32_gemv = make_pipe(SPV_F32_GEMV, 3, 20)?;
-        let p_rmsnorm = make_pipe(SPV_RMSNORM, 3, 20)?;
+        let p_rmsnorm = make_pipe(
+            SPV_RMSNORM,
+            3,
+            std::mem::size_of::<crate::ops::RmsNormPush>() as u32,
+        )?;
         let p_rmsnorm_fuse = make_pipe(SPV_RMSNORM_FUSE, 3, 36)?;
         let p_act_mul = make_pipe(SPV_ACT_MUL, 3, 28)?;
         let p_attn = make_pipe(SPV_ATTN, 5, 56)?;
@@ -1016,13 +1078,52 @@ impl VkContext {
         };
         let p_deltanet = make_pipe(SPV_DELTANET, 4, 84)?;
         let p_conv_silu = make_pipe(SPV_CONV_SILU, 4, 24)?;
-        let p_qknorm_rope = make_pipe(SPV_QKNORM_ROPE, 4, 84)?;
-        let p_qknorm_rope_q8 = make_pipe(SPV_QKNORM_ROPE_Q8, 4, 92)?;
+        let p_qknorm_rope = make_pipe(
+            SPV_QKNORM_ROPE,
+            4,
+            std::mem::size_of::<crate::ops::QkNormRopePush>() as u32,
+        )?;
+        let p_qknorm_rope_q8 = make_pipe(
+            SPV_QKNORM_ROPE_Q8,
+            4,
+            std::mem::size_of::<crate::ops::QkNormRopeQ8Push>() as u32,
+        )?;
         let p_hc_ops = make_pipe(SPV_HC_OPS, 1, 36)?;
         let p_hc_ops_batch = make_pipe(SPV_HC_OPS_BATCH, 2, 48)?;
         let p_rmsnorm_batch = make_pipe(SPV_RMSNORM_BATCH, 3, 24)?;
         let p_qwen4_conv_silu = make_pipe(SPV_QWEN4_CONV_SILU, 4, 36)?;
         let p_moe_gather_q8 = make_pipe(SPV_MOE_GATHER_Q8, 5, 28)?;
+        let verify_kernel = verify_kernel_env
+            .unwrap_or(if has_dp4a { VerifyKernel::Dp4a } else { VerifyKernel::Cur });
+        let (spv_q4_vg, spv_q4_vg_glu, spv_q3_vg, spv_q3_vg_glu, vg_bindings, vg_q4_push, vg_q4_glu_push, vg_q3_push, vg_q3_glu_push) = match verify_kernel {
+            VerifyKernel::Cur => (
+                SPV_Q4_VERIFY_GEMM,
+                SPV_Q4_VERIFY_GEMM_GLU,
+                SPV_Q3G32_VERIFY_GEMM,
+                SPV_Q3G32_VERIFY_GEMM_GLU,
+                3u32,
+                std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32,
+                std::mem::size_of::<crate::ops::VerifyGemmGluPush>() as u32,
+                std::mem::size_of::<crate::ops::Q3VerifyGemmPush>() as u32,
+                std::mem::size_of::<crate::ops::Q3VerifyGemmGluPush>() as u32,
+            ),
+            VerifyKernel::Dp4a => {
+                if !has_dp4a {
+                    return Err("AEGON_VK_VERIFY_KERNEL=dp4a requires shaderIntegerDotProduct".into());
+                }
+                (
+                    SPV_Q4_VERIFY_DP4A,
+                    SPV_Q4_VERIFY_DP4A_GLU,
+                    SPV_Q3G32_VERIFY_DP4A,
+                    SPV_Q3G32_VERIFY_DP4A_GLU,
+                    4u32,
+                    std::mem::size_of::<crate::ops::VerifyDp4aPush>() as u32,
+                    std::mem::size_of::<crate::ops::VerifyDp4aGluPush>() as u32,
+                    std::mem::size_of::<crate::ops::Q3VerifyDp4aPush>() as u32,
+                    std::mem::size_of::<crate::ops::Q3VerifyDp4aGluPush>() as u32,
+                )
+            }
+        };
         let p_q4_verify_gemm = make_pipe_spec5(spv_q4_vg, vg_bindings, vg_q4_push)?;
         let p_q4_verify_flat8 = make_pipe_spec5(SPV_Q4_VERIFY_FLAT8, 3, std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32)?;
         let p_q4_verify_gemm_glu = make_pipe_spec5(spv_q4_vg_glu, vg_bindings, vg_q4_glu_push)?;
@@ -1095,6 +1196,7 @@ impl VkContext {
             capture_lazy_pipe_stats: force_timestamps && has_pipe_exec_props,
             attn_cfg,
             f16_decode: f16_decode_ok,
+            flat_gemv_supported,
             use_flat_gemv,
             max_storage_buffer_range,
             max_push_constants_size,
@@ -1116,7 +1218,7 @@ impl VkContext {
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|&v| v > 0)
-                .unwrap_or(VK_MAX_SUBMIT_MACS),
+                .unwrap_or_else(|| select_default_max_submit_macs(is_uma, has_dp4a)),
             fence,
             desc_pool,
             cache_desc_pool,

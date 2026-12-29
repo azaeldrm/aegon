@@ -13,7 +13,7 @@ use aegon_core::format::{
     encode_expert_map_entry,
 };
 use aegon_core::mem_guard::{
-    DEFAULT_MEM_MARGIN_BYTES, ScopedMemAvailableOverride, ScopedVkUmaOverride,
+    ScopedMemAvailableOverride, ScopedVkUmaOverride,
 };
 use aegon_core::quant::{
     q4_row_stride_bytes, quantize_matrix_q2_g64, quantize_matrix_q3_g32, quantize_matrix_q4_g32,
@@ -514,7 +514,7 @@ fn qwen35_moe_hexagon_clamps_cache_to_budget_and_refuses_below_floor() {
         planned_qwen35_hexagon_bytes(&weights, 512).unwrap()
     };
 
-    let margin = DEFAULT_MEM_MARGIN_BYTES;
+    let margin = aegon_core::mem_guard::mem_margin_bytes();
     let tight_budget = full_planned - 1024 * 1024;
     let tight_avail = tight_budget + margin;
     {

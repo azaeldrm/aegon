@@ -1001,6 +1001,7 @@ fn attn_q8_hd64_granite3b_and_qknorm_rope_flags() {
                         rope_theta: theta,
                         eps,
                         norm_v: 0,
+                        mrope_off: u32::MAX,
                     },
                     (nh + nkv) as u32,
                     batch as u32,

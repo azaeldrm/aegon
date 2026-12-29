@@ -2,14 +2,17 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub const DEFAULT_MEM_MARGIN_MB: u64 = 1536;
 pub const DEFAULT_MEM_MARGIN_BYTES: u64 = DEFAULT_MEM_MARGIN_MB * 1024 * 1024;
+pub const MIN_DEFAULT_MEM_MARGIN_MB: u64 = 768;
 
 const OVERRIDE_NONE: u64 = u64::MAX;
 const OVERRIDE_MISSING: u64 = u64::MAX - 1;
 
 static MEM_AVAILABLE_OVERRIDE: AtomicU64 = AtomicU64::new(OVERRIDE_NONE);
+static MEM_TOTAL_OVERRIDE: AtomicU64 = AtomicU64::new(OVERRIDE_NONE);
 static VK_UMA_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
-pub fn parse_mem_available_bytes(contents: &str) -> Option<u64> {
+fn parse_meminfo_fields(contents: &str) -> (Option<u64>, Option<u64>) {
+    let mut mem_total_kb: Option<u64> = None;
     let mut mem_avail_kb: Option<u64> = None;
     let mut mem_free_kb: Option<u64> = None;
     let mut buffers_kb: u64 = 0;
@@ -24,6 +27,7 @@ pub fn parse_mem_available_bytes(contents: &str) -> Option<u64> {
             continue;
         };
         match key {
+            "MemTotal:" => mem_total_kb = Some(val),
             "MemAvailable:" => mem_avail_kb = Some(val),
             "MemFree:" => mem_free_kb = Some(val),
             "Buffers:" => buffers_kb = val,
@@ -32,29 +36,65 @@ pub fn parse_mem_available_bytes(contents: &str) -> Option<u64> {
         }
     }
 
-    if let Some(avail_kb) = mem_avail_kb {
-        return Some(avail_kb.saturating_mul(1024));
-    }
-    mem_free_kb.map(|free_kb| {
-        free_kb
-            .saturating_add(buffers_kb)
-            .saturating_add(cached_kb)
-            .saturating_mul(1024)
-    })
+    let total = mem_total_kb.map(|kb| kb.saturating_mul(1024));
+    let avail = mem_avail_kb
+        .map(|kb| kb.saturating_mul(1024))
+        .or_else(|| {
+            mem_free_kb.map(|free_kb| {
+                free_kb
+                    .saturating_add(buffers_kb)
+                    .saturating_add(cached_kb)
+                    .saturating_mul(1024)
+            })
+        });
+    (total, avail)
 }
 
-pub fn parse_margin_bytes(env_val: Option<&str>) -> u64 {
+pub fn parse_mem_available_bytes(contents: &str) -> Option<u64> {
+    parse_meminfo_fields(contents).1
+}
+
+pub fn parse_proc_meminfo(contents: &str) -> Option<(u64, u64)> {
+    let (total, avail) = parse_meminfo_fields(contents);
+    Some((total?, avail?))
+}
+
+pub fn read_system_memory() -> Option<(u64, u64)> {
+    let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_proc_meminfo(&contents)
+}
+
+pub const fn default_mem_margin_bytes_for_total(mem_total_bytes: Option<u64>) -> u64 {
+    let Some(total) = mem_total_bytes else {
+        return DEFAULT_MEM_MARGIN_BYTES;
+    };
+    let scaled_mib = (total / (1024 * 1024)).saturating_mul(18) / 100;
+    let clamped_mib = if scaled_mib < MIN_DEFAULT_MEM_MARGIN_MB {
+        MIN_DEFAULT_MEM_MARGIN_MB
+    } else if scaled_mib > DEFAULT_MEM_MARGIN_MB {
+        DEFAULT_MEM_MARGIN_MB
+    } else {
+        scaled_mib
+    };
+    clamped_mib * (1024 * 1024)
+}
+
+pub fn parse_margin_bytes_for_total(env_val: Option<&str>, mem_total_bytes: Option<u64>) -> u64 {
     env_val
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<u64>().ok())
         .map(|mb| mb.saturating_mul(1024 * 1024))
-        .unwrap_or(DEFAULT_MEM_MARGIN_BYTES)
+        .unwrap_or_else(|| default_mem_margin_bytes_for_total(mem_total_bytes))
+}
+
+pub fn parse_margin_bytes(env_val: Option<&str>) -> u64 {
+    parse_margin_bytes_for_total(env_val, None)
 }
 
 pub fn mem_margin_bytes() -> u64 {
     let env_val = std::env::var("AEGON_MEM_MARGIN_MB").ok();
-    parse_margin_bytes(env_val.as_deref())
+    parse_margin_bytes_for_total(env_val.as_deref(), read_mem_total_bytes())
 }
 
 pub fn parse_explicit_moe_cache_bytes(
@@ -154,9 +194,29 @@ pub fn read_mem_available_bytes() -> Option<u64> {
     }
 }
 
+pub fn read_mem_total_bytes() -> Option<u64> {
+    match MEM_TOTAL_OVERRIDE.load(Ordering::Acquire) {
+        OVERRIDE_NONE => {
+            let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
+            parse_meminfo_fields(&contents).0
+        }
+        OVERRIDE_MISSING => None,
+        v => Some(v),
+    }
+}
+
 #[inline]
 pub fn mem_available_override() -> Option<Option<u64>> {
     match MEM_AVAILABLE_OVERRIDE.load(Ordering::Acquire) {
+        OVERRIDE_NONE => None,
+        OVERRIDE_MISSING => Some(None),
+        v => Some(Some(v)),
+    }
+}
+
+#[inline]
+pub fn mem_total_override() -> Option<Option<u64>> {
+    match MEM_TOTAL_OVERRIDE.load(Ordering::Acquire) {
         OVERRIDE_NONE => None,
         OVERRIDE_MISSING => Some(None),
         v => Some(Some(v)),
@@ -190,6 +250,27 @@ impl ScopedMemAvailableOverride {
 impl Drop for ScopedMemAvailableOverride {
     fn drop(&mut self) {
         MEM_AVAILABLE_OVERRIDE.store(self.prev, Ordering::Release);
+    }
+}
+
+pub struct ScopedMemTotalOverride {
+    prev: u64,
+}
+
+impl ScopedMemTotalOverride {
+    pub fn new(bytes: Option<u64>) -> Self {
+        let encoded = match bytes {
+            Some(v) => v.min(OVERRIDE_MISSING - 1),
+            None => OVERRIDE_MISSING,
+        };
+        let prev = MEM_TOTAL_OVERRIDE.swap(encoded, Ordering::AcqRel);
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedMemTotalOverride {
+    fn drop(&mut self) {
+        MEM_TOTAL_OVERRIDE.store(self.prev, Ordering::Release);
     }
 }
 
@@ -305,12 +386,97 @@ Cached:         1800000 kB
     }
 
     #[test]
+    fn parse_proc_meminfo_returns_total_and_available_or_none() {
+        let sample = "\
+MemTotal:       11953766 kB
+MemFree:         1024000 kB
+MemAvailable:    3992576 kB
+Buffers:          100000 kB
+Cached:          2000000 kB
+";
+        assert_eq!(
+            parse_proc_meminfo(sample),
+            Some((11_953_766 * 1024, 3_992_576 * 1024))
+        );
+
+        let no_avail = "\
+MemTotal:       5493860 kB
+MemFree:        1000000 kB
+Buffers:         200000 kB
+Cached:         1800000 kB
+";
+        assert_eq!(
+            parse_proc_meminfo(no_avail),
+            Some((5_493_860 * 1024, 3_000_000 * 1024))
+        );
+
+        assert_eq!(parse_proc_meminfo("MemAvailable: 1024 kB\n"), None);
+        assert_eq!(parse_proc_meminfo("MemTotal: 5493860 kB\n"), None);
+        assert_eq!(parse_proc_meminfo(""), None);
+    }
+
+    #[test]
     fn parse_margin_defaults_zero_and_custom() {
         assert_eq!(parse_margin_bytes(None), 1536 * MIB);
         assert_eq!(parse_margin_bytes(Some("")), 1536 * MIB);
         assert_eq!(parse_margin_bytes(Some("bogus")), 1536 * MIB);
         assert_eq!(parse_margin_bytes(Some("0")), 0);
         assert_eq!(parse_margin_bytes(Some(" 512 ")), 512 * MIB);
+    }
+
+    #[test]
+    fn default_mem_margin_scales_by_mem_total() {
+        assert_eq!(default_mem_margin_bytes_for_total(None), 1536 * MIB);
+        assert_eq!(
+            default_mem_margin_bytes_for_total(Some(3686 * MIB)),
+            768 * MIB
+        );
+        assert_eq!(
+            default_mem_margin_bytes_for_total(Some(5_493_860 * 1024)),
+            965 * MIB
+        );
+        assert_eq!(
+            default_mem_margin_bytes_for_total(Some(7577 * MIB)),
+            1363 * MIB
+        );
+        assert_eq!(
+            default_mem_margin_bytes_for_total(Some(11_468 * MIB)),
+            1536 * MIB
+        );
+        assert_eq!(
+            default_mem_margin_bytes_for_total(Some(15 * GIB)),
+            1536 * MIB
+        );
+    }
+
+    #[test]
+    fn parse_margin_bytes_for_total_prefers_env_override() {
+        let s21_fe = Some(5_493_860 * 1024);
+        assert_eq!(parse_margin_bytes_for_total(None, s21_fe), 965 * MIB);
+        assert_eq!(parse_margin_bytes_for_total(Some(""), s21_fe), 965 * MIB);
+        assert_eq!(
+            parse_margin_bytes_for_total(Some("bogus"), s21_fe),
+            965 * MIB
+        );
+        assert_eq!(parse_margin_bytes_for_total(Some("0"), s21_fe), 0);
+        assert_eq!(
+            parse_margin_bytes_for_total(Some("512"), s21_fe),
+            512 * MIB
+        );
+        assert_eq!(
+            parse_margin_bytes_for_total(Some("2048"), s21_fe),
+            2048 * MIB
+        );
+    }
+
+    #[test]
+    fn check_pinned_memory_scales_for_6gb_phone_overrides() {
+        let _tot = ScopedMemTotalOverride::new(Some(5_493_860 * 1024));
+        let _avail = ScopedMemAvailableOverride::new(Some(2 * GIB));
+        assert_eq!(read_mem_total_bytes(), Some(5_493_860 * 1024));
+        assert_eq!(mem_margin_bytes(), 965 * MIB);
+        assert!(check_pinned_memory(GIB, Some("try --backend cpu")).is_ok());
+        assert!(check_pinned_memory(2 * GIB, Some("try --backend cpu")).is_err());
     }
 
     #[test]

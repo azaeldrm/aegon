@@ -428,6 +428,22 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
         "[synth] GPU Q8 vs CPU Q8: base_logits cos={cos_gpu_cpu:.6} (gpu_nan={gpu_nan} cpu_nan={cpu_nan} gpu0={:?} cpu0={:?}), conf_max_err={max_conf_err:.5}, gpu_toks={:?}, cpu_toks={:?}",
         &det_dev.base_logits[..4], &det_cpu.base_logits[..4], det_dev.tokens, det_cpu.tokens
     );
+    let w1_t = &tensors[3].2;
+    let w2_t = &tensors[4].2;
+    let mut cpu_step0_scores = vec![0.0f32; vocab];
+    for v in 0..vocab {
+        let mut md = 0.0f32;
+        for r in 0..rank {
+            md += w1_t[42 * rank + r] * w2_t[v * rank + r];
+        }
+        cpu_step0_scores[v] = det_dev.base_logits[v] + md;
+    }
+    let exp_tok0 = argmax_slice(&cpu_step0_scores);
+    assert_eq!(
+        det_dev.tokens[0], exp_tok0,
+        "step0 Markov argmax mismatch: gpu={} expected={exp_tok0}",
+        det_dev.tokens[0]
+    );
     assert!(cos_gpu_cpu > 0.995, "GPU Q8 vs CPU Q8 base_logits cos={cos_gpu_cpu}");
     assert!(max_conf_err < 0.05, "GPU Q8 vs CPU Q8 conf_max_err={max_conf_err}");
 
