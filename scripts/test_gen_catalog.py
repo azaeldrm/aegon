@@ -80,7 +80,7 @@ class Schema(CatalogTest):
             ("archId", 5, "supportsLoops: must be true exactly"),
             ("supportsLoops", True, "supportsLoops: must be true exactly"),
             ("tier", "XL", "tier: must be one of"),
-            ("quant", "q3_m", "-<quant>.aegon"),
+            ("quant", "q5", "-<quant>.aegon"),
             ("family", "llama", "family: must be one of"),
             ("published", 1, "must be true or false"),
             ("hasVision", "yes", "must be true or false"),
@@ -165,7 +165,7 @@ class PublishScript(CatalogTest):
             ("lfm3-1.7b", "vulkanOnly", True),
             ("lfm3-1.7b", "isMoE", True),
             ("granite-4.2-8b", "vulkanOnly", False),
-            ("qwen4-35b-a3b", "isMoE", False),
+            ("granite-4.2-8b", "isMoE", True),
         )
         for model_id, field, value in cases:
             with self.subTest(model=model_id, field=field):
@@ -179,7 +179,7 @@ class PublishScript(CatalogTest):
 
     def test_model_sets_must_match(self):
         self.data["models"].pop()
-        self.assertProblem("missing minicpm5-15b-a2.5b")
+        self.assertProblem("missing granite-4.2-8b")
         self.data = copy.deepcopy(CATALOG)
         find(self.data, "lfm3-1.7b")["id"] = "lfm3-2b"
         self.assertProblem("lfm3-2b is not in scripts/publish-hf.py")

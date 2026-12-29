@@ -40,8 +40,8 @@ class ModelStoreTest {
     File(modelsDir, "gemma-4-E2B-it-Q4_K_M.gguf").writeBytes(ByteArray(1024))
     File(modelsDir, "Qwen3.5-2B-mmproj-F16.gguf").writeBytes(ByteArray(512))
     File(modelsDir, "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf").writeBytes(ByteArray(1000))
-    File(modelsDir, "Qwen3.5-2B-q3_m.aegon.part").writeBytes(ByteArray(256))
-    File(modelsDir, "Qwen3.5-2B-q3_m.aegon.part.meta").writeText("url=https://example.com/a.aegon\n")
+    File(modelsDir, "Qwen3.5-2B-q4.aegon.part").writeBytes(ByteArray(256))
+    File(modelsDir, "Qwen3.5-2B-q4.aegon.part.meta").writeText("url=https://example.com/a.aegon\n")
     File(modelsDir, ".hidden.aegon").writeBytes(ByteArray(100))
     File(modelsDir, "notes.txt").writeText("ignore me")
 
@@ -65,7 +65,7 @@ class ModelStoreTest {
 
   @Test
   fun adoptsExternalAegonModelsOnlyIgnoringGgufAndParts() {
-    val extRootModel = File(externalDir, "Qwen3.5-2B-q3_m.aegon").apply { writeBytes(ByteArray(300)) }
+    val extRootModel = File(externalDir, "Qwen3.5-2B-q4.aegon").apply { writeBytes(ByteArray(300)) }
     val extSubDir = File(externalDir, "models").apply { mkdirs() }
     val extSubModel = File(extSubDir, "custom-q4.aegon").apply { writeBytes(ByteArray(400)) }
     val extGguf = File(extSubDir, "legacy-Q4_K_M.gguf").apply { writeBytes(ByteArray(200)) }
@@ -80,21 +80,21 @@ class ModelStoreTest {
     assertTrue("External .part file must remain untouched", extPart.exists())
 
     val installed = store.listInstalled()
-    assertEquals(listOf("custom-q4.aegon", "Qwen3.5-2B-q3_m.aegon"), installed.map { it.fileName })
+    assertEquals(listOf("custom-q4.aegon", "Qwen3.5-2B-q4.aegon"), installed.map { it.fileName })
   }
 
   @Test
   fun dedupesImportTargetNamesWithoutOverwritingExistingModels() {
-    val first = store.uniqueTargetFile("Qwen3.5-2B-q3_m.aegon")
-    assertEquals("Qwen3.5-2B-q3_m.aegon", first.name)
+    val first = store.uniqueTargetFile("Qwen3.5-2B-q4.aegon")
+    assertEquals("Qwen3.5-2B-q4.aegon", first.name)
     first.writeBytes(ByteArray(10))
 
-    val second = store.uniqueTargetFile("Qwen3.5-2B-q3_m.aegon")
-    assertEquals("Qwen3.5-2B-q3_m-2.aegon", second.name)
+    val second = store.uniqueTargetFile("Qwen3.5-2B-q4.aegon")
+    assertEquals("Qwen3.5-2B-q4-2.aegon", second.name)
     second.writeBytes(ByteArray(10))
 
-    val third = store.uniqueTargetFile("Qwen3.5-2B-q3_m.aegon")
-    assertEquals("Qwen3.5-2B-q3_m-3.aegon", third.name)
+    val third = store.uniqueTargetFile("Qwen3.5-2B-q4.aegon")
+    assertEquals("Qwen3.5-2B-q4-3.aegon", third.name)
   }
 
   @Test
@@ -130,28 +130,28 @@ class ModelStoreTest {
   @Test
   fun flagsGranite8BAsVulkanOnly() {
     File(modelsDir, "granite-4.2-8b-q4.aegon").writeBytes(ByteArray(512))
-    File(modelsDir, "Qwen3.5-2B-q3_m.aegon").writeBytes(ByteArray(512))
+    File(modelsDir, "Qwen3.5-2B-q4.aegon").writeBytes(ByteArray(512))
 
     val byName = store.listInstalled().associateBy { it.fileName }
     val granite8b = requireNotNull(byName["granite-4.2-8b-q4.aegon"])
     assertTrue(granite8b.vulkanOnly)
     assertEquals(ModelCatalog.GRANITE_42_8B.id, granite8b.presetId)
 
-    val qwen2b = requireNotNull(byName["Qwen3.5-2B-q3_m.aegon"])
+    val qwen2b = requireNotNull(byName["Qwen3.5-2B-q4.aegon"])
     assertFalse(qwen2b.vulkanOnly)
   }
 
   @Test
   fun deletingAegonRemovesOnlyThatModelsDrafterAndDraftersNeverAppearInListsOrAdoption() {
-    val modelA = File(modelsDir, "Qwen3.5-2B-q3_m.aegon").apply { writeBytes(ByteArray(512)) }
-    val modelB = File(modelsDir, "Qwen3.5-2B-q3_m-2.aegon").apply { writeBytes(ByteArray(512)) }
+    val modelA = File(modelsDir, "Qwen3.5-2B-q4.aegon").apply { writeBytes(ByteArray(512)) }
+    val modelB = File(modelsDir, "Qwen3.5-2B-q4-2.aegon").apply { writeBytes(ByteArray(512)) }
 
-    val drafterA = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m").apply { mkdirs() }
+    val drafterA = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q4").apply { mkdirs() }
     File(drafterA, DrafterStorage.CONFIG_FILE_NAME).writeText("{}")
     File(drafterA, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(128))
     DrafterStorage.writeCompleteMarker(drafterA)
 
-    val drafterB = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m-2").apply { mkdirs() }
+    val drafterB = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q4-2").apply { mkdirs() }
     File(drafterB, DrafterStorage.CONFIG_FILE_NAME).writeText("{}")
     File(drafterB, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(128))
     DrafterStorage.writeCompleteMarker(drafterB)
@@ -174,15 +174,15 @@ class ModelStoreTest {
 
   @Test
   fun moveDrafterForRenamedModelMovesCompleteDrafterAtomically() {
-    val fromModel = File(modelsDir, "Qwen3.5-2B-q3_m-2.aegon").apply { writeBytes(ByteArray(64)) }
-    val toModel = File(modelsDir, "Qwen3.5-2B-q3_m.aegon")
+    val fromModel = File(modelsDir, "Qwen3.5-2B-q4-2.aegon").apply { writeBytes(ByteArray(64)) }
+    val toModel = File(modelsDir, "Qwen3.5-2B-q4.aegon")
 
-    val fromDir = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m-2").apply { mkdirs() }
+    val fromDir = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q4-2").apply { mkdirs() }
     File(fromDir, DrafterStorage.CONFIG_FILE_NAME).writeText("new-cfg")
     File(fromDir, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(32) { 7 })
     DrafterStorage.writeCompleteMarker(fromDir)
 
-    val oldToDir = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m").apply { mkdirs() }
+    val oldToDir = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q4").apply { mkdirs() }
     File(oldToDir, DrafterStorage.CONFIG_FILE_NAME).writeText("old-cfg")
 
     DrafterStorage.moveDrafterForRenamedModel(fromModel, toModel)
@@ -193,12 +193,12 @@ class ModelStoreTest {
 
   @Test
   fun adoptingExternalAegonDeletesOrphanedDrafterOfSameName() {
-    val staleDrafter = File(DrafterStorage.draftersRoot(modelsDir), "custom-q3_m").apply { mkdirs() }
+    val staleDrafter = File(DrafterStorage.draftersRoot(modelsDir), "custom-q4").apply { mkdirs() }
     File(staleDrafter, DrafterStorage.CONFIG_FILE_NAME).writeText("{}")
     File(staleDrafter, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(32))
     DrafterStorage.writeCompleteMarker(staleDrafter)
 
-    val externalAegon = File(externalDir, "custom-q3_m.aegon").apply { writeBytes(ByteArray(256)) }
+    val externalAegon = File(externalDir, "custom-q4.aegon").apply { writeBytes(ByteArray(256)) }
     val res = store.adoptExternalModels()
     assertEquals(1, res.adoptedFiles.size)
     assertFalse(externalAegon.exists())

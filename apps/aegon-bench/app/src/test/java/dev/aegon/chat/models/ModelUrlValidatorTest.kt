@@ -14,11 +14,11 @@ class ModelUrlValidatorTest {
   @Test
   fun acceptsHttpsAegonUrlsIgnoringQueryStringAndFragment() {
     val aegon = ModelUrlValidator.validate(
-      "https://huggingface.co/AegonInfer/gemma-4-E2B-it-aegon/resolve/main/gemma-4-E2B-it-q3_m.AEGON?download=true#top",
+      "https://huggingface.co/AegonInfer/gemma-4-E2B-it-aegon/resolve/main/gemma-4-E2B-it-q4.AEGON?download=true#top",
     )
     assertTrue("Expected Valid, got $aegon", aegon is UrlValidationResult.Valid)
     aegon as UrlValidationResult.Valid
-    assertEquals("gemma-4-E2B-it-q3_m.AEGON", aegon.fileName)
+    assertEquals("gemma-4-E2B-it-q4.AEGON", aegon.fileName)
     assertEquals(ModelFormat.AEGON, aegon.format)
 
     val resolved = ModelUrlValidator.resolveDownloadSpec(
@@ -60,7 +60,7 @@ class ModelUrlValidatorTest {
 
   @Test
   fun localFileValidationAcceptsAegonAndRejectsGgufWithClearMessage() {
-    assertNull(ModelUrlValidator.validateLocalFileName("Qwen3.5-2B-q3_m.aegon"))
+    assertNull(ModelUrlValidator.validateLocalFileName("Qwen3.5-2B-q4.aegon"))
     assertNull(ModelUrlValidator.validateLocalFileName("CUSTOM.AEGON"))
     assertEquals(
       ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE,
@@ -193,7 +193,7 @@ class ModelUrlValidatorTest {
       ModelCatalog.GEMMA_4_E4B,
     )) {
       assertEquals(setOf(PackProfile.Q4), preset.artifacts.keys)
-      assertEquals(PackProfile.Q4, preset.resolveProfile(PackProfile.Q3_M))
+      assertEquals(PackProfile.Q4, preset.resolveProfile(PackProfile.Q4))
       assertTrue("${preset.id} must have embedded vision", preset.hasEmbeddedVision)
       assertTrue("${preset.id} supportsVision", preset.supportsVision)
       assertNotNull("${preset.id} must have drafter", preset.drafter)
@@ -206,7 +206,7 @@ class ModelUrlValidatorTest {
       ModelCatalog.GRANITE_42_8B,
     )) {
       assertEquals(setOf(PackProfile.Q4), preset.artifacts.keys)
-      assertEquals(PackProfile.Q4, preset.resolveProfile(PackProfile.Q3_M))
+      assertEquals(PackProfile.Q4, preset.resolveProfile(PackProfile.Q4))
       assertFalse(preset.supportsVision)
       if (preset.id == ModelCatalog.LFM3_1_7B.id) {
         val drafter = requireNotNull(preset.drafter)
@@ -259,10 +259,10 @@ class ModelUrlValidatorTest {
     assertEquals(1, ModelCatalog.presets.count { it.vulkanOnly })
 
     val custom = ModelUrlValidator.resolveDownloadSpec(
-      "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q3_m.aegon?sig=1",
+      "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q4.aegon?sig=1",
     )
     assertNotNull(custom)
-    assertEquals("custom-q3_m.aegon", custom!!.fileName)
+    assertEquals("custom-q4.aegon", custom!!.fileName)
     assertNull(custom.expectedBytes)
     assertNull(custom.expectedSha256)
     assertNull(custom.drafter)

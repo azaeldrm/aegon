@@ -777,7 +777,7 @@ internal fun ProfileSheetContent(selected: PackProfile, onSelect: (PackProfile) 
       }
     }
     Text(
-      "Used for the next model you get. Catalog models that only ship q4 download q4 directly. Models already on this device do not change.",
+      "Used for the next model you get. Models already on this device do not change.",
       style = AegonType.caption,
       color = Aegon.colors.textMuted,
       modifier = Modifier.padding(top = 6.dp),

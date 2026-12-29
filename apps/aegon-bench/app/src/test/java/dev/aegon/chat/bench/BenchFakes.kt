@@ -30,9 +30,9 @@ internal object BenchFakes {
   fun run(id: Long, complete: Boolean = true, vararg results: Pair<BenchProcessor, BenchResult>) = BenchRun(
     id = id,
     startedAtMs = id,
-    modelId = "gemma-4-E2B-it-q3_m.aegon",
+    modelId = "gemma-4-E2B-it-q4.aegon",
     modelName = "gemma-4-e2b",
-    profile = "q3_m",
+    profile = "q4",
     entries = results.map { (p, r) -> BenchEntry(p, r) },
     complete = complete,
   )

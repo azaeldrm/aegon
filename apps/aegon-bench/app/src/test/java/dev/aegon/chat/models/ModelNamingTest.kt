@@ -7,8 +7,8 @@ import org.junit.Test
 class ModelNamingTest {
   @Test
   fun shortNamesDropExtensionAndQuantization() {
-    assertEquals("gemma-4-e2b", ModelNaming.shortNameForFile("gemma-4-E2B-it-q3_m.aegon"))
-    assertEquals("qwen3.5-2b", ModelNaming.shortNameForFile("Qwen3.5-2B-q3_m.aegon"))
+    assertEquals("gemma-4-e2b", ModelNaming.shortNameForFile("gemma-4-E2B-it-q4.aegon"))
+    assertEquals("qwen3.5-2b", ModelNaming.shortNameForFile("Qwen3.5-2B-q4.aegon"))
     assertEquals("qwen4-35b-a3b", ModelNaming.shortNameForFile("Qwen4-35B-A3B-Q2_G32.aegon"))
     assertEquals("my-finetune", ModelNaming.shortNameForFile("/data/My_Finetune.aegon"))
   }
@@ -24,8 +24,8 @@ class ModelNamingTest {
   @Test
   fun messagesCleanAegonPathsAndPreserveGgufRejectionMessage() {
     assertEquals(
-      "Model file not found: gemma-4-e2b · q3_m",
-      UserText.plain("Model file not found: /data/user/0/dev.aegoninfer.bench/files/models/gemma-4-E2B-it-q3_m.aegon"),
+      "Model file not found: gemma-4-e2b · q4",
+      UserText.plain("Model file not found: /data/user/0/dev.aegoninfer.bench/files/models/gemma-4-E2B-it-q4.aegon"),
     )
     assertEquals("Failed to map model weights", UserText.plain("Failed to map model weights"))
     assertEquals(

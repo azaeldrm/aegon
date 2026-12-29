@@ -6,12 +6,6 @@ enum class PackProfile(
   val displayLabel: String,
   val description: String,
 ) {
-  Q3_M(
-    nativeCode = AegonNative.PACK_PROFILE_Q3_M,
-    tag = "q3_m",
-    displayLabel = "q3_m",
-    description = "Smaller (3-bit mixed)",
-  ),
   Q4(
     nativeCode = AegonNative.PACK_PROFILE_Q4,
     tag = "q4",

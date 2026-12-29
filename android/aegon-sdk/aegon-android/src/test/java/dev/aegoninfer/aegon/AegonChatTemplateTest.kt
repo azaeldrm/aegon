@@ -192,7 +192,7 @@ class AegonChatTemplateTest {
     fun detectMatchesAllFamilies() {
         assertEquals(AegonChatTemplate.GEMMA4, AegonChatTemplate.detect("gemma-4-E2B-it-q4.aegon"))
         assertEquals(AegonChatTemplate.GEMMA4, AegonChatTemplate.detect("/models/Gemma-4-E4B.aegon"))
-        assertEquals(AegonChatTemplate.QWEN4, AegonChatTemplate.detect("Qwen4-35B-A3B-q2_m.aegon"))
+        assertEquals(AegonChatTemplate.QWEN4, AegonChatTemplate.detect("Qwen4-35B-A3B-q4.aegon"))
         assertEquals(AegonChatTemplate.QWEN4, AegonChatTemplate.detect("qwen-4-moe.gguf"))
         assertEquals(AegonChatTemplate.QWEN4, AegonChatTemplate.detect("qwen_4_test.gguf"))
         assertEquals(AegonChatTemplate.QWEN35, AegonChatTemplate.detect("Qwen3.5-2B-q4.aegon"))

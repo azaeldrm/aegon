@@ -47,11 +47,11 @@ class AegonHeaderReaderTest {
   @Test
   fun detectsVisionKeyInAegonConfigJsonRegardlessOfFileName() {
     val withVision = writeAegonFile(
-      File(tempFolder.root, "plain-name-q3_m.aegon"),
+      File(tempFolder.root, "plain-name-q4.aegon"),
       """{"arch":"gemma4","hidden_size":1536,"vision":{"projector":"gemma4v","max_tokens":280}}""",
     )
     val withoutVision = writeAegonFile(
-      File(tempFolder.root, "gemma-4-E2B-vision-fake-q3_m.aegon"),
+      File(tempFolder.root, "gemma-4-E2B-vision-fake-q4.aegon"),
       """{"arch":"gemma4","hidden_size":1536,"notes":"no \"vision\" field here"}""",
     )
     val nullVision = writeAegonFile(
@@ -105,11 +105,11 @@ class AegonHeaderReaderTest {
   fun modelStorePopulatesHasVisionFromHeaderAndIgnoresMmprojSidecars() {
     val modelsDir = tempFolder.newFolder("models")
     writeAegonFile(
-      File(modelsDir, "gemma-4-E2B-it-q3_m.aegon"),
+      File(modelsDir, "gemma-4-E2B-it-q4.aegon"),
       """{"hidden_size":1536,"vision":{"projector":"gemma4v"}}""",
     )
     writeAegonFile(
-      File(modelsDir, "Qwen3.5-2B-q3_m.aegon"),
+      File(modelsDir, "Qwen3.5-2B-q4.aegon"),
       """{"hidden_size":2048}""",
     )
     File(modelsDir, "gemma-4-E2B-it-mmproj-F16.gguf").writeBytes(ByteArray(512))
@@ -117,8 +117,8 @@ class AegonHeaderReaderTest {
     val store = ModelStore(modelsDir)
     val installed = store.listInstalled().associateBy { it.fileName }
     assertEquals(2, installed.size)
-    assertTrue(installed["gemma-4-E2B-it-q3_m.aegon"]!!.hasVision)
-    assertFalse(installed["Qwen3.5-2B-q3_m.aegon"]!!.hasVision)
+    assertTrue(installed["gemma-4-E2B-it-q4.aegon"]!!.hasVision)
+    assertFalse(installed["Qwen3.5-2B-q4.aegon"]!!.hasVision)
   }
 
   @Test

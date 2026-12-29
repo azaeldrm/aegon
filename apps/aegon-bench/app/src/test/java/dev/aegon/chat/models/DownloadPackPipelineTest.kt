@@ -82,8 +82,8 @@ class DownloadPackPipelineTest {
       format = DrafterFormat.QWEN_MTP,
     )
     val spec = DownloadSpec(
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q3_m.aegon",
-      fileName = "Qwen3.5-2B-q3_m.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q4.aegon",
+      fileName = "Qwen3.5-2B-q4.aegon",
       expectedBytes = aegonBytes.size.toLong(),
       expectedSha256 = sha256Hex(aegonBytes),
       drafter = drafter,
@@ -120,14 +120,14 @@ class DownloadPackPipelineTest {
     assertTrue("Expected Installed, got $result", result is PipelineResult.Installed)
     val installed = result as PipelineResult.Installed
     assertEquals(ModelFormat.AEGON, installed.format)
-    assertEquals("Qwen3.5-2B-q3_m.aegon", installed.modelFile.name)
+    assertEquals("Qwen3.5-2B-q4.aegon", installed.modelFile.name)
     assertEquals(aegonBytes.size.toLong(), installed.modelFile.length())
     assertTrue(PipelineStage.DOWNLOADING in stages)
     assertTrue(PipelineStage.VERIFYING in stages)
 
     val promotedDrafter = DrafterStorage.resolveCompleteDrafterDir(installed.modelFile)
-    assertNotNull("Drafter must be promoted to .drafters/Qwen3.5-2B-q3_m/", promotedDrafter)
-    assertEquals("Qwen3.5-2B-q3_m", promotedDrafter!!.name)
+    assertNotNull("Drafter must be promoted to .drafters/Qwen3.5-2B-q4/", promotedDrafter)
+    assertEquals("Qwen3.5-2B-q4", promotedDrafter!!.name)
     assertFalse("Staging dir should be moved away", DrafterStorage.stagingDir(modelsDir, drafter.id).exists())
   }
 
@@ -226,8 +226,8 @@ class DownloadPackPipelineTest {
     val aegonBytes = ByteArray(300_000) { it.toByte() }
     val drafter = fakeDrafterSpec(id = "cancel-drafter", configBytes = 1_000L, weightsBytes = 9_000L)
     val spec = DownloadSpec(
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q3_m.aegon",
-      fileName = "Qwen3.5-2B-q3_m.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q4.aegon",
+      fileName = "Qwen3.5-2B-q4.aegon",
       expectedBytes = aegonBytes.size.toLong(),
       expectedSha256 = sha256Hex(aegonBytes),
       drafter = drafter,
@@ -261,43 +261,52 @@ class DownloadPackPipelineTest {
   }
 
   @Test
-  fun sharedDrafterStagingSurvivesCancelOfOneProfileArtifact() = runTest {
+  fun sharedDrafterStagingSurvivesCancelOfOneSharingPreset() = runTest {
     val modelsDir = tempFolder.newFolder("shared_drafter_cancel")
     val drafter = fakeDrafterSpec(id = "shared-drafter", configBytes = 1_000L, weightsBytes = 9_000L)
-    val q3mArt = PrebuiltArtifact(
-      profile = dev.aegon.chat.engine.PackProfile.Q3_M,
-      fileName = "Qwen3.5-2B-q3_m.aegon",
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q3_m.aegon",
+    val firstArt = PrebuiltArtifact(
+      profile = dev.aegon.chat.engine.PackProfile.Q4,
+      fileName = "Qwen3.5-2B-a-q4.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-a-q4.aegon",
       sizeBytes = 40_000L,
       sha256 = "c".repeat(64),
     )
-    val q4Art = PrebuiltArtifact(
+    val secondArt = PrebuiltArtifact(
       profile = dev.aegon.chat.engine.PackProfile.Q4,
-      fileName = "Qwen3.5-2B-q4.aegon",
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q4.aegon",
+      fileName = "Qwen3.5-2B-b-q4.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-b-q4.aegon",
       sizeBytes = 45_000L,
       sha256 = "d".repeat(64),
     )
-    val preset = ModelPreset(
-      id = "qwen35-2b-test",
+    val firstPreset = ModelPreset(
+      id = "qwen35-2b-test-a",
       displayName = "Qwen3.5-2B",
       family = dev.aegon.chat.chat.ChatTemplateFamily.QWEN35,
-      quant = "q3_m",
-      fileName = q3mArt.fileName,
-      url = q3mArt.url,
-      sizeBytes = q3mArt.sizeBytes,
-      sha256 = q3mArt.sha256,
+      quant = "q4",
+      fileName = firstArt.fileName,
+      url = firstArt.url,
+      sizeBytes = firstArt.sizeBytes,
+      sha256 = firstArt.sha256,
       drafter = drafter,
-      artifacts = mapOf(
-        dev.aegon.chat.engine.PackProfile.Q3_M to q3mArt,
-        dev.aegon.chat.engine.PackProfile.Q4 to q4Art,
-      ),
+      artifacts = mapOf(dev.aegon.chat.engine.PackProfile.Q4 to firstArt),
     )
-    val q3mSpec = preset.toDownloadSpec(dev.aegon.chat.engine.PackProfile.Q3_M)
-    val q4Spec = preset.toDownloadSpec(dev.aegon.chat.engine.PackProfile.Q4)
+    val secondPreset = ModelPreset(
+      id = "qwen35-2b-test-b",
+      displayName = "Qwen3.5-2B",
+      family = dev.aegon.chat.chat.ChatTemplateFamily.QWEN35,
+      quant = "q4",
+      fileName = secondArt.fileName,
+      url = secondArt.url,
+      sizeBytes = secondArt.sizeBytes,
+      sha256 = secondArt.sha256,
+      drafter = drafter,
+      artifacts = mapOf(dev.aegon.chat.engine.PackProfile.Q4 to secondArt),
+    )
+    val firstSpec = firstPreset.toDownloadSpec(dev.aegon.chat.engine.PackProfile.Q4)
+    val secondSpec = secondPreset.toDownloadSpec(dev.aegon.chat.engine.PackProfile.Q4)
 
     val stage = populateCompleteStaging(modelsDir, drafter)
-    File(modelsDir, "${q4Spec.fileName}${ModelDownloader.PART_SUFFIX}").writeBytes(ByteArray(32))
+    File(modelsDir, "${secondSpec.fileName}${ModelDownloader.PART_SUFFIX}").writeBytes(ByteArray(32))
 
     val control = PipelineControl()
     val pipeline = DownloadPackPipeline(
@@ -309,15 +318,15 @@ class DownloadPackPipelineTest {
       },
       freeSpaceProvider = { 50_000_000L },
       headroomBytes = 1_000L,
-      catalog = listOf(preset),
+      catalog = listOf(firstPreset, secondPreset),
       drafterRunner = DrafterDownloadRunner { dSpec, _, _ ->
         DrafterDownloadResult.Success(stage, dSpec.expectedBytes)
       },
     )
 
-    val cancelRes = pipeline.runDownload(q3mSpec, control)
+    val cancelRes = pipeline.runDownload(firstSpec, control)
     assertEquals(PipelineResult.Cancelled, cancelRes)
-    assertTrue("Shared staging must survive while sibling q4 .part exists", DrafterStorage.isCompleteStagingDir(stage, drafter))
+    assertTrue("Shared staging must survive while sibling .part exists", DrafterStorage.isCompleteStagingDir(stage, drafter))
   }
 
   @Test
@@ -326,8 +335,8 @@ class DownloadPackPipelineTest {
     val drafter = fakeDrafterSpec(id = "nonfatal-drafter", configBytes = 2_000L, weightsBytes = 18_000L)
     val aegonBytes = ByteArray(100_000) { 2 }
     val spec = DownloadSpec(
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q3_m.aegon",
-      fileName = "Qwen3.5-2B-q3_m.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q4.aegon",
+      fileName = "Qwen3.5-2B-q4.aegon",
       expectedBytes = aegonBytes.size.toLong(),
       expectedSha256 = sha256Hex(aegonBytes),
       drafter = drafter,
@@ -434,8 +443,8 @@ class DownloadPackPipelineTest {
     val aegonBytes = ByteArray(100_000) { 1 }
     val drafter = fakeDrafterSpec(id = "space-drafter", configBytes = 5_000L, weightsBytes = 15_000L)
     val spec = DownloadSpec(
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q3_m.aegon",
-      fileName = "Qwen3.5-2B-q3_m.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q4.aegon",
+      fileName = "Qwen3.5-2B-q4.aegon",
       expectedBytes = aegonBytes.size.toLong(),
       expectedSha256 = sha256Hex(aegonBytes),
       drafter = drafter,
@@ -486,8 +495,8 @@ class DownloadPackPipelineTest {
     val aegonBytes = ByteArray(400_000) { (it * 7).toByte() }
     val drafter = fakeDrafterSpec(id = "resume-drafter", configBytes = 2_000L, weightsBytes = 18_000L)
     val spec = DownloadSpec(
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q3_m.aegon",
-      fileName = "Qwen3.5-2B-q3_m.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q4.aegon",
+      fileName = "Qwen3.5-2B-q4.aegon",
       expectedBytes = aegonBytes.size.toLong(),
       expectedSha256 = sha256Hex(aegonBytes),
       drafter = drafter,

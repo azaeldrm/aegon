@@ -99,12 +99,12 @@ class ChatTemplateTest {
   @Test
   fun detectsFamilyFromModelPathMatchingTypeScriptContract() {
     assertEquals(ChatTemplateFamily.GEMMA4, ChatTemplate.detect("gemma-4-E2B-it-Q4_K_M.gguf"))
-    assertEquals(ChatTemplateFamily.GEMMA4, ChatTemplate.detect("/data/models/Gemma-4-E4B-q3_m.aegon"))
+    assertEquals(ChatTemplateFamily.GEMMA4, ChatTemplate.detect("/data/models/Gemma-4-E4B-q4.aegon"))
     assertEquals(ChatTemplateFamily.QWEN4, ChatTemplate.detect("Qwen4-35B-A3B-Q2_G32.aegon"))
     assertEquals(ChatTemplateFamily.QWEN4, ChatTemplate.detect("qwen-4-moe.gguf"))
     assertEquals(ChatTemplateFamily.QWEN4, ChatTemplate.detect("qwen_4_test.gguf"))
     assertEquals(ChatTemplateFamily.QWEN35, ChatTemplate.detect("Qwen3.5-2B-Q4_K_M.gguf"))
-    assertEquals(ChatTemplateFamily.QWEN35, ChatTemplate.detect("qwen3_5-4b-q3_m.aegon"))
+    assertEquals(ChatTemplateFamily.QWEN35, ChatTemplate.detect("qwen3_5-4b-q4.aegon"))
     assertEquals(ChatTemplateFamily.QWEN35, ChatTemplate.detect("Qwen2.5-3B-Instruct.gguf"))
     assertEquals(ChatTemplateFamily.LFM3, ChatTemplate.detect("LFM3-1.7B-q4.aegon"))
     assertEquals(ChatTemplateFamily.MINICPM5, ChatTemplate.detect("MiniCPM5-2B-q4.aegon"))
@@ -225,7 +225,7 @@ class ChatTemplateTest {
     val messages = listOf(ChatMessage(ChatRole.USER, "Ping"))
     val formatted = ChatTemplate.format(
       messages,
-      modelPath = "/files/models/gemma-4-E2B-it-q3_m.aegon",
+      modelPath = "/files/models/gemma-4-E2B-it-q4.aegon",
     )
     assertEquals("<|turn>user\nPing<turn|>\n<|turn>model\n", formatted)
   }

@@ -34,7 +34,7 @@ class BenchControllerTest {
   @get:Rule
   val folder = TemporaryFolder()
 
-  private val model = BenchModel("m.aegon", "/models/m.aegon", "Gemma 4 E2B", "q3_m", 1L)
+  private val model = BenchModel("m.aegon", "/models/m.aegon", "Gemma 4 E2B", "q4", 1L)
   private val three = BenchProcessor.entries.toSet()
 
   private inner class Setup(

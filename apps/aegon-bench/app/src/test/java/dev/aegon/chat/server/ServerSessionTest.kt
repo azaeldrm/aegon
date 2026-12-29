@@ -341,7 +341,7 @@ class ServerSessionTest {
   }
 
   private fun model(
-    id: String = "Qwen3.5-2B-q3_m.aegon",
+    id: String = "Qwen3.5-2B-q4.aegon",
     family: ChatTemplateFamily = ChatTemplateFamily.QWEN35,
     vulkanOnly: Boolean = false,
   ): InstalledModel = InstalledModel(
@@ -351,7 +351,7 @@ class ServerSessionTest {
     format = ModelFormat.AEGON,
     sizeBytes = 1_500_000_000L,
     familyLabel = id.removeSuffix(".aegon"),
-    quantTag = "q3_m",
+    quantTag = "q4",
     templateFamily = family,
     vulkanOnly = vulkanOnly,
   )
@@ -796,7 +796,7 @@ class ServerSessionTest {
   fun modelResolutionMatchingSwapErrorsAndSettingsUnchanged() = runTest {
     val engine = StrictFakeChatEngine()
     val gate = EngineGate()
-    val modelA = model("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35)
+    val modelA = model("Qwen3.5-2B-q4.aegon", ChatTemplateFamily.QWEN35)
     val modelB = model("granite-4.2-8B-q4.aegon", ChatTemplateFamily.GRANITE4, vulkanOnly = true)
     var activeModelRef: InstalledModel? = modelA
     var installedList = listOf(modelA, modelB)
@@ -1097,7 +1097,7 @@ class ServerSessionTest {
   @Test
   fun aegonEnginePropagatesNativeStatusCodeMinus6ToServerSession() = runTest {
     val cacheDir = tempFolder.newFolder("vk_cache")
-    val modelFile = File(tempFolder.newFolder("models"), "Qwen3.5-2B-q3_m.aegon").apply {
+    val modelFile = File(tempFolder.newFolder("models"), "Qwen3.5-2B-q4.aegon").apply {
       writeBytes(ByteArray(32))
     }
     val bridge = object : AegonNativeBridge {
@@ -1175,7 +1175,7 @@ class ServerSessionTest {
         format = ModelFormat.AEGON,
         sizeBytes = 32L,
         familyLabel = "Qwen3.5 2B",
-        quantTag = "q3_m",
+        quantTag = "q4",
         templateFamily = ChatTemplateFamily.QWEN35,
       )
       val session = newSession(
@@ -1259,7 +1259,7 @@ class ServerSessionTest {
     )
 
     val cacheDir = tempFolder.newFolder("vk_cache_sampling")
-    val modelFile = File(tempFolder.newFolder("models_sampling"), "Qwen3.5-2B-q3_m.aegon").apply {
+    val modelFile = File(tempFolder.newFolder("models_sampling"), "Qwen3.5-2B-q4.aegon").apply {
       writeBytes(ByteArray(32))
     }
 
@@ -1364,7 +1364,7 @@ class ServerSessionTest {
         format = ModelFormat.AEGON,
         sizeBytes = 32L,
         familyLabel = "Qwen3.5 2B",
-        quantTag = "q3_m",
+        quantTag = "q4",
         templateFamily = ChatTemplateFamily.QWEN35,
       )
       val session = newSession(

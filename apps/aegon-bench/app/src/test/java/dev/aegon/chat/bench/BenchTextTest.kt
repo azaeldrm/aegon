@@ -54,7 +54,7 @@ class BenchTextTest {
     val text = BenchText.copy(run, BenchProcessor.HEXAGON, m, "Galaxy S24 Ultra · 12 GB", "Today 21:04")
     assertEquals(
       """
-      gemma-4-e2b · q3_m on HEXAGON
+      gemma-4-e2b · q4 on HEXAGON
       Prefill: 420.4 tok/s (512 tokens)
       Decode: 19.07 tok/s (128 tokens)
       Load: 0.91 s

@@ -54,7 +54,7 @@ export interface AegonModelSpec {
   /** Lowercase hex SHA-256 of the `.aegon` file. */
   readonly sha256: string;
   /** Quantization profile. */
-  readonly quant: 'q4' | 'q2_m';
+  readonly quant: 'q4';
   /** Architecture number stored in the `.aegon` header. */
   readonly archId: number;
   /** Smallest advertised phone RAM, in GB, the model is meant for. */

@@ -29,7 +29,7 @@ internal object SampleData {
     family: String,
     fileName: String,
     size: Long,
-    quant: String? = "q3_m",
+    quant: String? = "q4",
     format: ModelFormat = ModelFormat.AEGON,
     hasVision: Boolean = false,
   ) = InstalledModel(
@@ -44,8 +44,8 @@ internal object SampleData {
     hasVision = hasVision,
   )
 
-  val gemma = model("Gemma 4 E2B", "gemma-4-E2B-it-q3_m.aegon", 2_774_039_296L, hasVision = true)
-  val qwen = model("Qwen3.5-2B", "Qwen3.5-2B-q3_m.aegon", 1_635_290_368L, hasVision = false)
+  val gemma = model("Gemma 4 E2B", "gemma-4-E2B-it-q4.aegon", 2_774_039_296L, hasVision = true)
+  val qwen = model("Qwen3.5-2B", "Qwen3.5-2B-q4.aegon", 1_635_290_368L, hasVision = false)
   val lfm = model("LFM3-1.7B", "LFM3-1.7B-q4.aegon", 979_953_792L, quant = "q4", hasVision = false)
 
   val question = ChatUiMessage(1, ChatRole.USER, "Explain what the KV cache does, briefly.")
@@ -68,7 +68,7 @@ internal object SampleData {
   val done = listOf(question, ChatUiMessage(2, ChatRole.ASSISTANT, ANSWER, stats = stats))
   val failed = listOf(
     question,
-    ChatUiMessage(2, ChatRole.ASSISTANT, "", error = "Failed to map /data/models/gemma-4-E2B-it-q3_m.aegon: out of memory"),
+    ChatUiMessage(2, ChatRole.ASSISTANT, "", error = "Failed to map /data/models/gemma-4-E2B-it-q4.aegon: out of memory"),
   )
   val markdown = listOf(
     ChatUiMessage(1, ChatRole.USER, "Show me the formatting."),

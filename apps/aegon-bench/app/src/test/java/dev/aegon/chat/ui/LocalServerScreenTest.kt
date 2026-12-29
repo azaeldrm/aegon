@@ -199,7 +199,7 @@ class LocalServerScreenTest {
 
     val piJson = LocalServerSnippets.piConfig(
       port = 8080,
-      modelId = "gemma-4-E2B-it-q3_m.aegon",
+      modelId = "gemma-4-E2B-it-q4.aegon",
       modelName = "Gemma 4 E2B",
       contextWindow = 9472,
       maxTokens = 512,
@@ -212,7 +212,7 @@ class LocalServerScreenTest {
     assertEquals("openai-completions", (aegon.entries["api"] as MiniJsonValue.Str).value)
     val modelsArr = aegon.entries["models"] as MiniJsonValue.Arr
     val modelObj = modelsArr.items.single() as MiniJsonValue.Obj
-    assertEquals("gemma-4-E2B-it-q3_m", (modelObj.entries["id"] as MiniJsonValue.Str).value)
+    assertEquals("gemma-4-E2B-it-q4", (modelObj.entries["id"] as MiniJsonValue.Str).value)
     assertNotNull(modelObj.entries["contextWindow"])
 
     assertEquals(8192, LocalServerSnippets.effectiveContextTokens(8192, EngineState()))

@@ -48,24 +48,23 @@ class BackendAndPackProfileTest {
 
   @Test
   fun packProfileExposesOnlyPrebuiltCatalogProfilesAndMigratesLegacyStoredValues() {
-    assertEquals(listOf(PackProfile.Q3_M, PackProfile.Q4), PackProfile.entries)
+    assertEquals(listOf(PackProfile.Q4), PackProfile.entries)
     assertEquals(PackProfile.Q4, PackProfile.DEFAULT)
 
     assertEquals(0, PackProfile.Q4.nativeCode)
-    assertEquals(1, PackProfile.Q3_M.nativeCode)
 
     assertEquals(PackProfile.Q4, PackProfile.fromNativeCode(0))
-    assertEquals(PackProfile.Q3_M, PackProfile.fromNativeCode(1))
     assertNull(PackProfile.fromNativeCode(-1))
+    assertNull(PackProfile.fromNativeCode(1))
     assertNull(PackProfile.fromNativeCode(2))
 
-    assertEquals(PackProfile.Q3_M, PackProfile.fromTag("q3_m"))
     assertEquals(PackProfile.Q4, PackProfile.fromTag("Q4"))
+    assertNull(PackProfile.fromTag("q3_m"))
     assertNull(PackProfile.fromTag("q3_s"))
     assertNull(PackProfile.fromTag("q2_m"))
 
     assertEquals(PackProfile.Q4, PackProfile.fromStored("Q4"))
-    assertEquals(PackProfile.Q3_M, PackProfile.fromStored("Q3_M"))
+    assertEquals(PackProfile.DEFAULT, PackProfile.fromStored("Q3_M"))
     assertEquals(PackProfile.DEFAULT, PackProfile.fromStored("Q3_S"))
     assertEquals(PackProfile.DEFAULT, PackProfile.fromStored("KEEP_RAW"))
     assertEquals(PackProfile.DEFAULT, PackProfile.fromStored("Q2_M"))

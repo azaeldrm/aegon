@@ -29,7 +29,7 @@ class ModelsScreensTest {
   @Composable
   private fun Models(state: ModelManagerUiState, page: ModelsPage, device: DeviceProfile = SampleData.device) =
     AppShell(tab = AppTab.MODELS, onTabChange = {}) {
-      ModelsScreen(state, device, PackProfile.Q3_M, page, {}, SampleData.modelsActions)
+      ModelsScreen(state, device, PackProfile.Q4, page, {}, SampleData.modelsActions)
     }
 
   @Test
@@ -46,7 +46,7 @@ class ModelsScreensTest {
     harness.each("models-ready") { Models(SampleData.justReady, ModelsPage.BROWSE) }
     harness.each("models-link-dialog") { LinkDialog({}, {}) }
     harness.each("profile-sheet") {
-      Box(Modifier.background(Aegon.colors.surface)) { ProfileSheetContent(PackProfile.Q3_M) {} }
+      Box(Modifier.background(Aegon.colors.surface)) { ProfileSheetContent(PackProfile.Q4) {} }
     }
     harness.assertClean()
   }

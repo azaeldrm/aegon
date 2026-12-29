@@ -21,7 +21,7 @@ class TransferViewTest {
   fun singleStageDownloadAndCopyUseTheWholeBar() {
     assertEquals(50, TransferView.ofProgress(download(50, 100), TransferOrigin.DOWNLOAD).percent)
     assertEquals(100, TransferView.ofProgress(download(100, 100), TransferOrigin.DOWNLOAD).percent)
-    assertEquals(40, TransferView.ofCopy("x-2B-q3_m.aegon", 0.4f, 40, 100, 0).percent)
+    assertEquals(40, TransferView.ofCopy("x-2B-q4.aegon", 0.4f, 40, 100, 0).percent)
   }
 
   @Test

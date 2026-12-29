@@ -318,15 +318,6 @@ def validate_aegon_file(
             raise ValueError(
                 f"{path}: profile 'q4' unexpectedly contains {dtype_counts['Q3G32']} Q3G32 tensors"
             )
-    elif profile == "q3_m":
-        if dtype_counts.get("Q3G32", 0) == 0:
-            raise ValueError(f"{path}: profile 'q3_m' has zero Q3G32 tensors ({dtype_counts})")
-        if dtype_counts.get("Q4G32", 0) == 0:
-            raise ValueError(f"{path}: profile 'q3_m' has zero Q4G32 tensors ({dtype_counts})")
-    elif profile == "q2_m":
-        for need in ("Q2G64", "Q3G32", "Q4G32"):
-            if dtype_counts.get(need, 0) == 0:
-                raise ValueError(f"{path}: profile 'q2_m' has zero {need} tensors ({dtype_counts})")
 
     return AegonHeaderInfo(
         version=version,
