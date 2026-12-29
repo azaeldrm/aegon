@@ -196,6 +196,7 @@ pub struct PrewarmConfig {
     pub resume_grace_ms: u64,
     pub headroom_check_interval_bytes: usize,
     pub t1_bridge: Option<Arc<PrewarmT1Bridge>>,
+    pub pinned_bytes: u64,
 }
 
 impl Default for PrewarmConfig {
@@ -207,6 +208,7 @@ impl Default for PrewarmConfig {
             resume_grace_ms: DEFAULT_RESUME_GRACE_MS,
             headroom_check_interval_bytes: DEFAULT_HEADROOM_INTERVAL_BYTES,
             t1_bridge: None,
+            pinned_bytes: 0,
         }
     }
 }
@@ -635,6 +637,7 @@ fn run_prewarm_loop(shared: Arc<PrewarmShared>, ram_tier: Arc<MoeRamTier>, cfg: 
     let mut pc_scratch: Vec<u8> = Vec::new();
     let mut final_status = PrewarmStatus::Complete;
     let mut t2_stop_reason: Option<PrewarmStatus> = None;
+    let mut rebalanced_on_cap = false;
 
     if !is_page_cache && !reader.as_ref().is_some_and(PrewarmReader::is_available) {
         final_status = PrewarmStatus::Stopped;
@@ -718,9 +721,30 @@ fn run_prewarm_loop(shared: Arc<PrewarmShared>, ram_tier: Arc<MoeRamTier>, cfg: 
             }
 
             let outcome = if is_page_cache {
-                ram_tier.try_prewarm_page_cache(entry.key, &mut pc_scratch)
+                let first = ram_tier.try_prewarm_page_cache(entry.key, &mut pc_scratch);
+                if first == PrewarmInsertOutcome::CapReached && !rebalanced_on_cap {
+                    rebalanced_on_cap = true;
+                    let reb = ram_tier.rebalance_for_turn(cfg.pinned_bytes);
+                    if reb.shrunk || ram_tier.cap_shrinks() > initial_cap_shrinks {
+                        PrewarmInsertOutcome::MemoryPressure
+                    } else {
+                        ram_tier.try_prewarm_page_cache(entry.key, &mut pc_scratch)
+                    }
+                } else {
+                    first
+                }
             } else {
-                match ram_tier.check_prewarm_headroom(payload_len) {
+                let mut headroom = ram_tier.check_prewarm_headroom(payload_len);
+                if headroom == PrewarmInsertOutcome::CapReached && !rebalanced_on_cap {
+                    rebalanced_on_cap = true;
+                    let reb = ram_tier.rebalance_for_turn(cfg.pinned_bytes);
+                    if reb.shrunk || ram_tier.cap_shrinks() > initial_cap_shrinks {
+                        headroom = PrewarmInsertOutcome::MemoryPressure;
+                    } else {
+                        headroom = ram_tier.check_prewarm_headroom(payload_len);
+                    }
+                }
+                match headroom {
                     PrewarmInsertOutcome::Inserted => {}
                     PrewarmInsertOutcome::CapReached => {
                         t2_stop_reason = Some(PrewarmStatus::CapReached);
@@ -757,7 +781,18 @@ fn run_prewarm_loop(shared: Arc<PrewarmShared>, ram_tier: Arc<MoeRamTier>, cfg: 
                     }
                     break;
                 }
-                ram_tier.try_prewarm_insert_anon(entry.key, bytes)
+                let first = ram_tier.try_prewarm_insert_anon(entry.key, bytes);
+                if first == PrewarmInsertOutcome::CapReached && !rebalanced_on_cap {
+                    rebalanced_on_cap = true;
+                    let reb = ram_tier.rebalance_for_turn(cfg.pinned_bytes);
+                    if reb.shrunk || ram_tier.cap_shrinks() > initial_cap_shrinks {
+                        PrewarmInsertOutcome::MemoryPressure
+                    } else {
+                        ram_tier.try_prewarm_insert_anon(entry.key, bytes)
+                    }
+                } else {
+                    first
+                }
             };
 
             match outcome {

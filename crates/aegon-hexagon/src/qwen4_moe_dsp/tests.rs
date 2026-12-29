@@ -7216,3 +7216,62 @@ fn hexagon_prewarm_disabled_spawns_no_thread_and_drop_is_clean() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn fitq_multipool_select_ram_tier_uses_exact_buckets_and_16mib_chunks() {
+    use aegon_core::moe_ram_tier::{RamTierBackend, ScopedRamTierBackendOverride};
+
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("aegon_fitq_mc_select_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let cfg = prewarm_test_cfg();
+    let model_path = tmp_dir.join("fitq_mc.aegon");
+    write_e2e_fitq_pack(&model_path, &cfg, true, &[0, 1, 2, 3], &[0, 1, 2, 3], None);
+    let ws = WeightSource::open(&model_path).unwrap();
+    let df = DirectExpertFile::open_buffered_random(&model_path).unwrap();
+
+    let t2_strides = [
+        320 * KIB,
+        384 * KIB,
+        448 * KIB,
+        512 * KIB,
+        560 * KIB,
+        624 * KIB,
+        688 * KIB,
+        784 * KIB,
+    ];
+    let experts_not_in_t1 = [900usize, 1200, 1300, 1500, 1200, 850, 600, 450];
+    let expected_bytes: u64 = t2_strides
+        .iter()
+        .zip(experts_not_in_t1.iter())
+        .map(|(&s, &n)| (n as u64) * (s as u64))
+        .sum();
+
+    let _anon = ScopedRamTierBackendOverride::new(RamTierBackend::Anon);
+    let (_, ram_tier, _) = HexagonExpertCache::select_io_and_ram_tier_multi(
+        &ws,
+        40,
+        256,
+        &[],
+        1024,
+        512 * MIB,
+        &t2_strides,
+        &experts_not_in_t1,
+        Some(df),
+    );
+    let t2 = ram_tier.expect("expected 8-class anonymous MoeRamTier");
+    assert_eq!(t2.num_classes(), 8);
+    assert!(t2.is_multi_class());
+    assert_eq!(t2.chunk_bytes(), 16 * MIB);
+    assert_eq!(t2.multi_class_strides(), t2_strides.to_vec());
+    assert_eq!(t2.max_bytes(), expected_bytes);
+
+    drop(t2);
+    drop(ws);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

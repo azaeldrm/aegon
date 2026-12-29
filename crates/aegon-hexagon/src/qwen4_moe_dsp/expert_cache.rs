@@ -1151,24 +1151,27 @@ impl HexagonExpertCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn select_io_and_ram_tier_two_class(
+    pub(crate) fn select_io_and_ram_tier_multi(
         weights: &WeightSource,
         num_layers: usize,
         num_experts: usize,
         expert_names: &[ExpertNames],
         t1_slots: usize,
         t1_bytes: usize,
-        t2_strides: [usize; 2],
-        experts_not_in_t1: [usize; 2],
+        t2_strides: &[usize],
+        experts_not_in_t1: &[usize],
         direct_file: Option<DirectExpertFile>,
     ) -> (
         Option<DirectExpertFile>,
         Option<Arc<MoeRamTier>>,
         aegon_core::moe_ram_tier::MincoreProbeStatus,
     ) {
-        let remaining_bytes = (experts_not_in_t1[0] as u64)
-            .saturating_mul(t2_strides[0] as u64)
-            .saturating_add((experts_not_in_t1[1] as u64).saturating_mul(t2_strides[1] as u64));
+        let remaining_bytes = t2_strides
+            .iter()
+            .zip(experts_not_in_t1.iter())
+            .fold(0u64, |acc, (&s, &n)| {
+                acc.saturating_add((n as u64).saturating_mul(s as u64))
+            });
         let (pc_opt, probe_status) = Self::try_open_page_cache_tier(
             weights,
             num_layers,
@@ -1179,7 +1182,7 @@ impl HexagonExpertCache {
         let (df, ram_tier) = if let Some((pc_df, pc_t2)) = pc_opt {
             (Some(pc_df), Some(pc_t2))
         } else {
-            let ram_tier = MoeRamTier::from_env_two_class(
+            let ram_tier = MoeRamTier::from_env_multi_class(
                 num_layers,
                 num_experts,
                 t2_strides,
@@ -1196,6 +1199,35 @@ impl HexagonExpertCache {
             probe_status,
         );
         (df, ram_tier, probe_status)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_io_and_ram_tier_two_class(
+        weights: &WeightSource,
+        num_layers: usize,
+        num_experts: usize,
+        expert_names: &[ExpertNames],
+        t1_slots: usize,
+        t1_bytes: usize,
+        t2_strides: [usize; 2],
+        experts_not_in_t1: [usize; 2],
+        direct_file: Option<DirectExpertFile>,
+    ) -> (
+        Option<DirectExpertFile>,
+        Option<Arc<MoeRamTier>>,
+        aegon_core::moe_ram_tier::MincoreProbeStatus,
+    ) {
+        Self::select_io_and_ram_tier_multi(
+            weights,
+            num_layers,
+            num_experts,
+            expert_names,
+            t1_slots,
+            t1_bytes,
+            &t2_strides,
+            &experts_not_in_t1,
+            direct_file,
+        )
     }
 
     fn try_open_page_cache_tier(
@@ -1263,10 +1295,12 @@ impl HexagonExpertCache {
             .unwrap_or("legacy_mmap");
         if let Some(t2) = ram_tier {
             eprintln!(
-                "[aegon-t2 init] t1_slots={} ({:.1} MiB) backend={} max={:.1} MiB eff={:.1} MiB reserve={:.1} MiB io={} mincore={}",
+                "[aegon-t2 init] t1_slots={} ({:.1} MiB) backend={} classes={} chunk={:.0}MiB max={:.1} MiB eff={:.1} MiB reserve={:.1} MiB io={} mincore={}",
                 t1_slots,
                 t1_bytes as f64 / (1024.0 * 1024.0),
                 t2.backend_label(),
+                t2.num_classes(),
+                t2.chunk_bytes() as f64 / (1024.0 * 1024.0),
                 t2.max_bytes() as f64 / (1024.0 * 1024.0),
                 t2.effective_max_bytes() as f64 / (1024.0 * 1024.0),
                 t2.reserve_bytes() as f64 / (1024.0 * 1024.0),
@@ -1365,6 +1399,7 @@ impl HexagonExpertCache {
             initial_free_slots,
             None,
         ));
+        let pinned_bytes: u64 = storage.iter().map(|s| s.stride as u64).sum();
         let prewarm_cfg = PrewarmConfig {
             path: Some(af.path().to_path_buf()),
             entries,
@@ -1373,6 +1408,7 @@ impl HexagonExpertCache {
                 .as_ref()
                 .is_some_and(DirectExpertFile::has_direct),
             t1_bridge: Some(Arc::clone(&bridge)),
+            pinned_bytes,
             ..PrewarmConfig::default()
         };
         let prewarmer = RamTierPrewarmer::start(Arc::clone(ram_tier), prewarm_cfg);
@@ -1500,23 +1536,40 @@ impl HexagonExpertCache {
                 .iter()
                 .map(|en| en.max_payload_bytes())
                 .collect();
-            let experts_not_in_t1 = total_model_experts.saturating_sub(cap);
-            let t2_slot_stride = layer_payload_bytes
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(max_stride)
-                .next_multiple_of(4096)
-                .min(max_stride);
-            let (direct_file, ram_tier, _) = Self::select_io_and_ram_tier_single(
+            let experts_not_in_t1: Vec<usize> = (0..k)
+                .map(|c| info.total_experts[c].saturating_sub(caps[c]))
+                .collect();
+            let mut max_payload_in_class = vec![0usize; k];
+            for (l, en) in expert_names.iter().enumerate().take(cfg.num_hidden_layers) {
+                if let Some(ref payloads) = en.fitq_payload_bytes {
+                    for (e, &p) in payloads.iter().enumerate().take(cfg.num_experts) {
+                        let c = key_classes[l * cfg.num_experts + e] as usize;
+                        if c < k {
+                            max_payload_in_class[c] = max_payload_in_class[c].max(p);
+                        }
+                    }
+                }
+            }
+            let t2_strides: Vec<usize> = (0..k)
+                .map(|c| {
+                    if max_payload_in_class[c] > 0 {
+                        max_payload_in_class[c]
+                            .next_multiple_of(4096)
+                            .min(info.slot_strides[c])
+                    } else {
+                        info.slot_strides[c]
+                    }
+                })
+                .collect();
+            let (direct_file, ram_tier, _) = Self::select_io_and_ram_tier_multi(
                 weights,
                 cfg.num_hidden_layers,
                 cfg.num_experts,
                 expert_names,
                 cap,
                 total_bytes,
-                t2_slot_stride,
-                experts_not_in_t1,
+                &t2_strides,
+                &experts_not_in_t1,
                 direct_file,
             );
             let mut engine = HexagonCacheEngine::new_multi_pool(

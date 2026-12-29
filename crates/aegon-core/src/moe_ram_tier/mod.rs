@@ -16,7 +16,9 @@ const NONE_IDX: u32 = u32::MAX;
 const DIRECT_KEY_LIMIT: usize = 1 << 18;
 const VICTIM_SCAN_WINDOW: usize = 4;
 
+pub const MAX_T2_CLASSES: usize = 8;
 pub const DEFAULT_T2_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_T2_MULTI_CLASS_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MIN_T2_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_T2_CHUNK_BYTES: usize = 512 * 1024 * 1024;
 
@@ -33,8 +35,18 @@ pub const TRIM_LEVEL_COMPLETE: i32 = 80;
 
 const _: () = {
     assert!(
+        MAX_T2_CLASSES >= 2,
+        "MAX_T2_CLASSES must support at least two size classes"
+    );
+    assert!(
         DEFAULT_T2_CHUNK_BYTES > 0 && DEFAULT_T2_CHUNK_BYTES.is_multiple_of(4096),
         "DEFAULT_T2_CHUNK_BYTES must be a non-zero multiple of the 4 KiB page size"
+    );
+    assert!(
+        DEFAULT_T2_MULTI_CLASS_CHUNK_BYTES >= MIN_T2_CHUNK_BYTES
+            && DEFAULT_T2_MULTI_CLASS_CHUNK_BYTES <= MAX_T2_CHUNK_BYTES
+            && DEFAULT_T2_MULTI_CLASS_CHUNK_BYTES.is_multiple_of(4096),
+        "DEFAULT_T2_MULTI_CLASS_CHUNK_BYTES must stay within chunk bounds and be page-aligned"
     );
     assert!(
         DEFAULT_T2_RESERVE_BYTES >= DEFAULT_MEM_MARGIN_BYTES,
@@ -64,9 +76,11 @@ pub use options::{
     MincoreProbeStatus, PageCacheEntryLoc, PageCacheSpec, PrewarmInsertOutcome, RamTierBackend,
     RamTierConfig, RamTierMode, RamTierStats, RebalanceOutcome, ScopedMincoreProbeOverride,
     ScopedRamTierBackendOverride, mincore_probe_override, page_cache_auto_budget_bytes,
-    parse_prewarm_enabled, parse_ram_tier_backend, parse_ram_tier_chunk_bytes, parse_ram_tier_mode,
-    parse_ram_tier_reserve_bytes, prewarm_enabled_from_env, ram_tier_backend_from_env,
-    ram_tier_chunk_bytes_from_env, ram_tier_mode_from_env, ram_tier_reserve_bytes_from_env,
+    parse_prewarm_enabled, parse_ram_tier_backend, parse_ram_tier_chunk_bytes,
+    parse_ram_tier_chunk_bytes_for_classes, parse_ram_tier_mode, parse_ram_tier_reserve_bytes,
+    prewarm_enabled_from_env, ram_tier_backend_from_env, ram_tier_chunk_bytes_from_env,
+    ram_tier_chunk_bytes_from_env_for_classes, ram_tier_mode_from_env,
+    ram_tier_reserve_bytes_from_env,
 };
 use page_cache::{unix_anon, unix_page_cache};
 pub use prewarm::{

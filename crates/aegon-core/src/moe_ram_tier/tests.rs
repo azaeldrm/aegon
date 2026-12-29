@@ -1542,6 +1542,7 @@ fn prewarm_anon_populates_all_uncached_experts_in_offset_order_and_completes() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: 4096,
             t1_bridge: None,
+            pinned_bytes: 0,
         },
     );
     pw.wait_until_done();
@@ -1592,6 +1593,7 @@ fn prewarm_anon_populates_all_uncached_experts_in_offset_order_and_completes() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: 8192,
             t1_bridge: None,
+            pinned_bytes: 0,
         },
     );
     pw2.wait_until_done();
@@ -1630,6 +1632,7 @@ fn prewarm_anon_stops_at_cap_reached_without_evicting() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: 4096,
             t1_bridge: None,
+            pinned_bytes: 0,
         },
     );
     pw.wait_until_done();
@@ -1694,6 +1697,7 @@ fn prewarm_page_cache_populates_and_stops_at_cap() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: padded_len,
             t1_bridge: None,
+            pinned_bytes: 0,
         },
     );
     pw_full.wait_until_done();
@@ -1726,6 +1730,7 @@ fn prewarm_page_cache_populates_and_stops_at_cap() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: padded_len,
             t1_bridge: None,
+            pinned_bytes: 0,
         },
     );
     pw_cap.wait_until_done();
@@ -1781,6 +1786,7 @@ fn prewarm_foreground_pause_and_resume_without_deadlock() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: 4096,
             t1_bridge: Some(Arc::clone(&bridge)),
+            pinned_bytes: 0,
         },
     );
     while !started.load(Ordering::Acquire) {
@@ -1836,6 +1842,7 @@ fn prewarm_stops_cleanly_on_memory_pressure_and_elastic_shrink() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: 4096,
             t1_bridge: None,
+            pinned_bytes: 0,
         },
     );
     pw_a.wait_until_done();
@@ -1886,6 +1893,7 @@ fn prewarm_stops_cleanly_on_memory_pressure_and_elastic_shrink() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: 4096,
             t1_bridge: Some(Arc::clone(&bridge)),
+            pinned_bytes: 0,
         },
     );
     while !in_cb.load(Ordering::Acquire) {
@@ -1924,6 +1932,7 @@ fn prewarm_drop_interrupts_in_progress_and_joins_cleanly() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: 4096,
             t1_bridge: None,
+            pinned_bytes: 0,
         },
     );
     let t0 = Instant::now();
@@ -1991,6 +2000,7 @@ fn prewarm_t1_bridge_fills_free_slots_then_spills_to_t2() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: stride,
             t1_bridge: Some(Arc::clone(&bridge)),
+            pinned_bytes: 0,
         },
     );
     pw.wait_until_done();
@@ -2080,6 +2090,7 @@ fn prewarm_multiclass_continues_filling_t1_after_t2_cap() {
             resume_grace_ms: 0,
             headroom_check_interval_bytes: stride,
             t1_bridge: Some(Arc::clone(&bridge)),
+            pinned_bytes: 0,
         },
     );
     pw.wait_until_done();
@@ -2116,5 +2127,298 @@ fn prewarm_multiclass_continues_filling_t1_after_t2_cap() {
     drop(pw);
     drop(bridge);
     drop(bufs);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn multi_class_8bucket_fitq_packing_density_and_16mib_chunks() {
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+
+    assert_eq!(parse_ram_tier_chunk_bytes_for_classes(None, 8), 16 * MIB);
+    assert_eq!(parse_ram_tier_chunk_bytes_for_classes(None, 2), 64 * MIB);
+    assert_eq!(parse_ram_tier_chunk_bytes_for_classes(Some("32"), 8), 32 * MIB);
+
+    let strides: [usize; 8] = [
+        320 * KIB,
+        384 * KIB,
+        448 * KIB,
+        512 * KIB,
+        560 * KIB,
+        624 * KIB,
+        688 * KIB,
+        784 * KIB,
+    ];
+    let counts: [usize; 8] = [900, 1200, 1300, 1500, 1200, 850, 600, 450];
+    let total_n: usize = counts.iter().sum();
+    let max_stride = *strides.last().unwrap();
+    let expected_bytes: u64 = strides
+        .iter()
+        .zip(counts.iter())
+        .map(|(&s, &n)| (n as u64) * (s as u64))
+        .sum();
+    let single_class_bytes = (total_n as u64) * (max_stride as u64);
+
+    let t2_auto = MoeRamTier::from_mode_multi_class(
+        40,
+        256,
+        &strides,
+        &counts,
+        true,
+        RamTierMode::Auto,
+    )
+    .unwrap();
+    assert_eq!(t2_auto.num_classes(), 8);
+    assert!(t2_auto.is_multi_class());
+    assert!(!t2_auto.is_two_class());
+    assert_eq!(t2_auto.chunk_bytes(), 16 * MIB);
+    assert_eq!(t2_auto.multi_class_strides(), strides.to_vec());
+    assert_eq!(t2_auto.max_bytes(), expected_bytes);
+    assert!(t2_auto.max_bytes() * 10 < single_class_bytes * 7);
+
+    let extra_strides: [usize; 10] = [
+        256 * KIB,
+        320 * KIB,
+        384 * KIB,
+        448 * KIB,
+        512 * KIB,
+        560 * KIB,
+        624 * KIB,
+        688 * KIB,
+        736 * KIB,
+        784 * KIB,
+    ];
+    let extra_counts = [100usize; 10];
+    let t2_collapsed = MoeRamTier::from_mode_multi_class(
+        40,
+        256,
+        &extra_strides,
+        &extra_counts,
+        true,
+        RamTierMode::Auto,
+    )
+    .unwrap();
+    assert_eq!(t2_collapsed.num_classes(), MAX_T2_CLASSES);
+    assert_eq!(t2_collapsed.multi_class_strides().last().copied(), Some(784 * KIB));
+    assert_eq!(t2_collapsed.chunk_bytes(), 16 * MIB);
+
+    let avail = Arc::new(AtomicU64::new(16 * 1024 * MIB as u64));
+    let budget = (8 * 16 * MIB) as u64;
+    let mut cfg_mc = RamTierConfig::new_multi_class(40, 256, &strides, budget);
+    cfg_mc.register_global = false;
+    let t2_mc = MoeRamTier::with_mem_reader(cfg_mc, fake_mem(24 * 1024 * MIB as u64, Arc::clone(&avail)));
+    assert_eq!(t2_mc.num_classes(), 8);
+    assert_eq!(t2_mc.chunk_bytes(), 16 * MIB);
+
+    let mut cfg_sc = RamTierConfig::new(40, 256, max_stride, budget);
+    cfg_sc.chunk_bytes = 16 * MIB;
+    cfg_sc.register_global = false;
+    let t2_sc = MoeRamTier::with_mem_reader(cfg_sc, fake_mem(24 * 1024 * MIB as u64, avail));
+
+    let mut mc_inserted = 0usize;
+    let mut expected_keys = Vec::new();
+    for (cls, &stride) in strides.iter().enumerate() {
+        let payload_len = stride - 4096;
+        let spc = t2_mc.slots_per_chunk_for_class(cls);
+        let pat = make_pattern(cls, 0, payload_len);
+        for e in 0..spc {
+            let k = ExpertKey::new(cls, e as u32);
+            assert!(t2_mc.demote(k, &pat, 1));
+            mc_inserted += 1;
+            if e == 0 || e + 1 == spc {
+                expected_keys.push((k, payload_len, pat.clone()));
+            }
+        }
+    }
+    assert_eq!(t2_mc.chunks_resident_all_classes(), vec![1; 8]);
+    let sc_capacity = t2_sc.max_chunks() * t2_sc.slots_per_chunk();
+    assert!(
+        mc_inserted * 10 >= sc_capacity * 14,
+        "expected >=1.4x packing density: mc={mc_inserted}, sc={sc_capacity}"
+    );
+
+    let mut dst = vec![0u8; max_stride];
+    for (k, plen, pat) in expected_keys {
+        assert_eq!(t2_mc.take_into(k, &mut dst), Some(plen));
+        assert_eq!(&dst[..plen], pat.as_slice());
+        assert!(!t2_mc.contains(k));
+    }
+}
+
+#[test]
+fn multi_class_8bucket_elastic_grow_shrink_and_chunk_reclaim() {
+    const KIB: usize = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    let strides: [usize; 8] = [
+        4 * KIB,
+        8 * KIB,
+        12 * KIB,
+        16 * KIB,
+        20 * KIB,
+        24 * KIB,
+        28 * KIB,
+        32 * KIB,
+    ];
+    let chunk_bytes = 64 * KIB;
+    let max_bytes = (8 * chunk_bytes) as u64;
+    let reserve = 256 * MIB;
+    let avail = Arc::new(AtomicU64::new(4 * GIB));
+
+    let mut cfg = RamTierConfig::new_multi_class(16, 64, &strides, max_bytes);
+    cfg.chunk_bytes = chunk_bytes;
+    cfg.hard_max_bytes = max_bytes;
+    cfg.reserve_bytes = reserve;
+    cfg.grow_hysteresis_bytes = chunk_bytes as u64;
+    cfg.turn_headroom_margin_bytes = 128 * MIB;
+    cfg.pressure_check_interval_ms = 0;
+    cfg.adaptive_cap = true;
+    cfg.register_global = false;
+
+    let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(8 * GIB, Arc::clone(&avail)));
+    assert_eq!(t2.num_classes(), 8);
+    assert_eq!(t2.effective_max_bytes(), max_bytes);
+
+    for (cls, &stride) in strides.iter().enumerate() {
+        let spc = t2.slots_per_chunk_for_class(cls);
+        for e in 0..spc {
+            let pat = make_pattern(cls, e as u32, stride - 128);
+            assert!(t2.demote(ExpertKey::new(cls, e as u32), &pat, 2));
+        }
+    }
+    assert_eq!(t2.chunks_resident_all_classes(), vec![1; 8]);
+    assert_eq!(t2.chunks_resident(), 8);
+
+    let mut dst = vec![0u8; 32 * KIB];
+    let c0_spc = t2.slots_per_chunk_for_class(0);
+    for e in 0..c0_spc {
+        let k = ExpertKey::new(0, e as u32);
+        assert_eq!(t2.take_into(k, &mut dst), Some(strides[0] - 128));
+    }
+    let allocs_before = t2.stats().chunks_allocated;
+    let k_c7_extra = ExpertKey::new(7, 60);
+    let pat_c7 = make_pattern(7, 60, strides[7] - 128);
+    assert!(t2.demote(k_c7_extra, &pat_c7, 5));
+    assert_eq!(t2.stats().chunks_allocated, allocs_before);
+    let after_reassign = t2.chunks_resident_all_classes();
+    assert_eq!(after_reassign[0], 0);
+    assert_eq!(after_reassign[7], 2);
+
+    let k_c0_reclaim = ExpertKey::new(0, 50);
+    let pat_c0 = make_pattern(0, 50, strides[0] - 128);
+    assert!(t2.demote(k_c0_reclaim, &pat_c0, 5));
+    assert_eq!(t2.chunks_resident(), 8);
+    assert_eq!(t2.chunks_resident_all_classes()[0], 1);
+    assert_eq!(t2.take_into(k_c0_reclaim, &mut dst), Some(strides[0] - 128));
+    assert_eq!(&dst[..strides[0] - 128], pat_c0.as_slice());
+
+    avail.store(reserve - (3 * chunk_bytes) as u64, Ordering::Release);
+    let reb_shrink = t2.rebalance_for_turn(0);
+    assert!(reb_shrink.shrunk);
+    assert!(reb_shrink.chunks_freed > 0);
+    let chunks_after_shrink = t2.chunks_resident();
+    assert!(chunks_after_shrink < 8);
+    assert!(t2.effective_max_bytes() < max_bytes);
+
+    avail.store(4 * GIB, Ordering::Release);
+    let reb_grow = t2.rebalance_for_turn(0);
+    assert!(reb_grow.grew);
+    assert_eq!(t2.effective_max_bytes(), max_bytes);
+
+    for (cls, &stride) in strides.iter().enumerate() {
+        let k = ExpertKey::new(cls + 8, 1);
+        let pat = make_pattern(cls + 8, 1, stride - 128);
+        assert!(t2.demote(k, &pat, 4));
+        assert_eq!(t2.take_into(k, &mut dst), Some(stride - 128));
+        assert_eq!(&dst[..stride - 128], pat.as_slice());
+    }
+}
+
+#[test]
+fn prewarm_rebalances_once_on_first_cap_reached_and_continues() {
+    const KIB: usize = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    let payload_len = 3500usize;
+    let stride = 4 * KIB;
+    let chunk_bytes = 16 * KIB;
+    let max_bytes = (4 * chunk_bytes) as u64;
+    let spec: Vec<_> = (0..16u32).map(|e| (0, e, payload_len, stride, 0)).collect();
+    let (path, entries) = write_prewarm_fixture("rebalance_cap", &spec);
+    let reserve = 2 * GIB;
+
+    let avail_grow = Arc::new(AtomicU64::new(reserve + chunk_bytes as u64));
+    let mut cfg_grow = RamTierConfig::new(1, 16, stride, max_bytes);
+    cfg_grow.hard_max_bytes = max_bytes;
+    cfg_grow.chunk_bytes = chunk_bytes;
+    cfg_grow.reserve_bytes = reserve;
+    cfg_grow.grow_hysteresis_bytes = chunk_bytes as u64;
+    cfg_grow.turn_headroom_margin_bytes = GIB;
+    cfg_grow.pressure_check_interval_ms = 0;
+    cfg_grow.adaptive_cap = true;
+    cfg_grow.register_global = false;
+    let t2_grow = MoeRamTier::with_mem_reader(cfg_grow, fake_mem(8 * GIB, Arc::clone(&avail_grow)));
+    assert_eq!(t2_grow.effective_max_bytes(), chunk_bytes as u64);
+
+    avail_grow.store(reserve + 256 * KIB as u64, Ordering::Release);
+    let pw_grow = RamTierPrewarmer::start(
+        Arc::clone(&t2_grow),
+        PrewarmConfig {
+            path: Some(path.clone()),
+            entries: entries.clone(),
+            use_direct_io: false,
+            resume_grace_ms: 0,
+            headroom_check_interval_bytes: stride,
+            t1_bridge: None,
+            pinned_bytes: 0,
+        },
+    );
+    pw_grow.wait_until_done();
+    let st_grow = pw_grow.stats();
+    assert_eq!(st_grow.status, PrewarmStatus::Complete);
+    assert_eq!(st_grow.t2_experts, 16);
+    assert!(t2_grow.stats().cap_grows >= 1);
+    assert_eq!(t2_grow.effective_max_bytes(), max_bytes);
+    let mut dst = vec![0u8; stride];
+    for e in 0..16u32 {
+        assert_eq!(t2_grow.take_into(ExpertKey::new(0, e), &mut dst), Some(payload_len));
+        assert_eq!(&dst[..payload_len], make_pattern(0, e, payload_len).as_slice());
+    }
+    drop(pw_grow);
+
+    let avail_flat = Arc::new(AtomicU64::new(reserve + chunk_bytes as u64));
+    let mut cfg_flat = RamTierConfig::new(1, 16, stride, max_bytes);
+    cfg_flat.hard_max_bytes = max_bytes;
+    cfg_flat.chunk_bytes = chunk_bytes;
+    cfg_flat.reserve_bytes = reserve;
+    cfg_flat.grow_hysteresis_bytes = (2 * chunk_bytes) as u64;
+    cfg_flat.turn_headroom_margin_bytes = GIB;
+    cfg_flat.pressure_check_interval_ms = 0;
+    cfg_flat.adaptive_cap = true;
+    cfg_flat.register_global = false;
+    let t2_flat = MoeRamTier::with_mem_reader(cfg_flat, fake_mem(8 * GIB, avail_flat));
+    assert_eq!(t2_flat.effective_max_bytes(), chunk_bytes as u64);
+
+    let pw_flat = RamTierPrewarmer::start(
+        Arc::clone(&t2_flat),
+        PrewarmConfig {
+            path: Some(path.clone()),
+            entries,
+            use_direct_io: false,
+            resume_grace_ms: 0,
+            headroom_check_interval_bytes: stride,
+            t1_bridge: None,
+            pinned_bytes: 0,
+        },
+    );
+    pw_flat.wait_until_done();
+    let st_flat = pw_flat.stats();
+    assert_eq!(st_flat.status, PrewarmStatus::CapReached);
+    assert_eq!(st_flat.t2_experts, 4);
+    assert_eq!(t2_flat.stats().cap_grows, 0);
+    assert_eq!(t2_flat.stats().evictions, 0);
+    drop(pw_flat);
     let _ = std::fs::remove_file(&path);
 }
