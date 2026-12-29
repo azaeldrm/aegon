@@ -48,6 +48,7 @@ fn push_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
                 rows: rows as u32,
                 cols: cols as u32,
                 had_log2: 0,
+                ..Default::default()
             }
         }
         MatKind::Q3G32 => {
@@ -69,6 +70,7 @@ fn push_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
                 rows: rows as u32,
                 cols: cols as u32,
                 had_log2: 0,
+                ..Default::default()
             }
         }
         MatKind::Q2G32 => {
@@ -88,6 +90,7 @@ fn push_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
                 rows: rows as u32,
                 cols: cols as u32,
                 had_log2: 0,
+                ..Default::default()
             }
         }
         MatKind::Q2G64 => {
@@ -107,8 +110,10 @@ fn push_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
                 rows: rows as u32,
                 cols: cols as u32,
                 had_log2: 0,
+                ..Default::default()
             }
         }
+        MatKind::Fitq => unreachable!("FITQ matrix not tested in matrix_verify_kernels"),
     }
 }
 
@@ -151,6 +156,7 @@ fn dequant_row(slab: &[u8], mat: &MatSlice, r: usize, dst: &mut [f32]) {
                 dst,
             );
         }
+        MatKind::Fitq => unreachable!("FITQ matrix not tested in matrix_verify_kernels"),
     }
 }
 

@@ -464,6 +464,7 @@ fn push_dflash_mat(
                 cols: loc.cols,
                 kind: MatKind::Q4G32,
                 had_log2: 0,
+                ..Default::default()
             }))
         }
         DFlashGpuQuant::Q8G32 => {
@@ -525,6 +526,7 @@ fn push_draft_lm_head_chunks(
                         cols: loc.cols,
                         kind: MatKind::Q4G32,
                         had_log2: 0,
+                        ..Default::default()
                     }),
                 });
                 r0 += rc;

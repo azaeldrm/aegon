@@ -708,6 +708,9 @@ pub fn dot_view_row(
                 xsum,
             )
         }
+        TensorView::AegonFitq { .. } => {
+            panic!("FITQ matrix tensor does not support single-row dot_view_row")
+        }
         TensorView::Gguf { ggml_type, bytes, cols, .. } => {
             let row_stride = ggml_type.row_bytes(cols).expect("valid gguf row stride");
             dot_gguf_row(ggml_type, &bytes[r * row_stride..(r + 1) * row_stride], x_f32, xq, xsc, xsum)
@@ -761,6 +764,12 @@ pub fn gemv_view_pool(
             assert!(out.len() >= rows, "gemv_view_pool out len {} < rows {rows}", out.len());
             assert!(xq.len() >= cols && xsc.len() >= cols / 32 && xsum.len() >= cols / 32);
             q2_g64_gemv_pool(pool, bytes, rows, cols, xq, xsc, xsum, out);
+        }
+        TensorView::AegonFitq { bytes, rows, cols } => {
+            assert!(out.len() >= rows, "gemv_view_pool out len {} < rows {rows}", out.len());
+            assert!(x_f32.len() >= cols, "gemv_view_pool x_f32 len {} < cols {cols}", x_f32.len());
+            aegon_core::fitq::matvec_fitq_matrix_f32(bytes, &x_f32[..cols], &mut out[..rows])
+                .expect("FITQ dense matvec");
         }
         TensorView::Gguf { ggml_type, bytes, rows, cols } => {
             let row_stride = ggml_type.row_bytes(cols).expect("valid gguf row stride");
@@ -918,6 +927,32 @@ fn gemm_batch_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
+struct GemmFitqCtx {
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+    x_f32_ptr: *const f32,
+    out_ptr: *mut f32,
+    rows: usize,
+    cols: usize,
+    batch: usize,
+}
+
+fn gemm_fitq_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
+    // SAFETY: `ctx_ptr` points to a live `GemmFitqCtx` for the duration of dispatch.
+    let c = unsafe { &*(ctx_ptr as *const GemmFitqCtx) };
+    // SAFETY: `bytes_ptr`/`bytes_len` reference an immutable slice live across dispatch.
+    let bytes = unsafe { std::slice::from_raw_parts(c.bytes_ptr, c.bytes_len) };
+    let mut t = tid;
+    while t < c.batch {
+        // SAFETY: `x_f32_ptr` is immutable and spans `batch * cols` elements.
+        let x = unsafe { std::slice::from_raw_parts(c.x_f32_ptr.add(t * c.cols), c.cols) };
+        // SAFETY: each worker processes disjoint `t` indices, so output slices do not alias.
+        let out = unsafe { std::slice::from_raw_parts_mut(c.out_ptr.add(t * c.rows), c.rows) };
+        aegon_core::fitq::matvec_fitq_matrix_f32(bytes, x, out).expect("FITQ dense matvec");
+        t += n_thr;
+    }
+}
+
 pub fn gemm_view_pool(
     pool: &CpuPool,
     view: TensorView<'_>,
@@ -933,6 +968,40 @@ pub fn gemm_view_pool(
     }
     if batch == 1 {
         gemv_view_pool(pool, view, x_f32, xq, xsc, xsum, out);
+        return;
+    }
+    if let TensorView::AegonFitq { bytes, rows, cols } = view {
+        assert!(
+            out.len() >= batch * rows,
+            "gemm_view_pool out len {} < batch({batch}) * rows({rows})",
+            out.len()
+        );
+        assert!(
+            x_f32.len() >= batch * cols,
+            "gemm_view_pool x_f32 len {} < batch({batch}) * cols({cols})",
+            x_f32.len()
+        );
+        if pool.num_threads() <= 1 {
+            for t in 0..batch {
+                aegon_core::fitq::matvec_fitq_matrix_f32(
+                    bytes,
+                    &x_f32[t * cols..(t + 1) * cols],
+                    &mut out[t * rows..(t + 1) * rows],
+                )
+                .expect("FITQ dense matvec");
+            }
+        } else {
+            let ctx = GemmFitqCtx {
+                bytes_ptr: bytes.as_ptr(),
+                bytes_len: bytes.len(),
+                x_f32_ptr: x_f32.as_ptr(),
+                out_ptr: out.as_mut_ptr(),
+                rows,
+                cols,
+                batch,
+            };
+            pool.dispatch(&ctx, gemm_fitq_worker);
+        }
         return;
     }
     let (kind, p0, p1, p2, s0, s1, s2, rows, cols) = match view {
@@ -1015,6 +1084,7 @@ pub fn gemm_view_pool(
                 cols,
             )
         }
+        TensorView::AegonFitq { .. } => unreachable!("handled above"),
         TensorView::Gguf { ggml_type, bytes, rows, cols } => {
             let row_stride = ggml_type.row_bytes(cols).expect("valid gguf row stride");
             assert!(bytes.len() >= rows * row_stride, "gemm_view_pool gguf bytes too short");

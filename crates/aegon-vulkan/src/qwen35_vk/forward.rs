@@ -1,5 +1,110 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_dense_proj_verify(
+    vk: &VkContext,
+    slab: &VkBuf,
+    mat: &MatSlice,
+    act_buf: &VkBuf,
+    x_raw_off: u32,
+    x_off: u32,
+    rot_off: u32,
+    y_off: u32,
+    batch: u32,
+    rot_barrier_after: bool,
+) -> Result<(), String> {
+    if mat.kind == MatKind::Fitq {
+        vk.dispatch_fitq_mat(
+            slab,
+            mat,
+            act_buf,
+            act_buf,
+            act_buf,
+            x_raw_off,
+            rot_off,
+            y_off,
+            batch,
+            mat.rows,
+        )?;
+        if rot_barrier_after && mat.fitq.rot_in > 1 {
+            vk.barrier();
+        }
+        Ok(())
+    } else {
+        vk.dispatch_mat_verify(
+            slab,
+            mat,
+            None,
+            act_buf,
+            act_buf,
+            x_off / 4,
+            y_off,
+            batch,
+            mat.rows,
+            1.0,
+            0,
+            0,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_dense_glu_verify(
+    vk: &VkContext,
+    slab: &VkBuf,
+    gate: &MatSlice,
+    up: &MatSlice,
+    act_buf: &VkBuf,
+    x_raw_off: u32,
+    x_off: u32,
+    rot_off: u32,
+    y_off: u32,
+    tmp_up_off: u32,
+    batch: u32,
+) -> Result<(), String> {
+    if gate.kind == MatKind::Fitq || up.kind == MatKind::Fitq {
+        let need_rot_bar = up.kind == MatKind::Fitq && up.fitq.rot_in > 1;
+        dispatch_dense_proj_verify(
+            vk, slab, gate, act_buf, x_raw_off, x_off, rot_off, y_off, batch, need_rot_bar,
+        )?;
+        dispatch_dense_proj_verify(
+            vk, slab, up, act_buf, x_raw_off, x_off, rot_off, tmp_up_off, batch, false,
+        )?;
+        vk.barrier();
+        let cnt = batch * gate.rows;
+        vk.dispatch(
+            &vk.p_act_mul,
+            &[act_buf, act_buf, act_buf],
+            &ActMulPush {
+                count: cnt,
+                a_off: y_off,
+                b_off: tmp_up_off,
+                d_off: y_off,
+                mode: 0,
+                alpha: 1.0,
+                b_stride: 0,
+            },
+            cnt.div_ceil(64),
+            1,
+            1,
+        )
+    } else {
+        vk.dispatch_mat_verify_glu(
+            slab,
+            gate,
+            up,
+            act_buf,
+            act_buf,
+            x_off / 4,
+            y_off,
+            tmp_up_off,
+            batch,
+            gate.rows,
+            0,
+        )
+    }
+}
+
 impl Qwen35VulkanSession {
     pub(super) fn run_forward_batch(
         &mut self,
@@ -185,8 +290,30 @@ impl Qwen35VulkanSession {
                     } else {
                         self.off_norm
                     };
-                    vk.dispatch_mat_verify(attn_slab, qkv, None, &self.act_buf, &self.act_buf, in_x / 4, qkv_off, b_u, qkv.rows, 1.0, 0, 0)?;
-                    vk.dispatch_mat_verify(attn_slab, gate, None, &self.act_buf, &self.act_buf, in_x / 4, self.off_z, b_u, gate.rows, 1.0, 0, 0)?;
+                    dispatch_dense_proj_verify(
+                        vk,
+                        attn_slab,
+                        qkv,
+                        &self.act_buf,
+                        self.off_norm,
+                        in_x,
+                        self.off_rot,
+                        qkv_off,
+                        b_u,
+                        gate.kind == MatKind::Fitq && gate.fitq.rot_in > 1,
+                    )?;
+                    dispatch_dense_proj_verify(
+                        vk,
+                        attn_slab,
+                        gate,
+                        &self.act_buf,
+                        self.off_norm,
+                        in_x,
+                        self.off_rot,
+                        self.off_z,
+                        b_u,
+                        false,
+                    )?;
                     vk.dispatch(
                         &vk.p_f32_gemv,
                         &[attn_slab, &self.act_buf, &self.act_buf],
@@ -264,7 +391,18 @@ impl Qwen35VulkanSession {
                     } else {
                         self.off_attn_out
                     };
-                    vk.dispatch_mat_verify(attn_slab, ssm_out, None, &self.act_buf, &self.act_buf, out_x / 4, self.off_o, b_u, ssm_out.rows, 1.0, 0, 0)?;
+                    dispatch_dense_proj_verify(
+                        vk,
+                        attn_slab,
+                        ssm_out,
+                        &self.act_buf,
+                        self.off_attn_out,
+                        out_x,
+                        self.off_rot,
+                        self.off_o,
+                        b_u,
+                        false,
+                    )?;
                     vk.barrier();
                     if prof { vk.prof_mark("dn_out"); }
                 }
@@ -282,9 +420,43 @@ impl Qwen35VulkanSession {
                     } else {
                         self.off_norm
                     };
-                    vk.dispatch_mat_verify(attn_slab, q, None, &self.act_buf, &self.act_buf, in_x / 4, self.off_qkv, b_u, q.rows, 1.0, 0, 0)?;
-                    vk.dispatch_mat_verify(attn_slab, k, None, &self.act_buf, &self.act_buf, in_x / 4, self.off_k, b_u, k.rows, 1.0, 0, 0)?;
-                    vk.dispatch_mat_verify(attn_slab, v, None, &self.act_buf, &self.act_buf, in_x / 4, self.off_v, b_u, v.rows, 1.0, 0, 0)?;
+                    dispatch_dense_proj_verify(
+                        vk,
+                        attn_slab,
+                        q,
+                        &self.act_buf,
+                        self.off_norm,
+                        in_x,
+                        self.off_rot,
+                        self.off_qkv,
+                        b_u,
+                        (k.kind == MatKind::Fitq && k.fitq.rot_in > 1)
+                            || (v.kind == MatKind::Fitq && v.fitq.rot_in > 1),
+                    )?;
+                    dispatch_dense_proj_verify(
+                        vk,
+                        attn_slab,
+                        k,
+                        &self.act_buf,
+                        self.off_norm,
+                        in_x,
+                        self.off_rot,
+                        self.off_k,
+                        b_u,
+                        v.kind == MatKind::Fitq && v.fitq.rot_in > 1,
+                    )?;
+                    dispatch_dense_proj_verify(
+                        vk,
+                        attn_slab,
+                        v,
+                        &self.act_buf,
+                        self.off_norm,
+                        in_x,
+                        self.off_rot,
+                        self.off_v,
+                        b_u,
+                        false,
+                    )?;
                     if *head_gate_vec4 != u32::MAX {
                         vk.dispatch(
                             &vk.p_f32_gemv,
@@ -386,7 +558,18 @@ impl Qwen35VulkanSession {
                     } else {
                         self.off_attn_out
                     };
-                    vk.dispatch_mat_verify(attn_slab, o, None, &self.act_buf, &self.act_buf, o_x / 4, self.off_o, b_u, o.rows, 1.0, 0, 0)?;
+                    dispatch_dense_proj_verify(
+                        vk,
+                        attn_slab,
+                        o,
+                        &self.act_buf,
+                        self.off_attn_out,
+                        o_x,
+                        self.off_rot,
+                        self.off_o,
+                        b_u,
+                        false,
+                    )?;
                     vk.barrier();
                     if prof { vk.prof_mark("attn_o"); }
                 }
@@ -407,7 +590,18 @@ impl Qwen35VulkanSession {
                     } else {
                         self.off_norm
                     };
-                    vk.dispatch_mat_verify(attn_slab, in_proj, None, &self.act_buf, &self.act_buf, in_x / 4, self.off_qkv, b_u, in_proj.rows, 1.0, 0, 0)?;
+                    dispatch_dense_proj_verify(
+                        vk,
+                        attn_slab,
+                        in_proj,
+                        &self.act_buf,
+                        self.off_norm,
+                        in_x,
+                        self.off_rot,
+                        self.off_qkv,
+                        b_u,
+                        false,
+                    )?;
                     vk.barrier();
                     if prof { vk.prof_mark("sc_in"); }
 
@@ -437,7 +631,18 @@ impl Qwen35VulkanSession {
                     } else {
                         self.off_attn_out
                     };
-                    vk.dispatch_mat_verify(attn_slab, out_proj, None, &self.act_buf, &self.act_buf, out_x / 4, self.off_o, b_u, out_proj.rows, 1.0, 0, 0)?;
+                    dispatch_dense_proj_verify(
+                        vk,
+                        attn_slab,
+                        out_proj,
+                        &self.act_buf,
+                        self.off_attn_out,
+                        out_x,
+                        self.off_rot,
+                        self.off_o,
+                        b_u,
+                        false,
+                    )?;
                     vk.barrier();
                     if prof { vk.prof_mark("sc_out"); }
                 }
@@ -473,18 +678,18 @@ impl Qwen35VulkanSession {
                     } else {
                         self.off_norm
                     };
-                    vk.dispatch_mat_verify_glu(
+                    dispatch_dense_glu_verify(
+                        vk,
                         ffn_gu_slab,
                         gate,
                         up,
                         &self.act_buf,
-                        &self.act_buf,
-                        mlp_x / 4,
+                        self.off_norm,
+                        mlp_x,
+                        self.off_rot,
                         self.off_mlp_act,
                         self.off_mlp_up,
                         b_u,
-                        gate.rows,
-                        0,
                     )?;
                     vk.barrier();
                     if prof { vk.prof_mark("ffn_gu"); }
@@ -496,7 +701,18 @@ impl Qwen35VulkanSession {
                     } else {
                         self.off_mlp_act
                     };
-                    vk.dispatch_mat_verify(ffn_down_slab, down, None, &self.act_buf, &self.act_buf, down_x / 4, self.off_o, b_u, down.rows, 1.0, 0, 0)?;
+                    dispatch_dense_proj_verify(
+                        vk,
+                        ffn_down_slab,
+                        down,
+                        &self.act_buf,
+                        self.off_mlp_act,
+                        down_x,
+                        self.off_rot,
+                        self.off_o,
+                        b_u,
+                        false,
+                    )?;
                     vk.barrier();
                     if prof { vk.prof_mark("ffn_down"); }
                 }
@@ -536,18 +752,18 @@ impl Qwen35VulkanSession {
                         } else {
                             self.off_norm
                         };
-                        vk.dispatch_mat_verify_glu(
+                        dispatch_dense_glu_verify(
+                            vk,
                             &m.slabs[sh.gu_slab_idx],
                             &sh.gate,
                             &sh.up,
                             &self.act_buf,
-                            &self.act_buf,
-                            sh_in / 4,
+                            self.off_norm,
+                            sh_in,
+                            self.off_rot,
                             self.off_mlp_act,
                             self.off_mlp_up,
                             b_u,
-                            sh.gate.rows,
-                            0,
                         )?;
                     }
                     vk.dispatch(
@@ -588,19 +804,17 @@ impl Qwen35VulkanSession {
                         } else {
                             self.off_mlp_act
                         };
-                        vk.dispatch_mat_verify(
+                        dispatch_dense_proj_verify(
+                            vk,
                             &m.slabs[sh.down_slab_idx],
                             &sh.down,
-                            None,
                             &self.act_buf,
-                            &self.act_buf,
-                            sh_down_x / 4,
+                            self.off_mlp_act,
+                            sh_down_x,
+                            self.off_rot,
                             self.off_o,
                             b_u,
-                            sh.down.rows,
-                            1.0,
-                            0,
-                            0,
+                            false,
                         )?;
                     }
                     vk.barrier();
@@ -731,18 +945,18 @@ impl Qwen35VulkanSession {
                         } else {
                             self.off_norm
                         };
-                        vk.dispatch_mat_verify_glu(
+                        dispatch_dense_glu_verify(
+                            vk,
                             &m.slabs[sh.gu_slab_idx],
                             &sh.gate,
                             &sh.up,
                             &self.act_buf,
-                            &self.act_buf,
-                            sh_in / 4,
+                            self.off_norm,
+                            sh_in,
+                            self.off_rot,
                             self.off_mlp_act,
                             self.off_mlp_up,
                             b_u,
-                            sh.gate.rows,
-                            0,
                         )?;
                     }
                     vk.dispatch(
@@ -783,19 +997,17 @@ impl Qwen35VulkanSession {
                         } else {
                             self.off_mlp_act
                         };
-                        vk.dispatch_mat_verify(
+                        dispatch_dense_proj_verify(
+                            vk,
                             &m.slabs[sh.down_slab_idx],
                             &sh.down,
-                            None,
                             &self.act_buf,
-                            &self.act_buf,
-                            sh_down_x / 4,
+                            self.off_mlp_act,
+                            sh_down_x,
+                            self.off_rot,
                             self.off_o,
                             b_u,
-                            sh.down.rows,
-                            1.0,
-                            0,
-                            0,
+                            false,
                         )?;
                     }
                     vk.barrier();
@@ -853,18 +1065,18 @@ impl Qwen35VulkanSession {
                         } else {
                             self.off_norm
                         };
-                        vk.dispatch_mat_verify_glu(
+                        dispatch_dense_glu_verify(
+                            vk,
                             &m.slabs[sh.gu_slab_idx],
                             &sh.gate,
                             &sh.up,
                             &self.act_buf,
-                            &self.act_buf,
-                            sh_in / 4,
+                            self.off_norm,
+                            sh_in,
+                            self.off_rot,
                             self.off_mlp_act,
                             self.off_mlp_up,
                             b_u,
-                            sh.gate.rows,
-                            0,
                         )?;
                     }
                     vk.dispatch(
@@ -904,19 +1116,17 @@ impl Qwen35VulkanSession {
                         } else {
                             self.off_mlp_act
                         };
-                        vk.dispatch_mat_verify(
+                        dispatch_dense_proj_verify(
+                            vk,
                             &m.slabs[sh.down_slab_idx],
                             &sh.down,
-                            None,
                             &self.act_buf,
-                            &self.act_buf,
-                            sh_down_x / 4,
+                            self.off_mlp_act,
+                            sh_down_x,
+                            self.off_rot,
                             self.off_o,
                             b_u,
-                            sh.down.rows,
-                            1.0,
-                            0,
-                            0,
+                            false,
                         )?;
                     }
                     vk.barrier();

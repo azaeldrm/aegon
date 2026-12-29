@@ -213,7 +213,9 @@ pub(crate) fn packed_matrix_bytes_u64(
     weights: &aegon_core::weights::WeightSource,
     name: &str,
 ) -> Result<u64, String> {
-    let sz = if weights.is_q2_g64(name) {
+    let sz = if weights.is_fitq(name) {
+        weights.fitq_matrix_size_bytes(name)?
+    } else if weights.is_q2_g64(name) {
         weights.q2_g64_soa_size_bytes(name)?
     } else if weights.is_q2_g32(name) {
         weights.q2_g32_soa_size_bytes(name)?

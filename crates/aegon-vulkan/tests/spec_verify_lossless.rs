@@ -150,6 +150,7 @@ fn test_verify_kernels_and_argmax_ties_bit_exact() {
             MatKind::Q3G32 => (base_w, base_w + rows * ng32 * 2, base_w + rows * ng32 * 3),
             MatKind::Q2G32 => (base_w, 0, base_w + rows * ng32 * 2),
             MatKind::Q2G64 => (base_w, 0, base_w + rows * ng64 * 4),
+            MatKind::Fitq => unreachable!("FITQ matrix not tested in spec_verify_lossless"),
         };
         MatSlice {
             kind,
@@ -159,6 +160,7 @@ fn test_verify_kernels_and_argmax_ties_bit_exact() {
             rows,
             cols,
             had_log2: 0,
+            ..Default::default()
         }
     };
 
@@ -176,6 +178,7 @@ fn test_verify_kernels_and_argmax_ties_bit_exact() {
             let n_sc_words = match kind {
                 MatKind::Q4G32 | MatKind::Q3G32 | MatKind::Q2G32 => (rows * (cols / 32)).div_ceil(2),
                 MatKind::Q2G64 => (rows * (cols / 64)).div_ceil(2),
+                MatKind::Fitq => unreachable!("FITQ matrix not tested in spec_verify_lossless"),
             } as usize;
             let sc_start = m.sc_word_off as usize;
             for w in &mut slab_u32[sc_start..sc_start + n_sc_words] {

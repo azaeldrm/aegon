@@ -2432,3 +2432,201 @@ fn real_lfm2_5_8b_q3m() {
         300,
     );
 }
+
+#[test]
+fn dense_fitq_vk_parity() {
+    use aegon_core::fitq::{
+        FITQ_PLAIN8_CODE_ID, FitqMatrixPackInput, fitq_code_by_name, pack_fitq_matrix_record,
+    };
+
+    let make_sign_words = |n: usize, rng: &mut Rng| -> Vec<u32> {
+        (0..n.div_ceil(32)).map(|_| rng.next_u64() as u32).collect()
+    };
+    let make_fitq_mat = |rows: usize,
+                         cols: usize,
+                         code_name: &str,
+                         rot_in: usize,
+                         rot_out: usize,
+                         rng: &mut Rng|
+     -> Vec<u8> {
+        let s_row: Vec<f32> = if code_name == "plain8" {
+            (0..rows).map(|r| 0.0003 + 0.000004 * (r as f32)).collect()
+        } else {
+            (0..rows).map(|r| 0.002 + 0.00004 * (r as f32)).collect()
+        };
+        let in_sw = if rot_in > 1 {
+            Some(make_sign_words(cols, rng))
+        } else {
+            None
+        };
+        let out_sw = if rot_out > 1 {
+            Some(make_sign_words(rows, rng))
+        } else {
+            None
+        };
+        let (code_id, unit, raw) = if code_name == "plain8" {
+            let bytes: Vec<u8> = (0..rows * cols)
+                .map(|_| (rng.next_u64() & 0xFF) as u8)
+                .collect();
+            (FITQ_PLAIN8_CODE_ID, 1.0f32, bytes)
+        } else {
+            let spec = fitq_code_by_name(code_name).unwrap();
+            let nw = (rows / 16) * (cols / 16) * spec.words_per_tile;
+            let mut bytes = Vec::with_capacity(nw * 4);
+            for _ in 0..nw {
+                bytes.extend_from_slice(&(rng.next_u64() as u32).to_le_bytes());
+            }
+            (spec.id, spec.default_unit, bytes)
+        };
+        let (rec, _) = pack_fitq_matrix_record(
+            rows,
+            cols,
+            &FitqMatrixPackInput {
+                code_id,
+                rot_in,
+                rot_out,
+                unit,
+                streams_or_u8: &raw,
+                s_row: &s_row,
+                in_signs_words: in_sw.as_deref(),
+                out_signs_words: out_sw.as_deref(),
+            },
+        )
+        .unwrap();
+        rec
+    };
+
+    let hs = 128usize;
+    let inter = 256usize;
+    let num_heads = 2usize;
+    let num_kv_heads = 1usize;
+    let head_dim = 64usize;
+    let q_dim = num_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let vocab_size = 64usize;
+    let max_ctx = 64usize;
+
+    let mut rng = Rng::new(0xF17C_D3A5_E001_0007);
+    let cfg = Qwen35Config {
+        vocab_size,
+        hidden_size: hs,
+        intermediate_size: inter,
+        num_hidden_layers: 2,
+        full_attention_interval: 1,
+        num_attention_heads: num_heads,
+        num_key_value_heads: num_kv_heads,
+        head_dim,
+        rotary_dim: head_dim,
+        mrope_sections: Qwen35Config::default_mrope_sections(head_dim),
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-5,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_inner_size: 0,
+        tie_word_embeddings: false,
+        eos_token_ids: vec![2],
+        qk_norm: true,
+        gated_attention: false,
+        attention_scale: 1.0 / (head_dim as f32).sqrt(),
+        moe: None,
+        conv_mix: None,
+    };
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_vk_dense_fitq_parity_{}.aegon",
+        std::process::id()
+    ));
+    let mut wr = AegonWriter::create(
+        &path,
+        ArchId::GqaDense,
+        &cfg.to_json_bytes(),
+        &make_minimal_tokenizer(vocab_size),
+    )
+    .unwrap();
+    add_embed_matrix(&mut wr, "token_embd.weight", vocab_size, hs, SynthQuant::Q4, &mut rng, 0.2);
+    add_quant_matrix(&mut wr, "output.weight", vocab_size, hs, SynthQuant::Q4, &mut rng, 0.15);
+    add_f32_vec(&mut wr, "output_norm.weight", &vec![1.0f32; hs]);
+
+    let layer_specs: [[(&str, &str, usize, usize, usize, usize); 7]; 2] = [
+        [
+            ("attn_q.weight", "fq2", q_dim, hs, 64, 1),
+            ("attn_k.weight", "fq2p5", kv_dim, hs, 64, 32),
+            ("attn_v.weight", "fq3", kv_dim, hs, 1, 1),
+            ("attn_output.weight", "plain8", hs, q_dim, 64, 32),
+            ("ffn_gate.weight", "fq2", inter, hs, 64, 32),
+            ("ffn_up.weight", "fq2p5", inter, hs, 64, 1),
+            ("ffn_down.weight", "fq3", hs, inter, 64, 32),
+        ],
+        [
+            ("attn_q.weight", "plain8", q_dim, hs, 64, 1),
+            ("attn_k.weight", "fq3", kv_dim, hs, 64, 32),
+            ("attn_v.weight", "fq2", kv_dim, hs, 64, 32),
+            ("attn_output.weight", "fq2p5", hs, q_dim, 1, 1),
+            ("ffn_gate.weight", "plain8", inter, hs, 64, 32),
+            ("ffn_up.weight", "fq3", inter, hs, 64, 1),
+            ("ffn_down.weight", "fq2", hs, inter, 1, 32),
+        ],
+    ];
+
+    for (l, specs) in layer_specs.iter().enumerate() {
+        let p = format!("blk.{l}");
+        let attn_norm: Vec<f32> = (0..hs).map(|_| 0.9 + rng.f32(0.1)).collect();
+        let post_norm: Vec<f32> = (0..hs).map(|_| 0.9 + rng.f32(0.1)).collect();
+        let q_norm: Vec<f32> = (0..head_dim).map(|_| 0.9 + rng.f32(0.1)).collect();
+        let k_norm: Vec<f32> = (0..head_dim).map(|_| 0.9 + rng.f32(0.1)).collect();
+        add_f32_vec(&mut wr, &format!("{p}.attn_norm.weight"), &attn_norm);
+        add_f32_vec(&mut wr, &format!("{p}.post_attention_norm.weight"), &post_norm);
+        add_f32_vec(&mut wr, &format!("{p}.attn_q_norm.weight"), &q_norm);
+        add_f32_vec(&mut wr, &format!("{p}.attn_k_norm.weight"), &k_norm);
+        for &(suffix, code_name, rows, cols, rot_in, rot_out) in specs {
+            let blob = make_fitq_mat(rows, cols, code_name, rot_in, rot_out, &mut rng);
+            wr.add_tensor(
+                &format!("{p}.{suffix}"),
+                DType::Fitq,
+                &[rows as u64, cols as u64],
+                &blob,
+            )
+            .unwrap();
+        }
+    }
+    wr.finish().unwrap();
+
+    let cpu_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&path).unwrap()).unwrap());
+    let vk_model = Arc::new(Qwen35VulkanModel::load(WeightSource::open(&path).unwrap(), max_ctx).unwrap());
+    let mut cpu_sess = Qwen35CpuSession::new(cpu_model, max_ctx, 2);
+    let mut vk_sess = Qwen35VulkanSession::new(vk_model, max_ctx).unwrap();
+
+    let decode_ids = [1u32, 7, 13, 29, 3, 41];
+    for (step, &tid) in decode_ids.iter().enumerate() {
+        cpu_sess.forward_token(tid, true).unwrap();
+        vk_sess.forward_token(tid, true).unwrap();
+        let diff = max_abs_diff(&vk_sess.logits, &cpu_sess.logits);
+        assert!(
+            diff <= 1e-3,
+            "dense_fitq_vk_parity decode step={step} max_abs={diff:.3e} > 1e-3"
+        );
+    }
+
+    let prompt: Vec<u32> = (0..32u32).map(|i| (i * 5 + 3) % vocab_size as u32).collect();
+    cpu_sess.reset();
+    vk_sess.reset();
+    cpu_sess.prefill_tokens(&prompt).unwrap();
+    vk_sess.prefill_tokens(&prompt).unwrap();
+    let pf_diff = max_abs_diff(&vk_sess.logits, &cpu_sess.logits);
+    assert!(
+        pf_diff <= 1e-3,
+        "dense_fitq_vk_parity prefill B=32 max_abs={pf_diff:.3e} > 1e-3"
+    );
+
+    cpu_sess.forward_token(11, true).unwrap();
+    vk_sess.forward_token(11, true).unwrap();
+    let post_diff = max_abs_diff(&vk_sess.logits, &cpu_sess.logits);
+    assert!(
+        post_diff <= 1e-3,
+        "dense_fitq_vk_parity post-prefill decode max_abs={post_diff:.3e} > 1e-3"
+    );
+
+    let _ = fs::remove_file(&path);
+}

@@ -231,6 +231,7 @@ fn mat_kind_code(k: MatKind) -> u32 {
         MatKind::Q3G32 => 1,
         MatKind::Q2G32 => 2,
         MatKind::Q2G64 => 3,
+        MatKind::Fitq => unreachable!("FITQ matrix not supported in mtp_gemma4_vk"),
     }
 }
 

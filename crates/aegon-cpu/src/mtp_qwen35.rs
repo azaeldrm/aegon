@@ -720,7 +720,8 @@ impl Qwen35HeadSource {
                 TensorView::AegonQ4Soa { rows, .. }
                 | TensorView::AegonQ3Soa { rows, .. }
                 | TensorView::AegonQ2G32Soa { rows, .. }
-                | TensorView::AegonQ2G64Soa { rows, .. } => Ok(rows.max(eff_shortlist)),
+                | TensorView::AegonQ2G64Soa { rows, .. }
+                | TensorView::AegonFitq { rows, .. } => Ok(rows.max(eff_shortlist)),
                 _ => Ok(eff_shortlist),
             },
             Self::Standalone { .. } => Ok(eff_shortlist),
@@ -828,7 +829,8 @@ impl Qwen35HeadSource {
                             | TensorView::AegonQ8RowPacked { rows, .. }
                             | TensorView::AegonQ3Soa { rows, .. }
                             | TensorView::AegonQ2G32Soa { rows, .. }
-                            | TensorView::AegonQ2G64Soa { rows, .. } => rows,
+                            | TensorView::AegonQ2G64Soa { rows, .. }
+                            | TensorView::AegonFitq { rows, .. } => rows,
                             _ => unreachable!(),
                         };
                         if prefix_logits.len() < rows {

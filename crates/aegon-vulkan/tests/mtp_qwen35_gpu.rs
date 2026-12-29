@@ -640,6 +640,7 @@ fn target_head_and_embed_all_quant_formats_and_hadamard() {
                             cols: h as u32,
                             kind,
                             had_log2,
+                            ..Default::default()
                         },
                     )
                 }
@@ -667,6 +668,7 @@ fn target_head_and_embed_all_quant_formats_and_hadamard() {
                             cols: h as u32,
                             kind,
                             had_log2,
+                            ..Default::default()
                         },
                     )
                 }
@@ -692,6 +694,7 @@ fn target_head_and_embed_all_quant_formats_and_hadamard() {
                             cols: h as u32,
                             kind,
                             had_log2,
+                            ..Default::default()
                         },
                     )
                 }
@@ -717,9 +720,11 @@ fn target_head_and_embed_all_quant_formats_and_hadamard() {
                             cols: h as u32,
                             kind,
                             had_log2,
+                            ..Default::default()
                         },
                     )
                 }
+                MatKind::Fitq => unreachable!("FITQ matrix not tested in mtp_qwen35_gpu"),
             };
             let mut sb = SlabBuilder::new();
             sb.data = slab_bytes;

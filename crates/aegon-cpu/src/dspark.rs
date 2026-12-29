@@ -673,6 +673,7 @@ impl DSparkTargetHead {
                     | TensorView::AegonQ3Soa { rows, cols, .. }
                     | TensorView::AegonQ2G32Soa { rows, cols, .. }
                     | TensorView::AegonQ2G64Soa { rows, cols, .. }
+                    | TensorView::AegonFitq { rows, cols, .. }
                     | TensorView::Gguf { rows, cols, .. } => (rows, cols),
                 };
                 if rows != vocab_size || cols != hidden_size {

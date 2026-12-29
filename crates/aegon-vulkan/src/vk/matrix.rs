@@ -7,6 +7,17 @@ pub enum MatKind {
     Q3G32,
     Q2G32,
     Q2G64,
+    Fitq,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FitqMatMeta {
+    pub code_id: u32,
+    pub rot_in: u32,
+    pub rot_out: u32,
+    pub unit_bits: u32,
+    pub in_signs_word_off: u32,
+    pub out_signs_word_off: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -18,6 +29,7 @@ pub struct MatSlice {
     pub cols: u32,
     pub kind: MatKind,
     pub had_log2: u32,
+    pub fitq: FitqMatMeta,
 }
 
 impl MatSlice {
@@ -36,6 +48,7 @@ impl MatSlice {
             cols: m.cols,
             kind: MatKind::Q4G32,
             had_log2,
+            fitq: FitqMatMeta::default(),
         }
     }
 
@@ -46,6 +59,7 @@ impl MatSlice {
             MatKind::Q2G32 => vk.p_q2g32_trunk_gemm_dp4a.is_some() || vk.p_q2g32_gemm_dp4a_tiled.is_some(),
             MatKind::Q2G64 => vk.p_q2g64_gemm_dp4a.is_some() || vk.p_q2g64_gemm_dp4a_tiled.is_some(),
             MatKind::Q4G32 => !(batch >= 8 && vk.p_q4_gemm_f16.is_some()) && vk.p_q4_gemm_dp4a.is_some(),
+            MatKind::Fitq => false,
         }
     }
 
@@ -77,6 +91,48 @@ pub fn push_matrix_auto(
     name: &str,
 ) -> Result<MatSlice, String> {
     let had_log2 = weights.hadamard_log2(name);
+    if weights.is_fitq(name) {
+        let aligned = aegon_core::format::align_up(
+            sb.data.len() as u64,
+            aegon_core::format::DATA_ALIGN,
+        ) as usize;
+        sb.data.resize(aligned, 0);
+        let start = sb.data.len();
+        let (bytes, hdr) = weights.fitq_matrix_bytes(name)?;
+        if hdr.rot_in > 2048 || hdr.rot_out > 2048 {
+            return Err(format!(
+                "FITQ matrix '{name}' rot_in={} rot_out={} exceeds Vulkan FWHT limit 2048",
+                hdr.rot_in, hdr.rot_out
+            ));
+        }
+        sb.data.extend_from_slice(bytes);
+        let base_w = (start / 4) as u32;
+        return Ok(MatSlice {
+            qs_word_off: base_w + hdr.streams_off_w,
+            hi1_word_off: 0,
+            sc_word_off: base_w + hdr.srow_off_w,
+            rows: hdr.rows,
+            cols: hdr.cols,
+            kind: MatKind::Fitq,
+            had_log2: 0,
+            fitq: FitqMatMeta {
+                code_id: hdr.code_id,
+                rot_in: hdr.rot_in,
+                rot_out: hdr.rot_out,
+                unit_bits: hdr.unit_bits,
+                in_signs_word_off: if hdr.rot_in > 1 {
+                    base_w + hdr.in_signs_off_w
+                } else {
+                    0
+                },
+                out_signs_word_off: if hdr.rot_out > 1 {
+                    base_w + hdr.out_signs_off_w
+                } else {
+                    0
+                },
+            },
+        });
+    }
     if weights.is_q2_g64(name) {
         let aligned = aegon_core::format::align_up(
             sb.data.len() as u64,
@@ -97,6 +153,7 @@ pub fn push_matrix_auto(
             cols: cols as u32,
             kind: MatKind::Q2G64,
             had_log2,
+            fitq: FitqMatMeta::default(),
         })
     } else if weights.is_q2_g32(name) {
         let aligned = aegon_core::format::align_up(
@@ -118,6 +175,7 @@ pub fn push_matrix_auto(
             cols: cols as u32,
             kind: MatKind::Q2G32,
             had_log2,
+            fitq: FitqMatMeta::default(),
         })
     } else if weights.is_q3_g32(name) {
         let aligned = aegon_core::format::align_up(
@@ -140,6 +198,7 @@ pub fn push_matrix_auto(
             cols: cols as u32,
             kind: MatKind::Q3G32,
             had_log2,
+            fitq: FitqMatMeta::default(),
         })
     } else {
         let loc = sb.push_q4_matrix(weights, name)?;
@@ -161,6 +220,9 @@ pub fn build_lm_head_chunks_auto(
 ) -> Result<Vec<MixedLmHeadChunk>, String> {
     const MAX_CHUNK_BYTES: usize = 112 * 1024 * 1024;
     let had_log2 = weights.hadamard_log2(name);
+    if weights.is_fitq(name) {
+        return Err(format!("FITQ lm_head is not supported on Vulkan for '{name}'"));
+    }
     if weights.is_q2_g64(name) {
         let view = weights.matrix(name)?;
         let (bytes, total_rows, cols) = match view {
@@ -196,6 +258,7 @@ pub fn build_lm_head_chunks_auto(
                     cols: cols as u32,
                     kind: MatKind::Q2G64,
                     had_log2,
+                    fitq: FitqMatMeta::default(),
                 },
                 row_start: row_start as u32,
             });
@@ -238,6 +301,7 @@ pub fn build_lm_head_chunks_auto(
                     cols: cols as u32,
                     kind: MatKind::Q2G32,
                     had_log2,
+                    fitq: FitqMatMeta::default(),
                 },
                 row_start: row_start as u32,
             });
@@ -301,6 +365,7 @@ pub fn build_lm_head_chunks_auto(
                 cols: cols as u32,
                 kind: MatKind::Q3G32,
                 had_log2,
+                fitq: FitqMatMeta::default(),
             },
             row_start: row_start as u32,
         });

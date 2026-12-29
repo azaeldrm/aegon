@@ -616,6 +616,99 @@ impl VkContext {
         }
     }
 
+    pub fn dispatch_fitq_mat(
+        &self,
+        slab: &VkBuf,
+        mat: &MatSlice,
+        x_buf: &VkBuf,
+        rot_buf: &VkBuf,
+        y_buf: &VkBuf,
+        x_f32_off: u32,
+        rot_f32_off: u32,
+        y_f32_off: u32,
+        batch: u32,
+        y_row_stride: u32,
+    ) -> Result<(), String> {
+        if mat.rows == 0 || batch == 0 {
+            return Ok(());
+        }
+        debug_assert_eq!(mat.kind, MatKind::Fitq);
+        if mat.fitq.rot_out > 1 && y_row_stride != mat.rows {
+            return Err(format!(
+                "FITQ rot_out={} requires y_row_stride ({y_row_stride}) == rows ({})",
+                mat.fitq.rot_out, mat.rows
+            ));
+        }
+        let (gemm_x_buf, gemm_x_off) = if mat.fitq.rot_in > 1 {
+            let nb = batch * (mat.cols / mat.fitq.rot_in);
+            self.dispatch(
+                &self.p_fitq_fwht,
+                &[x_buf, rot_buf, slab, x_buf],
+                &FitqFwhtPush {
+                    total_blocks: nb,
+                    block_size: mat.fitq.rot_in,
+                    vec_len: mat.cols,
+                    x_f32_off,
+                    y_f32_off: rot_f32_off,
+                    signs_word_off: mat.fitq.in_signs_word_off,
+                    idx_off: 0xFFFF_FFFF,
+                    mode: 1,
+                    batch,
+                },
+                nb,
+                1,
+                1,
+            )?;
+            self.barrier();
+            (rot_buf, rot_f32_off)
+        } else {
+            (x_buf, x_f32_off)
+        };
+        self.dispatch(
+            &self.p_fitq_gemm,
+            &[slab, gemm_x_buf, y_buf],
+            &FitqGemmPush {
+                rows: mat.rows,
+                cols: mat.cols,
+                streams_word_off: mat.qs_word_off,
+                srow_word_off: mat.sc_word_off,
+                code_id: mat.fitq.code_id,
+                unit_bits: mat.fitq.unit_bits,
+                x_f32_off: gemm_x_off,
+                y_f32_off,
+                batch,
+                y_row_stride,
+                x_row_stride: mat.cols,
+            },
+            mat.rows.div_ceil(16),
+            batch,
+            1,
+        )?;
+        if mat.fitq.rot_out > 1 {
+            self.barrier();
+            let nb = batch * (mat.rows / mat.fitq.rot_out);
+            self.dispatch(
+                &self.p_fitq_fwht,
+                &[y_buf, y_buf, slab, y_buf],
+                &FitqFwhtPush {
+                    total_blocks: nb,
+                    block_size: mat.fitq.rot_out,
+                    vec_len: mat.rows,
+                    x_f32_off: y_f32_off,
+                    y_f32_off,
+                    signs_word_off: mat.fitq.out_signs_word_off,
+                    idx_off: 0xFFFF_FFFF,
+                    mode: 2,
+                    batch,
+                },
+                nb,
+                1,
+                1,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn dispatch_mat_gemm(
         &self,
         slab: &VkBuf,
@@ -775,6 +868,7 @@ impl VkContext {
                     )
                 }
             }
+            MatKind::Fitq => Err("FITQ matrix requires dispatch_fitq_mat".into()),
         }
     }
 
@@ -853,6 +947,7 @@ impl VkContext {
                     add_to_y,
                 },
             ),
+            MatKind::Fitq => Err("FITQ matrix requires dispatch_fitq_mat".into()),
         }
     }
 
@@ -936,6 +1031,7 @@ impl VkContext {
                         mode,
                     },
                 ),
+                MatKind::Fitq => Err("FITQ matrix requires dispatch_fitq_mat".into()),
             }
         } else {
             self.dispatch_mat_gemv(slab, gate, None, x_buf, y_buf, x_vec4_off, y_f32_off, 1.0, 0)?;

@@ -285,6 +285,9 @@ impl Qwen4MoeVulkanSession {
                                 1,
                             )?;
                         }
+                        MatKind::Fitq => {
+                            return Err("FITQ shared expert not supported in qwen4_moe_vk".into());
+                        }
                     }
                 } else {
                     let x_stride_v4 = gate.cols >> 2;

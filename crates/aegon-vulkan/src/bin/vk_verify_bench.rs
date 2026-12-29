@@ -109,6 +109,7 @@ fn fill_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
                 rows: rows as u32,
                 cols: cols as u32,
                 had_log2: 0,
+                ..Default::default()
             }
         }
         MatKind::Q4G32 => {
@@ -131,6 +132,7 @@ fn fill_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
                 rows: rows as u32,
                 cols: cols as u32,
                 had_log2: 0,
+                ..Default::default()
             }
         }
         _ => unreachable!(),

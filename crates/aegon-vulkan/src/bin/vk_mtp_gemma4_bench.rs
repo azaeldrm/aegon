@@ -270,6 +270,7 @@ fn build_synth_target_embed_chunks(vk: &VkContext, vocab: usize, bh: usize) -> V
                 cols: bh as u32,
                 kind: MatKind::Q4G32,
                 had_log2: 0,
+                ..Default::default()
             },
             row_start: row_start as u32,
         });

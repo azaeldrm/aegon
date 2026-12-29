@@ -1705,3 +1705,405 @@ fn gqa_dense_moe_rotated_trunk_had64_and_packed_experts_cpu_parity() {
         "Q4 rotated trunk vs BF16 reference cosine too low: {cos_q4_vs_bf:.6}"
     );
 }
+
+fn fitq_test_rng_u32(state: &mut u64) -> u32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    (x >> 16) as u32
+}
+
+fn fitq_test_sign_words(n: usize, rng: &mut u64) -> Vec<u32> {
+    (0..n.div_ceil(32)).map(|_| fitq_test_rng_u32(rng)).collect()
+}
+
+fn make_fitq_dense_matrix(
+    rows: usize,
+    cols: usize,
+    code_name: &str,
+    rot_in: usize,
+    rot_out: usize,
+    rng: &mut u64,
+) -> (Vec<u8>, Vec<u8>) {
+    use aegon_core::fitq::{
+        FITQ_PLAIN8_CODE_ID, FitqMatrixPackInput, dequantize_fitq_matrix_f32, fitq_code_by_name,
+        pack_fitq_matrix_record,
+    };
+
+    let s_row: Vec<f32> = if code_name == "plain8" {
+        (0..rows).map(|r| 0.001 + 0.00002 * (r as f32)).collect()
+    } else {
+        (0..rows).map(|r| 0.01 + 0.0004 * (r as f32)).collect()
+    };
+    let in_sw = if rot_in > 1 {
+        Some(fitq_test_sign_words(cols, rng))
+    } else {
+        None
+    };
+    let out_sw = if rot_out > 1 {
+        Some(fitq_test_sign_words(rows, rng))
+    } else {
+        None
+    };
+    let (code_id, unit, streams_raw) = if code_name == "plain8" {
+        let raw: Vec<u8> = (0..rows * cols)
+            .map(|_| (fitq_test_rng_u32(rng) & 0xFF) as u8)
+            .collect();
+        (FITQ_PLAIN8_CODE_ID, 1.0f32, raw)
+    } else {
+        let spec = fitq_code_by_name(code_name).unwrap();
+        let nw = (rows / 16) * (cols / 16) * spec.words_per_tile;
+        let words: Vec<u32> = (0..nw).map(|_| fitq_test_rng_u32(rng)).collect();
+        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        (spec.id, spec.default_unit, raw)
+    };
+    let (rec, _) = pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id,
+            rot_in,
+            rot_out,
+            unit,
+            streams_or_u8: &streams_raw,
+            s_row: &s_row,
+            out_signs_words: out_sw.as_deref(),
+            in_signs_words: in_sw.as_deref(),
+        },
+    )
+    .unwrap();
+    let w_deq = dequantize_fitq_matrix_f32(&rec).unwrap();
+    let w_f32_bytes: Vec<u8> = w_deq.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (rec, w_f32_bytes)
+}
+
+fn build_dense_fitq_and_ref_pair(
+    fitq_path: &std::path::Path,
+    ref_path: &std::path::Path,
+    layer_specs: &[[(&str, usize, usize); 7]; 2],
+    seed: u64,
+) {
+    let vocab = 32usize;
+    let hs = 64usize;
+    let inter = 128usize;
+    let n_layers = 2usize;
+    let n_heads = 4usize;
+    let n_kv = 2usize;
+    let hd = 16usize;
+    let cfg = Qwen35Config {
+        vocab_size: vocab,
+        hidden_size: hs,
+        intermediate_size: inter,
+        num_hidden_layers: n_layers,
+        full_attention_interval: 1,
+        num_attention_heads: n_heads,
+        num_key_value_heads: n_kv,
+        head_dim: hd,
+        rotary_dim: hd,
+        mrope_sections: Qwen35Config::default_mrope_sections(hd),
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-5,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_inner_size: 0,
+        tie_word_embeddings: false,
+        eos_token_ids: vec![1],
+        qk_norm: true,
+        gated_attention: false,
+        attention_scale: 1.0 / (hd as f32).sqrt(),
+        moe: None,
+        conv_mix: None,
+    };
+    let dummy_tok = AegonTokenizer {
+        vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+        token_to_id: std::collections::HashMap::new(),
+        merges: std::collections::HashMap::new(),
+        special_tokens: Vec::new(),
+        byte_tokens: [0; 256],
+        bos_id: 0,
+        eos_id: 1,
+        is_gpt2_byte_bpe: true,
+        add_bos_default: false,
+        pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelGpt2,
+    };
+    let cfg_json = cfg.to_json_bytes();
+    let tok_bytes = dummy_tok.to_bytes();
+    let mut wr_fitq =
+        AegonWriter::create(fitq_path, ArchId::GqaDense, &cfg_json, &tok_bytes).unwrap();
+    let mut wr_ref =
+        AegonWriter::create(ref_path, ArchId::GqaDense, &cfg_json, &tok_bytes).unwrap();
+
+    let emb = make_q4_rowpacked(vocab, hs, 1);
+    let head = make_q4_soa(vocab, hs, 2);
+    let out_norm = make_f32_vec(hs, 1.0);
+    for wr in [&mut wr_fitq, &mut wr_ref] {
+        wr.add_tensor(
+            "token_embd.weight",
+            DType::Q4G32,
+            &[vocab as u64, hs as u64],
+            &emb,
+        )
+        .unwrap();
+        wr.add_tensor(
+            "output.weight",
+            DType::Q4G32,
+            &[vocab as u64, hs as u64],
+            &head,
+        )
+        .unwrap();
+        wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &out_norm)
+            .unwrap();
+    }
+
+    let q_rows = cfg.attn_q_rows();
+    let kv_dim = n_kv * hd;
+    let q_dim = n_heads * hd;
+    let mut rng = seed;
+    for l in 0..n_layers {
+        let p = format!("blk.{l}");
+        let norm_hs = make_f32_vec(hs, 1.0);
+        let norm_hd = make_f32_vec(hd, 1.0);
+        for wr in [&mut wr_fitq, &mut wr_ref] {
+            wr.add_tensor(
+                &format!("{p}.attn_norm.weight"),
+                DType::F32,
+                &[hs as u64],
+                &norm_hs,
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.post_attention_norm.weight"),
+                DType::F32,
+                &[hs as u64],
+                &norm_hs,
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.attn_q_norm.weight"),
+                DType::F32,
+                &[hd as u64],
+                &norm_hd,
+            )
+            .unwrap();
+            wr.add_tensor(
+                &format!("{p}.attn_k_norm.weight"),
+                DType::F32,
+                &[hd as u64],
+                &norm_hd,
+            )
+            .unwrap();
+        }
+        let tensors: [(&str, usize, usize); 7] = [
+            ("attn_q.weight", q_rows, hs),
+            ("attn_k.weight", kv_dim, hs),
+            ("attn_v.weight", kv_dim, hs),
+            ("attn_output.weight", hs, q_dim),
+            ("ffn_gate.weight", inter, hs),
+            ("ffn_up.weight", inter, hs),
+            ("ffn_down.weight", hs, inter),
+        ];
+        for (i, (suffix, rows, cols)) in tensors.iter().enumerate() {
+            let (code_name, rot_in, rot_out) = layer_specs[l][i];
+            let (fitq_bytes, ref_bytes) =
+                make_fitq_dense_matrix(*rows, *cols, code_name, rot_in, rot_out, &mut rng);
+            let name = format!("{p}.{suffix}");
+            wr_fitq
+                .add_tensor_with_flags(
+                    &name,
+                    DType::Fitq,
+                    &[*rows as u64, *cols as u64],
+                    0,
+                    &fitq_bytes,
+                )
+                .unwrap();
+            wr_ref
+                .add_tensor(&name, DType::F32, &[*rows as u64, *cols as u64], &ref_bytes)
+                .unwrap();
+        }
+    }
+    wr_fitq.finish().unwrap();
+    wr_ref.finish().unwrap();
+}
+
+fn max_abs_diff_slice(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+fn check_dense_fitq_model_parity(
+    fitq_model: &Arc<Qwen35CpuModel>,
+    ref_model: &Arc<Qwen35CpuModel>,
+    label: &str,
+) -> (f32, f32, f32) {
+    let prompt = [2u32, 5, 8, 11, 14, 17];
+    let decode_toks = [20u32, 3, 9, 15];
+    let verify_toks = [4u32, 10, 16, 22];
+    let reverify_toks = [7u32, 13, 19];
+
+    let mut s_fitq = Qwen35CpuSession::new(Arc::clone(fitq_model), 64, 2);
+    let mut s_ref = Qwen35CpuSession::new(Arc::clone(ref_model), 64, 2);
+    let mut s_seq = Qwen35CpuSession::new(Arc::clone(fitq_model), 64, 2);
+
+    s_fitq.prefill_tokens(&prompt).unwrap();
+    s_ref.prefill_tokens(&prompt).unwrap();
+    s_seq.prefill_tokens(&prompt).unwrap();
+
+    let mut max_logit = s_ref.logits.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    let mut max_ref_err = max_abs_diff_slice(&s_fitq.logits, &s_ref.logits);
+
+    for &tok in &decode_toks {
+        s_fitq.forward_token(tok, true).unwrap();
+        s_ref.forward_token(tok, true).unwrap();
+        s_seq.forward_token(tok, true).unwrap();
+        max_logit = max_logit.max(s_ref.logits.iter().fold(0.0f32, |m, &v| m.max(v.abs())));
+        let err = max_abs_diff_slice(&s_fitq.logits, &s_ref.logits);
+        max_ref_err = max_ref_err.max(err);
+    }
+
+    let mut s_seq_keep2 = Qwen35CpuSession::new(Arc::clone(fitq_model), 64, 2);
+    s_seq_keep2.prefill_tokens(&prompt).unwrap();
+    for &tok in &decode_toks {
+        s_seq_keep2.forward_token(tok, false).unwrap();
+    }
+    for &tok in &verify_toks[..2] {
+        s_seq_keep2.forward_token(tok, false).unwrap();
+    }
+
+    let mut seq_logits = Vec::new();
+    for &tok in &verify_toks {
+        s_seq.forward_token(tok, true).unwrap();
+        seq_logits.push(s_seq.logits.clone());
+    }
+
+    let mut fitq_batch_logits = Vec::new();
+    let mut ref_batch_logits = Vec::new();
+    s_fitq
+        .forward_verify_batch(&verify_toks, &mut fitq_batch_logits)
+        .unwrap();
+    s_ref
+        .forward_verify_batch(&verify_toks, &mut ref_batch_logits)
+        .unwrap();
+
+    let mut max_seq_err = 0.0f32;
+    for t in 0..verify_toks.len() {
+        max_logit = max_logit.max(ref_batch_logits[t].iter().fold(0.0f32, |m, &v| m.max(v.abs())));
+        let err_ref = max_abs_diff_slice(&fitq_batch_logits[t], &ref_batch_logits[t]);
+        let err_seq = max_abs_diff_slice(&fitq_batch_logits[t], &seq_logits[t]);
+        max_ref_err = max_ref_err.max(err_ref);
+        max_seq_err = max_seq_err.max(err_seq);
+    }
+
+    s_fitq.commit_verify(verify_toks.len(), 2).unwrap();
+    s_ref.commit_verify(verify_toks.len(), 2).unwrap();
+
+    let mut seq_reverify_logits = Vec::new();
+    for &tok in &reverify_toks {
+        s_seq_keep2.forward_token(tok, true).unwrap();
+        seq_reverify_logits.push(s_seq_keep2.logits.clone());
+    }
+
+    let mut fitq_rev_logits = Vec::new();
+    let mut ref_rev_logits = Vec::new();
+    s_fitq
+        .forward_verify_batch(&reverify_toks, &mut fitq_rev_logits)
+        .unwrap();
+    s_ref
+        .forward_verify_batch(&reverify_toks, &mut ref_rev_logits)
+        .unwrap();
+
+    for t in 0..reverify_toks.len() {
+        max_logit = max_logit.max(ref_rev_logits[t].iter().fold(0.0f32, |m, &v| m.max(v.abs())));
+        let err_ref = max_abs_diff_slice(&fitq_rev_logits[t], &ref_rev_logits[t]);
+        let err_seq = max_abs_diff_slice(&fitq_rev_logits[t], &seq_reverify_logits[t]);
+        max_ref_err = max_ref_err.max(err_ref);
+        max_seq_err = max_seq_err.max(err_seq);
+    }
+    eprintln!(
+        "fitq_parity_detail label={label} max_logit={max_logit:.3} max_ref_err={max_ref_err:.3e} max_seq_err={max_seq_err:.3e}"
+    );
+    (max_ref_err, max_seq_err, max_logit)
+}
+
+#[test]
+fn gqa_dense_fitq_all_codes_and_rot_out_parity() {
+    let codes = ["fq1p5", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "plain8"];
+    let mut worst_ref = 0.0f32;
+    let mut worst_seq = 0.0f32;
+    for (idx, &code) in codes.iter().enumerate() {
+        let fitq_path = std::env::temp_dir().join(format!(
+            "aegon_cpu_fitq_{code}_{}.aegon",
+            std::process::id()
+        ));
+        let ref_path = std::env::temp_dir().join(format!(
+            "aegon_cpu_fitq_ref_{code}_{}.aegon",
+            std::process::id()
+        ));
+        let specs = [[(code, 64, 1); 7], [(code, 64, 32); 7]];
+        build_dense_fitq_and_ref_pair(
+            &fitq_path,
+            &ref_path,
+            &specs,
+            0xC0DE_1000_0000_0001u64.wrapping_add(idx as u64 * 0x9E37_79B9),
+        );
+        let fitq_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&fitq_path).unwrap()).unwrap());
+        let ref_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&ref_path).unwrap()).unwrap());
+        let _ = std::fs::remove_file(&fitq_path);
+        let _ = std::fs::remove_file(&ref_path);
+
+        let (max_ref_err, max_seq_err, _max_logit) =
+            check_dense_fitq_model_parity(&fitq_model, &ref_model, code);
+        worst_ref = worst_ref.max(max_ref_err);
+        worst_seq = worst_seq.max(max_seq_err);
+    }
+    assert!(worst_ref <= 1e-5, "worst ref err {worst_ref} > 1e-5");
+    assert!(worst_seq <= 1e-5, "worst seq err {worst_seq} > 1e-5");
+}
+
+#[test]
+fn gqa_dense_fitq_mixed_codes_prefill_decode_verify() {
+    let fitq_path = std::env::temp_dir().join(format!(
+        "aegon_cpu_fitq_mixed_{}.aegon",
+        std::process::id()
+    ));
+    let ref_path = std::env::temp_dir().join(format!(
+        "aegon_cpu_fitq_mixed_ref_{}.aegon",
+        std::process::id()
+    ));
+    let specs = [
+        [
+            ("fq1p5", 64, 1),
+            ("fq2", 64, 1),
+            ("fq2p5", 64, 1),
+            ("fq3", 64, 1),
+            ("fq3p5", 64, 1),
+            ("fq4", 64, 1),
+            ("plain8", 64, 1),
+        ],
+        [
+            ("fq1p5", 64, 32),
+            ("fq2", 64, 32),
+            ("fq2p5", 64, 32),
+            ("fq3", 64, 32),
+            ("fq3p5", 64, 32),
+            ("fq4", 64, 32),
+            ("plain8", 64, 32),
+        ],
+    ];
+    build_dense_fitq_and_ref_pair(&fitq_path, &ref_path, &specs, 0xFACE_B00C_DEAD_BEEFu64);
+    let fitq_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&fitq_path).unwrap()).unwrap());
+    let ref_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&ref_path).unwrap()).unwrap());
+    let _ = std::fs::remove_file(&fitq_path);
+    let _ = std::fs::remove_file(&ref_path);
+
+    let (max_ref_err, max_seq_err, _max_logit) =
+        check_dense_fitq_model_parity(&fitq_model, &ref_model, "mixed");
+    assert!(max_ref_err <= 1e-5, "mixed ref err {max_ref_err} > 1e-5");
+    assert!(max_seq_err <= 1e-5, "mixed seq err {max_seq_err} > 1e-5");
+}

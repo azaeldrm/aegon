@@ -40,6 +40,7 @@ pub(super) fn release_matrix_pages(weights: &WeightSource, name: &str) {
             | TensorView::AegonQ3Soa { bytes, .. }
             | TensorView::AegonQ2G32Soa { bytes, .. }
             | TensorView::AegonQ2G64Soa { bytes, .. }
+            | TensorView::AegonFitq { bytes, .. }
             | TensorView::Gguf { bytes, .. } => bytes,
         };
         madvise_dontneed_slice(bytes);
@@ -85,7 +86,9 @@ pub(super) fn validate_moe_had(name: &str, had_log2: u32, cols: usize) -> Result
 }
 
 pub(super) fn packed_matrix_bytes(weights: &WeightSource, name: &str) -> Result<usize, String> {
-    let sz = if weights.is_q2_g64(name) {
+    let sz = if weights.is_fitq(name) {
+        weights.fitq_matrix_size_bytes(name)?
+    } else if weights.is_q2_g64(name) {
         weights.q2_g64_soa_size_bytes(name)?
     } else if weights.is_q2_g32(name) {
         weights.q2_g32_soa_size_bytes(name)?

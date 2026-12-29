@@ -19,6 +19,9 @@ impl WeightSource {
             return self.write_matrix_as_q4_soa(logical_name, dst);
         }
         let view = self.matrix(logical_name)?;
+        if matches!(view, TensorView::AegonFitq { .. }) {
+            return Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into());
+        }
         let (rows, cols) = match view {
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
@@ -26,6 +29,7 @@ impl WeightSource {
             | TensorView::AegonQ3Soa { rows, cols, .. }
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
             | TensorView::AegonQ2G64Soa { rows, cols, .. }
+            | TensorView::AegonFitq { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. } => (rows, cols),
         };
         if cols == 0 || !cols.is_multiple_of(32) {
@@ -336,6 +340,9 @@ impl WeightSource {
                 }
                 Ok((rows, cols))
             }
+            TensorView::AegonFitq { .. } => {
+                Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into())
+            }
             TensorView::AegonQ4RowPacked { bytes, rows, cols } => {
                 let sc_off = q4_g32_scales_offset(rows, cols);
                 let expected = q4_g32_total_bytes(rows, cols);
@@ -367,6 +374,9 @@ impl WeightSource {
         let view = self.matrix(logical_name)?;
         match view {
             TensorView::AegonQ4Soa { bytes, .. } => Ok(bytes.len()),
+            TensorView::AegonFitq { .. } => {
+                Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into())
+            }
             TensorView::AegonQ3Soa { rows, cols, .. }
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
             | TensorView::AegonQ2G64Soa { rows, cols, .. }
@@ -386,6 +396,9 @@ impl WeightSource {
         let view = self.matrix(name)?;
         match view {
             TensorView::AegonQ3Soa { bytes, .. } => Ok(bytes.len()),
+            TensorView::AegonFitq { .. } => {
+                Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into())
+            }
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
             | TensorView::AegonQ8RowPacked { rows, cols, .. }
@@ -403,6 +416,9 @@ impl WeightSource {
         let view = self.matrix(name)?;
         match view {
             TensorView::AegonQ2G32Soa { bytes, .. } => Ok(bytes.len()),
+            TensorView::AegonFitq { .. } => {
+                Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into())
+            }
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
             | TensorView::AegonQ8RowPacked { rows, cols, .. }
@@ -420,6 +436,9 @@ impl WeightSource {
         let view = self.matrix(name)?;
         match view {
             TensorView::AegonQ2G64Soa { bytes, .. } => Ok(bytes.len()),
+            TensorView::AegonFitq { .. } => {
+                Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into())
+            }
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
             | TensorView::AegonQ8RowPacked { rows, cols, .. }
@@ -431,6 +450,9 @@ impl WeightSource {
 
     pub fn write_matrix_as_q2_g32_soa(&self, name: &str, dst: &mut [u8]) -> Result<(usize, usize), String> {
         let view = self.matrix(name)?;
+        if matches!(view, TensorView::AegonFitq { .. }) {
+            return Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into());
+        }
         if let TensorView::AegonQ2G32Soa { bytes, rows, cols } = view {
             if dst.len() < bytes.len() {
                 return Err(format!("dst too small for {name}: {} < {}", dst.len(), bytes.len()));
@@ -495,6 +517,9 @@ impl WeightSource {
 
     pub fn write_matrix_as_q2_g64_soa(&self, name: &str, dst: &mut [u8]) -> Result<(usize, usize), String> {
         let view = self.matrix(name)?;
+        if matches!(view, TensorView::AegonFitq { .. }) {
+            return Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into());
+        }
         if let TensorView::AegonQ2G64Soa { bytes, rows, cols } = view {
             if dst.len() < bytes.len() {
                 return Err(format!("dst too small for {name}: {} < {}", dst.len(), bytes.len()));
@@ -784,6 +809,9 @@ impl WeightSource {
                     }
                 });
                 Ok((rows, cols))
+            }
+            TensorView::AegonFitq { .. } => {
+                Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into())
             }
             TensorView::AegonQ4RowPacked { rows, cols, .. }
             | TensorView::AegonQ8RowPacked { rows, cols, .. }
