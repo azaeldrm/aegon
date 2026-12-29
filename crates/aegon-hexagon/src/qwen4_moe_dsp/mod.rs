@@ -41,7 +41,7 @@ use crate::step_link::{
     StepLink, StepLinkMem, cache_invalidate, cache_write_back,
 };
 use crate::{
-    AEGON_GEMV_FLAG_TOP2, DspTop2, HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32,
+    AEGON_GEMV_FLAG_TOP2, DspTop2, HEXAGON_MAX_MAPPED_RPCMEM_BYTES,
     MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat, binary_search_max_ctx, copy_dsp_mat,
     dequantize_hex_q8_buf_to_f16, hash_top2_entry, hex_kv_format_from_env, hex_kv_tensor_bytes,
     hex_speculative_enabled, mat_dtype_at, max_ctx_ceiling, merge_group_had, pack_had_log2,

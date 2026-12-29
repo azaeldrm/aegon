@@ -9,6 +9,100 @@ impl WeightSource {
         self.write_matrix_as_q4_soa_impl(logical_name, dst, true)
     }
 
+    pub fn write_matrix_as_unrotated_q4_soa(
+        &self,
+        logical_name: &str,
+        dst: &mut [u8],
+    ) -> Result<(usize, usize), String> {
+        let had_log2 = self.hadamard_log2(logical_name);
+        if had_log2 == 0 {
+            return self.write_matrix_as_q4_soa(logical_name, dst);
+        }
+        let view = self.matrix(logical_name)?;
+        let (rows, cols) = match view {
+            TensorView::AegonQ4Soa { rows, cols, .. }
+            | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ3Soa { rows, cols, .. }
+            | TensorView::AegonQ2G32Soa { rows, cols, .. }
+            | TensorView::AegonQ2G64Soa { rows, cols, .. }
+            | TensorView::Gguf { rows, cols, .. } => (rows, cols),
+        };
+        if cols == 0 || !cols.is_multiple_of(32) {
+            return Err(format!("invalid cols={cols} for Q4 unrotation of '{logical_name}'"));
+        }
+        if had_log2 >= usize::BITS {
+            return Err(format!("invalid hadamard_log2={had_log2} for '{logical_name}'"));
+        }
+        let blk = 1usize << had_log2;
+        if !cols.is_multiple_of(blk) {
+            return Err(format!(
+                "cols={cols} not divisible by Hadamard block {blk} for '{logical_name}'"
+            ));
+        }
+        let sc_off = q4_g32_scales_offset(rows, cols);
+        let expected = q4_g32_total_bytes(rows, cols);
+        if dst.len() < expected {
+            return Err(format!("dst too small for {logical_name}: {} < {expected}", dst.len()));
+        }
+        let q_stride = cols / 2;
+        let n_groups = cols / 32;
+        let s_stride = n_groups * 2;
+        dst[rows * q_stride..sc_off].fill(0);
+        dst[sc_off + rows * s_stride..expected].fill(0);
+        let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
+        let sc_all = &mut sc_rest[..rows * s_stride];
+        let n_thr = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(rows.max(1));
+        let per_thr = rows.div_ceil(n_thr);
+        let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        std::thread::scope(|s| {
+            let mut q_rem = &mut qs_all[..rows * q_stride];
+            let mut s_rem = sc_all;
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let take = per_thr.min(rows - r0);
+                let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                let start_r = r0;
+                q_rem = qn;
+                s_rem = sn;
+                r0 += take;
+                let err_ref = &first_err;
+                s.spawn(move || {
+                    let mut f32_row = vec![0.0f32; cols];
+                    let mut sc_tmp = vec![0u16; n_groups];
+                    for r in 0..take {
+                        if let Err(e) = dequantize_view_row(view, start_r + r, &mut f32_row) {
+                            let mut g = err_ref.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            return;
+                        }
+                        crate::quant::fwht_inplace(&mut f32_row, had_log2);
+                        quantize_row_q4_g32(
+                            &f32_row,
+                            &mut qc[r * q_stride..(r + 1) * q_stride],
+                            &mut sc_tmp,
+                        );
+                        let sd = &mut sc[r * s_stride..(r + 1) * s_stride];
+                        for (g, &hv) in sc_tmp.iter().enumerate() {
+                            let b = hv.to_le_bytes();
+                            sd[g * 2] = b[0];
+                            sd[g * 2 + 1] = b[1];
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        Ok((rows, cols))
+    }
+
     fn write_matrix_as_q4_soa_impl(
         &self,
         logical_name: &str,

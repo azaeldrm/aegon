@@ -581,3 +581,117 @@ fn gqa_dense_moe_format_index_accepts_contract_and_validates() {
     assert!(WeightSource::open(&bad_dense).is_err());
     let _ = std::fs::remove_file(&bad_dense);
 }
+
+#[test]
+fn write_matrix_as_unrotated_q4_soa_matches_rotated_q3_and_passthrough() {
+    use crate::quant::{dequantize_row_q4_g32, fwht_inplace, hadamard_rotate_rows};
+
+    let rows = 16usize;
+    let cols = 256usize;
+    let had_log2 = 6u32;
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut next_f32 = || -> f32 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state & 0x00ff_ffff) as f32 / 8_388_608.0) - 1.0
+    };
+    let w: Vec<f32> = (0..rows * cols).map(|_| next_f32() * 0.5).collect();
+    let mut w_rot = w.clone();
+    hadamard_rotate_rows(&mut w_rot, rows, cols, had_log2);
+    let q3_rot_bytes = quantize_matrix_q3_g32(&w_rot, rows, cols);
+    let q3_plain_bytes = quantize_matrix_q3_g32(&w, rows, cols);
+    let q4_plain_bytes = quantize_matrix_q4_g32(&w, rows, cols);
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_unrot_q4_test_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, b"{}", b"").unwrap();
+        wr.add_tensor_with_flags("hc_rot", DType::Q3G32, &[rows as u64, cols as u64], had_log2, &q3_rot_bytes)
+            .unwrap();
+        wr.add_tensor_with_flags("hc_plain_q3", DType::Q3G32, &[rows as u64, cols as u64], 0, &q3_plain_bytes)
+            .unwrap();
+        wr.add_tensor_with_flags("hc_plain_q4", DType::Q4G32, &[rows as u64, cols as u64], 0, &q4_plain_bytes)
+            .unwrap();
+        wr.add_tensor_with_flags("hc_bad_cols", DType::Q3G32, &[rows as u64, 32], 6, &vec![0u8; q3_g32_total_bytes(rows, 32)])
+            .unwrap();
+        wr.finish().unwrap();
+    }
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let mut unrot_q4 = vec![0u8; ws.q4_soa_size_bytes("hc_rot").unwrap()];
+    assert_eq!(ws.write_matrix_as_unrotated_q4_soa("hc_rot", &mut unrot_q4).unwrap(), (rows, cols));
+
+    let x: Vec<f32> = (0..cols).map(|_| next_f32() * 0.7).collect();
+    let mut x_rot = x.clone();
+    fwht_inplace(&mut x_rot, had_log2);
+
+    let sc_off = q4_g32_scales_offset(rows, cols);
+    let q_stride = cols / 2;
+    let s_stride = (cols / 32) * 2;
+    let mut y_unrot = vec![0.0f32; rows];
+    let mut y_rot = vec![0.0f32; rows];
+    let mut row_buf = vec![0.0f32; cols];
+    for r in 0..rows {
+        dequantize_row_q4_g32(
+            &unrot_q4[r * q_stride..(r + 1) * q_stride],
+            &unrot_q4[sc_off + r * s_stride..sc_off + (r + 1) * s_stride],
+            &mut row_buf,
+        );
+        y_unrot[r] = row_buf.iter().zip(&x).map(|(a, b)| a * b).sum();
+        ws.lookup_row_f32("hc_rot", r, &mut row_buf).unwrap();
+        y_rot[r] = row_buf.iter().zip(&x_rot).map(|(a, b)| a * b).sum();
+    }
+    let diff_sq: f32 = y_unrot.iter().zip(&y_rot).map(|(a, b)| (a - b) * (a - b)).sum();
+    let ref_sq: f32 = y_rot.iter().map(|b| b * b).sum();
+    let rel_l2 = (diff_sq / ref_sq.max(1e-12)).sqrt();
+    let mut ref_q4_deq = vec![0.0f32; cols];
+    let mut w_rot_deq = vec![0.0f32; cols];
+    let mut w_plain_q4_deq = vec![0.0f32; cols];
+    let (mut dq_w, mut ref_w, mut dq_p, mut ref_p) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for r in 0..rows {
+        dequantize_row_q4_g32(
+            &unrot_q4[r * q_stride..(r + 1) * q_stride],
+            &unrot_q4[sc_off + r * s_stride..sc_off + (r + 1) * s_stride],
+            &mut ref_q4_deq,
+        );
+        ws.lookup_row_f32("hc_rot", r, &mut w_rot_deq).unwrap();
+        fwht_inplace(&mut w_rot_deq, had_log2);
+        dequantize_row_q4_g32(
+            &q4_plain_bytes[r * q_stride..(r + 1) * q_stride],
+            &q4_plain_bytes[sc_off + r * s_stride..sc_off + (r + 1) * s_stride],
+            &mut w_plain_q4_deq,
+        );
+        for c in 0..cols {
+            let d = ref_q4_deq[c] - w_rot_deq[c];
+            dq_w += d * d;
+            ref_w += w_rot_deq[c] * w_rot_deq[c];
+            let dp = w_plain_q4_deq[c] - w[r * cols + c];
+            dq_p += dp * dp;
+            ref_p += w[r * cols + c] * w[r * cols + c];
+        }
+    }
+    let w_q4_rel = (dq_w / ref_w.max(1e-12)).sqrt();
+    let base_q4_rel = (dq_p / ref_p.max(1e-12)).sqrt();
+    assert!(rel_l2 < 1e-1, "unrotated q4 vs rotated q3 rel_l2={rel_l2:.4e}");
+    assert!(
+        w_q4_rel <= base_q4_rel * 1.25,
+        "unrotated q4 error {w_q4_rel:.4e} exceeded baseline {base_q4_rel:.4e}"
+    );
+
+    let mut via_unrot_q3 = vec![0u8; ws.q4_soa_size_bytes("hc_plain_q3").unwrap()];
+    let mut via_q4_q3 = vec![0u8; ws.q4_soa_size_bytes("hc_plain_q3").unwrap()];
+    assert_eq!(ws.write_matrix_as_unrotated_q4_soa("hc_plain_q3", &mut via_unrot_q3).unwrap(), (rows, cols));
+    assert_eq!(ws.write_matrix_as_q4_soa("hc_plain_q3", &mut via_q4_q3).unwrap(), (rows, cols));
+    assert_eq!(via_unrot_q3, via_q4_q3);
+
+    let mut via_unrot_q4 = vec![0u8; ws.q4_soa_size_bytes("hc_plain_q4").unwrap()];
+    assert_eq!(ws.write_matrix_as_unrotated_q4_soa("hc_plain_q4", &mut via_unrot_q4).unwrap(), (rows, cols));
+    assert_eq!(via_unrot_q4, q4_plain_bytes);
+
+    let mut bad_dst = vec![0u8; ws.q4_soa_size_bytes("hc_bad_cols").unwrap()];
+    assert!(ws.write_matrix_as_unrotated_q4_soa("hc_bad_cols", &mut bad_dst).is_err());
+}

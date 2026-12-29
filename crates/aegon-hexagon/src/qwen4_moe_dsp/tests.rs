@@ -5952,3 +5952,265 @@ int remote_mem_unmap(int fd, uint64_t rva, size_t size) { (void)fd; (void)rva; (
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn t3hc_q3g32_had6_budget_and_cpu_fallbacks_match_unrotated() {
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    use aegon_core::quant::{fwht_inplace, hadamard_rotate_rows, q3_g32_total_bytes, quantize_matrix_q3_g32};
+
+    let mut bcfg = sample_qwen4_35b_cfg();
+    bcfg.num_hidden_layers = 1;
+    bcfg.num_experts = 4;
+    bcfg.num_experts_per_tok = 2;
+    bcfg.recurrent_layers = vec![false];
+    bcfg.ple_layers = vec![];
+    bcfg.tie_word_embeddings = false;
+    let bhs = bcfg.hidden_size;
+    let bhc = bcfg.hc_count;
+    let bhc_hs = bcfg.hc_hidden_size();
+    let blr = bcfg.hc_lowrank;
+    let q_dim = bcfg.num_attention_heads * bcfg.head_dim;
+    let kv_dim = bcfg.num_key_value_heads * bcfg.head_dim;
+    let sh_inter = bcfg.shared_expert_intermediate_size;
+    let inter = bcfg.moe_intermediate_size;
+    let bpath = std::env::temp_dir().join(format!(
+        "aegon_t3hc_budget_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&bpath, ArchId::QwenMoE, &bcfg.to_json_bytes(), b"").unwrap();
+        let f32_z = |n: usize| vec![0u8; n * 4];
+        let q3_z = |r: usize, c: usize| vec![0u8; q3_g32_total_bytes(r, c)];
+        let rec = ExpertDType::Q2G64.record_bytes(bhs, inter);
+        let p = "blk.0";
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_norm.weight"), DType::F32, &[bhc_hs as u64], 0, &f32_z(bhc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_down_inject.weight"), DType::Q3G32, &[(blr + bhc) as u64, bhc_hs as u64], 6, &q3_z(blr + bhc, bhc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_attn_up.weight"), DType::Q3G32, &[bhc_hs as u64, blr as u64], 6, &q3_z(bhc_hs, blr)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_q_norm.weight"), DType::F32, &[bcfg.head_dim as u64], 0, &f32_z(bcfg.head_dim)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_k_norm.weight"), DType::F32, &[bcfg.head_dim as u64], 0, &f32_z(bcfg.head_dim)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_q.weight"), DType::Q3G32, &[(q_dim * 2) as u64, bhs as u64], 6, &q3_z(q_dim * 2, bhs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_k.weight"), DType::Q3G32, &[kv_dim as u64, bhs as u64], 6, &q3_z(kv_dim, bhs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_v.weight"), DType::Q3G32, &[kv_dim as u64, bhs as u64], 6, &q3_z(kv_dim, bhs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.attn_output.weight"), DType::Q3G32, &[bhs as u64, q_dim as u64], 6, &q3_z(bhs, q_dim)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_norm.weight"), DType::F32, &[bhc_hs as u64], 0, &f32_z(bhc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_down_inject.weight"), DType::Q3G32, &[(blr + bhc) as u64, bhc_hs as u64], 6, &q3_z(blr + bhc, bhc_hs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.hc_ffn_up.weight"), DType::Q3G32, &[bhc_hs as u64, blr as u64], 6, &q3_z(bhc_hs, blr)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[bcfg.num_experts as u64, bhs as u64], 0, &f32_z(bcfg.num_experts * bhs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_inp_shexp.weight"), DType::F32, &[bhs as u64], 0, &f32_z(bhs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_gate_shexp.weight"), DType::Q3G32, &[sh_inter as u64, bhs as u64], 6, &q3_z(sh_inter, bhs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_up_shexp.weight"), DType::Q3G32, &[sh_inter as u64, bhs as u64], 6, &q3_z(sh_inter, bhs)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.ffn_down_shexp.weight"), DType::Q3G32, &[bhs as u64, sh_inter as u64], 6, &q3_z(bhs, sh_inter)).unwrap();
+        wr.add_tensor_with_flags(&format!("{p}.exps_q2g64"), DType::Q2G64, &[4, rec as u64], 6, &vec![0u8; 4 * rec]).unwrap();
+        wr.add_tensor_with_flags("output_hc_norm.weight", DType::F32, &[bhc_hs as u64], 0, &f32_z(bhc_hs)).unwrap();
+        wr.add_tensor_with_flags("output_hc_down.weight", DType::Q3G32, &[blr as u64, bhc_hs as u64], 6, &q3_z(blr, bhc_hs)).unwrap();
+        wr.add_tensor_with_flags("output_hc_up.weight", DType::Q3G32, &[bhc_hs as u64, blr as u64], 6, &q3_z(bhc_hs, blr)).unwrap();
+        wr.add_tensor_with_flags("output.weight", DType::Q3G32, &[bcfg.vocab_size as u64, bhs as u64], 6, &q3_z(bcfg.vocab_size, bhs)).unwrap();
+        wr.finish().unwrap();
+    }
+    let bws = WeightSource::open(&bpath).unwrap();
+    let _ = std::fs::remove_file(&bpath);
+    let wb = qwen4_moe_static_weight_breakdown(&bws, &bcfg).unwrap();
+    assert_eq!(wb.output_hc_bytes, 0);
+    assert!(wb.trunk_plus_lm_bytes > 0);
+
+    let (_va, mut sess, _ctr, old_tmp) = make_tracking_step_link_session("t3hc_cpu_fb");
+    let _ = std::fs::remove_file(&old_tmp);
+    let cfg = sess.model.cfg.clone();
+    let hs = cfg.hidden_size;
+    let hc_hs = cfg.hc_hidden_size();
+    let lr = cfg.hc_lowrank;
+    let vocab = cfg.vocab_size;
+    let had = 6u32;
+
+    let gen_mat = |rows: usize, cols: usize, seed: u64| -> Vec<f32> {
+        let mut st = seed;
+        (0..rows * cols)
+            .map(|_| {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                (((st & 0x00ff_ffff) as f32 / 8_388_608.0) - 1.0) * 0.35
+            })
+            .collect()
+    };
+    let w_down = gen_mat(lr, hc_hs, 0x1111_2222_3333_4444);
+    let w_up = gen_mat(hc_hs, lr, 0x5555_6666_7777_8888);
+    let w_lm = gen_mat(vocab, hs, 0x9999_aaaa_bbbb_cccc);
+    let norm_w: Vec<f32> = (0..hc_hs).map(|i| 0.8 + 0.3 * (i as f32 * 0.19).sin()).collect();
+
+    let mut w_down_rot = w_down.clone();
+    hadamard_rotate_rows(&mut w_down_rot, lr, hc_hs, had);
+    let mut w_up_rot = w_up.clone();
+    hadamard_rotate_rows(&mut w_up_rot, hc_hs, lr, had);
+    let mut w_lm_rot = w_lm.clone();
+    hadamard_rotate_rows(&mut w_lm_rot, vocab, hs, had);
+
+    let tok_json = r#"{"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+    let tok_bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
+    let make_model = |tag: &str, flags: u32, wd: &[f32], wu: &[f32], wl: &[f32]| {
+        let p = std::env::temp_dir().join(format!(
+            "aegon_t3hc_fb_{tag}_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let mut wr = AegonWriter::create(&p, ArchId::QwenMoE, &cfg.to_json_bytes(), b"").unwrap();
+            wr.add_tensor_with_flags(
+                "output_hc_down.weight",
+                DType::Q3G32,
+                &[lr as u64, hc_hs as u64],
+                flags,
+                &quantize_matrix_q3_g32(wd, lr, hc_hs),
+            )
+            .unwrap();
+            wr.add_tensor_with_flags(
+                "output_hc_up.weight",
+                DType::Q3G32,
+                &[hc_hs as u64, lr as u64],
+                flags,
+                &quantize_matrix_q3_g32(wu, hc_hs, lr),
+            )
+            .unwrap();
+            wr.add_tensor_with_flags(
+                "output.weight",
+                DType::Q3G32,
+                &[vocab as u64, hs as u64],
+                flags,
+                &quantize_matrix_q3_g32(wl, vocab, hs),
+            )
+            .unwrap();
+            wr.finish().unwrap();
+        }
+        let weights = WeightSource::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        Arc::new(Qwen4MoeHexagonModel {
+            weights,
+            cfg: cfg.clone(),
+            tokenizer: AegonTokenizer::from_bytes(&tok_bin).unwrap(),
+            rpc: Arc::clone(&sess.model.rpc),
+            dsp_handle: 1,
+            vtcm_bytes: 0,
+            dsp_lease: DspResourceLease::new(4, 8 * 1024 * 1024, false, true),
+            slabs: Vec::new(),
+            layer_descs: vec![Qwen4LayerDesc::default(); cfg.num_hidden_layers],
+            expert_names: Vec::new(),
+            max_expert_bytes: 0,
+            ple_weights: (0..cfg.num_hidden_layers).map(|_| None).collect(),
+            output_hc_norm: norm_w.clone(),
+            output_hc_down: "output_hc_down.weight".to_string(),
+            output_hc_up: "output_hc_up.weight".to_string(),
+            output_hc_ptr: std::ptr::null_mut(),
+            output_hc_size: 0,
+            output_hc_dsp_va: 0,
+            output_hc_norm_off: 0,
+            output_hc_down_qs_off: 0,
+            output_hc_down_sc_off: 0,
+            output_hc_up_qs_off: 0,
+            output_hc_up_sc_off: 0,
+            ple_dsp_ptr: std::ptr::null_mut(),
+            ple_dsp_size: 0,
+            ple_dsp_va: 0,
+            ple_norm_key_off: 0,
+            ple_key_qs_off: 0,
+            ple_key_sc_off: 0,
+            ple_val_qs_off: 0,
+            ple_val_sc_off: 0,
+            ple_val_out_off: 0,
+            lm_head_name: "output.weight".to_string(),
+            lm_head_ptr: std::ptr::null_mut(),
+            lm_head_size: 0,
+            lm_head_dsp_va: 0,
+            lm_head_sc_off: 0,
+            kv_format: KvFormat::F16,
+            state_layout: sess.model.state_layout.clone(),
+            state_total_bytes: sess.model.state_total_bytes,
+            layer_snap_offs: Vec::new(),
+            layer_dn_idx: vec![None; cfg.num_hidden_layers],
+            snap_step_stride: 0,
+            n_recurrent: 0,
+            snap_input_row_bytes: 0,
+            restore_entries: Vec::new(),
+            can_batch_method16: false,
+            inv_freq: Vec::new(),
+            mem_at_load: None,
+            aux_tap_tracker: AuxTapOwnerTracker::new(),
+        })
+    };
+
+    let m_rot = make_model("rot", had, &w_down_rot, &w_up_rot, &w_lm_rot);
+    let m_unrot = make_model("unrot", 0, &w_down, &w_up, &w_lm);
+    assert!(m_rot.lm_head_dsp_info_any().is_none());
+
+    let h_in: Vec<f32> = gen_mat(1, hc_hs, 0xdead_beef_cafe_babe);
+    let mut mixed_rot = vec![0.0f32; hs];
+    let mut mixed_unrot = vec![0.0f32; hs];
+    sess.collapse_output_hc_single(&m_rot, &h_in, &mut mixed_rot).unwrap();
+    let mut expected_norm = vec![0.0f32; hc_hs];
+    group_rmsnorm(&h_in, &norm_w, hs, cfg.rms_norm_eps, &mut expected_norm);
+    assert_eq!(sess.hc_norm_buf, expected_norm);
+    let norm_after_rot = sess.hc_norm_buf.clone();
+    sess.collapse_output_hc_single(&m_unrot, &h_in, &mut mixed_unrot).unwrap();
+    assert_eq!(norm_after_rot, expected_norm);
+
+    let mut exact_down_rot = expected_norm.clone();
+    fwht_inplace(&mut exact_down_rot, had);
+    let mut q_hc = vec![0i8; hc_hs];
+    let mut sc_hc = vec![0.0f32; hc_hs / 32];
+    let mut sum_hc = vec![0i32; hc_hs / 32];
+    quantize_act_q8_g32(&exact_down_rot, &mut q_hc, &mut sc_hc, &mut sum_hc);
+    let mut exact_down_out = vec![0.0f32; lr];
+    gemv_view_pool(&sess.pool, m_rot.weights.matrix("output_hc_down.weight").unwrap(), &exact_down_rot, &q_hc, &sc_hc, &sum_hc, &mut exact_down_out);
+    let inv_hc = 1.0 / (cfg.hc_count as f32);
+    for v in &mut exact_down_out {
+        *v = silu(*v * inv_hc);
+    }
+    fwht_inplace(&mut exact_down_out, had);
+    let mut q_lr = vec![0i8; lr];
+    let mut sc_lr = vec![0.0f32; lr / 32];
+    let mut sum_lr = vec![0i32; lr / 32];
+    quantize_act_q8_g32(&exact_down_out, &mut q_lr, &mut sc_lr, &mut sum_lr);
+    let mut exact_up_out = vec![0.0f32; hc_hs];
+    gemv_view_pool(&sess.pool, m_rot.weights.matrix("output_hc_up.weight").unwrap(), &exact_down_out, &q_lr, &sc_lr, &sum_lr, &mut exact_up_out);
+    let mut mixed_exact = vec![0.0f32; hs];
+    for s in 0..cfg.hc_count {
+        let off = s * hs;
+        for d in 0..hs {
+            mixed_exact[d] += sigmoid(exact_up_out[off + d]) * expected_norm[off + d];
+        }
+    }
+    for d in 0..hs {
+        mixed_exact[d] *= inv_hc;
+    }
+    assert_eq!(mixed_rot, mixed_exact);
+
+    let ohc_err = rel_l2(&mixed_rot, &mixed_unrot);
+    assert!(ohc_err < 2.5e-1, "output_hc had=6 vs unrot rel_l2={ohc_err:.4e}");
+
+    let lm_in: Vec<f32> = gen_mat(1, hs, 0x0fed_cba9_8765_4321);
+    sess.mixed_in.copy_from_slice(&lm_in);
+    sess.invoke_lm_head_full_single(&m_rot).unwrap();
+    assert_eq!(sess.mixed_in, lm_in);
+    let logits_rot = sess.logits.clone();
+
+    sess.invoke_lm_head_full_single(&m_unrot).unwrap();
+    let logits_unrot = sess.logits.clone();
+
+    let mut lm_in_rot = lm_in.clone();
+    fwht_inplace(&mut lm_in_rot, had);
+    let mut q_lm = vec![0i8; hs];
+    let mut sc_lm = vec![0.0f32; hs / 32];
+    let mut sum_lm = vec![0i32; hs / 32];
+    quantize_act_q8_g32(&lm_in_rot, &mut q_lm, &mut sc_lm, &mut sum_lm);
+    let mut logits_exact = vec![0.0f32; vocab];
+    gemv_view_pool(&sess.pool, m_rot.weights.matrix("output.weight").unwrap(), &lm_in_rot, &q_lm, &sc_lm, &sum_lm, &mut logits_exact);
+    assert_eq!(logits_rot, logits_exact);
+
+    let lm_err = rel_l2(&logits_rot, &logits_unrot);
+    assert!(lm_err < 2.5e-1, "lm_head had=6 vs unrot rel_l2={lm_err:.4e}");
+
+    sess.verify_mixed_b.resize(2 * hs, 0.0);
+    sess.verify_mixed_b[..hs].copy_from_slice(&lm_in);
+    sess.verify_mixed_b[hs..2 * hs].copy_from_slice(&lm_in);
+    sess.invoke_lm_head_full_batch(&m_rot, 2).unwrap();
+    assert_eq!(&sess.verify_logits_batch[..vocab], logits_rot.as_slice());
+    assert_eq!(&sess.verify_logits_batch[vocab..2 * vocab], logits_rot.as_slice());
+}

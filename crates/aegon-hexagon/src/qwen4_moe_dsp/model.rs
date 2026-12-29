@@ -459,8 +459,19 @@ impl Qwen4MoeHexagonModel {
                 Ok(off)
             };
             let alloc_q4_hc = |cur: &mut u64, name: &str| -> Result<u32, String> {
-                if weights.hadamard_log2(name) != 0 {
-                    return Err(format!("HC adapter tensor '{name}' must not be Hadamard-rotated on Hexagon"));
+                let had = weights.hadamard_log2(name);
+                if had != 0 {
+                    let (_rows, cols) = weights.matrix_shape(name)?;
+                    if cols == 0 || !cols.is_multiple_of(32) {
+                        return Err(format!(
+                            "invalid cols={cols} for Hadamard HC adapter '{name}'"
+                        ));
+                    }
+                    if had >= usize::BITS || !cols.is_multiple_of(1usize << had) {
+                        return Err(format!(
+                            "HC adapter '{name}' cols={cols} incompatible with hadamard_log2={had}"
+                        ));
+                    }
                 }
                 let len = weights.q4_soa_size_bytes(name)? as u64;
                 *cur = align_up(*cur, DATA_ALIGN);
@@ -663,13 +674,21 @@ impl Qwen4MoeHexagonModel {
                 }
                 Ok(())
             };
+            let copy_hc_q4 = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
+                let sz = weights.q4_soa_size_bytes(name)?;
+                weights.write_matrix_as_unrotated_q4_soa(
+                    name,
+                    &mut buf[off as usize..off as usize + sz],
+                )?;
+                Ok(())
+            };
             for (li, l) in (start..end).enumerate() {
                 let p = format!("blk.{l}");
                 let d = &slab_descs[li];
                 let md = d.mat_dtypes;
                 copy_f32(slab_slice, &format!("{p}.hc_attn_norm.weight"), d.hc_attn_norm_off)?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.hc_attn_down_inject.weight"), d.hc_attn_down_qs_off, MAT_DTYPE_Q4_G32)?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.hc_attn_up.weight"), d.hc_attn_up_qs_off, MAT_DTYPE_Q4_G32)?;
+                copy_hc_q4(slab_slice, &format!("{p}.hc_attn_down_inject.weight"), d.hc_attn_down_qs_off)?;
+                copy_hc_q4(slab_slice, &format!("{p}.hc_attn_up.weight"), d.hc_attn_up_qs_off)?;
                 if d.is_full_attn == 0 {
                     copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_qkv_gate.weight"), d.qkv_gate_qs_off, mat_dtype_at(md, 0))?;
                     copy_f32(slab_slice, &format!("{p}.ssm_beta_alpha.weight"), d.beta_alpha_f32_off)?;
@@ -687,8 +706,8 @@ impl Qwen4MoeHexagonModel {
                     copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off, mat_dtype_at(md, 3))?;
                 }
                 copy_f32(slab_slice, &format!("{p}.hc_ffn_norm.weight"), d.hc_ffn_norm_off)?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.hc_ffn_down_inject.weight"), d.hc_ffn_down_qs_off, MAT_DTYPE_Q4_G32)?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.hc_ffn_up.weight"), d.hc_ffn_up_qs_off, MAT_DTYPE_Q4_G32)?;
+                copy_hc_q4(slab_slice, &format!("{p}.hc_ffn_down_inject.weight"), d.hc_ffn_down_qs_off)?;
+                copy_hc_q4(slab_slice, &format!("{p}.hc_ffn_up.weight"), d.hc_ffn_up_qs_off)?;
                 copy_f32(slab_slice, &format!("{p}.ffn_gate_inp.weight"), d.router_f32_off)?;
                 copy_f32(slab_slice, &format!("{p}.ffn_gate_inp_shexp.weight"), d.shexp_gate_inp_off)?;
                 copy_dsp_mat(&weights, slab_slice, &format!("{p}.ffn_gate_shexp.weight"), d.shexp_gate_qs_off, mat_dtype_at(md, 4))?;
