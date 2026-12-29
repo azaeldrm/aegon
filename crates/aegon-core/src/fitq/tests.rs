@@ -1442,6 +1442,25 @@ fn test_fitq_matrix_record_validation_srow_sign_tails_and_ring_pad() {
     )
     .unwrap();
     assert_eq!(validate_fitq_matrix_record(&rec).unwrap(), hdr);
+    assert_eq!(validate_fitq_matrix_record_full(&rec).unwrap(), hdr);
+
+    let mut tile_q = [0u8; 256];
+    for spec_any in FITQ_CODES {
+        let mut seed = 0x9E37_79B9u32 ^ ((spec_any.id as u32) << 16);
+        for pat in [0x0000_0000u32, 0xFFFF_FFFF, 0xAAAA_AAAA, 0x5555_5555, 0xF0F0_F0F0] {
+            let words = vec![pat; spec_any.words_per_tile];
+            decode_tile_q(spec_any, &words, &mut tile_q).unwrap();
+            assert!(tile_q.iter().all(|&q| q <= spec_any.q_max));
+        }
+        let rand_words: Vec<u32> = (0..spec_any.words_per_tile)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                seed
+            })
+            .collect();
+        decode_tile_q(spec_any, &rand_words, &mut tile_q).unwrap();
+        assert!(tile_q.iter().all(|&q| q <= spec_any.q_max));
+    }
 
     let set_word = |buf: &mut [u8], idx: usize, val: u32| {
         buf[idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());

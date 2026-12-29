@@ -277,6 +277,55 @@ pub const FITQ_CODES: [FitqCodeSpec; 15] = [
     },
 ];
 
+const _: () = {
+    let mut i = 0;
+    while i < FITQ_CODES.len() {
+        let c = FITQ_CODES[i];
+        assert!(c.id as usize == i);
+        assert!(256usize.is_multiple_of(c.vec_len));
+        let n_steps = 256 / c.vec_len;
+        assert!(n_steps <= 64);
+        assert!((n_steps * c.ks_c).is_multiple_of(32));
+        let wc = (n_steps * c.ks_c) / 32;
+        let wf = match c.f_bits {
+            0 => 0,
+            1 => {
+                assert!(n_steps.is_multiple_of(8));
+                n_steps / 8
+            }
+            2 => {
+                assert!(n_steps.is_multiple_of(4));
+                n_steps / 4
+            }
+            3 => {
+                assert!(n_steps.is_multiple_of(8));
+                (n_steps / 8) * 3
+            }
+            4 => {
+                assert!(n_steps.is_multiple_of(2));
+                n_steps / 2
+            }
+            _ => panic!("unsupported f_bits"),
+        };
+        assert!(wc + wf == c.words_per_tile);
+        let max_cv: u32 = match c.family {
+            FitqFamily::V16Lin => 3,
+            FitqFamily::V16Tern => 2,
+            FitqFamily::U4V8 => 15,
+            FitqFamily::Q2 => 30,
+            FitqFamily::Q3 => 45,
+            FitqFamily::Q4 => 60,
+        };
+        let max_fv: u32 = if c.f_bits == 0 {
+            0
+        } else {
+            (1u32 << c.f_bits) - 1
+        };
+        assert!(c.sc * max_cv + c.delta * max_fv <= c.q_max as u32);
+        i += 1;
+    }
+};
+
 pub fn fitq_code_by_name(name: &str) -> Result<FitqCodeSpec, String> {
     if matches!(name, "t2" | "t2p5" | "t3" | "t3p5" | "t4" | "t5" | "t6") {
         return Err(format!("legacy FITQ 1.0 code '{name}' is illegal in container version 2"));
@@ -3401,6 +3450,13 @@ pub fn validate_fitq_matrix_record(rec: &[u8]) -> Result<FitqMatrixHeader, Strin
     if hdr.rot_out > 1 {
         validate_signs_words_at(rec, hdr.out_signs_off_w as usize, rows, hdr.rot_out as usize)?;
     }
+    Ok(hdr)
+}
+
+pub fn validate_fitq_matrix_record_full(rec: &[u8]) -> Result<FitqMatrixHeader, String> {
+    let hdr = validate_fitq_matrix_record(rec)?;
+    let rows = hdr.rows as usize;
+    let cols = hdr.cols as usize;
     if hdr.code_id != FITQ_PLAIN8_CODE_ID as u32 {
         let spec = fitq_code_by_id(hdr.code_id as u8)?;
         let nt_n = rows / 16;

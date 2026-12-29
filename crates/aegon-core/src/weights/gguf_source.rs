@@ -640,7 +640,21 @@ impl WeightSource {
     }
 
     pub fn fitq_matrix_size_bytes(&self, name: &str) -> Result<usize, String> {
-        self.fitq_matrix_bytes(name).map(|(bytes, _)| bytes.len())
+        let Self::Aegon(f) = self else {
+            return Err(format!("'{name}' is not in an .aegon archive"));
+        };
+        let (e, bytes) = f.tensor(name)?;
+        if e.dtype != DType::Fitq || e.ndim != 2 {
+            return Err(format!(
+                "tensor '{name}' is not a 2D FITQ weight matrix (dtype={:?}, ndim={})",
+                e.dtype, e.ndim
+            ));
+        }
+        let rows = e.shape[0] as usize;
+        let cols = e.shape[1] as usize;
+        let hdr = crate::fitq::FitqMatrixHeader::from_bytes(bytes)?;
+        hdr.validate_against_dims(rows, cols)?;
+        Ok(bytes.len())
     }
 
     pub fn aegon_expert_tensor(&self, name: &str) -> Result<AegonExpertTensor<'_>, String> {
