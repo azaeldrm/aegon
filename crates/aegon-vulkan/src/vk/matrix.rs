@@ -90,8 +90,35 @@ pub fn push_matrix_auto(
     weights: &aegon_core::weights::WeightSource,
     name: &str,
 ) -> Result<MatSlice, String> {
+    push_matrix_auto_inner(sb, weights, name, false)
+}
+
+pub fn push_matrix_auto_allow_fitq(
+    sb: &mut crate::ops::SlabBuilder,
+    weights: &aegon_core::weights::WeightSource,
+    name: &str,
+) -> Result<MatSlice, String> {
+    push_matrix_auto_inner(sb, weights, name, true)
+}
+
+fn push_matrix_auto_inner(
+    sb: &mut crate::ops::SlabBuilder,
+    weights: &aegon_core::weights::WeightSource,
+    name: &str,
+    allow_fitq: bool,
+) -> Result<MatSlice, String> {
     let had_log2 = weights.hadamard_log2(name);
     if weights.is_fitq(name) {
+        if !allow_fitq {
+            return Err(format!(
+                "FITQ dense matrix '{name}' is not supported by this Vulkan model loader"
+            ));
+        }
+        if had_log2 != 0 {
+            return Err(format!(
+                "FITQ dense matrix '{name}' does not support non-zero had_log2={had_log2}"
+            ));
+        }
         let aligned = aegon_core::format::align_up(
             sb.data.len() as u64,
             aegon_core::format::DATA_ALIGN,

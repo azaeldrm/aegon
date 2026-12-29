@@ -225,13 +225,13 @@ fn f32_to_bf16_bits(v: f32) -> u16 {
     (rounded >> 16) as u16
 }
 
-fn mat_kind_code(k: MatKind) -> u32 {
+fn mat_kind_code(k: MatKind) -> Result<u32, String> {
     match k {
-        MatKind::Q4G32 => 0,
-        MatKind::Q3G32 => 1,
-        MatKind::Q2G32 => 2,
-        MatKind::Q2G64 => 3,
-        MatKind::Fitq => unreachable!("FITQ matrix not supported in mtp_gemma4_vk"),
+        MatKind::Q4G32 => Ok(0),
+        MatKind::Q3G32 => Ok(1),
+        MatKind::Q2G32 => Ok(2),
+        MatKind::Q2G64 => Ok(3),
+        MatKind::Fitq => Err("FITQ matrix not supported in mtp_gemma4_vk".into()),
     }
 }
 
@@ -667,7 +667,7 @@ impl Gemma4MtpVulkanDrafter {
                     hi1_word_off: c.mat.hi1_word_off,
                     sc_word_off: c.mat.sc_word_off,
                     dst_off: self.off_concat,
-                    kind: mat_kind_code(c.mat.kind),
+                    kind: mat_kind_code(c.mat.kind)?,
                     scale,
                     dst_stride: 0,
                 };

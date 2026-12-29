@@ -217,6 +217,14 @@ impl Qwen35VulkanModel {
                 return Err("conv_mix.head_gate and gated_attention cannot both be true".into());
             }
         }
+        let lm_name = if cfg.tie_word_embeddings {
+            "token_embd.weight"
+        } else {
+            "output.weight"
+        };
+        if weights.is_fitq(lm_name) {
+            return Err(format!("FITQ lm_head is not supported on Vulkan for '{lm_name}'"));
+        }
         let budget_plan = plan_qwen35_vulkan_budget(&weights, max_ctx)?;
         if vk_device_shares_system_ram() {
             aegon_core::mem_guard::check_pinned_memory(
@@ -367,7 +375,7 @@ impl Qwen35VulkanModel {
                     let k_name = format!("{p}.attn_k.weight");
                     let v_name = format!("{p}.attn_v.weight");
                     let o_name = format!("{p}.attn_output.weight");
-                    let q = push_matrix_auto(&mut sb, &weights, &q_name)?;
+                    let q = push_matrix_auto_allow_fitq(&mut sb, &weights, &q_name)?;
                     if q.rows as usize != cfg.attn_q_rows() {
                         return Err(format!(
                             "{q_name} rows={} != expected attn_q_rows={}",
@@ -375,12 +383,12 @@ impl Qwen35VulkanModel {
                             cfg.attn_q_rows()
                         ));
                     }
-                    let k = push_matrix_auto(&mut sb, &weights, &k_name)?;
-                    let v = push_matrix_auto(&mut sb, &weights, &v_name)?;
+                    let k = push_matrix_auto_allow_fitq(&mut sb, &weights, &k_name)?;
+                    let v = push_matrix_auto_allow_fitq(&mut sb, &weights, &v_name)?;
                     if k.had_log2 != q.had_log2 || v.had_log2 != q.had_log2 {
                         return Err(format!("mismatched had_log2 among {p}.attn_q/k/v.weight"));
                     }
-                    let o = push_matrix_auto(&mut sb, &weights, &o_name)?;
+                    let o = push_matrix_auto_allow_fitq(&mut sb, &weights, &o_name)?;
                     pending_release.extend([q_name, k_name, v_name, o_name]);
                     let (q_norm_f32, k_norm_f32) = if cfg.qk_norm {
                         (
@@ -425,12 +433,12 @@ impl Qwen35VulkanModel {
                     let qkv_name = format!("{p}.attn_qkv.weight");
                     let gate_name = format!("{p}.attn_gate.weight");
                     let out_name = format!("{p}.ssm_out.weight");
-                    let qkv = push_matrix_auto(&mut sb, &weights, &qkv_name)?;
-                    let gate = push_matrix_auto(&mut sb, &weights, &gate_name)?;
+                    let qkv = push_matrix_auto_allow_fitq(&mut sb, &weights, &qkv_name)?;
+                    let gate = push_matrix_auto_allow_fitq(&mut sb, &weights, &gate_name)?;
                     if gate.had_log2 != qkv.had_log2 {
                         return Err(format!("mismatched had_log2 between {qkv_name} and {gate_name}"));
                     }
-                    let ssm_out = push_matrix_auto(&mut sb, &weights, &out_name)?;
+                    let ssm_out = push_matrix_auto_allow_fitq(&mut sb, &weights, &out_name)?;
                     pending_release.extend([qkv_name, gate_name, out_name]);
                     VkLayerSpec::DeltaNet {
                         qkv,
@@ -451,14 +459,14 @@ impl Qwen35VulkanModel {
                     let in_name = format!("{p}.shortconv.in_proj.weight");
                     let out_name = format!("{p}.shortconv.out_proj.weight");
                     let conv_name = format!("{p}.shortconv.conv.weight");
-                    let in_proj = push_matrix_auto(&mut sb, &weights, &in_name)?;
+                    let in_proj = push_matrix_auto_allow_fitq(&mut sb, &weights, &in_name)?;
                     if in_proj.rows as usize != 3 * cfg.hidden_size || in_proj.cols as usize != cfg.hidden_size {
                         return Err(format!(
                             "{in_name} shape {}x{} != expected {}x{}",
                             in_proj.rows, in_proj.cols, 3 * cfg.hidden_size, cfg.hidden_size
                         ));
                     }
-                    let out_proj = push_matrix_auto(&mut sb, &weights, &out_name)?;
+                    let out_proj = push_matrix_auto_allow_fitq(&mut sb, &weights, &out_name)?;
                     if out_proj.rows as usize != cfg.hidden_size || out_proj.cols as usize != cfg.hidden_size {
                         return Err(format!(
                             "{out_name} shape {}x{} != expected {}x{}",
@@ -543,15 +551,15 @@ impl Qwen35VulkanModel {
                         + packed_matrix_bytes(&weights, &su_name)?;
                     let gu_slab_idx =
                         flush_if_needed(&mut slabs, &mut sb, &mut pending_release, sh_gu_bytes)?;
-                    let gate = push_matrix_auto(&mut sb, &weights, &sg_name)?;
-                    let up = push_matrix_auto(&mut sb, &weights, &su_name)?;
+                    let gate = push_matrix_auto_allow_fitq(&mut sb, &weights, &sg_name)?;
+                    let up = push_matrix_auto_allow_fitq(&mut sb, &weights, &su_name)?;
                     if up.had_log2 != gate.had_log2 {
                         return Err(format!("mismatched had_log2 between {sg_name} and {su_name}"));
                     }
                     let sh_down_bytes = packed_matrix_bytes(&weights, &sd_name)?;
                     let down_slab_idx =
                         flush_if_needed(&mut slabs, &mut sb, &mut pending_release, sh_down_bytes)?;
-                    let down = push_matrix_auto(&mut sb, &weights, &sd_name)?;
+                    let down = push_matrix_auto_allow_fitq(&mut sb, &weights, &sd_name)?;
                     pending_release.extend([sg_name, su_name, sd_name]);
                     Some(VkSharedExpert {
                         gu_slab_idx,
@@ -792,8 +800,8 @@ impl Qwen35VulkanModel {
                     flush_if_needed(&mut slabs, &mut sb, &mut pending_release, ffn_gu_bytes)?;
                 let post_attn_norm_f32 =
                     sb.push_f32_vec(&weights, &format!("{p}.post_attention_norm.weight"))?;
-                let gate = push_matrix_auto(&mut sb, &weights, &g_name)?;
-                let up = push_matrix_auto(&mut sb, &weights, &u_name)?;
+                let gate = push_matrix_auto_allow_fitq(&mut sb, &weights, &g_name)?;
+                let up = push_matrix_auto_allow_fitq(&mut sb, &weights, &u_name)?;
                 if up.had_log2 != gate.had_log2 {
                     return Err(format!("mismatched had_log2 between {g_name} and {u_name}"));
                 }
@@ -802,7 +810,7 @@ impl Qwen35VulkanModel {
                     + if sandwich_norm { packed_f32_bytes(cfg.hidden_size) } else { 0 };
                 let down_slab_idx =
                     flush_if_needed(&mut slabs, &mut sb, &mut pending_release, ffn_down_bytes)?;
-                let down = push_matrix_auto(&mut sb, &weights, &d_name)?;
+                let down = push_matrix_auto_allow_fitq(&mut sb, &weights, &d_name)?;
                 let post_ffn_norm_f32 = if sandwich_norm {
                     sb.push_f32_vec(&weights, &format!("{p}.post_ffn_norm.weight"))?
                 } else {
@@ -856,11 +864,6 @@ impl Qwen35VulkanModel {
         let mut norm_sb = SlabBuilder::new();
         let final_norm_f32 = norm_sb.push_f32_vec(&weights, "output_norm.weight")?;
         let final_norm_slab = norm_sb.upload(&vk)?;
-        let lm_name = if cfg.tie_word_embeddings {
-            "token_embd.weight"
-        } else {
-            "output.weight"
-        };
         let lm_chunks = build_lm_head_chunks_auto(&vk, &weights, lm_name)?;
         release_matrix_pages(&weights, lm_name);
 

@@ -80,7 +80,7 @@ fn read_kgsl_clk() -> String {
     }
 }
 
-fn fill_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, slab: &mut Vec<u8>) -> MatSlice {
+fn fill_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, slab: &mut Vec<u8>) -> Result<MatSlice, String> {
     let aligned = align_up(slab.len() as u64, DATA_ALIGN) as usize;
     slab.resize(aligned, 0);
     let start = slab.len();
@@ -101,7 +101,7 @@ fn fill_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
                 slab[start + sc_off + i * 2] = h[0];
                 slab[start + sc_off + i * 2 + 1] = h[1];
             }
-            MatSlice {
+            Ok(MatSlice {
                 kind: MatKind::Q3G32,
                 qs_word_off: (start / 4) as u32,
                 hi1_word_off: ((start + hi1_off) / 4) as u32,
@@ -110,7 +110,7 @@ fn fill_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
                 cols: cols as u32,
                 had_log2: 0,
                 ..Default::default()
-            }
+            })
         }
         MatKind::Q4G32 => {
             let sz = q4_g32_total_bytes(rows, cols);
@@ -124,7 +124,7 @@ fn fill_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
                 slab[start + sc_off + i * 2] = h[0];
                 slab[start + sc_off + i * 2 + 1] = h[1];
             }
-            MatSlice {
+            Ok(MatSlice {
                 kind: MatKind::Q4G32,
                 qs_word_off: (start / 4) as u32,
                 hi1_word_off: 0,
@@ -133,9 +133,9 @@ fn fill_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
                 cols: cols as u32,
                 had_log2: 0,
                 ..Default::default()
-            }
+            })
         }
-        _ => unreachable!(),
+        other => Err(format!("unsupported bench MatKind {other:?}")),
     }
 }
 
@@ -158,7 +158,7 @@ fn build_chunked_shape(
     let bytes_per_row = match shape.kind {
         MatKind::Q4G32 => cols / 2 + (cols / 32) * 2,
         MatKind::Q3G32 => cols / 4 + cols / 8 + (cols / 32) * 2,
-        _ => unreachable!(),
+        other => return Err(format!("unsupported bench MatKind {other:?}")),
     } * if shape.glu { 2 } else { 1 };
     let max_rows_per_chunk = ((max_slab_bytes - 4096) / bytes_per_row.max(1)).max(32) & !31usize;
 
@@ -167,9 +167,9 @@ fn build_chunked_shape(
     while r0 < rows {
         let rc = (rows - r0).min(max_rows_per_chunk);
         let mut slab_bytes = Vec::new();
-        let m1 = fill_synthetic_mat(rng, shape.kind, rc, cols, &mut slab_bytes);
+        let m1 = fill_synthetic_mat(rng, shape.kind, rc, cols, &mut slab_bytes)?;
         let m2 = if shape.glu {
-            Some(fill_synthetic_mat(rng, shape.kind, rc, cols, &mut slab_bytes))
+            Some(fill_synthetic_mat(rng, shape.kind, rc, cols, &mut slab_bytes)?)
         } else {
             None
         };
@@ -189,7 +189,7 @@ fn build_chunked_shape(
     Ok(chunks)
 }
 
-fn cpu_dequant_row(slab: &[u8], mat: &MatSlice, r: usize, dst: &mut [f32]) {
+fn cpu_dequant_row(slab: &[u8], mat: &MatSlice, r: usize, dst: &mut [f32]) -> Result<(), String> {
     let cols = mat.cols as usize;
     let n_groups = cols / 32;
     let qs_base = (mat.qs_word_off as usize) * 4;
@@ -201,12 +201,14 @@ fn cpu_dequant_row(slab: &[u8], mat: &MatSlice, r: usize, dst: &mut [f32]) {
             let lo2 = &slab[qs_base + r * (cols / 4)..qs_base + (r + 1) * (cols / 4)];
             let hi1 = &slab[hi1_base + r * (cols / 8)..hi1_base + (r + 1) * (cols / 8)];
             dequantize_row_q3_g32_bytes(lo2, hi1, sc_slice, dst);
+            Ok(())
         }
         MatKind::Q4G32 => {
             let qs = &slab[qs_base + r * (cols / 2)..qs_base + (r + 1) * (cols / 2)];
             dequantize_row_q4_g32(qs, sc_slice, dst);
+            Ok(())
         }
-        _ => unreachable!(),
+        other => Err(format!("unsupported bench MatKind {other:?}")),
     }
 }
 
@@ -227,15 +229,15 @@ fn cpu_ref_rows(
     batch: usize,
     check_rows: usize,
     glu_mode: u32,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, String> {
     let cols = m1.cols as usize;
     let mut out = vec![0.0f32; batch * check_rows];
     let mut w1 = vec![0.0f32; cols];
     let mut w2 = if m2.is_some() { vec![0.0f32; cols] } else { Vec::new() };
     for r in 0..check_rows {
-        cpu_dequant_row(slab, m1, r, &mut w1);
+        cpu_dequant_row(slab, m1, r, &mut w1)?;
         if let Some(up) = m2 {
-            cpu_dequant_row(slab, up, r, &mut w2);
+            cpu_dequant_row(slab, up, r, &mut w2)?;
             for t in 0..batch {
                 let xt = &x[t * cols..(t + 1) * cols];
                 let mut sg = 0.0f64;
@@ -257,7 +259,7 @@ fn cpu_ref_rows(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn read_f32(buf: &VkBuf, n: usize) -> Vec<f32> {
@@ -419,16 +421,16 @@ fn run_full_model_context_checks(
     let mut rng = Rng(0xC0DE_5AFE_1234_9876);
     let mut slab_bytes = Vec::new();
 
-    let m_q = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 2048, 2048, &mut slab_bytes);
-    let m_k = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 512, 2048, &mut slab_bytes);
-    let m_v = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 512, 2048, &mut slab_bytes);
-    let m_g = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 6144, 2048, &mut slab_bytes);
-    let m_u = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 6144, 2048, &mut slab_bytes);
-    let m_dn = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 2048, 6144, &mut slab_bytes);
-    let m_odd_g = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 67, 2080, &mut slab_bytes);
-    let m_odd_u = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 67, 2080, &mut slab_bytes);
-    let m_ple = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 37, 1536, &mut slab_bytes);
-    let m_prime = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 32, 6144, &mut slab_bytes);
+    let m_q = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 2048, 2048, &mut slab_bytes).expect("fill m_q");
+    let m_k = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 512, 2048, &mut slab_bytes).expect("fill m_k");
+    let m_v = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 512, 2048, &mut slab_bytes).expect("fill m_v");
+    let m_g = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 6144, 2048, &mut slab_bytes).expect("fill m_g");
+    let m_u = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 6144, 2048, &mut slab_bytes).expect("fill m_u");
+    let m_dn = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 2048, 6144, &mut slab_bytes).expect("fill m_dn");
+    let m_odd_g = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 67, 2080, &mut slab_bytes).expect("fill m_odd_g");
+    let m_odd_u = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 67, 2080, &mut slab_bytes).expect("fill m_odd_u");
+    let m_ple = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 37, 1536, &mut slab_bytes).expect("fill m_ple");
+    let m_prime = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 32, 6144, &mut slab_bytes).expect("fill m_prime");
 
     let slab_aligned = align_up(slab_bytes.len() as u64, 256) as usize;
     slab_bytes.resize(slab_aligned, 0);
@@ -830,7 +832,8 @@ fn main() {
             cpu_check_b,
             check_rows,
             shape.glu_mode,
-        );
+        )
+        .expect("cpu_ref_rows");
 
         let clk_pre = read_kgsl_clk();
         println!(

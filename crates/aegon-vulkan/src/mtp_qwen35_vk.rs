@@ -199,13 +199,13 @@ impl Qwen35MtpPipelines {
 }
 
 #[inline]
-fn mat_kind_code(k: MatKind) -> u32 {
+fn mat_kind_code(k: MatKind) -> Result<u32, String> {
     match k {
-        MatKind::Q4G32 => 0,
-        MatKind::Q3G32 => 1,
-        MatKind::Q2G32 => 2,
-        MatKind::Q2G64 => 3,
-        MatKind::Fitq => unreachable!("FITQ matrix not supported in mtp_qwen35_vk"),
+        MatKind::Q4G32 => Ok(0),
+        MatKind::Q3G32 => Ok(1),
+        MatKind::Q2G32 => Ok(2),
+        MatKind::Q2G64 => Ok(3),
+        MatKind::Fitq => Err("FITQ matrix not supported in mtp_qwen35_vk".into()),
     }
 }
 
@@ -701,12 +701,15 @@ impl Qwen35MtpVulkanDrafter {
     pub fn estimated_bytes_per_token(&self) -> usize {
         let h = self.cfg.hidden_size;
         let head_row_bytes = match &self.head_gpu {
-            Qwen35TargetHeadGpu::TargetModel(m) => {
-                m.lm_chunks().first().map(|c| Self::row_bytes(c.mat.kind, h)).unwrap_or(h * 4)
-            }
-            Qwen35TargetHeadGpu::OwnedChunks(chunks) => {
-                chunks.first().map(|c| Self::row_bytes(c.mat.kind, h)).unwrap_or(h * 4)
-            }
+            Qwen35TargetHeadGpu::TargetModel(m) => m
+                .lm_chunks()
+                .first()
+                .and_then(|c| Self::row_bytes(c.mat.kind, h))
+                .unwrap_or(h * 4),
+            Qwen35TargetHeadGpu::OwnedChunks(chunks) => chunks
+                .first()
+                .and_then(|c| Self::row_bytes(c.mat.kind, h))
+                .unwrap_or(h * 4),
             Qwen35TargetHeadGpu::OwnedF32 { .. } => h * 4,
         };
         let n_extra = if self.use_extra_shortlist {
@@ -717,13 +720,13 @@ impl Qwen35MtpVulkanDrafter {
         self.weight_bytes + (self.shortlist_n + n_extra) * head_row_bytes
     }
 
-    fn row_bytes(kind: MatKind, cols: usize) -> usize {
+    fn row_bytes(kind: MatKind, cols: usize) -> Option<usize> {
         match kind {
-            MatKind::Q4G32 => (cols / 2) + (cols / 32) * 2,
-            MatKind::Q3G32 => (cols / 4) + (cols / 8) + (cols / 32) * 2,
-            MatKind::Q2G32 => (cols / 4) + (cols / 32) * 2,
-            MatKind::Q2G64 => (cols / 4) + (cols / 64) * 2,
-            MatKind::Fitq => unreachable!("FITQ matrix not supported in mtp_qwen35_vk"),
+            MatKind::Q4G32 => Some((cols / 2) + (cols / 32) * 2),
+            MatKind::Q3G32 => Some((cols / 4) + (cols / 8) + (cols / 32) * 2),
+            MatKind::Q2G32 => Some((cols / 4) + (cols / 32) * 2),
+            MatKind::Q2G64 => Some((cols / 4) + (cols / 64) * 2),
+            MatKind::Fitq => None,
         }
     }
 
@@ -1094,7 +1097,7 @@ impl Qwen35MtpVulkanDrafter {
                     hi1_word_off: c.mat.hi1_word_off,
                     sc_word_off: c.mat.sc_word_off,
                     dst_off,
-                    kind: mat_kind_code(c.mat.kind),
+                    kind: mat_kind_code(c.mat.kind)?,
                     scale: 1.0,
                     dst_stride,
                 };
@@ -1219,7 +1222,7 @@ impl Qwen35MtpVulkanDrafter {
                         extra_ids_off: self.off_extra_ids,
                         x_vec4_off: lm_x >> 2,
                         out_logits_off: prefix_n,
-                        kind: mat_kind_code(c.mat.kind),
+                        kind: mat_kind_code(c.mat.kind)?,
                     };
                     self.vk.dispatch(
                         &pipes.extra_head,

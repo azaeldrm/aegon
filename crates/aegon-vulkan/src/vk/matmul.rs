@@ -632,13 +632,33 @@ impl VkContext {
         if mat.rows == 0 || batch == 0 {
             return Ok(());
         }
-        debug_assert_eq!(mat.kind, MatKind::Fitq);
+        if mat.kind != MatKind::Fitq {
+            return Err(format!(
+                "dispatch_fitq_mat requires MatKind::Fitq, got {:?}",
+                mat.kind
+            ));
+        }
+        if mat.fitq.rot_in == 0 || mat.fitq.rot_out == 0 {
+            return Err(format!(
+                "dispatch_fitq_mat invalid FITQ rotation rot_in={} rot_out={}",
+                mat.fitq.rot_in, mat.fitq.rot_out
+            ));
+        }
+        if !mat.cols.is_multiple_of(mat.fitq.rot_in)
+            || !mat.rows.is_multiple_of(mat.fitq.rot_out)
+        {
+            return Err(format!(
+                "dispatch_fitq_mat shape {}x{} not divisible by rot_out={} rot_in={}",
+                mat.rows, mat.cols, mat.fitq.rot_out, mat.fitq.rot_in
+            ));
+        }
         if mat.fitq.rot_out > 1 && y_row_stride != mat.rows {
             return Err(format!(
                 "FITQ rot_out={} requires y_row_stride ({y_row_stride}) == rows ({})",
                 mat.fitq.rot_out, mat.rows
             ));
         }
+        let gx_cap = self.max_compute_workgroup_count[0].clamp(1, 65535);
         let (gemm_x_buf, gemm_x_off) = if mat.fitq.rot_in > 1 {
             let nb = batch * (mat.cols / mat.fitq.rot_in);
             self.dispatch(
@@ -655,7 +675,7 @@ impl VkContext {
                     mode: 1,
                     batch,
                 },
-                nb,
+                nb.min(gx_cap),
                 1,
                 1,
             )?;
@@ -701,7 +721,7 @@ impl VkContext {
                     mode: 2,
                     batch,
                 },
-                nb,
+                nb.min(gx_cap),
                 1,
                 1,
             )?;
