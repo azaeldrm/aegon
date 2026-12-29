@@ -1490,6 +1490,7 @@ impl Qwen4MoeHexagonSession {
         if aux_sink.is_some() && self.aux_hidden_layers.is_empty() {
             return Err("prefill_tokens_with_aux called without set_aux_hidden_layers".into());
         }
+        self.wait_prewarm_if_pending();
         let _prewarm_guard = self.expert_cache.enter_foreground();
         self.recheck_turn_headroom();
         self.ensure_aux_tap_active()?;

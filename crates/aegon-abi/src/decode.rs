@@ -226,6 +226,7 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
         set_last_error(format!("DFlash NPU prefill step-link pause failed: {e}"));
         return AegonStatus::ErrBackend;
     }
+    s.inner.wait_prewarm_if_pending();
     let t0 = Instant::now();
     let dspark_active = !s.dspark_paused_for_session;
     if dspark_active && !s.dspark_cpu_aux_buf.is_empty()
@@ -1367,6 +1368,7 @@ pub unsafe extern "C" fn aegon_decode_step(
             return AegonStatus::ErrInvalidArg;
         }
         let s = unsafe { &mut *session };
+        s.inner.wait_prewarm_if_pending();
         let mut next = 0i32;
         let st = decode_step_inner(s, &mut next, usize::MAX);
         if st == AegonStatus::Ok {

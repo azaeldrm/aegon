@@ -2422,3 +2422,119 @@ fn prewarm_rebalances_once_on_first_cap_reached_and_continues() {
     drop(pw_flat);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn prewarm_wait_env_parser_defaults_off_and_accepts_toggles() {
+    assert!(!parse_prewarm_wait(None));
+    assert!(!parse_prewarm_wait(Some("")));
+    assert!(!parse_prewarm_wait(Some("0")));
+    assert!(!parse_prewarm_wait(Some("false")));
+    assert!(!parse_prewarm_wait(Some("OFF")));
+    assert!(!parse_prewarm_wait(Some("bogus")));
+    assert!(parse_prewarm_wait(Some("1")));
+    assert!(parse_prewarm_wait(Some("true")));
+    assert!(parse_prewarm_wait(Some("ON")));
+    assert!(parse_prewarm_wait(Some("  True  ")));
+}
+
+#[test]
+fn prewarm_stats_active_mb_per_s_handles_zero_and_nonzero() {
+    let zero_time = PrewarmStats {
+        bytes_prewarmed: 1024 * 1024,
+        active_ms: 0,
+        ..PrewarmStats::default()
+    };
+    assert_eq!(zero_time.active_mb_per_s(), 0.0);
+
+    let zero_bytes = PrewarmStats {
+        bytes_prewarmed: 0,
+        active_ms: 250,
+        ..PrewarmStats::default()
+    };
+    assert_eq!(zero_bytes.active_mb_per_s(), 0.0);
+
+    let rate = PrewarmStats {
+        bytes_prewarmed: 64 * 1024 * 1024,
+        active_ms: 500,
+        ..PrewarmStats::default()
+    };
+    assert!((rate.active_mb_per_s() - 128.0).abs() < 1e-6);
+}
+
+#[test]
+fn prewarm_active_ms_excludes_foreground_pause_and_grace() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let spec: Vec<_> = (0..8u32).map(|e| (0, e, 4096, 4096, 0)).collect();
+    let (path, entries) = write_prewarm_fixture("active_ms", &spec);
+
+    let avail = Arc::new(AtomicU64::new(16 * 1024 * 1024 * 1024));
+    let mut cfg = RamTierConfig::new(1, 8, 4096, 64 * 1024);
+    cfg.chunk_bytes = 16 * 1024;
+    cfg.register_global = false;
+    let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(24 * 1024 * 1024 * 1024, avail));
+
+    let started = Arc::new(AtomicBool::new(false));
+    let started_cb = Arc::clone(&started);
+    let mut slot0_buf = vec![0u8; 4096];
+    let t1_slot = PrewarmT1Slot {
+        slot_idx: 0,
+        ptr: slot0_buf.as_mut_ptr(),
+        stride: slot0_buf.len(),
+        pool_class: 0,
+    };
+    let bridge = Arc::new(PrewarmT1Bridge::new(
+        1,
+        8,
+        1,
+        vec![vec![t1_slot]],
+        Some(Box::new(move |_buf, _len, _key| {
+            started_cb.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(15));
+        })),
+    ));
+
+    let pw = RamTierPrewarmer::start(
+        Arc::clone(&t2),
+        PrewarmConfig {
+            path: Some(path.clone()),
+            entries,
+            use_direct_io: false,
+            resume_grace_ms: 50,
+            headroom_check_interval_bytes: 4096,
+            t1_bridge: Some(Arc::clone(&bridge)),
+            pinned_bytes: 0,
+        },
+    );
+    while !started.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    let guard = pw.enter_foreground();
+    let paused_snap = pw.stats();
+    std::thread::sleep(Duration::from_millis(160));
+    let paused_later = pw.stats();
+    assert_eq!(paused_later.active_ms, paused_snap.active_ms);
+    assert!(
+        paused_later.elapsed_ms >= paused_snap.elapsed_ms.saturating_add(120),
+        "paused_snap={paused_snap:?} paused_later={paused_later:?}"
+    );
+    drop(guard);
+
+    pw.wait_until_done();
+    let final_stats = pw.stats();
+    assert_eq!(final_stats.status, PrewarmStatus::Complete);
+    assert_eq!(final_stats.experts_prewarmed, 8);
+    assert!(
+        final_stats.active_ms < final_stats.elapsed_ms,
+        "expected active_ms < elapsed_ms, got {final_stats:?}"
+    );
+    assert!(
+        final_stats.elapsed_ms.saturating_sub(final_stats.active_ms) >= 160,
+        "expected paused + grace duration excluded from active_ms, got {final_stats:?}"
+    );
+    drop(pw);
+    drop(bridge);
+    drop(slot0_buf);
+    let _ = std::fs::remove_file(&path);
+}

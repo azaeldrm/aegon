@@ -12,7 +12,7 @@ use aegon::{
     aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
     aegon_session_get_spec_stats, aegon_session_get_stats, aegon_session_get_vision_stats,
     aegon_session_max_context, aegon_session_set_draft_model, aegon_session_set_loops, parse_ppm,
-    read_proc_self_memory_kib,
+    read_proc_self_memory_kib, session_prewarm_wait_pending, session_wait_prewarm,
 };
 
 unsafe extern "C" fn print_cb(
@@ -56,6 +56,7 @@ struct CliArgs {
     image_tokens: u32,
     loops: Option<u32>,
     share_attn_cache: bool,
+    prewarm_wait: bool,
 }
 
 fn next_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -87,6 +88,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
     let mut image_tokens = 0u32;
     let mut loops: Option<u32> = None;
     let mut share_attn_cache = false;
+    let mut prewarm_wait = false;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -136,6 +138,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
                 loops = Some(next_flag_value(args, &mut i, flag)?.parse()?);
             }
             "--share-attn-cache" => share_attn_cache = true,
+            "--prewarm-wait" => prewarm_wait = true,
             "--stats" => extended_stats = true,
             other => prompt = other.to_string(),
         }
@@ -161,13 +164,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
         image_tokens,
         loops,
         share_attn_cache,
+        prewarm_wait,
     })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--loops N] [--share-attn-cache] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
+        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--loops N] [--share-attn-cache] [--prewarm-wait] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
         std::process::exit(1);
     }
     let CliArgs {
@@ -189,6 +193,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         image_tokens,
         loops,
         share_attn_cache,
+        prewarm_wait,
     } = parse_cli_args(&args)?;
 
     let image_files = image_paths
@@ -285,6 +290,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Loaded draft model {ddir} in {:.1} ms",
             t_draft_load.elapsed().as_secs_f64() * 1e3
         );
+    }
+
+    // SAFETY: `session` is a live session pointer created by `aegon_session_create`.
+    let env_prewarm_wait = unsafe { session_prewarm_wait_pending(session) };
+    if prewarm_wait || env_prewarm_wait {
+        let t_pw = Instant::now();
+        // SAFETY: `session` is a live session pointer created by `aegon_session_create`.
+        if let Some(pw) = unsafe { session_wait_prewarm(session) }
+            && (prewarm_wait || pw.status != aegon_core::moe_ram_tier::PrewarmStatus::Disabled)
+        {
+            eprintln!(
+                "Prewarm wait: {:.1} ms (experts={}/{}, t1={}, t2={}, {:.1} MiB, active_ms={}, {:.1} MiB/s, status={})",
+                t_pw.elapsed().as_secs_f64() * 1e3,
+                pw.experts_prewarmed,
+                pw.experts_total,
+                pw.t1_experts,
+                pw.t2_experts,
+                pw.bytes_prewarmed as f64 / (1024.0 * 1024.0),
+                pw.active_ms,
+                pw.active_mb_per_s(),
+                pw.status.as_str(),
+            );
+        }
     }
 
     let chat_tmpl = if raw_prompt {
@@ -465,5 +493,21 @@ mod tests {
                 "unexpected error for {flag}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn parse_prewarm_wait_flag() {
+        let base = vec!["aegon-cli".to_string(), "model.aegon".to_string()];
+        assert!(!parse_cli_args(&base).unwrap().prewarm_wait);
+
+        let with_flag = vec![
+            "aegon-cli".to_string(),
+            "model.aegon".to_string(),
+            "--prewarm-wait".to_string(),
+            "hello".to_string(),
+        ];
+        let parsed = parse_cli_args(&with_flag).unwrap();
+        assert!(parsed.prewarm_wait);
+        assert_eq!(parsed.prompt, "hello");
     }
 }

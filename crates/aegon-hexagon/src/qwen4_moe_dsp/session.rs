@@ -16,6 +16,7 @@ pub struct Qwen4MoeHexagonSession {
     pub(super) verify_buf_cap: usize,
     pub(super) drafter_reserved_va: usize,
     pub(super) expert_cache: HexagonExpertCache,
+    pub(super) prewarm_wait_pending: bool,
     pub(super) step_link: Option<StepLink>,
     pub(super) step_link_mem: Option<(*mut u8, u64)>,
     pub(super) lookahead_enabled: bool,
@@ -353,6 +354,7 @@ impl Qwen4MoeHexagonSession {
             verify_buf_cap: 0,
             drafter_reserved_va: 0,
             expert_cache,
+            prewarm_wait_pending: prewarm_wait_from_env(),
             step_link,
             step_link_mem,
             lookahead_enabled,
@@ -472,6 +474,22 @@ impl Qwen4MoeHexagonSession {
     #[inline]
     pub fn prewarm_stats(&self) -> PrewarmStats {
         self.expert_cache.prewarm_stats()
+    }
+
+    pub fn wait_prewarm_done(&mut self) -> PrewarmStats {
+        self.prewarm_wait_pending = false;
+        self.expert_cache.wait_prewarm_done()
+    }
+
+    #[inline]
+    pub fn prewarm_wait_pending(&self) -> bool {
+        self.prewarm_wait_pending
+    }
+
+    pub fn wait_prewarm_if_pending(&mut self) {
+        if self.prewarm_wait_pending {
+            let _ = self.wait_prewarm_done();
+        }
     }
 
     #[inline]
@@ -1067,6 +1085,7 @@ impl Qwen4MoeHexagonSession {
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.wait_prewarm_if_pending();
         let _prewarm_guard = self.expert_cache.enter_foreground();
         let vocab = self.model.cfg.vocab_size;
 
@@ -1252,6 +1271,7 @@ impl Qwen4MoeHexagonSession {
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.wait_prewarm_if_pending();
         let _prewarm_guard = self.expert_cache.enter_foreground();
         let vocab = self.model.cfg.vocab_size;
 
@@ -1775,13 +1795,15 @@ impl Drop for Qwen4MoeHexagonSession {
             }
             let pw = self.expert_cache.prewarm_stats();
             eprintln!(
-                "[aegon-prewarm dsp] prewarm_experts={} (t1={} t2={} total={}) prewarm_mb={:.1} prewarm_ms={} prewarm_status={}",
+                "[aegon-prewarm dsp] prewarm_experts={} (t1={} t2={} total={}) prewarm_mb={:.1} prewarm_ms={} active_ms={} prewarm_mb_s={:.1} prewarm_status={}",
                 pw.experts_prewarmed,
                 pw.t1_experts,
                 pw.t2_experts,
                 pw.experts_total,
                 pw.bytes_prewarmed as f64 / (1024.0 * 1024.0),
                 pw.elapsed_ms,
+                pw.active_ms,
+                pw.active_mb_per_s(),
                 pw.status.as_str(),
             );
             let n = self.prof_tokens as f64;

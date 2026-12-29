@@ -2903,6 +2903,7 @@ fn make_tracking_step_link_session(
         verify_buf_cap: 0,
         drafter_reserved_va: 0,
         expert_cache,
+        prewarm_wait_pending: false,
         step_link: Some(link),
         step_link_mem: Some((mem_ptr, mem_dsp_va)),
         lookahead_enabled: false,
@@ -7143,6 +7144,8 @@ fn hexagon_session_prewarm_populates_t1_and_t2_and_matches_disabled_bit_exact() 
 
     assert!(enabled_err.contains("[aegon-prewarm dsp]"), "stderr={enabled_err}");
     assert!(enabled_err.contains("prewarm_status=complete"), "stderr={enabled_err}");
+    assert!(enabled_err.contains("active_ms="), "stderr={enabled_err}");
+    assert!(enabled_err.contains("prewarm_mb_s="), "stderr={enabled_err}");
     assert!(enabled_err.contains("[aegon-prewarm summary]"), "stderr={enabled_err}");
     assert!(disabled_err.contains("prewarm_status=disabled"), "stderr={disabled_err}");
 
@@ -7273,5 +7276,102 @@ fn fitq_multipool_select_ram_tier_uses_exact_buckets_and_16mib_chunks() {
 
     drop(t2);
     drop(ws);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn hexagon_session_prewarm_wait_populates_and_reaps_t1_before_turn1_with_zero_misses() {
+    if std::env::var("AEGON_TEST_PREWARM_WAIT_CHILD").is_ok() {
+        let model_path = std::env::var("AEGON_TEST_PREWARM_WAIT_MODEL").unwrap();
+        let dsp_dir = std::env::var("AEGON_TEST_PREWARM_WAIT_DSP_DIR").unwrap();
+        let mode = std::env::var("AEGON_TEST_PREWARM_WAIT_MODE").unwrap();
+        let ws = WeightSource::open(std::path::Path::new(&model_path)).unwrap();
+        let model = Arc::new(Qwen4MoeHexagonModel::load(ws, &dsp_dir, 256).unwrap());
+        let mut sess = Qwen4MoeHexagonSession::new(model, 256, 2).unwrap();
+        assert!(
+            sess.expert_cache.engine.ram_tier.is_some(),
+            "expected T2 ram_tier to be active"
+        );
+        if mode == "explicit" {
+            let pw = sess.wait_prewarm_done();
+            assert_eq!(pw.status, PrewarmStatus::Complete, "pw={pw:?}");
+            assert!(pw.t1_experts > 0, "expected t1_experts > 0, got {pw:?}");
+            assert!(pw.t2_experts > 0, "expected t2_experts > 0, got {pw:?}");
+            assert_eq!(pw.experts_prewarmed, pw.experts_total, "pw={pw:?}");
+            assert!(pw.active_ms <= pw.elapsed_ms, "pw={pw:?}");
+            if let Some(ref bridge) = sess.expert_cache.prewarm_t1_bridge {
+                assert!(
+                    bridge.drain_completed().is_empty(),
+                    "expected T1 prewarmed slots already reaped by wait_prewarm_done"
+                );
+            }
+        }
+
+        let prompt: Vec<u32> = (0u32..16u32).map(|i| i % 64).collect();
+        sess.prefill_tokens(&prompt).unwrap();
+        sess.forward_token(7, true).unwrap();
+
+        let pw = sess.prewarm_stats();
+        assert_eq!(pw.status, PrewarmStatus::Complete, "pw={pw:?}");
+        assert!(pw.t1_experts > 0, "expected t1_experts > 0, got {pw:?}");
+        assert!(pw.t2_experts > 0, "expected t2_experts > 0, got {pw:?}");
+        assert_eq!(pw.experts_prewarmed, pw.experts_total, "pw={pw:?}");
+        assert!(pw.active_ms <= pw.elapsed_ms, "pw={pw:?}");
+
+        let dio_reads = sess
+            .expert_cache
+            .direct_io_stats()
+            .map(|(_, s)| s.direct_reads + s.bounce_reads + s.buffered_reads)
+            .unwrap_or(0);
+        assert_eq!(dio_reads, 0, "expected 0 demand UFS reads in mode={mode}");
+        let t2 = sess.expert_cache.ram_tier_stats().unwrap();
+        assert_eq!(t2.misses, 0, "expected 0 T2 misses in mode={mode}: {t2:?}");
+        return;
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("aegon_hex_prewarm_wait_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    build_prewarm_test_shim(&tmp_dir);
+
+    let cfg = prewarm_test_cfg();
+    let model_path = tmp_dir.join("prewarm_wait_fitq.aegon");
+    write_e2e_fitq_pack(&model_path, &cfg, true, &[0, 1, 2, 3], &[0, 1, 2, 3], None);
+
+    for (mode, wait_env) in [("env_wait", "1"), ("explicit", "0")] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("qwen4_moe_dsp::tests::hexagon_session_prewarm_wait_populates_and_reaps_t1_before_turn1_with_zero_misses")
+            .arg("--nocapture")
+            .env("LD_LIBRARY_PATH", &tmp_dir)
+            .env("AEGON_TEST_PREWARM_WAIT_CHILD", "1")
+            .env("AEGON_TEST_PREWARM_WAIT_MODEL", &model_path)
+            .env("AEGON_TEST_PREWARM_WAIT_DSP_DIR", &tmp_dir)
+            .env("AEGON_TEST_PREWARM_WAIT_MODE", mode)
+            .env("AEGON_MOE_CACHE_MB", "1")
+            .env("AEGON_MOE_RAM_TIER_MB", "64")
+            .env("AEGON_MOE_RAM_TIER_RESERVE_MB", "0")
+            .env("AEGON_MOE_PREWARM", "1")
+            .env("AEGON_MOE_PREWARM_WAIT", wait_env)
+            .env("AEGON_PROFILE", "1")
+            .env("AEGON_STEP_LINK", "0")
+            .env("AEGON_HEXAGON_HMX", "0")
+            .env("AEGON_HVX_UDMA", "0")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "child {mode} failed:\nstdout:\n{}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(&out.stdout),
+        );
+        assert!(stderr.contains("[aegon-prewarm dsp]"), "mode={mode} stderr={stderr}");
+        assert!(stderr.contains("[aegon-prewarm summary]"), "mode={mode} stderr={stderr}");
+        assert!(stderr.contains("active_ms="), "mode={mode} stderr={stderr}");
+        assert!(stderr.contains("prewarm_mb_s="), "mode={mode} stderr={stderr}");
+        assert!(stderr.contains("prewarm_status=complete"), "mode={mode} stderr={stderr}");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

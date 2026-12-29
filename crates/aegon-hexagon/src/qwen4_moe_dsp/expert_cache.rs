@@ -1437,9 +1437,10 @@ impl HexagonExpertCache {
         self.prewarmer.stats()
     }
 
-    #[cfg(test)]
-    pub(crate) fn wait_prewarm_done(&self) {
+    pub(crate) fn wait_prewarm_done(&mut self) -> PrewarmStats {
         self.prewarmer.wait_until_done();
+        self.reap_prewarmed_t1();
+        self.prewarmer.stats()
     }
 
     pub(super) fn new_with_plan_for_verify(
@@ -2758,13 +2759,15 @@ impl Drop for HexagonExpertCache {
             let pw = self.prewarmer.stats();
             if self.engine.ram_tier_stats().is_some() || pw.status != PrewarmStatus::Disabled {
                 eprintln!(
-                    "[aegon-prewarm summary] prewarm_experts={} (t1={} t2={} total={}) prewarm_mb={:.1} prewarm_ms={} prewarm_status={}",
+                    "[aegon-prewarm summary] prewarm_experts={} (t1={} t2={} total={}) prewarm_mb={:.1} prewarm_ms={} active_ms={} prewarm_mb_s={:.1} prewarm_status={}",
                     pw.experts_prewarmed,
                     pw.t1_experts,
                     pw.t2_experts,
                     pw.experts_total,
                     pw.bytes_prewarmed as f64 / (1024.0 * 1024.0),
                     pw.elapsed_ms,
+                    pw.active_ms,
+                    pw.active_mb_per_s(),
                     pw.status.as_str(),
                 );
             }
