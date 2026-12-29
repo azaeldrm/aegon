@@ -324,6 +324,9 @@ fn pack_group_n_toks(n_toks: u32, dtype: ExpertDType) -> u32 {
 
 #[inline]
 pub(super) fn encode_group_n_toks(en: &ExpertNames, eid: u32, n_toks: u32) -> u32 {
+    if en.is_fitq {
+        return n_toks;
+    }
     if en.is_aegon_mixed() {
         let dt = en
             .expert_dtype(eid)
@@ -343,7 +346,9 @@ pub(crate) fn build_moe_step_desc(
     items: &[StepExpertItem],
 ) -> Qwen4MoeStepDesc {
     debug_assert!(items.len() <= 16);
-    let (gate_bytes, up_bytes, gate_is_q4k, up_is_q4k, down_is_q4k) = if en.is_aegon_mixed() {
+    let (gate_bytes, up_bytes, gate_is_q4k, up_is_q4k, down_is_q4k) = if en.is_fitq {
+        (0u32, 0u32, Q4_EXP_MODE_FITQ, 0u32, 0u32)
+    } else if en.is_aegon_mixed() {
         (
             0u32,
             0u32,
@@ -405,7 +410,10 @@ pub(crate) fn build_prefill_moe_desc(
     n_groups: usize,
     base_flags: u32,
 ) -> Qwen4PrefillDesc {
-    let (dtype_flag, gate_bytes, up_bytes) = if en.is_aegon_mixed() {
+    let (dtype_flag, gate_bytes, up_bytes) = if en.is_fitq {
+        let f = Q4P_FLAG_FITQ | if en.fitq_shared_gu_in { Q4P_FLAG_FITQ_SHARED_GU } else { 0u32 };
+        (f, 0u32, 0u32)
+    } else if en.is_aegon_mixed() {
         (Q4P_FLAG_MIXED_DTYPE, 0u32, 0u32)
     } else if let Some(dt) = en.aegon_homogeneous_dtype() {
         let flag = match dt {

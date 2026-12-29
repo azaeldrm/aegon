@@ -302,10 +302,15 @@ impl ExpertCacheConfig {
     }
 }
 
+mod multi_pool;
 mod policy;
 mod single_pool;
 mod two_pool;
 
+pub use multi_pool::{
+    MAX_MULTI_POOL_CLASSES, MultiPoolBudgetPlan, MultiPoolClassInfo, MultiPoolExpertCache,
+    bucket_expert_strides, plan_multi_pool_budget,
+};
 pub use policy::{
     DEVICE_CAP_8GB_BYTES, DEVICE_CAP_12GB_BYTES, DEVICE_CAP_16GB_BYTES, ExpertCachePolicy,
     HeadroomStatus, MIN_EXPERT_CACHE_SLOTS, PINNED_HEADROOM_RESERVE_BYTES, PinnedBudgetError,

@@ -869,7 +869,7 @@ pub(super) fn pack_from_weight_source(
             est_total += est_gguf_q4(&w, "output_hc_down.weight");
             est_total += est_gguf_q4(&w, "output_hc_up.weight");
             if !cfg.ple_layers.is_empty() {
-                est_total += est_gguf_rowpacked(&w, "per_layer_token_embd.weight");
+                est_total += est_gguf_engram(&w, "per_layer_token_embd.weight", opts.engram_dtype);
             }
             let est_moe_trunk = |name: &str, l: usize, kind: TrunkKind| -> u64 {
                 if profile == PackProfile::Q2M {
@@ -944,15 +944,33 @@ pub(super) fn pack_from_weight_source(
             let b = pack_gguf_q4_soa(&w, "output_hc_up.weight", use_mse_q4, &mut writer, &mut stats)?;
             tracker.advance(b, "Packing output_hc_up.weight")?;
             if !cfg.ple_layers.is_empty() {
-                pack_gguf_q4_rowpacked_streaming(
-                    &w,
-                    "per_layer_token_embd.weight",
-                    use_mse_q4,
-                    verbose,
-                    &mut writer,
-                    &mut stats,
-                    tracker,
-                )?;
+                match opts.engram_dtype {
+                    EngramDType::Q4 => pack_gguf_q4_rowpacked_streaming(
+                        &w,
+                        "per_layer_token_embd.weight",
+                        use_mse_q4,
+                        verbose,
+                        &mut writer,
+                        &mut stats,
+                        tracker,
+                    )?,
+                    EngramDType::Q8 => pack_gguf_q8_rowpacked_streaming(
+                        &w,
+                        "per_layer_token_embd.weight",
+                        verbose,
+                        &mut writer,
+                        &mut stats,
+                        tracker,
+                    )?,
+                    EngramDType::Bf16 => pack_gguf_bf16_rowpacked_streaming(
+                        &w,
+                        "per_layer_token_embd.weight",
+                        verbose,
+                        &mut writer,
+                        &mut stats,
+                        tracker,
+                    )?,
+                }
             }
 
             let max_exp_stride = if mixed_plan.is_some() {

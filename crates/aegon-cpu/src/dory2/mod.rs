@@ -38,6 +38,7 @@ pub(crate) fn view_dims(view: TensorView<'_>) -> (usize, usize) {
     match view {
         TensorView::AegonQ4Soa { rows, cols, .. }
         | TensorView::AegonQ4RowPacked { rows, cols, .. }
+        | TensorView::AegonQ8RowPacked { rows, cols, .. }
         | TensorView::AegonQ3Soa { rows, cols, .. }
         | TensorView::AegonQ2G32Soa { rows, cols, .. }
         | TensorView::AegonQ2G64Soa { rows, cols, .. }

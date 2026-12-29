@@ -6,6 +6,20 @@ pub(super) fn est_gguf_rowpacked(w: &WeightSource, name: &str) -> u64 {
         .unwrap_or(0)
 }
 
+pub(super) fn est_gguf_engram(w: &WeightSource, name: &str, engram_dtype: EngramDType) -> u64 {
+    match engram_dtype {
+        EngramDType::Q4 => est_gguf_rowpacked(w, name),
+        EngramDType::Q8 => w
+            .matrix_shape(name)
+            .map(|(r, c)| (r as u64) * (q8_row_stride_bytes(c) as u64))
+            .unwrap_or(0),
+        EngramDType::Bf16 => w
+            .matrix_shape(name)
+            .map(|(r, c)| (r as u64) * (c as u64) * 2)
+            .unwrap_or(0),
+    }
+}
+
 pub(super) fn quant_total_bytes(quant: MatrixQuant, rows: usize, cols: usize) -> u64 {
     match quant {
         MatrixQuant::Q4G32 => q4_g32_total_bytes(rows, cols) as u64,
@@ -254,7 +268,7 @@ pub fn estimate_pack_plan(input: &Path, opts: &PackOptions) -> Result<PackPlanEs
             est_total += est_gguf_q4(&w, "output_hc_down.weight");
             est_total += est_gguf_q4(&w, "output_hc_up.weight");
             if !cfg.ple_layers.is_empty() {
-                est_total += est_gguf_rowpacked(&w, "per_layer_token_embd.weight");
+                est_total += est_gguf_engram(&w, "per_layer_token_embd.weight", opts.engram_dtype);
                 tensor_count += 1;
             }
             let est_moe_trunk = |name: &str, l: usize, kind: TrunkKind| -> u64 {

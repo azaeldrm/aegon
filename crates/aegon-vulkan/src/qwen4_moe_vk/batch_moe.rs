@@ -375,7 +375,131 @@ impl Qwen4MoeVulkanSession {
             )?;
         }
 
-        if en.is_aegon() {
+        if en.is_fitq() {
+            let chunk_cap = ((ws.bmax * cfg.num_experts_per_tok) / 2)
+                .max(1)
+                .min(ws.bmax) as u32;
+            for g in groups {
+                let hdr = model.weights.fitq_expert_header(l, g.eid as usize)?;
+                let eslab = &self.expert_cache.slabs[g.slab_idx];
+                let base_w = (g.byte_off / 4) as u32;
+                let mut c0 = 0u32;
+                while c0 < g.m {
+                    let cm = (g.m - c0).min(chunk_cap);
+                    let a0 = g.a_start + c0;
+                    if hdr.gu_rot_in > 1 {
+                        let nb = cm * (hs / hdr.gu_rot_in);
+                        vk.dispatch(
+                            &vk.p_fitq_fwht,
+                            &[&ws.act_buf, &ws.act_buf, eslab, &ws.meta_buf],
+                            &FitqFwhtPush {
+                                total_blocks: nb,
+                                block_size: hdr.gu_rot_in,
+                                vec_len: hs,
+                                x_f32_off: ws.off_mixed,
+                                y_f32_off: ws.off_exp_in_rot,
+                                signs_word_off: base_w + hdr.gu_in_signs_off_w,
+                                idx_off: ws.meta_assign_tok_u32 + a0,
+                                mode: 1,
+                                batch: cm,
+                            },
+                            nb,
+                            1,
+                            1,
+                        )?;
+                        vk.barrier();
+                        vk.dispatch(
+                            &vk.p_fitq_gemm,
+                            &[eslab, &ws.act_buf, &ws.act_buf],
+                            &FitqGemmPush {
+                                rows: 2 * moe_inter,
+                                cols: hs,
+                                streams_word_off: base_w + hdr.gu_streams_off_w,
+                                srow_word_off: base_w + hdr.gu_srow_off_w,
+                                code_id: hdr.gu_code_id,
+                                unit_bits: hdr.gu_unit_bits,
+                                x_f32_off: ws.off_exp_in_rot,
+                                y_f32_off: ws.off_exp_gate,
+                                batch: cm,
+                                y_row_stride: 2 * moe_inter,
+                                x_row_stride: hs,
+                            },
+                            (2 * moe_inter).div_ceil(16),
+                            cm,
+                            1,
+                        )?;
+                    } else {
+                        for r in 0..cm {
+                            let tok = assign_tok[(a0 + r) as usize];
+                            vk.dispatch(
+                                &vk.p_fitq_gemm,
+                                &[eslab, &ws.act_buf, &ws.act_buf],
+                                &FitqGemmPush {
+                                    rows: 2 * moe_inter,
+                                    cols: hs,
+                                    streams_word_off: base_w + hdr.gu_streams_off_w,
+                                    srow_word_off: base_w + hdr.gu_srow_off_w,
+                                    code_id: hdr.gu_code_id,
+                                    unit_bits: hdr.gu_unit_bits,
+                                    x_f32_off: ws.off_mixed + tok * hs,
+                                    y_f32_off: ws.off_exp_gate + r * 2 * moe_inter,
+                                    batch: 1,
+                                    y_row_stride: 2 * moe_inter,
+                                    x_row_stride: hs,
+                                },
+                                (2 * moe_inter).div_ceil(16),
+                                1,
+                                1,
+                            )?;
+                        }
+                    }
+                    vk.barrier();
+                    if hdr.gu_rot_out > 1 {
+                        let nb = cm * ((2 * moe_inter) / hdr.gu_rot_out);
+                        vk.dispatch(
+                            &vk.p_fitq_fwht,
+                            &[&ws.act_buf, &ws.act_buf, eslab, &ws.meta_buf],
+                            &FitqFwhtPush {
+                                total_blocks: nb,
+                                block_size: hdr.gu_rot_out,
+                                vec_len: 2 * moe_inter,
+                                x_f32_off: ws.off_exp_gate,
+                                y_f32_off: ws.off_exp_gate,
+                                signs_word_off: base_w + hdr.gu_out_signs_off_w,
+                                idx_off: 0xFFFF_FFFF,
+                                mode: 2,
+                                batch: cm,
+                            },
+                            nb,
+                            1,
+                            1,
+                        )?;
+                        vk.barrier();
+                    }
+                    for r in 0..cm {
+                        let gu_off = ws.off_exp_gate + r * 2 * moe_inter;
+                        vk.dispatch(
+                            &vk.p_act_mul,
+                            &[&ws.act_buf, &ws.act_buf, &ws.act_buf],
+                            &ActMulPush {
+                                count: moe_inter,
+                                a_off: gu_off,
+                                b_off: gu_off + moe_inter,
+                                d_off: ws.off_exp_act + (a0 + r) * moe_inter,
+                                mode: 0,
+                                alpha: 1.0,
+                                b_stride: 0,
+                            },
+                            moe_inter.div_ceil(64),
+                            1,
+                            1,
+                        )?;
+                    }
+                    vk.barrier();
+                    c0 += cm;
+                }
+            }
+        } else if en.is_aegon() {
             for &dt in &ExpertDType::ALL {
                 if (en.dtype_mask & (1u8 << dt.fmt_id())) == 0 {
                     continue;
@@ -704,7 +828,9 @@ impl Qwen4MoeVulkanSession {
             ws.off_sh_act
         };
         let mut need_mid_barrier = false;
-        if en.is_aegon() {
+        if en.is_fitq() {
+            need_mid_barrier = false;
+        } else if en.is_aegon() {
             if wave_needs_act_mul {
                 let mut run_start = 0u32;
                 let mut run_end = 0u32;
@@ -826,7 +952,79 @@ impl Qwen4MoeVulkanSession {
                 exact_fp32,
             )?;
         }
-        if en.is_aegon() {
+        if en.is_fitq() {
+            for g in groups {
+                let hdr = model.weights.fitq_expert_header(l, g.eid as usize)?;
+                let eslab = &self.expert_cache.slabs[g.slab_idx];
+                let base_w = (g.byte_off / 4) as u32;
+                let act_off = ws.off_exp_act + g.a_start * moe_inter;
+                let down_off = ws.off_exp_down + g.a_start * hs;
+                if hdr.dn_rot_in > 1 {
+                    let nb = g.m * (moe_inter / hdr.dn_rot_in);
+                    vk.dispatch(
+                        &vk.p_fitq_fwht,
+                        &[&ws.act_buf, &ws.act_buf, eslab, &ws.meta_buf],
+                        &FitqFwhtPush {
+                            total_blocks: nb,
+                            block_size: hdr.dn_rot_in,
+                            vec_len: moe_inter,
+                            x_f32_off: act_off,
+                            y_f32_off: act_off,
+                            signs_word_off: base_w + hdr.dn_in_signs_off_w,
+                            idx_off: 0xFFFF_FFFF,
+                            mode: 1,
+                            batch: g.m,
+                        },
+                        nb,
+                        1,
+                        1,
+                    )?;
+                    vk.barrier();
+                }
+                vk.dispatch(
+                    &vk.p_fitq_gemm,
+                    &[eslab, &ws.act_buf, &ws.act_buf],
+                    &FitqGemmPush {
+                        rows: hs,
+                        cols: moe_inter,
+                        streams_word_off: base_w + hdr.dn_streams_off_w,
+                        srow_word_off: base_w + hdr.dn_srow_off_w,
+                        code_id: hdr.dn_code_id,
+                        unit_bits: hdr.dn_unit_bits,
+                        x_f32_off: act_off,
+                        y_f32_off: down_off,
+                        batch: g.m,
+                        y_row_stride: hs,
+                        x_row_stride: moe_inter,
+                    },
+                    hs.div_ceil(16),
+                    g.m,
+                    1,
+                )?;
+                if hdr.dn_rot_out > 1 {
+                    vk.barrier();
+                    let nb = g.m * (hs / hdr.dn_rot_out);
+                    vk.dispatch(
+                        &vk.p_fitq_fwht,
+                        &[&ws.act_buf, &ws.act_buf, eslab, &ws.meta_buf],
+                        &FitqFwhtPush {
+                            total_blocks: nb,
+                            block_size: hdr.dn_rot_out,
+                            vec_len: hs,
+                            x_f32_off: down_off,
+                            y_f32_off: down_off,
+                            signs_word_off: base_w + hdr.dn_out_signs_off_w,
+                            idx_off: 0xFFFF_FFFF,
+                            mode: 2,
+                            batch: g.m,
+                        },
+                        nb,
+                        1,
+                        1,
+                    )?;
+                }
+            }
+        } else if en.is_aegon() {
             for &dt in &ExpertDType::ALL {
                 if (en.dtype_mask & (1u8 << dt.fmt_id())) == 0 {
                     continue;

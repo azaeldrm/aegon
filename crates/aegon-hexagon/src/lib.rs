@@ -511,13 +511,7 @@ pub(crate) fn rmsnorm_exact(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]
     }
 }
 
-#[inline]
-pub(crate) fn ple_random_enabled() -> bool {
-    std::env::var("AEGON_PLE_RANDOM")
-        .ok()
-        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true)
-}
+pub(crate) use aegon_core::mem_guard::ple_random_enabled;
 
 #[cfg(all(unix, target_pointer_width = "64"))]
 #[inline]

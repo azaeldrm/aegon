@@ -11,11 +11,13 @@ use aegon_core::handoff::{
 };
 use aegon_core::moe_cache::{
     CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
-    ExpertCachePolicy, ExpertKey, GroupStatus, GroupedPlan, HeadroomStatus, PinnedBudgetPlan,
-    SlotDecision, TURN_HEADROOM_MIN_BYTES, TwoPoolBudgetPlan, TwoPoolClassInfo,
-    TwoPoolExpertCache, cache_budget_bytes_with, check_mandatory_pinned_for_mem,
-    effective_mem_at_load, plan_slabs, plan_slabs_pinned_for_mem, plan_two_pool_budget,
-    read_q3_pool_pct_env, read_system_memory, recheck_pinned_headroom,
+    ExpertCachePolicy, ExpertKey, GroupStatus, GroupedPlan, HeadroomStatus,
+    MAX_MULTI_POOL_CLASSES, MultiPoolBudgetPlan, MultiPoolClassInfo, MultiPoolExpertCache,
+    PinnedBudgetPlan, SlotDecision, TURN_HEADROOM_MIN_BYTES, TwoPoolBudgetPlan, TwoPoolClassInfo,
+    TwoPoolExpertCache, bucket_expert_strides, cache_budget_bytes_with,
+    check_mandatory_pinned_for_mem, effective_mem_at_load, plan_multi_pool_budget, plan_slabs,
+    plan_slabs_pinned_for_mem, plan_two_pool_budget, read_q3_pool_pct_env, read_system_memory,
+    recheck_pinned_headroom,
 };
 use aegon_core::moe_prof;
 use aegon_core::moe_prefetch::{
@@ -39,7 +41,7 @@ use crate::step_link::{
     StepLink, StepLinkMem, cache_invalidate, cache_write_back,
 };
 use crate::{
-    AEGON_GEMV_FLAG_TOP2, DspTop2, HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32,
+    AEGON_GEMV_FLAG_TOP2, DspTop2, HEXAGON_MAX_MAPPED_RPCMEM_BYTES,
     MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat, binary_search_max_ctx, copy_dsp_mat,
     dequantize_hex_q8_buf_to_f16, hash_top2_entry, hex_kv_format_from_env, hex_kv_tensor_bytes,
     hex_speculative_enabled, mat_dtype_at, max_ctx_ceiling, merge_group_had, pack_had_log2,
@@ -124,11 +126,14 @@ const Q4_EXP_MODE_AEGON_Q2G32: u32 = 2;
 const Q4_EXP_MODE_AEGON_Q2G64: u32 = 3;
 const Q4_EXP_MODE_AEGON_Q3G32: u32 = 4;
 const Q4_EXP_MODE_AEGON_MIXED: u32 = 5;
+pub(crate) const Q4_EXP_MODE_FITQ: u32 = 8;
 
 const Q4P_FLAG_IS_G64: u32 = 8;
 const Q4P_FLAG_IS_Q3G32: u32 = 1 << 9;
 const Q4P_FLAG_MIXED_DTYPE: u32 = 1 << 10;
 pub(crate) const Q4P_FLAG_TRUNK_HMX: u32 = 1 << 12;
+pub(crate) const Q4P_FLAG_FITQ: u32 = 1 << 13;
+pub(crate) const Q4P_FLAG_FITQ_SHARED_GU: u32 = 1 << 14;
 
 pub(crate) fn qwen4_trunk_hmx_enabled() -> bool {
     let global_on = std::env::var("AEGON_HEXAGON_HMX")
@@ -172,6 +177,8 @@ const _: () = {
         Q4P_FLAG_IS_Q3G32,
         Q4P_FLAG_MIXED_DTYPE,
         Q4P_FLAG_TRUNK_HMX,
+        Q4P_FLAG_FITQ,
+        Q4P_FLAG_FITQ_SHARED_GU,
     ];
     let mut prefill_mask = 0u32;
     let mut j = 0;
@@ -263,6 +270,19 @@ fn group_rmsnorm(x: &[f32], weight: &[f32], group_size: usize, eps: f32, out: &m
             &mut out[off..off + group_size],
         );
     }
+}
+
+#[inline]
+pub(super) fn validate_host_had_log2(name: &str, had: u32, cols: usize) -> Result<u32, String> {
+    if had == 0 {
+        return Ok(0);
+    }
+    if cols == 0 || had >= usize::BITS || !cols.is_multiple_of(1usize << had) {
+        return Err(format!(
+            "tensor '{name}' cols={cols} incompatible with hadamard_log2={had}"
+        ));
+    }
+    Ok(had)
 }
 
 #[cfg(test)]

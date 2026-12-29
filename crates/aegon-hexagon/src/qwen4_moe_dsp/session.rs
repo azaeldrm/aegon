@@ -789,10 +789,11 @@ impl Qwen4MoeHexagonSession {
             return self.state_dsp_va != 0;
         }
         let cfg = &self.model.cfg;
-        let cache_ok = if let Some((_, caps, _, max_layer)) = self.expert_cache.two_pool_info() {
-            let need0 = (batch_len * cfg.num_experts_per_tok).min(max_layer[0]);
-            let need1 = (batch_len * cfg.num_experts_per_tok).min(max_layer[1]);
-            caps[0] >= need0 + 16 && caps[1] >= need1 + 16
+        let cache_ok = if let Some((caps, _, max_layer)) = self.expert_cache.multi_pool_info() {
+            caps.iter().zip(max_layer.iter()).all(|(&cap, &ml)| {
+                let need = (batch_len * cfg.num_experts_per_tok).min(ml);
+                cap >= need + 16 || cap >= ml
+            })
         } else {
             let max_uniq = (batch_len * cfg.num_experts_per_tok).min(cfg.num_experts);
             self.expert_cache.slot_count() >= max_uniq + 16
@@ -1640,6 +1641,7 @@ impl Drop for Qwen4MoeHexagonSession {
         }
         let st = self.expert_cache.stats();
         let tp_stats = self.expert_cache.two_pool_stats();
+        let mp_stats = self.expert_cache.multi_pool_stats();
         let (les, t1_prot, t2_prot, gate_cfg) = self.expert_cache.les_stats();
         self.expert_cache.drain_prefetches();
         if self.profile && self.prof_tokens > 0 {
@@ -1690,6 +1692,23 @@ impl Drop for Qwen4MoeHexagonSession {
                     self.verify_dio_bytes_total as f64 / (1024.0 * 1024.0),
                 );
             }
+            if let Some((strides, caps, pbytes, cs)) = mp_stats {
+                let parts: Vec<String> = (0..strides.len())
+                    .map(|c| {
+                        format!(
+                            "{}KiB={:.1}% ({}/{}, {} slots / {:.1} MiB, evict={})",
+                            strides[c] / 1024,
+                            cs[c].hit_rate() * 100.0,
+                            cs[c].hits,
+                            cs[c].hits + cs[c].misses,
+                            caps[c],
+                            pbytes[c] as f64 / (1024.0 * 1024.0),
+                            cs[c].evictions,
+                        )
+                    })
+                    .collect();
+                eprintln!("[Qwen4-HVX Profile] multi-pool: {}", parts.join(" | "));
+            }
             if let Some((dts, caps, pbytes, cs)) = tp_stats {
                 eprintln!(
                     "[Qwen4-HVX Profile] two-pool: {}={:.1}% ({}/{}, {} slots / {:.1} MiB, evict={}) | {}={:.1}% ({}/{}, {} slots / {:.1} MiB, evict={})",
@@ -1726,7 +1745,7 @@ impl Drop for Qwen4MoeHexagonSession {
             }
             if let Some(t2) = self.expert_cache.ram_tier_stats() {
                 eprintln!(
-                    "[aegon-t2 dsp] hits={} misses={} ({:.1}%) demotions={} evictions={} resident={:.1} MiB (peak={:.1} MiB) chunks={} freed_pressure={} freed_trim={}",
+                    "[aegon-t2 dsp] hits={} misses={} ({:.1}%) demotions={} evictions={} resident={:.1} MiB (peak={:.1} MiB) chunks={} freed_pressure={} freed_trim={} eff_max={:.1} MiB cap_grows={} cap_shrinks={}",
                     t2.hits,
                     t2.misses,
                     t2.hit_rate() * 100.0,
@@ -1737,6 +1756,9 @@ impl Drop for Qwen4MoeHexagonSession {
                     t2.chunks_resident,
                     t2.chunks_freed_pressure,
                     t2.chunks_freed_trim,
+                    t2.effective_max_bytes as f64 / (1024.0 * 1024.0),
+                    t2.cap_grows,
+                    t2.cap_shrinks,
                 );
             } else {
                 eprintln!("[aegon-t2 dsp] disabled");

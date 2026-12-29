@@ -192,6 +192,15 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         ("hmx_expand_q3_stripe_blk32", 2048),
         ("hmx_expand_q3_stripe_tail16", 2048),
         ("hmx_expand_q3_32rows_kchunk", 2048),
+        ("fitq_fq0p5_dot_blk", 2048),
+        ("fitq_fq0p75_dot_blk", 2048),
+        ("fitq_fq1_dot_blk", 2048),
+        ("fitq_fq1p25_dot_blk", 2048),
+        ("fitq_fq1p5_dot_blk", 2048),
+        ("fitq_fq1p75_dot_blk", 2048),
+        ("fitq_fq2_dot_blk", 2048),
+        ("run_fitq_experts_slice", 2048),
+        ("run_fitq_experts_batch_slice", 2048),
     ] {
         assert!(
             funcs.contains_key(name),

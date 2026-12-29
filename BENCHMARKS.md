@@ -1250,6 +1250,59 @@ The in-memory gain is CPU work removed; the NPU part barely moved. Real prose de
 - How the in-memory gain splits between the lookup worker and the DSP projection.
 - MiniCPM5-15B was not run; it keeps batches of 32.
 
+### AB. FITQ 2.0 (`6.73 GB` & `5.73 GB`), Elastic RAM Tier, Engram `MADV_RANDOM`, and DSP `lm_head` + HVX Prefetch for `Qwen4-35B-A3B` (`feature/fitq2-hexagon`, `544d9b4` and `5008988`, 2026-12-28, RTX 3090 + S24 Ultra)
+
+What changed:
+- **FITQ 2.0 (`DType::Fitq = 9`) across Core, CPU, Vulkan, and clean-room Hexagon v75 HVX:** canonical offline HVX-interleaved 1D 4 KiB-aligned `"FITD"` `.aegon` experts (`fq0p5..fq6` + `plain8`, `rot_out <= 2048`), 8-bucket `MultiPoolExpertCache`, and 7 specialized zero-spill HVX kernels (`dsp/aegon_dsp/fitq_hvx.inc`). Worst-case Hexagon v75 stack chain `1,096 B` (`< 2,048 B`), `0` `<unknown>` ops.
+- **Elastic RAM Tier (`145c7af`, merged from `feature/elastic-ram-tier`):** `RamTierMode::Auto` dynamically shrinks under memory pressure (`cap_shrinks`) and grows `effective_max_bytes` back up (`cap_grows`) as `MemAvailable` recovers without reloading the model.
+- **Qwen4 Engram `MADV_RANDOM` + packer-only `--engram-dtype q4|bf16` (`516f742`):** advises `MADV_RANDOM` on `per_layer_token_embd.weight` across Hexagon/Vulkan/CPU loaders (stopping 128 KiB sequential UFS readahead); `--engram-dtype bf16` streams exact BF16 PLE shards in `aegon-pack` and `fitq_pack` (default `q4`).
+- **Hadamard `t3hc` support & DSP `lm_head` + `l2fetch_1d` + HVX transpose (`544d9b4` → `5008988`):** unrotates `t3hc`'s `Q3_G32 + had_log2=6` per-layer HC adapters, `output_hc`, and `output.weight` (`lm_head`) onto DSP `Q4_G32` at load time (`write_matrix_as_unrotated_q4_soa`), and adds bounded `l2fetch_1d` prefetching + 0B-stack HVX `Q6_W_vshuff_VVR` 16×32 transpose in `fitq_hvx.inc`.
+
+Packs (generated from official BF16 safetensors, `+0 B` `fitq heal`, `--overlay t3hc` which beat `--fitq-trunk --trunk-dtype q3g32` on RTX 3090 GPU 1 KL: `pq_raw 0.3070 vs 0.5904`, `pq_chat 0.3363 vs 0.5301`, `non_en PPL 13.18 vs 20.95`):
+- **Pack 1 (`fitq6p7`, `bpw=1.45`):** `Qwen4-35B-A3B-fitq-6p7.aegon`, `18,269,674,752 B` (`6.731 GB` active RAM = `5.351 GB` 4K-padded experts + `1.380 GB` `t3hc`, plus `11.53 GB` Engram), SHA-256 `84882e49419241fd172c1dfd45e770f5054798c17bb9d59200f53bc46753f66f`.
+- **Pack 2 (`fitq5p7`, `bpw=1.20`):** `Qwen4-35B-A3B-fitq-5p7.aegon`, `17,263,631,616 B` (`5.725 GB` active RAM = `4.345 GB` 4K-padded experts + `1.380 GB` `t3hc`, plus `11.53 GB` Engram), SHA-256 `47952d02b96c42631d899bc217b479ae99a391c10653f10912a7af6da5234431`.
+
+**Setup.** S24 Ultra, Hexagon v75, `--temp 0`, `--max-ctx 2048`, `AEGON_PROFILE=1`, exact Section AA `needle.txt` (624 tok) and `prose2.txt` (128 tok). Same-session `g64` control uses existing on-device `Qwen4-35B-A3B-g64.aegon` (`22.26 GB`) on `2149eab` (`MADV_RANDOM` + Elastic T2). Battery Saver (`lp=1`) was active during `544d9b4` Pack 2 `needle1`/`prose`/`replay_decode` and turned off (`lp=0`) before `544d9b4` `replay_prefill`, all `5008988` runs, and the 1 GB-reserve runs (phone charging, `31–44.9 °C`). Every run exited `rc=0` with zero crashes or LMK kills; every needle run returned exact `ORION-9472` (`fitq6p7` MD5 `fb23d427`, `fitq5p7` MD5 `29fd5e41` across both `544d9b4` and `5008988`).
+
+**AB1. Real S24 Ultra end-to-end runs (`AEGON_SPECULATIVE=0` except `needle_draft`)**
+
+| Run | Binary | `lp` | Prefill (tok/s) | Decode (tok/s) | T1 slots (MiB) | Combined T1+T2 hit | Load wait (ms) | `exp` / `trunk` / `head` / `logits` (ms) | Peak RSS |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `g64.needle` (control) | `2149eab` | — | `14.86` | `7.33` | `779` (`660`) | `28.7%` (T2 off) | `60.2` | `15.7` / `37.5` / `6.4` / `0.0` | `4,825 MiB` |
+| `g64.prose1` (control) | `2149eab` | — | `9.36` | `10.62` | `2,795` (`2,369`) | `88.0%` (T2 off) | `28.9` | `15.3` / `35.6` / `6.3` / `0.0` | `2,690 MiB` |
+| `fitq6p7.needle1_fullram` (`B=128`) | `544d9b4` | — | `13.19` | `5.08` | `5,605` (`2,817`) | `84.2%` | **`9.5`** (`6.3×` lower) | `34.9` / `39.1` / `0.0` / `106.2` | `2,108 MiB` |
+| `fitq6p7.needle_draft` (`28/40` acc) | `544d9b4` | — | `13.37` | `3.67` | `5,381` (`2,709`) | `83.5%` | **`7.9`** | `35.7` / `39.6` / `0.0` / `106.0` | `2,151 MiB` |
+| `fitq6p7.prose2` (`B=128`) | `544d9b4` | — | **`9.80`** | `5.11` | `5,116` (`2,591`) | `92.0%` (`91.7%` T1) | **`12.6`** (`2.3×` lower) | `37.4` / `37.9` / `0.0` / `98.9` | `1,950 MiB` |
+| `fitq5p7.prose1` / `prose2` (before) | `544d9b4` | `1` | `7.86` / `8.69` | `4.27` / `4.30` | `2,441` / `3,329` | `94.9%` / `95.1%` | `24.5` / `21.9` | `47.3` / `53.8` / `0.0` / `133.0` | `2,492` / `1,762 MiB` |
+| **`fitq5p7_opt.prose1` (after)** | **`5008988`** | `0` | `7.13` | **`12.28`** (**`2.88×`**, **`+15.6%` vs `g64`**) | `2,717` (`1,118`) | `94.8%` | `38.5` | **`19.0`** / `52.3` / **`5.9`** / **`0.1`** | `2,120 MiB` |
+| **`fitq5p7_opt.prose2` (after)** | **`5008988`** | `0` | **`9.85`** | **`11.18`** (**`2.60×`**) | `3,692` (`1,519`) | `95.0%` (`92.3%` T1) | `27.8` | **`19.9`** / `55.2` / **`6.3`** / **`0.1`** | `2,027 MiB` |
+| **`fitq5p7_opt.needle1`** | **`5008988`** | `0` | `11.49` | `5.37` | `3,104` (`1,277`) | `95.8%` | — | — / — / **`6.8`** / **`0.3`** | `2,031 MiB` |
+| **`fitq5p7_opt_r1g.needle1`** (`1 GB` reserve) | **`5008988`** | `0` | `7.34` | **`5.80`** (`+8.0%`) | `2,715` (`1,118`) + T2 `3,064` (`peak 3,191`) | **`97.8%`** (`4.31 GB` peak T1+T2) | — | — / — / **`7.0`** / **`0.9`** | `2,498 MiB` (`minAvail 989 MiB`) |
+| **`fitq5p7_opt_r1g.prose2`** (`1 GB` reserve, `44.9 °C`) | **`5008988`** | `0` | `7.03` | `7.28` | `2,050` (`845`) + T2 `2,617` (`0` evict) | `94.9%` | `76.0` | **`19.7`** / `55.9` / **`6.8`** / **`0.2`** | `2,259 MiB` (`minAvail 1,573 MiB`) |
+
+**AB2. Pure in-memory HVX replay (`AEGON_MOE_REPLAY=1`, zero I/O)**
+
+| Run | Binary | `lp` | Warm decode step (ms) | `experts` (ms) | `trunk` (ms) | `head` (ms) | `logits` (ms) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `g64.replay` (`prose2`) | `2149eab` | — | `49.3` (`20.3 tok/s`) | `13.1` | `30.2` | `4.9` | `0.0` |
+| `fitq6p7.replay_decode` (`prose2`) | `544d9b4` | — | `181.7` (`5.5 tok/s`) | `33.7` | `36.6` | `0.0` | `110.4` |
+| `fitq5p7.replay_decode` (`prose2`) | `544d9b4` | `1` | `218.7` (`4.6 tok/s`) | `32.2` | `38.9` | `0.0` | `145.7` |
+| `fitq5p7.replay_prefill` (`needle`) | `544d9b4` | `0` | `251.0` (`4.0 tok/s`) | `35.6` | `42.3` | `0.0` | `171.9` |
+| **`fitq5p7_opt.replay_decode`** (`prose2`) | **`5008988`** | `0` | **`55.5`** (**`18.0 tok/s`**, **`3.94×`**) | **`12.9`** (**beats `g64` `13.1`**) | `36.3` | **`4.8`** | **`0.0`** |
+| **`fitq5p7_opt.replay_prefill`** (`needle`) | **`5008988`** | `0` | **`65.7`** (`15.2 tok/s`, **`3.82×`**) | **`13.9`** | `42.5` | **`6.1`** | `3.6` |
+
+- Moving `t3hc`'s `output.weight` and `output_hc` onto DSP `Q4_G32` cut `lm_head` from `130.7–171.9 ms/tok` (CPU FWHT) down to `4.8–6.8 ms/tok` on DSP (`logits = 0.0–0.1 ms`), and adding `l2fetch_1d` + 0B-stack HVX `Q6_W_vshuff_VVR` 16×32 transpose in `fitq_hvx.inc` cut warm HVX FITQ experts `2.50×` (`32.2 → 12.9 ms/tok`, beating `Q2_G64`'s `13.1 ms/tok`).
+
+**AB3. Live Elastic Tier 2 grow/shrink verification on S24 Ultra (`fitq6p7`, `AEGON_MOE_RAM_TIER_MB=auto`, `544d9b4`)**
+
+| Test | Scenario | Init `eff` → Final `eff_max` (MiB) | `cap_grows` / `cap_shrinks` | `freed_pressure` | T2 hit | `minAvail` / Peak RSS |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `fitq6p7.needle1` (organic) | Tight `3,635 MiB` start (`191` T1 slots) | `1,143.8` → **`4,448.3`** (`5,377` slots) | **`9`** / `22` | `2,732.5 MiB` (`43`) | **`85.4%`** | — / `3,219 MiB` |
+| `elastic_a` (start-low → grow) | `memhold 795 MiB` released mid-Turn 1 | `953.2` → **`3,558.6`** (`4,648` slots) | **`7`** / `3` | `0.0 MiB` (`0`) | **`83.5%`** | `1,596` / `2,933 MiB` |
+| `elastic_b` (shrink → grow) | 3 turns; `memhold 1,030 MiB` for 6 s at t=25 s | `1,143.8` → shrink → **`1,525.1`** (`1,992` slots) | **`3`** / **`6`** | **`254.2 MiB`** (`4`) | `41.2%` | `1,540` / `2,110 MiB` |
+
+- **Known follow-ups noted on device:** (1) `O_DIRECT` directly into rpcmem failed `errno=14` (`EFAULT`), falling back cleanly to `bounce_direct`; (2) `choose_prefill_batch_multi` falls back from `B=128` to `B=5..8` when any `MultiPool` bucket has `cap < max_layer` under tight RAM (`~4.8–5.0 GiB` free), while full RAM (`~6.3 GiB` free) uses `B=128`; (3) `fitq6p7` was deleted before `5008988` was built, so `5008988` A/B was measured directly on `fitq5p7` (and applies identically to `fitq6p7`). Raw logs: `.local/missions/fitq2-hexagon/scratch/phone/`.
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).

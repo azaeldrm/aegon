@@ -4,6 +4,7 @@ use super::*;
 pub enum ExpertCachePolicy {
     Single(ExpertCache),
     TwoPool(TwoPoolExpertCache),
+    MultiPool(MultiPoolExpertCache),
 }
 
 impl ExpertCachePolicy {
@@ -12,14 +13,24 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.capacity(),
             Self::TwoPool(tp) => tp.capacity(),
+            Self::MultiPool(mp) => mp.capacity(),
         }
     }
 
     #[inline]
     pub fn class_capacities(&self) -> Option<[usize; 2]> {
         match self {
-            Self::Single(_) => None,
+            Self::Single(_) | Self::MultiPool(_) => None,
             Self::TwoPool(tp) => Some(tp.class_capacities()),
+        }
+    }
+
+    #[inline]
+    pub fn multi_class_capacities(&self) -> Option<Vec<usize>> {
+        match self {
+            Self::Single(_) => None,
+            Self::TwoPool(tp) => Some(tp.class_capacities().to_vec()),
+            Self::MultiPool(mp) => Some(mp.class_capacities()),
         }
     }
 
@@ -29,18 +40,33 @@ impl ExpertCachePolicy {
     }
 
     #[inline]
+    pub fn is_multi_pool(&self) -> bool {
+        matches!(self, Self::MultiPool(_))
+    }
+
+    #[inline]
     pub fn stats(&self) -> CacheStats {
         match self {
             Self::Single(c) => c.stats(),
             Self::TwoPool(tp) => tp.stats(),
+            Self::MultiPool(mp) => mp.stats(),
         }
     }
 
     #[inline]
     pub fn class_stats(&self) -> Option<[CacheStats; 2]> {
         match self {
-            Self::Single(_) => None,
+            Self::Single(_) | Self::MultiPool(_) => None,
             Self::TwoPool(tp) => Some(tp.class_stats()),
+        }
+    }
+
+    #[inline]
+    pub fn multi_class_stats(&self) -> Option<Vec<CacheStats>> {
+        match self {
+            Self::Single(_) => None,
+            Self::TwoPool(tp) => Some(tp.class_stats().to_vec()),
+            Self::MultiPool(mp) => Some(mp.class_stats()),
         }
     }
 
@@ -49,6 +75,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.reset_stats(),
             Self::TwoPool(tp) => tp.reset_stats(),
+            Self::MultiPool(mp) => mp.reset_stats(),
         }
     }
 
@@ -57,6 +84,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.last_evictions(),
             Self::TwoPool(tp) => tp.last_evictions(),
+            Self::MultiPool(mp) => mp.last_evictions(),
         }
     }
 
@@ -65,6 +93,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.pred_protected_count(),
             Self::TwoPool(tp) => tp.pred_protected_count(),
+            Self::MultiPool(mp) => mp.pred_protected_count(),
         }
     }
 
@@ -73,6 +102,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.inflight_prefetches(),
             Self::TwoPool(tp) => tp.inflight_prefetches(),
+            Self::MultiPool(mp) => mp.inflight_prefetches(),
         }
     }
 
@@ -81,6 +111,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.slot_key(slot),
             Self::TwoPool(tp) => tp.slot_key(slot),
+            Self::MultiPool(mp) => mp.slot_key(slot),
         }
     }
 
@@ -89,6 +120,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.freq_estimate(key),
             Self::TwoPool(tp) => tp.freq_estimate(key),
+            Self::MultiPool(mp) => mp.freq_estimate(key),
         }
     }
 
@@ -97,6 +129,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(_) => 0,
             Self::TwoPool(tp) => tp.slot_class(global_slot),
+            Self::MultiPool(mp) => mp.slot_class(global_slot),
         }
     }
 
@@ -105,6 +138,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(_) => 0,
             Self::TwoPool(tp) => tp.class_of(layer, expert),
+            Self::MultiPool(mp) => mp.class_of(layer, expert),
         }
     }
 
@@ -113,6 +147,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.clear(),
             Self::TwoPool(tp) => tp.clear(),
+            Self::MultiPool(mp) => mp.clear(),
         }
     }
 
@@ -121,6 +156,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.peek(layer, expert),
             Self::TwoPool(tp) => tp.peek(layer, expert),
+            Self::MultiPool(mp) => mp.peek(layer, expert),
         }
     }
 
@@ -129,6 +165,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.protect_predicted(layer, expert),
             Self::TwoPool(tp) => tp.protect_predicted(layer, expert),
+            Self::MultiPool(mp) => mp.protect_predicted(layer, expert),
         }
     }
 
@@ -137,6 +174,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.retire_predicted_for_layer(layer),
             Self::TwoPool(tp) => tp.retire_predicted_for_layer(layer),
+            Self::MultiPool(mp) => mp.retire_predicted_for_layer(layer),
         }
     }
 
@@ -145,6 +183,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.retire_all_predicted(),
             Self::TwoPool(tp) => tp.retire_all_predicted(),
+            Self::MultiPool(mp) => mp.retire_all_predicted(),
         }
     }
 
@@ -157,6 +196,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.prefetch_reserve_with_eviction(layer, expert),
             Self::TwoPool(tp) => tp.prefetch_reserve_with_eviction(layer, expert),
+            Self::MultiPool(mp) => mp.prefetch_reserve_with_eviction(layer, expert),
         }
     }
 
@@ -165,6 +205,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.prefetch_complete(slot),
             Self::TwoPool(tp) => tp.prefetch_complete(slot),
+            Self::MultiPool(mp) => mp.prefetch_complete(slot),
         }
     }
 
@@ -173,6 +214,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.prefetch_cancel(slot),
             Self::TwoPool(tp) => tp.prefetch_cancel(slot),
+            Self::MultiPool(mp) => mp.prefetch_cancel(slot),
         }
     }
 
@@ -181,6 +223,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.prefetch_cancel_queued(slot),
             Self::TwoPool(tp) => tp.prefetch_cancel_queued(slot),
+            Self::MultiPool(mp) => mp.prefetch_cancel_queued(slot),
         }
     }
 
@@ -194,6 +237,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.plan_single(layer, experts, out),
             Self::TwoPool(tp) => tp.plan_single(layer, experts, out),
+            Self::MultiPool(mp) => mp.plan_single(layer, experts, out),
         }
     }
 
@@ -207,6 +251,7 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(c) => c.plan_grouped(layer, assignments, plan),
             Self::TwoPool(tp) => tp.plan_grouped(layer, assignments, plan),
+            Self::MultiPool(mp) => mp.plan_grouped(layer, assignments, plan),
         }
     }
 
@@ -217,6 +262,9 @@ impl ExpertCachePolicy {
             Self::TwoPool(_) => {
                 panic!("call resize_two_pool_capacities on TwoPool ExpertCachePolicy")
             }
+            Self::MultiPool(_) => {
+                panic!("call resize_multi_pool_capacities on MultiPool ExpertCachePolicy")
+            }
         }
     }
 
@@ -225,6 +273,20 @@ impl ExpertCachePolicy {
         match self {
             Self::Single(_) => panic!("call resize_capacity on Single ExpertCachePolicy"),
             Self::TwoPool(tp) => tp.resize_capacities(new_caps),
+            Self::MultiPool(_) => {
+                panic!("call resize_multi_pool_capacities on MultiPool ExpertCachePolicy")
+            }
+        }
+    }
+
+    #[inline]
+    pub fn resize_multi_pool_capacities(&mut self, new_caps: &[usize]) -> Vec<usize> {
+        match self {
+            Self::Single(_) => panic!("call resize_capacity on Single ExpertCachePolicy"),
+            Self::TwoPool(_) => {
+                panic!("call resize_two_pool_capacities on TwoPool ExpertCachePolicy")
+            }
+            Self::MultiPool(mp) => mp.resize_capacities(new_caps),
         }
     }
 }

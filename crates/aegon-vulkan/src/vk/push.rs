@@ -43,6 +43,36 @@ pub struct Q3g32GemmDp4aPush {
     pub y_row_stride: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FitqFwhtPush {
+    pub total_blocks: u32,
+    pub block_size: u32,
+    pub vec_len: u32,
+    pub x_f32_off: u32,
+    pub y_f32_off: u32,
+    pub signs_word_off: u32,
+    pub idx_off: u32,
+    pub mode: u32,
+    pub batch: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FitqGemmPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub streams_word_off: u32,
+    pub srow_word_off: u32,
+    pub code_id: u32,
+    pub unit_bits: u32,
+    pub x_f32_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub x_row_stride: u32,
+}
+
 const _: () = {
     const fn check_push<T>(expected: usize) {
         let sz = std::mem::size_of::<T>();
@@ -53,4 +83,6 @@ const _: () = {
     check_push::<Q3g32GemvPush>(36);
     check_push::<Q3g32GemvGluPush>(44);
     check_push::<Q3g32GemmDp4aPush>(40);
+    check_push::<FitqFwhtPush>(36);
+    check_push::<FitqGemmPush>(44);
 };

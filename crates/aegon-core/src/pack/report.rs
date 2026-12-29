@@ -35,6 +35,8 @@ pub struct PackStats {
     pub q4_soa_bytes: u64,
     pub q4_row_tensors: usize,
     pub q4_row_bytes: u64,
+    pub q8_row_tensors: usize,
+    pub q8_row_bytes: u64,
     pub q2_g32_tensors: usize,
     pub q2_g32_bytes: u64,
     pub q2_g64_tensors: usize,
@@ -119,6 +121,14 @@ impl PackStats {
             mb(q4_total_b),
             q4_total_b
         );
+        if self.q8_row_tensors > 0 {
+            eprintln!(
+                "  Q8_G32 (row-packed): {:>4} tensors, {:>8.2} MB ({} bytes)",
+                self.q8_row_tensors,
+                mb(self.q8_row_bytes),
+                self.q8_row_bytes
+            );
+        }
         if self.f16_tensors > 0 {
             eprintln!(
                 "  F16:                 {:>4} tensors, {:>8.2} MB ({} bytes)",

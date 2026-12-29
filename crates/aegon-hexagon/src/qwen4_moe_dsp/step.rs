@@ -490,17 +490,30 @@ impl Qwen4MoeHexagonSession {
             cfg.rms_norm_eps,
             &mut self.hc_norm_buf,
         );
+        let down_had = validate_host_had_log2(
+            &model.output_hc_down,
+            model.weights.hadamard_log2(&model.output_hc_down),
+            hc_hs,
+        )?;
+        let down_v = model.weights.matrix(&model.output_hc_down)?;
+        let down_rot = if down_had != 0 {
+            let mut v = self.hc_norm_buf[..hc_hs].to_vec();
+            aegon_core::quant::fwht_inplace(&mut v, down_had);
+            Some(v)
+        } else {
+            None
+        };
+        let down_act = down_rot.as_deref().unwrap_or(&self.hc_norm_buf[..hc_hs]);
         quantize_act_q8_g32(
-            &self.hc_norm_buf,
+            down_act,
             &mut self.act_q[..hc_hs],
             &mut self.act_sc[..hc_hs / 32],
             &mut self.act_sum[..hc_hs / 32],
         );
-        let down_v = model.weights.matrix(&model.output_hc_down)?;
         gemv_view_pool(
             &self.pool,
             down_v,
-            &self.hc_norm_buf,
+            down_act,
             &self.act_q[..hc_hs],
             &self.act_sc[..hc_hs / 32],
             &self.act_sum[..hc_hs / 32],
@@ -508,6 +521,14 @@ impl Qwen4MoeHexagonSession {
         );
         for v in &mut self.hc_down_act {
             *v = silu(*v * inv_hc);
+        }
+        let up_had = validate_host_had_log2(
+            &model.output_hc_up,
+            model.weights.hadamard_log2(&model.output_hc_up),
+            lr,
+        )?;
+        if up_had != 0 {
+            aegon_core::quant::fwht_inplace(&mut self.hc_down_act[..lr], up_had);
         }
         quantize_act_q8_g32(
             &self.hc_down_act,
@@ -544,7 +565,7 @@ impl Qwen4MoeHexagonSession {
             && (top2.best_id as usize) < vocab
     }
 
-    fn invoke_lm_head_full_single(&mut self, model: &Qwen4MoeHexagonModel) -> Result<(), String> {
+    pub(super) fn invoke_lm_head_full_single(&mut self, model: &Qwen4MoeHexagonModel) -> Result<(), String> {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
         if model.lm_head_dsp_va != 0 {
@@ -595,8 +616,21 @@ impl Qwen4MoeHexagonSession {
                 moe_prof::DSP_HEAD.add_ns(utimer_ns(lm_stats[1]));
             }
         } else {
+            let lm_had = validate_host_had_log2(
+                &model.lm_head_name,
+                model.weights.hadamard_log2(&model.lm_head_name),
+                hs,
+            )?;
+            let lm_rot = if lm_had != 0 {
+                let mut v = self.mixed_in[..hs].to_vec();
+                aegon_core::quant::fwht_inplace(&mut v, lm_had);
+                Some(v)
+            } else {
+                None
+            };
+            let lm_act = lm_rot.as_deref().unwrap_or(&self.mixed_in[..hs]);
             quantize_act_q8_g32(
-                &self.mixed_in,
+                lm_act,
                 &mut self.act_q[..hs],
                 &mut self.act_sc[..hs / 32],
                 &mut self.act_sum[..hs / 32],
@@ -605,7 +639,7 @@ impl Qwen4MoeHexagonSession {
             gemv_view_pool(
                 &self.pool,
                 lm_v,
-                &self.mixed_in,
+                lm_act,
                 &self.act_q[..hs],
                 &self.act_sc[..hs / 32],
                 &self.act_sum[..hs / 32],
@@ -767,10 +801,27 @@ impl Qwen4MoeHexagonSession {
             model.rpc.invoke(model.dsp_handle, 10, 3, 2, &mut lm_args)?;
         } else {
             let lm_v = model.weights.matrix(&model.lm_head_name)?;
+            let lm_had = validate_host_had_log2(
+                &model.lm_head_name,
+                model.weights.hadamard_log2(&model.lm_head_name),
+                hs,
+            )?;
+            let mut lm_rot = if lm_had != 0 {
+                vec![0.0f32; hs]
+            } else {
+                Vec::new()
+            };
             for t in 0..batch {
                 let mt = &self.verify_mixed_b[t * hs..(t + 1) * hs];
+                let lm_act = if lm_had != 0 {
+                    lm_rot.copy_from_slice(mt);
+                    aegon_core::quant::fwht_inplace(&mut lm_rot, lm_had);
+                    lm_rot.as_slice()
+                } else {
+                    mt
+                };
                 quantize_act_q8_g32(
-                    mt,
+                    lm_act,
                     &mut self.act_q[..hs],
                     &mut self.act_sc[..hs / 32],
                     &mut self.act_sum[..hs / 32],
@@ -778,7 +829,7 @@ impl Qwen4MoeHexagonSession {
                 gemv_view_pool(
                     &self.pool,
                     lm_v,
-                    mt,
+                    lm_act,
                     &self.act_q[..hs],
                     &self.act_sc[..hs / 32],
                     &self.act_sum[..hs / 32],

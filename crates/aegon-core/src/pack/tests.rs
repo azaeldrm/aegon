@@ -699,6 +699,157 @@ fn pack_file_qwen4_moe_q2g32_progress_and_roundtrip() {
 }
 
 #[test]
+fn engram_dtype_option_q4_vs_bf16_pack_and_estimate() {
+    assert_eq!(EngramDType::default(), EngramDType::Q4);
+    assert_eq!(EngramDType::parse("q4").unwrap(), EngramDType::Q4);
+    assert_eq!(EngramDType::parse("bf16").unwrap(), EngramDType::Bf16);
+    assert!(EngramDType::parse("fp16").is_err());
+    assert!(EngramDType::parse("").is_err());
+
+    let gguf = test_tmp_file("qwen4_moe_engram_dtype.gguf");
+    build_tiny_qwen4_moe_gguf(&gguf);
+
+    let out_q4 = test_tmp_file("qwen4_moe_engram_q4.aegon");
+    let out_bf16 = test_tmp_file("qwen4_moe_engram_bf16.aegon");
+
+    let opts_q4 = PackOptions::new(PackProfile::Q4);
+    let mut opts_bf16 = PackOptions::new(PackProfile::Q4);
+    opts_bf16.engram_dtype = EngramDType::Bf16;
+
+    let est_q4 = estimate_pack_plan(&gguf, &opts_q4).unwrap();
+    let est_bf16 = estimate_pack_plan(&gguf, &opts_bf16).unwrap();
+    let ple_rows = 4usize;
+    let ple_cols = 64usize;
+    let expected_delta =
+        (ple_rows as i64) * (ple_cols as i64 * 2 - q4_row_stride_bytes(ple_cols) as i64);
+    assert_eq!(
+        est_bf16.estimated_payload_bytes as i64 - est_q4.estimated_payload_bytes as i64,
+        expected_delta
+    );
+
+    let src_ws = WeightSource::open(&gguf).unwrap();
+    let mut src_rows = vec![vec![0.0f32; ple_cols]; ple_rows];
+    for (r, row) in src_rows.iter_mut().enumerate() {
+        src_ws
+            .lookup_row_f32("per_layer_token_embd.weight", r, row)
+            .unwrap();
+    }
+
+    pack_file(&gguf, &out_q4, &opts_q4, &mut |_| true).unwrap();
+    let sum_bf16 = pack_file(&gguf, &out_bf16, &opts_bf16, &mut |_| true).unwrap();
+    assert_eq!(sum_bf16.stats.bf16_tensors, 1);
+    assert_eq!(sum_bf16.stats.bf16_bytes, (ple_rows * ple_cols * 2) as u64);
+
+    let af_q4 = AegonFile::open(&out_q4).unwrap();
+    let (e_q4, _) = af_q4.tensor("per_layer_token_embd.weight").unwrap();
+    assert_eq!(e_q4.dtype, DType::Q4G32);
+
+    let af_bf16 = AegonFile::open(&out_bf16).unwrap();
+    let (e_bf16, b_bf16) = af_bf16.tensor("per_layer_token_embd.weight").unwrap();
+    assert_eq!(e_bf16.dtype, DType::BF16);
+    assert_eq!(&e_bf16.shape[..2], &[ple_rows as u64, ple_cols as u64]);
+    assert_eq!(e_bf16.flags, 0);
+    for (r, src_row) in src_rows.iter().enumerate() {
+        for (c, &src_v) in src_row.iter().enumerate() {
+            let off = (r * ple_cols + c) * 2;
+            let got = u16::from_le_bytes([b_bf16[off], b_bf16[off + 1]]);
+            assert_eq!(got, f32_to_bf16(src_v));
+        }
+    }
+
+    let ws_bf16 = WeightSource::open(&out_bf16).unwrap();
+    let mut got_row = vec![0.0f32; ple_cols];
+    ws_bf16
+        .lookup_row_f32("per_layer_token_embd.weight", 2, &mut got_row)
+        .unwrap();
+    for (c, (&g, &s)) in got_row.iter().zip(src_rows[2].iter()).enumerate() {
+        assert_eq!(g, bf16_to_f32(f32_to_bf16(s)), "col {c}");
+    }
+
+    let _ = std::fs::remove_file(&out_q4);
+    let _ = std::fs::remove_file(&out_bf16);
+    let _ = std::fs::remove_file(&gguf);
+}
+
+#[test]
+fn engram_dtype_option_q8_pack_estimate_and_rmse() {
+    assert_eq!(EngramDType::parse("q8").unwrap(), EngramDType::Q8);
+    assert_eq!(EngramDType::Q8.as_str(), "q8");
+    assert_eq!(q8_row_stride_bytes(128), 136);
+
+    let gguf = test_tmp_file("qwen4_moe_engram_q8.gguf");
+    build_tiny_qwen4_moe_gguf(&gguf);
+    let out_q4 = test_tmp_file("qwen4_moe_engram_q8_base_q4.aegon");
+    let out_q8 = test_tmp_file("qwen4_moe_engram_q8.aegon");
+
+    let opts_q4 = PackOptions::new(PackProfile::Q4);
+    let mut opts_q8 = PackOptions::new(PackProfile::Q4);
+    opts_q8.engram_dtype = EngramDType::Q8;
+
+    let est_q4 = estimate_pack_plan(&gguf, &opts_q4).unwrap();
+    let est_q8 = estimate_pack_plan(&gguf, &opts_q8).unwrap();
+    let ple_rows = 4usize;
+    let ple_cols = 64usize;
+    let expected_delta = (ple_rows as i64)
+        * (q8_row_stride_bytes(ple_cols) as i64 - q4_row_stride_bytes(ple_cols) as i64);
+    assert_eq!(
+        est_q8.estimated_payload_bytes as i64 - est_q4.estimated_payload_bytes as i64,
+        expected_delta
+    );
+
+    let src_ws = WeightSource::open(&gguf).unwrap();
+    let mut src_rows = vec![vec![0.0f32; ple_cols]; ple_rows];
+    for (r, row) in src_rows.iter_mut().enumerate() {
+        src_ws
+            .lookup_row_f32("per_layer_token_embd.weight", r, row)
+            .unwrap();
+    }
+
+    pack_file(&gguf, &out_q4, &opts_q4, &mut |_| true).unwrap();
+    let sum_q8 = pack_file(&gguf, &out_q8, &opts_q8, &mut |_| true).unwrap();
+    assert_eq!(sum_q8.stats.q8_row_tensors, 1);
+    assert_eq!(
+        sum_q8.stats.q8_row_bytes,
+        (ple_rows * q8_row_stride_bytes(ple_cols)) as u64
+    );
+
+    let af_q8 = AegonFile::open(&out_q8).unwrap();
+    let (e_q8, b_q8) = af_q8.tensor("per_layer_token_embd.weight").unwrap();
+    assert_eq!(e_q8.dtype, DType::Q8G32);
+    assert_eq!(&e_q8.shape[..2], &[ple_rows as u64, ple_cols as u64]);
+    assert_eq!(e_q8.flags, 0);
+    assert_eq!(b_q8.len(), ple_rows * q8_row_stride_bytes(ple_cols));
+
+    let ws_q8 = WeightSource::open(&out_q8).unwrap();
+    assert!(matches!(
+        ws_q8.matrix("per_layer_token_embd.weight").unwrap(),
+        TensorView::AegonQ8RowPacked { rows: 4, cols: 64, .. }
+    ));
+    ws_q8.hint_row("per_layer_token_embd.weight", 1);
+    let _ = ws_q8.advise_tensor_random("per_layer_token_embd.weight");
+
+    let mut sq_err = 0.0f64;
+    let mut sq_ref = 0.0f64;
+    let mut got_row = vec![0.0f32; ple_cols];
+    for (r, src_row) in src_rows.iter().enumerate() {
+        ws_q8
+            .lookup_row_f32("per_layer_token_embd.weight", r, &mut got_row)
+            .unwrap();
+        for (&g, &s) in got_row.iter().zip(src_row.iter()) {
+            let d = (g - s) as f64;
+            sq_err += d * d;
+            sq_ref += (s as f64) * (s as f64);
+        }
+    }
+    let rel_rmse = (sq_err / sq_ref.max(1e-12)).sqrt();
+    assert!(rel_rmse < 0.01, "Q8_G32 rel_rmse too high: {rel_rmse}");
+
+    let _ = std::fs::remove_file(&out_q4);
+    let _ = std::fs::remove_file(&out_q8);
+    let _ = std::fs::remove_file(&gguf);
+}
+
+#[test]
 fn pack_file_qwen4_moe_q2m_stage1_allocation() {
     let gguf = test_tmp_file("qwen4_moe_6l.gguf");
     let mut b = TestGgufBuilder::new();

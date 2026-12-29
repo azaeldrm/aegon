@@ -113,8 +113,38 @@ impl NgramPrep {
         let (mut q, mut sc, mut sum) = (vec![0i8; n], vec![0.0f32; n / 32], vec![0i32; n / 32]);
         quantize_act_q8_g32(&emb, &mut q, &mut sc, &mut sum);
         let (mut key, mut key_n, mut val) = (vec![0.0f32; hc_hs], vec![0.0f32; hc_hs], vec![0.0f32; hs]);
-        gemv_view_pool(pool, model.weights.matrix(&ple_w.key_proj)?, &emb, &q, &sc, &sum, &mut key);
-        gemv_view_pool(pool, model.weights.matrix(&ple_w.value_proj)?, &emb, &q, &sc, &sum, &mut val);
+        let key_had = validate_host_had_log2(
+            &ple_w.key_proj,
+            model.weights.hadamard_log2(&ple_w.key_proj),
+            n,
+        )?;
+        let val_had = validate_host_had_log2(
+            &ple_w.value_proj,
+            model.weights.hadamard_log2(&ple_w.value_proj),
+            n,
+        )?;
+        let mut rot_buf = Vec::new();
+        let mut rot_q = Vec::new();
+        let mut rot_sc = Vec::new();
+        let mut rot_sum = Vec::new();
+        let mut gemv_had = |name: &str, had: u32, dst: &mut [f32]| -> Result<(), String> {
+            let v = model.weights.matrix(name)?;
+            if had == 0 {
+                gemv_view_pool(pool, v, &emb, &q, &sc, &sum, dst);
+            } else {
+                rot_buf.clear();
+                rot_buf.extend_from_slice(&emb);
+                aegon_core::quant::fwht_inplace(&mut rot_buf, had);
+                rot_q.resize(n, 0);
+                rot_sc.resize(n / 32, 0.0);
+                rot_sum.resize(n / 32, 0);
+                quantize_act_q8_g32(&rot_buf, &mut rot_q, &mut rot_sc, &mut rot_sum);
+                gemv_view_pool(pool, v, &rot_buf, &rot_q, &rot_sc, &rot_sum, dst);
+            }
+            Ok(())
+        };
+        gemv_had(&ple_w.key_proj, key_had, &mut key)?;
+        gemv_had(&ple_w.value_proj, val_had, &mut val)?;
         group_rmsnorm(&key, &ple_w.norm_key, hs, cfg.rms_norm_eps, &mut key_n);
         Ok(Self { key_n, val, emb: Vec::new() })
     }

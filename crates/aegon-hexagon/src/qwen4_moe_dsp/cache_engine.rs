@@ -20,6 +20,7 @@ pub(crate) struct HexagonCacheEngine {
     pub(super) ram_tier: Option<Arc<MoeRamTier>>,
     dtype_record_bytes: [usize; 4],
     pub(super) layer_expert_dtypes: Vec<Option<Vec<ExpertDType>>>,
+    pub(super) layer_fitq_payload_bytes: Vec<Option<Vec<usize>>>,
     pub(super) layer_payload_bytes: Vec<usize>,
     pub(crate) prefetch_pool: PrefetchPool,
     pub(crate) slot_stride: usize,
@@ -101,6 +102,7 @@ impl HexagonCacheEngine {
             ram_tier,
             dtype_record_bytes: [0; 4],
             layer_expert_dtypes: vec![None; num_layers],
+            layer_fitq_payload_bytes: vec![None; num_layers],
             layer_payload_bytes,
             prefetch_pool,
             slot_stride,
@@ -147,6 +149,55 @@ impl HexagonCacheEngine {
             ram_tier,
             dtype_record_bytes: [0; 4],
             layer_expert_dtypes: vec![None; num_layers],
+            layer_fitq_payload_bytes: vec![None; num_layers],
+            layer_payload_bytes,
+            prefetch_pool,
+            slot_stride: max_slot_stride,
+            needs_dsp_sync: vec![false; total_cap],
+            needs_cpu_clean: vec![false; total_cap],
+            inflight_slots: Vec::with_capacity(64),
+            gate: PrefetchGate::from_env(),
+            les_stats: PrefetchLesStats::default(),
+            last_la_submit: None,
+            grouped_plan: GroupedPlan::with_capacity(num_experts, Q4_PREFILL_MAX_B * top_k),
+            assignments_buf: Vec::with_capacity(Q4_PREFILL_MAX_B * top_k),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_multi_pool(
+        num_layers: usize,
+        num_experts: usize,
+        top_k: usize,
+        capacities: Vec<usize>,
+        key_classes: Vec<u8>,
+        max_slot_stride: usize,
+        prefetch_workers: usize,
+        direct_file: Option<DirectExpertFile>,
+        ram_tier: Option<Arc<MoeRamTier>>,
+        layer_payload_bytes: Vec<usize>,
+    ) -> Self {
+        let total_cap: usize = capacities.iter().copied().sum();
+        let prefetch_pool = if direct_file.is_some() {
+            PrefetchPool::new_direct(total_cap)
+        } else {
+            PrefetchPool::new(total_cap, prefetch_workers)
+        };
+        let mp = MultiPoolExpertCache::new(
+            num_layers,
+            num_experts,
+            top_k,
+            capacities,
+            key_classes,
+            Q4_PREFILL_MAX_B * top_k,
+        );
+        Self {
+            cache: ExpertCachePolicy::MultiPool(mp),
+            direct_file,
+            ram_tier,
+            dtype_record_bytes: [0; 4],
+            layer_expert_dtypes: vec![None; num_layers],
+            layer_fitq_payload_bytes: vec![None; num_layers],
             layer_payload_bytes,
             prefetch_pool,
             slot_stride: max_slot_stride,
@@ -164,6 +215,11 @@ impl HexagonCacheEngine {
     #[inline]
     fn payload_len_for_key(&self, key: ExpertKey) -> usize {
         let l = key.layer as usize;
+        if let Some(Some(fb)) = self.layer_fitq_payload_bytes.get(l)
+            && let Some(&len) = fb.get(key.expert as usize)
+        {
+            return len;
+        }
         if let Some(Some(dts)) = self.layer_expert_dtypes.get(l)
             && let Some(&dt) = dts.get(key.expert as usize)
         {
@@ -173,6 +229,18 @@ impl HexagonCacheEngine {
             .get(l)
             .copied()
             .unwrap_or(self.slot_stride)
+    }
+
+    #[inline]
+    pub(crate) fn set_fitq_expert_payloads(&mut self, expert_names: &[ExpertNames]) {
+        self.layer_fitq_payload_bytes = vec![None; self.layer_payload_bytes.len().max(expert_names.len())];
+        for (l, en) in expert_names.iter().enumerate() {
+            if en.is_fitq
+                && l < self.layer_fitq_payload_bytes.len()
+            {
+                self.layer_fitq_payload_bytes[l] = en.fitq_payload_bytes.clone();
+            }
+        }
     }
 
     #[inline]
@@ -244,6 +312,11 @@ impl HexagonCacheEngine {
         };
         let find_ev = |slot: usize| evictions.iter().copied().find(|ev| ev.slot == slot);
         let len_for_new = |key: ExpertKey| -> usize {
+            if let Some(Some(fb)) = self.layer_fitq_payload_bytes.get(key.layer as usize)
+                && let Some(&len) = fb.get(key.expert as usize)
+            {
+                return len;
+            }
             if let Some(Some(dts)) = self.layer_expert_dtypes.get(key.layer as usize)
                 && let Some(&dt) = dts.get(key.expert as usize)
             {
@@ -1383,6 +1456,42 @@ impl HexagonCacheEngine {
             PrefetchPool::new_direct(total_cap)
         } else {
             PrefetchPool::new(total_cap, prefetch_pool_workers())
+        };
+    }
+
+    pub(crate) fn resize_multi_pool_slots(
+        &mut self,
+        old_caps: &[usize],
+        kept_caps: &[usize],
+        new_caps: &[usize],
+    ) {
+        debug_assert!(self.inflight_slots.is_empty());
+        let old_total: usize = old_caps.iter().copied().sum();
+        let new_total: usize = new_caps.iter().copied().sum();
+        debug_assert_eq!(self.needs_dsp_sync.len(), old_total);
+        let mut new_sync = Vec::with_capacity(new_total);
+        let mut new_clean = Vec::with_capacity(new_total);
+        let mut off = 0usize;
+        for c in 0..old_caps.len() {
+            new_sync.extend_from_slice(&self.needs_dsp_sync[off..off + kept_caps[c]]);
+            new_sync.resize(new_sync.len() + new_caps[c] - kept_caps[c], false);
+            new_clean.extend_from_slice(&self.needs_cpu_clean[off..off + kept_caps[c]]);
+            new_clean.resize(new_clean.len() + new_caps[c] - kept_caps[c], false);
+            off += old_caps[c];
+        }
+        self.needs_dsp_sync = new_sync;
+        self.needs_cpu_clean = new_clean;
+        if kept_caps != old_caps {
+            self.cache.resize_multi_pool_capacities(kept_caps);
+        }
+        if new_caps != kept_caps {
+            self.cache.resize_multi_pool_capacities(new_caps);
+        }
+        self.last_la_submit = None;
+        self.prefetch_pool = if self.direct_file.is_some() {
+            PrefetchPool::new_direct(new_total)
+        } else {
+            PrefetchPool::new(new_total, prefetch_pool_workers())
         };
     }
 }

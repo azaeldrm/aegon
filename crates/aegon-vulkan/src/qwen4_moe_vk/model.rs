@@ -136,7 +136,7 @@ pub fn planned_qwen4_moe_vulkan_bytes(weights: &WeightSource, max_ctx: usize) ->
             .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.ffn_up_shexp.weight"))?)
             .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.ffn_down_shexp.weight"))?);
 
-        if weights.has_aegon_experts(l) {
+        if weights.has_aegon_experts(l) || weights.has_fitq_experts(l) {
             max_expert_bytes = max_expert_bytes
                 .max(weights.max_expert_bytes())
                 .max(weights.max_expert_padded_bytes());
@@ -252,6 +252,9 @@ impl Qwen4MoeVulkanModel {
     pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
         let mem_at_load = read_system_memory();
         let cfg = weights.load_qwen4_moe_config()?;
+        if !cfg.ple_layers.is_empty() && aegon_core::mem_guard::ple_random_enabled() {
+            let _ = weights.advise_tensor_random("per_layer_token_embd.weight");
+        }
         if cfg.num_experts == 0 || cfg.num_experts > 256 {
             return Err(format!(
                 "unsupported Qwen4 MoE num_experts={} (expected 1..=256)",
@@ -397,7 +400,29 @@ impl Qwen4MoeVulkanModel {
                 let g_name = format!("{p}.ffn_gate_exps.weight");
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
-                if weights.has_aegon_experts(l) {
+                if weights.has_fitq_experts(l) {
+                    if !cfg.hidden_size.is_multiple_of(16) || !cfg.moe_intermediate_size.is_multiple_of(16) {
+                        return Err(format!(
+                            "layer {l} FITQ experts require hs/moe_inter multiples of 16 (got hs={} moe_inter={})",
+                            cfg.hidden_size, cfg.moe_intermediate_size
+                        ));
+                    }
+                    let exp_cnt = weights.fitq_expert_count(l)?;
+                    if exp_cnt != cfg.num_experts {
+                        return Err(format!(
+                            "layer {l} FITQ expert count {exp_cnt} != num_experts {}",
+                            cfg.num_experts
+                        ));
+                    }
+                    let mut fitq_payload_bytes = Vec::with_capacity(exp_cnt);
+                    for eid in 0..exp_cnt {
+                        fitq_payload_bytes.push(weights.fitq_expert_location(l, eid)?.payload_len);
+                    }
+                    max_expert_bytes = max_expert_bytes
+                        .max(weights.max_expert_bytes())
+                        .max(weights.max_expert_padded_bytes());
+                    expert_names.push(ExpertNames::fitq(fitq_payload_bytes, g_name, u_name, d_name));
+                } else if weights.has_aegon_experts(l) {
                     let exps_had = weights.layer_expert_had_log2(l);
                     if exps_had != 0 && exps_had != 6 && exps_had != 7 {
                         return Err(format!(
@@ -471,8 +496,10 @@ impl Qwen4MoeVulkanModel {
                     expert_names.push(ExpertNames {
                         has_experts: true,
                         is_aegon: false,
+                        is_fitq: false,
                         exps_had: 0,
                         expert_dtypes: Vec::new(),
+                        fitq_payload_bytes: Vec::new(),
                         dtype_mask: 0,
                         gate: g_name,
                         up: u_name,

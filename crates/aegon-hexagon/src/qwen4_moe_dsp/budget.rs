@@ -188,6 +188,8 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
 
     let mut trunk_plus_lm_bytes = 0u64;
     let mut max_expert_bytes = 0usize;
+    let mut all_fitq_strides: Vec<u64> = Vec::new();
+    let mut all_layers_fitq = cfg.num_hidden_layers > 0;
     let mut start = 0usize;
     while start < cfg.num_hidden_layers {
         let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
@@ -223,12 +225,21 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
             alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_up_shexp.weight"), sh_inter, hs)?;
             alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_down_shexp.weight"), hs, sh_inter)?;
 
-            if weights.has_aegon_experts(l) {
+            if weights.has_fitq_experts(l) {
+                let n_exp = weights.fitq_expert_count(l)?;
+                for eid in 0..n_exp {
+                    let loc = weights.fitq_expert_location(l, eid)?;
+                    max_expert_bytes = max_expert_bytes.max(loc.payload_len);
+                    all_fitq_strides.push(align_up((loc.payload_len + 128) as u64, 4096));
+                }
+            } else if weights.has_aegon_experts(l) {
+                all_layers_fitq = false;
                 let dtypes = weights.layer_expert_dtypes(l)?;
                 for dt in dtypes {
                     max_expert_bytes = max_expert_bytes.max(dt.record_bytes(hs, cfg.moe_intermediate_size));
                 }
             } else {
+                all_layers_fitq = false;
                 let gb = match weights.expert_matrix(&format!("{p}.ffn_gate_exps.weight"), 0)? {
                     TensorView::Gguf { bytes, .. } => bytes.len(),
                     _ => 0,
@@ -247,11 +258,14 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
         trunk_plus_lm_bytes = trunk_plus_lm_bytes.saturating_add(align_up(cursor, 4096));
         start = end;
     }
-    max_expert_bytes = max_expert_bytes
-        .max(weights.max_expert_bytes())
-        .max(weights.max_expert_padded_bytes());
+    max_expert_bytes = max_expert_bytes.max(weights.max_expert_bytes());
+    if !all_layers_fitq {
+        max_expert_bytes = max_expert_bytes.max(weights.max_expert_padded_bytes());
+    }
 
-    let lm_head_dsp_ok = weights.hadamard_log2(lm_head_name) == 0
+    let lm_had = validate_host_had_log2(lm_head_name, weights.hadamard_log2(lm_head_name), hs)?;
+    let lm_had_ok = lm_had == 0 || hs.is_multiple_of(32);
+    let lm_head_dsp_ok = lm_had_ok
         && !weights.is_q2_g32(lm_head_name)
         && !weights.is_q2_g64(lm_head_name);
     let lm_head_bytes = if lm_head_dsp_ok {
@@ -266,18 +280,20 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
 
     let ohc_down_name = "output_hc_down.weight";
     let ohc_up_name = "output_hc_up.weight";
+    let hc_hs = cfg.hc_hidden_size();
+    let lr = cfg.hc_lowrank;
+    let ohc_down_had = validate_host_had_log2(ohc_down_name, weights.hadamard_log2(ohc_down_name), hc_hs)?;
+    let ohc_up_had = validate_host_had_log2(ohc_up_name, weights.hadamard_log2(ohc_up_name), lr)?;
     let ohc_dsp_ok = cfg.hidden_size.is_multiple_of(256)
         && cfg.hc_lowrank.is_multiple_of(256)
         && cfg.hc_count <= 4
-        && cfg.hc_hidden_size() <= 8192
-        && weights.hadamard_log2(ohc_down_name) == 0
-        && weights.hadamard_log2(ohc_up_name) == 0
+        && hc_hs <= 8192
+        && (ohc_down_had == 0 || hc_hs.is_multiple_of(32))
+        && (ohc_up_had == 0 || lr.is_multiple_of(32))
         && !weights.is_q2_g32(ohc_down_name)
         && !weights.is_q2_g64(ohc_down_name)
-        && !weights.is_q3_g32(ohc_down_name)
         && !weights.is_q2_g32(ohc_up_name)
-        && !weights.is_q2_g64(ohc_up_name)
-        && !weights.is_q3_g32(ohc_up_name);
+        && !weights.is_q2_g64(ohc_up_name);
     let output_hc_bytes = if ohc_dsp_ok
         && let (Ok(norm_sz), Ok(down_sz), Ok(up_sz)) = (
             weights.f32_vec_bytes("output_hc_norm.weight"),
@@ -293,6 +309,16 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
         0
     };
     trunk_plus_lm_bytes = trunk_plus_lm_bytes.saturating_add(output_hc_bytes);
+
+    let ple_dim = cfg.ple_embed_dim();
+    for l in 0..cfg.num_hidden_layers {
+        if cfg.has_ple(l) {
+            let kp = format!("blk.{l}.ple_key.weight");
+            let vp = format!("blk.{l}.ple_value.weight");
+            validate_host_had_log2(&kp, weights.hadamard_log2(&kp), ple_dim)?;
+            validate_host_had_log2(&vp, weights.hadamard_log2(&vp), ple_dim)?;
+        }
+    }
 
     let ple_dsp_bytes = if let Some(ple_l) = (0..cfg.num_hidden_layers).find(|&l| cfg.has_ple(l))
         && cfg.hidden_size.is_multiple_of(256)
@@ -340,7 +366,11 @@ pub(super) fn qwen4_moe_static_weight_breakdown(
             .max(64)
             .min(total_model_experts.max(1));
         let floor_b = (floor_slots as u64).saturating_mul(stride);
-        let max_b = (total_model_experts as u64).saturating_mul(stride);
+        let max_b = if all_layers_fitq && !all_fitq_strides.is_empty() {
+            all_fitq_strides.iter().copied().fold(0u64, u64::saturating_add)
+        } else {
+            (total_model_experts as u64).saturating_mul(stride)
+        };
         let min_b = MOE_MIN_EXPERT_CACHE_BYTES.max(floor_b).min(max_b);
         (stride, floor_b, min_b, max_b)
     } else {

@@ -82,9 +82,11 @@ static int qwen4_layer_desc_ok(const qwen4_layer_desc_t *L) {
     return 1;
 }
 
+#define Q4_EXP_MODE_FITQ 8u
+
 static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
     if (D->top_k > 16u || D->total_top_k > 16u || D->hs > 2048u || D->hc > 4u || D->inter > 2048u) return 0;
-    if (D->gate_is_q4k > 7u) return 0;
+    if (D->gate_is_q4k > Q4_EXP_MODE_FITQ) return 0;
     for (uint32_t k = 0; k < D->top_k; k++) if (D->exp_slot[k] >= 16u) return 0;
     if (D->has_next_layer && !qwen4_layer_desc_ok(&D->next_layer)) return 0;
     if (D->top_k > 0u) {
@@ -99,6 +101,9 @@ static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
                     if (aegon_exp_dtype_at(D->up_is_q4k, k) > AEGON_EXP_DTYPE_Q3_G32) return 0;
                 }
             }
+        } else if (D->gate_is_q4k == Q4_EXP_MODE_FITQ) {
+            if (D->hs == 0u || (D->hs & 15u) != 0u) return 0;
+            if (D->inter == 0u || (D->inter & 15u) != 0u) return 0;
         } else {
             if (D->down_is_q4k > 7u) return 0;
             uint32_t in_align_mask = (D->gate_is_q4k == 7u) ? 511u : 255u;
@@ -114,6 +119,45 @@ static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
 static inline int q4_dispatch_single_token_experts(const qwen4_moe_step_desc_t *D) {
     uint32_t top_k = D->top_k;
     uint32_t hs = D->hs;
+    if (D->gate_is_q4k == Q4_EXP_MODE_FITQ) {
+        g_ctx.q2k_job.top_k = top_k;
+        g_ctx.q2k_job.hs = hs;
+        g_ctx.q2k_job.inter = D->inter;
+        g_ctx.q2k_job.gate_bytes = D->gate_bytes;
+        g_ctx.q2k_job.up_bytes = D->up_bytes;
+        g_ctx.q2k_job.gate_is_q4k = D->gate_is_q4k;
+        g_ctx.q2k_job.up_is_q4k = 0u;
+        g_ctx.q2k_job.down_is_q4k = 0u;
+        g_ctx.q2k_job.exps_had_log2 = 0u;
+        g_ctx.q2k_job.exp_out_base = g_q4_exp_out[0];
+        g_ctx.q2k_job.exp_w_base = g_q4_exp_w;
+        for (uint32_t k = 0; k < top_k; k++) {
+            g_ctx.q2k_job.exp_dsp_va[k] = D->exp_dsp_va[k];
+            g_ctx.q2k_job.top_w[k] = D->top_w[k];
+            g_ctx.q2k_job.exp_slot[k] = D->exp_slot[k];
+        }
+        uint32_t shared_gu = fitq_shared_gu_check_single(&g_ctx.q2k_job);
+        if (shared_gu) {
+            const uint8_t *r0 = (const uint8_t *)(uintptr_t)D->exp_dsp_va[0];
+            const fitq_expert_hdr_t *h0 = (const fitq_expert_hdr_t *)r0;
+            const uint32_t *s0 = ((const uint32_t *)r0) + h0->gu_in_signs_off_w;
+            fitq_thr_ws_t ws;
+            fitq_bind_thr_ws(0u, &ws);
+            uint8_t *sh_base = g_l2_scratch + FITQ_SHARED_GU_OFF;
+            fitq_fwht_transform_f32(g_q4_mixed_in, ws.x_rot, hs, h0->gu_rot_in, s0, 0u, 1u);
+            fitq_a8_quant_generic(
+                ws.x_rot, hs,
+                (int8_t *)(sh_base + 0u),
+                (float *)(sh_base + 2048u),
+                (int32_t *)(sh_base + 2176u)
+            );
+            g_ctx.q2k_job.up_is_q4k = 1u;
+        }
+        __atomic_store_n(&g_ctx.q2g_batch_job.next_group, 0u, __ATOMIC_RELAXED);
+        g_ctx.job_kind = JOB_KIND_FITQ_EXPERTS;
+        dispatch_current_job();
+        return 0;
+    }
     if (D->gate_is_q4k == EXP_FMT_Q4_STRIPE || D->gate_is_q4k == EXP_FMT_Q3_STRIPE) {
         if (!striped_vtcm_ready()) return -2;
         if (D->gate_is_q4k == EXP_FMT_Q3_STRIPE) {

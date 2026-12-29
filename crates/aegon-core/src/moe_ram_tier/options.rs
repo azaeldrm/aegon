@@ -214,11 +214,16 @@ impl PageCacheSpec {
         let mut max_end = 0u64;
         let mut found = 0usize;
         for l in 0..num_layers {
-            if !weights.has_aegon_experts(l) {
+            let is_fitq = weights.has_fitq_experts(l);
+            if !is_fitq && !weights.has_aegon_experts(l) {
                 continue;
             }
             for e in 0..num_experts {
-                let (_, loc, _) = weights.expert_io_location(l, e).ok()?;
+                let loc = if is_fitq {
+                    weights.fitq_expert_location(l, e).ok()?
+                } else {
+                    weights.expert_io_location(l, e).ok()?.1
+                };
                 if loc.payload_len == 0 {
                     continue;
                 }
@@ -299,10 +304,13 @@ pub struct RamTierConfig {
     pub slot_stride: usize,
     pub small_slot_stride: usize,
     pub max_bytes: u64,
+    pub hard_max_bytes: u64,
     pub chunk_bytes: usize,
     pub reserve_bytes: u64,
+    pub grow_hysteresis_bytes: u64,
     pub turn_headroom_margin_bytes: u64,
     pub pressure_check_interval_ms: u64,
+    pub adaptive_cap: bool,
     pub register_global: bool,
 }
 
@@ -319,10 +327,13 @@ impl RamTierConfig {
             slot_stride,
             small_slot_stride: 0,
             max_bytes,
+            hard_max_bytes: max_bytes,
             chunk_bytes: DEFAULT_T2_CHUNK_BYTES,
             reserve_bytes: DEFAULT_T2_RESERVE_BYTES,
+            grow_hysteresis_bytes: DEFAULT_T2_HYSTERESIS_BYTES,
             turn_headroom_margin_bytes: TURN_HEADROOM_MIN_BYTES,
             pressure_check_interval_ms: DEFAULT_PRESSURE_CHECK_INTERVAL_MS,
+            adaptive_cap: false,
             register_global: true,
         }
     }
@@ -345,13 +356,26 @@ impl RamTierConfig {
             slot_stride: large_slot_stride,
             small_slot_stride: small,
             max_bytes,
+            hard_max_bytes: max_bytes,
             chunk_bytes: DEFAULT_T2_CHUNK_BYTES,
             reserve_bytes: DEFAULT_T2_RESERVE_BYTES,
+            grow_hysteresis_bytes: DEFAULT_T2_HYSTERESIS_BYTES,
             turn_headroom_margin_bytes: TURN_HEADROOM_MIN_BYTES,
             pressure_check_interval_ms: DEFAULT_PRESSURE_CHECK_INTERVAL_MS,
+            adaptive_cap: false,
             register_global: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RebalanceOutcome {
+    pub prev_effective_max_bytes: u64,
+    pub effective_max_bytes: u64,
+    pub chunks_freed: usize,
+    pub bytes_freed: u64,
+    pub grew: bool,
+    pub shrunk: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -363,6 +387,9 @@ pub struct RamTierStats {
     pub kernel_reclaimed: u64,
     pub bytes_resident: u64,
     pub peak_bytes_resident: u64,
+    pub effective_max_bytes: u64,
+    pub cap_grows: u64,
+    pub cap_shrinks: u64,
     pub chunks_allocated: u64,
     pub chunks_resident: u64,
     pub chunks_freed_pressure: u64,

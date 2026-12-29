@@ -14,11 +14,12 @@ use crate::gguf::{GGUF_MAGIC, GgmlType, GgufFile, GgufValue};
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::json::{JsonValue, parse_json};
 use crate::quant::{
-    bf16_to_f32, dequantize_row_packed_q4_g32, dequantize_row_q2_g32, dequantize_row_q2_g64,
-    dequantize_row_q3_g32_bytes, dequantize_row_q4_g32, f16_to_f32, q2_g32_scales_offset,
-    q2_g32_total_bytes, q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset,
-    q3_g32_scales_offset, q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes,
-    q4_row_stride_bytes, quantize_row_q2_g32_mse, quantize_row_q2_g64, quantize_row_q3_g32,
+    bf16_to_f32, dequantize_row_packed_q4_g32, dequantize_row_packed_q8_g32,
+    dequantize_row_q2_g32, dequantize_row_q2_g64, dequantize_row_q3_g32_bytes,
+    dequantize_row_q4_g32, f16_to_f32, q2_g32_scales_offset, q2_g32_total_bytes,
+    q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
+    q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes, q4_row_stride_bytes,
+    q8_row_stride_bytes, quantize_row_q2_g32_mse, quantize_row_q2_g64, quantize_row_q3_g32,
     quantize_row_q4_g32, quantize_row_q4_g32_mse,
 };
 use crate::tokenizer::AegonTokenizer;

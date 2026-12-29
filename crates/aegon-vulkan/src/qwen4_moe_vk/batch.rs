@@ -285,6 +285,7 @@ impl Qwen4MoeVulkanSession {
                             global_a_cursor += 1;
                         }
                         hit_groups.push(VkExpertGroup {
+                            eid: eid as u32,
                             a_start,
                             m: global_a_cursor - a_start,
                             slab_idx,
@@ -331,6 +332,7 @@ impl Qwen4MoeVulkanSession {
                                 global_a_cursor += 1;
                             }
                             hit_groups.push(VkExpertGroup {
+                                eid: eid as u32,
                                 a_start,
                                 m: global_a_cursor - a_start,
                                 slab_idx,
@@ -366,6 +368,7 @@ impl Qwen4MoeVulkanSession {
                             byte_off,
                         });
                         post_hit_groups.push(VkExpertGroup {
+                            eid: eid as u32,
                             a_start,
                             m: global_a_cursor - a_start,
                             slab_idx,
@@ -393,6 +396,7 @@ impl Qwen4MoeVulkanSession {
                             global_a_cursor += 1;
                         }
                         post_hit_groups.push(VkExpertGroup {
+                            eid: eid as u32,
                             a_start,
                             m: global_a_cursor - a_start,
                             slab_idx,

@@ -2,13 +2,14 @@ use std::path::PathBuf;
 
 use aegon_core::gptq::{DEFAULT_MOE_MIXED_ALPHA, DEFAULT_MOE_MIXED_PIN_SUPER};
 use aegon_core::pack::{
-    DEFAULT_HADAMARD_BLOCK, PackOptions, PackProfile, estimate_pack_plan, pack_file_with_vision,
-    parse_hadamard_block, parse_trunk_hadamard_block, repack_aegon_align_4k,
+    DEFAULT_HADAMARD_BLOCK, EngramDType, PackOptions, PackProfile, estimate_pack_plan,
+    pack_file_with_vision, parse_hadamard_block, parse_trunk_hadamard_block,
+    repack_aegon_align_4k,
 };
 
 const USAGE: &str = "\
 Usage:
-  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm | --moe-mixed-per-layer] [--moe-mixed-pin-super <N>] [--moe-mixed-pin-edge-layers <N>] [--trunk-gptq] [--trunk-hadamard-block <0|64|128>] [--copy-experts-from <existing.aegon>] [--dry-run] <hf_model_dir | model.gguf> [output.aegon]
+  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--engram-dtype <q4|q8|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm | --moe-mixed-per-layer] [--moe-mixed-pin-super <N>] [--moe-mixed-pin-edge-layers <N>] [--trunk-gptq] [--trunk-hadamard-block <0|64|128>] [--copy-experts-from <existing.aegon>] [--dry-run] <hf_model_dir | model.gguf> [output.aegon]
   aegon-pack repack [--no-verify] <input.aegon> <output.aegon>
   Note: --trunk-gptq calibrates Q4_G32 trunk matrices only (--profile q4 on dense models; non-bf16 on MoE).";
 
@@ -69,6 +70,7 @@ fn parse_cli() -> Result<CliCmd, String> {
     }
 
     let mut profile = PackProfile::Q4;
+    let mut engram_dtype = EngramDType::Q4;
     let mut explicit_mse = false;
     let mut explicit_moe_g64 = false;
     let mut had_log2 = DEFAULT_HADAMARD_BLOCK.trailing_zeros();
@@ -100,6 +102,14 @@ fn parse_cli() -> Result<CliCmd, String> {
             profile = parse_cli_profile(&args[i])?;
         } else if let Some(val) = a.strip_prefix("--profile=") {
             profile = parse_cli_profile(val)?;
+        } else if a == "--engram-dtype" {
+            i += 1;
+            if i >= args.len() {
+                return Err("--engram-dtype requires a value (q4 | q8 | bf16)".into());
+            }
+            engram_dtype = EngramDType::parse(&args[i])?;
+        } else if let Some(val) = a.strip_prefix("--engram-dtype=") {
+            engram_dtype = EngramDType::parse(val)?;
         } else if a == "--hadamard-block" {
             i += 1;
             if i >= args.len() {
@@ -315,6 +325,7 @@ fn parse_cli() -> Result<CliCmd, String> {
         profile,
         mse_q4: explicit_mse || profile != PackProfile::Bf16,
         moe_q2_g64: explicit_moe_g64 || matches!(profile, PackProfile::Q3M | PackProfile::Q3S),
+        engram_dtype,
         had_log2: if profile == PackProfile::Q2M {
             had_log2
         } else {
@@ -362,11 +373,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(CliCmd::DryRun { src_path, opts }) => {
             let est = estimate_pack_plan(&src_path, &opts)?;
             eprintln!(
-                "DRY RUN: {} (arch={:?}, arch_id={:?}, profile={}, align_4k={}, moe_g64={}, had_block={})",
+                "DRY RUN: {} (arch={:?}, arch_id={:?}, profile={}, engram_dtype={}, align_4k={}, moe_g64={}, had_block={})",
                 src_path.display(),
                 est.arch,
                 est.arch_id,
                 opts.profile.as_str(),
+                opts.engram_dtype.as_str(),
                 opts.align_experts_4k,
                 opts.moe_q2_g64,
                 if opts.effective_had_log2() > 0 { 1usize << opts.effective_had_log2() } else { 0 }
