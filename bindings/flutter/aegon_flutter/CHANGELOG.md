@@ -1,3 +1,8 @@
+## 0.3.0
+
+* Sync `AegonCatalog` with `Qwen4-35B-A3B` (`fitq`) and `Nemotron-Dory2.0-4B` (`q4`, elastic looped model), aligned to `dev.aegoninfer:aegon-android:0.3.0`.
+* Document Hexagon v68/v69/v73/v75 NPU support via dual-skeleton dispatch alongside Vulkan and CPU.
+
 ## 0.2.0
 
 * Expose `modelMaxContext`, `setMoeTopK`, `session.maxContext`, `setSampling`, and `trimMemory` (`AegonTrimLevel`).

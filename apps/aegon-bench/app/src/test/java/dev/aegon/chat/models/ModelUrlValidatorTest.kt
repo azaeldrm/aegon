@@ -218,11 +218,11 @@ class ModelUrlValidatorTest {
         assertEquals(655_422_810L, drafter.weightsExpectedBytes)
         assertEquals(Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES, drafter.estimatedRuntimeBytes)
         assertEquals(
-          "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/config.json",
+          "https://huggingface.co/AegonInfer/LFM3-1.7B-S-aegon/resolve/main/drafter/config.json",
           drafter.configUrl,
         )
         assertEquals(
-          "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/drafter/model.safetensors",
+          "https://huggingface.co/AegonInfer/LFM3-1.7B-S-aegon/resolve/main/drafter/model.safetensors",
           drafter.weightsUrl,
         )
       } else if (preset.id == ModelCatalog.GRANITE_42_3B.id) {
@@ -235,11 +235,11 @@ class ModelUrlValidatorTest {
         assertEquals(1_503_821_448L, drafter.weightsExpectedBytes)
         assertEquals(Wave1Artifacts.GRANITE_42_3B_DRAFTER_RUNTIME_BYTES, drafter.estimatedRuntimeBytes)
         assertEquals(
-          "https://huggingface.co/AegonInfer/granite-4.2-3b-aegon/resolve/main/drafter/config.json",
+          "https://huggingface.co/AegonInfer/Granite-4.2-3B-S-aegon/resolve/main/drafter/config.json",
           drafter.configUrl,
         )
         assertEquals(
-          "https://huggingface.co/AegonInfer/granite-4.2-3b-aegon/resolve/main/drafter/model.safetensors",
+          "https://huggingface.co/AegonInfer/Granite-4.2-3B-S-aegon/resolve/main/drafter/model.safetensors",
           drafter.weightsUrl,
         )
       } else {

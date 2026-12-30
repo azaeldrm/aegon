@@ -45,13 +45,14 @@ next = next.replace(/(<span class="fig" data-model="([^"]+)">)(?:[^<]|<em>[^<]*<
 });
 for (const m of models) if (!placed.has(m.name)) throw new Error(`${m.name} is missing from Model families in index.html`);
 
-const headline = { prefill: "Gemma 4 E2B", decode: "Qwen3.5-2B", ram: "Gemma 4 E2B" };
-const stats = [...next.matchAll(/<dt>[^<]*<br>([^<]*)<\/dt><dd[^>]*><span class="vh">([^<]*)<\/span><span class="sc" aria-hidden="true">([^<]*)</g)];
-Object.entries(headline).forEach(([k, name], i) => {
-  const want = num(byName[name].npu[k], k);
-  const [, model, spoken, seen] = stats[i] ?? [];
-  if (model !== name || spoken !== want || seen !== want) throw new Error(`Opening figure ${i + 1} should be ${name} at ${want}, got ${model} at ${spoken} and ${seen}`);
-});
+const onNpu = models.filter((m) => m.npu);
+const best = (k) => onNpu.reduce((a, b) => ((k === "ram" ? b.npu.ram < a.npu.ram : b.npu[k] > a.npu[k]) ? b : a));
+for (const [k, label] of [["prefill", "tok/s prefill"], ["decode", "tok/s decode"], ["ram", "GiB of RAM"]]) {
+  const m = best(k), value = num(m.npu[k], k);
+  const opening = new RegExp(`<dt>${label}<br>[^<]*</dt>(<dd[^>]*>)<span class="vh">[^<]*</span><span class="sc" aria-hidden="true">[^<]*</span>`);
+  if (!opening.test(next)) throw new Error(`index.html has lost its opening figure for ${label}`);
+  next = next.replace(opening, (_, dd) => `<dt>${label}<br>${esc(m.name)}</dt>${dd}<span class="vh">${value}</span><span class="sc" aria-hidden="true">${value}</span>`);
+}
 
 if (process.argv.includes("--check")) {
   if (next !== html) { console.error("index.html is out of date: run node tools/benchmarks.mjs"); process.exit(1); }

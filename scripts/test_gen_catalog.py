@@ -61,6 +61,40 @@ class RealCatalog(CatalogTest):
         for path in (gen.CATALOG, *OUTPUTS):
             self.assertNotIn("hybrid", (REAL(path) or "").lower())
 
+    def test_fitq_and_dory2_entries_present(self):
+        self.assertEqual(len(self.data["models"]), 12)
+        granite_m = find(self.data, "granite-4.2-8b-m")
+        self.assertEqual(granite_m["quant"], "fitq")
+        self.assertEqual(granite_m["tier"], "M")
+        self.assertEqual(granite_m["repo"], "AegonInfer/Granite-4.2-8B-M-aegon")
+        self.assertEqual(granite_m["fileName"], "Granite-4.2-8B-M.aegon")
+        self.assertFalse(granite_m["vulkanOnly"])
+        self.assertFalse(granite_m["isMoE"])
+        qwen4_m = find(self.data, "qwen4-35b-a3b-m")
+        self.assertEqual(qwen4_m["quant"], "fitq")
+        self.assertEqual(qwen4_m["tier"], "M")
+        self.assertEqual(qwen4_m["repo"], "AegonInfer/Qwen4-35B-A3B-M-aegon")
+        self.assertEqual(qwen4_m["fileName"], "Qwen4-35B-A3B-M.aegon")
+        self.assertTrue(qwen4_m["isMoE"])
+        self.assertFalse(qwen4_m["vulkanOnly"])
+        qwen4 = find(self.data, "qwen4-35b-a3b")
+        self.assertEqual(qwen4["quant"], "fitq")
+        self.assertEqual(qwen4["tier"], "L")
+        self.assertEqual(qwen4["repo"], "AegonInfer/Qwen4-35B-A3B-L-aegon")
+        self.assertEqual(qwen4["fileName"], "Qwen4-35B-A3B-L.aegon")
+        self.assertEqual(qwen4["archId"], 3)
+        self.assertTrue(qwen4["isMoE"])
+        self.assertFalse(qwen4["supportsLoops"])
+        dory2 = find(self.data, "nemotron-dory2.0-4b")
+        self.assertEqual(dory2["quant"], "q4")
+        self.assertEqual(dory2["tier"], "M")
+        self.assertEqual(dory2["repo"], "AegonInfer/Nemotron-Dory2.0-4B-M-aegon")
+        self.assertEqual(dory2["fileName"], "Nemotron-Dory2.0-4B-M.aegon")
+        self.assertEqual(dory2["archId"], 5)
+        self.assertTrue(dory2["supportsLoops"])
+        self.assertFalse(dory2["isMoE"])
+        self.assertIn("quant: 'q4' | 'fitq';", REAL(gen.EXPO_TS) or "")
+
 
 class Schema(CatalogTest):
     def test_bad_values(self):
@@ -80,15 +114,24 @@ class Schema(CatalogTest):
             ("archId", 5, "supportsLoops: must be true exactly"),
             ("supportsLoops", True, "supportsLoops: must be true exactly"),
             ("tier", "XL", "tier: must be one of"),
-            ("quant", "q5", "-<quant>.aegon"),
+            ("quant", "q5", "quant: must be one of"),
             ("family", "llama", "family: must be one of"),
             ("published", 1, "must be true or false"),
             ("hasVision", "yes", "must be true or false"),
             ("id", "LFM3 1.7B", "lowercase words"),
             ("name", "", "non-empty string"),
             ("name", " LFM3", "start or end with a space"),
-            ("repo", "LFM3-1.7B-aegon", "<org>/<name>"),
-            ("fileName", "../x-q4.aegon", "plain name"),
+            ("repo", "LFM3-1.7B-S-aegon", "<org>/<name>"),
+            ("repo", "AegonInfer/LFM3-1.7B-aegon", "-<tier>-aegon"),
+            ("repo", "AegonInfer/LFM3-1.7B-M-aegon", "-<tier>-aegon"),
+            ("repo", "AegonInfer/LFM3-1.7B-it-S-aegon", "must not contain -it-, -q4-, or -fitq-"),
+            ("repo", "AegonInfer/LFM3-1.7B-q4-S-aegon", "must not contain -it-, -q4-, or -fitq-"),
+            ("fileName", "../x-S.aegon", "plain name"),
+            ("fileName", "LFM3-1.7B-q4.aegon", "-<tier>.aegon"),
+            ("fileName", "LFM3-1.7B-fitq.aegon", "-<tier>.aegon"),
+            ("fileName", "LFM3-1.7B-M.aegon", "-<tier>.aegon"),
+            ("fileName", "LFM3-1.7B-it-S.aegon", "must not contain -it-, -q4-, or -fitq-"),
+            ("fileName", "LFM3-1.7B-fitq-S.aegon", "must not contain -it-, -q4-, or -fitq-"),
             ("drafter", None, "must be an object"),
         )
         for field, value, expected in cases:
@@ -106,7 +149,7 @@ class Schema(CatalogTest):
             (good.replace("huggingface.co", "huggingface.co:"), "must not name a port"),
             (good.replace("huggingface.co", "huggingface.co:x"), "not a valid URL"),
             (good.replace("huggingface.co", "example.com"), "must be https://huggingface.co/"),
-            (good.replace("LFM3-1.7B-aegon", "MiniCPM5-2B-aegon"), "must be https://huggingface.co/"),
+            (good.replace("LFM3-1.7B-S-aegon", "MiniCPM5-2B-S-aegon"), "must be https://huggingface.co/"),
             (good + "?download=1", "must be https://huggingface.co/"),
         )
         for url, expected in cases:
@@ -166,6 +209,8 @@ class PublishScript(CatalogTest):
             ("lfm3-1.7b", "isMoE", True),
             ("granite-4.2-8b", "vulkanOnly", False),
             ("granite-4.2-8b", "isMoE", True),
+            ("qwen4-35b-a3b", "isMoE", False),
+            ("nemotron-dory2.0-4b", "name", "Dory2"),
         )
         for model_id, field, value in cases:
             with self.subTest(model=model_id, field=field):
@@ -179,17 +224,17 @@ class PublishScript(CatalogTest):
 
     def test_model_sets_must_match(self):
         self.data["models"].pop()
-        self.assertProblem("missing granite-4.2-8b")
+        self.assertProblem("missing qwen4-35b-a3b")
         self.data = copy.deepcopy(CATALOG)
         find(self.data, "lfm3-1.7b")["id"] = "lfm3-2b"
         self.assertProblem("lfm3-2b is not in scripts/publish-hf.py")
 
     def test_renamed_published_file(self):
         specs = REAL(gen.PUBLISH_SPECS)
-        old = 'files={"q4": "LFM3-1.7B-q4.aegon"}'
+        old = 'files={"q4": "LFM3-1.7B-S.aegon"}'
         self.assertIn(old, specs)
         self.assertProblem(
-            "lfm3-1.7b files is", {gen.PUBLISH_SPECS: specs.replace(old, 'files={"q4": "LFM3-q4.aegon"}')}
+            "lfm3-1.7b files is", {gen.PUBLISH_SPECS: specs.replace(old, 'files={"q4": "LFM3-S.aegon"}')}
         )
 
     def test_arch_ids_overlay_ignores_cached_modules(self):
@@ -240,6 +285,17 @@ class GeneratedFiles(CatalogTest):
                 text = REAL(path).replace("tier: 'S'", "tier: 'M'", 1)
                 found = policy.CHECKS["catalog"](policy.Repo(policy.ROOT, {path: text.encode()}))
                 self.assertEqual(found, [f"{path}: out of date. Run ./scripts/gen_catalog.py"])
+
+    def test_uniform_tier_naming_accepts_all_tiers_and_rejects_legacy_suffixes(self):
+        for tier, model_id in (("S", "lfm3-1.7b"), ("M", "qwen4-35b-a3b-m"), ("L", "qwen4-35b-a3b")):
+            model = find(self.data, model_id)
+            self.assertTrue(model["repo"].endswith(f"-{tier}-aegon"))
+            self.assertTrue(model["fileName"].endswith(f"-{tier}.aegon"))
+        self.assertEqual(self.problems(), [])
+        qwen4 = find(self.data, "qwen4-35b-a3b")
+        qwen4["fileName"] = "Qwen4-35B-A3B-fitq.aegon"
+        qwen4["url"] = f"https://huggingface.co/{qwen4['repo']}/resolve/main/{qwen4['fileName']}"
+        self.assertProblem("-<tier>.aegon")
 
 
 class CommandLine(CatalogTest):

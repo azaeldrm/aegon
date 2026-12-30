@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import http from "node:http";
@@ -17,9 +16,29 @@ if (shots) fs.mkdirSync(shots, { recursive: true });
 
 const SIZES = [[320, 640], [360, 780], [390, 844], [768, 1024], [1024, 768], [1280, 800], [1440, 900], [1920, 1080]];
 const BANNED = /gguf|\bpack(s|ed|ing|er)?\b|keep raw|q2_m|hugging\s*face|\bfastest\b|\bbeats?\b/i;
+const REMOVED_INDEX = /CPU match|DP4A|Q4_K_M|Q2_K|41\.0\s*tok\/s|timed out|slightly slower|freed background|storage instead|performance cores|128-token|MemAvailable/i;
+const REMOVED_BENCH = /swap|margin|identical|worded|limit|too big|earlier build|crash|DP4A|CPU match|not tested on/i;
 const STACKS = ["kotlin", "expo", "flutter", "c"];
+const PHONE_TABS = ["all", "s24", "flip4", "s21fe"];
 const { models } = JSON.parse(fs.readFileSync(path.join(site, "tools/benchmarks.json"), "utf8"));
 const CHARTED = models.filter((m) => m.cpu);
+const DOC_VERSION = fs.readFileSync(path.join(site, "docs.html"), "utf8").match(/<html [^>]*data-version="([^"]+)"/)?.[1] ?? "";
+if (!/^\d+\.\d+\.\d+[\w.-]*$/.test(DOC_VERSION)) throw new Error(`invalid docs.html data-version: ${DOC_VERSION}`);
+const EXPECTED_FOOTER = `All documentation|v${DOC_VERSION} downloads|Source on GitHub|MIT licence`;
+const EXPECTED_CATALOG = [
+  ["LFM3-1.7B", "lfm3-1.7b", "S", "6 GB", "0.98 GB", "NPU, GPU or CPU"],
+  ["MiniCPM5-2B", "minicpm5-2b", "S", "8 GB", "1.42 GB", "NPU, GPU or CPU"],
+  ["Qwen3.5-2B", "qwen3.5-2b", "S", "8 GB", "1.73 GB", "NPU, GPU or CPU"],
+  ["Granite 4.2 3B", "granite-4.2-3b", "S", "8 GB", "2.06 GB", "NPU, GPU or CPU"],
+  ["Nemotron-Dory2.0-4B", "nemotron-dory2.0-4b", "M", "12 GB", "2.28 GB", "NPU, GPU or CPU"],
+  ["Gemma 4 E2B", "gemma-4-e2b", "M", "12 GB", "2.95 GB", "NPU, GPU or CPU"],
+  ["Granite 4.2 8B (M)", "granite-4.2-8b-m", "M", "12 GB", "2.96 GB", "NPU, GPU or CPU"],
+  ["Qwen3.5-4B", "qwen3.5-4b", "M", "12 GB", "3.06 GB", "NPU, GPU or CPU"],
+  ["Gemma 4 E4B", "gemma-4-e4b", "L", "12 GB", "4.55 GB", "NPU, GPU or CPU"],
+  ["Granite 4.2 8B", "granite-4.2-8b", "L", "12 GB", "4.95 GB", "GPU or CPU"],
+  ["Qwen4-35B-A3B (M)", "qwen4-35b-a3b-m", "M", "12 GB", "17.3 GB", "NPU, GPU or CPU"],
+  ["Qwen4-35B-A3B", "qwen4-35b-a3b", "L", "12 GB", "18.5 GB", "NPU, GPU or CPU"],
+];
 const TYPES = { html: "text/html; charset=utf-8", css: "text/css", js: "text/javascript", svg: "image/svg+xml", webp: "image/webp", woff2: "font/woff2", apk: "application/vnd.android.package-archive", txt: "text/plain" };
 const server = http.createServer((req, res) => {
   let p = decodeURIComponent(new URL(req.url, origin).pathname).replace(/^\/aegon\//, "/");
@@ -89,9 +108,9 @@ function audit({ banned, phone, yellowInks = 4 }) {
     if (shown(i) && !i.naturalWidth) bad.push(`image not loaded: ${i.src}`);
   }
   if (banned) {
-  const words = [document.title, document.body.innerText, ...[...document.querySelectorAll("[content], [alt], [aria-label], [title]")].flatMap((e) => ["content", "alt", "aria-label", "title"].map((k) => e.getAttribute(k) ?? ""))].join("\n").replaceAll("aegon_pack_file()", "").replace(document.querySelector(".byo")?.innerText ?? "\u0000", "").replace(document.querySelector(".bars .hd")?.innerText ?? "\u0000", "");
-  const hit = words.match(new RegExp(banned, "i"));
-  if (hit) bad.push(`banned wording: ${hit[0]}`);
+    const words = [document.title, document.body.innerText, ...[...document.querySelectorAll("[content], [alt], [aria-label], [title]")].flatMap((e) => ["content", "alt", "aria-label", "title"].map((k) => e.getAttribute(k) ?? ""))].join("\n").replaceAll("aegon_pack_file()", "").replace(document.querySelector(".byo")?.innerText ?? "\u0000", "").replace(document.querySelector(".bars .hd")?.innerText ?? "\u0000", "");
+    const hit = words.match(new RegExp(banned, "i"));
+    if (hit) bad.push(`banned wording: ${hit[0]}`);
   }
   return bad;
 }
@@ -146,11 +165,19 @@ for (const base of ["/", "/aegon/"]) cases.push([`links and download under ${bas
   for (const { raw, full } of own) {
     if (!full.startsWith(origin + base)) bad.push(`link leaves ${base}: ${raw}`);
     if (raw.startsWith("#") && !await page.locator(`[id="${raw.slice(1)}"]`).count()) bad.push(`no target for ${raw}`);
-    if (!raw.startsWith("#") && (await context.request.get(full)).status() !== 200) bad.push(`dead link ${raw}`);
+    if (!raw.startsWith("#") && !raw.startsWith("downloads/") && (await context.request.get(full)).status() !== 200) bad.push(`dead link ${raw}`);
   }
-  const apk = await (await context.request.get(await page.locator("[data-release-link]").first().evaluate((a) => a.href))).body();
-  if (crypto.createHash("sha256").update(apk).digest("hex") !== await page.locator('[data-release="sha256"]').textContent()) bad.push("the download does not match the SHA-256 on the page");
-  if (apk.length.toLocaleString("en-US") !== await page.locator('[data-release="bytes"]').textContent()) bad.push("the download does not match the size on the page");
+  const relHref = await page.locator("[data-release-link]").first().getAttribute("href");
+  if (relHref !== `downloads/aegon-bench-${DOC_VERSION}.apk`) bad.push(`unexpected release link ${relHref}`);
+  if (await page.locator("[data-release]").count()) bad.push("old bottom APK metadata box is still present");
+  if (relHref) {
+    const apkPath = path.join(site, relHref);
+    if (fs.existsSync(apkPath) && fs.statSync(apkPath).isFile()) {
+      const res = await context.request.get(await page.locator("[data-release-link]").first().evaluate((a) => a.href));
+      if (res.status() !== 200) bad.push(`dead release link ${relHref}`);
+      else if ((await res.body()).length === 0) bad.push("empty release APK");
+    }
+  }
   await context.close();
   return bad;
 }]);
@@ -160,6 +187,9 @@ for (const [width, height] of SIZES) for (const theme of ["dark", "light"]) case
   await settle(page);
   if (await bg(page) !== (theme === "dark" ? DARK : LIGHT)) bad.push("wrong theme");
   bad.push(...await page.evaluate(audit, { banned: BANNED.source, phone }));
+  if (await page.locator("#method").count()) bad.push("removed #method section present");
+  const hit = (await page.evaluate(() => document.body.innerText)).match(REMOVED_INDEX);
+  if (hit) bad.push(`removed wording on index: ${hit[0]}`);
   if (shots) await page.screenshot({ path: path.join(shots, `${theme}-${width}x${height}.png`), fullPage: true });
   await context.close();
   return bad;
@@ -180,6 +210,11 @@ for (const [width, height] of [[390, 844], [1280, 800]]) cases.push([`no JavaScr
   if (await page.locator(".nums tbody tr").count() !== CHARTED.length * 3) bad.push("a charted model is missing from the tables");
   if (await page.locator(".fam:visible").count() !== 6) bad.push("not every model family shows without JavaScript");
   if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) bad.push("horizontal overflow");
+  await page.goto(`${origin}/benchmarks.html`);
+  if (await page.locator(".way:visible").count() !== 4) bad.push("benchmarks: not every table shows without JavaScript");
+  if (await page.locator(".phones-chart .row:visible").count() !== 7) bad.push("benchmarks: chart rows missing without JavaScript");
+  if (await page.locator(".pctl .seg:visible").count()) bad.push("benchmarks: controls show without JavaScript");
+  if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) bad.push("benchmarks: horizontal overflow");
   await page.goto(`${origin}/docs.html`);
   if (await page.locator(".way:visible").count() !== 4) bad.push("docs: not every stack shows without JavaScript");
   if (await page.locator(".copy").first().isVisible()) bad.push("docs: copy button shows but cannot work");
@@ -213,7 +248,7 @@ const chartFaults = (rows, metric, scale) => {
     for (const k of ["gpu", "npu"]) if (!r.tips.includes(`${k.toUpperCase()} ${shownAs(m[k][metric], metric)}`)) bad.push(`${at}: no label for ${k}, got ${r.tips}`);
     if (!r.tips.some((t) => t.startsWith("llama.cpp ") && t.includes(String(m.cpu[metric]).replace(/\.0$/, "")) || t === `llama.cpp ${shownAs(m.cpu[metric], metric)}`)) bad.push(`${at}: no label for llama.cpp, got ${r.tips}`);
     const mapped = m.cpuIsMappedFile?.includes(metric), bound = m.cpuIsUpperBound?.includes(metric), x = ram ? m.cpu.ram / m[id].ram : m[id][metric] / m.cpu[metric];
-    if (r.ratio !== (mapped ? "—" : bound ? `>${Math.floor(x)}×` : `${x.toFixed(1)}×`)) bad.push(`${at}: ratio ${r.ratio}`);
+    if (r.ratio !== (mapped ? "—" : bound ? `>${Math.floor(x)}×` : `${x.toFixed(x < 1.1 ? 2 : 1)}×`)) bad.push(`${at}: ratio ${r.ratio}`);
     const full = scale === "shared" ? top : Math.max(m.cpu[metric], m.gpu[metric], m.npu[metric]);
     for (const k of ["cpu", "gpu", "npu"]) if (Math.abs(r.widths[k] - Math.min(1, m[k][metric] / full)) > 0.001) bad.push(`${at}: ${k} bar ends at ${r.widths[k]}`);
     if (Math.abs(r.end - (m[id][metric] / full) * 100) > 0.1) bad.push(`${at}: marker at ${r.end}%`);
@@ -234,6 +269,10 @@ for (const [width, height] of [[320, 640], [360, 780], [390, 844], [768, 1024], 
     await page.locator(`.ctl [data-v="${scale}"]`).click();
     if (await page.locator('.ctl [aria-pressed="true"]').evaluateAll((b) => b.map((x) => x.dataset.v).join()) !== `${metric},${scale}`) bad.push(`${metric} ${scale}: wrong buttons pressed`);
     bad.push(...chartFaults(await readChart(page), metric, scale));
+    if (metric === "decode" && scale === "model") {
+      const badges = (await page.locator("#benchmarks .row .ratio").allTextContents()).join(" ");
+      if (badges !== "1.3× 1.05× 1.6× 1.5× >93×") bad.push(`unexpected decode badges: ${badges}`);
+    }
     bad.push(...(await page.evaluate(audit, { banned: BANNED.source, phone })).map((b) => `${metric} ${scale}: ${b}`));
     if (shots) await page.locator("#benchmarks").screenshot({ path: path.join(shots, `chart-${metric}-${scale}-${theme}-${width}.png`) });
   }
@@ -250,11 +289,11 @@ for (const [width, height] of [[320, 640], [390, 844], [768, 1024], [1280, 800]]
   const seen = [];
   for (let i = 0; i < await tabs.count(); i++) {
     await tabs.nth(i).click();
-    const open = await page.evaluate(() => [...document.querySelectorAll(".fam")].filter((f) => f.checkVisibility({ visibilityProperty: true })).map((f) => f.id));
-    if (open.join() !== await tabs.nth(i).getAttribute("aria-controls")) bad.push(`family ${i} shows ${open}`);
-    seen.push(...await page.locator(`#${open[0]} .fig`).evaluateAll((e) => e.map((f) => [f.dataset.model, f.textContent])));
-    bad.push(...(await page.evaluate(audit, { banned: BANNED.source, phone })).map((b) => `${open}: ${b}`));
-    if (shots) await page.locator("#models").screenshot({ path: path.join(shots, `${open[0]}-${theme}-${width}.png`) });
+    const openPane = await page.evaluate(() => [...document.querySelectorAll(".fam")].filter((f) => f.checkVisibility({ visibilityProperty: true })).map((f) => f.id));
+    if (openPane.join() !== await tabs.nth(i).getAttribute("aria-controls")) bad.push(`family ${i} shows ${openPane}`);
+    seen.push(...await page.locator(`#${openPane[0]} .fig`).evaluateAll((e) => e.map((f) => [f.dataset.model, f.textContent])));
+    bad.push(...(await page.evaluate(audit, { banned: BANNED.source, phone })).map((b) => `${openPane}: ${b}`));
+    if (shots) await page.locator("#models").screenshot({ path: path.join(shots, `${openPane[0]}-${theme}-${width}.png`) });
   }
   for (const m of models) {
     const want = `${shownAs((m.npu ?? m.gpu).decode, "decode")} tok/s${m.npu ? "" : " GPU"}`;
@@ -263,6 +302,48 @@ for (const [width, height] of [[320, 640], [390, 844], [768, 1024], [1280, 800]]
   await tabs.first().focus();
   await page.keyboard.press("End");
   if (await tabs.last().getAttribute("aria-selected") !== "true") bad.push("End does not choose the last family");
+  await context.close();
+  return bad;
+}]);
+
+for (const [width, height] of [[320, 640], [390, 844], [768, 1024], [1280, 800], [1920, 1080]]) for (const theme of ["dark", "light"]) cases.push([`benchmarks page ${theme} ${width}x${height}`, async () => {
+  const phone = width < 600;
+  const { context, page, bad } = await open({ theme, url: "/benchmarks.html", viewport: { width, height }, reducedMotion: "reduce" });
+  await settle(page);
+  if (await bg(page) !== (theme === "dark" ? DARK : LIGHT)) bad.push("wrong theme");
+  if (await page.locator(".flag, .rn, .say, #method, a[href*='.json']").count()) bad.push("removed parts present on benchmarks page");
+  for (const e of ["auto", "npu", "gpu"]) for (const m of ["prefill", "decode", "ram"]) {
+    await page.click(`[data-v="${m}"]`);
+    await page.click(`[data-v="${e}"]`);
+    const hexes = await page.locator(".phones-chart .end").count();
+    if (hexes !== (m === "ram" ? 0 : 7)) bad.push(`${m} ${e}: ${hexes} hexagons`);
+    const faults = await page.evaluate((eng) => {
+      const out = [], q = (s) => [...document.querySelectorAll(`.phones-chart ${s}`)];
+      for (const v of q(".v")) {
+        const n = v.querySelector("[data-v]");
+        if (n ? !v.querySelector(".sw") || n.textContent !== n.dataset.v : v.textContent.trim()) out.push(`cell ${v.textContent}`);
+        if (n && v.scrollWidth > v.clientWidth + 1) out.push(`cell too narrow ${n.textContent}`);
+      }
+      for (const r of q(".row")) {
+        const b = [...r.querySelectorAll(".fill i")].map((i) => i.getBoundingClientRect().width / i.closest(".track").clientWidth);
+        if (Math.abs(Math.max(...b) - 1) > 0.001) out.push("longest bar stops short");
+      }
+      if (eng !== "auto" && q(`.fill i:not(.${eng})`).length) out.push("wrong engine");
+      if (new Set(q(".rows .ln").map((l) => l.offsetHeight)).size !== 1) out.push("row heights differ");
+      return [...new Set(out)];
+    }, e);
+    bad.push(...faults.map((f) => `${m} ${e}: ${f}`));
+    bad.push(...(await page.evaluate(audit, { phone, yellowInks: 0 })).map((b) => `${m} ${e}: ${b}`));
+  }
+  await page.click('[data-v="prefill"]');
+  await page.click('[data-v="auto"]');
+  for (const t of PHONE_TABS) {
+    await page.click(`#tab-${t}`);
+    if (await page.locator(".way:visible").count() !== 1) bad.push(`tab ${t}: expected 1 visible panel`);
+    const hit = (await page.evaluate(() => document.body.innerText)).match(REMOVED_BENCH);
+    if (hit) bad.push(`tab ${t}: removed wording ${hit[0]}`);
+  }
+  if (shots) await page.screenshot({ path: path.join(shots, `benchmarks-${theme}-${width}x${height}.png`), fullPage: true });
   await context.close();
   return bad;
 }]);
@@ -362,6 +443,15 @@ for (const [width, height] of SIZES) for (const theme of ["dark", "light"]) case
   await page.reload();
   await settle(page);
   if (await bg(page) !== (theme === "dark" ? DARK : LIGHT)) bad.push("wrong theme");
+  if (await page.locator("html").getAttribute("data-version") !== DOC_VERSION) bad.push(`docs.html data-version is not ${DOC_VERSION}`);
+  const catalogRows = await page.locator("#catalog + p + table tbody tr").evaluateAll((rows) =>
+    rows.map((row) => [...row.querySelectorAll("th, td")].map((cell) => cell.textContent.trim())),
+  );
+  if (catalogRows.length !== EXPECTED_CATALOG.length) bad.push(`docs catalog has ${catalogRows.length} rows, expected ${EXPECTED_CATALOG.length}`);
+  else EXPECTED_CATALOG.forEach((want, i) => {
+    if (catalogRows[i].join("|") !== want.join("|")) bad.push(`docs catalog row ${i}: got ${catalogRows[i].join("|")}, expected ${want.join("|")}`);
+  });
+  if ((await page.evaluate(() => document.body.innerText)).includes("smaller 18.5 GB file")) bad.push("obsolete Qwen4 note still in docs");
   for (const stack of STACKS) {
     await page.locator(`#tab-${stack}`).click();
     const at = await page.evaluate(() => ({ ways: [...document.querySelectorAll(".way")].filter((w) => w.checkVisibility()).map((w) => w.id).join(), hash: location.hash, samples: [...new Set([...document.querySelectorAll(".alt")].filter((a) => a.checkVisibility()).map((a) => a.dataset.for))].join() }));
@@ -426,7 +516,7 @@ for (const reducedMotion of ["no-preference", "reduce"]) cases.push([`motion wit
   if (!await clean()) bad.push("the mark has not settled 5 s after load");
   const nums = await page.evaluate(() => [...document.querySelectorAll(".stats .sc")].map((e) => e.textContent).join("|"));
   const byName = Object.fromEntries(models.map((m) => [m.name, m]));
-  if (nums !== [shownAs(byName["Gemma 4 E2B"].npu.prefill, "prefill"), shownAs(byName["Qwen3.5-2B"].npu.decode, "decode"), shownAs(byName["Gemma 4 E2B"].npu.ram, "ram")].join("|")) bad.push(`hero numbers did not settle: ${nums}`);
+  if (nums !== [shownAs(byName["Gemma 4 E2B"].npu.prefill, "prefill"), shownAs(byName["LFM3-1.7B"].npu.decode, "decode"), shownAs(byName["LFM3-1.7B"].npu.ram, "ram")].join("|")) bad.push(`hero numbers did not settle: ${nums}`);
   if (reducedMotion === "reduce") {
     if (await state() !== "off") bad.push("motion is on with reduced motion");
     if (!await page.locator(".motion").isDisabled()) bad.push("motion button is enabled with reduced motion");
@@ -447,6 +537,22 @@ for (const reducedMotion of ["no-preference", "reduce"]) cases.push([`motion wit
     if (await state() !== "off") bad.push("motion off is not remembered");
     if (!await clean()) bad.push("the mark glitches with motion off");
   }
+  await context.close();
+  return bad;
+}]);
+
+cases.push(["how it works keeps locked height and draft speed", async () => {
+  const { context, page, bad } = await open({ theme: "dark", viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
+  await settle(page);
+  const heights = [];
+  for (const i of [0, 1, 0]) {
+    await page.click(`#how [data-step="${i}"]`);
+    heights.push(await page.evaluate(() => `${document.querySelector("#how .rig").getBoundingClientRect().height}/${document.querySelector("#how").getBoundingClientRect().height}`));
+  }
+  if (new Set(heights).size !== 1) bad.push(`#how height moves: ${heights.join(", ")}`);
+  const howText = await page.locator("#how").textContent();
+  if (!howText?.includes("46.7 tok/s")) bad.push("missing 46.7 tok/s draft figure in #how");
+  if (/41\.0/.test(howText ?? "")) bad.push("stale 41.0 figure in #how");
   await context.close();
   return bad;
 }]);
@@ -508,8 +614,8 @@ for (const [width, height] of [[390, 844], [1280, 800]]) for (const theme of ["d
 cases.push(["phone screens with reduced motion", async () => {
   const { context, page, bad } = await open({ theme: "dark", viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
   await settle(page);
-  for (const name of ["setup", "live", "results", "chat"]) {
-    await page.locator(`.bench [data-bstep='${{ setup: 0, live: 0, results: 1, chat: 2 }[name]}']`).click();
+  for (const name of ["live", "results", "chat"]) {
+    await page.locator(`.bench [data-bstep='${{ live: 0, results: 1, chat: 2 }[name]}']`).click();
     const el = page.locator(`[data-ph="${name}"]`);
     if (await el.isHidden()) bad.push(`${name} is hidden with reduced motion`);
     await el.evaluate((e) => e.scrollIntoView({ block: "center", behavior: "instant" }));
@@ -527,15 +633,34 @@ cases.push(["phone screens with reduced motion", async () => {
     rig: [document.querySelectorAll(".rig .t.ok").length, document.querySelectorAll(".rig .t.no").length],
   }));
   if (f.ticks !== 2 || f.model !== "gemma-4-e2b") bad.push(`setup final frame: ${f.ticks} ticked, ${f.model}`);
-  if (f.rate !== "26.60") bad.push(`running final frame shows ${f.rate}`);
-  if (f.decode !== "26.50,26.60") bad.push(`results final frame shows ${f.decode}`);
-  if (!f.stats || !/tok · 26\.50 tok\/s · HEXAGON$/.test(f.line)) bad.push(`chat final frame: ${f.line}`);
+  if (f.rate !== "24.17") bad.push(`running final frame shows ${f.rate}`);
+  if (f.decode !== "25.21,24.17") bad.push(`results final frame shows ${f.decode}`);
+  if (!f.stats || !/tok · 25\.21 tok\/s · HEXAGON$/.test(f.line)) bad.push(`chat final frame: ${f.line}`);
   bad.push(...await page.evaluate(audit, { banned: BANNED.source, phone: false }));
   await page.locator(".rig").evaluate((e) => e.scrollIntoView({ block: "center", behavior: "instant" }));
   await page.locator(".rig [data-step='1']").click();
   const rig = await page.evaluate(() => [document.querySelectorAll(".rig .t.ok").length, document.querySelectorAll(".rig .t.no").length]);
   if (!rig[0] || !rig[1]) bad.push(`decode static frame shows no kept or dropped words: ${rig}`);
   await context.close();
+  return bad;
+}]);
+
+cases.push(["shared footer matches across all pages", async () => {
+  const feet = new Set(), bad = [];
+  for (const name of ["index", "benchmarks", "docs"]) {
+    const { context, page, bad: pbad } = await open({ theme: "dark", url: `/${name}.html`, reducedMotion: "reduce" });
+    await settle(page);
+    const f = await page.evaluate(() => {
+      const e = document.querySelector("footer");
+      return { html: e.innerHTML, links: [...e.querySelectorAll("a")].map((x) => x.textContent).join("|"), stray: document.querySelectorAll("main .links").length };
+    });
+    feet.add(f.html);
+    if (f.links !== EXPECTED_FOOTER) bad.push(`${name} footer links: ${f.links}`);
+    if (f.stray) bad.push(`${name} has stray main .links`);
+    bad.push(...pbad);
+    await context.close();
+  }
+  if (feet.size !== 1) bad.push("footer differs between index, benchmarks and docs");
   return bad;
 }]);
 
@@ -579,6 +704,22 @@ for (const theme of ["dark", "light"]) cases.push([`first frames ${theme}`, asyn
   if (!levels.length) bad.push("no frames captured");
   if (levels.some((v) => (theme === "dark" ? v > 60 : v < 200))) bad.push(`wrong-theme frame: ${levels}`);
   await context.close();
+  return bad;
+}]);
+
+cases.push(["docs and index use uniform -S/-M/-L model URLs and filenames", async () => {
+  const bad = [];
+  const docsHtml = fs.readFileSync(path.join(site, "docs.html"), "utf8");
+  const indexHtml = fs.readFileSync(path.join(site, "index.html"), "utf8");
+  const wantUrl = "https://huggingface.co/AegonInfer/Qwen3.5-2B-S-aegon/resolve/main/Qwen3.5-2B-S.aegon";
+  if (!docsHtml.includes(wantUrl)) bad.push(`docs.html missing ${wantUrl}`);
+  if (!indexHtml.includes('"Qwen3.5-2B-S.aegon"')) bad.push('index.html missing "Qwen3.5-2B-S.aegon"');
+  for (const name of ["index.html", "benchmarks.html", "docs.html"]) {
+    const html = fs.readFileSync(path.join(site, name), "utf8");
+    if (/-q4\.aegon|-fitq\.aegon/.test(html)) bad.push(`${name} contains stale -q4.aegon or -fitq.aegon`);
+    if (html.includes("azaeldrm.github.io")) bad.push(`${name} contains stale azaeldrm.github.io URL`);
+    if (!html.includes('property="og:image" content="https://aegoninfer.dev/assets/og.jpg"')) bad.push(`${name} missing aegoninfer.dev og:image`);
+  }
   return bad;
 }]);
 

@@ -350,6 +350,9 @@ object ModelCatalog {
     val trimmed = fileNameOrShortName.trim()
     if (trimmed.isEmpty()) return false
     byFileName(trimmed, catalog)?.let { return it.vulkanOnly }
+    if (catalog === presets && CatalogData.GRANITE_4_2_8B_M.file.name.equals(trimmed, ignoreCase = true)) {
+      return CatalogData.GRANITE_4_2_8B_M.vulkanOnly
+    }
     val normalizedShort = if (trimmed.lowercase(Locale.US).endsWith(ModelFormat.AEGON.extension)) {
       ModelNaming.shortNameForFile(trimmed)
     } else {

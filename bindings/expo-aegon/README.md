@@ -1,6 +1,6 @@
 # expo-aegon
 
-Standalone Android / Expo native module bridge for the **Aegon** on-device LLM inference engine (Qualcomm Hexagon v75 NPU + Adreno/Mali Vulkan Compute + CPU — zero proprietary vendor SDKs).
+Standalone Android / Expo native module bridge for the **Aegon** on-device LLM inference engine (Qualcomm Hexagon v68/v69/v73/v75 NPU + Adreno/Mali Vulkan Compute + CPU — zero proprietary vendor SDKs).
 
 ## Quick Install (Prebuilt Release Tarball)
 

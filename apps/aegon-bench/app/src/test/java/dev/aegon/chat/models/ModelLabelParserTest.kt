@@ -81,4 +81,37 @@ class ModelLabelParserTest {
     assertEquals(ChatTemplateFamily.GRANITE4, granite8b.templateFamily)
     assertEquals("granite-4.2-8b", ModelNaming.shortName(granite8b.familyLabel))
   }
+
+  @Test
+  fun parsesUniformTieredAegonFilenames() {
+    val lfm = ModelLabelParser.parse("LFM3-1.7B-S.aegon")
+    assertEquals("LFM3-1.7B", lfm.familyLabel)
+    assertEquals("q4", lfm.quantTag)
+    assertEquals(ChatTemplateFamily.LFM3, lfm.templateFamily)
+
+    val gemmaM = ModelLabelParser.parse("Gemma-4-E2B-M.aegon")
+    assertEquals("Gemma 4 E2B", gemmaM.familyLabel)
+    assertEquals("q4", gemmaM.quantTag)
+    assertEquals(ChatTemplateFamily.GEMMA4, gemmaM.templateFamily)
+
+    val graniteM = ModelLabelParser.parse("Granite-4.2-8B-M.aegon")
+    assertEquals("Granite 4.2 8B", graniteM.familyLabel)
+    assertEquals("M", graniteM.quantTag)
+    assertEquals(ChatTemplateFamily.GRANITE4, graniteM.templateFamily)
+
+    val graniteL = ModelLabelParser.parse("Granite-4.2-8B-L.aegon")
+    assertEquals("Granite 4.2 8B", graniteL.familyLabel)
+    assertEquals("q4", graniteL.quantTag)
+    assertEquals(ChatTemplateFamily.GRANITE4, graniteL.templateFamily)
+
+    val qwen4M = ModelLabelParser.parse("Qwen4-35B-A3B-M.aegon")
+    assertEquals("Qwen4-35B-A3B", qwen4M.familyLabel)
+    assertEquals("M", qwen4M.quantTag)
+    assertEquals(ChatTemplateFamily.QWEN4, qwen4M.templateFamily)
+
+    val dory2 = ModelLabelParser.parse("Nemotron-Dory2.0-4B-M.aegon")
+    assertEquals("Nemotron-Dory2.0-4B", dory2.familyLabel)
+    assertEquals("M", dory2.quantTag)
+    assertEquals(ChatTemplateFamily.DORY2, dory2.templateFamily)
+  }
 }

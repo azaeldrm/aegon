@@ -3,74 +3,169 @@
     {
       "name": "Qwen3.5-2B",
       "family": "qwen",
-      "npu": { "prefill": 513.8, "decode": 35.5, "ram": 1.05 },
-      "gpu": { "prefill": 236.6, "decode": 35.0, "ram": 1.41 },
-      "cpu": { "prefill": 146.1, "decode": 28.8, "ram": 2.53 }
+      "npu": {
+        "prefill": 470.63,
+        "decode": 35.76,
+        "ram": 1.06
+      },
+      "gpu": {
+        "prefill": 197.57,
+        "decode": 37.64,
+        "ram": 1.4
+      },
+      "cpu": {
+        "prefill": 146.1,
+        "decode": 28.8,
+        "ram": 2.53
+      }
     },
     {
       "name": "Gemma 4 E2B",
       "family": "gemma",
-      "npu": { "prefill": 1067.5, "decode": 26.5, "ram": 1.31 },
-      "gpu": { "prefill": 684.4, "decode": 26.6, "ram": 2.48 },
-      "cpu": { "prefill": 221.6, "decode": 24.1, "ram": 4.31 }
+      "npu": {
+        "prefill": 1054.67,
+        "decode": 25.21,
+        "ram": 1.28
+      },
+      "gpu": {
+        "prefill": 611.84,
+        "decode": 24.17,
+        "ram": 2.5
+      },
+      "cpu": {
+        "prefill": 221.6,
+        "decode": 24.1,
+        "ram": 4.31
+      }
     },
     {
       "name": "Qwen3.5-4B",
       "family": "qwen",
-      "npu": { "prefill": 190.3, "decode": 16.4, "ram": 2.28 },
-      "gpu": { "prefill": 99.9, "decode": 19.6, "ram": 2.76 },
-      "cpu": { "prefill": 50.4, "decode": 11.6, "ram": 5.31 }
+      "npu": {
+        "prefill": 188.38,
+        "decode": 16.62,
+        "ram": 2.38
+      },
+      "gpu": {
+        "prefill": 87.57,
+        "decode": 18.92,
+        "ram": 2.78
+      },
+      "cpu": {
+        "prefill": 50.4,
+        "decode": 11.6,
+        "ram": 5.31
+      }
     },
     {
       "name": "Gemma 4 E4B",
       "family": "gemma",
-      "npu": { "prefill": 375.2, "decode": 14.2, "ram": 2.54 },
-      "gpu": { "prefill": 223.1, "decode": 16.7, "ram": 4.97 },
-      "cpu": { "prefill": 57.7, "decode": 10.5, "ram": 6.52 }
+      "npu": {
+        "prefill": 366.23,
+        "decode": 13.77,
+        "ram": 2.54
+      },
+      "gpu": {
+        "prefill": 206.97,
+        "decode": 15.95,
+        "ram": 4.99
+      },
+      "cpu": {
+        "prefill": 57.7,
+        "decode": 10.5,
+        "ram": 6.52
+      }
     },
     {
       "name": "Qwen4-35B-A3B",
       "family": "qwen",
-      "npu": { "prefill": 12.79, "decode": 15.0, "ram": 5.51 },
-      "gpu": { "prefill": 6.44, "decode": 5.77, "ram": 6.79 },
-      "cpu": { "prefill": 7.0, "decode": 0.16, "ram": 25.9 },
+      "npu": {
+        "prefill": 12.79,
+        "decode": 15,
+        "ram": 5.51
+      },
+      "gpu": {
+        "prefill": 6.44,
+        "decode": 5.77,
+        "ram": 6.79
+      },
+      "cpu": {
+        "prefill": 7,
+        "decode": 0.16,
+        "ram": 25.9
+      },
       "kind": "Mixture of experts",
-      "cpuIsUpperBound": ["decode"],
-      "cpuIsMappedFile": ["ram"],
-      "note": {
-        "prefill": "Aegon’s GPU is slightly slower than llama.cpp here. llama.cpp read a 128-token prompt and Aegon read 573 tokens.",
-        "decode": "llama.cpp’s CPU run timed out before it wrote 16 tokens, and its Vulkan backend rebooted the phone.",
-        "ram": "llama.cpp maps its 25.9 GiB file from storage instead of loading it, so that figure is not RAM used. Android also freed background memory during the NPU run. Counting that, the NPU used 5.70 GiB, still the lowest."
-      }
+      "cpuIsUpperBound": [
+        "decode"
+      ],
+      "cpuIsMappedFile": [
+        "ram"
+      ]
     },
     {
       "name": "LFM3-1.7B",
       "family": "lfm",
-      "npu": { "prefill": 609.7, "decode": 39.6, "ram": 1.01 },
-      "gpu": { "prefill": 372.3, "decode": 40.9, "ram": 1.16 }
+      "npu": {
+        "prefill": 639.23,
+        "decode": 40.4,
+        "ram": 0.96
+      },
+      "gpu": {
+        "prefill": 340.22,
+        "decode": 40.13,
+        "ram": 1.17
+      }
     },
     {
       "name": "MiniCPM5-2B",
       "family": "minicpm",
-      "npu": { "prefill": 396.5, "decode": 27.5, "ram": 1.25 },
-      "gpu": { "prefill": 244.6, "decode": 29.3, "ram": 1.35 }
+      "npu": {
+        "prefill": 421.29,
+        "decode": 27.63,
+        "ram": 1.24
+      },
+      "gpu": {
+        "prefill": 228.48,
+        "decode": 29.36,
+        "ram": 1.35
+      }
     },
     {
       "name": "Granite 4.2 3B",
       "family": "granite",
-      "npu": { "prefill": 256.4, "decode": 18.4, "ram": 2.22 },
-      "gpu": { "prefill": 143.3, "decode": 20.9, "ram": 2.0 }
+      "npu": {
+        "prefill": 264.45,
+        "decode": 18.57,
+        "ram": 1.82
+      },
+      "gpu": {
+        "prefill": 120.99,
+        "decode": 20.64,
+        "ram": 2.03
+      }
     },
     {
       "name": "Nemotron-Dory2.0-4B",
       "family": "nemotron",
-      "npu": { "prefill": 188.7, "decode": 12.7, "ram": 1.99 },
-      "gpu": { "prefill": 109.0, "decode": 16.5, "ram": 2.19 }
+      "npu": {
+        "prefill": 173.57,
+        "decode": 12.66,
+        "ram": 2.06
+      },
+      "gpu": {
+        "prefill": 99.25,
+        "decode": 16.43,
+        "ram": 2.21
+      }
     },
     {
       "name": "Granite 4.2 8B",
       "family": "granite",
-      "gpu": { "prefill": 69, "decode": 8.2, "ram": 4.86 }
+      "gpu": {
+        "prefill": 69,
+        "decode": 8.2,
+        "ram": 4.86
+      }
     }
   ]
 }

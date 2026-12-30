@@ -104,11 +104,20 @@ LFM_1_0 = LicenseSpec(
     ),
 )
 
+OPENMDW_1_1 = LicenseSpec(
+    name="OpenMDW-1.1",
+    hf_id="other",
+    url="https://openmdw.ai/license/1-1/",
+    hf_license_name="openmdw-1.1",
+    hf_license_link="https://openmdw.ai/license/1-1/",
+    notes="See the upstream OpenMDW-1.1 license at https://openmdw.ai/license/1-1/ for complete terms.",
+)
+
 MODEL_REGISTRY: tuple[ModelEntry, ...] = (
     ModelEntry(
         id="lfm3-1.7b",
         wave=1,
-        repo_name="LFM3-1.7B-aegon",
+        repo_name="LFM3-1.7B-S-aegon",
         display_name="LFM3-1.7B",
         upstream_repo="LiquidAI/LFM3-1.7B",
         upstream_revision="f72dfe953f534820b0cbbbff63b003fd2d43ced5",
@@ -127,7 +136,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "DSpark speculative drafter."
         ),
         expected_arch_id=4,
-        files={"q4": "LFM3-1.7B-q4.aegon"},
+        files={"q4": "LFM3-1.7B-S.aegon"},
         drafter=DrafterSpec(
             kind="lfm3_dspark",
             config_relpath="drafter/config.json",
@@ -161,7 +170,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
     ModelEntry(
         id="minicpm5-2b",
         wave=1,
-        repo_name="MiniCPM5-2B-aegon",
+        repo_name="MiniCPM5-2B-S-aegon",
         display_name="MiniCPM5-2B",
         upstream_repo="openbmb/MiniCPM5-2B",
         upstream_revision="d51d4c66ed6602a87bb6db31e61f0517e04cac22",
@@ -179,7 +188,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "intermediate size 6144, vocab 130,560)."
         ),
         expected_arch_id=4,
-        files={"q4": "MiniCPM5-2B-q4.aegon"},
+        files={"q4": "MiniCPM5-2B-S.aegon"},
         drafter=None,
         vision=None,
         backends=("vulkan", "hexagon"),
@@ -200,7 +209,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
     ModelEntry(
         id="granite-4.2-3b",
         wave=1,
-        repo_name="granite-4.2-3b-aegon",
+        repo_name="Granite-4.2-3B-S-aegon",
         display_name="Granite 4.2 3B",
         upstream_repo="ibm-granite/granite-4.2-3b",
         upstream_revision="4e9c275e232f10211ec88644d106a1f6a1b60e06",
@@ -218,7 +227,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "intermediate size 8192, vocab 100,352)."
         ),
         expected_arch_id=4,
-        files={"q4": "granite-4.2-3b-q4.aegon"},
+        files={"q4": "Granite-4.2-3B-S.aegon"},
         drafter=DrafterSpec(
             kind="dflash",
             config_relpath="drafter/config.json",
@@ -243,9 +252,44 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         extra_tags=("granite",),
     ),
     ModelEntry(
+        id="granite-4.2-8b-m",
+        wave=2,
+        repo_name="Granite-4.2-8B-M-aegon",
+        display_name="Granite 4.2 8B (M)",
+        upstream_repo="ibm-granite/granite-4.2-8b",
+        upstream_revision="a7042144125ce5ae64f89610e8289647fc000b9a",
+        weights_source=WeightsSource(
+            kind="bf16_safetensors",
+            repo="ibm-granite/granite-4.2-8b",
+            description="official upstream BF16 safetensors (`ibm-granite/granite-4.2-8b`)",
+            revision="a7042144125ce5ae64f89610e8289647fc000b9a",
+        ),
+        local_hf_dirs=("granite-4.2-8b",),
+        license=APACHE_2_0,
+        has_upstream_license_file=False,
+        arch_blurb=(
+            "40-layer dense GQA + SwiGLU decoder (32 Q / 8 KV heads, hidden size 4096, "
+            "intermediate size 12800, vocab 100,352) packed with 2.5-bit dense FITQ."
+        ),
+        expected_arch_id=4,
+        files={"fitq": "Granite-4.2-8B-M.aegon"},
+        drafter=None,
+        vision=None,
+        backends=("hexagon", "vulkan"),
+        backend_notes=None,
+        benchmark=BenchmarkQuoteSpec(
+            section_kind="scoreboard",
+            section_ref="§0",
+            lookup_key="Granite 4.2 8B (M)",
+            gguf_origin_note=False,
+        ),
+        extra_tags=("granite", "fitq"),
+        in_app_catalog=False,
+    ),
+    ModelEntry(
         id="granite-4.2-8b",
         wave=1,
-        repo_name="granite-4.2-8b-aegon",
+        repo_name="Granite-4.2-8B-L-aegon",
         display_name="Granite 4.2 8B",
         upstream_repo="ibm-granite/granite-4.2-8b",
         upstream_revision="a7042144125ce5ae64f89610e8289647fc000b9a",
@@ -263,7 +307,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "intermediate size 12800, vocab 100,352)."
         ),
         expected_arch_id=4,
-        files={"q4": "granite-4.2-8b-q4.aegon"},
+        files={"q4": "Granite-4.2-8B-L.aegon"},
         drafter=None,
         vision=None,
         backends=("vulkan",),
@@ -285,7 +329,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
     ModelEntry(
         id="qwen3.5-2b",
         wave=1,
-        repo_name="Qwen3.5-2B-aegon",
+        repo_name="Qwen3.5-2B-S-aegon",
         display_name="Qwen3.5-2B",
         upstream_repo="Qwen/Qwen3.5-2B",
         upstream_revision="15852e8c16360a2fea060d615a32b45270f8a8fc",
@@ -309,7 +353,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         expected_arch_id=2,
         files={
-            "q4": "Qwen3.5-2B-q4.aegon",
+            "q4": "Qwen3.5-2B-S.aegon",
         },
         drafter=DrafterSpec(
             kind="qwen_mtp",
@@ -339,7 +383,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
     ModelEntry(
         id="qwen3.5-4b",
         wave=1,
-        repo_name="Qwen3.5-4B-aegon",
+        repo_name="Qwen3.5-4B-M-aegon",
         display_name="Qwen3.5-4B",
         upstream_repo="Qwen/Qwen3.5-4B",
         upstream_revision="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
@@ -363,7 +407,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         expected_arch_id=2,
         files={
-            "q4": "Qwen3.5-4B-q4.aegon",
+            "q4": "Qwen3.5-4B-M.aegon",
         },
         drafter=DrafterSpec(
             kind="qwen_mtp",
@@ -393,7 +437,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
     ModelEntry(
         id="gemma-4-e2b",
         wave=1,
-        repo_name="gemma-4-E2B-it-aegon",
+        repo_name="Gemma-4-E2B-M-aegon",
         display_name="Gemma 4 E2B",
         upstream_repo="google/gemma-4-E2B-it",
         upstream_revision="4adf15748de9e1a0097b6274cee9c15836c41c37",
@@ -415,7 +459,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         expected_arch_id=1,
         files={
-            "q4": "gemma-4-E2B-it-q4.aegon",
+            "q4": "Gemma-4-E2B-M.aegon",
         },
         drafter=DrafterSpec(
             kind="gemma_assistant",
@@ -446,7 +490,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
     ModelEntry(
         id="gemma-4-e4b",
         wave=1,
-        repo_name="gemma-4-E4B-it-aegon",
+        repo_name="Gemma-4-E4B-L-aegon",
         display_name="Gemma 4 E4B",
         upstream_repo="google/gemma-4-E4B-it",
         upstream_revision="4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
@@ -468,7 +512,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         expected_arch_id=1,
         files={
-            "q4": "gemma-4-E4B-it-q4.aegon",
+            "q4": "Gemma-4-E4B-L.aegon",
         },
         drafter=DrafterSpec(
             kind="gemma_assistant",
@@ -496,6 +540,121 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         extra_tags=("gemma4", "vision", "speculative"),
     ),
+    ModelEntry(
+        id="nemotron-dory2.0-4b",
+        wave=2,
+        repo_name="Nemotron-Dory2.0-4B-M-aegon",
+        display_name="Nemotron-Dory2.0-4B",
+        upstream_repo="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+        upstream_revision="d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be",
+        weights_source=WeightsSource(
+            kind="bf16_safetensors",
+            repo="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+            description="official upstream BF16 safetensors (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`)",
+            revision="d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be",
+        ),
+        local_hf_dirs=("Nemotron-Dory2.0-4B", "nemotron-dory2-4b-bf16"),
+        license=OPENMDW_1_1,
+        has_upstream_license_file=False,
+        arch_blurb=(
+            "52-layer elastic looped hybrid decoder (14 input + 24 recurrent layers run "
+            "1 to 4 times per token, 2 by default + 14 output; Gated DeltaProduct + "
+            "Attention + ReLU² MLP)."
+        ),
+        expected_arch_id=5,
+        files={"q4": "Nemotron-Dory2.0-4B-M.aegon"},
+        drafter=None,
+        vision=None,
+        backends=("vulkan", "hexagon"),
+        backend_notes=(
+            "Runs 1 to 4 loops over the middle 24 layers per token (`--loops`, default `2`). "
+            "More loops increase compute and state memory while weights stay fixed."
+        ),
+        benchmark=BenchmarkQuoteSpec(
+            section_kind="scoreboard",
+            section_ref="§0",
+            lookup_key="Nemotron-Dory2.0-4B",
+            gguf_origin_note=False,
+        ),
+        extra_tags=("dory2", "nemotron", "looped"),
+        in_app_catalog=False,
+    ),
+    ModelEntry(
+        id="qwen4-35b-a3b-m",
+        wave=2,
+        repo_name="Qwen4-35B-A3B-M-aegon",
+        display_name="Qwen4-35B-A3B (M)",
+        upstream_repo="Qwen/Qwen4-35B-A3B",
+        upstream_revision=None,
+        weights_source=WeightsSource(
+            kind="bf16_safetensors",
+            repo="Qwen/Qwen4-35B-A3B",
+            description="official upstream BF16 safetensors (`Qwen/Qwen4-35B-A3B`)",
+        ),
+        local_hf_dirs=("Qwen4-35B-A3B",),
+        license=APACHE_2_0,
+        has_upstream_license_file=True,
+        arch_blurb=(
+            "40-layer 256×Top-8 sparse MoE + 20B Engram decoder (3:1 DeltaNet + GQA) "
+            "with FITQ 2.0 routed experts streamed from storage and an unrotated Q4 trunk."
+        ),
+        expected_arch_id=3,
+        files={"fitq": "Qwen4-35B-A3B-M.aegon"},
+        drafter=None,
+        vision=None,
+        backends=("hexagon", "vulkan"),
+        backend_notes=(
+            "Routed experts are streamed from storage through an elastic two-tier cache "
+            "with background pre-warming (`--prewarm-wait`); `t4hc` `Q4_G32` (`flags=0`) "
+            "trunk enables native Hexagon HMX prefill."
+        ),
+        benchmark=BenchmarkQuoteSpec(
+            section_kind="scoreboard",
+            section_ref="§0",
+            lookup_key="Qwen4-35B-A3B (M)",
+            gguf_origin_note=False,
+        ),
+        extra_tags=("qwen4", "moe", "fitq"),
+        in_app_catalog=False,
+    ),
+    ModelEntry(
+        id="qwen4-35b-a3b",
+        wave=2,
+        repo_name="Qwen4-35B-A3B-L-aegon",
+        display_name="Qwen4-35B-A3B",
+        upstream_repo="Qwen/Qwen4-35B-A3B",
+        upstream_revision=None,
+        weights_source=WeightsSource(
+            kind="bf16_safetensors",
+            repo="Qwen/Qwen4-35B-A3B",
+            description="official upstream BF16 safetensors (`Qwen/Qwen4-35B-A3B`)",
+        ),
+        local_hf_dirs=("Qwen4-35B-A3B",),
+        license=APACHE_2_0,
+        has_upstream_license_file=True,
+        arch_blurb=(
+            "40-layer 256×Top-8 sparse MoE + 20B Engram decoder (3:1 DeltaNet + GQA) "
+            "with FITQ 2.0 routed experts streamed from storage and an unrotated Q4 trunk."
+        ),
+        expected_arch_id=3,
+        files={"fitq": "Qwen4-35B-A3B-L.aegon"},
+        drafter=None,
+        vision=None,
+        backends=("hexagon", "vulkan"),
+        backend_notes=(
+            "Routed experts are streamed from storage through an elastic two-tier cache "
+            "with background pre-warming (`--prewarm-wait`); `t4hc` `Q4_G32` (`flags=0`) "
+            "trunk enables native Hexagon HMX prefill."
+        ),
+        benchmark=BenchmarkQuoteSpec(
+            section_kind="scoreboard",
+            section_ref="§0",
+            lookup_key="Qwen4-35B-A3B",
+            gguf_origin_note=False,
+        ),
+        extra_tags=("qwen4", "moe", "fitq"),
+        in_app_catalog=False,
+    ),
 )
 
 PROFILE_EXPLANATIONS: dict[str, str] = {
@@ -503,6 +662,12 @@ PROFILE_EXPLANATIONS: dict[str, str] = {
         "**`q4`** — All trunk linear projections use symmetric group-32 4-bit SoA "
         "(`Q4_G32`, 4.5 bits/weight: packed 4-bit nibbles with 128-byte-aligned FP16 "
         "per-32-element scales for direct HVX/NEON/Vulkan loads). RMSNorm weights stay FP32."
+    ),
+    "fitq": (
+        "**`fitq`** — FITQ 2.0 low-bit quantization profile: 2.5-bit Dense FITQ for dense "
+        "models (such as `Granite-4.2-8B-M`), or mixed-precision MoE combining quantized "
+        "routed experts (`.exps_fitq`, 4 KiB-aligned for direct I/O) with an unrotated "
+        "`Q4_G32` (`flags=0`) MSE GPTQ trunk for native Hexagon HMX prefill."
     ),
     "q2_g64": (
         "**`q2_g64`** — MoE expert profile using MSE-clipped symmetric group-64 2-bit SoA "

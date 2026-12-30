@@ -25,6 +25,8 @@ object ModelLabelParser {
     option = RegexOption.IGNORE_CASE,
   )
 
+  private val TIER_SUFFIX_REGEX = Regex(pattern = """-(S|M|L)$""")
+
   private val GEMMA4_REGEX = Regex(
     pattern = """(?<![A-Za-z0-9])gemma[-_ .]?4(?:[-_ .]?(e\d+(?:\.\d+)?b|\d+(?:\.\d+)?b))?(?![A-Za-z0-9])""",
     option = RegexOption.IGNORE_CASE,
@@ -66,8 +68,12 @@ object ModelLabelParser {
     }
 
     val quantMatch = extractQuant(stem)
+    val tierMatch = if (quantMatch == null) TIER_SUFFIX_REGEX.find(stem) else null
     val quantTag = quantMatch?.first
-    val familyLabel = extractFamilyLabel(stem, quantMatch?.second)
+      ?: ModelCatalog.byFileName(trimmed)?.quant
+      ?: tierMatch?.groupValues?.get(1)
+    val stripRange = quantMatch?.second ?: tierMatch?.range
+    val familyLabel = extractFamilyLabel(stem, stripRange)
     val templateFamily = ChatTemplate.detect(trimmed)
 
     return ParsedModelLabel(

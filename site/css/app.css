@@ -1,0 +1,39 @@
+#app .bench { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 48px clamp(48px, 8vw, 128px); align-items: center; margin: 0; border: 0; border-radius: 0; overflow: visible; background: none; }
+#app .bench .bp { display: block; padding: 0; background: none; border: 0; }
+#app .bench .phones .screen { width: 100%; }
+#app .bench [data-ph="setup"]:has(+ .ph:not([hidden])) { display: none; }
+.apphead .lede { margin-top: 20px; }
+.apphead .muted { margin-top: 12px; max-width: 38em; text-wrap: pretty; }
+.apphead .btn { margin-top: 24px; }
+.bsteps { margin-top: 36px; border-block: 1px solid var(--line); }
+.bsteps button { position: relative; display: grid; grid-template-columns: 2em minmax(0, 1fr); gap: 4px 14px; align-items: baseline; width: 100%; min-height: 64px; padding: 16px 16px 18px 20px; border: 0; background: none; color: var(--text-muted); font: inherit; text-align: left; cursor: pointer; }
+.bsteps button + button { border-top: 1px solid var(--line); }
+.bsteps .k { font: 400 13px/1 var(--font-mono); }
+.bsteps b { font: 600 18px/1.3 var(--font-ui); color: var(--text); }
+.bsteps .d { grid-column: 2; font-size: 15px; line-height: 1.5; text-wrap: pretty; }
+.bsteps button::before, .bsteps [aria-pressed="true"]::after { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; }
+.js .bsteps button:hover, .js .bsteps [aria-pressed="true"] { background: var(--surface); }
+.js .bsteps [aria-pressed="true"] .k { color: var(--signal-text); }
+.js .bsteps [aria-pressed="true"]::before { background: color-mix(in srgb, var(--signal-text) 35%, transparent); }
+.js .bsteps [aria-pressed="true"]::after { background: var(--signal-text); transform: scaleY(var(--p, 1)); transform-origin: top; }
+.js .bench.manual .bsteps [aria-pressed="true"]::after, :root:not([data-motion="on"]) .bsteps [aria-pressed="true"]::after { transform: none; }
+:root[data-theme="light"] .bsteps [aria-pressed="true"] .k { color: var(--text); }
+:root:not(.js) .bsteps button { cursor: default; }
+:root:not(.js) #app .bench { grid-template-columns: minmax(0, 1fr); }
+:root:not(.js) #app .bphones, :root:not(.js) #app .bench .phones { display: flex; flex-wrap: wrap; justify-content: center; gap: 24px; }
+:root:not(.js) #app .bench .phones .screen { width: 340px; max-width: 100%; }
+@media (max-width: 860px) {
+  #app .bench { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+  .bphones { width: 100%; max-width: 340px; margin-inline: auto; }
+  .bsteps { margin-top: 28px; }
+}
+@media (max-width: 600px) { .apphead .btn { width: 100%; } .bsteps button { padding: 14px 8px 16px 16px; column-gap: 8px; } }
+#how .stage { display: grid; }
+#how .pane { grid-area: 1 / 1; min-width: 0; }
+#how .pane[hidden] { display: flex; visibility: hidden; }
+#how .pane canvas { flex: 1 0 190px; }
+#how .pane .ans { display: grid; }
+#how .pane .ans > .ty, #how .pane .ans::before { grid-area: 1 / 1; }
+#how .pane .ans::before { content: attr(data-full) " model model model"; visibility: hidden; }
+#how .pane [data-o="n"] { display: inline-block; min-width: 2ch; }
+@media (max-width: 600px) { #how .pane canvas { flex-basis: 170px; } }

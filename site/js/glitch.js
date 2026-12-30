@@ -57,7 +57,7 @@
     document.body.append(canvas);
     const ctx = canvas.getContext("2d");
     const GLYPHS = "▓▒░█#%/<>=+:01";
-    const HOLD = root.dataset.page === "docs" ? 0 : 750;
+    const HOLD = root.dataset.page ? 0 : 750;
     const TOTAL = HOLD + 930;
     let W = 0, H = 0, cell = 14, cols = 0, rows = 0, x0 = 0, y0 = 0, cells = [];
     const layout = () => {
@@ -342,7 +342,7 @@
 
   const prefill = (() => {
     const pane = panes[0], canvas = pane.querySelector("canvas");
-    const N = 567, CHUNK = 128, RATE = 1067.5, LEAD = 500;
+    const N = 567, CHUNK = 128, RATE = 1054.67, LEAD = 500;
     const RUN = (N / RATE) * 1000;
     const CHUNKS = Math.ceil(N / CHUNK);
     const r = rng(7);
@@ -402,7 +402,7 @@
     const ANSWER = "An NPU is a processor built for the maths inside neural networks. It does many small multiply-adds at once and uses little power while it works. That is why a phone can run a language model on its own, without sending what you type to a server.";
     const POOL = [" the", " a", " fast", " chip", " and", " to", " it", " more", " very", " model", " on", " so"];
     const tokens = tokenize(ANSWER);
-    const RATE = 41.0, LEAD = 450, HOLD = 2600, AGE_LOCK = 170, AGE_OK = 420, AGE_CHK = 110;
+    const RATE = 46.66, LEAD = 450, HOLD = 2600, AGE_LOCK = 170, AGE_OK = 420, AGE_CHK = 110;
     const r = rng(23);
     const rounds = [];
     let at = LEAD;
@@ -424,6 +424,7 @@
     }
     const END = at;
     out(pane, "full").textContent = ANSWER;
+    pane.querySelector(".ans").dataset.full = ANSWER;
     const ty = pane.querySelector(".ty"), ans = pane.querySelector(".ans"), nOut = out(pane, "n");
     const span = (text, c) => { const s = document.createElement("span"); s.className = `t ${c}`; s.textContent = text; return s; };
     const cursor = () => { const c = document.createElement("i"); c.className = "cur"; return c; };
@@ -544,8 +545,8 @@
   go(0);
 
   const PROCS = [
-    { name: "HEXAGON", prefill: 1067.5, pre: "1,068", decode: 26.5, mem: "1.31" },
-    { name: "VULKAN", prefill: 684.4, pre: "684.4", decode: 26.6, mem: "2.48" },
+    { name: "HEXAGON", prefill: 1054.67, pre: "1,055", decode: 25.21, mem: "1.28" },
+    { name: "VULKAN", prefill: 611.84, pre: "611.8", decode: 24.17, mem: "2.50" },
   ];
   const PROMPT = 512, OUTPUT = 128;
   for (const p of PROCS) p.wait = (PROMPT / p.prefill) * 1000;
@@ -567,7 +568,7 @@
   const lineColor = (k) => (k === 1 ? colors["bar-2"] : root.dataset.theme === "light" ? colors["ch-a"] : colors.signal);
   const drawChart = (canvas, upto) => {
     const { ctx, w, h } = fit(canvas);
-    const L = 26, B = 14, T = 4, R = 4;
+    const L = 26, B = 14, T = 8, R = 4;
     const ph = h - B - T, pw = w - L - R;
     ctx.font = `11px ${getComputedStyle(canvas).fontFamily.includes("JetBrains") ? "JetBrains Mono" : "monospace"}`;
     ctx.fillStyle = colors["text-muted"];
@@ -839,7 +840,6 @@
     const bpanes = [...bench.querySelectorAll("[data-bpane]")];
     const slots = ["setup", "live", "results", "chat"].map((k) => bench.querySelector(`[data-ph="${k}"]`));
     const tabOf = [0, 0, 1, 2];
-    const bprog = bench.querySelector(".prog");
     let slot = 0, bauto = true;
     const layout = () => {
       const tab = tabOf[slot];
@@ -864,7 +864,7 @@
       const tab = tabOf[slot];
       let done = slots[slot].phoneTime();
       for (let k = 0; k < slot; k++) if (tabOf[k] === tab) done += slots[k].phoneDur;
-      bprog.style.setProperty("--p", bauto ? (Math.floor((done / tabDur(tab)) * 40) / 40).toFixed(3) : 0);
+      bench.style.setProperty("--p", bauto ? (Math.floor((done / tabDur(tab)) * 40) / 40).toFixed(3) : 1);
     });
     let benchVisible = false;
     watch(bench, (v) => { benchVisible = v; bp.set(v); }, "-30% 0px -30% 0px");
