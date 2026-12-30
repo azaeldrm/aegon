@@ -268,6 +268,6 @@ def check_dsp_packaging(repo: Source) -> list[str]:
             bad.append(f"{build_script}: Hexagon v68 build command missing -mhvx=v68")
         if "-Wl,-soname,libaegon_dsp_skel_v68.so" not in cmd:
             bad.append(f"{build_script}: Hexagon v68 build command missing -Wl,-soname,libaegon_dsp_skel_v68.so")
-        if "-mhmx" in cmd:
-            bad.append(f"{build_script}: Hexagon v68 build command must not pass -mhmx")
+        if "-mhmx" not in cmd:
+            bad.append(f"{build_script}: Hexagon v68 build command missing -mhmx")
     return bad

@@ -136,6 +136,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="tee stderr progress and error lines to a log file",
     )
     parser.add_argument("--keep-packages", default="")
+    parser.add_argument(
+        "--skip-force-stop",
+        action="store_true",
+        help="skip am force-stop and am kill-all during preflight",
+    )
     return parser
 
 
@@ -238,6 +243,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_id=args.run_id,
         keep_packages=keep_packages,
         extra_force_stop=DEFAULT_EXTRA_FORCE_STOP,
+        skip_force_stop=args.skip_force_stop,
     )
     if args.suite is None:
         try:

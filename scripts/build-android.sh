@@ -25,7 +25,7 @@ echo "=== Building Hexagon v75 DSP skeleton (upstream LLVM) ==="
 echo "=== Building Hexagon v68 DSP skeleton (upstream LLVM) ==="
 "${LLVM_BIN}/clang" \
   --target=hexagon-unknown-unknown-elf \
-  -mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b \
+  -mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b -mhmx \
   -Wall -Werror -O3 -fno-math-errno -fno-trapping-math -ffinite-math-only -fPIC -shared -nostdlib \
   -fuse-ld=lld \
   -Wl,-soname,libaegon_dsp_skel_v68.so \

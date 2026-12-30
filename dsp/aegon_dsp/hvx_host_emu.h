@@ -1073,6 +1073,7 @@ static inline HVX_Vector hvx_gelu_tanh(HVX_Vector x) {
 static inline HVX_Vector aegon_vsf_from_vw(HVX_Vector w) { return Q6_Vsf_equals_Vw(w); }
 static inline HVX_Vector aegon_vsf_from_vw_s22(HVX_Vector w) { return Q6_Vsf_equals_Vw(w); }
 static inline HVX_Vector aegon_vw_from_vsf(HVX_Vector f) { return Q6_Vw_equals_Vsf(f); }
+static inline HVX_Vector aegon_vhf_from_vh_s10(HVX_Vector h) { return Q6_Vhf_equals_Vh(h); }
 #endif
 
 #endif

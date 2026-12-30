@@ -18,6 +18,9 @@
 #define VTCM_XB_Q3_ST_OFF      (3840u * 1024u)
 #define VTCM_XB_Q3_ST_SIZE     (32u * 16512u)
 #define VTCM_STRIPE_END_BYTES  (VTCM_XB_Q3_ST_OFF + VTCM_XB_Q3_ST_SIZE)
+#define VTCM_HMX_4M_OFF        (3208u * 1024u)
+#define VTCM_HMX_4M_SIZE       (888u * 1024u)
+#define VTCM_HMX_4M_END_BYTES  (VTCM_HMX_4M_OFF + VTCM_HMX_4M_SIZE)
 #define VTCM_HMX_OFF           (4360u * 1024u)
 #define VTCM_HMX_SIZE          (3832u * 1024u)
 #define VTCM_HMX_END_BYTES     (VTCM_HMX_OFF + VTCM_HMX_SIZE)
@@ -41,6 +44,11 @@ _Static_assert(VTCM_XB_Q2G64_OFF   + VTCM_XB_Q2G64_SIZE   <= VTCM_XB_LOHI_ST_OFF
 _Static_assert(VTCM_XB_LOHI_ST_OFF + VTCM_XB_LOHI_ST_SIZE <= VTCM_XB_Q3_ST_OFF,   "VTCM overlap: xb_lohi_st -> xb_q3_st");
 _Static_assert(VTCM_TOTAL_USED_BYTES <= (4u * 1024u * 1024u),                     "VTCM base budget must fit 4 MB fallback");
 _Static_assert(VTCM_STRIPE_END_BYTES <  (7u * 1024u * 1024u + 512u * 1024u),      "VTCM striped budget must stay < 7.5 MB");
+_Static_assert((VTCM_HMX_4M_OFF & 2047u) == 0u,                                   "VTCM 4M HMX region 2048B aligned");
+_Static_assert((VTCM_HMX_4M_SIZE & 2047u) == 0u,                                  "VTCM 4M HMX size whole tiles");
+_Static_assert(VTCM_TOTAL_USED_BYTES <= VTCM_HMX_4M_OFF,                          "VTCM overlap: xb_q2g64 -> hmx_4m");
+_Static_assert(VTCM_UDMA_BUF_OFF + VTCM_UDMA_BUF_SIZE <= VTCM_HMX_4M_OFF,         "VTCM overlap: udma_buf -> hmx_4m");
+_Static_assert(VTCM_HMX_4M_END_BYTES <= (4u * 1024u * 1024u),                     "VTCM 4M HMX region must fit 4 MB VTCM");
 _Static_assert((VTCM_HMX_OFF & 2047u) == 0u,                                      "VTCM HMX region 2048B aligned");
 _Static_assert(VTCM_STRIPE_END_BYTES <= VTCM_HMX_OFF,                             "VTCM overlap: xb_q3_st -> hmx");
 _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                     "VTCM HMX region must fit 8 MB VTCM");

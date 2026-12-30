@@ -602,6 +602,69 @@ class TestPreflight(unittest.TestCase):
             self.assertNotIn(vpn_pkg, result.stopped_packages)
             self.assertNotIn(f"am force-stop {vpn_pkg}", log)
         self.assertIn("am force-stop com.example.foo", log)
+        self.assertFalse(result.to_dict()["force_stop_skipped"])
+
+    def test_skip_force_stop_skips_am_commands_and_wires_cli_and_suite(self) -> None:
+        log: list[str] = []
+
+        def fake_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            shell_cmd = cmd[-1]
+            log.append(shell_cmd)
+            if shell_cmd == "dumpsys battery":
+                return _completed(cmd, stdout=_battery_text(level=60, temp_tenths=320))
+            if shell_cmd == "cat /proc/meminfo":
+                return _completed(cmd, stdout=_meminfo_text(6500000))
+            return _completed(cmd)
+
+        adb = bench_adb.AdbClient("SER", runner=fake_runner)
+        cfg = bench_preflight.PreflightConfig(min_avail_mib=4000.0, skip_force_stop=True)
+        result = bench_preflight.run_preflight(adb, cfg, sleep_fn=lambda _: None)
+
+        self.assertEqual(result.stopped_packages, [])
+        self.assertEqual(result.steps_executed, ["battery_guard", "thermal_wait", "mem_settle"])
+        self.assertTrue(result.force_stop_skipped)
+        self.assertTrue(result.to_dict()["force_stop_skipped"])
+        for forbidden in ("pm list packages -3", "am kill-all"):
+            self.assertNotIn(forbidden, log)
+        self.assertFalse(any(entry.startswith("am force-stop") for entry in log))
+
+        parser = bench_cli.build_arg_parser()
+        parsed_default = parser.parse_args(["--serial", "SER", "--mode", "bench", "--model", "/data/local/tmp/aegon/m"])
+        self.assertFalse(parsed_default.skip_force_stop)
+        parsed_skip = parser.parse_args(
+            ["--serial", "SER", "--mode", "bench", "--model", "/data/local/tmp/aegon/m", "--skip-force-stop"]
+        )
+        self.assertTrue(parsed_skip.skip_force_stop)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "suite.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "name": "skip-fs-suite",
+                        "defaults": {"skip_force_stop": True},
+                        "runs": [{"mode": "bench", "model": "/data/local/tmp/aegon/models/m.aegon"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            base_false = bench_modes.RunConfig(mode="bench", serial="SER", model="", skip_force_stop=False)
+            _, suite_cfgs = bench_modes.load_suite_manifest(manifest, base_false)
+            self.assertTrue(suite_cfgs[0].skip_force_stop)
+
+            manifest_inherit = Path(tmp) / "suite_inherit.json"
+            manifest_inherit.write_text(
+                json.dumps(
+                    {
+                        "name": "inherit-fs-suite",
+                        "runs": [{"mode": "bench", "model": "/data/local/tmp/aegon/models/m.aegon"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            base_true = bench_modes.RunConfig(mode="bench", serial="SER", model="", skip_force_stop=True)
+            _, suite_cfgs_cli = bench_modes.load_suite_manifest(manifest_inherit, base_true)
+            self.assertTrue(suite_cfgs_cli[0].skip_force_stop)
 
 
 class _ScriptedPhoneRunner:
