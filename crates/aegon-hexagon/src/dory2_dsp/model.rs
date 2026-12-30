@@ -11,9 +11,10 @@ use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
 use crate::{
-    MAT_DTYPE_Q4_G32, alloc_dsp_mat, copy_dsp_mat_striped, hex_kv_format_from_env,
-    hvx_stripe_enabled, mat_dtype_at, mat_is_striped, merge_group_had, pack_had_log2,
-    pack_mat_dtype, pack_mat_striped, q4_stripe_rearrange_in_place, should_stripe_mat,
+    MAT_DTYPE_FITQ, MAT_DTYPE_Q4_G32, alloc_dsp_mat_allow_fitq, copy_dsp_mat_striped,
+    hex_kv_format_from_env, hvx_stripe_enabled, mat_dtype_at, mat_is_striped, merge_group_had,
+    pack_had_log2, pack_mat_dtype, pack_mat_striped, q4_stripe_rearrange_in_place,
+    should_stripe_mat,
 };
 
 use super::budget::{
@@ -248,6 +249,52 @@ fn copy_f32_tensor(
     Ok(())
 }
 
+fn record_dory2_slot_dtype(
+    md: &mut u32,
+    fitq_mask: &mut u32,
+    slot: u32,
+    dt: u32,
+    stripe_on: bool,
+    rows: usize,
+    cols: usize,
+) {
+    if dt == MAT_DTYPE_FITQ {
+        *fitq_mask |= 1u32 << slot;
+        return;
+    }
+    pack_mat_dtype(md, slot, dt);
+    pack_mat_striped(md, slot, stripe_on && should_stripe_mat(dt, rows, cols));
+}
+
+#[inline]
+fn dory2_slot_dtype_and_stripe(d: &Dory2LayerDesc, slot: u32) -> (u32, bool) {
+    if (d.fitq_mask >> slot) & 1 != 0 {
+        (MAT_DTYPE_FITQ, false)
+    } else {
+        (mat_dtype_at(d.mat_dtypes, slot), mat_is_striped(d.mat_dtypes, slot))
+    }
+}
+
+fn merge_dory2_qkv_had(
+    acc: &mut Option<(String, u32)>,
+    name: &str,
+    dt: u32,
+    had: u32,
+) -> Result<(), String> {
+    if dt == MAT_DTYPE_FITQ {
+        return Ok(());
+    }
+    match acc {
+        Some((first_name, first_had)) => {
+            *first_had = merge_group_had("attn_qkv", first_name, *first_had, name, had)?;
+        }
+        None => {
+            *acc = Some((name.to_string(), had));
+        }
+    }
+    Ok(())
+}
+
 impl Dory2HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
         let kv_format = hex_kv_format_from_env()?;
@@ -324,6 +371,7 @@ impl Dory2HexagonModel {
                 let mut desc = Dory2LayerDesc::default();
                 let mut md = 0u32;
                 let mut hp = 0u32;
+                let mut fitq_mask = 0u32;
                 cursor = align_up(cursor, DATA_ALIGN);
                 desc.norm_off = cursor as u32;
                 cursor += (hs * 4) as u64;
@@ -353,19 +401,17 @@ impl Dory2HexagonModel {
                         cursor += (rows * rank * 4) as u64;
 
                         let (d_qs, d_hi, d_sc, d_dt, d_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &format!("{p}.loop_down.weight"), rank, hs)?;
+                            alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &format!("{p}.loop_down.weight"), rank, hs)?;
                         let (u_qs, u_hi, u_sc, u_dt, u_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &format!("{p}.loop_up.weight"), hs, rank)?;
+                            alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &format!("{p}.loop_up.weight"), hs, rank)?;
                         desc.down_qs_off = d_qs;
                         desc.down_hi_off = d_hi;
                         desc.down_sc_off = d_sc;
                         desc.up_qs_off = u_qs;
                         desc.up_hi_off = u_hi;
                         desc.up_sc_off = u_sc;
-                        pack_mat_dtype(&mut md, 4, d_dt);
-                        pack_mat_dtype(&mut md, 5, u_dt);
-                        pack_mat_striped(&mut md, 4, stripe_on && should_stripe_mat(d_dt, rank, hs));
-                        pack_mat_striped(&mut md, 5, stripe_on && should_stripe_mat(u_dt, hs, rank));
+                        record_dory2_slot_dtype(&mut md, &mut fitq_mask, 4, d_dt, stripe_on, rank, hs);
+                        record_dory2_slot_dtype(&mut md, &mut fitq_mask, 5, u_dt, stripe_on, hs, rank);
                         pack_had_log2(&mut hp, 2, d_had);
                         pack_had_log2(&mut hp, 3, u_had);
                     }
@@ -374,14 +420,14 @@ impl Dory2HexagonModel {
                 match cfg.layer_kinds[l] {
                     Dory2LayerKind::Gdp => {
                         desc.kind = DORY2_LAYER_GDP;
-                        let (in_qs, in_hi, in_sc, in_dt, in_had) = alloc_dsp_mat(
+                        let (in_qs, in_hi, in_sc, in_dt, in_had) = alloc_dsp_mat_allow_fitq(
                             &weights,
                             &mut cursor,
                             &format!("{p}.gdp_in.weight"),
                             gdp_in_rows,
                             hs,
                         )?;
-                        let (o_qs, o_hi, o_sc, o_dt, o_had) = alloc_dsp_mat(
+                        let (o_qs, o_hi, o_sc, o_dt, o_had) = alloc_dsp_mat_allow_fitq(
                             &weights,
                             &mut cursor,
                             &format!("{p}.gdp_out.weight"),
@@ -394,10 +440,8 @@ impl Dory2HexagonModel {
                         desc.w1_qs_off = o_qs;
                         desc.w1_hi_off = o_hi;
                         desc.w1_sc_off = o_sc;
-                        pack_mat_dtype(&mut md, 0, in_dt);
-                        pack_mat_dtype(&mut md, 1, o_dt);
-                        pack_mat_striped(&mut md, 0, stripe_on && should_stripe_mat(in_dt, gdp_in_rows, hs));
-                        pack_mat_striped(&mut md, 1, stripe_on && should_stripe_mat(o_dt, hs, vd));
+                        record_dory2_slot_dtype(&mut md, &mut fitq_mask, 0, in_dt, stripe_on, gdp_in_rows, hs);
+                        record_dory2_slot_dtype(&mut md, &mut fitq_mask, 1, o_dt, stripe_on, hs, vd);
                         pack_had_log2(&mut hp, 0, in_had);
                         pack_had_log2(&mut hp, 1, o_had);
 
@@ -421,15 +465,17 @@ impl Dory2HexagonModel {
                         let v_name = format!("{p}.attn_v.weight");
                         let o_name = format!("{p}.attn_output.weight");
                         let (q_qs, q_hi, q_sc, q_dt, q_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &q_name, q_dim, hs)?;
+                            alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &q_name, q_dim, hs)?;
                         let (k_qs, k_hi, k_sc, k_dt, k_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, hs)?;
+                            alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &k_name, kv_dim, hs)?;
                         let (v_qs, v_hi, v_sc, v_dt, v_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, hs)?;
+                            alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &v_name, kv_dim, hs)?;
                         let (o_qs, o_hi, o_sc, o_dt, o_had) =
-                            alloc_dsp_mat(&weights, &mut cursor, &o_name, hs, q_dim)?;
-                        let qk_had = merge_group_had("attn_qkv", &q_name, q_had, &k_name, k_had)?;
-                        let qkv_had = merge_group_had("attn_qkv", &q_name, qk_had, &v_name, v_had)?;
+                            alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &o_name, hs, q_dim)?;
+                        let mut qkv_had_acc: Option<(String, u32)> = None;
+                        merge_dory2_qkv_had(&mut qkv_had_acc, &q_name, q_dt, q_had)?;
+                        merge_dory2_qkv_had(&mut qkv_had_acc, &k_name, k_dt, k_had)?;
+                        merge_dory2_qkv_had(&mut qkv_had_acc, &v_name, v_dt, v_had)?;
                         desc.w0_qs_off = q_qs;
                         desc.w0_hi_off = q_hi;
                         desc.w0_sc_off = q_sc;
@@ -442,27 +488,23 @@ impl Dory2HexagonModel {
                         desc.w3_qs_off = o_qs;
                         desc.w3_hi_off = o_hi;
                         desc.w3_sc_off = o_sc;
-                        pack_mat_dtype(&mut md, 0, q_dt);
-                        pack_mat_dtype(&mut md, 1, k_dt);
-                        pack_mat_dtype(&mut md, 2, v_dt);
-                        pack_mat_dtype(&mut md, 3, o_dt);
-                        pack_mat_striped(&mut md, 0, stripe_on && should_stripe_mat(q_dt, q_dim, hs));
-                        pack_mat_striped(&mut md, 1, stripe_on && should_stripe_mat(k_dt, kv_dim, hs));
-                        pack_mat_striped(&mut md, 2, stripe_on && should_stripe_mat(v_dt, kv_dim, hs));
-                        pack_mat_striped(&mut md, 3, stripe_on && should_stripe_mat(o_dt, hs, q_dim));
-                        pack_had_log2(&mut hp, 0, qkv_had);
+                        record_dory2_slot_dtype(&mut md, &mut fitq_mask, 0, q_dt, stripe_on, q_dim, hs);
+                        record_dory2_slot_dtype(&mut md, &mut fitq_mask, 1, k_dt, stripe_on, kv_dim, hs);
+                        record_dory2_slot_dtype(&mut md, &mut fitq_mask, 2, v_dt, stripe_on, kv_dim, hs);
+                        record_dory2_slot_dtype(&mut md, &mut fitq_mask, 3, o_dt, stripe_on, hs, q_dim);
+                        pack_had_log2(&mut hp, 0, qkv_had_acc.map_or(0, |(_, h)| h));
                         pack_had_log2(&mut hp, 1, o_had);
                     }
                     Dory2LayerKind::Mlp => {
                         desc.kind = DORY2_LAYER_MLP;
-                        let (u_qs, u_hi, u_sc, u_dt, u_had) = alloc_dsp_mat(
+                        let (u_qs, u_hi, u_sc, u_dt, u_had) = alloc_dsp_mat_allow_fitq(
                             &weights,
                             &mut cursor,
                             &format!("{p}.ffn_up.weight"),
                             inter,
                             hs,
                         )?;
-                        let (d_qs, d_hi, d_sc, d_dt, d_had) = alloc_dsp_mat(
+                        let (d_qs, d_hi, d_sc, d_dt, d_had) = alloc_dsp_mat_allow_fitq(
                             &weights,
                             &mut cursor,
                             &format!("{p}.ffn_down.weight"),
@@ -475,16 +517,15 @@ impl Dory2HexagonModel {
                         desc.w1_qs_off = d_qs;
                         desc.w1_hi_off = d_hi;
                         desc.w1_sc_off = d_sc;
-                        pack_mat_dtype(&mut md, 0, u_dt);
-                        pack_mat_dtype(&mut md, 1, d_dt);
-                        pack_mat_striped(&mut md, 0, stripe_on && should_stripe_mat(u_dt, inter, hs));
-                        pack_mat_striped(&mut md, 1, stripe_on && should_stripe_mat(d_dt, hs, inter));
+                        record_dory2_slot_dtype(&mut md, &mut fitq_mask, 0, u_dt, stripe_on, inter, hs);
+                        record_dory2_slot_dtype(&mut md, &mut fitq_mask, 1, d_dt, stripe_on, hs, inter);
                         pack_had_log2(&mut hp, 0, u_had);
                         pack_had_log2(&mut hp, 1, d_had);
                     }
                 }
                 desc.mat_dtypes = md;
                 desc.had_log2_pack = hp;
+                desc.fitq_mask = fitq_mask;
                 batch_templates.push(PhysicalLayerTemplate {
                     desc,
                     gamma_base_off,
@@ -514,7 +555,6 @@ impl Dory2HexagonModel {
                     let p = format!("blk.{l}");
                     tmpl.desc.slab_dsp_va = dsp_va as u32;
                     let d = &tmpl.desc;
-                    let md = d.mat_dtypes;
                     copy_f32_tensor(&weights, slab_buf, &format!("{p}.norm.weight"), d.norm_off, hs)?;
                     match cfg.region(l) {
                         Dory2Region::Input => {}
@@ -552,49 +592,53 @@ impl Dory2HexagonModel {
                                 tmpl.ag_base_off,
                                 rows * rank,
                             )?;
+                            let (d4_dt, d4_st) = dory2_slot_dtype_and_stripe(d, 4);
                             copy_dsp_mat_striped(
                                 &weights,
                                 slab_buf,
                                 &format!("{p}.loop_down.weight"),
                                 d.down_qs_off,
-                                mat_dtype_at(md, 4),
+                                d4_dt,
                                 rank,
                                 hs,
-                                mat_is_striped(md, 4),
+                                d4_st,
                             )?;
+                            let (d5_dt, d5_st) = dory2_slot_dtype_and_stripe(d, 5);
                             copy_dsp_mat_striped(
                                 &weights,
                                 slab_buf,
                                 &format!("{p}.loop_up.weight"),
                                 d.up_qs_off,
-                                mat_dtype_at(md, 5),
+                                d5_dt,
                                 hs,
                                 rank,
-                                mat_is_striped(md, 5),
+                                d5_st,
                             )?;
                         }
                     }
                     match cfg.layer_kinds[l] {
                         Dory2LayerKind::Gdp => {
+                            let (s0_dt, s0_st) = dory2_slot_dtype_and_stripe(d, 0);
                             copy_dsp_mat_striped(
                                 &weights,
                                 slab_buf,
                                 &format!("{p}.gdp_in.weight"),
                                 d.w0_qs_off,
-                                mat_dtype_at(md, 0),
+                                s0_dt,
                                 gdp_in_rows,
                                 hs,
-                                mat_is_striped(md, 0),
+                                s0_st,
                             )?;
+                            let (s1_dt, s1_st) = dory2_slot_dtype_and_stripe(d, 1);
                             copy_dsp_mat_striped(
                                 &weights,
                                 slab_buf,
                                 &format!("{p}.gdp_out.weight"),
                                 d.w1_qs_off,
-                                mat_dtype_at(md, 1),
+                                s1_dt,
                                 hs,
                                 vd,
-                                mat_is_striped(md, 1),
+                                s1_st,
                             )?;
                             copy_f32_tensor(
                                 &weights,
@@ -626,67 +670,73 @@ impl Dory2HexagonModel {
                             )?;
                         }
                         Dory2LayerKind::Attention => {
+                            let (s0_dt, s0_st) = dory2_slot_dtype_and_stripe(d, 0);
                             copy_dsp_mat_striped(
                                 &weights,
                                 slab_buf,
                                 &format!("{p}.attn_q.weight"),
                                 d.w0_qs_off,
-                                mat_dtype_at(md, 0),
+                                s0_dt,
                                 q_dim,
                                 hs,
-                                mat_is_striped(md, 0),
+                                s0_st,
                             )?;
+                            let (s1_dt, s1_st) = dory2_slot_dtype_and_stripe(d, 1);
                             copy_dsp_mat_striped(
                                 &weights,
                                 slab_buf,
                                 &format!("{p}.attn_k.weight"),
                                 d.w1_qs_off,
-                                mat_dtype_at(md, 1),
+                                s1_dt,
                                 kv_dim,
                                 hs,
-                                mat_is_striped(md, 1),
+                                s1_st,
                             )?;
+                            let (s2_dt, s2_st) = dory2_slot_dtype_and_stripe(d, 2);
                             copy_dsp_mat_striped(
                                 &weights,
                                 slab_buf,
                                 &format!("{p}.attn_v.weight"),
                                 d.w2_qs_off,
-                                mat_dtype_at(md, 2),
+                                s2_dt,
                                 kv_dim,
                                 hs,
-                                mat_is_striped(md, 2),
+                                s2_st,
                             )?;
+                            let (s3_dt, s3_st) = dory2_slot_dtype_and_stripe(d, 3);
                             copy_dsp_mat_striped(
                                 &weights,
                                 slab_buf,
                                 &format!("{p}.attn_output.weight"),
                                 d.w3_qs_off,
-                                mat_dtype_at(md, 3),
+                                s3_dt,
                                 hs,
                                 q_dim,
-                                mat_is_striped(md, 3),
+                                s3_st,
                             )?;
                         }
                         Dory2LayerKind::Mlp => {
+                            let (s0_dt, s0_st) = dory2_slot_dtype_and_stripe(d, 0);
                             copy_dsp_mat_striped(
                                 &weights,
                                 slab_buf,
                                 &format!("{p}.ffn_up.weight"),
                                 d.w0_qs_off,
-                                mat_dtype_at(md, 0),
+                                s0_dt,
                                 inter,
                                 hs,
-                                mat_is_striped(md, 0),
+                                s0_st,
                             )?;
+                            let (s1_dt, s1_st) = dory2_slot_dtype_and_stripe(d, 1);
                             copy_dsp_mat_striped(
                                 &weights,
                                 slab_buf,
                                 &format!("{p}.ffn_down.weight"),
                                 d.w1_qs_off,
-                                mat_dtype_at(md, 1),
+                                s1_dt,
                                 hs,
                                 inter,
-                                mat_is_striped(md, 1),
+                                s1_st,
                             )?;
                         }
                     }
@@ -726,8 +776,8 @@ impl Dory2HexagonModel {
         let state_proj_bias_off = alloc_f32(&mut seam_cursor, hs);
         let output_norm_off = alloc_f32(&mut seam_cursor, hs);
         let (sp_qs, sp_hi, sp_sc, sp_dt, sp_had) =
-            alloc_dsp_mat(&weights, &mut seam_cursor, "loop.state_proj.weight", hs, hs)?;
-        let sp_striped = stripe_on && should_stripe_mat(sp_dt, hs, hs);
+            alloc_dsp_mat_allow_fitq(&weights, &mut seam_cursor, "loop.state_proj.weight", hs, hs)?;
+        let sp_striped = sp_dt != MAT_DTYPE_FITQ && stripe_on && should_stripe_mat(sp_dt, hs, hs);
         let seam_size = align_up(seam_cursor.max(4096), 4096) as usize;
         let (seam_ptr, seam_va) = match backend.alloc_mapped(seam_size) {
             Ok(v) => v,
@@ -785,7 +835,7 @@ impl Dory2HexagonModel {
             state_proj_hi_off: sp_hi,
             state_proj_sc_off: sp_sc,
             state_proj_bias_off,
-            state_proj_dtype_pack: (sp_dt & 3) | ((sp_had & 0xf) << 4),
+            state_proj_dtype_pack: (sp_dt & 0x0f) | ((sp_had & 0xf) << 4),
             state_proj_striped: sp_striped,
             output_norm_off,
         };

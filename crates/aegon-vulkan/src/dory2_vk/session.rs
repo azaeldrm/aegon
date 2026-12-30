@@ -217,7 +217,17 @@ fn free_virtual_buffers(vk: &VkContext, vb: VirtualBuffers) {
 
 fn dory2_layer_macs(cfg: &Dory2Config, layer: &VkDory2Layer, b: usize, pos0: usize) -> u64 {
     let b64 = b as u64;
-    let mat = |m: Dory2Mat| (m.rows() as u64).saturating_mul(m.cols() as u64).saturating_mul(b64);
+    let mat = |m: Dory2Mat| {
+        let mult = if matches!(m, Dory2Mat::Quant(ms) if ms.kind == MatKind::Fitq) {
+            4u64
+        } else {
+            1u64
+        };
+        (m.rows() as u64)
+            .saturating_mul(m.cols() as u64)
+            .saturating_mul(b64)
+            .saturating_mul(mult)
+    };
     let cond_macs = layer
         .cond
         .as_ref()
@@ -1111,6 +1121,18 @@ impl Dory2VulkanSession {
                 batch.div_ceil(4),
                 1,
             ),
+            Dory2Mat::Quant(ms) if ms.kind == MatKind::Fitq => vk.dispatch_fitq_mat(
+                slab,
+                &ms,
+                &self.act_buf,
+                &self.act_buf,
+                &self.act_buf,
+                x_off,
+                self.off_rot,
+                y_off,
+                batch,
+                y_row_stride,
+            ),
             Dory2Mat::Quant(ms) => {
                 if batch == 1 {
                     let x_use = if ms.had_log2 > 0 {
@@ -1197,6 +1219,9 @@ impl Dory2VulkanSession {
         let vk = &self.model.vk;
         if let (Dory2Mat::Quant(qm), Dory2Mat::Quant(km), Dory2Mat::Quant(vm)) =
             (q.mat, k.mat, v.mat)
+            && qm.kind != MatKind::Fitq
+            && km.kind != MatKind::Fitq
+            && vm.kind != MatKind::Fitq
             && qm.had_log2 == km.had_log2
             && km.had_log2 == vm.had_log2
         {
@@ -1303,9 +1328,33 @@ impl Dory2VulkanSession {
                 return Ok(());
             }
         }
-        self.record_linear(q, x_off, self.off_q, batch, q.mat.rows())?;
-        self.record_linear(k, x_off, self.off_k, batch, k.mat.rows())?;
-        self.record_linear(v, x_off, self.off_v, batch, v.mat.rows())?;
+        let mut rot_dirty = false;
+        let mut qm_dirty = false;
+        for (sm, y_off) in [(q, self.off_q), (k, self.off_k), (v, self.off_v)] {
+            let writes_rot = match sm.mat {
+                Dory2Mat::Quant(ms) if ms.kind == MatKind::Fitq => ms.fitq.rot_in > 1,
+                Dory2Mat::Quant(ms) => ms.had_log2 > 0,
+                Dory2Mat::Bf16 { .. } => false,
+            };
+            let writes_qm = match sm.mat {
+                Dory2Mat::Quant(ms) if ms.kind != MatKind::Fitq => {
+                    batch > 1 && ms.needs_dp4a_quant(vk, batch)
+                }
+                _ => false,
+            };
+            if (rot_dirty && writes_rot) || (qm_dirty && writes_qm) {
+                vk.barrier();
+                rot_dirty = false;
+                qm_dirty = false;
+            }
+            self.record_linear(sm, x_off, y_off, batch, sm.mat.rows())?;
+            if writes_rot {
+                rot_dirty = true;
+            }
+            if writes_qm {
+                qm_dirty = true;
+            }
+        }
         Ok(())
     }
 
@@ -1413,6 +1462,12 @@ impl Dory2VulkanSession {
                         batch.div_ceil(4),
                         1,
                     )?;
+                }
+                Dory2Mat::Quant(ms) if ms.kind == MatKind::Fitq => {
+                    return Err(format!(
+                        "FITQ lm_head chunk (rows={}) is not supported on Vulkan",
+                        ms.rows
+                    ));
                 }
                 Dory2Mat::Quant(ms) => {
                     let x_use = vk.prepare_batch_input(
@@ -2135,7 +2190,15 @@ impl Dory2VulkanSession {
                 pending_res = Some(self.record_layer(l, k, Some(cond_row), b_u, pos0, pending_res)?);
             }
 
-            let sp_macs = (hs as u64).saturating_mul(hs as u64).saturating_mul(b as u64);
+            let sp_mult = if matches!(m.state_proj.mat, Dory2Mat::Quant(ms) if ms.kind == MatKind::Fitq) {
+                4u64
+            } else {
+                1u64
+            };
+            let sp_macs = (hs as u64)
+                .saturating_mul(hs as u64)
+                .saturating_mul(b as u64)
+                .saturating_mul(sp_mult);
             if accum_macs > 0 && accum_macs.saturating_add(sp_macs) > max_submit_macs {
                 vk.split_submit()?;
                 accum_macs = 0;
@@ -2323,5 +2386,118 @@ impl Dory2VulkanSession {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vk::MatSlice;
+
+    fn mk_dory2_cfg() -> Dory2Config {
+        Dory2Config {
+            vocab_size: 320,
+            hidden_size: 256,
+            intermediate_size: 512,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            gdp_value_heads: 8,
+            gdp_value_dim: 32,
+            gdp_key_heads: 2,
+            gdp_key_dim: 64,
+            gdp_writes: 3,
+            conv_kernel: 4,
+            n_input_layers: 1,
+            n_recurrent_layers: 1,
+            n_output_layers: 1,
+            adapter_rank: 32,
+            rms_norm_eps: 1e-5,
+            max_position_embeddings: 1024,
+            layer_kinds: vec![
+                Dory2LayerKind::Gdp,
+                Dory2LayerKind::Attention,
+                Dory2LayerKind::Mlp,
+            ],
+            max_loops: 2,
+            default_loops: 2,
+            eos_token_ids: vec![2],
+        }
+    }
+
+    fn mk_mat(rows: u32, cols: u32, kind: MatKind) -> SlabMat {
+        SlabMat {
+            slab_idx: 0,
+            mat: Dory2Mat::Quant(MatSlice {
+                rows,
+                cols,
+                kind,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn dory2_layer_macs_weights_fitq_4x() {
+        let cfg = mk_dory2_cfg();
+        let b = 32usize;
+        let pos0 = 8usize;
+        let (q4, fq) = (MatKind::Q4G32, MatKind::Fitq);
+        let attn_extra = 2u64 * (b as u64) * 4 * ((pos0 + b) as u64) * 64;
+        let attn_mat = (256 * 256 + 128 * 256 + 128 * 256 + 256 * 256) as u64 * b as u64;
+        let cond_mat = (32 * 256 + 256 * 32) as u64 * b as u64;
+        let mk_attn = |k| VkDory2Layer {
+            param_slab_idx: 0,
+            norm_f32: 0,
+            cond: Some(super::super::model::VkLoopCond {
+                down: mk_mat(32, 256, k),
+                up: mk_mat(256, 32, k),
+                gamma_f32: 0,
+                beta_f32: 0,
+                gate_f32: 0,
+                adapter_gate_f32: 0,
+            }),
+            mixer: VkLayerMixer::Attention {
+                q: mk_mat(256, 256, k),
+                k: mk_mat(128, 256, k),
+                v: mk_mat(128, 256, k),
+                o: mk_mat(256, 256, k),
+            },
+        };
+        assert_eq!(dory2_layer_macs(&cfg, &mk_attn(q4), b, pos0), attn_mat + cond_mat + attn_extra);
+        assert_eq!(dory2_layer_macs(&cfg, &mk_attn(fq), b, pos0), 4 * (attn_mat + cond_mat) + attn_extra);
+
+        let mlp_mat = (512 * 256 + 256 * 512) as u64 * b as u64;
+        let mk_mlp = |k| VkDory2Layer {
+            param_slab_idx: 0,
+            norm_f32: 0,
+            cond: None,
+            mixer: VkLayerMixer::Mlp {
+                up: mk_mat(512, 256, k),
+                down: mk_mat(256, 512, k),
+            },
+        };
+        assert_eq!(dory2_layer_macs(&cfg, &mk_mlp(q4), b, pos0), mlp_mat);
+        assert_eq!(dory2_layer_macs(&cfg, &mk_mlp(fq), b, pos0), 4 * mlp_mat);
+
+        let gdp_in_rows = cfg.gdp_in_rows() as u32;
+        let vd = cfg.gdp_value_total() as u32;
+        let gdp_mat = (gdp_in_rows as u64 * 256 + 256 * vd as u64) * b as u64;
+        let gdp_extra = (b as u64) * (cfg.gdp_writes as u64 + 1) * (cfg.gdp_state_len() as u64) * 2;
+        let mk_gdp = |k| VkDory2Layer {
+            param_slab_idx: 0,
+            norm_f32: 0,
+            cond: None,
+            mixer: VkLayerMixer::Gdp {
+                in_mat: mk_mat(gdp_in_rows, 256, k),
+                out_mat: mk_mat(256, vd, k),
+                conv_w_f32: 0,
+                a_log_f32: 0,
+                dt_bias_f32: 0,
+                norm_w_f32: 0,
+            },
+        };
+        assert_eq!(dory2_layer_macs(&cfg, &mk_gdp(q4), b, pos0), gdp_mat + gdp_extra);
+        assert_eq!(dory2_layer_macs(&cfg, &mk_gdp(fq), b, pos0), 4 * gdp_mat + gdp_extra);
     }
 }

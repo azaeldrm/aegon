@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aegon_core::dory2::{Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2Region};
+use aegon_core::fitq::{
+    FITQ_PLAIN8_CODE_ID, FitqMatrixPackInput, fitq_code_by_name, pack_fitq_matrix_record,
+};
 use aegon_core::format::{AegonWriter, ArchId, DType};
 use aegon_core::handoff::KvFormat;
 use aegon_core::quant::{
@@ -15,12 +18,16 @@ use aegon_core::weights::WeightSource;
 use aegon_cpu::dory2::{Dory2CpuModel, Dory2CpuSession};
 use aegon_hexagon::dory2_dsp::{
     DSP_METHOD_DORY2, Dory2DspBackend, Dory2HexStateLayout, Dory2HexagonModel,
-    Dory2HexagonSession, Dory2LayerDesc, dory2_max_hexagon_ctx_from_config, dory2_max_prefill_b,
-    dory2_scratch_peak_bytes, planned_dory2_hexagon_bytes_from_config,
-    validate_dory2_hexagon_config,
+    Dory2HexagonSession, Dory2LayerDesc, dory2_max_hexagon_ctx,
+    dory2_max_hexagon_ctx_from_config, dory2_max_prefill_b, dory2_scratch_peak_bytes,
+    planned_dory2_hexagon_bytes_from_config, planned_dory2_hexagon_bytes_with_format,
+    validate_dory2_hexagon_config, validate_dory2_hexagon_weights,
 };
 use aegon_hexagon::fastrpc::{RemoteArg, RemoteBuf, remote_scalars_make};
-use aegon_hexagon::qwen35_dsp::HEXAGON_DENSE_MAPPED_RPCMEM_BYTES;
+use aegon_hexagon::qwen35_dsp::{
+    HEXAGON_DENSE_MAPPED_RPCMEM_BYTES, HEXAGON_LEGACY_MAPPED_RPCMEM_BYTES,
+    hexagon_window_bytes_for_arch,
+};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -59,7 +66,7 @@ unsafe impl Send for HostEmuLib {}
 // SAFETY: Access to the global emulated DSP context is serialized by `self.lock`.
 unsafe impl Sync for HostEmuLib {}
 
-fn compile_host_emu_lib(tag: &str, enable_hmx: bool) -> Arc<HostEmuLib> {
+fn compile_host_emu_lib(tag: &str, enable_hmx: bool, vtcm_bytes: u32) -> Arc<HostEmuLib> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dsp_dir = manifest_dir.join("../../dsp/aegon_dsp");
     let src = dsp_dir.join("aegon_dsp_skel.c");
@@ -100,7 +107,7 @@ fn compile_host_emu_lib(tag: &str, enable_hmx: bool) -> Arc<HostEmuLib> {
     // SAFETY: `aegon_dsp_skel_handle_invoke` has signature `int(uint64_t, uint32_t, remote_arg*)`.
     let invoke: FnSkelInvoke = unsafe { std::mem::transmute(sym) };
 
-    let mut init_in = [4u32, 8u32 * 1024 * 1024, 0u32, u32::from(enable_hmx)];
+    let mut init_in = [4u32, vtcm_bytes, 0u32, u32::from(enable_hmx)];
     let mut init_out = [0u64; 6];
     let mut pra = [
         RemoteArg {
@@ -132,12 +139,17 @@ fn compile_host_emu_lib(tag: &str, enable_hmx: bool) -> Arc<HostEmuLib> {
 
 fn host_emu_lib() -> &'static Arc<HostEmuLib> {
     static EMU: OnceLock<Arc<HostEmuLib>> = OnceLock::new();
-    EMU.get_or_init(|| compile_host_emu_lib("hvx", false))
+    EMU.get_or_init(|| compile_host_emu_lib("hvx", false, 8 * 1024 * 1024))
 }
 
 fn host_emu_hmx_lib() -> &'static Arc<HostEmuLib> {
     static EMU_HMX: OnceLock<Arc<HostEmuLib>> = OnceLock::new();
-    EMU_HMX.get_or_init(|| compile_host_emu_lib("hmx", true))
+    EMU_HMX.get_or_init(|| compile_host_emu_lib("hmx", true, 8 * 1024 * 1024))
+}
+
+fn host_emu_hmx_4m_lib() -> &'static Arc<HostEmuLib> {
+    static EMU_HMX_4M: OnceLock<Arc<HostEmuLib>> = OnceLock::new();
+    EMU_HMX_4M.get_or_init(|| compile_host_emu_lib("hmx4m", true, 4 * 1024 * 1024))
 }
 
 struct HostEmuBackend {
@@ -1614,4 +1626,454 @@ fn dory2_tiny_hmx_b128_prefill_matches_cpu_and_hvx() {
         assert!(got == exp || gap < 2.0 * d_err);
         tok = exp;
     }
+}
+
+fn make_dory2_fitq_record(
+    rows: usize,
+    cols: usize,
+    code_name: &str,
+    rot_in: usize,
+    rot_out: usize,
+    rng: &mut u64,
+) -> Vec<u8> {
+    let s_row: Vec<f32> = if code_name == "plain8" {
+        (0..rows)
+            .map(|_| 0.0005 * (0.5 + 0.5 * ((splitmix64_next(rng) & 255) as f32 / 255.0)))
+            .collect()
+    } else {
+        (0..rows)
+            .map(|_| 0.008 * (0.5 + 0.5 * ((splitmix64_next(rng) & 255) as f32 / 255.0)))
+            .collect()
+    };
+    let in_sw = (rot_in > 1).then(|| {
+        (0..cols.div_ceil(32))
+            .map(|_| splitmix64_next(rng) as u32)
+            .collect::<Vec<u32>>()
+    });
+    let out_sw = (rot_out > 1).then(|| {
+        (0..rows.div_ceil(32))
+            .map(|_| splitmix64_next(rng) as u32)
+            .collect::<Vec<u32>>()
+    });
+    let (code_id, unit, raw) = if code_name == "plain8" {
+        let b: Vec<u8> = (0..rows * cols)
+            .map(|_| (splitmix64_next(rng) & 255) as u8)
+            .collect();
+        (FITQ_PLAIN8_CODE_ID, 1.0f32, b)
+    } else {
+        let spec = fitq_code_by_name(code_name).unwrap();
+        let nw = (rows / 16) * (cols / 16) * spec.words_per_tile;
+        let b: Vec<u8> = (0..nw)
+            .flat_map(|_| (splitmix64_next(rng) as u32).to_le_bytes())
+            .collect();
+        (spec.id, 0.0625f32, b)
+    };
+    pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id,
+            rot_in,
+            rot_out,
+            unit,
+            streams_or_u8: &raw,
+            s_row: &s_row,
+            out_signs_words: out_sw.as_deref(),
+            in_signs_words: in_sw.as_deref(),
+        },
+    )
+    .unwrap()
+    .0
+}
+
+fn build_tiny_fitq_pack() -> TempPack {
+    build_tiny_fitq_pack_ex(false)
+}
+
+fn build_tiny_fitq_pack_ex(mixed: bool) -> TempPack {
+    let cfg = tiny_hvx_config();
+    let hs = cfg.hidden_size;
+    let inter = cfg.intermediate_size;
+    let nh = cfg.num_attention_heads;
+    let nk = cfg.num_key_value_heads;
+    let hd = cfg.head_dim;
+    let hv = cfg.gdp_value_heads;
+    let m = cfg.gdp_writes;
+    let kern = cfg.conv_kernel;
+    let vd = cfg.gdp_value_total();
+    let conv_ch = cfg.conv_channels();
+    let rank = cfg.adapter_rank;
+    let cond_rows = cfg.cond_rows();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "aegon_dory2_fitq_tiny_{}_{seq}.aegon",
+        std::process::id()
+    ));
+    let mut writer = AegonWriter::create(
+        &path,
+        ArchId::Dory2,
+        &cfg.to_json_bytes(),
+        &minimal_tokenizer_bytes(cfg.vocab_size),
+    )
+    .unwrap();
+    let mut rng = 0xD027_F170_1234_5678u64;
+    let code_specs: [(&str, usize, usize); 7] = [
+        ("fq2p5", 64, 1),
+        ("fq2p5", 64, 32),
+        ("fq2p5", 256, 64),
+        ("fq4", 64, 1),
+        ("fq4", 64, 32),
+        ("plain8", 1, 1),
+        ("plain8", 64, 32),
+    ];
+    let mut add_fitq = |w: &mut AegonWriter, name: &str, r: usize, c: usize, idx: usize| {
+        let (cn, ri, ro) = code_specs[idx % code_specs.len()];
+        let rec = make_dory2_fitq_record(r, c, cn, ri, ro, &mut rng);
+        w.add_tensor_with_flags(name, DType::Fitq, &[r as u64, c as u64], 0, &rec)
+            .unwrap();
+    };
+
+    let emb = gen_vec("fitq.emb", cfg.vocab_size * hs, 0.5, 0.0);
+    add_q4_matrix(&mut writer, "token_embd.weight", &emb, cfg.vocab_size, hs, true);
+    let lm = gen_vec("fitq.lm", cfg.vocab_size * hs, lin_scale(hs, 0.6), 0.0);
+    add_q4_matrix(&mut writer, "output.weight", &lm, cfg.vocab_size, hs, false);
+    let norm_f = gen_vec("fitq.norm_f", hs, 0.05, 1.0);
+    writer.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &f32_slice_bytes(&norm_f)).unwrap();
+    let entry_norm = gen_vec("fitq.entry_norm", hs, 0.05, 1.0);
+    writer.add_tensor("loop.entry_norm.weight", DType::F32, &[hs as u64], &f32_slice_bytes(&entry_norm)).unwrap();
+    let base_alpha: Vec<f32> = gen_vec("fitq.base_alpha", hs, 0.4, -0.3)
+        .into_iter()
+        .map(softplus_f32)
+        .collect();
+    writer.add_tensor("loop.base_alpha", DType::F32, &[hs as u64], &f32_slice_bytes(&base_alpha)).unwrap();
+    for name in ["loop.entry_gamma", "loop.entry_beta", "loop.input_mix", "loop.exit_gate"] {
+        let tbl = gen_vec(name, cond_rows * hs, 0.05, 0.0);
+        writer.add_tensor(name, DType::F32, &[cond_rows as u64, hs as u64], &f32_slice_bytes(&tbl)).unwrap();
+    }
+    add_fitq(&mut writer, "loop.state_proj.weight", hs, hs, 0);
+    let sp_b = gen_vec("fitq.sp_b", hs, 0.05, 0.0);
+    writer.add_tensor("loop.state_proj.bias", DType::F32, &[hs as u64], &f32_slice_bytes(&sp_b)).unwrap();
+
+    for l in 0..cfg.num_layers() {
+        let ap = format!("blk.{l}");
+        let norm = gen_vec(&format!("{ap}.norm"), hs, 0.05, 1.0);
+        writer.add_tensor(&format!("{ap}.norm.weight"), DType::F32, &[hs as u64], &f32_slice_bytes(&norm)).unwrap();
+        match cfg.region(l) {
+            Dory2Region::Input => {}
+            Dory2Region::Recurrent | Dory2Region::Output => {
+                let rows = if cfg.region(l) == Dory2Region::Recurrent { cond_rows } else { cfg.max_loops };
+                add_fitq(&mut writer, &format!("{ap}.loop_down.weight"), rank, hs, l * 6 + 4);
+                add_fitq(&mut writer, &format!("{ap}.loop_up.weight"), hs, rank, l * 6 + 5);
+                for head in ["loop_gamma", "loop_beta", "loop_gate"] {
+                    let tbl = gen_vec(&format!("{ap}.{head}"), rows * hs, 0.05, 0.0);
+                    writer.add_tensor(&format!("{ap}.{head}"), DType::F32, &[rows as u64, hs as u64], &f32_slice_bytes(&tbl)).unwrap();
+                }
+                let ag = gen_vec(&format!("{ap}.loop_ag"), rows * rank, 0.05, 0.1);
+                writer.add_tensor(&format!("{ap}.loop_adapter_gate"), DType::F32, &[rows as u64, rank as u64], &f32_slice_bytes(&ag)).unwrap();
+            }
+        }
+        match cfg.layer_kinds[l] {
+            Dory2LayerKind::Gdp => {
+                add_fitq(&mut writer, &format!("{ap}.gdp_in.weight"), cfg.gdp_in_rows(), hs, l * 6);
+                add_fitq(&mut writer, &format!("{ap}.gdp_out.weight"), hs, vd, l * 6 + 1);
+                let conv = gen_vec(&format!("{ap}.conv"), conv_ch * kern, 0.3, 0.0);
+                writer.add_tensor(&format!("{ap}.gdp_conv.weight"), DType::F32, &[conv_ch as u64, kern as u64], &f32_slice_bytes(&conv)).unwrap();
+                let a_log = gen_vec(&format!("{ap}.a_log"), hv, 0.5, -1.5);
+                writer.add_tensor(&format!("{ap}.gdp_a_log"), DType::F32, &[hv as u64], &f32_slice_bytes(&a_log)).unwrap();
+                let dt_bias = gen_vec(&format!("{ap}.dt_bias"), hv, 0.5, -0.5);
+                writer.add_tensor(&format!("{ap}.gdp_dt_bias"), DType::F32, &[hv as u64], &f32_slice_bytes(&dt_bias)).unwrap();
+                let gnorm = gen_vec(&format!("{ap}.gnorm"), vd, 0.05, 1.0);
+                writer.add_tensor(&format!("{ap}.gdp_norm.weight"), DType::F32, &[vd as u64], &f32_slice_bytes(&gnorm)).unwrap();
+            }
+            Dory2LayerKind::Attention => {
+                add_fitq(&mut writer, &format!("{ap}.attn_q.weight"), nh * hd, hs, l * 6);
+                if mixed {
+                    let kw = gen_vec(&format!("{ap}.k"), nk * hd * hs, 0.05, 0.0);
+                    let vw = gen_vec(&format!("{ap}.v"), nk * hd * hs, 0.05, 0.0);
+                    add_q4_matrix(&mut writer, &format!("{ap}.attn_k.weight"), &kw, nk * hd, hs, false);
+                    add_q4_matrix(&mut writer, &format!("{ap}.attn_v.weight"), &vw, nk * hd, hs, false);
+                } else {
+                    add_fitq(&mut writer, &format!("{ap}.attn_k.weight"), nk * hd, hs, l * 6 + 1);
+                    add_fitq(&mut writer, &format!("{ap}.attn_v.weight"), nk * hd, hs, l * 6 + 2);
+                }
+                add_fitq(&mut writer, &format!("{ap}.attn_output.weight"), hs, nh * hd, l * 6 + 3);
+            }
+            Dory2LayerKind::Mlp => {
+                add_fitq(&mut writer, &format!("{ap}.ffn_up.weight"), inter, hs, l * 6);
+                if mixed {
+                    let dw = gen_vec(&format!("{ap}.down"), hs * inter, 0.05, 0.0);
+                    add_q4_matrix(&mut writer, &format!("{ap}.ffn_down.weight"), &dw, hs, inter, false);
+                } else {
+                    add_fitq(&mut writer, &format!("{ap}.ffn_down.weight"), hs, inter, l * 6 + 1);
+                }
+            }
+        }
+        let _ = m;
+    }
+
+    writer.finish().unwrap();
+    TempPack { path }
+}
+
+#[test]
+fn dory2_dense_fitq_hvx_and_hmx_parity() {
+    let pack = build_tiny_fitq_pack();
+    let cpu_ws = WeightSource::open(&pack.path).unwrap();
+    let cpu_model = Arc::new(Dory2CpuModel::load(cpu_ws).unwrap());
+    let prompt: Vec<u32> = (0..32u32).map(|i| (i * 11 + 5) % 319).collect();
+
+    let mut cpu = Dory2CpuSession::with_options(
+        Arc::clone(&cpu_model),
+        128,
+        2,
+        2,
+        Dory2KvMode::PerLoop,
+    )
+    .unwrap();
+    cpu.prefill_tokens(&prompt).unwrap();
+    let cpu_top = argmax_slice(&cpu.logits);
+
+    for (label, lib, bsz, expect_hmx) in [
+        ("b1_hvx", host_emu_lib(), 1usize, false),
+        ("b4_hvx", host_emu_lib(), 4usize, false),
+        ("b32_hmx_8m", host_emu_hmx_lib(), 32usize, true),
+        ("b32_hmx_4m", host_emu_hmx_4m_lib(), 32usize, true),
+    ] {
+        let hex_ws = WeightSource::open(&pack.path).unwrap();
+        let backend: Arc<dyn Dory2DspBackend> = Arc::new(HostEmuBackend {
+            lib: Arc::clone(lib),
+        });
+        let hex_model = Arc::new(
+            Dory2HexagonModel::load_with_backend(hex_ws, 128, KvFormat::Q8G32, backend).unwrap(),
+        );
+        let mut sess = Dory2HexagonSession::with_options(
+            Arc::clone(&hex_model),
+            128,
+            2,
+            2,
+            Dory2KvMode::PerLoop,
+        )
+        .unwrap();
+        if bsz == 1 {
+            for &t in &prompt {
+                sess.forward_token(t, true).unwrap();
+            }
+        } else {
+            for chunk in prompt.chunks(bsz) {
+                sess.prefill_tokens(chunk).unwrap();
+            }
+        }
+        let st = sess.last_step_stats();
+        if expect_hmx {
+            assert!(st[7] > 0, "{label}: expected HMX FITQ dispatches > 0, stats={st:?}");
+            assert_eq!(st[8], 0, "{label}: unexpected HMX fallback, stats={st:?}");
+        }
+        let got = sess.read_logits().unwrap().to_vec();
+        let (cos, max_err) = cosine_and_max_err(&cpu.logits, &got);
+        let got_top = argmax_slice(&got);
+        eprintln!(
+            "DORY2 FITQ {label}: cos={cos:.6} max_err={max_err:.4e} top={got_top} cpu_top={cpu_top} hmx_ran={} fb={}",
+            st[7], st[8]
+        );
+        assert!(
+            cos > 0.9999,
+            "{label}: cos={cos:.6} max_err={max_err:.4e} below 0.9999"
+        );
+        assert_eq!(got_top, cpu_top, "{label}: argmax mismatch");
+    }
+
+    let mixed_pack = build_tiny_fitq_pack_ex(true);
+    let m_cpu_ws = WeightSource::open(&mixed_pack.path).unwrap();
+    let m_cpu_model = Arc::new(Dory2CpuModel::load(m_cpu_ws).unwrap());
+    let mut m_cpu = Dory2CpuSession::with_options(
+        Arc::clone(&m_cpu_model),
+        128,
+        2,
+        2,
+        Dory2KvMode::PerLoop,
+    )
+    .unwrap();
+    m_cpu.prefill_tokens(&prompt).unwrap();
+    let m_cpu_top = argmax_slice(&m_cpu.logits);
+    for (label, lib, bsz, expect_hmx) in [
+        ("mixed_b1_hvx", host_emu_lib(), 1usize, false),
+        ("mixed_b4_hvx", host_emu_lib(), 4usize, false),
+        ("mixed_b32_hmx_8m", host_emu_hmx_lib(), 32usize, true),
+    ] {
+        let hex_ws = WeightSource::open(&mixed_pack.path).unwrap();
+        let backend: Arc<dyn Dory2DspBackend> = Arc::new(HostEmuBackend {
+            lib: Arc::clone(lib),
+        });
+        let hex_model = Arc::new(
+            Dory2HexagonModel::load_with_backend(hex_ws, 128, KvFormat::Q8G32, backend).unwrap(),
+        );
+        let mut sess = Dory2HexagonSession::with_options(
+            Arc::clone(&hex_model),
+            128,
+            2,
+            2,
+            Dory2KvMode::PerLoop,
+        )
+        .unwrap();
+        if bsz == 1 {
+            for &t in &prompt {
+                sess.forward_token(t, true).unwrap();
+            }
+        } else {
+            for chunk in prompt.chunks(bsz) {
+                sess.prefill_tokens(chunk).unwrap();
+            }
+        }
+        let st = sess.last_step_stats();
+        if expect_hmx {
+            assert!(st[7] > 0, "{label}: expected HMX dispatches > 0, stats={st:?}");
+            assert_eq!(st[8], 0, "{label}: unexpected HMX fallback, stats={st:?}");
+        }
+        let got = sess.read_logits().unwrap().to_vec();
+        let (cos, max_err) = cosine_and_max_err(&m_cpu.logits, &got);
+        let got_top = argmax_slice(&got);
+        assert!(
+            cos > 0.9995,
+            "{label}: cos={cos:.6} max_err={max_err:.4e} below 0.9995"
+        );
+        assert_eq!(got_top, m_cpu_top, "{label}: argmax mismatch");
+    }
+}
+
+#[test]
+fn dory2_dense_fitq_va_budget_and_cols_256_validation() {
+    let fitq_pack = build_tiny_fitq_pack();
+    let q4_pack = build_tiny_hvx_pack();
+    let ws_fitq = WeightSource::open(&fitq_pack.path).unwrap();
+    let ws_q4 = WeightSource::open(&q4_pack.path).unwrap();
+    let cfg = ws_fitq.load_dory2_config().unwrap();
+
+    validate_dory2_hexagon_weights(&cfg, &ws_fitq).unwrap();
+
+    let mut bad_lm_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let bad_lm_path = std::env::temp_dir().join(format!(
+        "aegon_dory2_bad_fitq_lm_{}_{}.aegon",
+        std::process::id(),
+        bad_lm_seq
+    ));
+    {
+        let mut wr = AegonWriter::create(
+            &bad_lm_path,
+            ArchId::Dory2,
+            &cfg.to_json_bytes(),
+            &minimal_tokenizer_bytes(cfg.vocab_size),
+        )
+        .unwrap();
+        let spec = aegon_core::fitq::fitq_code_by_name("fq2").unwrap();
+        let raw = vec![0x5Au8; (cfg.vocab_size / 16) * (cfg.hidden_size / 16) * spec.words_per_tile * 4];
+        let s_row = vec![0.01f32; cfg.vocab_size];
+        let (rec, _) = aegon_core::fitq::pack_fitq_matrix_record(
+            cfg.vocab_size,
+            cfg.hidden_size,
+            &aegon_core::fitq::FitqMatrixPackInput {
+                code_id: spec.id,
+                rot_in: 1,
+                rot_out: 1,
+                unit: spec.default_unit,
+                streams_or_u8: &raw,
+                s_row: &s_row,
+                out_signs_words: None,
+                in_signs_words: None,
+            },
+        )
+        .unwrap();
+        wr.add_tensor(
+            "output.weight",
+            DType::Fitq,
+            &[cfg.vocab_size as u64, cfg.hidden_size as u64],
+            &rec,
+        )
+        .unwrap();
+        wr.finish().unwrap();
+    }
+    let bad_lm_pack = TempPack { path: bad_lm_path };
+    let bad_lm_ws = WeightSource::open(&bad_lm_pack.path).unwrap();
+    let bad_lm_err = validate_dory2_hexagon_weights(&cfg, &bad_lm_ws)
+        .expect_err("Dory2 Hexagon validator must reject FITQ output.weight");
+    assert!(bad_lm_err.contains("output.weight"), "unexpected err: {bad_lm_err}");
+
+    bad_lm_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let bad_had_path = std::env::temp_dir().join(format!(
+        "aegon_dory2_bad_fitq_had_{}_{}.aegon",
+        std::process::id(),
+        bad_lm_seq
+    ));
+    {
+        let mut wr = AegonWriter::create(
+            &bad_had_path,
+            ArchId::Dory2,
+            &cfg.to_json_bytes(),
+            &minimal_tokenizer_bytes(cfg.vocab_size),
+        )
+        .unwrap();
+        let spec = aegon_core::fitq::fitq_code_by_name("fq2").unwrap();
+        let raw = vec![0x5Au8; (cfg.hidden_size / 16) * (cfg.adapter_rank / 16) * spec.words_per_tile * 4];
+        let s_row = vec![0.01f32; cfg.hidden_size];
+        let (rec, _) = aegon_core::fitq::pack_fitq_matrix_record(
+            cfg.hidden_size,
+            cfg.adapter_rank,
+            &aegon_core::fitq::FitqMatrixPackInput {
+                code_id: spec.id,
+                rot_in: 1,
+                rot_out: 1,
+                unit: spec.default_unit,
+                streams_or_u8: &raw,
+                s_row: &s_row,
+                out_signs_words: None,
+                in_signs_words: None,
+            },
+        )
+        .unwrap();
+        wr.add_tensor_with_flags(
+            "blk.1.loop_up.weight",
+            DType::Fitq,
+            &[cfg.hidden_size as u64, cfg.adapter_rank as u64],
+            6,
+            &rec,
+        )
+        .unwrap();
+        wr.finish().unwrap();
+    }
+    let bad_had_pack = TempPack { path: bad_had_path };
+    let bad_had_ws = WeightSource::open(&bad_had_pack.path).unwrap();
+    let bad_had_err = validate_dory2_hexagon_weights(&cfg, &bad_had_ws)
+        .expect_err("Dory2 Hexagon validator must reject FITQ with non-zero had_log2 at cols=256");
+    assert!(bad_had_err.contains("had_log2"), "unexpected err: {bad_had_err}");
+
+    let planned_fitq = planned_dory2_hexagon_bytes_with_format(
+        &ws_fitq,
+        256,
+        2,
+        Dory2KvMode::PerLoop,
+        KvFormat::Q8G32,
+    )
+    .unwrap();
+    let planned_q4 = planned_dory2_hexagon_bytes_with_format(
+        &ws_q4,
+        256,
+        2,
+        Dory2KvMode::PerLoop,
+        KvFormat::Q8G32,
+    )
+    .unwrap();
+    assert_ne!(
+        planned_fitq, planned_q4,
+        "Dory2 FITQ budget must reflect FITQ sizes rather than Q4 sizes"
+    );
+
+    let max_ctx_fitq =
+        dory2_max_hexagon_ctx(&ws_fitq, 2, Dory2KvMode::PerLoop, KvFormat::Q8G32).unwrap();
+    assert!(max_ctx_fitq >= 256, "unexpected max_ctx_fitq={max_ctx_fitq}");
+
+    let v75_win = hexagon_window_bytes_for_arch(false, Some(0x75));
+    let legacy_win = hexagon_window_bytes_for_arch(false, Some(0x68));
+    assert_eq!(v75_win, HEXAGON_DENSE_MAPPED_RPCMEM_BYTES);
+    assert_eq!(legacy_win, HEXAGON_LEGACY_MAPPED_RPCMEM_BYTES);
+    assert!(planned_fitq <= legacy_win);
+    assert!(planned_fitq <= v75_win);
 }

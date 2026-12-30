@@ -61,9 +61,10 @@ pub struct Dory2LayerDesc {
     pub state1_off: u32,
     pub mat_dtypes: u32,
     pub had_log2_pack: u32,
+    pub fitq_mask: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<Dory2LayerDesc>() == 136);
+const _: () = assert!(std::mem::size_of::<Dory2LayerDesc>() == 140);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

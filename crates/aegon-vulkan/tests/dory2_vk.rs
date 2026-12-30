@@ -1020,3 +1020,368 @@ fn real_pack_q4_profile_k2() {
         print_profile("PREFILL 128 K=2", tot, rows);
     }
 }
+
+#[test]
+fn tiny_model_fitq_vk_matches_cpu() {
+    run_tiny_model_fitq_vk_matches_cpu(false);
+    run_tiny_model_fitq_vk_matches_cpu(true);
+}
+
+fn run_tiny_model_fitq_vk_matches_cpu(mixed_qkv: bool) {
+    use aegon_core::fitq::{
+        FITQ_PLAIN8_CODE_ID, FitqMatrixPackInput, fitq_code_by_name, pack_fitq_matrix_record,
+    };
+
+    let make_sign_words = |n: usize, state: &mut u64| -> Vec<u32> {
+        (0..n.div_ceil(32))
+            .map(|_| splitmix64_next(state) as u32)
+            .collect()
+    };
+    let add_fitq_matrix = |writer: &mut AegonWriter,
+                           name: &str,
+                           rows: usize,
+                           cols: usize,
+                           code_name: &str,
+                           rot_in: usize,
+                           rot_out: usize| {
+        let mut state = fnv1a64(name);
+        let s_row: Vec<f32> = if code_name == "plain8" {
+            (0..rows)
+                .map(|r| 0.00025 + 0.000003 * (r as f32))
+                .collect()
+        } else {
+            (0..rows)
+                .map(|r| 0.002 + 0.00003 * (r as f32))
+                .collect()
+        };
+        let in_sw = (rot_in > 1).then(|| make_sign_words(cols, &mut state));
+        let out_sw = (rot_out > 1).then(|| make_sign_words(rows, &mut state));
+        let (code_id, unit, raw) = if code_name == "plain8" {
+            let bytes: Vec<u8> = (0..rows * cols)
+                .map(|_| (splitmix64_next(&mut state) & 0xFF) as u8)
+                .collect();
+            (FITQ_PLAIN8_CODE_ID, 1.0f32, bytes)
+        } else {
+            let spec = fitq_code_by_name(code_name).unwrap();
+            let nw = (rows / 16) * (cols / 16) * spec.words_per_tile;
+            let mut bytes = Vec::with_capacity(nw * 4);
+            for _ in 0..nw {
+                bytes.extend_from_slice(&(splitmix64_next(&mut state) as u32).to_le_bytes());
+            }
+            (spec.id, spec.default_unit, bytes)
+        };
+        let (rec, _) = pack_fitq_matrix_record(
+            rows,
+            cols,
+            &FitqMatrixPackInput {
+                code_id,
+                rot_in,
+                rot_out,
+                unit,
+                streams_or_u8: &raw,
+                s_row: &s_row,
+                in_signs_words: in_sw.as_deref(),
+                out_signs_words: out_sw.as_deref(),
+            },
+        )
+        .unwrap();
+        writer
+            .add_tensor(name, DType::Fitq, &[rows as u64, cols as u64], &rec)
+            .unwrap();
+    };
+
+    let mut cfg = tiny_config();
+    cfg.gdp_writes = 3;
+    let hs = cfg.hidden_size;
+    let inter = cfg.intermediate_size;
+    let nh = cfg.num_attention_heads;
+    let nk = cfg.num_key_value_heads;
+    let hd = cfg.head_dim;
+    let hv = cfg.gdp_value_heads;
+    let kern = cfg.conv_kernel;
+    let vd = cfg.gdp_value_total();
+    let conv_ch = cfg.conv_channels();
+    let rank = cfg.adapter_rank;
+    let cd = 64usize;
+    let cond_rows = cfg.cond_rows();
+
+    let mlp0_w = gen_vec("model.loop_conditioner.mlp.0.weight", cd * 2 * cd, lin_scale(2 * cd, 0.5), 0.0);
+    let mlp0_b = gen_vec("model.loop_conditioner.mlp.0.bias", cd, 0.05, 0.0);
+    let mlp2_w = gen_vec("model.loop_conditioner.mlp.2.weight", cd * cd, lin_scale(cd, 0.5), 0.0);
+    let mlp2_b = gen_vec("model.loop_conditioner.mlp.2.bias", cd, 0.05, 0.0);
+
+    let eval_cond = |progress: f64, budget: f64| -> Vec<f64> {
+        let half = cd / 2;
+        let mut x = Vec::with_capacity(2 * cd);
+        for val in [progress, budget] {
+            let mut cos_v = Vec::with_capacity(half);
+            let mut sin_v = Vec::with_capacity(half);
+            for i in 0..half {
+                let fr = (-(100.0f64.ln()) * (i as f64) / (half as f64)).exp();
+                let a = val * fr * 100.0;
+                cos_v.push(a.cos());
+                sin_v.push(a.sin());
+            }
+            x.extend_from_slice(&cos_v);
+            x.extend_from_slice(&sin_v);
+        }
+        let mut h = linear_f64(&mlp0_w, &mlp0_b, cd, 2 * cd, &x);
+        for v in &mut h {
+            *v = silu_f64(*v);
+        }
+        linear_f64(&mlp2_w, &mlp2_b, cd, cd, &h)
+    };
+
+    let mut rec_cvs = Vec::with_capacity(cond_rows);
+    for loops in 1..=cfg.max_loops {
+        let budget = (loops as f64) / (cfg.max_loops as f64);
+        for k in 0..loops {
+            let progress = ((k + 1) as f64) / (loops as f64);
+            rec_cvs.push((k, eval_cond(progress, budget)));
+        }
+    }
+    let mut out_cvs = Vec::with_capacity(cfg.max_loops);
+    for loops in 1..=cfg.max_loops {
+        let budget = (loops as f64) / (cfg.max_loops as f64);
+        out_cvs.push(eval_cond(1.0, budget));
+    }
+
+    let make_table_rec = |prefix: &str, out_dim: usize, zero_k0: bool| -> Vec<f32> {
+        let w = gen_vec(&format!("{prefix}.weight"), out_dim * cd, lin_scale(cd, 0.25), 0.0);
+        let b = gen_vec(&format!("{prefix}.bias"), out_dim, 0.05, 0.0);
+        let mut tbl = vec![0.0f32; cond_rows * out_dim];
+        for (row_idx, (k, cv)) in rec_cvs.iter().enumerate() {
+            if zero_k0 && *k == 0 {
+                continue;
+            }
+            let vals = linear_f64(&w, &b, out_dim, cd, cv);
+            for j in 0..out_dim {
+                tbl[row_idx * out_dim + j] = vals[j] as f32;
+            }
+        }
+        tbl
+    };
+
+    let make_table_out = |prefix: &str, out_dim: usize| -> Vec<f32> {
+        let w = gen_vec(&format!("{prefix}.weight"), out_dim * cd, lin_scale(cd, 0.25), 0.0);
+        let b = gen_vec(&format!("{prefix}.bias"), out_dim, 0.05, 0.0);
+        let mut tbl = vec![0.0f32; cfg.max_loops * out_dim];
+        for (row_idx, cv) in out_cvs.iter().enumerate() {
+            let vals = linear_f64(&w, &b, out_dim, cd, cv);
+            for j in 0..out_dim {
+                tbl[row_idx * out_dim + j] = vals[j] as f32;
+            }
+        }
+        tbl
+    };
+
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "aegon_dory2_vk_fitq_{}_{seq}.aegon",
+        std::process::id()
+    ));
+    let mut writer = AegonWriter::create(
+        &path,
+        ArchId::Dory2,
+        &cfg.to_json_bytes(),
+        &minimal_tokenizer_bytes(cfg.vocab_size),
+    )
+    .unwrap();
+
+    let emb = gen_vec("model.embed_tokens.weight", cfg.vocab_size * hs, 0.5, 0.0);
+    add_matrix(&mut writer, "token_embd.weight", &emb, cfg.vocab_size, hs, TinyWeightFmt::Q4G32, true);
+    let lm = gen_vec("lm_head.weight", cfg.vocab_size * hs, lin_scale(hs, 0.6), 0.0);
+    add_matrix(&mut writer, "output.weight", &lm, cfg.vocab_size, hs, TinyWeightFmt::Q4G32, false);
+    let norm_f = gen_vec("model.norm_f.weight", hs, 0.1, 1.0);
+    writer.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &f32_slice_bytes(&norm_f)).unwrap();
+
+    let entry_norm = gen_vec("model.loop_seam.entry_norm.weight", hs, 0.1, 1.0);
+    writer.add_tensor("loop.entry_norm.weight", DType::F32, &[hs as u64], &f32_slice_bytes(&entry_norm)).unwrap();
+    let base_alpha_raw = gen_vec("model.state_update.base_alpha_raw", hs, 0.4, -0.3);
+    let base_alpha: Vec<f32> = base_alpha_raw.into_iter().map(softplus_f32).collect();
+    writer.add_tensor("loop.base_alpha", DType::F32, &[hs as u64], &f32_slice_bytes(&base_alpha)).unwrap();
+
+    for (dst, src, zero_k0) in [
+        ("loop.entry_gamma", "model.loop_seam.entry_gamma", true),
+        ("loop.entry_beta", "model.loop_seam.entry_beta", true),
+        ("loop.input_mix", "model.loop_seam.input_mix", true),
+        ("loop.exit_gate", "model.loop_seam.exit_gate", false),
+    ] {
+        let tbl = make_table_rec(src, hs, zero_k0);
+        writer
+            .add_tensor(dst, DType::F32, &[cond_rows as u64, hs as u64], &f32_slice_bytes(&tbl))
+            .unwrap();
+    }
+
+    add_fitq_matrix(&mut writer, "loop.state_proj.weight", hs, hs, "plain8", 64, 64);
+    let sp_b = gen_vec("model.state_update.proj.bias", hs, 0.05, 0.0);
+    writer.add_tensor("loop.state_proj.bias", DType::F32, &[hs as u64], &f32_slice_bytes(&sp_b)).unwrap();
+
+    let codes = ["fq2p5", "fq4", "fq1p5", "plain8"];
+    for l in 0..cfg.num_layers() {
+        let hp = format!("model.layers.{l}");
+        let ap = format!("blk.{l}");
+        let norm = gen_vec(&format!("{hp}.norm.weight"), hs, 0.1, 1.0);
+        writer
+            .add_tensor(&format!("{ap}.norm.weight"), DType::F32, &[hs as u64], &f32_slice_bytes(&norm))
+            .unwrap();
+        let c0 = codes[l % codes.len()];
+        let c1 = codes[(l + 1) % codes.len()];
+        let c2 = codes[(l + 2) % codes.len()];
+        let c3 = codes[(l + 3) % codes.len()];
+
+        match cfg.region(l) {
+            Dory2Region::Input => {}
+            Dory2Region::Recurrent => {
+                add_fitq_matrix(&mut writer, &format!("{ap}.loop_down.weight"), rank, hs, c0, 64, 1);
+                add_fitq_matrix(&mut writer, &format!("{ap}.loop_up.weight"), hs, rank, c1, 1, 64);
+                for (dst, head) in [
+                    ("loop_gamma", "gamma_head"),
+                    ("loop_beta", "beta_head"),
+                    ("loop_gate", "gate_head"),
+                ] {
+                    let tbl = make_table_rec(&format!("{hp}.loop_conditioning.{head}"), hs, false);
+                    writer
+                        .add_tensor(&format!("{ap}.{dst}"), DType::F32, &[cond_rows as u64, hs as u64], &f32_slice_bytes(&tbl))
+                        .unwrap();
+                }
+                let ag = make_table_rec(&format!("{hp}.loop_conditioning.adapter_gate"), rank, false);
+                writer
+                    .add_tensor(&format!("{ap}.loop_adapter_gate"), DType::F32, &[cond_rows as u64, rank as u64], &f32_slice_bytes(&ag))
+                    .unwrap();
+            }
+            Dory2Region::Output => {
+                add_fitq_matrix(&mut writer, &format!("{ap}.loop_down.weight"), rank, hs, c2, 64, 32);
+                add_fitq_matrix(&mut writer, &format!("{ap}.loop_up.weight"), hs, rank, c3, 32, 64);
+                for (dst, head) in [
+                    ("loop_gamma", "gamma_head"),
+                    ("loop_beta", "beta_head"),
+                    ("loop_gate", "gate_head"),
+                ] {
+                    let tbl = make_table_out(&format!("{hp}.loop_conditioning.{head}"), hs);
+                    writer
+                        .add_tensor(&format!("{ap}.{dst}"), DType::F32, &[cfg.max_loops as u64, hs as u64], &f32_slice_bytes(&tbl))
+                        .unwrap();
+                }
+                let ag = make_table_out(&format!("{hp}.loop_conditioning.adapter_gate"), rank);
+                writer
+                    .add_tensor(&format!("{ap}.loop_adapter_gate"), DType::F32, &[cfg.max_loops as u64, rank as u64], &f32_slice_bytes(&ag))
+                    .unwrap();
+            }
+        }
+
+        match cfg.layer_kinds[l] {
+            Dory2LayerKind::Mlp => {
+                add_fitq_matrix(&mut writer, &format!("{ap}.ffn_up.weight"), inter, hs, c0, 64, 64);
+                add_fitq_matrix(&mut writer, &format!("{ap}.ffn_down.weight"), hs, inter, c1, 64, 64);
+            }
+            Dory2LayerKind::Attention => {
+                add_fitq_matrix(&mut writer, &format!("{ap}.attn_q.weight"), nh * hd, hs, c0, 64, 64);
+                if mixed_qkv {
+                    let kw = gen_vec(&format!("{hp}.mixer.k_proj.weight"), nk * hd * hs, lin_scale(hs, 0.5), 0.0);
+                    let vw = gen_vec(&format!("{hp}.mixer.v_proj.weight"), nk * hd * hs, lin_scale(hs, 0.5), 0.0);
+                    add_matrix(&mut writer, &format!("{ap}.attn_k.weight"), &kw, nk * hd, hs, TinyWeightFmt::Q4G32, false);
+                    add_matrix(&mut writer, &format!("{ap}.attn_v.weight"), &vw, nk * hd, hs, TinyWeightFmt::Q4G32, false);
+                } else {
+                    add_fitq_matrix(&mut writer, &format!("{ap}.attn_k.weight"), nk * hd, hs, c1, 1, 64);
+                    add_fitq_matrix(&mut writer, &format!("{ap}.attn_v.weight"), nk * hd, hs, c2, 64, 1);
+                }
+                add_fitq_matrix(&mut writer, &format!("{ap}.attn_output.weight"), hs, nh * hd, c3, 64, 64);
+            }
+            Dory2LayerKind::Gdp => {
+                let gdp_in_rows = cfg.gdp_in_rows();
+                let gdp_code = if gdp_in_rows.is_multiple_of(16) && hs.is_multiple_of(16) {
+                    c0
+                } else {
+                    "plain8"
+                };
+                add_fitq_matrix(&mut writer, &format!("{ap}.gdp_in.weight"), gdp_in_rows, hs, gdp_code, 64, 1);
+                let conv = gen_vec(&format!("{hp}.mixer.conv1d.weight"), conv_ch * kern, 0.35, 0.0);
+                writer
+                    .add_tensor(&format!("{ap}.gdp_conv.weight"), DType::F32, &[conv_ch as u64, kern as u64], &f32_slice_bytes(&conv))
+                    .unwrap();
+                let a_log = gen_vec(&format!("{hp}.mixer.A_log"), hv, 0.5, -0.5);
+                writer
+                    .add_tensor(&format!("{ap}.gdp_a_log"), DType::F32, &[hv as u64], &f32_slice_bytes(&a_log))
+                    .unwrap();
+                let dt_bias = gen_vec(&format!("{hp}.mixer.dt_bias"), hv, 0.2, 0.0);
+                writer
+                    .add_tensor(&format!("{ap}.gdp_dt_bias"), DType::F32, &[hv as u64], &f32_slice_bytes(&dt_bias))
+                    .unwrap();
+                let gnorm = gen_vec(&format!("{hp}.mixer.norm.weight"), vd, 0.1, 1.0);
+                writer
+                    .add_tensor(&format!("{ap}.gdp_norm.weight"), DType::F32, &[vd as u64], &f32_slice_bytes(&gnorm))
+                    .unwrap();
+                add_fitq_matrix(&mut writer, &format!("{ap}.gdp_out.weight"), hs, vd, c1, 64, 64);
+            }
+        }
+    }
+
+    writer.finish().unwrap();
+    let pack = TempPack { path };
+
+    let vk = Arc::new(VkContext::new().expect("VkContext::new"));
+    let cpu_model = Arc::new(Dory2CpuModel::load(WeightSource::open(&pack.path).unwrap()).unwrap());
+    let vk_model = Arc::new(
+        Dory2VulkanModel::load_with_vk(WeightSource::open(&pack.path).unwrap(), 64, vk).unwrap(),
+    );
+
+    let prompt4: Vec<u32> = (0..4u32).map(|i| (i * 23 + 5) % cfg.vocab_size as u32).collect();
+    let prompt: Vec<u32> = (0..12u32).map(|i| (i * 19 + 7) % cfg.vocab_size as u32).collect();
+    let decode_toks: [u32; 4] = [31, 64, 127, 203];
+
+    if mixed_qkv {
+        let mut cpu_sess =
+            Dory2CpuSession::with_options(Arc::clone(&cpu_model), 64, 2, 2, Dory2KvMode::PerLoop).unwrap();
+        let mut vk_sess =
+            Dory2VulkanSession::with_options(Arc::clone(&vk_model), 64, 2, Dory2KvMode::PerLoop).unwrap();
+        cpu_sess.prefill_tokens(&prompt4).unwrap();
+        vk_sess.prefill_tokens(&prompt4).unwrap();
+        let (pf_abs, pf_rel, pf_cos) = compare_vecs(&vk_sess.logits, &cpu_sess.logits);
+        assert!(
+            pf_cos > 0.9999,
+            "dory2 mixed FITQ+Q4 prefill(4t) mismatch: cos={pf_cos:.8} rel={pf_rel:.3e} max_abs={pf_abs:.3e}"
+        );
+        assert_eq!(argmax(&vk_sess.logits), argmax(&cpu_sess.logits));
+    }
+
+    for kv_mode in [Dory2KvMode::PerLoop, Dory2KvMode::LastLoop] {
+        let mut cpu_sess =
+            Dory2CpuSession::with_options(Arc::clone(&cpu_model), 64, 2, 2, kv_mode).unwrap();
+        let mut vk_sess =
+            Dory2VulkanSession::with_options(Arc::clone(&vk_model), 64, 2, kv_mode).unwrap();
+
+        cpu_sess.prefill_tokens(&prompt).unwrap();
+        vk_sess.prefill_tokens(&prompt).unwrap();
+        let (pf_abs, pf_rel, pf_cos) = compare_vecs(&vk_sess.logits, &cpu_sess.logits);
+        let pf_am_vk = argmax(&vk_sess.logits);
+        let pf_am_cpu = argmax(&cpu_sess.logits);
+        eprintln!(
+            "[dory2_fitq {kv_mode:?}] prefill(12t): cos={pf_cos:.8} rel={pf_rel:.3e} max_abs={pf_abs:.3e} argmax vk={pf_am_vk} cpu={pf_am_cpu}"
+        );
+        assert!(
+            pf_cos > 0.9999,
+            "dory2 FITQ prefill mismatch mode={kv_mode:?}: cos={pf_cos:.8} rel={pf_rel:.3e} max_abs={pf_abs:.3e}"
+        );
+        assert_eq!(pf_am_vk, pf_am_cpu, "dory2 FITQ prefill argmax mismatch mode={kv_mode:?}");
+
+        for (step, &t) in decode_toks.iter().enumerate() {
+            cpu_sess.forward_token(t, true).unwrap();
+            vk_sess.forward_token(t, true).unwrap();
+            let (d_abs, d_rel, d_cos) = compare_vecs(&vk_sess.logits, &cpu_sess.logits);
+            let d_am_vk = argmax(&vk_sess.logits);
+            let d_am_cpu = argmax(&cpu_sess.logits);
+            eprintln!(
+                "[dory2_fitq {kv_mode:?}] decode({step}): cos={d_cos:.8} rel={d_rel:.3e} max_abs={d_abs:.3e} argmax vk={d_am_vk} cpu={d_am_cpu}"
+            );
+            assert!(
+                d_cos > 0.9999,
+                "dory2 FITQ decode step {step} mismatch mode={kv_mode:?}: cos={d_cos:.8} rel={d_rel:.3e} max_abs={d_abs:.3e}"
+            );
+            assert_eq!(
+                d_am_vk, d_am_cpu,
+                "dory2 FITQ decode step {step} argmax mismatch mode={kv_mode:?}"
+            );
+        }
+    }
+}
