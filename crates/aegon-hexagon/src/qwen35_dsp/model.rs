@@ -555,6 +555,7 @@ pub struct Qwen35HexagonModel {
     pub(super) sliding_restore_layers: Vec<SlidingRestoreLayer>,
     pub(super) static_mapped_bytes: u64,
     pub(super) model_pinned_bytes: u64,
+    pub(super) va_window_bytes: u64,
     pub(super) mem_avail_at_load: Option<u64>,
     pub(super) aux_tap_tracker: AuxTapOwnerTracker,
     pub(super) final_norm: Vec<f32>,
@@ -1166,22 +1167,25 @@ impl Qwen35HexagonModel {
         )?;
 
         let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
+        let window_bytes = hexagon_window_bytes_for_arch(has_moe, rpc.dsp_arch());
+        check_qwen35_hexagon_memory_budget_with_reserve(
+            total_slab_bytes.saturating_add(moe_min_cache_bytes),
+            state_total_bytes as u64,
+            snap_total_bytes,
+            va_reserve,
+            window_bytes,
+        )?;
         rpc.enable_unsigned_pd()?;
         let uri = rpc.dsp_skel_uri()?;
         let dsp_handle = rpc.open(uri)?;
 
-        let init_out = match rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024) {
-            Ok(out) => out,
-            Err(e) => {
-                rpc.close(dsp_handle);
-                return Err(e);
-            }
-        };
+        let mut load_guard = crate::fastrpc::LoadGuard::new(Arc::clone(&rpc), dsp_handle);
+
+        let init_out = rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024)?;
         let stripe_on = hvx_stripe_enabled(init_out[1]);
         let hmx_on = ((init_out[5] >> 40) & 1) != 0;
         let has_3d_moe = moe_expert_names.iter().any(|en| en.is_aegon_3d);
         if has_3d_moe && !stripe_on {
-            rpc.close(dsp_handle);
             return Err(
                 "Hexagon Q3/Q4 MoE requires VTCM striped HVX kernels (VTCM >= 6.5 MB and AEGON_HVX_NO_STRIPE unset)"
                     .into(),
@@ -1249,6 +1253,7 @@ impl Qwen35HexagonModel {
             let descs = plan.descs;
 
             let ptr = rpc.alloc_rpcmem(slab_size)?;
+            let guard_idx = load_guard.track(ptr, 0, slab_size);
             let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, slab_size) };
 
             let copy_f32 = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
@@ -1312,18 +1317,14 @@ impl Qwen35HexagonModel {
                 copy_slot(slab_slice, &format!("{p}.ffn_down.weight"), d.ffn_down_qs_off, 6, cfg.hidden_size, cfg.intermediate_size)?;
             }
 
-            let mut dsp_va = 0u64;
-            if let Ok(fd) = rpc.to_fd(ptr) {
-                let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: slab_size } }];
-                let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-                if let Ok(rva) = rpc.map_static(fd, ptr as u64, slab_size) {
-                    if rva != 0 && rva <= u32::MAX as u64 {
-                        dsp_va = rva;
-                    } else if rva != 0 {
-                        rpc.unmap_static(rva, slab_size);
-                    }
-                }
-            }
+            let dsp_va = crate::fastrpc::map_mandatory_rpcmem(
+                &rpc,
+                dsp_handle,
+                ptr,
+                slab_size,
+                &format!("qwen35 slab {start}..{end}"),
+            )?;
+            load_guard.set_va(guard_idx, dsp_va);
 
             let desc_template = Qwen35SlabDesc {
                 num_layers: (end - start) as u32,
@@ -1377,6 +1378,7 @@ impl Qwen35HexagonModel {
 
             for mut plan in moe_slab_plans {
                 let ptr = rpc.alloc_rpcmem(plan.slab_size)?;
+                let guard_idx = load_guard.track(ptr, 0, plan.slab_size);
                 let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, plan.slab_size) };
                 slab_slice.fill(0);
 
@@ -1442,23 +1444,14 @@ impl Qwen35HexagonModel {
                     }
                 }
 
-                let fd = rpc.to_fd(ptr).inspect_err(|_| rpc.free_rpcmem(ptr))?;
-                let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: plan.slab_size } }];
-                let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-                let dsp_va = match rpc.map_static(fd, ptr as u64, plan.slab_size) {
-                    Ok(rva) if rva != 0 && rva.saturating_add(plan.slab_size as u64) <= u32::MAX as u64 => rva,
-                    Ok(rva) => {
-                        if rva != 0 {
-                            rpc.unmap_static(rva, plan.slab_size);
-                        }
-                        rpc.free_rpcmem(ptr);
-                        return Err("failed to map MoE trunk slab into 32-bit Hexagon DSP VA".into());
-                    }
-                    Err(e) => {
-                        rpc.free_rpcmem(ptr);
-                        return Err(e);
-                    }
-                };
+                let dsp_va = crate::fastrpc::map_mandatory_rpcmem(
+                    &rpc,
+                    dsp_handle,
+                    ptr,
+                    plan.slab_size,
+                    &format!("qwen35 moe trunk slab {}..{}", plan.start, plan.end),
+                )?;
+                load_guard.set_va(guard_idx, dsp_va);
                 for mut d in plan.descs {
                     d.slab_dsp_va = dsp_va as u32;
                     layer_descs.push(d);
@@ -1542,12 +1535,13 @@ impl Qwen35HexagonModel {
                     let state_kv = (state_total_bytes as u64).saturating_add(snap_total_bytes);
                     let legacy_state_kv =
                         (legacy_st.total_bytes as u64).saturating_add(legacy_snap);
-                    crate::should_try_dsp_lm_head(
+                    crate::should_try_dsp_lm_head_with_window(
                         mandatory,
                         alloc_sz as u64,
                         va_reserve,
                         state_kv,
                         legacy_state_kv,
+                        window_bytes,
                     )
                 };
                 if try_dsp_lm
@@ -1574,11 +1568,12 @@ impl Qwen35HexagonModel {
                         let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
                         let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
                         if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
-                            if rva != 0 && rva <= u32::MAX as u64 {
+                            if rva != 0 && rva.saturating_add(alloc_sz as u64) <= u32::MAX as u64 {
                                 lm_head_ptr = ptr;
                                 lm_head_size = alloc_sz;
                                 lm_head_dsp_va = rva;
                                 lm_head_striped = want_lm_head_stripe;
+                                load_guard.track(ptr, rva, alloc_sz);
                             } else {
                                 if rva != 0 {
                                     rpc.unmap_static(rva, alloc_sz);
@@ -1652,6 +1647,7 @@ impl Qwen35HexagonModel {
                     meta_size = alloc_sz;
                     meta_dsp_va = mapped_va;
                     meta_final_norm_off = fn_off as u32;
+                    load_guard.track(ptr, mapped_va, alloc_sz);
                 } else {
                     rpc.free_rpcmem(ptr);
                 }
@@ -1670,6 +1666,7 @@ impl Qwen35HexagonModel {
             .saturating_add(lm_head_size as u64)
             .saturating_add(meta_size as u64);
 
+        load_guard.disarm();
         Ok(Self {
             weights,
             cfg,
@@ -1705,6 +1702,7 @@ impl Qwen35HexagonModel {
             sliding_restore_layers,
             static_mapped_bytes,
             model_pinned_bytes,
+            va_window_bytes: window_bytes,
             mem_avail_at_load,
             aux_tap_tracker: AuxTapOwnerTracker::new(),
             final_norm,

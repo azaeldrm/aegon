@@ -146,6 +146,10 @@ static inline void thread_handoff_sync(void) {
 }
 
 #ifdef __hexagon__
+#if __HVX_ARCH__ < 75
+#define HVX_WORKER_SPIN_ITERS 4096u
+#endif
+
 static void *persistent_hvx_worker(void *arg) {
     uint32_t tid = (uint32_t)(uintptr_t)arg;
     int locked = 0;
@@ -155,6 +159,45 @@ static void *persistent_hvx_worker(void *arg) {
     uint32_t last_epoch = 0;
     for (;;) {
         uint32_t ep;
+#if __HVX_ARCH__ < 75
+        uint32_t spins = 0u;
+        while ((ep = __atomic_load_n(&g_ctx.job_epoch, __ATOMIC_ACQUIRE)) == last_epoch) {
+            if (__atomic_load_n(&g_ctx.stop_flag, __ATOMIC_ACQUIRE)) {
+                if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+                return NULL;
+            }
+            if (spins >= HVX_WORKER_SPIN_ITERS
+                && qurt_futex_wait && qurt_futex_wake
+                && __atomic_load_n(&g_ctx.futex_disabled, __ATOMIC_ACQUIRE) == 0u) {
+                if (locked && qurt_hvx_unlock) {
+                    (void)qurt_hvx_unlock();
+                    locked = 0;
+                }
+                __atomic_fetch_add(&g_ctx.workers_sleeping, 1u, __ATOMIC_SEQ_CST);
+                ep = __atomic_load_n(&g_ctx.job_epoch, __ATOMIC_SEQ_CST);
+                uint32_t stop = __atomic_load_n(&g_ctx.stop_flag, __ATOMIC_SEQ_CST);
+                if (ep == last_epoch && !stop) {
+                    int frc = qurt_futex_wait((void *)&g_ctx.job_epoch, (int)last_epoch);
+                    if (frc != 0
+                        && __atomic_load_n(&g_ctx.job_epoch, __ATOMIC_ACQUIRE) == last_epoch
+                        && !__atomic_load_n(&g_ctx.stop_flag, __ATOMIC_ACQUIRE)) {
+                        __atomic_store_n(&g_ctx.futex_disabled, 1u, __ATOMIC_RELEASE);
+                    }
+                }
+                __atomic_fetch_sub(&g_ctx.workers_sleeping, 1u, __ATOMIC_SEQ_CST);
+                spins = 0u;
+                if (stop) {
+                    return NULL;
+                }
+                if (ep != last_epoch) {
+                    break;
+                }
+            } else {
+                __asm__ volatile("pause(#32)");
+                spins++;
+            }
+        }
+#else
         while ((ep = __atomic_load_n(&g_ctx.job_epoch, __ATOMIC_ACQUIRE)) == last_epoch) {
             if (__atomic_load_n(&g_ctx.stop_flag, __ATOMIC_ACQUIRE)) {
                 if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
@@ -162,11 +205,17 @@ static void *persistent_hvx_worker(void *arg) {
             }
             __asm__ volatile("pause(#32)");
         }
+#endif
         last_epoch = ep;
         if (__atomic_load_n(&g_ctx.stop_flag, __ATOMIC_ACQUIRE)) {
             if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
             return NULL;
         }
+#if __HVX_ARCH__ < 75
+        if (!locked && qurt_hvx_lock && qurt_hvx_lock(1) == 0) {
+            locked = 1;
+        }
+#endif
         thread_handoff_sync();
         run_worker_job(tid);
         thread_handoff_sync();
@@ -188,6 +237,11 @@ static inline void dispatch_current_job(void) {
     __atomic_store_n(&g_ctx.done_count, 0u, __ATOMIC_RELEASE);
     thread_handoff_sync();
     __atomic_fetch_add(&g_ctx.job_epoch, 1u, __ATOMIC_SEQ_CST);
+#if __HVX_ARCH__ < 75
+    if (qurt_futex_wake && __atomic_load_n(&g_ctx.workers_sleeping, __ATOMIC_SEQ_CST) != 0u) {
+        (void)qurt_futex_wake((void *)&g_ctx.job_epoch, (int)MAX_WORKERS);
+    }
+#endif
     run_worker_job(0);
     thread_handoff_sync();
     __atomic_fetch_add(&g_ctx.done_count, 1u, __ATOMIC_RELEASE);

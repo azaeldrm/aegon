@@ -523,6 +523,29 @@ pub(crate) fn plan_qwen35_moe_cache_with(
     unalloc_static_for_mem_guard: u64,
     env: Qwen35BudgetEnv,
 ) -> Qwen35MoeCachePlan {
+    plan_qwen35_moe_cache_with_window(
+        cfg,
+        moe,
+        expert_names,
+        max_expert_bytes,
+        static_mapped_bytes,
+        unalloc_static_for_mem_guard,
+        env,
+        HEXAGON_MAX_MAPPED_RPCMEM_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_qwen35_moe_cache_with_window(
+    cfg: &Qwen35Config,
+    moe: &MoeFfnConfig,
+    expert_names: &[ExpertNames],
+    max_expert_bytes: usize,
+    static_mapped_bytes: u64,
+    unalloc_static_for_mem_guard: u64,
+    env: Qwen35BudgetEnv,
+    va_window_bytes: u64,
+) -> Qwen35MoeCachePlan {
     let first_moe = moe.first_moe_layer.min(cfg.num_hidden_layers);
     let n_moe_layers = cfg.num_hidden_layers.saturating_sub(first_moe);
     let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
@@ -534,7 +557,7 @@ pub(crate) fn plan_qwen35_moe_cache_with(
         let floor_slots = (moe.top_k * 2).max(32).min(total_model_experts.max(1));
         let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
         let max_model_bytes = (total_model_experts as u64).saturating_mul(slot_stride);
-        let free_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+        let free_va = va_window_bytes
             .saturating_sub(static_mapped_bytes.saturating_add(LEGACY_3D_RUNTIME_VA_HEADROOM));
         let desired = env
             .explicit_cache_bytes
@@ -580,7 +603,7 @@ pub(crate) fn plan_qwen35_moe_cache_with(
         env.speculative_wanted,
         env.va_reserve_override_mb,
     );
-    let free_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+    let free_va = va_window_bytes
         .saturating_sub(static_mapped_bytes.saturating_add(va_reserve_bytes as u64));
 
     let pinned_ceiling = if let Some(mb) = env.pinned_ceiling_env_mb {
@@ -1179,6 +1202,53 @@ mod tests {
         assert!(key_classes[0..160].iter().all(|&c| c == 0));
         assert!(key_classes[160..200].iter().all(|&c| c == 1));
         assert!(key_classes[200..320].iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn plan_qwen35_moe_cache_with_window_respects_legacy_1536_mib_cap() {
+        let cfg = minicpm5_test_cfg();
+        let moe = cfg.moe.as_ref().unwrap();
+        let names = synthetic_mixed_minicpm5_expert_names(40);
+        let max_exp = ExpertDType::Q3G32.record_bytes(2048, 512);
+        let static_mapped: u64 = 755 * 1024 * 1024;
+        let legacy_win = crate::qwen35_dsp::HEXAGON_LEGACY_MAPPED_RPCMEM_BYTES;
+        assert_eq!(legacy_win, 1536 * 1024 * 1024);
+        let env = Qwen35BudgetEnv {
+            mem_avail: Some(12 * 1024 * 1024 * 1024),
+            mem_total: Some(12 * 1024 * 1024 * 1024),
+            margin_bytes: mem_guard::DEFAULT_MEM_MARGIN_BYTES,
+            explicit_cache_bytes: None,
+            pinned_ceiling_env_mb: None,
+            large_pct_override: None,
+            speculative_wanted: true,
+            va_reserve_override_mb: None,
+            clamp_explicit_to_ceiling: true,
+        };
+        let plan = plan_qwen35_moe_cache_with_window(
+            &cfg,
+            moe,
+            &names,
+            max_exp,
+            static_mapped,
+            static_mapped,
+            env,
+            legacy_win,
+        );
+        let total = static_mapped + plan.planned_cache_bytes + (plan.va_reserve_bytes as u64);
+        assert!(
+            total <= legacy_win,
+            "total={total} exceeds legacy window={legacy_win}"
+        );
+        let v75_plan = plan_qwen35_moe_cache_with(
+            &cfg,
+            moe,
+            &names,
+            max_exp,
+            static_mapped,
+            static_mapped,
+            env,
+        );
+        assert!(plan.planned_cache_bytes < v75_plan.planned_cache_bytes);
     }
 
     #[test]

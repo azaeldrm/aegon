@@ -57,7 +57,14 @@ _WORD_RE = re.compile(r"\S+")
 
 _LOGCAT_FAULT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("VK_ERROR_DEVICE_LOST", re.compile(r"VK_ERROR_DEVICE_LOST")),
-    ("fastrpc_shell_unsigned_3", re.compile(r"fastrpc_shell_unsigned_3")),
+    (
+        "fastrpc_shell_unsigned_3",
+        re.compile(
+            r"(?=.*fastrpc_shell_unsigned_3)"
+            r"(?=.*(?:crash|fault|fatal|abort|\bsig|error|\berr\b|fail|kill|died|stopped|exited|restart|\bssr\b|0x00000068|0x68\b|0xc08\b))",
+            re.I,
+        ),
+    ),
     ("SIGABRT", re.compile(r"\bSIGABRT\b")),
     ("SIGKILL", re.compile(r"\bSIGKILL\b")),
     ("SIGSEGV", re.compile(r"\bSIGSEGV\b")),
@@ -67,7 +74,18 @@ _LOGCAT_FAULT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"kgsl.*(?:fault|hang|page fault|gpu fault|context.*reset|iommu fault)", re.I),
     ),
     ("ERROR_0xC08", re.compile(r"Error code:\s*0xC08\b", re.I)),
-    ("NULL_MUTEX_LOCK", re.compile(r"pthread_mutex_lock\(\s*0x0\s*\)")),
+    ("NULL_MUTEX_LOCK", re.compile(r"pthread_mutex_lock\(\s*0x0\s*\)|FORTIFY:\s*pthread_mutex_lock")),
+    (
+        "CDSP_SSR",
+        re.compile(
+            r"(?i:cdsp daemon will restart|cdsp.*subsystem.*restart|subsystem.*cdsp.*restart|\bCDSP\s+SSR\b|\bSSR\b.*cdsp|cdsp.*\bSSR\b)"
+        ),
+    ),
+    (
+        "FASTRPC_RESET_0x68",
+        re.compile(r"\b0x00000068\b|(?:Error(?:\s+code)?:\s*|failed:\s*|Error\s+)0x68\b", re.I),
+    ),
+    ("REMOTE_MEM_MAP_FAILED", re.compile(r"remote_mem_map failed", re.I)),
 )
 
 

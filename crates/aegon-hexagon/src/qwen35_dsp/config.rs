@@ -218,11 +218,22 @@ pub const HEXAGON_MAX_MAPPED_RPCMEM_BYTES: u64 = 2355 * 1024 * 1024;
 
 pub const HEXAGON_DENSE_MAPPED_RPCMEM_BYTES: u64 = 3084 * 1024 * 1024;
 
+pub const HEXAGON_LEGACY_MAPPED_RPCMEM_BYTES: u64 = 1536 * 1024 * 1024;
+
 pub(crate) fn hexagon_window_bytes(has_moe: bool) -> u64 {
     if has_moe {
         HEXAGON_MAX_MAPPED_RPCMEM_BYTES
     } else {
         HEXAGON_DENSE_MAPPED_RPCMEM_BYTES
+    }
+}
+
+pub fn hexagon_window_bytes_for_arch(has_moe: bool, dsp_arch: Option<u32>) -> u64 {
+    let base = hexagon_window_bytes(has_moe);
+    if dsp_arch.is_some_and(|a| a < 0x75) {
+        base.min(HEXAGON_LEGACY_MAPPED_RPCMEM_BYTES)
+    } else {
+        base
     }
 }
 

@@ -60,6 +60,8 @@ __attribute__((weak)) extern int qurt_thread_join(uint32_t thread_id, int *statu
 __attribute__((weak)) extern void qurt_thread_exit(int status);
 __attribute__((weak)) extern uint32_t qurt_thread_get_id(void);
 __attribute__((weak)) extern int qurt_thread_attr_get(uint32_t thread_id, aegon_qurt_thread_attr_t *attr);
+__attribute__((weak)) extern int qurt_futex_wait(void *lock, int val);
+__attribute__((weak)) extern int qurt_futex_wake(void *lock, int n_to_wake);
 __attribute__((weak)) extern int pthread_create(void *tid, const void *attr, void *(*entry)(void *), void *arg);
 __attribute__((weak)) extern int pthread_join(uint32_t tid, void **retval);
 __attribute__((weak)) extern void *HAP_request_VTCM(unsigned int size, unsigned int single_page_flag);
@@ -174,6 +176,9 @@ static int op_shutdown(void) {
     __atomic_store_n(&g_ctx.stop_flag, 1u, __ATOMIC_SEQ_CST);
     thread_handoff_sync();
     __atomic_fetch_add(&g_ctx.job_epoch, 1u, __ATOMIC_SEQ_CST);
+#if __HVX_ARCH__ < 75
+    if (qurt_futex_wake) (void)qurt_futex_wake((void *)&g_ctx.job_epoch, (int)MAX_WORKERS);
+#endif
     if (g_ctx.workers_use_qurt) {
         uint32_t expected = (g_ctx.n_threads > 1u) ? (g_ctx.n_threads - 1u) : 0u;
         uint64_t t_wait = read_utimer();
@@ -217,6 +222,8 @@ static int op_shutdown(void) {
     g_hvx_last_op_end = 0u;
     g_ctx.workers_use_qurt = 0u;
     g_ctx.workers_exited = 0u;
+    g_ctx.workers_sleeping = 0u;
+    g_ctx.futex_disabled = 0u;
     g_ctx.initialized = 0;
     return 0;
 }

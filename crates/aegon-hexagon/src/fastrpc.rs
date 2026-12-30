@@ -525,6 +525,87 @@ impl FastRpc {
     }
 }
 
+pub(crate) fn map_mandatory_rpcmem(
+    rpc: &FastRpc,
+    dsp_handle: u64,
+    ptr: *mut u8,
+    size: usize,
+    label: &str,
+) -> Result<u64, String> {
+    let fd = rpc
+        .to_fd(ptr)
+        .map_err(|e| format!("{label}: CDSP 32-bit VA mapping failed (to_fd): {e}"))?;
+    let mut sync_args = [RemoteArg {
+        buf: RemoteBuf {
+            pv: ptr.cast(),
+            n_len: size,
+        },
+    }];
+    rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args)
+        .map_err(|e| format!("{label}: CDSP 32-bit VA mapping failed (sync): {e}"))?;
+    let rva = rpc
+        .map_static(fd, ptr as u64, size)
+        .map_err(|e| format!("{label}: CDSP 32-bit VA mapping failed: {e}"))?;
+    if rva == 0 || rva.saturating_add(size as u64) > u32::MAX as u64 {
+        if rva != 0 {
+            rpc.unmap_static(rva, size);
+        }
+        return Err(format!(
+            "{label}: CDSP 32-bit VA mapping failed (rva=0x{rva:x}, size={size} exceeds 32-bit range)"
+        ));
+    }
+    Ok(rva)
+}
+
+pub(crate) struct LoadGuard {
+    rpc: std::sync::Arc<FastRpc>,
+    dsp_handle: u64,
+    mapped: Vec<(*mut u8, u64, usize)>,
+    active: bool,
+}
+
+impl LoadGuard {
+    pub(crate) fn new(rpc: std::sync::Arc<FastRpc>, dsp_handle: u64) -> Self {
+        Self {
+            rpc,
+            dsp_handle,
+            mapped: Vec::new(),
+            active: true,
+        }
+    }
+
+    pub(crate) fn track(&mut self, ptr: *mut u8, dsp_va: u64, size: usize) -> usize {
+        let idx = self.mapped.len();
+        self.mapped.push((ptr, dsp_va, size));
+        idx
+    }
+
+    pub(crate) fn set_va(&mut self, idx: usize, dsp_va: u64) {
+        self.mapped[idx].1 = dsp_va;
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        for (ptr, dsp_va, size) in self.mapped.drain(..).rev() {
+            if dsp_va != 0 {
+                self.rpc.unmap_static(dsp_va, size);
+            }
+            if !ptr.is_null() {
+                self.rpc.free_rpcmem(ptr);
+            }
+        }
+        self.rpc.close(self.dsp_handle);
+    }
+}
+
 pub fn read_hexagon_keep_npu_env() -> bool {
     parse_hexagon_keep_npu_env(std::env::var("AEGON_HEXAGON_KEEP_NPU").ok().as_deref())
 }
@@ -1307,5 +1388,98 @@ mod tests {
         let err = make_rpc(Some(ctrl_err)).query_dsp_arch_ver().unwrap_err();
         assert!(err.contains("DSPRPC_GET_DSP_INFO"), "unexpected err: {err}");
         assert!(err.contains("0xffffffff"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn map_mandatory_rpcmem_rejects_errors_zero_and_high_va_and_unmaps_oob() {
+        static MAP_MODE: AtomicUsize = AtomicUsize::new(0);
+        static UNMAP_CALLS: OnceLock<Mutex<Vec<(u64, usize)>>> = OnceLock::new();
+
+        unsafe extern "C" fn dummy_sc(_: u32, _: *mut c_void, _: u32) -> c_int { 0 }
+        unsafe extern "C" fn dummy_open(_: *const c_char, _: *mut u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_invoke(_: u64, _: u32, _: *mut RemoteArg) -> c_int { 0 }
+        unsafe extern "C" fn dummy_close(_: u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_alloc(_: c_int, _: u32, _: c_int) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn dummy_free(_: *mut c_void) {}
+        unsafe extern "C" fn mock_to_fd(_: *mut c_void) -> c_int { 42 }
+        unsafe extern "C" fn mock_map(
+            _: c_int,
+            _: c_int,
+            _: c_int,
+            _: u64,
+            _: usize,
+            out_rva: *mut u64,
+        ) -> c_int {
+            match MAP_MODE.load(Ordering::SeqCst) {
+                0 => {
+                    unsafe { *out_rva = 0x1000_0000 };
+                    0
+                }
+                1 => 0x0e,
+                2 => -1,
+                3 => {
+                    unsafe { *out_rva = 0 };
+                    0
+                }
+                _ => {
+                    unsafe { *out_rva = u32::MAX as u64 };
+                    0
+                }
+            }
+        }
+        unsafe extern "C" fn mock_unmap(_: c_int, rva: u64, size: usize) -> c_int {
+            UNMAP_CALLS
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap()
+                .push((rva, size));
+            0
+        }
+
+        let rpc = FastRpc {
+            remote_session_control: dummy_sc,
+            remote_handle_control: None,
+            remote_handle64_open: dummy_open,
+            remote_handle64_invoke: dummy_invoke,
+            remote_handle64_close: dummy_close,
+            remote_handle64_control: None,
+            rpcmem_alloc2: None,
+            rpcmem_alloc: dummy_alloc,
+            rpcmem_free: dummy_free,
+            rpcmem_to_fd: Some(mock_to_fd),
+            remote_mem_map: Some(mock_map),
+            remote_mem_unmap: Some(mock_unmap),
+            dsp_arch: Some(0x68),
+        };
+        let mut byte = 0u8;
+        let ptr = &mut byte as *mut u8;
+        let unmaps = UNMAP_CALLS.get_or_init(|| Mutex::new(Vec::new()));
+
+        unmaps.lock().unwrap().clear();
+        MAP_MODE.store(0, Ordering::SeqCst);
+        assert_eq!(map_mandatory_rpcmem(&rpc, 1, ptr, 4096, "ok"), Ok(0x1000_0000));
+        assert!(unmaps.lock().unwrap().is_empty());
+
+        MAP_MODE.store(1, Ordering::SeqCst);
+        let e1 = map_mandatory_rpcmem(&rpc, 1, ptr, 4096, "efault").unwrap_err();
+        assert!(e1.contains("efault") && e1.contains("CDSP 32-bit VA") && e1.contains("0x0000000e"), "{e1}");
+        assert!(unmaps.lock().unwrap().is_empty());
+
+        MAP_MODE.store(2, Ordering::SeqCst);
+        let e2 = map_mandatory_rpcmem(&rpc, 1, ptr, 4096, "neg1").unwrap_err();
+        assert!(e2.contains("neg1") && e2.contains("0xffffffff"), "{e2}");
+        assert!(unmaps.lock().unwrap().is_empty());
+
+        MAP_MODE.store(3, Ordering::SeqCst);
+        let e3 = map_mandatory_rpcmem(&rpc, 1, ptr, 4096, "zero").unwrap_err();
+        assert!(e3.contains("zero") && e3.contains("rva=0x0"), "{e3}");
+        assert!(unmaps.lock().unwrap().is_empty());
+
+        MAP_MODE.store(4, Ordering::SeqCst);
+        let e4 = map_mandatory_rpcmem(&rpc, 1, ptr, 4096, "oob").unwrap_err();
+        assert!(e4.contains("oob") && e4.contains("32-bit"), "{e4}");
+        assert_eq!(*unmaps.lock().unwrap(), vec![(u32::MAX as u64, 4096)]);
     }
 }

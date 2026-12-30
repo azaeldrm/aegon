@@ -601,3 +601,45 @@ pub fn planned_qwen4_moe_hexagon_bytes_with_format(
     };
     planned_qwen4_moe_hexagon_bytes_for_verify(weights, max_ctx, fmt, verify_batch)
 }
+
+pub(crate) fn check_qwen4_moe_va_window(
+    weights: &WeightSource,
+    max_ctx: usize,
+    fmt: KvFormat,
+    verify_batch: usize,
+    window_bytes: u64,
+) -> Result<(), String> {
+    let cfg = weights.load_qwen4_moe_config()?;
+    let wb = qwen4_moe_static_weight_breakdown(weights, &cfg)?;
+    let eff_batch = verify_batch.clamp(1, MAX_VERIFY_BATCH);
+    let state_snap = build_state_and_snap_layout(&cfg, max_ctx, fmt);
+    let snap_bytes = snap_bytes_for_batch(
+        state_snap.snap_step_stride,
+        state_snap.n_recurrent,
+        state_snap.snap_input_row_bytes,
+        eff_batch,
+    );
+    let step_link_bytes = align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096);
+    let va_reserve = compute_dsp_dynamic_va_reserve_batch(&cfg, eff_batch) as u64;
+    let required = wb
+        .trunk_plus_lm_bytes
+        .saturating_add(wb.min_cache_bytes)
+        .saturating_add(state_snap.state_total_bytes as u64)
+        .saturating_add(snap_bytes)
+        .saturating_add(step_link_bytes)
+        .saturating_add(va_reserve);
+    if required > window_bytes {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        return Err(format!(
+            "qwen4 moe hexagon requires {:.2} GiB of mapped rpcmem ({:.2} GiB trunk + {:.2} GiB min cache + {:.2} GiB state/snap + {:.2} GiB step_link/VA reserve), \
+             exceeding the ~{:.2} GiB 32-bit CDSP address window; reduce max_ctx or use the Vulkan or CPU backend",
+            required as f64 / gib,
+            wb.trunk_plus_lm_bytes as f64 / gib,
+            wb.min_cache_bytes as f64 / gib,
+            (state_snap.state_total_bytes as u64).saturating_add(snap_bytes) as f64 / gib,
+            step_link_bytes.saturating_add(va_reserve) as f64 / gib,
+            window_bytes as f64 / gib,
+        ));
+    }
+    Ok(())
+}

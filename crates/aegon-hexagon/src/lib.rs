@@ -21,7 +21,10 @@ pub use gemma4_dsp::MtpKvSlots;
 pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
 pub use mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 pub use mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
-pub use qwen35_dsp::{HEXAGON_DENSE_MAPPED_RPCMEM_BYTES, HEXAGON_MAX_MAPPED_RPCMEM_BYTES, planned_qwen35_hexagon_bytes};
+pub use qwen35_dsp::{
+    HEXAGON_DENSE_MAPPED_RPCMEM_BYTES, HEXAGON_LEGACY_MAPPED_RPCMEM_BYTES,
+    HEXAGON_MAX_MAPPED_RPCMEM_BYTES, hexagon_window_bytes_for_arch, planned_qwen35_hexagon_bytes,
+};
 
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::handoff::{
@@ -350,12 +353,13 @@ pub(crate) fn model_max_position(weights: &WeightSource) -> Option<usize> {
 pub const HEXAGON_LEGACY_DEFAULT_CTX: usize = 2048;
 
 #[inline]
-pub fn should_try_dsp_lm_head(
+pub fn should_try_dsp_lm_head_with_window(
     mandatory_bytes: u64,
     lm_head_bytes: u64,
     va_reserve_bytes: u64,
     state_kv_bytes: u64,
     legacy_2k_fp_state_kv_bytes: u64,
+    window_bytes: u64,
 ) -> bool {
     if lm_head_bytes == 0 {
         return false;
@@ -363,8 +367,28 @@ pub fn should_try_dsp_lm_head(
     let fits_budget = mandatory_bytes
         .saturating_add(lm_head_bytes)
         .saturating_add(va_reserve_bytes)
-        <= HEXAGON_DENSE_MAPPED_RPCMEM_BYTES;
-    fits_budget || state_kv_bytes <= legacy_2k_fp_state_kv_bytes
+        <= window_bytes;
+    fits_budget
+        || (window_bytes >= HEXAGON_DENSE_MAPPED_RPCMEM_BYTES
+            && state_kv_bytes <= legacy_2k_fp_state_kv_bytes)
+}
+
+#[inline]
+pub fn should_try_dsp_lm_head(
+    mandatory_bytes: u64,
+    lm_head_bytes: u64,
+    va_reserve_bytes: u64,
+    state_kv_bytes: u64,
+    legacy_2k_fp_state_kv_bytes: u64,
+) -> bool {
+    should_try_dsp_lm_head_with_window(
+        mandatory_bytes,
+        lm_head_bytes,
+        va_reserve_bytes,
+        state_kv_bytes,
+        legacy_2k_fp_state_kv_bytes,
+        HEXAGON_DENSE_MAPPED_RPCMEM_BYTES,
+    )
 }
 
 #[inline]

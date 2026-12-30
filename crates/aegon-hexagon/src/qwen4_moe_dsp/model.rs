@@ -302,6 +302,7 @@ pub struct Qwen4MoeHexagonModel {
     pub rpc: Arc<FastRpc>,
     pub dsp_handle: u64,
     pub vtcm_bytes: u64,
+    pub(super) va_window_bytes: u64,
     pub(super) dsp_lease: DspResourceLease,
     pub(super) slabs: Vec<Qwen4RpcSlab>,
     pub(super) layer_descs: Vec<Qwen4LayerDesc>,
@@ -428,6 +429,13 @@ impl Qwen4MoeHexagonModel {
             .map_err(|e| e.to_string())?;
 
         let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
+        let va_window_bytes = crate::hexagon_window_bytes_for_arch(true, rpc.dsp_arch());
+        let verify_batch = if hex_speculative_enabled() {
+            DEFAULT_VERIFY_BATCH
+        } else {
+            1
+        };
+        check_qwen4_moe_va_window(&weights, max_ctx, kv_format, verify_batch, va_window_bytes)?;
         rpc.enable_unsigned_pd()?;
         let uri = rpc.dsp_skel_uri()?;
         let dsp_handle = rpc.open(uri)?;
@@ -1001,6 +1009,7 @@ impl Qwen4MoeHexagonModel {
             rpc,
             dsp_handle,
             vtcm_bytes: init_out[1],
+            va_window_bytes,
             dsp_lease,
             slabs,
             layer_descs,

@@ -357,6 +357,77 @@ class TestMemoryAndValidity(unittest.TestCase):
         faults = bench_metrics.scan_logcat_faults(logcat)
         self.assertGreaterEqual(len(faults), 5)
 
+        benign_s21fe = (
+            "12-30 03:16:06.460  1612 25687 I cdsprpcd: "
+            "vendor/qcom/proprietary/commonsys-intf/adsprpc/src/apps_std_imp.c:777: "
+            "Successfully opened file /vendor/dsp/cdsp/fastrpc_shell_unsigned_3"
+        )
+        benign_flip4 = (
+            "12-30 03:20:30.648  1858 26148 I cdsprpcd: "
+            "vendor/qcom/proprietary/adsprpc/src/apps_std_imp.c:860: "
+            "Successfully opened file /vendor/dsp/cdsp/fastrpc_shell_unsigned_3"
+        )
+        self.assertEqual(bench_metrics.scan_logcat_faults(benign_s21fe), [])
+        self.assertEqual(bench_metrics.scan_logcat_faults(benign_flip4), [])
+        self.assertEqual(bench_metrics.scan_logcat_faults(f"{benign_s21fe}\n{benign_flip4}"), [])
+
+        ssr_line = (
+            "12-30 03:52:54.305  1858  1858 E cdsprpcd: "
+            "vendor/qcom/proprietary/adsprpc/src/cdsprpcd.c:58:"
+            "cdsp daemon will restart after 100ms..."
+        )
+        ssr_faults = bench_metrics.scan_logcat_faults(ssr_line)
+        self.assertEqual(len(ssr_faults), 1)
+        self.assertTrue(ssr_faults[0].startswith("CDSP_SSR:"))
+
+        reset_faults = bench_metrics.scan_logcat_faults("remote_handle64_invoke(method=29) failed: 0x00000068")
+        self.assertEqual(len(reset_faults), 1)
+        self.assertTrue(reset_faults[0].startswith("FASTRPC_RESET_0x68:"))
+
+        reset_short_faults = bench_metrics.scan_logcat_faults("adsprpc: Error 0x68 on CDSP handle")
+        self.assertEqual(len(reset_short_faults), 1)
+        self.assertTrue(reset_short_faults[0].startswith("FASTRPC_RESET_0x68:"))
+
+        mem_map_faults = bench_metrics.scan_logcat_faults("remote_mem_map failed to map buffer")
+        self.assertEqual(len(mem_map_faults), 1)
+        self.assertTrue(mem_map_faults[0].startswith("REMOTE_MEM_MAP_FAILED:"))
+
+        real_shell_faults = bench_metrics.scan_logcat_faults(
+            "12-30 03:52:54.310  1858  1858 E cdsprpcd: fastrpc_shell_unsigned_3 died unexpectedly"
+        )
+        self.assertEqual(len(real_shell_faults), 1)
+        self.assertTrue(real_shell_faults[0].startswith("fastrpc_shell_unsigned_3:"))
+
+        self.assertEqual(len(bench_metrics.scan_logcat_faults("subsystem cdsp restart triggered")), 1)
+        self.assertEqual(len(bench_metrics.scan_logcat_faults("kernel: CDSP SSR detected")), 1)
+        self.assertEqual(bench_metrics.scan_logcat_faults("modem subsystem audio restart completed"), [])
+        self.assertEqual(bench_metrics.scan_logcat_faults("adsp: SSR telemetry enabled"), [])
+        self.assertEqual(bench_metrics.scan_logcat_faults("hexdump: 0x10 0x68 0x20"), [])
+
+        for msg in (
+            "adsprpc: invoke failed: 0x68",
+            "adsprpc: Error code: 0x68",
+            "adsprpc: Error 0x68",
+            "remote_handle64_invoke returned 0x00000068",
+        ):
+            hits = bench_metrics.scan_logcat_faults(msg)
+            self.assertEqual(len(hits), 1, msg)
+            self.assertTrue(hits[0].startswith("FASTRPC_RESET_0x68:"), msg)
+
+        for msg in (
+            "cdsprpcd: fastrpc_shell_unsigned_3 stopped",
+            "cdsprpcd: fastrpc_shell_unsigned_3 exited with status 1",
+        ):
+            hits = bench_metrics.scan_logcat_faults(msg)
+            self.assertEqual(len(hits), 1, msg)
+            self.assertTrue(hits[0].startswith("fastrpc_shell_unsigned_3:"), msg)
+
+        fortify_faults = bench_metrics.scan_logcat_faults(
+            "12-30 03:52:54.320  1858  1858 F libc: FORTIFY: pthread_mutex_lock called on a destroyed mutex"
+        )
+        self.assertEqual(len(fortify_faults), 1)
+        self.assertTrue(fortify_faults[0].startswith("NULL_MUTEX_LOCK:"))
+
         healthy_mem = bench_metrics.analyze_memory(
             [bench_metrics.MemSample(1, 5000000, 1000000, 1000000, 50000, 950000, 0, 0)],
             settled_mem_avail_kb=6000000,
@@ -541,6 +612,10 @@ class _ScriptedPhoneRunner:
         hex_out: str = PARIS_ANSWER,
         hex_err: str | None = None,
         hex_logcat: str = "",
+        hex_parity_rc: int = 0,
+        hex_parity_out: str | None = None,
+        hex_parity_err: str | None = None,
+        hex_parity_logcat: str = "",
         auto_backend: str = "Vulkan",
         cpu_out: str = PARIS_ANSWER,
         vk_out: str = PARIS_ANSWER,
@@ -563,6 +638,10 @@ class _ScriptedPhoneRunner:
         self.hex_out = hex_out
         self.hex_err = hex_err if hex_err is not None else _make_stats_stderr("Hexagon")
         self.hex_logcat = hex_logcat
+        self.hex_parity_rc = hex_parity_rc
+        self.hex_parity_out = hex_parity_out
+        self.hex_parity_err = hex_parity_err
+        self.hex_parity_logcat = hex_parity_logcat
         self.auto_backend = auto_backend
         self.cpu_out = cpu_out
         self.vk_out = vk_out
@@ -664,6 +743,13 @@ class _ScriptedPhoneRunner:
                 self.files[err_path] = _make_stats_stderr("Vulkan")
                 self._last_logcat = self.extra_logcat
                 return _completed(cmd, rc=0)
+            if out_path.endswith("/parity_hexagon.out"):
+                self.files[out_path] = self.hex_parity_out if self.hex_parity_out is not None else self.hex_out
+                self.files[err_path] = (
+                    self.hex_parity_err if self.hex_parity_err is not None else _make_stats_stderr("Hexagon")
+                )
+                self._last_logcat = self.hex_parity_logcat or self.extra_logcat
+                return _completed(cmd, rc=self.hex_parity_rc)
             if "drafter_" in out_path:
                 self.files[out_path] = self.draft_out
                 self.files[err_path] = self.bench_err_by_backend.get(
@@ -733,6 +819,7 @@ class TestQualifyAndBenchModes(unittest.TestCase):
             res = bench_modes.run_qualify(adb, cfg)
         self.assertTrue(res["passed"])
         self.assertEqual(res["checks"]["hexagon_arch_gate"]["status"], "clean_arch_gate_reject")
+        self.assertNotIn("greedy_cpu_hexagon_parity", res["checks"])
         self.assertTrue(res["checks"]["auto_backend_margin"]["passed"])
         self.assertTrue(res["checks"]["greedy_cpu_vulkan_parity"]["passed"])
         self.assertEqual(
@@ -789,7 +876,9 @@ class TestQualifyAndBenchModes(unittest.TestCase):
         with mock.patch("bench.preflight.time.sleep", return_value=None):
             res_ok = bench_modes.run_qualify(adb_ok, cfg_ok)
         self.assertTrue(res_ok["passed"])
-        self.assertEqual(res_ok["checks"]["hexagon_arch_gate"]["status"], "hexagon_v75_ok")
+        self.assertEqual(res_ok["checks"]["hexagon_arch_gate"]["status"], "hexagon_ok")
+        self.assertTrue(res_ok["checks"]["greedy_cpu_hexagon_parity"]["passed"])
+        self.assertEqual(res_ok["checks"]["greedy_cpu_hexagon_parity"]["status"], "bit_identical")
         self.assertTrue(res_ok["checks"]["drafter_lossless_parity"]["passed"])
 
         runner_fail = _ScriptedPhoneRunner(
@@ -806,6 +895,163 @@ class TestQualifyAndBenchModes(unittest.TestCase):
         self.assertFalse(res_fail["checks"]["greedy_cpu_vulkan_parity"]["passed"])
         self.assertEqual(res_fail["checks"]["greedy_cpu_vulkan_parity"]["mismatch_index"], 9)
         self.assertFalse(res_fail["checks"]["drafter_lossless_parity"]["passed"])
+
+    def test_qualify_v68_arch_gate_regex_and_prestaged_skel_v68_sha(self) -> None:
+        runner = _ScriptedPhoneRunner(
+            hex_rc=1,
+            hex_out="",
+            hex_err="aegon_model_load failed: requires hexagon v68",
+            hex_logcat="",
+            auto_backend="Vulkan",
+        )
+        v68_sha = "c" * 64
+        runner.remote_sha["/data/local/tmp/aegon/qual-v68-re/dsp/libaegon_dsp_skel_v68.so"] = v68_sha
+        adb = bench_adb.AdbClient("SER", runner=runner)
+        cfg = bench_modes.RunConfig(
+            mode="qualify",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/m.aegon",
+            run_id="qual-v68-re",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res = bench_modes.run_qualify(adb, cfg)
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["checks"]["hexagon_arch_gate"]["status"], "clean_arch_gate_reject")
+        self.assertNotIn("greedy_cpu_hexagon_parity", res["checks"])
+        self.assertEqual(res["artifacts"]["binary_sha256"]["libaegon_dsp_skel_v68.so"], v68_sha)
+
+    def test_qualify_va_budget_reject_passes_and_skips_hexagon_parity(self) -> None:
+        runner = _ScriptedPhoneRunner(
+            hex_rc=1,
+            hex_out="",
+            hex_err="aegon_model_load failed: model exceeds 32-bit CDSP address window",
+            hex_logcat="",
+            auto_backend="Vulkan",
+        )
+        adb = bench_adb.AdbClient("SER", runner=runner)
+        cfg = bench_modes.RunConfig(
+            mode="qualify",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/m.aegon",
+            run_id="qual-va-reject",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res = bench_modes.run_qualify(adb, cfg)
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["checks"]["hexagon_arch_gate"]["status"], "clean_va_budget_reject")
+        self.assertNotIn("greedy_cpu_hexagon_parity", res["checks"])
+        self.assertTrue(res["checks"]["auto_backend_margin"]["passed"])
+        self.assertTrue(res["checks"]["greedy_cpu_vulkan_parity"]["passed"])
+
+        crash_runner = _ScriptedPhoneRunner(
+            hex_rc=1,
+            hex_out="",
+            hex_err="model exceeds 32-bit CDSP address window",
+            hex_logcat="F libc: FORTIFY: pthread_mutex_lock called on a destroyed mutex",
+        )
+        adb_crash = bench_adb.AdbClient("SER", runner=crash_runner)
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res_crash = bench_modes.run_qualify(adb_crash, cfg)
+        self.assertFalse(res_crash["passed"])
+        self.assertFalse(res_crash["checks"]["hexagon_arch_gate"]["passed"])
+
+    def test_qualify_hexagon_parity_coherent_diff_and_failures(self) -> None:
+        cpu_txt = "The capital of France is Paris. The Seine River flows through Paris."
+        hex_diff_txt = "The capital of France is Paris. The Seine river flows through Paris."
+        runner_diff = _ScriptedPhoneRunner(
+            hex_rc=0,
+            auto_backend="Hexagon",
+            cpu_out=cpu_txt,
+            vk_out=cpu_txt,
+            hex_parity_out=hex_diff_txt,
+        )
+        adb_diff = bench_adb.AdbClient("SER", runner=runner_diff)
+        cfg = bench_modes.RunConfig(
+            mode="qualify",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/m.aegon",
+            run_id="qual-hex-diff",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res_diff = bench_modes.run_qualify(adb_diff, cfg)
+        self.assertTrue(res_diff["passed"])
+        hex_chk = res_diff["checks"]["greedy_cpu_hexagon_parity"]
+        self.assertTrue(hex_chk["passed"])
+        self.assertEqual(hex_chk["status"], "coherent_fp_diff")
+        self.assertEqual(hex_chk["mismatch_index"], cpu_txt.index("River"))
+        self.assertIn("Seine River", hex_chk["cpu_snippet"])
+        self.assertIn("Seine river", hex_chk["hexagon_snippet"])
+        md = bench_report.format_markdown(res_diff)
+        self.assertIn("`hexagon_ok`", md)
+        self.assertIn("`greedy_cpu_hexagon_parity` | **PASS** | `coherent_fp_diff`", md)
+
+        for label, bad_out in (
+            ("truncated", "The capital"),
+            ("unrelated", "Quantum chromodynamics describes the strong interaction between quarks and gluons."),
+        ):
+            runner_div = _ScriptedPhoneRunner(
+                hex_rc=0,
+                auto_backend="Hexagon",
+                cpu_out=cpu_txt,
+                vk_out=cpu_txt,
+                hex_parity_out=bad_out,
+            )
+            adb_div = bench_adb.AdbClient("SER", runner=runner_div)
+            with mock.patch("bench.preflight.time.sleep", return_value=None):
+                res_div = bench_modes.run_qualify(adb_div, cfg)
+            self.assertFalse(res_div["passed"], label)
+            div_chk = res_div["checks"]["greedy_cpu_hexagon_parity"]
+            self.assertFalse(div_chk["passed"], label)
+            self.assertEqual(div_chk["status"], "diverged_or_incoherent", label)
+
+        for label, kwargs in (
+            ("rep_loop", {"hex_parity_out": "loop " * 40}),
+            ("nonzero_exit", {"hex_parity_rc": 2}),
+            ("logcat_fault", {"hex_parity_logcat": "E cdsprpcd: cdsp daemon will restart after 100ms..."}),
+        ):
+            runner_bad = _ScriptedPhoneRunner(hex_rc=0, auto_backend="Hexagon", **kwargs)
+            adb_bad = bench_adb.AdbClient("SER", runner=runner_bad)
+            with mock.patch("bench.preflight.time.sleep", return_value=None):
+                res_bad = bench_modes.run_qualify(adb_bad, cfg)
+            self.assertFalse(res_bad["passed"], label)
+            bad_chk = res_bad["checks"]["greedy_cpu_hexagon_parity"]
+            self.assertFalse(bad_chk["passed"], label)
+            self.assertEqual(bad_chk["status"], "error_or_incoherent", label)
+
+    def test_qualify_hexagon_drafter_reuses_parity_baseline(self) -> None:
+        runner = _ScriptedPhoneRunner(
+            hex_rc=0,
+            auto_backend="Hexagon",
+            bench_err_by_backend={
+                "drafter_qualify": _make_stats_stderr(
+                    "Hexagon",
+                    draft_load_ms=215.0,
+                    mtp_rounds=5,
+                    mtp_acc=4,
+                    mtp_draft=8,
+                    plain_steps=20,
+                ),
+            },
+        )
+        adb = bench_adb.AdbClient("SER", runner=runner)
+        cfg = bench_modes.RunConfig(
+            mode="qualify",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/m.aegon",
+            with_drafter=True,
+            drafter_backend="hexagon",
+            draft_model="/data/local/tmp/aegon/models/drafters/d.aegon",
+            run_id="qual-hex-draft",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res = bench_modes.run_qualify(adb, cfg)
+        self.assertTrue(res["passed"])
+        self.assertTrue(res["checks"]["greedy_cpu_hexagon_parity"]["passed"])
+        self.assertTrue(res["checks"]["drafter_lossless_parity"]["passed"])
+        parity_cmds = [c[-1] for c in runner.commands if "parity_hexagon.out" in c[-1] and " > " in c[-1]]
+        baseline_cmds = [c[-1] for c in runner.commands if "parity_hexagon_baseline.out" in c[-1] and " > " in c[-1]]
+        self.assertEqual(len(parity_cmds), 1)
+        self.assertEqual(len(baseline_cmds), 0)
 
     def test_bench_mode_prewarm_tmpdir_and_separate_drafter_reporting(self) -> None:
         pw_line = (
@@ -1418,6 +1664,23 @@ class TestStagingAndRangeServer(unittest.TestCase):
             staged_with_probe = bench_staging.stage_binaries(adb_with_probe, dist, "/data/local/tmp/aegon/r2")
             self.assertEqual(staged_with_probe.aegon_probe, "/data/local/tmp/aegon/r2/bin/aegon-probe")
             self.assertIn("aegon-probe", staged_with_probe.sha256)
+            self.assertIsNone(staged_with_probe.dsp_skel_v68)
+            self.assertNotIn("libaegon_dsp_skel_v68.so", staged_with_probe.sha256)
+
+            v68_skel = dist / "dsp" / "libaegon_dsp_skel_v68.so"
+            v68_skel.parent.mkdir(parents=True, exist_ok=True)
+            v68_skel.write_bytes(b"skel-v68")
+            adb_with_v68 = bench_adb.AdbClient("SER", runner=_ScriptedPhoneRunner())
+            staged_with_v68 = bench_staging.stage_binaries(adb_with_v68, dist, "/data/local/tmp/aegon/r3")
+            self.assertEqual(
+                staged_with_v68.dsp_skel_v68,
+                "/data/local/tmp/aegon/r3/dsp/libaegon_dsp_skel_v68.so",
+            )
+            self.assertIn("libaegon_dsp_skel.so", staged_with_v68.sha256)
+            self.assertEqual(
+                staged_with_v68.sha256["libaegon_dsp_skel_v68.so"],
+                hashlib.sha256(b"skel-v68").hexdigest(),
+            )
 
         probe_cmds: list[str] = []
 

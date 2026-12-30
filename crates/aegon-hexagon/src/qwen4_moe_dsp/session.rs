@@ -1059,7 +1059,7 @@ impl Qwen4MoeHexagonSession {
             .saturating_add(self.snap_size as u64)
             .saturating_add(step_link_bytes)
             .saturating_add(va_reserve);
-        let target_cache_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES.saturating_sub(used) as usize;
+        let target_cache_va = self.model.va_window_bytes.saturating_sub(used) as usize;
         let _ = self.expert_cache.restore_va_for_verify(
             self.model.dsp_handle,
             target_cache_va,

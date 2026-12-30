@@ -527,6 +527,16 @@ pub struct DSparkHexagonDrafter {
 
 unsafe impl Send for DSparkHexagonDrafter {}
 
+pub(crate) fn validate_dspark_vtcm(vtcm_bytes: u64) -> Result<(), String> {
+    if !crate::hvx_stripe_enabled(vtcm_bytes) {
+        let mb = vtcm_bytes as f64 / (1024.0 * 1024.0);
+        return Err(format!(
+            "DSparkHexagonDrafter requires striped HVX VTCM (>= 6.5 MB VTCM and AEGON_HVX_NO_STRIPE unset); got {mb:.1} MB"
+        ));
+    }
+    Ok(())
+}
+
 impl DSparkHexagonDrafter {
     pub fn load_for_target(
         dir: impl AsRef<Path>,
@@ -534,6 +544,7 @@ impl DSparkHexagonDrafter {
         dsp_cfg: DSparkHexagonConfig,
         num_threads: usize,
     ) -> Result<Self, String> {
+        validate_dspark_vtcm(model.vtcm_bytes)?;
         let dir = dir.as_ref();
         let loader = DSparkLoader::open(dir)?;
         let cfg = loader.cfg().clone();
@@ -1354,6 +1365,16 @@ mod tests {
                     layout.kv_slot_cap - kv_window - block_size
                 );
             }
+        }
+    }
+
+    #[test]
+    fn validate_dspark_vtcm_rejects_4mb_and_accepts_8mb() {
+        let err = validate_dspark_vtcm(4 * 1024 * 1024).unwrap_err();
+        assert!(err.contains("DSparkHexagonDrafter") && err.contains("4.0 MB"), "{err}");
+        assert!(validate_dspark_vtcm(crate::VTCM_STRIPE_END_BYTES - 1).is_err());
+        if crate::hvx_stripe_enabled(8 * 1024 * 1024) {
+            assert!(validate_dspark_vtcm(8 * 1024 * 1024).is_ok());
         }
     }
 }

@@ -282,6 +282,8 @@ typedef struct {
     uint32_t worker_tids[MAX_WORKERS];
     uint32_t workers_use_qurt;
     volatile uint32_t workers_exited;
+    volatile uint32_t workers_sleeping;
+    volatile uint32_t futex_disabled;
     volatile uint32_t job_epoch;
     volatile uint32_t stop_flag;
     volatile uint32_t done_count;

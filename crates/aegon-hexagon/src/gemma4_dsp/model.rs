@@ -250,15 +250,16 @@ fn gemma4_static_weight_breakdown(
     Ok((slabs_bytes, lm_head_bytes, aux_static_bytes))
 }
 
-pub fn check_gemma4_hexagon_memory_budget_with_reserve(
+pub fn check_gemma4_hexagon_memory_budget_with_window(
     weight_slab_bytes: u64,
     kv_total_bytes: u64,
     va_reserve_bytes: u64,
+    window_bytes: u64,
 ) -> Result<(), String> {
     let required = weight_slab_bytes
         .saturating_add(kv_total_bytes)
         .saturating_add(va_reserve_bytes);
-    if required > HEXAGON_DENSE_MAPPED_RPCMEM_BYTES {
+    if required > window_bytes {
         let gib = 1024.0 * 1024.0 * 1024.0;
         return Err(format!(
             "Gemma 4 requires {:.2} GiB of Hexagon mapped rpcmem ({:.2} GiB weights + {:.2} GiB KV + {:.2} GiB VA reserve), \
@@ -267,10 +268,23 @@ pub fn check_gemma4_hexagon_memory_budget_with_reserve(
             weight_slab_bytes as f64 / gib,
             kv_total_bytes as f64 / gib,
             va_reserve_bytes as f64 / gib,
-            HEXAGON_DENSE_MAPPED_RPCMEM_BYTES as f64 / gib,
+            window_bytes as f64 / gib,
         ));
     }
     Ok(())
+}
+
+pub fn check_gemma4_hexagon_memory_budget_with_reserve(
+    weight_slab_bytes: u64,
+    kv_total_bytes: u64,
+    va_reserve_bytes: u64,
+) -> Result<(), String> {
+    check_gemma4_hexagon_memory_budget_with_window(
+        weight_slab_bytes,
+        kv_total_bytes,
+        va_reserve_bytes,
+        HEXAGON_DENSE_MAPPED_RPCMEM_BYTES,
+    )
 }
 
 pub fn check_gemma4_hexagon_memory_budget(
@@ -424,17 +438,20 @@ impl Gemma4HexagonModel {
         let tokenizer = weights.load_tokenizer()?;
 
         let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
+        let window_bytes = crate::hexagon_window_bytes_for_arch(false, rpc.dsp_arch());
+        check_gemma4_hexagon_memory_budget_with_window(
+            slabs_est.saturating_add(aux_est),
+            kv_total_bytes_est as u64,
+            va_reserve,
+            window_bytes,
+        )?;
         rpc.enable_unsigned_pd()?;
         let uri = rpc.dsp_skel_uri()?;
         let dsp_handle = rpc.open(uri)?;
 
-        let init_out = match rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024) {
-            Ok(out) => out,
-            Err(e) => {
-                rpc.close(dsp_handle);
-                return Err(e);
-            }
-        };
+        let mut load_guard = crate::fastrpc::LoadGuard::new(Arc::clone(&rpc), dsp_handle);
+
+        let init_out = rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024)?;
         let stripe_on = hvx_stripe_enabled(init_out[1]);
         let hmx_on = ((init_out[5] >> 40) & 1) != 0;
         let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, true);
@@ -645,6 +662,7 @@ impl Gemma4HexagonModel {
 
             let slab_size = align_up(cursor, 4096) as usize;
             let ptr = rpc.alloc_rpcmem(slab_size)?;
+            let guard_idx = load_guard.track(ptr, 0, slab_size);
 
             let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, slab_size) };
             let copy_norm = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
@@ -692,18 +710,14 @@ impl Gemma4HexagonModel {
                 copy_slot(slab_slice, &format!("{p}.down"), d.down_qs_off, 6, cfg.hidden_size, layer_inter)?;
             }
 
-            let mut dsp_va = 0u64;
-            if let Ok(fd) = rpc.to_fd(ptr) {
-                let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: slab_size } }];
-                let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-                if let Ok(rva) = rpc.map_static(fd, ptr as u64, slab_size) {
-                    if rva != 0 && rva <= u32::MAX as u64 {
-                        dsp_va = rva;
-                    } else if rva != 0 {
-                        rpc.unmap_static(rva, slab_size);
-                    }
-                }
-            }
+            let dsp_va = crate::fastrpc::map_mandatory_rpcmem(
+                &rpc,
+                dsp_handle,
+                ptr,
+                slab_size,
+                &format!("gemma4 slab {start}..{end}"),
+            )?;
+            load_guard.set_va(guard_idx, dsp_va);
 
             let desc_template = SlabDesc {
                 num_layers: (end - start) as u32,
@@ -767,12 +781,13 @@ impl Gemma4HexagonModel {
                 let mandatory = slabs_est
                     .saturating_add(aux_est)
                     .saturating_add(kv_total_bytes as u64);
-                let try_dsp_lm = crate::should_try_dsp_lm_head(
+                let try_dsp_lm = crate::should_try_dsp_lm_head_with_window(
                     mandatory,
                     alloc_sz as u64,
                     va_reserve,
                     kv_total_bytes as u64,
                     legacy_2k_fp_kv as u64,
+                    window_bytes,
                 );
                 if try_dsp_lm
                 && let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz)
@@ -798,11 +813,12 @@ impl Gemma4HexagonModel {
                         let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
                         let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
                         if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
-                            if rva != 0 && rva <= u32::MAX as u64 {
+                            if rva != 0 && rva.saturating_add(alloc_sz as u64) <= u32::MAX as u64 {
                                 lm_head_ptr = ptr;
                                 lm_head_size = alloc_sz;
                                 lm_head_dsp_va = rva;
                                 lm_head_striped = want_lm_head_stripe;
+                                load_guard.track(ptr, rva, alloc_sz);
                             } else if rva != 0 {
                                 rpc.unmap_static(rva, alloc_sz);
                                 rpc.free_rpcmem(ptr);
@@ -880,11 +896,12 @@ impl Gemma4HexagonModel {
                             let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
                             let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
                             if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
-                                if rva != 0 && rva <= u32::MAX as u64 {
+                                if rva != 0 && rva.saturating_add(alloc_sz as u64) <= u32::MAX as u64 {
                                     ple_mp_ptr = ptr;
                                     ple_mp_size = alloc_sz;
                                     ple_mp_dsp_va = rva;
                                     ple_mp_striped = want_ple_mp_stripe;
+                                    load_guard.track(ptr, rva, alloc_sz);
                                 } else {
                                     if rva != 0 {
                                         rpc.unmap_static(rva, alloc_sz);
@@ -991,12 +1008,14 @@ impl Gemma4HexagonModel {
                     meta_dsp_va = mapped_va;
                     meta_final_norm_off = fn_off as u32;
                     meta_ple_norm_off = if pn_bytes > 0 { pn_off as u32 } else { 0 };
+                    load_guard.track(ptr, mapped_va, alloc_sz);
                 } else {
                     rpc.free_rpcmem(ptr);
                 }
             }
         }
 
+        load_guard.disarm();
         Ok(Self {
             weights,
             cfg,
