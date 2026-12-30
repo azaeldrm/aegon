@@ -26,6 +26,7 @@
 <link rel="preload" href="assets/fonts/JetBrainsMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="css/site.css">
 <script src="js/site.js" defer></script>
+<script src="js/bars.js" defer></script>
 <script src="js/glitch.js" defer></script>
 </head>
 <body>
@@ -86,11 +87,11 @@
         <a class="btn" href="#app">Try it on Android</a>
       </div>
       <dl class="stats">
-        <div><dt>tok/s prefill<br>Gemma 4 E2B</dt><dd class="on"><span class="vh">1,270</span><span class="sc" aria-hidden="true">1,270</span></dd></div>
-        <div><dt>tok/s decode<br>Qwen3.5-2B</dt><dd><span class="vh">42.4</span><span class="sc" aria-hidden="true">42.4</span></dd></div>
-        <div><dt>GB of RAM<br>Gemma 4 E2B</dt><dd><span class="vh">1.39</span><span class="sc" aria-hidden="true">1.39</span></dd></div>
+        <div><dt>tok/s prefill<br>Gemma 4 E2B</dt><dd class="on"><span class="vh">1,068</span><span class="sc" aria-hidden="true">1,068</span></dd></div>
+        <div><dt>tok/s decode<br>Qwen3.5-2B</dt><dd><span class="vh">35.5</span><span class="sc" aria-hidden="true">35.5</span></dd></div>
+        <div><dt>GiB of RAM<br>Gemma 4 E2B</dt><dd><span class="vh">1.31</span><span class="sc" aria-hidden="true">1.31</span></dd></div>
       </dl>
-      <p class="fine muted">As measured on a Samsung S24 Ultra.</p>
+      <p class="fine muted">As measured on a Samsung S24 Ultra, without draft models.</p>
     </div>
   </div>
 </div>
@@ -98,49 +99,43 @@
 <main id="main">
   <section id="benchmarks">
     <div class="col">
-      <div class="intro">
-        <h2>How fast each model runs</h2>
-        <div>
-          <p class="lede">Aegon is made to run many open models, especially small ones. More will join as the engine supports them.</p>
-          <p class="muted">Measured on a Samsung S24 Ultra with Q4 models (with a draft model where one ships). Switch between the Hexagon NPU and the Vulkan GPU above the list.</p>
-        </div>
-      </div>
-      <div class="seg mode" role="group" aria-label="Processor"><button type="button" data-mode="hx" aria-pressed="true">Hexagon NPU</button><button type="button" data-mode="vk" aria-pressed="false">Vulkan GPU</button></div>
-      <div class="speeds" data-mode="hx">
-        <div class="hd" aria-hidden="true"><span></span><span>Prefill</span><span>Decode</span><span>Memory</span></div>
-        <div class="row" style="--o-hx:1;--o-vk:1"><div class="n"><strong>Gemma 4 E2B</strong></div><span class="v hx" data-m="hx"><b>1,270<small> tok/s</small></b><i style="--v:1.0000"></i></span><span class="v hx" data-m="hx"><b>41.0<small> tok/s</small></b><i style="--v:0.9670"></i></span><span class="v mem hx" data-m="hx"><b>1.39<small> GB</small></b></span><span class="v vk" data-m="vk"><b>658.3<small> tok/s</small></b><i style="--v:1.0000"></i></span><span class="v vk" data-m="vk"><b>37.8<small> tok/s</small></b><i style="--v:0.7667"></i></span><span class="v mem vk" data-m="vk"><b>2.30<small> GB</small></b></span></div>
-        <div class="row" style="--o-hx:2;--o-vk:2"><div class="n"><strong>LFM3-1.7B</strong><small class="nt" data-m="vk">With its DSpark draft model: 37.3–50.5 tok/s on code, up to 100.6 when quoting the prompt.</small></div><span class="v hx" data-m="hx"><b>741.3<small> tok/s</small></b><i style="--v:0.5837"></i></span><span class="v hx" data-m="hx"><b>41.0<small> tok/s</small></b><i style="--v:0.9670"></i></span><span class="v mem hx" data-m="hx"><b>1.00<small> GB</small></b></span><span class="v vk" data-m="vk"><b>373<small> tok/s</small></b><i style="--v:0.5666"></i></span><span class="v vk" data-m="vk"><b>42.2<small> tok/s</small></b><i style="--v:0.8560"></i></span><span class="v mem vk" data-m="vk"><b>1.19<small> GB</small></b></span></div>
-        <div class="row" style="--o-hx:3;--o-vk:4"><div class="n"><strong>Qwen3.5-2B</strong></div><span class="v hx" data-m="hx"><b>613.5<small> tok/s</small></b><i style="--v:0.4831"></i></span><span class="v hx" data-m="hx"><b>42.4<small> tok/s</small></b><i style="--v:1.0000"></i></span><span class="v mem hx" data-m="hx"><b>1.07<small> GB</small></b></span><span class="v vk" data-m="vk"><b>239.5<small> tok/s</small></b><i style="--v:0.3638"></i></span><span class="v vk" data-m="vk"><b>49.3<small> tok/s</small></b><i style="--v:1.0000"></i></span><span class="v mem vk" data-m="vk"><b>2.01<small> GB</small></b></span></div>
-        <div class="row" style="--o-hx:4;--o-vk:3"><div class="n"><strong>MiniCPM5-2B</strong></div><span class="v hx" data-m="hx"><b>451.9<small> tok/s</small></b><i style="--v:0.3558"></i></span><span class="v hx" data-m="hx"><b>29.7<small> tok/s</small></b><i style="--v:0.7005"></i></span><span class="v mem hx" data-m="hx"><b>1.27<small> GB</small></b></span><span class="v vk" data-m="vk"><b>249<small> tok/s</small></b><i style="--v:0.3782"></i></span><span class="v vk" data-m="vk"><b>30.1<small> tok/s</small></b><i style="--v:0.6105"></i></span><span class="v mem vk" data-m="vk"><b>1.63<small> GB</small></b></span></div>
-        <div class="row" style="--o-hx:5;--o-vk:5"><div class="n"><strong>Gemma 4 E4B</strong></div><span class="v hx" data-m="hx"><b>419.1<small> tok/s</small></b><i style="--v:0.3300"></i></span><span class="v hx" data-m="hx"><b>19.7<small> tok/s</small></b><i style="--v:0.4646"></i></span><span class="v mem hx" data-m="hx"><b>2.63<small> GB</small></b></span><span class="v vk" data-m="vk"><b>216.3<small> tok/s</small></b><i style="--v:0.3286"></i></span><span class="v vk" data-m="vk"><b>22.1<small> tok/s</small></b><i style="--v:0.4483"></i></span><span class="v mem vk" data-m="vk"><b>4.07<small> GB</small></b></span></div>
-        <div class="row" style="--o-hx:6;--o-vk:6"><div class="n"><strong>Granite 4.2 3B</strong></div><span class="v hx" data-m="hx"><b>279.0<small> tok/s</small></b><i style="--v:0.2197"></i></span><span class="v hx" data-m="hx"><b>19.3<small> tok/s</small></b><i style="--v:0.4552"></i></span><span class="v mem hx" data-m="hx"><b>1.87<small> GB</small></b></span><span class="v vk" data-m="vk"><b>146<small> tok/s</small></b><i style="--v:0.2218"></i></span><span class="v vk" data-m="vk"><b>22.9<small> tok/s</small></b><i style="--v:0.4645"></i></span><span class="v mem vk" data-m="vk"><b>2.07<small> GB</small></b></span></div>
-        <div class="row" style="--o-hx:7;--o-vk:7"><div class="n"><strong>Qwen3.5-4B</strong></div><span class="v hx" data-m="hx"><b>226.6<small> tok/s</small></b><i style="--v:0.1784"></i></span><span class="v hx" data-m="hx"><b>22.7<small> tok/s</small></b><i style="--v:0.5354"></i></span><span class="v mem hx" data-m="hx"><b>2.29<small> GB</small></b></span><span class="v vk" data-m="vk"><b>99.1<small> tok/s</small></b><i style="--v:0.1505"></i></span><span class="v vk" data-m="vk"><b>28.6<small> tok/s</small></b><i style="--v:0.5801"></i></span><span class="v mem vk" data-m="vk"><b>—<small></small></b></span></div>
-        <div class="row" style="--o-hx:8;--o-vk:8"><div class="n"><strong>Nemotron-Dory2.0-4B</strong><small class="nt" data-m="hx">Two loops by default. Prefill at 1, 3 and 4 loops: 301.9, 161.5 and 132.7 tok/s.</small></div><span class="v hx" data-m="hx"><b>208.4<small> tok/s</small></b><i style="--v:0.1641"></i></span><span class="v hx" data-m="hx"><b>14.0<small> tok/s</small></b><i style="--v:0.3302"></i></span><span class="v mem hx" data-m="hx"><b>1.96<small> GB</small></b></span><span class="v vk" data-m="vk"><b>98.0<small> tok/s</small></b><i style="--v:0.1489"></i></span><span class="v vk" data-m="vk"><b>16.6<small> tok/s</small></b><i style="--v:0.3367"></i></span><span class="v mem vk" data-m="vk"><b>2.30<small> GB</small></b></span></div>
-        <div class="row" style="--o-hx:12;--o-vk:9"><div class="n"><strong>Granite 4.2 8B</strong></div><span class="none" data-m="hx">GPU only</span><span class="v vk" data-m="vk"><b>69<small> tok/s</small></b><i style="--v:0.1048"></i></span><span class="v vk" data-m="vk"><b>8.2<small> tok/s</small></b><i style="--v:0.1663"></i></span><span class="v mem vk" data-m="vk"><b>4.86<small> GB</small></b></span></div>
-        <div class="row" style="--o-hx:9;--o-vk:10"><div class="n"><strong>MiniCPM5-15B-A2.5B</strong><small class="nt" data-m="hx">Runs with 5.8–6.6 GiB free. With about 5 GiB free, decode drops to 12.7 tok/s.</small></div><span class="v hx" data-m="hx"><b>15.8<small> tok/s</small></b><i style="--v:0.0124"></i></span><span class="v hx" data-m="hx"><b>17.0<small> tok/s</small></b><i style="--v:0.4009"></i></span><span class="v mem hx" data-m="hx"><b>2.5<small> GB</small></b></span><span class="v vk" data-m="vk"><b>23.8<small> tok/s</small></b><i style="--v:0.0362"></i></span><span class="v vk" data-m="vk"><b>15.6<small> tok/s</small></b><i style="--v:0.3164"></i></span><span class="v mem vk" data-m="vk"><b>4.1<small> GB</small></b></span></div>
-        <div class="row" style="--o-hx:10;--o-vk:11"><div class="n"><strong>Qwen4-35B-A3B</strong><small class="nt" data-m="hx">Decode is 9.45 tok/s after a short prompt, 6.2–6.7 on everyday answers.</small></div><span class="v hx" data-m="hx"><b>10.01<small> tok/s</small></b><i style="--v:0.0079"></i></span><span class="v hx" data-m="hx"><b>6.51<small> tok/s</small></b><i style="--v:0.1535"></i></span><span class="v mem hx" data-m="hx"><b>1.54<small> GB</small></b></span><span class="v vk" data-m="vk"><b>10.6<small> tok/s</small></b><i style="--v:0.0161"></i></span><span class="v vk" data-m="vk"><b>5.35<small> tok/s</small></b><i style="--v:0.1085"></i></span><span class="v mem vk" data-m="vk"><b>6.66<small> GB</small></b></span></div>
+    <div class="intro">
+      <h2>Speed and memory on the S24 Ultra</h2>
+      <div>
+        <p class="lede">Aegon runs on the phone’s NPU and GPU. On every model, it’s faster than llama.cpp on the same phone.</p>
+        <p class="muted">Each bar fills through all three engines, and the hexagon marks the best one.</p>
       </div>
     </div>
+    <div class="ctl">
+      <div class="seg mode metric" role="group" aria-label="Measurement" data-set="metric"><button type="button" data-v="decode" aria-pressed="true">Decode<small>tok/s</small></button><button type="button" data-v="prefill" aria-pressed="false">Prefill<small>tok/s</small></button><button type="button" data-v="ram" aria-pressed="false">Peak RAM<small>GiB</small></button></div>
+      <div class="seg mode scale" role="group" aria-label="Bar scale" data-set="scale"><button type="button" data-v="model" aria-pressed="true">Per-model scale</button><button type="button" data-v="shared" aria-pressed="false">Shared scale</button></div>
+    </div>
+    <script type="application/json" id="bench-data">[{"name":"Qwen3.5-2B","family":"qwen","npu":{"prefill":513.8,"decode":35.5,"ram":1.05},"gpu":{"prefill":236.6,"decode":35,"ram":1.41},"cpu":{"prefill":146.1,"decode":28.8,"ram":2.53}},{"name":"Gemma 4 E2B","family":"gemma","npu":{"prefill":1067.5,"decode":26.5,"ram":1.31},"gpu":{"prefill":684.4,"decode":26.6,"ram":2.48},"cpu":{"prefill":221.6,"decode":24.1,"ram":4.31}},{"name":"Qwen3.5-4B","family":"qwen","npu":{"prefill":190.3,"decode":16.4,"ram":2.28},"gpu":{"prefill":99.9,"decode":19.6,"ram":2.76},"cpu":{"prefill":50.4,"decode":11.6,"ram":5.31}},{"name":"Gemma 4 E4B","family":"gemma","npu":{"prefill":375.2,"decode":14.2,"ram":2.54},"gpu":{"prefill":223.1,"decode":16.7,"ram":4.97},"cpu":{"prefill":57.7,"decode":10.5,"ram":6.52}},{"name":"Qwen4-35B-A3B","family":"qwen","npu":{"prefill":12.79,"decode":15,"ram":5.51},"gpu":{"prefill":6.44,"decode":5.77,"ram":6.79},"cpu":{"prefill":7,"decode":0.16,"ram":25.9},"kind":"Mixture of experts","cpuIsUpperBound":["decode"],"cpuIsMappedFile":["ram"],"note":{"prefill":"Aegon’s GPU is slightly slower than llama.cpp here. llama.cpp read a 128-token prompt and Aegon read 573 tokens.","decode":"llama.cpp’s CPU run timed out before it wrote 16 tokens, and its Vulkan backend rebooted the phone.","ram":"llama.cpp maps its 25.9 GiB file from storage instead of loading it, so that figure is not RAM used. Android also freed background memory during the NPU run. Counting that, the NPU used 5.70 GiB, still the lowest."}}]</script>
+      <div class="bars"></div>
+      <div class="nums"><table><caption>Decode, tok/s</caption><thead><tr><th scope="col">Model</th><th scope="col">llama.cpp (CPU)</th><th scope="col">Aegon GPU</th><th scope="col">Aegon NPU</th></tr></thead><tbody><tr><th scope="row">Qwen3.5-2B</th><td>28.8</td><td>35.0</td><td>35.5</td></tr><tr><th scope="row">Gemma 4 E2B</th><td>24.1</td><td>26.6</td><td>26.5</td></tr><tr><th scope="row">Qwen3.5-4B</th><td>11.6</td><td>19.6</td><td>16.4</td></tr><tr><th scope="row">Gemma 4 E4B</th><td>10.5</td><td>16.7</td><td>14.2</td></tr><tr><th scope="row">Qwen4-35B-A3B</th><td>&lt;0.16</td><td>5.8</td><td>15.0</td></tr></tbody></table><table><caption>Prefill, tok/s</caption><thead><tr><th scope="col">Model</th><th scope="col">llama.cpp (CPU)</th><th scope="col">Aegon GPU</th><th scope="col">Aegon NPU</th></tr></thead><tbody><tr><th scope="row">Qwen3.5-2B</th><td>146</td><td>237</td><td>514</td></tr><tr><th scope="row">Gemma 4 E2B</th><td>222</td><td>684</td><td>1,068</td></tr><tr><th scope="row">Qwen3.5-4B</th><td>50.4</td><td>99.9</td><td>190</td></tr><tr><th scope="row">Gemma 4 E4B</th><td>57.7</td><td>223</td><td>375</td></tr><tr><th scope="row">Qwen4-35B-A3B</th><td>7.0</td><td>6.4</td><td>12.8</td></tr></tbody></table><table><caption>Peak RAM, GiB</caption><thead><tr><th scope="col">Model</th><th scope="col">llama.cpp (CPU)</th><th scope="col">Aegon GPU</th><th scope="col">Aegon NPU</th></tr></thead><tbody><tr><th scope="row">Qwen3.5-2B</th><td>2.53</td><td>1.41</td><td>1.05</td></tr><tr><th scope="row">Gemma 4 E2B</th><td>4.31</td><td>2.48</td><td>1.31</td></tr><tr><th scope="row">Qwen3.5-4B</th><td>5.31</td><td>2.76</td><td>2.28</td></tr><tr><th scope="row">Gemma 4 E4B</th><td>6.52</td><td>4.97</td><td>2.54</td></tr><tr><th scope="row">Qwen4-35B-A3B</th><td>25.9 mapped</td><td>6.79</td><td>5.51</td></tr></tbody></table></div>
+    <p class="how-measured">Samsung Galaxy S24 Ultra (Snapdragon 8 Gen 3), 4,096-token context, no draft models. Prefill reads 512 to 573 tokens and decode writes 128. llama.cpp runs Q4_K_M files on the phone’s six performance cores, because its Vulkan backend crashes on this GPU. On <span class="nw">Qwen4-35B-A3B</span> it runs a Q2_K file with a <span class="nw">128-token</span> prompt.<span class="ramfoot" hidden> Peak RAM is max(MemAvailable drop, process PSS + swap), sampled every 200 ms, so neither GPU, NPU and expert-cache buffers nor memory-mapped file pages are undercounted.</span></p>
+    </div>
   </section>
-
   <section id="models">
     <div class="col">
       <div class="intro">
-        <h2>Six families, eleven models</h2>
+        <h2>Six families, ten models</h2>
         <div>
           <p class="lede">Aegon runs each model on the Hexagon NPU when it fits, and on the Vulkan GPU or the CPU when it does not.</p>
-          <p class="muted">Decode speeds on a Samsung S24 Ultra, from the list above. All on the NPU unless marked GPU.</p>
+          <p class="muted">Decode speeds on a Samsung S24 Ultra, without draft models. All on the NPU unless marked GPU.</p>
         </div>
       </div>
-      <div class="fhd" aria-hidden="true"><span>Family</span><span>Models</span><span>Decode</span></div>
-      <ul class="fams">
-        <li class="fam"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-gemma"/></svg><div class="fn"><h3>Gemma 4</h3><p class="org">Google</p></div><p class="hint">Text and vision, 4-bit QAT, prefill on the NPU’s matrix unit (HMX).</p><ul class="mods"><li><span class="mn">Gemma 4 E2B</span><span class="fig" data-model="Gemma 4 E2B">41.0 tok/s</span></li><li><span class="mn">Gemma 4 E4B</span><span class="fig" data-model="Gemma 4 E4B">19.7 tok/s</span></li></ul></li>
-        <li class="fam"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-qwen"/></svg><div class="fn"><h3>Qwen</h3><p class="org">Alibaba</p></div><p class="hint">Dense hybrids with vision, and a mixture-of-experts model streamed from flash.</p><ul class="mods"><li><span class="mn">Qwen3.5-2B</span><span class="fig" data-model="Qwen3.5-2B">42.4 tok/s</span></li><li><span class="mn">Qwen3.5-4B</span><span class="fig" data-model="Qwen3.5-4B">22.7 tok/s</span></li><li><span class="mn">Qwen4-35B-A3B</span><span class="fig" data-model="Qwen4-35B-A3B">6.51 tok/s</span></li></ul></li>
-        <li class="fam"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-lfm"/></svg><div class="fn"><h3>LFM3</h3><p class="org">Liquid AI</p></div><p class="hint">A compact hybrid of short convolutions and grouped-query attention.</p><ul class="mods"><li><span class="mn">LFM3-1.7B</span><span class="fig" data-model="LFM3-1.7B">41.0 tok/s</span></li></ul></li>
-        <li class="fam"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-minicpm"/></svg><div class="fn"><h3>MiniCPM5</h3><p class="org">OpenBMB</p></div><p class="hint">A compact dense model, and a mixture-of-experts model streamed from flash.</p><ul class="mods"><li><span class="mn">MiniCPM5-2B</span><span class="fig" data-model="MiniCPM5-2B">29.7 tok/s</span></li><li><span class="mn">MiniCPM5-15B-A2.5B</span><span class="fig" data-model="MiniCPM5-15B-A2.5B">17.0 tok/s</span></li></ul></li>
-        <li class="fam"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-granite"/></svg><div class="fn"><h3>Granite 4.2</h3><p class="org">IBM</p></div><p class="hint">Dense models with grouped-query attention, made for enterprise use.</p><ul class="mods"><li><span class="mn">Granite 4.2 3B</span><span class="fig" data-model="Granite 4.2 3B">19.3 tok/s</span></li><li><span class="mn">Granite 4.2 8B</span><span class="fig" data-model="Granite 4.2 8B">8.2 tok/s <em>GPU</em></span></li></ul></li>
-        <li class="fam"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-nemotron"/></svg><div class="fn"><h3>Nemotron Dory2.0</h3><p class="org">NVIDIA</p></div><p class="hint">An elastic looped model: it runs its layers 1 to 4 times per token.</p><ul class="mods"><li><span class="mn">Nemotron-Dory2.0-4B</span><span class="fig" data-model="Nemotron-Dory2.0-4B">14.0 tok/s</span></li></ul></li>
-      </ul>
+      <div class="fams">
+        <div class="rail" role="tablist" aria-label="Model family"><button type="button" role="tab" id="pick-gemma" aria-controls="models-gemma" aria-selected="true" tabindex="0"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-gemma"/></svg><span><b>Gemma 4</b><small>Google</small></span></button><button type="button" role="tab" id="pick-qwen" aria-controls="models-qwen" aria-selected="false" tabindex="-1"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-qwen"/></svg><span><b>Qwen</b><small>Alibaba</small></span></button><button type="button" role="tab" id="pick-lfm" aria-controls="models-lfm" aria-selected="false" tabindex="-1"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-lfm"/></svg><span><b>LFM3</b><small>Liquid AI</small></span></button><button type="button" role="tab" id="pick-minicpm" aria-controls="models-minicpm" aria-selected="false" tabindex="-1"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-minicpm"/></svg><span><b>MiniCPM5</b><small>OpenBMB</small></span></button><button type="button" role="tab" id="pick-granite" aria-controls="models-granite" aria-selected="false" tabindex="-1"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-granite"/></svg><span><b>Granite 4.2</b><small>IBM</small></span></button><button type="button" role="tab" id="pick-nemotron" aria-controls="models-nemotron" aria-selected="false" tabindex="-1"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-nemotron"/></svg><span><b>Nemotron Dory2.0</b><small>NVIDIA</small></span></button></div>
+        <div class="panes">
+          <article class="fam" role="tabpanel" id="models-gemma" aria-labelledby="pick-gemma"><div class="fh"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-gemma"/></svg><h3>Gemma 4</h3><p class="hint">Text and vision, 4-bit QAT, prefill on the NPU’s matrix unit (HMX).</p></div><ul class="mods"><li><div class="mn"><h4>Gemma 4 E2B</h4><code>gemma-4-e2b</code></div><span class="fig" data-model="Gemma 4 E2B">26.5 tok/s</span><p>Everyday chat, and it reads images.</p></li><li><div class="mn"><h4>Gemma 4 E4B</h4><code>gemma-4-e4b</code></div><span class="fig" data-model="Gemma 4 E4B">14.2 tok/s</span><p>More capable, a little slower. Reads images too.</p></li></ul></article>
+          <article class="fam" role="tabpanel" id="models-qwen" aria-labelledby="pick-qwen"><div class="fh"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-qwen"/></svg><h3>Qwen</h3><p class="hint">Dense hybrids with vision, and a mixture-of-experts model streamed from flash.</p></div><ul class="mods"><li><div class="mn"><h4>Qwen3.5-2B</h4><code>qwen3.5-2b</code></div><span class="fig" data-model="Qwen3.5-2B">35.5 tok/s</span><p>Small and quick, and it reads images.</p></li><li><div class="mn"><h4>Qwen3.5-4B</h4><code>qwen3.5-4b</code></div><span class="fig" data-model="Qwen3.5-4B">16.4 tok/s</span><p>A step up in size. Reads images too.</p></li><li><div class="mn"><h4>Qwen4-35B-A3B</h4><code>qwen4-35b-a3b</code></div><span class="fig" data-model="Qwen4-35B-A3B">15.0 tok/s</span><p>Mixture of experts: 3B of 35B parameters active.</p></li></ul></article>
+          <article class="fam" role="tabpanel" id="models-lfm" aria-labelledby="pick-lfm"><div class="fh"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-lfm"/></svg><h3>LFM3</h3><p class="hint">A compact hybrid of short convolutions and grouped-query attention.</p></div><ul class="mods"><li><div class="mn"><h4>LFM3-1.7B</h4><code>lfm3-1.7b</code></div><span class="fig" data-model="LFM3-1.7B">39.6 tok/s</span><p>The smallest download here, for phones with 6 GB of memory.</p></li></ul></article>
+          <article class="fam" role="tabpanel" id="models-minicpm" aria-labelledby="pick-minicpm"><div class="fh"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-minicpm"/></svg><h3>MiniCPM5</h3><p class="hint">A compact dense model with a small memory footprint.</p></div><ul class="mods"><li><div class="mn"><h4>MiniCPM5-2B</h4><code>minicpm5-2b</code></div><span class="fig" data-model="MiniCPM5-2B">27.5 tok/s</span><p>For text, on phones with 8 GB of memory.</p></li></ul></article>
+          <article class="fam" role="tabpanel" id="models-granite" aria-labelledby="pick-granite"><div class="fh"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-granite"/></svg><h3>Granite 4.2</h3><p class="hint">Dense models with grouped-query attention, made for enterprise use.</p></div><ul class="mods"><li><div class="mn"><h4>Granite 4.2 3B</h4><code>granite-4.2-3b</code></div><span class="fig" data-model="Granite 4.2 3B">18.4 tok/s</span><p>The small one, for text.</p></li><li><div class="mn"><h4>Granite 4.2 8B</h4><code>granite-4.2-8b</code></div><span class="fig" data-model="Granite 4.2 8B">8.2 tok/s <em>GPU</em></span><p>The large one. It runs on the GPU only.</p></li></ul></article>
+          <article class="fam" role="tabpanel" id="models-nemotron" aria-labelledby="pick-nemotron"><div class="fh"><svg class="emb" viewBox="0 0 48 48" aria-hidden="true"><use href="#fam-nemotron"/></svg><h3>Nemotron Dory2.0</h3><p class="hint">An elastic looped model: it runs its layers 1 to 4 times per token.</p></div><ul class="mods"><li><div class="mn"><h4>Nemotron-Dory2.0-4B</h4><code>nemotron-dory2.0-4b</code></div><span class="fig" data-model="Nemotron-Dory2.0-4B">12.7 tok/s</span><p>Two loops by default. You choose how many.</p></li></ul></article>
+        </div>
+      </div>
       <div class="byo"><h3>Bring your own weights</h3><p>Convert official BF16 safetensors or a GGUF file into an <code>.aegon</code> file with <code>aegon-pack</code>.</p></div>
     </div>
   </section>
@@ -163,26 +158,26 @@
           <div class="pane" data-pane="0">
             <div class="tag"><span>Gemma 4 E2B · Hexagon</span><span class="speed">real speed</span></div>
             <canvas class="pf" aria-hidden="true"></canvas>
-            <div class="read"><span>t <b data-o="t">0.57 s</b></span><span>chunk <b data-o="c">6/6</b></span><span>128 tokens per chunk</span><span><b>1,270</b> tok/s</span></div>
-            <p class="cap">The NPU’s matrix unit reads the 727-token prompt 128 tokens at a time, at 1,270 tok/s.</p>
+            <div class="read"><span>t <b data-o="t">0.53 s</b></span><span>chunk <b data-o="c">5/5</b></span><span>128 tokens per chunk</span><span><b>1,068</b> tok/s</span></div>
+            <p class="cap">The NPU’s matrix unit reads the 567-token prompt 128 tokens at a time, at 1,068 tok/s.</p>
           </div>
           <div class="pane" data-pane="1" hidden>
             <div class="tag"><span>Gemma 4 E2B · Hexagon</span><span class="speed">real speed</span></div>
             <div class="out"><span class="q">What is an NPU?</span><p class="ans dr"><span class="vh" data-o="full"></span><span class="ty" aria-hidden="true"></span></p></div>
-            <div class="read"><span>tokens <b data-o="n">0</b></span><span><b>41.0</b> tok/s</span><span class="key"><i class="g">guess</i> <i class="ok">kept</i> <i class="no">dropped</i></span></div>
-            <p class="cap">The NPU writes the answer at 41.0 tok/s. A small draft model guesses a few tokens ahead, and the main model checks them all in one step, keeping the right ones.</p>
+            <div class="read"><span>tokens <b data-o="n">0</b></span><span><b>41.0</b> tok/s with a draft model</span><span class="key"><i class="g">guess</i> <i class="ok">kept</i> <i class="no">dropped</i></span></div>
+            <p class="cap">With a small draft model, the NPU writes the answer at 41.0 tok/s. The draft model guesses a few tokens ahead, and the main model checks them all in one step, keeping the right ones. The speeds in the chart above are without one.</p>
           </div>
         </div>
         <div class="prog" aria-hidden="true"><i></i></div>
       </div>
       <ol class="hand" aria-label="NPU only, from prompt to answer">
-        <li><div class="st">Reads the prompt<b>NPU 1,270 tok/s</b></div><span class="ar"></span></li>
-        <li><div class="st live">Writes the answer<b>NPU 41.0 tok/s</b></div></li>
+        <li><div class="st">Reads the prompt<b>NPU 1,068 tok/s</b></div><span class="ar"></span></li>
+        <li><div class="st live">Writes the answer, with a draft model<b>NPU 41.0 tok/s</b></div></li>
       </ol>
       <p class="note">NPU only, with Gemma 4 E2B.</p>
       <ul class="five">
         <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg><h3>Hexagon NPU</h3><p>The phone’s AI processor. Reads prompts quickly and needs the least memory.</p></li>
-        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg><h3>Adreno GPU</h3><p>The graphics chip. For the largest models.</p></li>
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg><h3>Adreno GPU</h3><p>The graphics chip. Runs the models that do not fit on the NPU.</p></li>
         <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg><h3>CPU fallback</h3><p>Takes over when neither of them can run.</p></li>
         <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-speed"/></svg><h3>Speculative decoding</h3><p>Guesses a few words ahead, keeps the right ones.</p></li>
       </ul>
@@ -239,24 +234,24 @@
                 <div class="card">
                   <div class="row"><b>gemma-4-e2b</b><span data-o="cname">VULKAN</span></div>
                   <div class="two" data-o="nums">
-                    <div class="big"><span><b data-o="clock">0.778</b><small>s</small></span><em data-o="clabel">to first token</em></div>
-                    <div class="big hot" data-o="ratebox"><span><b data-o="rate">37.80</b><small>tok/s</small></span><em>decode</em></div>
+                    <div class="big"><span><b data-o="clock">0.748</b><small>s</small></span><em data-o="clabel">to first token</em></div>
+                    <div class="big hot" data-o="ratebox"><span><b data-o="rate">26.60</b><small>tok/s</small></span><em>decode</em></div>
                   </div>
                   <div class="big cool" data-o="coolbox" hidden><span><b data-o="cool">0</b><small>s</small></span><em>cooling down, 60 s at most</em></div>
                   <canvas class="spark" data-o="spark"></canvas>
                 </div>
                 <div class="mets">
-                  <div class="met"><em><svg viewBox="0 0 24 24"><use href="#i-speed"/></svg>Prefill</em><span><b data-o="prefill">658.3</b><small>tok/s</small></span><small>512-token prompt</small></div>
+                  <div class="met"><em><svg viewBox="0 0 24 24"><use href="#i-speed"/></svg>Prefill</em><span><b data-o="prefill">684.4</b><small>tok/s</small></span><small>512-token prompt</small></div>
                   <div class="met"><em><svg viewBox="0 0 24 24"><use href="#i-tab-models"/></svg>Load</em><span><b>—</b><small>s</small></span><small>model load</small></div>
-                  <div class="met"><em><svg viewBox="0 0 24 24"><use href="#i-memory"/></svg>Memory</em><span><b data-o="mem">2.48</b><small>GB</small></span><small>app peak so far</small></div>
+                  <div class="met"><em><svg viewBox="0 0 24 24"><use href="#i-memory"/></svg>Memory</em><span><b data-o="mem">2.48</b><small>GiB</small></span><small>app peak so far</small></div>
                   <div class="met"><em><svg viewBox="0 0 24 24"><use href="#i-backend-cpu"/></svg>Phone</em><span><b>—</b><small>°C</small></span><small>battery sensor</small></div>
                 </div>
                 <div class="ct"><b>Decode speed</b><small>tok/s, by tokens written</small></div>
                 <canvas class="chart" data-o="chart"></canvas>
                 <div class="ct"><b>Time to first token</b><small>solid: prefill</small></div>
                 <div class="wait" data-o="wait">
-                  <div class="wr" data-p="0"><i class="sw"></i><span>HEXAGON</span><i class="tr"><i></i></i><b>0.40 s</b></div>
-                  <div class="wr" data-p="1"><i class="sw"></i><span>VULKAN</span><i class="tr"><i></i></i><b>0.78 s</b></div>
+                  <div class="wr" data-p="0"><i class="sw"></i><span>HEXAGON</span><i class="tr"><i></i></i><b>0.48 s</b></div>
+                  <div class="wr" data-p="1"><i class="sw"></i><span>VULKAN</span><i class="tr"><i></i></i><b>0.75 s</b></div>
                 </div>
                 <div class="foot" data-o="foot"><div class="obtn skp" data-o="skip" hidden>Skip cooling</div><div class="obtn"><i class="sq"></i>Stop</div></div>
               </div>
@@ -269,7 +264,7 @@
         <div class="bp" data-bpane="1">
           <div class="txt"><h3>Compare the results</h3><p>Speed, waiting time and memory for each processor, side by side. Past runs are kept, so you can compare later.</p></div>
           <div class="phones">
-            <div class="screen ph" data-ph="results" role="img" aria-label="Results for Gemma 4 E2B on Hexagon and Vulkan: decode speed chart, time to first token, and bars for prefill (1,270 and 658.3 tok/s), decode (41.00 and 37.80 tok/s) and peak memory.">
+            <div class="screen ph" data-ph="results" role="img" aria-label="Results for Gemma 4 E2B on Hexagon and Vulkan: decode speed chart, time to first token, and bars for prefill (1,068 and 684.4 tok/s), decode (26.50 and 26.60 tok/s) and peak memory.">
             <div class="pin" aria-hidden="true">
               <div class="bar"><svg class="mk" viewBox="0 0 100 100"><use href="#mark-s"/></svg><div class="tt"><b>Bench</b><small>SM-S928U1 · 12 GB</small></div></div>
               <div class="body">
@@ -279,14 +274,14 @@
                 <canvas class="chart" data-o="chart"></canvas>
                 <div class="ct"><b>Time to first token</b><small>solid: prefill</small></div>
                 <div class="wait" data-o="wait">
-                  <div class="wr" data-p="0"><i class="sw"></i><span>HEXAGON</span><i class="tr"><i></i></i><b>0.40 s</b></div>
-                  <div class="wr" data-p="1"><i class="sw"></i><span>VULKAN</span><i class="tr"><i></i></i><b>0.78 s</b></div>
+                  <div class="wr" data-p="0"><i class="sw"></i><span>HEXAGON</span><i class="tr"><i></i></i><b>0.48 s</b></div>
+                  <div class="wr" data-p="1"><i class="sw"></i><span>VULKAN</span><i class="tr"><i></i></i><b>0.75 s</b></div>
                 </div>
                 <div class="groups">
-                  <div class="grp" data-g="prefill"><div class="ct"><b>Prefill</b><small>tok/s</small></div><div class="gb"><i></i><b>1,270</b></div><div class="gb"><i></i><b>658.3</b></div></div>
-                  <div class="grp" data-g="decode"><div class="ct"><b>Decode</b><small>tok/s</small></div><div class="gb"><i></i><b>41.00</b></div><div class="gb"><i></i><b>37.80</b></div></div>
+                  <div class="grp" data-g="prefill"><div class="ct"><b>Prefill</b><small>tok/s</small></div><div class="gb"><i></i><b>1,068</b></div><div class="gb"><i></i><b>684.4</b></div></div>
+                  <div class="grp" data-g="decode"><div class="ct"><b>Decode</b><small>tok/s</small></div><div class="gb"><i></i><b>26.50</b></div><div class="gb"><i></i><b>26.60</b></div></div>
                   <div class="grp" data-g="load"><div class="ct"><b>Load</b><small>seconds</small></div><div class="gb"><i></i><b>—</b></div><div class="gb"><i></i><b>—</b></div></div>
-                  <div class="grp" data-g="mem"><div class="ct"><b>Memory</b><small>GB peak</small></div><div class="gb"><i></i><b>1.39</b></div><div class="gb"><i></i><b>2.48</b></div></div>
+                  <div class="grp" data-g="mem"><div class="ct"><b>Memory</b><small>GiB peak</small></div><div class="gb"><i></i><b>1.31</b></div><div class="gb"><i></i><b>2.48</b></div></div>
                 </div>
                 <p class="note">Memory is what the app itself used. Memory that only the GPU or the NPU can see is not included.</p>
               </div>
@@ -298,9 +293,9 @@
         <div class="bp" data-bpane="2">
           <div class="txt"><h3>Chat with it</h3><p>Ask the model anything on the processor you choose. Under every answer you see how many tokens it wrote and how fast.</p></div>
           <div class="phones">
-            <div class="screen ph" data-ph="chat" role="img" aria-label="Chat screen: the question “Explain why the sky is blue in two sentences” is answered by Gemma 4 E2B on Hexagon at 41.0 tokens per second, with the token count and speed under the answer.">
+            <div class="screen ph" data-ph="chat" role="img" aria-label="Chat screen: the question “Explain why the sky is blue in two sentences” is answered by Gemma 4 E2B on Hexagon at 26.5 tokens per second, with the token count and speed under the answer.">
             <div class="pin" aria-hidden="true">
-              <div class="bar"><svg class="mk" viewBox="0 0 100 100"><use href="#mark-s"/></svg><div class="tt"><b data-o="title">Explain why the sky is blue in two sentences</b><small>gemma-4-e2b · q4</small></div><span class="pill on" data-o="pill"><i class="hd"></i><span>HEXAGON</span><span class="dot">·</span><span data-o="prate">41.0</span></span></div>
+              <div class="bar"><svg class="mk" viewBox="0 0 100 100"><use href="#mark-s"/></svg><div class="tt"><b data-o="title">Explain why the sky is blue in two sentences</b><small>gemma-4-e2b · q4</small></div><span class="pill on" data-o="pill"><i class="hd"></i><span>HEXAGON</span><span class="dot">·</span><span data-o="prate">26.5</span></span></div>
               <div class="body chat">
                 <div class="empty" data-o="empty" hidden>
                   <svg class="mk" viewBox="0 0 100 100"><use href="#mark-s"/></svg>
@@ -346,181 +341,93 @@
       <div class="intro">
         <h2>For developers</h2>
         <div>
-          <p class="lede">Add Aegon to an Android app in three steps. Pick your stack.</p>
-          <p class="muted">Every library comes from the <a href="https://github.com/azaeldrm/aegon/releases/tag/v0.2.0">v0.2.0 release</a> on <a href="https://github.com/azaeldrm/aegon">GitHub</a>, under the MIT licence, and includes the model catalog with each model’s download link and SHA-256.</p>
+          <p class="lede">Put a model inside your own Android app in a few lines. Pick your stack.</p>
+          <p class="muted">These are the calls that matter. The guides have the full setup, step by step.</p>
         </div>
       </div>
-      <div class="langs" role="tablist" aria-label="Language"><button type="button" role="tab" id="tab-kotlin" aria-controls="way-kotlin" aria-selected="true" tabindex="0">Kotlin / Android</button><button type="button" role="tab" id="tab-expo" aria-controls="way-expo" aria-selected="false" tabindex="-1">Expo / React Native</button><button type="button" role="tab" id="tab-flutter" aria-controls="way-flutter" aria-selected="false" tabindex="-1">Flutter</button><button type="button" role="tab" id="tab-c" aria-controls="way-c" aria-selected="false" tabindex="-1">C / CLI</button></div>
+      <div class="langs" role="tablist" aria-label="Stack"><button type="button" role="tab" id="tab-kotlin" aria-controls="way-kotlin" aria-selected="true" tabindex="0">Kotlin / Android</button><button type="button" role="tab" id="tab-expo" aria-controls="way-expo" aria-selected="false" tabindex="-1">Expo / React Native</button><button type="button" role="tab" id="tab-flutter" aria-controls="way-flutter" aria-selected="false" tabindex="-1">Flutter</button><button type="button" role="tab" id="tab-c" aria-controls="way-c" aria-selected="false" tabindex="-1">C / CLI</button></div>
       <div class="way" role="tabpanel" id="way-kotlin" aria-labelledby="tab-kotlin">
         <h3 class="wt">Kotlin / Android</h3>
-        <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The Android library comes as a local Maven repository in a zip. Unzip it in your project folder.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-android-v0.2.0-maven.zip
-unzip -q aegon-android-v0.2.0-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Add the library</h4><p>Point Gradle at that folder. Turn on legacy packaging so Android extracts the native libraries at install. The app needs the internet permission to download models.</p></div><div class="cds"><div class="fn">settings.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: settings.gradle.kts"><code>dependencyResolutionManagement {
-  repositories {
-    google()
-    mavenCentral()
-    maven { url = uri(&quot;aegon-maven&quot;) }
-  }
-}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">app/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: app/build.gradle.kts"><code>android {
-  defaultConfig { minSdk = 29 }
-  packaging { jniLibs { useLegacyPackaging = true } }
-}
-dependencies {
-  implementation(&quot;dev.aegoninfer:aegon-android:0.2.0&quot;)
-}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">app/src/main/AndroidManifest.xml</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: app/src/main/AndroidManifest.xml"><code>&lt;uses-permission android:name=&quot;android.permission.INTERNET&quot; /&gt;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>3. Chat</h4><p><code>recommendedModel()</code> picks the best model for this phone’s memory and NPU. <code>AegonModelStore</code> downloads it with its draft model, resumes after a cut and checks the SHA-256. <code>formatChatMessages()</code> writes the prompt in the model’s chat format. Run this off the main thread.</p></div><div class="cds"><div class="fn">Kotlin</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 3: Kotlin"><code>import android.util.Log
-import dev.aegoninfer.aegon.*
+        <div class="call">
+          <div class="say"><h4>Chat</h4><p class="who">For native Android apps, Android 10 and up.</p><p><code>recommendedModel()</code> picks a model for the phone, and the store downloads it and checks its SHA-256. Aegon then runs it on the NPU, the GPU or the CPU, whichever works first.</p><dl><div><dt>Package</dt><dd>dev.aegoninfer:aegon-android:0.2.0</dd></div><div><dt>Runs on</dt><dd>Arm phones, and emulators on the CPU</dd></div></dl><a class="btn p" href="docs.html#kotlin">Full Kotlin guide</a></div>
+          <div class="box"><pre tabindex="0" aria-label="Kotlin / Android sample"><code>import dev.aegoninfer.aegon.*
 
+<i class="cm">// Off the main thread</i>
 val spec = AegonEngine.recommendedModel(context)
-val files = AegonModelStore(context).download(spec) { p -&gt;
-  Log.i(&quot;aegon&quot;, &quot;${(p.fraction * 100).toInt()}%&quot;)
-}
+val files = AegonModelStore(context).download(spec)
+val prompt = formatChatMessages(
+  listOf(AegonChatMessage.user("What is an NPU?")), spec)
 
 AegonEngine.create(context).use { engine -&gt;
   engine.loadModel(files.modelFile).use { model -&gt;
-    val options = AegonSessionOptions(maxContextLen = spec.defaultMaxCtx)
-    model.createSession(options).use { session -&gt;
-      files.drafterDir?.let { session.setDraftModel(it.path) }
-      val prompt = formatChatMessages(
-        listOf(AegonChatMessage.user(&quot;What is an NPU?&quot;)),
-        spec,
-      )
-      session.generate(prompt, maxNewTokens = 256) { _, piece -&gt;
-        print(piece)
-        false
-      }
+    model.createSession().use { session -&gt;
+      session.generate(prompt, 256) { _, piece -&gt; print(piece); false }
     }
   }
-}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li></ol>
-        <p class="more">More in <a href="https://github.com/azaeldrm/aegon/blob/main/docs/quickstart.md#android-kotlin-aar">the Android quickstart</a>.</p>
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div>
+        </div>
       </div>
       <div class="way" role="tabpanel" id="way-expo" aria-labelledby="tab-expo">
         <h3 class="wt">Expo / React Native</h3>
-        <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>One package with the native libraries already built. No Rust or LLVM needed.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/expo-aegon-v0.2.0.tgz
-npm install ./expo-aegon-v0.2.0.tgz</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Setup</h4><p>Add the config plugin, then build the app. Expo Go cannot load native modules.</p></div><div class="cds"><div class="fn">app.json</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 2: app.json"><code>{
-  &quot;expo&quot;: {
-    &quot;plugins&quot;: [&quot;expo-aegon&quot;]
-  }
-}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 2: Terminal"><code>npx expo prebuild --platform android
-npx expo run:android</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>3. Chat</h4><p><code>recommendedModel()</code> picks the best model for this phone’s memory and NPU. <code>downloadModel()</code> fetches it with its draft model, resumes after a cut and checks the SHA-256. <code>formatChatMessages()</code> writes the prompt in the model’s chat format.</p></div><div class="cds"><div class="fn">TypeScript</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 3: TypeScript"><code>import * as Aegon from &#x27;expo-aegon&#x27;;
+        <div class="call">
+          <div class="say"><h4>Chat</h4><p class="who">For Expo and React Native apps on Android.</p><p>One package picks a model for the phone, downloads it and checks its SHA-256. Aegon then runs it on the NPU, the GPU or the CPU, whichever works first.</p><dl><div><dt>Package</dt><dd>expo-aegon 0.2.0</dd></div><div><dt>Runs on</dt><dd>Arm phones, and emulators on the CPU</dd></div></dl><a class="btn p" href="docs.html#expo">Full Expo guide</a></div>
+          <div class="box"><pre tabindex="0" aria-label="Expo / React Native sample"><code>import * as Aegon from 'expo-aegon';
 
 const spec = Aegon.recommendedModel();
-const files = await Aegon.downloadModel(spec, {
-  onProgress: ({ fraction }) =&gt; console.log(Math.round(fraction * 100)),
-});
+const files = await Aegon.downloadModel(spec);
 
-const engine = await Aegon.createEngine({ backend: &#x27;auto&#x27; });
+const engine = await Aegon.createEngine();
 const model = await Aegon.loadModel(engine, files.modelPath);
-const session = await Aegon.createSession(model, {
-  maxContextLen: spec.defaultMaxCtx,
-});
-if (files.drafterDir) await Aegon.setDraftModel(session, files.drafterDir);
+const session = await Aegon.createSession(model);
 
 const prompt = Aegon.formatChatMessages(
-  [{ role: &#x27;user&#x27;, content: &#x27;What is an NPU?&#x27; }],
-  { model: spec },
-);
-const { text } = await Aegon.generate(session, prompt, {
-  maxNewTokens: 256,
+  [{ role: 'user', content: 'What is an NPU?' }], { model: spec });
+await Aegon.generate(session, prompt, {
   onToken: (e) =&gt; console.log(e.piece),
-});</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li></ol>
-        <p class="more">More in <a href="https://github.com/azaeldrm/aegon/blob/main/bindings/expo-aegon/README.md">the expo-aegon README</a>.</p>
+});</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div>
+        </div>
       </div>
       <div class="way" role="tabpanel" id="way-flutter" aria-labelledby="tab-flutter">
         <h3 class="wt">Flutter</h3>
-        <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>Add the plugin from Git at the v0.2.0 tag.</p></div><div class="cds"><div class="fn">pubspec.yaml</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 1: pubspec.yaml"><code>dependencies:
-  aegon_flutter:
-    git:
-      url: https://github.com/azaeldrm/aegon.git
-      ref: v0.2.0
-      path: bindings/flutter/aegon_flutter</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Setup</h4><p>Unzip the Android library in your app folder and point Gradle at it. Turn on legacy packaging so Android extracts the native libraries at install. Release builds need the internet permission to download models.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-android-v0.2.0-maven.zip
-unzip -q aegon-android-v0.2.0-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/build.gradle.kts"><code>allprojects {
-  repositories {
-    google()
-    mavenCentral()
-    maven { url = rootDir.resolve(&quot;../aegon-maven&quot;).toURI() }
-  }
-}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/app/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/app/build.gradle.kts"><code>android {
-  defaultConfig { minSdk = 31 }
-  packaging { jniLibs { useLegacyPackaging = true } }
-}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/app/src/main/AndroidManifest.xml</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/app/src/main/AndroidManifest.xml"><code>&lt;uses-permission android:name=&quot;android.permission.INTERNET&quot; /&gt;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>3. Chat</h4><p><code>recommendedModel()</code> picks the best model for this phone’s memory and NPU. <code>downloadModel()</code> fetches it with its draft model, resumes after a cut and checks the SHA-256. <code>formatChatMessages()</code> writes the prompt in the model’s chat format.</p></div><div class="cds"><div class="fn">Dart</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 3: Dart"><code>import &#x27;package:aegon_flutter/aegon_flutter.dart&#x27;;
-import &#x27;package:flutter/foundation.dart&#x27;;
+        <div class="call">
+          <div class="say"><h4>Chat</h4><p class="who">For Flutter apps on Android 12 and up.</p><p>The plugin picks a model for the phone, downloads it and checks its SHA-256. The reply arrives as a Dart stream, from the NPU, the GPU or the CPU, whichever works first.</p><dl><div><dt>Package</dt><dd>aegon_flutter, from Git at v0.2.0</dd></div><div><dt>Runs on</dt><dd>Arm phones, and emulators on the CPU</dd></div></dl><a class="btn p" href="docs.html#flutter">Full Flutter guide</a></div>
+          <div class="box"><pre tabindex="0" aria-label="Flutter sample"><code>import 'package:aegon_flutter/aegon_flutter.dart';
 
-Future&lt;String&gt; ask() async {
-  final spec = await AegonFlutter.recommendedModel();
-  final task = AegonFlutter.downloadModel(spec);
-  task.progress.listen((e) =&gt; debugPrint(&#x27;${(e.fraction * 100).round()}%&#x27;));
-  final files = await task.done;
+final spec = await AegonFlutter.recommendedModel();
+final files = await AegonFlutter.downloadModel(spec).done;
 
-  final engine = await AegonFlutter.createEngine();
-  final model = await engine.loadModel(files.modelPath);
-  final session = await model.createSession(
-    AegonSessionOptions(maxContextLen: spec.defaultMaxCtx),
-  );
-  if (files.drafterDir != null) await session.setDraftModel(files.drafterDir);
+final engine = await AegonFlutter.createEngine();
+final model = await engine.loadModel(files.modelPath);
+final session = await model.createSession();
 
-  final prompt = formatChatMessages(
-    const [AegonChatMessage.user(&#x27;What is an NPU?&#x27;)],
-    model: spec,
-  );
-  final reply = StringBuffer();
-  await for (final token in session.generate(prompt, maxNewTokens: 256)) {
-    reply.write(token.piece);
-  }
-  await engine.close();
-  return reply.toString();
-}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li></ol>
-        <p class="more">More in <a href="https://github.com/azaeldrm/aegon/blob/main/bindings/flutter/aegon_flutter/README.md">the aegon_flutter README</a>.</p>
+final prompt = formatChatMessages(
+  const [AegonChatMessage.user('What is an NPU?')], model: spec);
+await for (final token in session.generate(prompt)) {
+  print(token.piece);
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div>
+        </div>
       </div>
       <div class="way" role="tabpanel" id="way-c" aria-labelledby="tab-c">
         <h3 class="wt">C / CLI</h3>
-        <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The native bundle: <code>libaegon.so</code> for arm64-v8a and x86_64, the NPU code, <code>aegon.h</code> and <code>aegon-cli</code>.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-native-android-v0.2.0.tar.gz
-tar xzf aegon-native-android-v0.2.0.tar.gz
-cd aegon-native-android-v0.2.0</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>2. Run on a phone</h4><p>Over adb, with your model file in the same folder. Keep the model family in the file name: the tool picks the chat format from it.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 2: Terminal"><code>adb shell mkdir -p /data/local/tmp/aegon
-adb push bin/aegon-cli dsp/libaegon_dsp_skel.so /data/local/tmp/aegon/
-adb push qwen3.5-2b.aegon /data/local/tmp/aegon/
-adb shell &quot;cd /data/local/tmp/aegon &amp;&amp; ./aegon-cli \
-  qwen3.5-2b.aegon &#x27;What is an NPU?&#x27; --backend auto --stats&quot;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li><li><div class="tx"><h4>3. Call it from C</h4><p>Build against <code>aegon.h</code> with the Android NDK, then run it beside <code>libaegon.so</code>. To build the engine itself from source, see the quickstart.</p></div><div class="cds"><div class="fn">hello.c</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 3: hello.c"><code>#include &lt;stdio.h&gt;
-#include &lt;string.h&gt;
-#include &quot;aegon.h&quot;
+        <div class="call">
+          <div class="say"><h4>Run</h4><p class="who">For native code: one header, one library.</p><p>You bring the model file. Aegon loads it on the NPU, the GPU or the CPU, whichever works first, and calls you back for each token. The guide also covers <code>aegon-cli</code>, which needs no code at all.</p><dl><div><dt>Package</dt><dd>aegon-native-android-v0.2.0.tar.gz</dd></div><div><dt>Runs on</dt><dd>Arm phones, over adb or inside an app</dd></div></dl><a class="btn p" href="docs.html#c">Full C guide</a></div>
+          <div class="box"><pre tabindex="0" aria-label="C / CLI sample"><code>#include &lt;string.h&gt;
+#include "aegon.h"
 
-static int on_token(int32_t id, const char *text, size_t len,
-                    void *user) {
-    (void)id; (void)user;
-    fwrite(text, 1, len, stdout);
-    return 0;
-}
+aegon_engine_opts_t opts = { .dsp_lib_dir = "/data/local/tmp/aegon" };
+aegon_engine_t *engine;
+aegon_model_t *model;
+aegon_session_t *session;
 
-int main(void) {
-    const char *prompt =
-        &quot;&lt;|im_start|&gt;user\nWhat is an NPU?&lt;|im_end|&gt;\n&quot;
-        &quot;&lt;|im_start|&gt;assistant\n&lt;think&gt;\n\n&lt;/think&gt;\n\n&quot;;
-    aegon_engine_opts_t engine_opts = {
-        .backend = AEGON_BACKEND_AUTO,
-        .dsp_lib_dir = &quot;/data/local/tmp/aegon&quot;,
-    };
-    aegon_session_opts_t session_opts = { .max_context_len = 4096 };
-    aegon_engine_t *engine = NULL;
-    aegon_model_t *model = NULL;
-    aegon_session_t *session = NULL;
+aegon_engine_create(&amp;opts, &amp;engine);
+aegon_model_load(engine, "Qwen3.5-2B-q4.aegon", &amp;model);
+aegon_session_create(model, NULL, &amp;session);
 
-    int ok =
-        aegon_engine_create(&amp;engine_opts, &amp;engine) == AEGON_OK &amp;&amp;
-        aegon_model_load(engine, &quot;qwen3.5-2b.aegon&quot;, &amp;model) == AEGON_OK &amp;&amp;
-        aegon_session_create(model, &amp;session_opts, &amp;session) == AEGON_OK &amp;&amp;
-        aegon_generate(session, prompt, strlen(prompt), 256,
-                       on_token, NULL) == AEGON_OK;
-    if (!ok) fprintf(stderr, &quot;aegon: %s\n&quot;, aegon_last_error());
-
-    if (session) aegon_session_destroy(session);
-    if (model) aegon_model_free(model);
-    if (engine) aegon_engine_destroy(engine);
-    return ok ? 0 : 1;
-}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 3: Terminal"><code>$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang \
-  -O2 -Iinclude hello.c -Llib/arm64-v8a -laegon \
-  -Wl,-z,max-page-size=16384 -Wl,-rpath,&#x27;$ORIGIN&#x27; -o hello
-adb push hello lib/arm64-v8a/libaegon.so /data/local/tmp/aegon/
-adb shell &quot;cd /data/local/tmp/aegon &amp;&amp; LD_LIBRARY_PATH=. ./hello&quot;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li></ol>
-        <p class="more">More in <a href="https://github.com/azaeldrm/aegon/blob/main/docs/quickstart.md#c--c-native-tarball">the C and CLI quickstart</a>.</p>
+<i class="cm">/* on_token(id, text, len, user) runs once per token */</i>
+aegon_generate(session, prompt, strlen(prompt), 256, on_token, NULL);</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div>
+        </div>
       </div>
+      <ul class="links"><li><a href="docs.html">All documentation</a></li><li><a href="https://github.com/azaeldrm/aegon/releases/tag/v0.2.0">v0.2.0 downloads</a></li><li><a href="https://github.com/azaeldrm/aegon">Source on GitHub</a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/LICENSE">MIT licence</a></li></ul>
     </div>
   </section>
 </main>

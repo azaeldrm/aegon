@@ -2,69 +2,58 @@ import fs from "node:fs";
 
 const page = new URL("../index.html", import.meta.url);
 const { models } = JSON.parse(fs.readFileSync(new URL("benchmarks.json", import.meta.url), "utf8"));
-const MODES = [["hexagon", "Hexagon NPU", "hx", "NPU only"], ["vulkan", "Vulkan GPU", "vk", "GPU only"]];
+const ENGINES = [["cpu", "llama.cpp (CPU)"], ["gpu", "Aegon GPU"], ["npu", "Aegon NPU"]];
+const METRICS = [["decode", "Decode, tok/s", () => 1], ["prefill", "Prefill, tok/s", (v) => (v >= 100 ? 0 : 1)], ["ram", "Peak RAM, GiB", () => 2]];
+const DIGITS = Object.fromEntries(METRICS.map(([k, , digits]) => [k, digits]));
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-const num = (v) => (Number(v) >= 1000 ? Number(v).toLocaleString("en-US") : v);
+const num = (v, k) => v.toLocaleString("en-US", { minimumFractionDigits: DIGITS[k](v), maximumFractionDigits: DIGITS[k](v) });
 
 for (const m of models) {
-  if (!m.name || !MODES.some(([mode]) => m[mode])) throw new Error(`A model needs a name and at least one mode: ${JSON.stringify(m)}`);
-  for (const [mode] of MODES) {
-    const d = m[mode];
-    if (!d) continue;
-    for (const k of ["reads", "writes", ...["load", "memory"].filter((x) => x in d)])
-      if (!/^\d+(\.\d+)?$/.test(d[k] ?? "")) throw new Error(`${m.name} ${mode}: every value must be a number in quotes, got ${k}=${JSON.stringify(d[k])}`);
-    if ("note" in d && typeof d.note !== "string") throw new Error(`${m.name} ${mode}: note must be text`);
+  if (!m.name || !m.family || !(m.npu || m.gpu)) throw new Error(`A model needs a name, a family and Aegon figures: ${JSON.stringify(m)}`);
+  if (/[<>&"]/.test(`${m.name}${m.family}${m.kind ?? ""}${Object.values(m.note ?? {}).join("")}`)) throw new Error(`${m.name}: text must not contain < > & or a straight double quote`);
+  for (const [id] of ENGINES) {
+    if (!m[id]) continue;
+    for (const [k] of METRICS) if (!(typeof m[id][k] === "number" && m[id][k] > 0)) throw new Error(`${m.name} ${id}: ${k} must be a number above zero, got ${JSON.stringify(m[id][k])}`);
   }
-  if (!/^\d+(\.\d+)?$/.test(m.size ?? "")) throw new Error(`${m.name}: size must be a number in quotes`);
+  if (m.cpu && !(m.npu && m.gpu)) throw new Error(`${m.name}: a model with llama.cpp figures needs NPU and GPU figures too`);
 }
 
-const KINDS = [["reads", "Prefill"], ["writes", "Decode"]];
-const top = (list) => Math.max(...list.map(Number));
-const most = Object.fromEntries(MODES.map(([mode]) => [mode, Object.fromEntries(KINDS.map(([k]) => [k, top(models.filter((m) => m[mode]).map((m) => m[mode][k]))]))]));
-const rank = Object.fromEntries(MODES.map(([mode]) => {
-  const order = models.filter((m) => m[mode]).sort((a, b) => b[mode].reads - a[mode].reads).map((m) => m.name);
-  return [mode, (m) => (m[mode] ? order.indexOf(m.name) + 1 : models.length + 1)];
-}));
-
-const row = (m) => {
-  const order = MODES.map(([mode, , cls]) => `--o-${cls}:${rank[mode](m)}`).join(";");
-  const notes = MODES.filter(([mode]) => m[mode]?.note).map(([mode, , cls]) => `<small class="nt" data-m="${cls}">${esc(m[mode].note)}</small>`).join("");
-  const cells = MODES.map(([mode, , cls]) => {
-    const d = m[mode];
-    if (!d) return `<span class="none" data-m="${cls}">${MODES.find(([o]) => m[o])[3]}</span>`;
-    const fig = ([k]) => `<span class="v ${cls}" data-m="${cls}"><b>${num(d[k])}<small> tok/s</small></b><i style="--v:${(d[k] / most[mode][k]).toFixed(4)}"></i></span>`;
-    const mem = `<span class="v mem ${cls}" data-m="${cls}"><b>${d.memory ?? "—"}<small>${d.memory ? " GB" : ""}</small></b></span>`;
-    return KINDS.map(fig).join("") + mem;
-  }).join("");
-  return `        <div class="row" style="${order}"><div class="n"><strong>${esc(m.name)}</strong>${notes}</div>${cells}</div>`;
+const charted = models.filter((m) => m.cpu);
+const cell = (m, id, k) => {
+  if (id === "cpu" && m.cpuIsUpperBound?.includes(k)) return `&lt;${m.cpu[k]}`;
+  if (id === "cpu" && m.cpuIsMappedFile?.includes(k)) return `${m.cpu[k]} mapped`;
+  return num(m[id][k], k);
 };
+const table = ([k, title]) => `<table><caption>${title}</caption><thead><tr><th scope="col">Model</th>${ENGINES.map(([, label]) => `<th scope="col">${label}</th>`).join("")}</tr></thead><tbody>${charted.map((m) => `<tr><th scope="row">${esc(m.name)}</th>${ENGINES.map(([id]) => `<td>${cell(m, id, k)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+const figure = (m) => `${num((m.npu ?? m.gpu).decode, "decode")} tok/s${m.npu ? "" : " <em>GPU</em>"}`;
 
-const OPEN = '<div class="seg mode"';
 const html = fs.readFileSync(page, "utf8");
-const from = html.indexOf(OPEN), list = html.indexOf('<div class="speeds"', from);
-if (from < 0 || list < 0) throw new Error("index.html has lost its benchmarks toggle or list");
-const divTag = /<\/?div\b[^>]*>/g;
-divTag.lastIndex = list;
-let depth = 0, to = -1;
-for (let m; (m = divTag.exec(html));) {
-  depth += m[0].startsWith("</") ? -1 : 1;
-  if (depth === 0) { to = divTag.lastIndex; break; }
-}
-if (to < 0) throw new Error("index.html has an unclosed benchmarks list");
-let next = `${html.slice(0, from)}<div class="seg mode" role="group" aria-label="Processor">${MODES.map(([, label, cls], i) => `<button type="button" data-mode="${cls}" aria-pressed="${i ? "false" : "true"}">${label}</button>`).join("")}</div>
-      <div class="speeds" data-mode="hx">
-        <div class="hd" aria-hidden="true"><span></span><span>Prefill</span><span>Decode</span><span>Memory</span></div>
-${models.map(row).join("\n")}
-      </div>${html.slice(to)}`;
-
-const figure = (m) => {
-  const [mode, label] = MODES.find(([o]) => m[o]);
-  return `${num(m[mode].writes)} tok/s${mode === "hexagon" ? "" : ` <em>${label.split(" ")[1]}</em>`}`;
+let next = html;
+const swap = (pattern, body, what) => {
+  if (!pattern.test(next)) throw new Error(`index.html has lost its ${what}`);
+  next = next.replace(pattern, (_, open, close) => `${open}${body}${close}`);
 };
+swap(/(<script type="application\/json" id="bench-data">)[^<]*(<\/script>)/, JSON.stringify(charted), "chart data");
+swap(/(<div class="nums">)[\s\S]*?(<\/div>)/, METRICS.map(table).join(""), "tables for pages without JavaScript");
+
 const byName = Object.fromEntries(models.map((m) => [m.name, m]));
-next = next.replace(/(<span class="fig" data-model="([^"]+)">)(?:[^<]|<em>[^<]*<\/em>)*(<\/span>)/g, (_, open, name, close) => `${open}${byName[name] ? figure(byName[name]) : "Not benchmarked yet."}${close}`);
+const placed = new Set();
+next = next.replace(/(<span class="fig" data-model="([^"]+)">)(?:[^<]|<em>[^<]*<\/em>)*(<\/span>)/g, (_, open, name, close) => {
+  if (!byName[name]) throw new Error(`benchmarks.json has no figures for ${name}`);
+  placed.add(name);
+  return `${open}${figure(byName[name])}${close}`;
+});
+for (const m of models) if (!placed.has(m.name)) throw new Error(`${m.name} is missing from Model families in index.html`);
+
+const headline = { prefill: "Gemma 4 E2B", decode: "Qwen3.5-2B", ram: "Gemma 4 E2B" };
+const stats = [...next.matchAll(/<dt>[^<]*<br>([^<]*)<\/dt><dd[^>]*><span class="vh">([^<]*)<\/span><span class="sc" aria-hidden="true">([^<]*)</g)];
+Object.entries(headline).forEach(([k, name], i) => {
+  const want = num(byName[name].npu[k], k);
+  const [, model, spoken, seen] = stats[i] ?? [];
+  if (model !== name || spoken !== want || seen !== want) throw new Error(`Opening figure ${i + 1} should be ${name} at ${want}, got ${model} at ${spoken} and ${seen}`);
+});
 
 if (process.argv.includes("--check")) {
   if (next !== html) { console.error("index.html is out of date: run node tools/benchmarks.mjs"); process.exit(1); }
 } else if (next !== html) fs.writeFileSync(page, next);
-console.log(`${models.length} models`);
+console.log(`${models.length} models, ${charted.length} in the chart`);

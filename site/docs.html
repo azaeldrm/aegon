@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en" data-page="docs" data-version="0.2.0" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="darkreader-lock">
+<meta name="theme-color" content="#101113">
+<title>Aegon developer docs: Kotlin, Expo, Flutter and C</title>
+<meta name="description" content="Add on-device language models to an Android app with Aegon: setup for Kotlin, Expo, Flutter and C, models, backends and fixes.">
+<meta property="og:title" content="Aegon developer docs">
+<meta property="og:description" content="Add on-device language models to an Android app with Aegon: setup for Kotlin, Expo, Flutter and C, models, backends and fixes.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://azaeldrm.github.io/aegon/docs.html">
+<meta property="og:image" content="https://azaeldrm.github.io/aegon/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Aegon: LLM inference on your phone">
+<meta name="twitter:card" content="summary_large_image">
+<style>html{background:#101113}html[data-theme="light"]{background:#F2F1EB}</style>
+<script>
+(function (r) { r.classList.add("js"); var m = "on"; try { if (localStorage.getItem("aegon-theme") === "light") r.dataset.theme = "light"; if (localStorage.getItem("aegon-motion") === "off") m = "off"; } catch (e) {} if (matchMedia("(prefers-reduced-motion: reduce)").matches) m = "off"; r.dataset.motion = m; if (m === "on" && !document.hidden) r.classList.add("decode"); })(document.documentElement);
+</script>
+<link rel="icon" type="image/svg+xml" href="assets/mark/favicon-b.svg">
+<link rel="preload" href="assets/fonts/Inter-var.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/JetBrainsMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="css/site.css">
+<script src="js/site.js" defer></script>
+<script src="js/glitch.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<svg class="sprite" aria-hidden="true">
+  <symbol id="mark-s" viewBox="0 0 100 100" fill="currentColor"><g><polygon points="46.66,38.62 23.66,31.26 6.66,60.71 23.67,90.15 57.66,90.15 74.66,60.71 57.66,31.26 49.16,45.99 57.66,60.71 49.16,75.43 32.17,75.43 23.66,60.71 32.16,45.99"/><polygon points="33.94,9.85 64.29,25.69 69.57,25.69 72.22,29.32 88.06,29.32 93.34,32.95 92.02,36.25 70.9,36.25 85.41,42.85 84.09,46.81 70.24,47.47 65.62,50.77 69.57,56.71 51.76,56.71 51.76,56.71 46.48,56.38 51.76,53.41 51.76,44.83 46.48,41.86 51.76,38.89 51.76,37.57 33.94,22.39 58.35,29.98"/></g><polygon points="60.99,27.67 69.57,27.67 66.94,31.63" class="sig" fill="#F4D438"/></symbol>
+  <symbol id="lockup" viewBox="0 0 208.2 64" fill="currentColor"><svg x="0" y="0" width="64" height="64" viewBox="0 0 100 100"><g><polygon points="47.97,36.03 24.96,29.53 7.97,58.98 24.97,88.42 58.97,88.42 75.97,58.98 58.97,29.53 51.47,42.52 60.97,58.98 51.47,75.43 32.47,75.43 22.97,58.98 32.46,42.52"/><polygon points="38.1,11.58 65.38,26.46 70.34,26.46 72.2,28.94 84.59,28.94 85.84,30.8 87.08,28.94 88.94,28.94 92.03,32.04 90.8,35.14 87.08,35.14 86.15,38.24 85.22,35.14 79.64,35.14 78.7,37.93 77.78,35.14 70.95,36.07 83.98,42.58 83.36,45.06 70.95,46.3 66.62,49.4 70.34,54.98 53.59,54.98 53.59,54.98 49.26,54.98 53.59,53.74 53.59,50.02 49.26,47.54 53.59,45.06 53.59,41.34 49.26,38.86 53.59,36.38 38.1,22.74 59.8,29.56"/></g><polygon points="63.52,28.07 70.03,28.07 68.17,30.55" class="sig" fill="#F4D438"/></svg>
+<g><path d="M108.6 21.1 L123.65 21.1 L123.65 24.52 L112.44 24.52 L112.44 30.59 L122.6 30.59 L122.6 34.01 L112.44 34.01 L112.44 39.48 L123.65 39.48 L123.65 42.91 L108.6 42.91 Z"/><path d="M149.08 24.86 L148.5 24.14 L147.87 23.49 L147.18 22.89 L146.45 22.37 L145.69 21.92 L144.89 21.55 L144.07 21.26 L143.23 21.06 L142.37 20.93 L141.51 20.9 L140.65 20.94 L139.8 21.08 L138.96 21.29 L138.14 21.59 L137.34 21.97 L136.58 22.43 L135.86 22.96 L135.18 23.56 L134.55 24.23 L133.98 24.96 L133.46 25.74 L133.01 26.56 L132.62 27.43 L132.3 28.34 L132.05 29.27 L131.88 30.23 L131.78 31.2 L131.75 32.17 L131.8 33.14 L131.93 34.11 L132.13 35.06 L132.4 35.98 L132.75 36.87 L133.16 37.73 L133.63 38.54 L134.17 39.3 L134.77 40.01 L135.41 40.65 L136.11 41.23 L136.84 41.74 L137.62 42.17 L138.42 42.52 L139.25 42.79 L140.09 42.98 L140.95 43.08 L141.81 43.1 L142.67 43.03 L143.52 42.88 L144.36 42.65 L145.17 42.33 L145.96 41.93 L146.71 41.46 L147.42 40.91 L148.09 40.29 L148.71 39.61 L149.27 38.88 L149.78 38.08 L150.22 37.25 L150.59 36.37 L150.89 35.45 L151.12 34.52 L151.28 33.56 L151.37 32.59 L151.37 31.61 L147.54 31.74 L147.53 32.4 L147.48 33.05 L147.38 33.7 L147.24 34.33 L147.06 34.95 L146.83 35.54 L146.56 36.11 L146.26 36.64 L145.91 37.14 L145.54 37.6 L145.13 38.01 L144.7 38.38 L144.24 38.7 L143.76 38.97 L143.26 39.19 L142.76 39.34 L142.24 39.45 L141.71 39.49 L141.19 39.48 L140.67 39.41 L140.15 39.28 L139.65 39.1 L139.16 38.86 L138.69 38.57 L138.24 38.23 L137.82 37.84 L137.43 37.41 L137.06 36.93 L136.74 36.42 L136.45 35.87 L136.2 35.29 L135.99 34.69 L135.82 34.06 L135.7 33.42 L135.62 32.77 L135.59 32.11 L135.61 31.46 L135.67 30.8 L135.77 30.16 L135.92 29.53 L136.12 28.92 L136.36 28.33 L136.63 27.77 L136.95 27.24 L137.3 26.76 L137.68 26.31 L138.09 25.9 L138.53 25.54 L139 25.23 L139.48 24.98 L139.98 24.77 L140.49 24.63 L141.01 24.54 L141.53 24.5 L142.06 24.53 L142.58 24.61 L143.09 24.75 L143.59 24.95 L144.07 25.2 L144.54 25.5 L144.98 25.85 L145.4 26.25 L145.79 26.7 L146.14 27.18 Z"/><path d="M142.44 31.35 L151.38 31.35 L151.38 34.78 L147.54 34.78 L147.54 34.77 L142.44 34.77 Z"/><path d="M187.86 42.91 L187.86 21.1 L191.7 21.1 L191.7 42.91 Z"/><path d="M202.34 42.91 L202.34 21.1 L206.18 21.1 L206.18 42.91 Z"/><path d="M187.86 21.1 L191.92 21.1 L206.18 42.91 L202.12 42.91 Z"/><path fill-rule="evenodd" d="M80 42.91 L88.43 21.1 L92.07 21.1 L100.5 42.91 L96.38 42.91 L93.94 36.58 L86.56 36.58 L84.12 42.91 Z M87.88 33.16 L92.62 33.16 L90.25 24.06 Z"/><path fill-rule="evenodd" d="M179.76 32 L179.74 31.27 L179.68 30.55 L179.57 29.83 L179.42 29.13 L179.22 28.43 L178.99 27.75 L178.72 27.09 L178.4 26.45 L178.05 25.83 L177.67 25.24 L177.25 24.68 L176.79 24.15 L176.31 23.65 L175.79 23.19 L175.26 22.77 L174.69 22.38 L174.11 22.04 L173.5 21.74 L172.88 21.48 L172.25 21.27 L171.6 21.11 L170.94 20.99 L170.28 20.92 L169.62 20.9 L168.96 20.92 L168.3 20.99 L167.64 21.11 L167 21.27 L166.36 21.48 L165.74 21.74 L165.14 22.04 L164.55 22.38 L163.99 22.77 L163.45 23.19 L162.93 23.65 L162.45 24.15 L162 24.68 L161.58 25.24 L161.19 25.83 L160.84 26.45 L160.53 27.09 L160.25 27.75 L160.02 28.43 L159.82 29.13 L159.67 29.83 L159.57 30.55 L159.5 31.27 L159.48 32 L159.5 32.73 L159.57 33.45 L159.67 34.17 L159.82 34.87 L160.02 35.57 L160.25 36.25 L160.53 36.91 L160.84 37.55 L161.19 38.17 L161.58 38.76 L162 39.32 L162.45 39.85 L162.93 40.35 L163.45 40.81 L163.99 41.23 L164.55 41.62 L165.14 41.96 L165.74 42.26 L166.36 42.52 L167 42.73 L167.64 42.89 L168.3 43.01 L168.96 43.08 L169.62 43.1 L170.28 43.08 L170.94 43.01 L171.6 42.89 L172.25 42.73 L172.88 42.52 L173.5 42.26 L174.11 41.96 L174.69 41.62 L175.26 41.23 L175.79 40.81 L176.31 40.35 L176.79 39.85 L177.25 39.32 L177.67 38.76 L178.05 38.17 L178.4 37.55 L178.72 36.91 L178.99 36.25 L179.22 35.57 L179.42 34.87 L179.57 34.17 L179.68 33.45 L179.74 32.73 Z M175.92 32 L175.91 31.51 L175.87 31.02 L175.8 30.54 L175.71 30.06 L175.59 29.59 L175.44 29.13 L175.27 28.68 L175.08 28.25 L174.86 27.84 L174.62 27.44 L174.36 27.06 L174.08 26.7 L173.78 26.36 L173.46 26.05 L173.12 25.77 L172.77 25.51 L172.41 25.28 L172.03 25.08 L171.65 24.9 L171.25 24.76 L170.85 24.65 L170.44 24.57 L170.03 24.52 L169.62 24.5 L169.21 24.52 L168.8 24.57 L168.39 24.65 L167.99 24.76 L167.6 24.9 L167.21 25.08 L166.83 25.28 L166.47 25.51 L166.12 25.77 L165.78 26.05 L165.47 26.36 L165.17 26.7 L164.88 27.06 L164.62 27.44 L164.38 27.84 L164.16 28.25 L163.97 28.68 L163.8 29.13 L163.65 29.59 L163.53 30.06 L163.44 30.54 L163.37 31.02 L163.33 31.51 L163.32 32 L163.33 32.49 L163.37 32.98 L163.44 33.46 L163.53 33.94 L163.65 34.41 L163.8 34.87 L163.97 35.32 L164.16 35.75 L164.38 36.16 L164.62 36.56 L164.88 36.94 L165.17 37.3 L165.47 37.64 L165.78 37.95 L166.12 38.23 L166.47 38.49 L166.83 38.72 L167.21 38.92 L167.6 39.1 L167.99 39.24 L168.39 39.35 L168.8 39.43 L169.21 39.48 L169.62 39.5 L170.03 39.48 L170.44 39.43 L170.85 39.35 L171.25 39.24 L171.65 39.1 L172.03 38.92 L172.41 38.72 L172.77 38.49 L173.12 38.23 L173.46 37.95 L173.78 37.64 L174.08 37.3 L174.36 36.94 L174.62 36.56 L174.86 36.16 L175.08 35.75 L175.27 35.32 L175.44 34.87 L175.59 34.41 L175.71 33.94 L175.8 33.46 L175.87 32.98 L175.91 32.49 Z"/></g></symbol>
+  <symbol id="i-theme" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M12 3 L19.79 7.5 19.79 16.5 12 21 4.21 16.5 4.21 7.5 Z"/><path d="M12 3 V21 L4.21 16.5 V7.5 Z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M9.5 8 H19 L20.5 9.5 V19 L19 20.5 H9.5 L8 19 V9.5 Z"/><path d="M5 15.5 L3.5 14 V5 L5 3.5 H14 L15.5 5"/></symbol>
+  <symbol id="i-backend-hexagon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M12 3 L19.79 7.5 19.79 16.5 12 21 4.21 16.5 4.21 7.5 Z"/><path d="M12 8.5 L15.03 10.25 15.03 13.75 12 15.5 8.97 13.75 8.97 10.25 Z"/><path d="M12 8.5 L12 3 M15.03 13.75 L19.79 16.5 M8.97 13.75 L4.21 16.5"/></symbol>
+  <symbol id="i-backend-vulkan" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M4.5 6 H19.5 L21 7.5 V16.5 L19.5 18 H4.5 L3 16.5 V7.5 Z M3 20 H8"/><path d="M10 8.7 L12.86 10.35 12.86 13.65 10 15.3 7.14 13.65 7.14 10.35 Z"/><path d="M16 9.5 V14.5"/></symbol>
+  <symbol id="i-backend-cpu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M8 6.5 H16 L17.5 8 V16 L16 17.5 H8 L6.5 16 V8 Z M9.5 3.5 V6.5 M9.5 17.5 V20.5 M3.5 9.5 H6.5 M17.5 9.5 H20.5 M14.5 3.5 V6.5 M14.5 17.5 V20.5 M3.5 14.5 H6.5 M17.5 14.5 H20.5"/><path d="M10.5 9.75 H13.5 L14.25 10.5 V13.5 L13.5 14.25 H10.5 L9.75 13.5 V10.5 Z"/></symbol>
+</svg>
+
+<div class="top short ticks">
+  <div class="field" aria-hidden="true"></div>
+  <div class="col">
+    <header class="head">
+      <a class="brand" href="index.html"><svg viewBox="0 0 100 100" aria-hidden="true"><use href="#mark-s"/></svg>AEGON</a>
+      <nav class="nav" aria-label="Main">
+        <a href="index.html#benchmarks">Benchmarks</a>
+        <a href="index.html#models">Models</a>
+        <a href="index.html#how">How it works</a>
+        <a href="index.html#app">App</a>
+        <a href="docs.html" aria-current="page">Docs</a>
+      </nav>
+      <button class="motion" type="button" aria-pressed="true" aria-label="Motion"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt" aria-hidden="true"><path d="M2.5 12 H6.5 L9 6 L12 18 L15 8.5 L17 12 H21.5"/><path class="m-off" d="M4.5 20.5 L19.5 3.5"/></svg></button>
+      <button class="toggle" type="button" aria-label="Switch to light theme"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-theme"/></svg></button>
+    </header>
+    <div class="dochead">
+      <p class="crumb"><a href="index.html#developers"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M20 12 H5 M11 5.5 L4.5 12 L11 18.5"/></svg>Back to overview</a></p>
+      <h1>Developer docs</h1>
+      <p>Run open language models inside your own Android app. Set up your stack in three steps, then read on for models, backends and fixes. Written for <a href="https://github.com/azaeldrm/aegon/releases/tag/v0.2.0">release v0.2.0</a>.</p>
+    </div>
+  </div>
+</div>
+
+<main id="main">
+  <div class="col docs">
+    <nav class="toc" aria-label="On this page"><ul><li><a href="#quickstart">Quickstart</a><ul><li><a href="#kotlin">Kotlin</a></li><li><a href="#expo">Expo</a></li><li><a href="#flutter">Flutter</a></li><li><a href="#c">C</a></li></ul></li><li><a href="#models">Models</a><ul><li><a href="#recommended">Which model you get</a></li><li><a href="#catalog">The catalog</a></li><li><a href="#drafts">Draft models</a></li><li><a href="#own-weights">Your own weights</a></li></ul></li><li><a href="#backends">Backends</a><ul><li><a href="#options">Options</a></li><li><a href="#streaming">Streaming and stopping</a></li><li><a href="#images">Images</a></li><li><a href="#memory">Memory</a></li><li><a href="#errors">Errors</a></li></ul></li><li><a href="#fixes">Fixes</a></li><li><a href="#reference">Reference</a></li></ul></nav>
+    <div class="body">
+      <section id="quickstart">
+        <h2>Quickstart</h2>
+        <p class="sub">Pick your stack. The samples further down follow your choice.</p>
+        <div class="langs" role="tablist" aria-label="Stack"><button type="button" role="tab" id="tab-kotlin" aria-controls="way-kotlin" aria-selected="true" tabindex="0">Kotlin / Android</button><button type="button" role="tab" id="tab-expo" aria-controls="way-expo" aria-selected="false" tabindex="-1">Expo / React Native</button><button type="button" role="tab" id="tab-flutter" aria-controls="way-flutter" aria-selected="false" tabindex="-1">Flutter</button><button type="button" role="tab" id="tab-c" aria-controls="way-c" aria-selected="false" tabindex="-1">C / CLI</button></div>
+        <div class="way" role="tabpanel" id="way-kotlin" aria-labelledby="tab-kotlin">
+          <noscript><a id="kotlin"></a></noscript>
+          <h3 class="wt">Kotlin / Android</h3>
+          <dl class="spec"><div><dt>Package</dt><dd>dev.aegoninfer:aegon-android:0.2.0</dd></div><div><dt>Needs</dt><dd>Android 10 (API 29) or later</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
+          <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The Android library comes as a local Maven repository in a zip. Unzip it in your project folder.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-android-v0.2.0-maven.zip
+unzip -q aegon-android-v0.2.0-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+<li><div class="tx"><h4>2. Configure</h4><p>Point Gradle at that folder. Turn on legacy packaging so Android extracts the native libraries at install. The app needs the internet permission to download models.</p></div><div class="cds"><div class="fn">settings.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: settings.gradle.kts"><code>dependencyResolutionManagement {
+  repositories {
+    google()
+    mavenCentral()
+    maven { url = uri("aegon-maven") }
+  }
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">app/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: app/build.gradle.kts"><code>android {
+  defaultConfig { minSdk = 29 }
+  packaging { jniLibs { useLegacyPackaging = true } }
+}
+dependencies {
+  implementation("dev.aegoninfer:aegon-android:0.2.0")
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">app/src/main/AndroidManifest.xml</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: app/src/main/AndroidManifest.xml"><code>&lt;uses-permission android:name="android.permission.INTERNET" /&gt;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+<li><div class="tx"><h4>3. Stream a chat</h4><p><code>recommendedModel()</code> picks the best model for this phone’s memory and NPU. <code>AegonModelStore</code> fetches it with its draft model, resumes after a cut and checks the SHA-256. <code>formatChatMessages()</code> writes the prompt in the model’s chat format. These calls block, so run them off the main thread.</p></div><div class="cds"><div class="fn">Kotlin</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 3: Kotlin"><code>import android.util.Log
+import dev.aegoninfer.aegon.*
+
+val spec = AegonEngine.recommendedModel(context)
+val files = AegonModelStore(context).download(spec) { p -&gt;
+  Log.i("aegon", "${(p.fraction * 100).toInt()}%")
+}
+
+AegonEngine.create(context).use { engine -&gt;
+  engine.loadModel(files.modelFile).use { model -&gt;
+    val options = AegonSessionOptions(maxContextLen = spec.defaultMaxCtx)
+    model.createSession(options).use { session -&gt;
+      files.drafterDir?.let { session.setDraftModel(it.path) }
+      val prompt = formatChatMessages(
+        listOf(AegonChatMessage.user("What is an NPU?")),
+        spec,
+      )
+      session.generate(prompt, maxNewTokens = 256) { _, piece -&gt;
+        print(piece)
+        false <i class="cm">// true stops the reply</i>
+      }
+    }
+  }
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+</ol>
+          <p class="more">More in <a href="https://github.com/azaeldrm/aegon/blob/main/docs/quickstart.md#android-kotlin-aar">the Android quickstart</a>.</p>
+        </div>
+        <div class="way" role="tabpanel" id="way-expo" aria-labelledby="tab-expo">
+          <noscript><a id="expo"></a></noscript>
+          <h3 class="wt">Expo / React Native</h3>
+          <dl class="spec"><div><dt>Package</dt><dd>expo-aegon 0.2.0</dd></div><div><dt>Needs</dt><dd>An Android development build, not Expo Go</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
+          <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>One package with the native libraries already built. No Rust or LLVM needed.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/expo-aegon-v0.2.0.tgz
+npm install ./expo-aegon-v0.2.0.tgz</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+<li><div class="tx"><h4>2. Configure</h4><p>Add the config plugin, then build the app. The plugin turns on legacy packaging for you. Expo Go cannot load native modules.</p></div><div class="cds"><div class="fn">app.json</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 2: app.json"><code>{
+  "expo": {
+    "plugins": ["expo-aegon"]
+  }
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 2: Terminal"><code>npx expo prebuild --platform android
+npx expo run:android</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+<li><div class="tx"><h4>3. Stream a chat</h4><p><code>recommendedModel()</code> picks the best model for this phone’s memory and NPU. <code>downloadModel()</code> fetches it with its draft model, resumes after a cut and checks the SHA-256. <code>formatChatMessages()</code> writes the prompt in the model’s chat format. Free the three handles when you are done.</p></div><div class="cds"><div class="fn">TypeScript</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 3: TypeScript"><code>import * as Aegon from 'expo-aegon';
+
+const spec = Aegon.recommendedModel();
+const files = await Aegon.downloadModel(spec, {
+  onProgress: ({ fraction }) =&gt; console.log(Math.round(fraction * 100)),
+});
+
+const engine = await Aegon.createEngine({ backend: 'auto' });
+const model = await Aegon.loadModel(engine, files.modelPath);
+const session = await Aegon.createSession(model, {
+  maxContextLen: spec.defaultMaxCtx,
+});
+if (files.drafterDir) await Aegon.setDraftModel(session, files.drafterDir);
+
+const prompt = Aegon.formatChatMessages(
+  [{ role: 'user', content: 'What is an NPU?' }],
+  { model: spec },
+);
+const { text } = await Aegon.generate(session, prompt, {
+  maxNewTokens: 256,
+  onToken: (e) =&gt; console.log(e.piece),
+});
+
+await Aegon.destroySession(session);
+await Aegon.freeModel(model);
+await Aegon.destroyEngine(engine);</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+</ol>
+          <p class="more">More in <a href="https://github.com/azaeldrm/aegon/blob/main/bindings/expo-aegon/README.md">the expo-aegon README</a>.</p>
+        </div>
+        <div class="way" role="tabpanel" id="way-flutter" aria-labelledby="tab-flutter">
+          <noscript><a id="flutter"></a></noscript>
+          <h3 class="wt">Flutter</h3>
+          <dl class="spec"><div><dt>Package</dt><dd>aegon_flutter, from Git at v0.2.0</dd></div><div><dt>Needs</dt><dd>Android 12 (API 31) or later</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
+          <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>Add the plugin from Git at the v0.2.0 tag. It is not on pub.dev.</p></div><div class="cds"><div class="fn">pubspec.yaml</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 1: pubspec.yaml"><code>dependencies:
+  aegon_flutter:
+    git:
+      url: https://github.com/azaeldrm/aegon.git
+      ref: v0.2.0
+      path: bindings/flutter/aegon_flutter</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+<li><div class="tx"><h4>2. Configure</h4><p>Unzip the Android library in your app folder and point Gradle at it. Turn on legacy packaging so Android extracts the native libraries at install. Release builds need the internet permission to download models.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-android-v0.2.0-maven.zip
+unzip -q aegon-android-v0.2.0-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/build.gradle.kts"><code>allprojects {
+  repositories {
+    google()
+    mavenCentral()
+    maven { url = rootDir.resolve("../aegon-maven").toURI() }
+  }
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/app/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/app/build.gradle.kts"><code>android {
+  defaultConfig { minSdk = 31 }
+  packaging { jniLibs { useLegacyPackaging = true } }
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/app/src/main/AndroidManifest.xml</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/app/src/main/AndroidManifest.xml"><code>&lt;uses-permission android:name="android.permission.INTERNET" /&gt;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+<li><div class="tx"><h4>3. Stream a chat</h4><p><code>recommendedModel()</code> picks the best model for this phone’s memory and NPU. <code>downloadModel()</code> fetches it with its draft model, resumes after a cut and checks the SHA-256. <code>formatChatMessages()</code> writes the prompt in the model’s chat format. Closing the engine also closes its model and session.</p></div><div class="cds"><div class="fn">Dart</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 3: Dart"><code>import 'package:aegon_flutter/aegon_flutter.dart';
+import 'package:flutter/foundation.dart';
+
+Future&lt;String&gt; ask() async {
+  final spec = await AegonFlutter.recommendedModel();
+  final task = AegonFlutter.downloadModel(spec);
+  task.progress.listen((e) =&gt; debugPrint('${(e.fraction * 100).round()}%'));
+  final files = await task.done;
+
+  final engine = await AegonFlutter.createEngine();
+  final model = await engine.loadModel(files.modelPath);
+  final session = await model.createSession(
+    AegonSessionOptions(maxContextLen: spec.defaultMaxCtx),
+  );
+  if (files.drafterDir != null) await session.setDraftModel(files.drafterDir);
+
+  final prompt = formatChatMessages(
+    const [AegonChatMessage.user('What is an NPU?')],
+    model: spec,
+  );
+  final reply = StringBuffer();
+  await for (final token in session.generate(prompt, maxNewTokens: 256)) {
+    reply.write(token.piece);
+  }
+  await engine.close();
+  return reply.toString();
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+</ol>
+          <p class="more">More in <a href="https://github.com/azaeldrm/aegon/blob/main/bindings/flutter/aegon_flutter/README.md">the aegon_flutter README</a>.</p>
+        </div>
+        <div class="way" role="tabpanel" id="way-c" aria-labelledby="tab-c">
+          <noscript><a id="c"></a></noscript>
+          <h3 class="wt">C / CLI</h3>
+          <dl class="spec"><div><dt>Package</dt><dd>aegon-native-android-v0.2.0.tar.gz</dd></div><div><dt>Needs</dt><dd>adb, and the Android NDK to compile C</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
+          <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The native bundle holds <code>libaegon.so</code>, the NPU code, <code>aegon.h</code>, <code>aegon-cli</code> and <code>aegon-pack</code>. The model is a separate 1.73 GB file.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-native-android-v0.2.0.tar.gz
+tar xzf aegon-native-android-v0.2.0.tar.gz
+cd aegon-native-android-v0.2.0
+curl -LO https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q4.aegon</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+<li><div class="tx"><h4>2. Run on a phone</h4><p>Push the tool, the NPU code and the model over adb, then ask a question. Keep the model family in the file name: the tool picks the chat format from it.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 2: Terminal"><code>adb shell mkdir -p /data/local/tmp/aegon
+adb push bin/aegon-cli dsp/libaegon_dsp_skel.so /data/local/tmp/aegon/
+adb push Qwen3.5-2B-q4.aegon /data/local/tmp/aegon/
+adb shell "cd /data/local/tmp/aegon &amp;&amp; ./aegon-cli \
+  Qwen3.5-2B-q4.aegon 'What is an NPU?' --backend auto --stats"</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+<li><div class="tx"><h4>3. Stream a chat from C</h4><p>The C API takes a finished prompt, so write it in the model’s chat format. Build against <code>aegon.h</code> with the Android NDK, then run it beside <code>libaegon.so</code>.</p></div><div class="cds"><div class="fn">hello.c</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 3: hello.c"><code>#include &lt;stdio.h&gt;
+#include &lt;string.h&gt;
+#include "aegon.h"
+
+static int on_token(int32_t id, const char *text, size_t len,
+                    void *user) {
+    (void)id; (void)user;
+    fwrite(text, 1, len, stdout);
+    return 0; <i class="cm">/* non-zero stops the reply */</i>
+}
+
+int main(void) {
+    const char *prompt =
+        "&lt;|im_start|&gt;user\nWhat is an NPU?&lt;|im_end|&gt;\n"
+        "&lt;|im_start|&gt;assistant\n&lt;think&gt;\n\n&lt;/think&gt;\n\n";
+    aegon_engine_opts_t engine_opts = {
+        .backend = AEGON_BACKEND_AUTO,
+        .dsp_lib_dir = "/data/local/tmp/aegon",
+    };
+    aegon_session_opts_t session_opts = { .max_context_len = 4096 };
+    aegon_engine_t *engine = NULL;
+    aegon_model_t *model = NULL;
+    aegon_session_t *session = NULL;
+
+    int ok =
+        aegon_engine_create(&amp;engine_opts, &amp;engine) == AEGON_OK &amp;&amp;
+        aegon_model_load(engine, "Qwen3.5-2B-q4.aegon", &amp;model) == AEGON_OK &amp;&amp;
+        aegon_session_create(model, &amp;session_opts, &amp;session) == AEGON_OK &amp;&amp;
+        aegon_generate(session, prompt, strlen(prompt), 256,
+                       on_token, NULL) == AEGON_OK;
+    if (!ok) fprintf(stderr, "aegon: %s\n", aegon_last_error());
+
+    if (session) aegon_session_destroy(session);
+    if (model) aegon_model_free(model);
+    if (engine) aegon_engine_destroy(engine);
+    return ok ? 0 : 1;
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 3: Terminal"><code>$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang \
+  -O2 -Iinclude hello.c -Llib/arm64-v8a -laegon \
+  -Wl,-z,max-page-size=16384 -Wl,-rpath,'$ORIGIN' -o hello
+adb push hello lib/arm64-v8a/libaegon.so /data/local/tmp/aegon/
+adb shell "cd /data/local/tmp/aegon &amp;&amp; LD_LIBRARY_PATH=. ./hello"</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+</ol>
+          <p class="more">More in <a href="https://github.com/azaeldrm/aegon/blob/main/docs/quickstart.md#c--c-native-tarball">the C and CLI quickstart</a>.</p>
+        </div>
+      </section>
+
+      <section id="models">
+        <h2>Models and phone memory</h2>
+        <p class="sub">Aegon carries a catalog of models it has tested, each with its download link, size and SHA-256. You can let it choose, choose one yourself, or bring your own.</p>
+        <h3 id="recommended">Which model you get</h3>
+        <p>Each model has a tier: S for any phone, M for 12 GB of memory and L for 16 GB. <code>recommendedModel()</code> takes the highest tier the phone can hold, then prefers a model that reads images, then the larger one. The C API has no catalog, so there you pick the file.</p>
+        <table class="grid "><caption class="vh">The model recommendedModel() returns, by phone memory</caption><thead><tr><th scope="col">Phone memory</th><th scope="col">You get</th><th scope="col">Download</th><th scope="col">Images</th><th scope="col">Draft model</th></tr></thead><tbody><tr><th scope="row">Under 8 GB</th><td data-l="You get"><span>LFM3-1.7B</span></td><td data-l="Download"><span>0.98 GB</span></td><td data-l="Images"><span>No</span></td><td data-l="Draft model"><span>0.66 GB</span></td></tr>
+<tr><th scope="row">8 to 11 GB</th><td data-l="You get"><span>Qwen3.5-2B</span></td><td data-l="Download"><span>1.73 GB</span></td><td data-l="Images"><span>Yes</span></td><td data-l="Draft model"><span>0.12 GB</span></td></tr>
+<tr><th scope="row">12 to 15 GB</th><td data-l="You get"><span>Qwen3.5-4B</span></td><td data-l="Download"><span>3.06 GB</span></td><td data-l="Images"><span>Yes</span></td><td data-l="Draft model"><span>0.24 GB</span></td></tr>
+<tr><th scope="row">16 GB or more</th><td data-l="You get"><span>Gemma 4 E4B</span></td><td data-l="Download"><span>4.55 GB</span></td><td data-l="Images"><span>Yes</span></td><td data-l="Draft model"><span>0.16 GB</span></td></tr>
+</tbody></table>
+        <h3 id="catalog">The catalog</h3>
+        <p>To choose a model yourself, look it up by ID: <code>AegonCatalog.find(id)</code> in Kotlin, <code>findModel(id)</code> in Expo and Flutter. Then download and load it the same way.</p>
+        <table class="grid "><caption class="vh">Models in the v0.2.0 catalog</caption><thead><tr><th scope="col">Model</th><th scope="col">ID</th><th scope="col">Tier</th><th scope="col">Needs</th><th scope="col">Download</th><th scope="col">Runs on</th></tr></thead><tbody><tr><th scope="row">LFM3-1.7B</th><td data-l="ID"><span><code>lfm3-1.7b</code></span></td><td data-l="Tier"><span>S</span></td><td data-l="Needs"><span>6 GB</span></td><td data-l="Download"><span>0.98 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+<tr><th scope="row">MiniCPM5-2B</th><td data-l="ID"><span><code>minicpm5-2b</code></span></td><td data-l="Tier"><span>S</span></td><td data-l="Needs"><span>8 GB</span></td><td data-l="Download"><span>1.42 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+<tr><th scope="row">Qwen3.5-2B</th><td data-l="ID"><span><code>qwen3.5-2b</code></span></td><td data-l="Tier"><span>S</span></td><td data-l="Needs"><span>8 GB</span></td><td data-l="Download"><span>1.73 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+<tr><th scope="row">Granite 4.2 3B</th><td data-l="ID"><span><code>granite-4.2-3b</code></span></td><td data-l="Tier"><span>S</span></td><td data-l="Needs"><span>8 GB</span></td><td data-l="Download"><span>2.06 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+<tr><th scope="row">Gemma 4 E2B</th><td data-l="ID"><span><code>gemma-4-e2b</code></span></td><td data-l="Tier"><span>M</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>2.95 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+<tr><th scope="row">Qwen3.5-4B</th><td data-l="ID"><span><code>qwen3.5-4b</code></span></td><td data-l="Tier"><span>M</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>3.06 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+<tr><th scope="row">Gemma 4 E4B</th><td data-l="ID"><span><code>gemma-4-e4b</code></span></td><td data-l="Tier"><span>L</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>4.55 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+<tr><th scope="row">Granite 4.2 8B</th><td data-l="ID"><span><code>granite-4.2-8b</code></span></td><td data-l="Tier"><span>L</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>4.95 GB</span></td><td data-l="Runs on"><span>GPU or CPU</span></td></tr>
+</tbody></table>
+        <p class="note">Downloads go to <code>aegon-models</code> in the app’s private files. They resume after a cut, and a file is only used once its SHA-256 matches. See <a href="index.html#benchmarks">how fast each model runs</a>.</p>
+        <h3 id="drafts">Draft models</h3>
+        <p>Some models ship with a small draft model that guesses a few tokens ahead. The main model checks the guesses in one step and keeps the right ones, so the reply can come faster. The download includes it by default. Attach it with <code>setDraftModel()</code> before the first prompt, as in the quickstart. Pass <code>includeDrafter</code> as false to skip it and save space.</p>
+        <h3 id="own-weights">Your own weights</h3>
+        <p>GGUF files load as they are. Converting them to <code>.aegon</code> makes them smaller and quicker to load. Start from the maker’s own BF16 safetensors when you can, so the weights are only rounded once. Keep the model family in the file name, because Aegon picks the chat format from it.</p>
+        <div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Converting weights in a terminal"><code><i class="cm"># On the phone, with the tools from the native bundle</i>
+adb shell mkdir -p /data/local/tmp/aegon
+adb push bin/aegon-pack gemma-4-model.gguf /data/local/tmp/aegon/
+adb shell "cd /data/local/tmp/aegon &amp;&amp; ./aegon-pack \
+  --profile q4 gemma-4-model.gguf gemma-4-model.aegon"
+
+<i class="cm"># On a PC, from a checkout, with the official safetensors folder</i>
+cargo build --release --locked -p aegon-core --bin aegon_pack
+./target/release/aegon_pack --profile q4 gemma-4-model/ gemma-4-model.aegon</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div>
+        <p>An app can also convert a file on the phone. <code>q4</code> is the most accurate profile, <code>q3_m</code> is smaller, and <code>q3_s</code> is the smallest.</p>
+        <div class="sync"><div class="pick" role="group" aria-label="Stack for this sample"><button type="button" data-stack="kotlin" aria-pressed="true">Kotlin</button><button type="button" data-stack="expo" aria-pressed="false">Expo</button><button type="button" data-stack="flutter" aria-pressed="false">Flutter</button><button type="button" data-stack="c" aria-pressed="false">C</button></div><div class="alt" data-for="kotlin"><div class="fn">Kotlin</div><div class="box"><pre tabindex="0" aria-label="Converting a model in Kotlin"><code>AegonPacker.packFile(
+  inputPath = "$dir/gemma-4-model.gguf",
+  outputPath = "$dir/gemma-4-model.aegon",
+  profile = AegonPackProfile.Q4,
+)</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="expo"><div class="fn">Expo</div><div class="box"><pre tabindex="0" aria-label="Converting a model in Expo"><code>await Aegon.packFile(`${dir}/gemma-4-model.gguf`, `${dir}/gemma-4-model.aegon`, {
+  profile: 'q4',
+  onProgress: ({ fraction }) =&gt; console.log(Math.round(fraction * 100)),
+});</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="flutter"><div class="fn">Flutter</div><div class="box"><pre tabindex="0" aria-label="Converting a model in Flutter"><code>await AegonFlutter.packFile(
+  '$dir/gemma-4-model.gguf',
+  '$dir/gemma-4-model.aegon',
+  profile: AegonPackProfile.q4,
+).done;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="c"><div class="fn">C</div><div class="box"><pre tabindex="0" aria-label="Converting a model in C"><code>aegon_pack_file("gemma-4-model.gguf", "gemma-4-model.aegon",
+                AEGON_PACK_Q4, NULL, NULL);</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></div>
+      </section>
+
+      <section id="backends">
+        <h2>Backends and runtime</h2>
+        <p class="sub">Leave the backend on automatic and Aegon tries each processor in this order when it loads a model.</p>
+        <ol class="order">
+          <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg><h3>Hexagon NPU</h3><p>Snapdragon 8 Gen 3 phones on Android 12 or later. Uses the least memory.</p></li>
+          <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg><h3>Vulkan GPU</h3><p>When the NPU is missing or the model does not fit on it.</p></li>
+          <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg><h3>CPU</h3><p>When neither can load the model, and always in the emulator.</p></li>
+        </ol>
+        <p>Nothing here needs a vendor SDK. The NPU driver, <code>libcdsprpc.so</code>, is already on the phone, and the libraries declare it as optional, so the app still installs where it is missing.</p>
+        <table class="grid wide"><caption class="vh">Backend names in each stack</caption><thead><tr><th scope="col">Backend</th><th scope="col">Kotlin</th><th scope="col">Expo</th><th scope="col">Flutter</th><th scope="col">C</th></tr></thead><tbody><tr><th scope="row">Automatic</th><td data-l="Kotlin"><span><code>Backend.AUTO</code></span></td><td data-l="Expo"><span><code>'auto'</code></span></td><td data-l="Flutter"><span><code>AegonBackend.auto</code></span></td><td data-l="C"><span><code>AEGON_BACKEND_AUTO</code></span></td></tr>
+<tr><th scope="row">NPU</th><td data-l="Kotlin"><span><code>Backend.HEXAGON</code></span></td><td data-l="Expo"><span><code>'hexagon'</code></span></td><td data-l="Flutter"><span><code>AegonBackend.hexagon</code></span></td><td data-l="C"><span><code>AEGON_BACKEND_HEXAGON</code></span></td></tr>
+<tr><th scope="row">GPU</th><td data-l="Kotlin"><span><code>Backend.VULKAN</code></span></td><td data-l="Expo"><span><code>'vulkan'</code></span></td><td data-l="Flutter"><span><code>AegonBackend.vulkan</code></span></td><td data-l="C"><span><code>AEGON_BACKEND_VULKAN</code></span></td></tr>
+<tr><th scope="row">CPU</th><td data-l="Kotlin"><span><code>Backend.CPU</code></span></td><td data-l="Expo"><span><code>'cpu'</code></span></td><td data-l="Flutter"><span><code>AegonBackend.cpu</code></span></td><td data-l="C"><span><code>AEGON_BACKEND_CPU</code></span></td></tr>
+</tbody></table>
+        <h3 id="options">Options</h3>
+        <p>The names below are the same in Kotlin, Expo and Flutter. In C they are written like <code>max_context_len</code>. Read the backend that was really used from the session’s stats.</p>
+        <div class="sync"><div class="pick" role="group" aria-label="Stack for this sample"><button type="button" data-stack="kotlin" aria-pressed="true">Kotlin</button><button type="button" data-stack="expo" aria-pressed="false">Expo</button><button type="button" data-stack="flutter" aria-pressed="false">Flutter</button><button type="button" data-stack="c" aria-pressed="false">C</button></div><div class="alt" data-for="kotlin"><div class="fn">Kotlin</div><div class="box"><pre tabindex="0" aria-label="Setting options in Kotlin"><code>val engine = AegonEngine.create(
+  context,
+  AegonEngineOptions(backend = Backend.VULKAN),
+)
+val session = model.createSession(
+  AegonSessionOptions(maxContextLen = 4096, temperature = 0.7f),
+)
+val used = session.getStats().activeBackend</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="expo"><div class="fn">Expo</div><div class="box"><pre tabindex="0" aria-label="Setting options in Expo"><code>const engine = await Aegon.createEngine({ backend: 'vulkan' });
+const session = await Aegon.createSession(model, {
+  maxContextLen: 4096,
+  temperature: 0.7,
+});
+const { activeBackend } = await Aegon.getStats(session);</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="flutter"><div class="fn">Flutter</div><div class="box"><pre tabindex="0" aria-label="Setting options in Flutter"><code>final engine = await AegonFlutter.createEngine(
+  AegonEngineOptions(backend: AegonBackend.vulkan),
+);
+final session = await model.createSession(
+  AegonSessionOptions(maxContextLen: 4096, temperature: 0.7),
+);
+final used = (await session.getStats()).activeBackend;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="c"><div class="fn">C</div><div class="box"><pre tabindex="0" aria-label="Setting options in C"><code>aegon_engine_opts_t engine_opts = { .backend = AEGON_BACKEND_VULKAN };
+aegon_session_opts_t session_opts = {
+    .max_context_len = 4096,
+    .temperature = 0.7f, .top_p = 0.95f, .top_k = 64,
+};
+aegon_stats_t stats;
+aegon_session_get_stats(session, &amp;stats); <i class="cm">/* stats.active_backend */</i></code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></div>
+        <table class="grid opts"><caption class="vh">Engine options</caption><thead><tr><th scope="col">Engine option</th><th scope="col">Default</th><th scope="col">What it does</th></tr></thead><tbody><tr><th scope="row"><code>backend</code></th><td data-l="Default"><span>Automatic</span></td><td data-l="What it does"><span>Forces one processor. A forced backend does not fall back.</span></td></tr>
+<tr><th scope="row"><code>maxContextLen</code></th><td data-l="Default"><span>8,192 tokens</span></td><td data-l="What it does"><span>The most context any session on this engine can use. Mixture-of-experts models on the NPU default to 4,096.</span></td></tr>
+<tr><th scope="row"><code>numThreads</code></th><td data-l="Default"><span>Automatic</span></td><td data-l="What it does"><span>CPU worker threads.</span></td></tr>
+<tr><th scope="row"><code>speculativeMode</code></th><td data-l="Default"><span>On</span></td><td data-l="What it does"><span>Lets the engine guess ahead and check. Turn it off to compare speeds.</span></td></tr>
+</tbody></table>
+        <table class="grid opts"><caption class="vh">Session options</caption><thead><tr><th scope="col">Session option</th><th scope="col">Default</th><th scope="col">What it does</th></tr></thead><tbody><tr><th scope="row"><code>maxContextLen</code></th><td data-l="Default"><span>2,048 tokens</span></td><td data-l="What it does"><span>Prompt and reply together. Use <code>spec.defaultMaxCtx</code> for catalog models.</span></td></tr>
+<tr><th scope="row"><code>temperature</code></th><td data-l="Default"><span>0</span></td><td data-l="What it does"><span>Zero always takes the likeliest token. Raise it for variety.</span></td></tr>
+<tr><th scope="row"><code>topP</code>, <code>topK</code></th><td data-l="Default"><span>0.95, 64</span></td><td data-l="What it does"><span>Limit the choice when the temperature is above zero.</span></td></tr>
+<tr><th scope="row"><code>seed</code></th><td data-l="Default"><span>0</span></td><td data-l="What it does"><span>The same seed repeats the same choices.</span></td></tr>
+</tbody></table>
+        <h3 id="streaming">Streaming and stopping</h3>
+        <p>Text arrives piece by piece as the model writes it. You can stop at any point and keep what has arrived.</p>
+        <div class="sync"><div class="pick" role="group" aria-label="Stack for this sample"><button type="button" data-stack="kotlin" aria-pressed="true">Kotlin</button><button type="button" data-stack="expo" aria-pressed="false">Expo</button><button type="button" data-stack="flutter" aria-pressed="false">Flutter</button><button type="button" data-stack="c" aria-pressed="false">C</button></div><div class="alt" data-for="kotlin"><div class="fn">Kotlin</div><div class="box"><pre tabindex="0" aria-label="Stopping a reply in Kotlin"><code>session.generate(prompt, 256) { _, piece -&gt;
+  print(piece)
+  stopped <i class="cm">// return true to stop here</i>
+}
+session.cancel() <i class="cm">// or call this from any other thread</i></code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="expo"><div class="fn">Expo</div><div class="box"><pre tabindex="0" aria-label="Stopping a reply in Expo"><code>const controller = new AbortController();
+const reply = Aegon.generate(session, prompt, {
+  signal: controller.signal,
+  onToken: (e) =&gt; console.log(e.piece),
+});
+controller.abort();
+const { text, cancelled } = await reply;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="flutter"><div class="fn">Flutter</div><div class="box"><pre tabindex="0" aria-label="Stopping a reply in Flutter"><code>final reply = session.generate(prompt).listen(
+  (token) =&gt; print(token.piece),
+  onError: (Object error) =&gt; print(error),
+);
+await reply.cancel(); <i class="cm">// stops the native work too</i></code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="c"><div class="fn">C</div><div class="box"><pre tabindex="0" aria-label="Stopping a reply in C"><code>static int on_token(int32_t id, const char *text, size_t len, void *user) {
+    (void)id;
+    fwrite(text, 1, len, stdout);
+    return *(volatile int *)user; <i class="cm">/* non-zero stops the reply */</i>
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></div>
+        <p>A session remembers the conversation. For the next message, format just that turn with <code>AegonChatTemplate.formatIncrementalTurn()</code> in Kotlin or <code>formatIncrementalChatTurn()</code> in Flutter. In Expo, call <code>resetSession()</code> and send the whole conversation again.</p>
+        <h3 id="images">Images</h3>
+        <p>Gemma 4 and Qwen3.5 models can read images. Check that the loaded file has a vision encoder first. The prompt holds one marker for each image, in order. Remove that marker from anything a person typed.</p>
+        <div class="sync"><div class="pick" role="group" aria-label="Stack for this sample"><button type="button" data-stack="kotlin" aria-pressed="true">Kotlin</button><button type="button" data-stack="expo" aria-pressed="false">Expo</button><button type="button" data-stack="flutter" aria-pressed="false">Flutter</button><button type="button" data-stack="c" aria-pressed="false">C</button></div><div class="alt" data-for="kotlin"><div class="fn">Kotlin</div><div class="box"><pre tabindex="0" aria-label="Sending an image in Kotlin"><code>if (model.hasVision) {
+  val ask = AegonChatMessage.user("What is in this photo?", imageCount = 1)
+  val prompt = formatChatMessages(listOf(ask), spec)
+  val photo = AegonImage.fromBitmap(bitmap)
+  session.generateWithImages(prompt, listOf(photo), 256) { _, piece -&gt;
+    print(piece)
+    false
+  }
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="expo"><div class="fn">Expo</div><div class="box"><pre tabindex="0" aria-label="Sending an image in Expo"><code>if (await Aegon.modelHasVision(model)) {
+  const content = `${Aegon.IMAGE_MARKER}What is in this photo?`;
+  const prompt = Aegon.formatChatMessages(
+    [{ role: 'user', content }], { model: spec });
+  await Aegon.generate(session, prompt, {
+    images: [photoUri], <i class="cm">// a path, file:// or content://</i>
+    onToken: (e) =&gt; console.log(e.piece),
+  });
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="flutter"><div class="fn">Flutter</div><div class="box"><pre tabindex="0" aria-label="Sending an image in Flutter"><code>if (await model.hasVision()) {
+  final prompt = formatChatMessages(const [
+    AegonChatMessage.user('What is in this photo?', imageCount: 1),
+  ], model: spec);
+  final photo = AegonImage.file(path);
+  await for (final t in session.generateMultimodal(prompt, [photo])) {
+    print(t.piece);
+  }
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div><div class="alt" data-for="c"><div class="fn">C</div><div class="box"><pre tabindex="0" aria-label="Sending an image in C"><code>if (aegon_model_has_vision(model)) {
+    <i class="cm">/* prompt holds one AEGON_IMAGE_MARKER; rgb is upright 8-bit RGB */</i>
+    aegon_image_t photo = { .rgb = rgb, .width = width, .height = height };
+    aegon_generate_multimodal(session, prompt, strlen(prompt),
+                              &amp;photo, 1, 256, on_token, NULL);
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></div>
+        <h3 id="memory">Memory</h3>
+        <p>When Android asks for memory back, call <code>AegonEngine.trimMemory()</code> in Kotlin or Flutter, or <code>aegon_trim_memory()</code> in C. It is safe during a reply. The background level releases everything that can be reloaded. Close the session, the model and the engine when you are done with them.</p>
+        <h3 id="errors">Errors</h3>
+        <p>Kotlin throws <code>AegonException</code> with a <code>status</code>. Expo and Flutter give a <code>code</code>. C returns the value, and <code>aegon_last_error()</code> has the message.</p>
+        <table class="grid opts"><caption class="vh">Error codes</caption><thead><tr><th scope="col">Error</th><th scope="col">C value</th><th scope="col">What to do</th></tr></thead><tbody><tr><th scope="row"><code>ERR_INVALID_ARG</code></th><td data-l="C value"><span>−1</span></td><td data-l="What to do"><span>Check the values you passed.</span></td></tr>
+<tr><th scope="row"><code>ERR_IO</code></th><td data-l="C value"><span>−2</span></td><td data-l="What to do"><span>Check the path, the network and free storage.</span></td></tr>
+<tr><th scope="row"><code>ERR_FORMAT</code></th><td data-l="C value"><span>−3</span></td><td data-l="What to do"><span>The file is not a model Aegon can read. Download or convert it again.</span></td></tr>
+<tr><th scope="row"><code>ERR_BACKEND</code></th><td data-l="C value"><span>−4</span></td><td data-l="What to do"><span>The chosen processor could not run the model. Use the automatic backend.</span></td></tr>
+<tr><th scope="row"><code>ERR_OOM</code></th><td data-l="C value"><span>−5</span></td><td data-l="What to do"><span>Use a smaller model or a shorter context.</span></td></tr>
+<tr><th scope="row"><code>ERR_CONTEXT_FULL</code></th><td data-l="C value"><span>−6</span></td><td data-l="What to do"><span>Reset the session and send a shorter conversation.</span></td></tr>
+<tr><th scope="row"><code>ERR_CANCELLED</code></th><td data-l="C value"><span>−7</span></td><td data-l="What to do"><span>You stopped it. Nothing to fix.</span></td></tr>
+</tbody></table>
+      </section>
+
+      <section id="fixes">
+        <h2>Fixes</h2>
+        <p class="sub">What to check when something does not work.</p>
+        <dl class="fixes"><div><dt>Gradle cannot find aegon-android</dt><dd>The repository path is wrong. In a Kotlin app, <code>aegon-maven</code> sits beside <code>settings.gradle.kts</code>. In Flutter it sits beside <code>pubspec.yaml</code>.</dd></div><div><dt>The log says extractNativeLibs is not enabled</dt><dd>Set <code>useLegacyPackaging = true</code> in the app module’s <code>build.gradle.kts</code> and reinstall. Without it, Android leaves the libraries inside the APK and the NPU cannot be used.</dd></div><div><dt>The manifest merger rejects minSdk</dt><dd>The Android library needs <code>minSdk = 29</code>. The Flutter plugin needs <code>31</code>.</dd></div><div><dt>Expo cannot find the native module</dt><dd>You are in Expo Go, or the app was built before the plugin was added. Run <code>npx expo prebuild --platform android</code>, then <code>npx expo run:android</code>.</dd></div><div><dt>The download fails at once</dt><dd>Add the <code>INTERNET</code> permission. The Wi-Fi-only option also needs <code>ACCESS_NETWORK_STATE</code>.</dd></div><div><dt>The app freezes while it writes</dt><dd>The Kotlin calls block. Run the download, the load and <code>generate()</code> on a background thread.</dd></div><div><dt>It runs on the GPU, not the NPU</dt><dd>Aegon’s NPU code is for Hexagon v75, the NPU in the Snapdragon 8 Gen 3. Other phones use the GPU or the CPU.</dd></div><div><dt>It is slow in the emulator</dt><dd>Emulators use the x86_64 library, which runs on the CPU only. Measure speed on a phone.</dd></div><div><dt>Android refuses to install a native app</dt><dd>Never put <code>libaegon_dsp_skel.so</code> in <code>jniLibs</code>. Ship it in <code>assets</code>, extract it at run time and pass its folder as <code>dsp_lib_dir</code>. The Kotlin, Expo and Flutter packages do this for you.</dd></div></dl>
+      </section>
+
+      <section id="reference">
+        <h2>Reference</h2>
+        <p class="sub">The source of truth for everything above, on GitHub under the MIT licence.</p>
+        <div class="refs"><div class="rg"><h3>Guides</h3><ul><li><a href="https://github.com/azaeldrm/aegon/blob/main/docs/quickstart.md"><b>Quickstart</b><span>Every stack, the CLI flags and packing, in one file</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/docs/ARCHITECTURE.md"><b>Architecture</b><span>How the crates, kernels and shaders fit together</span></a></li></ul></div><div class="rg"><h3>APIs</h3><ul><li><a href="https://github.com/azaeldrm/aegon/blob/main/include/aegon.h"><b>aegon.h</b><span>The whole C API, with its contract in comments</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/bindings/expo-aegon/README.md"><b>expo-aegon</b><span>Expo and React Native: API, ABIs and native builds</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/bindings/flutter/aegon_flutter/README.md"><b>aegon_flutter</b><span>Flutter: streams, handles, memory and packing</span></a></li></ul></div><div class="rg"><h3>Releases and results</h3><ul><li><a href="https://github.com/azaeldrm/aegon/releases/tag/v0.2.0"><b>v0.2.0 release</b><span>Libraries, tools, the benchmark app and checksums</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/BENCHMARKS.md"><b>Benchmarks</b><span>Every measurement behind the numbers on this site</span></a></li></ul></div></div>
+      </section>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="col">
+    <svg class="lock" viewBox="0 0 208.2 64" role="img" aria-label="Aegon"><use href="#lockup"/></svg>
+    <p>On-device LLM inference for Android. This site sets no cookies and loads nothing from other sites.</p>
+  </div>
+</footer>
+</body>
+</html>
