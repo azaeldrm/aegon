@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+import json
+import statistics
+from collections.abc import Sequence
+from typing import Any
+
+
+def format_json(report: dict[str, Any]) -> str:
+    return json.dumps(report, indent=2) + "\n"
+
+
+def _fmt_num(val: float | int | None, digits: int = 2) -> str:
+    if val is None:
+        return "-"
+    if isinstance(val, int):
+        return str(val)
+    return f"{val:.{digits}f}"
+
+
+def _median_or_none(values: list[float]) -> float | None:
+    if not values:
+        return None
+    return float(statistics.median(values))
+
+
+def summarize_bench_runs(runs: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for run in runs:
+        spec_mode = str(run.get("spec_mode", "plain"))
+        backend = str(run.get("backend", "")).lower()
+        grouped.setdefault((spec_mode, backend), []).append(run)
+
+    summary: dict[str, dict[str, Any]] = {}
+    for (spec_mode, backend), items in grouped.items():
+        valid_items = [r for r in items if r.get("valid")]
+        prefills = [float(v) for r in valid_items if (v := (r.get("stats") or {}).get("prefill_tok_s")) is not None]
+        decodes = [float(v) for r in valid_items if (v := (r.get("stats") or {}).get("decode_tok_s")) is not None]
+        loads = [float(v) for r in valid_items if (v := (r.get("stats") or {}).get("load_s")) is not None]
+        mems = [float(v) for r in valid_items if (v := (r.get("memory") or {}).get("honest_peak_ram_gib")) is not None]
+        key = f"{spec_mode}:{backend}"
+        summary[key] = {
+            "spec_mode": spec_mode,
+            "backend": backend,
+            "valid_count": len(valid_items),
+            "total_count": len(items),
+            "prefill_tok_s": _median_or_none(prefills),
+            "decode_tok_s": _median_or_none(decodes),
+            "load_s": _median_or_none(loads),
+            "honest_peak_ram_gib": _median_or_none(mems),
+        }
+    return summary
+
+
+def build_site_rows(report: dict[str, Any]) -> dict[str, Any]:
+    summary = summarize_bench_runs(report.get("runs") or [])
+    entry: dict[str, Any] = {"name": report.get("model_name", "")}
+    size_gb = report.get("model_size_gb")
+    if isinstance(size_gb, (int, float)) and size_gb > 0:
+        entry["size"] = f"{size_gb:.2f}"
+    has_mode = False
+    for backend in ("hexagon", "vulkan"):
+        stats = summary.get(f"plain:{backend}")
+        if not stats or stats["valid_count"] == 0:
+            continue
+        prefill = stats.get("prefill_tok_s")
+        decode = stats.get("decode_tok_s")
+        if prefill is None or decode is None:
+            continue
+        row: dict[str, str] = {
+            "reads": f"{prefill:.2f}",
+            "writes": f"{decode:.2f}",
+        }
+        mem = stats.get("honest_peak_ram_gib")
+        if mem is not None:
+            row["memory"] = f"{mem:.2f}"
+        load_s = stats.get("load_s")
+        if load_s is not None:
+            row["load"] = f"{load_s:.2f}"
+        entry[backend] = row
+        has_mode = True
+    return {"models": [entry] if has_mode else []}
+
+
+def _device_header_lines(report: dict[str, Any]) -> list[str]:
+    dev = report.get("device") or {}
+    art = report.get("artifacts") or {}
+    lines = [
+        f"# Phone {report.get('mode', '').capitalize()} Report: {report.get('model_name', '')}",
+        "",
+        f"- **Model:** `{report.get('model_path', '')}`",
+        (
+            f"- **Device:** `{dev.get('model', '')}` (`{dev.get('serial', '')}`, "
+            f"SoC `{dev.get('soc_model', '')}`, Android {dev.get('android_release', '')} / SDK {dev.get('android_sdk', '')})"
+        ),
+        f"- **Overall:** **{'PASS' if report.get('passed') else 'FAIL'}**",
+    ]
+    if art.get("run_dir"):
+        lines.append(f"- **Scratch dir:** `{art['run_dir']}` (`TMPDIR={art.get('tmp_dir', '')}`)")
+    if art.get("model_sha256"):
+        lines.append(f"- **Model SHA-256:** `{art['model_sha256']}`")
+    binary_sha = art.get("binary_sha256") or {}
+    if binary_sha:
+        parts = ", ".join(f"`{k}`=`{v[:12]}...`" for k, v in sorted(binary_sha.items()))
+        lines.append(f"- **Binaries:** {parts}")
+    cleanup = report.get("cleanup") or {}
+    if cleanup:
+        err_note = f" error=`{cleanup['error']}`" if cleanup.get("error") else ""
+        lines.append(
+            f"- **Cleanup:** removed=`{cleanup.get('removed')}` stray_procs=`{len(cleanup.get('stray_procs') or [])}`{err_note}"
+        )
+    lines.append("")
+    return lines
+
+
+def _format_bench_table(runs: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "| Run | Backend | Temp/Batt | Load (s) | Prefill (tok/s) | Decode (tok/s) | Honest Peak | dMemAvail (Post-Min) | Peak_PSS [Anon/File/Shmem] | Max_SwapPss | Max(PSS+Swap) | VmHWM | Status |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for run in runs:
+        stats = run.get("stats") or {}
+        mem = run.get("memory") or {}
+        status = "VALID" if run.get("valid") else f"INVALID ({', '.join(run.get('invalid_reasons') or [])})"
+        temp = run.get("start_temp_c")
+        batt = run.get("battery_level")
+        temp_batt = f"{temp:.1f}C / {batt}%" if temp is not None and batt is not None else "-"
+        pss_breakdown = (
+            f"{_fmt_num(mem.get('peak_pss_mib'), 1)} "
+            f"[{_fmt_num(mem.get('peak_pss_anon_mib'), 1)}/"
+            f"{_fmt_num(mem.get('peak_pss_file_mib'), 1)}/"
+            f"{_fmt_num(mem.get('peak_pss_shmem_mib'), 1)}]"
+        )
+        dmem = f"{_fmt_num(mem.get('delta_mem_avail_mib'), 1)} ({_fmt_num(mem.get('post_minus_min_mib'), 1)})"
+        lines.append(
+            f"| {run.get('label', '')} "
+            f"| {run.get('backend', '')} "
+            f"| {temp_batt} "
+            f"| {_fmt_num(stats.get('load_s'), 2)} "
+            f"| {_fmt_num(stats.get('prefill_tok_s'), 2)} "
+            f"| {_fmt_num(stats.get('decode_tok_s'), 2)} "
+            f"| {_fmt_num(mem.get('honest_peak_ram_gib'), 2)} GiB "
+            f"| {dmem} MiB "
+            f"| {pss_breakdown} MiB "
+            f"| {_fmt_num(mem.get('max_swap_pss_mib'), 1)} MiB "
+            f"| {_fmt_num(mem.get('max_pss_plus_swap_mib'), 1)} MiB "
+            f"| {_fmt_num(mem.get('vmhwm_mib'), 1)} MiB "
+            f"| {status} |"
+        )
+    lines.append("")
+    return lines
+
+
+def _format_summary_lines(summary: dict[str, dict[str, Any]], spec_mode: str) -> list[str]:
+    lines: list[str] = []
+    for entry in summary.values():
+        if entry.get("spec_mode") != spec_mode:
+            continue
+        if int(entry.get("total_count", 0)) <= 1:
+            continue
+        lines.append(
+            f"- **Median `{entry['backend']}`** ({entry['valid_count']}/{entry['total_count']} valid): "
+            f"prefill `{_fmt_num(entry.get('prefill_tok_s'), 2)}` tok/s, "
+            f"decode `{_fmt_num(entry.get('decode_tok_s'), 2)}` tok/s, "
+            f"load `{_fmt_num(entry.get('load_s'), 2)}` s, "
+            f"honest peak `{_fmt_num(entry.get('honest_peak_ram_gib'), 2)}` GiB"
+        )
+    if lines:
+        lines.append("")
+    return lines
+
+
+def format_markdown(report: dict[str, Any]) -> str:
+    if "error" in report:
+        lines = [
+            f"# Phone {report.get('mode', '').capitalize()} Report: ERROR",
+            "",
+            "- **Overall:** **FAIL**",
+            f"- **Error type:** `{report.get('error_type', 'Error')}`",
+            f"- **Error:** {report.get('error', '')}",
+            "",
+        ]
+        return "\n".join(lines)
+
+    lines = _device_header_lines(report)
+    mode = report.get("mode")
+    if mode == "qualify":
+        lines.extend(
+            [
+                "| Check | Result | Status | Details |",
+                "|---|---|---|---|",
+            ]
+        )
+        for name, entry in (report.get("checks") or {}).items():
+            res = "PASS" if entry.get("passed") else "FAIL"
+            status = entry.get("status", "")
+            detail_parts: list[str] = []
+            if entry.get("active_backend"):
+                detail_parts.append(f"backend={entry['active_backend']}")
+            if entry.get("mismatch_index") is not None:
+                detail_parts.append(f"mismatch@{entry['mismatch_index']}")
+            if entry.get("logcat_faults"):
+                detail_parts.append(f"faults={len(entry['logcat_faults'])}")
+            if entry.get("detail"):
+                detail_parts.append(str(entry["detail"]).replace("\n", " ")[:120])
+            lines.append(f"| `{name}` | **{res}** | `{status}` | {'; '.join(detail_parts)} |")
+        lines.append("")
+        return "\n".join(lines)
+
+    runs = list(report.get("runs") or [])
+    summary = report.get("summary") or summarize_bench_runs(runs)
+    plain_runs = [r for r in runs if r.get("spec_mode") == "plain"]
+    drafter_runs = [r for r in runs if r.get("spec_mode") == "drafter"]
+    if plain_runs:
+        lines.extend(["## Plain (`SPEC=0`) Benchmarks", ""])
+        lines.extend(_format_bench_table(plain_runs))
+        lines.extend(_format_summary_lines(summary, "plain"))
+    if drafter_runs:
+        lines.extend(["## Separate Drafter Runs (`--with-drafter`)", ""])
+        lines.extend(_format_bench_table(drafter_runs))
+        lines.extend(_format_summary_lines(summary, "drafter"))
+    return "\n".join(lines)

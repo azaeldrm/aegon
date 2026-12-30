@@ -1,0 +1,1066 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from bench import adb as bench_adb
+from bench import cli as bench_cli
+from bench import metrics as bench_metrics
+from bench import modes as bench_modes
+from bench import preflight as bench_preflight
+from bench import report as bench_report
+from bench import staging as bench_staging
+
+QWEN4_CSV_SAMPLE = "\n".join(
+    [
+        "sample,mem_avail_kb,vmhwm_kb,pss_kb,pss_anon_kb,pss_file_kb,pss_shmem_kb,swappss_kb",
+        "1,6853932,1228,411,352,59,0,0",
+        "68,1392324,3112804,3080996,2544324,536671,1,175456",
+        "73,1390236,3112804,2112871,1502608,610262,1,1217488",
+        "126,1061348,3112804,698082,686636,11445,1,2080304",
+        "168,1108444,3112804,418811,417720,1090,0,2374020",
+        "243,5459576,3112804,179720,160944,18775,1,141736",
+    ]
+)
+
+QWEN4_STDERR_SAMPLE = "\n".join(
+    [
+        "aegon-hexagon: UDMA enabled (probe ok, mode 1, dm_status=0x00000000)",
+        "aegon-hexagon: HMX on (ctx=0x74052930)",
+        "Loaded /data/local/tmp/aegon/35b-like4like/Qwen4-35B-A3B-L.aegon in 5525.6 ms",
+        "Session context: 4096 tokens",
+        "Prewarm wait: 12098.6 ms (experts=9958/10240, t1=4781, t2=5177, 4855.0 MiB, active_ms=12117, 400.7 MiB/s, status=pressure)",
+        "",
+        "--- Stats (Hexagon, VTCM=8.0 MB) ---",
+        "  Prefill: 573 tokens in 38354.4 ms (14.94 tok/s)",
+        "  Decode:  127 tokens in 12157.8 ms (10.45 tok/s)",
+        "  Spec:    ngram=0 rounds (0/0 acc) | mtp=0 rounds (0/0 acc) | plain=127 steps (12157.8 ms) | mean_acc=0.00/step (1.00 tok/step) | draft=0.0 ms verify=0.0 ms | net=10.45 tok/s",
+        "  Memory:  Peak RSS (VmHWM) 3039.8 MiB, Current RSS (VmRSS) 1167.1 MiB",
+    ]
+)
+
+QWEN4_OUT_SAMPLE = "\n".join(
+    [
+        "# Memory Bandwidth, Cache Hierarchy, Quantization Block Size, and KV-Cache Layout in On-Device LLM Inference",
+        "",
+        "## Introduction",
+        "",
+        "Running quantized large language models on mobile devices demands a deep understanding of the memory hierarchy, "
+        "because the bottleneck shifts dramatically between the two phases of inference. Prompt prefill is compute-bound: "
+        "the same weight matrices are reused across many tokens, so arithmetic intensity scales with batch size and the "
+        "limiting factor is whether the matrix units or GPU tensor pipelines saturate. Autoregressive decoding is "
+        "memory-bandwidth-bound: each token requires streaming every weight matrix and the accumulated KV-cache from "
+        "DRAM, and peak",
+    ]
+)
+
+PARIS_ANSWER = "The capital of France is Paris. The Seine River flows through Paris."
+
+
+def _completed(args: list[str], rc: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=args, returncode=rc, stdout=stdout, stderr=stderr)
+
+
+def _battery_text(level: int = 50, temp_tenths: int = 335, ac: bool = False) -> str:
+    return "\n".join(
+        [
+            "Current Battery Service state:",
+            f"  AC powered: {'true' if ac else 'false'}",
+            "  USB powered: false",
+            "  Wireless powered: false",
+            f"  level: {level}",
+            f"  temperature: {temp_tenths}",
+        ]
+    )
+
+
+def _meminfo_text(avail_kb: int, total_kb: int = 11350580) -> str:
+    return f"MemTotal:       {total_kb} kB\nMemAvailable:    {avail_kb} kB\n"
+
+
+def _make_stats_stderr(
+    backend: str,
+    *,
+    load_ms: float = 1234.5,
+    prefill_tok_s: float = 250.0,
+    decode_tok_s: float = 25.0,
+    ngram_rounds: int = 0,
+    ngram_acc: int = 0,
+    ngram_draft: int = 0,
+    mtp_rounds: int = 0,
+    mtp_acc: int = 0,
+    mtp_draft: int = 0,
+    plain_steps: int = 127,
+    prewarm_line: str | None = None,
+) -> str:
+    lines = [
+        f"Loaded /data/local/tmp/aegon/models/m.aegon in {load_ms:.1f} ms",
+        "Session context: 4096 tokens",
+    ]
+    if prewarm_line:
+        lines.append(prewarm_line)
+    lines.extend(
+        [
+            f"--- Stats ({backend}, VTCM=8.0 MB) ---",
+            f"  Prefill: 512 tokens in 2048.0 ms ({prefill_tok_s:.2f} tok/s)",
+            f"  Decode:  127 tokens in 5080.0 ms ({decode_tok_s:.2f} tok/s)",
+            (
+                f"  Spec:    ngram={ngram_rounds} rounds ({ngram_acc}/{ngram_draft} acc) | "
+                f"mtp={mtp_rounds} rounds ({mtp_acc}/{mtp_draft} acc) | "
+                f"plain={plain_steps} steps (5080.0 ms) | mean_acc=0.00/step (1.00 tok/step) | "
+                f"draft=0.0 ms verify=0.0 ms | net={decode_tok_s:.2f} tok/s"
+            ),
+            "  Memory:  Peak RSS (VmHWM) 1400.0 MiB, Current RSS (VmRSS) 1380.0 MiB",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+class TestAdbSafety(unittest.TestCase):
+    def test_blank_serial_rejected(self) -> None:
+        for bad in ("", "   ", "\t"):
+            with self.assertRaises(ValueError):
+                bench_adb.AdbClient(bad)
+
+    def test_forbidden_subcommands_blocked_before_runner(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            return _completed(cmd)
+
+        client = bench_adb.AdbClient("FAKE1234", runner=fake_runner)
+        bad_invocations = [
+            ["connect", "192.0.2.10:5555"],
+            ["tcpip", "5555"],
+            ["disconnect"],
+            ["reconnect", "offline"],
+            ["pair", "192.0.2.10:12345"],
+            ["kill-server"],
+            ["start-server"],
+            ["usb"],
+            ["-s", "OTHER", "tcpip", "5555"],
+            ["-H", "localhost", "-P", "5037", "connect", "192.0.2.10:5555"],
+            ["-sOTHER", "disconnect"],
+            ["-d", "KILL-SERVER"],
+        ]
+        for args in bad_invocations:
+            with self.assertRaises(bench_adb.ForbiddenAdbCommandError):
+                client.run(args)
+        self.assertEqual(calls, [])
+
+    def test_extract_adb_subcommand_handles_global_flags(self) -> None:
+        self.assertEqual(bench_adb.extract_adb_subcommand(["-s", "SER", "shell", "echo hi"]), "shell")
+        self.assertEqual(bench_adb.extract_adb_subcommand(["-H", "h", "-P", "5037", "push", "a", "b"]), "push")
+        self.assertEqual(bench_adb.extract_adb_subcommand(["--one-device=abc", "tcpip", "5555"]), "tcpip")
+
+    def test_validate_run_id_and_paths(self) -> None:
+        self.assertEqual(bench_adb.validate_run_id("bench-2026-01"), "bench-2026-01")
+        for bad_id in ("", ".", "..", "a/b", "a..b", "models", "drafters", "MODELS", "-leading"):
+            with self.assertRaises(bench_adb.UnsafePathError):
+                bench_adb.validate_run_id(bad_id)
+
+        for bad_path in (
+            "",
+            "/data/local/tmp/aegon",
+            "/data/local/tmp/aegon/",
+            "/data/local/tmp/aegon/models",
+            "/data/local/tmp/aegon/models/drafters",
+            "/data/local/tmp/siren-files",
+            "/data/local/tmp/roar-models",
+            "/data/local/tmp/aegon_vk_cache_foo.bin",
+            "/data/local/tmp/aegon/other-run",
+            "/data/local/tmp/aegon/my-run/../models",
+        ):
+            with self.assertRaises(bench_adb.UnsafePathError):
+                bench_adb.assert_safe_cleanup_path(bad_path, "my-run")
+
+        safe = bench_adb.assert_safe_cleanup_path("/data/local/tmp/aegon/my-run", "my-run")
+        self.assertEqual(safe, "/data/local/tmp/aegon/my-run")
+
+        for bad_write in (
+            "/data/local/tmp/siren-files/foo.bin",
+            "/data/local/tmp/roar-models/bar.aegon",
+            "/data/local/tmp/aegon_vk_cache_123.bin",
+            "/data/local/tmp/aegon/models",
+            "/data/local/tmp/aegon/models/../siren-files/x",
+            "/etc/passwd",
+        ):
+            with self.assertRaises(bench_adb.UnsafePathError):
+                bench_adb.assert_safe_write_path(bad_write, allow_shared_model=True)
+
+        self.assertEqual(
+            bench_adb.assert_safe_write_path("/data/local/tmp/aegon/models/q.aegon", allow_shared_model=True),
+            "/data/local/tmp/aegon/models/q.aegon",
+        )
+        with self.assertRaises(bench_adb.UnsafePathError):
+            bench_adb.assert_safe_write_path("/data/local/tmp/aegon/models/q.aegon", allow_shared_model=False)
+
+
+class TestMemoryAndValidity(unittest.TestCase):
+    def test_swappss_2gb_regression_from_qwen4_csv(self) -> None:
+        samples = bench_metrics.parse_mem_csv(QWEN4_CSV_SAMPLE)
+        summary = bench_metrics.analyze_memory(
+            samples,
+            settled_mem_avail_kb=6860000,
+            pre_launch_mem_avail_kb=6853932,
+            post_mem_avail_kb=5459576,
+        )
+        self.assertEqual(summary.peak_pss_kb, 3080996)
+        self.assertEqual(summary.peak_pss_swappss_kb, 175456)
+        self.assertEqual(summary.max_swap_pss_kb, 2374020)
+        self.assertEqual(summary.max_pss_plus_swap_kb, 3330359)
+        self.assertEqual(summary.vmhwm_kb, 3112804)
+
+        stats = bench_metrics.parse_aegon_stats(QWEN4_STDERR_SAMPLE)
+        self.assertEqual(stats.active_backend, "Hexagon")
+        self.assertEqual(stats.load_ms, 5525.6)
+        self.assertIsNotNone(stats.prewarm)
+        assert stats.prewarm is not None
+        self.assertEqual(stats.prewarm.experts_prewarmed, 9958)
+        self.assertEqual(stats.prewarm.experts_total, 10240)
+        self.assertEqual(stats.prewarm.status, "pressure")
+
+        valid, reasons = bench_metrics.evaluate_validity(
+            exit_code=0,
+            output_text=QWEN4_OUT_SAMPLE,
+            memory=summary,
+            stats=stats,
+            start_temp_c=34.0,
+            logcat_faults=[],
+            thresholds=bench_metrics.ValidityThresholds(max_swap_mib=64.0, max_temp_c=36.0, expect_spec_off=True),
+            expected_backend="hexagon",
+        )
+        self.assertFalse(valid)
+        self.assertIn("swap_thrash", reasons)
+        self.assertNotIn("repetition_loop", reasons)
+        self.assertNotIn("spec_leak", reasons)
+        self.assertNotIn("backend_mismatch", reasons)
+
+    def test_zero_samples_malformed_csv_missing_stats_and_backend_mismatch(self) -> None:
+        empty_mem = bench_metrics.analyze_memory([], settled_mem_avail_kb=6000000)
+        valid, reasons = bench_metrics.evaluate_validity(
+            exit_code=0,
+            output_text=PARIS_ANSWER,
+            memory=empty_mem,
+            stats=None,
+            start_temp_c=33.0,
+            logcat_faults=[],
+            thresholds=bench_metrics.ValidityThresholds(),
+        )
+        self.assertFalse(valid)
+        self.assertIn("no_samples", reasons)
+        self.assertIn("missing_stats", reasons)
+
+        bad_csv = "\n".join(
+            [
+                "sample,mem_avail_kb,vmhwm_kb,pss_kb,pss_anon_kb,pss_file_kb,pss_shmem_kb,swappss_kb",
+                "1,5000000,1000,1000,500,500,0,0",
+                "2,5000000,BROKEN",
+            ]
+        )
+        parsed, malformed = bench_metrics.parse_mem_csv_checked(bad_csv)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(malformed, 1)
+
+        mem = bench_metrics.analyze_memory(parsed, settled_mem_avail_kb=0)
+        self.assertEqual(mem.min_mem_avail_kb, 5000000)
+        vk_stats = bench_metrics.parse_aegon_stats(_make_stats_stderr("Vulkan"))
+        valid2, reasons2 = bench_metrics.evaluate_validity(
+            exit_code=0,
+            output_text=PARIS_ANSWER,
+            memory=mem,
+            stats=vk_stats,
+            start_temp_c=33.0,
+            logcat_faults=[],
+            thresholds=bench_metrics.ValidityThresholds(),
+            malformed_samples=malformed,
+            expected_backend="hexagon",
+        )
+        self.assertFalse(valid2)
+        self.assertIn("bad_samples", reasons2)
+        self.assertIn("backend_mismatch", reasons2)
+
+        sampler_sh = bench_metrics.build_sampler_script()
+        self.assertIn("seen_temp && seen_lvl", sampler_sh)
+        self.assertIn('echo "$SAMPLES,$MA,0,0,0,0,0,0" >> "$CSV_LOG"', sampler_sh)
+
+    def test_honest_peak_mmap_vs_ion_dsp(self) -> None:
+        mmap_samples = [
+            bench_metrics.MemSample(1, 5600000, 4424500, 4418200, 1459100, 2958500, 600, 0),
+        ]
+        mmap_summary = bench_metrics.analyze_memory(mmap_samples, settled_mem_avail_kb=6800000)
+        self.assertEqual(mmap_summary.delta_mem_avail_kb, 1200000)
+        self.assertEqual(mmap_summary.max_pss_plus_swap_kb, 4418200)
+        self.assertEqual(mmap_summary.honest_peak_ram_kb, mmap_summary.max_pss_plus_swap_kb)
+        self.assertGreater(mmap_summary.honest_peak_ram_kb, mmap_summary.delta_mem_avail_kb)
+
+        ion_samples = [
+            bench_metrics.MemSample(1, 4600000, 1913241, 1909964, 27136, 1882828, 0, 0),
+        ]
+        ion_summary = bench_metrics.analyze_memory(ion_samples, settled_mem_avail_kb=6926937)
+        self.assertEqual(ion_summary.delta_mem_avail_kb, 2326937)
+        self.assertEqual(ion_summary.max_pss_plus_swap_kb, 1909964)
+        self.assertEqual(ion_summary.honest_peak_ram_kb, ion_summary.delta_mem_avail_kb)
+        self.assertGreater(ion_summary.honest_peak_ram_kb, ion_summary.max_pss_plus_swap_kb)
+
+    def test_repetition_loop_and_coherent_prose(self) -> None:
+        prompt_512 = bench_modes.load_prompt_512()
+        self.assertIsNone(bench_metrics.detect_repetition_loop(prompt_512))
+        self.assertIsNone(bench_metrics.detect_repetition_loop(QWEN4_OUT_SAMPLE))
+        self.assertIsNone(bench_metrics.detect_repetition_loop(PARIS_ANSWER))
+
+        self.assertIsNotNone(bench_metrics.detect_repetition_loop("!" * 30))
+        self.assertIsNotNone(bench_metrics.detect_repetition_loop("\n" * 10 + "</think>"))
+        self.assertIsNotNone(bench_metrics.detect_repetition_loop("ch an-" * 8))
+        loop_words = ("the model repeats this phrase " * 12).strip()
+        self.assertIsNotNone(bench_metrics.detect_repetition_loop(loop_words))
+
+    def test_logcat_faults_and_validity_alarms(self) -> None:
+        logcat = "\n".join(
+            [
+                "12-29 10:00:01.000 E vulkan: VK_ERROR_DEVICE_LOST",
+                "12-29 10:00:02.000 F DEBUG: Abort message fastrpc_shell_unsigned_3 crash",
+                "12-29 10:00:03.000 E libc: Fatal signal 6 (SIGABRT)",
+                "12-29 10:00:04.000 E kernel: kgsl-3d0: page fault addr=0x0",
+                "12-29 10:00:05.000 E lowmemorykiller: SIGKILL sent",
+            ]
+        )
+        faults = bench_metrics.scan_logcat_faults(logcat)
+        self.assertGreaterEqual(len(faults), 5)
+
+        healthy_mem = bench_metrics.analyze_memory(
+            [bench_metrics.MemSample(1, 5000000, 1000000, 1000000, 50000, 950000, 0, 0)],
+            settled_mem_avail_kb=6000000,
+        )
+        leaked_stats = bench_metrics.parse_aegon_stats(
+            _make_stats_stderr("Vulkan", ngram_rounds=2, ngram_acc=1, ngram_draft=4)
+        )
+        valid, reasons = bench_metrics.evaluate_validity(
+            exit_code=1,
+            output_text="",
+            memory=healthy_mem,
+            stats=leaked_stats,
+            start_temp_c=38.5,
+            logcat_faults=faults,
+            thresholds=bench_metrics.ValidityThresholds(
+                max_swap_mib=64.0,
+                min_avail_mib=6000.0,
+                max_temp_c=36.0,
+                expect_spec_off=True,
+            ),
+        )
+        self.assertFalse(valid)
+        self.assertEqual(
+            set(reasons),
+            {"low_settled_ram", "hot_start", "nonzero_exit", "empty_output", "spec_leak", "logcat_fault"},
+        )
+
+        valid_draft, reasons_draft = bench_metrics.evaluate_validity(
+            exit_code=0,
+            output_text=PARIS_ANSWER,
+            memory=healthy_mem,
+            stats=leaked_stats,
+            start_temp_c=33.0,
+            logcat_faults=[],
+            thresholds=bench_metrics.ValidityThresholds(expect_spec_off=False),
+        )
+        self.assertTrue(valid_draft)
+        self.assertEqual(reasons_draft, [])
+
+
+class TestPreflight(unittest.TestCase):
+    def test_strict_execution_order(self) -> None:
+        log: list[str] = []
+
+        def fake_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            shell_cmd = cmd[-1]
+            log.append(shell_cmd)
+            if shell_cmd == "dumpsys battery":
+                return _completed(cmd, stdout=_battery_text(level=42, temp_tenths=340))
+            if shell_cmd == "pm list packages -3":
+                return _completed(cmd, stdout="package:com.example.foo\npackage:com.keep.me\n")
+            if shell_cmd == "cat /proc/meminfo":
+                return _completed(cmd, stdout=_meminfo_text(6500000))
+            return _completed(cmd)
+
+        adb = bench_adb.AdbClient("SER", runner=fake_runner)
+        cfg = bench_preflight.PreflightConfig(keep_packages=("com.keep.me",), min_avail_mib=5000.0)
+        result = bench_preflight.run_preflight(adb, cfg, sleep_fn=lambda _: None)
+
+        self.assertEqual(
+            result.steps_executed,
+            ["battery_guard", "thermal_wait", "force_stop_apps", "mem_settle"],
+        )
+        self.assertEqual(result.stopped_packages, ["com.example.foo", "com.samsung.android.oneconnect"])
+        self.assertEqual(log[0], "dumpsys battery")
+        self.assertEqual(log[1], "pm list packages -3")
+        self.assertIn("am force-stop com.example.foo", log)
+        self.assertIn("am force-stop com.samsung.android.oneconnect", log)
+        self.assertEqual(log[log.index("am kill-all") + 1], "cat /proc/meminfo")
+
+    def test_low_battery_aborts_immediately(self) -> None:
+        log: list[str] = []
+
+        def fake_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            log.append(cmd[-1])
+            return _completed(cmd, stdout=_battery_text(level=10, temp_tenths=300))
+
+        adb = bench_adb.AdbClient("SER", runner=fake_runner)
+        with self.assertRaises(bench_preflight.PreflightError) as ctx:
+            bench_preflight.run_preflight(adb, bench_preflight.PreflightConfig(min_battery=15), sleep_fn=lambda _: None)
+        self.assertEqual(ctx.exception.code, "low_battery")
+        self.assertEqual(log, ["dumpsys battery"])
+
+    def test_thermal_wait_loops_and_times_out(self) -> None:
+        temps = iter([385, 372, 358])
+
+        def cooling_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            s = cmd[-1]
+            if s == "dumpsys battery":
+                return _completed(cmd, stdout=_battery_text(level=50, temp_tenths=next(temps)))
+            if s == "pm list packages -3":
+                return _completed(cmd, stdout="")
+            if s == "cat /proc/meminfo":
+                return _completed(cmd, stdout=_meminfo_text(6000000))
+            return _completed(cmd)
+
+        adb = bench_adb.AdbClient("SER", runner=cooling_runner)
+        sleeps: list[float] = []
+        res = bench_preflight.run_preflight(adb, bench_preflight.PreflightConfig(), sleep_fn=sleeps.append)
+        self.assertEqual(res.start_temp_c, 35.8)
+        self.assertGreaterEqual(len(sleeps), 2)
+
+        now = [0.0]
+
+        def hot_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            return _completed(cmd, stdout=_battery_text(level=50, temp_tenths=395))
+
+        def fake_sleep(dt_s: float) -> None:
+            now[0] += dt_s
+
+        adb_hot = bench_adb.AdbClient("SER", runner=hot_runner)
+        with self.assertRaises(bench_preflight.PreflightError) as ctx:
+            bench_preflight.run_preflight(
+                adb_hot,
+                bench_preflight.PreflightConfig(thermal_timeout_s=10.0, thermal_poll_s=5.0),
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+            )
+        self.assertEqual(ctx.exception.code, "hot_start")
+
+    def test_min_avail_mib_rejection(self) -> None:
+        def fake_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            s = cmd[-1]
+            if s == "dumpsys battery":
+                return _completed(cmd, stdout=_battery_text(level=50, temp_tenths=330))
+            if s == "pm list packages -3":
+                return _completed(cmd, stdout="")
+            if s == "cat /proc/meminfo":
+                return _completed(cmd, stdout=_meminfo_text(4096 * 1024))
+            return _completed(cmd)
+
+        adb = bench_adb.AdbClient("SER", runner=fake_runner)
+        with self.assertRaises(bench_preflight.PreflightError) as ctx:
+            bench_preflight.run_preflight(
+                adb,
+                bench_preflight.PreflightConfig(min_avail_mib=5500.0),
+                sleep_fn=lambda _: None,
+            )
+        self.assertEqual(ctx.exception.code, "low_settled_ram")
+
+
+class _ScriptedPhoneRunner:
+    def __init__(
+        self,
+        *,
+        hex_rc: int = 0,
+        hex_out: str = PARIS_ANSWER,
+        hex_err: str | None = None,
+        hex_logcat: str = "",
+        auto_backend: str = "Vulkan",
+        cpu_out: str = PARIS_ANSWER,
+        vk_out: str = PARIS_ANSWER,
+        draft_out: str = PARIS_ANSWER,
+        mem_csv: str | None = None,
+        bench_err_by_backend: dict[str, str] | None = None,
+        bench_err_seq_by_backend: dict[str, list[str]] | None = None,
+        bench_out: str | None = None,
+        fail_on_substring: str | None = None,
+        extra_logcat: str = "",
+        cleanup_removed: bool = True,
+        cleanup_raise: bool = False,
+        stray_procs_after_cleanup: list[str] | None = None,
+        model_size_bytes: int = 2147483648,
+    ) -> None:
+        self.commands: list[list[str]] = []
+        self.files: dict[str, str] = {}
+        self.remote_sha: dict[str, str] = {}
+        self.hex_rc = hex_rc
+        self.hex_out = hex_out
+        self.hex_err = hex_err if hex_err is not None else _make_stats_stderr("Hexagon")
+        self.hex_logcat = hex_logcat
+        self.auto_backend = auto_backend
+        self.cpu_out = cpu_out
+        self.vk_out = vk_out
+        self.draft_out = draft_out
+        self.mem_csv = mem_csv or "\n".join(
+            [
+                "sample,mem_avail_kb,vmhwm_kb,pss_kb,pss_anon_kb,pss_file_kb,pss_shmem_kb,swappss_kb",
+                "1,5800000,1200000,1150000,60000,1090000,0,0",
+                "2,5500000,1300000,1280000,62000,1218000,0,0",
+            ]
+        )
+        self.bench_err_by_backend = bench_err_by_backend or {}
+        self.bench_err_seq_by_backend = {k: list(v) for k, v in (bench_err_seq_by_backend or {}).items()}
+        self.bench_out = bench_out if bench_out is not None else QWEN4_OUT_SAMPLE
+        self.fail_on_substring = fail_on_substring
+        self.extra_logcat = extra_logcat
+        self.cleanup_removed = cleanup_removed
+        self.cleanup_raise = cleanup_raise
+        self.stray_procs_after_cleanup = stray_procs_after_cleanup or []
+        self.model_size_bytes = model_size_bytes
+        self._last_logcat = ""
+        self._run_dirs_removed: list[str] = []
+        self._removed_once = False
+
+    def __call__(self, cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        self.commands.append(list(cmd))
+        if len(cmd) >= 5 and cmd[3] == "push":
+            local = Path(cmd[4])
+            remote = cmd[5]
+            if local.is_file():
+                self.remote_sha[remote] = hashlib.sha256(local.read_bytes()).hexdigest()
+            return _completed(cmd)
+        shell_cmd = cmd[-1]
+        if self.fail_on_substring and self.fail_on_substring in shell_cmd:
+            raise RuntimeError(f"injected failure on {self.fail_on_substring}")
+        if shell_cmd.startswith("rm -rf -- "):
+            if self.cleanup_raise:
+                raise RuntimeError("cleanup boom")
+            self._run_dirs_removed.append(shell_cmd.split("rm -rf -- ", 1)[1].strip("'"))
+            self._removed_once = True
+            return _completed(cmd)
+        if shell_cmd.startswith("test ! -e "):
+            return _completed(cmd, rc=0 if self.cleanup_removed else 1)
+        if shell_cmd == "ps -ef":
+            lines = ["UID PID PPID C STIME TTY TIME CMD"]
+            if self._removed_once:
+                lines.extend(self.stray_procs_after_cleanup)
+            return _completed(cmd, stdout="\n".join(lines) + "\n")
+        if "sha256sum " in shell_cmd:
+            target = shell_cmd.split("sha256sum ", 1)[1].split(";", 1)[0].strip().strip("'")
+            if target in self.remote_sha:
+                return _completed(cmd, stdout=f"{self.remote_sha[target]}  {target}\n")
+            return _completed(cmd, stdout="__AEGON_REMOTE_MISSING__\n")
+        if shell_cmd.startswith("stat -c %s "):
+            return _completed(cmd, stdout=f"{self.model_size_bytes}\n")
+        if shell_cmd == "dumpsys battery":
+            return _completed(cmd, stdout=_battery_text(level=48, temp_tenths=335))
+        if shell_cmd == "pm list packages -3":
+            return _completed(cmd, stdout="")
+        if shell_cmd == "cat /proc/meminfo":
+            return _completed(cmd, stdout=_meminfo_text(6800000))
+        if shell_cmd.startswith("date "):
+            return _completed(cmd, stdout="12-29 20:00:00.000\n")
+        if shell_cmd.startswith("logcat "):
+            return _completed(cmd, stdout=self._last_logcat)
+        if shell_cmd.startswith("for k in ro.product.model"):
+            return _completed(
+                cmd,
+                stdout="ro.product.model=SM-S928U1\nro.soc.model=SM8650\nro.build.version.release=15\nro.build.version.sdk=35\n",
+            )
+        if shell_cmd.startswith("df -h "):
+            return _completed(
+                cmd, stdout="Filesystem Size Used Avail Use% Mounted on\n/dev/block 220G 150G 70G 68% /data\n"
+            )
+        if shell_cmd.startswith("cat "):
+            target = shell_cmd.split("cat ", 1)[1].strip().strip("'")
+            return _completed(cmd, stdout=self.files.get(target, ""))
+
+        if " > " in shell_cmd and " 2> " in shell_cmd and "measure.sh" not in shell_cmd:
+            out_path = shell_cmd.split(" > ", 1)[1].split(" ", 1)[0].strip("'")
+            err_path = shell_cmd.split(" 2> ", 1)[1].split(" ", 1)[0].rstrip(")").strip("'")
+            if "hexagon_arch_gate" in out_path:
+                self.files[out_path] = self.hex_out
+                self.files[err_path] = self.hex_err
+                self._last_logcat = self.hex_logcat
+                return _completed(cmd, rc=self.hex_rc)
+            if "auto_backend_margin" in out_path:
+                self.files[out_path] = self.vk_out
+                self.files[err_path] = _make_stats_stderr(self.auto_backend)
+                self._last_logcat = self.extra_logcat
+                return _completed(cmd, rc=0)
+            if "parity_cpu" in out_path:
+                self.files[out_path] = self.cpu_out
+                self.files[err_path] = _make_stats_stderr("Cpu")
+                self._last_logcat = self.extra_logcat
+                return _completed(cmd, rc=0)
+            if "parity_vulkan" in out_path:
+                self.files[out_path] = self.vk_out
+                self.files[err_path] = _make_stats_stderr("Vulkan")
+                self._last_logcat = self.extra_logcat
+                return _completed(cmd, rc=0)
+            if "drafter_" in out_path:
+                self.files[out_path] = self.draft_out
+                self.files[err_path] = _make_stats_stderr(
+                    "Vulkan", mtp_rounds=5, mtp_acc=4, mtp_draft=8, plain_steps=20
+                )
+                self._last_logcat = self.extra_logcat
+                return _completed(cmd, rc=0)
+
+        if "measure.sh" in shell_cmd and " -- " in shell_cmd:
+            parts = shell_cmd.split("measure.sh", 1)[1].split(" -- ", 1)[0].split()
+            out_path = parts[1].strip("'")
+            err_path = parts[2].strip("'")
+            csv_path = parts[3].strip("'")
+            backend = "hexagon" if "--backend hexagon" in shell_cmd else "vulkan"
+            self.files[out_path] = self.bench_out
+            if self.bench_err_seq_by_backend.get(backend):
+                err_val = self.bench_err_seq_by_backend[backend].pop(0)
+            else:
+                default_err = _make_stats_stderr(backend.capitalize())
+                err_val = self.bench_err_by_backend.get(backend, default_err)
+            self.files[err_path] = err_val
+            self.files[csv_path] = self.mem_csv
+            self._last_logcat = self.extra_logcat
+            stdout = "\n".join(
+                [
+                    "EXIT_CODE=0",
+                    "SAMPLES=2",
+                    "START_TEMP_BATT=335 48",
+                    "END_TEMP_BATT=345 48",
+                    "SETTLED_MEM_AVAIL_KB=6800000",
+                    "PRE_LAUNCH_MEM_AVAIL_KB=6790000",
+                    "MIN_MEM_AVAIL_KB=5500000",
+                    "POST_MEM_AVAIL_KB=6780000",
+                    "DELTA_MEM_AVAIL_KB=1300000",
+                ]
+            )
+            return _completed(cmd, rc=0, stdout=stdout)
+
+        return _completed(cmd)
+
+
+class TestQualifyAndBenchModes(unittest.TestCase):
+    def test_qualify_clean_v68_reject_passes(self) -> None:
+        runner = _ScriptedPhoneRunner(
+            hex_rc=1,
+            hex_out="",
+            hex_err="aegon_model_load failed: Hexagon DSP v68 (0x8d68) is unsupported; requires Hexagon v75 or newer",
+            hex_logcat="",
+            auto_backend="Vulkan",
+        )
+        adb = bench_adb.AdbClient("SER", runner=runner)
+        cfg = bench_modes.RunConfig(
+            mode="qualify",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/m.aegon",
+            run_id="qual-v68",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res = bench_modes.run_qualify(adb, cfg)
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["checks"]["hexagon_arch_gate"]["status"], "clean_arch_gate_reject")
+        self.assertTrue(res["checks"]["auto_backend_margin"]["passed"])
+        self.assertTrue(res["checks"]["greedy_cpu_vulkan_parity"]["passed"])
+        self.assertEqual(
+            res["preflight"]["steps_executed"],
+            ["battery_guard", "thermal_wait", "force_stop_apps", "mem_settle"],
+        )
+        self.assertIn("/data/local/tmp/aegon/qual-v68", runner._run_dirs_removed)
+        auto_cmds = [c[-1] for c in runner.commands if "auto_backend_margin" in c[-1]]
+        self.assertTrue(any("(unset AEGON_MEM_MARGIN_MB;" in cmd for cmd in auto_cmds))
+
+    def test_qualify_requires_draft_model_and_rejects_bad_hex_backend(self) -> None:
+        adb = bench_adb.AdbClient("SER", runner=_ScriptedPhoneRunner())
+        bad_cfg = bench_modes.RunConfig(
+            mode="qualify",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/m.aegon",
+            with_drafter=True,
+        )
+        with self.assertRaises(ValueError):
+            bench_modes.run_qualify(adb, bad_cfg)
+
+        spoof_runner = _ScriptedPhoneRunner(hex_rc=0, hex_err=_make_stats_stderr("Cpu"))
+        adb_spoof = bench_adb.AdbClient("SER", runner=spoof_runner)
+        cfg = bench_modes.RunConfig(mode="qualify", serial="SER", model="/data/local/tmp/aegon/models/m.aegon")
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res = bench_modes.run_qualify(adb_spoof, cfg)
+        self.assertFalse(res["passed"])
+        self.assertFalse(res["checks"]["hexagon_arch_gate"]["passed"])
+
+    def test_qualify_v68_cdsp_crash_fails(self) -> None:
+        runner = _ScriptedPhoneRunner(
+            hex_rc=1,
+            hex_out="",
+            hex_err="requires Hexagon v75",
+            hex_logcat="F DEBUG: fastrpc_shell_unsigned_3 pthread_mutex_lock(0x0)",
+        )
+        adb = bench_adb.AdbClient("SER", runner=runner)
+        cfg = bench_modes.RunConfig(mode="qualify", serial="SER", model="/data/local/tmp/aegon/models/m.aegon")
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res = bench_modes.run_qualify(adb, cfg)
+        self.assertFalse(res["passed"])
+        self.assertFalse(res["checks"]["hexagon_arch_gate"]["passed"])
+
+    def test_qualify_v75_ok_and_auto_cpu_fallback_and_parity_and_drafter(self) -> None:
+        runner_ok = _ScriptedPhoneRunner(hex_rc=0, auto_backend="Hexagon")
+        adb_ok = bench_adb.AdbClient("SER", runner=runner_ok)
+        cfg_ok = bench_modes.RunConfig(
+            mode="qualify",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/m.aegon",
+            with_drafter=True,
+            draft_model="/data/local/tmp/aegon/models/drafters/d.aegon",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res_ok = bench_modes.run_qualify(adb_ok, cfg_ok)
+        self.assertTrue(res_ok["passed"])
+        self.assertEqual(res_ok["checks"]["hexagon_arch_gate"]["status"], "hexagon_v75_ok")
+        self.assertTrue(res_ok["checks"]["drafter_lossless_parity"]["passed"])
+
+        runner_fail = _ScriptedPhoneRunner(
+            auto_backend="Cpu",
+            cpu_out="Paris is the capital.",
+            vk_out="Paris is a city.",
+            draft_out="Different output.",
+        )
+        adb_fail = bench_adb.AdbClient("SER", runner=runner_fail)
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res_fail = bench_modes.run_qualify(adb_fail, cfg_ok)
+        self.assertFalse(res_fail["passed"])
+        self.assertFalse(res_fail["checks"]["auto_backend_margin"]["passed"])
+        self.assertFalse(res_fail["checks"]["greedy_cpu_vulkan_parity"]["passed"])
+        self.assertEqual(res_fail["checks"]["greedy_cpu_vulkan_parity"]["mismatch_index"], 9)
+        self.assertFalse(res_fail["checks"]["drafter_lossless_parity"]["passed"])
+
+    def test_bench_mode_prewarm_tmpdir_and_separate_drafter_reporting(self) -> None:
+        pw_line = (
+            "Prewarm wait: 1000.0 ms (experts=100/100, t1=50, t2=50, 200.0 MiB, active_ms=900, 222.2 MiB/s, status=ok)"
+        )
+        runner = _ScriptedPhoneRunner(
+            bench_err_by_backend={
+                "hexagon": _make_stats_stderr("Hexagon", prefill_tok_s=500.0, decode_tok_s=35.0, prewarm_line=pw_line),
+                "vulkan": _make_stats_stderr(
+                    "Vulkan", prefill_tok_s=240.0, decode_tok_s=45.0, mtp_rounds=4, mtp_acc=3, mtp_draft=8
+                ),
+            }
+        )
+        adb = bench_adb.AdbClient("SER", runner=runner)
+        cfg = bench_modes.RunConfig(
+            mode="bench",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/test.aegon",
+            model_name="TestModel",
+            backends=("hexagon",),
+            with_drafter=True,
+            include_plain_baseline=True,
+            drafter_backend="vulkan",
+            draft_model="/data/local/tmp/aegon/models/drafters/d.aegon",
+            moe_prewarm=True,
+            run_id="bench-test-1",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            report = bench_modes.run_bench(adb, cfg)
+
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["model_size_gb"], 2.0)
+        self.assertEqual([r["spec_mode"] for r in report["runs"]], ["plain", "drafter"])
+        measure_cmds = [c[-1] for c in runner.commands if "measure.sh" in c[-1] and " -- " in c[-1]]
+        self.assertEqual(len(measure_cmds), 2)
+        for cmd in measure_cmds:
+            self.assertIn("TMPDIR=/data/local/tmp/aegon/bench-test-1/tmp", cmd)
+            self.assertIn("AEGON_MOE_PREWARM=1", cmd)
+            self.assertIn("--prewarm-wait", cmd)
+            self.assertNotIn("aegon_vk_cache_", cmd)
+
+        self.assertIn("AEGON_SPECULATIVE=0", measure_cmds[0])
+        self.assertNotIn("AEGON_SPECULATIVE=0", measure_cmds[1])
+        self.assertEqual(report["runs"][0]["stats"]["prewarm"]["status"], "ok")
+
+        site = bench_report.build_site_rows(report)
+        self.assertEqual(len(site["models"]), 1)
+        self.assertEqual(site["models"][0]["size"], "2.00")
+        self.assertIn("hexagon", site["models"][0])
+        self.assertNotIn("vulkan", site["models"][0])
+
+        md = bench_report.format_markdown(report)
+        self.assertIn("## Plain (`SPEC=0`) Benchmarks", md)
+        self.assertIn("## Separate Drafter Runs (`--with-drafter`)", md)
+        parsed_json = json.loads(bench_report.format_json(report))
+        self.assertEqual(parsed_json["mode"], "bench")
+
+    def test_bench_repeats_median_summary_and_site_rows_schema(self) -> None:
+        runner = _ScriptedPhoneRunner(
+            bench_err_seq_by_backend={
+                "hexagon": [
+                    _make_stats_stderr("Hexagon", prefill_tok_s=100.0, decode_tok_s=10.0),
+                    _make_stats_stderr("Hexagon", prefill_tok_s=200.0, decode_tok_s=30.0),
+                    _make_stats_stderr("Hexagon", prefill_tok_s=150.0, decode_tok_s=20.0),
+                ]
+            },
+            model_size_bytes=int(1.5 * (1024**3)),
+        )
+        adb = bench_adb.AdbClient("SER", runner=runner)
+        cfg = bench_modes.RunConfig(
+            mode="bench",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/test.aegon",
+            model_name="MedianModel",
+            backends=("hexagon",),
+            repeats=3,
+            run_id="median-run",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            report = bench_modes.run_bench(adb, cfg)
+        report["summary"] = bench_report.summarize_bench_runs(report["runs"])
+        site = bench_report.build_site_rows(report)
+        self.assertEqual(report["summary"]["plain:hexagon"]["valid_count"], 3)
+        self.assertEqual(report["summary"]["plain:hexagon"]["prefill_tok_s"], 150.0)
+        self.assertEqual(report["summary"]["plain:hexagon"]["decode_tok_s"], 20.0)
+        model_row = site["models"][0]
+        self.assertEqual(model_row["name"], "MedianModel")
+        self.assertEqual(model_row["size"], "1.50")
+        self.assertEqual(model_row["hexagon"]["reads"], "150.00")
+        self.assertEqual(model_row["hexagon"]["writes"], "20.00")
+        self.assertIn("memory", model_row["hexagon"])
+        md = bench_report.format_markdown(report)
+        self.assertIn("Median `hexagon`", md)
+
+    def test_cleanup_failures_and_non_masking_finally(self) -> None:
+        runner_dirty = _ScriptedPhoneRunner(cleanup_removed=False)
+        adb_dirty = bench_adb.AdbClient("SER", runner=runner_dirty)
+        cfg = bench_modes.RunConfig(
+            mode="bench",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/test.aegon",
+            backends=("hexagon",),
+            run_id="dirty-run",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res_dirty = bench_modes.run_bench(adb_dirty, cfg)
+        self.assertFalse(res_dirty["passed"])
+
+        runner_stray = _ScriptedPhoneRunner(
+            stray_procs_after_cleanup=["shell 999 1 0 00:00 ? 00:00:00 /data/local/tmp/aegon/stray-run/bin/aegon-cli"]
+        )
+        adb_stray = bench_adb.AdbClient("SER", runner=runner_stray)
+        cfg_stray = bench_modes.RunConfig(
+            mode="bench",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/test.aegon",
+            backends=("hexagon",),
+            run_id="stray-run",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            res_stray = bench_modes.run_bench(adb_stray, cfg_stray)
+        self.assertFalse(res_stray["passed"])
+
+        runner_crash = _ScriptedPhoneRunner(fail_on_substring="measure.sh ", cleanup_raise=True)
+        adb_crash = bench_adb.AdbClient("SER", runner=runner_crash)
+        cfg_crash = bench_modes.RunConfig(
+            mode="bench",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/test.aegon",
+            run_id="crash-run",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None), self.assertRaises(RuntimeError) as ctx:
+            bench_modes.run_bench(adb_crash, cfg_crash)
+        self.assertIn("measure.sh", str(ctx.exception))
+
+
+class TestStagingAndRangeServer(unittest.TestCase):
+    def test_range_request_server_token_and_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            (root / "sample.bin").write_bytes(payload)
+            (root / "secret.bin").write_bytes(b"SECRET")
+            with bench_staging.RangeRequestServer(
+                root,
+                host="127.0.0.1",
+                port=0,
+                allowed_files=frozenset({"sample.bin"}),
+                url_token="tok123",
+            ) as srv:
+                base = srv.url_for("sample.bin", advertise_host="127.0.0.1")
+
+                with urllib.request.urlopen(base) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), payload)
+
+                head_req = urllib.request.Request(base, method="HEAD")
+                with urllib.request.urlopen(head_req) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers["Content-Length"], str(len(payload)))
+                    self.assertEqual(resp.read(), b"")
+
+                for rng, expected in (
+                    ("bytes=0-9", payload[0:10]),
+                    ("bytes=10-", payload[10:]),
+                    ("bytes=-5", payload[-5:]),
+                ):
+                    req = urllib.request.Request(base, headers={"Range": rng})
+                    with urllib.request.urlopen(req) as resp:
+                        self.assertEqual(resp.status, 206)
+                        self.assertEqual(resp.read(), expected)
+
+                bad_range = urllib.request.Request(base, headers={"Range": "bytes=999-1000"})
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_range)
+                self.assertEqual(ctx.exception.code, 416)
+                self.assertEqual(ctx.exception.headers["Content-Range"], f"bytes */{len(payload)}")
+
+                for bad_url in (
+                    f"http://127.0.0.1:{srv.port}/sample.bin",
+                    f"http://127.0.0.1:{srv.port}/wrong/sample.bin",
+                    f"http://127.0.0.1:{srv.port}/tok123/secret.bin",
+                    f"http://127.0.0.1:{srv.port}/tok123/..%2f..%2fetc%2fpasswd",
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as err_ctx:
+                        urllib.request.urlopen(bad_url)
+                    self.assertEqual(err_ctx.exception.code, 404)
+
+    def test_stage_file_lan_curl_probe_part_atomic_and_overwrite_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            model_file = Path(tmp) / "m.aegon"
+            model_file.write_bytes(b"hello world")
+            real_sha = hashlib.sha256(b"hello world").hexdigest()
+            wrong_sha = "0" * 64
+            remote = "/data/local/tmp/aegon/models/m.aegon"
+
+            def no_curl_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+                s = cmd[-1]
+                if "sha256sum" in s:
+                    return _completed(cmd, stdout="__AEGON_REMOTE_MISSING__\n")
+                if "command -v curl" in s:
+                    return _completed(cmd, rc=127)
+                return _completed(cmd)
+
+            adb_no_curl = bench_adb.AdbClient("SER", runner=no_curl_runner)
+            with self.assertRaises(bench_adb.AdbError) as curl_ctx:
+                bench_staging.stage_file_lan(
+                    adb_no_curl,
+                    model_file,
+                    remote,
+                    bind_host="127.0.0.1",
+                    advertise_host="127.0.0.1",
+                )
+            self.assertIn("curl", str(curl_ctx.exception))
+
+            def exists_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+                return _completed(cmd, stdout=f"{wrong_sha}  {remote}\n")
+
+            adb_exists = bench_adb.AdbClient("SER", runner=exists_runner)
+            with self.assertRaises(bench_adb.UnsafePathError):
+                bench_staging.stage_file_lan(
+                    adb_exists,
+                    model_file,
+                    remote,
+                    bind_host="127.0.0.1",
+                    advertise_host="127.0.0.1",
+                    overwrite_existing=False,
+                )
+
+            mismatch_cmds: list[str] = []
+            call_count = {"sha": 0}
+
+            def mismatch_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+                s = cmd[-1]
+                mismatch_cmds.append(s)
+                if "sha256sum" in s:
+                    call_count["sha"] += 1
+                    if call_count["sha"] == 1:
+                        return _completed(cmd, stdout="__AEGON_REMOTE_MISSING__\n")
+                    return _completed(cmd, stdout=f"{wrong_sha}  {remote}.aegon.part.{real_sha[:12]}\n")
+                return _completed(cmd)
+
+            adb = bench_adb.AdbClient("SER", runner=mismatch_runner)
+            with self.assertRaises(bench_adb.Sha256MismatchError):
+                bench_staging.stage_file_lan(
+                    adb,
+                    model_file,
+                    remote,
+                    bind_host="127.0.0.1",
+                    advertise_host="127.0.0.1",
+                )
+            self.assertTrue(any(f"rm -f -- {remote}.aegon.part.{real_sha[:12]}" in c for c in mismatch_cmds))
+
+            ok_cmds: list[str] = []
+            ok_calls = {"sha": 0}
+
+            def ok_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+                s = cmd[-1]
+                ok_cmds.append(s)
+                if "sha256sum" in s:
+                    ok_calls["sha"] += 1
+                    if ok_calls["sha"] == 1:
+                        return _completed(cmd, stdout="__AEGON_REMOTE_MISSING__\n")
+                    return _completed(cmd, stdout=f"{real_sha}  {remote}.aegon.part.{real_sha[:12]}\n")
+                return _completed(cmd)
+
+            adb_ok = bench_adb.AdbClient("SER", runner=ok_runner)
+            got = bench_staging.stage_file_lan(
+                adb_ok,
+                model_file,
+                remote,
+                bind_host="127.0.0.1",
+                advertise_host="127.0.0.1",
+                limit_rate="6M",
+            )
+            self.assertEqual(got, real_sha)
+            self.assertTrue(any(f"mv -f -- {remote}.aegon.part.{real_sha[:12]} {remote}" in c for c in ok_cmds))
+
+    def test_cli_validation_and_error_output(self) -> None:
+        bad_arg_lists = [
+            ["--mode", "bench", "--serial", "SER", "--model", "/m", "--max-ctx", "0"],
+            ["--mode", "bench", "--serial", "SER", "--model", "/m", "--repeats", "0"],
+            ["--mode", "bench", "--serial", "SER", "--model", "/m", "--backends", "../evil"],
+            ["--mode", "bench", "--serial", "SER", "--model", "/m", "--backends", "hexagn"],
+        ]
+        for argv in bad_arg_lists:
+            with self.assertRaises(SystemExit) as ctx:
+                bench_cli.main(argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "res.json"
+            out_md = Path(tmp) / "res.md"
+            with mock.patch(
+                "bench.cli.run_bench",
+                side_effect=bench_preflight.PreflightError("low_battery", "battery too low"),
+            ):
+                rc = bench_cli.main(
+                    [
+                        "--mode",
+                        "bench",
+                        "--serial",
+                        "SER",
+                        "--model",
+                        "/data/local/tmp/aegon/models/m.aegon",
+                        "--out-json",
+                        str(out_json),
+                        "--out-md",
+                        str(out_md),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertFalse(data["passed"])
+            self.assertEqual(data["error_type"], "PreflightError")
+            self.assertIn("ERROR", out_md.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
