@@ -160,6 +160,15 @@ impl VkContext {
 
     pub fn dispatch<T>(&self, pipe: &VkPipelineObj, bufs: &[&VkBuf], push: &T, gx: u32, gy: u32, gz: u32) -> Result<(), String> {
         self.check_not_lost()?;
+        if gx > self.max_compute_workgroup_count[0]
+            || gy > self.max_compute_workgroup_count[1]
+            || gz > self.max_compute_workgroup_count[2]
+        {
+            return Err(format!(
+                "dispatch ({gx},{gy},{gz}) exceeds maxComputeWorkGroupCount {:?}",
+                self.max_compute_workgroup_count
+            ));
+        }
         #[cfg(debug_assertions)]
         self.debug_track_dispatch(pipe, bufs, push, gx, gy, gz);
         let n = bufs.len();

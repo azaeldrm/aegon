@@ -65,9 +65,9 @@ fn qwen35_static_weight_breakdown(
             }
             match kind {
                 DenseLayerKind::DeltaNet => {
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_qkv.weight"), qkv_dim, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_gate.weight"), cfg.ssm_inner_size, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ssm_out.weight"), hs, cfg.ssm_inner_size)?;
+                    crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.attn_qkv.weight"), qkv_dim, hs)?;
+                    crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.attn_gate.weight"), cfg.ssm_inner_size, hs)?;
+                    crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.ssm_out.weight"), hs, cfg.ssm_inner_size)?;
                     alloc_f32(&mut cursor, &format!("{p}.ssm_alpha.weight"))?;
                     alloc_f32(&mut cursor, &format!("{p}.ssm_beta.weight"))?;
                     alloc_f32(&mut cursor, &format!("{p}.ssm_conv1d.weight"))?;
@@ -76,8 +76,8 @@ fn qwen35_static_weight_breakdown(
                     alloc_f32(&mut cursor, &format!("{p}.ssm_norm.weight"))?;
                 }
                 DenseLayerKind::ShortConv => {
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.shortconv.in_proj.weight"), 3 * hs, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.shortconv.out_proj.weight"), hs, hs)?;
+                    crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.shortconv.in_proj.weight"), 3 * hs, hs)?;
+                    crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.shortconv.out_proj.weight"), hs, hs)?;
                     alloc_f32(&mut cursor, &format!("{p}.shortconv.conv.weight"))?;
                 }
                 DenseLayerKind::FullAttn | DenseLayerKind::SlidingAttn => {
@@ -88,15 +88,15 @@ fn qwen35_static_weight_breakdown(
                     if head_gate_enabled {
                         alloc_f32(&mut cursor, &format!("{p}.attn_head_gate.weight"))?;
                     }
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_q.weight"), q_rows, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_k.weight"), kv_dim, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_v.weight"), kv_dim, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_output.weight"), hs, q_dim)?;
+                    crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.attn_q.weight"), q_rows, hs)?;
+                    crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.attn_k.weight"), kv_dim, hs)?;
+                    crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.attn_v.weight"), kv_dim, hs)?;
+                    crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.attn_output.weight"), hs, q_dim)?;
                 }
             }
-            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_gate.weight"), cfg.intermediate_size, hs)?;
-            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_up.weight"), cfg.intermediate_size, hs)?;
-            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_down.weight"), hs, cfg.intermediate_size)?;
+            crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.ffn_gate.weight"), cfg.intermediate_size, hs)?;
+            crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.ffn_up.weight"), cfg.intermediate_size, hs)?;
+            crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.ffn_down.weight"), hs, cfg.intermediate_size)?;
         }
         total_slab_bytes = total_slab_bytes.saturating_add(align_up(cursor, 4096));
         num_dense_slabs += 1;

@@ -2042,6 +2042,7 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                     cols: cols as u32,
                     kind,
                     had_log2,
+                    ..Default::default()
                 };
                 let mat_u = MatSlice {
                     qs_word_off: (u_byte_off / 4) as u32,
@@ -2051,6 +2052,7 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                     cols: cols as u32,
                     kind,
                     had_log2,
+                    ..Default::default()
                 };
 
                 let mut wg_deq = vec![0.0f32; rows * cols];

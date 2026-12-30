@@ -33,7 +33,8 @@ use crate::qwen35_moe_vk::{
 };
 use crate::vk::{
     MatKind, MatSlice, MixedLmHeadChunk, VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkHostBuf,
-    VkPipelineObj, build_lm_head_chunks_auto, push_matrix_auto, vk_device_shares_system_ram,
+    VkPipelineObj, build_lm_head_chunks_auto, push_matrix_auto_allow_fitq,
+    vk_device_shares_system_ram,
 };
 use crate::vk_expert_cache::{ExpertFormatLayout, ExpertNames};
 

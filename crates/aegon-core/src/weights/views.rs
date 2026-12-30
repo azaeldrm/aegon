@@ -108,6 +108,7 @@ pub enum TensorView<'a> {
     AegonQ3Soa { bytes: &'a [u8], rows: usize, cols: usize },
     AegonQ2G32Soa { bytes: &'a [u8], rows: usize, cols: usize },
     AegonQ2G64Soa { bytes: &'a [u8], rows: usize, cols: usize },
+    AegonFitq { bytes: &'a [u8], rows: usize, cols: usize },
     Gguf { ggml_type: GgmlType, bytes: &'a [u8], rows: usize, cols: usize },
 }
 
@@ -169,6 +170,9 @@ pub(super) fn dequantize_view_row(view: TensorView<'_>, r: usize, dst: &mut [f32
                 dst,
             );
             Ok(())
+        }
+        TensorView::AegonFitq { .. } => {
+            Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into())
         }
         TensorView::Gguf { ggml_type, bytes, cols, .. } => {
             let stride = ggml_type.row_bytes(cols)?;

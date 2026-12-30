@@ -539,7 +539,17 @@ impl WeightSource {
                     DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa { bytes, rows, cols }),
                     DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa { bytes, rows, cols }),
                     DType::U16 => Err(format!("tensor '{logical_name}' is a U16 map, not a weight matrix")),
-                    DType::Fitq => Err(format!("tensor '{logical_name}' is a FITQ expert tensor, not a weight matrix")),
+                    DType::Fitq => {
+                        if e.ndim != 2 {
+                            return Err(format!(
+                                "tensor '{logical_name}' is a FITQ expert tensor (ndim={}), not a 2D weight matrix",
+                                e.ndim
+                            ));
+                        }
+                        let hdr = crate::fitq::validate_fitq_matrix_record(bytes)?;
+                        hdr.validate_against_dims(rows, cols)?;
+                        Ok(TensorView::AegonFitq { bytes, rows, cols })
+                    }
                     DType::Q8G32 => Err(format!(
                         "unsupported .aegon matrix dtype Q8G32 for tensor '{logical_name}'"
                     )),
@@ -599,6 +609,52 @@ impl WeightSource {
                 .unwrap_or(false),
             Self::Gguf(_) | Self::HfSafetensors(_) => false,
         }
+    }
+
+    pub fn is_fitq(&self, name: &str) -> bool {
+        match self {
+            Self::Aegon(f) => f
+                .tensor(name)
+                .map(|(e, _)| e.dtype == DType::Fitq && e.ndim == 2)
+                .unwrap_or(false),
+            Self::Gguf(_) | Self::HfSafetensors(_) => false,
+        }
+    }
+
+    pub fn fitq_matrix_bytes(&self, name: &str) -> Result<(&[u8], crate::fitq::FitqMatrixHeader), String> {
+        let Self::Aegon(f) = self else {
+            return Err(format!("'{name}' is not in an .aegon archive"));
+        };
+        let (e, bytes) = f.tensor(name)?;
+        if e.dtype != DType::Fitq || e.ndim != 2 {
+            return Err(format!(
+                "tensor '{name}' is not a 2D FITQ weight matrix (dtype={:?}, ndim={})",
+                e.dtype, e.ndim
+            ));
+        }
+        let rows = e.shape[0] as usize;
+        let cols = e.shape[1] as usize;
+        let hdr = crate::fitq::validate_fitq_matrix_record(bytes)?;
+        hdr.validate_against_dims(rows, cols)?;
+        Ok((bytes, hdr))
+    }
+
+    pub fn fitq_matrix_size_bytes(&self, name: &str) -> Result<usize, String> {
+        let Self::Aegon(f) = self else {
+            return Err(format!("'{name}' is not in an .aegon archive"));
+        };
+        let (e, bytes) = f.tensor(name)?;
+        if e.dtype != DType::Fitq || e.ndim != 2 {
+            return Err(format!(
+                "tensor '{name}' is not a 2D FITQ weight matrix (dtype={:?}, ndim={})",
+                e.dtype, e.ndim
+            ));
+        }
+        let rows = e.shape[0] as usize;
+        let cols = e.shape[1] as usize;
+        let hdr = crate::fitq::FitqMatrixHeader::from_bytes(bytes)?;
+        hdr.validate_against_dims(rows, cols)?;
+        Ok(bytes.len())
     }
 
     pub fn aegon_expert_tensor(&self, name: &str) -> Result<AegonExpertTensor<'_>, String> {
@@ -754,6 +810,7 @@ impl WeightSource {
             | Ok(TensorView::AegonQ3Soa { bytes, .. })
             | Ok(TensorView::AegonQ2G32Soa { bytes, .. })
             | Ok(TensorView::AegonQ2G64Soa { bytes, .. })
+            | Ok(TensorView::AegonFitq { bytes, .. })
             | Ok(TensorView::Gguf { bytes, .. }) => bytes,
             Err(_) => return false,
         };
@@ -807,6 +864,9 @@ impl WeightSource {
             TensorView::AegonQ4Soa { .. } => {
                 Err(format!("cannot row-lookup SoA matrix '{logical_name}'"))
             }
+            TensorView::AegonFitq { .. } => {
+                Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into())
+            }
         }
     }
 }
@@ -824,6 +884,7 @@ impl WeightSource {
             | TensorView::AegonQ3Soa { rows, cols, .. }
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
             | TensorView::AegonQ2G64Soa { rows, cols, .. }
+            | TensorView::AegonFitq { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. } => (rows, cols),
         })
     }
@@ -849,6 +910,9 @@ impl WeightSource {
         dst: &mut [u8],
     ) -> Result<(usize, usize), String> {
         let view = self.matrix(logical_name)?;
+        if matches!(view, TensorView::AegonFitq { .. }) {
+            return Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into());
+        }
         let (total_rows, cols) = match view {
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
@@ -856,6 +920,7 @@ impl WeightSource {
             | TensorView::AegonQ3Soa { rows, cols, .. }
             | TensorView::AegonQ2G32Soa { rows, cols, .. }
             | TensorView::AegonQ2G64Soa { rows, cols, .. }
+            | TensorView::AegonFitq { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. } => (rows, cols),
         };
         if row_start + row_count > total_rows {
@@ -965,6 +1030,9 @@ impl WeightSource {
                         }
                     });
                 }
+            }
+            TensorView::AegonFitq { .. } => {
+                return Err("FITQ matrix tensor requires matvec_fitq_matrix_*".into());
             }
             TensorView::AegonQ4RowPacked { bytes, .. } => {
                 let row_stride = q4_row_stride_bytes(cols);

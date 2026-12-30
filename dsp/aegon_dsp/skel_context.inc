@@ -294,6 +294,27 @@ typedef struct {
     shortconv_job_t shortconv_job;
     deltanet_job_t dn_job;
     q2k_experts_job_t q2k_job;
+    struct {
+        const uint32_t *streams;
+        const float    *s_row;
+        const float    *x_rot;
+        const int8_t   *a8_q;
+        const float    *a8_sc;
+        float           unit;
+        float           sc_sum_a;
+        uint32_t        code_id;
+        uint32_t        rows;
+        uint32_t        cols;
+        uint32_t        use_a8;
+        float          *out;
+    } fitq_dense_job;
+    struct {
+        float          *out_b;
+        const uint32_t *out_signs;
+        uint32_t        rows;
+        uint32_t        batch;
+        uint32_t        rot_out;
+    } fitq_fwht_out_job;
     q4_gemm_batch_job_t gemm_b_job;
     q2_g32_job_t q2g_job;
     norm_fuse_job_t norm_fuse_job;

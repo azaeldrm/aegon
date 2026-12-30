@@ -4,7 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use aegon_core::config::Qwen4MoeConfig;
-use aegon_core::fitq::{FitqCheckpoint, FitqRecordKind, fitq_code_name};
+use aegon_core::fitq::{
+    FitqCheckpoint, FitqRecordKind, fitq_code_name, pack_dense_fitq_from_base,
+    pack_dense_fitq_from_hf,
+};
 use aegon_core::format::{
     AegonFile, AegonWriter, DType, EXPERT_ALIGN, TENSOR_FLAG_EXPERT_ALIGN_4K, align_up,
     encode_fitq_layer_dir,
@@ -469,14 +472,16 @@ fn f32_to_bf16_round(x: f32) -> u16 {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: fitq_pack --base <p00.aegon> --fitq <fitq_dir> --out <out.aegon> [--overlay <dir>] [--engram-dtype q4|q8|bf16] [--allow-partial] [--allow-trim] [--no-verify]"
+        "usage: fitq_pack --base <p00.aegon> --fitq <fitq_dir> --out <out.aegon> [--overlay <dir>] [--engram-dtype q4|q8|bf16] [--allow-partial] [--allow-trim] [--no-verify]\n       fitq_pack --dense (--base <base.aegon> | --hf-dir <hf_dir>) --fitq <fitq_dir> --out <out.aegon> [--allow-partial] [--allow-trim] [--no-verify]"
     );
     std::process::exit(2);
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    let mut dense = false;
     let mut base_path: Option<PathBuf> = None;
+    let mut hf_dir: Option<PathBuf> = None;
     let mut overlay_dir: Option<PathBuf> = None;
     let mut fitq_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -487,9 +492,14 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--dense" => dense = true,
             "--base" => {
                 i += 1;
                 base_path = args.get(i).map(PathBuf::from);
+            }
+            "--hf-dir" => {
+                i += 1;
+                hf_dir = args.get(i).map(PathBuf::from);
             }
             "--overlay" => {
                 i += 1;
@@ -527,6 +537,63 @@ fn main() {
             _ => usage(),
         }
         i += 1;
+    }
+    if dense {
+        if overlay_dir.is_some() || engram_dtype_mode != EngramDTypeMode::Q4 {
+            eprintln!("--dense does not support --overlay or --engram-dtype");
+            usage();
+        }
+        let fitq_dir = fitq_dir.unwrap_or_else(|| usage());
+        let out_path = out_path.unwrap_or_else(|| usage());
+        let report = match (base_path, hf_dir) {
+            (Some(base), None) => pack_dense_fitq_from_base(
+                &base,
+                &fitq_dir,
+                &out_path,
+                allow_partial,
+                allow_trim,
+                verify_digests,
+            ),
+            (None, Some(hf)) => pack_dense_fitq_from_hf(
+                &hf,
+                &fitq_dir,
+                &out_path,
+                allow_partial,
+                allow_trim,
+                verify_digests,
+            ),
+            _ => usage(),
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("dense fitq pack failed: {e}");
+            std::process::exit(1);
+        });
+        let gb = |b: u64| -> f64 { b as f64 / 1e9 };
+        println!("mode=dense");
+        println!("fitq_tensors={}", report.fitq_tensors);
+        println!("kept_tensors={}", report.kept_tensors);
+        println!("fitq_bytes={} ({:.6} GB)", report.fitq_bytes, gb(report.fitq_bytes));
+        println!("kept_bytes={} ({:.6} GB)", report.kept_bytes, gb(report.kept_bytes));
+        let total = report.fitq_bytes + report.kept_bytes;
+        println!("total_bytes={total} ({:.6} GB)", gb(total));
+        let hist: Vec<String> = report
+            .code_counts
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("code_counts={}", hist.join(","));
+        if !report.unmatched_records.is_empty() {
+            eprintln!(
+                "warning: {} unmatched FITQ records skipped: {}",
+                report.unmatched_records.len(),
+                report.unmatched_records.join(", ")
+            );
+        }
+        return;
+    }
+    if hf_dir.is_some() {
+        eprintln!("--hf-dir requires --dense");
+        usage();
     }
     let base_path = base_path.unwrap_or_else(|| usage());
     let fitq_dir = fitq_dir.unwrap_or_else(|| usage());

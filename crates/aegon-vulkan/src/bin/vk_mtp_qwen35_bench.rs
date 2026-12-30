@@ -174,6 +174,7 @@ fn build_synth_lm_chunks(vk: &VkContext, vocab: usize, h: usize) -> Vec<MixedLmH
                 cols: h as u32,
                 kind: MatKind::Q4G32,
                 had_log2: 0,
+                ..Default::default()
             },
             row_start: row_start as u32,
         });

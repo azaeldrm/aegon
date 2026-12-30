@@ -2001,8 +2001,9 @@ static int test_hmx_fused_swiglu_mlp(void) {
         printf("FUSED_SWIGLU_PLAN %-14s (%ux%u B=128): single_chunk=%u k_chunk=%u s_gu=%u s_dn=%u\n",
             plan_cases[ci].name, plan_cases[ci].hs, plan_cases[ci].inter, sc, kc, s_gu, s_dn);
     }
-    if (hmx_mat_eligible(MAT_DTYPE_Q4_G32, 0u, 4096u, 12800u, 96u)) {
-        fprintf(stderr, "FAIL: Granite-4.2-8B cols=12800 must be rejected while HMX_MAX_COLS=12288\n");
+    if (hmx_mat_eligible(MAT_DTYPE_Q4_G32, 0u, 4096u, HMX_MAX_COLS + 256u, 96u)) {
+        fprintf(stderr, "FAIL: cols=%u must be rejected while HMX_MAX_COLS=%u\n",
+            HMX_MAX_COLS + 256u, HMX_MAX_COLS);
         return 102;
     }
 
@@ -2266,7 +2267,7 @@ static int test_hmx_q3_expand_gemm_and_fused_mlp(void) {
         || hmx_mat_eligible(MAT_DTYPE_Q3_G32, 0u, 256u, 256u, 32u)
         || hmx_mat_eligible(MAT_DTYPE_Q3_G32, 1u, 256u, 512u, 32u)
         || hmx_mat_eligible(MAT_DTYPE_Q3_G32, 0u, 256u, 512u, 15u)
-        || hmx_mat_eligible(MAT_DTYPE_Q3_G32, 0u, 4096u, 12800u, 96u)
+        || hmx_mat_eligible(MAT_DTYPE_Q3_G32, 0u, 4096u, HMX_MAX_COLS + 512u, 96u)
         || !hmx_mat_eligible(MAT_DTYPE_Q4_G32, 0u, 256u, 256u, 16u)
         || hmx_mat_eligible(99u, 0u, 256u, 512u, 32u)) {
         fprintf(stderr, "FAIL: hmx_mat_eligible checks failed\n");

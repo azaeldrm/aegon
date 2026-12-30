@@ -221,6 +221,7 @@ impl Qwen4MoeVulkanSession {
                     }
                 }
                 MatKind::Q4G32 => unreachable!(),
+                MatKind::Fitq => return Err("FITQ matrix not supported in qwen4_moe_vk trunk".into()),
             };
         }
         if Self::use_q4_dp4a(vk, b_u, exact_fp32) {

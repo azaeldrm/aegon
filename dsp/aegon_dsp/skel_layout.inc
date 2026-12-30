@@ -175,12 +175,16 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_ATTN_PREP_QUANT         127u
 #define JOB_KIND_FITQ_EXPERTS            128u
 #define JOB_KIND_FITQ_EXPERTS_BATCH      129u
+#define JOB_KIND_FITQ_DENSE_GEMV         130u
+#define JOB_KIND_FITQ_DENSE_FWHT_OUT     131u
+#define JOB_KIND_HMX_FITQ_PACK_ACT       132u
 
 #define MAT_DTYPE_Q4_G32 0u
 #define MAT_DTYPE_Q3_G32 1u
 #define MAT_DTYPE_Q2_G32 2u
 #define MAT_DTYPE_Q2_G64 3u
 #define MAT_DTYPE_Q8_G32 4u
+#define MAT_DTYPE_FITQ   5u
 
 #define QMASK_Q4        (1u << 0)
 #define QMASK_Q3        (1u << 1)
@@ -195,6 +199,7 @@ static inline uint32_t mat_is_striped(uint32_t mat_dtypes, uint32_t slot) {
     return (mat_dtypes >> (MAT_STRIPE_BIT_BASE + slot)) & 1u;
 }
 static inline uint32_t qmask_for_mat(uint32_t dtype, uint32_t striped) {
+    if (dtype == MAT_DTYPE_FITQ) return 0u;
     if (striped) {
         if (dtype == MAT_DTYPE_Q4_G32) return QMASK_Q4_STRIPE;
         if (dtype == MAT_DTYPE_Q3_G32) return QMASK_Q3_STRIPE;

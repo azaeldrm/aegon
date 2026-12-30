@@ -744,3 +744,252 @@ fn write_matrix_as_q4_soa_zeros_alignment_padding_gaps() {
     assert!(dst[rows * q_stride..sc_off].iter().all(|&b| b == 0));
     assert!(dst[sc_off + rows * s_stride..expected].iter().all(|&b| b == 0));
 }
+
+#[test]
+fn aegon_fitq_matrix_weight_source_roundtrip() {
+    use crate::fitq::{
+        FITQ_PLAIN8_CODE_ID, FitqMatrixPackInput, fitq_code_by_name, pack_fitq_matrix_record,
+    };
+
+    let rows = 32usize;
+    let cols = 64usize;
+    let spec = fitq_code_by_name("fq2").unwrap();
+    let streams = vec![0x01u8; (rows / 16) * (cols / 16) * spec.words_per_tile * 4];
+    let s_row: Vec<f32> = (0..rows).map(|r| 0.01 * (r as f32 + 1.0)).collect();
+    let in_signs = vec![0x1234_5678u32; cols.div_ceil(32)];
+    let out_signs = vec![0x8765_4321u32; rows.div_ceil(32)];
+    let (blob_fq2, hdr_fq2) = pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id: spec.id,
+            rot_in: 64,
+            rot_out: 32,
+            unit: spec.default_unit,
+            streams_or_u8: &streams,
+            s_row: &s_row,
+            out_signs_words: Some(&out_signs),
+            in_signs_words: Some(&in_signs),
+        },
+    )
+    .unwrap();
+    let (blob_p8, hdr_p8) = pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id: FITQ_PLAIN8_CODE_ID,
+            rot_in: 1,
+            rot_out: 1,
+            unit: 1.0,
+            streams_or_u8: &vec![128u8; rows * cols],
+            s_row: &s_row,
+            out_signs_words: None,
+            in_signs_words: None,
+        },
+    )
+    .unwrap();
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_fitq_matrix_ws_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::GqaDense, b"{}", b"").unwrap();
+        wr.add_tensor_with_flags(
+            "blk.0.attn_q.weight",
+            DType::Fitq,
+            &[rows as u64, cols as u64],
+            0,
+            &blob_fq2,
+        )
+        .unwrap();
+        wr.add_tensor_with_flags(
+            "blk.0.ffn_down.weight",
+            DType::Fitq,
+            &[rows as u64, cols as u64],
+            0,
+            &blob_p8,
+        )
+        .unwrap();
+        wr.finish().unwrap();
+    }
+
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert!(ws.is_fitq("blk.0.attn_q.weight"));
+    assert!(ws.is_fitq("blk.0.ffn_down.weight"));
+    assert!(!ws.is_fitq("missing"));
+    assert_eq!(ws.matrix_shape("blk.0.attn_q.weight").unwrap(), (rows, cols));
+    assert_eq!(ws.fitq_matrix_size_bytes("blk.0.attn_q.weight").unwrap(), blob_fq2.len());
+    let (got_bytes, got_hdr) = ws.fitq_matrix_bytes("blk.0.attn_q.weight").unwrap();
+    assert_eq!(got_bytes, blob_fq2.as_slice());
+    assert_eq!(got_hdr, hdr_fq2);
+    let (got_p8, got_p8_hdr) = ws.fitq_matrix_bytes("blk.0.ffn_down.weight").unwrap();
+    assert_eq!(got_p8, blob_p8.as_slice());
+    assert_eq!(got_p8_hdr, hdr_p8);
+
+    assert!(matches!(
+        ws.matrix("blk.0.attn_q.weight").unwrap(),
+        TensorView::AegonFitq { rows: 32, cols: 64, .. }
+    ));
+    let mut row_buf = vec![0.0f32; cols];
+    assert!(ws.lookup_row_f32("blk.0.attn_q.weight", 0, &mut row_buf).is_err());
+    assert!(ws.read_matrix_row_f32("blk.0.attn_q.weight", 0, &mut row_buf).is_err());
+    let mut q4_dst = vec![0u8; q4_g32_total_bytes(rows, cols)];
+    assert!(ws.write_matrix_rows_as_q4_soa("blk.0.attn_q.weight", 0, rows, &mut q4_dst).is_err());
+}
+
+#[test]
+fn weight_source_rejects_malformed_fitq_matrix_at_load() {
+    use crate::fitq::{FitqMatrixPackInput, fitq_code_by_name, pack_fitq_matrix_record};
+
+    let rows = 48usize;
+    let cols = 48usize;
+    let spec = fitq_code_by_name("fq2").unwrap();
+    let streams = vec![0u8; (rows / 16) * (cols / 16) * spec.words_per_tile * 4];
+    let s_row = vec![0.02f32; rows];
+    let signs = vec![0x0000_FFFFu32, 0x0000_FFFFu32];
+    let (good, hdr) = pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id: spec.id,
+            rot_in: 16,
+            rot_out: 16,
+            unit: spec.default_unit,
+            streams_or_u8: &streams,
+            s_row: &s_row,
+            out_signs_words: Some(&signs),
+            in_signs_words: Some(&signs),
+        },
+    )
+    .unwrap();
+
+    let set_word = |buf: &mut [u8], idx: usize, val: u32| {
+        buf[idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    let mut bad_srow_nan = good.clone();
+    set_word(&mut bad_srow_nan, hdr.srow_off_w as usize, f32::NAN.to_bits());
+    let mut bad_srow_sub = good.clone();
+    set_word(&mut bad_srow_sub, hdr.srow_off_w as usize + 1, 1e-40f32.to_bits());
+    let mut bad_sign_tail = good.clone();
+    set_word(&mut bad_sign_tail, hdr.in_signs_off_w as usize + 1, 0x0001_0000u32);
+    let mut bad_overlap = good.clone();
+    set_word(&mut bad_overlap, 9, hdr.streams_off_w);
+    let mut bad_magic = good.clone();
+    set_word(&mut bad_magic, 0, 0xDEAD_BEEFu32);
+    let bad_trunc = good[..good.len() - 128].to_vec();
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_fitq_bad_ws_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::GqaDense, b"{}", b"").unwrap();
+        for (name, blob) in [
+            ("blk.0.bad_nan.weight", &bad_srow_nan),
+            ("blk.0.bad_sub.weight", &bad_srow_sub),
+            ("blk.0.bad_sign.weight", &bad_sign_tail),
+            ("blk.0.bad_overlap.weight", &bad_overlap),
+            ("blk.0.bad_magic.weight", &bad_magic),
+            ("blk.0.bad_trunc.weight", &bad_trunc),
+        ] {
+            wr.add_tensor_with_flags(name, DType::Fitq, &[rows as u64, cols as u64], 0, blob)
+                .unwrap();
+        }
+        wr.finish().unwrap();
+    }
+
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    for name in [
+        "blk.0.bad_nan.weight",
+        "blk.0.bad_sub.weight",
+        "blk.0.bad_sign.weight",
+        "blk.0.bad_overlap.weight",
+        "blk.0.bad_magic.weight",
+        "blk.0.bad_trunc.weight",
+    ] {
+        assert!(ws.fitq_matrix_bytes(name).is_err(), "{name} should fail fitq_matrix_bytes");
+        assert!(ws.matrix(name).is_err(), "{name} should fail matrix()");
+    }
+    for name in [
+        "blk.0.bad_overlap.weight",
+        "blk.0.bad_magic.weight",
+        "blk.0.bad_trunc.weight",
+    ] {
+        assert!(
+            ws.fitq_matrix_size_bytes(name).is_err(),
+            "{name} should fail fitq_matrix_size_bytes"
+        );
+    }
+}
+
+#[test]
+fn weight_source_fitq_size_and_load_are_fast_on_large_matrix() {
+    use crate::fitq::{FitqMatrixPackInput, fitq_code_by_name, pack_fitq_matrix_record};
+    use std::time::Instant;
+
+    let rows = 4096usize;
+    let cols = 4096usize;
+    let spec = fitq_code_by_name("fq2p5").unwrap();
+    let streams = vec![0xA5u8; (rows / 16) * (cols / 16) * spec.words_per_tile * 4];
+    let s_row = vec![0.025f32; rows];
+    let signs = vec![0x55AA_55AAu32; cols / 32];
+    let (blob, hdr) = pack_fitq_matrix_record(
+        rows,
+        cols,
+        &FitqMatrixPackInput {
+            code_id: spec.id,
+            rot_in: 128,
+            rot_out: 1,
+            unit: spec.default_unit,
+            streams_or_u8: &streams,
+            s_row: &s_row,
+            out_signs_words: None,
+            in_signs_words: Some(&signs),
+        },
+    )
+    .unwrap();
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_fitq_fast_ws_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::GqaDense, b"{}", b"").unwrap();
+        wr.add_tensor_with_flags(
+            "blk.0.attn_q.weight",
+            DType::Fitq,
+            &[rows as u64, cols as u64],
+            0,
+            &blob,
+        )
+        .unwrap();
+        wr.finish().unwrap();
+    }
+
+    let ws = WeightSource::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let t0 = Instant::now();
+    for _ in 0..32 {
+        assert_eq!(ws.fitq_matrix_size_bytes("blk.0.attn_q.weight").unwrap(), blob.len());
+    }
+    let size_ms = t0.elapsed().as_millis();
+    assert!(
+        size_ms < 250,
+        "32x fitq_matrix_size_bytes on 4096x4096 took {size_ms}ms (expected O(1) header check)"
+    );
+
+    let t1 = Instant::now();
+    let (got, got_hdr) = ws.fitq_matrix_bytes("blk.0.attn_q.weight").unwrap();
+    let load_ms = t1.elapsed().as_millis();
+    assert_eq!(got.len(), blob.len());
+    assert_eq!(got_hdr, hdr);
+    assert!(
+        load_ms < 250,
+        "fitq_matrix_bytes on 4096x4096 took {load_ms}ms (expected O(rows) check without tile decode)"
+    );
+}

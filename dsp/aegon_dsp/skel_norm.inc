@@ -263,6 +263,50 @@ static void run_norm_fuse_batch_slice(uint32_t tid) {
                     vg64[(g16 << 2) + 3u] = g64_3;
                 }
             }
+            for (uint32_t g_base = n_g16 << 4; g_base + 8u <= nv; g_base += 8u) {
+                HVX_Vector acc_lo = v_zero, acc_hi = v_zero;
+                for (uint32_t q4 = 0u; q4 < 8u; q4 += 4u) {
+                    HVX_Vector v[4];
+                    for (uint32_t j = 0u; j < 4u; j++) {
+                        uint32_t g = g_base + q4 + j;
+                        HVX_Vector yn;
+                        if (nj->pre_nw) {
+                            HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hv[g], v_inv));
+                            HVX_Vector wi = pre_al ? ((const HVX_Vector *)nj->pre_nw)[g] : hvx_load_unaligned(nj->pre_nw + (g << 5));
+                            yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wi));
+                            if (nout) nout[g] = yn;
+                        } else {
+                            yn = hv[g];
+                        }
+                        v[j] = yn;
+                    }
+                    hvx_fwht_apply4(&v[0], &v[1], &v[2], &v[3], had_log2);
+                    for (uint32_t j = 0u; j < 4u; j++) {
+                        uint32_t g = g_base + q4 + j;
+                        if (need_q4a) {
+                            float scale;
+                            int32_t s;
+                            HVX_Vector vb = hvx_quant_group32_core(v[j], &scale, &s);
+                            g_xb_sc[t][g] = f32_to_f16_bits(scale);
+                            g_xb_sum[t][g] = s << 3;
+                            acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
+                            acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
+                        }
+                    }
+                }
+                if (need_q4) {
+                    uint32_t g8 = g_base >> 3;
+                    vq4[(g8 << 1) + 0u] = acc_lo;
+                    vq4[(g8 << 1) + 1u] = acc_hi;
+                }
+            }
+            if (nj->pre_nw && nout) {
+                for (uint32_t g = nv & ~7u; g < nv; g++) {
+                    HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hv[g], v_inv));
+                    HVX_Vector wi = pre_al ? ((const HVX_Vector *)nj->pre_nw)[g] : hvx_load_unaligned(nj->pre_nw + (g << 5));
+                    nout[g] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wi));
+                }
+            }
             for (uint32_t pg = nv; pg < pad_groups; pg++) {
                 if (need_q4a) { g_xb_sc[t][pg] = 0; g_xb_sum[t][pg] = 0; }
                 if (need_q3a) {
@@ -777,6 +821,80 @@ static void run_norm_res_quant_slice(uint32_t tid) {
             }
         }
         if (tid == 0) {
+            for (uint32_t g_base = n_g16 << 4; g_base + 8u <= n_groups; g_base += 8u) {
+                HVX_Vector acc_lo = v_zero, acc_hi = v_zero;
+                for (uint32_t q4 = 0u; q4 < 8u; q4 += 4u) {
+                    HVX_Vector v[4];
+                    for (uint32_t j = 0u; j < 4u; j++) {
+                        uint32_t g = g_base + q4 + j;
+                        HVX_Vector yn;
+                        if (nj->pre_nw) {
+                            HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hv[g], v_inv));
+                            HVX_Vector wi = pre_al ? ((const HVX_Vector *)nj->pre_nw)[g] : hvx_load_unaligned(nj->pre_nw + (g << 5));
+                            yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wi));
+                            if (nout) nout[g] = yn;
+                        } else if (av && nj->post_nw) {
+                            HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(av[g], v_inv));
+                            HVX_Vector wi = post_al ? ((const HVX_Vector *)nj->post_nw)[g] : hvx_load_unaligned(nj->post_nw + (g << 5));
+                            HVX_Vector nrm = Q6_Vqf32_vmpy_VsfVsf(xi, wi);
+                            yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(nrm, hv[g]));
+                            if (do_lsc) yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(yn, v_lsc));
+                            hv[g] = yn;
+                        } else {
+                            yn = hv[g];
+                            if (av) yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(yn, av[g]));
+                            if (do_lsc) yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(yn, v_lsc));
+                            if (av || do_lsc) hv[g] = yn;
+                        }
+                        v[j] = yn;
+                    }
+                    hvx_fwht_apply4(&v[0], &v[1], &v[2], &v[3], had_log2);
+                    for (uint32_t j = 0u; j < 4u; j++) {
+                        uint32_t g = g_base + q4 + j;
+                        if (need_q4a) {
+                            float scale;
+                            int32_t s;
+                            HVX_Vector vb = hvx_quant_group32_core(v[j], &scale, &s);
+                            uint16_t sc_hf = f32_to_f16_bits(scale);
+                            if (need_q4) {
+                                g_ctx.x_sc_f32[g] = scale;
+                                g_ctx.x_sc_hf[g] = sc_hf;
+                                g_ctx.x_sum_x8[g] = s << 3;
+                            }
+                            if (need_q4_st) {
+                                g_xb_sc[0][g] = sc_hf;
+                                g_xb_sum[0][g] = s << 3;
+                            }
+                            acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
+                            acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
+                        }
+                    }
+                }
+                if (need_q4) {
+                    uint32_t g8 = g_base >> 3;
+                    vlo_dst[g8] = acc_lo;
+                    vhi_dst[g8] = acc_hi;
+                }
+            }
+            for (uint32_t g = n_groups & ~7u; g < n_groups; g++) {
+                if (nj->pre_nw) {
+                    HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hv[g], v_inv));
+                    HVX_Vector wi = pre_al ? ((const HVX_Vector *)nj->pre_nw)[g] : hvx_load_unaligned(nj->pre_nw + (g << 5));
+                    if (nout) nout[g] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xi, wi));
+                } else if (av && nj->post_nw) {
+                    HVX_Vector xi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(av[g], v_inv));
+                    HVX_Vector wi = post_al ? ((const HVX_Vector *)nj->post_nw)[g] : hvx_load_unaligned(nj->post_nw + (g << 5));
+                    HVX_Vector nrm = Q6_Vqf32_vmpy_VsfVsf(xi, wi);
+                    HVX_Vector yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(nrm, hv[g]));
+                    if (do_lsc) yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(yn, v_lsc));
+                    hv[g] = yn;
+                } else {
+                    HVX_Vector yn = hv[g];
+                    if (av) yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(yn, av[g]));
+                    if (do_lsc) yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(yn, v_lsc));
+                    if (av || do_lsc) hv[g] = yn;
+                }
+            }
             uint32_t pad_end = (n_groups + 63u) & ~63u;
             for (uint32_t g = n_groups; g < pad_end; g++) {
                 if (need_q4) { g_ctx.x_sc_f32[g] = 0.0f; g_ctx.x_sc_hf[g] = 0; g_ctx.x_sum_x8[g] = 0; }

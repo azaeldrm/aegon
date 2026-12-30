@@ -853,6 +853,41 @@ impl VkContext {
             op = "dory2_bf16_gemm";
             r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
             push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if p == self.p_fitq_fwht.pipeline && cast_push(std::mem::size_of::<FitqFwhtPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const FitqFwhtPush) };
+            op = "fitq_fwht";
+            let span = pc.batch as u64 * pc.vec_len as u64 * 4;
+            if pc.idx_off == u32::MAX {
+                r.push(b_rec(bufs[0], pc.x_f32_off as u64 * 4, span, None));
+            } else {
+                r.push(b_rec(bufs[3], pc.idx_off as u64 * 4, pc.batch as u64 * 4, None));
+            }
+            if pc.block_size > 1 && (pc.mode == 1 || pc.mode == 2) {
+                r.push(b_rec(
+                    bufs[2],
+                    pc.signs_word_off as u64 * 4,
+                    pc.vec_len.div_ceil(32) as u64 * 4,
+                    None,
+                ));
+            }
+            w.push(b_rec(bufs[1], pc.y_f32_off as u64 * 4, span, None));
+        } else if (p == self.p_fitq_gemm.pipeline || p == self.p_fitq_dense_gemm.pipeline)
+            && cast_push(std::mem::size_of::<FitqGemmPush>())
+        {
+            const FITQ_W_TAB: [u64; 15] = [4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48];
+            let pc = unsafe { &*(bytes.as_ptr() as *const FitqGemmPush) };
+            op = "fitq_gemm";
+            let streams_bytes = if pc.code_id == 15 {
+                pc.rows as u64 * (pc.cols as u64 >> 2) * 4
+            } else if (pc.code_id as usize) < FITQ_W_TAB.len() {
+                (pc.rows as u64 >> 4) * (pc.cols as u64 >> 4) * FITQ_W_TAB[pc.code_id as usize] * 4
+            } else {
+                0
+            };
+            r.push(b_rec(bufs[0], pc.streams_word_off as u64 * 4, streams_bytes, None));
+            r.push(b_rec(bufs[0], pc.srow_word_off as u64 * 4, pc.rows as u64 * 4, None));
+            push_y_rows(&mut r, bufs[1], pc.x_f32_off, pc.cols, pc.batch, pc.x_row_stride);
+            push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
         } else {
             return;
         }

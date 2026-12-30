@@ -1,5 +1,54 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_dense_proj_batch(
+    vk: &VkContext,
+    slab: &VkBuf,
+    mat: &MatSlice,
+    act_buf: &VkBuf,
+    q_buf: &VkBuf,
+    m_buf: &VkBuf,
+    x_raw_off: u32,
+    x_off: u32,
+    rot_off: u32,
+    y_off: u32,
+    batch: u32,
+    rot_barrier_after: bool,
+) -> Result<(), String> {
+    if mat.kind == MatKind::Fitq {
+        vk.dispatch_fitq_mat(
+            slab,
+            mat,
+            act_buf,
+            act_buf,
+            act_buf,
+            x_raw_off,
+            rot_off,
+            y_off,
+            batch,
+            mat.rows,
+        )?;
+        if rot_barrier_after && mat.fitq.rot_in > 1 {
+            vk.barrier();
+        }
+        Ok(())
+    } else {
+        vk.dispatch_mat_gemm(
+            slab,
+            mat,
+            None,
+            act_buf,
+            q_buf,
+            m_buf,
+            act_buf,
+            x_off,
+            y_off,
+            batch,
+            mat.rows,
+        )
+    }
+}
+
 impl Qwen35VulkanSession {
     pub fn prefill_spans_with_aux(
         &mut self,
@@ -298,8 +347,34 @@ impl Qwen35VulkanSession {
                         } => {
                             let state_buf = self.state_buf.as_ref().expect("DeltaNet layer requires state_buf");
                             let in_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, qkv.had_log2, &[qkv, gate])?;
-                            vk.dispatch_mat_gemm(attn_slab, qkv, None, &batch_act, &batch_q, &batch_m, &batch_act, in_x, b_qkv, b_u, qkv.rows)?;
-                            vk.dispatch_mat_gemm(attn_slab, gate, None, &batch_act, &batch_q, &batch_m, &batch_act, in_x, b_z, b_u, gate.rows)?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                attn_slab,
+                                qkv,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_norm,
+                                in_x,
+                                b_rot,
+                                b_qkv,
+                                b_u,
+                                gate.kind == MatKind::Fitq && gate.fitq.rot_in > 1,
+                            )?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                attn_slab,
+                                gate,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_norm,
+                                in_x,
+                                b_rot,
+                                b_z,
+                                b_u,
+                                false,
+                            )?;
                             vk.dispatch(
                                 &vk.p_f32_gemv,
                                 &[attn_slab, &batch_act, &batch_act],
@@ -369,7 +444,20 @@ impl Qwen35VulkanSession {
                             vk.barrier();
 
                             let out_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_attn, b_rot, ssm_out.cols, b_u, ssm_out.had_log2, &[ssm_out])?;
-                            vk.dispatch_mat_gemm(attn_slab, ssm_out, None, &batch_act, &batch_q, &batch_m, &batch_act, out_x, b_o, b_u, ssm_out.rows)?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                attn_slab,
+                                ssm_out,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_attn,
+                                out_x,
+                                b_rot,
+                                b_o,
+                                b_u,
+                                false,
+                            )?;
                             vk.barrier();
                         }
                         VkLayerSpec::FullAttn {
@@ -380,9 +468,49 @@ impl Qwen35VulkanSession {
                             let gate_off = if cfg.gated_attention { b_z } else { u32::MAX };
                             let n_heads_u = cfg.num_attention_heads as u32;
                             let in_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, q.had_log2, &[q, k, v])?;
-                            vk.dispatch_mat_gemm(attn_slab, q, None, &batch_act, &batch_q, &batch_m, &batch_act, in_x, b_qkv, b_u, q.rows)?;
-                            vk.dispatch_mat_gemm(attn_slab, k, None, &batch_act, &batch_q, &batch_m, &batch_act, in_x, b_k, b_u, k.rows)?;
-                            vk.dispatch_mat_gemm(attn_slab, v, None, &batch_act, &batch_q, &batch_m, &batch_act, in_x, b_v, b_u, v.rows)?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                attn_slab,
+                                q,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_norm,
+                                in_x,
+                                b_rot,
+                                b_qkv,
+                                b_u,
+                                (k.kind == MatKind::Fitq && k.fitq.rot_in > 1)
+                                    || (v.kind == MatKind::Fitq && v.fitq.rot_in > 1),
+                            )?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                attn_slab,
+                                k,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_norm,
+                                in_x,
+                                b_rot,
+                                b_k,
+                                b_u,
+                                v.kind == MatKind::Fitq && v.fitq.rot_in > 1,
+                            )?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                attn_slab,
+                                v,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_norm,
+                                in_x,
+                                b_rot,
+                                b_v,
+                                b_u,
+                                false,
+                            )?;
                             if *head_gate_vec4 != u32::MAX {
                                 vk.dispatch(
                                     &vk.p_f32_gemv,
@@ -475,13 +603,39 @@ impl Qwen35VulkanSession {
                             }
 
                             let o_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_attn, b_rot, o.cols, b_u, o.had_log2, &[o])?;
-                            vk.dispatch_mat_gemm(attn_slab, o, None, &batch_act, &batch_q, &batch_m, &batch_act, o_x, b_o, b_u, o.rows)?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                attn_slab,
+                                o,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_attn,
+                                o_x,
+                                b_rot,
+                                b_o,
+                                b_u,
+                                false,
+                            )?;
                             vk.barrier();
                         }
                         VkLayerSpec::ShortConv { in_proj, out_proj, conv_w_f32, kernel, state_conv_f32 } => {
                             let state_buf = self.state_buf.as_ref().expect("ShortConv layer requires state_buf");
                             let in_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, in_proj.had_log2, &[in_proj])?;
-                            vk.dispatch_mat_gemm(attn_slab, in_proj, None, &batch_act, &batch_q, &batch_m, &batch_act, in_x, b_qkv, b_u, in_proj.rows)?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                attn_slab,
+                                in_proj,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_norm,
+                                in_x,
+                                b_rot,
+                                b_qkv,
+                                b_u,
+                                false,
+                            )?;
                             vk.barrier();
 
                             vk.dispatch(
@@ -503,7 +657,20 @@ impl Qwen35VulkanSession {
                             vk.barrier();
 
                             let out_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_attn, b_rot, out_proj.cols, b_u, out_proj.had_log2, &[out_proj])?;
-                            vk.dispatch_mat_gemm(attn_slab, out_proj, None, &batch_act, &batch_q, &batch_m, &batch_act, out_x, b_o, b_u, out_proj.rows)?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                attn_slab,
+                                out_proj,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_attn,
+                                out_x,
+                                b_rot,
+                                b_o,
+                                b_u,
+                                false,
+                            )?;
                             vk.barrier();
                         }
                     }
@@ -532,8 +699,34 @@ impl Qwen35VulkanSession {
                             let ffn_down_slab = &m.slabs[*down_slab_idx];
                             let mlp_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, gate.had_log2, &[gate, up])?;
 
-                            vk.dispatch_mat_gemm(ffn_gu_slab, gate, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, b_gate, b_u, gate.rows)?;
-                            vk.dispatch_mat_gemm(ffn_gu_slab, up, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, b_up, b_u, up.rows)?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                ffn_gu_slab,
+                                gate,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_norm,
+                                mlp_x,
+                                b_rot,
+                                b_gate,
+                                b_u,
+                                up.kind == MatKind::Fitq && up.fitq.rot_in > 1,
+                            )?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                ffn_gu_slab,
+                                up,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_norm,
+                                mlp_x,
+                                b_rot,
+                                b_up,
+                                b_u,
+                                false,
+                            )?;
                             vk.barrier();
 
                             vk.dispatch(
@@ -545,7 +738,20 @@ impl Qwen35VulkanSession {
                             vk.barrier();
                             let down_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_act, b_rot, inter_u, b_u, down.had_log2, &[down])?;
 
-                            vk.dispatch_mat_gemm(ffn_down_slab, down, None, &batch_act, &batch_q, &batch_m, &batch_act, down_x, b_o, b_u, down.rows)?;
+                            dispatch_dense_proj_batch(
+                                vk,
+                                ffn_down_slab,
+                                down,
+                                &batch_act,
+                                &batch_q,
+                                &batch_m,
+                                b_act,
+                                down_x,
+                                b_rot,
+                                b_o,
+                                b_u,
+                                false,
+                            )?;
                             vk.barrier();
                         }
                         VkFfnSpec::Moe {
@@ -580,8 +786,34 @@ impl Qwen35VulkanSession {
                                 let sh_in = vk.prepare_batch_input(
                                     &batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, sh.gate.had_log2, &[&sh.gate, &sh.up],
                                 )?;
-                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.gate, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_gate, b_u, sh.gate.rows)?;
-                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.up, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_up, b_u, sh.up.rows)?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.gu_slab_idx],
+                                    &sh.gate,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_norm,
+                                    sh_in,
+                                    b_rot,
+                                    b_gate,
+                                    b_u,
+                                    sh.up.kind == MatKind::Fitq && sh.up.fitq.rot_in > 1,
+                                )?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.gu_slab_idx],
+                                    &sh.up,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_norm,
+                                    sh_in,
+                                    b_rot,
+                                    b_up,
+                                    b_u,
+                                    false,
+                                )?;
                             }
                             vk.dispatch(
                                 &vk.p_f32_gemv,
@@ -640,7 +872,20 @@ impl Qwen35VulkanSession {
                                 let sh_down_x = vk.prepare_batch_input(
                                     &batch_act, &batch_q, &batch_m, b_act, b_rot, sh.down.cols, b_u, sh.down.had_log2, &[&sh.down],
                                 )?;
-                                vk.dispatch_mat_gemm(&m.slabs[sh.down_slab_idx], &sh.down, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_down_x, b_o, b_u, sh.down.rows)?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.down_slab_idx],
+                                    &sh.down,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_act,
+                                    sh_down_x,
+                                    b_rot,
+                                    b_o,
+                                    b_u,
+                                    false,
+                                )?;
                             }
                             vk.barrier();
 
@@ -764,8 +1009,34 @@ impl Qwen35VulkanSession {
                                 let sh_in = vk.prepare_batch_input(
                                     &batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, sh.gate.had_log2, &[&sh.gate, &sh.up],
                                 )?;
-                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.gate, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_gate, b_u, sh.gate.rows)?;
-                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.up, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_up, b_u, sh.up.rows)?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.gu_slab_idx],
+                                    &sh.gate,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_norm,
+                                    sh_in,
+                                    b_rot,
+                                    b_gate,
+                                    b_u,
+                                    sh.up.kind == MatKind::Fitq && sh.up.fitq.rot_in > 1,
+                                )?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.gu_slab_idx],
+                                    &sh.up,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_norm,
+                                    sh_in,
+                                    b_rot,
+                                    b_up,
+                                    b_u,
+                                    false,
+                                )?;
                             }
                             vk.dispatch(
                                 &vk.p_f32_gemv,
@@ -824,7 +1095,20 @@ impl Qwen35VulkanSession {
                                 let sh_down_x = vk.prepare_batch_input(
                                     &batch_act, &batch_q, &batch_m, b_act, b_rot, sh.down.cols, b_u, sh.down.had_log2, &[&sh.down],
                                 )?;
-                                vk.dispatch_mat_gemm(&m.slabs[sh.down_slab_idx], &sh.down, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_down_x, b_o, b_u, sh.down.rows)?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.down_slab_idx],
+                                    &sh.down,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_act,
+                                    sh_down_x,
+                                    b_rot,
+                                    b_o,
+                                    b_u,
+                                    false,
+                                )?;
                             }
                             vk.barrier();
 
@@ -878,8 +1162,34 @@ impl Qwen35VulkanSession {
                                 let sh_in = vk.prepare_batch_input(
                                     &batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, sh.gate.had_log2, &[&sh.gate, &sh.up],
                                 )?;
-                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.gate, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_gate, b_u, sh.gate.rows)?;
-                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.up, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_up, b_u, sh.up.rows)?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.gu_slab_idx],
+                                    &sh.gate,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_norm,
+                                    sh_in,
+                                    b_rot,
+                                    b_gate,
+                                    b_u,
+                                    sh.up.kind == MatKind::Fitq && sh.up.fitq.rot_in > 1,
+                                )?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.gu_slab_idx],
+                                    &sh.up,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_norm,
+                                    sh_in,
+                                    b_rot,
+                                    b_up,
+                                    b_u,
+                                    false,
+                                )?;
                             }
                             vk.dispatch(
                                 &vk.p_f32_gemv,
@@ -925,7 +1235,20 @@ impl Qwen35VulkanSession {
                                 let sh_down_x = vk.prepare_batch_input(
                                     &batch_act, &batch_q, &batch_m, b_act, b_rot, sh.down.cols, b_u, sh.down.had_log2, &[&sh.down],
                                 )?;
-                                vk.dispatch_mat_gemm(&m.slabs[sh.down_slab_idx], &sh.down, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_down_x, b_o, b_u, sh.down.rows)?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.down_slab_idx],
+                                    &sh.down,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_act,
+                                    sh_down_x,
+                                    b_rot,
+                                    b_o,
+                                    b_u,
+                                    false,
+                                )?;
                                 vk.barrier();
                             }
 

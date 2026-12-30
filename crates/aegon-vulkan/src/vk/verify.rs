@@ -776,6 +776,7 @@ impl VkContext {
                 gy,
                 1,
             ),
+            MatKind::Fitq => Err("FITQ matrix requires dispatch_fitq_mat".into()),
         }
     }
 
@@ -871,6 +872,7 @@ impl VkContext {
                     gy,
                     1,
                 ),
+                MatKind::Fitq => Err("FITQ matrix requires dispatch_fitq_mat".into()),
             }
         } else {
             self.dispatch_mat_verify(slab, gate, None, x_buf, y_buf, x_vec4_off, y_f32_off, batch, y_row_stride, 1.0, 0, 0)?;

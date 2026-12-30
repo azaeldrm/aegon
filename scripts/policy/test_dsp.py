@@ -15,6 +15,9 @@ class Contracts(ContractsTest):
             ("dsp/aegon_dsp/skel_init.inc", "udma_desc_vtcm = g_udma_desc_ddr", "udma_desc_vtcm = base", "g_udma_desc_ddr"),
             ("dsp/aegon_dsp/skel_qwen4_moe.inc", "Q4T_LAYERS, Q4T_COUNT", "Q4T_LAYERS, Q4T_NEW, Q4T_COUNT", "Q4T_* timers"),
             ("crates/aegon-core/src/format.rs", "0 | 6 | 7 =>", "0 | 6 | 7 | 8 =>", "had_log2"),
+            ("crates/aegon-core/src/fitq/mod.rs", "FITQ_MATRIX_MAGIC: u32 = 0x4649_544D", "FITQ_MATRIX_MAGIC: u32 = 0x4649_544E", "FITQ_MATRIX_MAGIC is"),
+            ("dsp/aegon_dsp/fitq_hvx.inc", "sizeof(fitq_matrix_hdr_t) == 64u", "sizeof(fitq_matrix_hdr_t) == 68u", "fitq_matrix_hdr_t is 68"),
+            ("crates/aegon-core/src/fitq/mod.rs", "    pub rows: u32,\n    pub cols: u32,", "    pub cols: u32,\n    pub rows: u32,", "FitqMatrixHeader fields"),
         ))
 
     def test_engine_rules(self):

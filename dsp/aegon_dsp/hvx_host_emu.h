@@ -1069,6 +1069,10 @@ static inline HVX_Vector hvx_gelu_tanh(HVX_Vector x) {
     HVX_Vector two_u = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(inner, hvx_splat_f32(1.5957691216057308f)));
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, hvx_sigmoid_fast(two_u)));
 }
+
+static inline HVX_Vector aegon_vsf_from_vw(HVX_Vector w) { return Q6_Vsf_equals_Vw(w); }
+static inline HVX_Vector aegon_vsf_from_vw_s22(HVX_Vector w) { return Q6_Vsf_equals_Vw(w); }
+static inline HVX_Vector aegon_vw_from_vsf(HVX_Vector f) { return Q6_Vw_equals_Vsf(f); }
 #endif
 
 #endif

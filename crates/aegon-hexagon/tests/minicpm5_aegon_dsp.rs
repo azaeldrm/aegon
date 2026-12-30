@@ -568,8 +568,9 @@ struct Cq35LayerDesc {
     post_op_norm_off: u32,
     post_ffn_norm_off: u32,
     head_gate_f32_off: u32,
+    fitq_mask: u32,
 }
-const _: () = assert!(std::mem::size_of::<Cq35LayerDesc>() == 216);
+const _: () = assert!(std::mem::size_of::<Cq35LayerDesc>() == 220);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -599,7 +600,7 @@ struct Cq35SlabDesc {
     sw_kv_capacity: u32,
     layers: [Cq35LayerDesc; 16],
 }
-const _: () = assert!(std::mem::size_of::<Cq35SlabDesc>() == 92 + 16 * 216);
+const _: () = assert!(std::mem::size_of::<Cq35SlabDesc>() == 92 + 16 * 220);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

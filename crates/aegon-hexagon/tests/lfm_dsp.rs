@@ -99,8 +99,9 @@ struct TestQwen35LayerDesc {
     post_op_norm_off: u32,
     post_ffn_norm_off: u32,
     head_gate_f32_off: u32,
+    fitq_mask: u32,
 }
-const _: () = assert!(std::mem::size_of::<TestQwen35LayerDesc>() == 216);
+const _: () = assert!(std::mem::size_of::<TestQwen35LayerDesc>() == 220);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -130,7 +131,7 @@ struct TestQwen35SlabDesc {
     sw_kv_capacity: u32,
     layers: [TestQwen35LayerDesc; MAX_SLAB_LAYERS],
 }
-const _: () = assert!(std::mem::size_of::<TestQwen35SlabDesc>() == 92 + MAX_SLAB_LAYERS * 216);
+const _: () = assert!(std::mem::size_of::<TestQwen35SlabDesc>() == 92 + MAX_SLAB_LAYERS * 220);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

@@ -201,6 +201,7 @@ fn release_matrix_pages(weights: &WeightSource, name: &str) {
             | TensorView::AegonQ3Soa { bytes, .. }
             | TensorView::AegonQ2G32Soa { bytes, .. }
             | TensorView::AegonQ2G64Soa { bytes, .. }
+            | TensorView::AegonFitq { bytes, .. }
             | TensorView::Gguf { bytes, .. } => bytes,
         };
         madvise_dontneed_slice(bytes);

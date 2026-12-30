@@ -268,6 +268,7 @@ fn push_dspark_mat(
                 cols: loc.cols,
                 kind: MatKind::Q4G32,
                 had_log2: 0,
+                ..Default::default()
             }))
         }
         DSparkGpuQuant::Q8G32 => {

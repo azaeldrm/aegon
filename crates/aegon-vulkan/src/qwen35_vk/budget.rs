@@ -40,6 +40,7 @@ pub(super) fn release_matrix_pages(weights: &WeightSource, name: &str) {
             | TensorView::AegonQ3Soa { bytes, .. }
             | TensorView::AegonQ2G32Soa { bytes, .. }
             | TensorView::AegonQ2G64Soa { bytes, .. }
+            | TensorView::AegonFitq { bytes, .. }
             | TensorView::Gguf { bytes, .. } => bytes,
         };
         madvise_dontneed_slice(bytes);
@@ -85,7 +86,9 @@ pub(super) fn validate_moe_had(name: &str, had_log2: u32, cols: usize) -> Result
 }
 
 pub(super) fn packed_matrix_bytes(weights: &WeightSource, name: &str) -> Result<usize, String> {
-    let sz = if weights.is_q2_g64(name) {
+    let sz = if weights.is_fitq(name) {
+        weights.fitq_matrix_size_bytes(name)?
+    } else if weights.is_q2_g64(name) {
         weights.q2_g64_soa_size_bytes(name)?
     } else if weights.is_q2_g32(name) {
         weights.q2_g32_soa_size_bytes(name)?
@@ -105,7 +108,13 @@ pub(super) fn packed_f32_bytes(elems: usize) -> usize {
 pub(super) fn qwen35_layer_macs(cfg: &Qwen35Config, layer: &VkQwen35Layer, b: usize, pos0: usize) -> u64 {
     let b64 = b as u64;
     let hs = cfg.hidden_size as u64;
-    let mat = |m: &MatSlice| (m.rows as u64).saturating_mul(m.cols as u64).saturating_mul(b64);
+    let mat = |m: &MatSlice| {
+        let mult = if m.kind == MatKind::Fitq { 4u64 } else { 1u64 };
+        (m.rows as u64)
+            .saturating_mul(m.cols as u64)
+            .saturating_mul(b64)
+            .saturating_mul(mult)
+    };
     let op_macs = match &layer.spec {
         VkLayerSpec::DeltaNet { qkv, gate, ssm_out, .. } => {
             let n_vh = cfg.ssm_num_v_heads as u64;
@@ -390,4 +399,90 @@ pub fn plan_qwen35_vulkan_budget(
 
 pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
     Ok(plan_qwen35_vulkan_budget(weights, max_ctx)?.total_planned_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_cfg(hs: usize, inter: usize, n_heads: usize, n_kv: usize, hd: usize) -> Qwen35Config {
+        Qwen35Config {
+            vocab_size: 1024,
+            hidden_size: hs,
+            intermediate_size: inter,
+            num_hidden_layers: 1,
+            full_attention_interval: 1,
+            num_attention_heads: n_heads,
+            num_key_value_heads: n_kv,
+            head_dim: hd,
+            rotary_dim: hd,
+            mrope_sections: Qwen35Config::default_mrope_sections(hd),
+            rope_theta: 1e6,
+            rms_norm_eps: 1e-5,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            tie_word_embeddings: true,
+            eos_token_ids: vec![2],
+            qk_norm: false,
+            gated_attention: false,
+            attention_scale: Qwen35Config::default_attention_scale(hd),
+            moe: None,
+            conv_mix: None,
+        }
+    }
+
+    fn mk_layer(kind: MatKind) -> VkQwen35Layer {
+        let mk_mat = |rows: u32, cols: u32| MatSlice {
+            rows,
+            cols,
+            kind,
+            ..Default::default()
+        };
+        VkQwen35Layer {
+            attn_slab_idx: 0,
+            post_op_norm_slab_idx: 0,
+            post_attn_norm_slab_idx: 0,
+            post_ffn_norm_slab_idx: 0,
+            attn_norm_f32: 0,
+            post_op_norm_f32: u32::MAX,
+            post_attn_norm_f32: 0,
+            post_ffn_norm_f32: u32::MAX,
+            spec: VkLayerSpec::FullAttn {
+                q: mk_mat(512, 256),
+                k: mk_mat(128, 256),
+                v: mk_mat(128, 256),
+                o: mk_mat(256, 512),
+                q_norm_f32: u32::MAX,
+                k_norm_f32: u32::MAX,
+                head_gate_vec4: u32::MAX,
+                sliding_window: 0,
+                rotary_dim: 64,
+                rope_theta: 1e6,
+                kv_buf_idx: 0,
+            },
+            ffn: VkFfnSpec::Dense {
+                gu_slab_idx: 0,
+                down_slab_idx: 0,
+                gate: mk_mat(1024, 256),
+                up: mk_mat(1024, 256),
+                down: mk_mat(256, 1024),
+            },
+        }
+    }
+
+    #[test]
+    fn qwen35_layer_macs_weights_fitq_4x() {
+        let cfg = mk_cfg(256, 1024, 8, 2, 64);
+        let q4_layer = mk_layer(MatKind::Q4G32);
+        let fitq_layer = mk_layer(MatKind::Fitq);
+        let b = 64usize;
+        let pos0 = 16usize;
+        let attn_macs = 2u64 * (b as u64) * 8 * ((pos0 + b) as u64) * 64;
+        let raw_mat_macs = (512 * 256 + 128 * 256 + 128 * 256 + 256 * 512 + 1024 * 256 + 1024 * 256 + 256 * 1024) as u64 * b as u64;
+        assert_eq!(qwen35_layer_macs(&cfg, &q4_layer, b, pos0), raw_mat_macs + attn_macs);
+        assert_eq!(qwen35_layer_macs(&cfg, &fitq_layer, b, pos0), 4 * raw_mat_macs + attn_macs);
+    }
 }

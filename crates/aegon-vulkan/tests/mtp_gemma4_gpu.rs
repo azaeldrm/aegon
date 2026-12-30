@@ -750,6 +750,7 @@ fn target_embed_row_fetch_all_quant_formats_and_hadamard() {
                             cols: bh as u32,
                             kind,
                             had_log2,
+                            ..Default::default()
                         },
                     )
                 }
@@ -782,6 +783,7 @@ fn target_embed_row_fetch_all_quant_formats_and_hadamard() {
                             cols: bh as u32,
                             kind,
                             had_log2,
+                            ..Default::default()
                         },
                     )
                 }
@@ -812,6 +814,7 @@ fn target_embed_row_fetch_all_quant_formats_and_hadamard() {
                             cols: bh as u32,
                             kind,
                             had_log2,
+                            ..Default::default()
                         },
                     )
                 }
@@ -842,9 +845,11 @@ fn target_embed_row_fetch_all_quant_formats_and_hadamard() {
                             cols: bh as u32,
                             kind,
                             had_log2,
+                            ..Default::default()
                         },
                     )
                 }
+                MatKind::Fitq => unreachable!("FITQ matrix not tested in mtp_gemma4_gpu"),
             };
             let mut sb = SlabBuilder::new();
             sb.data = slab_bytes;
