@@ -19,7 +19,14 @@ impl Qwen4MoeVulkanSession {
         vk.dispatch(
             &vk.p_rmsnorm,
             &[&self.act_buf, slab, &self.act_buf],
-            &RmsNormPush { group_size: hs, x_off: self.off_h_streams, w_off: norm_f32, y_off: self.off_hc_norm, eps },
+            &RmsNormPush {
+                group_size: hs,
+                x_off: self.off_h_streams,
+                w_off: norm_f32,
+                y_off: self.off_hc_norm,
+                eps,
+                w_broadcast: 0,
+            },
             hc, 1, 1,
         )?;
         vk.barrier();
@@ -296,6 +303,7 @@ impl Qwen4MoeVulkanSession {
                         rope_theta: cfg.rope_theta,
                         eps,
                         norm_v: 0,
+                        mrope_off: u32::MAX,
                     },
                     (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, 1, 1,
                 )?;

@@ -1,6 +1,16 @@
 use super::*;
 
 impl VkContext {
+    fn pace_fallback_gemv(&self, accum_macs: &mut u64, token_macs: u64) -> Result<(), String> {
+        let limit = self.max_submit_macs();
+        if *accum_macs > 0 && accum_macs.saturating_add(token_macs) > limit {
+            self.split_submit()?;
+            *accum_macs = 0;
+        }
+        *accum_macs = accum_macs.saturating_add(token_macs);
+        Ok(())
+    }
+
     pub fn dispatch_q4_gemv(
         &self,
         slab: &VkBuf,
@@ -9,7 +19,7 @@ impl VkContext {
         push: &crate::ops::Q4GemvPush,
     ) -> Result<(), String> {
         let n_groups = push.cols >> 5;
-        if n_groups == 8 && (push.rows & 31) == 0 && !self.f16_decode {
+        if self.flat_gemv_supported && n_groups == 8 && (push.rows & 31) == 0 && !self.f16_decode {
             return self.dispatch(
                 &self.p_q4_gemv_flat,
                 &[slab, x_buf, y_buf],
@@ -152,7 +162,10 @@ impl VkContext {
             )
         } else {
             let x_stride_v4 = push.cols / 4;
+            let token_macs = (push.rows as u64) * (push.cols as u64);
+            let mut accum_macs = 0u64;
             for t in 0..push.batch {
+                self.pace_fallback_gemv(&mut accum_macs, token_macs)?;
                 self.cmd_q3g32_gemv(
                     slab,
                     x_buf,
@@ -198,7 +211,10 @@ impl VkContext {
             )
         } else {
             let x_stride_v4 = push.cols / 4;
+            let token_macs = (push.rows as u64) * (push.cols as u64);
+            let mut accum_macs = 0u64;
             for t in 0..push.batch {
+                self.pace_fallback_gemv(&mut accum_macs, token_macs)?;
                 self.cmd_q2g32_gemv(
                     slab,
                     x_buf,
@@ -243,7 +259,10 @@ impl VkContext {
             )
         } else {
             let x_stride_v4 = push.cols / 4;
+            let token_macs = 2u64 * (push.rows as u64) * (push.cols as u64);
+            let mut accum_macs = 0u64;
             for t in 0..push.batch {
+                self.pace_fallback_gemv(&mut accum_macs, token_macs)?;
                 self.cmd_q2g32_gemv_glu(
                     slab,
                     x_buf,
@@ -428,7 +447,10 @@ impl VkContext {
             )
         } else {
             let x_stride_v4 = push.cols / 4;
+            let token_macs = (push.rows as u64) * (push.cols as u64);
+            let mut accum_macs = 0u64;
             for t in 0..push.batch {
+                self.pace_fallback_gemv(&mut accum_macs, token_macs)?;
                 self.cmd_q2g32_gemv(
                     slab,
                     x_buf,
@@ -534,7 +556,10 @@ impl VkContext {
             )
         } else {
             let x_stride_v4 = push.cols / 4;
+            let token_macs = (push.rows as u64) * (push.cols as u64);
+            let mut accum_macs = 0u64;
             for t in 0..push.batch {
+                self.pace_fallback_gemv(&mut accum_macs, token_macs)?;
                 self.cmd_q2g64_gemv(
                     slab,
                     x_buf,

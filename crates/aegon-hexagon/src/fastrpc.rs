@@ -16,6 +16,9 @@ const RTLD_NOW: c_int = 2;
 pub const CDSP_DOMAIN_ID: c_int = 3;
 const DSPRPC_CONTROL_LATENCY: c_uint = 1;
 const DSPRPC_CONTROL_UNSIGNED_MODULE: c_uint = 2;
+const DSPRPC_GET_DSP_INFO: c_uint = 2;
+const DSP_ATTR_ARCH_VER: u32 = 6;
+pub const MIN_HEXAGON_ARCH_VER: u32 = 0x75;
 const RPC_POLL_QOS: u32 = 3;
 pub const RPCMEM_HEAP_ID_SYSTEM: c_int = 25;
 pub const RPCMEM_DEFAULT_FLAGS: u32 = 1;
@@ -54,6 +57,13 @@ struct RemoteRpcControlLatency {
     latency: u32,
 }
 
+#[repr(C)]
+struct RemoteDspCapability {
+    domain: u32,
+    attribute_id: u32,
+    capability: u32,
+}
+
 const _: () = {
     assert!(
         std::mem::size_of::<RemoteBuf>() == 2 * std::mem::size_of::<usize>(),
@@ -71,9 +81,14 @@ const _: () = {
         std::mem::size_of::<RemoteRpcControlLatency>() == 8,
         "RemoteRpcControlLatency must be 8 bytes"
     );
+    assert!(
+        std::mem::size_of::<RemoteDspCapability>() == 12,
+        "RemoteDspCapability must be 12 bytes"
+    );
 };
 
 type FnRemoteSessionControl = unsafe extern "C" fn(u32, *mut c_void, u32) -> c_int;
+type FnRemoteHandleControl = unsafe extern "C" fn(u32, *mut c_void, u32) -> c_int;
 type FnRemoteHandle64Open = unsafe extern "C" fn(*const c_char, *mut u64) -> c_int;
 type FnRemoteHandle64Invoke = unsafe extern "C" fn(u64, u32, *mut RemoteArg) -> c_int;
 type FnRemoteHandle64Close = unsafe extern "C" fn(u64) -> c_int;
@@ -91,8 +106,20 @@ pub const fn remote_scalars_make(method: u32, n_in: u32, n_out: u32) -> u32 {
     ((method & 0x1f) << 24) | ((n_in & 0xff) << 16) | ((n_out & 0xff) << 8)
 }
 
+pub fn validate_dsp_arch_ver(raw_arch_ver: u32) -> Result<u32, String> {
+    let arch = raw_arch_ver & 0xff;
+    if arch < MIN_HEXAGON_ARCH_VER {
+        return Err(format!(
+            "Hexagon DSP v{arch:x} (0x{raw_arch_ver:x}) is unsupported; requires Hexagon v{:x} or newer",
+            MIN_HEXAGON_ARCH_VER
+        ));
+    }
+    Ok(arch)
+}
+
 pub struct FastRpc {
     remote_session_control: FnRemoteSessionControl,
+    remote_handle_control: Option<FnRemoteHandleControl>,
     remote_handle64_open: FnRemoteHandle64Open,
     remote_handle64_invoke: FnRemoteHandle64Invoke,
     remote_handle64_close: FnRemoteHandle64Close,
@@ -178,6 +205,7 @@ impl FastRpc {
         let api = unsafe {
             Self {
                 remote_session_control: load_sym(handle, "remote_session_control")?,
+                remote_handle_control: load_sym(handle, "remote_handle_control").ok(),
                 remote_handle64_open: load_sym(handle, "remote_handle64_open")?,
                 remote_handle64_invoke: load_sym(handle, "remote_handle64_invoke")?,
                 remote_handle64_close: load_sym(handle, "remote_handle64_close")?,
@@ -193,7 +221,36 @@ impl FastRpc {
         if let Ok(init) = unsafe { load_sym::<FnRpcmemInit>(handle, "rpcmem_init") } {
             unsafe { init() };
         }
+        if let Some(raw) = api.query_dsp_arch_ver()? {
+            validate_dsp_arch_ver(raw)?;
+        }
         Ok(api)
+    }
+
+    pub fn query_dsp_arch_ver(&self) -> Result<Option<u32>, String> {
+        let Some(ctrl) = self.remote_handle_control else {
+            return Ok(None);
+        };
+        let mut cap = RemoteDspCapability {
+            domain: CDSP_DOMAIN_ID as u32,
+            attribute_id: DSP_ATTR_ARCH_VER,
+            capability: 0,
+        };
+        let rc = unsafe {
+            ctrl(
+                DSPRPC_GET_DSP_INFO,
+                (&mut cap as *mut RemoteDspCapability).cast(),
+                std::mem::size_of::<RemoteDspCapability>() as u32,
+            )
+        };
+        if rc == 0 {
+            Ok(Some(cap.capability))
+        } else {
+            Err(format!(
+                "remote_handle_control(DSPRPC_GET_DSP_INFO, ARCH_VER) failed: 0x{:08x}",
+                rc as u32
+            ))
+        }
     }
 
     pub fn enable_unsigned_pd(&self) -> Result<(), String> {
@@ -749,6 +806,7 @@ pub(crate) mod test_va_rpc {
             }
             let rpc = Arc::new(FastRpc {
                 remote_session_control: mock_session_control,
+                remote_handle_control: None,
                 remote_handle64_open: mock_open,
                 remote_handle64_invoke: mock_invoke,
                 remote_handle64_close: mock_close,
@@ -814,6 +872,7 @@ mod tests {
 
         let rpc = FastRpc {
             remote_session_control: dummy_sc,
+            remote_handle_control: None,
             remote_handle64_open: dummy_open,
             remote_handle64_invoke: counting_invoke,
             remote_handle64_close: dummy_close,
@@ -854,6 +913,7 @@ mod tests {
 
         let rpc = FastRpc {
             remote_session_control: dummy_sc,
+            remote_handle_control: None,
             remote_handle64_open: dummy_open,
             remote_handle64_invoke: dummy_invoke,
             remote_handle64_close: dummy_close,
@@ -975,6 +1035,7 @@ mod tests {
 
         let rpc = FastRpc {
             remote_session_control: dummy_sc,
+            remote_handle_control: None,
             remote_handle64_open: dummy_open,
             remote_handle64_invoke: mock_invoke,
             remote_handle64_close: dummy_close,
@@ -1029,5 +1090,75 @@ mod tests {
             assert_eq!((sc >> 8) & 0xff, n_out, "outbufs bits mismatch for {n_out}");
             assert_eq!(sc & 0xff, 0, "handle bits must be zero");
         }
+    }
+
+    #[test]
+    fn validate_dsp_arch_ver_enforces_hexagon_v75_minimum() {
+        let zero_err = validate_dsp_arch_ver(0x0000).unwrap_err();
+        assert!(zero_err.contains("v0"), "unexpected err: {zero_err}");
+        assert!(zero_err.contains("v75"), "unexpected err: {zero_err}");
+
+        let sd888_err = validate_dsp_arch_ver(0x8d68).unwrap_err();
+        assert!(sd888_err.contains("v68"), "unexpected err: {sd888_err}");
+        assert!(sd888_err.contains("v75"), "unexpected err: {sd888_err}");
+        assert!(sd888_err.contains("0x8d68"), "unexpected err: {sd888_err}");
+
+        let v69_err = validate_dsp_arch_ver(0x0069).unwrap_err();
+        assert!(v69_err.contains("v69"), "unexpected err: {v69_err}");
+        assert!(v69_err.contains("v75"), "unexpected err: {v69_err}");
+
+        let v73_err = validate_dsp_arch_ver(0x0073).unwrap_err();
+        assert!(v73_err.contains("v73"), "unexpected err: {v73_err}");
+        assert!(v73_err.contains("v75"), "unexpected err: {v73_err}");
+
+        assert_eq!(validate_dsp_arch_ver(0x0075), Ok(0x75));
+        assert_eq!(validate_dsp_arch_ver(0x8d75), Ok(0x75));
+        assert_eq!(validate_dsp_arch_ver(0x0079), Ok(0x79));
+        assert_eq!(validate_dsp_arch_ver(0x0081), Ok(0x81));
+    }
+
+    #[test]
+    fn query_dsp_arch_ver_handles_absent_ok_and_error() {
+        unsafe extern "C" fn dummy_sc(_: u32, _: *mut c_void, _: u32) -> c_int { 0 }
+        unsafe extern "C" fn dummy_open(_: *const c_char, _: *mut u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_invoke(_: u64, _: u32, _: *mut RemoteArg) -> c_int { 0 }
+        unsafe extern "C" fn dummy_close(_: u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_alloc(_: c_int, _: u32, _: c_int) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn dummy_free(_: *mut c_void) {}
+        unsafe extern "C" fn ctrl_ok(req: u32, data: *mut c_void, len: u32) -> c_int {
+            assert_eq!(req, DSPRPC_GET_DSP_INFO);
+            assert_eq!(len, 12);
+            let cap = unsafe { &mut *(data.cast::<RemoteDspCapability>()) };
+            assert_eq!(cap.domain, CDSP_DOMAIN_ID as u32);
+            assert_eq!(cap.attribute_id, DSP_ATTR_ARCH_VER);
+            cap.capability = 0x8d68;
+            0
+        }
+        unsafe extern "C" fn ctrl_err(_: u32, _: *mut c_void, _: u32) -> c_int {
+            -1
+        }
+
+        let make_rpc = |ctrl| FastRpc {
+            remote_session_control: dummy_sc,
+            remote_handle_control: ctrl,
+            remote_handle64_open: dummy_open,
+            remote_handle64_invoke: dummy_invoke,
+            remote_handle64_close: dummy_close,
+            remote_handle64_control: None,
+            rpcmem_alloc2: None,
+            rpcmem_alloc: dummy_alloc,
+            rpcmem_free: dummy_free,
+            rpcmem_to_fd: None,
+            remote_mem_map: None,
+            remote_mem_unmap: None,
+        };
+
+        assert_eq!(make_rpc(None).query_dsp_arch_ver(), Ok(None));
+        assert_eq!(make_rpc(Some(ctrl_ok)).query_dsp_arch_ver(), Ok(Some(0x8d68)));
+        let err = make_rpc(Some(ctrl_err)).query_dsp_arch_ver().unwrap_err();
+        assert!(err.contains("DSPRPC_GET_DSP_INFO"), "unexpected err: {err}");
+        assert!(err.contains("0xffffffff"), "unexpected err: {err}");
     }
 }

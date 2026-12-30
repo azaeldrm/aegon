@@ -234,6 +234,7 @@ pub struct RmsNormPush {
     pub w_off: u32,
     pub y_off: u32,
     pub eps: f32,
+    pub w_broadcast: u32,
 }
 
 #[repr(C)]
@@ -398,6 +399,7 @@ pub struct QkNormRopePush {
     pub rope_theta: f32,
     pub eps: f32,
     pub norm_v: u32,
+    pub mrope_off: u32,
 }
 
 #[repr(C)]
@@ -425,6 +427,7 @@ pub struct QkNormRopeQ8Push {
     pub rope_theta: f32,
     pub eps: f32,
     pub norm_v: u32,
+    pub mrope_off: u32,
 }
 
 #[repr(C)]
@@ -1157,7 +1160,7 @@ const _: () = {
     check_push::<Q2g32GemmDp4aPush>(36);
     check_push::<Q2g32GemmDp4aGluPush>(44);
     check_push::<F32GemvPush>(20);
-    check_push::<RmsNormPush>(20);
+    check_push::<RmsNormPush>(24);
     check_push::<RmsNormFusePush>(36);
     check_push::<ActMulPush>(28);
     check_push::<AttnPush>(56);
@@ -1166,8 +1169,8 @@ const _: () = {
     check_push::<AttnQ8CombinePush>(44);
     check_push::<DeltaNetPush>(84);
     check_push::<ConvSiluPush>(24);
-    check_push::<QkNormRopePush>(84);
-    check_push::<QkNormRopeQ8Push>(92);
+    check_push::<QkNormRopePush>(88);
+    check_push::<QkNormRopeQ8Push>(96);
     check_push::<HcOpsPush>(36);
     check_push::<RmsNormBatchPush>(24);
     check_push::<Qwen4ConvSiluPush>(36);

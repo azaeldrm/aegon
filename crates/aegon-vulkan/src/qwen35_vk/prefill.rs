@@ -223,8 +223,8 @@ impl Qwen35VulkanSession {
                 }
                 let r0 = rows[offset].rope[0];
                 let is_uniform_seq = (0..b).all(|t| rows[offset + t].rope == [r0 + t as u32; 3]);
-                let rope_pc_pos = if is_uniform_seq {
-                    r0
+                let (rope_pc_pos, rope_pc_mrope_off) = if is_uniform_seq {
+                    (r0, u32::MAX)
                 } else {
                     rope_batch[0] = (3 * cfg.mrope_sections[1]) as f32;
                     rope_batch[1] = (3 * cfg.mrope_sections[2]) as f32;
@@ -234,7 +234,7 @@ impl Qwen35VulkanSession {
                         rope_batch[2 + t * 3 + 1] = rp[1] as f32;
                         rope_batch[2 + t * 3 + 2] = rp[2] as f32;
                     }
-                    b_rope | 0x8000_0000
+                    (0, b_rope)
                 };
                 let rope_copy_len = 2 + 3 * b;
                 unsafe {
@@ -266,9 +266,10 @@ impl Qwen35VulkanSession {
                         &RmsNormPush {
                             group_size: hs_u,
                             x_off: b_h,
-                            w_off: l0.attn_norm_f32 | 0x8000_0000,
+                            w_off: l0.attn_norm_f32,
                             y_off: b_norm,
                             eps,
+                            w_broadcast: 1,
                         },
                         b_u, 1, 1,
                     )?;
@@ -425,6 +426,7 @@ impl Qwen35VulkanSession {
                                     rope_theta: *rope_theta,
                                     eps,
                                     norm_v: 0,
+                                    mrope_off: rope_pc_mrope_off,
                                 },
                                 (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, b_u, 1,
                             )?;
@@ -1137,9 +1139,10 @@ impl Qwen35VulkanSession {
                         &RmsNormPush {
                             group_size: hs_u,
                             x_off: b_h + (loc_start as u32) * hs_u,
-                            w_off: m.final_norm_f32 | 0x8000_0000,
+                            w_off: m.final_norm_f32,
                             y_off: b_norm,
                             eps,
+                            w_broadcast: 1,
                         },
                         ov_cnt as u32, 1, 1,
                     )?;
@@ -1177,9 +1180,10 @@ impl Qwen35VulkanSession {
                         &RmsNormPush {
                             group_size: hs_u,
                             x_off: last_h_off,
-                            w_off: m.final_norm_f32 | 0x8000_0000,
+                            w_off: m.final_norm_f32,
                             y_off: b_norm,
                             eps,
+                            w_broadcast: 1,
                         },
                         1, 1, 1,
                     )?;

@@ -32,6 +32,7 @@ layout(push_constant) uniform Push {
     float rope_theta;
     float eps;
     uint norm_v;
+    uint mrope_off;
 } pc;
 
 shared float s_vec[512];
@@ -82,7 +83,7 @@ void main() {
     uint hd = pc.hd;
     uint n_ang = pc.rope_angles;
     uint stride = pc.rope_pair_stride;
-    bool use_mrope = (pc.pos & 0x80000000u) != 0u;
+    bool use_mrope = (pc.mrope_off != 0xFFFFFFFFu);
     uint cur_pos = pc.pos + tok;
     uint s1_lim = 0u;
     uint s2_lim = 0u;
@@ -90,7 +91,7 @@ void main() {
     float mp1 = 0.0;
     float mp2 = 0.0;
     if (use_mrope) {
-        uint rbase = pc.pos & 0x7FFFFFFFu;
+        uint rbase = pc.mrope_off;
         s1_lim = uint(in_buf[rbase]);
         s2_lim = uint(in_buf[rbase + 1u]);
         uint tbase = rbase + 2u + tok * 3u;
@@ -138,7 +139,12 @@ void main() {
             float p = float(cur_pos);
             if (use_mrope) {
                 uint mod3 = i % 3u;
-                p = (mod3 == 1u && i < s1_lim) ? mp1 : ((mod3 == 2u && i < s2_lim) ? mp2 : mp0);
+                p = mp0;
+                if (mod3 == 1u && i < s1_lim) {
+                    p = mp1;
+                } else if (mod3 == 2u && i < s2_lim) {
+                    p = mp2;
+                }
             }
             float ang = p * inv_f;
             float c = cos(ang);
@@ -180,7 +186,12 @@ void main() {
             float p = float(cur_pos);
             if (use_mrope) {
                 uint mod3 = i % 3u;
-                p = (mod3 == 1u && i < s1_lim) ? mp1 : ((mod3 == 2u && i < s2_lim) ? mp2 : mp0);
+                p = mp0;
+                if (mod3 == 1u && i < s1_lim) {
+                    p = mp1;
+                } else if (mod3 == 2u && i < s2_lim) {
+                    p = mp2;
+                }
             }
             float ang = p * inv_f;
             float c = cos(ang);

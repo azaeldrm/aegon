@@ -1708,6 +1708,7 @@ impl Dory2VulkanSession {
                         rope_theta: 10000.0,
                         eps: cfg.rms_norm_eps,
                         norm_v: 0,
+                        mrope_off: u32::MAX,
                     },
                     nk,
                     batch,

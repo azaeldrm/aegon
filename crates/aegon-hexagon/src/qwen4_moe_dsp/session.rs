@@ -1569,7 +1569,7 @@ impl Qwen4MoeHexagonSession {
             margin_bytes,
             deficit_bytes,
             ..
-        } = recheck_pinned_headroom(pinned, TURN_HEADROOM_MIN_BYTES)
+        } = recheck_pinned_headroom(pinned, aegon_core::mem_guard::mem_margin_bytes())
         {
             const GIB_F: f64 = (1024 * 1024 * 1024) as f64;
             eprintln!(

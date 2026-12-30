@@ -13,7 +13,7 @@ use aegon_core::moe_cache::{
     CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
     ExpertCachePolicy, ExpertKey, GroupStatus, GroupedPlan, HeadroomStatus,
     MultiPoolBudgetPlan, MultiPoolClassInfo, MultiPoolExpertCache, PinnedBudgetPlan, SlotDecision,
-    TURN_HEADROOM_MIN_BYTES, TwoPoolBudgetPlan, TwoPoolClassInfo, TwoPoolExpertCache,
+    TwoPoolBudgetPlan, TwoPoolClassInfo, TwoPoolExpertCache,
     analyze_fitq_size_classes as core_analyze_fitq_size_classes, cache_budget_bytes_with,
     check_mandatory_pinned_for_mem, compute_multi_pool_t2_strides, effective_mem_at_load,
     plan_multi_pool_budget, plan_slabs, plan_slabs_pinned_for_mem, plan_two_pool_budget,

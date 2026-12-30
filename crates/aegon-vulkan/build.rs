@@ -350,7 +350,7 @@ fn main() {
         let dst = out_dir.join(format!("{name}.spv"));
         println!("cargo:rerun-if-changed={}", src.display());
         let status = Command::new(&glslc)
-            .args(["-O", "--target-env=vulkan1.2"])
+            .args(["-O", "--target-env=vulkan1.1"])
             .arg(&src)
             .arg("-o")
             .arg(&dst)
@@ -359,7 +359,7 @@ fn main() {
         assert!(status.success(), "glslc failed for {name}.comp");
 
         let val_status = Command::new(&spirv_val)
-            .args(["--target-env", "vulkan1.2"])
+            .args(["--target-env", "vulkan1.1"])
             .arg(&dst)
             .status()
             .expect("failed to execute spirv-val for FP16 shader");

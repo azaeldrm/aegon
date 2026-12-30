@@ -604,6 +604,7 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
                 q_norm_off: 0, k_norm_off: hd,
                 kv_k_off: 0, kv_v_off: kv_cap * kv_stride,
                 kv_slot: pos, kv_stride, pos, rope_theta: 10000.0, eps: 1e-6, norm_v: 1,
+                mrope_off: u32::MAX,
             },
             n_heads + n_kv, 1, 1,
         ).unwrap();
@@ -619,6 +620,7 @@ fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
                 kv_k_q8_off: k_q8_off, kv_k_sc_off: k_sc_off,
                 kv_v_q8_off: v_q8_off, kv_v_sc_off: v_sc_off,
                 kv_slot: pos, kv_stride, pos, rope_theta: 10000.0, eps: 1e-6, norm_v: 1,
+                mrope_off: u32::MAX,
             },
             n_heads + n_kv, 1, 1,
         ).unwrap();
@@ -1575,14 +1577,21 @@ fn vulkan_q2g32_gemm_dp4a_vs_gemv() {
                 }
             }
             worst_gemm = worst_gemm.max(diff);
-            assert!(
-                diff_q8 < 5e-4,
-                "vk_q2g32_gemm_dp4a vs q8-matched gemv ({rows}x{cols}, batch={batch}) max_abs_diff={diff_q8}"
-            );
-            assert!(
-                diff < 5e-3,
-                "vk_q2g32_gemm_dp4a vs fp32 gemv ({rows}x{cols}, batch={batch}) max_abs_diff={diff}"
-            );
+            if vk.has_dp4a {
+                assert!(
+                    diff_q8 < 5e-4,
+                    "vk_q2g32_gemm_dp4a vs q8-matched gemv ({rows}x{cols}, batch={batch}) max_abs_diff={diff_q8}"
+                );
+                assert!(
+                    diff < 5e-3,
+                    "vk_q2g32_gemm_dp4a vs fp32 gemv ({rows}x{cols}, batch={batch}) max_abs_diff={diff}"
+                );
+            } else {
+                assert!(
+                    diff < 5e-4,
+                    "vk_q2g32_gemm_dp4a fallback vs fp32 gemv ({rows}x{cols}, batch={batch}) max_abs_diff={diff}"
+                );
+            }
 
             vk.begin_batch().unwrap();
             vk.cmd_q2g32_gemm_dp4a_glu(
@@ -2273,6 +2282,7 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                     };
                     let mut batch_err_cpu = 0.0f32;
                     let mut batch_err_exact = 0.0f32;
+                    let uses_dp4a = mat_u.needs_dp4a_quant(&vk, batch as u32);
                     for t in 0..batch {
                         aegon_core::quant::quantize_act_q8_g32(
                             &x_rot_host[t * cols..(t + 1) * cols],
@@ -2293,7 +2303,7 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                             batch_err_cpu = batch_err_cpu.max((y_got[t * stride + r] - cpu_ref[r]).abs());
                         }
 
-                        if mat_u.needs_dp4a_quant(&vk, batch as u32) {
+                        if uses_dp4a {
                             let mut xq_gpu = vec![0i8; cols];
                             let mut xsc_gpu = vec![0.0f32; n_q8];
                             let mut xsum_gpu = vec![0i32; n_q8];
@@ -2320,17 +2330,27 @@ fn vulkan_q2g32_q2g64_gemv_glu_and_dp4a_gemm_accuracy() {
                                 batch_err_exact =
                                     batch_err_exact.max((y_got[t * stride + r] - cpu_ref[r]).abs());
                             }
+                        } else {
+                            let xt = &x_rot_host[t * cols..(t + 1) * cols];
+                            for r in 0..rows {
+                                let fp32_ref: f32 = (0..cols)
+                                    .map(|c| wu_deq[r * cols + c] * xt[c])
+                                    .sum();
+                                batch_err_exact =
+                                    batch_err_exact.max((y_got[t * stride + r] - fp32_ref).abs());
+                            }
                         }
                     }
                     worst_gemm_cpu = worst_gemm_cpu.max(batch_err_cpu);
                     worst_gemm_exact = worst_gemm_exact.max(batch_err_exact);
                     assert!(
                         batch_err_exact < 5e-4,
-                        "{label} DP4A GEMM exact (had={had_log2}, {rows}x{cols}, b={batch}) max_err={batch_err_exact}"
+                        "{label} DP4A GEMM exact (dp4a={uses_dp4a}, had={had_log2}, {rows}x{cols}, b={batch}) max_err={batch_err_exact}"
                     );
+                    let cpu_tol = if uses_dp4a { 5e-3 } else { 0.25 };
                     assert!(
-                        batch_err_cpu < 5e-3,
-                        "{label} DP4A GEMM vs CPU Q8 (had={had_log2}, {rows}x{cols}, b={batch}) max_err={batch_err_cpu}"
+                        batch_err_cpu < cpu_tol,
+                        "{label} DP4A GEMM vs CPU Q8 (dp4a={uses_dp4a}, had={had_log2}, {rows}x{cols}, b={batch}) max_err={batch_err_cpu}"
                     );
                 }
 
@@ -2425,8 +2445,9 @@ fn test_qknorm_rope_mrope_matches_cpu() {
             kv_k_q8_off: 0, kv_k_sc_off: q8_w as u32,
             kv_v_q8_off: (q8_w + sc_w) as u32, kv_v_sc_off: (2 * q8_w + sc_w) as u32,
             kv_slot: 0, kv_stride: kv_dim as u32,
-            pos: rope_off | 0x8000_0000,
+            pos: 0,
             rope_theta, eps, norm_v: 0,
+            mrope_off: rope_off,
         },
         n_heads + n_kv, kv_cap, 1,
     ).unwrap();
@@ -2455,8 +2476,9 @@ fn test_qknorm_rope_mrope_matches_cpu() {
             q_norm_off: 0, k_norm_off: hd,
             kv_k_off: 0, kv_v_off: kv_dim as u32,
             kv_slot: 0, kv_stride: kv_dim as u32,
-            pos: tok4_rope_off | 0x8000_0000,
+            pos: 0,
             rope_theta, eps, norm_v: 0,
+            mrope_off: tok4_rope_off,
         },
         n_heads + n_kv, 1, 1,
     ).unwrap();
@@ -2536,6 +2558,7 @@ fn desc_cache_buffer_reuse_safety() {
         w_off: 0,
         y_off: 0,
         eps: 1e-6,
+        w_broadcast: 0,
     };
 
     let x0 = vk.alloc_buffer(n * 4, true).unwrap();
@@ -2889,6 +2912,7 @@ fn split_submit_bit_exact() {
         w_off: 0,
         y_off: 0,
         eps: 1e-6,
+        w_broadcast: 0,
     };
 
     unsafe { ptr::copy_nonoverlapping(init_x.as_ptr(), a_buf.mapped as *mut f32, n); }
@@ -3056,4 +3080,134 @@ fn vk_pipeline_cache_uses_explicit_and_scoped_paths() {
 
     let _ = std::fs::remove_file(&explicit_path);
     let _ = std::fs::remove_file(&scoped_path);
+}
+
+#[test]
+fn rmsnorm_broadcast_and_per_group_match_cpu() {
+    let vk = match VkContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping rmsnorm_broadcast_and_per_group_match_cpu: {e}");
+            return;
+        }
+    };
+    let n = 128usize;
+    let max_b = 12usize;
+    let w_pad = 128usize;
+    let eps = 1e-6f32;
+    let x_host: Vec<f32> = (0..max_b * n)
+        .map(|i| (((i * 37 + 13) % 199) as f32 - 99.0) * 0.03)
+        .collect();
+    let w_host: Vec<f32> = (0..w_pad + max_b * n)
+        .map(|i| 0.5 + (((i * 29 + 7) % 127) as f32) * 0.015)
+        .collect();
+    let x_buf = vk.alloc_buffer(max_b * n * 4, true).unwrap();
+    let y_buf = vk.alloc_buffer(max_b * n * 4, true).unwrap();
+    let w_buf = vk.alloc_buffer(w_host.len() * 4, true).unwrap();
+    unsafe {
+        ptr::copy_nonoverlapping(w_host.as_ptr(), w_buf.mapped as *mut f32, w_host.len());
+    }
+
+    let check_case = |label: &str, b: usize, w_off: u32, w_broadcast: u32, aliased: bool| {
+        unsafe {
+            ptr::copy_nonoverlapping(x_host.as_ptr(), x_buf.mapped as *mut f32, b * n);
+        }
+        let dst = if aliased { &x_buf } else { &y_buf };
+        vk.begin_batch().unwrap();
+        vk.dispatch(
+            &vk.p_rmsnorm,
+            &[&x_buf, &w_buf, dst],
+            &crate::ops::RmsNormPush {
+                group_size: n as u32,
+                x_off: 0,
+                w_off,
+                y_off: 0,
+                eps,
+                w_broadcast,
+            },
+            b as u32,
+            1,
+            1,
+        )
+        .unwrap();
+        vk.submit_and_wait().unwrap();
+        let got = unsafe { std::slice::from_raw_parts(dst.mapped as *const f32, b * n) };
+        let mut max_err = 0.0f32;
+        for g in 0..b {
+            let xg = &x_host[g * n..(g + 1) * n];
+            let ss: f32 = xg.iter().map(|&v| v * v).sum();
+            let inv = 1.0 / (ss / n as f32 + eps).sqrt();
+            for i in 0..n {
+                let expected = if w_off == u32::MAX {
+                    xg[i] * inv
+                } else {
+                    let wb = if w_broadcast != 0 {
+                        w_off as usize
+                    } else {
+                        w_off as usize + g * n
+                    };
+                    xg[i] * inv * w_host[wb + i]
+                };
+                max_err = max_err.max((got[g * n + i] - expected).abs());
+            }
+        }
+        assert!(max_err < 1e-4, "{label} max_err={max_err:.3e}");
+    };
+
+    for &b in &[1usize, 12usize] {
+        for &w_off in &[0u32, 128u32] {
+            for &aliased in &[false, true] {
+                check_case("broadcast", b, w_off, 1, aliased);
+            }
+        }
+    }
+    check_case("per_group", 4, 0, 0, false);
+    check_case("unweighted", 4, u32::MAX, 0, false);
+
+    vk.free_buffer(x_buf);
+    vk.free_buffer(y_buf);
+    vk.free_buffer(w_buf);
+}
+
+#[test]
+fn select_instance_api_version_supports_11_12_13() {
+    let v11 = vk_make_api_version(0, 1, 1, 0);
+    let v12 = vk_make_api_version(0, 1, 2, 0);
+    let v13 = vk_make_api_version(0, 1, 3, 0);
+    let v14 = vk_make_api_version(0, 1, 4, 0);
+    assert_eq!(init::select_instance_api_version(vk_make_api_version(0, 1, 0, 0)), v11);
+    assert_eq!(init::select_instance_api_version(vk_make_api_version(0, 1, 1, 128)), v11);
+    assert_eq!(init::select_instance_api_version(vk_make_api_version(0, 1, 2, 198)), v12);
+    assert_eq!(init::select_instance_api_version(v13), v13);
+    assert_eq!(init::select_instance_api_version(v14), v13);
+}
+
+#[test]
+fn select_default_max_submit_macs_scales_for_uma_without_dp4a() {
+    assert_eq!(init::select_default_max_submit_macs(true, false), VK_MAX_SUBMIT_MACS_NO_DP4A);
+    assert_eq!(init::select_default_max_submit_macs(true, true), VK_MAX_SUBMIT_MACS);
+    assert_eq!(init::select_default_max_submit_macs(false, false), VK_MAX_SUBMIT_MACS);
+    assert_eq!(init::select_default_max_submit_macs(false, true), VK_MAX_SUBMIT_MACS);
+}
+
+#[test]
+fn select_f16_prefill_enabled_honors_env_and_opt_in_default() {
+    assert!(!init::select_f16_prefill_enabled(None, false));
+    assert!(!init::select_f16_prefill_enabled(None, true));
+    assert!(init::select_f16_prefill_enabled(Some("1"), true));
+    assert!(init::select_f16_prefill_enabled(Some("true"), true));
+    assert!(!init::select_f16_prefill_enabled(Some("1"), false));
+    assert!(!init::select_f16_prefill_enabled(Some("0"), true));
+    assert!(!init::select_f16_prefill_enabled(Some("FALSE"), true));
+}
+
+#[test]
+fn subgroup_supports_flat_gemv_checks_size_and_shuffle() {
+    assert!(!init::subgroup_supports_flat_gemv(8, VK_SUBGROUP_FEATURE_SHUFFLE_BIT));
+    assert!(!init::subgroup_supports_flat_gemv(16, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT));
+    assert!(init::subgroup_supports_flat_gemv(16, VK_SUBGROUP_FEATURE_SHUFFLE_BIT));
+    assert!(init::subgroup_supports_flat_gemv(
+        64,
+        VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT
+    ));
 }

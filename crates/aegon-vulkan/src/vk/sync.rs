@@ -345,8 +345,8 @@ impl VkContext {
             let n = gx as u64 * pc.group_size as u64 * 4;
             r.push(b_rec(bufs[0], pc.x_off as u64 * 4, n, None));
             if pc.w_off != u32::MAX {
-                if (pc.w_off & 0x8000_0000) != 0 {
-                    r.push(b_rec(bufs[1], (pc.w_off & 0x7FFF_FFFF) as u64 * 4, pc.group_size as u64 * 4, None));
+                if pc.w_broadcast != 0 {
+                    r.push(b_rec(bufs[1], pc.w_off as u64 * 4, pc.group_size as u64 * 4, None));
                 } else {
                     r.push(b_rec(bufs[1], pc.w_off as u64 * 4, n, None));
                 }
@@ -563,8 +563,8 @@ impl VkContext {
             r.push(b_rec(bufs[0], pc.q_in_off as u64 * 4, b * q_dim * q_in_mult * 4, None));
             r.push(b_rec(bufs[0], pc.k_in_off as u64 * 4, b * pc.kv_stride as u64 * 4, None));
             r.push(b_rec(bufs[0], pc.v_in_off as u64 * 4, b * pc.kv_stride as u64 * 4, None));
-            if (pc.pos & 0x8000_0000) != 0 {
-                r.push(b_rec(bufs[0], (pc.pos & 0x7FFF_FFFF) as u64 * 4, (2 + 3 * b) * 4, None));
+            if pc.mrope_off != u32::MAX {
+                r.push(b_rec(bufs[0], pc.mrope_off as u64 * 4, (2 + 3 * b) * 4, None));
             }
             w.push(b_rec(bufs[2], pc.q_out_off as u64 * 4, b * q_dim * 4, None));
             if pc.gate_out_off != u32::MAX {

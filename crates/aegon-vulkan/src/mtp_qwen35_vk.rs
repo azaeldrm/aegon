@@ -1352,9 +1352,10 @@ impl Qwen35MtpVulkanDrafter {
             &RmsNormPush {
                 group_size: h_u,
                 x_off: self.off_x,
-                w_off: self.input_layernorm_f32 | 0x8000_0000,
+                w_off: self.input_layernorm_f32,
                 y_off: self.off_norm,
                 eps,
+                w_broadcast: 1,
             },
             b_u,
             1,
@@ -1407,12 +1408,13 @@ impl Qwen35MtpVulkanDrafter {
                 rope_theta: self.cfg.rope_theta,
                 eps,
                 norm_v: 0,
+                mrope_off: u32::MAX,
             },
             n_kv,
             b_u,
             1,
         )?;
-        vk.barrier();
+        vk.barrier_transfer();
         Ok(())
     }
 
@@ -1689,9 +1691,10 @@ impl Qwen35MtpVulkanDrafter {
                 &RmsNormPush {
                     group_size: h_u,
                     x_off: self.off_x,
-                    w_off: self.input_layernorm_f32 | 0x8000_0000,
+                    w_off: self.input_layernorm_f32,
                     y_off: self.off_norm,
                     eps,
+                    w_broadcast: 1,
                 },
                 1,
                 1,
@@ -1754,6 +1757,7 @@ impl Qwen35MtpVulkanDrafter {
                     rope_theta: self.cfg.rope_theta,
                     eps,
                     norm_v: 0,
+                    mrope_off: u32::MAX,
                 },
                 n_heads + n_kv,
                 1,

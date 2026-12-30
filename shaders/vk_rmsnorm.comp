@@ -13,6 +13,7 @@ layout(push_constant) uniform Push {
     uint w_off;
     uint y_off;
     float eps;
+    uint w_broadcast;
 } pc;
 
 shared float s_sub[8];
@@ -43,13 +44,8 @@ void main() {
         for (uint i = lid; i < n; i += 64u) {
             y_out[yb + i] = x_in[xb + i] * inv;
         }
-    } else if ((pc.w_off & 0x80000000u) != 0u) {
-        uint wb = pc.w_off & 0x7FFFFFFFu;
-        for (uint i = lid; i < n; i += 64u) {
-            y_out[yb + i] = x_in[xb + i] * inv * w_in[wb + i];
-        }
     } else {
-        uint wb = pc.w_off + grp * n;
+        uint wb = (pc.w_broadcast != 0u) ? pc.w_off : (pc.w_off + grp * n);
         for (uint i = lid; i < n; i += 64u) {
             y_out[yb + i] = x_in[xb + i] * inv * w_in[wb + i];
         }
