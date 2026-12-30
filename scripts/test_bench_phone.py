@@ -493,6 +493,41 @@ class TestPreflight(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "low_settled_ram")
 
+    def test_vpn_tunnels_never_force_stopped_with_empty_keep_packages(self) -> None:
+        log: list[str] = []
+
+        def fake_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            shell_cmd = cmd[-1]
+            log.append(shell_cmd)
+            if shell_cmd == "dumpsys battery":
+                return _completed(cmd, stdout=_battery_text(level=60, temp_tenths=320))
+            if shell_cmd == "pm list packages -3":
+                return _completed(
+                    cmd,
+                    stdout="\n".join(
+                        [
+                            "package:com.tailscale.ipn",
+                            "package:com.wireguard.android",
+                            "package:com.zerotier.one",
+                            "package:com.example.foo",
+                        ]
+                    )
+                    + "\n",
+                )
+            if shell_cmd == "cat /proc/meminfo":
+                return _completed(cmd, stdout=_meminfo_text(6500000))
+            return _completed(cmd)
+
+        adb = bench_adb.AdbClient("SER", runner=fake_runner)
+        cfg = bench_preflight.PreflightConfig(keep_packages=())
+        result = bench_preflight.run_preflight(adb, cfg, sleep_fn=lambda _: None)
+
+        self.assertEqual(result.stopped_packages, ["com.example.foo", "com.samsung.android.oneconnect"])
+        for vpn_pkg in ("com.tailscale.ipn", "com.wireguard.android", "com.zerotier.one"):
+            self.assertNotIn(vpn_pkg, result.stopped_packages)
+            self.assertNotIn(f"am force-stop {vpn_pkg}", log)
+        self.assertIn("am force-stop com.example.foo", log)
+
 
 class _ScriptedPhoneRunner:
     def __init__(

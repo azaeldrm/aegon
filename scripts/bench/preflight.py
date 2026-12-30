@@ -16,6 +16,13 @@ DEFAULT_SETTLE_MAX_TRIES = 30
 DEFAULT_THERMAL_POLL_S = 5.0
 DEFAULT_THERMAL_TIMEOUT_S = 600.0
 DEFAULT_EXTRA_FORCE_STOP = ("com.samsung.android.oneconnect",)
+DEFAULT_KEEP_PACKAGES = frozenset(
+    {
+        "com.tailscale.ipn",
+        "com.wireguard.android",
+        "com.zerotier.one",
+    }
+)
 
 _PKG_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 
@@ -154,7 +161,7 @@ def run_preflight(
     for extra in config.extra_force_stop:
         if _PKG_RE.fullmatch(extra):
             pkgs.add(extra)
-    pkgs -= set(config.keep_packages)
+    pkgs -= DEFAULT_KEEP_PACKAGES | set(config.keep_packages)
     stopped_packages = sorted(pkgs)
     for pkg in stopped_packages:
         adb.shell(f"am force-stop {shlex.quote(pkg)}", check=False)
