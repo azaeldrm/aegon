@@ -1,6 +1,6 @@
 # Aegon developer quickstart
 
-Four ways to use Aegon. None of them needs the Hexagon SDK, QNN or any other vendor SDK. Android releases ship both `arm64-v8a` (Hexagon v75 NPU through the device's own `libcdsprpc.so`, Vulkan GPU, or CPU) and `x86_64` (CPU-only, for Android emulators).
+Four ways to use Aegon. None of them needs the Hexagon SDK, QNN or any other vendor SDK. Android releases ship both `arm64-v8a` (Hexagon v68/v69/v73/v75 NPU through the device's own `libcdsprpc.so`, Vulkan GPU, or CPU) and `x86_64` (CPU-only, for Android emulators).
 
 Release builds come with these files (`<ver>` is the release tag):
 

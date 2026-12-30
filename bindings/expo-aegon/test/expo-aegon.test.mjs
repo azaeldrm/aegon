@@ -505,6 +505,54 @@ describe('expo-aegon bindings', () => {
       aegon.formatChatMessages(messages, { model: qwenSpec, template: 'gemma4' }),
       aegon.formatChatMessages(messages, { template: 'gemma4' })
     );
+
+    assert.equal(aegon.AEGON_MODELS.length, 12);
+    for (const spec of aegon.AEGON_MODELS) {
+      assert.ok(spec.repo.endsWith(`-${spec.tier}-aegon`), spec.id);
+      assert.ok(spec.fileName.endsWith(`-${spec.tier}.aegon`), spec.id);
+      assert.equal(
+        spec.url,
+        `https://huggingface.co/${spec.repo}/resolve/main/${spec.fileName}`,
+        spec.id
+      );
+    }
+
+    const dory2 = aegon.findModel('nemotron-dory2.0-4b');
+    assert.ok(dory2);
+    assert.equal(dory2.quant, 'q4');
+    assert.equal(dory2.tier, 'M');
+    assert.equal(dory2.archId, 5);
+    assert.equal(dory2.supportsLoops, true);
+
+    const graniteM = aegon.findModel('granite-4.2-8b-m');
+    assert.ok(graniteM);
+    assert.equal(graniteM.quant, 'fitq');
+    assert.equal(graniteM.tier, 'M');
+    assert.equal(graniteM.repo, 'AegonInfer/Granite-4.2-8B-M-aegon');
+    assert.equal(graniteM.fileName, 'Granite-4.2-8B-M.aegon');
+    assert.equal(graniteM.vulkanOnly, false);
+
+    const qwen4M = aegon.findModel('qwen4-35b-a3b-m');
+    assert.ok(qwen4M);
+    assert.equal(qwen4M.quant, 'fitq');
+    assert.equal(qwen4M.tier, 'M');
+    assert.equal(qwen4M.repo, 'AegonInfer/Qwen4-35B-A3B-M-aegon');
+    assert.equal(qwen4M.fileName, 'Qwen4-35B-A3B-M.aegon');
+    assert.equal(qwen4M.isMoE, true);
+
+    const qwen4 = aegon.findModel('qwen4-35b-a3b');
+    assert.ok(qwen4);
+    assert.equal(qwen4.quant, 'fitq');
+    assert.equal(qwen4.tier, 'L');
+    assert.equal(qwen4.repo, 'AegonInfer/Qwen4-35B-A3B-L-aegon');
+    assert.equal(qwen4.fileName, 'Qwen4-35B-A3B-L.aegon');
+    assert.equal(qwen4.archId, 3);
+    assert.equal(qwen4.isMoE, true);
+
+    assert.equal(aegon.recommendedModel(4 * 850_000_000, true).id, 'lfm3-1.7b');
+    assert.equal(aegon.recommendedModel(8 * 850_000_000, true).id, 'qwen3.5-2b');
+    assert.equal(aegon.recommendedModel(12 * 850_000_000, true).id, 'qwen3.5-4b');
+    assert.equal(aegon.recommendedModel(16 * 850_000_000, true).id, 'gemma-4-e4b');
   });
 });
 

@@ -13,14 +13,17 @@ class AegonCatalogTest {
 
     @Test
     fun everyModelHasCompleteDownloadDetails() {
+        assertEquals(12, AegonCatalog.models.size)
         assertEquals(AegonCatalog.models.size, AegonCatalog.models.map { it.id }.toSet().size)
         for (model in AegonCatalog.models) {
+            assertTrue(model.id, model.repo.endsWith("-${model.tier}-aegon"))
             assertTrue(model.id, model.url.startsWith("https://huggingface.co/${model.repo}/resolve/main/"))
             assertTrue(model.id, model.url.endsWith("/${model.fileName}"))
-            assertTrue(model.id, model.fileName.endsWith("-${model.quant}.aegon"))
+            assertTrue(model.id, model.fileName.endsWith("-${model.tier}.aegon"))
             assertTrue(model.id, model.sizeBytes > 0L)
             assertTrue(model.id, sha256.matches(model.sha256))
             for (file in model.drafter?.files.orEmpty()) {
+                assertTrue(file.url, file.url.startsWith("https://huggingface.co/${model.repo}/resolve/main/"))
                 assertTrue(file.url, file.url.endsWith("/${model.drafter?.dirName}/${file.name}"))
                 assertTrue(file.url, file.sizeBytes > 0L)
                 assertTrue(file.url, sha256.matches(file.sha256))
@@ -36,6 +39,39 @@ class AegonCatalogTest {
         assertNull(AegonCatalog.find("no-such-model"))
         assertNotNull(AegonCatalog.find("gemma-4-e2b")?.drafter)
         assertNull(AegonCatalog.find("minicpm5-2b")?.drafter)
+
+        val dory2 = requireNotNull(AegonCatalog.find("nemotron-dory2.0-4b"))
+        assertEquals("q4", dory2.quant)
+        assertEquals(5, dory2.archId)
+        assertTrue(dory2.supportsLoops)
+        assertFalse(dory2.isMoE)
+
+        val graniteM = requireNotNull(AegonCatalog.find("granite-4.2-8b-m"))
+        assertEquals("fitq", graniteM.quant)
+        assertEquals("M", graniteM.tier)
+        assertEquals("Granite-4.2-8B-M.aegon", graniteM.fileName)
+        assertEquals("AegonInfer/Granite-4.2-8B-M-aegon", graniteM.repo)
+        assertEquals(4, graniteM.archId)
+        assertFalse(graniteM.vulkanOnly)
+        assertFalse(graniteM.isMoE)
+
+        val qwen4M = requireNotNull(AegonCatalog.find("qwen4-35b-a3b-m"))
+        assertEquals("fitq", qwen4M.quant)
+        assertEquals("M", qwen4M.tier)
+        assertEquals("Qwen4-35B-A3B-M.aegon", qwen4M.fileName)
+        assertEquals("AegonInfer/Qwen4-35B-A3B-M-aegon", qwen4M.repo)
+        assertEquals(3, qwen4M.archId)
+        assertTrue(qwen4M.isMoE)
+        assertFalse(qwen4M.vulkanOnly)
+
+        val qwen4 = requireNotNull(AegonCatalog.find("qwen4-35b-a3b"))
+        assertEquals("fitq", qwen4.quant)
+        assertEquals("L", qwen4.tier)
+        assertEquals("Qwen4-35B-A3B-L.aegon", qwen4.fileName)
+        assertEquals("AegonInfer/Qwen4-35B-A3B-L-aegon", qwen4.repo)
+        assertEquals(3, qwen4.archId)
+        assertTrue(qwen4.isMoE)
+        assertFalse(qwen4.supportsLoops)
     }
 
     @Test

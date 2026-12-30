@@ -187,6 +187,12 @@ def resolve_legal_files(
         lic_origin = "standard_apache_2_0"
 
     if lic_path is None and entry.license.hf_id == "other":
+        if (
+            not entry.has_upstream_license_file
+            and entry.license.hf_license_link
+            and entry.license.hf_license_link.startswith("https://")
+        ):
+            return None, "external_link", notice_path
         raise FileNotFoundError(
             f"Upstream custom LICENSE file required for {entry.upstream_repo} "
             f"({entry.license.name}) could not be found locally or fetched."
@@ -303,7 +309,7 @@ def render_model_card(
 
     backend_labels = {
         "vulkan": "Vulkan (Adreno GPU)",
-        "hexagon": "Hexagon v75 NPU",
+        "hexagon": "Hexagon NPU (v68/v69/v73/v75)",
     }
     supported_backends_str = ", ".join(backend_labels.get(b, b) for b in entry.backends)
     primary_file = validated_files[0].relpath
@@ -321,8 +327,8 @@ def render_model_card(
         f"Pre-packed `.aegon` v1 zero-copy archive(s) of "
         f"[`{entry.upstream_repo}`](https://huggingface.co/{entry.upstream_repo}) for "
         f"[Aegon]({AEGON_WEBSITE}), a zero-SDK on-device LLM inference engine for Android "
-        f"(Snapdragon Adreno Vulkan + Hexagon v75 NPU). Architecture: {entry.arch_blurb} "
-        f"Supported backends on Snapdragon 8 Gen 3 (S24 Ultra): {supported_backends_str}."
+        f"(Snapdragon Adreno Vulkan + Hexagon v68/v69/v73/v75 NPU). Architecture: {entry.arch_blurb} "
+        f"Supported backends: {supported_backends_str}."
     )
     if entry.backend_notes:
         lines.append("")

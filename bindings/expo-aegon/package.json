@@ -1,7 +1,7 @@
 {
   "name": "expo-aegon",
-  "version": "0.2.0",
-  "description": "Standalone Android / Expo native module bridge for the Aegon on-device LLM inference engine (CPU + Qualcomm Hexagon v75 NPU via upstream LLVM)",
+  "version": "0.3.0",
+  "description": "Standalone Android / Expo native module bridge for the Aegon on-device LLM inference engine (CPU + Vulkan GPU + Qualcomm Hexagon v68/v69/v73/v75 NPU via upstream LLVM)",
   "main": "build/index.js",
   "types": "build/index.d.ts",
   "files": [

@@ -1,10 +1,10 @@
 # aegon_flutter
 
-Android Flutter plugin for the **Aegon** on-device LLM inference engine (`dev.aegoninfer:aegon-android`), supporting Qualcomm Hexagon v75 NPU, Vulkan Compute GPU, and ARM CPU (`arm64-v8a` plus CPU-only `x86_64` for emulators).
+Android Flutter plugin for the **Aegon** on-device LLM inference engine (`dev.aegoninfer:aegon-android`), supporting Qualcomm Hexagon v68/v69/v73/v75 NPU (dual-skeleton dispatch), Vulkan Compute GPU, and ARM CPU (`arm64-v8a` plus CPU-only `x86_64` for emulators).
 
 ## Install
 
-`aegon_flutter` is not published on pub.dev. Use release `v0.2.0` or newer (matching `dev.aegoninfer:aegon-android:0.2.0`, which includes `AegonModelStore` and `AegonEngine.recommendedModel`). Depend on it by path or git in `pubspec.yaml`:
+`aegon_flutter` is not published on pub.dev. Use release `v0.3.0` or newer (matching `dev.aegoninfer:aegon-android:0.3.0`, which includes `AegonModelStore` and `AegonEngine.recommendedModel`). Depend on it by path or git in `pubspec.yaml`:
 
 ```yaml
 dependencies:
@@ -25,7 +25,7 @@ dependencies:
 
 ### Android Maven artifact & app settings
 
-Download and unzip the Maven archive (`aegon-android-v0.2.0-maven.zip`) to a local directory:
+Download and unzip the Maven archive (`aegon-android-v0.3.0-maven.zip`) to a local directory:
 
 ```sh
 unzip -q aegon-android-v<ver>-maven.zip -d /path/to/aegon-maven

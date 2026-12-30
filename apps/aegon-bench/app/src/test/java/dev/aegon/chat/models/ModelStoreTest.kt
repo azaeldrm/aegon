@@ -35,13 +35,13 @@ class ModelStoreTest {
 
   @Test
   fun listsAegonFilesOnlyAndSafelyIgnoresLegacyGgufPartAndSidecars() {
-    File(modelsDir, "gemma-4-E2B-it-q4.aegon").writeBytes(ByteArray(512))
+    File(modelsDir, "Gemma-4-E2B-M.aegon").writeBytes(ByteArray(512))
     File(modelsDir, "Qwen4-35B-A3B-Q2_G32.aegon").writeBytes(ByteArray(2048))
     File(modelsDir, "gemma-4-E2B-it-Q4_K_M.gguf").writeBytes(ByteArray(1024))
     File(modelsDir, "Qwen3.5-2B-mmproj-F16.gguf").writeBytes(ByteArray(512))
     File(modelsDir, "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf").writeBytes(ByteArray(1000))
-    File(modelsDir, "Qwen3.5-2B-q4.aegon.part").writeBytes(ByteArray(256))
-    File(modelsDir, "Qwen3.5-2B-q4.aegon.part.meta").writeText("url=https://example.com/a.aegon\n")
+    File(modelsDir, "Qwen3.5-2B-S.aegon.part").writeBytes(ByteArray(256))
+    File(modelsDir, "Qwen3.5-2B-S.aegon.part.meta").writeText("url=https://example.com/a.aegon\n")
     File(modelsDir, ".hidden.aegon").writeBytes(ByteArray(100))
     File(modelsDir, "notes.txt").writeText("ignore me")
 
@@ -49,7 +49,7 @@ class ModelStoreTest {
     assertEquals(2, installed.size)
 
     val byName = installed.associateBy { it.fileName }
-    val aegon = byName["gemma-4-E2B-it-q4.aegon"]!!
+    val aegon = byName["Gemma-4-E2B-M.aegon"]!!
     assertEquals(ModelFormat.AEGON, aegon.format)
     assertEquals(512L, aegon.sizeBytes)
     assertEquals("Gemma 4 E2B", aegon.familyLabel)
@@ -129,15 +129,15 @@ class ModelStoreTest {
 
   @Test
   fun flagsGranite8BAsVulkanOnly() {
-    File(modelsDir, "granite-4.2-8b-q4.aegon").writeBytes(ByteArray(512))
-    File(modelsDir, "Qwen3.5-2B-q4.aegon").writeBytes(ByteArray(512))
+    File(modelsDir, "Granite-4.2-8B-L.aegon").writeBytes(ByteArray(512))
+    File(modelsDir, "Qwen3.5-2B-S.aegon").writeBytes(ByteArray(512))
 
     val byName = store.listInstalled().associateBy { it.fileName }
-    val granite8b = requireNotNull(byName["granite-4.2-8b-q4.aegon"])
+    val granite8b = requireNotNull(byName["Granite-4.2-8B-L.aegon"])
     assertTrue(granite8b.vulkanOnly)
     assertEquals(ModelCatalog.GRANITE_42_8B.id, granite8b.presetId)
 
-    val qwen2b = requireNotNull(byName["Qwen3.5-2B-q4.aegon"])
+    val qwen2b = requireNotNull(byName["Qwen3.5-2B-S.aegon"])
     assertFalse(qwen2b.vulkanOnly)
   }
 

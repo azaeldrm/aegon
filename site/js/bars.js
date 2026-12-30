@@ -29,7 +29,7 @@
     let from = 0;
     for (const k of marks) { k.a = from; from = k.b; }
     const x = ram ? val("cpu") / val(best) : val(best) / val("cpu");
-    return { model, m, marks, end: from, best: marks.find((k) => k.id === best), ratio: mapped ? null : bound ? `>${Math.floor(x)}×` : `${x.toFixed(1)}×`, note: model.note?.[m] };
+    return { model, m, marks, end: from, best: marks.find((k) => k.id === best), ratio: mapped ? null : bound ? `>${Math.floor(x)}×` : `${x.toFixed(x < 1.1 ? 2 : 1)}×`, note: model.note?.[m] };
   };
 
   const rowHtml = (r, n) => {
@@ -94,7 +94,6 @@
   const render = () => {
     const m = METRICS[state.metric];
     rows = MODELS.map(rowOf);
-    document.querySelector("#benchmarks .ramfoot").hidden = state.metric !== "ram";
     chart.innerHTML = `<div class="hd"><div><div class="lgd">${IDS.map((id) => `<span class="${id}"><i class="sw"></i>${ENGINES[id].legend}</span>`).join("")}</div><p class="hint">${m.how} Every colour is measured from zero to where it ends. ${state.scale === "shared" ? "All models share one scale." : `Each bar is scaled to that model’s ${m.own}.`}</p></div><span>${m.best}</span><span>${m.than}</span></div><div class="rows">${rows.map(rowHtml).join("")}</div>`;
     for (const b of controls) b.setAttribute("aria-pressed", String(state[b.parentElement.dataset.set] === b.dataset.v));
     place();

@@ -28,12 +28,13 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 MODEL_ID = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)*")
 PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+FORBIDDEN_NAME_TOKEN = re.compile(r"-(?:it|q4|fitq)(?=-|\.)", re.I)
 HF_HOST = "huggingface.co"
 MAX_SAFE_INTEGER = 2**53 - 1
 MAX_INT32 = 2**31 - 1
 
 FAMILIES = ("gemma4", "qwen35", "qwen4", "lfm3", "minicpm5", "granite4", "dory2")
-QUANTS = ("q4",)
+QUANTS = ("q4", "fitq")
 TIERS = ("S", "M", "L")
 DRAFTER_KINDS = ("gemma_assistant", "qwen_mtp", "lfm3_dspark", "dflash")
 DORY2_ARCH_ID = 5
@@ -136,17 +137,33 @@ def check_model(model: Any, where: str) -> None:
     for field in BOOLEAN_FIELDS:
         require(type(model[field]) is bool, f"{where}.{field}", "must be true or false")
     require(MODEL_ID.fullmatch(model["id"]) is not None, f"{where}.id", "must be lowercase words joined by . or -")
-    require(REPO_NAME.fullmatch(model["repo"]) is not None, f"{where}.repo", "must be <org>/<name>")
-    file_name = model["fileName"]
-    require(
-        PLAIN_NAME.fullmatch(file_name) is not None and file_name.endswith(f"-{model['quant']}.aegon"),
-        f"{where}.fileName",
-        "must be a plain name ending in -<quant>.aegon",
-    )
     check_choice(model["family"], f"{where}.family", FAMILIES)
     check_choice(model["quant"], f"{where}.quant", QUANTS)
     check_choice(model["tier"], f"{where}.tier", TIERS)
     check_choice(model["archId"], f"{where}.archId", ARCH_IDS)
+    tier = model["tier"]
+    require(REPO_NAME.fullmatch(model["repo"]) is not None, f"{where}.repo", "must be <org>/<name>")
+    require(
+        model["repo"].endswith(f"-{tier}-aegon"),
+        f"{where}.repo",
+        "must end in -<tier>-aegon",
+    )
+    require(
+        FORBIDDEN_NAME_TOKEN.search(model["repo"]) is None,
+        f"{where}.repo",
+        "must not contain -it-, -q4-, or -fitq-",
+    )
+    file_name = model["fileName"]
+    require(
+        PLAIN_NAME.fullmatch(file_name) is not None and file_name.endswith(f"-{tier}.aegon"),
+        f"{where}.fileName",
+        "must be a plain name ending in -<tier>.aegon",
+    )
+    require(
+        FORBIDDEN_NAME_TOKEN.search(file_name) is None,
+        f"{where}.fileName",
+        "must not contain -it-, -q4-, or -fitq-",
+    )
     require(
         model["supportsLoops"] == (model["archId"] == DORY2_ARCH_ID),
         f"{where}.supportsLoops",

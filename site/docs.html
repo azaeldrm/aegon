@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-page="docs" data-version="0.2.0" data-theme="dark">
+<html lang="en" data-page="docs" data-version="0.3.0" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -11,8 +11,8 @@
 <meta property="og:title" content="Aegon developer docs">
 <meta property="og:description" content="Add on-device language models to an Android app with Aegon: setup for Kotlin, Expo, Flutter and C, models, backends and fixes.">
 <meta property="og:type" content="website">
-<meta property="og:url" content="https://azaeldrm.github.io/aegon/docs.html">
-<meta property="og:image" content="https://azaeldrm.github.io/aegon/assets/og.jpg">
+<meta property="og:url" content="https://aegoninfer.dev/docs.html">
+<meta property="og:image" content="https://aegoninfer.dev/assets/og.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Aegon: LLM inference on your phone">
@@ -25,6 +25,7 @@
 <link rel="preload" href="assets/fonts/Inter-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="assets/fonts/JetBrainsMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="css/site.css">
+<link rel="stylesheet" href="css/footer.css">
 <script src="js/site.js" defer></script>
 <script src="js/glitch.js" defer></script>
 </head>
@@ -47,7 +48,7 @@
     <header class="head">
       <a class="brand" href="index.html"><svg viewBox="0 0 100 100" aria-hidden="true"><use href="#mark-s"/></svg>AEGON</a>
       <nav class="nav" aria-label="Main">
-        <a href="index.html#benchmarks">Benchmarks</a>
+        <a href="benchmarks.html">Benchmarks</a>
         <a href="index.html#models">Models</a>
         <a href="index.html#how">How it works</a>
         <a href="index.html#app">App</a>
@@ -59,7 +60,7 @@
     <div class="dochead">
       <p class="crumb"><a href="index.html#developers"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M20 12 H5 M11 5.5 L4.5 12 L11 18.5"/></svg>Back to overview</a></p>
       <h1>Developer docs</h1>
-      <p>Run open language models inside your own Android app. Set up your stack in three steps, then read on for models, backends and fixes. Written for <a href="https://github.com/azaeldrm/aegon/releases/tag/v0.2.0">release v0.2.0</a>.</p>
+      <p>Run open language models inside your own Android app. Set up your stack in three steps, then read on for models, backends and fixes. Written for <a href="https://github.com/azaeldrm/aegon/releases/tag/v0.3.0">release v0.3.0</a>.</p>
     </div>
   </div>
 </div>
@@ -75,9 +76,9 @@
         <div class="way" role="tabpanel" id="way-kotlin" aria-labelledby="tab-kotlin">
           <noscript><a id="kotlin"></a></noscript>
           <h3 class="wt">Kotlin / Android</h3>
-          <dl class="spec"><div><dt>Package</dt><dd>dev.aegoninfer:aegon-android:0.2.0</dd></div><div><dt>Needs</dt><dd>Android 10 (API 29) or later</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
-          <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The Android library comes as a local Maven repository in a zip. Unzip it in your project folder.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-android-v0.2.0-maven.zip
-unzip -q aegon-android-v0.2.0-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+          <dl class="spec"><div><dt>Package</dt><dd>dev.aegoninfer:aegon-android:0.3.0</dd></div><div><dt>Needs</dt><dd>Android 10 (API 29) or later</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
+          <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The Android library comes as a local Maven repository in a zip. Unzip it in your project folder.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.3.0/aegon-android-v0.3.0-maven.zip
+unzip -q aegon-android-v0.3.0-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
 <li><div class="tx"><h4>2. Configure</h4><p>Point Gradle at that folder. Turn on legacy packaging so Android extracts the native libraries at install. The app needs the internet permission to download models.</p></div><div class="cds"><div class="fn">settings.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: settings.gradle.kts"><code>dependencyResolutionManagement {
   repositories {
     google()
@@ -89,7 +90,7 @@ unzip -q aegon-android-v0.2.0-maven.zip -d aegon-maven</code></pre><button class
   packaging { jniLibs { useLegacyPackaging = true } }
 }
 dependencies {
-  implementation("dev.aegoninfer:aegon-android:0.2.0")
+  implementation("dev.aegoninfer:aegon-android:0.3.0")
 }</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">app/src/main/AndroidManifest.xml</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 2: app/src/main/AndroidManifest.xml"><code>&lt;uses-permission android:name="android.permission.INTERNET" /&gt;</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
 <li><div class="tx"><h4>3. Stream a chat</h4><p><code>recommendedModel()</code> picks the best model for this phone’s memory and NPU. <code>AegonModelStore</code> fetches it with its draft model, resumes after a cut and checks the SHA-256. <code>formatChatMessages()</code> writes the prompt in the model’s chat format. These calls block, so run them off the main thread.</p></div><div class="cds"><div class="fn">Kotlin</div><div class="box"><pre tabindex="0" aria-label="Kotlin / Android, step 3: Kotlin"><code>import android.util.Log
 import dev.aegoninfer.aegon.*
@@ -121,9 +122,9 @@ AegonEngine.create(context).use { engine -&gt;
         <div class="way" role="tabpanel" id="way-expo" aria-labelledby="tab-expo">
           <noscript><a id="expo"></a></noscript>
           <h3 class="wt">Expo / React Native</h3>
-          <dl class="spec"><div><dt>Package</dt><dd>expo-aegon 0.2.0</dd></div><div><dt>Needs</dt><dd>An Android development build, not Expo Go</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
-          <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>One package with the native libraries already built. No Rust or LLVM needed.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/expo-aegon-v0.2.0.tgz
-npm install ./expo-aegon-v0.2.0.tgz</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+          <dl class="spec"><div><dt>Package</dt><dd>expo-aegon 0.3.0</dd></div><div><dt>Needs</dt><dd>An Android development build, not Expo Go</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
+          <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>One package with the native libraries already built. No Rust or LLVM needed.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.3.0/expo-aegon-v0.3.0.tgz
+npm install ./expo-aegon-v0.3.0.tgz</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
 <li><div class="tx"><h4>2. Configure</h4><p>Add the config plugin, then build the app. The plugin turns on legacy packaging for you. Expo Go cannot load native modules.</p></div><div class="cds"><div class="fn">app.json</div><div class="box"><pre tabindex="0" aria-label="Expo / React Native, step 2: app.json"><code>{
   "expo": {
     "plugins": ["expo-aegon"]
@@ -162,15 +163,15 @@ await Aegon.destroyEngine(engine);</code></pre><button class="copy" type="button
         <div class="way" role="tabpanel" id="way-flutter" aria-labelledby="tab-flutter">
           <noscript><a id="flutter"></a></noscript>
           <h3 class="wt">Flutter</h3>
-          <dl class="spec"><div><dt>Package</dt><dd>aegon_flutter, from Git at v0.2.0</dd></div><div><dt>Needs</dt><dd>Android 12 (API 31) or later</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
-          <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>Add the plugin from Git at the v0.2.0 tag. It is not on pub.dev.</p></div><div class="cds"><div class="fn">pubspec.yaml</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 1: pubspec.yaml"><code>dependencies:
+          <dl class="spec"><div><dt>Package</dt><dd>aegon_flutter, from Git at v0.3.0</dd></div><div><dt>Needs</dt><dd>Android 12 (API 31) or later</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
+          <ol class="how"><li><div class="tx"><h4>1. Install</h4><p>Add the plugin from Git at the v0.3.0 tag. It is not on pub.dev.</p></div><div class="cds"><div class="fn">pubspec.yaml</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 1: pubspec.yaml"><code>dependencies:
   aegon_flutter:
     git:
       url: https://github.com/azaeldrm/aegon.git
-      ref: v0.2.0
+      ref: v0.3.0
       path: bindings/flutter/aegon_flutter</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
-<li><div class="tx"><h4>2. Configure</h4><p>Unzip the Android library in your app folder and point Gradle at it. Turn on legacy packaging so Android extracts the native libraries at install. Release builds need the internet permission to download models.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-android-v0.2.0-maven.zip
-unzip -q aegon-android-v0.2.0-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/build.gradle.kts"><code>allprojects {
+<li><div class="tx"><h4>2. Configure</h4><p>Unzip the Android library in your app folder and point Gradle at it. Turn on legacy packaging so Android extracts the native libraries at install. Release builds need the internet permission to download models.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.3.0/aegon-android-v0.3.0-maven.zip
+unzip -q aegon-android-v0.3.0-maven.zip -d aegon-maven</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div><div class="fn">android/build.gradle.kts</div><div class="box"><pre tabindex="0" aria-label="Flutter, step 2: android/build.gradle.kts"><code>allprojects {
   repositories {
     google()
     mavenCentral()
@@ -213,16 +214,16 @@ Future&lt;String&gt; ask() async {
         <div class="way" role="tabpanel" id="way-c" aria-labelledby="tab-c">
           <noscript><a id="c"></a></noscript>
           <h3 class="wt">C / CLI</h3>
-          <dl class="spec"><div><dt>Package</dt><dd>aegon-native-android-v0.2.0.tar.gz</dd></div><div><dt>Needs</dt><dd>adb, and the Android NDK to compile C</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
-          <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The native bundle holds <code>libaegon.so</code>, the NPU code, <code>aegon.h</code>, <code>aegon-cli</code> and <code>aegon-pack</code>. The model is a separate 1.73 GB file.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.2.0/aegon-native-android-v0.2.0.tar.gz
-tar xzf aegon-native-android-v0.2.0.tar.gz
-cd aegon-native-android-v0.2.0
-curl -LO https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q4.aegon</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+          <dl class="spec"><div><dt>Package</dt><dd>aegon-native-android-v0.3.0.tar.gz</dd></div><div><dt>Needs</dt><dd>adb, and the Android NDK to compile C</dd></div><div><dt>ABIs</dt><dd>arm64-v8a, and x86_64 for emulators</dd></div></dl>
+          <ol class="how"><li><div class="tx"><h4>1. Download</h4><p>The native bundle holds <code>libaegon.so</code>, the NPU code, <code>aegon.h</code>, <code>aegon-cli</code> and <code>aegon-pack</code>. The model is a separate 1.73 GB file.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 1: Terminal"><code>curl -LO https://github.com/azaeldrm/aegon/releases/download/v0.3.0/aegon-native-android-v0.3.0.tar.gz
+tar xzf aegon-native-android-v0.3.0.tar.gz
+cd aegon-native-android-v0.3.0
+curl -LO https://huggingface.co/AegonInfer/Qwen3.5-2B-S-aegon/resolve/main/Qwen3.5-2B-S.aegon</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
 <li><div class="tx"><h4>2. Run on a phone</h4><p>Push the tool, the NPU code and the model over adb, then ask a question. Keep the model family in the file name: the tool picks the chat format from it.</p></div><div class="cds"><div class="fn">Terminal</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 2: Terminal"><code>adb shell mkdir -p /data/local/tmp/aegon
 adb push bin/aegon-cli dsp/libaegon_dsp_skel.so /data/local/tmp/aegon/
-adb push Qwen3.5-2B-q4.aegon /data/local/tmp/aegon/
+adb push Qwen3.5-2B-S.aegon /data/local/tmp/aegon/
 adb shell "cd /data/local/tmp/aegon &amp;&amp; ./aegon-cli \
-  Qwen3.5-2B-q4.aegon 'What is an NPU?' --backend auto --stats"</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
+  Qwen3.5-2B-S.aegon 'What is an NPU?' --backend auto --stats"</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div></div></li>
 <li><div class="tx"><h4>3. Stream a chat from C</h4><p>The C API takes a finished prompt, so write it in the model’s chat format. Build against <code>aegon.h</code> with the Android NDK, then run it beside <code>libaegon.so</code>.</p></div><div class="cds"><div class="fn">hello.c</div><div class="box"><pre tabindex="0" aria-label="C / CLI, step 3: hello.c"><code>#include &lt;stdio.h&gt;
 #include &lt;string.h&gt;
 #include "aegon.h"
@@ -249,7 +250,7 @@ int main(void) {
 
     int ok =
         aegon_engine_create(&amp;engine_opts, &amp;engine) == AEGON_OK &amp;&amp;
-        aegon_model_load(engine, "Qwen3.5-2B-q4.aegon", &amp;model) == AEGON_OK &amp;&amp;
+        aegon_model_load(engine, "Qwen3.5-2B-S.aegon", &amp;model) == AEGON_OK &amp;&amp;
         aegon_session_create(model, &amp;session_opts, &amp;session) == AEGON_OK &amp;&amp;
         aegon_generate(session, prompt, strlen(prompt), 256,
                        on_token, NULL) == AEGON_OK;
@@ -281,16 +282,20 @@ adb shell "cd /data/local/tmp/aegon &amp;&amp; LD_LIBRARY_PATH=. ./hello"</code>
 </tbody></table>
         <h3 id="catalog">The catalog</h3>
         <p>To choose a model yourself, look it up by ID: <code>AegonCatalog.find(id)</code> in Kotlin, <code>findModel(id)</code> in Expo and Flutter. Then download and load it the same way.</p>
-        <table class="grid "><caption class="vh">Models in the v0.2.0 catalog</caption><thead><tr><th scope="col">Model</th><th scope="col">ID</th><th scope="col">Tier</th><th scope="col">Needs</th><th scope="col">Download</th><th scope="col">Runs on</th></tr></thead><tbody><tr><th scope="row">LFM3-1.7B</th><td data-l="ID"><span><code>lfm3-1.7b</code></span></td><td data-l="Tier"><span>S</span></td><td data-l="Needs"><span>6 GB</span></td><td data-l="Download"><span>0.98 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+        <table class="grid "><caption class="vh">Models in the v0.3.0 catalog</caption><thead><tr><th scope="col">Model</th><th scope="col">ID</th><th scope="col">Tier</th><th scope="col">Needs</th><th scope="col">Download</th><th scope="col">Runs on</th></tr></thead><tbody><tr><th scope="row">LFM3-1.7B</th><td data-l="ID"><span><code>lfm3-1.7b</code></span></td><td data-l="Tier"><span>S</span></td><td data-l="Needs"><span>6 GB</span></td><td data-l="Download"><span>0.98 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
 <tr><th scope="row">MiniCPM5-2B</th><td data-l="ID"><span><code>minicpm5-2b</code></span></td><td data-l="Tier"><span>S</span></td><td data-l="Needs"><span>8 GB</span></td><td data-l="Download"><span>1.42 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
 <tr><th scope="row">Qwen3.5-2B</th><td data-l="ID"><span><code>qwen3.5-2b</code></span></td><td data-l="Tier"><span>S</span></td><td data-l="Needs"><span>8 GB</span></td><td data-l="Download"><span>1.73 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
 <tr><th scope="row">Granite 4.2 3B</th><td data-l="ID"><span><code>granite-4.2-3b</code></span></td><td data-l="Tier"><span>S</span></td><td data-l="Needs"><span>8 GB</span></td><td data-l="Download"><span>2.06 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+<tr><th scope="row">Nemotron-Dory2.0-4B</th><td data-l="ID"><span><code>nemotron-dory2.0-4b</code></span></td><td data-l="Tier"><span>M</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>2.28 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
 <tr><th scope="row">Gemma 4 E2B</th><td data-l="ID"><span><code>gemma-4-e2b</code></span></td><td data-l="Tier"><span>M</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>2.95 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+<tr><th scope="row">Granite 4.2 8B (M)</th><td data-l="ID"><span><code>granite-4.2-8b-m</code></span></td><td data-l="Tier"><span>M</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>2.96 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
 <tr><th scope="row">Qwen3.5-4B</th><td data-l="ID"><span><code>qwen3.5-4b</code></span></td><td data-l="Tier"><span>M</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>3.06 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
 <tr><th scope="row">Gemma 4 E4B</th><td data-l="ID"><span><code>gemma-4-e4b</code></span></td><td data-l="Tier"><span>L</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>4.55 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
 <tr><th scope="row">Granite 4.2 8B</th><td data-l="ID"><span><code>granite-4.2-8b</code></span></td><td data-l="Tier"><span>L</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>4.95 GB</span></td><td data-l="Runs on"><span>GPU or CPU</span></td></tr>
+<tr><th scope="row">Qwen4-35B-A3B (M)</th><td data-l="ID"><span><code>qwen4-35b-a3b-m</code></span></td><td data-l="Tier"><span>M</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>17.3 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
+<tr><th scope="row">Qwen4-35B-A3B</th><td data-l="ID"><span><code>qwen4-35b-a3b</code></span></td><td data-l="Tier"><span>L</span></td><td data-l="Needs"><span>12 GB</span></td><td data-l="Download"><span>18.5 GB</span></td><td data-l="Runs on"><span>NPU, GPU or CPU</span></td></tr>
 </tbody></table>
-        <p class="note">Downloads go to <code>aegon-models</code> in the app’s private files. They resume after a cut, and a file is only used once its SHA-256 matches. See <a href="index.html#benchmarks">how fast each model runs</a>.</p>
+        <p class="note">Downloads go to <code>aegon-models</code> in the app’s private files. They resume after a cut, and a file is only used once its SHA-256 matches. See <a href="benchmarks.html">how fast each model runs</a>.</p>
         <h3 id="drafts">Draft models</h3>
         <p>Some models ship with a small draft model that guesses a few tokens ahead. The main model checks the guesses in one step and keeps the right ones, so the reply can come faster. The download includes it by default. Attach it with <code>setDraftModel()</code> before the first prompt, as in the quickstart. Pass <code>includeDrafter</code> as false to skip it and save space.</p>
         <h3 id="own-weights">Your own weights</h3>
@@ -324,7 +329,7 @@ cargo build --release --locked -p aegon-core --bin aegon_pack
         <h2>Backends and runtime</h2>
         <p class="sub">Leave the backend on automatic and Aegon tries each processor in this order when it loads a model.</p>
         <ol class="order">
-          <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg><h3>Hexagon NPU</h3><p>Snapdragon 8 Gen 3 phones on Android 12 or later. Uses the least memory.</p></li>
+          <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg><h3>Hexagon NPU</h3><p>Tested on Snapdragon 888, 8+ Gen 1 and 8 Gen 3. Needs Android 12 or later. Uses the least memory.</p></li>
           <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg><h3>Vulkan GPU</h3><p>When the NPU is missing or the model does not fit on it.</p></li>
           <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg><h3>CPU</h3><p>When neither can load the model, and always in the emulator.</p></li>
         </ol>
@@ -442,13 +447,13 @@ await reply.cancel(); <i class="cm">// stops the native work too</i></code></pre
       <section id="fixes">
         <h2>Fixes</h2>
         <p class="sub">What to check when something does not work.</p>
-        <dl class="fixes"><div><dt>Gradle cannot find aegon-android</dt><dd>The repository path is wrong. In a Kotlin app, <code>aegon-maven</code> sits beside <code>settings.gradle.kts</code>. In Flutter it sits beside <code>pubspec.yaml</code>.</dd></div><div><dt>The log says extractNativeLibs is not enabled</dt><dd>Set <code>useLegacyPackaging = true</code> in the app module’s <code>build.gradle.kts</code> and reinstall. Without it, Android leaves the libraries inside the APK and the NPU cannot be used.</dd></div><div><dt>The manifest merger rejects minSdk</dt><dd>The Android library needs <code>minSdk = 29</code>. The Flutter plugin needs <code>31</code>.</dd></div><div><dt>Expo cannot find the native module</dt><dd>You are in Expo Go, or the app was built before the plugin was added. Run <code>npx expo prebuild --platform android</code>, then <code>npx expo run:android</code>.</dd></div><div><dt>The download fails at once</dt><dd>Add the <code>INTERNET</code> permission. The Wi-Fi-only option also needs <code>ACCESS_NETWORK_STATE</code>.</dd></div><div><dt>The app freezes while it writes</dt><dd>The Kotlin calls block. Run the download, the load and <code>generate()</code> on a background thread.</dd></div><div><dt>It runs on the GPU, not the NPU</dt><dd>Aegon’s NPU code is for Hexagon v75, the NPU in the Snapdragon 8 Gen 3. Other phones use the GPU or the CPU.</dd></div><div><dt>It is slow in the emulator</dt><dd>Emulators use the x86_64 library, which runs on the CPU only. Measure speed on a phone.</dd></div><div><dt>Android refuses to install a native app</dt><dd>Never put <code>libaegon_dsp_skel.so</code> in <code>jniLibs</code>. Ship it in <code>assets</code>, extract it at run time and pass its folder as <code>dsp_lib_dir</code>. The Kotlin, Expo and Flutter packages do this for you.</dd></div></dl>
+        <dl class="fixes"><div><dt>Gradle cannot find aegon-android</dt><dd>The repository path is wrong. In a Kotlin app, <code>aegon-maven</code> sits beside <code>settings.gradle.kts</code>. In Flutter it sits beside <code>pubspec.yaml</code>.</dd></div><div><dt>The log says extractNativeLibs is not enabled</dt><dd>Set <code>useLegacyPackaging = true</code> in the app module’s <code>build.gradle.kts</code> and reinstall. Without it, Android leaves the libraries inside the APK and the NPU cannot be used.</dd></div><div><dt>The manifest merger rejects minSdk</dt><dd>The Android library needs <code>minSdk = 29</code>. The Flutter plugin needs <code>31</code>.</dd></div><div><dt>Expo cannot find the native module</dt><dd>You are in Expo Go, or the app was built before the plugin was added. Run <code>npx expo prebuild --platform android</code>, then <code>npx expo run:android</code>.</dd></div><div><dt>The download fails at once</dt><dd>Add the <code>INTERNET</code> permission. The Wi-Fi-only option also needs <code>ACCESS_NETWORK_STATE</code>.</dd></div><div><dt>The app freezes while it writes</dt><dd>The Kotlin calls block. Run the download, the load and <code>generate()</code> on a background thread.</dd></div><div><dt>It runs on the GPU, not the NPU</dt><dd>Aegon’s NPU code has been tested on Hexagon v68, v69 and v75. On v68 and v69, models that need more than about 1.5 GiB of NPU memory run on the GPU.</dd></div><div><dt>It is slow in the emulator</dt><dd>Emulators use the x86_64 library, which runs on the CPU only. Measure speed on a phone.</dd></div><div><dt>Android refuses to install a native app</dt><dd>Never put <code>libaegon_dsp_skel.so</code> in <code>jniLibs</code>. Ship it in <code>assets</code>, extract it at run time and pass its folder as <code>dsp_lib_dir</code>. The Kotlin, Expo and Flutter packages do this for you.</dd></div></dl>
       </section>
 
       <section id="reference">
         <h2>Reference</h2>
         <p class="sub">The source of truth for everything above, on GitHub under the MIT licence.</p>
-        <div class="refs"><div class="rg"><h3>Guides</h3><ul><li><a href="https://github.com/azaeldrm/aegon/blob/main/docs/quickstart.md"><b>Quickstart</b><span>Every stack, the CLI flags and packing, in one file</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/docs/ARCHITECTURE.md"><b>Architecture</b><span>How the crates, kernels and shaders fit together</span></a></li></ul></div><div class="rg"><h3>APIs</h3><ul><li><a href="https://github.com/azaeldrm/aegon/blob/main/include/aegon.h"><b>aegon.h</b><span>The whole C API, with its contract in comments</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/bindings/expo-aegon/README.md"><b>expo-aegon</b><span>Expo and React Native: API, ABIs and native builds</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/bindings/flutter/aegon_flutter/README.md"><b>aegon_flutter</b><span>Flutter: streams, handles, memory and packing</span></a></li></ul></div><div class="rg"><h3>Releases and results</h3><ul><li><a href="https://github.com/azaeldrm/aegon/releases/tag/v0.2.0"><b>v0.2.0 release</b><span>Libraries, tools, the benchmark app and checksums</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/BENCHMARKS.md"><b>Benchmarks</b><span>Every measurement behind the numbers on this site</span></a></li></ul></div></div>
+        <div class="refs"><div class="rg"><h3>Guides</h3><ul><li><a href="https://github.com/azaeldrm/aegon/blob/main/docs/quickstart.md"><b>Quickstart</b><span>Every stack, the CLI flags and packing, in one file</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/docs/ARCHITECTURE.md"><b>Architecture</b><span>How the crates, kernels and shaders fit together</span></a></li></ul></div><div class="rg"><h3>APIs</h3><ul><li><a href="https://github.com/azaeldrm/aegon/blob/main/include/aegon.h"><b>aegon.h</b><span>The whole C API, with its contract in comments</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/bindings/expo-aegon/README.md"><b>expo-aegon</b><span>Expo and React Native: API, ABIs and native builds</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/bindings/flutter/aegon_flutter/README.md"><b>aegon_flutter</b><span>Flutter: streams, handles, memory and packing</span></a></li></ul></div><div class="rg"><h3>Releases and results</h3><ul><li><a href="https://github.com/azaeldrm/aegon/releases/tag/v0.3.0"><b>v0.3.0 release</b><span>Libraries, tools, the benchmark app and checksums</span></a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/BENCHMARKS.md"><b>Benchmarks</b><span>How the S24 Ultra numbers on this site were measured</span></a></li></ul></div></div>
       </section>
     </div>
   </div>
@@ -457,7 +462,7 @@ await reply.cancel(); <i class="cm">// stops the native work too</i></code></pre
 <footer>
   <div class="col">
     <svg class="lock" viewBox="0 0 208.2 64" role="img" aria-label="Aegon"><use href="#lockup"/></svg>
-    <p>On-device LLM inference for Android. This site sets no cookies and loads nothing from other sites.</p>
+    <ul class="links"><li><a href="docs.html">All documentation</a></li><li><a href="https://github.com/azaeldrm/aegon/releases/tag/v0.3.0">v0.3.0 downloads</a></li><li><a href="https://github.com/azaeldrm/aegon">Source on GitHub</a></li><li><a href="https://github.com/azaeldrm/aegon/blob/main/LICENSE">MIT licence</a></li></ul>
   </div>
 </footer>
 </body>

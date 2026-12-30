@@ -348,8 +348,8 @@ class PublishHfValidationTest(unittest.TestCase):
         config, weights = model["drafter"]["files"]
         vfiles = [
             publish_hf.ValidatedFile(
-                relpath="LFM3-1.7B-q4.aegon",
-                local_path=Path("LFM3-1.7B-q4.aegon"),
+                relpath="LFM3-1.7B-S.aegon",
+                local_path=Path("LFM3-1.7B-S.aegon"),
                 size=model["sizeBytes"],
                 sha256=model["sha256"],
                 git_blob_sha1="0" * 40,
@@ -375,7 +375,7 @@ class PublishHfValidationTest(unittest.TestCase):
         ]
         manifest = publish_hf.build_manifest(
             entry=entry,
-            full_repo_id="AegonInfer/LFM3-1.7B-aegon",
+            full_repo_id="AegonInfer/LFM3-1.7B-S-aegon",
             validated_files=vfiles,
             upstream_revision=entry.upstream_revision,
         )
@@ -393,7 +393,7 @@ class PublishHfValidationTest(unittest.TestCase):
 
         card = publish_hf.render_model_card(
             entry=entry,
-            full_repo_id="AegonInfer/LFM3-1.7B-aegon",
+            full_repo_id="AegonInfer/LFM3-1.7B-S-aegon",
             validated_files=vfiles,
             bench_header=o1_hdr,
             bench_rows=o1_rows,
@@ -424,8 +424,8 @@ class PublishHfValidationTest(unittest.TestCase):
         entry = publish_hf.select_models(["lfm3-1.7b"], include_wave2=False)[0]
         vfiles = [
             publish_hf.ValidatedFile(
-                relpath="LFM3-1.7B-q4.aegon",
-                local_path=Path("/tmp/LFM3-1.7B-q4.aegon"),
+                relpath="LFM3-1.7B-S.aegon",
+                local_path=Path("/tmp/LFM3-1.7B-S.aegon"),
                 size=100,
                 sha256="a" * 64,
                 git_blob_sha1="0" * 40,
@@ -451,7 +451,7 @@ class PublishHfValidationTest(unittest.TestCase):
         ]
         prep = publish_hf.PreparedRepo(
             entry=entry,
-            full_repo_id="AegonInfer/LFM3-1.7B-aegon",
+            full_repo_id="AegonInfer/LFM3-1.7B-S-aegon",
             artifacts_repo_dir=Path("/tmp/in"),
             out_repo_dir=Path("/tmp/out"),
             validated_files=vfiles,
@@ -475,7 +475,7 @@ class PublishHfValidationTest(unittest.TestCase):
                 "manifest.json",
                 "drafter/config.json",
                 "drafter/model.safetensors",
-                "LFM3-1.7B-q4.aegon",
+                "LFM3-1.7B-S.aegon",
             ],
         )
 
@@ -505,6 +505,20 @@ class PublishHfValidationTest(unittest.TestCase):
             env = captured["env"]
             assert isinstance(env, dict)
             self.assertEqual(env["AEGON_VK_DEVICE"], "1")
+
+    def test_resolve_legal_files_allows_external_other_license_link(self) -> None:
+        entry = publish_hf.select_models(["nemotron-dory2.0-4b"], include_wave2=True)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            lic_path, origin, notice_path = publish_hf.resolve_legal_files(
+                entry,
+                hf_models_dirs=[Path(tmp)],
+                license_cache_dir=Path(tmp) / "cache",
+                apache_template_path=Path(tmp) / "APACHE",
+                hf_bin="hf",
+            )
+            self.assertIsNone(lic_path)
+            self.assertEqual(origin, "external_link")
+            self.assertIsNone(notice_path)
 
 
 if __name__ == "__main__":

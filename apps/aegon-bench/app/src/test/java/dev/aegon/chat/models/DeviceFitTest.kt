@@ -116,10 +116,12 @@ class DeviceFitTest {
   @Test
   fun granite8BIsVulkanOnlyAndDisallowsHexagon() {
     assertTrue(ModelCatalog.GRANITE_42_8B.vulkanOnly)
+    assertTrue(ModelCatalog.isVulkanOnly("Granite-4.2-8B-L.aegon"))
     assertTrue(ModelCatalog.isVulkanOnly("granite-4.2-8b-q4.aegon"))
     assertTrue(ModelCatalog.isVulkanOnly("granite-4.2-8b"))
-    assertFalse(ModelCatalog.isVulkanOnly("granite-4.2-3b-q4.aegon"))
-    assertFalse(ModelCatalog.isVulkanOnly("LFM3-1.7B-q4.aegon"))
+    assertFalse(ModelCatalog.isVulkanOnly("Granite-4.2-8B-M.aegon"))
+    assertFalse(ModelCatalog.isVulkanOnly("Granite-4.2-3B-S.aegon"))
+    assertFalse(ModelCatalog.isVulkanOnly("LFM3-1.7B-S.aegon"))
 
     assertFalse(DeviceFit.supportsBackend(vulkanOnly = true, Backend.HEXAGON))
     assertTrue(DeviceFit.supportsBackend(vulkanOnly = true, Backend.VULKAN))
