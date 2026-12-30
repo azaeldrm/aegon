@@ -837,6 +837,19 @@ static __attribute__((noinline)) void hmx_expand_q3_32rows_kchunk(
     }
 }
 
+#if defined(__hexagon__) && defined(__HMX__)
+#define AEGON_HMX_COMPILED 1
+#else
+#define AEGON_HMX_COMPILED 0
+#endif
+
+#if AEGON_HMX_COMPILED || (defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__))
+#define AEGON_HMX_ACTIVE 1
+#else
+#define AEGON_HMX_ACTIVE 0
+#endif
+
+#if AEGON_HMX_ACTIVE
 static const int16_t g_fitq_centre_x2[16] = {
     3, 2, 15, 30, 30, 30, 45, 45, 38, 42, 57, 57, 229, 195, 240, 256
 };
@@ -1328,6 +1341,7 @@ static __attribute__((noinline)) void hmx_expand_fitq_32rows_kchunk(
         );
     }
 }
+#endif
 
 static inline void hmx_expand_mat_32rows_kchunk(
     uint32_t dtype,
@@ -1342,9 +1356,12 @@ static inline void hmx_expand_mat_32rows_kchunk(
     uint32_t striped,
     hmx_thr_scratch_t * __restrict scr
 ) {
+#if AEGON_HMX_ACTIVE
     if (dtype == MAT_DTYPE_FITQ) {
         hmx_expand_fitq_32rows_kchunk(dst_tiles, qs_all, r0, cols, k0, k_len, scr);
-    } else if (dtype == MAT_DTYPE_Q3_G32) {
+    } else
+#endif
+    if (dtype == MAT_DTYPE_Q3_G32) {
         hmx_expand_q3_32rows_kchunk(dst_tiles, qs_all, hi_all, sc_all, r0, cols, k0, k_len, striped, scr);
     } else {
         hmx_expand_q4_32rows_kchunk(dst_tiles, qs_all, sc_all, r0, cols, k0, k_len, striped, scr);
@@ -1587,18 +1604,6 @@ static __attribute__((noinline)) void hmx_unpack_out_fitq_32rows(
 #endif
 
 #ifndef AEGON_HMX_PACK_ONLY
-
-#if defined(__hexagon__) && defined(__HMX__)
-#define AEGON_HMX_COMPILED 1
-#else
-#define AEGON_HMX_COMPILED 0
-#endif
-
-#if AEGON_HMX_COMPILED || (defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__))
-#define AEGON_HMX_ACTIVE 1
-#else
-#define AEGON_HMX_ACTIVE 0
-#endif
 
 #if defined(AEGON_HMX_HOST_SIM) && !defined(__hexagon__)
 static volatile int32_t g_hmx_sim_fail_after = -1;

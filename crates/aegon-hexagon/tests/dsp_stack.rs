@@ -505,6 +505,7 @@ fn dsp_v68_builds_cleanly_and_fits_stack() {
         ("run_q3_gemm_batch_udma_slice", 14_000),
         ("run_q4_gemm_glu_quant_b_udma_slice", 14_000),
         ("run_q3_gemm_glu_quant_b_udma_slice", 14_000),
+        ("run_fitq_dense_gemv_slice", 2_560),
         ("run_fitq_experts_slice", 2_560),
         ("run_fitq_experts_batch_slice", 2_560),
     ] {
