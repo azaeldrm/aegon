@@ -27,6 +27,8 @@ expected_native_files = {
     f"{tar_top}/bin/aegon-cli",
     f"{tar_top}/dsp/libaegon_dsp_skel.so",
     f"{tar_top}/dsp/libaegon_dsp_skel.so.sha256",
+    f"{tar_top}/dsp/libaegon_dsp_skel_v68.so",
+    f"{tar_top}/dsp/libaegon_dsp_skel_v68.so.sha256",
     f"{tar_top}/include/aegon.h",
     f"{tar_top}/lib/arm64-v8a/libaegon.so",
     f"{tar_top}/lib/x86_64/libaegon.so",
@@ -174,13 +176,14 @@ for member_name, exp_machine, exp_types, desc in elf64_native:
         check_elf64(member_name, native_files[member_name], exp_machine, exp_types, desc)
         check_no_build_paths(member_name, native_files[member_name])
 
-dsp_member = f"{tar_top}/dsp/libaegon_dsp_skel.so"
-sha_member = f"{tar_top}/dsp/libaegon_dsp_skel.so.sha256"
-if dsp_member in native_files:
-    check_elf32_hex(dsp_member, native_files[dsp_member])
-    check_no_build_paths(dsp_member, native_files[dsp_member])
-if dsp_member in native_files and sha_member in native_files:
-    check_dsp_sha256(dsp_member, native_files[dsp_member], native_files[sha_member])
+for skel_name in ("libaegon_dsp_skel.so", "libaegon_dsp_skel_v68.so"):
+    dsp_member = f"{tar_top}/dsp/{skel_name}"
+    sha_member = f"{tar_top}/dsp/{skel_name}.sha256"
+    if dsp_member in native_files:
+        check_elf32_hex(dsp_member, native_files[dsp_member])
+        check_no_build_paths(dsp_member, native_files[dsp_member])
+    if dsp_member in native_files and sha_member in native_files:
+        check_dsp_sha256(dsp_member, native_files[dsp_member], native_files[sha_member])
 if f"{tar_top}/README-native.txt" in native_files:
     check_no_build_paths(f"{tar_top}/README-native.txt", native_files[f"{tar_top}/README-native.txt"])
 
@@ -241,6 +244,8 @@ required_expo_core = [
     "package/android/prebuilt/lib/x86_64/libaegon.so",
     "package/android/prebuilt/dsp/libaegon_dsp_skel.so",
     "package/android/prebuilt/dsp/libaegon_dsp_skel.so.sha256",
+    "package/android/prebuilt/dsp/libaegon_dsp_skel_v68.so",
+    "package/android/prebuilt/dsp/libaegon_dsp_skel_v68.so.sha256",
     "package/android/prebuilt/include/aegon.h",
 ]
 for req in required_expo_core:
@@ -272,19 +277,26 @@ for rel, exp_mach in prebuilt_pairs:
         if native_key in native_files and expo_files[expo_key] != native_files[native_key]:
             errors.append(f"{expo_key} does not match {native_key} byte-for-byte")
 
-for rel in ("dsp/libaegon_dsp_skel.so", "dsp/libaegon_dsp_skel.so.sha256", "include/aegon.h"):
+for rel in (
+    "dsp/libaegon_dsp_skel.so",
+    "dsp/libaegon_dsp_skel.so.sha256",
+    "dsp/libaegon_dsp_skel_v68.so",
+    "dsp/libaegon_dsp_skel_v68.so.sha256",
+    "include/aegon.h",
+):
     expo_key = f"package/android/prebuilt/{rel}"
     native_key = f"{tar_top}/{rel}"
     if expo_key in expo_files and native_key in native_files and expo_files[expo_key] != native_files[native_key]:
         errors.append(f"{expo_key} does not match {native_key} byte-for-byte")
 
-expo_dsp = "package/android/prebuilt/dsp/libaegon_dsp_skel.so"
-expo_sha = "package/android/prebuilt/dsp/libaegon_dsp_skel.so.sha256"
-if expo_dsp in expo_files:
-    check_elf32_hex(expo_dsp, expo_files[expo_dsp])
-    check_no_build_paths(expo_dsp, expo_files[expo_dsp])
-if expo_dsp in expo_files and expo_sha in expo_files:
-    check_dsp_sha256(expo_dsp, expo_files[expo_dsp], expo_files[expo_sha])
+for skel_name in ("libaegon_dsp_skel.so", "libaegon_dsp_skel_v68.so"):
+    expo_dsp = f"package/android/prebuilt/dsp/{skel_name}"
+    expo_sha = f"package/android/prebuilt/dsp/{skel_name}.sha256"
+    if expo_dsp in expo_files:
+        check_elf32_hex(expo_dsp, expo_files[expo_dsp])
+        check_no_build_paths(expo_dsp, expo_files[expo_dsp])
+    if expo_dsp in expo_files and expo_sha in expo_files:
+        check_dsp_sha256(expo_dsp, expo_files[expo_dsp], expo_files[expo_sha])
 
 if not missing_expo and not extra_expo:
     print(f"  OK: Expo tarball listing matches expected layout ({len(expo_files)} files, version={npm_version})")

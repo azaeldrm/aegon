@@ -382,21 +382,22 @@ with zipfile.ZipFile(apk_path, "r") as zf:
         else:
             check_elf64(entry, zf.read(entry), mach, is_jni)
 
-    dsp_entry = "assets/dsp/libaegon_dsp_skel.so"
-    if dsp_entry not in name_set:
-        errors.append(f"Missing required DSP asset: {dsp_entry}")
-    else:
-        dsp_bytes = zf.read(dsp_entry)
-        if len(dsp_bytes) < 52 or dsp_bytes[:4] != b"\x7fELF" or dsp_bytes[4] != 1 or struct.unpack_from("<H", dsp_bytes, 18)[0] != 164:
-            errors.append(f"{dsp_entry}: not an ELF32 Hexagon binary")
-        sha_entry = "assets/dsp/libaegon_dsp_skel.so.sha256"
-        if req_sha and sha_entry not in name_set:
-            errors.append(f"Missing required DSP hash asset: {sha_entry}")
-        elif sha_entry in name_set:
-            want = zf.read(sha_entry).decode("utf-8", errors="replace").strip().split()[0].lower()
-            got = hashlib.sha256(dsp_bytes).hexdigest()
-            if want != got:
-                errors.append(f"{sha_entry}: mismatch (expected {want}, got {got})")
+    for skel_name in ("libaegon_dsp_skel.so", "libaegon_dsp_skel_v68.so"):
+        dsp_entry = f"assets/dsp/{skel_name}"
+        if dsp_entry not in name_set:
+            errors.append(f"Missing required DSP asset: {dsp_entry}")
+        else:
+            dsp_bytes = zf.read(dsp_entry)
+            if len(dsp_bytes) < 52 or dsp_bytes[:4] != b"\x7fELF" or dsp_bytes[4] != 1 or struct.unpack_from("<H", dsp_bytes, 18)[0] != 164:
+                errors.append(f"{dsp_entry}: not an ELF32 Hexagon binary")
+            sha_entry = f"assets/dsp/{skel_name}.sha256"
+            if req_sha and sha_entry not in name_set:
+                errors.append(f"Missing required DSP hash asset: {sha_entry}")
+            elif sha_entry in name_set:
+                want = zf.read(sha_entry).decode("utf-8", errors="replace").strip().split()[0].lower()
+                got = hashlib.sha256(dsp_bytes).hexdigest()
+                if want != got:
+                    errors.append(f"{sha_entry}: mismatch (expected {want}, got {got})")
 
 if errors:
     for err in errors:
@@ -688,6 +689,12 @@ run_case_tiers() {
     :expo-aegon:assembleRelease "-PaegonPrebuiltDir=${missing_file_dir}" || return 1
 
   cp -f "${prebuilt_extract}/dsp/libaegon_dsp_skel.so" "${missing_file_dir}/dsp/libaegon_dsp_skel.so" || return 1
+  rm -f "${missing_file_dir}/dsp/libaegon_dsp_skel_v68.so" || return 1
+  run_gradle_expect_fail "tiers/missing-dsp-v68" "libaegon_dsp_skel_v68\.so" \
+    "${android_dir}" "${LOGS_DIR}/tier-missing-dsp-v68.log" \
+    :expo-aegon:assembleRelease "-PaegonPrebuiltDir=${missing_file_dir}" || return 1
+
+  cp -f "${prebuilt_extract}/dsp/libaegon_dsp_skel_v68.so" "${missing_file_dir}/dsp/libaegon_dsp_skel_v68.so" || return 1
   rm -f "${missing_file_dir}/include/aegon.h" || return 1
   run_gradle_expect_fail "tiers/missing-header" "aegon\.h" \
     "${android_dir}" "${LOGS_DIR}/tier-missing-header.log" \

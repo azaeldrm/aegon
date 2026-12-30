@@ -550,7 +550,7 @@ static __attribute__((noinline)) void fitq_block_epilogue(
 ) {
     HVX_Vector vs = hvx_splat_f32(scale);
     for (uint32_t i = 0u; i < n_vec; i++) {
-        HVX_Vector f = Q6_Vsf_equals_Vw(acc[i]);
+        HVX_Vector f = aegon_vsf_from_vw(acc[i]);
         HVX_Vector p = Q6_Vqf32_vmpy_VsfVsf(f, vs);
         y_acc[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(p, y_acc[i]));
     }
@@ -750,13 +750,13 @@ static __attribute__((noinline)) void fitq_a8_quant_blk128(
         dst_scale[b] = sc;
         HVX_Vector vs = hvx_splat_f32(s_inv);
         HVX_Vector vmag = hvx_splat_f32(12582912.0f);
-        HVX_Vector q0 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
+        HVX_Vector q0 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
             Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v0, vs), vmag)), vmag)));
-        HVX_Vector q1 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
+        HVX_Vector q1 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
             Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v1, vs), vmag)), vmag)));
-        HVX_Vector q2 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
+        HVX_Vector q2 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
             Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v2, vs), vmag)), vmag)));
-        HVX_Vector q3 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
+        HVX_Vector q3 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
             Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v3, vs), vmag)), vmag)));
         q0 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(q0, v127), vm127);
         q1 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(q1, v127), vm127);

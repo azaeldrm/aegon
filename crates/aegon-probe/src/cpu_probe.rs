@@ -64,54 +64,62 @@ pub fn run_cpu_probe() -> String {
 
     #[cfg(target_arch = "aarch64")]
     {
-        for &threads in &[1usize, 4, n_cpus] {
-            if threads > n_cpus {
-                continue;
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            for &threads in &[1usize, 4, n_cpus] {
+                if threads > n_cpus {
+                    continue;
+                }
+                let loop_iters: u64 = 10_000_000;
+                let t0 = Instant::now();
+                let mut handles = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    handles.push(std::thread::spawn(move || unsafe { bench_sdot_asm(loop_iters) }));
+                }
+                let mut chk = 0u64;
+                for h in handles {
+                    chk ^= h.join().unwrap_or(0);
+                }
+                let dt = t0.elapsed().as_secs_f64();
+                let total_ops = (threads as f64) * (loop_iters as f64) * 256.0;
+                let gops = total_ops / dt / 1e9;
+                let _ = writeln!(
+                    out,
+                    "  CPU INT8 sdot ({threads} thr): {gops:.1} GOPS ({:.2} ms, chk=0x{:x})",
+                    dt * 1e3,
+                    chk & 0xffff
+                );
             }
-            let loop_iters: u64 = 10_000_000;
-            let t0 = Instant::now();
-            let mut handles = Vec::with_capacity(threads);
-            for _ in 0..threads {
-                handles.push(std::thread::spawn(move || unsafe { bench_sdot_asm(loop_iters) }));
-            }
-            let mut chk = 0u64;
-            for h in handles {
-                chk ^= h.join().unwrap_or(0);
-            }
-            let dt = t0.elapsed().as_secs_f64();
-            let total_ops = (threads as f64) * (loop_iters as f64) * 256.0;
-            let gops = total_ops / dt / 1e9;
-            let _ = writeln!(
-                out,
-                "  CPU INT8 sdot ({threads} thr): {gops:.1} GOPS ({:.2} ms, chk=0x{:x})",
-                dt * 1e3,
-                chk & 0xffff
-            );
+        } else {
+            let _ = writeln!(out, "  CPU INT8 sdot: unsupported (no dotprod)");
         }
 
-        for &threads in &[1usize, 4, n_cpus] {
-            if threads > n_cpus {
-                continue;
+        if std::arch::is_aarch64_feature_detected!("i8mm") {
+            for &threads in &[1usize, 4, n_cpus] {
+                if threads > n_cpus {
+                    continue;
+                }
+                let loop_iters: u64 = 10_000_000;
+                let t0 = Instant::now();
+                let mut handles = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    handles.push(std::thread::spawn(move || unsafe { bench_smmla_asm(loop_iters) }));
+                }
+                let mut chk = 0u64;
+                for h in handles {
+                    chk ^= h.join().unwrap_or(0);
+                }
+                let dt = t0.elapsed().as_secs_f64();
+                let total_ops = (threads as f64) * (loop_iters as f64) * 512.0;
+                let gops = total_ops / dt / 1e9;
+                let _ = writeln!(
+                    out,
+                    "  CPU INT8 smmla ({threads} thr): {gops:.1} GOPS ({:.2} ms, chk=0x{:x})",
+                    dt * 1e3,
+                    chk & 0xffff
+                );
             }
-            let loop_iters: u64 = 10_000_000;
-            let t0 = Instant::now();
-            let mut handles = Vec::with_capacity(threads);
-            for _ in 0..threads {
-                handles.push(std::thread::spawn(move || unsafe { bench_smmla_asm(loop_iters) }));
-            }
-            let mut chk = 0u64;
-            for h in handles {
-                chk ^= h.join().unwrap_or(0);
-            }
-            let dt = t0.elapsed().as_secs_f64();
-            let total_ops = (threads as f64) * (loop_iters as f64) * 512.0;
-            let gops = total_ops / dt / 1e9;
-            let _ = writeln!(
-                out,
-                "  CPU INT8 smmla ({threads} thr): {gops:.1} GOPS ({:.2} ms, chk=0x{:x})",
-                dt * 1e3,
-                chk & 0xffff
-            );
+        } else {
+            let _ = writeln!(out, "  CPU INT8 smmla: unsupported (no i8mm)");
         }
     }
 

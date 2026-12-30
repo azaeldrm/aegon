@@ -223,7 +223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let rpc = FastRpc::load(Some(&dsp_dir))?;
     rpc.enable_unsigned_pd()?;
-    let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+    let uri = rpc.dsp_skel_uri()?;
     let handle = rpc.open(uri)?;
     println!("Opened {uri} handle=0x{handle:016x}");
 

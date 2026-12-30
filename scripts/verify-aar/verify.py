@@ -30,7 +30,7 @@ FORBIDDEN_ENTRY_PATTERNS = [
 LEAKED_RPC_ANYWHERE_RE = re.compile(r"(^|/)lib(?:cdsp|adsp|mdsp|sdsp)rpc[^/]*\.so$", re.IGNORECASE)
 LEAKED_JNI_PATTERNS = [
     re.compile(r"^jni/[^/]+/lib(?:cdsp|adsp|mdsp|sdsp)rpc[^/]*\.so$", re.IGNORECASE),
-    re.compile(r"^jni/[^/]+/libaegon_dsp_skel\.so$", re.IGNORECASE),
+    re.compile(r"^jni/[^/]+/libaegon_dsp_skel[^/]*\.so$", re.IGNORECASE),
     re.compile(r"^jni/[^/]+/libc\+\+_shared\.so$", re.IGNORECASE),
 ]
 
@@ -202,29 +202,35 @@ with zf:
     if hygiene_ok and parsed_libs:
         print("  OK [5/10]: All 4 ELF64 libraries are 16 KB aligned, set DT_SONAME, have clean DT_NEEDED, and zero path leaks")
 
-    skel_entry = "assets/dsp/libaegon_dsp_skel.so"
-    sha_entry = "assets/dsp/libaegon_dsp_skel.so.sha256"
+    dsp_entries = (
+        ("assets/dsp/libaegon_dsp_skel.so", "assets/dsp/libaegon_dsp_skel.so.sha256"),
+        ("assets/dsp/libaegon_dsp_skel_v68.so", "assets/dsp/libaegon_dsp_skel_v68.so.sha256"),
+    )
     dsp_ok = True
-    if skel_entry not in name_set:
-        errors.append(f"Missing required DSP skeleton: {skel_entry}")
-        dsp_ok = False
-    if sha_entry not in name_set:
-        errors.append(f"Missing required DSP checksum sidecar: {sha_entry}")
-        dsp_ok = False
-    if dsp_ok:
+    for skel_entry, sha_entry in dsp_entries:
+        entry_ok = True
+        if skel_entry not in name_set:
+            errors.append(f"Missing required DSP skeleton: {skel_entry}")
+            entry_ok = False
+        if sha_entry not in name_set:
+            errors.append(f"Missing required DSP checksum sidecar: {sha_entry}")
+            entry_ok = False
+        if not entry_ok:
+            dsp_ok = False
+            continue
         skel_bytes = zf.read(skel_entry)
         sha_text = zf.read(sha_entry).decode("utf-8", errors="replace").strip()
         want_hash = sha_text.split()[0].lower() if sha_text else ""
         if not re.fullmatch(r"[0-9a-f]{64}", want_hash):
             errors.append(f"Invalid SHA-256 checksum format in {sha_entry}: {sha_text!r}")
-            dsp_ok = False
+            entry_ok = False
         else:
             got_hash = hashlib.sha256(skel_bytes).hexdigest()
             if got_hash != want_hash:
                 errors.append(
                     f"Hexagon DSP SHA-256 mismatch for {skel_entry}: got {got_hash}, expected {want_hash}"
                 )
-                dsp_ok = False
+                entry_ok = False
         try:
             ei_class, ei_data, _endian, _e_type, e_machine = parse_elf_ident(skel_bytes)
             if ei_class != 1 or ei_data != 1 or e_machine != 164:
@@ -232,18 +238,24 @@ with zf:
                     f"{skel_entry}: expected ELF32 little-endian Hexagon (class=1, data=1, e_machine=164), "
                     f"got class={ei_class}, data={ei_data}, e_machine={e_machine}"
                 )
-                dsp_ok = False
+                entry_ok = False
         except ElfError as exc:
             errors.append(f"{skel_entry}: not a valid ELF binary: {exc}")
-            dsp_ok = False
+            entry_ok = False
         dsp_leaks = find_build_path_leaks(skel_bytes)
         if dsp_leaks:
             errors.append(f"{skel_entry}: contains build-machine path leak(s): {dsp_leaks}")
+            entry_ok = False
+        if not entry_ok:
             dsp_ok = False
     if dsp_ok:
+        sizes = ", ".join(
+            f"{skel_entry} ({zf.getinfo(skel_entry).file_size} bytes)"
+            for skel_entry, _ in dsp_entries
+        )
         print(
-            f"  OK [6/10]: {skel_entry} is ELF32 Hexagon (e_machine=164, "
-            f"{zf.getinfo(skel_entry).file_size} bytes) with verified SHA-256 and zero path leaks"
+            f"  OK [6/10]: {sizes} are ELF32 Hexagon (e_machine=164) "
+            "with verified SHA-256 and zero path leaks"
         )
 
     if "AndroidManifest.xml" not in name_set:

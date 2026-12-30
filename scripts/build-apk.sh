@@ -17,12 +17,12 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Builds libaegon.so + libaegon_dsp_skel.so, syncs them into apps/aegon-bench/,
+Builds libaegon.so + libaegon_dsp_skel.so + libaegon_dsp_skel_v68.so, syncs them into apps/aegon-bench/,
 builds the arm64-v8a release APK (debug-signed unless AEGON_KEYSTORE_PATH is set)
 with ./gradlew --no-daemon, verifies packaging, and writes SHA256SUMS.txt.
 
 Options:
-  --skip-native        Reuse existing libaegon.so and libaegon_dsp_skel.so in --dist-dir
+  --skip-native        Reuse existing libaegon.so and DSP skeletons in --dist-dir
   --sync-only          Build/sync native artifacts into apps/aegon-bench/ and exit before Gradle
   --dist-dir <dir>     Native build output directory (default: /tmp/aegon-dist-android-app)
   --target-dir <dir>   Cargo target directory (default: \$CARGO_TARGET_DIR or /tmp/aegon-target-android-app)
@@ -88,33 +88,16 @@ LIB_ARM64_SRC="${DIST_DIR}/lib/arm64-v8a/libaegon.so"
 if [[ ! -f "${LIB_ARM64_SRC}" ]]; then
   LIB_ARM64_SRC="${DIST_DIR}/libaegon.so"
 fi
-DSP_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so"
-if [[ ! -f "${DSP_SRC}" ]]; then
-  DSP_SRC="${DIST_DIR}/libaegon_dsp_skel.so"
-fi
 
 if [[ ! -f "${LIB_ARM64_SRC}" ]]; then
   echo "ERROR: Missing arm64-v8a libaegon.so in ${DIST_DIR} (checked lib/arm64-v8a/libaegon.so and libaegon.so)." >&2
   exit 1
 fi
-if [[ ! -f "${DSP_SRC}" ]]; then
-  echo "ERROR: Missing libaegon_dsp_skel.so in ${DIST_DIR} (checked dsp/libaegon_dsp_skel.so and libaegon_dsp_skel.so)." >&2
-  exit 1
-fi
 
-DSP_SHA_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so.sha256"
-if [[ -f "${DSP_SHA_SRC}" ]]; then
-  EXPECTED_DSP_SHA="$(read_sha256_sidecar "${DSP_SHA_SRC}")"
-  if [[ ! "${EXPECTED_DSP_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "ERROR: Malformed SHA-256 sidecar in ${DSP_SHA_SRC}" >&2
-    exit 1
-  fi
-  ACTUAL_DSP_SHA="$(sha256_of_file "${DSP_SRC}")"
-  if [[ "${ACTUAL_DSP_SHA}" != "${EXPECTED_DSP_SHA}" ]]; then
-    echo "ERROR: DSP skeleton SHA-256 mismatch: expected ${EXPECTED_DSP_SHA}, got ${ACTUAL_DSP_SHA}" >&2
-    exit 1
-  fi
-fi
+DSP_SKELS=(
+  "libaegon_dsp_skel.so"
+  "libaegon_dsp_skel_v68.so"
+)
 
 JNILIBS_ROOT="${APP_DIR}/app/src/main/jniLibs"
 JNILIBS_DIR="${JNILIBS_ROOT}/arm64-v8a"
@@ -123,13 +106,40 @@ ASSETS_DSP_DIR="${APP_DIR}/app/src/main/assets/dsp"
 rm -rf "${JNILIBS_ROOT}" "${ASSETS_DSP_DIR}"
 mkdir -p "${JNILIBS_DIR}" "${ASSETS_DSP_DIR}"
 cp -f "${LIB_ARM64_SRC}" "${JNILIBS_DIR}/libaegon.so"
-cp -f "${DSP_SRC}" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
+
+for skel_name in "${DSP_SKELS[@]}"; do
+  DSP_SRC="${DIST_DIR}/dsp/${skel_name}"
+  if [[ ! -f "${DSP_SRC}" ]]; then
+    DSP_SRC="${DIST_DIR}/${skel_name}"
+  fi
+  if [[ ! -f "${DSP_SRC}" ]]; then
+    echo "ERROR: Missing ${skel_name} in ${DIST_DIR} (checked dsp/${skel_name} and ${skel_name})." >&2
+    exit 1
+  fi
+
+  DSP_SHA_SRC="${DIST_DIR}/dsp/${skel_name}.sha256"
+  if [[ -f "${DSP_SHA_SRC}" ]]; then
+    EXPECTED_DSP_SHA="$(read_sha256_sidecar "${DSP_SHA_SRC}")"
+    if [[ ! "${EXPECTED_DSP_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "ERROR: Malformed SHA-256 sidecar in ${DSP_SHA_SRC}" >&2
+      exit 1
+    fi
+    ACTUAL_DSP_SHA="$(sha256_of_file "${DSP_SRC}")"
+    if [[ "${ACTUAL_DSP_SHA}" != "${EXPECTED_DSP_SHA}" ]]; then
+      echo "ERROR: DSP skeleton SHA-256 mismatch for ${skel_name}: expected ${EXPECTED_DSP_SHA}, got ${ACTUAL_DSP_SHA}" >&2
+      exit 1
+    fi
+  fi
+
+  cp -f "${DSP_SRC}" "${ASSETS_DSP_DIR}/${skel_name}"
+done
 
 echo "=== Synced native artifacts into apps/aegon-bench/ ==="
-ls -lh "${JNILIBS_DIR}/libaegon.so" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
+ls -lh "${JNILIBS_DIR}/libaegon.so" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so" "${ASSETS_DSP_DIR}/libaegon_dsp_skel_v68.so"
 if command -v file >/dev/null 2>&1; then
   file "${JNILIBS_DIR}/libaegon.so"
   file "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
+  file "${ASSETS_DSP_DIR}/libaegon_dsp_skel_v68.so"
 fi
 
 if [[ "${SYNC_ONLY}" -eq 1 ]]; then

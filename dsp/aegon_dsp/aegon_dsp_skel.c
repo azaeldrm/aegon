@@ -36,8 +36,30 @@ _Static_assert(sizeof(remote_arg) == 8u, "Hexagon ILP32 remote_arg ABI must be 8
 #define REMOTE_SCALARS_OUTBUFS(sc)  (((sc) >> 8)  & 0xffu)
 
 #ifdef __hexagon__
+typedef struct {
+    char     name[16];
+    uint8_t  tcb_partition;
+    uint8_t  affinity;
+    uint16_t priority;
+    uint16_t asid_bus;
+    uint16_t timetest_id;
+    uint32_t stack_size;
+    void    *stack_addr;
+    uint32_t detachstate;
+} aegon_qurt_thread_attr_t;
+_Static_assert(sizeof(aegon_qurt_thread_attr_t) == 36u, "QuRT thread_attr size mismatch");
+_Static_assert(__builtin_offsetof(aegon_qurt_thread_attr_t, stack_size) == 24u, "QuRT stack_size offset mismatch");
+_Static_assert(__builtin_offsetof(aegon_qurt_thread_attr_t, stack_addr) == 28u, "QuRT stack_addr offset mismatch");
+_Static_assert(__builtin_offsetof(aegon_qurt_thread_attr_t, detachstate) == 32u, "QuRT detachstate offset mismatch");
 __attribute__((weak)) extern int qurt_hvx_lock(int mode);
 __attribute__((weak)) extern int qurt_hvx_unlock(void);
+__attribute__((weak)) extern int qurt_thread_create(
+    uint32_t *thread_id, const aegon_qurt_thread_attr_t *attr, void (*entrypoint)(void *), void *arg
+);
+__attribute__((weak)) extern int qurt_thread_join(uint32_t thread_id, int *status);
+__attribute__((weak)) extern void qurt_thread_exit(int status);
+__attribute__((weak)) extern uint32_t qurt_thread_get_id(void);
+__attribute__((weak)) extern int qurt_thread_attr_get(uint32_t thread_id, aegon_qurt_thread_attr_t *attr);
 __attribute__((weak)) extern int pthread_create(void *tid, const void *attr, void *(*entry)(void *), void *arg);
 __attribute__((weak)) extern int pthread_join(uint32_t tid, void **retval);
 __attribute__((weak)) extern void *HAP_request_VTCM(unsigned int size, unsigned int single_page_flag);
@@ -152,8 +174,21 @@ static int op_shutdown(void) {
     __atomic_store_n(&g_ctx.stop_flag, 1u, __ATOMIC_SEQ_CST);
     thread_handoff_sync();
     __atomic_fetch_add(&g_ctx.job_epoch, 1u, __ATOMIC_SEQ_CST);
-    for (uint32_t t = 1; t < g_ctx.n_threads; t++) {
-        if (pthread_join) pthread_join(g_ctx.worker_tids[t], NULL);
+    if (g_ctx.workers_use_qurt) {
+        uint32_t expected = (g_ctx.n_threads > 1u) ? (g_ctx.n_threads - 1u) : 0u;
+        uint64_t t_wait = read_utimer();
+        while (__atomic_load_n(&g_ctx.workers_exited, __ATOMIC_ACQUIRE) < expected) {
+            if (read_utimer() - t_wait > 19200000ULL) break;
+            __asm__ volatile("pause(#32)");
+        }
+        for (uint32_t t = 1; t < g_ctx.n_threads; t++) {
+            int st = 0;
+            if (qurt_thread_join) (void)qurt_thread_join(g_ctx.worker_tids[t], &st);
+        }
+    } else {
+        for (uint32_t t = 1; t < g_ctx.n_threads; t++) {
+            if (pthread_join) pthread_join(g_ctx.worker_tids[t], NULL);
+        }
     }
     hmx_close();
     if (g_ctx.vtcm_base && HAP_release_VTCM) {
@@ -180,6 +215,8 @@ static int op_shutdown(void) {
     g_ctx.xb_lohi_st_vtcm = NULL;
     g_ctx.xb_q3_st_vtcm = NULL;
     g_hvx_last_op_end = 0u;
+    g_ctx.workers_use_qurt = 0u;
+    g_ctx.workers_exited = 0u;
     g_ctx.initialized = 0;
     return 0;
 }

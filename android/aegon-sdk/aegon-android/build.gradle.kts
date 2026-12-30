@@ -3,6 +3,7 @@ import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.AbstractCopyTask
 import org.gradle.api.tasks.Input
@@ -62,10 +63,10 @@ abstract class StageAegonAttributionTask : DefaultTask() {
 
 abstract class VerifyDspAssetTask : DefaultTask() {
   @get:Input
-  abstract val dspFilePath: Property<String>
+  abstract val dspDirPath: Property<String>
 
   @get:Input
-  abstract val sha256FilePath: Property<String>
+  abstract val skeletonFilenames: ListProperty<String>
 
   @get:InputFiles
   @get:PathSensitive(PathSensitivity.RELATIVE)
@@ -76,9 +77,10 @@ abstract class VerifyDspAssetTask : DefaultTask() {
 
   @TaskAction
   fun verify() {
-    val dspFile = File(dspFilePath.get())
-    val shaFile = File(sha256FilePath.get())
-    val missing = listOf(dspFile, shaFile).filter { !it.isFile }
+    val dspDir = File(dspDirPath.get())
+    val names = skeletonFilenames.get()
+    val requiredFiles = names.flatMap { name -> listOf(File(dspDir, name), File(dspDir, "$name.sha256")) }
+    val missing = requiredFiles.filter { !it.isFile }
     if (missing.isNotEmpty()) {
       throw GradleException(
         "aegon: missing Hexagon DSP asset or checksum:\n  " +
@@ -86,30 +88,36 @@ abstract class VerifyDspAssetTask : DefaultTask() {
           "\nRun scripts/build-aar.sh to sync lib/, dsp/ (including .sha256), and include/.",
       )
     }
-    val rawText = shaFile.readText(Charsets.UTF_8).trim()
-    val expectedHash = rawText.split(Regex("\\s+")).firstOrNull()?.lowercase(Locale.ROOT).orEmpty()
-    if (!Regex("^[0-9a-f]{64}$").matches(expectedHash)) {
-      throw GradleException("aegon: malformed SHA-256 in ${shaFile.absolutePath} (got '$rawText').")
-    }
-    val md = MessageDigest.getInstance("SHA-256")
-    dspFile.inputStream().use { input ->
-      val buf = ByteArray(65536)
-      while (true) {
-        val n = input.read(buf)
-        if (n <= 0) break
-        md.update(buf, 0, n)
+    val stampLines = mutableListOf<String>()
+    for (name in names) {
+      val dspFile = File(dspDir, name)
+      val shaFile = File(dspDir, "$name.sha256")
+      val rawText = shaFile.readText(Charsets.UTF_8).trim()
+      val expectedHash = rawText.split(Regex("\\s+")).firstOrNull()?.lowercase(Locale.ROOT).orEmpty()
+      if (!Regex("^[0-9a-f]{64}$").matches(expectedHash)) {
+        throw GradleException("aegon: malformed SHA-256 in ${shaFile.absolutePath} (got '$rawText').")
       }
-    }
-    val actualHash = md.digest().joinToString("") { "%02x".format(it) }
-    if (actualHash != expectedHash) {
-      throw GradleException(
-        "aegon: Hexagon DSP SHA-256 mismatch for ${dspFile.absolutePath}: " +
-          "expected $expectedHash from ${shaFile.name}, got $actualHash.",
-      )
+      val md = MessageDigest.getInstance("SHA-256")
+      dspFile.inputStream().use { input ->
+        val buf = ByteArray(65536)
+        while (true) {
+          val n = input.read(buf)
+          if (n <= 0) break
+          md.update(buf, 0, n)
+        }
+      }
+      val actualHash = md.digest().joinToString("") { "%02x".format(it) }
+      if (actualHash != expectedHash) {
+        throw GradleException(
+          "aegon: Hexagon DSP SHA-256 mismatch for ${dspFile.absolutePath}: " +
+            "expected $expectedHash from ${shaFile.name}, got $actualHash.",
+        )
+      }
+      stampLines.add("$name:$actualHash")
     }
     val stamp = stampFile.get().asFile
     stamp.parentFile?.mkdirs()
-    stamp.writeText("$actualHash\n", Charsets.UTF_8)
+    stamp.writeText(stampLines.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
   }
 }
 
@@ -204,14 +212,15 @@ androidComponents {
       }
     }
 
-    val dspFile = file("src/main/assets/dsp/libaegon_dsp_skel.so")
-    val shaFile = file("src/main/assets/dsp/libaegon_dsp_skel.so.sha256")
+    val dspDir = file("src/main/assets/dsp")
+    val skelNames = listOf("libaegon_dsp_skel.so", "libaegon_dsp_skel_v68.so")
+    val dspInputs = skelNames.flatMap { name -> listOf(File(dspDir, name), File(dspDir, "$name.sha256")) }
     val verifyDspTask = tasks.register<VerifyDspAssetTask>("verifyDspAsset$suffix") {
-      dspFilePath.set(dspFile.absolutePath)
-      sha256FilePath.set(shaFile.absolutePath)
-      sourceFiles.from(listOf(dspFile, shaFile).filter { it.isFile })
+      dspDirPath.set(dspDir.absolutePath)
+      skeletonFilenames.set(skelNames)
+      sourceFiles.from(dspInputs.filter { it.isFile })
       stampFile.set(layout.buildDirectory.file("intermediates/aegon-dsp-verify/${variant.name}.sha256"))
-      outputs.upToDateWhen { dspFile.isFile && shaFile.isFile }
+      outputs.upToDateWhen { dspInputs.all { it.isFile } }
     }
     tasks.matching {
       it.name == "merge${suffix}Assets" || it.name == "package${suffix}Assets"

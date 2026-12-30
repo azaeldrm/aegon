@@ -36,7 +36,7 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_q2_vec
         Q6_V_vand_VV(v_sc, Q6_V_vsplat_R((int32_t)0x80000000u)),
         Q6_V_vsplat_R(0x3f000000)
     );
-    HVX_Vector v_q = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_sc, v_rnd)));
+    HVX_Vector v_q = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_sc, v_rnd)));
     v_q = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(v_q, Q6_V_vsplat_R(127)), Q6_V_vsplat_R(-127));
 
     HVX_Vector v_s = Q6_Vw_vadd_VwVw(v_q, Q6_V_vror_VR(v_q, 64));
@@ -73,7 +73,7 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_quant_group32_core(
         Q6_V_vand_VV(v_sc, Q6_V_vsplat_R((int32_t)0x80000000u)),
         Q6_V_vsplat_R(0x3f000000)
     );
-    HVX_Vector v_q = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_sc, v_rnd)));
+    HVX_Vector v_q = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_sc, v_rnd)));
     v_q = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(v_q, Q6_V_vsplat_R(127)), Q6_V_vsplat_R(-127));
 
     HVX_Vector v_s = Q6_Vw_vadd_VwVw(v_q, Q6_V_vror_VR(v_q, 64));
@@ -140,11 +140,11 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q2g64_fold32(
     HVX_VectorPair sc = Q6_Wqf32_vmpy_VhfVhf(w_sc_dup, x_sc_hf);
     acc = Q6_Vqf32_vadd_Vqf32Vqf32(
         acc,
-        Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(d_even), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc)))
+        Q6_Vqf32_vmpy_VsfVsf(aegon_vsf_from_vw_s22(d_even), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc)))
     );
     acc = Q6_Vqf32_vadd_Vqf32Vqf32(
         acc,
-        Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(d_odd), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc)))
+        Q6_Vqf32_vmpy_VsfVsf(aegon_vsf_from_vw_s22(d_odd), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc)))
     );
     return acc;
 }

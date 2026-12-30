@@ -12,7 +12,7 @@ endif()
 if(NOT EXISTS "${AEGON_PREBUILT_LIB}")
     message(FATAL_ERROR
         "Missing prebuilt ${AEGON_PREBUILT_LIB}.\n"
-        "Run 'scripts/build-aar.sh' to sync libaegon.so, libaegon_dsp_skel.so, and aegon.h "
+        "Run 'scripts/build-aar.sh' to sync libaegon.so, libaegon_dsp_skel.so, libaegon_dsp_skel_v68.so, and aegon.h "
         "into android/aegon-sdk/aegon-android/ before building."
     )
 endif()

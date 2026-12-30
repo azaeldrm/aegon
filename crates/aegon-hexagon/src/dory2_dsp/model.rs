@@ -51,7 +51,7 @@ impl FastRpcDory2Backend {
     fn open(dsp_dir: &str) -> Result<Self, String> {
         let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
         rpc.enable_unsigned_pd()?;
-        let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+        let uri = rpc.dsp_skel_uri()?;
         let handle = rpc.open(uri)?;
         let init_out = match rpc.dsp_init_with_udma(handle, 4, 8 * 1024 * 1024) {
             Ok(out) => out,

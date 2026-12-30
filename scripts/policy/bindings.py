@@ -327,9 +327,12 @@ def check_native_build(repo: Source) -> list[str]:
         bad.append(f"{plugin}: needs 'expo.useLegacyPackaging': 'true'")
     script = "scripts/build-android.sh"
     code = code_of(repo, script)
+    clang_invocations = re.findall(r'"\$\{LLVM_BIN\}/clang".*?(?=\n\S|\Z)', code, re.S)
+    if not clang_invocations or any("-Wall -Werror" not in inv for inv in clang_invocations):
+        bad.append(f"{script}: missing -Wall -Werror")
     bad += [
         f"{script}: missing {flag}"
-        for flag in ("-Wall -Werror", "-Wl,-z,max-page-size=16384", "-Wl,-soname,libaegon.so")
+        for flag in ("-Wl,-z,max-page-size=16384", "-Wl,-soname,libaegon.so")
         if flag not in code
     ]
     remaps = re.findall(r"--remap-path-prefix=\$\{(\w+)", code)

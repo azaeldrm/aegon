@@ -18,7 +18,7 @@ and zero-SDK invariants:
   1. Zero proprietary vendor SDK traces in AAR and classes.jar
      (QNN, SNPE, Hexagon SDK, LiteRT, qaic, HMX, Qualcomm, vendor notices)
   2. No libcdsprpc.so (or other *dsprpc.so) bundled anywhere, and no
-     libaegon_dsp_skel.so or libc++_shared.so under jni/
+     libaegon_dsp_skel.so, libaegon_dsp_skel_v68.so, or libc++_shared.so under jni/
   3. jni/ contains ONLY supported ABIs (arm64-v8a, x86_64), allowed libraries
      (libaegon.so, libaegon_jni.so), valid ELF binaries, and ZERO ELF32 binaries
   4. Required dual-ABI ELF64 libraries present with matching e_machine:
@@ -26,8 +26,9 @@ and zero-SDK invariants:
   5. Every ELF64 .so has PT_LOAD p_align >= 0x4000, clean DT_NEEDED (bare
      libaegon.so on libaegon_jni.so, no host paths or libc++_shared.so),
      DT_SONAME=libaegon.so on both libaegon.so, and zero build-machine path leaks
-  6. assets/dsp/libaegon_dsp_skel.so is ELF32 Hexagon (e_machine=164), matches
-     assets/dsp/libaegon_dsp_skel.so.sha256, and has zero build-machine path leaks
+  6. assets/dsp/libaegon_dsp_skel.so and assets/dsp/libaegon_dsp_skel_v68.so are
+     ELF32 Hexagon (e_machine=164), match their .sha256 sidecars, and have zero
+     build-machine path leaks
   7. AndroidManifest.xml declares <uses-native-library android:name="libcdsprpc.so" android:required="false" />
   8. proguard.txt (consumer rules) present and keeps dev.aegoninfer.aegon.AegonNative
   9. classes.jar present with non-empty META-INF/dev.aegoninfer.aegon/LICENSE

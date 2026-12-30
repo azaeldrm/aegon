@@ -3,14 +3,16 @@ Aegon Native Android SDK Bundle
 
 Version:  @VERSION@
 Git SHA:  @GIT_SHA_FULL@ (@GIT_SHA@)
-Targets:  Android arm64-v8a (Vulkan + Hexagon v75 + CPU) & x86_64 (CPU-only, emulators)
+Targets:  Android arm64-v8a (Vulkan + Hexagon v75/v69/v68 + CPU) & x86_64 (CPU-only, emulators)
 
 Contents
 --------
   lib/arm64-v8a/libaegon.so      Android arm64-v8a (ELF64 AArch64, 16 KB pages) core engine
   lib/x86_64/libaegon.so         Android x86_64 (ELF64 x86-64, 16 KB pages) CPU-only engine
-  dsp/libaegon_dsp_skel.so       Hexagon v75 DSP skeleton (ELF32 QDSP6, HVX + UDMA + HMX)
-  dsp/libaegon_dsp_skel.so.sha256 SHA-256 checksum for dsp/libaegon_dsp_skel.so
+  dsp/libaegon_dsp_skel.so          Hexagon v75 DSP skeleton (ELF32 QDSP6, HVX + UDMA + HMX)
+  dsp/libaegon_dsp_skel.so.sha256   SHA-256 checksum for dsp/libaegon_dsp_skel.so
+  dsp/libaegon_dsp_skel_v68.so      Hexagon v68/v69 DSP skeleton (ELF32 QDSP6, HVX + UDMA)
+  dsp/libaegon_dsp_skel_v68.so.sha256 SHA-256 checksum for dsp/libaegon_dsp_skel_v68.so
   bin/aegon-cli                  Android arm64-v8a (ELF64 AArch64) standalone inference CLI
 @PACK_DOC_LINE@
   include/aegon.h                C ABI header for libaegon.so
@@ -44,14 +46,15 @@ Extract it and pass:
 
 (or set AEGON_PREBUILT_DIR) when building with Gradle. No Rust or LLVM is required.
 
-Hexagon DSP Skeleton (dsp/libaegon_dsp_skel.so)
------------------------------------------------
-  - libaegon_dsp_skel.so is a Hexagon v75 ELF32 (QUALCOMM DSP6) shared object.
-  - NEVER place libaegon_dsp_skel.so in jniLibs/: Android PackageManager rejects
-    ELF32 libraries inside arm64-v8a or x86_64 jniLibs.
-  - Bundle it in APK assets (assets/dsp/libaegon_dsp_skel.so) and extract it at
-    runtime to a readable app directory (such as context.filesDir/dsp), or push
-    it via adb to a readable directory on the device for CLI binaries.
+Hexagon DSP Skeletons (dsp/libaegon_dsp_skel.so, dsp/libaegon_dsp_skel_v68.so)
+------------------------------------------------------------------------------
+  - libaegon_dsp_skel.so (v75) and libaegon_dsp_skel_v68.so (v68/v69) are Hexagon
+    ELF32 (QUALCOMM DSP6) shared objects.
+  - NEVER place them in jniLibs/: Android PackageManager rejects ELF32 libraries
+    inside arm64-v8a or x86_64 jniLibs.
+  - Bundle both in APK assets (assets/dsp/) and extract them at runtime to a
+    readable app directory (such as context.filesDir/dsp), or push them via adb
+    to a readable directory on the device for CLI binaries.
   - Pass that directory path in aegon_engine_opts_t.dsp_lib_dir when calling
     aegon_engine_create().
 

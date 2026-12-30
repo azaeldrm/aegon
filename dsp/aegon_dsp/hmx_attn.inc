@@ -147,6 +147,7 @@ static inline float hmx_attn_f16_to_f32(uint16_t h) {
 #endif
 }
 
+#if AEGON_HMX_ACTIVE
 static __attribute__((noinline)) HVX_Vector hmx_attn_scale_f16_pow2_v(
     HVX_Vector v_raw, int32_t shift_p
 ) {
@@ -206,6 +207,7 @@ static __attribute__((noinline)) HVX_Vector hmx_attn_scale_f16_pow2_v(
 
     return Q6_V_vor_VV(v_sign, mag);
 }
+#endif
 
 static __attribute__((noinline)) uint16_t hmx_attn_max_finite_f16_slice(
     const uint16_t * __restrict p, uint32_t count
@@ -325,6 +327,7 @@ static __attribute__((noinline)) void run_hmx_attn_pack_q_slice(uint32_t tid) {
     }
 }
 
+#if AEGON_HMX_ACTIVE
 static __attribute__((noinline)) void hmx_attn_k_stage12_128b(
     const int8_t * __restrict base,
     size_t row_stride,
@@ -560,8 +563,12 @@ static inline void hmx_attn_l2fetch_kv_tile(
     l2fetch_2d(q_all + (size_t)s_base * hd, hd, hd, valid_o);
     l2fetch_2d((const uint8_t *)(sc_all + (size_t)s_base * kd), kd * 2u, kd * 2u, valid_o);
 }
+#endif
 
 static __attribute__((noinline)) void run_hmx_attn_exp_k_slice(uint32_t tid) {
+#if !AEGON_HMX_ACTIVE
+    (void)tid;
+#else
     const hmx_attn_job_t *j = &g_hmx_attn_job;
     hmx_thr_scratch_t *scr = &g_hmx_thr_scratch[tid];
     const uint32_t nt = j->nt;
@@ -613,9 +620,13 @@ static __attribute__((noinline)) void run_hmx_attn_exp_k_slice(uint32_t tid) {
             }
         }
     }
+#endif
 }
 
 static __attribute__((noinline)) void run_hmx_attn_exp_v_slice(uint32_t tid) {
+#if !AEGON_HMX_ACTIVE
+    (void)tid;
+#else
     const hmx_attn_job_t *j = &g_hmx_attn_job;
     hmx_thr_scratch_t *scr = &g_hmx_thr_scratch[tid];
     const uint32_t nt = j->nt;
@@ -715,6 +726,7 @@ static __attribute__((noinline)) void run_hmx_attn_exp_v_slice(uint32_t tid) {
             }
         }
     }
+#endif
 }
 
 static __attribute__((noinline)) void hmx_attn_softmax_pair_full(

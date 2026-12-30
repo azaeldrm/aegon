@@ -245,10 +245,57 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
 
 #ifdef __hexagon__
-    g_ctx.n_threads = (pthread_create && pthread_join) ? req_thr : 1u;
     g_ctx.job_epoch = 0;
     g_ctx.stop_flag = 0;
     g_ctx.done_count = 0;
+    g_ctx.workers_use_qurt = 0u;
+    g_ctx.workers_exited = 0u;
+#if __HVX_ARCH__ < 75
+    g_ctx.n_threads = 1u;
+    if (req_thr > 1u
+        && qurt_thread_create && qurt_thread_join && qurt_thread_exit
+        && qurt_thread_get_id && qurt_thread_attr_get) {
+        aegon_qurt_thread_attr_t cur_attr;
+        __builtin_memset(&cur_attr, 0, sizeof(cur_attr));
+        uintptr_t sp_sample = (uintptr_t)&cur_attr;
+        int attr_ok = 0;
+        if (qurt_thread_attr_get(qurt_thread_get_id(), &cur_attr) == 0) {
+            uintptr_t lo = (uintptr_t)cur_attr.stack_addr;
+            if (cur_attr.stack_size >= 1024u && sp_sample >= lo && sp_sample - lo < cur_attr.stack_size) {
+                attr_ok = 1;
+            }
+        }
+        if (attr_ok) {
+            uint16_t prio = (cur_attr.priority > 0u && cur_attr.priority <= 255u) ? cur_attr.priority : 128u;
+            g_ctx.workers_use_qurt = 1u;
+            g_ctx.n_threads = req_thr;
+            for (uint32_t t = 1; t < g_ctx.n_threads; t++) {
+                aegon_qurt_thread_attr_t attr;
+                __builtin_memset(&attr, 0, sizeof(attr));
+                attr.name[0] = 'a';
+                attr.name[1] = 'e';
+                attr.name[2] = 'g';
+                attr.name[3] = 'o';
+                attr.name[4] = 'n';
+                attr.name[5] = '_';
+                attr.name[6] = 'w';
+                attr.name[7] = (char)('0' + t);
+                attr.priority = prio;
+                attr.stack_size = sizeof(g_qurt_worker_stacks[t]);
+                attr.stack_addr = g_qurt_worker_stacks[t];
+                attr.detachstate = 0u;
+                if (qurt_thread_create(&g_ctx.worker_tids[t], &attr, persistent_hvx_worker_qurt, (void *)(uintptr_t)t) != 0) {
+                    g_ctx.n_threads = t;
+                    break;
+                }
+            }
+            if (g_ctx.n_threads <= 1u) {
+                g_ctx.workers_use_qurt = 0u;
+            }
+        }
+    }
+#else
+    g_ctx.n_threads = (pthread_create && pthread_join) ? req_thr : 1u;
 
     for (uint32_t t = 1; t < g_ctx.n_threads; t++) {
         if (pthread_create(&g_ctx.worker_tids[t], NULL, persistent_hvx_worker, (void *)(uintptr_t)t) != 0) {
@@ -256,6 +303,7 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             break;
         }
     }
+#endif
 #else
     g_ctx.n_threads = req_thr;
     g_ctx.job_epoch = 0;

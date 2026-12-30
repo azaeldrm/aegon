@@ -19,14 +19,16 @@ Usage:
   $(basename "$0") --skip-build [--dist-dir <dir>]
   $(basename "$0") --from-tarball <aegon-native-android-<ver>.tar.gz>
 
-Syncs Aegon's Android native libraries (arm64-v8a + x86_64), Hexagon v75 DSP
-skeleton + SHA-256 sidecar, and C ABI header into expo-aegon's gitignored
-android/prebuilt/ directory:
+Syncs Aegon's Android native libraries (arm64-v8a + x86_64), Hexagon v75 and
+v68/v69 DSP skeletons + SHA-256 sidecars, and C ABI header into expo-aegon's
+gitignored android/prebuilt/ directory:
 
   android/prebuilt/lib/arm64-v8a/libaegon.so
   android/prebuilt/lib/x86_64/libaegon.so
   android/prebuilt/dsp/libaegon_dsp_skel.so
   android/prebuilt/dsp/libaegon_dsp_skel.so.sha256
+  android/prebuilt/dsp/libaegon_dsp_skel_v68.so
+  android/prebuilt/dsp/libaegon_dsp_skel_v68.so.sha256
   android/prebuilt/include/aegon.h
 
 Options:
@@ -38,8 +40,8 @@ Options:
   --from-tarball <path>  Extract and sync from an Aegon Android native release tarball
   -h, --help             Show this help message
 
-NOTE: libaegon_dsp_skel.so is a Hexagon ELF32 binary and stays under dsp/
-(staged into assets/dsp/ by Gradle, never jniLibs/).
+NOTE: libaegon_dsp_skel.so and libaegon_dsp_skel_v68.so are Hexagon ELF32
+binaries and stay under dsp/ (staged into assets/dsp/ by Gradle, never jniLibs/).
 EOF
 }
 
@@ -206,22 +208,34 @@ fi
 
 SRC_ARM64="${SOURCE_ROOT}/lib/arm64-v8a/libaegon.so"
 SRC_X86_64="${SOURCE_ROOT}/lib/x86_64/libaegon.so"
-SRC_DSP_SKEL="${SOURCE_ROOT}/dsp/libaegon_dsp_skel.so"
-SRC_DSP_SHA="${SOURCE_ROOT}/dsp/libaegon_dsp_skel.so.sha256"
 SRC_HEADER="${SOURCE_ROOT}/include/aegon.h"
+DSP_SKELS=(
+  "libaegon_dsp_skel.so"
+  "libaegon_dsp_skel_v68.so"
+)
 
-for req in "${SRC_ARM64}" "${SRC_X86_64}" "${SRC_DSP_SKEL}" "${SRC_DSP_SHA}" "${SRC_HEADER}"; do
+for req in "${SRC_ARM64}" "${SRC_X86_64}" "${SRC_HEADER}"; do
   if [[ ! -f "${req}" ]]; then
     echo "ERROR: Missing required native artifact: ${req}" >&2
     exit 1
   fi
 done
+for skel_name in "${DSP_SKELS[@]}"; do
+  for req in "${SOURCE_ROOT}/dsp/${skel_name}" "${SOURCE_ROOT}/dsp/${skel_name}.sha256"; do
+    if [[ ! -f "${req}" ]]; then
+      echo "ERROR: Missing required native artifact: ${req}" >&2
+      exit 1
+    fi
+  done
+done
 
 echo "=== Verifying ELF headers and DSP SHA-256 ==="
 verify_elf "${SRC_ARM64}" "02" "b7 00" "ELF64 AArch64 (lib/arm64-v8a/libaegon.so)"
 verify_elf "${SRC_X86_64}" "02" "3e 00" "ELF64 x86-64 (lib/x86_64/libaegon.so)"
-verify_elf "${SRC_DSP_SKEL}" "01" "a4 00" "ELF32 Hexagon QDSP6 (dsp/libaegon_dsp_skel.so)"
-verify_dsp_sha256 "${SRC_DSP_SKEL}" "${SRC_DSP_SHA}"
+for skel_name in "${DSP_SKELS[@]}"; do
+  verify_elf "${SOURCE_ROOT}/dsp/${skel_name}" "01" "a4 00" "ELF32 Hexagon QDSP6 (dsp/${skel_name})"
+  verify_dsp_sha256 "${SOURCE_ROOT}/dsp/${skel_name}" "${SOURCE_ROOT}/dsp/${skel_name}.sha256"
+done
 
 PREBUILT_DIR="${PKG_DIR}/android/prebuilt"
 rm -rf "${PREBUILT_DIR}"
@@ -233,17 +247,18 @@ mkdir -p \
 
 cp -f "${SRC_ARM64}" "${PREBUILT_DIR}/lib/arm64-v8a/libaegon.so"
 cp -f "${SRC_X86_64}" "${PREBUILT_DIR}/lib/x86_64/libaegon.so"
-cp -f "${SRC_DSP_SKEL}" "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so"
-cp -f "${SRC_DSP_SHA}" "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so.sha256"
+for skel_name in "${DSP_SKELS[@]}"; do
+  cp -f "${SOURCE_ROOT}/dsp/${skel_name}" "${PREBUILT_DIR}/dsp/${skel_name}"
+  cp -f "${SOURCE_ROOT}/dsp/${skel_name}.sha256" "${PREBUILT_DIR}/dsp/${skel_name}.sha256"
+  chmod 0755 "${PREBUILT_DIR}/dsp/${skel_name}"
+  chmod 0644 "${PREBUILT_DIR}/dsp/${skel_name}.sha256"
+done
 cp -f "${SRC_HEADER}" "${PREBUILT_DIR}/include/aegon.h"
 
 chmod 0755 \
   "${PREBUILT_DIR}/lib/arm64-v8a/libaegon.so" \
-  "${PREBUILT_DIR}/lib/x86_64/libaegon.so" \
-  "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so"
-chmod 0644 \
-  "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so.sha256" \
-  "${PREBUILT_DIR}/include/aegon.h"
+  "${PREBUILT_DIR}/lib/x86_64/libaegon.so"
+chmod 0644 "${PREBUILT_DIR}/include/aegon.h"
 
 if find "${PREBUILT_DIR}/lib" -type f -name '*dsp_skel*' | grep -q .; then
   echo "ERROR: Guardrail violated — DSP skeleton found under ${PREBUILT_DIR}/lib" >&2
@@ -252,8 +267,10 @@ fi
 
 verify_elf "${PREBUILT_DIR}/lib/arm64-v8a/libaegon.so" "02" "b7 00" "ELF64 AArch64 (arm64-v8a/libaegon.so)"
 verify_elf "${PREBUILT_DIR}/lib/x86_64/libaegon.so" "02" "3e 00" "ELF64 x86-64 (x86_64/libaegon.so)"
-verify_elf "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so" "01" "a4 00" "ELF32 Hexagon QDSP6 (dsp/libaegon_dsp_skel.so)"
-verify_dsp_sha256 "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so" "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so.sha256"
+for skel_name in "${DSP_SKELS[@]}"; do
+  verify_elf "${PREBUILT_DIR}/dsp/${skel_name}" "01" "a4 00" "ELF32 Hexagon QDSP6 (dsp/${skel_name})"
+  verify_dsp_sha256 "${PREBUILT_DIR}/dsp/${skel_name}" "${PREBUILT_DIR}/dsp/${skel_name}.sha256"
+done
 
 echo "=== Synced Aegon prebuilt artifacts into ${PREBUILT_DIR} ==="
 ls -lh \
@@ -261,4 +278,6 @@ ls -lh \
   "${PREBUILT_DIR}/lib/x86_64/libaegon.so" \
   "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so" \
   "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so.sha256" \
+  "${PREBUILT_DIR}/dsp/libaegon_dsp_skel_v68.so" \
+  "${PREBUILT_DIR}/dsp/libaegon_dsp_skel_v68.so.sha256" \
   "${PREBUILT_DIR}/include/aegon.h"

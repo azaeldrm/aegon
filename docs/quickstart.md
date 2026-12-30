@@ -147,7 +147,7 @@ await Aegon.destroySession(session); await Aegon.freeModel(model); await Aegon.d
 On a phone over adb, using the binaries from the native tarball:
 
 ```bash
-adb push bin/aegon-cli bin/aegon-pack dsp/libaegon_dsp_skel.so /data/local/tmp/aegon/
+adb push bin/aegon-cli bin/aegon-pack dsp/libaegon_dsp_skel.so dsp/libaegon_dsp_skel_v68.so /data/local/tmp/aegon/
 adb push model.gguf /data/local/tmp/aegon/
 adb shell 'cd /data/local/tmp/aegon && LD_LIBRARY_PATH=. ./aegon-pack --profile q4 model.gguf model.aegon'
 adb shell 'cd /data/local/tmp/aegon && LD_LIBRARY_PATH=. ./aegon-cli model.aegon "Hello" --backend auto --stats'

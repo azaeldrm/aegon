@@ -210,3 +210,295 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         assert!(d > 0 && d <= max, "{name}: chain {d} B, limit {max} B");
     }
 }
+
+fn polyfill_vsf_from_vw_bits(w: i32) -> u32 {
+    let lo16 = (w as u32) & 0x0000_FFFF;
+    let hi16 = w >> 16;
+    let hi_u = ((hi16 as u32) & 0x0000_FFFF) ^ 0x0000_8000;
+    let c_lo = f32::from_bits(0x4B00_0000);
+    let c_hi_base = 0x5300_0000u32;
+    let c_hi_bias = f32::from_bits(0x5300_8000);
+    let f_lo = (f32::from_bits(0x4B00_0000 | lo16) - c_lo) as i64;
+    let f_hi = (f32::from_bits(c_hi_base | hi_u) - c_hi_bias) as i64;
+    let sum = f_hi + f_lo;
+    (sum as f32).to_bits()
+}
+
+fn polyfill_vsf_from_vw_s22_bits(w: i32) -> u32 {
+    let c_bits = 0x4B40_0000u32;
+    let c = f32::from_bits(c_bits);
+    let biased = f32::from_bits(c_bits.wrapping_add(w as u32));
+    (biased - c).to_bits()
+}
+
+fn polyfill_vw_from_vsf(f: f32) -> i32 {
+    let bits = f.to_bits();
+    let sign = (bits as i32) >> 31;
+    let abs_bits = bits & 0x7FFF_FFFF;
+    let exp = (abs_bits >> 23) as i32;
+    let mant = (abs_bits & 0x007F_FFFF) | 0x0080_0000;
+    let sh_r = (150 - exp).clamp(0, 31) as u32;
+    let sh_l = (exp - 150).clamp(0, 31) as u32;
+    let mag_r = mant >> sh_r;
+    let mag_l = mant << sh_l;
+    let mut mag = if exp > 150 { mag_l } else { mag_r };
+    if exp <= 126 {
+        mag = 0;
+    }
+    let signed_val = ((mag as i32) ^ sign).wrapping_sub(sign);
+    let sat_val = 0x7FFF_FFFF ^ sign;
+    if exp > 157 {
+        sat_val
+    } else {
+        signed_val
+    }
+}
+
+#[test]
+fn v68_int_float_polyfills_are_bit_exact() {
+    let mut int_cases = vec![
+        i32::MIN,
+        i32::MIN + 1,
+        i32::MIN + 63,
+        i32::MIN + 64,
+        i32::MIN + 65,
+        i32::MIN + 128,
+        -(1 << 30) - 1,
+        -(1 << 30),
+        -(1 << 30) + 1,
+        -16_777_219,
+        -16_777_218,
+        -16_777_217,
+        -16_777_216,
+        -16_777_215,
+        -8_388_609,
+        -8_388_608,
+        -8_388_607,
+        -65_537,
+        -65_536,
+        -65_535,
+        -32_768,
+        -32_767,
+        -128,
+        -127,
+        -1,
+        0,
+        1,
+        127,
+        128,
+        32_767,
+        32_768,
+        65_535,
+        65_536,
+        65_537,
+        8_388_607,
+        8_388_608,
+        8_388_609,
+        16_777_215,
+        16_777_216,
+        16_777_217,
+        16_777_218,
+        16_777_219,
+        (1 << 30) - 1,
+        1 << 30,
+        (1 << 30) + 1,
+        i32::MAX - 128,
+        i32::MAX - 65,
+        i32::MAX - 64,
+        i32::MAX - 1,
+        i32::MAX,
+    ];
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..10_000 {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        int_cases.push((rng >> 32) as i32);
+    }
+    for w in int_cases {
+        let got = polyfill_vsf_from_vw_bits(w);
+        let want = (w as f32).to_bits();
+        assert_eq!(got, want, "aegon_vsf_from_vw({w}): got 0x{got:08x}, want 0x{want:08x}");
+        if (-4_194_304..=4_194_303).contains(&w) {
+            let got_s22 = polyfill_vsf_from_vw_s22_bits(w);
+            assert_eq!(got_s22, want, "aegon_vsf_from_vw_s22({w}): got 0x{got_s22:08x}, want 0x{want:08x}");
+        }
+    }
+    for &w in &[
+        -4_194_304i32,
+        -4_194_303,
+        -516_128,
+        -32_512,
+        -16_256,
+        -1,
+        0,
+        1,
+        16_256,
+        32_512,
+        516_128,
+        4_194_302,
+        4_194_303,
+    ] {
+        let got_s22 = polyfill_vsf_from_vw_s22_bits(w);
+        let want = (w as f32).to_bits();
+        assert_eq!(got_s22, want, "aegon_vsf_from_vw_s22({w}): got 0x{got_s22:08x}, want 0x{want:08x}");
+    }
+
+    let mut float_cases = vec![
+        0.0f32,
+        -0.0f32,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007F_FFFF),
+        f32::from_bits(0x807F_FFFF),
+        0.25,
+        -0.25,
+        0.5,
+        -0.5,
+        0.999_999_94,
+        -0.999_999_94,
+        1.0,
+        -1.0,
+        1.5,
+        -1.5,
+        1.999_999_9,
+        -1.999_999_9,
+        127.5,
+        -127.5,
+        128.0,
+        -128.0,
+        32_767.0,
+        -32_767.0,
+        32_767.996,
+        -32_767.996,
+        8_388_607.5,
+        -8_388_607.5,
+        8_388_608.0,
+        -8_388_608.0,
+        16_777_214.0,
+        -16_777_214.0,
+        16_777_216.0,
+        -16_777_216.0,
+        16_777_218.0,
+        -16_777_218.0,
+        (1i32 << 30) as f32,
+        -((1i32 << 30) as f32),
+        f32::from_bits(0x4EFF_FFFF),
+        f32::from_bits(0xCEFF_FFFF),
+        f32::from_bits(0x4F00_0000),
+        f32::from_bits(0xCF00_0000),
+        f32::from_bits(0x4F00_0001),
+        f32::from_bits(0xCF00_0001),
+        1e20,
+        -1e20,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for _ in 0..10_000 {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        let bits = (rng >> 32) as u32;
+        let f = f32::from_bits(bits);
+        if !f.is_nan() {
+            float_cases.push(f);
+        }
+    }
+    for f in float_cases {
+        let got = polyfill_vw_from_vsf(f);
+        let want = f as i32;
+        assert_eq!(got, want, "aegon_vw_from_vsf({f} / 0x{:08x}): got {got}, want {want}", f.to_bits());
+    }
+}
+
+#[test]
+fn dsp_v68_builds_cleanly_and_fits_stack() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let llvm = root.join(".toolchain/llvm/bin");
+    if !llvm.join("clang").exists() {
+        eprintln!("skipped: {} not found", llvm.display());
+        return;
+    }
+    let script = std::fs::read_to_string(root.join("scripts/build-android.sh")).unwrap();
+    assert!(
+        script.contains("-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b")
+            && script.contains("-O3 -fno-math-errno -fno-trapping-math -ffinite-math-only -fPIC"),
+        "DSP v68 flags in build-android.sh changed: update this test to match"
+    );
+    let so = std::env::temp_dir().join(format!("aegon_dsp_stack_v68_{}.so", std::process::id()));
+    let status = Command::new(llvm.join("clang"))
+        .args([
+            "--target=hexagon-unknown-unknown-elf",
+            "-mcpu=hexagonv68",
+            "-mhvx=v68",
+            "-mhvx-length=128b",
+            "-Wall",
+            "-Werror",
+            "-O3",
+            "-fno-math-errno",
+            "-fno-trapping-math",
+            "-ffinite-math-only",
+            "-fPIC",
+            "-shared",
+            "-nostdlib",
+            "-fuse-ld=lld",
+            "-Wl,--allow-shlib-undefined",
+        ])
+        .arg(root.join("dsp/aegon_dsp/aegon_dsp_skel.c"))
+        .arg("-o")
+        .arg(&so)
+        .status()
+        .unwrap();
+    assert!(status.success(), "DSP v68 build failed");
+    let out = Command::new(llvm.join("llvm-objdump"))
+        .args(["-d", "--no-show-raw-insn", "--mcpu=hexagonv68", "--mattr=+hvxv68"])
+        .arg(&so)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&so);
+    assert!(out.status.success());
+    let funcs = parse(&String::from_utf8_lossy(&out.stdout));
+
+    for (name, max) in [
+        ("run_qwen35_slab_batch_body", 1100),
+        ("qwen35_prefill_mat", 512),
+        ("run_qwen35_attn_hvx_chunked", 512),
+        ("run_qwen35_attn_sw_wrap_loop", 768),
+        ("run_qwen35_slab_b1_body", 1700),
+        ("run_gemma4_slab_batch_body", 1100),
+        ("run_gemma4_slab_b1_body", 2048),
+        ("run_qwen4_trunk_inplace", 1100),
+        ("mtp_qwen35_draft_steps", 800),
+        ("mtp_qwen35_commit_pairs", 700),
+        ("op_dflash", 256),
+        ("dflash_ingest_body", 800),
+        ("dflash_draft_body", 1024),
+        ("op_run_dory2_step", 512),
+        ("run_dory2_step_body", 800),
+        ("dory2_run_vlayer", 1024),
+        ("run_dory2_gdp_slice", 3584),
+        ("run_dory2_conv_silu_slice", 2560),
+        ("run_dory2_cond_range", 1280),
+        ("dory2_relu2_quant_q4st_range", 2048),
+    ] {
+        let f = funcs
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} missing from v68 disassembly"));
+        assert!(
+            f.frame > 8 && f.frame <= max,
+            "v68 {name}: frame {} B, limit {max} B",
+            f.frame
+        );
+    }
+    let qurt_stack = 32_768u32;
+    for (name, max) in [
+        ("run_attn_slice", 14_000),
+        ("run_attn_batch_slice", 14_000),
+        ("run_q4_gemm_batch_udma_slice", 14_500),
+        ("run_q3_gemm_batch_udma_slice", 14_000),
+        ("run_q4_gemm_glu_quant_b_udma_slice", 14_000),
+        ("run_q3_gemm_glu_quant_b_udma_slice", 14_000),
+        ("run_fitq_experts_slice", 2_560),
+        ("run_fitq_experts_batch_slice", 2_560),
+    ] {
+        let d = depth(&funcs, name);
+        assert!(d > 0 && d <= max, "v68 {name}: chain {d} B, limit {max} B");
+        assert!(d * 2 <= qurt_stack, "v68 {name}: chain {d} B exceeds half of {qurt_stack} B QuRT stack");
+    }
+}
