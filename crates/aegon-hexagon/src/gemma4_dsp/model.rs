@@ -51,8 +51,9 @@ pub(super) struct LayerDesc {
     ple_proj_hi_off: u32,
     mat_dtypes: u32,
     had_log2_pack: u32,
+    fitq_mask: u32,
 }
-const _: () = assert!(std::mem::size_of::<LayerDesc>() == 192);
+const _: () = assert!(std::mem::size_of::<LayerDesc>() == 196);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -71,7 +72,7 @@ pub(super) struct SlabDesc {
     pub(super) kv_format: u32,
     pub(super) layers: [LayerDesc; MAX_SLAB_LAYERS],
 }
-const _: () = assert!(std::mem::size_of::<SlabDesc>() == 48 + MAX_SLAB_LAYERS * 192);
+const _: () = assert!(std::mem::size_of::<SlabDesc>() == 48 + MAX_SLAB_LAYERS * 196);
 
 pub(super) struct RpcSlab {
     pub(super) ptr: *mut u8,
@@ -131,6 +132,48 @@ pub struct Gemma4HexagonModel {
 unsafe impl Send for Gemma4HexagonModel {}
 unsafe impl Sync for Gemma4HexagonModel {}
 
+fn merge_fitq_group_had(
+    group_label: &str,
+    acc: &mut Option<(String, u32)>,
+    name: &str,
+    dt: u32,
+    had: u32,
+) -> Result<(), String> {
+    if dt == crate::MAT_DTYPE_FITQ {
+        return Ok(());
+    }
+    match acc {
+        Some((first_name, first_had)) => {
+            *first_had = merge_group_had(group_label, first_name, *first_had, name, had)?;
+        }
+        None => {
+            *acc = Some((name.to_string(), had));
+        }
+    }
+    Ok(())
+}
+
+fn record_gemma4_slot_dtype(
+    mat_dtypes: &mut u32,
+    q3_mask: &mut u32,
+    fitq_mask: &mut u32,
+    slot: u32,
+    dt: u32,
+    stripe_on: bool,
+    rows: usize,
+    cols: usize,
+) {
+    if dt == crate::MAT_DTYPE_FITQ {
+        *fitq_mask |= 1u32 << slot;
+        return;
+    }
+    if dt == MAT_DTYPE_Q3_G32 {
+        *q3_mask |= 1u32 << slot;
+    }
+    pack_mat_dtype(mat_dtypes, slot, dt);
+    pack_mat_striped(mat_dtypes, slot, stripe_on && should_stripe_mat(dt, rows, cols));
+}
+
 fn gemma4_static_weight_breakdown(
     weights: &WeightSource,
     cfg: &Gemma4Config,
@@ -171,15 +214,15 @@ fn gemma4_static_weight_breakdown(
                 alloc_norm(&mut cursor, &format!("{p}.k_norm"))?;
             }
 
-            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.q"), q_dim, cfg.hidden_size)?;
+            crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.q"), q_dim, cfg.hidden_size)?;
             if !shared {
-                alloc_dsp_mat(weights, &mut cursor, &format!("{p}.k"), kv_dim, cfg.hidden_size)?;
-                alloc_dsp_mat(weights, &mut cursor, &format!("{p}.v"), kv_dim, cfg.hidden_size)?;
+                crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.k"), kv_dim, cfg.hidden_size)?;
+                crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.v"), kv_dim, cfg.hidden_size)?;
             }
-            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.o"), cfg.hidden_size, q_dim)?;
-            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.gate"), layer_inter, cfg.hidden_size)?;
-            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.up"), layer_inter, cfg.hidden_size)?;
-            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.down"), cfg.hidden_size, layer_inter)?;
+            crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.o"), cfg.hidden_size, q_dim)?;
+            crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.gate"), layer_inter, cfg.hidden_size)?;
+            crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.up"), layer_inter, cfg.hidden_size)?;
+            crate::alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.down"), cfg.hidden_size, layer_inter)?;
             if cfg.hidden_size_per_layer_input > 0 {
                 alloc_dsp_mat(
                     weights,
@@ -514,68 +557,58 @@ impl Gemma4HexagonModel {
                 };
 
                 let mut q3_mask = 0u32;
+                let mut fitq_mask = 0u32;
                 let mut mat_dtypes = 0u32;
                 let mut had_log2_pack = 0u32;
 
                 let q_name = format!("{p}.q");
                 let (q_qs_off, q_hi_off, q_sc_off, q_dt, q_had) =
-                    alloc_dsp_mat(&weights, &mut cursor, &q_name, q_dim, cfg.hidden_size)?;
-                if q_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 0; }
-                pack_mat_dtype(&mut mat_dtypes, 0, q_dt);
-                pack_mat_striped(&mut mat_dtypes, 0, stripe_on && should_stripe_mat(q_dt, q_dim, cfg.hidden_size));
-                let mut qkv_had = q_had;
+                    crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &q_name, q_dim, cfg.hidden_size)?;
+                record_gemma4_slot_dtype(&mut mat_dtypes, &mut q3_mask, &mut fitq_mask, 0, q_dt, stripe_on, q_dim, cfg.hidden_size);
+                let mut qkv_had_acc: Option<(String, u32)> = None;
+                merge_fitq_group_had(&format!("{p}.qkv"), &mut qkv_had_acc, &q_name, q_dt, q_had)?;
 
                 let (k_qs_off, k_hi_off, k_sc_off, v_qs_off, v_hi_off, v_sc_off) = if !shared {
                     let k_name = format!("{p}.k");
                     let (ko, kh, ks, k_dt, k_had) =
-                        alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, cfg.hidden_size)?;
-                    if k_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 1; }
-                    pack_mat_dtype(&mut mat_dtypes, 1, k_dt);
-                    pack_mat_striped(&mut mat_dtypes, 1, stripe_on && should_stripe_mat(k_dt, kv_dim, cfg.hidden_size));
-                    qkv_had = merge_group_had(&format!("{p}.qkv"), &q_name, qkv_had, &k_name, k_had)?;
+                        crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &k_name, kv_dim, cfg.hidden_size)?;
+                    record_gemma4_slot_dtype(&mut mat_dtypes, &mut q3_mask, &mut fitq_mask, 1, k_dt, stripe_on, kv_dim, cfg.hidden_size);
+                    merge_fitq_group_had(&format!("{p}.qkv"), &mut qkv_had_acc, &k_name, k_dt, k_had)?;
 
                     let v_name = format!("{p}.v");
                     let (vo, vh, vs, v_dt, v_had) =
-                        alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, cfg.hidden_size)?;
-                    if v_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 2; }
-                    pack_mat_dtype(&mut mat_dtypes, 2, v_dt);
-                    pack_mat_striped(&mut mat_dtypes, 2, stripe_on && should_stripe_mat(v_dt, kv_dim, cfg.hidden_size));
-                    qkv_had = merge_group_had(&format!("{p}.qkv"), &q_name, qkv_had, &v_name, v_had)?;
+                        crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &v_name, kv_dim, cfg.hidden_size)?;
+                    record_gemma4_slot_dtype(&mut mat_dtypes, &mut q3_mask, &mut fitq_mask, 2, v_dt, stripe_on, kv_dim, cfg.hidden_size);
+                    merge_fitq_group_had(&format!("{p}.qkv"), &mut qkv_had_acc, &v_name, v_dt, v_had)?;
                     (ko, kh, ks, vo, vh, vs)
                 } else {
                     (0, 0, 0, 0, 0, 0)
                 };
-                pack_had_log2(&mut had_log2_pack, 0, qkv_had);
+                pack_had_log2(&mut had_log2_pack, 0, qkv_had_acc.map_or(0, |(_, h)| h));
 
                 let (o_qs_off, o_hi_off, o_sc_off, o_dt, o_had) =
-                    alloc_dsp_mat(&weights, &mut cursor, &format!("{p}.o"), cfg.hidden_size, q_dim)?;
-                if o_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 3; }
-                pack_mat_dtype(&mut mat_dtypes, 3, o_dt);
-                pack_mat_striped(&mut mat_dtypes, 3, stripe_on && should_stripe_mat(o_dt, cfg.hidden_size, q_dim));
+                    crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &format!("{p}.o"), cfg.hidden_size, q_dim)?;
+                record_gemma4_slot_dtype(&mut mat_dtypes, &mut q3_mask, &mut fitq_mask, 3, o_dt, stripe_on, cfg.hidden_size, q_dim);
                 pack_had_log2(&mut had_log2_pack, 1, o_had);
 
                 let layer_inter = cfg.layer_intermediate_size(l);
                 let gate_name = format!("{p}.gate");
                 let (gate_qs_off, gate_hi_off, gate_sc_off, gate_dt, gate_had) =
-                    alloc_dsp_mat(&weights, &mut cursor, &gate_name, layer_inter, cfg.hidden_size)?;
-                if gate_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 4; }
-                pack_mat_dtype(&mut mat_dtypes, 4, gate_dt);
-                pack_mat_striped(&mut mat_dtypes, 4, stripe_on && should_stripe_mat(gate_dt, layer_inter, cfg.hidden_size));
+                    crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &gate_name, layer_inter, cfg.hidden_size)?;
+                record_gemma4_slot_dtype(&mut mat_dtypes, &mut q3_mask, &mut fitq_mask, 4, gate_dt, stripe_on, layer_inter, cfg.hidden_size);
+                let mut gu_had_acc: Option<(String, u32)> = None;
+                merge_fitq_group_had(&format!("{p}.gu"), &mut gu_had_acc, &gate_name, gate_dt, gate_had)?;
 
                 let up_name = format!("{p}.up");
                 let (up_qs_off, up_hi_off, up_sc_off, up_dt, up_had) =
-                    alloc_dsp_mat(&weights, &mut cursor, &up_name, layer_inter, cfg.hidden_size)?;
-                if up_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 5; }
-                pack_mat_dtype(&mut mat_dtypes, 5, up_dt);
-                pack_mat_striped(&mut mat_dtypes, 5, stripe_on && should_stripe_mat(up_dt, layer_inter, cfg.hidden_size));
-                let gu_had = merge_group_had(&format!("{p}.gu"), &gate_name, gate_had, &up_name, up_had)?;
-                pack_had_log2(&mut had_log2_pack, 2, gu_had);
+                    crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &up_name, layer_inter, cfg.hidden_size)?;
+                record_gemma4_slot_dtype(&mut mat_dtypes, &mut q3_mask, &mut fitq_mask, 5, up_dt, stripe_on, layer_inter, cfg.hidden_size);
+                merge_fitq_group_had(&format!("{p}.gu"), &mut gu_had_acc, &up_name, up_dt, up_had)?;
+                pack_had_log2(&mut had_log2_pack, 2, gu_had_acc.map_or(0, |(_, h)| h));
 
                 let (down_qs_off, down_hi_off, down_sc_off, down_dt, down_had) =
-                    alloc_dsp_mat(&weights, &mut cursor, &format!("{p}.down"), cfg.hidden_size, layer_inter)?;
-                if down_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 6; }
-                pack_mat_dtype(&mut mat_dtypes, 6, down_dt);
-                pack_mat_striped(&mut mat_dtypes, 6, stripe_on && should_stripe_mat(down_dt, cfg.hidden_size, layer_inter));
+                    crate::alloc_dsp_mat_allow_fitq(&weights, &mut cursor, &format!("{p}.down"), cfg.hidden_size, layer_inter)?;
+                record_gemma4_slot_dtype(&mut mat_dtypes, &mut q3_mask, &mut fitq_mask, 6, down_dt, stripe_on, cfg.hidden_size, layer_inter);
                 pack_had_log2(&mut had_log2_pack, 3, down_had);
 
                 let (ple_gate_qs_off, ple_gate_hi_off, ple_gate_sc_off, ple_proj_qs_off, ple_proj_hi_off, ple_proj_sc_off) =
@@ -657,6 +690,7 @@ impl Gemma4HexagonModel {
                     ple_proj_hi_off,
                     mat_dtypes,
                     had_log2_pack,
+                    fitq_mask,
                 };
             }
 
@@ -679,8 +713,12 @@ impl Gemma4HexagonModel {
                 let md = d.mat_dtypes;
                 let layer_inter = cfg.layer_intermediate_size(l);
                 let mut copy_slot = |buf: &mut [u8], name: &str, off: u32, slot: u32, rows: usize, cols: usize| -> Result<(), String> {
-                    let st = mat_is_striped(md, slot);
-                    let dt = mat_dtype_at(md, slot);
+                    let dt = if (d.fitq_mask >> slot) & 1 != 0 {
+                        crate::MAT_DTYPE_FITQ
+                    } else {
+                        mat_dtype_at(md, slot)
+                    };
+                    let st = dt != crate::MAT_DTYPE_FITQ && mat_is_striped(md, slot);
                     let dur = copy_dsp_mat_striped(&weights, buf, name, off, dt, rows, cols, st)?;
                     if st {
                         stripe_rearrange_dur += dur;

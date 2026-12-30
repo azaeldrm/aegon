@@ -1145,9 +1145,51 @@ fn dense_fitq_loader_rejects_non_qwen35_and_nonzero_had_log2() {
     }
     gwr.finish().unwrap();
     let gws = WeightSource::open(&gemma_path).unwrap();
-    let gerr = aegon_hexagon::gemma4_dsp::planned_gemma4_hexagon_bytes_with_format(&gws, 64, KvFormat::F16)
-        .expect_err("non-Qwen35 loader must reject 2D FITQ tensor");
-    assert!(gerr.contains("FITQ"), "unexpected gemma4 error: {gerr}");
+    let gbytes = aegon_hexagon::gemma4_dsp::planned_gemma4_hexagon_bytes_with_format(&gws, 64, KvFormat::F16)
+        .expect("gemma4_dsp must accept 2D FITQ dense linear tensor");
+    assert!(gbytes > 0);
+
+    let gemma_ple_path = dir.join("gemma4_fitq_ple.aegon");
+    let mut gemma_ple_cfg = gemma_cfg.clone();
+    gemma_ple_cfg.hidden_size_per_layer_input = 256;
+    gemma_ple_cfg.vocab_size_per_layer_input = 128;
+    let mut gpwr = AegonWriter::create(&gemma_ple_path, ArchId::Gemma4Text, &gemma_ple_cfg.to_json_bytes(), &tok_bytes).unwrap();
+    gpwr.add_tensor("embed", DType::Q4G32, &[128, 512], &make_q4_rowpacked(128, 512, &mut rng)).unwrap();
+    gpwr.add_tensor("ple", DType::Q4G32, &[128, 256], &make_q4_rowpacked(128, 256, &mut rng)).unwrap();
+    gpwr.add_tensor("ple_model_proj", DType::Q4G32, &[256, 512], &make_q4_soa(256, 512, &mut rng)).unwrap();
+    gpwr.add_tensor("ple_proj_norm", DType::F32, &[256], &f32_slice_to_bytes(&vec![1.0f32; 256])).unwrap();
+    gpwr.add_tensor("final_norm", DType::F32, &[512], &f32_slice_to_bytes(&vec![1.0f32; 512])).unwrap();
+    for name in [
+        "l0.in_norm",
+        "l0.post_attn_norm",
+        "l0.pre_ffn_norm",
+        "l0.post_ffn_norm",
+        "l0.post_ple_norm",
+    ] {
+        gpwr.add_tensor(name, DType::F32, &[512], &f32_slice_to_bytes(&vec![1.0f32; 512])).unwrap();
+    }
+    gpwr.add_tensor("l0.scalar", DType::F32, &[1], &f32_slice_to_bytes(&[1.0f32])).unwrap();
+    for name in ["l0.q_norm", "l0.k_norm"] {
+        gpwr.add_tensor(name, DType::F32, &[64], &f32_slice_to_bytes(&vec![1.0f32; 64])).unwrap();
+    }
+    for (n, r, c) in [
+        ("l0.q", 256, 512),
+        ("l0.k", 128, 512),
+        ("l0.v", 128, 512),
+        ("l0.o", 512, 256),
+        ("l0.gate", 1024, 512),
+        ("l0.up", 1024, 512),
+        ("l0.down", 512, 1024),
+        ("l0.ple_proj", 512, 256),
+    ] {
+        gpwr.add_tensor(n, DType::Q4G32, &[r as u64, c as u64], &make_q4_soa(r, c, &mut rng)).unwrap();
+    }
+    gpwr.add_tensor("l0.ple_gate", DType::Fitq, &[256, 512], &make_fitq_record(256, 512, "fq2", 256, 1, &mut rng)).unwrap();
+    gpwr.finish().unwrap();
+    let gpws = WeightSource::open(&gemma_ple_path).unwrap();
+    let gerr = aegon_hexagon::gemma4_dsp::planned_gemma4_hexagon_bytes_with_format(&gpws, 64, KvFormat::F16)
+        .expect_err("gemma4_dsp must reject 2D FITQ tensor on PLE projection");
+    assert!(gerr.contains("FITQ"), "unexpected gemma4 ple error: {gerr}");
 
     let q_path = dir.join("qwen35_fitq_had.aegon");
     let cfg = Qwen35Config {

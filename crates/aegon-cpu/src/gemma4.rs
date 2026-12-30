@@ -8,61 +8,124 @@ use aegon_core::mtp::{KvCacheView, MtpKvSlots};
 use aegon_core::quant::{f16_to_f32, fwht_inplace, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{PrefillRow, PrefillSpan, flatten_spans, spans_len};
-use aegon_core::weights::WeightSource;
+use aegon_core::weights::{TensorView, WeightSource};
 
 #[inline]
-fn prep_act_rot(
-    src: &[f32],
+fn view_needs_q8(view: TensorView<'_>) -> bool {
+    !matches!(view, TensorView::AegonFitq { .. })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn prep_act_rot_cached<'a>(
+    src: &'a [f32],
     had_log2: u32,
-    rot_buf: &mut [f32],
+    need_q8: bool,
+    rot_buf: &'a mut [f32],
     act_q: &mut [i8],
     act_sc: &mut [f32],
     act_sum: &mut [i32],
-) {
+    last_rot_had: &mut Option<u32>,
+    last_q8_had: &mut Option<u32>,
+) -> &'a [f32] {
     let n = src.len();
     if had_log2 > 0 {
-        let r = &mut rot_buf[..n];
-        r.copy_from_slice(src);
-        fwht_inplace(r, had_log2);
-        quantize_act_q8_g32(r, &mut act_q[..n], &mut act_sc[..n / 32], &mut act_sum[..n / 32]);
+        if *last_rot_had != Some(had_log2) {
+            let r = &mut rot_buf[..n];
+            r.copy_from_slice(src);
+            fwht_inplace(r, had_log2);
+            *last_rot_had = Some(had_log2);
+            *last_q8_had = None;
+        }
+        if need_q8 && *last_q8_had != Some(had_log2) {
+            quantize_act_q8_g32(
+                &rot_buf[..n],
+                &mut act_q[..n],
+                &mut act_sc[..n / 32],
+                &mut act_sum[..n / 32],
+            );
+            *last_q8_had = Some(had_log2);
+        }
+        &rot_buf[..n]
     } else {
-        quantize_act_q8_g32(src, &mut act_q[..n], &mut act_sc[..n / 32], &mut act_sum[..n / 32]);
+        if need_q8 && *last_q8_had != Some(0) {
+            quantize_act_q8_g32(
+                src,
+                &mut act_q[..n],
+                &mut act_sc[..n / 32],
+                &mut act_sum[..n / 32],
+            );
+            *last_q8_had = Some(0);
+        }
+        src
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn prep_act_rot_batch(
-    src: &[f32],
+fn prep_act_rot_batch_cached<'a>(
+    src: &'a [f32],
     b: usize,
     n: usize,
     had_log2: u32,
-    rot_buf: &mut [f32],
+    need_q8: bool,
+    rot_buf: &'a mut [f32],
     act_q: &mut [i8],
     act_sc: &mut [f32],
     act_sum: &mut [i32],
-) {
+    last_rot_had: &mut Option<u32>,
+    last_q8_had: &mut Option<u32>,
+) -> &'a [f32] {
     let ng = n / 32;
-    for t in 0..b {
-        let s = &src[t * n..(t + 1) * n];
-        if had_log2 > 0 {
-            let r = &mut rot_buf[t * n..(t + 1) * n];
-            r.copy_from_slice(s);
-            fwht_inplace(r, had_log2);
-            quantize_act_q8_g32(
-                r,
-                &mut act_q[t * n..(t + 1) * n],
-                &mut act_sc[t * ng..(t + 1) * ng],
-                &mut act_sum[t * ng..(t + 1) * ng],
-            );
-        } else {
-            quantize_act_q8_g32(
-                s,
-                &mut act_q[t * n..(t + 1) * n],
-                &mut act_sc[t * ng..(t + 1) * ng],
-                &mut act_sum[t * ng..(t + 1) * ng],
-            );
+    if had_log2 > 0 {
+        if *last_rot_had != Some(had_log2) {
+            for t in 0..b {
+                let s = &src[t * n..(t + 1) * n];
+                let r = &mut rot_buf[t * n..(t + 1) * n];
+                r.copy_from_slice(s);
+                fwht_inplace(r, had_log2);
+            }
+            *last_rot_had = Some(had_log2);
+            *last_q8_had = None;
         }
+        if need_q8 && *last_q8_had != Some(had_log2) {
+            for t in 0..b {
+                let r = &rot_buf[t * n..(t + 1) * n];
+                quantize_act_q8_g32(
+                    r,
+                    &mut act_q[t * n..(t + 1) * n],
+                    &mut act_sc[t * ng..(t + 1) * ng],
+                    &mut act_sum[t * ng..(t + 1) * ng],
+                );
+            }
+            *last_q8_had = Some(had_log2);
+        }
+        &rot_buf[..b * n]
+    } else {
+        if need_q8 && *last_q8_had != Some(0) {
+            for t in 0..b {
+                let s = &src[t * n..(t + 1) * n];
+                quantize_act_q8_g32(
+                    s,
+                    &mut act_q[t * n..(t + 1) * n],
+                    &mut act_sc[t * ng..(t + 1) * ng],
+                    &mut act_sum[t * ng..(t + 1) * ng],
+                );
+            }
+            *last_q8_had = Some(0);
+        }
+        &src[..b * n]
     }
+}
+
+fn checked_had_log2(weights: &WeightSource, name: &str) -> Result<u32, String> {
+    let had = weights.hadamard_log2(name);
+    if weights.is_fitq(name) && had != 0 {
+        return Err(format!(
+            "gemma4 FITQ tensor '{name}' must have hadamard_log2 == 0, got {had}"
+        ));
+    }
+    Ok(had)
 }
 
 use crate::kernels::{
@@ -88,9 +151,12 @@ struct LayerWeightsRef {
     down_name: String,
     ple_gate_name: String,
     ple_proj_name: String,
-    qkv_had: u32,
+    q_had: u32,
+    k_had: u32,
+    v_had: u32,
     o_had: u32,
-    gate_up_had: u32,
+    gate_had: u32,
+    up_had: u32,
     down_had: u32,
     ple_gate_had: u32,
     ple_proj_had: u32,
@@ -120,7 +186,7 @@ impl Gemma4CpuModel {
             Vec::new()
         };
         let ple_model_proj_had = if cfg.hidden_size_per_layer_input > 0 {
-            weights.hadamard_log2("ple_model_proj")
+            checked_had_log2(&weights, "ple_model_proj")?
         } else {
             0
         };
@@ -140,30 +206,30 @@ impl Gemma4CpuModel {
             let ple_gate_name = format!("{p}.ple_gate");
             let ple_proj_name = format!("{p}.ple_proj");
 
-            let qkv_had = weights.hadamard_log2(&q_name);
-            if let Some(ref kn) = k_name
-                && weights.hadamard_log2(kn) != qkv_had
+            let q_had = checked_had_log2(&weights, &q_name)?;
+            let k_had = if let Some(ref kn) = k_name {
+                checked_had_log2(&weights, kn)?
+            } else {
+                0
+            };
+            let v_had = if let Some(ref vn) = v_name
+                && weights.has_tensor(vn)
             {
-                return Err(format!("mismatched had_log2 between {q_name} and {kn}"));
-            }
-            if let Some(ref vn) = v_name
-                && weights.has_tensor(vn) && weights.hadamard_log2(vn) != qkv_had
-            {
-                return Err(format!("mismatched had_log2 between {q_name} and {vn}"));
-            }
-            let o_had = weights.hadamard_log2(&o_name);
-            let gate_up_had = weights.hadamard_log2(&gate_name);
-            if weights.hadamard_log2(&up_name) != gate_up_had {
-                return Err(format!("mismatched had_log2 between {gate_name} and {up_name}"));
-            }
-            let down_had = weights.hadamard_log2(&down_name);
+                checked_had_log2(&weights, vn)?
+            } else {
+                0
+            };
+            let o_had = checked_had_log2(&weights, &o_name)?;
+            let gate_had = checked_had_log2(&weights, &gate_name)?;
+            let up_had = checked_had_log2(&weights, &up_name)?;
+            let down_had = checked_had_log2(&weights, &down_name)?;
             let ple_gate_had = if cfg.hidden_size_per_layer_input > 0 {
-                weights.hadamard_log2(&ple_gate_name)
+                checked_had_log2(&weights, &ple_gate_name)?
             } else {
                 0
             };
             let ple_proj_had = if cfg.hidden_size_per_layer_input > 0 {
-                weights.hadamard_log2(&ple_proj_name)
+                checked_had_log2(&weights, &ple_proj_name)?
             } else {
                 0
             };
@@ -194,9 +260,12 @@ impl Gemma4CpuModel {
                 down_name,
                 ple_gate_name,
                 ple_proj_name,
-                qkv_had,
+                q_had,
+                k_had,
+                v_had,
                 o_had,
-                gate_up_had,
+                gate_had,
+                up_had,
                 down_had,
                 ple_gate_had,
                 ple_proj_had,
@@ -676,20 +745,18 @@ impl Gemma4CpuSession {
                 *v *= tok_scale;
             }
 
-            prep_act_rot(
+            let ple_mp_view = model.weights.matrix("ple_model_proj")?;
+            let ple_mp_x = prep_act_rot_cached(
                 &self.h[..hs],
                 model.ple_model_proj_had,
+                view_needs_q8(ple_mp_view),
                 &mut self.rot_buf,
                 &mut self.act_q,
                 &mut self.act_sc,
                 &mut self.act_sum,
+                &mut None,
+                &mut None,
             );
-            let ple_mp_x = if model.ple_model_proj_had > 0 {
-                &self.rot_buf[..hs]
-            } else {
-                &self.h[..hs]
-            };
-            let ple_mp_view = model.weights.matrix("ple_model_proj")?;
             gemv_view_pool(
                 &self.pool,
                 ple_mp_view,
@@ -745,25 +812,24 @@ impl Gemma4CpuSession {
             let kv_idx = cfg.kv_cache_layer(l);
 
             rmsnorm(&self.h, &lw.in_norm, cfg.rms_norm_eps, &mut self.norm_buf);
-            prep_act_rot(
+            let mut qkv_rot_had = None;
+            let mut qkv_q8_had = None;
+            let q_view = model.weights.matrix(&lw.q_name)?;
+            let q_x = prep_act_rot_cached(
                 &self.norm_buf[..hs],
-                lw.qkv_had,
+                lw.q_had,
+                view_needs_q8(q_view),
                 &mut self.rot_buf,
                 &mut self.act_q,
                 &mut self.act_sc,
                 &mut self.act_sum,
+                &mut qkv_rot_had,
+                &mut qkv_q8_had,
             );
-            let qkv_x = if lw.qkv_had > 0 {
-                &self.rot_buf[..hs]
-            } else {
-                &self.norm_buf[..hs]
-            };
-
-            let q_view = model.weights.matrix(&lw.q_name)?;
             gemv_view_pool(
                 &self.pool,
                 q_view,
-                qkv_x,
+                q_x,
                 &self.act_q[..hs],
                 &self.act_sc[..hs / 32],
                 &self.act_sum[..hs / 32],
@@ -785,20 +851,42 @@ impl Gemma4CpuSession {
 
             if !shared {
                 let k_view = model.weights.matrix(lw.k_name.as_ref().unwrap())?;
-                let v_view = model.weights.matrix(lw.v_name.as_ref().unwrap())?;
+                let k_x = prep_act_rot_cached(
+                    &self.norm_buf[..hs],
+                    lw.k_had,
+                    view_needs_q8(k_view),
+                    &mut self.rot_buf,
+                    &mut self.act_q,
+                    &mut self.act_sc,
+                    &mut self.act_sum,
+                    &mut qkv_rot_had,
+                    &mut qkv_q8_had,
+                );
                 gemv_view_pool(
                     &self.pool,
                     k_view,
-                    qkv_x,
+                    k_x,
                     &self.act_q[..hs],
                     &self.act_sc[..hs / 32],
                     &self.act_sum[..hs / 32],
                     &mut self.k_buf[..kv_dim],
                 );
+                let v_view = model.weights.matrix(lw.v_name.as_ref().unwrap())?;
+                let v_x = prep_act_rot_cached(
+                    &self.norm_buf[..hs],
+                    lw.v_had,
+                    view_needs_q8(v_view),
+                    &mut self.rot_buf,
+                    &mut self.act_q,
+                    &mut self.act_sc,
+                    &mut self.act_sum,
+                    &mut qkv_rot_had,
+                    &mut qkv_q8_had,
+                );
                 gemv_view_pool(
                     &self.pool,
                     v_view,
-                    qkv_x,
+                    v_x,
                     &self.act_q[..hs],
                     &self.act_sc[..hs / 32],
                     &self.act_sum[..hs / 32],
@@ -873,20 +961,18 @@ impl Gemma4CpuSession {
                 }
             }
 
-            prep_act_rot(
+            let o_view = model.weights.matrix(&lw.o_name)?;
+            let o_x = prep_act_rot_cached(
                 &self.attn_out[..q_dim],
                 lw.o_had,
+                view_needs_q8(o_view),
                 &mut self.rot_buf,
                 &mut self.act_q,
                 &mut self.act_sc,
                 &mut self.act_sum,
+                &mut None,
+                &mut None,
             );
-            let o_x = if lw.o_had > 0 {
-                &self.rot_buf[..q_dim]
-            } else {
-                &self.attn_out[..q_dim]
-            };
-            let o_view = model.weights.matrix(&lw.o_name)?;
             gemv_view_pool(
                 &self.pool,
                 o_view,
@@ -902,35 +988,46 @@ impl Gemma4CpuSession {
             }
 
             rmsnorm(&self.h, &lw.pre_ffn_norm, cfg.rms_norm_eps, &mut self.norm_buf);
-            prep_act_rot(
+            let mut mlp_rot_had = None;
+            let mut mlp_q8_had = None;
+            let inter = cfg.layer_intermediate_size(l);
+            let gate_view = model.weights.matrix(&lw.gate_name)?;
+            let gate_x = prep_act_rot_cached(
                 &self.norm_buf[..hs],
-                lw.gate_up_had,
+                lw.gate_had,
+                view_needs_q8(gate_view),
                 &mut self.rot_buf,
                 &mut self.act_q,
                 &mut self.act_sc,
                 &mut self.act_sum,
+                &mut mlp_rot_had,
+                &mut mlp_q8_had,
             );
-            let mlp_in_x = if lw.gate_up_had > 0 {
-                &self.rot_buf[..hs]
-            } else {
-                &self.norm_buf[..hs]
-            };
-            let inter = cfg.layer_intermediate_size(l);
-            let gate_view = model.weights.matrix(&lw.gate_name)?;
-            let up_view = model.weights.matrix(&lw.up_name)?;
             gemv_view_pool(
                 &self.pool,
                 gate_view,
-                mlp_in_x,
+                gate_x,
                 &self.act_q[..hs],
                 &self.act_sc[..hs / 32],
                 &self.act_sum[..hs / 32],
                 &mut self.gate_buf[..inter],
             );
+            let up_view = model.weights.matrix(&lw.up_name)?;
+            let up_x = prep_act_rot_cached(
+                &self.norm_buf[..hs],
+                lw.up_had,
+                view_needs_q8(up_view),
+                &mut self.rot_buf,
+                &mut self.act_q,
+                &mut self.act_sc,
+                &mut self.act_sum,
+                &mut mlp_rot_had,
+                &mut mlp_q8_had,
+            );
             gemv_view_pool(
                 &self.pool,
                 up_view,
-                mlp_in_x,
+                up_x,
                 &self.act_q[..hs],
                 &self.act_sc[..hs / 32],
                 &self.act_sum[..hs / 32],
@@ -939,20 +1036,18 @@ impl Gemma4CpuSession {
             for i in 0..inter {
                 self.gate_buf[i] = gelu_pytorch_tanh(self.gate_buf[i]) * self.up_buf[i];
             }
-            prep_act_rot(
+            let down_view = model.weights.matrix(&lw.down_name)?;
+            let down_x = prep_act_rot_cached(
                 &self.gate_buf[..inter],
                 lw.down_had,
+                view_needs_q8(down_view),
                 &mut self.rot_buf,
                 &mut self.act_q,
                 &mut self.act_sc,
                 &mut self.act_sum,
+                &mut None,
+                &mut None,
             );
-            let down_x = if lw.down_had > 0 {
-                &self.rot_buf[..inter]
-            } else {
-                &self.gate_buf[..inter]
-            };
-            let down_view = model.weights.matrix(&lw.down_name)?;
             gemv_view_pool(
                 &self.pool,
                 down_view,
@@ -968,20 +1063,18 @@ impl Gemma4CpuSession {
             }
 
             if ple_dim > 0 {
-                prep_act_rot(
+                let pg_view = model.weights.matrix(&lw.ple_gate_name)?;
+                let pg_x = prep_act_rot_cached(
                     &self.h[..hs],
                     lw.ple_gate_had,
+                    view_needs_q8(pg_view),
                     &mut self.rot_buf,
                     &mut self.act_q,
                     &mut self.act_sc,
                     &mut self.act_sum,
+                    &mut None,
+                    &mut None,
                 );
-                let pg_x = if lw.ple_gate_had > 0 {
-                    &self.rot_buf[..hs]
-                } else {
-                    &self.h[..hs]
-                };
-                let pg_view = model.weights.matrix(&lw.ple_gate_name)?;
                 gemv_view_pool(
                     &self.pool,
                     pg_view,
@@ -995,20 +1088,18 @@ impl Gemma4CpuSession {
                 for i in 0..ple_dim {
                     self.ple_gate_buf[i] = gelu_pytorch_tanh(self.ple_gate_buf[i]) * ple_l[i];
                 }
-                prep_act_rot(
+                let pp_view = model.weights.matrix(&lw.ple_proj_name)?;
+                let pp_x = prep_act_rot_cached(
                     &self.ple_gate_buf[..ple_dim],
                     lw.ple_proj_had,
+                    view_needs_q8(pp_view),
                     &mut self.rot_buf,
                     &mut self.act_q,
                     &mut self.act_sc,
                     &mut self.act_sum,
+                    &mut None,
+                    &mut None,
                 );
-                let pp_x = if lw.ple_proj_had > 0 {
-                    &self.rot_buf[..ple_dim]
-                } else {
-                    &self.ple_gate_buf[..ple_dim]
-                };
-                let pp_view = model.weights.matrix(&lw.ple_proj_name)?;
                 gemv_view_pool(
                     &self.pool,
                     pp_view,
@@ -1035,13 +1126,15 @@ impl Gemma4CpuSession {
             rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
             self.verify_hidden_buf[..hs].copy_from_slice(&self.norm_buf);
             self.verify_hidden_rows = 1;
-            quantize_act_q8_g32(
-                &self.norm_buf,
-                &mut self.act_q[..hs],
-                &mut self.act_sc[..hs / 32],
-                &mut self.act_sum[..hs / 32],
-            );
             let embed_view = model.weights.matrix("embed")?;
+            if view_needs_q8(embed_view) {
+                quantize_act_q8_g32(
+                    &self.norm_buf,
+                    &mut self.act_q[..hs],
+                    &mut self.act_sc[..hs / 32],
+                    &mut self.act_sum[..hs / 32],
+                );
+            }
             gemv_view_pool(
                 &self.pool,
                 embed_view,
@@ -1128,22 +1221,20 @@ impl Gemma4CpuSession {
                         *v *= tok_scale;
                     }
                 }
-                prep_act_rot_batch(
+                let ple_mp_view = model.weights.matrix("ple_model_proj")?;
+                let ple_mp_x = prep_act_rot_batch_cached(
                     &scratch.h[..b * hs],
                     b,
                     hs,
                     model.ple_model_proj_had,
+                    view_needs_q8(ple_mp_view),
                     &mut scratch.rot,
                     &mut scratch.act_q,
                     &mut scratch.act_sc,
                     &mut scratch.act_sum,
+                    &mut None,
+                    &mut None,
                 );
-                let ple_mp_x = if model.ple_model_proj_had > 0 {
-                    &scratch.rot[..b * hs]
-                } else {
-                    &scratch.h[..b * hs]
-                };
-                let ple_mp_view = model.weights.matrix("ple_model_proj")?;
                 gemm_view_pool(
                     &self.pool,
                     ple_mp_view,
@@ -1215,28 +1306,27 @@ impl Gemma4CpuSession {
                         &mut scratch.norm[t * hs..(t + 1) * hs],
                     );
                 }
-                prep_act_rot_batch(
+                let mut qkv_rot_had = None;
+                let mut qkv_q8_had = None;
+                let q_view = model.weights.matrix(&lw.q_name)?;
+                let q_x = prep_act_rot_batch_cached(
                     &scratch.norm[..b * hs],
                     b,
                     hs,
-                    lw.qkv_had,
+                    lw.q_had,
+                    view_needs_q8(q_view),
                     &mut scratch.rot,
                     &mut scratch.act_q,
                     &mut scratch.act_sc,
                     &mut scratch.act_sum,
+                    &mut qkv_rot_had,
+                    &mut qkv_q8_had,
                 );
-                let qkv_x = if lw.qkv_had > 0 {
-                    &scratch.rot[..b * hs]
-                } else {
-                    &scratch.norm[..b * hs]
-                };
-
-                let q_view = model.weights.matrix(&lw.q_name)?;
                 gemm_view_pool(
                     &self.pool,
                     q_view,
                     b,
-                    qkv_x,
+                    q_x,
                     &scratch.act_q[..b * hs],
                     &scratch.act_sc[..b * (hs / 32)],
                     &scratch.act_sum[..b * (hs / 32)],
@@ -1244,22 +1334,48 @@ impl Gemma4CpuSession {
                 );
                 if !shared {
                     let k_view = model.weights.matrix(lw.k_name.as_ref().unwrap())?;
-                    let v_view = model.weights.matrix(lw.v_name.as_ref().unwrap())?;
+                    let k_x = prep_act_rot_batch_cached(
+                        &scratch.norm[..b * hs],
+                        b,
+                        hs,
+                        lw.k_had,
+                        view_needs_q8(k_view),
+                        &mut scratch.rot,
+                        &mut scratch.act_q,
+                        &mut scratch.act_sc,
+                        &mut scratch.act_sum,
+                        &mut qkv_rot_had,
+                        &mut qkv_q8_had,
+                    );
                     gemm_view_pool(
                         &self.pool,
                         k_view,
                         b,
-                        qkv_x,
+                        k_x,
                         &scratch.act_q[..b * hs],
                         &scratch.act_sc[..b * (hs / 32)],
                         &scratch.act_sum[..b * (hs / 32)],
                         &mut scratch.k[..b * kv_dim],
                     );
+                    let v_view = model.weights.matrix(lw.v_name.as_ref().unwrap())?;
+                    let v_x = prep_act_rot_batch_cached(
+                        &scratch.norm[..b * hs],
+                        b,
+                        hs,
+                        lw.v_had,
+                        view_needs_q8(v_view),
+                        &mut scratch.rot,
+                        &mut scratch.act_q,
+                        &mut scratch.act_sc,
+                        &mut scratch.act_sum,
+                        &mut qkv_rot_had,
+                        &mut qkv_q8_had,
+                    );
                     gemm_view_pool(
                         &self.pool,
                         v_view,
                         b,
-                        qkv_x,
+                        v_x,
                         &scratch.act_q[..b * hs],
                         &scratch.act_sc[..b * (hs / 32)],
                         &scratch.act_sum[..b * (hs / 32)],
@@ -1378,22 +1494,20 @@ impl Gemma4CpuSession {
                     }
                 }
 
-                prep_act_rot_batch(
+                let o_view = model.weights.matrix(&lw.o_name)?;
+                let o_x = prep_act_rot_batch_cached(
                     &scratch.attn_out[..b * q_dim],
                     b,
                     q_dim,
                     lw.o_had,
+                    view_needs_q8(o_view),
                     &mut scratch.rot,
                     &mut scratch.act_q,
                     &mut scratch.act_sc,
                     &mut scratch.act_sum,
+                    &mut None,
+                    &mut None,
                 );
-                let o_x = if lw.o_had > 0 {
-                    &scratch.rot[..b * q_dim]
-                } else {
-                    &scratch.attn_out[..b * q_dim]
-                };
-                let o_view = model.weights.matrix(&lw.o_name)?;
                 gemm_view_pool(
                     &self.pool,
                     o_view,
@@ -1424,39 +1538,52 @@ impl Gemma4CpuSession {
                         &mut scratch.norm[t * hs..(t + 1) * hs],
                     );
                 }
-                prep_act_rot_batch(
+                let mut mlp_rot_had = None;
+                let mut mlp_q8_had = None;
+                let inter = cfg.layer_intermediate_size(l);
+                let gate_view = model.weights.matrix(&lw.gate_name)?;
+                let gate_x = prep_act_rot_batch_cached(
                     &scratch.norm[..b * hs],
                     b,
                     hs,
-                    lw.gate_up_had,
+                    lw.gate_had,
+                    view_needs_q8(gate_view),
                     &mut scratch.rot,
                     &mut scratch.act_q,
                     &mut scratch.act_sc,
                     &mut scratch.act_sum,
+                    &mut mlp_rot_had,
+                    &mut mlp_q8_had,
                 );
-                let mlp_in_x = if lw.gate_up_had > 0 {
-                    &scratch.rot[..b * hs]
-                } else {
-                    &scratch.norm[..b * hs]
-                };
-                let inter = cfg.layer_intermediate_size(l);
-                let gate_view = model.weights.matrix(&lw.gate_name)?;
-                let up_view = model.weights.matrix(&lw.up_name)?;
                 gemm_view_pool(
                     &self.pool,
                     gate_view,
                     b,
-                    mlp_in_x,
+                    gate_x,
                     &scratch.act_q[..b * hs],
                     &scratch.act_sc[..b * (hs / 32)],
                     &scratch.act_sum[..b * (hs / 32)],
                     &mut scratch.gate[..b * inter],
                 );
+                let up_view = model.weights.matrix(&lw.up_name)?;
+                let up_x = prep_act_rot_batch_cached(
+                    &scratch.norm[..b * hs],
+                    b,
+                    hs,
+                    lw.up_had,
+                    view_needs_q8(up_view),
+                    &mut scratch.rot,
+                    &mut scratch.act_q,
+                    &mut scratch.act_sc,
+                    &mut scratch.act_sum,
+                    &mut mlp_rot_had,
+                    &mut mlp_q8_had,
+                );
                 gemm_view_pool(
                     &self.pool,
                     up_view,
                     b,
-                    mlp_in_x,
+                    up_x,
                     &scratch.act_q[..b * hs],
                     &scratch.act_sc[..b * (hs / 32)],
                     &scratch.act_sum[..b * (hs / 32)],
@@ -1465,22 +1592,20 @@ impl Gemma4CpuSession {
                 for i in 0..b * inter {
                     scratch.gate[i] = gelu_pytorch_tanh(scratch.gate[i]) * scratch.up[i];
                 }
-                prep_act_rot_batch(
+                let down_view = model.weights.matrix(&lw.down_name)?;
+                let down_x = prep_act_rot_batch_cached(
                     &scratch.gate[..b * inter],
                     b,
                     inter,
                     lw.down_had,
+                    view_needs_q8(down_view),
                     &mut scratch.rot,
                     &mut scratch.act_q,
                     &mut scratch.act_sc,
                     &mut scratch.act_sum,
+                    &mut None,
+                    &mut None,
                 );
-                let down_x = if lw.down_had > 0 {
-                    &scratch.rot[..b * inter]
-                } else {
-                    &scratch.gate[..b * inter]
-                };
-                let down_view = model.weights.matrix(&lw.down_name)?;
                 gemm_view_pool(
                     &self.pool,
                     down_view,
@@ -1504,22 +1629,20 @@ impl Gemma4CpuSession {
                 }
 
                 if ple_dim > 0 {
-                    prep_act_rot_batch(
+                    let pg_view = model.weights.matrix(&lw.ple_gate_name)?;
+                    let pg_x = prep_act_rot_batch_cached(
                         &scratch.h[..b * hs],
                         b,
                         hs,
                         lw.ple_gate_had,
+                        view_needs_q8(pg_view),
                         &mut scratch.rot,
                         &mut scratch.act_q,
                         &mut scratch.act_sc,
                         &mut scratch.act_sum,
+                        &mut None,
+                        &mut None,
                     );
-                    let pg_x = if lw.ple_gate_had > 0 {
-                        &scratch.rot[..b * hs]
-                    } else {
-                        &scratch.h[..b * hs]
-                    };
-                    let pg_view = model.weights.matrix(&lw.ple_gate_name)?;
                     gemm_view_pool(
                         &self.pool,
                         pg_view,
@@ -1537,22 +1660,20 @@ impl Gemma4CpuSession {
                             pg_t[i] = gelu_pytorch_tanh(pg_t[i]) * ple_l[i];
                         }
                     }
-                    prep_act_rot_batch(
+                    let pp_view = model.weights.matrix(&lw.ple_proj_name)?;
+                    let pp_x = prep_act_rot_batch_cached(
                         &scratch.ple_gate[..b * ple_dim],
                         b,
                         ple_dim,
                         lw.ple_proj_had,
+                        view_needs_q8(pp_view),
                         &mut scratch.rot,
                         &mut scratch.act_q,
                         &mut scratch.act_sc,
                         &mut scratch.act_sum,
+                        &mut None,
+                        &mut None,
                     );
-                    let pp_x = if lw.ple_proj_had > 0 {
-                        &scratch.rot[..b * ple_dim]
-                    } else {
-                        &scratch.ple_gate[..b * ple_dim]
-                    };
-                    let pp_view = model.weights.matrix(&lw.ple_proj_name)?;
                     gemm_view_pool(
                         &self.pool,
                         pp_view,
@@ -1596,22 +1717,25 @@ impl Gemma4CpuSession {
             self.norm_buf.copy_from_slice(&scratch.norm[(b - 1) * hs..b * hs]);
             self.h.copy_from_slice(&scratch.h[(b - 1) * hs..b * hs]);
 
-            prep_act_rot_batch(
+            let embed_view = model.weights.matrix("embed")?;
+            let embed_x = prep_act_rot_batch_cached(
                 &scratch.norm[..b * hs],
                 b,
                 hs,
                 0,
+                view_needs_q8(embed_view),
                 &mut scratch.rot,
                 &mut scratch.act_q,
                 &mut scratch.act_sc,
                 &mut scratch.act_sum,
+                &mut None,
+                &mut None,
             );
-            let embed_view = model.weights.matrix("embed")?;
             gemm_view_pool(
                 &self.pool,
                 embed_view,
                 b,
-                &scratch.norm[..b * hs],
+                embed_x,
                 &scratch.act_q[..b * hs],
                 &scratch.act_sc[..b * (hs / 32)],
                 &scratch.act_sum[..b * (hs / 32)],
@@ -1834,5 +1958,557 @@ impl KvStateHandoff for Gemma4CpuSession {
             self.logits.fill(0.0);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegon_core::fitq::{
+        FITQ_PLAIN8_CODE_ID, FitqMatrixPackInput, dequantize_fitq_matrix_f32, fitq_code_by_name,
+        pack_fitq_matrix_record,
+    };
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    use aegon_core::quant::{
+        q4_g32_scales_offset, q4_g32_total_bytes, q4_row_stride_bytes,
+        quantize_row_packed_q4_g32, quantize_row_q4_g32,
+    };
+
+    fn rng_u32(state: &mut u64) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 16) as u32
+    }
+
+    fn rng_f32(state: &mut u64) -> f32 {
+        ((rng_u32(state) & 0x00FF_FFFF) as f32 / 8_388_608.0) - 1.0
+    }
+
+    fn sign_words(n: usize, state: &mut u64) -> Vec<u32> {
+        let nw = n.div_ceil(32);
+        let mut out = vec![0u32; nw];
+        for (i, w) in out.iter_mut().enumerate() {
+            let mut v = rng_u32(state);
+            if i + 1 == nw && (n & 31) != 0 {
+                v &= (1u32 << (n & 31)) - 1;
+            }
+            *w = v;
+        }
+        out
+    }
+
+    fn make_fitq_pair(
+        rows: usize,
+        cols: usize,
+        code_name: &str,
+        rot_in: usize,
+        rot_out: usize,
+        rng: &mut u64,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let s_row: Vec<f32> = if code_name == "plain8" {
+            (0..rows).map(|r| 0.001 + 0.00002 * (r as f32)).collect()
+        } else {
+            (0..rows).map(|r| 0.01 + 0.0003 * (r as f32)).collect()
+        };
+        let in_sw = if rot_in > 1 {
+            Some(sign_words(cols, rng))
+        } else {
+            None
+        };
+        let out_sw = if rot_out > 1 {
+            Some(sign_words(rows, rng))
+        } else {
+            None
+        };
+        let (code_id, unit, streams_raw) = if code_name == "plain8" {
+            let raw: Vec<u8> = (0..rows * cols)
+                .map(|_| (rng_u32(rng) & 0xFF) as u8)
+                .collect();
+            (FITQ_PLAIN8_CODE_ID, 1.0f32, raw)
+        } else {
+            let spec = fitq_code_by_name(code_name).unwrap();
+            let nw = (rows / 16) * (cols / 16) * spec.words_per_tile;
+            let words: Vec<u32> = (0..nw).map(|_| rng_u32(rng)).collect();
+            let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            (spec.id, spec.default_unit, raw)
+        };
+        let (rec, _) = pack_fitq_matrix_record(
+            rows,
+            cols,
+            &FitqMatrixPackInput {
+                code_id,
+                rot_in,
+                rot_out,
+                unit,
+                streams_or_u8: &streams_raw,
+                s_row: &s_row,
+                out_signs_words: out_sw.as_deref(),
+                in_signs_words: in_sw.as_deref(),
+            },
+        )
+        .unwrap();
+        let w_deq = dequantize_fitq_matrix_f32(&rec).unwrap();
+        let w_f32: Vec<u8> = w_deq.iter().flat_map(|v| v.to_le_bytes()).collect();
+        (rec, w_f32)
+    }
+
+    fn make_q4_rowpacked(rows: usize, cols: usize, rng: &mut u64) -> Vec<u8> {
+        let stride = q4_row_stride_bytes(cols);
+        let mut out = vec![0u8; rows * stride];
+        let mut row = vec![0.0f32; cols];
+        for r in 0..rows {
+            for v in &mut row {
+                *v = rng_f32(rng) * 0.08;
+            }
+            quantize_row_packed_q4_g32(&row, &mut out[r * stride..(r + 1) * stride]);
+        }
+        out
+    }
+
+    fn make_q4_soa(rows: usize, cols: usize, rng: &mut u64) -> Vec<u8> {
+        let sc_off = q4_g32_scales_offset(rows, cols);
+        let mut out = vec![0u8; q4_g32_total_bytes(rows, cols)];
+        let q_stride = cols / 2;
+        let ng = cols / 32;
+        let s_stride = ng * 2;
+        let mut row = vec![0.0f32; cols];
+        let mut sc = vec![0u16; ng];
+        for r in 0..rows {
+            for v in &mut row {
+                *v = rng_f32(rng) * 0.08;
+            }
+            quantize_row_q4_g32(&row, &mut out[r * q_stride..(r + 1) * q_stride], &mut sc);
+            let dst = &mut out[sc_off + r * s_stride..sc_off + (r + 1) * s_stride];
+            for (g, &h) in sc.iter().enumerate() {
+                dst[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn make_q4_soa_rotated(rows: usize, cols: usize, had_log2: u32, rng: &mut u64) -> Vec<u8> {
+        let sc_off = q4_g32_scales_offset(rows, cols);
+        let mut out = vec![0u8; q4_g32_total_bytes(rows, cols)];
+        let q_stride = cols / 2;
+        let ng = cols / 32;
+        let s_stride = ng * 2;
+        let mut row = vec![0.0f32; cols];
+        let mut sc = vec![0u16; ng];
+        for r in 0..rows {
+            for v in &mut row {
+                *v = rng_f32(rng) * 0.12;
+            }
+            fwht_inplace(&mut row, had_log2);
+            quantize_row_q4_g32(&row, &mut out[r * q_stride..(r + 1) * q_stride], &mut sc);
+            let dst = &mut out[sc_off + r * s_stride..sc_off + (r + 1) * s_stride];
+            for (g, &h) in sc.iter().enumerate() {
+                dst[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn make_f32_ones(n: usize) -> Vec<u8> {
+        (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect()
+    }
+
+    fn dummy_tok_bytes(vocab: usize) -> Vec<u8> {
+        AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: std::collections::HashMap::new(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_tokens: [0; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelGpt2,
+        }
+        .to_bytes()
+    }
+
+    fn cosine_and_argmax(a: &[f32], b: &[f32]) -> (f64, usize, usize, f32) {
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        let mut max_err = 0.0f32;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+            max_err = max_err.max((x - y).abs());
+        }
+        let cos = dot / (na * nb).sqrt().max(1e-12);
+        let am = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|p, q| p.1.total_cmp(q.1))
+                .unwrap()
+                .0
+        };
+        (cos, am(a), am(b), max_err)
+    }
+
+    fn build_gemma4_fitq_and_ref_pair(
+        fitq_path: &std::path::Path,
+        ref_path: &std::path::Path,
+        use_ple: bool,
+        use_double_wide_and_shared: bool,
+        seed: u64,
+    ) {
+        let vocab = 32usize;
+        let hs = 64usize;
+        let inter = 64usize;
+        let n_layers = 4usize;
+        let n_heads = 2usize;
+        let n_kv = 2usize;
+        let hd = 32usize;
+        let ple_dim = if use_ple { 32 } else { 0 };
+        let cfg = Gemma4Config {
+            vocab_size: vocab,
+            hidden_size: hs,
+            intermediate_size: inter,
+            use_double_wide_mlp: use_double_wide_and_shared,
+            num_hidden_layers: n_layers,
+            num_attention_heads: n_heads,
+            num_key_value_heads: n_kv,
+            head_dim: hd,
+            global_head_dim: hd,
+            sliding_window: 8,
+            num_kv_shared_layers: if use_double_wide_and_shared { 2 } else { 0 },
+            hidden_size_per_layer_input: ple_dim,
+            vocab_size_per_layer_input: if use_ple { vocab } else { 0 },
+            rms_norm_eps: 1e-6,
+            final_logit_softcapping: 30.0,
+            rope_theta_sliding: 10000.0,
+            rope_theta_full: 1_000_000.0,
+            partial_rotary_factor_full: 0.25,
+            tie_word_embeddings: true,
+            bos_token_id: 2,
+            eos_token_ids: vec![1],
+            layer_types: vec![
+                LayerType::Sliding,
+                LayerType::Full,
+                LayerType::Sliding,
+                LayerType::Full,
+            ],
+        };
+        let cfg_json = cfg.to_json_bytes();
+        let tok_bytes = dummy_tok_bytes(vocab);
+        let mut wr_fitq =
+            AegonWriter::create(fitq_path, ArchId::Gemma4Text, &cfg_json, &tok_bytes).unwrap();
+        let mut wr_ref =
+            AegonWriter::create(ref_path, ArchId::Gemma4Text, &cfg_json, &tok_bytes).unwrap();
+
+        let mut rng = seed;
+        let emb = make_q4_rowpacked(vocab, hs, &mut rng);
+        let final_norm = make_f32_ones(hs);
+        for wr in [&mut wr_fitq, &mut wr_ref] {
+            wr.add_tensor("embed", DType::Q4G32, &[vocab as u64, hs as u64], &emb)
+                .unwrap();
+            wr.add_tensor("final_norm", DType::F32, &[hs as u64], &final_norm)
+                .unwrap();
+        }
+        if ple_dim > 0 {
+            let ple = make_q4_rowpacked(vocab, n_layers * ple_dim, &mut rng);
+            let ple_mp = make_q4_soa(n_layers * ple_dim, hs, &mut rng);
+            let ple_pn = make_f32_ones(ple_dim);
+            for wr in [&mut wr_fitq, &mut wr_ref] {
+                wr.add_tensor(
+                    "ple",
+                    DType::Q4G32,
+                    &[vocab as u64, (n_layers * ple_dim) as u64],
+                    &ple,
+                )
+                .unwrap();
+                wr.add_tensor(
+                    "ple_model_proj",
+                    DType::Q4G32,
+                    &[(n_layers * ple_dim) as u64, hs as u64],
+                    &ple_mp,
+                )
+                .unwrap();
+                wr.add_tensor("ple_proj_norm", DType::F32, &[ple_dim as u64], &ple_pn)
+                    .unwrap();
+            }
+        }
+
+        let code_specs: [(&str, usize, usize); 6] = [
+            ("fq2p5", 64, 1),
+            ("fq2p5", 64, 32),
+            ("fq4", 64, 1),
+            ("fq4", 64, 32),
+            ("plain8", 1, 1),
+            ("plain8", 64, 32),
+        ];
+
+        for l in 0..n_layers {
+            let p = format!("l{l}");
+            let shared = cfg.is_kv_shared(l);
+            let li = cfg.layer_intermediate_size(l);
+            let q_dim = n_heads * hd;
+            let kv_dim = n_kv * hd;
+            let n_hs = make_f32_ones(hs);
+            let n_hd = make_f32_ones(hd);
+            let sc_one = 1.0f32.to_le_bytes().to_vec();
+            for wr in [&mut wr_fitq, &mut wr_ref] {
+                wr.add_tensor(&format!("{p}.in_norm"), DType::F32, &[hs as u64], &n_hs)
+                    .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.post_attn_norm"),
+                    DType::F32,
+                    &[hs as u64],
+                    &n_hs,
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.pre_ffn_norm"),
+                    DType::F32,
+                    &[hs as u64],
+                    &n_hs,
+                )
+                .unwrap();
+                wr.add_tensor(
+                    &format!("{p}.post_ffn_norm"),
+                    DType::F32,
+                    &[hs as u64],
+                    &n_hs,
+                )
+                .unwrap();
+                wr.add_tensor(&format!("{p}.q_norm"), DType::F32, &[hd as u64], &n_hd)
+                    .unwrap();
+                wr.add_tensor(&format!("{p}.scalar"), DType::F32, &[1], &sc_one)
+                    .unwrap();
+                if !shared {
+                    wr.add_tensor(&format!("{p}.k_norm"), DType::F32, &[hd as u64], &n_hd)
+                        .unwrap();
+                }
+            }
+            if ple_dim > 0 {
+                let pg = make_q4_soa(ple_dim, hs, &mut rng);
+                let pp = make_q4_soa(hs, ple_dim, &mut rng);
+                for wr in [&mut wr_fitq, &mut wr_ref] {
+                    wr.add_tensor(
+                        &format!("{p}.post_ple_norm"),
+                        DType::F32,
+                        &[hs as u64],
+                        &n_hs,
+                    )
+                    .unwrap();
+                    wr.add_tensor(
+                        &format!("{p}.ple_gate"),
+                        DType::Q4G32,
+                        &[ple_dim as u64, hs as u64],
+                        &pg,
+                    )
+                    .unwrap();
+                    wr.add_tensor(
+                        &format!("{p}.ple_proj"),
+                        DType::Q4G32,
+                        &[hs as u64, ple_dim as u64],
+                        &pp,
+                    )
+                    .unwrap();
+                }
+            }
+
+            let mut add_fitq = |suf: &str, r: usize, c: usize, idx: usize| {
+                let (cn, ri, ro) = code_specs[(l * 7 + idx) % code_specs.len()];
+                let (fitq_b, ref_b) = make_fitq_pair(r, c, cn, ri, ro, &mut rng);
+                let name = format!("{p}.{suf}");
+                wr_fitq
+                    .add_tensor_with_flags(&name, DType::Fitq, &[r as u64, c as u64], 0, &fitq_b)
+                    .unwrap();
+                wr_ref
+                    .add_tensor(&name, DType::F32, &[r as u64, c as u64], &ref_b)
+                    .unwrap();
+            };
+            add_fitq("q", q_dim, hs, 0);
+            if !shared {
+                add_fitq("k", kv_dim, hs, 1);
+                add_fitq("v", kv_dim, hs, 2);
+            }
+            add_fitq("o", hs, q_dim, 3);
+            add_fitq("gate", li, hs, 4);
+            add_fitq("up", li, hs, 5);
+            add_fitq("down", hs, li, 6);
+        }
+        wr_fitq.finish().unwrap();
+        wr_ref.finish().unwrap();
+    }
+
+    #[test]
+    fn gemma4_dense_fitq_cpu_forward_parity_ple_and_non_ple() {
+        let pid = std::process::id();
+        let cases = [
+            ("e2b_ple_shared_dw", true, true, 0x6E44_0001u64),
+            ("non_ple_unshared", false, false, 0x6E44_0002u64),
+        ];
+        for (tag, use_ple, use_dw_shared, seed) in cases {
+            let fitq_path = std::env::temp_dir().join(format!("aegon_g4_fitq_{tag}_{pid}.aegon"));
+            let ref_path = std::env::temp_dir().join(format!("aegon_g4_ref_{tag}_{pid}.aegon"));
+            build_gemma4_fitq_and_ref_pair(&fitq_path, &ref_path, use_ple, use_dw_shared, seed);
+            let m_fitq = Arc::new(Gemma4CpuModel::load(WeightSource::open(&fitq_path).unwrap()).unwrap());
+            let m_ref = Arc::new(Gemma4CpuModel::load(WeightSource::open(&ref_path).unwrap()).unwrap());
+            let _ = std::fs::remove_file(&fitq_path);
+            let _ = std::fs::remove_file(&ref_path);
+
+            let mut s_fitq = Gemma4CpuSession::new(Arc::clone(&m_fitq), 64, 2);
+            let mut s_ref = Gemma4CpuSession::new(Arc::clone(&m_ref), 64, 2);
+
+            let prompt = [2u32, 5, 11, 17, 23];
+            s_fitq.prefill_tokens(&prompt).unwrap();
+            s_ref.prefill_tokens(&prompt).unwrap();
+            let (cos, am_f, am_r, err) = cosine_and_argmax(&s_fitq.logits, &s_ref.logits);
+            assert!(cos > 0.9999, "{tag} prefill cos={cos} err={err}");
+            assert_eq!(am_f, am_r, "{tag} prefill argmax");
+
+            for &tok in &[3u32, 9, 14, 29] {
+                s_fitq.forward_token(tok, true).unwrap();
+                s_ref.forward_token(tok, true).unwrap();
+                let (cos, am_f, am_r, err) = cosine_and_argmax(&s_fitq.logits, &s_ref.logits);
+                assert!(cos > 0.9999, "{tag} decode tok={tok} cos={cos} err={err}");
+                assert_eq!(am_f, am_r, "{tag} decode tok={tok} argmax");
+            }
+
+            let mut b_fitq = Vec::new();
+            let mut b_ref = Vec::new();
+            let vtoks = [4u32, 8, 12, 16];
+            s_fitq.forward_verify_batch(&vtoks, &mut b_fitq).unwrap();
+            s_ref.forward_verify_batch(&vtoks, &mut b_ref).unwrap();
+            for t in 0..vtoks.len() {
+                let (cos, am_f, am_r, err) = cosine_and_argmax(&b_fitq[t], &b_ref[t]);
+                assert!(cos > 0.9999, "{tag} verify row={t} cos={cos} err={err}");
+                assert_eq!(am_f, am_r, "{tag} verify row={t} argmax");
+            }
+            s_fitq.commit_verify(vtoks.len(), 2).unwrap();
+            s_ref.commit_verify(vtoks.len(), 2).unwrap();
+            s_fitq.forward_token(7, true).unwrap();
+            s_ref.forward_token(7, true).unwrap();
+            let (cos, am_f, am_r, err) = cosine_and_argmax(&s_fitq.logits, &s_ref.logits);
+            assert!(cos > 0.9999, "{tag} post-commit cos={cos} err={err}");
+            assert_eq!(am_f, am_r, "{tag} post-commit argmax");
+        }
+    }
+
+    #[test]
+    fn gemma4_partial_fitq_mixed_had_log2_parity() {
+        let pid = std::process::id();
+        let mix_path = std::env::temp_dir().join(format!("aegon_g4_mix_{pid}.aegon"));
+        let ref_path = std::env::temp_dir().join(format!("aegon_g4_mix_ref_{pid}.aegon"));
+
+        let vocab = 32usize;
+        let hs = 64usize;
+        let inter = 64usize;
+        let n_layers = 2usize;
+        let n_heads = 2usize;
+        let n_kv = 2usize;
+        let hd = 32usize;
+        let cfg = Gemma4Config {
+            vocab_size: vocab,
+            hidden_size: hs,
+            intermediate_size: inter,
+            use_double_wide_mlp: false,
+            num_hidden_layers: n_layers,
+            num_attention_heads: n_heads,
+            num_key_value_heads: n_kv,
+            head_dim: hd,
+            global_head_dim: hd,
+            sliding_window: 16,
+            num_kv_shared_layers: 0,
+            hidden_size_per_layer_input: 0,
+            vocab_size_per_layer_input: 0,
+            rms_norm_eps: 1e-6,
+            final_logit_softcapping: 30.0,
+            rope_theta_sliding: 10000.0,
+            rope_theta_full: 1_000_000.0,
+            partial_rotary_factor_full: 0.25,
+            tie_word_embeddings: true,
+            bos_token_id: 2,
+            eos_token_ids: vec![1],
+            layer_types: vec![LayerType::Sliding, LayerType::Full],
+        };
+        let cfg_json = cfg.to_json_bytes();
+        let tok_bytes = dummy_tok_bytes(vocab);
+        let mut wr_mix =
+            AegonWriter::create(&mix_path, ArchId::Gemma4Text, &cfg_json, &tok_bytes).unwrap();
+        let mut wr_ref =
+            AegonWriter::create(&ref_path, ArchId::Gemma4Text, &cfg_json, &tok_bytes).unwrap();
+
+        let mut rng = 0x517C_0042u64;
+        let emb = make_q4_rowpacked(vocab, hs, &mut rng);
+        let final_norm = make_f32_ones(hs);
+        for wr in [&mut wr_mix, &mut wr_ref] {
+            wr.add_tensor("embed", DType::Q4G32, &[vocab as u64, hs as u64], &emb)
+                .unwrap();
+            wr.add_tensor("final_norm", DType::F32, &[hs as u64], &final_norm)
+                .unwrap();
+        }
+        let had_flag = 6u32;
+        for l in 0..n_layers {
+            let p = format!("l{l}");
+            let n_hs = make_f32_ones(hs);
+            let n_hd = make_f32_ones(hd);
+            let sc_one = 1.0f32.to_le_bytes().to_vec();
+            for wr in [&mut wr_mix, &mut wr_ref] {
+                wr.add_tensor(&format!("{p}.in_norm"), DType::F32, &[hs as u64], &n_hs).unwrap();
+                wr.add_tensor(&format!("{p}.post_attn_norm"), DType::F32, &[hs as u64], &n_hs).unwrap();
+                wr.add_tensor(&format!("{p}.pre_ffn_norm"), DType::F32, &[hs as u64], &n_hs).unwrap();
+                wr.add_tensor(&format!("{p}.post_ffn_norm"), DType::F32, &[hs as u64], &n_hs).unwrap();
+                wr.add_tensor(&format!("{p}.q_norm"), DType::F32, &[hd as u64], &n_hd).unwrap();
+                wr.add_tensor(&format!("{p}.k_norm"), DType::F32, &[hd as u64], &n_hd).unwrap();
+                wr.add_tensor(&format!("{p}.scalar"), DType::F32, &[1], &sc_one).unwrap();
+            }
+
+            let is_fitq_q = l == 0;
+            let is_fitq_k = l == 1;
+            let is_fitq_gate = l == 0;
+            let is_fitq_up = l == 1;
+
+            let mut put_mat = |suf: &str, r: usize, c: usize, use_fitq: bool| {
+                let name = format!("{p}.{suf}");
+                if use_fitq {
+                    let (fb, rb) = make_fitq_pair(r, c, "fq2p5", 64, 32, &mut rng);
+                    wr_mix.add_tensor_with_flags(&name, DType::Fitq, &[r as u64, c as u64], 0, &fb).unwrap();
+                    wr_ref.add_tensor(&name, DType::F32, &[r as u64, c as u64], &rb).unwrap();
+                } else {
+                    let q4 = make_q4_soa_rotated(r, c, 6, &mut rng);
+                    wr_mix.add_tensor_with_flags(&name, DType::Q4G32, &[r as u64, c as u64], had_flag, &q4).unwrap();
+                    wr_ref.add_tensor_with_flags(&name, DType::Q4G32, &[r as u64, c as u64], had_flag, &q4).unwrap();
+                }
+            };
+            put_mat("q", n_heads * hd, hs, is_fitq_q);
+            put_mat("k", n_kv * hd, hs, is_fitq_k);
+            put_mat("v", n_kv * hd, hs, false);
+            put_mat("o", hs, n_heads * hd, true);
+            put_mat("gate", inter, hs, is_fitq_gate);
+            put_mat("up", inter, hs, is_fitq_up);
+            put_mat("down", hs, inter, false);
+        }
+        wr_mix.finish().unwrap();
+        wr_ref.finish().unwrap();
+
+        let m_mix = Arc::new(Gemma4CpuModel::load(WeightSource::open(&mix_path).unwrap()).unwrap());
+        let m_ref = Arc::new(Gemma4CpuModel::load(WeightSource::open(&ref_path).unwrap()).unwrap());
+        let _ = std::fs::remove_file(&mix_path);
+        let _ = std::fs::remove_file(&ref_path);
+
+        let mut s_mix = Gemma4CpuSession::new(Arc::clone(&m_mix), 32, 2);
+        let mut s_ref = Gemma4CpuSession::new(Arc::clone(&m_ref), 32, 2);
+        s_mix.prefill_tokens(&[1, 6, 13, 21]).unwrap();
+        s_ref.prefill_tokens(&[1, 6, 13, 21]).unwrap();
+        let (cos, am_m, am_r, err) = cosine_and_argmax(&s_mix.logits, &s_ref.logits);
+        assert!(cos > 0.99999 && err <= 1e-4, "mixed prefill cos={cos} err={err}");
+        assert_eq!(am_m, am_r);
+
+        let mut b_mix = Vec::new();
+        let mut b_ref = Vec::new();
+        s_mix.forward_verify_batch(&[4, 10, 18], &mut b_mix).unwrap();
+        s_ref.forward_verify_batch(&[4, 10, 18], &mut b_ref).unwrap();
+        for t in 0..3 {
+            let (cos, am_m, am_r, err) = cosine_and_argmax(&b_mix[t], &b_ref[t]);
+            assert!(cos > 0.99999 && err <= 1e-4, "mixed verify row={t} cos={cos} err={err}");
+            assert_eq!(am_m, am_r);
+        }
     }
 }

@@ -3916,28 +3916,74 @@ fn resolved_abs_path(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn dense_fitq_candidate_names(aegon_name: &str, layers_pfx: &str) -> Option<Vec<String>> {
-    let rest = aegon_name.strip_prefix("blk.")?;
-    let (layer_str, suffix) = rest.split_once('.')?;
-    let layer: usize = layer_str.parse().ok()?;
-    let hf_suffixes: &[&str] = match suffix {
-        "attn_q.weight" => &["self_attn.q_proj.weight"],
-        "attn_k.weight" => &["self_attn.k_proj.weight"],
-        "attn_v.weight" => &["self_attn.v_proj.weight"],
-        "attn_output.weight" => &["self_attn.o_proj.weight"],
-        "ffn_gate.weight" => &["mlp.gate_proj.weight"],
-        "ffn_up.weight" => &["mlp.up_proj.weight"],
-        "ffn_down.weight" => &["mlp.down_proj.weight"],
-        "attn_qkv.weight" => &["linear_attn.in_proj_qkv.weight", "self_attn.qkv_proj.weight"],
-        "attn_gate.weight" => &["linear_attn.in_proj_z.weight"],
-        "ssm_out.weight" => &["linear_attn.out_proj.weight"],
-        "shortconv.in_proj.weight" => &["conv.in_proj.weight", "shortconv.in_proj.weight"],
-        "shortconv.out_proj.weight" => &["conv.out_proj.weight", "shortconv.out_proj.weight"],
-        _ => return None,
-    };
     let norm_pfx = if layers_pfx.is_empty() || layers_pfx.ends_with('.') {
         layers_pfx.to_string()
     } else {
         format!("{layers_pfx}.")
+    };
+    if aegon_name == "loop.state_proj.weight" {
+        let mut out = Vec::new();
+        if let Some(lm_pfx) = norm_pfx.strip_suffix(".layers.")
+            && !lm_pfx.is_empty()
+        {
+            out.push(format!("{lm_pfx}.state_update.proj.weight"));
+        }
+        for cand in [
+            "model.state_update.proj.weight",
+            "model.language_model.state_update.proj.weight",
+            aegon_name,
+        ] {
+            let s = cand.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        return Some(out);
+    }
+    let (layer, hf_suffixes): (usize, &[&str]) = if let Some(rest) = aegon_name.strip_prefix("blk.") {
+        let (layer_str, suffix) = rest.split_once('.')?;
+        if layer_str.is_empty() || !layer_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let layer: usize = layer_str.parse().ok()?;
+        let hf_suffixes: &[&str] = match suffix {
+            "attn_q.weight" => &["self_attn.q_proj.weight", "mixer.q_proj.weight"],
+            "attn_k.weight" => &["self_attn.k_proj.weight", "mixer.k_proj.weight"],
+            "attn_v.weight" => &["self_attn.v_proj.weight", "mixer.v_proj.weight"],
+            "attn_output.weight" => &["self_attn.o_proj.weight", "mixer.o_proj.weight"],
+            "ffn_gate.weight" => &["mlp.gate_proj.weight"],
+            "ffn_up.weight" => &["mlp.up_proj.weight", "mixer.up_proj.weight"],
+            "ffn_down.weight" => &["mlp.down_proj.weight", "mixer.down_proj.weight"],
+            "gdp_out.weight" => &["mixer.out_proj.weight"],
+            "gdp_in.weight" => &["mixer.gdp_in.weight", "mixer.in_proj.weight"],
+            "loop_down.weight" => &["loop_conditioning.down_proj.weight"],
+            "loop_up.weight" => &["loop_conditioning.up_proj.weight"],
+            "attn_qkv.weight" => &["linear_attn.in_proj_qkv.weight", "self_attn.qkv_proj.weight"],
+            "attn_gate.weight" => &["linear_attn.in_proj_z.weight"],
+            "ssm_out.weight" => &["linear_attn.out_proj.weight"],
+            "shortconv.in_proj.weight" => &["conv.in_proj.weight", "shortconv.in_proj.weight"],
+            "shortconv.out_proj.weight" => &["conv.out_proj.weight", "shortconv.out_proj.weight"],
+            _ => return None,
+        };
+        (layer, hf_suffixes)
+    } else {
+        let rest = aegon_name.strip_prefix('l')?;
+        let (layer_str, suffix) = rest.split_once('.')?;
+        if layer_str.is_empty() || !layer_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let layer: usize = layer_str.parse().ok()?;
+        let hf_suffixes: &[&str] = match suffix {
+            "q" => &["self_attn.q_proj.weight"],
+            "k" => &["self_attn.k_proj.weight"],
+            "v" => &["self_attn.v_proj.weight"],
+            "o" => &["self_attn.o_proj.weight"],
+            "gate" => &["mlp.gate_proj.weight"],
+            "up" => &["mlp.up_proj.weight"],
+            "down" => &["mlp.down_proj.weight"],
+            _ => return None,
+        };
+        (layer, hf_suffixes)
     };
     let prefixes = [
         norm_pfx.as_str(),

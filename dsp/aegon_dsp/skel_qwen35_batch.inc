@@ -460,15 +460,6 @@ static __attribute__((noinline)) int run_qwen35_slab_batch_body(
     return 0;
 }
 
-static inline int qwen35_hmx_fitq_eligible(
-    const uint8_t *qs, uint32_t rows, uint32_t cols, uint32_t batch
-) {
-    if (batch < HMX_PREFILL_MIN_B || !hmx_can_handle(rows, cols, batch)) return 0;
-    if (!qs) return 0;
-    const fitq_matrix_hdr_t *hdr = (const fitq_matrix_hdr_t *)qs;
-    return fitq_dense_hdr_valid(hdr, rows, cols) && hmx_fitq_unit_f16_ok(hdr);
-}
-
 static inline int qwen35_hmx_mat_eligible(
     uint32_t dtype, uint32_t had_log2, uint32_t rows, uint32_t cols, uint32_t batch
 ) {
@@ -482,7 +473,7 @@ static __attribute__((noinline)) void qwen35_prefill_mat(
     uint64_t hmx_counts[2]
 ) {
     if (dtype == MAT_DTYPE_FITQ) {
-        if (qwen35_hmx_fitq_eligible(qs, rows, cols, batch)) {
+        if (fitq_hmx_mat_eligible(qs, rows, cols, batch)) {
             int rc = dispatch_hmx_fitq_gemm_b(qs, x_f32, rows, cols, batch, out);
             if (rc > 0) {
                 hmx_counts[0]++;

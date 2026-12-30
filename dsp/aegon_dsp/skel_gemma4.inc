@@ -40,8 +40,9 @@ typedef struct {
     uint32_t ple_proj_hi_off;
     uint32_t mat_dtypes;
     uint32_t had_log2_pack;
+    uint32_t fitq_mask;
 } layer_desc_t;
-_Static_assert(sizeof(layer_desc_t) == 192, "layer_desc_t ABI size mismatch with Rust LayerDesc");
+_Static_assert(sizeof(layer_desc_t) == 196, "layer_desc_t ABI size mismatch with Rust LayerDesc");
 
 typedef struct {
     uint32_t num_layers;
@@ -58,7 +59,7 @@ typedef struct {
     uint32_t kv_format;
     layer_desc_t layers[MAX_SLAB_LAYERS];
 } slab_desc_t;
-_Static_assert(sizeof(slab_desc_t) == 48u + MAX_SLAB_LAYERS * 192u,
+_Static_assert(sizeof(slab_desc_t) == 48u + MAX_SLAB_LAYERS * 196u,
                "slab_desc_t ABI size mismatch with Rust SlabDesc");
 _Static_assert(__builtin_offsetof(slab_desc_t, layers) == 48u,
                "slab_desc_t layers offset mismatch");
@@ -77,6 +78,55 @@ static inline int gemma4_slab_check_striped(const slab_desc_t *sd) {
         if (sd->kv_format == KV_FMT_Q8 && !kv_q8_valid_hd(L->head_dim)) return -2;
     }
     return 0;
+}
+
+static inline uint32_t gemma4_mat_dtype_at(const layer_desc_t *L, uint32_t slot) {
+    if ((L->fitq_mask >> slot) & 1u) return MAT_DTYPE_FITQ;
+    return mat_dtype_at(L->mat_dtypes, slot);
+}
+
+static inline uint32_t gemma4_layer_needs_norm(const layer_desc_t *L) {
+    if (gemma4_mat_dtype_at(L, 0u) == MAT_DTYPE_FITQ) return 1u;
+    if (!L->is_kv_shared
+        && (gemma4_mat_dtype_at(L, 1u) == MAT_DTYPE_FITQ
+            || gemma4_mat_dtype_at(L, 2u) == MAT_DTYPE_FITQ)) {
+        return 1u;
+    }
+    return 0u;
+}
+
+static inline uint32_t gemma4_layer_needs_ffn_norm(const layer_desc_t *L) {
+    return (gemma4_mat_dtype_at(L, 4u) == MAT_DTYPE_FITQ
+            || gemma4_mat_dtype_at(L, 5u) == MAT_DTYPE_FITQ) ? 1u : 0u;
+}
+
+static inline void gemma4_mat_gemv_b1(
+    uint32_t dtype, uint32_t striped,
+    const uint8_t *qs, const uint8_t *hi, const uint16_t *sc,
+    const float *x_f32, uint32_t rows, uint32_t cols, float *out
+) {
+    if (dtype == MAT_DTYPE_FITQ) {
+        dispatch_fitq_dense_gemv_hvx(qs, x_f32, rows, cols, out);
+        return;
+    }
+    dispatch_mat_gemv_ex(dtype, striped, qs, hi, sc, rows, cols, out);
+}
+
+static __attribute__((noinline)) void gemma4_geglu_f32_b1_inplace(
+    float * __restrict gate_io, const float * __restrict up_src, uint32_t cols
+) {
+    if ((cols & 31u) == 0u && (((uintptr_t)gate_io | (uintptr_t)up_src) & 127u) == 0u) {
+        uint32_t nv = cols >> 5;
+        HVX_Vector *gv = (HVX_Vector *)gate_io;
+        const HVX_Vector *uv = (const HVX_Vector *)up_src;
+        for (uint32_t v = 0u; v < nv; v++) {
+            gv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(gv[v]), uv[v]));
+        }
+    } else {
+        for (uint32_t i = 0u; i < cols; i++) {
+            gate_io[i] = dsp_gelu_tanh(gate_io[i]) * up_src[i];
+        }
+    }
 }
 
 static void run_gemma4_slab_b1_body(
@@ -117,16 +167,19 @@ static void run_gemma4_slab_b1_body(
 
     uint64_t acc_qkv = 0, acc_attn = 0, acc_o = 0, acc_gu = 0, acc_geglu = 0, acc_down = 0, acc_ple = 0;
 
-    (void)norm_buf;
     if (sd->num_layers > 0u) {
         const layer_desc_t *L0 = &sd->layers[0];
         uint32_t md0 = L0->mat_dtypes;
-        uint32_t qm0 = qmask_for_mat(mat_dtype_at(md0, 0u), mat_is_striped(md0, 0u));
+        uint32_t qm0 = qmask_for_mat(gemma4_mat_dtype_at(L0, 0u), mat_is_striped(md0, 0u));
         if (!L0->is_kv_shared) {
-            qm0 |= qmask_for_mat(mat_dtype_at(md0, 1u), mat_is_striped(md0, 1u));
-            qm0 |= qmask_for_mat(mat_dtype_at(md0, 2u), mat_is_striped(md0, 2u));
+            qm0 |= qmask_for_mat(gemma4_mat_dtype_at(L0, 1u), mat_is_striped(md0, 1u));
+            qm0 |= qmask_for_mat(gemma4_mat_dtype_at(L0, 2u), mat_is_striped(md0, 2u));
         }
-        dispatch_norm_res_quant_ex(h, NULL, NULL, (const float *)(slab + L0->in_norm_off), NULL, eps, 1.0f, hs, qm0, had_at(L0->had_log2_pack, 0u));
+        dispatch_norm_res_quant_ex(
+            h, NULL, NULL, (const float *)(slab + L0->in_norm_off),
+            gemma4_layer_needs_norm(L0) ? norm_buf : NULL,
+            eps, 1.0f, hs, qm0, had_at(L0->had_log2_pack, 0u)
+        );
     }
 
     for (uint32_t li = 0; li < sd->num_layers; li++) {
@@ -140,7 +193,7 @@ static void run_gemma4_slab_b1_body(
         const float *cos_t = L->is_sliding ? cos_s : cos_f;
         const float *sin_t = L->is_sliding ? sin_s : sin_f;
 
-        dispatch_mat_gemv_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), q_dim, hs, q_buf);
+        gemma4_mat_gemv_b1(gemma4_mat_dtype_at(L, 0u), mat_is_striped(md, 0u), slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), norm_buf, q_dim, hs, q_buf);
 
         const float *q_nw = (const float *)(slab + L->q_norm_off);
         for (uint32_t head = 0; head < n_heads; head++) {
@@ -155,8 +208,8 @@ static void run_gemma4_slab_b1_body(
         uint32_t kv_stride = n_kv * hd;
 
         if (!L->is_kv_shared) {
-            dispatch_mat_gemv_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, k_buf);
-            dispatch_mat_gemv_ex(mat_dtype_at(md, 2u), mat_is_striped(md, 2u), slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, v_buf);
+            gemma4_mat_gemv_b1(gemma4_mat_dtype_at(L, 1u), mat_is_striped(md, 1u), slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), norm_buf, kv_dim, hs, k_buf);
+            gemma4_mat_gemv_b1(gemma4_mat_dtype_at(L, 2u), mat_is_striped(md, 2u), slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), norm_buf, kv_dim, hs, v_buf);
             const float *k_nw = (const float *)(slab + L->k_norm_off);
             uint32_t slot = pos;
             if (L->is_sliding && L->kv_capacity > 0u) {
@@ -214,23 +267,28 @@ static void run_gemma4_slab_b1_body(
         uint64_t ts2 = read_utimer(); acc_attn += ts2 - ts1;
 
         {
-            uint32_t o_dt = mat_dtype_at(md, 3u);
+            uint32_t o_dt = gemma4_mat_dtype_at(L, 3u);
             uint32_t o_st = mat_is_striped(md, 3u);
-            dispatch_quant_act_ex(attn_out, q_dim, qmask_for_mat(o_dt, o_st), had_at(hp, 1u));
-            dispatch_mat_gemv_ex(o_dt, o_st, slab + L->o_qs_off, slab + L->o_hi_off, (const uint16_t *)(slab + L->o_sc_off), hs, q_dim, o_buf);
+            if (o_dt != MAT_DTYPE_FITQ) {
+                dispatch_quant_act_ex(attn_out, q_dim, qmask_for_mat(o_dt, o_st), had_at(hp, 1u));
+            }
+            gemma4_mat_gemv_b1(o_dt, o_st, slab + L->o_qs_off, slab + L->o_hi_off, (const uint16_t *)(slab + L->o_sc_off), attn_out, hs, q_dim, o_buf);
         }
-        uint32_t gate_dt = mat_dtype_at(md, 4u), gate_st = mat_is_striped(md, 4u);
-        uint32_t up_dt   = mat_dtype_at(md, 5u), up_st   = mat_is_striped(md, 5u);
-        uint32_t down_dt = mat_dtype_at(md, 6u), down_st = mat_is_striped(md, 6u);
+        uint32_t gate_dt = gemma4_mat_dtype_at(L, 4u), gate_st = mat_is_striped(md, 4u);
+        uint32_t up_dt   = gemma4_mat_dtype_at(L, 5u), up_st   = mat_is_striped(md, 5u);
+        uint32_t down_dt = gemma4_mat_dtype_at(L, 6u), down_st = mat_is_striped(md, 6u);
         uint32_t gu_qmask = qmask_for_mat(gate_dt, gate_st) | qmask_for_mat(up_dt, up_st);
         dispatch_norm_res_quant_ex(
             h, o_buf, (const float *)(slab + L->post_attn_norm_off),
-            (const float *)(slab + L->pre_ffn_norm_off), NULL, eps, 1.0f, hs, gu_qmask, had_at(hp, 2u)
+            (const float *)(slab + L->pre_ffn_norm_off),
+            gemma4_layer_needs_ffn_norm(L) ? norm_buf : NULL,
+            eps, 1.0f, hs, gu_qmask, had_at(hp, 2u)
         );
         uint64_t ts3 = read_utimer(); acc_o += ts3 - ts2;
 
         uint32_t down_had = had_at(hp, 3u);
-        if (gate_dt == up_dt && gate_st == up_st && gate_st != 0u
+        uint32_t any_fitq_ffn = (gate_dt == MAT_DTYPE_FITQ || up_dt == MAT_DTYPE_FITQ || down_dt == MAT_DTYPE_FITQ) ? 1u : 0u;
+        if (!any_fitq_ffn && gate_dt == up_dt && gate_st == up_st && gate_st != 0u
             && (inter & 511u) == 0u
             && (down_dt == MAT_DTYPE_Q3_G32 || down_dt == MAT_DTYPE_Q4_G32)
             && !(down_dt == MAT_DTYPE_Q3_G32 && down_st != 0u)) {
@@ -248,7 +306,7 @@ static void run_gemma4_slab_b1_body(
                     inter, hs, 1u, 0u, down_dt, down_had, down_st, dst_b1_plain
                 );
             }
-        } else if (gate_dt == up_dt && gate_st == 0u && up_st == 0u && down_st == 0u) {
+        } else if (!any_fitq_ffn && gate_dt == up_dt && gate_st == 0u && up_st == 0u && down_st == 0u) {
             if (gate_dt == MAT_DTYPE_Q2_G64 || gate_dt == MAT_DTYPE_Q2_G32) {
                 dispatch_q2_gemv_glu_quant(
                     slab + L->gate_qs_off, (const uint16_t *)(slab + L->gate_sc_off),
@@ -269,28 +327,34 @@ static void run_gemma4_slab_b1_body(
                 );
             }
         } else {
-            dispatch_mat_gemv_ex(gate_dt, gate_st, slab + L->gate_qs_off, slab + L->gate_hi_off, (const uint16_t *)(slab + L->gate_sc_off), inter, hs, gate_buf);
-            dispatch_mat_gemv_ex(up_dt,   up_st,   slab + L->up_qs_off,   slab + L->up_hi_off,   (const uint16_t *)(slab + L->up_sc_off),   inter, hs, up_buf);
-            dispatch_glu_quant_ex_st(gate_buf, up_buf, inter, 0u, down_dt, down_had, down_st);
+            gemma4_mat_gemv_b1(gate_dt, gate_st, slab + L->gate_qs_off, slab + L->gate_hi_off, (const uint16_t *)(slab + L->gate_sc_off), norm_buf, inter, hs, gate_buf);
+            gemma4_mat_gemv_b1(up_dt,   up_st,   slab + L->up_qs_off,   slab + L->up_hi_off,   (const uint16_t *)(slab + L->up_sc_off),   norm_buf, inter, hs, up_buf);
+            if (down_dt == MAT_DTYPE_FITQ) {
+                gemma4_geglu_f32_b1_inplace(gate_buf, up_buf, inter);
+            } else {
+                dispatch_glu_quant_ex_st(gate_buf, up_buf, inter, 0u, down_dt, down_had, down_st);
+            }
         }
         uint64_t ts4 = read_utimer(); acc_gu += ts4 - ts3;
         uint64_t ts5 = ts4;
-        dispatch_mat_gemv_ex(down_dt, down_st, slab + L->down_qs_off, slab + L->down_hi_off, (const uint16_t *)(slab + L->down_sc_off), hs, inter, down_buf);
+        gemma4_mat_gemv_b1(down_dt, down_st, slab + L->down_qs_off, slab + L->down_hi_off, (const uint16_t *)(slab + L->down_sc_off), gate_buf, hs, inter, down_buf);
 
         const float *next_in_nw = (li + 1u < sd->num_layers)
             ? (const float *)(slab + sd->layers[li + 1u].in_norm_off)
             : NULL;
         uint32_t next_qmask = QMASK_Q4;
         uint32_t next_had = 0u;
+        uint32_t next_need_norm = 0u;
         if (li + 1u < sd->num_layers) {
             const layer_desc_t *Ln = &sd->layers[li + 1u];
             uint32_t mdn = Ln->mat_dtypes;
-            next_qmask = qmask_for_mat(mat_dtype_at(mdn, 0u), mat_is_striped(mdn, 0u));
+            next_qmask = qmask_for_mat(gemma4_mat_dtype_at(Ln, 0u), mat_is_striped(mdn, 0u));
             if (!Ln->is_kv_shared) {
-                next_qmask |= qmask_for_mat(mat_dtype_at(mdn, 1u), mat_is_striped(mdn, 1u));
-                next_qmask |= qmask_for_mat(mat_dtype_at(mdn, 2u), mat_is_striped(mdn, 2u));
+                next_qmask |= qmask_for_mat(gemma4_mat_dtype_at(Ln, 1u), mat_is_striped(mdn, 1u));
+                next_qmask |= qmask_for_mat(gemma4_mat_dtype_at(Ln, 2u), mat_is_striped(mdn, 2u));
             }
             next_had = had_at(Ln->had_log2_pack, 0u);
+            next_need_norm = gemma4_layer_needs_norm(Ln);
         }
         if (ple_dim > 0) {
             uint32_t pg_dt = mat_dtype_at(md, 7u), pg_st = mat_is_striped(md, 7u);
@@ -320,7 +384,7 @@ static void run_gemma4_slab_b1_body(
             if (next_in_nw) {
                 dispatch_norm_res_quant_ex(
                     h, ple_proj, (const float *)(slab + L->post_ple_norm_off),
-                    next_in_nw, NULL, eps, L->layer_scalar, hs, next_qmask, next_had
+                    next_in_nw, next_need_norm ? norm_buf : NULL, eps, L->layer_scalar, hs, next_qmask, next_had
                 );
             } else {
                 hvx_norm_res_scale_l1(h, ple_proj, (const float *)(slab + L->post_ple_norm_off), eps, L->layer_scalar, hs, 0u);
@@ -330,7 +394,7 @@ static void run_gemma4_slab_b1_body(
             if (next_in_nw) {
                 dispatch_norm_res_quant_ex(
                     h, down_buf, (const float *)(slab + L->post_ffn_norm_off),
-                    next_in_nw, NULL, eps, L->layer_scalar, hs, next_qmask, next_had
+                    next_in_nw, next_need_norm ? norm_buf : NULL, eps, L->layer_scalar, hs, next_qmask, next_had
                 );
             } else {
                 hvx_norm_res_scale_l1(h, down_buf, (const float *)(slab + L->post_ffn_norm_off), eps, L->layer_scalar, hs, 0u);

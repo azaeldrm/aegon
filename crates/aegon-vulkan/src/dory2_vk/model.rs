@@ -9,7 +9,7 @@ use aegon_core::weights::{TensorView, WeightSource};
 use crate::ops::SlabBuilder;
 use crate::vk::{
     MatSlice, VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, build_lm_head_chunks_auto,
-    push_matrix_auto, vk_device_shares_system_ram,
+    push_matrix_auto_allow_fitq, vk_device_shares_system_ram,
 };
 
 pub(crate) const DORY2_PREFILL_BATCH: usize = 256;
@@ -216,6 +216,7 @@ fn packed_dory2_matrix_bytes(weights: &WeightSource, name: &str) -> Result<usize
             bytes,
             ..
         } => bytes.len(),
+        _ if weights.is_fitq(name) => weights.fitq_matrix_size_bytes(name)?,
         _ if weights.is_q2_g64(name) => weights.q2_g64_soa_size_bytes(name)?,
         _ if weights.is_q2_g32(name) => weights.q2_g32_soa_size_bytes(name)?,
         _ if weights.is_q3_g32(name) => weights.q3_soa_size_bytes(name)?,
@@ -303,7 +304,7 @@ fn push_dory2_matrix(
             ));
         }
         _ => {
-            let ms = push_matrix_auto(sb, weights, name)?;
+            let ms = push_matrix_auto_allow_fitq(sb, weights, name)?;
             if ms.rows as usize != exp_rows || ms.cols as usize != exp_cols {
                 return Err(format!(
                     "dory2 tensor '{name}' shape [{}, {}] != expected [{exp_rows}, {exp_cols}]",

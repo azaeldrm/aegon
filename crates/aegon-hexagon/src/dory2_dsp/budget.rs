@@ -6,7 +6,7 @@ use aegon_core::weights::WeightSource;
 
 use crate::qwen35_dsp::HEXAGON_DENSE_MAPPED_RPCMEM_BYTES;
 use crate::{
-    HEXAGON_CTX_GRANULARITY, alloc_dsp_mat, binary_search_max_ctx,
+    HEXAGON_CTX_GRANULARITY, alloc_dsp_mat_allow_fitq, binary_search_max_ctx,
     compute_dsp_dynamic_va_reserve_generic, dsp_va_reserve_env_override_mb, hex_kv_format_from_env,
     hex_kv_max_ctx_cap,
 };
@@ -173,15 +173,20 @@ pub fn validate_dory2_hexagon_weights(
             if e.ndim < 2 || e.name == "token_embd.weight" {
                 continue;
             }
+            if e.name == "output.weight" && e.dtype == DType::Fitq {
+                return Err(
+                    "Hexagon Dory2 does not support FITQ on lm_head tensor 'output.weight'".into(),
+                );
+            }
             let cols = e.shape[1] as usize;
             if cols % 512 == 256 {
                 let plain = matches!(
                     e.dtype,
-                    DType::Q4G32 | DType::F32 | DType::F16 | DType::BF16 | DType::U16
+                    DType::Q4G32 | DType::Fitq | DType::F32 | DType::F16 | DType::BF16 | DType::U16
                 );
                 if !plain || e.had_log2() != 0 {
                     return Err(format!(
-                        "Hexagon Dory2 tensor '{}' has cols={cols} (cols % 512 == 256), which is legal only for plain unrotated Q4_G32 (got {:?}, had_log2={})",
+                        "Hexagon Dory2 tensor '{}' has cols={cols} (cols % 512 == 256), which is legal only for unrotated Q4_G32/Fitq/F32/F16/BF16/U16 (got {:?}, had_log2={})",
                         e.name,
                         e.dtype,
                         e.had_log2()
@@ -238,14 +243,14 @@ fn dory2_weight_budget_from_weights(
                     }
                     cursor = align_up(cursor, DATA_ALIGN);
                     cursor += (rows * rank * 4) as u64;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.loop_down.weight"), rank, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.loop_up.weight"), hs, rank)?;
+                    alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.loop_down.weight"), rank, hs)?;
+                    alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.loop_up.weight"), hs, rank)?;
                 }
             }
             match cfg.layer_kinds[l] {
                 Dory2LayerKind::Gdp => {
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.gdp_in.weight"), gdp_in_rows, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.gdp_out.weight"), hs, vd)?;
+                    alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.gdp_in.weight"), gdp_in_rows, hs)?;
+                    alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.gdp_out.weight"), hs, vd)?;
                     cursor = align_up(cursor, DATA_ALIGN);
                     cursor += (conv_ch * cfg.conv_kernel * 4) as u64;
                     cursor = align_up(cursor, DATA_ALIGN);
@@ -256,14 +261,14 @@ fn dory2_weight_budget_from_weights(
                     cursor += (vd * 4) as u64;
                 }
                 Dory2LayerKind::Attention => {
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_q.weight"), q_dim, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_k.weight"), kv_dim, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_v.weight"), kv_dim, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_output.weight"), hs, q_dim)?;
+                    alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.attn_q.weight"), q_dim, hs)?;
+                    alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.attn_k.weight"), kv_dim, hs)?;
+                    alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.attn_v.weight"), kv_dim, hs)?;
+                    alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.attn_output.weight"), hs, q_dim)?;
                 }
                 Dory2LayerKind::Mlp => {
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_up.weight"), inter, hs)?;
-                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_down.weight"), hs, inter)?;
+                    alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.ffn_up.weight"), inter, hs)?;
+                    alloc_dsp_mat_allow_fitq(weights, &mut cursor, &format!("{p}.ffn_down.weight"), hs, inter)?;
                 }
             }
         }
@@ -285,7 +290,7 @@ fn dory2_weight_budget_from_weights(
         seam_cursor = align_up(seam_cursor, DATA_ALIGN);
         seam_cursor += (len * 4) as u64;
     }
-    alloc_dsp_mat(weights, &mut seam_cursor, "loop.state_proj.weight", hs, hs)?;
+    alloc_dsp_mat_allow_fitq(weights, &mut seam_cursor, "loop.state_proj.weight", hs, hs)?;
     let seam_size = align_up(seam_cursor.max(4096), 4096) as usize;
 
     let lm_raw = weights.q4_soa_size_bytes("output.weight")?;

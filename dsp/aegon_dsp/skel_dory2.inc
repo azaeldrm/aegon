@@ -50,8 +50,9 @@ typedef struct {
     uint32_t state1_off;
     uint32_t mat_dtypes;
     uint32_t had_log2_pack;
+    uint32_t fitq_mask;
 } dory2_layer_desc_t;
-_Static_assert(sizeof(dory2_layer_desc_t) == 136u, "dory2_layer_desc_t ABI size mismatch");
+_Static_assert(sizeof(dory2_layer_desc_t) == 140u, "dory2_layer_desc_t ABI size mismatch");
 
 typedef struct {
     uint32_t subop;
@@ -267,6 +268,27 @@ static inline void dory2_run_mat(
     }
 }
 
+static inline uint32_t dory2_mat_dtype_at(const dory2_layer_desc_t *L, uint32_t slot) {
+    if ((L->fitq_mask >> slot) & 1u) return MAT_DTYPE_FITQ;
+    return mat_dtype_at(L->mat_dtypes, slot);
+}
+
+static inline void dory2_run_mat_or_fitq(
+    uint32_t dtype, uint32_t striped,
+    const uint8_t *qs, const uint8_t *hi, const uint16_t *sc,
+    const float *x_f32, uint32_t rows, uint32_t cols, uint32_t batch, float *out
+) {
+    if (dtype == MAT_DTYPE_FITQ) {
+        if (batch == 1u) {
+            dispatch_fitq_dense_gemv_hvx(qs, x_f32, rows, cols, out);
+        } else {
+            dispatch_fitq_dense_gemm_hvx_b(qs, x_f32, rows, cols, batch, out);
+        }
+        return;
+    }
+    dory2_run_mat(dtype, striped, qs, hi, sc, rows, cols, batch, out);
+}
+
 static inline int dory2_hmx_mat_eligible(
     uint32_t dtype, uint32_t had_log2, uint32_t rows, uint32_t cols, uint32_t batch
 ) {
@@ -282,6 +304,27 @@ static __attribute__((noinline)) void dory2_prefill_mat(
     const float *x_f32, uint32_t rows, uint32_t cols, uint32_t batch, float *out,
     uint64_t hmx_counts[2]
 ) {
+    if (dtype == MAT_DTYPE_FITQ) {
+        if (batch == 1u) {
+            dispatch_fitq_dense_gemv_hvx(qs, x_f32, rows, cols, out);
+            return;
+        }
+        if (fitq_hmx_mat_eligible(qs, rows, cols, batch)) {
+            int rc = dispatch_hmx_fitq_gemm_b(qs, x_f32, rows, cols, batch, out);
+            if (rc > 0) {
+                hmx_counts[0]++;
+                return;
+            }
+            if (rc < 0) {
+                __atomic_store_n(&g_hmx.ok, 0u, __ATOMIC_RELEASE);
+                g_hmx.step = HMX_STEP_RUNTIME_OFF;
+                hmx_release_op_lock();
+            }
+            hmx_counts[1]++;
+        }
+        dispatch_fitq_dense_gemm_hvx_b(qs, x_f32, rows, cols, batch, out);
+        return;
+    }
     if (batch == 1u) {
         dispatch_quant_act_ex(x_f32, cols, qmask_for_mat(dtype, striped), had_log2);
         dispatch_mat_gemv_ex(dtype, striped, qs, hi, sc, rows, cols, out);
@@ -431,9 +474,10 @@ static __attribute__((noinline)) void dory2_run_vlayer(
         hs,
         D->rms_norm_eps
     );
+    hmx_invalidate_act_cache();
     if (has_cond) {
-        uint32_t dn_dt = mat_dtype_at(md, 4u), dn_st = mat_is_striped(md, 4u), dn_had = had_at(hp, 2u);
-        uint32_t up_dt = mat_dtype_at(md, 5u), up_st = mat_is_striped(md, 5u), up_had = had_at(hp, 3u);
+        uint32_t dn_dt = dory2_mat_dtype_at(L, 4u), dn_st = mat_is_striped(md, 4u), dn_had = had_at(hp, 2u);
+        uint32_t up_dt = dory2_mat_dtype_at(L, 5u), up_st = mat_is_striped(md, 5u), up_had = had_at(hp, 3u);
         if (dory2_hmx_mat_eligible(dn_dt, dn_had, rank, hs, batch)) {
             hmx_prepare_act_f32(W->x, batch, hs);
         }
@@ -443,6 +487,7 @@ static __attribute__((noinline)) void dory2_run_vlayer(
             W->x, rank, hs, batch, W->ad_down, st->hmx_counts
         );
         dory2_run_cond_mul_vec(W->ad_down, (const float *)(slab + L->cond_ag_off), batch, rank);
+        hmx_invalidate_act_cache();
         if (dory2_hmx_mat_eligible(up_dt, up_had, hs, rank, batch)) {
             hmx_prepare_act_f32(W->ad_down, batch, rank);
         }
@@ -452,14 +497,15 @@ static __attribute__((noinline)) void dory2_run_vlayer(
             W->ad_down, hs, rank, batch, W->ad_up, st->hmx_counts
         );
         dory2_run_cond_add_gated(W->x, W->ad_up, NULL, batch, hs);
+        hmx_invalidate_act_cache();
     }
     st->sub_ticks[3] += read_utimer() - tc0;
 
     const float *layer_y = NULL;
     uint64_t tm0 = read_utimer();
     if (L->kind == DORY2_LAYER_GDP) {
-        uint32_t in_dt = mat_dtype_at(md, 0u), in_st = mat_is_striped(md, 0u), in_had = had_at(hp, 0u);
-        uint32_t out_dt = mat_dtype_at(md, 1u), out_st = mat_is_striped(md, 1u), out_had = had_at(hp, 1u);
+        uint32_t in_dt = dory2_mat_dtype_at(L, 0u), in_st = mat_is_striped(md, 0u), in_had = had_at(hp, 0u);
+        uint32_t out_dt = dory2_mat_dtype_at(L, 1u), out_st = mat_is_striped(md, 1u), out_had = had_at(hp, 1u);
         if (dory2_hmx_mat_eligible(in_dt, in_had, gdp_in_rows, hs, batch)) {
             hmx_prepare_act_f32(W->x, batch, hs);
         }
@@ -515,7 +561,7 @@ static __attribute__((noinline)) void dory2_run_vlayer(
             g_ctx.dory2_gdp_job.batch = tb;
             dispatch_current_job();
         }
-        g_hmx_act.packed_valid = 0u;
+        hmx_invalidate_act_cache();
         st->gdp_sub[0] += g_dory2_gdp_sub_ticks[0];
         st->gdp_sub[1] += g_dory2_gdp_sub_ticks[1];
         st->gdp_sub[2] += g_dory2_gdp_sub_ticks[2];
@@ -535,18 +581,24 @@ static __attribute__((noinline)) void dory2_run_vlayer(
         st->sub_ticks[0] += tg4 - tm0;
         layer_y = W->y_gdp;
     } else if (L->kind == DORY2_LAYER_ATTN) {
-        uint32_t q_dt = mat_dtype_at(md, 0u), q_st = mat_is_striped(md, 0u);
-        uint32_t k_dt = mat_dtype_at(md, 1u), k_st = mat_is_striped(md, 1u);
-        uint32_t v_dt = mat_dtype_at(md, 2u), v_st = mat_is_striped(md, 2u);
-        uint32_t o_dt = mat_dtype_at(md, 3u), o_st = mat_is_striped(md, 3u);
+        uint32_t q_dt = dory2_mat_dtype_at(L, 0u), q_st = mat_is_striped(md, 0u);
+        uint32_t k_dt = dory2_mat_dtype_at(L, 1u), k_st = mat_is_striped(md, 1u);
+        uint32_t v_dt = dory2_mat_dtype_at(L, 2u), v_st = mat_is_striped(md, 2u);
+        uint32_t o_dt = dory2_mat_dtype_at(L, 3u), o_st = mat_is_striped(md, 3u);
         uint32_t qkv_had = had_at(hp, 0u);
         uint32_t o_had = had_at(hp, 1u);
 
-        int qkv_any_hmx = dory2_hmx_mat_eligible(q_dt, qkv_had, q_dim, hs, batch)
+        int qkv_any_q4_hmx = dory2_hmx_mat_eligible(q_dt, qkv_had, q_dim, hs, batch)
             || dory2_hmx_mat_eligible(k_dt, qkv_had, kv_dim, hs, batch)
             || dory2_hmx_mat_eligible(v_dt, qkv_had, kv_dim, hs, batch);
+        int qkv_any_hmx = qkv_any_q4_hmx
+            || (q_dt == MAT_DTYPE_FITQ && fitq_hmx_mat_eligible(slab + L->w0_qs_off, q_dim, hs, batch))
+            || (k_dt == MAT_DTYPE_FITQ && fitq_hmx_mat_eligible(slab + L->w1_qs_off, kv_dim, hs, batch))
+            || (v_dt == MAT_DTYPE_FITQ && fitq_hmx_mat_eligible(slab + L->w2_qs_off, kv_dim, hs, batch));
         if (qkv_any_hmx) {
-            hmx_prepare_act_f32(W->x, batch, hs);
+            if (qkv_any_q4_hmx) {
+                hmx_prepare_act_f32(W->x, batch, hs);
+            }
             dory2_prefill_mat(
                 q_dt, q_st, qkv_had,
                 slab + L->w0_qs_off, slab + L->w0_hi_off, (const uint16_t *)(slab + L->w0_sc_off),
@@ -564,19 +616,24 @@ static __attribute__((noinline)) void dory2_run_vlayer(
             );
         } else if (batch <= MAX_PREFILL_B) {
             uint32_t qkv_qm = qmask_for_mat(q_dt, q_st) | qmask_for_mat(k_dt, k_st) | qmask_for_mat(v_dt, v_st);
-            dory2_quant_mat(W->x, batch, hs, qkv_qm, qkv_had);
-            dory2_run_mat(q_dt, q_st, slab + L->w0_qs_off, slab + L->w0_hi_off, (const uint16_t *)(slab + L->w0_sc_off), q_dim, hs, batch, W->q_buf);
-            dory2_run_mat(k_dt, k_st, slab + L->w1_qs_off, slab + L->w1_hi_off, (const uint16_t *)(slab + L->w1_sc_off), kv_dim, hs, batch, W->k_buf);
-            dory2_run_mat(v_dt, v_st, slab + L->w2_qs_off, slab + L->w2_hi_off, (const uint16_t *)(slab + L->w2_sc_off), kv_dim, hs, batch, W->v_buf);
+            if (qkv_qm != 0u) {
+                dory2_quant_mat(W->x, batch, hs, qkv_qm, qkv_had);
+            }
+            dory2_run_mat_or_fitq(q_dt, q_st, slab + L->w0_qs_off, slab + L->w0_hi_off, (const uint16_t *)(slab + L->w0_sc_off), W->x, q_dim, hs, batch, W->q_buf);
+            dory2_run_mat_or_fitq(k_dt, k_st, slab + L->w1_qs_off, slab + L->w1_hi_off, (const uint16_t *)(slab + L->w1_sc_off), W->x, kv_dim, hs, batch, W->k_buf);
+            dory2_run_mat_or_fitq(v_dt, v_st, slab + L->w2_qs_off, slab + L->w2_hi_off, (const uint16_t *)(slab + L->w2_sc_off), W->x, kv_dim, hs, batch, W->v_buf);
         } else {
             uint32_t qkv_qm = qmask_for_mat(q_dt, q_st) | qmask_for_mat(k_dt, k_st) | qmask_for_mat(v_dt, v_st);
             for (uint32_t t0 = 0u; t0 < batch; t0 += MAX_PREFILL_B) {
                 uint32_t tb = batch - t0;
                 if (tb > MAX_PREFILL_B) tb = MAX_PREFILL_B;
-                dispatch_quant_xb_ex(W->x + (size_t)t0 * hs, tb, hs, qkv_qm, qkv_had);
-                dispatch_mat_gemm_b_ex(q_dt, q_st, slab + L->w0_qs_off, slab + L->w0_hi_off, (const uint16_t *)(slab + L->w0_sc_off), q_dim, hs, tb, W->q_buf + (size_t)t0 * q_dim);
-                dispatch_mat_gemm_b_ex(k_dt, k_st, slab + L->w1_qs_off, slab + L->w1_hi_off, (const uint16_t *)(slab + L->w1_sc_off), kv_dim, hs, tb, W->k_buf + (size_t)t0 * kv_dim);
-                dispatch_mat_gemm_b_ex(v_dt, v_st, slab + L->w2_qs_off, slab + L->w2_hi_off, (const uint16_t *)(slab + L->w2_sc_off), kv_dim, hs, tb, W->v_buf + (size_t)t0 * kv_dim);
+                const float *x_sub = W->x + (size_t)t0 * hs;
+                if (qkv_qm != 0u) {
+                    dispatch_quant_xb_ex(x_sub, tb, hs, qkv_qm, qkv_had);
+                }
+                dory2_run_mat_or_fitq(q_dt, q_st, slab + L->w0_qs_off, slab + L->w0_hi_off, (const uint16_t *)(slab + L->w0_sc_off), x_sub, q_dim, hs, tb, W->q_buf + (size_t)t0 * q_dim);
+                dory2_run_mat_or_fitq(k_dt, k_st, slab + L->w1_qs_off, slab + L->w1_hi_off, (const uint16_t *)(slab + L->w1_sc_off), x_sub, kv_dim, hs, tb, W->k_buf + (size_t)t0 * kv_dim);
+                dory2_run_mat_or_fitq(v_dt, v_st, slab + L->w2_qs_off, slab + L->w2_hi_off, (const uint16_t *)(slab + L->w2_sc_off), x_sub, kv_dim, hs, tb, W->v_buf + (size_t)t0 * kv_dim);
             }
         }
 
@@ -633,6 +690,7 @@ static __attribute__((noinline)) void dory2_run_vlayer(
             st->attn_sub[3] += read_utimer() - thv0;
         }
         uint64_t ta2 = read_utimer();
+        hmx_invalidate_act_cache();
 
         if (dory2_hmx_mat_eligible(o_dt, o_had, hs, q_dim, batch)) {
             hmx_prepare_act_f32(W->attn_out, batch, q_dim);
@@ -647,8 +705,8 @@ static __attribute__((noinline)) void dory2_run_vlayer(
         st->sub_ticks[1] += ta3 - tm0;
         layer_y = W->y_attn;
     } else {
-        uint32_t up_dt = mat_dtype_at(md, 0u), up_st = mat_is_striped(md, 0u), up_had = had_at(hp, 0u);
-        uint32_t dn_dt = mat_dtype_at(md, 1u), dn_st = mat_is_striped(md, 1u), dn_had = had_at(hp, 1u);
+        uint32_t up_dt = dory2_mat_dtype_at(L, 0u), up_st = mat_is_striped(md, 0u), up_had = had_at(hp, 0u);
+        uint32_t dn_dt = dory2_mat_dtype_at(L, 1u), dn_st = mat_is_striped(md, 1u), dn_had = had_at(hp, 1u);
         int mlp_fused_ok = 0;
         if (dory2_hmx_mat_eligible(up_dt, up_had, inter, hs, batch)
             && dory2_hmx_mat_eligible(dn_dt, dn_had, hs, inter, batch)) {
@@ -691,6 +749,7 @@ static __attribute__((noinline)) void dory2_run_vlayer(
                 st->detail_ticks[6] += read_utimer() - tf2;
             } else {
                 dory2_run_cond_relu2(W->mlp_buf, batch, inter);
+                hmx_invalidate_act_cache();
                 uint64_t tf2 = read_utimer();
                 st->detail_ticks[5] += tf2 - tf1;
 
@@ -837,6 +896,7 @@ static __attribute__((noinline)) int run_dory2_step_body(
     const uint8_t *seam = (const uint8_t *)(uintptr_t)D->seam_dsp_va;
 
     __builtin_memcpy(W.h, h_in_host, (size_t)batch * hs * sizeof(float));
+    hmx_invalidate_act_cache();
 
     uint32_t vcursor = 0u;
     for (uint32_t i = 0u; i < D->n_input_layers; i++) {
@@ -853,7 +913,7 @@ static __attribute__((noinline)) int run_dory2_step_body(
     const float *im_tbl = (const float *)(seam + D->input_mix_off);
     const float *ex_tbl = (const float *)(seam + D->exit_gate_off);
     const float *sp_bias = (const float *)(seam + D->state_proj_bias_off);
-    uint32_t sp_dt = D->state_proj_dtype & 3u;
+    uint32_t sp_dt = D->state_proj_dtype & 0x0fu;
     uint32_t sp_had = (D->state_proj_dtype >> 4) & 0x0fu;
     uint32_t sp_st = (D->flags & DORY2_STEP_FLAG_STATE_PROJ_STRIPED) ? 1u : 0u;
 
@@ -876,6 +936,7 @@ static __attribute__((noinline)) int run_dory2_step_body(
         uint64_t ts1 = read_utimer();
         __builtin_memcpy(W.x, W.state, (size_t)batch * hs * sizeof(float));
         dory2_run_cond_add_gated(W.x, W.h_in, NULL, batch, hs);
+        hmx_invalidate_act_cache();
         if (dory2_hmx_mat_eligible(sp_dt, sp_had, hs, hs, batch)) {
             hmx_prepare_act_f32(W.x, batch, hs);
         }

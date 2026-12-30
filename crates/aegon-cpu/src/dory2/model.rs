@@ -1,6 +1,6 @@
 use aegon_core::dory2::{Dory2Config, Dory2LayerKind, Dory2Region};
 use aegon_core::tokenizer::AegonTokenizer;
-use aegon_core::weights::WeightSource;
+use aegon_core::weights::{TensorView, WeightSource};
 
 use crate::pool::CpuPool;
 
@@ -19,7 +19,13 @@ fn check_matrix(
             "dory2 tensor '{name}' shape [{rows}, {cols}] != expected [{exp_rows}, {exp_cols}]"
         ));
     }
-    Ok(weights.hadamard_log2(name))
+    let had = weights.hadamard_log2(name);
+    if matches!(view, TensorView::AegonFitq { .. }) && had != 0 {
+        return Err(format!(
+            "dory2 FITQ tensor '{name}' must have hadamard_log2 == 0, got {had}"
+        ));
+    }
+    Ok(had)
 }
 
 fn read_f32_exact(weights: &WeightSource, name: &str, exp_len: usize) -> Result<Vec<f32>, String> {

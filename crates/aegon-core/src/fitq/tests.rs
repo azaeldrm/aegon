@@ -1707,3 +1707,873 @@ fn test_pack_dense_fitq_atomicity_aliasing_and_unmatched() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+struct SynthFitqSpec<'a> {
+    hf_name: &'a str,
+    rows: usize,
+    cols: usize,
+    code_name: &'a str,
+    rot_in: usize,
+    rot_out: usize,
+}
+
+fn write_synth_fitq_ckpt_with_prefix(
+    dir: &Path,
+    layers_pfx: &str,
+    specs: &[SynthFitqSpec<'_>],
+    seed: u64,
+) -> BTreeMap<String, Vec<u8>> {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+    let mut rng = seed;
+
+    let mut sign_in_keys: BTreeMap<(usize, usize), (String, Vec<u32>, Vec<u8>)> = BTreeMap::new();
+    for s in specs {
+        if s.rot_in > 1 && !sign_in_keys.contains_key(&(s.cols, s.rot_in)) {
+            let sw = make_sign_words(s.cols, &mut rng);
+            let raw: Vec<u8> = sw.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let key = format!("L0.in.{}.{}", s.cols, s.rot_in);
+            sign_in_keys.insert((s.cols, s.rot_in), (key, sw, raw));
+        }
+    }
+
+    let mut owned_parts: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
+    let mut t_entries = Vec::new();
+    let mut ts_entries = Vec::new();
+    let mut packed_records = BTreeMap::new();
+
+    for (&(n, blk), (sname, _, sbytes)) in &sign_in_keys {
+        let pkey = format!("{sname}.bits");
+        owned_parts.push((
+            pkey.clone(),
+            "U32".into(),
+            vec![n.div_ceil(32) as u64],
+            sbytes.clone(),
+        ));
+        t_entries.push(format!(
+            "\"{sname}\":{{\"block\":{blk},\"kind\":\"signs\",\"layer\":0,\"n\":{n},\"parts\":{{\"bits\":\"{pkey}\"}},\"role\":\"signs\",\"shape\":[{n}],\"shard\":0}}"
+        ));
+        ts_entries.push(format!("\"{sname}\":\"{}\"", sha256_hex(sbytes)));
+    }
+
+    for s in specs {
+        let s_row: Vec<f32> = if s.code_name == "plain8" {
+            (0..s.rows)
+                .map(|r| 0.001 + 0.00002 * (r as f32))
+                .collect()
+        } else {
+            (0..s.rows)
+                .map(|r| 0.015 + 0.0005 * (r as f32))
+                .collect()
+        };
+        let s_row_raw: Vec<u8> = s_row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out_sw = if s.rot_out > 1 {
+            Some(make_sign_words(s.rows, &mut rng))
+        } else {
+            None
+        };
+        let out_raw = out_sw
+            .as_ref()
+            .map(|sw| sw.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+
+        let (unit, streams_raw, code_id) = if s.code_name == "plain8" {
+            let b: Vec<u8> = (0..(s.rows * s.cols))
+                .map(|_| (test_rng_u32(&mut rng) & 0xFF) as u8)
+                .collect();
+            (None, b, FITQ_PLAIN8_CODE_ID)
+        } else {
+            let spec = fitq_code_by_name(s.code_name).unwrap();
+            let nw = (s.rows / 16) * (s.cols / 16) * spec.words_per_tile;
+            let words: Vec<u32> = (0..nw)
+                .map(|_| test_rng_u32(&mut rng) & 0x0101_0101)
+                .collect();
+            let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            (Some(spec.default_unit), raw, spec.id)
+        };
+        let (sign_in_key, in_sw) = if s.rot_in > 1 {
+            let (k, sw, _) = sign_in_keys.get(&(s.cols, s.rot_in)).unwrap();
+            (Some(k.as_str()), Some(sw.as_slice()))
+        } else {
+            (None, None)
+        };
+
+        let (rec_bytes, _) = pack_fitq_matrix_record(
+            s.rows,
+            s.cols,
+            &FitqMatrixPackInput {
+                code_id,
+                rot_in: s.rot_in,
+                rot_out: s.rot_out,
+                unit: unit.unwrap_or(1.0),
+                streams_or_u8: &streams_raw,
+                s_row: &s_row,
+                out_signs_words: out_sw.as_deref(),
+                in_signs_words: in_sw,
+            },
+        )
+        .unwrap();
+        packed_records.insert(s.hf_name.to_string(), rec_bytes);
+
+        let mut part_pairs = BTreeMap::new();
+        if s.code_name == "plain8" {
+            let u8_key = format!("{}.u8", s.hf_name);
+            owned_parts.push((
+                u8_key.clone(),
+                "U8".into(),
+                vec![s.rows as u64, s.cols as u64],
+                streams_raw,
+            ));
+            part_pairs.insert("u8", u8_key);
+        } else {
+            let st_key = format!("{}.streams", s.hf_name);
+            owned_parts.push((
+                st_key.clone(),
+                "U32".into(),
+                vec![(streams_raw.len() / 4) as u64],
+                streams_raw,
+            ));
+            part_pairs.insert("streams", st_key);
+        }
+        let srow_key = format!("{}.s_row", s.hf_name);
+        owned_parts.push((
+            srow_key.clone(),
+            "F32".into(),
+            vec![s.rows as u64],
+            s_row_raw,
+        ));
+        part_pairs.insert("s_row", srow_key);
+        if let Some(os_raw) = out_raw {
+            let os_key = format!("{}.out_signs", s.hf_name);
+            owned_parts.push((
+                os_key.clone(),
+                "U32".into(),
+                vec![(os_raw.len() / 4) as u64],
+                os_raw,
+            ));
+            part_pairs.insert("out_signs", os_key);
+        }
+        let mut parts_json_entries = Vec::new();
+        let mut hash_chunks: Vec<&[u8]> = Vec::new();
+        for (pk, pv) in &part_pairs {
+            parts_json_entries.push(format!("\"{pk}\":\"{pv}\""));
+            let (_, _, _, raw) = owned_parts.iter().find(|(n, _, _, _)| n == pv).unwrap();
+            hash_chunks.push(raw.as_slice());
+        }
+        let t_sha = bytes_to_hex(&sha256_chunks(&hash_chunks));
+        let sign_in_json = match sign_in_key {
+            Some(k) => format!("\"{k}\""),
+            None => "null".to_string(),
+        };
+        if s.code_name == "plain8" {
+            t_entries.push(format!(
+                "\"{}\":{{\"kind\":\"plain8\",\"layer\":0,\"parts\":{{{}}},\"role\":\"dense\",\"rot_in\":{},\"rot_out\":{},\"shape\":[{},{}],\"shard\":0,\"sign_in\":{sign_in_json}}}",
+                s.hf_name,
+                parts_json_entries.join(","),
+                s.rot_in,
+                s.rot_out,
+                s.rows,
+                s.cols
+            ));
+        } else {
+            let u = unit.unwrap();
+            t_entries.push(format!(
+                "\"{}\":{{\"code\":\"{}\",\"effort\":\"1x\",\"kind\":\"packed\",\"layer\":0,\"parts\":{{{}}},\"role\":\"dense\",\"rot_in\":{},\"rot_out\":{},\"shape\":[{},{}],\"shard\":0,\"sign_in\":{sign_in_json},\"tile_order\":\"input_major\",\"unit\":{u:.10}}}",
+                s.hf_name,
+                s.code_name,
+                parts_json_entries.join(","),
+                s.rot_in,
+                s.rot_out,
+                s.rows,
+                s.cols
+            ));
+        }
+        ts_entries.push(format!("\"{}\":\"{t_sha}\"", s.hf_name));
+    }
+
+    let st_refs: Vec<(&str, &str, &[u64], &[u8])> = owned_parts
+        .iter()
+        .map(|(n, dt, sh, b)| (n.as_str(), dt.as_str(), sh.as_slice(), b.as_slice()))
+        .collect();
+    let (shard_bytes, data_off) = make_st_shard_bytes(&st_refs);
+    let shard_name = "model-00000-of-00001.safetensors";
+    fs::write(dir.join(shard_name), &shard_bytes).unwrap();
+    let shard_sha = sha256_hex(&shard_bytes);
+    let tensors_json = format!("{{{}}}", t_entries.join(","));
+    let ts_json = format!("{{{}}}", ts_entries.join(","));
+    let tensors_val = parse_json(tensors_json.as_bytes()).unwrap();
+    let ts_val = parse_json(ts_json.as_bytes()).unwrap();
+    let weights_sha = compute_weights_sha256_v2(&tensors_val, &ts_val).unwrap();
+    let zero_sig = "0".repeat(64);
+    let mk_manifest = |sig: &str| {
+        format!(
+            "{{\"format\":\"FITQ\",\"meta\":{{\"a8_block_size\":128,\"names\":{{\"embedding\":\"model.embed_tokens.weight\",\"experts\":\"{layers_pfx}{{l}}.mlp.experts.\",\"head\":\"lm_head.weight\",\"layers\":\"{layers_pfx}\"}},\"partial\":null,\"shards\":[{{\"bytes\":{},\"data_offset\":{data_off},\"file\":\"{shard_name}\",\"sha256\":\"{shard_sha}\"}}],\"signature\":\"{sig}\",\"tensor_sha256\":{ts_json},\"weights_sha256\":\"{weights_sha}\"}},\"tensors\":{tensors_json},\"tile_order\":\"input_major\",\"version\":2}}",
+            shard_bytes.len()
+        )
+    };
+    let sig = sha256_hex(mk_manifest(&zero_sig).as_bytes());
+    fs::write(dir.join("fitq_manifest.json"), mk_manifest(&sig).as_bytes()).unwrap();
+    packed_records
+}
+
+fn synth_f32_bytes(n: usize, seed: u64) -> Vec<u8> {
+    let mut rng = seed;
+    (0..n)
+        .flat_map(|_| (test_rng_f32(&mut rng) * 0.25).to_le_bytes())
+        .collect()
+}
+
+fn synth_q4_soa_bytes(rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+    let sc_off = crate::quant::q4_g32_scales_offset(rows, cols);
+    let total = crate::quant::q4_g32_total_bytes(rows, cols);
+    let mut out = vec![0u8; total];
+    let q_stride = cols / 2;
+    let ng = cols / 32;
+    let s_stride = ng * 2;
+    let mut rng = seed;
+    let mut row = vec![0.0f32; cols];
+    let mut sc = vec![0u16; ng];
+    for r in 0..rows {
+        for v in &mut row {
+            *v = test_rng_f32(&mut rng) * 0.1;
+        }
+        crate::quant::quantize_row_q4_g32(
+            &row,
+            &mut out[r * q_stride..(r + 1) * q_stride],
+            &mut sc,
+        );
+        let dst = &mut out[sc_off + r * s_stride..sc_off + (r + 1) * s_stride];
+        for (g, &h) in sc.iter().enumerate() {
+            dst[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[test]
+fn test_dense_fitq_candidate_names_gemma4_and_dory2_guards() {
+    let sp = dense_fitq_candidate_names("loop.state_proj.weight", "model.layers.").unwrap();
+    assert_eq!(
+        sp,
+        vec![
+            "model.state_update.proj.weight",
+            "model.language_model.state_update.proj.weight",
+            "loop.state_proj.weight",
+        ]
+    );
+    let sp_custom =
+        dense_fitq_candidate_names("loop.state_proj.weight", "custom_lm.layers.").unwrap();
+    assert_eq!(sp_custom[0], "custom_lm.state_update.proj.weight");
+    assert!(dense_fitq_candidate_names("l+0.q", "model.language_model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("l0.ple_gate", "model.language_model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("l0.ple_proj", "model.language_model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("ple_model_proj", "model.language_model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("vision.patch_embed.weight", "model.language_model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("blk.0.gdp_conv.weight", "model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("blk.0.gdp_a_log", "model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("blk.0.gdp_dt_bias", "model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("blk.0.gdp_norm.weight", "model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("loop.state_proj.bias", "model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("token_embd.weight", "model.layers.").is_none());
+    assert!(dense_fitq_candidate_names("output.weight", "model.layers.").is_none());
+    let g_in = dense_fitq_candidate_names("blk.0.gdp_in.weight", "model.layers.").unwrap();
+    assert!(g_in.contains(&"model.layers.0.mixer.gdp_in.weight".to_string()));
+    assert!(g_in.contains(&"model.layers.0.mixer.in_proj.weight".to_string()));
+}
+
+#[test]
+fn test_pack_dense_fitq_gemma4_roundtrip() {
+    use crate::config::{Gemma4Config, LayerType};
+    use crate::format::ArchId;
+
+    let vocab = 32usize;
+    let hs = 64usize;
+    let inter = 64usize;
+    let n_layers = 4usize;
+    let n_heads = 2usize;
+    let n_kv = 2usize;
+    let hd_s = 32usize;
+    let hd_f = 32usize;
+    let ple_dim = 32usize;
+    let cfg = Gemma4Config {
+        vocab_size: vocab,
+        hidden_size: hs,
+        intermediate_size: inter,
+        use_double_wide_mlp: true,
+        num_hidden_layers: n_layers,
+        num_attention_heads: n_heads,
+        num_key_value_heads: n_kv,
+        head_dim: hd_s,
+        global_head_dim: hd_f,
+        sliding_window: 16,
+        num_kv_shared_layers: 2,
+        hidden_size_per_layer_input: ple_dim,
+        vocab_size_per_layer_input: vocab,
+        rms_norm_eps: 1e-6,
+        final_logit_softcapping: 30.0,
+        rope_theta_sliding: 10000.0,
+        rope_theta_full: 1_000_000.0,
+        partial_rotary_factor_full: 0.25,
+        tie_word_embeddings: true,
+        bos_token_id: 2,
+        eos_token_ids: vec![1],
+        layer_types: vec![
+            LayerType::Sliding,
+            LayerType::Full,
+            LayerType::Sliding,
+            LayerType::Full,
+        ],
+    };
+
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("aegon-dense-fitq-gemma4-{pid}"));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let base_path = root.join("base.aegon");
+    let fitq_dir = root.join("fitq");
+    let out_path = root.join("out.aegon");
+
+    let mut wr = AegonWriter::create(
+        &base_path,
+        ArchId::Gemma4Text,
+        &cfg.to_json_bytes(),
+        b"{}",
+    )
+    .unwrap();
+
+    let mut kept_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut put_kept = |wr: &mut AegonWriter, name: &str, dt: DType, sh: &[u64], data: Vec<u8>| {
+        wr.add_tensor(name, dt, sh, &data).unwrap();
+        kept_bytes.insert(name.to_string(), data);
+    };
+
+    put_kept(
+        &mut wr,
+        "embed",
+        DType::Q4G32,
+        &[vocab as u64, hs as u64],
+        synth_q4_soa_bytes(vocab, hs, 1),
+    );
+    put_kept(
+        &mut wr,
+        "ple",
+        DType::Q4G32,
+        &[vocab as u64, (n_layers * ple_dim) as u64],
+        synth_q4_soa_bytes(vocab, n_layers * ple_dim, 2),
+    );
+    put_kept(
+        &mut wr,
+        "ple_model_proj",
+        DType::Q4G32,
+        &[(n_layers * ple_dim) as u64, hs as u64],
+        synth_q4_soa_bytes(n_layers * ple_dim, hs, 3),
+    );
+    put_kept(
+        &mut wr,
+        "ple_proj_norm",
+        DType::F32,
+        &[ple_dim as u64],
+        synth_f32_bytes(ple_dim, 4),
+    );
+    put_kept(
+        &mut wr,
+        "final_norm",
+        DType::F32,
+        &[hs as u64],
+        synth_f32_bytes(hs, 5),
+    );
+    put_kept(
+        &mut wr,
+        "vision.patch_embed.weight",
+        DType::F32,
+        &[16, 16],
+        synth_f32_bytes(256, 6),
+    );
+
+    let mut specs = Vec::new();
+    let mut expected_fitq: Vec<(String, String, usize, usize)> = Vec::new();
+    let pfx = "model.language_model.layers.";
+    for l in 0..n_layers {
+        let p = format!("l{l}");
+        let hd = cfg.layer_head_dim(l);
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv * hd;
+        let li = cfg.layer_intermediate_size(l);
+        let shared = cfg.is_kv_shared(l);
+        put_kept(
+            &mut wr,
+            &format!("{p}.in_norm"),
+            DType::F32,
+            &[hs as u64],
+            synth_f32_bytes(hs, 100 + l as u64),
+        );
+        put_kept(
+            &mut wr,
+            &format!("{p}.post_attn_norm"),
+            DType::F32,
+            &[hs as u64],
+            synth_f32_bytes(hs, 110 + l as u64),
+        );
+        put_kept(
+            &mut wr,
+            &format!("{p}.pre_ffn_norm"),
+            DType::F32,
+            &[hs as u64],
+            synth_f32_bytes(hs, 120 + l as u64),
+        );
+        put_kept(
+            &mut wr,
+            &format!("{p}.post_ffn_norm"),
+            DType::F32,
+            &[hs as u64],
+            synth_f32_bytes(hs, 130 + l as u64),
+        );
+        put_kept(
+            &mut wr,
+            &format!("{p}.post_ple_norm"),
+            DType::F32,
+            &[hs as u64],
+            synth_f32_bytes(hs, 140 + l as u64),
+        );
+        put_kept(
+            &mut wr,
+            &format!("{p}.q_norm"),
+            DType::F32,
+            &[hd as u64],
+            synth_f32_bytes(hd, 150 + l as u64),
+        );
+        put_kept(
+            &mut wr,
+            &format!("{p}.scalar"),
+            DType::F32,
+            &[1],
+            1.0f32.to_le_bytes().to_vec(),
+        );
+        put_kept(
+            &mut wr,
+            &format!("{p}.ple_gate"),
+            DType::Q4G32,
+            &[ple_dim as u64, hs as u64],
+            synth_q4_soa_bytes(ple_dim, hs, 160 + l as u64),
+        );
+        put_kept(
+            &mut wr,
+            &format!("{p}.ple_proj"),
+            DType::Q4G32,
+            &[hs as u64, ple_dim as u64],
+            synth_q4_soa_bytes(hs, ple_dim, 170 + l as u64),
+        );
+
+        let mut add_lin = |wr: &mut AegonWriter, short: &str, hf_s: &str, rows: usize, cols: usize| {
+            let aname = format!("{p}.{short}");
+            wr.add_tensor(
+                &aname,
+                DType::Q4G32,
+                &[rows as u64, cols as u64],
+                &synth_q4_soa_bytes(rows, cols, 200 + l as u64 + rows as u64),
+            )
+            .unwrap();
+            let hname = format!("{pfx}{l}.{hf_s}");
+            expected_fitq.push((aname, hname, rows, cols));
+        };
+        add_lin(&mut wr, "q", "self_attn.q_proj.weight", q_dim, hs);
+        if !shared {
+            put_kept(
+                &mut wr,
+                &format!("{p}.k_norm"),
+                DType::F32,
+                &[hd as u64],
+                synth_f32_bytes(hd, 180 + l as u64),
+            );
+            add_lin(&mut wr, "k", "self_attn.k_proj.weight", kv_dim, hs);
+            add_lin(&mut wr, "v", "self_attn.v_proj.weight", kv_dim, hs);
+        }
+        add_lin(&mut wr, "o", "self_attn.o_proj.weight", hs, q_dim);
+        add_lin(&mut wr, "gate", "mlp.gate_proj.weight", li, hs);
+        add_lin(&mut wr, "up", "mlp.up_proj.weight", li, hs);
+        add_lin(&mut wr, "down", "mlp.down_proj.weight", hs, li);
+    }
+    wr.finish().unwrap();
+
+    let code_cycle: [(&str, usize, usize); 4] = [
+        ("fq2p5", 64, 32),
+        ("fq4", 64, 1),
+        ("plain8", 1, 1),
+        ("fq3", 64, 32),
+    ];
+    for (idx, (_, hname, rows, cols)) in expected_fitq.iter().enumerate() {
+        let (cname, ri, ro) = code_cycle[idx % code_cycle.len()];
+        specs.push(SynthFitqSpec {
+            hf_name: hname,
+            rows: *rows,
+            cols: *cols,
+            code_name: cname,
+            rot_in: if ri <= *cols && cols.is_multiple_of(ri) { ri } else { 1 },
+            rot_out: if ro <= *rows && rows.is_multiple_of(ro) { ro } else { 1 },
+        });
+    }
+    let packed_records =
+        write_synth_fitq_ckpt_with_prefix(&fitq_dir, pfx, &specs, 0x000A_11CE_0001);
+
+    let rep = pack_dense_fitq_from_base(&base_path, &fitq_dir, &out_path, false, false, true).unwrap();
+    assert_eq!(rep.fitq_tensors, expected_fitq.len());
+    assert_eq!(rep.kept_tensors, kept_bytes.len());
+    assert!(
+        rep.unmatched_records.iter().all(|n| n.starts_with("L0.in.")),
+        "unexpected unmatched records: {:?}",
+        rep.unmatched_records
+    );
+
+    let af = AegonFile::open(&out_path).unwrap();
+    let ws = crate::weights::WeightSource::open(&out_path).unwrap();
+    for (aname, hname, rows, cols) in &expected_fitq {
+        let (e, raw) = af.tensor(aname).unwrap();
+        assert_eq!(e.dtype, DType::Fitq, "{aname}");
+        assert_eq!(e.ndim, 2, "{aname}");
+        assert_eq!(e.flags, 0, "{aname}");
+        assert_eq!(&e.shape[..2], &[*rows as u64, *cols as u64], "{aname}");
+        assert_eq!(raw, packed_records[hname].as_slice(), "{aname}");
+        assert_eq!(ws.fitq_matrix_size_bytes(aname).unwrap(), raw.len());
+        let (bytes, hdr) = ws.fitq_matrix_bytes(aname).unwrap();
+        assert_eq!(hdr.rows as usize, *rows);
+        assert_eq!(hdr.cols as usize, *cols);
+        let x: Vec<f32> = (0..*cols).map(|i| ((i as f32) * 0.13).cos()).collect();
+        let mut y_mv = vec![0.0f32; *rows];
+        matvec_fitq_matrix_f32(bytes, &x, &mut y_mv).unwrap();
+        assert!(y_mv.iter().all(|v| v.is_finite()));
+    }
+    for (kname, kbytes) in &kept_bytes {
+        let (e, raw) = af.tensor(kname).unwrap();
+        assert_ne!(e.dtype, DType::Fitq, "{kname} must stay intact");
+        assert_eq!(raw, kbytes.as_slice(), "{kname} bytes altered");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_pack_dense_fitq_dory2_roundtrip() {
+    use crate::dory2::{Dory2Config, Dory2LayerKind, Dory2Region};
+    use crate::format::ArchId;
+
+    let vocab = 32usize;
+    let hs = 64usize;
+    let inter = 128usize;
+    let n_heads = 2usize;
+    let n_kv = 2usize;
+    let hd = 32usize;
+    let rank = 32usize;
+    let cfg = Dory2Config {
+        vocab_size: vocab,
+        hidden_size: hs,
+        intermediate_size: inter,
+        num_attention_heads: n_heads,
+        num_key_value_heads: n_kv,
+        head_dim: hd,
+        gdp_value_heads: 4,
+        gdp_value_dim: 16,
+        gdp_key_heads: 2,
+        gdp_key_dim: 16,
+        gdp_writes: 3,
+        conv_kernel: 4,
+        n_input_layers: 2,
+        n_recurrent_layers: 2,
+        n_output_layers: 2,
+        adapter_rank: rank,
+        rms_norm_eps: 1e-5,
+        max_position_embeddings: 64,
+        layer_kinds: vec![
+            Dory2LayerKind::Gdp,
+            Dory2LayerKind::Attention,
+            Dory2LayerKind::Gdp,
+            Dory2LayerKind::Mlp,
+            Dory2LayerKind::Attention,
+            Dory2LayerKind::Mlp,
+        ],
+        max_loops: 3,
+        default_loops: 2,
+        eos_token_ids: vec![2],
+    };
+    cfg.validate().unwrap();
+    let cond_rows = cfg.cond_rows();
+    let q_dim = n_heads * hd;
+    let kv_dim = n_kv * hd;
+    let vd = cfg.gdp_value_total();
+    let conv_ch = cfg.conv_channels();
+    let gdp_in_rows = cfg.gdp_in_rows();
+
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("aegon-dense-fitq-dory2-{pid}"));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let base_path = root.join("base.aegon");
+    let fitq_dir = root.join("fitq");
+    let out_path = root.join("out.aegon");
+
+    let mut wr = AegonWriter::create(&base_path, ArchId::Dory2, &cfg.to_json_bytes(), b"{}").unwrap();
+    let mut kept_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut put_kept = |wr: &mut AegonWriter, name: &str, dt: DType, sh: &[u64], data: Vec<u8>| {
+        wr.add_tensor(name, dt, sh, &data).unwrap();
+        kept_bytes.insert(name.to_string(), data);
+    };
+
+    put_kept(
+        &mut wr,
+        "token_embd.weight",
+        DType::Q4G32,
+        &[vocab as u64, hs as u64],
+        synth_q4_soa_bytes(vocab, hs, 1),
+    );
+    put_kept(
+        &mut wr,
+        "output.weight",
+        DType::Q4G32,
+        &[vocab as u64, hs as u64],
+        synth_q4_soa_bytes(vocab, hs, 2),
+    );
+    put_kept(
+        &mut wr,
+        "output_norm.weight",
+        DType::F32,
+        &[hs as u64],
+        synth_f32_bytes(hs, 3),
+    );
+    put_kept(
+        &mut wr,
+        "loop.entry_norm.weight",
+        DType::F32,
+        &[hs as u64],
+        synth_f32_bytes(hs, 4),
+    );
+    put_kept(
+        &mut wr,
+        "loop.base_alpha",
+        DType::F32,
+        &[hs as u64],
+        synth_f32_bytes(hs, 5),
+    );
+    put_kept(
+        &mut wr,
+        "loop.entry_gamma",
+        DType::F32,
+        &[cond_rows as u64, hs as u64],
+        synth_f32_bytes(cond_rows * hs, 6),
+    );
+    put_kept(
+        &mut wr,
+        "loop.entry_beta",
+        DType::F32,
+        &[cond_rows as u64, hs as u64],
+        synth_f32_bytes(cond_rows * hs, 7),
+    );
+    put_kept(
+        &mut wr,
+        "loop.input_mix",
+        DType::F32,
+        &[cond_rows as u64, hs as u64],
+        synth_f32_bytes(cond_rows * hs, 8),
+    );
+    put_kept(
+        &mut wr,
+        "loop.exit_gate",
+        DType::F32,
+        &[cond_rows as u64, hs as u64],
+        synth_f32_bytes(cond_rows * hs, 9),
+    );
+    put_kept(
+        &mut wr,
+        "loop.state_proj.bias",
+        DType::F32,
+        &[hs as u64],
+        synth_f32_bytes(hs, 10),
+    );
+
+    let mut expected_fitq: Vec<(String, String, usize, usize)> = Vec::new();
+    wr.add_tensor(
+        "loop.state_proj.weight",
+        DType::Q4G32,
+        &[hs as u64, hs as u64],
+        &synth_q4_soa_bytes(hs, hs, 11),
+    )
+    .unwrap();
+    expected_fitq.push((
+        "loop.state_proj.weight".into(),
+        "model.state_update.proj.weight".into(),
+        hs,
+        hs,
+    ));
+
+    let pfx = "model.layers.";
+    for l in 0..cfg.num_layers() {
+        let p = format!("blk.{l}");
+        put_kept(
+            &mut wr,
+            &format!("{p}.norm.weight"),
+            DType::F32,
+            &[hs as u64],
+            synth_f32_bytes(hs, 100 + l as u64),
+        );
+        if cfg.region(l) != Dory2Region::Input {
+            let rows = if cfg.region(l) == Dory2Region::Recurrent {
+                cond_rows
+            } else {
+                cfg.max_loops
+            };
+            put_kept(
+                &mut wr,
+                &format!("{p}.loop_gamma"),
+                DType::F32,
+                &[rows as u64, hs as u64],
+                synth_f32_bytes(rows * hs, 110 + l as u64),
+            );
+            put_kept(
+                &mut wr,
+                &format!("{p}.loop_beta"),
+                DType::F32,
+                &[rows as u64, hs as u64],
+                synth_f32_bytes(rows * hs, 120 + l as u64),
+            );
+            put_kept(
+                &mut wr,
+                &format!("{p}.loop_gate"),
+                DType::F32,
+                &[rows as u64, hs as u64],
+                synth_f32_bytes(rows * hs, 130 + l as u64),
+            );
+            put_kept(
+                &mut wr,
+                &format!("{p}.loop_adapter_gate"),
+                DType::F32,
+                &[rows as u64, rank as u64],
+                synth_f32_bytes(rows * rank, 140 + l as u64),
+            );
+            let dn = format!("{p}.loop_down.weight");
+            let up = format!("{p}.loop_up.weight");
+            wr.add_tensor(&dn, DType::Q4G32, &[rank as u64, hs as u64], &synth_q4_soa_bytes(rank, hs, 150 + l as u64)).unwrap();
+            wr.add_tensor(&up, DType::Q4G32, &[hs as u64, rank as u64], &synth_q4_soa_bytes(hs, rank, 160 + l as u64)).unwrap();
+            expected_fitq.push((dn, format!("{pfx}{l}.loop_conditioning.down_proj.weight"), rank, hs));
+            expected_fitq.push((up, format!("{pfx}{l}.loop_conditioning.up_proj.weight"), hs, rank));
+        }
+        match cfg.layer_kinds[l] {
+            Dory2LayerKind::Gdp => {
+                put_kept(
+                    &mut wr,
+                    &format!("{p}.gdp_conv.weight"),
+                    DType::F32,
+                    &[conv_ch as u64, cfg.conv_kernel as u64],
+                    synth_f32_bytes(conv_ch * cfg.conv_kernel, 200 + l as u64),
+                );
+                put_kept(
+                    &mut wr,
+                    &format!("{p}.gdp_a_log"),
+                    DType::F32,
+                    &[cfg.gdp_value_heads as u64],
+                    synth_f32_bytes(cfg.gdp_value_heads, 210 + l as u64),
+                );
+                put_kept(
+                    &mut wr,
+                    &format!("{p}.gdp_dt_bias"),
+                    DType::F32,
+                    &[cfg.gdp_value_heads as u64],
+                    synth_f32_bytes(cfg.gdp_value_heads, 220 + l as u64),
+                );
+                put_kept(
+                    &mut wr,
+                    &format!("{p}.gdp_norm.weight"),
+                    DType::F32,
+                    &[vd as u64],
+                    synth_f32_bytes(vd, 230 + l as u64),
+                );
+                assert!(gdp_in_rows.is_multiple_of(16));
+                let gi = format!("{p}.gdp_in.weight");
+                wr.add_tensor(&gi, DType::Q4G32, &[gdp_in_rows as u64, hs as u64], &synth_q4_soa_bytes(gdp_in_rows, hs, 240 + l as u64)).unwrap();
+                let hf_gi = if l == 0 {
+                    format!("{pfx}{l}.mixer.gdp_in.weight")
+                } else {
+                    format!("{pfx}{l}.mixer.in_proj.weight")
+                };
+                expected_fitq.push((gi, hf_gi, gdp_in_rows, hs));
+                let go = format!("{p}.gdp_out.weight");
+                wr.add_tensor(&go, DType::Q4G32, &[hs as u64, vd as u64], &synth_q4_soa_bytes(hs, vd, 250 + l as u64)).unwrap();
+                expected_fitq.push((go, format!("{pfx}{l}.mixer.out_proj.weight"), hs, vd));
+            }
+            Dory2LayerKind::Attention => {
+                for (suf, hf_s, r, c, sd) in [
+                    ("attn_q.weight", "mixer.q_proj.weight", q_dim, hs, 300),
+                    ("attn_k.weight", "mixer.k_proj.weight", kv_dim, hs, 310),
+                    ("attn_v.weight", "mixer.v_proj.weight", kv_dim, hs, 320),
+                    ("attn_output.weight", "mixer.o_proj.weight", hs, q_dim, 330),
+                ] {
+                    let an = format!("{p}.{suf}");
+                    wr.add_tensor(&an, DType::Q4G32, &[r as u64, c as u64], &synth_q4_soa_bytes(r, c, sd + l as u64)).unwrap();
+                    expected_fitq.push((an, format!("{pfx}{l}.{hf_s}"), r, c));
+                }
+            }
+            Dory2LayerKind::Mlp => {
+                for (suf, hf_s, r, c, sd) in [
+                    ("ffn_up.weight", "mixer.up_proj.weight", inter, hs, 400),
+                    ("ffn_down.weight", "mixer.down_proj.weight", hs, inter, 410),
+                ] {
+                    let an = format!("{p}.{suf}");
+                    wr.add_tensor(&an, DType::Q4G32, &[r as u64, c as u64], &synth_q4_soa_bytes(r, c, sd + l as u64)).unwrap();
+                    expected_fitq.push((an, format!("{pfx}{l}.{hf_s}"), r, c));
+                }
+            }
+        }
+    }
+    wr.finish().unwrap();
+
+    let code_cycle: [(&str, usize, usize); 4] = [
+        ("fq2p5", 64, 16),
+        ("fq4", 32, 1),
+        ("plain8", 1, 1),
+        ("fq3", 64, 32),
+    ];
+    let mut specs = Vec::new();
+    for (idx, (_, hname, rows, cols)) in expected_fitq.iter().enumerate() {
+        let (cname, ri, ro) = code_cycle[idx % code_cycle.len()];
+        specs.push(SynthFitqSpec {
+            hf_name: hname,
+            rows: *rows,
+            cols: *cols,
+            code_name: cname,
+            rot_in: if ri <= *cols && cols.is_multiple_of(ri) { ri } else { 1 },
+            rot_out: if ro <= *rows && rows.is_multiple_of(ro) { ro } else { 1 },
+        });
+    }
+    let packed_records = write_synth_fitq_ckpt_with_prefix(&fitq_dir, pfx, &specs, 0xD021_0002);
+
+    let rep = pack_dense_fitq_from_base(&base_path, &fitq_dir, &out_path, false, false, true).unwrap();
+    assert_eq!(rep.fitq_tensors, expected_fitq.len());
+    assert_eq!(rep.kept_tensors, kept_bytes.len());
+    assert!(
+        rep.unmatched_records.iter().all(|n| n.starts_with("L0.in.")),
+        "unexpected unmatched records: {:?}",
+        rep.unmatched_records
+    );
+
+    let af = AegonFile::open(&out_path).unwrap();
+    let ws = crate::weights::WeightSource::open(&out_path).unwrap();
+    for (aname, hname, rows, cols) in &expected_fitq {
+        let (e, raw) = af.tensor(aname).unwrap();
+        assert_eq!(e.dtype, DType::Fitq, "{aname}");
+        assert_eq!(e.ndim, 2, "{aname}");
+        assert_eq!(e.flags, 0, "{aname}");
+        assert_eq!(&e.shape[..2], &[*rows as u64, *cols as u64], "{aname}");
+        assert_eq!(raw, packed_records[hname].as_slice(), "{aname}");
+        assert_eq!(ws.fitq_matrix_size_bytes(aname).unwrap(), raw.len());
+        let (bytes, hdr) = ws.fitq_matrix_bytes(aname).unwrap();
+        assert_eq!(hdr.rows as usize, *rows);
+        assert_eq!(hdr.cols as usize, *cols);
+        let x: Vec<f32> = (0..*cols).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let mut y_mv = vec![0.0f32; *rows];
+        matvec_fitq_matrix_f32(bytes, &x, &mut y_mv).unwrap();
+        assert!(y_mv.iter().all(|v| v.is_finite()));
+    }
+    for (kname, kbytes) in &kept_bytes {
+        let (e, raw) = af.tensor(kname).unwrap();
+        assert_ne!(e.dtype, DType::Fitq, "{kname} must stay intact");
+        assert_eq!(raw, kbytes.as_slice(), "{kname} bytes altered");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -14,9 +14,9 @@ use crate::ops::{
     ActMulPush, AttnQ8Push, QkNormRopeQ8Push, RmsNormFusePush, RmsNormPush, SlabBuilder,
 };
 use crate::vk::{
-    MatSlice, MixedLmHeadChunk, VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkHostBuf,
+    MatKind, MatSlice, MixedLmHeadChunk, VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkHostBuf,
     build_lm_head_chunks_auto, packed_f32_bytes_u64, packed_matrix_bytes_u64, push_matrix_auto,
-    vk_device_shares_system_ram,
+    push_matrix_auto_allow_fitq, vk_device_shares_system_ram,
 };
 
 const LAYERS_PER_SLAB: usize = 2;
@@ -52,7 +52,13 @@ struct VkGemma4Layer {
 
 fn gemma4_layer_macs(cfg: &Gemma4Config, layer: &VkGemma4Layer, l: usize, b: usize, pos0: usize) -> u64 {
     let b64 = b as u64;
-    let mat = |m: &MatSlice| (m.rows as u64).saturating_mul(m.cols as u64).saturating_mul(b64);
+    let mat = |m: &MatSlice| {
+        let mult = if m.kind == MatKind::Fitq { 4u64 } else { 1u64 };
+        (m.rows as u64)
+            .saturating_mul(m.cols as u64)
+            .saturating_mul(b64)
+            .saturating_mul(mult)
+    };
     let n_heads = cfg.num_attention_heads as u64;
     let hd = cfg.layer_head_dim(l) as u64;
     let eff_seq = if layer.is_sliding {
@@ -246,26 +252,46 @@ impl Gemma4VulkanModel {
                     0
                 };
 
-                let q = push_matrix_auto(&mut sb, &weights, &format!("{p}.q"))?;
-                let k = if !shared { Some(push_matrix_auto(&mut sb, &weights, &format!("{p}.k"))?) } else { None };
-                let v = if !shared { Some(push_matrix_auto(&mut sb, &weights, &format!("{p}.v"))?) } else { None };
+                let q = push_matrix_auto_allow_fitq(&mut sb, &weights, &format!("{p}.q"))?;
+                let k = if !shared {
+                    Some(push_matrix_auto_allow_fitq(&mut sb, &weights, &format!("{p}.k"))?)
+                } else {
+                    None
+                };
+                let v = if !shared {
+                    Some(push_matrix_auto_allow_fitq(&mut sb, &weights, &format!("{p}.v"))?)
+                } else {
+                    None
+                };
+                let mut qkv_had = (q.kind != MatKind::Fitq).then_some(q.had_log2);
                 if let Some(km) = &k
-                    && km.had_log2 != q.had_log2
+                    && km.kind != MatKind::Fitq
                 {
-                    return Err(format!("mismatched had_log2 between {p}.q and {p}.k"));
+                    if let Some(h) = qkv_had {
+                        if km.had_log2 != h {
+                            return Err(format!("mismatched had_log2 between {p}.q and {p}.k"));
+                        }
+                    } else {
+                        qkv_had = Some(km.had_log2);
+                    }
                 }
                 if let Some(vm) = &v
-                    && vm.had_log2 != q.had_log2
+                    && vm.kind != MatKind::Fitq
+                    && let Some(h) = qkv_had
+                    && vm.had_log2 != h
                 {
-                    return Err(format!("mismatched had_log2 between {p}.q and {p}.v"));
+                    return Err(format!("mismatched had_log2 between {p}.q/{p}.k and {p}.v"));
                 }
-                let o = push_matrix_auto(&mut sb, &weights, &format!("{p}.o"))?;
-                let gate = push_matrix_auto(&mut sb, &weights, &format!("{p}.gate"))?;
-                let up = push_matrix_auto(&mut sb, &weights, &format!("{p}.up"))?;
-                if up.had_log2 != gate.had_log2 {
+                let o = push_matrix_auto_allow_fitq(&mut sb, &weights, &format!("{p}.o"))?;
+                let gate = push_matrix_auto_allow_fitq(&mut sb, &weights, &format!("{p}.gate"))?;
+                let up = push_matrix_auto_allow_fitq(&mut sb, &weights, &format!("{p}.up"))?;
+                if gate.kind != MatKind::Fitq
+                    && up.kind != MatKind::Fitq
+                    && up.had_log2 != gate.had_log2
+                {
                     return Err(format!("mismatched had_log2 between {p}.gate and {p}.up"));
                 }
-                let down = push_matrix_auto(&mut sb, &weights, &format!("{p}.down"))?;
+                let down = push_matrix_auto_allow_fitq(&mut sb, &weights, &format!("{p}.down"))?;
                 let (ple_gate, ple_proj) = if cfg.hidden_size_per_layer_input > 0 {
                     (
                         Some(push_matrix_auto(&mut sb, &weights, &format!("{p}.ple_gate"))?),
@@ -989,19 +1015,42 @@ impl Gemma4VulkanSession {
             let q_dim = n_heads * hd;
             let kv_stride = n_kv * hd;
 
-            let qkv_x = if layer.q.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, layer.q.had_log2)?;
+            let qkv_had = [&layer.q]
+                .into_iter()
+                .chain(layer.k.as_ref())
+                .chain(layer.v.as_ref())
+                .find(|m| m.kind != MatKind::Fitq)
+                .map(|m| m.had_log2)
+                .unwrap_or(0);
+            let (qkv_x, mut qkv_rot_dirty) = if qkv_had > 0 {
+                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, qkv_had)?;
                 vk.barrier();
-                self.off_rot
+                (self.off_rot, true)
             } else {
-                self.off_norm
+                (self.off_norm, false)
             };
-            vk.dispatch_mat_verify(slab, &layer.q, None, &self.act_buf, &self.act_buf, qkv_x / 4, self.off_q_in, b_u, q_dim, 1.0, 0, 0)?;
-            if !layer.shared {
-                let km = layer.k.as_ref().unwrap();
-                let vm = layer.v.as_ref().unwrap();
-                vk.dispatch_mat_verify(slab, km, None, &self.act_buf, &self.act_buf, qkv_x / 4, self.off_k, b_u, kv_stride, 1.0, 0, 0)?;
-                vk.dispatch_mat_verify(slab, vm, None, &self.act_buf, &self.act_buf, qkv_x / 4, self.off_v, b_u, kv_stride, 1.0, 0, 0)?;
+            let qkv_list = [
+                (&layer.q, self.off_q_in, q_dim),
+                (layer.k.as_ref().unwrap_or(&layer.q), self.off_k, kv_stride),
+                (layer.v.as_ref().unwrap_or(&layer.q), self.off_v, kv_stride),
+            ];
+            let qkv_count = if layer.shared { 1 } else { 3 };
+            for &(mat, y_off, stride) in &qkv_list[..qkv_count] {
+                if mat.kind != MatKind::Fitq {
+                    vk.dispatch_mat_verify(slab, mat, None, &self.act_buf, &self.act_buf, qkv_x / 4, y_off, b_u, stride, 1.0, 0, 0)?;
+                }
+            }
+            for &(mat, y_off, stride) in &qkv_list[..qkv_count] {
+                if mat.kind == MatKind::Fitq {
+                    if qkv_rot_dirty && mat.fitq.rot_in > 1 {
+                        vk.barrier();
+                        qkv_rot_dirty = false;
+                    }
+                    vk.dispatch_fitq_mat(slab, mat, &self.act_buf, &self.act_buf, &self.act_buf, self.off_norm, self.off_rot, y_off, b_u, stride)?;
+                    if mat.fitq.rot_in > 1 {
+                        qkv_rot_dirty = true;
+                    }
+                }
             }
             vk.barrier();
             if prof { vk.prof_mark("qkv"); }
@@ -1083,14 +1132,18 @@ impl Gemma4VulkanSession {
             vk.barrier();
             if prof { vk.prof_mark("attn"); }
 
-            let o_x = if layer.o.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_attn_out, self.off_rot, b_u * layer.o.cols, layer.o.had_log2)?;
-                vk.barrier();
-                self.off_rot
+            if layer.o.kind == MatKind::Fitq {
+                vk.dispatch_fitq_mat(slab, &layer.o, &self.act_buf, &self.act_buf, &self.act_buf, self.off_attn_out, self.off_rot, self.off_o, b_u, hs_u)?;
             } else {
-                self.off_attn_out
-            };
-            vk.dispatch_mat_verify(slab, &layer.o, None, &self.act_buf, &self.act_buf, o_x / 4, self.off_o, b_u, hs_u, 1.0, 0, 0)?;
+                let o_x = if layer.o.had_log2 > 0 {
+                    vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_attn_out, self.off_rot, b_u * layer.o.cols, layer.o.had_log2)?;
+                    vk.barrier();
+                    self.off_rot
+                } else {
+                    self.off_attn_out
+                };
+                vk.dispatch_mat_verify(slab, &layer.o, None, &self.act_buf, &self.act_buf, o_x / 4, self.off_o, b_u, hs_u, 1.0, 0, 0)?;
+            }
             vk.barrier();
             if prof { vk.prof_mark("o_proj"); }
             vk.dispatch(
@@ -1112,36 +1165,81 @@ impl Gemma4VulkanSession {
             vk.barrier();
             if prof { vk.prof_mark("norm"); }
 
-            let mlp_x = if layer.gate.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, layer.gate.had_log2)?;
+            if layer.gate.kind == MatKind::Fitq || layer.up.kind == MatKind::Fitq {
+                let gu_had = [&layer.gate, &layer.up]
+                    .into_iter()
+                    .find(|m| m.kind != MatKind::Fitq)
+                    .map(|m| m.had_log2)
+                    .unwrap_or(0);
+                let (mlp_x, mut gu_rot_dirty) = if gu_had > 0 {
+                    vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, gu_had)?;
+                    vk.barrier();
+                    (self.off_rot, true)
+                } else {
+                    (self.off_norm, false)
+                };
+                let gu_list = [(&layer.gate, self.off_mlp_act), (&layer.up, self.off_mlp_up)];
+                for &(mat, y_off) in &gu_list {
+                    if mat.kind != MatKind::Fitq {
+                        vk.dispatch_mat_verify(slab, mat, None, &self.act_buf, &self.act_buf, mlp_x / 4, y_off, b_u, mat.rows, 1.0, 0, 0)?;
+                    }
+                }
+                for &(mat, y_off) in &gu_list {
+                    if mat.kind == MatKind::Fitq {
+                        if gu_rot_dirty && mat.fitq.rot_in > 1 {
+                            vk.barrier();
+                            gu_rot_dirty = false;
+                        }
+                        vk.dispatch_fitq_mat(slab, mat, &self.act_buf, &self.act_buf, &self.act_buf, self.off_norm, self.off_rot, y_off, b_u, mat.rows)?;
+                        if mat.fitq.rot_in > 1 {
+                            gu_rot_dirty = true;
+                        }
+                    }
+                }
                 vk.barrier();
-                self.off_rot
+                let cnt = b_u * layer.gate.rows;
+                vk.dispatch(
+                    &vk.p_act_mul,
+                    &[&self.act_buf, &self.act_buf, &self.act_buf],
+                    &ActMulPush { count: cnt, a_off: self.off_mlp_act, b_off: self.off_mlp_up, d_off: self.off_mlp_act, mode: 1, alpha: 1.0, b_stride: 0 },
+                    cnt.div_ceil(64), 1, 1,
+                )?;
             } else {
-                self.off_norm
-            };
-            vk.dispatch_mat_verify_glu(
-                slab,
-                &layer.gate,
-                &layer.up,
-                &self.act_buf,
-                &self.act_buf,
-                mlp_x / 4,
-                self.off_mlp_act,
-                self.off_mlp_up,
-                b_u,
-                layer.gate.rows,
-                1,
-            )?;
+                let mlp_x = if layer.gate.had_log2 > 0 {
+                    vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, layer.gate.had_log2)?;
+                    vk.barrier();
+                    self.off_rot
+                } else {
+                    self.off_norm
+                };
+                vk.dispatch_mat_verify_glu(
+                    slab,
+                    &layer.gate,
+                    &layer.up,
+                    &self.act_buf,
+                    &self.act_buf,
+                    mlp_x / 4,
+                    self.off_mlp_act,
+                    self.off_mlp_up,
+                    b_u,
+                    layer.gate.rows,
+                    1,
+                )?;
+            }
             vk.barrier();
             if prof { vk.prof_mark("ffn_gu"); }
-            let down_x = if layer.down.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, b_u * layer.down.cols, layer.down.had_log2)?;
-                vk.barrier();
-                self.off_rot
+            if layer.down.kind == MatKind::Fitq {
+                vk.dispatch_fitq_mat(slab, &layer.down, &self.act_buf, &self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, self.off_o, b_u, hs_u)?;
             } else {
-                self.off_mlp_act
-            };
-            vk.dispatch_mat_verify(slab, &layer.down, None, &self.act_buf, &self.act_buf, down_x / 4, self.off_o, b_u, hs_u, 1.0, 0, 0)?;
+                let down_x = if layer.down.had_log2 > 0 {
+                    vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, b_u * layer.down.cols, layer.down.had_log2)?;
+                    vk.barrier();
+                    self.off_rot
+                } else {
+                    self.off_mlp_act
+                };
+                vk.dispatch_mat_verify(slab, &layer.down, None, &self.act_buf, &self.act_buf, down_x / 4, self.off_o, b_u, hs_u, 1.0, 0, 0)?;
+            }
             vk.barrier();
             if prof { vk.prof_mark("ffn_down"); }
 
@@ -1638,10 +1736,35 @@ impl Gemma4VulkanSession {
 
                     let km = layer.k.as_ref().unwrap();
                     let vm = layer.v.as_ref().unwrap();
-                    let qkv_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, layer.q.had_log2, &[&layer.q, km, vm])?;
-                    vk.dispatch_mat_gemm(slab, &layer.q, None, &batch_act, &batch_q, &batch_m, &batch_act, qkv_x, b_q_in, b_u, q_dim)?;
-                    vk.dispatch_mat_gemm(slab, km, None, &batch_act, &batch_q, &batch_m, &batch_act, qkv_x, b_k, b_u, kv_stride)?;
-                    vk.dispatch_mat_gemm(slab, vm, None, &batch_act, &batch_q, &batch_m, &batch_act, qkv_x, b_v, b_u, kv_stride)?;
+                    let qkv_list = [(&layer.q, b_q_in, q_dim), (km, b_k, kv_stride), (vm, b_v, kv_stride)];
+                    let qkv_non_fitq: Vec<&MatSlice> = qkv_list
+                        .iter()
+                        .filter(|(mat, _, _)| mat.kind != MatKind::Fitq)
+                        .map(|(mat, _, _)| *mat)
+                        .collect();
+                    let (qkv_x, mut qkv_rot_dirty) = if !qkv_non_fitq.is_empty() {
+                        let x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, qkv_non_fitq[0].had_log2, &qkv_non_fitq)?;
+                        (x, x == b_rot)
+                    } else {
+                        (b_norm, false)
+                    };
+                    for &(mat, y_off, stride) in &qkv_list {
+                        if mat.kind != MatKind::Fitq {
+                            vk.dispatch_mat_gemm(slab, mat, None, &batch_act, &batch_q, &batch_m, &batch_act, qkv_x, y_off, b_u, stride)?;
+                        }
+                    }
+                    for &(mat, y_off, stride) in &qkv_list {
+                        if mat.kind == MatKind::Fitq {
+                            if qkv_rot_dirty && mat.fitq.rot_in > 1 {
+                                vk.barrier();
+                                qkv_rot_dirty = false;
+                            }
+                            vk.dispatch_fitq_mat(slab, mat, &batch_act, &batch_act, &batch_act, b_norm, b_rot, y_off, b_u, stride)?;
+                            if mat.fitq.rot_in > 1 {
+                                qkv_rot_dirty = true;
+                            }
+                        }
+                    }
                     vk.barrier();
 
                     let (rope_angles, rope_theta) = if layer.is_sliding {
@@ -1696,8 +1819,12 @@ impl Gemma4VulkanSession {
                     )?;
                     vk.barrier();
 
-                    let o_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_attn, b_rot, layer.o.cols, b_u, layer.o.had_log2, &[&layer.o])?;
-                    vk.dispatch_mat_gemm(slab, &layer.o, None, &batch_act, &batch_q, &batch_m, &batch_act, o_x, b_o, b_u, hs_u)?;
+                    if layer.o.kind == MatKind::Fitq {
+                        vk.dispatch_fitq_mat(slab, &layer.o, &batch_act, &batch_act, &batch_act, b_attn, b_rot, b_o, b_u, hs_u)?;
+                    } else {
+                        let o_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_attn, b_rot, layer.o.cols, b_u, layer.o.had_log2, &[&layer.o])?;
+                        vk.dispatch_mat_gemm(slab, &layer.o, None, &batch_act, &batch_q, &batch_m, &batch_act, o_x, b_o, b_u, hs_u)?;
+                    }
                     vk.barrier();
                     vk.dispatch(
                         &vk.p_rmsnorm_fuse,
@@ -1717,9 +1844,35 @@ impl Gemma4VulkanSession {
                     )?;
                     vk.barrier();
 
-                    let mlp_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, layer.gate.had_log2, &[&layer.gate, &layer.up])?;
-                    vk.dispatch_mat_gemm(slab, &layer.gate, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, b_gate, b_u, inter_u)?;
-                    vk.dispatch_mat_gemm(slab, &layer.up, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, b_up, b_u, inter_u)?;
+                    let gu_list = [(&layer.gate, b_gate), (&layer.up, b_up)];
+                    let gu_non_fitq: Vec<&MatSlice> = gu_list
+                        .iter()
+                        .filter(|(mat, _)| mat.kind != MatKind::Fitq)
+                        .map(|(mat, _)| *mat)
+                        .collect();
+                    let (mlp_x, mut gu_rot_dirty) = if !gu_non_fitq.is_empty() {
+                        let x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, gu_non_fitq[0].had_log2, &gu_non_fitq)?;
+                        (x, x == b_rot)
+                    } else {
+                        (b_norm, false)
+                    };
+                    for &(mat, y_off) in &gu_list {
+                        if mat.kind != MatKind::Fitq {
+                            vk.dispatch_mat_gemm(slab, mat, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, y_off, b_u, inter_u)?;
+                        }
+                    }
+                    for &(mat, y_off) in &gu_list {
+                        if mat.kind == MatKind::Fitq {
+                            if gu_rot_dirty && mat.fitq.rot_in > 1 {
+                                vk.barrier();
+                                gu_rot_dirty = false;
+                            }
+                            vk.dispatch_fitq_mat(slab, mat, &batch_act, &batch_act, &batch_act, b_norm, b_rot, y_off, b_u, inter_u)?;
+                            if mat.fitq.rot_in > 1 {
+                                gu_rot_dirty = true;
+                            }
+                        }
+                    }
                     vk.barrier();
                     vk.dispatch(
                         &vk.p_act_mul,
@@ -1728,8 +1881,12 @@ impl Gemma4VulkanSession {
                         tot_inter.div_ceil(64), 1, 1,
                     )?;
                     vk.barrier();
-                    let down_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_act, b_rot, inter_u, b_u, layer.down.had_log2, &[&layer.down])?;
-                    vk.dispatch_mat_gemm(slab, &layer.down, None, &batch_act, &batch_q, &batch_m, &batch_act, down_x, b_o, b_u, hs_u)?;
+                    if layer.down.kind == MatKind::Fitq {
+                        vk.dispatch_fitq_mat(slab, &layer.down, &batch_act, &batch_act, &batch_act, b_act, b_rot, b_o, b_u, hs_u)?;
+                    } else {
+                        let down_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_act, b_rot, inter_u, b_u, layer.down.had_log2, &[&layer.down])?;
+                        vk.dispatch_mat_gemm(slab, &layer.down, None, &batch_act, &batch_q, &batch_m, &batch_act, down_x, b_o, b_u, hs_u)?;
+                    }
                     vk.barrier();
 
                     let (next_w2_slab, next_w2_off) = if l + 1 < first_shared {
@@ -2473,5 +2630,88 @@ impl Drop for Gemma4VulkanSession {
         if let Some(b) = self.verify_io_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.mtp_kv_staging.take() { vk.free_host_buffer(b); }
         if let Some(b) = self.handoff_staging.take() { vk.free_host_buffer(b); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_gemma4_cfg(hs: usize, inter: usize, n_heads: usize, n_kv: usize, hd: usize, ple_dim: usize) -> Gemma4Config {
+        Gemma4Config {
+            vocab_size: 1024,
+            hidden_size: hs,
+            intermediate_size: inter,
+            num_hidden_layers: 1,
+            num_attention_heads: n_heads,
+            num_key_value_heads: n_kv,
+            head_dim: hd,
+            global_head_dim: hd,
+            sliding_window: 128,
+            num_kv_shared_layers: 0,
+            hidden_size_per_layer_input: ple_dim,
+            vocab_size_per_layer_input: if ple_dim > 0 { 1024 } else { 0 },
+            use_double_wide_mlp: false,
+            rms_norm_eps: 1e-6,
+            rope_theta_sliding: 10_000.0,
+            rope_theta_full: 1_000_000.0,
+            partial_rotary_factor_full: 0.25,
+            final_logit_softcapping: 30.0,
+            layer_types: vec![LayerType::Full],
+            bos_token_id: 1,
+            eos_token_ids: vec![2],
+            tie_word_embeddings: true,
+        }
+    }
+
+    fn mk_gemma4_layer(kind: MatKind, ple_dim: usize) -> VkGemma4Layer {
+        let mk_mat = |rows: u32, cols: u32, k: MatKind| MatSlice {
+            rows,
+            cols,
+            kind: k,
+            ..Default::default()
+        };
+        VkGemma4Layer {
+            slab_idx: 0,
+            is_sliding: false,
+            shared: false,
+            kv_k_q8: 0,
+            kv_k_sc: 0,
+            kv_v_q8: 0,
+            kv_v_sc: 0,
+            kv_cap: 128,
+            scalar: 1.0,
+            in_norm_f32: 0,
+            post_attn_norm_f32: 0,
+            pre_ffn_norm_f32: 0,
+            post_ffn_norm_f32: 0,
+            post_ple_norm_f32: 0,
+            q_norm_f32: 0,
+            k_norm_f32: 0,
+            q: mk_mat(512, 256, kind),
+            k: Some(mk_mat(128, 256, kind)),
+            v: Some(mk_mat(128, 256, kind)),
+            o: mk_mat(256, 512, kind),
+            gate: mk_mat(1024, 256, kind),
+            up: mk_mat(1024, 256, kind),
+            down: mk_mat(256, 1024, kind),
+            ple_gate: (ple_dim > 0).then(|| mk_mat(ple_dim as u32, 256, MatKind::Q4G32)),
+            ple_proj: (ple_dim > 0).then(|| mk_mat(256, ple_dim as u32, MatKind::Q4G32)),
+        }
+    }
+
+    #[test]
+    fn gemma4_layer_macs_weights_fitq_4x() {
+        let ple_dim = 64usize;
+        let cfg = mk_gemma4_cfg(256, 1024, 8, 2, 64, ple_dim);
+        let q4_layer = mk_gemma4_layer(MatKind::Q4G32, ple_dim);
+        let fitq_layer = mk_gemma4_layer(MatKind::Fitq, ple_dim);
+        let b = 64usize;
+        let pos0 = 16usize;
+        let attn_macs = 2u64 * (b as u64) * 8 * ((pos0 + b) as u64) * 64;
+        let ple_macs = (ple_dim * 256 + 256 * ple_dim) as u64 * b as u64;
+        let main_mat_macs = (512 * 256 + 128 * 256 + 128 * 256 + 256 * 512 + 1024 * 256 + 1024 * 256 + 256 * 1024) as u64 * b as u64;
+        assert_eq!(gemma4_layer_macs(&cfg, &q4_layer, 0, b, pos0), main_mat_macs + ple_macs + attn_macs);
+        assert_eq!(gemma4_layer_macs(&cfg, &fitq_layer, 0, b, pos0), 4 * main_mat_macs + ple_macs + attn_macs);
     }
 }
