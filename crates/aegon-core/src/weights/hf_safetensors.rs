@@ -169,23 +169,6 @@ pub struct HfSafetensorsSource {
     pub(super) total_st_tensors: usize,
 }
 
-fn ssm_v_head_perm(n_k: usize, n_v: usize) -> Result<Option<Vec<usize>>, String> {
-    if n_k == 0 || n_v == 0 || !n_v.is_multiple_of(n_k) {
-        return Err(format!("invalid SSM head counts n_k={n_k}, n_v={n_v}"));
-    }
-    if n_v == n_k {
-        return Ok(None);
-    }
-    let ratio = n_v / n_k;
-    let mut perm = Vec::with_capacity(n_v);
-    for sub in 0..ratio {
-        for k in 0..n_k {
-            perm.push(k * ratio + sub);
-        }
-    }
-    Ok(Some(perm))
-}
-
 fn parse_mmap_safetensors_header(
     mmap: &MmapFile,
     shard_idx: usize,
@@ -482,7 +465,7 @@ impl HfSafetensorsSource {
                 let qkv_dim = cfg.ssm_qkv_dim();
                 let qk_rows = 2 * cfg.ssm_num_k_heads * cfg.ssm_state_size;
                 let v_head_dim = cfg.ssm_v_head_dim();
-                let v_perm = ssm_v_head_perm(cfg.ssm_num_k_heads, cfg.ssm_num_v_heads)?;
+                let v_perm = crate::config::ssm_v_head_perm(cfg.ssm_num_k_heads, cfg.ssm_num_v_heads)?;
 
                 let emb_name = format!("{lm_pfx}.embed_tokens.weight");
                 let emb = take_st(&emb_name, &st_tensors, &mut consumed)?;
@@ -829,7 +812,7 @@ impl HfSafetensorsSource {
                 let qkv_dim = cfg.ssm_qkv_dim();
                 let qk_rows = 2 * cfg.ssm_num_k_heads * cfg.ssm_state_size;
                 let v_head_dim = cfg.ssm_v_head_dim();
-                let v_perm = ssm_v_head_perm(cfg.ssm_num_k_heads, cfg.ssm_num_v_heads)?;
+                let v_perm = crate::config::ssm_v_head_perm(cfg.ssm_num_k_heads, cfg.ssm_num_v_heads)?;
                 let moe_inter = cfg.moe_intermediate_size;
                 let sh_inter = cfg.shared_expert_intermediate_size;
 

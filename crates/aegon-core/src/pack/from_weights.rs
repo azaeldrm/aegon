@@ -1,24 +1,5 @@
 use super::*;
 
-fn qwen35_ssm_v_head_perm(n_k: usize, n_v: usize) -> Result<Option<Vec<usize>>, PackError> {
-    if n_k == 0 || n_v == 0 || !n_v.is_multiple_of(n_k) {
-        return Err(PackError::Format(format!(
-            "invalid SSM head counts n_k={n_k}, n_v={n_v}"
-        )));
-    }
-    if n_v == n_k {
-        return Ok(None);
-    }
-    let ratio = n_v / n_k;
-    let mut perm = Vec::with_capacity(n_v);
-    for sub in 0..ratio {
-        for k in 0..n_k {
-            perm.push(k * ratio + sub);
-        }
-    }
-    Ok(Some(perm))
-}
-
 fn load_hinv_chol_head_permuted(
     th: &TrunkHessDir,
     path: &Path,
@@ -422,7 +403,8 @@ pub(super) fn pack_from_weight_source(
                 None
             };
             let ssm_v_perm: Option<Vec<usize>> = if trunk_hess.is_some() && has_linear {
-                qwen35_ssm_v_head_perm(cfg.ssm_num_k_heads, cfg.ssm_num_v_heads)?
+                crate::config::ssm_v_head_perm(cfg.ssm_num_k_heads, cfg.ssm_num_v_heads)
+                    .map_err(PackError::Format)?
             } else {
                 None
             };

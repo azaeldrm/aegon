@@ -1,9 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::format::{AegonFile, AegonWriter, DType, MmapFile};
+use crate::config::{DenseLayerKind, Qwen35Config, Qwen4MoeConfig, ssm_v_head_perm};
+use crate::format::{AegonFile, AegonWriter, ArchId, DType, MmapFile};
 use crate::json::{JsonValue, parse_json};
 use crate::quant::f16_to_f32;
 
@@ -3752,11 +3754,196 @@ pub fn dequantize_fitq_matrix_f32(rec: &[u8]) -> Result<Vec<f32>, String> {
     )
 }
 
-pub fn pack_fitq_matrix_from_record(
+fn validate_perm(perm: &[usize]) -> Result<(), String> {
+    if perm.is_empty() {
+        return Err("FITQ permutation must not be empty".to_string());
+    }
+    let mut seen = vec![false; perm.len()];
+    for &src in perm {
+        if src >= perm.len() {
+            return Err(format!(
+                "FITQ permutation index {src} out of range for len {}",
+                perm.len()
+            ));
+        }
+        if seen[src] {
+            return Err(format!("FITQ permutation contains duplicate index {src}"));
+        }
+        seen[src] = true;
+    }
+    Ok(())
+}
+
+fn permute_sign_bits(
+    words: &[u32],
+    total_bits: usize,
+    prefix: usize,
+    block: usize,
+    perm: &[usize],
+) -> Result<Vec<u32>, String> {
+    let end = perm
+        .len()
+        .checked_mul(block)
+        .and_then(|v| prefix.checked_add(v))
+        .ok_or_else(|| "FITQ sign permutation size overflow".to_string())?;
+    if end != total_bits {
+        return Err(format!(
+            "FITQ sign permutation span {end} != total_bits {total_bits}"
+        ));
+    }
+    let need_words = total_bits.div_ceil(32);
+    if words.len() != need_words {
+        return Err(format!(
+            "FITQ sign words len {} != expected {need_words}",
+            words.len()
+        ));
+    }
+    let mut out = words.to_vec();
+    for (dst_h, &src_h) in perm.iter().enumerate() {
+        let s0 = prefix + src_h * block;
+        let d0 = prefix + dst_h * block;
+        for i in 0..block {
+            let s_bit = s0 + i;
+            let d_bit = d0 + i;
+            let val = (words[s_bit >> 5] >> (s_bit & 31)) & 1;
+            let mask = 1u32 << (d_bit & 31);
+            if val != 0 {
+                out[d_bit >> 5] |= mask;
+            } else {
+                out[d_bit >> 5] &= !mask;
+            }
+        }
+    }
+    Ok(out)
+}
+
+enum MatrixPerm<'a> {
+    Rows {
+        prefix_rows: usize,
+        block_rows: usize,
+        perm: &'a [usize],
+    },
+    Cols {
+        block_cols: usize,
+        perm: &'a [usize],
+    },
+}
+
+struct DeltaNetVPermPlan {
+    qk_rows: usize,
+    v_head_dim: usize,
+    perm: Vec<usize>,
+    deltanet_layers: Vec<bool>,
+    fused_qkv_gate: bool,
+}
+
+impl DeltaNetVPermPlan {
+    fn build(
+        ssm_num_k_heads: usize,
+        ssm_num_v_heads: usize,
+        ssm_state_size: usize,
+        ssm_inner_size: usize,
+        deltanet_layers: Vec<bool>,
+        fused_qkv_gate: bool,
+    ) -> Result<Option<Self>, String> {
+        if !deltanet_layers.iter().any(|&d| d) {
+            return Ok(None);
+        }
+        let Some(perm) = ssm_v_head_perm(ssm_num_k_heads, ssm_num_v_heads)? else {
+            return Ok(None);
+        };
+        let qk_rows = 2usize
+            .checked_mul(ssm_num_k_heads)
+            .and_then(|v| v.checked_mul(ssm_state_size))
+            .ok_or_else(|| "DeltaNet qk_rows overflow".to_string())?;
+        if !ssm_inner_size.is_multiple_of(ssm_num_v_heads) {
+            return Err(format!(
+                "DeltaNet ssm_inner_size={ssm_inner_size} not divisible by ssm_num_v_heads={ssm_num_v_heads}"
+            ));
+        }
+        let v_head_dim = ssm_inner_size / ssm_num_v_heads;
+        if v_head_dim == 0 {
+            return Err("DeltaNet v_head_dim must be > 0".to_string());
+        }
+        Ok(Some(Self {
+            qk_rows,
+            v_head_dim,
+            perm,
+            deltanet_layers,
+            fused_qkv_gate,
+        }))
+    }
+
+    fn from_base(arch_id: ArchId, config_bytes: &[u8]) -> Result<Option<Self>, String> {
+        match arch_id {
+            ArchId::QwenDense => {
+                let cfg = Qwen35Config::from_json_bytes(config_bytes)?;
+                let deltanet_layers: Vec<bool> = (0..cfg.num_hidden_layers)
+                    .map(|l| cfg.layer_kind(l) == DenseLayerKind::DeltaNet)
+                    .collect();
+                Self::build(
+                    cfg.ssm_num_k_heads,
+                    cfg.ssm_num_v_heads,
+                    cfg.ssm_state_size,
+                    cfg.ssm_inner_size,
+                    deltanet_layers,
+                    false,
+                )
+            }
+            ArchId::QwenMoE => {
+                let cfg = Qwen4MoeConfig::from_json_bytes(config_bytes)?;
+                let deltanet_layers: Vec<bool> = (0..cfg.num_hidden_layers)
+                    .map(|l| cfg.is_recurrent(l))
+                    .collect();
+                Self::build(
+                    cfg.ssm_num_k_heads,
+                    cfg.ssm_num_v_heads,
+                    cfg.ssm_state_size,
+                    cfg.ssm_inner_size,
+                    deltanet_layers,
+                    true,
+                )
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn perm_for_tensor(&self, aegon_name: &str) -> Option<MatrixPerm<'_>> {
+        let rest = aegon_name.strip_prefix("blk.")?;
+        let (layer_str, suffix) = rest.split_once('.')?;
+        if layer_str.is_empty() || !layer_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let layer: usize = layer_str.parse().ok()?;
+        if !self.deltanet_layers.get(layer).copied().unwrap_or(false) {
+            return None;
+        }
+        match suffix {
+            "attn_qkv.weight" if !self.fused_qkv_gate => Some(MatrixPerm::Rows {
+                prefix_rows: self.qk_rows,
+                block_rows: self.v_head_dim,
+                perm: &self.perm,
+            }),
+            "attn_gate.weight" if !self.fused_qkv_gate => Some(MatrixPerm::Rows {
+                prefix_rows: 0,
+                block_rows: self.v_head_dim,
+                perm: &self.perm,
+            }),
+            "ssm_out.weight" => Some(MatrixPerm::Cols {
+                block_cols: self.v_head_dim,
+                perm: &self.perm,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn pack_fitq_matrix_from_record_permuted(
     ckpt: &FitqCheckpoint,
     rec_name: &str,
     expected_rows: usize,
     expected_cols: usize,
+    mat_perm: Option<MatrixPerm<'_>>,
 ) -> Result<(Vec<u8>, FitqMatrixHeader), String> {
     let rec = ckpt
         .records
@@ -3766,6 +3953,15 @@ pub fn pack_fitq_matrix_from_record(
         return Err(format!(
             "FITQ '{rec_name}' shape {:?} != [{expected_rows}, {expected_cols}]",
             rec.shape
+        ));
+    }
+    if expected_rows == 0
+        || expected_cols == 0
+        || !expected_rows.is_multiple_of(16)
+        || !expected_cols.is_multiple_of(16)
+    {
+        return Err(format!(
+            "invalid FITQ matrix dims rows={expected_rows} cols={expected_cols} (must be positive multiples of 16)"
         ));
     }
     let (code_id, rot_in, rot_out, unit, s_row_key, out_signs_key, sign_in, streams_raw) =
@@ -3808,9 +4004,9 @@ pub fn pack_fitq_matrix_from_record(
             ),
             _ => return Err(format!("FITQ matrix '{rec_name}' must be packed or plain8")),
         };
-    let s_row = ckpt.read_part_f32(s_row_key)?;
+    let mut s_row = ckpt.read_part_f32(s_row_key)?;
     validate_linear_s_row(&s_row, expected_rows)?;
-    let out_signs = if rot_out > 1 {
+    let mut out_signs = if rot_out > 1 {
         let ok = out_signs_key
             .as_deref()
             .ok_or_else(|| format!("FITQ matrix '{rec_name}' missing out_signs"))?;
@@ -3820,7 +4016,7 @@ pub fn pack_fitq_matrix_from_record(
     } else {
         None
     };
-    let in_signs = if rot_in > 1 {
+    let mut in_signs = if rot_in > 1 {
         let sk = sign_in
             .as_deref()
             .ok_or_else(|| format!("FITQ matrix '{rec_name}' missing sign_in"))?;
@@ -3834,17 +4030,230 @@ pub fn pack_fitq_matrix_from_record(
     } else {
         None
     };
+
+    let streams_bytes: Cow<'_, [u8]> = match mat_perm {
+        None => Cow::Borrowed(streams_raw),
+        Some(MatrixPerm::Rows {
+            prefix_rows,
+            block_rows,
+            perm,
+        }) => {
+            validate_perm(perm)?;
+            if !rot_out.is_power_of_two() || rot_out > FITQ_MAX_ROT_OUT {
+                return Err(format!(
+                    "FITQ matrix '{rec_name}': invalid rot_out={rot_out}"
+                ));
+            }
+            if block_rows == 0 {
+                return Err(format!(
+                    "FITQ matrix '{rec_name}': row permutation block_rows must be > 0"
+                ));
+            }
+            let span = perm
+                .len()
+                .checked_mul(block_rows)
+                .and_then(|v| prefix_rows.checked_add(v));
+            if span != Some(expected_rows) {
+                return Err(format!(
+                    "FITQ matrix '{rec_name}': row permutation span {span:?} != rows {expected_rows}"
+                ));
+            }
+            if !prefix_rows.is_multiple_of(rot_out) || !block_rows.is_multiple_of(rot_out) {
+                return Err(format!(
+                    "FITQ matrix '{rec_name}': row permutation prefix={prefix_rows} block={block_rows} not aligned to rot_out={rot_out}"
+                ));
+            }
+            if code_id != FITQ_PLAIN8_CODE_ID
+                && (!prefix_rows.is_multiple_of(16) || !block_rows.is_multiple_of(16))
+            {
+                return Err(format!(
+                    "FITQ matrix '{rec_name}': packed row permutation prefix={prefix_rows} block={block_rows} not aligned to 16"
+                ));
+            }
+
+            let permuted_streams = if code_id == FITQ_PLAIN8_CODE_ID {
+                let need_b = expected_rows
+                    .checked_mul(expected_cols)
+                    .ok_or_else(|| format!("FITQ matrix '{rec_name}': plain8 size overflow"))?;
+                if streams_raw.len() != need_b {
+                    return Err(format!(
+                        "FITQ matrix '{rec_name}': plain8 len {} != {need_b}",
+                        streams_raw.len()
+                    ));
+                }
+                let mut new_bytes = streams_raw.to_vec();
+                let chunk_b = block_rows * expected_cols;
+                for (dst_h, &src_h) in perm.iter().enumerate() {
+                    let s0 = (prefix_rows + src_h * block_rows) * expected_cols;
+                    let d0 = (prefix_rows + dst_h * block_rows) * expected_cols;
+                    new_bytes[d0..d0 + chunk_b].copy_from_slice(&streams_raw[s0..s0 + chunk_b]);
+                }
+                new_bytes
+            } else {
+                let spec = fitq_code_by_id(code_id)?;
+                let w_words = spec.words_per_tile;
+                let need_w = fitq_matrix_payload_words(code_id, expected_rows, expected_cols)?;
+                let raw_words = read_u32_le_vec(streams_raw)?;
+                if raw_words.len() != need_w {
+                    return Err(format!(
+                        "FITQ matrix '{rec_name}': stream word len {} != expected {need_w}",
+                        raw_words.len()
+                    ));
+                }
+                let nt_n = expected_rows / 16;
+                let nt_k = expected_cols / 16;
+                let pt = prefix_rows / 16;
+                let bt = block_rows / 16;
+                let mut new_raw = raw_words.clone();
+                for kt in 0..nt_k {
+                    for (dst_h, &src_h) in perm.iter().enumerate() {
+                        for dt in 0..bt {
+                            let st = pt + src_h * bt + dt;
+                            let d_t = pt + dst_h * bt + dt;
+                            let s_off = (kt * nt_n + st) * w_words;
+                            let d_off = (kt * nt_n + d_t) * w_words;
+                            new_raw[d_off..d_off + w_words]
+                                .copy_from_slice(&raw_words[s_off..s_off + w_words]);
+                        }
+                    }
+                }
+                let mut out_bytes = Vec::with_capacity(new_raw.len() * 4);
+                for w in &new_raw {
+                    out_bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                out_bytes
+            };
+
+            let mut new_s_row = s_row.clone();
+            for (dst_h, &src_h) in perm.iter().enumerate() {
+                let s0 = prefix_rows + src_h * block_rows;
+                let d0 = prefix_rows + dst_h * block_rows;
+                new_s_row[d0..d0 + block_rows].copy_from_slice(&s_row[s0..s0 + block_rows]);
+            }
+            s_row = new_s_row;
+
+            if let Some(os) = out_signs {
+                out_signs = Some(permute_sign_bits(
+                    &os,
+                    expected_rows,
+                    prefix_rows,
+                    block_rows,
+                    perm,
+                )?);
+            }
+
+            Cow::Owned(permuted_streams)
+        }
+        Some(MatrixPerm::Cols { block_cols, perm }) => {
+            validate_perm(perm)?;
+            if !rot_in.is_power_of_two() || rot_in > FITQ_MAX_ROT_IN {
+                return Err(format!(
+                    "FITQ matrix '{rec_name}': invalid rot_in={rot_in}"
+                ));
+            }
+            if block_cols == 0 {
+                return Err(format!(
+                    "FITQ matrix '{rec_name}': col permutation block_cols must be > 0"
+                ));
+            }
+            let span = perm.len().checked_mul(block_cols);
+            if span != Some(expected_cols) {
+                return Err(format!(
+                    "FITQ matrix '{rec_name}': col permutation span {span:?} != cols {expected_cols}"
+                ));
+            }
+            if !block_cols.is_multiple_of(rot_in) {
+                return Err(format!(
+                    "FITQ matrix '{rec_name}': col permutation block={block_cols} not aligned to rot_in={rot_in}"
+                ));
+            }
+            if code_id != FITQ_PLAIN8_CODE_ID && !block_cols.is_multiple_of(16) {
+                return Err(format!(
+                    "FITQ matrix '{rec_name}': packed col permutation block={block_cols} not aligned to 16"
+                ));
+            }
+
+            let permuted_streams = if code_id == FITQ_PLAIN8_CODE_ID {
+                let need_b = expected_rows
+                    .checked_mul(expected_cols)
+                    .ok_or_else(|| format!("FITQ matrix '{rec_name}': plain8 size overflow"))?;
+                if streams_raw.len() != need_b {
+                    return Err(format!(
+                        "FITQ matrix '{rec_name}': plain8 len {} != {need_b}",
+                        streams_raw.len()
+                    ));
+                }
+                let mut new_bytes = streams_raw.to_vec();
+                for r in 0..expected_rows {
+                    let row_off = r * expected_cols;
+                    for (dst_h, &src_h) in perm.iter().enumerate() {
+                        let s0 = row_off + src_h * block_cols;
+                        let d0 = row_off + dst_h * block_cols;
+                        new_bytes[d0..d0 + block_cols]
+                            .copy_from_slice(&streams_raw[s0..s0 + block_cols]);
+                    }
+                }
+                new_bytes
+            } else {
+                let spec = fitq_code_by_id(code_id)?;
+                let w_words = spec.words_per_tile;
+                let need_w = fitq_matrix_payload_words(code_id, expected_rows, expected_cols)?;
+                let raw_words = read_u32_le_vec(streams_raw)?;
+                if raw_words.len() != need_w {
+                    return Err(format!(
+                        "FITQ matrix '{rec_name}': stream word len {} != expected {need_w}",
+                        raw_words.len()
+                    ));
+                }
+                let nt_n = expected_rows / 16;
+                let bt = block_cols / 16;
+                let col_tile_words = nt_n * w_words;
+                let mut new_raw = raw_words.clone();
+                for (dst_h, &src_h) in perm.iter().enumerate() {
+                    for dt in 0..bt {
+                        let skt = src_h * bt + dt;
+                        let dkt = dst_h * bt + dt;
+                        let s_off = skt * col_tile_words;
+                        let d_off = dkt * col_tile_words;
+                        new_raw[d_off..d_off + col_tile_words]
+                            .copy_from_slice(&raw_words[s_off..s_off + col_tile_words]);
+                    }
+                }
+                let mut out_bytes = Vec::with_capacity(new_raw.len() * 4);
+                for w in &new_raw {
+                    out_bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                out_bytes
+            };
+
+            if let Some(is) = in_signs {
+                in_signs = Some(permute_sign_bits(&is, expected_cols, 0, block_cols, perm)?);
+            }
+
+            Cow::Owned(permuted_streams)
+        }
+    };
+
     let input = FitqMatrixPackInput {
         code_id,
         rot_in,
         rot_out,
         unit,
-        streams_or_u8: streams_raw,
+        streams_or_u8: streams_bytes.as_ref(),
         s_row: &s_row,
         out_signs_words: out_signs.as_deref(),
         in_signs_words: in_signs.as_deref(),
     };
     pack_fitq_matrix_record(expected_rows, expected_cols, &input)
+}
+
+pub fn pack_fitq_matrix_from_record(
+    ckpt: &FitqCheckpoint,
+    rec_name: &str,
+    expected_rows: usize,
+    expected_cols: usize,
+) -> Result<(Vec<u8>, FitqMatrixHeader), String> {
+    pack_fitq_matrix_from_record_permuted(ckpt, rec_name, expected_rows, expected_cols, None)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4027,6 +4436,7 @@ pub fn pack_dense_fitq_from_base(
         ));
     }
     let base = AegonFile::open(base_path)?;
+    let vperm_plan = DeltaNetVPermPlan::from_base(base.header.arch_id, base.config_bytes())?;
     let ckpt = FitqCheckpoint::open_with_options(fitq_dir, allow_partial, allow_trim, verify_digests)?;
     let tmp_path = unique_sibling_temp_path(out_path, "dense-fitq");
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
@@ -4051,7 +4461,9 @@ pub fn pack_dense_fitq_from_base(
         if let Some(rec_name) = matched {
             let rows = shape[0] as usize;
             let cols = shape[1] as usize;
-            let (blob, hdr) = pack_fitq_matrix_from_record(&ckpt, &rec_name, rows, cols)?;
+            let mat_perm = vperm_plan.as_ref().and_then(|p| p.perm_for_tensor(&t.name));
+            let (blob, hdr) =
+                pack_fitq_matrix_from_record_permuted(&ckpt, &rec_name, rows, cols, mat_perm)?;
             let cname = fitq_code_name(hdr.code_id as u8)?.to_string();
             writer.add_tensor_with_flags(&t.name, DType::Fitq, &[rows as u64, cols as u64], 0, &blob)?;
             matched_records.insert(rec_name);
