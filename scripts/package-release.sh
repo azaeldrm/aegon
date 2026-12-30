@@ -27,7 +27,8 @@ Required options:
   --version <ver>         Release version label (e.g. v0.2.0 or dev-abc1234)
   --dist-dir <dir>        Directory with prebuilt native artifacts
                           (lib/arm64-v8a/libaegon.so, lib/x86_64/libaegon.so,
-                          dsp/libaegon_dsp_skel.so{,.sha256}, include/aegon.h,
+                          dsp/libaegon_dsp_skel.so{,.sha256},
+                          dsp/libaegon_dsp_skel_v68.so{,.sha256}, include/aegon.h,
                           aegon-cli, optional aegon-pack)
   --apk <path>            Path to prebuilt arm64-v8a release APK
   --aar <path>            Path to prebuilt Android SDK AAR
@@ -146,6 +147,8 @@ for required_file in \
   "${DIST_DIR}/lib/x86_64/libaegon.so" \
   "${DIST_DIR}/dsp/libaegon_dsp_skel.so" \
   "${DIST_DIR}/dsp/libaegon_dsp_skel.so.sha256" \
+  "${DIST_DIR}/dsp/libaegon_dsp_skel_v68.so" \
+  "${DIST_DIR}/dsp/libaegon_dsp_skel_v68.so.sha256" \
   "${DIST_DIR}/aegon-cli" \
   "${APK_PATH}" \
   "${AAR_PATH}" \
@@ -232,13 +235,18 @@ cp -f "${DIST_DIR}/lib/arm64-v8a/libaegon.so" "${TAR_ROOT}/lib/arm64-v8a/libaego
 cp -f "${DIST_DIR}/lib/x86_64/libaegon.so" "${TAR_ROOT}/lib/x86_64/libaegon.so"
 cp -f "${DIST_DIR}/dsp/libaegon_dsp_skel.so" "${TAR_ROOT}/dsp/libaegon_dsp_skel.so"
 cp -f "${DIST_DIR}/dsp/libaegon_dsp_skel.so.sha256" "${TAR_ROOT}/dsp/libaegon_dsp_skel.so.sha256"
+cp -f "${DIST_DIR}/dsp/libaegon_dsp_skel_v68.so" "${TAR_ROOT}/dsp/libaegon_dsp_skel_v68.so"
+cp -f "${DIST_DIR}/dsp/libaegon_dsp_skel_v68.so.sha256" "${TAR_ROOT}/dsp/libaegon_dsp_skel_v68.so.sha256"
 cp -f "${DIST_DIR}/aegon-cli" "${TAR_ROOT}/bin/aegon-cli"
 chmod 0755 \
   "${TAR_ROOT}/lib/arm64-v8a/libaegon.so" \
   "${TAR_ROOT}/lib/x86_64/libaegon.so" \
   "${TAR_ROOT}/dsp/libaegon_dsp_skel.so" \
+  "${TAR_ROOT}/dsp/libaegon_dsp_skel_v68.so" \
   "${TAR_ROOT}/bin/aegon-cli"
-chmod 0644 "${TAR_ROOT}/dsp/libaegon_dsp_skel.so.sha256"
+chmod 0644 \
+  "${TAR_ROOT}/dsp/libaegon_dsp_skel.so.sha256" \
+  "${TAR_ROOT}/dsp/libaegon_dsp_skel_v68.so.sha256"
 
 if [[ "${HAS_AEGON_PACK}" -eq 1 ]]; then
   cp -f "${DIST_DIR}/aegon-pack" "${TAR_ROOT}/bin/aegon-pack"

@@ -29,7 +29,7 @@ npx expo run:android --variant release
 
 ## ABIs: `arm64-v8a` and `x86_64`
 
-The release tarball bundles prebuilt `libaegon.so` for both `arm64-v8a` (Hexagon v75 NPU + Vulkan GPU + CPU) and `x86_64` (CPU-only, for Android emulators), plus the Hexagon v75 DSP skeleton (`dsp/libaegon_dsp_skel.so` and its `.sha256`).
+The release tarball bundles prebuilt `libaegon.so` for both `arm64-v8a` (Hexagon v75/v69/v68 NPU + Vulkan GPU + CPU) and `x86_64` (CPU-only, for Android emulators), plus both Hexagon DSP skeletons (`dsp/libaegon_dsp_skel.so` for v75 and `dsp/libaegon_dsp_skel_v68.so` for v68/v69, with `.sha256` sidecars).
 
 - **Emulators (`x86_64`):** `x86_64` runs on the CPU backend only; `auto` selects CPU automatically.
 - **Shipping only `arm64-v8a`:** Set `reactNativeArchitectures=arm64-v8a` in your app's `android/gradle.properties` (or pass `-PreactNativeArchitectures=arm64-v8a`, or use Play Store AAB splits) to omit `x86_64` from production APKs.
@@ -72,7 +72,7 @@ npm --prefix bindings/expo-aegon run build
 ## Android & Hexagon DSP Packaging Architecture
 
 1. **Engine & JNI Libraries (`libaegon.so`, `libaegon_jni.so`):** Staged per requested ABI (`arm64-v8a`, `x86_64`) with 16 KB `PT_LOAD` page alignment and static C++ STL (`c++_static` + `-Wl,--exclude-libs,ALL`) so `expo-aegon` never conflicts with React Native's `libc++_shared.so`.
-2. **Hexagon ELF32 DSP Skeleton (`assets/dsp/libaegon_dsp_skel.so`):** Verified against `dsp/libaegon_dsp_skel.so.sha256` at Gradle time and staged under `assets/dsp/` (never `jniLibs/`) when `arm64-v8a` is enabled. `DspAssets.kt` extracts it at runtime into `context.filesDir/aegon_dsp/`.
+2. **Hexagon ELF32 DSP Skeletons (`assets/dsp/libaegon_dsp_skel.so`, `assets/dsp/libaegon_dsp_skel_v68.so`):** Verified against their `.sha256` sidecars at Gradle time and staged under `assets/dsp/` (never `jniLibs/`) when `arm64-v8a` is enabled. `DspAssets.kt` extracts both at runtime into `context.filesDir/aegon_dsp/`.
 3. **FastRPC Native Library Declaration (`AndroidManifest.xml`):** The library manifest declares `<uses-native-library android:name="libcdsprpc.so" android:required="false" />`, which Gradle merges into your app; the config plugin sets `expo.useLegacyPackaging=true`. `libcdsprpc.so` is provided by the device and never bundled.
 
 ## TypeScript API Usage
@@ -293,6 +293,7 @@ bindings/expo-aegon/
     │   ├── lib/arm64-v8a/libaegon.so
     │   ├── lib/x86_64/libaegon.so
     │   ├── dsp/libaegon_dsp_skel.so{,.sha256}
+    │   ├── dsp/libaegon_dsp_skel_v68.so{,.sha256}
     │   └── include/aegon.h
     └── src/main/
         ├── AndroidManifest.xml

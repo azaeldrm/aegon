@@ -299,13 +299,13 @@ static inline float hvx_q2k_dot_row(
         HVX_Vector sc_raw = *(const HVX_Vector *)sc_ord;
         HVX_Vector sc_uh = Q6_V_lo_W(Q6_Wuh_vunpack_Vub(sc_raw));
         HVX_Vector sc_uw = Q6_V_lo_W(Q6_Wuw_vunpack_Vuh(sc_uh));
-        HVX_Vector sc_sf = Q6_Vsf_equals_Vw(Q6_V_vand_VV(sc_uw, v_0f_w));
-        HVX_Vector mn_sf = Q6_Vsf_equals_Vw(Q6_Vw_vasr_VwR(sc_uw, 4));
+        HVX_Vector sc_sf = aegon_vsf_from_vw_s22(Q6_V_vand_VV(sc_uw, v_0f_w));
+        HVX_Vector mn_sf = aegon_vsf_from_vw_s22(Q6_Vw_vasr_VwR(sc_uw, 4));
 
         HVX_Vector v_d  = Q6_V_vmux_QVV(q_sb1, hvx_splat_f32(dsp_f16_to_f32_reg(*(const uint16_t *)(blk1 + 80))), hvx_splat_f32(dsp_f16_to_f32_reg(*(const uint16_t *)(blk0 + 80))));
         HVX_Vector v_dm = Q6_V_vmux_QVV(q_sb1, hvx_splat_f32(dsp_f16_to_f32_reg(*(const uint16_t *)(blk1 + 82))), hvx_splat_f32(dsp_f16_to_f32_reg(*(const uint16_t *)(blk0 + 82))));
 
-        HVX_Vector dots_xsc = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dots32), x_sc[p]));
+        HVX_Vector dots_xsc = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(aegon_vsf_from_vw_s22(dots32), x_sc[p]));
         HVX_Vector d_sc     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_d, sc_sf));
         HVX_Vector dm_mn    = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_dm, mn_sf));
 

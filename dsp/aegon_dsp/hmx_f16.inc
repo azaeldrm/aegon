@@ -2018,6 +2018,7 @@ static inline int hmx_wait_slot_free(hmx_gemm_job_t *j, uint32_t b, uint32_t s) 
     return 1;
 }
 
+#if AEGON_HMX_ACTIVE
 static __attribute__((noinline)) int hmx_t0_try_help_one_block(
     hmx_gemm_job_t *j, uint32_t cur_b, hmx_thr_scratch_t *scr
 ) {
@@ -2043,6 +2044,7 @@ static __attribute__((noinline)) int hmx_t0_try_help_one_block(
     __atomic_store_n(&j->slot_state[hs], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
     return 1;
 }
+#endif
 
 static inline uint32_t hmx_udma_was_tripped(void) {
     return __atomic_load_n(&g_hmx_udma_tripped, __ATOMIC_ACQUIRE);
@@ -2899,6 +2901,7 @@ static inline int hmx_fused_wait_slot_free(hmx_fused_mlp_job_t *j, uint32_t b, u
     return 1;
 }
 
+#if AEGON_HMX_ACTIVE
 static __attribute__((noinline)) int hmx_fused_t0_try_help_one_block(
     hmx_fused_mlp_job_t *j, uint32_t cur_b, hmx_thr_scratch_t *scr
 ) {
@@ -2924,6 +2927,7 @@ static __attribute__((noinline)) int hmx_fused_t0_try_help_one_block(
     __atomic_store_n(&j->slot_state[hs_s], HMX_SLOT_WGT_READY, __ATOMIC_RELEASE);
     return 1;
 }
+#endif
 
 #if AEGON_HMX_ACTIVE
 static __attribute__((noinline)) void run_hmx_fused_gu_udma_worker(

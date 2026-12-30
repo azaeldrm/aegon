@@ -111,4 +111,35 @@ class DspAssetExtractorTest {
             assertFalse(File(targetDir, "${DspAssetExtractor.SKEL_FILENAME}.tmp").exists())
         }
     }
+
+    @Test
+    fun extractsBothV75AndV68SkeletonsIntoSameDirectory() {
+        val targetDir = File(tempFolder.root, DspAssetExtractor.DSP_DIR_NAME)
+        val v75Payload = "hexagon-v75-skel".encodeToByteArray()
+        val v68Payload = "hexagon-v68-skel".encodeToByteArray()
+
+        val v75 = DspAssetExtractor.ensureExtracted(
+            targetDir = targetDir,
+            skelFilename = DspAssetExtractor.SKEL_FILENAME,
+            metaFilename = DspAssetExtractor.META_FILENAME,
+            assetPath = DspAssetExtractor.ASSET_PATH,
+        ) { ByteArrayInputStream(v75Payload) }
+        val v68 = DspAssetExtractor.ensureExtracted(
+            targetDir = targetDir,
+            skelFilename = DspAssetExtractor.V68_SKEL_FILENAME,
+            metaFilename = DspAssetExtractor.V68_META_FILENAME,
+            assetPath = DspAssetExtractor.V68_ASSET_PATH,
+        ) { ByteArrayInputStream(v68Payload) }
+
+        assertNotNull(v75)
+        assertNotNull(v68)
+        assertTrue(requireNotNull(v75).extracted)
+        assertTrue(requireNotNull(v68).extracted)
+        assertEquals(File(targetDir, DspAssetExtractor.SKEL_FILENAME), v75.skeletonFile)
+        assertEquals(File(targetDir, DspAssetExtractor.V68_SKEL_FILENAME), v68.skeletonFile)
+        assertArrayEquals(v75Payload, v75.skeletonFile.readBytes())
+        assertArrayEquals(v68Payload, v68.skeletonFile.readBytes())
+        assertTrue(File(targetDir, DspAssetExtractor.META_FILENAME).isFile)
+        assertTrue(File(targetDir, DspAssetExtractor.V68_META_FILENAME).isFile)
+    }
 }

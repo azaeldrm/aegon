@@ -10,7 +10,7 @@ from pathlib import Path
 from policy.abi import check_c_abi, check_c_abi_types, check_format
 from policy.bindings import check_binding_mirrors, check_jni, check_native_build, check_packaging
 from policy.comments import check_comments
-from policy.dsp import check_dsp_abi, check_engine_rules
+from policy.dsp import check_dsp_abi, check_dsp_packaging, check_engine_rules
 from policy.hygiene import (
     check_agent_files,
     check_cargo_lock,
@@ -64,6 +64,7 @@ CONTRACTS: tuple[tuple[str, Callable[[Source], list[str]], str], ...] = (
     ("binding-mirrors", check_binding_mirrors, "Kotlin, Expo, TypeScript and Flutter repeat the enum values and contracts of aegon.h exactly."),
     ("jni", check_jni, "JNI lookups match Kotlin and the R8 keep rules, and use no Modified UTF-8 or critical calls."),
     ("dsp-abi", check_dsp_abi, "Constants, struct sizes and method numbers shared by Rust and dsp/ are equal."),
+    ("dsp-packaging", check_dsp_packaging, "Build, packaging, verify and extractor files cover both v75 and v68 DSP skeletons."),
     ("shader-abi", check_shader_abi, "Shader bindings and push constants match their pipelines and Vulkan 1.1 limits."),
     ("aegon-format", check_format, "The .aegon constants and chat template names agree in Rust, Kotlin, TypeScript, Dart and Python."),
     ("native-build", check_native_build, "Zero warnings, 16 KB pages, private STL, bare sonames, path remapping, FastRPC manifests, LLVM cache key."),

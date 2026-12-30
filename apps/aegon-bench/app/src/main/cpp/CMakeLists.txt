@@ -13,7 +13,7 @@ if(NOT EXISTS "${AEGON_PREBUILT_LIB}")
     message(FATAL_ERROR
         "Missing prebuilt ${AEGON_PREBUILT_LIB}.\n"
         "Run 'scripts/build-apk.sh --sync-only' (or 'scripts/build-apk.sh') to build and sync "
-        "libaegon.so and libaegon_dsp_skel.so before building Android."
+        "libaegon.so, libaegon_dsp_skel.so, and libaegon_dsp_skel_v68.so before building Android."
     )
 endif()
 

@@ -15,6 +15,9 @@ internal object DspAssets {
   const val EXTRACT_DIR_NAME = "aegon_dsp"
   const val SKEL_FILENAME = "libaegon_dsp_skel.so"
   private const val META_FILENAME = ".dsp_skel.meta"
+  const val V68_ASSET_PATH = "dsp/libaegon_dsp_skel_v68.so"
+  const val V68_SKEL_FILENAME = "libaegon_dsp_skel_v68.so"
+  private const val V68_META_FILENAME = ".dsp_skel_v68.meta"
   private const val BUFFER_SIZE = 16 * 1024
 
   private data class DigestInfo(
@@ -22,28 +25,49 @@ internal object DspAssets {
     val sha256Hex: String
   )
 
+  private data class SkeletonSpec(
+    val assetPath: String,
+    val skelFilename: String,
+    val metaFilename: String
+  )
+
+  private val BUNDLED_SKELETONS = listOf(
+    SkeletonSpec(ASSET_PATH, SKEL_FILENAME, META_FILENAME),
+    SkeletonSpec(V68_ASSET_PATH, V68_SKEL_FILENAME, V68_META_FILENAME)
+  )
+
   @Synchronized
   fun ensureExtracted(context: Context): String? {
+    val dspDir = File(context.filesDir, EXTRACT_DIR_NAME)
+    var extractedAny = false
+    for (spec in BUNDLED_SKELETONS) {
+      if (extractOne(context, dspDir, spec)) {
+        extractedAny = true
+      }
+    }
+    return if (extractedAny) dspDir.absolutePath else null
+  }
+
+  private fun extractOne(context: Context, dspDir: File, spec: SkeletonSpec): Boolean {
     val assetDigest = try {
-      context.assets.open(ASSET_PATH).use { stream ->
+      context.assets.open(spec.assetPath).use { stream ->
         hashStream(stream)
       }
     } catch (_: FileNotFoundException) {
       Log.w(
         TAG,
-        "Bundled Hexagon DSP skeleton '$ASSET_PATH' not found in assets; " +
-          "continuing without extracted dsp_lib_dir (Vulkan/CPU fallback remains available)."
+        "Bundled Hexagon DSP skeleton '${spec.assetPath}' not found in assets; " +
+          "skipping extraction for ${spec.skelFilename}."
       )
-      return null
+      return false
     }
 
     if (assetDigest.sizeBytes <= 0L) {
-      throw IllegalStateException("Bundled DSP skeleton '$ASSET_PATH' is empty")
+      throw IllegalStateException("Bundled DSP skeleton '${spec.assetPath}' is empty")
     }
 
-    val dspDir = File(context.filesDir, EXTRACT_DIR_NAME)
-    val skelFile = File(dspDir, SKEL_FILENAME)
-    val metaFile = File(dspDir, META_FILENAME)
+    val skelFile = File(dspDir, spec.skelFilename)
+    val metaFile = File(dspDir, spec.metaFilename)
     val expectedMeta = "${assetDigest.sizeBytes}:${assetDigest.sha256Hex}"
 
     if (skelFile.isFile && skelFile.length() == assetDigest.sizeBytes) {
@@ -59,7 +83,7 @@ internal object DspAssets {
           runCatching { metaFile.writeText(expectedMeta) }
         }
         skelFile.setReadable(true, false)
-        return dspDir.absolutePath
+        return true
       }
     }
 
@@ -67,8 +91,8 @@ internal object DspAssets {
       throw IllegalStateException("Failed to create DSP extraction directory: ${dspDir.absolutePath}")
     }
 
-    val tempFile = File(dspDir, "$SKEL_FILENAME.tmp")
-    val writtenDigest = context.assets.open(ASSET_PATH).use { input ->
+    val tempFile = File(dspDir, "${spec.skelFilename}.tmp")
+    val writtenDigest = context.assets.open(spec.assetPath).use { input ->
       FileOutputStream(tempFile).use { output ->
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(BUFFER_SIZE)
@@ -90,7 +114,7 @@ internal object DspAssets {
     ) {
       tempFile.delete()
       throw IllegalStateException(
-        "DSP skeleton extraction digest mismatch for '$ASSET_PATH' " +
+        "DSP skeleton extraction digest mismatch for '${spec.assetPath}' " +
           "(expected $expectedMeta, got ${writtenDigest.sizeBytes}:${writtenDigest.sha256Hex})"
       )
     }
@@ -108,9 +132,9 @@ internal object DspAssets {
 
     Log.i(
       TAG,
-      "Extracted $SKEL_FILENAME (${writtenDigest.sizeBytes} bytes, sha256=${writtenDigest.sha256Hex.take(12)}...) to ${dspDir.absolutePath}"
+      "Extracted ${spec.skelFilename} (${writtenDigest.sizeBytes} bytes, sha256=${writtenDigest.sha256Hex.take(12)}...) to ${dspDir.absolutePath}"
     )
-    return dspDir.absolutePath
+    return true
   }
 
   private fun hashStream(input: InputStream): DigestInfo {

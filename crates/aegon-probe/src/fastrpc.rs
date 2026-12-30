@@ -427,12 +427,13 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         ("RPC_POLL_QOS(500us)", Some((RPC_POLL_QOS, 500))),
     ];
     for &(label, cfg) in qos_modes {
+        let mut ctrl_rc_str = String::from("n/a");
         if let (Some(ctrl), Some((mode, lat))) = (rpc.remote_handle64_control, cfg) {
             let mut lc = RemoteRpcControlLatency {
                 enable: mode,
                 latency: lat,
             };
-            let _ = unsafe {
+            let rc_ctrl = unsafe {
                 ctrl(
                     handle,
                     DSPRPC_CONTROL_LATENCY,
@@ -440,6 +441,7 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
                     std::mem::size_of::<RemoteRpcControlLatency>() as u32,
                 )
             };
+            ctrl_rc_str = format!("0x{:x}", rc_ctrl as u32);
         }
         for _ in 0..10 {
             let _ = unsafe { (rpc.remote_handle64_invoke)(handle, sc_ping, args.as_mut_ptr()) };
@@ -450,7 +452,7 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
             let _ = unsafe { (rpc.remote_handle64_invoke)(handle, sc_ping, args.as_mut_ptr()) };
         }
         let avg_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        let _ = writeln!(out, "  FastRPC RTT [{label:<20}]: {avg_us:.1} us/call");
+        let _ = writeln!(out, "  FastRPC RTT [{label:<20}]: {avg_us:.1} us/call (ctrl_rc={ctrl_rc_str})");
     }
 
     let _ = writeln!(out, "\n--- Method 1: DSP Runtime Symbols & VTCM Query ---");
@@ -684,76 +686,93 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         unsafe { (rpc.rpcmem_free)(ddr_buf) };
     }
 
-    let _ = writeln!(out, "\n--- Method 5: Multi-Threaded HVX Ceilings (1, 2, 4 HVX Contexts) ---");
-    let mt_ddr_bytes: usize = 32 * 1024 * 1024;
-    let mt_buf = unsafe { (rpc.rpcmem_alloc)(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, mt_ddr_bytes as c_int) };
-    if mt_buf.is_null() {
-        let _ = writeln!(out, "  FAIL: rpcmem_alloc(32MB) returned NULL");
-    } else {
-        unsafe { std::ptr::write_bytes(mt_buf as *mut u8, 0x3Cu8, mt_ddr_bytes) };
-        let cases: &[(u32, &str, u32, bool)] = &[
-            (0, "VTCM 8MB Read BW", 64, false),
-            (1, "VTCM INT8 vrmpybusv", 2048, true),
-            (2, "DDR 32MB Read (plain)", 6, false),
-            (3, "DDR 32MB Read (l2fetch)", 6, false),
+    let _ = writeln!(out, "\n--- Method 8: Threading Probe (QuRT vs pthread_attr vs pthread NULL) ---");
+    let thr_sym_names: &[(u32, &str)] = &[
+        (0, "qurt_thread_create"),
+        (1, "qurt_thread_join"),
+        (2, "qurt_thread_exit"),
+        (3, "qurt_thread_attr_init"),
+        (4, "qurt_thread_attr_set_name"),
+        (5, "qurt_thread_attr_set_stack_addr"),
+        (6, "qurt_thread_attr_set_stack_size"),
+        (7, "qurt_thread_attr_set_priority"),
+        (8, "qurt_thread_get_id"),
+        (9, "qurt_thread_get_priority"),
+        (10, "pthread_create"),
+        (11, "pthread_join"),
+        (12, "pthread_attr_init"),
+        (13, "pthread_attr_setstacksize"),
+        (14, "pthread_attr_destroy"),
+        (15, "qurt_thread_attr_get"),
+    ];
+    let run_thr_mode = |mode: u32| -> (c_int, [u32; 32]) {
+        let mut tout = [0u32; 32];
+        let mut targs = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&mode as *const u32 as *mut u32).cast(),
+                    n_len: 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: tout.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&tout),
+                },
+            },
         ];
-        for &(mode, label, iters, is_mac) in cases {
-            for &nt in &[1u32, 2u32, 4u32] {
-                let params = [mode, nt, iters, req_bytes];
-                let mut mt_out = [0u64; 8];
-                let mut mt_args = [
-                    RemoteArg { buf: RemoteBuf { pv: mt_buf, n_len: mt_ddr_bytes } },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: params.as_ptr() as *mut c_void,
-                            n_len: std::mem::size_of_val(&params),
-                        },
-                    },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: mt_out.as_mut_ptr().cast(),
-                            n_len: std::mem::size_of_val(&mt_out),
-                        },
-                    },
-                ];
-                let rc_mt = unsafe {
-                    (rpc.remote_handle64_invoke)(handle, remote_scalars_make(method_base + 5, 2, 1), mt_args.as_mut_ptr())
-                };
-                if rc_mt != 0 || mt_out[0] != 0 {
-                    let _ = writeln!(
-                        out,
-                        "  {label:<24} [{nt}T]: rc=0x{:08x} status={} has_pthread={}",
-                        rc_mt as u32, mt_out[0], mt_out[5]
-                    );
-                    continue;
-                }
-                let dt = mt_out[2] as f64 / UTIMER_HZ;
-                let mhz = (mt_out[1] as f64 / dt) / 1e6;
-                if is_mac {
-                    let gops = (mt_out[3] as f64 * 2.0) / dt / 1e9;
-                    let macs_cyc = mt_out[3] as f64 / (mt_out[1] as f64).max(1.0);
-                    let _ = writeln!(
-                        out,
-                        "  {label:<24} [{nt}T]: {gops:7.1} GOPS ({macs_cyc:5.1} MACs/cyc, locks={}/{nt}, {:.2} ms, ~{mhz:.0} MHz)",
-                        mt_out[6],
-                        dt * 1e3
-                    );
-                } else {
-                    let gbps = (mt_out[3] as f64) / dt / 1e9;
-                    let _ = writeln!(
-                        out,
-                        "  {label:<24} [{nt}T]: {gbps:7.2} GB/s (locks={}/{nt}, {:.2} ms, ~{mhz:.0} MHz)",
-                        mt_out[6],
-                        dt * 1e3
-                    );
-                }
-            }
-        }
-        unsafe { (rpc.rpcmem_free)(mt_buf) };
-    }
+        let rc = unsafe {
+            (rpc.remote_handle64_invoke)(handle, remote_scalars_make(method_base + 8, 1, 1), targs.as_mut_ptr())
+        };
+        (rc, tout)
+    };
+    let (rc_t0, t0_out) = run_thr_mode(0);
+    let present_t: Vec<&str> = thr_sym_names.iter().filter(|&&(b, _)| (t0_out[0] & (1u32 << b)) != 0).map(|&(_, n)| n).collect();
+    let _ = writeln!(
+        out,
+        "  THR_SYMS rc=0x{:08x} mask=0x{:04x} self_tid=0x{:x} self_prio={} attr_get_rc=0x{:x} sp_sample=0x{:08x} present=[{}]",
+        rc_t0 as u32, t0_out[0], t0_out[1], t0_out[2], t0_out[3], t0_out[4], present_t.join(", ")
+    );
+    let _ = writeln!(
+        out,
+        "  QURT_ATTR_DUMP[0..8]:  [0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}]",
+        t0_out[16], t0_out[17], t0_out[18], t0_out[19], t0_out[20], t0_out[21], t0_out[22], t0_out[23]
+    );
+    let _ = writeln!(
+        out,
+        "  QURT_ATTR_DUMP[8..16]: [0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}, 0x{:08x}]",
+        t0_out[24], t0_out[25], t0_out[26], t0_out[27], t0_out[28], t0_out[29], t0_out[30], t0_out[31]
+    );
+    let (rc_t1, t1_out) = run_thr_mode(1);
+    let _ = writeln!(
+        out,
+        "  QURT_THREADS(3W) rc=0x{:08x} st=0x{:x} created={} joined={} hvx_ok={} rcs=[0x{:x},0x{:x},0x{:x}] jrcs=[0x{:x},0x{:x},0x{:x}] chks=[0x{:x},0x{:x},0x{:x}]",
+        rc_t1 as u32, t1_out[0], t1_out[7], t1_out[8], t1_out[9],
+        t1_out[1], t1_out[2], t1_out[3], t1_out[4], t1_out[5], t1_out[6],
+        t1_out[10], t1_out[11], t1_out[12]
+    );
+
+    let _ = writeln!(out, "\n--- Method 7: UDMA 1D & 2D Probe (dmstart/dmpoll) ---");
+    let mut udma_out = [0u32; 16];
+    let mut udma_args = [RemoteArg {
+        buf: RemoteBuf {
+            pv: udma_out.as_mut_ptr().cast(),
+            n_len: std::mem::size_of_val(&udma_out),
+        },
+    }];
+    let rc_udma = unsafe {
+        (rpc.remote_handle64_invoke)(handle, remote_scalars_make(method_base + 7, 0, 1), udma_args.as_mut_ptr())
+    };
+    let _ = writeln!(
+        out,
+        "  UDMA rc=0x{:08x} status={} | 1D(4KB): dm0=0x{:08x} timeout={} mismatch={} ticks={} | 2D(256x8): dm0=0x{:08x} timeout={} mismatch={} ticks={}",
+        rc_udma as u32, udma_out[0],
+        udma_out[1], udma_out[2], udma_out[3], udma_out[4],
+        udma_out[5], udma_out[6], udma_out[7], udma_out[8]
+    );
 
     let _ = writeln!(out, "\n--- Method 6: HMX Unsigned-PD Runtime & Power Probe ---");
-    let mut hmx_out = [0u32; 16];
+    let mut hmx_out = [0u32; 32];
     let mut hmx_args = [RemoteArg {
         buf: RemoteBuf {
             pv: hmx_out.as_mut_ptr().cast(),
@@ -785,14 +804,118 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
     let _ = writeln!(out, "  dlsym present: {}", if present_d.is_empty() { "(none)".to_string() } else { present_d.join(", ") });
     let _ = writeln!(
         out,
-        "  HAP_power_set(type=8..16): [8:0x{:x}, 9:0x{:x}, 10:0x{:x}, 11:0x{:x}, 12:0x{:x}, 13:0x{:x}, 14:0x{:x}, 15:0x{:x}, 16:0x{:x}]",
-        hmx_out[2], hmx_out[3], hmx_out[4], hmx_out[5], hmx_out[6], hmx_out[7], hmx_out[8], hmx_out[9], hmx_out[10]
+        "  HAP_power_set(type=13): 0x{:x}",
+        hmx_out[7]
     );
     let _ = writeln!(
         out,
-        "  qurt_hmx: mode=0x{:x} lock=0x{:x} unlock=0x{:x} assign=0x{:x} release=0x{:x}",
-        hmx_out[13], hmx_out[11], hmx_out[12], hmx_out[14], hmx_out[15]
+        "  qurt_hmx: mode=0x{:x}",
+        hmx_out[13]
     );
+    let cr_names: &[(u32, &str)] = &[
+        (0, "compute_resource_attr_init"),
+        (1, "compute_resource_attr_init_v2"),
+        (2, "compute_resource_attr_set_hmx_param"),
+        (3, "compute_resource_acquire"),
+        (4, "compute_resource_release"),
+        (5, "compute_resource_hmx_lock"),
+        (6, "compute_resource_hmx_unlock"),
+    ];
+    let present_cr_w: Vec<&str> = cr_names.iter().filter(|&&(b, _)| (hmx_out[16] & (1u32 << b)) != 0).map(|&(_, n)| n).collect();
+    let present_cr_d: Vec<&str> = cr_names.iter().filter(|&&(b, _)| (hmx_out[16] & (1u32 << (b + 8))) != 0).map(|&(_, n)| n).collect();
+    let _ = writeln!(
+        out,
+        "  compute_resource mask=0x{:04x} weak=[{}] dlsym=[{}]",
+        hmx_out[16],
+        if present_cr_w.is_empty() { "(none)".to_string() } else { present_cr_w.join(", ") },
+        if present_cr_d.is_empty() { "(none)".to_string() } else { present_cr_d.join(", ") }
+    );
+    let _ = writeln!(
+        out,
+        "  compute_resource flow: pwr13=0x{:x} init=0x{:x} set_hmx=0x{:x} acq_ctx=0x{:x} lock=0x{:x} unlock=0x{:x} rel=0x{:x}",
+        hmx_out[17], hmx_out[18], hmx_out[19], hmx_out[20], hmx_out[21], hmx_out[22], hmx_out[23]
+    );
+
+    {
+        let _ = writeln!(out, "\n--- Method 5: Multi-Threaded HVX Ceilings (1, 2, 4 HVX Contexts) ---");
+        let mt_ddr_bytes: usize = 32 * 1024 * 1024;
+        let mt_buf = unsafe { (rpc.rpcmem_alloc)(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, mt_ddr_bytes as c_int) };
+        if mt_buf.is_null() {
+            let _ = writeln!(out, "  FAIL: rpcmem_alloc(32MB) returned NULL");
+        } else {
+            unsafe { std::ptr::write_bytes(mt_buf as *mut u8, 0x3Cu8, mt_ddr_bytes) };
+            let cases: &[(u32, &str, u32, bool)] = &[
+                (0, "VTCM Read BW", 64, false),
+                (1, "VTCM INT8 vrmpybusv", 2048, true),
+                (2, "DDR 32MB Read (plain)", 6, false),
+                (3, "DDR 32MB Read (l2fetch)", 6, false),
+            ];
+            for &(mode, label, iters, is_mac) in cases {
+                for &nt in &[1u32, 2u32, 4u32] {
+                    let params = [mode, nt, iters, req_bytes];
+                    let mut mt_out = [0u64; 8];
+                    let mut mt_args = [
+                        RemoteArg { buf: RemoteBuf { pv: mt_buf, n_len: mt_ddr_bytes } },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: params.as_ptr() as *mut c_void,
+                                n_len: std::mem::size_of_val(&params),
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: mt_out.as_mut_ptr().cast(),
+                                n_len: std::mem::size_of_val(&mt_out),
+                            },
+                        },
+                    ];
+                    let rc_mt = unsafe {
+                        (rpc.remote_handle64_invoke)(handle, remote_scalars_make(method_base + 5, 2, 1), mt_args.as_mut_ptr())
+                    };
+                    if rc_mt != 0 || mt_out[0] != 0 {
+                        let _ = writeln!(
+                            out,
+                            "  {label:<24} [{nt}T]: rc=0x{:08x} status={} thr_backend={}",
+                            rc_mt as u32, mt_out[0], mt_out[5]
+                        );
+                        continue;
+                    }
+                    let dt = mt_out[2] as f64 / UTIMER_HZ;
+                    let mhz = (mt_out[1] as f64 / dt) / 1e6;
+                    if is_mac {
+                        let gops = (mt_out[3] as f64 * 2.0) / dt / 1e9;
+                        let macs_cyc = mt_out[3] as f64 / (mt_out[1] as f64).max(1.0);
+                        let _ = writeln!(
+                            out,
+                            "  {label:<24} [{nt}T]: {gops:7.1} GOPS ({macs_cyc:5.1} MACs/cyc, locks={}/{nt}, {:.2} ms, ~{mhz:.0} MHz, backend={})",
+                            mt_out[6],
+                            dt * 1e3,
+                            mt_out[5]
+                        );
+                    } else {
+                        let gbps = (mt_out[3] as f64) / dt / 1e9;
+                        let _ = writeln!(
+                            out,
+                            "  {label:<24} [{nt}T]: {gbps:7.2} GB/s (locks={}/{nt}, {:.2} ms, ~{mhz:.0} MHz, backend={})",
+                            mt_out[6],
+                            dt * 1e3,
+                            mt_out[5]
+                        );
+                    }
+                }
+            }
+            unsafe { (rpc.rpcmem_free)(mt_buf) };
+        }
+    }
+
+    if std::env::var("AEGON_PROBE_PTHREAD_NULL").is_ok_and(|v| v == "1") {
+        let (rc_t3, t3_out) = run_thr_mode(3);
+        let _ = writeln!(
+            out,
+            "  PTHREAD_NULL(1W) rc=0x{:08x} st=0x{:x} created={} joined={} hvx_ok={} rc0=0x{:x} jrc0=0x{:x}",
+            rc_t3 as u32, t3_out[0], t3_out[7], t3_out[8], t3_out[9], t3_out[1], t3_out[4]
+        );
+    }
 
     let rc_close = unsafe { (rpc.remote_handle64_close)(handle) };
     let _ = writeln!(out, "\n  remote_handle64_close rc = 0x{:08x}", rc_close as u32);

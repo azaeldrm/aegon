@@ -190,9 +190,13 @@ abstract class StageAegonDspAssetTask extends DefaultTask {
         "expo-aegon: native prebuilt directory does not exist: ${rootDir.absolutePath}."
       )
     }
-    def dspSrc = new File(rootDir, "dsp/libaegon_dsp_skel.so")
-    def shaSrc = new File(rootDir, "dsp/libaegon_dsp_skel.so.sha256")
-    def missing = [dspSrc, shaSrc].findAll { !it.isFile() }
+    def dspOutDir = new File(outRoot, "dsp")
+    dspOutDir.mkdirs()
+    def skelNames = ["libaegon_dsp_skel.so", "libaegon_dsp_skel_v68.so"]
+    def requiredFiles = skelNames.collectMany { name ->
+      [new File(rootDir, "dsp/${name}"), new File(rootDir, "dsp/${name}.sha256")]
+    }
+    def missing = requiredFiles.findAll { !it.isFile() }
     if (!missing.isEmpty()) {
       throw new GradleException(
         "expo-aegon: required Hexagon DSP file(s) missing under ${rootDir.absolutePath}:\n  " +
@@ -200,38 +204,40 @@ abstract class StageAegonDspAssetTask extends DefaultTask {
       )
     }
 
-    def rawHash = shaSrc.getText("UTF-8").trim()
-    def expectedHash = rawHash ? rawHash.split(/\s+/)[0].toLowerCase(Locale.ROOT) : ""
-    if (!(expectedHash ==~ /^[0-9a-f]{64}$/)) {
-      throw new GradleException(
-        "expo-aegon: malformed SHA-256 in ${shaSrc.absolutePath} (got '${rawHash}')."
-      )
-    }
-
-    def md = MessageDigest.getInstance("SHA-256")
-    dspSrc.withInputStream { input ->
-      byte[] buf = new byte[65536]
-      int n
-      while ((n = input.read(buf)) > 0) {
-        md.update(buf, 0, n)
+    skelNames.each { name ->
+      def dspSrc = new File(rootDir, "dsp/${name}")
+      def shaSrc = new File(rootDir, "dsp/${name}.sha256")
+      def rawHash = shaSrc.getText("UTF-8").trim()
+      def expectedHash = rawHash ? rawHash.split(/\s+/)[0].toLowerCase(Locale.ROOT) : ""
+      if (!(expectedHash ==~ /^[0-9a-f]{64}$/)) {
+        throw new GradleException(
+          "expo-aegon: malformed SHA-256 in ${shaSrc.absolutePath} (got '${rawHash}')."
+        )
       }
-    }
-    def actualHash = md.digest().collect { String.format("%02x", it) }.join()
-    if (actualHash != expectedHash) {
-      throw new GradleException(
-        "expo-aegon: Hexagon DSP SHA-256 mismatch for ${dspSrc.absolutePath}: " +
-        "expected ${expectedHash} from ${shaSrc.absolutePath}, got ${actualHash}."
-      )
-    }
 
-    def dspOutDir = new File(outRoot, "dsp")
-    dspOutDir.mkdirs()
-    Files.copy(
-      dspSrc.toPath(),
-      new File(dspOutDir, "libaegon_dsp_skel.so").toPath(),
-      StandardCopyOption.REPLACE_EXISTING
-    )
-    new File(dspOutDir, "libaegon_dsp_skel.so.sha256").text = "${actualHash}  libaegon_dsp_skel.so\n"
+      def md = MessageDigest.getInstance("SHA-256")
+      dspSrc.withInputStream { input ->
+        byte[] buf = new byte[65536]
+        int n
+        while ((n = input.read(buf)) > 0) {
+          md.update(buf, 0, n)
+        }
+      }
+      def actualHash = md.digest().collect { String.format("%02x", it) }.join()
+      if (actualHash != expectedHash) {
+        throw new GradleException(
+          "expo-aegon: Hexagon DSP SHA-256 mismatch for ${dspSrc.absolutePath}: " +
+          "expected ${expectedHash} from ${shaSrc.absolutePath}, got ${actualHash}."
+        )
+      }
+
+      Files.copy(
+        dspSrc.toPath(),
+        new File(dspOutDir, name).toPath(),
+        StandardCopyOption.REPLACE_EXISTING
+      )
+      new File(dspOutDir, "${name}.sha256").text = "${actualHash}  ${name}\n"
+    }
   }
 }
 
@@ -379,6 +385,8 @@ androidComponents {
           def expected = [
             new File(aegonPrebuiltDir, "dsp/libaegon_dsp_skel.so"),
             new File(aegonPrebuiltDir, "dsp/libaegon_dsp_skel.so.sha256"),
+            new File(aegonPrebuiltDir, "dsp/libaegon_dsp_skel_v68.so"),
+            new File(aegonPrebuiltDir, "dsp/libaegon_dsp_skel_v68.so.sha256"),
           ]
           task.sourceFiles.from(expected.findAll { it.isFile() })
           task.outputs.upToDateWhen { expected.every { it.isFile() } }

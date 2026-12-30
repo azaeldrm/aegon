@@ -13,7 +13,8 @@ zero-SDK, and manifest invariants:
   2. Contains lib/arm64-v8a/libaegon.so and lib/arm64-v8a/libaegon_jni.so
   3. Every .so under lib/ has PT_LOAD p_align >= 0x4000 (16 KB) and zero build-machine path leaks
   4. libaegon_jni.so DT_NEEDED records bare 'libaegon.so' (no host paths or libc++_shared.so)
-  5. Contains assets/dsp/libaegon_dsp_skel.so (ELF32 Hexagon/QDSP6, zero path leaks) and NOT under lib/
+  5. Contains assets/dsp/libaegon_dsp_skel.so and assets/dsp/libaegon_dsp_skel_v68.so
+     (ELF32 Hexagon/QDSP6, zero path leaks) and NOT under lib/
   6. Contains ZERO proprietary vendor SDK files (QNN, SNPE, LiteRT, bundled libcdsprpc,
      Hexagon SDK, Qualcomm libs/NOTICEs)
   7. AndroidManifest.xml enables android:extractNativeLibs="true" and declares
@@ -105,7 +106,7 @@ with zipfile.ZipFile(apk_path, "r") as zf:
         if len(parts) != 3 or parts[1] != "arm64-v8a":
             errors.append(f"Forbidden non-arm64-v8a native entry under lib/ (aegon-bench is arm64-v8a only): {n}")
             continue
-        if n.endswith("libaegon_dsp_skel.so"):
+        if n.rsplit("/", 1)[-1].startswith("libaegon_dsp_skel"):
             errors.append(f"Forbidden placement of Hexagon ELF32 skeleton in jniLibs: {n}")
             continue
         if n.endswith("libc++_shared.so"):
@@ -146,6 +147,7 @@ with zipfile.ZipFile(apk_path, "r") as zf:
         ("lib/arm64-v8a/libaegon.so", 2, 183, "ELF64 AArch64"),
         ("lib/arm64-v8a/libaegon_jni.so", 2, 183, "ELF64 AArch64"),
         ("assets/dsp/libaegon_dsp_skel.so", 1, 164, "ELF32 Hexagon/QDSP6"),
+        ("assets/dsp/libaegon_dsp_skel_v68.so", 1, 164, "ELF32 Hexagon/QDSP6"),
     ]
 
     for entry, exp_class, exp_machine, desc in required:
@@ -168,7 +170,7 @@ with zipfile.ZipFile(apk_path, "r") as zf:
         else:
             info = zf.getinfo(entry)
             print(f"  OK: {entry} ({desc}, {info.file_size} bytes)")
-        if entry == "assets/dsp/libaegon_dsp_skel.so":
+        if entry in ("assets/dsp/libaegon_dsp_skel.so", "assets/dsp/libaegon_dsp_skel_v68.so"):
             dsp_leaks = find_build_path_leaks(raw)
             if dsp_leaks:
                 errors.append(f"{entry}: contains build-machine path leak(s): {dsp_leaks}")

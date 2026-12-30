@@ -120,10 +120,20 @@ def t_skel_in_jni(e):
     e["jni/arm64-v8a/libaegon_dsp_skel.so"] = skel
 
 
+def t_skel_v68_in_jni(e):
+    skel = e.pop("assets/dsp/libaegon_dsp_skel_v68.so")
+    e["jni/arm64-v8a/libaegon_dsp_skel_v68.so"] = skel
+
+
 add_case(
     "skel_moved_to_jni",
     t_skel_in_jni,
     r"Forbidden RPC, DSP, or STL library under jni/: jni/arm64-v8a/libaegon_dsp_skel\.so",
+)
+add_case(
+    "skel_v68_moved_to_jni",
+    t_skel_v68_in_jni,
+    r"Forbidden RPC, DSP, or STL library under jni/: jni/arm64-v8a/libaegon_dsp_skel_v68\.so",
 )
 add_case(
     "libcdsprpc_added",
@@ -219,10 +229,23 @@ def t_dsp_path_leak(e):
     e["assets/dsp/libaegon_dsp_skel.so.sha256"] = (hashlib.sha256(bad).hexdigest() + "  libaegon_dsp_skel.so\n").encode("utf-8")
 
 
+def t_dsp_v68_path_leak(e):
+    bad = e["assets/dsp/libaegon_dsp_skel_v68.so"] + b"\x00/srv/code/aegon/dsp.c\x00"
+    e["assets/dsp/libaegon_dsp_skel_v68.so"] = bad
+    e["assets/dsp/libaegon_dsp_skel_v68.so.sha256"] = (
+        hashlib.sha256(bad).hexdigest() + "  libaegon_dsp_skel_v68.so\n"
+    ).encode("utf-8")
+
+
 add_case(
     "build_path_leak_dsp",
     t_dsp_path_leak,
     r"assets/dsp/libaegon_dsp_skel\.so: contains build-machine path leak\(s\):.*/srv/code/aegon/dsp\.c",
+)
+add_case(
+    "build_path_leak_dsp_v68",
+    t_dsp_v68_path_leak,
+    r"assets/dsp/libaegon_dsp_skel_v68\.so: contains build-machine path leak\(s\):.*/srv/code/aegon/dsp\.c",
 )
 add_case(
     "missing_aegon_export_arm64",
@@ -250,6 +273,32 @@ add_case(
     lambda e: e.__setitem__("assets/dsp/libaegon_dsp_skel.so.sha256", ("0" * 64 + "  libaegon_dsp_skel.so\n").encode()),
     r"Hexagon DSP SHA-256 mismatch for assets/dsp/libaegon_dsp_skel\.so",
 )
+add_case(
+    "dsp_v68_missing",
+    lambda e: e.pop("assets/dsp/libaegon_dsp_skel_v68.so", None),
+    r"Missing required DSP skeleton: assets/dsp/libaegon_dsp_skel_v68\.so",
+)
+add_case(
+    "dsp_v68_sha256_missing",
+    lambda e: e.pop("assets/dsp/libaegon_dsp_skel_v68.so.sha256", None),
+    r"Missing required DSP checksum sidecar: assets/dsp/libaegon_dsp_skel_v68\.so\.sha256",
+)
+add_case(
+    "dsp_v68_sha256_mismatch",
+    lambda e: e.__setitem__(
+        "assets/dsp/libaegon_dsp_skel_v68.so.sha256",
+        ("0" * 64 + "  libaegon_dsp_skel_v68.so\n").encode(),
+    ),
+    r"Hexagon DSP SHA-256 mismatch for assets/dsp/libaegon_dsp_skel_v68\.so",
+)
+
+
+def t_wrong_skel_v68_arch(e):
+    bad = e["jni/arm64-v8a/libaegon_jni.so"]
+    e["assets/dsp/libaegon_dsp_skel_v68.so"] = bad
+    e["assets/dsp/libaegon_dsp_skel_v68.so.sha256"] = (
+        hashlib.sha256(bad).hexdigest() + "  libaegon_dsp_skel_v68.so\n"
+    ).encode("utf-8")
 
 
 def t_wrong_skel_arch(e):
@@ -262,6 +311,11 @@ add_case(
     "skel_wrong_arch",
     t_wrong_skel_arch,
     r"assets/dsp/libaegon_dsp_skel\.so: expected ELF32 little-endian Hexagon",
+)
+add_case(
+    "skel_v68_wrong_arch",
+    t_wrong_skel_v68_arch,
+    r"assets/dsp/libaegon_dsp_skel_v68\.so: expected ELF32 little-endian Hexagon",
 )
 add_case(
     "manifest_cdsprpc_removed",

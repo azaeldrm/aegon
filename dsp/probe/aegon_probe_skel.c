@@ -1,5 +1,9 @@
 #include <stdint.h>
 #include <stddef.h>
+#ifdef __hexagon__
+#include <hexagon_types.h>
+#include <hexagon_protos.h>
+#endif
 
 typedef struct {
     void *pv;
@@ -28,8 +32,21 @@ __attribute__((weak)) extern int qurt_mem_region_create(uint32_t *region, uint32
 __attribute__((weak)) extern int qurt_mem_region_delete(uint32_t region);
 __attribute__((weak)) extern int qurt_mem_region_query(uint32_t *region, uint32_t vaddr, uint32_t paddr);
 __attribute__((weak)) extern int qurt_thread_create(void *tid, void *attr, void (*entry)(void *), void *arg);
+__attribute__((weak)) extern int qurt_thread_attr_get(unsigned int tid, void *attr);
+__attribute__((weak)) extern void qurt_thread_attr_init(void *attr);
+__attribute__((weak)) extern void qurt_thread_attr_set_name(void *attr, char *name);
+__attribute__((weak)) extern void qurt_thread_attr_set_stack_addr(void *attr, void *addr);
+__attribute__((weak)) extern void qurt_thread_attr_set_stack_size(void *attr, unsigned int size);
+__attribute__((weak)) extern void qurt_thread_attr_set_priority(void *attr, unsigned short prio);
+__attribute__((weak)) extern int qurt_thread_join(unsigned int tid, int *status);
+__attribute__((weak)) extern void qurt_thread_exit(int status);
+__attribute__((weak)) extern unsigned int qurt_thread_get_id(void);
+__attribute__((weak)) extern int qurt_thread_get_priority(unsigned int tid);
 __attribute__((weak)) extern int pthread_create(void *tid, const void *attr, void *(*entry)(void *), void *arg);
 __attribute__((weak)) extern int pthread_join(uint32_t tid, void **retval);
+__attribute__((weak)) extern int pthread_attr_init(void *attr);
+__attribute__((weak)) extern int pthread_attr_setstacksize(void *attr, size_t stacksize);
+__attribute__((weak)) extern int pthread_attr_destroy(void *attr);
 
 typedef struct {
     uint64_t opaque[32];
@@ -66,6 +83,13 @@ __attribute__((weak)) extern int HAP_compute_res_hmx_unlock(unsigned int ctx);
 __attribute__((weak)) extern int HAP_compute_res_hmx_lock2(unsigned int ctx, unsigned int type);
 __attribute__((weak)) extern int HAP_compute_res_hmx_unlock2(unsigned int ctx, unsigned int type);
 __attribute__((weak)) extern void *dlsym(void *handle, const char *symbol);
+__attribute__((weak)) extern int w_cr_attr_init(void *attr) __asm__("compute_resource_attr_init");
+__attribute__((weak)) extern int w_cr_attr_init_v2(void *attr, unsigned sz, unsigned ver) __asm__("compute_resource_attr_init_v2");
+__attribute__((weak)) extern int w_cr_attr_set_hmx_param(void *attr, uint8_t enable) __asm__("compute_resource_attr_set_hmx_param");
+__attribute__((weak)) extern unsigned w_cr_acquire(void *attr, unsigned timeout_us) __asm__("compute_resource_acquire");
+__attribute__((weak)) extern int w_cr_release(unsigned ctx) __asm__("compute_resource_release");
+__attribute__((weak)) extern int w_cr_hmx_lock(unsigned ctx) __asm__("compute_resource_hmx_lock");
+__attribute__((weak)) extern int w_cr_hmx_unlock(unsigned ctx) __asm__("compute_resource_hmx_unlock");
 
 static inline uint64_t read_upcycle(void) {
     uint64_t val;
@@ -103,7 +127,9 @@ enum {
     SYM_HAP_QUERY_AVAIL_VTCM     = 1u << 20,
 };
 
+#ifndef __hexagon__
 typedef int32_t HVX_Vector __attribute__((__vector_size__(128))) __attribute__((aligned(128)));
+#endif
 
 static int op_ping(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 1 || n_out < 1) return -1;
@@ -512,6 +538,54 @@ static void *hvx_ceiling_worker(void *raw) {
     return NULL;
 }
 
+typedef struct {
+    char     name[16];
+    uint8_t  tcb_partition;
+    uint8_t  affinity;
+    uint16_t priority;
+    uint16_t asid_bus;
+    uint16_t timetest_id;
+    uint32_t stack_size;
+    void    *stack_addr;
+    uint32_t detachstate;
+    uint32_t pad[7];
+} qurt_thread_attr_compat_t;
+_Static_assert(sizeof(qurt_thread_attr_compat_t) == 64u, "qurt_thread_attr_compat_t size");
+_Static_assert(__builtin_offsetof(qurt_thread_attr_compat_t, priority) == 18u, "qurt priority offset");
+_Static_assert(__builtin_offsetof(qurt_thread_attr_compat_t, stack_size) == 24u, "qurt stack_size offset");
+_Static_assert(__builtin_offsetof(qurt_thread_attr_compat_t, stack_addr) == 28u, "qurt stack_addr offset");
+
+static uint8_t g_probe_worker_stacks[4][32768] __attribute__((aligned(64)));
+
+static void hvx_ceiling_qurt_entry(void *raw) {
+    (void)hvx_ceiling_worker(raw);
+    if (qurt_thread_exit) qurt_thread_exit(0);
+}
+
+static int probe_can_qurt_threads(void) {
+    return qurt_thread_create && qurt_thread_join && qurt_thread_attr_get && qurt_thread_get_id;
+}
+
+static int probe_spawn_qurt(unsigned int *tid, uint32_t slot, void (*entry)(void *), void *arg) {
+    qurt_thread_attr_compat_t attr;
+    __builtin_memset(&attr, 0, sizeof(attr));
+    unsigned int me = qurt_thread_get_id();
+    if (qurt_thread_attr_get(me, (void *)&attr) != 0) return -1;
+    uintptr_t sp_sample = (uintptr_t)&attr;
+    uintptr_t cur_lo = (uintptr_t)attr.stack_addr;
+    uintptr_t cur_sz = (uintptr_t)attr.stack_size;
+    if (cur_sz < 1024u || sp_sample < cur_lo || sp_sample >= cur_lo + cur_sz) return -2;
+    attr.name[0] = 'a';
+    attr.name[1] = 'p';
+    attr.name[2] = 'w';
+    attr.name[3] = (char)('0' + (slot & 3u));
+    attr.name[4] = '\0';
+    attr.stack_addr = g_probe_worker_stacks[slot & 3u];
+    attr.stack_size = sizeof(g_probe_worker_stacks[0]);
+    attr.detachstate = 0u;
+    return qurt_thread_create((void *)tid, (void *)&attr, entry, arg);
+}
+
 static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 2 || n_out < 1) return -1;
     if (pra[1].buf.nLen < 16 || pra[n_in].buf.nLen < 64) return -2;
@@ -527,7 +601,8 @@ static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     uint64_t *out = (uint64_t *)pra[n_in].buf.pv;
     for (int i = 0; i < 8; i++) out[i] = 0;
-    out[5] = (pthread_create && pthread_join) ? 1u : 0u;
+    int use_qurt = probe_can_qurt_threads();
+    out[5] = use_qurt ? 2u : ((pthread_create && pthread_join) ? 1u : 0u);
 
     void *vtcm = NULL;
     const HVX_Vector *target_buf = (const HVX_Vector *)pra[0].buf.pv;
@@ -554,14 +629,14 @@ static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
     }
 
-    if (n_threads > 1 && (!pthread_create || !pthread_join)) {
+    if (n_threads > 1 && !use_qurt && (!pthread_create || !pthread_join)) {
         if (vtcm) HAP_release_VTCM(vtcm);
         out[0] = 3;
         return 0;
     }
 
     hvx_worker_arg_t wargs[4];
-    uint32_t tids[4] = {0, 0, 0, 0};
+    unsigned int tids[4] = {0, 0, 0, 0};
     volatile uint32_t barrier_start = 0;
     volatile uint32_t barrier_done = 0;
 
@@ -581,7 +656,10 @@ static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
 
     for (uint32_t t = 1; t < n_threads; t++) {
-        if (pthread_create(&tids[t], NULL, hvx_ceiling_worker, &wargs[t]) != 0) {
+        int rc = use_qurt
+            ? probe_spawn_qurt(&tids[t], t, hvx_ceiling_qurt_entry, &wargs[t])
+            : pthread_create(&tids[t], NULL, hvx_ceiling_worker, &wargs[t]);
+        if (rc != 0) {
             out[0] = 4;
             if (vtcm) HAP_release_VTCM(vtcm);
             return 0;
@@ -601,7 +679,12 @@ static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t c1 = read_upcycle();
 
     for (uint32_t t = 1; t < n_threads; t++) {
-        pthread_join(tids[t], NULL);
+        if (use_qurt) {
+            int st = 0;
+            qurt_thread_join(tids[t], &st);
+        } else {
+            pthread_join(tids[t], NULL);
+        }
     }
 
     uint64_t chk = 0;
@@ -678,45 +761,407 @@ static int op_probe_hmx(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     out[1] = dmask;
 
     if (HAP_power_set) {
-        static uint32_t hmx_ctx = 0xAE604D58u;
-        for (uint32_t t = 8; t <= 16; t++) {
-            uint64_t req[16];
-            for (int i = 0; i < 16; i++) req[i] = 0;
-            uint32_t *r32 = (uint32_t *)req;
-            r32[0] = t;
-            r32[1] = 1;
-            r32[2] = 1;
-            int rc = HAP_power_set((void *)&hmx_ctx, (void *)req);
-            out[2 + (t - 8)] = (uint32_t)rc;
-            if (rc == 0) {
-                r32[1] = 0;
-                r32[2] = 0;
-                HAP_power_set((void *)&hmx_ctx, (void *)req);
-            }
+        uint64_t hmx_ctx[2] = {0xAE604D58ULL, 0ULL};
+        struct { uint32_t type; uint32_t pad; uint32_t power_up; uint32_t pad2; } req_hmx = { 13u, 0u, 1u, 0u };
+        int rc = HAP_power_set((void *)hmx_ctx, (void *)&req_hmx);
+        out[2 + (13u - 8u)] = (uint32_t)rc;
+        if (rc == 0) {
+            req_hmx.power_up = 0u;
+            (void)HAP_power_set((void *)hmx_ctx, (void *)&req_hmx);
         }
         if (HAP_power_destroy) {
-            HAP_power_destroy((void *)&hmx_ctx);
+            HAP_power_destroy((void *)hmx_ctx);
         }
     }
 
     if (qurt_hmx_get_mode) {
         out[13] = (uint32_t)qurt_hmx_get_mode();
     }
-    if (qurt_hmx_lock) {
-        int rc = qurt_hmx_lock(0);
-        out[11] = (uint32_t)rc;
-        if (rc == 0 && qurt_hmx_unlock) {
-            out[12] = (uint32_t)qurt_hmx_unlock();
+
+    if (pra[n_in].buf.nLen >= 128u) {
+        for (int i = 16; i < 32; i++) out[i] = 0xEEEEEEEEu;
+        uint32_t cr_mask = 0;
+        int (*cr_attr_init)(void *) = w_cr_attr_init;
+        int (*cr_attr_init_v2)(void *, unsigned, unsigned) = w_cr_attr_init_v2;
+        int (*cr_set_hmx)(void *, uint8_t) = w_cr_attr_set_hmx_param;
+        unsigned (*cr_acquire)(void *, unsigned) = w_cr_acquire;
+        int (*cr_release)(unsigned) = w_cr_release;
+        int (*cr_lock)(unsigned) = w_cr_hmx_lock;
+        int (*cr_unlock)(unsigned) = w_cr_hmx_unlock;
+        if (cr_attr_init) cr_mask |= 1u << 0;
+        if (cr_attr_init_v2) cr_mask |= 1u << 1;
+        if (cr_set_hmx) cr_mask |= 1u << 2;
+        if (cr_acquire) cr_mask |= 1u << 3;
+        if (cr_release) cr_mask |= 1u << 4;
+        if (cr_lock) cr_mask |= 1u << 5;
+        if (cr_unlock) cr_mask |= 1u << 6;
+        if (dlsym) {
+            static const char *const k_cr[7] = {
+                "compute_resource_attr_init",
+                "compute_resource_attr_init_v2",
+                "compute_resource_attr_set_hmx_param",
+                "compute_resource_acquire",
+                "compute_resource_release",
+                "compute_resource_hmx_lock",
+                "compute_resource_hmx_unlock",
+            };
+            void *ptrs[7] = {0};
+            for (int i = 0; i < 7; i++) {
+                void *p = dlsym(NULL, k_cr[i]);
+                ptrs[i] = p;
+                if (p) cr_mask |= (1u << (i + 8));
+            }
+            if (!cr_attr_init)    cr_attr_init    = (int (*)(void *))ptrs[0];
+            if (!cr_attr_init_v2) cr_attr_init_v2 = (int (*)(void *, unsigned, unsigned))ptrs[1];
+            if (!cr_set_hmx)      cr_set_hmx      = (int (*)(void *, uint8_t))ptrs[2];
+            if (!cr_acquire)      cr_acquire      = (unsigned (*)(void *, unsigned))ptrs[3];
+            if (!cr_release)      cr_release      = (int (*)(unsigned))ptrs[4];
+            if (!cr_lock)         cr_lock         = (int (*)(unsigned))ptrs[5];
+            if (!cr_unlock)       cr_unlock       = (int (*)(unsigned))ptrs[6];
         }
-    }
-    if (qurt_hmx_assign) {
-        int rc = qurt_hmx_assign(0, 0);
-        out[14] = (uint32_t)rc;
-        if (rc == 0 && qurt_hmx_release) {
-            out[15] = (uint32_t)qurt_hmx_release(0, 0);
+        out[16] = cr_mask;
+
+        if (HAP_power_set) {
+            uint64_t pctx[2] = {0xAE604D59ULL, 0ULL};
+            struct { uint32_t type; uint32_t pad; uint32_t power_up; uint32_t pad2; } req_hmx = { 13u, 0u, 1u, 0u };
+            int prc = HAP_power_set((void *)pctx, (void *)&req_hmx);
+            out[17] = (uint32_t)prc;
+            if ((cr_attr_init || cr_attr_init_v2) && cr_set_hmx && cr_acquire && cr_release && cr_lock && cr_unlock) {
+                compute_res_attr_buf_t attr;
+                for (int i = 0; i < 32; i++) attr.opaque[i] = 0;
+                int irc = cr_attr_init_v2 ? cr_attr_init_v2(&attr, sizeof(attr), 1u) : cr_attr_init(&attr);
+                out[18] = (uint32_t)irc;
+                if (irc == 0) {
+                    int src = cr_set_hmx(&attr, 1u);
+                    out[19] = (uint32_t)src;
+                    if (src == 0) {
+                        unsigned cid = cr_acquire(&attr, 100000u);
+                        out[20] = cid;
+                        if (cid != 0) {
+                            int lrc = cr_lock(cid);
+                            out[21] = (uint32_t)lrc;
+                            if (lrc == 0) {
+                                out[22] = (uint32_t)cr_unlock(cid);
+                            }
+                            out[23] = (uint32_t)cr_release(cid);
+                        }
+                    }
+                }
+            }
+            if (prc == 0) {
+                req_hmx.power_up = 0u;
+                (void)HAP_power_set((void *)pctx, (void *)&req_hmx);
+            }
+            if (HAP_power_destroy) HAP_power_destroy((void *)pctx);
         }
     }
     return 0;
+}
+
+typedef struct __attribute__((aligned(16))) {
+    void     *next;
+    uint32_t  ctrl;
+    void     *src;
+    void     *dst;
+} probe_udma_1d_t;
+
+typedef struct __attribute__((aligned(32))) {
+    void     *next;
+    uint32_t  ctrl;
+    void     *src;
+    void     *dst;
+    uint32_t  alloc_pad;
+    uint16_t  roi_width;
+    uint16_t  roi_height;
+    uint16_t  src_stride;
+    uint16_t  dst_stride;
+    uint16_t  src_width_off;
+    uint16_t  dst_width_off;
+} probe_udma_2d_t;
+
+static probe_udma_1d_t g_probe_udma_d1 __attribute__((aligned(64)));
+static probe_udma_2d_t g_probe_udma_d2 __attribute__((aligned(64)));
+static uint8_t g_probe_udma_src[8192] __attribute__((aligned(128)));
+
+static void probe_dcache_clean(const void *addr, uint32_t len) {
+    uintptr_t p = ((uintptr_t)addr) & ~(uintptr_t)31u;
+    uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
+    while (p < end) {
+        __asm__ volatile("dccleaninva(%0)" : : "r"(p) : "memory");
+        p += 32u;
+    }
+    __asm__ volatile("syncht" ::: "memory");
+}
+
+static int op_probe_udma(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    (void)n_in;
+    if (n_out < 1 || pra[n_in].buf.nLen < 64u) return -2;
+    uint32_t *out = (uint32_t *)pra[n_in].buf.pv;
+    for (int i = 0; i < 16; i++) out[i] = 0;
+
+    if (!HAP_request_VTCM || !HAP_release_VTCM) {
+        out[0] = 1u;
+        return 0;
+    }
+    void *vtcm = HAP_request_VTCM(256u * 1024u, 0u);
+    if (!vtcm) {
+        out[0] = 2u;
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < 8192u; i++) {
+        g_probe_udma_src[i] = (uint8_t)((i * 73u + 19u) & 0xffu);
+    }
+    probe_dcache_clean(g_probe_udma_src, 8192u);
+
+    uint8_t *dst1 = (uint8_t *)vtcm;
+    uint8_t *dst2 = (uint8_t *)vtcm + 8192u;
+    for (uint32_t i = 0; i < 4096u; i++) dst1[i] = 0xAAu;
+    for (uint32_t i = 0; i < 2048u; i++) dst2[i] = 0x55u;
+
+    int locked = 0;
+    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+
+    g_probe_udma_d1.next = NULL;
+    g_probe_udma_d1.ctrl = 4096u | (1u << 29);
+    g_probe_udma_d1.src = g_probe_udma_src;
+    g_probe_udma_d1.dst = dst1;
+    probe_dcache_clean(&g_probe_udma_d1, sizeof(g_probe_udma_d1));
+
+    uint64_t t0 = read_utimer();
+    __asm__ volatile("" ::: "memory");
+    Q6_dmstart_A(&g_probe_udma_d1);
+    uint32_t dm1 = 0u;
+    uint32_t to1 = 0u;
+    for (uint32_t it = 0u; it < 10000000u; it++) {
+        dm1 = (uint32_t)Q6_R_dmpoll();
+        if ((dm1 & 3u) != (uint32_t)HEXAGON_UDMA_DM0_STATUS_RUN) break;
+        if ((read_utimer() - t0) > 1920000ULL) { to1 = 1u; break; }
+        __asm__ volatile("pause(#16)");
+    }
+    uint64_t t1 = read_utimer();
+    uint32_t mm1 = 0u;
+    for (uint32_t i = 0; i < 4096u; i++) {
+        if (dst1[i] != g_probe_udma_src[i]) mm1++;
+    }
+    out[1] = dm1;
+    out[2] = to1;
+    out[3] = mm1;
+    out[4] = (uint32_t)(t1 - t0);
+
+    g_probe_udma_d2.next = NULL;
+    g_probe_udma_d2.ctrl = (1u << 24) | (1u << 29);
+    g_probe_udma_d2.src = g_probe_udma_src;
+    g_probe_udma_d2.dst = dst2;
+    g_probe_udma_d2.alloc_pad = 0u;
+    g_probe_udma_d2.roi_width = 256u;
+    g_probe_udma_d2.roi_height = 8u;
+    g_probe_udma_d2.src_stride = 512u;
+    g_probe_udma_d2.dst_stride = 256u;
+    g_probe_udma_d2.src_width_off = 0u;
+    g_probe_udma_d2.dst_width_off = 0u;
+    probe_dcache_clean(&g_probe_udma_d2, sizeof(g_probe_udma_d2));
+
+    uint64_t t2 = read_utimer();
+    __asm__ volatile("" ::: "memory");
+    Q6_dmstart_A(&g_probe_udma_d2);
+    uint32_t dm2 = 0u;
+    uint32_t to2 = 0u;
+    for (uint32_t it = 0u; it < 10000000u; it++) {
+        dm2 = (uint32_t)Q6_R_dmpoll();
+        if ((dm2 & 3u) != (uint32_t)HEXAGON_UDMA_DM0_STATUS_RUN) break;
+        if ((read_utimer() - t2) > 1920000ULL) { to2 = 1u; break; }
+        __asm__ volatile("pause(#16)");
+    }
+    uint64_t t3 = read_utimer();
+    uint32_t mm2 = 0u;
+    for (uint32_t r = 0; r < 8u; r++) {
+        for (uint32_t c = 0; c < 256u; c++) {
+            if (dst2[r * 256u + c] != g_probe_udma_src[r * 512u + c]) mm2++;
+        }
+    }
+    out[5] = dm2;
+    out[6] = to2;
+    out[7] = mm2;
+    out[8] = (uint32_t)(t3 - t2);
+
+    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    HAP_release_VTCM(vtcm);
+    return 0;
+}
+
+typedef struct {
+    uint32_t idx;
+    uint32_t hvx_ok;
+    uint32_t chk;
+    uint32_t tid_seen;
+} probe_thr_arg_t;
+
+static void probe_thr_work(probe_thr_arg_t *a) {
+    a->tid_seen = qurt_thread_get_id ? qurt_thread_get_id() : (a->idx + 1u);
+    int locked = 0;
+    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) {
+        locked = 1;
+        a->hvx_ok = 1u;
+    }
+    HVX_Vector va = __builtin_HEXAGON_V6_lvsplatw_128B((int32_t)(a->idx + 1u));
+    HVX_Vector vb = __builtin_HEXAGON_V6_lvsplatw_128B(0x100);
+    HVX_Vector vc = __builtin_HEXAGON_V6_vaddw_128B(va, vb);
+    uint32_t tmp[32] __attribute__((aligned(128)));
+    *(HVX_Vector *)tmp = vc;
+    a->chk = tmp[0] ^ tmp[31] ^ (a->idx + 1u);
+    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+}
+
+static void probe_thr_qurt_entry(void *raw) {
+    probe_thr_work((probe_thr_arg_t *)raw);
+    if (qurt_thread_exit) qurt_thread_exit(0);
+}
+
+static void *probe_thr_pthread_entry(void *raw) {
+    probe_thr_work((probe_thr_arg_t *)raw);
+    return NULL;
+}
+
+static int op_probe_threads(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (n_in < 1 || n_out < 1 || pra[0].buf.nLen < 4u || pra[n_in].buf.nLen < 64u) return -2;
+    uint32_t mode = *(const uint32_t *)pra[0].buf.pv;
+    uint32_t *out = (uint32_t *)pra[n_in].buf.pv;
+    for (int i = 0; i < 16; i++) out[i] = 0;
+
+    if (mode == 0u) {
+        uint32_t m = 0u;
+        if (qurt_thread_create) m |= 1u << 0;
+        if (qurt_thread_join) m |= 1u << 1;
+        if (qurt_thread_exit) m |= 1u << 2;
+        if (qurt_thread_attr_init) m |= 1u << 3;
+        if (qurt_thread_attr_set_name) m |= 1u << 4;
+        if (qurt_thread_attr_set_stack_addr) m |= 1u << 5;
+        if (qurt_thread_attr_set_stack_size) m |= 1u << 6;
+        if (qurt_thread_attr_set_priority) m |= 1u << 7;
+        if (qurt_thread_get_id) m |= 1u << 8;
+        if (qurt_thread_get_priority) m |= 1u << 9;
+        if (pthread_create) m |= 1u << 10;
+        if (pthread_join) m |= 1u << 11;
+        if (pthread_attr_init) m |= 1u << 12;
+        if (pthread_attr_setstacksize) m |= 1u << 13;
+        if (pthread_attr_destroy) m |= 1u << 14;
+        if (qurt_thread_attr_get) m |= 1u << 15;
+        out[0] = m;
+        if (qurt_thread_get_id) {
+            unsigned int me = qurt_thread_get_id();
+            out[1] = me;
+            if (qurt_thread_get_priority) out[2] = (uint32_t)qurt_thread_get_priority(me);
+            if (qurt_thread_attr_get && pra[n_in].buf.nLen >= 128u) {
+                uint32_t abuf[16];
+                for (int i = 0; i < 16; i++) abuf[i] = 0xDEADBEEFu;
+                out[3] = (uint32_t)qurt_thread_attr_get(me, (void *)abuf);
+                out[4] = (uint32_t)(uintptr_t)&abuf[0];
+                for (int i = 0; i < 16; i++) out[16 + i] = abuf[i];
+            }
+        }
+        return 0;
+    }
+
+    probe_thr_arg_t args[3];
+    for (uint32_t i = 0; i < 3u; i++) {
+        args[i].idx = i;
+        args[i].hvx_ok = 0u;
+        args[i].chk = 0u;
+        args[i].tid_seen = 0u;
+    }
+
+    if (mode == 1u) {
+        if (!probe_can_qurt_threads()) {
+            out[0] = 0xEEEE0001u;
+            return 0;
+        }
+        unsigned int tids[3] = {0, 0, 0};
+        uint32_t created = 0u;
+        for (uint32_t i = 0; i < 3u; i++) {
+            int rc = probe_spawn_qurt(&tids[i], i + 1u, probe_thr_qurt_entry, &args[i]);
+            out[1 + i] = (uint32_t)rc;
+            if (rc == 0) created++;
+        }
+        uint32_t joined = 0u;
+        for (uint32_t i = 0; i < 3u; i++) {
+            if (out[1 + i] == 0u) {
+                int st = -1;
+                int jrc = qurt_thread_join(tids[i], &st);
+                out[4 + i] = (uint32_t)jrc;
+                if (jrc == 0) joined++;
+            }
+        }
+        out[0] = 0u;
+        out[7] = created;
+        out[8] = joined;
+        out[9] = args[0].hvx_ok + args[1].hvx_ok + args[2].hvx_ok;
+        out[10] = args[0].chk;
+        out[11] = args[1].chk;
+        out[12] = args[2].chk;
+        out[13] = args[0].tid_seen;
+        out[14] = args[1].tid_seen;
+        out[15] = args[2].tid_seen;
+        return 0;
+    }
+
+    if (mode == 2u) {
+        if (!pthread_create || !pthread_join || !pthread_attr_init) {
+            out[0] = 0xEEEE0002u;
+            return 0;
+        }
+        uint64_t pattr[32];
+        for (int i = 0; i < 32; i++) pattr[i] = 0;
+        int arc = pthread_attr_init((void *)pattr);
+        out[15] = (uint32_t)arc;
+        if (arc == 0 && pthread_attr_setstacksize) {
+            (void)pthread_attr_setstacksize((void *)pattr, 16384u);
+        }
+        uint32_t tids[3] = {0, 0, 0};
+        uint32_t created = 0u;
+        for (uint32_t i = 0; i < 3u; i++) {
+            int rc = pthread_create(&tids[i], (const void *)pattr, probe_thr_pthread_entry, &args[i]);
+            out[1 + i] = (uint32_t)rc;
+            if (rc == 0) created++;
+        }
+        uint32_t joined = 0u;
+        for (uint32_t i = 0; i < 3u; i++) {
+            if (out[1 + i] == 0u) {
+                int jrc = pthread_join(tids[i], NULL);
+                out[4 + i] = (uint32_t)jrc;
+                if (jrc == 0) joined++;
+            }
+        }
+        if (pthread_attr_destroy) (void)pthread_attr_destroy((void *)pattr);
+        out[0] = 0u;
+        out[7] = created;
+        out[8] = joined;
+        out[9] = args[0].hvx_ok + args[1].hvx_ok + args[2].hvx_ok;
+        out[10] = args[0].chk;
+        out[11] = args[1].chk;
+        out[12] = args[2].chk;
+        return 0;
+    }
+
+    if (mode == 3u) {
+        if (!pthread_create || !pthread_join) {
+            out[0] = 0xEEEE0003u;
+            return 0;
+        }
+        uint32_t tid = 0u;
+        int rc = pthread_create(&tid, NULL, probe_thr_pthread_entry, &args[0]);
+        out[1] = (uint32_t)rc;
+        if (rc == 0) {
+            out[4] = (uint32_t)pthread_join(tid, NULL);
+            out[7] = 1u;
+            out[8] = (out[4] == 0u) ? 1u : 0u;
+        }
+        out[9] = args[0].hvx_ok;
+        out[10] = args[0].chk;
+        return 0;
+    }
+
+    return -3;
 }
 
 __attribute__((visibility("default")))
@@ -756,6 +1201,8 @@ int aegon_probe_skel_handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
         case 6: return op_ddr_bw(pra, n_in, n_out);
         case 7: return op_hvx_mt_ceiling(pra, n_in, n_out);
         case 8: return op_probe_hmx(pra, n_in, n_out);
+        case 9: return op_probe_udma(pra, n_in, n_out);
+        case 10: return op_probe_threads(pra, n_in, n_out);
         default: return -99;
     }
 }

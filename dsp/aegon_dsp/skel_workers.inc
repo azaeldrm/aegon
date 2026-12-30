@@ -170,6 +170,16 @@ static void *persistent_hvx_worker(void *arg) {
     }
 }
 
+#if defined(__hexagon__) && (__HVX_ARCH__ < 75)
+static uint8_t g_qurt_worker_stacks[MAX_WORKERS][32768] __attribute__((aligned(64)));
+
+static void persistent_hvx_worker_qurt(void *arg) {
+    (void)persistent_hvx_worker(arg);
+    __atomic_fetch_add(&g_ctx.workers_exited, 1u, __ATOMIC_RELEASE);
+    if (qurt_thread_exit) qurt_thread_exit(0);
+}
+#endif
+
 static inline void dispatch_current_job(void) {
     __atomic_store_n(&g_ctx.done_count, 0u, __ATOMIC_RELEASE);
     thread_handoff_sync();

@@ -18,8 +18,14 @@ const DSPRPC_CONTROL_LATENCY: c_uint = 1;
 const DSPRPC_CONTROL_UNSIGNED_MODULE: c_uint = 2;
 const DSPRPC_GET_DSP_INFO: c_uint = 2;
 const DSP_ATTR_ARCH_VER: u32 = 6;
-pub const MIN_HEXAGON_ARCH_VER: u32 = 0x75;
+pub const MIN_HEXAGON_ARCH_VER: u32 = 0x68;
+pub const DSP_SKEL_URI_V75: &str =
+    "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+pub const DSP_SKEL_URI_V68: &str =
+    "file:///libaegon_dsp_skel_v68.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+const RPC_PM_QOS: u32 = 1;
 const RPC_POLL_QOS: u32 = 3;
+const MIN_POLL_QOS_ARCH_VER: u32 = 0x69;
 pub const RPCMEM_HEAP_ID_SYSTEM: c_int = 25;
 pub const RPCMEM_DEFAULT_FLAGS: u32 = 1;
 
@@ -117,6 +123,15 @@ pub fn validate_dsp_arch_ver(raw_arch_ver: u32) -> Result<u32, String> {
     Ok(arch)
 }
 
+pub fn dsp_skel_uri_for_arch(raw_arch_ver: u32) -> Result<&'static str, String> {
+    let arch = validate_dsp_arch_ver(raw_arch_ver)?;
+    if arch >= 0x75 {
+        Ok(DSP_SKEL_URI_V75)
+    } else {
+        Ok(DSP_SKEL_URI_V68)
+    }
+}
+
 pub struct FastRpc {
     remote_session_control: FnRemoteSessionControl,
     remote_handle_control: Option<FnRemoteHandleControl>,
@@ -130,6 +145,7 @@ pub struct FastRpc {
     rpcmem_to_fd: Option<FnRpcmemToFd>,
     remote_mem_map: Option<FnRemoteMemMap>,
     remote_mem_unmap: Option<FnRemoteMemUnmap>,
+    dsp_arch: Option<u32>,
 }
 
 unsafe impl Send for FastRpc {}
@@ -202,7 +218,7 @@ impl FastRpc {
             return Err(format!("libcdsprpc.so unavailable: {last_err}"));
         }
 
-        let api = unsafe {
+        let mut api = unsafe {
             Self {
                 remote_session_control: load_sym(handle, "remote_session_control")?,
                 remote_handle_control: load_sym(handle, "remote_handle_control").ok(),
@@ -216,15 +232,26 @@ impl FastRpc {
                 rpcmem_to_fd: load_sym(handle, "rpcmem_to_fd").ok(),
                 remote_mem_map: load_sym(handle, "remote_mem_map").ok(),
                 remote_mem_unmap: load_sym(handle, "remote_mem_unmap").ok(),
+                dsp_arch: None,
             }
         };
         if let Ok(init) = unsafe { load_sym::<FnRpcmemInit>(handle, "rpcmem_init") } {
             unsafe { init() };
         }
-        if let Some(raw) = api.query_dsp_arch_ver()? {
-            validate_dsp_arch_ver(raw)?;
-        }
+        api.dsp_arch = if let Some(raw) = api.query_dsp_arch_ver()? {
+            Some(validate_dsp_arch_ver(raw)?)
+        } else {
+            None
+        };
         Ok(api)
+    }
+
+    pub fn dsp_arch(&self) -> Option<u32> {
+        self.dsp_arch
+    }
+
+    pub fn dsp_skel_uri(&self) -> Result<&'static str, String> {
+        dsp_skel_uri_for_arch(self.dsp_arch.unwrap_or(0x75))
     }
 
     pub fn query_dsp_arch_ver(&self) -> Result<Option<u32>, String> {
@@ -278,18 +305,22 @@ impl FastRpc {
         let rc = unsafe { (self.remote_handle64_open)(c_uri.as_ptr(), &mut h) };
         if rc == 0 {
             if let Some(ctrl) = self.remote_handle64_control {
-                let mut lc = RemoteRpcControlLatency {
-                    enable: RPC_POLL_QOS,
-                    latency: 1000,
+                let set_latency = |enable: u32, latency: u32| {
+                    let mut lc = RemoteRpcControlLatency { enable, latency };
+                    unsafe {
+                        ctrl(
+                            h,
+                            DSPRPC_CONTROL_LATENCY,
+                            (&mut lc as *mut RemoteRpcControlLatency).cast(),
+                            std::mem::size_of::<RemoteRpcControlLatency>() as u32,
+                        )
+                    }
                 };
-                let _ = unsafe {
-                    ctrl(
-                        h,
-                        DSPRPC_CONTROL_LATENCY,
-                        (&mut lc as *mut RemoteRpcControlLatency).cast(),
-                        std::mem::size_of::<RemoteRpcControlLatency>() as u32,
-                    )
-                };
+                if self.dsp_arch.is_some_and(|a| a < MIN_POLL_QOS_ARCH_VER)
+                    || set_latency(RPC_POLL_QOS, 1000) != 0
+                {
+                    let _ = set_latency(RPC_PM_QOS, 100);
+                }
             }
             Ok(h)
         } else {
@@ -817,6 +848,7 @@ pub(crate) mod test_va_rpc {
                 rpcmem_to_fd: Some(mock_to_fd),
                 remote_mem_map: Some(mock_map),
                 remote_mem_unmap: Some(mock_unmap),
+                dsp_arch: None,
             });
             Self { _guard: guard, rpc }
         }
@@ -883,6 +915,7 @@ mod tests {
             rpcmem_to_fd: None,
             remote_mem_map: None,
             remote_mem_unmap: None,
+            dsp_arch: None,
         };
 
         let before = INVOKE_CALLS.load(Ordering::SeqCst);
@@ -924,6 +957,7 @@ mod tests {
             rpcmem_to_fd: None,
             remote_mem_map: None,
             remote_mem_unmap: None,
+            dsp_arch: None,
         };
 
         let calls_before = ALLOC_CALLS.load(Ordering::SeqCst);
@@ -1046,6 +1080,7 @@ mod tests {
             rpcmem_to_fd: None,
             remote_mem_map: None,
             remote_mem_unmap: None,
+            dsp_arch: None,
         };
 
         INIT_CALLS.store(0, Ordering::SeqCst);
@@ -1093,28 +1128,139 @@ mod tests {
     }
 
     #[test]
-    fn validate_dsp_arch_ver_enforces_hexagon_v75_minimum() {
+    fn validate_dsp_arch_ver_enforces_hexagon_v68_minimum() {
         let zero_err = validate_dsp_arch_ver(0x0000).unwrap_err();
         assert!(zero_err.contains("v0"), "unexpected err: {zero_err}");
-        assert!(zero_err.contains("v75"), "unexpected err: {zero_err}");
+        assert!(zero_err.contains("v68"), "unexpected err: {zero_err}");
 
-        let sd888_err = validate_dsp_arch_ver(0x8d68).unwrap_err();
-        assert!(sd888_err.contains("v68"), "unexpected err: {sd888_err}");
-        assert!(sd888_err.contains("v75"), "unexpected err: {sd888_err}");
-        assert!(sd888_err.contains("0x8d68"), "unexpected err: {sd888_err}");
+        let v66_err = validate_dsp_arch_ver(0x0066).unwrap_err();
+        assert!(v66_err.contains("v66"), "unexpected err: {v66_err}");
+        assert!(v66_err.contains("v68"), "unexpected err: {v66_err}");
 
-        let v69_err = validate_dsp_arch_ver(0x0069).unwrap_err();
-        assert!(v69_err.contains("v69"), "unexpected err: {v69_err}");
-        assert!(v69_err.contains("v75"), "unexpected err: {v69_err}");
+        let v67_err = validate_dsp_arch_ver(0x0067).unwrap_err();
+        assert!(v67_err.contains("v67"), "unexpected err: {v67_err}");
+        assert!(v67_err.contains("v68"), "unexpected err: {v67_err}");
 
-        let v73_err = validate_dsp_arch_ver(0x0073).unwrap_err();
-        assert!(v73_err.contains("v73"), "unexpected err: {v73_err}");
-        assert!(v73_err.contains("v75"), "unexpected err: {v73_err}");
+        let masked_v66_err = validate_dsp_arch_ver(0x8d66).unwrap_err();
+        assert!(masked_v66_err.contains("v66"), "unexpected err: {masked_v66_err}");
+        assert!(masked_v66_err.contains("v68"), "unexpected err: {masked_v66_err}");
+        assert!(masked_v66_err.contains("0x8d66"), "unexpected err: {masked_v66_err}");
 
+        assert_eq!(validate_dsp_arch_ver(0x0068), Ok(0x68));
+        assert_eq!(validate_dsp_arch_ver(0x8d68), Ok(0x68));
+        assert_eq!(validate_dsp_arch_ver(0x0069), Ok(0x69));
+        assert_eq!(validate_dsp_arch_ver(0x1008c69), Ok(0x69));
+        assert_eq!(validate_dsp_arch_ver(0x0073), Ok(0x73));
+        assert_eq!(validate_dsp_arch_ver(0x0074), Ok(0x74));
         assert_eq!(validate_dsp_arch_ver(0x0075), Ok(0x75));
         assert_eq!(validate_dsp_arch_ver(0x8d75), Ok(0x75));
         assert_eq!(validate_dsp_arch_ver(0x0079), Ok(0x79));
         assert_eq!(validate_dsp_arch_ver(0x0081), Ok(0x81));
+    }
+
+    #[test]
+    fn dsp_skel_uri_for_arch_routes_v68_and_v75_skeletons() {
+        for raw in [0x66u32, 0x67, 0x8d66] {
+            let err = dsp_skel_uri_for_arch(raw).unwrap_err();
+            assert!(err.contains("v68"), "unexpected err for 0x{raw:x}: {err}");
+        }
+        for raw in [0x68u32, 0x8d68, 0x69, 0x1008c69, 0x73, 0x74] {
+            assert_eq!(
+                dsp_skel_uri_for_arch(raw),
+                Ok(DSP_SKEL_URI_V68),
+                "expected v68 URI for 0x{raw:x}"
+            );
+        }
+        for raw in [0x75u32, 0x8d75, 0x79] {
+            assert_eq!(
+                dsp_skel_uri_for_arch(raw),
+                Ok(DSP_SKEL_URI_V75),
+                "expected v75 URI for 0x{raw:x}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_latency_qos_skips_poll_on_v68_and_falls_back_on_error() {
+        static CALLS: OnceLock<Mutex<Vec<(u32, u32)>>> = OnceLock::new();
+        static FAIL_POLL: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn dummy_sc(_: u32, _: *mut c_void, _: u32) -> c_int { 0 }
+        unsafe extern "C" fn dummy_open(_: *const c_char, h: *mut u64) -> c_int {
+            unsafe { *h = 7 };
+            0
+        }
+        unsafe extern "C" fn dummy_invoke(_: u64, _: u32, _: *mut RemoteArg) -> c_int { 0 }
+        unsafe extern "C" fn dummy_close(_: u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_alloc(_: c_int, _: u32, _: c_int) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn dummy_free(_: *mut c_void) {}
+        unsafe extern "C" fn record_ctrl(
+            handle: u64,
+            req: u32,
+            data: *mut c_void,
+            len: u32,
+        ) -> c_int {
+            assert_eq!(handle, 7);
+            assert_eq!(req, DSPRPC_CONTROL_LATENCY);
+            assert_eq!(len, 8);
+            let lc = unsafe { &*(data.cast::<RemoteRpcControlLatency>()) };
+            CALLS
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap()
+                .push((lc.enable, lc.latency));
+            if lc.enable == RPC_POLL_QOS && FAIL_POLL.load(Ordering::SeqCst) {
+                0xe
+            } else {
+                0
+            }
+        }
+
+        let make_rpc = |dsp_arch| FastRpc {
+            remote_session_control: dummy_sc,
+            remote_handle_control: None,
+            remote_handle64_open: dummy_open,
+            remote_handle64_invoke: dummy_invoke,
+            remote_handle64_close: dummy_close,
+            remote_handle64_control: Some(record_ctrl),
+            rpcmem_alloc2: None,
+            rpcmem_alloc: dummy_alloc,
+            rpcmem_free: dummy_free,
+            rpcmem_to_fd: None,
+            remote_mem_map: None,
+            remote_mem_unmap: None,
+            dsp_arch,
+        };
+
+        let calls = CALLS.get_or_init(|| Mutex::new(Vec::new()));
+
+        calls.lock().unwrap().clear();
+        FAIL_POLL.store(false, Ordering::SeqCst);
+        let v68 = make_rpc(Some(0x68));
+        assert_eq!(v68.dsp_arch(), Some(0x68));
+        assert_eq!(v68.dsp_skel_uri(), Ok(DSP_SKEL_URI_V68));
+        assert_eq!(v68.open(DSP_SKEL_URI_V68), Ok(7));
+        assert_eq!(*calls.lock().unwrap(), vec![(RPC_PM_QOS, 100)]);
+
+        calls.lock().unwrap().clear();
+        let v69 = make_rpc(Some(0x69));
+        assert_eq!(v69.dsp_arch(), Some(0x69));
+        assert_eq!(v69.dsp_skel_uri(), Ok(DSP_SKEL_URI_V68));
+        assert_eq!(v69.open(DSP_SKEL_URI_V68), Ok(7));
+        assert_eq!(*calls.lock().unwrap(), vec![(RPC_POLL_QOS, 1000)]);
+
+        calls.lock().unwrap().clear();
+        FAIL_POLL.store(true, Ordering::SeqCst);
+        let unknown = make_rpc(None);
+        assert_eq!(unknown.dsp_arch(), None);
+        assert_eq!(unknown.dsp_skel_uri(), Ok(DSP_SKEL_URI_V75));
+        assert_eq!(unknown.open(DSP_SKEL_URI_V75), Ok(7));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(RPC_POLL_QOS, 1000), (RPC_PM_QOS, 100)]
+        );
     }
 
     #[test]
@@ -1153,6 +1299,7 @@ mod tests {
             rpcmem_to_fd: None,
             remote_mem_map: None,
             remote_mem_unmap: None,
+            dsp_arch: None,
         };
 
         assert_eq!(make_rpc(None).query_dsp_arch_ver(), Ok(None));

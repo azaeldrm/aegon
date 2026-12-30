@@ -4,10 +4,13 @@ import re
 
 from policy.repo import (
     ABI_SRC,
+    APP_KOTLIN,
     DSP_SRC,
+    EXPO_KOTLIN,
     HEXAGON_SRC,
     RUST_CONST,
     RUST_STRUCT,
+    SDK_KOTLIN,
     Source,
     code_of,
     evaluate,
@@ -140,4 +143,54 @@ def check_engine_rules(repo: Source) -> list[str]:
     session = variants(code_of(repo, f"{ABI_SRC}session_inner.rs"), "supports_prefill_spans", "SessionInner")
     if not model or model - session:
         bad.append(f"{ABI_SRC}model.rs: supports_vision allows {sorted(model - session)}, supports_prefill_spans does not")
+    return bad
+
+
+DUAL_SKELETONS = ("libaegon_dsp_skel.so", "libaegon_dsp_skel_v68.so")
+DSP_PACKAGING_FILES = (
+    "scripts/build-android.sh",
+    "scripts/build-aar.sh",
+    "scripts/build-apk.sh",
+    "scripts/verify-apk.sh",
+    "scripts/verify-aar/verify.py",
+    "scripts/package-release.sh",
+    "scripts/package-release/validate.py",
+    "scripts/consumer-smoke.sh",
+    "android/aegon-sdk/aegon-android/build.gradle.kts",
+    f"{SDK_KOTLIN}DspAssetExtractor.kt",
+    f"{APP_KOTLIN}engine/DspAssets.kt",
+    f"{EXPO_KOTLIN}DspAssets.kt",
+    "bindings/expo-aegon/scripts/sync-libs.sh",
+    "bindings/expo-aegon/android/gradle/aegon-native.gradle",
+)
+
+
+def check_dsp_packaging(repo: Source) -> list[str]:
+    bad: list[str] = []
+    for path in DSP_PACKAGING_FILES:
+        text = repo.read(path)
+        if text is None:
+            bad.append(f"{path}: missing")
+            continue
+        code = code_of(repo, path)
+        for skel in DUAL_SKELETONS:
+            if skel not in code:
+                bad.append(f"{path}: missing dual-skeleton reference {skel}")
+    build_script = "scripts/build-android.sh"
+    build_code = code_of(repo, build_script)
+    v68_block = re.search(
+        r"-mcpu=hexagonv68.*?-o\s+\"\$\{OUT_DIR\}/dsp/libaegon_dsp_skel_v68\.so\"",
+        build_code,
+        re.S,
+    )
+    if v68_block is None:
+        bad.append(f"{build_script}: missing Hexagon v68 skeleton build command")
+    else:
+        cmd = v68_block[0]
+        if "-mhvx=v68" not in cmd:
+            bad.append(f"{build_script}: Hexagon v68 build command missing -mhvx=v68")
+        if "-Wl,-soname,libaegon_dsp_skel_v68.so" not in cmd:
+            bad.append(f"{build_script}: Hexagon v68 build command missing -Wl,-soname,libaegon_dsp_skel_v68.so")
+        if "-mhmx" in cmd:
+            bad.append(f"{build_script}: Hexagon v68 build command must not pass -mhmx")
     return bad

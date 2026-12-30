@@ -22,6 +22,20 @@ echo "=== Building Hexagon v75 DSP skeleton (upstream LLVM) ==="
   -o "${OUT_DIR}/dsp/libaegon_dsp_skel.so"
 (cd "${OUT_DIR}/dsp" && sha256sum libaegon_dsp_skel.so > libaegon_dsp_skel.so.sha256)
 
+echo "=== Building Hexagon v68 DSP skeleton (upstream LLVM) ==="
+"${LLVM_BIN}/clang" \
+  --target=hexagon-unknown-unknown-elf \
+  -mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b \
+  -Wall -Werror -O3 -fno-math-errno -fno-trapping-math -ffinite-math-only -fPIC -shared -nostdlib \
+  -fuse-ld=lld \
+  -Wl,-soname,libaegon_dsp_skel_v68.so \
+  -Wl,--allow-shlib-undefined \
+  -Wl,-z,max-page-size=4096 -Wl,-z,common-page-size=4096 \
+  -Wl,-z,separate-loadable-segments -Wl,-z,norelro \
+  "${ROOT_DIR}/dsp/aegon_dsp/aegon_dsp_skel.c" \
+  -o "${OUT_DIR}/dsp/libaegon_dsp_skel_v68.so"
+(cd "${OUT_DIR}/dsp" && sha256sum libaegon_dsp_skel_v68.so > libaegon_dsp_skel_v68.so.sha256)
+
 CARGO_BIN="${CARGO:-$(command -v cargo || echo "${HOME}/.cargo/bin/cargo")}"
 if [[ -z "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-}" || -z "${CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER:-}" ]]; then
   NDK_ROOT="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}"
@@ -87,6 +101,7 @@ cp "${ROOT_DIR}/include/aegon.h" "${OUT_DIR}/include/"
 
 cp "${ARM64_OUT}/libaegon.so" "${OUT_DIR}/"
 cp "${OUT_DIR}/dsp/libaegon_dsp_skel.so" "${OUT_DIR}/"
+cp "${OUT_DIR}/dsp/libaegon_dsp_skel_v68.so" "${OUT_DIR}/"
 cp "${ARM64_OUT}/aegon-cli" "${OUT_DIR}/"
 cp "${ARM64_OUT}/aegon_pack" "${OUT_DIR}/aegon-pack"
 cp "${ARM64_OUT}/hvx_gemv_bench" "${OUT_DIR}/"

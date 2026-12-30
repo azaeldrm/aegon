@@ -88,6 +88,8 @@ REQUIRED_FILES=(
   "lib/x86_64/libaegon.so"
   "dsp/libaegon_dsp_skel.so"
   "dsp/libaegon_dsp_skel.so.sha256"
+  "dsp/libaegon_dsp_skel_v68.so"
+  "dsp/libaegon_dsp_skel_v68.so.sha256"
   "include/aegon.h"
 )
 
@@ -102,18 +104,25 @@ if [[ "${missing}" -ne 0 ]]; then
   exit 1
 fi
 
-DSP_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so"
-DSP_SHA_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so.sha256"
-EXPECTED_DSP_SHA="$(read_sha256_sidecar "${DSP_SHA_SRC}")"
-if [[ ! "${EXPECTED_DSP_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
-  echo "ERROR: Malformed SHA-256 sidecar in ${DSP_SHA_SRC}: $(cat "${DSP_SHA_SRC}")" >&2
-  exit 1
-fi
-ACTUAL_DSP_SHA="$(sha256_of_file "${DSP_SRC}")"
-if [[ "${ACTUAL_DSP_SHA}" != "${EXPECTED_DSP_SHA}" ]]; then
-  echo "ERROR: DSP skeleton SHA-256 mismatch for ${DSP_SRC}: expected ${EXPECTED_DSP_SHA} from ${DSP_SHA_SRC}, got ${ACTUAL_DSP_SHA}" >&2
-  exit 1
-fi
+DSP_SKELS=(
+  "libaegon_dsp_skel.so"
+  "libaegon_dsp_skel_v68.so"
+)
+
+for skel_name in "${DSP_SKELS[@]}"; do
+  DSP_SRC="${DIST_DIR}/dsp/${skel_name}"
+  DSP_SHA_SRC="${DIST_DIR}/dsp/${skel_name}.sha256"
+  EXPECTED_DSP_SHA="$(read_sha256_sidecar "${DSP_SHA_SRC}")"
+  if [[ ! "${EXPECTED_DSP_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: Malformed SHA-256 sidecar in ${DSP_SHA_SRC}: $(cat "${DSP_SHA_SRC}")" >&2
+    exit 1
+  fi
+  ACTUAL_DSP_SHA="$(sha256_of_file "${DSP_SRC}")"
+  if [[ "${ACTUAL_DSP_SHA}" != "${EXPECTED_DSP_SHA}" ]]; then
+    echo "ERROR: DSP skeleton SHA-256 mismatch for ${DSP_SRC}: expected ${EXPECTED_DSP_SHA} from ${DSP_SHA_SRC}, got ${ACTUAL_DSP_SHA}" >&2
+    exit 1
+  fi
+done
 
 JNILIBS_ROOT="${MODULE_DIR}/src/main/jniLibs"
 ASSETS_DSP_DIR="${MODULE_DIR}/src/main/assets/dsp"
@@ -130,8 +139,10 @@ mkdir -p \
 
 cp -f "${DIST_DIR}/lib/arm64-v8a/libaegon.so" "${JNILIBS_ROOT}/arm64-v8a/libaegon.so"
 cp -f "${DIST_DIR}/lib/x86_64/libaegon.so" "${JNILIBS_ROOT}/x86_64/libaegon.so"
-cp -f "${DSP_SRC}" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
-cp -f "${DSP_SHA_SRC}" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so.sha256"
+for skel_name in "${DSP_SKELS[@]}"; do
+  cp -f "${DIST_DIR}/dsp/${skel_name}" "${ASSETS_DSP_DIR}/${skel_name}"
+  cp -f "${DIST_DIR}/dsp/${skel_name}.sha256" "${ASSETS_DSP_DIR}/${skel_name}.sha256"
+done
 cp -f "${DIST_DIR}/include/aegon.h" "${PREBUILT_INC_DIR}/aegon.h"
 
 echo "=== Synced native inputs into android/aegon-sdk/aegon-android/ ==="
@@ -140,6 +151,8 @@ ls -lh \
   "${JNILIBS_ROOT}/x86_64/libaegon.so" \
   "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so" \
   "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so.sha256" \
+  "${ASSETS_DSP_DIR}/libaegon_dsp_skel_v68.so" \
+  "${ASSETS_DSP_DIR}/libaegon_dsp_skel_v68.so.sha256" \
   "${PREBUILT_INC_DIR}/aegon.h"
 
 if [[ -z "${ANDROID_HOME:-}" ]]; then

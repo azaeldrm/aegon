@@ -37,6 +37,8 @@ class PackageReleaseTest(unittest.TestCase):
         pack_bin = make_elf64(e_machine=183, e_type=3, payload=legit_rodata)
         dsp_so = make_elf32_hexagon(payload=b"aegon-hvx-v75")
         dsp_sha = hashlib.sha256(dsp_so).hexdigest()
+        dsp_v68_so = make_elf32_hexagon(payload=b"aegon-hvx-v68")
+        dsp_v68_sha = hashlib.sha256(dsp_v68_so).hexdigest()
 
         (self.dist / "lib" / "arm64-v8a").mkdir(parents=True)
         (self.dist / "lib" / "x86_64").mkdir(parents=True)
@@ -48,6 +50,10 @@ class PackageReleaseTest(unittest.TestCase):
         (self.dist / "dsp" / "libaegon_dsp_skel.so").write_bytes(dsp_so)
         (self.dist / "dsp" / "libaegon_dsp_skel.so.sha256").write_text(
             f"{dsp_sha}  libaegon_dsp_skel.so\n", encoding="utf-8"
+        )
+        (self.dist / "dsp" / "libaegon_dsp_skel_v68.so").write_bytes(dsp_v68_so)
+        (self.dist / "dsp" / "libaegon_dsp_skel_v68.so.sha256").write_text(
+            f"{dsp_v68_sha}  libaegon_dsp_skel_v68.so\n", encoding="utf-8"
         )
         shutil.copy2(ROOT / "include" / "aegon.h", self.dist / "include" / "aegon.h")
         (self.dist / "aegon-cli").write_bytes(cli_bin)
@@ -136,6 +142,8 @@ class PackageReleaseTest(unittest.TestCase):
                 "aegon-native-android-v0.2.0/bin/aegon-pack",
                 "aegon-native-android-v0.2.0/dsp/libaegon_dsp_skel.so",
                 "aegon-native-android-v0.2.0/dsp/libaegon_dsp_skel.so.sha256",
+                "aegon-native-android-v0.2.0/dsp/libaegon_dsp_skel_v68.so",
+                "aegon-native-android-v0.2.0/dsp/libaegon_dsp_skel_v68.so.sha256",
                 "aegon-native-android-v0.2.0/include/aegon.h",
                 "aegon-native-android-v0.2.0/lib/arm64-v8a/libaegon.so",
                 "aegon-native-android-v0.2.0/lib/x86_64/libaegon.so",
@@ -155,6 +163,8 @@ class PackageReleaseTest(unittest.TestCase):
             "package/android/prebuilt/lib/x86_64/libaegon.so",
             "package/android/prebuilt/dsp/libaegon_dsp_skel.so",
             "package/android/prebuilt/dsp/libaegon_dsp_skel.so.sha256",
+            "package/android/prebuilt/dsp/libaegon_dsp_skel_v68.so",
+            "package/android/prebuilt/dsp/libaegon_dsp_skel_v68.so.sha256",
             "package/android/prebuilt/include/aegon.h",
         ):
             self.assertIn(req, expo_names)
@@ -201,18 +211,19 @@ class PackageReleaseTest(unittest.TestCase):
             ("lib/x86_64/libaegon.so", make_elf64(e_machine=183), "machine=62"),
             ("lib/arm64-v8a/libaegon.so", make_elf64(e_machine=62), "machine=183"),
             ("dsp/libaegon_dsp_skel.so", make_elf64(e_machine=183), "ELF32"),
+            ("dsp/libaegon_dsp_skel_v68.so", make_elf64(e_machine=183), "ELF32"),
         ]
         for rel, bad_bytes, expected_err in cases:
             with self.subTest(rel=rel):
                 target = self.dist / rel
                 saved = target.read_bytes()
-                sha_path = self.dist / "dsp" / "libaegon_dsp_skel.so.sha256"
-                saved_sha = sha_path.read_text(encoding="utf-8")
+                sha_path = self.dist / f"{rel}.sha256" if rel.startswith("dsp/") else None
+                saved_sha = sha_path.read_text(encoding="utf-8") if sha_path is not None else None
                 try:
                     target.write_bytes(bad_bytes)
-                    if rel.startswith("dsp/"):
+                    if sha_path is not None:
                         sha_path.write_text(
-                            f"{hashlib.sha256(bad_bytes).hexdigest()}  libaegon_dsp_skel.so\n",
+                            f"{hashlib.sha256(bad_bytes).hexdigest()}  {target.name}\n",
                             encoding="utf-8",
                         )
                     res = self.run_package(out_dir=self.tmp / f"out-elf-{rel.replace('/', '_')}")
@@ -220,23 +231,26 @@ class PackageReleaseTest(unittest.TestCase):
                     self.assertIn(expected_err, res.stderr)
                 finally:
                     target.write_bytes(saved)
-                    sha_path.write_text(saved_sha, encoding="utf-8")
+                    if sha_path is not None and saved_sha is not None:
+                        sha_path.write_text(saved_sha, encoding="utf-8")
 
     def test_bad_dsp_hash_fails(self):
-        sha_path = self.dist / "dsp" / "libaegon_dsp_skel.so.sha256"
-        saved = sha_path.read_text(encoding="utf-8")
-        try:
-            sha_path.write_text("0" * 64 + "  libaegon_dsp_skel.so\n", encoding="utf-8")
-            r_mismatch = self.run_package(out_dir=self.tmp / "out-bad-sha")
-            self.assertNotEqual(r_mismatch.returncode, 0)
-            self.assertIn("SHA-256 mismatch", r_mismatch.stderr)
+        for skel_name in ("libaegon_dsp_skel.so", "libaegon_dsp_skel_v68.so"):
+            with self.subTest(skel=skel_name):
+                sha_path = self.dist / "dsp" / f"{skel_name}.sha256"
+                saved = sha_path.read_text(encoding="utf-8")
+                try:
+                    sha_path.write_text("0" * 64 + f"  {skel_name}\n", encoding="utf-8")
+                    r_mismatch = self.run_package(out_dir=self.tmp / f"out-bad-sha-{skel_name}")
+                    self.assertNotEqual(r_mismatch.returncode, 0)
+                    self.assertIn("SHA-256 mismatch", r_mismatch.stderr)
 
-            sha_path.write_text("not-a-valid-hash\n", encoding="utf-8")
-            r_malformed = self.run_package(out_dir=self.tmp / "out-malformed-sha")
-            self.assertNotEqual(r_malformed.returncode, 0)
-            self.assertIn("malformed SHA-256", r_malformed.stderr)
-        finally:
-            sha_path.write_text(saved, encoding="utf-8")
+                    sha_path.write_text("not-a-valid-hash\n", encoding="utf-8")
+                    r_malformed = self.run_package(out_dir=self.tmp / f"out-malformed-sha-{skel_name}")
+                    self.assertNotEqual(r_malformed.returncode, 0)
+                    self.assertIn("malformed SHA-256", r_malformed.stderr)
+                finally:
+                    sha_path.write_text(saved, encoding="utf-8")
 
     def test_4kb_alignment_fails(self):
         for rel, mach in (("lib/arm64-v8a/libaegon.so", 183), ("lib/x86_64/libaegon.so", 62)):

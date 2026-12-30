@@ -68,6 +68,7 @@ class VerifyAarTests(unittest.TestCase):
 
         legit_rust_strings = b"/proc mounted?/data/local/tmp/dev/random/proc/self/exe/home-dir/src/lib.rs"
         self.base_dsp = make_elf32(164, extra_bytes=b"hvx_skel_ok\x00")
+        self.base_dsp_v68 = make_elf32(164, extra_bytes=b"hvx_v68_skel_ok\x00")
         self.base_entries: dict[str, bytes] = {
             "AndroidManifest.xml": GOOD_MANIFEST.encode("utf-8"),
             "proguard.txt": GOOD_PROGUARD.encode("utf-8"),
@@ -102,6 +103,10 @@ class VerifyAarTests(unittest.TestCase):
             "assets/dsp/libaegon_dsp_skel.so": self.base_dsp,
             "assets/dsp/libaegon_dsp_skel.so.sha256": (
                 hashlib.sha256(self.base_dsp).hexdigest() + "  libaegon_dsp_skel.so\n"
+            ).encode("utf-8"),
+            "assets/dsp/libaegon_dsp_skel_v68.so": self.base_dsp_v68,
+            "assets/dsp/libaegon_dsp_skel_v68.so.sha256": (
+                hashlib.sha256(self.base_dsp_v68).hexdigest() + "  libaegon_dsp_skel_v68.so\n"
             ).encode("utf-8"),
         }
 
@@ -160,6 +165,14 @@ class VerifyAarTests(unittest.TestCase):
         e3 = dict(self.base_entries)
         e3["jni/arm64-v8a/libaegon_dsp_skel.so"] = self.base_dsp
         self.assert_fails_with("dsp_in_jni", e3, "Forbidden RPC, DSP, or STL library under jni/: jni/arm64-v8a/libaegon_dsp_skel.so")
+
+        e3_v68 = dict(self.base_entries)
+        e3_v68["jni/arm64-v8a/libaegon_dsp_skel_v68.so"] = self.base_dsp_v68
+        self.assert_fails_with(
+            "dsp_v68_in_jni",
+            e3_v68,
+            "Forbidden RPC, DSP, or STL library under jni/: jni/arm64-v8a/libaegon_dsp_skel_v68.so",
+        )
 
         e4 = dict(self.base_entries)
         e4["jni/x86_64/libc++_shared.so"] = e4["jni/x86_64/libaegon_jni.so"]
@@ -232,13 +245,22 @@ class VerifyAarTests(unittest.TestCase):
                 e["jni/x86_64/libaegon.so"] = e["jni/x86_64/libaegon.so"] + leak
                 self.assert_fails_with(f"leak_{idx}", e, "jni/x86_64/libaegon.so: contains build-machine path leak(s):")
 
-        ed = dict(self.base_entries)
-        bad_dsp = self.base_dsp + b"str/srv/code/aegon/dsp.c"
-        ed["assets/dsp/libaegon_dsp_skel.so"] = bad_dsp
-        ed["assets/dsp/libaegon_dsp_skel.so.sha256"] = (
-            hashlib.sha256(bad_dsp).hexdigest() + "  libaegon_dsp_skel.so\n"
-        ).encode("utf-8")
-        self.assert_fails_with("dsp_leak", ed, "assets/dsp/libaegon_dsp_skel.so: contains build-machine path leak(s):")
+        for skel_name, raw_dsp in (
+            ("libaegon_dsp_skel.so", self.base_dsp),
+            ("libaegon_dsp_skel_v68.so", self.base_dsp_v68),
+        ):
+            with self.subTest(skel=skel_name):
+                ed = dict(self.base_entries)
+                bad_dsp = raw_dsp + b"str/srv/code/aegon/dsp.c"
+                ed[f"assets/dsp/{skel_name}"] = bad_dsp
+                ed[f"assets/dsp/{skel_name}.sha256"] = (
+                    hashlib.sha256(bad_dsp).hexdigest() + f"  {skel_name}\n"
+                ).encode("utf-8")
+                self.assert_fails_with(
+                    f"dsp_leak_{skel_name}",
+                    ed,
+                    f"assets/dsp/{skel_name}: contains build-machine path leak(s):",
+                )
 
     def test_rejects_bad_exports_on_either_abi(self):
         for abi, machine in (("arm64-v8a", 183), ("x86_64", 62)):
@@ -274,25 +296,35 @@ class VerifyAarTests(unittest.TestCase):
                 )
 
     def test_rejects_dsp_missing_mismatch_malformed_and_wrong_arch(self):
-        e_miss = dict(self.base_entries)
-        e_miss.pop("assets/dsp/libaegon_dsp_skel.so.sha256")
-        self.assert_fails_with("dsp_no_sha", e_miss, "Missing required DSP checksum sidecar")
+        for skel_name in ("libaegon_dsp_skel.so", "libaegon_dsp_skel_v68.so"):
+            with self.subTest(skel=skel_name):
+                e_no_skel = dict(self.base_entries)
+                e_no_skel.pop(f"assets/dsp/{skel_name}")
+                self.assert_fails_with(
+                    f"dsp_missing_{skel_name}",
+                    e_no_skel,
+                    f"Missing required DSP skeleton: assets/dsp/{skel_name}",
+                )
 
-        e_bad = dict(self.base_entries)
-        e_bad["assets/dsp/libaegon_dsp_skel.so.sha256"] = ("0" * 64 + "  libaegon_dsp_skel.so\n").encode()
-        self.assert_fails_with("dsp_bad_sha", e_bad, "Hexagon DSP SHA-256 mismatch")
+                e_miss = dict(self.base_entries)
+                e_miss.pop(f"assets/dsp/{skel_name}.sha256")
+                self.assert_fails_with(f"dsp_no_sha_{skel_name}", e_miss, "Missing required DSP checksum sidecar")
 
-        e_fmt = dict(self.base_entries)
-        e_fmt["assets/dsp/libaegon_dsp_skel.so.sha256"] = b"not-a-sha\n"
-        self.assert_fails_with("dsp_fmt_sha", e_fmt, "Invalid SHA-256 checksum format")
+                e_bad = dict(self.base_entries)
+                e_bad[f"assets/dsp/{skel_name}.sha256"] = ("0" * 64 + f"  {skel_name}\n").encode()
+                self.assert_fails_with(f"dsp_bad_sha_{skel_name}", e_bad, "Hexagon DSP SHA-256 mismatch")
 
-        e_arch = dict(self.base_entries)
-        wrong = make_elf32(40)
-        e_arch["assets/dsp/libaegon_dsp_skel.so"] = wrong
-        e_arch["assets/dsp/libaegon_dsp_skel.so.sha256"] = (
-            hashlib.sha256(wrong).hexdigest() + "  libaegon_dsp_skel.so\n"
-        ).encode()
-        self.assert_fails_with("dsp_wrong_arch", e_arch, "expected ELF32 little-endian Hexagon")
+                e_fmt = dict(self.base_entries)
+                e_fmt[f"assets/dsp/{skel_name}.sha256"] = b"not-a-sha\n"
+                self.assert_fails_with(f"dsp_fmt_sha_{skel_name}", e_fmt, "Invalid SHA-256 checksum format")
+
+                e_arch = dict(self.base_entries)
+                wrong = make_elf32(40)
+                e_arch[f"assets/dsp/{skel_name}"] = wrong
+                e_arch[f"assets/dsp/{skel_name}.sha256"] = (
+                    hashlib.sha256(wrong).hexdigest() + f"  {skel_name}\n"
+                ).encode()
+                self.assert_fails_with(f"dsp_wrong_arch_{skel_name}", e_arch, "expected ELF32 little-endian Hexagon")
 
     def test_rejects_manifest_proguard_and_attribution_violations(self):
         e_man = dict(self.base_entries)

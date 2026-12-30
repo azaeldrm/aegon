@@ -31,3 +31,46 @@ class Contracts(ContractsTest):
                 "| ModelInner::Qwen35Vulkan(_) | ModelInner::Qwen4MoeCpu(_)", "Qwen4MoeCpu",
             ),
         ))
+
+    def test_dsp_packaging(self):
+        for path in (
+            "scripts/build-aar.sh",
+            "scripts/verify-apk.sh",
+            self.SDK + self.KOTLIN + "DspAssetExtractor.kt",
+            self.APP + "src/main/java/dev/aegon/chat/engine/DspAssets.kt",
+            self.EXPO + "android/src/main/java/expo/modules/aegon/DspAssets.kt",
+            "bindings/expo-aegon/android/gradle/aegon-native.gradle",
+        ):
+            with self.subTest(path=path):
+                stripped = self.real.read(path).replace("libaegon_dsp_skel_v68.so", "missing_v68.so")
+                self.assertCaught(
+                    "dsp-packaging",
+                    {path: stripped.encode()},
+                    "missing dual-skeleton reference libaegon_dsp_skel_v68.so",
+                )
+        self.tampered("dsp-packaging", (
+            (
+                "scripts/build-android.sh",
+                "-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b",
+                "-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b -mhmx",
+                "must not pass -mhmx",
+            ),
+            (
+                "scripts/build-android.sh",
+                "-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b",
+                "-mcpu=hexagonv68 -mhvx=v75 -mhvx-length=128b",
+                "missing -mhvx=v68",
+            ),
+            (
+                "scripts/build-android.sh",
+                "-Wl,-soname,libaegon_dsp_skel_v68.so",
+                "-Wl,-soname,libaegon_dsp_skel.so",
+                "missing -Wl,-soname,libaegon_dsp_skel_v68.so",
+            ),
+            (
+                "scripts/build-android.sh",
+                "-mcpu=hexagonv68",
+                "-mcpu=hexagonv73",
+                "missing Hexagon v68 skeleton build command",
+            ),
+        ))

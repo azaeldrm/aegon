@@ -14,15 +14,53 @@ object DspAssets {
   const val DSP_DIR_NAME = "dsp"
   const val SKEL_FILENAME = "libaegon_dsp_skel.so"
   private const val META_FILENAME = ".dsp_skel.meta"
+  const val V68_ASSET_PATH = "dsp/libaegon_dsp_skel_v68.so"
+  const val V68_SKEL_FILENAME = "libaegon_dsp_skel_v68.so"
+  private const val V68_META_FILENAME = ".dsp_skel_v68.meta"
+
+  private data class SkeletonSpec(
+    val assetPath: String,
+    val skelFilename: String,
+    val metaFilename: String,
+  )
+
+  private val BUNDLED_SKELETONS = listOf(
+    SkeletonSpec(ASSET_PATH, SKEL_FILENAME, META_FILENAME),
+    SkeletonSpec(V68_ASSET_PATH, V68_SKEL_FILENAME, V68_META_FILENAME),
+  )
 
   @Synchronized
   fun extract(context: Context): File {
     val dspDir = File(context.filesDir, DSP_DIR_NAME)
-    val skelFile = File(dspDir, SKEL_FILENAME)
-    val metaFile = File(dspDir, META_FILENAME)
-
     val appVersionStamp = getAppVersionStamp(context)
-    val expectedAssetSize = probeAssetLength(context, ASSET_PATH)
+    for (spec in BUNDLED_SKELETONS) {
+      extractOne(
+        context = context,
+        dspDir = dspDir,
+        appVersionStamp = appVersionStamp,
+        assetPath = spec.assetPath,
+        skelFilename = spec.skelFilename,
+        metaFilename = spec.metaFilename,
+      )
+    }
+    if (!dspDir.exists()) {
+      dspDir.mkdirs()
+    }
+    return dspDir
+  }
+
+  private fun extractOne(
+    context: Context,
+    dspDir: File,
+    appVersionStamp: String,
+    assetPath: String,
+    skelFilename: String,
+    metaFilename: String,
+  ) {
+    val skelFile = File(dspDir, skelFilename)
+    val metaFile = File(dspDir, metaFilename)
+
+    val expectedAssetSize = probeAssetLength(context, assetPath)
 
     if (skelFile.isFile && skelFile.length() > 0L && metaFile.isFile) {
       val recordedMeta = runCatching { metaFile.readText().trim() }.getOrNull()
@@ -31,22 +69,19 @@ object DspAssets {
       val sizeMatchesAsset = expectedAssetSize < 0L || expectedAssetSize == actualSize
 
       if (recordedMeta == expectedMeta && sizeMatchesAsset) {
-        return dspDir
+        return
       }
     }
 
     val assetStream = try {
-      context.assets.open(ASSET_PATH)
+      context.assets.open(assetPath)
     } catch (_: FileNotFoundException) {
       Log.w(
         TAG,
-        "Bundled Hexagon DSP skeleton '$ASSET_PATH' not found in assets; " +
-          "Hexagon NPU backend will be unavailable (Vulkan/CPU fallback remains available).",
+        "Bundled Hexagon DSP skeleton '$assetPath' not found in assets; " +
+          "skipping extraction for $skelFilename.",
       )
-      if (!dspDir.exists()) {
-        dspDir.mkdirs()
-      }
-      return dspDir
+      return
     }
 
     if (!dspDir.exists() && !dspDir.mkdirs()) {
@@ -54,7 +89,7 @@ object DspAssets {
       throw IllegalStateException("Failed to create DSP directory: ${dspDir.absolutePath}")
     }
 
-    val tempFile = File(dspDir, "$SKEL_FILENAME.tmp")
+    val tempFile = File(dspDir, "$skelFilename.tmp")
     var bytesWritten = 0L
 
     assetStream.use { input ->
@@ -72,7 +107,7 @@ object DspAssets {
 
     if (bytesWritten <= 0L) {
       tempFile.delete()
-      throw IllegalStateException("Extracted DSP skeleton '$ASSET_PATH' was empty")
+      throw IllegalStateException("Extracted DSP skeleton '$assetPath' was empty")
     }
 
     if (skelFile.exists() && !skelFile.delete()) {
@@ -86,11 +121,12 @@ object DspAssets {
     skelFile.setReadable(true, false)
     metaFile.writeText("$appVersionStamp:$bytesWritten")
 
-    Log.i(TAG, "Extracted $SKEL_FILENAME ($bytesWritten bytes) to ${dspDir.absolutePath}")
-    return dspDir
+    Log.i(TAG, "Extracted $skelFilename ($bytesWritten bytes) to ${dspDir.absolutePath}")
   }
 
   fun skeletonFile(context: Context): File = File(File(context.filesDir, DSP_DIR_NAME), SKEL_FILENAME)
+
+  fun v68SkeletonFile(context: Context): File = File(File(context.filesDir, DSP_DIR_NAME), V68_SKEL_FILENAME)
 
   fun isRequiredFor(backend: Backend): Boolean = backend.requiresDspSkeleton
 
