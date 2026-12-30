@@ -19,7 +19,12 @@ const values = {
   sha256: crypto.createHash("sha256").update(data).digest("hex"),
 };
 
-let html = fs.readFileSync(page, "utf8");
+const docsPage = path.join(site, "docs.html");
+const docs = fs.readFileSync(docsPage, "utf8");
+const documented = docs.match(/<html [^>]*data-version="([^"]+)"/)?.[1];
+if (!documented) throw new Error("docs.html does not say which version it documents; nothing was changed");
+
+let html = fs.readFileSync(page, "utf8").replaceAll(documented, version);
 const swap = (pattern, replacement, what) => {
   let n = 0;
   html = html.replace(pattern, (_, before) => { n++; return before + replacement; });
@@ -31,4 +36,5 @@ swap(/(data-release-link href=")[^"]*/g, `downloads/${name}`, "download link");
 fs.mkdirSync(path.join(site, "downloads"), { recursive: true });
 fs.writeFileSync(path.join(site, "downloads", name), data);
 fs.writeFileSync(page, html);
+fs.writeFileSync(docsPage, docs.replaceAll(documented, version));
 console.log(`downloads/${name}\n${values.size} (${values.bytes} bytes)\nsha256 ${values.sha256}`);

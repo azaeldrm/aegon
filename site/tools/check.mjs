@@ -15,8 +15,11 @@ const origin = `http://127.0.0.1:${port}`;
 const shots = process.argv.includes("--shots") ? path.resolve(process.argv[process.argv.indexOf("--shots") + 1]) : null;
 if (shots) fs.mkdirSync(shots, { recursive: true });
 
-const SIZES = [[360, 780], [390, 844], [768, 1024], [1024, 768], [1280, 800], [1440, 900], [1920, 1080]];
+const SIZES = [[320, 640], [360, 780], [390, 844], [768, 1024], [1024, 768], [1280, 800], [1440, 900], [1920, 1080]];
 const BANNED = /gguf|\bpack(s|ed|ing|er)?\b|keep raw|q2_m|hugging\s*face|\bfastest\b|\bbeats?\b/i;
+const STACKS = ["kotlin", "expo", "flutter", "c"];
+const { models } = JSON.parse(fs.readFileSync(path.join(site, "tools/benchmarks.json"), "utf8"));
+const CHARTED = models.filter((m) => m.cpu);
 const TYPES = { html: "text/html; charset=utf-8", css: "text/css", js: "text/javascript", svg: "image/svg+xml", webp: "image/webp", woff2: "font/woff2", apk: "application/vnd.android.package-archive", txt: "text/plain" };
 const server = http.createServer((req, res) => {
   let p = decodeURIComponent(new URL(req.url, origin).pathname).replace(/^\/aegon\//, "/");
@@ -27,11 +30,11 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(file).pipe(res);
 });
 
-function audit({ banned, phone }) {
+function audit({ banned, phone, yellowInks = 4 }) {
   const bad = [];
   const root = document.documentElement;
   const name = (e) => `${e.tagName.toLowerCase()}${typeof e.className === "string" && e.className ? "." + e.className.split(" ")[0] : ""} "${(e.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 30)}"`;
-  const shown = (e) => e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && !e.closest(".vh, .skip, .sprite");
+  const shown = (e) => e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && !e.closest(".vh, .skip, .sprite") && (!e.closest("thead") || getComputedStyle(e.closest("thead")).position !== "absolute");
   if (root.scrollWidth > innerWidth) bad.push(`horizontal overflow ${root.scrollWidth} > ${innerWidth}`);
 
   const rgb = (c) => { const m = c.match(/rgba?\(([^)]+)\)/); if (!m) return null; const [r, g, b, a = 1] = m[1].split(/[ ,/]+/).map(Number); return { r, g, b, a }; };
@@ -74,7 +77,7 @@ function audit({ banned, phone }) {
     yellowInk++;
     if (getComputedStyle(u).color !== "rgb(16, 17, 19)") bad.push(`icon on yellow: ${name(u.parentElement)}`);
   }
-  if (yellowInk < 4) bad.push(`only ${yellowInk} inks found on yellow, expected the two yellow buttons`);
+  if (yellowInk < yellowInks) bad.push(`only ${yellowInk} inks found on yellow, expected ${yellowInks}`);
 
   if (phone) for (const e of document.querySelectorAll("a, button")) {
     if (!shown(e) || (e.tagName === "A" && e.closest("p, caption"))) continue;
@@ -85,9 +88,11 @@ function audit({ banned, phone }) {
     if (!i.alt || !i.getAttribute("width") || !i.getAttribute("height")) bad.push(`image without alt or size: ${i.src}`);
     if (shown(i) && !i.naturalWidth) bad.push(`image not loaded: ${i.src}`);
   }
-  const words = [document.title, document.body.innerText, ...[...document.querySelectorAll("[content], [alt], [aria-label], [title]")].flatMap((e) => ["content", "alt", "aria-label", "title"].map((k) => e.getAttribute(k) ?? ""))].join("\n").replaceAll("aegon_pack_file()", "").replace(document.querySelector(".byo")?.innerText ?? "\u0000", "");
+  if (banned) {
+  const words = [document.title, document.body.innerText, ...[...document.querySelectorAll("[content], [alt], [aria-label], [title]")].flatMap((e) => ["content", "alt", "aria-label", "title"].map((k) => e.getAttribute(k) ?? ""))].join("\n").replaceAll("aegon_pack_file()", "").replace(document.querySelector(".byo")?.innerText ?? "\u0000", "").replace(document.querySelector(".bars .hd")?.innerText ?? "\u0000", "");
   const hit = words.match(new RegExp(banned, "i"));
   if (hit) bad.push(`banned wording: ${hit[0]}`);
+  }
   return bad;
 }
 
@@ -117,6 +122,21 @@ const settle = async (page) => {
 };
 
 const cases = [];
+for (const base of ["/", "/aegon/"]) cases.push([`docs links under ${base}`, async () => {
+  const { context, page, bad } = await open({ url: `${base}docs.html` });
+  await settle(page);
+  const links = await page.evaluate(() => [...document.querySelectorAll("a[href]")].map((a) => ({ raw: a.getAttribute("href"), full: a.href })));
+  const index = await (await context.request.get(origin + base)).text();
+  for (const { raw, full } of links) {
+    if (/^https:\/\/(github\.com\/azaeldrm\/aegon|huggingface\.co\/)/.test(raw)) continue;
+    if (!full.startsWith(origin + base)) { bad.push(`link leaves ${base}: ${raw}`); continue; }
+    if ((await context.request.get(full)).status() !== 200) bad.push(`dead link ${raw}`);
+    const id = raw.split("#")[1];
+    if (id && !(raw.startsWith("#") ? await page.locator(`[id="${id}"], [id="tab-${id}"]`).count() : index.includes(`id="${id}"`))) bad.push(`no target for ${raw}`);
+  }
+  await context.close();
+  return bad;
+}]);
 for (const base of ["/", "/aegon/"]) cases.push([`links and download under ${base}`, async () => {
   const { context, page, bad } = await open({ url: base });
   await settle(page);
@@ -153,11 +173,16 @@ for (const [width, height] of [[390, 844], [1280, 800]]) cases.push([`no JavaScr
   if (await page.locator(".toggle").isVisible()) bad.push("theme toggle shows but cannot work");
   if (await page.locator(".copy").first().isVisible()) bad.push("copy button shows but cannot work");
   for (const s of await page.locator("section, h1, h2, h3, .tbl, pre, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
-  if (await page.locator(".seg.mode").isVisible()) bad.push("processor toggle shows but cannot work");
+  if (await page.locator(".ctl").isVisible()) bad.push("chart controls show but cannot work");
   if (await page.locator(".langs").isVisible()) bad.push("developer tabs show but cannot work");
   if (await page.locator(".way:visible").count() !== 4) bad.push("not every developer panel shows without JavaScript");
-  const shown = await page.evaluate(() => [...document.querySelectorAll(".speeds .row")].filter((r) => ![...r.querySelectorAll('[data-m="hx"]')].some((c) => c.offsetParent)).length);
-  if (shown) bad.push(`${shown} rows show no NPU figure without JavaScript`);
+  if (await page.locator(".nums table:visible").count() !== 3) bad.push("the three figure tables do not show without JavaScript");
+  if (await page.locator(".nums tbody tr").count() !== CHARTED.length * 3) bad.push("a charted model is missing from the tables");
+  if (await page.locator(".fam:visible").count() !== 6) bad.push("not every model family shows without JavaScript");
+  if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) bad.push("horizontal overflow");
+  await page.goto(`${origin}/docs.html`);
+  if (await page.locator(".way:visible").count() !== 4) bad.push("docs: not every stack shows without JavaScript");
+  if (await page.locator(".copy").first().isVisible()) bad.push("docs: copy button shows but cannot work");
   if (await page.locator("body").evaluate((b) => getComputedStyle(b).backgroundColor) !== DARK) bad.push("not dark");
   await context.close();
   return bad;
@@ -168,40 +193,76 @@ cases.push(["charts match benchmarks.json", async () => {
   return run.status === 0 ? [] : [run.stderr.trim()];
 }]);
 
-for (const [width, height] of [[360, 780], [768, 1024], [1280, 800]]) for (const theme of ["dark", "light"]) cases.push([`speeds toggled ${theme} ${width}x${height}`, async () => {
+const readChart = (page) => page.evaluate(() => [...document.querySelectorAll(".bars .row")].map((r) => ({
+  name: r.querySelector(".nm b").textContent,
+  tips: [...r.querySelectorAll(".tip")].map((t) => t.textContent).sort(),
+  best: r.querySelector(".best b").textContent,
+  engine: r.querySelector(".best span").textContent,
+  ratio: r.querySelector(".ratio").textContent,
+  end: parseFloat(r.querySelector(".end").style.left),
+  widths: Object.fromEntries([...r.querySelectorAll(".fill i")].map((i) => [i.classList[0], Number(i.style.getPropertyValue("--b"))])),
+})));
+const shownAs = (v, metric) => { const d = metric === "ram" ? 2 : metric === "decode" ? 1 : v >= 100 ? 0 : 1; return v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }); };
+const chartFaults = (rows, metric, scale) => {
+  const bad = [], top = Math.max(...CHARTED.flatMap((m) => ["cpu", "gpu", "npu"].filter((id) => !(id === "cpu" && m.cpuIsMappedFile?.includes(metric))).map((id) => m[id][metric])));
+  if (rows.map((r) => r.name).join() !== CHARTED.map((m) => m.name).join()) return [`${metric}: rows are ${rows.map((r) => r.name)}`];
+  rows.forEach((r, i) => {
+    const m = CHARTED[i], ram = metric === "ram", at = `${metric} ${scale} ${m.name}`;
+    const id = (ram ? m.npu.ram < m.gpu.ram : m.npu[metric] > m.gpu[metric]) ? "npu" : "gpu";
+    if (r.engine !== id.toUpperCase() || r.best !== shownAs(m[id][metric], metric)) bad.push(`${at}: best is ${r.engine} ${r.best}`);
+    for (const k of ["gpu", "npu"]) if (!r.tips.includes(`${k.toUpperCase()} ${shownAs(m[k][metric], metric)}`)) bad.push(`${at}: no label for ${k}, got ${r.tips}`);
+    if (!r.tips.some((t) => t.startsWith("llama.cpp ") && t.includes(String(m.cpu[metric]).replace(/\.0$/, "")) || t === `llama.cpp ${shownAs(m.cpu[metric], metric)}`)) bad.push(`${at}: no label for llama.cpp, got ${r.tips}`);
+    const mapped = m.cpuIsMappedFile?.includes(metric), bound = m.cpuIsUpperBound?.includes(metric), x = ram ? m.cpu.ram / m[id].ram : m[id][metric] / m.cpu[metric];
+    if (r.ratio !== (mapped ? "—" : bound ? `>${Math.floor(x)}×` : `${x.toFixed(1)}×`)) bad.push(`${at}: ratio ${r.ratio}`);
+    const full = scale === "shared" ? top : Math.max(m.cpu[metric], m.gpu[metric], m.npu[metric]);
+    for (const k of ["cpu", "gpu", "npu"]) if (Math.abs(r.widths[k] - Math.min(1, m[k][metric] / full)) > 0.001) bad.push(`${at}: ${k} bar ends at ${r.widths[k]}`);
+    if (Math.abs(r.end - (m[id][metric] / full) * 100) > 0.1) bad.push(`${at}: marker at ${r.end}%`);
+  });
+  return bad;
+};
+for (const [width, height] of [[320, 640], [360, 780], [390, 844], [768, 1024], [1024, 768], [1280, 800]]) for (const theme of ["dark", "light"]) cases.push([`chart ${theme} ${width}x${height}`, async () => {
   const phone = width < 600;
   const { context, page, bad } = await open({ theme, viewport: { width, height }, reducedMotion: "reduce" });
   await settle(page);
-  if (!await page.locator(".speeds .row").count()) bad.push("no models");
   bad.push(...await page.evaluate(() => [...document.querySelectorAll(".stats div")].flatMap((d) => {
     const text = document.createRange(); text.selectNodeContents(d.querySelector("dd"));
     const v = text.getBoundingClientRect(), l = d.querySelector("dt").getBoundingClientRect();
     return v.right > l.left && v.left < l.right && v.bottom > l.top + 1 && v.top < l.bottom - 1 ? [`headline number runs into its label: ${d.querySelector("dd").textContent}`] : [];
   })));
-  for (const mode of ["vk", "hx"]) {
-    await page.locator(`.seg.mode [data-mode="${mode}"]`).click();
-    if (await page.locator(`.seg.mode [data-mode="${mode}"]`).getAttribute("aria-pressed") !== "true") bad.push(`${mode}: toggle not pressed`);
-    bad.push(...await page.evaluate((m) => {
-      const out = [], other = m === "hx" ? "vk" : "hx";
-      const rows = [...document.querySelectorAll(".speeds .row")].sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-      let last = Infinity, ended = false;
-      for (const r of rows) {
-        const name = r.querySelector("strong").textContent;
-        if ([...r.querySelectorAll(`[data-m="${other}"]`)].some((c) => c.offsetParent)) out.push(`${m}: ${name} shows the other processor`);
-        const cells = [...r.querySelectorAll(`[data-m="${m}"]`)].filter((c) => c.offsetParent);
-        if (!cells.length) out.push(`${m}: ${name} shows nothing`);
-        const fig = cells.find((c) => c.classList.contains("v"));
-        if (!fig) { ended = true; continue; }
-        if (ended) out.push(`${m}: ${name} sits below a model without this processor`);
-        const v = Number(fig.querySelector("b").textContent.replace(/[^0-9.]/g, ""));
-        if (v > last) out.push(`${m}: ${name} is out of prefill order`);
-        last = v;
-      }
-      return out;
-    }, mode));
-    bad.push(...await page.evaluate(audit, { banned: BANNED.source, phone }));
-    if (shots) await page.locator("#benchmarks").screenshot({ path: path.join(shots, `speeds-${mode}-${theme}-${width}.png`) });
+  for (const metric of ["decode", "prefill", "ram"]) for (const scale of ["model", "shared"]) {
+    await page.locator(`.ctl [data-v="${metric}"]`).click();
+    await page.locator(`.ctl [data-v="${scale}"]`).click();
+    if (await page.locator('.ctl [aria-pressed="true"]').evaluateAll((b) => b.map((x) => x.dataset.v).join()) !== `${metric},${scale}`) bad.push(`${metric} ${scale}: wrong buttons pressed`);
+    bad.push(...chartFaults(await readChart(page), metric, scale));
+    bad.push(...(await page.evaluate(audit, { banned: BANNED.source, phone })).map((b) => `${metric} ${scale}: ${b}`));
+    if (shots) await page.locator("#benchmarks").screenshot({ path: path.join(shots, `chart-${metric}-${scale}-${theme}-${width}.png`) });
   }
+  await context.close();
+  return bad;
+}]);
+
+for (const [width, height] of [[320, 640], [390, 844], [768, 1024], [1280, 800]]) for (const theme of ["dark", "light"]) cases.push([`model families ${theme} ${width}x${height}`, async () => {
+  const phone = width < 600;
+  const { context, page, bad } = await open({ theme, viewport: { width, height }, reducedMotion: "reduce" });
+  await settle(page);
+  const tabs = page.locator('.rail [role="tab"]');
+  if (await tabs.count() !== 6) bad.push(`${await tabs.count()} families`);
+  const seen = [];
+  for (let i = 0; i < await tabs.count(); i++) {
+    await tabs.nth(i).click();
+    const open = await page.evaluate(() => [...document.querySelectorAll(".fam")].filter((f) => f.checkVisibility({ visibilityProperty: true })).map((f) => f.id));
+    if (open.join() !== await tabs.nth(i).getAttribute("aria-controls")) bad.push(`family ${i} shows ${open}`);
+    seen.push(...await page.locator(`#${open[0]} .fig`).evaluateAll((e) => e.map((f) => [f.dataset.model, f.textContent])));
+    bad.push(...(await page.evaluate(audit, { banned: BANNED.source, phone })).map((b) => `${open}: ${b}`));
+    if (shots) await page.locator("#models").screenshot({ path: path.join(shots, `${open[0]}-${theme}-${width}.png`) });
+  }
+  for (const m of models) {
+    const want = `${shownAs((m.npu ?? m.gpu).decode, "decode")} tok/s${m.npu ? "" : " GPU"}`;
+    if (seen.find(([n]) => n === m.name)?.[1] !== want) bad.push(`${m.name} should show ${want}`);
+  }
+  await tabs.first().focus();
+  await page.keyboard.press("End");
+  if (await tabs.last().getAttribute("aria-selected") !== "true") bad.push("End does not choose the last family");
   await context.close();
   return bad;
 }]);
@@ -222,7 +283,6 @@ for (const [reducedMotion, [width, height]] of [["no-preference", [1280, 800]], 
   return bad;
 }]);
 
-const WAYS = ["kotlin", "expo", "flutter", "c"];
 for (const [width, height] of [[360, 780], [768, 1024], [1280, 800]]) for (const theme of ["dark", "light"]) cases.push([`developer tabs ${theme} ${width}x${height}`, async () => {
   const phone = width < 600;
   const { context, page, bad } = await open({ theme, viewport: { width, height }, reducedMotion: "reduce" });
@@ -230,13 +290,13 @@ for (const [width, height] of [[360, 780], [768, 1024], [1280, 800]]) for (const
   await context.addInitScript(() => { Object.defineProperty(navigator, "clipboard", { value: { writeText: async (t) => { window.copied = t; } } }); });
   await page.reload();
   await settle(page);
-  if (await page.locator('.langs [role="tab"]').count() !== WAYS.length) bad.push("not four developer tabs");
-  for (const way of WAYS) {
+  if (await page.locator('.langs [role="tab"]').count() !== STACKS.length) bad.push("not four developer tabs");
+  for (const way of STACKS) {
     await page.locator(`#tab-${way}`).click();
     if (await page.locator(`#tab-${way}`).getAttribute("aria-selected") !== "true") bad.push(`${way}: tab not selected`);
     const shown = await page.evaluate(() => [...document.querySelectorAll(".way")].filter((p) => !p.hidden && p.offsetParent).map((p) => p.id));
     if (shown.join() !== `way-${way}`) bad.push(`${way}: panels shown ${shown.join() || "none"}`);
-    if (await page.locator(`#way-${way} .how > li`).count() !== 3) bad.push(`${way}: not three steps`);
+    if (await page.locator(`#way-${way} .btn`).getAttribute("href") !== `docs.html#${way}`) bad.push(`${way}: the guide button opens the wrong stack`);
     const copies = page.locator(`#way-${way} .copy`);
     if (!await copies.count()) bad.push(`${way}: no copy buttons`);
     for (let i = 0; i < await copies.count(); i++) if (!await copies.nth(i).isVisible()) bad.push(`${way}: copy button ${i} hidden`);
@@ -270,26 +330,93 @@ cases.push(["developer tabs work from the keyboard", async () => {
   return bad;
 }]);
 
-cases.push(["toggle replays the glitch", async () => {
+cases.push(["choosing a measurement refills the bars", async () => {
   const { context, page, bad } = await open({ theme: "dark", viewport: { width: 1280, height: 800 }, reducedMotion: "no-preference" });
   await settle(page);
-  await page.locator(".seg.mode").evaluate((e) => e.scrollIntoView({ block: "start", behavior: "instant" }));
+  await page.locator(".ctl").evaluate((e) => e.scrollIntoView({ block: "start", behavior: "instant" }));
   await page.waitForTimeout(1800);
-  await page.locator('.seg.mode [data-mode="vk"]').click();
-  await page.waitForTimeout(120);
-  if (!await page.locator(".speeds.fill").count()) bad.push("bars do not replay on toggle");
-  const mid = await page.locator('.speeds [data-m="vk"] .sc').allTextContents();
+  bad.push(...chartFaults(await readChart(page), "decode", "model"));
+  await page.locator('.ctl [data-v="prefill"]').click();
+  await page.waitForTimeout(150);
+  if (!await page.locator(".bars .row.run").count()) bad.push("bars do not refill");
+  const mid = (await readChart(page)).map((r) => r.best).join();
   await page.waitForTimeout(1600);
-  const end = await page.locator('.speeds [data-m="vk"] .sc').allTextContents();
-  const fmt = (v) => (Number(v) >= 1000 ? Number(v).toLocaleString("en-US") : v);
-  const want = JSON.parse(fs.readFileSync(path.join(site, "tools/benchmarks.json"), "utf8")).models.filter((m) => m.vulkan).flatMap((m) => [fmt(m.vulkan.reads), fmt(m.vulkan.writes), m.vulkan.memory ?? "—"]);
-  if (mid.join() === end.join()) bad.push("numbers do not scramble on toggle");
-  if (end.join() !== want.join()) bad.push("numbers do not settle after toggle");
-  if (await page.locator(".speeds.fill").count()) bad.push("bars still animating after toggle");
+  const end = await readChart(page);
+  if (mid === end.map((r) => r.best).join()) bad.push("numbers do not scramble");
+  if (await page.locator(".bars .row.run, .bars .wait").count()) bad.push("bars are still filling");
+  bad.push(...chartFaults(end, "prefill", "model"));
+  await page.locator('.ctl [data-v="ram"]').click();
+  await page.waitForTimeout(100);
+  await page.locator(".motion").click();
+  await page.waitForTimeout(50);
+  bad.push(...chartFaults(await readChart(page), "ram", "model").map((b) => `motion off mid-fill: ${b}`));
   await context.close();
   return bad;
 }]);
 
+for (const [width, height] of SIZES) for (const theme of ["dark", "light"]) cases.push([`docs ${theme} ${width}x${height}`, async () => {
+  const phone = width < 600;
+  const { context, page, bad } = await open({ theme, url: "/docs.html", viewport: { width, height }, reducedMotion: "reduce" });
+  await page.waitForLoadState("networkidle");
+  await context.addInitScript(() => { Object.defineProperty(navigator, "clipboard", { value: { writeText: async (t) => { window.copied = t; } } }); });
+  await page.reload();
+  await settle(page);
+  if (await bg(page) !== (theme === "dark" ? DARK : LIGHT)) bad.push("wrong theme");
+  for (const stack of STACKS) {
+    await page.locator(`#tab-${stack}`).click();
+    const at = await page.evaluate(() => ({ ways: [...document.querySelectorAll(".way")].filter((w) => w.checkVisibility()).map((w) => w.id).join(), hash: location.hash, samples: [...new Set([...document.querySelectorAll(".alt")].filter((a) => a.checkVisibility()).map((a) => a.dataset.for))].join() }));
+    if (at.ways !== `way-${stack}` || at.hash !== `#${stack}` || at.samples !== stack) bad.push(`${stack}: ${JSON.stringify(at)}`);
+    if (await page.locator(`#way-${stack} .how > li`).count() !== 3) bad.push(`${stack}: not three steps`);
+    const copy = page.locator(`#way-${stack} .copy`).last();
+    await copy.click();
+    await copy.locator("span").filter({ hasText: "Copied" }).waitFor({ timeout: 2000 }).catch(() => bad.push(`${stack}: copy button did not say Copied`));
+    if (await page.evaluate(() => window.copied) !== await copy.evaluate((b) => b.parentElement.querySelector("code").textContent)) bad.push(`${stack}: copied text is not the code`);
+    bad.push(...(await page.evaluate(audit, { phone, yellowInks: 0 })).map((b) => `${stack}: ${b}`));
+    if (shots) await page.screenshot({ path: path.join(shots, `docs-${stack}-${theme}-${width}.png`), fullPage: true });
+  }
+  await context.close();
+  return bad;
+}]);
+
+for (const width of [390, 1280]) cases.push([`docs outline has one marker at ${width}`, async () => {
+  const { context, page, bad } = await open({ theme: "dark", url: "/docs.html#flutter", viewport: { width, height: 800 }, reducedMotion: "reduce" });
+  await page.waitForLoadState("networkidle");
+  const marked = () => page.evaluate(() => ({ now: [...document.querySelectorAll(".toc [aria-current]")].map((a) => a.hash.slice(1)), group: document.querySelector(".toc > ul > .on > a").hash.slice(1) }));
+  const top = async () => { await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" })); await page.waitForTimeout(80); };
+  if ((await marked()).now.join() !== "flutter") bad.push(`#flutter marks ${(await marked()).now}`);
+  for (const stack of STACKS) {
+    await top();
+    await page.locator(`#tab-${stack}`).click();
+    if ((await marked()).now.join() !== stack) bad.push(`tab ${stack} marks ${(await marked()).now}`);
+    if (width > 960) {
+      await page.locator("#tab-kotlin").click();
+      await page.locator(`.toc a[href="#${stack}"]`).click();
+      await page.waitForTimeout(80);
+      if (await page.locator(`#tab-${stack}`).getAttribute("aria-selected") !== "true") bad.push(`outline ${stack} does not choose the tab`);
+    }
+    const height = await page.evaluate(() => document.documentElement.scrollHeight);
+    for (let y = 0; y < height; y += 700) {
+      await page.evaluate((y) => scrollTo({ top: y, behavior: "instant" }), y);
+      await page.waitForTimeout(40);
+      const m = await marked();
+      if (m.now.length !== 1 || (m.group === "quickstart" ? m.now[0] !== stack : STACKS.includes(m.now[0]))) bad.push(`${stack} at ${y}: ${m.group} marks ${m.now}`);
+    }
+  }
+  await context.close();
+  return bad;
+}]);
+
+cases.push(["docs decode is short and motion is remembered", async () => {
+  const { context, page, bad } = await open({ theme: "dark", url: "/docs.html" });
+  if (!await page.locator("canvas.decoder").count()) bad.push("no decode on the docs page");
+  await page.waitForTimeout(1900);
+  if (await page.locator("canvas.decoder").count()) bad.push("decode still on screen after 1.9 s");
+  await page.locator(".motion").click();
+  await page.goto(`${origin}/`);
+  if (await page.evaluate(() => document.documentElement.dataset.motion) !== "off") bad.push("motion off does not carry over from the docs");
+  await context.close();
+  return bad;
+}]);
 
 for (const reducedMotion of ["no-preference", "reduce"]) cases.push([`motion with ${reducedMotion}`, async () => {
   const { context, page, bad } = await open({ theme: "dark", viewport: { width: 1280, height: 800 }, reducedMotion });
@@ -298,7 +425,8 @@ for (const reducedMotion of ["no-preference", "reduce"]) cases.push([`motion wit
   const clean = () => page.evaluate(() => !document.querySelector(".gmark").classList.contains("glitching") && !document.querySelector(".gmark").classList.contains("dark"));
   if (!await clean()) bad.push("the mark has not settled 5 s after load");
   const nums = await page.evaluate(() => [...document.querySelectorAll(".stats .sc")].map((e) => e.textContent).join("|"));
-  if (nums !== "1,270|42.4|1.39") bad.push(`hero numbers did not settle: ${nums}`);
+  const byName = Object.fromEntries(models.map((m) => [m.name, m]));
+  if (nums !== [shownAs(byName["Gemma 4 E2B"].npu.prefill, "prefill"), shownAs(byName["Qwen3.5-2B"].npu.decode, "decode"), shownAs(byName["Gemma 4 E2B"].npu.ram, "ram")].join("|")) bad.push(`hero numbers did not settle: ${nums}`);
   if (reducedMotion === "reduce") {
     if (await state() !== "off") bad.push("motion is on with reduced motion");
     if (!await page.locator(".motion").isDisabled()) bad.push("motion button is enabled with reduced motion");
@@ -399,9 +527,9 @@ cases.push(["phone screens with reduced motion", async () => {
     rig: [document.querySelectorAll(".rig .t.ok").length, document.querySelectorAll(".rig .t.no").length],
   }));
   if (f.ticks !== 2 || f.model !== "gemma-4-e2b") bad.push(`setup final frame: ${f.ticks} ticked, ${f.model}`);
-  if (f.rate !== "37.80") bad.push(`running final frame shows ${f.rate}`);
-  if (f.decode !== "41.00,37.80") bad.push(`results final frame shows ${f.decode}`);
-  if (!f.stats || !/tok · 41\.00 tok\/s · HEXAGON$/.test(f.line)) bad.push(`chat final frame: ${f.line}`);
+  if (f.rate !== "26.60") bad.push(`running final frame shows ${f.rate}`);
+  if (f.decode !== "26.50,26.60") bad.push(`results final frame shows ${f.decode}`);
+  if (!f.stats || !/tok · 26\.50 tok\/s · HEXAGON$/.test(f.line)) bad.push(`chat final frame: ${f.line}`);
   bad.push(...await page.evaluate(audit, { banned: BANNED.source, phone: false }));
   await page.locator(".rig").evaluate((e) => e.scrollIntoView({ block: "center", behavior: "instant" }));
   await page.locator(".rig [data-step='1']").click();

@@ -57,7 +57,7 @@
     document.body.append(canvas);
     const ctx = canvas.getContext("2d");
     const GLYPHS = "▓▒░█#%/<>=+:01";
-    const HOLD = 750;
+    const HOLD = root.dataset.page === "docs" ? 0 : 750;
     const TOTAL = HOLD + 930;
     let W = 0, H = 0, cell = 14, cols = 0, rows = 0, x0 = 0, y0 = 0, cells = [];
     const layout = () => {
@@ -292,7 +292,7 @@
   }
 
 
-  const flickers = [...document.querySelectorAll("h1, main h2, .five .ic, .five h3, .fam .emb, .fam h3")];
+  const flickers = [...document.querySelectorAll(root.dataset.page === "docs" ? "h1" : "h1, main h2, .five .ic, .five h3, .rail .emb")];
   if (flickers.length) {
     const inView = new Set();
     const io = new IntersectionObserver((es) => { for (const e of es) e.isIntersecting ? inView.add(e.target) : inView.delete(e.target); });
@@ -315,80 +315,15 @@
         next();
       }, 1400 + rand() * 2200);
     };
-    for (const el of document.querySelectorAll("main h2, .five li, .fam")) {
-      el.addEventListener("pointerenter", () => { hit(el.matches("li") ? el.querySelector(".ic") : el.matches(".fam") ? el.querySelector(".emb") : el); });
+    for (const el of document.querySelectorAll("main h2, .five li, .rail button")) {
+      el.addEventListener("pointerenter", () => { hit(el.matches("li") ? el.querySelector(".ic") : el.matches(".rail button") ? el.querySelector(".emb") : el); });
     }
     listeners.push(next);
     next();
   }
 
-  const speeds = document.querySelector(".speeds");
-  if (speeds) {
-    const bars = [...speeds.querySelectorAll(".v i")];
-    const rows = [...speeds.querySelectorAll(".row")];
-    const stagger = () => {
-      const m = speeds.dataset.mode;
-      rows.forEach((row) => {
-        const k = Number(getComputedStyle(row).getPropertyValue(`--o-${m}`)) || 0;
-        row.querySelectorAll(`[data-m="${m}"] i`).forEach((b, j) => b.style.setProperty("--k", k + j * 0.3));
-      });
-    };
-    stagger();
-    const vals = [...speeds.querySelectorAll(".row .v b")].map((b) => {
-      const node = b.firstChild;
-      const span = document.createElement("span");
-      span.className = "sc";
-      span.textContent = node.textContent;
-      b.replaceChild(span, node);
-      return { el: span, text: span.textContent };
-    });
-    let pending = on() && speeds.getBoundingClientRect().top > innerHeight * 0.6;
-    if (pending) speeds.classList.add("armed");
-    let st = 0;
-    const r = runner((dt) => {
-      st += dt;
-      const p = (st - 80) / 700;
-      for (const v of vals) v.el.textContent = scramble(v.text, p);
-      if (p >= 1) r.set(false);
-    });
-    let start = 0;
-    const go = () => {
-      pending = false;
-      speeds.classList.remove("armed");
-      if (!on()) return;
-      speeds.classList.remove("fill");
-      void speeds.offsetWidth;
-      speeds.classList.add("fill");
-      st = 0;
-      r.set(true);
-      clearTimeout(start);
-      start = setTimeout(() => speeds.classList.remove("fill"), 600 + (rows.length + 1) * 45 + 100);
-    };
-    watch(speeds, (v) => { if (v && pending) go(); }, "0px 0px -40% 0px");
-    listeners.push(() => {
-      if (!on()) {
-        pending = false;
-        clearTimeout(start);
-        speeds.classList.remove("armed", "fill");
-        r.set(false);
-        for (const v of vals) v.el.textContent = v.text;
-      }
-    });
-    const seg = document.querySelector(".seg.mode");
-    if (seg) {
-      const buttons = [...seg.querySelectorAll("button")];
-      for (const btn of buttons) btn.addEventListener("click", () => {
-        if (speeds.dataset.mode === btn.dataset.mode) return;
-        speeds.dataset.mode = btn.dataset.mode;
-        for (const o of buttons) o.setAttribute("aria-pressed", String(o === btn));
-        stagger();
-        if (on()) go();
-      });
-    }
-  }
-
   const rig = document.querySelector(".rig");
-  if (!rig) return;
+  if (!rig) { decoder(); return; }
   const buttons = [...rig.querySelectorAll("[data-step]")];
   const panes = [...rig.querySelectorAll("[data-pane]")];
   const out = (pane, k) => pane.querySelector(`[data-o="${k}"]`);
@@ -407,7 +342,7 @@
 
   const prefill = (() => {
     const pane = panes[0], canvas = pane.querySelector("canvas");
-    const N = 727, CHUNK = 128, RATE = 1270, LEAD = 500;
+    const N = 567, CHUNK = 128, RATE = 1067.5, LEAD = 500;
     const RUN = (N / RATE) * 1000;
     const CHUNKS = Math.ceil(N / CHUNK);
     const r = rng(7);
@@ -609,8 +544,8 @@
   go(0);
 
   const PROCS = [
-    { name: "HEXAGON", prefill: 1270, pre: "1,270", decode: 41.0, mem: "1.39" },
-    { name: "VULKAN", prefill: 658.3, pre: "658.3", decode: 37.8, mem: "2.48" },
+    { name: "HEXAGON", prefill: 1067.5, pre: "1,068", decode: 26.5, mem: "1.31" },
+    { name: "VULKAN", prefill: 684.4, pre: "684.4", decode: 26.6, mem: "2.48" },
   ];
   const PROMPT = 512, OUTPUT = 128;
   for (const p of PROCS) p.wait = (PROMPT / p.prefill) * 1000;

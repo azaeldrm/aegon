@@ -1,107 +1,203 @@
-# `aegon` Benchmark Evolution Log
+# `aegon` Benchmarks & Evolution Log
 
-Compact, append-only record of verified hardware benchmarks (`--temp 0`, zero proprietary vendor SDKs) across every milestone from Milestone 0 onward.
-Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (Adreno 750 Vulkan 1.3 + Hexagon v75 4× 128B HVX / 8 MB VTCM, SELinux Enforcing).
+Authoritative hardware benchmarks (`--temp 0`, zero proprietary vendor SDKs) and append-only milestone log from Milestone 0 onward.
+
+- **Primary flagship device:** **Samsung Galaxy S24 Ultra (`SM-S928U1`)** — Snapdragon 8 Gen 3 (`1× Cortex-X4 + 5× Cortex-A720 + 2× Cortex-A520`, 12 GB LPDDR5X / `10.82 GiB` `MemTotal`), Adreno 750 GPU (`V@0762.48.1`, Vulkan 1.3), Hexagon v75 NPU (4× 128B HVX + clean-room HMX + 8 MB VTCM, UDMA mode 1, SELinux Enforcing).
+- **Mid-tier / older Vulkan 1.1 device:** **Samsung Galaxy S21 FE 5G (`SM-G990U`)** — Snapdragon 888 (`SM8350`, 6 GB RAM / `5.24 GiB` `MemTotal`), Adreno 660 GPU (`V@0530.0`, Vulkan `1.1.128`, no DP4A), Hexagon v68 (`0x8d68`, cleanly rejected `< v75`), Android 14 SDK 34.
 
 ---
 
-## 0. Current Best Verified Runs
+## 0. Current Grounded Benchmarks (2026-12-29)
 
-Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-23). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "prose + drafter" = ordinary text with the model's MTP drafter attached (`--draft-model`, a separate 117–231 MB file; sections I, L and M); "grounded" = speculative decode while copying from the prompt, with or without the drafter, whichever was faster. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
+All headline tables in Sections `0.1`–`0.6` below were measured under one unified, reproducible discipline (cool-gated `<= 36.0 °C` preflight, non-system user apps force-stopped + `am kill-all`, `/proc/meminfo` `MemAvailable` settled within `±150 MiB`, headless CLI, `--temp 0`, `ctx=4096`, `AEGON_SPECULATIVE=0`, `--max-tokens 128`, deterministic `prompt_512.txt`, and `200 ms` `measure.sh` sampling). All `site/` benchmark numbers map directly to these tables.
 
-**Gemma 4 E2B**
+- **Unified RAM Metric (`Honest Peak RAM`):** `max(ΔMemAvailable, Peak_PSS + SwapPss)` sampled every `200 ms` across load, prefill, and decode, paired with non-reclaimable `ΔMemAvailable` (`Settled_MemAvailable - min(MemAvailable)`) and `Post - Min` cross-check. See Section `0.5` for the controlled `mmap` vs `--no-mmap` proof.
+- **Binaries verified on S24 Ultra (`origin/main` `7d749f6` / `8acef5b`):**
+  - `aegon-cli` (`6d410e344bd9f17596a1d451fab3dbf85de1bdb6c1ff3db630f312391272d16a`), `libaegon.so` (`75dde9b85c7b63db0cded92d77edf2971cbc9134108e8ca8e7391ce053b228f2`), `libaegon_dsp_skel.so` (`ac6c9ce98bb38472b03dc59c42ecc2dff5e07fe43549f40c2968d420861a7b65`).
+  - Upstream `llama.cpp` `7bbd213072` (`llama.cpp 1.2.0-dev` / `ggml 1.3.0`, ARMv8.2-A+fp16+dotprod+i8mm): `llama-bench` (`d09f247537b677a9b9007dc37afa7144e7344dd634b2e5f83976a681eb504dad`), `llama-cli` (`adea3bb63ed361c7a4f8f06ad7a864a40b7de03d74bd47da08ee0821b9c84354`), run in its best-foot-forward 6-core performance-pinned CPU config (`-dev none -ngl 0 -t 6 -C 0xFC --cpu-strict 1 -p 512 -n 128 -r 1`).
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | `658.3` | `23.7` | **`37.8`** | **`50.9`** | — | `2366 MiB` |
-| Hexagon v75 (HMX prefill, section V) | **`1,270`** | **`27.5`** | `36.6` | `40.2` | — | **`1317 MiB`** (`1427` with drafter) |
-| Hybrid | `601.6` | `26.6` | `34.2` | `44.4` | `6.5 ms` | `2388 MiB` |
+### 0.1 S24 Ultra Head-to-Head Headline Table (`ctx=4096`, `SPEC=0`, Cool `<= 35.9 °C`)
 
-**LFM3-1.7B** (`q4`, sections O & T)
+`Aegon` Hexagon v75 NPU (HMX prefill + HVX/UDMA decode) vs `Aegon` Vulkan GPU (Adreno 750) vs upstream `llama.cpp` (`7bbd213072`) best-foot-forward CPU (`-dev none -t 6 -C 0xFC --cpu-strict 1 -r 1`). Dense models use published `q4` `.aegon` vs `Q4_K_M` GGUF; `Qwen4-35B-A3B` uses flagship `L` (`fitq-t4hc-6p9`, `17.20 GiB`, `--prewarm-wait`) vs `Q2_K` split GGUF (`25.94 GiB`).
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`373`** | **`42.2`** (`47.5` n-gram) | `34.0–40.0` hot phone, `41.7` cool (DSpark, Sec T) | **`68.0`** n-gram, **`100.6`** DSpark (Sec T, other prompt) | — | `1.19 GB` (`1.53` + DSpark) |
-| Hexagon v75 | `109` | `41.0` (`43.4` n-gram) | — | `55.5` | — | **`1.00 GB`** |
-| Hybrid | `372` | `41.1` (`43.9` n-gram) | — | `56.2` | — | `1.24 GB` |
+| Model | Engine & Backend | Start Temp / Batt | Prefill `~512` (tok/s) | Decode `tg128` (tok/s) | `ΔMemAvailable` (`Post-Min`) | `Peak_PSS` [`Anon` / `File` / `Shmem`] | `VmHWM` | Honest Peak (`max(ΔMA, PSS+Sw)`) | Output Sanity |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Qwen3.5-2B`** | **`Aegon` Hexagon NPU** | `34.9 °C / 39%` | **`513.78`** *(562t)* | **`35.46`** *(127t)* | **`1,078.7 MiB`** (`1.05 GiB`) *(`1,137.3`)* | **`1,075.5 MiB`** [`51.6` / `1,023.9` / `0.0`] | **`1,079.3 MiB`** | **`1.05 GiB`** | Coherent technical prose |
+| `Qwen3.5-2B` | `Aegon` Vulkan GPU | `35.2 °C / 40%` | `236.59` *(562t)* | `35.04` *(127t)* | `1,217.8 MiB` (`1.19 GiB`) *(`1,221.0`)* | `1,438.8 MiB` [`75.8` / `299.7` / `1,063.4`] | `1,455.8 MiB` | `1.41 GiB` | Coherent technical prose |
+| `Qwen3.5-2B` | `llama.cpp` CPU *(default `mmap`, `-r 1`)* | `35.3 °C / 40%` | `146.10` *(512t)* | `28.82` *(128t)* | `1,304.4 MiB` (`1.27 GiB`) *(`1,367.5`)* | `2,592.5 MiB` [`1,365.9` / `1,225.9` / `0.7`] | `2,597.2 MiB` | `2.53 GiB` | Coherent (`llama-cli`) |
+| **`Gemma 4 E2B`** | **`Aegon` Hexagon NPU** | `35.2 °C / 40%` | **`1,067.53`** *(567t)* | `26.46` *(127t)* | `1,340.7 MiB` (`1.31 GiB`) *(`1,338.0`)* | **`1,307.9 MiB`** [`70.0` / `1,237.9` / `0.0`] | **`1,311.2 MiB`** | **`1.31 GiB`** | Coherent technical prose |
+| `Gemma 4 E2B` | `Aegon` Vulkan GPU | `35.0 °C / 40%` | `684.39` *(567t)* | **`26.55`** *(127t)* | `1,416.4 MiB` (`1.38 GiB`) *(`1,406.1`)* | `2,541.4 MiB` [`69.0` / `1,243.8` / `1,228.6`] | `2,643.6 MiB` | `2.48 GiB` | Coherent technical prose |
+| `Gemma 4 E2B` | `llama.cpp` CPU *(default `mmap`, `-r 1`)* | `35.0 °C / 40%` | `221.61` *(512t)* | `24.05` *(128t)* | `1,180.2 MiB` (`1.15 GiB`) *(`1,440.0`)* | `4,418.2 MiB` [`1,459.1` / `2,958.5` / `0.6`] | `4,424.5 MiB` | `4.31 GiB` | Coherent (`llama-cli`) |
+| **`Qwen3.5-4B`** | **`Aegon` Hexagon NPU** | `35.6 °C / 39%` | **`190.27`** *(562t)* | `16.40` *(127t)* | **`2,291.3 MiB`** (`2.24 GiB`) *(`2,483.8`)* | **`2,332.7 MiB`** [`52.2` / `2,280.5` / `0.0`] | **`2,336.4 MiB`** | **`2.28 GiB`** | Coherent technical prose |
+| `Qwen3.5-4B` | `Aegon` Vulkan GPU | `35.3 °C / 39%` | `99.94` *(562t)* | **`19.61`** *(127t)* | `2,491.4 MiB` (`2.43 GiB`) *(`2,558.1`)* | `2,828.7 MiB` [`59.1` / `375.2` / `2,394.4`] | `2,835.5 MiB` | `2.76 GiB` | Coherent technical prose |
+| `Qwen3.5-4B` | `llama.cpp` CPU *(default `mmap`, `-r 1`)* | `35.3 °C / 39%` | `50.43` *(512t)* | `11.62` *(128t)* | `2,763.2 MiB` (`2.70 GiB`) *(`2,809.0`)* | `5,432.9 MiB` [`2,817.2` / `2,615.0` / `0.7`] | `5,438.1 MiB` | `5.31 GiB` | Coherent (`llama-cli`) |
+| **`Gemma 4 E4B`** | **`Aegon` Hexagon NPU** | `34.5 °C / 38%` | **`375.16`** *(567t)* | `14.16` *(127t)* | `2,604.8 MiB` (`2.54 GiB`) *(`2,674.2`)* | **`2,580.3 MiB`** [`72.8` / `2,507.4` / `0.0`] | **`2,582.0 MiB`** | **`2.54 GiB`** | Coherent technical prose |
+| `Gemma 4 E4B` | `Aegon` Vulkan GPU | `34.1 °C / 37%` | `223.13` *(567t)* | **`16.68`** *(127t)* | `2,972.1 MiB` (`2.90 GiB`) *(`2,678.5`)* | `5,085.5 MiB` [`71.1` / `2,514.5` / `2,500.0`] | `5,143.0 MiB` | `4.97 GiB` | Coherent technical prose |
+| `Gemma 4 E4B` | `llama.cpp` CPU *(default `mmap`, `-r 1`)* | `33.4 °C / 35%` | `57.65` *(512t)* | `10.54` *(128t)* | `2,582.6 MiB` (`2.52 GiB`) *(`2,854.0`)* | `6,549.8 MiB`¹ [`2,120.3` / `4,429.5` / `0.0`] | `6,568.5 MiB` | `6.52 GiB`¹ | Coherent (`llama-cli`) |
+| **`Qwen4-35B-A3B`** *(MoE `L` `fitq-t4hc-6p9`)* | **`Aegon` Hexagon NPU** *(default `1.5G` reserve, `--prewarm-wait`)* | `35.7 °C / 99%` | **`12.79`** *(573t)* | **`15.00`** *(127t, `8,468.6 ms`)* | `5,644.4 MiB` (`5.51 GiB`) *(`5,835.3` / `5.70 GiB`)*² | **`3,030.3 MiB`** [`2,168.4` / `861.9` / `0.0`] | **`3,057.3 MiB`** | **`5.51 GiB`**² | Coherent technical prose (`8.27 s` load, `minAvail 1.34 GiB`, 0 warnings) |
+| `Qwen4-35B-A3B` *(MoE `L` `fitq-t4hc-6p9`)* | `Aegon` Vulkan GPU *(default `1.5G` reserve, `--prewarm-wait`)* | `33.8 °C / 19%` | `6.44` *(573t)* | `5.77` *(127t)* | `5,666.4 MiB` (`5.53 GiB`) *(`5,491.6` / `5.36 GiB`)* | `6,950.6 MiB` [`1,808.4` / `889.9` / `4,252.4`] | `7,098.5 MiB` | `6.79 GiB` | Coherent technical prose (`19.40 s` load, `minAvail 1.40 GiB`) |
+| `Qwen4-35B-A3B` *(`Q2_K` `25.94 GiB` split GGUF)* | `llama.cpp` CPU *(`mmap --repack 0`, `timeout 120`)* | `35.5 °C / 22%` | `7.01` *(pp128)* | **`< 0.16`** *(timed out before `tg16`)* | — *(25.94 GiB `mmap` file thrashing)* | — | — | `25.94 GiB` *(mapped file)* | Timed out / dropped `adb` (`offline`) |
 
-**MiniCPM5-15B-A2.5B** (`q2_m`, MoE, 12 of 16 experts per token, section U; medians of 3 on a freshly restarted phone with background apps closed and 5.8–6.6 GiB free, so close to the best case)
+¹ On `Gemma 4 E4B` `llama.cpp` CPU, memory pressure pushed `125.7 MiB` into zRAM (`SwapPss = 128,724 kB`), giving `Peak_PSS + SwapPss = 6,675.5 MiB` (`6.52 GiB`). Every dense `Aegon` run had `SwapPss = 0`.
+² On `Qwen4-35B-A3B` `L` Hexagon (`hex_L_c4096_r1p5g`, default `1536 MiB` reserve matching Vulkan, `load 8,273.6 ms`, prewarm `10,764.4 ms`, `9,049/10,240 = 88.4%` experts in T1 `4,693` + T2 `4,356` = `4,439.2 MiB` @ `408.0 MiB/s`, `cap_reached`, `0` headroom warnings, `minAvail 1,374.6 MiB = 1.34 GiB`), `ΔMemAvailable` (`5.51 GiB`, `Post - Min = 5.70 GiB`) exceeds `max(PSS + SwapPss)` (`3.13 GiB`) because pinned DSP ION/DMA-buf T1 allocations (`pinned=3.69 GiB`) live in kernel non-reclaimable memory rather than userspace `Pss`. On a clean `1G`-reserve comparison (`hex_L_c4096_r1g`, `9,570/10,240` experts), prefill rose to `16.07 tok/s` but decode fell to `13.80 tok/s` (`6.22 GiB` Honest Peak, `minAvail 0.92 GiB`) because `< 1.0 GiB` headroom kept Android `kswapd` holding `1.28–1.48 GiB` of T2 in zRAM through decode, whereas the default `1.5G` reserve kept decode-window `SwapPss` down to `103–306 MiB` (`15.00 tok/s` decode, `-0.71 GiB` RAM). Vulkan (`qwen4_L_vk_512_c4096`, default `1.5G` reserve): `load 19,399.4 ms`, prewarm `6,776.8 ms`, `9,192/10,240 = 89.8%` experts in T1 `5,882` + T2 `3,310` = `4,503.4 MiB` @ `664.5 MiB/s`, `SwapPss 1.8 MiB`, `minAvail 1,428.8 MiB = 1.40 GiB`.
 
-| Backend | Prefill, 543 tokens (tok/s) | Plain decode, short prompt (tok/s) | Decode after 543 tokens (tok/s) | Short-prompt decode with 4.8–5.2 GiB free (tok/s) | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`23.8`** | `15.6` | **`15.3`** | not measured | `4.1 GB` |
-| Hexagon v75 | `15.8` | `17.0` | `13.1` | `12.7` | **`2.5 GB`** |
-| Hybrid | `19.2` | **`17.1`** | `11.5` | `12.7` | `4.2 GB` |
+**Speedup & RAM Advantage Summary (`Aegon` vs Cool `-r 1` `llama.cpp` CPU):**
 
-Speed depends on free RAM: experts that don't fit are read from flash. With 3.7–4.6 GiB free and all 16 experts, an earlier run gave 5.1–5.7 tok/s.
+| Model | Prefill `~512` (`HMX / llama`) | Prefill `~512` (`Vk / llama`) | Decode `tg128` (`HMX / llama`) | Decode `tg128` (`Vk / llama`) | Honest Peak RAM (`llama / HMX`) | RAM Saved (`llama - HMX`) | Non-Reclaimable `Post-Min` (`HMX` vs `llama`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen3.5-2B`** | **`3.52×`** (`513.8` vs `146.1`) | **`1.62×`** (`236.6` vs `146.1`) | **`1.23×`** (`35.5` vs `28.8`) | **`1.22×`** (`35.0` vs `28.8`) | **`2.40×` less** (`1.05` vs `2.53 GiB`) | **`1.48 GiB`** | `1.11` vs `1.34 GiB` (`1.20×` less) |
+| **`Gemma 4 E2B`** | **`4.82×`** (`1,067.5` vs `221.6`) | **`3.09×`** (`684.4` vs `221.6`) | **`1.10×`** (`26.5` vs `24.1`) | **`1.10×`** (`26.6` vs `24.1`) | **`3.30×` less** (`1.31` vs `4.31 GiB`) | **`3.01 GiB`** | `1.31` vs `1.41 GiB` (`1.08×` less) |
+| **`Qwen3.5-4B`** | **`3.77×`** (`190.3` vs `50.4`) | **`1.98×`** (`99.9` vs `50.4`) | **`1.41×`** (`16.4` vs `11.6`) | **`1.69×`** (`19.6` vs `11.6`) | **`2.33×` less** (`2.28` vs `5.31 GiB`) | **`3.03 GiB`** | `2.43` vs `2.74 GiB` (`1.13×` less) |
+| **`Gemma 4 E4B`** | **`6.51×`** (`375.2` vs `57.7`) | **`3.87×`** (`223.1` vs `57.7`) | **`1.34×`** (`14.2` vs `10.5`) | **`1.58×`** (`16.7` vs `10.5`) | **`2.56×` less** (`2.54` vs `6.52 GiB`) | **`3.98 GiB`** | `2.61` vs `2.79 GiB` (`1.07×` less) |
+| **`Qwen4-35B-A3B` (`L`)** | **`1.82×`** (`12.79` vs `7.01` `pp128`) | `0.92×` (`6.44` vs `7.01` `pp128`) | **`> 93×`** (`15.00` vs `< 0.16`) | **`> 36×`** (`5.77` vs `< 0.16`) | **`5.51 GiB`** vs `25.94 GiB` file | — | Hexagon `1.99×` pp / `2.60×` tg / `2.34×` load / `1.23×` less RAM vs Vk |
 
-**MiniCPM5-2B** (`q4`, section O)
+*(Because `llama.cpp` was benchmarked single-shot `-r 1` on a cool `33.4–35.3 °C` phone with optimal 6-core performance pinning `-dev none -t 6 -C 0xFC --cpu-strict 1` — which boosted `Qwen3.5-2B` `pp128` `13.2×` over default unpinned `-t 6` — its speeds here are 15–26% higher than warmed `-r 3` runs. Even against this peak cool CPU baseline, `Aegon` Hexagon HMX is `3.52×–6.51×` faster on dense prefill, `1.10×–1.41×` faster on decode [`1.10×–1.69×` Vulkan], and uses `2.33×–3.30×` less Peak RAM.)*
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`249`** | **`30.1`** (`31.7` n-gram) | `18.2` (DSpark) | **`67.8`** | — | `1.63 GB` |
-| Hexagon v75 | `85` | `29.7` (`31.4` n-gram) | `23.2` (DSpark) | `49.0` | — | **`1.27 GB`** |
-| Hybrid | `239` | `29.9` (`31.6` n-gram) | `18.6` (DSpark) | `49.8` | — | `1.51 GB` |
+### 0.2 S24 Ultra Remaining Dense Models (`ctx=4096`, `SPEC=0`, Cool `<= 32.1 °C`)
 
-**Qwen3.5-2B**
+Measured with the identical `7d749f6`/`8acef5b` binary, `prompt_512.txt`, `ctx=4096`, `SPEC=0`, `--max-tokens 128`, and `200 ms` `measure.sh` sampler (`SwapPss = 0` on every run):
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`239.5`** (Q4) | **`38.9`** | **`49.3`** | **`69.0`** | — | `2068 MiB` |
-| Hexagon v75 | `116.1` | `34.3` | `39.2` | `56.6` | — | **`1000 MiB`** |
-| Hybrid | `215.5` | `34.5` | `42.8` | `59.9` | `12.7 ms` | `2034 MiB` |
+| Model | Engine & Backend | Start Temp / Batt | Prefill `~512` (tok/s) | Decode `tg128` (tok/s) | `ΔMemAvailable` (`Post-Min`) | `Peak_PSS` [`Anon` / `File` / `Shmem`] | `VmHWM` | Honest Peak (`max(ΔMA, PSS)`) | Output Sanity |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`LFM3-1.7B`** | **`Aegon` Hexagon NPU** | `32.1 °C / 35%` | **`609.66`** *(588t)* | `39.63` *(127t)* | **`1,036.8 MiB`** (`1.01 GiB`) *(`1,021.8`)* | **`977.9 MiB`** [`40.8` / `937.1` / `0.0`] | **`1,002.0 MiB`** | **`1.01 GiB`** | Coherent technical prose |
+| `LFM3-1.7B` | `Aegon` Vulkan GPU | `28.6 °C / 34%` | `372.27` *(588t)* | **`40.86`** *(127t)* | `1,059.2 MiB` (`1.03 GiB`) *(`1,090.9`)* | `1,183.7 MiB` [`48.2` / `155.1` / `980.4`] | `1,211.8 MiB` | `1.16 GiB` | Coherent technical prose |
+| **`MiniCPM5-2B`** | **`Aegon` Hexagon NPU** | `26.1 °C / 33%` | **`396.51`** *(557t)* | `27.46` *(127t)* | **`1,277.1 MiB`** (`1.25 GiB`) *(`1,353.3`)* | **`1,257.9 MiB`** [`37.4` / `1,220.5` / `0.0`] | **`1,268.3 MiB`** | **`1.25 GiB`** | Coherent technical prose |
+| `MiniCPM5-2B` | `Aegon` Vulkan GPU | `25.9 °C / 33%` | `244.61` *(557t)* | **`29.34`** *(127t)* | `1,381.0 MiB` (`1.35 GiB`) *(`1,413.7`)* | `1,365.5 MiB` [`45.2` / `20.4` / `1,299.9`] | `1,455.6 MiB` | `1.35 GiB` | Coherent technical prose |
+| **`Granite 4.2 3B`** | **`Aegon` Hexagon NPU** | `25.7 °C / 33%` | **`256.43`** *(595t)* | `18.37` *(127t)* | `2,272.4 MiB` (`2.22 GiB`) *(`2,240.0`)* | **`1,865.2 MiB`** [`26.5` / `1,838.7` / `0.0`] | **`1,868.4 MiB`** | `2.22 GiB` | Coherent technical prose |
+| `Granite 4.2 3B` | `Aegon` Vulkan GPU | `25.9 °C / 32%` | `143.32` *(595t)* | **`20.94`** *(127t)* | **`2,006.6 MiB`** (`1.96 GiB`) *(`2,119.6`)* | `2,052.5 MiB` [`32.7` / `20.3` / `1,999.4`] | `2,069.7 MiB` | **`2.00 GiB`** | Coherent technical prose |
+| **`Nemotron-Dory2.0-4B`** | **`Aegon` Hexagon NPU** *(2 loops)* | `26.0 °C / 26%` | **`188.65`** *(571t)* | `12.73` *(127t)* | **`2,037.1 MiB`** (`1.99 GiB`) *(`2,159.9`)* | **`2,005.4 MiB`** [`31.8` / `1,973.6` / `0.0`] | **`2,007.3 MiB`** | **`1.99 GiB`** | Coherent technical prose |
+| `Nemotron-Dory2.0-4B` | `Aegon` Vulkan GPU *(2 loops)* | `25.8 °C / 26%` | `108.99` *(571t)* | **`16.51`** *(127t)* | `2,163.0 MiB` (`2.11 GiB`) *(`2,252.8`)* | `2,240.8 MiB` [`142.4` / `244.7` / `1,853.6`] | `2,353.0 MiB` | `2.19 GiB` | Coherent technical prose |
 
-**Gemma 4 E4B**
+- **Separate Drafter Footnote (not mixed into `SPEC=0` above):** `LFM3-1.7B` + official `lfm3_dspark` drafter (`Aegon` Vulkan GPU, `28.3 °C / 34%`, `ctx=4096`): prefill `588t = 356.94 tok/s`, **drafted decode `127t = 48.22 tok/s`** (`2.27 tok/step`, `71/128` MTP accepted across 51 rounds, `0/3` n-gram), `ΔMemAvailable = 1,334.8 MiB` (`1.30 GiB`), `Peak_PSS = 1,402.3 MiB` (`1.37 GiB`; `Anon 141.0` / `File 208.5` / `Shmem 1,052.9`), `VmHWM = 1,555.6 MiB` (`1.52 GiB`), Honest Peak `1.37 GiB`.
+- **Additional catalog model not in the 5-model `llama.cpp` chart:** `Granite 4.2 8B` (`q4`, Vulkan-only on 12 GB S24 Ultra: `69 tok/s` prefill, `8.2–9.7 tok/s` plain decode, `4.86 GB` Peak RSS — see Section O).
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`216.3`** (Q4) | **`16.0`** | `22.1` | **`32.0`** | — | `4512 MiB` |
-| Hexagon v75 | `67.8` | `15.9` | **`23.5`** | `25.6` | — | **`2330 MiB`** |
-| Hybrid | `205.9` | `15.1` | `23.0` | `27.2` | `15.4 ms` | `4532 MiB` |
+### 0.3 S24 Ultra `Qwen4-35B-A3B` `ctx=2048` 2-Turn `--prewarm-wait` Highlights (PR #12 + PR #14, `8acef5b`)
 
-**Granite 4.2 3B** (`q4`, section O)
+Separated from the `ctx=4096` headline table in Section `0.1`: live 2-turn `--prewarm-wait` runs on S24 Ultra (`AEGON_PROFILE=1`, `AEGON_MOE_PREWARM=1`, `AEGON_SPECULATIVE=0`, `--temp 0`, `--max-tokens 128`, `--max-ctx 2048`, unplugged `23% -> 14%`, `33.9–36.5 °C`, `8/8` `rc=0`, zero crashes, zero KGSL errors). Packs: **`M`** (`fitq-t4hc-5p7`, `17,260,485,888 B`, `5.72 GB` active RAM) and **`L`** (`fitq-t4hc-6p9`, `18,471,394,560 B`, `6.90 GB` active RAM).
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`146`** | **`22.9`** (`24.3` n-gram) | — | **`45.5`** | — | `2.07 GB` |
-| Hexagon v75 | `51` | `19.3` (`20.5` n-gram) | — | `30.4` | — | **`1.87 GB`** |
-| Hybrid | `144` | `19.2` (`19.6` n-gram) | — | `30.9` | — | `2.11 GB` |
+| Run | Pack / Backend / Reserve | Load (ms) | Prewarm Wait (`experts`, `MiB/s`, `status`) | Prefill (tok/s) | Decode (tok/s) | Turn 1 / Turn 2 Decode | Comb. Hit / Flash MiB (`path`) | `minAvail` / `PeakRSS` (MiB) | Verification |
+| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `hex_M_r1g_needle` | `M` / **Hexagon** / `1G` | **`518.3`** | `4,791.0 ms` (`10,007/10,240`, `779.6`, `cap_reached`) | **`23.46`** *(T1 `23.87`)* | **`18.00`** | **`18.83`** / **`17.24`** | **`99.81%`** / **`110.3`** (`-96.4%`, `bounce`) | `2,333` / `3,384.7` | `ORION-9472`, bit-exact `97f80c4a` |
+| `hex_M_r1p5g_prose` | `M` / **Hexagon** / `1.5G` *(default)* | `963.7` | `4,691.0 ms` (`10,007/10,240`, `796.2`, `cap_reached`) | **`18.25`** *(T1 `19.33`)* | **`17.13`** | **`17.06`** / **`17.21`** | **`99.84%`** / **`93.7`** (`-96.1%`, `bounce`) | `2,389` / `3,398.3` | Bit-exact `42aa77fd`, `load_wait 0.3 ms` T2 |
+| `hex_M_r1g_prose` | `M` / Hexagon / `1G` | `4,107.0` | `4,818.6 ms` (`10,007/10,240`, `775.1`, `cap_reached`) | `19.25` | `16.12` | `17.06` / `15.29` | `99.85%` / `93.0` (`-96.1%`, `bounce`) | `2,520` / `3,202.2` | Bit-exact `42aa77fd` |
+| `hex_L_r1g_needle` | `L` / **Hexagon** / `1G` | `6,413.2` | `7,054.9 ms` (`10,032/10,240`, `691.7`, `cap_reached`) | **`19.18`** *(T1 `19.82`)* | **`16.19`** | **`17.64`** / `14.97` | **`99.81%`** / **`133.3`** (`-96.7%`, `bounce`) | `1,024` / `3,692.3` | `ORION-9472`, bit-exact `3fc3a20a` |
+| `hex_L_r1g_prose` | `L` / Hexagon / `1G` | `3,588.0` | `6,584.2 ms` (`10,032/10,240`, `741.2`, `cap_reached`) | `13.49` | `15.96` | `15.97` / `15.95` | `99.82%` / `129.5` (`-87.9%`, `bounce`) | `1,074` / `3,305.5` | Bit-exact `446bdeae` |
+| `vk_L_r1p5g_prose` | `L` / **Vulkan** / `1.5G` *(default)* | `6,035.9` | `5,440.6 ms` (`8,984/10,240`, `810.6`, `cap_reached`) | **`9.20`** | **`5.97`** | `gpu=133.4 ms` | **`99.27%`** / `472.1` (`direct`, 0 bounce) | `1,526` / `7,242.6` | New Vk 35B record (`+11.6%` vs `5.35`), `cap_shrinks=9` |
+| `vk_M_r1p5g_prose` | `M` / Vulkan / `1.5G` | `2,238.2` | `4,875.3 ms` (`10,040/10,240`, `771.4`, `cap_reached`) | `9.75` | `5.10` | `gpu=156.6 ms` | `99.84%` / `78.2` (`direct`, 0 bounce) | `2,298` / `7,205.9` | Coherent prose |
+| `vk_M_r1g_needle` | `M` / Vulkan / `1G` | `1,869.5` | `4,948.3 ms` (`10,040/10,240`, `759.9`, `cap_reached`) | `8.19` | `4.46` | `gpu=139.1 ms` | `99.87%` / `94.6` (`direct`, 0 bounce) | `2,123` / `7,179.8` | Exact `ORION-9472` + verbatim Notes 3 & 4 |
 
-**Qwen3.5-4B**
+- **Flash I/O reduction:** `--prewarm-wait` cut demand flash reads by **`-96.1%` to `-96.7%`** on Hexagon (`M` prose `2,417.8 -> 93.7 MiB`, `M` needle `3,101.9 -> 110.3 MiB`, `L` needle `4,027.1 -> 133.3 MiB`) with 100% bit-exact MD5 parity against prior non-waited Hexagon runs (`2836bfd`).
+- **True zero-copy `O_DIRECT` on Vulkan:** All 3 Adreno 750 runs achieved `path=direct` (`bounce_reads=0`) with `99.27–99.87%` combined T1+T2 hit rates and live elastic pressure trimming (`freed_pressure=272.0 MiB` on `vk_L_r1p5g_prose`).
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`99.1`** (Q4) | **`18.6`** | **`28.6`** | **`35.4`** | — | `4339 MiB` |
-| Hexagon v75 | `45.1` | `16.5` | `23.5` | `28.0` | — | **`2105 MiB`** |
-| Hybrid | `89.5` | `16.2` | `23.8` | `30.2` | `26.0 ms` | `4344 MiB` |
+### 0.4 Official First-Party BF16 Quality Retention (`Qwen4-35B-A3B`)
 
-**Nemotron-Dory2.0-4B** (calibrated `q4`, 2 loops (default), section W; background apps closed, 1,024-token context)
+Full **1,028-item** (`1,018` scored + `10` open-ended) native BF16 reference evaluation (`transformers 5.27.1` stock `Qwen4MoeTextDecoderLayer`, 2× RTX 3090 + pinned host RAM + L01 PLE `mmap`, `--temp 0` greedy, `70.54 min` wall time) vs `aegon` flagship `fitq_t4hc_6p9` (`L`, `17.20 GiB`):
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`98.0`** | **`16.6`** | — | — | — | `2353 MiB` |
-| Hexagon v75 (HVX only) | `29.5` | `14.0` | — | — | — | **`2002 MiB`** |
+| Benchmark / Subcategory | Official BF16 (Native HF) | `aegon` `fitq_t4hc_6p9` | Delta (pp) | % of BF16 Retained |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Suite82` (overall)** | **79/82 (96.34%)** | **78/82 (95.12%)** | **-1.22** | **98.73%** |
+| — `suite82/math` | 50/50 (100.00%) | 50/50 (100.00%) | +0.00 | 100.00% |
+| — `suite82/code` | 20/20 (100.00%) | 18/20 (90.00%) | -10.00 | 90.00% |
+| — `suite82/instr` | 9/10 (90.00%) | 8/10 (80.00%) | -10.00 | 88.89% |
+| — `suite82/needle613` & `needle1446` | 0/2 *(safety refusal)* | 2/2 (100.00%) | +100.00 | — *(core 80: 76/79 = 96.20%)* |
+| **`Battery78` (overall)** | **77/78 (98.72%)** | **73/78 (93.59%)** | **-5.13** | **94.81%** |
+| — `battery78/json_tool` | 25/25 (100.00%) | 24/25 (96.00%) | -4.00 | 96.00% |
+| — `battery78/math` | 25/25 (100.00%) | 24/25 (96.00%) | -4.00 | 96.00% |
+| — `battery78/recall` | 16/16 (100.00%) | 16/16 (100.00%) | +0.00 | 100.00% |
+| — `battery78/code` | 11/12 (91.67%) | 9/12 (75.00%) | -16.67 | 81.82% |
+| **`Needle` (600–8,000 tok)** | **8/8 (100.00%)** | **8/8 (100.00%)** | **+0.00** | **100.00%** |
+| **`WellKnown` / `factual` (150)** | **148/150 (98.67%)** | **143/150 (95.33%)** | **-3.33** | **96.62%** |
+| — `factual/common` | 50/50 (100.00%) | 49/50 (98.00%) | -2.00 | 98.00% |
+| — `factual/less-common` | 98/100 (98.00%) | 94/100 (94.00%) | -4.00 | 95.92% |
+| **`MMLU400` (overall)** | **314/400 (78.50%, valid 397/400)** | **304/400 (76.00%, valid 400/400)** | **-2.50** | **96.82%** |
+| — `mmlu/stem` | 101/133 (75.94%) | 94/133 (70.68%) | -5.26 | 93.07% |
+| — `mmlu/humanities` | 70/92 (76.09%) | 67/92 (72.83%) | -3.26 | 95.71% |
+| — `mmlu/social_sciences` | 75/84 (89.29%) | 71/84 (84.52%) | -4.76 | 94.67% |
+| — `mmlu/other` | 68/91 (74.73%) | 72/91 (79.12%) | +4.40 | 105.88% |
+| **`PopQA300` (long-tail trivia)** | **85/300 (28.33%)** | **59/300 (19.67%)** | **-8.67** | **69.41%** |
+| — `popqa/low` / `mid` / `high` | 17 / 26 / 42 | 10 / 18 / 31 | -7 / -8 / -11 | 58.8% / 69.2% / 73.8% |
+| **EX-POPQA (718 SCORED ITEMS)** | **626/718 (87.19%)** | **606/718 (84.40%)** | **-2.79** | **96.81%** |
+| **ALL 1,018 SCORED ITEMS** | **711/1,018 (69.84%)** | **665/1,018 (65.32%)** | **-4.52** | **93.53%** |
+| **Health (`n=1,028`)** | `clean_eos=90.3%`, `rep_loop=0.0%`, `empty=0.0%` | `clean_eos=96.2%`, `rep_loop=0.0%`, `empty=0.0%` | — | Zero loops / empty |
+| **KL vs BF16 (`pq_raw` / `pq_chat`)** | `0.0000` (`ppl 4.903` / `asst 1.465`) | `0.2886` (`ppl 4.968`, `ΔNLL +0.0133`) / `0.2948` (`asst 1.696`) | — | `top1 81.21%` / `86.47%` |
 
-**Granite 4.2 8B** (`q4`, Vulkan-only on 12 GB phone, section O)
+*(Official BF16 refused `suite82/needle613` and `needle1446` on safety-alignment grounds while scoring `8/8` on the dedicated `needle` suite up to 8,000 tokens; `B=1` vs `B=8` parity audit on 10 items gave 8/10 exact token matches with zero net accuracy bias.)*
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`69`** | **`8.2–9.7`** (`10.6` n-gram) | — | **`22.3–23.1`** | — | `4.86 GB` |
+### 0.5 Unified Honest Peak RAM Methodology & Upstream `llama.cpp` Adreno 750 Forensics
 
-**Qwen4-35B-A3B** (MoE, `Q2_G32` / `Q2_G64` aligned `O_DIRECT + RAM tier`, sections K, P, Q & R)
+**Controlled `mmap` vs `--no-mmap` experiment on `Qwen3.5-2B` (`1.19 GiB` GGUF vs `1.62 GiB` `.aegon`, S24 Ultra, `200 ms` sampler):**
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | `10.6` | `5.35` | — | `3.3` | — | `6.2–6.7 GB` |
-| Hexagon v75 (recommended) | **`12.4`** (`G32`) / `11.1` (`G64`) | **`8.00`** (`G32`) / **`10.18`** (`G64`, Sec P) · `8.08` (Stage 3 GPTQ, Sec Q) · **`9.45`** short / `6.51` at 588 tokens (BF16 mixed, Sec R) | — | **`6.16`** (`G32`) / **`7.67`** (`G64`, Sec P) | — | **`1.42–2.18 GB`** |
-| Hybrid (staged) | `6.5` incl. GPU load and release | — | — | `3.3` | `110–191 ms` | `6.5–6.8 GB` |
+| Engine & Load Mode | Prefill (tok/s) | Decode (tok/s) | `ΔMemAvailable` (non-reclaimable OS) | `Peak_PSS` (`Anon` / `File` / `Shmem`) | `VmHWM` | Mechanism |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Aegon` Hexagon NPU** | `513.78` | `35.46` | **`1,078.7 MiB`** (`1.05 GiB`) | **`1,075.5 MiB`** (`51.6` / `1,023.9` / `0.0`) | **`1,079.3 MiB`** | Zero-copy ION/DMA-buf mapped into `Pss_File` and counted non-reclaimable in `MemAvailable` — all 3 agree within `4 MiB` (`0.4%`). |
+| **`Aegon` Vulkan GPU** | `236.59` | `35.04` | `1,217.8 MiB` (`1.19 GiB`) | `1,438.8 MiB` (`75.8` / `299.7` / `1,063.4`) | `1,455.8 MiB` | KGSL GPU buffers (`Shmem 1,063.4` + `Anon 75.8` + driver overhead = `ΔMemAvail`); `File 299.7 MiB` is clean `mmap` of `.aegon` host tables. |
+| **`llama.cpp` CPU (`mmap` default)** | `146.10` | `28.82` | `1,304.4 MiB` (`1.27 GiB`) | **`2,592.5 MiB`** (`1,365.9` / `1,225.9` / `0.7`) | **`2,597.2 MiB`** | Maps the full `1.19 GiB` GGUF (`File 1,225.9 MiB`) **and** repacks weights into anonymous RAM (`Anon 1,365.9 MiB`); Linux marks clean `mmap` reclaimable, so `ΔMemAvailable` hides `1.20 GiB` of resident pages. |
+| **`llama.cpp` CPU (`--no-mmap` `-lm none`)** | `105.79` | `16.95` | `1,739.9 MiB` steady-state (`1.70 GiB`)¹ | **`1,781.4 MiB`** (`1,765.8` / `14.9` / `0.7`) | **`1,786.0 MiB`** | Reads weights into anonymous RAM (`File` drops to `14.9 MiB`); `ΔMemAvailable` converges to `Peak_PSS`/`VmHWM` (`~1.74 GiB`), proving `mmap` hid `~435–1,200 MiB`, at `-28%` prefill / `-41%` decode speed penalty. |
 
-**Gap to the references**
+¹ Raw `ΔMemAvailable` recorded `2,320.8 MiB` (`Post-Min 1,957.0 MiB`) after an unplug event (`ac: true -> false`) triggered a `-372 MiB` Android background wake during `tg128`; steady-state `pp512` `ΔMemAvailable` was `1,739.9 MiB`, matching `Peak_PSS = 1,781.4 MiB` (`1.74 GiB`) within `2.3%`.
 
-| Model | Reference | Prefill: ours / reference | Decode: ours / reference |
-| :--- | :--- | :---: | :---: |
-| Gemma 4 E2B | Murmur, QNN 2.52 NPU (closed HMX), same phone | `1,143–1,270` (HMX, section V) / `1,118–6,176` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `42–51` |
-| Gemma 4 E2B | Murmur, LiteRT-LM OpenCL GPU, same phone | `658` / `617–715` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `22–33` |
+- **Why `Honest Peak RAM = max(ΔMemAvailable, Peak_PSS + SwapPss)` closes both blind spots:**
+  1. `VmHWM` / `Peak_PSS` alone misses unmapped kernel/driver buffers (`DMA-buf`/ION/KGSL): e.g., `Granite 4.2 3B` Hexagon had `ΔMemAvailable = 2,272.4 MiB` (`2.22 GiB`) vs `Peak_PSS = 1,865.2 MiB` (`+407 MiB` unmapped DSP/kernel memory), and `Qwen4-35B-A3B` Hexagon had `ΔMemAvailable = 5.51 GiB` vs `max(PSS + SwapPss) = 3.13 GiB` (`pinned=3.69 GiB` T1 ION buffers).
+  2. `ΔMemAvailable` alone undercounts clean file-backed `mmap` pages actively resident in userspace (e.g., `llama.cpp` CPU's `1.20–4.33 GiB` `Pss_File` on top of repacked `Pss_Anon` + `125.7 MiB` zRAM `SwapPss` on `Gemma 4 E4B`, or `Aegon` Vulkan's `1.21 / 2.46 GiB` Gemma 4 PLE `mmap` tables).
+- **Upstream `llama.cpp` (`7bbd213072`) Adreno 750 (`V@0762.48.1`) GPU Failure Forensics:**
+  - **Vulkan (`-ngl 99`, default):** Aborts out-of-the-box (`SIGABRT`, exit `134`) on every `Q4_K_M` model (`Qwen3.5-2B`, `Gemma 4 E2B`) with `ggml_vulkan: compute pipeline creation failed for mul_mat_vec_q4_k_f32_f32: vk::Device::createComputePipeline: ErrorUnknown` (`ggml-vulkan.cpp:9017` hard-disables MMVQ on `VK_VENDOR_ID_QUALCOMM`, forcing the DMMV shader rejected by Qualcomm's driver). All tested upstream workarounds (`--no-warmup`, `DISABLE_INTEGER_DOT_PRODUCT`, `DISABLE_CODEGEN`, `DISABLE_F16`, `SPIRV_OPT=0`, `AVOID_8BIT_VECTORS=0`, `DISABLE_MMVQ`, `DISABLE_FUSION`) reproduced the same crash. Only `GGML_VK_FORCE_MMVQ=1` ran without crashing, collapsing to **`11.82` pp128 / `1.34` tg16 tok/s** (`Qwen3.5-2B`) and **`22.88` pp128 / `0.90` tg16 tok/s** (`Gemma 4 E2B`).
+  - **OpenCL Adreno (`-DGGML_OPENCL=ON -DGGML_OPENCL_EMBED_KERNELS=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON`):** Detected `QUALCOMM Adreno(TM) 750` (OpenCL 3.0), then was `SIGKILL`ed (`exit 137`, `VmHWM = 1,030.9 MiB`) during on-device kernel compilation on `Qwen3.5-2B`.
+  - **`Qwen4-35B-A3B` `Q2_K` (`25.94 GiB` split GGUF) Vulkan (`-ngl 99`):** Triggered a **hard kernel panic & device reboot** (`SYSTEM_LAST_KMSG_3_20261229_130818_KP`, `BootReason: 0x1C`, `PonReason.HARD_RESET = 1`, confirmed via `dumpsys dropbox`).
+
+### 0.6 Samsung Galaxy S21 FE (`SM-G990U`, Snapdragon 888, Adreno 660 Vulkan `1.1.128`, 6 GB RAM)
+
+Verified live on PR #15 (`888bc19` / `8bc264c`, `aegon-cli` `4d31461b...`, `libaegon.so` `47b7e299...`, `MemTotal = 5,493,860 kB = 5.24 GiB`, Adreno 660 `V@0530.0` without DP4A, Android 14 SDK 34):
+
+- **4/4 Tier `S` bit-identical CPU-vs-Vulkan greedy parity (`SPEC=0`, `--temp 0 --seed 42`):** Fixed Adreno 660 `EV031.35.01.10` bit-31 push-constant flag miscompilation (`vk_rmsnorm`, `vk_qknorm_rope*`), uniform `barrier()` loop exit (`vk_dory2_norm_cond`), Vulkan 1.1/1.2 + subgroup probing, and non-DP4A 4 GMAC submit pacing (`0` `VK_ERROR_DEVICE_LOST` errors).
+- **Hexagon v68 clean `< v75` rejection:** `--backend hexagon` cleanly returns `RC=1` (`Hexagon DSP v68 (0x8d68) is unsupported; requires Hexagon v75 or newer`) with zero `fastrpc_shell_unsigned_3` crash; `--backend auto` falls cleanly through to Adreno 660 Vulkan.
+- **Scaled 6 GB default memory guard margin (`965 MiB`):** `clamp(MemTotal_MiB * 18 / 100, 768 MiB, 1536 MiB)` computes `965 MiB` (`0.94 GiB`) on 6 GB phones (`1,536 MiB` unchanged on 12+ GB phones), enabling out-of-the-box `--backend auto` on Vulkan without `AEGON_MEM_MARGIN_MB` overrides.
+
+**Tier `S` Grounded Timed Table (`prompt_512.txt`, `ctx=4096`, `SPEC=0`, `--max-tokens 128`, `--temp 0`, cool `31.1–33.5 °C`, `200 ms` `measure.sh`):**
+
+| Model (`Size`, `minRamGb`) | Backend & Margin | Start Temp / Batt | Load (ms) | Prefill `~512` (tok/s) | Decode `tg128` (tok/s) | `ΔMemAvailable` | `Peak_PSS` (`SwapPss`) | `VmHWM` | Honest Peak | CPU Parity & Sanity |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`LFM3-1.7B`** (`980 MB`, `6 GB`) | **Vulkan (`auto`, default `965 MiB`)** | `31.1 °C / 51%` | `4,397.7` | `17.09` *(588t)* | `12.59` *(127t)* | `1,256.9 MiB` | `1,206.3 MiB` (`0.0`) | `1,212.2 MiB` | **`1.23 GiB`** | 100% bit-identical to CPU; coherent |
+| **`MiniCPM5-2B`** (`1.42 GB`, `8 GB`) | **Vulkan (`auto`, default `965 MiB`)** | `32.1 °C / 51%` | `4,169.7` | `12.34` *(557t)* | `11.03` *(127t)* | `1,659.7 MiB` | `1,376.7 MiB` (`0.0`) | `1,457.0 MiB` | **`1.62 GiB`** | 100% bit-identical to CPU; coherent |
+| **`Qwen3.5-2B`** (`1.73 GB`, `8 GB`) | **Vulkan (`auto`, default `965 MiB`)** | `32.6 °C / 50%` | `2,782.7` | `17.21` *(562t)* | `14.13` *(127t)* | `1,347.9 MiB` | `1,424.1 MiB` (`0.0`) | `1,428.6 MiB` | **`1.39 GiB`** | 100% bit-identical to CPU; coherent |
+| **`Granite 4.2 3B`** (`2.06 GB`, `8 GB`) | **Vulkan (`vulkan`, `MARGIN=256`)** | `33.5 °C / 50%` | `5,657.9` | `7.43` *(595t)* | `6.52` *(127t)* | `2,204.9 MiB` | `2,051.9 MiB` (`0.0`) | `2,066.2 MiB` | **`2.15 GiB`** | 100% bit-identical to CPU; 0 errors |
+
+- **Speculative drafter parity on Adreno 660 (`!has_dp4a`, `prompt_512.txt`, `ctx=4096`, `--backend auto`):** Removing the miscompiled 2-group `even_groups` unroll in `vk_dspark_markov_s1.comp` and fixing the `barrier_transfer()` WAR hazard in `mtp_qwen35_vk.rs` restored lossless parity and positive MTP acceptance (`LFM3-1.7B` + `lfm3_dspark`: `0/3 -> 3/3` `100%` MTP, `4/10` n-gram, `1.66 GiB` Honest Peak, `12.20 tok/s` unthrottled at `35.1 °C` / `7.76 tok/s` throttled at `39.8 °C`; `Qwen3.5-2B` + `qwen_mtp`: `0/6 -> 4/8` `50%` MTP, `0/3` n-gram, `1.45 GiB` Honest Peak, `5.78 tok/s` throttled at `40.2 °C`). Because non-DP4A FP32 4-token verify costs `~3.4–3.6×` a plain decode step on Adreno 660, `AdaptiveSpecPolicy` intentionally pauses MTP after 1–5 rounds to protect net decode speed.
+
+### 0.7 Per-Model S24 Ultra Reference Scoreboard (`Q4`, `ctx=4096`, `SPEC=0`, Grounded)
+
+Per-model summary views of the grounded S24 Ultra `Q4` runs in Section `0.1` (used directly by `scripts/publish-hf.py` model cards; zero retired `Hybrid`/`q3_m`/`q2_m` rows):
+
+**Gemma 4 E2B** (`gemma-4-E2B-it-q4.aegon`, `2.75 GiB`)
+
+| Backend | Prefill `~512` (tok/s) | Plain Decode `tg128` (tok/s) | `ΔMemAvailable` | Honest Peak RAM |
+| :--- | :---: | :---: | :---: | :---: |
+| Hexagon v75 (HMX) | **`1,067.53`** | `26.46` | **`1,340.7 MiB`** (`1.31 GiB`) | **`1.31 GiB`** |
+| Vulkan (Adreno 750) | `684.39` | **`26.55`** | `1,416.4 MiB` (`1.38 GiB`) | `2.48 GiB` |
+
+**Qwen3.5-2B** (`Qwen3.5-2B-q4.aegon`, `1.62 GiB`)
+
+| Backend | Prefill `~512` (tok/s) | Plain Decode `tg128` (tok/s) | `ΔMemAvailable` | Honest Peak RAM |
+| :--- | :---: | :---: | :---: | :---: |
+| Hexagon v75 (HMX) | **`513.78`** | **`35.46`** | **`1,078.7 MiB`** (`1.05 GiB`) | **`1.05 GiB`** |
+| Vulkan (Adreno 750) | `236.59` | `35.04` | `1,217.8 MiB` (`1.19 GiB`) | `1.41 GiB` |
+
+**Gemma 4 E4B** (`gemma-4-E4B-it-q4.aegon`, `4.24 GiB`)
+
+| Backend | Prefill `~512` (tok/s) | Plain Decode `tg128` (tok/s) | `ΔMemAvailable` | Honest Peak RAM |
+| :--- | :---: | :---: | :---: | :---: |
+| Hexagon v75 (HMX) | **`375.16`** | `14.16` | **`2,604.8 MiB`** (`2.54 GiB`) | **`2.54 GiB`** |
+| Vulkan (Adreno 750) | `223.13` | **`16.68`** | `2,972.1 MiB` (`2.90 GiB`) | `4.97 GiB` |
+
+**Qwen3.5-4B** (`Qwen3.5-4B-q4.aegon`, `2.85 GiB`)
+
+| Backend | Prefill `~512` (tok/s) | Plain Decode `tg128` (tok/s) | `ΔMemAvailable` | Honest Peak RAM |
+| :--- | :---: | :---: | :---: | :---: |
+| Hexagon v75 (HMX) | **`190.27`** | `16.40` | **`2,291.3 MiB`** (`2.24 GiB`) | **`2.28 GiB`** |
+| Vulkan (Adreno 750) | `99.94` | **`19.61`** | `2,491.4 MiB` (`2.43 GiB`) | `2.76 GiB` |
+
+---
+
+> **Historical Evolution Log (Sections 1–2c below):** Preserved chronologically for engineering provenance. Earlier entries include superseded pack profiles (`q3_m`, `q2_m`), the retired `--backend hybrid` experiment, and pre-2026-12-29 `VmHWM`-only RSS figures; use Section `0` above for all current authoritative benchmarks.
 
 ---
 
