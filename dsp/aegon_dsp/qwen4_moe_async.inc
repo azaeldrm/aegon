@@ -197,7 +197,13 @@ static inline int q4p_hmx_try_mat_gemm_b(
 #if AEGON_HMX_ACTIVE
     if (use_hmx && had == 0u && batch >= HMX_PREFILL_MIN_B
         && hmx_mat_eligible(dt, had, rows, cols, batch)) {
+#if defined(__hexagon__) && (__HVX_ARCH__ < 75)
+        int ok = dispatch_hmx_mat_gemm_b(dt, qs, hi, sc, rows, cols, batch, out, st);
+        if (!ok && !hmx_is_ready()) hmx_release_op_lock();
+        return ok;
+#else
         return dispatch_hmx_mat_gemm_b(dt, qs, hi, sc, rows, cols, batch, out, st);
+#endif
     }
 #else
     (void)use_hmx; (void)dt; (void)st; (void)had;

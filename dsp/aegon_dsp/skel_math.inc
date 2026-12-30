@@ -188,6 +188,15 @@ static __attribute__((always_inline)) inline HVX_Vector aegon_vw_from_vsf(HVX_Ve
 #endif
 }
 
+static __attribute__((always_inline)) inline HVX_Vector aegon_vhf_from_vh_s10(HVX_Vector h) {
+#if !defined(__hexagon__) || __HVX_ARCH__ >= 73
+    return Q6_Vhf_equals_Vh(h);
+#else
+    HVX_Vector c = Q6_Vh_vsplat_R(0x6600);
+    return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(Q6_Vh_vadd_VhVh(h, c), c));
+#endif
+}
+
 static __attribute__((always_inline)) inline HVX_Vector hvx_rcpf_fast(HVX_Vector d) {
     HVX_Vector c_two = hvx_splat_f32(2.0f);
     HVX_Vector neg_d = Q6_V_vxor_VV(d, Q6_V_vsplat_R((int32_t)0x80000000u));

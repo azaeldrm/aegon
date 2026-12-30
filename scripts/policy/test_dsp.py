@@ -54,14 +54,14 @@ class Contracts(ContractsTest):
         self.tampered("dsp-packaging", (
             (
                 "scripts/build-android.sh",
-                "-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b",
                 "-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b -mhmx",
-                "must not pass -mhmx",
+                "-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b",
+                "missing -mhmx",
             ),
             (
                 "scripts/build-android.sh",
-                "-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b",
-                "-mcpu=hexagonv68 -mhvx=v75 -mhvx-length=128b",
+                "-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b -mhmx",
+                "-mcpu=hexagonv68 -mhvx=v75 -mhvx-length=128b -mhmx",
                 "missing -mhvx=v68",
             ),
             (

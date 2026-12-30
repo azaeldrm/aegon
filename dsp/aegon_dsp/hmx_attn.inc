@@ -412,8 +412,8 @@ static __attribute__((always_inline)) inline void hmx_attn_expand_k_tvec2(
     uint32_t v0
 ) {
     HVX_VectorPair u = Q6_Wh_vunpack_Vb(t);
-    tile_v[v0 + 0u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(u)), v_sc));
-    tile_v[v0 + 1u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(u)), v_sc));
+    tile_v[v0 + 0u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(aegon_vhf_from_vh_s10(Q6_V_lo_W(u)), v_sc));
+    tile_v[v0 + 1u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(aegon_vhf_from_vh_s10(Q6_V_hi_W(u)), v_sc));
 }
 
 static __attribute__((noinline)) void hmx_attn_expand_k_qtr(
@@ -700,8 +700,8 @@ static __attribute__((noinline)) void run_hmx_attn_exp_v_slice(uint32_t tid) {
                 HVX_Vector vs0 = Q6_V_vsplat_R((int32_t)(((uint32_t)sc1_p[0] << 16) | (uint32_t)sc0_p[0]));
                 HVX_Vector vs1 = Q6_V_vsplat_R((int32_t)(((uint32_t)sc1_p[1] << 16) | (uint32_t)sc0_p[1]));
 
-                v_vtcm[((size_t)0u * nt + tn) * 16u + v] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(u01)), vs0));
-                v_vtcm[((size_t)1u * nt + tn) * 16u + v] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(u01)), vs1));
+                v_vtcm[((size_t)0u * nt + tn) * 16u + v] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(aegon_vhf_from_vh_s10(Q6_V_lo_W(u01)), vs0));
+                v_vtcm[((size_t)1u * nt + tn) * 16u + v] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(aegon_vhf_from_vh_s10(Q6_V_hi_W(u01)), vs1));
             } else {
                 const int8_t *r0 = ok0 ? (j->kv_v_q + (size_t)(s_base + o0) * hd) : NULL;
                 const int8_t *r1 = ok1 ? (j->kv_v_q + (size_t)(s_base + o1) * hd) : NULL;
@@ -720,7 +720,7 @@ static __attribute__((noinline)) void run_hmx_attn_exp_v_slice(uint32_t tid) {
                         uint32_t gd = gd0 + qtr;
                         HVX_Vector vsp = Q6_V_vsplat_R((int32_t)(((uint32_t)sc1_p[gd] << 16) | (uint32_t)sc0_p[gd]));
                         v_vtcm[((size_t)gd * nt + tn) * 16u + v] =
-                            Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(vecs[qtr]), vsp));
+                            Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(aegon_vhf_from_vh_s10(vecs[qtr]), vsp));
                     }
                 }
             }
@@ -1206,6 +1206,28 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
     const uint32_t allow_small_b = (is_sliding & HMX_ATTN_FLAG_SMALL_B) ? 1u : 0u;
     if (!hmx_attn_can_handle_ex(KV_FMT_Q8, batch, hd, n_heads, n_kv, allow_small_b)) return 0;
     if (n_kv == 0u || (n_heads % n_kv) != 0u || kv_capacity == 0u) return 0;
+#if defined(__hexagon__) && (__HVX_ARCH__ < 75)
+    const uint32_t G  = n_heads / n_kv;
+    const uint32_t kd = hd >> 5;
+    const uint32_t total_m = batch * G;
+    const uint32_t avail_tiles = g_hmx.vtcm_bytes / HMX_TILE_BYTES;
+
+    uint32_t na_cap = HMX_ATTN_MAX_Q_ROWS >> 5;
+    uint32_t na_need = (total_m + 31u) >> 5;
+    uint32_t na_blk = (na_need < na_cap) ? na_need : na_cap;
+    while (na_blk > 1u && (1u + 2u * na_blk * kd + 4u * (kd + na_blk) > avail_tiles)) {
+        na_blk--;
+    }
+    uint32_t fixed_tiles = 1u + 2u * na_blk * kd;
+    if (fixed_tiles + (kd + na_blk) > avail_tiles) return 0;
+    uint32_t nt_max = (avail_tiles - fixed_tiles) / (kd + na_blk);
+    if (nt_max > (HMX_ATTN_MAX_CHUNK >> 5)) nt_max = (HMX_ATTN_MAX_CHUNK >> 5);
+    if (nt_max == 0u) return 0;
+    if (!hmx_ensure_locked()) return 0;
+
+    g_hmx_act.packed_valid = 0u;
+    g_hmx_act.x_all = NULL;
+#else
     if (!hmx_ensure_locked()) return 0;
 
     g_hmx_act.packed_valid = 0u;
@@ -1227,6 +1249,7 @@ static __attribute__((noinline)) int hmx_attn_q8_gqa(
     uint32_t nt_max = (avail_tiles - fixed_tiles) / (kd + na_blk);
     if (nt_max > (HMX_ATTN_MAX_CHUNK >> 5)) nt_max = (HMX_ATTN_MAX_CHUNK >> 5);
     if (nt_max == 0u) return 0;
+#endif
     const uint32_t chunk_slots = nt_max * 32u;
     const uint32_t m_blk_max   = na_blk * 32u;
 

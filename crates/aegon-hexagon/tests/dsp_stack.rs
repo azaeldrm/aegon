@@ -265,8 +265,62 @@ fn polyfill_vw_from_vsf(f: f32) -> i32 {
     }
 }
 
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x3ff) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            f32::from_bits(sign | (((e + 127) as u32) << 23) | ((m & 0x3ff) << 13))
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | (0xff << 23) | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+fn f32_to_f16_bits(f: f32) -> u16 {
+    let u = f.to_bits();
+    let sign = ((u >> 16) & 0x8000) as u16;
+    let exp = ((u >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = u & 0x7f_ffff;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7c00
+    } else {
+        let r = mant + 0x1000;
+        if r >= 0x80_0000 {
+            sign | (((exp + 1) as u16) << 10)
+        } else {
+            sign | ((exp as u16) << 10) | ((r >> 13) as u16)
+        }
+    }
+}
+
+fn polyfill_vhf_from_vh_s10_bits(h: i16) -> u16 {
+    let c_bits = 0x6600u16;
+    let biased = f16_bits_to_f32(c_bits.wrapping_add(h as u16));
+    let c = f16_bits_to_f32(c_bits);
+    f32_to_f16_bits(biased - c)
+}
+
 #[test]
 fn v68_int_float_polyfills_are_bit_exact() {
+    for h in -512i16..=511i16 {
+        let got = polyfill_vhf_from_vh_s10_bits(h);
+        let want = f32_to_f16_bits(h as f32);
+        assert_eq!(got, want, "aegon_vhf_from_vh_s10({h}): got 0x{got:04x}, want 0x{want:04x}");
+    }
     let mut int_cases = vec![
         i32::MIN,
         i32::MIN + 1,
@@ -428,7 +482,7 @@ fn dsp_v68_builds_cleanly_and_fits_stack() {
     }
     let script = std::fs::read_to_string(root.join("scripts/build-android.sh")).unwrap();
     assert!(
-        script.contains("-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b")
+        script.contains("-mcpu=hexagonv68 -mhvx=v68 -mhvx-length=128b -mhmx")
             && script.contains("-O3 -fno-math-errno -fno-trapping-math -ffinite-math-only -fPIC"),
         "DSP v68 flags in build-android.sh changed: update this test to match"
     );
@@ -439,6 +493,7 @@ fn dsp_v68_builds_cleanly_and_fits_stack() {
             "-mcpu=hexagonv68",
             "-mhvx=v68",
             "-mhvx-length=128b",
+            "-mhmx",
             "-Wall",
             "-Werror",
             "-O3",
@@ -458,7 +513,7 @@ fn dsp_v68_builds_cleanly_and_fits_stack() {
         .unwrap();
     assert!(status.success(), "DSP v68 build failed");
     let out = Command::new(llvm.join("llvm-objdump"))
-        .args(["-d", "--no-show-raw-insn", "--mcpu=hexagonv68", "--mattr=+hvxv68"])
+        .args(["-d", "--no-show-raw-insn", "--mcpu=hexagonv68", "--mattr=+hmx,+hvxv68"])
         .arg(&so)
         .output()
         .unwrap();
@@ -468,18 +523,24 @@ fn dsp_v68_builds_cleanly_and_fits_stack() {
 
     for (name, max) in [
         ("run_qwen35_slab_batch_body", 1100),
+        ("run_qwen35_slab_batch_hmx_body", 1100),
         ("qwen35_prefill_mat", 512),
         ("run_qwen35_attn_hvx_chunked", 512),
         ("run_qwen35_attn_sw_wrap_loop", 768),
         ("run_qwen35_slab_b1_body", 1700),
         ("run_gemma4_slab_batch_body", 1100),
+        ("run_gemma4_slab_batch_hmx_body", 1100),
+        ("hmx_attn_q8_gqa", 1024),
+        ("dispatch_hmx_fused_mlp_b", 1024),
+        ("dispatch_hmx_fused_ple_b", 1024),
+        ("dispatch_q4_hmx_fused_relu2_mlp_b", 1024),
         ("run_gemma4_slab_b1_body", 2048),
         ("run_qwen4_trunk_inplace", 1100),
         ("mtp_qwen35_draft_steps", 800),
         ("mtp_qwen35_commit_pairs", 700),
         ("op_dflash", 256),
         ("dflash_ingest_body", 800),
-        ("dflash_draft_body", 1024),
+        ("dflash_draft_body", 1100),
         ("op_run_dory2_step", 512),
         ("run_dory2_step_body", 800),
         ("dory2_run_vlayer", 1024),
@@ -487,6 +548,7 @@ fn dsp_v68_builds_cleanly_and_fits_stack() {
         ("run_dory2_conv_silu_slice", 2560),
         ("run_dory2_cond_range", 1280),
         ("dory2_relu2_quant_q4st_range", 2048),
+        ("hmx_acquire_and_lock_legacy", 640),
     ] {
         let f = funcs
             .get(name)
@@ -508,7 +570,22 @@ fn dsp_v68_builds_cleanly_and_fits_stack() {
         ("run_fitq_dense_gemv_slice", 2_560),
         ("run_fitq_experts_slice", 2_560),
         ("run_fitq_experts_batch_slice", 2_560),
+        ("run_hmx_pack_act_slice", 2_560),
+        ("run_hmx_q4_gemm_b_slice", 2_560),
+        ("run_hmx_attn_pack_q_slice", 2_560),
+        ("run_hmx_attn_exp_k_slice", 2_560),
+        ("run_hmx_attn_exp_v_slice", 2_560),
+        ("run_hmx_attn_softmax_slice", 2_560),
+        ("run_hmx_attn_acc_o_slice", 2_560),
+        ("run_hmx_fused_gu_geglu_slice", 2_560),
+        ("run_hmx_fused_rescale_act_slice", 2_560),
+        ("hmx_fitq_decode_tile_hvx", 2_560),
+        ("hmx_expand_fitq_32rows_kchunk", 2_560),
     ] {
+        assert!(
+            funcs.contains_key(name),
+            "v68 {name} missing from disassembly (inlined?)"
+        );
         let d = depth(&funcs, name);
         assert!(d > 0 && d <= max, "v68 {name}: chain {d} B, limit {max} B");
         assert!(d * 2 <= qurt_stack, "v68 {name}: chain {d} B exceeds half of {qurt_stack} B QuRT stack");

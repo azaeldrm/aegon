@@ -45,6 +45,7 @@ class PreflightConfig:
     min_avail_mib: float = 0.0
     extra_force_stop: tuple[str, ...] = DEFAULT_EXTRA_FORCE_STOP
     keep_packages: tuple[str, ...] = ()
+    skip_force_stop: bool = False
 
 
 @dataclass
@@ -56,6 +57,7 @@ class PreflightResult:
     settle_tries: int
     stopped_packages: list[str] = field(default_factory=list)
     steps_executed: list[str] = field(default_factory=list)
+    force_stop_skipped: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -66,6 +68,7 @@ class PreflightResult:
             "settle_diff_kb": self.settle_diff_kb,
             "settle_tries": self.settle_tries,
             "stopped_packages": list(self.stopped_packages),
+            "force_stop_skipped": self.force_stop_skipped,
             "steps_executed": list(self.steps_executed),
         }
 
@@ -147,18 +150,22 @@ def run_preflight(
         )
         sleep(config.thermal_poll_s)
 
-    steps_executed.append("force_stop_apps")
-    pm_proc = adb.shell("pm list packages -3", check=False)
-    pkgs = set(_parse_third_party_packages(pm_proc.stdout or ""))
-    for extra in config.extra_force_stop:
-        if _PKG_RE.fullmatch(extra):
-            pkgs.add(extra)
-    pkgs -= DEFAULT_KEEP_PACKAGES | set(config.keep_packages)
-    stopped_packages = sorted(pkgs)
-    for pkg in stopped_packages:
-        adb.shell(f"am force-stop {shlex.quote(pkg)}", check=False)
-    adb.shell("am kill-all", check=False)
-    emit_progress("preflight", f"force-stop {len(stopped_packages)} packages")
+    if config.skip_force_stop:
+        stopped_packages = []
+        emit_progress("preflight", "force-stop skipped")
+    else:
+        steps_executed.append("force_stop_apps")
+        pm_proc = adb.shell("pm list packages -3", check=False)
+        pkgs = set(_parse_third_party_packages(pm_proc.stdout or ""))
+        for extra in config.extra_force_stop:
+            if _PKG_RE.fullmatch(extra):
+                pkgs.add(extra)
+        pkgs -= DEFAULT_KEEP_PACKAGES | set(config.keep_packages)
+        stopped_packages = sorted(pkgs)
+        for pkg in stopped_packages:
+            adb.shell(f"am force-stop {shlex.quote(pkg)}", check=False)
+        adb.shell("am kill-all", check=False)
+        emit_progress("preflight", f"force-stop {len(stopped_packages)} packages")
 
     steps_executed.append("mem_settle")
     tolerance_kb = int(config.settle_tolerance_mib * 1024)
@@ -201,4 +208,5 @@ def run_preflight(
         settle_tries=tries,
         stopped_packages=stopped_packages,
         steps_executed=steps_executed,
+        force_stop_skipped=config.skip_force_stop,
     )

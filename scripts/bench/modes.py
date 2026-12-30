@@ -63,7 +63,9 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BYTES_RE = re.compile(r"^\s*(\d+)\b")
 _MANIFEST_ROOT_KEYS = frozenset({"name", "defaults", "runs", "models"})
 _MANIFEST_PATH_KEYS = frozenset({"dist_dir", "prompt_file", "stage_lan", "push_model", "stage_draft_lan", "push_draft"})
-_MANIFEST_BOOL_KEYS = frozenset({"with_drafter", "include_plain_baseline", "moe_prewarm", "overwrite_model"})
+_MANIFEST_BOOL_KEYS = frozenset(
+    {"with_drafter", "include_plain_baseline", "moe_prewarm", "overwrite_model", "skip_force_stop"}
+)
 _MANIFEST_INT_KEYS = frozenset(
     {"max_ctx", "max_tokens", "qualify_tokens", "loops", "repeats", "min_battery", "mem_margin_mb", "lan_port"}
 )
@@ -177,6 +179,7 @@ class RunConfig:
     run_id: str | None = None
     keep_packages: tuple[str, ...] = ()
     extra_force_stop: tuple[str, ...] = DEFAULT_EXTRA_FORCE_STOP
+    skip_force_stop: bool = False
     extra_env: dict[str, str] = field(default_factory=dict)
 
 
@@ -199,6 +202,7 @@ def _preflight_config(config: RunConfig) -> PreflightConfig:
         min_avail_mib=config.min_avail_mib,
         extra_force_stop=config.extra_force_stop,
         keep_packages=config.keep_packages,
+        skip_force_stop=config.skip_force_stop,
     )
 
 

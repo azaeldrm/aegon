@@ -2652,6 +2652,125 @@ static int test_gemma4_e4b_q3m_layer(void) {
     return 0;
 }
 
+static int test_hmx_4m_vtcm_open_and_gemm(void) {
+    uint32_t saved_vtcm = g_ctx.vtcm_bytes;
+    void *saved_lohi_st = g_ctx.xb_lohi_st_vtcm;
+    void *saved_q3_st = g_ctx.xb_q3_st_vtcm;
+
+    hmx_close();
+    g_ctx.vtcm_bytes = 3500u * 1024u;
+    g_ctx.xb_lohi_st_vtcm = NULL;
+    g_ctx.xb_q3_st_vtcm = NULL;
+    hmx_open(1u);
+    if (hmx_is_ready() || g_hmx.step != HMX_STEP_VTCM_SMALL) {
+        fprintf(stderr, "FAIL: 3500 KiB VTCM should decline HMX cleanly: ok=%u step=%u\n",
+            g_hmx.ok, g_hmx.step);
+        g_ctx.vtcm_bytes = saved_vtcm;
+        g_ctx.xb_lohi_st_vtcm = saved_lohi_st;
+        g_ctx.xb_q3_st_vtcm = saved_q3_st;
+        return 150;
+    }
+
+    hmx_close();
+    g_ctx.vtcm_bytes = 6u * 1024u * 1024u;
+    g_ctx.xb_lohi_st_vtcm = saved_lohi_st;
+    g_ctx.xb_q3_st_vtcm = saved_q3_st;
+    hmx_open(1u);
+    if (hmx_is_ready() || g_hmx.step != HMX_STEP_VTCM_SMALL) {
+        fprintf(stderr, "FAIL: 6 MiB VTCM must decline HMX to avoid striped overlap: ok=%u step=%u\n",
+            g_hmx.ok, g_hmx.step);
+        g_ctx.vtcm_bytes = saved_vtcm;
+        return 155;
+    }
+
+    hmx_close();
+    g_ctx.vtcm_bytes = 4u * 1024u * 1024u;
+    g_ctx.xb_lohi_st_vtcm = NULL;
+    g_ctx.xb_q3_st_vtcm = NULL;
+    hmx_open(1u);
+    if (!hmx_is_ready()
+        || g_hmx.vtcm_base != (uint8_t *)g_ctx.vtcm_base + VTCM_HMX_4M_OFF
+        || g_hmx.vtcm_bytes != VTCM_HMX_4M_SIZE) {
+        fprintf(stderr, "FAIL: 4MB VTCM HMX open mismatch: ok=%u step=%u bytes=%u\n",
+            g_hmx.ok, g_hmx.step, g_hmx.vtcm_bytes);
+        g_ctx.vtcm_bytes = saved_vtcm;
+        g_ctx.xb_lohi_st_vtcm = saved_lohi_st;
+        g_ctx.xb_q3_st_vtcm = saved_q3_st;
+        return 151;
+    }
+
+    uint32_t k_chunk = 0u, n_slots = 0u;
+    hmx_plan_vtcm(2048u, 4u, g_hmx.vtcm_bytes, &k_chunk, &n_slots);
+    if (k_chunk == 0u || n_slots < HMX_MIN_RING_SLOTS) {
+        fprintf(stderr, "FAIL: 4MB VTCM HMX plan B=128 cols=2048 failed: k_chunk=%u n_slots=%u\n",
+            k_chunk, n_slots);
+        hmx_close();
+        g_ctx.vtcm_bytes = saved_vtcm;
+        g_ctx.xb_lohi_st_vtcm = saved_lohi_st;
+        g_ctx.xb_q3_st_vtcm = saved_q3_st;
+        return 152;
+    }
+
+    const uint32_t rows = 128u, cols = 2048u, batch = 128u;
+    uint32_t q_stride = cols >> 1;
+    uint32_t n_groups = cols >> 5;
+    size_t q_bytes = align_up_sz((size_t)rows * q_stride, 128u);
+    size_t sc_bytes = align_up_sz((size_t)rows * n_groups * 2u, 128u);
+    uint8_t *mat = (uint8_t *)xalloc_aligned(128u, q_bytes + sc_bytes);
+    uint16_t *sc = (uint16_t *)(mat + q_bytes);
+    uint64_t rng = 0x04000000CAFEBABEULL;
+    fill_q4_matrix(mat, sc, rows, cols, &rng, 0.04f);
+
+    float *x = (float *)xalloc_aligned(128u, (size_t)batch * cols * sizeof(float));
+    for (size_t i = 0u; i < (size_t)batch * cols; i++) x[i] = rng_f32(&rng, 1.0f);
+    float *y_got = (float *)xalloc_aligned(128u, (size_t)batch * rows * sizeof(float));
+    float *y_ref = (float *)xalloc_aligned(128u, (size_t)batch * rows * sizeof(float));
+    q4_gemm_f64_ref(mat, sc, x, rows, cols, batch, y_ref);
+
+    uint32_t params[8] = { rows, cols, (uint32_t)q_bytes, batch, 0u, 0u, 0u, AEGON_GEMV_FLAG_HMX };
+    uint64_t stats[4] = {0};
+    remote_arg pra[5];
+    pra[0].buf.pv = mat;    pra[0].buf.nLen = (uint32_t)(q_bytes + sc_bytes);
+    pra[1].buf.pv = x;      pra[1].buf.nLen = batch * cols * 4u;
+    pra[2].buf.pv = params; pra[2].buf.nLen = sizeof(params);
+    pra[3].buf.pv = y_got;  pra[3].buf.nLen = batch * rows * 4u;
+    pra[4].buf.pv = stats;  pra[4].buf.nLen = sizeof(stats);
+    int rc = dsp_invoke(MAKE_SCALAR(10u, 3u, 2u), pra);
+    if (rc != 0 || (stats[3] & 1ULL) == 0ULL) {
+        fprintf(stderr, "FAIL: 4MB VTCM Method 10 HMX failed: rc=%d stats3=0x%llx\n",
+            rc, (unsigned long long)stats[3]);
+        hmx_close();
+        g_ctx.vtcm_bytes = saved_vtcm;
+        g_ctx.xb_lohi_st_vtcm = saved_lohi_st;
+        g_ctx.xb_q3_st_vtcm = saved_q3_st;
+        return 153;
+    }
+
+    double max_abs = 0.0, rel_rms = 0.0;
+    compute_diff_stats(y_got, y_ref, (size_t)batch * rows, &max_abs, &rel_rms);
+    printf("HMX_4M_VTCM [%ux%u B=%u k_chunk=%u s=%u]: max_abs=%.5f rel_rms=%.6f\n",
+        rows, cols, batch, k_chunk, n_slots, max_abs, rel_rms);
+    if (!(rel_rms < 2.0e-3)) {
+        fprintf(stderr, "FAIL: 4MB VTCM HMX rel_rms=%.6f >= 2e-3\n", rel_rms);
+        hmx_close();
+        g_ctx.vtcm_bytes = saved_vtcm;
+        g_ctx.xb_lohi_st_vtcm = saved_lohi_st;
+        g_ctx.xb_q3_st_vtcm = saved_q3_st;
+        return 154;
+    }
+
+    free(mat);
+    free(x);
+    free(y_got);
+    free(y_ref);
+    hmx_close();
+    g_ctx.vtcm_bytes = saved_vtcm;
+    g_ctx.xb_lohi_st_vtcm = saved_lohi_st;
+    g_ctx.xb_q3_st_vtcm = saved_q3_st;
+    hmx_open(1u);
+    return 0;
+}
+
 int main(void) {
     int rc = test_hmx_attn_f16_scale_all65536();
     if (rc != 0) return rc;
@@ -2671,6 +2790,8 @@ int main(void) {
     if (rc != 0) return rc;
     rc = test_gemma4_e4b_q3m_layer();
     if (rc != 0) return rc;
-    printf("PASS: hmx_host_sim_verify (all-65536 f16 scale + driver + fused GEGLU/SwiGLU/ReLU2 + Q3 expand/GEMM/MLP + Dory2 + HMX attention + Gemma4 Q4 & E4B q3_m B=128)\n");
+    rc = test_hmx_4m_vtcm_open_and_gemm();
+    if (rc != 0) return rc;
+    printf("PASS: hmx_host_sim_verify (all-65536 f16 scale + driver + fused GEGLU/SwiGLU/ReLU2 + Q3 expand/GEMM/MLP + Dory2 + HMX attention + Gemma4 Q4 & E4B q3_m B=128 + 4MB VTCM)\n");
     return 0;
 }
