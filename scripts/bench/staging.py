@@ -392,6 +392,7 @@ class StagedBinaries:
     dsp_skel: str
     sha256: dict[str, str]
     aegon_probe: str | None = None
+    dsp_skel_v68: str | None = None
 
 
 def _find_optional(candidates: tuple[Path, ...]) -> Path | None:
@@ -423,6 +424,9 @@ def stage_binaries(adb: AdbClient, dist_dir: Path, run_dir: str) -> StagedBinari
         (dist / "dsp" / "libaegon_dsp_skel.so", dist / "libaegon_dsp_skel.so"),
         "libaegon_dsp_skel.so",
     )
+    local_skel_v68 = _find_optional(
+        (dist / "dsp" / "libaegon_dsp_skel_v68.so", dist / "libaegon_dsp_skel_v68.so"),
+    )
     local_probe = _find_optional((dist / "aegon-probe", dist / "bin" / "aegon-probe"))
 
     bin_dir = f"{run_dir}/bin"
@@ -440,6 +444,12 @@ def stage_binaries(adb: AdbClient, dist_dir: Path, run_dir: str) -> StagedBinari
         "libaegon.so": lib_sha,
         "libaegon_dsp_skel.so": skel_sha,
     }
+    remote_skel_v68: str | None = None
+    if local_skel_v68 is not None:
+        remote_skel_v68 = f"{dsp_dir}/libaegon_dsp_skel_v68.so"
+        emit_progress("stage", f"dsp v68 {local_skel_v68.name} -> {remote_skel_v68}")
+        skel_v68_sha = adb.push_verified(local_skel_v68, remote_skel_v68, executable=False)
+        sha_map["libaegon_dsp_skel_v68.so"] = skel_v68_sha
     remote_probe: str | None = None
     if local_probe is not None:
         remote_probe = f"{bin_dir}/aegon-probe"
@@ -455,4 +465,5 @@ def stage_binaries(adb: AdbClient, dist_dir: Path, run_dir: str) -> StagedBinari
         dsp_skel=remote_skel,
         sha256=sha_map,
         aegon_probe=remote_probe,
+        dsp_skel_v68=remote_skel_v68,
     )

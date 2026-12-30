@@ -1372,3 +1372,112 @@ int remote_handle64_close(uint64_t h) {
             out.status.code()
         );
     }
+
+    #[test]
+    fn hexagon_window_bytes_for_arch_caps_legacy_cdsp_at_1_5_gib() {
+        let legacy_cap = 1536 * 1024 * 1024u64;
+        assert_eq!(HEXAGON_LEGACY_MAPPED_RPCMEM_BYTES, legacy_cap);
+
+        for arch in [0x68u32, 0x69, 0x73, 0x74] {
+            assert_eq!(hexagon_window_bytes_for_arch(false, Some(arch)), legacy_cap);
+            assert_eq!(hexagon_window_bytes_for_arch(true, Some(arch)), legacy_cap);
+        }
+        for arch in [0x75u32, 0x79, 0x81] {
+            assert_eq!(
+                hexagon_window_bytes_for_arch(false, Some(arch)),
+                HEXAGON_DENSE_MAPPED_RPCMEM_BYTES
+            );
+            assert_eq!(
+                hexagon_window_bytes_for_arch(true, Some(arch)),
+                HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+            );
+        }
+        assert_eq!(
+            hexagon_window_bytes_for_arch(false, None),
+            HEXAGON_DENSE_MAPPED_RPCMEM_BYTES
+        );
+        assert_eq!(
+            hexagon_window_bytes_for_arch(true, None),
+            HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+        );
+
+        let reserve = 64 * 1024 * 1024u64;
+        let state = 64 * 1024 * 1024u64;
+        let v68_win = hexagon_window_bytes_for_arch(false, Some(0x68));
+        let v69_win = hexagon_window_bytes_for_arch(false, Some(0x69));
+        let v75_win = hexagon_window_bytes_for_arch(false, Some(0x75));
+
+        for &(name, slab_bytes) in &[
+            ("LFM3-1.7B", 820 * 1024 * 1024u64),
+            ("MiniCPM5-2B", 1150 * 1024 * 1024u64),
+            ("Qwen3.5-2B", 1320 * 1024 * 1024u64),
+            ("Gemma 4 E2B", 900 * 1024 * 1024u64),
+        ] {
+            assert!(
+                check_qwen35_hexagon_memory_budget_with_reserve(
+                    slab_bytes, state, 0, reserve, v68_win
+                )
+                .is_ok(),
+                "{name} must fit on v68"
+            );
+            assert!(
+                check_qwen35_hexagon_memory_budget_with_reserve(
+                    slab_bytes, state, 0, reserve, v69_win
+                )
+                .is_ok(),
+                "{name} must fit on v69"
+            );
+        }
+
+        for &(name, slab_bytes) in &[
+            ("Granite 4.2 3B", 1750 * 1024 * 1024u64),
+            ("Qwen3.5-4B", 2200 * 1024 * 1024u64),
+        ] {
+            assert!(
+                check_qwen35_hexagon_memory_budget_with_reserve(
+                    slab_bytes, state, 0, reserve, v68_win
+                )
+                .is_err(),
+                "{name} must be rejected on v68"
+            );
+            assert!(
+                check_qwen35_hexagon_memory_budget_with_reserve(
+                    slab_bytes, state, 0, reserve, v69_win
+                )
+                .is_err(),
+                "{name} must be rejected on v69"
+            );
+            assert!(
+                check_qwen35_hexagon_memory_budget_with_reserve(
+                    slab_bytes, state, 0, reserve, v75_win
+                )
+                .is_ok(),
+                "{name} must stay accepted on v75"
+            );
+        }
+
+        assert!(!crate::should_try_dsp_lm_head_with_window(
+            1320 * 1024 * 1024,
+            286 * 1024 * 1024,
+            reserve,
+            state,
+            state,
+            v68_win,
+        ));
+        assert!(crate::should_try_dsp_lm_head_with_window(
+            1320 * 1024 * 1024,
+            286 * 1024 * 1024,
+            reserve,
+            state,
+            state,
+            v75_win,
+        ));
+        assert!(crate::should_try_dsp_lm_head_with_window(
+            900 * 1024 * 1024,
+            256 * 1024 * 1024,
+            reserve,
+            state,
+            state,
+            v68_win,
+        ));
+    }

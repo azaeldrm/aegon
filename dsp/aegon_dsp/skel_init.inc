@@ -41,8 +41,12 @@ static uint32_t vote_turbo_power(void) {
     req_bw.set_bus_bw = 1u;
     req_bw.bwBytePerSec = 60000000000ULL;
     req_bw.busbwUsagePercentage = 100u;
+#if defined(__hexagon__) && (__HVX_ARCH__ < 75)
+    req_bw.set_latency = 0u;
+#else
     req_bw.set_latency = 1u;
     req_bw.latency = 100;
+#endif
     if (HAP_power_set(ctx, &req_bw) == 0) ok_mask |= 1u;
 
     struct { uint32_t type; uint32_t _union_pad; uint32_t power_up; uint32_t _pad2; } req_hvx = { 2u, 0u, 1u, 0u };
@@ -74,8 +78,12 @@ static uint32_t vote_turbo_power(void) {
     req_dcvs.type = 6u;
     req_dcvs.dcvs_enable = 1u;
     req_dcvs.dcvs_option = 4u;
+#if defined(__hexagon__) && (__HVX_ARCH__ < 75)
+    req_dcvs.set_latency = 0u;
+#else
     req_dcvs.set_latency = 1u;
     req_dcvs.latency = 100u;
+#endif
     req_dcvs.set_dcvs_params = 1u;
     req_dcvs.target_corner = 0xA0u;
     req_dcvs.min_corner = 0x90u;
@@ -250,6 +258,8 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     g_ctx.done_count = 0;
     g_ctx.workers_use_qurt = 0u;
     g_ctx.workers_exited = 0u;
+    g_ctx.workers_sleeping = 0u;
+    g_ctx.futex_disabled = 0u;
 #if __HVX_ARCH__ < 75
     g_ctx.n_threads = 1u;
     if (req_thr > 1u
@@ -266,7 +276,7 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             }
         }
         if (attr_ok) {
-            uint16_t prio = (cur_attr.priority > 0u && cur_attr.priority <= 255u) ? cur_attr.priority : 128u;
+            uint16_t caller_prio = (cur_attr.priority > 0u && cur_attr.priority <= 255u) ? cur_attr.priority : 128u;
             g_ctx.workers_use_qurt = 1u;
             g_ctx.n_threads = req_thr;
             for (uint32_t t = 1; t < g_ctx.n_threads; t++) {
@@ -280,7 +290,7 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
                 attr.name[5] = '_';
                 attr.name[6] = 'w';
                 attr.name[7] = (char)('0' + t);
-                attr.priority = prio;
+                attr.priority = caller_prio;
                 attr.stack_size = sizeof(g_qurt_worker_stacks[t]);
                 attr.stack_addr = g_qurt_worker_stacks[t];
                 attr.detachstate = 0u;

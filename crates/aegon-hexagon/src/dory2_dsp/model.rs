@@ -37,6 +37,9 @@ pub trait Dory2DspBackend: Send + Sync {
     fn hmx_enabled(&self) -> bool {
         false
     }
+    fn dsp_arch(&self) -> Option<u32> {
+        None
+    }
 }
 
 struct FastRpcDory2Backend {
@@ -153,6 +156,10 @@ impl Dory2DspBackend for FastRpcDory2Backend {
     fn hmx_enabled(&self) -> bool {
         self.hmx_on
     }
+
+    fn dsp_arch(&self) -> Option<u32> {
+        self.rpc.dsp_arch()
+    }
 }
 
 impl Drop for FastRpcDory2Backend {
@@ -262,6 +269,20 @@ impl Dory2HexagonModel {
         )?;
         aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
         let backend: Arc<dyn Dory2DspBackend> = Arc::new(FastRpcDory2Backend::open(dsp_dir)?);
+        let window_bytes = crate::hexagon_window_bytes_for_arch(false, backend.dsp_arch());
+        let va_reserve = super::budget::dory2_va_reserve_bytes(&cfg);
+        let required = planned.saturating_add(va_reserve);
+        if required > window_bytes {
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            return Err(format!(
+                "dory2 hexagon: model requires {:.2} GiB of mapped rpcmem ({:.2} GiB weights+state + {:.2} GiB VA reserve), \
+                 exceeding the ~{:.2} GiB 32-bit CDSP address window; use the Vulkan or CPU backend for this model",
+                required as f64 / gib,
+                planned as f64 / gib,
+                va_reserve as f64 / gib,
+                window_bytes as f64 / gib,
+            ));
+        }
         Self::load_with_backend(weights, max_ctx, kv_format, backend)
     }
 

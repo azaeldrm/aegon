@@ -25,7 +25,7 @@ use crate::qwen35_moe_aegon::{
     Qwen35BudgetEnv, Qwen35HexagonBudgetReport, budget_report_from_plan,
     build_qwen35_aegon_expert_cache, build_qwen35_moe_step_desc, build_qwen35_prefill_moe_desc,
     compute_q35_moe_max_prefill_batch_for_cache, inspect_qwen35_moe_layer_experts,
-    plan_qwen35_moe_cache_with,
+    plan_qwen35_moe_cache_with, plan_qwen35_moe_cache_with_window,
 };
 use crate::qwen4_moe_dsp::{
     ExpertNames, HexagonExpertCache, MAX_BATCH_LOOKAHEAD_EXPERTS, MoeExpertStore,

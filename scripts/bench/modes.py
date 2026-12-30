@@ -299,6 +299,7 @@ def _prepare_artifacts(adb: AdbClient, config: RunConfig, run_id: str) -> Device
             ("aegon-cli", cli_path),
             ("libaegon.so", f"{bin_dir}/libaegon.so"),
             ("libaegon_dsp_skel.so", f"{dsp_dir}/libaegon_dsp_skel.so"),
+            ("libaegon_dsp_skel_v68.so", f"{dsp_dir}/libaegon_dsp_skel_v68.so"),
         ):
             sha = adb.sha256_remote(path)
             if sha is not None:
@@ -446,12 +447,36 @@ def _quote_cmd(argv: list[str], *, raw_shell_args: set[int] | None = None) -> st
     return " ".join(arg if idx in raw else shlex.quote(arg) for idx, arg in enumerate(argv))
 
 
+_COHERENCE_WORD_RE = re.compile(r"[a-z0-9]{3,}")
+
+
 def _first_mismatch(left: str, right: str) -> int | None:
     limit = min(len(left), len(right))
     for i in range(limit):
         if left[i] != right[i]:
             return i
     return None if len(left) == len(right) else limit
+
+
+def _outputs_coherently_related(cpu_out: str, other_out: str) -> bool:
+    cpu_s = cpu_out.strip()
+    other_s = other_out.strip()
+    if not cpu_s or not other_s:
+        return False
+    if len(cpu_s) >= 20 and len(other_s) < int(len(cpu_s) * 0.4):
+        return False
+    mismatch = _first_mismatch(cpu_s, other_s)
+    if mismatch is None or mismatch >= 16:
+        return True
+    if len(cpu_s) < 20 and cpu_s.lower() == other_s.lower():
+        return True
+    cpu_words = set(_COHERENCE_WORD_RE.findall(cpu_s.lower()))
+    other_words = set(_COHERENCE_WORD_RE.findall(other_s.lower()))
+    if cpu_words and other_words:
+        overlap = len(cpu_words & other_words) / min(len(cpu_words), len(other_words))
+        if overlap >= 0.25:
+            return True
+    return False
 
 
 def _backend_matches_expectation(active_backend: str | None, expectation: str) -> bool:
@@ -595,10 +620,23 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
             hex_err = hex_res["stderr"]
             hex_faults = hex_res["logcat_faults"]
             hex_backend = hex_res["stats"].active_backend
-            if hex_res["exit_code"] != 0 and "requires hexagon v75" in hex_err.lower() and not hex_faults:
+            if (
+                hex_res["exit_code"] != 0
+                and re.search(r"requires hexagon v[0-9a-f]+", hex_err, re.I) is not None
+                and not hex_faults
+            ):
                 checks["hexagon_arch_gate"] = {
                     "passed": True,
                     "status": "clean_arch_gate_reject",
+                    "exit_code": hex_res["exit_code"],
+                    "logcat_faults": hex_faults,
+                    "logcat_fallback": hex_res["logcat_fallback"],
+                    "detail": hex_err.strip()[:300],
+                }
+            elif hex_res["exit_code"] != 0 and "32-bit cdsp address window" in hex_err.lower() and not hex_faults:
+                checks["hexagon_arch_gate"] = {
+                    "passed": True,
+                    "status": "clean_va_budget_reject",
                     "exit_code": hex_res["exit_code"],
                     "logcat_faults": hex_faults,
                     "logcat_fallback": hex_res["logcat_fallback"],
@@ -613,7 +651,7 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
             ):
                 checks["hexagon_arch_gate"] = {
                     "passed": True,
-                    "status": "hexagon_v75_ok",
+                    "status": "hexagon_ok",
                     "exit_code": 0,
                     "active_backend": hex_backend,
                     "logcat_faults": hex_faults,
@@ -738,6 +776,70 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                 f"qualify greedy_cpu_vulkan_parity {'PASS' if parity_ok else 'FAIL'} ({parity_entry['status']})",
             )
 
+            hex_p_res: dict[str, Any] | None = None
+            hex_p_out = ""
+            hex_p_backend: str | None = None
+            if checks["hexagon_arch_gate"]["passed"] and checks["hexagon_arch_gate"]["status"] == "hexagon_ok":
+                hex_p_res = _run_qualify_invocation(
+                    adb,
+                    artifacts,
+                    label="parity_hexagon",
+                    backend="hexagon",
+                    max_tokens=config.qualify_tokens,
+                    max_ctx=config.max_ctx,
+                    prompt_remote=prompt_remote,
+                    env_vars=base_env,
+                    loops=config.loops,
+                )
+                hex_p_out = hex_p_res["output"]
+                hex_p_backend = hex_p_res["stats"].active_backend
+                hex_p_rep = detect_repetition_loop(hex_p_out) if hex_p_out.strip() else "empty_output"
+                hex_parity_faults = list(dict.fromkeys([*cpu_res["logcat_faults"], *hex_p_res["logcat_faults"]]))
+                hex_base_ok = (
+                    cpu_res["exit_code"] == 0
+                    and hex_p_res["exit_code"] == 0
+                    and cpu_backend == "Cpu"
+                    and hex_p_backend == "Hexagon"
+                    and cpu_rep is None
+                    and hex_p_rep is None
+                    and not hex_parity_faults
+                )
+                hex_mismatch_idx = _first_mismatch(cpu_out, hex_p_out)
+                if not hex_base_ok:
+                    hex_parity_ok = False
+                    hex_parity_status = "error_or_incoherent"
+                elif hex_mismatch_idx is None:
+                    hex_parity_ok = True
+                    hex_parity_status = "bit_identical"
+                elif _outputs_coherently_related(cpu_out, hex_p_out):
+                    hex_parity_ok = True
+                    hex_parity_status = "coherent_fp_diff"
+                else:
+                    hex_parity_ok = False
+                    hex_parity_status = "diverged_or_incoherent"
+                hex_parity_entry: dict[str, Any] = {
+                    "passed": hex_parity_ok,
+                    "status": hex_parity_status,
+                    "cpu_exit_code": cpu_res["exit_code"],
+                    "hexagon_exit_code": hex_p_res["exit_code"],
+                    "cpu_backend": cpu_backend,
+                    "hexagon_backend": hex_p_backend,
+                    "cpu_repetition": cpu_rep,
+                    "hexagon_repetition": hex_p_rep,
+                    "logcat_faults": hex_parity_faults,
+                    "logcat_fallback": bool(cpu_res["logcat_fallback"] or hex_p_res["logcat_fallback"]),
+                    "mismatch_index": hex_mismatch_idx,
+                }
+                if hex_mismatch_idx is not None:
+                    start = max(0, hex_mismatch_idx - 20)
+                    hex_parity_entry["cpu_snippet"] = cpu_out[start : hex_mismatch_idx + 40]
+                    hex_parity_entry["hexagon_snippet"] = hex_p_out[start : hex_mismatch_idx + 40]
+                checks["greedy_cpu_hexagon_parity"] = hex_parity_entry
+                emit_progress(
+                    "run",
+                    f"qualify greedy_cpu_hexagon_parity {'PASS' if hex_parity_ok else 'FAIL'} ({hex_parity_status})",
+                )
+
             if config.with_drafter:
                 draft_env = {k: v for k, v in config.extra_env.items() if k != "AEGON_SPECULATIVE"}
                 if config.mem_margin_mb is not None:
@@ -748,6 +850,9 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                 elif drafter_backend == "cpu":
                     baseline_out = cpu_out
                     baseline_ok = cpu_res["exit_code"] == 0 and cpu_backend == "Cpu"
+                elif drafter_backend == "hexagon" and hex_p_res is not None:
+                    baseline_out = hex_p_out
+                    baseline_ok = hex_p_res["exit_code"] == 0 and hex_p_backend == "Hexagon"
                 else:
                     base_res = _run_qualify_invocation(
                         adb,

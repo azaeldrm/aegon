@@ -93,18 +93,19 @@ impl Qwen35HexagonSession {
         let state_ptr = model.rpc.alloc_rpcmem(state_size)?;
         unsafe { std::ptr::write_bytes(state_ptr, 0, state_size) };
 
-        let mut state_dsp_va = 0u64;
-        if let Ok(fd) = model.rpc.to_fd(state_ptr) {
-            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: state_ptr.cast(), n_len: state_size } }];
-            let _ = model.rpc.invoke(model.dsp_handle, 6, 1, 0, &mut sync_args);
-            if let Ok(rva) = model.rpc.map_static(fd, state_ptr as u64, state_size) {
-                if rva != 0 && rva <= u32::MAX as u64 {
-                    state_dsp_va = rva;
-                } else if rva != 0 {
-                    model.rpc.unmap_static(rva, state_size);
-                }
+        let state_dsp_va = match crate::fastrpc::map_mandatory_rpcmem(
+            &model.rpc,
+            model.dsp_handle,
+            state_ptr,
+            state_size,
+            "qwen35 session state",
+        ) {
+            Ok(va) => va,
+            Err(e) => {
+                model.rpc.free_rpcmem(state_ptr);
+                return Err(e);
             }
-        }
+        };
 
         let n_thr = if cpu_threads == 0 {
             std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8)
@@ -502,13 +503,13 @@ impl Qwen35HexagonSession {
                 .static_mapped_bytes
                 .saturating_add(drafter_va_bytes as u64)
                 .saturating_add(RUNTIME_VA_HEADROOM);
-            if needed > HEXAGON_DENSE_MAPPED_RPCMEM_BYTES {
+            if needed > self.model.va_window_bytes {
                 return Err(format!(
                     "insufficient Hexagon CDSP VA for drafter: target static {:.1} MiB + drafter {:.1} MiB + 16 MiB headroom = {:.1} MiB > {:.1} MiB limit",
                     self.model.static_mapped_bytes as f64 / 1048576.0,
                     drafter_va_bytes as f64 / 1048576.0,
                     needed as f64 / 1048576.0,
-                    HEXAGON_DENSE_MAPPED_RPCMEM_BYTES as f64 / 1048576.0,
+                    self.model.va_window_bytes as f64 / 1048576.0,
                 ));
             }
             Ok(())

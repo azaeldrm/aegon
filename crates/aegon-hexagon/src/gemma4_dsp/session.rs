@@ -135,18 +135,19 @@ impl Gemma4HexagonSession {
         let kv_ptr = model.rpc.alloc_rpcmem(kv_size)?;
         unsafe { std::ptr::write_bytes(kv_ptr, 0, kv_size) };
 
-        let mut kv_dsp_va = 0u64;
-        if let Ok(fd) = model.rpc.to_fd(kv_ptr) {
-            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: kv_ptr.cast(), n_len: kv_size } }];
-            let _ = model.rpc.invoke(model.dsp_handle, 6, 1, 0, &mut sync_args);
-            if let Ok(rva) = model.rpc.map_static(fd, kv_ptr as u64, kv_size) {
-                if rva != 0 && rva <= u32::MAX as u64 {
-                    kv_dsp_va = rva;
-                } else if rva != 0 {
-                    model.rpc.unmap_static(rva, kv_size);
-                }
+        let kv_dsp_va = match crate::fastrpc::map_mandatory_rpcmem(
+            &model.rpc,
+            model.dsp_handle,
+            kv_ptr,
+            kv_size,
+            "gemma4 session kv",
+        ) {
+            Ok(va) => va,
+            Err(e) => {
+                model.rpc.free_rpcmem(kv_ptr);
+                return Err(e);
             }
-        }
+        };
 
         let n_thr = if cpu_threads == 0 {
             std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8)

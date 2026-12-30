@@ -1168,6 +1168,16 @@ pub struct DFlashHexagonDrafter {
 // SAFETY: All RpcmemMapping pointers and DSP handles are exclusively owned or thread-safe Arc.
 unsafe impl Send for DFlashHexagonDrafter {}
 
+pub(crate) fn validate_dflash_vtcm(vtcm_bytes: u64) -> Result<(), String> {
+    if !crate::hvx_stripe_enabled(vtcm_bytes) {
+        let mb = vtcm_bytes as f64 / (1024.0 * 1024.0);
+        return Err(format!(
+            "DFlashHexagonDrafter requires striped HVX VTCM (>= 6.5 MB VTCM and AEGON_HVX_NO_STRIPE unset); got {mb:.1} MB"
+        ));
+    }
+    Ok(())
+}
+
 impl DFlashHexagonDrafter {
     pub fn load_for_target(
         dir: impl AsRef<Path>,
@@ -1175,6 +1185,7 @@ impl DFlashHexagonDrafter {
         dsp_cfg: DFlashHexagonConfig,
         num_threads: usize,
     ) -> Result<Self, String> {
+        validate_dflash_vtcm(model.vtcm_bytes)?;
         let dir = dir.as_ref();
         let loader = DFlashLoader::open(dir)?;
         let cfg = loader.cfg().clone();
@@ -1206,6 +1217,7 @@ impl DFlashHexagonDrafter {
         dsp_cfg: DFlashHexagonConfig,
         num_threads: usize,
     ) -> Result<Self, String> {
+        validate_dflash_vtcm(model.vtcm_bytes)?;
         let dir = dir.as_ref();
         let loader = DFlashLoader::open(dir)?;
         let cfg = loader.cfg().clone();
@@ -1911,5 +1923,20 @@ impl AuxHiddenSink for DFlashHexagonDrafter {
 
     fn rollback(&mut self, pos: usize) {
         DFlashHexagonDrafter::rollback(self, pos);
+    }
+}
+
+#[cfg(test)]
+mod vtcm_tests {
+    use super::*;
+
+    #[test]
+    fn validate_dflash_vtcm_rejects_4mb_and_accepts_8mb() {
+        let err = validate_dflash_vtcm(4 * 1024 * 1024).unwrap_err();
+        assert!(err.contains("DFlashHexagonDrafter") && err.contains("4.0 MB"), "{err}");
+        assert!(validate_dflash_vtcm(crate::VTCM_STRIPE_END_BYTES - 1).is_err());
+        if crate::hvx_stripe_enabled(8 * 1024 * 1024) {
+            assert!(validate_dflash_vtcm(8 * 1024 * 1024).is_ok());
+        }
     }
 }

@@ -48,7 +48,7 @@ impl Qwen35MoeSessionState {
             (None, None) => None,
         };
         let env = Qwen35BudgetEnv::from_live(eff_mem_avail);
-        let plan = plan_qwen35_moe_cache_with(
+        let plan = plan_qwen35_moe_cache_with_window(
             cfg,
             moe,
             &moe_data.expert_names,
@@ -56,6 +56,7 @@ impl Qwen35MoeSessionState {
             model.static_mapped_bytes,
             model.static_mapped_bytes,
             env,
+            model.va_window_bytes,
         );
         if let Some((req, actual)) = plan.explicit_clamped {
             aegon_core::mem_guard::warn_clamped_moe_cache(req, actual);
@@ -191,7 +192,8 @@ impl Qwen35MoeSessionState {
         let moe = &moe_data.moe_cfg;
         let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
         let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
-        let max_cache_and_drafter = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+        let max_cache_and_drafter = model
+            .va_window_bytes
             .saturating_sub(model.static_mapped_bytes.saturating_add(self.va_reserve_bytes as u64))
             as usize;
         let current_free = max_cache_and_drafter.saturating_sub(self.expert_cache.total_bytes());
@@ -229,7 +231,8 @@ impl Qwen35MoeSessionState {
         let moe = &moe_data.moe_cfg;
         let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
         let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
-        let target_max_va = (HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+        let target_max_va = (model
+            .va_window_bytes
             .saturating_sub(model.static_mapped_bytes.saturating_add(self.va_reserve_bytes as u64))
             as usize)
             .min(self.cache_budget_bytes);
