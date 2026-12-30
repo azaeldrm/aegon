@@ -84,6 +84,32 @@ def build_site_rows(report: dict[str, Any]) -> dict[str, Any]:
     return {"models": [entry] if has_mode else []}
 
 
+def build_suite_site_rows(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    by_name: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for entry in results:
+        if entry.get("mode") != "bench":
+            continue
+        site = entry.get("site_rows")
+        if not isinstance(site, dict):
+            continue
+        for model_row in site.get("models") or []:
+            name = str(model_row.get("name", ""))
+            if not name:
+                continue
+            if name not in by_name:
+                by_name[name] = dict(model_row)
+                order.append(name)
+            else:
+                existing = by_name[name]
+                if "size" not in existing and "size" in model_row:
+                    existing["size"] = model_row["size"]
+                for backend in ("hexagon", "vulkan"):
+                    if backend in model_row:
+                        existing[backend] = dict(model_row[backend])
+    return {"models": [by_name[name] for name in order]}
+
+
 def _device_header_lines(report: dict[str, Any]) -> list[str]:
     dev = report.get("device") or {}
     art = report.get("artifacts") or {}
@@ -200,6 +226,102 @@ def _format_summary_lines(summary: dict[str, dict[str, Any]], spec_mode: str) ->
     return lines
 
 
+def _format_qualify_table(checks: dict[str, Any]) -> list[str]:
+    lines = [
+        "| Check | Result | Status | Details |",
+        "|---|---|---|---|",
+    ]
+    for name, entry in checks.items():
+        res = "PASS" if entry.get("passed") else "FAIL"
+        status = entry.get("status", "")
+        detail_parts: list[str] = []
+        if entry.get("active_backend"):
+            detail_parts.append(f"backend={entry['active_backend']}")
+        if entry.get("mismatch_index") is not None:
+            detail_parts.append(f"mismatch@{entry['mismatch_index']}")
+        if entry.get("logcat_faults"):
+            detail_parts.append(f"faults={len(entry['logcat_faults'])}")
+        if entry.get("detail"):
+            detail_parts.append(str(entry["detail"]).replace("\n", " ")[:120])
+        lines.append(f"| `{name}` | **{res}** | `{status}` | {'; '.join(detail_parts)} |")
+    lines.append("")
+    return lines
+
+
+def _format_bench_sections(report: dict[str, Any], *, heading_level: str = "##") -> list[str]:
+    runs = list(report.get("runs") or [])
+    summary = report.get("summary") or summarize_bench_runs(runs)
+    plain_runs = [r for r in runs if r.get("spec_mode") == "plain"]
+    drafter_runs = [r for r in runs if r.get("spec_mode") == "drafter"]
+    lines: list[str] = []
+    if plain_runs:
+        lines.extend([f"{heading_level} Plain (`SPEC=0`) Benchmarks", ""])
+        lines.extend(_format_bench_table(plain_runs))
+        lines.extend(_format_summary_lines(summary, "plain"))
+    if drafter_runs:
+        lines.extend([f"{heading_level} Separate Drafter Runs (`--with-drafter`)", ""])
+        lines.extend(_format_bench_table(drafter_runs))
+        lines.extend(_format_summary_lines(summary, "drafter"))
+    return lines
+
+
+def _suite_entry_summary_detail(entry: dict[str, Any]) -> str:
+    if "error" in entry:
+        err_text = str(entry.get("error", "")).replace("\n", " ")[:120]
+        return f"{entry.get('error_type', 'Error')}: {err_text}"
+    if entry.get("mode") == "qualify":
+        checks = entry.get("checks") or {}
+        ok = sum(1 for c in checks.values() if c.get("passed"))
+        return f"{ok}/{len(checks)} checks passed"
+    runs = entry.get("runs") or []
+    ok = sum(1 for r in runs if r.get("valid"))
+    return f"{ok}/{len(runs)} valid runs"
+
+
+def _format_suite_markdown(report: dict[str, Any]) -> str:
+    results = list(report.get("results") or [])
+    passed_count = int(report.get("passed_count", sum(1 for r in results if r.get("passed"))))
+    total = int(report.get("total", len(results)))
+    aborted = int(report.get("aborted_remaining", 0))
+    status = "PASS" if report.get("passed") else "FAIL"
+    lines = [
+        f"# Phone Suite Report: {report.get('suite_name', '')}",
+        "",
+        f"- **Overall:** **{status}** ({passed_count}/{total} passed)",
+    ]
+    dev = report.get("device") or {}
+    if dev:
+        lines.append(
+            f"- **Device:** `{dev.get('model', '')}` (`{dev.get('serial', '')}`, "
+            f"SoC `{dev.get('soc_model', '')}`, Android {dev.get('android_release', '')} / SDK {dev.get('android_sdk', '')})"
+        )
+    if aborted > 0:
+        lines.append(f"- **Aborted remaining:** {aborted}")
+    lines.extend(
+        [
+            "",
+            "| # | Model | Mode | Result | Details |",
+            "|---:|---|---|---|---|",
+        ]
+    )
+    for idx, entry in enumerate(results, start=1):
+        res = "PASS" if entry.get("passed") else "FAIL"
+        details = _suite_entry_summary_detail(entry)
+        lines.append(f"| {idx} | {entry.get('model_name', '')} | `{entry.get('mode', '')}` | **{res}** | {details} |")
+    lines.append("")
+    for idx, entry in enumerate(results, start=1):
+        lines.extend([f"## {idx}. {entry.get('model_name', '')} ({entry.get('mode', '')})", ""])
+        if "error" in entry:
+            lines.append(f"- **Error type:** `{entry.get('error_type', 'Error')}`")
+            lines.append(f"- **Error:** {entry.get('error', '')}")
+            lines.append("")
+        elif entry.get("mode") == "qualify":
+            lines.extend(_format_qualify_table(entry.get("checks") or {}))
+        else:
+            lines.extend(_format_bench_sections(entry, heading_level="###"))
+    return "\n".join(lines)
+
+
 def format_markdown(report: dict[str, Any]) -> str:
     if "error" in report:
         lines = [
@@ -212,41 +334,13 @@ def format_markdown(report: dict[str, Any]) -> str:
         ]
         return "\n".join(lines)
 
+    if report.get("mode") == "suite":
+        return _format_suite_markdown(report)
+
     lines = _device_header_lines(report)
-    mode = report.get("mode")
-    if mode == "qualify":
-        lines.extend(
-            [
-                "| Check | Result | Status | Details |",
-                "|---|---|---|---|",
-            ]
-        )
-        for name, entry in (report.get("checks") or {}).items():
-            res = "PASS" if entry.get("passed") else "FAIL"
-            status = entry.get("status", "")
-            detail_parts: list[str] = []
-            if entry.get("active_backend"):
-                detail_parts.append(f"backend={entry['active_backend']}")
-            if entry.get("mismatch_index") is not None:
-                detail_parts.append(f"mismatch@{entry['mismatch_index']}")
-            if entry.get("logcat_faults"):
-                detail_parts.append(f"faults={len(entry['logcat_faults'])}")
-            if entry.get("detail"):
-                detail_parts.append(str(entry["detail"]).replace("\n", " ")[:120])
-            lines.append(f"| `{name}` | **{res}** | `{status}` | {'; '.join(detail_parts)} |")
-        lines.append("")
+    if report.get("mode") == "qualify":
+        lines.extend(_format_qualify_table(report.get("checks") or {}))
         return "\n".join(lines)
 
-    runs = list(report.get("runs") or [])
-    summary = report.get("summary") or summarize_bench_runs(runs)
-    plain_runs = [r for r in runs if r.get("spec_mode") == "plain"]
-    drafter_runs = [r for r in runs if r.get("spec_mode") == "drafter"]
-    if plain_runs:
-        lines.extend(["## Plain (`SPEC=0`) Benchmarks", ""])
-        lines.extend(_format_bench_table(plain_runs))
-        lines.extend(_format_summary_lines(summary, "plain"))
-    if drafter_runs:
-        lines.extend(["## Separate Drafter Runs (`--with-drafter`)", ""])
-        lines.extend(_format_bench_table(drafter_runs))
-        lines.extend(_format_summary_lines(summary, "drafter"))
+    lines.extend(_format_bench_sections(report))
     return "\n".join(lines)

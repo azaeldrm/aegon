@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import json
 import os
 import posixpath
 import re
@@ -9,13 +10,14 @@ import shlex
 import signal
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .adb import (
     AdbClient,
+    AdbError,
     assert_safe_write_path,
     emit_progress,
     run_dir_for,
@@ -39,14 +41,18 @@ from .preflight import (
     DEFAULT_MAX_TEMP_C,
     DEFAULT_MIN_BATTERY,
     PreflightConfig,
+    PreflightError,
     run_preflight,
 )
+from .report import build_site_rows, build_suite_site_rows, summarize_bench_runs
 from .staging import push_draft_dir, stage_binaries, stage_draft_dir_lan, stage_file_lan
 
 DEFAULT_QUALIFY_PROMPT = (
     "What is the capital of France, and what river flows through it? Answer in two short sentences."
 )
 VALID_BACKENDS = frozenset({"cpu", "hexagon", "vulkan"})
+VALID_MODES = frozenset({"qualify", "bench"})
+VALID_AUTO_EXPECTATIONS = frozenset({"accelerator", "hexagon", "vulkan", "any"})
 DEFAULT_BACKENDS = ("hexagon", "vulkan")
 DEFAULT_MAX_CTX = 4096
 DEFAULT_MAX_TOKENS = 128
@@ -54,6 +60,37 @@ DEFAULT_QUALIFY_TOKENS = 48
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BYTES_RE = re.compile(r"^\s*(\d+)\b")
+_MANIFEST_PATH_KEYS = frozenset({"dist_dir", "prompt_file", "stage_lan", "push_model", "stage_draft_lan", "push_draft"})
+_MANIFEST_BOOL_KEYS = frozenset({"with_drafter", "include_plain_baseline", "moe_prewarm", "overwrite_model"})
+_MANIFEST_INT_KEYS = frozenset(
+    {"max_ctx", "max_tokens", "qualify_tokens", "loops", "repeats", "min_battery", "mem_margin_mb", "lan_port"}
+)
+_MANIFEST_FLOAT_KEYS = frozenset({"model_size_gib", "model_size_gb", "max_temp_c", "min_avail_mib", "max_swap_mib"})
+_MANIFEST_STR_KEYS = frozenset(
+    {
+        "mode",
+        "model",
+        "model_name",
+        "aegon_cli",
+        "dsp_dir",
+        "draft_model",
+        "drafter_backend",
+        "qualify_prompt",
+        "expect_auto_backend",
+        "lan_host",
+        "limit_rate",
+        "model_sha256",
+        "run_id",
+    }
+)
+_MANIFEST_KEYS = (
+    _MANIFEST_PATH_KEYS
+    | _MANIFEST_BOOL_KEYS
+    | _MANIFEST_INT_KEYS
+    | _MANIFEST_FLOAT_KEYS
+    | _MANIFEST_STR_KEYS
+    | frozenset({"modes", "backends", "keep_packages"})
+)
 
 
 class _TerminatedError(BaseException):
@@ -124,6 +161,7 @@ class RunConfig:
     max_temp_c: float = DEFAULT_MAX_TEMP_C
     min_avail_mib: float = 0.0
     max_swap_mib: float = DEFAULT_MAX_SWAP_MIB
+    mem_margin_mb: int | None = None
     expect_auto_backend: str = "accelerator"
     stage_lan: Path | None = None
     lan_host: str | None = None
@@ -485,9 +523,17 @@ def _run_qualify_invocation(
     }
 
 
+def _validate_mem_margin_mb(value: int | None) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("mem_margin_mb must be an integer >= 0")
+
+
 def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
     if config.with_drafter and not config.draft_model:
         raise ValueError("--with-drafter requires --draft-model")
+    _validate_mem_margin_mb(config.mem_margin_mb)
     drafter_backend = validate_backend(config.drafter_backend)
     run_id = validate_run_id(config.run_id) if config.run_id else generate_run_id("qualify")
     cleanup: dict[str, Any] = {"run_dir": run_dir_for(run_id), "removed": False, "stray_procs": []}
@@ -527,6 +573,8 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
             _push_text_file(adb, config.qualify_prompt, prompt_remote)
 
             base_env = {**config.extra_env, "AEGON_SPECULATIVE": "0"}
+            if config.mem_margin_mb is not None:
+                base_env["AEGON_MEM_MARGIN_MB"] = str(config.mem_margin_mb)
 
             hex_res = _run_qualify_invocation(
                 adb,
@@ -584,7 +632,12 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                 f"({checks['hexagon_arch_gate']['status']})",
             )
 
-            auto_env = {k: v for k, v in base_env.items() if k != "AEGON_MEM_MARGIN_MB"}
+            if config.mem_margin_mb is not None:
+                auto_env = dict(base_env)
+                auto_unset: tuple[str, ...] = ()
+            else:
+                auto_env = {k: v for k, v in base_env.items() if k != "AEGON_MEM_MARGIN_MB"}
+                auto_unset = ("AEGON_MEM_MARGIN_MB",)
             auto_res = _run_qualify_invocation(
                 adb,
                 artifacts,
@@ -594,7 +647,7 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                 max_ctx=config.max_ctx,
                 prompt_remote=prompt_remote,
                 env_vars=auto_env,
-                unset_vars=("AEGON_MEM_MARGIN_MB",),
+                unset_vars=auto_unset,
                 loops=config.loops,
             )
             auto_backend = auto_res["stats"].active_backend
@@ -683,6 +736,8 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
 
             if config.with_drafter and config.draft_model:
                 draft_env = {k: v for k, v in config.extra_env.items() if k != "AEGON_SPECULATIVE"}
+                if config.mem_margin_mb is not None:
+                    draft_env["AEGON_MEM_MARGIN_MB"] = str(config.mem_margin_mb)
                 if drafter_backend == "vulkan":
                     baseline_out = vk_out
                     baseline_ok = vk_res["exit_code"] == 0 and vk_backend == "Vulkan"
@@ -765,6 +820,7 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
         "model_size_bytes": model_size_bytes,
         "model_size_gib": round(model_size_gib, 2) if model_size_gib is not None else None,
         "model_size_decimal_gb": round(model_size_decimal_gb, 2) if model_size_decimal_gb is not None else None,
+        "mem_margin_mb": config.mem_margin_mb,
         "passed": passed,
         "device": device,
         "preflight": preflight_dict,
@@ -806,6 +862,8 @@ def _execute_bench_case(
         env_vars["AEGON_SPECULATIVE"] = "0"
     if config.moe_prewarm:
         env_vars["AEGON_MOE_PREWARM"] = "1"
+    if config.mem_margin_mb is not None:
+        env_vars["AEGON_MEM_MARGIN_MB"] = str(config.mem_margin_mb)
 
     argv = _build_aegon_argv(
         artifacts,
@@ -900,6 +958,7 @@ def _execute_bench_case(
 def run_bench(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
     if config.with_drafter and not config.draft_model:
         raise ValueError("--with-drafter requires --draft-model")
+    _validate_mem_margin_mb(config.mem_margin_mb)
     backends = tuple(validate_backend(b) for b in config.backends)
     drafter_backend = validate_backend(config.drafter_backend)
     run_id = validate_run_id(config.run_id) if config.run_id else generate_run_id("bench")
@@ -970,9 +1029,295 @@ def run_bench(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
         "max_ctx": config.max_ctx,
         "max_tokens": config.max_tokens,
         "repeats": config.repeats,
+        "mem_margin_mb": config.mem_margin_mb,
         "passed": all_valid,
         "device": device,
         "artifacts": artifacts_dict,
         "runs": runs,
         "cleanup": cleanup,
+    }
+
+
+def _validate_manifest_keys(mapping: dict[str, Any], ctx: str) -> None:
+    unknown = sorted(set(mapping.keys()) - _MANIFEST_KEYS)
+    if unknown:
+        raise ValueError(f"unknown key(s) in {ctx}: {', '.join(unknown)}")
+    if "mode" in mapping and "modes" in mapping:
+        raise ValueError(f"{ctx}: cannot specify both 'mode' and 'modes'")
+
+
+def _resolve_manifest_path(value: Any, key: str, ctx: str, manifest_dir: Path) -> Path | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{ctx}: '{key}' must be a non-empty path string")
+    path = Path(value)
+    return path if path.is_absolute() else (manifest_dir / path)
+
+
+def _parse_manifest_list_or_csv(value: Any, key: str, ctx: str) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return tuple(item.strip() for item in value.split(",") if item.strip())
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return tuple(item.strip() for item in value if item.strip())
+    raise ValueError(f"{ctx}: '{key}' must be a list of strings or comma-separated string")
+
+
+def _parse_manifest_value(key: str, value: Any, ctx: str, manifest_dir: Path) -> Any:
+    if key in _MANIFEST_PATH_KEYS:
+        return _resolve_manifest_path(value, key, ctx, manifest_dir)
+    if key in _MANIFEST_BOOL_KEYS:
+        if not isinstance(value, bool):
+            raise ValueError(f"{ctx}: '{key}' must be a boolean")
+        return value
+    if key in _MANIFEST_INT_KEYS:
+        if value is None and key in ("loops", "mem_margin_mb"):
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{ctx}: '{key}' must be an integer")
+        return value
+    if key in _MANIFEST_FLOAT_KEYS:
+        if value is None and key in ("model_size_gib", "model_size_gb"):
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{ctx}: '{key}' must be a number")
+        return float(value)
+    if key in ("backends", "keep_packages"):
+        return _parse_manifest_list_or_csv(value, key, ctx)
+    if key == "modes":
+        if not isinstance(value, list) or not value or not all(isinstance(m, str) for m in value):
+            raise ValueError(f"{ctx}: 'modes' must be a non-empty list of mode strings")
+        return [m.strip() for m in value]
+    if key in _MANIFEST_STR_KEYS:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"{ctx}: '{key}' must be a string")
+        return value
+    raise ValueError(f"unknown key in {ctx}: {key}")
+
+
+def _validate_run_config(cfg: RunConfig, ctx: str) -> None:
+    if cfg.mode not in VALID_MODES:
+        raise ValueError(f"{ctx}: invalid mode {cfg.mode!r}; expected one of: bench, qualify")
+    if not isinstance(cfg.model, str) or not cfg.model.strip():
+        raise ValueError(f"{ctx}: 'model' must be a non-empty string")
+    if not cfg.backends:
+        raise ValueError(f"{ctx}: 'backends' must list at least one backend")
+    for backend in cfg.backends:
+        validate_backend(backend)
+    validate_backend(cfg.drafter_backend)
+    if cfg.max_ctx < 1:
+        raise ValueError(f"{ctx}: max_ctx must be >= 1")
+    if cfg.max_tokens < 1:
+        raise ValueError(f"{ctx}: max_tokens must be >= 1")
+    if cfg.qualify_tokens < 1:
+        raise ValueError(f"{ctx}: qualify_tokens must be >= 1")
+    if cfg.repeats < 1:
+        raise ValueError(f"{ctx}: repeats must be >= 1")
+    if cfg.loops is not None and cfg.loops < 1:
+        raise ValueError(f"{ctx}: loops must be >= 1")
+    if not (0 <= cfg.lan_port <= 65535):
+        raise ValueError(f"{ctx}: lan_port must be between 0 and 65535")
+    if not (0 <= cfg.min_battery <= 100):
+        raise ValueError(f"{ctx}: min_battery must be between 0 and 100")
+    if cfg.max_swap_mib < 0:
+        raise ValueError(f"{ctx}: max_swap_mib must be >= 0")
+    if cfg.min_avail_mib < 0:
+        raise ValueError(f"{ctx}: min_avail_mib must be >= 0")
+    _validate_mem_margin_mb(cfg.mem_margin_mb)
+    if cfg.model_size_gib is not None and cfg.model_size_gib <= 0:
+        raise ValueError(f"{ctx}: model_size_gib must be > 0")
+    if cfg.model_size_gb is not None and cfg.model_size_gb <= 0:
+        raise ValueError(f"{ctx}: model_size_gb must be > 0")
+    if cfg.model_size_gib is not None and cfg.model_size_gb is not None:
+        raise ValueError(f"{ctx}: cannot set both model_size_gib and model_size_gb")
+    if cfg.expect_auto_backend not in VALID_AUTO_EXPECTATIONS:
+        allowed = ", ".join(sorted(VALID_AUTO_EXPECTATIONS))
+        raise ValueError(f"{ctx}: invalid expect_auto_backend {cfg.expect_auto_backend!r}; expected one of: {allowed}")
+    if cfg.stage_draft_lan is not None and cfg.push_draft is not None:
+        raise ValueError(f"{ctx}: cannot set both stage_draft_lan and push_draft")
+    if (cfg.stage_draft_lan is not None or cfg.push_draft is not None) and not cfg.draft_model:
+        raise ValueError(f"{ctx}: stage_draft_lan/push_draft requires draft_model")
+    if cfg.with_drafter and not cfg.draft_model:
+        raise ValueError(f"{ctx}: with_drafter requires draft_model")
+
+
+def load_suite_manifest(
+    manifest_path: Path,
+    base_config: RunConfig,
+    *,
+    default_mode: str | None = None,
+) -> tuple[str, list[RunConfig]]:
+    raw_text = manifest_path.read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        raise ValueError("suite manifest root must be a JSON object")
+
+    raw_name = data.get("name")
+    if raw_name is None:
+        suite_name = manifest_path.stem
+    elif isinstance(raw_name, str):
+        suite_name = raw_name.strip() or manifest_path.stem
+    else:
+        raise ValueError("suite manifest 'name' must be a string")
+
+    raw_entries = data.get("runs") if "runs" in data else data.get("models")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise ValueError("suite manifest must contain a non-empty 'runs' (or 'models') list")
+
+    raw_defaults = data.get("defaults")
+    if raw_defaults is None:
+        defaults: dict[str, Any] = {}
+    elif isinstance(raw_defaults, dict):
+        _validate_manifest_keys(raw_defaults, "suite manifest 'defaults'")
+        defaults = dict(raw_defaults)
+    else:
+        raise ValueError("suite manifest 'defaults' must be a JSON object")
+
+    manifest_dir = manifest_path.parent
+    configs: list[RunConfig] = []
+    for idx, item in enumerate(raw_entries, start=1):
+        ctx = f"suite entry {idx}"
+        if not isinstance(item, dict):
+            raise ValueError(f"{ctx} must be a JSON object")
+        _validate_manifest_keys(item, ctx)
+        merged = dict(defaults)
+        if "mode" in item:
+            merged.pop("modes", None)
+        if "modes" in item:
+            merged.pop("mode", None)
+        merged.update(item)
+
+        parsed = {key: _parse_manifest_value(key, val, ctx, manifest_dir) for key, val in merged.items()}
+        if "modes" in parsed:
+            modes = parsed.pop("modes")
+        elif "mode" in parsed and parsed["mode"] is not None:
+            modes = [parsed.pop("mode")]
+        elif default_mode is not None:
+            parsed.pop("mode", None)
+            modes = [default_mode]
+        else:
+            raise ValueError(f"{ctx}: missing 'mode' or 'modes'")
+
+        if "model" not in parsed or not isinstance(parsed["model"], str) or not parsed["model"].strip():
+            raise ValueError(f"{ctx}: missing or empty 'model'")
+
+        for mode_name in modes:
+            kwargs: dict[str, Any] = {
+                "mode": mode_name,
+                "serial": base_config.serial,
+                "model": parsed["model"],
+                "model_name": base_config.model_name,
+                "model_size_gib": base_config.model_size_gib,
+                "model_size_gb": base_config.model_size_gb,
+                "dist_dir": base_config.dist_dir,
+                "aegon_cli": base_config.aegon_cli,
+                "dsp_dir": base_config.dsp_dir,
+                "draft_model": base_config.draft_model,
+                "with_drafter": base_config.with_drafter,
+                "include_plain_baseline": base_config.include_plain_baseline,
+                "drafter_backend": base_config.drafter_backend,
+                "backends": base_config.backends,
+                "max_ctx": base_config.max_ctx,
+                "max_tokens": base_config.max_tokens,
+                "qualify_tokens": base_config.qualify_tokens,
+                "qualify_prompt": base_config.qualify_prompt,
+                "prompt_file": base_config.prompt_file,
+                "loops": base_config.loops,
+                "moe_prewarm": base_config.moe_prewarm,
+                "repeats": base_config.repeats,
+                "min_battery": base_config.min_battery,
+                "max_temp_c": base_config.max_temp_c,
+                "min_avail_mib": base_config.min_avail_mib,
+                "max_swap_mib": base_config.max_swap_mib,
+                "mem_margin_mb": base_config.mem_margin_mb,
+                "expect_auto_backend": base_config.expect_auto_backend,
+                "stage_lan": base_config.stage_lan,
+                "lan_host": base_config.lan_host,
+                "lan_port": base_config.lan_port,
+                "limit_rate": base_config.limit_rate,
+                "push_model": base_config.push_model,
+                "stage_draft_lan": base_config.stage_draft_lan,
+                "push_draft": base_config.push_draft,
+                "overwrite_model": base_config.overwrite_model,
+                "model_sha256": base_config.model_sha256,
+                "run_id": base_config.run_id,
+                "keep_packages": base_config.keep_packages,
+                "extra_force_stop": base_config.extra_force_stop,
+                "extra_env": dict(base_config.extra_env),
+            }
+            for key, val in parsed.items():
+                if key == "model":
+                    continue
+                kwargs[key] = val
+            cfg = RunConfig(**kwargs)
+            _validate_run_config(cfg, f"{ctx} ({mode_name})")
+            configs.append(cfg)
+
+    return (suite_name, configs)
+
+
+def run_suite(
+    adb: AdbClient,
+    suite_name: str,
+    manifest_path: Path,
+    configs: Sequence[RunConfig],
+    *,
+    fail_fast: bool = False,
+) -> dict[str, Any]:
+    total_planned = len(configs)
+    results: list[dict[str, Any]] = []
+    device: dict[str, Any] = {}
+    for idx, cfg in enumerate(configs, start=1):
+        model_label = cfg.model_name or posixpath.basename(cfg.model)
+        emit_progress("suite", f"({idx}/{total_planned}) start mode={cfg.mode} model={model_label}")
+        try:
+            if cfg.mode == "qualify":
+                entry = run_qualify(adb, cfg)
+            elif cfg.mode == "bench":
+                entry = run_bench(adb, cfg)
+                entry["summary"] = summarize_bench_runs(entry["runs"])
+                entry["site_rows"] = build_site_rows(entry)
+            else:
+                raise ValueError(f"unsupported mode: {cfg.mode!r}")
+        except (AdbError, PreflightError, ValueError, FileNotFoundError) as exc:
+            entry = {
+                "mode": cfg.mode,
+                "model_name": model_label,
+                "model_path": cfg.model,
+                "passed": False,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            }
+            results.append(entry)
+            emit_progress("suite", f"({idx}/{total_planned}) done mode={cfg.mode} model={model_label} result=FAIL")
+            if fail_fast or (isinstance(exc, PreflightError) and exc.code == "low_battery"):
+                break
+            continue
+
+        results.append(entry)
+        if not device and entry.get("device"):
+            device = entry["device"]
+        passed = bool(entry.get("passed"))
+        emit_progress(
+            "suite",
+            f"({idx}/{total_planned}) done mode={cfg.mode} model={model_label} result={'PASS' if passed else 'FAIL'}",
+        )
+        if not passed and fail_fast:
+            break
+
+    passed_count = sum(1 for r in results if r.get("passed"))
+    return {
+        "mode": "suite",
+        "suite_name": suite_name,
+        "manifest_path": str(manifest_path),
+        "passed": passed_count == len(results) and len(results) > 0,
+        "total": len(results),
+        "passed_count": passed_count,
+        "failed_count": len(results) - passed_count,
+        "aborted_remaining": total_planned - len(results),
+        "device": device,
+        "results": results,
+        "site_rows": build_suite_site_rows(results),
     }

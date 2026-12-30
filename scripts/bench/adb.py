@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import posixpath
 import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 FORBIDDEN_ADB_SUBCOMMANDS = frozenset(
     {"connect", "tcpip", "disconnect", "reconnect", "pair", "kill-server", "start-server", "usb"}
@@ -41,11 +42,37 @@ _PROBE_INT_DOT_RE = re.compile(r"\bint_dot=([01])\b")
 _PROBE_EXT_DOT_RE = re.compile(r"\bint_dot_prod=(true|false)\b", re.I)
 _CHUNK_SIZE = 1024 * 1024
 _MISSING_SENTINEL = "__AEGON_REMOTE_MISSING__"
+_STDERR_LOG_STREAM: TextIO | None = None
+
+
+def write_stderr_line(text: str) -> None:
+    line = text if text.endswith("\n") else f"{text}\n"
+    sys.stderr.write(line)
+    sys.stderr.flush()
+    if _STDERR_LOG_STREAM is not None:
+        _STDERR_LOG_STREAM.write(line)
+        _STDERR_LOG_STREAM.flush()
+
+
+@contextlib.contextmanager
+def stderr_log_tee(path: Path | None) -> Iterator[None]:
+    global _STDERR_LOG_STREAM
+    if path is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = path.open("w", encoding="utf-8", buffering=1)
+    prev = _STDERR_LOG_STREAM
+    _STDERR_LOG_STREAM = stream
+    try:
+        yield
+    finally:
+        _STDERR_LOG_STREAM = prev
+        stream.close()
 
 
 def emit_progress(phase: str, message: str) -> None:
-    sys.stderr.write(f"[{phase}] {message}\n")
-    sys.stderr.flush()
+    write_stderr_line(f"[{phase}] {message}")
 
 
 def parse_aegon_probe_output(text: str) -> dict[str, Any]:

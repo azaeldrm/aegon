@@ -1448,5 +1448,400 @@ class TestStagingAndRangeServer(unittest.TestCase):
         )
 
 
+class TestSuiteMemMarginAndStderrLog(unittest.TestCase):
+    def test_mem_margin_mb_propagates_in_bench_and_qualify_and_validates(self) -> None:
+        bench_runner = _ScriptedPhoneRunner()
+        adb_bench = bench_adb.AdbClient("SER", runner=bench_runner)
+        bench_cfg = bench_modes.RunConfig(
+            mode="bench",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/m.aegon",
+            backends=("hexagon",),
+            with_drafter=True,
+            include_plain_baseline=True,
+            drafter_backend="vulkan",
+            draft_model="/data/local/tmp/aegon/models/drafters/d.aegon",
+            mem_margin_mb=256,
+            run_id="margin-bench",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            bench_res = bench_modes.run_bench(adb_bench, bench_cfg)
+        self.assertTrue(bench_res["passed"])
+        self.assertEqual(bench_res["mem_margin_mb"], 256)
+        measure_cmds = [c[-1] for c in bench_runner.commands if "measure.sh" in c[-1] and " -- " in c[-1]]
+        self.assertEqual(len(measure_cmds), 2)
+        for cmd in measure_cmds:
+            self.assertIn("AEGON_MEM_MARGIN_MB=256", cmd)
+
+        qual_runner = _ScriptedPhoneRunner(hex_rc=0, auto_backend="Hexagon")
+        adb_qual = bench_adb.AdbClient("SER", runner=qual_runner)
+        qual_cfg = bench_modes.RunConfig(
+            mode="qualify",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/m.aegon",
+            with_drafter=True,
+            draft_model="/data/local/tmp/aegon/models/drafters/d.aegon",
+            mem_margin_mb=256,
+            run_id="margin-qual",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            qual_res = bench_modes.run_qualify(adb_qual, qual_cfg)
+        self.assertTrue(qual_res["passed"])
+        self.assertEqual(qual_res["mem_margin_mb"], 256)
+        for label in (
+            "hexagon_arch_gate",
+            "auto_backend_margin",
+            "parity_cpu",
+            "parity_vulkan",
+            "drafter_vulkan",
+        ):
+            cmds = [c[-1] for c in qual_runner.commands if f"{label}.out" in c[-1] and " > " in c[-1]]
+            self.assertEqual(len(cmds), 1, f"expected 1 command for {label}")
+            self.assertIn("AEGON_MEM_MARGIN_MB=256", cmds[0])
+            self.assertNotIn("unset AEGON_MEM_MARGIN_MB", cmds[0])
+
+        default_runner = _ScriptedPhoneRunner(hex_rc=0, auto_backend="Hexagon")
+        adb_default = bench_adb.AdbClient("SER", runner=default_runner)
+        default_cfg = bench_modes.RunConfig(
+            mode="qualify",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/m.aegon",
+            extra_env={"AEGON_MEM_MARGIN_MB": "512"},
+            run_id="margin-default",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            default_res = bench_modes.run_qualify(adb_default, default_cfg)
+        self.assertIsNone(default_res["mem_margin_mb"])
+        auto_cmds = [c[-1] for c in default_runner.commands if "auto_backend_margin.out" in c[-1] and " > " in c[-1]]
+        self.assertEqual(len(auto_cmds), 1)
+        self.assertIn("(unset AEGON_MEM_MARGIN_MB;", auto_cmds[0])
+        self.assertNotIn("AEGON_MEM_MARGIN_MB=512", auto_cmds[0])
+
+        with self.assertRaises(SystemExit) as ctx:
+            bench_cli.main(["--mode", "bench", "--serial", "SER", "--model", "/m", "--mem-margin-mb", "-1"])
+        self.assertEqual(ctx.exception.code, 2)
+
+        with self.assertRaises(ValueError):
+            bench_modes.run_bench(
+                adb_bench,
+                bench_modes.RunConfig(
+                    mode="bench",
+                    serial="SER",
+                    model="/data/local/tmp/aegon/models/m.aegon",
+                    mem_margin_mb=-5,
+                ),
+            )
+
+    def test_stderr_log_tees_progress_and_error_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            dist.mkdir()
+            (dist / "aegon-cli").write_bytes(b"cli")
+            (dist / "libaegon.so").write_bytes(b"lib")
+            (dist / "libaegon_dsp_skel.so").write_bytes(b"skel")
+            stderr_log = root / "logs" / "run.stderr.log"
+
+            runner = _ScriptedPhoneRunner(model_size_bytes=979_953_792)
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                mock.patch("bench.cli.AdbClient", return_value=bench_adb.AdbClient("SER", runner=runner)),
+                mock.patch("bench.preflight.time.sleep", return_value=None),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = bench_cli.main(
+                    [
+                        "--mode",
+                        "bench",
+                        "--serial",
+                        "SER",
+                        "--model",
+                        "/data/local/tmp/aegon/models/lfm3.aegon",
+                        "--model-name",
+                        "LFM3-1.7B",
+                        "--dist-dir",
+                        str(dist),
+                        "--backends",
+                        "vulkan",
+                        "--run-id",
+                        "tee-ok",
+                        "--stderr-log",
+                        str(stderr_log),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            stdout_text = out_buf.getvalue()
+            stderr_text = err_buf.getvalue()
+            log_text = stderr_log.read_text(encoding="utf-8")
+            self.assertEqual(log_text, stderr_text)
+            for tag in ("[stage]", "[preflight]", "[run]", "[cleanup]"):
+                self.assertIn(tag, log_text)
+                self.assertNotIn(tag, stdout_text)
+            self.assertTrue(stdout_text.startswith("# Phone Bench Report:"))
+
+            err_log_path = root / "logs" / "err.stderr.log"
+            err_out_buf = io.StringIO()
+            err_err_buf = io.StringIO()
+            with (
+                mock.patch(
+                    "bench.cli.run_bench",
+                    side_effect=bench_preflight.PreflightError("low_battery", "battery at 9%"),
+                ),
+                redirect_stdout(err_out_buf),
+                redirect_stderr(err_err_buf),
+            ):
+                rc_err = bench_cli.main(
+                    [
+                        "--mode",
+                        "bench",
+                        "--serial",
+                        "SER",
+                        "--model",
+                        "/data/local/tmp/aegon/models/m.aegon",
+                        "--stderr-log",
+                        str(err_log_path),
+                    ]
+                )
+            self.assertEqual(rc_err, 1)
+            self.assertIn("error: PreflightError: battery at 9%", err_log_path.read_text(encoding="utf-8"))
+            self.assertEqual(err_log_path.read_text(encoding="utf-8"), err_err_buf.getvalue())
+            self.assertEqual(err_out_buf.getvalue(), "")
+
+    def test_suite_manifest_end_to_end_and_site_rows_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            dist.mkdir()
+            (dist / "aegon-cli").write_bytes(b"cli")
+            (dist / "libaegon.so").write_bytes(b"lib")
+            (dist / "libaegon_dsp_skel.so").write_bytes(b"skel")
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("Hello world", encoding="utf-8")
+
+            manifest_path = root / "suite.json"
+            manifest = {
+                "name": "nightly-s24",
+                "defaults": {
+                    "dist_dir": "dist",
+                    "prompt_file": "prompt.txt",
+                    "max_tokens": 64,
+                },
+                "runs": [
+                    {
+                        "model": "/data/local/tmp/aegon/models/alpha.aegon",
+                        "model_name": "Alpha",
+                        "modes": ["qualify", "bench"],
+                        "backends": ["hexagon"],
+                        "mem_margin_mb": 128,
+                    },
+                    {
+                        "model": "/data/local/tmp/aegon/models/alpha.aegon",
+                        "model_name": "Alpha",
+                        "mode": "bench",
+                        "backends": "vulkan",
+                    },
+                    {
+                        "model": "/data/local/tmp/aegon/models/beta.aegon",
+                        "model_name": "Beta",
+                        "mode": "bench",
+                        "backends": ["vulkan"],
+                    },
+                ],
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            out_json = root / "out" / "suite.json"
+            out_md = root / "out" / "suite.md"
+            stderr_log = root / "out" / "suite.stderr.log"
+            runner = _ScriptedPhoneRunner(hex_rc=0, auto_backend="Hexagon")
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                mock.patch("bench.cli.AdbClient", return_value=bench_adb.AdbClient("SER", runner=runner)),
+                mock.patch("bench.preflight.time.sleep", return_value=None),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = bench_cli.main(
+                    [
+                        "--serial",
+                        "SER",
+                        "--suite",
+                        str(manifest_path),
+                        "--out-json",
+                        str(out_json),
+                        "--out-md",
+                        str(out_md),
+                        "--stderr-log",
+                        str(stderr_log),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(report["mode"], "suite")
+            self.assertEqual(report["suite_name"], "nightly-s24")
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["total"], 4)
+            self.assertEqual(report["passed_count"], 4)
+            self.assertEqual(report["failed_count"], 0)
+            self.assertEqual(report["aborted_remaining"], 0)
+            self.assertEqual([r["mode"] for r in report["results"]], ["qualify", "bench", "bench", "bench"])
+            self.assertEqual(report["results"][0]["mem_margin_mb"], 128)
+            self.assertEqual(report["results"][1]["mem_margin_mb"], 128)
+            self.assertIsNone(report["results"][2]["mem_margin_mb"])
+            self.assertEqual(report["device"]["model"], "SM-S928U1")
+
+            site_models = report["site_rows"]["models"]
+            self.assertEqual([m["name"] for m in site_models], ["Alpha", "Beta"])
+            self.assertIn("hexagon", site_models[0])
+            self.assertIn("vulkan", site_models[0])
+            self.assertIn("vulkan", site_models[1])
+
+            md_text = out_md.read_text(encoding="utf-8")
+            self.assertEqual(md_text, out_buf.getvalue())
+            self.assertIn("# Phone Suite Report: nightly-s24", md_text)
+            self.assertIn("**PASS** (4/4 passed)", md_text)
+            self.assertIn("## 1. Alpha (qualify)", md_text)
+            self.assertIn("## 2. Alpha (bench)", md_text)
+            self.assertIn("### Plain (`SPEC=0`) Benchmarks", md_text)
+
+            log_text = stderr_log.read_text(encoding="utf-8")
+            self.assertEqual(log_text, err_buf.getvalue())
+            self.assertIn("[suite] (1/4) start mode=qualify model=Alpha", log_text)
+            self.assertIn("[suite] (4/4) done mode=bench model=Beta result=PASS", log_text)
+            self.assertNotIn("[suite]", out_buf.getvalue())
+
+            base_cfg = bench_modes.RunConfig(mode="bench", serial="SER", model="")
+            _, parsed_cfgs = bench_modes.load_suite_manifest(manifest_path, base_cfg)
+            self.assertEqual(parsed_cfgs[0].dist_dir, root / "dist")
+            self.assertEqual(parsed_cfgs[0].prompt_file, root / "prompt.txt")
+            abs_manifest = root / "abs.json"
+            abs_manifest.write_text(
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "model": "/data/local/tmp/aegon/models/x.aegon",
+                                "dist_dir": "/opt/aegon-dist",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            name, abs_cfgs = bench_modes.load_suite_manifest(abs_manifest, base_cfg, default_mode="qualify")
+            self.assertEqual(name, "abs")
+            self.assertEqual(abs_cfgs[0].mode, "qualify")
+            self.assertEqual(abs_cfgs[0].dist_dir, Path("/opt/aegon-dist"))
+
+    def test_suite_failure_policies_continue_fail_fast_and_low_battery(self) -> None:
+        adb = bench_adb.AdbClient("SER", runner=_ScriptedPhoneRunner())
+        configs = [
+            bench_modes.RunConfig(mode="bench", serial="SER", model="/m/a.aegon", model_name="A"),
+            bench_modes.RunConfig(mode="bench", serial="SER", model="/m/b.aegon", model_name="B"),
+            bench_modes.RunConfig(mode="bench", serial="SER", model="/m/c.aegon", model_name="C"),
+        ]
+        ok_bench = {
+            "mode": "bench",
+            "model_name": "ok",
+            "model_path": "/m/ok.aegon",
+            "passed": True,
+            "device": {"model": "SM-S928U1"},
+            "runs": [],
+        }
+
+        with mock.patch(
+            "bench.modes.run_bench",
+            side_effect=[
+                bench_preflight.PreflightError("low_settled_ram", "only 2 GiB"),
+                bench_adb.AdbError("adb dropped"),
+                {**ok_bench, "model_name": "C"},
+            ],
+        ):
+            res_cont = bench_modes.run_suite(adb, "s", Path("s.json"), configs, fail_fast=False)
+        self.assertFalse(res_cont["passed"])
+        self.assertEqual(res_cont["total"], 3)
+        self.assertEqual(res_cont["passed_count"], 1)
+        self.assertEqual(res_cont["failed_count"], 2)
+        self.assertEqual(res_cont["aborted_remaining"], 0)
+        self.assertEqual(res_cont["results"][0]["error_type"], "PreflightError")
+        self.assertEqual(res_cont["results"][1]["error_type"], "AdbError")
+        md_cont = bench_report.format_markdown(res_cont)
+        self.assertIn("PreflightError: only 2 GiB", md_cont)
+        self.assertIn("AdbError: adb dropped", md_cont)
+
+        with mock.patch(
+            "bench.modes.run_bench",
+            side_effect=[
+                bench_preflight.PreflightError("low_settled_ram", "only 2 GiB"),
+                {**ok_bench, "model_name": "B"},
+            ],
+        ):
+            res_ff = bench_modes.run_suite(adb, "s", Path("s.json"), configs, fail_fast=True)
+        self.assertFalse(res_ff["passed"])
+        self.assertEqual(res_ff["total"], 1)
+        self.assertEqual(res_ff["aborted_remaining"], 2)
+
+        with mock.patch(
+            "bench.modes.run_bench",
+            side_effect=[
+                bench_preflight.PreflightError("low_battery", "battery at 10%"),
+                {**ok_bench, "model_name": "B"},
+            ],
+        ):
+            res_batt = bench_modes.run_suite(adb, "s", Path("s.json"), configs, fail_fast=False)
+        self.assertFalse(res_batt["passed"])
+        self.assertEqual(res_batt["total"], 1)
+        self.assertEqual(res_batt["aborted_remaining"], 2)
+        self.assertEqual(res_batt["results"][0]["error_type"], "PreflightError")
+        self.assertEqual(res_batt["results"][0]["error"], "battery at 10%")
+        self.assertIn("Aborted remaining:** 2", bench_report.format_markdown(res_batt))
+
+        with mock.patch(
+            "bench.modes.run_bench",
+            side_effect=[
+                {**ok_bench, "model_name": "A", "passed": False},
+                {**ok_bench, "model_name": "B"},
+            ],
+        ):
+            res_ff_status = bench_modes.run_suite(adb, "s", Path("s.json"), configs, fail_fast=True)
+        self.assertEqual(res_ff_status["total"], 1)
+        self.assertEqual(res_ff_status["aborted_remaining"], 2)
+
+    def test_suite_manifest_and_cli_validation_errors(self) -> None:
+        base_cfg = bench_modes.RunConfig(mode="bench", serial="SER", model="")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            invalid_manifests = [
+                ("bad_root", ["not", "an", "object"]),
+                ("empty_runs", {"runs": []}),
+                ("unknown_default", {"defaults": {"bogus_key": 1}, "runs": [{"mode": "bench", "model": "/m"}]}),
+                ("unknown_entry", {"runs": [{"mode": "bench", "model": "/m", "typo_flag": True}]}),
+                ("both_mode_modes", {"runs": [{"mode": "bench", "modes": ["qualify"], "model": "/m"}]}),
+                ("missing_mode", {"runs": [{"model": "/m"}]}),
+                ("missing_model", {"runs": [{"mode": "bench"}]}),
+                ("bad_backend", {"runs": [{"mode": "bench", "model": "/m", "backends": ["npu"]}]}),
+                ("neg_margin", {"runs": [{"mode": "bench", "model": "/m", "mem_margin_mb": -1}]}),
+                ("drafter_no_model", {"runs": [{"mode": "bench", "model": "/m", "with_drafter": True}]}),
+            ]
+            for label, payload in invalid_manifests:
+                path = root / f"{label}.json"
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=label):
+                    bench_modes.load_suite_manifest(path, base_cfg)
+
+        bad_cli_lists = [
+            ["--serial", "SER", "--suite", "s.json", "--model", "/m"],
+            ["--serial", "SER", "--model", "/m"],
+            ["--serial", "SER", "--mode", "bench"],
+        ]
+        for argv in bad_cli_lists:
+            with self.assertRaises(SystemExit) as ctx:
+                bench_cli.main(argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
