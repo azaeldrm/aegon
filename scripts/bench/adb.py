@@ -5,6 +5,7 @@ import posixpath
 import re
 import shlex
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,8 +34,52 @@ _RESERVED_RUN_IDS = frozenset({"models", "drafters"})
 _ADB_VALUE_OPTS = frozenset({"-s", "-t", "-H", "-P", "-L", "--one-device"})
 _ADB_FLAG_OPTS = frozenset({"-a", "-d", "-e", "-l", "-n", "--version", "--help"})
 _SHA256_RE = re.compile(r"^([0-9a-fA-F]{64})(?:\s|$)")
+_PROBE_GPU_RE = re.compile(r"^\s*GPU:\s*(.+?)\s*\([^)]*Vulkan\s+([0-9]+(?:\.[0-9]+)+)\)", re.M)
+_PROBE_ARCH_RE = re.compile(r"^\s*ARCH_VER\s*=\s*(0x[0-9a-fA-F]+)(?:\s*\((v\d+)\))?", re.M)
+_PROBE_FP16_RE = re.compile(r"\bfp16=([01])\b")
+_PROBE_INT_DOT_RE = re.compile(r"\bint_dot=([01])\b")
+_PROBE_EXT_DOT_RE = re.compile(r"\bint_dot_prod=(true|false)\b", re.I)
 _CHUNK_SIZE = 1024 * 1024
 _MISSING_SENTINEL = "__AEGON_REMOTE_MISSING__"
+
+
+def emit_progress(phase: str, message: str) -> None:
+    sys.stderr.write(f"[{phase}] {message}\n")
+    sys.stderr.flush()
+
+
+def parse_aegon_probe_output(text: str) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    gpu_match = _PROBE_GPU_RE.search(text)
+    if gpu_match:
+        result["gpu_name"] = gpu_match.group(1).strip()
+        result["vulkan_api_version"] = gpu_match.group(2).strip()
+    features_line = ""
+    ext_line = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Features:"):
+            features_line = stripped
+        elif stripped.startswith("Extensions:"):
+            ext_line = stripped
+    if features_line:
+        fp16_m = _PROBE_FP16_RE.search(features_line)
+        if fp16_m:
+            result["vulkan_fp16"] = fp16_m.group(1) == "1"
+        dot_m = _PROBE_INT_DOT_RE.search(features_line)
+        if dot_m:
+            result["vulkan_dp4a"] = dot_m.group(1) == "1"
+    if "vulkan_dp4a" not in result and ext_line:
+        ext_dot_m = _PROBE_EXT_DOT_RE.search(ext_line)
+        if ext_dot_m:
+            result["vulkan_dp4a"] = ext_dot_m.group(1).lower() == "true"
+    arch_match = _PROBE_ARCH_RE.search(text)
+    if arch_match:
+        arch_hex = arch_match.group(1)
+        arch_v = arch_match.group(2)
+        result["hexagon_arch_hex"] = arch_hex
+        result["hexagon_arch_ver"] = f"{arch_hex} ({arch_v})" if arch_v else arch_hex
+    return result
 
 
 class AdbError(RuntimeError):
@@ -394,7 +439,14 @@ class AdbClient:
         text, _used_fallback = self.logcat_since_info(since_ts)
         return text
 
-    def device_snapshot(self) -> dict[str, Any]:
+    def device_snapshot(
+        self,
+        *,
+        probe_bin: str | None = None,
+        dsp_dir: str | None = None,
+        bin_dir: str | None = None,
+        tmp_dir: str | None = None,
+    ) -> dict[str, Any]:
         props_cmd = (
             "for k in ro.product.model ro.product.device ro.soc.model ro.board.platform "
             "ro.build.version.release ro.build.version.sdk ro.hardware.vulkan; do "
@@ -415,7 +467,7 @@ class AdbClient:
         df_lines = [ln.strip() for ln in (df_proc.stdout or "").splitlines() if ln.strip()]
         df_entry = df_lines[-1] if len(df_lines) >= 2 else (df_lines[0] if df_lines else "")
 
-        return {
+        snapshot: dict[str, Any] = {
             "serial": self.serial,
             "model": props.get("ro.product.model", ""),
             "device": props.get("ro.product.device", ""),
@@ -429,6 +481,24 @@ class AdbClient:
             "battery": batt_info,
             "storage_tmp": df_entry,
         }
+        if probe_bin:
+            env_parts: list[str] = []
+            if tmp_dir:
+                env_parts.append(f"TMPDIR={shlex.quote(tmp_dir)}")
+            if bin_dir:
+                env_parts.append(f"LD_LIBRARY_PATH={shlex.quote(bin_dir)}")
+            probe_cmd = [shlex.quote(probe_bin)]
+            if dsp_dir:
+                probe_cmd.append(shlex.quote(dsp_dir))
+            probe_proc = self.shell(" ".join([*env_parts, *probe_cmd]), timeout=60.0, check=False)
+            combined = "\n".join(part for part in (probe_proc.stdout or "", probe_proc.stderr or "") if part)
+            probe_info = parse_aegon_probe_output(combined)
+            if probe_info:
+                snapshot["probe"] = probe_info
+                for key in ("vulkan_api_version", "vulkan_dp4a", "vulkan_fp16", "hexagon_arch_ver"):
+                    if key in probe_info:
+                        snapshot[key] = probe_info[key]
+        return snapshot
 
     def list_stray_procs(self, run_id: str) -> list[str]:
         needle = f"{run_dir_for(run_id)}/"

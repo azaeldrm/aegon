@@ -55,9 +55,11 @@ def summarize_bench_runs(runs: Sequence[dict[str, Any]]) -> dict[str, dict[str, 
 def build_site_rows(report: dict[str, Any]) -> dict[str, Any]:
     summary = summarize_bench_runs(report.get("runs") or [])
     entry: dict[str, Any] = {"name": report.get("model_name", "")}
-    size_gb = report.get("model_size_gb")
-    if isinstance(size_gb, (int, float)) and size_gb > 0:
-        entry["size"] = f"{size_gb:.2f}"
+    size_gib = report.get("model_size_gib")
+    if not isinstance(size_gib, (int, float)) or size_gib <= 0:
+        size_gib = report.get("model_size_gb")
+    if isinstance(size_gib, (int, float)) and size_gib > 0:
+        entry["size"] = f"{size_gib:.2f}"
     has_mode = False
     for backend in ("hexagon", "vulkan"):
         stats = summary.get(f"plain:{backend}")
@@ -95,10 +97,38 @@ def _device_header_lines(report: dict[str, Any]) -> list[str]:
         ),
         f"- **Overall:** **{'PASS' if report.get('passed') else 'FAIL'}**",
     ]
+    size_gib = report.get("model_size_gib")
+    size_dec = report.get("model_size_decimal_gb")
+    if isinstance(size_gib, (int, float)) and isinstance(size_dec, (int, float)):
+        lines.append(f"- **Model size:** {size_gib:.2f} GiB ({size_dec:.2f} GB decimal)")
+    elif isinstance(size_gib, (int, float)):
+        lines.append(f"- **Model size:** {size_gib:.2f} GiB")
+    elif isinstance(size_dec, (int, float)):
+        lines.append(f"- **Model size:** {size_dec:.2f} GB decimal")
+    if dev.get("vulkan_api_version") or dev.get("hexagon_arch_ver"):
+        probe_info = dev.get("probe") or {}
+        probe_parts: list[str] = []
+        if probe_info.get("gpu_name"):
+            probe_parts.append(f"GPU `{probe_info['gpu_name']}`")
+        if dev.get("vulkan_api_version"):
+            flags: list[str] = []
+            if "vulkan_fp16" in dev:
+                flags.append(f"fp16={dev['vulkan_fp16']}")
+            if "vulkan_dp4a" in dev:
+                flags.append(f"dp4a={dev['vulkan_dp4a']}")
+            flag_text = f" ({', '.join(f'`{f}`' for f in flags)})" if flags else ""
+            probe_parts.append(f"Vulkan `{dev['vulkan_api_version']}`{flag_text}")
+        if dev.get("hexagon_arch_ver"):
+            probe_parts.append(f"Hexagon `{dev['hexagon_arch_ver']}`")
+        lines.append(f"- **Probe:** {', '.join(probe_parts)}")
     if art.get("run_dir"):
         lines.append(f"- **Scratch dir:** `{art['run_dir']}` (`TMPDIR={art.get('tmp_dir', '')}`)")
     if art.get("model_sha256"):
         lines.append(f"- **Model SHA-256:** `{art['model_sha256']}`")
+    draft_sha = art.get("draft_sha256") or {}
+    if draft_sha:
+        parts = ", ".join(f"`{k}`=`{v[:12]}...`" for k, v in sorted(draft_sha.items()))
+        lines.append(f"- **Drafter:** {parts}")
     binary_sha = art.get("binary_sha256") or {}
     if binary_sha:
         parts = ", ".join(f"`{k}`=`{v[:12]}...`" for k, v in sorted(binary_sha.items()))

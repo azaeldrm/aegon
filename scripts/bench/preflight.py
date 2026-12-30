@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .adb import AdbClient, BatteryStatus, parse_battery_dumpsys, parse_meminfo_kb
+from .adb import AdbClient, BatteryStatus, emit_progress, parse_battery_dumpsys, parse_meminfo_kb
 
 DEFAULT_MIN_BATTERY = 15
 DEFAULT_MAX_TEMP_C = 36.0
@@ -108,6 +108,10 @@ def run_preflight(
 
     steps_executed.append("battery_guard")
     batt = _read_battery(adb)
+    emit_progress(
+        "preflight",
+        f"battery={batt.level}% temp={batt.temp_c:.1f}C (min={config.min_battery}% max={config.max_temp_c:.1f}C)",
+    )
     if batt.level < config.min_battery:
         raise PreflightError(
             "low_battery",
@@ -138,6 +142,10 @@ def run_preflight(
                 "hot_start",
                 f"device stayed at {batt.temp_c:.1f} C (> {config.max_temp_c:.1f} C) after {elapsed:.1f} s",
             )
+        emit_progress(
+            "preflight",
+            f"cooling temp={batt.temp_c:.1f}C > {config.max_temp_c:.1f}C elapsed={elapsed:.0f}s",
+        )
         sleep_fn(config.thermal_poll_s)
 
     steps_executed.append("force_stop_apps")
@@ -151,6 +159,7 @@ def run_preflight(
     for pkg in stopped_packages:
         adb.shell(f"am force-stop {shlex.quote(pkg)}", check=False)
     adb.shell("am kill-all", check=False)
+    emit_progress("preflight", f"force-stop {len(stopped_packages)} packages")
 
     steps_executed.append("mem_settle")
     tolerance_kb = int(config.settle_tolerance_mib * 1024)
@@ -174,6 +183,10 @@ def run_preflight(
             f"MemAvailable failed to settle within +/-{config.settle_tolerance_mib:.1f} MiB "
             f"after {config.settle_max_tries} tries (last diff {diff_kb / 1024.0:.1f} MiB)",
         )
+    emit_progress(
+        "preflight",
+        f"mem_avail={cur_kb / 1024.0:.1f} MiB (diff={diff_kb / 1024.0:.1f} MiB, tries={tries})",
+    )
 
     low_settled_ram = False
     if config.min_avail_mib > 0 and (cur_kb / 1024.0) < config.min_avail_mib:

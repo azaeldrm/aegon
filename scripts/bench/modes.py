@@ -17,6 +17,7 @@ from typing import Any
 from .adb import (
     AdbClient,
     assert_safe_write_path,
+    emit_progress,
     run_dir_for,
     tmp_dir_for,
     validate_run_id,
@@ -40,7 +41,7 @@ from .preflight import (
     PreflightConfig,
     run_preflight,
 )
-from .staging import stage_binaries, stage_file_lan
+from .staging import push_draft_dir, stage_binaries, stage_draft_dir_lan, stage_file_lan
 
 DEFAULT_QUALIFY_PROMPT = (
     "What is the capital of France, and what river flows through it? Answer in two short sentences."
@@ -101,6 +102,7 @@ class RunConfig:
     serial: str
     model: str
     model_name: str | None = None
+    model_size_gib: float | None = None
     model_size_gb: float | None = None
     dist_dir: Path | None = None
     aegon_cli: str | None = None
@@ -128,6 +130,8 @@ class RunConfig:
     lan_port: int = 0
     limit_rate: str | None = None
     push_model: Path | None = None
+    stage_draft_lan: Path | None = None
+    push_draft: Path | None = None
     overwrite_model: bool = False
     model_sha256: str | None = None
     run_id: str | None = None
@@ -147,8 +151,12 @@ class DeviceArtifacts:
     aegon_cli: str
     model_path: str
     model_sha256: str | None
-    model_size_gb: float | None
+    model_size_bytes: int | None
+    model_size_gib: float | None
+    model_size_decimal_gb: float | None
     binary_sha256: dict[str, str]
+    draft_sha256: dict[str, str] = field(default_factory=dict)
+    aegon_probe: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -159,10 +167,16 @@ class DeviceArtifacts:
             "bin_dir": self.bin_dir,
             "dsp_dir": self.dsp_dir,
             "aegon_cli": self.aegon_cli,
+            "aegon_probe": self.aegon_probe,
             "model_path": self.model_path,
             "model_sha256": self.model_sha256,
-            "model_size_gb": round(self.model_size_gb, 2) if self.model_size_gb is not None else None,
+            "model_size_bytes": self.model_size_bytes,
+            "model_size_gib": round(self.model_size_gib, 2) if self.model_size_gib is not None else None,
+            "model_size_decimal_gb": (
+                round(self.model_size_decimal_gb, 2) if self.model_size_decimal_gb is not None else None
+            ),
             "binary_sha256": dict(self.binary_sha256),
+            "draft_sha256": dict(self.draft_sha256),
         }
 
 
@@ -176,7 +190,7 @@ def _push_text_file(adb: AdbClient, content: str, remote_path: str, *, executabl
         local_tmp.unlink(missing_ok=True)
 
 
-def _query_remote_size_gb(adb: AdbClient, remote_path: str) -> float | None:
+def _query_remote_size_bytes(adb: AdbClient, remote_path: str) -> int | None:
     q = shlex.quote(remote_path)
     proc = adb.shell(f"stat -c %s {q} 2>/dev/null || wc -c < {q} 2>/dev/null", check=False)
     if proc.returncode != 0:
@@ -185,23 +199,46 @@ def _query_remote_size_gb(adb: AdbClient, remote_path: str) -> float | None:
     if not match:
         return None
     size_bytes = int(match.group(1))
-    if size_bytes <= 0:
-        return None
-    return size_bytes / (1024.0**3)
+    return size_bytes if size_bytes > 0 else None
+
+
+def _resolve_model_sizes(
+    adb: AdbClient,
+    model_path: str,
+    model_size_gib: float | None,
+    model_size_gb: float | None,
+) -> tuple[int | None, float | None, float | None]:
+    if model_size_gib is not None and model_size_gb is not None:
+        raise ValueError("cannot pass both --model-size-gib and --model-size-gb")
+    if model_size_gib is not None and model_size_gib > 0:
+        return (None, model_size_gib, model_size_gib * (1024.0**3) / (1000.0**3))
+    if model_size_gb is not None and model_size_gb > 0:
+        return (None, model_size_gb * (1000.0**3) / (1024.0**3), model_size_gb)
+    size_bytes = _query_remote_size_bytes(adb, model_path)
+    if size_bytes is None:
+        return (None, None, None)
+    return (size_bytes, size_bytes / (1024.0**3), size_bytes / (1000.0**3))
 
 
 def _prepare_artifacts(adb: AdbClient, config: RunConfig, run_id: str) -> DeviceArtifacts:
+    if config.stage_draft_lan is not None and config.push_draft is not None:
+        raise ValueError("cannot pass both --stage-draft-lan and --push-draft")
+    if (config.stage_draft_lan is not None or config.push_draft is not None) and not config.draft_model:
+        raise ValueError("--stage-draft-lan/--push-draft requires --draft-model")
+
     rdir = run_dir_for(run_id)
     tdir = tmp_dir_for(run_id)
     ldir = f"{rdir}/logs"
     adb.shell(f"mkdir -p {shlex.quote(tdir)} {shlex.quote(ldir)}", check=True)
 
     binary_sha: dict[str, str] = {}
+    aegon_probe: str | None = None
     if config.dist_dir is not None:
         staged = stage_binaries(adb, config.dist_dir, rdir)
         bin_dir = staged.bin_dir
         dsp_dir = config.dsp_dir or staged.dsp_dir
         cli_path = staged.aegon_cli
+        aegon_probe = staged.aegon_probe
         binary_sha = staged.sha256
     else:
         cli_path = config.aegon_cli or f"{rdir}/bin/aegon-cli"
@@ -231,6 +268,7 @@ def _prepare_artifacts(adb: AdbClient, config: RunConfig, run_id: str) -> Device
         )
     elif config.push_model is not None:
         assert_safe_write_path(model_path, run_id=run_id, allow_shared_model=True)
+        emit_progress("stage", f"push {config.push_model} -> {model_path}")
         verified_model_sha = adb.push_verified(
             config.push_model,
             model_path,
@@ -241,9 +279,31 @@ def _prepare_artifacts(adb: AdbClient, config: RunConfig, run_id: str) -> Device
     if config.model_sha256:
         verified_model_sha = adb.verify_remote_sha256(model_path, config.model_sha256)
 
-    model_size_gb = config.model_size_gb
-    if model_size_gb is None or model_size_gb <= 0:
-        model_size_gb = _query_remote_size_gb(adb, model_path)
+    draft_sha: dict[str, str] = {}
+    if config.stage_draft_lan is not None and config.draft_model:
+        draft_sha = stage_draft_dir_lan(
+            adb,
+            config.stage_draft_lan,
+            config.draft_model,
+            advertise_host=config.lan_host,
+            port=config.lan_port,
+            limit_rate=config.limit_rate,
+            overwrite_existing=config.overwrite_model,
+        )
+    elif config.push_draft is not None and config.draft_model:
+        draft_sha = push_draft_dir(
+            adb,
+            config.push_draft,
+            config.draft_model,
+            overwrite_existing=config.overwrite_model,
+        )
+
+    size_bytes, size_gib, size_decimal_gb = _resolve_model_sizes(
+        adb,
+        model_path,
+        config.model_size_gib,
+        config.model_size_gb,
+    )
 
     return DeviceArtifacts(
         run_id=run_id,
@@ -255,8 +315,12 @@ def _prepare_artifacts(adb: AdbClient, config: RunConfig, run_id: str) -> Device
         aegon_cli=cli_path,
         model_path=model_path,
         model_sha256=verified_model_sha,
-        model_size_gb=model_size_gb,
+        model_size_bytes=size_bytes,
+        model_size_gib=size_gib,
+        model_size_decimal_gb=size_decimal_gb,
         binary_sha256=binary_sha,
+        draft_sha256=draft_sha,
+        aegon_probe=aegon_probe,
     )
 
 
@@ -354,14 +418,20 @@ def _backend_matches_expectation(active_backend: str | None, expectation: str) -
 def _safe_cleanup(adb: AdbClient, run_id: str) -> dict[str, Any]:
     target = run_dir_for(run_id)
     try:
-        return adb.cleanup_run_dir(run_id)
+        result = adb.cleanup_run_dir(run_id)
     except Exception as exc:
-        return {
+        result = {
             "run_dir": target,
             "removed": False,
             "stray_procs": [],
             "error": str(exc),
         }
+    emit_progress(
+        "cleanup",
+        f"run_dir={result.get('run_dir')} removed={result.get('removed')} "
+        f"stray_procs={len(result.get('stray_procs') or [])}",
+    )
+    return result
 
 
 def _cleanup_passed(cleanup: dict[str, Any]) -> bool:
@@ -383,6 +453,7 @@ def _run_qualify_invocation(
     loops: int | None = None,
     timeout: float = 600.0,
 ) -> dict[str, Any]:
+    emit_progress("run", f"qualify start label={label} backend={backend}")
     since_ts = adb.device_timestamp()
     argv = _build_aegon_argv(
         artifacts,
@@ -423,15 +494,24 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
     artifacts_dict: dict[str, Any] = {}
     device: dict[str, Any] = {}
     preflight_dict: dict[str, Any] = {}
-    model_size_gb: float | None = config.model_size_gb
+    model_size_bytes: int | None = None
+    model_size_gib: float | None = None
+    model_size_decimal_gb: float | None = None
     checks: dict[str, dict[str, Any]] = {}
 
     with _sigterm_guard():
         try:
             artifacts = _prepare_artifacts(adb, config, run_id)
             artifacts_dict = artifacts.to_dict()
-            model_size_gb = artifacts.model_size_gb
-            device = adb.device_snapshot()
+            model_size_bytes = artifacts.model_size_bytes
+            model_size_gib = artifacts.model_size_gib
+            model_size_decimal_gb = artifacts.model_size_decimal_gb
+            device = adb.device_snapshot(
+                probe_bin=artifacts.aegon_probe,
+                dsp_dir=artifacts.dsp_dir,
+                bin_dir=artifacts.bin_dir,
+                tmp_dir=artifacts.tmp_dir,
+            )
 
             preflight_cfg = PreflightConfig(
                 min_battery=config.min_battery,
@@ -498,6 +578,11 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                     "logcat_fallback": hex_res["logcat_fallback"],
                     "detail": hex_err.strip()[:300],
                 }
+            emit_progress(
+                "run",
+                f"qualify hexagon_arch_gate {'PASS' if checks['hexagon_arch_gate']['passed'] else 'FAIL'} "
+                f"({checks['hexagon_arch_gate']['status']})",
+            )
 
             auto_env = {k: v for k, v in base_env.items() if k != "AEGON_MEM_MARGIN_MB"}
             auto_res = _run_qualify_invocation(
@@ -528,6 +613,10 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                 "logcat_fallback": auto_res["logcat_fallback"],
                 "detail": auto_res["stderr"].strip()[:300] if not auto_ok else "",
             }
+            emit_progress(
+                "run",
+                f"qualify auto_backend_margin {'PASS' if auto_ok else 'FAIL'} (backend={auto_backend})",
+            )
 
             cpu_res = _run_qualify_invocation(
                 adb,
@@ -587,6 +676,10 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                 parity_entry["cpu_snippet"] = cpu_out[start : mismatch_idx + 40]
                 parity_entry["vulkan_snippet"] = vk_out[start : mismatch_idx + 40]
             checks["greedy_cpu_vulkan_parity"] = parity_entry
+            emit_progress(
+                "run",
+                f"qualify greedy_cpu_vulkan_parity {'PASS' if parity_ok else 'FAIL'} ({parity_entry['status']})",
+            )
 
             if config.with_drafter and config.draft_model:
                 draft_env = {k: v for k, v in config.extra_env.items() if k != "AEGON_SPECULATIVE"}
@@ -657,6 +750,10 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                     draft_entry["baseline_snippet"] = baseline_out[start : dm_idx + 40]
                     draft_entry["drafter_snippet"] = draft_out[start : dm_idx + 40]
                 checks["drafter_lossless_parity"] = draft_entry
+                emit_progress(
+                    "run",
+                    f"qualify drafter_lossless_parity {'PASS' if draft_ok else 'FAIL'} ({draft_entry['status']})",
+                )
         finally:
             cleanup = _safe_cleanup(adb, run_id)
 
@@ -665,7 +762,9 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
         "mode": "qualify",
         "model_name": config.model_name or posixpath.basename(config.model),
         "model_path": config.model,
-        "model_size_gb": round(model_size_gb, 2) if model_size_gb is not None else None,
+        "model_size_bytes": model_size_bytes,
+        "model_size_gib": round(model_size_gib, 2) if model_size_gib is not None else None,
+        "model_size_decimal_gb": round(model_size_decimal_gb, 2) if model_size_decimal_gb is not None else None,
         "passed": passed,
         "device": device,
         "preflight": preflight_dict,
@@ -720,6 +819,7 @@ def _execute_bench_case(
     )
     cmd_str = _quote_cmd(argv, raw_shell_args={2})
     label = f"{spec_mode}_{backend}_r{repeat}"
+    emit_progress("run", f"start label={label} backend={backend} spec_mode={spec_mode} repeat={repeat}")
     out_log = f"{artifacts.logs_dir}/{label}.out"
     err_log = f"{artifacts.logs_dir}/{label}.err"
     csv_log = f"{artifacts.logs_dir}/{label}.mem.csv"
@@ -766,6 +866,11 @@ def _execute_bench_case(
         malformed_samples=malformed_rows,
         expected_backend=backend,
     )
+    status_str = "VALID" if valid else f"INVALID({','.join(invalid_reasons)})"
+    emit_progress(
+        "run",
+        f"done label={label} backend={backend} spec_mode={spec_mode} repeat={repeat} result={status_str}",
+    )
 
     return {
         "label": label,
@@ -801,15 +906,24 @@ def run_bench(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
     cleanup: dict[str, Any] = {"run_dir": run_dir_for(run_id), "removed": False, "stray_procs": []}
     artifacts_dict: dict[str, Any] = {}
     device: dict[str, Any] = {}
-    model_size_gb: float | None = config.model_size_gb
+    model_size_bytes: int | None = None
+    model_size_gib: float | None = None
+    model_size_decimal_gb: float | None = None
     runs: list[dict[str, Any]] = []
 
     with _sigterm_guard():
         try:
             artifacts = _prepare_artifacts(adb, config, run_id)
             artifacts_dict = artifacts.to_dict()
-            model_size_gb = artifacts.model_size_gb
-            device = adb.device_snapshot()
+            model_size_bytes = artifacts.model_size_bytes
+            model_size_gib = artifacts.model_size_gib
+            model_size_decimal_gb = artifacts.model_size_decimal_gb
+            device = adb.device_snapshot(
+                probe_bin=artifacts.aegon_probe,
+                dsp_dir=artifacts.dsp_dir,
+                bin_dir=artifacts.bin_dir,
+                tmp_dir=artifacts.tmp_dir,
+            )
 
             prompt_text = (
                 config.prompt_file.read_text(encoding="utf-8") if config.prompt_file is not None else load_prompt_512()
@@ -850,7 +964,9 @@ def run_bench(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
         "mode": "bench",
         "model_name": config.model_name or posixpath.basename(config.model),
         "model_path": config.model,
-        "model_size_gb": round(model_size_gb, 2) if model_size_gb is not None else None,
+        "model_size_bytes": model_size_bytes,
+        "model_size_gib": round(model_size_gib, 2) if model_size_gib is not None else None,
+        "model_size_decimal_gb": round(model_size_decimal_gb, 2) if model_size_decimal_gb is not None else None,
         "max_ctx": config.max_ctx,
         "max_tokens": config.max_tokens,
         "repeats": config.repeats,

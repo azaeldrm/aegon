@@ -20,6 +20,7 @@ from .adb import (
     Sha256MismatchError,
     UnsafePathError,
     assert_safe_write_path,
+    emit_progress,
 )
 
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
@@ -241,10 +242,13 @@ def stage_file_lan(
     overwrite_existing: bool = True,
 ) -> str:
     target = assert_safe_write_path(remote_path, allow_shared_model=True)
-    local = Path(local_path)
+    local = Path(local_path).resolve()
+    if not local.is_file():
+        raise FileNotFoundError(f"local file not found: {local_path}")
     expected = adb.sha256_local(local)
     existing = adb.sha256_remote(target)
     if existing == expected:
+        emit_progress("stage", f"cached {target} ({expected[:12]})")
         return expected
     if existing is not None and not overwrite_existing and target.startswith(f"{SHARED_MODELS_PREFIX}/"):
         raise UnsafePathError(
@@ -257,6 +261,7 @@ def stage_file_lan(
     parent = posixpath.dirname(target)
     if parent:
         adb.shell(f"mkdir -p {shlex.quote(parent)}", check=True)
+    emit_progress("stage", f"lan {local.name} -> {target}")
     part_path = f"{target}.aegon.part.{expected[:12]}"
     host = advertise_host or detect_lan_ip()
     token = secrets.token_urlsafe(16)
@@ -283,6 +288,85 @@ def stage_file_lan(
         adb.shell(f"rm -f -- {shlex.quote(part_path)}", check=False)
         raise
     adb.shell(f"mv -f -- {shlex.quote(part_path)} {shlex.quote(target)}", check=True)
+    emit_progress("stage", f"verified {target} ({verified[:12]})")
+    return verified
+
+
+def collect_draft_dir_files(local_dir: Path) -> list[tuple[str, Path]]:
+    root = Path(local_dir).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"draft directory not found: {local_dir}")
+    config_path = (root / "config.json").resolve()
+    if not config_path.is_file():
+        raise FileNotFoundError(f"draft directory missing config.json: {local_dir}")
+    safetensors: list[tuple[str, Path]] = []
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if entry.name.endswith(".safetensors"):
+            resolved = entry.resolve()
+            if resolved.is_file():
+                safetensors.append((entry.name, resolved))
+    if not safetensors:
+        raise FileNotFoundError(f"draft directory missing *.safetensors files: {local_dir}")
+    return [("config.json", config_path), *safetensors]
+
+
+def stage_draft_dir_lan(
+    adb: AdbClient,
+    local_dir: Path,
+    remote_dir: str,
+    *,
+    bind_host: str = "0.0.0.0",
+    advertise_host: str | None = None,
+    port: int = 0,
+    limit_rate: str | None = None,
+    timeout: float = 1800.0,
+    overwrite_existing: bool = False,
+) -> dict[str, str]:
+    base = remote_dir.rstrip("/")
+    if not base:
+        raise UnsafePathError("draft remote_dir must be non-empty")
+    files = collect_draft_dir_files(local_dir)
+    for name, _ in files:
+        assert_safe_write_path(f"{base}/{name}", allow_shared_model=True)
+    emit_progress("stage", f"draft lan {local_dir} -> {base} ({len(files)} files)")
+    verified: dict[str, str] = {}
+    for name, file_path in files:
+        verified[name] = stage_file_lan(
+            adb,
+            file_path,
+            f"{base}/{name}",
+            bind_host=bind_host,
+            advertise_host=advertise_host,
+            port=port,
+            limit_rate=limit_rate,
+            timeout=timeout,
+            overwrite_existing=overwrite_existing,
+        )
+    return verified
+
+
+def push_draft_dir(
+    adb: AdbClient,
+    local_dir: Path,
+    remote_dir: str,
+    *,
+    overwrite_existing: bool = False,
+) -> dict[str, str]:
+    base = remote_dir.rstrip("/")
+    if not base:
+        raise UnsafePathError("draft remote_dir must be non-empty")
+    files = collect_draft_dir_files(local_dir)
+    for name, _ in files:
+        assert_safe_write_path(f"{base}/{name}", allow_shared_model=True)
+    emit_progress("stage", f"draft push {local_dir} -> {base} ({len(files)} files)")
+    verified: dict[str, str] = {}
+    for name, file_path in files:
+        verified[name] = adb.push_verified(
+            file_path,
+            f"{base}/{name}",
+            allow_shared_model=True,
+            overwrite_existing=overwrite_existing,
+        )
     return verified
 
 
@@ -294,6 +378,7 @@ class StagedBinaries:
     libaegon: str
     dsp_skel: str
     sha256: dict[str, str]
+    aegon_probe: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -302,8 +387,16 @@ class StagedBinaries:
             "aegon_cli": self.aegon_cli,
             "libaegon": self.libaegon,
             "dsp_skel": self.dsp_skel,
+            "aegon_probe": self.aegon_probe,
             "sha256": dict(self.sha256),
         }
+
+
+def _find_optional(candidates: tuple[Path, ...]) -> Path | None:
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _find_first_existing(candidates: tuple[Path, ...], label: str) -> Path:
@@ -328,6 +421,7 @@ def stage_binaries(adb: AdbClient, dist_dir: Path, run_dir: str) -> StagedBinari
         (dist / "dsp" / "libaegon_dsp_skel.so", dist / "libaegon_dsp_skel.so"),
         "libaegon_dsp_skel.so",
     )
+    local_probe = _find_optional((dist / "aegon-probe", dist / "bin" / "aegon-probe"))
 
     bin_dir = f"{run_dir}/bin"
     dsp_dir = f"{run_dir}/dsp"
@@ -335,9 +429,21 @@ def stage_binaries(adb: AdbClient, dist_dir: Path, run_dir: str) -> StagedBinari
     remote_lib = f"{bin_dir}/libaegon.so"
     remote_skel = f"{dsp_dir}/libaegon_dsp_skel.so"
 
+    emit_progress("stage", f"binaries {dist} -> {run_dir}")
     cli_sha = adb.push_verified(local_cli, remote_cli, executable=True)
     lib_sha = adb.push_verified(local_lib, remote_lib, executable=False)
     skel_sha = adb.push_verified(local_skel, remote_skel, executable=False)
+    sha_map = {
+        "aegon-cli": cli_sha,
+        "libaegon.so": lib_sha,
+        "libaegon_dsp_skel.so": skel_sha,
+    }
+    remote_probe: str | None = None
+    if local_probe is not None:
+        remote_probe = f"{bin_dir}/aegon-probe"
+        emit_progress("stage", f"probe {local_probe.name} -> {remote_probe}")
+        probe_sha = adb.push_verified(local_probe, remote_probe, executable=True)
+        sha_map["aegon-probe"] = probe_sha
 
     return StagedBinaries(
         bin_dir=bin_dir,
@@ -345,9 +451,6 @@ def stage_binaries(adb: AdbClient, dist_dir: Path, run_dir: str) -> StagedBinari
         aegon_cli=remote_cli,
         libaegon=remote_lib,
         dsp_skel=remote_skel,
-        sha256={
-            "aegon-cli": cli_sha,
-            "libaegon.so": lib_sha,
-            "libaegon_dsp_skel.so": skel_sha,
-        },
+        sha256=sha_map,
+        aegon_probe=remote_probe,
     )

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import shlex
 import subprocess
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -64,6 +67,18 @@ QWEN4_OUT_SAMPLE = "\n".join(
 )
 
 PARIS_ANSWER = "The capital of France is Paris. The Seine River flows through Paris."
+
+FLIP4_PROBE_SAMPLE = "\n".join(
+    [
+        "=== AEGON HEXAGON CDSP PROBE ===",
+        "  ARCH_VER                 = 0x1008c69 (v69)",
+        "FAIL: Could not open unsigned CDSP module!",
+        "=== AEGON VULKAN COMPUTE PROBE ===",
+        "  GPU: Adreno (TM) 730 (vendor=0x5143, device=0x7030002, Vulkan 1.1.128)",
+        "  Extensions: float16_int8=true 8bit_storage=true 16bit_storage=true int_dot_prod=false coop_matrix=false",
+        "  Features: fp16=1 int8=1 buf8=1 buf16=1 int_dot=0 coop_mat=0",
+    ]
+)
 
 
 def _completed(args: list[str], rc: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -775,7 +790,9 @@ class TestQualifyAndBenchModes(unittest.TestCase):
             report = bench_modes.run_bench(adb, cfg)
 
         self.assertTrue(report["passed"])
-        self.assertEqual(report["model_size_gb"], 2.0)
+        self.assertEqual(report["model_size_bytes"], 2147483648)
+        self.assertEqual(report["model_size_gib"], 2.0)
+        self.assertEqual(report["model_size_decimal_gb"], 2.15)
         self.assertEqual([r["spec_mode"] for r in report["runs"]], ["plain", "drafter"])
         measure_cmds = [c[-1] for c in runner.commands if "measure.sh" in c[-1] and " -- " in c[-1]]
         self.assertEqual(len(measure_cmds), 2)
@@ -1060,6 +1077,340 @@ class TestStagingAndRangeServer(unittest.TestCase):
             self.assertFalse(data["passed"])
             self.assertEqual(data["error_type"], "PreflightError")
             self.assertIn("ERROR", out_md.read_text(encoding="utf-8"))
+
+    def test_stage_file_lan_resolves_symlink_and_blocks_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as real_tmp, tempfile.TemporaryDirectory() as link_tmp:
+            real_dir = Path(real_tmp)
+            link_dir = Path(link_tmp)
+            payload = b"0123456789ABCDEF" * 8
+            target_file = real_dir / "target.aegon"
+            target_file.write_bytes(payload)
+            (real_dir / "sibling.aegon").write_bytes(b"NOPE")
+            link_file = link_dir / "link.aegon"
+            link_file.symlink_to(target_file)
+            real_sha = hashlib.sha256(payload).hexdigest()
+            remote = "/data/local/tmp/aegon/models/link.aegon"
+            fetched: dict[str, bytes] = {}
+            sibling_status: list[int] = []
+            sha_calls = {"n": 0}
+
+            def loopback_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+                s = cmd[-1]
+                if "sha256sum" in s:
+                    sha_calls["n"] += 1
+                    if sha_calls["n"] == 1:
+                        return _completed(cmd, stdout="__AEGON_REMOTE_MISSING__\n")
+                    self.assertEqual(hashlib.sha256(fetched["full"]).hexdigest(), real_sha)
+                    return _completed(cmd, stdout=f"{real_sha}  {remote}.aegon.part.{real_sha[:12]}\n")
+                if s.startswith("curl "):
+                    url = shlex.split(s)[-1]
+                    with urllib.request.urlopen(url) as resp:
+                        self.assertEqual(resp.status, 200)
+                        fetched["full"] = resp.read()
+                    range_req = urllib.request.Request(url, headers={"Range": "bytes=0-15"})
+                    with urllib.request.urlopen(range_req) as resp:
+                        self.assertEqual(resp.status, 206)
+                        fetched["range"] = resp.read()
+                    sibling_url = f"{url.rsplit('/', 1)[0]}/sibling.aegon"
+                    with self.assertRaises(urllib.error.HTTPError) as err_ctx:
+                        urllib.request.urlopen(sibling_url)
+                    sibling_status.append(err_ctx.exception.code)
+                return _completed(cmd)
+
+            adb = bench_adb.AdbClient("SER", runner=loopback_runner)
+            got = bench_staging.stage_file_lan(
+                adb,
+                link_file,
+                remote,
+                bind_host="127.0.0.1",
+                advertise_host="127.0.0.1",
+            )
+            self.assertEqual(got, real_sha)
+            self.assertEqual(fetched["full"], payload)
+            self.assertEqual(fetched["range"], payload[:16])
+            self.assertEqual(sibling_status, [404])
+
+            broken_link = link_dir / "broken.aegon"
+            broken_link.symlink_to(real_dir / "does-not-exist.aegon")
+            with self.assertRaises(FileNotFoundError):
+                bench_staging.stage_file_lan(adb, broken_link, remote, bind_host="127.0.0.1")
+
+    def test_draft_dir_stage_lan_push_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as real_tmp, tempfile.TemporaryDirectory() as link_tmp:
+            real_draft = Path(real_tmp) / "draft_real"
+            real_draft.mkdir()
+            cfg_bytes = b'{"model_type":"dspark"}'
+            st_bytes = b"SAFETENSORS_PAYLOAD"
+            cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
+            st_sha = hashlib.sha256(st_bytes).hexdigest()
+            (real_draft / "config.json").write_bytes(cfg_bytes)
+            real_st = Path(real_tmp) / "external_mtp.safetensors"
+            real_st.write_bytes(st_bytes)
+            (real_draft / "mtp.safetensors").symlink_to(real_st)
+
+            draft_link = Path(link_tmp) / "draft_link"
+            draft_link.symlink_to(real_draft)
+            remote_dir = "/data/local/tmp/aegon/models/drafters/lfm3"
+
+            downloaded: dict[str, bytes] = {}
+            sha_by_remote: dict[str, str] = {}
+
+            def lan_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+                s = cmd[-1]
+                if "sha256sum" in s:
+                    target = s.split("sha256sum ", 1)[1].split(";", 1)[0].strip().strip("'")
+                    if target in sha_by_remote:
+                        return _completed(cmd, stdout=f"{sha_by_remote[target]}  {target}\n")
+                    return _completed(cmd, stdout="__AEGON_REMOTE_MISSING__\n")
+                if s.startswith("curl "):
+                    tokens = shlex.split(s)
+                    part_path = tokens[tokens.index("-o") + 1]
+                    url = tokens[-1]
+                    with urllib.request.urlopen(url) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = resp.read()
+                    dest_name = part_path.rsplit("/", 1)[-1].split(".aegon.part.", 1)[0]
+                    downloaded[dest_name] = body
+                    sha_by_remote[part_path] = hashlib.sha256(body).hexdigest()
+                return _completed(cmd)
+
+            adb_lan = bench_adb.AdbClient("SER", runner=lan_runner)
+            got_lan = bench_staging.stage_draft_dir_lan(
+                adb_lan,
+                draft_link,
+                remote_dir,
+                bind_host="127.0.0.1",
+                advertise_host="127.0.0.1",
+            )
+            self.assertEqual(got_lan, {"config.json": cfg_sha, "mtp.safetensors": st_sha})
+            self.assertEqual(downloaded, {"config.json": cfg_bytes, "mtp.safetensors": st_bytes})
+
+            pushed: dict[str, str] = {}
+
+            def push_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+                if len(cmd) >= 5 and cmd[3] == "push":
+                    pushed[cmd[5]] = hashlib.sha256(Path(cmd[4]).read_bytes()).hexdigest()
+                    return _completed(cmd)
+                s = cmd[-1]
+                if "sha256sum" in s:
+                    target = s.split("sha256sum ", 1)[1].split(";", 1)[0].strip().strip("'")
+                    if target in pushed:
+                        return _completed(cmd, stdout=f"{pushed[target]}  {target}\n")
+                    return _completed(cmd, stdout="__AEGON_REMOTE_MISSING__\n")
+                return _completed(cmd)
+
+            adb_push = bench_adb.AdbClient("SER", runner=push_runner)
+            got_push = bench_staging.push_draft_dir(adb_push, draft_link, remote_dir)
+            self.assertEqual(got_push, {"config.json": cfg_sha, "mtp.safetensors": st_sha})
+            self.assertIn(f"{remote_dir}/config.json", pushed)
+            self.assertIn(f"{remote_dir}/mtp.safetensors", pushed)
+
+            no_cfg = Path(real_tmp) / "no_cfg"
+            no_cfg.mkdir()
+            (no_cfg / "mtp.safetensors").write_bytes(st_bytes)
+            with self.assertRaises(FileNotFoundError):
+                bench_staging.collect_draft_dir_files(no_cfg)
+
+            no_st = Path(real_tmp) / "no_st"
+            no_st.mkdir()
+            (no_st / "config.json").write_bytes(cfg_bytes)
+            with self.assertRaises(FileNotFoundError):
+                bench_staging.collect_draft_dir_files(no_st)
+
+        bad_draft_cli = [
+            ["--mode", "bench", "--serial", "SER", "--model", "/m", "--stage-draft-lan", "/tmp/d"],
+            ["--mode", "bench", "--serial", "SER", "--model", "/m", "--push-draft", "/tmp/d"],
+            [
+                "--mode",
+                "bench",
+                "--serial",
+                "SER",
+                "--model",
+                "/m",
+                "--draft-model",
+                "/data/local/tmp/aegon/models/drafters/d",
+                "--stage-draft-lan",
+                "/tmp/d1",
+                "--push-draft",
+                "/tmp/d2",
+            ],
+        ]
+        for argv in bad_draft_cli:
+            with self.assertRaises(SystemExit) as ctx:
+                bench_cli.main(argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_progress_lines_go_only_to_stderr_and_stdout_is_markdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            (dist / "aegon-cli").write_bytes(b"cli")
+            (dist / "libaegon.so").write_bytes(b"lib")
+            (dist / "libaegon_dsp_skel.so").write_bytes(b"skel")
+            (dist / "aegon-probe").write_bytes(b"probe")
+
+            runner = _ScriptedPhoneRunner(model_size_bytes=979_953_792)
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                mock.patch("bench.cli.AdbClient", return_value=bench_adb.AdbClient("SER", runner=runner)),
+                mock.patch("bench.preflight.time.sleep", return_value=None),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = bench_cli.main(
+                    [
+                        "--mode",
+                        "bench",
+                        "--serial",
+                        "SER",
+                        "--model",
+                        "/data/local/tmp/aegon/models/lfm3.aegon",
+                        "--model-name",
+                        "LFM3-1.7B",
+                        "--dist-dir",
+                        str(dist),
+                        "--backends",
+                        "vulkan",
+                        "--run-id",
+                        "progress-test",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            stdout_text = out_buf.getvalue()
+            stderr_text = err_buf.getvalue()
+            for tag in ("[stage]", "[preflight]", "[run]", "[cleanup]"):
+                self.assertIn(tag, stderr_text)
+                self.assertNotIn(tag, stdout_text)
+            self.assertTrue(stdout_text.startswith("# Phone Bench Report:"))
+
+    def test_model_size_gib_vs_decimal_gb_and_cli_validation(self) -> None:
+        runner = _ScriptedPhoneRunner(model_size_bytes=979_953_792)
+        adb = bench_adb.AdbClient("SER", runner=runner)
+        cfg = bench_modes.RunConfig(
+            mode="bench",
+            serial="SER",
+            model="/data/local/tmp/aegon/models/lfm3.aegon",
+            model_name="LFM3-1.7B",
+            backends=("vulkan",),
+            run_id="size-unit-test",
+        )
+        with mock.patch("bench.preflight.time.sleep", return_value=None):
+            report = bench_modes.run_bench(adb, cfg)
+
+        self.assertEqual(report["model_size_bytes"], 979_953_792)
+        self.assertEqual(report["model_size_gib"], 0.91)
+        self.assertEqual(report["model_size_decimal_gb"], 0.98)
+        self.assertEqual(report["artifacts"]["model_size_bytes"], 979_953_792)
+        self.assertEqual(report["artifacts"]["model_size_gib"], 0.91)
+        self.assertEqual(report["artifacts"]["model_size_decimal_gb"], 0.98)
+        md = bench_report.format_markdown(report)
+        self.assertIn("- **Model size:** 0.91 GiB (0.98 GB decimal)", md)
+        site = bench_report.build_site_rows(report)
+        self.assertEqual(site["models"][0]["size"], "0.91")
+
+        legacy_site = bench_report.build_site_rows(
+            {"model_name": "Legacy", "model_size_gb": 1.25, "runs": report["runs"]}
+        )
+        self.assertEqual(legacy_site["models"][0]["size"], "1.25")
+
+        with self.assertRaises(SystemExit) as ctx:
+            bench_cli.main(
+                [
+                    "--mode",
+                    "bench",
+                    "--serial",
+                    "SER",
+                    "--model",
+                    "/m",
+                    "--model-size-gib",
+                    "1.0",
+                    "--model-size-gb",
+                    "1.0",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_aegon_probe_parse_optional_staging_and_snapshot_header(self) -> None:
+        parsed = bench_adb.parse_aegon_probe_output(FLIP4_PROBE_SAMPLE)
+        self.assertEqual(
+            parsed,
+            {
+                "gpu_name": "Adreno (TM) 730",
+                "vulkan_api_version": "1.1.128",
+                "vulkan_fp16": True,
+                "vulkan_dp4a": False,
+                "hexagon_arch_hex": "0x1008c69",
+                "hexagon_arch_ver": "0x1008c69 (v69)",
+            },
+        )
+        fallback_parsed = bench_adb.parse_aegon_probe_output(
+            "  ARCH_VER = 0x1008c75\n  Extensions: int_dot_prod=true\n"
+        )
+        self.assertEqual(fallback_parsed["vulkan_dp4a"], True)
+        self.assertEqual(fallback_parsed["hexagon_arch_ver"], "0x1008c75")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            (dist / "aegon-cli").write_bytes(b"cli")
+            (dist / "libaegon.so").write_bytes(b"lib")
+            (dist / "libaegon_dsp_skel.so").write_bytes(b"skel")
+
+            adb_no_probe = bench_adb.AdbClient("SER", runner=_ScriptedPhoneRunner())
+            staged_no_probe = bench_staging.stage_binaries(adb_no_probe, dist, "/data/local/tmp/aegon/r1")
+            self.assertIsNone(staged_no_probe.aegon_probe)
+            self.assertNotIn("aegon-probe", staged_no_probe.sha256)
+
+            (dist / "aegon-probe").write_bytes(b"probe")
+            adb_with_probe = bench_adb.AdbClient("SER", runner=_ScriptedPhoneRunner())
+            staged_with_probe = bench_staging.stage_binaries(adb_with_probe, dist, "/data/local/tmp/aegon/r2")
+            self.assertEqual(staged_with_probe.aegon_probe, "/data/local/tmp/aegon/r2/bin/aegon-probe")
+            self.assertIn("aegon-probe", staged_with_probe.sha256)
+
+        probe_cmds: list[str] = []
+
+        def probe_runner(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            s = cmd[-1]
+            if "aegon-probe" in s:
+                probe_cmds.append(s)
+                return _completed(cmd, rc=1, stdout=FLIP4_PROBE_SAMPLE)
+            if s.startswith("for k in ro.product.model"):
+                return _completed(cmd, stdout="ro.product.model=SM-F721U1\nro.soc.model=SM8475\n")
+            if s == "cat /proc/meminfo":
+                return _completed(cmd, stdout=_meminfo_text(5000000))
+            if s == "dumpsys battery":
+                return _completed(cmd, stdout=_battery_text(level=45, temp_tenths=290))
+            if s.startswith("df -h "):
+                return _completed(cmd, stdout="/dev/block 100G 4G 96G 4% /data\n")
+            return _completed(cmd)
+
+        adb_probe = bench_adb.AdbClient("SER", runner=probe_runner)
+        snap = adb_probe.device_snapshot(
+            probe_bin="/data/local/tmp/aegon/r2/bin/aegon-probe",
+            dsp_dir="/data/local/tmp/aegon/r2/dsp",
+            bin_dir="/data/local/tmp/aegon/r2/bin",
+            tmp_dir="/data/local/tmp/aegon/r2/tmp",
+        )
+        self.assertEqual(len(probe_cmds), 1)
+        self.assertIn("TMPDIR=/data/local/tmp/aegon/r2/tmp", probe_cmds[0])
+        self.assertIn("LD_LIBRARY_PATH=/data/local/tmp/aegon/r2/bin", probe_cmds[0])
+        self.assertEqual(snap["vulkan_api_version"], "1.1.128")
+        self.assertEqual(snap["vulkan_dp4a"], False)
+        self.assertEqual(snap["vulkan_fp16"], True)
+        self.assertEqual(snap["hexagon_arch_ver"], "0x1008c69 (v69)")
+        md = bench_report.format_markdown(
+            {
+                "mode": "qualify",
+                "model_name": "LFM3-1.7B",
+                "model_path": "/m.aegon",
+                "passed": True,
+                "device": snap,
+                "checks": {},
+            }
+        )
+        self.assertIn(
+            "- **Probe:** GPU `Adreno (TM) 730`, Vulkan `1.1.128` (`fp16=True`, `dp4a=False`), Hexagon `0x1008c69 (v69)`",
+            md,
+        )
 
 
 if __name__ == "__main__":

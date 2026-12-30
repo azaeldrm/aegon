@@ -36,6 +36,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--serial", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--model-name", default=None)
+    parser.add_argument("--model-size-gib", type=float, default=None)
     parser.add_argument("--model-size-gb", type=float, default=None)
     parser.add_argument("--dist-dir", type=Path, default=None)
     parser.add_argument("--aegon-cli", default=None)
@@ -67,6 +68,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lan-port", type=int, default=0)
     parser.add_argument("--limit-rate", default=None)
     parser.add_argument("--push-model", type=Path, default=None)
+    parser.add_argument("--stage-draft-lan", type=Path, default=None)
+    parser.add_argument("--push-draft", type=Path, default=None)
     parser.add_argument("--overwrite-model", action="store_true")
     parser.add_argument("--model-sha256", default=None)
     parser.add_argument("--run-id", default=None)
@@ -97,8 +100,16 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         parser.error("--max-swap-mib must be >= 0")
     if args.min_avail_mib < 0:
         parser.error("--min-avail-mib must be >= 0")
+    if args.model_size_gib is not None and args.model_size_gib <= 0:
+        parser.error("--model-size-gib must be > 0")
     if args.model_size_gb is not None and args.model_size_gb <= 0:
         parser.error("--model-size-gb must be > 0")
+    if args.model_size_gib is not None and args.model_size_gb is not None:
+        parser.error("cannot pass both --model-size-gib and --model-size-gb")
+    if args.stage_draft_lan is not None and args.push_draft is not None:
+        parser.error("cannot pass both --stage-draft-lan and --push-draft")
+    if (args.stage_draft_lan is not None or args.push_draft is not None) and not args.draft_model:
+        parser.error("--stage-draft-lan/--push-draft requires --draft-model")
     if args.loops is not None and args.loops < 1:
         parser.error("--loops must be >= 1")
 
@@ -138,6 +149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         serial=args.serial,
         model=args.model,
         model_name=args.model_name,
+        model_size_gib=args.model_size_gib,
         model_size_gb=args.model_size_gb,
         dist_dir=args.dist_dir,
         aegon_cli=args.aegon_cli,
@@ -165,6 +177,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         lan_port=args.lan_port,
         limit_rate=args.limit_rate,
         push_model=args.push_model,
+        stage_draft_lan=args.stage_draft_lan,
+        push_draft=args.push_draft,
         overwrite_model=args.overwrite_model,
         model_sha256=args.model_sha256,
         run_id=args.run_id,
