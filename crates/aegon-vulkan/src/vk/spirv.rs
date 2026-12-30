@@ -14,6 +14,7 @@ pub(super) const SPV_QUANT_ACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), 
 pub(super) const SPV_FWHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_fwht.spv"));
 pub(super) const SPV_FITQ_FWHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_fitq_fwht.spv"));
 pub(super) const SPV_FITQ_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_fitq_gemm.spv"));
+pub(super) const SPV_FITQ_DENSE_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_fitq_dense_gemm.spv"));
 pub(super) const SPV_QUANT_ACT_HAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_quant_act_had.spv"));
 pub(super) const SPV_Q2K_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2k_gemv.spv"));
 pub(super) const SPV_Q4K_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4k_gemv.spv"));

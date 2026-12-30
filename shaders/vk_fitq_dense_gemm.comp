@@ -1,0 +1,303 @@
+#version 450
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ESlab { uint eslab[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { float x_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint streams_word_off;
+    uint srow_word_off;
+    uint code_id;
+    uint unit_bits;
+    uint x_f32_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+    uint x_row_stride;
+} pc;
+
+const uint K0[4] = uint[4](0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u);
+const uint K1[4] = uint[4](0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u);
+
+const uint V_TAB[15]   = uint[15](16u, 16u, 8u, 8u, 8u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u);
+const uint L_TAB[15]   = uint[15](32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 24u, 32u, 32u, 32u, 24u, 32u);
+const uint KSC_TAB[15] = uint[15](8u, 12u, 8u, 10u, 12u, 7u, 8u, 10u, 8u, 6u, 8u, 10u, 8u, 6u, 8u);
+const uint FB_TAB[15]  = uint[15](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 2u, 2u, 2u, 3u, 4u, 4u);
+const uint SC_TAB[15]  = uint[15](1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 4u, 3u, 3u);
+const uint DEL_TAB[15] = uint[15](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 8u, 4u, 4u, 4u, 7u, 4u, 4u);
+const uint W_TAB[15]   = uint[15](4u, 6u, 8u, 10u, 12u, 14u, 16u, 20u, 24u, 28u, 32u, 36u, 40u, 44u, 48u);
+const uint FAM_TAB[15] = uint[15](0u, 1u, 2u, 3u, 3u, 3u, 4u, 4u, 3u, 3u, 4u, 4u, 4u, 4u, 5u);
+const float CTR_TAB[15] = float[15](
+    1.5, 1.0, 7.5, 15.0, 15.0, 15.0, 22.5, 22.5,
+    19.0, 21.0, 28.5, 28.5, 114.5, 97.5, 120.0
+);
+
+shared uint s_w[48][32];
+shared float s_x[8][16];
+
+uint read_fine_s(uint lane, uint wc, uint t, uint f_bits) {
+    if (f_bits == 0u) return 0u;
+    if (f_bits == 1u) {
+        uint u = s_w[wc + (t >> 3u)][lane];
+        return (u >> (t & 7u)) & 0x01010101u;
+    }
+    if (f_bits == 2u) {
+        uint u = s_w[wc + (t >> 2u)][lane];
+        return (u >> (2u * (t & 3u))) & 0x03030303u;
+    }
+    if (f_bits == 3u) {
+        uint g = t >> 3u;
+        uint s = t & 7u;
+        uint pb = wc + 3u * g;
+        uint u0 = s_w[pb][lane];
+        uint u1 = s_w[pb + 1u][lane];
+        uint u2 = s_w[pb + 2u][lane];
+        if (s == 0u) return u0 & 0x07070707u;
+        if (s == 1u) return (u0 >> 3u) & 0x07070707u;
+        if (s == 2u) return u1 & 0x07070707u;
+        if (s == 3u) return (u1 >> 3u) & 0x07070707u;
+        if (s == 4u) return u2 & 0x07070707u;
+        if (s == 5u) return (u2 >> 3u) & 0x07070707u;
+        if (s == 6u) return ((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u);
+        return ((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u);
+    }
+    uint u = s_w[wc + (t >> 1u)][lane];
+    return (u >> (4u * (t & 1u))) & 0x0F0F0F0Fu;
+}
+
+uint extract_state_s(uint lane, uint wc, uint t, uint ksc, uint L, uint B) {
+    int sb = int((t + 1u) * ksc) - int(L);
+    if (sb < 0) sb += int(B);
+    uint sbit = uint(sb);
+    uint w0_idx = sbit >> 5u;
+    uint b_off = sbit & 31u;
+    uint raw0 = s_w[w0_idx][lane];
+    uint sh = 32u - L;
+    if (b_off == 0u) {
+        return raw0 >> sh;
+    }
+    if (b_off + L <= 32u) {
+        return (raw0 << b_off) >> sh;
+    }
+    uint w1_idx = w0_idx + 1u;
+    if (w1_idx == wc) w1_idx = 0u;
+    uint raw1 = s_w[w1_idx][lane];
+    return ((raw0 << b_off) | (raw1 >> (32u - b_off))) >> sh;
+}
+
+void accum_row(
+    uint rl,
+    uint lane,
+    uint tb_cnt,
+    uint V,
+    uint L,
+    uint ksc,
+    uint f_bits,
+    uint sc,
+    uint del,
+    uint fam,
+    float centre,
+    uint wc,
+    uint B,
+    uint steps_per_row,
+    uint nq,
+    inout vec4 acc_lo,
+    inout vec4 acc_hi
+) {
+    for (uint st_i = 0u; st_i < steps_per_row; ++st_i) {
+        uint t = rl * steps_per_row + st_i;
+        uint st = extract_state_s(lane, wc, t, ksc, L, B);
+        uint ph = t & 3u;
+        uint A = st * K0[ph];
+        uint Bw = st * K1[ph];
+        uint fw = read_fine_s(lane, wc, t, f_bits);
+        uint qv_base = (st_i * V) >> 2u;
+        for (uint q = 0u; q < nq; ++q) {
+            uint cw;
+            if (fam == 0u) {
+                cw = (A >> (2u * q)) & 0x03030303u;
+            } else if (fam == 1u) {
+                uint S = A - ((A >> 1u) & 0x55555555u);
+                cw = (S >> (2u * q)) & 0x03030303u;
+            } else if (fam == 2u) {
+                cw = (q == 0u) ? (A & 0x0F0F0F0Fu) : ((A >> 4u) & 0x0F0F0F0Fu);
+            } else if (fam == 3u) {
+                uint X = (q == 0u) ? A : Bw;
+                cw = X - 15u * ((X >> 4u) & 0x0F0F0F0Fu);
+            } else if (fam == 4u) {
+                cw = (A - 15u * ((A >> 4u) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+            } else {
+                cw = (A - 15u * ((A >> 4u) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4u) & 0x0F0F0F0Fu));
+            }
+            vec4 wv;
+            if (f_bits != 0u) {
+                uint q0 = sc * (cw & 0xFFu) + del * (fw & 0xFFu);
+                uint q1 = sc * ((cw >> 8u) & 0xFFu) + del * ((fw >> 8u) & 0xFFu);
+                uint q2 = sc * ((cw >> 16u) & 0xFFu) + del * ((fw >> 16u) & 0xFFu);
+                uint q3 = sc * ((cw >> 24u) & 0xFFu) + del * ((fw >> 24u) & 0xFFu);
+                wv = vec4(float(q0), float(q1), float(q2), float(q3)) - vec4(centre);
+            } else {
+                wv = vec4(
+                    float(cw & 0xFFu),
+                    float((cw >> 8u) & 0xFFu),
+                    float((cw >> 16u) & 0xFFu),
+                    float((cw >> 24u) & 0xFFu)
+                ) - vec4(centre);
+            }
+            uint c0 = (qv_base + q) * 4u;
+            if (tb_cnt == 1u) {
+                vec4 x0 = vec4(s_x[0][c0], s_x[0][c0 + 1u], s_x[0][c0 + 2u], s_x[0][c0 + 3u]);
+                acc_lo.x += dot(wv, x0);
+            } else if (tb_cnt == 8u) {
+                acc_lo.x += dot(wv, vec4(s_x[0][c0], s_x[0][c0 + 1u], s_x[0][c0 + 2u], s_x[0][c0 + 3u]));
+                acc_lo.y += dot(wv, vec4(s_x[1][c0], s_x[1][c0 + 1u], s_x[1][c0 + 2u], s_x[1][c0 + 3u]));
+                acc_lo.z += dot(wv, vec4(s_x[2][c0], s_x[2][c0 + 1u], s_x[2][c0 + 2u], s_x[2][c0 + 3u]));
+                acc_lo.w += dot(wv, vec4(s_x[3][c0], s_x[3][c0 + 1u], s_x[3][c0 + 2u], s_x[3][c0 + 3u]));
+                acc_hi.x += dot(wv, vec4(s_x[4][c0], s_x[4][c0 + 1u], s_x[4][c0 + 2u], s_x[4][c0 + 3u]));
+                acc_hi.y += dot(wv, vec4(s_x[5][c0], s_x[5][c0 + 1u], s_x[5][c0 + 2u], s_x[5][c0 + 3u]));
+                acc_hi.z += dot(wv, vec4(s_x[6][c0], s_x[6][c0 + 1u], s_x[6][c0 + 2u], s_x[6][c0 + 3u]));
+                acc_hi.w += dot(wv, vec4(s_x[7][c0], s_x[7][c0 + 1u], s_x[7][c0 + 2u], s_x[7][c0 + 3u]));
+            } else {
+                acc_lo.x += dot(wv, vec4(s_x[0][c0], s_x[0][c0 + 1u], s_x[0][c0 + 2u], s_x[0][c0 + 3u]));
+                acc_lo.y += dot(wv, vec4(s_x[1][c0], s_x[1][c0 + 1u], s_x[1][c0 + 2u], s_x[1][c0 + 3u]));
+                if (tb_cnt > 2u) {
+                    acc_lo.z += dot(wv, vec4(s_x[2][c0], s_x[2][c0 + 1u], s_x[2][c0 + 2u], s_x[2][c0 + 3u]));
+                }
+                if (tb_cnt > 3u) {
+                    acc_lo.w += dot(wv, vec4(s_x[3][c0], s_x[3][c0 + 1u], s_x[3][c0 + 2u], s_x[3][c0 + 3u]));
+                }
+                if (tb_cnt > 4u) {
+                    acc_hi.x += dot(wv, vec4(s_x[4][c0], s_x[4][c0 + 1u], s_x[4][c0 + 2u], s_x[4][c0 + 3u]));
+                }
+                if (tb_cnt > 5u) {
+                    acc_hi.y += dot(wv, vec4(s_x[5][c0], s_x[5][c0 + 1u], s_x[5][c0 + 2u], s_x[5][c0 + 3u]));
+                }
+                if (tb_cnt > 6u) {
+                    acc_hi.z += dot(wv, vec4(s_x[6][c0], s_x[6][c0 + 1u], s_x[6][c0 + 2u], s_x[6][c0 + 3u]));
+                }
+            }
+        }
+    }
+}
+
+void main() {
+    uint cid = pc.code_id;
+    uint nt_n = pc.rows >> 4u;
+    uint grp = gl_WorkGroupID.x;
+    uint t0 = grp << 5u;
+    uint t_base = gl_WorkGroupID.y * 8u;
+    if (cid >= 15u || t0 >= nt_n || t_base >= pc.batch) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint ky = gl_LocalInvocationID.y;
+    uint flat_id = ky * 32u + lane;
+    uint g_tiles = min(32u, nt_n - t0);
+    uint tb_cnt = min(8u, pc.batch - t_base);
+
+    uint V = V_TAB[cid];
+    uint L = L_TAB[cid];
+    uint ksc = KSC_TAB[cid];
+    uint f_bits = FB_TAB[cid];
+    uint sc = SC_TAB[cid];
+    uint del = DEL_TAB[cid];
+    uint W = W_TAB[cid];
+    uint fam = FAM_TAB[cid];
+    float centre = CTR_TAB[cid];
+    float scale_mul = uintBitsToFloat(pc.unit_bits);
+
+    uint n_steps = 256u / V;
+    uint wc = (n_steps * ksc + 31u) >> 5u;
+    uint B = n_steps * ksc;
+    uint steps_per_row = 16u / V;
+    uint nq = V >> 2u;
+    uint nt_k = pc.cols >> 4u;
+    uint grp_word_off = t0 * nt_k * W;
+    uint rl0 = 2u * ky;
+    uint rl1 = rl0 + 1u;
+
+    vec4 acc0_lo = vec4(0.0);
+    vec4 acc0_hi = vec4(0.0);
+    vec4 acc1_lo = vec4(0.0);
+    vec4 acc1_hi = vec4(0.0);
+
+    for (uint kt = 0u; kt < nt_k; ++kt) {
+        uint kt_base = pc.streams_word_off + grp_word_off + kt * W * g_tiles;
+        if (lane < g_tiles) {
+            for (uint w = ky; w < W; w += 8u) {
+                s_w[w][lane] = eslab[kt_base + w * g_tiles + lane];
+            }
+        }
+        if (flat_id < 128u) {
+            uint ti = flat_id >> 4u;
+            uint ci = flat_id & 15u;
+            s_x[ti][ci] = (ti < tb_cnt)
+                ? x_in[pc.x_f32_off + (t_base + ti) * pc.x_row_stride + kt * 16u + ci]
+                : 0.0;
+        }
+        barrier();
+
+        if (lane < g_tiles) {
+            accum_row(rl0, lane, tb_cnt, V, L, ksc, f_bits, sc, del, fam, centre, wc, B, steps_per_row, nq, acc0_lo, acc0_hi);
+            accum_row(rl1, lane, tb_cnt, V, L, ksc, f_bits, sc, del, fam, centre, wc, B, steps_per_row, nq, acc1_lo, acc1_hi);
+        }
+        barrier();
+    }
+
+    if (lane < g_tiles) {
+        uint row0 = (t0 + lane) * 16u + rl0;
+        uint row1 = row0 + 1u;
+        float sr0 = uintBitsToFloat(eslab[pc.srow_word_off + row0]);
+        float sr1 = uintBitsToFloat(eslab[pc.srow_word_off + row1]);
+        uint y_base0 = pc.y_f32_off + t_base * pc.y_row_stride;
+        if (tb_cnt == 1u) {
+            y_out[y_base0 + row0] = (acc0_lo.x * scale_mul) * sr0;
+            y_out[y_base0 + row1] = (acc1_lo.x * scale_mul) * sr1;
+        } else if (tb_cnt == 8u) {
+            y_out[y_base0 + 0u * pc.y_row_stride + row0] = (acc0_lo.x * scale_mul) * sr0;
+            y_out[y_base0 + 0u * pc.y_row_stride + row1] = (acc1_lo.x * scale_mul) * sr1;
+            y_out[y_base0 + 1u * pc.y_row_stride + row0] = (acc0_lo.y * scale_mul) * sr0;
+            y_out[y_base0 + 1u * pc.y_row_stride + row1] = (acc1_lo.y * scale_mul) * sr1;
+            y_out[y_base0 + 2u * pc.y_row_stride + row0] = (acc0_lo.z * scale_mul) * sr0;
+            y_out[y_base0 + 2u * pc.y_row_stride + row1] = (acc1_lo.z * scale_mul) * sr1;
+            y_out[y_base0 + 3u * pc.y_row_stride + row0] = (acc0_lo.w * scale_mul) * sr0;
+            y_out[y_base0 + 3u * pc.y_row_stride + row1] = (acc1_lo.w * scale_mul) * sr1;
+            y_out[y_base0 + 4u * pc.y_row_stride + row0] = (acc0_hi.x * scale_mul) * sr0;
+            y_out[y_base0 + 4u * pc.y_row_stride + row1] = (acc1_hi.x * scale_mul) * sr1;
+            y_out[y_base0 + 5u * pc.y_row_stride + row0] = (acc0_hi.y * scale_mul) * sr0;
+            y_out[y_base0 + 5u * pc.y_row_stride + row1] = (acc1_hi.y * scale_mul) * sr1;
+            y_out[y_base0 + 6u * pc.y_row_stride + row0] = (acc0_hi.z * scale_mul) * sr0;
+            y_out[y_base0 + 6u * pc.y_row_stride + row1] = (acc1_hi.z * scale_mul) * sr1;
+            y_out[y_base0 + 7u * pc.y_row_stride + row0] = (acc0_hi.w * scale_mul) * sr0;
+            y_out[y_base0 + 7u * pc.y_row_stride + row1] = (acc1_hi.w * scale_mul) * sr1;
+        } else {
+            y_out[y_base0 + 0u * pc.y_row_stride + row0] = (acc0_lo.x * scale_mul) * sr0;
+            y_out[y_base0 + 0u * pc.y_row_stride + row1] = (acc1_lo.x * scale_mul) * sr1;
+            y_out[y_base0 + 1u * pc.y_row_stride + row0] = (acc0_lo.y * scale_mul) * sr0;
+            y_out[y_base0 + 1u * pc.y_row_stride + row1] = (acc1_lo.y * scale_mul) * sr1;
+            if (tb_cnt > 2u) {
+                y_out[y_base0 + 2u * pc.y_row_stride + row0] = (acc0_lo.z * scale_mul) * sr0;
+                y_out[y_base0 + 2u * pc.y_row_stride + row1] = (acc1_lo.z * scale_mul) * sr1;
+            }
+            if (tb_cnt > 3u) {
+                y_out[y_base0 + 3u * pc.y_row_stride + row0] = (acc0_lo.w * scale_mul) * sr0;
+                y_out[y_base0 + 3u * pc.y_row_stride + row1] = (acc1_lo.w * scale_mul) * sr1;
+            }
+            if (tb_cnt > 4u) {
+                y_out[y_base0 + 4u * pc.y_row_stride + row0] = (acc0_hi.x * scale_mul) * sr0;
+                y_out[y_base0 + 4u * pc.y_row_stride + row1] = (acc1_hi.x * scale_mul) * sr1;
+            }
+            if (tb_cnt > 5u) {
+                y_out[y_base0 + 5u * pc.y_row_stride + row0] = (acc0_hi.y * scale_mul) * sr0;
+                y_out[y_base0 + 5u * pc.y_row_stride + row1] = (acc1_hi.y * scale_mul) * sr1;
+            }
+            if (tb_cnt > 6u) {
+                y_out[y_base0 + 6u * pc.y_row_stride + row0] = (acc0_hi.z * scale_mul) * sr0;
+                y_out[y_base0 + 6u * pc.y_row_stride + row1] = (acc1_hi.z * scale_mul) * sr1;
+            }
+        }
+    }
+}

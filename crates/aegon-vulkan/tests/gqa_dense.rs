@@ -2714,13 +2714,13 @@ fn dense_fitq_vk_kernel_exact_parity() {
         }
         w
     };
-    let check_case = |code_name: &str,
-                      rows: usize,
-                      cols: usize,
-                      rot_in: usize,
-                      rot_out: usize,
-                      batch: usize,
-                      r: &mut Rng| {
+    let check_case_batches = |code_name: &str,
+                              rows: usize,
+                              cols: usize,
+                              rot_in: usize,
+                              rot_out: usize,
+                              batches: &[usize],
+                              r: &mut Rng| {
         let s_row: Vec<f32> = if code_name == "plain8" {
             (0..rows).map(|i| 0.0005 + 0.00001 * (i as f32)).collect()
         } else {
@@ -2795,84 +2795,90 @@ fn dense_fitq_vk_kernel_exact_parity() {
             },
         };
 
-        let x: Vec<f32> = (0..batch * cols).map(|_| r.f32(1.0)).collect();
-        let mut y_ref = vec![0.0f32; batch * rows];
-        for t in 0..batch {
+        let max_batch = *batches.iter().max().unwrap();
+        let x_all: Vec<f32> = (0..max_batch * cols).map(|_| r.f32(1.0)).collect();
+        let mut y_ref_all = vec![0.0f32; max_batch * rows];
+        for t in 0..max_batch {
             matvec_fitq_matrix_f32(
                 &rec,
-                &x[t * cols..(t + 1) * cols],
-                &mut y_ref[t * rows..(t + 1) * rows],
+                &x_all[t * cols..(t + 1) * cols],
+                &mut y_ref_all[t * rows..(t + 1) * rows],
             )
             .unwrap();
         }
-
-        let x_buf = vk.alloc_buffer(batch * cols * 4, true).unwrap();
-        let rot_buf = vk.alloc_buffer(batch * cols * 4, false).unwrap();
-        let y_buf = vk.alloc_buffer(batch * rows * 4, true).unwrap();
-        // SAFETY: x_buf is host-visible and sized for x.len() * 4 bytes.
+        let x_buf = vk.alloc_buffer(max_batch * cols * 4, true).unwrap();
+        let rot_buf = vk.alloc_buffer(max_batch * cols * 4, false).unwrap();
+        let y_buf = vk.alloc_buffer(max_batch * rows * 4, true).unwrap();
+        // SAFETY: x_buf is host-visible and sized for x_all.len() * 4 bytes.
         unsafe {
-            std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, x_buf.mapped, batch * cols * 4);
+            std::ptr::copy_nonoverlapping(x_all.as_ptr() as *const u8, x_buf.mapped, max_batch * cols * 4);
         }
-        vk.begin_batch().unwrap();
-        vk.dispatch_fitq_mat(
-            &slab,
-            &mat,
-            &x_buf,
-            &rot_buf,
-            &y_buf,
-            0,
-            0,
-            0,
-            batch as u32,
-            rows as u32,
-        )
-        .unwrap();
-        vk.submit_and_wait().unwrap();
+        for &batch in batches {
+            vk.begin_batch().unwrap();
+            vk.dispatch_fitq_mat(
+                &slab,
+                &mat,
+                &x_buf,
+                &rot_buf,
+                &y_buf,
+                0,
+                0,
+                0,
+                batch as u32,
+                rows as u32,
+            )
+            .unwrap();
+            vk.submit_and_wait().unwrap();
 
-        let mut y_vk = vec![0.0f32; batch * rows];
-        // SAFETY: y_buf is host-visible and sized for y_vk.len() * 4 bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(y_buf.mapped, y_vk.as_mut_ptr() as *mut u8, batch * rows * 4);
+            let mut y_vk = vec![0.0f32; batch * rows];
+            // SAFETY: y_buf is host-visible and sized for y_vk.len() * 4 bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(y_buf.mapped, y_vk.as_mut_ptr() as *mut u8, batch * rows * 4);
+            }
+            let diff = max_abs_diff(&y_vk, &y_ref_all[..batch * rows]);
+            assert!(
+                diff <= 1e-5,
+                "dense_fitq_vk_kernel_exact_parity {code_name} ({rows}x{cols} rot=({rot_in},{rot_out}) B={batch}): max_abs={diff:.3e} > 1e-5"
+            );
         }
         vk.free_buffer(slab);
         vk.free_buffer(x_buf);
         vk.free_buffer(rot_buf);
         vk.free_buffer(y_buf);
-        let diff = max_abs_diff(&y_vk, &y_ref);
-        assert!(
-            diff <= 1e-5,
-            "dense_fitq_vk_kernel_exact_parity {code_name} ({rows}x{cols} rot=({rot_in},{rot_out}) B={batch}): max_abs={diff:.3e} > 1e-5"
-        );
     };
 
-    let shapes: [(usize, usize, usize, usize, usize); 16] = [
-        (128, 128, 1, 1, 1),
-        (128, 128, 2, 4, 2),
-        (128, 128, 4, 8, 3),
-        (128, 256, 8, 16, 4),
-        (128, 128, 16, 32, 1),
-        (128, 256, 32, 64, 3),
-        (128, 256, 64, 1, 32),
-        (256, 256, 128, 128, 2),
-        (256, 128, 1, 256, 4),
-        (128, 256, 256, 16, 2),
-        (544, 128, 64, 16, 2),
-        (128, 128, 8, 8, 32),
-        (128, 128, 64, 32, 2),
-        (128, 128, 4, 2, 3),
-        (768, 512, 128, 256, 2),
-        (544, 256, 64, 32, 3),
+    let shapes: [(usize, usize, usize, usize); 16] = [
+        (48, 128, 1, 1),
+        (128, 128, 2, 4),
+        (128, 128, 4, 8),
+        (544, 256, 8, 16),
+        (128, 128, 16, 32),
+        (128, 256, 32, 64),
+        (1024, 256, 64, 1),
+        (256, 256, 128, 128),
+        (256, 128, 1, 256),
+        (128, 256, 256, 16),
+        (544, 128, 64, 16),
+        (128, 128, 8, 8),
+        (48, 128, 64, 16),
+        (128, 128, 4, 2),
+        (1024, 256, 128, 256),
+        (544, 256, 64, 32),
     ];
+    let all_batches = [1usize, 3, 8, 13, 32];
     for (i, spec) in FITQ_CODES.iter().enumerate() {
-        let (rows, cols, rot_in, rot_out, batch) = shapes[i];
-        check_case(spec.name, rows, cols, rot_in, rot_out, batch, &mut rng);
+        let (rows, cols, rot_in, rot_out) = shapes[i];
+        check_case_batches(spec.name, rows, cols, rot_in, rot_out, &all_batches, &mut rng);
     }
-    let (p_rows, p_cols, p_ri, p_ro, p_b) = shapes[15];
-    check_case("plain8", p_rows, p_cols, p_ri, p_ro, p_b, &mut rng);
+    let (p_rows, p_cols, p_ri, p_ro) = shapes[15];
+    check_case_batches("plain8", p_rows, p_cols, p_ri, p_ro, &all_batches, &mut rng);
 
-    check_case("fq2", 128, 2048, 2048, 1, 2, &mut rng);
-    check_case("fq2", 32, 2048, 2, 2, 65, &mut rng);
-    check_case("fq3", 2048, 16, 1, 2, 65, &mut rng);
+    check_case_batches("fq2", 48, 128, 64, 16, &all_batches, &mut rng);
+    check_case_batches("fq2", 544, 128, 64, 16, &all_batches, &mut rng);
+    check_case_batches("fq2", 1024, 128, 64, 16, &all_batches, &mut rng);
+    check_case_batches("fq2", 128, 2048, 2048, 1, &[2], &mut rng);
+    check_case_batches("fq2", 32, 2048, 2, 2, &[65], &mut rng);
+    check_case_batches("fq3", 2048, 16, 1, 2, &[65], &mut rng);
 
     let dummy = vk.alloc_buffer(256, true).unwrap();
     let q4_mat = MatSlice {

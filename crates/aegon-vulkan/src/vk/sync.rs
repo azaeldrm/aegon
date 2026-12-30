@@ -871,7 +871,9 @@ impl VkContext {
                 ));
             }
             w.push(b_rec(bufs[1], pc.y_f32_off as u64 * 4, span, None));
-        } else if p == self.p_fitq_gemm.pipeline && cast_push(std::mem::size_of::<FitqGemmPush>()) {
+        } else if (p == self.p_fitq_gemm.pipeline || p == self.p_fitq_dense_gemm.pipeline)
+            && cast_push(std::mem::size_of::<FitqGemmPush>())
+        {
             const FITQ_W_TAB: [u64; 15] = [4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48];
             let pc = unsafe { &*(bytes.as_ptr() as *const FitqGemmPush) };
             op = "fitq_gemm";

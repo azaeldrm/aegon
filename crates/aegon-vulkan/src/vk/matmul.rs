@@ -684,26 +684,49 @@ impl VkContext {
         } else {
             (x_buf, x_f32_off)
         };
-        self.dispatch(
-            &self.p_fitq_gemm,
-            &[slab, gemm_x_buf, y_buf],
-            &FitqGemmPush {
-                rows: mat.rows,
-                cols: mat.cols,
-                streams_word_off: mat.qs_word_off,
-                srow_word_off: mat.sc_word_off,
-                code_id: mat.fitq.code_id,
-                unit_bits: mat.fitq.unit_bits,
-                x_f32_off: gemm_x_off,
-                y_f32_off,
+        if mat.fitq.code_id < 15 {
+            self.dispatch(
+                &self.p_fitq_dense_gemm,
+                &[slab, gemm_x_buf, y_buf],
+                &FitqGemmPush {
+                    rows: mat.rows,
+                    cols: mat.cols,
+                    streams_word_off: mat.qs_word_off,
+                    srow_word_off: mat.sc_word_off,
+                    code_id: mat.fitq.code_id,
+                    unit_bits: mat.fitq.unit_bits,
+                    x_f32_off: gemm_x_off,
+                    y_f32_off,
+                    batch,
+                    y_row_stride,
+                    x_row_stride: mat.cols,
+                },
+                mat.rows.div_ceil(512),
+                batch.div_ceil(8),
+                1,
+            )?;
+        } else {
+            self.dispatch(
+                &self.p_fitq_gemm,
+                &[slab, gemm_x_buf, y_buf],
+                &FitqGemmPush {
+                    rows: mat.rows,
+                    cols: mat.cols,
+                    streams_word_off: mat.qs_word_off,
+                    srow_word_off: mat.sc_word_off,
+                    code_id: mat.fitq.code_id,
+                    unit_bits: mat.fitq.unit_bits,
+                    x_f32_off: gemm_x_off,
+                    y_f32_off,
+                    batch,
+                    y_row_stride,
+                    x_row_stride: mat.cols,
+                },
+                mat.rows.div_ceil(16),
                 batch,
-                y_row_stride,
-                x_row_stride: mat.cols,
-            },
-            mat.rows.div_ceil(16),
-            batch,
-            1,
-        )?;
+                1,
+            )?;
+        }
         if mat.fitq.rot_out > 1 {
             self.barrier();
             let nb = batch * (mat.rows / mat.fitq.rot_out);

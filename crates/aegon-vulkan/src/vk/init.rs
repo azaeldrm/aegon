@@ -639,7 +639,7 @@ impl VkContext {
         for spv in [
             SPV_Q4_GEMV, SPV_Q4_GEMV_FLAT, SPV_Q4_GEMV_F16, SPV_Q4_GEMV_GLU, SPV_Q4_GEMV_GLU_FLAT, SPV_Q4_GEMV_GLU_F16,
             SPV_Q4_GEMM, SPV_Q4_GEMM_EXACT, SPV_Q4_GEMM_GLU_EXACT, SPV_Q4_GEMM_F16, SPV_Q4_GEMM_DP4A, SPV_Q4_GEMM_DP4A_TILED,
-            SPV_QUANT_ACT, SPV_QUANT_ACT_VERIFY, SPV_FWHT, SPV_QUANT_ACT_HAD, SPV_Q2K_GEMV, SPV_Q4K_GEMV,
+            SPV_QUANT_ACT, SPV_QUANT_ACT_VERIFY, SPV_FWHT, SPV_FITQ_FWHT, SPV_FITQ_GEMM, SPV_FITQ_DENSE_GEMM, SPV_QUANT_ACT_HAD, SPV_Q2K_GEMV, SPV_Q4K_GEMV,
             SPV_Q2G32_GEMV, SPV_Q2G32_GEMV_GLU, SPV_Q2G32_GEMM, SPV_Q2G32_GEMM_GLU,
             SPV_Q2G32_GEMM_DP4A, SPV_Q2G32_GEMM_DP4A_GLU, SPV_Q2G32_TRUNK_GEMM_DP4A, SPV_Q2G32_GEMM_DP4A_TILED,
             SPV_Q2G64_GEMV, SPV_Q2G64_GEMV_GLU, SPV_Q2G64_GEMM_DP4A, SPV_Q2G64_GEMM_DP4A_TILED,
@@ -960,6 +960,7 @@ impl VkContext {
         let p_fwht = make_pipe(SPV_FWHT, 2, 16)?;
         let p_fitq_fwht = make_pipe(SPV_FITQ_FWHT, 4, 36)?;
         let p_fitq_gemm = make_pipe(SPV_FITQ_GEMM, 3, 44)?;
+        let p_fitq_dense_gemm = make_pipe(SPV_FITQ_DENSE_GEMM, 3, 44)?;
         let p_quant_act_had = make_pipe(SPV_QUANT_ACT_HAD, 3, 20)?;
         let p_q2k_gemv = make_pipe(SPV_Q2K_GEMV, 3, 24)?;
         let p_q4k_gemv = make_pipe(SPV_Q4K_GEMV, 3, 24)?;
@@ -1249,6 +1250,7 @@ impl VkContext {
             p_fwht,
             p_fitq_fwht,
             p_fitq_gemm,
+            p_fitq_dense_gemm,
             p_quant_act_had,
             p_q2k_gemv,
             p_q4k_gemv,

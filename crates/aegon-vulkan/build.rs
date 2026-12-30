@@ -161,6 +161,7 @@ fn main() {
         "vk_fwht",
         "vk_fitq_fwht",
         "vk_fitq_gemm",
+        "vk_fitq_dense_gemm",
         "vk_quant_act_had",
         "vk_vis_gemm_f32",
         "vk_vis_attn_f32",
