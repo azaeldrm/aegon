@@ -12,6 +12,23 @@ pub enum ModelArch {
     Dory2,
 }
 
+pub(crate) fn ssm_v_head_perm(n_k: usize, n_v: usize) -> Result<Option<Vec<usize>>, String> {
+    if n_k == 0 || n_v == 0 || !n_v.is_multiple_of(n_k) {
+        return Err(format!("invalid SSM head counts n_k={n_k}, n_v={n_v}"));
+    }
+    if n_v == n_k {
+        return Ok(None);
+    }
+    let ratio = n_v / n_k;
+    let mut perm = Vec::with_capacity(n_v);
+    for sub in 0..ratio {
+        for k in 0..n_k {
+            perm.push(k * ratio + sub);
+        }
+    }
+    Ok(Some(perm))
+}
+
 #[derive(Debug, Clone)]
 pub struct Qwen4MoeConfig {
     pub vocab_size: usize,

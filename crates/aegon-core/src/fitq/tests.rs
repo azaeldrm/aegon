@@ -2577,3 +2577,795 @@ fn test_pack_dense_fitq_dory2_roundtrip() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+fn ref_permute_rows_f32(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    prefix_rows: usize,
+    block_rows: usize,
+    perm: &[usize],
+) -> Vec<f32> {
+    assert_eq!(src.len(), rows * cols);
+    assert_eq!(prefix_rows + perm.len() * block_rows, rows);
+    let mut dst = src.to_vec();
+    let chunk = block_rows * cols;
+    for (dst_h, &src_h) in perm.iter().enumerate() {
+        let s0 = (prefix_rows + src_h * block_rows) * cols;
+        let d0 = (prefix_rows + dst_h * block_rows) * cols;
+        dst[d0..d0 + chunk].copy_from_slice(&src[s0..s0 + chunk]);
+    }
+    dst
+}
+
+fn ref_permute_cols_f32(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    block_cols: usize,
+    perm: &[usize],
+) -> Vec<f32> {
+    assert_eq!(src.len(), rows * cols);
+    assert_eq!(perm.len() * block_cols, cols);
+    let mut dst = src.to_vec();
+    for r in 0..rows {
+        let ro = r * cols;
+        for (dst_h, &src_h) in perm.iter().enumerate() {
+            let s0 = ro + src_h * block_cols;
+            let d0 = ro + dst_h * block_cols;
+            dst[d0..d0 + block_cols].copy_from_slice(&src[s0..s0 + block_cols]);
+        }
+    }
+    dst
+}
+
+fn ref_matvec_f32(w: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
+    let mut y = vec![0.0f32; rows];
+    for r in 0..rows {
+        let mut acc = 0.0f64;
+        for c in 0..cols {
+            acc += (w[r * cols + c] as f64) * (x[c] as f64);
+        }
+        y[r] = acc as f32;
+    }
+    y
+}
+
+fn assert_no_temp_files(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.ends_with(".tmp"),
+            "leftover temp file in {}: {name}",
+            dir.display()
+        );
+    }
+}
+
+struct Qwen35FitqFixture {
+    root: PathBuf,
+    base_path: PathBuf,
+    fitq_dir: PathBuf,
+    out_path: PathBuf,
+    packed_records: BTreeMap<String, Vec<u8>>,
+    kept_bytes: BTreeMap<String, Vec<u8>>,
+    qkv_dim: usize,
+    qk_rows: usize,
+    inner: usize,
+    v_head_dim: usize,
+    hs: usize,
+    inter: usize,
+}
+
+fn make_qwen35_fitq_fixture(
+    tag: &str,
+    n_k: usize,
+    n_v: usize,
+    state_size: usize,
+    v_head_dim: usize,
+    code_name: &str,
+    rot_in_qkv_gate: usize,
+    rot_out_qkv: usize,
+    rot_out_gate: usize,
+    rot_in_ssm_out: usize,
+    rot_out_ssm_out: usize,
+) -> Qwen35FitqFixture {
+    use crate::config::Qwen35Config;
+    use crate::format::ArchId;
+
+    let vocab = 32usize;
+    let hs = 64usize;
+    let inter = 64usize;
+    let inner = n_v * v_head_dim;
+    let qk_rows = 2 * n_k * state_size;
+    let qkv_dim = qk_rows + inner;
+    let n_heads = 2usize;
+    let n_kv = 2usize;
+    let hd = 32usize;
+    let cfg = Qwen35Config {
+        vocab_size: vocab,
+        hidden_size: hs,
+        intermediate_size: inter,
+        num_hidden_layers: 2,
+        full_attention_interval: 2,
+        num_attention_heads: n_heads,
+        num_key_value_heads: n_kv,
+        head_dim: hd,
+        rotary_dim: 16,
+        mrope_sections: Qwen35Config::default_mrope_sections(16),
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-6,
+        ssm_conv_kernel: 4,
+        ssm_state_size: state_size,
+        ssm_num_k_heads: n_k,
+        ssm_num_v_heads: n_v,
+        ssm_inner_size: inner,
+        tie_word_embeddings: true,
+        eos_token_ids: vec![1],
+        qk_norm: true,
+        gated_attention: true,
+        attention_scale: Qwen35Config::default_attention_scale(hd),
+        moe: None,
+        conv_mix: None,
+    };
+
+    let root = std::env::temp_dir().join(format!("aegon-fitq-vperm-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let base_path = root.join("base.aegon");
+    let fitq_dir = root.join("fitq");
+    let out_path = root.join("out.aegon");
+
+    let mut wr = AegonWriter::create(
+        &base_path,
+        ArchId::QwenDense,
+        &cfg.to_json_bytes(),
+        b"{}",
+    )
+    .unwrap();
+    let mut kept_bytes = BTreeMap::new();
+    let mut put_kept = |wr: &mut AegonWriter, name: &str, dt: DType, sh: &[u64], data: Vec<u8>| {
+        wr.add_tensor(name, dt, sh, &data).unwrap();
+        kept_bytes.insert(name.to_string(), data);
+    };
+    put_kept(
+        &mut wr,
+        "token_embd.weight",
+        DType::Q4G32,
+        &[vocab as u64, hs as u64],
+        synth_q4_soa_bytes(vocab, hs, 1),
+    );
+    put_kept(
+        &mut wr,
+        "blk.0.ssm_norm.weight",
+        DType::F32,
+        &[v_head_dim as u64],
+        synth_f32_bytes(v_head_dim, 2),
+    );
+
+    let pfx = "model.language_model.layers.";
+    let mut specs = Vec::new();
+    let mut add_lin = |wr: &mut AegonWriter,
+                       aname: &str,
+                       hname: &'static str,
+                       rows: usize,
+                       cols: usize,
+                       cn: &'static str,
+                       ri: usize,
+                       ro: usize,
+                       seed: u64| {
+        wr.add_tensor(
+            aname,
+            DType::Q4G32,
+            &[rows as u64, cols as u64],
+            &synth_q4_soa_bytes(rows, cols, seed),
+        )
+        .unwrap();
+        specs.push(SynthFitqSpec {
+            hf_name: hname,
+            rows,
+            cols,
+            code_name: cn,
+            rot_in: ri,
+            rot_out: ro,
+        });
+    };
+
+    let cn_static: &'static str = match code_name {
+        "plain8" => "plain8",
+        "fq3" => "fq3",
+        other => panic!("unexpected code_name {other}"),
+    };
+    let q_rows = cfg.attn_q_rows();
+    let kv_rows = n_kv * hd;
+    let out_cols = n_heads * hd;
+
+    add_lin(&mut wr, "blk.0.attn_qkv.weight", "model.language_model.layers.0.linear_attn.in_proj_qkv.weight", qkv_dim, hs, cn_static, rot_in_qkv_gate, rot_out_qkv, 10);
+    add_lin(&mut wr, "blk.0.attn_gate.weight", "model.language_model.layers.0.linear_attn.in_proj_z.weight", inner, hs, cn_static, rot_in_qkv_gate, rot_out_gate, 11);
+    add_lin(&mut wr, "blk.0.ssm_out.weight", "model.language_model.layers.0.linear_attn.out_proj.weight", hs, inner, cn_static, rot_in_ssm_out, rot_out_ssm_out, 12);
+    add_lin(&mut wr, "blk.0.ffn_gate.weight", "model.language_model.layers.0.mlp.gate_proj.weight", inter, hs, cn_static, 32, 32, 13);
+    add_lin(&mut wr, "blk.0.ffn_up.weight", "model.language_model.layers.0.mlp.up_proj.weight", inter, hs, cn_static, 32, 32, 14);
+    add_lin(&mut wr, "blk.0.ffn_down.weight", "model.language_model.layers.0.mlp.down_proj.weight", hs, inter, cn_static, 32, 32, 15);
+    add_lin(&mut wr, "blk.1.attn_q.weight", "model.language_model.layers.1.self_attn.q_proj.weight", q_rows, hs, cn_static, 32, 32, 20);
+    add_lin(&mut wr, "blk.1.attn_k.weight", "model.language_model.layers.1.self_attn.k_proj.weight", kv_rows, hs, cn_static, 32, 32, 21);
+    add_lin(&mut wr, "blk.1.attn_v.weight", "model.language_model.layers.1.self_attn.v_proj.weight", kv_rows, hs, cn_static, 32, 32, 22);
+    add_lin(&mut wr, "blk.1.attn_output.weight", "model.language_model.layers.1.self_attn.o_proj.weight", hs, out_cols, cn_static, 32, 32, 23);
+    add_lin(&mut wr, "blk.1.ffn_gate.weight", "model.language_model.layers.1.mlp.gate_proj.weight", inter, hs, cn_static, 32, 32, 24);
+    add_lin(&mut wr, "blk.1.ffn_up.weight", "model.language_model.layers.1.mlp.up_proj.weight", inter, hs, cn_static, 32, 32, 25);
+    add_lin(&mut wr, "blk.1.ffn_down.weight", "model.language_model.layers.1.mlp.down_proj.weight", hs, inter, cn_static, 32, 32, 26);
+    wr.finish().unwrap();
+
+    let packed_records = write_synth_fitq_ckpt_with_prefix(&fitq_dir, pfx, &specs, 0xF170_55AA);
+    Qwen35FitqFixture {
+        root,
+        base_path,
+        fitq_dir,
+        out_path,
+        packed_records,
+        kept_bytes,
+        qkv_dim,
+        qk_rows,
+        inner,
+        v_head_dim,
+        hs,
+        inter,
+    }
+}
+
+#[test]
+fn test_ssm_v_head_perm_and_plan_selection() {
+    use crate::config::{ConvMixConfig, DenseLayerKind, Qwen35Config, Qwen4MoeConfig};
+    use crate::format::ArchId;
+
+    assert_eq!(ssm_v_head_perm(1, 1).unwrap(), None);
+    assert_eq!(ssm_v_head_perm(2, 2).unwrap(), None);
+    assert_eq!(ssm_v_head_perm(16, 16).unwrap(), None);
+    assert_eq!(ssm_v_head_perm(2, 4).unwrap(), Some(vec![0, 2, 1, 3]));
+    assert_eq!(ssm_v_head_perm(2, 6).unwrap(), Some(vec![0, 3, 1, 4, 2, 5]));
+    let mut exp_16_32 = Vec::with_capacity(32);
+    for sub in 0..2 {
+        for k in 0..16 {
+            exp_16_32.push(k * 2 + sub);
+        }
+    }
+    assert_eq!(ssm_v_head_perm(16, 32).unwrap(), Some(exp_16_32));
+    assert!(ssm_v_head_perm(0, 4).is_err());
+    assert!(ssm_v_head_perm(4, 0).is_err());
+    assert!(ssm_v_head_perm(0, 0).is_err());
+    assert!(ssm_v_head_perm(3, 5).is_err());
+    assert!(ssm_v_head_perm(4, 2).is_err());
+
+    let conv_only = Qwen35Config {
+        vocab_size: 32,
+        hidden_size: 64,
+        intermediate_size: 64,
+        num_hidden_layers: 2,
+        full_attention_interval: 1,
+        num_attention_heads: 2,
+        num_key_value_heads: 2,
+        head_dim: 32,
+        rotary_dim: 16,
+        mrope_sections: Qwen35Config::default_mrope_sections(16),
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-6,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_inner_size: 0,
+        tie_word_embeddings: true,
+        eos_token_ids: vec![1],
+        qk_norm: true,
+        gated_attention: false,
+        attention_scale: Qwen35Config::default_attention_scale(32),
+        moe: None,
+        conv_mix: Some(ConvMixConfig {
+            layer_kinds: vec![DenseLayerKind::ShortConv, DenseLayerKind::FullAttn],
+            conv_kernel: 3,
+            sandwich_norm: false,
+            head_gate: false,
+            sliding_window: 0,
+            sliding_rope_theta: 10000.0,
+        }),
+    };
+    assert!(
+        DeltaNetVPermPlan::from_base(ArchId::QwenDense, &conv_only.to_json_bytes())
+            .unwrap()
+            .is_none()
+    );
+
+    let q4_cfg = Qwen4MoeConfig {
+        vocab_size: 32,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        hc_count: 2,
+        hc_lowrank: 16,
+        num_attention_heads: 2,
+        num_key_value_heads: 2,
+        head_dim: 32,
+        rotary_dim: 16,
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-6,
+        recurrent_layers: vec![true, false],
+        indexer_n_heads: 2,
+        indexer_head_dim: 16,
+        indexer_budget: 64,
+        indexer_compress_ratio: 4,
+        ssm_conv_kernel: 4,
+        ssm_state_size: 16,
+        ssm_num_k_heads: 2,
+        ssm_num_v_heads: 4,
+        ssm_inner_size: 128,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        moe_intermediate_size: 32,
+        shared_expert_intermediate_size: 32,
+        ple_layers: vec![],
+        ple_ngram_size: 3,
+        ple_heads_per_ngram: 4,
+        ple_head_dim: 16,
+        ple_conv_kernel: 4,
+        ple_eos_token_id: 1,
+        ple_layer_multipliers: vec![],
+        ple_head_offsets: vec![],
+        ple_head_vocab_sizes: vec![],
+        tie_word_embeddings: false,
+        eos_token_ids: vec![1],
+    };
+    let plan = DeltaNetVPermPlan::from_base(ArchId::QwenMoE, &q4_cfg.to_json_bytes())
+        .unwrap()
+        .expect("qwen4_moe recurrent plan");
+    assert_eq!(plan.qk_rows, 64);
+    assert_eq!(plan.v_head_dim, 32);
+    assert_eq!(plan.perm, vec![0, 2, 1, 3]);
+    assert!(plan.perm_for_tensor("blk.0.attn_qkv.weight").is_none());
+    assert!(plan.perm_for_tensor("blk.0.attn_gate.weight").is_none());
+    assert!(matches!(
+        plan.perm_for_tensor("blk.0.ssm_out.weight"),
+        Some(MatrixPerm::Cols { block_cols: 32, .. })
+    ));
+    assert!(plan.perm_for_tensor("blk.1.ssm_out.weight").is_none());
+    assert!(plan.perm_for_tensor("blk.0.ffn_gate.weight").is_none());
+    assert!(
+        DeltaNetVPermPlan::from_base(ArchId::Gemma4Text, &q4_cfg.to_json_bytes())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        DeltaNetVPermPlan::from_base(ArchId::GqaDense, &q4_cfg.to_json_bytes())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        DeltaNetVPermPlan::from_base(ArchId::Dory2, &q4_cfg.to_json_bytes())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn test_pack_dense_fitq_qwen35_identity_noop() {
+    let fx = make_qwen35_fitq_fixture("id", 2, 2, 16, 32, "fq3", 32, 32, 32, 32, 32);
+    let rep =
+        pack_dense_fitq_from_base(&fx.base_path, &fx.fitq_dir, &fx.out_path, false, false, true)
+            .unwrap();
+    assert_eq!(rep.fitq_tensors, 13);
+    assert_eq!(rep.kept_tensors, fx.kept_bytes.len());
+
+    let af = AegonFile::open(&fx.out_path).unwrap();
+    for (aname, hname) in [
+        ("blk.0.attn_qkv.weight", "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"),
+        ("blk.0.attn_gate.weight", "model.language_model.layers.0.linear_attn.in_proj_z.weight"),
+        ("blk.0.ssm_out.weight", "model.language_model.layers.0.linear_attn.out_proj.weight"),
+    ] {
+        let (e, raw) = af.tensor(aname).unwrap();
+        assert_eq!(e.dtype, DType::Fitq);
+        assert_eq!(raw, fx.packed_records[hname].as_slice(), "{aname} should be byte-identical");
+        let rows = e.shape[0] as usize;
+        let cols = e.shape[1] as usize;
+        let w_ref = dequantize_fitq_matrix_f32(&fx.packed_records[hname]).unwrap();
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.19).sin()).collect();
+        let y_ref = ref_matvec_f32(&w_ref, rows, cols, &x);
+        let mut y_got = vec![0.0f32; rows];
+        matvec_fitq_matrix_f32(raw, &x, &mut y_got).unwrap();
+        assert!(max_abs_diff(&y_got, &y_ref) <= 1e-5, "{aname} matvec mismatch");
+    }
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+fn invert_perm(perm: &[usize]) -> Vec<usize> {
+    let mut inv = vec![0usize; perm.len()];
+    for (dst, &src) in perm.iter().enumerate() {
+        inv[src] = dst;
+    }
+    inv
+}
+
+#[test]
+fn test_pack_dense_fitq_qwen35_vperm_packed_and_plain8() {
+    for (tag, n_k, n_v, code_name, v_head_dim, rot) in [
+        ("fq3_32", 2usize, 4usize, "fq3", 32usize, 32usize),
+        ("fq3_16", 2, 4, "fq3", 16, 16),
+        ("plain8_32", 2, 4, "plain8", 32, 32),
+        ("fq3_noninv_64_r32", 2, 6, "fq3", 64, 32),
+        ("plain8_noninv_32_r16", 2, 6, "plain8", 32, 16),
+    ] {
+        let fx = make_qwen35_fitq_fixture(
+            tag, n_k, n_v, 16, v_head_dim, code_name, rot, rot, rot, rot, rot,
+        );
+        let perm = ssm_v_head_perm(n_k, n_v).unwrap().unwrap();
+        let inv_perm = invert_perm(&perm);
+        let non_involution = perm != inv_perm;
+        if n_v == 6 {
+            assert_eq!(perm, vec![0, 3, 1, 4, 2, 5]);
+            assert!(non_involution);
+        }
+        let rep = pack_dense_fitq_from_base(
+            &fx.base_path,
+            &fx.fitq_dir,
+            &fx.out_path,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep.fitq_tensors, 13, "{tag}");
+        assert_eq!(rep.kept_tensors, fx.kept_bytes.len(), "{tag}");
+
+        let af = AegonFile::open(&fx.out_path).unwrap();
+
+        let qkv_h = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight";
+        let gate_h = "model.language_model.layers.0.linear_attn.in_proj_z.weight";
+        let out_h = "model.language_model.layers.0.linear_attn.out_proj.weight";
+
+        let (_, qkv_raw) = af.tensor("blk.0.attn_qkv.weight").unwrap();
+        let w_qkv_unperm = dequantize_fitq_matrix_f32(&fx.packed_records[qkv_h]).unwrap();
+        let w_qkv_ref = ref_permute_rows_f32(
+            &w_qkv_unperm,
+            fx.qkv_dim,
+            fx.hs,
+            fx.qk_rows,
+            fx.v_head_dim,
+            &perm,
+        );
+        let w_qkv_got = dequantize_fitq_matrix_f32(qkv_raw).unwrap();
+        assert!(
+            max_abs_diff(&w_qkv_got, &w_qkv_ref) <= 1e-5,
+            "{tag} attn_qkv dequant mismatch"
+        );
+        if non_involution {
+            let w_qkv_inv = ref_permute_rows_f32(
+                &w_qkv_unperm,
+                fx.qkv_dim,
+                fx.hs,
+                fx.qk_rows,
+                fx.v_head_dim,
+                &inv_perm,
+            );
+            assert!(
+                max_abs_diff(&w_qkv_got, &w_qkv_inv) > 1e-3,
+                "{tag} attn_qkv matched inverse permutation"
+            );
+        }
+        let x_hs: Vec<f32> = (0..fx.hs).map(|i| ((i as f32) * 0.17).cos()).collect();
+        let mut y_qkv = vec![0.0f32; fx.qkv_dim];
+        matvec_fitq_matrix_f32(qkv_raw, &x_hs, &mut y_qkv).unwrap();
+        assert!(
+            max_abs_diff(&y_qkv, &ref_matvec_f32(&w_qkv_ref, fx.qkv_dim, fx.hs, &x_hs)) <= 1e-5,
+            "{tag} attn_qkv matvec mismatch"
+        );
+        assert_eq!(
+            &w_qkv_got[..fx.qk_rows * fx.hs],
+            &w_qkv_unperm[..fx.qk_rows * fx.hs],
+            "{tag} attn_qkv QK prefix must stay untouched"
+        );
+
+        let (_, gate_raw) = af.tensor("blk.0.attn_gate.weight").unwrap();
+        let w_gate_unperm = dequantize_fitq_matrix_f32(&fx.packed_records[gate_h]).unwrap();
+        let w_gate_ref =
+            ref_permute_rows_f32(&w_gate_unperm, fx.inner, fx.hs, 0, fx.v_head_dim, &perm);
+        let w_gate_got = dequantize_fitq_matrix_f32(gate_raw).unwrap();
+        assert!(
+            max_abs_diff(&w_gate_got, &w_gate_ref) <= 1e-5,
+            "{tag} attn_gate dequant mismatch"
+        );
+        if non_involution {
+            let w_gate_inv =
+                ref_permute_rows_f32(&w_gate_unperm, fx.inner, fx.hs, 0, fx.v_head_dim, &inv_perm);
+            assert!(
+                max_abs_diff(&w_gate_got, &w_gate_inv) > 1e-3,
+                "{tag} attn_gate matched inverse permutation"
+            );
+        }
+        let mut y_gate = vec![0.0f32; fx.inner];
+        matvec_fitq_matrix_f32(gate_raw, &x_hs, &mut y_gate).unwrap();
+        assert!(
+            max_abs_diff(&y_gate, &ref_matvec_f32(&w_gate_ref, fx.inner, fx.hs, &x_hs)) <= 1e-5,
+            "{tag} attn_gate matvec mismatch"
+        );
+
+        let (_, out_raw) = af.tensor("blk.0.ssm_out.weight").unwrap();
+        let w_out_unperm = dequantize_fitq_matrix_f32(&fx.packed_records[out_h]).unwrap();
+        let w_out_ref =
+            ref_permute_cols_f32(&w_out_unperm, fx.hs, fx.inner, fx.v_head_dim, &perm);
+        let w_out_got = dequantize_fitq_matrix_f32(out_raw).unwrap();
+        assert!(
+            max_abs_diff(&w_out_got, &w_out_ref) <= 1e-5,
+            "{tag} ssm_out dequant mismatch"
+        );
+        if non_involution {
+            let w_out_inv =
+                ref_permute_cols_f32(&w_out_unperm, fx.hs, fx.inner, fx.v_head_dim, &inv_perm);
+            assert!(
+                max_abs_diff(&w_out_got, &w_out_inv) > 1e-3,
+                "{tag} ssm_out matched inverse permutation"
+            );
+        }
+        let x_in: Vec<f32> = (0..fx.inner).map(|i| ((i as f32) * 0.23).sin()).collect();
+        let mut y_out = vec![0.0f32; fx.hs];
+        matvec_fitq_matrix_f32(out_raw, &x_in, &mut y_out).unwrap();
+        assert!(
+            max_abs_diff(&y_out, &ref_matvec_f32(&w_out_ref, fx.hs, fx.inner, &x_in)) <= 1e-5,
+            "{tag} ssm_out matvec mismatch"
+        );
+
+        assert_ne!(qkv_raw, fx.packed_records[qkv_h].as_slice());
+        assert_ne!(gate_raw, fx.packed_records[gate_h].as_slice());
+        assert_ne!(out_raw, fx.packed_records[out_h].as_slice());
+
+        for (aname, hname) in [
+            ("blk.0.ffn_gate.weight", "model.language_model.layers.0.mlp.gate_proj.weight"),
+            ("blk.0.ffn_up.weight", "model.language_model.layers.0.mlp.up_proj.weight"),
+            ("blk.0.ffn_down.weight", "model.language_model.layers.0.mlp.down_proj.weight"),
+            ("blk.1.attn_q.weight", "model.language_model.layers.1.self_attn.q_proj.weight"),
+            ("blk.1.attn_k.weight", "model.language_model.layers.1.self_attn.k_proj.weight"),
+            ("blk.1.attn_v.weight", "model.language_model.layers.1.self_attn.v_proj.weight"),
+            ("blk.1.attn_output.weight", "model.language_model.layers.1.self_attn.o_proj.weight"),
+            ("blk.1.ffn_gate.weight", "model.language_model.layers.1.mlp.gate_proj.weight"),
+            ("blk.1.ffn_up.weight", "model.language_model.layers.1.mlp.up_proj.weight"),
+            ("blk.1.ffn_down.weight", "model.language_model.layers.1.mlp.down_proj.weight"),
+        ] {
+            let (_, raw) = af.tensor(aname).unwrap();
+            assert_eq!(
+                raw,
+                fx.packed_records[hname].as_slice(),
+                "{tag} {aname} must not be permuted"
+            );
+        }
+        assert_eq!(fx.inter, 64);
+        for (kname, kbytes) in &fx.kept_bytes {
+            let (_, raw) = af.tensor(kname).unwrap();
+            assert_eq!(raw, kbytes.as_slice(), "{tag} {kname} bytes altered");
+        }
+        let _ = fs::remove_dir_all(&fx.root);
+    }
+}
+
+#[test]
+fn test_pack_dense_fitq_qwen35_vperm_matches_hf_safetensors_source() {
+    use crate::weights::HfSafetensorsSource;
+
+    let n_k = 2usize;
+    let n_v = 6usize;
+    let state_size = 16usize;
+    let v_head_dim = 32usize;
+    let vocab = 258usize;
+    let hs = 64usize;
+    let inter = 64usize;
+    let n_heads = 2usize;
+    let n_kv = 2usize;
+    let hd = 32usize;
+    let inner = n_v * v_head_dim;
+    let qk_rows = 2 * n_k * state_size;
+    let qkv_dim = qk_rows + inner;
+
+    let fx = make_qwen35_fitq_fixture(
+        "hf_xcheck",
+        n_k,
+        n_v,
+        state_size,
+        v_head_dim,
+        "plain8",
+        1,
+        1,
+        1,
+        1,
+        1,
+    );
+    let qkv_h = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight";
+    let gate_h = "model.language_model.layers.0.linear_attn.in_proj_z.weight";
+    let out_h = "model.language_model.layers.0.linear_attn.out_proj.weight";
+
+    let qkv_f32 = dequantize_fitq_matrix_f32(&fx.packed_records[qkv_h]).unwrap();
+    let gate_f32 = dequantize_fitq_matrix_f32(&fx.packed_records[gate_h]).unwrap();
+    let out_f32 = dequantize_fitq_matrix_f32(&fx.packed_records[out_h]).unwrap();
+
+    let to_bytes = |v: &[f32]| -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    };
+    let hf_dir = fx.root.join("hf");
+    fs::create_dir_all(&hf_dir).unwrap();
+    write_byte_tokenizer_json(&hf_dir.join("tokenizer.json"));
+    let cfg_json = format!(
+        r#"{{
+            "model_type": "qwen3_5_text",
+            "vocab_size": {vocab},
+            "hidden_size": {hs},
+            "intermediate_size": {inter},
+            "num_hidden_layers": 2,
+            "full_attention_interval": 2,
+            "num_attention_heads": {n_heads},
+            "num_key_value_heads": {n_kv},
+            "head_dim": {hd},
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000.0,
+            "rms_norm_eps": 1e-6,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": {state_size},
+            "linear_num_key_heads": {n_k},
+            "linear_num_value_heads": {n_v},
+            "linear_value_head_dim": {v_head_dim},
+            "tie_word_embeddings": true
+        }}"#
+    );
+    fs::write(hf_dir.join("config.json"), cfg_json).unwrap();
+
+    let emb_b = to_bytes(&vec![0.0f32; vocab * hs]);
+    let norm_hs_b = to_bytes(&vec![0.0f32; hs]);
+    let norm_hd_b = to_bytes(&vec![0.0f32; hd]);
+    let norm_vhd_b = to_bytes(&vec![0.0f32; v_head_dim]);
+    let qkv_b = to_bytes(&qkv_f32);
+    let gate_b = to_bytes(&gate_f32);
+    let out_b = to_bytes(&out_f32);
+    let ab_b = to_bytes(&vec![0.0f32; n_v * hs]);
+    let conv_b = to_bytes(&vec![0.0f32; qkv_dim * 4]);
+    let v_b = to_bytes(&vec![0.0f32; n_v]);
+    let mlp_gu_b = to_bytes(&vec![0.0f32; inter * hs]);
+    let mlp_d_b = to_bytes(&vec![0.0f32; hs * inter]);
+    let q_b = to_bytes(&vec![0.0f32; n_heads * hd * 2 * hs]);
+    let kv_b = to_bytes(&vec![0.0f32; n_kv * hd * hs]);
+    let o_b = to_bytes(&vec![0.0f32; hs * n_heads * hd]);
+
+    let s_vocab = [vocab as u64, hs as u64];
+    let s_hs = [hs as u64];
+    let s_hd = [hd as u64];
+    let s_vhd = [v_head_dim as u64];
+    let s_qkv = [qkv_dim as u64, hs as u64];
+    let s_gate = [inner as u64, hs as u64];
+    let s_out = [hs as u64, inner as u64];
+    let s_ab = [n_v as u64, hs as u64];
+    let s_conv = [qkv_dim as u64, 1, 4];
+    let s_nv = [n_v as u64];
+    let s_mlp_gu = [inter as u64, hs as u64];
+    let s_mlp_d = [hs as u64, inter as u64];
+    let s_q = [(n_heads * hd * 2) as u64, hs as u64];
+    let s_kv = [(n_kv * hd) as u64, hs as u64];
+    let s_o = [hs as u64, (n_heads * hd) as u64];
+
+    let entries: Vec<(&str, &str, &[u64], &[u8])> = vec![
+        ("model.language_model.embed_tokens.weight", "F32", &s_vocab, &emb_b),
+        ("model.language_model.norm.weight", "F32", &s_hs, &norm_hs_b),
+        ("model.language_model.layers.0.input_layernorm.weight", "F32", &s_hs, &norm_hs_b),
+        ("model.language_model.layers.0.post_attention_layernorm.weight", "F32", &s_hs, &norm_hs_b),
+        (qkv_h, "F32", &s_qkv, &qkv_b),
+        (gate_h, "F32", &s_gate, &gate_b),
+        (out_h, "F32", &s_out, &out_b),
+        ("model.language_model.layers.0.linear_attn.in_proj_a.weight", "F32", &s_ab, &ab_b),
+        ("model.language_model.layers.0.linear_attn.in_proj_b.weight", "F32", &s_ab, &ab_b),
+        ("model.language_model.layers.0.linear_attn.conv1d.weight", "F32", &s_conv, &conv_b),
+        ("model.language_model.layers.0.linear_attn.A_log", "F32", &s_nv, &v_b),
+        ("model.language_model.layers.0.linear_attn.dt_bias", "F32", &s_nv, &v_b),
+        ("model.language_model.layers.0.linear_attn.norm.weight", "F32", &s_vhd, &norm_vhd_b),
+        ("model.language_model.layers.0.mlp.gate_proj.weight", "F32", &s_mlp_gu, &mlp_gu_b),
+        ("model.language_model.layers.0.mlp.up_proj.weight", "F32", &s_mlp_gu, &mlp_gu_b),
+        ("model.language_model.layers.0.mlp.down_proj.weight", "F32", &s_mlp_d, &mlp_d_b),
+        ("model.language_model.layers.1.input_layernorm.weight", "F32", &s_hs, &norm_hs_b),
+        ("model.language_model.layers.1.post_attention_layernorm.weight", "F32", &s_hs, &norm_hs_b),
+        ("model.language_model.layers.1.self_attn.q_proj.weight", "F32", &s_q, &q_b),
+        ("model.language_model.layers.1.self_attn.k_proj.weight", "F32", &s_kv, &kv_b),
+        ("model.language_model.layers.1.self_attn.v_proj.weight", "F32", &s_kv, &kv_b),
+        ("model.language_model.layers.1.self_attn.o_proj.weight", "F32", &s_o, &o_b),
+        ("model.language_model.layers.1.self_attn.q_norm.weight", "F32", &s_hd, &norm_hd_b),
+        ("model.language_model.layers.1.self_attn.k_norm.weight", "F32", &s_hd, &norm_hd_b),
+        ("model.language_model.layers.1.mlp.gate_proj.weight", "F32", &s_mlp_gu, &mlp_gu_b),
+        ("model.language_model.layers.1.mlp.up_proj.weight", "F32", &s_mlp_gu, &mlp_gu_b),
+        ("model.language_model.layers.1.mlp.down_proj.weight", "F32", &s_mlp_d, &mlp_d_b),
+    ];
+    let (st_bytes, _) = make_st_shard_bytes(&entries);
+    fs::write(hf_dir.join("model.safetensors"), st_bytes).unwrap();
+
+    let hf = HfSafetensorsSource::open(&hf_dir).unwrap();
+    let rep =
+        pack_dense_fitq_from_base(&fx.base_path, &fx.fitq_dir, &fx.out_path, false, false, true)
+            .unwrap();
+    assert_eq!(rep.fitq_tensors, 13);
+
+    let af = AegonFile::open(&fx.out_path).unwrap();
+    let inv_perm = invert_perm(&[0, 3, 1, 4, 2, 5]);
+    for (aname, unperm, is_rows, prefix, rows, cols) in [
+        ("blk.0.attn_qkv.weight", &qkv_f32, true, qk_rows, qkv_dim, hs),
+        ("blk.0.attn_gate.weight", &gate_f32, true, 0, inner, hs),
+        ("blk.0.ssm_out.weight", &out_f32, false, 0, hs, inner),
+    ] {
+        let hf_w = hf.read_f32_vec(aname).unwrap();
+        let (_, fitq_raw) = af.tensor(aname).unwrap();
+        let fitq_w = dequantize_fitq_matrix_f32(fitq_raw).unwrap();
+        assert!(
+            max_abs_diff(&fitq_w, &hf_w) <= 1e-5,
+            "{aname}: FITQ permutation disagrees with HfSafetensorsSource"
+        );
+        let inv_w = if is_rows {
+            ref_permute_rows_f32(unperm, rows, cols, prefix, v_head_dim, &inv_perm)
+        } else {
+            ref_permute_cols_f32(unperm, rows, cols, v_head_dim, &inv_perm)
+        };
+        assert!(
+            max_abs_diff(&fitq_w, &inv_w) > 1e-3,
+            "{aname}: failed to distinguish forward perm from inverse"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+#[test]
+fn test_pack_dense_fitq_qwen35_vperm_rejects_bad_alignments() {
+    let cases: [(&str, usize, usize, usize, usize, usize, usize, usize, &str); 5] = [
+        ("qkv_rot_out", 16, 32, 32, 64, 32, 32, 32, "not aligned to rot_out=64"),
+        ("gate_rot_out", 16, 32, 32, 32, 64, 32, 32, "not aligned to rot_out=64"),
+        ("out_rot_in", 16, 32, 32, 32, 32, 64, 32, "not aligned to rot_in=64"),
+        ("qk_prefix_rot_out", 8, 40, 32, 64, 32, 32, 32, "prefix=32 block=40 not aligned to rot_out=64"),
+        ("packed_dim_24", 16, 24, 8, 8, 8, 8, 8, "not aligned to 16"),
+    ];
+    for (tag, state_size, v_head_dim, ri_qg, ro_qkv, ro_gate, ri_out, ro_out, want) in cases {
+        let fx = make_qwen35_fitq_fixture(
+            tag, 2, 4, state_size, v_head_dim, "fq3", ri_qg, ro_qkv, ro_gate, ri_out, ro_out,
+        );
+        let err = pack_dense_fitq_from_base(
+            &fx.base_path,
+            &fx.fitq_dir,
+            &fx.out_path,
+            false,
+            false,
+            true,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{tag}: expected alignment error"));
+        assert!(err.contains(want), "{tag}: got error '{err}', expected '{want}'");
+        assert!(!fx.out_path.exists(), "{tag}: out_path must not exist on failure");
+        assert_no_temp_files(&fx.root);
+        let _ = fs::remove_dir_all(&fx.root);
+    }
+
+    let fx_col = make_qwen35_fitq_fixture("col_packed_24", 2, 4, 16, 24, "fq3", 8, 8, 8, 8, 8);
+    let col_only_dir = fx_col.root.join("fitq_col_only");
+    write_synth_fitq_ckpt_with_prefix(
+        &col_only_dir,
+        "model.language_model.layers.",
+        &[SynthFitqSpec {
+            hf_name: "model.language_model.layers.0.linear_attn.out_proj.weight",
+            rows: fx_col.hs,
+            cols: fx_col.inner,
+            code_name: "fq3",
+            rot_in: 8,
+            rot_out: 8,
+        }],
+        0xC012_4001,
+    );
+    let err = pack_dense_fitq_from_base(
+        &fx_col.base_path,
+        &col_only_dir,
+        &fx_col.out_path,
+        false,
+        false,
+        true,
+    )
+    .expect_err("col_packed_24: expected alignment error");
+    assert!(
+        err.contains("packed col permutation block=24 not aligned to 16"),
+        "col_packed_24: got error '{err}'"
+    );
+    assert!(!fx_col.out_path.exists());
+    assert_no_temp_files(&fx_col.root);
+    let _ = fs::remove_dir_all(&fx_col.root);
+}

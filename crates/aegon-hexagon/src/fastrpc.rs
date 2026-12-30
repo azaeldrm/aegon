@@ -1,11 +1,12 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static RPCMEM_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
-static FAST_RPC_DSP_DIR: OnceLock<Option<String>> = OnceLock::new();
-const DSP_SEARCH_SUFFIX: &str = ";/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+static DSP_LIBRARY_PATH_LOCK: Mutex<()> = Mutex::new(());
+const DSP_LIBRARY_ENV_KEYS: [&str; 2] = ["ADSP_LIBRARY_PATH", "DSP_LIBRARY_PATH"];
+const DSP_DEFAULT_SEARCH_DIRS: [&str; 2] = ["/vendor/dsp/cdsp", "/system/lib/rfsa/adsp"];
 
 #[inline]
 pub fn rpcmem_alloc_count() -> u64 {
@@ -146,6 +147,7 @@ pub struct FastRpc {
     remote_mem_map: Option<FnRemoteMemMap>,
     remote_mem_unmap: Option<FnRemoteMemUnmap>,
     dsp_arch: Option<u32>,
+    dsp_dir: Option<String>,
 }
 
 unsafe impl Send for FastRpc {}
@@ -161,45 +163,144 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
     }
 }
 
-fn init_dsp_library_path_once_with(
-    slot: &OnceLock<Option<String>>,
-    dsp_dir: Option<&str>,
-    mut apply_env: impl FnMut(&str),
-) -> Option<String> {
-    let requested = dsp_dir.filter(|d| !d.is_empty()).map(str::to_owned);
-    let mut initialized_now = false;
-    let stored = slot.get_or_init(|| {
-        initialized_now = true;
-        if let Some(ref dir) = requested {
-            let val = format!("{dir}{DSP_SEARCH_SUFFIX}");
-            apply_env(&val);
-        }
-        requested.clone()
-    });
-    if !initialized_now
-        && let Some(ref req) = requested
-        && stored.as_deref() != Some(req.as_str())
-    {
-        return Some(format!(
-            "[aegon] FastRpc: ignoring dsp_lib_dir '{req}'; ADSP_LIBRARY_PATH was already initialized once as {:?}",
-            stored.as_deref().unwrap_or("<unset>")
-        ));
+fn normalize_dsp_dir(dir: &str) -> &str {
+    if dir.is_empty() {
+        return "";
     }
-    None
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn merge_dsp_library_path(existing: Option<&str>, dsp_dir: &str) -> String {
+    let mut entries: Vec<&str> = Vec::new();
+    if let Some(raw) = existing {
+        for seg in raw.split(';') {
+            let norm = normalize_dsp_dir(seg);
+            if !norm.is_empty() && !entries.contains(&norm) {
+                entries.push(norm);
+            }
+        }
+    }
+    let mut prepend: Vec<&str> = Vec::new();
+    for seg in dsp_dir.split(';') {
+        let norm = normalize_dsp_dir(seg);
+        if !norm.is_empty() && !entries.contains(&norm) && !prepend.contains(&norm) {
+            prepend.push(norm);
+        }
+    }
+    if !prepend.is_empty() {
+        prepend.extend(entries);
+        entries = prepend;
+    }
+    for default_dir in DSP_DEFAULT_SEARCH_DIRS {
+        if !entries.contains(&default_dir) {
+            entries.push(default_dir);
+        }
+    }
+    entries.join(";")
+}
+
+fn ensure_dsp_library_path_with(
+    dsp_dir: Option<&str>,
+    mut get_env: impl FnMut(&str) -> Option<String>,
+    mut set_env: impl FnMut(&str, &str),
+) {
+    let Some(raw_dir) = dsp_dir else {
+        return;
+    };
+    if !raw_dir.split(';').any(|s| !normalize_dsp_dir(s).is_empty()) {
+        return;
+    }
+    let adsp_cur = get_env(DSP_LIBRARY_ENV_KEYS[0]);
+    let dsp_cur = get_env(DSP_LIBRARY_ENV_KEYS[1]);
+    let mut seed = String::new();
+    if let Some(a) = adsp_cur.as_deref() {
+        seed.push_str(a);
+    }
+    if let Some(d) = dsp_cur.as_deref() {
+        if !seed.is_empty() {
+            seed.push(';');
+        }
+        seed.push_str(d);
+    }
+    let merged = merge_dsp_library_path(
+        if seed.is_empty() {
+            None
+        } else {
+            Some(seed.as_str())
+        },
+        raw_dir,
+    );
+    for (key, cur) in [
+        (DSP_LIBRARY_ENV_KEYS[0], adsp_cur),
+        (DSP_LIBRARY_ENV_KEYS[1], dsp_cur),
+    ] {
+        if cur.as_deref() != Some(merged.as_str()) {
+            set_env(key, &merged);
+        }
+    }
+}
+
+fn ensure_dsp_library_path_locked(dsp_dir: Option<&str>) {
+    ensure_dsp_library_path_with(
+        dsp_dir,
+        |key| std::env::var(key).ok(),
+        |key, val| {
+            if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val)) {
+                // SAFETY: DSP_LIBRARY_PATH_LOCK serializes Aegon's env reads, setenv, and
+                // remote_handle64_open calls; setenv is skipped when the env already matches;
+                // k and v are valid NUL-terminated CStrings. Co-loaded runtimes must avoid
+                // racing setenv against FastRpc::open.
+                let rc = unsafe { setenv(k.as_ptr(), v.as_ptr(), 1) };
+                if rc != 0 {
+                    eprintln!(
+                        "aegon-hexagon: warning: setenv({key}) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+        },
+    );
+}
+
+fn ensure_dsp_library_path(dsp_dir: Option<&str>) {
+    let Some(raw_dir) = dsp_dir else {
+        return;
+    };
+    if !raw_dir.split(';').any(|s| !normalize_dsp_dir(s).is_empty()) {
+        return;
+    }
+    let _guard = DSP_LIBRARY_PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_dsp_library_path_locked(Some(raw_dir));
 }
 
 impl FastRpc {
     pub fn load(dsp_dir: Option<&str>) -> Result<Self, String> {
-        if let Some(warn) = init_dsp_library_path_once_with(&FAST_RPC_DSP_DIR, dsp_dir, |val| {
-            if let Ok(v) = CString::new(val) {
-                for key in ["ADSP_LIBRARY_PATH", "DSP_LIBRARY_PATH"] {
-                    let k = CString::new(key).unwrap();
-                    unsafe { setenv(k.as_ptr(), v.as_ptr(), 1) };
+        let dsp_dir = match dsp_dir {
+            Some(raw) if raw.contains('\0') => {
+                return Err("dsp_dir contains interior NUL byte".into());
+            }
+            Some(raw) => {
+                let mut parts: Vec<&str> = Vec::new();
+                for seg in raw.split(';') {
+                    let norm = normalize_dsp_dir(seg);
+                    if !norm.is_empty() && !parts.contains(&norm) {
+                        parts.push(norm);
+                    }
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(";"))
                 }
             }
-        }) {
-            eprintln!("{warn}");
-        }
+            None => None,
+        };
+        ensure_dsp_library_path(dsp_dir.as_deref());
         let mut handle = std::ptr::null_mut();
         let mut last_err = String::new();
         for path in ["libcdsprpc.so", "/vendor/lib64/libcdsprpc.so"] {
@@ -233,6 +334,7 @@ impl FastRpc {
                 remote_mem_map: load_sym(handle, "remote_mem_map").ok(),
                 remote_mem_unmap: load_sym(handle, "remote_mem_unmap").ok(),
                 dsp_arch: None,
+                dsp_dir,
             }
         };
         if let Ok(init) = unsafe { load_sym::<FnRpcmemInit>(handle, "rpcmem_init") } {
@@ -300,9 +402,29 @@ impl FastRpc {
     }
 
     pub fn open(&self, uri: &str) -> Result<u64, String> {
+        let guard = DSP_LIBRARY_PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_dsp_library_path_locked(self.dsp_dir.as_deref());
         let c_uri = CString::new(uri).unwrap();
         let mut h = 0u64;
         let rc = unsafe { (self.remote_handle64_open)(c_uri.as_ptr(), &mut h) };
+        drop(guard);
+        self.finish_open(uri, rc, h)
+    }
+
+    #[cfg(test)]
+    fn open_with_env(
+        &self,
+        uri: &str,
+        ensure_env: impl FnOnce(Option<&str>),
+    ) -> Result<u64, String> {
+        ensure_env(self.dsp_dir.as_deref());
+        let c_uri = CString::new(uri).unwrap();
+        let mut h = 0u64;
+        let rc = unsafe { (self.remote_handle64_open)(c_uri.as_ptr(), &mut h) };
+        self.finish_open(uri, rc, h)
+    }
+
+    fn finish_open(&self, uri: &str, rc: c_int, h: u64) -> Result<u64, String> {
         if rc == 0 {
             if let Some(ctrl) = self.remote_handle64_control {
                 let set_latency = |enable: u32, latency: u32| {
@@ -930,6 +1052,7 @@ pub(crate) mod test_va_rpc {
                 remote_mem_map: Some(mock_map),
                 remote_mem_unmap: Some(mock_unmap),
                 dsp_arch: None,
+                dsp_dir: None,
             });
             Self { _guard: guard, rpc }
         }
@@ -957,6 +1080,8 @@ pub(crate) mod test_va_rpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -997,6 +1122,7 @@ mod tests {
             remote_mem_map: None,
             remote_mem_unmap: None,
             dsp_arch: None,
+            dsp_dir: None,
         };
 
         let before = INVOKE_CALLS.load(Ordering::SeqCst);
@@ -1039,6 +1165,7 @@ mod tests {
             remote_mem_map: None,
             remote_mem_unmap: None,
             dsp_arch: None,
+            dsp_dir: None,
         };
 
         let calls_before = ALLOC_CALLS.load(Ordering::SeqCst);
@@ -1048,45 +1175,228 @@ mod tests {
     }
 
     #[test]
-    fn dsp_library_path_sets_at_most_once_and_ignores_subsequent_changes() {
-        let slot: OnceLock<Option<String>> = OnceLock::new();
-        let mut applied = Vec::new();
-
-        let warn1 = init_dsp_library_path_once_with(&slot, Some("/app/files/dsp"), |v| {
-            applied.push(v.to_owned());
-        });
-        assert!(warn1.is_none());
+    fn merge_dsp_library_path_preserves_existing_and_normalizes_segments() {
         assert_eq!(
-            applied,
-            vec!["/app/files/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"]
+            merge_dsp_library_path(None, "/app/files/dsp"),
+            "/app/files/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+        assert_eq!(
+            merge_dsp_library_path(Some("/roar/dsp;/siren/dsp"), "/app/files/dsp"),
+            "/app/files/dsp;/roar/dsp;/siren/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+        assert_eq!(
+            merge_dsp_library_path(
+                Some("/roar/dsp;/app/files/dsp/;/vendor/dsp/cdsp/;/siren/dsp;/system/lib/rfsa/adsp/"),
+                "/app/files/dsp"
+            ),
+            "/roar/dsp;/app/files/dsp;/vendor/dsp/cdsp;/siren/dsp;/system/lib/rfsa/adsp"
+        );
+        assert_eq!(
+            merge_dsp_library_path(
+                Some(";;/app/dsp/;;/vendor/dsp/cdsp/;/app/dsp;;"),
+                "/app/dsp/"
+            ),
+            "/app/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+        assert_eq!(
+            merge_dsp_library_path(Some("///;/app/dsp/"), "/app/dsp"),
+            "/;/app/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+        assert_eq!(
+            merge_dsp_library_path(Some("/roar/dsp"), "///"),
+            "/;/roar/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+        assert_eq!(
+            merge_dsp_library_path(None, "/vendor/dsp/cdsp"),
+            "/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+        assert_eq!(
+            merge_dsp_library_path(Some("/roar/dsp"), ""),
+            "/roar/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+        assert_eq!(
+            merge_dsp_library_path(Some("/roar/dsp;/aegon/b"), "/aegon/a/;/aegon/b/;/aegon/a"),
+            "/aegon/a;/roar/dsp;/aegon/b;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+        );
+    }
+
+    #[test]
+    fn ensure_dsp_library_path_is_idempotent_noop_when_empty_and_recovers_from_clobber() {
+        let env: std::cell::RefCell<HashMap<String, String>> =
+            std::cell::RefCell::new(HashMap::new());
+        let apply = |dsp_dir: Option<&str>| {
+            let mut writes: Vec<(String, String)> = Vec::new();
+            ensure_dsp_library_path_with(
+                dsp_dir,
+                |k| env.borrow().get(k).cloned(),
+                |k, v| {
+                    writes.push((k.to_owned(), v.to_owned()));
+                    env.borrow_mut().insert(k.to_owned(), v.to_owned());
+                },
+            );
+            writes
+        };
+
+        assert!(apply(None).is_empty());
+        assert!(apply(Some("")).is_empty());
+        assert!(apply(Some(";;;")).is_empty());
+        assert!(env.borrow().is_empty());
+
+        let expected = "/app/files/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+        let writes = apply(Some("/app/files/dsp/"));
+        assert_eq!(
+            env.borrow().get("ADSP_LIBRARY_PATH").map(String::as_str),
+            Some(expected)
+        );
+        assert_eq!(
+            env.borrow().get("DSP_LIBRARY_PATH").map(String::as_str),
+            Some(expected)
+        );
+        assert_eq!(writes.len(), 2);
+
+        let writes = apply(Some("/app/files/dsp"));
+        assert!(writes.is_empty());
+
+        env.borrow_mut().insert(
+            "ADSP_LIBRARY_PATH".to_owned(),
+            "/siren/dsp".to_owned(),
+        );
+        env.borrow_mut().insert(
+            "DSP_LIBRARY_PATH".to_owned(),
+            "/roar/dsp".to_owned(),
+        );
+        let union_expected = "/app/files/dsp;/siren/dsp;/roar/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+        let writes = apply(Some("/app/files/dsp"));
+        assert_eq!(
+            env.borrow().get("ADSP_LIBRARY_PATH").map(String::as_str),
+            Some(union_expected)
+        );
+        assert_eq!(
+            env.borrow().get("DSP_LIBRARY_PATH").map(String::as_str),
+            Some(union_expected)
+        );
+        assert_eq!(writes.len(), 2);
+        assert!(apply(Some("/app/files/dsp")).is_empty());
+
+        env.borrow_mut().clear();
+        let multi_expected = "/aegon/a;/aegon/b;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+        let writes = apply(Some("/aegon/a/;/aegon/b"));
+        assert_eq!(
+            env.borrow().get("ADSP_LIBRARY_PATH").map(String::as_str),
+            Some(multi_expected)
+        );
+        assert_eq!(
+            env.borrow().get("DSP_LIBRARY_PATH").map(String::as_str),
+            Some(multi_expected)
+        );
+        assert_eq!(writes.len(), 2);
+        assert!(apply(Some("/aegon/a/;/aegon/b")).is_empty());
+    }
+
+    #[test]
+    fn fast_rpc_load_rejects_interior_nul_in_dsp_dir() {
+        let err = FastRpc::load(Some("/bad\0dir")).err().expect("must reject NUL");
+        assert!(err.contains("NUL"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn open_re_ensures_dsp_library_path_before_remote_handle64_open() {
+        static EVENTS: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+        static SEEN_ADSP: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+        unsafe extern "C" fn dummy_sc(_: u32, _: *mut c_void, _: u32) -> c_int { 0 }
+        unsafe extern "C" fn recording_open(_: *const c_char, h: *mut u64) -> c_int {
+            EVENTS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().push("open");
+            unsafe { *h = 9 };
+            0
+        }
+        unsafe extern "C" fn dummy_invoke(_: u64, _: u32, _: *mut RemoteArg) -> c_int { 0 }
+        unsafe extern "C" fn dummy_close(_: u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_alloc(_: c_int, _: u32, _: c_int) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn dummy_free(_: *mut c_void) {}
+
+        let rpc = FastRpc {
+            remote_session_control: dummy_sc,
+            remote_handle_control: None,
+            remote_handle64_open: recording_open,
+            remote_handle64_invoke: dummy_invoke,
+            remote_handle64_close: dummy_close,
+            remote_handle64_control: None,
+            rpcmem_alloc2: None,
+            rpcmem_alloc: dummy_alloc,
+            rpcmem_free: dummy_free,
+            rpcmem_to_fd: None,
+            remote_mem_map: None,
+            remote_mem_unmap: None,
+            dsp_arch: Some(0x75),
+            dsp_dir: Some("/app/files/dsp".to_owned()),
+        };
+
+        let events = EVENTS.get_or_init(|| Mutex::new(Vec::new()));
+        let seen_adsp = SEEN_ADSP.get_or_init(|| Mutex::new(None));
+        let env: std::cell::RefCell<HashMap<String, String>> =
+            std::cell::RefCell::new(HashMap::new());
+        env.borrow_mut().insert(
+            "ADSP_LIBRARY_PATH".to_owned(),
+            "/siren/dsp;/vendor/dsp/cdsp".to_owned(),
+        );
+        env.borrow_mut().insert(
+            "DSP_LIBRARY_PATH".to_owned(),
+            "/roar/dsp;/vendor/dsp/cdsp".to_owned(),
         );
 
-        let warn2 = init_dsp_library_path_once_with(&slot, Some("/app/files/dsp"), |v| {
-            applied.push(v.to_owned());
-        });
-        assert!(warn2.is_none());
-        assert_eq!(applied.len(), 1);
-
-        let warn3 = init_dsp_library_path_once_with(&slot, Some("/other/dsp"), |v| {
-            applied.push(v.to_owned());
-        });
-        assert!(warn3.as_deref().is_some_and(|w| w.contains("/other/dsp")));
-        assert_eq!(applied.len(), 1);
-
-        let empty_slot: OnceLock<Option<String>> = OnceLock::new();
-        let mut applied_empty = Vec::new();
-        assert!(
-            init_dsp_library_path_once_with(&empty_slot, Some(""), |v| {
-                applied_empty.push(v.to_owned());
+        events.lock().unwrap().clear();
+        let h1 = rpc
+            .open_with_env(DSP_SKEL_URI_V75, |dir| {
+                events.lock().unwrap().push("ensure_env");
+                assert_eq!(dir, Some("/app/files/dsp"));
+                ensure_dsp_library_path_with(
+                    dir,
+                    |k| env.borrow().get(k).cloned(),
+                    |k, v| {
+                        env.borrow_mut().insert(k.to_owned(), v.to_owned());
+                    },
+                );
+                *seen_adsp.lock().unwrap() = env.borrow().get("ADSP_LIBRARY_PATH").cloned();
             })
-            .is_none()
+            .unwrap();
+        assert_eq!(h1, 9);
+        assert_eq!(*events.lock().unwrap(), vec!["ensure_env", "open"]);
+        assert_eq!(
+            seen_adsp.lock().unwrap().as_deref(),
+            Some("/app/files/dsp;/siren/dsp;/vendor/dsp/cdsp;/roar/dsp;/system/lib/rfsa/adsp")
         );
-        assert!(applied_empty.is_empty());
-        let warn_late = init_dsp_library_path_once_with(&empty_slot, Some("/late/dsp"), |v| {
-            applied_empty.push(v.to_owned());
-        });
-        assert!(warn_late.as_deref().is_some_and(|w| w.contains("/late/dsp")));
-        assert!(applied_empty.is_empty());
+        assert_eq!(
+            env.borrow().get("DSP_LIBRARY_PATH").map(String::as_str),
+            Some("/app/files/dsp;/siren/dsp;/vendor/dsp/cdsp;/roar/dsp;/system/lib/rfsa/adsp")
+        );
+
+        env.borrow_mut().insert(
+            "ADSP_LIBRARY_PATH".to_owned(),
+            "/siren/dsp;/vendor/dsp/cdsp".to_owned(),
+        );
+        events.lock().unwrap().clear();
+        let h2 = rpc
+            .open_with_env(DSP_SKEL_URI_V75, |dir| {
+                events.lock().unwrap().push("ensure_env");
+                ensure_dsp_library_path_with(
+                    dir,
+                    |k| env.borrow().get(k).cloned(),
+                    |k, v| {
+                        env.borrow_mut().insert(k.to_owned(), v.to_owned());
+                    },
+                );
+                *seen_adsp.lock().unwrap() = env.borrow().get("ADSP_LIBRARY_PATH").cloned();
+            })
+            .unwrap();
+        assert_eq!(h2, 9);
+        assert_eq!(*events.lock().unwrap(), vec!["ensure_env", "open"]);
+        assert_eq!(
+            seen_adsp.lock().unwrap().as_deref(),
+            Some("/siren/dsp;/vendor/dsp/cdsp;/app/files/dsp;/roar/dsp;/system/lib/rfsa/adsp")
+        );
     }
 
     #[test]
@@ -1162,6 +1472,7 @@ mod tests {
             remote_mem_map: None,
             remote_mem_unmap: None,
             dsp_arch: None,
+            dsp_dir: None,
         };
 
         INIT_CALLS.store(0, Ordering::SeqCst);
@@ -1313,6 +1624,7 @@ mod tests {
             remote_mem_map: None,
             remote_mem_unmap: None,
             dsp_arch,
+            dsp_dir: None,
         };
 
         let calls = CALLS.get_or_init(|| Mutex::new(Vec::new()));
@@ -1381,6 +1693,7 @@ mod tests {
             remote_mem_map: None,
             remote_mem_unmap: None,
             dsp_arch: None,
+            dsp_dir: None,
         };
 
         assert_eq!(make_rpc(None).query_dsp_arch_ver(), Ok(None));
@@ -1452,6 +1765,7 @@ mod tests {
             remote_mem_map: Some(mock_map),
             remote_mem_unmap: Some(mock_unmap),
             dsp_arch: Some(0x68),
+            dsp_dir: None,
         };
         let mut byte = 0u8;
         let ptr = &mut byte as *mut u8;

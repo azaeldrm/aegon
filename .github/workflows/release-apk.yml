@@ -66,13 +66,31 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK platform, build-tools, NDK, and CMake
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install \
+          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=""
+          if [[ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          else
+            for cand in "${ANDROID_HOME}"/cmdline-tools/*/bin/sdkmanager; do
+              if [[ -x "${cand}" ]]; then
+                SDKMANAGER="${cand}"
+                break
+              fi
+            done
+          fi
+          if [[ -z "${SDKMANAGER}" ]]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+          if [[ -z "${SDKMANAGER}" ]]; then
+            echo "ERROR: sdkmanager not found under ${ANDROID_HOME}/cmdline-tools or PATH" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=${ANDROID_HOME}" >> "${GITHUB_ENV}"
+          dirname "${SDKMANAGER}" >> "${GITHUB_PATH}"
+          yes | "${SDKMANAGER}" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --sdk_root="${ANDROID_HOME}" --install \
             "platforms;android-${ANDROID_COMPILE_SDK}" \
             "build-tools;${ANDROID_BUILD_TOOLS}" \
             "ndk;${ANDROID_NDK_VERSION}" \
