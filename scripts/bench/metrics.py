@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 DEFAULT_MAX_SWAP_MIB = 64.0
+DEFAULT_MAX_TEMP_C = 36.0
 
 _CSV_COLUMNS = (
     "sample",
@@ -20,7 +21,7 @@ _CSV_COLUMNS = (
     "pss_shmem_kb",
     "swappss_kb",
 )
-_CSV_HEADER = ",".join(_CSV_COLUMNS)
+CSV_HEADER = ",".join(_CSV_COLUMNS)
 _LOADED_RE = re.compile(r"^Loaded\s+(.+?)\s+in\s+([0-9.]+)\s+ms\s*$", re.M)
 _LOADED_DRAFT_RE = re.compile(r"^Loaded\s+draft\s+model\s+(.+?)\s+in\s+([0-9.]+)\s+ms\s*$", re.M)
 _SESSION_CTX_RE = re.compile(r"^Session\s+context:\s+(\d+)\s+tokens\s*$", re.M)
@@ -43,8 +44,11 @@ _SPEC_RE = re.compile(
     re.M,
 )
 _MEMORY_RE = re.compile(
-    r"^\s*Memory:\s+Peak\s+RSS\s+\(VmHWM\)\s+([0-9.]+)\s+MiB"
-    r"(?:,\s*Current\s+RSS\s+\(VmRSS\)\s+([0-9.]+)\s+MiB)?",
+    r"^\s*Memory:\s+(?:"
+    r"Peak\s+RSS\s+\(VmHWM\)\s+([0-9.]+)\s+MiB"
+    r"(?:,\s*Current\s+RSS\s+\(VmRSS\)\s+([0-9.]+)\s+MiB)?"
+    r"|Current\s+RSS\s+\(VmRSS\)\s+([0-9.]+)\s+MiB"
+    r")",
     re.M,
 )
 _REPEATED_NEWLINES_RE = re.compile(r"\n{8,}")
@@ -78,26 +82,20 @@ def build_sampler_script() -> str:
         'if [ "$1" = "--" ]; then',
         "  shift",
         "fi",
-        "START_BATT=$(dumpsys battery | awk '",
-        "  /^[[:space:]]*level:/ { lvl=$2; seen_lvl=1 }",
-        "  /^[[:space:]]*temperature:/ { temp=$2; seen_temp=1 }",
-        '  END { if (seen_temp && seen_lvl) printf "%d %d\\n", temp+0, lvl+0 }',
-        "')",
-        "PRE_MA_KB=$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo)",
-        'MIN_MA_KB="$SETTLED_MA_KB"',
-        'if [ "$PRE_MA_KB" -gt 0 ] && [ "$MIN_MA_KB" -le 0 -o "$PRE_MA_KB" -lt "$MIN_MA_KB" ]; then',
-        '  MIN_MA_KB="$PRE_MA_KB"',
-        "fi",
-        "PEAK_PSS_KB=0",
-        "PEAK_PSS_ANON_KB=0",
-        "PEAK_PSS_FILE_KB=0",
-        "PEAK_PSS_SHMEM_KB=0",
-        "PEAK_SWAPPSS_KB=0",
-        "MAX_SWAPPSS_KB=0",
-        "MAX_PSS_PLUS_SWAP_KB=0",
-        "PEAK_VMHWM_KB=0",
+        "read_battery() {",
+        "  dumpsys battery | awk '",
+        "    /^[[:space:]]*level:/ { lvl=$2; seen_lvl=1 }",
+        "    /^[[:space:]]*temperature:/ { temp=$2; seen_temp=1 }",
+        '    END { if (seen_temp && seen_lvl) printf "%d %d\\n", temp+0, lvl+0 }',
+        "  '",
+        "}",
+        "read_mem_avail() {",
+        "  awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo 2>/dev/null",
+        "}",
+        "START_BATT=$(read_battery)",
+        "PRE_MA_KB=$(read_mem_avail)",
         "SAMPLES=0",
-        f'echo "{_CSV_HEADER}" > "$CSV_LOG"',
+        f'echo "{CSV_HEADER}" > "$CSV_LOG"',
         '"$@" > "$OUT_LOG" 2> "$ERR_LOG" &',
         "PID=$!",
         'while kill -0 "$PID" 2>/dev/null; do',
@@ -117,69 +115,26 @@ def build_sampler_script() -> str:
         "      MA=$1; HWM=$2; PSS=$3; PA=$4; PF=$5; PS=$6; SP=$7",
         "      SAMPLES=$((SAMPLES + 1))",
         '      echo "$SAMPLES,$MA,$HWM,$PSS,$PA,$PF,$PS,$SP" >> "$CSV_LOG"',
-        '      if [ "$MA" -gt 0 ] && [ "$MIN_MA_KB" -le 0 -o "$MA" -lt "$MIN_MA_KB" ]; then',
-        "        MIN_MA_KB=$MA",
-        "      fi",
-        '      if [ "$HWM" -gt "$PEAK_VMHWM_KB" ]; then',
-        "        PEAK_VMHWM_KB=$HWM",
-        "      fi",
-        '      if [ "$PSS" -gt "$PEAK_PSS_KB" ]; then',
-        "        PEAK_PSS_KB=$PSS",
-        "        PEAK_PSS_ANON_KB=$PA",
-        "        PEAK_PSS_FILE_KB=$PF",
-        "        PEAK_PSS_SHMEM_KB=$PS",
-        "        PEAK_SWAPPSS_KB=$SP",
-        "      fi",
-        '      if [ "$SP" -gt "$MAX_SWAPPSS_KB" ]; then',
-        "        MAX_SWAPPSS_KB=$SP",
-        "      fi",
-        "      SUM=$((PSS + SP))",
-        '      if [ "$SUM" -gt "$MAX_PSS_PLUS_SWAP_KB" ]; then',
-        "        MAX_PSS_PLUS_SWAP_KB=$SUM",
-        "      fi",
         "    fi",
         "  else",
-        "    MA=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo 2>/dev/null)",
+        "    MA=$(read_mem_avail)",
         '    if [ -n "$MA" ] && [ "$MA" -gt 0 ]; then',
         "      SAMPLES=$((SAMPLES + 1))",
         '      echo "$SAMPLES,$MA,0,0,0,0,0,0" >> "$CSV_LOG"',
-        '      if [ "$MIN_MA_KB" -le 0 ] || [ "$MA" -lt "$MIN_MA_KB" ]; then',
-        "        MIN_MA_KB=$MA",
-        "      fi",
         "    fi",
         "  fi",
         "  sleep 0.2",
         "done",
         'wait "$PID"',
         "RC=$?",
-        "END_BATT=$(dumpsys battery | awk '",
-        "  /^[[:space:]]*level:/ { lvl=$2; seen_lvl=1 }",
-        "  /^[[:space:]]*temperature:/ { temp=$2; seen_temp=1 }",
-        '  END { if (seen_temp && seen_lvl) printf "%d %d\\n", temp+0, lvl+0 }',
-        "')",
-        "POST_MA_KB=$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo)",
-        'if [ "$SETTLED_MA_KB" -gt 0 ] && [ "$MIN_MA_KB" -gt 0 ]; then',
-        "  DELTA_MA_KB=$((SETTLED_MA_KB - MIN_MA_KB))",
-        "else",
-        "  DELTA_MA_KB=0",
-        "fi",
+        "END_BATT=$(read_battery)",
+        "POST_MA_KB=$(read_mem_avail)",
         'echo "EXIT_CODE=$RC"',
         'echo "SAMPLES=$SAMPLES"',
         'echo "START_TEMP_BATT=$START_BATT"',
         'echo "END_TEMP_BATT=$END_BATT"',
-        'echo "SETTLED_MEM_AVAIL_KB=$SETTLED_MA_KB"',
         'echo "PRE_LAUNCH_MEM_AVAIL_KB=$PRE_MA_KB"',
-        'echo "MIN_MEM_AVAIL_KB=$MIN_MA_KB"',
         'echo "POST_MEM_AVAIL_KB=$POST_MA_KB"',
-        'echo "DELTA_MEM_AVAIL_KB=$DELTA_MA_KB"',
-        'echo "PEAK_PSS_KB=$PEAK_PSS_KB"',
-        'echo "PEAK_PSS_ANON_KB=$PEAK_PSS_ANON_KB"',
-        'echo "PEAK_PSS_FILE_KB=$PEAK_PSS_FILE_KB"',
-        'echo "PEAK_PSS_SHMEM_KB=$PEAK_PSS_SHMEM_KB"',
-        'echo "PEAK_SWAPPSS_KB=$PEAK_SWAPPSS_KB"',
-        'echo "MAX_SWAPPSS_KB=$MAX_SWAPPSS_KB"',
-        'echo "MAX_PSS_PLUS_SWAP_KB=$MAX_PSS_PLUS_SWAP_KB"',
-        'echo "PEAK_VMHWM_KB=$PEAK_VMHWM_KB"',
         'exit "$RC"',
     ]
     return "\n".join(lines) + "\n"
@@ -381,8 +336,9 @@ class AegonCliStats:
 class ValidityThresholds:
     max_swap_mib: float = DEFAULT_MAX_SWAP_MIB
     min_avail_mib: float = 0.0
-    max_temp_c: float = 36.0
+    max_temp_c: float = DEFAULT_MAX_TEMP_C
     expect_spec_off: bool = True
+    expect_drafter_active: bool = False
 
 
 def parse_mem_csv_checked(csv_text: str) -> tuple[list[MemSample], int]:
@@ -571,8 +527,9 @@ def parse_aegon_stats(stderr_text: str) -> AegonCliStats:
         )
 
     mem_match = _MEMORY_RE.search(stderr_text)
-    cli_vmhwm_mib = float(mem_match.group(1)) if mem_match else None
-    cli_vmrss_mib = float(mem_match.group(2)) if mem_match and mem_match.group(2) else None
+    cli_vmhwm_mib = float(mem_match.group(1)) if mem_match and mem_match.group(1) else None
+    rss_str = (mem_match.group(2) or mem_match.group(3)) if mem_match else None
+    cli_vmrss_mib = float(rss_str) if rss_str else None
 
     return AegonCliStats(
         active_backend=active_backend,
@@ -704,6 +661,8 @@ def evaluate_validity(
             or sp.mtp_drafted > 0
         ):
             reasons.append("spec_leak")
+    if thresholds.expect_drafter_active and (stats is None or stats.draft_load_ms is None or stats.spec is None):
+        reasons.append("drafter_inactive")
     if logcat_faults:
         reasons.append("logcat_fault")
     return (len(reasons) == 0, reasons)

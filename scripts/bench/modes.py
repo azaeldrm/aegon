@@ -8,10 +8,11 @@ import posixpath
 import re
 import shlex
 import signal
+import subprocess
 import tempfile
 import threading
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from .adb import (
 )
 from .metrics import (
     DEFAULT_MAX_SWAP_MIB,
+    DEFAULT_MAX_TEMP_C,
     ValidityThresholds,
     analyze_memory,
     build_sampler_script,
@@ -38,7 +40,6 @@ from .metrics import (
 )
 from .preflight import (
     DEFAULT_EXTRA_FORCE_STOP,
-    DEFAULT_MAX_TEMP_C,
     DEFAULT_MIN_BATTERY,
     PreflightConfig,
     PreflightError,
@@ -60,6 +61,7 @@ DEFAULT_QUALIFY_TOKENS = 48
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BYTES_RE = re.compile(r"^\s*(\d+)\b")
+_MANIFEST_ROOT_KEYS = frozenset({"name", "defaults", "runs", "models"})
 _MANIFEST_PATH_KEYS = frozenset({"dist_dir", "prompt_file", "stage_lan", "push_model", "stage_draft_lan", "push_draft"})
 _MANIFEST_BOOL_KEYS = frozenset({"with_drafter", "include_plain_baseline", "moe_prewarm", "overwrite_model"})
 _MANIFEST_INT_KEYS = frozenset(
@@ -178,6 +180,28 @@ class RunConfig:
     extra_env: dict[str, str] = field(default_factory=dict)
 
 
+def _size_fields(
+    model_size_bytes: int | None,
+    model_size_gib: float | None,
+    model_size_decimal_gb: float | None,
+) -> dict[str, Any]:
+    return {
+        "model_size_bytes": model_size_bytes,
+        "model_size_gib": round(model_size_gib, 2) if model_size_gib is not None else None,
+        "model_size_decimal_gb": round(model_size_decimal_gb, 2) if model_size_decimal_gb is not None else None,
+    }
+
+
+def _preflight_config(config: RunConfig) -> PreflightConfig:
+    return PreflightConfig(
+        min_battery=config.min_battery,
+        max_temp_c=config.max_temp_c,
+        min_avail_mib=config.min_avail_mib,
+        extra_force_stop=config.extra_force_stop,
+        keep_packages=config.keep_packages,
+    )
+
+
 @dataclass
 class DeviceArtifacts:
     run_id: str
@@ -208,11 +232,7 @@ class DeviceArtifacts:
             "aegon_probe": self.aegon_probe,
             "model_path": self.model_path,
             "model_sha256": self.model_sha256,
-            "model_size_bytes": self.model_size_bytes,
-            "model_size_gib": round(self.model_size_gib, 2) if self.model_size_gib is not None else None,
-            "model_size_decimal_gb": (
-                round(self.model_size_decimal_gb, 2) if self.model_size_decimal_gb is not None else None
-            ),
+            **_size_fields(self.model_size_bytes, self.model_size_gib, self.model_size_decimal_gb),
             "binary_sha256": dict(self.binary_sha256),
             "draft_sha256": dict(self.draft_sha256),
         }
@@ -246,11 +266,9 @@ def _resolve_model_sizes(
     model_size_gib: float | None,
     model_size_gb: float | None,
 ) -> tuple[int | None, float | None, float | None]:
-    if model_size_gib is not None and model_size_gb is not None:
-        raise ValueError("cannot pass both --model-size-gib and --model-size-gb")
-    if model_size_gib is not None and model_size_gib > 0:
+    if model_size_gib is not None:
         return (None, model_size_gib, model_size_gib * (1024.0**3) / (1000.0**3))
-    if model_size_gb is not None and model_size_gb > 0:
+    if model_size_gb is not None:
         return (None, model_size_gb * (1000.0**3) / (1024.0**3), model_size_gb)
     size_bytes = _query_remote_size_bytes(adb, model_path)
     if size_bytes is None:
@@ -259,11 +277,6 @@ def _resolve_model_sizes(
 
 
 def _prepare_artifacts(adb: AdbClient, config: RunConfig, run_id: str) -> DeviceArtifacts:
-    if config.stage_draft_lan is not None and config.push_draft is not None:
-        raise ValueError("cannot pass both --stage-draft-lan and --push-draft")
-    if (config.stage_draft_lan is not None or config.push_draft is not None) and not config.draft_model:
-        raise ValueError("--stage-draft-lan/--push-draft requires --draft-model")
-
     rdir = run_dir_for(run_id)
     tdir = tmp_dir_for(run_id)
     ldir = f"{rdir}/logs"
@@ -531,9 +544,7 @@ def _validate_mem_margin_mb(value: int | None) -> None:
 
 
 def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
-    if config.with_drafter and not config.draft_model:
-        raise ValueError("--with-drafter requires --draft-model")
-    _validate_mem_margin_mb(config.mem_margin_mb)
+    validate_run_config(config)
     drafter_backend = validate_backend(config.drafter_backend)
     run_id = validate_run_id(config.run_id) if config.run_id else generate_run_id("qualify")
     cleanup: dict[str, Any] = {"run_dir": run_dir_for(run_id), "removed": False, "stray_procs": []}
@@ -559,14 +570,7 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                 tmp_dir=artifacts.tmp_dir,
             )
 
-            preflight_cfg = PreflightConfig(
-                min_battery=config.min_battery,
-                max_temp_c=config.max_temp_c,
-                min_avail_mib=config.min_avail_mib,
-                extra_force_stop=config.extra_force_stop,
-                keep_packages=config.keep_packages,
-            )
-            pf = run_preflight(adb, preflight_cfg)
+            pf = run_preflight(adb, _preflight_config(config))
             preflight_dict = pf.to_dict()
 
             prompt_remote = f"{artifacts.run_dir}/qualify_prompt.txt"
@@ -734,7 +738,7 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                 f"qualify greedy_cpu_vulkan_parity {'PASS' if parity_ok else 'FAIL'} ({parity_entry['status']})",
             )
 
-            if config.with_drafter and config.draft_model:
+            if config.with_drafter:
                 draft_env = {k: v for k, v in config.extra_env.items() if k != "AEGON_SPECULATIVE"}
                 if config.mem_margin_mb is not None:
                     draft_env["AEGON_MEM_MARGIN_MB"] = str(config.mem_margin_mb)
@@ -777,10 +781,13 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                     loops=config.loops,
                 )
                 draft_out = draft_res["output"]
-                draft_backend_actual = draft_res["stats"].active_backend
+                draft_stats = draft_res["stats"]
+                draft_backend_actual = draft_stats.active_backend
+                draft_active = draft_stats.draft_load_ms is not None and draft_stats.spec is not None
                 draft_ok = (
                     baseline_ok
                     and draft_res["exit_code"] == 0
+                    and draft_active
                     and draft_backend_actual is not None
                     and draft_backend_actual.lower() == drafter_backend
                     and bool(draft_out.strip())
@@ -794,11 +801,12 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
                     "backend": drafter_backend,
                     "active_backend": draft_backend_actual,
                     "draft_model": config.draft_model,
+                    "draft_load_ms": draft_stats.draft_load_ms,
                     "exit_code": draft_res["exit_code"],
                     "logcat_faults": draft_res["logcat_faults"],
                     "logcat_fallback": draft_res["logcat_fallback"],
                     "mismatch_index": dm_idx,
-                    "spec": draft_res["stats"].spec.to_dict() if draft_res["stats"].spec else None,
+                    "spec": draft_stats.spec.to_dict() if draft_stats.spec else None,
                 }
                 if dm_idx is not None:
                     start = max(0, dm_idx - 20)
@@ -817,9 +825,7 @@ def run_qualify(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
         "mode": "qualify",
         "model_name": config.model_name or posixpath.basename(config.model),
         "model_path": config.model,
-        "model_size_bytes": model_size_bytes,
-        "model_size_gib": round(model_size_gib, 2) if model_size_gib is not None else None,
-        "model_size_decimal_gb": round(model_size_decimal_gb, 2) if model_size_decimal_gb is not None else None,
+        **_size_fields(model_size_bytes, model_size_gib, model_size_decimal_gb),
         "mem_margin_mb": config.mem_margin_mb,
         "passed": passed,
         "device": device,
@@ -841,14 +847,7 @@ def _execute_bench_case(
     repeat: int,
     spec_mode: str,
 ) -> dict[str, Any]:
-    preflight_cfg = PreflightConfig(
-        min_battery=config.min_battery,
-        max_temp_c=config.max_temp_c,
-        min_avail_mib=config.min_avail_mib,
-        extra_force_stop=config.extra_force_stop,
-        keep_packages=config.keep_packages,
-    )
-    pf = run_preflight(adb, preflight_cfg)
+    pf = run_preflight(adb, _preflight_config(config))
     since_ts = adb.device_timestamp()
 
     env_vars: dict[str, str] = dict(config.extra_env)
@@ -912,6 +911,7 @@ def _execute_bench_case(
         min_avail_mib=config.min_avail_mib,
         max_temp_c=config.max_temp_c,
         expect_spec_off=expect_spec_off,
+        expect_drafter_active=(spec_mode == "drafter"),
     )
     valid, invalid_reasons = evaluate_validity(
         exit_code=exit_code,
@@ -946,6 +946,7 @@ def _execute_bench_case(
         "malformed_samples": malformed_rows,
         "logcat_fallback": logcat_fallback,
         "sampler_stderr": sampler_stderr[:500],
+        "cli_stderr_tail": err_text.strip()[-1000:] if exit_code != 0 and err_text.strip() else "",
         "preflight": pf.to_dict(),
         "stats": stats.to_dict(),
         "memory": memory.to_dict(),
@@ -956,9 +957,7 @@ def _execute_bench_case(
 
 
 def run_bench(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
-    if config.with_drafter and not config.draft_model:
-        raise ValueError("--with-drafter requires --draft-model")
-    _validate_mem_margin_mb(config.mem_margin_mb)
+    validate_run_config(config)
     backends = tuple(validate_backend(b) for b in config.backends)
     drafter_backend = validate_backend(config.drafter_backend)
     run_id = validate_run_id(config.run_id) if config.run_id else generate_run_id("bench")
@@ -1019,13 +1018,11 @@ def run_bench(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
             cleanup = _safe_cleanup(adb, run_id)
 
     all_valid = bool(runs) and all(r["valid"] for r in runs) and _cleanup_passed(cleanup)
-    return {
+    report: dict[str, Any] = {
         "mode": "bench",
         "model_name": config.model_name or posixpath.basename(config.model),
         "model_path": config.model,
-        "model_size_bytes": model_size_bytes,
-        "model_size_gib": round(model_size_gib, 2) if model_size_gib is not None else None,
-        "model_size_decimal_gb": round(model_size_decimal_gb, 2) if model_size_decimal_gb is not None else None,
+        **_size_fields(model_size_bytes, model_size_gib, model_size_decimal_gb),
         "max_ctx": config.max_ctx,
         "max_tokens": config.max_tokens,
         "repeats": config.repeats,
@@ -1036,6 +1033,9 @@ def run_bench(adb: AdbClient, config: RunConfig) -> dict[str, Any]:
         "runs": runs,
         "cleanup": cleanup,
     }
+    report["summary"] = summarize_bench_runs(runs)
+    report["site_rows"] = build_site_rows(report)
+    return report
 
 
 def _validate_manifest_keys(mapping: dict[str, Any], ctx: str) -> None:
@@ -1055,7 +1055,7 @@ def _resolve_manifest_path(value: Any, key: str, ctx: str, manifest_dir: Path) -
     return path if path.is_absolute() else (manifest_dir / path)
 
 
-def _parse_manifest_list_or_csv(value: Any, key: str, ctx: str) -> tuple[str, ...]:
+def split_csv_or_list(value: Any, key: str, ctx: str) -> tuple[str, ...]:
     if isinstance(value, str):
         return tuple(item.strip() for item in value.split(",") if item.strip())
     if isinstance(value, list) and all(isinstance(item, str) for item in value):
@@ -1083,7 +1083,7 @@ def _parse_manifest_value(key: str, value: Any, ctx: str, manifest_dir: Path) ->
             raise ValueError(f"{ctx}: '{key}' must be a number")
         return float(value)
     if key in ("backends", "keep_packages"):
-        return _parse_manifest_list_or_csv(value, key, ctx)
+        return split_csv_or_list(value, key, ctx)
     if key == "modes":
         if not isinstance(value, list) or not value or not all(isinstance(m, str) for m in value):
             raise ValueError(f"{ctx}: 'modes' must be a non-empty list of mode strings")
@@ -1097,7 +1097,7 @@ def _parse_manifest_value(key: str, value: Any, ctx: str, manifest_dir: Path) ->
     raise ValueError(f"unknown key in {ctx}: {key}")
 
 
-def _validate_run_config(cfg: RunConfig, ctx: str) -> None:
+def validate_run_config(cfg: RunConfig, ctx: str = "config") -> None:
     if cfg.mode not in VALID_MODES:
         raise ValueError(f"{ctx}: invalid mode {cfg.mode!r}; expected one of: bench, qualify")
     if not isinstance(cfg.model, str) or not cfg.model.strip():
@@ -1135,12 +1135,16 @@ def _validate_run_config(cfg: RunConfig, ctx: str) -> None:
     if cfg.expect_auto_backend not in VALID_AUTO_EXPECTATIONS:
         allowed = ", ".join(sorted(VALID_AUTO_EXPECTATIONS))
         raise ValueError(f"{ctx}: invalid expect_auto_backend {cfg.expect_auto_backend!r}; expected one of: {allowed}")
+    if cfg.stage_lan is not None and cfg.push_model is not None:
+        raise ValueError(f"{ctx}: cannot set both stage_lan and push_model")
     if cfg.stage_draft_lan is not None and cfg.push_draft is not None:
         raise ValueError(f"{ctx}: cannot set both stage_draft_lan and push_draft")
     if (cfg.stage_draft_lan is not None or cfg.push_draft is not None) and not cfg.draft_model:
         raise ValueError(f"{ctx}: stage_draft_lan/push_draft requires draft_model")
     if cfg.with_drafter and not cfg.draft_model:
         raise ValueError(f"{ctx}: with_drafter requires draft_model")
+    if cfg.include_plain_baseline and not cfg.with_drafter:
+        raise ValueError(f"{ctx}: include_plain_baseline requires with_drafter")
 
 
 def load_suite_manifest(
@@ -1153,6 +1157,12 @@ def load_suite_manifest(
     data = json.loads(raw_text)
     if not isinstance(data, dict):
         raise ValueError("suite manifest root must be a JSON object")
+
+    unknown_root = sorted(set(data.keys()) - _MANIFEST_ROOT_KEYS)
+    if unknown_root:
+        raise ValueError(f"unknown key(s) in suite manifest root: {', '.join(unknown_root)}")
+    if "runs" in data and "models" in data:
+        raise ValueError("suite manifest cannot contain both 'runs' and 'models'")
 
     raw_name = data.get("name")
     if raw_name is None:
@@ -1171,6 +1181,8 @@ def load_suite_manifest(
         defaults: dict[str, Any] = {}
     elif isinstance(raw_defaults, dict):
         _validate_manifest_keys(raw_defaults, "suite manifest 'defaults'")
+        if "run_id" in raw_defaults:
+            raise ValueError("suite manifest 'defaults': 'run_id' is not allowed")
         defaults = dict(raw_defaults)
     else:
         raise ValueError("suite manifest 'defaults' must be a JSON object")
@@ -1203,56 +1215,18 @@ def load_suite_manifest(
         if "model" not in parsed or not isinstance(parsed["model"], str) or not parsed["model"].strip():
             raise ValueError(f"{ctx}: missing or empty 'model'")
 
+        overrides = {key: val for key, val in parsed.items() if key != "model"}
         for mode_name in modes:
-            kwargs: dict[str, Any] = {
+            changes: dict[str, Any] = {
                 "mode": mode_name,
-                "serial": base_config.serial,
                 "model": parsed["model"],
-                "model_name": base_config.model_name,
-                "model_size_gib": base_config.model_size_gib,
-                "model_size_gb": base_config.model_size_gb,
-                "dist_dir": base_config.dist_dir,
-                "aegon_cli": base_config.aegon_cli,
-                "dsp_dir": base_config.dsp_dir,
-                "draft_model": base_config.draft_model,
-                "with_drafter": base_config.with_drafter,
-                "include_plain_baseline": base_config.include_plain_baseline,
-                "drafter_backend": base_config.drafter_backend,
-                "backends": base_config.backends,
-                "max_ctx": base_config.max_ctx,
-                "max_tokens": base_config.max_tokens,
-                "qualify_tokens": base_config.qualify_tokens,
-                "qualify_prompt": base_config.qualify_prompt,
-                "prompt_file": base_config.prompt_file,
-                "loops": base_config.loops,
-                "moe_prewarm": base_config.moe_prewarm,
-                "repeats": base_config.repeats,
-                "min_battery": base_config.min_battery,
-                "max_temp_c": base_config.max_temp_c,
-                "min_avail_mib": base_config.min_avail_mib,
-                "max_swap_mib": base_config.max_swap_mib,
-                "mem_margin_mb": base_config.mem_margin_mb,
-                "expect_auto_backend": base_config.expect_auto_backend,
-                "stage_lan": base_config.stage_lan,
-                "lan_host": base_config.lan_host,
-                "lan_port": base_config.lan_port,
-                "limit_rate": base_config.limit_rate,
-                "push_model": base_config.push_model,
-                "stage_draft_lan": base_config.stage_draft_lan,
-                "push_draft": base_config.push_draft,
-                "overwrite_model": base_config.overwrite_model,
-                "model_sha256": base_config.model_sha256,
-                "run_id": base_config.run_id,
-                "keep_packages": base_config.keep_packages,
-                "extra_force_stop": base_config.extra_force_stop,
+                "model_name": None,
+                "run_id": None,
                 "extra_env": dict(base_config.extra_env),
+                **overrides,
             }
-            for key, val in parsed.items():
-                if key == "model":
-                    continue
-                kwargs[key] = val
-            cfg = RunConfig(**kwargs)
-            _validate_run_config(cfg, f"{ctx} ({mode_name})")
+            cfg = replace(base_config, **changes)
+            validate_run_config(cfg, f"{ctx} ({mode_name})")
             configs.append(cfg)
 
     return (suite_name, configs)
@@ -1277,11 +1251,9 @@ def run_suite(
                 entry = run_qualify(adb, cfg)
             elif cfg.mode == "bench":
                 entry = run_bench(adb, cfg)
-                entry["summary"] = summarize_bench_runs(entry["runs"])
-                entry["site_rows"] = build_site_rows(entry)
             else:
                 raise ValueError(f"unsupported mode: {cfg.mode!r}")
-        except (AdbError, PreflightError, ValueError, FileNotFoundError) as exc:
+        except (AdbError, PreflightError, ValueError, FileNotFoundError, OSError, subprocess.SubprocessError) as exc:
             entry = {
                 "mode": cfg.mode,
                 "model_name": model_label,

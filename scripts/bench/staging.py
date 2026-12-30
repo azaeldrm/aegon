@@ -2,19 +2,18 @@ from __future__ import annotations
 
 import hmac
 import http.server
-import posixpath
 import re
 import secrets
 import shlex
 import socket
 import threading
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .adb import (
-    SHARED_MODELS_PREFIX,
     AdbClient,
     AdbError,
     Sha256MismatchError,
@@ -241,28 +240,29 @@ def stage_file_lan(
     timeout: float = 1800.0,
     overwrite_existing: bool = True,
 ) -> str:
-    target = assert_safe_write_path(remote_path, allow_shared_model=True)
     local = Path(local_path).resolve()
     if not local.is_file():
         raise FileNotFoundError(f"local file not found: {local_path}")
     expected = adb.sha256_local(local)
-    existing = adb.sha256_remote(target)
-    if existing == expected:
+    target, already_cached = adb.prepare_remote_target(
+        remote_path,
+        expected,
+        allow_shared_model=True,
+        overwrite_existing=overwrite_existing,
+    )
+    if already_cached:
         emit_progress("stage", f"cached {target} ({expected[:12]})")
         return expected
-    if existing is not None and not overwrite_existing and target.startswith(f"{SHARED_MODELS_PREFIX}/"):
-        raise UnsafePathError(
-            f"refusing to overwrite existing shared model {target} (existing={existing}, local={expected}); "
-            "pass --overwrite-model to replace it"
-        )
+    part_path = f"{target}.aegon.part.{expected[:12]}"
+    part_sha = adb.sha256_remote(part_path)
+    if part_sha == expected:
+        adb.shell(f"mv -f -- {shlex.quote(part_path)} {shlex.quote(target)}", check=True)
+        emit_progress("stage", f"verified {target} ({part_sha[:12]})")
+        return part_sha
     curl_probe = adb.shell("command -v curl >/dev/null 2>&1", check=False)
     if curl_probe.returncode != 0:
         raise AdbError("device lacks 'curl' required for --stage-lan; install curl or use --push-model")
-    parent = posixpath.dirname(target)
-    if parent:
-        adb.shell(f"mkdir -p {shlex.quote(parent)}", check=True)
     emit_progress("stage", f"lan {local.name} -> {target}")
-    part_path = f"{target}.aegon.part.{expected[:12]}"
     host = advertise_host or detect_lan_ip()
     token = secrets.token_urlsafe(16)
     server = RangeRequestServer(
@@ -280,6 +280,10 @@ def stage_file_lan(
             cmd_parts.extend(["--limit-rate", shlex.quote(limit_rate)])
         cmd_parts.extend(["-o", shlex.quote(part_path), shlex.quote(url)])
         adb.shell(" ".join(cmd_parts), timeout=timeout, check=True)
+    except AdbError as exc:
+        if "416" in str(exc):
+            adb.shell(f"rm -f -- {shlex.quote(part_path)}", check=False)
+        raise
     finally:
         server.close()
     try:
@@ -310,6 +314,25 @@ def collect_draft_dir_files(local_dir: Path) -> list[tuple[str, Path]]:
     return [("config.json", config_path), *safetensors]
 
 
+def _stage_draft_dir(
+    local_dir: Path,
+    remote_dir: str,
+    label: str,
+    transfer_fn: Callable[[Path, str], str],
+) -> dict[str, str]:
+    base = remote_dir.rstrip("/")
+    if not base:
+        raise UnsafePathError("draft remote_dir must be non-empty")
+    files = collect_draft_dir_files(local_dir)
+    for name, _ in files:
+        assert_safe_write_path(f"{base}/{name}", allow_shared_model=True)
+    emit_progress("stage", f"draft {label} {local_dir} -> {base} ({len(files)} files)")
+    verified: dict[str, str] = {}
+    for name, file_path in files:
+        verified[name] = transfer_fn(file_path, f"{base}/{name}")
+    return verified
+
+
 def stage_draft_dir_lan(
     adb: AdbClient,
     local_dir: Path,
@@ -322,27 +345,22 @@ def stage_draft_dir_lan(
     timeout: float = 1800.0,
     overwrite_existing: bool = False,
 ) -> dict[str, str]:
-    base = remote_dir.rstrip("/")
-    if not base:
-        raise UnsafePathError("draft remote_dir must be non-empty")
-    files = collect_draft_dir_files(local_dir)
-    for name, _ in files:
-        assert_safe_write_path(f"{base}/{name}", allow_shared_model=True)
-    emit_progress("stage", f"draft lan {local_dir} -> {base} ({len(files)} files)")
-    verified: dict[str, str] = {}
-    for name, file_path in files:
-        verified[name] = stage_file_lan(
+    return _stage_draft_dir(
+        local_dir,
+        remote_dir,
+        "lan",
+        lambda file_path, remote_path: stage_file_lan(
             adb,
             file_path,
-            f"{base}/{name}",
+            remote_path,
             bind_host=bind_host,
             advertise_host=advertise_host,
             port=port,
             limit_rate=limit_rate,
             timeout=timeout,
             overwrite_existing=overwrite_existing,
-        )
-    return verified
+        ),
+    )
 
 
 def push_draft_dir(
@@ -352,22 +370,17 @@ def push_draft_dir(
     *,
     overwrite_existing: bool = False,
 ) -> dict[str, str]:
-    base = remote_dir.rstrip("/")
-    if not base:
-        raise UnsafePathError("draft remote_dir must be non-empty")
-    files = collect_draft_dir_files(local_dir)
-    for name, _ in files:
-        assert_safe_write_path(f"{base}/{name}", allow_shared_model=True)
-    emit_progress("stage", f"draft push {local_dir} -> {base} ({len(files)} files)")
-    verified: dict[str, str] = {}
-    for name, file_path in files:
-        verified[name] = adb.push_verified(
+    return _stage_draft_dir(
+        local_dir,
+        remote_dir,
+        "push",
+        lambda file_path, remote_path: adb.push_verified(
             file_path,
-            f"{base}/{name}",
+            remote_path,
             allow_shared_model=True,
             overwrite_existing=overwrite_existing,
-        )
-    return verified
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -380,17 +393,6 @@ class StagedBinaries:
     sha256: dict[str, str]
     aegon_probe: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "bin_dir": self.bin_dir,
-            "dsp_dir": self.dsp_dir,
-            "aegon_cli": self.aegon_cli,
-            "libaegon": self.libaegon,
-            "dsp_skel": self.dsp_skel,
-            "aegon_probe": self.aegon_probe,
-            "sha256": dict(self.sha256),
-        }
-
 
 def _find_optional(candidates: tuple[Path, ...]) -> Path | None:
     for candidate in candidates:
@@ -400,9 +402,9 @@ def _find_optional(candidates: tuple[Path, ...]) -> Path | None:
 
 
 def _find_first_existing(candidates: tuple[Path, ...], label: str) -> Path:
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
+    found = _find_optional(candidates)
+    if found is not None:
+        return found
     tried = ", ".join(str(c) for c in candidates)
     raise FileNotFoundError(f"unable to locate {label}; tried: {tried}")
 

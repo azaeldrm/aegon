@@ -7,9 +7,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .adb import AdbClient, BatteryStatus, emit_progress, parse_battery_dumpsys, parse_meminfo_kb
+from .metrics import DEFAULT_MAX_TEMP_C
 
 DEFAULT_MIN_BATTERY = 15
-DEFAULT_MAX_TEMP_C = 36.0
 DEFAULT_SETTLE_TOLERANCE_MIB = 150.0
 DEFAULT_SETTLE_INTERVAL_S = 2.0
 DEFAULT_SETTLE_MAX_TRIES = 30
@@ -45,8 +45,6 @@ class PreflightConfig:
     min_avail_mib: float = 0.0
     extra_force_stop: tuple[str, ...] = DEFAULT_EXTRA_FORCE_STOP
     keep_packages: tuple[str, ...] = ()
-    allow_hot_start: bool = False
-    allow_low_ram: bool = False
 
 
 @dataclass
@@ -58,8 +56,6 @@ class PreflightResult:
     settle_tries: int
     stopped_packages: list[str] = field(default_factory=list)
     steps_executed: list[str] = field(default_factory=list)
-    hot_start: bool = False
-    low_settled_ram: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -71,8 +67,6 @@ class PreflightResult:
             "settle_tries": self.settle_tries,
             "stopped_packages": list(self.stopped_packages),
             "steps_executed": list(self.steps_executed),
-            "hot_start": self.hot_start,
-            "low_settled_ram": self.low_settled_ram,
         }
 
 
@@ -108,9 +102,11 @@ def run_preflight(
     adb: AdbClient,
     config: PreflightConfig,
     *,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] | None = None,
+    clock_fn: Callable[[], float] | None = None,
 ) -> PreflightResult:
+    sleep = time.sleep if sleep_fn is None else sleep_fn
+    clock = time.monotonic if clock_fn is None else clock_fn
     steps_executed: list[str] = []
 
     steps_executed.append("battery_guard")
@@ -126,8 +122,7 @@ def run_preflight(
         )
 
     steps_executed.append("thermal_wait")
-    hot_start = False
-    deadline_start = clock_fn()
+    deadline_start = clock()
     first_poll = True
     while True:
         if not first_poll:
@@ -140,11 +135,8 @@ def run_preflight(
         first_poll = False
         if batt.temp_c <= config.max_temp_c:
             break
-        elapsed = clock_fn() - deadline_start
+        elapsed = clock() - deadline_start
         if elapsed > config.thermal_timeout_s:
-            if config.allow_hot_start:
-                hot_start = True
-                break
             raise PreflightError(
                 "hot_start",
                 f"device stayed at {batt.temp_c:.1f} C (> {config.max_temp_c:.1f} C) after {elapsed:.1f} s",
@@ -153,7 +145,7 @@ def run_preflight(
             "preflight",
             f"cooling temp={batt.temp_c:.1f}C > {config.max_temp_c:.1f}C elapsed={elapsed:.0f}s",
         )
-        sleep_fn(config.thermal_poll_s)
+        sleep(config.thermal_poll_s)
 
     steps_executed.append("force_stop_apps")
     pm_proc = adb.shell("pm list packages -3", check=False)
@@ -177,7 +169,7 @@ def run_preflight(
     tries = 0
     for attempt in range(1, config.settle_max_tries + 1):
         tries = attempt
-        sleep_fn(config.settle_interval_s)
+        sleep(config.settle_interval_s)
         cur_kb = _read_mem_available_kb(adb)
         diff_kb = abs(cur_kb - prev_kb)
         if diff_kb <= tolerance_kb:
@@ -195,14 +187,11 @@ def run_preflight(
         f"mem_avail={cur_kb / 1024.0:.1f} MiB (diff={diff_kb / 1024.0:.1f} MiB, tries={tries})",
     )
 
-    low_settled_ram = False
     if config.min_avail_mib > 0 and (cur_kb / 1024.0) < config.min_avail_mib:
-        low_settled_ram = True
-        if not config.allow_low_ram:
-            raise PreflightError(
-                "low_settled_ram",
-                f"settled MemAvailable {cur_kb / 1024.0:.1f} MiB is below minimum {config.min_avail_mib:.1f} MiB",
-            )
+        raise PreflightError(
+            "low_settled_ram",
+            f"settled MemAvailable {cur_kb / 1024.0:.1f} MiB is below minimum {config.min_avail_mib:.1f} MiB",
+        )
 
     return PreflightResult(
         battery_level=batt.level,
@@ -212,6 +201,4 @@ def run_preflight(
         settle_tries=tries,
         stopped_packages=stopped_packages,
         steps_executed=steps_executed,
-        hot_start=hot_start,
-        low_settled_ram=low_settled_ram,
     )

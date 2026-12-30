@@ -53,11 +53,9 @@ def summarize_bench_runs(runs: Sequence[dict[str, Any]]) -> dict[str, dict[str, 
 
 
 def build_site_rows(report: dict[str, Any]) -> dict[str, Any]:
-    summary = summarize_bench_runs(report.get("runs") or [])
+    summary = report.get("summary") or summarize_bench_runs(report.get("runs") or [])
     entry: dict[str, Any] = {"name": report.get("model_name", "")}
     size_gib = report.get("model_size_gib")
-    if not isinstance(size_gib, (int, float)) or size_gib <= 0:
-        size_gib = report.get("model_size_gb")
     if isinstance(size_gib, (int, float)) and size_gib > 0:
         entry["size"] = f"{size_gib:.2f}"
     has_mode = False
@@ -110,19 +108,21 @@ def build_suite_site_rows(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return {"models": [by_name[name] for name in order]}
 
 
-def _device_header_lines(report: dict[str, Any]) -> list[str]:
+def _format_device_line(dev: dict[str, Any]) -> str:
+    return (
+        f"- **Device:** `{dev.get('model', '')}` (`{dev.get('serial', '')}`, "
+        f"SoC `{dev.get('soc_model', '')}`, Android {dev.get('android_release', '')} / SDK {dev.get('android_sdk', '')})"
+    )
+
+
+def _format_metadata_lines(report: dict[str, Any], *, include_device: bool = True) -> list[str]:
     dev = report.get("device") or {}
     art = report.get("artifacts") or {}
-    lines = [
-        f"# Phone {report.get('mode', '').capitalize()} Report: {report.get('model_name', '')}",
-        "",
-        f"- **Model:** `{report.get('model_path', '')}`",
-        (
-            f"- **Device:** `{dev.get('model', '')}` (`{dev.get('serial', '')}`, "
-            f"SoC `{dev.get('soc_model', '')}`, Android {dev.get('android_release', '')} / SDK {dev.get('android_sdk', '')})"
-        ),
-        f"- **Overall:** **{'PASS' if report.get('passed') else 'FAIL'}**",
-    ]
+    lines: list[str] = []
+    if report.get("model_path"):
+        lines.append(f"- **Model:** `{report['model_path']}`")
+    if include_device:
+        lines.append(_format_device_line(dev))
     size_gib = report.get("model_size_gib")
     size_dec = report.get("model_size_decimal_gb")
     if isinstance(size_gib, (int, float)) and isinstance(size_dec, (int, float)):
@@ -147,6 +147,19 @@ def _device_header_lines(report: dict[str, Any]) -> list[str]:
         if dev.get("hexagon_arch_ver"):
             probe_parts.append(f"Hexagon `{dev['hexagon_arch_ver']}`")
         lines.append(f"- **Probe:** {', '.join(probe_parts)}")
+    if report.get("mem_margin_mb") is not None:
+        lines.append(f"- **Mem margin:** `{report['mem_margin_mb']} MB`")
+    pf = report.get("preflight") or {}
+    if pf:
+        pf_parts: list[str] = []
+        if pf.get("battery_level") is not None:
+            pf_parts.append(f"batt=`{pf['battery_level']}%`")
+        if pf.get("start_temp_c") is not None:
+            pf_parts.append(f"temp=`{pf['start_temp_c']}C`")
+        if pf.get("settled_mem_avail_mib") is not None:
+            pf_parts.append(f"mem_avail=`{pf['settled_mem_avail_mib']} MiB`")
+        if pf_parts:
+            lines.append(f"- **Preflight:** {' '.join(pf_parts)}")
     if art.get("run_dir"):
         lines.append(f"- **Scratch dir:** `{art['run_dir']}` (`TMPDIR={art.get('tmp_dir', '')}`)")
     if art.get("model_sha256"):
@@ -165,7 +178,40 @@ def _device_header_lines(report: dict[str, Any]) -> list[str]:
         lines.append(
             f"- **Cleanup:** removed=`{cleanup.get('removed')}` stray_procs=`{len(cleanup.get('stray_procs') or [])}`{err_note}"
         )
+    return lines
+
+
+def _device_header_lines(report: dict[str, Any]) -> list[str]:
+    lines = [
+        f"# Phone {report.get('mode', '').capitalize()} Report: {report.get('model_name', '')}",
+        "",
+        f"- **Overall:** **{'PASS' if report.get('passed') else 'FAIL'}**",
+    ]
+    lines.extend(_format_metadata_lines(report, include_device=True))
     lines.append("")
+    return lines
+
+
+def _format_bench_diagnostics(runs: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for run in runs:
+        if run.get("valid"):
+            continue
+        exit_code = run.get("exit_code", 0)
+        stderr_tail = str(run.get("cli_stderr_tail") or "").strip()
+        faults = run.get("logcat_faults") or []
+        if exit_code == 0 and not stderr_tail and not faults:
+            continue
+        parts: list[str] = [f"exit={exit_code}"]
+        if stderr_tail:
+            single_line = " ".join(stderr_tail.split())
+            parts.append(f"stderr=`{single_line}`")
+        if faults:
+            fault_text = "; ".join(str(f).replace("\n", " ") for f in faults)
+            parts.append(f"faults=`{fault_text}`")
+        lines.append(f"- **Diagnostics `{run.get('label', '')}`:** {' '.join(parts)}")
+    if lines:
+        lines.append("")
     return lines
 
 
@@ -204,6 +250,7 @@ def _format_bench_table(runs: list[dict[str, Any]]) -> list[str]:
             f"| {status} |"
         )
     lines.append("")
+    lines.extend(_format_bench_diagnostics(runs))
     return lines
 
 
@@ -291,10 +338,7 @@ def _format_suite_markdown(report: dict[str, Any]) -> str:
     ]
     dev = report.get("device") or {}
     if dev:
-        lines.append(
-            f"- **Device:** `{dev.get('model', '')}` (`{dev.get('serial', '')}`, "
-            f"SoC `{dev.get('soc_model', '')}`, Android {dev.get('android_release', '')} / SDK {dev.get('android_sdk', '')})"
-        )
+        lines.append(_format_device_line(dev))
     if aborted > 0:
         lines.append(f"- **Aborted remaining:** {aborted}")
     lines.extend(
@@ -315,10 +359,15 @@ def _format_suite_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- **Error type:** `{entry.get('error_type', 'Error')}`")
             lines.append(f"- **Error:** {entry.get('error', '')}")
             lines.append("")
-        elif entry.get("mode") == "qualify":
-            lines.extend(_format_qualify_table(entry.get("checks") or {}))
         else:
-            lines.extend(_format_bench_sections(entry, heading_level="###"))
+            meta_lines = _format_metadata_lines(entry, include_device=False)
+            if meta_lines:
+                lines.extend(meta_lines)
+                lines.append("")
+            if entry.get("mode") == "qualify":
+                lines.extend(_format_qualify_table(entry.get("checks") or {}))
+            else:
+                lines.extend(_format_bench_sections(entry, heading_level="###"))
     return "\n".join(lines)
 
 

@@ -28,7 +28,6 @@ _HARD_DENY_PREFIXES = (
     "/data/local/tmp/siren-files",
     "/data/local/tmp/roar-models",
 )
-VK_CACHE_GLOB = "/data/local/tmp/aegon_vk_cache_*.bin"
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _RESERVED_RUN_IDS = frozenset({"models", "drafters"})
@@ -42,32 +41,52 @@ _PROBE_INT_DOT_RE = re.compile(r"\bint_dot=([01])\b")
 _PROBE_EXT_DOT_RE = re.compile(r"\bint_dot_prod=(true|false)\b", re.I)
 _CHUNK_SIZE = 1024 * 1024
 _MISSING_SENTINEL = "__AEGON_REMOTE_MISSING__"
-_STDERR_LOG_STREAM: TextIO | None = None
+
+
+class _TeeTextStream:
+    def __init__(self, primary: TextIO, secondary: TextIO) -> None:
+        self._primary = primary
+        self._secondary = secondary
+
+    def write(self, s: str) -> int:
+        written = self._primary.write(s)
+        self._secondary.write(s)
+        return written
+
+    def flush(self) -> None:
+        self._primary.flush()
+        self._secondary.flush()
+
+    def isatty(self) -> bool:
+        return self._primary.isatty()
+
+    @property
+    def encoding(self) -> str:
+        return self._primary.encoding
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._primary, name)
 
 
 def write_stderr_line(text: str) -> None:
     line = text if text.endswith("\n") else f"{text}\n"
     sys.stderr.write(line)
     sys.stderr.flush()
-    if _STDERR_LOG_STREAM is not None:
-        _STDERR_LOG_STREAM.write(line)
-        _STDERR_LOG_STREAM.flush()
 
 
 @contextlib.contextmanager
 def stderr_log_tee(path: Path | None) -> Iterator[None]:
-    global _STDERR_LOG_STREAM
     if path is None:
         yield
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     stream = path.open("w", encoding="utf-8", buffering=1)
-    prev = _STDERR_LOG_STREAM
-    _STDERR_LOG_STREAM = stream
+    prev = sys.stderr
+    sys.stderr = _TeeTextStream(prev, stream)
     try:
         yield
     finally:
-        _STDERR_LOG_STREAM = prev
+        sys.stderr = prev
         stream.close()
 
 
@@ -359,7 +378,10 @@ class AdbClient:
         if subcmd in FORBIDDEN_ADB_SUBCOMMANDS:
             raise ForbiddenAdbCommandError(f"forbidden adb subcommand: {subcmd!r}")
         cmd = [self.adb_bin, "-s", self.serial, *arg_list]
-        proc = self._runner(cmd, timeout=timeout)
+        try:
+            proc = self._runner(cmd, timeout=timeout)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise AdbError(f"adb {' '.join(arg_list[:3])} failed: {exc}") from exc
         if check and proc.returncode != 0:
             stderr = (proc.stderr or "").strip()
             stdout = (proc.stdout or "").strip()
@@ -384,15 +406,6 @@ class AdbClient:
         timeout: float = 600.0,
     ) -> subprocess.CompletedProcess[str]:
         return self.run(["push", str(local_path), remote_path], timeout=timeout, check=True)
-
-    def pull(
-        self,
-        remote_path: str,
-        local_path: Path | str,
-        *,
-        timeout: float = 600.0,
-    ) -> subprocess.CompletedProcess[str]:
-        return self.run(["pull", remote_path, str(local_path)], timeout=timeout, check=True)
 
     def sha256_local(self, local_path: Path) -> str:
         return sha256_local(local_path)
@@ -420,6 +433,28 @@ class AdbClient:
             raise Sha256MismatchError(f"sha256 mismatch for {remote_path}: expected {expected}, got {actual}")
         return actual
 
+    def prepare_remote_target(
+        self,
+        remote_path: str,
+        expected_sha: str,
+        *,
+        allow_shared_model: bool = False,
+        overwrite_existing: bool = True,
+    ) -> tuple[str, bool]:
+        target = assert_safe_write_path(remote_path, allow_shared_model=allow_shared_model)
+        existing = self.sha256_remote(target)
+        if existing == expected_sha:
+            return (target, True)
+        if existing is not None and not overwrite_existing and target.startswith(f"{SHARED_MODELS_PREFIX}/"):
+            raise UnsafePathError(
+                f"refusing to overwrite existing shared model {target} (existing={existing}, local={expected_sha}); "
+                "pass --overwrite-model to replace it"
+            )
+        parent = posixpath.dirname(target)
+        if parent:
+            self.shell(f"mkdir -p {shlex.quote(parent)}", check=True)
+        return (target, False)
+
     def push_verified(
         self,
         local_path: Path,
@@ -430,21 +465,17 @@ class AdbClient:
         allow_shared_model: bool = False,
         overwrite_existing: bool = True,
     ) -> str:
-        target = assert_safe_write_path(remote_path, allow_shared_model=allow_shared_model)
         expected = sha256_local(local_path)
-        existing = self.sha256_remote(target)
-        if existing == expected:
+        target, already_cached = self.prepare_remote_target(
+            remote_path,
+            expected,
+            allow_shared_model=allow_shared_model,
+            overwrite_existing=overwrite_existing,
+        )
+        if already_cached:
             if executable:
                 self.shell(f"chmod +x {shlex.quote(target)}", check=True)
             return expected
-        if existing is not None and not overwrite_existing and target.startswith(f"{SHARED_MODELS_PREFIX}/"):
-            raise UnsafePathError(
-                f"refusing to overwrite existing shared model {target} (existing={existing}, local={expected}); "
-                "pass --overwrite-model to replace it"
-            )
-        parent = posixpath.dirname(target)
-        if parent:
-            self.shell(f"mkdir -p {shlex.quote(parent)}", check=True)
         self.push(local_path, target, timeout=timeout)
         if executable:
             self.shell(f"chmod +x {shlex.quote(target)}", check=True)
@@ -461,10 +492,6 @@ class AdbClient:
                 return (proc.stdout or "", False)
         fallback = self.shell("logcat -d -t 500", check=False)
         return (fallback.stdout or "", bool(since_ts))
-
-    def logcat_since(self, since_ts: str | None) -> str:
-        text, _used_fallback = self.logcat_since_info(since_ts)
-        return text
 
     def device_snapshot(
         self,
