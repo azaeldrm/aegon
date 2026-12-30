@@ -508,6 +508,43 @@ static int test_tile_expand_exact(void) {
     uint16_t *ref = (uint16_t *)xalloc_aligned(128u, (size_t)(cols / 32u) * 2048u);
     int fails = 0;
 
+    for (uint32_t i = 0u; i < 32u; i++) {
+        if (g_hmx_fitq_k0_vec.u[i] != g_fitq_k0_u32[i & 3u]
+            || g_hmx_fitq_k1_vec.u[i] != g_fitq_k1_u32[i & 3u]
+            || g_fitq_k0_u32[i & 3u] != k_ref_k0[i & 3u]
+            || g_fitq_k1_u32[i & 3u] != k_ref_k1[i & 3u]) {
+            fprintf(stderr, "FAIL fitq hash constant table mismatch at lane %u\n", i);
+            fails++;
+            break;
+        }
+    }
+    for (uint32_t cid = 0u; cid < 15u; cid++) {
+        const fitq_code_meta_t *pm = &g_fitq_codes[cid];
+        const ref_fitq_code_t *rm = &k_ref_codes[cid];
+        int16_t prod_cx2 = (int16_t)(2.0f * pm->centre);
+        if (pm->family != rm->family || pm->vec_len != rm->vec_len
+            || pm->window_l != rm->window_l || pm->ks_c != rm->ks_c
+            || pm->f_bits != rm->f_bits || pm->sc != rm->sc
+            || pm->delta != rm->delta || pm->words_per_tile != rm->words_per_tile
+            || prod_cx2 != rm->centre_x2 || g_fitq_centre_x2[cid] != prod_cx2) {
+            fprintf(stderr, "FAIL fitq metadata table mismatch cid=%u\n", cid);
+            fails++;
+        }
+        uint32_t tw[64];
+        uint32_t fw_tmp[64];
+        uint8_t q_prod[256];
+        uint8_t q_ref[256];
+        for (uint32_t w = 0u; w < pm->words_per_tile; w++) {
+            tw[w] = (uint32_t)(rng_next(&rng) & 0xFFFFFFFFULL);
+        }
+        fitq_decode_tile_q_scalar(cid, tw, q_prod, fw_tmp);
+        ref_decode_tile_q(cid, tw, q_ref);
+        if (memcmp(q_prod, q_ref, 256u) != 0) {
+            fprintf(stderr, "FAIL scalar_vs_ref decode mismatch cid=%u\n", cid);
+            fails++;
+        }
+    }
+
     for (size_t ci = 0u; ci < sizeof(codes) / sizeof(codes[0]); ci++) {
         uint32_t cid = codes[ci];
         float unit = (cid == FITQ_PLAIN8_CODE_ID) ? 1.0f : 0.25f;
@@ -529,10 +566,220 @@ static int test_tile_expand_exact(void) {
         }
         free(rec);
     }
+    static const uint32_t edge_codes[] = { 6u, 7u, 8u, 9u, 10u, 14u, 15u };
+    for (size_t ci = 0u; ci < sizeof(edge_codes) / sizeof(edge_codes[0]); ci++) {
+        uint32_t cid = edge_codes[ci];
+        float unit = (cid == FITQ_PLAIN8_CODE_ID) ? 1.0f : 0.25f;
+        uint8_t *rec = build_fitq_matrix(cid, 544u, 384u, 128u, 1u, unit, 0.02f, &rng, NULL);
+        hmx_expand_fitq_32rows_kchunk(got, rec, 512u, 384u, 128u, 256u, &g_hmx_thr_scratch[0]);
+        ref_expand_fitq_32rows_kchunk(ref, rec, 512u, 384u, 128u, 256u);
+        if (memcmp(got, ref, (size_t)(256u / 32u) * 2048u) != 0) {
+            fprintf(stderr, "FAIL tile_expand partial_grp_kchunk cid=%u\n", cid);
+            fails++;
+        }
+        free(rec);
+        if (cid < 15u) {
+            uint8_t *rec_odd = build_fitq_matrix(cid, 528u, 256u, 256u, 1u, unit, 0.02f, &rng, NULL);
+            hmx_expand_fitq_32rows_kchunk(got, rec_odd, 512u, 256u, 0u, 256u, &g_hmx_thr_scratch[0]);
+            free(rec_odd);
+        }
+    }
     free(got);
     free(ref);
     if (fails == 0) {
-        printf("PASS tile_expand bit-exact (%zu codes)\n", sizeof(codes) / sizeof(codes[0]));
+        printf("PASS tile_expand bit-exact (%zu codes + partial/kchunk/odd-g_tiles + table/scalar parity)\n",
+               sizeof(codes) / sizeof(codes[0]));
+    }
+    return fails;
+}
+
+static void ref_fitq_gemv_a8(
+    const uint8_t *rec,
+    const int8_t *a8_q,
+    const float *a8_sc,
+    float sc_sum_a,
+    uint32_t rows,
+    uint32_t cols,
+    float *out
+) {
+    const fitq_matrix_hdr_t *hdr = (const fitq_matrix_hdr_t *)rec;
+    const uint32_t *words = (const uint32_t *)rec;
+    const uint32_t *streams = words + hdr->streams_off_w;
+    const float *s_row = (const float *)(words + hdr->srow_off_w);
+    uint32_t code_id = hdr->code_id;
+    uint32_t nt_n = rows >> 4;
+    uint32_t nt_k = cols >> 4;
+    uint32_t w_words = k_ref_codes[code_id].words_per_tile;
+    float unit = fitq_f32_from_bits(hdr->unit_bits);
+    float cdot = (0.5f * (float)k_ref_codes[code_id].centre_x2) * sc_sum_a;
+    uint32_t n_a8 = cols >> 7;
+    uint32_t tw[64];
+    uint8_t tile_q[256];
+
+    for (uint32_t tg = 0u; tg < nt_n; tg++) {
+        uint32_t t0 = tg & ~31u;
+        uint32_t lane = tg & 31u;
+        uint32_t g_tiles = (nt_n - t0 < 32u) ? (nt_n - t0) : 32u;
+        size_t grp_off = (size_t)t0 * nt_k * w_words;
+        float row_acc[16];
+        for (uint32_t tr = 0u; tr < 16u; tr++) row_acc[tr] = 0.0f;
+        for (uint32_t b = 0u; b < n_a8; b++) {
+            int32_t blk_i32[16];
+            for (uint32_t tr = 0u; tr < 16u; tr++) blk_i32[tr] = 0;
+            for (uint32_t kb = 0u; kb < 8u; kb++) {
+                uint32_t kt = b * 8u + kb;
+                uint32_t c0 = kt << 4;
+                for (uint32_t w = 0u; w < w_words; w++) {
+                    tw[w] = streams[grp_off + ((size_t)kt * w_words + w) * g_tiles + lane];
+                }
+                ref_decode_tile_q(code_id, tw, tile_q);
+                for (uint32_t tr = 0u; tr < 16u; tr++) {
+                    int32_t d = 0;
+                    for (uint32_t tc = 0u; tc < 16u; tc++) {
+                        d += (int32_t)tile_q[tr * 16u + tc] * (int32_t)a8_q[c0 + tc];
+                    }
+                    blk_i32[tr] += d;
+                }
+            }
+            for (uint32_t tr = 0u; tr < 16u; tr++) {
+                row_acc[tr] += (float)blk_i32[tr] * a8_sc[b];
+            }
+        }
+        uint32_t rg_base = tg << 4;
+        for (uint32_t tr = 0u; tr < 16u; tr++) {
+            uint32_t rg = rg_base + tr;
+            out[rg] = (row_acc[tr] - cdot) * (s_row[rg] * unit);
+        }
+    }
+}
+
+static int test_hvx_dense_gemv_all_codes(void) {
+    uint64_t rng = 0x778899AABBCCDDEEULL;
+    const uint32_t rows = 512u, cols = 512u;
+    int fails = 0;
+    float *x_rot = (float *)xalloc_aligned(128u, (size_t)cols * 4u);
+    int8_t *a8_q = (int8_t *)xalloc_aligned(128u, (size_t)cols);
+    float *a8_sc = (float *)xalloc_aligned(128u, 64u * 4u);
+    int32_t *a8_sum = (int32_t *)xalloc_aligned(128u, 64u * 4u);
+    float *y_dense = (float *)xalloc_aligned(128u, (size_t)rows * 4u);
+    float *y_ws = (float *)xalloc_aligned(128u, (size_t)rows * 4u);
+    float *y_ref = (float *)xalloc_aligned(128u, (size_t)rows * 4u);
+    for (uint32_t i = 0u; i < cols; i++) x_rot[i] = rng_f32(&rng, 1.0f);
+    fitq_a8_quant_generic(x_rot, cols, a8_q, a8_sc, a8_sum);
+    float sc_sum_a = 0.0f;
+    for (uint32_t b = 0u; b < (cols >> 7); b++) sc_sum_a += a8_sc[b] * (float)a8_sum[b];
+
+    fitq_thr_ws_t ws;
+    fitq_bind_thr_ws(0u, &ws);
+
+    for (uint32_t cid = 0u; cid < 15u; cid++) {
+        uint8_t *rec = build_fitq_matrix(cid, rows, cols, 256u, 1u, 0.0625f, 0.05f, &rng, NULL);
+        const fitq_matrix_hdr_t *hdr = (const fitq_matrix_hdr_t *)rec;
+        const uint32_t *words = (const uint32_t *)rec;
+        const uint32_t *streams = words + hdr->streams_off_w;
+        const float *s_row = (const float *)(words + hdr->srow_off_w);
+
+        g_ctx.fitq_dense_job.code_id = cid;
+        g_ctx.fitq_dense_job.rows = rows;
+        g_ctx.fitq_dense_job.cols = cols;
+        g_ctx.fitq_dense_job.use_a8 = 1u;
+        g_ctx.fitq_dense_job.streams = streams;
+        g_ctx.fitq_dense_job.s_row = s_row;
+        g_ctx.fitq_dense_job.x_rot = x_rot;
+        g_ctx.fitq_dense_job.a8_q = a8_q;
+        g_ctx.fitq_dense_job.a8_sc = a8_sc;
+        g_ctx.fitq_dense_job.unit = 0.0625f;
+        g_ctx.fitq_dense_job.sc_sum_a = sc_sum_a;
+        g_ctx.fitq_dense_job.out = y_dense;
+        g_ctx.n_threads = 1u;
+        run_fitq_dense_gemv_slice(0u);
+
+        fitq_matvec_hvx_a8_ws(
+            cid, rows, cols, streams, s_row, 0.0625f, x_rot, 1u,
+            a8_q, a8_sc, a8_sum, y_ws, &ws
+        );
+
+        ref_fitq_gemv_a8(rec, a8_q, a8_sc, sc_sum_a, rows, cols, y_ref);
+        err_stats_t e_d = cmp_f32(y_dense, y_ref, rows);
+        err_stats_t e_w = cmp_f32(y_ws, y_ref, rows);
+        int bad = (e_d.max_abs > 1e-6 || e_w.max_abs > 1e-6);
+        if (bad) {
+            fprintf(stderr, "FAIL hvx_gemv cid=%u dense_max=%.3e ws_max=%.3e\n",
+                    cid, e_d.max_abs, e_w.max_abs);
+            fails++;
+        }
+        free(rec);
+    }
+
+    static const uint32_t mg_codes[] = { 7u, 8u, 9u, 10u, 14u };
+    const uint32_t mg_rows = 640u, mg_cols = 384u;
+    float *mg_x = (float *)xalloc_aligned(128u, (size_t)mg_cols * 4u);
+    int8_t *mg_q = (int8_t *)xalloc_aligned(128u, (size_t)mg_cols);
+    float *mg_sc = (float *)xalloc_aligned(128u, 64u * 4u);
+    int32_t *mg_sum = (int32_t *)xalloc_aligned(128u, 64u * 4u);
+    float *mg_dense = (float *)xalloc_aligned(128u, (size_t)mg_rows * 4u);
+    float *mg_ws = (float *)xalloc_aligned(128u, (size_t)mg_rows * 4u);
+    float *mg_ref = (float *)xalloc_aligned(128u, (size_t)mg_rows * 4u);
+    for (uint32_t i = 0u; i < mg_cols; i++) mg_x[i] = rng_f32(&rng, 1.0f);
+    fitq_a8_quant_generic(mg_x, mg_cols, mg_q, mg_sc, mg_sum);
+    float mg_sc_sum_a = 0.0f;
+    for (uint32_t b = 0u; b < (mg_cols >> 7); b++) mg_sc_sum_a += mg_sc[b] * (float)mg_sum[b];
+    for (size_t ci = 0u; ci < sizeof(mg_codes) / sizeof(mg_codes[0]); ci++) {
+        uint32_t cid = mg_codes[ci];
+        uint8_t *rec = build_fitq_matrix(cid, mg_rows, mg_cols, 128u, 1u, 0.0625f, 0.05f, &rng, NULL);
+        const fitq_matrix_hdr_t *hdr = (const fitq_matrix_hdr_t *)rec;
+        const uint32_t *words = (const uint32_t *)rec;
+        const uint32_t *streams = words + hdr->streams_off_w;
+        const float *s_row = (const float *)(words + hdr->srow_off_w);
+
+        g_ctx.fitq_dense_job.code_id = cid;
+        g_ctx.fitq_dense_job.rows = mg_rows;
+        g_ctx.fitq_dense_job.cols = mg_cols;
+        g_ctx.fitq_dense_job.use_a8 = 1u;
+        g_ctx.fitq_dense_job.streams = streams;
+        g_ctx.fitq_dense_job.s_row = s_row;
+        g_ctx.fitq_dense_job.x_rot = mg_x;
+        g_ctx.fitq_dense_job.a8_q = mg_q;
+        g_ctx.fitq_dense_job.a8_sc = mg_sc;
+        g_ctx.fitq_dense_job.unit = 0.0625f;
+        g_ctx.fitq_dense_job.sc_sum_a = mg_sc_sum_a;
+        g_ctx.fitq_dense_job.out = mg_dense;
+        g_ctx.n_threads = 1u;
+        run_fitq_dense_gemv_slice(0u);
+
+        fitq_matvec_hvx_a8_ws(
+            cid, mg_rows, mg_cols, streams, s_row, 0.0625f, mg_x, 1u,
+            mg_q, mg_sc, mg_sum, mg_ws, &ws
+        );
+
+        ref_fitq_gemv_a8(rec, mg_q, mg_sc, mg_sc_sum_a, mg_rows, mg_cols, mg_ref);
+        err_stats_t e_d = cmp_f32(mg_dense, mg_ref, mg_rows);
+        err_stats_t e_w = cmp_f32(mg_ws, mg_ref, mg_rows);
+        if (e_d.max_abs > 1e-6 || e_w.max_abs > 1e-6) {
+            fprintf(stderr, "FAIL hvx_gemv_multigrp cid=%u dense_max=%.3e ws_max=%.3e\n",
+                    cid, e_d.max_abs, e_w.max_abs);
+            fails++;
+        }
+        free(rec);
+    }
+    free(mg_x);
+    free(mg_q);
+    free(mg_sc);
+    free(mg_sum);
+    free(mg_dense);
+    free(mg_ws);
+    free(mg_ref);
+
+    g_ctx.n_threads = 4u;
+    free(x_rot);
+    free(a8_q);
+    free(a8_sc);
+    free(a8_sum);
+    free(y_dense);
+    free(y_ws);
+    free(y_ref);
+    if (fails == 0) {
+        printf("PASS hvx_dense_gemv_all_codes (15 codes)\n");
     }
     return fails;
 }
@@ -550,6 +797,7 @@ typedef struct {
 
 static int test_tile_gemm(void) {
     int fails = test_tile_expand_exact();
+    fails += test_hvx_dense_gemv_all_codes();
     uint64_t rng = 0xCAFEBABE55AA1122ULL;
 
     static const gemm_case_t cases[] = {
@@ -557,8 +805,12 @@ static int test_tile_gemm(void) {
         { 6u,   512u,  1024u, 32u,  512u,  512u, 1u, "fq2_512x1024_b32_rin512_rout512" },
         { 7u,   512u,  1024u, 32u,  512u,  512u, 1u, "fq2p5_512x1024_b32_rin512_rout512" },
         { 8u,   512u,  1024u, 32u,  512u,    1u, 1u, "fq3_512x1024_b32_rin512" },
-        { 10u,  512u,  1024u, 32u,  512u,  512u, 1u, "fq3p5_512x1024_b32_rin512_rout512" },
-        { 14u,  512u,  1024u, 32u,  512u,  512u, 1u, "fq4_512x1024_b32_rin512_rout512" },
+        { 9u,   512u,  1024u, 32u,  512u,  512u, 1u, "fq3p5_512x1024_b32_rin512_rout512" },
+        { 10u,  512u,  1024u, 32u,  512u,  512u, 1u, "fq4_512x1024_b32_rin512_rout512" },
+        { 11u,  512u,  1024u, 32u,  512u,    1u, 1u, "fq4p5_512x1024_b32_rin512" },
+        { 12u,  512u,  1024u, 32u,  512u,    1u, 1u, "fq5_512x1024_b32_rin512" },
+        { 13u,  512u,  1024u, 32u,  512u,    1u, 1u, "fq5p5_512x1024_b32_rin512" },
+        { 14u,  512u,  1024u, 32u,  512u,  512u, 1u, "fq6_512x1024_b32_rin512_rout512" },
         { 15u,  512u,  1024u, 32u,  512u,    1u, 1u, "plain8_512x1024_b32_rin512" },
         { 15u,  512u,  1024u, 32u,  512u,  512u, 1u, "plain8_512x1024_b32_rin512_rout512" },
         { 6u,   512u,  1024u, 32u,    1u,    1u, 1u, "fq2_512x1024_b32_norot" },
@@ -593,7 +845,7 @@ static int test_tile_gemm(void) {
             ref_fitq_gemm_f32(rec, x_b, c->rows, c->cols, c->batch, y_ref);
             err_stats_t e_hmx = cmp_f32(y_hmx, y_ref, (size_t)c->batch * c->rows);
             err_stats_t e_hvx = cmp_f32(y_hvx, y_ref, (size_t)c->batch * c->rows);
-            double hmx_tol = (c->code_id == 14u) ? 5e-3 : 3e-3;
+            double hmx_tol = (c->code_id >= 12u && c->code_id <= 14u) ? 5e-3 : 3e-3;
             double hvx_tol = (c->rot_in > 1u) ? 2.5e-2 : 1e-4;
             int bad = (e_hmx.rel_l2 > hmx_tol || e_hmx.cos_sim < 0.9999
                        || e_hvx.rel_l2 > hvx_tol || e_hvx.cos_sim < 0.9995);

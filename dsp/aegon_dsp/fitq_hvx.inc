@@ -169,6 +169,22 @@ static __attribute__((always_inline)) inline HVX_Vector fitq_fold_q3(
     return Q6_Vb_vadd_VbVb(Q6_Vb_vadd_VbVb(al, ah), bl);
 }
 
+static __attribute__((always_inline)) inline HVX_Vector fitq_fold_q4(
+    HVX_Vector a, HVX_Vector b, HVX_Vector m0f
+) {
+    return Q6_Vb_vadd_VbVb(fitq_fold_q2(a, m0f), fitq_fold_q2(b, m0f));
+}
+
+static inline void fitq_l2fetch_bytes(const void *addr, uint32_t bytes) {
+    const uint8_t *p = (const uint8_t *)addr;
+    while (bytes > 0u) {
+        uint32_t chunk = (bytes > 32640u) ? 32640u : bytes;
+        l2fetch_1d(p, chunk);
+        p += chunk;
+        bytes -= chunk;
+    }
+}
+
 #ifdef __hexagon__
 #define FITQ_NO_UNROLL _Pragma("clang loop unroll(disable)")
 #else
@@ -588,6 +604,491 @@ static __attribute__((noinline)) void fitq_fq2_dot_blk(
             acc[r] = a;
             prev = curr;
         }
+    }
+}
+
+static __attribute__((always_inline)) inline HVX_Vector fitq_hash_u32(
+    HVX_Vector s, HVX_Vector k
+) {
+    return Q6_Vw_vmpyieacc_VwVwVuh(Q6_Vw_vmpyieo_VhVh(s, k), s, k);
+}
+
+static __attribute__((always_inline)) inline void fitq_q3_row4(
+    HVX_Vector s0, HVX_Vector s1, HVX_Vector s2, HVX_Vector s3,
+    const uint32_t * __restrict x,
+    const HVX_Vector k0[4],
+    const HVX_Vector k1[4],
+    HVX_Vector m0f,
+    HVX_Vector * __restrict acc,
+    int r
+) {
+    HVX_Vector a = acc[r];
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_fold_q3(fitq_hash_u32(s0, k0[0]), fitq_hash_u32(s0, k1[0]), m0f), (int32_t)x[0]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_fold_q3(fitq_hash_u32(s1, k0[1]), fitq_hash_u32(s1, k1[1]), m0f), (int32_t)x[1]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_fold_q3(fitq_hash_u32(s2, k0[2]), fitq_hash_u32(s2, k1[2]), m0f), (int32_t)x[2]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_fold_q3(fitq_hash_u32(s3, k0[3]), fitq_hash_u32(s3, k1[3]), m0f), (int32_t)x[3]);
+    acc[r] = a;
+}
+
+static __attribute__((always_inline)) inline void fitq_q2_fine_row4(
+    HVX_Vector s0, HVX_Vector s1, HVX_Vector s2, HVX_Vector s3,
+    HVX_Vector f0, HVX_Vector f1, HVX_Vector f2, HVX_Vector f3,
+    const uint32_t * __restrict x,
+    const HVX_Vector k0[4],
+    HVX_Vector m0f,
+    HVX_Vector * __restrict acc,
+    int r
+) {
+    HVX_Vector a = acc[r];
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, Q6_Vb_vadd_VbVb(fitq_fold_q2(fitq_hash_u32(s0, k0[0]), m0f), f0), (int32_t)x[0]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, Q6_Vb_vadd_VbVb(fitq_fold_q2(fitq_hash_u32(s1, k0[1]), m0f), f1), (int32_t)x[1]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, Q6_Vb_vadd_VbVb(fitq_fold_q2(fitq_hash_u32(s2, k0[2]), m0f), f2), (int32_t)x[2]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, Q6_Vb_vadd_VbVb(fitq_fold_q2(fitq_hash_u32(s3, k0[3]), m0f), f3), (int32_t)x[3]);
+    acc[r] = a;
+}
+
+static __attribute__((always_inline)) inline void fitq_q3_f2_row4(
+    HVX_Vector s0, HVX_Vector s1, HVX_Vector s2, HVX_Vector s3,
+    HVX_Vector u,
+    const uint32_t * __restrict x,
+    const HVX_Vector k0[4],
+    const HVX_Vector k1[4],
+    HVX_Vector m0f,
+    HVX_Vector m0c,
+    HVX_Vector * __restrict acc,
+    int r
+) {
+    HVX_Vector f0 = Q6_V_vand_VV(Q6_Vw_vasl_VwR(u, 2), m0c);
+    HVX_Vector f1 = Q6_V_vand_VV(u, m0c);
+    HVX_Vector f2 = Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u, 2), m0c);
+    HVX_Vector f3 = Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u, 4), m0c);
+    HVX_Vector a = acc[r];
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, Q6_Vb_vadd_VbVb(fitq_fold_q3(fitq_hash_u32(s0, k0[0]), fitq_hash_u32(s0, k1[0]), m0f), f0), (int32_t)x[0]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, Q6_Vb_vadd_VbVb(fitq_fold_q3(fitq_hash_u32(s1, k0[1]), fitq_hash_u32(s1, k1[1]), m0f), f1), (int32_t)x[1]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, Q6_Vb_vadd_VbVb(fitq_fold_q3(fitq_hash_u32(s2, k0[2]), fitq_hash_u32(s2, k1[2]), m0f), f2), (int32_t)x[2]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, Q6_Vb_vadd_VbVb(fitq_fold_q3(fitq_hash_u32(s3, k0[3]), fitq_hash_u32(s3, k1[3]), m0f), f3), (int32_t)x[3]);
+    acc[r] = a;
+}
+
+static __attribute__((always_inline)) inline HVX_Vector fitq_combine_sc4_d7(
+    HVX_Vector cw, HVX_Vector fw
+) {
+    HVX_Vector cw4 = Q6_Vw_vasl_VwR(cw, 2);
+    HVX_Vector fw7 = Q6_Vw_vsub_VwVw(Q6_Vw_vasl_VwR(fw, 3), fw);
+    return Q6_Vb_vadd_VbVb(cw4, fw7);
+}
+
+static __attribute__((always_inline)) inline HVX_Vector fitq_combine_sc3_d4(
+    HVX_Vector cw, HVX_Vector fw
+) {
+    HVX_Vector cw3 = Q6_Vb_vadd_VbVb(Q6_Vb_vadd_VbVb(cw, cw), cw);
+    HVX_Vector fw4 = Q6_Vw_vasl_VwR(fw, 2);
+    return Q6_Vb_vadd_VbVb(cw3, fw4);
+}
+
+static __attribute__((noinline)) void fitq_fq2p5_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4], k1[4];
+    fitq_load_k0(k0);
+    fitq_load_k1(k1);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 20u;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        FITQ_NO_UNROLL
+        for (int h = 0; h < 4; h++) {
+            const HVX_Vector *wh = w + h * 5;
+            HVX_Vector wm1 = w[h == 0 ? 19 : (h * 5 - 1)];
+            HVX_Vector w0 = wh[0], w1 = wh[1], w2 = wh[2], w3 = wh[3], w4 = wh[4];
+            int r0 = h * 4;
+            fitq_q3_row4(fitq_win(wm1, w0, 22), fitq_win(wm1, w0, 12), fitq_win(wm1, w0, 2), fitq_win(w0, w1, 24), x, k0, k1, m0f, acc, r0 + 0);
+            fitq_q3_row4(fitq_win(w0, w1, 14), fitq_win(w0, w1, 4), fitq_win(w1, w2, 26), fitq_win(w1, w2, 16), x, k0, k1, m0f, acc, r0 + 1);
+            fitq_q3_row4(fitq_win(w1, w2, 6), fitq_win(w2, w3, 28), fitq_win(w2, w3, 18), fitq_win(w2, w3, 8), x, k0, k1, m0f, acc, r0 + 2);
+            fitq_q3_row4(fitq_win(w3, w4, 30), fitq_win(w3, w4, 20), fitq_win(w3, w4, 10), w4, x, k0, k1, m0f, acc, r0 + 3);
+        }
+    }
+}
+
+static __attribute__((noinline)) void fitq_fq3_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4];
+    fitq_load_k0(k0);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    HVX_Vector m08 = Q6_V_vsplat_R(0x08080808);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 24u;
+        const HVX_Vector *pw = w + 16;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        HVX_Vector prev = w[15];
+        FITQ_NO_UNROLL
+        for (int g = 0; g < 8; g++) {
+            HVX_Vector u = pw[g];
+            HVX_Vector c0 = w[2 * g + 0];
+            fitq_q2_fine_row4(
+                fitq_win(prev, c0, 24), fitq_win(prev, c0, 16), fitq_win(prev, c0, 8), c0,
+                Q6_V_vand_VV(Q6_Vw_vasl_VwR(u, 3), m08),
+                Q6_V_vand_VV(Q6_Vw_vasl_VwR(u, 2), m08),
+                Q6_V_vand_VV(Q6_Vw_vasl_VwR(u, 1), m08),
+                Q6_V_vand_VV(u, m08),
+                x, k0, m0f, acc, 2 * g + 0
+            );
+            HVX_Vector c1 = w[2 * g + 1];
+            fitq_q2_fine_row4(
+                fitq_win(c0, c1, 24), fitq_win(c0, c1, 16), fitq_win(c0, c1, 8), c1,
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u, 1), m08),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u, 2), m08),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u, 3), m08),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u, 4), m08),
+                x, k0, m0f, acc, 2 * g + 1
+            );
+            prev = c1;
+        }
+    }
+}
+
+static __attribute__((noinline)) void fitq_fq3p5_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4];
+    fitq_load_k0(k0);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    HVX_Vector m0c = Q6_V_vsplat_R(0x0C0C0C0C);
+    HVX_Vector m24 = Q6_V_vsplat_R(0x00FFFFFF);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 28u;
+        const HVX_Vector *pw = w + 12;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        FITQ_NO_UNROLL
+        for (int h = 0; h < 4; h++) {
+            const HVX_Vector *wh = w + h * 3;
+            HVX_Vector wm1 = w[h == 0 ? 11 : (h * 3 - 1)];
+            HVX_Vector w0 = wh[0], w1 = wh[1], w2 = wh[2];
+            int r0 = h * 4;
+            HVX_Vector u0 = pw[r0 + 0];
+            fitq_q2_fine_row4(
+                Q6_V_vand_VV(fitq_win(wm1, w0, 26), m24),
+                Q6_V_vand_VV(fitq_win(wm1, w0, 20), m24),
+                Q6_V_vand_VV(fitq_win(wm1, w0, 14), m24),
+                Q6_V_vand_VV(fitq_win(wm1, w0, 8), m24),
+                Q6_V_vand_VV(Q6_Vw_vasl_VwR(u0, 2), m0c),
+                Q6_V_vand_VV(u0, m0c),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u0, 2), m0c),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u0, 4), m0c),
+                x, k0, m0f, acc, r0 + 0
+            );
+            HVX_Vector u1 = pw[r0 + 1];
+            fitq_q2_fine_row4(
+                Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(w0, 2), m24),
+                Q6_V_vand_VV(fitq_win(w0, w1, 28), m24),
+                Q6_V_vand_VV(fitq_win(w0, w1, 22), m24),
+                Q6_V_vand_VV(fitq_win(w0, w1, 16), m24),
+                Q6_V_vand_VV(Q6_Vw_vasl_VwR(u1, 2), m0c),
+                Q6_V_vand_VV(u1, m0c),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u1, 2), m0c),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u1, 4), m0c),
+                x, k0, m0f, acc, r0 + 1
+            );
+            HVX_Vector u2 = pw[r0 + 2];
+            fitq_q2_fine_row4(
+                Q6_V_vand_VV(fitq_win(w0, w1, 10), m24),
+                Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(w1, 4), m24),
+                Q6_V_vand_VV(fitq_win(w1, w2, 30), m24),
+                Q6_V_vand_VV(fitq_win(w1, w2, 24), m24),
+                Q6_V_vand_VV(Q6_Vw_vasl_VwR(u2, 2), m0c),
+                Q6_V_vand_VV(u2, m0c),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u2, 2), m0c),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u2, 4), m0c),
+                x, k0, m0f, acc, r0 + 2
+            );
+            HVX_Vector u3 = pw[r0 + 3];
+            fitq_q2_fine_row4(
+                Q6_V_vand_VV(fitq_win(w1, w2, 18), m24),
+                Q6_V_vand_VV(fitq_win(w1, w2, 12), m24),
+                Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(w2, 6), m24),
+                Q6_V_vand_VV(w2, m24),
+                Q6_V_vand_VV(Q6_Vw_vasl_VwR(u3, 2), m0c),
+                Q6_V_vand_VV(u3, m0c),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u3, 2), m0c),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u3, 4), m0c),
+                x, k0, m0f, acc, r0 + 3
+            );
+        }
+    }
+}
+
+static __attribute__((noinline)) void fitq_fq4_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4], k1[4];
+    fitq_load_k0(k0);
+    fitq_load_k1(k1);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    HVX_Vector m0c = Q6_V_vsplat_R(0x0C0C0C0C);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 32u;
+        const HVX_Vector *pw = w + 16;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        HVX_Vector prev = w[15];
+        FITQ_NO_UNROLL
+        for (int r = 0; r < 16; r++) {
+            HVX_Vector curr = w[r];
+            fitq_q3_f2_row4(
+                fitq_win(prev, curr, 24), fitq_win(prev, curr, 16), fitq_win(prev, curr, 8), curr,
+                pw[r], x, k0, k1, m0f, m0c, acc, r
+            );
+            prev = curr;
+        }
+    }
+}
+
+static __attribute__((noinline)) void fitq_fq4p5_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4], k1[4];
+    fitq_load_k0(k0);
+    fitq_load_k1(k1);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    HVX_Vector m0c = Q6_V_vsplat_R(0x0C0C0C0C);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 36u;
+        const HVX_Vector *pw = w + 20;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        FITQ_NO_UNROLL
+        for (int h = 0; h < 4; h++) {
+            const HVX_Vector *wh = w + h * 5;
+            HVX_Vector wm1 = w[h == 0 ? 19 : (h * 5 - 1)];
+            HVX_Vector w0 = wh[0], w1 = wh[1], w2 = wh[2], w3 = wh[3], w4 = wh[4];
+            int r0 = h * 4;
+            fitq_q3_f2_row4(fitq_win(wm1, w0, 22), fitq_win(wm1, w0, 12), fitq_win(wm1, w0, 2), fitq_win(w0, w1, 24), pw[r0 + 0], x, k0, k1, m0f, m0c, acc, r0 + 0);
+            fitq_q3_f2_row4(fitq_win(w0, w1, 14), fitq_win(w0, w1, 4), fitq_win(w1, w2, 26), fitq_win(w1, w2, 16), pw[r0 + 1], x, k0, k1, m0f, m0c, acc, r0 + 1);
+            fitq_q3_f2_row4(fitq_win(w1, w2, 6), fitq_win(w2, w3, 28), fitq_win(w2, w3, 18), fitq_win(w2, w3, 8), pw[r0 + 2], x, k0, k1, m0f, m0c, acc, r0 + 2);
+            fitq_q3_f2_row4(fitq_win(w3, w4, 30), fitq_win(w3, w4, 20), fitq_win(w3, w4, 10), w4, pw[r0 + 3], x, k0, k1, m0f, m0c, acc, r0 + 3);
+        }
+    }
+}
+
+static __attribute__((always_inline)) inline void fitq_q3_sc4_d7_row4(
+    HVX_Vector s0, HVX_Vector s1, HVX_Vector s2, HVX_Vector s3,
+    HVX_Vector f0, HVX_Vector f1, HVX_Vector f2, HVX_Vector f3,
+    const uint32_t * __restrict x,
+    const HVX_Vector k0[4],
+    const HVX_Vector k1[4],
+    HVX_Vector m0f,
+    HVX_Vector * __restrict acc,
+    int r
+) {
+    HVX_Vector a = acc[r];
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc4_d7(fitq_fold_q3(fitq_hash_u32(s0, k0[0]), fitq_hash_u32(s0, k1[0]), m0f), f0), (int32_t)x[0]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc4_d7(fitq_fold_q3(fitq_hash_u32(s1, k0[1]), fitq_hash_u32(s1, k1[1]), m0f), f1), (int32_t)x[1]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc4_d7(fitq_fold_q3(fitq_hash_u32(s2, k0[2]), fitq_hash_u32(s2, k1[2]), m0f), f2), (int32_t)x[2]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc4_d7(fitq_fold_q3(fitq_hash_u32(s3, k0[3]), fitq_hash_u32(s3, k1[3]), m0f), f3), (int32_t)x[3]);
+    acc[r] = a;
+}
+
+static __attribute__((noinline)) void fitq_fq5_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4], k1[4];
+    fitq_load_k0(k0);
+    fitq_load_k1(k1);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    HVX_Vector m07 = Q6_V_vsplat_R(0x07070707);
+    HVX_Vector m06 = Q6_V_vsplat_R(0x06060606);
+    HVX_Vector m04 = Q6_V_vsplat_R(0x04040404);
+    HVX_Vector m03 = Q6_V_vsplat_R(0x03030303);
+    HVX_Vector m01 = Q6_V_vsplat_R(0x01010101);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 40u;
+        const HVX_Vector *pw = w + 16;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        HVX_Vector prev = w[15];
+        FITQ_NO_UNROLL
+        for (int g = 0; g < 8; g++) {
+            HVX_Vector u0 = pw[3 * g + 0];
+            HVX_Vector u1 = pw[3 * g + 1];
+            HVX_Vector u2 = pw[3 * g + 2];
+            HVX_Vector c0 = w[2 * g + 0];
+            fitq_q3_sc4_d7_row4(
+                fitq_win(prev, c0, 24), fitq_win(prev, c0, 16), fitq_win(prev, c0, 8), c0,
+                Q6_V_vand_VV(u0, m07),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u0, 3), m07),
+                Q6_V_vand_VV(u1, m07),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u1, 3), m07),
+                x, k0, k1, m0f, acc, 2 * g + 0
+            );
+            HVX_Vector c1 = w[2 * g + 1];
+            HVX_Vector f6 = Q6_V_vor_VV(
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u0, 6), m03),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u1, 4), m04)
+            );
+            HVX_Vector f7 = Q6_V_vor_VV(
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u1, 7), m01),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u2, 5), m06)
+            );
+            fitq_q3_sc4_d7_row4(
+                fitq_win(c0, c1, 24), fitq_win(c0, c1, 16), fitq_win(c0, c1, 8), c1,
+                Q6_V_vand_VV(u2, m07),
+                Q6_V_vand_VV(Q6_Vub_vlsr_VubR(u2, 3), m07),
+                f6, f7,
+                x, k0, k1, m0f, acc, 2 * g + 1
+            );
+            prev = c1;
+        }
+    }
+}
+
+static __attribute__((always_inline)) inline void fitq_q3_sc3_d4_row4(
+    HVX_Vector s0, HVX_Vector s1, HVX_Vector s2, HVX_Vector s3,
+    HVX_Vector u0, HVX_Vector u1,
+    const uint32_t * __restrict x,
+    const HVX_Vector k0[4],
+    const HVX_Vector k1[4],
+    HVX_Vector m0f,
+    HVX_Vector * __restrict acc,
+    int r
+) {
+    HVX_Vector a = acc[r];
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc3_d4(fitq_fold_q3(fitq_hash_u32(s0, k0[0]), fitq_hash_u32(s0, k1[0]), m0f), Q6_V_vand_VV(u0, m0f)), (int32_t)x[0]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc3_d4(fitq_fold_q3(fitq_hash_u32(s1, k0[1]), fitq_hash_u32(s1, k1[1]), m0f), Q6_Vub_vlsr_VubR(u0, 4)), (int32_t)x[1]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc3_d4(fitq_fold_q3(fitq_hash_u32(s2, k0[2]), fitq_hash_u32(s2, k1[2]), m0f), Q6_V_vand_VV(u1, m0f)), (int32_t)x[2]);
+    a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc3_d4(fitq_fold_q3(fitq_hash_u32(s3, k0[3]), fitq_hash_u32(s3, k1[3]), m0f), Q6_Vub_vlsr_VubR(u1, 4)), (int32_t)x[3]);
+    acc[r] = a;
+}
+
+static __attribute__((noinline)) void fitq_fq5p5_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4], k1[4];
+    fitq_load_k0(k0);
+    fitq_load_k1(k1);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    HVX_Vector m24 = Q6_V_vsplat_R(0x00FFFFFF);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 44u;
+        const HVX_Vector *pw = w + 12;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        FITQ_NO_UNROLL
+        for (int h = 0; h < 4; h++) {
+            const HVX_Vector *wh = w + h * 3;
+            HVX_Vector wm1 = w[h == 0 ? 11 : (h * 3 - 1)];
+            HVX_Vector w0 = wh[0], w1 = wh[1], w2 = wh[2];
+            int r0 = h * 4;
+            fitq_q3_sc3_d4_row4(
+                Q6_V_vand_VV(fitq_win(wm1, w0, 26), m24),
+                Q6_V_vand_VV(fitq_win(wm1, w0, 20), m24),
+                Q6_V_vand_VV(fitq_win(wm1, w0, 14), m24),
+                Q6_V_vand_VV(fitq_win(wm1, w0, 8), m24),
+                pw[2 * (r0 + 0) + 0], pw[2 * (r0 + 0) + 1],
+                x, k0, k1, m0f, acc, r0 + 0
+            );
+            fitq_q3_sc3_d4_row4(
+                Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(w0, 2), m24),
+                Q6_V_vand_VV(fitq_win(w0, w1, 28), m24),
+                Q6_V_vand_VV(fitq_win(w0, w1, 22), m24),
+                Q6_V_vand_VV(fitq_win(w0, w1, 16), m24),
+                pw[2 * (r0 + 1) + 0], pw[2 * (r0 + 1) + 1],
+                x, k0, k1, m0f, acc, r0 + 1
+            );
+            fitq_q3_sc3_d4_row4(
+                Q6_V_vand_VV(fitq_win(w0, w1, 10), m24),
+                Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(w1, 4), m24),
+                Q6_V_vand_VV(fitq_win(w1, w2, 30), m24),
+                Q6_V_vand_VV(fitq_win(w1, w2, 24), m24),
+                pw[2 * (r0 + 2) + 0], pw[2 * (r0 + 2) + 1],
+                x, k0, k1, m0f, acc, r0 + 2
+            );
+            fitq_q3_sc3_d4_row4(
+                Q6_V_vand_VV(fitq_win(w1, w2, 18), m24),
+                Q6_V_vand_VV(fitq_win(w1, w2, 12), m24),
+                Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(w2, 6), m24),
+                Q6_V_vand_VV(w2, m24),
+                pw[2 * (r0 + 3) + 0], pw[2 * (r0 + 3) + 1],
+                x, k0, k1, m0f, acc, r0 + 3
+            );
+        }
+    }
+}
+
+static __attribute__((noinline)) void fitq_fq6_dot_blk(
+    const HVX_Vector * __restrict st,
+    const uint32_t * __restrict xw,
+    uint32_t n_kblk,
+    HVX_Vector * __restrict acc
+) {
+    HVX_Vector k0[4], k1[4];
+    fitq_load_k0(k0);
+    fitq_load_k1(k1);
+    HVX_Vector m0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    for (uint32_t kb = 0u; kb < n_kblk; kb++) {
+        const HVX_Vector *w = st + (size_t)kb * 48u;
+        const HVX_Vector *pw = w + 16;
+        const uint32_t *x = xw + (size_t)kb * 4u;
+        HVX_Vector prev = w[15];
+        FITQ_NO_UNROLL
+        for (int r = 0; r < 16; r++) {
+            HVX_Vector curr = w[r];
+            HVX_Vector u0 = pw[2 * r + 0];
+            HVX_Vector u1 = pw[2 * r + 1];
+            HVX_Vector s0 = fitq_win(prev, curr, 24);
+            HVX_Vector s1 = fitq_win(prev, curr, 16);
+            HVX_Vector s2 = fitq_win(prev, curr, 8);
+            HVX_Vector s3 = curr;
+            HVX_Vector a = acc[r];
+            a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc3_d4(fitq_fold_q4(fitq_hash_u32(s0, k0[0]), fitq_hash_u32(s0, k1[0]), m0f), Q6_V_vand_VV(u0, m0f)), (int32_t)x[0]);
+            a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc3_d4(fitq_fold_q4(fitq_hash_u32(s1, k0[1]), fitq_hash_u32(s1, k1[1]), m0f), Q6_Vub_vlsr_VubR(u0, 4)), (int32_t)x[1]);
+            a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc3_d4(fitq_fold_q4(fitq_hash_u32(s2, k0[2]), fitq_hash_u32(s2, k1[2]), m0f), Q6_V_vand_VV(u1, m0f)), (int32_t)x[2]);
+            a = Q6_Vw_vrmpyacc_VwVubRb(a, fitq_combine_sc3_d4(fitq_fold_q4(fitq_hash_u32(s3, k0[3]), fitq_hash_u32(s3, k1[3]), m0f), Q6_Vub_vlsr_VubR(u1, 4)), (int32_t)x[3]);
+            acc[r] = a;
+            prev = curr;
+        }
+    }
+}
+
+static __attribute__((always_inline)) inline void fitq_dispatch_dot_blk(
+    uint32_t code_id,
+    const HVX_Vector * __restrict bst,
+    const uint32_t * __restrict bx,
+    HVX_Vector * __restrict acc
+) {
+    switch (code_id) {
+        case 0u:  fitq_fq0p5_dot_blk(bst, bx, 8u, acc); break;
+        case 1u:  fitq_fq0p75_dot_blk(bst, bx, 8u, acc); break;
+        case 2u:  fitq_fq1_dot_blk(bst, bx, 8u, acc); break;
+        case 3u:  fitq_fq1p25_dot_blk(bst, bx, 8u, acc); break;
+        case 4u:  fitq_fq1p5_dot_blk(bst, bx, 8u, acc); break;
+        case 5u:  fitq_fq1p75_dot_blk(bst, bx, 8u, acc); break;
+        case 6u:  fitq_fq2_dot_blk(bst, bx, 8u, acc); break;
+        case 7u:  fitq_fq2p5_dot_blk(bst, bx, 8u, acc); break;
+        case 8u:  fitq_fq3_dot_blk(bst, bx, 8u, acc); break;
+        case 9u:  fitq_fq3p5_dot_blk(bst, bx, 8u, acc); break;
+        case 10u: fitq_fq4_dot_blk(bst, bx, 8u, acc); break;
+        case 11u: fitq_fq4p5_dot_blk(bst, bx, 8u, acc); break;
+        case 12u: fitq_fq5_dot_blk(bst, bx, 8u, acc); break;
+        case 13u: fitq_fq5p5_dot_blk(bst, bx, 8u, acc); break;
+        default:  fitq_fq6_dot_blk(bst, bx, 8u, acc); break;
     }
 }
 
@@ -1243,7 +1744,7 @@ static __attribute__((noinline)) void fitq_matvec_hvx_a8_ws(
 
     uint32_t nt_n = rows >> 4;
     uint32_t aligned_ok = (((uintptr_t)streams_hvx | (uintptr_t)s_row) & 127u) == 0u;
-    if (code_id <= 6u && use_a8 && (cols & 127u) == 0u && (nt_n & 31u) == 0u && aligned_ok) {
+    if (code_id <= 14u && use_a8 && (cols & 127u) == 0u && (nt_n & 31u) == 0u && aligned_ok) {
         const fitq_code_meta_t *cm = &g_fitq_codes[code_id];
         uint32_t w_words = cm->words_per_tile;
         uint32_t nt_k = cols >> 4;
@@ -1258,7 +1759,7 @@ static __attribute__((noinline)) void fitq_matvec_hvx_a8_ws(
         float cdot = cm->centre * sc_sum_a;
 
         if (n_grp > 0u && warm_b > 0u) {
-            l2fetch_1d(streams_hvx, warm_b * blk_bytes);
+            fitq_l2fetch_bytes(streams_hvx, warm_b * blk_bytes);
             l2fetch_1d(s_row, 2048u);
         }
 
@@ -1268,23 +1769,13 @@ static __attribute__((noinline)) void fitq_matvec_hvx_a8_ws(
 
             for (uint32_t b = 0u; b < n_a8; b++) {
                 if (b + 2u < n_a8) {
-                    l2fetch_1d(grp_st + (size_t)(b + 2u) * blk_vecs, blk_bytes);
+                    fitq_l2fetch_bytes(grp_st + (size_t)(b + 2u) * blk_vecs, blk_bytes);
                 } else if ((b + 2u == n_a8 || (n_a8 == 1u && b == 0u)) && grp + 1u < n_grp) {
-                    l2fetch_1d(grp_st + (size_t)grp_vecs, warm_b * blk_bytes);
+                    fitq_l2fetch_bytes(grp_st + (size_t)grp_vecs, warm_b * blk_bytes);
                     l2fetch_1d(s_row + (size_t)(grp + 1u) * 512u, 2048u);
                 }
                 for (uint32_t i = 0u; i < 16u; i++) ws->acc[i] = v_zero;
-                const HVX_Vector *bst = grp_st + (size_t)b * blk_vecs;
-                const uint32_t *bx = xw + (size_t)b * 32u;
-                switch (code_id) {
-                    case 0u: fitq_fq0p5_dot_blk(bst, bx, 8u, ws->acc); break;
-                    case 1u: fitq_fq0p75_dot_blk(bst, bx, 8u, ws->acc); break;
-                    case 2u: fitq_fq1_dot_blk(bst, bx, 8u, ws->acc); break;
-                    case 3u: fitq_fq1p25_dot_blk(bst, bx, 8u, ws->acc); break;
-                    case 4u: fitq_fq1p5_dot_blk(bst, bx, 8u, ws->acc); break;
-                    case 5u: fitq_fq1p75_dot_blk(bst, bx, 8u, ws->acc); break;
-                    default: fitq_fq2_dot_blk(bst, bx, 8u, ws->acc); break;
-                }
+                fitq_dispatch_dot_blk(code_id, grp_st + (size_t)b * blk_vecs, xw + (size_t)b * 32u, ws->acc);
                 fitq_block_epilogue(ws->acc, a8_sc[b], 16u, ws->y_acc);
             }
 
@@ -1527,7 +2018,7 @@ static __attribute__((noinline)) void run_fitq_dense_gemv_slice(uint32_t tid) {
     fitq_dense_thr_ws_t *ws = &g_fitq_dense_thr_ws[tid];
     uint32_t nt = g_ctx.n_threads;
 
-    if (code_id <= 6u && use_a8 && (cols & 127u) == 0u && (rows & 511u) == 0u
+    if (code_id <= 14u && use_a8 && (cols & 127u) == 0u && (rows & 511u) == 0u
         && (((uintptr_t)streams | (uintptr_t)s_row) & 127u) == 0u) {
         const fitq_code_meta_t *cm = &g_fitq_codes[code_id];
         uint32_t w_words = cm->words_per_tile;
@@ -1545,26 +2036,16 @@ static __attribute__((noinline)) void run_fitq_dense_gemv_slice(uint32_t tid) {
         for (uint32_t grp = tid; grp < n_grp; grp += nt) {
             const HVX_Vector *grp_st = (const HVX_Vector *)(streams + (size_t)grp * 32u * nt_k * w_words);
             if (warm_b > 0u) {
-                l2fetch_1d(grp_st, warm_b * blk_bytes);
+                fitq_l2fetch_bytes(grp_st, warm_b * blk_bytes);
                 l2fetch_1d(s_row + (size_t)grp * 512u, 2048u);
             }
             for (uint32_t i = 0u; i < 16u; i++) ws->y_acc[i] = v_zero;
             for (uint32_t b = 0u; b < n_a8; b++) {
                 if (b + 2u < n_a8) {
-                    l2fetch_1d(grp_st + (size_t)(b + 2u) * blk_vecs, blk_bytes);
+                    fitq_l2fetch_bytes(grp_st + (size_t)(b + 2u) * blk_vecs, blk_bytes);
                 }
                 for (uint32_t i = 0u; i < 16u; i++) ws->acc[i] = v_zero;
-                const HVX_Vector *bst = grp_st + (size_t)b * blk_vecs;
-                const uint32_t *bx = xw + (size_t)b * 32u;
-                switch (code_id) {
-                    case 0u: fitq_fq0p5_dot_blk(bst, bx, 8u, ws->acc); break;
-                    case 1u: fitq_fq0p75_dot_blk(bst, bx, 8u, ws->acc); break;
-                    case 2u: fitq_fq1_dot_blk(bst, bx, 8u, ws->acc); break;
-                    case 3u: fitq_fq1p25_dot_blk(bst, bx, 8u, ws->acc); break;
-                    case 4u: fitq_fq1p5_dot_blk(bst, bx, 8u, ws->acc); break;
-                    case 5u: fitq_fq1p75_dot_blk(bst, bx, 8u, ws->acc); break;
-                    default: fitq_fq2_dot_blk(bst, bx, 8u, ws->acc); break;
-                }
+                fitq_dispatch_dot_blk(code_id, grp_st + (size_t)b * blk_vecs, xw + (size_t)b * 32u, ws->acc);
                 fitq_block_epilogue(ws->acc, a8_sc[b], 16u, ws->y_acc);
             }
             fitq_transpose_16x32_pingpong(ws->y_acc, ws->y_lin);

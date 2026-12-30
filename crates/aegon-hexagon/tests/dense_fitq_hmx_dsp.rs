@@ -457,6 +457,7 @@ fn hmx_fitq_tile_expander_and_granite_gemm_host_sim() {
         "hmx_fitq_dense_verify --tile-gemm failed:\n{stdout}\n{stderr}"
     );
     assert!(stdout.contains("PASS tile_expand bit-exact"), "{stdout}");
+    assert!(stdout.contains("PASS hvx_dense_gemv_all_codes (15 codes)"), "{stdout}");
     assert!(stdout.contains("PASS runtime_fail_fallback"), "{stdout}");
     assert!(stdout.contains("ALL PASSED"), "{stdout}");
 }
@@ -516,21 +517,21 @@ fn dense_fitq_gqa_hexagon_budget_and_cpu_oracle_parity() {
     let layer_specs: [[(&str, usize, usize); 7]; 2] = [
         [
             ("fq2", 256, 64),
+            ("plain8", 256, 1),
+            ("fq3p5", 256, 64),
             ("fq2p5", 256, 1),
-            ("fq3", 256, 64),
-            ("fq2", 256, 1),
             ("fq2", 256, 64),
             ("fq3", 256, 1),
-            ("plain8", 256, 64),
+            ("fq3p5", 256, 64),
         ],
         [
+            ("fq2p5", 256, 1),
+            ("fq4", 256, 64),
             ("plain8", 256, 1),
             ("fq2", 256, 64),
-            ("fq2p5", 256, 1),
-            ("fq3", 256, 64),
-            ("fq2p5", 256, 1),
+            ("fq3", 256, 1),
             ("fq2", 256, 64),
-            ("fq2", 256, 1),
+            ("fq2p5", 256, 1),
         ],
     ];
 
@@ -890,21 +891,21 @@ fn dense_fitq_hs768_cpu_oracle_parity() {
     let layer_specs: [[(&str, usize, usize); 7]; 2] = [
         [
             ("fq2", 256, 64),
+            ("plain8", 256, 1),
+            ("fq3p5", 256, 64),
             ("fq2p5", 256, 1),
-            ("fq3", 256, 64),
-            ("fq2", 256, 1),
             ("fq2", 256, 64),
             ("fq3", 256, 1),
-            ("plain8", 256, 64),
+            ("fq3p5", 256, 64),
         ],
         [
+            ("fq2p5", 256, 1),
+            ("fq4", 256, 64),
             ("plain8", 256, 1),
             ("fq2", 256, 64),
-            ("fq2p5", 256, 1),
-            ("fq3", 256, 64),
-            ("fq2p5", 256, 1),
+            ("fq3", 256, 1),
             ("fq2", 256, 64),
-            ("fq2", 256, 1),
+            ("fq2p5", 256, 1),
         ],
     ];
 
