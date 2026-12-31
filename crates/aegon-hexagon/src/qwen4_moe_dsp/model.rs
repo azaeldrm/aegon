@@ -447,7 +447,8 @@ impl Qwen4MoeHexagonModel {
                 return Err(e);
             }
         };
-        let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, false, true);
+        let hmx_on = hmx_init_ok(init_out[5]);
+        let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, false, hmx_on, true);
         dsp_lease.yield_resources(&rpc, dsp_handle);
 
         let hs = cfg.hidden_size;

@@ -496,8 +496,8 @@ impl Gemma4HexagonModel {
 
         let init_out = rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024)?;
         let stripe_on = hvx_stripe_enabled(init_out[1]);
-        let hmx_on = ((init_out[5] >> 40) & 1) != 0;
-        let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, true);
+        let hmx_on = hmx_init_ok(init_out[5]);
+        let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, hmx_on, true);
         dsp_lease.yield_resources(&rpc, dsp_handle);
         let mut stripe_rearrange_dur = std::time::Duration::ZERO;
         let mut stripe_mat_count = 0usize;

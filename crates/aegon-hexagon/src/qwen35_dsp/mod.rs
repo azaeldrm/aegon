@@ -20,7 +20,7 @@ use aegon_cpu::kernels::gemv_view_pool;
 use crate::{grow_zeroed, rmsnorm_exact as rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
-use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
+use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf, hmx_init_ok};
 use crate::qwen35_moe_aegon::{
     Qwen35BudgetEnv, Qwen35HexagonBudgetReport, budget_report_from_plan,
     build_qwen35_aegon_expert_cache, build_qwen35_moe_step_desc, build_qwen35_prefill_moe_desc,
