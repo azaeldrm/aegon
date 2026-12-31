@@ -284,7 +284,14 @@ internal object AegonWireCodec {
         for ((index, item) in list.withIndex()) {
             val name = item as? String
                 ?: throw IllegalArgumentException("Argument 'skipRoutes[$index]' must be a string")
-            out.add(parseRoute(name))
+            val route = parseRoute(name)
+            if (route == Route.AUTO) {
+                throw IllegalArgumentException("Argument 'skipRoutes' must not contain 'auto'")
+            }
+            out.add(route)
+        }
+        if (out.contains(Route.NPU) && out.contains(Route.GPU) && out.contains(Route.CPU)) {
+            throw IllegalArgumentException("Argument 'skipRoutes' cannot exclude all routes (npu, gpu, cpu)")
         }
         return out
     }

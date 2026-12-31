@@ -2892,3 +2892,34 @@ fn aegon_load_skip_routes_ffi_validation_and_direct_cpu() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn skip_routes_gpu_forces_cpu_vision_device_under_auto_only() {
+    let bit_npu = 1 << (AegonRoute::Npu as i32);
+    let bit_gpu = 1 << (AegonRoute::Gpu as i32);
+
+    assert!(matches!(
+        resolve_vision_device(AegonRoute::Auto, bit_gpu, VisionDevice::Vulkan(None)),
+        VisionDevice::Cpu
+    ));
+    assert!(matches!(
+        resolve_vision_device(AegonRoute::Auto, bit_npu | bit_gpu, VisionDevice::Vulkan(None)),
+        VisionDevice::Cpu
+    ));
+    assert!(matches!(
+        resolve_vision_device(AegonRoute::Auto, 0, VisionDevice::Vulkan(None)),
+        VisionDevice::Vulkan(None)
+    ));
+    assert!(matches!(
+        resolve_vision_device(AegonRoute::Auto, bit_npu, VisionDevice::Vulkan(None)),
+        VisionDevice::Vulkan(None)
+    ));
+    assert!(matches!(
+        resolve_vision_device(AegonRoute::Npu, bit_gpu, VisionDevice::Vulkan(None)),
+        VisionDevice::Vulkan(None)
+    ));
+    assert!(matches!(
+        resolve_vision_device(AegonRoute::Auto, bit_gpu, VisionDevice::Cpu),
+        VisionDevice::Cpu
+    ));
+}

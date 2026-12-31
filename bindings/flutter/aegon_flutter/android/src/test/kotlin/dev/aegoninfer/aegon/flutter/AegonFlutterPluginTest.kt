@@ -627,6 +627,16 @@ private fun testWireCodecParsing() {
     checkEq(setOf(Route.GPU), opts.skipRoutes)
     val defaultOpts = AegonWireCodec.parseAegonOptions(emptyMap<String, Any?>())
     checkEq(emptySet<Route>(), defaultOpts.skipRoutes)
+    for (badSkip in listOf<Any>(listOf("auto"), listOf("npu", "gpu", "cpu"), listOf("bogus"), "gpu")) {
+        var caught: Throwable? = null
+        try {
+            AegonWireCodec.parseAegonOptions(mapOf("skipRoutes" to badSkip))
+        } catch (t: Throwable) {
+            caught = t
+        }
+        checkTrue(caught is IllegalArgumentException, "expected IllegalArgumentException for $badSkip")
+        checkEq(AegonContract.ERROR_INVALID_USE, mapAegonError(caught!!).code)
+    }
 }
 
 fun main() {

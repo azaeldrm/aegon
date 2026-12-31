@@ -196,6 +196,21 @@ pub(super) fn plan_load_routes(
     }
 }
 
+pub(super) fn resolve_vision_device(
+    route: AegonRoute,
+    skip_routes: i32,
+    model_device: VisionDevice,
+) -> VisionDevice {
+    if route == AegonRoute::Auto
+        && (skip_routes & route_skip_bit(AegonRoute::Gpu)) != 0
+        && matches!(model_device, VisionDevice::Vulkan(_))
+    {
+        VisionDevice::Cpu
+    } else {
+        model_device
+    }
+}
+
 pub(super) fn execute_load_plan<T, FNpu, FGpu, FCpu>(
     route: AegonRoute,
     skip_routes: i32,
@@ -522,14 +537,7 @@ unsafe fn aegon_load_inner(p: *const AegonOptions, out: *mut *mut AegonEngine) -
             }
         };
 
-        let vision_device = if route_opt == AegonRoute::Auto
-            && (skip_routes & route_skip_bit(AegonRoute::Gpu)) != 0
-            && matches!(model.vision_device(), VisionDevice::Vulkan(_))
-        {
-            VisionDevice::Cpu
-        } else {
-            model.vision_device()
-        };
+        let vision_device = resolve_vision_device(route_opt, skip_routes, model.vision_device());
         let vision = if model.supports_vision() {
             vision_weights.map(|w| {
                 Arc::new(VisionRuntime::new(
