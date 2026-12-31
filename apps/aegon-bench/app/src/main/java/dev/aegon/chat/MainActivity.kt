@@ -99,6 +99,7 @@ class MainActivity : ComponentActivity() {
 
         val bench by chatApp.bench.state.collectAsStateWithLifecycle()
         val localServerState by chatApp.localServerController.state.collectAsStateWithLifecycle()
+        val reachableAddresses by chatApp.reachableAddresses.collectAsStateWithLifecycle()
         val gateOwner by chatApp.engineGate.owner.collectAsStateWithLifecycle()
 
         var tab by rememberSaveable { mutableStateOf(requestedTab ?: AppTab.BENCH) }
@@ -285,11 +286,12 @@ class MainActivity : ComponentActivity() {
                 settings = settings,
                 models = modelState,
                 engineState = engineState,
+                addresses = reachableAddresses,
                 actions = LocalServerActions(
                   onBack = { showLocalServer = false },
                   onStart = { port ->
                     runWithNotificationPermissionCheck {
-                      chatApp.startLocalServer(port)
+                      chatApp.startLocalServer(port, settings.localServerAccess)
                     }
                   },
                   onStop = { chatApp.stopLocalServer() },
@@ -298,6 +300,8 @@ class MainActivity : ComponentActivity() {
                     showLocalServer = false
                     openModels(if (modelState.installed.isEmpty()) ModelsPage.BROWSE else ModelsPage.INSTALLED)
                   },
+                  onAccessChange = { chatApp.updateLocalServerAccess(it) },
+                  onRegenerateKey = { chatApp.regenerateLocalServerToken() },
                 ),
               )
             } else {
@@ -422,6 +426,7 @@ class MainActivity : ComponentActivity() {
   override fun onResume() {
     super.onResume()
     chatApp.refreshModels(adoptExternal = true)
+    chatApp.refreshNetworkAddresses()
   }
 
   private fun tabIn(intent: Intent?): AppTab? =

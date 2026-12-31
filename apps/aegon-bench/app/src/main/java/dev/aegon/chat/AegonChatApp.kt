@@ -45,12 +45,15 @@ import dev.aegon.chat.models.shortName
 import dev.aegon.chat.server.EngineGate
 import dev.aegon.chat.server.LocalServerController
 import dev.aegon.chat.server.LocalServerLifecyclePolicy
+import dev.aegon.chat.server.NetworkAddressMonitor
+import dev.aegon.chat.server.ReachableAddress
 import dev.aegon.chat.server.ServerSession
 import dev.aegon.chat.server.ToolTemplates
 import dev.aegon.chat.service.LocalServerService
 import dev.aegon.chat.service.ModelTransferService
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.CachedActiveModelPreference
+import dev.aegon.chat.settings.LocalServerAccess
 import dev.aegon.chat.settings.SettingsStore
 import dev.aegon.chat.settings.ThemeMode
 import kotlinx.coroutines.CancellationException
@@ -76,6 +79,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicReference
 
 data class ImportTransferProgress(
   val fileName: String,
@@ -169,6 +173,10 @@ class AegonChatApp : Application() {
     private set
   internal lateinit var serverSession: ServerSession
     private set
+  internal lateinit var networkAddressMonitor: NetworkAddressMonitor
+    private set
+  internal val reachableAddresses: StateFlow<List<ReachableAddress>>
+    get() = networkAddressMonitor.addresses
   internal lateinit var localServerController: LocalServerController
     private set
   lateinit var bench: BenchController
@@ -183,7 +191,9 @@ class AegonChatApp : Application() {
   @Volatile private var activePipelineControl: PipelineControl? = null
   private var importJob: Job? = null
   private var idleReleaseJob: Job? = null
+  private var pendingServerStartJob: Job? = null
   private var lastObservedSettings: AppSettings = AppSettings()
+  private val liveServerToken = AtomicReference("")
   private val processStartMs: Long = (System.currentTimeMillis() / 1000L) * 1000L
 
   override fun onCreate() {
@@ -236,10 +246,13 @@ class AegonChatApp : Application() {
       activeModel = { _modelManagerState.value.activeModel },
       settings = { settings.value },
     )
+    networkAddressMonitor = NetworkAddressMonitor(this, appScope)
     localServerController = LocalServerController(
       backend = serverSession,
       activity = serverSession.activity,
       scope = appScope,
+      tokenProvider = { liveServerToken.get() },
+      vpnAddressesProvider = { networkAddressMonitor.currentVpnAddresses() },
     )
     bench = BenchController(
       engine = NativeBenchEngine(this),
@@ -282,6 +295,11 @@ class AegonChatApp : Application() {
         val prev = lastObservedSettings
         lastObservedSettings = updated
         activeModelPreference.syncFromStore(updated.activeModelId)
+        if (updated.localServerToken.isNotBlank()) {
+          liveServerToken.set(updated.localServerToken)
+        } else if (updated.localServerAccess == LocalServerAccess.LOOPBACK) {
+          liveServerToken.set("")
+        }
         chatController.onSettingsChanged(prev, updated)
         refreshModels(adoptExternal = false)
       }
@@ -292,6 +310,7 @@ class AegonChatApp : Application() {
         isAppInForeground = true
         idleReleaseJob?.cancel()
         idleReleaseJob = null
+        networkAddressMonitor.refresh()
         refreshModels(adoptExternal = true)
       }
 
@@ -818,22 +837,62 @@ class AegonChatApp : Application() {
     appScope.launch { settingsStore.setLocalServerPort(port) }
   }
 
+  fun updateLocalServerAccess(access: LocalServerAccess) {
+    appScope.launch {
+      val token = settingsStore.setLocalServerAccess(access)
+      if (token.isNotBlank()) {
+        liveServerToken.set(token)
+      }
+    }
+  }
+
+  fun regenerateLocalServerToken() {
+    appScope.launch {
+      val fresh = settingsStore.regenerateLocalServerToken()
+      liveServerToken.set(fresh)
+    }
+  }
+
   fun updateLoops(loops: Int) {
     appScope.launch { settingsStore.setLoops(loops) }
   }
 
-  fun startLocalServer(port: Int = settings.value.localServerPort) {
+  fun refreshNetworkAddresses() {
+    networkAddressMonitor.refresh()
+  }
+
+  fun startLocalServer(
+    port: Int = settings.value.localServerPort,
+    access: LocalServerAccess = settings.value.localServerAccess,
+  ) {
     if (_modelManagerState.value.installed.isEmpty()) return
     idleReleaseJob?.cancel()
     idleReleaseJob = null
-    updateLocalServerPort(port)
-    val startError = LocalServerService.start(this, port)
-    if (startError != null) {
-      localServerController.markFailed(startError)
+    pendingServerStartJob?.cancel()
+    pendingServerStartJob = null
+    if (access != LocalServerAccess.LOOPBACK) {
+      pendingServerStartJob = appScope.launch {
+        settingsStore.setLocalServerPort(port)
+        val token = settingsStore.setLocalServerAccess(access)
+        liveServerToken.set(token)
+        val startError = LocalServerService.start(this@AegonChatApp, port, access)
+        if (startError != null) {
+          localServerController.markFailed(startError)
+        }
+      }
+    } else {
+      updateLocalServerPort(port)
+      appScope.launch { settingsStore.setLocalServerAccess(access) }
+      val startError = LocalServerService.start(this, port, access)
+      if (startError != null) {
+        localServerController.markFailed(startError)
+      }
     }
   }
 
   fun stopLocalServer() {
+    pendingServerStartJob?.cancel()
+    pendingServerStartJob = null
     localServerController.stop()
     LocalServerService.stop(this)
     onLocalServerStopped()

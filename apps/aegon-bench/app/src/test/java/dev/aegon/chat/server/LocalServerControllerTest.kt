@@ -5,6 +5,7 @@ import dev.aegon.chat.engine.ChatEngine
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.GenerationEvent
 import dev.aegon.chat.engine.ImagePixels
+import dev.aegon.chat.settings.LocalServerAccess
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -279,5 +280,114 @@ class LocalServerControllerTest {
     )
     assertEquals("Gemma 4 E2B · Vulkan GPU · 127.0.0.1:8080 · Answering (2 waiting)", gen1)
     assertEquals("Token count changes must not churn notification text", gen1, gen50)
+
+    val tsStarting = LocalServerNotificationPolicy.formatText(
+      state = LocalServerState.Starting,
+      configuredPort = 8080,
+      loadedModelName = null,
+      loadedBackend = null,
+      fallbackModelName = null,
+      fallbackBackend = "Auto",
+      access = LocalServerAccess.TAILSCALE,
+    )
+    assertEquals("Starting on port 8080", tsStarting)
+
+    val tsStartingHost = LocalServerNotificationPolicy.formatText(
+      state = LocalServerState.Starting,
+      configuredPort = 8080,
+      loadedModelName = null,
+      loadedBackend = null,
+      fallbackModelName = null,
+      fallbackBackend = "Auto",
+      access = LocalServerAccess.TAILSCALE,
+      displayHost = "100.64.1.2",
+    )
+    assertEquals("Starting on 100.64.1.2:8080", tsStartingHost)
+
+    val tsRunning = LocalServerNotificationPolicy.formatText(
+      state = LocalServerState.Running(8080, ServerActivity.Idle(), LocalServerAccess.TAILSCALE),
+      configuredPort = 8080,
+      loadedModelName = "gemma-4",
+      loadedBackend = "Hexagon NPU",
+      fallbackModelName = null,
+      fallbackBackend = "Auto",
+      access = LocalServerAccess.TAILSCALE,
+      displayHost = "100.64.1.2",
+    )
+    assertEquals("gemma-4 · Hexagon NPU · Tailscale 100.64.1.2:8080 · Idle", tsRunning)
+
+    val tsRunningDisconnected = LocalServerNotificationPolicy.formatText(
+      state = LocalServerState.Running(8080, ServerActivity.Idle(), LocalServerAccess.TAILSCALE),
+      configuredPort = 8080,
+      loadedModelName = "gemma-4",
+      loadedBackend = "Hexagon NPU",
+      fallbackModelName = null,
+      fallbackBackend = "Auto",
+      access = LocalServerAccess.TAILSCALE,
+      displayHost = null,
+    )
+    assertEquals("gemma-4 · Hexagon NPU · Tailscale not connected · Idle", tsRunningDisconnected)
+
+    val lanRunning = LocalServerNotificationPolicy.formatText(
+      state = LocalServerState.Running(8080, ServerActivity.Idle(), LocalServerAccess.LAN),
+      configuredPort = 8080,
+      loadedModelName = "gemma-4",
+      loadedBackend = "Vulkan GPU",
+      fallbackModelName = null,
+      fallbackBackend = "Auto",
+      access = LocalServerAccess.LAN,
+      displayHost = "192.168.1.20",
+    )
+    assertEquals("gemma-4 · Vulkan GPU · Local network 192.168.1.20:8080 · Idle", lanRunning)
+
+    val lanRunningNoIp = LocalServerNotificationPolicy.formatText(
+      state = LocalServerState.Running(8080, ServerActivity.Idle(), LocalServerAccess.LAN),
+      configuredPort = 8080,
+      loadedModelName = "gemma-4",
+      loadedBackend = "Vulkan GPU",
+      fallbackModelName = null,
+      fallbackBackend = "Auto",
+      access = LocalServerAccess.LAN,
+      displayHost = null,
+    )
+    assertEquals("gemma-4 · Vulkan GPU · Local network not connected · Idle", lanRunningNoIp)
+  }
+
+  @Test
+  fun restartsWhenAccessModeChangesAndExposesAccessInState() = runBlocking {
+    val starts = ArrayList<Pair<LocalServerAccess, Int>>()
+    var stops = 0
+    val controller = LocalServerController(
+      activity = MutableStateFlow(ServerActivity.Idle()),
+      scope = this,
+      serverFactory = { access ->
+        object : ManagedHttpServer {
+          override fun start(port: Int): Int {
+            starts.add(access to port)
+            return port
+          }
+          override fun stop() {
+            stops += 1
+          }
+        }
+      },
+      ioDispatcher = Dispatchers.IO,
+    )
+    try {
+      controller.start(8080, LocalServerAccess.LOOPBACK).join()
+      assertEquals(LocalServerAccess.LOOPBACK, (controller.state.value as LocalServerState.Running).access)
+      assertEquals(listOf(LocalServerAccess.LOOPBACK to 8080), starts)
+
+      controller.start(8080, LocalServerAccess.LOOPBACK).join()
+      assertEquals(1, starts.size)
+
+      controller.start(8080, LocalServerAccess.TAILSCALE).join()
+      assertEquals(LocalServerAccess.TAILSCALE, (controller.state.value as LocalServerState.Running).access)
+      assertEquals(2, starts.size)
+      assertEquals(LocalServerAccess.TAILSCALE to 8080, starts[1])
+      assertEquals(1, stops)
+    } finally {
+      controller.stop()
+    }
   }
 }

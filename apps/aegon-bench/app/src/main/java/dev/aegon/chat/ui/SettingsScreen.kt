@@ -183,7 +183,7 @@ fun SettingsScreen(
       GroupLabel("Local server")
       AegonNavRow(
         title = "Local API server",
-        subtitle = "OpenAI-compatible endpoint for apps on this phone",
+        subtitle = LocalServerSnippets.stoppedSwitchSubtitle(settings.localServerAccess),
         value = localServerValue,
         onClick = actions.onOpenLocalServer,
       )

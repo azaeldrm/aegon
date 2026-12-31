@@ -2,6 +2,7 @@ package dev.aegon.chat.server
 
 import dev.aegon.chat.models.MiniJson
 import dev.aegon.chat.models.MiniJsonValue
+import dev.aegon.chat.settings.LocalServerAccess
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -70,10 +71,25 @@ class LocalApiServerTest {
     backend: ApiBackend,
     limits: HttpLimits = HttpLimits(),
     port: Int = 0,
+    access: LocalServerAccess = LocalServerAccess.LOOPBACK,
+    tokenProvider: () -> String = { "" },
     nowSec: () -> Long = { 1700000500L },
     newId: () -> String = { "chatcmpl-test-1" },
+    isLoopbackPeerCheck: (java.net.InetAddress?) -> Boolean = ServerNetworkPolicy::isLoopbackPeer,
+    acceptedSocketCheck: (java.net.InetAddress?, java.net.InetAddress?, LocalServerAccess) -> Boolean = { remote, local, mode ->
+      NetworkAddresses.isAcceptedSocketAllowed(remote, local, mode)
+    },
   ): Int {
-    val srv = LocalApiServer(backend = backend, limits = limits, nowSec = nowSec, newId = newId)
+    val srv = LocalApiServer(
+      backend = backend,
+      limits = limits,
+      access = access,
+      tokenProvider = tokenProvider,
+      nowSec = nowSec,
+      newId = newId,
+      isLoopbackPeerCheck = isLoopbackPeerCheck,
+      acceptedSocketCheck = acceptedSocketCheck,
+    )
     server = srv
     return srv.start(port)
   }
@@ -802,5 +818,181 @@ class LocalApiServerTest {
     assertEquals("GET, HEAD", res405.header("allow"))
     val err405 = res405.json().entries["error"] as MiniJsonValue.Obj
     assertEquals("method_not_allowed", (err405.entries["code"] as MiniJsonValue.Str).value)
+  }
+
+  @Test
+  fun tailscaleAndLanModesBindWildcardAndKeepLoopbackAuthFree() {
+    for (mode in listOf(LocalServerAccess.TAILSCALE, LocalServerAccess.LAN)) {
+      val port = startServer(
+        backend = FakeBackend(),
+        access = mode,
+        tokenProvider = { "aegon_secret_token" },
+      )
+      try {
+        val bound = server!!.boundAddress
+        assertNotNull(bound)
+        assertTrue("Expected wildcard bind for $mode, got $bound", bound!!.isAnyLocalAddress)
+
+        val health = sendRaw(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+        assertEquals(200, health.statusCode)
+      } finally {
+        server?.stop()
+        server = null
+      }
+    }
+  }
+
+  @Test
+  fun nonLoopbackPeerRequiresBearerTokenAcrossAllRoutesAndHonorsLiveRotation() {
+    val token = AtomicReference("aegon_first_token")
+    val port = startServer(
+      backend = FakeBackend(),
+      access = LocalServerAccess.TAILSCALE,
+      tokenProvider = { token.get() },
+      isLoopbackPeerCheck = { false },
+    )
+
+    val routes = listOf(
+      "GET /",
+      "GET /health",
+      "GET /models",
+      "POST /models/load",
+      "POST /models/unload",
+      "GET /models/sse",
+      "GET /props",
+      "GET /v1/models",
+      "GET /v1/models/qwen3-4b",
+      "POST /v1/chat/completions",
+      "POST /chat/completions",
+      "GET /unknown",
+    )
+
+    for (route in routes) {
+      val missing = sendRaw(port, "$route HTTP/1.1\r\nHost: 100.64.0.1:$port\r\n\r\n")
+      assertEquals("Route $route must reject missing token", 401, missing.statusCode)
+      assertEquals("Bearer realm=\"aegon-bench\"", missing.header("www-authenticate"))
+      val err = missing.json().entries["error"] as MiniJsonValue.Obj
+      assertEquals("authentication_error", (err.entries["type"] as MiniJsonValue.Str).value)
+      assertEquals("invalid_api_key", (err.entries["code"] as MiniJsonValue.Str).value)
+    }
+
+    val continueDenied = sendRaw(
+      port,
+      "POST /v1/chat/completions HTTP/1.1\r\n" +
+        "Host: 100.64.0.1:$port\r\n" +
+        "Expect: 100-continue\r\n" +
+        "Content-Length: 2\r\n\r\n",
+    )
+    assertEquals(401, continueDenied.statusCode)
+    assertFalse(continueDenied.statusLine.contains("100 Continue"))
+
+    val okFirst = sendRaw(
+      port,
+      "GET /health HTTP/1.1\r\nHost: 100.64.0.1:$port\r\nAuthorization: Bearer aegon_first_token\r\n\r\n",
+    )
+    assertEquals(200, okFirst.statusCode)
+
+    token.set("aegon_second_token")
+    val staleDenied = sendRaw(
+      port,
+      "GET /health HTTP/1.1\r\nHost: 100.64.0.1:$port\r\nAuthorization: Bearer aegon_first_token\r\n\r\n",
+    )
+    assertEquals(401, staleDenied.statusCode)
+
+    val okSecond = sendRaw(
+      port,
+      "GET /health HTTP/1.1\r\nHost: s24.tail123.ts.net:$port\r\nAuthorization: Bearer aegon_second_token\r\n\r\n",
+    )
+    assertEquals(200, okSecond.statusCode)
+
+    token.set("")
+    val emptyTokenDenied = sendRaw(
+      port,
+      "GET /health HTTP/1.1\r\nHost: 100.64.0.1:$port\r\nAuthorization: Bearer aegon_second_token\r\n\r\n",
+    )
+    assertEquals(401, emptyTokenDenied.statusCode)
+  }
+
+  @Test
+  fun streamingChatEmitsKeepAlivePingWithoutCorruptingChunks() {
+    val release = CompletableDeferred<Unit>()
+    val backend = FakeBackend(
+      chatHandler = {
+        flow {
+          emit(ApiChatEvent.Started("qwen3-4b"))
+          release.await()
+          emit(ApiChatEvent.Content("ok"))
+          emit(ApiChatEvent.Finished(ApiFinishReason.STOP, ApiUsage(4, 1)))
+        }
+      },
+    )
+    val port = startServer(backend, limits = HttpLimits(sseKeepAliveMs = 80L))
+    val body = """{"messages":[{"role":"user","content":"hi"}],"stream":true}"""
+
+    Socket().use { socket ->
+      socket.soTimeout = 5000
+      socket.connect(InetSocketAddress("127.0.0.1", port), 2000)
+      val out = socket.getOutputStream()
+      val input = BufferedInputStream(socket.getInputStream())
+      out.write(
+        (
+          "POST /v1/chat/completions HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:$port\r\n" +
+            "Content-Length: ${body.length}\r\n\r\n" +
+            body
+          ).toByteArray(Charsets.UTF_8),
+      )
+      out.flush()
+
+      val (statusLine, _) = readResponseHead(input)
+      assertTrue(statusLine.startsWith("HTTP/1.1 200"))
+
+      val roleEvent = readNextSseEvent(input)!!
+      assertTrue(roleEvent.startsWith("data: "))
+
+      val pingEvent = readNextSseEvent(input)!!
+      assertEquals(": ping", pingEvent)
+
+      release.complete(Unit)
+
+      val rest = ArrayList<String>()
+      while (true) {
+        val ev = readNextSseEvent(input) ?: break
+        if (ev != ": ping") rest.add(ev)
+      }
+      assertEquals(3, rest.size)
+      val contentObj = MiniJson.parse(rest[0].removePrefix("data: ")) as MiniJsonValue.Obj
+      val delta = ((contentObj.entries["choices"] as MiniJsonValue.Arr).items[0] as MiniJsonValue.Obj).entries["delta"] as MiniJsonValue.Obj
+      assertEquals("ok", (delta.entries["content"] as MiniJsonValue.Str).value)
+      assertEquals("data: [DONE]", rest.last())
+    }
+  }
+
+  @Test
+  fun dropsAcceptedSocketWhenAcceptedSocketCheckRejectsIt() {
+    val rejectedCount = java.util.concurrent.atomic.AtomicInteger(0)
+    val port = startServer(
+      backend = FakeBackend(),
+      access = LocalServerAccess.TAILSCALE,
+      tokenProvider = { "aegon_token" },
+      acceptedSocketCheck = { _, _, _ ->
+        rejectedCount.incrementAndGet()
+        false
+      },
+    )
+
+    Socket().use { socket ->
+      socket.soTimeout = 2000
+      socket.connect(InetSocketAddress("127.0.0.1", port), 2000)
+      socket.getOutputStream().write("GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n".toByteArray(Charsets.UTF_8))
+      socket.getOutputStream().flush()
+      val n = try {
+        socket.getInputStream().read()
+      } catch (_: IOException) {
+        -1
+      }
+      assertEquals(-1, n)
+    }
+    assertTrue(rejectedCount.get() >= 1)
   }
 }

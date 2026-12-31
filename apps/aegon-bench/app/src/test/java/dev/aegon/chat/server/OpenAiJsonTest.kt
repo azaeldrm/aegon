@@ -405,4 +405,52 @@ class OpenAiJsonTest {
     assertEquals("model", (progress.entries["stage"] as MiniJsonValue.Str).value)
     assertEquals("0.5", (progress.entries["value"] as MiniJsonValue.Num).raw)
   }
+
+  @Test
+  fun decodesPiRoamPayloadAndWhitespaceToolCallArguments() {
+    val req = OpenAiJson.decodeChatRequest(
+      """
+      {
+        "model": "qwen3.5-4b.aegon",
+        "messages": [
+          {"role": "system", "content": "You are a coding assistant."},
+          {"role": "user", "content": "List files"},
+          {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {"id": "call_ws", "type": "function", "function": {"name": "ls", "arguments": "   \n\t  "}}
+            ]
+          },
+          {"role": "tool", "tool_call_id": "call_ws", "content": "README.md"}
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "ls",
+              "description": "List directory",
+              "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+          }
+        ],
+        "tool_choice": "auto",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "max_completion_tokens": 1024,
+        "store": false,
+        "parallel_tool_calls": false,
+        "user": "pi-roam",
+        "extra_body": {"custom": true}
+      }
+      """.trimIndent(),
+    )
+    assertEquals("qwen3.5-4b.aegon", req.model)
+    assertEquals(1024, req.maxTokens)
+    assertTrue(req.stream)
+    assertTrue(req.includeUsage)
+    assertEquals(1, req.tools.size)
+    assertEquals(ApiToolChoice.Auto, req.toolChoice)
+    assertEquals(emptyMap<String, MiniJsonValue>(), req.messages[2].toolCalls[0].arguments.entries)
+  }
 }

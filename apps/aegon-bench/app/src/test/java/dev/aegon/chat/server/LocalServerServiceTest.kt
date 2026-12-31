@@ -8,6 +8,7 @@ import android.os.PowerManager
 import androidx.test.core.app.ApplicationProvider
 import dev.aegon.chat.AegonChatApp
 import dev.aegon.chat.service.LocalServerService
+import dev.aegon.chat.settings.LocalServerAccess
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -227,5 +228,38 @@ class LocalServerServiceTest {
     controller.destroy()
     assertEquals(LocalServerState.Stopped, app.localServerController.state.value)
     assertFalse(ShadowPowerManager.getLatestWakeLock()?.isHeld == true)
+  }
+
+  @Test
+  fun startCommandHonorsExtraAccessMode() {
+    val app = ApplicationProvider.getApplicationContext<AegonChatApp>()
+    val port = freePort()
+    val startIntent = Intent(app, LocalServerService::class.java).apply {
+      action = LocalServerService.ACTION_START
+      putExtra(LocalServerService.EXTRA_PORT, port)
+      putExtra(LocalServerService.EXTRA_ACCESS, LocalServerAccess.TAILSCALE.name)
+    }
+
+    val controller = Robolectric.buildService(LocalServerService::class.java, startIntent).create()
+    val service = controller.get()
+    service.onStartCommand(startIntent, 0, 1)
+
+    runBlocking {
+      val deadline = System.currentTimeMillis() + 3_000L
+      while (!app.localServerController.isRunning && System.currentTimeMillis() < deadline) {
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        delay(20)
+      }
+    }
+    shadowOf(android.os.Looper.getMainLooper()).idle()
+
+    val running = app.localServerController.state.value as LocalServerState.Running
+    assertEquals(LocalServerAccess.TAILSCALE, running.access)
+    assertEquals(port, running.port)
+
+    val stopIntent = Intent(app, LocalServerService::class.java).setAction(LocalServerService.ACTION_STOP)
+    service.onStartCommand(stopIntent, 0, 2)
+    shadowOf(android.os.Looper.getMainLooper()).idle()
+    assertEquals(LocalServerState.Stopped, app.localServerController.state.value)
   }
 }
