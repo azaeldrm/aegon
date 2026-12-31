@@ -276,11 +276,25 @@ internal object AegonWireCodec {
         return normalizeLocalPath(raw)
     }
 
+    fun parseSkipRoutes(raw: Any?): Set<Route> {
+        if (raw == null) return emptySet()
+        val list = raw as? List<*>
+            ?: throw IllegalArgumentException("Argument 'skipRoutes' must be a list of route strings")
+        val out = LinkedHashSet<Route>(list.size)
+        for ((index, item) in list.withIndex()) {
+            val name = item as? String
+                ?: throw IllegalArgumentException("Argument 'skipRoutes[$index]' must be a string")
+            out.add(parseRoute(name))
+        }
+        return out
+    }
+
     fun parseAegonOptions(args: Map<*, *>): AegonOptions = AegonOptions(
         route = parseRoute(args["route"]),
         threads = optionalInt(args, "threads", 0),
         lowPriority = optionalBoolean(args, "lowPriority", true),
         npuWaitMs = optionalInt(args, "npuWaitMs", 2000),
+        skipRoutes = parseSkipRoutes(args["skipRoutes"]),
         dspLibDir = optionalString(args, "dspLibDir")
             ?.takeIf { it.isNotBlank() }
             ?.let(::normalizeLocalPath),

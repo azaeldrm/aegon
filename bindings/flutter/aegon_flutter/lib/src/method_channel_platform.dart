@@ -177,6 +177,9 @@ class MethodChannelAegonPlatform extends AegonPlatform {
           'threads': options.threads,
           'lowPriority': options.lowPriority,
           'npuWaitMs': options.npuWaitMs,
+          'skipRoutes': options.skipRoutes
+              .map((Route r) => r.wireName)
+              .toList(growable: false),
           'dspLibDir': options.dspLibDir,
           'vkCachePath': options.vkCachePath,
           'maxContextLen': options.maxContextLen,

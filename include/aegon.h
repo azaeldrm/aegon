@@ -124,6 +124,8 @@ typedef struct aegon_options {
     uint32_t    speculative_mode;
     /** Active MoE experts per token; 0 uses AEGON_MOE_TOP_K or model default. */
     uint32_t    moe_top_k;
+    /** Bit mask of (1 << aegon_route) routes that AUTO never probes, loads, or uses; 0 = none. */
+    int32_t     skip_routes;
 } aegon_options;
 
 /** Metadata describing a loaded model; string pointers stay valid until aegon_unload(). */

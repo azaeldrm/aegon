@@ -268,6 +268,7 @@ fn opts_struct_c_abi_layout_64bit() {
         assert_eq!(std::mem::offset_of!(AegonOptions, max_context_len), 48);
         assert_eq!(std::mem::offset_of!(AegonOptions, speculative_mode), 52);
         assert_eq!(std::mem::offset_of!(AegonOptions, moe_top_k), 56);
+        assert_eq!(std::mem::offset_of!(AegonOptions, skip_routes), 60);
         assert_eq!(std::mem::size_of::<AegonOptions>(), 64);
 
         assert_eq!(std::mem::size_of::<AegonSessionOpts>(), 40);
@@ -368,6 +369,7 @@ fn load_accepts_explicit_options_and_rejects_invalid_enums() {
             max_context_len: 0,
             speculative_mode: AegonSpeculativeMode::Default as u32,
             moe_top_k: 0,
+            skip_routes: 0,
         };
         let mut eng: *mut AegonEngine = std::ptr::null_mut();
         // SAFETY: `RawAegonOptions` matches `AegonOptions` layout per static assertions.
@@ -519,6 +521,7 @@ fn abi_init_helpers_and_versioned_struct_sizes() {
     assert_eq!(opts.max_context_len, 0);
     assert_eq!(opts.speculative_mode, AegonSpeculativeMode::Default as u32);
     assert_eq!(opts.moe_top_k, 0);
+    assert_eq!(opts.skip_routes, 0);
 
     let mut gp = std::mem::MaybeUninit::<AegonGenerateParams>::uninit();
     // SAFETY: `gp` is valid writable storage.
@@ -2541,4 +2544,351 @@ fn empty_prompt_resume_transient_busy_error_preserves_last_token_emitted() {
     assert_eq!(st2, AegonStatus::Ok);
     assert_eq!(c2, vec![62, 63, 64]);
     assert_eq!(h.stats().prefill_tokens, prefill_toks);
+}
+
+#[test]
+fn skip_routes_planner_and_spy_execution_semantics() {
+    let bit_auto = 1 << (AegonRoute::Auto as i32);
+    let bit_npu = 1 << (AegonRoute::Npu as i32);
+    let bit_gpu = 1 << (AegonRoute::Gpu as i32);
+    let bit_cpu = 1 << (AegonRoute::Cpu as i32);
+    assert_eq!(bit_auto, 1);
+    assert_eq!(bit_npu, 2);
+    assert_eq!(bit_gpu, 4);
+    assert_eq!(bit_cpu, 8);
+    assert_eq!(VALID_SKIP_ROUTES_MASK, 0x0E);
+
+    let probed = RefCell::new(Vec::new());
+    let res = execute_load_plan(
+        AegonRoute::Auto,
+        0,
+        false,
+        || {
+            probed.borrow_mut().push(AegonRoute::Npu);
+            Err("NPU not supported".to_string())
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Gpu);
+            Err("vulkan unavailable".to_string())
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Cpu);
+            Ok("cpu-model")
+        },
+    );
+    assert_eq!(res, Ok(("cpu-model", AegonRoute::Cpu, None)));
+    assert_eq!(
+        *probed.borrow(),
+        vec![AegonRoute::Npu, AegonRoute::Gpu, AegonRoute::Cpu]
+    );
+
+    probed.borrow_mut().clear();
+    let res = execute_load_plan(
+        AegonRoute::Auto,
+        bit_npu,
+        false,
+        || {
+            probed.borrow_mut().push(AegonRoute::Npu);
+            Ok(("npu-model", 4096))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Gpu);
+            Ok(("gpu-model", 8192))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Cpu);
+            Ok("cpu-model")
+        },
+    );
+    assert_eq!(res, Ok(("gpu-model", AegonRoute::Gpu, Some(8192))));
+    assert_eq!(*probed.borrow(), vec![AegonRoute::Gpu]);
+
+    probed.borrow_mut().clear();
+    let res = execute_load_plan(
+        AegonRoute::Auto,
+        bit_gpu,
+        false,
+        || {
+            probed.borrow_mut().push(AegonRoute::Npu);
+            Err("NPU not supported".to_string())
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Gpu);
+            Ok(("gpu-model", 8192))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Cpu);
+            Ok("cpu-model")
+        },
+    );
+    assert_eq!(res, Ok(("cpu-model", AegonRoute::Cpu, None)));
+    assert_eq!(*probed.borrow(), vec![AegonRoute::Npu, AegonRoute::Cpu]);
+
+    probed.borrow_mut().clear();
+    let res = execute_load_plan(
+        AegonRoute::Auto,
+        bit_npu | bit_gpu,
+        false,
+        || {
+            probed.borrow_mut().push(AegonRoute::Npu);
+            Ok(("npu-model", 4096))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Gpu);
+            Ok(("gpu-model", 8192))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Cpu);
+            Ok("cpu-model")
+        },
+    );
+    assert_eq!(res, Ok(("cpu-model", AegonRoute::Cpu, None)));
+    assert_eq!(*probed.borrow(), vec![AegonRoute::Cpu]);
+
+    probed.borrow_mut().clear();
+    let res: Result<(&str, AegonRoute, Option<usize>), (AegonStatus, String)> = execute_load_plan(
+        AegonRoute::Auto,
+        bit_cpu,
+        false,
+        || {
+            probed.borrow_mut().push(AegonRoute::Npu);
+            Err("NPU not supported".to_string())
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Gpu);
+            Err("vulkan unavailable".to_string())
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Cpu);
+            Ok("cpu-model")
+        },
+    );
+    assert_eq!(res.as_ref().unwrap_err().0, AegonStatus::ErrHardwareFailed);
+    assert_eq!(*probed.borrow(), vec![AegonRoute::Npu, AegonRoute::Gpu]);
+
+    probed.borrow_mut().clear();
+    let res: Result<(&str, AegonRoute, Option<usize>), (AegonStatus, String)> = execute_load_plan(
+        AegonRoute::Auto,
+        bit_gpu,
+        false,
+        || {
+            probed.borrow_mut().push(AegonRoute::Npu);
+            Err("aegon-hexagon: NPU busy (retryable)".to_string())
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Gpu);
+            Ok(("gpu-model", 8192))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Cpu);
+            Ok("cpu-model")
+        },
+    );
+    assert_eq!(res.as_ref().unwrap_err().0, AegonStatus::ErrNpuBusy);
+    assert_eq!(*probed.borrow(), vec![AegonRoute::Npu]);
+
+    probed.borrow_mut().clear();
+    let res = execute_load_plan(
+        AegonRoute::Cpu,
+        bit_cpu,
+        false,
+        || {
+            probed.borrow_mut().push(AegonRoute::Npu);
+            Ok(("npu-model", 4096))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Gpu);
+            Ok(("gpu-model", 8192))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Cpu);
+            Ok("cpu-model")
+        },
+    );
+    assert_eq!(res, Ok(("cpu-model", AegonRoute::Cpu, None)));
+    assert_eq!(*probed.borrow(), vec![AegonRoute::Cpu]);
+
+    probed.borrow_mut().clear();
+    let res = execute_load_plan(
+        AegonRoute::Gpu,
+        bit_gpu,
+        false,
+        || {
+            probed.borrow_mut().push(AegonRoute::Npu);
+            Ok(("npu-model", 4096))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Gpu);
+            Ok(("gpu-model", 8192))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Cpu);
+            Ok("cpu-model")
+        },
+    );
+    assert_eq!(res, Ok(("gpu-model", AegonRoute::Gpu, Some(8192))));
+    assert_eq!(*probed.borrow(), vec![AegonRoute::Gpu]);
+
+    probed.borrow_mut().clear();
+    let res: Result<(&str, AegonRoute, Option<usize>), (AegonStatus, String)> = execute_load_plan(
+        AegonRoute::Auto,
+        bit_cpu,
+        true,
+        || {
+            probed.borrow_mut().push(AegonRoute::Npu);
+            Ok(("npu-model", 4096))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Gpu);
+            Ok(("gpu-model", 8192))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Cpu);
+            Ok("cpu-model")
+        },
+    );
+    assert_eq!(res.as_ref().unwrap_err().0, AegonStatus::ErrHardwareFailed);
+    assert!(probed.borrow().is_empty());
+
+    probed.borrow_mut().clear();
+    let res = execute_load_plan(
+        AegonRoute::Cpu,
+        bit_cpu,
+        true,
+        || {
+            probed.borrow_mut().push(AegonRoute::Npu);
+            Ok(("npu-model", 4096))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Gpu);
+            Ok(("gpu-model", 8192))
+        },
+        || {
+            probed.borrow_mut().push(AegonRoute::Cpu);
+            Ok("cpu-model")
+        },
+    );
+    assert_eq!(res, Ok(("cpu-model", AegonRoute::Cpu, None)));
+    assert_eq!(*probed.borrow(), vec![AegonRoute::Cpu]);
+
+    let invalid_masks = [
+        bit_auto,
+        bit_auto | bit_npu,
+        1 << 4,
+        -1,
+        i32::MIN,
+        bit_npu | bit_gpu | bit_cpu,
+    ];
+    for route in [
+        AegonRoute::Auto,
+        AegonRoute::Npu,
+        AegonRoute::Gpu,
+        AegonRoute::Cpu,
+    ] {
+        for &mask in &invalid_masks {
+            probed.borrow_mut().clear();
+            let res: Result<(&str, AegonRoute, Option<usize>), (AegonStatus, String)> =
+                execute_load_plan(
+                    route,
+                    mask,
+                    false,
+                    || {
+                        probed.borrow_mut().push(AegonRoute::Npu);
+                        Ok(("npu-model", 4096))
+                    },
+                    || {
+                        probed.borrow_mut().push(AegonRoute::Gpu);
+                        Ok(("gpu-model", 8192))
+                    },
+                    || {
+                        probed.borrow_mut().push(AegonRoute::Cpu);
+                        Ok("cpu-model")
+                    },
+                );
+            assert_eq!(
+                res.as_ref().unwrap_err().0,
+                AegonStatus::ErrInvalidUse,
+                "route={route:?} mask={mask}"
+            );
+            assert!(probed.borrow().is_empty(), "route={route:?} mask={mask}");
+        }
+    }
+}
+
+#[test]
+fn aegon_load_skip_routes_ffi_validation_and_direct_cpu() {
+    let path = std::env::temp_dir().join(format!(
+        "aegon_skip_routes_ffi_{}.aegon",
+        std::process::id()
+    ));
+    build_tiny_varied_cpu_gqa_pack(&path);
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+
+    let bit_auto = 1 << (AegonRoute::Auto as i32);
+    let bit_npu = 1 << (AegonRoute::Npu as i32);
+    let bit_gpu = 1 << (AegonRoute::Gpu as i32);
+    let bit_cpu = 1 << (AegonRoute::Cpu as i32);
+
+    let mut opts = AegonOptions::default();
+    // SAFETY: `opts` is a valid writable `AegonOptions`.
+    unsafe { aegon_options_init(&mut opts, std::mem::size_of::<AegonOptions>()) };
+    opts.model_path = c_path.as_ptr();
+    opts.route = AegonRoute::Auto;
+    opts.skip_routes = bit_npu | bit_gpu;
+
+    let mut engine: *mut AegonEngine = std::ptr::null_mut();
+    // SAFETY: `opts` and `engine` are valid pointers with a NUL-terminated path.
+    let st = unsafe { aegon_load(&opts, &mut engine) };
+    assert_eq!(st, AegonStatus::Ok, "{}", last_err_string());
+    assert!(!engine.is_null());
+    // SAFETY: `engine` was returned by `aegon_load`.
+    unsafe {
+        assert_eq!(aegon_active_route(engine), AegonRoute::Cpu);
+        aegon_unload(engine);
+    }
+
+    opts.route = AegonRoute::Cpu;
+    opts.skip_routes = bit_cpu;
+    engine = std::ptr::null_mut();
+    // SAFETY: `opts` and `engine` are valid pointers with a NUL-terminated path.
+    let st = unsafe { aegon_load(&opts, &mut engine) };
+    assert_eq!(st, AegonStatus::Ok, "{}", last_err_string());
+    assert!(!engine.is_null());
+    // SAFETY: `engine` was returned by `aegon_load`.
+    unsafe {
+        assert_eq!(aegon_active_route(engine), AegonRoute::Cpu);
+        aegon_unload(engine);
+    }
+
+    let invalid_masks = [
+        bit_auto,
+        bit_auto | bit_gpu,
+        1 << 4,
+        -1,
+        i32::MIN,
+        bit_npu | bit_gpu | bit_cpu,
+    ];
+    for route in [
+        AegonRoute::Auto,
+        AegonRoute::Npu,
+        AegonRoute::Gpu,
+        AegonRoute::Cpu,
+    ] {
+        for &mask in &invalid_masks {
+            opts.route = route;
+            opts.skip_routes = mask;
+            engine = std::ptr::null_mut();
+            // SAFETY: `opts` and `engine` are valid pointers.
+            let st = unsafe { aegon_load(&opts, &mut engine) };
+            assert_eq!(
+                st,
+                AegonStatus::ErrInvalidUse,
+                "route={route:?} mask={mask} err={}",
+                last_err_string()
+            );
+            assert!(engine.is_null());
+        }
+    }
+
+    let _ = std::fs::remove_file(&path);
 }

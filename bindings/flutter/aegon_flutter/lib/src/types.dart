@@ -393,12 +393,13 @@ final class AegonOptions {
     this.threads = 0,
     this.lowPriority = true,
     this.npuWaitMs = 2000,
+    Set<Route> skipRoutes = const <Route>{},
     this.dspLibDir,
     this.vkCachePath,
     this.maxContextLen = 0,
     this.speculativeMode = AegonSpeculativeMode.defaultMode,
     this.moeTopK = 0,
-  }) {
+  }) : skipRoutes = Set<Route>.unmodifiable(skipRoutes) {
     if (threads < 0) {
       throw ArgumentError.value(threads, 'threads', 'must be >= 0');
     }
@@ -425,6 +426,9 @@ final class AegonOptions {
   /// Wall-clock wait budget in milliseconds for a busy NPU.
   final int npuWaitMs;
 
+  /// Routes that [Route.auto] never probes, loads, or uses.
+  final Set<Route> skipRoutes;
+
   /// Optional Hexagon DSP library directory.
   final String? dspLibDir;
 
@@ -448,6 +452,7 @@ final class AegonOptions {
           threads == other.threads &&
           lowPriority == other.lowPriority &&
           npuWaitMs == other.npuWaitMs &&
+          setEquals(skipRoutes, other.skipRoutes) &&
           dspLibDir == other.dspLibDir &&
           vkCachePath == other.vkCachePath &&
           maxContextLen == other.maxContextLen &&
@@ -460,6 +465,7 @@ final class AegonOptions {
     threads,
     lowPriority,
     npuWaitMs,
+    Object.hashAllUnordered(skipRoutes),
     dspLibDir,
     vkCachePath,
     maxContextLen,

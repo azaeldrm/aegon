@@ -161,6 +161,7 @@ internal object AegonNative {
     threads: Int,
     lowPriority: Boolean,
     npuWaitMs: Int,
+    skipRoutes: Int,
     dspLibDir: String?,
     vkCachePath: String?,
     maxContextLen: Int,

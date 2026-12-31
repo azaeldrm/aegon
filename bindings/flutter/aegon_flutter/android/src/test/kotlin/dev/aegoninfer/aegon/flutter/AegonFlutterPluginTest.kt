@@ -613,10 +613,20 @@ private fun testWireCodecParsing() {
     checkEq(SpeculativeMode.DEFAULT, AegonWireCodec.parseSpeculativeMode(null))
     checkEq(AegonPackProfile.Q3_M, AegonWireCodec.parsePackProfile(null))
     checkEq(AegonTrimLevel.BACKGROUND, AegonWireCodec.parseTrimLevel(40))
-    val opts = AegonWireCodec.parseAegonOptions(mapOf("route" to "npu", "lowPriority" to false, "npuWaitMs" to 500))
+    val opts = AegonWireCodec.parseAegonOptions(
+        mapOf(
+            "route" to "npu",
+            "lowPriority" to false,
+            "npuWaitMs" to 500,
+            "skipRoutes" to listOf("gpu"),
+        ),
+    )
     checkEq(Route.NPU, opts.route)
     checkEq(false, opts.lowPriority)
     checkEq(500, opts.npuWaitMs)
+    checkEq(setOf(Route.GPU), opts.skipRoutes)
+    val defaultOpts = AegonWireCodec.parseAegonOptions(emptyMap<String, Any?>())
+    checkEq(emptySet<Route>(), defaultOpts.skipRoutes)
 }
 
 fun main() {

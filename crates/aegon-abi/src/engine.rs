@@ -144,6 +144,137 @@ pub(super) fn resolve_build_route(route: AegonRoute, cpu_only: bool) -> Result<A
     }
 }
 
+pub(super) fn route_skip_bit(route: AegonRoute) -> i32 {
+    1 << (route as i32)
+}
+
+pub(super) fn validate_skip_routes(skip_routes: i32) -> Result<i32, String> {
+    if (skip_routes & !VALID_SKIP_ROUTES_MASK) != 0 {
+        return Err(format!(
+            "invalid skip_routes mask 0x{:x}: only NPU (2), GPU (4), and CPU (8) bits are allowed",
+            skip_routes as u32
+        ));
+    }
+    if skip_routes == VALID_SKIP_ROUTES_MASK {
+        return Err(
+            "invalid skip_routes mask: cannot skip all routes (NPU, GPU, and CPU)".to_string(),
+        );
+    }
+    Ok(skip_routes)
+}
+
+pub(super) fn plan_load_routes(
+    route: AegonRoute,
+    skip_routes: i32,
+    cpu_only: bool,
+) -> Result<Vec<AegonRoute>, (AegonStatus, String)> {
+    validate_skip_routes(skip_routes).map_err(|e| (AegonStatus::ErrInvalidUse, e))?;
+    match route {
+        AegonRoute::Auto => {
+            let base: &[AegonRoute] = if cpu_only {
+                &[AegonRoute::Cpu]
+            } else {
+                &[AegonRoute::Npu, AegonRoute::Gpu, AegonRoute::Cpu]
+            };
+            let allowed: Vec<AegonRoute> = base
+                .iter()
+                .copied()
+                .filter(|&r| (skip_routes & route_skip_bit(r)) == 0)
+                .collect();
+            if allowed.is_empty() {
+                return Err((
+                    AegonStatus::ErrHardwareFailed,
+                    "no allowed routes remain in this build after applying skip_routes".to_string(),
+                ));
+            }
+            Ok(allowed)
+        }
+        fixed => {
+            resolve_build_route(fixed, cpu_only).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
+            Ok(vec![fixed])
+        }
+    }
+}
+
+pub(super) fn execute_load_plan<T, FNpu, FGpu, FCpu>(
+    route: AegonRoute,
+    skip_routes: i32,
+    cpu_only: bool,
+    mut load_npu: FNpu,
+    mut load_gpu: FGpu,
+    mut load_cpu: FCpu,
+) -> Result<(T, AegonRoute, Option<usize>), (AegonStatus, String)>
+where
+    FNpu: FnMut() -> Result<(T, usize), String>,
+    FGpu: FnMut() -> Result<(T, usize), String>,
+    FCpu: FnMut() -> Result<T, String>,
+{
+    let candidates = plan_load_routes(route, skip_routes, cpu_only)?;
+    if route != AegonRoute::Auto {
+        return match candidates[0] {
+            AegonRoute::Npu => match load_npu() {
+                Ok((m, ctx)) => Ok((m, AegonRoute::Npu, Some(ctx))),
+                Err(e) => Err((npu_load_err_status(&e), e)),
+            },
+            AegonRoute::Gpu => match load_gpu() {
+                Ok((m, ctx)) => Ok((m, AegonRoute::Gpu, Some(ctx))),
+                Err(e) => Err((gpu_load_err_status(&e), e)),
+            },
+            AegonRoute::Cpu => match load_cpu() {
+                Ok(m) => Ok((m, AegonRoute::Cpu, None)),
+                Err(e) => Err((AegonStatus::ErrModelInvalid, e)),
+            },
+            AegonRoute::Auto => unreachable!(),
+        };
+    }
+
+    let mut errors: Vec<(&'static str, AegonStatus, String)> = Vec::with_capacity(candidates.len());
+    for &cand in &candidates {
+        match cand {
+            AegonRoute::Npu => match load_npu() {
+                Ok((m, ctx)) => return Ok((m, AegonRoute::Npu, Some(ctx))),
+                Err(e) => {
+                    if classify_npu_error(&e) == NpuAcquireErrorKind::Busy {
+                        return Err((AegonStatus::ErrNpuBusy, e));
+                    }
+                    errors.push(("npu", npu_load_err_status(&e), e));
+                }
+            },
+            AegonRoute::Gpu => match load_gpu() {
+                Ok((m, ctx)) => return Ok((m, AegonRoute::Gpu, Some(ctx))),
+                Err(e) => errors.push(("gpu", gpu_load_err_status(&e), e)),
+            },
+            AegonRoute::Cpu => match load_cpu() {
+                Ok(m) => return Ok((m, AegonRoute::Cpu, None)),
+                Err(e) => errors.push(("cpu", AegonStatus::ErrModelInvalid, e)),
+            },
+            AegonRoute::Auto => unreachable!(),
+        }
+    }
+
+    let detail = errors
+        .iter()
+        .map(|(name, _, msg)| format!("{name}: {msg}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let prefix = if skip_routes == 0 {
+        "all routes failed"
+    } else {
+        "all allowed routes failed"
+    };
+    let status = if candidates.contains(&AegonRoute::Cpu) {
+        AegonStatus::ErrModelInvalid
+    } else if errors
+        .iter()
+        .any(|(_, st, _)| *st == AegonStatus::ErrOutOfMemory)
+    {
+        AegonStatus::ErrOutOfMemory
+    } else {
+        AegonStatus::ErrHardwareFailed
+    };
+    Err((status, format!("{prefix}: {detail}")))
+}
+
 fn npu_load_err_status(err: &str) -> AegonStatus {
     match classify_npu_error(err) {
         NpuAcquireErrorKind::Busy => AegonStatus::ErrNpuBusy,
@@ -284,13 +415,17 @@ unsafe fn aegon_load_inner(p: *const AegonOptions, out: *mut *mut AegonEngine) -
         ));
         return AegonStatus::ErrInvalidUse;
     };
-    let route = match resolve_build_route(route_opt, CPU_ONLY_BUILD) {
-        Ok(r) => r,
+    let skip_routes = match validate_skip_routes(raw.skip_routes) {
+        Ok(mask) => mask,
         Err(e) => {
             set_last_error(e);
-            return AegonStatus::ErrHardwareFailed;
+            return AegonStatus::ErrInvalidUse;
         }
     };
+    if let Err((st, e)) = plan_load_routes(route_opt, skip_routes, CPU_ONLY_BUILD) {
+        set_last_error(e);
+        return st;
+    }
     // SAFETY: `raw.model_path` is non-null NUL-terminated string.
     let path_str = unsafe { CStr::from_ptr(raw.model_path) }
         .to_string_lossy()
@@ -364,81 +499,42 @@ unsafe fn aegon_load_inner(p: *const AegonOptions, out: *mut *mut AegonEngine) -
         let declared_max_ctx = declared_model_max_context(&weights, &model_path).unwrap_or(0);
         let vk_cache = vk_cache_path.as_deref();
 
-        let (model, active_route, loaded_max_ctx) = match route {
-            AegonRoute::Npu => {
-                match load_hexagon_model(
-                    weights,
-                    &dsp_dir,
-                    requested_max_ctx,
-                    resolved_max_ctx,
-                    npu_wait_ms,
-                ) {
-                    Ok((m, ctx)) => (m, AegonRoute::Npu, Some(ctx)),
-                    Err(e) => {
-                        let st = npu_load_err_status(&e);
-                        set_last_error(e);
-                        return st;
-                    }
-                }
-            }
-            AegonRoute::Gpu => {
-                match load_vulkan_model(weights, resolved_max_ctx, vk_cache, low_priority) {
-                    Ok((m, ctx)) => (m, AegonRoute::Gpu, Some(ctx)),
-                    Err(e) => {
-                        let st = gpu_load_err_status(&e);
-                        set_last_error(e);
-                        return st;
-                    }
-                }
-            }
-            AegonRoute::Cpu => match load_cpu_model(weights) {
-                Ok(m) => (m, AegonRoute::Cpu, None),
-                Err(e) => {
-                    set_last_error(e);
-                    return AegonStatus::ErrModelInvalid;
-                }
-            },
-            AegonRoute::Auto => {
-                match load_hexagon_model(
+        let (model, active_route, loaded_max_ctx) = match execute_load_plan(
+            route_opt,
+            skip_routes,
+            CPU_ONLY_BUILD,
+            || {
+                load_hexagon_model(
                     weights.clone(),
                     &dsp_dir,
                     requested_max_ctx,
                     resolved_max_ctx,
                     npu_wait_ms,
-                ) {
-                    Ok((m, ctx)) => (m, AegonRoute::Npu, Some(ctx)),
-                    Err(hex_err) => {
-                        if classify_npu_error(&hex_err) == NpuAcquireErrorKind::Busy {
-                            set_last_error(hex_err);
-                            return AegonStatus::ErrNpuBusy;
-                        }
-                        match load_vulkan_model(
-                            weights.clone(),
-                            resolved_max_ctx,
-                            vk_cache,
-                            low_priority,
-                        ) {
-                            Ok((m, ctx)) => (m, AegonRoute::Gpu, Some(ctx)),
-                            Err(vk_err) => match load_cpu_model(weights) {
-                                Ok(m) => (m, AegonRoute::Cpu, None),
-                                Err(cpu_err) => {
-                                    set_last_error(format!(
-                                        "all routes failed: npu: {hex_err}; gpu: {vk_err}; cpu: {cpu_err}"
-                                    ));
-                                    return AegonStatus::ErrModelInvalid;
-                                }
-                            },
-                        }
-                    }
-                }
+                )
+            },
+            || load_vulkan_model(weights.clone(), resolved_max_ctx, vk_cache, low_priority),
+            || load_cpu_model(weights.clone()),
+        ) {
+            Ok(loaded) => loaded,
+            Err((st, e)) => {
+                set_last_error(e);
+                return st;
             }
         };
 
+        let vision_device = if route_opt == AegonRoute::Auto
+            && (skip_routes & route_skip_bit(AegonRoute::Gpu)) != 0
+            && matches!(model.vision_device(), VisionDevice::Vulkan(_))
+        {
+            VisionDevice::Cpu
+        } else {
+            model.vision_device()
+        };
         let vision = if model.supports_vision() {
             vision_weights.map(|w| {
                 Arc::new(VisionRuntime::new(
                     w,
-                    model.vision_device(),
+                    vision_device,
                     num_threads,
                     vk_cache_path.clone(),
                     low_priority,

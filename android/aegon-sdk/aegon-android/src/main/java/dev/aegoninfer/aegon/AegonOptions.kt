@@ -43,6 +43,8 @@ public data class AegonOptions @JvmOverloads constructor(
     public val lowPriority: Boolean = true,
     /** Wall-clock wait budget in milliseconds for a busy NPU. */
     public val npuWaitMs: Int = 2000,
+    /** Routes that [Route.AUTO] never probes, loads, or uses. */
+    public val skipRoutes: Set<Route> = emptySet(),
     /** Optional directory containing Hexagon DSP skeletons (`null` extracts bundled assets). */
     public val dspLibDir: String? = null,
     /** Optional Vulkan pipeline cache file path (`null` uses app cache directory). */
@@ -60,6 +62,31 @@ public data class AegonOptions @JvmOverloads constructor(
         require(maxContextLen >= 0) { "maxContextLen must be >= 0, got $maxContextLen" }
         require(moeTopK >= 0) { "moeTopK must be >= 0, got $moeTopK" }
     }
+}
+
+internal const val VALID_SKIP_ROUTES_MASK: Int =
+    (1 shl 1) or (1 shl 2) or (1 shl 3)
+
+internal fun validateAndEncodeSkipRoutes(skipRoutes: Set<Route>): Int {
+    var mask = 0
+    for (route in skipRoutes) {
+        if (route == Route.AUTO) {
+            throw AegonException(
+                ErrorKind.INVALID_USE,
+                false,
+                "skipRoutes must not contain Route.AUTO",
+            )
+        }
+        mask = mask or (1 shl route.nativeValue)
+    }
+    if ((mask and VALID_SKIP_ROUTES_MASK.inv()) != 0 || mask == VALID_SKIP_ROUTES_MASK) {
+        throw AegonException(
+            ErrorKind.INVALID_USE,
+            false,
+            "skipRoutes cannot exclude all routes (NPU, GPU, and CPU)",
+        )
+    }
+    return mask
 }
 
 /** Per-call options passed to [Aegon.generate] or [AegonSession.generate]. */

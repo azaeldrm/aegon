@@ -1419,6 +1419,7 @@ fn ffi_rejects_invalid_enum_values_negative_tokens_and_oversized_slices() {
             max_context_len: 0,
             speculative_mode: 0,
             moe_top_k: 0,
+            skip_routes: 0,
         };
         let mut engine: *mut AegonEngine = std::ptr::null_mut();
         let st = unsafe {

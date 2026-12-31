@@ -134,6 +134,7 @@ REQUIRED_KOTLIN_PATTERNS: tuple[tuple[str, str], ...] = (
     ("class AegonException", r"\bclass\s+AegonException\b"),
     ("class ModelInfo", r"\bclass\s+ModelInfo\b"),
     ("class AegonOptions", r"\bclass\s+AegonOptions\b"),
+    ("val skipRoutes: Set<Route>", r"\bval\s+skipRoutes\s*:\s*Set\s*<\s*Route\s*>"),
     ("class GenerateOptions", r"\bclass\s+GenerateOptions\b"),
     ("class GenerateResult", r"\bclass\s+GenerateResult\b"),
 )
@@ -175,6 +176,14 @@ def check_shared_contract(repo: Source) -> list[str]:
             bad.append(
                 f"{HEADER}: struct aegon_hardware_event fields are {ev_fields}, expected {EXPECTED_HARDWARE_EVENT_FIELDS}"
             )
+
+    opts_body = structs.get("aegon_options")
+    if opts_body is None:
+        bad.append(f"{HEADER}: missing struct aegon_options")
+    else:
+        opts_fields = [(name, kind) for kind, name in (split_declarator(f) for f in opts_body.split(";") if f.strip())]
+        if ("skip_routes", "int32_t") not in opts_fields:
+            bad.append(f"{HEADER}: struct aegon_options must declare int32_t skip_routes")
 
     kt_source = "\n".join(
         code_of(repo, p) for p in under(repo, SDK_KOTLIN, (".kt",)) if not p.endswith("/AegonNative.kt")

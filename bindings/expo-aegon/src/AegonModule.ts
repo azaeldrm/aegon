@@ -161,6 +161,7 @@ export interface ExpoAegonNativeModule {
       threads?: number;
       lowPriority?: boolean;
       npuWaitMs?: number;
+      skipRoutes?: string[];
       dspLibDir?: string;
       vkCachePath?: string;
       maxContextLen?: number;

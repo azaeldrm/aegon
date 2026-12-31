@@ -23,6 +23,7 @@ class OptionsAndApiOrchestrationTest {
         assertEquals(0, defaults.threads)
         assertTrue(defaults.lowPriority)
         assertEquals(2000, defaults.npuWaitMs)
+        assertEquals(emptySet<Route>(), defaults.skipRoutes)
         assertNull(defaults.dspLibDir)
         assertNull(defaults.vkCachePath)
         assertEquals(0, defaults.maxContextLen)
@@ -34,6 +35,7 @@ class OptionsAndApiOrchestrationTest {
             threads = 4,
             lowPriority = false,
             npuWaitMs = 500,
+            skipRoutes = setOf(Route.GPU),
             dspLibDir = "/tmp/dsp",
             vkCachePath = "/tmp/custom-cache.bin",
             maxContextLen = 4096,
@@ -44,6 +46,7 @@ class OptionsAndApiOrchestrationTest {
         assertEquals(4, custom.threads)
         assertFalse(custom.lowPriority)
         assertEquals(500, custom.npuWaitMs)
+        assertEquals(setOf(Route.GPU), custom.skipRoutes)
         assertEquals("/tmp/dsp", custom.dspLibDir)
         assertEquals("/tmp/custom-cache.bin", custom.vkCachePath)
         assertEquals(4096, custom.maxContextLen)
@@ -61,6 +64,63 @@ class OptionsAndApiOrchestrationTest {
         assertEquals(0L, genDefaults.seed)
         assertEquals(SpeculativeMode.DEFAULT, genDefaults.speculativeMode)
         assertTrue(genDefaults.images.isEmpty())
+    }
+
+    @Test
+    fun skipRoutesMaskEncodingForwardingAndInvalidUseRejection() {
+        assertEquals(0, validateAndEncodeSkipRoutes(emptySet()))
+        assertEquals(2, validateAndEncodeSkipRoutes(setOf(Route.NPU)))
+        assertEquals(4, validateAndEncodeSkipRoutes(setOf(Route.GPU)))
+        assertEquals(8, validateAndEncodeSkipRoutes(setOf(Route.CPU)))
+        assertEquals(6, validateAndEncodeSkipRoutes(setOf(Route.NPU, Route.GPU)))
+        assertEquals(10, validateAndEncodeSkipRoutes(setOf(Route.NPU, Route.CPU)))
+        assertEquals(12, validateAndEncodeSkipRoutes(setOf(Route.GPU, Route.CPU)))
+
+        val fake = FakeNativeBridge()
+        val modelFile = File("/tmp/skip-test.aegon")
+
+        Aegon.loadInternal(
+            model = modelFile,
+            options = AegonOptions(route = Route.AUTO, skipRoutes = setOf(Route.GPU)),
+            extractedDspDir = null,
+            cacheDir = null,
+            native = fake,
+        ).close()
+        assertEquals(4, fake.lastSkipRoutes)
+
+        Aegon.loadInternal(
+            model = modelFile,
+            options = AegonOptions(route = Route.CPU, skipRoutes = setOf(Route.NPU, Route.CPU)),
+            extractedDspDir = null,
+            cacheDir = null,
+            native = fake,
+        ).close()
+        assertEquals(10, fake.lastSkipRoutes)
+
+        val invalidSets = listOf(
+            setOf(Route.AUTO),
+            setOf(Route.AUTO, Route.GPU),
+            setOf(Route.NPU, Route.GPU, Route.CPU),
+        )
+        for (route in listOf(Route.AUTO, Route.NPU, Route.GPU, Route.CPU)) {
+            for (bad in invalidSets) {
+                val spy = FakeNativeBridge()
+                try {
+                    Aegon.loadInternal(
+                        model = modelFile,
+                        options = AegonOptions(route = route, skipRoutes = bad),
+                        extractedDspDir = null,
+                        cacheDir = null,
+                        native = spy,
+                    )
+                    fail("Expected INVALID_USE for route=$route skipRoutes=$bad")
+                } catch (e: AegonException) {
+                    assertEquals(ErrorKind.INVALID_USE, e.kind)
+                    assertFalse(e.retryable)
+                }
+                assertEquals(-1, spy.lastSkipRoutes)
+            }
+        }
     }
 
     @Test(expected = IllegalArgumentException::class)
@@ -624,6 +684,7 @@ class OptionsAndApiOrchestrationTest {
         var lastThreads: Int = -1
         var lastLowPriority: Boolean = true
         var lastNpuWaitMs: Int = -1
+        var lastSkipRoutes: Int = -1
         var lastDspLibDir: String? = null
         var lastVkCachePath: String? = null
         var lastMaxContextLen: Int = -1
@@ -678,6 +739,7 @@ class OptionsAndApiOrchestrationTest {
             threads: Int,
             lowPriority: Boolean,
             npuWaitMs: Int,
+            skipRoutes: Int,
             dspLibDir: String?,
             vkCachePath: String?,
             maxContextLen: Int,
@@ -688,6 +750,7 @@ class OptionsAndApiOrchestrationTest {
             lastThreads = threads
             lastLowPriority = lowPriority
             lastNpuWaitMs = npuWaitMs
+            lastSkipRoutes = skipRoutes
             lastDspLibDir = dspLibDir
             lastVkCachePath = vkCachePath
             lastMaxContextLen = maxContextLen

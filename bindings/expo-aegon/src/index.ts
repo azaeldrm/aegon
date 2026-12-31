@@ -234,6 +234,8 @@ export interface AegonOptions {
   lowPriority?: boolean;
   /** Wall-clock budget in milliseconds to wait for a busy NPU; defaults to 2000. */
   npuWaitMs?: number;
+  /** Routes that `'auto'` never probes, loads, or uses. */
+  skipRoutes?: readonly Route[];
   /** Optional directory containing Hexagon DSP skeletons. */
   dspLibDir?: string;
   /** Optional Vulkan pipeline cache file path. */
@@ -628,6 +630,7 @@ export class Aegon {
         threads: options.threads ?? 0,
         lowPriority: options.lowPriority ?? true,
         npuWaitMs: options.npuWaitMs ?? 2000,
+        skipRoutes: options.skipRoutes ? [...options.skipRoutes] : [],
         dspLibDir: options.dspLibDir,
         vkCachePath: options.vkCachePath,
         maxContextLen: options.maxContextLen ?? 0,

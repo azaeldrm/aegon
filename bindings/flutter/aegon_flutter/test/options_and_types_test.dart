@@ -80,6 +80,15 @@ void main() {
       expect(opts.threads, 0);
       expect(opts.lowPriority, isTrue);
       expect(opts.npuWaitMs, 2000);
+      expect(opts.skipRoutes, isEmpty);
+      expect(
+        AegonOptions(skipRoutes: const <Route>{Route.gpu}),
+        AegonOptions(skipRoutes: const <Route>{Route.gpu}),
+      );
+      expect(
+        AegonOptions(skipRoutes: const <Route>{Route.gpu}),
+        isNot(AegonOptions(skipRoutes: const <Route>{Route.cpu})),
+      );
       expect(() => AegonOptions(threads: -1), throwsArgumentError);
       expect(() => AegonOptions(npuWaitMs: -1), throwsArgumentError);
       expect(() => AegonOptions(maxContextLen: -1), throwsArgumentError);

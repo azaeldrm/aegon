@@ -545,6 +545,24 @@ describe('expo-aegon draft 6 contract', () => {
     );
   });
 
+  it('forwards skipRoutes on Aegon.load and defaults to empty list', async () => {
+    const harness = createStubNative();
+    const aegon = loadWithStub(harness);
+
+    const engDefault = await aegon.Aegon.load('/models/m.aegon');
+    const defaultCall = harness.calls.find((c) => c.name === 'load');
+    assert.deepEqual(defaultCall.args[1].skipRoutes, []);
+    await engDefault.close();
+
+    const engSkip = await aegon.Aegon.load('/models/m.aegon', {
+      route: 'auto',
+      skipRoutes: ['gpu'],
+    });
+    const loadCalls = harness.calls.filter((c) => c.name === 'load');
+    assert.deepEqual(loadCalls[1].args[1].skipRoutes, ['gpu']);
+    await engSkip.close();
+  });
+
   it('maps native errors to AegonException with retryable', async () => {
     const harness = createStubNative();
     harness.stub.generate = async () => {

@@ -391,12 +391,14 @@ public class Aegon internal constructor(
             options: AegonOptions = AegonOptions(),
         ): Aegon {
             ensureOffMainThread("Aegon.load")
+            validateAndEncodeSkipRoutes(options.skipRoutes)
             val appContext = context.applicationContext ?: context
             val appFlags = runCatching { appContext.applicationInfo.flags }.getOrDefault(0)
             warnIfExtractNativeLibsDisabled(appFlags) { msg ->
                 runCatching { Log.w(TAG, msg) }
             }
-            val needsDsp = options.dspLibDir == null && (options.route == Route.AUTO || options.route == Route.NPU)
+            val needsDsp = options.dspLibDir == null &&
+                (options.route == Route.NPU || (options.route == Route.AUTO && Route.NPU !in options.skipRoutes))
             val dspDir = if (needsDsp) DspAssetExtractor.extract(appContext) else null
             return loadInternal(
                 model = model,
@@ -445,6 +447,7 @@ public class Aegon internal constructor(
             cacheDir: File?,
             native: AegonNativeBridge,
         ): Aegon {
+            val skipRoutesMask = validateAndEncodeSkipRoutes(options.skipRoutes)
             val resolvedDspDir = options.dspLibDir?.takeIf { it.isNotBlank() }
                 ?: extractedDspDir?.absolutePath
             val resolvedVkCachePath = options.vkCachePath?.takeIf { it.isNotBlank() }
@@ -455,6 +458,7 @@ public class Aegon internal constructor(
                 threads = options.threads,
                 lowPriority = options.lowPriority,
                 npuWaitMs = options.npuWaitMs,
+                skipRoutes = skipRoutesMask,
                 dspLibDir = resolvedDspDir,
                 vkCachePath = resolvedVkCachePath,
                 maxContextLen = options.maxContextLen,

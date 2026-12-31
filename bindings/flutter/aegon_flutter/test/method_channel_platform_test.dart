@@ -72,11 +72,14 @@ void main() {
 
     final AegonLoadResult loaded = await platform.load(
       '/m.aegon',
-      AegonOptions(route: Route.auto),
+      AegonOptions(route: Route.auto, skipRoutes: const <Route>{Route.gpu}),
     );
     expect(loaded.engineId, 'eng_1');
     expect(loaded.route, Route.npu);
     expect(loaded.model.id, 'm1');
+    final Map<Object?, Object?> loadArgs =
+        calls.first.arguments as Map<Object?, Object?>;
+    expect(loadArgs['skipRoutes'], <String>['gpu']);
     expect(await platform.isSupported(Route.npu), isTrue);
 
     final GenerateResult gen = await platform.generate(

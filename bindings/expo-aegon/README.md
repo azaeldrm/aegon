@@ -139,6 +139,7 @@ export async function runChatTurn(
     threads: 4,
     lowPriority: true,
     npuWaitMs: 2000,
+    skipRoutes: ['gpu'],
   });
   const unsubHw = engine.addHardwareListener((event) => {
     console.log(`HW event: ${event.type} route=${event.route} reason=${event.reason}`);

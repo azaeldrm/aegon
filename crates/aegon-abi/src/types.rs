@@ -3,6 +3,8 @@ use std::sync::RwLock;
 
 pub const AEGON_ABI_VERSION: i32 = 1;
 pub const DEFAULT_NPU_WAIT_MS: i32 = 2_000;
+pub const VALID_SKIP_ROUTES_MASK: i32 =
+    (1 << (AegonRoute::Npu as i32)) | (1 << (AegonRoute::Gpu as i32)) | (1 << (AegonRoute::Cpu as i32));
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +176,7 @@ pub struct AegonOptions {
     pub max_context_len: u32,
     pub speculative_mode: u32,
     pub moe_top_k: u32,
+    pub skip_routes: i32,
 }
 
 impl Default for AegonOptions {
@@ -190,6 +193,7 @@ impl Default for AegonOptions {
             max_context_len: 0,
             speculative_mode: AegonSpeculativeMode::Default as u32,
             moe_top_k: 0,
+            skip_routes: 0,
         }
     }
 }
@@ -208,6 +212,7 @@ pub(super) struct RawAegonOptions {
     pub(super) max_context_len: u32,
     pub(super) speculative_mode: u32,
     pub(super) moe_top_k: u32,
+    pub(super) skip_routes: i32,
 }
 
 impl Default for RawAegonOptions {
@@ -224,6 +229,7 @@ impl Default for RawAegonOptions {
             max_context_len: 0,
             speculative_mode: AegonSpeculativeMode::Default as u32,
             moe_top_k: 0,
+            skip_routes: 0,
         }
     }
 }
@@ -454,6 +460,11 @@ const _: () = {
     assert!(
         std::mem::offset_of!(RawAegonOptions, route) == std::mem::offset_of!(AegonOptions, route),
         "RawAegonOptions.route offset must match AegonOptions"
+    );
+    assert!(
+        std::mem::offset_of!(RawAegonOptions, skip_routes)
+            == std::mem::offset_of!(AegonOptions, skip_routes),
+        "RawAegonOptions.skip_routes offset must match AegonOptions"
     );
     assert!(
         std::mem::offset_of!(AegonHardwareEvent, struct_size) == 0,

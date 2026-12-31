@@ -61,6 +61,30 @@ class AegonModule : Module() {
       else -> throw IllegalArgumentException("Unsupported Aegon route: '$name'")
     }
 
+    private fun parseSkipRoutes(raw: Any?): Int {
+      if (raw == null) return 0
+      val list = raw as? List<*>
+        ?: throw IllegalArgumentException("skipRoutes must be a list of route names")
+      var mask = 0
+      for (item in list) {
+        val name = item as? String
+          ?: throw IllegalArgumentException("skipRoutes entries must be route strings")
+        val code = parseRoute(name)
+        if (code == AegonNative.ROUTE_AUTO) {
+          throw IllegalArgumentException("skipRoutes must not contain 'auto'")
+        }
+        mask = mask or (1 shl code)
+      }
+      val allMask =
+        (1 shl AegonNative.ROUTE_NPU) or
+          (1 shl AegonNative.ROUTE_GPU) or
+          (1 shl AegonNative.ROUTE_CPU)
+      if ((mask and allMask.inv()) != 0 || mask == allMask) {
+        throw IllegalArgumentException("skipRoutes cannot exclude all routes (npu, gpu, cpu)")
+      }
+      return mask
+    }
+
     private fun routeToString(code: Int): String = when (code) {
       AegonNative.ROUTE_NPU -> "npu"
       AegonNative.ROUTE_GPU -> "gpu"
@@ -582,6 +606,7 @@ class AegonModule : Module() {
         val threads = (options?.get("threads") as? Number)?.toInt() ?: 0
         val lowPriority = (options?.get("lowPriority") as? Boolean) ?: true
         val npuWaitMs = (options?.get("npuWaitMs") as? Number)?.toInt() ?: 2000
+        val skipRoutes = parseSkipRoutes(options?.get("skipRoutes"))
         val explicitDspDir = (options?.get("dspLibDir") as? String)
           ?.takeIf { it.isNotBlank() }
           ?.let(::normalizeLocalPath)
@@ -592,7 +617,9 @@ class AegonModule : Module() {
         val speculativeMode = parseSpeculativeMode(options?.get("speculativeMode"))
         val moeTopK = (options?.get("moeTopK") as? Number)?.toInt() ?: 0
 
-        val dspLibDir = if (route == AegonNative.ROUTE_AUTO || route == AegonNative.ROUTE_NPU) {
+        val needsDsp = route == AegonNative.ROUTE_NPU ||
+          (route == AegonNative.ROUTE_AUTO && (skipRoutes and (1 shl AegonNative.ROUTE_NPU)) == 0)
+        val dspLibDir = if (needsDsp) {
           explicitDspDir ?: DspAssets.ensureExtracted(context)
         } else {
           explicitDspDir
@@ -605,6 +632,7 @@ class AegonModule : Module() {
           threads = threads,
           lowPriority = lowPriority,
           npuWaitMs = npuWaitMs,
+          skipRoutes = skipRoutes,
           dspLibDir = dspLibDir,
           vkCachePath = vkCachePath,
           maxContextLen = maxContextLen,

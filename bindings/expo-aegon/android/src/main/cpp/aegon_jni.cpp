@@ -1164,6 +1164,7 @@ JNIEXPORT jlong JNICALL Java_expo_modules_aegon_AegonNative_nativeLoad(
     jint threads,
     jboolean low_priority,
     jint npu_wait_ms,
+    jint skip_routes,
     jstring dsp_lib_dir,
     jstring vk_cache_path,
     jint max_context_len,
@@ -1205,6 +1206,7 @@ JNIEXPORT jlong JNICALL Java_expo_modules_aegon_AegonNative_nativeLoad(
     opts.max_context_len = max_context_len > 0 ? static_cast<uint32_t>(max_context_len) : 0u;
     opts.speculative_mode = static_cast<uint32_t>(speculative_mode);
     opts.moe_top_k = moe_top_k > 0 ? static_cast<uint32_t>(moe_top_k) : 0u;
+    opts.skip_routes = static_cast<int32_t>(skip_routes);
 
     aegon_engine* engine = nullptr;
     const aegon_status status = aegon_load(&opts, &engine);
