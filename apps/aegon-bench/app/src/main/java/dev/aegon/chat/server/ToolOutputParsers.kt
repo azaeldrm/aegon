@@ -669,7 +669,7 @@ internal class StreamingToolOutputParser(
 
     val braceIdx = s.indexOf('{', pos)
     if (braceIdx < 0) {
-      val partialName = s.substring(pos)
+      val partialName = s.substring(pos).trim()
       if (partialName.any { it.isWhitespace() || it == '<' || it == '>' || it == '}' }) {
         return CallParseResult.Invalid
       }
@@ -757,13 +757,14 @@ internal class StreamingToolOutputParser(
     }
 
     private fun parseKey(): GemmaValResult {
+      if (s[pos] == '"') return parseJsonString()
       if (s.startsWith(strDelim, pos)) return parseString()
       if (strDelim.startsWith(s.substring(pos))) return GemmaValResult.Incomplete
       val start = pos
       while (pos < s.length) {
         val ch = s[pos]
         if (ch == ':') break
-        if (ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == ',' || ch == '<' || ch == '\n' || ch == '\r') {
+        if (ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == ',' || ch == '<' || ch == '"' || ch == '\n' || ch == '\r') {
           return GemmaValResult.Invalid
         }
         pos++
@@ -783,6 +784,7 @@ internal class StreamingToolOutputParser(
         ch == '{' -> parseObject(depth)
         ch == '[' -> parseArray(depth)
         ch == '<' -> parseString()
+        ch == '"' -> parseJsonString()
         ch == 't' -> parseKeyword("true", MiniJsonValue.Bool(true))
         ch == 'f' -> parseKeyword("false", MiniJsonValue.Bool(false))
         ch == 'n' -> parseKeyword("null", MiniJsonValue.Null)
@@ -831,6 +833,53 @@ internal class StreamingToolOutputParser(
       if (end < 0) return GemmaValResult.Incomplete
       pos = end + strDelim.length
       return GemmaValResult.Parsed(MiniJsonValue.Str(s.substring(start, end)))
+    }
+
+    private fun parseJsonString(): GemmaValResult {
+      if (pos >= s.length) return GemmaValResult.Incomplete
+      if (s[pos] != '"') return GemmaValResult.Invalid
+      pos++
+      val sb = StringBuilder()
+      while (pos < s.length) {
+        val ch = s[pos++]
+        when {
+          ch == '"' -> return GemmaValResult.Parsed(MiniJsonValue.Str(sb.toString()))
+          ch == '\\' -> {
+            if (pos >= s.length) return GemmaValResult.Incomplete
+            when (s[pos++]) {
+              '"' -> sb.append('"')
+              '\\' -> sb.append('\\')
+              '/' -> sb.append('/')
+              'b' -> sb.append('\b')
+              'f' -> sb.append('\u000C')
+              'n' -> sb.append('\n')
+              'r' -> sb.append('\r')
+              't' -> sb.append('\t')
+              'u' -> {
+                var code = 0
+                for (i in 0 until 4) {
+                  if (pos >= s.length) return GemmaValResult.Incomplete
+                  val digit = hexDigit(s[pos++])
+                  if (digit < 0) return GemmaValResult.Invalid
+                  code = (code shl 4) or digit
+                }
+                sb.append(code.toChar())
+              }
+              else -> return GemmaValResult.Invalid
+            }
+          }
+          ch.code < 0x20 -> return GemmaValResult.Invalid
+          else -> sb.append(ch)
+        }
+      }
+      return GemmaValResult.Incomplete
+    }
+
+    private fun hexDigit(ch: Char): Int = when (ch) {
+      in '0'..'9' -> ch - '0'
+      in 'a'..'f' -> ch - 'a' + 10
+      in 'A'..'F' -> ch - 'A' + 10
+      else -> -1
     }
 
     private fun parseKeyword(word: String, value: MiniJsonValue): GemmaValResult {
