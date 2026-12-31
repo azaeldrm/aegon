@@ -2,9 +2,11 @@ package dev.aegon.chat
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -43,13 +45,18 @@ import dev.aegon.chat.models.TransferView
 import dev.aegon.chat.models.UserText
 import dev.aegon.chat.models.shortName
 import dev.aegon.chat.server.EngineGate
+import dev.aegon.chat.server.LocalServerControlAction
 import dev.aegon.chat.server.LocalServerController
 import dev.aegon.chat.server.LocalServerLifecyclePolicy
+import dev.aegon.chat.server.LocalServerState
+import dev.aegon.chat.server.LocalServerToggle
+import dev.aegon.chat.server.LocalServerToggleResult
 import dev.aegon.chat.server.NetworkAddressMonitor
 import dev.aegon.chat.server.ReachableAddress
 import dev.aegon.chat.server.ServerSession
 import dev.aegon.chat.server.ToolTemplates
 import dev.aegon.chat.service.LocalServerService
+import dev.aegon.chat.service.LocalServerTileService
 import dev.aegon.chat.service.ModelTransferService
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.CachedActiveModelPreference
@@ -68,17 +75,23 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 data class ImportTransferProgress(
@@ -192,6 +205,16 @@ class AegonChatApp : Application() {
   private var importJob: Job? = null
   private var idleReleaseJob: Job? = null
   private var pendingServerStartJob: Job? = null
+  private val serverControlMutex = Mutex()
+  private val serverStartPending = AtomicBoolean(false)
+  private val serverControlGeneration = AtomicLong(0L)
+  private val initialSettingsLoaded = AtomicBoolean(false)
+  internal var serverStartPromotionTimeoutMs: Long = DEFAULT_PROMOTION_WAIT_MS
+  internal val isLocalServerActive: Boolean
+    get() = localServerController.isRunningOrStarting ||
+      pendingServerStartJob?.isActive == true ||
+      serverStartPending.get()
+  private lateinit var initialModelScanJob: Job
   private var lastObservedSettings: AppSettings = AppSettings()
   private val liveServerToken = AtomicReference("")
   private val processStartMs: Long = (System.currentTimeMillis() / 1000L) * 1000L
@@ -284,11 +307,13 @@ class AegonChatApp : Application() {
       }
     }
 
-    settings = settingsStore.settings.stateIn(
-      scope = appScope,
-      started = SharingStarted.Eagerly,
-      initialValue = AppSettings(),
-    )
+    settings = settingsStore.settings
+      .onEach { initialSettingsLoaded.set(true) }
+      .stateIn(
+        scope = appScope,
+        started = SharingStarted.Eagerly,
+        initialValue = AppSettings(),
+      )
 
     appScope.launch {
       settings.collect { updated ->
@@ -329,7 +354,41 @@ class AegonChatApp : Application() {
       }
     })
 
-    refreshModels(adoptExternal = true)
+    initialModelScanJob = refreshModels(adoptExternal = true)
+
+    appScope.launch {
+      localServerController.state
+        .map { state ->
+          when (state) {
+            LocalServerState.Stopped -> TileServerKey.Stopped
+            LocalServerState.Starting -> TileServerKey.Starting
+            is LocalServerState.Running -> TileServerKey.Running(state.port, state.access)
+            is LocalServerState.Failed -> TileServerKey.Failed
+          }
+        }
+        .distinctUntilChanged()
+        .drop(1)
+        .collect {
+          serverStartPending.set(false)
+          requestLocalServerTileUpdate()
+        }
+    }
+    appScope.launch {
+      _modelManagerState
+        .map { it.hasScanned to it.installed.isNotEmpty() }
+        .distinctUntilChanged()
+        .drop(1)
+        .collect { requestLocalServerTileUpdate() }
+    }
+  }
+
+  private fun requestLocalServerTileUpdate() {
+    runCatching {
+      TileService.requestListeningState(
+        this,
+        ComponentName(this, LocalServerTileService::class.java),
+      )
+    }
   }
 
   @Suppress("DEPRECATION")
@@ -397,7 +456,7 @@ class AegonChatApp : Application() {
     return true
   }
 
-  fun refreshModels(adoptExternal: Boolean = true) {
+  fun refreshModels(adoptExternal: Boolean = true): Job =
     appScope.launch {
       _modelManagerState.update { it.copy(isScanning = true) }
       val result = withContext(Dispatchers.IO) {
@@ -440,7 +499,6 @@ class AegonChatApp : Application() {
         )
       }
     }
-  }
 
   private fun listCombinedPendingDownloads(): List<PendingDownload> =
     downloader.listCombinedPendingDownloads()
@@ -864,6 +922,161 @@ class AegonChatApp : Application() {
     networkAddressMonitor.refresh()
   }
 
+  internal suspend fun awaitReadyForToggle(): AppSettings? {
+    val loadedSettings = withTimeoutOrNull(TOGGLE_READY_TIMEOUT_MS) {
+      settingsStore.settings.first()
+    }
+    val resolvedSettings = if (loadedSettings != null) {
+      initialSettingsLoaded.set(true)
+      loadedSettings
+    } else if (initialSettingsLoaded.get()) {
+      settings.value
+    } else {
+      return null
+    }
+    activeModelPreference.syncFromStore(resolvedSettings.activeModelId)
+    if (resolvedSettings.localServerToken.isNotBlank()) {
+      liveServerToken.set(resolvedSettings.localServerToken)
+    }
+    if (::initialModelScanJob.isInitialized) {
+      withTimeoutOrNull(TOGGLE_READY_TIMEOUT_MS) { initialModelScanJob.join() }
+    }
+    if (!_modelManagerState.value.hasScanned) {
+      val (installed, active) = withContext(Dispatchers.IO) {
+        val list = modelStore.listInstalled()
+        list to modelStore.activeModel(list)
+      }
+      _modelManagerState.update {
+        it.copy(
+          installed = installed,
+          activeModel = active,
+          hasScanned = true,
+          isScanning = false,
+        )
+      }
+    }
+    return resolvedSettings
+  }
+
+  internal suspend fun executeLocalServerControl(
+    action: LocalServerControlAction,
+  ): LocalServerToggleResult {
+    if (action == LocalServerControlAction.STOP) {
+      serverControlGeneration.incrementAndGet()
+      return if (!isLocalServerActive) {
+        LocalServerToggleResult(
+          action = action,
+          started = false,
+          stopped = false,
+          message = LocalServerToggle.ALREADY_STOPPED_MESSAGE,
+        )
+      } else {
+        stopLocalServer()
+        LocalServerToggleResult(
+          action = action,
+          started = false,
+          stopped = true,
+          message = LocalServerToggle.STOPPED_MESSAGE,
+        )
+      }
+    }
+    return try {
+      serverControlMutex.withLock {
+        if (action == LocalServerControlAction.TOGGLE && isLocalServerActive) {
+          serverControlGeneration.incrementAndGet()
+          stopLocalServer()
+          return@withLock LocalServerToggleResult(
+            action = action,
+            started = false,
+            stopped = true,
+            message = LocalServerToggle.STOPPED_MESSAGE,
+          )
+        }
+        val gen = serverControlGeneration.get()
+        val loadedSettings = awaitReadyForToggle()
+          ?: return@withLock LocalServerToggleResult(
+            action = action,
+            started = false,
+            stopped = false,
+            message = SETTINGS_UNAVAILABLE_MESSAGE,
+            errorMessage = SETTINGS_UNAVAILABLE_MESSAGE,
+          )
+        if (serverControlGeneration.get() != gen) {
+          return@withLock LocalServerToggleResult(
+            action = action,
+            started = false,
+            stopped = false,
+            message = LocalServerToggle.STOPPED_MESSAGE,
+          )
+        }
+        LocalServerToggle.execute(
+          action = action,
+          isRunningOrStarting = { isLocalServerActive },
+          hasInstalledModels = { _modelManagerState.value.installed.isNotEmpty() },
+          readSettings = { loadedSettings },
+          ensureToken = {
+            val token = settingsStore.ensureLocalServerToken()
+            liveServerToken.set(token)
+            token
+          },
+          startServer = { port, access -> startLocalServerServiceNow(port, access) },
+          stopServer = { stopLocalServer() },
+        )
+      }
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (_: Throwable) {
+      LocalServerToggleResult(
+        action = action,
+        started = false,
+        stopped = false,
+        message = CONTROL_ERROR_MESSAGE,
+        errorMessage = CONTROL_ERROR_MESSAGE,
+      )
+    }
+  }
+
+  internal suspend fun awaitLocalServerStartResult(
+    initialResult: LocalServerToggleResult,
+  ): LocalServerToggleResult {
+    if (!initialResult.started || serverStartPromotionTimeoutMs <= 0L) {
+      return initialResult
+    }
+    val current = localServerController.state.value
+    if (current is LocalServerState.Starting || current is LocalServerState.Running) {
+      return initialResult
+    }
+    val settled = withTimeoutOrNull(serverStartPromotionTimeoutMs) {
+      localServerController.state.first {
+        it is LocalServerState.Starting ||
+          it is LocalServerState.Running ||
+          it is LocalServerState.Failed
+      }
+    }
+    if (settled is LocalServerState.Failed) {
+      return initialResult.copy(
+        started = false,
+        message = settled.message,
+        errorMessage = settled.message,
+      )
+    }
+    return initialResult
+  }
+
+  private fun startLocalServerServiceNow(port: Int, access: LocalServerAccess): String? {
+    idleReleaseJob?.cancel()
+    idleReleaseJob = null
+    pendingServerStartJob?.cancel()
+    pendingServerStartJob = null
+    serverStartPending.set(true)
+    val startError = LocalServerService.start(this, port, access)
+    if (startError != null) {
+      serverStartPending.set(false)
+      localServerController.markFailed(startError)
+    }
+    return startError
+  }
+
   fun startLocalServer(
     port: Int = settings.value.localServerPort,
     access: LocalServerAccess = settings.value.localServerAccess,
@@ -896,6 +1109,7 @@ class AegonChatApp : Application() {
   fun stopLocalServer() {
     pendingServerStartJob?.cancel()
     pendingServerStartJob = null
+    serverStartPending.set(false)
     localServerController.stop()
     LocalServerService.stop(this)
     onLocalServerStopped()
@@ -1012,6 +1226,13 @@ class AegonChatApp : Application() {
     }
   }
 
+  private sealed interface TileServerKey {
+    data object Stopped : TileServerKey
+    data object Starting : TileServerKey
+    data class Running(val port: Int, val access: LocalServerAccess) : TileServerKey
+    data object Failed : TileServerKey
+  }
+
   private data class DocumentMeta(
     val displayName: String,
     val sizeBytes: Long?,
@@ -1057,6 +1278,10 @@ class AegonChatApp : Application() {
     private const val TAG = "AegonChatApp"
     private const val IDLE_RELEASE_TIMEOUT_MS = 5L * 60L * 1000L
     private const val PAUSE_TIMEOUT_MS = 15_000L
+    private const val TOGGLE_READY_TIMEOUT_MS = 5_000L
+    private const val DEFAULT_PROMOTION_WAIT_MS = 1_500L
+    internal const val SETTINGS_UNAVAILABLE_MESSAGE = "Could not load local server settings right now."
+    internal const val CONTROL_ERROR_MESSAGE = "Could not update local server right now."
 
     internal fun deleteLegacyAuthPrefs(context: Context) {
       val appContext = context.applicationContext ?: context

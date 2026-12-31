@@ -6,5 +6,8 @@
         android:name=".MainActivity"
         android:showWhenLocked="true"
         android:turnScreenOn="true" />
+    <activity
+        android:name=".ToggleLocalServerActivity"
+        android:showWhenLocked="true" />
   </application>
 </manifest>
