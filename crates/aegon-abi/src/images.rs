@@ -230,17 +230,33 @@ pub unsafe extern "C" fn aegon_generate_multimodal(
         if st != AegonStatus::Ok {
             return st;
         }
+        if max_new_tokens == 0 {
+            return AegonStatus::Ok;
+        }
 
         let eos_ids = s.inner.eos_token_ids().to_vec();
         let mut cur = match s.last_token {
             Some(t) => t,
             None => return AegonStatus::Ok,
         };
+        if prompt_len == 0 && image_count == 0 && s.inner.pos() > 0 && s.last_token_emitted {
+            if s.pending_tokens.is_empty() && eos_ids.contains(&cur) {
+                return AegonStatus::Ok;
+            }
+            let mut next_i32 = 0i32;
+            let st = decode_step_inner(s, &mut next_i32, max_new_tokens as usize);
+            if st != AegonStatus::Ok {
+                return st;
+            }
+            cur = next_i32 as u32;
+        }
 
         for step in 0..max_new_tokens {
             if eos_ids.contains(&cur) {
+                s.last_token_emitted = true;
                 break;
             }
+            s.last_token_emitted = true;
             if let Some(f) = cb {
                 let piece = s.inner.tokenizer().decode_token(cur);
                 let stop =

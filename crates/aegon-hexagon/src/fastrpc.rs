@@ -30,6 +30,96 @@ const MIN_POLL_QOS_ARCH_VER: u32 = 0x69;
 pub const RPCMEM_HEAP_ID_SYSTEM: c_int = 25;
 pub const RPCMEM_DEFAULT_FLAGS: u32 = 1;
 
+const NEG_ERRNO_EINTR: c_int = -4;
+const NEG_ERRNO_EAGAIN: c_int = -11;
+const NEG_ERRNO_EBUSY: c_int = -16;
+const NEG_ERRNO_ETIMEDOUT: c_int = -110;
+const AEE_EITEMBUSY: u32 = 0x0000_0020;
+const AEE_EINTERRUPTED: u32 = 0x0000_002e;
+const AEE_EWOULDBLOCK: u32 = 0x0000_0204;
+const AEE_DSP_EITEMBUSY: u32 = 0x8000_0420;
+const AEE_DSP_EINTERRUPTED: u32 = 0x8000_042e;
+
+pub(crate) const DEFAULT_DSP_ACQUIRE_RETRIES: u32 = 100;
+pub(crate) const DEFAULT_DSP_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(20);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DspInitError {
+    TransientBusy(String),
+    Fatal(String),
+}
+
+pub(crate) fn is_transient_fastrpc_rc(rc: c_int) -> bool {
+    matches!(
+        rc,
+        NEG_ERRNO_EINTR | NEG_ERRNO_EAGAIN | NEG_ERRNO_EBUSY | NEG_ERRNO_ETIMEDOUT
+    ) || matches!(
+        rc as u32,
+        AEE_EITEMBUSY
+            | AEE_EINTERRUPTED
+            | AEE_EWOULDBLOCK
+            | AEE_DSP_EITEMBUSY
+            | AEE_DSP_EINTERRUPTED
+    )
+}
+
+fn log_dsp_init_status(udma_flags: u32, hmx_flag: u32, init_out: &[u64; 6]) {
+    if udma_flags != 0 {
+        let out4 = init_out[4];
+        let dm_status = (out4 & 0xFFFF_FFFF) as u32;
+        let hi = (out4 >> 32) as u32;
+        let enabled = (hi & (1u32 << 0)) != 0;
+        let probe_ok = (hi & (1u32 << 1)) != 0;
+        let timeout = (hi & (1u32 << 2)) != 0;
+        let dm_err = (hi & (1u32 << 3)) != 0;
+        let mismatch = (hi & (1u32 << 4)) != 0;
+        let active_mode = (hi >> 5) & 0x7u32;
+        if enabled && probe_ok {
+            eprintln!(
+                "aegon-hexagon: UDMA enabled (probe ok, mode {active_mode}, dm_status=0x{dm_status:08x})"
+            );
+        } else {
+            eprintln!(
+                "aegon-hexagon: UDMA requested (mode {udma_flags}) but probe failed (status 0x{out4:016x}, dm=0x{dm_status:08x}, timeout={}, dm_err={}, mismatch={}), using l2fetch",
+                timeout as u8, dm_err as u8, mismatch as u8
+            );
+        }
+    }
+    eprintln!(
+        "aegon-hexagon: {}",
+        format_hmx_init_status(hmx_flag, init_out[5])
+    );
+}
+
+fn retry_dsp_init_with<FInit, FSleep>(
+    max_retries: u32,
+    retry_delay: Duration,
+    mut init_once: FInit,
+    mut sleep_fn: FSleep,
+) -> Result<[u64; 6], String>
+where
+    FInit: FnMut() -> Result<[u64; 6], DspInitError>,
+    FSleep: FnMut(Duration),
+{
+    for attempt in 0..=max_retries {
+        match init_once() {
+            Ok(init_out) => return Ok(init_out),
+            Err(DspInitError::TransientBusy(msg)) => {
+                if attempt < max_retries {
+                    sleep_fn(retry_delay);
+                    continue;
+                }
+                return Err(format!(
+                    "aegon-hexagon: NPU busy (retryable): DSP init unavailable after {} ms ({msg})",
+                    retry_delay.as_millis() * u128::from(max_retries)
+                ));
+            }
+            Err(DspInitError::Fatal(msg)) => return Err(msg),
+        }
+    }
+    unreachable!()
+}
+
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -450,23 +540,30 @@ impl FastRpc {
         }
     }
 
-    pub fn invoke(&self, handle: u64, method: u32, n_in: u32, n_out: u32, args: &mut [RemoteArg]) -> Result<(), String> {
-        let t = aegon_core::moe_prof::start();
-        let res = self.invoke_untimed(handle, method, n_in, n_out, args);
-        if let Some(t) = t {
-            aegon_core::moe_prof::RPC.add(t);
-        }
-        res
-    }
-
-    pub fn invoke_untimed(
+    pub(crate) fn invoke_rc(
         &self,
         handle: u64,
         method: u32,
         n_in: u32,
         n_out: u32,
         args: &mut [RemoteArg],
-    ) -> Result<(), String> {
+    ) -> Result<c_int, String> {
+        let t = aegon_core::moe_prof::start();
+        let res = self.invoke_untimed_rc(handle, method, n_in, n_out, args);
+        if let Some(t) = t {
+            aegon_core::moe_prof::RPC.add(t);
+        }
+        res
+    }
+
+    pub(crate) fn invoke_untimed_rc(
+        &self,
+        handle: u64,
+        method: u32,
+        n_in: u32,
+        n_out: u32,
+        args: &mut [RemoteArg],
+    ) -> Result<c_int, String> {
         if method > 0x1f {
             return Err(format!(
                 "remote_handle64_invoke: method {method} exceeds 5-bit field width (max 31)"
@@ -485,7 +582,27 @@ impl FastRpc {
             ));
         }
         let sc = remote_scalars_make(method, n_in, n_out);
-        let rc = unsafe { (self.remote_handle64_invoke)(handle, sc, args.as_mut_ptr()) };
+        Ok(unsafe { (self.remote_handle64_invoke)(handle, sc, args.as_mut_ptr()) })
+    }
+
+    pub fn invoke(&self, handle: u64, method: u32, n_in: u32, n_out: u32, args: &mut [RemoteArg]) -> Result<(), String> {
+        let rc = self.invoke_rc(handle, method, n_in, n_out, args)?;
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("remote_handle64_invoke(method={method}) failed: 0x{:08x}", rc as u32))
+        }
+    }
+
+    pub fn invoke_untimed(
+        &self,
+        handle: u64,
+        method: u32,
+        n_in: u32,
+        n_out: u32,
+        args: &mut [RemoteArg],
+    ) -> Result<(), String> {
+        let rc = self.invoke_untimed_rc(handle, method, n_in, n_out, args)?;
         if rc == 0 {
             Ok(())
         } else {
@@ -560,16 +677,13 @@ impl FastRpc {
         self.dsp_init_with_udma_quiet(dsp_handle, req_threads, req_vtcm, true)
     }
 
-    pub fn dsp_init_with_udma_quiet(
+    pub(crate) fn dsp_init_once(
         &self,
         dsp_handle: u64,
         req_threads: u32,
         req_vtcm: u32,
         log_status: bool,
-    ) -> Result<[u64; 6], String> {
-        const MAX_VTCM_RETRIES: u32 = 20;
-        const VTCM_RETRY_MS: u64 = 10;
-
+    ) -> Result<[u64; 6], DspInitError> {
         let udma_flags = read_hvx_udma_env();
         let hmx_enable = read_hexagon_hmx_env();
         let hmx_attn = read_hexagon_hmx_attn_env();
@@ -582,57 +696,60 @@ impl FastRpc {
         };
         let init_params = [req_threads, req_vtcm, udma_flags, hmx_flag];
         let mut init_out = [0u64; 6];
-        for attempt in 0..=MAX_VTCM_RETRIES {
-            init_out = [0u64; 6];
-            let mut init_args = [
-                RemoteArg {
-                    buf: RemoteBuf {
-                        pv: init_params.as_ptr() as *mut c_void,
-                        n_len: std::mem::size_of_val(&init_params),
-                    },
+        let mut init_args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: init_params.as_ptr() as *mut c_void,
+                    n_len: std::mem::size_of_val(&init_params),
                 },
-                RemoteArg {
-                    buf: RemoteBuf {
-                        pv: init_out.as_mut_ptr().cast(),
-                        n_len: std::mem::size_of_val(&init_out),
-                    },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: init_out.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&init_out),
                 },
-            ];
-            self.invoke(dsp_handle, 2, 1, 1, &mut init_args)?;
-            if init_out[0] == 0 {
-                break;
-            }
-            if init_out[0] == 1 && attempt < MAX_VTCM_RETRIES {
-                std::thread::sleep(Duration::from_millis(VTCM_RETRY_MS));
-                continue;
-            }
-            return Err(format!("DSP op_init failed with status {}", init_out[0]));
+            },
+        ];
+        let rc = self
+            .invoke_rc(dsp_handle, 2, 1, 1, &mut init_args)
+            .map_err(DspInitError::Fatal)?;
+        if rc != 0 {
+            let msg = format!("remote_handle64_invoke(method=2) failed: 0x{:08x}", rc as u32);
+            return if is_transient_fastrpc_rc(rc) {
+                Err(DspInitError::TransientBusy(msg))
+            } else {
+                Err(DspInitError::Fatal(msg))
+            };
         }
-        if log_status {
-            if udma_flags != 0 {
-                let out4 = init_out[4];
-                let dm_status = (out4 & 0xFFFF_FFFF) as u32;
-                let hi = (out4 >> 32) as u32;
-                let enabled = (hi & (1u32 << 0)) != 0;
-                let probe_ok = (hi & (1u32 << 1)) != 0;
-                let timeout = (hi & (1u32 << 2)) != 0;
-                let dm_err = (hi & (1u32 << 3)) != 0;
-                let mismatch = (hi & (1u32 << 4)) != 0;
-                let active_mode = (hi >> 5) & 0x7u32;
-                if enabled && probe_ok {
-                    eprintln!(
-                        "aegon-hexagon: UDMA enabled (probe ok, mode {active_mode}, dm_status=0x{dm_status:08x})"
-                    );
-                } else {
-                    eprintln!(
-                        "aegon-hexagon: UDMA requested (mode {udma_flags}) but probe failed (status 0x{out4:016x}, dm=0x{dm_status:08x}, timeout={}, dm_err={}, mismatch={}), using l2fetch",
-                        timeout as u8, dm_err as u8, mismatch as u8
-                    );
+        match init_out[0] {
+            0 => {
+                if log_status {
+                    log_dsp_init_status(udma_flags, hmx_flag, &init_out);
                 }
+                Ok(init_out)
             }
-            eprintln!("aegon-hexagon: {}", format_hmx_init_status(hmx_flag, init_out[5]));
+            1 => Err(DspInitError::TransientBusy(
+                "DSP op_init failed with status 1 (VTCM busy)".into(),
+            )),
+            status => Err(DspInitError::Fatal(format!(
+                "DSP op_init failed with status {status}"
+            ))),
         }
-        Ok(init_out)
+    }
+
+    pub fn dsp_init_with_udma_quiet(
+        &self,
+        dsp_handle: u64,
+        req_threads: u32,
+        req_vtcm: u32,
+        log_status: bool,
+    ) -> Result<[u64; 6], String> {
+        retry_dsp_init_with(
+            DEFAULT_DSP_ACQUIRE_RETRIES,
+            DEFAULT_DSP_ACQUIRE_RETRY_DELAY,
+            || self.dsp_init_once(dsp_handle, req_threads, req_vtcm, log_status),
+            std::thread::sleep,
+        )
     }
 
     pub fn dsp_shutdown(&self, dsp_handle: u64) {
@@ -769,6 +886,31 @@ impl DspResourceLease {
     }
 
     pub fn ensure_active(&self, rpc: &FastRpc, dsp_handle: u64) -> Result<(), String> {
+        self.ensure_active_with(
+            DEFAULT_DSP_ACQUIRE_RETRIES,
+            DEFAULT_DSP_ACQUIRE_RETRY_DELAY,
+            || rpc.dsp_init_once(dsp_handle, self.req_threads, self.req_vtcm, false),
+            || rpc.dsp_shutdown(dsp_handle),
+            crate::hvx_stripe_enabled,
+            std::thread::sleep,
+        )
+    }
+
+    pub(crate) fn ensure_active_with<FInit, FShutdown, FStripe, FSleep>(
+        &self,
+        max_retries: u32,
+        retry_delay: Duration,
+        mut init_once: FInit,
+        mut shutdown: FShutdown,
+        mut is_striped_vtcm: FStripe,
+        mut sleep_fn: FSleep,
+    ) -> Result<(), String>
+    where
+        FInit: FnMut() -> Result<[u64; 6], DspInitError>,
+        FShutdown: FnMut(),
+        FStripe: FnMut(u64) -> bool,
+        FSleep: FnMut(Duration),
+    {
         if self.active.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -776,38 +918,48 @@ impl DspResourceLease {
         if self.active.load(Ordering::Acquire) {
             return Ok(());
         }
-        const MAX_STRIPE_RETRIES: u32 = 20;
-        const RETRY_MS: u64 = 10;
         let t0 = Instant::now();
-        for attempt in 0..=MAX_STRIPE_RETRIES {
-            let init_out = rpc.dsp_init_with_udma_quiet(
-                dsp_handle,
-                self.req_threads,
-                self.req_vtcm,
-                false,
-            )?;
-            if self.require_striped_vtcm && !crate::hvx_stripe_enabled(init_out[1]) {
-                rpc.dsp_shutdown(dsp_handle);
-                if attempt < MAX_STRIPE_RETRIES {
-                    std::thread::sleep(Duration::from_millis(RETRY_MS));
-                    continue;
+        for attempt in 0..=max_retries {
+            match init_once() {
+                Ok(init_out) => {
+                    if self.require_striped_vtcm && !is_striped_vtcm(init_out[1]) {
+                        shutdown();
+                        if attempt < max_retries {
+                            sleep_fn(retry_delay);
+                            continue;
+                        }
+                        return Err(format!(
+                            "aegon-hexagon: NPU busy (retryable): 8 MB VTCM unavailable on re-acquire after {} ms (got {} bytes; another NPU runtime may be holding VTCM)",
+                            retry_delay.as_millis() * u128::from(max_retries),
+                            init_out[1]
+                        ));
+                    }
+                    if std::env::var("AEGON_PROFILE").is_ok_and(|v| v == "1") {
+                        let hmx_on = ((init_out[5] >> 40) & 1) != 0;
+                        eprintln!(
+                            "[aegon-hexagon] re-acquired NPU resources in {:.2} ms (vtcm={} KiB, hmx={})",
+                            t0.elapsed().as_secs_f64() * 1e3,
+                            init_out[1] / 1024,
+                            if hmx_on { "on" } else { "off" }
+                        );
+                    }
+                    self.active.store(true, Ordering::Release);
+                    return Ok(());
                 }
-                return Err(format!(
-                    "aegon-hexagon: NPU 8 MB VTCM unavailable on re-acquire (got {} bytes; another NPU runtime may be holding VTCM)",
-                    init_out[1]
-                ));
+                Err(DspInitError::TransientBusy(msg)) => {
+                    if attempt < max_retries {
+                        sleep_fn(retry_delay);
+                        continue;
+                    }
+                    return Err(format!(
+                        "aegon-hexagon: NPU busy (retryable): DSP init unavailable on re-acquire after {} ms ({msg})",
+                        retry_delay.as_millis() * u128::from(max_retries)
+                    ));
+                }
+                Err(DspInitError::Fatal(msg)) => {
+                    return Err(msg);
+                }
             }
-            if std::env::var("AEGON_PROFILE").is_ok_and(|v| v == "1") {
-                let hmx_on = ((init_out[5] >> 40) & 1) != 0;
-                eprintln!(
-                    "[aegon-hexagon] re-acquired NPU resources in {:.2} ms (vtcm={} KiB, hmx={})",
-                    t0.elapsed().as_secs_f64() * 1e3,
-                    init_out[1] / 1024,
-                    if hmx_on { "on" } else { "off" }
-                );
-            }
-            self.active.store(true, Ordering::Release);
-            return Ok(());
         }
         unreachable!()
     }
@@ -1795,5 +1947,473 @@ mod tests {
         let e4 = map_mandatory_rpcmem(&rpc, 1, ptr, 4096, "oob").unwrap_err();
         assert!(e4.contains("oob") && e4.contains("32-bit"), "{e4}");
         assert_eq!(*unmaps.lock().unwrap(), vec![(u32::MAX as u64, 4096)]);
+    }
+
+    fn init_out_with_vtcm(vtcm_bytes: u64) -> [u64; 6] {
+        [0, vtcm_bytes, 4, 0, 0, 0]
+    }
+
+    fn test_vtcm_striped(vtcm_bytes: u64) -> bool {
+        vtcm_bytes >= crate::VTCM_STRIPE_END_BYTES
+    }
+
+    #[test]
+    fn default_dsp_acquire_budget_is_two_seconds() {
+        assert_eq!(
+            DEFAULT_DSP_ACQUIRE_RETRY_DELAY * DEFAULT_DSP_ACQUIRE_RETRIES,
+            Duration::from_millis(2000)
+        );
+    }
+
+    #[test]
+    fn ensure_active_with_immediate_success_and_fast_path() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        lease
+            .ensure_active_with(
+                5,
+                Duration::from_millis(20),
+                || {
+                    inits += 1;
+                    Ok(init_out_with_vtcm(8 * 1024 * 1024))
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert_eq!(inits, 1);
+        assert_eq!(shutdowns, 0);
+        assert!(sleeps.is_empty());
+
+        lease
+            .ensure_active_with(
+                5,
+                Duration::from_millis(20),
+                || {
+                    inits += 1;
+                    Ok(init_out_with_vtcm(8 * 1024 * 1024))
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert_eq!(inits, 1);
+        assert_eq!(shutdowns, 0);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn ensure_active_with_retries_small_vtcm_then_succeeds() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let delay = Duration::from_millis(20);
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        lease
+            .ensure_active_with(
+                5,
+                delay,
+                || {
+                    inits += 1;
+                    if inits <= 3 {
+                        Ok(init_out_with_vtcm(4 * 1024 * 1024))
+                    } else {
+                        Ok(init_out_with_vtcm(8 * 1024 * 1024))
+                    }
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert_eq!(inits, 4);
+        assert_eq!(shutdowns, 3);
+        assert_eq!(sleeps, vec![delay; 3]);
+    }
+
+    #[test]
+    fn ensure_active_with_retries_transient_init_busy_then_succeeds() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let delay = Duration::from_millis(20);
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        lease
+            .ensure_active_with(
+                5,
+                delay,
+                || {
+                    inits += 1;
+                    if inits <= 3 {
+                        Err(DspInitError::TransientBusy("busy".into()))
+                    } else {
+                        Ok(init_out_with_vtcm(8 * 1024 * 1024))
+                    }
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert_eq!(inits, 4);
+        assert_eq!(shutdowns, 0);
+        assert_eq!(sleeps, vec![delay; 3]);
+    }
+
+    #[test]
+    fn ensure_active_with_retries_mixed_transient_busy_and_small_vtcm() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let delay = Duration::from_millis(20);
+        let mut seq = vec![
+            Err(DspInitError::TransientBusy("eagain".into())),
+            Ok(init_out_with_vtcm(4 * 1024 * 1024)),
+            Err(DspInitError::TransientBusy("vtcm busy".into())),
+            Ok(init_out_with_vtcm(4 * 1024 * 1024)),
+            Ok(init_out_with_vtcm(8 * 1024 * 1024)),
+        ]
+        .into_iter();
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        lease
+            .ensure_active_with(
+                4,
+                delay,
+                || {
+                    inits += 1;
+                    seq.next().unwrap()
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert_eq!(inits, 5);
+        assert_eq!(shutdowns, 2);
+        assert_eq!(sleeps, vec![delay; 4]);
+    }
+
+    #[test]
+    fn ensure_active_with_exhausts_small_vtcm_then_recovers_cleanly() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let delay = Duration::from_millis(20);
+        let max_retries = 3u32;
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        let err = lease
+            .ensure_active_with(
+                max_retries,
+                delay,
+                || {
+                    inits += 1;
+                    Ok(init_out_with_vtcm(4 * 1024 * 1024))
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+            )
+            .unwrap_err();
+        assert!(err.contains("busy"), "unexpected err: {err}");
+        assert!(err.contains("retryable"), "unexpected err: {err}");
+        assert!(err.contains("unavailable"), "unexpected err: {err}");
+        assert!(!lease.is_active());
+        assert_eq!(inits, (max_retries + 1) as usize);
+        assert_eq!(shutdowns, (max_retries + 1) as usize);
+        assert_eq!(sleeps, vec![delay; max_retries as usize]);
+
+        let mut retry_inits = 0usize;
+        let mut retry_shutdowns = 0usize;
+        let mut retry_sleeps = Vec::new();
+        lease
+            .ensure_active_with(
+                max_retries,
+                delay,
+                || {
+                    retry_inits += 1;
+                    Ok(init_out_with_vtcm(8 * 1024 * 1024))
+                },
+                || retry_shutdowns += 1,
+                test_vtcm_striped,
+                |d| retry_sleeps.push(d),
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert_eq!(retry_inits, 1);
+        assert_eq!(retry_shutdowns, 0);
+        assert!(retry_sleeps.is_empty());
+    }
+
+    #[test]
+    fn ensure_active_with_exhausts_transient_busy_then_recovers_cleanly() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let delay = Duration::from_millis(20);
+        let max_retries = 3u32;
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        let err = lease
+            .ensure_active_with(
+                max_retries,
+                delay,
+                || {
+                    inits += 1;
+                    Err(DspInitError::TransientBusy("ebusy".into()))
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+            )
+            .unwrap_err();
+        assert!(err.contains("busy"), "unexpected err: {err}");
+        assert!(err.contains("retryable"), "unexpected err: {err}");
+        assert!(err.contains("unavailable"), "unexpected err: {err}");
+        assert!(!lease.is_active());
+        assert_eq!(inits, (max_retries + 1) as usize);
+        assert_eq!(shutdowns, 0);
+        assert_eq!(sleeps, vec![delay; max_retries as usize]);
+
+        let mut retry_inits = 0usize;
+        let mut retry_shutdowns = 0usize;
+        let mut retry_sleeps = Vec::new();
+        lease
+            .ensure_active_with(
+                max_retries,
+                delay,
+                || {
+                    retry_inits += 1;
+                    Ok(init_out_with_vtcm(8 * 1024 * 1024))
+                },
+                || retry_shutdowns += 1,
+                test_vtcm_striped,
+                |d| retry_sleeps.push(d),
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert_eq!(retry_inits, 1);
+        assert_eq!(retry_shutdowns, 0);
+        assert!(retry_sleeps.is_empty());
+    }
+
+    #[test]
+    fn ensure_active_with_fatal_error_fails_fast() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        let err = lease
+            .ensure_active_with(
+                5,
+                Duration::from_millis(20),
+                || {
+                    inits += 1;
+                    Err(DspInitError::Fatal("DSP op_init failed with status 2".into()))
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+            )
+            .unwrap_err();
+        assert_eq!(err, "DSP op_init failed with status 2");
+        assert!(!lease.is_active());
+        assert_eq!(inits, 1);
+        assert_eq!(shutdowns, 0);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn retry_dsp_init_with_handles_transient_timeout_and_fatal() {
+        let delay = Duration::from_millis(20);
+        let mut inits = 0usize;
+        let mut sleeps = Vec::new();
+        let out = retry_dsp_init_with(
+            3,
+            delay,
+            || {
+                inits += 1;
+                if inits <= 2 {
+                    Err(DspInitError::TransientBusy("busy".into()))
+                } else {
+                    Ok(init_out_with_vtcm(8 * 1024 * 1024))
+                }
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap();
+        assert_eq!(out[1], 8 * 1024 * 1024);
+        assert_eq!(inits, 3);
+        assert_eq!(sleeps, vec![delay; 2]);
+
+        let mut timeout_inits = 0usize;
+        let mut timeout_sleeps = Vec::new();
+        let err = retry_dsp_init_with(
+            2,
+            delay,
+            || {
+                timeout_inits += 1;
+                Err(DspInitError::TransientBusy("ebusy".into()))
+            },
+            |d| timeout_sleeps.push(d),
+        )
+        .unwrap_err();
+        assert!(err.contains("busy"), "unexpected err: {err}");
+        assert!(err.contains("retryable"), "unexpected err: {err}");
+        assert!(err.contains("unavailable"), "unexpected err: {err}");
+        assert_eq!(timeout_inits, 3);
+        assert_eq!(timeout_sleeps, vec![delay; 2]);
+
+        let mut fatal_inits = 0usize;
+        let mut fatal_sleeps = Vec::new();
+        let fatal_err = retry_dsp_init_with(
+            4,
+            delay,
+            || {
+                fatal_inits += 1;
+                Err(DspInitError::Fatal("fatal init failure".into()))
+            },
+            |d| fatal_sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(fatal_err, "fatal init failure");
+        assert_eq!(fatal_inits, 1);
+        assert!(fatal_sleeps.is_empty());
+    }
+
+    #[test]
+    fn transient_fastrpc_rc_and_dsp_init_once_classification() {
+        let transient_rcs: [c_int; 9] = [
+            -16,
+            -11,
+            -4,
+            -110,
+            0x20,
+            0x2e,
+            0x204,
+            0x8000_0420u32 as c_int,
+            0x8000_042eu32 as c_int,
+        ];
+        for rc in transient_rcs {
+            assert!(
+                is_transient_fastrpc_rc(rc),
+                "expected transient rc for 0x{:08x} ({rc})",
+                rc as u32
+            );
+        }
+
+        let fatal_rcs: [c_int; 11] = [
+            -1,
+            -9,
+            -22,
+            -99,
+            4,
+            11,
+            14,
+            16,
+            110,
+            0x8000_0406u32 as c_int,
+            0x8000_040eu32 as c_int,
+        ];
+        for rc in fatal_rcs {
+            assert!(
+                !is_transient_fastrpc_rc(rc),
+                "expected fatal rc for 0x{:08x} ({rc})",
+                rc as u32
+            );
+        }
+
+        static NEXT_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+        static NEXT_STATUS: AtomicU64 = AtomicU64::new(0);
+        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn dummy_sc(_: u32, _: *mut c_void, _: u32) -> c_int { 0 }
+        unsafe extern "C" fn dummy_open(_: *const c_char, _: *mut u64) -> c_int { 0 }
+        unsafe extern "C" fn mock_init_invoke(_: u64, sc: u32, pra: *mut RemoteArg) -> c_int {
+            assert_eq!(sc >> 24, 2);
+            CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+            let rc = NEXT_RC.load(Ordering::SeqCst);
+            if rc == 0 {
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut((*pra.add(1)).buf.pv as *mut u64, 6)
+                };
+                out[0] = NEXT_STATUS.load(Ordering::SeqCst);
+                out[1] = 8 * 1024 * 1024;
+            }
+            rc
+        }
+        unsafe extern "C" fn dummy_close(_: u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_alloc(_: c_int, _: u32, _: c_int) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn dummy_free(_: *mut c_void) {}
+
+        let rpc = FastRpc {
+            remote_session_control: dummy_sc,
+            remote_handle_control: None,
+            remote_handle64_open: dummy_open,
+            remote_handle64_invoke: mock_init_invoke,
+            remote_handle64_close: dummy_close,
+            remote_handle64_control: None,
+            rpcmem_alloc2: None,
+            rpcmem_alloc: dummy_alloc,
+            rpcmem_free: dummy_free,
+            rpcmem_to_fd: None,
+            remote_mem_map: None,
+            remote_mem_unmap: None,
+            dsp_arch: None,
+            dsp_dir: None,
+        };
+
+        for rc in transient_rcs {
+            CALL_COUNT.store(0, Ordering::SeqCst);
+            NEXT_RC.store(rc, Ordering::SeqCst);
+            let err = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024, false).unwrap_err();
+            assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+            let expected = format!("remote_handle64_invoke(method=2) failed: 0x{:08x}", rc as u32);
+            assert_eq!(err, DspInitError::TransientBusy(expected));
+        }
+
+        for rc in fatal_rcs {
+            CALL_COUNT.store(0, Ordering::SeqCst);
+            NEXT_RC.store(rc, Ordering::SeqCst);
+            let err = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024, false).unwrap_err();
+            assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+            let expected = format!("remote_handle64_invoke(method=2) failed: 0x{:08x}", rc as u32);
+            assert_eq!(err, DspInitError::Fatal(expected));
+        }
+
+        CALL_COUNT.store(0, Ordering::SeqCst);
+        NEXT_RC.store(0, Ordering::SeqCst);
+        NEXT_STATUS.store(1, Ordering::SeqCst);
+        let status_busy = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024, false).unwrap_err();
+        assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            status_busy,
+            DspInitError::TransientBusy("DSP op_init failed with status 1 (VTCM busy)".into())
+        );
+
+        CALL_COUNT.store(0, Ordering::SeqCst);
+        NEXT_STATUS.store(2, Ordering::SeqCst);
+        let status_fatal = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024, false).unwrap_err();
+        assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            status_fatal,
+            DspInitError::Fatal("DSP op_init failed with status 2".into())
+        );
+
+        CALL_COUNT.store(0, Ordering::SeqCst);
+        NEXT_STATUS.store(0, Ordering::SeqCst);
+        let ok = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024, false).unwrap();
+        assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(ok[0], 0);
+        assert_eq!(ok[1], 8 * 1024 * 1024);
     }
 }
