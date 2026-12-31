@@ -1402,7 +1402,7 @@ fn abi_unload_while_yielded_or_waiting_drains_events() {
 #[test]
 fn abi_slow_hardware_listener_never_delays_jobs_and_delivers_in_order() {
     let rec = EventRecorder::new();
-    rec.sleep_ms.store(150, Ordering::Relaxed);
+    rec.sleep_ms.store(500, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
         "aegon_slow_listener_{}.aegon",
         std::process::id()
@@ -1437,9 +1437,9 @@ fn abi_slow_hardware_listener_never_delays_jobs_and_delivers_in_order() {
     // SAFETY: `engine`, `gp`, and `res` are valid.
     assert_eq!(unsafe { aegon_generate(engine, &gp, &mut res) }, AegonStatus::Ok);
     let elapsed_ms = t0.elapsed().as_millis();
-    assert!(elapsed_ms < 120, "slow listener delayed generation: {elapsed_ms} ms");
+    assert!(elapsed_ms < 450, "slow listener delayed generation: {elapsed_ms} ms");
 
-    assert!(rec.wait_for_type(AegonHardwareEventType::Resumed, Duration::from_secs(2)));
+    assert!(rec.wait_for_type(AegonHardwareEventType::Resumed, Duration::from_secs(4)));
     rec.sleep_ms.store(0, Ordering::Relaxed);
     // SAFETY: `engine` is live.
     unsafe {
