@@ -204,30 +204,60 @@ internal class LocalApiServer(
       }
 
       if (!tryAcquireSlot(state.activeConnections, limits.maxConnections)) {
-        serverScope.launch { rejectOverloaded(socket, "Too many concurrent connections.") }
+        if (!serverScope.isActive) {
+          runCatching { socket.close() }
+          continue
+        }
+        val rejectStarted = AtomicBoolean(false)
+        try {
+          val job = serverScope.launch {
+            if (rejectStarted.compareAndSet(false, true)) {
+              rejectOverloaded(socket, "Too many concurrent connections.")
+            }
+          }
+          job.invokeOnCompletion {
+            if (rejectStarted.compareAndSet(false, true)) {
+              runCatching { socket.close() }
+            }
+          }
+        } catch (_: Throwable) {
+          if (rejectStarted.compareAndSet(false, true)) {
+            runCatching { socket.close() }
+          }
+        }
+        continue
+      }
+
+      if (!serverScope.isActive) {
+        state.activeConnections.decrementAndGet()
+        runCatching { socket.close() }
         continue
       }
 
       state.activeSockets.add(socket)
+      val cleanedUp = AtomicBoolean(false)
+      val transferredToSse = AtomicBoolean(false)
+      fun cleanupAccepted() {
+        if (!cleanedUp.compareAndSet(false, true)) return
+        state.activeSockets.remove(socket)
+        if (transferredToSse.get()) {
+          state.activeSseConnections.decrementAndGet()
+        } else {
+          state.activeConnections.decrementAndGet()
+        }
+        runCatching { socket.close() }
+      }
       try {
-        serverScope.launch {
-          val transferredToSse = AtomicBoolean(false)
+        val job = serverScope.launch {
           try {
             handleConnection(state, socket, transferredToSse)
           } finally {
-            state.activeSockets.remove(socket)
-            if (transferredToSse.get()) {
-              state.activeSseConnections.decrementAndGet()
-            } else {
-              state.activeConnections.decrementAndGet()
-            }
-            runCatching { socket.close() }
+            cleanupAccepted()
           }
         }
+        job.invokeOnCompletion { cleanupAccepted() }
       } catch (_: Throwable) {
-        state.activeSockets.remove(socket)
-        state.activeConnections.decrementAndGet()
-        runCatching { socket.close() }
+        cleanupAccepted()
       }
     }
   }
@@ -261,13 +291,18 @@ internal class LocalApiServer(
     socket: Socket,
     transferredToSse: AtomicBoolean,
   ) {
-    val input = try {
+    val deadlineInput = try {
       socket.soTimeout = limits.readTimeoutMs
       socket.tcpNoDelay = true
-      BufferedInputStream(socket.getInputStream(), 8192)
+      DeadlineInputStream(
+        delegate = socket.getInputStream(),
+        socket = socket,
+        deadlineNanos = System.nanoTime() + limits.readTimeoutMs.toLong() * 1_000_000L,
+      )
     } catch (_: IOException) {
       return
     }
+    val input = BufferedInputStream(deadlineInput, 8192)
 
     try {
       val output = socket.getOutputStream()
@@ -275,12 +310,14 @@ internal class LocalApiServer(
       val head = try {
         HttpProtocol.readRequestHead(input, limits) ?: return
       } catch (e: ApiException) {
+        deadlineInput.clearDeadline(limits.readTimeoutMs)
         writeApiError(output, e, headOnly = false)
         drainAndCloseWrite(socket, input)
         return
       } catch (_: SocketTimeoutException) {
         return
       }
+      deadlineInput.clearDeadline(limits.readTimeoutMs)
 
       val headOnly = head.method == "HEAD"
       val isLoopbackPeer = isLoopbackPeerCheck(socket.inetAddress)
@@ -671,6 +708,40 @@ internal class LocalApiServer(
         onAbort("Client disconnected")
       }
     }
+  }
+
+  private class DeadlineInputStream(
+    private val delegate: InputStream,
+    private val socket: Socket,
+    @Volatile private var deadlineNanos: Long,
+  ) : InputStream() {
+    fun clearDeadline(defaultTimeoutMs: Int) {
+      deadlineNanos = 0L
+      runCatching { socket.soTimeout = defaultTimeoutMs }
+    }
+
+    private fun applyRemainingTimeout() {
+      val deadline = deadlineNanos
+      if (deadline == 0L) return
+      val remainingNanos = deadline - System.nanoTime()
+      if (remainingNanos <= 0L) {
+        throw SocketTimeoutException("Request header deadline exceeded.")
+      }
+      val remainingMs = ((remainingNanos + 999_999L) / 1_000_000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+      socket.soTimeout = remainingMs.coerceAtLeast(1)
+    }
+
+    override fun read(): Int {
+      applyRemainingTimeout()
+      return delegate.read()
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+      applyRemainingTimeout()
+      return delegate.read(b, off, len)
+    }
+
+    override fun close() = delegate.close()
   }
 
   private class StallTrackingOutputStream(

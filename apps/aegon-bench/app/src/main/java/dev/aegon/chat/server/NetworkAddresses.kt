@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 internal enum class AddressKind { TAILSCALE, LAN }
@@ -93,14 +94,17 @@ internal object NetworkAddresses {
     return interfaceNameLookup(unwrappedAddr)?.let(::isTailscaleInterfaceName) == true
   }
 
-  fun isLocalCellularAddress(
+  fun isLocalNonCellularLanAddress(
     localAddr: InetAddress?,
     interfaceNameLookup: (InetAddress) -> String? = ::lookupInterfaceName,
   ): Boolean {
     if (localAddr == null) return false
     val raw = ServerNetworkPolicy.unwrapIpv4Mapped(localAddr.address)
+    if (!ServerNetworkPolicy.isLanRaw(raw)) return false
     val unwrappedAddr = runCatching { InetAddress.getByAddress(raw) }.getOrNull() ?: return false
-    return interfaceNameLookup(unwrappedAddr)?.let(::isCellularInterfaceName) == true
+    val ifaceName = interfaceNameLookup(localAddr) ?: interfaceNameLookup(unwrappedAddr)
+    if (ifaceName.isNullOrBlank()) return false
+    return !isCellularInterfaceName(ifaceName)
   }
 
   fun isAcceptedSocketAllowed(
@@ -121,7 +125,7 @@ internal object NetworkAddresses {
         if (ServerNetworkPolicy.isTailscaleRaw(remoteAddr.address)) {
           isLocalTailscaleVpnAddress(localAddr, vpnAddresses, interfaceNameLookup)
         } else if (ServerNetworkPolicy.isLanRaw(remoteAddr.address)) {
-          !isLocalCellularAddress(localAddr, interfaceNameLookup)
+          isLocalNonCellularLanAddress(localAddr, interfaceNameLookup)
         } else {
           false
         }
@@ -298,6 +302,9 @@ internal class NetworkAddressMonitor(
     .getOrDefault(DiscoveredAddresses() to emptySet())
   private val _addresses = MutableStateFlow(initial.first.reachable)
   private val vpnAddresses = AtomicReference(initial.second)
+  private val refreshGeneration = AtomicLong(0L)
+  private val publishLock = Any()
+  private var appliedGeneration = 0L
 
   val addresses: StateFlow<List<ReachableAddress>> = _addresses.asStateFlow()
 
@@ -321,11 +328,17 @@ internal class NetworkAddressMonitor(
   fun currentVpnAddresses(): Set<String> = vpnAddresses.get()
 
   fun refresh() {
+    val gen = refreshGeneration.incrementAndGet()
     scope.launch(Dispatchers.IO) {
       val (discovered, vpns) = runCatching { NetworkAddresses.discoverFromContext(context) }
         .getOrDefault(DiscoveredAddresses() to emptySet())
-      vpnAddresses.set(vpns)
-      _addresses.value = discovered.reachable
+      synchronized(publishLock) {
+        if (gen >= appliedGeneration) {
+          appliedGeneration = gen
+          vpnAddresses.set(vpns)
+          _addresses.value = discovered.reachable
+        }
+      }
     }
   }
 }

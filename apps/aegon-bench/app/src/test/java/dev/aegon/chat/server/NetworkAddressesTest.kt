@@ -157,7 +157,7 @@ class NetworkAddressesTest {
   @Test
   fun acceptedSocketCheckBlocksCarrierCgnatAndCellularLanWhileAllowingVpn() {
     val ifLookup: (InetAddress) -> String? = { addr ->
-      when (addr.hostAddress) {
+      when (addr.hostAddress.orEmpty()) {
         "100.64.1.1" -> "rmnet_data0"
         "100.64.2.2" -> "tun0"
         "100.64.3.3" -> "wg_vpn"
@@ -230,6 +230,30 @@ class NetworkAddressesTest {
         localAddr = ip4(192, 168, 1, 20),
         access = LocalServerAccess.TAILSCALE,
         interfaceNameLookup = ifLookup,
+      ),
+    )
+    assertFalse(
+      NetworkAddresses.isAcceptedSocketAllowed(
+        remoteAddr = ip4(192, 168, 1, 55),
+        localAddr = null,
+        access = LocalServerAccess.LAN,
+        interfaceNameLookup = ifLookup,
+      ),
+    )
+    assertFalse(
+      NetworkAddresses.isAcceptedSocketAllowed(
+        remoteAddr = ip4(192, 168, 1, 55),
+        localAddr = ip4(192, 168, 1, 99),
+        access = LocalServerAccess.LAN,
+        interfaceNameLookup = ifLookup,
+      ),
+    )
+    assertFalse(
+      NetworkAddresses.isAcceptedSocketAllowed(
+        remoteAddr = ip4(192, 168, 1, 55),
+        localAddr = ip4(8, 8, 8, 8),
+        access = LocalServerAccess.LAN,
+        interfaceNameLookup = { "wlan0" },
       ),
     )
   }

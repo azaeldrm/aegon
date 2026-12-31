@@ -299,6 +299,9 @@ class AegonChatApp : Application() {
           liveServerToken.set(updated.localServerToken)
         } else if (updated.localServerAccess == LocalServerAccess.LOOPBACK) {
           liveServerToken.set("")
+        } else {
+          val ensured = settingsStore.ensureLocalServerToken()
+          liveServerToken.set(ensured)
         }
         chatController.onSettingsChanged(prev, updated)
         refreshModels(adoptExternal = false)

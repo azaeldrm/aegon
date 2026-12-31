@@ -995,4 +995,50 @@ class LocalApiServerTest {
     }
     assertTrue(rejectedCount.get() >= 1)
   }
+
+  @Test
+  fun slowDripHeadersTimeOutByTotalDeadlineAndReleaseSlot() {
+    val port = startServer(
+      backend = FakeBackend(),
+      limits = HttpLimits(maxConnections = 1, readTimeoutMs = 150),
+    )
+
+    val slowSocket = Socket()
+    try {
+      slowSocket.soTimeout = 1000
+      slowSocket.connect(InetSocketAddress("127.0.0.1", port), 2000)
+      val out = slowSocket.getOutputStream()
+      val drip = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Slow: ".toByteArray(Charsets.US_ASCII)
+      out.write(drip)
+      out.flush()
+
+      val startMs = System.currentTimeMillis()
+      while (System.currentTimeMillis() - startMs < 400) {
+        try {
+          out.write('a'.code)
+          out.flush()
+        } catch (_: IOException) {
+          break
+        }
+        Thread.sleep(30)
+      }
+
+      val deadline = System.currentTimeMillis() + 2000
+      var health: RawResponse? = null
+      while (System.currentTimeMillis() < deadline) {
+        val attempt = runCatching {
+          sendRaw(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n", timeoutMs = 1000)
+        }.getOrNull()
+        if (attempt != null && attempt.statusCode == 200) {
+          health = attempt
+          break
+        }
+        Thread.sleep(25)
+      }
+      assertNotNull("Expected server to close slow-drip header connection and accept next request", health)
+      assertEquals(200, health!!.statusCode)
+    } finally {
+      runCatching { slowSocket.close() }
+    }
+  }
 }
